@@ -2163,7 +2163,9 @@ never turns either on. A developer who runs a game executable directly with `SR_
 The server picker shows the shipped servers and your own server's row. While Online play is on it
 also shows PPSSPP's public list of ad hoc servers, downloaded over HTTPS from `metadata.ppsspp.org`
 when you open the picker or select **Refresh list** (`src/player/adhoc_servers.c`, user agent
-`NakagawaRecomp/OnlinePlay`), and never while Online play is off. The download is capped at 64 KiB and 64 servers, read as untrusted input, and kept for that session
+`NakagawaRecomp/OnlinePlay`), and never while Online play is off. A version with no secure web
+connection never starts the download: its Online play card says the server list is the one that
+came with Nakagawa instead of naming that host (#4954). The download is capped at 64 KiB and 64 servers, read as untrusted input, and kept for that session
 only; an answer from another host is refused, and the list's icon, web, status and Discord links
 are never fetched. The download runs on its own thread and cannot be cancelled: if you turn Online
 play off while it runs, it finishes and its list is thrown away. Only relay servers this player can

@@ -908,6 +908,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_ONLINE_CONSENT_SEEN_SUMMARY "The people who run the server can see your IP address and nickname. Other players may too."
 #define NK_UI_EN_SETTINGS_ONLINE_CONSENT_SERVER_IP_VISIBILITY "- The people who run the server can see your IP address."
 #define NK_UI_EN_SETTINGS_ONLINE_CONSENT_SERVER_LIST_FETCH "While Online play is on, opening the server list also downloads the " "current list from metadata.ppsspp.org."
+#define NK_UI_EN_SETTINGS_ONLINE_CONSENT_SERVER_LIST_SHIPPED "This version can't download the current server list, so it uses the list that came with Nakagawa."
 #define NK_UI_EN_SETTINGS_ONLINE_CONSENT_UNSHARED_DATA "Nakagawa never sends saves, game files, your device's user name or anything " "else from your device."
 #define NK_UI_EN_SETTINGS_ONLINE_CONSENT_VISIBILITY_HEADING "Who can see what"
 #define NK_UI_EN_SETTINGS_ONLINE_PLAY "Online play"

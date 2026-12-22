@@ -3258,6 +3258,12 @@ PackageHttpOpen player_ui_test_adhoc_list_transport(void) {
     return player_adhoc_list_test_open;
 }
 
+/* NK_UI_TEST_ADHOC_LIST_NO_TRANSPORT: the player starts as a build with no HTTPS transport does
+   (#4954), on any host. A request it still made would print adhoc_list_request above. */
+bool player_ui_test_adhoc_list_no_transport(void) {
+    return getenv("NK_UI_TEST_ADHOC_LIST_NO_TRANSPORT") != NULL;
+}
+
 /* Every request from the regression build arrives here, even without a fixture. */
 static bool player_cheat_db_test_open(void *context, const char *url, const char *allowed_host,
                                      PackageHttpResponse *out) {
