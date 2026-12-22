@@ -9192,8 +9192,9 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
     app->active_view = VIEW_LIBRARY;
     app->last_error.error_code[0] = '\0';
 #if !defined(_WIN32) && !defined(_WIN64)
-    /* #4405 on Linux: BUILD PACKAGE for the paused queue's waiting game keeps its own card. */
-    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
+    /* #4405 on Linux: BUILD PACKAGE for the paused queue's waiting game keeps its own card.
+       The child runs until the cancel below, so it cannot end first (#5403). */
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "running");
     linux_tools_just_installed(app);
     assert(player_app_prereq_take_resume(app));
     assert(player_app_prereq_resume_build(app));
@@ -10417,8 +10418,9 @@ static void test_remove_tools_between_queued_builds(PlayerApp *app, const char *
        terminate wait (stop_pending, as test_package_builder.c drives with a real child).
        The queue waits for it, then starts the next game by itself: no card, no Resume.
        Failing before: the step tried the next game at once, the start guard refused it
-       ("start the build again"), and the queue paused until Resume. */
-    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
+       ("start the build again"), and the queue paused until Resume.
+       The child runs until the cancel below, so it cannot end first (#5403). */
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "running");
     for (size_t i = 0; i < sizeof(discs) / sizeof(discs[0]); i++) {
         snprintf(path, sizeof(path), "%s%cpackages%c%s", user_root, sep, sep, discs[i]);
         if (nk_platform_dir_exists(path)) assert(test_remove_tree(path));
