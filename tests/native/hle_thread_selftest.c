@@ -18815,13 +18815,14 @@ static void test_game_sharing_dialog_refused(void) {
 /* ---- sceUtilityNetconf's ad hoc actions (#3365). Hot Shots Tennis opens the network dialog with
  * action 2 (connect ad hoc) and an ad hoc parameter naming its group; a PSP's dialog then runs the
  * ad hoc control library itself and finishes once the console is in that group. With Online play
- * on, the dialog connects (2), creates (4) or scans and joins (5) through the library the game
- * started, the game's handler gets the library's event, and the dialog finishes with result 0
- * (PPSSPP-derived, not PSP-measured: PPSSPP rev 3bc60270 Core/Dialog/PSPNetconfDialog.cpp). With
- * Online play off, and for an access point action, it is refused by name: CANCEL (1), nothing
- * started. Before #3365 every netconf dialog finished CANCEL, so a game could not get online
- * through it. The group names are synthetic and laid out as the game lays out its own: 8 bytes
- * with no NUL, a second name right behind the first. */
+ * or Local play on, the dialog connects (2), creates (4) or scans and joins (5) through the
+ * library the game started, the game's handler gets the library's event, and the dialog finishes
+ * with result 0 (PPSSPP-derived, not PSP-measured: PPSSPP rev 3bc60270
+ * Core/Dialog/PSPNetconfDialog.cpp). With Online play and Local play both off, and for an access
+ * point action, it is refused by name: CANCEL (1), nothing started. Before #3365 every netconf
+ * dialog finished CANCEL, so a game could not get online through it. The group names are synthetic
+ * and laid out as the game lays out its own: 8 bytes with no NUL, a second name right behind the
+ * first. */
 enum {
     NCF_MAIN = 0x089e5000u,
     NCF_ADHOC = 0x089e5100u,       /* name[8] "NCFGRP00", timeout, then "NCFGRP01" right after */
@@ -18993,8 +18994,8 @@ static void ncf_online_main_fn(CpuState *cpu) {
     s_ncf_done = 1;
 }
 
-/* Online play off: the lone-console library is up, and an ad hoc netconf is still refused by
- * name. Nothing starts: no request, no event, the state stays 0. */
+/* Online play and Local play both off: the lone-console library is up, and an ad hoc netconf is
+ * still refused by name. Nothing starts: no request, no event, the state stays 0. */
 static void ncf_offline_main_fn(CpuState *cpu) {
     expect(adh_startup(), "netconf ad hoc offline: sceNetInit, AdhocctlInit and AddHandler");
     ncf_adhoc_param(NCF_ADHOC, "NCFGRP00", 0u);
@@ -19004,7 +19005,7 @@ static void ncf_offline_main_fn(CpuState *cpu) {
     (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
     expect(st == 3u && MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 1u && adh_state() == 0u &&
                s_adh_events == events,
-           "netconf ad hoc with Online play off: CANCEL (1), no connect, no event");
+           "netconf ad hoc with Online play and Local play both off: CANCEL (1), no connect, no event");
     expect(ncf_shutdown(), "netconf ad hoc offline: ShutdownStart, then NONE");
     expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u &&
                net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u,
@@ -19014,8 +19015,9 @@ static void ncf_offline_main_fn(CpuState *cpu) {
 
 static void test_netconf_adhoc_dialog(void) {
     extern void sr_hle_test_set_adhoc_transport(NkAdhocTransport *t);
-    /* Online play off, even with a stale server. A numeric address would open the lobby
-     * socket during AdhocctlInit without waiting for a DNS worker. */
+    /* Online play and Local play both off (SR_ADHOC_ENABLED=0), even with a stale server. A
+     * numeric address would open the lobby socket during AdhocctlInit without waiting for a DNS
+     * worker. */
     uint32_t loaded_end = adh_fixture_begin();
     hle_test_setenv("SR_ADHOC_ENABLED", "0");
     hle_test_setenv("SR_ADHOC_SERVER", "127.0.0.1:27312");
@@ -19023,10 +19025,22 @@ static void test_netconf_adhoc_dialog(void) {
     sr_hle_test_osk_slot_reset();
     s_ncf_done = 0;
     const unsigned before = nk_relay_client_socket_attempts_for_test();
+    char log[4096];
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
     adh_run(NCF_MAIN, ncf_offline_main_fn);
+    log[0] = '\0';
+    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+    fputs(log, stderr);   /* the run log keeps the fixture's own lines, a FAIL among them */
     expect(s_ncf_done, "netconf ad hoc offline: the fixture ran to its end");
+    /* Either switch sets SR_ADHOC_ENABLED=1, so the refusal names both (#5400). */
+    expect(capturing && strstr(log, "sceUtilityNetconf: ad hoc connect of group \"NCFGRP00\" refused: "
+                                    "Online play and Local play are both off; the dialog finishes "
+                                    "CANCELLED (result 1, UNMEASURED)") != NULL,
+           "netconf ad hoc offline: the refusal on stderr names Online play and Local play");
     expect(nk_relay_client_socket_attempts_for_test() == before,
-           "netconf ad hoc offline: Online play off never attempts a relay socket");
+           "netconf ad hoc offline: Online play and Local play both off never attempts a relay socket");
     hle_test_setenv("SR_ADHOC_SERVER", NULL);
     hle_test_setenv("SR_ADHOC_ENABLED", NULL);
     sr_hle_test_osk_slot_reset();
