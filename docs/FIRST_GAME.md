@@ -115,7 +115,7 @@ On an empty library, use the setup wizard:
 
 1. Choose **Start setup wizard**.
 2. On **Set up your first game**, choose **Get started**.
-3. On **Online and developer options**, leave the options off and choose **Continue**.
+3. On **Developer mode**, leave the switch off and choose **Continue**.
 4. On **Choose your disc image**, choose **Choose a disc image** and pick your `.iso`. You can also drop the `.iso`
    onto this page. Nakagawa reads the disc and opens **Check the disc**.
 5. Check the title and disc ID. Use **Hot Shots Tennis: Get a Grip**, **UCUS98701**. A **Known game** or **On the list**
