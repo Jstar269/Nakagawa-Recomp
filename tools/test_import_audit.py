@@ -732,5 +732,340 @@ class GateWiringTests(unittest.TestCase):
         self.assertIn("dedicated -> fake_success", err.getvalue())
 
 
+
+class ImportAuditGapTestsC(unittest.TestCase):
+    def _write_manifest(self, td, obj=None, raw=None):
+        path = Path(td) / "manifest.json"
+        text = raw if raw is not None else json.dumps(obj)
+        path.write_text(text, encoding="ascii")
+        return path
+
+    def _synth_func(self, library, nid, stub=0x08800000):
+        return psp_import_table.ImportedFunc(library, nid, stub)
+
+    def _synth_manifest_copy(self):
+        import copy
+        return copy.deepcopy(SYNTH_MANIFEST)
+
+    def test_corpus_json_error_is_named_refusal(self):
+        import tempfile
+        from unittest import mock
+        import gen_nidnames
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "nid_corpus.json"
+            bad.write_text("{not json", encoding="ascii")
+            with mock.patch.object(gen_nidnames, "CORPUS", bad):
+                import_audit._corpus_nid_names.cache_clear()
+                try:
+                    with self.assertRaises(import_audit.NidCorpusError) as ctx:
+                        import_audit._corpus_nid_names()
+                finally:
+                    import_audit._corpus_nid_names.cache_clear()
+            self.assertIn("nid_corpus.json is not valid JSON:", str(ctx.exception))
+            self.assertNotIn("\n", str(ctx.exception))
+
+    def test_corpus_unusable_error_is_named_refusal(self):
+        import tempfile
+        from unittest import mock
+        import gen_nidnames
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "nid_corpus.json"
+            bad_entry = {"class": "library-attributed", "name": "1bad", "library": "Synth", "nid": "0x11111111"}
+            bad.write_text(json.dumps({"entries": [bad_entry]}), encoding="ascii")
+            with mock.patch.object(gen_nidnames, "CORPUS", bad):
+                import_audit._corpus_nid_names.cache_clear()
+                try:
+                    with self.assertRaises(import_audit.NidCorpusError) as ctx:
+                        import_audit._corpus_nid_names()
+                finally:
+                    import_audit._corpus_nid_names.cache_clear()
+            self.assertIn("nid_corpus.json is not a usable NID corpus:", str(ctx.exception))
+
+    def test_manifest_non_ascii_is_named_refusal(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "manifest.json"
+            path.write_bytes(b'{"schema": 1, "registrations": [], "note": "\xff"}')
+            with self.assertRaises(import_audit.ManifestValidationError) as ctx:
+                import_audit.load_manifest(path)
+            self.assertIn("is not ASCII JSON:", str(ctx.exception))
+
+    def test_manifest_empty_field_is_refused(self):
+        manifest = self._synth_manifest_copy()
+        manifest["registrations"][0]["name"] = ""
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            path = self._write_manifest(td, manifest)
+            with self.assertRaises(import_audit.ManifestValidationError) as ctx:
+                import_audit.load_manifest(path)
+            self.assertIn("missing or non-string field 'name'", str(ctx.exception))
+
+    def test_manifest_non_string_field_is_refused(self):
+        manifest = self._synth_manifest_copy()
+        manifest["registrations"][1]["handler"] = 7
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            path = self._write_manifest(td, manifest)
+            with self.assertRaises(import_audit.ManifestValidationError) as ctx:
+                import_audit.load_manifest(path)
+            self.assertIn("missing or non-string field 'handler'", str(ctx.exception))
+
+    def test_manifest_missing_origin_is_refused(self):
+        manifest = self._synth_manifest_copy()
+        del manifest["registrations"][0]["origin"]
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            path = self._write_manifest(td, manifest)
+            with self.assertRaises(import_audit.ManifestValidationError) as ctx:
+                import_audit.load_manifest(path)
+            self.assertIn("missing or non-string field 'origin'", str(ctx.exception))
+
+    def test_manifest_uppercase_nid_is_refused(self):
+        manifest = self._synth_manifest_copy()
+        manifest["registrations"][0]["nid"] = "0xABCDEF12"
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            path = self._write_manifest(td, manifest)
+            with self.assertRaises(import_audit.ManifestValidationError) as ctx:
+                import_audit.load_manifest(path)
+            self.assertIn("invalid NID '0xABCDEF12'", str(ctx.exception))
+            self.assertIn("(want 0x + 8 lowercase hex)", str(ctx.exception))
+
+    def test_manifest_long_nid_is_refused(self):
+        manifest = self._synth_manifest_copy()
+        manifest["registrations"][0]["nid"] = "0x111111111"
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            path = self._write_manifest(td, manifest)
+            with self.assertRaises(import_audit.ManifestValidationError) as ctx:
+                import_audit.load_manifest(path)
+            self.assertIn("invalid NID '0x111111111'", str(ctx.exception))
+
+    def test_manifest_non_object_row_is_refused(self):
+        manifest = self._synth_manifest_copy()
+        manifest["registrations"][1] = ["not", "an", "object"]
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            path = self._write_manifest(td, manifest)
+            with self.assertRaises(import_audit.ManifestValidationError) as ctx:
+                import_audit.load_manifest(path)
+            self.assertIn("registrations[1] is not an object", str(ctx.exception))
+
+    def test_missing_import_handler_and_status_are_none(self):
+        funcs = [self._synth_func("SynthAlpha", 0x44444444)]
+        manifest = self._synth_manifest_copy()
+        report = import_audit.classify_imports(funcs, manifest)
+        row = report["imports"][0]
+        self.assertIsNone(row["handler"])
+        self.assertIsNone(row["status"])
+        self.assertEqual(row["classification"], "missing")
+
+    def test_registered_name_comes_from_manifest_not_corpus(self):
+        from unittest import mock
+        import hle_registry_meta as meta
+        nid = 0x11111111
+        funcs = [self._synth_func("SynthAlpha", nid)]
+        manifest = self._synth_manifest_copy()
+        with mock.patch.object(meta, "KNOWN_NID_NAMES", {nid: "synthKnownName"}):
+            with mock.patch.object(import_audit, "_corpus_nid_names", return_value={nid: "synthCorpusName"}):
+                report = import_audit.classify_imports(funcs, manifest)
+        self.assertEqual(report["imports"][0]["name"], "synthDedicated")
+
+    def test_known_name_beats_corpus_name_for_missing(self):
+        from unittest import mock
+        import hle_registry_meta as meta
+        nid = 0x44444444
+        corpus_names = {nid: "synthCorpusName"}
+        known = {nid: "synthKnownName"}
+        funcs = [self._synth_func("SynthAlpha", nid)]
+        manifest = self._synth_manifest_copy()
+        with mock.patch.object(meta, "KNOWN_NID_NAMES", known):
+            with mock.patch.object(import_audit, "_corpus_nid_names", return_value=corpus_names):
+                report = import_audit.classify_imports(funcs, manifest)
+        self.assertEqual(report["imports"][0]["name"], "synthKnownName")
+
+    def test_rows_sorted_by_library_then_nid(self):
+        funcs = [
+            self._synth_func("SynthBeta", 0x00000003),
+            self._synth_func("SynthAlpha", 0x22222222),
+            self._synth_func("SynthAlpha", 0x11111111),
+        ]
+        manifest = self._synth_manifest_copy()
+        report = import_audit.classify_imports(funcs, manifest)
+        order = [(r["lib"], r["nid"]) for r in report["imports"]]
+        expected = [("SynthAlpha", "0x11111111"), ("SynthAlpha", "0x22222222")]
+        expected.append(("SynthBeta", "0x00000003"))
+        self.assertEqual(order, expected)
+
+    def test_libraries_sorted_by_name(self):
+        funcs = [
+            self._synth_func("SynthBeta", 0x33333333),
+            self._synth_func("SynthAlpha", 0x11111111),
+        ]
+        manifest = self._synth_manifest_copy()
+        report = import_audit.classify_imports(funcs, manifest)
+        self.assertEqual([lib["name"] for lib in report["libraries"]], ["SynthAlpha", "SynthBeta"])
+
+    def test_findings_redacts_every_address(self):
+        funcs = [self._synth_func("SynthAlpha", 0x11111111)]
+        manifest = self._synth_manifest_copy()
+        findings = ["run at 0x08901234 then 0x08905678 uncovered"]
+        report = import_audit.classify_imports(funcs, manifest, findings=findings)
+        self.assertEqual(report["findings"], ["run at <redacted> then <redacted> uncovered"])
+
+    def test_render_text_lists_duplicate_nids(self):
+        funcs = [
+            self._synth_func("SynthLibA", 0x0BADF00D),
+            self._synth_func("SynthLibB", 0x0BADF00D),
+        ]
+        manifest = self._synth_manifest_copy()
+        report = import_audit.classify_imports(funcs, manifest)
+        text = import_audit.render_text(report)
+        self.assertIn("duplicate NIDs imported by multiple libraries:", text)
+        self.assertIn("0x0badf00d: SynthLibA, SynthLibB", text)
+
+    def test_render_text_triages_fake_success(self):
+        funcs = [self._synth_func("SynthAlpha", 0x22222222)]
+        manifest = self._synth_manifest_copy()
+        report = import_audit.classify_imports(funcs, manifest)
+        text = import_audit.render_text(report)
+        self.assertIn("[fake_success] SynthAlpha 0x22222222 synthFake", text)
+
+    def test_render_text_unknown_name_label(self):
+        report = {
+            "summary": {"total": 1, "libraries": 1, "dedicated": 0,
+                        "controlled_unsupported": 0, "fake_success": 0, "missing": 1},
+            "libraries": [{"name": "SynthAlpha", "total": 1, "dedicated": 0,
+                           "controlled_unsupported": 0, "fake_success": 0, "missing": 1}],
+            "imports": [{"lib": "SynthAlpha", "nid": "0x44444444", "name": None,
+                         "classification": "missing", "handler": None, "status": None}],
+            "cross_library_duplicate_nids": [],
+            "findings": [],
+        }
+        text = import_audit.render_text(report)
+        self.assertIn("[missing] SynthAlpha 0x44444444 (unknown name)", text)
+
+    def test_dump_writes_sorted_json_with_trailing_newline(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "nested" / "report.json"
+            import_audit._dump({"b": 1, "a": 2}, path)
+            text = path.read_text(encoding="ascii")
+            self.assertTrue(text.endswith("\n"))
+            self.assertLess(text.index('"a"'), text.index('"b"'))
+
+    def test_main_prints_stdout_report_without_out_files(self):
+        import contextlib
+        import io
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            elf = Path(td) / "fixture.bin"
+            elf.write_bytes(build_import_elf(SIMPLE_LIBS))
+            manifest_path = Path(td) / "manifest.json"
+            manifest_path.write_text(json.dumps(SYNTH_MANIFEST), encoding="ascii")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = import_audit.main(["--elf", str(elf), "--manifest", str(manifest_path)])
+            self.assertEqual(rc, 0)
+            self.assertIn("PSP import-coverage audit", out.getvalue())
+
+    def test_main_summary_line_with_out_file(self):
+        import contextlib
+        import io
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            elf = Path(td) / "fixture.bin"
+            elf.write_bytes(build_import_elf(SIMPLE_LIBS))
+            out_json = Path(td) / "report.json"
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = import_audit.main(["--elf", str(elf), "--out", str(out_json)])
+            self.assertEqual(rc, 0)
+            self.assertIn("import_audit: 3 imports |", out.getvalue())
+            self.assertTrue(out_json.exists())
+
+    def test_main_with_addresses_flag_adds_stub(self):
+        import contextlib
+        import io
+        import tempfile
+        table = parse_import_table(build_import_elf(SIMPLE_LIBS))
+        expected_stub = f"0x{table.funcs[0].stub_addr:08x}"
+        with tempfile.TemporaryDirectory() as td:
+            elf = Path(td) / "fixture.bin"
+            elf.write_bytes(build_import_elf(SIMPLE_LIBS))
+            out_json = Path(td) / "report.json"
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = import_audit.main(["--elf", str(elf), "--out", str(out_json), "--with-addresses"])
+            self.assertEqual(rc, 0)
+            report = json.loads(out_json.read_text(encoding="ascii"))
+            self.assertIn("stub", report["imports"][0])
+            # After sorting by (lib, nid), first row is SynthAlpha 0x11111111.
+            self.assertEqual(report["imports"][0]["stub"], expected_stub)
+
+    def test_main_unreadable_elf_read_path_returns_one(self):
+        import contextlib
+        import io
+        import tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            elf = Path(td) / "fixture.bin"
+            elf.write_bytes(build_import_elf(SIMPLE_LIBS))
+            manifest_path = Path(td) / "manifest.json"
+            manifest_path.write_text(json.dumps(SYNTH_MANIFEST), encoding="ascii")
+            err = io.StringIO()
+            import import_audit as audit_module
+            failing = mock.patch.object(
+                audit_module, "_read_bounded",
+                side_effect=OSError("synthetic read failure"),
+            )
+            with failing, contextlib.redirect_stderr(err):
+                rc = import_audit.main(["--elf", str(elf), "--manifest", str(manifest_path)])
+            self.assertEqual(rc, 1)
+            self.assertIn("import_audit: cannot read", err.getvalue())
+
+    def test_main_manifest_build_failure_returns_one(self):
+        import contextlib
+        import io
+        import tempfile
+        from unittest import mock
+        import hle_manifest
+        with tempfile.TemporaryDirectory() as td:
+            elf = Path(td) / "fixture.bin"
+            elf.write_bytes(build_import_elf(SIMPLE_LIBS))
+            err = io.StringIO()
+            builder = mock.patch.object(
+                hle_manifest, "build_manifest",
+                side_effect=hle_manifest.ManifestError("synthetic manifest failure"),
+            )
+            with builder, contextlib.redirect_stderr(err):
+                rc = import_audit.main(["--elf", str(elf)])
+            self.assertEqual(rc, 1)
+            self.assertIn("import_audit:", err.getvalue())
+            self.assertIn("synthetic manifest failure", err.getvalue())
+
+    def test_main_exact_cap_size_is_accepted_by_stat_check(self):
+        import contextlib
+        import io
+        import tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            elf = Path(td) / "fixture.bin"
+            blob = build_import_elf(SIMPLE_LIBS)
+            elf.write_bytes(blob)
+            old = psp_import_table.MAX_FILE_SIZE
+            psp_import_table.MAX_FILE_SIZE = len(blob)
+            fake = mock.Mock()
+            fake.st_size = len(blob)
+            try:
+                out = io.StringIO()
+                stator = mock.patch.object(Path, "stat", return_value=fake)
+                with stator, contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    rc = import_audit.main(["--elf", str(elf)])
+            finally:
+                psp_import_table.MAX_FILE_SIZE = old
+            self.assertEqual(rc, 0)
+            self.assertIn("PSP import-coverage audit", out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
