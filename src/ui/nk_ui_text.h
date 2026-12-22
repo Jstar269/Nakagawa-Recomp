@@ -821,10 +821,8 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_SHOW_NEWS "Show news"
 #define NK_UI_EN_SETTINGS_SHOW_NEWS_SENTENCE "Get the latest information on Nakagawa Recomp!"
 /* The details line under it names the one host the opt-in contacts (docs/SETUP.md, the opt-in checklist). */
-#define NK_UI_EN_SETTINGS_SHOW_NEWS_DETAILS "Reads the news from raw.githubusercontent.com when you open About. " \
-    "GitHub receives your IP address."
-#define NK_UI_EN_SETTINGS_SHOW_NEWS_STORED_ON "Show news is on, but this version can't load the news. " \
-    "Switch it off so it stays off."
+#define NK_UI_EN_SETTINGS_SHOW_NEWS_DETAILS "Reads the news from raw.githubusercontent.com."
+#define NK_UI_EN_SETTINGS_SHOW_NEWS_STORED_ON "News isn't available in this version."
 #define NK_UI_EN_SETTINGS_ENHANCED "Enhanced"
 #define NK_UI_EN_SETTINGS_ENHANCED_LIBRARY_LEAD "Enhanced adds modern touches for every game, such as sharper textures and crisp system text. Games still run as released."
 #define NK_UI_EN_SETTINGS_ENHANCED_OPTIONS "Enhanced: options"

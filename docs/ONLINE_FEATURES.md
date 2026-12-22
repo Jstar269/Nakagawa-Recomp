@@ -45,7 +45,7 @@ the page shows the account row and skips the hint.
 | Switch or setting | Default | What it does |
 | --- | --- | --- |
 | Developer mode (`developer_mode`) | Off | Shows a local developer log. |
-| Show news (`online_news`) | Off | "Get the latest information on Nakagawa Recomp!", with the details line "Reads the news from raw.githubusercontent.com when you open About. GitHub receives your IP address." |
+| Show news (`online_news`) | Off | "Get the latest information on Nakagawa Recomp!", with the details line "Reads the news from raw.githubusercontent.com." |
 | `online_reports` | Off | Reserved for in-player reports. |
 | `news_area_version` | Written as `1` | Records the version of the news consent in this file. |
 
@@ -301,8 +301,8 @@ release date. [RetroAchievements announcement, December 6, 2026](https://retroac
 
 Built for v0.1.0 (#4897). **Show news** is off by default and has its own switch in Settings > Online and developer.
 Only a build with an HTTPS transport for it, Windows and Linux today, offers the switch (#5061). Elsewhere the row
-shows only while Show news is stored On, says that this version can't load the news, and turns it off; About shows no
-News card and the player makes no request.
+shows only while Show news is stored On, says that news isn't available in this version, and turns it off; About
+shows no News card and the player makes no request.
 
 - The first visit to **About** after turning Show news on or starting with it on starts one request.
   **Refresh** asks again. Turning the switch off clears the card and cancels any active fetch.
