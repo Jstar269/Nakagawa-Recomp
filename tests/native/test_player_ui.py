@@ -3900,6 +3900,21 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertIn("--help", completed.stderr)
                     self.assertNotIn("[PLAYER_UI_TEST] frame=", completed.stdout)
 
+    def test_a_misspelt_ui_test_option_fails_the_run(self) -> None:
+        """#3781: in the UI-test build an unknown --ui-test-* option is refused by name with exit
+        code 2, even in a start that opens the launcher. Failing before: it was ignored like any
+        unknown option, so a test with a typo in it ran the launcher and tested nothing."""
+        with tempfile.TemporaryDirectory(prefix=".player-ui-test-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            for args in (("--ui-test-evnets=QUIT",), ("--ui-test-screnshot", "shot.bmp"),
+                         ("--view=library", "--ui-test-")):
+                with self.subTest(args=args):
+                    completed = self.run_player_args(scratch, *args)
+                    self.assertEqual(completed.returncode, 2, completed.stdout + completed.stderr)
+                    name = next(arg for arg in args if arg.startswith("--ui-test-")).split("=")[0]
+                    self.assertIn(f"Unknown option: {name}.", completed.stderr)
+                    self.assertNotIn("[PLAYER_UI_TEST] frame=", completed.stdout)
+
     @staticmethod
     def library_notices(stdout: object) -> list[str]:
         """The library's notice line, word for word, each time a frame drew a new one."""
@@ -4165,6 +4180,24 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("[PLAYER_UI_TEST] pick_taken what=fonts main_thread=1", stdout)
         self.assertNotIn("main_thread=0", stdout)
 
+    def test_a_disc_picker_that_cannot_open_shows_a_card(self) -> None:
+        """#5055: when the desktop disc picker cannot open, its callback gets no file list.
+        The player shows a card that says so, with SDL's reason in the log and the details.
+        Failing before: the reason went to the console only and the library stayed as it was,
+        so pressing Choose a disc image seemed to do nothing."""
+        run = self.run_player(
+            "library", ("KEY_O", "WAIT_MS=100", "PICK_FAIL=No portal is available",
+                        "WAIT_VIEW=error,5000", "WAIT_MS=100"))
+        stdout = str(run["stdout"])
+        self.assertIn("[PLAYER_UI_TEST] pick_file answered", stdout)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[-1]["view"], "error", stdout)
+        self.assertEqual(frames[-1]["error"], "DISC_PICKER_FAILED", stdout)
+        self.assertEqual(frames[-1]["picker"], "0", "the answered picker is closed")
+        self.assertIn("DISC_PICKER_FAILED: the file picker could not open: No portal is available",
+                      str(run["stderr"]))
+
     def test_a_font_pick_of_several_documents_reaches_the_import_whole(self) -> None:
         """#4031: Android's picker answers Choose font files with several content://
         documents, and the launcher imported only the first. The regression build answers
@@ -4193,7 +4226,14 @@ class NativePlayerUiTests(unittest.TestCase):
 
         Keep everything and Esc go back to Settings with nothing moved. Reset
         renames this run's scratch user data folders to "-backup-<stamp>" and
-        quits; the test build skips starting the fresh copy and says so."""
+        quits; the test build skips starting the fresh copy and says so.
+
+        #5100: Reset also deletes the RetroAchievements sign-in token, where the PC has a
+        credential store (Windows). In this build the delete goes to the run's own store
+        (player_ui_test_credential_delete), never the PC's.
+
+        Failing before: the reset called nk_platform_credential_delete itself, so on Windows
+        this test deleted the token of the PC that ran it and the run's store saw no delete."""
         keep = self.run_player("factory-reset", ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100"))
         self.assert_next_ui_active(keep["stdout"])
         frames = keep["frames"]
@@ -4202,9 +4242,11 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(self.focus_trail(keep)[0], str(0x4517), "Keep everything has focus")
         self.assertEqual(self.screens(keep)[-1][0], "settings")
         self.assertNotIn("Factory reset: moved", keep["stdout"])
+        self.assertNotIn("ach_credential delete", keep["stdout"])
         escape = self.run_player("factory-reset", ("WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100"))
         self.assertEqual(self.screens(escape)[-1][0], "settings", "Esc goes back to Settings")
         self.assertNotIn("Factory reset: moved", escape["stdout"])
+        self.assertNotIn("ach_credential delete", escape["stdout"])
 
         reset = self.run_player("factory-reset",
                                 ("WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=50", "KEY_RETURN",
@@ -4217,6 +4259,10 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertRegex(after, r"-backup-\d{8}-\d{6}(-\d+)?$")
             self.assertTrue(after.startswith(before), (before, after))
         self.assertIn("[PLAYER_UI_TEST] factory_reset restart=skipped", stdout)
+        self.assertEqual(stdout.count("[PLAYER_UI_TEST] ach_credential delete=1"),
+                         1 if sys.platform == "win32" else 0,
+                         "the token is deleted once, from the run's own store, where the PC "
+                         "has a credential store")
 
     def test_factory_reset_view_refuses_an_explicit_data_root(self) -> None:
         refused = self.run_player("factory-reset", dedicated_data_root=True)
@@ -4799,6 +4845,7 @@ class NativePlayerUiTests(unittest.TestCase):
         "online_play": str(0x456C), "online_play_toggle": str(0x456D),
         "online_play_preset": str(0x456E), "online_play_server": str(0x456F),
         "online_play_port": str(0x4567), "local_play_toggle": str(0x4710),
+        "discord": str(0x4556),
         "cover_art": str(0x4563), "refresh_cover_art": str(0x4564),
         "build_cache": str(0x451A), "share_libraries": str(0x451B),
         "build_speed": str(0x4555),
@@ -6356,13 +6403,16 @@ class NativePlayerUiTests(unittest.TestCase):
     # run arguments, NK_UI_TEST_ACHIEVEMENTS). Each is taken at both window sizes and text sizes.
     # On Settings the focus ends on Back, past the Achievements rows: at Larger text the page
     # scrolls to show the focused control, and Back brings the last row's sentence into view.
+    # Down stops at Back, so TO_ONLINE_BACK presses it more often than the page has rows: how many
+    # there are depends on the platform and the settings (#4861).
+    TO_ONLINE_BACK = TO_ONLINE_PAGE + ("KEY_DOWN",) * 20
     RA_SCREENSHOTS: tuple[tuple[str, str, tuple[str, ...], dict[str, object], str], ...] = (
-        ("ra-settings-off", "settings", TO_ONLINE_PAGE + ("KEY_DOWN",) * 9, {}, ""),
-        ("ra-settings-on-sign-in", "settings", TO_ONLINE_PAGE + ("KEY_DOWN",) * 10,
+        ("ra-settings-off", "settings", TO_ONLINE_BACK, {}, ""),
+        ("ra-settings-on-sign-in", "settings", TO_ONLINE_BACK,
          {"settings": {"achievements_enabled": True}}, ""),
-        ("ra-settings-signed-in", "settings", TO_ONLINE_PAGE + ("KEY_DOWN",) * 10,
+        ("ra-settings-signed-in", "settings", TO_ONLINE_BACK,
          {"settings": {"achievements_enabled": True}}, "signed-in"),
-        ("ra-settings-cheats-off", "settings", TO_ONLINE_PAGE + ("KEY_DOWN",) * 10,
+        ("ra-settings-cheats-off", "settings", TO_ONLINE_BACK,
          {"settings": {"achievements_enabled": True, "cheats": True}}, "signed-in"),
         # A game's page is scrolled by the wheel to its RetroAchievements card (RA_TITLE_WHEEL).
         ("ra-title-list", "library", OPEN_TITLE,
@@ -6424,6 +6474,32 @@ class NativePlayerUiTests(unittest.TestCase):
                         shown = self.achievements_lines(run, "title")
                         self.assertTrue(shown and shown[-1].startswith(disc), (picture, shown))
                         self.assertFalse(self.enhanced_pages(run), (picture, "left the page"))
+
+    def test_next_ui_achievements_screenshot_routes_reach_back(self) -> None:
+        """#4861: each Settings route in RA_SCREENSHOTS passes the Achievements rows and ends on
+        Back. The screenshot run checks that only when it is asked for, so this walks the same
+        routes without screenshots, at both text sizes, without and with the Discord status row,
+        which shows only where the build has it or while it is stored On. Off Windows the
+        Achievements switch shows only while it is stored On, so the route with it off is left out.
+
+        Failing before: with the Discord status row the counted routes ended one row short, on
+        the cheat database."""
+        for name, view, events, kwargs, fixture in self.RA_SCREENSHOTS:
+            settings: dict[str, object] = dict(kwargs.get("settings", {}))  # type: ignore[call-overload]
+            if view != "settings" or (os.name != "nt" and "achievements_enabled" not in settings):
+                continue
+            env = {"NK_UI_TEST_ACHIEVEMENTS": fixture} if fixture else None
+            for text_size in sorted({size for _, _, size in self.RA_WINDOWS}):
+                for discord in (False, True):
+                    with self.subTest(route=name, text_size=text_size, discord=discord):
+                        run = self.next_ui_run(
+                            view, events + ("WAIT_MS=250",), env_extra=env,
+                            settings={**settings, "text_size": text_size, "discord_presence": discord})
+                        trail = self.focus_trail(run)
+                        self.assertEqual(trail[-1], self.SETTINGS_FOCUS["back"], trail)
+                        self.assertIn(self.SETTINGS_ACHIEVEMENTS, trail)
+                        if discord:
+                            self.assertIn(self.SETTINGS_FOCUS["discord"], trail)
 
     def test_next_ui_motion_tab_changes_frame_pacing(self) -> None:
         """Frame pacing keeps its fps_cap values under Enhanced > Motion: E moves from Picture
@@ -7042,6 +7118,29 @@ class NativePlayerUiTests(unittest.TestCase):
                          [self.ENHANCED_PART_KEYS[part] for part in flattened],
                          "the page reports a value for every part, in the same order")
 
+    def test_next_ui_enhanced_wide_picture_shape_row_only_when_wide_on(self) -> None:
+        """#4966: Picture shape appears right under Widescreen only when Widescreen is on."""
+        off_run = self.next_ui_run(
+            "settings", self.OPEN_ENHANCED,
+            settings={"enhanced": {"default": "enhanced", "wide": "off"}},
+        )
+        self.assertNotIn("wideshape", self.enhanced_layouts(off_run)[-1]["groups"])
+        self.assertNotIn("wideshape", self.enhanced_pages(off_run)[-1])
+        on_run = self.next_ui_run(
+            "settings",
+            self.OPEN_ENHANCED + ("KEY_DOWN", "WAIT_MS=50") * 5 +
+            ("KEY_RIGHT", "WAIT_MS=80", "KEY_RIGHT", "WAIT_MS=80", "KEY_ESCAPE", "WAIT_MS=120"),
+            settings={"enhanced": {"default": "enhanced", "wide": "fill"}},
+        )
+        self.assertIn("Picture:af,wide,wideshape,", self.enhanced_layouts(on_run)[-1]["groups"])
+        pages = self.enhanced_pages(on_run)
+        self.assertEqual([page["wideshape"] for page in pages], ["Adaptive", "16:9", "21:9"])
+        saved = on_run["settings"]
+        assert isinstance(saved, dict)
+        enhanced = saved.get("enhanced")
+        assert isinstance(enhanced, dict)
+        self.assertEqual(enhanced.get("wideshape"), "21:9")
+
     def test_next_ui_enhanced_focus_reaches_every_option_and_changes_left_right(self) -> None:
         """Each row of a tab is one stop. With the keyboard, Down from Graphics preset is Play
         mode, then the active tab, then that tab's rows from the top, each once and in the order
@@ -7102,7 +7201,7 @@ class NativePlayerUiTests(unittest.TestCase):
             "fps_cap": -1,
             "graphics_preset": "custom",
             "enhanced": {
-                "default": "enhanced", "af": "16", "wide": "off", "upscale": "off",
+                "default": "enhanced", "af": "16", "wide": "off", "wideshape": "adaptive", "upscale": "off",
                 "texpack": "off", "twin": "off", "ssaa": "off", "mips": "off",
                 "texscale": "off", "smart2d": "off", "depth": "off", "text": "off",
                 "smooth": "off",
@@ -13518,8 +13617,11 @@ class FirstRunRouteTests(unittest.TestCase):
         )
 
     def test_window_startup_failures_report_the_error_and_show_a_box(self) -> None:
+        """Each of the three failures shows its own box, and each box says what to do if it keeps
+        happening (#5055). Failing before: one sentence, a graphics driver update, for all three."""
         # No script or capture on an interactive start. The dummy video driver
         # keeps even the successful CreateWindow off the desktop.
+        messages = {}
         for operation, failure in (
             ("SDL_Init", {"SDL_VIDEO_DRIVER": "missing-video-driver"}),
             ("SDL_CreateWindow", {"NK_UI_TEST_WINDOW_FAIL": "1"}),
@@ -13532,12 +13634,16 @@ class FirstRunRouteTests(unittest.TestCase):
                     env_extra={"SDL_VIDEO_DRIVER": "dummy", "SR_WINDOW_HIDDEN": "1", **failure})
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertRegex(result.stderr, rf"(?m)^{operation} failed: \S.*$")
-                self.assertEqual(
-                    [line for line in result.stderr.splitlines() if "DIALOG_HIDDEN" in line],
-                    ["[PLAYER] DIALOG_HIDDEN (SR_WINDOW_HIDDEN is set, so no box opened): "
-                     "Nakagawa Recomp can't start: Nakagawa can't open its window. "
-                     "Update your graphics driver, then start it again. [answered: OK]"],
-                    result.stderr)
+                boxes = [line for line in result.stderr.splitlines() if "DIALOG_HIDDEN" in line]
+                self.assertEqual(len(boxes), 1, result.stderr)
+                box = re.fullmatch(
+                    r"\[PLAYER\] DIALOG_HIDDEN \(SR_WINDOW_HIDDEN is set, so no box opened\): "
+                    r"Nakagawa Recomp can't start: (.+) \[answered: OK\]", boxes[0])
+                self.assertIsNotNone(box, boxes[0])
+                assert box is not None
+                self.assertIn("If it keeps happening, report it", box[1])
+                messages[operation] = box[1]
+        self.assertEqual(len(set(messages.values())), 3, messages)
 
     def test_window_startup_failure_stays_quiet_for_captures_and_scripts(self) -> None:
         for option in ("--screenshot", "--ui-test-events=CLOSE"):
@@ -13552,26 +13658,39 @@ class FirstRunRouteTests(unittest.TestCase):
                 self.assertNotIn("DIALOG_HIDDEN", result.stderr)
 
     def test_window_startup_failure_stays_quiet_for_headless_launch(self) -> None:
-        for experimental in (False, True):
-            with self.subTest(experimental=experimental), tempfile.TemporaryDirectory(dir=ROOT) as tmp:
-                scratch = Path(tmp)
-                args = ["--headless-launch"]
-                if experimental:
-                    iso = scratch / "experimental.iso"
-                    executable = build_plain_mips_elf() + bytes(i % 251 for i in range(70000))
-                    create_test_iso_with_executables(
-                        iso, executable, disc_id="ULUS99998", title="Experimental Fixture")
-                    args = [f"--iso={iso}", "--launch-now", *args]
-                result = self.run_route(
-                    scratch, args, env_extra={"SDL_VIDEO_DRIVER": "dummy",
-                                              "SDL_RENDER_DRIVER": "missing-render-driver",
-                                              "SR_WINDOW_HIDDEN": "1"})
-                self.assertEqual(result.returncode, 1, result.stderr)
-                if experimental:
-                    self.assertIn("EXPERIMENTAL_LAUNCH_UNAVAILABLE", result.stderr)
-                self.assertIn("SDL_CreateRenderer failed: missing-render-driver not available",
-                              result.stderr.splitlines())
-                self.assertNotIn("DIALOG_HIDDEN", result.stderr)
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            result = self.run_route(
+                scratch, ["--headless-launch"],
+                env_extra={"SDL_VIDEO_DRIVER": "dummy",
+                           "SDL_RENDER_DRIVER": "missing-render-driver",
+                           "SR_WINDOW_HIDDEN": "1"})
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("SDL_CreateRenderer failed: missing-render-driver not available",
+                          result.stderr.splitlines())
+            self.assertNotIn("DIALOG_HIDDEN", result.stderr)
+
+    def test_headless_experimental_refusal_exits_without_the_launcher(self) -> None:
+        """#4901: a --launch-now --headless-launch run that refuses an Experimental disc ends
+        there with exit code 3, the code for a disc staging cannot set up. Failing before: it
+        went on to open the launcher, which the renderer failure here ends with exit code 1."""
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            iso = scratch / "experimental.iso"
+            executable = build_plain_mips_elf() + bytes(i % 251 for i in range(70000))
+            create_test_iso_with_executables(
+                iso, executable, disc_id="ULUS99998", title="Experimental Fixture")
+            result = self.run_route(
+                scratch, [f"--iso={iso}", "--launch-now", "--headless-launch"],
+                env_extra={"SDL_VIDEO_DRIVER": "dummy",
+                           "SDL_RENDER_DRIVER": "missing-render-driver",
+                           "SR_WINDOW_HIDDEN": "1"})
+            self.assertEqual(result.returncode, 3, result.stderr)
+            self.assertIn("EXPERIMENTAL_LAUNCH_UNAVAILABLE", result.stderr)
+            self.assertNotIn("SDL_Init failed", result.stderr)
+            self.assertNotIn("SDL_CreateRenderer failed", result.stderr)
+            self.assertNotIn("DIALOG_HIDDEN", result.stderr)
+            self.assertEqual(library_disc_ids(scratch), [], "the refused disc was not added")
 
     def test_bad_startup_iso_opens_error_card_and_keeps_launcher_running(self) -> None:
         with tempfile.TemporaryDirectory(prefix=".first-run-invalid-iso-", dir=ROOT) as tmp:
