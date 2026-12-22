@@ -720,6 +720,18 @@ repeat the qualified inputs from the same starting state with normal real-time p
 both landmarks each time, in Authentic and in Ace where the title has a timing package. Use the
 [guarded benchmark runs from #2574, stage 4](https://github.com/Jstar269/Nakagawa-Recomp/issues/2574).
 
+One command does the paced runs. Prepare its
+[private plan](DEBUGGING.md#the-release-baseline-in-one-command-2750) before release day, and check it
+against the candidate without `--baseline-out`. Then leave the PC idle and start:
+
+```powershell
+python tools/perf_attribution.py --release-baseline <private plan.json> --candidate <full candidate commit> `
+    --baseline-out <private folder>
+```
+
+It refuses an invalid run by name, repeats it where that can help, and prints the table rows for the compatibility
+document and the lines for the release notes. Each row says how many runs were refused. The replay check of both landmarks above stays a separate step.
+
 For each title and mode, match the flip observations and wall-clock intervals from the same
 paced run to both guarded edges. Preserve the order of events that share a VBlank. The ordered
 `SR_PRESENT_TRACE` log can place observed flips relative to the guard records, and the matching
