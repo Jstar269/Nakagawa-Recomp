@@ -7898,6 +7898,37 @@ class ClusterFuzzLiteWiringTests(unittest.TestCase):
         self.assertIn("  workflow_dispatch:", on_text)
         self.assertIn("mode: ${{ github.event_name == 'pull_request' && 'code-change' || 'batch' }}", self.text)
 
+    def test_a_hang_ends_at_a_step_limit_and_fails_the_check(self) -> None:
+        """#5444: a hung artifact lookup in `Build fuzzers` ran to the job's old 20-minute limit."""
+        block = "\n".join(_workflow_job_blocks("clusterfuzzlite.yml")["nk-json"])
+        steps = {name: _named_step(block, name) for name in re.findall(r"(?m)^ {6}- name: (.+)$", block)}
+        self.assertEqual(len(steps), len(re.findall(r"(?m)^ {6}- ", block)), "every step has a name")
+        limits = {}
+        for name, step in steps.items():
+            found = re.findall(r"(?m)^ {8}timeout-minutes: (\d+)$", step)
+            self.assertEqual(len(found), 1, f"{name}: expected one step-level timeout-minutes")
+            limits[name] = int(found[0])
+        self.assertEqual(limits, {"Build fuzzers": 6, "Run changed-code fuzzing": 8})
+        job_limits = [int(value) for value in re.findall(r"(?m)^ {4}timeout-minutes: (\d+)$", block)]
+        self.assertEqual(job_limits, [16])
+        self.assertGreaterEqual(job_limits[0], sum(limits.values()))
+        # The fuzzing step's limit leaves room for the longest configured run.
+        seconds = re.findall(r"(?m)^ {10}fuzz-seconds: .*&& (\d+) \|\| (\d+) \}\}$", block)
+        self.assertEqual(len(seconds), 1)
+        self.assertGreater(limits["Run changed-code fuzzing"] * 60, max(int(value) for value in seconds[0]))
+        # A limit that is reached must turn the check red.
+        self.assertNotIn("continue-on-error", self.text)
+        self.assertNotIn("dry-run", self.text)
+
+    def test_the_build_skips_the_coverage_lookup(self) -> None:
+        # Nothing here uploads a coverage report, so the lookup can only find nothing or hang.
+        # It would choose between targets, and there is one: a second one reopens the choice.
+        block = "\n".join(_workflow_job_blocks("clusterfuzzlite.yml")["nk-json"])
+        self.assertIn("\n          keep-unaffected-fuzz-targets: true\n", _named_step(block, "Build fuzzers"))
+        self.assertNotRegex(self.text, r"(?m)^\s*(mode|sanitizer): .*coverage")
+        build = (ROOT / ".clusterfuzzlite" / "build.sh").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r'-o "\$OUT/([^"]+)"', build), ["nk_json_fuzzer"])
+
     def test_the_check_is_not_a_trust_verdict_producer(self) -> None:
         # A pull request that does not start it must not be left waiting on it.
         verdict = (ROOT / "tools" / "ci_trust_verdict.py").read_text(encoding="utf-8")
