@@ -974,7 +974,9 @@ class TestReleaseBaseline(_FlipFixture):
         self.package = self.root / "package"
         self.package.mkdir()
         (self.package / "game.exe").write_bytes(b"synthetic runtime")
+        (self.package / "game_image.bin").write_bytes(b"synthetic image")
         self.facts = {"cpu": "CPU X", "os": "Windows 11 build 1.2", "driver": "31.0", "display": "2560x1440 at 120 Hz"}
+        self.recorded = {"game.exe": self.runtime_sha}
         self.record: dict[str, Any] = {
             "title": {"display_name": "Synthetic Tennis"},
             "title_input_identity": {"disc": {"id": "TEST00001", "region": "NA", "disc_version": "1.01"}},
@@ -987,7 +989,7 @@ class TestReleaseBaseline(_FlipFixture):
         self.arm: dict[str, Any] = {
             "game": "Synthetic Tennis", "disc": "TEST-00001 1.01", "mode": "Authentic", "route": "three points",
             "package": "package", "pad": "planned.route", "arguments": ["--root", "{run}/memstick", "{package}"],
-            "window": [2, 5], "exit_at_vblank": 900, "env": {"SR_WINDOW_HIDDEN": "1", "SR_DATAROOT": "{run}/memstick",
+            "window": [2, 5], "exit_at_vblank": 900, "env": {"SR_WINDOW_HIDDEN": "1", "SR_MEMSTICK": "{run}/memstick",
                                                              "SR_BOOT_PATH": "disc0:/PSP_GAME/SYSDIR/EBOOT.BIN"},
             "timeout_seconds": 60, "seed": "seed",
         }
@@ -997,12 +999,23 @@ class TestReleaseBaseline(_FlipFixture):
         self.launches: list[tuple[list[str], dict[str, str]]] = []
         # One entry per launch: the changes to that run. The first launch is the unmeasured warm-up.
         self.script: list[dict[str, Any]] = []
+        self.caches: list[str] = []  # What each launch found in its pipeline cache.
 
     def fake_run(self, command: list[str], package: Path, env: dict[str, str], timeout: int,
                  cwd: Path) -> dict[str, Any]:
         self.launches.append((command, env))
         self.assertEqual(package, self.package.resolve())
-        self.assertTrue(Path(env["SR_USER_DATA_ROOT"]).is_dir())
+        # Like the real one, it saves on its Memory Stick, in its registry and in its pipeline cache.
+        self.assertEqual({path.name for path in Path(env["SR_MEMSTICK"]).iterdir()},
+                         {path.name for path in (self.root / "seed" / "memstick").iterdir()})
+        self.assertFalse(Path(env["SR_SYSTEM_REGISTRY"]).exists() or Path(env["SR_FSDIR"]).exists())
+        self.assertEqual([path.name for path in Path(env["SR_USER_DATA_ROOT"]).iterdir()], ["cache"])
+        (Path(env["SR_MEMSTICK"]) / "new-save").write_text("x", encoding="utf-8")
+        Path(env["SR_SYSTEM_REGISTRY"]).parent.mkdir()
+        Path(env["SR_SYSTEM_REGISTRY"]).write_text("{}", encoding="utf-8")
+        pipelines = Path(env["SR_USER_DATA_ROOT"]) / "cache" / "gegpu" / "gpu.bin"
+        self.caches.append(pipelines.read_text(encoding="utf-8") if pipelines.exists() else "")
+        pipelines.write_text(f"run {len(self.launches)}", encoding="utf-8")
         # Every run starts from the seed, not from what the last one left.
         self.assertEqual((cwd / "memstick" / "save").read_text(encoding="utf-8"), "start")
         (cwd / "memstick" / "save").write_text("played", encoding="utf-8")
@@ -1020,6 +1033,11 @@ class TestReleaseBaseline(_FlipFixture):
 
     def job(self, *, check: bool = False) -> tuple[int, str, str]:
         (self.package / "package.json").write_text(json.dumps(self.record), encoding="utf-8")
+        self.recorded.setdefault("game_image.bin", hashlib.sha256(b"synthetic image").hexdigest())
+        self.recorded["package.json"] = hashlib.sha256((self.package / "package.json").read_bytes()).hexdigest()
+        (self.package / "completion-manifest.json").write_text(json.dumps(
+            {"artifacts": [{"path": path, "sha256": digest} for path, digest in self.recorded.items() if digest]}),
+            encoding="utf-8")
         plan = self.root / "plan.json"
         plan.write_text(json.dumps(self.plan), encoding="utf-8")
         args = ["--release-baseline", str(plan), "--candidate", self.COMMIT]
@@ -1079,8 +1097,9 @@ class TestReleaseBaseline(_FlipFixture):
             "SR_PERF_FRAMES": str(Path(run) / "frames.csv"), "SR_PERF_WINDOWS": "2-5",
             "SR_PADSCRIPT": str(self.route.resolve()), "SR_EXIT_AT_VBLANK": "900", "SR_NOVBPACE": "0",
             "SR_EXPERIMENTAL_60HZ": "0", "SR_ACE": "off",
-            "SR_USER_DATA_ROOT": str(Path(run).parent / "user-data"),
-            "SR_WINDOW_HIDDEN": "1", "SR_DATAROOT": f"{run}/memstick",
+            "SR_USER_DATA_ROOT": str(Path(run) / "user-data"), "SR_FSDIR": str(Path(run) / "fs"),
+            "SR_SYSTEM_REGISTRY": str(Path(run) / "registry" / "system.json"),
+            "SR_WINDOW_HIDDEN": "1", "SR_MEMSTICK": f"{run}/memstick",
             "SR_BOOT_PATH": "disc0:/PSP_GAME/SYSDIR/EBOOT.BIN"})
 
     def test_every_invalid_run_is_refused_by_name(self) -> None:
@@ -1107,7 +1126,7 @@ class TestReleaseBaseline(_FlipFixture):
             ("cold pipeline cache", "CACHE_COLD", swap(5, "loaded 4096 bytes (gpu.bin)", "none yet (gpu.bin)")),
             ("no GPU line", "MEASUREMENT_REFUSED", {"lines": good[1:]}),
             ("no window size", "SETTINGS_UNKNOWN", {"lines": [*good[:2], *good[3:]]}),
-            ("fullscreen toggled", "SETTINGS_UNKNOWN", insert(6, "sdl3vk: fullscreen on")),
+            ("fullscreen toggled", "SETTINGS_CHANGED", insert(6, "sdl3vk: fullscreen on")),
             ("VSync changed", "MEASUREMENT_REFUSED",
              insert(6, "sdl3vk: swapchain recreated: present mode MAILBOX (VSync off; x); surface offers FIFO")),
             ("log cut in the window", "TRACE_INCOMPLETE", {"lines": good[:end]}),
@@ -1195,6 +1214,72 @@ class TestReleaseBaseline(_FlipFixture):
         self.assertIn("| 1 accepted, 0 refused; 6 more under another plan |", out)
         self.assertEqual(len(list(self.out.glob("*/baseline.json"))), 2)
 
+    def test_each_run_starts_from_the_seed_and_only_the_pipeline_cache_is_handed_on(self) -> None:
+        self.plan["runs"] = 2
+        self.assertEqual(self.job()[0], 0)
+        self.assertEqual(self.caches, ["", "run 1", "run 2"])
+        for name, value in (
+                ("SR_MEMSTICK", None), ("SR_MEMSTICK", ""), ("SR_MEMSTICK", "memstick"),
+                ("SR_MEMSTICK", str(self.root)), ("SR_MEMSTICK", "{package}/memstick"), ("SR_MEMSTICK", "{run}"),
+                ("SR_MEMSTICK", "{run}/../memstick"), ("SR_MEMSTICK", "x{run}/memstick"),
+                ("SR_SAVES_CLAIMS", str(self.root)), ("SR_CODE_CAPTURE", "captured"), ("SR_NOT_KNOWN", "{package}/x")):
+            env = {key: text for key, text in {**self.arm["env"], name: value}.items() if text is not None}
+            with self.subTest(name=name, value=value), mock.patch.dict(self.arm, {"env": env}):
+                status, out, err = self.job(check=True)
+                self.assertEqual((status, out), (2, ""))
+                self.assertIn(f"{name} needs a place below {{run}}/", err)
+        # A copy that is not the seed never starts.
+        self.launches, self.out, copytree = [], self.root / "bad-copy", perf_attribution.shutil.copytree
+
+        def careless(source: Path, target: Path, *args: Any, **options: Any) -> Any:
+            result = copytree(source, target, *args, **options)
+            (Path(target) / "left-over").write_text("x", encoding="utf-8")
+            return result
+
+        with mock.patch.object(perf_attribution.shutil, "copytree", careless):
+            status, out, err = self.job()
+        self.assertEqual((status, out, self.launches), (1, "", []))
+        self.assertIn("refused INPUT_CHANGED: the run's folder is not a copy of the seed", err)
+
+    def test_every_file_the_package_records_is_compared_before_each_launch(self) -> None:
+        image = self.package / "game_image.bin"
+        real, self.plan["runs"] = self.fake_run, 2
+
+        def change_after_the_first(*args: Any) -> dict[str, Any]:
+            result = real(*args)
+            if len(self.launches) == 2:
+                image.write_bytes(b"synthetic imagE")
+            return result
+
+        with mock.patch.object(self, "fake_run", change_after_the_first):
+            status, out, err = self.job()
+        self.assertEqual((status, out, len(self.launches)), (1, "", 2))
+        self.assertIn("run-02: refused WRONG_BUILD: game_image.bin is not the file", err)
+        self.assertIn("error: WRONG_BUILD: game_image.bin", self.job(check=True)[2])
+        image.write_bytes(b"synthetic image")
+        self.assertEqual(self.job(check=True)[0], 0)
+        for change, said in (({"game_image.bin": ""}, "lacks game_image.bin"), ({"../plan.json": "0"}, "../plan.json"),
+                             ({"modules/a.prx": "0"}, "modules/a.prx")):
+            with self.subTest(said), mock.patch.dict(self.recorded, change):
+                err = self.job(check=True)[2]
+                self.assertIn("error: WRONG_BUILD: ", err)
+                self.assertIn(said, err)
+
+    def test_runs_without_a_launch_record_stop_the_job(self) -> None:
+        self.assertEqual(self.job()[0], 0)
+        record = self.out / "launches.jsonl"
+        lines = record.read_text(encoding="utf-8")
+        self.plan["runs"] = 2
+        for text in ("", lines.splitlines()[0] + "\n"):
+            record.write_text(text, encoding="utf-8")
+            status, out, err = self.job()
+            self.assertEqual((status, out, len(self.launches)), (2, "", 2))
+            self.assertIn("error: CAPTURE_CHANGED: ", err)
+        record.unlink()
+        self.assertIn("error: CAPTURE_CHANGED: ", self.job()[2])
+        record.write_text(lines, encoding="utf-8")
+        self.assertIn("| 2 accepted, 0 refused; 1 more under another plan |", self.job()[1])
+
     def test_a_changed_starting_state_is_never_mixed(self) -> None:
         save = self.root / "seed" / "memstick" / "save"
         self.plan["runs"] = 2
@@ -1281,21 +1366,29 @@ class TestReleaseBaseline(_FlipFixture):
         status, out, _ = self.job(check=True)
         self.assertEqual((status, self.launches), (0, []))
         self.assertIn("nothing was launched", out)
-        for where, change in (
-                (self.plan, {"runs": 0}), (self.plan, {"extra": 1}), (self.plan, {"release": "a | b"}),
-                (self.arm, {"route": "C:\\captures"}), (self.arm, {"route": "/srv/someone/x"}),
-                (self.arm, {"route": "from /run/media/someone/x"}), (self.arm, {"arguments": ["{package}/none.bin"]}),
-                (self.arm, {"env": {"PSP_ISO": str(self.root / "none.iso")}}), (self.arm, {"ace": "v1;tier=ace"}),
-                *((self.arm, {"env": {name: "1"}}) for name in (
-                    "SR_RECORD", "SR_REPLAY", "SR_LOADSTATE", "SR_EXIT_AT_VBLANK", "SR_ACE", "SR_PERF_FRAMES")),
-                (self.arm, {"mode": "Ace"}), (self.arm, {"timing_package": "pkg.60"}), (self.arm, {"window": [5, 2]}),
-                (self.arm, {"exit_at_vblank": 0}),
-                (self.arm, {"env": {"SR_CHEATS": "1"}}), (self.arm, {"env": {"SR_DETERMINISTIC_CLOCK": "1"}}),
-                (self.arm, {"pad": "missing.route"}), (self.plan, {"arms": [self.arm, self.arm]})):
+        good = self.arm["env"]
+        for where, change, said in (
+                (self.plan, {"runs": 0}, "1 to 20 runs"), (self.plan, {"extra": 1}, "needs exactly"),
+                (self.plan, {"release": "a | b"}, "plan.release"), (self.arm, {"route": "C:\\captures"}, ".route"),
+                (self.arm, {"route": "/srv/someone/x"}, ".route"),
+                (self.arm, {"route": "from /run/media/someone/x"}, ".route"),
+                (self.arm, {"arguments": ["{package}/none.bin"]}, "none.bin does not exist"),
+                (self.arm, {"env": {**good, "PSP_ISO": str(self.root / "none.iso")}}, "none.iso does not exist"),
+                (self.arm, {"ace": "v1;tier=ace"}, "mode is"), (self.arm, {"mode": "Ace"}, "mode is"),
+                (self.arm, {"timing_package": "pkg.60"}, "mode is"), (self.arm, {"window": [5, 2]}, ".window"),
+                (self.arm, {"exit_at_vblank": 0}, "exit_at_vblank"), (self.arm, {"pad": "missing.route"}, "pad route"),
+                (self.plan, {"arms": [self.arm, self.arm]}, "twice"),
+                *((self.arm, {"env": {**good, name: value}}, f"{name} is set by the baseline itself")
+                  for name, value in (("SR_CHEATS", "1"), ("SR_DETERMINISTIC_CLOCK", "1"), ("SR_RECORD", "{run}/x"),
+                                      ("SR_REPLAY", "{run}/x"), ("SR_LOADSTATE", "{run}/x"),
+                                      ("SR_EXIT_AT_VBLANK", "1"), ("SR_ACE", "off"), ("SR_PERF_FRAMES", "{run}/x"),
+                                      ("SR_USER_DATA_ROOT", "{run}/x"), ("SR_SYSTEM_REGISTRY", "{run}/x"),
+                                      ("SR_FSDIR", "{run}/fs"), ("SR_NICKNAME", "someone")))):
             with self.subTest(change), mock.patch.dict(where, change):
                 status, out, err = self.job(check=True)
                 self.assertEqual((status, out), (2, ""))
                 self.assertIn("error: PLAN_INVALID: ", err)
+                self.assertIn(said, err)
 
     def test_captures_never_go_into_a_checkout(self) -> None:
         self.out = ROOT / "docs" / "captures"

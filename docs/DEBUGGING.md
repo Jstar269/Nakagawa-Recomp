@@ -342,8 +342,9 @@ driver and the display from Windows, so it accepts no run on another system.
 
 Keep one output folder for a candidate. Every launch is recorded in its `launches.jsonl` before it starts and stays
 in the count, whatever becomes of it. After an interruption, the same command goes on with the same baseline. A
-changed plan, route, executable or seed starts another baseline in a folder of its own, and its row says how many
-runs were made under other plans. Runs in another output folder are not known to the tool.
+changed plan, route, package or seed starts another baseline in a folder of its own, and its row says how many
+runs were made under other plans. A run folder that `launches.jsonl` does not name stops the job. Runs in another
+output folder are not known to the tool.
 
 The plan is private JSON. A package runs in its own folder, as the player starts it, so an `env` value needs an
 absolute path or a placeholder. The plan's own relative paths start at the plan's folder. In `arguments` and
@@ -371,7 +372,10 @@ absolute path or a placeholder. The plan's own relative paths start at the plan'
 - `window` is the route's first and last landmark, as step ordinals. Each must be a step that proves the landmark.
 - `exit_at_vblank` ends the run, because a finished route leaves the game running. Choose a VBlank safely after the
   route's `ROUTE_OK` line. A route still running then is refused.
-- Every folder the game writes to must be below `{run}`. Anything else would carry over from run to run.
+- No run starts from what another one wrote. `SR_MEMSTICK` is required and is a folder below `{run}/`. So is every
+  other path in `env`, except the ones a run only reads: the disc image, the data, font, module, table, texture pack
+  and UI folders, and the keyboard script. The tool gives each run its own data folder, registry and `SR_FSDIR`. The
+  runs of an arm hand on one thing, the GPU renderer's pipeline cache.
 - The row publishes `release`, `game`, `disc`, `mode`, `route`, `timing_package`, `ace` and every `env` value
   without a slash, which marks a path. The rest of the plan stays private.
 - The row's PC and settings come from Windows and from the run: processor, GPU, driver, Windows build, the primary
@@ -384,16 +388,16 @@ runs gets no row, and the exit status is 1. The refusals:
 
 | Name | The run is refused because |
 | --- | --- |
-| `WRONG_GAME`, `WRONG_BUILD` | The package is for another game or disc version, or was not built from the candidate commit by the candidate's own installed player. Checked before anything starts. |
+| `WRONG_GAME`, `WRONG_BUILD` | The package is for another game or disc version, or was not built from the candidate commit by the candidate's own installed player, or a file is not the one its `completion-manifest.json` records. Checked before anything starts and again before each launch. |
 | `CHEATS_ON` | It was started with cheats on, even if none applied. |
 | `WRONG_MODE`, `RENDER_FALLBACK` | Its log reports another timing package or Ace line than planned, an Ace feature that did not start, or a fallback renderer. |
-| `SETTINGS_UNKNOWN` | A setting the row needs is missing, or changed during the run. |
-| `CACHE_COLD` | The GPU renderer did not start with a saved pipeline cache. The runs of an arm share one, in its `user-data` folder. |
+| `SETTINGS_UNKNOWN`, `SETTINGS_CHANGED` | A setting the row needs is missing, or changed during the run. |
+| `CACHE_COLD` | The GPU renderer did not start with a saved pipeline cache. |
 | `TRACE_INCOMPLETE` | The log or the frame file is cut short, malformed, or disagrees with the run's summary. |
 | `CLOCK_AMBIGUOUS` | Pacing changed, the clocks contradict each other, or a flip cannot be placed in the window. |
 | `HOST_NOT_IDLE` | Other programs used over 5% of the processor in a 5-second sample of the window, or it was not measured. The message gives the load. |
 | `ROUTE_FAILED`, `WRONG_ROUTE`, `RUN_FAILED`, `PAUSED`, `NO_INTERVAL` | The route, the exit, a pause or the window itself disqualifies it. |
-| `INPUT_CHANGED` | The executable, the route or the seed's contents changed since the job started. Nothing was launched. |
+| `INPUT_CHANGED` | The package, the route or the seed changed since the job started, or the run's folder is not a copy of the seed. Nothing was launched. |
 | `CAPTURE_CHANGED`, `NOT_COMPARABLE` | A saved run was edited or replaced, or its settings differ from the accepted runs. |
 | `MEASUREMENT_REFUSED` | Another guard above failed. The message says which. |
 

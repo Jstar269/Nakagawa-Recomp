@@ -1106,9 +1106,14 @@ BASELINE_FATAL = frozenset({"WRONG_BUILD", "WRONG_MODE", "WRONG_ROUTE", "CHEATS_
                             "SETTINGS_UNKNOWN", "INPUT_CHANGED"})
 # The tool sets or withholds these itself. A plan that names one is refused.
 BASELINE_OWNED_ENV = re.compile(
-    r"SR_(PERF.*|CHEATS.*|PRESENT_TRACE|PADSCRIPT|USER_DATA_ROOT|ROUTE_.*|EXPERIMENTAL_60HZ|NOVBPACE|DETERMINISTIC_.*|ACE"
+    r"SR_(PERF.*|CHEATS.*|PRESENT_TRACE|PADSCRIPT|USER_DATA_ROOT|SYSTEM_REGISTRY|FSDIR|NICKNAME|ROUTE_.*|EXPERIMENTAL_60HZ|NOVBPACE|DETERMINISTIC_.*|ACE"
     r"|ACE_LOAD_AUTO|RECORD|REPLAY|EXIT_AT_VBLANK|LOADSTATE|SAVESTATE_DIR|PAUSE_SCRIPT|VIDEO|HEADLESS_.*)",
     re.IGNORECASE)
+# The only folders and files a run may share with another one: it reads them. SR_BOOT_PATH is a guest path.
+BASELINE_INPUT_ENV = frozenset({"PSP_ISO", "PSP_VFPU_TABLES", "SR_BOOT_PATH", "SR_DATAROOT", "SR_FONTDIR",
+                                "SR_LOOSE_CONTENT_ROOTS", "SR_MODULE_DIR", "SR_OSK_SCRIPT", "SR_TEX_REPLACE",
+                                "SR_UI_ROOT"})
+ENV_REGISTRY = Path(__file__).resolve().parent.parent / "src" / "rt" / "env_registry.h"
 
 
 def _plan_fields(value: Any, where: str, required: dict[str, type], optional: dict[str, type]) -> dict[str, Any]:
@@ -1177,6 +1182,16 @@ def _load_arm(arm: Any, where: str, base: Path, candidate: str) -> None:
         raise PerfAttributionError(f"{where}: arguments and env hold text; timeout_seconds and exit_at_vblank are "
                                    "positive", "PLAN_INVALID")
     package = base / arm["package"]
+    try:
+        paths = set(re.findall(r'X\("(\w+)", "path"', ENV_REGISTRY.read_text(encoding="utf-8")))
+    except OSError as exc:
+        raise PerfAttributionError(f"cannot read the runtime's list of variables: {exc}", "PLAN_INVALID") from exc
+    for key, value in {"SR_MEMSTICK": "", **arm["env"]}.items():
+        own = re.fullmatch(r"\{run\}(?:[/\\](?!\.\.?(?:[/\\]|$))[^/\\{}]+)+", value) is not None
+        if not own and (key == "SR_MEMSTICK" or (value and key not in BASELINE_INPUT_ENV
+                                                 and (key in paths or _is_path(value)))):
+            raise PerfAttributionError(f"{where}.env: {key} needs a place below {{run}}/, so that no run starts from "
+                                       "what another one wrote", "PLAN_INVALID")
     for key, value in arm["env"].items():
         if BASELINE_OWNED_ENV.fullmatch(key) or not re.fullmatch(r"[A-Z][A-Z0-9_]*", key):
             raise PerfAttributionError(f"{where}.env: {key} is set by the baseline itself or is no variable name",
@@ -1207,14 +1222,37 @@ def _is_path(value: str) -> bool:
     return any(mark in value for mark in "/\\{")
 
 
-def _arm_inputs(arm: dict[str, Any]) -> list[str]:
-    """Digests of the executable, the route and the starting state, taken again before each launch."""
+def _tree_sha256(folder: Path | None) -> str:
     state = hashlib.sha256()
-    if arm["seed"] is not None:
-        for path in sorted(arm["seed"].rglob("*")):
-            name = path.relative_to(arm["seed"]).as_posix()
-            state.update(f"{name}\0{_file_sha256(path) if path.is_file() else 'folder'}\0".encode())
-    return [_file_sha256(arm["executable"]), _file_sha256(arm["pad"]), state.hexdigest()]
+    for path in sorted(folder.rglob("*")) if folder is not None else ():
+        name = path.relative_to(cast("Path", folder)).as_posix()
+        state.update(f"{name}\0{_file_sha256(path) if path.is_file() else 'folder'}\0".encode())
+    return state.hexdigest()
+
+
+def _arm_inputs(arm: dict[str, Any]) -> list[str]:
+    """Digests of the package, the route and the starting state, taken again before each launch."""
+    return [_package_sha256(arm["package"], arm["executable"]), _file_sha256(arm["pad"]), _tree_sha256(arm["seed"])]
+
+
+def _package_sha256(package: Path, executable: Path) -> str:
+    """Compare every file the package's build recorded, its image and modules included, and return one digest."""
+    try:
+        document = json.loads((package / "completion-manifest.json").read_text(encoding="utf-8"))
+        recorded = {str(item["path"]): str(item["sha256"]) for item in document["artifacts"]}
+    except (OSError, ValueError, RecursionError, KeyError, TypeError) as exc:
+        raise PerfAttributionError(f"cannot read the package's build record: {exc}", "WRONG_BUILD") from exc
+    needed = {"package.json", *(executable.relative_to(package).with_name(name).as_posix()
+                                for name in (executable.name, f"{executable.stem}_image.bin"))}
+    if needed - recorded.keys():
+        raise PerfAttributionError(f"the package's build record lacks {', '.join(sorted(needed - recorded.keys()))}",
+                                   "WRONG_BUILD")
+    root = package.resolve()
+    for name, digest in recorded.items():
+        path = package / name
+        if not path.resolve().is_relative_to(root) or not path.is_file() or _file_sha256(path) != digest:
+            raise PerfAttributionError(f"{name} is not the file the package's build recorded", "WRONG_BUILD")
+    return hashlib.sha256(json.dumps(recorded, sort_keys=True).encode()).hexdigest()
 
 
 def _candidate_package(package: Path, candidate: str, where: str) -> tuple[str, str, Path]:
@@ -1374,8 +1412,8 @@ def _capture(arm: dict[str, Any], candidate: str, folder: Path, run_id: str, cac
         "SR_PERF_WINDOWS": "{}-{}".format(*arm["window"]), "SR_PADSCRIPT": str(arm["pad"].resolve()),
         # A finished route leaves the game running. This ends the run with its summary written.
         "SR_EXIT_AT_VBLANK": str(arm["exit_at_vblank"]),
-        # One data folder for all runs of the arm: the pipeline cache lives there.
-        "SR_USER_DATA_ROOT": str(folder.parent / "user-data"),
+        "SR_USER_DATA_ROOT": str(folder / "user-data"), "SR_FSDIR": str(folder / "fs"),
+        "SR_SYSTEM_REGISTRY": str(folder / "registry" / "system.json"),
         "SR_NOVBPACE": "0", "SR_EXPERIMENTAL_60HZ": "1" if arm["timing_package"] else "0", "SR_ACE": arm["ace"],
     })
     command = [str(arm["executable"].resolve()), *map(place, arm["arguments"])]
@@ -1446,11 +1484,13 @@ def measure_baseline_run(arm: dict[str, Any], candidate: str, folder: Path, run_
         raise PerfAttributionError(f"pipeline cache: {', '.join(state['pipeline_cache']) or 'not reported'}; a measured "
                                    "run starts with the one the earlier run saved", "CACHE_COLD")
     # A setting that changed during the run, or that Windows or the log does not give, cannot be published.
-    changed = [name for name in ("gpu", "picture", "present_mode") if len(state[name]) != 1]
-    changed += [name for name in ("cpu", "os", "driver", "display") if not evidence.get(name)]
-    changed += [name for name in ("fullscreen_change",) if state[name]] + (["scale"] if len(state["scale"]) > 1 else [])
-    if changed:
-        raise PerfAttributionError(f"missing, or changed during the run: {', '.join(changed)}", "SETTINGS_UNKNOWN")
+    changed = [name for name in ("gpu", "picture", "present_mode", "scale") if len(state[name]) > 1]
+    if changed or state["fullscreen_change"]:
+        raise PerfAttributionError(f"changed during the run: {', '.join(changed) or 'full screen'}", "SETTINGS_CHANGED")
+    missing = [name for name in ("gpu", "picture", "present_mode") if not state[name]]
+    missing += [name for name in ("cpu", "os", "driver", "display") if not evidence.get(name)]
+    if missing:
+        raise PerfAttributionError(f"not recorded: {', '.join(missing)}", "SETTINGS_UNKNOWN")
     settings = "; ".join([
         evidence["cpu"], state["gpu"][0], f"driver {evidence['driver']}", evidence["os"],
         f"primary display {evidence['display']}", f"window {state['picture'][0]}",
@@ -1463,20 +1503,26 @@ def measure_baseline_run(arm: dict[str, Any], candidate: str, folder: Path, run_
 
 def _read_launches(out: Path) -> list[dict[str, str]]:
     path = out / "launches.jsonl"
-    if not path.exists():
-        return []
     try:
-        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-        return [{key: str(row[key]) for key in ("candidate", "baseline", "arm", "run", "run_id")} for row in rows]
+        lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+        rows = [{key: str(row[key]) for key in ("candidate", "baseline", "arm", "run", "run_id")}
+                for row in map(json.loads, lines)]
     except (ValueError, KeyError, TypeError) as exc:
         raise PerfAttributionError(f"{path.name} is damaged, so the runs cannot be counted", "CAPTURE_CHANGED") from exc
+    known = {(row["baseline"], row["arm"], row["run"]) for row in rows}
+    for folder in sorted(out.glob("*/*/*-[0-9][0-9]")):
+        if folder.is_dir() and folder.relative_to(out).parts not in known:
+            raise PerfAttributionError(f"{folder.relative_to(out).as_posix()} is not in {path.name}, so the runs cannot "
+                                       "be counted: restore the record, or keep these captures elsewhere",
+                                       "CAPTURE_CHANGED")
+    return rows
 
 
 def _launch(arm: dict[str, Any], plan: dict[str, Any], candidate: str, out: Path, run: str,
             cache: str) -> dict[str, str]:
     """Start one run and record it in launches.jsonl first, so it counts whatever becomes of it."""
     if _arm_inputs(arm) != arm["inputs"]:
-        raise PerfAttributionError("the executable, the route or the seed folder changed since the job started",
+        raise PerfAttributionError("the package, the route or the seed folder changed since the job started",
                                    "INPUT_CHANGED")
     folder = out / plan["baseline"] / arm["name"] / run
     entry = {"candidate": candidate, "baseline": plan["baseline"], "arm": arm["name"], "run": run,
@@ -1484,10 +1530,18 @@ def _launch(arm: dict[str, Any], plan: dict[str, Any], candidate: str, out: Path
     with (out / "launches.jsonl").open("a", encoding="utf-8") as log:
         log.write(json.dumps(entry) + "\n")
     folder.mkdir(parents=True)
-    (folder.parent / "user-data").mkdir(exist_ok=True)
     if arm["seed"] is not None:
         shutil.copytree(arm["seed"], folder, dirs_exist_ok=True)
+    if _tree_sha256(folder) != arm["inputs"][2]:
+        raise PerfAttributionError("the run's folder is not a copy of the seed, so it was not started",
+                                   "INPUT_CHANGED")
+    # The renderer's pipeline cache is the one thing an arm's runs hand on (src/rt/gpu_sdl3vk/pipeline_cache.h).
+    own, shared = folder / "user-data" / "cache" / "gegpu", folder.parent / "pipeline-cache"
+    own.mkdir(parents=True, exist_ok=True)
+    if shared.is_dir():
+        shutil.copytree(shared, own, dirs_exist_ok=True)
     _capture(arm, candidate, folder, entry["run_id"], cache)
+    shutil.copytree(own, shared, dirs_exist_ok=True)
     return entry
 
 
