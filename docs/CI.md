@@ -2749,8 +2749,12 @@ hosted images, exactly as before.
 the Python shards (hosted fallback `ubuntu-24.04`), and hygiene with its Markdown and main smoke steps,
 the export audit, the guest fixture builds, and `CI required` (hosted fallback
 `ubuntu-26.04`; the
-pool's image is Ubuntu 24.04 for all of them). The other Linux jobs never read them and stay on
-their fixed hosted images: `classify`, which decides, the quick checks (`quick_checks`, `ci_quick`),
+pool's image is Ubuntu 24.04 for all of them). `classify`, which decides, runs before there is an
+output to read, so it takes the pool by a narrower rule of its own, for a landing batch only
+([below](#the-first-job-of-a-landing-batch)), and `ubuntu-26.04` on every other run. The other
+Linux jobs never read the outputs and stay on
+their fixed hosted images: the quick checks (`quick_checks`, `quick_c_compile`, `quick_python`,
+`quick_player_ui`, `ci_quick`), which a landing batch does not run,
 the GCC 16 and arm64 canaries, `c_coverage`, `coverage_upload` and `android_build`. The Windows gates
 stay on GitHub's Windows runners. The outputs name the pool only for a trusted run, whose code is
 already the maintainer's:
@@ -2816,8 +2820,34 @@ keeps this repository's own runs where they belong. What stops a fork is:
 `LandingOnlyPoolRoutingTests`, `BatchOnlyPoolRoutingTests`) fails if a fork or ordinary
 pull request could route to the pool, or a mode took more than it names, and
 `tools/test_public_ci_wiring.py` (`SelfHostedRunnerWiringTests`) fails if any workflow
-names the pool's labels directly or a job other than the listed ones reads
-`linux_runner` or CodeQL's `analyze_runner`.
+names the pool's labels directly, apart from `classify`'s own `runs-on`, or a job other than the
+listed ones reads `linux_runner` or CodeQL's `analyze_runner`.
+
+#### The first job of a landing batch
+
+Until `classify` has run, nothing is routed. While it was always hosted, a landing batch waited for
+one short hosted job, for up to an hour on a busy day, with the pool idle. `classify` therefore names
+the pool itself when the run is one of the landing desk's batches: a `pull_request` event of a `batch/`
+branch of this repository, opened and sent by the owner, while `NK_SELF_HOSTED_LINUX` is `on`,
+`landing` or `batch`. That is the classifier's rule for a batch, restated as an expression, and
+`tools/test_public_ci_wiring.py` (`FirstJobPoolRoutingTests`) evaluates the expression and fails when
+the two differ. The one difference is that Actions compares strings without letter case, so a branch
+named `Batch/` counts too; it is still the owner's own run.
+
+An expression cannot compute with times, so it cannot check the heartbeat's age. It reads a third
+repository variable instead, `NK_SELF_HOSTED_LEASE`: the UTC time until which the pool is vouched for,
+written like GitHub's own event times (`2026-12-22T01:45:00Z`). `classify` takes the pool only when the
+lease is later than the pull request's `updated_at` in the event, because two such strings compare
+in time order. The supervisor is meant to write now plus ten minutes, the heartbeat's own limit, each time it
+writes the heartbeat. While the variable is unset, malformed or out of date, `classify` is hosted, so
+a pool whose supervisor does not write it changes nothing.
+
+`classify` can still wait for a dead pool in two cases. The PC can lose power, or the supervisor can be
+killed, less than ten minutes before a batch's event, or between that event and the job's start. And a re-run
+repeats the first attempt's event, so its `updated_at` is old and only the switch protects it. Only the
+desk creates `batch/` branches, on the same PC as the pool, so a PC that is off starts no new batch.
+Recovery is the same as for any [stuck job](#self-hosted-linux-runners): the queued job starts when the
+pool returns, or the switch is set to `off` before the run is cancelled and re-run.
 
 **Stuck jobs.** A run routed to the pool whose jobs then cannot start (the pool broke
 after `classify` decided) would wait for a self-hosted runner for up to 24 hours, because
