@@ -2992,8 +2992,9 @@ developer runs locally, without private inputs:
   cannot differ today; it is there so that a folder handed over another way (a cache, another
   run) is refused rather than trusted. The step sets `NK_HOMEBREW_E2E_REQUIRED=1`, so a missing
   or unreadable folder, or a tool or player build the route lacks, fails it and never skips
-  (a failed player build reports the build's last lines), and it fails unless the summary is a
-  bare `OK`, so a skipped test does not pass. The tests build the player themselves, so the
+  (a failed player build reports the build's last lines). The two sealed-disc tests don't read that
+  variable and would skip, but the step fails unless the summary is a bare `OK`, so a skipped
+  test does not pass. The tests build the player themselves, so the
   step sets `VULKAN_SDK=/ucrt64`, as the other Windows steps pass it, and `MAKEFLAGS=-j4`.
   Before it was added, the route was checked to fail for the right reason with each half
   broken in turn: with the import keeping no copy of the program's folder, the folder probe
@@ -3012,7 +3013,8 @@ developer runs locally, without private inputs:
   same limit of 40, and since #3458 its limit rose to 75, adding the release
   prerequisites route's 35; it is 85 with the step's 25.
   Over the 20 full runs of 2026-11-25 to 2026-11-26, in the `smoke`
-  group after its player build, the step took a median of 510 seconds and at most 554. The first
+  group after its player build, the step took a median of 510 seconds and at most 554, without the
+  two sealed-disc tests that joined it later (#4979). The first
   full run of the `homebrew` group, which starts without a restored compiler cache, records
   the figure for the new layout here.
   The `guest_fixtures` job also builds Nakagawa Font Copy (`src/psp_companion/Makefile`), the PSP app
