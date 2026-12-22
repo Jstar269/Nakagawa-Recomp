@@ -339,6 +339,18 @@ bool nk_title_manifest_import_android_package(
     const char *disc_version, const char *iso_path, uint32_t player_abi_version,
     char *reason, size_t reason_size);
 
+/* Replace the installed package with the inbox's (#4498): the same staging copy and check as
+ * Import, and the installed package is swapped out only after that check passes. On false the
+ * installed package is as it was, except where `reason` says otherwise: it could not be put back
+ * and is kept in the folder the reason names (ADAPTER_REPLACE_LOST), or the new one is in place
+ * but the device did not confirm the change (ADAPTER_REPLACE_UNCONFIRMED). Saves, the identity
+ * record and the library are untouched. */
+bool nk_title_manifest_replace_android_package(
+    const char *inbox, const char *user_data_root, const char *disc_id,
+    const char *title_id, bool is_experimental, const char *selected_executable,
+    const char *disc_version, const char *iso_path, uint32_t player_abi_version,
+    char *reason, size_t reason_size);
+
 /* How a validation checks the source disc image against the digests its title input identity
  * records (its "source_media": the executable and the modules).
  *
@@ -384,7 +396,7 @@ typedef enum {
     NK_ANDROID_INBOX_NONE = 0, /* No installed/inbox pair to compare. */
     NK_ANDROID_INBOX_SAME,
     NK_ANDROID_INBOX_DIFFERENT, /* differs, and Import would accept it */
-    NK_ANDROID_INBOX_UNKNOWN,   /* not confirmed: no steps (`doubt` says why) */
+    NK_ANDROID_INBOX_UNKNOWN,   /* not confirmed: no offer (`doubt` says why) */
     NK_ANDROID_INBOX_ARRIVING,  /* inbox files missing, or changing while read */
     NK_ANDROID_INBOX_UNUSABLE,  /* complete and unchanged, but Import would refuse it */
     NK_ANDROID_INBOX_BLOCKED,   /* differs, but Import refuses its identity record */
@@ -395,7 +407,6 @@ typedef enum {
  * as long as the stamp does. */
 typedef enum {
     NK_ANDROID_INBOX_DOUBT_READ = 0, /* a file it reads changed, or is there but unreadable */
-    NK_ANDROID_INBOX_DOUBT_AFTER,    /* the steps change a fact it read (the player's check) */
     NK_ANDROID_INBOX_DOUBT_INSTALLED /* the installed build's file list is missing or invalid */
 } NkAndroidInboxDoubt;
 
@@ -416,7 +427,7 @@ typedef struct {
  * NULL) is called before anything is validated, and a result is given only if every
  * input still has its first stamp afterwards. `cancel` stops a package hash within one
  * 32 KiB read (source-media hashing reads 1 MiB). Both callbacks get `cancel_user`.
- * The player's rule for the steps is at player_android_package_recheck. */
+ * The player's rule for offering Replace and play is at player_android_package_recheck. */
 NkAndroidInboxComparison nk_title_manifest_compare_android_package(
     const char *inbox, const char *root, const char *disc_id,
     const char *title_id, bool is_experimental, const char *selected_executable,
@@ -530,6 +541,10 @@ void nk_title_manifest_test_set_validation_checkpoint(
     NkPackageValidationCheckpointFn checkpoint, void *ctx);
 /* Fail the nth write or move of nk_title_manifest_unpack_android_file (0 turns it off). */
 void nk_title_manifest_test_fail_android_file_step(unsigned step);
+/* Fail the steps of nk_title_manifest_replace_android_package's swap whose bits are set: 1 the
+   installed package's move aside, 2 the new one's move into place, 4 the old one's move back
+   after that fails, 8 the packages folder's sync after both moves (0 turns it off). */
+void nk_title_manifest_test_fail_android_replace_steps(unsigned steps);
 /* Runs where the inbox comparison has its result and is about to read every input's
    stamp again before giving it. */
 void nk_title_manifest_test_set_android_inbox_checkpoint(

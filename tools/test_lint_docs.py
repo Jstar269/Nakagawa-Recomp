@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import PurePosixPath
+from typing import ClassVar
 from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -389,6 +390,51 @@ class TestPagesUrlCase(unittest.TestCase):
             errors = lint_pages_url_case(root)
             self.assertEqual(len(errors), 1)
             self.assertIn("bad.md:1:", errors[0])
+
+
+class TestPlayerGuideReview(unittest.TestCase):
+    root = pathlib.Path(__file__).resolve().parents[1]
+
+    def test_first_game_names_the_settings_button(self) -> None:
+        guide = (self.root / "docs/FIRST_GAME.md").read_text(encoding="utf-8")
+        text = (self.root / "src/ui/nk_ui_text.h").read_text(encoding="utf-8")
+        label = re.search(r'^#define NK_UI_EN_SETTINGS_ONLINE_AND_DEVELOPER "([^"]+)"', text, re.M)
+        assert label is not None
+        self.assertIn(f"**{label[1]}**, and choose **Nickname**", guide)
+
+    def test_first_game_distinguishes_release_and_main_cancellation(self) -> None:
+        guide = (self.root / "docs/FIRST_GAME.md").read_text(encoding="utf-8")
+        cancel = next(p for p in guide.split("\n\n") if p.startswith("While a build runs"))
+        self.assertRegex(" ".join(cancel.split()), r"In the v0\.0\.4 ZIP, .*cancels immediately")
+        self.assertRegex(" ".join(cancel.split()), r"On main, .*\*\*Cancel the build\?\*\*.*\*\*Keep building\*\*")
+
+    def test_first_game_retries_only_a_failed_update_check(self) -> None:
+        guide = (self.root / "docs/FIRST_GAME.md").read_text(encoding="utf-8")
+        updates = " ".join(guide.split("Wait for the result.", 1)[1].split("The steps in full:", 1)[0].split())
+        self.assertIn("If the check failed, choose **Check again** to retry.", updates)
+        self.assertIn("the card says **You have the newest version.**, stop here", updates)
+
+    def test_design_names_the_menu_sounds_setting(self) -> None:
+        guide = (self.root / "docs/PLAYER_UI_DESIGN.md").read_text(encoding="utf-8")
+        text = (self.root / "src/ui/nk_ui_text.h").read_text(encoding="utf-8")
+        label = re.search(r'^#define NK_UI_EN_SETTINGS_MENU_SOUNDS "([^"]+)"', text, re.M)
+        assert label is not None
+        self.assertIn(f"**{label[1]}** (`ui_sounds`) and **Launcher music**", guide)
+
+    def test_design_documents_minimum_and_resume_sizes(self) -> None:
+        guide = " ".join((self.root / "docs/PLAYER_UI_DESIGN.md").read_text(encoding="utf-8").split())
+        self.assertIn("main actions are at least 44 px", guide)
+        self.assertIn("RESUME is 52 px in the full menu and 44 px in the compact menu", guide)
+
+
+class TestDiscordSetupGuide(unittest.TestCase):
+    root = pathlib.Path(__file__).resolve().parents[1]
+
+    def test_setup_documents_discord_switch_with_stored_on(self) -> None:
+        guide = (self.root / "docs/SETUP.md").read_text(encoding="utf-8")
+        discord = next(p for p in guide.split("\n\n") if "Discord application ID" in p)
+        paragraph = " ".join(discord.split())
+        self.assertRegex(paragraph, r"Linux and macOS .*stored setting is On.*turned off")
 
 
 class TestDocTruthInvariants(unittest.TestCase):
@@ -2055,6 +2101,78 @@ class TestPlayerExitCodeGuide(unittest.TestCase):
             self.assertIn(f"- `{code}`: {meaning}\n", guide)
         listed = re.findall(r"^- `(\d+)`: ", guide, re.M)
         self.assertEqual(listed, [str(code) for code, _ in table])
+
+
+class TestAccessibilityInputGuide(unittest.TestCase):
+    guide_input: ClassVar[str]
+    launcher: ClassVar[str]
+    sdl_input: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        guide = (ROOT / "ACCESSIBILITY.md").read_text(encoding="utf-8")
+        cls.guide_input = " ".join(guide.split("### Input\n", 1)[1].split("\n### ", 1)[0].split())
+        cls.launcher = (ROOT / "src/player/main.c").read_text(encoding="utf-8")
+        cls.sdl_input = (ROOT / "src/ui/nk_ui_sdl_input.c").read_text(encoding="utf-8")
+
+    def test_keyboard_back_and_its_exceptions(self) -> None:
+        self.assertRegex(self.sdl_input, r"case SDLK_ESCAPE:\s+case SDLK_BACKSPACE: button = NK_UI_BTN_BACK;")
+        back = self.launcher.split("static const SDL_Event *player_back_as_escape(", 1)[1].split("\n}", 1)[0]
+        for guard in ("event->key.key == SDLK_BACKSPACE", "!player_ui_nk_find_open(next_ui)",
+                      "!player_ui_nk_nickname_open(next_ui)", "VIEW_CONTROLLER_SETTINGS",
+                      "INPUT_DEVICE_KEYBOARD", "input_settings_is_capturing(&app->input_settings)"):
+            self.assertIn(guard, back)
+        self.assertIn("escape->key.key = SDLK_ESCAPE;", back)
+        self.assertIn("Esc is Back", self.guide_input)
+        self.assertIn(
+            "Backspace also goes back, except while typing text or choosing a new key in *Settings > Controls*.",
+            self.guide_input,
+        )
+
+    def test_any_key_pad_button_or_click_restores_focus_after_touch(self) -> None:
+        for direction in ("UP", "DOWN", "LEFT", "RIGHT"):
+            for key in (f"SDLK_{direction}", f"SDL_GAMEPAD_BUTTON_DPAD_{direction}"):
+                self.assertIn(f"case {key}: button = NK_UI_BTN_{direction};", self.sdl_input)
+        state = (ROOT / "src/ui/nk_ui_input.c").read_text(encoding="utf-8")
+        note_device = state.split("static size_t nk_ui_input_note_device", 1)[1].split("\n}", 1)[0]
+        self.assertIn("input->touch = false;", note_device)
+        host_press = state.split("size_t nk_ui_input_host_press(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("return nk_ui_input_note_device(", host_press)
+
+        # Every key but the system's Back, and every pad button: no list of keys or buttons (#4629).
+        sdl_press = self.sdl_input.rsplit("size_t nk_ui_sdl_input_host_press(", 1)[1].split("\n}", 1)[0]
+        self.assertRegex(sdl_press,
+                         r"if \(event->type == SDL_EVENT_KEY_DOWN && !event->key\.repeat &&\s+"
+                         r"event->key\.key != SDLK_AC_BACK && event->key\.scancode != SDL_SCANCODE_AC_BACK\) \{"
+                         r"\s+return nk_ui_input_host_press\(")
+        self.assertRegex(sdl_press,
+                         r"if \(event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN\) \{"
+                         r"\s+return nk_ui_input_host_press\(")
+
+        # The launcher notes the press before it answers any event itself, except in the two text editors.
+        dispatch = self.launcher.split("static bool player_dispatch_ui_event(", 1)[1].split("\n}", 1)[0]
+        self.assertRegex(dispatch.split("switch (event->type)", 1)[0].split("player_ui_nk_take_secret(", 1)[0],
+                         r"if \(use_next_ui && !player_ui_nk_find_open\(next_ui\) && "
+                         r"!player_ui_nk_nickname_open\(next_ui\)\) \{"
+                         r"\s+player_ui_nk_note_host_press\(next_ui, event\);")
+
+        # A click ends touch; a tap starts it.
+        for source, touch in (("pointer", "false"), ("touch", "true")):
+            body = state.split(f"size_t nk_ui_input_{source}(", 1)[1].split("\n}", 1)[0]
+            self.assertIn(f"nk_ui_input_pointer_from(input, x, y, down, {touch}, out, cap)", body)
+
+        self.assertIn("After a tap, the launcher hides the focus ring", self.guide_input)
+        self.assertIn("The next key or controller press, or a click, shows the ring again.", self.guide_input)
+        self.assertIn("Letters typed into the find box or the nickname editor keep the touch prompts, as does the "
+                      "system Back action, such as Android's Back button.", self.guide_input)
+
+    def test_controller_developer_log_shortcut(self) -> None:
+        self.assertRegex(self.launcher,
+                         r"SDL_GAMEPAD_BUTTON_BACK\) \{\s+s_pad_select_held = true;")
+        self.assertRegex(self.launcher,
+                         r"SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER &&\s+s_pad_select_held && app->settings.developer_mode")
+        self.assertIn("With Developer mode on, hold Select and press the right shoulder button to open or close "
+                      "the developer log.", self.guide_input)
 
 
 class TestReleaseCutPageChecklist(unittest.TestCase):

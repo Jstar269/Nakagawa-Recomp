@@ -64,7 +64,9 @@ attestation check for `nakagawa_player.exe`. That check needs the GitHub CLI; pl
 3. Open that folder, then `bin`. Start `nakagawa_player.exe` and leave the other files where they are
    ([Install, update and uninstall](SETUP.md#install-update-and-uninstall-windows)).
 4. If **Choose a nickname** opens, choose **Skip** to keep **Player**. To use a different nickname, type it and
-   choose **Done**. This is the name games see for your PSP, not an account sign-in.
+   choose **Done**. This is the name games see for your PSP, not an account sign-in. It opens only on the first
+   start; later starts go straight to the library. To change the nickname later, open **Settings**, then
+   **Online and developer**, and choose **Nickname**.
 
 `nakagawa_player.exe` has no Windows publisher signature, so SmartScreen may say "Windows protected your PC"
 the first time you run it. SmartScreen warns about unrecognized apps and about unsafe ones, and it cannot tell
@@ -143,7 +145,16 @@ ZIP checksum in section 2.
 The v0.0.4 Windows ZIP includes the build tools. If **Download the build tools this game needs?** appears on a
 copy without bundled tools, review the download and choose **Download** to proceed, or **Cancel** to stop.
 The build starts after **Installing build tools** finishes. If you expected bundled tools, check that you extracted
-the whole ZIP first. If preparation or the build stops, keep the stage name and the error text.
+the whole ZIP first. If preparation stops, keep the error text.
+
+While a build runs, its card has one button, **Cancel build**. In the v0.0.4 ZIP, pressing it cancels immediately.
+On main, it asks **Cancel the build?** first. Choose **Keep building** to continue. A cancelled build can't be
+resumed. When the build ends and its check passes, the player returns to the game's page.
+
+If the build stops, the player shows **Couldn't finish building** with **Back to library**, **Try again** and
+**Copy details**. Choose **Try again** to build again. If it stops again, choose **Copy details**: it puts a short
+report on the clipboard, including the stage that failed, and sends nothing anywhere. Include that report when you
+ask for help.
 
 **On `main`,** after the tools install, **Rebuild all** continues in the background. A standalone build can still
 open its build card. If a queued build would open a start-error card while the setup wizard is open, the queue
@@ -169,11 +180,20 @@ so use the table to find the key. On a PlayStation-style pad the face buttons ar
 Triangle, and the shoulders L1 and R1. The touchpad click and the Mic button do nothing in a game unless you bind them
 in **Controller and keyboard**.
 
+In the launcher, the arrow keys or the D-pad move, **Enter** or the controller's bottom face button selects, and
+**Esc** or the right face button goes back. In the library, where there is no page to go back to, it asks instead:
+**Cancel** (or going back again) stays, **Leave fullscreen** returns to a window, and **Quit** closes the
+launcher. In a window and on Android, only **Cancel** and **Quit** are offered.
+
 During normal play, press **Esc**, **F1** or a controller's **Guide** button (**PS** on a PlayStation-style pad,
 **Home** on a Switch-style pad) to pause. If the in-game keyboard has the input, finish or close it first. The
 controller's **Back** button (**Create** on a PlayStation-style pad) is PSP Select by default, not the pause button.
 Choose **Resume** to continue. Use the game's own save feature before choosing **Quit to library**.
-If a confirmation opens, choose **Quit to library** again.
+If a confirmation opens, choose **Quit to library** again. If the card says **The game is saving** instead, it has
+no quit button: choose **Resume**, let the save finish, then quit from the pause menu again.
+If you close the player's own window while a game runs, a box asks **Quit Nakagawa?**. **Cancel** keeps the
+game running; **Quit** closes it, and anything since the game's last save is lost. If that box cannot open, the
+player shows a notice instead, and the next close quits.
 If the game stays on a black screen, return to the player window and open the running game's page. Choose
 **Stop game** only if you are ready to lose progress since the last save. The black-screen notice's **Stop game**
 button stops the game immediately. If the player opens a confirmation instead, choose **Stop game** again to
@@ -226,8 +246,10 @@ folder instead. A new folder does not find them: follow [portable mode](SETUP.md
 before you start the new version. Keep the old folder and a separate backup until the new player can start your
 games without the old folder and load the saves you expect. To look for a newer release, open **Settings**. On the
 **Updates** row, choose **Check for updates** to open the Updates card and ask GitHub whether a newer release is
-available. Wait for the result. If the card says you have the newest version or the check failed, choose
-**Check again** to retry.
+available. Wait for the result. If the check failed, choose **Check again** to retry.
+
+If this is your first copy of Nakagawa, or the card says **You have the newest version.**, stop here: the rest of
+this section is for moving to a newer release.
 
 The steps in full:
 

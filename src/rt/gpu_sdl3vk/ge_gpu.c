@@ -1103,6 +1103,10 @@ static unsigned long s_cnt_image_failed = 0;
 static uint32_t s_image_failed_said[IMAGE_FAILED_SAID];   /* surfaces said: depth << 24 | VRAM offset */
 static int s_image_failed_said_n = 0;
 static int s_image_failed_said_other = 0;                 /* an image of another kind was said */
+/* A render target or depth surface whose image could not be made for want of memory since
+ * gegpu_init (#3783): the window then says so once (gui.c, the memory notice). Set on the GE's
+ * thread, read on the presenter's; gegpu_release clears it. */
+static atomic_int s_target_memory_failed;
 /* Primitives handed to ge.c because their scissor reaches past the rows a target near the end of
  * VRAM holds (target_rows_cover_scissor): a choice, not a failure, so counted apart. */
 static unsigned long s_cnt_past_vram_end = 0;
@@ -1348,6 +1352,8 @@ static int make_image_levels(uint32_t w, uint32_t h, uint32_t levels, VkFormat f
  * counted only. */
 static void target_image_failed(int depth, uint32_t off, const ImageFail *fail) {
     s_cnt_image_failed++;
+    if (fail->vr == VK_ERROR_OUT_OF_DEVICE_MEMORY || fail->vr == VK_ERROR_OUT_OF_HOST_MEMORY)
+        atomic_store_explicit(&s_target_memory_failed, 1, memory_order_release);
     const uint32_t key = (depth ? 1u << 24 : 0u) | off;
     for (int i = 0; i < s_image_failed_said_n; i++)
         if (s_image_failed_said[i] == key) return;
@@ -10856,6 +10862,10 @@ void gegpu_fallback_counts(GeGpuFallbackCounts *out) {
     }
 }
 
+int gegpu_target_memory_failed(void) {
+    return atomic_load_explicit(&s_target_memory_failed, memory_order_acquire);
+}
+
 void gegpu_color_test_counts(GeGpuColorTestCounts *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
@@ -12043,6 +12053,7 @@ static void gegpu_release(void) {
     s_cnt_tex_evict_failed = s_cnt_target_kept = s_cnt_fallback_refused = s_cnt_target_failed = 0;
     s_cnt_past_vram_end = s_cnt_image_failed = 0;
     s_image_failed_said_n = s_image_failed_said_other = 0;
+    atomic_store_explicit(&s_target_memory_failed, 0, memory_order_release);
     wide_image_free(0);
     for (int i = 0; i < MAX_TGT; i++) target_destroy(&s_tgts[i]);
     depth_slots_release();
