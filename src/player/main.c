@@ -1520,6 +1520,12 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
     bool use_next_ui = player_ui_nk_view_active(next_ui, app);
     if (!app || !running || !event) return false;
     event = player_back_as_escape(app, next_ui, event, &escape);
+    /* Every key and pad press ends touch input, the ones answered below before the UI sees
+       them included, so the focus ring shows again (#4629). Keys typed into the find box or
+       the nickname editor stay theirs. */
+    if (use_next_ui && !player_ui_nk_find_open(next_ui) && !player_ui_nk_nickname_open(next_ui)) {
+        player_ui_nk_note_host_press(next_ui, event);
+    }
     /* The classic cheat code sees each press first, so its B and A are not also a Back, a
        Quit or a Select (launcher_secret.h); a control waiting for its binding keeps them. */
     if (use_next_ui && !(app->active_view == VIEW_CONTROLLER_SETTINGS &&
