@@ -1213,7 +1213,7 @@ static void test_hostile_data(void) {
 static void test_slow_pdp_reader(void) {
     NkLanHostLimits lim;
     memset(&lim, 0, sizeof lim);
-    lim.slow_ms = 300u;
+    lim.slow_ms = 1000u; /* longer than the wait for a full queue below */
     lim.data_frames_per_s = 1000000u;
     lim.data_bytes_per_s = 0x7fffffffu;
     Rig r;
@@ -1234,6 +1234,21 @@ static void test_slow_pdp_reader(void) {
         nk_lan_host_pump(r.h);
     }
     CHECK(stats(&r).pdp_dropped_full > 0u, "datagrams to a full receiver are dropped (after %u)", sent);
+    /* A system may grow the socket's send buffer after it first fills and take the whole queue, and a
+     * receiver with nothing queued is not slow (#5270). So send until the host has queued nothing
+     * more for 250 ms, then send nothing: only the time the queue has waited can end the receiver. */
+    uint32_t queued = stats(&r).pdp_delivered;
+    uint64_t still_since = test_now_ms();
+    const uint64_t fill_end = still_since + 5000u;
+    while (test_now_ms() - still_since < 250u && test_now_ms() < fill_end) {
+        if (!raw_send(&r, &pa, frame, sizeof frame)) break;
+        nk_lan_host_pump(r.h);
+        if (stats(&r).pdp_delivered != queued) {
+            queued = stats(&r).pdp_delivered;
+            still_since = test_now_ms();
+        }
+        test_sleep_ms(1u);
+    }
     SPIN_UNTIL(&r, stats(&r).closed_slow == 1u, 3000u);
     CHECK(stats(&r).closed_slow == 1u, "the receiver that never reads is disconnected");
     CHECK(!raw_closed(&pa) && stats(&r).closed_flood == 0u, "the sender is not");
