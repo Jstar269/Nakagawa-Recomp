@@ -30228,6 +30228,125 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
     assert(nk_platform_set_app_data_dir_override(NULL));
 }
 
+/* #5215: a refused disc font import leads with the player's next step, on its own line, and
+   keeps the importer's reason and registered code after it and in the developer log. */
+static void assert_disc_font_failure(const PlayerApp *app, const char *step, const char *code,
+                                     const char *reason) {
+    const char *message = app->wizard.font_message;
+    const char *reason_line = strchr(message, '\n');
+    char logged[64];
+    bool in_log = false;
+    assert(reason_line != NULL);
+    assert((size_t)(reason_line - message) == strlen(step));
+    assert(strncmp(message, step, strlen(step)) == 0);
+    assert(strstr(reason_line, reason) != NULL);
+    assert(strstr(reason_line, code) != NULL);
+    assert(app->wizard.font_message_kind == PLAYER_NOTE_WARNING);
+    /* One developer log line names the code and then the reason. */
+    snprintf(logged, sizeof(logged), "failed: %s: ", code);
+    for (size_t i = 0; i < player_dev_log_count(app) && !in_log; i++) {
+        const char *line = player_dev_log_line(app, i);
+        const char *at = line ? strstr(line, logged) : NULL;
+        in_log = at != NULL && strstr(at + strlen(logged), reason) != NULL;
+    }
+    assert(in_log);
+}
+
+static void note_disc_font_refusal(PlayerApp *app, const char *code, const char *reason) {
+    NkPsarFontResult result = {0};
+    result.status = code;
+    snprintf(result.message, sizeof(result.message), "%s", reason);
+    player_app_note_disc_font_import(app, false, &result);
+}
+
+static void test_disc_font_import_steps(void) {
+    /* Every refusal the importer registers, and the step the page gives for it. */
+    static const struct {
+        const char *code;
+        const char *step;
+    } steps[] = {
+        {"PSAR_FONT_RECOVERY_REQUIRED", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_RETRY)},
+        {"PSAR_FONT_WRITE_FAILED", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_WRITE)},
+        {"PSAR_FONT_READ_FAILED", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_READ)},
+        {"PSAR_FONT_CACHE_CONFLICT", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_IMPORTED)},
+        {"PSAR_FONT_FIRMWARE_CONFLICT", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_FIRMWARE)},
+        {"PSAR_FONT_MEMORY", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_MEMORY)},
+        {"PSAR_FONT_NO_UPDATER", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_DISC)},
+        {"PSAR_FONT_FORMAT", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_DISC)},
+        {"PSAR_FONT_LAYOUT", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_DISC)},
+        {"PSAR_FONT_DECODE", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_DISC)},
+        {"PSAR_FONT_NAME", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_DISC)},
+        {"PSAR_FONT_VERSION", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_DISC)},
+        {"PSAR_FONT_NONE", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_DISC)},
+    };
+    /* The steps that must not be confused with one another. */
+    static const char *const distinct[] = {
+        NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_RETRY),    NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_WRITE),
+        NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_READ),     NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_IMPORTED),
+        NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_FIRMWARE), NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_MEMORY),
+        NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_DISC),     NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_OTHER),
+    };
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
+    NkPsarFontResult result = {0};
+    assert(app != NULL);
+
+    for (size_t i = 0; i < sizeof(distinct) / sizeof(distinct[0]); i++) {
+        for (size_t j = i + 1u; j < sizeof(distinct) / sizeof(distinct[0]); j++) {
+            assert(strcmp(distinct[i], distinct[j]) != 0);
+        }
+    }
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+        char reason[64];
+        snprintf(reason, sizeof(reason), "Synthetic reason %u", (unsigned)i);
+        note_disc_font_refusal(app, steps[i].code, reason);
+        assert_disc_font_failure(app, steps[i].step, steps[i].code, reason);
+    }
+
+    /* A status the page does not know, one that only starts like a known one in either
+       direction and a missing one still get a step and the reason. */
+    note_disc_font_refusal(app, "PSAR_FONT_RECOVERY", "A shorter near-miss status");
+    assert_disc_font_failure(app, NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_OTHER), "PSAR_FONT_RECOVERY",
+                             "A shorter near-miss status");
+    note_disc_font_refusal(app, "PSAR_FONT_MEMORY_LIMIT", "A longer near-miss status");
+    assert_disc_font_failure(app, NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_OTHER),
+                             "PSAR_FONT_MEMORY_LIMIT", "A longer near-miss status");
+    note_disc_font_refusal(app, NULL, "No status at all");
+    assert(strcmp(app->wizard.font_message,
+                  NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_OTHER) "\nNo status at all") == 0);
+    assert(app->wizard.font_message_kind == PLAYER_NOTE_WARNING);
+
+    /* A finished import shows the importer's own message and adds no failure to the developer
+       log. It is done only when all 18 fonts came with no warning. */
+    {
+        size_t failures = dev_log_count(app, "Get fonts from a game disc failed");
+        assert(failures == sizeof(steps) / sizeof(steps[0]) + 3u);
+        result.count = NK_FONT_PSP_FONT_COUNT;
+        result.status = "PSAR_FONT_INSTALLED_WITH_WARNING";
+        result.warning = true;
+        snprintf(result.message, sizeof(result.message), "18 of 18 fonts found. Retry to save the "
+                 "firmware copy");
+        player_app_note_disc_font_import(app, true, &result);
+        assert(strcmp(app->wizard.font_message, result.message) == 0);
+        assert(app->wizard.font_message_kind == PLAYER_NOTE_WARNING);
+        result.warning = false;
+        result.count = NK_FONT_PSP_FONT_COUNT - 1;
+        result.status = "PSAR_FONT_PARTIAL";
+        snprintf(result.message, sizeof(result.message), "17 of 18 fonts found");
+        player_app_note_disc_font_import(app, true, &result);
+        assert(strcmp(app->wizard.font_message, "17 of 18 fonts found") == 0);
+        assert(app->wizard.font_message_kind == PLAYER_NOTE_WARNING);
+        result.count = NK_FONT_PSP_FONT_COUNT;
+        result.status = "PSAR_FONT_OK";
+        snprintf(result.message, sizeof(result.message), "18 of 18 fonts found");
+        player_app_note_disc_font_import(app, true, &result);
+        assert(strcmp(app->wizard.font_message, "18 of 18 fonts found") == 0);
+        assert(app->wizard.font_message_kind == PLAYER_NOTE_DONE);
+        assert(dev_log_count(app, "Get fonts from a game disc failed") == failures);
+    }
+    free(app);
+    puts("Player disc font import steps PASS");
+}
+
 static void test_fonts_disc_action(const char *updater_iso) {
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
     assert(app != NULL);
@@ -30258,18 +30377,66 @@ static void test_fonts_disc_action(const char *updater_iso) {
     assert(player_app_fonts_disc(app) == another);
     assert(!player_app_fonts_import_from_disc(app));
     assert(strstr(app->wizard.font_message, "PSAR_FONT_READ_FAILED") != NULL);
+    assert_disc_font_failure(app, NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_READ),
+                             "PSAR_FONT_READ_FAILED", "Could not open the disc or updater");
     if (updater_iso) {
         /* The host harness supplies an encrypted synthetic updater on an ISO.
            Leave the first card pointing at a missing file to catch a wrong selection. */
+        char data_root[NK_MAX_PATH];
+        char blocker[NK_MAX_PATH + 8];
+        char pending[NK_MAX_PATH + 32];
+        char slot[NK_MAX_PATH + 32];
         selected->is_showcase_package = false;
         assert(strlen(updater_iso) < sizeof(another->iso_path));
         snprintf(another->iso_path, sizeof(another->iso_path), "%s", updater_iso);
         player_app_refresh_font_status(app);
         assert(app->wizard.font_own_count == 0);
+
+        /* #5215: a file where the font cache folder goes stops the import before anything is
+           saved, with the write step. */
+        assert(nk_platform_get_app_data_dir(data_root, sizeof(data_root)));
+        snprintf(blocker, sizeof(blocker), "%s%c" NK_FONT_CACHE_PARENT, data_root,
+                 nk_platform_path_separator());
+        write_text_file(blocker, "not a folder");
+        assert(!player_app_fonts_import_from_disc(app));
+        assert_disc_font_failure(app, NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_WRITE),
+                                 "PSAR_FONT_WRITE_FAILED", "Could not prepare the font cache");
+        assert(app->wizard.font_own_count == 0);
+        assert(remove(blocker) == 0);
+
         assert(player_app_fonts_import_from_disc(app));
         assert(app->wizard.font_own_count == NK_FONT_PSP_FONT_COUNT);
         assert(app->wizard.font_message_kind == PLAYER_NOTE_DONE);
         assert(strstr(app->wizard.font_message, "18 of 18 fonts found") != NULL);
+
+        /* #5215: an interrupted import's record that cannot be recovered stops the next import
+           with the retry step, not the write step; the fonts already saved stay. */
+        snprintf(pending, sizeof(pending),
+                 "%s%c" NK_FONT_CACHE_PARENT "%c" NK_FONT_CACHE_SUBDIR "%c.psar-fonts-pending",
+                 data_root, nk_platform_path_separator(), nk_platform_path_separator(),
+                 nk_platform_path_separator());
+        write_text_file(pending, "not a record");
+        assert(!player_app_fonts_import_from_disc(app));
+        assert_disc_font_failure(app, NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_RETRY),
+                                 "PSAR_FONT_RECOVERY_REQUIRED", "interrupted font import");
+        assert(app->wizard.font_own_count == NK_FONT_PSP_FONT_COUNT);
+        assert(remove(pending) == 0);
+
+        /* #5215: an imported font that differs from the disc's stops the import with the step
+           that names Remove imported fonts, and that action lets the next import through. */
+        snprintf(slot, sizeof(slot),
+                 "%s%c" NK_FONT_CACHE_PARENT "%c" NK_FONT_CACHE_SUBDIR "%c" NK_FONT_SLOT_JAPANESE_FILE,
+                 data_root, nk_platform_path_separator(), nk_platform_path_separator(),
+                 nk_platform_path_separator());
+        write_text_file(slot, "not the disc's font");
+        assert(!player_app_fonts_import_from_disc(app));
+        assert_disc_font_failure(app, NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_IMPORTED),
+                                 "PSAR_FONT_CACHE_CONFLICT", "Check your imported fonts");
+        assert(player_app_fonts_remove_imports(app));
+        assert(app->wizard.font_own_count == 0);
+        assert(player_app_fonts_import_from_disc(app));
+        assert(app->wizard.font_own_count == NK_FONT_PSP_FONT_COUNT);
+        assert(app->wizard.font_message_kind == PLAYER_NOTE_DONE);
     }
     app->fonts_page_details = true;
     player_app_close_fonts_page(app);
@@ -30528,6 +30695,7 @@ int main(int argc, char **argv) {
     }
 
     test_fonts_disc_action(NULL);
+    test_disc_font_import_steps();
     test_remove_moved_build_tools();
     test_versioned_user_data();
     test_setup_text_by_host();
