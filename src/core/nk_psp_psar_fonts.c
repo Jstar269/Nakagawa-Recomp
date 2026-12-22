@@ -62,7 +62,7 @@ static bool refuse_version(Archive *a, const char *version) {
     snprintf(text, sizeof(text),
              "This updater%s%s. Fonts can be read from updaters up to version "
              NK_PSAR_FONT_LAST_VERSION " for now. Try another of your discs with an older updater.",
-             version ? " is version " : "'s version is not supported", version ? version : "");
+             version ? " is version " : "'s version could not be read", version ? version : "");
     return refuse(a->result, "PSAR_FONT_VERSION", text);
 }
 

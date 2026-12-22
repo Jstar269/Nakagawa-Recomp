@@ -2069,6 +2069,10 @@ class TestFontUpdaterLimit(unittest.TestCase):
             with self.subTest(doc=rel):
                 errors = self.lint_with(rel, "updaters up to version 3.52", "updaters")
                 self.assertEqual([error.split(":", 1)[0] for error in errors], [rel])
+        # Said elsewhere in the guide, it no longer covers the section that needs it.
+        moved = self.lint_with("docs/SETUP.md", "\n### Your own firmware\n",
+                               "\n### Your own firmware\n\n### Another section\n")
+        self.assertEqual([error.split(":", 1)[0] for error in moved], ["docs/SETUP.md"])
         self.assertEqual(len(self.lint_with(self.HEADER, "NK_PSAR_FONT_LAST_VERSION", "RENAMED")), 1)
 
     def test_the_full_lint_runs_the_check(self) -> None:

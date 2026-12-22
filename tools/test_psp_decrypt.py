@@ -2955,7 +2955,7 @@ class TestPsarFonts(unittest.TestCase):
                     later, _ = synthetic_psar([], version=version.encode("ascii"))
                     self.assert_version_refusal(self.run_fonts(later, disc=disc), version)
         # Text that is not a plain version is never repeated back.
-        for unsafe in (b"../../escape", b"6.9x", b"6x98", b"0.98", b"6.980", b""):
+        for unsafe in (b"../../escape", b"6.9x", b"6.x8", b"3./1", b"6x98", b"0.98", b"6.980", b""):
             with self.subTest(unsafe=unsafe):
                 archive, _ = synthetic_psar([], version=unsafe)
                 self.assert_version_refusal(self.run_fonts(archive), None)
@@ -2964,7 +2964,7 @@ class TestPsarFonts(unittest.TestCase):
     def assert_version_refusal(self, result, version: str | None) -> None:
         self.assert_result(result, "PSAR_FONT_VERSION")
         opening = f"This updater is version {version}." if version else (
-            "This updater's version is not supported.")
+            "This updater's version could not be read.")
         self.assertIn(
             f"PSAR_FONT_VERSION: {opening} Fonts can be read from updaters up to version 3.52 for now. "
             "Try another of your discs with an older updater.\n", result.stderr)
