@@ -686,7 +686,7 @@ static void cell_parse(void) {
 
     /* format and parse agree */
     char line[ACE_SPEC_MAX];
-    AceConfig a = { 1, 4, 0, 1, 0, 0, 0, ACE_TIER_ENHANCED, ACE_SAS_OFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, b;
+    AceConfig a = { 1, 4, 0, 1, 0, 0, 0, ACE_TIER_ENHANCED, ACE_SAS_OFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, b;
     CHECK(ace_format(&a, line, sizeof(line)) && ace_parse(line, &b, NULL, 0) &&
           memcmp(&a, &b, sizeof(a)) == 0, "format round trip (%s)", line);
     CHECK(ace_format(&a, line, 8) == 0 && line[0] == '\0', "format refuses a short buffer");
@@ -737,6 +737,7 @@ static void cell_parse(void) {
      * smooth=match in a build without it, so the config is not parsed from the line.) */
     {
         const AceConfig l = { .on = 1, .af = 16, .wide = ACE_WIDE_FILL,
+                              .wide_shape = ACE_WIDE_SHAPE_21_9,
                               .smooth = ACE_SMOOTH_MATCH, .tier = ACE_TIER_ENHANCED,
                               .sas = ACE_SAS_SINC, .cull = 1, .stick = ACE_STICK_COUNTS_MAX,
                               .load = 1, .depth = 32, .ssaa = 4, .peak = 1, .glyphs = 1, .mips = 1,
@@ -801,6 +802,8 @@ static void cell_parse(void) {
         ACE_WIDEST(readout, 0, 1);
         ACE_WIDEST(notice, 0, 1);
         ACE_WIDEST(wide, ACE_WIDE_OFF, ACE_WIDE_FILL);
+        ACE_WIDEST(wide_shape, ACE_WIDE_SHAPE_ADAPTIVE, ACE_WIDE_SHAPE_16_9,
+                   ACE_WIDE_SHAPE_21_9, ACE_WIDE_SHAPE_32_9);
         ACE_WIDEST(smooth, ACE_SMOOTH_OFF, ACE_SMOOTH_MATCH, ACE_SMOOTH_X2);
         ACE_WIDEST(sas, ACE_SAS_OFF, ACE_SAS_SINC);
         ACE_WIDEST(tess, 0, 2, 3, 4);
@@ -822,6 +825,43 @@ static void cell_parse(void) {
                   memcmp(&w, &back, sizeof(w)) == 0,
               "the longest line (%zu characters: %s) fits ACE_SPEC_MAX %u and parses back (%s)",
               formatted ? strlen(big) : (size_t)0, big, (unsigned)ACE_SPEC_MAX, why);
+    }
+    /* Picture shape (#4966): wideshape=adaptive|16:9|21:9|32:9, strict refusal on unknown values. */
+    {
+        AceConfig sc;
+        char sline[ACE_SPEC_MAX], swhy[64];
+        const char *base = "v1;tier=enhanced;af=16;text=on;readout=off;notice=on;wide=fill;"
+                           "smooth=off;sas=off;tess=off;twin=off";
+        CHECK(ace_parse(base, &sc, swhy, sizeof(swhy)) == 1 &&
+              sc.wide_shape == ACE_WIDE_SHAPE_ADAPTIVE,
+              "missing wideshape reads as Adaptive");
+        CHECK(ace_format(&sc, sline, sizeof(sline)) && strcmp(sline, base) == 0,
+              "Adaptive wideshape keeps default launch line byte-identical");
+        static const struct { const char *word; int val; } shapes[] = {
+            { "adaptive", ACE_WIDE_SHAPE_ADAPTIVE },
+            { "16:9", ACE_WIDE_SHAPE_16_9 },
+            { "21:9", ACE_WIDE_SHAPE_21_9 },
+            { "32:9", ACE_WIDE_SHAPE_32_9 }
+        };
+        for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
+            char spec[ACE_SPEC_MAX];
+            int n = snprintf(spec, sizeof(spec), "%s;wideshape=%s", base, shapes[i].word);
+            CHECK(n > 0 && (size_t)n < sizeof(spec) &&
+                  ace_parse(spec, &sc, swhy, sizeof(swhy)) == 1 &&
+                  sc.wide_shape == shapes[i].val,
+                  "wideshape=%s parses to %d (%s)", shapes[i].word, shapes[i].val, swhy);
+            CHECK(ace_format(&sc, sline, sizeof(sline)) == 1, "wideshape formats");
+            if (shapes[i].val == ACE_WIDE_SHAPE_ADAPTIVE) {
+                CHECK(strstr(sline, "wideshape=") == NULL, "Adaptive omits wideshape on format");
+            } else {
+                CHECK(strstr(sline, shapes[i].word) != NULL, "fixed wideshape formats its word");
+            }
+        }
+        char bad[ACE_SPEC_MAX];
+        int bn = snprintf(bad, sizeof(bad), "%s;wideshape=4:3", base);
+        CHECK(bn > 0 && (size_t)bn < sizeof(bad) &&
+              ace_parse(bad, &sc, swhy, sizeof(swhy)) == 0 && strcmp(swhy, "bad value") == 0,
+              "unknown wideshape=4:3 is refused (%s)", swhy);
     }
 }
 
