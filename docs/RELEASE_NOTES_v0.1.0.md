@@ -38,23 +38,15 @@ These steps are for the Windows ZIP, `nakagawa-recomp-0.1.0-windows-x64.zip`.
 
 <!-- Release day (owner): these steps describe an unsigned Windows build, which is what the project can make today.
 If the v0.1.0 binaries are Authenticode-signed, the build attestations no longer match the signed files
-(RELEASE_SIGNING.md, "What the attestations cover"): rewrite the SmartScreen paragraph and step 3 before publishing.
+(RELEASE_SIGNING.md, "What the attestations cover"): rewrite the SmartScreen paragraph here and in FIRST_GAME.md
+section 3, and step 3 below, before publishing.
 Delete this comment before the notes are packaged or published. -->
 
 The project has no Windows code-signing certificate today
 ([#1284](https://github.com/Jstar269/Nakagawa-Recomp/issues/1284)), so unless that changes before the release,
-`nakagawa_player.exe` has no publisher signature. The first time you run it, Windows SmartScreen may then say
-"Windows protected your PC". SmartScreen warns about programs it does not recognize, which includes a new program
-with no publisher signature, and also about programs reported as unsafe. The warning cannot tell you whether the
-file is the one this project published; only the checks below tell you that. Don't turn SmartScreen or your
-antivirus off. Go on only if the warning says the app is unrecognized; if Windows says the file might be malicious
-or reports a threat, stop and don't run it.
-
-If your antivirus reports a detection or quarantines a file from the download, stop and don't run it, even if the
-checks below pass. Report it privately, as [`SECURITY.md`](../SECURITY.md#report-a-vulnerability) describes, and, if
-every check passed, also report it to your antivirus vendor as a possible false positive. Choose **More info** and
-then **Run anyway** only when each of the three PowerShell checks below ends with `PASSED`, any signature check
-you run also succeeds, and no antivirus has flagged the download.
+`nakagawa_player.exe` has no publisher signature, and Windows may warn you the first time you run it. Do the checks
+below first. [Your first game](FIRST_GAME.md#3-extract-and-start) says when it is safe to go on past the warning. If
+Windows or your antivirus reports a threat, stop and don't run the file, even if the checks below pass.
 
 To open PowerShell in a folder, open that folder in File Explorer, type `powershell` in the address bar and press
 Enter. Copy each check whole, from its first line to its last, paste it into that window, then press Enter if it has
