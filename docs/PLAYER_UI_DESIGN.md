@@ -359,7 +359,7 @@ size, scaled up with a linear filter, and keep the frame until the command chang
 | Component | Call | Spec |
 | --- | --- | --- |
 | Button | `nk_ui_button(ui, id, label, flags)` | label centred, `LABEL` caps; 44 px (`_LARGE` 52 with `LABEL_L`, `_SMALL` 34 with `LABEL_S`); fits its label (`_GROW` fills); primary = accent fill, ink text; secondary = clear fill, `line_strong` edge, paper text; danger = `error` text; disabled = `dim` text, `line` edge (primary keeps a `surface_high` fill) |
-| Game card | `nk_ui_tile(ui, id, &spec)` | `surface_raised`, `line` edge, radius 12; art panel flush with the top (tint per title, badge top-left; the disc's own `ICON0.PNG` once read, a showcase demo's picture, or the "ART FROM YOUR DISC" placeholder); name in `TILE_TITLE` (two lines); meta row: marker + status word in the status colour, disc ID right in `muted`. The badge says YOUR DISC, or BETA / UNOFFICIAL for a disc whose own ID is not a retail disc ID (a beta or prototype; its disc ID is the X... key Nakagawa derived from its contents, [Betas and other non-retail discs](YOUR_OWN_GAMES.md#betas-and-other-non-retail-discs)) |
+| Game card | `nk_ui_tile(ui, id, &spec)` | `surface_raised`, `line` edge, radius 12; art panel flush with the top (tint per title, badge top-left; the disc's own `ICON0.PNG` once read, a showcase demo's picture, or the "ART FROM YOUR DISC" placeholder); name in `TILE_TITLE` (two lines); meta row: marker + status word in the status colour, disc ID right in `muted` (when another card has the disc ID, the end of the image's path that tells the two apart, such as `retail/Game.iso`, cut to the room the status leaves; Remove from library names it too, #4415). The badge says YOUR DISC, or BETA / UNOFFICIAL for a disc whose own ID is not a retail disc ID (a beta or prototype; its disc ID is the X... key Nakagawa derived from its contents, [Betas and other non-retail discs](YOUR_OWN_GAMES.md#betas-and-other-non-retail-discs)) |
 | Add card | `nk_ui_add_tile` | ground fill, `line_strong` edge; 44 px outlined plus in accent, centred name and one-line note |
 | Hero | `nk_ui_hero` | the title's art panel at 480:272 with a badge caption and the size note; the disc's `PIC1.PNG` fills it, else its `ICON0.PNG` sits centred, else the placeholder |
 | Status pill | `nk_ui_status_pill` | 26 px, `surface_high`, `line_strong`, radius 4, `LABEL_S` in the status colour, marker first |
@@ -486,8 +486,8 @@ model for every input: a Find action (a button, and a controller button) opens a
 as you type, with an on-screen keyboard for controllers, and Esc or B clears and closes it. Typing a letter to open it
 would collide with the letter shortcuts, so "/" and Ctrl+F open it from a hardware keyboard and every letter shortcut stays (#1742). A library holds up to 4096 games; only the page shown reads
 its disc icons and checks its packages, so a page of a large library costs what a small library does. Empty library: one centred 640 px card with a disc icon, `TITLE` "Add your first game", a `BODY`
-line, the primary START SETUP WIZARD button (the default focus), CHOOSE A DISC IMAGE, and a caption about dropping an
-.iso onto the window. Android is not a PC and its window takes no dropped file (`player_ui_host_is_pc`): there the
+line, the primary START SETUP WIZARD button (the default focus), CHOOSE A DISC IMAGE, and a caption about dropping a
+disc image onto the window. Android is not a PC and its window takes no dropped file (`player_ui_host_is_pc`): there the
 card, TEST THIS DEVICE, the setup wizard and the title page say "this device" instead of "this PC", and neither the
 card nor the wizard mentions dropping a file.
 

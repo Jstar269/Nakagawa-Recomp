@@ -522,6 +522,11 @@ player's remove refuses to guess which of the two to take out. `--iso-path` must
 that disc ID: an image it does not hold stops the build before it compiles anything, and the message says to add
 that image to the library first.
 
+The player tells the two apart by the end of each image's path: its card shows `retail/Game.iso` or `fan/Game.iso`
+where the shared disc ID would be, and Remove from library names it too (#4415). Rebuild now and Add
+to queue on one image's page build from that image; if it leaves the library first, the queue drops it rather than
+build the other image (#4923).
+
 ### Catching a title that went backwards
 
 `tools/library_regress.py` turns library runs into a regression net. `record <library-build.json> --store <folder>`
