@@ -23,7 +23,7 @@ it on.
 - **Loading speed** (Experimental) fast-forwards silent disc loads in Enhanced and Ace. It has not been measured yet,
   and older game packages need a rebuild to use it.
 - **Fast forward:** in Enhanced and Ace, hold Tab or press F9.
-- **Cheats** come from a CWCheat file you supply ([how](YOUR_OWN_GAMES.md#cheats)).
+- **Cheats** (Experimental) come from a CWCheat file you supply ([how](YOUR_OWN_GAMES.md#cheats)).
 - **Online play** lets games use the PSP's ad hoc multiplayer over the internet through a community server. The
   connection is not encrypted ([how](ONLINE_FEATURES.md#online-play)).
 - **Local play** (Experimental) joins devices on one home network, with no internet server

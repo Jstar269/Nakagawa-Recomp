@@ -551,8 +551,8 @@ distributions have not been tried, so their package names are not listed here.
 
 You do not need SDL3 from your distribution: when the system has none, the build uses the archive's own. When
 something is missing, BUILD GAME stops before it starts and names it (`BUILD_TOOLCHAIN_MISSING` for the compiler,
-Make or Python; `BUILD_LIBRARIES_MISSING` for Vulkan or SDL3). Build tools are downloaded only on Windows; on
-Linux the build uses the ones your system has.
+Make or Python; `BUILD_LIBRARIES_MISSING` for Vulkan or SDL3, whose Fedora package is
+`SDL3-devel`). Build tools are downloaded only on Windows; on Linux the build uses the ones your system has.
 
 **Install.**
 
