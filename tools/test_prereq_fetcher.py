@@ -2322,7 +2322,7 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         # switch is off.
         self.assertIn("settings->online_news = false;", pstate)
         news = main.split("static void player_news_start(", 1)[1]
-        self.assertLess(news.index("if (!app->settings.online_news ||"),
+        self.assertLess(news.index("if (!app->news_available || !app->settings.online_news ||"),
                         news.index("SDL_CreateThread(player_news_thread"))
         self.assertEqual(len(re.findall(r"SDL_CreateThread\(player_news_thread", main)), 1)
         self.assertEqual(len(re.findall(r"\bplayer_news_native_get\b", main)), 2)
