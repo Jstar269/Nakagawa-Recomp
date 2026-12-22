@@ -1011,11 +1011,15 @@ Cross or Enter types the highlighted key, Circle or Esc cancels, Start or Tab co
 L/R switch letter case. A physical keyboard also types directly, and Backspace deletes. The
 field's maximum length and its inputtype (`SceUtilityOskData` at +0x10, PSPSDK layout) limit
 what it accepts. While it is open the title's pad reads nothing, including the sample whose
-press confirms or cancels it, and guest time keeps running.
+press confirms or cancels it, and guest time keeps running. A button still held when the
+keyboard closes stays out of the title's pad until it is released, so the press that closed it
+never reaches the title as a new press.
 
 A route answers the in-window keyboard with ordinary `PRESS` steps. The keyboard reads every
 controller sample while it is open, as the system keyboard polls the pad on a PSP, so a press
-it takes counts as read by the route. `SR_OSK_TEXT` and `SR_OSK_SCRIPT` are not needed for it.
+it takes counts as read by the route. What is left of that `PRESS` after the keyboard closes does not
+reach the title: give the title a `PRESS` of its own, after a `DELAY` when it is the same button (two
+`PRESS` steps in a row are one hold). `SR_OSK_TEXT` and `SR_OSK_SCRIPT` are not needed for it.
 `SR_WINDOW_HIDDEN=1` runs the same presenter with a hidden window, so a headless route keeps the
 window's keyboard and its frame capture without a visible window. The GDI window (`SR_VIDEO=gdi`)
 is made hidden too, but it draws no keyboard. The GPU selftest make targets (`HIDDEN_WINDOW_TARGETS` in
@@ -1063,7 +1067,8 @@ for the drawing), and a person answers them:
   saved or deleted; stderr names it. A cancel is always a cancel.
 
 While a dialog is open the game's pad reads nothing and guest time keeps running, as under the
-keyboard, and Esc answers the dialog instead of opening the pause menu.
+keyboard, and a button still held when the dialog closes stays out of the game's pad until it is
+released. Esc answers the dialog instead of opening the pause menu.
 
 A run that nobody is watching is answered at the dialog's first update, so no test or route
 waits: a hidden window (`SR_WINDOW_HIDDEN`), a headless or offscreen presenter, and a run with
