@@ -6428,19 +6428,15 @@ static void assert_android_inbox_notice(const GameRecord *game, const NkAndroidI
         }
         assert(shown && notice.state);
         assert((notice.plays != NULL) == report->installed_plays);
-        bool kept = shared || report->library_shared; /* Remove keeps a shared package */
-        bool steps = result == NK_ANDROID_INBOX_DIFFERENT && !kept;
-        assert((notice.steps != NULL) == steps && (notice.before != NULL) == steps);
+        bool kept = shared || report->library_shared; /* another entry uses the package */
+        bool offer = result == NK_ANDROID_INBOX_DIFFERENT && !kept;
+        assert((notice.replace != NULL) == offer);
         /* Each message is its catalog row, and one literal fragment per message pins what it
            promises, so a rewording that drops the promise fails here too (#5122). */
         assert(strstr(notice.state, "Your installed build is unchanged."));
-        if (steps) {
-            assert(strcmp(notice.before, NK_UI_EN_TITLE_INBOX_BEFORE) == 0 &&
-                   strstr(notice.before, "Your saves are kept."));
-            assert(strcmp(notice.steps, NK_UI_EN_TITLE_INBOX_STEPS) == 0 &&
-                   strstr(notice.steps, "no delete options ticked"));
-            assert(!strstr(notice.steps, "both") && !strstr(notice.before, "both"));
-        }
+        if (offer)
+            assert(strcmp(notice.replace, NK_UI_EN_TITLE_INBOX_REPLACE) == 0 &&
+                   strstr(notice.replace, "keeps your installed build if the check fails"));
         switch (result) {
         case NK_ANDROID_INBOX_DIFFERENT:
             assert(strcmp(notice.state, NK_UI_EN_TITLE_INBOX_DIFFERENT) == 0 &&
@@ -6467,12 +6463,9 @@ static void assert_android_inbox_notice(const GameRecord *game, const NkAndroidI
         case NK_ANDROID_INBOX_UNKNOWN:
             /* Any doubt: one wording that asks for nothing, and why. */
             assert(strcmp(notice.state, NK_UI_EN_TITLE_INBOX_UNKNOWN) == 0 &&
-                   strstr(notice.state, "no steps are shown") &&
+                   strstr(notice.state, "Replace and play isn't offered") &&
                    !strstr(notice.state, "Remove") && notice.reason);
-            if (report->doubt == NK_ANDROID_INBOX_DOUBT_AFTER)
-                assert(strcmp(notice.reason, NK_UI_EN_TITLE_INBOX_UNKNOWN_AFTER) == 0 &&
-                       strstr(notice.reason, "adding the disc again"));
-            else if (report->doubt == NK_ANDROID_INBOX_DOUBT_INSTALLED)
+            if (report->doubt == NK_ANDROID_INBOX_DOUBT_INSTALLED)
                 assert(strcmp(notice.reason, NK_UI_EN_TITLE_INBOX_UNKNOWN_INSTALLED) == 0 &&
                        strstr(notice.reason, "list of its files is missing or damaged"));
             else
@@ -7674,8 +7667,8 @@ static void test_android_inbox_reads_the_staged_package(void) {
     assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_UNUSABLE);
     write_text_file(path, manifest);
     free(manifest);
-    /* The pair: what the steps would have led to. Remove deletes the package and the
-       profile, adding the disc writes the profile again, and Import refuses. */
+    /* With no package and the profile written again from the image (as Remove and adding the
+       disc again do), Import refuses the unlisted copy. */
     snprintf(path, sizeof(path), "%s/packages/%s", destination, disc);
     assert(nk_platform_remove_tree(path, NULL));
     snprintf(path, sizeof(path), "%s/experimental/%s", destination, disc);
@@ -7691,18 +7684,17 @@ static void test_android_inbox_reads_the_staged_package(void) {
     assert(nk_platform_path_missing(path));
 
     /* With the disc's executable digest the library's profile supplies the launch, so
-       Import would take the unlisted copy today. But the steps delete that profile and
-       adding the disc writes it again from the image (#4498 round 4 H1): what Import would
-       then do is not read before the steps, so there are none, afresh or reused. A changed
-       profile is still an input: checked again rather than reused. */
+       Import takes the unlisted copy. Replace keeps that profile (#4498), so the offer stands,
+       afresh or reused. A changed profile is still an input: checked again rather than
+       reused. */
     android_staged_fixture(inbox, destination, iso, seed, media, hash, &entry);
     write_text_file(save, "synthetic saved game");
     android_inbox_unlist_manifest(package);
     NkAndroidInboxReport after = assert_android_inbox_probe(inbox, destination, &game, save,
-                                                            NK_ANDROID_INBOX_UNKNOWN);
-    assert(after.doubt == NK_ANDROID_INBOX_DOUBT_AFTER && after.installed_plays && after.stamp_ok);
+                                                            NK_ANDROID_INBOX_DIFFERENT);
+    assert(after.installed_plays && after.stamp_ok);
     (void)assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &after,
-                                          NK_ANDROID_INBOX_UNKNOWN);
+                                          NK_ANDROID_INBOX_DIFFERENT);
     snprintf(path, sizeof(path), "%s/experimental/%s/profile.json", destination, disc);
     char *profile = read_text_file(path);
     assert(profile && nk_remove_utf8(path) == 0);
@@ -7711,28 +7703,22 @@ static void test_android_inbox_reads_the_staged_package(void) {
     write_text_file(path, profile);
     free(profile);
     (void)assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &after,
-                                          NK_ANDROID_INBOX_UNKNOWN);
-    /* What the steps lead to: Remove deletes the package and the profile; adding the disc
-       again inspects the image and writes the profile from that inspection (main.c,
-       player_populate_inspected_game); Import runs for the entry that makes, and refuses. */
-    snprintf(path, sizeof(path), "%s/packages/%s", destination, disc);
-    assert(nk_platform_remove_tree(path, NULL));
-    char experimental[NK_MAX_PATH * 3];
-    snprintf(experimental, sizeof(experimental), "%s/experimental/%s", destination, disc);
-    assert(nk_platform_remove_tree(experimental, NULL));
-    IsoInspectResult inspected;
-    assert(iso_inspect_file(iso, &inspected) && inspected.success && !inspected.is_supported);
-    assert(nk_title_manifest_write_experimental_profile(
-        iso, inspected.param_sfo_parsed, disc, "Generic import fixture",
-        inspected.executables.selected_path, destination, profile_id, sizeof(profile_id),
-        reason, sizeof(reason)));
-    NkGameEntry readded = entry;
-    snprintf(readded.title_id, sizeof(readded.title_id), "%s", profile_id);
-    snprintf(readded.selected_executable, sizeof(readded.selected_executable), "%s",
-             inspected.executables.selected_path);
-    bool imported = nk_launch_import_android_package(inbox, destination, &readded, reason, sizeof(reason));
-    if (imported) fprintf(stderr, "staged import after the steps unexpectedly took the copy\n");
-    assert(!imported && nk_platform_path_missing(path));
+                                          NK_ANDROID_INBOX_DIFFERENT);
+    /* What the offer leads to: Replace checks the copy for this entry, with its profile, and
+       swaps it in; the profile and the save stay byte for byte (#4498). */
+    char *profile_before = read_text_file(path);
+    assert(profile_before);
+    bool replaced = nk_launch_replace_android_package(inbox, destination, &entry, reason, sizeof(reason));
+    if (!replaced) fprintf(stderr, "staged replace: %s\n", reason);
+    assert(replaced);
+    char *profile_after = read_text_file(path);
+    assert(profile_after && strcmp(profile_before, profile_after) == 0);
+    free(profile_before);
+    free(profile_after);
+    char *save_text = read_text_file(save);
+    assert(save_text && strcmp(save_text, "synthetic saved game") == 0);
+    free(save_text);
+    assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_SAME);
     puts("[PLAYER_STATE_TEST] Android inbox judged as Import's staged copy PASS");
     assert(nk_platform_remove_tree(inbox, NULL));
     assert(nk_platform_remove_tree(destination, NULL));
@@ -7919,7 +7905,7 @@ static void test_android_inbox_results_hold_only_while_read(void) {
     assert(report.installed_plays);
 
     /* #4498 round 4 M2: the same build in both places, but the installed completion record
-       is gone or is no list: nothing shows the inbox holds a different build, so no steps,
+       is gone or is no list: nothing shows the inbox holds a different build, so no offer,
        afresh or reused. */
     char installed_completion[NK_MAX_PATH + 128];
     snprintf(installed_completion, sizeof(installed_completion), "%s/packages/%s/completion-manifest.json",
@@ -7960,9 +7946,9 @@ static void test_android_inbox_results_hold_only_while_read(void) {
     report = assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_DIFFERENT);
     assert(report.installed_plays);
 
-    /* #4498 round 4 M1: a result with steps is reused only once every file it was read
-       from opens again. Held, the page is told at once and shows no steps; released, the
-       next look gives the steps again. */
+    /* #4498 round 4 M1: a result with an offer is reused only once every file it was read
+       from opens again. Held, the page is told at once and offers nothing; released, the
+       next look offers Replace and play again. */
     for (size_t i = 0; i < sizeof(held_paths) / sizeof(held_paths[0]); ++i) {
         AndroidInboxHold hold;
         if (!android_inbox_hold(held_paths[i], &hold)) {
@@ -8029,7 +8015,7 @@ static void test_android_inbox_results_hold_only_while_read(void) {
     report = assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_DIFFERENT);
     assert(report.library_shared);
     PlayerAndroidInboxNotice kept;
-    assert(player_android_inbox_notice(&game, &game, &report, false, &kept) && !kept.steps &&
+    assert(player_android_inbox_notice(&game, &game, &report, false, &kept) && !kept.replace &&
            kept.reason && strstr(kept.reason, "same disc ID"));
     report = assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &report,
                                              NK_ANDROID_INBOX_DIFFERENT);
@@ -8049,16 +8035,15 @@ static void test_android_inbox_results_hold_only_while_read(void) {
     report = assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_DIFFERENT);
     assert(!report.library_shared);
 
-    /* #4498 round 4 H1, catalogued game: the steps make a new library entry from the image.
-       Where the entry the check judged for is not the one the image gives (here an entry
-       with no disc revision, which the image's own record has), there are no steps. */
+    /* Replace keeps the library entry the check judged for, even one the image would no
+       longer give (here an entry with no disc revision, which the image's own record has):
+       the offer is for that entry, as Replace's own check is. */
     GameRecord older = game;
     older.disc_version[0] = '\0';
-    NkAndroidInboxReport readd = assert_android_inbox_probe(inbox, destination, &older, save,
-                                                            NK_ANDROID_INBOX_UNKNOWN);
-    assert(readd.doubt == NK_ANDROID_INBOX_DOUBT_AFTER);
-    (void)assert_android_inbox_probe_with(inbox, destination, &older, save, NULL, &readd,
-                                          NK_ANDROID_INBOX_UNKNOWN);
+    NkAndroidInboxReport kept_entry = assert_android_inbox_probe(inbox, destination, &older, save,
+                                                                 NK_ANDROID_INBOX_DIFFERENT);
+    (void)assert_android_inbox_probe_with(inbox, destination, &older, save, NULL, &kept_entry,
+                                          NK_ANDROID_INBOX_DIFFERENT);
 
     /* The disc image is written during the check: no steps from it. */
     nk_title_manifest_test_set_android_inbox_checkpoint(android_inbox_rewrite, iso);
@@ -8097,10 +8082,10 @@ static void test_android_inbox_results_hold_only_while_read(void) {
     assert(calls == 1);
     NkAndroidInboxReport shown = again;
     PlayerAndroidInboxNotice notice;
-    assert(player_android_inbox_notice(&game, &game, &shown, false, &notice) && notice.steps);
+    assert(player_android_inbox_notice(&game, &game, &shown, false, &notice) && notice.replace);
     assert(player_android_inbox_pending(&shown) && shown.result == NK_ANDROID_INBOX_UNKNOWN);
     assert(player_android_inbox_notice(&game, &game, &shown, false, &notice));
-    assert(!notice.steps && !notice.before && !notice.plays && strstr(notice.reason, "checks again"));
+    assert(!notice.replace && !notice.plays && strstr(notice.reason, "checks again"));
     assert(!player_android_inbox_pending(&shown));
     NkAndroidInboxReport silent = {0};
     silent.result = NK_ANDROID_INBOX_SAME;
@@ -8144,6 +8129,331 @@ static void test_android_inbox_results_hold_only_while_read(void) {
          "NK_TITLE_MANIFEST_TEST_SEAMS");
 }
 #endif /* NK_TITLE_MANIFEST_TEST_SEAMS */
+
+/* Gives one artifact of a package new bytes of the same size (byte `byte` changed) and records
+   its new digest in the package's completion record, as a valid rebuild of that file would. */
+static void android_inbox_rebuild_image(const char *package, size_t byte) {
+    char image[NK_MAX_PATH + 128], completion[NK_MAX_PATH + 128], before[65], after[65];
+    snprintf(image, sizeof(image), "%s/%s", package, ANDROID_DEMO_IMAGE);
+    snprintf(completion, sizeof(completion), "%s/completion-manifest.json", package);
+    fixture_sha_file(image, before);
+    char *bytes = read_text_file(image);
+    assert(bytes && strlen(bytes) > byte);
+    bytes[byte] = bytes[byte] == 'x' ? 'y' : 'x';
+    write_text_file(image, bytes);
+    free(bytes);
+    fixture_sha_file(image, after);
+    char *record = read_text_file(completion);
+    char *entry = record ? strstr(record, ANDROID_DEMO_IMAGE) : NULL;
+    char *at = entry ? strstr(entry, before) : NULL;
+    assert(at);
+    memcpy(at, after, 64);
+    write_text_file(completion, record);
+    free(record);
+}
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+extern const char *g_player_state_test_android_inbox;
+#endif
+
+static bool android_staging_count_entry(const char *name, bool is_dir, void *ctx) {
+    (void)is_dir;
+    if (strncmp(name, ".android-import-", 16) == 0) *(int *)ctx += 1;
+    return true;
+}
+
+/* The import staging folders left in the library's root: each can hold a whole package. */
+static int android_staging_left(const char *destination) {
+    int count = 0;
+    assert(nk_platform_list_dir(destination, android_staging_count_entry, &count));
+    return count;
+}
+
+/* #4498: with a build installed, a newer one copied to the inbox is offered as Replace and
+   play. Its launch checks the new build first and swaps it in only once that passes; a
+   refused build, or a swap that fails, leaves the installed build as it was, and saves are
+   never touched. */
+static void test_android_inbox_replace_and_play(void) {
+    const NkTitleEntry *title = NULL;
+    for (int i = 0; i < nk_title_catalog_count && !title; i++) {
+        const NkTitleEntry *candidate = &nk_title_catalog_entries[i];
+        if (candidate->id && strncmp(candidate->id, "showcase-", 9) != 0 &&
+            candidate->primary_disc_id) title = candidate;
+    }
+    assert(title != NULL);
+    const char *disc = title->primary_disc_id;
+    char root[NK_MAX_PATH], inbox[NK_MAX_PATH + 32], destination[NK_MAX_PATH + 32];
+    char iso[NK_MAX_PATH + 32], seed[NK_MAX_PATH + 32], package[NK_MAX_PATH + 60];
+    char installed[NK_MAX_PATH + 60], from[NK_MAX_PATH + 128], to[NK_MAX_PATH + 128];
+    char save[NK_MAX_PATH + 64], identity[NK_MAX_PATH + 139], inbox_identity[NK_MAX_PATH + 139];
+    char hash[65], media[256], reason[1024], old_build[65], new_build[65], now[65];
+    assert(nk_platform_get_path(NK_PATH_CACHE, root, sizeof(root)));
+    snprintf(inbox, sizeof(inbox), "%s/replace-inbox", root);
+    snprintf(destination, sizeof(destination), "%s/replace-library", root);
+    snprintf(iso, sizeof(iso), "%s/replace.iso", root);
+    snprintf(seed, sizeof(seed), "%s/replace.seed", root);
+    android_inbox_library(root, "replace");
+    assert(nk_platform_remove_tree(inbox, NULL));
+    assert(nk_platform_remove_tree(destination, NULL));
+    assert(nk_platform_mkdir_p_private(destination));
+    unsigned char arm64_elf[64] = {0x7f, 'E', 'L', 'F', 2, 1, 1};
+    arm64_elf[16] = 3;
+    arm64_elf[18] = 183;
+    write_binary_file(seed, arm64_elf, sizeof(arm64_elf));
+    write_player_package_preflight_iso(iso, disc, "Android import fixture", true);
+    unsigned char eboot[0x100] = {0};
+    memcpy(eboot, "~PSP", 4);
+    eboot[0x27] = 1;
+    eboot[0x55] = 0x10;
+    fixture_sha_bytes(eboot, sizeof(eboot), hash);
+    snprintf(media, sizeof(media),
+             "{\"executable\":{\"path\":\"PSP_GAME/SYSDIR/EBOOT.BIN\",\"sha256\":\"%s\"},\"modules\":[]}",
+             hash);
+    write_runtime_package_fixture_with_source_media(
+        inbox, disc, title->id, SR_CPUSTATE_ABI_VERSION, ANDROID_DEMO_LIBRARY, FIXTURE_SHA256, seed, media);
+    snprintf(package, sizeof(package), "%s/packages/%s", inbox, disc);
+    snprintf(from, sizeof(from), "%s/%s.exe", package, title->id);
+    snprintf(to, sizeof(to), "%s/%s", package, ANDROID_DEMO_LIBRARY);
+    assert(nk_rename_utf8(from, to) == 0);
+    snprintf(from, sizeof(from), "%s/%s_image.bin", package, title->id);
+    snprintf(to, sizeof(to), "%s/%s", package, ANDROID_DEMO_IMAGE);
+    assert(nk_rename_utf8(from, to) == 0);
+    GameRecord game = {0};
+    snprintf(game.disc_id, sizeof(game.disc_id), "%s", disc);
+    snprintf(game.title_id, sizeof(game.title_id), "%s", title->id);
+    assert(strlen(iso) < sizeof(game.iso_path));
+    memcpy(game.iso_path, iso, strlen(iso) + 1);
+    snprintf(game.selected_executable, sizeof(game.selected_executable), "EBOOT.BIN");
+    snprintf(game.disc_version, sizeof(game.disc_version), "1.00");
+    snprintf(installed, sizeof(installed), "%s/packages/%s", destination, disc);
+    snprintf(identity, sizeof(identity), "%s/title-input-identities/%s/title-input-identity.json",
+             destination, disc);
+    snprintf(inbox_identity, sizeof(inbox_identity),
+             "%s/title-input-identities/%s/title-input-identity.json", inbox, disc);
+
+    /* Nothing installed yet: Replace refuses, and Import is the way in. */
+    assert(!nk_launch_replace_android_package(inbox, destination, &game, reason, sizeof(reason)));
+    assert(strcmp(reason, NK_UI_EN_ADAPTER_REPLACE_NOTHING_INSTALLED) == 0 &&
+           nk_platform_path_missing(installed));
+    assert(nk_launch_import_android_package(inbox, destination, &game, reason, sizeof(reason)));
+    snprintf(save, sizeof(save), "%s/save.bin", destination);
+    write_text_file(save, "synthetic saved game");
+    char save_before[65], identity_before[65], after[65];
+    fixture_sha_file(save, save_before);
+    fixture_sha_file(identity, identity_before);
+    bundle_test_tree_digest(installed, old_build);
+
+    /* A new build is copied to the inbox: the page offers Replace and play, and no step that
+       removes the installed build first. */
+    android_inbox_rebuild_image(package, 1u);
+    bundle_test_tree_digest(package, new_build);
+    assert(strcmp(old_build, new_build) != 0);
+    NkAndroidInboxReport report = assert_android_inbox_probe(inbox, destination, &game, save,
+                                                             NK_ANDROID_INBOX_DIFFERENT);
+    PlayerAndroidInboxNotice notice;
+    assert(player_android_inbox_notice(&game, &game, &report, false, &notice) && notice.replace);
+    assert(strcmp(notice.replace, NK_UI_EN_TITLE_INBOX_REPLACE) == 0 && !strstr(notice.replace, "Remove"));
+    /* Two entries of the disc share the package: no offer. */
+    assert(player_android_inbox_notice(&game, &game, &report, true, &notice) && !notice.replace);
+
+    /* Refusals leave the installed build, its identity record and the save as they were. */
+    char *image_bytes = NULL;
+    {
+        char image[NK_MAX_PATH + 128];
+        snprintf(image, sizeof(image), "%s/%s", package, ANDROID_DEMO_IMAGE);
+        image_bytes = read_text_file(image);
+        assert(image_bytes);
+        write_text_file(image, "damaged in the copy");
+        assert(!nk_launch_replace_android_package(inbox, destination, &game, reason, sizeof(reason)));
+        assert(strstr(reason, "The new build didn't pass the check, so your installed build was kept. ") ==
+                   reason && strlen(reason) > strlen(NK_UI_EN_ADAPTER_REPLACE_CHECK_FAILED));
+        bundle_test_tree_digest(installed, now);
+        assert(strcmp(now, old_build) == 0);
+        write_text_file(image, image_bytes);
+        free(image_bytes);
+    }
+    char *identity_bytes = read_text_file(inbox_identity);
+    assert(identity_bytes);
+    FILE *append = nk_fopen_utf8(inbox_identity, "ab");
+    assert(append && fputc('\n', append) != EOF && fclose(append) == 0);
+    assert(!nk_launch_replace_android_package(inbox, destination, &game, reason, sizeof(reason)));
+    bundle_test_tree_digest(installed, now);
+    assert(strcmp(now, old_build) == 0);
+    write_text_file(inbox_identity, identity_bytes);
+    free(identity_bytes);
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    /* The swap's own moves fail: the old build stays, or goes back, where it was. */
+    for (unsigned step = 1u; step <= 2u; ++step) {
+        nk_title_manifest_test_fail_android_replace_steps(step);
+        assert(!nk_launch_replace_android_package(inbox, destination, &game, reason, sizeof(reason)));
+        nk_title_manifest_test_fail_android_replace_steps(0u);
+        assert(strcmp(reason, NK_UI_EN_ADAPTER_REPLACE_KEPT) == 0);
+        bundle_test_tree_digest(installed, now);
+        assert(strcmp(now, old_build) == 0);
+        assert(android_staging_left(destination) == 0);
+    }
+    /* The new build's move fails and so does the old one's move back: the old build is never
+       deleted. It stays in the staging folder, without the staged copy of the new build, and
+       the reason names where; the inbox keeps the new build for Import. */
+    {
+        char leftover[NK_MAX_PATH * 2], kept_folder[NK_MAX_PATH * 2];
+        char expected[NK_MAX_PATH * 2 + 512], staged_copy[NK_MAX_PATH * 2 + 64];
+        nk_title_manifest_test_fail_android_replace_steps(2u | 4u);
+        assert(!nk_launch_replace_android_package(inbox, destination, &game, reason, sizeof(reason)));
+        nk_title_manifest_test_fail_android_replace_steps(0u);
+        assert(nk_platform_path_missing(installed));
+        const char *at = strstr(reason, destination);
+        const char *end = at ? strstr(at, "replaced") : NULL;
+        assert(end);
+        size_t length = (size_t)(end - at) + strlen("replaced");
+        assert(length > 9u && length < sizeof(leftover));
+        memcpy(leftover, at, length);
+        leftover[length] = '\0';
+        int written = snprintf(expected, sizeof(expected), NK_UI_EN_ADAPTER_REPLACE_LOST, leftover);
+        assert(written > 0 && (size_t)written < sizeof(expected) && strcmp(reason, expected) == 0);
+        bundle_test_tree_digest(leftover, now);
+        assert(strcmp(now, old_build) == 0);
+        bundle_test_tree_digest(package, now);
+        assert(strcmp(now, new_build) == 0);
+        /* The folder that holds it: the leftover without its separator and "replaced". */
+        assert(leftover[length - 9u] == '/' || leftover[length - 9u] == '\\');
+        memcpy(kept_folder, leftover, length - 9u);
+        kept_folder[length - 9u] = '\0';
+        written = snprintf(staged_copy, sizeof(staged_copy), "%s/packages/%s", kept_folder, disc);
+        assert(written > 0 && (size_t)written < sizeof(staged_copy));
+        assert(nk_platform_dir_exists(kept_folder) && nk_platform_path_missing(staged_copy));
+        /* The old build is put back by hand for the rest of the test. */
+        assert(nk_rename_utf8(leftover, installed) == 0);
+        assert(nk_platform_remove_tree(kept_folder, NULL));
+        bundle_test_tree_digest(installed, now);
+        assert(strcmp(now, old_build) == 0);
+    }
+#endif
+    fixture_sha_file(save, after);
+    assert(strcmp(after, save_before) == 0);
+    fixture_sha_file(identity, after);
+    assert(strcmp(after, identity_before) == 0);
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    /* Through the launch: Replace and play arms this one launch, which swaps the build in
+       before it validates the package; the inbox keeps its copy. */
+    PlayerApp *app = calloc(1u, sizeof(*app));
+    assert(app);
+    nk_library_init(&app->library);
+    assert(nk_library_add_or_update(&app->library, &game) == NK_OK);
+    GameRecord other_game = game;
+    snprintf(other_game.disc_id, sizeof(other_game.disc_id), "%s", "ULUS99997");
+    snprintf(other_game.iso_path, sizeof(other_game.iso_path), "%s", "another-game.iso");
+    assert(nk_library_add_or_update(&app->library, &other_game) == NK_OK);
+    player_app_sync_library(app);
+    assert(app->game_count == 2 && strcmp(app->games[0].disc_id, disc) == 0);
+    player_app_set_runtime_root(app, destination);
+    snprintf(app->player_version, sizeof(app->player_version), "test-player");
+    assert(!player_app_request_replace_and_play(app, 0)); /* no inbox on this host */
+    assert(!app->launch_replace_package[0]);
+    g_player_state_test_android_inbox = inbox;
+    PlayerLaunchWork *work = calloc(1u, sizeof(*work));
+    assert(work);
+    /* A plain Play leaves the installed build alone. */
+    player_app_request_launch(app, 0);
+    assert(player_app_launch_begin(app, 0, work) && !work->replace_android_package);
+    player_launch_work_run(work);
+    player_launch_work_release(work);
+    bundle_test_tree_digest(installed, now);
+    assert(strcmp(now, old_build) == 0);
+    /* Not offered, and nothing armed or asked for, while its launch would be dropped: a game
+       runs or is starting, or a build of this game runs. */
+    player_app_discard_launch_request(app);
+    for (int busy = 0; busy < 3; ++busy) {
+        app->is_game_running = busy == 0;
+        app->launch_pending = busy == 1;
+        app->build_session.is_building = busy == 2;
+        snprintf(app->build_session.disc_id, sizeof(app->build_session.disc_id), "%s", disc);
+        assert(!player_app_can_replace_and_play(app, 0));
+        assert(!player_app_request_replace_and_play(app, 0));
+        assert(!app->request_launch && !app->launch_replace_package[0]);
+    }
+    app->build_session.is_building = false;
+    assert(player_app_can_replace_and_play(app, 0));
+    /* Armed for this game: a launch of another one replaces nothing. */
+    memset(work, 0, sizeof(*work));
+    assert(player_app_request_replace_and_play(app, 0));
+    assert(player_app_launch_begin(app, 1, work) && !work->replace_android_package);
+    player_launch_work_release(work);
+    /* A refused replace starts nothing, and its card never says to import again. */
+    {
+        char image[NK_MAX_PATH + 128];
+        snprintf(image, sizeof(image), "%s/%s", package, ANDROID_DEMO_IMAGE);
+        image_bytes = read_text_file(image);
+        write_text_file(image, "damaged in the copy");
+        memset(work, 0, sizeof(*work));
+        assert(player_app_request_replace_and_play(app, 0));
+        assert(player_app_launch_begin(app, 0, work));
+        player_launch_work_run(work);
+        assert(work->failed_step == PLAYER_LAUNCH_STEP_PACKAGE && work->replace_refused &&
+               !work->installed_android_package);
+        uint64_t cache_generation = app->runtime_package_cache_generation;
+        assert(!player_app_launch_finish(app, work));
+        assert(app->active_view == VIEW_ERROR &&
+               strcmp(app->last_error.message, NK_UI_EN_ADAPTER_REPLACE_REFUSED) == 0);
+        assert(strstr(player_error_card_details(&app->last_error), "your installed build was kept"));
+        assert(app->runtime_package_cache_generation != cache_generation);
+        write_text_file(image, image_bytes);
+        free(image_bytes);
+        bundle_test_tree_digest(installed, now);
+        assert(strcmp(now, old_build) == 0);
+        bundle_test_tree_digest(package, now);
+        assert(strcmp(now, new_build) == 0);
+    }
+    memset(work, 0, sizeof(*work));
+    assert(player_app_request_replace_and_play(app, 0) && app->launch_replace_package[0]);
+    assert(player_app_launch_begin(app, 0, work) && work->replace_android_package);
+    assert(!app->launch_replace_package[0]); /* this launch only */
+    player_launch_work_run(work);
+    if (work->failed_step == PLAYER_LAUNCH_STEP_PACKAGE)
+        fprintf(stderr, "Replace and play: %s\n", work->package_error);
+    assert(work->failed_step != PLAYER_LAUNCH_STEP_PACKAGE && work->installed_android_package &&
+           !work->replace_refused);
+    player_launch_work_release(work);
+    free(work);
+    g_player_state_test_android_inbox = NULL;
+    free(app);
+#else
+    assert(nk_launch_replace_android_package(inbox, destination, &game, reason, sizeof(reason)));
+#endif
+    bundle_test_tree_digest(installed, now);
+    assert(strcmp(now, new_build) == 0);
+    bundle_test_tree_digest(package, now);
+    assert(strcmp(now, new_build) == 0);
+    assert(android_staging_left(destination) == 0); /* the old build went with it */
+    fixture_sha_file(save, after);
+    assert(strcmp(after, save_before) == 0);
+    fixture_sha_file(identity, after);
+    assert(strcmp(after, identity_before) == 0);
+    (void)assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_SAME);
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    /* Both moves succeed but the packages folder's sync fails: the reason says the new build is
+       in place, not that the installed one was kept. */
+    char newest[65];
+    android_inbox_rebuild_image(package, 2u);
+    bundle_test_tree_digest(package, newest);
+    assert(strcmp(newest, new_build) != 0);
+    nk_title_manifest_test_fail_android_replace_steps(8u);
+    assert(!nk_launch_replace_android_package(inbox, destination, &game, reason, sizeof(reason)));
+    nk_title_manifest_test_fail_android_replace_steps(0u);
+    assert(strcmp(reason, NK_UI_EN_ADAPTER_REPLACE_UNCONFIRMED) == 0);
+    bundle_test_tree_digest(installed, now);
+    assert(strcmp(now, newest) == 0);
+    fixture_sha_file(save, after);
+    assert(strcmp(after, save_before) == 0);
+    fixture_sha_file(identity, after);
+    assert(strcmp(after, identity_before) == 0);
+#endif
+    puts("[PLAYER_STATE_TEST] Android inbox Replace and play checks first and keeps the old build on refusal PASS");
+    assert(nk_platform_remove_tree(inbox, NULL));
+    assert(nk_platform_remove_tree(destination, NULL));
+    assert(nk_remove_utf8(iso) == 0 && nk_remove_utf8(seed) == 0);
+}
 
 static bool android_demo_listed(const PlayerApp *app, const char *disc) {
     for (int i = 0; i < app->showcase_count; i++) {
@@ -31348,6 +31658,7 @@ int main(int argc, char **argv) {
         test_android_package_import_validates_before_publish();
         test_android_inbox_reads_the_staged_package();
         test_android_inbox_results_hold_only_while_read();
+        test_android_inbox_replace_and_play();
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--remove-moved-tools") == 0) {
@@ -31499,6 +31810,7 @@ int main(int argc, char **argv) {
     test_android_generic_package_uses_its_build_manifest();
     test_android_inbox_reads_the_staged_package();
     test_android_inbox_results_hold_only_while_read();
+    test_android_inbox_replace_and_play();
     test_cancel_after_package_pass();
     test_download_cancel_question();
     test_queue_removed_during_check(self_executable);
