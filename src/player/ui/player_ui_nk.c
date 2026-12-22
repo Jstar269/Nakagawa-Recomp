@@ -1392,10 +1392,12 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
        part (#2150), which the library page names, "On (Ultra)". */
     const PlayerGraphicsPresetRow *preset =
         player_graphics_preset_row(player_app_graphics_preset(app));
+    bool wide_shown_on = false;
     for (size_t layout_index = 0;
          layout_index < sizeof(k_player_ui_enhanced_layout) / sizeof(k_player_ui_enhanced_layout[0]);
          layout_index++) {
         const int p = k_player_ui_enhanced_layout[layout_index].part;
+        if (p == PLAYER_PART_WIDE_SHAPE && !wide_shown_on) continue;
         const PlayerEnhancedPartInfo *info = player_enhanced_part(p);
         PlayerUiEnhancedRow *row = &model->enhanced_rows[model->enhanced_row_count++];
         int library = player_settings_library_part(settings, p);
@@ -1499,6 +1501,7 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
             row->disabled = true;
             row->disabled_reason = NK_UI_STR(ADAPTER_PART_LOGIC_60_ON);
         }
+        if (p == PLAYER_PART_WIDE) wide_shown_on = row->on;
     }
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     {
@@ -2954,6 +2957,7 @@ bool player_ui_nk_test_control_point(const PlayerUiNk *player, unsigned id, floa
     scale = nk_ui_scale_for_viewport(&player->viewport);
     if (rect.x + rect.w * 0.5f < 0.0f || rect.x + rect.w * 0.5f >= scale.logical_w ||
         rect.y + rect.h * 0.5f < 0.0f || rect.y + rect.h * 0.5f >= scale.logical_h) {
+        fprintf(stderr, "[PLAYER_UI_TEST] MOUSE_ON control=%u outside window\n", id);
         return false;
     }
     /* The inverse of nk_ui_sdl_x: logical = (window - origin) * scale. */
@@ -3018,6 +3022,10 @@ const char *player_ui_nk_test_nickname(const PlayerUiNk *player, char *count, si
 
 bool player_ui_nk_test_nickname_refused(const PlayerUiNk *player) {
     return player != NULL && player->nickname_open && player->nickname_refused;
+}
+
+bool player_ui_nk_test_touch(const PlayerUiNk *player) {
+    return player != NULL && nk_ui_input_touch_active(&player->input.input);
 }
 
 bool player_ui_nk_test_laid_out(const PlayerUiNk *player) {
@@ -4099,8 +4107,9 @@ bool player_ui_nk_handle_event(PlayerUiNk *player, const SDL_Event *event) {
             return true;
         }
     } else if (event->type == SDL_EVENT_KEY_DOWN && !event->key.repeat &&
-               /* A queued build can ask for tools over the library route. */
-               player->last_view != VIEW_PREREQ_CONSENT && player->last_view != VIEW_PREREQ_PROGRESS &&
+               /* Only on the library itself: a flow view (Settings, the build tools question
+                  a queued build asks, an error card) is drawn over the library route (#5024). */
+               !player_ui_nk_flow_view(player->last_view) &&
                nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_LIBRARY &&
                player->library_game_total > 0u &&
                (event->key.key == SDLK_SLASH ||
@@ -4277,6 +4286,15 @@ void player_ui_nk_note_gamepad(PlayerUiNk *player, uint32_t which, bool connecte
     event.type = connected ? SDL_EVENT_GAMEPAD_ADDED : SDL_EVENT_GAMEPAD_REMOVED;
     event.gdevice.which = (SDL_JoystickID)which;
     (void)player_ui_nk_handle_event(player, &event);
+}
+
+void player_ui_nk_note_host_press(PlayerUiNk *player, const SDL_Event *event) {
+    NkUiEvent noted[NK_UI_INPUT_MAX_EVENTS];
+    size_t count;
+    if (player == NULL || event == NULL || !player->ready) return;
+    count = nk_ui_sdl_input_host_press(&player->input, event, noted,
+                                       sizeof(noted) / sizeof(noted[0]));
+    for (size_t i = 0u; i < count; ++i) nk_ui_push_event(player->ui, &noted[i]);
 }
 
 static PlayerUiTier player_ui_record_tier(const PlayerUiCompatibilityRecord *record) {
@@ -4468,6 +4486,7 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
             const PlayerEnhancedPartInfo *info = player_enhanced_part(p);
             char part[64];
             if (info == NULL || play.part[p] == 0) continue;
+            if (p == PLAYER_PART_WIDE_SHAPE && play.part[PLAYER_PART_WIDE] == 0) continue;
             /* "16x texture filtering" for a part with levels, else "crisp system text". */
             if (info->value_count > 2) {
                 snprintf(part, sizeof(part), NK_UI_STR(ADAPTER_TITLE_PART_WITH_VALUE),

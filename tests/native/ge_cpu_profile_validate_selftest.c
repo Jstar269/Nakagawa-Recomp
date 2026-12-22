@@ -1830,6 +1830,23 @@ static void test_ge_wide_fill(void) {
     expect(ge_wide_wing_for(7680, 1080) == GE_WIDE_MAX_WING, "wide_fill", "the wing is capped");
     expect(ge_wide_set_wing(77) == 76 && ge_wide_set_wing(0) == 0, "wide_fill",
            "a wing width rounds down to a multiple of 4");
+    /* Picture shape (#4966): Adaptive follows the window; 16:9, 21:9 and 32:9 give the chosen
+     * shape's wing width regardless of the window's dimensions (0, 76 and 240, each <= 256). */
+    for (size_t i = 0; i < sizeof aspects / sizeof aspects[0]; i++) {
+        expect(ge_wide_wing_for_shape(0, aspects[i].w, aspects[i].h) == aspects[i].wing,
+               "wide_fill", "Adaptive picture shape matches window wing width");
+        expect(ge_wide_wing_for_shape(1, aspects[i].w, aspects[i].h) == 0,
+               "wide_fill", "16:9 picture shape gives 0-pixel wings on every window");
+        expect(ge_wide_wing_for_shape(2, aspects[i].w, aspects[i].h) == WIDE_D,
+               "wide_fill", "21:9 picture shape gives 76-pixel wings on every window");
+        expect(ge_wide_wing_for_shape(3, aspects[i].w, aspects[i].h) == 240,
+               "wide_fill", "32:9 picture shape gives 240-pixel wings on every window");
+    }
+    expect(ge_wide_wing_for_shape(2, 1280, 720) == WIDE_D &&
+           ge_wide_wing_for_shape(3, 1280, 720) == 240,
+           "wide_fill", "21:9 and 32:9 on a 16:9 window give the chosen wing widths");
+    expect(ge_wide_wing_for_shape(0, 7680, 1080) == GE_WIDE_MAX_WING,
+           "wide_fill", "Adaptive picture shape keeps the 256-pixel wing cap");
 
     uint8_t *off = (uint8_t *)malloc(WIDE_VRAM_SIZE), *on = (uint8_t *)malloc(WIDE_VRAM_SIZE);
     if (!off || !on) { expect(0, "wide_fill", "no memory"); free(off); free(on); return; }

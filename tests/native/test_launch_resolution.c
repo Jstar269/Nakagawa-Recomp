@@ -3312,7 +3312,8 @@ static bool run_log_file_is(const char *path, const char *bytes) {
 /* --keep-run-log-child <mode> <events> <log_dir> <marker>: one keep in a process of its own,
    exit 0 when it kept the log and 1 when it did not. "run" just keeps; "pause" writes the
    marker at the publish point and waits there to be killed; "hold" opens its staging file at
-   the publish point, without delete sharing, until the keep returns. */
+   the publish point, without delete sharing, until the keep returns; "identity-first",
+   "identity-second" and "identity-both" fail that read of the staging file's identity. */
 static const char *s_run_log_child_marker;
 static FILE *s_run_log_child_stage;
 
@@ -3334,6 +3335,9 @@ static int keep_run_log_child(const char *mode, const char *events, const char *
     char kept[800];
     s_run_log_child_marker = marker;
     nk_launch_test_set_run_log_checkpoint(run_log_child_seam, (void *)mode);
+    if (strcmp(mode, "identity-first") == 0) nk_launch_test_fail_run_log_identity_reads(1u);
+    if (strcmp(mode, "identity-second") == 0) nk_launch_test_fail_run_log_identity_reads(2u);
+    if (strcmp(mode, "identity-both") == 0) nk_launch_test_fail_run_log_identity_reads(3u);
     bool ok = nk_launch_keep_run_log_in(events, log_dir, "TEST00001", 1024u, kept, sizeof(kept));
     if (s_run_log_child_stage) fclose(s_run_log_child_stage);
     return ok ? 0 : 1;
@@ -3649,13 +3653,19 @@ static void test_keep_run_log_publish_safety(const char *self, const char *base,
        file it would publish is the one it wrote: nothing is published, both earlier logs
        stay, and no staging file is left. */
     write_file(events, run_b);
-    nk_launch_test_set_run_log_identity_unreadable(true);
-    published = nk_launch_keep_run_log_in(events, log_dir, "TEST00001", 1024u, kept, sizeof(kept));
-    nk_launch_test_set_run_log_identity_unreadable(false);
-    assert(!published);
-    assert(run_log_file_is(last, run_a));
-    assert(run_log_file_is(prev, earlier_log));
-    assert(!nk_platform_file_exists(part));
+    static const char *const identity_modes[] = {"identity-first", "identity-second", "identity-both"};
+    for (size_t i = 0; i < sizeof(identity_modes) / sizeof(identity_modes[0]); i++) {
+        NkProcessHandle reader;
+        run_log_start_child(self, identity_modes[i], events, log_dir, marker, child_log, &reader);
+        assert(nk_platform_wait_process(&reader, 60000) == 1);
+        nk_platform_close_process(&reader);
+        assert(read_small_file(child_log, report, sizeof(report)) >= 0);
+        assert(strstr(report, "RUN_LOG_STAGE_UNKNOWN:") != NULL);
+        assert(run_log_file_is(last, run_a));
+        assert(run_log_file_is(prev, earlier_log));
+        assert(!nk_platform_file_exists(part));
+        printf("[LAUNCH_TEST] %s: RUN_LOG_STAGE_UNKNOWN and both earlier logs kept\n", identity_modes[i]);
+    }
 
     /* 10. A folder at -last beside a real -prev is not a keep stopped part way: the keep
        (in a process of its own, to read what it says) refuses to replace the folder, says
@@ -8413,6 +8423,22 @@ static void remove_folder_link(const char *link_path) {
 #endif
 }
 
+#if defined(NK_LAUNCH_TEST_SEAMS)
+static void expect_derived_memstick_refused(const char *name, const NkLaunchSession *ready,
+                                          const NkGameEntry *game, const char *root) {
+    char selected[NK_MAX_PATH * 2];
+    static NkLaunchSession refused;
+    assert(nk_platform_absolute_path(ready->memstick_root, selected, sizeof(selected)));
+    nk_launch_test_set_memstick_volume_root(selected);
+    NkResult result = nk_launch_prepare_session(&refused, game, root);
+    nk_launch_test_set_memstick_volume_root(NULL);
+    assert(result == NK_ERROR_MEMSTICK_ROOT_REFUSED);
+    assert(refused.memstick_root[0] == '\0');
+    assert(strstr(refused.last_error, "top folder of a whole drive") != NULL);
+    printf("[LAUNCH_TEST] %s: derived Memory Stick root refused\n", name);
+}
+#endif
+
 /* #3739 on the launch path: an SR_MEMSTICK that is, or links to, the top folder of the fixture's
  * own drive is refused by name before any folder or probe file is made through it, and a link to
  * an ordinary folder is judged by where it leads. A removable or network drive cannot be made by
@@ -9089,6 +9115,11 @@ int main(int argc, char **argv) {
     assert(strstr(session.dataroot_path, staged_data_relative) != NULL);
     assert(strstr(session.memstick_root, "staged-game") != NULL);
     assert(strstr(session.memstick_root, "memstick") != NULL);
+#if defined(NK_LAUNCH_TEST_SEAMS)
+    expect_derived_memstick_refused("staged copy", &session, &game, base);
+#else
+    printf("[LAUNCH_TEST] staged copy refusal: NOT_RUN (built without NK_LAUNCH_TEST_SEAMS)\n");
+#endif
 
     write_valid_elf(staged_eboot, 0x08811000u, 0x08811000u);
     assert(nk_launch_validate_staged_executable(&game,
@@ -9613,6 +9644,12 @@ int main(int argc, char **argv) {
     assert(ends_with(session.executable_path, "hst.exe"));
     assert(ends_with(session.image_path, "hst_image.bin"));
     assert(nk_launch_runtime_available(root17, "legacy-retail-fixture-v1") == true);
+#if defined(NK_LAUNCH_TEST_SEAMS)
+    assert(ends_with(session.memstick_root, "legacy-ms"));
+    expect_derived_memstick_refused("catalog folder", &session, &game, root17);
+#else
+    printf("[LAUNCH_TEST] catalog folder refusal: NOT_RUN (built without NK_LAUNCH_TEST_SEAMS)\n");
+#endif
     nk_title_catalog_clear_overlay();
     remove(legacy_exe);
     remove(legacy_img);

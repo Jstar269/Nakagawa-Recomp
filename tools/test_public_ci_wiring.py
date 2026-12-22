@@ -232,9 +232,9 @@ class PublicCiWiringTests(unittest.TestCase):
             "tools/test_enhancement_package.py",
             "tools/mypy_baseline.py",
         )
-        self.assertEqual(mypy_baseline.MYPY_VERSION, "2.4.1")
+        self.assertEqual(mypy_baseline.MYPY_VERSION, "2.5.0")
         self.assertEqual(mypy_baseline.CLEAN_SCOPE_FILES, expected)
-        with mock.patch.object(mypy_baseline, "_installed_mypy_version", return_value="2.4.1"), \
+        with mock.patch.object(mypy_baseline, "_installed_mypy_version", return_value="2.5.0"), \
                 mock.patch.object(
                     mypy_baseline.subprocess,
                     "run",
@@ -252,7 +252,7 @@ class PublicCiWiringTests(unittest.TestCase):
     def test_mypy_clean_scope_rejects_any_reported_error(self) -> None:
         diagnostic = "tools/hle_manifest.py:7: error: invalid fixture [misc]\n"
         completed = subprocess.CompletedProcess([], 1, stdout=diagnostic, stderr="")
-        with mock.patch.object(mypy_baseline, "_installed_mypy_version", return_value="2.4.1"), \
+        with mock.patch.object(mypy_baseline, "_installed_mypy_version", return_value="2.5.0"), \
                 mock.patch.object(mypy_baseline.subprocess, "run", return_value=completed), \
                 contextlib.redirect_stderr(io.StringIO()) as captured:
             result = mypy_baseline.main(["--scope", "issue-1391"])
@@ -265,7 +265,7 @@ class PublicCiWiringTests(unittest.TestCase):
             with mock.patch.object(mypy_baseline, "BASELINE", baseline_path):
                 mypy_baseline._write_baseline({})
                 self.assertEqual(mypy_baseline._read_baseline(), ({}, 0))
-                with mock.patch.object(mypy_baseline, "_installed_mypy_version", return_value="2.4.1"), \
+                with mock.patch.object(mypy_baseline, "_installed_mypy_version", return_value="2.5.0"), \
                         mock.patch.object(
                             mypy_baseline.subprocess,
                             "run",
@@ -274,7 +274,7 @@ class PublicCiWiringTests(unittest.TestCase):
                     self.assertEqual(mypy_baseline.main([]), 0)
 
                 diagnostic = "tools/new_tool.py:1: error: unexpected regression [misc]\n"
-                with mock.patch.object(mypy_baseline, "_installed_mypy_version", return_value="2.4.1"), \
+                with mock.patch.object(mypy_baseline, "_installed_mypy_version", return_value="2.5.0"), \
                         mock.patch.object(
                             mypy_baseline.subprocess,
                             "run",
@@ -292,7 +292,7 @@ class PublicCiWiringTests(unittest.TestCase):
         self.assertIsNotNone(step, "python_tools must enforce the tracked mypy baseline")
         assert step is not None
         text = "\n".join(step)
-        self.assertIn("mypy==2.4.1", text)
+        self.assertIn("mypy==2.5.0", text)
         self.assertIn("--require-hashes", text)
         self.assertIn("python tools/mypy_baseline.py --scope issue-1391", text)
         self.assertIn("python tools/mypy_baseline.py", text)
@@ -2052,7 +2052,7 @@ _NATIVE_SERIAL_GATES = {
     "Reproduce the FSR 3 shaders with the pinned DXC":
         'python tools/shader_embed.py verify --shader-set fsr3 --recompile --dxc "$dxc_dir/bin/dxc"',
     "Reproduce the GLSL shaders with the pinned glslc":
-        'python tools/shader_embed.py verify --shader-set psp --recompile --glslc "$sdk_dir/1.4.363.0/x86_64/bin/glslc"',
+        'python tools/shader_embed.py verify --shader-set psp --recompile --glslc "$sdk_dir/1.4.370.0/x86_64/bin/glslc"',
     "Configure, build, and test CMake Linux player": 'ctest --test-dir "$player_build" --output-on-failure',
     "Build the CMake Linux Release configuration": "-DBUILD_PLAYER=ON -DCMAKE_BUILD_TYPE=Release",
     "Build the CMake Linux player against the bootstrapped SDL3":
@@ -2438,6 +2438,9 @@ class AndroidBuildWiringTests(unittest.TestCase):
             "cmake": _matched(cmake).group(1),
             "gradle": _matched(gradle).group(1),
         }
+
+    def test_android_build_runs_on_hosted_ubuntu_2604(self) -> None:
+        self.assertIn("    runs-on: ubuntu-26.04", self.job.splitlines())
 
     def test_job_installs_exactly_the_pinned_toolchain(self) -> None:
         pinned = self._pinned()
@@ -2899,7 +2902,7 @@ class AndroidGradleDependencyStoreTests(unittest.TestCase):
         self.assertIn(_GRADLE_STORE_PATH, self.restore)
         restore = self._joined(self.restore)
         self.assertIn(
-            "key: >- android-gradle-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ "
+            "key: >- android-gradle-deps-v1-ubuntu-26.04-${{ runner.os }}-${{ runner.arch }}-${{ "
             "hashFiles('android/gradle/verification-metadata.xml', 'android/gradle/wrapper/gradle-wrapper.properties', "
             "'android/gradle.properties', 'android/settings.gradle.kts', 'android/build.gradle.kts', "
             "'android/app/build.gradle.kts') }}",
@@ -2916,7 +2919,7 @@ class AndroidGradleDependencyStoreTests(unittest.TestCase):
         # exact key or from nothing, so it saves exactly what its own build used.
         self.assertIn(
             "restore-keys: >- ${{ needs.classify.outputs.save_compiler_cache != 'true' && "
-            "format('android-gradle-deps-v1-{0}-{1}-', runner.os, runner.arch) || '' }}",
+            "format('android-gradle-deps-v1-ubuntu-26.04-{0}-{1}-', runner.os, runner.arch) || '' }}",
             restore,
         )
 
@@ -3455,8 +3458,8 @@ class PublicExportJobTests(unittest.TestCase):
         "!(needs.classify.outputs.allow_substantive == 'true' && needs.classify.outputs.run_native == 'true') }}"
     )
     MARKDOWN_STEPS = {
-        "Set up Node.js": 'node-version: "26.13.1"',
-        "Lint repository Markdown": "run: npx --yes markdownlint-cli2@0.24.1",
+        "Set up Node.js": 'node-version: "26.15.1"',
+        "Lint repository Markdown": "run: npx --yes markdownlint-cli2@0.25.0",
     }
     MARKDOWN_CONDITION = "if: ${{ !cancelled() && needs.classify.outputs.run_markdown == 'true' }}"
     # The steps of the former profile_zero_fixture job, in guest_fixtures after its checkout and
@@ -3577,7 +3580,10 @@ class PublicExportJobTests(unittest.TestCase):
         self.assertIn('--require-hashes', text)
         self.assertIn('pre-commit-requirements.txt', text)
         locks = re.findall(r"<<'LOCK'\n(.*?)\n\s*LOCK", text, re.DOTALL)
-        self.assertEqual(len(locks), 2, "build tools and pre-commit must each have a hash lock")
+        self.assertEqual(len(locks), 1, "pre-commit must have exactly one hash lock")
+        # PyYAML 6.0.5 ships a cp315 wheel, so the step installs wheels only and builds nothing.
+        self.assertNotIn("--no-binary", text)
+        self.assertNotIn("--no-build-isolation", text)
 
         def versions(lock: str) -> dict[str, str]:
             requirements = [line.strip().rstrip("\\").strip()
@@ -3587,28 +3593,20 @@ class PublicExportJobTests(unittest.TestCase):
                 for line in requirements
             }
 
-        build_lock, lock = locks
-        build_versions = versions(build_lock)
+        (lock,) = locks
         package_versions = versions(lock)
-        self.assertEqual(build_versions, {
-            "cython": "3.3.1",
-            "setuptools": "84.2.1",
-            "packaging": "26.3",
-            "wheel": "0.48.0",
-        })
-        self.assertEqual(build_lock.count("--hash=sha256:"), len(build_versions))
         self.assertEqual(package_versions, {
             "cfgv": "3.5.0",
-            "distlib": "0.4.4",
-            "filelock": "4.2.10",
+            "distlib": "0.4.5",
+            "filelock": "4.7.0",
             "identify": "2.6.20",
             "nodeenv": "1.12.0",
-            "packaging": "26.3",
-            "platformdirs": "4.14.5",
+            "packaging": "26.4",
+            "platformdirs": "4.16.0",
             "pre-commit": "4.7.0",
-            "pyyaml": "6.0.3",
-            "python-discovery": "1.9.5",
-            "virtualenv": "21.15.6",
+            "pyyaml": "6.0.5",
+            "python-discovery": "1.9.15",
+            "virtualenv": "21.19.0",
         })
         self.assertEqual(lock.count("--hash=sha256:"), len(package_versions))
 
@@ -4255,7 +4253,7 @@ class CoverageWiringTests(unittest.TestCase):
             sorted({re.sub(r"@.*", "", line[len("uses: "):]) for line in uses}),
             ["actions/checkout", "actions/download-artifact", "codecov/codecov-action"],
         )
-        self.assertIn("    runs-on: ubuntu-24.04", block)
+        self.assertIn("    runs-on: ubuntu-26.04", block)
         self.assertNotIn("defaults:", "\n".join(block))
         self.assertNotIn("working-directory:", "\n".join(block))
         # No candidate byte on the execution path (review of #2891). The pinned wrapper
@@ -4390,8 +4388,8 @@ SELF_HOSTED_RUNS_ON = """${{ fromJSON(needs.classify.outputs.linux_runner || '"u
 SELF_HOSTED_RUNS_ON_2604 = """${{ fromJSON(needs.classify.outputs.linux_runner_2604 || '"ubuntu-26.04"') }}"""
 #: The jobs that read each: every Linux job of CI except classify, which decides, and
 #: linux_gcc16, a container job that needs Docker on a hosted runner.
-SELF_HOSTED_JOBS = frozenset({"native_tools", "python_tools"})
-SELF_HOSTED_JOBS_2604 = frozenset({"hygiene", "public_export", "guest_fixtures", "ci_required"})
+SELF_HOSTED_JOBS = frozenset({"native_tools"})
+SELF_HOSTED_JOBS_2604 = frozenset({"hygiene", "public_export", "guest_fixtures", "python_tools", "ci_required"})
 #: Trusted CodeQL's analyses read the runner its prepare job chose (tools/ci_paths.py
 #: codeql_runner).
 CODEQL_RUNS_ON = """${{ fromJSON(needs.prepare.outputs.analyze_runner || '"ubuntu-26.04"') }}"""
@@ -6240,7 +6238,7 @@ class LinuxArm64CanaryWiringTests(unittest.TestCase):
 
     def test_runs_on_a_hosted_arm64_runner_in_the_gcc16_container(self) -> None:
         self.assertIn("    name: Linux arm64 canary", self.text)
-        self.assertIn("    runs-on: ubuntu-24.04-arm", self.text)
+        self.assertIn("    runs-on: ubuntu-26.04-arm", self.text)
         image = re.compile(r"(?m)^      image: (public\.ecr\.aws/docker/library/fedora@sha256:[0-9a-f]{64}) # fedora:45, ")
         mine, theirs = image.search(self.text), image.search(self.gcc16)
         assert mine is not None and theirs is not None
@@ -6309,7 +6307,7 @@ class LinuxArm64CanaryWiringTests(unittest.TestCase):
     def test_docs_describe_the_canary(self) -> None:
         section = _markdown_section((ROOT / "docs" / "CI.md").read_text(encoding="utf-8"),
                                     "### Linux arm64 canary")
-        for fact in ("`linux_arm64`", "`ubuntu-24.04-arm`", "multi-architecture index", "`aarch64`",
+        for fact in ("`linux_arm64`", "`ubuntu-26.04-arm`", "multi-architecture index", "`aarch64`",
                      "`coro-selftest-asm`", "`fp-convert-selftest`", "`profile-zero-e2e`", "Not required",
                      "no `continue-on-error`", "#3444", "does not prove the run is native"):
             with self.subTest(fact=fact):
@@ -7128,7 +7126,8 @@ class QuickTierJobTests(CiRunHarness):
                 text = "\n".join(block)
                 self.assertEqual(_job_if(block), "always() && needs.classify.result == 'success' && "
                                  f"needs.classify.outputs.tier == 'light' && needs.classify.outputs.{flag} == 'true'")
-                self.assertIn("    runs-on: ubuntu-24.04", block)
+                runner = "ubuntu-26.04" if job == "quick_python" else "ubuntu-24.04"
+                self.assertIn(f"    runs-on: {runner}", block)
                 self.assertIn("    permissions:\n      contents: read\n    needs: [classify]", text)
                 self.assertIn(f"    timeout-minutes: {self.LIMITS[job]}", block)
                 for word in ("secrets.", "id-token", "continue-on-error", "linux_runner", "pull_request_target"):

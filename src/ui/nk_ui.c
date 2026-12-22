@@ -2313,7 +2313,10 @@ static bool nk_ui_paint_scrollbar(void *user, NkUiId id, NkUiRect viewport, floa
                              nk_ui_child_id(id, NK_UI_SCROLLBAR_TRACK_PART))) {
         return false;
     }
-    return nk_ui_draw_add_rect(&ui->draw, thumb_rect, density, 2.0f, ui->theme.dim,
+    /* The neutral edge, not dim: it reads at 3:1 on the line track as well as on the page in
+       every launcher theme (#5006); in N1 the two are the same colour. */
+    return nk_ui_draw_add_rect(&ui->draw, thumb_rect, density, 2.0f,
+                               ui->theme.selected_neutral_edge,
                                nk_ui_child_id(id, NK_UI_SCROLLBAR_THUMB_PART));
 }
 
