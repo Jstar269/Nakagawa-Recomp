@@ -1945,6 +1945,7 @@ typedef struct {
     size_t ask_row;             /* the row Restore asks about, on this page */
     const char *ask_name;       /* the save Add a save would replace */
     const char *bring_in_name;  /* the next legacy save offered, or NULL */
+    const char *bring_in_question; /* the question with the save's date (#4585), or NULL */
     const char *bring_in_note;  /* where the offered save will go */
     const char *bring_in_problem; /* why an older save could not be inspected */
     const char *const *units;   /* on a READY shared stick, the game's saves there, one line

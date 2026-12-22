@@ -41,6 +41,19 @@
    says how many more there were. */
 #define PLAYER_SAVE_REFUSED_MAX 4u
 
+/* The most old save folders the player keeps as changed after the move (#4585); the library
+   notice says how many more games there were. */
+#define PLAYER_OLDER_SAVES_MAX 32u
+/* The library notice names at most this many games, then how many more. */
+#define PLAYER_OLDER_SAVES_NOTICE_GAMES 3u
+
+/* An old per-game save folder an older Nakagawa wrote a save to after the move to the shared
+   Memory Stick (#4585), by its folder name (a disc ID) and when that save was written. */
+typedef struct {
+    char slot[NK_MAX_DISC_ID_LEN];
+    int64_t saved_at; /* Unix seconds */
+} PlayerOlderSave;
+
 
 #define MAX_LIBRARY_GAMES NK_MAX_GAMES
 #define MAX_TITLE_LEN NK_MAX_TITLE_LEN
@@ -1634,6 +1647,13 @@ struct PlayerApp {
      * conversion started from the library, as the library shows it once. */
     char cancel_notice[192];
     bool cancel_notice_visible; /* the library has shown it; leaving it clears it */
+    /* The old save folders an older Nakagawa wrote to after the move (#4585), as
+     * player_app_check_older_saves last found them: the library marks those games, and
+     * older_saves_notice names them once on the library after the player starts. */
+    PlayerOlderSave older_saves[PLAYER_OLDER_SAVES_MAX];
+    size_t older_save_count;
+    char older_saves_notice[768];
+    bool older_saves_notice_visible; /* the library has shown it; leaving it clears it */
     /* The save folders the running launch's boot events name as refused and not recovered
      * since, by their own names, in a list that grows with the run (save_refused_cap rows);
      * save_refused_total is how many the runtime holds refused after its last event, which also
@@ -2020,6 +2040,28 @@ NkMemstickCollisionResult player_app_bring_in_offer(const PlayerApp *app, int ga
                                                     NkMemstickPlanUnit *offer);
 NkMemstickCollisionResult player_app_bring_in(const PlayerApp *app, int game_index,
                                               const NkMemstickPlanUnit *offer);
+/* The Bring In question and its note for `offer`, with the date each copy was saved (#4585):
+ * the copy in the game's old folder is the one the older Nakagawa saved, and the note says
+ * which copy is the later one and which stays active. A date that cannot be read leaves the
+ * words without it. */
+void player_app_bring_in_words(const NkMemstickPlanUnit *offer, char *question,
+                               size_t question_size, char *note, size_t note_size);
+/* Find the old save folders an older Nakagawa wrote to after the move (#4585) and keep them in
+ * app->older_saves: player_app_init calls it with `announce`, and the Saves page again after a
+ * Bring In. When the record's statuses differ from the finding and the stick's lock is
+ * free, the record is updated ("changed-after-move" or "moved" again); nothing else is written,
+ * and no save is moved. With `announce`, older_saves_notice names the library games among
+ * them. A stick that is not ready finds none; a check that cannot read the saves keeps none
+ * and says so in the output with its named code. */
+void player_app_check_older_saves(PlayerApp *app, bool announce);
+/* The game's entry in app->older_saves, or NULL. */
+const PlayerOlderSave *player_app_older_save(const PlayerApp *app, int game_index);
+/* The older-saves notice's sentence for the games it does not name: "1 more game has one
+   too." or "<n> more games have one too.". */
+void player_older_saves_more_text(unsigned long extra, char *out, size_t size);
+/* `when` as a date in local time, such as "December 15, 2025". False, with out empty, when it
+   cannot be told. */
+bool player_app_save_date_text(int64_t when, char *out, size_t out_size);
 /* The current local time as a backup stamp, YYYYMMDD-HHMMSS. */
 void player_app_save_stamp_now(char *out, size_t out_size);
 /* Writes a backup of the title's save folder (on the shared stick, its units), named with
@@ -2128,9 +2170,19 @@ void player_app_drop_discard(PlayerApp *app, const char *reason);
 /* The Library screen's one notice line into out: the content import notice, a failed automatic
    save backup before the latest Play (save_backup_failed, #3405), the data folder notice, the
    library file's notice, the drop summary, what the command line had that was ignored
-   (cli_notice) and the first move's kept copies (#2744), in that order, each one that is set,
-   joined by a space.
-   Empty when none is set; a notice that does not fit whole is cut at the end of out. */
+   (cli_notice), the first move's kept copies (#2744), the saves the last run's recovery
+   refused (#4584), the last cancel (#4884) and the games an older Nakagawa saved after the move
+   (#4585), in that order, each one that is set, joined by a space.
+   Empty when none is set; a notice that does not fit whole is cut at the end of out, which
+   PLAYER_LIBRARY_NOTICES_MAX bytes never does. */
+#define PLAYER_LIBRARY_NOTICES_MAX \
+    (sizeof(NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED)) + \
+     sizeof(((PlayerApp *)0)->content_import_notice) + \
+     sizeof(((PlayerApp *)0)->data_folder_notice) + sizeof(((PlayerApp *)0)->library_notice) + \
+     sizeof(((PlayerApp *)0)->drop_notice) + sizeof(((PlayerApp *)0)->cli_notice) + \
+     sizeof(((PlayerApp *)0)->kept_copies_notice) + \
+     sizeof(((PlayerApp *)0)->save_refused_notice) + sizeof(((PlayerApp *)0)->cancel_notice) + \
+     sizeof(((PlayerApp *)0)->older_saves_notice))
 void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out_size);
 /* Copies the first `length` bytes of text (to its NUL) into out[0..size) for a notice or a log
    line (#3781): a control character (C0, DEL, C1, a line or paragraph separator), a

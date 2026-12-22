@@ -257,8 +257,11 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
             note = NK_UI_STR(REMOVE_SAVES_RESTORE_NOTE);
             style = NK_UI_BUTTON_PRIMARY;
         } else if (model->ask == PLAYER_UI_SAVES_ASK_BRING_IN) {
-            (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_BRING_IN_ASK),
-                           safe_text(model->bring_in_name, ""));
+            if (model->bring_in_question != NULL && model->bring_in_question[0] != '\0')
+                (void)snprintf(text, sizeof(text), "%s", model->bring_in_question);
+            else
+                (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_BRING_IN_ASK),
+                               safe_text(model->bring_in_name, ""));
             confirm = NK_UI_STR(REMOVE_SAVES_BRING_IN);
             note = model->bring_in_note;
             style = NK_UI_BUTTON_PRIMARY;
