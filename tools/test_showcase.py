@@ -291,6 +291,49 @@ class ShowcaseFirstFrameCheckpointTests(unittest.TestCase):
         self.assertEqual(BREAKOUT["frame_counters"], ("spr2d", "px2d"))
 
 
+class ShowcaseSystemFontTests(unittest.TestCase):
+    """The smoke's font check: every system font served, each project font shipped in the package."""
+
+    @staticmethod
+    def _log(source: str = "project", missing: int | None = None) -> str:
+        return "".join(
+            f"flash0: Latin registry index={index} requested=f{index}.pgf backing=none source=none "
+            "fallback=missing\n" if index == missing else
+            f"flash0: Latin registry index={index} requested=f{index}.pgf backing=nk{index}.pgf "
+            f"source={source} selection=substitute fallback=project\n"
+            for index in range(showcase.SYSTEM_FONT_COUNT))
+
+    def _package(self) -> Path:
+        folder = tempfile.TemporaryDirectory(prefix="showcase-fonts-")
+        self.addCleanup(folder.cleanup)
+        fonts = Path(folder.name) / "font"
+        fonts.mkdir()
+        for index in range(showcase.SYSTEM_FONT_COUNT):
+            (fonts / f"nk{index}.pgf").write_bytes(b"synthetic")
+            (fonts / f"nk{index}-OFL.txt").write_bytes(b"synthetic")
+        return Path(folder.name)
+
+    def test_a_package_that_ships_and_serves_every_font_passes(self) -> None:
+        showcase.check_system_fonts("TEST00007", self._log(), self._package())
+
+    def test_a_font_the_runtime_did_not_find_is_named(self) -> None:
+        for output in (self._log(missing=17), self._log().rsplit("flash0:", 1)[0]):
+            with self.assertRaisesRegex(showcase.ShowcaseError, "registry index 17$"):
+                showcase.check_system_fonts("TEST00007", output, self._package())
+
+    def test_a_project_font_from_outside_the_package_is_refused(self) -> None:
+        for name in ("nk3.pgf", "nk3-OFL.txt"):
+            package = self._package()
+            (package / "font" / name).unlink()
+            with self.subTest(name=name), self.assertRaisesRegex(
+                    showcase.ShowcaseError, f"no font/{re.escape(name)}"):
+                showcase.check_system_fonts("TEST00007", self._log(), package)
+
+    def test_the_users_own_imported_fonts_need_no_package_file(self) -> None:
+        with tempfile.TemporaryDirectory() as empty:
+            showcase.check_system_fonts("TEST00007", self._log(source="user-imported"), Path(empty))
+
+
 class ShowcaseScriptedPressTests(unittest.TestCase):
     """A failed check that depends on a scripted press says whether the guest read it."""
 
