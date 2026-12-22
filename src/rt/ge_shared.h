@@ -769,6 +769,10 @@ void      ge_motion_tap_set(const GeMotionTap *tap);
 /* The wing width that widens 480x272 to a window_w x window_h window: a multiple of 4 (the
  * software dither and mip-span phase stay the guest's), 0 for a window no wider than 30:17. */
 int       ge_wide_wing_for(int window_w, int window_h);
+/* The wing width for a chosen Widescreen Fill picture shape (AceWideShape: 0 adaptive follows
+ * window_w x window_h; 1 = 16:9, 2 = 21:9, 3 = 32:9 use that fixed ratio), capped at
+ * GE_WIDE_MAX_WING and rounded down to a multiple of 4. */
+int       ge_wide_wing_for_shape(int shape, int window_w, int window_h);
 /* Turn Fill on with wing width `wing` (rounded down to a multiple of 4, capped), or off with 0.
  * A change clears every canvas. Returns the width in use. */
 int       ge_wide_set_wing(int wing);
