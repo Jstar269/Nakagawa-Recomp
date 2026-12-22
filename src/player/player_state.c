@@ -15585,6 +15585,22 @@ void player_app_wizard_refuse(PlayerApp *app, const char *code, const char *mess
                        code && code[0] ? code : "ERROR_UNKNOWN");
 }
 
+bool player_app_refuse_missing_file(PlayerApp *app, const char *path) {
+    char name[64];
+    char message[sizeof(app->wizard.status_message)];
+    if (!app || !nk_platform_path_missing(path)) return false;
+    player_shorten_file_name(player_path_base_name(path), name, sizeof(name));
+    if (!name[0]) return false; /* a path that ends in a separator names no file */
+    snprintf(message, sizeof(message), "%s may have been moved or deleted.", name);
+    if (app->active_view == VIEW_SETUP_WIZARD) {
+        player_app_wizard_refuse(app, "SOURCE_NOT_FOUND", message);
+    } else {
+        player_app_set_pick_again_error(app, "SOURCE_NOT_FOUND", "File not found", message,
+                                        VIEW_LIBRARY);
+    }
+    return true;
+}
+
 void player_app_wizard_reset_extraction(PlayerApp *app) {
     if (!app) return;
     app->inspecting_game.assets_staged = false;
