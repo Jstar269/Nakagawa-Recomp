@@ -149,6 +149,11 @@ size_t nk_ui_input_touch(NkUiInput *input, float x, float y, bool down,
    prompts and Back after a pad press keeps the pad's. */
 size_t nk_ui_input_system_back(NkUiInput *input, bool down, double now_s,
                                NkUiEvent *out, size_t cap);
+/* A key or pad press the host answered itself, before the UI saw it (a shortcut, or a Back
+   the host takes to leave a page): its device becomes the active input, as any press makes it,
+   so touch ends. Emits NK_UI_EV_DEVICE when the active input changed, and no action. */
+size_t nk_ui_input_host_press(NkUiInput *input, int device, NkUiPadFamily family,
+                              NkUiEvent *out, size_t cap);
 /* The pointer left the window: emits NK_UI_EV_POINTER_LEAVE once, until the pointer
    comes back with a position. */
 size_t nk_ui_input_pointer_leave(NkUiInput *input, NkUiEvent *out, size_t cap);
@@ -316,5 +321,11 @@ NkUiButtonLabel nk_ui_sdl_button_label(int sdl_gamepad_button_label);
    Alt+Enter, which stay with the host). Without SDL3 it always returns zero. */
 size_t nk_ui_sdl_input_translate(NkUiSdlInput *state, const union SDL_Event *event,
                                  double now_s, NkUiEvent *out, size_t cap);
+/* nk_ui_input_host_press for an SDL key or pad button press the host answers itself (#4629):
+   a key down from the keyboard, a pad button down from its pad. A repeat, a release, the
+   system's Back (SDL_SCANCODE_AC_BACK, which keeps the active input) and any other event
+   write nothing. Without SDL3 it always returns zero. */
+size_t nk_ui_sdl_input_host_press(NkUiSdlInput *state, const union SDL_Event *event,
+                                  NkUiEvent *out, size_t cap);
 
 #endif /* NK_UI_INPUT_H */

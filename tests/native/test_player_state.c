@@ -5652,6 +5652,48 @@ static void test_dropped_file_with_long_path_is_refused_by_name(void) {
     printf("[PLAYER_STATE_TEST] dropped file with a long path is refused by name PASS\n");
 }
 
+/* #5024: files dropped together while the build tools question shows, none of them a disc
+   image the queue keeps (two other files, or two disc images whose paths are too long). The
+   question keeps the screen; the summary waits for the library, shows there once, and no
+   error card or second refusal follows it. */
+static void test_drop_under_the_build_tools_question_is_summarised_once(void) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    char long_a[NK_MAX_PATH * 2], long_b[NK_MAX_PATH * 2], taken[NK_MAX_PATH];
+    const PlayerView question[] = {VIEW_PREREQ_CONSENT, VIEW_PREREQ_PROGRESS};
+    assert(app != NULL);
+    make_long_drop_path(long_a, sizeof(long_a), NK_MAX_PATH + 40u, "/first_game.iso");
+    make_long_drop_path(long_b, sizeof(long_b), NK_MAX_PATH + 40u, "/other_game.iso");
+    for (size_t q = 0u; q < sizeof(question) / sizeof(question[0]); ++q) {
+        for (int long_paths = 0; long_paths < 2; ++long_paths) {
+            app->active_view = question[q];
+            player_app_drop_begin(app);
+            player_app_drop_add(app, long_paths ? long_a : "/drops/notes.txt");
+            player_app_drop_add(app, long_paths ? long_b : "/drops/cover.png");
+            player_app_drop_finish(app);
+            /* Nothing is queued, the question keeps the screen and nothing is shown under it. */
+            assert(app->drop_count == 0u && !player_app_drop_take(app, taken, sizeof(taken)));
+            assert(!app->drop_long_pending && !app->drop_notice_visible);
+            assert(strstr(app->drop_notice, "2 files were dropped") != NULL);
+            assert(strstr(app->drop_notice, long_paths ? "Nothing was opened"
+                                                       : "None is a disc image") != NULL);
+            assert(!long_paths || strstr(app->drop_notice, "first_game.iso") != NULL);
+            player_app_drop_show_refusal(app);
+            assert(app->active_view == question[q]);
+            /* The library shows the summary when it returns, with no error card... */
+            player_app_set_view(app, VIEW_LIBRARY);
+            assert(app->drop_notice_visible && app->drop_notice[0] != '\0');
+            player_app_drop_show_refusal(app);
+            assert(app->active_view == VIEW_LIBRARY);
+            /* ...once: leaving the library clears it, and it does not come back. */
+            player_app_set_view(app, VIEW_SETTINGS);
+            player_app_set_view(app, VIEW_LIBRARY);
+            assert(app->drop_notice[0] == '\0' && !app->drop_notice_visible);
+        }
+    }
+    free(app);
+    printf("[PLAYER_STATE_TEST] a drop under the build tools question is summarised once PASS\n");
+}
+
 static void test_platform_cards_name_this_platform(void) {
     char message[1024];
     player_launcher_unavailable_message(
@@ -30179,6 +30221,7 @@ int main(int argc, char **argv) {
     test_disc_sentences_name_every_accepted_format();
     test_unfinished_drop_waits_until_finished();
     test_dropped_file_with_long_path_is_refused_by_name();
+    test_drop_under_the_build_tools_question_is_summarised_once();
     test_platform_seam_answers_for_this_host();
     test_platform_cards_name_this_platform();
     test_windows_block_cards_name_the_block();
