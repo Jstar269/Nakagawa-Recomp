@@ -2386,7 +2386,7 @@ def _pull_request(head_ref: str = "batch/desk-20261030T185810Z", *, head_repo: s
 def _wake(kind: str, head_branch: str, *, head_repo: str = REPO, actor: str = OWNER) -> dict[str, object]:
     """A "CodeQL wake" workflow_run payload, as Trusted CodeQL receives it."""
     return {"workflow_run": {
-        "event": kind, "head_branch": head_branch,
+        "id": 4242, "run_attempt": 1, "event": kind, "head_branch": head_branch,
         "head_repository": {"full_name": head_repo}, "actor": {"login": actor},
     }}
 
@@ -2863,6 +2863,14 @@ class AttemptTimeTests(unittest.TestCase):
                 self.assertEqual(request.get_header("Authorization"), "Bearer run-token")
                 self.assertEqual(request.get_method(), "GET")
                 urlopen.assert_called_once()
+
+    def test_codeql_asks_for_its_own_run_and_not_the_one_that_woke_it(self) -> None:
+        """Its own creation fixed the variables it reads; the waking run is older."""
+        urlopen = _attempt_answer(NOW)
+        self.assertNotIn(f'"id": {ATTEMPT_ENV["GITHUB_RUN_ID"]}', json.dumps(_wake("pull_request", "batch/desk-1")))
+        self.outputs(urlopen, codeql=True)
+        self.assertEqual([call.args[0].full_url.partition("/actions/")[2] for call in urlopen.call_args_list],
+                         [f"runs/{ATTEMPT_ENV['GITHUB_RUN_ID']}/attempts/{ATTEMPT_ENV['GITHUB_RUN_ATTEMPT']}"])
 
     def test_a_heartbeat_stale_when_the_attempt_was_created_stays_hosted(self) -> None:
         stale = NOW - ci_paths_module.SELF_HOSTED_HEARTBEAT_MAX_AGE - 1

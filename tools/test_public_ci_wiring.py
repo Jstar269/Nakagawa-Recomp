@@ -4507,12 +4507,13 @@ def _actions_value(expression: str, context: Mapping[str, object]) -> object:
     """Evaluate the GitHub Actions expression subset the job guards and run names use.
 
     Supported: ``||``, ``&&``, ``!``, ``==``, ``!=``, ``>``, parentheses, single-quoted strings, number literals,
-    the ``true``, ``false`` and ``null`` literals, context paths (a missing or null step reads as null), ``startsWith``, ``format``, ``fromJSON`` and ``always``.
+    the ``true``, ``false`` and ``null`` literals, context paths (a missing or null step reads as null), ``startsWith``,
+    ``endsWith``, ``contains`` (of a string), ``format``, ``fromJSON``, ``toJSON`` and ``always``.
     As in Actions, ``!`` binds tighter than ``==`` and ``!=``, two strings compare without
     case, operands of different types compare as numbers (null and '' are 0, a non-numeric
     string is NaN), ``>`` orders two strings by their upper-cased characters (the runner's
-    ``EvaluationResult.AbstractGreaterThan``, OrdinalIgnoreCase), and ``startsWith`` reads
-    null as the empty string.
+    ``EvaluationResult.AbstractGreaterThan``, OrdinalIgnoreCase), and ``startsWith``,
+    ``endsWith`` and ``contains`` ignore case and read null as the empty string.
     """
     tokens: list[str] = []
     position = 0
@@ -4593,9 +4594,13 @@ def _actions_value(expression: str, context: Mapping[str, object]) -> object:
                 return True
             if token == "cancelled" and not arguments:
                 return truthy(context.get("cancelled"))
-            if token == "startsWith" and len(arguments) == 2:
-                text, prefix = (str(value or "").casefold() for value in arguments)
-                return text.startswith(prefix)
+            if token in ("startsWith", "endsWith", "contains") and len(arguments) == 2:
+                text, part = (str(value or "").casefold() for value in arguments)
+                if token == "startsWith":
+                    return text.startswith(part)
+                return text.endswith(part) if token == "endsWith" else part in text
+            if token == "toJSON" and len(arguments) == 1:
+                return json.dumps(arguments[0])
             if token == "format" and arguments:
                 values = ["" if value is None else str(value) for value in arguments[1:]]
                 return re.sub(r"\{(\d+)\}", lambda match: values[int(match.group(1))], str(arguments[0]))
@@ -4711,6 +4716,12 @@ class ActionsExpressionEvaluatorTests(unittest.TestCase):
         # A string against null compares as numbers, and NaN is never greater.
         self.assertFalse(_actions_eval("'2026-12-22T01:45:00Z' > missing", {}))
         self.assertFalse(_actions_eval("missing > '2026-12-22T01:45:00Z'", {}))
+        self.assertTrue(_actions_eval("endsWith('01:45:00Z', 'z') && contains('22T01', 't')", {}))
+        self.assertFalse(_actions_eval("endsWith(missing, 'Z') || contains(missing, 'T')", {}))
+        # null == false holds; only their JSON tells a missing flag from an explicit false.
+        self.assertTrue(_actions_eval("missing == false", {}))
+        self.assertFalse(_actions_eval("toJSON(missing) == 'false'", {}))
+        self.assertTrue(_actions_eval("toJSON(flag) == 'false'", {"flag": False}))
         self.assertEqual(_actions_value("fromJSON('[\"a\",\"b\"]')", {}), ["a", "b"])
         self.assertTrue(_actions_eval("github.repository == 'jstar269/NAKAGAWA-recomp'",
                                       {"github": {"repository": THIS_REPOSITORY}}))
@@ -5781,7 +5792,8 @@ class SelfHostedRunnerWiringTests(unittest.TestCase):
                                     "## Self-hosted Linux runners")
         for fact in ("`NK_SELF_HOSTED_LINUX`", "`NK_SELF_HOSTED_HEARTBEAT`", "`carry/pr-<N>`", "job-started hook",
                      "fork", "`linux_runner`", "`landing`", "`batch`", "The routing is not the security boundary",
-                     "which is the boundary", "`all_external_contributors`", "`gh run rerun <run>`",
+                     "which is the boundary", "`all_external_contributors`", "`gh run cancel --force <run>`",
+                     "`gh run rerun <run>`",
                      "`NK_SELF_HOSTED_LEASE`", "`FirstJobPoolRoutingTests`"):
             with self.subTest(fact=fact):
                 self.assertIn(fact, section)
@@ -5807,7 +5819,7 @@ class FirstJobPoolRoutingTests(unittest.TestCase):
     BATCH: ClassVar[dict[str, object]] = {
         "event_name": "pull_request", "repository": REPO, "head_ref": "batch/desk-20261222T013449Z",
         "head_repo": REPO, "base_repo": REPO, "fork": False, "user": OWNER, "sender": OWNER,
-        "switch": "batch", "lease": LEASE, "updated_at": UPDATED,
+        "switch": "batch", "lease": LEASE, "updated_at": UPDATED, "run_attempt": "1",
     }
     #: Other values of each field the classifier's rule reads.
     OTHERS: ClassVar[dict[str, tuple[object, ...]]] = {
@@ -5816,7 +5828,7 @@ class FirstJobPoolRoutingTests(unittest.TestCase):
         "head_ref": ("batch", "batches/x", "fix/batch/x", "xbatch/x", "b", "desk/pr-1", "carry/pr-1", "main", "", None),
         "head_repo": ("someone/nakagawa-recomp", "Jstar269/other", "Jstar269/Nakagawa-Recomp", None),
         "base_repo": ("someone/nakagawa-recomp", "Jstar269/Nakagawa-Recomp", None),
-        "fork": (True,),
+        "fork": (True, None, "false", 0),
         "user": ("someone", "dependabot[bot]", "", None),
         "sender": ("someone", "claude[bot]", "", None),
         "switch": ("on", "landing", "off", "", "true", "batches", "o", None),
@@ -5834,7 +5846,7 @@ class FirstJobPoolRoutingTests(unittest.TestCase):
                 "base": {"ref": "main", "repo": {"full_name": run["base_repo"]}},
                 "user": {"login": run["user"]}, "draft": False, "updated_at": run["updated_at"],
             }
-        return {"event_name": run["event_name"], "repository": run["repository"],
+        return {"event_name": run["event_name"], "repository": run["repository"], "run_attempt": run["run_attempt"],
                 "repository_owner": str(run["repository"]).split("/", 1)[0], "event": event}
 
     def route(self, **changes: object) -> object:
@@ -5912,10 +5924,17 @@ class FirstJobPoolRoutingTests(unittest.TestCase):
         self.assertEqual(self.route(lease="2026-12-22T01:40:40Z"), self.POOL)
         self.assertEqual(self.route(lease="2027-01-01T00:00:00Z"), self.POOL)
         for lease in (None, "", self.UPDATED, "2026-12-22T01:40:38Z", "2025-12-31T23:59:59Z",
-                      "on", "off", "x", "1797905373", "9999999999"):
+                      "on", "off", "x", "1797905373", "9999999999", "209", "20z", "2027-01-01", "tonight, 22Z",
+                      "2026-12-22T10:50:00+09:00"):
             with self.subTest(lease=lease):
                 self.assertEqual(self.route(lease=lease, switch="on"), self.HOSTED)
         self.assertEqual(self.route(updated_at=None), self.HOSTED)
+
+    def test_a_re_run_is_hosted_whatever_the_lease_says(self) -> None:
+        """A re-run repeats the first event, so a lease that ran out since still beats its time."""
+        for attempt in ("2", "10", None):
+            with self.subTest(attempt=attempt):
+                self.assertEqual(self.route(run_attempt=attempt, switch="on"), self.HOSTED)
 
 
 def _workflow_env_value(name: str, key: str) -> str:

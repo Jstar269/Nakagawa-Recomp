@@ -2792,8 +2792,8 @@ and a desk batch branch, so a Ready pull request's own CI stays hosted as well (
 tests it again in its batch) and the pool runs only the batches; Trusted CodeQL takes the
 same targets as in `landing`. Each value only narrows the trusted runs above, never widens
 them, and any other value is off. The pool's supervisor refreshes the heartbeat every
-two minutes while the pool is healthy, sets the switch to the mode it was started with (`on`,
-`landing` or `batch`), and turns it `off` when it stops or the pool fails, so with a sleeping PC or a
+two minutes while the pool is healthy, sets the switch to the mode it was started with (`on`
+or `landing`; the maintainer sets `batch` by hand), and turns it `off` when it stops or the pool fails, so with a sleeping PC or a
 dead pool, trusted runs created from about ten minutes later on go to hosted runners. A run created before
 that keeps asking for the pool ([Stuck jobs](#when-a-run-reads-the-pools-variables)). Only `runs-on` changes: every step, check name, `CI required` and the Trusted CI
 verdict are the same on either runner.
@@ -2829,9 +2829,16 @@ after the run attempt was created) would wait for a self-hosted runner for up to
 `timeout-minutes` does not count queue time. While the pool is unhealthy, its supervisor
 turns the switch off, cancels every run that has had a job queued for the pool for more
 than five minutes, and re-runs it once cancelled; the re-run classifies again and goes to
-hosted runners. If the whole PC is off, queued jobs wait and start when the pool returns.
-By hand: set `NK_SELF_HOSTED_LINUX` to `off`, then `gh run cancel <run>` and, once it has
-stopped, `gh run rerun <run>`.
+hosted runners. That rescue can fail: a plain cancel does not end a run whose `CI required` has
+`always()`, so that job still waits for a runner, and the supervisor gives up after ten minutes (two when it
+is stopping). While hosted runners are busy, the run can then stay cancelled with no re-run. If
+the whole PC is off, queued jobs wait and start when the pool returns.
+
+By hand, in this order:
+
+1. Set `NK_SELF_HOSTED_LINUX` to `off`.
+2. `gh run cancel --force <run>`. The force is needed: it also ends jobs that have `always()`.
+3. Once the run has stopped, `gh run rerun <run>`.
 
 **The supervisor's GitHub access.** It needs to create one-job runner registrations,
 delete stale ones, set the two variables, and cancel and re-run runs: repository
@@ -2861,8 +2868,10 @@ repository variable instead, `NK_SELF_HOSTED_LEASE`: the UTC time until which th
 written like GitHub's own event times (`2026-12-22T01:45:00Z`). `classify` takes the pool only when the
 lease is later than the pull request's `updated_at` in the event, because two such strings compare
 in time order. The supervisor is meant to write now plus ten minutes, the heartbeat's own limit, each time it
-writes the heartbeat. While the variable is unset, malformed or out of date, `classify` is hosted, so
-a pool whose supervisor does not write it changes nothing.
+writes the heartbeat. While the variable is unset, out of date or not shaped like such a time (it must
+start with `20`, contain a `T` and end with `Z`), `classify` is hosted, so a pool whose supervisor does not
+write it changes nothing. A re-run's `classify` is always hosted: a re-run repeats the first attempt's
+event, so its `updated_at` is old and even a lease that has run out would beat it.
 
 ### When a run reads the pool's variables
 
@@ -2882,16 +2891,15 @@ after it had been `on` for 40 minutes, and a re-run created at 02:29 of an older
   change their comparison either.
 - **A run whose pool dies after the run was created no longer falls back to hosted runners by itself.** Before,
   a long wait made its heartbeat look old. Turning the switch `off` does not move it either, because the
-  attempt does not see the change. Its jobs wait for the pool, or for the rescue in **Stuck jobs** above, which works
-  because the re-run is a new attempt and reads the switch again.
+  attempt does not see the change. Its jobs wait for the pool, or for a cancel and a re-run
+  (**Stuck jobs** above). The re-run is a new attempt, so it reads the switch again.
 
 **A batch whose `classify` waits for a dead pool.** This happens when the pool stops after the attempt was
 created, or when the PC lost power or the supervisor was killed so shortly before that the lease was still
 good. Only the desk creates `batch/` branches, on the same PC as the pool, so a PC that is off starts no
-new batch. If the pool returns, the job starts by itself. A supervisor that is still running, or that stops
-in order, does the rescue. After a hard stop, do it by hand with the commands above, the switch first: a re-run
-repeats the first attempt's event, so the lease can still look good and only the switch keeps it off
-the pool.
+new batch. If the pool returns, the job starts by itself. Otherwise free the run by hand with the three steps
+above: after a hard stop there is no supervisor to do it, and one that is running can give up. The switch comes
+first, because the re-run's later jobs still follow the switch and the heartbeat.
 
 ## Windows Python and PATH contract
 
