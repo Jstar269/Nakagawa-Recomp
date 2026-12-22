@@ -419,6 +419,43 @@ static int gui_present_busy(int gpu_action, int cpu_result) {
     return gpu_action == GUI_GPU_NOT_SHOWN || cpu_result == SDL3VK_PRESENT_DISPLAY_BUSY;
 }
 
+/* ---- the memory notice (#3783) ----------------------------------------------------------------
+ * When a render target's or depth surface's image cannot be made for want of memory, ge_gpu.c says
+ * so and counts it (its log line, and the exit line's target-failed and image-failed counts), and
+ * ge.c draws those primitives in software. The window also says so once per run, over the picture,
+ * in the render notice's form (#2151): the same chip, by name, until a pause hides it for the rest
+ * of the run. The render notice of a start-up fallback keeps the chip while it shows. It is drawn
+ * by the UI pass only: the GDI window has no GPU renderer, so it never runs out of GPU memory. */
+typedef struct {
+    int drawn;        /* recorded in the current UI pass */
+    int shown;        /* a present accepted a pass that drew the notice */
+    int due;          /* the GPU GE could not make an image for want of memory: there is one */
+    int unavailable;  /* this run cannot draw it (no in-game UI): said once */
+    int dismissed;    /* the person hid it, for the rest of the run */
+} MemoryNotice;
+static MemoryNotice s_memory_notice;
+
+static void memory_notice_words(const char **head, const char **text, const char **hint) {
+    *head = "Out of graphics memory";
+    *text = "The graphics card ran out of memory, so some of the game is drawn in software and may "
+            "run slower. A lower render scale may help.";
+    *hint = "Esc or Guide opens the menu and hides this";
+}
+
+/* Whether the memory notice may be drawn now: there is one, this run can draw it, the person has
+ * not hidden it, and no on-screen keyboard is open. The UI pass draws it when the start-up render
+ * notice does not show. */
+static int memory_notice_shows(const MemoryNotice *n, int keyboard_open) {
+    return n->due && !n->unavailable && !n->dismissed && !keyboard_open;
+}
+
+/* The person hides it: 1 when there was one to hide. */
+static int memory_notice_dismiss(MemoryNotice *n) {
+    if (!n->shown || n->dismissed) return 0;
+    n->dismissed = 1;
+    return 1;
+}
+
 #ifndef SR_GUI_DIALOG_RENDER_SELFTEST
 /* ---- Ace Mode's smooth motion: the show pass and what became of its present (ace.h,
  * gpu_sdl3vk/ace_smooth.h) ------------------------------------------------------------------------
@@ -628,8 +665,39 @@ static int render_fallback_line(char *line, size_t cap, const NkRenderFallbackDe
 /* After each gui_present: an accepted present steps the windows. With SR_GPU_STATS, a present
  * that handed anything to the software renderer also prints its counts, the figures the rule is
  * checked against (src/rt/gpu_sdl3vk/README.md); a present that did not prints nothing. */
+#ifdef SR_GUI_PRESENT_SELFTEST
+static int s_stub_memory_ui_ok = 1;
+static int gui_memory_notice_ui_make(char *error, size_t error_size) {
+    if (!s_stub_memory_ui_ok) snprintf(error, error_size, "selftest");
+    return s_stub_memory_ui_ok;
+}
+#else
+static int gui_ui_create(char *error, size_t error_size);
+static int s_ui_ready;
+static int gui_memory_notice_ui_make(char *error, size_t error_size) {
+    return s_ui_ready || gui_ui_create(error, error_size);
+}
+#endif
+
+/* After an accepted present: the first time the GPU GE could not make a target's image for want
+ * of memory, the memory notice becomes due, the in-game UI is made for it, and the run says so
+ * once, or once that it cannot be drawn. */
+static void gui_memory_notice_check(void) {
+    if (s_memory_notice.due || !gegpu_target_memory_failed()) return;
+    s_memory_notice.due = 1;
+    char error[256] = "";
+    if (!gui_memory_notice_ui_make(error, sizeof error)) {
+        s_memory_notice.unavailable = 1;
+        fprintf(stderr, "RENDER_NOTICE: gpu_memory is not shown over the picture: the in-game UI is "
+                        "unavailable (%s)\n", error[0] ? error : "unknown");
+        return;
+    }
+    fprintf(stderr, "RENDER_NOTICE: gpu_memory queued for the in-game UI\n");
+}
+
 static void gui_render_fallback_presented(int accepted) {
     if (!accepted) return;
+    gui_memory_notice_check();
     GeGpuFallbackCounts now;
     NkRenderFallbackDelta delta;
     gegpu_fallback_counts(&now);
@@ -727,6 +795,10 @@ static int render_notice_dismiss(RenderNotice *n) {
 static void gui_render_notice_dismiss(void) {
     if (render_notice_dismiss(&s_render_notice))
         fprintf(stderr, "RENDER_NOTICE: hidden for the rest of this run\n");
+#ifdef SR_SDL3VK
+    if (memory_notice_dismiss(&s_memory_notice))
+        fprintf(stderr, "RENDER_NOTICE: gpu_memory hidden for the rest of this run\n");
+#endif
 }
 
 #if defined(SR_SDL3VK) || defined(SR_GUI_PRESENT_SELFTEST)
@@ -1514,6 +1586,7 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     uint64_t now = SDL_GetTicksNS();
     s_ui_dialog_asked = 0;
     s_ui_dialog_drawn = 0;
+    s_memory_notice.drawn = 0;
     memset(&f, 0, sizeof(f));
     f.pixel_w = (int)p->width;
     f.pixel_h = (int)p->height;
@@ -1563,9 +1636,14 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     if (sr_msgdialog_overlay_active()) f.dialog = sr_msgdialog_overlay_view();
     if (sr_savelist_overlay_active()) f.save_list = sr_savelist_overlay_view();
     /* The render notice (#2151), in any mode, until the person hides it. */
-    if (render_notice_shows(&s_render_notice, sr_osk_overlay_active() || sr_dialog_ui_active()))
+    const int keyboard_open = sr_osk_overlay_active() || sr_dialog_ui_active();
+    const int render_shown = render_notice_shows(&s_render_notice, keyboard_open);
+    const int memory_shown = !render_shown && memory_notice_shows(&s_memory_notice, keyboard_open);
+    if (render_shown)
         (void)render_notice_words(s_render_notice.fallback, &f.host_notice_head, &f.host_notice,
                                   &f.host_notice_hint);
+    else if (memory_shown)
+        memory_notice_words(&f.host_notice_head, &f.host_notice, &f.host_notice_hint);
     /* The player's message for the toast, read and prepared before the present
      * (gui_host_toast_poll): the pass only draws it. */
     if (s_host_toast_text[0] && now < s_host_toast_until_ns) {
@@ -1617,17 +1695,18 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     t.image_index = p->image_index;
     t.swapchain_gen = p->swapchain_gen;
     {
-        int dialog_drawn;
-        const int drawn = ace_ui_record(s_ace_ui, &t, &f, &dialog_drawn);
+        int dialog_drawn, notice_drawn;
+        const int drawn = ace_ui_record(s_ace_ui, &t, &f, &dialog_drawn, &notice_drawn);
         char notice_line[256];
         /* A present that asked for the cheats marker and did not get it drawn (the pass, its
          * targets or its vertex data could not be made): the cheats stop (cheats.h). */
         if (f.cheats_marker) sr_cheats_marker_drawn(drawn);
         /* Keep this frame's dialog result until the presenter reports its disposition. */
         s_ui_dialog_drawn = dialog_drawn;
+        s_memory_notice.drawn = memory_shown && notice_drawn;
         /* The same for the render notice: the run said at start that it is shown, so it says
          * once when a present could not draw it (#2151). */
-        if (render_notice_draw_result(&s_render_notice, f.host_notice != NULL, drawn, notice_line,
+        if (render_notice_draw_result(&s_render_notice, render_shown, drawn, notice_line,
                                       sizeof(notice_line)))
             fprintf(stderr, "%s\n", notice_line);
         return drawn;
@@ -1639,6 +1718,11 @@ static void gui_ace_ui_done(int presented, int terminal) {
     const int drawn = s_ui_dialog_drawn;
     s_ui_dialog_asked = 0;
     s_ui_dialog_drawn = 0;
+    if (presented && s_memory_notice.drawn && !s_memory_notice.shown) {
+        s_memory_notice.shown = 1;
+        fprintf(stderr, "RENDER_NOTICE: gpu_memory is shown over the picture until hidden\n");
+    }
+    s_memory_notice.drawn = 0;
     if (terminal && sr_dialog_ui_active()) {
         s_dialog_ui_unavailable = 1;
         sr_dialog_ui_abandon("the renderer is terminal");
@@ -1794,12 +1878,14 @@ static void gui_ace_smooth_init(void) {
  * side of the frame. Smooth motion's HUD mask and depth are sized to the 480-wide frame, so in
  * this build the two are exclusive: with smooth motion on, Fill reports itself unavailable. */
 static int s_wide_on;
+static int s_wide_shape;
 
 static void gui_cull_sync(void);
 
 static void gui_wide_init(void) {
     const AceConfig *effective = ace_effective();
     s_wide_on = 0;
+    s_wide_shape = ACE_WIDE_SHAPE_ADAPTIVE;
     if (!g_ace_on || effective->wide != ACE_WIDE_FILL) return;
     if (ace_wide_fill_blocked_by_smooth(effective->wide == ACE_WIDE_FILL,
                                         effective->smooth != ACE_SMOOTH_OFF)) {
@@ -1808,6 +1894,7 @@ static void gui_wide_init(void) {
         return;
     }
     s_wide_on = 1;
+    s_wide_shape = effective->wide_shape;
     ace_confirm(ACE_FEATURE_WIDE);
     ge_wide_set_cull(effective->cull);
     ace_set_finish_hook(gui_cull_sync);   /* the exit path reads the final count (contract 11.3.6) */
@@ -1828,6 +1915,7 @@ static void gui_wide_release(void) {
     if (s_wide_on) (void)ge_wide_set_wing(0);
     ge_wide_set_cull(0);
     s_wide_on = 0;
+    s_wide_shape = ACE_WIDE_SHAPE_ADAPTIVE;
 }
 #endif /* !SR_GUI_PRESENT_SELFTEST */
 
@@ -2097,6 +2185,51 @@ static void gui_ace_ui_release(void) {
 #endif /* !SR_GUI_PRESENT_SELFTEST */
 #endif /* SR_SDL3VK */
 
+#ifndef SR_GUI_DIALOG_RENDER_SELFTEST
+/* No presenter could open the game window (#5083): the Vulkan window did not start and no GDI
+ * window could take its place, or a frame copy could not be allocated. A launch that needs a
+ * window (SR_WINDOW_REQUIRED, which the player sets) is not run without one: gui_init names the
+ * stop and the driver ends the run before the game starts (gui_window_refused). The launcher
+ * shows it as its "Game window couldn't open" card. Any other window launch keeps running with
+ * no window, as framebuffer capture and headless routes rely on. */
+#define GUI_WINDOW_UNAVAILABLE_BOUNDARY "window-unavailable"
+static int s_window_refused;
+
+/* A named stop's event, with no t_ns: the shape the player's reader takes it in
+ * (player_read_semantic_stop). */
+static void gui_stop_event(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    nk_shared_boot_event_vwrite(stderr, 0u, format, args);
+    va_end(args);
+}
+
+static int gui_window_required(void) {
+    const char *required = getenv("SR_WINDOW_REQUIRED");
+    return required && required[0] && strcmp(required, "0") != 0;
+}
+
+/* What a run with no window does next, for the line that names the presenter's failure. */
+static const char *gui_no_window_outcome(void) {
+    return gui_window_required() ? "the game is not started"
+                                 : "running without a window (framebuffer capture still works)";
+}
+
+/* After the window_unavailable event: in a launch that needs a window, the named line, then the
+ * stop event the player names the run's end by, once. */
+static void gui_window_unavailable_stop(void) {
+    if (!gui_window_required() || s_window_refused) return;
+    s_window_refused = 1;
+    fprintf(stderr, "WINDOW_UNAVAILABLE: %s: no presenter could open the game window (the lines "
+                    "above say why); the game is not started\n", GUI_WINDOW_UNAVAILABLE_BOUNDARY);
+    fflush(stderr);
+    gui_stop_event("BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s",
+                   GUI_WINDOW_UNAVAILABLE_BOUNDARY);
+}
+
+int gui_window_refused(void) { return s_window_refused; }
+#endif /* !SR_GUI_DIALOG_RENDER_SELFTEST */
+
 #ifndef SR_GUI_PRESENT_SELFTEST
 /* Releases what gui_init set up: called by the driver once the scheduler has returned, and at
  * process exit for a run that ends any other way (sceKernelExitGame's exit()). The SR_PERF
@@ -2242,6 +2375,7 @@ void gui_init(const char *title) {
                     fprintf(stderr, "gui_init: frame copy allocation failed\n");
                     sdl3vk_shutdown();
                     sr_gui_boot_event("BOOT_EVENT phase=window_unavailable backend=vulkan");
+                    gui_window_unavailable_stop();
                     return;
                 }
                 s_sdl3 = 1;
@@ -2360,21 +2494,21 @@ void gui_init(const char *title) {
         r.right - r.left, r.bottom - r.top, 0, 0, GetModuleHandleA(0), 0);
     if (!s_hwnd) {
         /* No window, so none is claimed: the refusal is reported and s_on stays 0, as on a
-         * host without GDI. The guest keeps running and framebuffer capture keeps working. */
+         * host without GDI. The guest keeps running and framebuffer capture keeps working,
+         * unless the launch needs a window (gui_window_unavailable_stop, #5083). */
         DWORD window_error = GetLastError();
         if (class_error)
             fprintf(stderr, "gui_init: the GDI window class could not be registered (Win32 error "
-                            "%lu); running without a window (framebuffer capture still works)\n",
-                    (unsigned long)class_error);
+                            "%lu); %s\n", (unsigned long)class_error, gui_no_window_outcome());
         else
             fprintf(stderr, "gui_init: the GDI window could not be created (Win32 error %lu); "
-                            "running without a window (framebuffer capture still works)\n",
-                    (unsigned long)window_error);
+                            "%s\n", (unsigned long)window_error, gui_no_window_outcome());
         s_on = 0;
 #ifdef SR_SDL3VK
         gui_texdump_at_start();   /* nor without a window: an asked-for dump is refused and said */
 #endif
         sr_gui_boot_event("BOOT_EVENT phase=window_unavailable backend=gdi");
+        gui_window_unavailable_stop();
         return;
     }
     s_px = (uint32_t *)malloc(PSP_W * PSP_H * 4);
@@ -2383,6 +2517,7 @@ void gui_init(const char *title) {
         DestroyWindow(s_hwnd);
         s_hwnd = NULL;
         sr_gui_boot_event("BOOT_EVENT phase=window_unavailable backend=gdi");
+        gui_window_unavailable_stop();
         return;
     }
     s_bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -2409,15 +2544,17 @@ void gui_init(const char *title) {
     /* No Win32/GDI window exists here, so there is no fallback to take. The
      * refusal is reported and s_on stays 0: the runtime keeps executing the
      * guest and the framebuffer capture/diagnostics keep working, but nothing
-     * claims a window that was never created. */
+     * claims a window that was never created. A launch that needs a window
+     * stops instead (gui_window_unavailable_stop, #5083). */
     fprintf(stderr,
             "gui_init: SDL3/Vulkan init failed and no Win32/GDI presenter exists on "
-            "this host; running without a window (framebuffer capture still works)\n");
+            "this host; %s\n", gui_no_window_outcome());
     s_on = 0;
 #ifdef SR_SDL3VK
     gui_texdump_at_start();   /* nor without a window: an asked-for dump is refused and said */
 #endif
     sr_gui_boot_event("BOOT_EVENT phase=window_unavailable backend=none");
+    gui_window_unavailable_stop();
 #endif /* _WIN32 */
 }
 
@@ -2525,7 +2662,9 @@ static void convert_fb_pixels(uint32_t fbaddr, int fmt, uint32_t stride) {
 static void gui_wide_update(uint32_t fbaddr) {
     int w = 0, h = 0;
     if (!s_wide_on) return;
-    if (sdl3vk_window_pixel_size(&w, &h)) (void)ge_wide_set_wing(ge_wide_wing_for(w, h));
+    if (s_wide_shape != ACE_WIDE_SHAPE_ADAPTIVE || sdl3vk_window_pixel_size(&w, &h)) {
+        (void)ge_wide_set_wing(ge_wide_wing_for_shape(s_wide_shape, w, h));
+    }
     gui_cull_sync();
     ge_wide_note_display(fbaddr);
 }
@@ -3010,6 +3149,21 @@ typedef struct PauseStats {
 } PauseStats;
 static PauseStats s_pause_stats;
 
+/* Pixels of the last composed menu layer the pages (or the notice) drew on: the layer is
+ * cleared to transparent before each frame, so 0 means the pause showed only the frozen frame
+ * (#4974). Read once, on leave, while the canvas exists. */
+static uint64_t gui_pause_menu_pixels(void) {
+    uint64_t drawn = 0;
+    if (!s_pause_surface) return 0;
+    for (int y = 0; y < s_pause_surface->h; y++) {
+        const uint8_t *row = (const uint8_t *)s_pause_surface->pixels +
+                             (size_t)y * (size_t)s_pause_surface->pitch;
+        /* RGBA32 and BGRA32 both name the bytes in memory order, alpha last. */
+        for (int x = 0; x < s_pause_surface->w; x++) drawn += row[(size_t)x * 4u + 3u] != 0;
+    }
+    return drawn;
+}
+
 static void gui_pause_stats_log(void) {
     const PauseStats *st = &s_pause_stats;
     const double avg_ms = st->interval_count ? (double)st->interval_ns / (double)st->interval_count / 1e6 : 0.0;
@@ -3031,12 +3185,13 @@ static void gui_pause_stats_log(void) {
     fprintf(stderr,
             "SR_PAUSE: stats canvas=%dx%d display=%dx%d period_us=%llu loops=%llu presents=%llu "
             "changed=%llu retries=%llu late=%llu avg_ms=%.2f p95_ms=%.2f max_ms=%.2f "
-            "compose_avg_ms=%.2f present_avg_ms=%.2f\n",
+            "compose_avg_ms=%.2f present_avg_ms=%.2f menu_pixels=%llu\n",
             st->canvas_w, st->canvas_h, st->display_w, st->display_h,
             (unsigned long long)st->period_us, (unsigned long long)st->loops,
             (unsigned long long)st->presents, (unsigned long long)st->changed,
             (unsigned long long)st->retries, (unsigned long long)st->late,
-            avg_ms, p95_ms, max_ms, compose_avg_ms, present_avg_ms);
+            avg_ms, p95_ms, max_ms, compose_avg_ms, present_avg_ms,
+            (unsigned long long)gui_pause_menu_pixels());
 }
 static NkOverlayHost *s_pause_host;      /* the pages; NULL shows the base and the notice (no SDL3_ttf or fonts) */
 static int          s_pause_host_tried;
@@ -3563,7 +3718,8 @@ void gui_pause_enter(void) {
                             "frozen frame and says why\n", s_pause_host_error);
     }
     nk_overlay_host_open(s_pause_host, sched_pause_source() == SR_PAUSE_SRC_PAD_LOST
-                                           ? NK_OVERLAY_OPEN_PAD_LOST : NK_OVERLAY_OPEN_USER);
+                                           ? NK_OVERLAY_OPEN_PAD_LOST : NK_OVERLAY_OPEN_USER,
+                         sdl3vk_pad_in_use());
 #endif
 }
 
@@ -3678,8 +3834,8 @@ void gui_pause_leave(void) {
     sdl3vk_set_input_claim(NULL, NULL);
     sdl3vk_overlay_release();
     nk_overlay_host_close(s_pause_host);
+    gui_pause_stats_log();   /* reads the canvas */
     gui_pause_free_canvas();
-    gui_pause_stats_log();
     memset(&s_pause_stats, 0, sizeof(s_pause_stats));
     s_pause_base_upload = 0;
     s_pause_open = 0;
@@ -3782,13 +3938,6 @@ static int gui_dialog_automation(void) {
  * The launcher shows it as its "Display not supported" card. */
 #define GUI_DISPLAY_UNSUPPORTED_BOUNDARY "display-unsupported"
 static int s_renderer_lost_stopped;
-
-static void gui_stop_event(const char *format, ...) {
-    va_list args;
-    va_start(args, format);
-    nk_shared_boot_event_vwrite(stderr, 0u, format, args);
-    va_end(args);
-}
 
 /* The player-facing line for a display the presenter cannot draw into (sdl3vk printed the
  * technical one, naming every pair the surface offers and the usages it allows), then the stop
@@ -5334,6 +5483,8 @@ static void selftest_consecutive_flips_are_not_held(void) {
  * them is tested as it stands. */
 static GeGpuFallbackCounts s_stub_fallback;
 void gegpu_fallback_counts(GeGpuFallbackCounts *out) { *out = s_stub_fallback; }
+static int s_stub_memory_failed;
+int gegpu_target_memory_failed(void) { return s_stub_memory_failed; }
 static GeGpuColorTestCounts s_stub_ctest;
 void gegpu_color_test_counts(GeGpuColorTestCounts *out) { *out = s_stub_ctest; }
 
@@ -5909,9 +6060,11 @@ void sr_dialog_ui_drawn(int drawn) {
 static MsgDialogOverlay s_stub_msg_view;
 static SaveListOverlay s_stub_list_view;
 static int s_stub_ace_ui_record_result = 1;
+static int s_stub_ace_ui_omits_notice;
 static unsigned s_stub_ace_ui_record_calls;
 static int s_stub_ace_ui_last_had_dialog;
 static int s_stub_ace_ui_last_had_list;
+static char s_stub_ace_ui_last_notice_head[64];
 
 int sr_msgdialog_overlay_active(void) { return s_stub_msg_active; }
 int sr_dialog_ui_msg_awaiting_draw(void) { return 0; }
@@ -5947,14 +6100,18 @@ int ace_ui_frame_wants(const AceUiFrame *frame) {
     return frame && (frame->dialog != NULL || frame->save_list != NULL ||
                      frame->host_notice != NULL || frame->cheats_marker != NULL);
 }
-int ace_ui_record(AceUi *ui, const AceUiTarget *target, const AceUiFrame *frame, int *dialog_drawn) {
+int ace_ui_record(AceUi *ui, const AceUiTarget *target, const AceUiFrame *frame,
+                  int *dialog_drawn, int *notice_drawn) {
     (void)ui;
     (void)target;
     assert(frame && frame->high_contrast);
     s_stub_ace_ui_record_calls++;
     s_stub_ace_ui_last_had_dialog = frame && frame->dialog != NULL;
     s_stub_ace_ui_last_had_list = frame && frame->save_list != NULL;
+    snprintf(s_stub_ace_ui_last_notice_head, sizeof s_stub_ace_ui_last_notice_head, "%s",
+             frame->host_notice_head ? frame->host_notice_head : "");
     *dialog_drawn = s_stub_ace_ui_record_result;
+    *notice_drawn = frame->host_notice && s_stub_ace_ui_record_result && !s_stub_ace_ui_omits_notice;
     return s_stub_ace_ui_record_result;
 }
 
@@ -6144,6 +6301,90 @@ static void selftest_dialog_host_wiring(void) {
 }
 
 #ifdef SR_SDL3VK
+/* #3783: the memory notice. Once the GPU GE could not make a target's image for want of memory,
+ * the next accepted present makes it due and the UI pass draws it in the render notice's chip, by
+ * name. The start-up render notice keeps the chip while it shows. A pause hides the memory notice
+ * after it was presented. A window that cannot make the UI never draws it.
+ * MUTANT: gui_render_fallback_presented does not call gui_memory_notice_check -- never due.
+ * MUTANT: the UI pass leaves the memory notice out -- the chip stays empty.
+ * MUTANT: gui_render_notice_dismiss leaves the memory notice -- a pause does not hide it. */
+static void selftest_memory_notice(void) {
+    Sdl3VkUiPass pass;
+    const char *head, *text, *hint;
+    const RenderNotice saved = s_render_notice;
+    memset(&pass, 0, sizeof(pass));
+    pass.width = 480u;
+    pass.height = 272u;
+    memset(&s_render_notice, 0, sizeof(s_render_notice));
+    memset(&s_memory_notice, 0, sizeof(s_memory_notice));
+    s_stub_msg_active = 0;
+    s_stub_list_active = 0;
+    s_stub_osk_active = 0;
+    s_stub_ace_ui_record_result = 1;
+    s_stub_memory_ui_ok = 1;
+    memory_notice_words(&head, &text, &hint);
+    assert(strcmp(head, "Out of graphics memory") == 0 && strstr(text, "ran out of memory") &&
+           strstr(text, "may run slower") && strlen(text) <= 160u &&
+           strcmp(hint, "Esc or Guide opens the menu and hides this") == 0);
+
+    s_stub_memory_failed = 0;
+    gui_render_fallback_presented(1);
+    assert(!s_memory_notice.due);
+    s_render_notice.fallback = NK_RENDER_FALLBACK_SOFTWARE_GE;
+    s_stub_memory_failed = 1;
+    gui_render_fallback_presented(0);                 /* a present not accepted steps nothing */
+    assert(!s_memory_notice.due);
+    gui_render_fallback_presented(1);
+    assert(s_memory_notice.due && !s_memory_notice.unavailable && !s_memory_notice.dismissed);
+    assert(gui_ace_ui_pass(&pass) == 1 &&
+           strcmp(s_stub_ace_ui_last_notice_head, "Drawn in software") == 0);
+    gui_ace_ui_done(1, 0);
+    gui_render_notice_dismiss();
+    assert(s_render_notice.dismissed && !s_memory_notice.dismissed);
+
+    s_stub_ace_ui_last_notice_head[0] = '\0';
+    assert(gui_ace_ui_pass(&pass) == 1 &&
+           strcmp(s_stub_ace_ui_last_notice_head, "Out of graphics memory") == 0);
+    gui_ace_ui_done(0, 0);
+    gui_render_notice_dismiss();
+    assert(!s_memory_notice.dismissed);
+    s_stub_ace_ui_omits_notice = 1;
+    assert(gui_ace_ui_pass(&pass) == 1);
+    gui_ace_ui_done(1, 0);
+    gui_render_notice_dismiss();
+    assert(!s_memory_notice.dismissed);
+    s_stub_ace_ui_omits_notice = 0;
+    assert(gui_ace_ui_pass(&pass) == 1);
+    gui_ace_ui_done(1, 0);
+    s_stub_osk_active = 1;                            /* the keyboard stands where it would be */
+    s_stub_ace_ui_last_notice_head[0] = '\0';
+    (void)gui_ace_ui_pass(&pass);
+    assert(strcmp(s_stub_ace_ui_last_notice_head, "Out of graphics memory") != 0);
+    s_stub_osk_active = 0;
+
+    gui_render_notice_dismiss();
+    assert(s_render_notice.dismissed && s_memory_notice.dismissed);
+    s_stub_ace_ui_last_notice_head[0] = '\0';
+    (void)gui_ace_ui_pass(&pass);
+    assert(s_stub_ace_ui_last_notice_head[0] == '\0');
+    gui_render_fallback_presented(1);                 /* said once: hidden stays hidden */
+    assert(s_memory_notice.dismissed);
+
+    memset(&s_render_notice, 0, sizeof(s_render_notice));
+    memset(&s_memory_notice, 0, sizeof(s_memory_notice));
+    s_stub_memory_ui_ok = 0;
+    gui_render_fallback_presented(1);
+    assert(s_memory_notice.due && s_memory_notice.unavailable &&
+           !memory_notice_shows(&s_memory_notice, 0) && !memory_notice_dismiss(&s_memory_notice));
+
+    s_stub_memory_ui_ok = 1;
+    s_stub_memory_failed = 0;
+    memset(&s_memory_notice, 0, sizeof(s_memory_notice));
+    s_render_notice = saved;
+    printf("gui_present_selftest: memory notice PASS\n");
+}
+#endif /* SR_SDL3VK */
+
 /* Lines of path that are exactly line. */
 static int selftest_count_lines(const char *path, const char *line) {
     char text[512];
@@ -6157,6 +6398,42 @@ static int selftest_count_lines(const char *path, const char *line) {
     return n;
 }
 
+/* #5083: when no presenter could open the game window, a launch that needs one (the player sets
+ * SR_WINDOW_REQUIRED) is a named stop under the window-unavailable boundary, once, and the
+ * driver's question answers yes; any other window launch keeps running with no window and writes
+ * no stop. */
+static void selftest_window_unavailable_is_a_named_stop(const char *self) {
+    static const char stop[] =
+        "BOOT_EVENT phase=stop reason=semantic-boundary boundary=window-unavailable\n";
+    char path[1024];
+    (void)snprintf(path, sizeof(path), "%s.window.events", self);
+    (void)remove(path);
+    selftest_dialog_env("SR_BOOT_EVENT_FILE", path);
+
+    s_window_refused = 0;
+    for (int i = 0; i < 3; i++) {
+        selftest_dialog_env("SR_WINDOW_REQUIRED", i == 0 ? NULL : i == 1 ? "" : "0");
+        assert(strcmp(gui_no_window_outcome(), "the game is not started") != 0);
+        gui_window_unavailable_stop();
+        assert(!gui_window_refused());
+        assert(selftest_count_lines(path, stop) == 0);
+    }
+
+    selftest_dialog_env("SR_WINDOW_REQUIRED", "1");
+    assert(strcmp(gui_no_window_outcome(), "the game is not started") == 0);
+    gui_window_unavailable_stop();
+    assert(gui_window_refused());
+    assert(selftest_count_lines(path, stop) == 1);
+    gui_window_unavailable_stop();   /* a second failure says nothing more */
+    assert(selftest_count_lines(path, stop) == 1);
+
+    selftest_dialog_env("SR_WINDOW_REQUIRED", NULL);
+    selftest_dialog_env("SR_BOOT_EVENT_FILE", NULL);
+    (void)remove(path);
+    s_window_refused = 0;
+}
+
+#ifdef SR_SDL3VK
 /* The FSR API boundary for gui_upscale_init and the two callbacks it installs in the
  * presenter. fsr1-selftest separately runs the real Vulkan allocation/size failure paths;
  * this stand-in only delivers their callback and checks which GUI instance owns it. */
@@ -6458,6 +6735,7 @@ int main(int argc, char **argv) {
     selftest_cpu_source_span_covers_the_read();
     selftest_render_notice();
     selftest_dialog_host_wiring();
+    selftest_window_unavailable_is_a_named_stop(argv[0]);
 #ifdef _WIN32
     assert(argc >= 1 && argv[0]);
     selftest_gdi_notice(argv[0]);
@@ -6477,6 +6755,7 @@ int main(int argc, char **argv) {
     selftest_render_fallback_line();
     selftest_render_notice_pause_request_hides();
     selftest_screen_keyboard_enter_finishes();
+    selftest_memory_notice();
 #endif
     return 0;
 }

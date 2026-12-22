@@ -148,14 +148,21 @@ bool nk_ui_focus_press(NkUiFocusGraph *graph, NkUiId id);
 /* Directional move within the active scope. Returns the newly focused id, or 0 when
    no move happened (nothing in that direction, or nothing focused). An entry its scroll
    container clips away whole is reached only from inside that container, which a control
-   in a container nested in it is too, or as a named neighbour. */
+   in a container nested in it is too, or as a named neighbour. A move, or Tab, to the first
+   control of a container shows the container's top with it when both fit, and an up move that
+   leaves a container, or finds nothing above, scrolls it to its top (#5337): what lies above
+   the first control takes no focus. Any other move that finds nothing brings the focused
+   control back into view. */
 NkUiId nk_ui_focus_move(NkUiFocusGraph *graph, NkUiNavDir direction);
 /* Tab / Shift+Tab: next or previous enabled entry of the active scope in
    declaration order, wrapping, passing over NK_UI_FOCUS_POINTER_ONLY entries. With
    nothing focused it picks the first (or last). */
 NkUiId nk_ui_focus_cycle(NkUiFocusGraph *graph, bool reverse);
 
-/* A scroll request produced by the last successful move, cycle or set, or by the layout
+/* The scroll containers around entry id, innermost first. Returns how many were written. */
+size_t nk_ui_focus_containers(const NkUiFocusGraph *graph, NkUiId id, NkUiId *out, size_t cap);
+
+/* A scroll request produced by the last move, cycle or set, or by the layout
    after it (nk_ui_focus_place). Returns true once per request and clears it: one for each
    container that has to scroll to show the focused entry whole, the entry's own container
    first, then the containers around it. */

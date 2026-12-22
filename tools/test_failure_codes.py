@@ -176,7 +176,8 @@ PLAYER_NOT_CODES = {
     "WINDOW_RESTORED", "MODAL_EXPOSE", "FAIL_JOB_WITH_RETURN", "FINISH_JOB_WITH_RETURN",
     "QUEUE_BEHIND_BUILD_CHECK", "SYNC_DURING_BUILD_CHECK",
     "DISPLAY_SCALE_CHANGED", "KEY_RETURN", "MODAL_EXPOSE_AFTER_RETURN", "KEY_RIGHT",
-    "MODAL_EXPOSE_AFTER_RIGHT", "KEY_CTRL_V", "START_OTHER_PACKAGE_BUILD", "END_OTHER_PACKAGE_BUILD",
+    "MODAL_EXPOSE_AFTER_RIGHT", "KEY_CTRL_F", "KEY_CTRL_V", "START_OTHER_PACKAGE_BUILD",
+    "END_OTHER_PACKAGE_BUILD",
     # an environment variable the package builder reads to find the MSYS2 UCRT64 bin, and the
     # one it removes from a release-bundle build's environment (#4199)
     "MSYS_PATH", "VK_SDK_PATH",
@@ -184,6 +185,9 @@ PLAYER_NOT_CODES = {
     # error code, which the Refresh notice replaces with its own text; neither reaches the problem report
     "COVER_ART_CLEAR_FAILED", "INVALID_PNG", "IO_ERROR", "NOT_FOUND", "NO_MATCH", "REDIRECT_REFUSED",
     "TOO_LARGE",
+    # Remove build tools with no download folder: a success the Settings notice words itself
+    # (#4798); it never reaches the problem report
+    "TOOLS_NOT_DOWNLOADED",
     # the bundled licence document the licence viewer opens (player_state.c); a file name, not a code
     "LICENSE",
     # single words. Keyboard keys, gamepad buttons and labels, and the UI test harness's tokens
@@ -931,6 +935,58 @@ def cmd_build_package():
                          "registered but no longer in the player")
 
 
+def _c_block_at(text: str, start: int) -> str:
+    """The braced block that opens at or after ``start``, braces included."""
+    open_brace = text.index("{", start)
+    depth = 0
+    for index in range(open_brace, len(text)):
+        depth += {"{": 1, "}": -1}.get(text[index], 0)
+        if depth == 0:
+            return text[open_brace:index + 1]
+    raise AssertionError("unbalanced block")
+
+
+def _registered_literals(text: str) -> set[str]:
+    return set(C_CODE.findall(text)) & set(REGISTRY["codes"])
+
+
+class EstablishedCauseTests(unittest.TestCase):
+    """#5217: a player card's code names what its branch established, and nothing more."""
+
+    def test_a_logs_folder_that_was_not_made_is_not_reported_as_a_full_disk(self) -> None:
+        # player_app_logs_dir fails when the folder's path or the folder itself cannot be made;
+        # nothing there measures free space, so DISK_FULL would name an unestablished cause.
+        sites = 0
+        for path in sorted((ROOT / "src" / "player").glob("*.c")):
+            text = path.read_text(encoding="utf-8")
+            for match in re.finditer(r"if \(!player_app_logs_dir\(", text):
+                sites += 1
+                with self.subTest(path=path.name, offset=match.start()):
+                    self.assertEqual(_registered_literals(_c_block_at(text, match.end())),
+                                     {"DATA_DIR_UNAVAILABLE"})
+        self.assertGreaterEqual(sites, 2, "the build and the build-tools download both check it")
+
+    def test_a_full_title_settings_table_has_its_own_code(self) -> None:
+        body = _c_function("src/player/player_state.c", "player_app_title_play_store")
+        self.assertEqual(_registered_literals(body), {"TITLE_SETTINGS_FULL"})
+
+    def test_a_title_missing_after_its_add_is_not_a_library_write_failure(self) -> None:
+        # Every branch of main.c that finds no title after its add either stops without a card
+        # or raises the lookup's own card; none raises a code of its own.
+        main = (ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        carded = 0
+        for match in re.finditer(
+                r"(\w+) = player_app_find_added_game\([^;]*\);\s*if \(\1 < 0\) \{", main):
+            branch = _c_block_at(main, match.end() - 1)
+            with self.subTest(offset=match.start()):
+                self.assertEqual(_registered_literals(branch), set())
+            carded += "player_app_set_added_title_missing_error(app);" in branch
+        self.assertEqual(carded, 1, "PLAY NOW after adding a disc raises the lookup's card")
+        helper = _c_function("src/player/player_state.c",
+                             "player_app_set_added_title_missing_error")
+        self.assertEqual(_registered_literals(helper), {"LIBRARY_TITLE_NOT_FOUND"})
+
+
 class LibraryTests(unittest.TestCase):
     def test_library_records_use_registered_codes(self) -> None:
         found: set[str] = set()
@@ -977,6 +1033,10 @@ class StopBoundaryTests(unittest.TestCase):
         display = re.findall(r'#define GUI_DISPLAY_UNSUPPORTED_BOUNDARY\s+"([a-z0-9-]+)"', gui)
         self.assertEqual(len(display), 1)
         names |= set(display)
+        # And no presenter able to open the window a launch needs (#5083).
+        window = re.findall(r'#define GUI_WINDOW_UNAVAILABLE_BOUNDARY\s+"([a-z0-9-]+)"', gui)
+        self.assertEqual(len(window), 1)
+        names |= set(window)
         prefixes = set(re.findall(r'"(unsupported-import-)"', hle))
         boundaries = REGISTRY["stop_boundaries"]
         self.assertEqual(names, set(boundaries["names"]))

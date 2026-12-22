@@ -30,8 +30,7 @@
 #define TITLE_ID_STATUS_PILL TITLE_ID(0x000026u)
 #define TITLE_ID_STATUS_DETAIL TITLE_ID(0x00000Au)
 #define TITLE_ID_INBOX_NOTICE TITLE_ID(0x0000D1u)
-#define TITLE_ID_INBOX_STEPS TITLE_ID(0x0000D2u)
-#define TITLE_ID_INBOX_WARNING TITLE_ID(0x0000D3u)
+#define TITLE_ID_INBOX_REPLACE TITLE_ID(0x0000D2u)
 #define TITLE_ID_INBOX_PLAYS TITLE_ID(0x0000D4u)
 #define TITLE_ID_INBOX_REASON TITLE_ID(0x0000D5u)
 #define TITLE_ID_INBOX_FOLDER TITLE_ID(0x0000D6u)
@@ -104,6 +103,7 @@
 #define TITLE_ID_COMPAT_EXPECT TITLE_ID(0x000008u)
 #define TITLE_ID_COMPAT_ISSUES TITLE_ID(0x00002Eu)
 #define TITLE_ID_COMPAT_CATEGORY TITLE_ID(0x00002Du)
+#define TITLE_ID_COMPAT_UNKNOWN TITLE_ID(0x00002Bu) /* no test results: one line by PLAY */
 #define TITLE_ID_REMOVE_ROW TITLE_ID(0x00002Fu)
 #define TITLE_ID_ENH_CARD TITLE_ID(0x000060u)
 #define TITLE_ID_ENH_HEAD TITLE_ID(0x000061u)
@@ -624,7 +624,32 @@ void player_ui_title_report_achievement_rows(const NkUiDrawList *list, size_t co
         printf("[PLAYER_UI_TEST] next_ui_title_achievement_rows %s\n", now);
     }
 }
+
+void player_ui_title_report_scroll(const NkUi *ui, const NkUiDrawList *list) {
+    static char reported[96];
+    char now[sizeof(reported)];
+    int name[4];
+    NkUiScrollState body = {0.0f, 0.0f, 0.0f};
+    if (!nk_ui_scroll_state(ui, TITLE_ID_BODY, &body)) return;
+    snprintf(now, sizeof(now), "offset=%d max=%d title=%d focus=%u", (int)body.offset,
+             (int)body.max_offset,
+             title_find_cmd(list, TITLE_ID_NAME, NK_UI_DRAW_TEXT, name) &&
+                 !title_part_hidden(list, TITLE_ID_NAME, NK_UI_DRAW_TEXT),
+             (unsigned)nk_ui_focused(ui));
+    if (strcmp(now, reported) != 0) {
+        snprintf(reported, sizeof(reported), "%s", now);
+        printf("[PLAYER_UI_TEST] next_ui_title_scroll %s\n", now);
+    }
+}
 #endif
+
+/* Whether anything is known about the game: words, known issues or a tier (#4320). */
+static bool title_compatibility_known(const PlayerUiTitle *title) {
+    return (title->compatibility_expect != NULL && title->compatibility_expect[0] != '\0') ||
+           (title->compatibility_known_issues != NULL &&
+            title->compatibility_known_issues[0] != '\0') ||
+           player_ui_tier_word(title->compatibility_tier) != NULL;
+}
 
 bool player_ui_title_offer_seen(const NkUi *ui, const NkUiDrawList *list, bool window_seen) {
     bool drawn = false;
@@ -664,6 +689,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                       const PlayerUiTitleModel *model) {
     const NkUiTheme *theme;
     const PlayerUiTitle *title;
+    bool compat_known;
     NkUiLayout layout;
     PlayerUiAction result = action(PLAYER_UI_ACTION_NONE, 0u, PLAYER_UI_PRIMARY_NONE);
     float width;
@@ -673,6 +699,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
     if (ui == NULL || model == NULL || model->title == NULL) return result;
     theme = nk_ui_theme(ui);
     title = model->title;
+    compat_known = title_compatibility_known(title);
     width = model->logical_width > 80.0f ? model->logical_width : 1280.0f;
     height = model->logical_height > 80.0f ? model->logical_height : 800.0f;
     gutter = width < NK_UI_NARROW_WIDTH ? NK_UI_GUTTER_NARROW : NK_UI_GUTTER;
@@ -827,8 +854,8 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                                                    : NK_UI_STR(TITLE_NO_NEW_FRAMES));
                     nk_ui_text_role(ui, TITLE_ID_STALL_TEXT,
                                     model->stalled_game_dark_picture
-                                        ? NK_UI_STR(TITLE_BLACK_SCREEN_DETAIL)
-                                        : NK_UI_STR(TITLE_NO_NEW_FRAMES_DETAIL),
+                                        ? NK_UI_STR(TITLE_BLACK_SCREEN_STOP_DETAIL)
+                                        : NK_UI_STR(TITLE_NO_NEW_FRAMES_STOP_DETAIL),
                                     NK_UI_TYPE_BODY_S, theme->paper);
                 }
                 row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
@@ -1014,6 +1041,12 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     nk_ui_flow_end(ui, &flow);
                 }
             }
+            /* Nothing is known about this game (#4320): no What to expect card, and one plain
+               line under PLAY says so, unless the game is running. */
+            if (!compat_known && title->package_state != PLAYER_UI_PACKAGE_RUNNING) {
+                nk_ui_text_role(ui, TITLE_ID_COMPAT_UNKNOWN, NK_UI_STR(TITLE_COMPATIBILITY_NO_RESULTS),
+                                NK_UI_TYPE_BODY_S, theme->muted);
+            }
             if (!player_ui_host_is_pc(model->host) && model->inbox_folder && model->inbox_folder[0]) {
                 NkUiTextStyle path = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
                 path.wrap = true;
@@ -1032,14 +1065,21 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     {TITLE_ID_INBOX_NOTICE, model->android_inbox_state, theme->paper},
                     {TITLE_ID_INBOX_PLAYS, model->android_inbox_plays, theme->muted},
                     {TITLE_ID_INBOX_REASON, model->android_inbox_reason, theme->muted},
-                    {TITLE_ID_INBOX_WARNING, model->android_inbox_before, theme->warning},
-                    {TITLE_ID_INBOX_STEPS, model->android_inbox_steps, theme->paper},
+                    {TITLE_ID_INBOX_REPLACE, model->android_inbox_replace, theme->paper},
                 };
                 for (size_t i = 0u; i < sizeof(lines) / sizeof(lines[0]); ++i) {
                     if (lines[i].text != NULL) {
                         nk_ui_text_role(ui, lines[i].id, lines[i].text, NK_UI_TYPE_BODY_S,
                                         lines[i].rgba);
                     }
+                }
+                /* Never the default focus: PLAY keeps it, and starts the installed build. */
+                if (model->android_inbox_replace != NULL &&
+                    nk_ui_button(ui, PLAYER_UI_ID_TITLE_INBOX_REPLACE,
+                                 NK_UI_STR(TITLE_INBOX_REPLACE_BUTTON),
+                                 NK_UI_BUTTON_LARGE | NK_UI_BUTTON_NOT_DEFAULT)) {
+                    result = action(PLAYER_UI_ACTION_REPLACE_ANDROID_PACKAGE, model->title_index,
+                                    PLAYER_UI_PRIMARY_NONE);
                 }
             }
             if (scr_input_guide_present(&model->input_guide)) {
@@ -1188,9 +1228,10 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
             }
             /* The player tier, then what to expect in plain words and any
                known issues (#1297). The docs category describes the
-               project's test route, so only the developer view names it. */
-            if (nk_ui_card_begin(ui, TITLE_ID_COMPAT, sizing_grow(), sizing_fit(),
-                                 NK_UI_SPACE_3)) {
+               project's test route, so only the developer view names it. A game
+               nothing is known about has no card (#4320). */
+            if (compat_known && nk_ui_card_begin(ui, TITLE_ID_COMPAT, sizing_grow(), sizing_fit(),
+                                                 NK_UI_SPACE_3)) {
                 NkUiLayout head = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
                                               NK_UI_SPACE_3);
                 head.align_y = NK_UI_ALIGN_CENTER;
@@ -1203,10 +1244,10 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     }
                     nk_ui_end_container(ui);
                 }
-                nk_ui_text_role(ui, TITLE_ID_COMPAT_EXPECT,
-                                safe_text(title->compatibility_expect,
-                                          NK_UI_STR(TITLE_COMPATIBILITY_UNTRIED)),
-                                NK_UI_TYPE_BODY_S, theme->paper);
+                if (title->compatibility_expect != NULL && title->compatibility_expect[0] != '\0') {
+                    nk_ui_text_role(ui, TITLE_ID_COMPAT_EXPECT, title->compatibility_expect,
+                                    NK_UI_TYPE_BODY_S, theme->paper);
+                }
                 if (title->compatibility_known_issues != NULL &&
                     title->compatibility_known_issues[0] != '\0') {
                     nk_ui_text_role(ui, TITLE_ID_COMPAT_ISSUES,
