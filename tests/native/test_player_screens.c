@@ -19480,7 +19480,8 @@ static int draw_top_of(const NkUiDrawList *draw, NkUiId id) {
 
 /* #5509: an Android game's page draws the import folder's path only in Developer mode. Without
    it what follows takes its place, with no gap, and nothing above it moves; with it the path
-   reads in full. The sentence that asks for the .nkandroid file is there either way. On a phone's and a handheld's window, at every text size.
+   reads in full. The sentence that asks for the .nkandroid file is there either way. On a
+   phone's and a handheld's window, at every text size.
    Failing before: the path was drawn whatever Developer mode said. */
 static void test_android_inbox_folder_needs_developer_mode(void) {
     static const char folder[] = "Android/data/io.github.jstar269.nakagawa/files/package-import";
