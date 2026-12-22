@@ -6084,6 +6084,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             if (getenv("NK_UI_TEST_ANDROID_TITLE")) model.host = NK_HOST_ANDROID;
 #endif
             model.title = &player->titles[index];
+            {
+                const PlayerUiCompatibilityRecord *record = player_ui_compatibility_record(game);
+                model.recorded_no_start =
+                    record != NULL && player_ui_record_tier(record) == PLAYER_UI_TIER_WONT_BOOT;
+            }
             if (!can_build &&
                 player_app_cached_runtime_package_status(app, game) == NK_RUNTIME_PACKAGE_MISSING &&
                 model.title->package_state == PLAYER_UI_PACKAGE_MISSING)

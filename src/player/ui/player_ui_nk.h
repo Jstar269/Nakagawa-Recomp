@@ -1445,6 +1445,9 @@ typedef struct {
     PlayerUiInputGuide input_guide;
     NkHostKind host;        /* as PlayerUiLibraryModel.host */
     bool build_unavailable;
+    /* The game has a compatibility record and its rating is Won't boot. An unrecorded game
+       can show that tier from its status alone, which nobody has tried (#5355). */
+    bool recorded_no_start;
 } PlayerUiTitleModel;
 
 typedef struct {

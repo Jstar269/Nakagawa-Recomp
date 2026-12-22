@@ -912,9 +912,9 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 nk_ui_text_role(ui, TITLE_ID_LOCAL_PLAY, model->local_play_line, NK_UI_TYPE_BODY_S,
                                 theme->accent_dark);
             }
-            /* Won't boot (#5355): building stays possible, so the page says right above the
-               build button that a build will not make the game playable. */
-            if (title->compatibility_tier == PLAYER_UI_TIER_WONT_BOOT &&
+            /* Rated as not starting (#5355): building stays possible, so the page says right
+               above the build button that the game may not start up yet. */
+            if (model->recorded_no_start &&
                 title->package_state == PLAYER_UI_PACKAGE_MISSING && !model->build_unavailable) {
                 nk_ui_text_role(ui, TITLE_ID_WONT_BOOT_BUILD, NK_UI_STR(TITLE_WONT_BOOT_BUILD),
                                 NK_UI_TYPE_BODY_S, theme->warning);

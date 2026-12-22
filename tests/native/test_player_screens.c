@@ -15413,12 +15413,14 @@ static void test_title_enhancement_card(void) {
     nk_ui_destroy(ui);
 }
 
-/* #5355: a Won't boot game can still be built, so its page says beside the build
-   button that a build will not make it playable. */
+/* #5355: a game recorded as Won't boot can still be built, so its page says beside the build
+   button that it may not start up yet. A game nobody recorded gets no such line, whatever tier
+   its status gives it. */
 static void test_title_wont_boot_warning(void) {
     static char dump[CASE_DUMP_CAP];
     static const struct {
         PlayerUiTier tier;
+        bool recorded;
         PlayerUiPackageState state;
         NkRuntimePackageStatus package;
         bool blocked;
@@ -15426,20 +15428,22 @@ static void test_title_wont_boot_warning(void) {
         bool warned;
         const char *what;
     } cases[] = {
-        {PLAYER_UI_TIER_WONT_BOOT, PLAYER_UI_PACKAGE_MISSING, NK_RUNTIME_PACKAGE_MISSING, false,
+        {PLAYER_UI_TIER_WONT_BOOT, true, PLAYER_UI_PACKAGE_MISSING, NK_RUNTIME_PACKAGE_MISSING, false,
          true, true, "a Won't boot game offered for a build has the warning"},
-        {PLAYER_UI_TIER_WONT_BOOT, PLAYER_UI_PACKAGE_MISSING, NK_RUNTIME_PACKAGE_INCOMPATIBLE,
+        {PLAYER_UI_TIER_WONT_BOOT, true, PLAYER_UI_PACKAGE_MISSING, NK_RUNTIME_PACKAGE_INCOMPATIBLE,
          false, true, true, "a Won't boot game offered for a rebuild has the warning"},
-        {PLAYER_UI_TIER_WONT_BOOT, PLAYER_UI_PACKAGE_MISSING, NK_RUNTIME_PACKAGE_MISSING, true,
+        {PLAYER_UI_TIER_WONT_BOOT, true, PLAYER_UI_PACKAGE_MISSING, NK_RUNTIME_PACKAGE_MISSING, true,
          true, true, "a Won't boot game whose build waits for files has the warning"},
-        {PLAYER_UI_TIER_WONT_BOOT, PLAYER_UI_PACKAGE_MISSING, NK_RUNTIME_PACKAGE_MISSING, false,
+        {PLAYER_UI_TIER_WONT_BOOT, true, PLAYER_UI_PACKAGE_MISSING, NK_RUNTIME_PACKAGE_MISSING, false,
          false, false, "a device that cannot build has no build warning"},
-        {PLAYER_UI_TIER_WONT_BOOT, PLAYER_UI_PACKAGE_BUILDING, NK_RUNTIME_PACKAGE_MISSING, true,
+        {PLAYER_UI_TIER_WONT_BOOT, true, PLAYER_UI_PACKAGE_BUILDING, NK_RUNTIME_PACKAGE_MISSING, true,
          true, false, "a game being built has no build warning"},
-        {PLAYER_UI_TIER_TITLE_SCREEN, PLAYER_UI_PACKAGE_MISSING, NK_RUNTIME_PACKAGE_MISSING,
+        {PLAYER_UI_TIER_TITLE_SCREEN, false, PLAYER_UI_PACKAGE_MISSING, NK_RUNTIME_PACKAGE_MISSING,
          false, true, false, "a game that starts has no build warning"},
-        {PLAYER_UI_TIER_NONE, PLAYER_UI_PACKAGE_MISSING, NK_RUNTIME_PACKAGE_MISSING, false, true,
+        {PLAYER_UI_TIER_NONE, false, PLAYER_UI_PACKAGE_MISSING, NK_RUNTIME_PACKAGE_MISSING, false, true,
          false, "an unrated game has no build warning"},
+        {PLAYER_UI_TIER_WONT_BOOT, false, PLAYER_UI_PACKAGE_MISSING, NK_RUNTIME_PACKAGE_MISSING,
+         false, true, false, "a game nobody recorded as not starting has no build warning"},
     };
     static const int sizes[][3] = {{1280, 800, 100}, {960, 540, 150}};
     NkUiTextBackend text = screen_test_text_backend();
@@ -15465,6 +15469,7 @@ static void test_title_wont_boot_warning(void) {
             model.logical_width = (float)sizes[s][0];
             model.logical_height = (float)sizes[s][1];
             model.build_unavailable = !cases[i].can_build;
+            model.recorded_no_start = cases[i].recorded;
             game.compatibility_tier = cases[i].tier;
             game.package_state = cases[i].state;
             player_ui_package_action(&game, cases[i].can_build, cases[i].package, false,
@@ -15473,10 +15478,11 @@ static void test_title_wont_boot_warning(void) {
             (void)player_ui_screen_title(ui, &model);
             draw = end_frame(ui);
             (void)dump_frame(ui, dump, sizeof(dump));
-            CHECK(dump_says(dump, NK_UI_EN_TITLE_WONT_BOOT_BUILD) == cases[i].warned,
+            CHECK(dump_says(dump, "You can build this game, but it may not start up yet.") ==
+                      cases[i].warned,
                   cases[i].what);
             CHECK(strstr(dump, "package boundary") == NULL &&
-                      dump_says(dump, NK_UI_EN_ADAPTER_COMPAT_CANNOT_RUN),
+                      dump_says(dump, "It doesn't start yet."),
                   "the rating line reads in player words");
             /* A build that waits for files is a disabled button: a dashed
                outline with no fill, whose first dash starts past the corner. */
@@ -15494,6 +15500,10 @@ static void test_title_wont_boot_warning(void) {
                           last->bounds[3] <= button->bounds[1] &&
                           button->bounds[1] - last->bounds[3] <= 32,
                       "the warning sits right above the build button, on its left edge");
+                char colored[32];
+                (void)snprintf(colored, sizeof(colored), "%08X \"You can build",
+                               (unsigned)nk_ui_theme(ui)->warning);
+                CHECK(strstr(dump, colored) != NULL, "the warning is in the warning colour");
             }
             pressed = activate_title_button(PLAYER_UI_ID_TITLE_PRIMARY, &model);
             CHECK(pressed.kind == (game.primary_action_enabled ? PLAYER_UI_ACTION_PRIMARY
