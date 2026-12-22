@@ -1883,7 +1883,7 @@ PlayerUiAction player_ui_screen_stop(NkUi *ui, const PlayerUiStopModel *model);
 
 /* Back at the library, where there is no page to go back to (#5343): leave full
    screen, quit, or CANCEL, which holds focus first and is Back. A launcher in a
-   window has no full screen to leave. */
+   window, and Android, have no full screen to leave: CANCEL and QUIT only. */
 typedef struct {
     bool full_screen;
     const char *running_game;   /* what quitting does to the game that runs, or NULL */

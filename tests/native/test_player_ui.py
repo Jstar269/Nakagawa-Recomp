@@ -10559,12 +10559,15 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn((key, "Beta / unofficial"), badges, stdout)
         self.assertNotIn((key, "Your disc"), badges)
 
+    QUIT_FROM_LIBRARY = ("KEY_ESCAPE", "WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN")
+
     def test_quit_from_library_runs_through_sdl_event_loop(self) -> None:
-        run = self.run_player("library", ("KEY_ESCAPE",))
+        run, trail, quit = self.leave_run(*self.QUIT_FROM_LIBRARY)
+        self.assertEqual(trail, [self.LEAVE_CANCEL, self.LEAVE_QUIT])
+        self.assertTrue(quit, "choosing Quit closes the player before the script ends")
         frames = run["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["view"], "library")
-        self.assertEqual(frames[-1]["running"], "0")
 
     # The launcher reaches every flow from the library: the setup wizard from an
     # empty library, Settings, the file picker and quit.
@@ -10589,10 +10592,8 @@ class NativePlayerUiTests(unittest.TestCase):
         frames = picker["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["picker"], "1")
-        quit_run = self.run_player("library", ("KEY_ESCAPE",))
-        frames = quit_run["frames"]
-        assert isinstance(frames, list)
-        self.assertEqual(frames[-1]["running"], "0")
+        _, trail, quit = self.leave_run(*self.QUIT_FROM_LIBRARY)
+        self.assertEqual((trail, quit), ([self.LEAVE_CANCEL, self.LEAVE_QUIT], True))
 
     @unittest.skipUnless(os.name == "nt", "Windows build tools download")
     def test_build_tools_question_keeps_focus(self) -> None:
@@ -13154,6 +13155,27 @@ class NativePlayerUiTests(unittest.TestCase):
         run, _, quit = self.leave_run("KEY_ESCAPE", view="empty")
         self.assertEqual((self.screens(run)[-1], quit), (self.LEAVE_VIEW, False),
                          "a library with no games asks too")
+
+    def test_cancel_returns_focus_to_the_same_control(self) -> None:
+        """#5343: Cancel puts focus back where it was, not on the library's first control."""
+        run, trail, quit = self.leave_run("KEY_RIGHT", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100",
+                                          "KEY_RETURN")
+        self.assertEqual((trail, quit), ([self.LEAVE_CANCEL], False))
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        asked = next(i for i, f in enumerate(frames) if f["next_route"] == self.LEAVE_VIEW[1])
+        before = frames[asked - 1]["next_focus"]
+        self.assertNotEqual(before, frames[0]["next_focus"], "the arrow moved the focus")
+        self.assertEqual(frames[-1]["next_route"], self.LIBRARY_VIEW[1])
+        self.assertEqual(frames[-1]["next_focus"], before)
+
+    def test_android_offers_no_leave_full_screen(self) -> None:
+        """#5343: Android's full-screen setting hides the system bars, so it has Cancel and Quit
+        only: one Right from Cancel is Quit."""
+        _, trail, quit = self.leave_run(
+            "KEY_F11", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=100",
+            "KEY_RETURN", env_extra={"NK_UI_TEST_ANDROID_LEAVE": "1"})
+        self.assertEqual((trail, quit), ([self.LEAVE_CANCEL, self.LEAVE_QUIT], True))
 
     def test_back_on_a_games_page_goes_to_the_library_first(self) -> None:
         """#5343: a game's page always has the library to go back to; the next Back asks."""

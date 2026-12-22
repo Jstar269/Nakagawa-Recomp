@@ -6471,7 +6471,12 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player->leave_focus_pending = false;
         }
         memset(&model, 0, sizeof(model));
-        model.full_screen = app->settings.launcher_fullscreen;
+        NkHostKind host = nk_platform_host_kind();
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+        if (getenv("NK_UI_TEST_ANDROID_LEAVE")) host = NK_HOST_ANDROID;
+#endif
+        /* On Android the setting hides the system bars: there is no window to go back to. */
+        model.full_screen = app->settings.launcher_fullscreen && player_ui_host_is_pc(host);
         if (app->is_game_running) {
             /* The close box's words, on one line: this card is that question too. */
             (void)player_app_quit_confirmation_message(app, running, sizeof(running));

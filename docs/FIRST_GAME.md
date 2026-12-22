@@ -171,8 +171,8 @@ in **Controller and keyboard**.
 
 In the launcher, the arrow keys or the D-pad move, **Enter** or the controller's bottom face button selects, and
 **Esc** or the right face button goes back. In the library, where there is no page to go back to, it asks instead:
-**Cancel** (or going back again) stays, **Leave full screen** returns to a window, and **Quit Nakagawa** closes the
-launcher. In a window, only **Cancel** and **Quit Nakagawa** are offered.
+**Cancel** (or going back again) stays, **Leave fullscreen** returns to a window, and **Quit** closes the
+launcher. In a window and on Android, only **Cancel** and **Quit** are offered.
 
 During normal play, press **Esc**, **F1** or a controller's **Guide** button (**PS** on a PlayStation-style pad,
 **Home** on a Switch-style pad) to pause. If the in-game keyboard has the input, finish or close it first. The

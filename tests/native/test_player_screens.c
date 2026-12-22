@@ -17291,8 +17291,9 @@ static PlayerUiAction activate_leave_button(NkUiId id, const PlayerUiLeaveModel 
     return result;
 }
 
-/* #5343: Back at the library asks whether to leave full screen or quit. CANCEL holds focus
-   first, a window has no full screen to leave, and a running game is named. */
+/* #5343: Back at the library asks whether to quit. CANCEL holds focus first; a full-screen
+   launcher also offers to leave full screen, a window has only CANCEL and QUIT; a running game
+   is named. Android's full-screen setting is kept out of the model (test_player_ui.py). */
 static void test_leave_asks_first(void) {
     static char dump[CASE_DUMP_CAP];
     NkUiTextBackend text = screen_test_text_backend();
@@ -17322,14 +17323,21 @@ static void test_leave_asks_first(void) {
             }
             (void)dump_frame(ui, dump, sizeof(dump));
             CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_LEAVE_CANCEL, "Cancel has the first focus");
-            CHECK(dump_says(dump, NK_UI_EN_LEAVE_QUESTION_FULL_SCREEN) == leave.full_screen &&
-                      dump_says(dump, NK_UI_EN_LEAVE_QUESTION) == !leave.full_screen,
-                  "the question fits a window or full screen");
-            CHECK((strstr(dump, "\"LEAVE FULL SCREEN\"") != NULL) == leave.full_screen,
+            CHECK(dump_says(dump, "Quit Nakagawa?"), "the question is the same everywhere");
+            CHECK(!dump_says(dump, "keep it open"), "the question has no body text");
+            CHECK((strstr(dump, "\"LEAVE FULLSCREEN\"") != NULL) == leave.full_screen,
                   "only a full-screen launcher offers to leave full screen");
+            {
+                const char *cancel = strstr(dump, "\"CANCEL\"");
+                const char *leaving = strstr(dump, "\"LEAVE FULLSCREEN\"");
+                const char *quit = strstr(dump, "\"QUIT\"");
+                CHECK(cancel != NULL && quit != NULL && cancel < quit &&
+                          (leaving == NULL || (cancel < leaving && leaving < quit)),
+                      "Cancel, Leave fullscreen, Quit, in that order");
+            }
             CHECK(dump_says(dump, "Synthetic Scene is still running.") == (game != 0),
                   "a running game is named, and none otherwise");
-            (void)snprintf(expect, sizeof(expect), "%08X \"QUIT NAKAGAWA\"",
+            (void)snprintf(expect, sizeof(expect), "%08X \"QUIT\"",
                            (unsigned)theme->error);
             CHECK(strstr(dump, expect) != NULL, "Quit is the danger button");
             nk_ui_destroy(ui);
@@ -17342,6 +17350,24 @@ static void test_leave_asks_first(void) {
                           PLAYER_UI_ACTION_LEAVE_FULL_SCREEN, "Leave full screen leaves it");
         }
     }
+    /* Full screen with a game running (FLOW_PAGE_LEAVE): the buttons stay whole and the warning
+       stays in small windows and with big text. */
+    static const struct { int w, h, pct; } sizes[] = {
+        {1280, 720, 100}, {960, 540, 100}, {960, 540, 150}, {640, 480, 150}};
+    static const char *const labels[] = {"CANCEL", "LEAVE FULLSCREEN", "QUIT"};
+    const int saved = g_flow_text_size_pct;
+    for (size_t i = 0u; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        g_flow_text_size_pct = sizes[i].pct;
+        for (size_t b = 0u; b < sizeof(labels) / sizeof(labels[0]); ++b) {
+            CHECK(flow_case_scrolled_shows_whole(FLOW_PAGE_LEAVE, sizes[i].w, sizes[i].h,
+                                                 labels[b]),
+                  "the leave question's buttons are whole");
+        }
+        CHECK(flow_case_text_holds(FLOW_PAGE_LEAVE, sizes[i].w, sizes[i].h, FLOW_ID_LEAD,
+                                   "Synthetic"),
+              "the running game is still named");
+    }
+    g_flow_text_size_pct = saved;
 }
 
 static PlayerUiAction activate_rebuild_button(NkUiId id, const PlayerUiRebuildModel *model) {

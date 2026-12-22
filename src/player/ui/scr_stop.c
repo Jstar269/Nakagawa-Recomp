@@ -69,10 +69,8 @@ PlayerUiAction player_ui_screen_leave(NkUi *ui, const PlayerUiLeaveModel *model)
     inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
                        model->logical_height > 80.0f ? model->logical_height : 800.0f, 640.0f);
     if (inner <= 0.0f) return result;
-    nk_ui_text_role(ui, FLOW_ID_TITLE,
-                    model->full_screen ? NK_UI_STR(LEAVE_QUESTION_FULL_SCREEN)
-                                       : NK_UI_STR(LEAVE_QUESTION),
-                    NK_UI_TYPE_TITLE, theme->paper);
+    nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(LEAVE_QUESTION), NK_UI_TYPE_TITLE,
+                    theme->paper);
     if (model->running_game != NULL) {
         nk_ui_text_role(ui, FLOW_ID_LEAD, model->running_game, NK_UI_TYPE_BODY_S, theme->warning);
     }
