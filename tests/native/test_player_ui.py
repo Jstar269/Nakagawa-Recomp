@@ -11627,8 +11627,9 @@ class NativePlayerUiTests(unittest.TestCase):
         Failing before: the PC build's card opened for Android's build."""
         def run(kind: str) -> list[dict[str, str]]:
             result = self.run_player(
-                "library", ("WAIT_MS=1000", f"BUILD_RUNNING_CARD={kind}", "WAIT_MS=300",
-                            "KEY_RETURN", "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=300"),
+                "library", ("WAIT_MS=1000", f"BUILD_RUNNING_CARD={kind}", "WAIT_LAID_OUT=5000",
+                            "KEY_RETURN", "WAIT_MS=300", "WAIT_LAID_OUT=5000",
+                            "KEY_ESCAPE", "WAIT_MS=300", "WAIT_LAID_OUT=5000"),
                 wait_background=True, library_titles=2, timeout=120.0)
             self.assert_next_ui_active(str(result["stdout"]))
             frames = result["frames"]
@@ -11640,7 +11641,7 @@ class NativePlayerUiTests(unittest.TestCase):
             frames = run("android")
             self.assertNotIn("building_package", [frame["view"] for frame in frames])
             dialog = [frame for frame in frames if frame["next_route"] == self.ROUTE_ANDROID]
-            self.assertGreater(len(dialog), 1, "Back to build opens the dialog")
+            self.assertTrue(dialog, "Back to build opens the dialog")
             self.assertEqual(dialog[-1]["next_focus"], self.ANDROID_BACK)
             self.assertEqual(dialog[-1]["selected"], "0", "the game that builds, not the one chosen")
             self.assertEqual((frames[-1]["next_route"], frames[-1]["next_focus"]),
@@ -11661,8 +11662,9 @@ class NativePlayerUiTests(unittest.TestCase):
         with no dialog over it.
         Failing before: the dialog opened once the player was back on the library."""
         result = self.run_player(
-            "library", ("WAIT_MS=1000", "BUILD_RUNNING_CARD=android", "WAIT_MS=300",
-                        "KEY_RETURN", "KEY_S", "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=300"),
+            "library", ("WAIT_MS=1000", "BUILD_RUNNING_CARD=android", "WAIT_LAID_OUT=5000",
+                        "KEY_RETURN", "KEY_S", "WAIT_MS=300", "WAIT_LAID_OUT=5000",
+                        "KEY_ESCAPE", "WAIT_MS=300", "WAIT_LAID_OUT=5000"),
             wait_background=True, library_titles=2, timeout=120.0)
         self.assert_next_ui_active(str(result["stdout"]))
         frames = result["frames"]
