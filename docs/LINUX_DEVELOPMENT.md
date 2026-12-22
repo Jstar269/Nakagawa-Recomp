@@ -39,7 +39,7 @@ Install with `sudo apt update && sudo apt install`:
   ([`CONTRIBUTING.md`](../CONTRIBUTING.md#dependencies)) in it.
 - `libvulkan-dev`, `vulkan-tools` (Vulkan headers and tools). `glslc` is needed only to regenerate
   the embedded shaders (the opt-in `make shaders` target). The committed shaders record the Vulkan
-  SDK 1.4.363.0 `glslc` (`GLSLC_RELEASE` in `tools/shader_embed.py`), and
+  SDK 1.4.370.0 `glslc` (`GLSLC_RELEASE` in `tools/shader_embed.py`), and
   `make shader-repro-verify` checks them byte for byte only with that `glslc`; any other is a SKIP.
 - The development packages SDL3 needs to open a window, play sound and find controllers on a
   desktop, installed before SDL3 is built from source (the release job's list, in
@@ -235,7 +235,8 @@ rebuild with SDL3_ttf installed.
   yet: the page opens that folder, and you unpack the archive yourself. Experimental until it has
   run on a real Linux desktop ([`SETUP.md`](SETUP.md#network-use) has the request and its limits).
 - **Download cover art**, the Online play server list, **Download cheat database** and **Show news**
-  use the same libcurl transport, each only after its own switch or button. RetroAchievements stays on Windows.
+  use the same libcurl transport, each only after its own switch or button. Without a libcurl it can use, the
+  server picker says so and offers the list that came with Nakagawa. RetroAchievements stays on Windows.
 - The launcher does not bring the game window to the front: X11 and Wayland leave focus to the
   window manager.
 

@@ -26,7 +26,7 @@ of your own, not to build the player or run its tests). The versions are floors;
    SDL3, SDL3_ttf, and the Vulkan headers and loader.
 4. **CPython 3.15.x** (3.14.x is also accepted) on `PATH`. Read [PATH order](#path-order) before you install the Python tooling.
 5. **The Vulkan SDK**, a current release, from [LunarG](https://vulkan.lunarg.com/sdk/home).
-   LunarG Vulkan SDK 1.4.363.1 is recommended for Windows development. With no SDK installed, the build uses the
+   LunarG Vulkan SDK 1.4.370.0 is recommended for Windows development. With no SDK installed, the build uses the
    MSYS2 Vulkan headers and loader of item 3 instead (the [supported baseline](#supported-development-baseline)
    gives the order); the SDK's `glslc` is needed only to regenerate the checked-in shader headers.
 6. **Git for Windows**, to clone the repository and fetch optional third-party source.
@@ -408,7 +408,9 @@ program, holds nothing you create, so installing and removing it never touches y
 somewhere safe before you delete or replace a portable copy.
 
 **Install.** Unpack `nakagawa-recomp-<version>-windows-x64.zip` into a folder of your choice (a read-only folder
-works) and start `bin\nakagawa_player.exe`. For a Start-menu or Desktop entry, right-click the executable and
+works) and start `bin\nakagawa_player.exe`. On the first start the player asks for a nickname (**Skip** keeps
+**Player**), then opens the library; [`FIRST_GAME.md`](FIRST_GAME.md) goes on from there with a demo and your
+first game. For a Start-menu or Desktop entry, right-click the executable and
 choose **Pin to Start**, or send a shortcut to the Desktop. From a source checkout,
 `python tools/stage_install.py --dest "<folder>" --start-menu-shortcut --desktop-shortcut` stages the same layout and writes
 both shortcuts with the player's taskbar identity, so the player and the games it starts share one taskbar
@@ -506,9 +508,11 @@ and the Library shows a notice. A developer launch using a different Memory Stic
 uses its own saves and skips the automatic backup. If that folder holds files and automatic
 backups are enabled, the developer log records `SAVE_BACKUP_SKIPPED`.
 
-Your disc images on your own drives are never touched. To remove everything Nakagawa ever wrote, uninstall the
-program as above and then delete `%LOCALAPPDATA%\Nakagawa`. Factory reset leaves a `-backup-<time>` copy of each
-folder it moved, and those are yours to delete.
+Your disc images on your own drives are never touched. To remove everything Nakagawa ever wrote on Windows, uninstall
+the program, tick **Also delete my games, saves and settings** and confirm: that also removes the RetroAchievements
+sign-in token from Credential Manager. Without the tick, or when you delete `%LOCALAPPDATA%\Nakagawa` yourself, the
+token stays until you choose **Sign out** in the player. Factory reset removes the token too. It leaves a
+`-backup-<time>` copy of each folder it moved; those are yours to delete.
 Factory reset supports separate config and data folders. A legacy Linux profile can also be reset when config and
 data name the same existing Nakagawa folder directly. In portable mode, with `--user-data-root`, or on Android,
 the data folder includes the config folder. Nakagawa stops with `FACTORY_RESET_UNVERIFIED_ROOT` and leaves the
@@ -1177,7 +1181,8 @@ an entry under Apps & features. It makes no network call.
 - **Uninstall:** Apps & features, or `unins000.exe` in the install folder. It removes the program and keeps
   `%LOCALAPPDATA%\Nakagawa` (the `config`, `data`, `cache`, `logs` and `saves` folders) unless you tick "Also delete my
   games, saves and settings" on the uninstall page and confirm a second time; a silent uninstall never deletes them. A
-  junction or symbolic link inside those folders is removed as a link and what it points to is left alone. Close the
+  RetroAchievements sign-in token in Windows Credential Manager also stays unless you tick the box; the box removes
+  that token too. A junction or symbolic link inside those folders is removed as a link and what it points to is left alone. Close the
   player first: the uninstaller does not close it, and stops without changing anything while it runs.
 - **One copy per shortcut name:** the installer and `tools/stage_install.py` write the same Start-menu shortcut, so
   Setup refuses to install while a shortcut of that name starts another copy (for example one made by
@@ -1250,9 +1255,13 @@ for supported contracts and how changes are announced.
   `<program folder>\data`, and `--user-data-root=<folder>` wins over both. A launcher that backs up saves reads
   them from `%LOCALAPPDATA%\Nakagawa\saves` by default, or from `saves` inside the portable or explicit data root.
 - **One launcher per data folder.** If Nakagawa Recomp is already open on the same data folder, a second start
-  brings that window forward, starts nothing, says so on standard error and exits with code 0. Runs with
-  `--screenshot`, `--view`, `--stage-only`, `--headless-launch` and the test harness
-  (`--ui-test-*`) are not affected: they run beside an open launcher.
+  brings that window forward, starts nothing, says so on standard error and exits with code 0. It also says so in
+  a box when it was asked to start a game (`--launch-title`, `--launch-now`, `--launch-index`) or to add a disc
+  image (`--iso`, or a file dragged onto `nakagawa_player.exe` or opened with it), when it was given arguments it
+  did not use, or when it could not bring the open window forward. It then exits only once the box is closed. With
+  `SR_WINDOW_HIDDEN=1` (a test or scripted run) no box opens: its text goes to standard error on a
+  `[PLAYER] DIALOG_HIDDEN` line and the start exits at once. Runs with `--screenshot`, `--view`, `--stage-only`,
+  `--headless-launch` and the test harness (`--ui-test-*`) are not affected: they run beside an open launcher.
 
 Exit codes of a start from the command line (`--help` prints the same list; a code can have several causes):
 
@@ -2141,20 +2150,22 @@ that random ID. The advanced **Port offset** (default `10000`, the value PPSSPP 
 game's ports on the relay; players who want to play together need the same value. Turning Online
 play off ends every connection of a running game within a moment (the lobby and each of the
 game's data streams, even after the lobby was lost), and the game opens no new one until it is
-started again. Custom server entries stay local in `settings.json`. When Online play is off, no
-host socket opens and strictly-online ad hoc imports stay fail-closed.
+started again. Custom server entries stay local in `settings.json`. When Online play and Local play are
+both off, no host socket opens and strictly-online ad hoc imports stay fail-closed.
 
 The card, the turn-off and the masking of inherited values are the player's. It always sets
 `SR_ADHOC_ENABLED`, `SR_ADHOC_SERVER`, `SR_ADHOC_PORT_OFFSET` and `SR_ADHOC_OFF_FILE` for the game
-it starts (`src/core/nk_launch.c`), off unless Online play is on, so an inherited value never turns
-it on. A developer who runs a game executable directly with `SR_ADHOC_ENABLED=1` and
+it starts (`src/core/nk_launch.c`), off unless Online play or Local play is on, so an inherited value
+never turns either on. A developer who runs a game executable directly with `SR_ADHOC_ENABLED=1` and
 `SR_ADHOC_SERVER` set connects to that server without the card, and without a turn-off file
 (`SR_ADHOC_OFF_FILE`) nothing but closing the game ends the connection.
 
 The server picker shows the shipped servers and your own server's row. While Online play is on it
 also shows PPSSPP's public list of ad hoc servers, downloaded over HTTPS from `metadata.ppsspp.org`
 when you open the picker or select **Refresh list** (`src/player/adhoc_servers.c`, user agent
-`NakagawaRecomp/OnlinePlay`), and never while Online play is off. The download is capped at 64 KiB and 64 servers, read as untrusted input, and kept for that session
+`NakagawaRecomp/OnlinePlay`), and never while Online play is off. A version with no secure web
+connection never starts the download: its Online play card says the server list is the one that
+came with Nakagawa instead of naming that host (#4954). The download is capped at 64 KiB and 64 servers, read as untrusted input, and kept for that session
 only; an answer from another host is refused, and the list's icon, web, status and Discord links
 are never fetched. The download runs on its own thread and cannot be cancelled: if you turn Online
 play off while it runs, it finishes and its list is thrown away. Only relay servers this player can
@@ -2199,13 +2210,14 @@ The disc check needs no connection either: Redump's PSP list ships beside the pl
 
 **Cheats** (Settings > Online and developer options, off by default) make no network connection
 either: the runtime reads only files in the user data folder ([Cheats](#cheats-cwcheat-files)).
-**Download cheat database** sends two anonymous GET requests that name themselves
-`NakagawaRecomp/CheatDatabase` and carry no ID, setting, path or anything about your games:
+**Download cheat database** sends two anonymous GET requests, plus one for each redirect it
+follows. They name themselves `NakagawaRecomp/CheatDatabase` and carry no ID, setting, path or anything about your games:
 `https://raw.githubusercontent.com/Jstar269/nakagawa-recomp/main/assets/cheat_db_sources.json`,
 then the pinned file the list names (today
 `https://raw.githubusercontent.com/Saramagrean/CWCheat-Database-Plus-/<commit>/cheat.db`, about
-9 MB). GitHub, which runs that host, sees your IP address as any web host does. Redirects to
-another host are refused. Nothing is uploaded, and nothing repeats on its own.
+9 MB). GitHub, which runs that host, sees your IP address as any web host does. A redirect to a
+full `https://` address on that host is followed, at most five times for each request; any other
+redirect is refused. Nothing is uploaded, and nothing repeats on its own.
 
 **Show news** fetches a short list of project news from
 `https://raw.githubusercontent.com/Jstar269/nakagawa-recomp/main/assets/news.json`. The request is a GET
@@ -2423,8 +2435,8 @@ directly checks `tools/verify_vfpu_provenance.py`,
 `tools/test_enhancement_package.py` and `tools/mypy_baseline.py`; mypy also checks their imports.
 The historical `tools/test_pgd_malformed.py` path is not present in this checkout. Run the focused
 shared check with `python tools/mypy_baseline.py --scope issue-1391`. The local hook installs
-its own `mypy==2.4.1` into pre-commit's environment, so no separate install is needed; for the direct command above,
-run `python -m pip install mypy==2.4.1` (the helper rejects any other version). These tools are not
+its own `mypy==2.5.0` into pre-commit's environment, so no separate install is needed; for the direct command above,
+run `python -m pip install mypy==2.5.0` (the helper rejects any other version). These tools are not
 core runtime dependencies.
 
 ### Optional LLVM backend

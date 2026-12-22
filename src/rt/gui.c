@@ -1878,12 +1878,14 @@ static void gui_ace_smooth_init(void) {
  * side of the frame. Smooth motion's HUD mask and depth are sized to the 480-wide frame, so in
  * this build the two are exclusive: with smooth motion on, Fill reports itself unavailable. */
 static int s_wide_on;
+static int s_wide_shape;
 
 static void gui_cull_sync(void);
 
 static void gui_wide_init(void) {
     const AceConfig *effective = ace_effective();
     s_wide_on = 0;
+    s_wide_shape = ACE_WIDE_SHAPE_ADAPTIVE;
     if (!g_ace_on || effective->wide != ACE_WIDE_FILL) return;
     if (ace_wide_fill_blocked_by_smooth(effective->wide == ACE_WIDE_FILL,
                                         effective->smooth != ACE_SMOOTH_OFF)) {
@@ -1892,6 +1894,7 @@ static void gui_wide_init(void) {
         return;
     }
     s_wide_on = 1;
+    s_wide_shape = effective->wide_shape;
     ace_confirm(ACE_FEATURE_WIDE);
     ge_wide_set_cull(effective->cull);
     ace_set_finish_hook(gui_cull_sync);   /* the exit path reads the final count (contract 11.3.6) */
@@ -1912,6 +1915,7 @@ static void gui_wide_release(void) {
     if (s_wide_on) (void)ge_wide_set_wing(0);
     ge_wide_set_cull(0);
     s_wide_on = 0;
+    s_wide_shape = ACE_WIDE_SHAPE_ADAPTIVE;
 }
 #endif /* !SR_GUI_PRESENT_SELFTEST */
 
@@ -2609,7 +2613,9 @@ static void convert_fb_pixels(uint32_t fbaddr, int fmt, uint32_t stride) {
 static void gui_wide_update(uint32_t fbaddr) {
     int w = 0, h = 0;
     if (!s_wide_on) return;
-    if (sdl3vk_window_pixel_size(&w, &h)) (void)ge_wide_set_wing(ge_wide_wing_for(w, h));
+    if (s_wide_shape != ACE_WIDE_SHAPE_ADAPTIVE || sdl3vk_window_pixel_size(&w, &h)) {
+        (void)ge_wide_set_wing(ge_wide_wing_for_shape(s_wide_shape, w, h));
+    }
     gui_cull_sync();
     ge_wide_note_display(fbaddr);
 }
@@ -3094,6 +3100,21 @@ typedef struct PauseStats {
 } PauseStats;
 static PauseStats s_pause_stats;
 
+/* Pixels of the last composed menu layer the pages (or the notice) drew on: the layer is
+ * cleared to transparent before each frame, so 0 means the pause showed only the frozen frame
+ * (#4974). Read once, on leave, while the canvas exists. */
+static uint64_t gui_pause_menu_pixels(void) {
+    uint64_t drawn = 0;
+    if (!s_pause_surface) return 0;
+    for (int y = 0; y < s_pause_surface->h; y++) {
+        const uint8_t *row = (const uint8_t *)s_pause_surface->pixels +
+                             (size_t)y * (size_t)s_pause_surface->pitch;
+        /* RGBA32 and BGRA32 both name the bytes in memory order, alpha last. */
+        for (int x = 0; x < s_pause_surface->w; x++) drawn += row[(size_t)x * 4u + 3u] != 0;
+    }
+    return drawn;
+}
+
 static void gui_pause_stats_log(void) {
     const PauseStats *st = &s_pause_stats;
     const double avg_ms = st->interval_count ? (double)st->interval_ns / (double)st->interval_count / 1e6 : 0.0;
@@ -3115,12 +3136,13 @@ static void gui_pause_stats_log(void) {
     fprintf(stderr,
             "SR_PAUSE: stats canvas=%dx%d display=%dx%d period_us=%llu loops=%llu presents=%llu "
             "changed=%llu retries=%llu late=%llu avg_ms=%.2f p95_ms=%.2f max_ms=%.2f "
-            "compose_avg_ms=%.2f present_avg_ms=%.2f\n",
+            "compose_avg_ms=%.2f present_avg_ms=%.2f menu_pixels=%llu\n",
             st->canvas_w, st->canvas_h, st->display_w, st->display_h,
             (unsigned long long)st->period_us, (unsigned long long)st->loops,
             (unsigned long long)st->presents, (unsigned long long)st->changed,
             (unsigned long long)st->retries, (unsigned long long)st->late,
-            avg_ms, p95_ms, max_ms, compose_avg_ms, present_avg_ms);
+            avg_ms, p95_ms, max_ms, compose_avg_ms, present_avg_ms,
+            (unsigned long long)gui_pause_menu_pixels());
 }
 static NkOverlayHost *s_pause_host;      /* the pages; NULL shows the base and the notice (no SDL3_ttf or fonts) */
 static int          s_pause_host_tried;
@@ -3647,7 +3669,8 @@ void gui_pause_enter(void) {
                             "frozen frame and says why\n", s_pause_host_error);
     }
     nk_overlay_host_open(s_pause_host, sched_pause_source() == SR_PAUSE_SRC_PAD_LOST
-                                           ? NK_OVERLAY_OPEN_PAD_LOST : NK_OVERLAY_OPEN_USER);
+                                           ? NK_OVERLAY_OPEN_PAD_LOST : NK_OVERLAY_OPEN_USER,
+                         sdl3vk_pad_in_use());
 #endif
 }
 
@@ -3762,8 +3785,8 @@ void gui_pause_leave(void) {
     sdl3vk_set_input_claim(NULL, NULL);
     sdl3vk_overlay_release();
     nk_overlay_host_close(s_pause_host);
+    gui_pause_stats_log();   /* reads the canvas */
     gui_pause_free_canvas();
-    gui_pause_stats_log();
     memset(&s_pause_stats, 0, sizeof(s_pause_stats));
     s_pause_base_upload = 0;
     s_pause_open = 0;

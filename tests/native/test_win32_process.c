@@ -2,6 +2,7 @@
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 
 #include "nk_platform.h"
+#include "nk_types.h"
 /* Every spawn, wait and environment probe runs inside assert: a release-flag build
  * must not compile them away and report a pass for checks that never ran. */
 #ifdef NDEBUG
@@ -21,6 +22,28 @@
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <windows.h>
+
+static void test_directory_sync(void) {
+    char dir[NK_MAX_PATH];
+    int length = snprintf(dir, sizeof(dir), "%s\\directory-sync-%lu",
+                          SR_SELFTEST_BUILD_ROOT, (unsigned long)GetCurrentProcessId());
+    assert(length > 0 && (size_t)length < sizeof(dir));
+    assert(nk_platform_mkdir_exclusive_private(dir) == 0);
+    WCHAR wide[NK_MAX_PATH];
+    assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dir, -1, wide, NK_MAX_PATH));
+    HANDLE held = CreateFileW(wide, FILE_LIST_DIRECTORY, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                              FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    assert(held != INVALID_HANDLE_VALUE);
+    assert(nk_platform_dir_exists(dir));
+    bool synced_while_held = nk_platform_sync_dir(dir);
+    assert(CloseHandle(held));
+    bool synced_after_release = nk_platform_sync_dir(dir);
+    assert(nk_platform_remove_empty_dir(dir));
+    assert(!synced_while_held);
+    assert(synced_after_release);
+    assert(!nk_platform_sync_dir(dir));
+    puts("[PROCESS_TEST] Directory sync reports the sharing refusal and succeeds after release.");
+}
 #endif
 
 int main(int argc, char *argv[]) {
@@ -30,6 +53,8 @@ int main(int argc, char *argv[]) {
     printf("[PROCESS_TEST] Starting Windows CreateProcessW argv quoting & env tests...\n");
 
 #if defined(_WIN32) || defined(_WIN64)
+    test_directory_sync();
+    if (argc == 2 && strcmp(argv[1], "--directory-sync") == 0) return 0;
     const char *helper_exe = SR_SELFTEST_BUILD_ROOT "\\argv_echo_helper.exe";
 
     /* Verify helper executable exists */
