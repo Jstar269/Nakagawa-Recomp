@@ -315,6 +315,10 @@ void gegpu_fallback_counts(GeGpuFallbackCounts *out);
 /* Its color_test share by cause (GeGpuColorTestCounts above), read with it: SR_GPU_STATS's
  * GEGPU_FALLBACK line prints it. All zero while the GPU GE is not running. */
 void gegpu_color_test_counts(GeGpuColorTestCounts *out);
+/* 1 once a render target's or depth surface's image could not be made for want of GPU or host
+ * memory since gegpu_init (#3783; its primitives then go to ge.c, said and counted as before):
+ * the window says so once (gui.c, the memory notice). 0 while the GPU GE is not running. */
+int gegpu_target_memory_failed(void);
 
 /* Selftest entry points: defined only in selftest builds (see ge_gpu.c), but
  * declared unconditionally so no translation unit ever sees an implicit
