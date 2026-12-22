@@ -26670,6 +26670,73 @@ static void test_replaced_pick_again_card_opens_no_picker(void) {
     free(app);
 }
 
+/* #5363: a file to add that is not there gets its own card, with its path and Choose the file
+ * again; one that is there, whatever it holds, is left for the disc check. */
+static void test_missing_file_to_add_says_so(void) {
+    static const char lead[] = "This file isn't there. It may have been moved or deleted: ";
+    char path[600];
+    char kept[128];
+    const char *message;
+    FILE *file;
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    printf("[PLAYER_STATE_TEST] Subtest: a missing file to add says so\n");
+    fflush(stdout);
+    assert(app != NULL);
+    app->active_view = VIEW_LIBRARY;
+    message = app->last_error.message;
+    assert(player_app_refuse_missing_file(app, "no-such-folder/moved game.iso"));
+    assert(app->active_view == VIEW_ERROR);
+    assert(strcmp(app->last_error.error_code, "SOURCE_NOT_FOUND") == 0);
+    assert(strcmp(app->last_error.title, "File not found") == 0);
+    assert(strncmp(message, lead, strlen(lead)) == 0);
+    assert(strcmp(message + strlen(lead), "no-such-folder/moved game.iso") == 0);
+    assert(strcmp(app->last_error.recovery_action_label, "Choose the file again") == 0);
+    player_app_error_recover(app);
+    assert(app->active_view == VIEW_LIBRARY && app->request_file_picker);
+
+    /* A long path keeps its end, whole characters only, at every cut. */
+    for (size_t extra = 0u; extra < 10u; ++extra) {
+        size_t used = extra;
+        memset(path, 'a', extra);
+        while (used < 400u) {
+            memcpy(path + used, "/\xE2\x82\xAC\xE2\x82\xAC\xE2\x82\xAC", 10u);
+            used += 10u;
+        }
+        (void)snprintf(path + used, sizeof(path) - used, "/game.iso");
+        app->active_view = VIEW_LIBRARY;
+        assert(player_app_refuse_missing_file(app, path));
+        assert(strncmp(message, lead, strlen(lead)) == 0);
+        assert(strncmp(message + strlen(lead), "\xE2\x80\xA6", 3u) == 0);
+        assert(((unsigned char)message[strlen(lead) + 3u] & 0xC0u) != 0x80u);
+        assert(strcmp(message + strlen(message) - 9u, "/game.iso") == 0);
+        assert(strlen(message) < sizeof(app->wizard.status_message));
+    }
+
+    /* The wizard keeps its step and says it on the status line. */
+    player_app_start_setup_wizard(app);
+    app->wizard.step = WIZARD_STEP_SELECT_GAME;
+    app->wizard.iso_selected = true;
+    assert(player_app_refuse_missing_file(app, "no-such-folder/moved game.iso"));
+    assert(app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_SELECT_GAME);
+    assert(!app->wizard.iso_selected);
+    assert(strncmp(app->wizard.status_message, lead, strlen(lead)) == 0);
+
+    /* A file that is there, a folder and no path at all are not missing. */
+    (void)snprintf(kept, sizeof(kept), "%s", "player_state_missing_file_kept.iso");
+    file = fopen(kept, "wb");
+    assert(file != NULL);
+    assert(fclose(file) == 0);
+    app->active_view = VIEW_LIBRARY;
+    app->wizard.status_message[0] = '\0';
+    assert(!player_app_refuse_missing_file(app, kept));
+    assert(!player_app_refuse_missing_file(app, "."));
+    assert(!player_app_refuse_missing_file(app, ""));
+    assert(!player_app_refuse_missing_file(app, NULL));
+    assert(app->active_view == VIEW_LIBRARY && app->wizard.status_message[0] == '\0');
+    assert(remove(kept) == 0);
+    free(app);
+}
+
 /* The single exported file (#4212): the job that copies a picked file and unpacks it for the
  * game the page was opened for. The copy and the unpacker are the two function pointers
  * production fills with the host's reader and nk_title_manifest_unpack_android_file; here the
@@ -39355,6 +39422,7 @@ int main(int argc, char **argv) {
     test_prerequisite_resume_follows_the_title();
     test_picker_reply_must_match_its_request();
     test_replaced_pick_again_card_opens_no_picker();
+    test_missing_file_to_add_says_so();
     test_android_file_job();
     assert(test_content_uri_import_verified(NULL));
 

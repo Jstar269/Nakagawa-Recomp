@@ -10196,7 +10196,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[0]["drop_pending"], "0")
         self.assertEqual(frames[-1]["drop_pending"], "1")
         self.assertEqual(frames[-1]["drop_notice"], "summary")
-        self.assertEqual(frames[-1]["error"], "ISO_CORRUPT")  # the first image was looked at
+        self.assertEqual(frames[-1]["error"], "SOURCE_NOT_FOUND")  # the first image was looked at
 
     def test_bracketed_drop_waits_for_complete_before_opening_a_disc(self) -> None:
         # When SDL delivers a bracketed drop across multiple frames, the frame loop must not open
@@ -10222,7 +10222,7 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertEqual(frame["error"], "NONE", frame)
             self.assertEqual(frame["drop_notice"], "none", frame)
         self.assertEqual(frames[-1]["view"], "error")
-        self.assertEqual(frames[-1]["error"], "ISO_CORRUPT")
+        self.assertEqual(frames[-1]["error"], "SOURCE_NOT_FOUND")
         self.assertEqual(frames[-1]["drop_pending"], "0")
         self.assertEqual(frames[-1]["drop_notice"], "summary")
 
@@ -10230,7 +10230,7 @@ class NativePlayerUiTests(unittest.TestCase):
         run = self.run_player("library", ("DROP_FILE=Z:/dropped/only.iso", "WAIT_MS=100"))
         frames = run["frames"]
         assert isinstance(frames, list)
-        self.assertEqual(frames[-1]["error"], "ISO_CORRUPT")
+        self.assertEqual(frames[-1]["error"], "SOURCE_NOT_FOUND")
         self.assertEqual(frames[-1]["drop_pending"], "0")
         self.assertEqual(frames[-1]["drop_notice"], "none")
 
@@ -10286,13 +10286,41 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(error_frames[2]["picker"], "1")
 
         # The card below is the --ui-test-view error fixture's (main.c sets SOURCE_NOT_FOUND
-        # and its pick-again itself): no production route raises it (#4731). This checks only
-        # that a pick-again card's recovery opens the picker, not how a missing image is found.
+        # and its pick-again itself). This checks only that a pick-again card's recovery opens
+        # the picker; test_a_missing_file_says_so_and_offers_the_picker adds a missing file.
         fixture_card = self.run_player("error", ("KEY_RETURN",))
         fixture_card_frames = fixture_card["frames"]
         assert isinstance(fixture_card_frames, list)
         self.assertEqual(fixture_card_frames[0]["error"], "SOURCE_NOT_FOUND")
         self.assertEqual(fixture_card_frames[1]["picker"], "1")
+
+    def test_a_missing_file_says_so_and_offers_the_picker(self) -> None:
+        """#5363: a file that was moved or deleted got the "Not a PSP disc image" card. Picked
+        or dropped, of any kind, it now has its own card, whose button opens the
+        picker; the setup wizard says it on its own step. A file that is there keeps its card
+        (test_corrupt_disc_and_error_card_recovery)."""
+        with tempfile.TemporaryDirectory(prefix=".missing-file-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            for name in ("moved.iso", "moved.cso", "EBOOT.PBP"):
+                missing = scratch / "gone" / name
+                for how in (("KEY_O", f"PICK_FILE={missing}"), (f"DROP_FILE={missing}",)):
+                    with self.subTest(name=name, how=how[0]):
+                        run = self.run_player("library", (
+                            *how, "WAIT_VIEW=error,5000", "WAIT_LAID_OUT=5000", "KEY_RETURN"))
+                        frames = run["frames"]
+                        assert isinstance(frames, list)
+                        card = next(frame for frame in frames if frame["view"] == "error")
+                        self.assertEqual(card["error"], "SOURCE_NOT_FOUND", run["stdout"])
+                        self.assertEqual(card["bad_disc_notice"], "0")
+                        self.assertEqual(frames[-1]["view"], "library")
+                        self.assertEqual(frames[-1]["picker"], "1")
+            wizard = self.run_player(
+                "wizard2", (f"DROP_FILE={scratch / 'gone' / 'moved.iso'}", "WAIT_MS=100"))
+            frames = wizard["frames"]
+            assert isinstance(frames, list)
+            self.assertEqual(frames[-1]["view"], "wizard")
+            self.assertEqual(frames[-1]["wizard_step"], "select_game")
+            self.assertEqual(frames[-1]["bad_disc_notice"], "0")
 
     def test_invalid_disc_in_wizard_is_visible_without_a_selected_iso(self) -> None:
         rejected = self.run_player("wizard2", drop_invalid_iso=True)
@@ -10626,7 +10654,7 @@ class NativePlayerUiTests(unittest.TestCase):
 
         # Back answers the question. Only then may the library open the held file
         # or show why it could not take it.
-        for event, error in ((drop, "ISO_CORRUPT"), (long_drop, "DISC_PATH_TOO_LONG")):
+        for event, error in ((drop, "SOURCE_NOT_FOUND"), (long_drop, "DISC_PATH_TOO_LONG")):
             with self.subTest(after_back=error):
                 run = question(event, "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=200")
                 frames = run["frames"]
@@ -13572,6 +13600,29 @@ class FirstRunRouteTests(unittest.TestCase):
                 self.assertIn("SDL_CreateRenderer failed: missing-render-driver not available",
                               result.stderr.splitlines())
                 self.assertNotIn("DIALOG_HIDDEN", result.stderr)
+
+    def test_a_missing_startup_iso_says_so(self) -> None:
+        """#5363: a missing file given as --iso, of any kind, gets the missing file's card."""
+        for name in ("moved.iso", "moved.cso", "EBOOT.PBP"):
+            with (self.subTest(name=name),
+                  tempfile.TemporaryDirectory(prefix=".missing-iso-", dir=ROOT) as tmp):
+                scratch = Path(tmp)
+                runtime_root = scratch / "runtime"
+                runtime_root.mkdir()
+                completed = subprocess.run(
+                    [str(PLAYER_EXE), f"--iso={scratch / 'gone' / name}",
+                     "--ui-test-events=WAIT_VIEW=error,5000;KEY_RETURN;WAIT_MS=100;QUIT",
+                     f"--ui-test-screenshot={scratch / 'last-frame.bmp'}",
+                     f"--runtime-root={runtime_root}"],
+                    cwd=ROOT, env=self.scratch_env(scratch), capture_output=True,
+                    text=True, timeout=30, check=False,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+                frames = parse_frames(completed.stdout)
+                card = next(frame for frame in frames if frame["view"] == "error")
+                self.assertEqual(card["error"], "SOURCE_NOT_FOUND", completed.stdout)
+                self.assertEqual(frames[-1]["view"], "library")
+                self.assertEqual(frames[-1]["picker"], "1")
 
     def test_bad_startup_iso_opens_error_card_and_keeps_launcher_running(self) -> None:
         with tempfile.TemporaryDirectory(prefix=".first-run-invalid-iso-", dir=ROOT) as tmp:

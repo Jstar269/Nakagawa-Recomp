@@ -19567,6 +19567,61 @@ static void test_wizard_refused_pick_is_not_chosen(void) {
     CHECK(strstr(dump, expect) != NULL, "the refusal reads in the warning colour");
 }
 
+/* #5363: a missing file's message ends in its path, which can be one long word. The error card
+   and the wizard's Game step break it onto lines and show all of it. */
+static void test_missing_file_path_stays_in_its_box(void) {
+    static const char message[] =
+        "This file isn't there. It may have been moved or deleted: \xE2\x80\xA6"
+        "a-long-folder-name-for-my-games/another-long-folder-name-inside-it/"
+        "and-one-more-folder-to-make-it-really-long/Synthetic-Showcase-Scene.iso";
+    static const char path_end[] = "Synthetic-Showcase-Scene.iso";
+    static const struct { int w; int h; int text_pct; } sizes[] = {
+        {1280, 720, 100}, {960, 540, 150}, {640, 480, 150}};
+    static const NkUiId status_text = NK_UI_ID(NK_UI_ID_SCREEN_WIZARD, 0x001005u);
+    for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+        for (int card = 0; card <= 1; ++card) {
+            const NkUiId id = card ? FLOW_ID_MESSAGE : status_text;
+            NkUiTextBackend text = screen_test_text_backend();
+            NkUiViewport viewport = {sizes[s].w, sizes[s].h, 1.0f, 100, sizes[s].text_pct, 0.0f,
+                                     0.0f};
+            NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+            const NkUiDrawList *draw = NULL;
+            PlayerUiWizardModel wizard;
+            PlayerUiErrorModel error;
+            NkUiConfig config;
+            NkUi *ui;
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_LAUNCHER;
+            config.text = &text;
+            ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "create the missing file's UI");
+            if (ui == NULL) return;
+            nk_ui_set_viewport(ui, &viewport);
+            memset(&wizard, 0, sizeof(wizard));
+            wizard.step = 2;
+            wizard.status_message = message;
+            wizard.logical_width = scale.logical_w;
+            wizard.logical_height = scale.logical_h;
+            memset(&error, 0, sizeof(error));
+            error.title = "File not found";
+            error.message = message;
+            error.recovery_label = "Choose the file again";
+            error.logical_width = scale.logical_w;
+            error.logical_height = scale.logical_h;
+            for (int frame = 0; frame < 2; ++frame) {
+                nk_ui_begin(ui, 0.0);
+                if (card) (void)player_ui_screen_error(ui, &error);
+                else (void)player_ui_screen_wizard(ui, &wizard);
+                draw = end_frame(ui);
+            }
+            CHECK(draw_runs_not_cut_at_sides(draw, id) && draw_text_holds(draw, id, path_end),
+                  card ? "the error card shows a missing file's whole path"
+                       : "the wizard shows a missing file's whole path");
+            nk_ui_destroy(ui);
+        }
+    }
+}
+
 /* #1316: RetroAchievements' consent card and sign-in form are launcher pages, not a Windows
    message box and the Windows credential dialog. The card names both hosts and every item the
    consent covers, whole, at the smallest window with Larger text; its buttons are AGREE AND TURN
@@ -20097,6 +20152,7 @@ int main(int argc, char **argv) {
     test_update_page_without_install();
     test_update_page_shows_a_long_data_folder_whole();
     test_wizard_refused_pick_is_not_chosen();
+    test_missing_file_path_stays_in_its_box();
     test_add_to_steam_dialog();
     test_build_for_android_dialog();
     test_android_ready_card_deep_path_and_widths();

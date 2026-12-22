@@ -220,8 +220,10 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                                   NK_UI_STR(WIZARD_DISC_NOT_CHOSEN),
                                   theme->warning);
                 if (model->status_message != NULL && model->status_message[0] != '\0') {
-                    wizard_text(ui, 5u, model->status_message,
-                                NK_UI_TYPE_BODY_S, theme->warning);
+                    NkUiTextStyle status = nk_ui_type(NK_UI_TYPE_BODY_S, theme->warning);
+                    nk_ui_text(ui, WIZ_ID_TEXT + 5u,
+                               nk_ui_text_break(ui, model->status_message, &status, inner - 32.0f),
+                               &status);
                 } else {
                     wizard_text(ui, 5u,
                                 pc ? NK_UI_STR(WIZARD_DROP_DISC_HINT)
