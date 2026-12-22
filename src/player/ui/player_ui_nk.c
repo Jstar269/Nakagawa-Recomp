@@ -1818,6 +1818,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         model.online_play_list_status = app->online_play_list_status;
         model.online_play_list_busy = app->online_play_list_busy;
         model.online_play_list_live = app->online_play_list_live;
+        model.online_play_list_downloadable = app->online_play_list_downloadable;
         model.online_play_card_server = app->online_play_card_server;
         {
             /* The card names exactly what a game will contact: the runtime's own parser
@@ -6907,6 +6908,17 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         for (uint32_t j = 0; j < draw_list->ncmd; ++j) {
             const NkUiDrawCmd *cmd = &draw_list->cmd[j];
             if (cmd->kind != NK_UI_DRAW_TEXT || cmd->clip[3] <= cmd->clip[1]) continue;
+            const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
+            if (run && run->text) printf("%.*s ", (int)run->length, run->text);
+        }
+        printf("\n");
+    }
+    /* The page's drawn text, in one line however it wraps. */
+    if (getenv("NK_UI_TEST_PAGE_TEXT") != NULL) {
+        printf("[PLAYER_UI_TEST] page_text ");
+        for (uint32_t j = 0; j < draw_list->ncmd; ++j) {
+            const NkUiDrawCmd *cmd = &draw_list->cmd[j];
+            if (cmd->kind != NK_UI_DRAW_TEXT) continue;
             const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
             if (run && run->text) printf("%.*s ", (int)run->length, run->text);
         }
