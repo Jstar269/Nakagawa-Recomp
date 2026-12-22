@@ -1009,6 +1009,9 @@ PlayerUiAction player_ui_screen_cheats(NkUi *ui, const PlayerUiCheatsModel *mode
                         nk_ui_text_role(ui, (NkUiId)(FLOW_ID_ITEMS + 0x30u + (NkUiId)i),
                                         safe_text(cheat->state, ""), NK_UI_TYPE_DATA, theme->warning);
                     }
+                    /* The row's id serves another cheat on each page. */
+                    nk_ui_toggle_subject(ui, (NkUiId)(PLAYER_UI_ID_CHEATS_ROW_BASE + (NkUiId)i),
+                                         (uint32_t)(model->first_row + i + 1u));
                     if (nk_ui_toggle(ui, (NkUiId)(PLAYER_UI_ID_CHEATS_ROW_BASE + (NkUiId)i),
                                      NULL, cheat->on, flags)) {
                         result = action(PLAYER_UI_ACTION_CHEATS, model->title_index,

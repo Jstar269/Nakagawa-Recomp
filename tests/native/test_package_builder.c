@@ -2066,6 +2066,14 @@ static void test_remove_downloaded_tools_preserves_other_app_data(void) {
     assert(error_message[0] == '\0');
     assert(!nk_platform_dir_exists(prerequisites_root));
     assert(nk_platform_file_exists(retained_file));
+    /* #4798: removing again finds no download folder. That is no failure, and the code says
+       nothing was there to remove, so the player does not report tools removed. */
+    assert(package_builder_remove_downloaded_tools(
+        data_root, error_code, sizeof(error_code),
+        error_message, sizeof(error_message)));
+    assert(strcmp(error_code, "TOOLS_NOT_DOWNLOADED") == 0);
+    assert(error_message[0] == '\0');
+    assert(nk_platform_file_exists(retained_file));
     assert(nk_remove_utf8(retained_file) == 0);
     assert(native_test_remove_tree(data_root));
 }
@@ -2604,12 +2612,13 @@ static void test_release_install_runs_only_its_own_python(void) {
 }
 #endif
 
-/* The last check's problem line (package_builder_per_user_tools_status). */
+/* The last check's problem line and its likely cause (package_builder_per_user_tools_status). */
 static char g_tools_problem[PACKAGE_TOOLS_PROBLEM_MAX];
+static PackageToolsCause g_tools_cause;
 
 static PackageToolsStatus tools_status(const char *cli_path, const char *data_root) {
     return package_builder_per_user_tools_status(cli_path, data_root, g_tools_problem,
-                                                 sizeof(g_tools_problem));
+                                                 sizeof(g_tools_problem), &g_tools_cause);
 }
 
 static bool tools_problem_says(const char *text) {
@@ -2789,9 +2798,12 @@ static void test_prereq_package_record_required(void) {
     tools_test_link(prereqs_root, gone);
     assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_BLOCKED);
     assert(tools_problem_says("cannot be found"));
+    /* #4562: its likely cause is a drive that is not connected, and the card leads with it. */
+    assert(g_tools_cause == PACKAGE_TOOLS_CAUSE_LINK_TARGET_MISSING);
     assert(nk_platform_remove_tree(prereqs_root, NULL));
     assert(rename(moved, prereqs_root) == 0);
     assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_OK);
+    assert(g_tools_cause == PACKAGE_TOOLS_CAUSE_NONE);
 
     /* The GCC folder is named for the version without an MSYS2 epoch or package release,
        and a version the player cannot read is no reason to download the same one again. */
@@ -2807,6 +2819,8 @@ static void test_prereq_package_record_required(void) {
         "\"package\":{\"dlls\":{}}}}}");
     assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_UNCHECKED);
     assert(tools_problem_says("GCC version 16.2.0rc1-6"));
+    /* #4562: checking again finds the same record, so only removing the tools helps. */
+    assert(g_tools_cause == PACKAGE_TOOLS_CAUSE_RECORD_UNCHECKABLE);
 
     /* #5224: a record with sizes finds a file cut short, which the presence check passes,
        and offers the download; the size of a program a build runs can come from another
@@ -2889,6 +2903,7 @@ static void test_prereq_package_record_required(void) {
        writes the same record again, so it is not offered. */
     assert(tools_status(fx.cli_path, data_root) == PACKAGE_TOOLS_UNCHECKED);
     assert(tools_problem_says("more files than the player checks"));
+    assert(g_tools_cause == PACKAGE_TOOLS_CAUSE_RECORD_UNCHECKABLE);
 
     char target[NATIVE_TEST_PATH_MAX];
     bundle_test_path(target, sizeof(target), prereqs_root, "notices/other");
@@ -4093,13 +4108,11 @@ static void test_remove_tools_refuses_a_build_lock_held_elsewhere(void) {
        is shortened. Failing before: the path came mid-sentence, so a long one cut off the
        instruction, and a folder could be shown as "that file". */
     static const char file_text[] =
-        "Nakagawa could not test a build lock, so it cannot tell whether a package build is "
-        "running. No files were removed. If no build is running, delete this lock file, then "
-        "try again: ";
+        "Nakagawa couldn't check a build lock, so no files were removed. If no build is "
+        "running, delete this lock file, then try again: ";
     static const char folder_text[] =
-        "Nakagawa could not test a lock file in this folder, so it cannot tell whether a "
-        "package build is running. No files were removed. If no build is running, delete the "
-        "build-package lock files in it, then try again: ";
+        "Nakagawa couldn't check a build lock in this folder, so no files were removed. If no "
+        "build is running, delete the build-package lock files in it, then try again: ";
     char expected[sizeof(message)];
     char fitting[sizeof(message)];
     char short_by_one[sizeof(message)];
@@ -4158,6 +4171,28 @@ typedef struct {
 static void remove_lock_before_probe(const char *lock_path, void *ctx) {
     LockProbeRemoval *removal = (LockProbeRemoval *)ctx;
     if (strcmp(lock_path, removal->target) == 0 && remove(lock_path) == 0) removal->removed = true;
+}
+
+typedef struct {
+    const char *entry;
+    const char *target;
+    bool swapped;
+} LockProbeSwap;
+
+#if (defined(_WIN32) || defined(_WIN64)) && !defined(SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE)
+#define SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE 0x2
+#endif
+
+/* The lock was listed as a file; put a link to another free file in its place before the probe. */
+static void link_lock_before_probe(const char *lock_path, void *ctx) {
+    LockProbeSwap *swap = (LockProbeSwap *)ctx;
+    if (strcmp(lock_path, swap->entry) != 0 || remove(lock_path) != 0) return;
+#if defined(_WIN32) || defined(_WIN64)
+    swap->swapped = CreateSymbolicLinkA(swap->entry, swap->target,
+                                        SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE) != 0;
+#else
+    swap->swapped = symlink(swap->target, swap->entry) == 0;
+#endif
 }
 
 static void test_remove_tools_lock_scan_sees_every_entry(void) {
@@ -4249,8 +4284,13 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
         assert(unlinked && !removed && marker_kept);
         assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
         assert(strstr(message, entry) != NULL);
-        assert(strstr(message, "It may be a link, which Nakagawa does not follow") != NULL);
-        assert(strstr(message, "No files were removed.") != NULL);
+        assert(strstr(message, "no files were removed") != NULL);
+        /* One step (#5056) that works for a link and for a folder that can't be searched
+           alike, since the scan can't tell them apart: check the folder, then delete the
+           lock. The card does not ask the player to work out which it was. */
+        assert(strstr(message, "Check that you can open its folder.") != NULL);
+        assert(strstr(message, "delete this lock file and try again") != NULL);
+        assert(strstr(message, "link") == NULL && strstr(message, "permission") == NULL);
     } else {
         printf("[PACKAGE_BUILDER_TEST] a build lock that is a link refuses the removal SKIP "
                "(this host made no junction)\n");
@@ -4276,7 +4316,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     assert(DeleteFileW(wide_entry));
     assert(!removed && marker_kept);
     assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
-    assert(strstr(message, "could not read the list of build locks") != NULL);
+    assert(strstr(message, "couldn't read the list of build locks") != NULL);
     assert(strstr(message, locks_dir) != NULL);
 #else
     n = snprintf(entry, sizeof(entry), "%s%cbuild-package-TEST80016.lock", locks_dir, sep);
@@ -4295,7 +4335,13 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     if (searchable_only_by_root) {
         assert(!removed && marker_kept);
         assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
-        assert(strstr(message, "could not look at a build lock") != NULL);
+        assert(strstr(message, "couldn't check a build lock") != NULL);
+        /* No file can be deleted from a folder the account can't search, so the step that
+           works, opening the folder, comes before the delete. Failing before (#5258 review):
+           the card's only step was to delete a lock file the player could not reach. */
+        const char *folder_step = strstr(message, "Check that you can open its folder.");
+        const char *delete_step = strstr(message, "delete this lock file");
+        assert(folder_step != NULL && delete_step != NULL && folder_step < delete_step);
         assert(strstr(message, entry) != NULL);
     } else {
         printf("[PACKAGE_BUILDER_TEST] an unsearchable locks folder refuses the removal SKIP "
@@ -4329,8 +4375,41 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     assert(vanish.removed && !removed && marker_kept);
     assert(not_made_again && !probe_free && probe_failure == NK_FILE_LOCK_IO && still_missing);
     assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
-    assert(strstr(message, "Nakagawa could not test a build lock") == message);
+    assert(strstr(message, "Nakagawa couldn't check a build lock") == message);
     assert(strstr(message, entry) != NULL);
+    /* The scan reached this lock's folder, so the step is the delete alone. */
+    assert(strstr(message, "delete this lock file, then try again") != NULL);
+    assert(strstr(message, "open its folder") == NULL);
+
+    /* 5. A listed lock that is a link when probed (#4493): the probe tests the entry itself, not
+          the free file the link leads to. Failing before on Windows: the probe followed the
+          link, took that file's lock, and the tools went. */
+    char elsewhere[NK_MAX_PATH];
+    n = snprintf(elsewhere, sizeof(elsewhere), "%s%celsewhere.lock", data_root, sep);
+    assert(n > 0 && (size_t)n < sizeof(elsewhere));
+    n = snprintf(entry, sizeof(entry), "%s%cbuild-package-TEST80018.lock", locks_dir, sep);
+    assert(n > 0 && (size_t)n < sizeof(entry));
+    assert(touch_path(elsewhere) && touch_path(entry));
+    LockProbeSwap swap;
+    memset(&swap, 0, sizeof(swap));
+    swap.entry = entry;
+    swap.target = elsewhere;
+    package_builder_test_set_lock_probe_hook(link_lock_before_probe, &swap);
+    removed = package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
+                                                      message, sizeof(message));
+    package_builder_test_set_lock_probe_hook(NULL, NULL);
+    marker_kept = nk_platform_file_exists(marker);
+    if (swap.swapped) {
+        assert(remove(entry) == 0);
+        assert(!removed && marker_kept);
+        assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
+        assert(strstr(message, "Nakagawa couldn't check a build lock") == message);
+        assert(strstr(message, entry) != NULL);
+    } else {
+        printf("[PACKAGE_BUILDER_TEST] a build lock swapped for a link refuses the removal SKIP "
+               "(this host made no file link)\n");
+        s_not_run_checks++;
+    }
 
     /* Every leg undone: nothing holds a lock, and the tools go. */
     assert(package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
