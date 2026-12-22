@@ -1669,16 +1669,78 @@ One console is one data point; see §11. Nothing here closes issue #70
   `tests/native/hle_thread_selftest.c` (`test_psp_measured_partition_place_20261208`) replays them relative to its
   own partition's top and lowest free address.
 
-  Three rules the runtime follows are inferred, not measured, and this run is no evidence for them:
+  Two rules the runtime follows are inferred, not measured, and this run is no evidence for them:
   - LowAligned with an alignment under `0x100` places the block on 256 bytes, as every Low block. The PSP's
     lowest free address was 4 KiB aligned, so the `0x10` to `0x1000` rows cannot tell.
-  - With fragmented free memory, LowAligned takes the first free block in address order that holds the aligned
-    block, and HighAligned takes the highest free range that holds the aligned block, passing over one that
-    holds it only unaligned. The run had one free range. Where the block lies inside the range it takes is
-    the measured rule above.
   - A block with alignment `0x1000000` lies on 16 MiB. The PSP row records only that the call is accepted.
 
-  `test_partition_place_inferred_rules` in the same file asserts them, each message marked inferred.
+  `test_partition_place_inferred_rules` in the same file asserts them, each message marked inferred. Which free
+  range a block takes when free memory is fragmented was inferred too; `partition-frag` and
+  `partition-high-frag` (below) measured it.
+- **PSP-3000 runs of `partition-frag` and `partition-high-frag` (2026-12-22 UTC)**: one PSP-3000, system software
+  6.61, through PSPLink, XMB context (`pspver` reports 6.6.0 there), three launches of each case built from
+  `e51849dfe`, one launch per boot after the `transport-write` preflight, each boot a Nakagawa Link restart:
+  `partition-frag` (case 202) on boots 341, 343 and 345, `partition-high-frag` (case 203) on boots 342, 344 and 346. All six envelopes
+  are acceptance-eligible with 0 blockers, and every record is PASS. Both cases are in
+  `tests/fixtures/psp_oracle/probe_kernel_semantics.c`. #4050: which free range `sceKernelAllocPartitionMemory`
+  takes in the user partition (2) when two or more hold the block. The raw host0 logs stay in the private run
+  directory.
+
+  Earlier launches on 2026-12-09 (boots 311, 312 and 313) are captured only and not cited. No completion contract
+  was registered for either case then, so the runner classed boots 311 and 313 `UNQUALIFIED_CAPTURE`; that was their
+  only blocker. Boot 312 made no request. Boots 311 and 313 chose ranges by the same rules. Boot 311 had the same
+  ranges and gave the same addresses as boots 343 and 345 below. Boot 313's layout differs: T was `0x4b600` bytes and
+  the hole could not hold the request at `0x10000`, so that block lay in the rest of the largest range; on 2026-12-22
+  T was `0x41600` bytes and the hole holds it.
+
+  Three further sittings on 2026-12-22 stopped before any launch and gave no data: one could not prove its restart
+  (the PSPLINK module id had not changed), one timed out on a check on the PC, and one found no fresh Nakagawa Link
+  heartbeat.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-22) |
+  | --- | --- | --- | --- |
+  | `PSP-KERNEL-PARTITION-002` | `pf-free-start`, `pf-low-fit`, `pf-low-aligned-skip`, `pf-free-end`, `partition-frag-done` | `pf-high-fit` and `pf-high-aligned-skip`, which made no request in any run: the partition already held a second free range above the largest, so their layout did not form | MEASURED: 7 records, all PASS, three times |
+  | `PSP-KERNEL-PARTITION-003` | `pf3-free-start`, `pf3-layout`, `pf3-high-fit`, `pf3-high-aligned-skip`, `pf3-free-end`, `partition-high-frag-done` | none | MEASURED: 6 records, all PASS, three times |
+
+  The free layout can differ between boots, so the tables give the values per boot; the ranges chosen follow the same
+  rules every time.
+
+  `partition-frag`, `0x90000` bytes a request. In `pf-low-fit` the lower range is the larger. In
+  `pf-low-aligned-skip` the lower range holds the block only unaligned at `0x10000`:
+
+  | Boot | `pf-low-fit` free ranges | Low, LowAligned `0x100` | LowAligned `0x10000` | `pf-low-aligned-skip` free ranges | LowAligned `0x10000` | then Low |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 341 | `[0x0a0ef100, 0x0a1af100)`, `[0x0a1b0100, 0x0a250100)` | `0x0a0ef100` | `0x0a0f0000` | `[0x0a0f8000, 0x0a18f000)`, `[0x0a190000, 0x0a250000)` | `0x0a190000` | `0x0a0f8000` |
+  | 343 | `[0x0a0ef300, 0x0a1af300)`, `[0x0a1b0300, 0x0a250300)` | `0x0a0ef300` | `0x0a0f0000` | `[0x0a0f8000, 0x0a18f000)`, `[0x0a190000, 0x0a250000)` | `0x0a190000` | `0x0a0f8000` |
+  | 345 | `[0x0a0ef300, 0x0a1af300)`, `[0x0a1b0300, 0x0a250300)` | `0x0a0ef300` | `0x0a0f0000` | `[0x0a0f8000, 0x0a18f000)`, `[0x0a190000, 0x0a250000)` | `0x0a190000` | `0x0a0f8000` |
+
+  `partition-high-frag`, `pf3-high-fit`. The largest range is "main". T is the largest range above it. The only
+  other free memory above main is `0x40000` bytes, too little for the request. The hole is cut at main's top, is
+  `0x100` bytes smaller than T, and is the best fit:
+
+  | Boot | Main | T | Hole | Request | High, HighAligned `0x100` | HighAligned `0x10000` |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 342 | `[0x0a0eed00, 0x0b721300)` | `[0x0b723800, 0x0b764e00)` | `[0x0b6dfe00, 0x0b721300)` | `0x40b00` | `0x0b724300` | `0x0b6e0000` (hole) |
+  | 344 | `[0x0a0eee00, 0x0b721100)` | `[0x0b723800, 0x0b764e00)` | `[0x0b6dfc00, 0x0b721100)` | `0x40b00` | `0x0b724300` | `0x0b6e0000` (hole) |
+  | 346 | `[0x0a0eec00, 0x0b721200)` | `[0x0b723800, 0x0b764e00)` | `[0x0b6dfd00, 0x0b721200)` | `0x40b00` | `0x0b724300` | `0x0b6e0000` (hole) |
+
+  `pf3-high-aligned-skip`, with T and main free. The first alignment is the smallest at which T cannot hold the
+  request:
+
+  | Boot | Request | HighAligned, T cannot hold it | HighAligned, T can | High |
+  | --- | --- | --- | --- | --- |
+  | 342 | `0x40100` | `0x8000`: `0x0b6e0000` | `0x4000`: `0x0b724000` | `0x0b724d00` |
+  | 344 | `0x40100` | `0x8000`: `0x0b6e0000` | `0x4000`: `0x0b724000` | `0x0b724d00` |
+  | 346 | `0x40100` | `0x8000`: `0x0b6e0000` | `0x4000`: `0x0b724000` | `0x0b724d00` |
+
+  The free sizes were the same before and after every run.
+
+  The rules: Low and LowAligned take the first free range in address order that holds the block at the
+  alignment asked, High and HighAligned the highest; neither picks the best fit, and a range that holds the
+  block only unaligned is passed over. Inside the range taken, the block lies as `partition-place` measured.
+  The runtime already placed blocks this way; `test_psp_measured_partition_frag` in
+  `tests/native/hle_thread_selftest.c` replays the rows in the runtime's own partition, and the cells of
+  `test_partition_place_inferred_rules` that these rows cover now cite them.
 - **PSP-3000 single-case run of `ge-transfer-mirror` (2026-12-09 UTC)**: one PSP-3000, system software 6.61,
   through PSPLink, game context (`pspver` `0x06060110`, "6.6.1", as that context prints it), one launch on boot 314.
   `ge-transfer-mirror` (case 201, `tests/fixtures/psp_oracle/probe_ge_sample.c`) at `beabf427d`: 14 records (13
@@ -4451,6 +4513,8 @@ not expected PSP values.
 | `io-umd-eof` | `PSP-IO-EOF-002` | `MEASURED` (2026-11-04, `999f3ce3`, boot 116; single launch, not in the campaign queue) | #1380: read-only, a game disc in the drive: seeks past the end and before the start of two `disc0:` files and of the raw device `umd0:` through `sceIoLseek` and `sceIoLseek32`, each with the position after it, reads across and at the end (count, bytes changed, position), and the UMD state before and after; sizes, the last sector's number and the bytes read stay private |
 | `safe-scalar` | `PSP-SAFE-SCALAR-001` | `MEASURED` (2026-11-17 UTC, PSP-3000, boot 221, XMB context, `86279e852`; 49 records and the done record, all PASS, acceptance-eligible; built as case 141; single launch, not in the campaign queue) | #2640: cells the runtime stops at by name or answers from an emulator, with no device, dialog, GE or radio call and no handler installed: `sceRtcCheckValid` for a day of 0 or past the month's length; `sceRtcGetDayOfWeek` for a month of 0 or 13 to 24, a year of 0 or 10000 and a day past 1000000; `sceRtcGetTime_t` before 1970, past 32 bits and with one field out of range; `sceRtcTickAddYears` from a tick past year 9999; `sceKernelGetThreadmanIdList` for the thread event handler and alarm classes; and where `sceKernelCreateTlspl` places a pool without and with attribute `0x4000`, each address recorded only as a difference from a block the probe allocated; the first TLS row records whether the free memory was one run ([how to read the TLS rows](#reading-the-safe-scalar-tls-rows)). 49 records. See the [2026-11-17 `safe-scalar` bullet](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `partition-place` | `PSP-KERNEL-PARTITION-001` | `MEASURED` (2026-12-08, PSP-3000, firmware 6.61, boot 303, XMB context, `d40719a76`; 20 records, all PASS; built as case 200; single launch, not in the campaign queue) | #3908: where `sceKernelAllocPartitionMemory` places Low, High, LowAligned and HighAligned blocks in the user partition (2), whether Low and High ignore the fifth argument, where an aligned block lies for alignments `0x10` to `0x10000`, and which alignments the aligned types refuse; every block freed before the next row |
+| `partition-frag` | `PSP-KERNEL-PARTITION-002` | `MEASURED` (2026-12-22, PSP-3000, system software 6.61, boots 341, 343 and 345, XMB context, `e51849dfe`; 7 records, all PASS, acceptance-eligible, three runs; built as case 202; not in the campaign queue) | #4050: which free range Low and LowAligned blocks take when a larger lower and a smaller higher range both hold them, and when the lower holds one only unaligned; the High rows made no request |
+| `partition-high-frag` | `PSP-KERNEL-PARTITION-003` | `MEASURED` (2026-12-22, PSP-3000, system software 6.61, boots 342, 344 and 346, XMB context, `e51849dfe`; 6 records, all PASS, acceptance-eligible, three runs; built as case 203; not in the campaign queue) | #4050: the free layout above the largest range, found by bounded search, then which range High and HighAligned blocks take when two or more hold them, and when the higher holds one only unaligned |
 | `ge-transfer-mirror` | `PSP-GE-XFER-MIRROR-001` | `MEASURED` (2026-12-09 UTC, PSP-3000, system software 6.61, boot 314, game context, `beabf427d`; 14 records, all PASS; built as case 201; single launch, not in the campaign queue) | #3578: where a GE block transfer reads and writes when its rectangle lies in or crosses the `0x04200000` and `0x04600000` VRAM views, RAM to VRAM and VRAM to RAM, after two controls that touch no VRAM |
 | `hle-utility-none` | `PSP-HLE-UTILITY-NONE-001` | `MEASURED` (2026-11-04, `999f3ce3`, boot 115, XMB context; single launch, not in the campaign queue) | #1386: `GetStatus`, `Update(1)` and `ShutdownStart` of savedata, the message dialog, netconf, gamedata install and game sharing with no `InitStart`; no dialog is started |
 | `ge-sample` | `PSP-GE-SAMPLE-001` | `MEASURED` (2026-10-28, `86e55611`; single launch, not in the campaign queue) | #282: the raw 8888 pixels of a 16x16 window after 48 through-mode draws (triangle pair and sprite, nearest and bilinear, two parity textures) over 1:1, +0.5-texel, 2x-magnified and 20-to-12 mappings with float and 16-bit vertex words. 816 result records. |

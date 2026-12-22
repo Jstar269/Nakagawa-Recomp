@@ -4057,7 +4057,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual(set(range(1, 79)) | set(range(90, 106)) | {180} | {106, 107, 108, 109}
                          | {110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126,
                             127}
-                         | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201}
+                         | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201, 202, 203}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
                          | {204, 206, 207, 208, 209},
@@ -5175,6 +5175,9 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-HLE-MODULE-NOSTART-001",
                 # The 2026-12-08 partition-place (#3908, boot 303, XMB context) run of d40719a76.
                 "PSP-KERNEL-PARTITION-001",
+                # The 2026-12-22 partition-frag (boots 341, 343 and 345) and partition-high-frag
+                # (boots 342, 344 and 346) runs of e51849dfe (#4050, XMB context).
+                "PSP-KERNEL-PARTITION-002", "PSP-KERNEL-PARTITION-003",
                 # The 2026-12-09 (UTC) ge-transfer-mirror (#3578, boot 314, game context) run of beabf427d.
                 "PSP-GE-XFER-MIRROR-001",
                 # The 2026-12-22 (UTC) hle-io-open-cells (#2811) and cpu-edges (#3915) runs of
@@ -16786,6 +16789,29 @@ class KernelSemanticsProbeTests(unittest.TestCase):
                          "strict-golden-sequence")
         self.assertNotIn("kernel-semantics", CAMPAIGN_QUEUE_CASES)
 
+    def test_partition_frag_contracts_match_the_records_the_probe_writes(self) -> None:
+        """Cases 202 and 203 (#4050): the registered stream has each row the run function writes,
+        in its order, with the out-word count of that row's hle_record calls."""
+        for case, test_id, run, free_sizes in (
+            ("partition-frag", "PSP-KERNEL-PARTITION-002", "pf_run", "pf_free_sizes"),
+            ("partition-high-frag", "PSP-KERNEL-PARTITION-003", "pf3_run", "pf3_free_sizes"),
+        ):
+            with self.subTest(case=case):
+                spec, counts = CAMPAIGN_PROBE_CASES[case]
+                self.assertEqual(spec.test_id, test_id)
+                self.assertEqual(_campaign_completeness_contract(case), "strict-golden-sequence")
+                functions = _c_functions(_c_code(self.probe))
+                written: dict[str, set[int]] = {}
+                for name, args in re.findall(r"\b(pf3?_\w+)\(([^;]*)\);", functions[run][1]):
+                    body = functions[name][1]
+                    if name == free_sizes:
+                        body = body.replace("case_id", args.split(",")[0].strip())
+                    for row, words in re.findall(
+                            r'hle_record\("([\w-]+)",[^;]*, out, (\d+)\);', body):
+                        written.setdefault(row, set()).add(int(words))
+                self.assertEqual(tuple(written), spec.semantic_cases)
+                self.assertEqual(written, {row: {counts[row]} for row in spec.semantic_cases})
+
     def test_writer_round_trip_and_lifecycle_are_the_hle_issues_copies(self) -> None:
         shared = self.issues[self.issues.index("#define HLE_SENTINEL 0xA5A5A5A5u\n"):
                              self.issues.index("/* ---------------------------------------------"
@@ -16847,6 +16873,8 @@ class KernelSemanticsProbeTests(unittest.TestCase):
                                     "ms0:/NKKSEM01", "host0:/io_seek_eof_log.txt",
                                     "host0:/io_umd_eof_log.txt", "host0:/safe_scalar_log.txt",
                                     "host0:/partition_place_log.txt",
+                                    "host0:/partition_frag_log.txt",
+                                    "host0:/partition_high_frag_log.txt",
                                     "disc0:/UMD_DATA.BIN",
                                     "disc0:/PSP_GAME/PARAM.SFO", "umd0:",
                                     "host0:/nakagawa_transport_write.bin"})
@@ -23416,6 +23444,8 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-io-trunc", "PSP-HLE-IO-TRUNC-001", "MEASURED"),
             ("safe-scalar", "PSP-SAFE-SCALAR-001", "MEASURED"),
             ("partition-place", "PSP-KERNEL-PARTITION-001", "MEASURED"),
+            ("partition-frag", "PSP-KERNEL-PARTITION-002", "MEASURED"),
+            ("partition-high-frag", "PSP-KERNEL-PARTITION-003", "MEASURED"),
             ("ge-transfer-mirror", "PSP-GE-XFER-MIRROR-001", "MEASURED"),
         )
         docs = {row[0]: row for row in self._table_rows(self.doc) if len(row) == 4}
