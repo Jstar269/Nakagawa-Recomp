@@ -515,7 +515,10 @@ silent run never shows):
    `%LOCALAPPDATA%\Nakagawa`.
 4. Delete prompts (throwaway account, Windows Sandbox or virtual machine only: this deletes `%LOCALAPPDATA%\Nakagawa`):
    tick the box and choose Uninstall; a second prompt asks again with No as the default. Answer Yes and confirm the
-   five data folders are gone.
+   five data folders (`config`, `data`, `cache`, `logs` and `saves`) are gone. Anything else in
+   `%LOCALAPPDATA%\Nakagawa` stays, such as a factory-reset backup (`<folder>-backup-<time>`), and so does that folder
+   while it holds anything. One of the five that is a junction or symbolic link stays too: nothing is deleted through
+   a link.
 5. Uninstall while the player runs: Retry/Cancel appears and nothing is removed until the player is closed.
 6. The SmartScreen text on first run matches the release notes.
 
