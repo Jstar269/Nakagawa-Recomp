@@ -2092,6 +2092,7 @@ int main(int argc, char **argv) {
                 if sys.platform == "win32"
                 else REPO_ROOT / "src" / "core" / "nk_platform_posix.c"
             )
+            assert self.gcc is not None  # setUp skips the test without gcc
             cc = [
                 self.gcc, "-std=c99", "-Wall", "-Wextra",
                 "-I", str(src_dir),
