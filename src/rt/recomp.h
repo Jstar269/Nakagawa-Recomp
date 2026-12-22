@@ -2630,6 +2630,10 @@ int      gui_on(void);
  * the window can show the game, its pause menu and its HUD in (#4545). gui_init named the stop
  * (DISPLAY_UNSUPPORTED and its stop event); the driver then ends the run before the game starts. */
 int      gui_display_refused(void);
+/* 1 when no presenter could open the game window and the launch needs one (SR_WINDOW_REQUIRED,
+ * #5083). gui_init named the stop (WINDOW_UNAVAILABLE and its stop event); the driver then ends
+ * the run before the game starts. */
+int      gui_window_refused(void);
 int      gui_interactive(void);                  /* 1 when a person is at a real window: not offscreen, headless or acceptance */
 /* 1 when a system dialog (the message dialog, the savedata list) should wait on a person: one is
  * at a visible window that can draw it (dialog_ui.h dialog_ui_wanted; SR_DIALOG_UI). 0 in a
