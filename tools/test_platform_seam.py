@@ -173,6 +173,15 @@ def message_box_callers(sources: Mapping[str, str]) -> list[str]:
 
 
 class PlatformSeamTests(unittest.TestCase):
+    def test_windows_lock_probe_checks_the_unfollowed_handle(self) -> None:
+        source = (ROOT / "src/core/nk_platform_win32.c").read_text(encoding="utf-8")
+        probe = source.split("bool nk_platform_file_lock_probe_existing(", 1)[1].split("\n}\n", 1)[0]
+        open_and_check = probe.split("LockFileEx(", 1)[0]
+        self.assertRegex(open_and_check, r"OPEN_EXISTING,\s*FILE_FLAG_OPEN_REPARSE_POINT")
+        self.assertIn("GetFileInformationByHandle(handle,", open_and_check)
+        self.assertIn("FILE_ATTRIBUTE_REPARSE_POINT", open_and_check)
+        self.assertIn("FILE_TYPE_DISK", open_and_check)
+
     def test_host_conditionals_stay_in_the_backends(self) -> None:
         self.assertEqual(problems(scan(tree_sources())), [])
 
