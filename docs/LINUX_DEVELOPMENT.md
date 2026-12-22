@@ -8,8 +8,8 @@ This guide covers developing Nakagawa Recomp on Linux, either natively or under 
 x64 is the main player route of the published releases. An Experimental Linux x64 archive, when a
 release includes one, is a separate route and needs its own [release checks](PREVIEW_RELEASE.md#linux-archive).
 To use the player archive instead, see [Linux x64 archive](SETUP.md#linux-x64-archive-experimental). Hosted CI
-covers the project's own showcase demos without a window; one title has been built and run from the archive
-without a display, and interactive play on a real desktop is unreported.
+covers the project's own showcase demos without a window; one title has been built and run from a test
+build of the archive without a display, and interactive play on a real desktop is unreported.
 
 ## Supported setup
 
@@ -324,7 +324,7 @@ python tools/lint_docs.py
 
 | Gate | Status | Issue |
 | --- | --- | --- |
-| Consumer ISO compatibility | The automated Linux CMake/player and runtime gates use only the source-owned TEST00007/TEST00008 showcase fixtures. One title has been imported, built and run through its scripted route from the player archive without a display; other games are untested. | #306 |
+| Consumer ISO compatibility | The automated Linux CMake/player and runtime gates use only the source-owned TEST00007/TEST00008 showcase fixtures. One title has been imported, built and run through its scripted route from a test build of the player archive without a display; other games are untested. | #306 |
 | Interactive SDL3/Vulkan presentation | The showcase smoke uses dummy video/audio drivers and checks headless output. It does not establish a Linux device, desktop session or display support matrix. A window, GPU presentation, sound and controllers on a real desktop are unreported, so the player archive is Experimental ([what to check](SETUP.md#linux-x64-archive-experimental)). | #306 |
 | Python suites that call `git` | `tools/test_lint_docs.py`, `tools/test_publication_policy_gate.py`, and `tools/publish_audit.py` use `git` on the checkout. They work in an ordinary Linux clone; they fail in a Windows checkout opened from WSL, because its worktree paths are Windows paths. Never set `GIT_DIR` to work around it. | #306 |
 | Full `python -m unittest discover -s tools` | Takes over an hour on one machine ([`CONTRIBUTING.md`](../CONTRIBUTING.md#contributing-without-a-game-disc)); CI splits it into shards. Run the focused suites above while developing. | #306 |

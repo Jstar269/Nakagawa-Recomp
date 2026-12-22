@@ -10,20 +10,23 @@ The evidence the release must publish has its own unfilled form, the [v0.1.0 rel
 
 Nakagawa is a work in progress, and v0.1.0 is an early release.
 
-## What's new
+## Optional features
 
 Games start in Authentic mode, as released, until you choose Enhanced or Ace. Everything below is off until you turn
-it on.
+it on. New in v0.1.0: Local play, the **Cheats** panel on a game's page, and an updated Ace package for Hot Shots
+Tennis.
 
-- **Ace for Hot Shots Tennis** plays a match at 60 FPS instead of 30, on the Windows PC it was measured on
+- **Ace for Hot Shots Tennis** plays a match at about 60 FPS instead of 30, in one test on a quiet Windows PC
   ([what was measured](COMPATIBILITY.md#ace-mode-what-was-measured)). Choose Ace on the game's page.
-- **Ace for LittleBigPlanet** is Experimental and works with disc version 2.00 only.
+- **Ace for LittleBigPlanet** is Experimental and works with disc version 2.00 only. It has not been measured at
+  60 FPS.
 - **Texture packs** (Experimental) replace a game's textures in Enhanced and Ace, once you choose a pack
   ([how](YOUR_OWN_GAMES.md#texture-packs)).
 - **Loading speed** (Experimental) fast-forwards silent disc loads in Enhanced and Ace. It has not been measured yet,
   and older game packages need a rebuild to use it.
 - **Fast forward:** in Enhanced and Ace, hold Tab or press F9.
-- **Cheats** (Experimental) come from a CWCheat file you supply ([how](YOUR_OWN_GAMES.md#cheats)).
+- **Cheats** (Experimental) come from a CWCheat file you supply, or from a community database you choose to download
+  ([how](SETUP.md#cheats-cwcheat-files)).
 - **Online play** lets games use the PSP's ad hoc multiplayer over the internet through a community server. The
   connection is not encrypted ([how](ONLINE_FEATURES.md#online-play)).
 - **Local play** (Experimental) joins devices on one home network, with no internet server
@@ -181,9 +184,11 @@ and Vulkan 1.1. To try a PSP game you own, build it on a PC with the Android Nat
 2. On your PC, add your disc image to Nakagawa. On the game's page in the desktop version for this release, choose
    **Build for Android (Experimental)** if it is offered. Choose **Choose APK**, pick the same APK you installed on
    your device, then select **Build** or **Build again**, whichever is shown.
-3. Follow the transfer instructions on the PC to copy both exported folders to your device.
-4. Add the same disc image on your device and open the game's page. Once the package check finishes, choose
-   **IMPORT AND PLAY** if offered. An already installed, ready package shows **PLAY** instead.
+3. Follow the transfer instructions on the PC. They copy one `.nkandroid` file to your device, or two folders if that
+   file is not there.
+4. Add the same disc image on your device and open the game's page. If you copied the `.nkandroid` file, choose
+   **Choose exported file** and pick it. Once the package check finishes, choose **IMPORT AND PLAY** if offered. An
+   already installed, ready package shows **PLAY** instead.
 
 With a debug build of the app, four retail games have started from unchanged PC exports on one device (a Pixel 11
 Pro Fold) and reached their first screens. None of the four was played beyond those screens in this test, so
@@ -209,9 +214,10 @@ transfer folders, controller and touch controls, how to quit, and what to keep b
 
 ## Linux x64 archive (Experimental, if published)
 
-One title has been imported, built and run through its scripted route from the archive, on Ubuntu 24.04 without a
-display ([the run](https://github.com/Jstar269/Nakagawa-Recomp/issues/306#issuecomment-7543291576)). Nobody has yet
-reported a real window, sound, a controller or the Steam Deck; the checklist in
+One title has been imported, built and run through its scripted route from a test build of the archive, on Ubuntu
+24.04 under WSL 2, without a display or a graphics card
+([the run](https://github.com/Jstar269/Nakagawa-Recomp/issues/306#issuecomment-7543291576)). Nobody has yet reported a
+real window, a graphics card, sound, a controller or the Steam Deck; the checklist in
 [Linux x64 archive](SETUP.md#linux-x64-archive-experimental) says what to try
 ([#306](https://github.com/Jstar269/Nakagawa-Recomp/issues/306)).
 
@@ -228,8 +234,9 @@ reported a real window, sound, a controller or the Steam Deck; the checklist in
    Save in the game before quitting to the library. For existing saves, keep a separate copy first and see
    [where your data lives](SETUP.md#switching-to-the-new-data-folder).
 
-There is no installer. **Check for updates** and **Download** use your system's libcurl; you unpack the new archive
-yourself.
+There is no installer. **Check for updates** uses your system's libcurl. **Download** appears only when this build and
+the new release both carry the project's update signatures; otherwise the page links to the release on GitHub. You
+unpack the new archive yourself.
 
 A Linux x64 archive does not cover ARM Linux or establish that any specific handheld can play a game.
 
@@ -297,8 +304,8 @@ folder. A portable copy has its own data folder; follow the [portable update ste
 
 - For recognized network stops reported by older game packages, the error card and its known-issue link name the
   same issue.
-- A game built with v0.0.4 or earlier doesn't read the choices from the **Cheats** panel. Once the panel has
-  choices for that game, it won't start until you rebuild its package or turn cheats off.
+- A game built with v0.0.4 or earlier doesn't read the choices from the **Cheats** panel. With cheats on and choices
+  saved for that game, it won't start until you rebuild its package or turn cheats off.
 - After you unpack a new ZIP into a new folder, a Steam shortcut still starts the old copy. Close Steam, then
   choose **Add to Steam** once on the game's page in the new copy: it updates the shortcut instead of adding a
   second one.

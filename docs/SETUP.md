@@ -523,10 +523,13 @@ saves on your PC.
 ## Linux x64 archive (Experimental)
 
 A release may carry `nakagawa-recomp-<version>-linux-x64.tar.gz`; its release notes say whether it does. It is
-**Experimental**: one title has been imported, built and run through its scripted route from the archive, on Ubuntu
-24.04 without a display ([the run](https://github.com/Jstar269/nakagawa-recomp/issues/306#issuecomment-7543291576)). Nobody has yet reported a window, sound or a
-controller on a real Linux desktop, and the Steam Deck is untested. If you try it, the checklist at the end of this
-section is what we would like to hear about ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)).
+**Experimental**: one title has been imported, built and run through its scripted route from a test build of the
+archive, on Ubuntu 24.04 under WSL 2, without a display or a graphics card
+([the run](https://github.com/Jstar269/nakagawa-recomp/issues/306#issuecomment-7543291576)). Nobody has yet reported a
+window, a graphics card, sound or a controller on a real Linux desktop, and the Steam Deck is untested. If you try
+it, the checklist at the end of this section is what we would like to hear about
+([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)). The archive that `make linux-portable` writes is a
+separate one for developers ([Linux portable archive](#linux-portable-archive-experimental)).
 
 **What you need.** An x86-64 Linux with glibc 2.39 or newer (Ubuntu 24.04 is the tested system) and a Vulkan
 GPU driver. The archive carries the player, SDL3 and SDL3_ttf. Your system provides the rest, because a game is
@@ -575,15 +578,18 @@ Make or Python; `BUILD_LIBRARIES_MISSING` for Vulkan or SDL3, whose Fedora packa
 
 **Where things live.** Your settings, data and saves are in `~/.local/share/Nakagawa` (or
 `$XDG_DATA_HOME/Nakagawa`), the cache in `~/.cache/nakagawa-recomp` and the logs in
-`~/.local/state/nakagawa-recomp/logs`; the unpacked folder holds only the program. **Check for updates** and
-**Download** use your system's libcurl; **Install** is not built on Linux yet. To update, unpack the new archive; if you added the desktop entry, remove the old copy's entry first
-(the command below, in the old folder), because step 4 does not take over the entry of a copy that is still there,
+`~/.local/state/nakagawa-recomp/logs`; the unpacked folder holds only the program. If you used an earlier
+Linux build, Nakagawa keeps using its folders ([which ones](#switching-to-the-new-data-folder)). **Check for updates**
+uses your system's libcurl. **Download** appears only when this build and the new release both carry the project's
+update signatures; otherwise the page links to the release on GitHub. **Install** is not built on Linux yet. To
+update, unpack the new archive; if you added the desktop entry, remove the old copy's entry first (the command below,
+in the old folder), because step 4 does not take over the entry of a copy that is still there,
 then run step 4 in the new folder. To remove it, run
 `python3 source/tools/stage_install.py --dest "$PWD" --remove-desktop-entry` in the unpacked folder if you added the
 entry, then delete that folder. Your data folders stay until you delete them yourself.
 
-**What is different from Windows.** There is no installer, and you unpack an update yourself. A game's in-game overlay (the pause
-menu pages and an Ace run's text) needs SDL3_ttf's development files on your system when the game is built
+**What is different from Windows.** There is no installer, and you unpack an update yourself. A game's in-game
+overlay (the pause menu pages and an Ace run's text) needs SDL3_ttf's development files on your system when the game is built
 (`pkg-config sdl3-ttf`); without them the game runs with no overlay. Ubuntu 24.04 packages no SDL3, so there that
 means building SDL3 and SDL3_ttf as [Linux development](LINUX_DEVELOPMENT.md#prerequisites) shows. When a game asks
 for text, such as a name, the keyboard is drawn in the game window; that is untested on a real desktop. Where no
@@ -592,8 +598,8 @@ keyboard can be drawn, the game is told the entry was cancelled and goes on
 exist and are untested on a real desktop.
 
 **If you try it, please tell us** in [#306](https://github.com/Jstar269/nakagawa-recomp/issues/306): your
-distribution, desktop and GPU, and which of these worked: the launcher window opens; a disc image imports and BUILD
-PACKAGE finishes; a game shows its picture and plays its sound; a controller works in the launcher and in the game;
+distribution, desktop and GPU, and which of these worked: the launcher window opens; a disc image imports and BUILD GAME
+finishes; a game shows its picture and plays its sound; a controller works in the launcher and in the game;
 fullscreen; an **Open folder** button; **Add to Steam**; the desktop entry starts the player.
 
 ## Wine and Proton
