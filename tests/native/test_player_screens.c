@@ -16093,7 +16093,7 @@ static void test_remove_from_library(void) {
               strstr(dump, "Disc files Nakagawa copied") != NULL &&
               strstr(dump, "40.0 MB") != NULL,
           "the dialog lists each item with its size");
-    CHECK(strstr(dump, "LISTED FILE SIZE: 43.5 MB") != NULL, "the dialog totals the files listed");
+    CHECK(strstr(dump, "FREES 43.5 MB") != NULL, "the dialog totals the files listed");
     CHECK(dump_says(dump, disc_warning),
           "the dialog warns to back up disc images before removing the game");
     CHECK(strstr(dump, "Your saves stay.") != NULL &&
@@ -16141,15 +16141,15 @@ static void test_remove_from_library(void) {
           "the disc-image backup warning still shows with the disc copy box ticked");
     /* Audit F-7ec512c1: the ticked disc copy (5.0 MB) is freed too, so the total counts
        it. Failing-before: the total stayed at the built files' 43.5 MB. */
-    CHECK(strstr(dump, "LISTED FILE SIZE: 48.5 MB") != NULL &&
-              strstr(dump, "LISTED FILE SIZE: 43.5 MB") == NULL,
+    CHECK(strstr(dump, "FREES 48.5 MB") != NULL &&
+              strstr(dump, "FREES 43.5 MB") == NULL,
           "the total counts the ticked disc copy");
     remove.item_count = 0u;
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_remove(ui, &remove);
     (void)nk_ui_end(ui);
     (void)nk_ui_dump(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "LISTED FILE SIZE: 5.0 MB") != NULL,
+    CHECK(strstr(dump, "FREES 5.0 MB") != NULL,
           "with nothing built, the listed size still includes the selected disc copy");
     remove.item_count = sizeof(items) / sizeof(items[0]);
     action = activate_remove_button(PLAYER_UI_ID_REMOVE_CONFIRM, &remove);
