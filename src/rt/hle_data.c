@@ -3283,6 +3283,12 @@ int io_host_seek(FILE *host, uint32_t offset) {
     return fseeko(host, (off_t)offset, SEEK_SET);
 #endif
 }
+/* A host file opened through either Memory Stick name. fatms0: refuses a seek as ms0: does
+ * (PSP-HLE-IO-OPEN-001 io-seek-fat-*). */
+static int io_fd_on_memory_stick(const Fd *f) {
+    return f->host && (loadexec_ms0_path(f->guest_path) ||
+                       sr_vfs_strnicmp(f->guest_path, "fatms0:/", 8u) == 0);
+}
 uint32_t io_seek_destination(const Fd *f, int64_t offset, uint32_t whence,
                                     const char *api, uint32_t *position, uint32_t *error_high) {
     static atomic_flag reported = ATOMIC_FLAG_INIT;
@@ -3313,12 +3319,12 @@ uint32_t io_seek_destination(const Fd *f, int64_t offset, uint32_t whence,
         return 0u;
     }
     if (offset < -base)   /* before the start: EINVAL on the Memory Stick (measured) */
-        return f->host && loadexec_ms0_path(f->guest_path) ? 0x80010016u : 0xffffffffu;
+        return io_fd_on_memory_stick(f) ? 0x80010016u : 0xffffffffu;
     if (offset <= (int64_t)UINT32_MAX - base) {
         *position = (uint32_t)(base + offset);
         return 0u;
     }
-    if (f->host && loadexec_ms0_path(f->guest_path)) return 0x80010016u;   /* EINVAL */
+    if (io_fd_on_memory_stick(f)) return 0x80010016u;   /* EINVAL */
     if (!atomic_flag_test_and_set_explicit(&reported, memory_order_acq_rel))
         fprintf(stderr,
                 "SEMANTIC_BOUNDARY: IO_LSEEK_OUT_OF_RANGE: %s to a destination beyond the "

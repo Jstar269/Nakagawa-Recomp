@@ -7121,9 +7121,10 @@ static void test_fd_namespace(void) {
                    fd_host_bytes_equal(flags_host, (const uint8_t *)"", 0u),
                "TRUNC with no write ends at an empty file");
 
-        /* PSP_O_TRUNC without write access (PSP_O_RDONLY | PSP_O_TRUNC), or with PSP_O_APPEND,
-         * is no measured cell: it stops at the named boundary before any host open, and the
-         * existing file keeps its bytes instead of being emptied through a host truncation. */
+        /* PSP_O_TRUNC without write access (PSP_O_RDONLY | PSP_O_TRUNC), or with PSP_O_APPEND:
+         * the two measured cells answer 0x80010016 (PSP-HLE-IO-OPEN-001), the others stop at the
+         * named boundary before any host open. Either way the existing file keeps its bytes
+         * instead of being emptied through a host truncation. */
         fd_set_path(&cpu, path_addr, flags_guest);
         uint32_t keep_fd = sr_hle_test_io_open(&cpu);
         fd_guest_copy(payload_addr, "keep", 4u);
@@ -7133,21 +7134,25 @@ static void test_fd_namespace(void) {
         memset(&cpu, 0, sizeof(cpu));
         cpu.r[4] = keep_fd;
         (void)sr_hle_test_io_close(&cpu);
-        static const uint32_t unmeasured_trunc[] = {
-            0x0401u, 0x0502u, 0x0503u, 0x0702u  /* RDONLY|TRUNC, WRONLY|APPEND|TRUNC, RDWR, +CREAT */
+        static const struct { uint32_t flags, answer; } refused_trunc[] = {
+            {0x0401u, 0x80010016u},  /* RDONLY|TRUNC, measured */
+            {0x0503u, 0x80010016u},  /* RDWR|APPEND|TRUNC, measured on ms0: */
+            {0x0502u, 0x80010086u},  /* WRONLY|APPEND|TRUNC */
+            {0x0702u, 0x80010086u},  /* WRONLY|APPEND|TRUNC|CREAT */
         };
-        for (size_t i = 0; i < sizeof(unmeasured_trunc) / sizeof(unmeasured_trunc[0]); i++) {
+        for (size_t i = 0; i < sizeof(refused_trunc) / sizeof(refused_trunc[0]); i++) {
             fd_set_path(&cpu, path_addr, flags_guest);
-            cpu.r[5] = unmeasured_trunc[i];
+            cpu.r[5] = refused_trunc[i].flags;
             uint32_t rc = sr_hle_test_io_open(&cpu);
             if (rc < 64u) {
                 memset(&cpu, 0, sizeof(cpu));
                 cpu.r[4] = rc;
                 (void)sr_hle_test_io_close(&cpu);
             }
-            expect(rc == 0x80010086u &&
+            expect(rc == refused_trunc[i].answer &&
                        fd_host_bytes_equal(flags_host, (const uint8_t *)"keep", 4u),
-                   "unmeasured PSP_O_TRUNC stops at the named boundary and leaves the file intact");
+                   "PSP_O_TRUNC without write access or with PSP_O_APPEND gives the measured "
+                   "refusal or the named stop, and leaves the file intact");
         }
         remove(flags_host);
     }
