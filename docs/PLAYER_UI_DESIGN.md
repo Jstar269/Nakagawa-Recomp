@@ -58,7 +58,7 @@ record, or when a pair falls below its [contrast](#contrast) target and is not a
 | `surface_high` | `#18202B` | chips, focused secondary button, focused row |
 | `line` | `#1C232D` | hairlines, card edges |
 | `line_strong` | `#2E3846` | control and chip borders, focused card edge |
-| `selected_neutral_edge` | `#6B7684` | edge of a current value marked without the accent (4.2:1 on the ground, 3.5:1 on `surface_high`) |
+| `selected_neutral_edge` | `#6B7684` | edge of a current value marked without the accent (4.2:1 on the ground, 3.5:1 on `surface_high`); a page's scroll bar thumb (3.4:1 on its `line` track) |
 | `selected_neutral_edge_dimmed` | `#576270` | that edge on a dimmed row, a step weaker (3.1:1 on the ground; 2.6:1 on `surface_high`, its own box, under 3:1 and accepted because a dimmed row is inert) |
 | `paper` | `#F5F7FA` | primary text |
 | `muted` | `#9AA4B2` | secondary text (7.6:1 on the ground) |
@@ -389,7 +389,9 @@ decode falls back to the project-drawn geometric form, which tests and SDL-free 
   what the action's key does (`nk_ui_prompt_tap`), so the library's prompt bar offers FIND and SETTINGS to tap. A
   tapped BACK is the system's Back, as Android's back button (`SDLK_AC_BACK`) is. The chip says TOUCH. The next
   key, click, wheel notch or pad press, or a pad that connects, ends touch; the system's Back leaves the active
-  input as it is.
+  input as it is. A press the player answers before the launcher sees it, such as Esc leaving Settings or Start in
+  the library, ends touch too (`player_ui_nk_note_host_press`, #4629); keys typed into the find box or the nickname
+  editor do not.
 - A pad that connects switches the set at once; when it disconnects the set falls back to another connected pad or
   to the keyboard. Pointer motion alone never switches.
 
@@ -1440,7 +1442,7 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` and `edge`
     {"name": "placeholder", "value": "#3A4552", "role": "art placeholder outline, inactive prompt glyph dots"},
     {"name": "capture", "value": "#223046", "role": "a row waiting for a button press; drawn nowhere on main"},
     {"name": "accent_hover", "value": "#8FB8F2", "role": "primary button or lit option under the pointer"},
-    {"name": "selected_neutral_edge", "value": "#6B7684", "role": "edge of a current value marked without the accent"},
+    {"name": "selected_neutral_edge", "value": "#6B7684", "role": "edge of a current value marked without the accent; a page's scroll bar thumb"},
     {"name": "selected_neutral_edge_dimmed", "value": "#576270", "role": "that edge on a dimmed row"}
   ],
   "outside_theme": [
@@ -1652,7 +1654,7 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` and `edge`
     {"text": "accent_pressed", "on": "pressed", "kind": "edge", "where": "a held ON switch's track"},
     {"text": "accent_dark", "on": "ground", "kind": "edge", "where": "ON switch track"},
     {"text": "selected_neutral_edge", "on": "panel", "kind": "edge", "where": "OFF switch edge"},
-    {"text": "selected_neutral_edge", "on": "ground", "kind": "edge", "where": "OFF switch edge and a selected Off or the library's value, against the list (settings_enhanced_chip)"},
+    {"text": "selected_neutral_edge", "on": "ground", "kind": "edge", "where": "OFF switch edge and a selected Off or the library's value, against the list (settings_enhanced_chip); a page's scroll bar thumb (nk_ui_paint_scrollbar)"},
     {"text": "selected_neutral_edge", "on": "control", "kind": "edge", "where": "OFF switch edge and the selected value edge against its own box"},
     {"text": "selected_neutral_edge_dimmed", "on": "ground", "kind": "edge", "where": "a dimmed row's current value, against the list"},
     {"text": "selected_neutral_edge_dimmed", "on": "control", "kind": "edge", "where": "OFF switch edge and the selected value edge against its own box"}
