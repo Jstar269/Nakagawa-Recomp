@@ -1126,48 +1126,9 @@ static bool nk_ui_sdlr_draw_triangles(NkUiSdlr *r, const NkUiDrawList *list,
     return SDL_RenderGeometryRaw(r->renderer, NULL,
                                  &list->v[0].x, (int)sizeof(NkUiVertex),
                                  r->colors, (int)sizeof(SDL_FColor),
-                                 r->software ? NULL : &list->v[0].u, (int)sizeof(NkUiVertex),
+                                 &list->v[0].u, (int)sizeof(NkUiVertex),
                                  (int)list->nv, list->idx + first, (int)count,
                                  (int)sizeof(uint32_t));
-}
-
-/* SDL's software renderer draws two triangles that make an upright box of one colour as a filled
-   box, but with SDL_BLENDMODE_BLEND whatever the blend mode is, which multiplies a premultiplied
-   colour by its alpha again; and it looks for such boxes with the wrong stride in the texture
-   coordinates, so whether it finds one depends on the vertices around it (SDL 3.4.18,
-   SDL_SW_RenderGeometryRaw). A translucent box so came out darker in some lists than in others.
-   These are drawn as boxes here, in the blend mode set. */
-static bool nk_ui_sdlr_box(const NkUiDrawList *list, const NkUiDrawCmd *cmd, SDL_FRect *box) {
-    const uint32_t *idx = list->idx + cmd->first;
-    const NkUiVertex *a;
-    const NkUiVertex *b;
-    const NkUiVertex *c;
-    const NkUiVertex *d;
-    if (cmd->count != 6u || idx[3] != idx[0] || idx[4] != idx[2]) {
-        return false;
-    }
-    a = &list->v[idx[0]];
-    b = &list->v[idx[1]];
-    c = &list->v[idx[2]];
-    d = &list->v[idx[5]];
-    if (b->x != c->x || b->y != a->y || d->x != a->x || d->y != c->y || c->x < a->x ||
-        c->y < a->y || b->rgba_pm != a->rgba_pm || c->rgba_pm != a->rgba_pm ||
-        d->rgba_pm != a->rgba_pm) {
-        return false;
-    }
-    box->x = a->x;
-    box->y = a->y;
-    box->w = c->x - a->x;
-    box->h = c->y - a->y;
-    return true;
-}
-
-static bool nk_ui_sdlr_draw_box(NkUiSdlr *r, const SDL_FRect *box, const SDL_FColor *color) {
-    if (box->w == 0.0f || box->h == 0.0f) {
-        return true; /* SDL would draw it one pixel wide */
-    }
-    return SDL_SetRenderDrawColorFloat(r->renderer, color->r, color->g, color->b, color->a) &&
-           SDL_RenderFillRect(r->renderer, box);
 }
 
 /* Checks a list and readies its vertex colours; false when it cannot be drawn. */
@@ -1202,8 +1163,6 @@ static bool nk_ui_sdlr_draw(NkUiSdlr *r, const NkUiDrawList *list, const NkUiPix
     NkUiSdlrClip clip;
     SDL_Rect previous_clip;
     SDL_BlendMode previous_blend = SDL_BLENDMODE_NONE;
-    SDL_FColor previous_color = {0.0f, 0.0f, 0.0f, 0.0f};
-    SDL_FRect box;
     bool had_clip;
     bool ok = true;
     uint32_t batch_first = 0;
@@ -1215,8 +1174,6 @@ static bool nk_ui_sdlr_draw(NkUiSdlr *r, const NkUiDrawList *list, const NkUiPix
         SDL_GetRenderClipRect(r->renderer, &previous_clip);
     }
     SDL_GetRenderDrawBlendMode(r->renderer, &previous_blend);
-    SDL_GetRenderDrawColorFloat(r->renderer, &previous_color.r, &previous_color.g,
-                                &previous_color.b, &previous_color.a);
     SDL_SetRenderDrawBlendMode(r->renderer, SDL_BLENDMODE_BLEND_PREMULTIPLIED);
     memset(&clip, 0, sizeof(clip));
     clip.depth = 1;
@@ -1235,12 +1192,6 @@ static bool nk_ui_sdlr_draw(NkUiSdlr *r, const NkUiDrawList *list, const NkUiPix
         bool geometry = cmd->kind == NK_UI_DRAW_RECTANGLE || cmd->kind == NK_UI_DRAW_BORDER;
         if (area != NULL && cmd->kind != NK_UI_DRAW_SCISSOR_START &&
             cmd->kind != NK_UI_DRAW_SCISSOR_END && !nk_ui_sdlr_meet(&boxes[i].box, area)) {
-            continue;
-        }
-        if (geometry && !clip.empty && r->software && nk_ui_sdlr_box(list, cmd, &box)) {
-            ok = nk_ui_sdlr_draw_triangles(r, list, batch_first, batch_count) &&
-                 nk_ui_sdlr_draw_box(r, &box, &r->colors[list->idx[cmd->first]]);
-            batch_count = 0;
             continue;
         }
         if (geometry && !clip.empty) {
@@ -1315,8 +1266,6 @@ static bool nk_ui_sdlr_draw(NkUiSdlr *r, const NkUiDrawList *list, const NkUiPix
 
     r->area = NULL;
     SDL_SetRenderDrawBlendMode(r->renderer, previous_blend);
-    SDL_SetRenderDrawColorFloat(r->renderer, previous_color.r, previous_color.g, previous_color.b,
-                                previous_color.a);
     SDL_SetRenderClipRect(r->renderer, had_clip ? &previous_clip : NULL);
     return ok;
 }
