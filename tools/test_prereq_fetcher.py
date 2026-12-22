@@ -2357,7 +2357,7 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         # switch is off.
         self.assertIn("settings->online_news = false;", pstate)
         news = main.split("static void player_news_start(", 1)[1]
-        self.assertLess(news.index("if (!app->settings.online_news ||"),
+        self.assertLess(news.index("if (!app->news_available || !app->settings.online_news ||"),
                         news.index("SDL_CreateThread(player_news_thread"))
         self.assertEqual(len(re.findall(r"SDL_CreateThread\(player_news_thread", main)), 1)
         self.assertEqual(len(re.findall(r"\bplayer_news_native_get\b", main)), 2)
@@ -2586,10 +2586,16 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                       "    return player_ach_test_request;\n}", ui_test)
         self.assertRegex(ui_test, r"\nstatic bool player_ach_test_request\(void \*options, "
                                   r"const char \*url, const char \*allowed_hosts,")
+        # The second package_builder_native_transport() only asks whether this build can fetch
+        # the news at all (#5061): it sends nothing.
         self.assertCountEqual(uses, ["package_builder_native_transport_request",
                                      "package_builder_native_transport_request",
                                      "package_builder_native_transport_get_following",
+                                     "package_builder_native_transport",
                                      "package_builder_native_transport"])
+        self.assertIn("run->app.news_available = player_ui_test_news_transport() != NULL ||\n"
+                      "                              package_builder_native_transport() != NULL;",
+                      source)
         self.assertEqual(len(calls), 1)
         # Every request names this player in the form RetroAchievements documents, made once by
         # the bridge (achievements-selftest checks its text): product/version (system) rcheevos.
@@ -3273,8 +3279,13 @@ class TestNewsEgress(unittest.TestCase):
         self.assertIn("job->transport = player_news_native_get;", main)
         strings = (REPO_ROOT / "src/ui/nk_ui_text.h").read_text(encoding="utf-8")
         self.assertIn('NK_UI_EN_SETTINGS_SHOW_NEWS "Show news"', strings)
-        self.assertIn("Reads news from raw.githubusercontent.com "
-                      "when you open About. Nothing about you is sent.", strings)
+        # The host the opt-in contacts is named in the switch's consent text, its details line
+        # (docs/SETUP.md, Adding an opt-in host or feature).
+        self.assertIn('NK_UI_EN_SETTINGS_SHOW_NEWS_DETAILS "Reads the news from raw.githubusercontent.com."\n',
+                      strings)
+        settings = (REPO_ROOT / "src/player/ui/scr_settings.c").read_text(encoding="utf-8")
+        self.assertIn('NK_UI_STR(SETTINGS_SHOW_NEWS_SENTENCE) "\\n" NK_UI_STR(SETTINGS_SHOW_NEWS_DETAILS)',
+                      settings)
 
     def test_news_uses_only_the_documented_get(self) -> None:
         header = (REPO_ROOT / "src/player/news.h").read_text(encoding="utf-8")

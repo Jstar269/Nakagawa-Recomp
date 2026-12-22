@@ -1076,6 +1076,9 @@ typedef struct {
     const char *report_message;     /* why it failed */
     /* Online and developer options */
     bool online_news;
+    /* The build can fetch the news (#5061); without it the Show news row shows only while stored
+       On, so it can be turned off, as the Discord status row does. */
+    bool news_available;
     bool online_reports;
     bool developer_mode;
     /* Online play (#1139): off by default; its own page, the consent card and the picker. */

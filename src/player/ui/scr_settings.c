@@ -3097,6 +3097,13 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             bool discord_row = model->discord_available || model->discord_presence;
             const char *discord_sentence = model->discord_available
                 ? SCR_DISCORD_SENTENCE : SCR_DISCORD_STORED_ON_SENTENCE;
+            /* Show news the same way (#5061): only a build with a news transport offers it. Its
+               sentence, then the details line that names the host the opt-in contacts. */
+            bool news_row = model->news_available || model->online_news;
+            static const char k_news_sentence[] =
+                NK_UI_STR(SETTINGS_SHOW_NEWS_SENTENCE) "\n" NK_UI_STR(SETTINGS_SHOW_NEWS_DETAILS);
+            const char *news_sentence = model->news_available
+                ? k_news_sentence : NK_UI_STR(SETTINGS_SHOW_NEWS_STORED_ON);
             /* One button column for every row the page shows, so a sentence of any of them
                that would be cut makes them all stack. The Nickname button's value is clamped
                to half the column, so only its name counts for the column's width. */
@@ -3127,8 +3134,10 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_DOWNLOAD_COVER_ART),
                                             settings_on_off(model->download_cover_art),
                                             k_cover_art_sentence};
-            rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_SHOW_NEWS),
-                                            settings_on_off(model->online_news), ""};
+            if (news_row) {
+                rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_SHOW_NEWS),
+                                                settings_on_off(model->online_news), ""};
+            }
             rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_CHEATS), settings_on_off(model->cheats),
                                             k_cheats_sentence};
             /* RetroAchievements (#1316): where it can run it adds a switch, and the
@@ -3167,7 +3176,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY;
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE;
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_COVER_ART;
-            nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_NEWS;
+            if (news_row) nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_NEWS;
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_CHEATS;
             if (model->achievements_available || model->achievements_enabled) {
                 nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS;
@@ -3223,13 +3232,12 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_COVER_ART);
             }
             column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_NEWS);
-            {
+            if (news_row) {
                 /* The consent sentence must always have the full row to wrap. */
                 WizardColumn news = column;
                 news.stacked = true;
                 if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_NEWS, SET_ID_TEXT + 0xBB0u,
-                                      NK_UI_STR(SETTINGS_SHOW_NEWS),
-                                      NK_UI_STR(SETTINGS_SHOW_NEWS_SENTENCE),
+                                      NK_UI_STR(SETTINGS_SHOW_NEWS), news_sentence,
                                       model->online_news, inner - 32.0f, &news)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_NEWS);
                 }
