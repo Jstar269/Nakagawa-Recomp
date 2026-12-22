@@ -1345,8 +1345,10 @@ Wi-Fi multicast, which #5103 also names, are not declared: nothing uses them yet
   (Vulkan 1.1.0 in `VkPhysicalDeviceProperties::apiVersion`'s encoding) with
   `android:required="true"`. The game presenter creates a Vulkan 1.1 instance
   (`src/rt/gpu_sdl3vk/sdl3vk.c`) and its shaders are SPIR-V 1.3 (`tools/shader_embed.py`), and
-  outside Windows `gui_init` (`src/rt/gui.c`) has no other presenter: without Vulkan 1.1 a game
-  runs with no picture, though the launcher, drawn by SDL's renderer, still opens. Android does
+  outside Windows `gui_init` (`src/rt/gui.c`) has no other presenter. Without Vulkan 1.1 the
+  launcher, drawn by SDL's renderer, still opens, but a game it starts stops before it runs, named
+  `window-unavailable` ([`FAILURE_CODES.md`](FAILURE_CODES.md)); a title started straight through
+  `TitleActivity`, without the launcher's `SR_WINDOW_REQUIRED=1`, runs with no picture. Android does
   not check `uses-feature` when an APK is installed directly; a store that filters by features,
   such as Google Play, does not offer the app to a device without hardware Vulkan 1.1. No
   `vulkan.level` is declared, because the presenter checks for each optional device feature it
