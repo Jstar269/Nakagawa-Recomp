@@ -214,13 +214,16 @@ public class TitleActivity extends SDLActivity {
     /**
      * Ends this process with {@code status}, as a desktop child ends when its program cannot run:
      * the status goes to NK_ANDROID_EXIT_FILE, which the launcher reads
-     * (nk_platform_is_process_running in src/core/nk_platform_posix.c).
+     * (nk_platform_is_process_running in src/core/nk_platform_posix.c). The activity is finished
+     * first: Android starts an activity on screen again when its process ends without that, and it
+     * would only refuse again, without end, over the launcher and its message (#5484).
      */
     private void endProcess(int status) {
         if (mExitFile != null && !TitleLibrary.writeStatus(mExitFile, status)) {
             Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY could not record the exit status " + status
                     + " in " + mExitFile);
         }
+        finish();
         Process.killProcess(Process.myPid());
         System.exit(status);
     }
