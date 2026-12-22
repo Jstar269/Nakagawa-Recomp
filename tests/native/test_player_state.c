@@ -26,6 +26,7 @@
 
 #include "nk_adhoc_lan_host.h"
 #include "player_state.h"
+#include "nk_shared_helpers.h"
 #include "setup_staging.h"
 #include "player_enhanced_fixture.h"
 #include "ace.h"
@@ -4940,6 +4941,7 @@ static void test_every_error_code_has_a_friendly_card(void) {
             {"PREREQUISITE_FETCH_START_FAILED", "Install failed"},
             {"DISK_WRITE_FAILED", "Install failed"},
             {"DISK_FULL", "Disk full"},
+            {"DATA_DIR_UNAVAILABLE", "Data folder needed"},
             {"PREREQUISITE_MANIFEST_INVALID", "Build tools damaged"},
             {"PREREQUISITE_BUNDLE_INVALID", "Build tools damaged"},
             {"OFFLINE_OR_NETWORK_ERROR", "Download failed"},
@@ -5006,6 +5008,23 @@ static void test_every_error_code_has_a_friendly_card(void) {
 /* A launch that stopped before the game ran leads with a plain sentence and a next step under
    the game's own badge. The launcher's reason (a path, an OS error) is in the details and in
    Copy details, never the card's sentence. */
+/* A launch of `game` that finds no data folder shows `message`. */
+static void data_missing_card_says(const GameRecord *game, const char *message) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(PlayerLaunchWork));
+    assert(app != NULL && work != NULL);
+    nk_library_init(&app->library);
+    work->game_index = -1;
+    work->game = *game;
+    work->failed_step = PLAYER_LAUNCH_STEP_DATA_ROOT;
+    work->data_root_status = NK_LAUNCH_DATA_ROOT_MISSING;
+    assert(!player_app_launch_finish(app, work));
+    assert(strcmp(app->last_error.error_code, "TITLE_DATA_MISSING") == 0);
+    assert(strcmp(app->last_error.message, message) == 0);
+    free(work);
+    free(app);
+}
+
 static void test_launch_failure_cards_lead_with_a_sentence(void) {
     static const struct {
         NkResult result;
@@ -5042,6 +5061,15 @@ static void test_launch_failure_cards_lead_with_a_sentence(void) {
     assert(!player_app_launch_finish(app, work));
     assert(strcmp(app->last_error.message, player_package_not_ready_text(nk_platform_host_kind())) == 0);
     assert(strcmp(app->last_error.boundary_text, work->package_error) == 0);
+    /* #4895: this launch names no title that takes its data from the disc, so the card does
+       not say to add the disc again. The staging decision test has the title that does. */
+    memset(work, 0, sizeof(*work));
+    work->game_index = -1;
+    work->failed_step = PLAYER_LAUNCH_STEP_DATA_ROOT;
+    work->data_root_status = NK_LAUNCH_DATA_ROOT_MISSING;
+    assert(!player_app_launch_finish(app, work));
+    assert(strcmp(app->last_error.error_code, "TITLE_DATA_MISSING") == 0);
+    assert(strcmp(app->last_error.message, NK_UI_STR(ERROR_TITLE_DATA_NOT_ON_DISC_MESSAGE)) == 0);
     for (size_t i = 0; i < sizeof(prepare) / sizeof(prepare[0]); i++) {
         memset(work, 0, sizeof(*work));
         work->game_index = -1;
@@ -5049,8 +5077,16 @@ static void test_launch_failure_cards_lead_with_a_sentence(void) {
         work->result = prepare[i].result;
         snprintf(work->session.last_error, sizeof(work->session.last_error), "%s",
                  prepare[i].reason);
+        snprintf(work->game.disc_id, sizeof(work->game.disc_id), "TEST00042");
+        snprintf(work->game.iso_path, sizeof(work->game.iso_path), "/synthetic/TEST00042.iso");
         assert(!player_app_launch_finish(app, work));
         assert(strcmp(app->last_error.error_code, prepare[i].code) == 0);
+        /* #5056: the card says to report it, so Report this game sits beside Copy details, for
+           this image. Nothing to retry: the same launch would find the same files. Failing
+           before: no Report. */
+        assert(player_error_offers_report(&app->last_error));
+        assert(strcmp(app->last_error.subject_iso_path, "/synthetic/TEST00042.iso") == 0);
+        assert(player_error_retry_label(&app->last_error) == NULL);
         assert(strcmp(player_error_badge(&app->last_error), "Game not ready") == 0);
         assert(player_error_leads_with_message(&app->last_error));
         assert(strstr(app->last_error.message, "TEST00042") == NULL);
@@ -5094,6 +5130,9 @@ static void test_launch_failure_cards_lead_with_a_sentence(void) {
         assert(!player_app_launch_finish(app, work));
         assert(strcmp(player_error_badge(&app->last_error), "Game not ready") == 0);
         assert(strcmp(app->last_error.boundary_text, reason) == 0);
+        /* A launch that named no game has nothing to report or retry. */
+        assert(!player_error_offers_report(&app->last_error) &&
+               player_error_retry_label(&app->last_error) == NULL);
         assert(strstr(app->last_error.message, "moved") == NULL);
         assert(strstr(app->last_error.message, "put it back") == NULL);
         assert(strstr(app->last_error.message, "Copy details") != NULL);
@@ -5109,8 +5148,16 @@ static void test_launch_failure_cards_lead_with_a_sentence(void) {
     work->result = NK_ERROR_PROCESS_SPAWN;
     work->session.process.spawn_error = 2;
     snprintf(work->session.last_error, sizeof(work->session.last_error), "%s", spawn_reason);
+    snprintf(work->game.disc_id, sizeof(work->game.disc_id), "TEST00042");
+    snprintf(work->game.iso_path, sizeof(work->game.iso_path), "/synthetic/TEST00042.iso");
     assert(!player_app_launch_finish(app, work));
     assert(strcmp(app->last_error.error_code, "PROCESS_SPAWN_FAILED") == 0);
+    /* #5056: "Try again" and "report it" are buttons: Restart game and Report this game.
+       Failing before: Back only. */
+    assert(app->last_error.retry == PLAYER_ERROR_RETRY_RESTART_GAME);
+    assert(player_error_retry_label(&app->last_error) != NULL);
+    assert(player_error_offers_report(&app->last_error));
+    assert(strcmp(app->last_error.subject_disc_id, "TEST00042") == 0);
     assert(strcmp(player_error_badge(&app->last_error), "Game not started") == 0);
     assert(player_error_leads_with_message(&app->last_error));
     assert(strstr(app->last_error.message, "OS error") == NULL);
@@ -5650,6 +5697,48 @@ static void test_dropped_file_with_long_path_is_refused_by_name(void) {
     assert(strstr(app->drop_notice, "Skipped long_game.iso") != NULL);
     free(app);
     printf("[PLAYER_STATE_TEST] dropped file with a long path is refused by name PASS\n");
+}
+
+/* #5024: files dropped together while the build tools question shows, none of them a disc
+   image the queue keeps (two other files, or two disc images whose paths are too long). The
+   question keeps the screen; the summary waits for the library, shows there once, and no
+   error card or second refusal follows it. */
+static void test_drop_under_the_build_tools_question_is_summarised_once(void) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    char long_a[NK_MAX_PATH * 2], long_b[NK_MAX_PATH * 2], taken[NK_MAX_PATH];
+    const PlayerView question[] = {VIEW_PREREQ_CONSENT, VIEW_PREREQ_PROGRESS};
+    assert(app != NULL);
+    make_long_drop_path(long_a, sizeof(long_a), NK_MAX_PATH + 40u, "/first_game.iso");
+    make_long_drop_path(long_b, sizeof(long_b), NK_MAX_PATH + 40u, "/other_game.iso");
+    for (size_t q = 0u; q < sizeof(question) / sizeof(question[0]); ++q) {
+        for (int long_paths = 0; long_paths < 2; ++long_paths) {
+            app->active_view = question[q];
+            player_app_drop_begin(app);
+            player_app_drop_add(app, long_paths ? long_a : "/drops/notes.txt");
+            player_app_drop_add(app, long_paths ? long_b : "/drops/cover.png");
+            player_app_drop_finish(app);
+            /* Nothing is queued, the question keeps the screen and nothing is shown under it. */
+            assert(app->drop_count == 0u && !player_app_drop_take(app, taken, sizeof(taken)));
+            assert(!app->drop_long_pending && !app->drop_notice_visible);
+            assert(strstr(app->drop_notice, "2 files were dropped") != NULL);
+            assert(strstr(app->drop_notice, long_paths ? "Nothing was opened"
+                                                       : "None is a disc image") != NULL);
+            assert(!long_paths || strstr(app->drop_notice, "first_game.iso") != NULL);
+            player_app_drop_show_refusal(app);
+            assert(app->active_view == question[q]);
+            /* The library shows the summary when it returns, with no error card... */
+            player_app_set_view(app, VIEW_LIBRARY);
+            assert(app->drop_notice_visible && app->drop_notice[0] != '\0');
+            player_app_drop_show_refusal(app);
+            assert(app->active_view == VIEW_LIBRARY);
+            /* ...once: leaving the library clears it, and it does not come back. */
+            player_app_set_view(app, VIEW_SETTINGS);
+            player_app_set_view(app, VIEW_LIBRARY);
+            assert(app->drop_notice[0] == '\0' && !app->drop_notice_visible);
+        }
+    }
+    free(app);
+    printf("[PLAYER_STATE_TEST] a drop under the build tools question is summarised once PASS\n");
 }
 
 static void test_platform_cards_name_this_platform(void) {
@@ -6340,19 +6429,15 @@ static void assert_android_inbox_notice(const GameRecord *game, const NkAndroidI
         }
         assert(shown && notice.state);
         assert((notice.plays != NULL) == report->installed_plays);
-        bool kept = shared || report->library_shared; /* Remove keeps a shared package */
-        bool steps = result == NK_ANDROID_INBOX_DIFFERENT && !kept;
-        assert((notice.steps != NULL) == steps && (notice.before != NULL) == steps);
+        bool kept = shared || report->library_shared; /* another entry uses the package */
+        bool offer = result == NK_ANDROID_INBOX_DIFFERENT && !kept;
+        assert((notice.replace != NULL) == offer);
         /* Each message is its catalog row, and one literal fragment per message pins what it
            promises, so a rewording that drops the promise fails here too (#5122). */
         assert(strstr(notice.state, "Your installed build is unchanged."));
-        if (steps) {
-            assert(strcmp(notice.before, NK_UI_EN_TITLE_INBOX_BEFORE) == 0 &&
-                   strstr(notice.before, "Your saves are kept."));
-            assert(strcmp(notice.steps, NK_UI_EN_TITLE_INBOX_STEPS) == 0 &&
-                   strstr(notice.steps, "no delete options ticked"));
-            assert(!strstr(notice.steps, "both") && !strstr(notice.before, "both"));
-        }
+        if (offer)
+            assert(strcmp(notice.replace, NK_UI_EN_TITLE_INBOX_REPLACE) == 0 &&
+                   strstr(notice.replace, "keeps your installed build if the check fails"));
         switch (result) {
         case NK_ANDROID_INBOX_DIFFERENT:
             assert(strcmp(notice.state, NK_UI_EN_TITLE_INBOX_DIFFERENT) == 0 &&
@@ -6379,12 +6464,9 @@ static void assert_android_inbox_notice(const GameRecord *game, const NkAndroidI
         case NK_ANDROID_INBOX_UNKNOWN:
             /* Any doubt: one wording that asks for nothing, and why. */
             assert(strcmp(notice.state, NK_UI_EN_TITLE_INBOX_UNKNOWN) == 0 &&
-                   strstr(notice.state, "no steps are shown") &&
+                   strstr(notice.state, "Replace and play isn't offered") &&
                    !strstr(notice.state, "Remove") && notice.reason);
-            if (report->doubt == NK_ANDROID_INBOX_DOUBT_AFTER)
-                assert(strcmp(notice.reason, NK_UI_EN_TITLE_INBOX_UNKNOWN_AFTER) == 0 &&
-                       strstr(notice.reason, "adding the disc again"));
-            else if (report->doubt == NK_ANDROID_INBOX_DOUBT_INSTALLED)
+            if (report->doubt == NK_ANDROID_INBOX_DOUBT_INSTALLED)
                 assert(strcmp(notice.reason, NK_UI_EN_TITLE_INBOX_UNKNOWN_INSTALLED) == 0 &&
                        strstr(notice.reason, "list of its files is missing or damaged"));
             else
@@ -7586,8 +7668,8 @@ static void test_android_inbox_reads_the_staged_package(void) {
     assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_UNUSABLE);
     write_text_file(path, manifest);
     free(manifest);
-    /* The pair: what the steps would have led to. Remove deletes the package and the
-       profile, adding the disc writes the profile again, and Import refuses. */
+    /* With no package and the profile written again from the image (as Remove and adding the
+       disc again do), Import refuses the unlisted copy. */
     snprintf(path, sizeof(path), "%s/packages/%s", destination, disc);
     assert(nk_platform_remove_tree(path, NULL));
     snprintf(path, sizeof(path), "%s/experimental/%s", destination, disc);
@@ -7603,18 +7685,17 @@ static void test_android_inbox_reads_the_staged_package(void) {
     assert(nk_platform_path_missing(path));
 
     /* With the disc's executable digest the library's profile supplies the launch, so
-       Import would take the unlisted copy today. But the steps delete that profile and
-       adding the disc writes it again from the image (#4498 round 4 H1): what Import would
-       then do is not read before the steps, so there are none, afresh or reused. A changed
-       profile is still an input: checked again rather than reused. */
+       Import takes the unlisted copy. Replace keeps that profile (#4498), so the offer stands,
+       afresh or reused. A changed profile is still an input: checked again rather than
+       reused. */
     android_staged_fixture(inbox, destination, iso, seed, media, hash, &entry);
     write_text_file(save, "synthetic saved game");
     android_inbox_unlist_manifest(package);
     NkAndroidInboxReport after = assert_android_inbox_probe(inbox, destination, &game, save,
-                                                            NK_ANDROID_INBOX_UNKNOWN);
-    assert(after.doubt == NK_ANDROID_INBOX_DOUBT_AFTER && after.installed_plays && after.stamp_ok);
+                                                            NK_ANDROID_INBOX_DIFFERENT);
+    assert(after.installed_plays && after.stamp_ok);
     (void)assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &after,
-                                          NK_ANDROID_INBOX_UNKNOWN);
+                                          NK_ANDROID_INBOX_DIFFERENT);
     snprintf(path, sizeof(path), "%s/experimental/%s/profile.json", destination, disc);
     char *profile = read_text_file(path);
     assert(profile && nk_remove_utf8(path) == 0);
@@ -7623,28 +7704,22 @@ static void test_android_inbox_reads_the_staged_package(void) {
     write_text_file(path, profile);
     free(profile);
     (void)assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &after,
-                                          NK_ANDROID_INBOX_UNKNOWN);
-    /* What the steps lead to: Remove deletes the package and the profile; adding the disc
-       again inspects the image and writes the profile from that inspection (main.c,
-       player_populate_inspected_game); Import runs for the entry that makes, and refuses. */
-    snprintf(path, sizeof(path), "%s/packages/%s", destination, disc);
-    assert(nk_platform_remove_tree(path, NULL));
-    char experimental[NK_MAX_PATH * 3];
-    snprintf(experimental, sizeof(experimental), "%s/experimental/%s", destination, disc);
-    assert(nk_platform_remove_tree(experimental, NULL));
-    IsoInspectResult inspected;
-    assert(iso_inspect_file(iso, &inspected) && inspected.success && !inspected.is_supported);
-    assert(nk_title_manifest_write_experimental_profile(
-        iso, inspected.param_sfo_parsed, disc, "Generic import fixture",
-        inspected.executables.selected_path, destination, profile_id, sizeof(profile_id),
-        reason, sizeof(reason)));
-    NkGameEntry readded = entry;
-    snprintf(readded.title_id, sizeof(readded.title_id), "%s", profile_id);
-    snprintf(readded.selected_executable, sizeof(readded.selected_executable), "%s",
-             inspected.executables.selected_path);
-    bool imported = nk_launch_import_android_package(inbox, destination, &readded, reason, sizeof(reason));
-    if (imported) fprintf(stderr, "staged import after the steps unexpectedly took the copy\n");
-    assert(!imported && nk_platform_path_missing(path));
+                                          NK_ANDROID_INBOX_DIFFERENT);
+    /* What the offer leads to: Replace checks the copy for this entry, with its profile, and
+       swaps it in; the profile and the save stay byte for byte (#4498). */
+    char *profile_before = read_text_file(path);
+    assert(profile_before);
+    bool replaced = nk_launch_replace_android_package(inbox, destination, &entry, reason, sizeof(reason));
+    if (!replaced) fprintf(stderr, "staged replace: %s\n", reason);
+    assert(replaced);
+    char *profile_after = read_text_file(path);
+    assert(profile_after && strcmp(profile_before, profile_after) == 0);
+    free(profile_before);
+    free(profile_after);
+    char *save_text = read_text_file(save);
+    assert(save_text && strcmp(save_text, "synthetic saved game") == 0);
+    free(save_text);
+    assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_SAME);
     puts("[PLAYER_STATE_TEST] Android inbox judged as Import's staged copy PASS");
     assert(nk_platform_remove_tree(inbox, NULL));
     assert(nk_platform_remove_tree(destination, NULL));
@@ -7831,7 +7906,7 @@ static void test_android_inbox_results_hold_only_while_read(void) {
     assert(report.installed_plays);
 
     /* #4498 round 4 M2: the same build in both places, but the installed completion record
-       is gone or is no list: nothing shows the inbox holds a different build, so no steps,
+       is gone or is no list: nothing shows the inbox holds a different build, so no offer,
        afresh or reused. */
     char installed_completion[NK_MAX_PATH + 128];
     snprintf(installed_completion, sizeof(installed_completion), "%s/packages/%s/completion-manifest.json",
@@ -7872,9 +7947,9 @@ static void test_android_inbox_results_hold_only_while_read(void) {
     report = assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_DIFFERENT);
     assert(report.installed_plays);
 
-    /* #4498 round 4 M1: a result with steps is reused only once every file it was read
-       from opens again. Held, the page is told at once and shows no steps; released, the
-       next look gives the steps again. */
+    /* #4498 round 4 M1: a result with an offer is reused only once every file it was read
+       from opens again. Held, the page is told at once and offers nothing; released, the
+       next look offers Replace and play again. */
     for (size_t i = 0; i < sizeof(held_paths) / sizeof(held_paths[0]); ++i) {
         AndroidInboxHold hold;
         if (!android_inbox_hold(held_paths[i], &hold)) {
@@ -7941,7 +8016,7 @@ static void test_android_inbox_results_hold_only_while_read(void) {
     report = assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_DIFFERENT);
     assert(report.library_shared);
     PlayerAndroidInboxNotice kept;
-    assert(player_android_inbox_notice(&game, &game, &report, false, &kept) && !kept.steps &&
+    assert(player_android_inbox_notice(&game, &game, &report, false, &kept) && !kept.replace &&
            kept.reason && strstr(kept.reason, "same disc ID"));
     report = assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &report,
                                              NK_ANDROID_INBOX_DIFFERENT);
@@ -7961,16 +8036,15 @@ static void test_android_inbox_results_hold_only_while_read(void) {
     report = assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_DIFFERENT);
     assert(!report.library_shared);
 
-    /* #4498 round 4 H1, catalogued game: the steps make a new library entry from the image.
-       Where the entry the check judged for is not the one the image gives (here an entry
-       with no disc revision, which the image's own record has), there are no steps. */
+    /* Replace keeps the library entry the check judged for, even one the image would no
+       longer give (here an entry with no disc revision, which the image's own record has):
+       the offer is for that entry, as Replace's own check is. */
     GameRecord older = game;
     older.disc_version[0] = '\0';
-    NkAndroidInboxReport readd = assert_android_inbox_probe(inbox, destination, &older, save,
-                                                            NK_ANDROID_INBOX_UNKNOWN);
-    assert(readd.doubt == NK_ANDROID_INBOX_DOUBT_AFTER);
-    (void)assert_android_inbox_probe_with(inbox, destination, &older, save, NULL, &readd,
-                                          NK_ANDROID_INBOX_UNKNOWN);
+    NkAndroidInboxReport kept_entry = assert_android_inbox_probe(inbox, destination, &older, save,
+                                                                 NK_ANDROID_INBOX_DIFFERENT);
+    (void)assert_android_inbox_probe_with(inbox, destination, &older, save, NULL, &kept_entry,
+                                          NK_ANDROID_INBOX_DIFFERENT);
 
     /* The disc image is written during the check: no steps from it. */
     nk_title_manifest_test_set_android_inbox_checkpoint(android_inbox_rewrite, iso);
@@ -8009,10 +8083,10 @@ static void test_android_inbox_results_hold_only_while_read(void) {
     assert(calls == 1);
     NkAndroidInboxReport shown = again;
     PlayerAndroidInboxNotice notice;
-    assert(player_android_inbox_notice(&game, &game, &shown, false, &notice) && notice.steps);
+    assert(player_android_inbox_notice(&game, &game, &shown, false, &notice) && notice.replace);
     assert(player_android_inbox_pending(&shown) && shown.result == NK_ANDROID_INBOX_UNKNOWN);
     assert(player_android_inbox_notice(&game, &game, &shown, false, &notice));
-    assert(!notice.steps && !notice.before && !notice.plays && strstr(notice.reason, "checks again"));
+    assert(!notice.replace && !notice.plays && strstr(notice.reason, "checks again"));
     assert(!player_android_inbox_pending(&shown));
     NkAndroidInboxReport silent = {0};
     silent.result = NK_ANDROID_INBOX_SAME;
@@ -8056,6 +8130,331 @@ static void test_android_inbox_results_hold_only_while_read(void) {
          "NK_TITLE_MANIFEST_TEST_SEAMS");
 }
 #endif /* NK_TITLE_MANIFEST_TEST_SEAMS */
+
+/* Gives one artifact of a package new bytes of the same size (byte `byte` changed) and records
+   its new digest in the package's completion record, as a valid rebuild of that file would. */
+static void android_inbox_rebuild_image(const char *package, size_t byte) {
+    char image[NK_MAX_PATH + 128], completion[NK_MAX_PATH + 128], before[65], after[65];
+    snprintf(image, sizeof(image), "%s/%s", package, ANDROID_DEMO_IMAGE);
+    snprintf(completion, sizeof(completion), "%s/completion-manifest.json", package);
+    fixture_sha_file(image, before);
+    char *bytes = read_text_file(image);
+    assert(bytes && strlen(bytes) > byte);
+    bytes[byte] = bytes[byte] == 'x' ? 'y' : 'x';
+    write_text_file(image, bytes);
+    free(bytes);
+    fixture_sha_file(image, after);
+    char *record = read_text_file(completion);
+    char *entry = record ? strstr(record, ANDROID_DEMO_IMAGE) : NULL;
+    char *at = entry ? strstr(entry, before) : NULL;
+    assert(at);
+    memcpy(at, after, 64);
+    write_text_file(completion, record);
+    free(record);
+}
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+extern const char *g_player_state_test_android_inbox;
+#endif
+
+static bool android_staging_count_entry(const char *name, bool is_dir, void *ctx) {
+    (void)is_dir;
+    if (strncmp(name, ".android-import-", 16) == 0) *(int *)ctx += 1;
+    return true;
+}
+
+/* The import staging folders left in the library's root: each can hold a whole package. */
+static int android_staging_left(const char *destination) {
+    int count = 0;
+    assert(nk_platform_list_dir(destination, android_staging_count_entry, &count));
+    return count;
+}
+
+/* #4498: with a build installed, a newer one copied to the inbox is offered as Replace and
+   play. Its launch checks the new build first and swaps it in only once that passes; a
+   refused build, or a swap that fails, leaves the installed build as it was, and saves are
+   never touched. */
+static void test_android_inbox_replace_and_play(void) {
+    const NkTitleEntry *title = NULL;
+    for (int i = 0; i < nk_title_catalog_count && !title; i++) {
+        const NkTitleEntry *candidate = &nk_title_catalog_entries[i];
+        if (candidate->id && strncmp(candidate->id, "showcase-", 9) != 0 &&
+            candidate->primary_disc_id) title = candidate;
+    }
+    assert(title != NULL);
+    const char *disc = title->primary_disc_id;
+    char root[NK_MAX_PATH], inbox[NK_MAX_PATH + 32], destination[NK_MAX_PATH + 32];
+    char iso[NK_MAX_PATH + 32], seed[NK_MAX_PATH + 32], package[NK_MAX_PATH + 60];
+    char installed[NK_MAX_PATH + 60], from[NK_MAX_PATH + 128], to[NK_MAX_PATH + 128];
+    char save[NK_MAX_PATH + 64], identity[NK_MAX_PATH + 139], inbox_identity[NK_MAX_PATH + 139];
+    char hash[65], media[256], reason[1024], old_build[65], new_build[65], now[65];
+    assert(nk_platform_get_path(NK_PATH_CACHE, root, sizeof(root)));
+    snprintf(inbox, sizeof(inbox), "%s/replace-inbox", root);
+    snprintf(destination, sizeof(destination), "%s/replace-library", root);
+    snprintf(iso, sizeof(iso), "%s/replace.iso", root);
+    snprintf(seed, sizeof(seed), "%s/replace.seed", root);
+    android_inbox_library(root, "replace");
+    assert(nk_platform_remove_tree(inbox, NULL));
+    assert(nk_platform_remove_tree(destination, NULL));
+    assert(nk_platform_mkdir_p_private(destination));
+    unsigned char arm64_elf[64] = {0x7f, 'E', 'L', 'F', 2, 1, 1};
+    arm64_elf[16] = 3;
+    arm64_elf[18] = 183;
+    write_binary_file(seed, arm64_elf, sizeof(arm64_elf));
+    write_player_package_preflight_iso(iso, disc, "Android import fixture", true);
+    unsigned char eboot[0x100] = {0};
+    memcpy(eboot, "~PSP", 4);
+    eboot[0x27] = 1;
+    eboot[0x55] = 0x10;
+    fixture_sha_bytes(eboot, sizeof(eboot), hash);
+    snprintf(media, sizeof(media),
+             "{\"executable\":{\"path\":\"PSP_GAME/SYSDIR/EBOOT.BIN\",\"sha256\":\"%s\"},\"modules\":[]}",
+             hash);
+    write_runtime_package_fixture_with_source_media(
+        inbox, disc, title->id, SR_CPUSTATE_ABI_VERSION, ANDROID_DEMO_LIBRARY, FIXTURE_SHA256, seed, media);
+    snprintf(package, sizeof(package), "%s/packages/%s", inbox, disc);
+    snprintf(from, sizeof(from), "%s/%s.exe", package, title->id);
+    snprintf(to, sizeof(to), "%s/%s", package, ANDROID_DEMO_LIBRARY);
+    assert(nk_rename_utf8(from, to) == 0);
+    snprintf(from, sizeof(from), "%s/%s_image.bin", package, title->id);
+    snprintf(to, sizeof(to), "%s/%s", package, ANDROID_DEMO_IMAGE);
+    assert(nk_rename_utf8(from, to) == 0);
+    GameRecord game = {0};
+    snprintf(game.disc_id, sizeof(game.disc_id), "%s", disc);
+    snprintf(game.title_id, sizeof(game.title_id), "%s", title->id);
+    assert(strlen(iso) < sizeof(game.iso_path));
+    memcpy(game.iso_path, iso, strlen(iso) + 1);
+    snprintf(game.selected_executable, sizeof(game.selected_executable), "EBOOT.BIN");
+    snprintf(game.disc_version, sizeof(game.disc_version), "1.00");
+    snprintf(installed, sizeof(installed), "%s/packages/%s", destination, disc);
+    snprintf(identity, sizeof(identity), "%s/title-input-identities/%s/title-input-identity.json",
+             destination, disc);
+    snprintf(inbox_identity, sizeof(inbox_identity),
+             "%s/title-input-identities/%s/title-input-identity.json", inbox, disc);
+
+    /* Nothing installed yet: Replace refuses, and Import is the way in. */
+    assert(!nk_launch_replace_android_package(inbox, destination, &game, reason, sizeof(reason)));
+    assert(strcmp(reason, NK_UI_EN_ADAPTER_REPLACE_NOTHING_INSTALLED) == 0 &&
+           nk_platform_path_missing(installed));
+    assert(nk_launch_import_android_package(inbox, destination, &game, reason, sizeof(reason)));
+    snprintf(save, sizeof(save), "%s/save.bin", destination);
+    write_text_file(save, "synthetic saved game");
+    char save_before[65], identity_before[65], after[65];
+    fixture_sha_file(save, save_before);
+    fixture_sha_file(identity, identity_before);
+    bundle_test_tree_digest(installed, old_build);
+
+    /* A new build is copied to the inbox: the page offers Replace and play, and no step that
+       removes the installed build first. */
+    android_inbox_rebuild_image(package, 1u);
+    bundle_test_tree_digest(package, new_build);
+    assert(strcmp(old_build, new_build) != 0);
+    NkAndroidInboxReport report = assert_android_inbox_probe(inbox, destination, &game, save,
+                                                             NK_ANDROID_INBOX_DIFFERENT);
+    PlayerAndroidInboxNotice notice;
+    assert(player_android_inbox_notice(&game, &game, &report, false, &notice) && notice.replace);
+    assert(strcmp(notice.replace, NK_UI_EN_TITLE_INBOX_REPLACE) == 0 && !strstr(notice.replace, "Remove"));
+    /* Two entries of the disc share the package: no offer. */
+    assert(player_android_inbox_notice(&game, &game, &report, true, &notice) && !notice.replace);
+
+    /* Refusals leave the installed build, its identity record and the save as they were. */
+    char *image_bytes = NULL;
+    {
+        char image[NK_MAX_PATH + 128];
+        snprintf(image, sizeof(image), "%s/%s", package, ANDROID_DEMO_IMAGE);
+        image_bytes = read_text_file(image);
+        assert(image_bytes);
+        write_text_file(image, "damaged in the copy");
+        assert(!nk_launch_replace_android_package(inbox, destination, &game, reason, sizeof(reason)));
+        assert(strstr(reason, "The new build didn't pass the check, so your installed build was kept. ") ==
+                   reason && strlen(reason) > strlen(NK_UI_EN_ADAPTER_REPLACE_CHECK_FAILED));
+        bundle_test_tree_digest(installed, now);
+        assert(strcmp(now, old_build) == 0);
+        write_text_file(image, image_bytes);
+        free(image_bytes);
+    }
+    char *identity_bytes = read_text_file(inbox_identity);
+    assert(identity_bytes);
+    FILE *append = nk_fopen_utf8(inbox_identity, "ab");
+    assert(append && fputc('\n', append) != EOF && fclose(append) == 0);
+    assert(!nk_launch_replace_android_package(inbox, destination, &game, reason, sizeof(reason)));
+    bundle_test_tree_digest(installed, now);
+    assert(strcmp(now, old_build) == 0);
+    write_text_file(inbox_identity, identity_bytes);
+    free(identity_bytes);
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    /* The swap's own moves fail: the old build stays, or goes back, where it was. */
+    for (unsigned step = 1u; step <= 2u; ++step) {
+        nk_title_manifest_test_fail_android_replace_steps(step);
+        assert(!nk_launch_replace_android_package(inbox, destination, &game, reason, sizeof(reason)));
+        nk_title_manifest_test_fail_android_replace_steps(0u);
+        assert(strcmp(reason, NK_UI_EN_ADAPTER_REPLACE_KEPT) == 0);
+        bundle_test_tree_digest(installed, now);
+        assert(strcmp(now, old_build) == 0);
+        assert(android_staging_left(destination) == 0);
+    }
+    /* The new build's move fails and so does the old one's move back: the old build is never
+       deleted. It stays in the staging folder, without the staged copy of the new build, and
+       the reason names where; the inbox keeps the new build for Import. */
+    {
+        char leftover[NK_MAX_PATH * 2], kept_folder[NK_MAX_PATH * 2];
+        char expected[NK_MAX_PATH * 2 + 512], staged_copy[NK_MAX_PATH * 2 + 64];
+        nk_title_manifest_test_fail_android_replace_steps(2u | 4u);
+        assert(!nk_launch_replace_android_package(inbox, destination, &game, reason, sizeof(reason)));
+        nk_title_manifest_test_fail_android_replace_steps(0u);
+        assert(nk_platform_path_missing(installed));
+        const char *at = strstr(reason, destination);
+        const char *end = at ? strstr(at, "replaced") : NULL;
+        assert(end);
+        size_t length = (size_t)(end - at) + strlen("replaced");
+        assert(length > 9u && length < sizeof(leftover));
+        memcpy(leftover, at, length);
+        leftover[length] = '\0';
+        int written = snprintf(expected, sizeof(expected), NK_UI_EN_ADAPTER_REPLACE_LOST, leftover);
+        assert(written > 0 && (size_t)written < sizeof(expected) && strcmp(reason, expected) == 0);
+        bundle_test_tree_digest(leftover, now);
+        assert(strcmp(now, old_build) == 0);
+        bundle_test_tree_digest(package, now);
+        assert(strcmp(now, new_build) == 0);
+        /* The folder that holds it: the leftover without its separator and "replaced". */
+        assert(leftover[length - 9u] == '/' || leftover[length - 9u] == '\\');
+        memcpy(kept_folder, leftover, length - 9u);
+        kept_folder[length - 9u] = '\0';
+        written = snprintf(staged_copy, sizeof(staged_copy), "%s/packages/%s", kept_folder, disc);
+        assert(written > 0 && (size_t)written < sizeof(staged_copy));
+        assert(nk_platform_dir_exists(kept_folder) && nk_platform_path_missing(staged_copy));
+        /* The old build is put back by hand for the rest of the test. */
+        assert(nk_rename_utf8(leftover, installed) == 0);
+        assert(nk_platform_remove_tree(kept_folder, NULL));
+        bundle_test_tree_digest(installed, now);
+        assert(strcmp(now, old_build) == 0);
+    }
+#endif
+    fixture_sha_file(save, after);
+    assert(strcmp(after, save_before) == 0);
+    fixture_sha_file(identity, after);
+    assert(strcmp(after, identity_before) == 0);
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    /* Through the launch: Replace and play arms this one launch, which swaps the build in
+       before it validates the package; the inbox keeps its copy. */
+    PlayerApp *app = calloc(1u, sizeof(*app));
+    assert(app);
+    nk_library_init(&app->library);
+    assert(nk_library_add_or_update(&app->library, &game) == NK_OK);
+    GameRecord other_game = game;
+    snprintf(other_game.disc_id, sizeof(other_game.disc_id), "%s", "ULUS99997");
+    snprintf(other_game.iso_path, sizeof(other_game.iso_path), "%s", "another-game.iso");
+    assert(nk_library_add_or_update(&app->library, &other_game) == NK_OK);
+    player_app_sync_library(app);
+    assert(app->game_count == 2 && strcmp(app->games[0].disc_id, disc) == 0);
+    player_app_set_runtime_root(app, destination);
+    snprintf(app->player_version, sizeof(app->player_version), "test-player");
+    assert(!player_app_request_replace_and_play(app, 0)); /* no inbox on this host */
+    assert(!app->launch_replace_package[0]);
+    g_player_state_test_android_inbox = inbox;
+    PlayerLaunchWork *work = calloc(1u, sizeof(*work));
+    assert(work);
+    /* A plain Play leaves the installed build alone. */
+    player_app_request_launch(app, 0);
+    assert(player_app_launch_begin(app, 0, work) && !work->replace_android_package);
+    player_launch_work_run(work);
+    player_launch_work_release(work);
+    bundle_test_tree_digest(installed, now);
+    assert(strcmp(now, old_build) == 0);
+    /* Not offered, and nothing armed or asked for, while its launch would be dropped: a game
+       runs or is starting, or a build of this game runs. */
+    player_app_discard_launch_request(app);
+    for (int busy = 0; busy < 3; ++busy) {
+        app->is_game_running = busy == 0;
+        app->launch_pending = busy == 1;
+        app->build_session.is_building = busy == 2;
+        snprintf(app->build_session.disc_id, sizeof(app->build_session.disc_id), "%s", disc);
+        assert(!player_app_can_replace_and_play(app, 0));
+        assert(!player_app_request_replace_and_play(app, 0));
+        assert(!app->request_launch && !app->launch_replace_package[0]);
+    }
+    app->build_session.is_building = false;
+    assert(player_app_can_replace_and_play(app, 0));
+    /* Armed for this game: a launch of another one replaces nothing. */
+    memset(work, 0, sizeof(*work));
+    assert(player_app_request_replace_and_play(app, 0));
+    assert(player_app_launch_begin(app, 1, work) && !work->replace_android_package);
+    player_launch_work_release(work);
+    /* A refused replace starts nothing, and its card never says to import again. */
+    {
+        char image[NK_MAX_PATH + 128];
+        snprintf(image, sizeof(image), "%s/%s", package, ANDROID_DEMO_IMAGE);
+        image_bytes = read_text_file(image);
+        write_text_file(image, "damaged in the copy");
+        memset(work, 0, sizeof(*work));
+        assert(player_app_request_replace_and_play(app, 0));
+        assert(player_app_launch_begin(app, 0, work));
+        player_launch_work_run(work);
+        assert(work->failed_step == PLAYER_LAUNCH_STEP_PACKAGE && work->replace_refused &&
+               !work->installed_android_package);
+        uint64_t cache_generation = app->runtime_package_cache_generation;
+        assert(!player_app_launch_finish(app, work));
+        assert(app->active_view == VIEW_ERROR &&
+               strcmp(app->last_error.message, NK_UI_EN_ADAPTER_REPLACE_REFUSED) == 0);
+        assert(strstr(player_error_card_details(&app->last_error), "your installed build was kept"));
+        assert(app->runtime_package_cache_generation != cache_generation);
+        write_text_file(image, image_bytes);
+        free(image_bytes);
+        bundle_test_tree_digest(installed, now);
+        assert(strcmp(now, old_build) == 0);
+        bundle_test_tree_digest(package, now);
+        assert(strcmp(now, new_build) == 0);
+    }
+    memset(work, 0, sizeof(*work));
+    assert(player_app_request_replace_and_play(app, 0) && app->launch_replace_package[0]);
+    assert(player_app_launch_begin(app, 0, work) && work->replace_android_package);
+    assert(!app->launch_replace_package[0]); /* this launch only */
+    player_launch_work_run(work);
+    if (work->failed_step == PLAYER_LAUNCH_STEP_PACKAGE)
+        fprintf(stderr, "Replace and play: %s\n", work->package_error);
+    assert(work->failed_step != PLAYER_LAUNCH_STEP_PACKAGE && work->installed_android_package &&
+           !work->replace_refused);
+    player_launch_work_release(work);
+    free(work);
+    g_player_state_test_android_inbox = NULL;
+    free(app);
+#else
+    assert(nk_launch_replace_android_package(inbox, destination, &game, reason, sizeof(reason)));
+#endif
+    bundle_test_tree_digest(installed, now);
+    assert(strcmp(now, new_build) == 0);
+    bundle_test_tree_digest(package, now);
+    assert(strcmp(now, new_build) == 0);
+    assert(android_staging_left(destination) == 0); /* the old build went with it */
+    fixture_sha_file(save, after);
+    assert(strcmp(after, save_before) == 0);
+    fixture_sha_file(identity, after);
+    assert(strcmp(after, identity_before) == 0);
+    (void)assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_SAME);
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    /* Both moves succeed but the packages folder's sync fails: the reason says the new build is
+       in place, not that the installed one was kept. */
+    char newest[65];
+    android_inbox_rebuild_image(package, 2u);
+    bundle_test_tree_digest(package, newest);
+    assert(strcmp(newest, new_build) != 0);
+    nk_title_manifest_test_fail_android_replace_steps(8u);
+    assert(!nk_launch_replace_android_package(inbox, destination, &game, reason, sizeof(reason)));
+    nk_title_manifest_test_fail_android_replace_steps(0u);
+    assert(strcmp(reason, NK_UI_EN_ADAPTER_REPLACE_UNCONFIRMED) == 0);
+    bundle_test_tree_digest(installed, now);
+    assert(strcmp(now, newest) == 0);
+    fixture_sha_file(save, after);
+    assert(strcmp(after, save_before) == 0);
+    fixture_sha_file(identity, after);
+    assert(strcmp(after, identity_before) == 0);
+#endif
+    puts("[PLAYER_STATE_TEST] Android inbox Replace and play checks first and keeps the old build on refusal PASS");
+    assert(nk_platform_remove_tree(inbox, NULL));
+    assert(nk_platform_remove_tree(destination, NULL));
+    assert(nk_remove_utf8(iso) == 0 && nk_remove_utf8(seed) == 0);
+}
 
 static bool android_demo_listed(const PlayerApp *app, const char *disc) {
     for (int i = 0; i < app->showcase_count; i++) {
@@ -8960,6 +9359,8 @@ static void test_queue_start_during_setup(PlayerApp *app, const char *user_root,
             assert(nk_rename_utf8(hidden, cli) == 0);
         } else {
             assert(strcmp(app->last_error.error_code, "SPAWN_FAILED") == 0);
+            /* The queue's own Resume starts it again, not the card (#5056). */
+            assert(player_error_retry_label(&app->last_error) == NULL);
             assert(test_remove_tree(log_path));
         }
         assert(app->last_error.message[0] && app->last_error.recovery_action_label[0]);
@@ -9191,8 +9592,9 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
     app->active_view = VIEW_LIBRARY;
     app->last_error.error_code[0] = '\0';
 #if !defined(_WIN32) && !defined(_WIN64)
-    /* #4405 on Linux: BUILD PACKAGE for the paused queue's waiting game keeps its own card. */
-    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
+    /* #4405 on Linux: BUILD PACKAGE for the paused queue's waiting game keeps its own card.
+       The child runs until the cancel below, so it cannot end first (#5403). */
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "running");
     linux_tools_just_installed(app);
     assert(player_app_prereq_take_resume(app));
     assert(player_app_prereq_resume_build(app));
@@ -9466,6 +9868,47 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
     test_queue_start_during_setup(app, user_root, false, QUEUE_START_OK);
     test_queue_start_during_setup(app, user_root, false, QUEUE_START_NO_CLI);
     test_queue_start_during_setup(app, user_root, false, QUEUE_START_LOG_BLOCKED);
+    /* #5056: a build the player started whose builder can't be started offers Try again for
+       that game's own image, as its text says. Failing before: Back was the only button. */
+    {
+        char logs[NK_MAX_PATH];
+        char blocked[NK_MAX_PATH + 64];
+        assert(player_app_logs_dir(logs, sizeof(logs)));
+        /* The length is given, so an optimizing build does not report a possible cut. */
+        snprintf(blocked, sizeof(blocked), "%s%cbuild_%.*s.log", logs, sep,
+                 (int)sizeof(second->disc_id) - 1, second->disc_id);
+        assert(native_test_path_within(blocked, native_test_get_root()));
+        if (nk_platform_file_exists(blocked)) assert(nk_remove_utf8(blocked) == 0);
+        assert(nk_platform_mkdir_p(blocked));
+        write_tree_file(blocked, "blocker", "fixture");
+        player_app_set_view(app, VIEW_LIBRARY);
+        assert(!player_app_start_package_build(app, 3));
+        assert(strcmp(app->last_error.error_code, "SPAWN_FAILED") == 0);
+        assert(player_error_retry_label(&app->last_error) != NULL);
+        assert(app->last_error.retry == PLAYER_ERROR_RETRY_BUILD);
+        assert(strcmp(app->last_error.subject_disc_id, app->games[3].disc_id) == 0);
+        assert(strcmp(app->last_error.subject_iso_path, app->games[3].iso_path) == 0);
+        /* A build for Android stopped the same way (its log has its own name) offers none:
+           Try again would start the build for this PC. */
+        assert(test_remove_tree(blocked));
+        snprintf(blocked, sizeof(blocked), "%s%cbuild_%.*s_android.log", logs, sep,
+                 (int)sizeof(second->disc_id) - 1, second->disc_id);
+        if (nk_platform_file_exists(blocked)) assert(nk_remove_utf8(blocked) == 0);
+        assert(nk_platform_mkdir_p(blocked));
+        write_tree_file(blocked, "blocker", "fixture");
+        memset(&app->android_export, 0, sizeof(app->android_export));
+        snprintf(app->android_export.apk_path, sizeof(app->android_export.apk_path),
+                 "%s%cretry-fixture.apk", user_root, sep);
+        write_text_file(app->android_export.apk_path, "fixture\n");
+        memset(&app->last_error, 0, sizeof(app->last_error));
+        assert(!player_app_start_android_export(app, 3));
+        assert(strcmp(app->last_error.error_code, "SPAWN_FAILED") == 0);
+        assert(player_error_retry_label(&app->last_error) == NULL);
+        assert(nk_remove_utf8(app->android_export.apk_path) == 0);
+        memset(&app->android_export, 0, sizeof(app->android_export));
+        assert(test_remove_tree(blocked));
+        player_app_set_view(app, VIEW_LIBRARY);
+    }
 #if defined(_WIN32) || defined(_WIN64)
     test_queue_start_during_setup(app, user_root, true, QUEUE_START_OK);
     test_queue_start_during_setup(app, user_root, true, QUEUE_START_NO_CLI);
@@ -10124,8 +10567,10 @@ static void assert_tools_refused_with(const PlayerApp *app, const char *message)
     assert(app->active_view == VIEW_ERROR);
     assert(strcmp(app->last_error.error_code, "TOOLS_IN_USE") == 0);
     assert(strcmp(app->last_error.message, message) == 0);
-    assert(app->last_error.return_view == VIEW_SETTINGS);
-    assert(!strstr(message, "Pause") || player_app_build_queue_offers_pause(app));
+    /* The queue card goes back to the library, where its Queue button is (#5054). */
+    bool queue_card = strstr(message, "pause it") != NULL;
+    assert(app->last_error.return_view == (queue_card ? VIEW_LIBRARY : VIEW_SETTINGS));
+    assert(!queue_card || player_app_build_queue_offers_pause(app));
 }
 
 /* The queue as it was before a case that left it stuck on a game gone from the library
@@ -10226,9 +10671,9 @@ static void test_rebuild_now_keeps_its_image(PlayerApp *app, const char *user_ro
 }
 
 static void test_remove_tools_between_queued_builds(PlayerApp *app, const char *user_root) {
-    static const char *const refused =
-        "There are games in the build queue. Pause the queue before removing the build "
-        "tools.";
+    /* #5054: Settings has no Queue button, so the card names the library's and goes back
+       there. Failing before: "Pause the queue" with only Back to settings. */
+    static const char *const refused = NK_UI_STR(SETTINGS_REMOVE_TOOLS_QUEUE);
 #if defined(_WIN32) || defined(_WIN64)
     static const char *const paused_notice =
         "Build tools removed. The queue's next build looks for tools again and may ask to "
@@ -10295,6 +10740,8 @@ static void test_remove_tools_between_queued_builds(PlayerApp *app, const char *
     assert(app->active_view == VIEW_ERROR);
     assert(strcmp(app->last_error.error_code, "TOOLS_IN_USE") == 0);
     assert(strcmp(app->last_error.message, refused) == 0);
+    assert(app->last_error.return_view == VIEW_LIBRARY &&
+           strcmp(app->last_error.recovery_action_label, "Back to library") == 0);
     assert(app->build_session.is_building && nk_platform_file_exists(marker));
     app->active_view = VIEW_LIBRARY;
     app->last_error.error_code[0] = '\0';
@@ -10331,7 +10778,7 @@ static void test_remove_tools_between_queued_builds(PlayerApp *app, const char *
         assert(app->active_view == VIEW_ERROR);
         assert(strcmp(app->last_error.error_code, "TOOLS_IN_USE") == 0);
         assert(strcmp(app->last_error.message, refused) == 0);
-        assert(app->last_error.return_view == VIEW_SETTINGS);
+        assert(app->last_error.return_view == VIEW_LIBRARY);
         assert(!app->settings_notice[0] && nk_platform_file_exists(marker));
         app->active_view = VIEW_LIBRARY;
         app->last_error.error_code[0] = '\0';
@@ -10416,8 +10863,9 @@ static void test_remove_tools_between_queued_builds(PlayerApp *app, const char *
        terminate wait (stop_pending, as test_package_builder.c drives with a real child).
        The queue waits for it, then starts the next game by itself: no card, no Resume.
        Failing before: the step tried the next game at once, the start guard refused it
-       ("start the build again"), and the queue paused until Resume. */
-    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
+       ("start the build again"), and the queue paused until Resume.
+       The child runs until the cancel below, so it cannot end first (#5403). */
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "running");
     for (size_t i = 0; i < sizeof(discs) / sizeof(discs[0]); i++) {
         snprintf(path, sizeof(path), "%s%cpackages%c%s", user_root, sep, sep, discs[i]);
         if (nk_platform_dir_exists(path)) assert(test_remove_tree(path));
@@ -10475,14 +10923,13 @@ static void test_remove_tools_between_queued_builds(PlayerApp *app, const char *
         memcpy(first_disc, first->disc_id, sizeof(first_disc));
 
         /* (a) One queued game: its build ended, and the game left the library while its
-           package check was outstanding. That check cannot settle it (#4485), so the queue
-           keeps it as building, but its screen lists no game and offers no Pause, and the
-           queue builds nothing more. The tools go. Failing before: the card said to pause
-           the queue, and the queue screen had no Pause. */
+           package check was outstanding. No check can settle it, so the queue's next step
+           drops it (#4485): the queue is over, its screen offers no Pause, and the tools go. */
         for (int twice = 0; twice < 2; twice++) {
-            /* (b) The same with a second game behind it: that one is listed and would start
-               next, so the card names Pause, which the screen offers; once paused, the
-               tools go, and the notice names what the queue's next build will need. */
+            /* (b) The same with a second game behind it: the same step starts that game, so
+               the card names Pause, which the screen offers, and after Pause the build. */
+            static const char retired[] = "no matching card for the package check";
+            size_t retired_before = dev_log_count(app, retired);
             nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "success");
             for (size_t i = 0; i < sizeof(discs) / sizeof(discs[0]); i++) {
                 snprintf(path, sizeof(path), "%s%cpackages%c%s", user_root, sep, sep, discs[i]);
@@ -10501,31 +10948,35 @@ static void test_remove_tools_between_queued_builds(PlayerApp *app, const char *
             assert(player_app_build_queue_offers_pause(app));
             snprintf(first->disc_id, sizeof(first->disc_id), "ULUS90003");
             player_app_rebuild_queue_step(app);
-            assert(queue->active && queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
-            assert(player_app_build_queue_entry_game(app, 0) < 0);
+            assert(dev_log_count(app, retired) == retired_before + 1u);
             if (!twice) {
+                assert(!queue->active && queue->count == 0);
                 assert(!player_app_build_queue_offers_pause(app));
                 remove_tools_from_queue_case(app, scratch, scratch_marker);
                 assert_tools_removed_notice_shown(app, "Build tools removed. The next build asks before downloading them again.");
                 assert(!nk_platform_file_exists(scratch_marker));
             } else {
-                assert(player_app_build_queue_entry_game(app, 1) == 3);
+                assert(queue->active && queue->count == 1 &&
+                       queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
+                assert(player_app_build_queue_entry_game(app, 0) == 3);
+                assert(app->build_session.is_building && player_app_rebuild_queue_owns_build(app));
                 app->active_view = VIEW_CONFIRM_REMOVE_TOOLS;
                 player_app_remove_prerequisites(app);
                 assert_tools_refused_with(app, refused);
-                assert(nk_platform_file_exists(marker));
                 assert(player_app_build_queue_pause(app));
-                remove_tools_from_queue_case(app, scratch, scratch_marker);
-                assert(!nk_platform_file_exists(scratch_marker));
-                assert_tools_removed_notice_shown(app, paused_notice);
+                app->active_view = VIEW_CONFIRM_REMOVE_TOOLS;
+                player_app_remove_prerequisites(app);
+                assert_tools_refused_with(app, wait_package);
+                assert(nk_platform_file_exists(marker));
+                poll_player_package_build_to_terminal(app);
             }
             memcpy(first->disc_id, first_disc, sizeof(first_disc));
             reset_build_queue(app, queue_path);
             app->active_view = VIEW_LIBRARY;
             app->last_error.error_code[0] = '\0';
         }
-        printf("[PLAYER_STATE_TEST] a queued game that left the library during its check: "
-               "the card names Pause only while the queue screen offers it PASS\n");
+        printf("[PLAYER_STATE_TEST] a queued game that left the library during its check "
+               "leaves the queue, and the tools card follows the queue PASS\n");
 
         /* (c) The queue's one game builds and leaves the library: the screen lists nothing,
            and nothing starts after this build, so the card says to wait for it. Failing
@@ -11000,6 +11451,273 @@ static void test_outdated_packages_rebuild(PlayerApp *app, const char *user_root
     memset(&app->outdated, 0, sizeof(app->outdated));
     memset(&app->rebuild_queue, 0, sizeof(app->rebuild_queue));
     app->settings_path[0] = '\0';
+}
+
+#if !defined(__ANDROID__)
+typedef enum {
+    CHECK_MOVED, CHECK_SIBLING, CHECK_OLD_SIBLING, CHECK_VARIANT, CHECK_IDENTITY, CHECK_REPLACED,
+    CHECK_HELD, CHECK_LAST, CHECK_HELD_LAST, CHECK_REMOVED
+} QueueCheckCase;
+
+/* The build queue's game leaves the library, moves or gets a second image while its finished
+   build's package check is outstanding (#4485). Taking the check and the generation a worker
+   carries are the calls of the player loop (main.c); no worker runs here. */
+static void test_queue_check_case(const char *root, QueueCheckCase scenario) {
+    PlayerApp *app = calloc(1, sizeof(*app));
+    assert(app);
+    char path[NATIVE_TEST_PATH_MAX];
+    const char sep = nk_platform_path_separator();
+    snprintf(app->runtime_root, sizeof(app->runtime_root), "%s", root);
+    snprintf(app->install_root, sizeof(app->install_root), "%s", root);
+    nk_library_init(&app->library);
+    snprintf(path, sizeof(path), "%s%clibrary.json", root, sep);
+    assert(strlen(path) < sizeof(app->library.library_path));
+    memcpy(app->library.library_path, path, strlen(path) + 1u);
+    static const char *const ids[] = {"TEST00071", "TEST00072"};
+    for (int i = 0; i < 2; ++i) {
+        GameRecord game = {0};
+        snprintf(game.disc_id, sizeof(game.disc_id), "%s", ids[i]);
+        snprintf(game.title_name, sizeof(game.title_name), "Check %d", i);
+        snprintf(game.title_id, sizeof(game.title_id), "experimental-test0007%d", i + 1);
+        snprintf(game.selected_executable, sizeof(game.selected_executable), "EBOOT.BIN");
+        snprintf(path, sizeof(path), "%s%c%d.iso", root, sep, i);
+        assert(strlen(path) < sizeof(game.iso_path));
+        memcpy(game.iso_path, path, strlen(path) + 1u);
+        write_player_package_preflight_iso(path, ids[i], game.title_name, false);
+        game.iso_size_bytes = (uint64_t)nk_platform_get_file_size(path);
+        game.is_experimental = true;
+        game.executable_eboot_kind = NK_ISO_EXEC_MIPS_ELF32;
+        game.executable_selection = NK_ISO_EXEC_SELECTION_EBOOT;
+        write_experimental_profile_fixture(root, ids[i], game.title_id, "EBOOT.BIN", FIXTURE_SHA256);
+        assert(nk_library_add_or_update(&app->library, &game) == NK_OK);
+    }
+    assert(nk_library_save(&app->library, app->library.library_path) == NK_OK);
+    player_app_sync_library(app);
+    player_app_set_view(app, VIEW_LIBRARY);
+    GameRecord other = app->games[player_app_find_game_by_disc_id(app, ids[0])];
+    assert(nk_shared_path_join(other.iso_path, sizeof(other.iso_path), root, "other.iso", sep,
+                               NK_SHARED_PATH_JOIN_ALWAYS, NK_SHARED_PATH_REQUIRE_FIT));
+    bool last = scenario == CHECK_LAST || scenario == CHECK_HELD_LAST;
+    int queued = last ? 1 : 2;
+    for (int i = 0; i < queued; ++i)
+        assert(player_app_build_queue_add(app, player_app_find_game_by_disc_id(app, ids[i])));
+    if (scenario == CHECK_OLD_SIBLING) {
+        /* The second image is there before the build starts. */
+        write_player_package_preflight_iso(other.iso_path, ids[0], other.title_name, false);
+        assert(nk_library_add_or_update(&app->library, &other) == NK_OK);
+        assert(nk_library_save(&app->library, app->library.library_path) == NK_OK);
+        player_app_sync_library(app);
+        assert(player_app_count_games_with_disc_id(app, ids[0]) == 2);
+    }
+    player_app_rebuild_queue_step(app);
+    assert(player_app_rebuild_queue_owns_build(app) && app->build_session.is_building);
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete && !app->build_session.is_failed);
+    uint64_t first = app->build_session.session_generation;
+    int index = player_app_find_game_by_image(app, ids[0], app->build_session.iso_path);
+    assert(index >= 0);
+    GameRecord checked = app->games[index];
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    /* The launcher's one-shot record of the session whose check it took (main.c). */
+    char taken_disc[MAX_DISC_ID_LEN] = "";
+    uint64_t taken = 0;
+    int card = -1;
+    const char *removed = "TEST00071: no matching card for the package check";
+    if (scenario == CHECK_VARIANT) {
+        /* PLAY selects another package before the check is taken. The queue's check names
+           the package it built (#4880), so the game keeps the check and its place. */
+        GameRecord target;
+        snprintf(app->games[index].enhancement_package_id,
+                 sizeof(app->games[index].enhancement_package_id), "other");
+        assert(player_app_take_build_check(app, taken_disc, &taken, &card) && card == index);
+        assert(player_app_build_check_generation(app, index) == first);
+        assert(player_app_rebuild_check_target(app, index, &target) &&
+               target.enhancement_package_id[0] == '\0');
+        player_app_rebuild_queue_step(app);
+        assert(dev_log_count(app, removed) == 0 && queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
+        /* So does a build from the game's own page: the game is still in the library, so its
+           finished build must not end in the card for one that is not. */
+        app->games[index].enhancement_package_id[0] = '\0';
+        app->rebuild_queue.active = false;
+        assert(player_app_start_package_build(app, index) && app->build_session.is_building);
+        poll_player_package_build_to_terminal(app);
+        assert(player_app_build_ready_for_check(app) && !player_app_rebuild_queue_owns_build(app));
+        snprintf(app->games[index].enhancement_package_id,
+                 sizeof(app->games[index].enhancement_package_id), "other");
+        assert(player_app_take_build_check(app, taken_disc, &taken, &card) && card == index);
+        assert(player_app_build_check_generation(app, index) ==
+               app->build_session.session_generation);
+        app->games[index].enhancement_package_id[0] = '\0';
+        assert(player_app_build_check_card(app) == index);
+        free(app);
+        return;
+    } else {
+        GameRecord *game = &app->games[index];
+        if (scenario == CHECK_IDENTITY) {
+            /* The entry was saved without its executable, which the build bound (#1276). */
+            app->build_check_game.selected_executable[0] = '\0';
+            game->selected_executable[0] = '\0';
+        }
+        assert(player_app_take_build_check(app, taken_disc, &taken, &card) && card == index);
+        if (scenario == CHECK_IDENTITY) {
+            assert(strcmp(game->selected_executable, "EBOOT.BIN") == 0);
+            /* The launcher can also have adopted it before the check is taken. */
+            app->build_check_game.selected_executable[0] = '\0';
+            assert(player_app_build_check_card(app) == index);
+            app->build_check_game = *game;
+            snprintf(game->title_id, sizeof(game->title_id), "experimental-other");
+            assert(player_app_build_check_card(app) < 0);
+            *game = app->build_check_game;
+            /* A content hash decides over the path: another disc in the same place is not the
+               build's game, and the same disc elsewhere is, even beside a second image. */
+            snprintf(app->build_check_game.content_sha1, sizeof(app->build_check_game.content_sha1),
+                     "0123456789012345678901234567890123456789");
+            snprintf(game->content_sha1, sizeof(game->content_sha1),
+                     "9876543210987654321098765432109876543210");
+            assert(player_app_build_check_card(app) < 0);
+            memcpy(game->content_sha1, app->build_check_game.content_sha1,
+                   sizeof(game->content_sha1));
+            memcpy(game->iso_path, other.iso_path, sizeof(game->iso_path));
+            app->build_check_had_siblings = true;
+            assert(player_app_build_check_card(app) == index);
+            *game = checked;
+            app->build_check_game = checked;
+            app->build_check_had_siblings = false;
+        }
+        assert(taken == first && player_app_build_check_generation(app, index) == first);
+        player_app_rebuild_queue_step(app);
+        assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
+        if (scenario == CHECK_MOVED) {
+            /* With the old file gone, the library replaces the sole unhashed card. */
+            assert(nk_rename_utf8(checked.iso_path, other.iso_path) == 0);
+            assert(nk_library_add_or_update(&app->library, &other) == NK_OK);
+            player_app_sync_library(app);
+            int moved = player_app_find_game_by_image(app, ids[0], other.iso_path);
+            assert(moved >= 0 && player_app_count_games_with_disc_id(app, ids[0]) == 1);
+            player_app_rebuild_queue_step(app);
+            assert(player_app_rebuild_queue_owns_build(app) && queue->build_generation == first);
+            /* The worker took the game at its old path; its result is the moved card's. */
+            assert(player_app_find_package_card(app, &checked) == moved);
+            assert(player_app_build_check_card(app) == moved &&
+                   player_app_build_check_generation(app, moved) == first);
+            player_app_rebuild_queue_build_checked(app, true);
+            assert(queue->entries[0].state == PLAYER_REBUILD_DONE);
+            assert(!player_app_build_check_outstanding(app));
+        } else {
+            if (scenario == CHECK_HELD || scenario == CHECK_HELD_LAST) assert(player_app_build_queue_pause(app));
+            if (scenario == CHECK_SIBLING) {
+                /* Both files exist. The sibling shares the package, but never owned the build. */
+                write_player_package_preflight_iso(other.iso_path, ids[0], other.title_name, false);
+                assert(nk_library_add_or_update(&app->library, &other) == NK_OK);
+                assert(nk_library_save(&app->library, app->library.library_path) == NK_OK);
+                player_app_sync_library(app);
+                int sibling = player_app_find_game_by_image(app, ids[0], other.iso_path);
+                assert(sibling >= 0 && player_app_count_games_with_disc_id(app, ids[0]) == 2);
+                assert(player_app_build_check_generation(app, sibling) == 0);
+            }
+            assert(player_app_remove_game(app, player_app_find_package_card(app, &checked)));
+            if (scenario == CHECK_REPLACED) {
+                /* One disc match remains, but the other file runs another executable. */
+                snprintf(other.selected_executable, sizeof(other.selected_executable), "BOOT.BIN");
+                assert(nk_library_add_or_update(&app->library, &other) == NK_OK);
+                player_app_sync_library(app);
+                int replacement = player_app_find_game_by_disc_id(app, ids[0]);
+                assert(replacement >= 0 && !player_game_same_package(&checked, &app->games[replacement]));
+                assert(player_app_build_check_generation(app, replacement) == 0);
+            }
+            if (scenario == CHECK_SIBLING || scenario == CHECK_OLD_SIBLING) {
+                /* The worker's result would find the sibling's card: it is not the build's. */
+                int sibling = player_app_find_package_card(app, &checked);
+                assert(sibling >= 0 && player_app_build_check_generation(app, sibling) == 0);
+            }
+            assert(!player_app_build_check_outstanding(app));
+        }
+    }
+    player_app_rebuild_queue_step(app);
+    if (scenario != CHECK_MOVED) {
+        assert(dev_log_count(app, removed) == 1);
+        assert(!player_app_rebuild_entry(app, &checked));
+    }
+    if (last) assert(!queue->active && !queue->held && queue->count == 0);
+    if (scenario == CHECK_HELD || last) {
+        /* No new session has replaced A. Re-add its disc before the old worker
+           returns, then run an ordinary scan of the new card. */
+        assert(nk_library_add_or_update(&app->library, &other) == NK_OK);
+        player_app_sync_library(app);
+        int added = player_app_find_game_by_image(app, ids[0], other.iso_path);
+        assert(added >= 0);
+        player_app_set_view(app, VIEW_SETTINGS);
+        /* The session is taken once; neither the late worker nor a scan of the new card
+           reports for it, and the retired check holds no queue. */
+        assert(!player_app_take_build_check(app, taken_disc, &taken, &card));
+        assert(player_app_find_package_card(app, &checked) == added);
+        assert(player_app_build_check_generation(app, added) == 0);
+        assert(player_app_build_check_card(app) < 0 && !player_app_build_check_outstanding(app));
+        player_app_rebuild_queue_step(app);
+        assert(app->active_view == VIEW_SETTINGS && !app->last_error.error_code[0]);
+        assert(dev_log_count(app, removed) == 1 && !player_app_rebuild_entry(app, &other));
+        assert(app->build_session.session_generation == first && !app->build_session.is_building);
+        if (last) {
+            assert(!queue->active);
+            free(app);
+            return;
+        }
+        assert(player_app_build_queue_held(app) && queue->count == 1);
+        assert(queue->entries[0].state == PLAYER_REBUILD_PENDING);
+        assert(player_app_build_queue_resume(app));
+        player_app_rebuild_queue_step(app);
+    }
+    assert(queue->count > 0 && queue->entries[queue->count - 1].state == PLAYER_REBUILD_ACTIVE);
+    assert(app->build_session.is_building && player_app_rebuild_queue_owns_build(app));
+    assert(app->build_session.session_generation != first);
+    assert(strcmp(app->build_session.disc_id, ids[1]) == 0);
+    poll_player_package_build_to_terminal(app);
+    player_app_rebuild_queue_build_checked(app, false);
+    assert(!queue->active);
+    free(app);
+}
+#endif
+
+static void test_queue_removed_during_check(const char *self) {
+#if !defined(__ANDROID__)
+    char root[NK_MAX_PATH], tools[NK_MAX_PATH];
+    const char sep = nk_platform_path_separator();
+    assert(nk_shared_path_join(root, sizeof(root), native_test_get_root(), "queue-check", sep,
+                               NK_SHARED_PATH_JOIN_ALWAYS, NK_SHARED_PATH_REQUIRE_FIT));
+    assert(nk_shared_path_join(tools, sizeof(tools), root, "tools", sep,
+                               NK_SHARED_PATH_JOIN_ALWAYS, NK_SHARED_PATH_REQUIRE_FIT));
+    write_tree_file(root, "tools/nk_cli.py", "# synthetic CLI\n");
+#if defined(_WIN32) || defined(_WIN64)
+    write_tree_file(tools, "gcc.exe", "gcc");
+    write_tree_file(tools, "mingw32-make.exe", "make");
+#else
+    write_tree_file(tools, "gcc", "gcc");
+    write_tree_file(tools, "make", "make");
+#endif
+    bool had_path, had_python, had_mode, had_install;
+    char *old_path = capture_environment_value("PATH", &had_path);
+    char *old_python = capture_environment_value("PYTHON", &had_python);
+    char *old_mode = capture_environment_value("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", &had_mode);
+    char *old_install = capture_environment_value("NK_INSTALL_ROOT", &had_install);
+    nk_ps_set_env("NK_INSTALL_ROOT", NULL);
+    nk_ps_set_env("PATH", tools);
+    nk_ps_set_env("PYTHON", self);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
+    for (int scenario = CHECK_MOVED; scenario <= CHECK_REMOVED; ++scenario)
+        test_queue_check_case(root, (QueueCheckCase)scenario);
+    restore_environment_value("PATH", old_path, had_path);
+    restore_environment_value("PYTHON", old_python, had_python);
+    restore_environment_value("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", old_mode, had_mode);
+    restore_environment_value("NK_INSTALL_ROOT", old_install, had_install);
+    free(old_path);
+    free(old_python);
+    free(old_mode);
+    free(old_install);
+    puts("[PLAYER_STATE_TEST] removal during validation starts the next queued game PASS");
+#else
+    (void)self;
+    puts("SKIP queue removal needs a desktop build child");
+#endif
 }
 
 /* Start one build of `mode` (player_state_package_builder_child) through
@@ -12800,6 +13518,212 @@ static void test_tree_helpers_walk_a_deep_tree(void) {
     printf("PASS: tree size and removal walk a 48-level tree and keep the named child\n");
 }
 
+/* A second name (hard link) for the file at from. */
+static void removal_test_link(const char *from, const char *to) {
+#if defined(_WIN32) || defined(_WIN64)
+    WCHAR wfrom[NK_MAX_PATH * 2], wto[NK_MAX_PATH * 2];
+    assert(MultiByteToWideChar(CP_UTF8, 0, from, -1, wfrom, NK_MAX_PATH * 2) > 0);
+    assert(MultiByteToWideChar(CP_UTF8, 0, to, -1, wto, NK_MAX_PATH * 2) > 0);
+    assert(CreateHardLinkW(wto, wfrom, NULL));
+#else
+    assert(link(from, to) == 0);
+#endif
+}
+
+/* #4557: a file with two names takes its space once. The package build shares a
+   package's files with its cache entry by hard link, and the copied disc files hold
+   the disc image as a hard link of the user's own. Remove shows only what deleting
+   frees: nothing for a file the user's image or another game also names, and a file
+   that also lies in the disc copy under that choice. */
+static void test_hard_links_count_once(void) {
+    char root[NK_MAX_PATH], sub[NK_MAX_PATH * 2], first[NK_MAX_PATH * 2];
+    char second[NK_MAX_PATH * 2], other[NK_MAX_PATH * 2], name[NK_MAX_PATH * 2];
+    char target[NK_MAX_PATH * 2];
+    uint64_t bytes = 0u;
+    RemovalFixture f;
+    PlayerRemovalPlan plan;
+    PlayerApp *app;
+    char error[NK_MAX_PATH + 128];
+
+    removal_test_path(root, sizeof(root), native_test_get_root(), "links4557", NULL, NULL);
+    removal_test_path(sub, sizeof(sub), root, "sub", NULL, NULL);
+    removal_test_tree(root, "a.bin", 64);
+    removal_test_tree(sub, "c.bin", 5);
+    removal_test_path(first, sizeof(first), root, "a.bin", NULL, NULL);
+    removal_test_path(second, sizeof(second), sub, "b.bin", NULL, NULL);
+    removal_test_link(first, second);
+    assert(nk_platform_tree_size(root, NULL, &bytes) && bytes == 69u);
+    assert(nk_platform_tree_size(root, "sub", &bytes) && bytes == 64u);
+    {
+        /* Each walk is tagged, and the names are all kept for a copy's size. */
+        NkTreeTally tally;
+        memset(&tally, 0, sizeof(tally));
+        tally.want_links = true;
+        assert(nk_platform_tree_tally(&tally, root, "sub", 0u));
+        assert(nk_platform_tree_tally(&tally, sub, NULL, 1u));
+        assert(tally.name_bytes == 64u + 64u + 5u);
+        assert(!nk_platform_tree_tally(&tally, root, NULL, 32u));
+        assert(tally.name_bytes == 64u + 64u + 5u);
+        nk_platform_tree_tally_free(&tally);
+    }
+    assert(nk_platform_remove_tree(root, NULL));
+
+    removal_fixture_make(&f, "RMV04557");
+    /* The package's file and its cache entry's: one file. */
+    removal_test_path(first, sizeof(first), f.package, "package.json", NULL, NULL);
+    removal_test_path(second, sizeof(second), f.cache_packages, "package.json", NULL, NULL);
+    removal_test_link(first, second);
+    /* The copied disc files' image is the user's own disc image. */
+    removal_test_path(name, sizeof(name), f.games, "game.iso", NULL, NULL);
+    removal_test_link(f.iso, name);
+    /* A file of the disc copy the copied disc files also hold. */
+    removal_test_path(first, sizeof(first), f.discs, "expanded.iso", NULL, NULL);
+    removal_test_path(name, sizeof(name), f.games, "expanded.iso", NULL, NULL);
+    removal_test_link(first, name);
+    /* A file another game's build cache also holds. */
+    removal_test_path(other, sizeof(other), f.build_root, "cache", "packages", "RMV01305");
+    removal_test_tree(other, "shared.bin", 50);
+    removal_test_path(target, sizeof(target), other, "shared.bin", NULL, NULL);
+    removal_test_path(name, sizeof(name), f.package, "shared.bin", NULL, NULL);
+    removal_test_link(target, name);
+
+    app = removal_test_app(&f, "RMV04557");
+    assert(player_app_plan_game_removal(app, 0, &plan));
+    assert(plan.kind_bytes[PLAYER_REMOVAL_PACKAGE] == 3000u);
+    assert(plan.kind_bytes[PLAYER_REMOVAL_BUILD_CACHE] == 300u);
+    assert(plan.kind_bytes[PLAYER_REMOVAL_EXTRACTED] == 1007u);
+    assert(plan.has_saves && plan.saves_bytes == 42u);
+    assert(plan.has_disc_copy && plan.disc_copy_bytes == 20u);
+
+    assert(player_app_remove_game_and_data(app, 0,
+                                           PLAYER_REMOVE_ALSO_SAVES | PLAYER_REMOVE_ALSO_DISC_COPY,
+                                           error, sizeof(error)));
+    assert(nk_platform_file_exists(f.iso) && nk_platform_file_exists(target));
+    assert(nk_platform_remove_tree(other, NULL));
+    remove(app->library.library_path);
+    free(app);
+    printf("PASS: a hard-linked file counts once, and only where deleting frees it\n");
+}
+
+/* Each file the tally reports was met by walk 0 alone, under every name it has. */
+static void tally_test_sum(uint64_t bytes, uint32_t walks, bool every_name, void *ctx) {
+    assert(walks == 1u && every_name);
+    *(uint64_t *)ctx += bytes;
+}
+
+#if defined(_WIN32) || defined(_WIN64)
+/* Marks path (a file, or an empty folder) for deletion and keeps it open, as another
+   program deleting it does: its folder still lists it, but nothing can open it until
+   tally_test_release takes the mark off again. */
+static HANDLE tally_test_delete_pending(const char *path) {
+    WCHAR wide[NK_MAX_PATH * 3];
+    FILE_DISPOSITION_INFO pending = {TRUE};
+    HANDLE handle, probe;
+    assert(MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, NK_MAX_PATH * 3) > 0);
+    handle = CreateFileW(wide, DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    assert(handle != INVALID_HANDLE_VALUE);
+    assert(SetFileInformationByHandle(handle, FileDispositionInfo, &pending, sizeof(pending)));
+    /* The open the tally makes for a file's number of names is refused now. */
+    probe = CreateFileW(wide, FILE_READ_ATTRIBUTES,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                        NULL);
+    assert(probe == INVALID_HANDLE_VALUE);
+    return handle;
+}
+
+/* Takes the mark off and closes the handle: the entry stays, and the tree removal at
+   the end deletes it as it does any other. */
+static void tally_test_release(HANDLE handle) {
+    FILE_DISPOSITION_INFO kept = {FALSE};
+    assert(SetFileInformationByHandle(handle, FileDispositionInfo, &kept, sizeof(kept)));
+    assert(CloseHandle(handle));
+}
+#endif
+
+/* #4557 review: the Remove plan's tally keeps what it can read. Windows opens each file
+   for its number of names; a file that open refuses (another program is deleting it)
+   still counts as the listing sized it, so the folder's figure is not lost for it. A
+   folder the tally cannot list fails its walk, and that walk keeps nothing of itself
+   while the walks before it stay. */
+static void test_tree_tally_keeps_what_it_can_read(void) {
+    char root[NK_MAX_PATH], dir[NK_MAX_PATH * 2];
+    NkTreeTally tally;
+    uint64_t kept_bytes, counted = 0u;
+    size_t kept_count;
+    bool rolled_back = false;
+
+    removal_test_path(root, sizeof(root), native_test_get_root(), "tally4557", NULL, NULL);
+    removal_test_path(dir, sizeof(dir), root, "kept", NULL, NULL);
+    removal_test_tree(dir, "kept.bin", 5);
+    memset(&tally, 0, sizeof(tally));
+    tally.want_links = true;
+#if defined(_WIN32) || defined(_WIN64)
+    {
+        char held_path[NK_MAX_PATH * 3];
+        HANDLE held;
+        removal_test_tree(dir, "held.bin", 7);
+        removal_test_path(held_path, sizeof(held_path), dir, "held.bin", NULL, NULL);
+        held = tally_test_delete_pending(held_path);
+        assert(nk_platform_tree_tally(&tally, dir, NULL, 0u));
+        tally_test_release(held);
+    }
+    kept_bytes = 5u + 7u;
+#else
+    assert(nk_platform_tree_tally(&tally, dir, NULL, 0u));
+    kept_bytes = 5u;
+#endif
+    assert(tally.name_bytes == kept_bytes);
+    kept_count = tally.count;
+
+    /* Listing order differs by file system (by name, by a hash of it, as made), so two
+       folders hold the same two names with the roles swapped, made in opposite orders:
+       in one of them the walk adds the file before it meets the folder it cannot list,
+       and the failed walk must take that name out again. */
+    for (int swap = 0; swap < 2; ++swap) {
+        char walk_root[NK_MAX_PATH * 2], locked[NK_MAX_PATH * 3];
+        const char *file_name = swap ? "y1" : "x1";
+        bool refused;
+        removal_test_path(walk_root, sizeof(walk_root), root, swap ? "b" : "a", NULL, NULL);
+        removal_test_path(locked, sizeof(locked), walk_root, swap ? "x1" : "y1", NULL, NULL);
+        if (!swap) removal_test_tree(walk_root, file_name, 3);
+        assert(nk_platform_mkdir_p(locked));
+        if (swap) removal_test_tree(walk_root, file_name, 3);
+#if defined(_WIN32) || defined(_WIN64)
+        HANDLE held = tally_test_delete_pending(locked);
+        refused = true;
+#else
+        /* Mode 0 through one descriptor; a superuser lists the folder anyway. */
+        int locked_fd = open(locked, O_RDONLY | O_DIRECTORY);
+        DIR *probe;
+        assert(locked_fd >= 0 && fchmod(locked_fd, 0) == 0);
+        probe = opendir(locked);
+        refused = probe == NULL;
+        if (probe) assert(closedir(probe) == 0);
+#endif
+        if (refused) {
+            assert(!nk_platform_tree_tally(&tally, walk_root, NULL, 1u));
+            assert(tally.count == kept_count && tally.name_bytes == kept_bytes);
+            rolled_back = true;
+        }
+#if defined(_WIN32) || defined(_WIN64)
+        tally_test_release(held);
+#else
+        assert(fchmod(locked_fd, 0700) == 0 && close(locked_fd) == 0);
+#endif
+    }
+    if (!rolled_back)
+        printf("SKIP: this host lists a mode-0 folder (superuser), so a failed walk is not made\n");
+
+    nk_platform_tree_tally_files(&tally, tally_test_sum, &counted);
+    assert(counted == kept_bytes);
+    nk_platform_tree_tally_free(&tally);
+    assert(nk_platform_remove_tree(root, NULL));
+    printf("PASS: the tally counts a file it cannot open, and a failed walk keeps nothing%s\n",
+           rolled_back ? "" : " (failed-walk case skipped)");
+}
+
 #if defined(_WIN32) || defined(_WIN64)
 /* Walkthrough blocker #4: Remove from library on a package cache deeper than
    MAX_PATH. The player has no long-path manifest and a default Windows install
@@ -12930,6 +13854,150 @@ static void run_instance_probe(InstanceProbe *probe) {
     assert(pthread_create(&thread, NULL, instance_probe_thread, probe) == 0);
     assert(pthread_join(thread, NULL) == 0);
 #endif
+}
+
+/* #5055: the desktop disc picker could not open (SDL called back with no file list). A card says
+ * so, with SDL's reason in its details, and closing it goes back to the screen that asked.
+ *
+ * Failing before: the reason went to the console only and nothing on the screen changed
+ * (player_app_disc_picker_failed did not exist). */
+static void test_disc_picker_failure_shows_a_card(void) {
+    printf("[PLAYER_STATE_TEST] Subtest: a disc picker that cannot open shows a card\n");
+    fflush(stdout);
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    static const PlayerView asked_from[] = {VIEW_LIBRARY, VIEW_SETUP_WIZARD};
+    for (size_t i = 0u; i < sizeof(asked_from) / sizeof(asked_from[0]); ++i) {
+        memset(&app->last_error, 0, sizeof(app->last_error));
+        app->active_view = asked_from[i];
+        player_app_disc_picker_failed(app, "No portal is available");
+        assert(app->active_view == VIEW_ERROR);
+        assert(strcmp(app->last_error.error_code, "DISC_PICKER_FAILED") == 0);
+        assert(app->last_error.title[0] != '\0' && app->last_error.message[0] != '\0');
+        assert(strstr(app->last_error.details, "No portal is available") != NULL);
+        assert(app->last_error.return_view == asked_from[i]);
+        assert(!app->last_error.pick_again);
+    }
+    /* Raised over another card, it goes back to the library, never to a card. With no reason
+       from SDL the details still say something. */
+    player_app_disc_picker_failed(app, "");
+    assert(app->active_view == VIEW_ERROR && app->last_error.return_view == VIEW_LIBRARY);
+    assert(app->last_error.details[0] != '\0');
+    free(app);
+}
+
+/* #3781: a stray argument or an unknown option the launcher ignores is named in the Library's
+ * notice and the log. A control or bidirectional character in it is shown as '?': an escape
+ * sequence cannot recolour the console, and a right-to-left override cannot make "exe.iso" read
+ * as "osi.exe".
+ *
+ * Failing before: the ignored text was shown byte for byte (player_visible_text did not exist).
+ * Mutants killed: the bidirectional overrides left out of the hidden set; a cut copy that ends in
+ * half a character. */
+static void test_ignored_argument_text_is_shown_visibly(void) {
+    printf("[PLAYER_STATE_TEST] Subtest: control and bidirectional characters show as '?'\n");
+    fflush(stdout);
+    static const struct {
+        const char *in;
+        const char *shown;
+    } cases[] = {
+        {"game.iso", "game.iso"},
+        {"evil\x1b[31m.iso", "evil?[31m.iso"},
+        {"tab\there\nline\x7f", "tab?here?line?"},
+        {"c1\xc2\x85" "end", "c1?end"},
+        {"name\xe2\x80\xae" "osi.exe", "name?osi.exe"},          /* U+202E right-to-left override */
+        {"\xe2\x80\xaa" "a\xe2\x80\xac", "?a?"},                 /* U+202A embedding, U+202C pop */
+        {"\xe2\x81\xa6" "iso\xe2\x81\xa9", "?iso?"},             /* U+2066 and U+2069 isolates */
+        {"lrm\xe2\x80\x8e" "rlm\xe2\x80\x8f" "alm\xd8\x9c", "lrm?rlm?alm?"},
+        {"zw\xe2\x80\x8b" "sp\xef\xbb\xbf", "zw?sp?"},           /* U+200B, U+FEFF */
+        {"bad\xff" "byte\xc0\xaf" "cut\xe2\x80", "bad?byte??cut??"},
+        {"\xe3\x82\xb2\xe3\x83\xbc\xe3\x83\xa0 caf\xc3\xa9 \xf0\x9f\x8e\xae",
+         "\xe3\x82\xb2\xe3\x83\xbc\xe3\x83\xa0 caf\xc3\xa9 \xf0\x9f\x8e\xae"},
+        {"zwj\xe2\x80\x8d" "kept", "zwj\xe2\x80\x8d" "kept"},   /* U+200D joins emoji: kept */
+    };
+    char out[64];
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        size_t used = player_visible_text(cases[i].in, strlen(cases[i].in), out, sizeof(out));
+        if (strcmp(out, cases[i].shown) != 0) {
+            fprintf(stderr, "[PLAYER_STATE_TEST] case %zu: got '%s'\n", i, out);
+        }
+        assert(strcmp(out, cases[i].shown) == 0);
+        assert(used == strlen(cases[i].shown));
+    }
+    /* Only the first `length` bytes: an unknown option's name without its value. */
+    assert(player_visible_text("--bogus=\xe2\x80\xae" "x", 7u, out, sizeof(out)) == 7u);
+    assert(strcmp(out, "--bogus") == 0);
+    /* A copy that does not fit ends at the last whole character. */
+    assert(player_visible_text("ab\xe3\x82\xb2" "c", 6u, out, 5u) == 2u);
+    assert(strcmp(out, "ab") == 0);
+    assert(player_visible_text("ab\xe2\x80\xae" "c", 6u, out, 4u) == 3u);
+    assert(strcmp(out, "ab?") == 0);
+    assert(player_visible_text(NULL, 4u, out, sizeof(out)) == 0u && out[0] == '\0');
+}
+
+/* #3781: a second start of the launcher, while one is open on the same data folder, exits after
+ * bringing the open window forward. A start from a file association or "Open with" has no console,
+ * so what it did not do (start a game, add a disc image, use an argument it was given) and a
+ * window that could not be brought forward are said in a box.
+ *
+ * Failing before: only a --launch-title start said anything outside the console
+ * (player_second_start_message did not exist; main.c wrote the other cases to stderr only).
+ * Mutants killed: the window that could not be shown left unsaid when nothing else was asked;
+ * the disc image's folders named in the box. */
+static void test_second_start_says_what_it_did_not_do(void) {
+    printf("[PLAYER_STATE_TEST] Subtest: a second start says what it did not do\n");
+    fflush(stdout);
+    char out[NK_MAX_PATH + 512];
+    PlayerSecondStart start;
+    memset(&start, 0, sizeof(start));
+    start.ignored = "";
+    /* A plain second start whose window came forward needs no box. */
+    start.window_shown = true;
+    assert(!player_second_start_message(&start, out, sizeof(out)) && out[0] == '\0');
+    /* The same start when the window could not be shown says so. */
+    start.window_shown = false;
+    assert(player_second_start_message(&start, out, sizeof(out)));
+    assert(strcmp(out, NK_UI_STR(SECOND_START_NOT_SHOWN)) == 0);
+
+    /* --launch-now or --launch-index: the game was not started. */
+    start.window_shown = true;
+    start.start_game = true;
+    assert(player_second_start_message(&start, out, sizeof(out)));
+    assert(strcmp(out, NK_UI_STR(SECOND_START_GAME)) == 0);
+    char game[sizeof(out)];
+    snprintf(game, sizeof(game), "%s", out);
+
+    /* --iso: the image by its name, without its folders, its characters shown visibly. */
+    start.start_game = false;
+    start.disc_path = "D:\\Collection\\Handheld\\Pick" "\xe2\x80\xae" "osi.iso";
+    assert(player_second_start_message(&start, out, sizeof(out)));
+    assert(strstr(out, "'Pick?osi.iso'") != NULL);
+    assert(strstr(out, "Collection") == NULL && strstr(out, "Handheld") == NULL);
+    assert(strcmp(out, game) != 0);
+    start.disc_path = "/srv/collection/game.iso";
+    assert(player_second_start_message(&start, out, sizeof(out)));
+    assert(strstr(out, "'game.iso'") != NULL && strstr(out, "collection") == NULL);
+
+    /* What the command line had that was ignored: a file handed to the program is "not added",
+       an unknown option "not used". */
+    start.disc_path = NULL;
+    start.ignored = "'game.iso'";
+    start.ignored_bare = true;
+    assert(player_second_start_message(&start, out, sizeof(out)));
+    char file_said[sizeof(out)];
+    snprintf(file_said, sizeof(file_said), NK_UI_STR(SECOND_START_FILE_FORMAT), "'game.iso'");
+    assert(strcmp(out, file_said) == 0);
+    start.ignored = "'--fullscreen'";
+    start.ignored_bare = false;
+    assert(player_second_start_message(&start, out, sizeof(out)));
+    assert(strstr(out, "'--fullscreen'") != NULL && strcmp(out, file_said) != 0);
+
+    /* Both: what it did not do, then the window. */
+    start.window_shown = false;
+    assert(player_second_start_message(&start, out, sizeof(out)));
+    const char *window = strstr(out, NK_UI_STR(SECOND_START_NOT_SHOWN_TOO));
+    assert(window != NULL && strstr(out, "'--fullscreen'") < window);
+    assert(strstr(out, NK_UI_STR(SECOND_START_NOT_SHOWN)) == NULL);
 }
 
 static void test_single_instance_per_data_folder(void) {
@@ -13865,6 +14933,26 @@ static void test_saves_on_a_ready_shared_stick(void) {
     assert(strstr(error, "SAVES_LAYOUT_IO") != NULL && !strstr(error, "STICK_IN_USE") &&
            backup[0] == '\0');
     assert(player_app_list_save_backups(app, 0, list, 16u, &total) == 0u && total == 0u);
+    {
+        /* #5029: a launch that finds an interrupted swap and cannot take the lock says so, the
+           sentence ending where it ends ("... could not be opened."), with no space after it. */
+        char marker[NK_MAX_PATH * 2];
+        static const char *const lock_io = "SAVES_LAYOUT_IO: the lock file of the shared Memory "
+                                           "Stick could not be opened.";
+        PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
+        assert(work);
+        stick_test_path(marker, sizeof(marker), s.paths.saves, ".nakagawa-save-swap");
+        FILE *file = nk_fopen_utf8(marker, "wb");
+        assert(file && fprintf(file, "%s\n", "SVA04944-backup-20261129-095940") > 0 &&
+               fclose(file) == 0);
+        assert(!player_app_launch_begin(app, 0, work));
+        assert(strcmp(app->last_error.error_code, "SAVES_LAYOUT_IO") == 0);
+        if (strcmp(app->last_error.message, lock_io) != 0)
+            fprintf(stderr, "lock I/O card: \"%s\"\n", app->last_error.message);
+        assert(strcmp(app->last_error.message, lock_io) == 0);
+        assert(nk_remove_utf8(marker) == 0);
+        free(work);
+    }
     assert(nk_platform_remove_tree(s.paths.lock, NULL));
     assert(stick_test_has_text(s.paths.stick, relative, "own old"));
 
@@ -14117,6 +15205,25 @@ static void test_remove_stick_notice(const char *disc, bool shared, bool unclaim
 /* #2744: while the saves are being moved (MOVING), Back up and Open save folder still use the
    old folder, and Restore, Add a save and Remove with saves refuse by name; a damaged record
    refuses every action by its code. */
+/* #4886: the shared stick's save folder can't be made, because a file stands where it goes:
+   the reason names what to check. */
+static void test_saves_shared_folder_not_made_names_a_step(void) {
+    StickFixture s;
+    char savedata[NK_MAX_PATH * 2];
+    char opened[NK_MAX_PATH * 2];
+    char error[NK_MAX_PATH * 2 + 512];
+    stick_fixture_make(&s, "SVF04886");
+    stick_test_path(savedata, sizeof(savedata), s.paths.stick, "PSP/SAVEDATA");
+    assert(nk_platform_remove_tree(savedata, NULL));
+    write_text_file(savedata, "in the way");
+    assert(!player_app_open_save_folder_path(s.app, 0, opened, sizeof(opened), error,
+                                             sizeof(error)));
+    assert(strstr(error, "PSP/SAVEDATA folder could not be made. ") != NULL &&
+           strstr(error, NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP)) != NULL);
+    assert(nk_remove_utf8(savedata) == 0);
+    stick_fixture_free(&s);
+}
+
 static void test_saves_refuse_while_the_stick_is_moving(void) {
     RemovalFixture f;
     PlayerApp *app;
@@ -14186,6 +15293,15 @@ static void test_saves_refuse_while_the_stick_is_moving(void) {
     assert(nk_platform_path_missing(paths.record) && nk_platform_path_missing(paths.stick) &&
            nk_platform_path_missing(paths.lock));
     (void)nk_platform_remove_tree(f.saves, NULL);
+    /* #4886: a save folder that can't be made (a file stands where it goes) names what to
+       check. Failing before: the card said only that it could not be made. */
+    write_text_file(f.saves, "in the way");
+    assert(player_app_saves_place(&code) == PLAYER_SAVES_OLD_FOLDER);
+    assert(!player_app_open_save_folder_path(app, 0, folder, sizeof(folder), error,
+                                             sizeof(error)));
+    assert(strstr(error, "could not be made") != NULL &&
+           strstr(error, NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP)) != NULL);
+    assert(remove(f.saves) == 0);
     removal_test_path(pick, sizeof(pick), native_test_get_root(), "pickm2744", NULL, NULL);
     (void)nk_platform_remove_tree(pick, NULL);
     remove(app->library.library_path);
@@ -14283,6 +15399,22 @@ static void test_saves_interrupted_swaps(void) {
                                            error, sizeof(error)) == PLAYER_SAVES_FAILED);
             }
             assert(nk_platform_path_missing(live) && nk_platform_file_exists(marker));
+            if (i == 0u) {
+                /* #5029: a launch that meets the swap it cannot recover is refused with the
+                   card that says so, and the game does not start. */
+                PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
+                assert(work);
+                assert(!player_app_launch_begin(s.app, 0, work));
+                assert(strcmp(s.app->last_error.error_code, "SAVES_LAYOUT_IO") == 0);
+                assert(strcmp(s.app->last_error.title, "Check your saves") == 0);
+                assert(strncmp(s.app->last_error.message, "Couldn't recover your save. Check ",
+                               strlen("Couldn't recover your save. Check ")) == 0);
+                assert(strstr(s.app->last_error.message, stamp) != NULL);
+                assert(strcmp(s.app->last_error.recovery_action_label, "Back to library") == 0 &&
+                       s.app->last_error.return_view == VIEW_LIBRARY);
+                assert(nk_platform_path_missing(live) && nk_platform_file_exists(marker));
+                free(work);
+            }
             assert(!player_app_open_save_folder_path(s.app, 0, opened, sizeof(opened), error,
                                                       sizeof(error)));
             assert(strstr(error, stamp) && nk_platform_path_missing(live));
@@ -14986,6 +16118,102 @@ static void test_remove_tools_waits_for_package_build(void) {
    Share libraries change report belongs to Build tools and cache and is shown once. A warning
    about the settings file is another notice: neither erases the other, and leaving the page
    clears only the first. */
+/* #4562, on every host: Settings > Notices leads with the likely cause for a record past the
+   player's limits and for a tools folder that links to a folder that cannot be found, and
+   Remove build tools takes such a link away instead of saying there was nothing to remove
+   (#4798, #4653). The build's own cards need the download, so the Windows test has those. */
+static void test_tools_cards_lead_with_cause_from_settings(void) {
+    const char sep = nk_platform_path_separator();
+    char root[NK_MAX_PATH];
+    char user[NK_MAX_PATH + 32];
+    char install[NK_MAX_PATH + 32];
+    char tools[NK_MAX_PATH + 64];
+    assert(nk_platform_get_path(NK_PATH_CACHE, root, NK_MAX_PATH - 64));
+    snprintf(root + strlen(root), 32, "%ctools-cards", sep);
+    if (nk_platform_dir_exists(root)) assert(test_remove_tree(root));
+    snprintf(user, sizeof(user), "%s%cuser", root, sep);
+    snprintf(install, sizeof(install), "%s%crelease%cbin", root, sep, sep);
+    snprintf(tools, sizeof(tools), "%s%cprerequisites", user, sep);
+    assert(nk_platform_mkdir_p(user));
+    write_bundle_state_file(root, "release/bin/tools/nk_cli.py", "# synthetic CLI\n");
+    write_bundle_state_file(root, "release/bin/assets/prereq_manifest.json",
+        "{\"schema_version\":1,\"total_download_bytes\":100,\"artifacts\":["
+        "{\"id\":\"gcc\",\"name\":\"Synthetic gcc\",\"version\":\"1\","
+        "\"url\":\"https://example.com/gcc.pkg.tar.zst\",\"allowed_hosts\":[\"example.com\"],"
+        "\"filename\":\"gcc.pkg.tar.zst\",\"size_bytes\":100,"
+        "\"sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\","
+        "\"license\":\"GPL-3.0-or-later\",\"status\":\"ready\"}]}");
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    nk_library_init(&app->library);
+    assert(strlen(user) < sizeof(app->runtime_root) && strlen(install) < sizeof(app->install_root));
+    memcpy(app->runtime_root, user, strlen(user) + 1u);
+    memcpy(app->install_root, install, strlen(install) + 1u);
+    nk_ps_set_env("NK_INSTALL_ROOT", NULL);
+
+    /* A record past what the player checks: every check finds it again, so the card points
+       to Remove build tools and says nothing about a drive. */
+    {
+        char many[8192];
+        size_t used = (size_t)snprintf(many, sizeof(many),
+            "{\"schema_version\":1,\"installed\":{\"gcc\":{\"version\":\"1\",\"notices\":[");
+        for (int i = 0; i < 65; ++i) {
+            used += (size_t)snprintf(many + used, sizeof(many) - used,
+                                     "%s\"notices/gcc/file%d\"", i ? "," : "", i);
+            assert(used < sizeof(many));
+        }
+        used += (size_t)snprintf(many + used, sizeof(many) - used, "]}}}");
+        assert(used < sizeof(many));
+        write_bundle_state_file(user, "prerequisites/installed.json", many);
+    }
+    player_app_set_view(app, VIEW_SETTINGS);
+    assert(!player_app_open_prerequisite_about(app));
+    assert(strcmp(app->last_error.error_code, "BUILD_TOOLS_UNCHECKED") == 0);
+    assert(strcmp(app->last_error.message,
+                  "Nakagawa can't check the list of installed build tools in the folder below, "
+                  "so it downloaded and changed nothing. Choose Remove build tools in Settings, "
+                  "then build a game.") == 0);
+    assert(strstr(app->last_error.details, "more files than the player checks"));
+    assert(player_error_retry_label(&app->last_error) == NULL);
+    /* Remove build tools is the way out the card names: it clears the record. */
+    player_app_set_view(app, VIEW_CONFIRM_REMOVE_TOOLS);
+    player_app_remove_prerequisites(app);
+    assert(strncmp(app->settings_result, "Build tools removed.", 20) == 0);
+    assert(!nk_platform_dir_exists(tools));
+
+#if !defined(_WIN32) && !defined(_WIN64)
+    /* A link to a folder that is not there, as when its drive is not connected. The Windows
+       test makes the same card with a junction. */
+    {
+        char gone[NK_MAX_PATH + 64];
+        uint64_t size = 0;
+        snprintf(gone, sizeof(gone), "%s%cgone", root, sep);
+        assert(symlink(gone, tools) == 0);
+        player_app_set_view(app, VIEW_SETTINGS);
+        assert(!player_app_open_prerequisite_about(app));
+        assert(strcmp(app->last_error.error_code, "BUILD_TOOLS_BLOCKED") == 0);
+        assert(strcmp(app->last_error.message,
+                      "The build tools folder below links to a folder Nakagawa can't find. "
+                      "Connect the drive it is on, then open these notices again. If that "
+                      "folder is gone, choose Remove build tools in Settings.") == 0);
+        assert(strstr(app->last_error.details, "cannot be found; is its drive connected?"));
+        assert(player_error_retry_label(&app->last_error) == NULL);
+        /* The link is something to remove: it goes, and the notice says only the link went. */
+        player_app_set_view(app, VIEW_CONFIRM_REMOVE_TOOLS);
+        player_app_remove_prerequisites(app);
+        assert(strstr(app->settings_result, "Only the link was removed.") != NULL);
+        assert(nk_platform_inspect_entry(tools, &size) == NK_ENTRY_MISSING);
+        /* With the link gone there is nothing left, and the notice says that. */
+        player_app_set_view(app, VIEW_CONFIRM_REMOVE_TOOLS);
+        player_app_remove_prerequisites(app);
+        assert(strcmp(app->settings_result, "There are no downloaded build tools to remove.") == 0);
+    }
+#endif
+    free(app);
+    assert(test_remove_tree(root));
+    puts("[PLAYER_STATE_TEST] tools cards lead with the cause from Settings PASS");
+}
+
 static void test_build_cache_notices_have_one_owner(void) {
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
     assert(app != NULL);
@@ -15021,6 +16249,33 @@ static void test_build_cache_notices_have_one_owner(void) {
                   "Shared library cache cleared. The next build compiles its libraries again.") == 0);
     assert(!nk_platform_dir_exists(libraries) && nk_platform_file_exists(objects));
     assert(strcmp(app->settings_notice, warning) == 0);
+#if defined(_WIN32) || defined(_WIN64)
+    /* #4799: a shared library another program holds open cannot be removed. The notice says
+       so, the file is still there, and the settings warning is kept; once it is let go, the
+       next clear removes it. */
+    write_bundle_state_file(app->runtime_root, "cache/shared-libraries/nk_lib_held.c", "x");
+    char held[NK_MAX_PATH];
+    n = snprintf(held, sizeof(held), "%s%cnk_lib_held.c", libraries, sep);
+    assert(n > 0 && (size_t)n < sizeof(held));
+    WCHAR held_wide[NK_MAX_PATH];
+    assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, held, -1, held_wide, NK_MAX_PATH) > 0);
+    /* No sharing, delete included: what a running compiler's open file does to the remover. */
+    HANDLE hold = CreateFileW(held_wide, GENERIC_READ, 0, NULL, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, NULL);
+    assert(hold != INVALID_HANDLE_VALUE);
+    player_app_clear_shared_library_cache(app);
+    assert(strcmp(app->settings_result,
+                  "Some shared libraries could not be removed. Wait for any build to finish, "
+                  "then retry.") == 0);
+    assert(nk_platform_file_exists(held));
+    assert(strcmp(app->settings_notice, warning) == 0);
+    assert(CloseHandle(hold));
+    player_app_clear_shared_library_cache(app);
+    assert(strcmp(app->settings_result,
+                  "Shared library cache cleared. The next build compiles its libraries again.") == 0);
+    assert(!nk_platform_dir_exists(libraries) && nk_platform_file_exists(objects));
+    assert(strcmp(app->settings_notice, warning) == 0);
+#endif
 
     /* Another action on the page, or leaving it, clears the result; the warning stays. */
     player_app_toggle_share_system_libraries(app);
@@ -15042,6 +16297,21 @@ static void test_build_cache_notices_have_one_owner(void) {
     assert(strncmp(app->settings_result, "Build tools removed.", 20) == 0);
     assert(strstr(app->settings_result, "asks before downloading") != NULL);
     assert(!app->prerequisites.item_count && !app->prerequisites.items.items[0].installed);
+    assert(strcmp(app->settings_notice, warning) == 0);
+    player_app_set_view(app, VIEW_SETTINGS);
+    assert(app->settings_result[0] == '\0');
+
+    /* #4798: with no build tools downloaded, Remove build tools says there was nothing to
+       remove, not that tools were removed. */
+    char tools_folder[NK_MAX_PATH];
+    n = snprintf(tools_folder, sizeof(tools_folder), "%s%cprerequisites", app->runtime_root, sep);
+    assert(n > 0 && (size_t)n < sizeof(tools_folder));
+    uint64_t tools_folder_size = 0;
+    assert(nk_platform_inspect_entry(tools_folder, &tools_folder_size) == NK_ENTRY_MISSING);
+    player_app_set_view(app, VIEW_CONFIRM_REMOVE_TOOLS);
+    player_app_remove_prerequisites(app);
+    assert(app->active_view == VIEW_BUILD_CACHE);
+    assert(strcmp(app->settings_result, "There are no downloaded build tools to remove.") == 0);
     assert(strcmp(app->settings_notice, warning) == 0);
     player_app_set_view(app, VIEW_SETTINGS);
     assert(app->settings_result[0] == '\0');
@@ -15274,6 +16544,11 @@ static void test_bundled_prerequisite_build(const char *self_executable) {
         assert(strcmp(app->last_error.error_code, "BUILD_TOOLS_UNCHECKED") == 0);
         assert(strstr(app->last_error.details, expected_root));
         assert(strstr(app->last_error.details, "more files than the player checks"));
+        /* #4562: Remove build tools removes only the download, so a bundle's card keeps the
+           general advice and never names it. */
+        assert(strncmp(app->last_error.message, "Nakagawa couldn't finish checking the build tools",
+                       strlen("Nakagawa couldn't finish checking the build tools")) == 0);
+        assert(!strstr(app->last_error.message, "Remove build tools"));
         snprintf(path, sizeof(path), "%s%cnotices%ccpython-embed-amd64%cLICENSE.txt", prereqs,
                  sep, sep, sep);
         assert(nk_remove_utf8(path) == 0);
@@ -15445,10 +16720,11 @@ static void test_release_install_build_starts_no_outside_python(const char *self
     assert(app->build_session.is_building);
     poll_player_package_build_to_terminal(app);
 
-    write_bundle_state_file(user_root, "prerequisites/installed.json",
+    static const char installed_record[] =
         "{\"schema_version\":1,\"installed\":{\"gcc\":{\"version\":\"1\",\"notices\":[],"
         "\"package\":{\"name\":\"gcc\",\"version\":\"1\",\"dlls\":{"
-        "\"ucrt64/bin/helper.dll\":\"1111111111111111111111111111111111111111111111111111111111111111\"}}}}}");
+        "\"ucrt64/bin/helper.dll\":\"1111111111111111111111111111111111111111111111111111111111111111\"}}}}}";
+    write_bundle_state_file(user_root, "prerequisites/installed.json", installed_record);
     write_bundle_state_file(user_root, "prerequisites/msys64/ucrt64/bin/gcc.exe", "gcc");
     write_bundle_state_file(user_root, "prerequisites/msys64/ucrt64/bin/mingw32-make.exe", "make");
     write_bundle_state_file(user_root, "prerequisites/msys64/ucrt64/bin/helper.dll", "helper");
@@ -15524,8 +16800,69 @@ static void test_release_install_build_starts_no_outside_python(const char *self
     assert(player_app_start_package_build(app, 0));
     assert(app->build_session.is_building && app->active_view != VIEW_PREREQ_CONSENT);
     poll_player_package_build_to_terminal(app);
+    /* #4562: the folder the junction names is gone, most likely on a drive that is not
+       connected. The card leads with that and says what to do; Remove build tools is the
+       way out if the folder is gone for good. */
+    char parked_tools[NK_MAX_PATH + 64];
+    snprintf(parked_tools, sizeof(parked_tools), "%s%cparked-tools", root, sep);
+    assert(rename(moved_tools, parked_tools) == 0);
+    static const char unplugged_lead[] =
+        "The build tools folder below links to a folder Nakagawa can't find. Connect the drive "
+        "it is on, then ";
+    assert(!player_app_open_prerequisite_about(app));
+    assert(strcmp(app->last_error.error_code, "BUILD_TOOLS_BLOCKED") == 0);
+    assert(strncmp(app->last_error.message, unplugged_lead, strlen(unplugged_lead)) == 0);
+    assert(strstr(app->last_error.message, "then open these notices again."));
+    assert(strstr(app->last_error.message, "Remove build tools in Settings."));
+    assert(!strstr(app->last_error.message, "Move it out of the way"));
+    assert(strstr(app->last_error.details, "cannot be found; is its drive connected?"));
+    player_app_set_view(app, VIEW_LIBRARY);
+    assert(!player_app_start_package_build(app, 0));
+    assert(app->active_view == VIEW_ERROR && !app->build_session.is_building);
+    assert(strcmp(app->last_error.error_code, "BUILD_TOOLS_BLOCKED") == 0);
+    assert(strncmp(app->last_error.message, unplugged_lead, strlen(unplugged_lead)) == 0);
+    assert(strstr(app->last_error.message, "then choose Try again."));
+    const char *unplugged_retry = player_error_retry_label(&app->last_error);
+    assert(unplugged_retry && strcmp(unplugged_retry, "Try again") == 0);
+    assert(app->prerequisites.phase != PLAYER_PREREQ_CONSENT);
+    /* The drive is back: Try again builds. */
+    assert(rename(parked_tools, moved_tools) == 0);
+    assert(player_app_retry_from_error(app));
+    assert(app->build_session.is_building && app->active_view != VIEW_PREREQ_CONSENT);
+    poll_player_package_build_to_terminal(app);
     assert(nk_platform_remove_tree(tools_folder, NULL));
     assert(rename(moved_tools, tools_folder) == 0);
+    /* #4562: a record past what the player checks is found the same on every try, so the card
+       points to Remove build tools, not to the drive and Try again. */
+    {
+        char many[8192];
+        size_t used = (size_t)snprintf(many, sizeof(many),
+            "{\"schema_version\":1,\"installed\":{\"gcc\":{\"version\":\"1\",\"notices\":[");
+        for (int i = 0; i < 65; ++i) {
+            used += (size_t)snprintf(many + used, sizeof(many) - used,
+                                     "%s\"notices/gcc/file%d\"", i ? "," : "", i);
+            assert(used < sizeof(many));
+        }
+        used += (size_t)snprintf(many + used, sizeof(many) - used, "]}}}");
+        assert(used < sizeof(many));
+        write_bundle_state_file(user_root, "prerequisites/installed.json", many);
+    }
+    assert(!player_app_open_prerequisite_about(app));
+    assert(strcmp(app->last_error.error_code, "BUILD_TOOLS_UNCHECKED") == 0);
+    assert(strstr(app->last_error.message, "Choose Remove build tools in Settings, then build "
+                                           "a game."));
+    assert(!strstr(app->last_error.message, "drive"));
+    assert(strstr(app->last_error.details, "more files than the player checks"));
+    player_app_set_view(app, VIEW_LIBRARY);
+    assert(!player_app_start_package_build(app, 0));
+    assert(app->active_view == VIEW_ERROR && !app->build_session.is_building);
+    assert(strcmp(app->last_error.error_code, "BUILD_TOOLS_UNCHECKED") == 0);
+    assert(strstr(app->last_error.message, "Choose Remove build tools in Settings, then build "
+                                           "the game again."));
+    assert(!strstr(app->last_error.message, "drive"));
+    assert(player_error_retry_label(&app->last_error) == NULL);
+    assert(app->prerequisites.phase != PLAYER_PREREQ_CONSENT);
+    write_bundle_state_file(user_root, "prerequisites/installed.json", installed_record);
     /* A partial removal leaves the tools and their record but loses a supporting DLL. */
     assert(nk_remove_utf8(helper) == 0);
     assert(player_app_open_prerequisite_about(app));
@@ -15575,11 +16912,59 @@ static void test_release_install_build_starts_no_outside_python(const char *self
 #endif
 }
 
-/* #4205: the downloaded tools are the only toolchain, and the data folder's path contains
- * ';'. The build resolver rejects a download folder that cannot be one PATH entry, so the
- * preflight must not count its gcc.exe and mingw32-make.exe as available: with no developer
- * toolchain on PATH it refuses before the build starts, names the ';' and says what to do.
- * No build starts, so there is no build output and no fallback note to show. */
+#if defined(_WIN32) || defined(_WIN64)
+/* One BUILD PACKAGE that the toolchain preflight must refuse with the ';' card: no build, no
+   build output, and no download offered. */
+static void semicolon_build_refused(PlayerApp *app, const char *what) {
+    bool started = player_app_start_package_build(app, 0);
+    if (started) {
+        /* The bug: preflight passed and the build began. Stop its child before failing. */
+        player_app_cancel_package_build(app);
+    }
+    if (started || strcmp(app->last_error.error_code, "BUILD_TOOLCHAIN_MISSING") != 0)
+        fprintf(stderr, "[PLAYER_STATE_TEST] ';' refusal, %s: started %d, card %s, phase %d\n",
+                what, (int)started, app->last_error.error_code, (int)app->prerequisites.phase);
+    assert(!started);
+    assert(app->active_view == VIEW_ERROR);
+    assert(strcmp(app->last_error.error_code, "BUILD_TOOLCHAIN_MISSING") == 0);
+    assert(strstr(app->last_error.message,
+                  "data folder's path contains a semicolon (';')") != NULL);
+    assert(strstr(app->last_error.message, "portable.txt") != NULL);
+    assert(strstr(app->last_error.message, "then try again") != NULL);
+    assert(!app->build_session.is_building);
+    assert(app->prerequisites.phase != PLAYER_PREREQ_CONSENT);
+    assert(!app->prerequisite_fetcher_started && !app->prerequisite_job_started);
+    /* No build started, so there is no build output and no fallback note to show. */
+    assert(app->build_session.output_line_count == 0);
+}
+
+/* One BUILD PACKAGE that starts on a toolchain outside the data folder: the build says why it
+   does not use the download, then runs to its end. */
+static void semicolon_build_starts(PlayerApp *app, const char *what) {
+    bool started = player_app_start_package_build(app, 0);
+    if (!started)
+        fprintf(stderr, "[PLAYER_STATE_TEST] ';' fallback, %s: card %s: %.200s\n", what,
+                app->last_error.error_code, app->last_error.message);
+    assert(started && app->build_session.is_building);
+    assert(app->prerequisites.phase != PLAYER_PREREQ_CONSENT);
+    bool noted = false;
+    for (int i = 0; i < app->build_session.output_line_count; i++) {
+        const char *line = package_builder_get_output_line(&app->build_session, i);
+        noted = noted || (line && strstr(line, "[build] NOTE: the data folder's path contains ';'"));
+    }
+    assert(noted);
+    poll_player_package_build_to_terminal(app);
+}
+#endif
+
+/* #4205: the data folder's path contains ';'. The build resolver rejects a download folder
+ * that cannot be one PATH entry, so the preflight must not count the gcc.exe and
+ * mingw32-make.exe downloaded there as available. It looks where the build looks (#4714):
+ * with no other gcc and make on PATH, through MSYS_PATH or at the default MSYS2 install, it
+ * refuses before the build starts, names the ';' and says what to do. It refuses when either
+ * tool alone is missing (#4712), and before any download is offered, since the build could not
+ * use that download either (#4713). With the toolchain only in MSYS_PATH or at the default
+ * install the build starts on it, as the build would find it. */
 static void test_semicolon_data_folder_downloaded_tools_refused(const char *self_executable) {
 #if defined(_WIN32) || defined(_WIN64)
     printf("[PLAYER_STATE_TEST] #4205: downloaded tools under a data folder with ';' are refused before the build\n");
@@ -15591,6 +16976,11 @@ static void test_semicolon_data_folder_downloaded_tools_refused(const char *self
     char prereqs[NK_MAX_PATH + 64];
     char iso_path[NK_MAX_PATH + 48];
     char empty_path[NK_MAX_PATH + 48];
+    char only_gcc[NK_MAX_PATH + 48];
+    char only_make[NK_MAX_PATH + 48];
+    char msys_prefix[NK_MAX_PATH + 48];
+    char download[NK_MAX_PATH + 96];
+    char manifest[NK_MAX_PATH + 96];
     assert(nk_platform_get_path(NK_PATH_CACHE, root, NK_MAX_PATH));
     size_t root_len = strlen(root);
     snprintf(root + root_len, sizeof(root) - root_len, "%csemicolon-tools", sep);
@@ -15600,13 +16990,31 @@ static void test_semicolon_data_folder_downloaded_tools_refused(const char *self
     snprintf(prereqs, sizeof(prereqs), "%s%crelease%cprereqs", root, sep, sep);
     snprintf(iso_path, sizeof(iso_path), "%s%csemicolon.iso", root, sep);
     snprintf(empty_path, sizeof(empty_path), "%s%cempty-path", root, sep);
+    snprintf(only_gcc, sizeof(only_gcc), "%s%conly-gcc", root, sep);
+    snprintf(only_make, sizeof(only_make), "%s%conly-make", root, sep);
+    snprintf(msys_prefix, sizeof(msys_prefix), "%s%cmsys2%cucrt64", root, sep, sep);
+    snprintf(download, sizeof(download), "%s%cprerequisites", data_root, sep);
+    snprintf(manifest, sizeof(manifest), "%s%cassets%cprereq_manifest.json", install_root, sep,
+             sep);
     assert(nk_platform_mkdir_p(data_root));
     assert(nk_platform_mkdir_p(empty_path));
     write_bundle_state_file(root, "release/bin/tools/nk_cli.py", "# synthetic CLI\n");
-    /* Only the downloaded tools: gcc.exe and mingw32-make.exe in the data folder. */
-    write_bundle_state_file(data_root, "prerequisites/msys64/ucrt64/bin/gcc.exe", "fixture\n");
-    write_bundle_state_file(data_root, "prerequisites/msys64/ucrt64/bin/mingw32-make.exe",
-                            "fixture\n");
+    /* A download the consent card could offer: without the ';' check, an empty data folder
+       is asked to download it. */
+    write_bundle_state_file(root, "release/bin/assets/prereq_manifest.json",
+        "{\"schema_version\":1,\"total_download_bytes\":100,\"artifacts\":["
+        "{\"id\":\"gcc\",\"name\":\"Synthetic gcc\",\"version\":\"1\","
+        "\"url\":\"https://example.com/gcc.pkg.tar.zst\",\"allowed_hosts\":[\"example.com\"],"
+        "\"filename\":\"gcc.pkg.tar.zst\",\"size_bytes\":100,"
+        "\"sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\","
+        "\"license\":\"GPL-3.0-or-later\",\"status\":\"ready\"}]}");
+    /* One tool each on PATH, and a whole MSYS2 UCRT64 install (gcc, make and the SDL3
+       headers the build's lookup asks for) that is not on PATH. */
+    write_bundle_state_file(root, "only-gcc/gcc.exe", "fixture\n");
+    write_bundle_state_file(root, "only-make/mingw32-make.exe", "fixture\n");
+    write_bundle_state_file(root, "msys2/ucrt64/bin/gcc.exe", "fixture\n");
+    write_bundle_state_file(root, "msys2/ucrt64/bin/mingw32-make.exe", "fixture\n");
+    write_bundle_state_file(root, "msys2/ucrt64/include/SDL3/SDL.h", "fixture\n");
     assert(!nk_platform_dir_exists(prereqs));
 
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
@@ -15639,36 +17047,54 @@ static void test_semicolon_data_folder_downloaded_tools_refused(const char *self
     bool had_path = false;
     bool had_python = false;
     bool had_override = false;
+    bool had_msys = false;
     char *saved_path = capture_environment_value("PATH", &had_path);
     char *saved_python = capture_environment_value("PYTHON", &had_python);
     char *saved_override = capture_environment_value("NK_INSTALL_ROOT", &had_override);
+    char *saved_msys = capture_environment_value("MSYS_PATH", &had_msys);
     nk_ps_set_env("PATH", empty_path);
     nk_ps_set_env("PYTHON", self_executable); /* answers the 3.14/3.15 version probe */
     nk_ps_set_env("NK_INSTALL_ROOT", NULL);
+    nk_ps_set_env("MSYS_PATH", NULL);
 
-    bool started = player_app_start_package_build(app, 0);
-    if (started) {
-        /* The bug: preflight passed and the build began. Stop its child before failing. */
-        player_app_cancel_package_build(app);
-    }
-    assert(!started);
-    assert(app->active_view == VIEW_ERROR);
-    assert(strcmp(app->last_error.error_code, "BUILD_TOOLCHAIN_MISSING") == 0);
-    assert(strstr(app->last_error.message,
-                  "data folder's path contains a semicolon (';')") != NULL);
-    assert(strstr(app->last_error.message, "portable.txt") != NULL);
-    assert(strstr(app->last_error.message, "then try again") != NULL);
-    assert(!app->build_session.is_building);
-    assert(app->prerequisites.phase != PLAYER_PREREQ_CONSENT);
-    /* No build started, so there is no build output and no fallback note to show. */
-    assert(app->build_session.output_line_count == 0);
+    /* #4713: nothing downloaded yet and no other tools. The download would land in the same
+       folder, so the refusal comes first: nothing is offered and nothing is written there. */
+    semicolon_build_refused(app, "nothing downloaded, no other tools");
+    assert(!nk_platform_dir_exists(download));
+
+    /* Only the downloaded tools: gcc.exe and mingw32-make.exe in the data folder. */
+    write_bundle_state_file(data_root, "prerequisites/msys64/ucrt64/bin/gcc.exe", "fixture\n");
+    write_bundle_state_file(data_root, "prerequisites/msys64/ucrt64/bin/mingw32-make.exe",
+                            "fixture\n");
+    semicolon_build_refused(app, "downloaded tools, nothing on PATH");
+    /* #4712: either tool missing is enough to refuse: only gcc on PATH, then only make. */
+    nk_ps_set_env("PATH", only_gcc);
+    semicolon_build_refused(app, "downloaded tools, only gcc on PATH");
+    nk_ps_set_env("PATH", only_make);
+    semicolon_build_refused(app, "downloaded tools, only make on PATH");
+
+    /* #4714: the toolchain only in MSYS_PATH, then only at the default MSYS2 install, is where
+       the build finds it, so the preflight lets the build start on it. The record-less
+       download would otherwise be offered again, so the manifest goes first. */
+    assert(nk_remove_utf8(manifest) == 0);
+    nk_ps_set_env("PATH", empty_path);
+    nk_ps_set_env("MSYS_PATH", msys_prefix);
+    semicolon_build_starts(app, "toolchain only in MSYS_PATH");
+    nk_ps_set_env("MSYS_PATH", NULL);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    package_builder_msys_default_prefix = msys_prefix;
+    semicolon_build_starts(app, "toolchain only at the default MSYS2 install");
+    package_builder_msys_default_prefix = NULL;
+#endif
 
     restore_environment_value("PATH", saved_path, had_path);
     restore_environment_value("PYTHON", saved_python, had_python);
     restore_environment_value("NK_INSTALL_ROOT", saved_override, had_override);
+    restore_environment_value("MSYS_PATH", saved_msys, had_msys);
     free(saved_path);
     free(saved_python);
     free(saved_override);
+    free(saved_msys);
     free(app);
     assert(native_test_remove_tree(root));
     printf("[PLAYER_STATE_TEST] #4205: semicolon data folder preflight refusal PASS\n");
@@ -15820,6 +17246,21 @@ static void psn_test_refused(const char *path, const char *want_code, const char
     } else {
         assert(package.iso_path[0] == '\0');
     }
+}
+
+/* A refused package whose message ends with the step the player can take (#4886). */
+static void psn_test_refused_with_step(const char *path, const char *want_code,
+                                       const char *step) {
+    PlayerPsnPackage package;
+    char code[64];
+    char message[512];
+    assert(!player_psn_package_inspect(path, &package, code, sizeof(code),
+                                       message, sizeof(message)));
+    assert(strcmp(code, want_code) == 0);
+    size_t length = strlen(message);
+    size_t step_length = strlen(step);
+    assert(length > step_length && strcmp(message + length - step_length, step) == 0);
+    assert(package.iso_path[0] == '\0');
 }
 
 /* ---- Versioned per-user data ---------------------------------------------------------
@@ -16631,7 +18072,31 @@ static void test_homebrew_stop_cards_name_their_limit(void) {
     assert(strstr(app->last_error.message, "can't run yet") == NULL);
     assert(strstr(app->last_error.boundary_text, "display-unsupported") != NULL);
     assert(strstr(app->last_error.boundary_text, "not supported yet") == NULL);
+    /* #4725: the reason Copy details carries is neutral too: a list that never held still does
+       not show the display offers no usable mode. */
+    assert(strstr(app->last_error.boundary_text,
+                  "the game window could not select a usable display mode") != NULL);
+    assert(strstr(app->last_error.boundary_text, "offers no") == NULL);
     assert(strcmp(app->last_error.stop_boundary, "display-unsupported") == 0);
+    assert(app->last_error.retry == PLAYER_ERROR_RETRY_RESTART_GAME);
+    assert(player_error_offers_report(&app->last_error));
+
+    /* #5083: no presenter could open the game window, so the game was not started. The card
+       says so and says what to check (a display, a graphics driver with Vulkan), never a feature
+       the game needed or a lost device, and still offers Restart game and a report; Copy
+       details carries the log (the owner's wording, 2026-12-19). */
+    player_app_set_game_stop_error(app, "RUNTIME_SEMANTIC_BOUNDARY", "window-unavailable", 0u,
+                                   2, 300u, "ULUS10041", NULL);
+    assert(strcmp(app->last_error.title, "Game window couldn't open") == 0);
+    assert(strstr(app->last_error.message, "didn't start") != NULL);
+    assert(strstr(app->last_error.message, "display is connected") != NULL);
+    assert(strstr(app->last_error.message, "Vulkan") != NULL);
+    assert(strstr(app->last_error.message, "Restart game") != NULL);
+    assert(strstr(app->last_error.message, "can't run yet") == NULL);
+    assert(strstr(app->last_error.message, "graphics device stopped") == NULL);
+    assert(strcmp(app->last_error.boundary_text,
+                  "Stopped at window-unavailable: no game window could be opened.") == 0);
+    assert(strcmp(app->last_error.stop_boundary, "window-unavailable") == 0);
     assert(app->last_error.retry == PLAYER_ERROR_RETRY_RESTART_GAME);
     assert(player_error_offers_report(&app->last_error));
     free(app);
@@ -18446,8 +19911,29 @@ static void test_psn_package_imports_as_its_iso(void) {
         write_binary_file(other_path, pbp, pbp_len);
         free(pbp);
         psn_test_refused(other_path, "FIRMWARE_OUT_OF_SCOPE", "refuses it as firmware");
+        /* #4886: each refusal ends with what to do instead. Failing before: they said why
+           and stopped. A PSOne Classic has no PSP disc image, so it names a PSP game. */
+        memset(psar, 0, sizeof(psar));
+        memcpy(psar, "PSISOIMG0000", 12);
+        pbp = psp_seal_pbp("ME", "SLUS99999", psar, sizeof(psar), &pbp_len);
+        write_binary_file(other_path, pbp, pbp_len);
+        free(pbp);
+        psn_test_refused_with_step(other_path, "PSONE_CLASSIC_UNSUPPORTED",
+                                   "Choose a PSP game instead.");
+        NkKeystore *step_keys = nk_keystore_create();
+        assert(step_keys != NULL);
+        assert(nk_keystore_load_builtin(step_keys, key_error, sizeof(key_error)) == NK_PSP_OK);
+        nk_psp_ctx_init(&ctx, step_keys);
+        pbp = psp_seal_npumdimg_pbp(&ctx, "TEST8090", iso, iso_len, 4u, &pbp_len);
+        nk_keystore_free(step_keys);
+        write_binary_file(other_path, pbp, pbp_len);
+        free(pbp);
+        psn_test_refused_with_step(other_path, "PBP_PACKAGE_UNSUPPORTED",
+                                   "Add the game's disc image instead.");
     }
     psn_test_refused(source_iso, "PBP_PACKAGE_UNSUPPORTED", "not a PSP package");
+    psn_test_refused_with_step(source_iso, "PBP_PACKAGE_UNSUPPORTED",
+                               "Add the game's disc image instead.");
 
     assert(nk_platform_set_app_data_dir_override(NULL));
     free(iso);
@@ -19278,6 +20764,9 @@ static void test_play_mode_settings(void) {
         const PlayerEnhancedPartInfo *info = player_enhanced_part(p);
         bool has_off = false;
         assert(info && info->key && info->name && info->sentence && info->value_count >= 2);
+        /* #5039: every row, Picture shape included, has help text for the details panel. The
+           words are the owner's, so only their presence is checked here. */
+        assert(info->sentence[0] != '\0');
         for (int i = 0; i < info->value_count; i++) has_off = has_off || info->values[i] == 0;
         assert(has_off);
         /* Audit 2026-11-17, F-bf5c0482: the table's ace_only is what tags and dims a game's
@@ -19845,7 +21334,7 @@ static void test_play_mode_settings(void) {
                                       "\"smooth\": \"off\", \"sas\": \"off\", "
                                       "\"tess\": \"off\", \"cull\": \"off\", \"upscale\": \"off\", "
                                       "\"stick\": \"off\", \"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\"},") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"},") != NULL);
         assert(strstr(saved, "\"TEST90001\": {\"mode\": \"library\", \"af\": \"8\", "
                              "\"notice\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST90002\": {\"mode\": \"library\", \"logic_60\": \"off\"}")
@@ -19964,6 +21453,45 @@ static void test_title_play_full_table_makes_room(void) {
     assert(app->settings.title_play_count == 2);
     assert(player_settings_title_play(&app->settings, "TEST70000") == NULL);
     assert(app->last_error.error_code[0] == '\0');
+    free(app);
+}
+
+/* #5217: a choice that still does not fit after the room is made names a full settings table,
+ * not an engine result with no name (INTERNAL_ERROR), and a title missing from the library
+ * after its add reported success names that lookup, not a library that could not be saved.
+ * Each card has its own badge. Failing before: INTERNAL_ERROR under "Player problem", and
+ * LIBRARY_WRITE_FAILED raised inline in main.c. */
+static void test_title_cards_name_only_what_was_established(void) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    printf("[PLAYER_STATE_TEST] Subtest: title cards name only what was established\n");
+    assert(app != NULL);
+    app->game_count = 2;
+    snprintf(app->games[0].disc_id, sizeof(app->games[0].disc_id), "TEST90081");
+    snprintf(app->games[1].disc_id, sizeof(app->games[1].disc_id), "TEST90082");
+    /* Every entry belongs to a library title, so dropping removed discs makes no room. */
+    for (int i = 0; i < MAX_LIBRARY_GAMES; i++) {
+        PlayerTitlePlay *entry = &app->settings.title_play[i];
+        memset(entry, 0, sizeof(*entry));
+        snprintf(entry->key, sizeof(entry->key), "TEST90082");
+        entry->mode = PLAYER_PLAY_AUTHENTIC;
+        entry->logic_60 = -1;
+        for (int p = 0; p < PLAYER_PART_COUNT; p++) entry->part[p] = -1;
+    }
+    app->settings.title_play_count = MAX_LIBRARY_GAMES;
+    player_app_cycle_title_play_mode(app, 0);
+    assert(strcmp(app->last_error.error_code, "TITLE_SETTINGS_FULL") == 0);
+    assert(strcmp(player_error_badge(&app->last_error), "Settings full") == 0);
+    assert(player_app_title_play_mode(app, 0) == PLAYER_PLAY_LIBRARY);    /* nothing changed */
+    assert(app->settings.title_play_count == MAX_LIBRARY_GAMES);
+
+    player_app_set_added_title_missing_error(app);
+    assert(strcmp(app->last_error.error_code, "LIBRARY_TITLE_NOT_FOUND") == 0);
+    assert(strcmp(app->last_error.title, "Game not found in library") == 0);
+    assert(strcmp(app->last_error.message,
+                  "The title could not be found in the library after adding it. Add the "
+                  "disc again from the library.") == 0);
+    assert(strcmp(player_error_badge(&app->last_error), "Game not found") == 0);
+    assert(app->last_error.return_view == VIEW_LIBRARY);
     free(app);
 }
 
@@ -20171,7 +21699,7 @@ static void test_play_mode_sas_settings(void) {
         assert(saved && strstr(saved, "\"smooth\": \"off\", \"sas\": \"sinc\", "
                                       "\"tess\": \"off\", \"cull\": \"off\", \"upscale\": \"off\", "
                                       "\"stick\": \"off\", \"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
         assert(strstr(saved, "\"TEST92001\": {\"mode\": \"library\", \"sas\": \"off\"}") != NULL);
         free(saved);
     }
@@ -20199,7 +21727,7 @@ static void test_play_mode_sas_settings(void) {
         assert(saved && strstr(saved, "\"smooth\": \"off\", \"sas\": \"off\", "
                                       "\"tess\": \"off\", \"cull\": \"off\", \"upscale\": \"off\", "
                                       "\"stick\": \"off\", \"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
         assert(strstr(saved, "\"TEST92001\": {\"mode\": \"library\", \"sas\": \"sinc\"}") != NULL);
         free(saved);
     }
@@ -20267,7 +21795,7 @@ static void test_play_mode_cull_settings(void) {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"cull\": \"on\", \"upscale\": \"off\", "
                                       "\"stick\": \"off\", \"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
         free(saved);
     }
     memset(back, 0, sizeof(*back));
@@ -20355,7 +21883,7 @@ static void test_play_mode_shadow_settings(void) {
     assert(player_app_save_settings(app, path) == NK_OK);
     {
         char *saved = read_text_file(path);
-        assert(saved && strstr(saved, "\"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"soft\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\"}") != NULL);
+        assert(saved && strstr(saved, "\"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"soft\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
         assert(strstr(saved, "\"TEST93001\": {\"mode\": \"ace\", \"shadow\": \"off\"}") != NULL);
         free(saved);
     }
@@ -20484,7 +22012,7 @@ static void test_play_mode_peak_settings(void) {
     assert(player_app_save_settings(app, path) == NK_OK);
     {
         char *saved = read_text_file(path);
-        assert(saved && strstr(saved, "\"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"limit\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\"}") != NULL);
+        assert(saved && strstr(saved, "\"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"limit\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
         assert(strstr(saved, "\"TEST97001\": {\"mode\": \"library\", \"peak\": \"off\"}") != NULL);
         free(saved);
     }
@@ -20581,7 +22109,7 @@ static void test_play_mode_stick_settings(void) {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"cull\": \"off\", \"upscale\": \"off\", \"stick\": \"on\", "
                                       "\"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
         free(saved);
     }
 
@@ -20745,7 +22273,7 @@ static void test_play_mode_load_settings(void) {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"cull\": \"off\", \"upscale\": \"off\", \"stick\": \"off\", "
                                       "\"load\": \"fast\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
         assert(strstr(saved, "\"TEST95001\": {\"mode\": \"ace\", \"load\": \"off\"}") != NULL);
         free(saved);
     }
@@ -20928,7 +22456,7 @@ static void test_play_mode_ssaa_settings(void) {
     assert(player_app_save_settings(app, path) == NK_OK);
     {
         char *saved = read_text_file(path);
-        assert(saved && strstr(saved, "\"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"2\", \"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\"}") != NULL);
+        assert(saved && strstr(saved, "\"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"2\", \"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
         assert(strstr(saved, "\"ssaa\": \"4\"}") != NULL && strstr(saved, "\"ssaa\": \"off\"}") != NULL);
         free(saved);
     }
@@ -21152,7 +22680,7 @@ static void test_play_mode_mips_settings(void) {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"cull\": \"off\", \"upscale\": \"off\", \"stick\": \"off\", "
                                       "\"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", \"mips\": \"on\", "
-                                      "\"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\"}") != NULL);
+                                      "\"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
         assert(strstr(saved, "\"TEST95001\": {\"mode\": \"enhanced\", \"mips\": \"off\"}") != NULL);
         free(saved);
     }
@@ -21320,7 +22848,7 @@ static void test_play_mode_texscale_settings(void) {
     assert(player_app_save_settings(app, path) == NK_OK);
     {
         char *saved = read_text_file(path);
-        assert(saved && strstr(saved, "\"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"4\", \"smart2d\": \"on\", \"depth\": \"off\"}") != NULL);
+        assert(saved && strstr(saved, "\"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"4\", \"smart2d\": \"on\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
         assert(strstr(saved, "\"texscale\": \"6\", \"smart2d\": \"off\"}") != NULL &&
                strstr(saved, "\"texscale\": \"off\", \"smart2d\": \"off\"}") != NULL &&
                strstr(saved, "\"TEST97006\": {\"mode\": \"library\", \"texscale\": \"off\"}") != NULL);
@@ -21517,7 +23045,7 @@ static void test_play_mode_depth_settings(void) {
     assert(player_app_save_settings(app, path) == NK_OK);
     {
         char *saved = read_text_file(path);
-        assert(saved && strstr(saved, "\"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"32\"}") != NULL);
+        assert(saved && strstr(saved, "\"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"32\", \"wideshape\": \"adaptive\"}") != NULL);
         assert(strstr(saved, "\"TEST98001\": {\"mode\": \"library\", \"depth\": \"off\"}") != NULL);
         free(saved);
     }
@@ -21567,6 +23095,52 @@ static void test_play_mode_depth_settings(void) {
         assert(player_play_launch_line(&r, line, sizeof(line)) && strstr(line, "depth") == NULL);
     }
 
+    /* Picture shape (#4966): settings.json round trip (library + per-title), launch line and
+       unknown-word fallback to Adaptive. */
+    {
+        memset(app, 0, sizeof(*app));
+        player_app_settings_init_default(&app->settings);
+        app->settings.enhanced.library = PLAYER_PLAY_ENHANCED;
+        app->settings.enhanced.part[PLAYER_PART_WIDE] = 1;
+        app->settings.enhanced.part[PLAYER_PART_WIDE_SHAPE] = ACE_WIDE_SHAPE_21_9;
+        app->game_count = 2;
+        {
+            int n0 = snprintf(app->games[0].disc_id, sizeof(app->games[0].disc_id), "TEST99001");
+            int n1 = snprintf(app->games[1].disc_id, sizeof(app->games[1].disc_id), "TEST99002");
+            assert(n0 > 0 && (size_t)n0 < sizeof(app->games[0].disc_id));
+            assert(n1 > 0 && (size_t)n1 < sizeof(app->games[1].disc_id));
+        }
+        /* Cycle title 0: library -> Adaptive -> 16:9 -> 21:9 -> 32:9 */
+        player_app_cycle_title_part(app, 0, PLAYER_PART_WIDE_SHAPE);
+        player_app_cycle_title_part(app, 0, PLAYER_PART_WIDE_SHAPE);
+        player_app_cycle_title_part(app, 0, PLAYER_PART_WIDE_SHAPE);
+        player_app_cycle_title_part(app, 0, PLAYER_PART_WIDE_SHAPE);
+        assert(player_app_title_part(app, 0, PLAYER_PART_WIDE_SHAPE) == ACE_WIDE_SHAPE_32_9);
+        assert(player_app_save_settings(app, path) == NK_OK);
+        {
+            char *saved = read_text_file(path);
+            assert(saved && strstr(saved, "\"wideshape\": \"21:9\"") != NULL);
+            assert(strstr(saved, "\"TEST99001\": {\"mode\": \"library\", \"wideshape\": \"32:9\"}") != NULL);
+            free(saved);
+        }
+        memset(back, 0, sizeof(*back));
+        assert(player_app_load_settings(back, path) == NK_OK);
+        assert(back->settings.enhanced.part[PLAYER_PART_WIDE_SHAPE] == ACE_WIDE_SHAPE_21_9);
+        player_play_resolve(&back->settings, "TEST99001", &r);
+        assert(r.on && r.part[PLAYER_PART_WIDE_SHAPE] == ACE_WIDE_SHAPE_32_9);
+        assert(player_play_launch_line(&r, line, sizeof(line)) && strstr(line, ";wideshape=32:9") != NULL);
+        player_play_resolve(&back->settings, "TEST99002", &r);
+        assert(r.on && r.part[PLAYER_PART_WIDE_SHAPE] == ACE_WIDE_SHAPE_21_9);
+        assert(player_play_launch_line(&r, line, sizeof(line)) && strstr(line, ";wideshape=21:9") != NULL);
+        write_text_file(path,
+            "{\"schema_version\": 2,"
+            " \"enhanced\": {\"default\": \"enhanced\", \"wide\": \"fill\", \"wideshape\": \"4:3\"}}");
+        memset(back, 0, sizeof(*back));
+        assert(player_app_load_settings(back, path) == NK_OK);
+        assert(back->settings.enhanced.part[PLAYER_PART_WIDE_SHAPE] == ACE_WIDE_SHAPE_ADAPTIVE);
+        player_play_resolve(&back->settings, "TEST99002", &r);
+        assert(player_play_launch_line(&r, line, sizeof(line)) && strstr(line, "wideshape=") == NULL);
+    }
     remove(path);
     (void)test_rmdir(root);
     free(config);
@@ -21628,7 +23202,7 @@ static void test_play_mode_pad_settings(void) {
     {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"late\", "
-                                      "\"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\"}") != NULL);
+                                      "\"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
         assert(strstr(saved, "\"TEST92001\": {\"mode\": \"ace\", \"pad\": \"off\"}") != NULL);
         free(saved);
     }
@@ -21709,7 +23283,7 @@ static void test_play_mode_tess_settings(void) {
         assert(saved && strstr(saved, "\"sas\": \"off\", \"tess\": \"4\", \"cull\": \"off\", "
                                       "\"upscale\": \"off\", \"stick\": \"off\", \"load\": \"off\", "
                                       "\"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
         assert(strstr(saved, "\"TEST93001\": {\"mode\": \"library\", \"tess\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST93002\": {\"mode\": \"ace\", \"tess\": \"2\"}") != NULL);
         free(saved);
@@ -22726,7 +24300,7 @@ static void test_play_mode_twin_settings(void) {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"upscale\": \"off\", \"stick\": \"off\", "
                                       "\"load\": \"off\", \"twin\": \"on\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
         assert(strstr(saved, "\"TEST92001\": {\"mode\": \"library\", \"twin\": \"off\"}") != NULL);
         free(saved);
     }
@@ -22753,7 +24327,7 @@ static void test_play_mode_twin_settings(void) {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"upscale\": \"off\", \"stick\": \"off\", "
                                       "\"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
         assert(strstr(saved, "\"TEST92001\": {\"mode\": \"library\", \"twin\": \"on\"}") != NULL);
         free(saved);
     }
@@ -22866,6 +24440,53 @@ static void test_play_mode_smooth_motion(void) {
     assert(player_play_launch_line(&r, line, sizeof(line)) &&
            strcmp(line, "v1;tier=enhanced;af=16;text=on;readout=off;notice=on;wide=fill;"
                         "smooth=off;sas=off;tess=off;twin=off") == 0);
+    /* Picture shape (#4966): Adaptive keeps the default launch line byte-identical; 16:9, 21:9
+       and 32:9 append wideshape=<shape> when Widescreen is on, omit it when Widescreen is off,
+       and unknown values are refused by ace_parse. */
+    assert(settings.enhanced.part[PLAYER_PART_WIDE_SHAPE] == ACE_WIDE_SHAPE_ADAPTIVE);
+    {
+        static const struct { int val; const char *label; const char *word; } k_shapes[] = {
+            { ACE_WIDE_SHAPE_ADAPTIVE, "Adaptive", "adaptive" },
+            { ACE_WIDE_SHAPE_16_9, "16:9", "16:9" },
+            { ACE_WIDE_SHAPE_21_9, "21:9", "21:9" },
+            { ACE_WIDE_SHAPE_32_9, "32:9", "32:9" }
+        };
+        for (size_t si = 0; si < sizeof(k_shapes) / sizeof(k_shapes[0]); si++) {
+            assert(strcmp(player_enhanced_part_label(PLAYER_PART_WIDE_SHAPE, k_shapes[si].val),
+                          k_shapes[si].label) == 0);
+            settings.enhanced.part[PLAYER_PART_WIDE_SHAPE] = k_shapes[si].val;
+            player_play_resolve(&settings, "TEST90001", &r);
+            assert(r.on && r.part[PLAYER_PART_WIDE_SHAPE] == k_shapes[si].val);
+            assert(player_play_launch_line(&r, line, sizeof(line)));
+            AceConfig parsed;
+            char why[64];
+            assert(ace_parse(line, &parsed, why, sizeof(why)) == 1);
+            assert(parsed.wide == ACE_WIDE_FILL && parsed.wide_shape == k_shapes[si].val);
+            if (k_shapes[si].val == ACE_WIDE_SHAPE_ADAPTIVE) {
+                assert(strstr(line, "wideshape=") == NULL);
+            } else {
+                char needle[32];
+                int nn = snprintf(needle, sizeof(needle), ";wideshape=%s", k_shapes[si].word);
+                assert(nn > 0 && (size_t)nn < sizeof(needle) && strstr(line, needle) != NULL);
+            }
+        }
+        settings.enhanced.part[PLAYER_PART_WIDE] = 0;
+        settings.enhanced.part[PLAYER_PART_WIDE_SHAPE] = ACE_WIDE_SHAPE_21_9;
+        player_play_resolve(&settings, "TEST90001", &r);
+        assert(player_play_launch_line(&r, line, sizeof(line)) &&
+               strstr(line, "wideshape=") == NULL);
+        {
+            AceConfig bad_cfg;
+            char why[64];
+            assert(ace_parse("v1;tier=enhanced;af=16;text=on;readout=off;notice=on;wide=fill;"
+                             "smooth=off;sas=off;tess=off;twin=off;wideshape=4:3",
+                             &bad_cfg, why, sizeof(why)) == 0);
+            assert(strcmp(why, "bad value") == 0);
+        }
+        settings.enhanced.part[PLAYER_PART_WIDE] = 1;
+        settings.enhanced.part[PLAYER_PART_WIDE_SHAPE] = ACE_WIDE_SHAPE_ADAPTIVE;
+        player_play_resolve(&settings, "TEST90001", &r);
+    }
     player_play_apply_logic_60(&r, true);
     assert(r.part[PLAYER_PART_WIDE] == 1 && player_play_launch_line(&r, line, sizeof(line)) &&
            strstr(line, "tier=ace;") != NULL && strstr(line, ";wide=fill;") != NULL);
@@ -22909,6 +24530,7 @@ static void expect_line_parses_in_runtime(const PlayerPlayResolved *r) {
     assert(c.readout == r->part[PLAYER_PART_READOUT]);
     assert(c.notice == r->part[PLAYER_PART_NOTICE]);
     assert(c.wide == (r->part[PLAYER_PART_WIDE] ? ACE_WIDE_FILL : ACE_WIDE_OFF));
+    assert(c.wide_shape == (r->part[PLAYER_PART_WIDE] ? r->part[PLAYER_PART_WIDE_SHAPE] : 0));
     assert(c.smooth == (r->part[PLAYER_PART_SMOOTH] ? ACE_SMOOTH_X2 : ACE_SMOOTH_OFF));
     assert(c.sas == (r->part[PLAYER_PART_SAS] ? ACE_SAS_SINC : ACE_SAS_OFF));
     assert(c.twin == (r->part[PLAYER_PART_TWIN] ? 1 : 0));
@@ -23001,8 +24623,9 @@ static void test_play_mode_line_parses_in_runtime(void) {
             assert(player_play_launch_line(&r, line, sizeof(line)));
             const size_t n = strlen(line);
             static const char ace_tail[] =
-                ";ssaa=4;peak=limit;texpack=on;pad=late;shadow=soft;texscale=6;smart2d=on;cull=on";
-            static const char enhanced_tail[] = ";ssaa=4;peak=limit;texpack=on;texscale=6;smart2d=on";
+                ";ssaa=4;peak=limit;texpack=on;pad=late;shadow=soft;texscale=6;smart2d=on;wideshape=32:9;cull=on";
+            static const char enhanced_tail[] =
+                ";ssaa=4;peak=limit;texpack=on;texscale=6;smart2d=on;wideshape=32:9";
             const size_t ace_n = sizeof(ace_tail) - 1u;
             const size_t enhanced_n = sizeof(enhanced_tail) - 1u;
             if (modes[m] == PLAYER_PLAY_ACE)
@@ -23114,7 +24737,7 @@ static void test_play_mode_upscale_settings(void) {
         assert(saved && strstr(saved, "\"sas\": \"off\", \"tess\": \"off\", \"cull\": \"off\", "
                                       "\"upscale\": \"fsr1\", \"stick\": \"off\", \"load\": \"off\", "
                                       "\"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
         assert(strstr(saved, "\"TEST94001\": {\"mode\": \"library\", \"upscale\": \"off\", \"twin\": \"off\"}") != NULL);
         free(saved);
     }
@@ -24701,9 +26324,17 @@ static void test_player_nickname(void) {
     assert(strcmp(app->settings.nickname, "Player") == 0);
     assert(player_app_nickname_prompt_visible(app));
 
-    /* Skip keeps "Player", and the prompt does not come back after a reload. */
+    /* Skip keeps "Player", and the prompt does not come back after a reload. What the command
+       line had that was ignored, on the Library under the prompt, is still there once the
+       prompt is answered (#3781). */
+    snprintf(app->cli_notice, sizeof(app->cli_notice), "ignored-argument notice");
     assert(player_app_nickname_prompt_answer(app, NULL));
     assert(!player_app_nickname_prompt_visible(app));
+    {
+        char notices[1024];
+        player_app_library_notices_join(app, notices, sizeof(notices));
+        assert(strstr(notices, "ignored-argument notice") != NULL);
+    }
     assert(strcmp(app->settings.nickname, "Player") == 0);
     saved = read_text_file(path);
     assert(saved && strstr(saved, "\"nickname\": \"Player\"") != NULL &&
@@ -27364,12 +28995,52 @@ static void test_memstick_stock_entry(const char *self) {
 
     assert(nk_platform_get_path(NK_PATH_SAVES, saves, sizeof(saves)));
     assert(native_test_path_within(saves, root));
-    NkMemstickPaths paths;
-    assert(nk_memstick_layout_paths(saves, &paths));
-
     char own[NK_MAX_PATH + 32];
     snprintf(own, sizeof(own), "%s%c%s", saves, sep, game.disc_id);
     native_test_set_env("SR_MEMSTICK", "");
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) && defined(NK_SAVES_TEST_SEAMS)
+    {
+        /* #4732: a package launch's two derived roots, the shared stick and, where the game
+           cannot hold the stick's lock, the game's own folder. Each is refused before that
+           folder is made. */
+        NkMemstickPaths initial_paths;
+        static NkLaunchSession refused;
+        assert(nk_memstick_layout_paths(saves, &initial_paths));
+        const struct { const char *name; const char *folder; int holds_lock; } derived[] = {
+            { "package shared", initial_paths.stick, 1 },
+            { "per-disc fallback", own, 0 },
+        };
+        for (size_t i = 0; i < sizeof(derived) / sizeof(derived[0]); i++) {
+            char selected[NK_MAX_PATH * 2];
+            assert(nk_platform_path_is_absolute(derived[i].folder));
+            assert(nk_platform_path_missing(derived[i].folder));
+            /* POSIX realpath needs the folder to exist. The launch check uses its spelling
+               before creation on that host. */
+            const char *candidate = nk_platform_absolute_path(derived[i].folder, selected,
+                                                               sizeof(selected))
+                ? selected : derived[i].folder;
+            nk_launch_test_set_title_holds_lock(derived[i].holds_lock);
+            nk_launch_test_set_memstick_volume_root(candidate);
+            NkResult result = nk_launch_prepare_session(&refused, &game, root);
+            nk_launch_test_set_memstick_volume_root(NULL);
+            nk_launch_test_set_title_holds_lock(-1);
+            assert(result == NK_ERROR_MEMSTICK_ROOT_REFUSED);
+            assert(refused.package_launch && refused.memstick_root[0] == '\0');
+            assert(refused.shared_stick_deferred == (derived[i].holds_lock == 0));
+            assert(strstr(refused.last_error, "top folder of a whole drive") != NULL);
+            assert(nk_platform_path_missing(derived[i].folder));
+            printf("[PLAYER_STATE_TEST] %s Memory Stick root refused\n", derived[i].name);
+        }
+    }
+#else
+    printf("[PLAYER_STATE_TEST] derived Memory Stick refusals: NOT_RUN (built without "
+           "NK_PLAYER_STATE_TEST_SEAMS and NK_SAVES_TEST_SEAMS)\n");
+#endif
+    /* The shared stick uses the real saves path. The per-game folder may use a TEMP alias. */
+    char real_saves[NK_MAX_PATH];
+    assert(nk_platform_real_path(saves, real_saves, sizeof(real_saves)));
+    NkMemstickPaths paths;
+    assert(nk_memstick_layout_paths(real_saves, &paths));
     native_test_set_env("NK_REPEAT_LAUNCH_REPORT_FILE", report);
     native_test_set_env("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
     native_test_set_env("NK_REPEAT_LAUNCH_ABORT", "");
@@ -27572,7 +29243,7 @@ static void test_memstick_stock_entry(const char *self) {
         observed = read_repeat_launch_report(report);
     }
     char claims[NK_MAX_PATH];
-    assert(nk_memstick_claims_file(saves, game.disc_id, claims));
+    assert(nk_memstick_claims_file(paths.saves, game.disc_id, claims));
     assert(observed.valid && strcmp(observed.memstick, paths.stick) == 0);
     assert(strcmp(observed.claims, claims) == 0);
 
@@ -27671,7 +29342,9 @@ static void test_memstick_stock_entry(const char *self) {
         assert(player_app_open_save_folder_path(app, 0, folder, sizeof(folder), error,
                                                 sizeof(error)));
         snprintf(expected, sizeof(expected), "%s%cPSP%cSAVEDATA", paths.stick, sep, sep);
-        assert(strcmp(folder, expected) == 0);
+        char real_folder[NK_MAX_PATH];
+        assert(nk_platform_real_path(folder, real_folder, sizeof(real_folder)));
+        assert(strcmp(real_folder, expected) == 0);
         assert(remove(report) == 0);
         assert(player_app_launch_game(app, 0));
         assert(strcmp(app->launch_session.memstick_root, paths.stick) == 0);
@@ -28848,9 +30521,9 @@ static void test_memstick_refusal_cards(const char *self) {
         {"SAVES_NOT_MOVED: MIGRATION_DESTINATION_CONFLICT", NK_UI_STR(ERROR_SAVES_CONFLICT_TITLE),
          NK_UI_STR(ERROR_SAVES_CONFLICT_MESSAGE)},
         {"MIGRATION_PATH_TOO_LONG", NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_TITLE),
-         NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_MESSAGE)},
+         NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_STEP_MESSAGE)},
         {"SAVES_NOT_MOVED: MIGRATION_PATH_TOO_LONG", NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_TITLE),
-         NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_MESSAGE)},
+         NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_STEP_MESSAGE)},
         {"SAVES_NOT_MOVED: MIGRATION_PATH_TOO_LONG_X", NK_UI_STR(ERROR_SAVES_NOT_MOVED_TITLE),
          NK_UI_STR(ERROR_SAVES_NOT_MOVED_MESSAGE)},
         /* A folder-specific reason that names no folder has nothing to leave out, so it takes
@@ -28897,8 +30570,37 @@ static void test_memstick_refusal_cards(const char *self) {
         assert(!strstr(app->last_error.message, "Start without"));
     }
 
+    /* #5056: the homebrew folder card says how to clear the clash, and the folder it means is
+       in the details. It no longer says nothing was changed: the first save copy may already
+       have run (docs/FAILURE_CODES.md, HOMEBREW_FOLDER_TAKEN). Failing before: it stopped at
+       "Nothing was changed." */
+    {
+        memset(work, 0, sizeof(*work));
+        work->game_index = 0;
+        work->game = app->games[0];
+        work->failed_step = PLAYER_LAUNCH_STEP_START;
+        work->result = NK_ERROR_PROCESS_SPAWN;
+        snprintf(work->session.last_error, sizeof(work->session.last_error), "%s",
+                 "HOMEBREW_FOLDER_TAKEN: PSP/GAME/MYHB");
+        assert(!player_app_launch_finish(app, work));
+        assert(strcmp(app->last_error.error_code, "HOMEBREW_FOLDER_TAKEN") == 0);
+        assert(strcmp(app->last_error.message,
+                      NK_UI_STR(ERROR_HOMEBREW_FOLDER_TAKEN_STEP_MESSAGE)) == 0);
+        assert(strstr(app->last_error.message, "move that folder") != NULL);
+        assert(strstr(app->last_error.message, "Nothing was changed") == NULL);
+        /* The launch names this reason for a folder it could not read too
+           (NK_PBP_HB_STICK_UNREADABLE in nk_launch.c), whose owner it does not know; moving
+           that folder out clears it as well. Failing before (#5258 review): the card said
+           the folder was another program's. */
+        assert(strstr(app->last_error.message, "belongs to another program or that Nakagawa "
+                                               "can't read") != NULL);
+        assert(strstr(app->last_error.boundary_text, "PSP/GAME/MYHB") != NULL);
+    }
+
     /* The words of the path card, not only which macro it takes: it says what happened, that
-       nothing was changed, and what to do, as docs/FAILURE_CODES.md does. */
+       nothing was changed, and what to do, as docs/FAILURE_CODES.md does. #4895: the card
+       itself gives the first step, closing Nakagawa and copying its folder; the guide only
+       says which folders. Failing before: the card sent the player to the guide for any step. */
     {
         memset(work, 0, sizeof(*work));
         work->game_index = 0;
@@ -28911,10 +30613,10 @@ static void test_memstick_refusal_cards(const char *self) {
         const ErrorState *card = &app->last_error;
         assert(strcmp(card->title, "The saves folder path is too long") == 0);
         assert(strstr(card->message, "The game wasn't started"));
-        assert(strstr(card->message, "would exceed the system limit"));
+        assert(strstr(card->message, "too long"));
         assert(strstr(card->message, "Your saves were not changed."));
-        assert(strstr(card->message, "Move Nakagawa to a shorter path"));
-        assert(strstr(card->message, "docs/FAILURE_CODES.md (MIGRATION_PATH_TOO_LONG)"));
+        assert(strstr(card->message, "Close Nakagawa and copy its folder to a shorter path"));
+        assert(strstr(card->message, "MIGRATION_PATH_TOO_LONG in docs/FAILURE_CODES.md"));
         assert(!strstr(card->message, "could not resume"));
     }
 
@@ -29040,7 +30742,7 @@ static void test_memstick_refusal_cards(const char *self) {
             refused = true;
             memstick_refusal_card_is(app, "SAVES_NOT_MOVED: MIGRATION_PATH_TOO_LONG",
                                      NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_TITLE),
-                                     NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_MESSAGE));
+                                     NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_STEP_MESSAGE));
             assert(!app->launch_session.shared_stick_lock.held);
             NkMemstickPaths deep_paths;
             assert(nk_memstick_layout_paths(deep_saves, &deep_paths));
@@ -29585,6 +31287,125 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
     assert(nk_platform_set_app_data_dir_override(NULL));
 }
 
+/* #5215: a refused disc font import leads with the player's next step, on its own line, and
+   keeps the importer's reason and registered code after it and in the developer log. */
+static void assert_disc_font_failure(const PlayerApp *app, const char *step, const char *code,
+                                     const char *reason) {
+    const char *message = app->wizard.font_message;
+    const char *reason_line = strchr(message, '\n');
+    char logged[64];
+    bool in_log = false;
+    assert(reason_line != NULL);
+    assert((size_t)(reason_line - message) == strlen(step));
+    assert(strncmp(message, step, strlen(step)) == 0);
+    assert(strstr(reason_line, reason) != NULL);
+    assert(strstr(reason_line, code) != NULL);
+    assert(app->wizard.font_message_kind == PLAYER_NOTE_WARNING);
+    /* One developer log line names the code and then the reason. */
+    snprintf(logged, sizeof(logged), "failed: %s: ", code);
+    for (size_t i = 0; i < player_dev_log_count(app) && !in_log; i++) {
+        const char *line = player_dev_log_line(app, i);
+        const char *at = line ? strstr(line, logged) : NULL;
+        in_log = at != NULL && strstr(at + strlen(logged), reason) != NULL;
+    }
+    assert(in_log);
+}
+
+static void note_disc_font_refusal(PlayerApp *app, const char *code, const char *reason) {
+    NkPsarFontResult result = {0};
+    result.status = code;
+    snprintf(result.message, sizeof(result.message), "%s", reason);
+    player_app_note_disc_font_import(app, false, &result);
+}
+
+static void test_disc_font_import_steps(void) {
+    /* Every refusal the importer registers, and the step the page gives for it. */
+    static const struct {
+        const char *code;
+        const char *step;
+    } steps[] = {
+        {"PSAR_FONT_RECOVERY_REQUIRED", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_RETRY)},
+        {"PSAR_FONT_WRITE_FAILED", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_WRITE)},
+        {"PSAR_FONT_READ_FAILED", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_READ)},
+        {"PSAR_FONT_CACHE_CONFLICT", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_IMPORTED)},
+        {"PSAR_FONT_FIRMWARE_CONFLICT", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_FIRMWARE)},
+        {"PSAR_FONT_MEMORY", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_MEMORY)},
+        {"PSAR_FONT_NO_UPDATER", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_DISC)},
+        {"PSAR_FONT_FORMAT", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_DISC)},
+        {"PSAR_FONT_LAYOUT", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_DISC)},
+        {"PSAR_FONT_DECODE", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_DISC)},
+        {"PSAR_FONT_NAME", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_DISC)},
+        {"PSAR_FONT_VERSION", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_DISC)},
+        {"PSAR_FONT_NONE", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_DISC)},
+    };
+    /* The steps that must not be confused with one another. */
+    static const char *const distinct[] = {
+        NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_RETRY),    NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_WRITE),
+        NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_READ),     NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_IMPORTED),
+        NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_FIRMWARE), NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_MEMORY),
+        NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_DISC),     NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_OTHER),
+    };
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
+    NkPsarFontResult result = {0};
+    assert(app != NULL);
+
+    for (size_t i = 0; i < sizeof(distinct) / sizeof(distinct[0]); i++) {
+        for (size_t j = i + 1u; j < sizeof(distinct) / sizeof(distinct[0]); j++) {
+            assert(strcmp(distinct[i], distinct[j]) != 0);
+        }
+    }
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+        char reason[64];
+        snprintf(reason, sizeof(reason), "Synthetic reason %u", (unsigned)i);
+        note_disc_font_refusal(app, steps[i].code, reason);
+        assert_disc_font_failure(app, steps[i].step, steps[i].code, reason);
+    }
+
+    /* A status the page does not know, one that only starts like a known one in either
+       direction and a missing one still get a step and the reason. */
+    note_disc_font_refusal(app, "PSAR_FONT_RECOVERY", "A shorter near-miss status");
+    assert_disc_font_failure(app, NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_OTHER), "PSAR_FONT_RECOVERY",
+                             "A shorter near-miss status");
+    note_disc_font_refusal(app, "PSAR_FONT_MEMORY_LIMIT", "A longer near-miss status");
+    assert_disc_font_failure(app, NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_OTHER),
+                             "PSAR_FONT_MEMORY_LIMIT", "A longer near-miss status");
+    note_disc_font_refusal(app, NULL, "No status at all");
+    assert(strcmp(app->wizard.font_message,
+                  NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_OTHER) "\nNo status at all") == 0);
+    assert(app->wizard.font_message_kind == PLAYER_NOTE_WARNING);
+
+    /* A finished import shows the importer's own message and adds no failure to the developer
+       log. It is done only when all 18 fonts came with no warning. */
+    {
+        size_t failures = dev_log_count(app, "Get fonts from a game disc failed");
+        assert(failures == sizeof(steps) / sizeof(steps[0]) + 3u);
+        result.count = NK_FONT_PSP_FONT_COUNT;
+        result.status = "PSAR_FONT_INSTALLED_WITH_WARNING";
+        result.warning = true;
+        snprintf(result.message, sizeof(result.message), "18 of 18 fonts found. Retry to save the "
+                 "firmware copy");
+        player_app_note_disc_font_import(app, true, &result);
+        assert(strcmp(app->wizard.font_message, result.message) == 0);
+        assert(app->wizard.font_message_kind == PLAYER_NOTE_WARNING);
+        result.warning = false;
+        result.count = NK_FONT_PSP_FONT_COUNT - 1;
+        result.status = "PSAR_FONT_PARTIAL";
+        snprintf(result.message, sizeof(result.message), "17 of 18 fonts found");
+        player_app_note_disc_font_import(app, true, &result);
+        assert(strcmp(app->wizard.font_message, "17 of 18 fonts found") == 0);
+        assert(app->wizard.font_message_kind == PLAYER_NOTE_WARNING);
+        result.count = NK_FONT_PSP_FONT_COUNT;
+        result.status = "PSAR_FONT_OK";
+        snprintf(result.message, sizeof(result.message), "18 of 18 fonts found");
+        player_app_note_disc_font_import(app, true, &result);
+        assert(strcmp(app->wizard.font_message, "18 of 18 fonts found") == 0);
+        assert(app->wizard.font_message_kind == PLAYER_NOTE_DONE);
+        assert(dev_log_count(app, "Get fonts from a game disc failed") == failures);
+    }
+    free(app);
+    puts("Player disc font import steps PASS");
+}
+
 static void test_fonts_disc_action(const char *updater_iso) {
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
     assert(app != NULL);
@@ -29615,18 +31436,66 @@ static void test_fonts_disc_action(const char *updater_iso) {
     assert(player_app_fonts_disc(app) == another);
     assert(!player_app_fonts_import_from_disc(app));
     assert(strstr(app->wizard.font_message, "PSAR_FONT_READ_FAILED") != NULL);
+    assert_disc_font_failure(app, NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_READ),
+                             "PSAR_FONT_READ_FAILED", "Could not open the disc or updater");
     if (updater_iso) {
         /* The host harness supplies an encrypted synthetic updater on an ISO.
            Leave the first card pointing at a missing file to catch a wrong selection. */
+        char data_root[NK_MAX_PATH];
+        char blocker[NK_MAX_PATH + 8];
+        char pending[NK_MAX_PATH + 32];
+        char slot[NK_MAX_PATH + 32];
         selected->is_showcase_package = false;
         assert(strlen(updater_iso) < sizeof(another->iso_path));
         snprintf(another->iso_path, sizeof(another->iso_path), "%s", updater_iso);
         player_app_refresh_font_status(app);
         assert(app->wizard.font_own_count == 0);
+
+        /* #5215: a file where the font cache folder goes stops the import before anything is
+           saved, with the write step. */
+        assert(nk_platform_get_app_data_dir(data_root, sizeof(data_root)));
+        snprintf(blocker, sizeof(blocker), "%s%c" NK_FONT_CACHE_PARENT, data_root,
+                 nk_platform_path_separator());
+        write_text_file(blocker, "not a folder");
+        assert(!player_app_fonts_import_from_disc(app));
+        assert_disc_font_failure(app, NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_WRITE),
+                                 "PSAR_FONT_WRITE_FAILED", "Could not prepare the font cache");
+        assert(app->wizard.font_own_count == 0);
+        assert(remove(blocker) == 0);
+
         assert(player_app_fonts_import_from_disc(app));
         assert(app->wizard.font_own_count == NK_FONT_PSP_FONT_COUNT);
         assert(app->wizard.font_message_kind == PLAYER_NOTE_DONE);
         assert(strstr(app->wizard.font_message, "18 of 18 fonts found") != NULL);
+
+        /* #5215: an interrupted import's record that cannot be recovered stops the next import
+           with the retry step, not the write step; the fonts already saved stay. */
+        snprintf(pending, sizeof(pending),
+                 "%s%c" NK_FONT_CACHE_PARENT "%c" NK_FONT_CACHE_SUBDIR "%c.psar-fonts-pending",
+                 data_root, nk_platform_path_separator(), nk_platform_path_separator(),
+                 nk_platform_path_separator());
+        write_text_file(pending, "not a record");
+        assert(!player_app_fonts_import_from_disc(app));
+        assert_disc_font_failure(app, NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_RETRY),
+                                 "PSAR_FONT_RECOVERY_REQUIRED", "interrupted font import");
+        assert(app->wizard.font_own_count == NK_FONT_PSP_FONT_COUNT);
+        assert(remove(pending) == 0);
+
+        /* #5215: an imported font that differs from the disc's stops the import with the step
+           that names Remove imported fonts, and that action lets the next import through. */
+        snprintf(slot, sizeof(slot),
+                 "%s%c" NK_FONT_CACHE_PARENT "%c" NK_FONT_CACHE_SUBDIR "%c" NK_FONT_SLOT_JAPANESE_FILE,
+                 data_root, nk_platform_path_separator(), nk_platform_path_separator(),
+                 nk_platform_path_separator());
+        write_text_file(slot, "not the disc's font");
+        assert(!player_app_fonts_import_from_disc(app));
+        assert_disc_font_failure(app, NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_IMPORTED),
+                                 "PSAR_FONT_CACHE_CONFLICT", "Check your imported fonts");
+        assert(player_app_fonts_remove_imports(app));
+        assert(app->wizard.font_own_count == 0);
+        assert(player_app_fonts_import_from_disc(app));
+        assert(app->wizard.font_own_count == NK_FONT_PSP_FONT_COUNT);
+        assert(app->wizard.font_message_kind == PLAYER_NOTE_DONE);
     }
     app->fonts_page_details = true;
     player_app_close_fonts_page(app);
@@ -29639,7 +31508,30 @@ static void test_fonts_disc_action(const char *updater_iso) {
 }
 
 int main(int argc, char **argv) {
+    /* The build tools lookups see only what a test puts on PATH or names in MSYS_PATH, never
+       a developer's MSYS2 install at the default folder (#4714). */
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    package_builder_msys_default_prefix = NULL;
+#endif
+    nk_ps_set_env("MSYS_PATH", NULL);
     const bool ace_declarations_only = argc == 2 && strcmp(argv[1], "--ace-declarations") == 0;
+    if (argc == 5 && strcmp(argv[1], "--wrap-psn-fixture") == 0) {
+        char error[256];
+        size_t iso_len, pbp_len;
+        assert(strcmp(argv[2], "ULUS99998") == 0);  /* the source-owned display fixture */
+        uint8_t *iso = psn_test_read_file(argv[3], &iso_len);
+        NkKeystore *keys = nk_keystore_create();
+        assert(keys != NULL);
+        assert(nk_keystore_load_builtin(keys, error, sizeof(error)) == NK_PSP_OK);
+        NkPspCtx ctx;
+        nk_psp_ctx_init(&ctx, keys);
+        uint8_t *pbp = psp_seal_npumdimg_pbp(&ctx, argv[2], iso, iso_len, 4u, &pbp_len);
+        write_binary_file(argv[4], pbp, pbp_len);
+        free(pbp);
+        free(iso);
+        nk_keystore_free(keys);
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--news-consent") == 0) {
         native_test_create_root("news-consent");
         native_test_isolate_user_data_roots();
@@ -29658,8 +31550,11 @@ int main(int argc, char **argv) {
         char self[NK_MAX_PATH];
         assert(nk_platform_get_executable_path(self, sizeof(self)));
         test_tree_helpers_walk_a_deep_tree();
+        test_build_cache_notices_have_one_owner();
+        test_tools_cards_lead_with_cause_from_settings();
         test_bundled_prerequisite_build(self);
         test_release_install_build_starts_no_outside_python(self);
+        test_semicolon_data_folder_downloaded_tools_refused(self);
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--build-cancel") == 0) {
@@ -29681,6 +31576,14 @@ int main(int argc, char **argv) {
         return 0;
     }
 #endif
+    if (argc == 2 && strcmp(argv[1], "--queue-remove-check") == 0) {
+        native_test_create_root("queue-remove-check");
+        native_test_isolate_user_data_roots();
+        char self[NK_MAX_PATH];
+        assert(nk_platform_get_executable_path(self, sizeof(self)));
+        test_queue_removed_during_check(self);
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--automatic-save-backups") == 0) {
         native_test_create_root("automatic-save-backups");
         native_test_isolate_user_data_roots();
@@ -29795,6 +31698,7 @@ int main(int argc, char **argv) {
         test_android_package_import_validates_before_publish();
         test_android_inbox_reads_the_staged_package();
         test_android_inbox_results_hold_only_while_read();
+        test_android_inbox_replace_and_play();
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--remove-moved-tools") == 0) {
@@ -29860,6 +31764,7 @@ int main(int argc, char **argv) {
     }
 
     test_fonts_disc_action(NULL);
+    test_disc_font_import_steps();
     test_remove_moved_build_tools();
     test_versioned_user_data();
     test_setup_text_by_host();
@@ -29870,6 +31775,8 @@ int main(int argc, char **argv) {
     test_homebrew_stop_cards_name_their_limit();
     test_stage_discard_removes_a_deep_tree();
     test_tree_helpers_walk_a_deep_tree();
+    test_hard_links_count_once();
+    test_tree_tally_keeps_what_it_can_read();
 #if defined(_WIN32) || defined(_WIN64)
     test_remove_tree_deeper_than_max_path();
 #endif
@@ -29901,16 +31808,21 @@ int main(int argc, char **argv) {
     test_remove_stick_notice("SVU03511", false, true);
     test_remove_stick_notice("SVZ03511", false, false);
     test_saves_refuse_while_the_stick_is_moving();
+    test_saves_shared_folder_not_made_names_a_step();
 #if defined(NK_SAVES_TEST_SEAMS)
     test_saves_interrupted_swaps();
     test_saves_ready_stick_restore_stops_part_way();
 #endif
     test_single_instance_per_data_folder();
+    test_disc_picker_failure_shows_a_card();
+    test_ignored_argument_text_is_shown_visibly();
+    test_second_start_says_what_it_did_not_do();
     test_build_identity_matches_the_python_digest();
     test_git_snapshot_sees_a_second_change();
     test_package_build_lifecycle(self_executable);
     test_remove_tools_waits_for_package_build();
     test_build_cache_notices_have_one_owner();
+    test_tools_cards_lead_with_cause_from_settings();
     test_bundled_prerequisite_build(self_executable);
     test_release_install_build_starts_no_outside_python(self_executable);
     test_semicolon_data_folder_downloaded_tools_refused(self_executable);
@@ -29926,6 +31838,7 @@ int main(int argc, char **argv) {
     test_disc_sentences_name_every_accepted_format();
     test_unfinished_drop_waits_until_finished();
     test_dropped_file_with_long_path_is_refused_by_name();
+    test_drop_under_the_build_tools_question_is_summarised_once();
     test_platform_seam_answers_for_this_host();
     test_platform_cards_name_this_platform();
     test_windows_block_cards_name_the_block();
@@ -29937,8 +31850,10 @@ int main(int argc, char **argv) {
     test_android_generic_package_uses_its_build_manifest();
     test_android_inbox_reads_the_staged_package();
     test_android_inbox_results_hold_only_while_read();
+    test_android_inbox_replace_and_play();
     test_cancel_after_package_pass();
     test_download_cancel_question();
+    test_queue_removed_during_check(self_executable);
     test_build_outcome_is_shown_once_per_session();
     test_build_failure_reason_reaches_copy_details_whole();
     test_build_error_sentence_is_cut_at_a_character();
@@ -29959,6 +31874,7 @@ int main(int argc, char **argv) {
     test_play_mode_settings_mapping();
     test_play_mode_settings_malformed_enhanced();
     test_title_play_full_table_makes_room();
+    test_title_cards_name_only_what_was_established();
     test_play_mode_smooth_motion();
     test_play_mode_sas_settings();
     test_play_mode_cull_settings();
@@ -36929,6 +38845,14 @@ int main(int argc, char **argv) {
         assert(rep->active_view == VIEW_ERROR);
         assert(strcmp(rep->last_error.error_code,
                       "LAUNCH_DETAILS_UNAVAILABLE") == 0);
+        /* #4895: the card asks the player to check a folder, and its details name it.
+           Failing before: "the app's cache folder", with no path anywhere on the card. */
+        {
+            char cache_dir[NK_MAX_PATH];
+            assert(nk_platform_get_path(NK_PATH_CACHE, cache_dir, sizeof(cache_dir)));
+            assert(strstr(rep->last_error.message, "cache folder in the details") != NULL);
+            assert(strstr(rep->last_error.details, cache_dir) != NULL);
+        }
         assert(nk_platform_dir_exists(stale_marker_path));
         assert(remove(stale_marker_child) == 0);
         assert(test_rmdir(stale_marker_path) == 0);
@@ -37364,6 +39288,31 @@ int main(int argc, char **argv) {
                 if (*p == '|') p++;
             }
         }
+        set_environment_value("NK_REPEAT_LAUNCH_STOP_EVENTS", "");
+
+        /* #5083: a game whose window no presenter could open writes its first boot events,
+           then window_unavailable and the window-unavailable stop, and ends with status 2
+           before the game starts. The player shows the window card, naming the kept log,
+           not the start-failure or "stopped early" card. */
+        set_environment_value("NK_REPEAT_LAUNCH_STOP_EVENTS",
+                              "BOOT_EVENT phase=init public_safe=1|"
+                              "BOOT_EVENT phase=window_unavailable backend=none|"
+                              "BOOT_EVENT phase=stop reason=semantic-boundary "
+                              "boundary=window-unavailable");
+        set_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", "2");
+        assert(player_app_launch_game(rep, 0));
+        rep->launch_time_ms = 18000;
+        assert(nk_launch_wait(&rep->launch_session, 10000) == 2);
+        assert(player_app_monitor_game_session(rep, 18200));
+        assert(!rep->is_game_running);
+        assert(rep->active_view == VIEW_ERROR);
+        assert(strcmp(rep->last_error.error_code, "RUNTIME_SEMANTIC_BOUNDARY") == 0);
+        assert(strcmp(rep->last_error.stop_boundary, "window-unavailable") == 0);
+        assert(strcmp(rep->last_error.title, "Game window couldn't open") == 0);
+        assert(strstr(rep->last_error.message, "Vulkan") != NULL);
+        assert(strcmp(rep->last_error.log_file_path, run_log_last) == 0);
+        assert(run_log_contains(run_log_last, "boundary=window-unavailable\n"));
+        set_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", "9");
         set_environment_value("NK_REPEAT_LAUNCH_STOP_EVENTS", "");
         set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "");
 
@@ -38838,6 +40787,9 @@ int main(int argc, char **argv) {
         assert(player_stage_title_takes_data_from_disc(&plan->request));
         free(plan);
         assert(player_app_inspected_game_needs_staging(probe));
+        /* #4895: its data-missing card says to add the disc again, which stages the data.
+           Failing before: "Add the missing files", with no page that adds them. */
+        data_missing_card_says(inspected, NK_UI_STR(ERROR_TITLE_DATA_MISSING_MESSAGE));
 
         /* ADD TO LIBRARY hands the disc to the wizard's staging worker; the
            game is saved only when its files are in place. */
@@ -38864,6 +40816,9 @@ int main(int argc, char **argv) {
         snprintf(inspected->disc_id, sizeof(inspected->disc_id), "TEST90022");
         snprintf(inspected->title_id, sizeof(inspected->title_id), "plain-data-test90022-v1");
         assert(!player_app_inspected_game_needs_staging(probe));
+        /* Adding this disc again stages nothing, so its card does not name that step (#5258
+           review). Failing before: every title's card said to add the disc again. */
+        data_missing_card_says(inspected, NK_UI_STR(ERROR_TITLE_DATA_NOT_ON_DISC_MESSAGE));
         probe->active_view = VIEW_SUPPORTED_TITLE;
         assert(player_app_add_inspected_game(probe));
         assert(probe->active_view == VIEW_LIBRARY);
@@ -39081,6 +41036,19 @@ int main(int argc, char **argv) {
         assert(rooted->active_view == VIEW_ERROR);
         assert(strcmp(rooted->last_error.error_code, "FACTORY_RESET_UNVERIFIED_ROOT") == 0);
         assert(player_app_factory_reset_folders(rooted, NULL, PLAYER_FACTORY_RESET_FOLDERS) == 0u);
+        /* #5056: the card names a step, moving the folders by hand, and its details name the
+           folders in use. Failing before: "Nothing was moved." and no folder anywhere. */
+        assert(strstr(rooted->last_error.message, "move the folders named in the details") !=
+               NULL);
+        assert(strstr(rooted->last_error.details, root) != NULL);
+        /* Android always has this layout, in storage the player can't open, so its card names
+           no step (#5258 review). Failing before: it said to move the folders too. */
+        assert(strcmp(rooted->last_error.message,
+                      player_factory_reset_unverified_text(nk_platform_host_kind(), true)) == 0);
+        assert(strcmp(player_factory_reset_unverified_text(NK_HOST_WINDOWS, true),
+                      NK_UI_STR(ERROR_FACTORY_RESET_UNVERIFIED_MESSAGE)) == 0);
+        assert(strcmp(player_factory_reset_unverified_text(NK_HOST_ANDROID, true),
+                      NK_UI_STR(ERROR_FACTORY_RESET_UNVERIFIED_NO_FOLDER_MESSAGE)) == 0);
 
         const char *const foreign[] = {prefixed_file, personal_file, NULL};
         const char notes[] = "personal notes\n";
@@ -39089,7 +41057,7 @@ int main(int argc, char **argv) {
             if (foreign[i]) write_text_file(foreign[i], notes);
             assert(!player_app_factory_reset(rooted, "20261204-010203"));
             assert(strcmp(rooted->last_error.error_code, "FACTORY_RESET_UNVERIFIED_ROOT") == 0);
-            assert(strstr(rooted->last_error.message, "Nothing was moved.") != NULL);
+            assert(strstr(rooted->last_error.message, "nothing was moved") != NULL);
             assert(!rooted->factory_reset_done && !rooted->should_quit);
             assert(!nk_platform_dir_exists(backup));
             assert(nk_platform_file_exists(library) && nk_platform_file_exists(kept_log));
@@ -39107,6 +41075,58 @@ int main(int argc, char **argv) {
         assert(test_remove_tree(root));
         printf("[PLAYER_STATE_TEST] factory reset refuses an unverified rooted layout PASSED\n");
     }
+#if defined(__linux__) && !defined(__ANDROID__)
+    {
+        /* #5258 review: with no folder to name, the details are empty, so the card does not
+           send the player to them. Here neither the data nor the settings folder resolves:
+           HOME and the XDG homes both layouts read are unset. Failing before: the card said
+           "move the folders named in the details" over empty details. */
+        static const char *const homes[] = {"HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"};
+        char *kept_home[3];
+        bool had_home[3];
+        for (size_t i = 0; i < 3u; ++i) {
+            kept_home[i] = capture_environment_value(homes[i], &had_home[i]);
+            nk_ps_set_env(homes[i], NULL);
+        }
+        char unresolved[NK_MAX_PATH];
+        bool data_unresolved = !nk_platform_resolve_path(NK_PATH_DATA, unresolved,
+                                                         sizeof(unresolved));
+        bool config_unresolved = !nk_platform_resolve_path(NK_PATH_CONFIG, unresolved,
+                                                           sizeof(unresolved));
+        PlayerApp *unnamed = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+        assert(unnamed != NULL);
+        player_app_open_factory_reset(unnamed);
+        for (size_t i = 0; i < 3u; ++i) {
+            restore_environment_value(homes[i], kept_home[i], had_home[i]);
+            free(kept_home[i]);
+        }
+        assert(data_unresolved && config_unresolved);
+        assert(unnamed->active_view == VIEW_ERROR);
+        assert(strcmp(unnamed->last_error.error_code, "FACTORY_RESET_UNVERIFIED_ROOT") == 0);
+        assert(unnamed->last_error.details[0] == '\0');
+        assert(strcmp(unnamed->last_error.message,
+                      NK_UI_STR(ERROR_FACTORY_RESET_UNVERIFIED_NO_FOLDER_MESSAGE)) == 0);
+        assert(strstr(unnamed->last_error.message, "nothing was moved") != NULL);
+        assert(strstr(unnamed->last_error.message, "details") == NULL);
+        free(unnamed);
+        printf("[PLAYER_STATE_TEST] factory reset with no folder to name points at no details "
+               "PASSED\n");
+        /* A data folder that is the filesystem root is never one to move: only the settings
+           folder in it is named. */
+        assert(nk_platform_set_app_data_dir_override("/"));
+        PlayerApp *at_root = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+        assert(at_root != NULL);
+        player_app_open_factory_reset(at_root);
+        char root_config[NK_MAX_PATH];
+        char only_config[NK_MAX_PATH + 32];
+        assert(nk_platform_resolve_path(NK_PATH_CONFIG, root_config, sizeof(root_config)));
+        snprintf(only_config, sizeof(only_config), "Folder in use: %s", root_config);
+        assert(nk_platform_set_app_data_dir_override(NULL));
+        assert(strcmp(at_root->last_error.error_code, "FACTORY_RESET_UNVERIFIED_ROOT") == 0);
+        assert(strcmp(at_root->last_error.details, only_config) == 0);
+        free(at_root);
+    }
+#endif
 #if defined(__linux__) && !defined(__ANDROID__)
     {
         /* #3761 review: the move plan nests folders by their names. A cache base that is a
@@ -39252,6 +41272,10 @@ int main(int argc, char **argv) {
         player_app_open_factory_reset(legacy_app);
         assert(legacy_app->active_view == VIEW_ERROR);
         assert(strcmp(legacy_app->last_error.error_code, "FACTORY_RESET_UNVERIFIED_ROOT") == 0);
+        /* The data and settings folder is one folder, named once. */
+        assert(strstr(legacy_app->last_error.details, "Folder in use: ") ==
+               legacy_app->last_error.details);
+        assert(strchr(legacy_app->last_error.details, '\n') == NULL);
         assert(!player_app_factory_reset(legacy_app, "20261207-010204"));
         assert(!legacy_app->factory_reset_done && nk_platform_file_exists(legacy_mark));
 

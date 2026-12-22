@@ -1784,6 +1784,8 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
     nk_platform_close_process(&process);
     if (exit_code != 0) {
         (void)remove_staging(staging);
+        /* The tool's output went to log_path only when there was one (#5216): with no log
+           folder, no sentence points the user at output that was never kept. */
         if (log_path && log_path[0]) {
             snprintf(text, sizeof(text),
                      UPDATE_INSTALL_TEXT(UPDATE_UNPACK_FAILED_BODY, UPDATE_UNPACK_FAILED_BODY_LINUX),

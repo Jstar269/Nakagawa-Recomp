@@ -399,7 +399,7 @@ Sign its checksum file, `nakagawa-recomp-<version>-linux-x64.tar.gz.sha256`, twi
 
 `--archive-stage` and `--zip-stage` are the same option. The checks are the ZIP's: `SHA256SUMS.txt` is rewritten, the runtime manifest in `bin/` is verified, links, special files and `.git` are refused, and the closed archive is audited against the reference before it gets its final name. Every entry sits under one folder named after the archive (`nakagawa-recomp-<version>-linux-x64/`), so unpacking it never spreads files into the current folder; each folder has its own entry. Entries are PAX, in ordinal path order, owned by user and group 0 with no names, dated `SOURCE_DATE_EPOCH`, with mode 0755 for folders and for files that have an execute bit in the stage and 0644 for the rest; the gzip stream carries no file name and time 0. The audit holds the archive to that form: it reads the gzip stream through its CRC-32 and length trailer and refuses anything after it, and it refuses a folder that is not 0755, a file that is neither 0644 nor 0755, and a `bin/nakagawa_player` that is not 0755. An output name that is a link to another file name is refused (`PORTABLE_TAR_ALIAS`), because the top-level folder is named after the file the archive lands in. Write it on a Linux file system: on Windows the tool refuses (`PORTABLE_TAR_MODE_UNKNOWN`), because the stage's execute bits are not known there. `python tools/publish_audit.py --artifact <archive> --artifact-reference <pins>` repeats the audit on a downloaded copy.
 
-What is not there yet: the two Linux jobs have not run on a candidate, because they run only on a dispatch from `main` for a frozen candidate; the first such run is their first test, and a failure there is a defect in the job, not a reason to skip it. Without `--approved-bundle` the reference must be a separately approved pin map (the `nakagawa-release-artifact-reference` JSON above). The Linux archive has no `production_smoke` binary.
+The two Linux jobs run only on a dispatch from `main` for a frozen candidate. Both passed on the dispatch at `dcb62d987` on 2026-12-21 ([run 50882838657](https://github.com/Jstar269/nakagawa-recomp/actions/runs/50882838657)). The start check runs the staged folder with offscreen and dummy drivers, so it shows no window, sound or controller; the packed archive has its own check [below](#start-the-finished-linux-archive). A failure in a later run is a defect in the job, not a reason to skip it. Without `--approved-bundle` the reference must be a separately approved pin map (the `nakagawa-release-artifact-reference` JSON above). The Linux archive has no `production_smoke` binary.
 
 #### Start the finished Linux archive
 
@@ -517,7 +517,10 @@ silent run never shows):
    `%LOCALAPPDATA%\Nakagawa`.
 4. Delete prompts (throwaway account, Windows Sandbox or virtual machine only: this deletes `%LOCALAPPDATA%\Nakagawa`):
    tick the box and choose Uninstall; a second prompt asks again with No as the default. Answer Yes and confirm the
-   five data folders are gone.
+   five data folders (`config`, `data`, `cache`, `logs` and `saves`) are gone. Anything else in
+   `%LOCALAPPDATA%\Nakagawa` stays, such as a factory-reset backup (`<folder>-backup-<time>`), and so does that folder
+   while it holds anything. One of the five that is a junction or symbolic link stays too: nothing is deleted through
+   a link.
 5. Uninstall while the player runs: Retry/Cancel appears and nothing is removed until the player is closed.
 6. The SmartScreen text on first run matches the release notes.
 

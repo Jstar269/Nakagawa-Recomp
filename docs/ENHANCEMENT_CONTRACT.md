@@ -1352,9 +1352,11 @@ the Vulkan picture), `src/rt/gui.c` (the setting, the wing width and the softwar
   keeps its wings. `ge_wide_drawn` is true only when a wing primitive was really drawn since that clear; the
   presenter shows black wings otherwise.
 - **Presentation.** With `wide=fill` (Settings > Enhanced > Widescreen, off by default and never in Authentic), each
-  present sets the wing width from the window's shape and shows one (480 + 2D) x 272 picture: the left wing, the frame
+  present sets the wing width from the window's shape (Adaptive, the default) or from a chosen fixed shape
+  (`wideshape=16:9`, `21:9` or `32:9`, #4966) and shows one (480 + 2D) x 272 picture: the left wing, the frame
   and the right wing. The Vulkan renderer composes it on the GPU (`gegpu_present`), the software renderer in
-  `src/rt/gui.c`, and the window fits it by its own shape, so the upscaler and window captures see one picture. Only
+  `src/rt/gui.c`, and the window fits it by its own shape (pillarboxed with black side bars when the window is
+  wider, letterboxed when narrower, never cropped), so the upscaler and window captures see one picture. Only
   the SDL3/Vulkan presenter shows wings; the headless sink shows the frame alone. In this build Fill and Smooth motion
   (section 10.6) are exclusive: Smooth motion's HUD mask and depth are sized to the 480-wide frame, so with both on,
   Fill reports itself unavailable (`ACE_MODE: wide unavailable (...)`) and the run has Smooth motion only.
@@ -1763,8 +1765,8 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   - *`[hashranges]` images.* The range changes the hash as in PPSSPP, but the image must still be a whole factor of
     the whole texture (`nk_texrepl_factor` on the texture's own size): an image drawn for the range only, which
     PPSSPP stretches over the range, is counted `bad_factor` and not drawn.
-  - *Image size.* PPSSPP draws an image of any size; here it must be 2 to 6 times the texture on both axes and at
-    most 2048 texels a side. Same-size images (factor 1), larger factors and uneven ones are not drawn.
+  - *Image size.* PPSSPP draws an image of any scale or aspect ratio (PPSSPP 2.0 refuses an empty image or a side
+    over 8192 texels); here it must be 2 to 6 times the texture on both axes and at most 2048 texels a side. Same-size images (factor 1), larger factors and uneven ones are not drawn.
   - *Mipmapped textures.* A guest texture with more than one level is never replaced, even by a pack that lists
     its levels: the reader gives the levels, but the renderer does not use them yet.
   - *Image formats.* DDS, KTX2 and ZIM files match but are not decoded, so their textures are drawn as the game
@@ -1788,7 +1790,8 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
     ([#4137](https://github.com/Jstar269/nakagawa-recomp/issues/4137)).
   - *Render targets and unreadable sources.* A texture the game renders to, or whose bytes the renderer cannot
     read directly (`tex_source_ptr`), is never hashed or replaced.
-  - *Case in a folder.* PPSSPP's folder reader ignores case on every system; this reader opens a folder pack's
+  - *Case in a folder.* PPSSPP 2.0's folder reader ignores case on every system, except for a pack reached through
+    an Android content URI, where it leaves case to that storage, which already ignores it; this reader opens a folder pack's
     files by their exact name, so on a case-sensitive file system (Linux, Android) a `[hashes]` value whose case
     differs from the file's does not load. ZIP packs ignore case everywhere.
   - *Refused here, loaded there.* Lines PPSSPP keeps as comments refuse the pack here: a line with no `=` or

@@ -3623,29 +3623,61 @@ static void test_install_listed_names(void) {
     printf("[UPDATE_CHECK_TEST] install listed names: PASS\n");
 }
 
-static void test_windows_unpack_log(void) {
-    char archive[NATIVE_TEST_PATH_MAX + 32];
-    char target[NATIVE_TEST_PATH_MAX + 32];
-    char log[NATIVE_TEST_PATH_MAX + 32];
-    const char *root = native_test_get_root();
+/* An unpack that tar.exe ends with an error names the tool's output file only when the
+   player gave it one; with no log folder (NULL) no sentence points at output that was never
+   kept (#5216). Either way the next step is to unpack the ZIP by hand. A ZIP that unpacks
+   but loses a listed file is a different stop, UPDATE_INSTALL_INCOMPLETE, which names it. */
+static void test_install_unpack_failures(void) {
     char sep = nk_platform_path_separator();
+    char archive[NATIVE_TEST_PATH_MAX + 32];
+    char target[NATIVE_TEST_PATH_MAX + 48];
+    char log_path[NATIVE_TEST_PATH_MAX + 24];
     NkUpdateError error;
-    snprintf(archive, sizeof(archive), "%s%cbroken.zip", root, sep);
-    snprintf(target, sizeof(target), "%s%cno-log-install", root, sep);
-    snprintf(log, sizeof(log), "%s%cinstall-unpack.log", root, sep);
-    write_file(archive);
-    assert(!nk_update_install(archive, target, log, NULL, &error));
+    FILE *not_a_zip;
+    snprintf(archive, sizeof(archive), "%s%cbroken.zip", native_test_get_root(), sep);
+    snprintf(target, sizeof(target), "%s%cnakagawa-recomp-0.3.0-windows-x64",
+             native_test_get_root(), sep);
+    snprintf(log_path, sizeof(log_path), "%s%cinstall-unpack.log", native_test_get_root(), sep);
+    not_a_zip = nk_fopen_utf8(archive, "wb");
+    assert(not_a_zip);
+    assert(fputs("this is not an archive\n", not_a_zip) >= 0);
+    fclose(not_a_zip);
+
+    assert(!nk_update_install(archive, target, log_path, NULL, &error));
     assert(strcmp(error.code, "UPDATE_UNPACK_FAILED") == 0);
-    assert(strstr(error.message, log) && strstr(error.message, "Unpack the ZIP yourself."));
-    assert(nk_platform_file_exists(log));
+    assert(strstr(error.message, "stopped with code") != NULL);
+    assert(strstr(error.message, log_path) != NULL);
+    assert(strstr(error.message, "Unpack the ZIP yourself.") != NULL);
+    assert(nk_platform_file_exists(log_path));
+    assert(nk_platform_path_missing(target));
+
     assert(!nk_update_install(archive, target, NULL, NULL, &error));
     assert(strcmp(error.code, "UPDATE_UNPACK_FAILED") == 0);
-    assert(strstr(error.message, "while unpacking. Unpack the ZIP yourself."));
+    assert(strstr(error.message, "stopped with code") != NULL);
     assert(strstr(error.message, "output") == NULL);
+    assert(strstr(error.message, "logs folder") == NULL);
+    assert(strstr(error.message, "Unpack the ZIP yourself.") != NULL);
+    assert(nk_platform_path_missing(target));
+
+    /* Unpacked whole, but without the player the release lists. */
+    {
+        FILE *rewrite = nk_fopen_utf8(archive, "wb");
+        static const unsigned char end[1024];
+        char sums[256];
+        assert(rewrite);
+        snprintf(sums, sizeof(sums), "%s  bin/nakagawa_player.exe\r\n",
+                 "0000000000000000000000000000000000000000000000000000000000000000");
+        tar_add(rewrite, "licenses/notes..txt", "synthetic notes\n");
+        tar_add(rewrite, "SHA256SUMS.txt", sums);
+        assert(fwrite(end, 1, sizeof(end), rewrite) == sizeof(end));
+        fclose(rewrite);
+    }
+    assert(!nk_update_install(archive, target, log_path, NULL, &error));
+    assert(strcmp(error.code, "UPDATE_INSTALL_INCOMPLETE") == 0);
+    assert(strstr(error.message, "bin/nakagawa_player.exe") != NULL);
     assert(nk_platform_path_missing(target));
     assert(nk_remove_utf8(archive) == 0);
-    assert(nk_remove_utf8(log) == 0);
-    printf("[UPDATE_CHECK_TEST] Windows unpack log messages: PASS\n");
+    printf("[UPDATE_CHECK_TEST] install unpack failures: PASS\n");
 }
 #endif
 
@@ -4443,7 +4475,7 @@ int main(int argc, char **argv) {
     test_interrupted_install_staging();
 #if defined(_WIN32) || defined(_WIN64)
     test_install_listed_names();
-    test_windows_unpack_log();
+    test_install_unpack_failures();
 #endif
     test_unpack_argv();
 #if defined(__linux__) && !defined(__ANDROID__)

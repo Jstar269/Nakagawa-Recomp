@@ -18372,15 +18372,53 @@ static void test_osk_overlay_closing_press_stays_with_keyboard(void) {
            "the held START confirms the keyboard");
     expect(osk_latched_buttons(&cpu) == 0u,
            "the START that closed the keyboard does not reach the title's controller ring");
+
+    /* START is still held on the next frame: a route's PRESS holds it for several samples and a
+     * person's tap lasts about six frames. The keyboard is closed now, but the title read nothing
+     * while it was open, so the held START would reach it as a new press (#5246). */
+    s_osk_test_pulse = 0u;
+    sr_ctrl_sample();
+    expect(osk_latched_buttons(&cpu) == 0u,
+           "a START still held after the keyboard closed does not reach the title as a new press");
+    /* A late refresh (contract 11.3.9) reads the same held START from the host. Only a sample
+     * that no guest call was handed is refreshed, so each case takes a new sample first. */
+    sr_ctrl_sample();
+    expect(ctrl_refresh_allowed() &&
+               ctrl_refresh_newest(NK_PSP_BTN_START_BIT, 128u, 128u, 2u, 0u) == 1,
+           "the sample after the keyboard closed takes a late refresh");
+    expect(osk_latched_buttons(&cpu) == 0u,
+           "a late refresh does not hand the title the START still held from the keyboard");
+    /* A pulse of the held START that a refresh consumed is carried to the next sample while
+     * this one stays unread (ctrl_unread_refresh_taps): it stays out as well. */
+    sr_ctrl_sample();
+    expect(ctrl_refresh_newest(NK_PSP_BTN_START_BIT, 128u, 128u, 3u, NK_PSP_BTN_START_BIT) == 1,
+           "a refresh that consumed the held START's pulse");
+    sr_ctrl_sample();
+    expect(osk_latched_buttons(&cpu) == 0u,
+           "the held START's pulse from a late refresh does not reach the next sample");
+    /* A refresh sees the release too: START let go and pressed again between two VBLANKs is a
+     * new press, and the title gets it. */
+    sr_ctrl_sample();
+    expect(ctrl_refresh_newest(0u, 128u, 128u, 4u, 0u) == 1 &&
+               ctrl_refresh_newest(NK_PSP_BTN_START_BIT, 128u, 128u, 5u, NK_PSP_BTN_START_BIT) == 1 &&
+               osk_latched_buttons(&cpu) == NK_PSP_BTN_START_BIT,
+           "a START released and pressed again under late refreshes reaches the title");
     s_test_gui_buttons = 0u;
     s_test_gui_on = 0;
 
-    /* The next frame is the title's again. */
-    s_osk_test_pulse = 0u;
+    /* Released, the pad is the title's again. */
     sr_ctrl_sample();
     expect(osk_latched_buttons(&cpu) == 0u, "a released pad latches nothing on the next frame");
     expect(sr_syscall(&cpu, NID_OSK_SHUTDOWN) == 0u && osk_poll(&cpu) == 4u && osk_poll(&cpu) == 0u,
            "the confirmed keyboard shuts down");
+    s_test_gui_on = 1;
+    s_test_gui_buttons = NK_PSP_BTN_START_BIT;
+    sr_ctrl_sample();
+    expect(osk_latched_buttons(&cpu) == NK_PSP_BTN_START_BIT,
+           "a new START press after the release reaches the title");
+    s_test_gui_buttons = 0u;
+    s_test_gui_on = 0;
+    sr_ctrl_sample();
     sr_ctrl_test_reset_live_input();
     s_osk_overlay_mode = 0;
 }
@@ -18815,13 +18853,14 @@ static void test_game_sharing_dialog_refused(void) {
 /* ---- sceUtilityNetconf's ad hoc actions (#3365). Hot Shots Tennis opens the network dialog with
  * action 2 (connect ad hoc) and an ad hoc parameter naming its group; a PSP's dialog then runs the
  * ad hoc control library itself and finishes once the console is in that group. With Online play
- * on, the dialog connects (2), creates (4) or scans and joins (5) through the library the game
- * started, the game's handler gets the library's event, and the dialog finishes with result 0
- * (PPSSPP-derived, not PSP-measured: PPSSPP rev 3bc60270 Core/Dialog/PSPNetconfDialog.cpp). With
- * Online play off, and for an access point action, it is refused by name: CANCEL (1), nothing
- * started. Before #3365 every netconf dialog finished CANCEL, so a game could not get online
- * through it. The group names are synthetic and laid out as the game lays out its own: 8 bytes
- * with no NUL, a second name right behind the first. */
+ * or Local play on, the dialog connects (2), creates (4) or scans and joins (5) through the
+ * library the game started, the game's handler gets the library's event, and the dialog finishes
+ * with result 0 (PPSSPP-derived, not PSP-measured: PPSSPP rev 3bc60270
+ * Core/Dialog/PSPNetconfDialog.cpp). With Online play and Local play both off, and for an access
+ * point action, it is refused by name: CANCEL (1), nothing started. Before #3365 every netconf
+ * dialog finished CANCEL, so a game could not get online through it. The group names are synthetic
+ * and laid out as the game lays out its own: 8 bytes with no NUL, a second name right behind the
+ * first. */
 enum {
     NCF_MAIN = 0x089e5000u,
     NCF_ADHOC = 0x089e5100u,       /* name[8] "NCFGRP00", timeout, then "NCFGRP01" right after */
@@ -18993,8 +19032,8 @@ static void ncf_online_main_fn(CpuState *cpu) {
     s_ncf_done = 1;
 }
 
-/* Online play off: the lone-console library is up, and an ad hoc netconf is still refused by
- * name. Nothing starts: no request, no event, the state stays 0. */
+/* Online play and Local play both off: the lone-console library is up, and an ad hoc netconf is
+ * still refused by name. Nothing starts: no request, no event, the state stays 0. */
 static void ncf_offline_main_fn(CpuState *cpu) {
     expect(adh_startup(), "netconf ad hoc offline: sceNetInit, AdhocctlInit and AddHandler");
     ncf_adhoc_param(NCF_ADHOC, "NCFGRP00", 0u);
@@ -19004,7 +19043,7 @@ static void ncf_offline_main_fn(CpuState *cpu) {
     (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
     expect(st == 3u && MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 1u && adh_state() == 0u &&
                s_adh_events == events,
-           "netconf ad hoc with Online play off: CANCEL (1), no connect, no event");
+           "netconf ad hoc with Online play and Local play both off: CANCEL (1), no connect, no event");
     expect(ncf_shutdown(), "netconf ad hoc offline: ShutdownStart, then NONE");
     expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u &&
                net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u,
@@ -19014,8 +19053,9 @@ static void ncf_offline_main_fn(CpuState *cpu) {
 
 static void test_netconf_adhoc_dialog(void) {
     extern void sr_hle_test_set_adhoc_transport(NkAdhocTransport *t);
-    /* Online play off, even with a stale server. A numeric address would open the lobby
-     * socket during AdhocctlInit without waiting for a DNS worker. */
+    /* Online play and Local play both off (SR_ADHOC_ENABLED=0), even with a stale server. A
+     * numeric address would open the lobby socket during AdhocctlInit without waiting for a DNS
+     * worker. */
     uint32_t loaded_end = adh_fixture_begin();
     hle_test_setenv("SR_ADHOC_ENABLED", "0");
     hle_test_setenv("SR_ADHOC_SERVER", "127.0.0.1:27312");
@@ -19023,10 +19063,22 @@ static void test_netconf_adhoc_dialog(void) {
     sr_hle_test_osk_slot_reset();
     s_ncf_done = 0;
     const unsigned before = nk_relay_client_socket_attempts_for_test();
+    char log[4096];
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
     adh_run(NCF_MAIN, ncf_offline_main_fn);
+    log[0] = '\0';
+    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+    fputs(log, stderr);   /* the run log keeps the fixture's own lines, a FAIL among them */
     expect(s_ncf_done, "netconf ad hoc offline: the fixture ran to its end");
+    /* Either switch sets SR_ADHOC_ENABLED=1, so the refusal names both (#5400). */
+    expect(capturing && strstr(log, "sceUtilityNetconf: ad hoc connect of group \"NCFGRP00\" refused: "
+                                    "Online play and Local play are both off; the dialog finishes "
+                                    "CANCELLED (result 1, UNMEASURED)") != NULL,
+           "netconf ad hoc offline: the refusal on stderr names Online play and Local play");
     expect(nk_relay_client_socket_attempts_for_test() == before,
-           "netconf ad hoc offline: Online play off never attempts a relay socket");
+           "netconf ad hoc offline: Online play and Local play both off never attempts a relay socket");
     hle_test_setenv("SR_ADHOC_SERVER", NULL);
     hle_test_setenv("SR_ADHOC_ENABLED", NULL);
     sr_hle_test_osk_slot_reset();
@@ -19365,6 +19417,8 @@ static void test_msg_dialog_in_window(void) {
     expect(msg_ui_frame(&cpu, NK_PSP_BTN_RIGHT_BIT) == 2u && view->cursor == 1, "Right moves the cursor to No");
     expect(osk_latched_buttons(&cpu) == 0u,
            "while the dialog is open the title's pad reads nothing (the press went to the dialog)");
+    s_test_gui_on = 1;
+    s_test_gui_buttons = NK_PSP_BTN_CROSS_BIT;                /* held past the answer */
     expect(msg_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && !sr_msgdialog_overlay_active() &&
                msg_ui_pressed() == 2u,
            "Cross on No answers No: buttonPressed (+0x240) is 2");
@@ -19372,6 +19426,18 @@ static void test_msg_dialog_in_window(void) {
     expect(msg_ui_frame(&cpu, 0u) == 3u && MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x1cu) == 0u &&
                MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x23cu) == 0x10u,
            "the answered dialog is FINISHED with result 0 and its options word as written");
+    expect(osk_latched_buttons(&cpu) == 0u,
+           "a Cross still held after it answered the dialog does not reach the title (#5246)");
+    s_test_gui_buttons = 0u;
+    sr_ctrl_sample();
+    s_test_gui_buttons = NK_PSP_BTN_CROSS_BIT;
+    sr_ctrl_sample();
+    expect(osk_latched_buttons(&cpu) == NK_PSP_BTN_CROSS_BIT,
+           "a new Cross press after the release reaches the title");
+    s_test_gui_buttons = 0u;
+    s_test_gui_on = 0;
+    sr_ctrl_sample();
+    sr_ctrl_test_reset_live_input();
     sr_hle_test_osk_slot_reset();
 
     /* 2. Default No puts the cursor on No, and Circle answers No. */
@@ -21246,6 +21312,14 @@ static void test_dialog_draw_failure_releases_pad_and_pause(void) {
     expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_ACCEPTED,
            "draw-fail: pause is accepted once the undrawable message dialog is abandoned");
     dialog_draw_fail_clear_pause();
+    /* The START held while the dialog owned the pad stays out of the title until it is
+     * released (#5246); the next press is the title's. */
+    sr_ctrl_sample();
+    expect(osk_latched_buttons(&cpu) == 0u,
+           "draw-fail: a START held since the message dialog was open stays out of the title");
+    s_test_gui_buttons = 0u;
+    sr_ctrl_sample();
+    s_test_gui_buttons = NK_PSP_BTN_START_BIT;
     sr_ctrl_sample();
     expect((osk_latched_buttons(&cpu) & NK_PSP_BTN_START_BIT) != 0u,
            "draw-fail: pad reaches the title again after message dialog draw failure");
@@ -21292,6 +21366,14 @@ static void test_dialog_draw_failure_releases_pad_and_pause(void) {
     expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_ACCEPTED,
            "draw-fail: pause is accepted once the undrawable save list is abandoned");
     dialog_draw_fail_clear_pause();
+    /* The START held while the dialog owned the pad stays out of the title until it is
+     * released (#5246); the next press is the title's. */
+    sr_ctrl_sample();
+    expect(osk_latched_buttons(&cpu) == 0u,
+           "draw-fail: a START held since the save list was open stays out of the title");
+    s_test_gui_buttons = 0u;
+    sr_ctrl_sample();
+    s_test_gui_buttons = NK_PSP_BTN_START_BIT;
     sr_ctrl_sample();
     expect((osk_latched_buttons(&cpu) & NK_PSP_BTN_START_BIT) != 0u,
            "draw-fail: pad reaches the title again after save list draw failure");
@@ -21546,9 +21628,19 @@ static int test_dialog_renderer(const char *which) {
                "renderer dialog: losing the confirmation abandons the dialog");
         expect(gui_pause_busy_reason() == (terminal ? SR_PAUSE_REFUSED_STOPPING : 0),
                "renderer dialog: pause reports the renderer stop after terminal loss");
+        /* START went down in the dialog, so it stays the dialog's until released (#5246). A button
+         * pressed after the dialog is gone reaches the title at once. */
+        s_test_gui_buttons = NK_PSP_BTN_START_BIT | NK_PSP_BTN_CROSS_BIT;
+        sr_ctrl_sample();
+        expect(osk_latched_buttons(&cpu) == NK_PSP_BTN_CROSS_BIT,
+               "renderer dialog: abandoned confirmation gives the pad back, without the button it held");
+        s_test_gui_buttons = 0u;
+        sr_ctrl_sample();
+        (void)osk_latched_buttons(&cpu);
+        s_test_gui_buttons = NK_PSP_BTN_START_BIT;
         sr_ctrl_sample();
         expect((osk_latched_buttons(&cpu) & NK_PSP_BTN_START_BIT) != 0u,
-               "renderer dialog: abandoned confirmation gives the pad back");
+               "renderer dialog: the held button works again once released");
     }
     expect(sd_ui_frame(&cpu, 0u) == 2u && sd_ui_frame(&cpu, 0u) == 3u,
            "renderer dialog: following Updates finish");
@@ -31378,6 +31470,8 @@ static void test_archive_discovery_parallel_open_keeps_order(void) {
         { 4, 0, 0, 1, PARALLEL_ARCHIVES, "4 threads, no helper started" },
         { 4, 10, 0, 0, PARALLEL_ARCHIVES - 1u + 55u, "4 threads, open 10 failed" },
         { 4, 0, 10, 0, PARALLEL_ARCHIVES * 2u, "4 threads, mount 10 failed" },
+        /* The 17th adopt reserves beyond the 16-slot mount array before its name copy. */
+        { 4, 0, 17, 0, PARALLEL_ARCHIVES * 2u, "4 threads, mount 17 failed after reserve grew" },
     };
     for (size_t m = 0; m < sizeof modes / sizeof modes[0]; m++) {
         char what[160];
@@ -52002,8 +52096,33 @@ static uint32_t td1096_decode(uint32_t id, uint32_t pcm, uint32_t outN,
     return sr_syscall(&cpu, NID_SCE_ATRAC_DECODE_DATA);
 }
 
-/* A mono AT3 track of `frames` synthetic silent 96-byte frames (unit id 0x28, the frame the
- * bridge selftest decodes): one channel, one sound unit per channel, frame factor 1. */
+/* Writes the low `bits` bits of `value`, most significant first, at bit `*pos` of a zeroed frame. */
+static void td_put_bits(uint8_t *frame, uint32_t *pos, uint32_t value, uint32_t bits) {
+    for (uint32_t i = bits; i-- > 0u; (*pos)++)
+        if ((value >> i) & 1u) frame[*pos >> 3] |= (uint8_t)(0x80u >> (*pos & 7u));
+}
+
+/* One synthetic mono sound unit that is not silent (#3988), in the order the AT3 decoder reads
+ * it (src/rt/atrac3p/libavcodec/atrac3.c, decode_channel_sound_unit): unit id 0x28, one coded QMF
+ * band, no gain points, no tonal components, then one coded subband (spectral lines 0-7) in
+ * constant-length codes with selector 2 (3-bit signed mantissas), scale factor index 39 and every
+ * mantissa 3: a low tone at a level well inside 16 bits. */
+static void td_put_at3_mono_tone(uint8_t *frame) {
+    uint32_t pos = 0u;
+    td_put_bits(frame, &pos, 0x28u, 6u);   /* sound unit id */
+    td_put_bits(frame, &pos, 0u, 2u);      /* coded QMF bands - 1 */
+    td_put_bits(frame, &pos, 0u, 3u);      /* gain points in band 0 */
+    td_put_bits(frame, &pos, 0u, 5u);      /* tonal components */
+    td_put_bits(frame, &pos, 0u, 5u);      /* coded subbands - 1 */
+    td_put_bits(frame, &pos, 1u, 1u);      /* constant-length codes */
+    td_put_bits(frame, &pos, 2u, 3u);      /* subband 0's selector */
+    td_put_bits(frame, &pos, 39u, 6u);     /* subband 0's scale factor index */
+    for (int line = 0; line < 8; line++)
+        td_put_bits(frame, &pos, 3u, 3u);  /* mantissa 3 on each of lines 0-7 */
+}
+
+/* A mono AT3 track of `frames` synthetic 96-byte frames, each td_put_at3_mono_tone's: one
+ * channel, one sound unit per channel, frame factor 1. */
 enum { TD_MONO_FRAME = 96u };
 static uint32_t td_build_at3_mono(uint32_t base, uint32_t frames) {
     const uint32_t file_size = TD1096_HEADER + frames * TD_MONO_FRAME;
@@ -52019,7 +52138,7 @@ static uint32_t td_build_at3_mono(uint32_t base, uint32_t frames) {
     for (uint32_t f = 0; f < frames; f++) {
         uint32_t frame = base - 0x08000000u + TD1096_HEADER + f * TD_MONO_FRAME;
         memset(&g_mem[frame], 0, TD_MONO_FRAME);
-        g_mem[frame] = 0xa0u;
+        td_put_at3_mono_tone(&g_mem[frame]);
     }
     return file_size;
 }
@@ -52027,7 +52146,9 @@ static uint32_t td_build_at3_mono(uint32_t base, uint32_t frames) {
 /* A mono track set without a MOut call decodes to stereo: sceAtracDecodeData writes each sample
  * on both channels, two words a sample, and sceAtracGetOutputChannel says 2. A MOut call keeps
  * the output mono (PPSSPP-derived, not PSP-measured; atrac_output_channels). Writing the mono
- * track mono filled half of a buffer the game plays as stereo, an octave high. */
+ * track mono filled half of a buffer the game plays as stereo, an octave high. The track is a
+ * synthetic tone, so the two channels can be told apart (#3988).
+ * MUTANT: atrac_decode_frame writes the right channel of a mono track as 0 -- the pairs differ. */
 static void test_atrac_mono_track_decodes_stereo(void) {
     enum {
         TRACK = 0x08002000u,
@@ -52086,11 +52207,17 @@ static void test_atrac_mono_track_decodes_stereo(void) {
         expect(all_written && past_untouched,
                mout ? "mono AT3: after a MOut call DecodeData writes one word a sample and no more"
                     : "mono AT3: without a MOut call DecodeData writes two words a sample and no more");
+        /* The track is a tone (#3988): a silent decode could not tell one channel from the other. */
+        uint32_t audible = 0u;
+        for (uint32_t w = 0; w < written; w++)
+            if (MEM_R16(PCM_OUT + w * 2u) != 0u) audible++;
+        expect(audible > 0u, "mono AT3: the synthetic tone decodes to audible samples");
         if (!mout) {
             int pairs_equal = 1;
             for (uint32_t i = 0; i < n; i++)
                 if (MEM_R16(PCM_OUT + i * 4u) != MEM_R16(PCM_OUT + i * 4u + 2u)) pairs_equal = 0;
-            expect(pairs_equal, "mono AT3: each stereo frame carries the mono sample on both channels");
+            expect(pairs_equal && audible > 0u,
+                   "mono AT3: each stereo frame carries the same audible mono sample on both channels");
             note_capturing = hle_data_stderr_capture_begin(&note_capture, &note_saved_fd);
             const uint32_t rc2 = td1096_decode(id, PCM_OUT, OUT_N, OUT_END, OUT_REMAIN);
             note_log[0] = '\0';
@@ -55153,6 +55280,25 @@ static void test_sas_reverb_first_active_request(void) {
                           "SAS reverb: four-channel output reports the missing reverb");
     sas_check_reverb_call(&cpu, core, NID_SAS_SET_OUTPUTMODE, 0, 0, 0, 0, "SAS reverb: switching to stereo stays quiet");
     sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 3, 0, 0, 0, "SAS reverb: stereo after the note stays quiet");
+
+    /* RevVON and RevEVOL complete the request in four-channel output as they do in stereo
+     * (#4727), with the four-channel text.
+     * MUTANT: h_SasRevVON or h_SasRevEVOL report only in stereo output -- no note here. */
+    static const char four_channel_text[] = "Four-channel output gives the game its effect sends without reverb.";
+    sas_test_init(&cpu, core, 1);
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_VON, 1, 0, 0, 0, "SAS reverb: four-channel dry only");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 8, 0, 0, 0, "SAS reverb: four-channel wet disabled stays quiet");
+    sas_check_reverb_text(&cpu, core, NID_SAS_REV_VON, 0, 1, 0, 1, four_channel_text,
+                          "SAS reverb: RevVON activates wet only in four-channel output");
+
+    sas_test_init(&cpu, core, 1);
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 0, 0, 0, 0, "SAS reverb: four-channel mute both sides");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 1, 0, 0, 0,
+                          "SAS reverb: four-channel zero wet volumes stay quiet");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 1, 0x1001, 0x80420023u, 0,
+                          "SAS reverb: four-channel invalid wet volume rejected without a note");
+    sas_check_reverb_text(&cpu, core, NID_SAS_REV_EVOL, 0, 1, 0, 1, four_channel_text,
+                          "SAS reverb: RevEVOL activates right only in four-channel output");
     sr_hle_test_sas_reset();
 }
 
@@ -78921,11 +79067,15 @@ enum {
     ADH2P_ROLE_OFFLINE = 3,
     ADH2P_WAIT_MS = 20000,    /* host time either child waits for the other at each meeting point */
     ADH2P_CHILD_MS = 90000,   /* host time the parent gives each child before stopping it */
+    ADH2P_PORTS_TAKEN = 75,   /* a hosting child's exit status: another program bound a port it was given */
+    ADH2P_PORT_TRIES = 3,     /* fresh port pairs the Local play fixture tries before it fails */
     ADH2P_PDP_PORT = 0x3100u,
     ADH2P_MATCH_PORT = 0x5101u
 };
 static int s_adh2p_role;
 static int s_adh2p_done;
+static int s_adh2p_ports_taken;
+static const char *s_adh2p_local_ready;
 
 static const char *adh2p_nick(int role) { return role == ADH2P_ROLE_HOST ? "NkHost" : "NkJoin"; }
 
@@ -78999,6 +79149,8 @@ static int adh2p_pdp_exchanged(int role) {
 
 static void adh2p_main_fn(CpuState *cpu) {
     const int role = s_adh2p_role;
+    const bool local_host = s_adh2p_local_ready && role == ADH2P_ROLE_HOST;
+    const unsigned listeners_before = nk_lan_host_listeners_opened();
     const char *tag = role == ADH2P_ROLE_HOST ? "two-process host" : "two-process join";
     char msg[240];
     const char product[9] = {'T', 'E', 'S', 'T', '0', '0', '0', '0', '1'};
@@ -79006,18 +79158,38 @@ static void adh2p_main_fn(CpuState *cpu) {
     for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
     s_adh_events = 0u;
     snprintf(msg, sizeof(msg), "%s: sceNetInit, sceWlanGetEtherAddr, AdhocctlInit and AddHandler return 0", tag);
-    expect(net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u &&
-               adh(0x0c622081u /* sceWlanGetEtherAddr */, ADH_P2_SELF_MAC, 0u, 0u) == 0u &&
-               adh_init(0x2000u, 0x30u, ADH_ID) == 0u && adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u,
-           msg);
-    snprintf(msg, sizeof(msg), "%s: Connect(NKTWOPRC) returns 0", tag);
-    expect(adh(ADH_NID_CONNECT, adh_name(0, "NKTWOPRC"), 0u, 0u) == 0u, msg);
+    const bool net_up = net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u &&
+                        adh(0x0c622081u /* sceWlanGetEtherAddr */, ADH_P2_SELF_MAC, 0u, 0u) == 0u;
+    const uint32_t init_rc = net_up ? adh_init(0x2000u, 0x30u, ADH_ID) : 0xffffffffu;
+    /* AdhocctlInit starts this runtime's Local play host. When it opened a listener and still
+     * answers SCE_NET_ERROR_INTERNAL (0x80410002), the host could not bind a port the parent found
+     * free: another program took it first, and the parent tries fresh ports. */
+    if (local_host && net_up && init_rc == 0x80410002u && nk_lan_host_listeners_opened() != listeners_before) {
+        s_adh2p_ports_taken = 1;
+        return;
+    }
+    expect(net_up && init_rc == 0u && adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u, msg);
+    snprintf(msg, sizeof(msg), "%s: %s(NKTWOPRC) returns 0", tag, local_host ? "Create" : "Connect");
+    expect(adh(local_host ? ADH_NID_CREATE : ADH_NID_CONNECT, adh_name(0, "NKTWOPRC"), 0u, 0u) == 0u, msg);
     const int connected = adh2p_wait(cpu, adh2p_connected, 0);
     snprintf(msg, sizeof(msg), "%s: the handler gets CONNECT (1) with error 0 and the state is CONNECTED "
              "(state=%u events=%u event=%d error=0x%08x)", tag, adh_state(), s_adh_events,
              s_adh_events ? ADH_AT(0).event : -1, s_adh_events ? ADH_AT(0).error : 0u);
     expect(connected && ADH_AT(0).event == 1 && ADH_AT(0).error == 0u, msg);
     if (!connected) return;
+    if (s_adh2p_local_ready) {
+        const bool owns_listeners = nk_lan_host_listeners_opened() == listeners_before + (local_host ? 2u : 0u);
+        expect(owns_listeners, local_host ? "local play host: this runtime opened both relay listeners" :
+                                          "local play join: this runtime opened no relay listeners");
+        if (!owns_listeners) return;
+        if (local_host) {
+            /* The joiner starts after the host receives the group's CONNECT event. */
+            FILE *ready = nk_fopen_utf8(s_adh2p_local_ready, "wb");
+            const bool published = ready && fclose(ready) == 0;
+            expect(published, "local play host: publish group readiness for the second process");
+            if (!published) return;
+        }
+    }
     const int listed = adh2p_wait(cpu, adh2p_peer_listed, 0);
     char nick[16] = {0};
     for (uint32_t i = 0u; i < 15u; i++) nick[i] = (char)MEM_R8(ADH_P2_BUF + 4u + i);
@@ -79137,14 +79309,19 @@ static void adh2p_offline_fn(CpuState *cpu) {
 
 /* The child: its own registry overlay under the scratch root, then one guest run. Its exit status
  * is 0 only when every check passed and the flow reached its end. */
-static int run_adhoc_two_process_child(int role) {
+static int run_adhoc_two_process_child(int role, bool local) {
     char root[MAX_PATH], reg[MAX_PATH];
     if (!hle_scratch_root(root, sizeof(root))) return 96;
-    const int n = snprintf(reg, sizeof(reg), "%s/adhoc_two_process_%d.json", root, role);
+    const int n = snprintf(reg, sizeof(reg), "%s/adhoc_%s_%d.json", root, local ? "local_play" : "two_process", role);
     if (n <= 0 || (size_t)n >= sizeof(reg)) return 96;
+    char *ready = local ? hle_test_env_save("NK_HLE_LOCAL_PLAY_READY") : NULL;
+    if (local && !ready) return 96;
 #ifdef _WIN32
     WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 96;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        free(ready);
+        return 96;
+    }
 #endif
     const uint32_t loaded_end = adh_fixture_begin();
     (void)loaded_end;
@@ -79154,11 +79331,17 @@ static int run_adhoc_two_process_child(int role) {
     sysreg_restart();
     s_adh2p_role = role;
     s_adh2p_done = 0;
+    s_adh2p_ports_taken = 0;
+    s_adh2p_local_ready = ready;
     adh_run(ADH_P2_MAIN, role == ADH2P_ROLE_OFFLINE ? adh2p_offline_fn : adh2p_main_fn);
+    s_adh2p_local_ready = NULL;
+    free(ready);
     hle_net_reset();
     nk_remove_utf8(reg);
-    fprintf(stderr, "two-process child %d: %d checks, %d failures, flow %s\n", role, s_checks, s_failures,
-            s_adh2p_done ? "completed" : "stopped early");
+    const char *flow = s_adh2p_done ? "completed" : "stopped early";
+    if (!s_adh2p_done && s_adh2p_ports_taken) flow = "stopped: another program bound a port it was given";
+    fprintf(stderr, "two-process child %d: %d checks, %d failures, flow %s\n", role, s_checks, s_failures, flow);
+    if (s_adh2p_ports_taken && s_failures == 0) return ADH2P_PORTS_TAKEN;
     return (s_failures == 0 && s_adh2p_done) ? 0 : 1;
 }
 
@@ -79169,6 +79352,8 @@ typedef struct {
     pid_t pid;
 #endif
     int started;
+    int exited; /* adh2p_exited saw it end, with status rc */
+    int rc;
 } Adh2pChild;
 
 static void adh2p_spawn(Adh2pChild *c, const char *self, const char *mode) {
@@ -79215,6 +79400,7 @@ static int adh2p_reap(Adh2pChild *c, unsigned ms) {
     CloseHandle(c->proc);
     return rc;
 #else
+    if (c->exited) return c->rc; /* adh2p_exited has collected it */
     const uint64_t deadline = sr_host_monotonic_ms() + ms;
     int status = 0;
     for (;;) {
@@ -79227,6 +79413,24 @@ static int adh2p_reap(Adh2pChild *c, unsigned ms) {
     (void)waitpid(c->pid, &status, 0);
     return -1;
 #endif
+}
+
+/* Whether the child has ended, without waiting or stopping it. Its status is kept in rc, which
+ * adh2p_reap then returns. */
+static bool adh2p_exited(Adh2pChild *c) {
+    if (!c->started) return false;
+    if (c->exited) return true;
+#ifdef _WIN32
+    DWORD status = 0;
+    if (WaitForSingleObject(c->proc, 0u) != WAIT_OBJECT_0 || !GetExitCodeProcess(c->proc, &status)) return false;
+    c->rc = (int)status;
+#else
+    int status = 0;
+    if (waitpid(c->pid, &status, WNOHANG) != c->pid) return false;
+    c->rc = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#endif
+    c->exited = 1;
+    return true;
 }
 
 static void test_adhoc_two_process_loopback(const char *self) {
@@ -79287,6 +79491,85 @@ static void test_adhoc_two_process_loopback(const char *self) {
     hle_test_setenv("SR_ADHOC_SERVER", NULL);
     hle_test_env_restore("SR_ADHOC_OFF_FILE", saved_off_file);
     mr_stop(&relay);
+}
+
+/* Two free loopback ports: each bound to port 0, read back and closed. Another program can bind
+ * one before the hosting child does. */
+static bool adh2p_free_ports(uint16_t *lobby, uint16_t *data) {
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+#endif
+    const adh_p2_sock_t lobby_socket = lp_listen(lobby);
+    const adh_p2_sock_t data_socket = lp_listen(data);
+    const bool found = lobby_socket != ADH_P2_BAD_SOCK && data_socket != ADH_P2_BAD_SOCK;
+    if (lobby_socket != ADH_P2_BAD_SOCK) adh_p2_close_sock(lobby_socket);
+    if (data_socket != ADH_P2_BAD_SOCK) adh_p2_close_sock(data_socket);
+#ifdef _WIN32
+    WSACleanup();
+#endif
+    return found;
+}
+
+/* The first process hosts Local play on two free loopback ports and the second joins it. When
+ * another program binds one of those ports before the host does, the host exits with
+ * ADH2P_PORTS_TAKEN and the test starts it again on fresh ports, at most ADH2P_PORT_TRIES times. */
+static void test_local_play_two_process(const char *self) {
+    char root[MAX_PATH], marker[MAX_PATH], server[64];
+    const int n = hle_scratch_root(root, sizeof(root)) ?
+                  snprintf(marker, sizeof(marker), "%s/local_play_ready_%lu", root, (unsigned long)getpid()) : -1;
+    expect(self && n > 0 && (size_t)n < sizeof(marker), "local play two-process: fixture paths");
+    if (!self || n <= 0 || (size_t)n >= sizeof(marker)) return;
+    const char *const env[] = {"SR_ADHOC_ENABLED", "SR_ADHOC_SERVER", "SR_ADHOC_OFF_FILE",
+                               "SR_ADHOC_PORT_OFFSET", "SR_LOCAL_PLAY_HOST", "NK_HLE_LOCAL_PLAY_READY"};
+    char *saved[sizeof(env) / sizeof(env[0])];
+    for (size_t i = 0; i < sizeof(env) / sizeof(env[0]); i++) saved[i] = hle_test_env_save(env[i]);
+    Adh2pChild host = {0}, join = {0};
+    bool found = false, group_ready = false;
+    int tries = 0, taken = 0;
+    for (;;) {
+        uint16_t lobby = 0u, data = 0u;
+        tries++;
+        found = adh2p_free_ports(&lobby, &data);
+        if (!found) break;
+        snprintf(server, sizeof(server), "127.0.0.1:%u,%u", (unsigned)lobby, (unsigned)data);
+        const char *const values[] = {"1", server, NULL, NULL, "127.0.0.1/8", marker};
+        for (size_t i = 0; i < sizeof(env) / sizeof(env[0]); i++)
+            expect(hle_test_setenv(env[i], values[i]), "local play two-process: set child environment");
+        nk_remove_utf8(marker);
+        adh2p_spawn(&host, self, "--local-play-two-process-host");
+        const uint64_t deadline = sr_host_monotonic_ms() + ADH2P_WAIT_MS;
+        while (host.started && !nk_platform_file_exists(marker) && !adh2p_exited(&host) &&
+               sr_host_monotonic_ms() < deadline)
+#ifdef _WIN32
+            Sleep(5u);
+#else
+            adh_p2_usleep(5000ul);
+#endif
+        group_ready = host.started && nk_platform_file_exists(marker);
+        if (group_ready || !adh2p_exited(&host) || host.rc != ADH2P_PORTS_TAKEN) break;
+        taken++;
+        fprintf(stderr, "local play two-process: another program bound a port first (try %d of %d)\n", tries,
+                ADH2P_PORT_TRIES);
+        if (tries >= ADH2P_PORT_TRIES) break;
+        (void)adh2p_reap(&host, ADH2P_CHILD_MS);
+        memset(&host, 0, sizeof(host));
+    }
+    expect(found, "local play two-process: find two free loopback ports");
+    char msg[160];
+    snprintf(msg, sizeof(msg), "local play two-process: the host process created the group "
+             "(another program took a port on %d of %d tries)", taken, tries);
+    expect(group_ready, msg);
+    if (group_ready && hle_test_setenv("SR_LOCAL_PLAY_HOST", NULL))
+        adh2p_spawn(&join, self, "--local-play-two-process-join");
+    for (size_t i = 0; i < sizeof(env) / sizeof(env[0]); i++) hle_test_env_restore(env[i], saved[i]);
+    const int host_rc = adh2p_reap(&host, ADH2P_CHILD_MS);
+    const int join_rc = adh2p_reap(&join, ADH2P_CHILD_MS);
+    snprintf(msg, sizeof(msg), "local play two-process: the hosting runtime passes all guest checks (exit %d)", host_rc);
+    expect(host_rc == 0, msg);
+    snprintf(msg, sizeof(msg), "local play two-process: the joining runtime passes all guest checks (exit %d)", join_rc);
+    expect(join_rc == 0, msg);
+    nk_remove_utf8(marker);
 }
 
 #ifdef SR_HLE_AOT_BOUNDARY_TEST
@@ -83349,6 +83632,13 @@ static int hle_selftest_main(int argc, char **argv) {
         return s_failures ? 1 : 0;
     }
 
+    if (argc > 1 && strcmp(argv[1], "--parallel-archive-discovery") == 0) {
+        test_archive_discovery_parallel_open_keeps_order();
+        fprintf(stderr, "parallel-archive-discovery: %d checks, %d failures\n", s_checks, s_failures);
+        free(g_mem_base);
+        return s_failures ? 1 : 0;
+    }
+
     if (argc > 1 && strcmp(argv[1], "--display-static-scanout") == 0) {
         test_display_static_scanout();
         test_display_static_scanout_clean_batch();
@@ -83402,13 +83692,24 @@ static int hle_selftest_main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--adhocctl-handler-fault-child") == 0)
         return run_adhocctl_handler_fault_child();
     if (argc > 1 && strcmp(argv[1], "--adhoc-two-process-host") == 0)
-        return run_adhoc_two_process_child(ADH2P_ROLE_HOST);
+        return run_adhoc_two_process_child(ADH2P_ROLE_HOST, false);
     if (argc > 1 && strcmp(argv[1], "--adhoc-two-process-join") == 0)
-        return run_adhoc_two_process_child(ADH2P_ROLE_JOIN);
+        return run_adhoc_two_process_child(ADH2P_ROLE_JOIN, false);
     if (argc > 1 && strcmp(argv[1], "--adhoc-two-process-offline") == 0)
-        return run_adhoc_two_process_child(ADH2P_ROLE_OFFLINE);
+        return run_adhoc_two_process_child(ADH2P_ROLE_OFFLINE, false);
+    if (argc > 1 && strcmp(argv[1], "--local-play-two-process-host") == 0)
+        return run_adhoc_two_process_child(ADH2P_ROLE_HOST, true);
+    if (argc > 1 && strcmp(argv[1], "--local-play-two-process-join") == 0)
+        return run_adhoc_two_process_child(ADH2P_ROLE_JOIN, true);
+    if (argc > 1 && strcmp(argv[1], "--local-play-two-process") == 0) {
+        test_local_play_two_process(argv[0]);
+        fprintf(stderr, "local-play-two-process: %d checks, %d failures\n", s_checks, s_failures);
+        free(g_mem_base);
+        return s_failures ? 1 : 0;
+    }
     if (argc > 1 && strcmp(argv[1], "--adhoc-two-process") == 0) {
         test_adhoc_two_process_loopback(argv[0]);
+        test_local_play_two_process(argv[0]);
         fprintf(stderr, "adhoc-two-process: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
         return s_failures ? 1 : 0;
@@ -83465,6 +83766,7 @@ static int hle_selftest_main(int argc, char **argv) {
         test_adhoc_d8_d9_regressions();
         test_adhoc_online_all_39_handlers_real_tcp();
         test_adhoc_two_process_loopback(argv[0]);
+        test_local_play_two_process(argv[0]);
         fprintf(stderr, "adhocctl: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
         return s_failures ? 1 : 0;
@@ -83711,6 +84013,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_adhoc_d8_d9_regressions();
     test_adhoc_online_all_39_handlers_real_tcp();
     test_adhoc_two_process_loopback(argv[0]);
+    test_local_play_two_process(argv[0]);
     test_unregistered_batch_profiler_refer_null();
     test_kernel_import_sweep_ge_head();
     test_ge_blocking_sync_waits_for_stalled_list();

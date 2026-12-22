@@ -29,8 +29,10 @@ import org.libsdl.app.SDLSurface;
  * app's files folder), args (String[]), env (String[] of KEY=VALUE), cwd, log. TitleLibrary decides
  * which libraries may load; any other refuses the launch with exit status {@link #EXIT_REFUSED}.
  * A library that does not start records {@link #EXIT_NOT_STARTED}, so the launcher never waits
- * for a run that did not begin. NK_ANDROID_EXIT_FILE and NK_ANDROID_PID_FILE in env are taken
- * only when they name the launcher's status files (TitleLibrary.launchFile).
+ * for a run that did not begin. Only the variables the launcher sets are taken from env, its
+ * status and boot-event files only in the app's cache folder (TitleLibrary.launchVariable), and
+ * log only when it is that boot-event file. args other than the launcher's argument list
+ * (TitleLibrary.launchArguments) refuse the launch as a library does.
  */
 public class TitleActivity extends SDLActivity {
     static final String EXTRA_LIBRARY = "library";
@@ -63,24 +65,28 @@ public class TitleActivity extends SDLActivity {
         String cwd = getIntent().getStringExtra(EXTRA_CWD);
         String log = getIntent().getStringExtra(EXTRA_LOG);
         if (args != null) mArgs = args;
+        // A debug build lets adb start this activity (src/debug/AndroidManifest.xml), so only
+        // the launcher's own variables and files are taken (#5129).
+        String cache = new File(NakagawaHost.dataDir(this), "cache").getPath();
         if (env != null) {
             for (String entry : env) {
                 int eq = entry.indexOf('=');
                 if (eq <= 0) continue;
                 String name = entry.substring(0, eq);
                 String value = entry.substring(eq + 1);
-                // The status files are written by renaming over them; a debug build lets any
-                // app start this activity, so only the launcher's own names are taken.
-                String suffix = name.equals("NK_ANDROID_EXIT_FILE") ? "exit"
-                        : name.equals("NK_ANDROID_PID_FILE") ? "pid" : null;
-                if (suffix != null && TitleLibrary.launchFile(value, suffix) == null) {
-                    Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY ignored " + name + "=" + value
-                            + ": not one of the launcher's title-launch status files");
+                if (!TitleLibrary.launchVariable(name, value, cache)) {
+                    Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY ignored " + name
+                            + ": not a variable or file the launcher sets");
                     continue;
                 }
-                if ("exit".equals(suffix)) mExitFile = value;
+                if (name.equals("NK_ANDROID_EXIT_FILE")) mExitFile = value;
                 NakagawaHost.setenv(name, value);
             }
+        }
+        if (log != null && TitleLibrary.bootEventsFile(log, cache) == null) {
+            Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY ignored log " + log
+                    + ": not the launcher's boot-event file");
+            log = null;
         }
         if (library != null) {
             TitleLibrary.Choice choice = TitleLibrary.resolve(
@@ -93,6 +99,13 @@ public class TitleActivity extends SDLActivity {
             }
             mLibraryName = choice.bundledName;
             mLibraryPath = choice.path;
+        }
+        // The runtime reads its image and writes a trace by the names in args (src/rt/driver.c).
+        if (!TitleLibrary.launchArguments(mArgs, getFilesDir().getPath())) {
+            Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY refused args: not the launcher's argument list,"
+                    + " --image <image in the app's files folder> <base> <entry> none none --gui|--sched");
+            endProcess(EXIT_REFUSED);   // does not return
+            return;
         }
         // The working directory stays the app's files folder, where SDL also resolves relative
         // paths (NakagawaHost). A desktop child starts in its package folder; the runtime
@@ -123,9 +136,7 @@ public class TitleActivity extends SDLActivity {
        The title stays alive until the player quits it. */
     private void watchStartup(File log) {
         File cache = new File(NakagawaHost.dataDir(this), "cache");
-        if (!cache.equals(log.getParentFile()) || !log.getName().matches("player-boot-[0-9]+-[0-9]+\\.events")) {
-            return;
-        }
+        if (TitleLibrary.bootEventsFile(log.getPath(), cache.getPath()) == null) return;
         mStartupObserver = new FileObserver(cache, FileObserver.MODIFY) {
             final TitleLibrary.Startup startup = new TitleLibrary.Startup();
             long offset;

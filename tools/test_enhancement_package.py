@@ -7848,7 +7848,7 @@ class TestTwoUpdateTransforms(unittest.TestCase):
         words = self._words()
         sites = self._sites(words)
         for name in ("GRAVITY", "COMPARE", "CALL", "MAGNITUDE", "SURGE", "LAUNCH"):
-            site = dict(sites[name], word_count=1)
+            site: dict[str, Any] = dict(sites[name], word_count=1)
             addr = self._symbols()[site["function"]] + site["insn_offset"]
             with self.subTest(name), self.assertRaisesRegex(EnhancementPackageError, "resolve the package"):
                 plan_site_rewrite(site, words[addr])
