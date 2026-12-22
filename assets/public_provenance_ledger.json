@@ -568,6 +568,17 @@
       }
     },
     {
+      "path": "android/app/src/main/java/io/github/jstar269/nakagawa/BuildService.java",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "android_build_service_5103_20261220",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
       "path": "android/app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java",
       "classification": "project_authored_attested",
       "evidence": {
@@ -1652,6 +1663,14 @@
       }
     },
     {
+      "path": "docs/GHIDRA_WORKFLOW.md",
+      "classification": "reviewed_documentation",
+      "evidence": {
+        "source": "public documentation review",
+        "statement": "generic/public documentation; no private operational evidence"
+      }
+    },
+    {
       "path": "docs/HARDWARE_ORACLE.md",
       "classification": "reviewed_documentation",
       "evidence": {
@@ -1862,6 +1881,14 @@
     },
     {
       "path": "docs/PUBLIC_SOURCE_PROFILE.md",
+      "classification": "reviewed_documentation",
+      "evidence": {
+        "source": "public documentation review",
+        "statement": "generic/public documentation; no private operational evidence"
+      }
+    },
+    {
+      "path": "docs/PUBLISHING.md",
       "classification": "reviewed_documentation",
       "evidence": {
         "source": "public documentation review",

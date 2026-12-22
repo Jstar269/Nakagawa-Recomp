@@ -28,6 +28,7 @@
 #include "cover_art.h"
 #include "nk_disc_verify.h"
 #include "nk_platform.h"
+#include "nk_ui_image.h"
 #include "native_test_isolation.h"
 
 #ifdef NDEBUG
@@ -548,9 +549,13 @@ static void lb_nonblocking(LbSock sock) {
    that lives in this process and listens on 127.0.0.1 at a port the system picks, so nothing
    leaves the machine. Every https:// host the code under test names is mapped to that one server;
    the server records the request it was sent and answers from a table written for the test. The
-   transport follows redirects as the player's own does (to any host), and reports the URL the
-   answer finally came from. The server is pumped from the client's own reads, so no thread, sleep
-   or fixed port is needed. */
+   transport sends each request as the player's HTTPS client does (the host, the client name the
+   player sends for cover art, nothing else) and follows redirects by the player's own rule,
+   package_http_open_following (the rule its WinHTTP transport keeps, #4776): within the allowed
+   host only, and a redirect to another host comes back unfollowed, naming that host, for the code
+   under test to refuse. The server is pumped from the client's own reads, so no thread, sleep or
+   fixed port is needed. The Content-Type header is sent as a real server sends it, and nothing
+   passes it on: the player's transport does not read it either, so the bytes decide. */
 
 typedef struct {
     int status;                      /* 200, 302, 404 ... */
@@ -568,7 +573,7 @@ typedef struct {
     size_t reply_count;
     size_t served;                   /* connections the server accepted */
     char requests[6][512];           /* the request text the server read, per connection */
-    char final_url[512];             /* where the last answer came from */
+    char location[512];              /* the last answer's Location header */
     LbSock client;
     LbSock conn;
     unsigned char *out;
@@ -760,102 +765,104 @@ static void lb_close_response(void *context) {
     lb_drop_connection(srv);
 }
 
-/* The transport under test's stand-in for the player's HTTPS transport: one GET per hop, redirects
-   followed (to any host, as a real server can send them), the final URL reported. A host that does
-   not answer, or any status but 200 after the redirects, is a failed request. */
-static bool lb_open(void *context, const char *url, const char *allowed_hosts,
-                    PackageHttpResponse *response) {
+/* One GET over a real connection to the test's server, as the player's HTTPS client sends it: the
+   host, the client name and nothing more. Every https:// host is the one loopback server. False,
+   with nothing open, when the host does not answer (the server stopped listening) or the
+   connection ends before the answer's headers do. */
+static bool lb_get_once(void *context, const char *url, const char *user_agent,
+                        PackageHttpHop *hop) {
     LbServer *srv = (LbServer *)context;
-    char current[512];
-    (void)allowed_hosts;
-    snprintf(current, sizeof(current), "%s", url);
-    for (int hop = 0; hop < 5; hop++) {
-        char host[256], path[512], request[600];
-        unsigned char block[8192];
-        struct sockaddr_in addr;
-        size_t used = 0u, request_size;
-        char *end;
-        int status;
-        if (!lb_split_url(current, host, sizeof(host), path, sizeof(path))) return false;
-        srv->client = socket(AF_INET, SOCK_STREAM, 0);
-        LB_REQUIRE(srv->client != LB_INVALID);
-        memset(&addr, 0, sizeof(addr));
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        addr.sin_port = htons(srv->port);
-        if (connect(srv->client, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-            lb_drop_connection(srv);
-            return false;
-        }
-        request_size = (size_t)snprintf(request, sizeof(request),
-                                        "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n",
-                                        path, host);
-        LB_REQUIRE(send(srv->client, request, (int)request_size, LB_SEND_FLAGS) ==
-                   (int)request_size);
-        lb_nonblocking(srv->client);
-        lb_serve_one(srv);
-        for (;;) {
-            size_t got = 0u;
-            int state;
-            block[used] = 0;
-            if (used >= 4u && strstr((const char *)block, "\r\n\r\n")) break;
-            LB_REQUIRE(used + 1u < sizeof(block));
-            state = lb_recv_some(srv, block + used, sizeof(block) - 1u - used, &got);
-            if (state <= 0) {
-                lb_drop_connection(srv);
-                return false;
-            }
-            used += got;
-        }
-        block[used] = 0;
-        end = strstr((char *)block, "\r\n\r\n") + 4;
-        status = atoi((const char *)block + 9);
-        if (status >= 300 && status < 400) {
-            char *where = strstr((char *)block, "\r\nLocation: ");
-            LB_REQUIRE(where != NULL);
-            where += 12;
-            *strstr(where, "\r\n") = '\0';
-            snprintf(current, sizeof(current), "%s", where);
-            lb_drop_connection(srv);
-            continue;
-        }
-        if (status != 200) {
-            lb_drop_connection(srv);
-            return false;
-        }
-        memset(response, 0, sizeof(*response));
-        {
-            char *length = strstr((char *)block, "\r\nContent-Length: ");
-            response->has_content_length = length != NULL && length < end;
-            if (response->has_content_length) {
-                response->content_length = (uint64_t)strtoull(length + 18, NULL, 10);
-            }
-        }
-        srv->lead_size = used - (size_t)(end - (char *)block);
-        srv->lead_pos = 0u;
-        LB_REQUIRE(srv->lead_size <= sizeof(srv->lead));
-        memcpy(srv->lead, end, srv->lead_size);
-        snprintf(srv->final_url, sizeof(srv->final_url), "%s", current);
-        response->final_url = srv->final_url;
-        response->context = srv;
-        response->read = lb_read;
-        response->close = lb_close_response;
-        return true;
+    char host[256], path[512], request[700];
+    unsigned char block[8192];
+    struct sockaddr_in addr;
+    size_t used = 0u, request_size;
+    char *end, *where, *length;
+    if (!lb_split_url(url, host, sizeof(host), path, sizeof(path))) return false;
+    srv->client = socket(AF_INET, SOCK_STREAM, 0);
+    LB_REQUIRE(srv->client != LB_INVALID);
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(srv->port);
+    if (connect(srv->client, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        lb_drop_connection(srv);
+        return false;
     }
-    return false;
+    request_size = (size_t)snprintf(request, sizeof(request),
+                                    "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\n"
+                                    "Connection: close\r\n\r\n",
+                                    path, host, user_agent);
+    LB_REQUIRE(request_size < sizeof(request));
+    LB_REQUIRE(send(srv->client, request, (int)request_size, LB_SEND_FLAGS) ==
+               (int)request_size);
+    lb_nonblocking(srv->client);
+    lb_serve_one(srv);
+    for (;;) {
+        size_t got = 0u;
+        int state;
+        block[used] = 0;
+        if (used >= 4u && strstr((const char *)block, "\r\n\r\n")) break;
+        LB_REQUIRE(used + 1u < sizeof(block));
+        state = lb_recv_some(srv, block + used, sizeof(block) - 1u - used, &got);
+        if (state <= 0) {
+            lb_drop_connection(srv);
+            return false;
+        }
+        used += got;
+    }
+    block[used] = 0;
+    end = strstr((char *)block, "\r\n\r\n") + 4;
+    memset(hop, 0, sizeof(*hop));
+    hop->status = atoi((const char *)block + 9);
+    where = strstr((char *)block, "\r\nLocation: ");
+    if (where != NULL && where < end) {
+        where += 12;
+        snprintf(srv->location, sizeof(srv->location), "%.*s",
+                 (int)(strstr(where, "\r\n") - where), where);
+        hop->location = srv->location;
+    }
+    length = strstr((char *)block, "\r\nContent-Length: ");
+    hop->has_content_length = length != NULL && length < end;
+    if (hop->has_content_length) hop->content_length = (uint64_t)strtoull(length + 18, NULL, 10);
+    srv->lead_size = used - (size_t)(end - (char *)block);
+    srv->lead_pos = 0u;
+    LB_REQUIRE(srv->lead_size <= sizeof(srv->lead));
+    memcpy(srv->lead, end, srv->lead_size);
+    hop->context = srv;
+    hop->read = lb_read;
+    hop->close = lb_close_response;
+    return true;
 }
 
-/* The route a player's cover art takes, end to end on loopback (#4757): a disc the player verified
-   is matched in the Redump list by name, the box art is requested over a real TCP connection
-   from a server this test runs on 127.0.0.1 (the player's own transport is HTTPS-only and has no
-   host override, so the test's transport stands in for it: see lb_open above), checked, and
-   installed in the cache. The fixtures are written for the test, in the shape thumbnails.libretro.com
-   answers with: a PNG a few tens of KiB long that arrives over several reads, a 404 page for a
-   name it does not have, a redirect to another host, an answer cut short, and one that declares more
-   than the limit. Each failure runs with a cover already installed for the disc, which must stay
-   byte for byte as it was. The switch that keeps the player from asking at all is the player's
-   (test_next_ui_cover_art_opt_in_and_refresh in test_player_ui.py checks it with the real UI); here
-   the library is shown to send nothing for a disc the list does not name. */
+/* The transport under test's stand-in for the player's: the native transport's redirect rule
+   (package_http_open_following) over lb_get_once, with the client name the player gives its native
+   transport for cover art (resolve_transport in cover_art.c). A host that does not answer, or any
+   status but 200 or a redirect, is a failed request. */
+static bool lb_open(void *context, const char *url, const char *allowed_hosts,
+                    PackageHttpResponse *response) {
+    const PackageHttpOptions options = {NK_COVER_ART_USER_AGENT, NULL};
+    return package_http_open_following(lb_get_once, context, &options, url, allowed_hosts,
+                                       response);
+}
+
+/* The route a player's cover art takes, end to end on loopback (#4757, #4776): a disc the player
+   verified is matched in the Redump list by name, the box art is requested over a real TCP
+   connection from a server this test runs on 127.0.0.1 (the player's own transport is HTTPS-only
+   and has no host override, so the test's transport stands in for it: see lb_open above), checked,
+   and installed in the cache. The fixtures are written for the test, in the shape
+   thumbnails.libretro.com answers with: a real PNG about 45 KB long that arrives over several reads
+   and that the library page's own decoder draws, a redirect within the host, a 404 page for a name it
+   does not have, a redirect to another host, an answer cut short, one that declares more than the
+   limit, and a page where a picture should be. The Content-Type is sent as the real server sends
+   it, and a label that does not match the bytes changes nothing: the player's transport does not
+   read the header, so the bytes decide (a page labelled image/png is refused, a picture labelled
+   text/html is installed). Each failure runs with a cover already installed for the disc, which
+   must stay byte for byte as it was. A failure shows no message: the library page keeps drawing
+   that cover, or its placeholder when there is none, and the disc is not asked for again this
+   session (player_cover_art_tick). The switch that keeps the player from asking at all is the
+   player's (test_next_ui_cover_art_opt_in_and_refresh in test_player_ui.py checks it with the real
+   UI, and it has no confirm step of its own); here the library is shown to send nothing for a disc
+   the list does not name. */
 static bool read_whole_file(const char *path, unsigned char *out, size_t capacity, size_t *size) {
     FILE *file = nk_fopen_utf8(path, "rb");
     if (!file) return false;
@@ -883,7 +890,111 @@ static bool install_previous_cover(const char *path, const unsigned char *bytes,
     return fclose(file) == 0 && written == size;
 }
 
-#define LB_PNG_SIZE 70000u
+/* The route test's picture: ROUTE_PNG_W by ROUTE_PNG_H RGB pixels at 8 bits a channel, a box art's
+   portrait shape, written out as a complete PNG (each chunk with its CRC, the pixel rows in one
+   stored zlib block with its Adler-32, then IEND), so any PNG decoder reads it. route_png_pixel
+   says what each pixel is, so the decoded picture can be checked. */
+#define ROUTE_PNG_W 100u
+#define ROUTE_PNG_H 150u
+#define ROUTE_PNG_ROWS (ROUTE_PNG_H * (1u + ROUTE_PNG_W * 3u)) /* a filter byte, then the row */
+#define ROUTE_PNG_IDAT (2u + 5u + ROUTE_PNG_ROWS + 4u)
+#define ROUTE_PNG_SIZE (8u + (12u + 13u) + (12u + ROUTE_PNG_IDAT) + 12u)
+
+static void route_png_pixel(uint32_t x, uint32_t y, unsigned char rgb[3]) {
+    rgb[0] = (unsigned char)(x * 2u);
+    rgb[1] = (unsigned char)(y + 40u);
+    rgb[2] = (unsigned char)((x * 7u) ^ (y * 3u));
+}
+
+static void put_be32(unsigned char *out, uint32_t value) {
+    out[0] = (unsigned char)(value >> 24);
+    out[1] = (unsigned char)(value >> 16);
+    out[2] = (unsigned char)(value >> 8);
+    out[3] = (unsigned char)value;
+}
+
+/* PNG's CRC-32 (polynomial 0xEDB88320, reflected), over a chunk's type and data. */
+static uint32_t png_crc32(const unsigned char *bytes, size_t size) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0u; i < size; i++) {
+        crc ^= bytes[i];
+        for (int bit = 0; bit < 8; bit++) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    }
+    return ~crc;
+}
+
+/* One chunk at out: its length, type, data and CRC. Returns the bytes written. */
+static size_t png_chunk(unsigned char *out, const char *type, const unsigned char *data,
+                        uint32_t size) {
+    put_be32(out, size);
+    memcpy(out + 4, type, 4u);
+    if (size) memcpy(out + 8, data, size);
+    put_be32(out + 8 + size, png_crc32(out + 4, 4u + (size_t)size));
+    return 12u + (size_t)size;
+}
+
+static size_t route_png(unsigned char *out) {
+    static const unsigned char kSignature[8] = {0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au};
+    static unsigned char idat[ROUTE_PNG_IDAT];
+    unsigned char ihdr[13];
+    uint32_t a = 1u, b = 0u;
+    size_t at = 0u, size = 0u;
+    put_be32(ihdr, ROUTE_PNG_W);
+    put_be32(ihdr + 4, ROUTE_PNG_H);
+    ihdr[8] = 8u;   /* bits a channel */
+    ihdr[9] = 2u;   /* RGB */
+    ihdr[10] = ihdr[11] = ihdr[12] = 0u; /* deflate, adaptive filters, no interlace */
+    idat[at++] = 0x78u; /* zlib: deflate with a 32 KiB window; 0x7801 is a multiple of 31 */
+    idat[at++] = 0x01u;
+    idat[at++] = 0x01u; /* the last block, stored */
+    idat[at++] = (unsigned char)(ROUTE_PNG_ROWS & 0xFFu);
+    idat[at++] = (unsigned char)(ROUTE_PNG_ROWS >> 8);
+    idat[at++] = (unsigned char)~(ROUTE_PNG_ROWS & 0xFFu);
+    idat[at++] = (unsigned char)~(ROUTE_PNG_ROWS >> 8);
+    for (uint32_t y = 0u; y < ROUTE_PNG_H; y++) {
+        idat[at++] = 0u; /* filter: none */
+        for (uint32_t x = 0u; x < ROUTE_PNG_W; x++, at += 3u) route_png_pixel(x, y, idat + at);
+    }
+    for (size_t i = 7u; i < at; i++) {
+        a = (a + idat[i]) % 65521u;
+        b = (b + a) % 65521u;
+    }
+    put_be32(idat + at, (b << 16) | a);
+    at += 4u;
+    memcpy(out, kSignature, sizeof(kSignature));
+    size = sizeof(kSignature);
+    size += png_chunk(out + size, "IHDR", ihdr, (uint32_t)sizeof(ihdr));
+    size += png_chunk(out + size, "IDAT", idat, (uint32_t)at);
+    size += png_chunk(out + size, "IEND", NULL, 0u);
+    return size;
+}
+
+/* The installed file is a picture the library page draws: it decodes with the page's own decoder
+   (nk_ui_image_decode_png) within the limits the page reads a cover with (player_ui_art_decode_cover:
+   8 MB and 2048 px a side, NK_COVER_ART_MAX_BYTES and NK_COVER_ART_MAX_SIDE), to the pixels drawn. */
+static void assert_cover_draws(const unsigned char *bytes, size_t size) {
+    static const uint32_t kAt[][2] = {{0u, 0u}, {ROUTE_PNG_W - 1u, 0u}, {37u, 81u},
+                                      {0u, ROUTE_PNG_H - 1u}, {ROUTE_PNG_W - 1u, ROUTE_PNG_H - 1u}};
+    const NkUiImageLimits limits = {NK_COVER_ART_MAX_BYTES, NK_COVER_ART_MAX_SIDE,
+                                    NK_COVER_ART_MAX_SIDE};
+    NkUiImage image;
+    NkUiImageStatus status;
+    memset(&image, 0, sizeof(image));
+    status = nk_ui_image_decode_png(bytes, size, &limits, &image);
+    if (status != NK_UI_IMAGE_OK) {
+        fprintf(stderr, "[COVER_ART_TEST] the installed cover does not decode: %s\n",
+                nk_ui_image_status_name(status));
+    }
+    assert(status == NK_UI_IMAGE_OK);
+    assert(image.width == ROUTE_PNG_W && image.height == ROUTE_PNG_H && image.rgba_pm != NULL);
+    for (size_t i = 0u; i < sizeof(kAt) / sizeof(kAt[0]); i++) {
+        unsigned char rgb[3];
+        const uint8_t *pixel = image.rgba_pm + ((size_t)kAt[i][1] * image.width + kAt[i][0]) * 4u;
+        route_png_pixel(kAt[i][0], kAt[i][1], rgb);
+        assert(pixel[0] == rgb[0] && pixel[1] == rgb[1] && pixel[2] == rgb[2] && pixel[3] == 255u);
+    }
+    nk_ui_image_free(&image);
+}
 
 static void test_route_over_loopback(void) {
     static const char kDatXml[] =
@@ -897,17 +1008,11 @@ static void test_route_over_loopback(void) {
     static const char kSha1[] = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
     static const char kPath[] =
         "/Sony%20-%20PlayStation%20Portable/Named_Boxarts/Route%20Test%20_%20Friends_%20The%20Sequel%20%28USA%29.png";
+    static const char kMirror[] = "https://" NK_COVER_ART_HOST "/mirror/route.png";
     static const char kStale[] = "the cover installed before this download";
-    static const unsigned char kHeader[33] = {
-        0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au,
-        0u, 0u, 0u, 13u, 'I', 'H', 'D', 'R',
-        0u, 0u, 0x02u, 0x00u, /* width = 512 */
-        0u, 0u, 0x03u, 0x75u, /* height = 885 */
-        8u, 6u, 0u, 0u, 0u, 0u, 0u, 0u, 0u
-    };
     static const unsigned char kNotFoundPage[] = "<html><body>404 Not Found</body></html>";
-    static unsigned char png[LB_PNG_SIZE];
-    static unsigned char got[LB_PNG_SIZE + 16u];
+    static unsigned char png[ROUTE_PNG_SIZE];
+    static unsigned char got[ROUTE_PNG_SIZE + 16u];
     char data_root[NK_MAX_PATH];
     char cache_path[NK_MAX_PATH];
     char tmp_path[NK_MAX_PATH + 8];
@@ -917,19 +1022,20 @@ static void test_route_over_loopback(void) {
     NkCoverArtSource source;
     LbServer srv;
     size_t size = 0u;
+    const size_t png_size = route_png(png);
 
-    memcpy(png, kHeader, sizeof(kHeader));
-    for (size_t i = sizeof(kHeader); i < sizeof(png); i++) png[i] = (unsigned char)(i * 31u + 7u);
+    assert(png_size == sizeof(png) && png_size > 2u * 16384u); /* several of the library's reads */
     assert(nk_disc_dat_parse(kDatXml, strlen(kDatXml), &dat, &dat_status));
     assert(nk_platform_resolve_path(NK_PATH_DATA, data_root, sizeof(data_root)));
     assert(nk_cover_art_cache_path(data_root, kSha1, cache_path, sizeof(cache_path)));
     snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", cache_path);
     snprintf(expected_request, sizeof(expected_request),
-             "GET %s HTTP/1.1\r\nHost: " NK_COVER_ART_HOST "\r\nConnection: close\r\n\r\n", kPath);
+             "GET %s HTTP/1.1\r\nHost: " NK_COVER_ART_HOST "\r\nUser-Agent: " NK_COVER_ART_USER_AGENT
+             "\r\nConnection: close\r\n\r\n", kPath);
 
     /* A disc the list does not name asks for nothing, and so does no list at all. */
     {
-        const LbReply none[1] = {{200, NULL, "image/png", png, sizeof(png), -1}};
+        const LbReply none[1] = {{200, NULL, "image/png", png, png_size, -1}};
         lb_start(&srv, none, 1u);
         assert(nk_cover_art_fetch_for_disc(lb_open, &srv, &dat, data_root, "ULUS99999",
                                            "1111111111111111111111111111111111111111", "deadbeef",
@@ -942,10 +1048,14 @@ static void test_route_over_loopback(void) {
         lb_finish(&srv);
     }
 
-    /* A good answer: the request names the host and the sanitized path and nothing else, the
-       whole body arrives over several reads, and it is installed byte for byte. */
+    /* A good answer: the request names the host, the sanitized path and the player's client name
+       and nothing else, the whole body arrives over several reads, and it is installed byte for
+       byte as a picture the library page draws. A redirect within the host is followed, as the
+       player's transport follows it, to the same result. */
     {
-        const LbReply ok[1] = {{200, NULL, "image/png", png, sizeof(png), -1}};
+        const LbReply ok[1] = {{200, NULL, "image/png", png, png_size, -1}};
+        const LbReply moved[2] = {{302, kMirror, "text/html", NULL, 0u, -1},
+                                  {200, NULL, "image/png", png, png_size, -1}};
         lb_start(&srv, ok, 1u);
         assert(nk_cover_art_fetch_for_disc(lb_open, &srv, &dat, data_root, "ULUS10000", kSha1,
                                            "0BADF00D", NULL, NULL, NULL, NULL,
@@ -953,9 +1063,24 @@ static void test_route_over_loopback(void) {
         assert(source == NK_COVER_ART_SOURCE_LIBRETRO);
         assert(srv.served == 1u && strcmp(srv.requests[0], expected_request) == 0);
         assert(read_whole_file(cache_path, got, sizeof(got), &size));
-        assert(size == sizeof(png) && memcmp(got, png, sizeof(png)) == 0);
+        assert(size == png_size && memcmp(got, png, png_size) == 0);
+        assert_cover_draws(got, size);
         assert(!file_exists(tmp_path));
         assert(srv.responses_closed == 1);
+        lb_finish(&srv);
+        assert(nk_remove_utf8(cache_path) == 0);
+
+        lb_start(&srv, moved, 2u);
+        assert(nk_cover_art_fetch_for_disc(lb_open, &srv, &dat, data_root, "ULUS10000", kSha1,
+                                           "0badf00d", NULL, NULL, NULL, NULL,
+                                           &source) == NK_COVER_ART_OK);
+        assert(srv.served == 2u && strcmp(srv.requests[0], expected_request) == 0);
+        assert(strcmp(srv.requests[1], "GET /mirror/route.png HTTP/1.1\r\nHost: " NK_COVER_ART_HOST
+                                       "\r\nUser-Agent: " NK_COVER_ART_USER_AGENT
+                                       "\r\nConnection: close\r\n\r\n") == 0);
+        assert(read_whole_file(cache_path, got, sizeof(got), &size));
+        assert(size == png_size && memcmp(got, png, png_size) == 0);
+        assert(srv.responses_closed == 2);
         lb_finish(&srv);
         assert(nk_remove_utf8(cache_path) == 0);
     }
@@ -963,15 +1088,15 @@ static void test_route_over_loopback(void) {
     /* Each failure leaves the cover installed before it as it was, and no half-written file. */
     {
         static const char kLocation[] = "https://images.evil.example/stolen.png";
-        const LbReply truncated[1] = {{200, NULL, "image/png", png, 100u, (long)LB_PNG_SIZE}};
+        const LbReply truncated[1] = {{200, NULL, "image/png", png, 100u, (long)png_size}};
         const LbReply oversized[1] = {
             {200, NULL, "image/png", NULL, 0u, (long)NK_COVER_ART_MAX_BYTES + 1L}};
         const LbReply elsewhere[2] = {{302, kLocation, "text/plain", NULL, 0u, -1},
-                                      {200, NULL, "image/png", png, sizeof(png), -1}};
+                                      {200, NULL, "image/png", png, png_size, -1}};
         const LbReply missing[1] = {{404, NULL, "text/html", kNotFoundPage,
                                      sizeof(kNotFoundPage) - 1u, -1}};
-        const LbReply html_ok[1] = {{200, NULL, "text/html", kNotFoundPage,
-                                     sizeof(kNotFoundPage) - 1u, -1}};
+        const LbReply page_as_png[1] = {{200, NULL, "image/png", kNotFoundPage,
+                                         sizeof(kNotFoundPage) - 1u, -1}};
         struct {
             const char *name;
             const LbReply *replies;
@@ -983,9 +1108,9 @@ static void test_route_over_loopback(void) {
             {"host unreachable", truncated, 1u, false, NK_COVER_ART_NOT_FOUND, 0u},
             {"answer cut short", truncated, 1u, true, NK_COVER_ART_NOT_FOUND, 1u},
             {"answer over the limit", oversized, 1u, true, NK_COVER_ART_TOO_LARGE, 1u},
-            {"redirect to another host", elsewhere, 2u, true, NK_COVER_ART_REDIRECT_REFUSED, 2u},
+            {"redirect to another host", elsewhere, 2u, true, NK_COVER_ART_REDIRECT_REFUSED, 1u},
             {"no such cover", missing, 1u, true, NK_COVER_ART_NOT_FOUND, 1u},
-            {"a page, not a picture", html_ok, 1u, true, NK_COVER_ART_INVALID_PNG, 1u},
+            {"a page labelled as a picture", page_as_png, 1u, true, NK_COVER_ART_INVALID_PNG, 1u},
         };
         for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++) {
             NkCoverArtStatus status;
@@ -1008,12 +1133,32 @@ static void test_route_over_loopback(void) {
             assert(!file_exists(tmp_path));
             if (cases[i].listening) {
                 assert(strcmp(srv.requests[0], expected_request) == 0);
+                /* The one answer opened was closed, a 404's and the refused redirect's included. */
+                assert(srv.responses_closed == 1);
             }
-            if (cases[i].requests == 2u) {
-                /* The redirect really was followed to the other host; the player's own check
-                   on where the answer came from is what stopped it. */
-                assert(strstr(srv.requests[1], "Host: images.evil.example\r\n") != NULL);
-            }
+            lb_finish(&srv);
+        }
+        /* The redirect to another host was not followed: as the player's own transport does, it
+           came back naming that host, which the library refused, and no request went there. */
+        lb_start(&srv, elsewhere, 2u);
+        assert(nk_cover_art_fetch_for_disc(lb_open, &srv, &dat, data_root, "ULUS10000", kSha1,
+                                           "0badf00d", NULL, NULL, NULL, NULL,
+                                           &source) == NK_COVER_ART_REDIRECT_REFUSED);
+        assert(srv.served == 1u && srv.requests[1][0] == '\0' && srv.responses_closed == 1);
+        lb_finish(&srv);
+
+        /* A real picture labelled as a page is installed in place of the old cover: the bytes are
+           what is checked. */
+        {
+            const LbReply png_as_page[1] = {{200, NULL, "text/html", png, png_size, -1}};
+            lb_start(&srv, png_as_page, 1u);
+            assert(nk_cover_art_fetch_for_disc(lb_open, &srv, &dat, data_root, "ULUS10000", kSha1,
+                                               "0badf00d", NULL, NULL, NULL, NULL,
+                                               &source) == NK_COVER_ART_OK);
+            assert(srv.served == 1u);
+            assert(read_whole_file(cache_path, got, sizeof(got), &size));
+            assert(size == png_size && memcmp(got, png, png_size) == 0);
+            assert_cover_draws(got, size);
             lb_finish(&srv);
         }
         assert(nk_remove_utf8(cache_path) == 0);
