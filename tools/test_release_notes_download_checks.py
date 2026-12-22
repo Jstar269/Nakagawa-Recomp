@@ -19,7 +19,11 @@ is not one statement can then print ``PASSED`` before its checks have run.
 Windows PowerShell 5.1 and PowerShell 7 each have their own three tests, so a shell that is not installed shows as
 three skipped tests, never as a pass. Finding a shell and running a block both start it without an inherited
 ``PSModulePath`` and, on Linux and macOS, with ``HOME`` and the XDG folders pointed inside a temporary folder. Nothing
-changes where PowerShell keeps its caches on Windows.
+changes where PowerShell keeps its caches on Windows. Each shell gets a copy of the environment, and after each run the
+test checks that its own environment is unchanged (#4721).
+
+One more test needs no shell: it pins the SmartScreen advice above the checks, to go on only past an unrecognized-app
+warning and to stop on a malware warning, a reported threat or an antivirus detection (#4826).
 """
 
 from __future__ import annotations
@@ -204,6 +208,8 @@ class DownloadChecksTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.temp = Path(temp.name)
+        # Each shell gets its own copy of the environment: nothing a test does reaches this process's own.
+        self.environment = dict(os.environ)
 
     def use_shell(self, shell: tuple[str, str]) -> None:
         """Run the blocks in ``shell``, or skip this test, visibly, when it is not installed."""
@@ -250,6 +256,10 @@ class DownloadChecksTest(unittest.TestCase):
         if prompt:
             # Keep only what the block printed, so its echoed source cannot count as its result.
             done.stdout = printed_by_prompt_input(done.stdout)
+        # Names only: a value can be a path or a secret, and the failure message would print it.
+        changed = sorted(key for key in {*os.environ, *self.environment}
+                         if os.environ.get(key) != self.environment.get(key))
+        self.assertEqual(changed, [], "the test changed its own environment")
         return done
 
     def assert_result(self, done: subprocess.CompletedProcess, verdict: str, *fragments: str) -> None:
@@ -482,6 +492,24 @@ class DownloadChecksTest(unittest.TestCase):
             stage = make_package(folder)
             env, _ = self.gh_env(folder, set(digests.values()), with_gh=False)
             self.assert_result(self.run_block(filled, stage, env), "FAILED", "the GitHub CLI (gh) is not installed")
+
+
+class SmartScreenWordingTest(unittest.TestCase):
+    """The notes' SmartScreen advice keeps its safety rules (#4826); needs no shell.
+
+    If the release-day comment's rewrite changes these sentences, change them here on purpose.
+    """
+
+    def test_go_on_only_past_an_unrecognized_app_warning_and_stop_on_a_threat(self) -> None:
+        text = NOTES.read_text(encoding="utf-8")
+        start = text.index(SECTION)
+        advice = " ".join(text[start:text.index("```powershell", start)].split())
+        for sentence in ("Go on only if the warning says the app is unrecognized;",
+                         "if Windows says the file might be malicious or reports a threat, stop and don't run it.",
+                         "If your antivirus reports a detection or quarantines a file from the download, stop and "
+                         "don't run it, even if the checks below pass."):
+            with self.subTest(sentence=sentence):
+                self.assertIn(sentence, advice)
 
 
 class PromptInputOutputTest(unittest.TestCase):

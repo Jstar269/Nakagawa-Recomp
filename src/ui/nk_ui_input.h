@@ -81,6 +81,8 @@ typedef enum {
 /* Stick thresholds: a direction engages at 0.5 and releases below 0.35. */
 #define NK_UI_STICK_ENGAGE 0.5f
 #define NK_UI_STICK_RELEASE 0.35f
+/* The right stick scrolls past this much push: past the drift of a stick at rest. */
+#define NK_UI_STICK_SCROLL_DEAD 0.2f
 
 typedef struct {
     NkUiRepeatConfig config;
@@ -95,6 +97,8 @@ typedef struct {
     uint32_t dir_seq[4];       /* press order of the held directions */
     uint32_t seq;
     NkUiNavDir stick_dir;
+    float scroll_push;         /* the right stick past its dead zone, and the pad holding it */
+    int scroll_device;
     bool repeating;
     NkUiNavDir repeat_dir;
     double next_repeat_s;
@@ -135,6 +139,12 @@ size_t nk_ui_input_button(NkUiInput *input, NkUiInputButton button, bool down,
 size_t nk_ui_input_stick(NkUiInput *input, float x, float y, int device,
                          NkUiPadFamily family, double now_s,
                          NkUiEvent *out, size_t cap);
+/* The right stick's vertical axis, down positive, in [-1, 1]: emits NK_UI_EV_SCROLL when the
+   push past NK_UI_STICK_SCROLL_DEAD changes, scaled so it starts from 0 there. The stick
+   leaving its rest makes its pad the active input. While one pad holds it, another pad's
+   stick is ignored. */
+size_t nk_ui_input_scroll(NkUiInput *input, float y, int device, NkUiPadFamily family,
+                          NkUiEvent *out, size_t cap);
 /* Pointer position in LOGICAL UI pixels. A position change emits NK_UI_EV_POINTER; so
    does a button change. down is the current primary-button state, so a press is the
    event whose down is true while the previous event's was false. Hover never focuses. */
@@ -149,6 +159,11 @@ size_t nk_ui_input_touch(NkUiInput *input, float x, float y, bool down,
    prompts and Back after a pad press keeps the pad's. */
 size_t nk_ui_input_system_back(NkUiInput *input, bool down, double now_s,
                                NkUiEvent *out, size_t cap);
+/* A key or pad press the host answered itself, before the UI saw it (a shortcut, or a Back
+   the host takes to leave a page): its device becomes the active input, as any press makes it,
+   so touch ends. Emits NK_UI_EV_DEVICE when the active input changed, and no action. */
+size_t nk_ui_input_host_press(NkUiInput *input, int device, NkUiPadFamily family,
+                              NkUiEvent *out, size_t cap);
 /* The pointer left the window: emits NK_UI_EV_POINTER_LEAVE once, until the pointer
    comes back with a position. */
 size_t nk_ui_input_pointer_leave(NkUiInput *input, NkUiEvent *out, size_t cap);
@@ -188,6 +203,9 @@ bool nk_ui_input_pad_connected(const NkUiInput *input);
    was a pad, else the most recently connected pad's, else NK_UI_PROMPT_NEUTRAL. Never
    NK_UI_PROMPT_KEYCAPS. */
 NkUiPromptStyle nk_ui_input_pad_prompt_style(const NkUiInput *input);
+/* The family of the pad that set comes from, which the launcher's and the pause menu's
+   Controls pages both name buttons for (#5091): never NK_UI_PAD_KEYBOARD. */
+NkUiPadFamily nk_ui_input_pad_family(const NkUiInput *input);
 
 /* Decodes one UTF-8 code point from *cursor (advancing it). Returns 0 at end of input;
    a malformed sequence yields U+FFFD and advances one byte. */
@@ -316,5 +334,11 @@ NkUiButtonLabel nk_ui_sdl_button_label(int sdl_gamepad_button_label);
    Alt+Enter, which stay with the host). Without SDL3 it always returns zero. */
 size_t nk_ui_sdl_input_translate(NkUiSdlInput *state, const union SDL_Event *event,
                                  double now_s, NkUiEvent *out, size_t cap);
+/* nk_ui_input_host_press for an SDL key or pad button press the host answers itself (#4629):
+   a key down from the keyboard, a pad button down from its pad. A repeat, a release, the
+   system's Back (SDL_SCANCODE_AC_BACK, which keeps the active input) and any other event
+   write nothing. Without SDL3 it always returns zero. */
+size_t nk_ui_sdl_input_host_press(NkUiSdlInput *state, const union SDL_Event *event,
+                                  NkUiEvent *out, size_t cap);
 
 #endif /* NK_UI_INPUT_H */

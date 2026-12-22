@@ -1278,7 +1278,48 @@ static void test_read_file_bounded(void) {
     }
 }
 
+/* #5109: the device form beside the host kind, from what the system reports locally. */
+static void test_device_form(void) {
+    NkDeviceFacts facts;
+    memset(&facts, 0, sizeof(facts));
+    facts.host = NK_HOST_LINUX;
+    CHECK(nk_device_form_from(&facts) == NK_DEVICE_DESKTOP, "nk_device_form_from(&facts) == NK_DEVICE_DESKTOP");
+    facts.board_vendor = "Valve\n";
+    facts.product_name = "Jupiter\n";                    /* the Steam Deck LCD's /sys lines */
+    CHECK(nk_device_form_from(&facts) == NK_DEVICE_HANDHELD, "nk_device_form_from(&facts) == NK_DEVICE_HANDHELD");
+    facts.product_name = "Galileo";                      /* the OLED model */
+    CHECK(nk_device_form_from(&facts) == NK_DEVICE_HANDHELD, "nk_device_form_from(&facts) == NK_DEVICE_HANDHELD");
+    facts.product_name = "Jupiter2";                     /* exact names only */
+    CHECK(nk_device_form_from(&facts) == NK_DEVICE_DESKTOP, "nk_device_form_from(&facts) == NK_DEVICE_DESKTOP");
+    facts.board_vendor = "Other";
+    facts.product_name = "Jupiter";                      /* Valve's board, not only the name */
+    CHECK(nk_device_form_from(&facts) == NK_DEVICE_DESKTOP, "nk_device_form_from(&facts) == NK_DEVICE_DESKTOP");
+    facts.steam_deck = "1";                              /* Steam's own variable, any desktop host */
+    CHECK(nk_device_form_from(&facts) == NK_DEVICE_HANDHELD, "nk_device_form_from(&facts) == NK_DEVICE_HANDHELD");
+    facts.host = NK_HOST_WINDOWS;
+    CHECK(nk_device_form_from(&facts) == NK_DEVICE_HANDHELD, "nk_device_form_from(&facts) == NK_DEVICE_HANDHELD");
+    facts.steam_deck = "0";
+    CHECK(nk_device_form_from(&facts) == NK_DEVICE_DESKTOP, "nk_device_form_from(&facts) == NK_DEVICE_DESKTOP");
+    memset(&facts, 0, sizeof(facts));
+    facts.host = NK_HOST_ANDROID;
+    CHECK(nk_device_form_from(&facts) == NK_DEVICE_PHONE_OR_TABLET, "nk_device_form_from(&facts) == NK_DEVICE_PHONE_OR_TABLET");
+    facts.android_form = "tv";
+    CHECK(nk_device_form_from(&facts) == NK_DEVICE_TV, "nk_device_form_from(&facts) == NK_DEVICE_TV");
+    facts.android_form = "TV";                           /* the launcher's word, exactly */
+    CHECK(nk_device_form_from(&facts) == NK_DEVICE_PHONE_OR_TABLET, "nk_device_form_from(&facts) == NK_DEVICE_PHONE_OR_TABLET");
+    facts.steam_deck = "1";                              /* not an Android signal */
+    facts.android_form = NULL;
+    CHECK(nk_device_form_from(&facts) == NK_DEVICE_PHONE_OR_TABLET, "nk_device_form_from(&facts) == NK_DEVICE_PHONE_OR_TABLET");
+    facts.host = NK_HOST_OTHER_POSIX;
+    CHECK(nk_device_form_from(&facts) == NK_DEVICE_UNKNOWN, "nk_device_form_from(&facts) == NK_DEVICE_UNKNOWN");
+    CHECK(nk_device_form_from(NULL) == NK_DEVICE_UNKNOWN, "nk_device_form_from(NULL) == NK_DEVICE_UNKNOWN");
+    CHECK(strcmp(nk_device_form_name(NK_DEVICE_HANDHELD), "handheld") == 0, "strcmp(nk_device_form_name(NK_DEVICE_HANDHELD), \"handheld\") == 0");
+    CHECK(strcmp(nk_device_form_name(NK_DEVICE_TV), "TV") == 0, "strcmp(nk_device_form_name(NK_DEVICE_TV), \"TV\") == 0");
+    CHECK(strcmp(nk_device_form_name(99), "unknown") == 0, "strcmp(nk_device_form_name(99), \"unknown\") == 0");
+}
+
 int main(void) {
+    test_device_form();
     test_path_joins();
     test_legacy_path_contracts();
     test_text_copy();

@@ -512,6 +512,13 @@ Clang/libFuzzer build is defined by `.clusterfuzzlite/Dockerfile` and
 at 60 seconds with a 4 KiB maximum input. The target does not use title files,
 retail inputs, or hardware.
 
+A hang fails the check in minutes: `Build fuzzers` (normally about one minute) stops at 6
+minutes, the fuzzing step (a little over five minutes on the nightly run) at 8, and the whole job
+at 16. The build sets the action's `keep-unaffected-fuzz-targets` input. Without it, a pull request
+run searches the repository's artifacts for a coverage report to decide which fuzz targets to
+drop, and that search hung for up to 19 minutes (#5444). The project uploads no coverage report
+and has one target, so the search had nothing to decide.
+
 ### Project website (GitHub Pages)
 
 `.github/workflows/pages.yml` publishes the project website,
@@ -616,8 +623,8 @@ gate runs in exactly one part with the command it had in the serial job:
   six passing pixel cases per API and a bare unittest `OK`. A missing context, a different
   renderer or any unittest skip fails this part and therefore `CI required`.
   It reproduces the embedded
-  SPIR-V byte for byte with the pinned compilers: the FSR 3 sets with the DXC release and the
-  GPU backend's and player UI's GLSL sets with the Vulkan SDK 1.4.363.0 glslc
+  SPIR-V byte for byte with the pinned compilers: the FSR 3 sets with DXC v1.10.2611 and the
+  GPU backend's and player UI's GLSL sets with the Vulkan SDK 1.4.370.0 glslc
   (`tools/shader_embed.py`, `DXC_RELEASE` and `GLSLC_RELEASE`). Each archive is checked against
   the SHA-256 written in the workflow before it is unpacked, and a SKIP (any other compiler)
   fails the step. The nightly schedule also
@@ -635,7 +642,8 @@ gate runs in exactly one part with the command it had in the serial job:
 
 The `routes` part builds the pinned PSPSDK `gu-cube` sample offline and runs it through a fresh
 native player profile under Xvfb and lavapipe. It checks the refused filename, package validation,
-120 accepted presents and changing cube pixels. The environment requires the test to run.
+120 accepted presents, changing cube pixels, and a scripted pause: the guest's clock stops, the
+pause menu is drawn, and the guest's frames continue after it. The environment requires the test to run.
 [Homebrew corpus](COMPATIBILITY.md#homebrew-corpus) gives the local command.
 The same part runs the profile-zero production route (`make profile-zero-e2e` with
 `NK_PROFILE_ZERO_REQUIRED=1`). Both build their own player and guest under a scratch build root,
@@ -777,7 +785,7 @@ as a flag or setting, a `trusted` source option with any value, or an `AllowInse
 ### Android launcher build
 
 The `android_build` job (#360) runs whenever the native gates do (`run_native`), beside
-them, and `CI required` reads its result (`ANDROID_RESULT`). On `ubuntu-24.04` it installs
+them, and `CI required` reads its result (`ANDROID_RESULT`). On `ubuntu-26.04` it installs
 the SDK platform, build-tools, NDK and CMake versions that `android/app/build.gradle.kts`
 names, downloads the Gradle distribution named in
 `android/gradle/wrapper/gradle-wrapper.properties` and checks it against that file's
@@ -877,7 +885,7 @@ self-tests, registered NIDs and the reviewed allowlist in that file (one entry p
 with its reason). A fix for one game goes in its title config, not the core. Markdown linting is separate from the native and Windows jobs. Those jobs remain
 synthetic/public-input gates; no private game input is put in Actions.
 
-The shared pre-commit hooks include `mypy-tools`, which requires mypy 2.4.1 and checks the clean
+The shared pre-commit hooks include `mypy-tools`, which requires mypy 2.5.0 and checks the clean
 issue #1391 scope. Hygiene skips that local hook because the `python_tools` job installs
 the same version from a hash-locked requirements file, runs the clean-scope check, then runs the
 full `tools/` per-module ratchet, in its first shard only (the baseline reads the whole tree). This keeps the developer hook and hosted checks on one pin
@@ -957,12 +965,14 @@ plants a symbolic link in its place).
 The Linux job also runs `hle-title-selftest`, the same harness built under the generic and both
 fixture title configurations.
 
-By their hosted image, seven Linux jobs run on Ubuntu 26.04 (`classify`, `hygiene`, `public_export`,
-`guest_fixtures`, `linux_gcc16`, `ci_quick` and `ci_required`) and seven on Ubuntu 24.04 (`quick_checks`,
-`python_tools`, `native_tools`, `c_coverage`, `coverage_upload` and `android_build`, and `linux_arm64` on
-`ubuntu-24.04-arm`). The `native_tools` job stays on Ubuntu 24.04 because its
-translation gate installs `gcc-mipsel-linux-gnu`, which is absent from the Ubuntu 26.04 package
-archive ([Ubuntu 24.04 package](https://packages.ubuntu.com/noble/gcc-mipsel-linux-gnu)). It builds
+Hosted Linux jobs use Ubuntu 26.04, with an Ubuntu 24.04 cohort for the translation gate and
+its companion checks. The `native_tools` translation gate installs `gcc-mipsel-linux-gnu`, which is
+absent from the Ubuntu 26.04 package archive
+([Ubuntu 24.04 package](https://packages.ubuntu.com/noble/gcc-mipsel-linux-gnu)).
+`quick_c_compile`, `quick_player_ui` and `c_coverage` share its setup, apt archives and SDL caches.
+`quick_checks` uses the same compiler for its 32-bit format check as the full gate. The Linux
+release bundle build and startup check in the provenance workflow use Ubuntu 24.04 for the glibc
+2.39 baseline. The `native_tools` job builds
 SDL3 from its pinned 3.4.22 release commit with X11, Vulkan, offscreen, desktop OpenGL and OpenGL ES enabled,
 and SDL3_ttf 3.2.2 from upstream commit
 `a1ce3670aec736ecbf0936c43f2f0cc53aa61e5b`, with vendored FreeType and HarfBuzz enabled.
@@ -1201,7 +1211,7 @@ the names are the ones in the ruleset snapshot `tools/test_public_ci_wiring.py` 
 The `linux_arm64` job ("Linux arm64 canary") runs the native core suite (`native-core-tests`),
 the FPU conversion selftest (`fp-convert-selftest`), the vendored FFmpeg H.264 media selftest
 (`psmf-media-selftest` with `H264_FFMPEG=1`, plain C on every host as the Android app carries it)
-and the headless display smoke (`display-smoke-run`) on a hosted `ubuntu-24.04-arm` runner,
+and the headless display smoke (`display-smoke-run`) on a hosted `ubuntu-26.04-arm` runner,
 under the same condition as
 `native_tools` (`run_native`). It is stage 2 of
 [#3444](https://github.com/Jstar269/nakagawa-recomp/issues/3444): the AArch64 host paths, the
@@ -1215,7 +1225,7 @@ CI.
   image, and the same pinned packages, which Fedora 45's GA repository carries for aarch64 at
   the same versions. Its `--init`, `SR_SOURCE_COMMIT` and `safe.directory` steps are there for
   the reasons [GCC 16 canary](#gcc-16-canary) gives.
-- **The machine is checked.** The `runs-on: ubuntu-24.04-arm` label is what selects a native
+- **The machine is checked.** The `runs-on: ubuntu-26.04-arm` label is what selects a native
   arm64 runner. The install step first requires `uname -m` inside the container to be
   `aarch64`, so a run whose container sees x86-64 fails instead of passing for the wrong
   architecture. The check does not prove the run is native: an AArch64 process under QEMU's
@@ -1771,7 +1781,7 @@ Both reports are uploaded by `coverage_upload`, a short job of its own, with
 authenticated with that job's OIDC identity (`use_oidc: true`). `coverage_upload` is the only job
 that declares `id-token: write` beside `contents: read`, and no byte of the candidate may run in
 it. Its steps are the pinned checkout, artifact download and Codecov actions, with no `run` step,
-on a hosted `ubuntu-24.04` runner:
+on a hosted `ubuntu-26.04` runner:
 
 - The checkout goes into `commit-files/` only so the uploader can list the commit's files for
   Codecov's path fixing (`root_dir`). The Codecov steps run in the workspace root, which holds
@@ -2743,10 +2753,10 @@ hosted images, exactly as before.
 
 **What runs there.** The classifier's `linux_runner` and `linux_runner_2604` outputs
 (`tools/ci_paths.py`) name the runner for these Linux jobs of CI: the native and translation gates and
-the Python shards (hosted fallback `ubuntu-24.04`), and hygiene with its Markdown and main smoke steps,
-the export audit, the guest fixture builds, and `CI required` (hosted fallback
-`ubuntu-26.04`; the
-pool's image is Ubuntu 24.04 for all of them). The other Linux jobs never read them and stay on
+the Python shards, hygiene with its Markdown and main smoke steps, the export audit, the guest
+fixture builds, and `CI required`. The native and translation gates use the `ubuntu-24.04` hosted
+fallback. The other pool-routed jobs use `ubuntu-26.04` when hosted. The pool's image is Ubuntu
+24.04 for all of them. The other Linux jobs never read them and stay on
 their fixed hosted images: `classify`, which decides, the quick checks (`quick_checks`, `ci_quick`),
 the GCC 16 and arm64 canaries, `c_coverage`, `coverage_upload` and `android_build`. The Windows gates
 stay on GitHub's Windows runners. The outputs name the pool only for a trusted run, whose code is

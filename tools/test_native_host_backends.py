@@ -91,6 +91,9 @@ def _compile_object(
     out = owner._object_dir / object_name
     compile_cmd = [
         "gcc", "-std=c99", "-Wall", "-Wextra", "-Werror",
+        # As the make and CMake builds of test_player_state set it, for every object it links: without
+        # it the test cannot hide this machine's own MSYS2 from the build tools' search (#5236).
+        "-DNK_PLAYER_STATE_TEST_SEAMS",
         "-Isrc/core", "-Isrc/core/generated", "-Isrc/rt", *extra_flags,
         "-c", source, "-o", str(out),
     ]
@@ -886,6 +889,39 @@ class NativeHostExitSourceTests(unittest.TestCase):
         self.assertNotIn("WS_OVERLAPPEDWINDOW | WS_VISIBLE", gui, "a GDI window is always shown")
         for call in ("ShowWindow(", "SetWindowPos(", "AnimateWindow("):
             self.assertNotIn(call, gui, f"{call} could show a window made hidden")
+
+    def test_a_launch_that_needs_a_window_stops_when_none_opens(self) -> None:
+        """#5083: gui_init is outside every native harness, so its wiring is pinned here (the
+        stop itself runs in gui-present-selftest, the driver's end in
+        tools.test_native_driver_hardening). Every place gui_init gives up the window, the
+        explicit offscreen sink aside, offers the named stop right after its window_unavailable
+        event, before it returns; the lines that say what failed claim "running without a window"
+        only through gui_no_window_outcome, which says the game is not started when the launch
+        needs a window; and the driver ends a refused launch before the game starts."""
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        init = _function_body(gui, "void gui_init(const char *title) {")
+        events = re.findall(r'sr_gui_boot_event\("BOOT_EVENT phase=window_unavailable backend=(\w+)"\);'
+                            r'\n(\s*)(\S[^\n]*)', init)
+        self.assertEqual(sorted(backend for backend, _, _ in events),
+                         ["gdi", "gdi", "none", "offscreen", "vulkan"])
+        for backend, _, following in events:
+            with self.subTest(backend=backend):
+                if backend == "offscreen":
+                    self.assertEqual(following, "return;", "the explicit offscreen sink stops")
+                else:
+                    self.assertEqual(following, "gui_window_unavailable_stop();")
+        self.assertNotIn("running without a window", init)
+        self.assertEqual(init.count("gui_no_window_outcome()"), 3)
+        outcome = _function_body(gui, "static const char *gui_no_window_outcome(void) {")
+        self.assertIn("gui_window_required() ? \"the game is not started\"", outcome)
+        stop = _function_body(gui, "static void gui_window_unavailable_stop(void) {")
+        self.assertIn("if (!gui_window_required() || s_window_refused) return;", stop)
+        self.assertIn('getenv("SR_WINDOW_REQUIRED")',
+                      _function_body(gui, "static int gui_window_required(void) {"))
+        driver = (ROOT / "src" / "rt" / "driver.c").read_text(encoding="utf-8")
+        refused = driver.index("if (gui_requested && gui_window_refused()) {")
+        self.assertLess(refused, driver.index("sr_sched_stop_requested = driver_stop_requested;"))
+        self.assertIn("return driver_run_end(2, ", driver[refused:refused + 200])
 
     def test_presenter_claims_and_choices_match_what_happened(self) -> None:
         """Three presenter paths no native harness reaches (gui.c's gui_init, pause overlay and
