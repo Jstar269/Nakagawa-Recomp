@@ -557,14 +557,16 @@ refused to present does not use it up.
 One action row on the column's left edge has 52 px buttons (the primary action, PLAY when
 the package is ready, STARTING… while the launch starts, STOP GAME while a game runs, PLAY MODE beside it
 for a game with Ace, then SAVES (the
-[Saves](#saves-built) dialog), CHEATS for a disc the user added (the [Cheats](#cheats-built) dialog) and BACK), and the WHAT TO EXPECT card. Its eyebrow carries a player tier chip (PERFECT and PLAYABLE `ready`, IN-GAME
-and MENU `info`, TITLE SCREEN `warning`, WON'T BOOT `error`; no chip for a title no one has tried). Below it come
+[Saves](#saves-built) dialog), CHEATS for a disc the user added (the [Cheats](#cheats-built) dialog) and BACK), and the WHAT TO EXPECT card. A game nothing is known about (no record, no words, no tier) has no card: one `BODY_S` `muted`
+line right under the action row says "No test results yet. This game may not start.", except while the game runs
+(#4320). The card's eyebrow carries a player tier chip (PERFECT and PLAYABLE `ready`, IN-GAME
+and MENU `info`, TITLE SCREEN `warning`, WON'T BOOT `error`; no chip for a result without a tier). Below it come
 one or two plain sentences on what to expect on this PC in `BODY_S` `paper`, then the known issues in `muted`
 when there are any. The tier comes from the title's own player record, or else from its `docs/COMPATIBILITY.md`
 status word through the table in [Status words](COMPATIBILITY.md#status-words). The status word itself describes
 the project's test route and read as a claim about the user's game (#1297), so only developer mode names it, in a
-`FOOTNOTE`. A title with an enhancement package then has an ENHANCEMENTS card (eyebrow and a tag, OPTIONAL for a
-package the maintainer released and EXPERIMENTAL for any other; [ENHANCEMENT_CONTRACT.md](ENHANCEMENT_CONTRACT.md#910-experimental-or-released)
+`FOOTNOTE` on the card. A title with an enhancement package then has an ENHANCEMENTS card (eyebrow and a tag,
+OPTIONAL for a package the maintainer released and EXPERIMENTAL for any other; [ENHANCEMENT_CONTRACT.md](ENHANCEMENT_CONTRACT.md#910-experimental-or-released)
 section 9.10). Only a package found in the source tree's `assets/enhancements/` can read OPTIONAL, never one from
 the user's data folder, which is tagged EXPERIMENTAL whatever it declares. The card holds the switch 60 FPS GAME
 LOGIC: ON or OFF (the Settings switch, never the default focus, disabled while a game starts or runs or the title's
