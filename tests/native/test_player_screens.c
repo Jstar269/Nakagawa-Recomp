@@ -19213,7 +19213,7 @@ static PlayerUiAction android_fonts_frame(NkUi *ui, const PlayerUiTitleModel *ti
 static void test_android_inbox_page(void) {
     static const struct { NkInboxCopy copy; const char *words; } cases[] = {
         {NK_INBOX_PENDING, NK_UI_EN_TITLE_PACKAGE_CHECKING},
-        {NK_INBOX_EMPTY, "Choose the exported file, or copy this game's packages and title-input-identities folders here."},
+        {NK_INBOX_EMPTY, "Build this game with Build for Android in Nakagawa on a computer, then choose its .nkandroid file here."},
         {NK_INBOX_NESTED, "Move packages and title-input-identities up one folder."},
         {NK_INBOX_MISSING_IDENTITY, "Copy the title-input-identities folder again."},
         {NK_INBOX_MISSING_MANIFEST, "Copy the packages folder again to include the missing manifest."},
@@ -19444,9 +19444,16 @@ static void test_android_fonts_offer_no_psp_search(void) {
 
 static void check_phone_setup_text(const char *dump) {
     static const char *const forbidden[] = {
-        "PC", "computer", "drive", "Close other programs", NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE,
+        "PC", "drive", "Close other programs", NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE,
         "Reinstall", "build it there", "build the game next"
     };
+    /* The owner's transfer sentence (#5336) is the only place a phone names a computer: its
+       one "computer" is allowed when the whole sentence is on screen, and no other. */
+    const size_t allowed = dump_says(dump,
+        "Use Build for Android in Nakagawa on a computer, then copy the build to this device.");
+    size_t computers = 0u;
+    for (const char *at = dump; (at = strstr(at, "computer")) != NULL; ++at) ++computers;
+    CHECK(computers == allowed, "computer");
     for (size_t i = 0; i < sizeof(forbidden) / sizeof(forbidden[0]); ++i) {
         CHECK(!dump_says(dump, forbidden[i]), forbidden[i]);
     }
@@ -19462,7 +19469,8 @@ static void test_package_actions_by_host(NkUi *ui) {
         {NK_HOST_ANDROID, false}, {NK_HOST_WINDOWS, true}, {NK_HOST_LINUX, true},
         {NK_HOST_ANDROID, true} /* same device wording with local tools */
     };
-    static const char advice[] = NK_UI_EN_SHARED_PACKAGE_TO_PHONE;
+    static const char advice[] =
+        "Use Build for Android in Nakagawa on a computer, then copy the build to this device.";
     static char dump[CASE_DUMP_CAP];
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         const bool phone = cases[i].host == NK_HOST_ANDROID;
