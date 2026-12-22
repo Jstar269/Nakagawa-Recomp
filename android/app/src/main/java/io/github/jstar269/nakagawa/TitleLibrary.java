@@ -6,6 +6,7 @@ package io.github.jstar269.nakagawa;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.file.InvalidPathException;
 import java.nio.charset.StandardCharsets;
 import java.util.regex.Pattern;
 
@@ -14,8 +15,9 @@ import java.util.regex.Pattern;
  * bare name (nk_title_showcase-scene-v1) or by its path in the native library folder, or one the
  * player built on this device, named by its absolute path in the app's files folder, where
  * package builds write. Any other name is refused, so a launch never loads a library from
- * anywhere else. Paths are compared after symbolic links and ".." are resolved. It also names
- * the launcher's status files a launch may write, and writes one as the title shim does.
+ * anywhere else. Paths are compared as real paths, after symbolic links and ".." are resolved,
+ * on every JVM (#5306). It also names the launcher's status files a launch may write, and writes
+ * one as the title shim does.
  *
  * <p>Plain Java with no Android classes, so tools/test_android_build.py runs it on the host.
  */
@@ -54,7 +56,7 @@ final class TitleLibrary {
 
     /** A library TitleActivity may load. */
     static final class Choice {
-        /** Its canonical path, which SDL passes to dlopen(). */
+        /** Its real path, which SDL passes to dlopen(). */
         final String path;
         /** Its System.loadLibrary() name when the APK ships it, else "". */
         final String bundledName;
@@ -72,26 +74,35 @@ final class TitleLibrary {
     static Choice resolve(String library, String nativeLibraryDir, String filesDir) {
         if (library == null || library.isEmpty() || library.indexOf('\0') >= 0) return null;
         try {
-            File libDir = new File(nativeLibraryDir).getCanonicalFile();
+            File libDir = real(new File(nativeLibraryDir));
             if (library.indexOf('/') < 0 && library.indexOf(File.separatorChar) < 0) {
                 String name = library;
                 if (name.startsWith("lib")) name = name.substring(3);
                 if (name.endsWith(".so")) name = name.substring(0, name.length() - 3);
                 if (name.isEmpty()) return null;
-                return bundled(new File(libDir, "lib" + name + ".so").getCanonicalFile(), libDir);
+                return bundled(real(new File(libDir, "lib" + name + ".so")), libDir);
             }
             if (!new File(library).isAbsolute()) return null;
-            File file = new File(library).getCanonicalFile();
+            File file = real(new File(library));
             if (!file.isFile() || !file.getName().endsWith(".so")) return null;
             if (libDir.equals(file.getParentFile())) return bundled(file, libDir);
-            File files = new File(filesDir).getCanonicalFile();
+            File files = real(new File(filesDir));
             for (File parent = file.getParentFile(); parent != null; parent = parent.getParentFile()) {
                 if (parent.equals(files)) return new Choice(file.getPath(), "");
             }
             return null;
-        } catch (IOException | SecurityException e) {
+        } catch (IOException | SecurityException | InvalidPathException e) {
             return null;
         }
+    }
+
+    /**
+     * {@code file} with every symbolic link and ".." resolved. A Windows JVM's canonical form of a
+     * File keeps links as they are, so the host tests would not check what Android does (#5306).
+     * A file that does not exist cannot be resolved and throws, so it is refused.
+     */
+    private static File real(File file) throws IOException {
+        return file.toPath().toRealPath().toFile();
     }
 
     /**

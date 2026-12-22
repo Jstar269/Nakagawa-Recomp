@@ -208,6 +208,7 @@ struct PlayerUiNk {
        is wiped as soon as the form's page closes or SIGN IN takes it, and at exit. */
     PlayerUiSignInForm ra_form;
     char status_text[PLAYER_UI_TITLE_CAP][256];
+    const char *image_labels[PLAYER_UI_TITLE_CAP];
     char library_page_label[64];
     char flow_title[NK_MAX_TITLE_LEN + NK_MAX_DISC_ID_LEN + 16];
     /* The build screen's model on this frame: 1 the package is written, 0 it is
@@ -415,10 +416,11 @@ struct PlayerUiNk {
     char rebuild_notice[96];
     /* the content import notice, the failed automatic save backup, the data folder notice, the
        library file's notice, the drop summary, what the command line had that was ignored
-       (player_cli_notice), the first move's kept copies and the saves the last run's recovery
-       refused, together */
+       (player_cli_notice), the first move's kept copies, the saves the last run's recovery
+       refused and the last cancel, together */
     char library_notice[sizeof(NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED)) +
-                        4u * NK_MAX_PATH + 192u + 192u + 256u + 640u + 96u + 1024u + 768u + 8u];
+                        4u * NK_MAX_PATH + 192u + 192u + 256u + 640u + 96u + 1024u + 768u + 192u +
+                        9u];
     char verify_notice[96];     /* the library's disc check line */
     /* A rebuilding card's status word with its progress ("Rebuilding 40%"),
        or a queued card's with its place ("Queued 2 of 4"). */
@@ -2011,8 +2013,8 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
             /* A copy the Windows installer put in place updates through the next
                release's Setup.exe: the release page, never a ZIP unpacked beside it. */
             model.update_installed_by_setup = nk_update_installed_by_setup(app->install_root);
-            if (nk_update_install_supported() && !model.update_installed_by_setup) {
-                /* Download is offered only when the ZIP can be checked: both keys in
+            if (nk_update_download_supported() && !model.update_installed_by_setup) {
+                /* Download is offered only when the file can be checked: both keys in
                    this build and both signatures in the release (update_check.h). */
                 model.update_unverifiable = !update->can_verify;
                 model.update_unsigned = !nk_update_release_signed(newest);
@@ -2022,6 +2024,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
             model.update_zip_name = newest->zip_name;
             model.update_zip_bytes = newest->zip_size;
         }
+        model.update_download_only = !nk_update_install_supported();
         model.update_received_bytes = update->received_bytes;
         /* The folder the last step left something in: the new version, or the
            downloaded ZIP's folder. */
@@ -2801,7 +2804,7 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                    focuses CHECK FOR UPDATES. */
                 switch (app->update.phase) {
                     case PLAYER_UPDATE_AVAILABLE:
-                        focus = nk_update_install_supported() &&
+                        focus = nk_update_download_supported() &&
                                 !nk_update_installed_by_setup(app->install_root) &&
                                 app->update.check.newest.has_zip &&
                                 nk_update_release_signed(&app->update.check.newest) &&
@@ -2809,7 +2812,10 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                             ? PLAYER_UI_ID_UPDATE_DOWNLOAD : PLAYER_UI_ID_UPDATE_PAGE;
                         break;
                     case PLAYER_UPDATE_DOWNLOADING: focus = PLAYER_UI_ID_UPDATE_CANCEL; break;
-                    case PLAYER_UPDATE_DOWNLOADED: focus = PLAYER_UI_ID_UPDATE_INSTALL; break;
+                    case PLAYER_UPDATE_DOWNLOADED:
+                        focus = nk_update_install_supported() ? PLAYER_UI_ID_UPDATE_INSTALL
+                                                              : PLAYER_UI_ID_UPDATE_FOLDER;
+                        break;
                     case PLAYER_UPDATE_INSTALLED: focus = PLAYER_UI_ID_UPDATE_FOLDER; break;
                     case PLAYER_UPDATE_CHECKING:
                     case PLAYER_UPDATE_INSTALLING: focus = PLAYER_UI_ID_SETTINGS_BACK; break;
@@ -4947,6 +4953,7 @@ static void player_ui_fill_titles(PlayerUiNk *player, const PlayerApp *app,
     for (size_t i = 0u; i < count; ++i) {
         (void)player_ui_fill_title(player, app, (int)i, false, can_build, &player->titles[i]);
     }
+    player_app_image_labels(app, player->image_labels, (int)count);
 }
 
 /* Asks the art cache for one title's disc icon (and its picture, for the
@@ -5085,6 +5092,7 @@ static PlayerUiLibraryModel player_ui_library_view(const PlayerUiNk *player, siz
     view.grid = player->library_grid;
     view.grid_count = player->library_grid_count;
     view.host = nk_platform_host_kind();
+    view.image_labels = player->image_labels;
     return view;
 }
 
@@ -5965,8 +5973,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         /* The content import notice first, then a failed automatic save backup (#3405), the
            data folder notice (#324), the library file's notice, the one summary of files
            dropped together (#2007), what the command line had that was ignored, the first move's
-           kept copies (#2744) and the saves the last run's recovery refused (#4584), in that
-           order (player_state.c). */
+           kept copies (#2744), the saves the last run's recovery refused (#4584) and the last
+           cancel (#4884), in that order (player_state.c). */
         player_app_library_notices_join(app, player->library_notice, sizeof(player->library_notice));
         if (player->library_notice[0] != '\0') model.library_notice = player->library_notice;
         if (player_app_rebuild_banner_visible(app)) {
@@ -6462,6 +6470,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             memset(&model, 0, sizeof(model));
             model.title = app->games[index].title_name;
             model.disc_id = app->games[index].disc_id;
+            model.image_label = player_app_image_label(app, index);
             model.title_index = (size_t)index;
             model.items = player->remove_items;
             model.item_count = player->remove_item_count;

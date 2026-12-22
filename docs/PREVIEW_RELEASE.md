@@ -111,7 +111,7 @@ can fail even if the first succeeds.
 
 The binary staging step passes `-ExcludeOptionalFonts` to `tools/copy_build_assets.ps1`, so the optional repository font directory is not copied into the attested bundle.
 
-The attestation workflow runs `"$PYTHON" tools/stage_runtime_dlls.py --target dist/bin --include-ui-fonts --runtime-manifest` (Windows CPython 3.15.2) under `set -euo pipefail`, then checks the result with `--verify-runtime-manifest`, which with `--require-identical` also fails unless `dist/bin/SDL3.dll` has the bytes of the locked UCRT64 install's `SDL3.dll` (`STAGED_FILE_MISMATCH`, or `STAGED_FILE_UNREADABLE` when one of the two cannot be read); a nonzero exit aborts the job before artifact upload. The runtime manifest, `bin/runtime-manifest.json`, is attested with the binaries ([layout](RUNTIME_PACKAGING_ARCHITECTURE.md#8-portable-layout-runtime-identity-and-user-state)). Packaging copies the verified runtime files byte-for-byte and does not run the stager again.
+The attestation workflow runs `"$PYTHON" tools/stage_runtime_dlls.py --target dist/bin --include-ui-fonts --runtime-manifest` (Windows CPython 3.15.3) under `set -euo pipefail`, then checks the result with `--verify-runtime-manifest`, which with `--require-identical` also fails unless `dist/bin/SDL3.dll` has the bytes of the locked UCRT64 install's `SDL3.dll` (`STAGED_FILE_MISMATCH`, or `STAGED_FILE_UNREADABLE` when one of the two cannot be read); a nonzero exit aborts the job before artifact upload. The runtime manifest, `bin/runtime-manifest.json`, is attested with the binaries ([layout](RUNTIME_PACKAGING_ARCHITECTURE.md#8-portable-layout-runtime-identity-and-user-state)). Packaging copies the verified runtime files byte-for-byte and does not run the stager again.
 
 Complete the exact candidate's local release gates and hosted CI before packaging. The binary bundle must come from the [Trusted provenance attestation workflow](../.github/workflows/provenance-attestation.yml), which runs on `main` only after a maintainer freezes the exact candidate SHA. It checks that the required `candidate_sha` equals the workflow's checked-out commit, builds `nakagawa_player.exe` and `production_smoke.exe`, stages their runtime files and `toolchain.json`, builds the two showcase demos into `dist/bin/demos/` (where the player finds them and lists them under **Test this PC**), creates SLSA Build L2 attestations for every file under `dist/`, and uploads a workflow artifact. The demos' PSP programs need PSPDEV, so its `showcase_prx` job first builds them on Linux with the PSPDEV pinned in `assets/upstream/pspdev.lock.json` (`tests/fixtures/showcase/showcase.py build-prx`); the Windows job then builds their packages from those PRXs with its own toolchain (`showcase.py build --prebuilt-prx-dir`). This workflow does not create a tag, release, or release asset.
 
@@ -524,11 +524,12 @@ notes. Attach the installer and its `.sha256`; signing the `.sha256` is optional
 downloads the installer. A copy that Setup installed updates by running the next release's Setup (the player's
 Settings shows the release page for it). That Setup replaces every file the new release ships, even one the person
 edited. It then deletes the files the previous version installed and the new one no longer ships, each only if it is
-unchanged since it was installed. It skips that cleanup, and deletes nothing, when the folder is not the one Setup
-last installed to or has no `unins000.dat`, or when the old or new `SHA256SUMS.txt` is missing or not valid. Files
-the person added, edited files the new release no longer ships, a portable `bin\data`, `bin\portable.txt` and
-`%LOCALAPPDATA%\Nakagawa` are left alone. Uninstalling removes the program and keeps your data unless you tick the
-box on the uninstall page.
+a plain file with no junction or symbolic link on its path and is unchanged since it was installed. It skips that
+cleanup, and deletes nothing, when the folder is not the one Setup last installed to or has no `unins000.dat`, or
+when the old or new `SHA256SUMS.txt` is missing or not valid. A file the person added is left alone unless the new
+release ships a file with the same name in the same folder. Edited files the new release no longer ships, a portable
+`bin\data`, `bin\portable.txt` and `%LOCALAPPDATA%\Nakagawa` are left alone. Uninstalling removes the program and
+keeps your data unless you tick the box on the uninstall page.
 
 ### Check that the package is reproducible
 
@@ -832,10 +833,12 @@ list the files that have versioned backups.
 
 ### What players see when they check for updates
 
-The [update checker](../src/player/update_check.h) reads up to ten entries from GitHub Releases and
-chooses the highest supported version tag in that response. From v0.1.0 on it skips drafts,
-pre-releases and versions named with a date (`0.1.1-20261225`, a Nightly's name), so publish an
-Early Release as a full release: marked as a pre-release, it is never offered. v0.0.x players
+The [update checker](../src/player/update_check.h) asks GitHub for the single full release
+selected as **Latest** (`releases/latest`). Publish a new Early Release as a full release and
+select it as **Latest** on GitHub. If GitHub keeps an older release selected, the updater keeps
+seeing that older version. Publish Nightlies as pre-releases so they stay out of the Latest
+selection. The updater also skips a version named with a date (`0.1.1-20261225`, a Nightly's
+name). v0.0.x players read the ten newest entries and
 still count pre-releases. On a fresh successful check
 after the release entry is gone, an older player can be offered the next eligible version above
 its own. A player already running the withdrawn version only offers an update when a higher

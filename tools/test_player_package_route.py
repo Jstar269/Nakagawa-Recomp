@@ -1424,6 +1424,8 @@ class TestPackageDiskSpace(unittest.TestCase):
                 "PACKAGE_DISK_FULL: The package needs at least 8 bytes for its files; "
                 "7 bytes are free.",
             )
+            # The typed error carries the code that shows the disk-full card (#4674).
+            self.assertIsInstance(raised.exception, nk_cli.PackageDiskFullError)
 
     def test_package_copy_race_reports_remaining_file_bytes_and_free_space(self):
         with tempfile.TemporaryDirectory(prefix="nk-package-copy-space-") as temporary:
@@ -4123,6 +4125,43 @@ class TestRuntimeDllStaging(unittest.TestCase):
         # case-sensitive host (the Linux CI runner) must find them too.
         for name in ("SDL3.dll", "SDL3_ttf.dll", "libfreetype-6.dll", "libpng16-16.dll", "zlib1.dll"):
             (bin_dir / name).write_bytes(b"MZ\0\0synthetic-" + name.encode())
+
+    def test_windows_ui_test_player_gets_its_runtime_beside_it(self) -> None:
+        """#5295: the build-tools tests run the UI test player with an empty PATH, so on Windows
+        it finds SDL3 and its closure only in its own folder. Its build stages them there, as the
+        player target does; off Windows the system loader finds them and nothing is staged."""
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if not make:
+            self.skipTest("GNU Make is unavailable")
+        assert make is not None
+        environment = os.environ.copy()
+        for key in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES"):
+            environment.pop(key, None)
+        with tempfile.TemporaryDirectory() as tmp:
+            build_root = Path(tmp).as_posix()
+            for os_value, staged in (("Windows_NT", True), ("Linux", False)):
+                with self.subTest(os=os_value):
+                    completed = subprocess.run(
+                        [make, "--no-print-directory", "-n", "-p", "help", f"BUILD_ROOT={build_root}",
+                         f"OS={os_value}"],
+                        cwd=ROOT, env=environment, capture_output=True, text=True,
+                        encoding="utf-8", errors="replace", timeout=300, check=False)
+                    self.assertEqual(completed.returncode, 0, completed.stderr[-2000:])
+                    exe = "nakagawa_player_ui_test.exe" if staged else "nakagawa_player_ui_test"
+                    rule = re.search(rf"(?ms)^{re.escape(build_root)}/{re.escape(exe)}:.*?\n\n",
+                                     completed.stdout)
+                    self.assertIsNotNone(rule, f"the database has no rule for {exe}")
+                    assert rule is not None
+                    recipe = [line for line in rule.group(0).splitlines() if line.startswith("\t")]
+                    stage = [line for line in recipe if "tools/stage_runtime_dlls.py" in line]
+                    if staged:
+                        self.assertEqual(stage, [
+                            '\t"$(PYTHON)" tools/stage_runtime_dlls.py --target '
+                            '$(patsubst %/,%,$(dir $@)) --include-ui-fonts --refresh'])
+                        link = next(index for index, line in enumerate(recipe) if "$(CC)" in line)
+                        self.assertLess(link, recipe.index(stage[0]), "it stages after the link")
+                    else:
+                        self.assertEqual(stage, [])
 
     def test_staging_copies_ttf_closure_and_licence_files(self) -> None:
         import stage_runtime_dlls
