@@ -661,8 +661,28 @@ bool nk_platform_random_bytes(void *out, size_t n) {
     return true;
 }
 
+/* FlushFileBuffers answers one of these when the file system has no flush for a directory,
+   as fsync answers EINVAL on POSIX. Any other error is a flush that failed. */
+static bool win32_directory_flush_unsupported(DWORD error) {
+    return error == ERROR_INVALID_FUNCTION || error == ERROR_NOT_SUPPORTED ||
+           error == ERROR_INVALID_PARAMETER;
+}
+
 bool nk_platform_sync_dir(const char *dir) {
-    return nk_platform_dir_exists(dir);
+    WCHAR wdir[32768];
+    if (!dir || !*dir || !utf8_to_wide(dir, wdir, sizeof(wdir) / sizeof(wdir[0]))) return false;
+    /* The directory handle needs write access for FlushFileBuffers. */
+    HANDLE handle = CreateFileW(wdir, FILE_ADD_FILE | FILE_READ_ATTRIBUTES,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION info;
+    bool synced = GetFileInformationByHandle(handle, &info) &&
+                  (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+                  (FlushFileBuffers(handle) != 0 ||
+                   win32_directory_flush_unsupported(GetLastError()));
+    CloseHandle(handle);
+    return synced;
 }
 
 /* Stops a card reader with no card raising a system dialog while the calling thread works on
@@ -1299,12 +1319,19 @@ bool nk_platform_file_lock_probe_existing(const char *path, NkFileLockFailure *f
     if (!path || !*path || !utf8_to_wide(path, wpath, sizeof(wpath) / sizeof(wpath[0]))) {
         return false;
     }
-    /* OPEN_EXISTING: a name that is gone is not a lock that was let go, and nothing is
-       created here. */
+    /* Inspect the opened entry itself. A missing name or a reparse point cannot
+       confirm that this build lock is free. */
     HANDLE handle = CreateFileW(wpath, GENERIC_READ | GENERIC_WRITE,
                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                                OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (handle == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(handle, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 ||
+        GetFileType(handle) != FILE_TYPE_DISK) {
+        CloseHandle(handle);
+        return false;
+    }
     OVERLAPPED at_zero;
     memset(&at_zero, 0, sizeof(at_zero));
     if (!LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0,
