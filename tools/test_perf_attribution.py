@@ -1476,7 +1476,7 @@ class TestReleaseBaseline(_FlipFixture):
         def text(path: str) -> str:
             return (ROOT / path).read_text(encoding="utf-8")
 
-        timing = c_literal_run(text("src/rt/hle_route.c"), '"BOOT_EVENT phase=timing_active').replace("%s", "pkg.60")
+        timing = c_literal_run(hle_sources.text(ROOT), '"BOOT_EVENT phase=timing_active').replace("%s", "pkg.60")
         pattern = perf_attribution.RUN_STATE_PATTERN
         self.assertEqual(pattern.match(timing)["timing_package"], "pkg.60")
         shape = '"BOOT_EVENT phase=render_path presenter='
