@@ -12,10 +12,11 @@
 #include "hle_internal.h"
 
 /* sceLibFont. The PSP firmware fonts (flash0 font PGFs) are not on the game ISO, so we load the
- * user-supplied PGF fonts from an explicit SR_FONTDIR or from the executable's sibling `font`
- * directory and rasterise glyphs with the PGF reader (src/rt/pgf.c). A missing configured font is
- * reported as a path/configuration error; there is no current-working-directory retry or
- * synthetic fallback that could hide a bad root. */
+ * user-supplied PGF fonts (a font imported into the user-data directory comes first, then an
+ * explicit SR_FONTDIR or the executable's sibling `font` directory) and rasterise glyphs with the
+ * PGF reader (src/rt/pgf_public.c). A missing configured font is reported as a
+ * path/configuration error; there is no current-working-directory retry or synthetic fallback that
+ * could hide a bad root. */
 static PGF *s_pgf_slot[NK_FONT_SLOT_COUNT];
 /* Where each slot's font came from: "user-imported", "project", "unreadable" or "none". */
 static const char *s_pgf_slot_source[NK_FONT_SLOT_COUNT];

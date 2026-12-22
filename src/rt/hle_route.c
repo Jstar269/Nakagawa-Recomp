@@ -1688,7 +1688,13 @@ void sr_ctrl_sample(void) {
     /* Late pad sampling (ace.h): a button pulse a refresh consumed into the previous sample, which
      * no guest call was handed, would without the part still be pending here, so this sample
      * carries it, and keeps it as a tap if it is refreshed in turn. 0 unless a refresh ran. */
-    const uint32_t refresh_taps = keyboard_took_sample ? 0u : ctrl_unread_refresh_taps();
+    uint32_t refresh_taps = keyboard_took_sample ? 0u : ctrl_unread_refresh_taps();
+    if (refresh_taps && s_ctrl_sampling_cycle) {
+        /* A due cycle sample already takes the refreshed input. Carry only what remains
+         * pending after it latches. */
+        ctrl_cycle_catch_up();
+        refresh_taps = ctrl_unread_refresh_taps();
+    }
     buttons |= refresh_taps;
     /* The sample is final here: SR_RECORD writes it down and SR_REPLAY hands back the recorded
      * one, before anything below reads it (replay_checkpoint.h). */
@@ -2035,7 +2041,7 @@ static atomic_uint s_enh_slow_rate;   /* updates in the last second while slowed
  * on. Without a line that asks for pad=late (Authentic, or Enhanced or Ace without the key or
  * with pad=off) it returns at once and nothing is planned, held, refreshed or measured. With
  * pad=late the plan measures every update: from the end of the boundary to its thread's first
- * VBLANK wait (sr_enhancement_update_waits, from the scheduler), and it may hold
+ * VBLANK wait (sr_enhancement_update_waits, from the scheduler or display handler), and it may hold
  * the thread in an ordinary delay, so the title's other threads run as they would while it
  * waits for the VBLANK, and when the delay ends the window is pumped and the newest pad sample,
  * which no read has been handed yet, takes the host's input of that moment.

@@ -508,7 +508,9 @@ endif
 # choice reads the target (NK_TARGET_OS, #360) as well as the host. Every link line uses this
 # variable, never the raw option.
 # test_nk_zip counts the reads of its nested-header archive by wrapping fread (NK_ZIP_WRAP_FREAD,
-# the same linkers and the same SKIP on a Mac). test_disc_expand's and ge-patch-tess-selftest's failing-allocator cases wrap malloc: GNU ld,
+# the same linkers and the same SKIP on a Mac).
+# test_package_builder has the host refuse the terminate's SIGTERM by wrapping kill
+# (PACKAGE_BUILDER_WRAP_KILL, #4613; the same linkers and the same SKIP on a Mac). test_disc_expand's and ge-patch-tess-selftest's failing-allocator cases wrap malloc: GNU ld,
 # lld and the MinGW linker take -Wl,--wrap, ld64 has no such option, so a Mac's own build leaves
 # the define and the flag out and each test prints a named SKIP for its case (CMakeLists.txt
 # makes the same choice for test_disc_expand, the only one of the two it builds). The same
@@ -522,12 +524,14 @@ DISC_EXPAND_WRAP_MALLOC :=
 GE_PATCH_TESS_WRAP_MALLOC :=
 SHARED_HELPERS_WRAP_MALLOC :=
 NK_ZIP_WRAP_FREAD :=
+PACKAGE_BUILDER_WRAP_KILL :=
 else
 LD_GC_SECTIONS := -Wl,--gc-sections
 DISC_EXPAND_WRAP_MALLOC := -DNK_TEST_WRAP_MALLOC -Wl,--wrap=malloc -DNK_TEST_WRAP_LOCK_RELEASE -Wl,--wrap=nk_platform_file_lock_release
 GE_PATCH_TESS_WRAP_MALLOC := -DNK_TEST_WRAP_MALLOC -Wl,--wrap=malloc
 SHARED_HELPERS_WRAP_MALLOC := -DNK_TEST_WRAP_MALLOC -Wl,--wrap=malloc
 NK_ZIP_WRAP_FREAD := -DNK_TEST_WRAP_FREAD -Wl,--wrap=fread
+PACKAGE_BUILDER_WRAP_KILL := -DNK_TEST_WRAP_KILL -Wl,--wrap=kill
 endif
 
 # Portable H.264 backend (src/rt/h264_ffmpeg.c): the pinned FFmpeg n4.4 H.264 decoder subset
@@ -893,7 +897,7 @@ override CFLAGS += -DSR_NAN_TRAP
 endif
 
 # The runtime builds only the public backends: the project-authored PGF reader and
-# ISO backend, the fail-closed PGD/amctrl backend and the SDL3 host-audio backend. The
+# ISO backend, the disc PGD reader and the SDL3 host-audio backend. The
 # private-backend mode (PUBLIC_SAFE=0) was retired on 2026-10-25; PUBLIC_SAFE=1 stays
 # accepted so existing command lines keep working.
 PUBLIC_SAFE ?= 1
@@ -901,8 +905,12 @@ ifneq ($(PUBLIC_SAFE),1)
 $(error PUBLIC_SAFE=0 was retired; the runtime builds only the public backends)
 endif
 PGF_BACKEND_SRC := src/rt/pgf_public.c
-PGD_BACKEND_SRC := src/rt/pgd_unavailable.c
-ISO_BACKEND_SRC := src/rt/iso_public.c
+PGD_BACKEND_SRC := src/rt/pgd.c
+PGD_CRYPTO_SRCS := src/core/nk_psp_crypto.c src/core/nk_psp_keystore.c \
+                   src/core/nk_psp_builtin_keys.c src/core/nk_psp_aes.c \
+                   src/core/nk_psp_sha1.c src/core/nk_psp_ec.c \
+                   src/core/nk_psp_kirk.c src/core/nk_psp_amctrl.c
+ISO_BACKEND_SRC := src/rt/iso_public.c src/rt/iso_dir_walk.c
 AUDIO_BACKEND_SRC := src/rt/audio_sdl3.c
 ASSET_COPY_ARGS := -ExcludeOptionalFonts
 # `override` on purpose: a plain += is discarded when a caller passes CFLAGS on the command

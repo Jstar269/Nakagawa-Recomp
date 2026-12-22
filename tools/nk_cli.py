@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import contextlib
 import copy
@@ -390,6 +390,17 @@ class PackageBuildError(ValueError):
     def __init__(self, message: str, *, status: int = 1):
         super().__init__(message)
         self.status = status
+
+
+class PackageDiskFullError(PackageBuildError):
+    """The package files did not fit on the destination drive (#4202).
+
+    Its failure event carries ``"code": "PACKAGE_DISK_FULL"``: the player says the disk
+    is full only from that field, never from the words of a message, which a compiler
+    diagnostic can quote.
+    """
+
+    code = "PACKAGE_DISK_FULL"
 
 
 class ExperimentalProfileBuildError(PackageBuildError):
@@ -1337,9 +1348,10 @@ def _load_library_entry(user_root: Path, disc_id: str, iso_path: Path | None = N
     """The library record to build for ``disc_id``.
 
     Two images can share a disc ID (a retail disc and a fan translation of it, told apart by
-    their content hash). ``iso_path`` picks the record of that image; without it, or when no
-    record names it, the first record with the disc ID is used, as the player's
-    ``nk_library_find_by_disc_id`` does.
+    their content hash). ``iso_path`` (``--iso-path``) names the image to build: it must be
+    the one a record for the disc ID holds, whether one record or several have the disc ID, and
+    an image the library does not hold stops the build instead of being replaced by another.
+    Without it, the one record with the disc ID is used; two or more are never guessed between.
     """
     library_path = user_root / "library.json"
     # The per-user library is externally supplied: enforce the byte/depth/count
@@ -1365,11 +1377,31 @@ def _load_library_entry(user_root: Path, disc_id: str, iso_path: Path | None = N
     if not matches:
         raise PackageBuildError(f"Library entry {disc_id} was not found.")
     entry = matches[0]
+    named = []
+    if iso_path is not None:
+        try:
+            wanted = Path(iso_path).expanduser()
+        except RuntimeError as exc:
+            # A name that starts with "~" when no home folder can be found.
+            raise PackageBuildError(
+                f"--iso-path {iso_path} starts with ~ and the home folder it stands for could "
+                f"not be found ({exc}); name the image by its full path."
+            ) from exc
+        named = [game for game in matches if _library_same_path(game, wanted)]
+        if not named:
+            # An explicit image the library does not hold is never swapped for another one.
+            recorded = [str(game.get("iso_path", "")) for game in matches[:3]]
+            more = f" (+{len(matches) - 3} more)" if len(matches) > 3 else ""
+            instead = ("name one of those images with --iso-path"
+                       if len(matches) > 1 else "leave out --iso-path to build the recorded image")
+            raise PackageBuildError(
+                f"--iso-path names {wanted}, but no library record for {disc_id} holds that "
+                f"image (the library has {', '.join(recorded)}{more}). Nothing was built. "
+                f"Add that image to the library first (Add a game in the player), or {instead}."
+            )
     if len(matches) > 1:
         # Two images share the disc ID (a retail disc and a modified copy): build the one
         # named, never whichever comes first.
-        named = [game for game in matches if iso_path is not None
-                 and _library_same_path(game, Path(iso_path).expanduser())]
         if len(named) != 1:
             raise PackageBuildError(
                 f"Library entry {disc_id} names {len(matches)} disc images (a retail disc and a "
@@ -1784,7 +1816,7 @@ def _windows_host() -> bool:
 # laid out as the app's package inbox (docs/ANDROID_DEVELOPMENT.md, "Import a PC package"),
 # never over the PC's own package for the disc.
 ANDROID_NDK_VERSION = "30.0.16248370"  # android/app/build.gradle.kts ndkVersion
-ANDROID_TITLE_API = 29  # the app's minSdk, the API level the title library links for
+ANDROID_TITLE_API = 29  # the API level a title library links for; at most the app's minSdk (30)
 ANDROID_APK_SDL3_MEMBER = "lib/arm64-v8a/libSDL3.so"
 ANDROID_SDL3_MAX_BYTES = 64 * 1024 * 1024
 _ELF_MACHINE_AARCH64 = 183
@@ -2575,7 +2607,7 @@ def _package_codegen_options(manifest: dict, environment: dict[str, str]) -> dic
     # Mirrors the planner: the LLVM IR backend (#330) names its sources and toolchain.
     options.update(package_cache.llvm_backend_options(environment, repository_root=ROOT))
     # Mirrors the planner: how many code captures the build translates (#4010).
-    options.update(package_cache.code_capture_options(options["codegen_user_args"]))
+    options.update(package_cache.code_capture_options(options["codegen_user_args"], repository_root=ROOT))
     return options
 
 
@@ -2630,6 +2662,8 @@ def _current_package_cache_key(
         options = _package_codegen_options(manifest, environment)
         # Mirrors the planner: an Android package names the APK libSDL3.so it links (#3967).
         sdl3_library_sha256 = package_cache.android_sdl3_library_sha256(environment, target=target)
+    except package_cache.CodeCaptureCacheError as exc:
+        raise PackageBuildError(f"{CODE_CAPTURE_INVALID}: {exc}") from exc
     except package_cache.PackageCacheError as exc:
         raise PackageBuildError(str(exc)) from exc
     return package_cache.build_cache_key(
@@ -2814,7 +2848,7 @@ def _require_package_staging_space(package_dir: Path, destination_dir: Path) -> 
     needed_bytes = _package_tree_file_bytes(package_dir)
     free_bytes = shutil.disk_usage(destination_dir).free
     if not _same_volume(package_dir, destination_dir) and needed_bytes > free_bytes:
-        raise PackageBuildError(_package_disk_space_message(needed_bytes, free_bytes))
+        raise PackageDiskFullError(_package_disk_space_message(needed_bytes, free_bytes))
     return needed_bytes
 
 
@@ -2886,14 +2920,21 @@ def _copy_package_tree_with_space_diagnostics(
             0, copy_stats["fallback_bytes"] - copy_stats["copied_bytes"]
         )
         free_bytes = shutil.disk_usage(destination_dir).free
-        raise PackageBuildError(
+        raise PackageDiskFullError(
             _package_disk_space_message(remaining_bytes, free_bytes, remaining=True)
         ) from exc
 
 
 def _promote_cache_entry(entry_package: Path, target_dir: Path, cache_dir: Path,
-                         cache_key: dict, user_root: Path, disc_id: str) -> None:
-    """Copy a validated cache entry into place, re-validating the copy before promotion."""
+                         cache_key: dict, user_root: Path, disc_id: str,
+                         record: Callable[[], None] | None = None) -> None:
+    """Copy a validated cache entry into place, re-validating the copy before promotion.
+
+    The package the player had stays on disk until ``record`` (the title's identity
+    record) has been written. If the record fails, or the build is stopped while it is
+    written, the previous package is put back and the error goes on; the new one is
+    discarded and the cache entry still holds it for the next build.
+    """
     if target_dir.parent.is_symlink():
         raise PackageBuildError("Package destination root is a symlink; refusing to write outside per-user data.")
     target_dir.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -2905,7 +2946,7 @@ def _promote_cache_entry(entry_package: Path, target_dir: Path, cache_dir: Path,
         if not _is_disk_full_error(exc):
             raise
         free_bytes = shutil.disk_usage(target_dir.parent).free
-        raise PackageBuildError(
+        raise PackageDiskFullError(
             _package_disk_space_message(needed_bytes, free_bytes)
         ) from exc
     shutil.rmtree(staging)
@@ -2921,6 +2962,23 @@ def _promote_cache_entry(entry_package: Path, target_dir: Path, cache_dir: Path,
                 f"Copied package cache entry failed validation ({staged_reason}); refusing to promote it."
             )
         backup = _swap_in_package_folder(staging, target_dir, cache_dir)
+        if record is not None:
+            try:
+                record()
+            except BaseException:
+                if backup is not None:
+                    # The new package moves aside under a fresh backup name and the
+                    # previous one moves back. If that fails too, the original error
+                    # still reaches the caller and the backup stays for
+                    # _restore_interrupted_swap.
+                    try:
+                        discarded = _swap_in_package_folder(backup, target_dir, cache_dir)
+                    except (OSError, PackageBuildError):
+                        pass
+                    else:
+                        if discarded is not None:
+                            shutil.rmtree(discarded, ignore_errors=True)
+                raise
         if backup is not None:
             shutil.rmtree(backup, ignore_errors=True)
     finally:
@@ -2967,13 +3025,17 @@ class _BuildProgressReporter:
     def report(self, stage: str, status: str, message: str,
                detail: str | None = None, *, completed: int | None = None,
                total: int | None = None, notice: str | None = None,
-               speed: str | None = None) -> None:
+               speed: str | None = None, code: str | None = None) -> None:
         self.current_stage = stage
         if status == "FAIL":
             self._failed = True
         payload: dict[str, str | int] = {"stage": stage, "status": status, "message": message}
         if detail:
             payload["detail"] = detail
+        # A failure's typed code (PackageDiskFullError.code): the only place the player
+        # reads why a build failed from, since a message can quote any code (#4202).
+        if code and status == "FAIL":
+            payload["code"] = code
         if completed is not None and total is not None:
             payload["completed"] = completed
             payload["total"] = total
@@ -2991,9 +3053,10 @@ class _BuildProgressReporter:
                 self._log_stream.write(f"DETAIL: {detail}\n")
             self._log_stream.flush()
 
-    def report_failure(self, message: str, detail: str | None = None) -> None:
+    def report_failure(self, message: str, detail: str | None = None,
+                       code: str | None = None) -> None:
         if not self._failed:
-            self.report(self.current_stage, "FAIL", message, detail=detail)
+            self.report(self.current_stage, "FAIL", message, detail=detail, code=code)
 
     def log(self, text: str) -> None:
         if self._log_stream is not None:
@@ -3722,7 +3785,11 @@ def _package_preflight(st):
     entry = _load_library_entry(user_root, disc_id, getattr(args, "iso_path", None))
     iso_path = Path(entry["iso_path"]).expanduser()
     if not iso_path.is_file():
-        raise PackageBuildError(f"The library source ISO is unavailable at {iso_path}.")
+        raise PackageBuildError(
+            f"The library source ISO is unavailable at {iso_path}. If the image moved (its drive "
+            "now has another letter, or the file was renamed), add it to the library again "
+            "(Add a game in the player) so the library records where it is now, then build again."
+        )
     metadata = inspect_iso(iso_path, user_data_root=user_root)
     # An entry made before the v2 key keeps its v1 key (docs/YOUR_OWN_GAMES.md); the
     # title list and the qualification are then those of that key.
@@ -3734,6 +3801,8 @@ def _package_preflight(st):
     if keyed is None:
         raise PackageBuildError(f"ISO identity {metadata.disc_id} no longer matches library entry {disc_id}.")
     metadata = keyed
+    _disc_check(iso_path, user_root, metadata.disc_id,
+                lambda line: reporter.log_output(line + "\n", sys.stderr))
     if metadata.qualification_error and not register_local_identity:
         raise PackageBuildError(
             metadata.qualification_error +
@@ -4140,7 +4209,15 @@ def _package_cache_check(st):
         )
         entry_schema = package_cache.package_manifest_schema_version(entry_package)
         if entry_valid and entry_schema in {2, 3}:
-            _promote_cache_entry(entry_package, target_dir, cache_dir, cache_key, user_root, disc_id)
+            _promote_cache_entry(
+                entry_package, target_dir, cache_dir, cache_key, user_root, disc_id,
+                # Only the writes can undo the promotion; telling the player where an
+                # Android export is comes after, so a failed message never rolls back
+                # a package whose record is already on disk.
+                record=lambda: _write_title_input_identity(
+                    user_root, title_input_identity, target_dir),
+            )
+            _announce_android_export(target_dir, reporter)
             _prune_package_cache(cache_dir, entry_root)
             if not reporter.is_json_stdout:
                 print(f"PACKAGE: {target_dir}")
@@ -4149,7 +4226,6 @@ def _package_cache_check(st):
             reporter.log("CACHE: content-addressed entry reused")
             reporter.report("compile", "PASS", "Nothing to compile: this code was built before")
             reporter.report("package", "PASS", f"Package ready: {target_dir}")
-            _record_title_input_identity(user_root, title_input_identity, target_dir, reporter)
             _record_aot_stage_result(args, "NOT_RUN", "PACKAGE_CACHE_REUSED")
             _report_reused_package_stages(stage_observer)
             reporter.close()
@@ -4739,22 +4815,170 @@ def _package_validate(st):
     st.package_started = package_started
 
 
-def _record_title_input_identity(user_root: Path, identity: Mapping[str, Any],
-                                 target_dir: Path, reporter: Any) -> None:
-    """Record the title's input identity; an Android export also gets its own copy.
+def _write_title_input_identity(user_root: Path, identity: Mapping[str, Any],
+                                target_dir: Path) -> None:
+    """Write the title's input identity; an Android export also gets its own copy.
 
     The app's package import reads the record from title-input-identities/<disc>/ beside
     packages/<disc>/ (docs/ANDROID_DEVELOPMENT.md), so the export folder carries both.
     """
     package_cache.write_local_title_input_identity(user_root, identity)
     if _is_android_export_package(target_dir):
-        export_root = target_dir.parents[1]
-        package_cache.write_local_title_input_identity(export_root, identity)
-        message = (f"ANDROID_EXPORT: {export_root} holds packages/ and title-input-identities/; "
-                   "copy both into the Nakagawa app's files/package-import/ folder")
+        package_cache.write_local_title_input_identity(target_dir.parents[1], identity)
+
+
+ANDROID_FILE_MAGIC = b"NKANDPK\x00"
+ANDROID_FILE_VERSION = 1
+ANDROID_FILE_HEADER_BYTES = 80
+ANDROID_FILE_MAX_ENTRIES = 16384
+ANDROID_FILE_MAX_NAME = 200
+ANDROID_FILE_MAX_COMPONENTS = 8
+ANDROID_FILE_MAX_COMPONENT = 64
+ANDROID_FILE_MAX_BYTES = 2 * 1024 * 1024 * 1024
+ANDROID_FILE_SUFFIX = ".nkandroid"
+ANDROID_FILE_COMPONENT = re.compile(r"[A-Za-z0-9_+=-][A-Za-z0-9._+=-]*")
+ANDROID_FILE_FOLDERS = ("packages", "title-input-identities")
+ANDROID_FILE_REQUIRED = ("packages/{disc}/completion-manifest.json",
+                         "title-input-identities/{disc}/title-input-identity.json")
+
+
+def _is_valid_android_file_entry_name(name: str, disc_id: str) -> bool:
+    """The one name rule of the exported file (docs/ANDROID_DEVELOPMENT.md, "The exported file").
+
+    packages/<DISC>/<rel> or title-input-identities/<DISC>/<rel>: 1 to 8 components of
+    1 to 64 characters from A-Za-z0-9._+=-, none starting with a dot. The C reader
+    (nk_title_manifest_unpack_android_file) applies the same rule.
+    """
+    if not name.isascii() or not 1 <= len(name) <= ANDROID_FILE_MAX_NAME:
+        return False
+    parts = name.split("/")
+    if len(parts) < 3 or parts[0] not in ANDROID_FILE_FOLDERS or parts[1] != disc_id:
+        return False
+    relative = parts[2:]
+    if len(relative) > ANDROID_FILE_MAX_COMPONENTS:
+        return False
+    return all(len(part) <= ANDROID_FILE_MAX_COMPONENT and ANDROID_FILE_COMPONENT.fullmatch(part)
+               for part in relative)
+
+
+def write_android_file(export_root: Path, disc_id: str) -> Path:
+    """Write <export_root>/<DISC>.nkandroid, one archive of the export's two folders (#4212).
+
+    Deterministic: entries in ascending byte order of their names, nothing from the machine
+    or the clock. Raises ValueError for a link, a name the rule refuses, a missing required
+    entry or a size over the limits; nothing is written then.
+    """
+    disc = disc_id.upper()
+    if re.fullmatch(r"[A-Z0-9]{9}", disc) is None:
+        raise ValueError(f"{disc_id!r} is not a disc ID")
+    names: dict[str, Path] = {}
+    for folder in ANDROID_FILE_FOLDERS:
+        base = export_root / folder / disc
+        if base.is_symlink() or not base.is_dir():
+            continue
+        for current, dirs, files in os.walk(base, followlinks=False):
+            for entry in dirs + files:
+                path = Path(current) / entry
+                if path.is_symlink():
+                    raise ValueError(f"{path.relative_to(export_root).as_posix()} is a link")
+            for entry in files:
+                path = Path(current) / entry
+                if not path.is_file():
+                    raise ValueError(f"{path.relative_to(export_root).as_posix()} is not a regular file")
+                name = path.relative_to(export_root).as_posix()
+                if not _is_valid_android_file_entry_name(name, disc):
+                    raise ValueError(f"the name {name} is not allowed in the exported file")
+                names[name] = path
+    for required in ANDROID_FILE_REQUIRED:
+        if required.format(disc=disc) not in names:
+            raise ValueError(f"{required.format(disc=disc)} is missing")
+    if len(names) > ANDROID_FILE_MAX_ENTRIES:
+        raise ValueError("too many files for the exported file")
+    ordered = sorted(names, key=lambda item: item.encode("ascii"))
+    table = bytearray()
+    total = 0
+    digests: list[bytes] = []
+    for name in ordered:
+        size = names[name].stat().st_size
+        hasher = hashlib.sha256()
+        with names[name].open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                hasher.update(chunk)
+        digests.append(hasher.digest())
+        table += struct.pack("<H", len(name)) + name.encode("ascii")
+        table += struct.pack("<Q", size) + digests[-1]
+        total += size
+    total_bytes = ANDROID_FILE_HEADER_BYTES + len(table) + total
+    if total_bytes > ANDROID_FILE_MAX_BYTES:
+        raise ValueError("the game is too large for the exported file")
+    header = (ANDROID_FILE_MAGIC + struct.pack("<II", ANDROID_FILE_VERSION, len(ordered)) +
+              disc.encode("ascii").ljust(16, b"\0") +
+              struct.pack("<QQ", len(table), total_bytes) + hashlib.sha256(table).digest())
+    assert len(header) == ANDROID_FILE_HEADER_BYTES
+    final = export_root / f"{disc}{ANDROID_FILE_SUFFIX}"
+    partial = export_root / f".{disc}{ANDROID_FILE_SUFFIX}.partial"
+    try:
+        with partial.open("wb") as out:
+            out.write(header)
+            out.write(table)
+            copied = 0
+            for name, digest in zip(ordered, digests, strict=True):
+                hasher = hashlib.sha256()
+                with names[name].open("rb") as handle:
+                    for chunk in iter(lambda: handle.read(1 << 20), b""):
+                        hasher.update(chunk)
+                        copied += len(chunk)
+                        out.write(chunk)
+                if hasher.digest() != digest:
+                    raise ValueError(f"{name} changed while the file was written")
+            out.flush()
+            os.fsync(out.fileno())
+        if partial.stat().st_size != total_bytes or copied != total:
+            raise ValueError("an entry changed size while the file was written")
+        os.replace(partial, final)
+    finally:
+        partial.unlink(missing_ok=True)
+    return final
+
+
+def _announce_android_export(target_dir: Path, reporter: Any) -> None:
+    if _is_android_export_package(target_dir):
+        root = target_dir.parents[1]
+        disc = target_dir.name
+        written: Path | None = None
+        try:
+            written = write_android_file(root, disc)
+        except (ValueError, OSError) as exc:
+            # A file an earlier build wrote no longer matches the folders: never leave it to be picked.
+            stale = root / f"{disc.upper()}{ANDROID_FILE_SUFFIX}"
+            try:
+                stale.unlink(missing_ok=True)
+                note = "the two folders are still the export"
+            except OSError as unlink_exc:
+                note = f"an older {stale.name} could not be removed ({unlink_exc}); do not use it"
+            skipped = f"ANDROID_FILE_SKIPPED: {exc}; {note}"
+            if not reporter.is_json_stdout:
+                print(skipped)
+            reporter.log(skipped)
+        if written is not None:
+            message = (f"ANDROID_EXPORT: {written} is the whole export in one file: copy it to "
+                       "your device and choose it on the game's page in the Nakagawa app. "
+                       f"Or copy {root}/packages and title-input-identities into the app's "
+                       "files/package-import/ folder")
+        else:
+            message = (f"ANDROID_EXPORT: {root} holds packages/ and "
+                       "title-input-identities/; copy both into the Nakagawa app's "
+                       "files/package-import/ folder")
         if not reporter.is_json_stdout:
             print(message)
         reporter.log(message)
+
+
+def _record_title_input_identity(user_root: Path, identity: Mapping[str, Any],
+                                 target_dir: Path, reporter: Any) -> None:
+    """Record the title's input identity and say where an Android export's copy is."""
+    _write_title_input_identity(user_root, identity, target_dir)
+    _announce_android_export(target_dir, reporter)
 
 
 def _package_promote(st: Any) -> int:
@@ -4784,7 +5008,7 @@ def _package_promote(st: Any) -> int:
         if _is_disk_full_error(exc):
             needed_bytes = _package_tree_file_bytes(build_dir)
             free_bytes = shutil.disk_usage(user_root).free
-            raise PackageBuildError(
+            raise PackageDiskFullError(
                 _package_disk_space_message(needed_bytes, free_bytes)
             ) from exc
         raise
@@ -4796,7 +5020,7 @@ def _package_promote(st: Any) -> int:
     except OSError as exc:
         if _is_disk_full_error(exc):
             free_bytes = shutil.disk_usage(packages_root).free
-            raise PackageBuildError(
+            raise PackageDiskFullError(
                 _package_disk_space_message(needed_bytes, free_bytes)
             ) from exc
         raise
@@ -4877,7 +5101,10 @@ def _build_package(args: argparse.Namespace, stage_observer,
             reporter.report_failure(exc.user_message, detail=exc.detail)
             stderr_message = exc.user_message
         else:
-            reporter.report_failure(str(exc))
+            reporter.report_failure(
+                str(exc),
+                code=exc.code if isinstance(exc, PackageDiskFullError) else None,
+            )
             stderr_message = str(exc)
         reporter.close()
         sys.stderr.write(f"Package build refused: {stderr_message}\n")
@@ -5113,6 +5340,9 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         registry.load_local_manifests(user_data_root / "manifests")
         meta = inspect_iso(args.iso, registry=registry,
                            user_data_root=user_data_root)
+        # Its lines go to stderr, so --json keeps stdout to the JSON alone.
+        _disc_check(Path(args.iso), user_data_root, meta.disc_id,
+                    lambda line: print(line, file=sys.stderr))
         profile_validation = registry.profile_refusal_for_disc(meta.disc_id)
         preflight = inspect_compatibility_preflight(
             args.iso, metadata=meta, runtime_root=user_data_root
@@ -5753,12 +5983,11 @@ def _bringup_stage_summary(report: dict) -> str:
         detail = (" (the game's files on the disc could not be set up; the message above "
                   "says why and what to do next)")
     elif report["failure_class"] == "EXECUTABLE_UNSUPPORTED":
-        detail = (" (the disc's program file is not usable yet; an encrypted one is "
-                  "decrypted by the player's disc check. Run this again with "
-                  "--decrypt-with-disc-check to run that check here; a file it refuses is "
-                  "named above. Or open this disc in the player once, then run this again "
-                  "with --user-data-root set to the player's data folder: this run looks "
-                  "for the decrypted program only in its own data folder)")
+        detail = (" (the disc's program file is not usable yet. This run's disc check "
+                  "decrypts an encrypted one into its own data folder; a file it refused, "
+                  "or a check that could not run, is named above. A decrypted copy you "
+                  "already have, such as the player's, is used when you run this again with "
+                  "--user-data-root set to the data folder that holds it)")
     elif report["failure_class"] == "GUEST_EXIT_REQUESTED":
         frames = (report.get("presentation") or {}).get("frame_submissions") or 0
         detail = (f" (the game asked to exit, with sceKernelExitGame, after presenting {frames} "
@@ -5815,12 +6044,11 @@ def _bringup_stage_summary(report: dict) -> str:
         )
     elif report["failure_class"] == "GUEST_MODULE_DECRYPTION_REQUIRED":
         detail = (
-            " (ENCRYPTED_MODULE: a guest module is encrypted. The player's disc check "
-            "decrypts it from your own disc: run this again with "
-            "--decrypt-with-disc-check to run that check here; a module it refuses is "
-            "named above. Or open this disc in the player once, then run this again with "
-            "--user-data-root set to the player's data folder, or place a decrypted copy "
-            "from your own copy in the title's decrypted folder)"
+            " (ENCRYPTED_MODULE: a guest module is encrypted and this run's disc check "
+            "did not decrypt it; a module it refused, or a check that could not run, is "
+            "named above. A decrypted copy you already have is used when you run this "
+            "again with --user-data-root set to the data folder that holds it, or place "
+            "one from your own copy in the title's decrypted folder)"
         )
     elif report["failure_class"] == "RUNTIME_HLE_REGISTRY_UNAVAILABLE":
         detail = (
@@ -5874,8 +6102,13 @@ def _library_content_sha1(game: object) -> str:
 
 def _library_same_path(game: dict, iso_path: Path) -> bool:
     value = game.get("iso_path")
-    return (isinstance(value, str) and bool(value)
-            and Path(value).expanduser().resolve(strict=False) == iso_path.resolve(strict=False))
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        return Path(value).expanduser().resolve(strict=False) == iso_path.resolve(strict=False)
+    except RuntimeError:
+        # A recorded "~..." path with no home folder to expand it names nothing here.
+        return False
 
 
 def _library_record_to_replace(games: list, disc_id: str, digest: disc_verify.DiscDigest | None,
@@ -7123,28 +7356,36 @@ def _bringup_expand_disc(st):
     st.iso_path = iso_path
 
 
-def _bringup_disc_check(iso_path: Path, user_root: Path, disc_id: str) -> None:
-    """Run the player's disc check here (``bringup --decrypt-with-disc-check``).
+def _disc_check(iso_path: Path, user_root: Path, disc_id: str,
+                say: Callable[[str], None] | None = None) -> None:
+    """Run the player's disc check here, as every route that reads the disc's program does (#5127).
 
     The disc's own encrypted program and modules are decrypted by the project's one
     decryption boundary (``nk_decrypt``, through ``decrypt_tool.decrypt_disc`` as the
-    library build runs it) into ``titles/<DISC_ID>/decrypted`` of this bring-up's data
-    folder, where the inspection below looks for them. This route decides nothing about a
-    file: one the boundary refuses stays encrypted and is named here, and the bring-up
-    then stops at its own boundary for that file.
+    library build runs it) into ``titles/<DISC_ID>/decrypted`` of the data folder this run
+    uses, where the inspection looks for them. A decrypted copy already there, the user's
+    own included, is kept, and the tool is built only when a file has to be decrypted.
+    This route decides nothing about a file: one the boundary refuses stays encrypted and
+    is named here, and the route then stops at its own boundary for that file.
     """
+    if say is None:
+        say = print  # looked up now, so a caller that captures print sees these lines
     try:
         rows = decrypt_tool.decrypt_disc(iso_path, user_root, disc_id,
-                                         decrypt_tool.find_or_build_tool(ROOT))
+                                         lambda: decrypt_tool.find_or_build_tool(ROOT))
     except (RuntimeError, OSError, ValueError) as exc:
-        print(f"The disc check could not run: {exc}")
+        say(f"The disc check could not run: {exc}")
         return
     refused = [row for row in rows if row["status"] != 0]
+    kept = sum(1 for row in rows if row["status"] == 0 and row.get("kept"))
     for row in refused:
-        print(f"The disc check did not decrypt {row['name']} [{row['code']}]: {row['message']}")
+        say(f"The disc check did not decrypt {row['name']} [{row['code']}]: {row['message']}")
     if rows:
-        print(f"The disc check decrypted {len(rows) - len(refused)} of {len(rows)} "
-              "encrypted file(s) on this disc.")
+        # A decrypted copy already there is counted as kept, not as decrypted now.
+        kept_text = (f" and kept {kept} decrypted file(s) that were already there"
+                     if kept else "")
+        say(f"The disc check decrypted {len(rows) - len(refused) - kept} of {len(rows)} "
+            f"encrypted file(s) on this disc{kept_text}.")
 
 
 def _bringup_inspect(st):
@@ -7175,8 +7416,7 @@ def _bringup_inspect(st):
         metadata = metadata_for_new_library_record(
             metadata, _bringup_library_records(user_root), registry
         )
-        if getattr(st.args, "decrypt_with_disc_check", False):
-            _bringup_disc_check(iso_path, user_root, metadata.disc_id)
+        _disc_check(iso_path, user_root, metadata.disc_id)
         preflight = inspect_compatibility_preflight(
             iso_path, metadata=metadata, runtime_root=user_root
         )
@@ -8374,8 +8614,9 @@ def main() -> int:
     )
     p_build.add_argument("disc_id", help="Nine-character disc ID from the player library")
     p_build.add_argument("--iso-path", type=Path, default=None,
-                         help="The disc image to build when two images in the library share "
-                              "the disc ID (a retail disc and a modified copy)")
+                         help="The disc image to build; it must be one the library holds for "
+                              "this disc ID. Needed when two images share the disc ID "
+                              "(a retail disc and a modified copy)")
     p_build.add_argument("--user-data-root", type=Path,
                          help="Override the player per-user data directory")
     p_build.add_argument("--module-dir", type=Path,
@@ -8442,9 +8683,10 @@ def main() -> int:
     p_bringup.add_argument("--user-data-root", type=Path, default=None,
                            help="Player data folder to build into, shared with other bring-ups "
                                 "(default: <work-dir>/user-data, this run's own)")
+    # The disc check runs on every bring-up (#5127); the switch is accepted and ignored for
+    # one release, so scripts that pass it keep working.
     p_bringup.add_argument("--decrypt-with-disc-check", action="store_true",
-                           help="Run the player's disc check first: decrypt the disc's own "
-                                "encrypted program and modules into the data folder")
+                           help=argparse.SUPPRESS)
     p_bringup.add_argument("--launch-timeout", type=_launch_timeout_argument,
                            default=BRINGUP_LAUNCH_TIMEOUT_DEFAULT_SECONDS,
                            help="Hard launch limit in seconds "

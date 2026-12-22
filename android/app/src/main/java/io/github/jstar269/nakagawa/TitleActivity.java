@@ -4,11 +4,17 @@
 package io.github.jstar269.nakagawa;
 
 import android.content.Context;
-import android.os.Build;
+import android.content.Intent;
+import android.os.FileObserver;
 import android.os.Bundle;
 import android.os.Process;
 import android.util.Log;
-import android.view.WindowManager;
+
+import java.io.BufferedInputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.util.function.BooleanSupplier;
 
 import org.libsdl.app.SDLActivity;
 import org.libsdl.app.SDLSurface;
@@ -42,6 +48,8 @@ public class TitleActivity extends SDLActivity {
 
     /** The launcher's exit file for this launch, from the env extra, or null. */
     private String mExitFile;
+    private FileObserver mStartupObserver;
+    private BooleanSupplier mStartupStopPending;
     private String mLibraryName = "";
     private String mLibraryPath = "";
     private String[] mArgs = new String[0];
@@ -103,16 +111,80 @@ public class TitleActivity extends SDLActivity {
         }
         // Edge to edge (#4001): the runtime makes the game window fullscreen, which SDL turns
         // into immersive mode with both system bars hidden, and the window may also lie in a
-        // display cutout, so no strip of the display is kept back. SDL asks Android for the
-        // cutout from Android 11 on, as it applies the fullscreen style; Android 10 needs it here.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            WindowManager.LayoutParams attributes = getWindow().getAttributes();
-            attributes.layoutInDisplayCutoutMode =
-                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
-            getWindow().setAttributes(attributes);
-        }
+        // display cutout, so no strip of the display is kept back. SDL asks Android for every
+        // edge of the cutout as it applies the fullscreen style, on every supported version.
         // Back pauses the game (the runtime takes SDLK_AC_BACK as Esc); it never ends the run.
         NakagawaHost.sendBackToSdl(this);
+        if (log != null && mExitFile != null) watchStartup(new File(log));
+    }
+
+    /* Android pauses the launcher's SDL loop behind this activity. Bring that same
+       launcher forward once so it can read the event and offer Quit to library.
+       The title stays alive until the player quits it. */
+    private void watchStartup(File log) {
+        File cache = new File(NakagawaHost.dataDir(this), "cache");
+        if (!cache.equals(log.getParentFile()) || !log.getName().matches("player-boot-[0-9]+-[0-9]+\\.events")) {
+            return;
+        }
+        mStartupObserver = new FileObserver(cache, FileObserver.MODIFY) {
+            final TitleLibrary.Startup startup = new TitleLibrary.Startup();
+            long offset;
+
+            private boolean readEvents() {
+                try (FileInputStream file = new FileInputStream(log)) {
+                    file.getChannel().position(offset);
+                    BufferedInputStream input = new BufferedInputStream(file);
+                    long end = file.getChannel().size();
+                    while (!startup.frame && offset < end) {
+                        int c = input.read();
+                        if (c < 0) return false;
+                        startup.accept(c);
+                        offset++;
+                    }
+                    return offset <= end;
+                } catch (IOException e) {
+                    Log.w(NakagawaHost.TAG, "Could not read the game's startup events", e);
+                    return false;
+                }
+            }
+
+            @Override
+            public void onEvent(int event, String path) {
+                if (!log.getName().equals(path) || startup.frame || startup.stop || !readEvents()) return;
+                if (startup.frame || startup.stop) stopWatching();
+                if (startup.stop && !startup.frame) {
+                    runOnUiThread(() -> {
+                        // A second write can precede either this callback or focus, even
+                        // when Android has not yet delivered its MODIFY notification.
+                        mStartupStopPending = () -> readEvents() && !startup.frame;
+                        if (hasWindowFocus()) showStartupStop();
+                    });
+                }
+            }
+        };
+        mStartupObserver.startWatching();
+    }
+
+    /* A stop can arrive before Android first gives the title focus. */
+    @Override
+    public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (focused && mStartupStopPending != null) showStartupStop();
+    }
+
+    private void showStartupStop() {
+        BooleanSupplier pending = mStartupStopPending;
+        mStartupStopPending = null;
+        if (!isFinishing() && !isDestroyed() && pending.getAsBoolean()) {
+            startActivity(new Intent(this, LauncherActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT));
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (mStartupObserver != null) mStartupObserver.stopWatching();
+        super.onDestroy();
     }
 
     /**

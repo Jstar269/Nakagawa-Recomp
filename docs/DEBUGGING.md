@@ -58,6 +58,17 @@ writing, and generated AOT per-instruction hooks are disabled. Runtime seams use
 entirely. The benchmark command measures the remaining runtime branch cost rather than assuming a
 zero-cost binary.
 
+With `SR_PERF=1` each second also writes a `PERF_PACING` line (#4815, #4656), counters only: it
+splits the present into `acquire_ms` (the swapchain acquire), `fence_ms` (the frame's and the
+swapchain image's fence waits) and `queue_ms` (`vkQueuePresentKHR`), each with its longest single
+call (`max_`), beside `present_ms` and `presents`. It also counts the VBLANK waits that blocked
+(`vblank_waits`, any guest thread), the ones whose own service point first delivered a VBLANK
+that was due and not yet delivered (`owed_waits`, with `owed_episodes` delivered and `owed_multi`
+that delivered two or more), and, on Android, the host core the guest thread was on (`cpu`, -1
+elsewhere). An owed wait is an update that reached its wait a period or more after the VBLANK it
+follows, whatever made it late; the existing `PERF_ATTRIB vblank_late` lines say which phase the
+late latches were in. Nothing here changes when a VBLANK is delivered.
+
 The CSV's `fps` and `present_submits` columns count presents, re-presents of one finished frame
 included. `new_frames` counts new game frames as the overlay does: a present of a framebuffer other
 than the previous present's, or of one the GE drew to (a clear-only draw counts), blitted into or the
@@ -531,7 +542,7 @@ repository ignores `*.nkcap`, and a capture is never committed or published.
 The player's launcher sets `SR_CODE_CAPTURE` for every title it starts, to the title's own folder
 `<user data>/cache/bringup/<DISC_ID>/captures` (created on launch, removed with the title's build
 cache). A value you set yourself is kept, and an empty one turns the capture off where the platform
-keeps empty variables. The player's BUILD PACKAGE and REBUILD PACKAGE (`nk_cli.py build-package`)
+keeps empty variables. The player's BUILD GAME and REBUILD GAME (`nk_cli.py build-package`)
 translate every capture that folder holds, so a rebuild takes the call the last run stopped at
 (#4010). This translation in the player's build is Experimental: it is shown on synthetic captures
 only, not yet measured on a retail title (#1933). Each capture must parse and carry the name the
@@ -709,7 +720,7 @@ observations.
 | `HLE: compatibility exception: <name> (NID 0x<nid>) keeps result 0; semantics in the works (<issue>)` | `hle_note_success_exception()` (`src/rt/hle.c`) | Once per NID, after the handler ran. The handler returns 0 so the game can go on, but the real semantics are not modelled; `<issue>` is the tracking issue. If the game misbehaves near this call, start from that issue. |
 | `HLE unimplemented summary: <name> (NID 0x<nid>) -> 0x<code>; in the works (#341)` or `HLE unimplemented summary: <name> (NID 0x<nid>) kept compatibility result 0; in the works (<issue>)` | `hle_unsupported_summary()` (`src/rt/hle.c`), registered by `hle_register_unsupported_summary()` | Printed once at process exit (registered with `atexit`), one line for each NID that earlier printed a controlled refusal or a compatibility exception. It is the same information gathered at the end of the log. A run that ends with `_Exit`, such as the stop below, does not print it. |
 | `UNSUPPORTED_IMPORT: <name> <detail>; the run stops here (#<issue>)` | `hle_unmodelled_stop()` (`src/rt/hle.c`) | A handler met an argument shape the runtime does not model. `<issue>` is 1139 for a `sceNetAdhoc` import, 4323 for another `sceNet`, `sceHttp` or `sceSsl` import, and 308 for any other (`hle_import_stop_issue()`). Under the scheduler the run exits with code 7 and the player shows an `unsupported-import-<name>` stop card. See `UNSUPPORTED_IMPORT` in [`FAILURE_CODES.md`](FAILURE_CODES.md). Fix or model the case; do not work around the stop. |
-| `HLE: unimplemented nid 0x<nid> (<name>) (thread uid 0x<uid>)`, then an indented line `-> add a handler in src/rt/hle.c: sr_hle_register(0x<nid>u, "<name>", h_...);` | `sr_syscall()` (`src/rt/hle.c`) | The game called an import with no handler at all (`<name>` is `unknown` if the NID is not in the name table). The run stops: exit code 7 under the scheduler, an HLE-miss stop otherwise. Add a handler, or an unsupported registration, for that NID. |
+| `HLE: unimplemented nid 0x<nid> (<name>) (thread uid 0x<uid>)`, then an indented line `-> add a handler in its subsystem's src/rt/hle_<subsystem>.c: sr_hle_register(0x<nid>u, "<regname>", h_...);` | `sr_syscall()` (`src/rt/hle.c`) | The game called an import with no handler at all. Both names come from the NID name table; for a NID not in it, `<name>` is `unknown` and `<regname>` is `sceUnknown`. The run stops: exit code 7 under the scheduler, an HLE-miss stop otherwise. Add a handler, or an unsupported registration, for that NID. |
 
 Two more lines come from registration and mean a build problem, not a game problem:
 `HLE: duplicate NID 0x<nid> (<name>) rejected; first was <name>` (`sr_hle_register_entry()` in
@@ -1919,6 +1930,12 @@ them to the audit's own patterns, so renaming a field in C fails a test instead 
 and the HLE selftest's `test_audio_drift_window_reports_the_pacing_value` covers the window the
 runtime's own line prints.
 
+The log names the device the sound plays on when the output opens,
+`audio: playing on "NAME" (the system's default output)`, and again when the system moves the
+output to another device, as it can when a controller with a speaker is plugged in:
+`audio: the system's default output changed: now playing on "NEW" (was "OLD")`. The name is read
+again after each second of audio the device plays.
+
 The seconds before the guest owns its first frame are the runtime's own index
 scan: they are excluded from `presenting` and never counted as a stall.
 
@@ -2009,7 +2026,7 @@ capture.
 | `SR_PARTITION_TOP=HEX` | Override partition top |
 | `SR_CALLCOUNT=1` | Enable call counting |
 | `SR_CBLOG=1` | Log callback create/register/notify/dispatch to stderr |
-| `SR_PGD_KEYS=PATH` | Not read by public runtime builds: PGD-protected data is unsupported and the PGD backend is excluded; broader ISO-to-Play support is not available ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)) |
+| `SR_PGD_KEYS=PATH` | Not read by any build: the disc PGD reader (`src/rt/pgd.c`, always on) takes the per-file key from the game at run time, never from a file. Only the private backend that was retired on 2026-10-25 read this variable. Console-bound PGD is unsupported ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)) |
 
 There is no `SR_HLE_CONTINUE` switch. In a scheduled game run, an unimplemented NID is fatal;
 returning zero would turn an unknown operation into phantom success. Register the NID with real
@@ -2975,7 +2992,9 @@ retail title is private: keep it out of the repository and every upload.
    pass draws nothing, and
    `RENDER_NOTICE: hidden for the rest of this run` when the person hides it; no capture or recording holds the
    notice. Primitives the GPU renderer hands to the software rasterizer during a frame (`GEGPU_FALLBACK_*`) are
-   not part of this line and are not named over the picture.
+   not part of this line and are not named over the picture, except when a render target's or depth surface's image
+   could not be made for want of memory: the same chip then says "Out of graphics memory" once per run, and the run
+   prints `RENDER_NOTICE: gpu_memory is shown over the picture until hidden` (#3783).
 5. Check what the GPU renderer hands to the software rasterizer: while the GPU GE runs, `gegpu_fallback_counts`
    counts each primitive drawn by `ge.c` instead, and each synchronous readback that took, by reason, always.
    After each accepted present `gui_present` steps the rule in `src/core/nk_shared_helpers.h`

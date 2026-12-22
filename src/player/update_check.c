@@ -156,6 +156,60 @@ int nk_semver_compare(const NkSemver *a, const NkSemver *b) {
     return compare_prerelease(a->prerelease, b->prerelease);
 }
 
+bool nk_semver_is_date_stamped(const NkSemver *version) {
+    const char *p = version ? version->prerelease : "";
+    while (*p) {
+        size_t length = strcspn(p, ".");
+        if (length == 8) {
+            bool digits = true;
+            for (size_t i = 0; i < 8; i++) if (!is_digit(p[i])) digits = false;
+            if (digits) {
+                int month = (p[4] - '0') * 10 + (p[5] - '0');
+                int day = (p[6] - '0') * 10 + (p[7] - '0');
+                if (month >= 1 && month <= 12 && day >= 1 && day <= 31) return true;
+            }
+        }
+        p += length;
+        if (*p == '.') p++;
+    }
+    return false;
+}
+
+/* ---- Targets -------------------------------------------------------------------- */
+
+/* Each release file is built for one CPU as well as one host: the CPU is the compiler's to
+   say, the host is nk_platform's (tools/test_platform_seam.py). */
+#if defined(__x86_64__) || defined(_M_X64) || defined(_M_AMD64)
+#define UPDATE_BUILD_X64 true
+#else
+#define UPDATE_BUILD_X64 false
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+#define UPDATE_BUILD_ARM64 true
+#else
+#define UPDATE_BUILD_ARM64 false
+#endif
+
+NkUpdateTarget nk_update_host_target(void) {
+    NkUpdateTarget target;
+    target.platform = NK_UPDATE_PLATFORM_NONE;
+    target.channel = NK_UPDATE_CHANNEL_EARLY_RELEASE;
+    switch (nk_platform_host_kind()) {
+        case NK_HOST_WINDOWS:
+            if (UPDATE_BUILD_X64) target.platform = NK_UPDATE_PLATFORM_WINDOWS_X64;
+            break;
+        case NK_HOST_LINUX:
+            if (UPDATE_BUILD_X64) target.platform = NK_UPDATE_PLATFORM_LINUX_X64;
+            break;
+        case NK_HOST_ANDROID:
+            if (UPDATE_BUILD_ARM64) target.platform = NK_UPDATE_PLATFORM_ANDROID_ARM64;
+            break;
+        default:
+            break;
+    }
+    return target;
+}
+
 /* ---- Release notes -------------------------------------------------------------- */
 
 /* Appends Markdown inline text as plain text: **, __ and ` go, [text](url)
@@ -376,14 +430,45 @@ static bool unexpected_release(NkUpdateError *error) {
     return false;
 }
 
-/* The Windows ZIP, its checksum file and that file's two signatures among a release's
-   assets. */
-static bool read_assets(const NkJsonNode *assets, NkUpdateRelease *release, NkUpdateError *error) {
+bool nk_update_asset_name(NkUpdatePlatform platform, const char *version, char *out,
+                          size_t out_size) {
+    int n;
+    if (!out || out_size == 0) return false;
+    out[0] = '\0';
+    /* The version is a tag's, as the release list reads one: never a path. */
+    if (!safe_tag(version)) return false;
+    switch (platform) {
+        case NK_UPDATE_PLATFORM_WINDOWS_X64:
+            n = snprintf(out, out_size, "nakagawa-recomp-%s-windows-x64.zip", version);
+            break;
+        case NK_UPDATE_PLATFORM_LINUX_X64:
+            n = snprintf(out, out_size, "nakagawa-recomp-%s-linux-x64.tar.gz", version);
+            break;
+        case NK_UPDATE_PLATFORM_ANDROID_ARM64:
+            n = snprintf(out, out_size, "nakagawa-recomp-%s-android-arm64.apk", version);
+            break;
+        case NK_UPDATE_PLATFORM_NONE:
+        default:
+            return false;
+    }
+    if (n < 0 || (size_t)n >= out_size) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+/* The platform's release file, its checksum file and that file's two signatures among a
+   release's assets. A platform with no release file takes none of them. */
+static bool read_assets(const NkJsonNode *assets, NkUpdatePlatform platform,
+                        NkUpdateRelease *release, NkUpdateError *error) {
     char checksum_name[160];
     char signature_name[168];
     char signature_pq_name[176];
-    snprintf(release->zip_name, sizeof(release->zip_name), "nakagawa-recomp-%s-windows-x64.zip",
-             release->version);
+    if (!nk_update_asset_name(platform, release->version, release->zip_name,
+                              sizeof(release->zip_name))) {
+        return true;
+    }
     snprintf(checksum_name, sizeof(checksum_name), "%s.sha256", release->zip_name);
     snprintf(signature_name, sizeof(signature_name), "%s.minisig", checksum_name);
     snprintf(signature_pq_name, sizeof(signature_pq_name), "%s.minisig2", checksum_name);
@@ -436,26 +521,35 @@ static bool read_assets(const NkJsonNode *assets, NkUpdateRelease *release, NkUp
     return true;
 }
 
-bool nk_update_parse_releases(const char *json, size_t length, NkUpdateRelease *newest,
-                              NkUpdateError *error) {
+bool nk_update_parse_releases(const NkUpdateTarget *target, const char *json, size_t length,
+                              NkUpdateRelease *newest, NkUpdateError *error) {
     char parse_error[128];
     const NkJsonNode *best = NULL;
     NkSemver best_version;
+    NkUpdateTarget host = nk_update_host_target();
     bool ok = false;
     clear_error(error);
+    if (!target) target = &host;
     if (!newest) return false;
     memset(newest, 0, sizeof(*newest));
     NkJsonNode *root = json ? nk_json_parse(json, length, parse_error, sizeof(parse_error)) : NULL;
-    if (!nk_json_is_array(root)) {
+    /* "releases/latest" answers with one release, a list request with an array of them: the
+       one release is read as a list of one, so every rule below holds for it too. An object
+       that names no tag is GitHub's error answer, not a release. */
+    const bool one_release = nk_json_is_object(root) && json_string(root, "tag_name") != NULL;
+    size_t count;
+    if (!one_release && !nk_json_is_array(root)) {
         set_error(error, "UPDATE_ANSWER_UNREADABLE", NK_UI_STR(UPDATE_TITLE_UNEXPECTED_ANSWER),
                   NK_UI_STR(UPDATE_ANSWER_UNREADABLE_BODY));
         nk_json_free(root);
         return false;
     }
+    count = one_release ? 1u : nk_json_array_count(root);
     memset(&best_version, 0, sizeof(best_version));
-    for (size_t i = 0; i < nk_json_array_count(root); i++) {
-        const NkJsonNode *release = nk_json_array_get(root, i);
+    for (size_t i = 0; i < count; i++) {
+        const NkJsonNode *release = one_release ? root : nk_json_array_get(root, i);
         bool draft = false;
+        bool prerelease = false;
         NkSemver version;
         const char *tag;
         if (!nk_json_is_object(release)) continue;
@@ -467,6 +561,17 @@ bool nk_update_parse_releases(const char *json, size_t length, NkUpdateRelease *
             nk_json_free(root);
             return unexpected_release(error);
         }
+        /* The Early Release channel, the only one so far, whatever target->channel holds
+           (update_check.h): a GitHub pre-release is a Nightly's, and by SemVer
+           "0.1.1-20261225" is newer than "0.1.0", so a date-stamped name is skipped too. */
+        /* GitHub always sends a boolean. Only false is a full release; any other value that is
+           present (null, a string, a number) is read as a pre-release, so an odd answer never
+           offers a Nightly (#5119). An entry without the field is a full release, as before. */
+        {
+            const NkJsonNode *flag = nk_json_obj_get(release, "prerelease");
+            if (flag && !nk_json_get_bool(flag, &prerelease)) prerelease = true;
+        }
+        if (prerelease || nk_semver_is_date_stamped(&version)) continue;
         if (!best || nk_semver_compare(&version, &best_version) > 0) {
             best = release;
             best_version = version;
@@ -492,7 +597,7 @@ bool nk_update_parse_releases(const char *json, size_t length, NkUpdateRelease *
             snprintf(newest->published, sizeof(newest->published), "%.10s", published);
         }
         nk_update_short_notes(body, newest->notes, sizeof(newest->notes));
-        ok = read_assets(nk_json_obj_get(best, "assets"), newest, error);
+        ok = read_assets(nk_json_obj_get(best, "assets"), target->platform, newest, error);
     }
     nk_json_free(root);
     if (!ok) memset(newest, 0, sizeof(*newest));
@@ -704,6 +809,26 @@ static void offline_error(NkUpdateError *error) {
               NK_UI_STR(UPDATE_OFFLINE_BODY));
 }
 
+/* A request the transport did not open: the host has no HTTPS client to send it with
+   (PACKAGE_HTTP_REFUSED_NO_CLIENT), or GitHub was not reached. The transport's own words, a
+   TLS failure's among them, go to detail for the developer log. */
+static void unopened_error(const PackageHttpResponse *response, NkUpdateError *error) {
+    if (response->refused && strcmp(response->refused, PACKAGE_HTTP_REFUSED_LOCAL_CURL) == 0) {
+        set_error(error, "UPDATE_TRANSPORT_MISSING", NK_UI_STR(UPDATE_TRANSPORT_LOCAL_CURL_TITLE),
+                  NK_UI_STR(UPDATE_TRANSPORT_LOCAL_CURL_BODY));
+        return;
+    }
+    if (response->refused && strcmp(response->refused, PACKAGE_HTTP_REFUSED_NO_CLIENT) == 0) {
+        set_error(error, "UPDATE_TRANSPORT_MISSING", NK_UI_STR(UPDATE_TRANSPORT_MISSING_TITLE),
+                  NK_UI_STR(UPDATE_TRANSPORT_MISSING_BODY));
+        return;
+    }
+    offline_error(error);
+    if (error && response->failure) {
+        snprintf(error->detail, sizeof(error->detail), "%s", response->failure);
+    }
+}
+
 static PackageHttpOpen resolve_transport(PackageHttpOpen transport, void **context) {
     static const PackageHttpOptions options = { NK_UPDATE_USER_AGENT, NULL };
     if (transport) return transport;
@@ -717,10 +842,11 @@ static bool unsupported(NkUpdateError *error) {
     return false;
 }
 
-/* Reads a whole answer of at most cap bytes into a NUL-terminated buffer. */
+/* Reads a whole answer of at most cap bytes into a NUL-terminated buffer. When the request
+   was answered with a status that is not 200, *refused_status (when given) is that status. */
 static bool fetch_text(PackageHttpOpen transport, void *context, const char *url,
                        const char *allowed_hosts, size_t cap, char **out, size_t *out_length,
-                       NkUpdateError *error) {
+                       int *refused_status, NkUpdateError *error) {
     PackageHttpResponse response;
     char *buffer = NULL;
     size_t capacity;
@@ -729,9 +855,11 @@ static bool fetch_text(PackageHttpOpen transport, void *context, const char *url
     *out = NULL;
     *out_length = 0;
     memset(&response, 0, sizeof(response));
+    if (refused_status) *refused_status = 0;
     if (!url_host_allowed(url, allowed_hosts)) return unexpected_release(error);
     if (!transport(context, url, allowed_hosts, &response)) {
-        offline_error(error);
+        if (refused_status) *refused_status = response.http_status;
+        unopened_error(&response, error);
         return false;
     }
     if (!response.final_url || !url_host_allowed(response.final_url, allowed_hosts) ||
@@ -801,11 +929,12 @@ done:
     return ok;
 }
 
-bool nk_update_check(PackageHttpOpen transport, void *transport_context,
-                     const char *current_version, NkUpdateCheckResult *result,
-                     NkUpdateError *error) {
+bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
+                     void *transport_context, const char *current_version,
+                     NkUpdateCheckResult *result, NkUpdateError *error) {
     char *json = NULL;
     size_t length = 0;
+    int status = 0;
     bool ok;
     clear_error(error);
     if (!result) return false;
@@ -818,10 +947,16 @@ bool nk_update_check(PackageHttpOpen transport, void *transport_context,
     transport = resolve_transport(transport, &transport_context);
     if (!transport) return unsupported(error);
     if (!fetch_text(transport, transport_context, NK_UPDATE_RELEASES_URL, NK_UPDATE_API_HOSTS,
-                    NK_UPDATE_MAX_RELEASES_BYTES, &json, &length, error)) {
+                    NK_UPDATE_MAX_RELEASES_BYTES, &json, &length, &status, error)) {
+        /* GitHub answers 404 while the repository has no full release. */
+        if (status == 404) {
+            set_error(error, "UPDATE_NO_RELEASES", NK_UI_STR(UPDATE_NO_RELEASES_TITLE),
+                      NK_UI_STR(UPDATE_NO_RELEASES_BODY));
+            if (error) error->detail[0] = '\0';
+        }
         return false;
     }
-    ok = nk_update_parse_releases(json, length, &result->newest, error);
+    ok = nk_update_parse_releases(target, json, length, &result->newest, error);
     free(json);
     if (ok) result->newer = nk_semver_compare(&result->newest.semver, &result->current) > 0;
     return ok;
@@ -879,8 +1014,8 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
     clear_error(error);
     if (out_zip_path && out_zip_path_size) out_zip_path[0] = '\0';
     if (!release || !downloads_dir || !out_zip_path || !release->has_zip) {
-        set_error(error, "UPDATE_NO_WINDOWS_ZIP", NK_UI_STR(UPDATE_NO_WINDOWS_ZIP_TITLE),
-                  NK_UI_STR(UPDATE_NO_WINDOWS_ZIP_BODY));
+        set_error(error, "UPDATE_NO_WINDOWS_ZIP", NK_UI_STR(UPDATE_NO_DOWNLOAD_TITLE),
+                  NK_UI_STR(UPDATE_NO_DOWNLOAD_BODY));
         return false;
     }
     /* Nothing is fetched that could not be checked: no keys, no checksum file or
@@ -894,18 +1029,18 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
     if (!transport) return unsupported(error);
     if (!fetch_text(transport, transport_context, release->checksum_url,
                     NK_UPDATE_DOWNLOAD_HOSTS, NK_UPDATE_MAX_CHECKSUM_BYTES, &checksum,
-                    &checksum_length, error)) {
+                    &checksum_length, NULL, error)) {
         return false;
     }
     if (!fetch_text(transport, transport_context, release->signature_url,
                     NK_UPDATE_DOWNLOAD_HOSTS, NK_UPDATE_MAX_SIGNATURE_BYTES, &signature,
-                    &signature_length, error)) {
+                    &signature_length, NULL, error)) {
         free(checksum);
         return false;
     }
     if (!fetch_text(transport, transport_context, release->signature_pq_url,
                     NK_UPDATE_DOWNLOAD_HOSTS, NK_UPDATE_MAX_SIGNATURE_PQ_BYTES, &signature_pq,
-                    &signature_pq_length, error)) {
+                    &signature_pq_length, NULL, error)) {
         free(signature);
         free(checksum);
         return false;
@@ -943,10 +1078,13 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
         download_error(code, message, downloads_dir, error);
         return false;
     }
-    /* Antivirus software may remove a file as soon as it is written. */
+    /* Antivirus software may remove a file as soon as it is written: on Windows the card
+       names Windows Security, elsewhere only what to do. */
     if (!nk_platform_file_exists(destination)) {
         set_error(error, "UPDATE_DOWNLOAD_REMOVED", NK_UI_STR(UPDATE_DOWNLOAD_REMOVED_TITLE),
-                  NK_UI_STR(UPDATE_DOWNLOAD_REMOVED_BODY));
+                  nk_platform_host_kind() == NK_HOST_WINDOWS
+                      ? NK_UI_STR(UPDATE_DOWNLOAD_REMOVED_BODY)
+                      : NK_UI_STR(UPDATE_DOWNLOAD_REMOVED_ELSEWHERE_BODY));
         return false;
     }
     snprintf(out_zip_path, out_zip_path_size, "%s", destination);
@@ -1002,6 +1140,41 @@ bool nk_update_install_folder(const char *exe_dir, const char *downloads_dir,
         n = snprintf(out, out_size, "%s%c%.*s", downloads_dir, nk_platform_path_separator(),
                      (int)name_length, zip_name);
     }
+    if (n < 0 || (size_t)n >= out_size) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+bool nk_update_portable_install_folder(const char *exe_dir, const char *zip_name,
+                                       char *out, size_t out_size) {
+    size_t name_length;
+    size_t copy_end;
+    size_t copy_start;
+    int n;
+    if (!exe_dir || !exe_dir[0] || !zip_name || !out || out_size == 0) return false;
+    out[0] = '\0';
+    name_length = strlen(zip_name);
+    if (name_length <= 4 || strcmp(zip_name + name_length - 4, ".zip") != 0 ||
+        strchr(zip_name, '/') || strchr(zip_name, '\\')) {
+        return false;
+    }
+    name_length -= 4;
+    /* The copy's own folder: the one that holds bin, or the executable's folder. */
+    copy_end = trimmed_length(exe_dir);
+    {
+        size_t bin_start = last_component(exe_dir, copy_end);
+        if (copy_end - bin_start == 3 && strncmp(exe_dir + bin_start, "bin", 3) == 0 &&
+            bin_start > 1) {
+            copy_end = bin_start - 1;
+        }
+    }
+    copy_start = last_component(exe_dir, copy_end);
+    /* A bin folder at a drive's or the file system's root: the copy is that root, with
+       nothing beside it. */
+    if (copy_start <= 1 || copy_start >= copy_end) return false;
+    n = snprintf(out, out_size, "%.*s%.*s", (int)copy_start, exe_dir, (int)name_length, zip_name);
     if (n < 0 || (size_t)n >= out_size) {
         out[0] = '\0';
         return false;
@@ -1188,6 +1361,11 @@ bool nk_update_install_supported(void) {
 #else
     return false;
 #endif
+}
+
+bool nk_update_download_supported(void) {
+    const NkHostKind host = nk_platform_host_kind();
+    return host == NK_HOST_WINDOWS || host == NK_HOST_LINUX;
 }
 
 bool nk_update_install(const char *zip_path, const char *target_dir, const char *log_path,

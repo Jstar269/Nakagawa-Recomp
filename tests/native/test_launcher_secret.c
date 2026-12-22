@@ -12,6 +12,7 @@
 #include "launcher_themes.h"
 #include "nk_ui.h"
 #include "nk_ui_draw.h"
+#include "nk_ui_waves.h"
 #include "nk_ui_widgets.h"
 
 #include <math.h>
@@ -361,12 +362,36 @@ static void check_contrast(const char *what, uint32_t fg, uint32_t bg, double wa
     }
 }
 
+/* The brightest wave the launcher draws behind text is a luminance, not a colour
+   (NK_UI_WAVES_LUMINANCE_MAX), so text over the waves is checked against that luminance. */
+static double srgb_relative_luminance(uint32_t rgba) {
+    double lin[3];
+    unsigned i;
+    for (i = 0u; i < 3u; ++i) {
+        double c = (double)((rgba >> (24u - 8u * i)) & 0xFFu) / 255.0;
+        lin[i] = c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+    }
+    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+}
+
+static void check_over_waves(const char *what, uint32_t fg, double want) {
+    double got = (srgb_relative_luminance(fg) + 0.05) / (NK_UI_WAVES_LUMINANCE_MAX + 0.05);
+    if (got + 1e-6 < want) {
+        fprintf(stderr, "FAIL %s: %.2f:1 < %.2f:1 over the brightest wave (%08X)\n", what, got,
+                want, fg);
+        ++g_failures;
+    }
+}
+
 static void check_derived(uint32_t accent, uint32_t ground) {
     NkUiTheme t;
     launcher_theme_derive(accent, ground, &t);
     check_contrast("paper on surface", t.paper, t.surface, 7.0);
     check_contrast("paper on surface_high", t.paper, t.surface_high, 7.0);
     check_contrast("muted on surface_high", t.muted, t.surface_high, 4.5);
+    check_over_waves("paper", t.paper, 4.5);
+    check_over_waves("muted", t.muted, 4.5);
+    check_over_waves("error", t.error, 4.5);
     check_contrast("dim on surface_high", t.dim, t.surface_high, 3.0);
     check_contrast("accent on surface_high", t.accent_dark, t.surface_high, 3.0);
     check_contrast("ink on accent", t.ink, t.accent_dark, 4.5);

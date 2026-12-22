@@ -68,6 +68,10 @@ instrumentation is this test's protection against the historical RAM runaway."
 #include "iso.h"
 #include "title_config.h"
 #include "nid_names.h"
+#include "nk_psp_amctrl.h"
+#include "nk_psp_keystore.h"
+#include "nk_psp_kirk.h"
+#include "pgd_api.h"
 #include "nk_input_profile.h"   /* NK_PSP_BTN_*_BIT: the buttons a route may name */
 #include "osk_text_entry.h"     /* the keyboard's text-entry seam, stubbed below */
 #include "osk_overlay.h"        /* the in-window keyboard the integration test drives */
@@ -90,6 +94,7 @@ instrumentation is this test's protection against the historical RAM runaway."
 #include "../core/nk_adhoc_net.h"
 #include "../core/nk_adhoc_relay.h"
 #include "../core/nk_adhoc_relay_client.h"
+#include "../core/nk_adhoc_lan_host.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -276,6 +281,7 @@ extern uint32_t sr_hle_test_io_dclose(CpuState *s);
 extern uint32_t sr_hle_test_vfs_initial_find_error(unsigned long error, int *found);
 extern uint32_t sr_hle_test_io_ioctl(CpuState *s);
 extern void sr_hle_test_register_iofilemgr(void);
+extern void hle_fd_init(void);
 extern void sr_hle_test_io_write_fault(uint32_t fd, uint32_t limit, int refuse_seek);
 extern uint32_t sr_hle_test_io_devctl_callback_count(void);
 extern uint32_t sr_hle_test_io_devctl_callback_at(uint32_t index);
@@ -331,6 +337,13 @@ extern int sr_hle_test_data_state(void);
 extern size_t sr_hle_test_data_entry_count(void);
 extern int sr_hle_test_data_key_seen(const char *key_prefix);
 extern void sr_hle_test_data_reset(int pace_ms);
+extern void sr_hle_test_data_archive_open_pace(int ms);
+extern void sr_hle_test_data_archive_open_threads(int threads, int fail_slot);
+extern void sr_hle_test_data_archive_open_faults(int no_helpers);
+extern void sr_archive_vfs_test_fail_adopt(int nth);
+extern void sr_hle_test_data_archive_open_stats(long *helpers_started, long *retry_held,
+                                                long *retry_mounts, long *retry_capacity);
+extern long sr_hle_test_data_archive_opens_peak(void);
 extern void sr_hle_test_saves_claims_reset(void);
 extern void sr_hle_test_data_set_archive_walk_hook(void (*hook)(const wchar_t *dir));
 extern unsigned long long sr_hle_test_data_phase_ms(unsigned int phase);
@@ -1020,6 +1033,14 @@ void sr_perf_vblank_latch(uint64_t gap_us, uint32_t periods, int masked) { (void
 void sr_perf_vblank_collapse(uint32_t owed, uint32_t periods) { (void)owed; (void)periods; }
 void sr_perf_vblank_coalesced(void) {}
 void sr_perf_vblank_service(uint32_t delivered) { (void)delivered; }
+/* A spy: perf.c owns the counters (profiler-selftest). Each blocked VBLANK wait reports how many
+ * VBLANKs its own service point delivered first (#4656). */
+unsigned g_vblank_wait_calls;
+uint32_t g_vblank_wait_owed[8];
+void sr_perf_vblank_wait(uint32_t owed_episodes) {
+    if (g_vblank_wait_calls < 8u) g_vblank_wait_owed[g_vblank_wait_calls] = owed_episodes;
+    g_vblank_wait_calls++;
+}
 void sr_perf_phase_report(int force) { (void)force; }
 void sr_perf_shutdown(void) {}
 /* A spy, not the mechanism: perf.c owns the real end-of-process list (profiler-selftest runs
@@ -1100,6 +1121,8 @@ void sr_perf_get_hud_frames(double *game_fps, double *vblanks_per_frame) {
     *game_fps = *vblanks_per_frame = 0.0;
 }
 void sr_perf_present_wait(uint64_t started_ns) { (void)started_ns; }
+void sr_perf_present_acquire(uint64_t started_ns) { (void)started_ns; }
+void sr_perf_present_queue(uint64_t started_ns) { (void)started_ns; }
 void sr_perf_present_submit(void) {}
 void sr_perf_present_done(uint64_t started_ns, int result) { (void)started_ns; (void)result; }
 #endif
@@ -1131,7 +1154,12 @@ static uint32_t s_psmf_synthetic_size;
 static int s_psmf_synthetic_enabled;
 static int s_umd_io_synthetic_enabled;
 static const uint32_t s_pgd_fixture_lba = 47u;
-static const uint8_t s_pgd_fixture[0x90] = {0u, 'P', 'G', 'D'};
+static uint8_t s_pgd_fixture[0x90 + 80];
+static uint32_t s_pgd_size = sizeof(s_pgd_fixture);
+/* #5124: a synthetic PSP-EDAT disc member, "disc0:/synthetic.edat", in the next sector. */
+static const uint32_t s_edata_fixture_lba = 48u;
+static uint8_t s_edata_fixture[0x120 + 80];
+static uint32_t s_edata_size = sizeof(s_edata_fixture);
 static int s_umd_io_ms0_alias_enabled;
 static const char *const s_psmf_synthetic_path = "disc0:/media/synthetic.psmf";
 /* Disc files the module-identity test loads by path, present only while it asks: the
@@ -1160,10 +1188,21 @@ int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
     if (s_umd_io_synthetic_enabled && guest_path &&
         strcmp(guest_path, "disc0:/synthetic-pgd.bin") == 0) {
         if (out_lba) *out_lba = s_pgd_fixture_lba;
-        if (out_size) *out_size = sizeof(s_pgd_fixture);
+        if (out_size) *out_size = s_pgd_size;
+        return 0;
+    }
+    if (s_umd_io_synthetic_enabled && guest_path &&
+        strcmp(guest_path, "disc0:/synthetic.edat") == 0) {
+        if (out_lba) *out_lba = s_edata_fixture_lba;
+        if (out_size) *out_size = s_edata_size;
         return 0;
     }
     if (s_umd_io_synthetic_enabled && guest_path) {
+        if (strcmp(guest_path, "disc0:/split.bin") == 0) {
+            if (out_lba) *out_lba = UINT32_MAX;
+            if (out_size) *out_size = 2052u;
+            return 0;
+        }
         static const char *const paths[] = {
             "disc0:/PSP_GAME",
             "disc0:/PSP_GAME/SYSDIR",
@@ -1208,6 +1247,8 @@ static uint8_t umd_synthetic_byte(uint64_t position) {
     const uint64_t sector = position / 2048u, offset = position % 2048u;
     if (sector == s_pgd_fixture_lba && offset < sizeof(s_pgd_fixture))
         return s_pgd_fixture[offset];
+    if (sector == s_edata_fixture_lba && offset < sizeof(s_edata_fixture))
+        return s_edata_fixture[offset];
     if (sector == 16u && offset < sizeof(pvd)) return pvd[offset];
     return (uint8_t)(sector * 31u + offset * 7u + 1u);
 }
@@ -1220,6 +1261,7 @@ int iso_sector_count(uint32_t *out_sectors) {
 
 int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes) {
     if (s_umd_io_synthetic_enabled && dst) {
+        if (lba == UINT32_MAX) return -1; /* synthetic split file has a host I/O failure */
         atomic_fetch_add(&s_umd_synthetic_reads, 1u);
         if (atomic_load(&s_umd_synthetic_gate) == 1) {
             int waited_ms = 0;
@@ -1264,7 +1306,7 @@ int iso_list(const char *guest_path, uint32_t index, IsoDirEntry *out) {
     return guest_path && strcmp(guest_path, "disc0:/") == 0 ? 0 : -1;
 }
 uint32_t iso_physical_lba(uint32_t lba_or_token) {
-    return lba_or_token; /* selftest ISO stub: tokens are their own LBA */
+    return lba_or_token == UINT32_MAX ? 30u : lba_or_token;
 }
 
 /* recomp.c is not linked here. The #88 conformance matrix registers the pool
@@ -1546,6 +1588,7 @@ int sr_vfpu_interp(CpuState *s, uint32_t op) {
 
 static int s_checks;
 static int s_failures;
+static int s_skipped_cases;
 static void expect(int condition, const char *description) {
     s_checks++;
     if (!condition) {
@@ -1553,6 +1596,130 @@ static void expect(int condition, const char *description) {
         fprintf(stderr, "FAIL: %s\n", description);
     }
 }
+
+#ifndef _WIN32
+/* Both helpers below set and restore a mode through a handle opened before the mode
+ * changes, never by a name an earlier call has checked (CodeQL cpp/toctou-race-condition).
+ * The permission result is judged after that handle is closed, as the production checks see the
+ * fixture: on a WSL drvfs mount a mode set through a handle lasts only while it is open. */
+
+/* Confirm a readable fixture on a fresh sibling of the same kind. A failed setup or
+ * cleanup is a test error, never a cached permission result for another location. */
+static int sdt_confirm_readable(const char *path, int directory) {
+    char folder[1100], file[1120];
+    int n = snprintf(folder, sizeof(folder), "%s.nk-modeprobe.XXXXXX", path);
+    if (n < 0 || (size_t)n >= sizeof(folder) || !mkdtemp(folder)) return -1;
+    int result = -1;
+    int created = 0;
+    const char *target = folder;
+    int handle, locked;
+    if (directory) {
+        handle = open(folder, O_RDONLY | O_DIRECTORY);
+    } else {
+        snprintf(file, sizeof(file), "%s/f", folder);
+        handle = open(file, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        created = handle >= 0;
+        target = file;
+    }
+    if (handle < 0) goto cleanup;
+    locked = fchmod(handle, 0) == 0;
+    if (close(handle) != 0) goto cleanup;
+    if (locked) {
+        /* After the handle closes, as the production checks see it. */
+        int fd = open(target, O_RDONLY);
+        if (fd >= 0) {
+            /* Readable: put back a mode the removal below does not depend on. */
+            const int restored = fchmod(fd, directory ? 0700 : 0600) == 0;
+            result = close(fd) == 0 && restored ? 1 : -1;
+        } else if (errno == EACCES || errno == EPERM) {
+            result = 0;
+        }
+    }
+cleanup:
+    if (created && unlink(file) != 0) result = -1;
+    if (rmdir(folder) != 0) result = -1;
+    return result;
+}
+
+/* Leave only a genuinely inaccessible fixture locked for its production checks.
+ * A readable fixture is restored before the independent confirmation and named skip. */
+static int sdt_lock_fixture(const char *path, int directory) {
+    const mode_t restored_mode = directory ? 0755 : 0644;
+    const int handle = open(path, directory ? O_RDONLY | O_DIRECTORY : O_RDONLY);
+    if (handle < 0) {
+        expect(0, "the permission fixture opens before its mode changes");
+        return 0;
+    }
+    if (fchmod(handle, 0) != 0) {
+        expect(0, "chmod 0 on the permission fixture succeeds");
+        (void)close(handle);
+        return 0;
+    }
+    int readable = 0;
+    int open_errno = 0;
+    /* With the handle open the fixture may be inaccessible, and closing it may undo that. */
+    {
+        DIR *dir = directory ? opendir(path) : NULL;
+        FILE *file = directory ? NULL : fopen(path, "rb");
+        open_errno = errno;
+        readable = dir != NULL || file != NULL;
+        if (dir) closedir(dir);
+        if (file) fclose(file);
+    }
+    if (!readable && (open_errno == EACCES || open_errno == EPERM)) {
+        if (close(handle) != 0) {
+            expect(0, "the permission fixture's mode is restored");
+            return 0;
+        }
+        /* Judge it again as the production checks will see it: with no handle open. */
+        DIR *dir = directory ? opendir(path) : NULL;
+        FILE *file = directory ? NULL : fopen(path, "rb");
+        const int after_errno = errno;
+        if (!dir && !file) {
+            if (after_errno == EACCES || after_errno == EPERM) return 1;
+            expect(0, directory ? "opening the unreadable save directory fails with EACCES or EPERM"
+                                : "opening the unreadable overlay fails with EACCES or EPERM");
+            return 0;
+        }
+        /* The mode did not outlast its handle: restore it through the handle just opened. */
+        const int fd = dir ? dirfd(dir) : fileno(file);
+        const int ok = fchmod(fd, restored_mode) == 0;
+        if (dir) closedir(dir);
+        if (file) fclose(file);
+        if (!ok) {
+            expect(0, "the permission fixture's mode is restored");
+            return 0;
+        }
+    } else {
+        const int ok = fchmod(handle, restored_mode) == 0;
+        if (close(handle) != 0 || !ok) {
+            expect(0, "the permission fixture's mode is restored");
+            return 0;
+        }
+        if (!readable) {
+            expect(0, directory ? "opening the unreadable save directory fails with EACCES or EPERM"
+                                : "opening the unreadable overlay fails with EACCES or EPERM");
+            return 0;
+        }
+    }
+    const int confirmed = sdt_confirm_readable(path, directory);
+    if (confirmed < 0) {
+        expect(0, "the independent mode probe could not be set up, read or removed");
+        return 0;
+    }
+    expect(confirmed, directory
+           ? "the unreadable-directory skip applies only where chmod 0 leaves a directory readable"
+           : "the unreadable-overlay skip applies only where chmod 0 leaves a file readable");
+    if (!confirmed) return 0;
+    ++s_skipped_cases;
+    fprintf(stderr, "%s\n", directory
+            ? "SKIP: unreadable-directory save fixture: chmod(dir, 0) left the directory readable "
+              "(root, or a filesystem that ignores mode bits); the DELETE, ERASE and FILES checks did not run (#3619)"
+            : "SKIP: the unreadable-overlay case: chmod 0 left the overlay readable "
+              "(root, or a filesystem that ignores mode bits); the case did not run (#3619)");
+    return 0;
+}
+#endif
 
 static void title_hle_write_cstr(uint32_t addr, const char *text) {
     size_t i = 0;
@@ -4442,12 +4609,12 @@ static void test_data_guest_key_keeps_sjis_pairs(void) {
 
 /* #3428: sceIoRead's decrypt-on-read (PGD) branch clamps without wrapping, checks the whole
  * guest destination before writing, and turns a block size of 0 into a named I/O error. The
- * linked backend is the fail-closed one (block size 0), so a read that passes the clamp and
+ * test view reports block size 0, so a read that passes the clamp and
  * the span check ends at that error; a wrapped clamp or a missing span check shows up as
  * 0x80010016 or a division fault instead. No guest byte changes on any of these refusals. */
 static void test_io_pgd_read_checks(void) {
     extern int sr_hle_test_io_pgd_view(uint32_t guest_fd, int attach, uint32_t size, uint32_t off);
-    enum { PATH_ADDR = 0x09018000u, BUF_ADDR = 0x09018800u, PGD_SIZE = 0x100u, PGD_OFF = 0x10u };
+    enum { PATH_ADDR = 0x09018000u, BUF_ADDR = 0x09018800u, PGD_SIZE = UINT32_MAX, PGD_OFF = UINT32_MAX - 0xf0u };
     static const char guest[] = "ms0:/NKPGD/VIEW.BIN";
     char host[256];
     CpuState cpu;
@@ -4461,16 +4628,16 @@ static void test_io_pgd_read_checks(void) {
     expect(fd >= 3u && fd < 64u, "PGD read checks: the fixture file opens");
     if (fd >= 64u) return;
     int attached = sr_hle_test_io_pgd_view(fd, 1, PGD_SIZE, PGD_OFF);
-    expect(attached == 1, "PGD read checks: the fail-closed backend takes a test view");
+    expect(attached == 1, "PGD read checks: the backend takes a zero-size test view");
     if (attached == 1) {
-        for (uint32_t i = 0; i < PGD_SIZE; i++) MEM_W8(BUF_ADDR + i, 0xA5u);
+        for (uint32_t i = 0; i < PGD_SIZE - PGD_OFF; i++) MEM_W8(BUF_ADDR + i, 0xA5u);
         static const struct {
             uint32_t dst, count, want;
             const char *what;
         } cases[] = {
             {BUF_ADDR, 0x40u, 0x80010005u,
              "a PGD read with block size 0 is a named I/O error, not a division fault"},
-            {BUF_ADDR, 0xFFFFFFF8u, 0x80010005u,
+            {SR_GUEST_RAM_END - 0xf0u, 0x100u, 0x80010005u,
              "a PGD read count that would wrap off + count clamps to the logical size"},
             {0x0BFFFFFCu, 0x40u, 0x80010016u,
              "a PGD read whose destination leaves guest memory is refused before any write"},
@@ -4484,7 +4651,7 @@ static void test_io_pgd_read_checks(void) {
             expect(sr_hle_test_io_read(&cpu) == cases[i].want, cases[i].what);
         }
         int untouched = 1;
-        for (uint32_t i = 0; untouched && i < PGD_SIZE; i++) untouched = MEM_R8(BUF_ADDR + i) == 0xA5u;
+        for (uint32_t i = 0; untouched && i < PGD_SIZE - PGD_OFF; i++) untouched = MEM_R8(BUF_ADDR + i) == 0xA5u;
         expect(untouched, "PGD read checks: no refused read wrote guest memory");
         (void)sr_hle_test_io_pgd_view(fd, 0, 0u, 0u);
     }
@@ -5753,86 +5920,395 @@ static void test_io_memory_stick_cells_through_syscall(void) {
 #define IOCTL_DISC0_SENTINEL     0xa5a5a5a5u
 #define IOCTL_DISC0_OUT_OF_RANGE 0x80010005u
 
-/* The public runtime refuses a PGD setup on a disc-backed descriptor without
- * reading the file or changing its position. The fixture has only a format marker. */
-extern void sr_hle_test_set_pgd_keys_available(int available);
-extern unsigned sr_hle_test_pgd_host_header_reads(void);
-static void test_io_ioctl_pgd_unavailable(void) {
+/* Make the whole payload in one cipher pass. Random-access reads must reconstruct
+ * the counter independently, including the final five plaintext bytes. */
+static int pgd_fixture_mac(NkPspCtx *ctx, int type, int end, const uint8_t *key) {
+    MAC_KEY mac;
+    uint8_t *tag = s_pgd_fixture + end;
+    if (sceDrmBBMacInit(ctx, &mac, type) ||
+        sceDrmBBMacUpdate(ctx, &mac, s_pgd_fixture, end) ||
+        sceDrmBBMacFinal(ctx, &mac, tag, key)) return 0;
+    return type == 1 || kirk4(ctx, tag, tag, 16, 0x63) == KIRK_OPERATION_SUCCESS;
+}
+
+static int pgd_fixture_make(NkPspCtx *ctx, int type, uint8_t block, const uint8_t *key) {
+    const uint8_t *fixed = NULL;
+    size_t len = 0;
+    uint8_t *h = s_pgd_fixture;
+    CIPHER_KEY cipher;
+    memset(h, 0, sizeof(s_pgd_fixture));
+    memcpy(h, "\0PGD", 4);
+    h[4] = type == 1 ? 1 : 2;
+    h[8] = 1;
+    for (unsigned i = 0; i < 16; i++) {
+        h[0x10 + i] = (uint8_t)(42 + i);
+        h[0x30 + i] = (uint8_t)(90 - i);
+    }
+    h[0x44] = 69;
+    h[0x48] = block;
+    h[0x4c] = 0x90;
+    for (unsigned i = 0; i < 69; i++) h[0x90 + i] = (uint8_t)(3 * i + 7);
+    return !sceDrmBBCipherInit(ctx, &cipher, 1, 2, h + 0x30, key, 0) &&
+           !sceDrmBBCipherUpdate(ctx, &cipher, h + 0x90, 80) &&
+           !sceDrmBBCipherFinal(&cipher) &&
+           !sceDrmBBCipherInit(ctx, &cipher, 1, 2, h + 0x10, key, 0) &&
+           !sceDrmBBCipherUpdate(ctx, &cipher, h + 0x30, 0x30) &&
+           !sceDrmBBCipherFinal(&cipher) &&
+           pgd_fixture_mac(ctx, type, 0x70, key) &&
+           !nk_psp_need(ctx, "amctrl.dnas_key1A90", &fixed, &len) && len == 16 &&
+           pgd_fixture_mac(ctx, type, 0x80, fixed);
+}
+
+static uint32_t pgd_setup_call(uint32_t fd, uint32_t addr, uint32_t length) {
+    CpuState cpu = {0};
+    cpu.r[4] = fd;
+    cpu.r[5] = 0x04100001u;
+    cpu.r[6] = addr;
+    cpu.r[7] = length;
+    return sr_syscall(&cpu, NID_IO_IOCTL_DISC0);
+}
+
+static void pgd_refusal(uint32_t fd, uint32_t error, const char *cause) {
+    FILE *capture = NULL;
+    int saved = -1;
+    char output[2048] = "";
+    int capturing = hle_data_stderr_capture_begin(&capture, &saved);
+    uint32_t first = pgd_setup_call(fd, MS_CELL_IOCTL_IN, 16);
+    uint32_t second = pgd_setup_call(fd, MS_CELL_IOCTL_IN, 16);
+    if (capturing) hle_data_stderr_capture_end(capture, saved, output, sizeof(output));
+    const char *line = strstr(output, cause);
+    expect(first == error && second == error && line && !strstr(line + 1, cause), cause);
+}
+
+static uint32_t pgd_open_fixture(void) {
+    uint32_t fd = ms_cell_path_call(MS_CELL_OPEN, "disc0:/synthetic-pgd.bin", 0x40000001u);
+    expect(fd >= 3 && fd < 64, "PGD synthetic disc member opens");
+    return fd;
+}
+
+static void test_io_ioctl_pgd(void) {
     sr_hle_init();
     sr_hle_test_register_iofilemgr();
     s_umd_io_synthetic_enabled = 1;
-    const uint32_t fd = ms_cell_path_call(MS_CELL_OPEN, "disc0:/synthetic-pgd.bin", 0x40000001u);
-    expect(fd >= 3u && fd < 64u, "PGD boundary: synthetic protected open produces a descriptor");
-    if (fd < 3u || fd >= 64u) {
-        s_umd_io_synthetic_enabled = 0;
-        return;
+    uint32_t fd = pgd_open_fixture(), high;
+    const uint32_t invalid = 0x80510204u;
+    const uint32_t mismatch = 0x80510204u;
+    uint8_t key[16];
+    for (unsigned i = 0; i < sizeof(key); i++) key[i] = (uint8_t)(5 * i + 1);
+    fd_guest_copy(MS_CELL_IOCTL_IN, key, sizeof(key));
+    expect(ms_cell_seek64(fd, 8, 0, &high) == 8, "PGD seek before setup");
+    if (!sr_pgd_keys_available()) {
+        pgd_refusal(fd, invalid, "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE");
+        expect(ms_cell_seek64(fd, 0, 1, &high) == 8, "PGD excluded keeps position");
     }
+    expect(sr_pgd_selftest(), "PGD backend cipher selftest");
+    NkKeystore *ks = nk_keystore_create();
+    NkPspCtx ctx;
+    char err[160];
+    int loaded = ks && !nk_keystore_load_builtin(ks, err, sizeof(err));
+    expect(loaded, "PGD built-in KeyStore loads");
+    if (!loaded) goto finish;
+    nk_psp_ctx_init(&ctx, ks);
+    int made = pgd_fixture_make(&ctx, 1, 32, key);
+    expect(made, "PGD type 1 fixture signs both header MACs");
+    if (!made) goto finish;
+    expect(pgd_setup_call(fd, MS_CELL_IOCTL_IN, 15) == invalid &&
+           pgd_setup_call(fd, MS_CELL_IOCTL_IN, 17) == invalid &&
+           pgd_setup_call(fd, SR_GUEST_RAM_END - 8u, 16) == invalid, "PGD requires exactly 16 readable bytes");
+    s_pgd_fixture[0] = 1;
+    pgd_refusal(fd, invalid, "SEMANTIC_BOUNDARY: PGD_HEADER_INVALID");
+    s_pgd_fixture[0] = 0;
+    s_pgd_fixture[8] = 2;
+    pgd_refusal(fd, invalid, "SEMANTIC_BOUNDARY: PGD_CONTEXT_REQUIRED");
+    s_pgd_fixture[8] = 1;
+    s_pgd_fixture[0x80] ^= 1;
+    pgd_refusal(fd, mismatch, "SEMANTIC_BOUNDARY: PGD_MAC_MISMATCH");
+    s_pgd_fixture[0x80] ^= 1;
+    MEM_W8(MS_CELL_IOCTL_IN, key[0] ^ 1);
+    pgd_refusal(fd, mismatch, "SEMANTIC_BOUNDARY: PGD_KEY_WRONG");
+    MEM_W8(MS_CELL_IOCTL_IN, key[0]);
+    expect(pgd_fixture_make(&ctx, 1, 0, key) && pgd_setup_call(fd, MS_CELL_IOCTL_IN, 16) == invalid,
+           "PGD rejects authenticated zero block size");
+    expect(pgd_fixture_make(&ctx, 1, 48, key) && pgd_setup_call(fd, MS_CELL_IOCTL_IN, 16) == invalid,
+           "PGD rejects non-power-of-two block size");
+    expect(ms_cell_seek64(fd, 0, 1, &high) == 8, "PGD failed setup preserves position");
+    (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
+    expect(pgd_fixture_make(&ctx, 1, 32, key), "PGD rebuild after malformed cases");
+    s_pgd_size = 0x8f;
+    fd = pgd_open_fixture();
+    pgd_refusal(fd, invalid, "SEMANTIC_BOUNDARY: PGD_TRUNCATED");
+    (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
+    s_pgd_size = 0x90 + 68;
+    fd = pgd_open_fixture();
+    expect(pgd_setup_call(fd, MS_CELL_IOCTL_IN, 16) == invalid, "PGD truncated data refused");
+    (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
+    s_pgd_size = sizeof(s_pgd_fixture);
+    for (int type = 1; type <= 3; type += 2) {
+        fd = pgd_open_fixture();
+        expect(pgd_fixture_make(&ctx, type, 32, key) && !pgd_setup_call(fd, MS_CELL_IOCTL_IN, 16),
+               "PGD setup accepts authenticated header");
+        expect(ms_cell_fd_call(MS_CELL_IOCTL, fd, 0x04100010u, 0) == 69, "PGD logical size");
+        expect(ms_cell_seek64(fd, 29, 0, &high) == 29, "PGD seek before boundary");
+        MEM_W8(SR_GUEST_RAM_END - 4u, 0xab);
+        expect(ms_cell_fd_call(MS_CELL_READ, fd, SR_GUEST_RAM_END - 4u, 8) == 0x80010016u &&
+               MEM_R8(SR_GUEST_RAM_END - 4u) == 0xab && ms_cell_seek64(fd, 0, 1, &high) == 29,
+               "PGD rejects a split guest span without a write or advance");
+        expect(ms_cell_fd_call(MS_CELL_READ, fd, MS_CELL_BACK, 35) == 35,
+               "PGD cross-block read");
+        expect(ms_cell_fd_call(MS_CELL_READ, fd, MS_CELL_BACK + 35, UINT32_MAX) == 5,
+               "PGD wrapping count clamps to last short block");
+        int same = 1;
+        for (unsigned i = 0; i < 40; i++)
+            if (MEM_R8(MS_CELL_BACK + i) != (29 + i) * 3 + 7) same = 0;
+        expect(same, "PGD plaintext across blocks and final counter");
+        expect(!ms_cell_fd_call(MS_CELL_READ, fd, MS_CELL_BACK, 1), "PGD logical EOF");
+        (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
+    }
+    fd = ms_cell_path_call(MS_CELL_OPEN, "ms0:/PGDTEST.BIN", 0x0603u);
+    expect(fd >= 3 && fd < 64, "PGD host refusal fixture opens");
+    fd_guest_copy(MS_CELL_BACK, s_pgd_fixture, sizeof(s_pgd_fixture));
+    expect(ms_cell_fd_call(MS_CELL_WRITE, fd, MS_CELL_BACK, sizeof(s_pgd_fixture)) ==
+           sizeof(s_pgd_fixture), "PGD host fixture has authentic ciphertext");
+    pgd_refusal(fd, invalid, "SEMANTIC_BOUNDARY: PGD_DISC_REQUIRED");
+finish:
+    nk_keystore_free(ks);
+    (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
+    (void)ms_cell_path_call(MS_CELL_REMOVE, "ms0:/PGDTEST.BIN", 0);
+    s_umd_io_synthetic_enabled = 0;
+}
 
-    uint32_t high = UINT32_MAX;
-    expect(ms_cell_seek64(fd, 8, 0u, &high) == 8u && high == 0u,
-           "PGD boundary: the test starts at byte eight");
-    const unsigned reads = atomic_load(&s_umd_synthetic_reads);
+/* #5124: sceNpDrmEdataSetupKey and sceNpDrmEdataGetDataSize on a synthetic PSP-EDAT file, from
+ * the disc and from the Memory Stick. Every key is made up here (the reader takes them through
+ * sr_pgd_test_use_keys): the DNAS key, the three amctrl constants and the three KIRK rows of the
+ * DRM BB MAC and cipher. The file is a "\0PSPEDAT" header and a flag-2 PGD whose version key is
+ * only in its MAC_70, as a game's EDAT carries it. */
+enum {
+    NID_NPDRM_EDATA_SETUP_KEY = 0x08d98894u,
+    NID_NPDRM_EDATA_GET_DATA_SIZE = 0x219ef5ccu,
+    NID_NPDRM_EDATA_SET_LICENSEE = 0xa1336091u,
+    NID_NPDRM_EDATA_CLEAR_LICENSEE = 0x9b745542u,
+    EDATA_TEST_PLAIN = 69u,
+};
+
+static NkKeystore *edata_test_keys(unsigned dnas_seed) {
+    /* One name per line: the secret scanner reads a quoted name after another as a value. */
+    static const char *const names[7] = {
+        "kirk.keyvault.56",
+        "kirk.keyvault.57",
+        "kirk.keyvault.99",
+        "amctrl.loc_1CD4",
+        "amctrl.loc_1CE4",
+        "amctrl.loc_1CF4",
+        "amctrl.dnas_key1A90",
+    };
+    char json[1024];
+    size_t at = (size_t)snprintf(json, sizeof(json),
+                                 "{\"format\":\"nakagawa-psp-keystore-1\",\"entries\":{");
+    for (unsigned i = 0; i < 7u; i++) {
+        unsigned seed = i == 6u ? dnas_seed : 0x30u + i;
+        at += (size_t)snprintf(json + at, sizeof(json) - at, "%s\"%s\":\"", i ? "," : "", names[i]);
+        for (unsigned b = 0; b < 16u; b++)
+            at += (size_t)snprintf(json + at, sizeof(json) - at, "%02x",
+                                   (unsigned)(uint8_t)(0x5au ^ (seed * 29u + b * 13u)));
+        at += (size_t)snprintf(json + at, sizeof(json) - at, "\"");
+    }
+    at += (size_t)snprintf(json + at, sizeof(json) - at, "}}");
+    NkKeystore *ks = nk_keystore_create();
+    char err[160];
+    if (!ks || at >= sizeof(json) || nk_keystore_load_json(ks, json, at, err, sizeof(err))) {
+        nk_keystore_free(ks);
+        return NULL;
+    }
+    return ks;
+}
+
+static int edata_fixture_mac(NkPspCtx *ctx, uint8_t *h, int type, int end, const uint8_t *key) {
+    MAC_KEY mac;
+    if (sceDrmBBMacInit(ctx, &mac, type) || sceDrmBBMacUpdate(ctx, &mac, h, end) ||
+        sceDrmBBMacFinal(ctx, &mac, h + end, key)) return 0;
+    return type == 1 || kirk4(ctx, h + end, h + end, 16, 0x63) == KIRK_OPERATION_SUCCESS;
+}
+
+/* The EDAT in s_edata_fixture: 69 bytes of 3i+7 in blocks of 32, under version key vkey. */
+static int edata_fixture_make(NkPspCtx *ctx, int type, const uint8_t vkey[16]) {
+    const uint8_t *fixed = NULL;
+    size_t len = 0;
+    CIPHER_KEY cipher;
+    uint8_t *h = s_edata_fixture + 0x90;
+    memset(s_edata_fixture, 0, sizeof(s_edata_fixture));
+    memcpy(s_edata_fixture, "\0PSPEDAT", 8);
+    memcpy(s_edata_fixture + 0x10, "EP0000-TEST00000_00-SYNTHETICEDAT000", 36);
+    memcpy(h, "\0PGD", 4);
+    h[4] = type == 1 ? 1 : 2;
+    h[8] = 1;
+    for (unsigned i = 0; i < 16; i++) {
+        h[0x10 + i] = (uint8_t)(42 + i);
+        h[0x30 + i] = (uint8_t)(90 - i);
+    }
+    h[0x44] = EDATA_TEST_PLAIN;
+    h[0x48] = 32;
+    h[0x4c] = 0x90;
+    for (unsigned i = 0; i < EDATA_TEST_PLAIN; i++) h[0x90 + i] = (uint8_t)(3 * i + 7);
+    return !sceDrmBBCipherInit(ctx, &cipher, 1, 2, h + 0x30, vkey, 0) &&
+           !sceDrmBBCipherUpdate(ctx, &cipher, h + 0x90, 80) &&
+           !sceDrmBBCipherFinal(&cipher) &&
+           !sceDrmBBCipherInit(ctx, &cipher, 1, 2, h + 0x10, vkey, 0) &&
+           !sceDrmBBCipherUpdate(ctx, &cipher, h + 0x30, 0x30) &&
+           !sceDrmBBCipherFinal(&cipher) &&
+           edata_fixture_mac(ctx, h, type, 0x70, vkey) &&
+           !nk_psp_need(ctx, "amctrl.dnas_key1A90", &fixed, &len) && len == 16 &&
+           edata_fixture_mac(ctx, h, type, 0x80, fixed);
+}
+
+static uint32_t edata_call(uint32_t nid, uint32_t fd) {
+    CpuState cpu = {0};
+    cpu.r[4] = fd;
+    return sr_syscall(&cpu, nid);
+}
+
+/* One setup call that returns error; cause, when given, is the named line it prints. */
+static void edata_refusal(uint32_t fd, uint32_t error, const char *cause, const char *what) {
     FILE *capture = NULL;
-    int saved_fd = -1;
-    const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
-    expect(capturing, "PGD boundary: capture production diagnostics");
-    uint32_t rc[2];
-    for (unsigned attempt = 0; attempt < 2u; attempt++) {
-        CpuState cpu = {0};
-        cpu.r[4] = fd;
-        cpu.r[5] = 0x04100001u;
-        cpu.r[6] = MS_CELL_IOCTL_IN;
-        cpu.r[7] = 16u;
-        rc[attempt] = sr_syscall(&cpu, NID_IO_IOCTL_DISC0);
-    }
+    int saved = -1;
     char output[2048] = "";
-    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, output, sizeof(output));
-    /* Checked after the capture ends, so a failure's name reaches the log. */
-    expect(rc[0] == 0x80510204u && rc[1] == 0x80510204u,
-           "PGD boundary: setup refuses with the established guest error");
-    if (capturing) {
-        const char *notice = strstr(output, "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE:");
-        expect(notice && !strstr(notice + 1, "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE:"),
-               "PGD boundary: two refused requests produce one named diagnostic");
-    }
-    expect(atomic_load(&s_umd_synthetic_reads) == reads &&
-               ms_cell_seek64(fd, 0, 1u, &high) == 8u && high == 0u,
-           "PGD boundary: refusal leaves the file untouched");
+    int capturing = hle_data_stderr_capture_begin(&capture, &saved);
+    uint32_t got = edata_call(NID_NPDRM_EDATA_SETUP_KEY, fd);
+    if (capturing) hle_data_stderr_capture_end(capture, saved, output, sizeof(output));
+    expect(got == error && (!cause || strstr(output, cause)), what);
+}
 
-    /* With a backend that reports its keys available (the selftest seam: it answers "available"
-     * and nothing else), a disc-backed descriptor has no host file to read the header from: the
-     * setup refuses with the same error, names no unavailable backend, reads nothing and keeps
-     * the position. MUTANT: drop `if (!f->host) return 0x80510204u;` -- the setup tries to read
-     * the header through a NULL host file (the header-read count moves). */
-    const unsigned header_reads = sr_hle_test_pgd_host_header_reads();
-    sr_hle_test_set_pgd_keys_available(1);
-    capture = NULL;
-    saved_fd = -1;
-    const int capturing2 = hle_data_stderr_capture_begin(&capture, &saved_fd);
-    expect(capturing2, "PGD boundary: capture production diagnostics with keys available");
-    uint32_t rc_keys;
+static int edata_reads_plain(uint32_t fd, uint32_t from, uint32_t count) {
+    if (ms_cell_fd_call(MS_CELL_READ, fd, MS_CELL_BACK, count) != count) return 0;
+    for (uint32_t i = 0; i < count; i++)
+        if (MEM_R8(MS_CELL_BACK + i) != (uint8_t)(3u * (from + i) + 7u)) return 0;
+    return 1;
+}
+
+static void test_npdrm_edata_setup(void) {
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    s_umd_io_synthetic_enabled = 1;
+    const uint32_t invalid = 0x80510204u;
+    uint32_t high = 0, fd = 0;
+    uint8_t vkey[16];
+    for (unsigned i = 0; i < sizeof(vkey); i++) vkey[i] = (uint8_t)(5 * i + 1);
+    NkKeystore *ks = edata_test_keys(0x40u), *other = edata_test_keys(0x41u);
+    NkPspCtx ctx;
+    expect(ks && other, "EDAT: the made-up KeyStores load");
+    if (!ks || !other) goto finish;
+    nk_psp_ctx_init(&ctx, ks);
+    sr_pgd_test_use_keys(ks);
+    expect(sr_hle_test_is_registered(NID_NPDRM_EDATA_SETUP_KEY) &&
+               sr_hle_test_is_registered(NID_NPDRM_EDATA_GET_DATA_SIZE),
+           "EDAT: sceNpDrmEdataSetupKey and sceNpDrmEdataGetDataSize are registered");
+    expect(edata_fixture_make(&ctx, 1, vkey), "EDAT: the type 1 fixture is sealed");
+    s_edata_size = sizeof(s_edata_fixture);
+    (void)edata_call(NID_NPDRM_EDATA_CLEAR_LICENSEE, 0u);
+
+    fd = ms_cell_path_call(MS_CELL_OPEN, "disc0:/synthetic.edat", 0x40000001u);
+    expect(fd >= 3 && fd < 64, "EDAT: the synthetic disc member opens");
+    expect(ms_cell_seek64(fd, 8, 0, &high) == 8, "EDAT: seek before setup");
+    edata_refusal(fd, 0x80550901u, "SEMANTIC_BOUNDARY: EDATA_LICENSEE_KEY_UNSET",
+                  "EDAT: setup before sceNpDrmSetLicenseeKey returns 0x80550901 by name");
+    uint8_t licensee[16];
+    for (unsigned i = 0; i < sizeof(licensee); i++) licensee[i] = (uint8_t)(0xc0u + i);
+    fd_guest_copy(MS_CELL_IOCTL_OUT, licensee, sizeof(licensee));
     {
         CpuState cpu = {0};
-        cpu.r[4] = fd;
-        cpu.r[5] = 0x04100001u;
-        cpu.r[6] = MS_CELL_IOCTL_IN;
-        cpu.r[7] = 16u;
-        rc_keys = sr_syscall(&cpu, NID_IO_IOCTL_DISC0);
+        cpu.r[4] = MS_CELL_IOCTL_OUT;
+        expect(sr_syscall(&cpu, NID_NPDRM_EDATA_SET_LICENSEE) == 0u, "EDAT: the licensee key is set");
     }
-    char output2[2048] = "";
-    if (capturing2) hle_data_stderr_capture_end(capture, saved_fd, output2, sizeof(output2));
-    sr_hle_test_set_pgd_keys_available(0);
-    expect(rc_keys == 0x80510204u,
-           "PGD boundary: with keys available a disc-backed setup still refuses with 0x80510204");
-    expect(capturing2 && !strstr(output2, "PGD_SETUP_UNAVAILABLE") && !strstr(output2, "PGD "),
-           "PGD boundary: and names neither an unavailable backend nor a PGD open");
-    expect(sr_hle_test_pgd_host_header_reads() == header_reads,
-           "PGD boundary: and reads no PGD header from a host file it does not have");
-    expect(atomic_load(&s_umd_synthetic_reads) == reads &&
-               ms_cell_seek64(fd, 0, 1u, &high) == 8u && high == 0u,
-           "PGD boundary: and reads nothing and keeps the position");
-    expect(ms_cell_fd_call(MS_CELL_CLOSE, fd, 0u, 0u) == 0u,
-           "PGD boundary: the descriptor closes after refusal");
+
+    /* The wrong key: the file was sealed under another DNAS key than the reader holds. */
+    sr_pgd_test_use_keys(other);
+    edata_refusal(fd, invalid, "SEMANTIC_BOUNDARY: EDATA_MAC_MISMATCH",
+                  "EDAT: a file sealed under another key is refused by name");
+    sr_pgd_test_use_keys(ks);
+    /* Damaged headers. */
+    s_edata_fixture[0x90] ^= 1;
+    edata_refusal(fd, invalid, "SEMANTIC_BOUNDARY: EDATA_NOT_DATA",
+                  "EDAT: an EDAT that wraps no PGD is refused by name, not read as plain bytes");
+    s_edata_fixture[0x90] ^= 1;
+    s_edata_fixture[0x98] ^= 3;
+    edata_refusal(fd, invalid, "SEMANTIC_BOUNDARY: EDATA_CONTEXT_REQUIRED",
+                  "EDAT: console-bound PGD stops by name");
+    s_edata_fixture[0x98] ^= 3;
+    s_edata_fixture[0x100] ^= 1;
+    edata_refusal(fd, invalid, NULL, "EDAT: a damaged MAC_70 is refused");
+    s_edata_fixture[0x100] ^= 1;
+    expect(ms_cell_seek64(fd, 0, 1, &high) == 8 &&
+               ms_cell_seek64(fd, 0, 2, &high) == sizeof(s_edata_fixture) &&
+               edata_call(NID_NPDRM_EDATA_GET_DATA_SIZE, fd) == sizeof(s_edata_fixture),
+           "EDAT: a refused setup keeps the stored view, its size and position");
+
+    /* The right key: decrypted in memory, through a block boundary to the short last block. */
+    expect(edata_call(NID_NPDRM_EDATA_SETUP_KEY, fd) == 0u, "EDAT: setup accepts the file");
+    expect(edata_call(NID_NPDRM_EDATA_GET_DATA_SIZE, fd) == EDATA_TEST_PLAIN &&
+               ms_cell_seek64(fd, 0, 1, &high) == 0u,
+           "EDAT: the decrypted size, read from the start");
+    expect(edata_reads_plain(fd, 0, EDATA_TEST_PLAIN) &&
+               !ms_cell_fd_call(MS_CELL_READ, fd, MS_CELL_BACK, 1),
+           "EDAT: the whole plaintext, then the end of the data");
+    expect(ms_cell_seek64(fd, 29, 0, &high) == 29 && edata_reads_plain(fd, 29, 40),
+           "EDAT: a read across a block boundary");
+    expect(edata_call(NID_NPDRM_EDATA_SETUP_KEY, fd) == 0u &&
+               edata_call(NID_NPDRM_EDATA_GET_DATA_SIZE, fd) == EDATA_TEST_PLAIN &&
+               edata_reads_plain(fd, 0, 16),
+           "EDAT: a second setup reads the stored header again");
+    (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
+
+    /* A stored size shorter than both headers, or than the data the header names. */
+    s_edata_size = SR_EDATA_PROBE_BYTES - 1u;
+    fd = ms_cell_path_call(MS_CELL_OPEN, "disc0:/synthetic.edat", 0x40000001u);
+    edata_refusal(fd, invalid, "SEMANTIC_BOUNDARY: EDATA_TRUNCATED",
+                  "EDAT: a file shorter than its headers stops by name");
+    (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
+    s_edata_size = sizeof(s_edata_fixture) - 1u;
+    fd = ms_cell_path_call(MS_CELL_OPEN, "disc0:/synthetic.edat", 0x40000001u);
+    edata_refusal(fd, invalid, NULL, "EDAT: data that runs past the stored file is refused");
+    (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
+    s_edata_size = sizeof(s_edata_fixture);
+
+    /* A file without the EDAT magic (here a disc PGD file) is left as it is (PPSSPP-derived). */
+    memset(s_pgd_fixture, 0, sizeof(s_pgd_fixture));
+    memcpy(s_pgd_fixture, "\0PGD", 4);
+    s_pgd_fixture[4] = 0x5au;
+    s_pgd_size = sizeof(s_pgd_fixture);
+    fd = ms_cell_path_call(MS_CELL_OPEN, "disc0:/synthetic-pgd.bin", 0x40000001u);
+    expect(edata_call(NID_NPDRM_EDATA_SETUP_KEY, fd) == 0u &&
+               edata_call(NID_NPDRM_EDATA_GET_DATA_SIZE, fd) == sizeof(s_pgd_fixture) &&
+               ms_cell_fd_call(MS_CELL_READ, fd, MS_CELL_BACK, 8) == 8u &&
+               MEM_R8(MS_CELL_BACK + 1u) == 'P' && MEM_R8(MS_CELL_BACK + 4u) == 0x5au,
+           "EDAT: a file without the EDAT magic returns 0 and reads unchanged");
+    (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
+    fd = 0;
+    expect(edata_call(NID_NPDRM_EDATA_SETUP_KEY, 63u) == 0x80020323u,
+           "EDAT: a descriptor that is not open is refused");
+
+    /* The Memory Stick: refused while open for writing, decrypted read-only. */
+    fd = ms_cell_path_call(MS_CELL_OPEN, "ms0:/EDATTEST.EDAT", 0x0603u);
+    expect(fd >= 3 && fd < 64, "EDAT: the Memory Stick fixture opens for writing");
+    fd_guest_copy(MS_CELL_BACK, s_edata_fixture, sizeof(s_edata_fixture));
+    expect(ms_cell_fd_call(MS_CELL_WRITE, fd, MS_CELL_BACK, sizeof(s_edata_fixture)) ==
+               sizeof(s_edata_fixture), "EDAT: the Memory Stick fixture is written");
+    edata_refusal(fd, invalid, "SEMANTIC_BOUNDARY: EDATA_SOURCE_UNSUPPORTED",
+                  "EDAT: a Memory Stick file open for writing is not decrypted");
+    (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
+    fd = ms_cell_path_call(MS_CELL_OPEN, "ms0:/EDATTEST.EDAT", 0x0001u);
+    expect(fd >= 3 && fd < 64, "EDAT: the Memory Stick fixture opens read-only");
+    expect(edata_call(NID_NPDRM_EDATA_SETUP_KEY, fd) == 0u &&
+               edata_call(NID_NPDRM_EDATA_GET_DATA_SIZE, fd) == EDATA_TEST_PLAIN &&
+               edata_reads_plain(fd, 0, EDATA_TEST_PLAIN),
+           "EDAT: a Memory Stick EDAT reads back its plaintext");
+    expect(ms_cell_seek64(fd, 33, 0, &high) == 33 && edata_reads_plain(fd, 33, 36),
+           "EDAT: a Memory Stick read from the second block to the end");
+finish:
+    if (fd >= 3 && fd < 64) (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
+    (void)ms_cell_path_call(MS_CELL_REMOVE, "ms0:/EDATTEST.EDAT", 0);
+    (void)edata_call(NID_NPDRM_EDATA_CLEAR_LICENSEE, 0u);
+    sr_pgd_test_use_keys(NULL);
+    nk_keystore_free(other);
+    nk_keystore_free(ks);
     s_umd_io_synthetic_enabled = 0;
 }
 
@@ -5890,6 +6366,18 @@ static void test_io_ioctl_disc0_seek_range_and_position(void) {
                "seek, the size after the accepted one (runtime check, not a published value)");
     }
     expect(ms_cell_fd_call(MS_CELL_CLOSE, fd, 0u, 0u) == 0u, "disc0 ioctl: the disc0: file closes");
+    const uint32_t split = ms_cell_path_call(MS_CELL_OPEN, "disc0:/split.bin", 1u);
+    expect(split >= 3u && split < 64u, "disc0 ioctl: open the split file");
+    if (split >= 3u && split < 64u) {
+        MEM_W32(MS_CELL_IOCTL_OUT, IOCTL_DISC0_SENTINEL);
+        expect(ms_cell_ioctl(split, 0x01020006u, 0u, 0u, MS_CELL_IOCTL_OUT, 4u) == 0u &&
+                   MEM_R32(MS_CELL_IOCTL_OUT) == 30u,
+               "disc0 ioctl: return the first physical sector of a split file");
+        expect(ms_cell_fd_call(MS_CELL_READ, split, MS_CELL_BACK, 4u) == 0x80010005u &&
+                   ms_cell_fd_call(MS_CELL_LSEEK32, split, 0u, 1u) == 0u,
+               "disc0 read: a failed ISO read returns EIO and preserves the position");
+        expect(ms_cell_fd_call(MS_CELL_CLOSE, split, 0u, 0u) == 0u, "disc0 ioctl: close the split file");
+    }
     s_umd_io_synthetic_enabled = 0;
 }
 
@@ -7217,7 +7705,8 @@ static void test_fd_namespace(void) {
     test_io_assign_through_syscall();
     test_io_memory_stick_cells_through_syscall();
     test_io_ioctl_disc0_seek_range_and_position();
-    test_io_ioctl_pgd_unavailable();
+    test_io_ioctl_pgd();
+    test_npdrm_edata_setup();
     test_io_open_async_notifies_later_callback();
     test_io_enhancement_data_file();
     test_io_pgd_read_checks();
@@ -9712,7 +10201,6 @@ static void test_kernel_import_sweep_explicit_refusals(void) {
         {NID_SCE_GE_RESTORE_CONTEXT, 0x80020002u, "sceGeRestoreContext"},
         {NID_SCE_KERNEL_LOAD_EXEC, 0x80020002u, "sceKernelLoadExec outside the declared package"},
         {NID_SCE_KERNEL_SELF_STOP_UNLOAD_MODULE, 0x80020002u, "sceKernelSelfStopUnloadModule"},
-        {0x08d98894u, 0x80020002u, "sceNpDrmEdataSetupKey"},
         {0xf9275d98u, 0x80020002u, "sceKernelLoadModuleBufferUsbWlan"},
     };
     reset_fixture();
@@ -13070,6 +13558,61 @@ static void adh_p2_loop_main_fn(CpuState *cpu) {
     expect(adh(0x7f27bb5eu /* PdpDelete */, (uint32_t)pdp_id, 0u, 0u) == 0u,
            "adhoc loopnet: PdpDelete succeeds");
 
+    /* #4740: a PDP socket holds the bytes the game asked for in PdpCreate, drops the rest as a PSP
+     * and PPSSPP do, and counts every drop: five 484-byte datagrams into a 1444-byte socket
+     * leave two (968 bytes; a third would make 1452) and three dropped, repeated over five
+     * rounds so the log passes its tenth drop, and the total is logged when the socket closes. */
+    {
+        extern int sr_hle_test_adhoc_pdp_counts(int id, uint32_t *arrived, uint32_t *drop_full,
+                                                uint32_t *drop_slots);
+        uint8_t dgram[484];
+        for (uint32_t i = 0u; i < sizeof(dgram); i++) dgram[i] = (uint8_t)(i * 7u + 1u);
+        const int32_t sid = (int32_t)adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, 0x3003u, 1444u);
+        expect(sid > 0, "adhoc PDP drops: PdpCreate with a 1444-byte buffer succeeds");
+        static char drop_log[8192];
+        FILE *capture = NULL;
+        int saved_fd = -1;
+        const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+        expect(capturing, "adhoc PDP drops: stderr capture");
+        unsigned recv_ok = 0u;
+        int first_ok = 1;
+        for (unsigned round = 0u; round < 5u; round++) {
+            for (unsigned k = 0u; k < 5u; k++)
+                first_ok &= t0->ops->pdp_send(t0, p0_pdp, self_mac, 0x3003u, dgram, sizeof(dgram)) == NK_NET_OK;
+            for (unsigned k = 0u; k < 3u; k++) {
+                MEM_W32(ADH_P2_LEN, 512u);
+                const uint32_t rc = adh_call_full(0xdfe53e03u /* PdpRecv */, cpu->r[29], (uint32_t)sid,
+                                                  ADH_P2_BUF + 64u, ADH_P2_PORT, ADH_P2_BUF + 256u,
+                                                  ADH_P2_LEN, 0u, 1u /* NONBLOCK */, 0u);
+                if (rc == 0u && MEM_R32(ADH_P2_LEN) == sizeof(dgram) && MEM_R8(ADH_P2_BUF + 256u + 483u) == dgram[483])
+                    recv_ok++;
+                else if (k < 2u)
+                    first_ok = 0; /* the two that fit are read; the third read finds none */
+            }
+        }
+        expect(first_ok, "adhoc PDP drops: the five datagrams of each round were sent and two read");
+        expect(recv_ok == 10u, "adhoc PDP drops: two datagrams per round fit the 1444-byte buffer");
+        uint32_t arrived = 0u, drop_full = 0u, drop_slots = 0u;
+        expect(sr_hle_test_adhoc_pdp_counts(sid, &arrived, &drop_full, &drop_slots) &&
+                   arrived == 25u && drop_full == 15u && drop_slots == 0u,
+               "adhoc PDP drops: the socket counts 25 arrived, 15 dropped for the buffer, 0 for slots");
+        expect(adh(0x7f27bb5eu /* PdpDelete */, (uint32_t)sid, 0u, 0u) == 0u,
+               "adhoc PDP drops: PdpDelete succeeds");
+        if (capturing) {
+            drop_log[0] = '\0';
+            hle_data_stderr_capture_end(capture, saved_fd, drop_log, sizeof(drop_log));
+            fprintf(stderr, "%s", drop_log);
+            expect(count_occurrences(drop_log, "HLE: PDP socket port 12291 has dropped") == 2 &&
+                       strstr(drop_log, "has dropped 1 datagram(s) of 3 so far") != NULL &&
+                       strstr(drop_log, "has dropped 10 datagram(s) of 18 so far") != NULL,
+                   "adhoc PDP drops: the log names the first drop and the tenth, not every one");
+            expect(strstr(drop_log, "HLE: PDP socket port 12291 closed: 15 of 25 received datagram(s) "
+                                    "dropped (15 did not fit its 1444-byte buffer, 0 found all 64 queue "
+                                    "slots in use)") != NULL,
+                   "adhoc PDP drops: closing the socket logs the total");
+        }
+    }
+
     /* PTP listen/PollSocket(ACCEPT)/Accept/Send/Recv + PtpOpen/Connect. */
     const int32_t ptp_srv = (int32_t)adh_call_full(0xe08bdac1u /* PtpListen */, cpu->r[29],
                                                    ADH_P2_SELF_MAC, 0x4001u, 0x1000u,
@@ -14149,6 +14692,8 @@ static void adh_p2_tcp_main_fn(CpuState *cpu) {
     s_adh_p2_tcp_done = 1;
 }
 
+extern unsigned nk_relay_client_socket_attempts_for_test(void);
+
 static void test_adhoc_online_real_tcp_loopback_e2e(void) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -14186,7 +14731,10 @@ static void test_adhoc_online_real_tcp_loopback_e2e(void) {
     hle_test_setenv("SR_ADHOC_ENABLED", "1");
     hle_test_setenv("SR_ADHOC_SERVER", srv_spec);
     hle_test_setenv("SR_ADHOC_PORT_OFFSET", "0");
+    const unsigned before = nk_relay_client_socket_attempts_for_test();
     adh_run(ADH_P2_MAIN, adh_p2_tcp_main_fn);
+    expect(nk_relay_client_socket_attempts_for_test() > before,
+           "adhoc tcp loopback: Online play on reaches the relay socket");
     expect(s_adh_p2_tcp_done == 1 && srv.got_pdp_ping == 1,
            "adhoc tcp loopback: real relay client + HLE end-to-end TCP round-trip passed");
     hle_net_reset();
@@ -14205,6 +14753,186 @@ static void test_adhoc_online_real_tcp_loopback_e2e(void) {
     if (pt_ok) pthread_join(th, NULL);
 #endif
     s_adh_p2_tcp_srv = NULL;
+}
+
+/* ---- #4085 Local play: a game hosts the room only when the launcher says so ---------------- */
+static int s_lp_wait_connected;
+static int s_lp_connected;
+static int s_lp_freed_at_term;
+static uint16_t s_lp_ports[2];
+
+/* Whether nothing has 127.0.0.1:port bound: a bind of it succeeds. */
+static bool lp_port_free(uint16_t port) {
+    adh_p2_sock_t s = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa;
+    if (s == ADH_P2_BAD_SOCK) return false;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = htons(port);
+    const bool ok = bind(s, (struct sockaddr *)&sa, sizeof(sa)) == 0;
+    adh_p2_close_sock(s);
+    return ok;
+}
+
+
+/* The game's ad hoc session as a game opens it: Net, Adhocctl, a handler and Create; with
+ * s_lp_wait_connected, the wait for CONNECTED; then Term, which ends the session. */
+static void lp_main_fn(CpuState *cpu) {
+    const char product[9] = {'T', 'E', 'S', 'T', '0', '0', '0', '0', '1'};
+    for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
+    for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
+    s_adh_events = 0u;
+    s_lp_connected = 0;
+    const bool started = net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u &&
+                         adh(0x0c622081u /* sceWlanGetEtherAddr */, ADH_P2_SELF_MAC, 0u, 0u) == 0u &&
+                         adh_init(0x2000u, 0x30u, ADH_ID) == 0u &&
+                         adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u &&
+                         adh(ADH_NID_CREATE, adh_name(0, "LOCALGRP"), 0u, 0u) == 0u;
+    if (started && s_lp_wait_connected) adh_p2_wait_state(cpu, 1u, 1u);
+    s_lp_connected = started && adh_state() == 1u && s_adh_events >= 1u &&
+                     ADH_AT(0).event == 1 && ADH_AT(0).error == 0u;
+    (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
+    /* Term ends the session, and the room with it. */
+    s_lp_freed_at_term = lp_port_free(s_lp_ports[0]) && lp_port_free(s_lp_ports[1]);
+    (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
+}
+
+/* A listener on 127.0.0.1 and an ephemeral port, its port in *port. */
+static adh_p2_sock_t lp_listen(uint16_t *port) {
+    adh_p2_sock_t s = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa;
+    socklen_t len = sizeof(sa);
+    if (s == ADH_P2_BAD_SOCK) return s;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(s, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(s, 4) != 0 ||
+        getsockname(s, (struct sockaddr *)&sa, &len) != 0) {
+        adh_p2_close_sock(s);
+        return ADH_P2_BAD_SOCK;
+    }
+    *port = ntohs(sa.sin_port);
+    return s;
+}
+
+/* Whether a connection waits on the listener (select, no wait). */
+static bool lp_inbound(adh_p2_sock_t lsn) {
+    fd_set set;
+    struct timeval tv = {0, 0};
+    FD_ZERO(&set);
+    FD_SET(lsn, &set);
+    return select((int)lsn + 1, &set, NULL, NULL, &tv) > 0;
+}
+
+static void lp_run(const char *enabled, const char *server, const char *host, int wait) {
+    const uint32_t loaded_end = adh_fixture_begin();
+    hle_test_setenv("SR_ADHOC_ENABLED", enabled);
+    hle_test_setenv("SR_ADHOC_SERVER", server);
+    hle_test_setenv("SR_LOCAL_PLAY_HOST", host);
+    hle_net_reset();
+    s_lp_wait_connected = wait;
+    adh_run(ADH_P2_MAIN, lp_main_fn);
+    hle_net_reset();
+    hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+    hle_test_setenv("SR_ADHOC_SERVER", NULL);
+    hle_test_setenv("SR_LOCAL_PLAY_HOST", NULL);
+    adh_fixture_end(loaded_end);
+}
+
+static void test_local_play_host_lifecycle(void) {
+#ifdef _WIN32
+    WSADATA wsa;
+    expect(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "local play: WSAStartup");
+#endif
+    char spec[64];
+    uint16_t seen = 0u, other = 0u;
+    adh_p2_sock_t watch = lp_listen(&seen);
+    adh_p2_sock_t spare = lp_listen(&other);
+    expect(watch != ADH_P2_BAD_SOCK && spare != ADH_P2_BAD_SOCK, "local play: test listeners bound");
+    if (watch == ADH_P2_BAD_SOCK || spare == ADH_P2_BAD_SOCK) return;
+    snprintf(spec, sizeof(spec), "127.0.0.1:%u,%u", (unsigned)seen, (unsigned)other);
+    unsigned opened = nk_lan_host_listeners_opened();
+
+    /* Off: ad hoc play not opted in. The host address alone neither listens nor connects; the
+     * game plays alone as before (its Create completes offline, so Term ends no request in
+     * flight and the library's thread ends with it). */
+    lp_run(NULL, spec, "127.0.0.1/8", 1);
+    expect(s_lp_connected, "local play: off, the game's group still completes offline");
+    expect(nk_lan_host_listeners_opened() == opened,
+           "local play: without SR_ADHOC_ENABLED=1 the host address opens no listener");
+    expect(!lp_inbound(watch), "local play: without SR_ADHOC_ENABLED=1 nothing connects");
+
+    /* Refused: the host address is not the server's. Nothing listens and the game's client is
+     * never made, so nothing connects. */
+    remove(HLE_BUILD_ROOT "/local_play_refused_events.txt");
+    hle_test_setenv("SR_BOOT_EVENT_FILE", HLE_BUILD_ROOT "/local_play_refused_events.txt");
+    lp_run("1", spec, "127.0.0.2/8", 0);
+    hle_test_setenv("SR_BOOT_EVENT_FILE", NULL);
+    {
+        FILE *ev = fopen(HLE_BUILD_ROOT "/local_play_refused_events.txt", "rb");
+        char text[512] = "";
+        size_t got = ev ? fread(text, 1u, sizeof(text) - 1u, ev) : 0u;
+        if (ev) fclose(ev);
+        text[got] = '\0';
+        expect(!strstr(text, NK_LOCAL_PLAY_ROOM_OPEN_EVENT),
+               "local play: a refused host address reports no open room");
+        remove(HLE_BUILD_ROOT "/local_play_refused_events.txt");
+    }
+    expect(nk_lan_host_listeners_opened() == opened,
+           "local play: a host address that is not SR_ADHOC_SERVER's opens no listener");
+    expect(!lp_inbound(watch),
+           "local play: a refused host address leaves the game's client unmade (nothing connects)");
+    lp_run("1", spec, "127.0.0.1", 0);
+    expect(nk_lan_host_listeners_opened() == opened && !lp_inbound(watch),
+           "local play: a host address without its prefix is refused the same way");
+
+    /* Not hosting: Online play as before; no listener of the runtime's. */
+    lp_run("1", spec, NULL, 0);
+    expect(nk_lan_host_listeners_opened() == opened,
+           "local play: SR_LOCAL_PLAY_HOST unset or empty opens no listener");
+    adh_p2_close_listener(watch);
+    adh_p2_close_listener(spare);
+
+    /* On: the game hosts on the server's address and its own client joins there. */
+    uint16_t lp = 0u, dp = 0u;
+    adh_p2_sock_t a = lp_listen(&lp);
+    adh_p2_sock_t b = lp_listen(&dp);
+    expect(a != ADH_P2_BAD_SOCK && b != ADH_P2_BAD_SOCK, "local play: two free ports found");
+    if (a != ADH_P2_BAD_SOCK) adh_p2_close_listener(a);
+    if (b != ADH_P2_BAD_SOCK) adh_p2_close_listener(b);
+    snprintf(spec, sizeof(spec), "127.0.0.1:%u,%u", (unsigned)lp, (unsigned)dp);
+    s_lp_ports[0] = lp;
+    s_lp_ports[1] = dp;
+    s_lp_freed_at_term = 0;
+    /* The runtime tells the player when its room opens and closes (#4747). */
+    const char *room_events = HLE_BUILD_ROOT "/local_play_room_events.txt";
+    remove(room_events);
+    hle_test_setenv("SR_BOOT_EVENT_FILE", room_events);
+    lp_run("1", spec, "127.0.0.1/8", 1);
+    hle_test_setenv("SR_BOOT_EVENT_FILE", NULL);
+    {
+        char text[512] = "";
+        FILE *ev = fopen(room_events, "rb");
+        size_t got = ev ? fread(text, 1u, sizeof(text) - 1u, ev) : 0u;
+        if (ev) fclose(ev);
+        text[got] = '\0';
+        const char *open_line = strstr(text, NK_LOCAL_PLAY_ROOM_OPEN_EVENT);
+        const char *closed_line = strstr(text, NK_LOCAL_PLAY_ROOM_CLOSED_EVENT);
+        expect(open_line && closed_line && open_line < closed_line &&
+               !strstr(open_line + 1, NK_LOCAL_PLAY_ROOM_OPEN_EVENT),
+               "local play: the room's open event comes once, before its closed event");
+        remove(room_events);
+    }
+    expect(nk_lan_host_listeners_opened() == opened + 2u,
+           "local play: SR_LOCAL_PLAY_HOST naming the server's address opens the two listeners");
+    expect(s_lp_connected,
+           "local play: the game's own client creates its group on its own host (CONNECTED)");
+    expect(s_lp_freed_at_term,
+           "local play: sceNetAdhocctlTerm stops the host and frees both ports");
+#ifdef _WIN32
+    WSACleanup();
+#endif
 }
 
 /* ---- D2 & D12.{2,3,4,5} regressions -------------------------------------------------------- */
@@ -16830,6 +17558,10 @@ static void d7_all39_main_fn(CpuState *cpu) {
     expect(mid2 > 0, "d7: MatchingCreate #2");
     for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_P2_OPT + i, (uint8_t)"STR2"[i]);
     MEM_W32(cpu->r[29], ADH_P2_OPT);
+    /* Start2 keeps its stack size rule (pspautotests net/adhoc/matching); Start has none. */
+    expect(adh_call_full(0xe8454c65u /* MatchingStart2 */, cpu->r[29], (uint32_t)mid2, 0x30u, 0x2000u, 1u,
+                         0x30u, 0u, 1u, 4u) == 0x80410815u,
+           "d7: MatchingStart2 with an input-thread stack size of 0 is STACKSIZE_TOO_SHORT");
     const uint32_t s2rc = adh_call_full(0xe8454c65u /* MatchingStart2 */, cpu->r[29],
                                         (uint32_t)mid2, 0x30u, 0x2000u, 1u,
                                         0x30u, 0x2000u, 1u, 4u);
@@ -18282,14 +19014,21 @@ static void ncf_offline_main_fn(CpuState *cpu) {
 
 static void test_netconf_adhoc_dialog(void) {
     extern void sr_hle_test_set_adhoc_transport(NkAdhocTransport *t);
-    /* Online play off. */
+    /* Online play off, even with a stale server. A numeric address would open the lobby
+     * socket during AdhocctlInit without waiting for a DNS worker. */
     uint32_t loaded_end = adh_fixture_begin();
-    hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+    hle_test_setenv("SR_ADHOC_ENABLED", "0");
+    hle_test_setenv("SR_ADHOC_SERVER", "127.0.0.1:27312");
     hle_net_reset();
     sr_hle_test_osk_slot_reset();
     s_ncf_done = 0;
+    const unsigned before = nk_relay_client_socket_attempts_for_test();
     adh_run(NCF_MAIN, ncf_offline_main_fn);
     expect(s_ncf_done, "netconf ad hoc offline: the fixture ran to its end");
+    expect(nk_relay_client_socket_attempts_for_test() == before,
+           "netconf ad hoc offline: Online play off never attempts a relay socket");
+    hle_test_setenv("SR_ADHOC_SERVER", NULL);
+    hle_test_setenv("SR_ADHOC_ENABLED", NULL);
     sr_hle_test_osk_slot_reset();
     adh_fixture_end(loaded_end);
 
@@ -21717,23 +22456,23 @@ static void test_savedata_empty_stick_and_broken_saves(void) {
         }
 
 #ifndef _WIN32
-        /* An encrypted save whose directory cannot be read. Root reads it anyway: skipped. */
-        if (geteuid() != 0) {
+        /* An encrypted save whose directory cannot be read (#2356, #3619). */
+        {
             snprintf(dir, sizeof(dir), "%s/PSP/SAVEDATA/NKLOCKEDSLOT", root);
             snprintf(path, sizeof(path), "%s/DATA.BIN", dir);
-            expect(sdt_plant_sfo(root, "NKLOCKEDSLOT", 0x41u) &&
-                       sdt_plant(root, "NKLOCKEDSLOT", "DATA.BIN", "CIPHER") && chmod(dir, 0) == 0,
-                   "an unreadable encrypted save is planted");
-            const uint32_t del = sdt_run(10u /* DELETE */, "NKLOCKED", "SLOT");
-            const uint32_t era = sdt_run(20u /* ERASE */, "NKLOCKED", "SLOT");
-            const uint32_t fil = sdt_files("NKLOCKED", "SLOT");
-            chmod(dir, 0755);
-            expect(del == 0x80110345u && era == 0x80110321u && fil == 0x80110305u &&
-                       sdt_read(path, text, sizeof(text)) && !strcmp(text, "CIPHER"),
-                   "an unreadable save directory is an access error for DELETE, ERASE and FILES, "
-                   "and its data is kept");
-        } else {
-            fprintf(stderr, "SKIP: unreadable-directory save fixture does not apply to root\n");
+            const int planted = sdt_plant_sfo(root, "NKLOCKEDSLOT", 0x41u) &&
+                                sdt_plant(root, "NKLOCKEDSLOT", "DATA.BIN", "CIPHER");
+            expect(planted, "an unreadable encrypted save is planted");
+            if (planted && sdt_lock_fixture(dir, 1)) {
+                const uint32_t del = sdt_run(10u /* DELETE */, "NKLOCKED", "SLOT");
+                const uint32_t era = sdt_run(20u /* ERASE */, "NKLOCKED", "SLOT");
+                const uint32_t fil = sdt_files("NKLOCKED", "SLOT");
+                chmod(dir, 0755);
+                expect(del == 0x80110345u && era == 0x80110321u && fil == 0x80110305u &&
+                           sdt_read(path, text, sizeof(text)) && !strcmp(text, "CIPHER"),
+                       "an unreadable save directory is an access error for DELETE, ERASE and "
+                       "FILES, and its data is kept");
+            }
         }
 #endif
     }
@@ -21745,11 +22484,11 @@ static const char *const k_sdt_member[6] = {
     "DATA.BIN", "PARAM.SFO", "ICON0.PNG", "ICON1.PMF", "PIC1.PNG", "SND0.AT3"
 };
 
-/* A SAVE of all six members of NKFAULTSLOT. Member i holds "<tag>-<name>"; PARAM.SFO carries
+/* A SAVE of all six members of <game><save>. Member i holds "<tag>-<name>"; PARAM.SFO carries
  * <tag> as its SAVEDATA_TITLE. */
-static uint32_t sdt_full_save(const char *tag) {
+static uint32_t sdt_full_save_as(const char *game, const char *save, const char *tag) {
     char text[64];
-    sdt_param(3u /* SAVE */, "NKFAULT", "SLOT", "DATA.BIN");
+    sdt_param(3u /* SAVE */, game, save, "DATA.BIN");
     fd_guest_copy(SDT_PARAM + 0x100u, tag, strlen(tag) + 1u);
     int n = snprintf(text, sizeof(text), "%s-DATA.BIN", tag);
     fd_guest_copy(SDT_BUF, text, (size_t)n);
@@ -21764,6 +22503,9 @@ static uint32_t sdt_full_save(const char *tag) {
     }
     return sr_savedata_execute(SDT_PARAM);
 }
+
+/* The same SAVE of NKFAULTSLOT. */
+static uint32_t sdt_full_save(const char *tag) { return sdt_full_save_as("NKFAULT", "SLOT", tag); }
 
 /* Member i: 1 = the whole OLD version, 2 = the whole NEW version, 0 = torn, missing or mixed. */
 static int sdt_member_state(const char *slot, int i) {
@@ -21784,11 +22526,14 @@ static int sdt_all(const char *slot, int v) {
     return 1;
 }
 
-/* A LOAD of the data file, which first settles the directory; its result. */
-static uint32_t sdt_fault_load(void) {
-    sdt_param(2u /* LOAD */, "NKFAULT", "SLOT", "DATA.BIN");
+/* A LOAD of the data file of <game><save>, which first settles the directory; its result. */
+static uint32_t sdt_load_as(const char *game, const char *save) {
+    sdt_param(2u /* LOAD */, game, save, "DATA.BIN");
     return sr_savedata_execute(SDT_PARAM);
 }
+
+/* The same LOAD of NKFAULTSLOT. */
+static uint32_t sdt_fault_load(void) { return sdt_load_as("NKFAULT", "SLOT"); }
 
 /* #3745: a SAVE counts against the card as sceIoWrite does. With an eight-cluster card (the test
  * seam) that another file fills to one free cluster, a six-member SAVE needs more: it fails with
@@ -21989,6 +22734,381 @@ static void test_savedata_commit_faults(void) {
                    "a data file named like a save's own file is refused with SAVE_PARAM");
         }
     }
+    sdt_root_end(root, old);
+}
+
+/* Every entry of a save directory, sorted, as "name size hash" lines: what a LOAD or SAVE that
+ * must change nothing is compared by. 0 when the directory cannot be read or does not fit. */
+static int sdt_cmp_names(const void *a, const void *b) {
+    return strcmp((const char *)a, (const char *)b);
+}
+
+static int sdt_dir_snapshot(const char *dir, char *out, size_t cap) {
+    char names[32][256];
+    size_t count = 0, used = 0;
+    DIR *d = opendir(dir);
+    if (!d || cap == 0u) {
+        if (d) closedir(d);
+        return 0;
+    }
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        const size_t name_len = strlen(de->d_name);
+        if (count == 32u || name_len >= sizeof(names[0])) {
+            closedir(d);
+            return 0;
+        }
+        memcpy(names[count++], de->d_name, name_len + 1u);
+    }
+    closedir(d);
+    qsort(names, count, sizeof(names[0]), sdt_cmp_names);
+    out[0] = 0;
+    for (size_t i = 0; i < count; i++) {
+        char path[800];
+        unsigned char buf[4096];
+        uint64_t hash = 1469598103934665603ull;
+        size_t size = 0, n;
+        const int path_len = snprintf(path, sizeof(path), "%s/%s", dir, names[i]);
+        if (path_len < 0 || (size_t)path_len >= sizeof(path)) return 0;
+        FILE *f = fopen(path, "rb");
+        if (!f) return 0;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+            for (size_t k = 0; k < n; k++) hash = (hash ^ buf[k]) * 1099511628211ull;
+            size += n;
+        }
+        fclose(f);
+        int w = snprintf(out + used, cap - used, "%s %zu %016llx\n", names[i], size,
+                         (unsigned long long)hash);
+        if (w < 0 || (size_t)w >= cap - used) return 0;
+        used += (size_t)w;
+    }
+    return 1;
+}
+
+/* The lines of a text file that are exactly `event` followed by " refused=<count>" (a CR before
+ * the newline allowed), and in *last the count the last of them carries (-1 when none does). */
+static int sdt_count_events_last(const char *path, const char *event, long *last) {
+    static const char key[] = " refused=";
+    char buf[16384];
+    *last = -1;
+    if (!sdt_read(path, buf, sizeof(buf))) return 0;
+    int n = 0;
+    const size_t len = strlen(event);
+    for (const char *at = buf; *at;) {
+        const size_t span = strcspn(at, "\n");
+        size_t end = span;
+        if (end > 0 && at[end - 1] == '\r') end--;
+        if (end > len + sizeof(key) - 1u && !memcmp(at, event, len) &&
+            !memcmp(at + len, key, sizeof(key) - 1u)) {
+            size_t k = len + sizeof(key) - 1u;
+            long count = 0;
+            while (k < end && at[k] >= '0' && at[k] <= '9' && count < 100000000L)
+                count = count * 10 + (at[k++] - '0');
+            if (k == end) {
+                n++;
+                *last = count;
+            }
+        }
+        at += span + (at[span] ? 1u : 0u);
+    }
+    return n;
+}
+
+static int sdt_count_events(const char *path, const char *event) {
+    long last;
+    return sdt_count_events_last(path, event, &last);
+}
+
+/* #4584: a power loss on FAT32 or exFAT, which do not order metadata, can leave a save directory
+ * recovery refuses: it keeps every file, and every later LOAD and SAVE of the slot fails with an
+ * access error the game can only show as a broken save. Here a SAVE stops part way (the fault
+ * seam fails that step and every later one, as a process that lost power), and the journal's
+ * directory entry is lost (removed by hand): a previous copy with no record. The run names the
+ * save once in its boot-event file, the file the player reads after the run, by the save's own
+ * folder name and never its host path, and names nothing about a save it can use; every file
+ * stays exactly as it was. Once the save works again (the folder is replaced, as a Restore on the
+ * Saves page does), the next recovery names it as recovered, once.
+ *
+ * MUTANT: sd_recover never calls sd_note_verdict -- no line names the refused save.
+ * MUTANT: sd_note_verdict names d->dir instead of its last component -- the line carries the
+ * host path. */
+static void test_savedata_recovery_refused_named(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_refused";
+    static const char events[] = HLE_BUILD_ROOT "/hle_savedata_refused.events";
+    static const char refused[] = "BOOT_EVENT phase=savedata_recovery_refused save=NKREFUSESLOT";
+    static const char recovered[] = "BOOT_EVENT phase=savedata_recovered save=NKREFUSESLOT";
+    char *old = sdt_root_begin(root);
+    const char *old_events_value = getenv("SR_BOOT_EVENT_FILE");
+    char *old_events = old_events_value ? (char *)malloc(strlen(old_events_value) + 1u) : NULL;
+    if (old_events) memcpy(old_events, old_events_value, strlen(old_events_value) + 1u);
+    char scan[512], slot[512], scan_journal[600], slot_journal[600], what[256];
+    snprintf(scan, sizeof(scan), "%s/PSP/SAVEDATA/NKREFUSESCAN", root);
+    snprintf(slot, sizeof(slot), "%s/PSP/SAVEDATA/NKREFUSESLOT", root);
+    snprintf(scan_journal, sizeof(scan_journal), "%s/.nakagawa-journal", scan);
+    snprintf(slot_journal, sizeof(slot_journal), "%s/.nakagawa-journal", slot);
+    hle_test_setenv("SR_BOOT_EVENT_FILE", NULL);
+    remove(events);
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+
+    /* Where the cut falls: the first step after which a stopped SAVE leaves its journal and a
+     * previous copy of a member, found on a slot of its own so the slot below is seen only once. */
+    expect(sdt_full_save_as("NKREFUSE", "SCAN", "OLDSAVE") == 0u && sdt_all(scan, 1),
+           "the scan slot's previous SAVE succeeds");
+    sr_savedata_test_fault(SDT_FAULT_ONCE, 1 << 30);            /* count the steps, fail none */
+    expect(sdt_full_save_as("NKREFUSE", "SCAN", "NEWSAVE") == 0u && sdt_all(scan, 2),
+           "an unfaulted SAVE over it succeeds");
+    const int total = sr_savedata_test_fault_ops();
+    sr_savedata_test_fault(SDT_FAULT_OFF, 0);
+    int cut = 0;
+    for (int k = 1; k <= total && !cut; k++) {
+        if (sdt_full_save_as("NKREFUSE", "SCAN", "OLDSAVE") != 0u) break;
+        sr_savedata_test_fault(SDT_FAULT_FROM, k);
+        (void)sdt_full_save_as("NKREFUSE", "SCAN", "NEWSAVE");
+        sr_savedata_test_fault(SDT_FAULT_OFF, 0);
+        char prev[600];
+        snprintf(prev, sizeof(prev), "%s/.nakagawa-prev-DATA.BIN", scan);
+        if (nk_platform_file_exists(scan_journal) && nk_platform_file_exists(prev)) cut = k;
+        (void)sdt_load_as("NKREFUSE", "SCAN");                   /* settle it for the next step */
+    }
+    snprintf(what, sizeof(what), "a SAVE stopped at some step of %d leaves its journal and the "
+             "data file's previous copy (step %d)", total, cut);
+    expect(cut > 0, what);
+
+    /* The power loss on the slot under test, with the run's boot-event file set from the start:
+     * the SAVE stops at the cut, then the file system loses the journal's directory entry. */
+    hle_test_setenv("SR_BOOT_EVENT_FILE", events);
+    expect(sdt_full_save_as("NKREFUSE", "SLOT", "OLDSAVE") == 0u && sdt_all(slot, 1) &&
+               sdt_load_as("NKREFUSE", "SLOT") == 0u && !strcmp(sdt_loaded(), "OLDSAVE-DATA.BIN"),
+           "the slot's previous SAVE and its LOAD succeed");
+    expect(sdt_count_events(events, refused) == 0 && !sdt_file_has(events, "savedata_recover"),
+           "a save the runtime can use is named nowhere in the boot events");
+    if (cut > 0) {
+        sr_savedata_test_fault(SDT_FAULT_FROM, cut);
+        (void)sdt_full_save_as("NKREFUSE", "SLOT", "NEWSAVE");
+        sr_savedata_test_fault(SDT_FAULT_OFF, 0);
+    }
+    expect(remove(slot_journal) == 0, "the stopped SAVE left its journal, whose entry is then lost");
+    static char before[8192], after[8192];
+    expect(sdt_dir_snapshot(slot, before, sizeof(before)) &&
+               strstr(before, ".nakagawa-prev-DATA.BIN") != NULL,
+           "the slot holds a previous copy with no transaction record");
+
+    const uint32_t load1 = sdt_load_as("NKREFUSE", "SLOT");
+    const uint32_t save1 = sdt_full_save_as("NKREFUSE", "SLOT", "NEWSAVE");
+    const uint32_t load2 = sdt_load_as("NKREFUSE", "SLOT");
+    snprintf(what, sizeof(what), "every LOAD of the refused slot fails closed (0x%08x, 0x%08x) and "
+             "a SAVE over it is refused (0x%08x)", (unsigned)load1, (unsigned)load2, (unsigned)save1);
+    expect(load1 == 0x80110305u && load2 == 0x80110305u && save1 == 0x80110385u, what);
+    expect(sdt_dir_snapshot(slot, after, sizeof(after)) && !strcmp(before, after),
+           "and every file in the slot is left exactly as it was");
+    snprintf(what, sizeof(what), "the run names the refused save once in its boot-event file (%d)",
+             sdt_count_events(events, refused));
+    expect(sdt_count_events(events, refused) == 1, what);
+    expect(!sdt_file_has(events, "hle_savedata_refused") && !sdt_file_has(events, "PSP/SAVEDATA") &&
+               !sdt_file_has(events, "save=NKREFUSESCAN"),
+           "by the save's folder name, never its host path, and only the save that stays refused");
+    expect(sdt_count_events(events, recovered) == 0, "and does not name it as recovered");
+
+    /* The refusal belongs to that one save. With NKREFUSESLOT still refused, another save of the
+     * same game, in the same run, saves, loads and saves over itself, and is named nowhere; the
+     * refused save still fails its own LOAD and SAVE with the same codes, and not one of its
+     * files has changed.
+     *
+     * MUTANT: a refusal refuses every later recovery of any save (a latch) -- the healthy save
+     * fails.
+     * MUTANT: a LOAD whose recovery is refused returns 0 (the error swallowed) -- the refused
+     * LOAD succeeds. */
+    {
+        char good[512];
+        snprintf(good, sizeof(good), "%s/PSP/SAVEDATA/NKREFUSEGOOD", root);
+        const uint32_t good_save1 = sdt_full_save_as("NKREFUSE", "GOOD", "OLDSAVE");
+        const int good_old = sdt_all(good, 1);
+        const uint32_t good_load1 = sdt_load_as("NKREFUSE", "GOOD");
+        const int good_loaded_old = !strcmp(sdt_loaded(), "OLDSAVE-DATA.BIN");
+        const uint32_t good_save2 = sdt_full_save_as("NKREFUSE", "GOOD", "NEWSAVE");
+        const int good_new = sdt_all(good, 2);
+        const uint32_t good_load2 = sdt_load_as("NKREFUSE", "GOOD");
+        const int good_loaded_new = !strcmp(sdt_loaded(), "NEWSAVE-DATA.BIN");
+        snprintf(what, sizeof(what), "with NKREFUSESLOT still refused, another save saves (0x%08x, "
+                 "0x%08x) and loads what it saved (0x%08x, 0x%08x)", (unsigned)good_save1,
+                 (unsigned)good_save2, (unsigned)good_load1, (unsigned)good_load2);
+        expect(good_save1 == 0u && good_old && good_load1 == 0u && good_loaded_old &&
+                   good_save2 == 0u && good_new && good_load2 == 0u && good_loaded_new,
+               what);
+        expect(!sdt_file_has(events, "save=NKREFUSEGOOD"),
+               "and that healthy save is named nowhere in the boot events");
+        const uint32_t load3 = sdt_load_as("NKREFUSE", "SLOT");
+        const uint32_t save2 = sdt_full_save_as("NKREFUSE", "SLOT", "NEWSAVE");
+        snprintf(what, sizeof(what), "the refused save still fails its own LOAD (0x%08x) and SAVE "
+                 "(0x%08x)", (unsigned)load3, (unsigned)save2);
+        expect(load3 == 0x80110305u && save2 == 0x80110385u, what);
+        expect(sdt_dir_snapshot(slot, after, sizeof(after)) && !strcmp(before, after),
+               "and every file in it is still exactly as it was");
+        expect(sdt_count_events(events, refused) == 1 && sdt_count_events(events, recovered) == 0,
+               "and it is still named once, as refused");
+    }
+
+    /* The save works again: the folder is replaced by a whole save, as a Restore does. */
+    nk_platform_remove_tree(slot, NULL);
+    expect(sdt_full_save_as("NKREFUSE", "SLOT", "OLDSAVE") == 0u && sdt_all(slot, 1) &&
+               sdt_load_as("NKREFUSE", "SLOT") == 0u,
+           "a replaced slot saves and loads again");
+    expect(sdt_count_events(events, recovered) == 1 && sdt_count_events(events, refused) == 1,
+           "the next recovery names the save as recovered, once");
+
+    /* A LOAD that works is no proof that saving works again. A stage file with no record that
+     * recovery cannot remove (the fault seam fails every delete, as when another program holds
+     * the file) is tolerated by a LOAD's recovery and refused by a SAVE's. The run names the
+     * save at the refused SAVE, does not name it as recovered at the LOAD that works beside it,
+     * and names it as recovered once the stage file is gone.
+     *
+     * MUTANT: sd_note_verdict ignores what the LOAD's recovery left unfinished -- the LOAD
+     * names the save as recovered while every SAVE of it is still refused. */
+    {
+        static const char held_refused[] =
+            "BOOT_EVENT phase=savedata_recovery_refused save=NKREFUSEHELD";
+        static const char held_recovered[] = "BOOT_EVENT phase=savedata_recovered save=NKREFUSEHELD";
+        char held[512], stage[600];
+        snprintf(held, sizeof(held), "%s/PSP/SAVEDATA/NKREFUSEHELD", root);
+        snprintf(stage, sizeof(stage), "%s/.nakagawa-stage-DATA.BIN", held);
+        expect(sdt_full_save_as("NKREFUSE", "HELD", "OLDSAVE") == 0u && sdt_all(held, 1),
+               "the held slot's first SAVE succeeds");
+        FILE *f = fopen(stage, "wb");
+        const int wrote = f != NULL && fputs("stray", f) >= 0;
+        expect(f != NULL && fclose(f) == 0 && wrote, "a stage file with no record is left in it");
+        sr_savedata_test_fault(SDT_FAULT_FROM, 1);               /* every delete fails */
+        const uint32_t held_save = sdt_full_save_as("NKREFUSE", "HELD", "NEWSAVE");
+        const uint32_t held_load = sdt_load_as("NKREFUSE", "HELD");
+        sr_savedata_test_fault(SDT_FAULT_OFF, 0);
+        snprintf(what, sizeof(what), "with the stage file held, the SAVE is refused (0x%08x) and the "
+                 "LOAD works (0x%08x)", (unsigned)held_save, (unsigned)held_load);
+        expect(held_save == 0x80110385u && held_load == 0u &&
+                   !strcmp(sdt_loaded(), "OLDSAVE-DATA.BIN") && nk_platform_file_exists(stage),
+               what);
+        snprintf(what, sizeof(what), "the refused SAVE names the save (%d), and the LOAD that works "
+                 "does not name it as recovered (%d)", sdt_count_events(events, held_refused),
+                 sdt_count_events(events, held_recovered));
+        expect(sdt_count_events(events, held_refused) == 1 &&
+                   sdt_count_events(events, held_recovered) == 0,
+               what);
+        expect(sdt_load_as("NKREFUSE", "HELD") == 0u && !nk_platform_file_exists(stage) &&
+                   sdt_count_events(events, held_recovered) == 1,
+               "once recovery removes the stage file, the save is named as recovered, once");
+        expect(sdt_full_save_as("NKREFUSE", "HELD", "NEWSAVE") == 0u && sdt_all(held, 2) &&
+                   sdt_count_events(events, held_refused) == 1,
+               "and it saves again");
+    }
+
+    hle_test_setenv("SR_BOOT_EVENT_FILE", old_events);
+    free(old_events);
+    remove(events);
+    sdt_root_end(root, old);
+}
+
+/* A SAVE of <game><save>, then a commit record no recovery can read written into it: every
+ * later LOAD of it is refused until the record goes. 1 when both worked. */
+static int sdt_refusable_save(const char *root, const char *game, const char *save, char *commit,
+                              size_t commit_size) {
+    static const char damaged[] = "damaged";
+    const int n = snprintf(commit, commit_size, "%s/PSP/SAVEDATA/%s%s/.nakagawa-commit", root, game,
+                           save);
+    return n > 0 && (size_t)n < commit_size && sdt_full_save_as(game, save, "OLDSAVE") == 0u &&
+           sdt_write(commit, damaged, sizeof(damaged) - 1u);
+}
+
+/* #4584: the run's record of refused saves keeps each folder apart and keeps every one of them.
+ * Two folders whose names differ only in a byte the event escapes (a space, '=') are named
+ * apart, so recovering one leaves the other refused in the player's eyes; and 40 refused folders,
+ * more than the fixed table the record first had, are each named as recovered when they work
+ * again. The count each line carries is how many are refused after it, back where it started at
+ * the end.
+ *
+ * MUTANT: the event writes such a byte as '?' -- the two folders share a name, and recovering
+ * one takes the other off the player's list.
+ * MUTANT: the record holds 32 folders -- the 33rd onwards are never named as recovered. */
+static void test_savedata_refused_names_kept_apart(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_refused_apart";
+    static const char events[] = HLE_BUILD_ROOT "/hle_savedata_refused_apart.events";
+    static const char *const probe_save[2] = {" B", "=B"};
+    static const char *const probe_refused[2] = {
+        "BOOT_EVENT phase=savedata_recovery_refused save=NKPROBEA%20B",
+        "BOOT_EVENT phase=savedata_recovery_refused save=NKPROBEA%3DB"};
+    static const char *const probe_recovered[2] = {
+        "BOOT_EVENT phase=savedata_recovered save=NKPROBEA%20B",
+        "BOOT_EVENT phase=savedata_recovered save=NKPROBEA%3DB"};
+    enum { MANY = 40 };
+    char *old = sdt_root_begin(root);
+    const char *old_events_value = getenv("SR_BOOT_EVENT_FILE");
+    char *old_events = old_events_value ? (char *)malloc(strlen(old_events_value) + 1u) : NULL;
+    if (old_events) memcpy(old_events, old_events_value, strlen(old_events_value) + 1u);
+    remove(events);
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    hle_test_setenv("SR_BOOT_EVENT_FILE", events);
+    char what[256], commit[2][600], many_commit[MANY][600], save[8], event[160];
+    long first = -1, last = -1;
+
+    for (int i = 0; i < 2; i++) {
+        expect(sdt_refusable_save(root, "NKPROBEA", probe_save[i], commit[i], sizeof(commit[i])),
+               "a save whose name holds a space or '=' is made, then its commit record damaged");
+        expect(sdt_load_as("NKPROBEA", probe_save[i]) == 0x80110305u, "and its LOAD is refused");
+    }
+    const int probe0 = sdt_count_events_last(events, probe_refused[0], &first);
+    const int probe1 = sdt_count_events_last(events, probe_refused[1], &last);
+    snprintf(what, sizeof(what), "the two folders are named apart (%d, %d), and the count rises by "
+             "one (%ld, %ld)", probe0, probe1, first, last);
+    expect(probe0 == 1 && probe1 == 1 && first >= 1 && last == first + 1, what);
+    const long base = first - 1;   /* what other saves of this run left refused */
+    expect(remove(commit[0]) == 0 && sdt_load_as("NKPROBEA", probe_save[0]) == 0u &&
+               sdt_load_as("NKPROBEA", probe_save[1]) == 0x80110305u,
+           "with the first folder's record gone it loads again, and the second is still refused");
+    const int back0 = sdt_count_events_last(events, probe_recovered[0], &last);
+    const int back1 = sdt_count_events(events, probe_recovered[1]);
+    snprintf(what, sizeof(what), "only the first is named as recovered (%d, %d), with one left "
+             "refused (%ld)", back0, back1, last);
+    expect(back0 == 1 && back1 == 0 && last == base + 1, what);
+
+    int refused_ok = 1, recovered_ok = 1;
+    for (int i = 0; i < MANY; i++) {
+        const int n = snprintf(save, sizeof(save), "%02d", i);
+        if (n <= 0 || (size_t)n >= sizeof(save) ||
+            !sdt_refusable_save(root, "NKMANY", save, many_commit[i], sizeof(many_commit[i])) ||
+            sdt_load_as("NKMANY", save) != 0x80110305u)
+            refused_ok = 0;
+    }
+    expect(refused_ok, "forty more saves are made and every one of their LOADs is refused");
+    for (int i = 0; i < MANY; i++) {
+        const int n = snprintf(save, sizeof(save), "%02d", i);
+        if (n <= 0 || (size_t)n >= sizeof(save) || remove(many_commit[i]) != 0 ||
+            sdt_load_as("NKMANY", save) != 0u)
+            recovered_ok = 0;
+    }
+    expect(recovered_ok, "and once their records go, every one of them loads again");
+    int named = 0, counted = 0;
+    for (int i = 0; i < MANY; i++) {
+        int n = snprintf(event, sizeof(event),
+                         "BOOT_EVENT phase=savedata_recovery_refused save=NKMANY%02d", i);
+        if (n > 0 && (size_t)n < sizeof(event) &&
+            sdt_count_events_last(events, event, &last) == 1 && last == base + 2 + i)
+            counted++;
+        n = snprintf(event, sizeof(event), "BOOT_EVENT phase=savedata_recovered save=NKMANY%02d", i);
+        if (n > 0 && (size_t)n < sizeof(event) &&
+            sdt_count_events_last(events, event, &last) == 1 && last == base + MANY - i)
+            named++;
+    }
+    snprintf(what, sizeof(what), "each of the forty is named refused once as the count rises (%d) "
+             "and recovered once as it falls back (%d)", counted, named);
+    expect(counted == MANY && named == MANY, what);
+
+    expect(remove(commit[1]) == 0 && sdt_load_as("NKPROBEA", probe_save[1]) == 0u &&
+               sdt_count_events_last(events, probe_recovered[1], &last) == 1 && last == base,
+           "the second folder, repaired last, is named as recovered, and the count is back");
+
+    hle_test_setenv("SR_BOOT_EVENT_FILE", old_events);
+    free(old_events);
+    remove(events);
     sdt_root_end(root, old);
 }
 
@@ -27530,14 +28650,14 @@ static void test_first_run_time_zone_comes_from_the_host(void) {
      * contents are unknown, so the host's zone is not seeded, the file is not moved aside, and no
      * flush writes over it; once it can be read it loads as saved (audit 2026-11-17, F-e01db03a
      * review). Windows holds it open without sharing; POSIX takes away its read permission, which
-     * root ignores, so root skips the case. */
+     * root, and a filesystem that ignores mode bits, do not honour: the case says so and skips. */
     {
         static const char saved[] =
             "{\"schema\": \"nakagawa.psp-system-registry-overlay\", \"schema_version\": 1, \"categories\": [],"
             " \"keys\": [{\"category\": \"/CONFIG/DATE\", \"name\": \"time_zone_offset\", \"type\": \"int\","
             " \"value_hex\": \"1c020000\"}, {\"category\": \"/CONFIG/DATE\", \"name\": \"summer_time\","
             " \"type\": \"int\", \"value_hex\": \"00000000\"}]}";
-        int locked = 0, skipped = 0;
+        int locked;
         sysreg_scratch_clean();
         sysreg_write_file(SYSREG_SCRATCH_FILE, saved, strlen(saved));
         hle_test_setenv("SR_HOST_TIME_ZONE", "60,1");
@@ -27547,13 +28667,9 @@ static void test_first_run_time_zone_comes_from_the_host(void) {
         HANDLE held = CreateFileA(SYSREG_SCRATCH_FILE, GENERIC_READ, 0u, NULL, OPEN_EXISTING,
                                   FILE_ATTRIBUTE_NORMAL, NULL);
         locked = held != INVALID_HANDLE_VALUE;
+        if (!locked) expect(0, "the unreadable-overlay case can make the overlay unreadable");
 #else
-        if (geteuid() != 0) {
-            locked = chmod(SYSREG_SCRATCH_FILE, 0) == 0;
-        } else {
-            skipped = 1;
-            fprintf(stderr, "SKIP: the unreadable-overlay case does not apply to root\n");
-        }
+        locked = sdt_lock_fixture(SYSREG_SCRATCH_FILE, 0);
 #endif
         if (locked) {
             uint32_t r = 0u;
@@ -27579,8 +28695,6 @@ static void test_first_run_time_zone_comes_from_the_host(void) {
             free(kept);
             sysreg_restart();
             rtc_expect_profile(540, 0u, 540, "the overlay that could not be read loads once it can");
-        } else if (!skipped) {
-            expect(0, "the unreadable-overlay case can make the overlay unreadable");
         }
         hle_test_setenv("SR_HOST_TIME_ZONE", NULL);
     }
@@ -30210,6 +31324,141 @@ static void test_archive_discovery_skips_unpack_folders_only(void) {
         snprintf(dir, sizeof dir, "%s%s", base, s_xb_unpack_dirs[i]);
         rmdir(dir);
     }
+}
+
+/* 2c-bis. #4813: Windows discovery opens archives on several threads (Defender scans each
+ * one it has no verdict for as it is opened, about 10 ms, so one at a time cost 13-25 s
+ * for a staged title) and then mounts them in sorted order on one thread. The index, the
+ * winner of a duplicate member and the refusal on a bad archive stay what mounting one at
+ * a time gave. POSIX opens them in turn and must give the same results. */
+static void test_archive_discovery_parallel_open_keeps_order(void) {
+    enum { PARALLEL_ARCHIVES = 64 };
+    char scratch[MAX_PATH], base[MAX_PATH + 40], good[MAX_PATH + 48], bad[MAX_PATH + 48];
+    expect(hle_scratch_root(scratch, sizeof scratch), "the parallel-open fixture has a scratch root");
+    nk_platform_mkdir_p(HLE_BUILD_ROOT);
+    snprintf(base, sizeof base, "%s/xb_parallel_%lu", scratch, (unsigned long)getpid());
+    snprintf(good, sizeof good, "%s/good", base);
+    snprintf(bad, sizeof bad, "%s/bad", base);
+    int made = nk_platform_mkdir_p(good) && nk_platform_mkdir_p(bad);
+    for (unsigned i = 0; made && i < PARALLEL_ARCHIVES; i++) {
+        char relative[64], member[64], body[32];
+        /* Two archives, early and late in sorted order, carry the same member. */
+        if (i == 5u || i == 60u) snprintf(member, sizeof member, "data/dup.to");
+        else snprintf(member, sizeof member, "data/p/m%03u.to", i);
+        snprintf(body, sizeof body, "body-%03u", i);
+        snprintf(relative, sizeof relative, "/good/a%03u.xb", i);
+        made = xb_unpack_write_archive(base, relative, member, body);
+        if (made && i != 30u) {
+            snprintf(relative, sizeof relative, "/bad/a%03u.xb", i);
+            made = xb_unpack_write_archive(base, relative, member, body);
+        }
+    }
+    char broken[MAX_PATH + 64];
+    snprintf(broken, sizeof broken, "%s/a030.xb", bad);
+    const uint8_t truncated[] = { 0x78, 0x65, 0x00, 0x01, 0x01, 0x00, 0x00 };
+    FILE *file = made ? fopen(broken, "wb") : NULL;
+    made = file != NULL && fwrite(truncated, 1u, sizeof truncated, file) == sizeof truncated;
+    if (file) made = fclose(file) == 0 && made;
+    expect(made, "the parallel-open fixture was created");
+
+    /* Forced 4 threads (opens overlap); forced 1 (one at a time, the fallback); 4 threads with
+     * no helper able to start; 4 threads where the 10th archive's parallel open fails as out of
+     * memory (every archive opened ahead is closed and the rest, 55, opened again, mount one at
+     * a time after the 9 earlier mounts); and 4 threads where adding the 10th archive to the
+     * index fails on a name copy after the index has grown (the index is emptied and all 64 are
+     * mounted again one at a time). Each gives the same READY index and the same winner of the
+     * duplicate member. POSIX discovery opens in turn and has none of these seams. */
+    static const struct {
+        int threads, fail_open, fail_adopt, no_helpers;
+        unsigned long long opens;
+        const char *name;
+    } modes[] = {
+        { 4, 0, 0, 0, PARALLEL_ARCHIVES, "4 threads" },
+        { 1, 0, 0, 0, PARALLEL_ARCHIVES, "one at a time" },
+        { 4, 0, 0, 1, PARALLEL_ARCHIVES, "4 threads, no helper started" },
+        { 4, 10, 0, 0, PARALLEL_ARCHIVES - 1u + 55u, "4 threads, open 10 failed" },
+        { 4, 0, 10, 0, PARALLEL_ARCHIVES * 2u, "4 threads, mount 10 failed" },
+    };
+    for (size_t m = 0; m < sizeof modes / sizeof modes[0]; m++) {
+        char what[160];
+        prewarm_env_restore();
+        hle_test_setenv("SR_DATAROOT", good);
+        sr_hle_test_data_reset(0);
+        sr_hle_test_data_archive_open_pace(3);
+        sr_hle_test_data_archive_open_threads(modes[m].threads, modes[m].fail_open);
+        sr_hle_test_data_archive_open_faults(modes[m].no_helpers);
+#ifdef _WIN32
+        sr_archive_vfs_test_fail_adopt(modes[m].fail_adopt);
+#endif
+        nk_xb_test_reset_lazy_path_calls();
+        snprintf(what, sizeof what, "%s: a root of 64 archives reaches READY", modes[m].name);
+        expect(sr_host_data_prepare() == SR_DATA_TEST_STATE_READY, what);
+        snprintf(what, sizeof what, "%s: every archive's member is in the index", modes[m].name);
+        expect(sr_hle_test_data_entry_count() == PARALLEL_ARCHIVES, what);
+        snprintf(what, sizeof what, "%s: each archive is opened once, and again only after a "
+                 "takeover", modes[m].name);
+#ifdef _WIN32
+        expect(nk_xb_test_lazy_path_calls() == modes[m].opens, what);
+#else
+        expect(nk_xb_test_lazy_path_calls() == PARALLEL_ARCHIVES, what);  /* POSIX opens in turn */
+#endif
+#ifdef _WIN32
+        long helpers = 0, held = 0, retry_mounts = 0, retry_capacity = 0;
+        sr_hle_test_data_archive_open_stats(&helpers, &held, &retry_mounts, &retry_capacity);
+        bool parallel = modes[m].threads > 1 && !modes[m].no_helpers;
+        snprintf(what, sizeof what, "%s: helper threads started only when asked and able "
+                 "(otherwise the overlap below is not tested)", modes[m].name);
+        expect(parallel ? helpers >= 1 : helpers == 0, what);
+        snprintf(what, sizeof what, "%s: Windows discovery opens archives side by side only "
+                 "with helpers", modes[m].name);
+        expect(parallel ? sr_hle_test_data_archive_opens_peak() >= 2
+                        : sr_hle_test_data_archive_opens_peak() < 2, what);
+        snprintf(what, sizeof what, "%s: the one-at-a-time mount takes over only after a "
+                 "failure, holding none of the archives opened ahead", modes[m].name);
+        expect((modes[m].fail_open || modes[m].fail_adopt) ? held == 0 : held == -1, what);
+        snprintf(what, sizeof what, "%s: after a failed open the takeover keeps the 9 earlier "
+                 "mounts; after a failed mount it starts from an emptied index", modes[m].name);
+        expect(modes[m].fail_adopt ? retry_mounts == 0 && retry_capacity == 0
+               : modes[m].fail_open ? retry_mounts == 9 && retry_capacity > 0
+                                    : retry_mounts == -1, what);
+#endif
+        snprintf(what, sizeof what, "%s: the first archive in sorted order still wins a duplicate "
+                 "member", modes[m].name);
+        expect(hle_archive_route_file_matches("disc0:/PSP_GAME/USRDIR/data/dup.to", "body-005"),
+               what);
+        snprintf(what, sizeof what, "%s: members from the first, middle and last archives are "
+                 "served from their own archive", modes[m].name);
+        expect(hle_archive_route_file_matches("disc0:/PSP_GAME/USRDIR/data/p/m000.to", "body-000") &&
+                   hle_archive_route_file_matches("disc0:/PSP_GAME/USRDIR/data/p/m009.to",
+                                                  "body-009") &&
+                   hle_archive_route_file_matches("disc0:/PSP_GAME/USRDIR/data/p/m031.to",
+                                                  "body-031") &&
+                   hle_archive_route_file_matches("disc0:/PSP_GAME/USRDIR/data/p/m063.to",
+                                                  "body-063"),
+               what);
+    }
+
+    hle_test_setenv("SR_DATAROOT", bad);
+    sr_hle_test_data_reset(0);
+    sr_hle_test_data_archive_open_pace(3);
+    sr_hle_test_data_archive_open_threads(4, 0);
+    expect(sr_host_data_prepare() == SR_DATA_TEST_STATE_FAILED,
+           "a malformed archive among 64 still fails the archive route closed");
+    expect(sr_hle_test_data_state() == SR_DATA_TEST_STATE_FAILED,
+           "the malformed archive among many leaves no READY index");
+
+    prewarm_env_restore();
+    sr_hle_test_data_reset(0);
+    for (unsigned i = 0; i < PARALLEL_ARCHIVES; i++) {
+        char path[MAX_PATH + 64];
+        snprintf(path, sizeof path, "%s/a%03u.xb", good, i);
+        nk_remove_utf8(path);
+        snprintf(path, sizeof path, "%s/a%03u.xb", bad, i);
+        nk_remove_utf8(path);
+    }
+    rmdir(good);
+    rmdir(bad);
+    rmdir(base);
 }
 
 /* 2d. A directory that vanishes between archive discovery pushing it and opening it (a
@@ -52571,6 +53820,8 @@ static void test_impose_language_mode_pair(void) {
 #define NID_SAS_SET_SIMPLE     0xcbcd4f79u
 #define NID_SAS_SET_NOISE      0xb7660a23u
 #define NID_SAS_REV_TYPE       0x33d4ab37u
+#define NID_SAS_REV_EVOL       0xd5a229c9u
+#define NID_SAS_REV_VON        0xf983b186u
 #define SAS_ERROR_ADDRESS      0x80420005u
 #define SAS_ERROR_VOICE_INDEX  0x80420010u
 #define SAS_ERROR_ADSR_MODE    0x80420013u
@@ -53836,6 +55087,73 @@ static void sas_with_mix_note_voice(CpuState *cpu, uint32_t core, uint32_t vag) 
 static uint32_t sas_with_mix_note_call(CpuState *cpu, uint32_t core, uint32_t out, int32_t left, int32_t right) {
     cpu->r[4] = core; cpu->r[5] = out; cpu->r[6] = (uint32_t)left; cpu->r[7] = (uint32_t)right;
     return sr_syscall(cpu, NID_SAS_CORE_WITH_MIX);
+}
+
+/* Capture each setter separately so a late note cannot pass for the first active request. A
+ * note names the missing reverb and what the output mode carries instead (`text`). */
+static void sas_check_reverb_text(CpuState *cpu, uint32_t core, uint32_t nid, uint32_t a1, uint32_t a2,
+                                  uint32_t result, int notes, const char *text, const char *description) {
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    char log[2048];
+    cpu->r[4] = core; cpu->r[5] = a1; cpu->r[6] = a2;
+    if (!hle_data_stderr_capture_begin(&capture, &saved_fd)) {
+        expect(0, "SAS reverb: capture stderr for the setter");
+        return;
+    }
+    uint32_t rc = sr_syscall(cpu, nid);
+    (void)hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+    expect(rc == result && count_occurrences(log, "SAS_REVERB_UNMODELED") == notes &&
+           (!notes || (strstr(log, "SAS reverb is not played yet") && strstr(log, text))), description);
+}
+
+static void sas_check_reverb_call(CpuState *cpu, uint32_t core, uint32_t nid, uint32_t a1, uint32_t a2,
+                                  uint32_t result, int notes, const char *description) {
+    sas_check_reverb_text(cpu, core, nid, a1, a2, result, notes, "You hear the original sound.",
+                          description);
+}
+
+static void test_sas_reverb_first_active_request(void) {
+    CpuState cpu;
+    const uint32_t core = 0x08030000u;
+    reset_fixture(); sr_hle_init();
+
+    sas_test_init(&cpu, core, 0);
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 0, 1, 0, 0, "SAS reverb: type off stays quiet");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 9, 0, 0x80420020u, 0, "SAS reverb: invalid type rejected");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 0, 0, 0, 1, "SAS reverb: RevType activates right only");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 0, 0, 0, 0, "SAS reverb: repeated type stays quiet");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_VON, 1, 0, 0, 0, "SAS reverb: disable wet output");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_VON, 1, 1, 0, 0, "SAS reverb: reactivation stays quiet");
+
+    /* LoadExec resets the guest's audio state within the same run. Do not use
+     * sas_test_init here: its test-only reset starts a new set of notes. */
+    sr_hle_loadexec_reset_guest_state();
+    cpu.r[7] = 0; cpu.r[8] = 44100;
+    sas_check_reverb_call(&cpu, core, NID_SAS_INIT, SAS_TEST_GRAIN, 32, 0, 0, "SAS reverb: init after LoadExec");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 1, 0, 0, 0, "SAS reverb: same run after LoadExec stays quiet");
+
+    sas_test_init(&cpu, core, 0);
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_VON, 1, 0, 0, 0, "SAS reverb: request dry only");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 8, 0, 0, 0, "SAS reverb: wet disabled stays quiet");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_VON, 0, 1, 0, 1, "SAS reverb: RevVON activates wet only");
+
+    sas_test_init(&cpu, core, 0);
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 0, 0, 0, 0, "SAS reverb: mute both sides");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 1, 0, 0, 0, "SAS reverb: zero wet volumes stay quiet");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 1, 0x1001, 0x80420023u, 0,
+                          "SAS reverb: invalid wet volume rejected without a note");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 1, 0, 0, 1, "SAS reverb: RevEVOL activates left only");
+
+    /* Four-channel output asks for the effect too (#4575): the note says the sends come
+     * without reverb, and changing the output mode afterwards does not repeat it. */
+    sas_test_init(&cpu, core, 1);
+    sas_check_reverb_text(&cpu, core, NID_SAS_REV_TYPE, 2, 0, 0, 1,
+                          "Four-channel output gives the game its effect sends without reverb.",
+                          "SAS reverb: four-channel output reports the missing reverb");
+    sas_check_reverb_call(&cpu, core, NID_SAS_SET_OUTPUTMODE, 0, 0, 0, 0, "SAS reverb: switching to stereo stays quiet");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 3, 0, 0, 0, "SAS reverb: stereo after the note stays quiet");
+    sr_hle_test_sas_reset();
 }
 
 static void test_sas_core_with_mix_reports_each_refusal_once(void) {
@@ -58749,6 +60067,134 @@ static void test_kernel_import_sweep_memory_blocks_and_sdk_alias(void) {
            "sceKernelSetCompiledSdkVersion370 updates shared SDK-version state");
 }
 
+/* #4614: Gran Turismo holds more than 256 memory blocks at once, most of them small High blocks,
+ * and kept retrying the next one, which the runtime refused with 0x800200D9 once its 256 block
+ * records were live, behind a dark screen. A PSP keeps its block records in kernel memory; the
+ * runtime's host table has to hold far more blocks than a game does. 600 live blocks, High as the game takes them and every eighth Low, allocate at
+ * addresses that do not overlap, and freeing them gives the partition back. A request past the
+ * table stops the run by name (counted here) and never answers with a PSP error code, because how
+ * many blocks a PSP allows and what it returns past that are not measured.
+ *
+ * MUTANT: HLE_MAX_PARTITION_BLOCKS back to 256 -- the 257th block stops the run by name (before
+ *   #4614 the memory-block table refused it with 0x80020190 here, the partition table in the game).
+ * MUTANT: memory_block_records_full_stop returns HLE_KERNEL_ERROR_MEMBLOCK_ALLOC_FAILED -- no stop
+ *   is counted past the table. */
+static void test_memory_blocks_past_256_live(void) {
+    extern void sr_hle_test_partition_reset(void);
+    extern uint32_t sr_hle_test_partition_bump_top(void);
+    enum { NLIVE = 600, BLOCK = 0x500 };
+    static uint32_t uids[NLIVE], addrs[NLIVE];
+    const uint32_t addr_out = FIXTURE_LOW_RAM(0x00280004u);
+    const uint32_t name = FIXTURE_LOW_RAM(0x00280010u);
+    reset_fixture();
+    s_fixture_loaded_end = 0x08a00000u;   /* a main image in user RAM, as a game's is */
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    title_hle_write_cstr(name, "test");
+    const uint32_t top_before = sr_hle_test_partition_bump_top();
+    const uint32_t NID_TOTAL_FREE = 0xf919f628u;
+    CpuState free_cpu;
+    memset(&free_cpu, 0, sizeof(free_cpu));
+    const uint32_t total_before = sr_syscall(&free_cpu, NID_TOTAL_FREE);
+
+    int all_allocated = 1;
+    for (int i = 0; i < NLIVE; i++) {
+        const uint32_t type = (i % 8 == 7) ? 0u : 1u;
+        uids[i] = memblock_alloc(name, type, BLOCK, 0u);
+        addrs[i] = uids[i] < 0x80000000u ? memblock_addr(uids[i], addr_out) : 0u;
+        if (addrs[i] == 0u) {
+            if (all_allocated)
+                fprintf(stderr, "  block %d of type %u: 0x%08x\n", i + 1, (unsigned)type, uids[i]);
+            all_allocated = 0;
+            uids[i] = 0u;
+        }
+    }
+    expect(all_allocated, "600 memory blocks are live at once (before #4614 the 257th was refused)");
+    int disjoint = 1;
+    for (int i = 0; i < NLIVE && disjoint; i++)
+        for (int j = i + 1; j < NLIVE; j++)
+            if (addrs[i] && addrs[j] && addrs[i] < addrs[j] + BLOCK && addrs[j] < addrs[i] + BLOCK) {
+                disjoint = 0;
+                break;
+            }
+    expect(disjoint, "no two of the 600 live blocks overlap");
+    int freed = 1;
+    for (int i = 0; i < NLIVE; i++)
+        if (uids[i] && memblock_free(uids[i]) != 0u) freed = 0;
+    expect(freed && sr_hle_test_partition_bump_top() == top_before,
+           "freeing the 600 blocks gives the partition back");
+    /* The accounting tail follows the table's high-water mark, as it always did, but is never
+     * more than the 64 KiB it could reach while the table held 256 blocks. */
+    expect(sr_syscall(&free_cpu, NID_TOTAL_FREE) >= total_before - 0x10000u,
+           "freeing the 600 blocks leaves sceKernelTotalFreeMemSize within 64 KiB of its start");
+
+    /* Fill the host table with 0x100-byte High blocks, then ask for one more. */
+    static uint32_t fill[8192];
+    int nfill = 0;
+    uint32_t refused = 0u;
+    const uint32_t stops_before = sr_hle_test_unmodelled_stops();
+    while (nfill < (int)(sizeof(fill) / sizeof(fill[0]))) {
+        const uint32_t uid = memblock_alloc(name, 1u, 0x100u, 0u);
+        if (uid >= 0x80000000u) { refused = uid; break; }
+        fill[nfill++] = uid;
+    }
+    expect(nfill == 4096 && refused == 0x80020002u &&
+               sr_hle_test_unmodelled_stops() == stops_before + 1u,
+           "past the runtime's 4096-block table sceKernelAllocMemoryBlock stops by name, not with a PSP code");
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = 2u; cpu.r[5] = name; cpu.r[6] = 1u; cpu.r[7] = 0x100u; cpu.r[8] = 0u;
+    expect(sr_syscall(&cpu, 0x237dbd4fu) == 0x80020002u &&
+               sr_hle_test_unmodelled_stops() == stops_before + 2u,
+           "past the table sceKernelAllocPartitionMemory stops by name too");
+    /* The other allocators over the same table (a pool, a vpl) stop by name too, rather than
+     * answering with a PSP out-of-memory code (the shared allocation path). */
+    const uint32_t stops_full = sr_hle_test_unmodelled_stops();
+    const uint32_t fpl_full = fpl_make_pool();
+    expect(fpl_full >= 0x80000000u && sr_hle_test_unmodelled_stops() == stops_full + 1u,
+           "past the table sceKernelCreateFpl stops by name, not with a PSP out-of-memory code");
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = name; cpu.r[5] = 2u; cpu.r[6] = 0u; cpu.r[7] = 0x100u;
+    expect(sr_syscall(&cpu, NID_VPL_CREATE) >= 0x80000000u &&
+               sr_hle_test_unmodelled_stops() == stops_full + 2u,
+           "past the table sceKernelCreateVpl stops by name, not with a PSP out-of-memory code");
+    freed = 1;
+    for (int i = 0; i < nfill; i++)
+        if (memblock_free(fill[i]) != 0u) freed = 0;
+    expect(freed && sr_hle_test_partition_bump_top() == top_before,
+           "freeing the full table gives the partition back");
+    expect(sr_syscall(&free_cpu, NID_TOTAL_FREE) >= total_before - 0x10000u,
+           "freeing the 4096 blocks leaves sceKernelTotalFreeMemSize within 64 KiB of its start");
+
+    /* The partition table filling first, through sceKernelAllocPartitionMemory, stops the next
+     * memory block by name as well: the two tables fill separately. */
+    nfill = 0;
+    refused = 0u;
+    const uint32_t stops_mixed = sr_hle_test_unmodelled_stops();
+    while (nfill < (int)(sizeof(fill) / sizeof(fill[0]))) {
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = 2u; cpu.r[5] = name; cpu.r[6] = 1u; cpu.r[7] = 0x100u; cpu.r[8] = 0u;
+        const uint32_t uid = sr_syscall(&cpu, 0x237dbd4fu);
+        if (uid >= 0x80000000u) { refused = uid; break; }
+        fill[nfill++] = uid;
+    }
+    expect(nfill == 4096 && refused == 0x80020002u &&
+               sr_hle_test_unmodelled_stops() == stops_mixed + 1u,
+           "4096 sceKernelAllocPartitionMemory blocks fill the partition table, the next stops by name");
+    expect(memblock_alloc(name, 1u, 0x100u, 0u) == 0x80020002u &&
+               sr_hle_test_unmodelled_stops() == stops_mixed + 2u,
+           "with the partition table full, sceKernelAllocMemoryBlock stops by name");
+    for (int i = 0; i < nfill; i++) {
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = fill[i];
+        if (sr_syscall(&cpu, 0xb6d61d02u) != 0u) freed = 0;
+    }
+    expect(freed && sr_hle_test_partition_bump_top() == top_before,
+           "freeing the partition blocks gives the partition back");
+    s_fixture_loaded_end = FIXTURE_LOW_RAM(0x00400000u);
+    sr_hle_test_partition_reset();
+}
+
 /* sceKernelAllocMemoryBlock type 1 (High) in a partition based below the runtime stacks, the layout
  * of this fixture's default image, where the call stopped the run by name (#2640). pspautotests
  * tests/sysmem/memblock.expected at 774dfddc467ae0cbb7d3d8b22fc271f74135cd38, a third-party
@@ -61462,6 +62908,102 @@ static uint32_t std_handle_call(uint32_t nid, uint32_t fd, uint32_t a1, uint32_t
     return sr_syscall(&cpu, nid);
 }
 
+/* Guest output shares stderr with the player's startup events. Exercise each
+ * registered writer, including completion of queued standard-stream writes. */
+static void test_guest_log_framing(void) {
+    static const char text[] = "diagnostic\nSEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: synthetic detail"
+                               "\nBOOT_EVENT phase=first_frame source=gpu presented=1\r\n";
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    char *saved = hle_test_env_save("SR_HLELOG");
+    hle_test_setenv("SR_HLELOG", "1");
+    const uint32_t buf = FIXTURE_LOW_RAM(0x00240c00u);
+    fd_guest_copy(buf, text, sizeof(text));
+    const uint32_t out = std_handle_call(0xa6bab2e9u, 0, 0, 0);
+    const uint32_t err = std_handle_call(0xf78ba90au, 0, 0, 0);
+    const struct { uint32_t nid, arg; const char *prefix, *name; } writers[] = {
+        {0x13a5abefu, buf, "GAMELOG: ", "sceKernelPrintf"},
+        {0xcab439dfu, buf, "GAMELOG: ", "printf"},
+        {0x00061e74u, buf, "MODULE_LOG: ", "newlibModuleStreamWrite"},
+        {0x42ec03acu, out, "SCETYPEWRITE[1]: ", "sceIoWrite stdout"},
+        {0x42ec03acu, err, "SCETYPEWRITE[2]: ", "sceIoWrite stderr"},
+        {0x0facab19u, out, "SCETYPEWRITE[1]: ", "sceIoWriteAsync stdout"},
+        {0x0facab19u, err, "SCETYPEWRITE[2]: ", "sceIoWriteAsync stderr"},
+    };
+    for (size_t i = 0; i < sizeof(writers) / sizeof(writers[0]); ++i) {
+        rt_capture_begin();
+        uint32_t rc = std_handle_call(writers[i].nid, writers[i].arg, buf, sizeof(text) - 1u);
+        if (writers[i].nid == 0x0facab19u) {
+            expect(rc == 0, "guest log: queued the standard stream write");
+            sr_hle_test_io_async_import_boundary();
+            const uint32_t result = buf + 0x400u;
+            expect(std_handle_call(0x3251ea56u, writers[i].arg, result, 0u) == 0u &&
+                   MEM_R32(result) == sizeof(text) - 1u && MEM_R32(result + 4u) == 0u,
+                   "guest log: collect the queued write's unchanged byte count");
+        } else {
+            expect(rc == sizeof(text) - 1u, "guest log: unchanged guest byte count");
+        }
+        const char *log = rt_capture_end();
+        expect(strstr(log, writers[i].prefix) && strstr(log, "diagnostic") &&
+               strstr(log, "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE") &&
+               strstr(log, "BOOT_EVENT phase=first_frame") &&
+               !strstr(log, "\nSEMANTIC_BOUNDARY:") && !strstr(log, "\nBOOT_EVENT "), writers[i].name);
+    }
+    /* A full printf buffer plus its prefix crosses the Android pump's line limit. */
+    char long_line[1024];
+    memset(long_line, 'x', sizeof(long_line) - 1u);
+    long_line[sizeof(long_line) - 1u] = '\0';
+    fd_guest_copy(buf, long_line, sizeof(long_line));
+    rt_capture_begin();
+    expect(std_handle_call(0xcab439dfu, buf, 0, 0) == sizeof(long_line) - 1u,
+           "guest log: full printf count");
+    const char *full = rt_capture_end();
+    expect(count_occurrences(full, "GAMELOG: ") == 2 &&
+           strcspn(full, "\r\n") < 1023u, "guest log: Android pump cannot split off a bare continuation");
+
+    /* A diagnostic argument such as a missing guest path also shares the stream. */
+    fd_guest_copy(buf, text, sizeof(text));
+    rt_capture_begin();
+    expect(std_handle_call(0x109f50bcu, buf, 1u, 0) == 0x80010002u, "guest log: missing path");
+    const char *log = rt_capture_end();
+    expect(strstr(log, "sceIoOpen: not found:") && strstr(log, "PGD_SETUP_UNAVAILABLE") &&
+           !strstr(log, "\nSEMANTIC_BOUNDARY:") && !strstr(log, "\nBOOT_EVENT "),
+           "guest log: sceIoOpen path stays diagnostic text");
+    char path[256];
+    snprintf(path, sizeof(path), "flash0:/%s", text);
+    fd_guest_copy(buf, path, strlen(path) + 1u);
+    rt_capture_begin();
+    (void)std_handle_call(0x109f50bcu, buf, 1u, 0);
+    log = rt_capture_end();
+    expect(strstr(log, "flash0: refused") && strstr(log, "PGD_SETUP_UNAVAILABLE") &&
+           !strstr(log, "\nSEMANTIC_BOUNDARY:") && !strstr(log, "\nBOOT_EVENT "),
+           "guest log: flash0 refusal keeps the guest path framed");
+
+    uint32_t rc, reg = sysreg_open_registry(1u, &rc);
+    rt_capture_begin();
+    (void)sysreg_open_category(reg, text, 1u, &rc);
+    log = rt_capture_end();
+    expect(rc && strstr(log, "sceRegOpenCategory: refused") && strstr(log, "PGD_SETUP_UNAVAILABLE") &&
+           !strstr(log, "\nSEMANTIC_BOUNDARY:") && !strstr(log, "\nBOOT_EVENT "),
+           "guest log: rejected registry path stays diagnostic text");
+    sysreg_call(NID_SCE_REG_CLOSE_REGISTRY, reg, 0u, 0u, 0u, 0u);
+
+    /* Kernel object names fit only the shorter raw boundary. */
+    const char name[] = "x\nSEMANTIC_BOUNDARY: X: test";
+    fd_guest_copy(buf, name, sizeof(name));
+    rt_capture_begin();
+    uint32_t pipe = selftest_msgpipe_create(buf, 0u, 0u);
+    log = rt_capture_end();
+    expect(strstr(log, "CreateMsgPipe") && strstr(log, "SEMANTIC_BOUNDARY: X: test") &&
+           !strstr(log, "\nSEMANTIC_BOUNDARY:"), "guest log: Message Pipe name stays diagnostic text");
+    std_handle_call(NID_SCE_KERNEL_DELETE_MSG_PIPE, pipe, 0u, 0u);
+    hle_test_env_restore("SR_HLELOG", saved);
+    /* Poll leaves the completed result on a still-open descriptor. Restore
+     * fresh standard streams for the no-request assertions in other fixtures. */
+    hle_fd_init();
+}
+
 /* PSP-HLE-STDIO-001 (docs/HARDWARE_ORACLE.md, hle-std-handles, PSP-3000), measured in two launch
  * contexts: from the XMB (boots 135 and 222) and in the game context (boot 200).
  * Both contexts agree, and the cells marked "both contexts" hold for each: sceKernelStdin,
@@ -62479,14 +64021,15 @@ static void test_partition_place_inferred_rules(void) {
 /* Audit 2026-11-17 (F-6f7cbaae, F-9331313c): with every partition block record live, a Low
  * request used to take its memory and return a UID it never recorded, whose head address read 0
  * (an FPL or VPL built on it sat at guest address 0). It is now refused before any memory is
- * taken, and every UID handed out names a real block. */
+ * taken, and every UID handed out names a real block. Since #4614 the refusal is a named stop, not
+ * MEMBLOCK_ALLOC_FAILED: the table is the runtime's, and a PSP's own limit is not measured. */
 static void test_partition_low_refused_when_block_records_full(void) {
     extern void sr_hle_test_partition_reset(void);
     extern int sr_hle_test_partition_free_block_count(void);
     extern uint32_t sr_hle_test_partition_heap_ptr(void);
     const uint32_t NID_ALLOC_PART = 0x237dbd4fu, NID_GET_HEAD = 0x9d9a5ba1u,
                    NID_FREE_PART = 0xb6d61d02u;
-    static uint32_t uids[600];
+    static uint32_t uids[8192];
     int n = 0, headless = 0;
     uint32_t refused = 0u, heap_before = 0u;
     int free_before = 0;
@@ -62494,7 +64037,8 @@ static void test_partition_low_refused_when_block_records_full(void) {
     reset_fixture();
     sr_hle_test_partition_reset();
     sr_hle_init();
-    for (int i = 0; i < 600; i++) {
+    const uint32_t stops_before = sr_hle_test_unmodelled_stops();
+    for (int i = 0; i < (int)(sizeof uids / sizeof uids[0]); i++) {
         heap_before = sr_hle_test_partition_heap_ptr();
         free_before = sr_hle_test_partition_free_block_count();
         memset(&cpu, 0, sizeof cpu);
@@ -62507,8 +64051,8 @@ static void test_partition_low_refused_when_block_records_full(void) {
         if (sr_syscall(&cpu, NID_GET_HEAD) == 0u) headless++;
     }
     expect(headless == 0, "every partition block UID handed out has a real head address");
-    expect(refused == 0x800200d9u,
-           "a Low block past the last free block record is MEMBLOCK_ALLOC_FAILED, not a UID");
+    expect(refused == 0x80020002u && sr_hle_test_unmodelled_stops() == stops_before + 1u,
+           "a Low block past the last block record stops the run by name, not a UID");
     expect(sr_hle_test_partition_heap_ptr() == heap_before &&
                sr_hle_test_partition_free_block_count() == free_before,
            "the refused request takes no partition memory");
@@ -71649,6 +73193,35 @@ static void test_pad_late_through_the_boundary(void) {
     }
     pad_late_teardown();
 
+    /* A cycle sample due by the next VBLANK already carries the refreshed tap. With no due
+     * sample, the VBLANK still needs to carry the tap into the upcoming cycle sample. */
+    for (int due = 0; due <= 1; due++) {
+        pad_late_fixture();
+        const uint64_t t = s_pad_vblank_ns;
+        TCB *u = pad_update_start();
+        expect(pad_update_held(u), "pad: held before the tap and the sampling-cycle change");
+        s_test_gui_pulse = NK_PSP_BTN_CROSS_BIT;
+        pad_update_resume(u, t + 12u * PAD_MS);
+        expect(ace_pad_plan()->refreshed == 1u && s_test_gui_pulse == 0u,
+               "pad: the refresh consumed the tap before the sampling-cycle change");
+        expect(ctrlc_call(NID_SCE_CTRL_SET_SAMPLING_CYCLE, 5555u, 0u) == 0u,
+               "pad: enable a sampling cycle after a refresh");
+        s_vtime_us += due ? 5555u : 5554u;
+        sr_ctrl_sample();
+        s_vtime_us += due ? 5555u : 1u;
+        if (due) {
+            expect(ctrlc_call(NID_SCE_CTRL_READ_BUFFER_POSITIVE, CTRL_OK_BUF, 2u) == 2u &&
+                       MEM_R32(CTRL_OK_BUF + 4u) == NK_PSP_BTN_CROSS_BIT &&
+                       MEM_R32(CTRL_OK_BUF + 16u + 4u) == 0u,
+                   "pad: the cycle sample before VBLANK takes the tap, the next cycle sample releases it");
+        } else {
+            expect(ctrlc_call(NID_SCE_CTRL_READ_BUFFER_POSITIVE, CTRL_OK_BUF, 1u) == 1u &&
+                       MEM_R32(CTRL_OK_BUF + 4u) == NK_PSP_BTN_CROSS_BIT,
+                   "pad: the VBLANK carries the tap if no cycle sample was due");
+        }
+        pad_late_teardown();
+    }
+
     /* Round 5 B2: the refreshed sample is what a VBLANK latch of the same host input holds. In
      * analog mode with stick=<counts> (contract 11.3.11) the latch remaps the window's stick, so
      * the refresh must too; without the key both keep the window's bytes. Fails if the refresh
@@ -71720,6 +73293,46 @@ static void test_pad_late_through_the_boundary(void) {
         liveness_finish_waiter(u);
     }
     pad_late_teardown();
+}
+
+/* #4656: a VBLANK wait reports how many VBLANKs its own service point delivered before the
+ * thread registered, so a wait that found an edge due and undelivered is told from one that did
+ * not. Counting only: the wait still blocks for the next edge either way.
+ *
+ * MUTANT: report the pending count after the service point (always 0), or count every wait as
+ * owed -- the 0 and the 3 below fail. */
+static void test_vblank_wait_reports_owed_episodes(void) {
+    reset_fixture();
+    sr_hle_init();
+    const int saved_enabled = sr_perf_enabled;
+    sr_perf_enabled = 1;
+    g_vblank_wait_calls = 0;
+    /* Nothing owed: the source is saturated, so the wait's service point has nothing to deliver. */
+    TCB *a = liveness_start_waiter(pad_other_wait_body, 0x2d21u, 30);
+    s_cur = -1;
+    expect(a && a->state == TH_WAIT_OBJ && a->wait_obj == VBLANK_WAIT_OBJ &&
+               g_vblank_wait_calls == 1u && g_vblank_wait_owed[0] == 0u,
+           "vblank wait: with nothing owed the wait reports 0 delivered");
+    liveness_finish_waiter(a);
+    /* Three periods have come due and none was delivered: the wait's own service point delivers
+     * all three, and the thread still blocks for the next edge. */
+    reset_fixture();
+    sr_hle_init();
+    g_vblank_wait_calls = 0;
+    s_pace_on = 0;
+    s_vbl_next_us = 0;
+    s_vbl_event_period_rem = 0;
+    s_vbl_count = 0;
+    s_vtime_us = (uint64_t)scheduler_vblank_delta(2u, 0u, NULL);
+    scheduler_latch_due_events();
+    expect(s_pending_vblanks == 3u, "vblank wait: three periods are owed before the wait");
+    TCB *b = liveness_start_waiter(pad_other_wait_body, 0x2d22u, 30);
+    s_cur = -1;
+    expect(b && b->state == TH_WAIT_OBJ && b->wait_obj == VBLANK_WAIT_OBJ &&
+               g_vblank_wait_calls == 1u && g_vblank_wait_owed[0] == 3u && s_vbl_count == 3u,
+           "vblank wait: the wait's service point delivers the 3 owed and reports them");
+    liveness_finish_waiter(b);
+    sr_perf_enabled = saved_enabled;
 }
 
 static void test_ctrl_sampling_contract(void) {
@@ -77249,6 +78862,7 @@ static void test_vtimer_handler_return_below_100us_reschedules_100us_on(void) {
 
 /* Used by the AOT boundary cells and by test_adhocctl_handler_fault_stops, in both builds. */
 #ifndef _WIN32
+#include <signal.h>   /* kill: the two-process cell stops a child that outlives its time */
 #include <sys/wait.h>
 #endif
 /* Re-execute this binary in `mode` (one argument) and return its exit status, or -1 when it could not be
@@ -77290,6 +78904,389 @@ static int aot_spawn_self(const char *self, const char *mode) {
     if (waitpid(child, &status, 0) != child || !WIFEXITED(status)) return -1;
     return WEXITSTATUS(status);
 #endif
+}
+
+/* ---- #3681 Stage 1: two runtime processes meet through a loopback relay ---------------------
+ * The parent runs the test relay (the mini relay above) on 127.0.0.1 and starts this binary twice,
+ * as a host and as a joiner. Each child is one console: its own registry overlay (so its own random
+ * MAC), its own nickname, and the real relay client, so nothing is shared between the two but the
+ * relay's sockets. Each child drives the guest calls a game makes to meet another console (Adhocctl
+ * Connect to one group, sceNetAdhocMatching hello/join between a host and a client, a PDP datagram
+ * each way) and checks what the guest sees: return values, the events its handlers receive, the
+ * peer the library lists and the bytes it reads. The parent checks the exit status of each child
+ * and what the relay saw. A third child with Online play off must not reach the relay at all. */
+enum {
+    ADH2P_ROLE_HOST = 1,
+    ADH2P_ROLE_JOIN = 2,
+    ADH2P_ROLE_OFFLINE = 3,
+    ADH2P_WAIT_MS = 20000,    /* host time either child waits for the other at each meeting point */
+    ADH2P_CHILD_MS = 90000,   /* host time the parent gives each child before stopping it */
+    ADH2P_PDP_PORT = 0x3100u,
+    ADH2P_MATCH_PORT = 0x5101u
+};
+static int s_adh2p_role;
+static int s_adh2p_done;
+
+static const char *adh2p_nick(int role) { return role == ADH2P_ROLE_HOST ? "NkHost" : "NkJoin"; }
+
+static int adh2p_match_seen(int event) {
+    for (int i = 0; i < s_adh_p2_match.count && i < 16; i++)
+        if (s_adh_p2_match.event[i] == event) return 1;
+    return 0;
+}
+
+/* Lets guest time run in small steps while the other process, which only host time moves, catches
+ * up: one guest millisecond, then one host millisecond, until `done` or ADH2P_WAIT_MS. */
+static int adh2p_wait(CpuState *cpu, int (*done)(int), int arg) {
+    const uint64_t deadline = sr_host_monotonic_ms() + (uint64_t)ADH2P_WAIT_MS;
+    while (!done(arg)) {
+        if (sr_host_monotonic_ms() >= deadline) return 0;
+        cpu->r[4] = 1000u;
+        (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+#ifdef _WIN32
+        Sleep(1u);
+#else
+        adh_p2_usleep(1000ul);
+#endif
+    }
+    return 1;
+}
+
+static int adh2p_connected(int unused) {
+    (void)unused;
+    return adh_state() == 1u && s_adh_events >= 1u;
+}
+
+static int adh2p_peer_listed(int unused) {
+    (void)unused;
+    MEM_W32(ADH_P2_LEN, 512u);
+    return adh(0xe162cb14u /* GetPeerList */, ADH_P2_LEN, ADH_P2_BUF, 0u) == 0u &&
+           MEM_R32(ADH_P2_LEN) == 152u;
+}
+
+static int s_adh2p_pdp_id;
+static uint32_t s_adh2p_sp; /* the guest thread's stack pointer, for the calls made while waiting */
+static int s_adh2p_pdp_got;
+static unsigned s_adh2p_pdp_sent;
+
+/* Sends this console's datagram to the peer every call, and reads one if one is waiting. Done
+ * once the peer's datagram came in and this console has sent at least 20 after that, so the peer,
+ * which may have opened its socket later, gets one too. */
+static int adh2p_pdp_exchanged(int role) {
+    const char *mine = role == ADH2P_ROLE_HOST ? "FROM_HOST" : "FROM_JOIN";
+    const char *theirs = role == ADH2P_ROLE_HOST ? "FROM_JOIN" : "FROM_HOST";
+    for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_P2_BUF + 256u + i, (uint8_t)mine[i]);
+    if (adh_call_full(0xabed3790u /* PdpSend */, s_adh2p_sp, (uint32_t)s_adh2p_pdp_id, ADH_P2_PEER_MAC,
+                      ADH2P_PDP_PORT, ADH_P2_BUF + 256u, 9u, 0u, 1u /* NONBLOCK */, 0u) == 0u)
+        s_adh2p_pdp_sent++;
+    MEM_W32(ADH_P2_LEN, 64u);
+    MEM_W16(ADH_P2_PORT, 0u);
+    if (adh_call_full(0xdfe53e03u /* PdpRecv */, s_adh2p_sp, (uint32_t)s_adh2p_pdp_id, ADH_P2_BUF + 512u,
+                      ADH_P2_PORT, ADH_P2_BUF + 320u, ADH_P2_LEN, 0u, 1u /* NONBLOCK */, 0u) == 0u &&
+        MEM_R32(ADH_P2_LEN) == 9u && MEM_R16(ADH_P2_PORT) == ADH2P_PDP_PORT) {
+        int same = 1;
+        for (uint32_t i = 0u; i < 9u; i++)
+            if (MEM_R8(ADH_P2_BUF + 320u + i) != (uint8_t)theirs[i]) same = 0;
+        for (uint32_t i = 0u; i < 6u; i++)
+            if (MEM_R8(ADH_P2_BUF + 512u + i) != MEM_R8(ADH_P2_PEER_MAC + i)) same = 0;
+        if (same && !s_adh2p_pdp_got) {
+            s_adh2p_pdp_got = 1;
+            s_adh2p_pdp_sent = 0u;
+        }
+    }
+    return s_adh2p_pdp_got && s_adh2p_pdp_sent >= 20u;
+}
+
+static void adh2p_main_fn(CpuState *cpu) {
+    const int role = s_adh2p_role;
+    const char *tag = role == ADH2P_ROLE_HOST ? "two-process host" : "two-process join";
+    char msg[240];
+    const char product[9] = {'T', 'E', 'S', 'T', '0', '0', '0', '0', '1'};
+    for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
+    for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
+    s_adh_events = 0u;
+    snprintf(msg, sizeof(msg), "%s: sceNetInit, sceWlanGetEtherAddr, AdhocctlInit and AddHandler return 0", tag);
+    expect(net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u &&
+               adh(0x0c622081u /* sceWlanGetEtherAddr */, ADH_P2_SELF_MAC, 0u, 0u) == 0u &&
+               adh_init(0x2000u, 0x30u, ADH_ID) == 0u && adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u,
+           msg);
+    snprintf(msg, sizeof(msg), "%s: Connect(NKTWOPRC) returns 0", tag);
+    expect(adh(ADH_NID_CONNECT, adh_name(0, "NKTWOPRC"), 0u, 0u) == 0u, msg);
+    const int connected = adh2p_wait(cpu, adh2p_connected, 0);
+    snprintf(msg, sizeof(msg), "%s: the handler gets CONNECT (1) with error 0 and the state is CONNECTED "
+             "(state=%u events=%u event=%d error=0x%08x)", tag, adh_state(), s_adh_events,
+             s_adh_events ? ADH_AT(0).event : -1, s_adh_events ? ADH_AT(0).error : 0u);
+    expect(connected && ADH_AT(0).event == 1 && ADH_AT(0).error == 0u, msg);
+    if (!connected) return;
+    const int listed = adh2p_wait(cpu, adh2p_peer_listed, 0);
+    char nick[16] = {0};
+    for (uint32_t i = 0u; i < 15u; i++) nick[i] = (char)MEM_R8(ADH_P2_BUF + 4u + i);
+    const char *other = adh2p_nick(role == ADH2P_ROLE_HOST ? ADH2P_ROLE_JOIN : ADH2P_ROLE_HOST);
+    snprintf(msg, sizeof(msg), "%s: GetPeerList lists the other process as the one peer, named %s (got %s)",
+             tag, other, listed ? nick : "no peer");
+    expect(listed && strcmp(nick, other) == 0, msg);
+    if (!listed) return;
+    for (uint32_t i = 0u; i < 6u; i++) MEM_W8(ADH_P2_PEER_MAC + i, MEM_R8(ADH_P2_BUF + 132u + i));
+
+    snprintf(msg, sizeof(msg), "%s: AdhocInit and MatchingInit return 0", tag);
+    expect(adh(0xe1d621d7u /* AdhocInit */, 0x20000u, 0u, 0u) == 0u &&
+               adh(0x2a2a1e07u /* MatchingInit */, 0x20000u, 0u, 0u) == 0u,
+           msg);
+    sr_test_register_guest_fn(ADH_P2_MATCH_CB, adh_p2_match_cb_fn);
+    memset(&s_adh_p2_match, 0, sizeof(s_adh_p2_match));
+    const uint32_t saved_sp = MEM_R32(cpu->r[29]);
+    MEM_W32(cpu->r[29], ADH_P2_MATCH_CB);
+    const int32_t mid = (int32_t)adh_call_full(0xca5eda6fu /* MatchingCreate */, cpu->r[29],
+                                               role == ADH2P_ROLE_HOST ? 1u /* HOST */ : 2u /* CLIENT */,
+                                               2u, ADH2P_MATCH_PORT, 0x1000u, 200000u, 200000u, 30u,
+                                               50000u);
+    MEM_W32(cpu->r[29], saved_sp);
+    snprintf(msg, sizeof(msg), "%s: MatchingCreate returns a context id (got 0x%08x)", tag, (uint32_t)mid);
+    expect(mid > 0, msg);
+    const char *hello = "NKHELLO";
+    for (uint32_t i = 0u; i < 7u; i++) MEM_W8(ADH_P2_OPT + i, (uint8_t)hello[i]);
+    /* As Hot Shots Tennis calls it: an input-thread stack size of 0. sceNetAdhocMatchingStart
+     * takes no stack size check (only Start2 does), so the game's lobby starts. */
+    const uint32_t started = adh_call_full(0x93ef3843u /* MatchingStart */, cpu->r[29], (uint32_t)mid,
+                                           0x11u, 0x2000u, 0x11u, 0u,
+                                           role == ADH2P_ROLE_HOST ? 7u : 0u, ADH_P2_OPT, 0u);
+    snprintf(msg, sizeof(msg), "%s: MatchingStart with an input-thread stack size of 0 returns 0 "
+             "(got 0x%08x)", tag, started);
+    expect(started == 0u, msg);
+    if (role == ADH2P_ROLE_HOST) {
+        const int asked = adh2p_wait(cpu, adh2p_match_seen, 2 /* REQUEST */);
+        snprintf(msg, sizeof(msg), "%s: the matching handler gets the joiner's REQUEST (2)", tag);
+        expect(asked, msg);
+        snprintf(msg, sizeof(msg), "%s: SelectTarget accepts the joiner", tag);
+        expect(asked && adh_call5(0x5e3d4b79u /* SelectTarget */, (uint32_t)mid, ADH_P2_PEER_MAC, 0u, 0u,
+                                  0u) == 0u,
+               msg);
+    } else {
+        const int heard = adh2p_wait(cpu, adh2p_match_seen, 1 /* HELLO */);
+        int hello_opt = 0;
+        for (int i = 0; i < s_adh_p2_match.count && i < 16; i++)
+            if (s_adh_p2_match.event[i] == 1 && s_adh_p2_match.optlen[i] == 7 &&
+                strcmp((const char *)s_adh_p2_match.opt[i], hello) == 0)
+                hello_opt = 1;
+        snprintf(msg, sizeof(msg), "%s: the matching handler gets the host's HELLO (1) with its 7-byte option",
+                 tag);
+        expect(heard && hello_opt, msg);
+        snprintf(msg, sizeof(msg), "%s: SelectTarget asks the host to join", tag);
+        expect(heard && adh_call5(0x5e3d4b79u /* SelectTarget */, (uint32_t)mid, ADH_P2_PEER_MAC, 0u, 0u,
+                                  0u) == 0u,
+               msg);
+    }
+    const int established = adh2p_wait(cpu, adh2p_match_seen, 7 /* ESTABLISHED */);
+    snprintf(msg, sizeof(msg), "%s: the matching handler gets ESTABLISHED (7) (events:", tag);
+    for (int i = 0; i < s_adh_p2_match.count && i < 16; i++) {
+        const size_t used = strlen(msg);
+        snprintf(msg + used, sizeof(msg) - used, " %d", s_adh_p2_match.event[i]);
+    }
+    strncat(msg, ")", sizeof(msg) - strlen(msg) - 1u);
+    expect(established, msg);
+    MEM_W32(ADH_P2_LEN, 0u);
+    const uint32_t members_rc = adh(0xc58bcd9eu /* MatchingGetMembers */, (uint32_t)mid, ADH_P2_LEN, 0u);
+    snprintf(msg, sizeof(msg), "%s: MatchingGetMembers counts two members (rc=0x%08x bytes=%u)", tag, members_rc,
+             MEM_R32(ADH_P2_LEN));
+    expect(members_rc == 0u && MEM_R32(ADH_P2_LEN) == 24u, msg);
+
+    s_adh2p_pdp_id = (int)(int32_t)adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, ADH2P_PDP_PORT, 0x1000u);
+    snprintf(msg, sizeof(msg), "%s: PdpCreate on port 0x%04x returns a socket id", tag, ADH2P_PDP_PORT);
+    expect(s_adh2p_pdp_id > 0, msg);
+    s_adh2p_pdp_got = 0;
+    s_adh2p_pdp_sent = 0u;
+    s_adh2p_sp = cpu->r[29];
+    const int exchanged = s_adh2p_pdp_id > 0 && adh2p_wait(cpu, adh2p_pdp_exchanged, role);
+    snprintf(msg, sizeof(msg), "%s: PdpRecv reads the other process's datagram from its MAC and port "
+             "(got=%d sent after=%u)", tag, s_adh2p_pdp_got, s_adh2p_pdp_sent);
+    expect(exchanged, msg);
+
+    /* Leave in an order a game uses; the host waits a little so the joiner's last datagrams land. */
+    snprintf(msg, sizeof(msg), "%s: PdpDelete, Matching Stop/Delete/Term, AdhocTerm, Disconnect, "
+             "AdhocctlTerm and sceNetTerm return 0", tag);
+    expect(adh(0x7f27bb5eu /* PdpDelete */, (uint32_t)s_adh2p_pdp_id, 0u, 0u) == 0u &&
+               adh(0x32b156b3u /* MatchingStop */, (uint32_t)mid, 0u, 0u) == 0u &&
+               adh(0xf16eaf4fu /* MatchingDelete */, (uint32_t)mid, 0u, 0u) == 0u &&
+               adh(0x7945ecdau /* MatchingTerm */, 0u, 0u, 0u) == 0u &&
+               adh(0xa62c6f57u /* AdhocTerm */, 0u, 0u, 0u) == 0u &&
+               adh(ADH_NID_DISCONNECT, 0u, 0u, 0u) == 0u &&
+               adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u &&
+               net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u,
+           msg);
+    s_adh2p_done = 1;
+}
+
+/* With Online play off the same calls stay on the lone-console path: the PDP and matching calls
+ * refuse 0x80010086 and nothing opens a socket (the parent checks that the relay saw no login). */
+static void adh2p_offline_fn(CpuState *cpu) {
+    (void)cpu;
+    const char product[9] = {'T', 'E', 'S', 'T', '0', '0', '0', '0', '1'};
+    for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
+    for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
+    expect(net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u &&
+               adh_init(0x2000u, 0x30u, ADH_ID) == 0u,
+           "two-process offline: sceNetInit and AdhocctlInit return 0 with Online play off");
+    expect(adh(0xe1d621d7u /* AdhocInit */, 0x20000u, 0u, 0u) == 0x80010086u &&
+               adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, ADH2P_PDP_PORT, 0x1000u) == 0x80010086u &&
+               adh(0x2a2a1e07u /* MatchingInit */, 0x20000u, 0u, 0u) == 0x80010086u,
+           "two-process offline: AdhocInit, PdpCreate and MatchingInit refuse 0x80010086");
+    (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
+    (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
+    s_adh2p_done = 1;
+}
+
+/* The child: its own registry overlay under the scratch root, then one guest run. Its exit status
+ * is 0 only when every check passed and the flow reached its end. */
+static int run_adhoc_two_process_child(int role) {
+    char root[MAX_PATH], reg[MAX_PATH];
+    if (!hle_scratch_root(root, sizeof(root))) return 96;
+    const int n = snprintf(reg, sizeof(reg), "%s/adhoc_two_process_%d.json", root, role);
+    if (n <= 0 || (size_t)n >= sizeof(reg)) return 96;
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 96;
+#endif
+    const uint32_t loaded_end = adh_fixture_begin();
+    (void)loaded_end;
+    nk_remove_utf8(reg);
+    hle_test_setenv("SR_NICKNAME", role == ADH2P_ROLE_OFFLINE ? "NkAlone" : adh2p_nick(role));
+    sysreg_env(reg);
+    sysreg_restart();
+    s_adh2p_role = role;
+    s_adh2p_done = 0;
+    adh_run(ADH_P2_MAIN, role == ADH2P_ROLE_OFFLINE ? adh2p_offline_fn : adh2p_main_fn);
+    hle_net_reset();
+    nk_remove_utf8(reg);
+    fprintf(stderr, "two-process child %d: %d checks, %d failures, flow %s\n", role, s_checks, s_failures,
+            s_adh2p_done ? "completed" : "stopped early");
+    return (s_failures == 0 && s_adh2p_done) ? 0 : 1;
+}
+
+typedef struct {
+#ifdef _WIN32
+    HANDLE proc;
+#else
+    pid_t pid;
+#endif
+    int started;
+} Adh2pChild;
+
+static void adh2p_spawn(Adh2pChild *c, const char *self, const char *mode) {
+    memset(c, 0, sizeof(*c));
+#ifdef _WIN32
+    wchar_t wide_self[EXITGAME_SPAWN_CAP], wide_mode[EXITGAME_SPAWN_CAP], command[EXITGAME_SPAWN_CAP];
+    if (MultiByteToWideChar(CP_ACP, 0, self, -1, wide_self, EXITGAME_SPAWN_CAP) <= 0 ||
+        MultiByteToWideChar(CP_ACP, 0, mode, -1, wide_mode, EXITGAME_SPAWN_CAP) <= 0)
+        return;
+    size_t written = append_quoted_argument(command, EXITGAME_SPAWN_CAP, wide_self);
+    if (written == 0 || written + 1 >= EXITGAME_SPAWN_CAP) return;
+    command[written++] = L' ';
+    if (append_quoted_argument(command + written, EXITGAME_SPAWN_CAP - written, wide_mode) == 0) return;
+    STARTUPINFOW startup;
+    PROCESS_INFORMATION child;
+    ZeroMemory(&startup, sizeof(startup));
+    startup.cb = sizeof(startup);
+    if (!CreateProcessW(NULL, command, NULL, NULL, TRUE, 0, NULL, NULL, &startup, &child)) return;
+    CloseHandle(child.hThread);
+    c->proc = child.hProcess;
+    c->started = 1;
+#else
+    pid_t pid = fork();
+    if (pid == 0) {
+        execl(self, self, mode, (char *)NULL);
+        _exit(127);
+    }
+    if (pid < 0) return;
+    c->pid = pid;
+    c->started = 1;
+#endif
+}
+
+/* The child's exit status, or -1 when it did not start or had to be stopped after `ms`. */
+static int adh2p_reap(Adh2pChild *c, unsigned ms) {
+    if (!c->started) return -1;
+#ifdef _WIN32
+    DWORD status = 0;
+    int rc = -1;
+    if (WaitForSingleObject(c->proc, ms) == WAIT_OBJECT_0 && GetExitCodeProcess(c->proc, &status))
+        rc = (int)status;
+    else
+        (void)TerminateProcess(c->proc, 124u);
+    CloseHandle(c->proc);
+    return rc;
+#else
+    const uint64_t deadline = sr_host_monotonic_ms() + ms;
+    int status = 0;
+    for (;;) {
+        pid_t got = waitpid(c->pid, &status, WNOHANG);
+        if (got == c->pid) return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        if (got < 0 || sr_host_monotonic_ms() >= deadline) break;
+        adh_p2_usleep(5000ul);
+    }
+    (void)kill(c->pid, SIGKILL);
+    (void)waitpid(c->pid, &status, 0);
+    return -1;
+#endif
+}
+
+static void test_adhoc_two_process_loopback(const char *self) {
+#ifdef _WIN32
+    WSADATA wsa;
+    expect(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "two-process: WSAStartup");
+#endif
+    if (!self) {
+        expect(0, "two-process: the selftest knows its own path");
+        return;
+    }
+    static AdhP2MiniRelay relay;
+    expect(mr_start(&relay), "two-process: the test relay listens on 127.0.0.1");
+    if (!relay.running) return;
+    char server[64];
+    snprintf(server, sizeof(server), "127.0.0.1:%u,%u", (unsigned)relay.lobby_port, (unsigned)relay.data_port);
+    hle_test_setenv("SR_ADHOC_ENABLED", "1");
+    hle_test_setenv("SR_ADHOC_SERVER", server);
+    hle_test_setenv("SR_ADHOC_PORT_OFFSET", NULL);
+    /* The launcher's shutdown marker is the caller's, not this cell's: the children start with none. */
+    char *saved_off_file = hle_test_env_save("SR_ADHOC_OFF_FILE");
+    hle_test_setenv("SR_ADHOC_OFF_FILE", NULL);
+    Adh2pChild host, join;
+    adh2p_spawn(&host, self, "--adhoc-two-process-host");
+    adh2p_spawn(&join, self, "--adhoc-two-process-join");
+    const int host_rc = adh2p_reap(&host, ADH2P_CHILD_MS);
+    const int join_rc = adh2p_reap(&join, ADH2P_CHILD_MS);
+    /* The relay's thread reads the last DISCONNECT frames on its own time. */
+    for (int w = 0; w < 200 && relay.leaves_seen < 2; w++) {
+#ifdef _WIN32
+        Sleep(10u);
+#else
+        adh_p2_usleep(10000ul);
+#endif
+    }
+    char msg[200];
+    snprintf(msg, sizeof(msg), "two-process: the host process passes every check (exit %d)", host_rc);
+    expect(host_rc == 0, msg);
+    snprintf(msg, sizeof(msg), "two-process: the joining process passes every check (exit %d)", join_rc);
+    expect(join_rc == 0, msg);
+    /* Only the joins are counted: a child that exits with lobby bytes still unread closes with a
+     * reset, which may take its DISCONNECT frame with it on Windows, so the leave count
+     * (each child's own Disconnect returned 0 above) is timing and stays informational. */
+    snprintf(msg, sizeof(msg), "two-process: the relay answered both group joins (answers=%d; "
+             "DISCONNECT frames read: %d)", atomic_load(&relay.joins_answered), relay.leaves_seen);
+    expect(atomic_load(&relay.joins_answered) == 2, msg);
+
+    /* Online play off: the same binary, the same relay address, and nothing reaches the relay. */
+    relay.last_login_ok = 0;
+    hle_test_setenv("SR_ADHOC_ENABLED", "0");
+    Adh2pChild alone;
+    adh2p_spawn(&alone, self, "--adhoc-two-process-offline");
+    const int alone_rc = adh2p_reap(&alone, ADH2P_CHILD_MS);
+    snprintf(msg, sizeof(msg), "two-process: with Online play off the child refuses the online calls "
+             "(exit %d) and the relay sees no login", alone_rc);
+    expect(alone_rc == 0 && relay.last_login_ok == 0 && atomic_load(&relay.joins_answered) == 2, msg);
+    hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+    hle_test_setenv("SR_ADHOC_SERVER", NULL);
+    hle_test_env_restore("SR_ADHOC_OFF_FILE", saved_off_file);
+    mr_stop(&relay);
 }
 
 #ifdef SR_HLE_AOT_BOUNDARY_TEST
@@ -81363,6 +83360,14 @@ static int hle_selftest_main(int argc, char **argv) {
         return s_failures ? 1 : 0;
     }
 
+    if (argc > 1 && strcmp(argv[1], "--savedata-recovery-refused") == 0) {
+        test_savedata_recovery_refused_named();
+        test_savedata_refused_names_kept_apart();
+        fprintf(stderr, "savedata-recovery-refused: %d checks, %d failures\n", s_checks, s_failures);
+        free(g_mem_base);
+        return s_failures ? 1 : 0;
+    }
+
     if (argc > 1 && strcmp(argv[1], "--auto-load") == 0) {
         test_auto_load_disc_and_silent_audio();
         test_pad_vblank_deadline(); /* the next fixture must see its own clock */
@@ -81396,6 +83401,18 @@ static int hle_selftest_main(int argc, char **argv) {
 
     if (argc > 1 && strcmp(argv[1], "--adhocctl-handler-fault-child") == 0)
         return run_adhocctl_handler_fault_child();
+    if (argc > 1 && strcmp(argv[1], "--adhoc-two-process-host") == 0)
+        return run_adhoc_two_process_child(ADH2P_ROLE_HOST);
+    if (argc > 1 && strcmp(argv[1], "--adhoc-two-process-join") == 0)
+        return run_adhoc_two_process_child(ADH2P_ROLE_JOIN);
+    if (argc > 1 && strcmp(argv[1], "--adhoc-two-process-offline") == 0)
+        return run_adhoc_two_process_child(ADH2P_ROLE_OFFLINE);
+    if (argc > 1 && strcmp(argv[1], "--adhoc-two-process") == 0) {
+        test_adhoc_two_process_loopback(argv[0]);
+        fprintf(stderr, "adhoc-two-process: %d checks, %d failures\n", s_checks, s_failures);
+        free(g_mem_base);
+        return s_failures ? 1 : 0;
+    }
     if (argc > 1 && strcmp(argv[1], "--inet-socket-stop-child") == 0) {
         test_net_inet_lifecycle_without_network(1);
         free(g_mem_base);
@@ -81438,6 +83455,7 @@ static int hle_selftest_main(int argc, char **argv) {
         test_adhoc_audit_20261117_u02();
         test_adhoc_audit_20261117_u02_scan();
         test_adhoc_online_real_tcp_loopback_e2e();
+        test_local_play_host_lifecycle();
         test_adhoc_d2_d12_regressions();
         test_adhoc_d1_lifetime_across_term();
         test_adhoc_d4_ptp_open_connect_regression();
@@ -81446,6 +83464,7 @@ static int hle_selftest_main(int argc, char **argv) {
         test_adhoc_turned_off_ends_data_streams();
         test_adhoc_d8_d9_regressions();
         test_adhoc_online_all_39_handlers_real_tcp();
+        test_adhoc_two_process_loopback(argv[0]);
         fprintf(stderr, "adhocctl: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
         return s_failures ? 1 : 0;
@@ -81497,6 +83516,17 @@ static int hle_selftest_main(int argc, char **argv) {
         return s_failures ? 1 : 0;
     }
 #endif
+
+    if (argc > 1 && strcmp(argv[1], "--io-pgd") == 0) {
+        nk_platform_mkdir_p(HLE_BUILD_ROOT "/hle_fd_namespace_ms");
+        hle_test_setenv("SR_MEMSTICK", HLE_BUILD_ROOT "/hle_fd_namespace_ms");
+        test_io_ioctl_pgd();
+        test_io_pgd_read_checks();
+        test_npdrm_edata_setup();
+        fprintf(stderr, "io-pgd: %d checks, %d failures\n", s_checks, s_failures);
+        free(g_mem_base);
+        return s_failures ? 1 : 0;
+    }
 
     if (argc > 1 && strcmp(argv[1], "--io-host-progress") == 0) {
         test_fd_host_progress();
@@ -81671,6 +83701,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_adhoc_audit_20261117_u02();
     test_adhoc_audit_20261117_u02_scan();
     test_adhoc_online_real_tcp_loopback_e2e();
+    test_local_play_host_lifecycle();
     test_adhoc_d2_d12_regressions();
     test_adhoc_d1_lifetime_across_term();
     test_adhoc_d4_ptp_open_connect_regression();
@@ -81679,6 +83710,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_adhoc_turned_off_ends_data_streams();
     test_adhoc_d8_d9_regressions();
     test_adhoc_online_all_39_handlers_real_tcp();
+    test_adhoc_two_process_loopback(argv[0]);
     test_unregistered_batch_profiler_refer_null();
     test_kernel_import_sweep_ge_head();
     test_ge_blocking_sync_waits_for_stalled_list();
@@ -81743,6 +83775,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_empty_stick_and_broken_saves();
     test_savedata_save_respects_the_card();
     test_savedata_commit_faults();
+    test_savedata_recovery_refused_named();
+    test_savedata_refused_names_kept_apart();
     test_savedata_nested_outputs();
     test_savedata_directory_read_error();
     test_utility_dialog_measured_states();
@@ -81931,6 +83965,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_bulk_clock_reads_are_side_effect_free();
     test_display_queries_do_not_progress_display();
     test_vcount_tracks_elapsed_source_periods();
+    test_vblank_wait_reports_owed_episodes();
     test_vcount_freezes_while_cpu_interrupts_are_masked();
     test_vcount_credits_one_deferred_period_on_resume();
     test_route_observer_waits_for_guest_scanout_state();
@@ -81938,6 +83973,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_extracted_data_prepares_before_guest_and_lookup_never_builds();
     test_disc_route_serves_archive_and_loose_content_in_one_namespace();
     test_archive_discovery_skips_unpack_folders_only();
+    test_archive_discovery_parallel_open_keeps_order();
     test_archive_discovery_walks_past_a_vanished_directory();
     test_primary_extracted_archive_duplicates_match_main();
     test_direct_xb_read_precedence_and_listing();
@@ -82063,6 +84099,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sas_noise_restarts_on_guest_reset();
     test_sas_core_with_mix_scales_caller_pcm();
     test_sas_core_with_mix_reports_each_refusal_once();
+    test_sas_reverb_first_active_request();
     test_sas_band_limited_resampling();
     test_sas_end_flags_refresh_per_cycle();
     test_sas_reinit_is_a_fresh_init();
@@ -82102,6 +84139,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_msgpipe_cancel_skips_paused_callback_wait();
     test_td23_guest_pointer_validation();
     test_kernel_import_sweep_memory_blocks_and_sdk_alias();
+    test_memory_blocks_past_256_live();
     test_memory_block_high_in_low_based_partition();
     test_td28_partition_free_reuse();
     test_alloc_block_at_fixed_address();
@@ -82145,6 +84183,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_pool_delete_tears_down_before_waking();
     test_pool_priority_attribute_orders_waiters();
     test_fpl_calls_are_quiet_without_trace();
+    test_guest_log_framing();
     test_std_handles_measured();
     test_std_handles_unmeasured_are_named();
     test_kernel_pool_bounds_measured();
@@ -82252,8 +84291,9 @@ static int hle_selftest_main(int argc, char **argv) {
 
     check_coroutine_lifecycle();
 
-    fprintf(stderr, "hle_thread_selftest: %d checks, %d failures\n",
-            s_checks, s_failures);
+    fprintf(stderr, "hle_thread_selftest: %d checks, %d failures", s_checks, s_failures);
+    if (s_skipped_cases) fprintf(stderr, ", %d skipped (#3619)", s_skipped_cases);
+    fputc(10, stderr);
     free(g_mem_base);
     return s_failures ? 1 : 0;
 }

@@ -48,6 +48,12 @@ static float dev_card_chrome(const NkUi *ui) {
            nk_ui_line_box(ui, NK_UI_CONTROL_HEIGHT, &label) + 3.0f * NK_UI_SPACE_3 + 20.0f;
 }
 
+/* Whether the log follows its newest line, and where this screen last put it. Clay
+   keeps the scroll state of a log that stays on screen; a log that opens again finds
+   none and follows. */
+static bool s_follow = true;
+static float s_put;
+
 static PlayerUiAction developer_log_op(PlayerUiDeveloperLogOp op) {
     PlayerUiAction result;
     result.kind = PLAYER_UI_ACTION_DEVELOPER_LOG;
@@ -75,6 +81,8 @@ PlayerUiAction player_ui_screen_developer_log(NkUi *ui, const PlayerUiDeveloperL
     float offset;
     NkUiScrollState scroll;
     NkUiNavDir page;
+    bool paged;
+    bool known;
     size_t count;
     size_t first;
     size_t last;
@@ -92,22 +100,32 @@ PlayerUiAction player_ui_screen_developer_log(NkUi *ui, const PlayerUiDeveloperL
                                                                : PLAYER_UI_DEVELOPER_LOG_LINES;
     end = (float)count * line_h > lines_height
         ? (float)count * line_h - lines_height : 0.0f;
-    /* The log opens on its newest lines and follows new ones while it shows the
-       end; scrolled up, it stays where it was put. Page Up and Page Down (the
-       pad's triggers) move it a box less one line, so a line carries over. */
-    offset = end;
-    if (nk_ui_scroll_state(ui, DEV_ID_BOX, &scroll) && scroll.offset < scroll.max_offset) {
-        offset = scroll.offset;
+    /* The log opens on its newest lines and follows new ones until the player moves
+       it up; scrolled up, it stays where it was put. Page Up and Page Down (the
+       pad's triggers) move it a box less one line, so a line carries over. A resize
+       or a text-size change moves the end under an offset the player never touched,
+       so what the player did is found by where Clay left the log against where this
+       screen put it, not by whether it is short of the newest end (#4663). */
+    known = nk_ui_scroll_state(ui, DEV_ID_BOX, &scroll);
+    if (!known) {
+        s_follow = true;
+    } else if (!s_follow || fabsf(scroll.offset - s_put) > 0.5f) {
+        s_follow = scroll.offset >= scroll.max_offset - 0.5f;
     }
+    offset = s_follow || !known ? end : scroll.offset;
+    paged = false;
     while (nk_ui_take_event(ui, NK_UI_EV_PAGE, &page)) {
         offset += page == NK_UI_DIR_RIGHT ? lines_height - line_h : line_h - lines_height;
+        paged = true;
     }
     if (offset > end) offset = end;
     if (offset < 0.0f) offset = 0.0f;
+    if (paged) s_follow = offset >= end - 0.5f;
     nk_ui_scroll_to(ui, DEV_ID_BOX, offset);
     /* Where Clay will draw the log this frame, which holds new lines back a
        frame while their room is laid out. */
     if (nk_ui_scroll_state(ui, DEV_ID_BOX, &scroll)) offset = scroll.offset;
+    s_put = offset;
     first = (size_t)(offset / line_h);
     last = (size_t)ceilf((offset + lines_height) / line_h);
     if (first > count) first = count;
@@ -163,9 +181,9 @@ PlayerUiAction player_ui_screen_developer_log(NkUi *ui, const PlayerUiDeveloperL
                 if (nk_ui_button(ui, PLAYER_UI_ID_DEVELOPER_LOG_SAVE, NK_UI_STR(DEVLOG_SAVE), 0u)) {
                     result = developer_log_op(PLAYER_UI_DEVELOPER_LOG_SAVE);
                 }
-                if (nk_ui_button(ui, PLAYER_UI_ID_DEVELOPER_LOG_INSPECT,
+                if (nk_ui_toggle(ui, PLAYER_UI_ID_DEVELOPER_LOG_INSPECT,
                                  model->inspecting ? NK_UI_STR(DEVLOG_INSPECTOR_ON)
-                                                   : NK_UI_STR(DEVLOG_INSPECTOR_OFF), 0u)) {
+                                                   : NK_UI_STR(DEVLOG_INSPECTOR_OFF), model->inspecting, 0u)) {
                     result = developer_log_op(PLAYER_UI_DEVELOPER_LOG_INSPECT);
                 }
                 if (nk_ui_button(ui, PLAYER_UI_ID_DEVELOPER_LOG_CLOSE, NK_UI_STR(DEVLOG_CLOSE),
@@ -178,7 +196,7 @@ PlayerUiAction player_ui_screen_developer_log(NkUi *ui, const PlayerUiDeveloperL
                        larger text size. */
                     float buttons = nk_ui_button_width(ui, NK_UI_STR(DEVLOG_COPY), 0u) +
                                     nk_ui_button_width(ui, NK_UI_STR(DEVLOG_SAVE), 0u) +
-                                    nk_ui_button_width(ui, NK_UI_STR(DEVLOG_INSPECTOR_OFF), 0u) +
+                                    nk_ui_toggle_width(ui, NK_UI_STR(DEVLOG_INSPECTOR_OFF)) +
                                     nk_ui_button_width(ui, NK_UI_STR(DEVLOG_CLOSE), NK_UI_BUTTON_PRIMARY) +
                                     4.0f * NK_UI_SPACE_3;
                     float room = inner - (buttons > 500.0f ? buttons : 500.0f);

@@ -73,6 +73,14 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
     (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_CONFIRM_FORMAT), safe_text(model->title, NK_UI_STR(REMOVE_GAME_FALLBACK)));
     nk_ui_text_role(ui, FLOW_ID_TITLE, nk_ui_frame_text(ui, text), NK_UI_TYPE_TITLE,
                     theme->paper);
+    /* Another image has this disc ID (#4415): which one leaves the library. */
+    if (model->image_label != NULL && model->image_label[0] != '\0') {
+        char image_text[NK_MAX_PATH + sizeof(NK_UI_STR(REMOVE_IMAGE_FORMAT))];
+        NkUiTextStyle image = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
+        (void)snprintf(image_text, sizeof(image_text), NK_UI_STR(REMOVE_IMAGE_FORMAT), model->image_label);
+        nk_ui_text(ui, nk_ui_child_id(FLOW_ID_TITLE, 1u),
+                   nk_ui_text_break_path(ui, image_text, &image, inner), &image);
+    }
     shown = model->items != NULL ? model->item_count : 0u;
     if (shown > PLAYER_UI_REMOVE_ITEM_CAP) shown = PLAYER_UI_REMOVE_ITEM_CAP;
     nk_ui_text_role(ui, FLOW_ID_LEAD,
@@ -937,8 +945,8 @@ PlayerUiAction player_ui_screen_cheats(NkUi *ui, const PlayerUiCheatsModel *mode
         NkUiFlowRow flow;
         const char *label = model->switch_on ? NK_UI_STR(REMOVE_CHEATS_SWITCH_ON) : NK_UI_STR(REMOVE_CHEATS_SWITCH_OFF);
         if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
-            nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, label, 0u));
-            if (nk_ui_button(ui, PLAYER_UI_ID_CHEATS_SWITCH, label, 0u)) {
+            nk_ui_flow_item(ui, &flow, nk_ui_toggle_width(ui, label));
+            if (nk_ui_toggle(ui, PLAYER_UI_ID_CHEATS_SWITCH, label, model->switch_on, 0u)) {
                 result = action(PLAYER_UI_ACTION_CHEATS, model->title_index,
                                 (PlayerUiPrimaryAction)PLAYER_UI_CHEATS_SWITCH);
             }
@@ -989,8 +997,6 @@ PlayerUiAction player_ui_screen_cheats(NkUi *ui, const PlayerUiCheatsModel *mode
                 const PlayerUiCheatsRow *cheat = &model->rows[i];
                 NkUiLayout line = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_3);
                 const bool cannot_run = cheat->reason != NULL && cheat->reason[0] != '\0';
-                const char *label = cheat->on ? NK_UI_STR(REMOVE_CHEATS_TURN_OFF)
-                                              : NK_UI_STR(REMOVE_CHEATS_TURN_ON);
                 uint32_t flags = NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT |
                                  (!cheat->on && !cheat->can_turn_on ? NK_UI_BUTTON_DISABLED : 0u);
                 line.align_y = NK_UI_ALIGN_CENTER;
@@ -999,11 +1005,12 @@ PlayerUiAction player_ui_screen_cheats(NkUi *ui, const PlayerUiCheatsModel *mode
                                     safe_text(cheat->name, ""), NK_UI_TYPE_BODY_S, theme->paper);
                     nk_ui_spacer(ui, (NkUiId)(FLOW_ID_ITEMS + 0x20u + (NkUiId)i), sizing_grow(),
                                  sizing_fixed(1.0f));
-                    /* The state in a word beside the switch, never by colour alone. */
-                    nk_ui_text_role(ui, (NkUiId)(FLOW_ID_ITEMS + 0x30u + (NkUiId)i),
-                                    safe_text(cheat->state, ""), NK_UI_TYPE_DATA,
-                                    cannot_run ? theme->warning : theme->muted);
-                    if (nk_ui_button(ui, (NkUiId)(PLAYER_UI_ID_CHEATS_ROW_BASE + (NkUiId)i), label, flags)) {
+                    if (cannot_run) {
+                        nk_ui_text_role(ui, (NkUiId)(FLOW_ID_ITEMS + 0x30u + (NkUiId)i),
+                                        safe_text(cheat->state, ""), NK_UI_TYPE_DATA, theme->warning);
+                    }
+                    if (nk_ui_toggle(ui, (NkUiId)(PLAYER_UI_ID_CHEATS_ROW_BASE + (NkUiId)i),
+                                     NULL, cheat->on, flags)) {
                         result = action(PLAYER_UI_ACTION_CHEATS, model->title_index,
                                         (PlayerUiPrimaryAction)(PLAYER_UI_CHEATS_ROW_BASE + (int)i));
                     }

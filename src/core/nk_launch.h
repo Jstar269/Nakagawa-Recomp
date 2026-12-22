@@ -66,6 +66,13 @@ enum {
     NK_REDUCE_MOTION_OFF = 2,     /* SR_REDUCE_MOTION=off */
 };
 
+/* High-contrast focus follows the same Automatic/On/Off contract as Reduce motion. */
+enum {
+    NK_HIGH_CONTRAST_FOCUS_SYSTEM = 0,
+    NK_HIGH_CONTRAST_FOCUS_ON = 1,
+    NK_HIGH_CONTRAST_FOCUS_OFF = 2,
+};
+
 /* Typed runtime provider configuration */
 typedef struct {
     int resolution_scale;
@@ -76,6 +83,7 @@ typedef struct {
     bool vsync;
     bool developer_mode;    /* exports SR_DEVELOPER_MODE=1: the runtime's developer HUD and pages (#314) */
     int reduce_motion;      /* NK_REDUCE_MOTION_*, exported as SR_REDUCE_MOTION for the overlay */
+    int high_contrast_focus; /* NK_HIGH_CONTRAST_FOCUS_*, exported as SR_HIGH_CONTRAST_FOCUS */
     bool benchmark_mode;
     bool gui_mode;        /* launch with --gui (interactive GUI) or --sched (headless scheduler) */
     uint32_t headless_accept_presented_frames; /* 0 disables the windowed acceptance checkpoint */
@@ -121,6 +129,11 @@ typedef struct {
        NK_RELAY_PORT_OFFSET (10000, PPSSPP's) as prepare_session leaves it. A value past 65535
        keeps online play off for the launch. */
     uint32_t online_play_port_offset;
+    /* Local play (#4085): when this device hosts, its address and subnet prefix
+       ("192.168.1.20/24"), and online_play_server is that address. Always exported as
+       SR_LOCAL_PLAY_HOST, empty unless online play is on for this launch and the address is
+       the server's and may host, so nothing listens otherwise. Empty when not hosting. */
+    char local_play_host[20];
     /* Optional local shared guest-memory channel, empty unless the player enabled
        its per-frame memory service for this launch. It never carries network data. */
     char guest_memory_channel[NK_GUEST_MEMORY_CHANNEL_NAME_MAX];
@@ -502,8 +515,17 @@ void nk_launch_stop(NkLaunchSession *session);
  * A run longer than max_bytes keeps its tail from the first whole line, after
  * one line saying how many bytes were cut. The disc ID must be 1-32 letters,
  * digits, '-' or '_'. Returns true and writes the kept path to out_path; on
- * failure out_path is empty and no partial copy is left. The events file
- * itself is never changed. */
+ * failure out_path is empty and both earlier logs keep their names. One keep of
+ * a disc's logs runs at a time, across processes (the lock file -last.txt.lock,
+ * tried once, never waited for): a keep that finds it taken fails at once
+ * (RUN_LOG_BUSY on stderr). The copy is staged as -last.txt.next; publishing
+ * is refused if the two identity reads detect a different file, or either
+ * read cannot supply a file number. A partial copy the system will not let
+ * it remove is named on stderr (RUN_LOG_PART_LEFT) and the next keep of that
+ * disc replaces it. The events file itself is never changed.
+ * Limit: a player from before #4450 does not take the lock. When it and a newer
+ * player end a run of the same game at the same moment in the same logs folder,
+ * one of the two runs' logs can be lost although both report it kept. */
 #define NK_LAUNCH_RUN_LOG_MAX_BYTES (16u * 1024u * 1024u)
 bool nk_launch_keep_run_log_in(const char *events_path, const char *log_dir,
                                const char *disc_id, uint64_t max_bytes,
@@ -512,6 +534,23 @@ bool nk_launch_keep_run_log_in(const char *events_path, const char *log_dir,
  * log), capped at NK_LAUNCH_RUN_LOG_MAX_BYTES. */
 bool nk_launch_keep_run_log(const char *events_path, const char *disc_id,
                             char *out_path, size_t out_size);
+
+#if defined(NK_LAUNCH_TEST_SEAMS)
+/* Test seam (launch test build only; production builds carry no seam): fn is called with
+ * the staging file's path at two points of nk_launch_keep_run_log_in. NAMED: every name the
+ * keep uses fits, before anything on disk is touched. PUBLISHING: the game's log lock is
+ * held, the earlier logs are moved aside and the staging file is about to become -last,
+ * where a test fails the publish or starts an overlapping keep. NULL turns it off. */
+typedef enum {
+    NK_LAUNCH_RUN_LOG_NAMED,
+    NK_LAUNCH_RUN_LOG_PUBLISHING
+} NkLaunchRunLogPoint;
+typedef void (*NkLaunchRunLogCheckpointFn)(NkLaunchRunLogPoint point, const char *staged_path,
+                                           void *ctx);
+void nk_launch_test_set_run_log_checkpoint(NkLaunchRunLogCheckpointFn fn, void *ctx);
+/* While true, every look-up of the staging file's volume and file number fails (reads 0). */
+void nk_launch_test_set_run_log_identity_unreadable(bool unreadable);
+#endif
 
 /* The card for a program the OS refused to start because a security product or
  * policy blocked it, built from the OS error the spawn reported
@@ -541,6 +580,18 @@ bool nk_launch_adhoc_off_path(const char *boot_event_path, char *out, size_t out
 /* Test builds only: 0 stands for a platform whose game cannot hold the stick's lock
    (nk_platform_title_holds_launch_lock false), 1 for one that can, -1 asks the platform. */
 void nk_launch_test_set_title_holds_lock(int holds);
+#endif
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* Test seam (the player-state test build only): fn sees the program's path just before
+ * nk_launch_start creates the game's process. False refuses it: no process is created, and the
+ * start fails with NK_ERROR_PROCESS_SPAWN. That test's fixture packages hold placeholder bytes,
+ * not a program, and Windows answers each one it is asked to start with a dialog that blocks the
+ * run (#4854). NULL turns it off. */
+typedef bool (*NkLaunchSpawnGuardFn)(const char *executable_path, void *ctx);
+void nk_launch_test_set_spawn_guard(NkLaunchSpawnGuardFn fn, void *ctx);
+/* The platform tool spawners also consult the same player-state test guard. */
+bool nk_launch_test_spawn_allowed(const char *executable_path);
 #endif
 
 #ifdef __cplusplus

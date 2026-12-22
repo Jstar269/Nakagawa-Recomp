@@ -49,9 +49,13 @@ typedef struct {
     NkUiId scroller;    /* 0, or the id of the registered scroll container that clips this entry */
     NkUiId up;          /* 0, or the entry an up move from this one lands on, whatever is nearer:
                            the first row under a tab strip names the strip's active tab. */
-    NkUiId down;        /* the same for a down move. Either is ignored, and the move is by
-                           position, when that entry is missing, disabled, pointer-only or in
-                           another scope. */
+    NkUiId down;        /* the same for a down move. */
+    NkUiId left;        /* the same for a left move: the row beside it in a second column,
+                           which a wrapped name can set a little higher or lower. */
+    NkUiId right;       /* the same for a right move. Any of the four is ignored, and the move
+                           is by position, when that entry is missing, disabled, pointer-only
+                           or in another scope; left and right also when this entry has
+                           NK_UI_FOCUS_OWNS_HORIZONTAL. */
 } NkUiFocusEntry;
 
 /* A scroll container. viewport is its visible rect; scroll_y and content_h describe
@@ -96,6 +100,9 @@ void nk_ui_focus_begin_frame(NkUiFocusGraph *graph);
    argument, a zero or duplicate id, a non-finite or negative-size rect, a scope out
    of range, or out of memory. */
 bool nk_ui_focus_register(NkUiFocusGraph *graph, const NkUiFocusEntry *entry);
+/* Names where a left and a right move from `id`, registered this frame, land (0: by
+   position). Returns false when `id` is not registered. */
+bool nk_ui_focus_link_beside(NkUiFocusGraph *graph, NkUiId id, NkUiId left, NkUiId right);
 bool nk_ui_focus_register_scroller(NkUiFocusGraph *graph, const NkUiFocusScroller *scroller);
 /* After a layout: each entry and scroller takes the rect the layout gave it,
    and each scroller its scroll offset and content height, so moves made before
@@ -103,7 +110,8 @@ bool nk_ui_focus_register_scroller(NkUiFocusGraph *graph, const NkUiFocusScrolle
    keep what they were registered with. For the two layouts after focus changed, the
    focused entry is brought into view again where this layout put it: a page that
    describes its focused control changes shape with the focus, after the move was
-   judged. */
+   judged. After that, a focused entry the last layout showed whole that this one moves
+   out of view in its content is brought into view again; a scroll alone moves nothing. */
 void nk_ui_focus_place(NkUiFocusGraph *graph,
                        bool (*rect_of)(void *user, NkUiId id, NkUiRect *rect),
                        bool (*scroll_of)(void *user, NkUiId id, float *scroll_y,
@@ -111,7 +119,9 @@ void nk_ui_focus_place(NkUiFocusGraph *graph,
                        void *user);
 /* Resolves the active scope and repairs focus: remembers the focus of the scope that
    was active, enters the new one (its remembered id, else a DEFAULT entry, else its
-   first enabled entry), and drops focus that no longer exists or became disabled. */
+   first enabled entry), and drops focus that no longer exists or became disabled. A
+   focus dropped within the active scope moves to its stand-in as a move would, with the
+   scrolls that bring it into view (nk_ui_focus_take_scroll). */
 void nk_ui_focus_end_frame(NkUiFocusGraph *graph);
 /* Drops the focus and what the active scope remembers, so the next
    nk_ui_focus_end_frame enters that scope afresh: its DEFAULT entry, else its
@@ -141,6 +151,8 @@ NkUiId nk_ui_focus_cycle(NkUiFocusGraph *graph, bool reverse);
    container that has to scroll to show the focused entry whole, the entry's own container
    first, then the containers around it. */
 bool nk_ui_focus_take_scroll(NkUiFocusGraph *graph, NkUiFocusScrollRequest *request);
+/* Whether such a request waits to be taken: the next layout scrolls to show the focus. */
+bool nk_ui_focus_scroll_pending(const NkUiFocusGraph *graph);
 /* Computes the scroll request that brings id fully into its own container's viewport
    (minimal movement). Returns false when id has no scroller or is already visible. */
 bool nk_ui_focus_scroll_into_view(const NkUiFocusGraph *graph, NkUiId id,

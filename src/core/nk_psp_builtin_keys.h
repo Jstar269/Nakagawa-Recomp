@@ -30,6 +30,9 @@ typedef struct NkPspBuiltinTag {
     const uint8_t *xorpad;   /* 16-byte type-5 pad, or NULL */
 } NkPspBuiltinTag;
 
+/* The flag-2 PGD header authentication key. */
+#define NK_PSP_PGD_DNAS_KEY "amctrl.dnas_key1A90"
+
 /* One flat KeyStore value ("kirk.cmd1.key", "kirk.keyvault.66", ...). */
 typedef struct NkPspBuiltinValue {
     const char *name;
@@ -42,6 +45,11 @@ typedef struct NkPspFirmwareTag {
     uint32_t tag;
     const char *what;
 } NkPspFirmwareTag;
+
+/* Experimental PSAR reader only. Raw block recipe (144 bytes) and outer AES key
+ * (16 bytes), deliberately outside the game recipes and flat KeyStore values. */
+const uint8_t *nk_psar_updater_key(void);
+const uint8_t *nk_psar_demangle_key(void);
 
 extern const NkPspBuiltinTag nk_psp_builtin_tags[];
 extern const size_t nk_psp_builtin_tag_count;

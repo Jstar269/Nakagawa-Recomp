@@ -320,7 +320,6 @@ class TestPublicExport(unittest.TestCase):
             "font/ltn8.pgf",
             "src/rt/pgf.c",
             "src/rt/pgf.h",
-            "src/rt/pgd.c",
             "src/rt/pgd.h",
             "tools/pgd_decrypt.py",
             "tools/pgd_e2e_harness.c",
@@ -328,6 +327,8 @@ class TestPublicExport(unittest.TestCase):
             "tools/test_pgd_decrypt.py",
         ):
             self.assertFalse((target_path / rel).exists(), f"{rel} must be excluded")
+        # The disc PGD reader is public under the name a retired private backend once had.
+        self.assertTrue((target_path / "src" / "rt" / "pgd.c").is_file())
         # Provenance metadata records the profile, source commit, and exclusions.
         metadata_path = target_path / "PUBLIC_EXPORT.json"
         self.assertTrue(metadata_path.is_file())
@@ -339,7 +340,9 @@ class TestPublicExport(unittest.TestCase):
         )
         self.assertGreater(len(metadata["excluded_paths"]), 0)
         self.assertIn("font/*.pgf", metadata["excluded_globs"])
-        self.assertIn("src/rt/pgd.c", metadata["excluded_paths"])
+        self.assertIn("src/rt/pgd.h", metadata["excluded_paths"])
+        self.assertIn("src/rt/pgf.c", metadata["excluded_paths"])
+        self.assertNotIn("src/rt/pgd.c", metadata["excluded_paths"])
         self.assertTrue(metadata.get("source_tree"))
 
     def test_public_safe_export_audits_in_public_scope_in_its_own_pre_commit(self):
@@ -365,10 +368,11 @@ class TestPublicExport(unittest.TestCase):
         for rel in (
             "font/jpn0.pgf",
             "src/rt/pgf.c",
-            "src/rt/pgd.c",
+            "src/rt/pgd.h",
             "tools/pgd_decrypt.py",
         ):
             self.assertTrue(public_candidate.is_excluded(rel, profile), rel)
+        self.assertFalse(public_candidate.is_excluded("src/rt/pgd.c", profile))
 
     def test_audit_detects_stale_export_when_synthetic_index_content_changes(self):
         # Issue #364: Use a minimal synthetic index where included content changes after export digest calculation.

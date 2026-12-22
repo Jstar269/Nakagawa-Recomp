@@ -24,6 +24,7 @@
 #include "nk_platform.h"
 #include "native_test_isolation.h"
 #include "nk_shared_helpers.h"   /* NkSha256 */
+#include "nk_achievements.h"     /* NK_ACH_USER_AGENT_MAX */
 #include "monocypher.h"
 #include "monocypher-ed25519.h"
 
@@ -35,12 +36,15 @@
 #undef NDEBUG
 #endif
 #include <assert.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #if defined(_WIN32) || defined(_WIN64)
 #include <windows.h>
+#include <bcrypt.h>   /* the download's SHA-256 before #5102, compared below */
 #else
+#include <signal.h>
 #include <unistd.h>
 #endif
 
@@ -52,6 +56,11 @@ static int g_skipped = 0;
 /* The v0.0.1 ZIP's published .sha256 asset, byte for byte. */
 static const char k_recorded_checksum[] =
     RECORDED_ZIP_SHA256 "  nakagawa-recomp-0.0.1-windows-x64.zip\r\n";
+
+/* The release lists below name the Windows ZIP: a Windows player's target, given on every
+   host so the same answers are read the same way wherever the test runs. */
+static const NkUpdateTarget k_windows = { NK_UPDATE_PLATFORM_WINDOWS_X64,
+                                          NK_UPDATE_CHANNEL_EARLY_RELEASE };
 
 /* ---- minisign signatures by a TEST-ONLY key --------------------------------------- */
 
@@ -358,15 +367,43 @@ static void test_versions(void) {
 
 /* ---- The recorded release list --------------------------------------------------- */
 
+/* json with its one `"prerelease": true` made `"prerelease": false`, in a new buffer. */
+static char *as_full_release(const char *json, size_t length, size_t *out_length) {
+    static const char flag[] = "\"prerelease\": true";
+    static const char full[] = "\"prerelease\": false";
+    const char *at = strstr(json, flag);
+    size_t head;
+    char *out;
+    assert(at && !strstr(at + 1, flag));
+    head = (size_t)(at - json);
+    *out_length = length - (sizeof(flag) - 1) + (sizeof(full) - 1);
+    out = (char *)malloc(*out_length + 1);
+    assert(out);
+    memcpy(out, json, head);
+    memcpy(out + head, full, sizeof(full) - 1);
+    memcpy(out + head + sizeof(full) - 1, at + sizeof(flag) - 1, length - head - (sizeof(flag) - 1));
+    out[*out_length] = '\0';
+    return out;
+}
+
 static void test_recorded_release_list(void) {
+    size_t recorded_length = 0;
     size_t length = 0;
-    char *json = read_fixture("tests/fixtures/update_check/github_releases_20261028.json", &length);
+    char *recorded = read_fixture("tests/fixtures/update_check/github_releases_20261028.json",
+                                  &recorded_length);
+    char *json;
     NkUpdateRelease release;
     NkUpdateError error;
-    assert(nk_update_parse_releases(json, length, &release, &error));
+    /* v0.0.1 is a GitHub pre-release, which the Early Release channel never offers. */
+    assert(!nk_update_parse_releases(&k_windows, recorded, recorded_length, &release, &error));
+    assert(strcmp(error.code, "UPDATE_NO_RELEASES") == 0);
+    /* Read as a full release, as an Early Release is published. */
+    json = as_full_release(recorded, recorded_length, &length);
+    free(recorded);
+    assert(nk_update_parse_releases(&k_windows, json, length, &release, &error));
     assert(strcmp(release.tag, "v0.0.1") == 0);
     assert(strcmp(release.version, "0.0.1") == 0);
-    assert(release.prerelease);
+    assert(!release.prerelease);
     assert(strcmp(release.page_url,
                   "https://github.com/Jstar269/nakagawa-recomp/releases/tag/v0.0.1") == 0);
     assert(strcmp(release.published, "2026-10-28") == 0);
@@ -406,12 +443,12 @@ static void test_recorded_release_list(void) {
             NkUpdateCheckResult result;
             memset(&net, 0, sizeof(net));
             add_answer(&net, NK_UPDATE_RELEASES_URL, json, length);
-            assert(nk_update_check(fake_open, &net, versions[i], &result, &error));
+            assert(nk_update_check(&k_windows, fake_open, &net, versions[i], &result, &error));
             assert(result.newer == newer[i]);
             assert(strcmp(result.newest.tag, "v0.0.1") == 0);
             assert(net.request_count == 1 && net.closes == 1);
             assert(strcmp(net.requested[0], "https://api.github.com/repos/Jstar269/"
-                                            "nakagawa-recomp/releases?per_page=10") == 0);
+                                            "nakagawa-recomp/releases/latest") == 0);
             assert(strcmp(net.hosts[0], "api.github.com") == 0);
         }
     }
@@ -425,7 +462,7 @@ static void test_recorded_release_list(void) {
 #define DOWNLOAD "https://github.com/Jstar269/nakagawa-recomp/releases/download/"
 
 static bool parse(const char *json, NkUpdateRelease *release, NkUpdateError *error) {
-    return nk_update_parse_releases(json, strlen(json), release, error);
+    return nk_update_parse_releases(&k_windows, json, strlen(json), release, error);
 }
 
 static void test_synthetic_release_lists(void) {
@@ -436,13 +473,13 @@ static void test_synthetic_release_lists(void) {
     assert(parse("[{\"tag_name\":\"v0.0.1\",\"html_url\":\"" PAGE "v0.0.1\",\"assets\":[]},"
                  "{\"tag_name\":\"v0.0.3\",\"draft\":true,\"html_url\":\"" PAGE "v0.0.3\"},"
                  "{\"tag_name\":\"nightly\",\"html_url\":\"https://example.com/\"},"
-                 "{\"tag_name\":\"v0.0.2-rc.1\",\"prerelease\":true,\"html_url\":\"" PAGE
+                 "{\"tag_name\":\"v0.0.2-rc.1\",\"prerelease\":false,\"html_url\":\"" PAGE
                  "v0.0.2-rc.1\",\"body\":\"## Notes\\n\\nSecond **candidate**.\","
                  "\"assets\":[{\"name\":\"nakagawa-recomp-0.0.2-rc.1-windows-x64.zip\","
                  "\"state\":\"uploaded\",\"size\":10,\"browser_download_url\":\"" DOWNLOAD
                  "v0.0.2-rc.1/nakagawa-recomp-0.0.2-rc.1-windows-x64.zip\"}]}]",
                  &release, &error));
-    assert(strcmp(release.tag, "v0.0.2-rc.1") == 0 && release.prerelease);
+    assert(strcmp(release.tag, "v0.0.2-rc.1") == 0 && !release.prerelease);
     assert(release.has_zip && !release.has_checksum && release.zip_digest[0] == '\0');
     assert(strcmp(release.notes, "Second candidate.") == 0);
     /* A release with no Windows ZIP is still the newest release. */
@@ -542,6 +579,230 @@ static void test_synthetic_release_lists(void) {
     assert(!parse("not json", &release, &error));
     assert(strcmp(error.code, "UPDATE_ANSWER_UNREADABLE") == 0);
     printf("[UPDATE_CHECK_TEST] synthetic release lists: PASS\n");
+}
+
+/* ---- Targets: the file each platform takes (#5102) ------------------------------- */
+
+/* One uploaded asset of release v<version>, named as tools/stage_install.py names them. */
+#define ASSET(version, file)                                                              \
+    "{\"name\":\"nakagawa-recomp-" version "-" file "\",\"state\":\"uploaded\",\"size\":10,"  \
+    "\"browser_download_url\":\"" DOWNLOAD "v" version "/nakagawa-recomp-" version "-" file "\"}"
+
+/* A release with every platform's file and checksum, the Windows installer and the
+   prerequisite sources beside them. */
+static const char k_every_platform[] =
+    "[{\"tag_name\":\"v1.0.0\",\"html_url\":\"" PAGE "v1.0.0\",\"assets\":["
+    ASSET("1.0.0", "windows-x64-setup.exe") "," ASSET("1.0.0", "prerequisite-sources.zip") ","
+    ASSET("1.0.0", "android-arm64.apk") "," ASSET("1.0.0", "android-arm64.apk.sha256") ","
+    ASSET("1.0.0", "linux-x64.tar.gz") "," ASSET("1.0.0", "linux-x64.tar.gz.sha256") ","
+    ASSET("1.0.0", "windows-x64.zip") "," ASSET("1.0.0", "windows-x64.zip.sha256") "]}]";
+
+/* A release with the Linux archive only. */
+static const char k_linux_only[] =
+    "[{\"tag_name\":\"v1.0.0\",\"html_url\":\"" PAGE "v1.0.0\",\"assets\":["
+    ASSET("1.0.0", "linux-x64.tar.gz") "," ASSET("1.0.0", "linux-x64.tar.gz.sha256") "]}]";
+
+static void test_release_targets(void) {
+    static const struct {
+        NkUpdatePlatform platform;
+        const char *file;
+    } platforms[] = {
+        { NK_UPDATE_PLATFORM_WINDOWS_X64, "nakagawa-recomp-1.0.0-windows-x64.zip" },
+        { NK_UPDATE_PLATFORM_LINUX_X64, "nakagawa-recomp-1.0.0-linux-x64.tar.gz" },
+        { NK_UPDATE_PLATFORM_ANDROID_ARM64, "nakagawa-recomp-1.0.0-android-arm64.apk" },
+    };
+    NkUpdateRelease release;
+    NkUpdateError error;
+    char name[128];
+    char url[256];
+    for (size_t i = 0; i < sizeof(platforms) / sizeof(platforms[0]); i++) {
+        NkUpdateTarget target = { platforms[i].platform, NK_UPDATE_CHANNEL_EARLY_RELEASE };
+        assert(nk_update_asset_name(platforms[i].platform, "1.0.0", name, sizeof(name)));
+        assert(strcmp(name, platforms[i].file) == 0);
+        /* Each target takes its own platform's file and checksum, and no other. */
+        assert(nk_update_parse_releases(&target, k_every_platform, strlen(k_every_platform),
+                                        &release, &error));
+        assert(strcmp(release.tag, "v1.0.0") == 0);
+        assert(release.has_zip && release.has_checksum);
+        assert(strcmp(release.zip_name, platforms[i].file) == 0);
+        snprintf(url, sizeof(url), DOWNLOAD "v1.0.0/%s", platforms[i].file);
+        assert(strcmp(release.zip_url, url) == 0);
+        snprintf(url, sizeof(url), DOWNLOAD "v1.0.0/%s.sha256", platforms[i].file);
+        assert(strcmp(release.checksum_url, url) == 0);
+        /* A release without this platform's file is still the newest one, with its page
+           and no download. */
+        assert(nk_update_parse_releases(&target, k_linux_only, strlen(k_linux_only), &release,
+                                        &error));
+        assert(strcmp(release.tag, "v1.0.0") == 0);
+        assert(release.has_zip == (platforms[i].platform == NK_UPDATE_PLATFORM_LINUX_X64));
+        assert(release.has_checksum == release.has_zip);
+    }
+    /* A platform no release builds for: the newest release, never a file. */
+    {
+        NkUpdateTarget none = { NK_UPDATE_PLATFORM_NONE, NK_UPDATE_CHANNEL_EARLY_RELEASE };
+        assert(nk_update_parse_releases(&none, k_every_platform, strlen(k_every_platform),
+                                        &release, &error));
+        assert(strcmp(release.tag, "v1.0.0") == 0 && !release.has_zip && !release.has_checksum);
+        assert(release.zip_name[0] == '\0' && release.zip_url[0] == '\0');
+    }
+    /* No name without a platform, a version, a version that is a tag's, or the room. */
+    memset(name, 'X', sizeof(name));
+    assert(!nk_update_asset_name(NK_UPDATE_PLATFORM_NONE, "1.0.0", name, sizeof(name)));
+    assert(name[0] == '\0');
+    assert(!nk_update_asset_name(NK_UPDATE_PLATFORM_LINUX_X64, NULL, name, sizeof(name)));
+    assert(!nk_update_asset_name(NK_UPDATE_PLATFORM_LINUX_X64, "", name, sizeof(name)));
+    assert(!nk_update_asset_name(NK_UPDATE_PLATFORM_LINUX_X64, "1.0.0/../x", name, sizeof(name)));
+    assert(name[0] == '\0');
+    assert(!nk_update_asset_name(NK_UPDATE_PLATFORM_WINDOWS_X64, "1.0.0", name,
+                                 sizeof("nakagawa-recomp-1.0.0-windows-x64.zip") - 1));
+    assert(name[0] == '\0');
+    assert(nk_update_asset_name(NK_UPDATE_PLATFORM_WINDOWS_X64, "1.0.0", name,
+                                sizeof("nakagawa-recomp-1.0.0-windows-x64.zip")));
+    /* This build's own target, which a NULL target means. */
+    {
+        NkUpdateTarget host = nk_update_host_target();
+        NkUpdatePlatform expected = NK_UPDATE_PLATFORM_NONE;
+#if (defined(_WIN32) || defined(_WIN64)) && (defined(__x86_64__) || defined(_M_X64))
+        expected = NK_UPDATE_PLATFORM_WINDOWS_X64;
+#elif defined(__ANDROID__) && defined(__aarch64__)
+        expected = NK_UPDATE_PLATFORM_ANDROID_ARM64;
+#elif defined(__linux__) && !defined(__ANDROID__) && defined(__x86_64__)
+        expected = NK_UPDATE_PLATFORM_LINUX_X64;
+#endif
+        assert(host.platform == expected);
+        assert(host.channel == NK_UPDATE_CHANNEL_EARLY_RELEASE);
+        assert(nk_update_parse_releases(NULL, k_every_platform, strlen(k_every_platform),
+                                        &release, &error));
+        assert(release.has_zip == (expected != NK_UPDATE_PLATFORM_NONE));
+        if (release.has_zip) {
+            assert(nk_update_asset_name(expected, "1.0.0", name, sizeof(name)));
+            assert(strcmp(release.zip_name, name) == 0);
+        }
+    }
+    printf("[UPDATE_CHECK_TEST] release file per platform: PASS\n");
+}
+
+/* ---- Nightly versions: never offered to an Early Release player (#5102) ----------- */
+
+static bool date_stamped(const char *text) {
+    NkSemver version;
+    assert(nk_semver_parse(text, &version));
+    return nk_semver_is_date_stamped(&version);
+}
+
+static void test_nightly_versions(void) {
+    static const char *const dated[] = {
+        "0.1.1-20261225", "v0.1.1-20261225", "0.2.0-nightly.20261231", "1.0.0-20260101.2",
+        "0.1.1-20261225+build.4"
+    };
+    static const char *const undated[] = {
+        "0.1.0", "0.1.1-rc.1", "0.1.1-dev", "0.1.1-2026122", "0.1.1-202612250",
+        "0.1.1-20261325", "0.1.1-20261200", "0.1.1-20261232", "0.1.1-20260001",
+        "0.1.1-x20261225", "0.1.1-rc.20261325", "20261225.0.0"
+    };
+    NkUpdateRelease release;
+    NkUpdateError error;
+    for (size_t i = 0; i < sizeof(dated) / sizeof(dated[0]); i++) assert(date_stamped(dated[i]));
+    for (size_t i = 0; i < sizeof(undated) / sizeof(undated[0]); i++) {
+        assert(!date_stamped(undated[i]));
+    }
+    assert(!nk_semver_is_date_stamped(NULL));
+    /* Decision on #5102: Nightlies are GitHub pre-releases. Every pre-release is skipped,
+       whatever its name, including the names the date test misses (a hyphen inside the
+       identifier, no separator, a date in the build metadata); the full release is offered,
+       wherever it stands in the list. */
+    {
+        static const char nightlies[] =
+            "{\"tag_name\":\"v0.2.0-nightly-20261231\",\"prerelease\":true,\"html_url\":\"" PAGE
+            "v0.2.0-nightly-20261231\"},"
+            "{\"tag_name\":\"v0.1.1-20261225-1\",\"prerelease\":true,\"html_url\":\"" PAGE
+            "v0.1.1-20261225-1\"},"
+            "{\"tag_name\":\"v1.0.0-rc20261225\",\"prerelease\":true,\"html_url\":\"" PAGE
+            "v1.0.0-rc20261225\"},"
+            "{\"tag_name\":\"v0.1.1+20261225\",\"prerelease\":true,\"html_url\":\"" PAGE
+            "v0.1.1+20261225\"},"
+            "{\"tag_name\":\"v0.1.2-rc.1\",\"prerelease\":true,\"html_url\":\"" PAGE "v0.1.2-rc.1\"}";
+        static const char full[] =
+            "{\"tag_name\":\"v0.1.0\",\"prerelease\":false,\"html_url\":\"" PAGE "v0.1.0\"}";
+        char list[2048];
+        static const NkUpdateTarget stray = { NK_UPDATE_PLATFORM_WINDOWS_X64,
+                                              (NkUpdateChannel)7 };
+        assert(!date_stamped("v0.2.0-nightly-20261231") && !date_stamped("v0.1.1-20261225-1") &&
+               !date_stamped("v1.0.0-rc20261225") && !date_stamped("v0.1.1+20261225"));
+        snprintf(list, sizeof(list), "[%s,%s]", nightlies, full);
+        assert(parse(list, &release, &error));
+        assert(strcmp(release.tag, "v0.1.0") == 0 && !release.prerelease);
+        snprintf(list, sizeof(list), "[%s,%s]", full, nightlies);
+        assert(parse(list, &release, &error));
+        assert(strcmp(release.tag, "v0.1.0") == 0);
+        /* A channel value that is not one reads as Early Release: no Nightly. */
+        assert(nk_update_parse_releases(&stray, list, strlen(list), &release, &error));
+        assert(strcmp(release.tag, "v0.1.0") == 0);
+        /* Pre-releases only: no release for this player. */
+        snprintf(list, sizeof(list), "[%s]", nightlies);
+        assert(!parse(list, &release, &error) && strcmp(error.code, "UPDATE_NO_RELEASES") == 0);
+    }
+    /* The second guard: a date-stamped name published as a full release is still a
+       Nightly's. By SemVer v0.1.1-20261225 is newer than v0.1.0; v0.1.0 is offered. */
+    assert(parse("[{\"tag_name\":\"v0.1.1-20261225\",\"prerelease\":false,\"html_url\":\"" PAGE
+                 "v0.1.1-20261225\"},{\"tag_name\":\"v0.1.0\",\"html_url\":\"" PAGE "v0.1.0\"}]",
+                 &release, &error));
+    assert(strcmp(release.tag, "v0.1.0") == 0);
+    /* Full releases otherwise count, a release candidate published as one included. */
+    assert(parse("[{\"tag_name\":\"v0.1.0\",\"html_url\":\"" PAGE "v0.1.0\"},"
+                 "{\"tag_name\":\"v0.2.0-nightly.20261231\",\"html_url\":\"" PAGE
+                 "v0.2.0-nightly.20261231\"},{\"tag_name\":\"v0.1.1-rc.1\",\"prerelease\":false,"
+                 "\"html_url\":\"" PAGE "v0.1.1-rc.1\"}]", &release, &error));
+    assert(strcmp(release.tag, "v0.1.1-rc.1") == 0);
+    assert(parse("[{\"tag_name\":\"v0.1.0\",\"html_url\":\"" PAGE "v0.1.0\"},"
+                 "{\"tag_name\":\"v0.1.1\",\"prerelease\":false,\"html_url\":\"" PAGE "v0.1.1\"}]",
+                 &release, &error));
+    assert(strcmp(release.tag, "v0.1.1") == 0);
+    /* Nightlies only: no release for this player. */
+    assert(!parse("[{\"tag_name\":\"v0.1.1-20261225\",\"html_url\":\"" PAGE "v0.1.1-20261225\"}]",
+                  &release, &error));
+    assert(strcmp(error.code, "UPDATE_NO_RELEASES") == 0);
+    /* A Nightly's page outside this repository still fails the whole answer closed. */
+    assert(!parse("[{\"tag_name\":\"v0.1.1-20261225\",\"html_url\":\"https://example.com/\"},"
+                  "{\"tag_name\":\"v0.1.0\",\"html_url\":\"" PAGE "v0.1.0\"}]", &release, &error));
+    assert(strcmp(error.code, "UPDATE_ANSWER_UNEXPECTED") == 0);
+    /* #5119: the page check runs before the pre-release skip too, so a pre-release whose page is
+       outside this repository fails the whole answer closed, like a date-named one. */
+    assert(!parse("[{\"tag_name\":\"v0.1.2-rc.1\",\"prerelease\":true,"
+                  "\"html_url\":\"https://example.com/\"},"
+                  "{\"tag_name\":\"v0.1.0\",\"html_url\":\"" PAGE "v0.1.0\"}]", &release, &error));
+    assert(strcmp(error.code, "UPDATE_ANSWER_UNEXPECTED") == 0);
+    /* #5119: only false makes a full release. null, the string "true", 1 and even the string
+       "false" are read as a pre-release and skipped; an entry without the field is a full one. */
+    {
+        static const char *const odd[] = { "null", "\"true\"", "1", "\"false\"", "0", "{}" };
+        char list[512];
+        for (size_t i = 0; i < sizeof(odd) / sizeof(odd[0]); i++) {
+            snprintf(list, sizeof(list),
+                     "[{\"tag_name\":\"v0.1.2\",\"prerelease\":%s,\"html_url\":\"" PAGE
+                     "v0.1.2\"},{\"tag_name\":\"v0.1.0\",\"prerelease\":false,\"html_url\":\""
+                     PAGE "v0.1.0\"}]", odd[i]);
+            assert(parse(list, &release, &error));
+            assert(strcmp(release.tag, "v0.1.0") == 0);
+        }
+        assert(parse("[{\"tag_name\":\"v0.1.2\",\"html_url\":\"" PAGE "v0.1.2\"},"
+                     "{\"tag_name\":\"v0.1.0\",\"prerelease\":false,\"html_url\":\"" PAGE
+                     "v0.1.0\"}]", &release, &error));
+        assert(strcmp(release.tag, "v0.1.2") == 0);
+    }
+    /* The check: a v0.1.0 player sees no newer release while a Nightly is the newest. */
+    {
+        static const char list[] =
+            "[{\"tag_name\":\"v0.1.1-20261225\",\"html_url\":\"" PAGE "v0.1.1-20261225\"},"
+            "{\"tag_name\":\"v0.1.0\",\"html_url\":\"" PAGE "v0.1.0\"}]";
+        FakeNet net;
+        NkUpdateCheckResult result;
+        memset(&net, 0, sizeof(net));
+        add_answer(&net, NK_UPDATE_RELEASES_URL, list, strlen(list));
+        assert(nk_update_check(&k_windows, fake_open, &net, "0.1.0", &result, &error));
+        assert(!result.newer && strcmp(result.newest.tag, "v0.1.0") == 0);
+    }
+    printf("[UPDATE_CHECK_TEST] Nightly versions: PASS\n");
 }
 
 static void test_short_notes(void) {
@@ -935,7 +1196,7 @@ static void test_check_failures(void) {
     memset(&net, 0, sizeof(net));
     add_answer(&net, NK_UPDATE_RELEASES_URL, big, 2);
     net.answers[0].reachable = false;
-    assert(!nk_update_check(fake_open, &net, "0.0.1", &result, &error));
+    assert(!nk_update_check(NULL, fake_open, &net, "0.0.1", &result, &error));
     assert(strcmp(error.code, "UPDATE_OFFLINE") == 0);
     assert(strcmp(error.title, "Couldn't reach GitHub") == 0);
     assert(net.request_count == 1);   /* no retry */
@@ -943,7 +1204,7 @@ static void test_check_failures(void) {
     memset(&net, 0, sizeof(net));
     add_answer(&net, NK_UPDATE_RELEASES_URL, big, 2);
     net.answers[0].final_url = "https://example.com/releases";
-    assert(!nk_update_check(fake_open, &net, "0.0.1", &result, &error));
+    assert(!nk_update_check(NULL, fake_open, &net, "0.0.1", &result, &error));
     assert(strcmp(error.code, "UPDATE_REDIRECT_REJECTED") == 0 && net.closes == 1);
     /* A redirect that names an allowed host as userinfo, or adds a port: still another
        host, refused, and nothing more is asked. */
@@ -956,7 +1217,7 @@ static void test_check_failures(void) {
             memset(&net, 0, sizeof(net));
             add_answer(&net, NK_UPDATE_RELEASES_URL, big, 2);
             net.answers[0].final_url = disguised[i];
-            assert(!nk_update_check(fake_open, &net, "0.0.1", &result, &error));
+            assert(!nk_update_check(NULL, fake_open, &net, "0.0.1", &result, &error));
             assert(strcmp(error.code, "UPDATE_REDIRECT_REJECTED") == 0);
             assert(net.request_count == 1 && net.closes == 1);
         }
@@ -968,7 +1229,7 @@ static void test_check_failures(void) {
         add_answer(&net, NK_UPDATE_RELEASES_URL, big, 2);
         net.answers[0].misdeclared = true;
         net.answers[0].declared_length = declared;
-        assert(!nk_update_check(fake_open, &net, "0.0.1", &result, &error));
+        assert(!nk_update_check(NULL, fake_open, &net, "0.0.1", &result, &error));
         assert(strcmp(error.code, "UPDATE_NO_RELEASES") == 0 && net.closes == 1);
     }
     /* An answer larger than any release list. */
@@ -978,13 +1239,13 @@ static void test_check_failures(void) {
         unsigned char *huge = (unsigned char *)calloc(size, 1);
         assert(huge);
         add_answer(&net, NK_UPDATE_RELEASES_URL, huge, size);
-        assert(!nk_update_check(fake_open, &net, "0.0.1", &result, &error));
+        assert(!nk_update_check(NULL, fake_open, &net, "0.0.1", &result, &error));
         assert(strcmp(error.code, "UPDATE_ANSWER_TOO_LARGE") == 0 && net.closes == 1);
         free(huge);
     }
     /* A build without a comparable version asks nothing. */
     memset(&net, 0, sizeof(net));
-    assert(!nk_update_check(fake_open, &net, "dev", &result, &error));
+    assert(!nk_update_check(NULL, fake_open, &net, "dev", &result, &error));
     assert(strcmp(error.code, "UPDATE_VERSION_UNKNOWN") == 0 && net.request_count == 0);
     printf("[UPDATE_CHECK_TEST] check failures: PASS\n");
 }
@@ -1100,7 +1361,8 @@ static void test_download(void) {
         for (size_t i = 0; i < 4; i++) {
             assert(strcmp(net.hosts[i], "github.com;release-assets.githubusercontent.com") == 0);
         }
-#if defined(_WIN32) || defined(_WIN64)
+        /* On every host (#5102): the download's SHA-256 is the project's own, so a given
+           transport's download is verified and kept off Windows too. */
         assert(ok && strcmp(zip, expected_zip) == 0);
         {
             char saved[8] = { 0 };
@@ -1109,12 +1371,6 @@ static void test_download(void) {
             fclose(file);
             assert(memcmp(saved, "hello", 5) == 0);
         }
-#else
-        /* Linux has no native transport or SHA-256 check yet: the download is
-           refused and leaves nothing behind. */
-        assert(!ok && strcmp(error.code, "UPDATE_PLATFORM_UNSUPPORTED") == 0);
-        assert(!nk_platform_file_exists(expected_zip));
-#endif
     }
 
     /* A tampered checksum file under a good signature: stop before the ZIP. */
@@ -1223,11 +1479,7 @@ static void test_download(void) {
     add_answer(&net, release.zip_url, "hello", 5);
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
                                zip, sizeof(zip), &error));
-#if defined(_WIN32) || defined(_WIN64)
     assert(strcmp(error.code, "UPDATE_HASH_MISMATCH") == 0);
-#else
-    assert(strcmp(error.code, "UPDATE_PLATFORM_UNSUPPORTED") == 0);
-#endif
     assert(zip[0] == '\0' && !nk_platform_file_exists(expected_zip));
     {
         char partial[NATIVE_TEST_PATH_MAX + 200];
@@ -1345,7 +1597,1580 @@ static void test_download(void) {
     printf("[UPDATE_CHECK_TEST] download verification: PASS\n");
 }
 
+/* ---- The download's SHA-256, the same on every host (#5102) ----------------------- */
+
+/* package_builder_download_verified over size bytes served by the fake transport, against
+   the pinned digest sha256. The code it fails with goes to code. */
+static bool verify_bytes(const unsigned char *bytes, size_t size, const char *sha256,
+                         char *code, size_t code_size) {
+    PackagePrerequisite item;
+    FakeNet net;
+    char destination[NATIVE_TEST_PATH_MAX + 32];
+    char message[512];
+    bool ok;
+    memset(&item, 0, sizeof(item));
+    snprintf(item.name, sizeof(item.name), "hash vector");
+    snprintf(item.host, sizeof(item.host), "github.com");
+    snprintf(item.allowed_hosts, sizeof(item.allowed_hosts), "github.com");
+    snprintf(item.url, sizeof(item.url), DOWNLOAD "v0.0.2/vector.bin");
+    snprintf(item.sha256, sizeof(item.sha256), "%s", sha256);
+    item.size_bytes = size;
+    snprintf(destination, sizeof(destination), "%s%cvector.bin", native_test_get_root(),
+             nk_platform_path_separator());
+    (void)nk_remove_utf8(destination);
+    memset(&net, 0, sizeof(net));
+    add_answer(&net, item.url, bytes, size);
+    ok = package_builder_download_verified(&item, destination, fake_open, &net, NULL, NULL,
+                                           code, code_size, message, sizeof(message));
+    assert(net.request_count == 1 && net.closes == 1);
+    /* Kept only when it matched; never a .part left behind. */
+    assert(nk_platform_file_exists(destination) == ok);
+    {
+        char partial[NATIVE_TEST_PATH_MAX + 40];
+        snprintf(partial, sizeof(partial), "%s.part", destination);
+        assert(!nk_platform_file_exists(partial));
+    }
+    (void)nk_remove_utf8(destination);
+    return ok;
+}
+
+#if defined(_WIN32) || defined(_WIN64)
+/* The digest as the download computed it before #5102: Windows CNG, in the same calls. */
+static void cng_sha256_hex(const unsigned char *bytes, size_t size, char hex_out[65]) {
+    static const char hex[] = "0123456789abcdef";
+    BCRYPT_ALG_HANDLE algorithm = NULL;
+    BCRYPT_HASH_HANDLE hash = NULL;
+    unsigned char *object = NULL;
+    unsigned char digest[32];
+    DWORD object_size = 0;
+    DWORD result_size = 0;
+    assert(BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, NULL, 0) >= 0);
+    assert(BCryptGetProperty(algorithm, BCRYPT_OBJECT_LENGTH, (PUCHAR)&object_size,
+                             sizeof(object_size), &result_size, 0) >= 0);
+    object = (unsigned char *)malloc(object_size);
+    assert(object);
+    assert(BCryptCreateHash(algorithm, &hash, object, object_size, NULL, 0, 0) >= 0);
+    for (size_t done = 0; done < size;) {   /* in the download's 64 KiB reads */
+        size_t count = size - done < 65536u ? size - done : 65536u;
+        assert(BCryptHashData(hash, (PUCHAR)(bytes + done), (ULONG)count, 0) >= 0);
+        done += count;
+    }
+    assert(BCryptFinishHash(hash, digest, sizeof(digest), 0) >= 0);
+    BCryptDestroyHash(hash);
+    free(object);
+    BCryptCloseAlgorithmProvider(algorithm, 0);
+    for (size_t i = 0; i < 32; i++) {
+        hex_out[i * 2] = hex[digest[i] >> 4];
+        hex_out[i * 2 + 1] = hex[digest[i] & 15];
+    }
+    hex_out[64] = '\0';
+}
+#endif
+
+static void test_download_hash(void) {
+    /* FIPS 180-2 appendix B: "abc", the 448-bit message, and a million "a". */
+    static const char two_block[] = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    const size_t million = 1000000u;
+    unsigned char *a_million = (unsigned char *)malloc(million);
+    unsigned char *noise;
+    const size_t noise_size = 200003u;   /* odd, and over three 64 KiB reads */
+    uint32_t state = 0x5102u;
+    char code[64];
+    char vector[65];
+    assert(a_million);
+    memset(a_million, 'a', million);
+    assert(verify_bytes((const unsigned char *)"abc", 3,
+                        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                        code, sizeof(code)));
+    assert(verify_bytes((const unsigned char *)two_block, strlen(two_block),
+                        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+                        code, sizeof(code)));
+    assert(verify_bytes(a_million, million,
+                        "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0",
+                        code, sizeof(code)));
+    /* A digest written in capitals is the same digest. */
+    assert(verify_bytes((const unsigned char *)"abc", 3,
+                        "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD",
+                        code, sizeof(code)));
+    /* One digit off: the download is discarded. */
+    snprintf(vector, sizeof(vector), "%s",
+             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd1");
+    assert(!verify_bytes(a_million, million, vector, code, sizeof(code)));
+    assert(strcmp(code, "HASH_MISMATCH") == 0);
+    noise = (unsigned char *)malloc(noise_size);
+    assert(noise);
+    for (size_t i = 0; i < noise_size; i++) {   /* xorshift32 */
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        noise[i] = (unsigned char)state;
+    }
+#if defined(_WIN32) || defined(_WIN64)
+    /* The digest Windows CNG gives the same bytes is the one the download accepts. */
+    cng_sha256_hex((const unsigned char *)"abc", 3, vector);
+    assert(strcmp(vector, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0);
+    cng_sha256_hex(a_million, million, vector);
+    assert(verify_bytes(a_million, million, vector, code, sizeof(code)));
+    cng_sha256_hex(noise, noise_size, vector);
+    assert(verify_bytes(noise, noise_size, vector, code, sizeof(code)));
+#endif
+    /* The same digest from the helper the download now uses, on every host. */
+    {
+        static const char hex[] = "0123456789abcdef";
+        uint8_t digest[32];
+        sha256_of(noise, noise_size, digest);
+        for (size_t i = 0; i < 32; i++) {
+            vector[i * 2] = hex[digest[i] >> 4];
+            vector[i * 2 + 1] = hex[digest[i] & 15];
+        }
+        vector[64] = '\0';
+        assert(verify_bytes(noise, noise_size, vector, code, sizeof(code)));
+        noise[noise_size / 2] ^= 1u;
+        assert(!verify_bytes(noise, noise_size, vector, code, sizeof(code)));
+        assert(strcmp(code, "HASH_MISMATCH") == 0);
+    }
+    free(noise);
+    free(a_million);
+    printf("[UPDATE_CHECK_TEST] download SHA-256 on every host: PASS\n");
+}
+
+/* ---- The redirect rule a host's one-request client shares (#5102) ------------------ */
+
+typedef struct {
+    int status;             /* 0: no answer */
+    const char *location;
+    const char *body;
+} ScriptedHop;
+
+typedef struct {
+    ScriptedHop hops[8];
+    size_t hop_count;
+    size_t requests;
+    char requested[8][512];
+    char user_agent[160];
+    int opened;
+    int closed;
+    const char *body;
+    size_t offset;
+} HopScript;
+
+static bool hop_read(void *context, unsigned char *buffer, size_t capacity, size_t *bytes_read) {
+    HopScript *script = (HopScript *)context;
+    size_t left = strlen(script->body) - script->offset;
+    size_t count = left < capacity ? left : capacity;
+    memcpy(buffer, script->body + script->offset, count);
+    script->offset += count;
+    *bytes_read = count;
+    return true;
+}
+
+static void hop_closed(void *context) {
+    ((HopScript *)context)->closed++;
+}
+
+static bool scripted_get_once(void *context, const char *url, const char *user_agent,
+                              PackageHttpHop *hop) {
+    HopScript *script = (HopScript *)context;
+    const ScriptedHop *answer;
+    assert(script->requests < 8);
+    snprintf(script->requested[script->requests], sizeof(script->requested[0]), "%s", url);
+    snprintf(script->user_agent, sizeof(script->user_agent), "%s", user_agent);
+    if (script->requests >= script->hop_count) {
+        script->requests++;
+        return false;
+    }
+    answer = &script->hops[script->requests++];
+    if (answer->status == 0) return false;
+    hop->status = answer->status;
+    hop->location = answer->location;
+    hop->has_content_length = answer->body != NULL;
+    hop->content_length = answer->body ? strlen(answer->body) : 0u;
+    hop->context = script;
+    hop->read = hop_read;
+    hop->close = hop_closed;
+    script->body = answer->body ? answer->body : "";
+    script->offset = 0;
+    script->opened++;
+    return true;
+}
+
+static void script_hop(HopScript *script, int status, const char *location, const char *body) {
+    assert(script->hop_count < 8);
+    script->hops[script->hop_count].status = status;
+    script->hops[script->hop_count].location = location;
+    script->hops[script->hop_count].body = body;
+    script->hop_count++;
+}
+
+/* A PackageHttpOpen over the script, as a host's transport is built on the rule. */
+static bool following_open(void *context, const char *url, const char *allowed_hosts,
+                           PackageHttpResponse *response) {
+    return package_http_open_following(scripted_get_once, context, NULL, url, allowed_hosts,
+                                       response);
+}
+
+#define UPDATE_HOSTS "github.com;release-assets.githubusercontent.com"
+#define ASSET_HOST "https://release-assets.githubusercontent.com/"
+
+static void test_redirect_rule(void) {
+    static const char start[] = DOWNLOAD "v0.0.2/nakagawa-recomp-0.0.2-windows-x64.zip";
+    static const char *const hops[] = {
+        ASSET_HOST "1", DOWNLOAD "2", ASSET_HOST "3", ASSET_HOST "4", ASSET_HOST "5",
+        ASSET_HOST "6"
+    };
+    static const int redirect_codes[] = { 301, 302, 303, 307, 308 };
+    PackageHttpOptions options;
+    PackageHttpResponse response;
+    HopScript script;
+    unsigned char body[16];
+    size_t got = 0;
+
+    /* No redirect: the answer itself, with the default user agent. */
+    memset(&script, 0, sizeof(script));
+    script_hop(&script, 200, NULL, "hello");
+    assert(package_http_open_following(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
+                                       &response));
+    assert(strcmp(response.final_url, start) == 0 && response.http_status == 200);
+    assert(response.has_content_length && response.content_length == 5u);
+    assert(response.read(response.context, body, sizeof(body), &got) && got == 5u);
+    assert(memcmp(body, "hello", 5) == 0);
+    assert(strcmp(script.user_agent, "NakagawaRecomp/PrerequisiteBootstrap") == 0);
+    response.close(response.context);
+    assert(script.requests == 1 && script.opened == 1 && script.closed == 1);
+
+    /* Five redirects, each code that redirects, each target allowed: followed, and each
+       answer it leaves is closed. */
+    memset(&script, 0, sizeof(script));
+    for (size_t i = 0; i < 5; i++) script_hop(&script, redirect_codes[i], hops[i], NULL);
+    script_hop(&script, 200, NULL, "hello");
+    options.user_agent = "NakagawaRecomp/0.0.2 (test)";
+    options.cancel = NULL;
+    assert(package_http_open_following(scripted_get_once, &script, &options, start,
+                                       UPDATE_HOSTS, &response));
+    assert(strcmp(response.final_url, hops[4]) == 0 && response.http_status == 200);
+    assert(script.requests == 6 && script.closed == 5);
+    for (size_t i = 0; i < 5; i++) assert(strcmp(script.requested[i + 1], hops[i]) == 0);
+    assert(strcmp(script.user_agent, "NakagawaRecomp/0.0.2 (test)") == 0);
+    response.close(response.context);
+    assert(script.closed == 6);
+
+    /* A sixth redirect fails, and nothing more is asked for. */
+    memset(&script, 0, sizeof(script));
+    for (size_t i = 0; i < 6; i++) script_hop(&script, 302, hops[i], NULL);
+    script_hop(&script, 200, NULL, "hello");
+    assert(!package_http_open_following(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
+                                        &response));
+    assert(script.requests == 6 && script.closed == script.opened);
+    /* A sixth redirect that leaves the hosts is handed back like any other, as WinHTTP's
+       transport does: the off-list check comes before the count. */
+    memset(&script, 0, sizeof(script));
+    for (size_t i = 0; i < 5; i++) script_hop(&script, 302, hops[i], NULL);
+    script_hop(&script, 302, "https://example.com/sixth", NULL);
+    assert(package_http_open_following(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
+                                       &response));
+    assert(script.requests == 6 && strcmp(response.final_url, "https://example.com/sixth") == 0);
+    assert(response.http_status == 302 && script.closed == 5);
+    response.close(response.context);
+    assert(script.closed == 6);
+
+    /* A redirect off the allowed hosts is not followed: it comes back for the caller's
+       check of final_url to refuse, without the redirect body's length. */
+    memset(&script, 0, sizeof(script));
+    script_hop(&script, 302, "https://example.com/nakagawa-recomp.zip", "moved");
+    script_hop(&script, 200, NULL, "hello");
+    assert(package_http_open_following(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
+                                       &response));
+    assert(script.requests == 1);
+    assert(strcmp(response.final_url, "https://example.com/nakagawa-recomp.zip") == 0);
+    assert(!package_builder_url_allowed(response.final_url, UPDATE_HOSTS));
+    assert(response.http_status == 302);
+    assert(!response.has_content_length && response.content_length == 0u);
+    response.close(response.context);
+    assert(script.closed == 1);
+    /* Hosts that only look like an allowed one, as redirect targets: never asked for. The
+       host is compared whole, in any case, with no user part and no port. */
+    {
+        static const char *const look_alikes[] = {
+            "https://evilgithub.com/x", "https://github.com.example.com/x",
+            "https://github.com@example.com/x", "https://github.com:8443/x",
+            "https://release-assets.githubusercontent.com.example.com/x",
+            "https://githubusercontent.com/x"
+        };
+        for (size_t i = 0; i < sizeof(look_alikes) / sizeof(look_alikes[0]); i++) {
+            memset(&script, 0, sizeof(script));
+            script_hop(&script, 302, look_alikes[i], NULL);
+            script_hop(&script, 200, NULL, "hello");
+            assert(package_http_open_following(scripted_get_once, &script, NULL, start,
+                                               UPDATE_HOSTS, &response));
+            assert(script.requests == 1 && strcmp(response.final_url, look_alikes[i]) == 0);
+            assert(!package_builder_url_allowed(response.final_url, UPDATE_HOSTS));
+            response.close(response.context);
+            /* Nor as the first URL. */
+            memset(&script, 0, sizeof(script));
+            script_hop(&script, 200, NULL, "hello");
+            assert(!package_http_open_following(scripted_get_once, &script, NULL,
+                                                look_alikes[i], UPDATE_HOSTS, &response));
+            assert(script.requests == 0);
+        }
+        /* The same host in capitals is the same host: followed. */
+        memset(&script, 0, sizeof(script));
+        script_hop(&script, 302, "https://GITHUB.COM/x", NULL);
+        script_hop(&script, 200, NULL, "hello");
+        assert(package_http_open_following(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
+                                           &response));
+        assert(script.requests == 2 && strcmp(script.requested[1], "https://GITHUB.COM/x") == 0);
+        assert(response.http_status == 200 && strcmp(response.final_url, "https://GITHUB.COM/x") == 0);
+        response.close(response.context);
+    }
+    /* A URL of 2048 characters or more, as Location or as the first URL, fails before it is
+       asked for; 2047 is the longest the transports carry. */
+    {
+        static char url[2100];
+        static const char prefix[] = "https://github.com/";
+        for (size_t length = 2047; length <= 2048; length++) {
+            bool fits = length < 2048;
+            memset(url, 'a', length);
+            memcpy(url, prefix, sizeof(prefix) - 1);
+            url[length] = '\0';
+            memset(&script, 0, sizeof(script));
+            script_hop(&script, 302, url, NULL);
+            script_hop(&script, 200, NULL, "hello");
+            assert(package_http_open_following(scripted_get_once, &script, NULL, start,
+                                               UPDATE_HOSTS, &response) == fits);
+            assert(script.requests == (fits ? 2u : 1u) && script.closed == 1);
+            if (fits) {
+                assert(strcmp(response.final_url, url) == 0);
+                response.close(response.context);
+                assert(script.closed == 2);
+            }
+            memset(&script, 0, sizeof(script));
+            script_hop(&script, 200, NULL, "hello");
+            assert(package_http_open_following(scripted_get_once, &script, NULL, url,
+                                               UPDATE_HOSTS, &response) == fits);
+            assert(script.requests == (fits ? 1u : 0u));
+            if (fits) {
+                assert(strlen(response.final_url) == length);
+                response.close(response.context);
+            }
+        }
+    }
+    /* So is a plain-HTTP or relative one. */
+    memset(&script, 0, sizeof(script));
+    script_hop(&script, 301, "http://github.com/x", NULL);
+    assert(package_http_open_following(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
+                                       &response));
+    assert(script.requests == 1 && !package_builder_url_allowed(response.final_url, UPDATE_HOSTS));
+    response.close(response.context);
+    memset(&script, 0, sizeof(script));
+    script_hop(&script, 307, "/x", NULL);
+    assert(package_http_open_following(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
+                                       &response));
+    assert(script.requests == 1 && strcmp(response.final_url, "/x") == 0);
+    response.close(response.context);
+
+    /* A start outside the hosts, or not HTTPS, is never asked for. */
+    memset(&script, 0, sizeof(script));
+    script_hop(&script, 200, NULL, "hello");
+    assert(!package_http_open_following(scripted_get_once, &script, NULL,
+                                        "https://example.com/x", UPDATE_HOSTS, &response));
+    assert(!package_http_open_following(scripted_get_once, &script, NULL,
+                                        "http://github.com/x", UPDATE_HOSTS, &response));
+    assert(script.requests == 0);
+    /* Nor is anything with a user agent longer than a transport carries. */
+    {
+        char long_agent[NK_ACH_USER_AGENT_MAX + 1];
+        memset(long_agent, 'a', sizeof(long_agent) - 1);
+        long_agent[sizeof(long_agent) - 1] = '\0';
+        options.user_agent = long_agent;
+        assert(!package_http_open_following(scripted_get_once, &script, &options, start,
+                                            UPDATE_HOSTS, &response));
+        assert(response.refused && script.requests == 0);
+    }
+
+    /* A redirect without a Location, any status but 200, and no answer all fail. */
+    memset(&script, 0, sizeof(script));
+    script_hop(&script, 302, NULL, NULL);
+    assert(!package_http_open_following(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
+                                        &response));
+    assert(script.closed == 1);
+    memset(&script, 0, sizeof(script));
+    script_hop(&script, 302, "", NULL);
+    assert(!package_http_open_following(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
+                                        &response));
+    assert(script.closed == 1);
+    {
+        /* Only 200 is an answer: not another success, a partial body or "not modified". */
+        static const int statuses[] = { 404, 204, 206, 304, 300 };
+        for (size_t i = 0; i < sizeof(statuses) / sizeof(statuses[0]); i++) {
+            memset(&script, 0, sizeof(script));
+            script_hop(&script, statuses[i], "https://github.com/elsewhere", "body");
+            script_hop(&script, 200, NULL, "hello");
+            assert(!package_http_open_following(scripted_get_once, &script, NULL, start,
+                                                UPDATE_HOSTS, &response));
+            assert(script.requests == 1 && script.closed == 1);
+        }
+    }
+    memset(&script, 0, sizeof(script));
+    script_hop(&script, 0, NULL, NULL);
+    assert(!package_http_open_following(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
+                                        &response));
+    assert(script.requests == 1 && script.opened == 0 && script.closed == 0);
+
+    /* The update's own download on the rule: verified through GitHub's redirects to its
+       asset host, and refused when one leaves the hosts. */
+    {
+        TestSigner signer = test_key(TEST_SIGNER_LABEL);
+        NkUpdateRelease release = synthetic_release();
+        NkUpdateError error;
+        char sig[512];
+        const char *sig2;
+        char downloads[NATIVE_TEST_PATH_MAX];
+        char zip[NATIVE_TEST_PATH_MAX + 64];
+        char expected_zip[NATIVE_TEST_PATH_MAX + 192];
+        sign_minisig(&signer, k_good_checksum, strlen(k_good_checksum), false,
+                     TEST_TRUSTED_COMMENT, sig, sizeof(sig));
+        sig2 = sign_minisig2(&signer, k_good_checksum, strlen(k_good_checksum),
+                             TEST_TRUSTED_COMMENT);
+        snprintf(downloads, sizeof(downloads), "%s%cdownloads", native_test_get_root(),
+                 nk_platform_path_separator());
+        snprintf(expected_zip, sizeof(expected_zip), "%s%c%s", downloads,
+                 nk_platform_path_separator(), release.zip_name);
+        (void)nk_remove_utf8(expected_zip);
+        memset(&script, 0, sizeof(script));
+        script_hop(&script, 302, ASSET_HOST "checksum", NULL);
+        script_hop(&script, 200, NULL, k_good_checksum);
+        script_hop(&script, 200, NULL, sig);
+        script_hop(&script, 200, NULL, sig2);
+        script_hop(&script, 302, ASSET_HOST "zip", NULL);
+        script_hop(&script, 200, NULL, "hello");
+        assert(nk_update_download(following_open, &script, &release, &signer.keys, downloads,
+                                  NULL, NULL, zip, sizeof(zip), &error));
+        assert(strcmp(zip, expected_zip) == 0 && script.requests == 6);
+        assert(script.closed == script.opened);
+        (void)nk_remove_utf8(expected_zip);
+        memset(&script, 0, sizeof(script));
+        script_hop(&script, 302, "https://example.com/checksum", NULL);
+        assert(!nk_update_download(following_open, &script, &release, &signer.keys, downloads,
+                                   NULL, NULL, zip, sizeof(zip), &error));
+        assert(strcmp(error.code, "UPDATE_REDIRECT_REJECTED") == 0);
+        assert(script.requests == 1 && script.closed == 1);
+        assert(zip[0] == '\0' && !nk_platform_file_exists(expected_zip));
+    }
+    printf("[UPDATE_CHECK_TEST] redirect rule: PASS\n");
+}
+
 /* ---- The install folder ---------------------------------------------------------- */
+
+/* ---- Linux's transport, on a libcurl of the test's own (#5102) ---------------------- */
+
+/* libcurl's numbers as curl/curl.h publishes them: the test's own copy, so a wrong number
+   in the transport does not agree with itself here. */
+enum {
+    T_CURLOPT_WRITEDATA = 10001,
+    T_CURLOPT_URL = 10002,
+    T_CURLOPT_USERAGENT = 10018,
+    T_CURLOPT_LOW_SPEED_LIMIT = 19,
+    T_CURLOPT_LOW_SPEED_TIME = 20,
+    T_CURLOPT_HEADERDATA = 10029,
+    T_CURLOPT_FOLLOWLOCATION = 52,
+    T_CURLOPT_SSL_VERIFYPEER = 64,
+    T_CURLOPT_SSL_VERIFYHOST = 81,
+    T_CURLOPT_NOSIGNAL = 99,
+    T_CURLOPT_CONNECTTIMEOUT_MS = 156,
+    T_CURLOPT_PROTOCOLS = 181,
+    T_CURLOPT_SUPPRESS_CONNECT_HEADERS = 265,
+    T_CURLOPT_PROTOCOLS_STR = 10318,
+    T_CURLOPT_WRITEFUNCTION = 20011,
+    T_CURLOPT_HEADERFUNCTION = 20079,
+    T_CURLINFO_RESPONSE_CODE = 0x200002,
+    T_CURLINFO_CONTENT_LENGTH_DOWNLOAD_T = 0x60000F,
+    T_CURLPROTO_HTTPS = 2,
+    T_CURLE_PARTIAL_FILE = 18,
+    T_CURLE_WRITE_ERROR = 23,
+    T_CURLE_OPERATION_TIMEDOUT = 28,
+    T_CURLE_BAD_FUNCTION_ARGUMENT = 43,
+    T_CURLE_UNKNOWN_OPTION = 48,
+    T_CURLE_PEER_FAILED_VERIFICATION = 60
+};
+#define T_CURL_WRITEFUNC_PAUSE ((size_t)0x10000001u)
+#define T_TLS_FAILURE_WORDS "SSL peer certificate or SSH remote key was not OK"
+
+typedef size_t (*FakeCurlWrite)(char *data, size_t size, size_t count, void *userdata);
+
+/* How one request is answered. */
+typedef struct {
+    const char *headers;   /* every header line with its line end; NULL: no answer at all */
+    const char *body;
+    size_t body_size;
+    size_t chunk;          /* body bytes per write; 0: the whole body in one */
+    long long announced;   /* the Content-Length libcurl reports; -1: none */
+    int result;            /* the code the transfer ends with; 0: success */
+    const char *trailer;   /* a header line that arrives after the body */
+    bool stall;            /* no byte ever arrives */
+} FakeCurlAnswer;
+
+typedef struct {
+    int option;
+    long value;
+} FakeCurlLong;
+
+/* libcurl's CURLMsg. */
+typedef struct {
+    int msg;
+    void *easy_handle;
+    union {
+        void *whatever;
+        int result;
+    } data;
+} FakeCurlMessage;
+
+static struct {
+    /* The script: the answer to each request in turn, and how this libcurl behaves. */
+    FakeCurlAnswer answers[8];
+    size_t answer_count;
+    int refuse_option;           /* an option this libcurl does not take ... */
+    int refuse_code;             /* ... and what it answers */
+    int cancel_at_poll;          /* the wait during which a cancel arrives; 0: none */
+    PackageHttpCancel *cancel;
+    bool no_length_info;         /* a libcurl older than the Content-Length query */
+    bool raise_sigpipe;          /* its TLS library writes to a connection already closed */
+    /* What the client did. */
+    size_t requests;             /* transfers started */
+    char urls[8][3200];
+    char user_agent[200];
+    FakeCurlLong longs[160];
+    size_t long_count;
+    int easy_inits, easy_cleanups, multi_inits, multi_cleanups, removes;
+    int pauses, unpauses, polls;
+    /* The handle being set up, and its transfer. */
+    long verify_peer, verify_host, follow;   /* -1: not asked for */
+    bool https_only;
+    FakeCurlWrite on_header, on_body;
+    void *header_data, *body_data;
+    const FakeCurlAnswer *answer;
+    bool live, paused, done, reported, trailer_sent;
+    size_t header_offset, body_offset;
+    long code;
+    int result;
+    FakeCurlMessage message;
+    char easy_token, multi_token;
+} g_curl;
+
+static void fake_curl_reset(void) {
+    memset(&g_curl, 0, sizeof(g_curl));
+}
+
+static FakeCurlAnswer *fake_curl_answer(const char *headers, const char *body) {
+    FakeCurlAnswer *answer;
+    assert(g_curl.answer_count < sizeof(g_curl.answers) / sizeof(g_curl.answers[0]));
+    answer = &g_curl.answers[g_curl.answer_count++];
+    memset(answer, 0, sizeof(*answer));
+    answer->headers = headers;
+    answer->body = body;
+    answer->body_size = body ? strlen(body) : 0u;
+    answer->announced = body ? (long long)strlen(body) : -1;
+    return answer;
+}
+
+static int fake_curl_global_init(long flags) {
+    (void)flags;
+    return 0;
+}
+
+static void *fake_curl_easy_init(void) {
+    assert(g_curl.easy_inits == g_curl.easy_cleanups);   /* one request at a time */
+    g_curl.easy_inits++;
+    g_curl.verify_peer = g_curl.verify_host = g_curl.follow = -1;
+    g_curl.https_only = false;
+    g_curl.on_header = g_curl.on_body = NULL;
+    return &g_curl.easy_token;
+}
+
+static int fake_curl_easy_setopt(void *easy, int option, ...) {
+    va_list args;
+    assert(easy == &g_curl.easy_token && !g_curl.live);
+    if (option == g_curl.refuse_option) return g_curl.refuse_code;
+    va_start(args, option);
+    if (option >= 20000 && option < 30000) {
+        FakeCurlWrite function = va_arg(args, FakeCurlWrite);
+        assert(function != NULL);
+        if (option == T_CURLOPT_HEADERFUNCTION) g_curl.on_header = function;
+        else if (option == T_CURLOPT_WRITEFUNCTION) g_curl.on_body = function;
+        else assert(!"a callback option this test does not know");
+    } else if (option >= 10000) {
+        void *pointer = va_arg(args, void *);
+        assert(pointer != NULL);
+        if (option == T_CURLOPT_URL) {
+            assert(g_curl.easy_inits >= 1 && g_curl.easy_inits <= 8);
+            snprintf(g_curl.urls[g_curl.easy_inits - 1], sizeof(g_curl.urls[0]), "%s",
+                     (const char *)pointer);
+        } else if (option == T_CURLOPT_USERAGENT) {
+            snprintf(g_curl.user_agent, sizeof(g_curl.user_agent), "%s", (const char *)pointer);
+        } else if (option == T_CURLOPT_PROTOCOLS_STR) {
+            g_curl.https_only = strcmp((const char *)pointer, "https") == 0;
+        } else if (option == T_CURLOPT_HEADERDATA) {
+            g_curl.header_data = pointer;
+        } else if (option == T_CURLOPT_WRITEDATA) {
+            g_curl.body_data = pointer;
+        } else {
+            /* A header list, a proxy, a CA file or anything else is not this transport's. */
+            assert(!"a pointer option this test does not know");
+        }
+    } else {
+        long value = va_arg(args, long);
+        assert(g_curl.long_count < sizeof(g_curl.longs) / sizeof(g_curl.longs[0]));
+        g_curl.longs[g_curl.long_count].option = option;
+        g_curl.longs[g_curl.long_count].value = value;
+        g_curl.long_count++;
+        switch (option) {
+            case T_CURLOPT_SSL_VERIFYPEER: g_curl.verify_peer = value; break;
+            case T_CURLOPT_SSL_VERIFYHOST: g_curl.verify_host = value; break;
+            case T_CURLOPT_FOLLOWLOCATION: g_curl.follow = value; break;
+            case T_CURLOPT_PROTOCOLS: g_curl.https_only = value == T_CURLPROTO_HTTPS; break;
+            case T_CURLOPT_NOSIGNAL: assert(value == 1); break;
+            /* WinHTTP's limits: 15 s to connect, 30 s without a byte. */
+            case T_CURLOPT_CONNECTTIMEOUT_MS: assert(value == 15000); break;
+            case T_CURLOPT_LOW_SPEED_LIMIT: assert(value == 1); break;
+            case T_CURLOPT_LOW_SPEED_TIME: assert(value == 30); break;
+            case T_CURLOPT_SUPPRESS_CONNECT_HEADERS: assert(value == 1); break;
+            default: assert(!"a number option this test does not know");
+        }
+    }
+    va_end(args);
+    return 0;
+}
+
+static int fake_curl_easy_getinfo(void *easy, int info, ...) {
+    va_list args;
+    int code = 0;
+    assert(easy == &g_curl.easy_token);
+    va_start(args, info);
+    if (info == T_CURLINFO_RESPONSE_CODE) {
+        *va_arg(args, long *) = g_curl.code;
+    } else if (info == T_CURLINFO_CONTENT_LENGTH_DOWNLOAD_T) {
+        long long *announced = va_arg(args, long long *);
+        if (g_curl.no_length_info) code = T_CURLE_UNKNOWN_OPTION;
+        else *announced = g_curl.answer ? g_curl.answer->announced : -1;
+    } else {
+        assert(!"a query this test does not know");
+    }
+    va_end(args);
+    return code;
+}
+
+static void fake_curl_finish(int result) {
+    g_curl.done = true;
+    g_curl.result = result;
+}
+
+/* Hands the body's next chunk to the client, as libcurl does: a chunk the client pauses on
+   is kept and given again when the client continues. */
+static void fake_curl_write_chunk(void) {
+    const FakeCurlAnswer *answer = g_curl.answer;
+    size_t left = answer->body_size - g_curl.body_offset;
+    size_t count = answer->chunk && answer->chunk < left ? answer->chunk : left;
+    char *copy = (char *)malloc(count ? count : 1u);   /* exactly the chunk: no byte after it */
+    size_t taken;
+    assert(copy);
+    memcpy(copy, answer->body + g_curl.body_offset, count);
+    taken = g_curl.on_body(copy, 1u, count, g_curl.body_data);
+    free(copy);
+    if (taken == T_CURL_WRITEFUNC_PAUSE) {
+        g_curl.paused = true;
+        g_curl.pauses++;
+    } else if (taken != count) {
+        fake_curl_finish(T_CURLE_WRITE_ERROR);
+    } else {
+        g_curl.body_offset += count;
+    }
+}
+
+static int fake_curl_easy_pause(void *easy, int bitmask) {
+    assert(easy == &g_curl.easy_token && bitmask == 0);
+    assert(g_curl.live && g_curl.paused);   /* the client continues only what is paused */
+    g_curl.paused = false;
+    g_curl.unpauses++;
+    fake_curl_write_chunk();
+    return 0;
+}
+
+/* What a write to a closed connection does to the thread that makes it. */
+static void fake_curl_broken_pipe(void) {
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (g_curl.raise_sigpipe) (void)raise(SIGPIPE);
+#endif
+}
+
+static void fake_curl_easy_cleanup(void *easy) {
+    assert(easy == &g_curl.easy_token);
+    fake_curl_broken_pipe();
+    assert(!g_curl.live);   /* taken out of the multi handle first, as libcurl requires */
+    g_curl.easy_cleanups++;
+}
+
+static const char *fake_curl_easy_strerror(int code) {
+    switch (code) {
+        case T_CURLE_PARTIAL_FILE: return "Transferred a partial file";
+        case T_CURLE_OPERATION_TIMEDOUT: return "Timeout was reached";
+        case T_CURLE_PEER_FAILED_VERIFICATION: return T_TLS_FAILURE_WORDS;
+        default: return "Failed writing received data to disk/application";
+    }
+}
+
+static void *fake_curl_multi_init(void) {
+    assert(g_curl.multi_inits == g_curl.multi_cleanups);
+    g_curl.multi_inits++;
+    return &g_curl.multi_token;
+}
+
+static int fake_curl_multi_add_handle(void *multi, void *easy) {
+    assert(multi == &g_curl.multi_token && easy == &g_curl.easy_token && !g_curl.live);
+    /* No request starts unless the certificate chain and the host name are checked, HTTPS is
+       the only protocol, and the redirect rule stays the caller's. */
+    assert(g_curl.verify_peer == 1 && g_curl.verify_host == 2);
+    assert(g_curl.https_only);
+    assert(g_curl.follow == 0);
+    assert(g_curl.on_header && g_curl.on_body && g_curl.header_data && g_curl.body_data);
+    g_curl.answer = g_curl.requests < g_curl.answer_count ? &g_curl.answers[g_curl.requests]
+                                                           : NULL;
+    g_curl.requests++;
+    g_curl.live = true;
+    g_curl.paused = g_curl.done = g_curl.reported = g_curl.trailer_sent = false;
+    g_curl.header_offset = g_curl.body_offset = 0u;
+    g_curl.code = 0;
+    g_curl.result = 0;
+    return 0;
+}
+
+static int fake_curl_multi_remove_handle(void *multi, void *easy) {
+    assert(multi == &g_curl.multi_token && easy == &g_curl.easy_token && g_curl.live);
+    g_curl.live = false;
+    g_curl.removes++;
+    return 0;
+}
+
+/* One header line to the client, in a buffer that ends where the line ends. */
+static bool fake_curl_send_header(const char *line, size_t length) {
+    char *copy = (char *)malloc(length ? length : 1u);
+    size_t taken;
+    assert(copy);
+    memcpy(copy, line, length);
+    taken = g_curl.on_header(copy, 1u, length, g_curl.header_data);
+    free(copy);
+    return taken == length;
+}
+
+static int fake_curl_multi_perform(void *multi, int *running) {
+    const FakeCurlAnswer *answer = g_curl.answer;
+    assert(multi == &g_curl.multi_token && running);
+    fake_curl_broken_pipe();
+    *running = g_curl.live && !g_curl.done ? 1 : 0;
+    if (!g_curl.live || g_curl.done || g_curl.paused) return 0;
+    if (!answer || !answer->headers) {
+        fake_curl_finish(answer && answer->result ? answer->result : 7 /* no connection */);
+        *running = 0;
+        return 0;
+    }
+    if (answer->stall) return 0;
+    if (answer->headers[g_curl.header_offset]) {
+        /* One header block for each call: an interim answer's, then the answer's own. */
+        for (;;) {
+            const char *line = answer->headers + g_curl.header_offset;
+            const char *end = strchr(line, '\n');
+            size_t length = end ? (size_t)(end - line) + 1u : strlen(line);
+            bool blank = line[0] == '\r' || line[0] == '\n';
+            if (length == 0u) break;
+            if (strncmp(line, "HTTP/", 5u) == 0) g_curl.code = strtol(strchr(line, ' '), NULL, 10);
+            g_curl.header_offset += length;
+            if (!fake_curl_send_header(line, length)) {
+                fake_curl_finish(T_CURLE_WRITE_ERROR);
+                *running = 0;
+                return 0;
+            }
+            if (blank) break;
+        }
+        return 0;
+    }
+    while (!g_curl.done && !g_curl.paused && g_curl.body_offset < answer->body_size) {
+        fake_curl_write_chunk();
+    }
+    if (g_curl.paused) return 0;
+    if (!g_curl.done) {
+        if (answer->trailer && !g_curl.trailer_sent) {
+            g_curl.trailer_sent = true;
+            (void)fake_curl_send_header(answer->trailer, strlen(answer->trailer));
+        }
+        fake_curl_finish(answer->result);
+    }
+    *running = 0;
+    return 0;
+}
+
+static int fake_curl_multi_poll(void *multi, void *extra_fds, unsigned int extra_nfds,
+                                int timeout_ms, int *numfds) {
+    (void)extra_fds;
+    (void)numfds;
+    assert(multi == &g_curl.multi_token && extra_nfds == 0u);
+    /* A short wait, so that a cancel is seen within a moment. */
+    assert(timeout_ms > 0 && timeout_ms <= 250);
+    g_curl.polls++;
+    assert(g_curl.polls < 1000);   /* a request that never ends */
+    if (g_curl.cancel_at_poll && g_curl.polls == g_curl.cancel_at_poll) {
+        package_http_cancel(g_curl.cancel);
+    }
+    return 0;
+}
+
+static void *fake_curl_multi_info_read(void *multi, int *queued) {
+    assert(multi == &g_curl.multi_token && queued);
+    *queued = 0;
+    if (!g_curl.live || !g_curl.done || g_curl.reported) return NULL;
+    g_curl.reported = true;
+    g_curl.message.msg = 1;   /* CURLMSG_DONE */
+    g_curl.message.easy_handle = &g_curl.easy_token;
+    g_curl.message.data.result = g_curl.result;
+    return &g_curl.message;
+}
+
+static int fake_curl_multi_cleanup(void *multi) {
+    assert(multi == &g_curl.multi_token);
+    g_curl.multi_cleanups++;
+    return 0;
+}
+
+typedef void (*FakeCurlFunction)(void);
+
+static const struct {
+    const char *name;
+    FakeCurlFunction function;
+} k_fake_curl[] = {
+    { "curl_global_init", (FakeCurlFunction)fake_curl_global_init },
+    { "curl_easy_init", (FakeCurlFunction)fake_curl_easy_init },
+    { "curl_easy_setopt", (FakeCurlFunction)fake_curl_easy_setopt },
+    { "curl_easy_getinfo", (FakeCurlFunction)fake_curl_easy_getinfo },
+    { "curl_easy_pause", (FakeCurlFunction)fake_curl_easy_pause },
+    { "curl_easy_cleanup", (FakeCurlFunction)fake_curl_easy_cleanup },
+    { "curl_easy_strerror", (FakeCurlFunction)fake_curl_easy_strerror },
+    { "curl_multi_init", (FakeCurlFunction)fake_curl_multi_init },
+    { "curl_multi_add_handle", (FakeCurlFunction)fake_curl_multi_add_handle },
+    { "curl_multi_remove_handle", (FakeCurlFunction)fake_curl_multi_remove_handle },
+    { "curl_multi_perform", (FakeCurlFunction)fake_curl_multi_perform },
+    { "curl_multi_poll", (FakeCurlFunction)fake_curl_multi_poll },
+    { "curl_multi_info_read", (FakeCurlFunction)fake_curl_multi_info_read },
+    { "curl_multi_cleanup", (FakeCurlFunction)fake_curl_multi_cleanup },
+};
+#define FAKE_CURL_FUNCTIONS (sizeof(k_fake_curl) / sizeof(k_fake_curl[0]))
+
+static size_t g_curl_lookups;
+
+/* dlsym's stand-in. context: the name of a function this libcurl lacks, or NULL. */
+static void *fake_curl_lookup(void *context, const char *symbol) {
+    g_curl_lookups++;
+    if (context && strcmp((const char *)context, symbol) == 0) return NULL;
+    for (size_t i = 0; i < FAKE_CURL_FUNCTIONS; i++) {
+        if (strcmp(k_fake_curl[i].name, symbol) == 0) {
+            void *address;
+            memcpy(&address, &k_fake_curl[i].function, sizeof(address));
+            return address;
+        }
+    }
+    assert(!"a libcurl function this test does not have");
+    return NULL;
+}
+
+/* Every handle was given back, whatever way the request ended. */
+static void assert_curl_idle(void) {
+    assert(!g_curl.live);
+    assert(g_curl.easy_inits == g_curl.easy_cleanups);
+    assert(g_curl.multi_inits == g_curl.multi_cleanups);
+    assert((size_t)g_curl.removes == g_curl.requests);
+}
+
+/* The PackageHttpOpen the Linux player uses (package_builder_native_transport), over the
+   test's libcurl in place of the system's. */
+typedef struct {
+    PackageCurlClient client;
+    PackageHttpOptions options;
+} CurlTransport;
+
+static bool curl_transport_open(void *context, const char *url, const char *allowed_hosts,
+                                PackageHttpResponse *response) {
+    CurlTransport *transport = (CurlTransport *)context;
+    return package_http_open_following(package_http_curl_get_once, &transport->client,
+                                       &transport->options, url, allowed_hosts, response);
+}
+
+static CurlTransport curl_transport(const PackageCurlApi *api, PackageHttpCancel *cancel) {
+    CurlTransport transport;
+    memset(&transport, 0, sizeof(transport));
+    transport.client.api = api;
+    transport.client.cancel = cancel;
+    transport.options.user_agent = NK_UPDATE_USER_AGENT;
+    transport.options.cancel = cancel;
+    return transport;
+}
+
+#define OK_HEADERS "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n"
+
+static const NkUpdateTarget k_linux = { NK_UPDATE_PLATFORM_LINUX_X64,
+                                        NK_UPDATE_CHANNEL_EARLY_RELEASE };
+
+/* What GitHub's "latest release" answers with: one release, not a list. */
+static const char k_latest_release[] =
+    "{\"tag_name\":\"v1.0.0\",\"html_url\":\"" PAGE "v1.0.0\",\"draft\":false,"
+    "\"prerelease\":false,\"assets\":["
+    ASSET("1.0.0", "linux-x64.tar.gz") "," ASSET("1.0.0", "linux-x64.tar.gz.sha256") ","
+    ASSET("1.0.0", "windows-x64.zip") "," ASSET("1.0.0", "windows-x64.zip.sha256") "]}";
+
+static void test_curl_binding(void) {
+    PackageCurlApi api;
+    PackageCurlApi none;
+    memset(&none, 0, sizeof(none));
+    /* A libcurl without one of the functions the transport calls is no libcurl: nothing of
+       it is kept, so nothing of it can be called. */
+    for (size_t i = 0; i < FAKE_CURL_FUNCTIONS; i++) {
+        memset(&api, 0xa5, sizeof(api));
+        assert(!package_http_curl_bind(&api, fake_curl_lookup, (void *)k_fake_curl[i].name));
+        assert(memcmp(&api, &none, sizeof(api)) == 0);
+    }
+    memset(&api, 0xa5, sizeof(api));
+    assert(!package_http_curl_bind(&api, NULL, NULL) && memcmp(&api, &none, sizeof(api)) == 0);
+    assert(!package_http_curl_bind(NULL, fake_curl_lookup, NULL));
+    /* Each function under its own libcurl name, and no name but these. */
+    g_curl_lookups = 0;
+    assert(package_http_curl_bind(&api, fake_curl_lookup, NULL));
+    assert(g_curl_lookups == FAKE_CURL_FUNCTIONS);
+    assert(api.global_init == fake_curl_global_init && api.easy_init == fake_curl_easy_init);
+    assert(api.easy_setopt == fake_curl_easy_setopt && api.easy_getinfo == fake_curl_easy_getinfo);
+    assert(api.easy_pause == fake_curl_easy_pause && api.easy_cleanup == fake_curl_easy_cleanup);
+    assert(api.easy_strerror == fake_curl_easy_strerror && api.multi_init == fake_curl_multi_init);
+    assert(api.multi_add_handle == fake_curl_multi_add_handle);
+    assert(api.multi_remove_handle == fake_curl_multi_remove_handle);
+    assert(api.multi_perform == fake_curl_multi_perform && api.multi_poll == fake_curl_multi_poll);
+    assert(api.multi_info_read == fake_curl_multi_info_read);
+    assert(api.multi_cleanup == fake_curl_multi_cleanup);
+    /* The system's own: one answer for the life of the process, and none off Linux. Looking
+       for it sends nothing. */
+    {
+        const PackageCurlApi *system_api = package_http_curl_system();
+        assert(package_http_curl_system() == system_api);
+#if defined(__linux__) && !defined(__ANDROID__)
+        assert(package_builder_native_transport() != NULL);
+        printf("[UPDATE_CHECK_TEST] this system's libcurl: %s\n",
+               system_api ? "loaded" : "not installed");
+#else
+        assert(system_api == NULL);
+#endif
+    }
+    printf("[UPDATE_CHECK_TEST] libcurl binding: PASS\n");
+}
+
+static void test_curl_missing(const NkUpdateSigningKeys *keys, const char *downloads) {
+    CurlTransport transport = curl_transport(NULL, NULL);
+    NkUpdateRelease release = synthetic_release();
+    NkUpdateCheckResult result;
+    NkUpdateError error;
+    PackageHttpResponse response;
+    char zip[NATIVE_TEST_PATH_MAX + 64];
+    fake_curl_reset();
+    /* No libcurl on this device: the request is refused in words the Updates page turns
+       into its own card, and the player goes on. */
+    assert(!curl_transport_open(&transport, NK_UPDATE_RELEASES_URL, NK_UPDATE_API_HOSTS,
+                                &response));
+    assert(response.refused && strcmp(response.refused, PACKAGE_HTTP_REFUSED_NO_CLIENT) == 0);
+    assert(response.http_status == 0 && response.failure == NULL && response.read == NULL);
+    assert(!nk_update_check(&k_linux, curl_transport_open, &transport, "0.0.1", &result,
+                            &error));
+    assert(strcmp(error.code, "UPDATE_TRANSPORT_MISSING") == 0);
+    assert(strcmp(error.title, "libcurl is missing") == 0);
+    assert(strstr(error.message, "libcurl") && strstr(error.message, "release page"));
+    assert(!strstr(error.message, "Windows") && !strstr(error.message, "phone"));
+    assert(!nk_update_download(curl_transport_open, &transport, &release, keys, downloads, NULL,
+                               NULL, zip, sizeof(zip), &error));
+    assert(strcmp(error.code, "UPDATE_TRANSPORT_MISSING") == 0 && zip[0] == '\0');
+    assert(g_curl.easy_inits == 0 && g_curl.multi_inits == 0 && g_curl.requests == 0);
+    printf("[UPDATE_CHECK_TEST] no libcurl: PASS\n");
+}
+
+static void test_curl_check(const PackageCurlApi *api) {
+    CurlTransport transport = curl_transport(api, NULL);
+    NkUpdateCheckResult result;
+    NkUpdateError error;
+    FakeCurlAnswer *answer;
+    /* The one request Check for updates makes: GitHub's latest full release, asked for
+       with the same user agent as on Windows, the body arriving a few bytes at a time. */
+    fake_curl_reset();
+    answer = fake_curl_answer(OK_HEADERS, k_latest_release);
+    answer->chunk = 7u;
+    assert(nk_update_check(&k_linux, curl_transport_open, &transport, "0.0.1", &result, &error));
+    assert(result.newer && strcmp(result.newest.tag, "v1.0.0") == 0 && result.newest.has_zip);
+    assert(strcmp(result.newest.zip_name, "nakagawa-recomp-1.0.0-linux-x64.tar.gz") == 0);
+    assert(g_curl.requests == 1);
+    assert(strcmp(g_curl.urls[0], "https://api.github.com/repos/Jstar269/nakagawa-recomp/"
+                                  "releases/latest") == 0);
+    assert(strcmp(g_curl.user_agent, "NakagawaRecomp/UpdateCheck") == 0);
+    /* Every chunk but the first waited for the one before it to be read, and none was lost
+       (the release above was read whole). */
+    assert(g_curl.pauses > 10 && g_curl.pauses == g_curl.unpauses);
+    assert_curl_idle();
+    /* The same answer in one piece, and with no Content-Length at all. */
+    fake_curl_reset();
+    answer = fake_curl_answer(OK_HEADERS, k_latest_release);
+    answer->announced = -1;
+    assert(nk_update_check(&k_linux, curl_transport_open, &transport, "1.0.0", &result, &error));
+    assert(!result.newer && g_curl.requests == 1 && g_curl.pauses == 0);
+    assert_curl_idle();
+    /* A libcurl too old to say the length reads the same. */
+    fake_curl_reset();
+    g_curl.no_length_info = true;
+    (void)fake_curl_answer(OK_HEADERS, k_latest_release);
+    assert(nk_update_check(&k_linux, curl_transport_open, &transport, "0.0.1", &result, &error));
+    assert_curl_idle();
+    /* No full release yet: GitHub answers 404, which is "no releases", not a failure to
+       reach it. Any other refusal stays the offline card. */
+    fake_curl_reset();
+    (void)fake_curl_answer("HTTP/1.1 404 Not Found\r\n\r\n", "{\"message\":\"Not Found\"}");
+    assert(!nk_update_check(&k_linux, curl_transport_open, &transport, "0.0.1", &result,
+                            &error));
+    assert(strcmp(error.code, "UPDATE_NO_RELEASES") == 0 && error.detail[0] == '\0');
+    assert(g_curl.requests == 1);
+    assert_curl_idle();
+    fake_curl_reset();
+    (void)fake_curl_answer("HTTP/1.1 403 Forbidden\r\n\r\n", "{\"message\":\"rate limit\"}");
+    assert(!nk_update_check(&k_linux, curl_transport_open, &transport, "0.0.1", &result,
+                            &error));
+    assert(strcmp(error.code, "UPDATE_OFFLINE") == 0 && g_curl.requests == 1);
+    assert_curl_idle();
+    printf("[UPDATE_CHECK_TEST] check through libcurl: PASS\n");
+}
+
+static void test_latest_release_choice(void) {
+    NkUpdateRelease release;
+    NkUpdateError error;
+    NkUpdateCheckResult result;
+    HopScript script;
+    /* The release list is GitHub's "latest release": the newest full release, whatever the
+       number of Nightlies (pre-releases) published after it (#5102). */
+    assert(strcmp(NK_UPDATE_RELEASES_URL,
+                  "https://api.github.com/repos/Jstar269/nakagawa-recomp/releases/latest") == 0);
+    /* Its answer is one release, read under the rules of a list of one. */
+    assert(nk_update_parse_releases(&k_linux, k_latest_release, strlen(k_latest_release),
+                                    &release, &error));
+    assert(strcmp(release.tag, "v1.0.0") == 0 && release.has_zip && release.has_checksum);
+    assert(nk_update_parse_releases(&k_windows, k_latest_release, strlen(k_latest_release),
+                                    &release, &error));
+    assert(strcmp(release.zip_name, "nakagawa-recomp-1.0.0-windows-x64.zip") == 0);
+    assert(!parse("{\"tag_name\":\"v1.0.0\",\"prerelease\":true,\"html_url\":\"" PAGE "v1.0.0\"}",
+                  &release, &error));
+    assert(strcmp(error.code, "UPDATE_NO_RELEASES") == 0);
+    assert(!parse("{\"tag_name\":\"v1.0.0\",\"draft\":true,\"html_url\":\"" PAGE "v1.0.0\"}",
+                  &release, &error));
+    assert(strcmp(error.code, "UPDATE_NO_RELEASES") == 0);
+    assert(!parse("{\"tag_name\":\"v0.1.1-20261225\",\"html_url\":\"" PAGE "v0.1.1-20261225\"}",
+                  &release, &error));
+    assert(strcmp(error.code, "UPDATE_NO_RELEASES") == 0);
+    /* GitHub's error answer is an object too, and not a release. */
+    assert(!parse("{\"message\":\"Not Found\"}", &release, &error));
+    assert(strcmp(error.code, "UPDATE_ANSWER_UNREADABLE") == 0);
+    assert(!parse("{\"tag_name\":\"v1.0.0\",\"html_url\":\"https://example.com/v1.0.0\"}",
+                  &release, &error));
+    assert(strcmp(error.code, "UPDATE_ANSWER_UNEXPECTED") == 0);
+    {
+        static const char *const not_releases[] = { "null", "7", "\"v1.0.0\"", "true", "" };
+        for (size_t i = 0; i < sizeof(not_releases) / sizeof(not_releases[0]); i++) {
+            assert(!parse(not_releases[i], &release, &error));
+            assert(strcmp(error.code, "UPDATE_ANSWER_UNREADABLE") == 0);
+        }
+    }
+    /* On any host's one-request client: 404 is "no releases" (GitHub's answer while the
+       repository has no full release), every other refusal the offline card, each after
+       one request with its answer closed. */
+    {
+        static const int statuses[] = { 404, 403, 500, 304 };
+        for (size_t i = 0; i < sizeof(statuses) / sizeof(statuses[0]); i++) {
+            memset(&script, 0, sizeof(script));
+            script_hop(&script, statuses[i], NULL, "{\"message\":\"Not Found\"}");
+            assert(!nk_update_check(&k_windows, following_open, &script, "0.0.1", &result,
+                                    &error));
+            assert(strcmp(error.code, statuses[i] == 404 ? "UPDATE_NO_RELEASES"
+                                                         : "UPDATE_OFFLINE") == 0);
+            assert(script.requests == 1 && script.opened == 1 && script.closed == 1);
+        }
+    }
+    printf("[UPDATE_CHECK_TEST] latest full release: PASS\n");
+}
+
+/* One GET through the client itself, for what the redirect rule never shows. */
+static bool curl_get(const PackageCurlApi *api, PackageHttpCancel *cancel, const char *url,
+                     const char *user_agent, PackageHttpHop *hop) {
+    PackageCurlClient client;
+    client.api = api;
+    client.cancel = cancel;
+    return package_http_curl_get_once(&client, url, user_agent, hop);
+}
+
+static void test_curl_answers(const PackageCurlApi *api) {
+    static const char url[] = DOWNLOAD "v0.0.2/file";
+    PackageHttpHop hop;
+    PackageHttpResponse response;
+    PackageCurlClient client;
+    PackageHttpOptions options = { NK_UPDATE_USER_AGENT, NULL };
+    unsigned char bytes[64];
+    size_t got = 0;
+    client.api = api;
+    client.cancel = NULL;
+    /* A redirect's Location, however the server cased and spaced the header. */
+    fake_curl_reset();
+    (void)fake_curl_answer("HTTP/1.1 302 Found\r\nlOCATION: \t" ASSET_HOST "a  \r\n"
+                           "Content-Length: 0\r\n\r\n", NULL);
+    assert(curl_get(api, NULL, url, NK_UPDATE_USER_AGENT, &hop));
+    assert(hop.status == 302 && hop.location && strcmp(hop.location, ASSET_HOST "a") == 0);
+    assert(strcmp(g_curl.urls[0], url) == 0);
+    hop.close(hop.context);
+    assert_curl_idle();
+    /* An interim answer's Location is not the answer's. */
+    fake_curl_reset();
+    (void)fake_curl_answer("HTTP/1.1 103 Early Hints\r\nLocation: https://example.com/early\r\n"
+                           "\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", "hello");
+    assert(curl_get(api, NULL, url, NK_UPDATE_USER_AGENT, &hop));
+    assert(hop.status == 200 && hop.location == NULL);
+    assert(hop.has_content_length && hop.content_length == 5u);
+    assert(hop.read(hop.context, bytes, sizeof(bytes), &got) && got == 5u);
+    assert(memcmp(bytes, "hello", 5u) == 0);
+    assert(hop.read(hop.context, bytes, sizeof(bytes), &got) && got == 0u);   /* the end */
+    assert(!hop.read(hop.context, bytes, 0u, &got));
+    hop.close(hop.context);
+    assert_curl_idle();
+    /* Nor is a header that arrives after the body (a trailer). */
+    fake_curl_reset();
+    fake_curl_answer(OK_HEADERS, "hello")->trailer = "Location: https://example.com/late\r\n";
+    assert(curl_get(api, NULL, url, NK_UPDATE_USER_AGENT, &hop));
+    assert(hop.location == NULL);
+    assert(hop.read(hop.context, bytes, 2u, &got) && got == 2u);
+    assert(hop.read(hop.context, bytes + 2, sizeof(bytes) - 2u, &got) && got == 3u);
+    assert(hop.read(hop.context, bytes, sizeof(bytes), &got) && got == 0u);
+    assert(hop.location == NULL);
+    hop.close(hop.context);
+    assert_curl_idle();
+    /* And a trailer cannot change the Location the answer was handed out with. */
+    fake_curl_reset();
+    fake_curl_answer("HTTP/1.1 302 Found\r\nLocation: " ASSET_HOST "a\r\n\r\n", "moved")->trailer =
+        "Location: https://example.com/late\r\n";
+    assert(curl_get(api, NULL, url, NK_UPDATE_USER_AGENT, &hop));
+    assert(hop.status == 302 && hop.location && strcmp(hop.location, ASSET_HOST "a") == 0);
+    assert(hop.read(hop.context, bytes, sizeof(bytes), &got) && got == 5u);
+    assert(hop.read(hop.context, bytes, sizeof(bytes), &got) && got == 0u);
+    assert(strcmp(hop.location, ASSET_HOST "a") == 0);
+    hop.close(hop.context);
+    assert_curl_idle();
+    /* A Location longer than the rule carries is an empty one, which no host list allows. */
+    {
+        static char headers[3100];
+        size_t used = (size_t)snprintf(headers, sizeof(headers),
+                                       "HTTP/1.1 302 Found\r\nLocation: " ASSET_HOST);
+        memset(headers + used, 'a', 2048u);
+        snprintf(headers + used + 2048u, sizeof(headers) - used - 2048u, "\r\n\r\n");
+        fake_curl_reset();
+        (void)fake_curl_answer(headers, NULL);
+        assert(curl_get(api, NULL, url, NK_UPDATE_USER_AGENT, &hop));
+        assert(hop.status == 302 && hop.location && hop.location[0] == '\0');
+        hop.close(hop.context);
+        fake_curl_reset();
+        (void)fake_curl_answer(headers, NULL);
+        (void)fake_curl_answer(OK_HEADERS, "hello");
+        if (package_http_open_following(package_http_curl_get_once, &client, &options, url,
+                                        UPDATE_HOSTS, &response)) {
+            assert(!package_builder_url_allowed(response.final_url, UPDATE_HOSTS));
+            response.close(response.context);
+        }
+        assert(g_curl.requests == 1);
+        assert_curl_idle();
+    }
+    /* An address or a user agent that would break out of its line is never sent: a
+       Location is a server's text. */
+    {
+        static const char *const unsendable[] = {
+            "http://github.com/Jstar269/nakagawa-recomp/releases/download/v0.0.2/file",
+            DOWNLOAD "v0.0.2/a b", DOWNLOAD "v0.0.2/a\r\nX-Injected: 1", DOWNLOAD "v0.0.2/a\tb",
+            DOWNLOAD "v0.0.2/a\x7f", "", NULL
+        };
+        fake_curl_reset();
+        for (size_t i = 0; i < sizeof(unsendable) / sizeof(unsendable[0]); i++) {
+            assert(!curl_get(api, NULL, unsendable[i], NK_UPDATE_USER_AGENT, &hop));
+            assert(hop.refused && hop.read == NULL);
+        }
+        assert(!curl_get(api, NULL, url, "Agent\r\nX-Injected: 1", &hop) && hop.refused);
+        assert(!curl_get(api, NULL, url, "", &hop) && hop.refused);
+        assert(!curl_get(api, NULL, url, NULL, &hop) && hop.refused);
+        assert(g_curl.easy_inits == 0 && g_curl.requests == 0);
+        /* The same through the rule: the redirect's target is not asked for. */
+        (void)fake_curl_answer("HTTP/1.1 302 Found\r\nLocation: " ASSET_HOST "a b\r\n\r\n", NULL);
+        (void)fake_curl_answer(OK_HEADERS, "hello");
+        assert(!package_http_open_following(package_http_curl_get_once, &client, &options, url,
+                                            UPDATE_HOSTS, &response));
+        assert(g_curl.requests == 1 && response.refused != NULL);
+        assert_curl_idle();
+    }
+    /* The single request of the other features: no redirect is followed, and whatever
+       status answers is handed back to read. */
+    fake_curl_reset();
+    (void)fake_curl_answer("HTTP/1.1 302 Found\r\nLocation: " ASSET_HOST "a\r\n\r\n", "moved");
+    (void)fake_curl_answer(OK_HEADERS, "hello");
+    assert(package_http_open_once(package_http_curl_get_once, &client, &options, url,
+                                  UPDATE_HOSTS, &response));
+    assert(response.http_status == 302 && strcmp(response.final_url, url) == 0);
+    assert(response.read(response.context, bytes, sizeof(bytes), &got) && got == 5u);
+    assert(memcmp(bytes, "moved", 5u) == 0);
+    response.close(response.context);
+    assert(g_curl.requests == 1);
+    assert_curl_idle();
+    fake_curl_reset();
+    (void)fake_curl_answer("HTTP/1.1 404 Not Found\r\n\r\n", "gone");
+    assert(package_http_open_once(package_http_curl_get_once, &client, &options, url,
+                                  UPDATE_HOSTS, &response));
+    assert(response.http_status == 404);
+    response.close(response.context);
+    assert_curl_idle();
+    fake_curl_reset();
+    assert(!package_http_open_once(package_http_curl_get_once, &client, &options,
+                                   "https://example.com/file", UPDATE_HOSTS, &response));
+    assert(g_curl.requests == 0 && g_curl.easy_inits == 0);
+    /* The rule's own failures name the status that failed them. */
+    fake_curl_reset();
+    (void)fake_curl_answer("HTTP/1.1 503 Service Unavailable\r\n\r\n", "busy");
+    assert(!package_http_open_following(package_http_curl_get_once, &client, &options, url,
+                                        UPDATE_HOSTS, &response));
+    assert(response.http_status == 503 && response.refused == NULL && response.read == NULL);
+    assert_curl_idle();
+    printf("[UPDATE_CHECK_TEST] libcurl answers: PASS\n");
+}
+
+static void test_curl_failures(const PackageCurlApi *api) {
+    static const char url[] = DOWNLOAD "v0.0.2/file";
+    CurlTransport transport = curl_transport(api, NULL);
+    NkUpdateCheckResult result;
+    NkUpdateError error;
+    PackageHttpResponse response;
+    FakeCurlAnswer *answer;
+    /* A certificate libcurl does not accept: no answer, one request, never a second try
+       with the check off (every request that starts has both checks on: see
+       fake_curl_multi_add_handle). libcurl's words reach the developer log. */
+    fake_curl_reset();
+    answer = fake_curl_answer(NULL, NULL);
+    answer->result = T_CURLE_PEER_FAILED_VERIFICATION;
+    assert(!nk_update_check(&k_linux, curl_transport_open, &transport, "0.0.1", &result,
+                            &error));
+    assert(strcmp(error.code, "UPDATE_OFFLINE") == 0);
+    assert(strcmp(error.title, "Couldn't reach GitHub") == 0);
+    assert(strcmp(error.detail, T_TLS_FAILURE_WORDS) == 0);
+    assert(g_curl.requests == 1);
+    for (size_t i = 0; i < g_curl.long_count; i++) {
+        if (g_curl.longs[i].option == T_CURLOPT_SSL_VERIFYPEER) assert(g_curl.longs[i].value == 1);
+        if (g_curl.longs[i].option == T_CURLOPT_SSL_VERIFYHOST) assert(g_curl.longs[i].value == 2);
+    }
+    assert_curl_idle();
+    fake_curl_reset();
+    answer = fake_curl_answer(NULL, NULL);
+    answer->result = T_CURLE_PEER_FAILED_VERIFICATION;
+    assert(!curl_transport_open(&transport, url, UPDATE_HOSTS, &response));
+    assert(response.failure && strcmp(response.failure, T_TLS_FAILURE_WORDS) == 0);
+    assert(response.http_status == 0 && response.refused == NULL && response.read == NULL);
+    assert_curl_idle();
+    /* The answer stops after its headers (a timeout): the read fails, it does not end. */
+    fake_curl_reset();
+    answer = fake_curl_answer(OK_HEADERS, "[");
+    answer->result = T_CURLE_OPERATION_TIMEDOUT;
+    assert(!nk_update_check(&k_linux, curl_transport_open, &transport, "0.0.1", &result,
+                            &error));
+    assert(strcmp(error.code, "UPDATE_OFFLINE") == 0);
+    assert_curl_idle();
+    /* A libcurl that does not take an option the request needs sends nothing. */
+    {
+        static const int needed[] = {
+            T_CURLOPT_URL, T_CURLOPT_USERAGENT, T_CURLOPT_FOLLOWLOCATION,
+            T_CURLOPT_SSL_VERIFYPEER, T_CURLOPT_SSL_VERIFYHOST, T_CURLOPT_NOSIGNAL,
+            T_CURLOPT_CONNECTTIMEOUT_MS, T_CURLOPT_LOW_SPEED_LIMIT, T_CURLOPT_LOW_SPEED_TIME,
+            T_CURLOPT_SUPPRESS_CONNECT_HEADERS, T_CURLOPT_HEADERFUNCTION, T_CURLOPT_HEADERDATA,
+            T_CURLOPT_WRITEFUNCTION, T_CURLOPT_WRITEDATA
+        };
+        for (size_t i = 0; i < sizeof(needed) / sizeof(needed[0]); i++) {
+            fake_curl_reset();
+            g_curl.refuse_option = needed[i];
+            g_curl.refuse_code = T_CURLE_UNKNOWN_OPTION;
+            (void)fake_curl_answer(OK_HEADERS, "hello");
+            assert(!curl_transport_open(&transport, url, UPDATE_HOSTS, &response));
+            assert(g_curl.requests == 0 && response.failure != NULL);
+            assert_curl_idle();
+        }
+    }
+    /* HTTPS only: by name, by number on a libcurl from before the name, and not at all
+       when it takes neither way. */
+    fake_curl_reset();
+    g_curl.refuse_option = T_CURLOPT_PROTOCOLS_STR;
+    g_curl.refuse_code = T_CURLE_UNKNOWN_OPTION;
+    (void)fake_curl_answer(OK_HEADERS, "hello");
+    assert(curl_transport_open(&transport, url, UPDATE_HOSTS, &response));
+    response.close(response.context);
+    assert(g_curl.requests == 1 && g_curl.long_count > 0);
+    assert(g_curl.longs[g_curl.long_count - 1].option == T_CURLOPT_PROTOCOLS);
+    assert(g_curl.longs[g_curl.long_count - 1].value == T_CURLPROTO_HTTPS);
+    assert_curl_idle();
+    fake_curl_reset();
+    g_curl.refuse_option = T_CURLOPT_PROTOCOLS_STR;
+    g_curl.refuse_code = T_CURLE_BAD_FUNCTION_ARGUMENT;
+    (void)fake_curl_answer(OK_HEADERS, "hello");
+    assert(!curl_transport_open(&transport, url, UPDATE_HOSTS, &response));
+    assert(g_curl.requests == 0);
+    assert_curl_idle();
+    /* An answer larger than any release list, announced or not, is not read to its end. */
+    {
+        size_t size = NK_UPDATE_MAX_RELEASES_BYTES + 1u;
+        char *huge = (char *)calloc(size, 1u);
+        assert(huge);
+        memset(huge, ' ', size);
+        for (int announced = 0; announced < 2; announced++) {
+            fake_curl_reset();
+            answer = fake_curl_answer(OK_HEADERS, NULL);
+            answer->body = huge;
+            answer->body_size = size;
+            answer->chunk = 16384u;
+            answer->announced = announced ? (long long)size : -1;
+            assert(!nk_update_check(&k_linux, curl_transport_open, &transport, "0.0.1", &result,
+                                    &error));
+            assert(strcmp(error.code, "UPDATE_ANSWER_TOO_LARGE") == 0);
+            assert(g_curl.requests == 1);
+            if (announced) assert(g_curl.body_offset == 0u || g_curl.body_offset == 16384u);
+            assert_curl_idle();
+        }
+        /* One piece larger than the client keeps fails the transfer; it is not cut short. */
+        fake_curl_reset();
+        answer = fake_curl_answer(OK_HEADERS, NULL);
+        answer->body = huge;
+        answer->body_size = (size_t)1024u * 1024u + 1u;
+        answer->announced = -1;
+        assert(size > answer->body_size);
+        assert(!nk_update_check(&k_linux, curl_transport_open, &transport, "0.0.1", &result,
+                                &error));
+        assert(strcmp(error.code, "UPDATE_OFFLINE") == 0 && g_curl.body_offset == 0u);
+        assert_curl_idle();
+        free(huge);
+    }
+#if defined(__linux__) && !defined(__ANDROID__)
+    /* A TLS library that writes to a connection the server closed raises SIGPIPE, and an
+       unhandled SIGPIPE ends the process. The transport holds it back in its own thread for
+       the length of each call, so the check below finishes, and afterwards the thread lets
+       SIGPIPE through as before with none left waiting. */
+    {
+        sigset_t mask;
+        sigset_t pending;
+        fake_curl_reset();
+        g_curl.raise_sigpipe = true;
+        (void)fake_curl_answer(OK_HEADERS, k_latest_release);
+        assert(nk_update_check(&k_linux, curl_transport_open, &transport, "0.0.1", &result,
+                               &error));
+        assert(sigprocmask(SIG_BLOCK, NULL, &mask) == 0 && sigismember(&mask, SIGPIPE) == 0);
+        assert(sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) == 0);
+        assert_curl_idle();
+        printf("[UPDATE_CHECK_TEST] SIGPIPE held back during a request: PASS\n");
+    }
+#endif
+    printf("[UPDATE_CHECK_TEST] libcurl failures: PASS\n");
+}
+
+static void test_curl_cancel(const PackageCurlApi *api) {
+    static const char url[] = DOWNLOAD "v0.0.2/file";
+    PackageHttpCancel *cancel = package_http_cancel_create();
+    CurlTransport transport;
+    PackageHttpResponse response;
+    PackageHttpHop hop;
+    FakeCurlAnswer *answer;
+    unsigned char bytes[8];
+    size_t got = 0;
+    assert(cancel != NULL);
+    transport = curl_transport(api, cancel);
+    /* A request that never answers ends within a few short waits of the cancel. */
+    fake_curl_reset();
+    g_curl.cancel = cancel;
+    g_curl.cancel_at_poll = 3;
+    fake_curl_answer(OK_HEADERS, "hello")->stall = true;
+    assert(!curl_transport_open(&transport, url, UPDATE_HOSTS, &response));
+    assert(g_curl.requests == 1 && g_curl.polls == 3 && response.read == NULL);
+    assert_curl_idle();
+    /* Once cancelled, nothing more is sent. */
+    fake_curl_reset();
+    (void)fake_curl_answer(OK_HEADERS, "hello");
+    assert(!curl_transport_open(&transport, url, UPDATE_HOSTS, &response));
+    assert(response.refused && strcmp(response.refused, "refused: the request was canceled") == 0);
+    assert(g_curl.easy_inits == 0 && g_curl.requests == 0);
+    package_http_cancel_destroy(cancel);
+    /* A cancel while the body is read ends the read, and the close gives everything back. */
+    cancel = package_http_cancel_create();
+    assert(cancel != NULL);
+    fake_curl_reset();
+    answer = fake_curl_answer(OK_HEADERS, "hello, world");
+    answer->chunk = 4u;
+    assert(curl_get(api, cancel, url, NK_UPDATE_USER_AGENT, &hop));
+    assert(hop.read(hop.context, bytes, sizeof(bytes), &got) && got == 4u);
+    package_http_cancel(cancel);
+    assert(!hop.read(hop.context, bytes, sizeof(bytes), &got) && got == 0u);
+    hop.close(hop.context);
+    assert_curl_idle();
+    package_http_cancel_destroy(cancel);
+    /* Closing an answer part-way (the page's Cancel does this to a download) does the same. */
+    fake_curl_reset();
+    answer = fake_curl_answer(OK_HEADERS, "hello, world");
+    answer->chunk = 4u;
+    assert(curl_get(api, NULL, url, NK_UPDATE_USER_AGENT, &hop));
+    assert(hop.read(hop.context, bytes, 3u, &got) && got == 3u);
+    hop.close(hop.context);
+    assert(g_curl.body_offset < answer->body_size);
+    assert_curl_idle();
+    printf("[UPDATE_CHECK_TEST] libcurl cancel: PASS\n");
+}
+
+/* The four requests of a download, the first three good, the release file as given. */
+static FakeCurlAnswer *curl_download_script(const char *signature, const char *signature_pq) {
+    fake_curl_reset();
+    (void)fake_curl_answer(OK_HEADERS, k_good_checksum);
+    (void)fake_curl_answer(OK_HEADERS, signature);
+    (void)fake_curl_answer(OK_HEADERS, signature_pq);
+    return fake_curl_answer(OK_HEADERS, "hello");
+}
+
+static void test_curl_download(const PackageCurlApi *api) {
+    TestSigner signer = test_key(TEST_SIGNER_LABEL);
+    NkUpdateRelease release = synthetic_release();
+    CurlTransport transport = curl_transport(api, NULL);
+    NkUpdateError error;
+    FakeCurlAnswer *file;
+    char signature[512];
+    const char *signature_pq;
+    char downloads[NATIVE_TEST_PATH_MAX];
+    char zip[NATIVE_TEST_PATH_MAX + 64];
+    char expected_zip[NATIVE_TEST_PATH_MAX + 192];
+    int stops = 0;
+    sign_minisig(&signer, k_good_checksum, strlen(k_good_checksum), false, TEST_TRUSTED_COMMENT,
+                 signature, sizeof(signature));
+    signature_pq = sign_minisig2(&signer, k_good_checksum, strlen(k_good_checksum),
+                                 TEST_TRUSTED_COMMENT);
+    snprintf(downloads, sizeof(downloads), "%s%ccurl-downloads", native_test_get_root(),
+             nk_platform_path_separator());
+    snprintf(expected_zip, sizeof(expected_zip), "%s%c%s", downloads,
+             nk_platform_path_separator(), release.zip_name);
+    test_curl_missing(&signer.keys, downloads);
+
+    /* Good, the file by way of GitHub's redirect to its asset host: checked against the
+       signed SHA-256 and kept. */
+    file = curl_download_script(signature, signature_pq);
+    file->headers = "HTTP/1.1 302 Found\r\nLocation: " ASSET_HOST "asset\r\n\r\n";
+    file->body = "redirecting";
+    file->body_size = 11u;
+    file->announced = 11;
+    fake_curl_answer(OK_HEADERS, "hello")->chunk = 2u;
+    assert(nk_update_download(curl_transport_open, &transport, &release, &signer.keys, downloads,
+                              NULL, NULL, zip, sizeof(zip), &error));
+    assert(strcmp(zip, expected_zip) == 0 && g_curl.requests == 5);
+    assert(strcmp(g_curl.urls[0], release.checksum_url) == 0);
+    assert(strcmp(g_curl.urls[1], release.signature_url) == 0);
+    assert(strcmp(g_curl.urls[2], release.signature_pq_url) == 0);
+    assert(strcmp(g_curl.urls[3], release.zip_url) == 0);
+    assert(strcmp(g_curl.urls[4], ASSET_HOST "asset") == 0);
+    assert(strcmp(g_curl.user_agent, NK_UPDATE_USER_AGENT) == 0);
+    {
+        char saved[8] = { 0 };
+        FILE *saved_file = nk_fopen_utf8(zip, "rb");
+        assert(saved_file && fread(saved, 1, sizeof(saved), saved_file) == 5);
+        fclose(saved_file);
+        assert(memcmp(saved, "hello", 5) == 0);
+    }
+    assert_curl_idle();
+    assert(nk_remove_utf8(zip) == 0);
+
+    /* A redirect off the download hosts is refused and its target never asked for; so is
+       one with no host of its own. */
+    {
+        static const char *const off_list[] = {
+            "HTTP/1.1 302 Found\r\nLocation: https://example.com/asset\r\n\r\n",
+            "HTTP/1.1 302 Found\r\nLocation: https://github.com.example.com/asset\r\n\r\n",
+            "HTTP/1.1 301 Moved Permanently\r\nLocation: http://github.com/asset\r\n\r\n",
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: /asset\r\n\r\n",
+        };
+        for (size_t i = 0; i < sizeof(off_list) / sizeof(off_list[0]); i++) {
+            file = curl_download_script(signature, signature_pq);
+            file->headers = off_list[i];
+            (void)fake_curl_answer(OK_HEADERS, "hello");
+            assert(!nk_update_download(curl_transport_open, &transport, &release, &signer.keys,
+                                       downloads, NULL, NULL, zip, sizeof(zip), &error));
+            assert(strcmp(error.code, "UPDATE_REDIRECT_REJECTED") == 0);
+            assert(g_curl.requests == 4 && zip[0] == '\0');
+            assert_nothing_left(expected_zip);
+            assert_curl_idle();
+        }
+    }
+
+    /* A download cut short fails, whether libcurl notices (the announced length was not
+       reached) or the server simply stopped; nothing of it is kept. */
+    file = curl_download_script(signature, signature_pq);
+    file->body = "hel";
+    file->body_size = 3u;
+    file->announced = 5;
+    file->result = T_CURLE_PARTIAL_FILE;
+    assert(!nk_update_download(curl_transport_open, &transport, &release, &signer.keys, downloads,
+                               NULL, NULL, zip, sizeof(zip), &error));
+    assert(strcmp(error.code, "UPDATE_OFFLINE") == 0 && zip[0] == '\0');
+    assert_nothing_left(expected_zip);
+    assert_curl_idle();
+    file = curl_download_script(signature, signature_pq);
+    file->body = "hel";
+    file->body_size = 3u;
+    file->announced = -1;
+    assert(!nk_update_download(curl_transport_open, &transport, &release, &signer.keys, downloads,
+                               NULL, NULL, zip, sizeof(zip), &error));
+    assert(strcmp(error.code, "UPDATE_INCOMPLETE_DOWNLOAD") == 0 && zip[0] == '\0');
+    assert_nothing_left(expected_zip);
+    assert_curl_idle();
+    /* The right size with other bytes fails the signed SHA-256. */
+    file = curl_download_script(signature, signature_pq);
+    file->body = "hellx";
+    assert(!nk_update_download(curl_transport_open, &transport, &release, &signer.keys, downloads,
+                               NULL, NULL, zip, sizeof(zip), &error));
+    assert(strcmp(error.code, "UPDATE_HASH_MISMATCH") == 0 && zip[0] == '\0');
+    assert_nothing_left(expected_zip);
+    assert_curl_idle();
+    /* A bad signature stops before the file is asked for. */
+    {
+        char other[512];
+        sign_minisig(&signer, "other bytes", 11u, false, TEST_TRUSTED_COMMENT, other,
+                     sizeof(other));
+        (void)curl_download_script(other, signature_pq);
+        assert(!nk_update_download(curl_transport_open, &transport, &release, &signer.keys,
+                                   downloads, NULL, NULL, zip, sizeof(zip), &error));
+        assert(strcmp(error.code, "UPDATE_SIGNATURE_INVALID") == 0 && g_curl.requests == 3);
+        assert_nothing_left(expected_zip);
+        assert_curl_idle();
+    }
+    /* Cancel on the page: the download stops, the transfer is closed, nothing is kept. */
+    file = curl_download_script(signature, signature_pq);
+    file->chunk = 1u;
+    assert(!nk_update_download(curl_transport_open, &transport, &release, &signer.keys, downloads,
+                               stop_download, &stops, zip, sizeof(zip), &error));
+    assert(strcmp(error.code, "UPDATE_DOWNLOAD_CANCELLED") == 0 && stops == 1);
+    assert_nothing_left(expected_zip);
+    assert_curl_idle();
+    printf("[UPDATE_CHECK_TEST] download through libcurl: PASS\n");
+}
+
+static void test_linux_transport(void) {
+    PackageCurlApi api;
+    test_curl_binding();
+    assert(package_http_curl_bind(&api, fake_curl_lookup, NULL));
+    test_latest_release_choice();
+    test_curl_check(&api);
+    test_curl_answers(&api);
+    test_curl_failures(&api);
+    test_curl_cancel(&api);
+    test_curl_download(&api);
+}
 
 static void write_file(const char *path) {
     FILE *file = nk_fopen_utf8(path, "wb");
@@ -1408,6 +3233,43 @@ static void test_install_folder(void) {
     assert(!nk_update_install_folder(bin, downloads, "x.tar", out, sizeof(out)));
     assert(!nk_update_install_folder(bin, downloads, "../x.zip", out, sizeof(out)));
     assert(!nk_update_install_folder(bin, downloads, ".zip", out, sizeof(out)));
+
+    /* #4583: a portable copy's data, downloads folder included, is in bin\data, which the
+       player copies into the new version: the new version goes beside this copy, with or
+       without START HERE.txt, never under that data. Failing-before: without the marker
+       the new version was unpacked into bin\data\downloads, inside the folder to copy. */
+    {
+        /* Sized for the longest install path plus "/bin" (and its trailing "/"), then "/data",
+           and each snprintf is checked, so a truncated path fails here instead of testing it. */
+        char portable_bin[NATIVE_TEST_PATH_MAX + 56];
+        char portable_data[NATIVE_TEST_PATH_MAX + 72];
+        int written = snprintf(expected, sizeof(expected), "%s%cnakagawa-recomp-0.0.2-windows-x64", games, sep);
+        assert(written > 0 && (size_t)written < sizeof(expected));
+        written = snprintf(portable_bin, sizeof(portable_bin), "%s%cbin", install, sep);
+        assert(written > 0 && (size_t)written < sizeof(portable_bin) - 1u);  /* room for the "/" below */
+        written = snprintf(portable_data, sizeof(portable_data), "%s%cdata", portable_bin, sep);
+        assert(written > 0 && (size_t)written < sizeof(portable_data));
+        assert(nk_update_portable_install_folder(portable_bin, zip, out, sizeof(out)));
+        assert(strcmp(out, expected) == 0);
+        assert(strncmp(out, portable_data, strlen(portable_data)) != 0);
+        assert(nk_remove_utf8(marker) == 0);         /* START HERE.txt deleted */
+        assert(nk_update_portable_install_folder(portable_bin, zip, out, sizeof(out)));
+        assert(strcmp(out, expected) == 0);
+        strcat(portable_bin, "/");                   /* with a trailing separator */
+        assert(nk_update_portable_install_folder(portable_bin, zip, out, sizeof(out)));
+        assert(strcmp(out, expected) == 0);
+        /* The executable in a folder of its own (not bin): beside that folder. */
+        assert(nk_update_portable_install_folder(install, zip, out, sizeof(out)));
+        assert(strcmp(out, expected) == 0);
+        /* Nothing beside a drive or file-system root, and never the downloads folder. */
+        assert(!nk_update_portable_install_folder("E:\\bin", zip, out, sizeof(out)) && out[0] == '\0');
+        assert(!nk_update_portable_install_folder("/bin/", zip, out, sizeof(out)));
+        assert(!nk_update_portable_install_folder(NULL, zip, out, sizeof(out)));
+        assert(!nk_update_portable_install_folder("", zip, out, sizeof(out)));
+        assert(!nk_update_portable_install_folder(install, "../x.zip", out, sizeof(out)));
+        assert(!nk_update_portable_install_folder(install, zip, out, 8u));
+        write_file(marker);
+    }
 
     /* A copy the Windows installer put in place has Inno's uninstaller beside bin: it
        updates through the next Setup.exe, not a ZIP. A ZIP copy never does. */
@@ -1707,17 +3569,111 @@ static void test_install_listed_names(void) {
 }
 #endif
 
-int main(void) {
+#ifdef NK_TEST_CURL_ORIGIN
+static const char k_curl_candidate[] = "/lib/libcurl.so.4";
+static const char k_curl_system_target[] = "/usr/lib/libcurl.so.4.8.0";
+static bool g_check_curl_origin;
+static char g_curl_symlink[NATIVE_TEST_PATH_MAX + 32];
+static unsigned g_curl_candidate_resolutions;
+static unsigned g_curl_open_attempts;
+static char g_curl_open_path[NATIVE_TEST_PATH_MAX];
+
+bool __real_nk_platform_real_path(const char *path, char *out, size_t cap);
+void *__real_dlopen(const char *path, int flags);
+
+bool __wrap_nk_platform_real_path(const char *path, char *out, size_t cap) {
+    if (!g_check_curl_origin) return __real_nk_platform_real_path(path, out, cap);
+    if (strcmp(path, k_curl_candidate) != 0) return false;
+    ++g_curl_candidate_resolutions;
+    if (g_curl_symlink[0]) {
+        assert(__real_nk_platform_real_path(g_curl_symlink, out, cap));
+        return true;
+    }
+    assert(sizeof(k_curl_system_target) <= cap);
+    memcpy(out, k_curl_system_target, sizeof(k_curl_system_target));
+    return true;
+}
+
+void *__wrap_dlopen(const char *path, int flags) {
+    if (!g_check_curl_origin) return __real_dlopen(path, flags);
+    ++g_curl_open_attempts;
+    assert(path && strlen(path) < sizeof(g_curl_open_path));
+    strcpy(g_curl_open_path, path);
+    return NULL;
+}
+
+static void test_curl_resolved_origin(const char *origin) {
+    bool outside = strcmp(origin, "outside") == 0;
+    assert(outside || strcmp(origin, "system") == 0);
+    if (outside) {
+        char target[NATIVE_TEST_PATH_MAX + 32];
+        FILE *file;
+        native_test_create_root("update-curl-origin");
+        snprintf(target, sizeof(target), "%s/plain-file", native_test_get_root());
+        snprintf(g_curl_symlink, sizeof(g_curl_symlink), "%s/soname-link", native_test_get_root());
+        file = fopen(target, "wb");
+        assert(file && fclose(file) == 0);
+        assert(symlink("plain-file", g_curl_symlink) == 0);
+    }
+    /* Substitute only the candidate's resolution. Capture all load attempts before
+       the system loader runs, so the same check is safe on the uncorrected code. */
+    g_check_curl_origin = true;
+    assert(package_http_curl_system() == NULL);
+    if (outside) {
+        assert(g_curl_open_attempts == 0 && "non-system libcurl reached dlopen");
+    } else {
+        assert(g_curl_open_attempts == 1 && strcmp(g_curl_open_path, k_curl_system_target) == 0 &&
+               "only the canonical system filename may reach dlopen");
+    }
+    assert(g_curl_candidate_resolutions == 1);
+    if (outside) {
+        NkUpdateCheckResult result;
+        NkUpdateError error;
+        assert(!nk_update_check(NULL, NULL, NULL, "0.1.0", &result, &error));
+        assert(strcmp(error.code, "UPDATE_TRANSPORT_MISSING") == 0);
+    }
+    printf("[UPDATE_CHECK_TEST] resolved libcurl origin (%s): PASS\n", origin);
+}
+#endif
+
+int main(int argc, char **argv) {
+#ifdef NK_TEST_CURL_ORIGIN
+    if (argc == 3 && strcmp(argv[1], "--curl-origin") == 0) {
+        test_curl_resolved_origin(argv[2]);
+        return 0;
+    }
+#endif
+    if (argc == 2 && strcmp(argv[1], "--refuse-local-curl") == 0) {
+        NkUpdateCheckResult result;
+        NkUpdateError error;
+        /* Assert first so a regression that selects the real library cannot send a request. */
+        assert(package_http_curl_system() == NULL);
+        assert(!nk_update_check(NULL, NULL, NULL, "0.1.0", &result, &error));
+        assert(strcmp(error.code, "UPDATE_TRANSPORT_MISSING") == 0);
+        assert(strstr(error.title, "libcurl beside Nakagawa") != NULL);
+        printf("[UPDATE_CHECK_TEST] local libcurl refused before loading: PASS\n");
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "--require-system-curl") == 0) {
+        assert(package_http_curl_system() != NULL);
+        printf("[UPDATE_CHECK_TEST] system libcurl loaded: PASS\n");
+        return 0;
+    }
     native_test_create_root("update-check");
     native_test_isolate_user_data_roots();
     test_versions();
     test_recorded_release_list();
     test_synthetic_release_lists();
+    test_release_targets();
+    test_nightly_versions();
     test_short_notes();
     test_checksums();
     test_signatures();
     test_check_failures();
     test_download();
+    test_download_hash();
+    test_redirect_rule();
+    test_linux_transport();
     test_install_folder();
     test_interrupted_install_staging();
 #if defined(_WIN32) || defined(_WIN64)

@@ -6,15 +6,37 @@ in PR #1187, and restored with built-in key tables after the maintainer's decisi
 PPSSPP does. The boundary is built to refuse PSP system software (`AGENTS.md` section 5), before any decryption step
 runs: updater PSAR archives and the IPL's bare KIRK form by form, the tags on its refusal list,
 `nk_psp_firmware_tags` (those of the Media Engine image, the system-menu index, updater files and the `flash0`
-module tags that list names), by tag, and the disc's own `PSP_GAME/SYSDIR/UPDATE` folder by path; it carries no
+module tags that list names), by tag, and the disc's own `PSP_GAME/SYSDIR/UPDATE` folder by path. The game table carries no
 key for the kernel, VSH, updater, Media Engine or system-menu tags on its refusal list. A library module a game ships on its own disc is opened only when the boundary reads it itself from
 `PSP_GAME/USRDIR` of the user's game disc image and its header declares a user module (issue #3235). Only for
 the two tags such a library carries (`0x457B05F0`, `0x457B06F0`) does the header count: the three older game-table
 tags `0x00000000`, `0x02000000` and `0x4467415D` decrypt from any source whatever the header declares
 ([Encrypted executables](../../docs/SETUP.md#encrypted-executables)).
 
-Every derived file below is labelled `derived-translated` in the trusted provenance record
+Derived work below uses the `derived-translated` classification
 (`docs/provenance/INDEPENDENCE_MODEL.md`); none is "independent". The project-authored files are listed last.
+
+## Experimental updater fonts (`LOCAL DELTA`, [#4314](https://github.com/Jstar269/nakagawa-recomp/issues/4314))
+
+The following sources refer to PPSSPP revision `22ceb12c0afa96a801a48feb4f9f69bcbb986d19`.
+The updater reader and both adapted tables are `derived-translated`, conveyed under GPL-3.0-or-later.
+Codex wrote the C implementation and its project-specific interface, staging and tests.
+
+- `nk_psp_psar_fonts.c` is derived-translated from the archive descriptions in `docs/PsarFileFormat.md`,
+  `Core/ELF/PBPReader.h` and `Core/Util/PSARUnpack.cpp` (PPSSPP Project, GPL-2.0-or-later).
+  `nk_psp_psar_fonts.h` is the project's own interface.
+  The reader uses bounded unbuffered reads, refuses indirect names and never reads past a record for
+  decryption. Only the 18 named fonts go through zlib and the project's PGF and slot checks.
+- `nk_psp_builtin_keys.c` and `.h` expose two isolated arrays via accessors. `psar_updater_key` serializes
+  the raw words of `g_keyUPDATER_PSAR` from `Core/ELF/PrxDecrypter.cpp` (PPSSPP Project, GPL-2.0-or-later)
+  in little-endian order. The reader expands this block recipe using the existing KIRK row 0x51.
+  `psar_demangle_key` is the outer AES-CBC header key from row 0x55 of `ext/libkirk/kirk_engine.c`
+  (KIRK-ENGINE by Draan and contributors, GPL-3.0-or-later), selected by `Core/Util/PSARUnpack.cpp`.
+  Neither array is in the game recipes, key-file schema or flat KeyStore values.
+- `nk_psp_prx.c` and `.h` expose the existing authenticated type 0/1 operation for one bounded block.
+  `nk_psp_container.c` and `.h` expose only the fixed disc updater's extent to this reader.
+  The game route still refuses updater paths, tags and forms. No version-1 recipe, name-list tables,
+  console values or firmware bytes were added.
 
 ## Built-in key tables (`LOCAL DELTA`)
 
@@ -29,16 +51,22 @@ Every derived file below is labelled `derived-translated` in the trusted provena
     reverse engineering by tpu, no licence notice of its own (PPSSPP ships it under GPL-2.0-or-later beside
     KIRK-ENGINE): the `loc_1CD4`, `loc_1CE4` and `loc_1CF4` constants, as KeyStore values `amctrl.loc_1CD4/1CE4/1CF4`,
     and the keyvault rows 0x38, 0x39 and 0x63 (`kirk.keyvault.56/57/99`) the DRM BB MAC and cipher use (added
-    2026-10-27 for PSN UMD images, phase 2).
+    2026-10-27 for PSN UMD images, phase 2). The disc PGD reader also uses `dnas_key1A90` as
+    `amctrl.dnas_key1A90` for the flag-2 header MAC.
+- Added 2026-12-20 ([#5126](https://github.com/Jstar269/nakagawa-recomp/issues/5126)), values unchanged: from PPSSPP
+  `v2.0` (`30ac244e064748164c2ea4a135a597761aa1ab63`), `ext/libkirk/kirk_engine.c` (SHA-256
+  `0e3a7086b21770e7c27435c7353302d3b465a7becbc6e762a165c13afe83e130`), KIRK-ENGINE, GPL-3.0-or-later: `kirk16_key`, as
+  `kirk.cmd16.key`, and keyvault row 0x3A, as `kirk.keyvault.58`. The DRM BB MAC and cipher of type 2 use them with the
+  user's own Fuse ID. The table holds no console value, and the KeyStore refuses a built-in `console.` entry.
 - Licence: the file is GPL-3.0-or-later, which both upstream licences permit; both copyright notices are kept in its
   header.
 - LOCAL DELTA: the values and array names are unchanged. The file is C data in one table; a tag that appears in both
   upstream tables (a 144-byte and a 16-byte recipe with the same code) is one entry; the 144-byte keys keep upstream's
-  32-bit words and the KeyStore serialises them little-endian, as upstream's byte view does on the PSP. Left out:
+  32-bit words and the KeyStore serialises them little-endian, as upstream's byte view does on the PSP. Left out of the game tables:
   - every firmware container tag: `0x0B000000` (updater executable), `0x06000000` and `0x0E000000` (updater DATA.PSAR
     blocks), `0x0F000000` and `0x862648D1` (Media Engine image), `0x07000000` and the eighteen `sceResmgr_9DC14891`
     index.dat tags (`0x0B2B05F0` to `0x0B2B92F0`, `0x495BE403`). They are listed in `nk_psp_firmware_tags` only, so the
-    boundary can refuse them by name; their keys are not carried. `0x06000000` (the 1.00 updater) and `0x0B2B10F0` (the
+    game boundary can refuse them by name. Only the separate Experimental reader has the PSAR block recipe described above. `0x06000000` (the 1.00 updater) and `0x0B2B10F0` (the
     3.60 index.dat) are the two tags PPSSPP added after the pin, in `fb371af6bb7d13406fdfe7f23b6bbad6c47629a0` and `6a9b84a714e2e03470dcfebb223c8c4688e61e99`; a review on 2026-11-05 of
     the five upstream commits to `Core/ELF/PrxDecrypter.*` and `ext/libkirk` between the pin and
     `5b3ddcc0628585b7b091c9a9904dba58bb4118c8` found no new or changed game key, tag recipe or cipher fix missing here;
@@ -60,10 +88,12 @@ Every derived file below is labelled `derived-translated` in the trusted provena
     tag of the family, no kernel or VSH key and no keyvault row came back;
   - the type-3 DRM BB patch tag `0x89742B04`, the SPRX decrypt-mode pad `xor_91E0A9AD` and the KIRK command-2 results,
     which need the installing console's context (PBP/NPDRM);
-  - amctrl's fixed-key tables (`key_357C`, `key_363C`, `dnas_key1A90`, `dnas_key1AA0`), which only PGD data and
-    `sceNpDrmGetFixedKey` use;
+  - the tables for `sceNpDrmGetFixedKey` (`key_357C`, `key_363C`) and the flag-1 key
+    `dnas_key1AA0`. Disc PGD uses only flag 2, and so does PSP-EDAT data (#5124), whose version key
+    comes from the file's own MAC_70: neither needs these values, and none was added for it.
   - every KIRK value no game recipe uses: curve 2, the signing key `kirk16_key`, and the keyvault rows no included
-    recipe names (among them `0x4E`, the updater's, and `0x52`, the Media Engine image's).
+    recipe names (among them `0x4E`, the updater's, and `0x52`, the Media Engine image's). Since 2026-12-20,
+    `kirk16_key` and row 0x3A are carried for console-bound DRM BB (#5126, above).
 - Regenerating: the table is a mechanical extraction of the two pinned files under the rules above. A refresh pins a new
   revision here, records both SHA-256 values, and keeps the exclusions.
 
@@ -89,6 +119,12 @@ Every derived file below is labelled `derived-translated` in the trusted provena
   what they write. Each file header records its change.
 - LOCAL DELTA, 2026-11-19: `nk_psp_kirk.c`'s CMD10 refuses an input shorter than the 0x90-byte CMD1 header with
   `KIRK_INVALID_SIZE` before it reads the mode or any other header field (it read them past a short input first).
+- LOCAL DELTA, 2026-12-20 ([#5126](https://github.com/Jstar269/nakagawa-recomp/issues/5126)), `derived-translated`:
+  `nk_psp_kirk.c/.h` add `kirk5` and `kirk8`, raw passes under the per-console key of KIRK commands 5 and 8. The key
+  comes from the user's own Fuse ID (KeyStore entry `console.fuse_id`) and `kirk.cmd16.key`, adapted from
+  `kirk_individual_key` (seed 1) in PPSSPP `v2.0`'s `ext/libkirk/kirk_engine.c` (hash above), which cites psdevwiki's
+  Kirk page and uofw's KIRK ROM notes. Without the user's Fuse ID they refuse as `CONTEXT_REQUIRED`; the dispatch
+  still does not take commands 5 and 8. PPSSPP-derived, not PSP-measured.
 - Licence note: a GPL-3.0-only file can be combined with the project's GPL-3.0-or-later files; the player and
   `nk_decrypt`, which link them, are conveyed under the GNU GPL version 3 (`NOTICE.md`).
 
@@ -103,14 +139,48 @@ it; the phase-1 disc route then runs unchanged.
   `ec416616fcf8facf305e4969376ab15a933a4290915b5913d8ceef1cf0450c91`) and `ext/libkirk/amctrl.h` (SHA-256
   `c2f4d9f24d86f9a6f5157de03a01707efee20d29d89edd68dbd2edbea2886d90`), "written by tpu". The upstream files carry no
   licence notice; PPSSPP ships them under its GPL-2.0-or-later licence beside KIRK-ENGINE (GPL-3.0-or-later), and the
-  port is GPL-3.0-or-later. LOCAL DELTA: the MAC (type 3) and cipher (type 1, decrypt) subset only
+  port is GPL-3.0-or-later. LOCAL DELTA: the MAC (types 1, 2 and 3) and cipher (types 1 and 2, decrypt) subset only
   (`sceDrmBBMacInit/Update/Final`, `bbmac_getkey`, `sceDrmBBCipherInit/Update/Final`); the KIRK passes go through
   the engine's `kirk4`/`kirk7` and the constants come from the KeyStore, so a missing one fails closed by name; the
   fuse-ID types (MAC type 2, cipher type 2, KIRK commands 5 and 8) fail `CONTEXT_REQUIRED` instead of running with a
-  default fuse ID; local bounded buffers; a cipher run that is not a multiple of 16 derives its last keystream block in
+  default fuse ID, and since 2026-12-20 ([#5126](https://github.com/Jstar269/nakagawa-recomp/issues/5126)) run when
+  the KeyStore holds the user's own Fuse ID, as PPSSPP `v2.0`'s `ext/libkirk/amctrl.c` (SHA-256
+  `99d1fd3f77f3dea4ae18c2c0e6c1d513984524c619da3bad9f3905e5465946cf`) does: row 0x3A for the MAC and `kirk5`/`kirk8`
+  for the console's own key; local bounded buffers; a cipher run that is not a multiple of 16 derives its last keystream block in
   full; a MAC update that leaves only the previous full pad block chains it instead of dropping it; since 2026-11-18
   the cipher's counter base is derived once per `sceDrmBBCipherInit` instead of once per 2 KiB chunk. Not ported:
-  `sceDrmBBMacFinal2`, `sceNpDrmGetFixedKey`, the PGD functions and the encrypt direction.
+  `sceNpDrmGetFixedKey` and the encrypt direction. The disc reader adds `sceDrmBBMacFinal2` for
+  plain and wrapped tags. It compares all 16 bytes and reports `NK_PSP_ERR_INTEGRITY` on mismatch.
+- Disc PGD, `derived-translated`, GPL-3.0-or-later. `src/rt/pgd.c` adapts tpu's `pgd_open`,
+  `pgd_decrypt_block` and `pgd_close` from PPSSPP `9e430c9729d2c0db6aeb0563d662a6f2c5a7a209`,
+  `ext/libkirk/amctrl.c` (SHA-256 `99d1fd3f77f3dea4ae18c2c0e6c1d513984524c619da3bad9f3905e5465946cf`),
+  and `PGD_DESC` and `pgd_valid_block_size` from `amctrl.h` (same hash as above). The later revision checks
+  allocation in `pgd_open`. The DNAS table, `sceDrmBBMacFinal2`, `bbmac_getkey` and block decryption
+  are unchanged from the pin above. LOCAL DELTA: require the game's key, check both header MACs before
+  parsing the descriptor, bound padded ciphertext to the ISO member and read one block at a time.
+  Console-bound types return `CONTEXT_REQUIRED`. The ioctl reports every setup failure, a failed MAC
+  included, as `0x80510204`; the named boundary line keeps the cause. This mapping is
+  PPSSPP-derived, not PSP-measured.
+- PSP-EDAT data ([#5124](https://github.com/Jstar269/nakagawa-recomp/issues/5124)), 2026-12-19,
+  `derived-translated`, GPL-3.0-or-later, in `src/rt/pgd.c` and `src/rt/pgd_api.h` with the HLE side in
+  `src/rt/hle_npdrm.c`, `src/rt/hle_data.c` and `src/rt/hle_io.c`. Read at PPSSPP
+  `101ac681742a484f8b0afdd6759d75af9040c27a`: `Core/HLE/scePspNpDrm_user.cpp` (SHA-256
+  `13bc1c21200c7f016a81cd1765edd8fa7c297bb8a1f3090fabb7ea2f6bad9754`; no licence notice of its own,
+  shipped under PPSSPP's GPL-2.0-or-later) for `sceNpDrmEdataSetupKey` (the `\0PSPEDAT` magic, the
+  licensee-key check and `0x80550901`, the PGD at file offset 0x90 opened with no key) and
+  `sceNpDrmEdataGetDataSize`; `Core/HLE/sceIo.cpp` (SHA-256
+  `f94528f1526f2ab971fcf5020e925903863e82949ac6ad8e0407444e141c2fb6`, Copyright (c) 2012- PPSSPP
+  Project, GPL-2.0-or-later) for ioctls `0x04100001`, `0x04100002` and `0x04100010`; and `pgd_open`'s
+  `bbmac_getkey` branch in `ext/libkirk/amctrl.c` (the same SHA-256 as above). `bbmac_getkey` was
+  already ported in `nk_psp_amctrl.c`. The format notes in `docs/pkg_notes.md` (SHA-256
+  `1046ebeeab5d340590ba8d1aa4e9129ba8727326d5656c2db331e64ad9a762b8`) were read for the layout. No line
+  was copied, and no key value was added: the reader uses `dnas_key1A90` and the keyvault rows and
+  amctrl constants listed above. LOCAL DELTA: an EDAT that wraps no PGD stops as `EDATA_NOT_DATA`
+  where PPSSPP reads it as plain bytes; only the game's own disc member or a Memory Stick file opened
+  read-only is decrypted; the PGD's base offset, data offset and padded size are bounded to the stored
+  file in 64-bit arithmetic; and each failure is named once (`EDATA_*`). PPSSPP-derived, not
+  PSP-measured. The tests build their EDAT files with key values made up in the test
+  (`tests/native/test_fuzz_parsers.c`, `tests/native/hle_thread_selftest.c`).
 - `nk_psp_lzrc.c/.h` from `Core/FileSystems/tlzrc.cpp` (SHA-256
   `ccf084593f0de93154597d47a470a7b539d4ca0cfa4773fddfd91c9a9e8a026a`), "based on benhur's code, rewrite by tpu",
   Copyright (c) 2012- PPSSPP Project, GPL-2.0-or-later, kept GPL-2.0-or-later with its notice. LOCAL DELTA: C99 with
@@ -203,11 +273,33 @@ tests are project-authored on synthetic guests, with made-up disc IDs and addres
 a harness in `tests/native/test_fuzz_parsers.c` and cases in `tests/native/hle_thread_selftest.c`; what they
 expect of each code form follows PPSSPP's reading of it.
 
+## Runtime ISO directory extensions ([#4918](https://github.com/Jstar269/nakagawa-recomp/issues/4918))
+
+- Upstream: PPSSPP, `https://github.com/hrydgard/ppsspp`, revision
+  `22ceb12c0afa96a801a48feb4f9f69bcbb986d19`, `Core/FileSystems/ISOFileSystem.cpp`,
+  Copyright (c) 2012- PPSSPP Project. GPL-2.0-or-later, conveyed as GPL-3.0-or-later.
+- LOCAL DELTA: The runtime follows the sector-local record walk in `ISOFileSystem::ReadDirectory`
+  and the physical starting sector in `GetFileInfo` and `GetDirListing`. It retains the project's
+  strict raw-extent spelling check (`parseLBN` is the behavior reference). It checks byte spans
+  and refuses malformed directories. No upstream code was copied verbatim.
+- The pin has no Joliet, Rock Ridge or multi-extent implementation. The extension decoders and
+  section mapping follow ECMA-119 (volume descriptors, directory records and file sections),
+  the Joliet supplementary volume descriptor and IEEE P1281/P1282 (SUSP and RRIP).
+  The name selection and refusal to traverse links are project choices.
+  Evidence is synthetic and Experimental. Any trusted ledger reclassification remains with the maintainer.
+
+| Path (under `src/`) | Lineage | Classification | PPSSPP pin | Local modifications | Notice lines in the file header | Commits here |
+| --- | --- | --- | --- | --- | --- | --- |
+| `rt/iso_dir_walk.c` | PPSSPP sector-local record walk and physical starting sector | derived-translated | `22ceb12c0afa96a801a48feb4f9f69bcbb986d19` | Checked directory views, multi-extent section grouping, primary/RR/Joliet dispatch, physical starting sector lookup | PPSSPP and project copyright, GPL and modification note | 1 |
+| `rt/iso_public.c` | ECMA-119, Joliet and SUSP specifications | project-authored | N/A | Joliet merge, Rock Ridge system-use dispatch, section mapping, directory cache, lookup, listing and logical reads | Project copyright and SPDX | 1 |
+| `core/nk_iso.c` | ECMA-119, Joliet, SUSP and RRIP | project-authored | N/A | Descriptor, name and continuation validation for runtime use | Project copyright and SPDX | 1 |
+
 ## Ad hoc transport (`nk_adhoc_*`, issue #1139)
 
 The transport seam of the PSP's ad hoc services, its in-process loopback medium, the relay wire
-codec, and the opt-in plain-TCP relay client. Only `nk_adhoc_relay_client.c` opens host sockets
-(and only when the user opts in via **Online play** / `SR_ADHOC_ENABLED=1`).
+codec, the opt-in plain-TCP relay client, and Local play's LAN host (#4085). Only
+`nk_adhoc_relay_client.c` (when the user opts in via **Online play** / `SR_ADHOC_ENABLED=1`) and
+`nk_adhoc_lan_host.c` (when the user hosts with **Local play**) open host sockets.
 
 - Upstream for the medium's lobby and relay transport: PPSSPP, `https://github.com/hrydgard/ppsspp`, revision
   `3bc60270eae3069f13dfbfdb7292a7e1375de6f6` (the revision `src/rt/PROVENANCE.md` pins for the SAS envelope and
@@ -254,10 +346,12 @@ codec, and the opt-in plain-TCP relay client. Only `nk_adhoc_relay_client.c` ope
 | --- | --- | --- | --- | --- | --- | --- |
 | `core/nk_adhoc_net.c` | lobby: PPSSPP `Core/HLE/proAdhocServer.cpp` (`login_user_data`, `logout_user`, `connect_user`, `disconnect_user`, `send_scan_results`, the opcode rules of `server_loop`); PDP half & loopback PTP streams: this project | derived-translated (ledger: upstream_derived, record `nk_adhoc_net_lobby_ppsspp_1139_20261112`); PDP and PTP loopback parts are this project's own | `3bc60270eae3069f13dfbfdb7292a7e1375de6f6` | C99 over fixed arrays (members newest first, groups by creation number, as PPSSPP's head-linked lists); a server send is an event on the receiver's queue, and a full queue drops and counts it as PPSSPP logs a failed send; peer id is the console index plus one instead of an IP; BSSIDs are numbered (`02:00` then the group count) instead of drawn at random; a MAC already logged in is refused; the login checks take C strings, so a product code must end after nine bytes and a nickname within 128 (inside the field the rules are PPSSPP's), and a refused login answers `NK_NET_BAD_ARG`; a login empties the event queue and sets both drop counts to zero; group numbers are 64-bit and a number whose BSSID (its low 32 bits) a live group holds is skipped; a request PPSSPP answers with a logout (a login while logged in included) logs the console out and answers `NK_NET_NOT_LOGGED_IN`; product-code overrides, chat, status log and timeouts left out; extended under #1139 with `nk_adhoc_pump`, `nk_adhoc_pdp_peek`, and loopback `nk_adhoc_ptp_*` stream callbacks. `nk_adhoc_drop_report` is this project's own. | SPDX GPL-3.0-or-later; PPSSPP copyright line (2014-); Nakagawa Recomp authors copyright; derivation line naming the file, revision and functions; derived-translated label; "conveyed as GPL-3.0-or-later" line; modification list dated 2026-11-12; the note that `lo_login` was rewritten after review | 7 |
 | `core/nk_adhoc_net.h` | this project; its comment describes the lobby rules of PPSSPP's server | project-authored | N/A | the transport interface (`NkAdhocTransportOps`: lobby, PDP, PTP listeners/streams), result codes, the medium's test trace and the drop report | SPDX GPL-3.0-or-later; Nakagawa Recomp authors copyright | 7 |
-| `core/nk_adhoc_relay.c` | this project, encoding the aemu_postoffice wire format above; `nk_relay_product_ok`, `nk_relay_mac_ok`, `nk_relay_nickname_ok` and the checks in `nk_lobby_login` from PPSSPP `proAdhocServer.cpp` `login_user_data` (all of them written from it on 2026-11-12, after review; nothing in them is from aemu_postoffice); `nk_relay_port_out`/`nk_relay_port_in` from PPSSPP `sceNetAdhoc.cpp` `offset_port_simple`/`reverse_port_simple`; the one shipped server preset, `socom.cc`, is PPSSPP's default server (`Core/Config.cpp`; first entry of `assets/adhoc-servers.json`) | derived-translated (ledger: upstream_derived, record `nk_adhoc_relay_codec_1139_20261112`); the rest of the codec, preset table, and `nk_adhoc_relay_parse_server` are this project's own | `3bc60270eae3069f13dfbfdb7292a7e1375de6f6` | C99; the checks take C strings, so a product code must end after nine bytes and a nickname within 128, the fields' sizes (inside the field the rules are PPSSPP's: nine characters A-Z or 0-9, a MAC neither all ones nor all zero, a nickname refused only when its first byte is zero); the offset passed in rather than read from settings, and a relay port of 0 coming back as 0; `nk_relay_nickname_field_ok` checks a raw 128-byte field; `nk_adhoc_server_preset*` and strict `nk_adhoc_relay_parse_server`. The file header lists them. | SPDX GPL-3.0-or-later; PPSSPP copyright lines (2013-, 2014-); Nakagawa Recomp authors copyright; derivation and "conveyed as GPL-3.0-or-later" lines; modification list dated 2026-11-12; the note that all the login checks were written again from `login_user_data` after review, `nk_relay_product_ok` last | 8 |
+| `core/nk_adhoc_relay.c` | this project, encoding the aemu_postoffice wire format above; `nk_relay_product_ok`, `nk_relay_mac_ok`, `nk_relay_nickname_ok` and the checks in `nk_lobby_login` from PPSSPP `proAdhocServer.cpp` `login_user_data` (all of them written from it on 2026-11-12, after review; nothing in them is from aemu_postoffice); `nk_relay_port_out`/`nk_relay_port_in` from PPSSPP `sceNetAdhoc.cpp` `offset_port_simple`/`reverse_port_simple`; the one shipped server preset, `socom.cc`, is PPSSPP's default server (`Core/Config.cpp`; first entry of `assets/adhoc-servers.json`) | derived-translated (ledger: upstream_derived, record `nk_adhoc_relay_codec_1139_20261112`); the rest of the codec, preset table, `nk_adhoc_relay_parse_server`, and Local play's address rules (`nk_relay_parse_ipv4`, `nk_relay_parse_ipv4_prefix`, `nk_relay_lan_address_ok`, `nk_relay_lan_peer_ok`, `nk_relay_lan_join_ok`; #4085, 2026-12-16) are this project's own | `3bc60270eae3069f13dfbfdb7292a7e1375de6f6` | C99; the checks take C strings, so a product code must end after nine bytes and a nickname within 128, the fields' sizes (inside the field the rules are PPSSPP's: nine characters A-Z or 0-9, a MAC neither all ones nor all zero, a nickname refused only when its first byte is zero); the offset passed in rather than read from settings, and a relay port of 0 coming back as 0; `nk_relay_nickname_field_ok` checks a raw 128-byte field; `nk_adhoc_server_preset*` and strict `nk_adhoc_relay_parse_server`. The file header lists them. | SPDX GPL-3.0-or-later; PPSSPP copyright lines (2013-, 2014-); Nakagawa Recomp authors copyright; derivation and "conveyed as GPL-3.0-or-later" lines; modification list dated 2026-11-12; the note that all the login checks were written again from `login_user_data` after review, `nk_relay_product_ok` last | 8 |
 | `core/nk_adhoc_relay.h` | this project; its header lists what each part was written from | project-authored | N/A | wire structs/constants, `NK_ADHOC_DEFAULT_SERVER`, preset API and `nk_adhoc_relay_parse_server` | SPDX GPL-3.0-or-later; Nakagawa Recomp authors copyright | 6 |
 | `core/nk_adhoc_relay_client.c` | C99 non-blocking transport over `nk_adhoc_relay.h` and `nk_adhoc_net.h`; eager listener backlog up to `max_backlog` (`RelayBacklog`, `fillRelayBacklog`, `closeRelayBacklog`) and three-way connect state (`RelayTransport::PtpConnect` and `RelayTransport::PtpConnectPoll`, with the refused result they report, `SCE_NET_ADHOC_ERROR_CONNECTION_REFUSED`, which this file keeps as its own `PTP_STATE_REFUSED`) adapted from PPSSPP `Core/HLE/AdhocTransportRelay.cpp`; zero `aemu_postoffice` source used | derived-translated (conveyed as GPL-3.0-or-later; pending maintainer ledger re-attestation from `adhoc_relay_client_1139_20261116` to `upstream_derived`) | `3bc60270eae3069f13dfbfdb7292a7e1375de6f6` (`Core/HLE/AdhocTransportRelay.cpp`) | C99 non-blocking Winsock2/`poll(2)` TCP lobby (`27312`) & data (`27313`) relay client implementing `NkAdhocTransportOps`, bounded 512 KiB TX/RX channel buffers, dead-lobby detection, single-lookup async DNS worker thread with `AI_NUMERICHOST` IP literal fast path, and PTP slot reservation before frame consume | SPDX GPL-3.0-or-later; PPSSPP copyright (2012-); Nakagawa Recomp authors copyright; derivation line naming PPSSPP `Core/HLE/AdhocTransportRelay.cpp`, revision and symbols; `derived-translated` and `conveyed as GPL-3.0-or-later` lines; modification list dated 2026-11-16 | 2 |
 | `core/nk_adhoc_relay_client.h` | this project | project-authored (admitted under #1139) | N/A | `NkAdhocRelayClient`, `NkAdhocRelayConfig`, `nk_relay_client_*` declarations | SPDX GPL-3.0-or-later; Nakagawa Recomp authors copyright | 2 |
+| `core/nk_adhoc_lan_host.c` | lobby: PPSSPP `Core/HLE/proAdhocServer.cpp` (`login_user_stream`, `login_user_data`, `logout_user`, `connect_user`, `disconnect_user`, `send_scan_results`, `get_user_state`'s timeout, the opcode rules of `server_loop`); the data relay, the source-address and subnet rule, the bounds, rates and timeouts, and the socket handling: this project, written from the wire format of `nk_adhoc_relay.h` as `nk_adhoc_relay_client.c` implements it (no `aemu_postoffice` source was opened or used) | derived-translated (ledger: upstream_derived, record `nk_adhoc_lan_host_lobby_ppsspp_4085_20261216`; #4085) for the lobby; the rest this project's own | `3bc60270eae3069f13dfbfdb7292a7e1375de6f6` (`Core/HLE/proAdhocServer.cpp`) | C99 over fixed arrays (members newest first, groups by creation number, as PPSSPP's head-linked lists); non-blocking Winsock2/POSIX sockets pumped by the caller, no thread; binds only the chosen loopback, private or link-local address; a source outside loopback and the served subnet closed before any byte is read; bounded connections, queues and per-second rates; refused where PPSSPP accepts: a MAC already logged in, a group MAC, a nickname with a control byte, a lobby flood; peer id a per-login number instead of the client's IP; BSSIDs numbered (`02:00` then the group count) instead of random; nickname and group-name bytes after the first zero byte zeroed; CHAT read and dropped; the idle timeout on a clock that advances at most 250 ms per pump; this device's home-network addresses for the Local play card (`nk_lan_host_local_addresses`: `getifaddrs`, or Winsock's `SIO_GET_INTERFACE_LIST`); the test hook compiled only with `NK_LAN_HOST_TEST_HOOKS`; product-code overrides, status log and shutdown chat left out | SPDX GPL-3.0-or-later; PPSSPP copyright line (2014-); Nakagawa Recomp authors copyright; derivation line naming the file, revision and functions; derived-translated label; "conveyed as GPL-3.0-or-later" line; modification list dated 2026-12-16 | 1 |
+| `core/nk_adhoc_lan_host.h` | this project | project-authored (ledger: project_authored_attested, record `nk_adhoc_lan_host_4085_20261216`; #4085) | N/A | `NkLanHost`, `NkLanHostConfig`, `NkLanHostLimits`, `NkLanHostStats`, `NkLanHostAddress`, the bounds, `nk_lan_host_*` declarations and the test hook (declared only with `NK_LAN_HOST_TEST_HOOKS`) | SPDX GPL-3.0-or-later; Nakagawa Recomp authors copyright | 1 |
 
-The tests `tests/native/test_nk_adhoc_net.c`, `tests/native/test_nk_adhoc_relay.c`, and `tests/native/test_nk_adhoc_relay_client.c` are project-authored with
+The tests `tests/native/test_nk_adhoc_net.c`, `tests/native/test_nk_adhoc_relay.c`, `tests/native/test_nk_adhoc_relay_client.c` and `tests/native/test_nk_adhoc_lan_host.c` are project-authored with
 synthetic MACs, names, product codes, and `127.0.0.1` loopback test sockets (never touching the internet); their expected lobby/PTP sequences follow the relay specification and PPSSPP's server (with `test_nk_adhoc_relay_client.c`'s backlog and refused-connect cases testing the `Core/HLE/AdhocTransportRelay.cpp` behavior adapted in `nk_adhoc_relay_client.c` at `3bc60270`).

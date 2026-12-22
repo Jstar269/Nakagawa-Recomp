@@ -37,7 +37,7 @@ endif
 ifeq ($(NK_TARGET_OS),windows)
 PLAYER_PLATFORM_SRC := src/core/nk_platform_win32.c
 PLAYER_PLATFORM_LIBS := -lshell32 -lole32 -luuid -ladvapi32
-PLAYER_EXTRA_LIBS   := $(PLAYER_PLATFORM_LIBS) -lwinhttp -lbcrypt
+PLAYER_EXTRA_LIBS   := $(PLAYER_PLATFORM_LIBS) -lwinhttp -lbcrypt -lws2_32
 PLAYER_PLAT_SOURCES := $(PLAYER_PLATFORM_SRC)
 # The Windows player is a GUI-subsystem program (-mwindows) so a double-click opens no console window;
 # main.c attaches to a parent terminal console or logs to the logs folder. The UI test binary keeps
@@ -84,7 +84,9 @@ PLAYER_GUI_LDFLAGS  :=
 PLAYER_ICON_OBJ     :=
 TITLE_ICON_OBJ      :=
 # The nk_ui draw and wave code calls libm (exp, sinf); glibc keeps it out of libc.
-PLAYER_EXTRA_LIBS   := -lm
+# package_builder.c looks for the system's libcurl at run time (dlopen): libdl, which an
+# older glibc keeps apart too. Nothing links libcurl itself.
+PLAYER_EXTRA_LIBS   := -lm -ldl
 PLAYER_PLAT_SOURCES := $(PLAYER_PLATFORM_SRC)
 PLAYER_VULKAN_INC   := $(VULKAN_INC_FLAGS)
 PLAYER_VULKAN_LIB   :=
@@ -144,11 +146,12 @@ RT_SRCS    := src/rt/recomp.c \
               src/core/nk_adhoc_relay.c \
               src/core/nk_adhoc_net.c \
               src/core/nk_adhoc_relay_client.c \
+              src/core/nk_adhoc_lan_host.c \
               src/rt/prx_loader.c \
               src/rt/sched.c \
               src/rt/sr_coro.c \
               $(ISO_BACKEND_SRC) \
-              $(PGD_BACKEND_SRC) \
+              $(PGD_BACKEND_SRC) $(PGD_CRYPTO_SRCS) \
               src/rt/mpeg.c \
               src/rt/psmf_producer.c \
               $(PGF_BACKEND_SRC) \

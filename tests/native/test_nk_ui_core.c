@@ -329,8 +329,8 @@ static int test_wrapped_lines_fit_their_box(void) {
         "Applies to every game in Enhanced and Ace, not in Authentic. A game's own part choices "
         "come first.",
         "Rounder curved surfaces. Slower. Save pictures show it too.",
-        "Ultra is used in Enhanced and Ace, with crisp text, FSR 1 and full 32-bit colour on. "
-        "Authentic uses your settings. This build smooths only 30 FPS games. The choice here "
+        "Ultra is used in Enhanced and Ace, with crisp text, FSR 1 and full 32-bit color on. "
+        "Authentic uses your settings. This version smooths only 30 FPS games. The choice here "
         "applies when this game's 60 FPS game logic is off. Shows more 3D space; the HUD keeps "
         "its shape. Some objects pop in. It is still the same game, if a little wider than it was.",
     };
@@ -1601,8 +1601,17 @@ static int test_scroll_container(void) {
     CHECK(!wheel_left && scroll_offset(ui) == 48.0f && nk_ui_scroll_in_motion(ui),
           "a wheel notch over the list scrolls it 48 px and is not left for the screen");
     CHECK(drawn_text_top(ui, 45u) == top - 48, "the rows are drawn 48 px higher");
+    CHECK(nk_ui_scrolled_by_player(ui, 30u) && !nk_ui_scrolled_by_player(ui, 1u),
+          "the wheel's move is the player's, and only for the list it moved");
     (void)draw_scroll_list(ui, NULL);
     CHECK(scroll_offset(ui) == 48.0f && !nk_ui_scroll_in_motion(ui), "and stay there");
+    CHECK(!nk_ui_scrolled_by_player(ui, 30u), "a frame with no input moved nothing of the player's");
+    nk_ui_scroll_to(ui, 30u, 96.0f);
+    (void)draw_scroll_list(ui, NULL);
+    CHECK(scroll_offset(ui) == 96.0f && !nk_ui_scrolled_by_player(ui, 30u),
+          "nk_ui_scroll_to moves the list, and that is not the player's scrolling");
+    nk_ui_scroll_to(ui, 30u, 48.0f);
+    (void)draw_scroll_list(ui, NULL);
     push_wheel(ui, 400.0f, 300.0f, NK_UI_DIR_DOWN);
     (void)draw_scroll_list(ui, &wheel_left);
     CHECK(wheel_left && scroll_offset(ui) == 48.0f, "a wheel elsewhere stays for the screen");
@@ -1654,6 +1663,61 @@ static int test_scroll_container(void) {
     (void)draw_scroll_list(ui, NULL);
     CHECK(drawn_text_top(ui, 45u) == top - 200 && scroll_offset(ui) == 200.0f,
           "a container starts where nk_ui_scroll_to asked");
+    nk_ui_destroy(ui);
+    return 1;
+}
+
+/* The owner's Online and developer page: a click on BACK, held for a normal 200 ms or more,
+   did nothing, because the press focused BACK and its focus ring (a few px past the card's
+   edge) scrolled the page, and that scrolling counted as a drag that cancels the click. Only
+   the pointer's own travel past the slop is a drag, so a held
+   click fires on its release. */
+static int test_held_click_is_not_a_drag(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUi *ui;
+    NkUiId activated = 0u;
+    int frame;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create held-click context");
+    set_test_window(ui);
+    for (frame = 0; frame < 3; ++frame) (void)draw_scroll_list(ui, NULL);
+    /* Row 46 sits exactly at the list's top: its focus ring is cut there. */
+    nk_ui_scroll_to(ui, 30u, 264.0f);
+    for (frame = 0; frame < 3; ++frame) (void)draw_scroll_list(ui, NULL);
+    CHECK(scroll_offset(ui) == 264.0f, "row 46 starts at the top of the list");
+    push_pointer(ui, 50.0f, 10.0f, true);
+    for (frame = 0; frame < 30; ++frame) {
+        activated = draw_scroll_list(ui, NULL);
+        CHECK(activated == 0u, "a press alone activates nothing");
+    }
+    CHECK(nk_ui_focused(ui) == 46u, "the press focused row 46");
+    push_pointer(ui, 50.0f, 10.0f, false);
+    for (frame = 0; frame < 3 && activated == 0u; ++frame) activated = draw_scroll_list(ui, NULL);
+    CHECK(activated == 46u, "a click held for 30 frames still fires on its release");
+
+    /* A few px of the hand's own jitter while held is still a click; past the slop it is a drag. */
+    push_pointer(ui, 50.0f, 10.0f, true);
+    (void)draw_scroll_list(ui, NULL);
+    push_pointer(ui, 52.0f, 13.0f, true);
+    (void)draw_scroll_list(ui, NULL);
+    push_pointer(ui, 52.0f, 13.0f, false);
+    activated = 0u;
+    for (frame = 0; frame < 3 && activated == 0u; ++frame) activated = draw_scroll_list(ui, NULL);
+    CHECK(activated == 46u, "a click that moved a few px while held still fires");
+    push_pointer(ui, 50.0f, 10.0f, true);
+    (void)draw_scroll_list(ui, NULL);
+    push_pointer(ui, 50.0f, 22.0f, true);
+    (void)draw_scroll_list(ui, NULL);
+    push_pointer(ui, 50.0f, 10.0f, true);
+    (void)draw_scroll_list(ui, NULL);
+    push_pointer(ui, 50.0f, 10.0f, false);
+    activated = 0u;
+    for (frame = 0; frame < 3 && activated == 0u; ++frame) activated = draw_scroll_list(ui, NULL);
+    CHECK(activated == 0u, "a pointer that went past the slop while held was a drag, no click");
     nk_ui_destroy(ui);
     return 1;
 }
@@ -3670,7 +3734,7 @@ int main(int argc, char **argv) {
         !test_draw_list_digest() || !test_app_icon() ||
         !test_display_text_rules() || !test_list_lines() || !test_layout_error_kinds() ||
         !test_layout_errors_reported() || !test_pointer_hover_and_press() ||
-        !test_pointer_respects_clip() || !test_scroll_container() ||
+        !test_pointer_respects_clip() || !test_scroll_container() || !test_held_click_is_not_a_drag() ||
         !test_draw_clips_nest() || !test_draw_text_runs_reused() ||
         !test_modal_card_floats() || !test_focus_ring_floats() ||
         !test_focus_ring_moves() || !test_focus_ring_waits_for_keys_after_touch() ||
