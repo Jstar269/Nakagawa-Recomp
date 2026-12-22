@@ -5909,6 +5909,24 @@ class AndroidDeviceFacingResourceTests(unittest.TestCase):
             with self.subTest(text=text_file.name):
                 self.assertNotRegex(text_file.read_text(encoding="utf-8").lower(), r"sony|playstation")
 
+    def test_the_store_texts_claim_no_more_privacy_than_the_manifest_gives(self) -> None:
+        """#5514: the texts said "no permissions" and "no network access" after the app had both. While the
+        manifest declares a permission no text denies it, and with INTERNET each says what uses it."""
+        manifest = (ANDROID / "app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
+        declared = set(re.findall(r'<uses-permission[^>]*android:name="android\.permission\.(\w+)"', manifest))
+        self.assertIn("INTERNET", declared)
+        denial = re.compile(r"\bno (?:\w+ )?permissions?\b|\bno network\b|\bwithout (?:any )?(?:network|permissions?)\b"
+                            r"|\bis offline\b(?! by default)", re.IGNORECASE)
+        texts = [self.STORE / "short_description.txt", self.STORE / "full_description.txt",
+                 *sorted((self.STORE / "changelogs").iterdir())]
+        for path in texts:
+            with self.subTest(text=path.name):
+                text = path.read_text(encoding="utf-8")
+                self.assertIsNone(denial.search(text))
+                if path.name != "short_description.txt":
+                    self.assertIn("Offline by default", text)
+                    self.assertRegex(text, r"Online play and Local play\b.*\boff until you turn them on")
+
     def test_the_store_images_have_the_stores_sizes(self) -> None:
         for name, size in {"icon.png": (512, 512), "featureGraphic.png": (1024, 500)}.items():
             with self.subTest(name=name):

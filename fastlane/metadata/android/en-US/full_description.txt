@@ -10,10 +10,12 @@ You bring your own game. The app contains no game data, no firmware and no keys:
 <li>Needs a 64-bit ARM device with Android 11 or later and Vulkan 1.1.</li>
 </ul>
 
-<b>Offline and private</b>
+<b>Offline by default</b>
 <ul>
-<li>The app asks for no permissions and has no network access.</li>
-<li>Nothing is uploaded, and Android's backup and device transfer copy none of your games, packages or saves.</li>
+<li>The app uses the network only for Online play and Local play. Both are off until you turn them on.</li>
+<li>Android asks you for a permission only when a feature needs it.</li>
+<li>Your games, packages and saves are never uploaded.</li>
+<li>Android's backup and device transfer copy none of your games, packages or saves.</li>
 </ul>
 
 <b>Status</b>

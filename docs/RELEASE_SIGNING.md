@@ -242,8 +242,8 @@ The Android app is released as an APK
 signing key: a third key, apart from the two minisign keys, made and kept the same way. Android reads
 the APK's signature, not minisign's: it installs only a signed APK, and it installs an update only
 when the update is signed with the certificate of the installed copy. The in-app update check does
-not apply on Android: the app has no network permission
-([`AGENTS.md`](../AGENTS.md#5-private-and-public-boundaries)), so an update is installed by hand or
+not work on Android yet: the app has no HTTPS client for it
+([permissions](ANDROID_DEVELOPMENT.md#permissions-5103)), so an update is installed by hand or
 through a tool such as Obtainium, which reads the release's assets and checks the same certificate.
 
 **The same certificate signs every release, forever.** An APK signed with another key does not
