@@ -863,6 +863,7 @@ else:
                 "SR_DETERMINISTIC_CLOCK": "1",
                 "SR_FBSNAP": "8",
                 "SR_FBSNAP_WINDOWS": "28-130",
+                "SR_PAUSE_SCRIPT": "50:1500",
             }
             launched = self.run_phase(
                 "play through the real Vulkan presenter",
@@ -878,8 +879,32 @@ else:
             boot = (user / "logs" / f"game-{disc_id}-last.txt").read_text(encoding="utf-8", errors="replace")
             self.assertIn("phase=render_path presenter=vulkan ge=gpu ", boot)
             self.assertIn("COMPAT_PATCH_REPORT: fired=0 none", boot)
+            entered = re.search(r"^SR_PAUSE: entered source=script vcount=(\d+) vbl=(\d+) "
+                                r"vtime_us=(\d+) ", boot, re.M)
+            resumed = re.search(r"^SR_PAUSE: resumed vcount=(\d+) vbl=(\d+) vtime_us=(\d+) "
+                                r"paused_ms=(\d+) ", boot, re.M)
+            self.assertIsNotNone(entered, "the running guest never entered the pause menu")
+            self.assertIsNotNone(resumed, "the running guest never resumed")
+            assert entered is not None and resumed is not None
+            self.assertEqual(entered.groups(), resumed.groups()[:3],
+                             "guest VBlank or virtual time advanced during the pause")
+            self.assertGreaterEqual(int(resumed[4]), 1500)
+            self.assertNotIn("the overlay pages are unavailable", boot)
+            self.assertNotIn("the overlay image", boot)
+            stats = re.search(r"^SR_PAUSE: stats canvas=(\d+)x(\d+) [^\n]* presents=(\d+) [^\n]* "
+                              r"menu_pixels=(\d+)$", boot[entered.end():resumed.start()], re.M)
+            self.assertIsNotNone(stats, "the pause logged no stats line")
+            assert stats is not None
+            width, height, presents, menu_pixels = map(int, stats.groups())
+            self.assertGreater(presents, 0, "the pause presented no frame")
+            # The frozen frame under the menu is presented even when the pages draw nothing, so
+            # presents alone prove no page. The menu's panel covers far more than a twentieth.
+            self.assertGreater(menu_pixels, width * height // 20,
+                               "the pause menu drew no page over the frozen frame")
             captures = re.findall(r"FBSNAP f=(\d+) swapchain capture -> frame_v\1\.ppm \(result=(-?\d+)\)", boot)
             self.assertTrue(captures and all(result == "1" for _, result in captures), captures)
+            self.assertTrue(any(int(vcount) < int(entered[1]) for vcount, _ in captures), captures)
+            self.assertTrue(any(int(vcount) > int(resumed[1]) for vcount, _ in captures), captures)
             frames = sorted(package.glob("frame_v*.ppm"))
             self.assertEqual({frame.name for frame in frames}, {f"frame_v{vcount}.ppm" for vcount, _ in captures})
             textured, motion, faces = check_cube_frames(frames)
