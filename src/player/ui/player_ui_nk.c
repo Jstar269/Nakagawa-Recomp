@@ -418,13 +418,8 @@ struct PlayerUiNk {
     PlayerUiRebuildOp rebuild_origin;
     char rebuild_text[256];
     char rebuild_notice[96];
-    /* the content import notice, the failed automatic save backup, the data folder notice, the
-       library file's notice, the drop summary, what the command line had that was ignored
-       (player_cli_notice), the first move's kept copies, the saves the last run's recovery
-       refused and the last cancel, together */
-    char library_notice[sizeof(NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED)) +
-                        4u * NK_MAX_PATH + 192u + 192u + 256u + 640u + 96u + 1024u + 768u + 192u +
-                        9u];
+    /* every library notice whole, together (player_app_library_notices_join) */
+    char library_notice[PLAYER_LIBRARY_NOTICES_MAX];
     char verify_notice[96];     /* the library's disc check line */
     /* A rebuilding card's status word with its progress ("Rebuilding 40%"),
        or a queued card's with its place ("Queued 2 of 4"). */

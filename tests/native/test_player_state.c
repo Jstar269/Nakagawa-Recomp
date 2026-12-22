@@ -27833,6 +27833,32 @@ static void test_older_saves_more_text(void) {
     assert(strstr(text, "2 more games have"));
 }
 
+/* The library's one notice line holds every notice at its longest: the older-saves notice comes
+   last, so a line sized without it cut it off. Failing-before: the page's buffer counted
+   neither that notice nor all of the drop summary. */
+static void test_library_notices_all_fit(void) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    static char joined[PLAYER_LIBRARY_NOTICES_MAX];
+    assert(app != NULL);
+#define FILL_NOTICE(field, letter) memset(app->field, letter, sizeof(app->field) - 1u)
+    FILL_NOTICE(content_import_notice, 'a');
+    FILL_NOTICE(data_folder_notice, 'b');
+    FILL_NOTICE(library_notice, 'c');
+    FILL_NOTICE(drop_notice, 'd');
+    FILL_NOTICE(cli_notice, 'e');
+    FILL_NOTICE(kept_copies_notice, 'f');
+    FILL_NOTICE(save_refused_notice, 'g');
+    FILL_NOTICE(cancel_notice, 'h');
+    FILL_NOTICE(older_saves_notice, 'i');
+#undef FILL_NOTICE
+    app->save_backup_failed = true;
+    player_app_library_notices_join(app, joined, sizeof(joined));
+    const char *last = strrchr(joined, ' ');
+    assert(last && strcmp(last + 1, app->older_saves_notice) == 0);
+    free(app);
+    puts("[PLAYER_STATE_TEST] ALL LIBRARY NOTICES FIT PASSED");
+}
+
 /* #4585: after the move, an older Nakagawa (v0.0.4, from a pinned shortcut) still saves into
    the game's old folder. The player finds it at start and names the game with the date on the
    library, marks the game until the save is brought in, records "changed-after-move", and the
@@ -29861,6 +29887,7 @@ int main(int argc, char **argv) {
         native_test_create_root("older-saves-after-move");
         native_test_isolate_user_data_roots();
         test_older_saves_after_move();
+        test_library_notices_all_fit();
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--news-consent") == 0) {
@@ -30130,6 +30157,7 @@ int main(int argc, char **argv) {
 #endif
     test_older_saves_after_move();
     test_older_saves_more_text();
+    test_library_notices_all_fit();
     test_single_instance_per_data_folder();
     test_build_identity_matches_the_python_digest();
     test_git_snapshot_sees_a_second_change();
