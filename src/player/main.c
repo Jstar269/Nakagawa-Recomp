@@ -2151,7 +2151,8 @@ static void player_update_poll(PlayerApp *app) {
     SDL_WaitThread(job->thread, NULL);
     s_update_job = NULL;
     if (!job->ok) {
-        player_dev_log_add(app, "update", "%s: %s", job->error.code, job->error.message);
+        player_dev_log_add(app, "update", "%s: %s%s%s", job->error.code, job->error.message,
+                           job->error.detail[0] ? " Transport: " : "", job->error.detail);
         if (job->kind == PLAYER_UPDATE_JOB_CHECK && app->update.from_start) {
             /* The check at start never shows a failure; Check for updates does. */
             app->update.phase = PLAYER_UPDATE_IDLE;
@@ -4670,10 +4671,7 @@ static void finish_psn_job(PlayerApp *app, PlayerPsnJob *job) {
             player_app_content_import_matches(app, source) ||
             player_stage_path_is_imported_disc(source) ? source : NULL);
     } else if (strcmp(job->code, "CANCELLED") == 0) {
-        if (app->active_view == VIEW_SETUP_WIZARD) {
-            snprintf(app->wizard.status_message, sizeof(app->wizard.status_message), "%.200s",
-                     job->message);
-        }
+        player_app_psn_conversion_canceled(app, job->message);
     } else if (strcmp(job->code, "HOMEBREW_ALREADY_ADDED") == 0) {
         player_app_refuse_homebrew_elsewhere(app, &job->package, NULL, 0u);
     } else if (job->package.disc_format != NK_DISC_FORMAT_NONE) {

@@ -1113,8 +1113,8 @@ NARROWABLE_MODULES: dict[str, NarrowableModule] = {
     # Only the two comment-only edits reviewed in #4174. Keep every class for source changes.
     "tools.test_production_smoke": NarrowableModule(
         keep=dict.fromkeys((
-            "TestProductionSmoke", "TestStagedRunFailClosed", "TestProductionSmokePackage",
-            "TestCodegenStageReuse", "TestSharedObjectCache", "TestFlightSmokeProjection",
+            "TestProductionSmoke", "TestExecutableName", "TestStagedRunFailClosed",
+            "TestProductionSmokePackage", "TestCodegenStageReuse", "TestSharedObjectCache", "TestFlightSmokeProjection",
             "TestPresenterContract", "TestSanitizedBringup", "TestBringupCaptureRounds",
             "TestBringupReportOpcodeNames", "TestProductStatusCopy", "DisplaySmokeFirstFrameSidecarTests",
             "DisplaySmokeRecordingTests", "DisplaySmokeVramdumpCaptureTests",
@@ -1126,6 +1126,7 @@ NARROWABLE_MODULES: dict[str, NarrowableModule] = {
                 ("enumerate", "imported:analyze", "imported:imports", "imported:makefile_text",
                  "imported:prxload", "imported:test_import_name_safety", "parse", "process"),
                 "generates synthetic binaries, lists scratch chunks and checks Make and workflow files"),
+            "TestExecutableName": ((), "generates the synthetic fixture into scratch folders and mocks the spawn"),
             "TestStagedRunFailClosed": (("process",), "stages synthetic executables and adjacent libraries"),
             "TestProductionSmokePackage": _SMOKE_PACKAGE_READS,
             "TestCodegenStageReuse": _SMOKE_PACKAGE_READS,

@@ -514,6 +514,10 @@ typedef struct {
     /* The host (nk_platform_host_kind): its words for the machine, and whether a file
        can be dropped onto the window (player_ui_host_is_pc). */
     NkHostKind host;
+    /* For each title index, when another card has its disc ID (#4415): the end of its
+       image's path that tells the two apart (player_app_image_labels), which its card shows
+       in place of the disc ID; else NULL. A NULL array shows every disc ID. */
+    const char *const *image_labels;
 } PlayerUiLibraryModel;
 
 /* What a setup wizard control asks for (PLAYER_UI_ACTION_WIZARD; the op rides
@@ -1045,7 +1049,8 @@ typedef struct {
     const char *update_notes;
     const char *update_page_url;
     bool update_has_zip;
-    bool update_can_download;       /* a Windows ZIP and a Windows build */
+    bool update_can_download;       /* this host's release file, checkable, on a host that offers Download */
+    bool update_download_only;      /* no Install on this host: the downloaded file's folder is offered */
     bool update_unverifiable;       /* this build lacks the update-signing keys */
     bool update_unsigned;           /* the release lists not both signatures */
     bool update_installed_by_setup; /* put here by the installer: update by running its Setup.exe */
@@ -1853,6 +1858,8 @@ typedef struct {
        saves: only the record goes, and the dialog says so. */
     bool files_shared;
     const char *imported_discs[2];
+    /* Which image leaves when another has its disc ID (#4415), else NULL. */
+    const char *image_label;
     float logical_width;
     float logical_height;
 } PlayerUiRemoveModel;
