@@ -298,7 +298,7 @@ expect of each code form follows PPSSPP's reading of it.
 
 The transport seam of the PSP's ad hoc services, its in-process loopback medium, the relay wire
 codec, the opt-in plain-TCP relay client, and Local play's LAN host (#4085). Only
-`nk_adhoc_relay_client.c` (when the user opts in via **Online play** / `SR_ADHOC_ENABLED=1`) and
+`nk_adhoc_relay_client.c` (when the user opts in via **Online play** or **Local play** / `SR_ADHOC_ENABLED=1`) and
 `nk_adhoc_lan_host.c` (when the user hosts with **Local play**) open host sockets.
 
 - Upstream for the medium's lobby and relay transport: PPSSPP, `https://github.com/hrydgard/ppsspp`, revision
