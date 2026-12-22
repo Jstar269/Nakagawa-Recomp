@@ -1545,6 +1545,9 @@ struct PlayerApp {
        PSP), so Back goes to that page rather than to Settings. Any other view clears it. */
     bool fonts_page_from_title;
     bool fonts_page_details;
+    /* The build whose written card shows its output lines (its session_generation; 0 for
+       none), so the next build's card starts with them hidden (#5357). */
+    uint64_t build_details_generation;
     /* A warning about the settings file or the launcher window (load, fullscreen): every
        Settings page shows it, and it stays while the cause does. */
     char settings_notice[NK_MAX_PATH + 128];
@@ -1783,8 +1786,9 @@ bool player_app_remove_game(PlayerApp *app, int game_index);
 
 /* Remove from library (#1304). What Nakagawa built for one game, found from
  * its disc ID under the player's own roots (never from a stored path): the
- * built package, the build cache, and the disc files it extracted. The disc
- * image on the user's PC is never part of it. Two groups are listed apart and
+ * built package (with Android's import record of it, #4942), the build cache,
+ * and the disc files it extracted. The disc image on the user's PC is never
+ * part of it. Two groups are listed apart and
  * go only when asked: the saves, and the disc copy (#2003): the decrypted
  * files (titles/<ID>/decrypted, which may also hold files the user put there)
  * and the disc image Nakagawa expanded or converted (<data>/discs/<ID>). */
@@ -1795,8 +1799,8 @@ typedef enum {
     PLAYER_REMOVAL_KIND_COUNT
 } PlayerRemovalKind;
 
-/* The fixed folders (eleven at most) and the title's enhanced builds, one folder
-   per variant left in packages/. */
+/* The fixed paths (eleven folders and the import record, twelve at most) and the
+   title's enhanced builds, one folder per variant left in packages/. */
 #define PLAYER_REMOVAL_PATH_CAP 32
 
 typedef struct {
@@ -2090,11 +2094,14 @@ void player_launcher_unavailable_message_for_host(NkHostKind host, const char *r
    card adds its own closing words. */
 const char *player_data_dir_unavailable_text(NkHostKind host);
 /* The FOLDER_OPEN_FAILED card's sentence on how the host was asked to show a
-   folder: Windows' own shell, or xdg-open (through SDL) elsewhere. */
+   folder: Windows' own shell, Android's (through SDL), or xdg-open (through SDL)
+   elsewhere. */
 const char *player_folder_open_failure_hint(NkHostKind host);
 /* FOLDER_OPEN_FAILED: the file manager could not be asked to show path (reason
    is the host's error, or empty). The card names the folder so the user can
-   open it themselves, and returns to the view it was raised from. */
+   open it themselves, and returns to the view it was raised from. The path is the
+   card's details and the reason its boundary text, so Copy details masks the one
+   and keeps the other (#4647). */
 void player_app_set_folder_open_error(PlayerApp *app, const char *path, const char *reason);
 /* Dropped files (#2007). player_app_drop_begin starts a batch, player_app_drop_add adds each
    file, and player_app_drop_finish closes it. A lone file is returned as it is, whatever it
@@ -2181,8 +2188,10 @@ bool player_app_retry_from_error(PlayerApp *app);
    disc ID and version, stage, details, log file, the system, the renderer,
    the package check and the last runtime boot events. The user's profile
    folder is shown as "~", outside paths as "<path>", the user name as
-   "<user>", and the machine name as "<host>". Only the clipboard sees it;
-   nothing is sent anywhere. Returns its length. */
+   "<user>", and the machine name as "<host>", in each value on its own, so the
+   report's labels stay whatever the names are (#4648). Only the clipboard sees it;
+   nothing is sent anywhere. Returns its length, 0 when a value could not be
+   redacted. */
 size_t player_app_format_error_report(const PlayerApp *app, const char *version,
                                       char *out, size_t out_size);
 /* The same report with the profile folder, user name and machine name given
@@ -3032,14 +3041,17 @@ NkAndroidInboxComparison player_android_package_recheck(
     const NkAndroidInboxReport *previous, NkAndroidInboxReport *out);
 bool player_android_inbox_library_path(const PlayerApp *app, char *out, size_t out_size);
 /* What the page shows while a check that found a change runs: a result that offered
-   Replace and play or a refusal no longer holds, so it reads as being checked again,
-   with no offer. True when it changed the report. */
+   Replace and play or a refusal, or that called the inbox copy an older one
+   (`inbox_imported`), no longer holds, so it reads as being checked again, with no
+   offer. True when it changed the report. */
 bool player_android_inbox_pending(NkAndroidInboxReport *report);
 bool player_android_inbox_same_game(const GameRecord *checked, const GameRecord *shown);
 /* What the title page says, in the order it is drawn; NULL lines are not drawn. Replace
    and play (`replace`, its line; the page draws the button with it) is offered only for
    DIFFERENT, where no other entry shares the disc ID in this window (`disc_id_shared`) or
-   in the library file (the report's `library_shared`): they share the package. */
+   in the library file (the report's `library_shared`): they share the package. An inbox
+   copy Import or Replace installed before, which the installed build has since replaced
+   (the report's `inbox_imported`), gets its state line alone (#4942). */
 typedef struct {
     const char *state;
     const char *plays;
@@ -3284,7 +3296,7 @@ typedef struct {
    checked private copy for job->disc_id and deletes the copy, whatever the outcome. True: both of
    the game's folders are in the inbox. False: nothing was added and `error` holds one sentence
    (not worth showing when the job was cancelled). The unpacker is never called for a copy that was refused
-   or cancelled. */
+   or cancelled, or for a disc image, which gets its own sentence (#5336). */
 bool player_android_file_run(const PlayerAndroidFileJob *job, char *error, size_t error_size);
 bool player_app_content_import_matches(const PlayerApp *app, const char *path);
 /* True when the disc's picked file matches the pending content import copy.
@@ -3624,6 +3636,10 @@ bool player_app_take_build_check(PlayerApp *app, char disc_id[MAX_DISC_ID_LEN],
    reported, can still report (its library entry is there) and its session is still the
    current one. The build queue starts no build while this holds (#4558). */
 bool player_app_build_check_outstanding(const PlayerApp *app);
+/* The build session's package is written and its check runs or is about to (the helper is
+   still exiting). False once the check has reported, and for a build that gets none: one for
+   Android, or one whose library entry is gone (#5357). */
+bool player_app_build_being_checked(const PlayerApp *app);
 /* The library entry whose outstanding check must still reach a worker, or -1. A launcher that
    rebuilds its check requests asks for this entry again, off screen or not. */
 int player_app_build_check_card(const PlayerApp *app);

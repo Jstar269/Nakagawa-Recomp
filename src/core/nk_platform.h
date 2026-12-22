@@ -1097,6 +1097,11 @@ const char *nk_platform_env_user_name(void);
    variable is unset (`out` empty), and -1 when it does not fit `cap` bytes or is not valid
    UTF-16 (`out` empty). */
 int nk_platform_env_utf8(const char *name, char *out, size_t cap);
+/* This machine's name in UTF-8 as the system reports it, whatever the environment says:
+   gethostname on POSIX, GetComputerNameW on Win32. A desktop session on Linux or macOS often
+   has no exported HOSTNAME, so a report's redaction asks here too (#5038). True with the name
+   in `out`; false, `out` empty, when the system gives none or it does not fit `cap` bytes. */
+bool nk_platform_machine_name_utf8(char *out, size_t cap);
 
 /* This process's id (_getpid on Win32, getpid on POSIX). */
 unsigned long nk_platform_process_id(void);

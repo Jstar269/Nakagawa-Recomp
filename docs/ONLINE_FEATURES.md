@@ -32,7 +32,7 @@ for the hosts and data each feature uses.
   connect a game's ad hoc networking: [Online play](#online-play), only to the server its card names, and the
   Experimental [Local play](#local-play), only to the home-network address its card names.
 
-## Setup wizard step: "Online and developer options"
+## Setup wizard step: "Developer mode"
 
 Shown right after Welcome, before the game step. The wizard says "Turn on online features in Settings." The
 Developer mode switch starts off. Skipping the step keeps developer mode off.
@@ -593,8 +593,8 @@ client already speaks, so the same client serves Local play and Online play.
 ## Implementation order
 
 1. Settings fields, the wizard step and the developer log panel (no network). **Built.**
-   - Developer mode can be set in Settings > Online and developer and on the wizard step "Online and developer
-     options" (right after Welcome). The wizard tells the user to turn on online features in Settings (#4259).
+   - Developer mode can be set in Settings > Online and developer and on the wizard step "Developer mode"
+     (right after Welcome). The wizard tells the user to turn on online features in Settings (#4259).
      CONTINUE is the default focus, so Enter never flips a switch. SKIP turns off developer mode.
    - The developer log (F12, or Select + R on a controller, with developer mode on) holds the player's errors,
      launches, setting changes, a stopped run's named boundary and, when a game exits on its own, its exit code and

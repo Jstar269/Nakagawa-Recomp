@@ -2597,6 +2597,8 @@ static void test_curl_missing(const NkUpdateSigningKeys *keys, const char *downl
     assert(strcmp(error.code, "UPDATE_TRANSPORT_MISSING") == 0);
     assert(strcmp(error.title, "libcurl is missing") == 0);
     assert(strstr(error.message, "libcurl") && strstr(error.message, "release page"));
+    /* libcurl is looked for once per run (curl_system_api), so only a restart finds a new copy. */
+    assert(strstr(error.message, "restart Nakagawa") && !strstr(error.message, "try again"));
     assert(!strstr(error.message, "Windows") && !strstr(error.message, "phone"));
     assert(!nk_update_download(curl_transport_open, &transport, &release, keys, downloads, NULL,
                                NULL, zip, sizeof(zip), NULL, &error));

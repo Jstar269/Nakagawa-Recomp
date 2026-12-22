@@ -2831,6 +2831,19 @@ int nk_platform_env_utf8(const char *name, char *out, size_t cap) {
     return 1;
 }
 
+bool nk_platform_machine_name_utf8(char *out, size_t cap) {
+    char name[256];
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+    /* POSIX leaves a name cut at the buffer's end without its terminator. */
+    if (gethostname(name, sizeof(name)) != 0 || memchr(name, '\0', sizeof(name)) == NULL)
+        return false;
+    const size_t n = strlen(name);
+    if (n == 0 || n >= cap) return false;
+    memcpy(out, name, n + 1u);
+    return true;
+}
+
 unsigned long nk_platform_process_id(void) {
     return (unsigned long)getpid();
 }

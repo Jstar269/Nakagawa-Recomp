@@ -332,7 +332,8 @@ bool nk_title_manifest_unpack_android_file(const char *file_path, const char *di
 /* Import a stock PC-built arm64 Android package for an existing library disc.
  * The inbox mirrors packages/ and title-input-identities/. Validate a private
  * staging copy against the live disc before publishing it, without replacing a
- * package or a different identity already in the library. */
+ * package or a different identity already in the library. Once it is in place, the
+ * import record (imported-packages/<DISC>.json) names it for the title page (#4942). */
 bool nk_title_manifest_import_android_package(
     const char *inbox, const char *user_data_root, const char *disc_id,
     const char *title_id, bool is_experimental, const char *selected_executable,
@@ -415,6 +416,10 @@ typedef struct {
     NkAndroidInboxDoubt doubt; /* for UNKNOWN */
     bool installed_plays; /* the installed package passed the launch validator */
     bool library_shared;  /* the player's: the library file holds another image of the disc */
+    /* DIFFERENT, with an installed package that plays: the inbox copy is the one Import last
+       installed (its import record, imported-packages/<DISC>.json), so the installed build
+       has replaced it since (#4942). */
+    bool inbox_imported;
     bool stamp_ok;
     char stamp[65];       /* file metadata of both trees and the disc image */
 } NkAndroidInboxReport;

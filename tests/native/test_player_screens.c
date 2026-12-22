@@ -451,6 +451,8 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                   widest value every row can show, and the keyboard keys with aiming on. */
                 FLOW_CONTROLLER_AIM, FLOW_CONTROLLER_AIM_ON, FLOW_CONTROLLER_KEYS_AIM_ON,
                FLOW_PAGE_ACE_OFFER,
+               /* The library's Back question (#5343), at its longest. */
+               FLOW_PAGE_LEAVE,
 #ifdef NK_UI_PSEUDO_LAYOUT_TEST
                FLOW_PAGE_LOVE_ALL,
 #endif
@@ -470,7 +472,9 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
 static int g_inbox_case = 0;
 /* FLOW_PAGE_TITLE_ANDROID_FILE: the page while an exported file is being added. */
 static bool g_android_file_working = false;
-#define INBOX_CASES 7
+#define INBOX_CASES 8
+/* The older copy this app already imported (TITLE_INBOX_IMPORTED): the last case. */
+#define INBOX_CASE_IMPORTED (INBOX_CASES - 1)
 
 static NkHostKind g_notices_host = NK_HOST_WINDOWS;
 /* The window size the game-found and Settings cases lay out for. */
@@ -982,17 +986,19 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
 /* input_settings.c's names and its default bindings, in its own words: the
    longest it writes, so the rows are laid out as tight as they get. */
 static const char *const k_pad_names[PLAYER_UI_CONTROLLER_BUTTONS] = {
-    "Select", "Start", "D-Pad Up", "D-Pad Right", "D-Pad Down", "D-Pad Left",
-    "L Trigger (L1)", "R Trigger (R1)", "Triangle", "Circle", "Cross", "Square", "Home", "Hold"
+    "Select", "Start", "D-pad up", "D-pad right", "D-pad down", "D-pad left",
+    "L trigger (L1)", "R trigger (R1)", "Triangle", "Circle", "Cross", "Square", "Home", "Hold"
 };
 static const char *const k_pad_bindings[PLAYER_UI_CONTROLLER_BUTTONS] = {
-    "Back (Select)", "Start", "D-Pad Up", "D-Pad Right", "D-Pad Down",
-    "D-Pad Left", "LB (L1) / LT (L2)", "RB (R1) / RT (R2)",
+    "Back (Select)", "Start", "D-pad up", "D-pad right", "D-pad down",
+    "D-pad left", "LB (L1) / LT (L2)", "RB (R1) / RT (R2)",
     "Y (Triangle)", "B (Circle)", "A (Cross)", "X (Square)", "Guide (Home)", "None (Unbound)"
 };
+/* When set, the status line of FLOW_CONTROLLER_GAME. */
+static const char *g_flow_pad_status;
 /* When set, Select's controller binding in the controller cases. */
 static const char *k_pad_bindings_override;
-/* L Trigger's binding, the live input's four lines and the trigger's value, where a test sets
+/* L trigger's binding, the live input's four lines and the trigger's value, where a test sets
    its own. */
 static const char *k_pad_trigger_binding_override;
 static const char *const *k_pad_live_override;
@@ -1021,7 +1027,7 @@ static const PlayerUiBindingGlyph k_key_glyphs[PLAYER_UI_CONTROLLER_BUTTONS] = {
 };
 /* The stick's four default keys (#1299), up, down, left and right. */
 static const char *const k_stick_key_names[PLAYER_UI_CONTROLLER_STICK_KEYS] = {
-    "Stick Up", "Stick Down", "Stick Left", "Stick Right"
+    "Stick up", "Stick down", "Stick left", "Stick right"
 };
 static const char *const k_stick_key_bindings[PLAYER_UI_CONTROLLER_STICK_KEYS] = {
     "I", "K", "J", "L"
@@ -1076,7 +1082,7 @@ static PlayerUiAction draw_controller_case(NkUi *ui, FlowCase which) {
     pad.live[0] = "Stick  -32768,  32767";
     pad.live[1] = "PSP      0, 255  moving";
     pad.live[2] = "Triggers L 32767  R 0";
-    pad.live[3] = "Pressed south, east, left_shoulder";
+    pad.live[3] = "Pressed A, B, LB";
     for (size_t i = 0u; k_pad_live_override != NULL && i < 4u; ++i) {
         pad.live[i] = k_pad_live_override[i];
     }
@@ -1090,8 +1096,9 @@ static PlayerUiAction draw_controller_case(NkUi *ui, FlowCase which) {
         pad.capturing = 10;
         pad.conflicted[8] = true;
         pad.conflicted[11] = true;
-        pad.status = "Conflict: Y (Triangle) bound to both Triangle and Square";
+        pad.status = "Conflict: PSP Triangle and Square both use Y (Triangle)";
         pad.status_error = true;
+        if (g_flow_pad_status) pad.status = g_flow_pad_status;
     } else if (which == FLOW_CONTROLLER_KEYS) {
         /* The keyboard keys of a game's own mapping, with Start waiting for a key. */
         pad.keyboard = true;
@@ -1446,9 +1453,12 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
                 {NK_UI_STR(TITLE_INBOX_UNUSABLE), NULL, false},
                 {NK_UI_STR(TITLE_INBOX_UNKNOWN), NK_UI_STR(TITLE_INBOX_UNKNOWN_READ), false},
                 {NK_UI_STR(TITLE_INBOX_UNKNOWN), NK_UI_STR(TITLE_INBOX_UNKNOWN_INSTALLED), false},
+                {NK_UI_STR(TITLE_INBOX_IMPORTED), NULL, false},
             };
             title.android_inbox_state = cases[g_inbox_case].state;
-            title.android_inbox_plays = NK_UI_STR(TITLE_INBOX_PLAYS);
+            /* The older-copy line stands alone: it says itself what Play starts (#4942). */
+            title.android_inbox_plays =
+                g_inbox_case == INBOX_CASE_IMPORTED ? NULL : NK_UI_STR(TITLE_INBOX_PLAYS);
             title.android_inbox_reason = cases[g_inbox_case].reason;
             title.android_inbox_replace = cases[g_inbox_case].steps ? NK_UI_STR(TITLE_INBOX_REPLACE) : NULL;
         } else if (which == FLOW_PAGE_TITLE_FONT_NOTE) {
@@ -1897,6 +1907,16 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         queue.logical_height = g_flow_height;
         return player_ui_screen_queue(ui, &queue);
     }
+    if (which == FLOW_PAGE_LEAVE) {
+        PlayerUiLeaveModel leave;
+        memset(&leave, 0, sizeof(leave));
+        leave.full_screen = true;
+        leave.running_game = "Synthetic Showcase Scene is still running. Quitting closes it, and "
+                             "anything since the game's last save is lost.";
+        leave.logical_width = g_flow_width;
+        leave.logical_height = g_flow_height;
+        return player_ui_screen_leave(ui, &leave);
+    }
     if (which == FLOW_PAGE_STOP) {
         PlayerUiStopModel stop;
         memset(&stop, 0, sizeof(stop));
@@ -2066,6 +2086,7 @@ static PlayerUiAction draw_flow_case(NkUi *ui, FlowCase which) {
         build.title_line = "Synthetic Showcase Scene (TEST00007)";
         build.stage = which == FLOW_BUILT ? 4 : 2;
         build.built = which == FLOW_BUILT;
+        build.checking = build.built;
         build.asking_cancel = which == FLOW_CANCEL_BUILD;
         build.fraction = which == FLOW_BUILD_PARTS ? 0.25f : -1.0f;
         build.message = which == FLOW_BUILD_PARTS
@@ -3236,7 +3257,7 @@ static void test_router(void) {
           !nk_ui_router_push(router, (PlayerUiRoute)0) &&
           !nk_ui_router_replace(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_REMOVE + 1)) &&
           !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_REMOVE + 1)) &&
-          !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_ANDROID + 1)),
+          !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_LEAVE + 1)),
           "router refuses routes it does not draw");
     CHECK(nk_ui_router_current(router) == PLAYER_UI_ROUTE_ABOUT &&
           nk_ui_router_depth(router) == 1u, "a refused route leaves the stack alone");
@@ -6030,6 +6051,12 @@ static void test_settings_pages(void) {
               strstr(dump, "aren't built") == NULL &&
               strstr(dump, "ONLINE MODE") == NULL,
           "the options step shows one plain line instead of an inert online switch");
+    CHECK(strstr(dump, "\"Developer mode\"") != NULL &&
+              strstr(dump, "Online and developer options") == NULL &&
+              strstr(dump, "\"DEVELOPER MODE: OFF\"") != NULL &&
+              strstr(dump, "\"CONTINUE\"") != NULL && strstr(dump, "\"SKIP\"") != NULL &&
+              strstr(dump, "\"BACK\"") != NULL,
+          "the options step is titled for the one switch it holds (#5356)");
     CHECK(flow_case_fits(FLOW_PAGE_ACE_OFFER, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "\"TURN ON ACE\"") && strstr(dump, "\"NOT NOW\"") &&
               !strstr(dump, "stand-in fonts"),
@@ -7119,7 +7146,7 @@ static void test_controller_and_developer_log_pages(void) {
     CHECK(dump_flow_case(FLOW_CONTROLLER_GAME, dump, sizeof(dump)) &&
               strstr(dump, "TEST00005 ONLY") != NULL &&
               strstr(dump, "\"PRESS A BUTTON…\"") != NULL &&
-              strstr(dump, "Conflict: Y (Triangle)") != NULL &&
+              strstr(dump, "both use Y (Triangle)") != NULL &&
               strstr(dump, "\"USE THE GLOBAL MAPPING\"") != NULL,
           "a game's own mapping is named, with the waiting control and the conflict");
     CHECK(dump_flow_case(FLOW_DEVLOG, dump, sizeof(dump)) &&
@@ -7418,8 +7445,11 @@ static void test_controller_touch_pad(void) {
         };
         static const int text_sizes[] = {100, 125, 150};
         static const struct { FlowCase which; const char *status; } pages[] = {
-            {FLOW_CONTROLLER_GAME, "Conflict: Y (Triangle) bound to both Triangle and Square"},
-            {FLOW_CONTROLLER_KEYS, "Press the key for Start. 5 s left; Esc stops."}
+            {FLOW_CONTROLLER_GAME, "Conflict: PSP Triangle and Square both use Y (Triangle)"},
+            {FLOW_CONTROLLER_KEYS, "Press the key for Start. 5 s left; Esc stops."},
+            /* The notes input_settings.c writes when another control's input is taken. */
+            {FLOW_CONTROLLER_GAME, "PSP L trigger (L1) now uses RB (R1), not LB (L1)."},
+            {FLOW_CONTROLLER_GAME, "PSP Circle lost A (Cross) and has no button now: choose one."}
         };
         char message[240];
         for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
@@ -7427,6 +7457,7 @@ static void test_controller_touch_pad(void) {
             for (int on = 0; on <= 1; ++on) {
                 g_flow_touch_pad = on;
                 for (size_t p = 0u; p < sizeof(pages) / sizeof(pages[0]); ++p) {
+                    g_flow_pad_status = pages[p].status;
                     for (size_t s = 0u; s < sizeof(windows) / sizeof(windows[0]); ++s) {
                         const int w = windows[s].w, h = windows[s].h;
                         (void)snprintf(message, sizeof(message),
@@ -7462,6 +7493,7 @@ static void test_controller_touch_pad(void) {
     }
     g_flow_text_size_pct = saved_text_size_pct;
     g_flow_touch_pad = -1;
+    g_flow_pad_status = NULL;
 }
 
 /* The parts of a row of the Controls page as scr_controller.c numbers them: a row's name, and
@@ -7637,7 +7669,7 @@ static void test_controller_rows_read_whole(void) {
                         (void)snprintf(message, sizeof(message),
                                        "the held buttons read \"%.80s\" at %d x %d with %d%% text",
                                        held, w, h, text_sizes[t]);
-                        CHECK(strcmp(held, "Pressed south, east, left_shoulder") == 0, message);
+                        CHECK(strcmp(held, "Pressed A, B, LB") == 0, message);
                     }
                     if (ui != NULL) nk_ui_destroy(ui);
                 }
@@ -7665,7 +7697,7 @@ static void test_controller_rows_read_whole(void) {
 }
 
 /* As screen_test_wide_measure, with the body face's narrow letters half as wide: there, as in
-   the shipped font, "D-Pad Up" is wider than "R Trigger" and "Triangle". */
+   the shipped font, "D-pad up" is wider than "R trigger" and "Triangle". */
 static NkUiTextSize controls_narrow_letters_measure(void *user, int font, int px,
                                                     const char *text, size_t length) {
     NkUiTextSize measured = screen_test_wide_measure(user, font, px, text, length);
@@ -7694,7 +7726,7 @@ static void test_controller_long_binding_fits(void) {
     };
     static const struct { FlowCase which; const char *binding; } pages[] = {
         {FLOW_CONTROLLER, "Y (Triangle) / LT (L2)"},
-        {FLOW_CONTROLLER_GAME, "Right Stick Click / LT (L2)"},
+        {FLOW_CONTROLLER_GAME, "Right stick click / LT (L2)"},
         {FLOW_CONTROLLER_KEYS, "Backspace / Right Shift"},
         {FLOW_CONTROLLER_KEYS_AIM_ON, "Middle Click / Right Shift"}
     };
@@ -7763,14 +7795,17 @@ static void controller_live_input_reads_whole(const char *trigger_value) {
         {"Stick       0,      0", "PSP    128, 128  in dead zone", "Triggers L 0  R 0",
          "Pressed nothing"},
         {"Stick  -32768,  32767", "PSP      0, 255  moving", "Triggers L 32767  R 0",
-         "Pressed south, east, left_shoulder"},
+         "Pressed Cross, Circle, L1"},
         {"Stick  -32768, -32768", "PSP    128, 128  in dead zone", "Triggers L 32767  R 32767",
-         "Pressed south, east, left_shoulder"},
-        /* Four held buttons may end in an ellipsis; they still take no more than two rows. */
+         "Pressed Cross, Circle, L1"},
+        /* Four held buttons, or three on a pad of no known family, whose names are the longest,
+           may end in an ellipsis; they still take no more than two rows. */
         {"Stick  -32768, -32768", "PSP    128, 128  in dead zone", "Triggers L 32767  R 32767",
-         "Pressed left_shoulder, right_shoulder, dpad_down, dpad_right"},
+         "Pressed A (Cross), B (Circle), LB (L1)"},
         {"Stick  -32768, -32768", "PSP    128, 128  in dead zone", "Triggers L 32767  R 32767",
-         "Pressed east, right_shoulder, dpad_left, dpad_right"}
+         "Pressed LB (L1), RB (R1), D-pad down, D-pad right"},
+        {"Stick  -32768, -32768", "PSP    128, 128  in dead zone", "Triggers L 32767  R 32767",
+         "Pressed B (Circle), RB (R1), D-pad left, D-pad right"}
     };
     static char dump[CASE_DUMP_CAP];
     const int saved_text_size_pct = g_flow_text_size_pct;
@@ -10040,6 +10075,131 @@ static const NkUiDrawList *offer_frames(NkUi *ui, FlowCase which, int width, int
     return draw;
 }
 
+/* #4521: with the page scrolled so the Try Ace card's heading and text are above the view and
+   only its buttons show, focus on either button scrolls the page back until the whole card is
+   in view, as far as the window allows. Failing-before: focus on a button that was already on
+   screen moved nothing, so the card's words stayed out of view. */
+static void test_ace_offer_buttons_bring_their_card_into_view(void) {
+    static const struct { int w; int h; int text; } sizes[] = {
+        {1280, 720, 100}, {960, 540, 150}};
+    static const NkUiId buttons[] = {PLAYER_UI_ID_TITLE_TURN_ON_ACE, PLAYER_UI_ID_TITLE_ACE_NOT_NOW};
+    const NkUiId body_id = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000020u);
+    const NkUiId card_id = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x00007Cu);
+    const int text_size = g_flow_text_size_pct;
+    for (size_t k = 0u; k < sizeof(sizes) / sizeof(sizes[0]); ++k) {
+        for (size_t b = 0u; b < sizeof(buttons) / sizeof(buttons[0]); ++b) {
+            NkUi *ui = NULL;
+            NkUiRect card;
+            NkUiRect body;
+            NkUiRect button;
+            NkUiScrollState state;
+            const NkUiDrawList *draw;
+            float top;
+            g_flow_text_size_pct = sizes[k].text;
+            (void)flow_case_layout(FLOW_PAGE_ACE_OFFER, sizes[k].w, sizes[k].h, &ui);
+            if (ui == NULL || !nk_ui_element_rect(ui, card_id, &card) ||
+                !nk_ui_element_rect(ui, body_id, &body) ||
+                !nk_ui_scroll_state(ui, body_id, &state)) {
+                CHECK(false, "the Try Ace card and the page body are laid out");
+                if (ui != NULL) nk_ui_destroy(ui);
+                continue;
+            }
+            top = card.y - body.y;
+            CHECK(state.max_offset > top, "the page can scroll the card's top out of view");
+            /* The page at its end: the card's top above the view, its buttons on screen. */
+            draw = offer_frames(ui, FLOW_PAGE_ACE_OFFER, sizes[k].w, sizes[k].h,
+                                state.max_offset, false);
+            CHECK(draw != NULL && !offer_card_whole(draw) &&
+                      nk_ui_element_rect(ui, buttons[b], &button) && button.y >= body.y,
+                  "scrolled to its end, the page shows the offer's buttons but not its heading");
+            nk_ui_focus(ui, buttons[b]);
+            draw = offer_frames(ui, FLOW_PAGE_ACE_OFFER, sizes[k].w, sizes[k].h, -1.0f, false);
+            draw = offer_frames(ui, FLOW_PAGE_ACE_OFFER, sizes[k].w, sizes[k].h, -1.0f, false);
+            CHECK(draw != NULL && nk_ui_focused(ui) == buttons[b] && offer_card_whole(draw) &&
+                      nk_ui_element_rect(ui, card_id, &card) &&
+                      nk_ui_element_rect(ui, body_id, &body) && card.y >= body.y - 0.5f &&
+                      card.y + card.h <= body.y + body.h + 0.5f &&
+                      player_ui_title_offer_seen(ui, draw, true),
+                  "focus on a button of the offer brings the whole card into view");
+            nk_ui_destroy(ui);
+        }
+    }
+    g_flow_text_size_pct = text_size;
+}
+
+/* One frame of the Try Ace page, after a pointer event at x, y when `event`. */
+static PlayerUiAction offer_pointer_frame(NkUi *ui, int width, int height, bool event, float x,
+                                          float y, bool down) {
+    NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
+    NkUiScale scale;
+    PlayerUiAction action;
+    viewport.text_size_pct = g_flow_text_size_pct;
+    scale = nk_ui_scale_for_viewport(&viewport);
+    if (event) {
+        NkUiEvent pointer;
+        memset(&pointer, 0, sizeof(pointer));
+        pointer.type = NK_UI_EV_POINTER;
+        pointer.x = x;
+        pointer.y = y;
+        pointer.down = down;
+        nk_ui_push_event(ui, &pointer);
+    }
+    g_flow_width = scale.logical_w;
+    g_flow_height = scale.logical_h;
+    nk_ui_begin(ui, 0.0);
+    action = draw_flow_case(ui, FLOW_PAGE_ACE_OFFER);
+    (void)end_frame(ui);
+    g_flow_width = 1280.0f;
+    g_flow_height = 800.0f;
+    return action;
+}
+
+/* #4521: a click on an offer button whose card's top is above the view keeps the page still
+   while the pointer is held, however long, so its release lands on the button. */
+static void test_ace_offer_buttons_take_a_held_click(void) {
+    static const NkUiId buttons[] = {PLAYER_UI_ID_TITLE_TURN_ON_ACE, PLAYER_UI_ID_TITLE_ACE_NOT_NOW};
+    static const PlayerUiActionKind kinds[] = {PLAYER_UI_ACTION_TURN_ON_ACE,
+                                               PLAYER_UI_ACTION_ACE_NOT_NOW};
+    const NkUiId body_id = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000020u);
+    const int text_size = g_flow_text_size_pct;
+    g_flow_text_size_pct = 150;
+    for (size_t b = 0u; b < sizeof(buttons) / sizeof(buttons[0]); ++b) {
+        for (int held = 0; held < 8; ++held) {
+            NkUi *ui = NULL;
+            NkUiRect at = {0};
+            NkUiRect now = {0};
+            NkUiScrollState state = {0};
+            PlayerUiAction done = {PLAYER_UI_ACTION_NONE, PLAYER_UI_PRIMARY_NONE, 0u, -1};
+            const NkUiDrawList *draw;
+            float x, y;
+            bool still = true;
+            (void)flow_case_layout(FLOW_PAGE_ACE_OFFER, 960, 540, &ui);
+            if (ui == NULL) {
+                CHECK(false, "the Try Ace page is laid out");
+                continue;
+            }
+            (void)nk_ui_scroll_state(ui, body_id, &state);
+            draw = offer_frames(ui, FLOW_PAGE_ACE_OFFER, 960, 540, state.max_offset, false);
+            CHECK(draw != NULL && !offer_card_whole(draw) && nk_ui_element_rect(ui, buttons[b], &at),
+                  "the card's top is above the view and its button is laid out");
+            x = at.x + at.w * 0.5f;
+            y = at.y + at.h * 0.5f;
+            for (int frame = 0; frame <= held; ++frame) {
+                (void)offer_pointer_frame(ui, 960, 540, frame == 0, x, y, true);
+                still = still && nk_ui_element_rect(ui, buttons[b], &now) && now.y == at.y;
+            }
+            CHECK(still && nk_ui_focused(ui) == buttons[b],
+                  "a press focuses the offer's button and leaves it under the pointer");
+            for (int frame = 0; frame < 3 && done.kind == PLAYER_UI_ACTION_NONE; ++frame) {
+                done = offer_pointer_frame(ui, 960, 540, frame == 0, x, y, false);
+            }
+            CHECK(done.kind == kinds[b], "the release activates the offer's button");
+            nk_ui_destroy(ui);
+        }
+    }
+    g_flow_text_size_pct = text_size;
+}
+
 /* #4505 review: the one-time Try Ace card counts as seen (player_ui_title_offer_seen) only
    when a frame drew all of it inside the page's visible body, with no dialog over it, in a
    window the player can see: never for a frame of another page, a card scrolled partly or
@@ -11410,9 +11570,11 @@ static bool title_play_whole(const NkUiDrawList *draw, int width, int height) {
 
 static void test_title_android_inbox_notice(void) {
     /* Last words of each line: a wrapped line is drawn as several runs. The notice's first
-       line ends "is unchanged."; the offer adds what Replace and play does (#4498). */
+       line ends "is unchanged."; the offer adds what Replace and play does (#4498).
+       The older-copy notice is one line, which ends "your installed build." (#4942) */
     static const char *const steps_ends[] = {"changed.", "build.", "kept."};
     static const char *const state_ends[] = {"changed.", "build."};
+    static const char *const imported_ends[] = {"build."};
     static const struct { int w, h, pct; } sizes[] = {
         {1280, 720, 100}, {640, 480, 100}, {640, 480, 150}, {960, 540, 150}};
     const NkUiId body = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000020u);
@@ -11438,8 +11600,10 @@ static void test_title_android_inbox_notice(void) {
             nk_ui_destroy(ui);
             ui = NULL;
             /* The notice and what Replace and play does are reached by scrolling, uncut. */
-            CHECK(flow_case_text_whole(FLOW_PAGE_TITLE_INBOX, sizes[s].w, sizes[s].h, body,
-                                       c == 0 ? steps_ends : state_ends, c == 0 ? 3u : 2u),
+            const char *const *ends = c == 0 ? steps_ends
+                                      : c == INBOX_CASE_IMPORTED ? imported_ends : state_ends;
+            CHECK(flow_case_text_whole(FLOW_PAGE_TITLE_INBOX, sizes[s].w, sizes[s].h, body, ends,
+                                       c == 0 ? 3u : c == INBOX_CASE_IMPORTED ? 1u : 2u),
                   "the whole inbox notice can be read without truncation");
         }
     }
@@ -14530,6 +14694,117 @@ static const NkUiDrawList *build_frames(NkUi *ui, const PlayerUiBuildModel *mode
     return draw;
 }
 
+/* #5357: a written build is still being checked, so its card says that, not that the build
+   finished, and no compile progress line stands beside it: one line says compiling ended.
+   The lines are one press away, whole, and one press hides them again. */
+static void test_written_build_card_reads_as_checking(void) {
+    static const struct { int w, h, pct; } sizes[] = {
+        {1280, 720, 100}, {640, 480, 100}, {960, 540, 150}, {640, 480, 150}};
+    static char dump[CASE_DUMP_CAP];
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        NkUiViewport vp = launcher_viewport(sizes[i].w, sizes[i].h, 1.0f);
+        NkUiScale scale = nk_ui_scale_for_viewport(&vp);
+        NkUiTextBackend text = screen_test_text_backend();
+        NkUiConfig config = {0};
+        PlayerUiBuildModel model = {0};
+        PlayerUiBuildScroll keep = {0.0f, false, false};
+        PlayerUiAction pressed = {0};
+        NkUiEvent right = {.type = NK_UI_EV_NAV, .down = true};
+        NkUiEvent accept = {.type = NK_UI_EV_ACTIVATE, .down = true};
+        char shown[128];
+        double clock_s = 0.0;
+        right.dir = NK_UI_DIR_RIGHT;
+        config.host = NK_UI_HOST_LAUNCHER;
+        config.text = &text;
+        NkUi *ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create a written build's UI");
+        if (!ui) continue;
+        vp.text_size_pct = sizes[i].pct;
+        nk_ui_set_viewport(ui, &vp);
+        model.logical_width = scale.logical_w;
+        model.logical_height = scale.logical_h;
+        model.title_line = "Synthetic Showcase Scene (TEST00007)";
+        model.stage = 2;
+        model.fraction = 0.4f;
+        model.message = "Compiling part 13 of 31";
+        model.lines[0] = "[compile] 1204 of 3311 functions";
+        model.lines[1] = "[compile] chunk 13 of 31";
+        model.line_count = 2u;
+        model.scroll = &keep;
+        /* While it builds: the lines show, with no control that would hide them. */
+        const NkUiDrawList *draw = build_frames(ui, &model, &clock_s);
+        CHECK(draw_text_of(draw, FLOW_ID_EYEBROW, shown, sizeof(shown)) && strstr(shown, "BUILDING") &&
+                  draw_text_of(draw, FLOW_ID_LOG + 2u, shown, sizeof(shown)) &&
+                  !draw_text_of(draw, PLAYER_UI_ID_BUILD_DETAILS, shown, sizeof(shown)) &&
+                  !draw_text_of(draw, FLOW_ID_COMPILED, shown, sizeof(shown)),
+              "a running build shows its lines and no details control");
+        model.stage = 4;
+        model.built = true;
+        model.checking = true;
+        draw = build_frames(ui, &model, &clock_s);
+        CHECK(draw_text_of(draw, FLOW_ID_EYEBROW, shown, sizeof(shown)) &&
+                  strstr(shown, "CHECKING THE BUILD") != NULL,
+              "a written build's badge says it is being checked");
+        CHECK(draw_text_of(draw, FLOW_ID_COMPILED, shown, sizeof(shown)) &&
+                  strcmp(shown, "Compiling finished.") == 0 && build_text_whole(draw, FLOW_ID_COMPILED),
+              "one line says compiling finished, whole");
+        CHECK(dump_frame(ui, dump, sizeof(dump)) < sizeof(dump) && strstr(dump, "[compile]") == NULL &&
+                  strstr(dump, "FINISHED\"") == NULL,
+              "no compile progress line and no finished badge stand beside the check");
+        CHECK(build_text_whole(draw, PLAYER_UI_ID_BUILD_ACTION) &&
+                  build_text_whole(draw, PLAYER_UI_ID_BUILD_DETAILS),
+              "Back to library and Show details are both whole");
+        CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_BUILD_ACTION, "Back to library keeps the default focus");
+        for (int details = 0; details < 2; ++details) {
+            model.details = details != 0;
+            draw = build_frames(ui, &model, &clock_s);
+            CHECK(draw_text_of(draw, PLAYER_UI_ID_BUILD_DETAILS, shown, sizeof(shown)) &&
+                      strcmp(shown, details ? "HIDE DETAILS" : "SHOW DETAILS") == 0,
+                  "the details control names what a press does");
+            if (!details) nk_ui_push_event(ui, &right);
+            (void)build_frames(ui, &model, &clock_s);
+            CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_BUILD_DETAILS, "Right reaches the details control, "
+                                                                   "which keeps the focus when it is used");
+            nk_ui_push_event(ui, &accept);
+            nk_ui_begin(ui, clock_s += 1.0 / 60.0);
+            pressed = player_ui_screen_build(ui, &model);
+            (void)end_frame(ui);
+            CHECK(pressed.kind == PLAYER_UI_ACTION_BUILD_DETAILS, "a press asks for the other state");
+        }
+        CHECK(draw_text_of(draw, FLOW_ID_LOG + 1u, shown, sizeof(shown)) &&
+                  strcmp(shown, model.lines[0]) == 0 && build_text_whole(draw, FLOW_ID_LOG + 2u) &&
+                  !draw_text_of(draw, FLOW_ID_COMPILED, shown, sizeof(shown)),
+              "Show details brings the build's own lines back, the newest whole");
+        /* No check runs (it ended while the card was away, or a build for Android): the card
+           says finished and names no check, with the lines hidden or shown. */
+        model.checking = false;
+        for (int details = 0; details < 2; ++details) {
+            model.details = details != 0;
+            draw = build_frames(ui, &model, &clock_s);
+            CHECK(draw_text_of(draw, FLOW_ID_EYEBROW, shown, sizeof(shown)) &&
+                      strstr(shown, "BUILD FINISHED") != NULL &&
+                      draw_text_of(draw, FLOW_ID_MESSAGE, shown, sizeof(shown)) &&
+                      strcmp(shown, "Compiling finished.") == 0 &&
+                      !draw_text_of(draw, FLOW_ID_COMPILED, shown, sizeof(shown)) &&
+                      draw_text_of(draw, FLOW_ID_LOG + 1u, shown, sizeof(shown)) == model.details,
+                  "a written build with no check running reads as finished, once");
+            CHECK(dump_frame(ui, dump, sizeof(dump)) < sizeof(dump) &&
+                      strstr(dump, "Checking it") == NULL && strstr(dump, "CHECKING") == NULL &&
+                      strstr(dump, "2DD4BFFF \"" FLOW_MARK_DOT " BUILD FINISHED\"") != NULL &&
+                      build_text_whole(draw, PLAYER_UI_ID_BUILD_DETAILS),
+                  "its badge has the ready colour, nothing speaks of a check, and its lines are one press away");
+        }
+        model.checking = true;
+        /* A build that wrote no line has nothing to show. */
+        model.line_count = 0u;
+        draw = build_frames(ui, &model, &clock_s);
+        CHECK(!draw_text_of(draw, PLAYER_UI_ID_BUILD_DETAILS, shown, sizeof(shown)) &&
+                  draw_text_of(draw, FLOW_ID_COMPILED, shown, sizeof(shown)),
+              "with no output there is no details control and no wait for output");
+        nk_ui_destroy(ui);
+    }
+}
+
 /* The review of #4530's build lines: at 960x540 and 640x480 with 150 % text the card scrolls,
    and the newest line, a failure among them, fell below it as the log grew. The newest line
    stays whole in view as each of four long lines arrives; Page Up and Page Down (the pad's
@@ -15371,7 +15646,8 @@ static bool capture_text_size(const char *directory, const NkUiTextBackend *text
            PC's Build for Android result card. */
         {FLOW_PAGE_TITLE_ANDROID_FILE, "android-file", PLAYER_UI_ID_TITLE_ANDROID_FILE, false},
         {FLOW_PAGE_TITLE_ANDROID_FILE, "android-file-working", PLAYER_UI_ID_TITLE_SAVES, true},
-        {FLOW_PAGE_ANDROID_READY, "android-ready", PLAYER_UI_ID_ANDROID_OPEN_FOLDER, false}
+        {FLOW_PAGE_ANDROID_READY, "android-ready", PLAYER_UI_ID_ANDROID_OPEN_FOLDER, false},
+        {FLOW_PAGE_LEAVE, "leave", PLAYER_UI_ID_LEAVE_CANCEL, false}
     };
     SDL_Surface *surface = SDL_CreateSurface(pixel_w, pixel_h, SDL_PIXELFORMAT_RGBA32);
     SDL_Renderer *renderer = surface != NULL ? SDL_CreateSoftwareRenderer(surface) : NULL;
@@ -18207,6 +18483,107 @@ static void test_stop_game_asks_first(void) {
     nk_ui_router_destroy(router);
 }
 
+static PlayerUiAction activate_leave_button(NkUiId id, const PlayerUiLeaveModel *model) {
+    NkUiConfig config;
+    NkUiEvent activate;
+    NkUi *ui;
+    PlayerUiAction result = {PLAYER_UI_ACTION_NONE, PLAYER_UI_PRIMARY_NONE, 0u, -1};
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    ui = screen_ui_create(&config);
+    if (ui == NULL) return result;
+    set_test_viewport(ui, 1280, 800);
+    nk_ui_focus(ui, id);
+    memset(&activate, 0, sizeof(activate));
+    activate.type = NK_UI_EV_ACTIVATE;
+    activate.down = true;
+    nk_ui_push_event(ui, &activate);
+    nk_ui_begin(ui, 0.0);
+    result = player_ui_screen_leave(ui, model);
+    (void)end_frame(ui);
+    nk_ui_destroy(ui);
+    return result;
+}
+
+/* #5343: Back at the library asks whether to quit. CANCEL holds focus first; a full-screen
+   launcher also offers to leave full screen, a window has only CANCEL and QUIT; a running game
+   is named. Android's full-screen setting is kept out of the model (test_player_ui.py). */
+static void test_leave_asks_first(void) {
+    static char dump[CASE_DUMP_CAP];
+    NkUiTextBackend text = screen_test_text_backend();
+    const NkUiTheme *theme = nk_ui_theme_n1();
+    for (int full_screen = 0; full_screen <= 1; ++full_screen) {
+        for (int game = 0; game <= 1; ++game) {
+            NkUiConfig config;
+            PlayerUiLeaveModel leave;
+            NkUi *ui;
+            char expect[96];
+            memset(&leave, 0, sizeof(leave));
+            leave.full_screen = full_screen != 0;
+            leave.running_game = game ? "Synthetic Scene is still running." : NULL;
+            leave.logical_width = 1280.0f;
+            leave.logical_height = 800.0f;
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_LAUNCHER;
+            config.text = &text;
+            ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "create the leave question");
+            if (ui == NULL) return;
+            set_test_viewport(ui, 1280, 800);
+            for (int frame = 0; frame < 2; ++frame) {
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_leave(ui, &leave);
+                (void)end_frame(ui);
+            }
+            (void)dump_frame(ui, dump, sizeof(dump));
+            CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_LEAVE_CANCEL, "Cancel has the first focus");
+            CHECK(dump_says(dump, "Quit Nakagawa?"), "the question is the same everywhere");
+            CHECK(!dump_says(dump, "keep it open"), "the question has no body text");
+            CHECK((strstr(dump, "\"LEAVE FULLSCREEN\"") != NULL) == leave.full_screen,
+                  "only a full-screen launcher offers to leave full screen");
+            {
+                const char *cancel = strstr(dump, "\"CANCEL\"");
+                const char *leaving = strstr(dump, "\"LEAVE FULLSCREEN\"");
+                const char *quit = strstr(dump, "\"QUIT\"");
+                CHECK(cancel != NULL && quit != NULL && cancel < quit &&
+                          (leaving == NULL || (cancel < leaving && leaving < quit)),
+                      "Cancel, Leave fullscreen, Quit, in that order");
+            }
+            CHECK(dump_says(dump, "Synthetic Scene is still running.") == (game != 0),
+                  "a running game is named, and none otherwise");
+            (void)snprintf(expect, sizeof(expect), "%08X \"QUIT\"",
+                           (unsigned)theme->error);
+            CHECK(strstr(dump, expect) != NULL, "Quit is the danger button");
+            nk_ui_destroy(ui);
+            CHECK(activate_leave_button(PLAYER_UI_ID_LEAVE_CANCEL, &leave).kind ==
+                      PLAYER_UI_ACTION_BACK, "Cancel closes the question");
+            CHECK(activate_leave_button(PLAYER_UI_ID_LEAVE_QUIT, &leave).kind ==
+                      PLAYER_UI_ACTION_QUIT, "Quit quits");
+            CHECK(!leave.full_screen ||
+                      activate_leave_button(PLAYER_UI_ID_LEAVE_FULL_SCREEN, &leave).kind ==
+                          PLAYER_UI_ACTION_LEAVE_FULL_SCREEN, "Leave full screen leaves it");
+        }
+    }
+    /* Full screen with a game running (FLOW_PAGE_LEAVE): the buttons stay whole and the warning
+       stays in small windows and with big text. */
+    static const struct { int w, h, pct; } sizes[] = {
+        {1280, 720, 100}, {960, 540, 100}, {960, 540, 150}, {640, 480, 150}};
+    static const char *const labels[] = {"CANCEL", "LEAVE FULLSCREEN", "QUIT"};
+    const int saved = g_flow_text_size_pct;
+    for (size_t i = 0u; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        g_flow_text_size_pct = sizes[i].pct;
+        for (size_t b = 0u; b < sizeof(labels) / sizeof(labels[0]); ++b) {
+            CHECK(flow_case_scrolled_shows_whole(FLOW_PAGE_LEAVE, sizes[i].w, sizes[i].h,
+                                                 labels[b]),
+                  "the leave question's buttons are whole");
+        }
+        CHECK(flow_case_text_holds(FLOW_PAGE_LEAVE, sizes[i].w, sizes[i].h, FLOW_ID_LEAD,
+                                   "Synthetic"),
+              "the running game is still named");
+    }
+    g_flow_text_size_pct = saved;
+}
+
 static PlayerUiAction activate_rebuild_button(NkUiId id, const PlayerUiRebuildModel *model) {
     NkUiConfig config;
     NkUiEvent activate;
@@ -18987,7 +19364,7 @@ static PlayerUiAction android_fonts_frame(NkUi *ui, const PlayerUiTitleModel *ti
 static void test_android_inbox_page(void) {
     static const struct { NkInboxCopy copy; const char *words; } cases[] = {
         {NK_INBOX_PENDING, NK_UI_EN_TITLE_PACKAGE_CHECKING},
-        {NK_INBOX_EMPTY, "Choose the exported file, or copy this game's packages and title-input-identities folders here."},
+        {NK_INBOX_EMPTY, "Build this game with Build for Android in Nakagawa on a computer, then choose its .nkandroid file here."},
         {NK_INBOX_NESTED, "Move packages and title-input-identities up one folder."},
         {NK_INBOX_MISSING_IDENTITY, "Copy the title-input-identities folder again."},
         {NK_INBOX_MISSING_MANIFEST, "Copy the packages folder again to include the missing manifest."},
@@ -19218,9 +19595,16 @@ static void test_android_fonts_offer_no_psp_search(void) {
 
 static void check_phone_setup_text(const char *dump) {
     static const char *const forbidden[] = {
-        "PC", "computer", "drive", "Close other programs", NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE,
+        "PC", "drive", "Close other programs", NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE,
         "Reinstall", "build it there", "build the game next"
     };
+    /* The owner's transfer sentence (#5336) is the only place a phone names a computer: its
+       one "computer" is allowed when the whole sentence is on screen, and no other. */
+    const size_t allowed = dump_says(dump,
+        "Use Build for Android in Nakagawa on a computer, then copy the build to this device.");
+    size_t computers = 0u;
+    for (const char *at = dump; (at = strstr(at, "computer")) != NULL; ++at) ++computers;
+    CHECK(computers == allowed, "computer");
     for (size_t i = 0; i < sizeof(forbidden) / sizeof(forbidden[0]); ++i) {
         CHECK(!dump_says(dump, forbidden[i]), forbidden[i]);
     }
@@ -19236,7 +19620,8 @@ static void test_package_actions_by_host(NkUi *ui) {
         {NK_HOST_ANDROID, false}, {NK_HOST_WINDOWS, true}, {NK_HOST_LINUX, true},
         {NK_HOST_ANDROID, true} /* same device wording with local tools */
     };
-    static const char advice[] = NK_UI_EN_SHARED_PACKAGE_TO_PHONE;
+    static const char advice[] =
+        "Use Build for Android in Nakagawa on a computer, then copy the build to this device.";
     static char dump[CASE_DUMP_CAP];
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         const bool phone = cases[i].host == NK_HOST_ANDROID;
@@ -21190,6 +21575,8 @@ int main(int argc, char **argv) {
     test_enhanced_row_with_nine_values();
     test_prompt_bar_stays_whole();
     test_ace_offer_counts_only_when_seen();
+    test_ace_offer_buttons_bring_their_card_into_view();
+    test_ace_offer_buttons_take_a_held_click();
     test_game_page_text_is_never_cut();
     test_online_play_text_is_never_cut();
     test_news_card();
@@ -21254,6 +21641,7 @@ int main(int argc, char **argv) {
     test_outcome_lines_take_their_colour();
     test_cancel_job_questions();
     test_stop_game_asks_first();
+    test_leave_asks_first();
     test_rebuild_prompt_reminder_and_banner();
     test_rebuild_choice_goldens();
     test_build_queue_screens();
@@ -21268,6 +21656,7 @@ int main(int argc, char **argv) {
     test_safe_area_pixel_rect();
     test_library_touch_prompts();
     test_build_output_lines();
+    test_written_build_card_reads_as_checking();
     test_build_log_follows_newest_line();
     for (int pad = 0; pad < 2; ++pad) {
         test_build_cancel_visible(pad != 0, true);
