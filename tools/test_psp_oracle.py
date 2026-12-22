@@ -5125,8 +5125,8 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-HLE-MODULE-NOSTART-001",
                 # The 2026-12-08 partition-place (#3908, boot 303, XMB context) run of d40719a76.
                 "PSP-KERNEL-PARTITION-001",
-                # The 2026-12-09 (UTC) partition-frag (boot 311, 107f1fcdc) and partition-high-frag
-                # (boot 313, 3eb42d6dc) runs (#4050, XMB context).
+                # The 2026-12-22 partition-frag (boots 341, 343 and 345) and partition-high-frag
+                # (boots 342, 344 and 346) runs of e51849dfe (#4050, XMB context).
                 "PSP-KERNEL-PARTITION-002", "PSP-KERNEL-PARTITION-003",
                 # The 2026-12-09 (UTC) ge-transfer-mirror (#3578, boot 314, game context) run of beabf427d.
                 "PSP-GE-XFER-MIRROR-001",

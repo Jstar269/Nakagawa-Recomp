@@ -63742,7 +63742,7 @@ static void test_partition_place_inferred_rules(void) {
     sr_hle_test_partition_reset();
 }
 
-/* PSP-KERNEL-PARTITION-002 and -003 (docs/HARDWARE_ORACLE.md, 2026-12-09 UTC, PSP-3000 6.61, XMB
+/* PSP-KERNEL-PARTITION-002 and -003 (docs/HARDWARE_ORACLE.md, 2026-12-22 UTC, PSP-3000 6.61, XMB
  * context): which free range a block takes when two or more hold it, replayed in the runtime's own
  * partition through the production NID, with the free ranges built the way the probes built them.
  *   Low side (pf-low-fit, pf-low-aligned-skip): a larger free range below a smaller one. Low and
@@ -63752,7 +63752,7 @@ static void test_partition_place_inferred_rules(void) {
  *   and HighAligned take the higher (the highest range that holds the block, not best fit), at its
  *   top rounded down to the alignment; HighAligned passes over a range that holds the block only
  *   unaligned. */
-static void test_psp_measured_partition_frag_20261209(void) {
+static void test_psp_measured_partition_frag(void) {
     extern void sr_hle_test_partition_reset(void);
     const uint32_t loaded_end = s_fixture_loaded_end;
     char msg[256];
@@ -84008,7 +84008,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_partition_alloc_size_zero_refused();
     test_psp_measured_partition_place_20261208();
     test_partition_place_inferred_rules();
-    test_psp_measured_partition_frag_20261209();
+    test_psp_measured_partition_frag();
     test_partition_low_refused_when_block_records_full();
     test_partition_low_from_unaligned_free_block_is_aligned();
     test_partition_alloc_guard_off_still_refuses();
