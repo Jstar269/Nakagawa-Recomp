@@ -2638,6 +2638,11 @@ static void player_online_play_list_start(PlayerApp *app, bool refresh) {
                                              "current list.");
         return;
     }
+    if (!app->online_play_list_downloadable) {
+        /* No transport: no thread, and no "Downloading" line for a download that cannot start. */
+        player_online_play_load_shipped(app, nk_adhoc_list_status_text(NK_ADHOC_LIST_UNSUPPORTED));
+        return;
+    }
     if (s_adhoc_list_job != NULL || (app->online_play_list_live && !refresh)) return;
     if (app->online_play_list.count == 0u) {
         player_online_play_load_shipped(app, "");
@@ -8013,6 +8018,11 @@ static void player_run_init(PlayerRun *run) {
         player_app_discover_showcase(&run->app, executable_directory);
     }
     player_ui_test_init(&run->ui_test);
+    /* The transports the fetch would use (nk_adhoc_list_fetch). A build with neither uses the
+       shipped list, and the card and the picker say so (#4954). */
+    run->app.online_play_list_downloadable =
+        !player_ui_test_adhoc_list_no_transport() &&
+        nk_adhoc_list_downloadable(player_ui_test_adhoc_list_transport());
     run->launch_index = -1;
     run->override_w = 1280;
     run->override_h = 720;
