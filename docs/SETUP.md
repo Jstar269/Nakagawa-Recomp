@@ -1032,8 +1032,8 @@ Both commands accept `--user-data-root DIR`. The importer reads the updater's ow
 descriptions. It accepts only PSAR revisions 2 and 3 with direct file paths, a declared version in the
 early direct-path range and self-contained blocks. It refuses short names, archives without a declared version and blocks
 that need bytes from the next record. It reads updaters up to version 3.52 for now. A later disc often
-carries a newer updater, which is refused with its version (`PSAR_FONT_VERSION`): try another of your discs with
-an older one. Reading newer updaters is [#5341](https://github.com/Jstar269/nakagawa-recomp/issues/5341).
+carries a newer updater, which is refused with its version (`PSAR_FONT_VERSION`): try a disc with
+version 3.52 or older. Reading newer updaters is [#5341](https://github.com/Jstar269/nakagawa-recomp/issues/5341).
 Only synthetic archives have been tested. No real updater is confirmed.
 
 Only `flash0:/font/jpn0.pgf`, `kr0.pgf` and `ltn0.pgf` through `ltn15.pgf` in that same directory qualify.

@@ -2944,7 +2944,8 @@ class TestPsarFonts(unittest.TestCase):
         for revision in (1, 0xFF):
             with self.subTest(revision=revision):
                 mutated = direct[:4] + bytes([revision]) + direct[5:]
-                self.assert_version_refusal(self.run_fonts(mutated), None)
+                for disc in (False, True):
+                    self.assert_version_refusal(self.run_fonts(mutated, disc=disc), None, disc=disc)
         wrong_pbp = bytearray(wrap_psar(direct))
         struct.pack_into("<I", wrong_pbp, 4, 0xFFFFFFFF)
         self.assert_result(self.run_input(bytes(wrong_pbp)), "PSAR_FONT_VERSION")
@@ -2953,21 +2954,29 @@ class TestPsarFonts(unittest.TestCase):
             for disc in (False, True):
                 with self.subTest(version=version, disc=disc):
                     later, _ = synthetic_psar([], version=version.encode("ascii"))
-                    self.assert_version_refusal(self.run_fonts(later, disc=disc), version)
+                    self.assert_version_refusal(self.run_fonts(later, disc=disc), version, disc=disc)
         # Text that is not a plain version is never repeated back.
         for unsafe in (b"../../escape", b"6.9x", b"6.x8", b"3./1", b"6x98", b"0.98", b"6.980", b""):
             with self.subTest(unsafe=unsafe):
                 archive, _ = synthetic_psar([], version=unsafe)
-                self.assert_version_refusal(self.run_fonts(archive), None)
+                for disc in (False, True):
+                    self.assert_version_refusal(self.run_fonts(archive, disc=disc), None, disc=disc)
         self.assertFalse((self.data / "firmware").exists())
 
-    def assert_version_refusal(self, result, version: str | None) -> None:
+    def assert_version_refusal(self, result, version: str | None, *, disc: bool) -> None:
         self.assert_result(result, "PSAR_FONT_VERSION")
-        opening = f"This updater is version {version}." if version else (
-            "This updater's version could not be read.")
-        self.assertIn(
-            f"PSAR_FONT_VERSION: {opening} Fonts can be read from updaters up to version 3.52 for now. "
-            "Try another of your discs with an older updater.\n", result.stderr)
+        if disc and version:
+            message = (f"This disc's updater (version {version}) is too new to get fonts from. "
+                       "Try a disc with version 3.52 or older.")
+        elif disc:
+            message = ("Nakagawa can't get fonts from this disc's updater. "
+                       "Try a disc with version 3.52 or older.")
+        elif version:
+            message = (f"This updater (version {version}) is too new to get fonts from. "
+                       "Try version 3.52 or older.")
+        else:
+            message = "Nakagawa can't get fonts from this updater. Try version 3.52 or older."
+        self.assertIn(f"PSAR_FONT_VERSION: {message}\n", result.stderr)
 
     def test_the_last_supported_version_is_read(self):
         fonts = {"ltn0.pgf": psar_pgfs()["ltn0.pgf"]}

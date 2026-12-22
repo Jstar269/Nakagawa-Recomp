@@ -42,6 +42,7 @@ typedef struct {
 typedef struct {
     FILE *file;
     uint64_t pos, end;
+    bool disc; /* the input is a disc image, not a loose updater file */
     bool encrypted;
     NkPspCtx ctx;
     NkKeystore *keys;
@@ -56,13 +57,28 @@ static bool refuse(NkPsarFontResult *result, const char *status, const char *mes
     return false;
 }
 
+/* The refusals for an updater's version, for a disc image or a loose updater file: %s is a
+ * newer version the updater names; the other two are for a version or archive revision that
+ * can't be read. */
+#define DISC_TOO_NEW \
+    "This disc's updater (version %s) is too new to get fonts from. Try a disc with version " \
+    NK_PSAR_FONT_LAST_VERSION " or older."
+#define DISC_UNREADABLE \
+    "Nakagawa can't get fonts from this disc's updater. Try a disc with version " \
+    NK_PSAR_FONT_LAST_VERSION " or older."
+#define FILE_TOO_NEW \
+    "This updater (version %s) is too new to get fonts from. Try version " \
+    NK_PSAR_FONT_LAST_VERSION " or older."
+#define FILE_UNREADABLE \
+    "Nakagawa can't get fonts from this updater. Try version " NK_PSAR_FONT_LAST_VERSION " or older."
+
 /* `version` is a checked "N.NN", or NULL when the updater names none that can be read. */
 static bool refuse_version(Archive *a, const char *version) {
     char text[sizeof(a->result->message)];
-    snprintf(text, sizeof(text),
-             "This updater%s%s. Fonts can be read from updaters up to version "
-             NK_PSAR_FONT_LAST_VERSION " for now. Try another of your discs with an older updater.",
-             version ? " is version " : "'s version could not be read", version ? version : "");
+    if (version)
+        snprintf(text, sizeof(text), a->disc ? DISC_TOO_NEW : FILE_TOO_NEW, version);
+    else
+        snprintf(text, sizeof(text), "%s", a->disc ? DISC_UNREADABLE : FILE_UNREADABLE);
     return refuse(a->result, "PSAR_FONT_VERSION", text);
 }
 
@@ -809,6 +825,7 @@ bool nk_psp_import_fonts(const char *input_path, bool disc, const char *data_roo
     if (!result) return false;
     memset(result, 0, sizeof(*result));
     archive.result = result;
+    archive.disc = disc;
     nk_psp_ctx_init(&archive.ctx, NULL);
     if (!data_root) {
         if (!nk_platform_resolve_app_data_dir(root, sizeof(root)))
