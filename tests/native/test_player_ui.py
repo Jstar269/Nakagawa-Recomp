@@ -3406,6 +3406,50 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual([view for view, _ in self.screens(run)],
                          ["library", "settings", "library"])
 
+    @staticmethod
+    def touch_states(run: dict[str, object]) -> list[str]:
+        """Whether touch was the active input, each time it changed (1 while no focus ring
+        is drawn)."""
+        stdout = run["stdout"]
+        assert isinstance(stdout, str)
+        return re.findall(r"^\[PLAYER_UI_TEST\] touch frame=\d+ active=([01])\r?$", stdout, re.M)
+
+    def test_next_ui_a_press_the_player_answers_first_ends_touch(self) -> None:
+        """#4629: after a tap, a key or pad press the player answers before the launcher sees it
+        (Esc or the pad's B leaving Settings, Start in the library) ends touch, so the focus
+        ring shows again. Android's back button keeps touch. Failing before: touch stayed on
+        until the next arrow key."""
+        tap = ("WAIT_MS=200", "MOUSE_MOVE=100,692", "TOUCH_DOWN", "TOUCH_UP", "WAIT_MS=200")
+        to_settings = tap + ("MOUSE_MOVE=1202,692", "TOUCH_DOWN", "TOUCH_UP", "WAIT_MS=300")
+        for press, touch in (("KEY_ESCAPE", ["0", "1", "0"]), ("PAD_EAST", ["0", "1", "0"]),
+                             ("KEY_AC_BACK", ["0", "1"])):
+            with self.subTest(press=press):
+                run = self.next_ui_run("library", to_settings + (press, "WAIT_MS=200"))
+                self.assertEqual([view for view, _ in self.screens(run)],
+                                 ["library", "settings", "library"])
+                self.assertEqual(self.touch_states(run), touch)
+        run = self.next_ui_run("library", tap + ("PAD_START", "WAIT_MS=200"))
+        self.assertEqual([view for view, _ in self.screens(run)], ["library", "settings"])
+        self.assertEqual(self.touch_states(run), ["0", "1", "0"])
+
+    def test_next_ui_letters_typed_after_a_tap_keep_touch(self) -> None:
+        """#4629: the find box and the nickname editor take the letters typed into them, so a
+        letter typed after a tap there keeps the touch prompts; it is no press the player
+        answers itself."""
+        tap = ("MOUSE_MOVE=100,692", "TOUCH_DOWN", "TOUCH_UP", "WAIT_MS=200")
+        letter = ("KEY_X", "TEXT=x", "WAIT_MS=200")
+        with self.subTest(editor="find box"):
+            run = self.next_ui_run(
+                "library", ("WAIT_MS=1000", "KEY_SLASH", "WAIT_MS=200") + tap + letter,
+                library_titles=4)
+            self.assertEqual(self.find_states(run), ["", "x"], "the letter reached the box")
+            self.assertEqual(self.touch_states(run), ["0", "1"])
+        with self.subTest(editor="nickname"):
+            run = self.next_ui_run("nickname-prompt", ("WAIT_MS=300",) + tap + letter)
+            self.assertEqual([text for text, _ in self.nickname_states(run)], ["", "x"],
+                             "the letter reached the editor")
+            self.assertEqual(self.touch_states(run), ["0", "1"])
+
     def test_next_ui_home_and_end_reach_the_first_and_last_game(self) -> None:
         """Home and End in a library of several pages: End focuses the last game on
         the last page, Home the first game on the first."""
@@ -3544,6 +3588,43 @@ class NativePlayerUiTests(unittest.TestCase):
             if not states or states[-1] != state:
                 states.append(state)
         return states
+
+    def test_next_ui_find_opens_only_on_the_library_itself(self) -> None:
+        """#5024: "/" and Ctrl+F open the find box only on the library itself. Settings and the
+        build tools download are drawn over the library route, and the box never opens behind
+        them; O on a game's page opens no disc picker. Failing before: "/" on Settings opened
+        the box behind the page, and what was typed next went into it."""
+        for key in ("KEY_SLASH", "KEY_CTRL_F"):
+            with self.subTest(view="settings", key=key):
+                run = self.run_player(
+                    "library", ("WAIT_MS=1000", "KEY_S", "WAIT_MS=200", key, "WAIT_MS=100",
+                                "TEXT=zz", "WAIT_MS=100"),
+                    library_titles=4, timeout=120.0)
+                self.assert_next_ui_active(run["stdout"])
+                self.assertEqual([view for view, _ in self.screens(run)][-1], "settings")
+                self.assertEqual(self.find_states(run), [])
+            with self.subTest(view="prereq_progress", key=key):
+                run = self.run_player(
+                    "library", ("WAIT_VIEW=prereq_progress,5000", "WAIT_LAID_OUT=5000",
+                                key, "WAIT_MS=100"), library_titles=4, timeout=120.0,
+                    env_extra={"NK_UI_TEST_TOOLS": "progress-after-library"})
+                self.assert_next_ui_active(run["stdout"])
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual(frames[0]["view"], "library")
+                self.assertRegex(
+                    run["stdout"], r"(?m)^\[PLAYER_UI_TEST\] library_grid frame=0 "
+                    r"matches=[1-9]\d* total=[1-9]\d* shown=\S+")
+                self.assertEqual({frame["view"] for frame in frames[1:]}, {"prereq_progress"})
+                self.assertEqual(self.find_states(run), [])
+        with self.subTest(view="title", key="KEY_O"):
+            run = self.run_player("library", ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300", "KEY_O",
+                                              "WAIT_MS=100"),
+                                  library_titles=4, timeout=120.0)
+            frames = run["frames"]
+            assert isinstance(frames, list)
+            self.assertEqual(frames[-1]["next_route"], "2", "the game's page is open")
+            self.assertTrue(all(frame["picker"] == "0" for frame in frames))
 
     def test_next_ui_find_stops_at_its_cap(self) -> None:
         """#2206: what a hardware keyboard types into the find box goes through the shared
@@ -5099,6 +5180,9 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertEqual([view for view, _ in self.screens(run)],
                              ["online_settings", "achievements_card"])
             self.assert_nothing_on(run)
+            self.assertNotIn("RetroAchievements is not available in a UI regression run.",
+                             self.achievements_said(run),
+                             "the release on AGREE AND TURN ON is not taken as a click (#4832)")
 
     # A window tall enough that the Online play card's buttons are on screen.
     TALL = {"width": 1920, "height": 1080}
@@ -5124,16 +5208,55 @@ class NativePlayerUiTests(unittest.TestCase):
             click(self.ONLINE_PLAY_TURN_ON) + ("WAIT_MS=300",), **self.TALL)
         last = turned_on["frames"][-1]  # type: ignore[index]
         self.assertEqual((last["online_play"], last["online_play_consented"]), ("1", "1"))
-        # Cheats is under the fold at 1280x720 below the Local play and Show news rows: the
-        # wheel brings it into view first.
+        # At the size the held-release tests use (#4832). Cheats can sit under the fold below
+        # the Local play and Show news rows: the wheel brings it into view first.
         to_foot = ("MOUSE_MOVE=640,300", "MOUSE_WHEEL=-8", "WAIT_MS=200", "WAIT_LAID_OUT=5000")
         for name, control, scroll in (("cover_art", focus["cover_art"], ()),
                                       ("news", self.SETTINGS_NEWS, ()),
                                       ("cheats", self.SETTINGS_CHEATS, to_foot)):
             with self.subTest(name):
                 run = self.next_ui_run("online-settings",
-                                       ("WAIT_LAID_OUT=5000",) + scroll + click(control))
+                                       ("WAIT_LAID_OUT=5000",) + scroll + click(control),
+                                       **self.TALL)
                 self.assertEqual(run["frames"][-1][name], "1")  # type: ignore[index]
+
+    def test_mouse_on_refuses_a_control_outside_the_window(self) -> None:
+        """#4832: MOUSE_ON refuses a laid-out control below the window until it is scrolled in."""
+        settings = {"text_size": 150, "reduce_motion": True}
+        compact = {"width": 800, "height": 480}
+        laid_out = ("WAIT_LAID_OUT=5000",)
+        cheat_db = 0x45B6  # The last row in Settings > Online and developer.
+        aim = (f"MOUSE_ON={cheat_db}", "WAIT_MS=60")
+        run = self.next_ui_run("online-settings", laid_out + aim,
+                               settings=settings, expect_failure=True, timeout=60, **compact)
+        self.assertIn("view=online_settings", str(run["stdout"]), run["stderr"])
+        self.assertIn(f"MOUSE_ON control={cheat_db} outside window", str(run["stderr"]))
+        self.assertIn("Invalid synthetic event script", str(run["stderr"]), run["stdout"])
+
+        rows_below = (8 if os.name == "nt" else 7) + len(self.DISCORD_ROW_FOCUS)
+        scroll = ("KEY_DOWN", "WAIT_MS=40") * rows_below + laid_out
+        visible = self.next_ui_run("online-settings", laid_out + scroll + aim,
+                                    settings=settings, **compact)
+        self.assertEqual(self.screens(visible)[-1][0], "online_settings")
+
+    def test_mouse_on_reaches_both_online_play_consent_buttons(self) -> None:
+        """The consent card keeps both buttons in view, including at 1280 x 720."""
+        focus = self.SETTINGS_FOCUS
+        to_card = ("WAIT_LAID_OUT=5000", f"MOUSE_ON={focus['online_play_toggle']}", "WAIT_MS=60",
+                   "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP", "WAIT_MS=400",
+                   "WAIT_VIEW=online_play_card,5000", "WAIT_LAID_OUT=5000")
+        for width, height in ((1280, 720), (1920, 1080)):
+            for name, control in (("TURN ON", self.ONLINE_PLAY_TURN_ON),
+                                  ("NOT NOW", self.ONLINE_PLAY_NOT_NOW)):
+                with self.subTest(name=name, width=width, height=height):
+                    run = self.next_ui_run("online-play-settings",
+                                           to_card + (f"MOUSE_ON={control}", "WAIT_MS=60"),
+                                           width=width, height=height)
+                    self.assertEqual(self.screens(run)[-1][0], "online_play_card")
+
+    def test_script_rejects_a_pad_button_repeat(self) -> None:
+        run = self.next_ui_run("library", ("PAD_SOUTH_REPEAT",), expect_failure=True, timeout=60)
+        self.assertIn("Invalid synthetic event script", str(run["stderr"]), str(run["stdout"]))
 
     def test_next_ui_a_click_that_began_on_the_cheat_database_page_confirms_nothing(self) -> None:
         """#4758: the cheat database's confirmation is the second step before a download. A press
@@ -10711,7 +10834,7 @@ class NativePlayerUiTests(unittest.TestCase):
                            "NAKAGAWA_PLAYER_UI_TEST_NO_HOST_PYTHON": "1"},
             )
 
-        for event in ("KEY_O", drop, long_drop, "KEY_SLASH"):
+        for event in ("KEY_O", drop, long_drop, "KEY_SLASH", "KEY_CTRL_F"):
             with self.subTest(event=event):
                 run = question(event, "WAIT_MS=100")
                 frames = run["frames"]
