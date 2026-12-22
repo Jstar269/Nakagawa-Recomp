@@ -1200,6 +1200,113 @@ static int test_changes_leave_the_pixels_of_a_whole_draw(void) {
     return 1;
 }
 
+/* Draws `first` and then `second` on a kept target, and `second` alone on another: the second
+   call must leave the pixels of the whole draw. */
+static bool second_page_matches(const NkUiDrawList *first, const NkUiDrawList *second) {
+    Target kept, whole;
+    NkUiSdlr *kept_backend, *whole_backend;
+    bool same = false;
+    if (target_open(&kept, 200, 200) && target_open(&whole, 200, 200)) {
+        kept_backend = nk_ui_sdlr_create(kept.renderer, NULL);
+        whole_backend = nk_ui_sdlr_create(whole.renderer, NULL);
+        target_clear(&whole, 0u);
+        same = nk_ui_sdlr_render_changes(kept_backend, first) &&
+               nk_ui_sdlr_render_changes(kept_backend, second) &&
+               nk_ui_sdlr_render(whole_backend, second) && target_hash(&kept) == target_hash(&whole);
+        nk_ui_sdlr_destroy(kept_backend);
+        nk_ui_sdlr_destroy(whole_backend);
+        target_close(&kept);
+        target_close(&whole);
+    }
+    return same;
+}
+
+/* Pages of the same boxes in which one thing alone differs. */
+enum { SAME_RADIUS, SAME_BORDER, SAME_SCISSOR, SAME_IMAGE_GAP, SAME_KINDS };
+
+static bool same_box_page(NkUiDrawBuffer *buffer, int kind, bool second, const NkUiImage *image) {
+    const NkUiRect rect = {20.0f, 20.0f, 120.0f, 90.0f};
+    const NkUiPixelRect tall = {0, 60, 200, 150};
+    const NkUiPixelRect scissor = {30, 30, second ? 80 : 130, 100};
+    const float corners[4] = {10.0f, 10.0f, 10.0f, 10.0f};
+    memset(buffer, 0, sizeof(*buffer));
+    switch (kind) {
+    case SAME_RADIUS:
+        return nk_ui_draw_add_rect(buffer, rect, 1.0f, second ? 24.0f : 6.0f, 0x6B9FF0FFu, 1u);
+    case SAME_BORDER:   /* only the corners change with the width, inside boxes of their own */
+        return nk_ui_draw_add_border_corners(buffer, rect, 1.0f, second ? 5.0f : 2.0f, corners,
+                                             0x6B9FF0FFu, 1u);
+    case SAME_SCISSOR:
+        return nk_ui_draw_add_scissor(buffer, true, scissor, 1u) &&
+               nk_ui_draw_add_rect(buffer, rect, 1.0f, 0.0f, 0x6B9FF0FFu, 2u) &&
+               nk_ui_draw_add_scissor(buffer, false, scissor, 1u);
+    default:
+        /* The image lies above its scissor, so its clip ends before it starts (y 60 to 50), and
+           the rectangle that changes spans the gap. */
+        return nk_ui_draw_add_rect(buffer, (NkUiRect){20.0f, 10.0f, 60.0f, 180.0f}, 1.0f, 0.0f,
+                                   second ? 0xC08040FFu : 0x4080C0FFu, 1u) &&
+               nk_ui_draw_add_scissor(buffer, true, tall, 2u) &&
+               nk_ui_draw_add_image(buffer, image, (NkUiPixelRect){10, 20, 120, 50}, 0xFFFFFFFFu, 3u) &&
+               nk_ui_draw_add_scissor(buffer, false, tall, 2u);
+    }
+}
+
+static int test_one_change_in_the_same_box_is_drawn(void) {
+    uint8_t pixels[4u * 4u * 4u];
+    NkUiImage image;
+    int kind;
+    memset(pixels, 0xFF, sizeof(pixels));
+    memset(&image, 0, sizeof(image));
+    image.width = image.height = 4u;
+    image.rgba_pm = pixels;
+    image.serial = 0x5EED5496ull;
+    for (kind = 0; kind < SAME_KINDS; ++kind) {
+        NkUiDrawBuffer first, second;
+        bool same;
+        CHECK(same_box_page(&first, kind, false, &image) &&
+                  same_box_page(&second, kind, true, &image), "build the pages");
+        same = second_page_matches(&first.list, &second.list) &&
+               second_page_matches(&second.list, &first.list);
+        nk_ui_draw_buffer_destroy(&first);
+        nk_ui_draw_buffer_destroy(&second);
+        if (!same) {
+            printf("FAIL page %d: a change in the same box is not drawn\n", kind);
+            ++g_failures;
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int test_shapes_are_drawn_in_order(void) {
+    /* A plain box is drawn apart from the triangles before it: it still covers them, and the
+       rounded shape after it covers the box. */
+    Target target;
+    NkUiSdlr *backend;
+    NkUiDrawBuffer buffer;
+    SDL_FColor color = {0.0f, 0.0f, 0.0f, 0.0f};
+    memset(&buffer, 0, sizeof(buffer));
+    CHECK(target_open(&target, 64, 64), "open a render target");
+    backend = nk_ui_sdlr_create(target.renderer, NULL);
+    CHECK(backend != NULL, "create the backend");
+    CHECK(nk_ui_draw_add_rect(&buffer, (NkUiRect){4.0f, 4.0f, 56.0f, 56.0f}, 1.0f, 8.0f, 0xFF0000FFu, 1u) &&
+              nk_ui_draw_add_rect(&buffer, (NkUiRect){12.0f, 12.0f, 40.0f, 40.0f}, 1.0f, 0.0f, 0x00FF00FFu, 2u) &&
+              nk_ui_draw_add_rect(&buffer, (NkUiRect){20.0f, 20.0f, 24.0f, 24.0f}, 1.0f, 8.0f, 0x0000FFFFu, 3u),
+          "a box between two rounded shapes");
+    target_clear(&target, 0u);
+    CHECK(SDL_SetRenderDrawColorFloat(target.renderer, 0.25f, 0.5f, 0.75f, 1.0f), "set a draw color");
+    CHECK(nk_ui_sdlr_render(backend, &buffer.list), "render them");
+    CHECK(target_pixel(&target, 8, 32) == 0xFF0000FFu && target_pixel(&target, 14, 32) == 0x00FF00FFu &&
+              target_pixel(&target, 32, 32) == 0x0000FFFFu, "each shape covers those before it");
+    CHECK(SDL_GetRenderDrawColorFloat(target.renderer, &color.r, &color.g, &color.b, &color.a) &&
+              color.r == 0.25f && color.g == 0.5f && color.b == 0.75f && color.a == 1.0f,
+          "the renderer's draw color is restored");
+    nk_ui_draw_buffer_destroy(&buffer);
+    nk_ui_sdlr_destroy(backend);
+    target_close(&target);
+    return 1;
+}
+
 #define LARGE_ALLOCATION ((size_t)1024u * 1024u)
 #define OVERSIZE_ALLOCATION ((size_t)256u * 1024u * 1024u)
 static bool g_fail_large_allocations;
@@ -1900,6 +2007,43 @@ static int test_unbalanced_scissor_end_is_malformed(void) {
     return 1;
 }
 
+static int test_an_image_left_out_is_tried_again(void) {
+    /* An image that cannot upload is left out of the frame. A kept target must not take that
+       frame for drawn: the same page again draws the image. */
+    Target target;
+    NkUiSdlr *backend;
+    NkUiSdlrStats stats;
+    NkUiDrawBuffer buffer;
+    NkUiImage image;
+    uint8_t *pixels = (uint8_t *)malloc(600u * 600u * 4u);
+    bool drawn;
+    CHECK(pixels != NULL, "the image's pixels");
+    memset(pixels, 0xFF, 600u * 600u * 4u);
+    memset(&image, 0, sizeof(image));
+    memset(&buffer, 0, sizeof(buffer));
+    image.width = image.height = 600u;
+    image.rgba_pm = pixels;
+    image.serial = 0x5EED5497ull;
+    CHECK(target_open(&target, 600, 600), "open a render target");
+    backend = nk_ui_sdlr_create(target.renderer, NULL);
+    CHECK(backend != NULL, "create the backend");
+    CHECK(nk_ui_draw_add_image(&buffer, &image, (NkUiPixelRect){0, 0, 600, 600}, 0xFFFFFFFFu, 1u),
+          "queue the image");
+    g_fail_large_allocations = true;
+    drawn = nk_ui_sdlr_render_changes(backend, &buffer.list);
+    g_fail_large_allocations = false;
+    nk_ui_sdlr_get_stats(backend, &stats);
+    CHECK(drawn && stats.images_failed == 1u && target_pixel(&target, 300, 300) == 0u,
+          "the frame is drawn without the image");
+    CHECK(nk_ui_sdlr_render_changes(backend, &buffer.list), "draw the same page again");
+    CHECK(target_pixel(&target, 300, 300) == 0xFFFFFFFFu, "the image is there");
+    nk_ui_draw_buffer_destroy(&buffer);
+    nk_ui_sdlr_destroy(backend);
+    target_close(&target);
+    free(pixels);
+    return 1;
+}
+
 static int test_geometry_failure_fails_the_render(void) {
     /* Geometry SDL cannot queue (here for want of memory) fails the render
        rather than reporting a frame that is missing it. */
@@ -2147,6 +2291,9 @@ int main(void) {
     RUN(test_geometry_failure_fails_the_render);
     RUN(test_translucent_boxes_keep_their_colour);
     RUN(test_soft_edges_keep_their_colour);
+    RUN(test_shapes_are_drawn_in_order);
+    RUN(test_one_change_in_the_same_box_is_drawn);
+    RUN(test_an_image_left_out_is_tried_again);
     RUN(test_changes_leave_the_pixels_of_a_whole_draw);
 #undef RUN
     nk_ui_ttf_destroy(g_ttf);

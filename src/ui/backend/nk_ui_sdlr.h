@@ -73,7 +73,7 @@ bool nk_ui_sdlr_render(NkUiSdlr *renderer, const NkUiDrawList *list);
    its pixels between calls, as the pause menu's canvas does (#5041). The first call clears
    the target and draws everything. A later one clears and draws only where the list differs
    from the one before, and leaves the pixels a whole draw would. After a failed call, a new
-   scale, another target size or nk_ui_sdlr_reset the next call draws everything. The result
+   scale, another target size, an image left out or nk_ui_sdlr_reset the next call draws everything. The result
    and the renderer's state are as for nk_ui_sdlr_render. */
 bool nk_ui_sdlr_render_changes(NkUiSdlr *renderer, const NkUiDrawList *list);
 

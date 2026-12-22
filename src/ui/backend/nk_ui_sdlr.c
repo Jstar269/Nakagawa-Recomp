@@ -1490,30 +1490,6 @@ static bool nk_ui_sdlr_changes(const NkUiSdlrKept *old, uint32_t n, const NkUiSd
     return true;
 }
 
-/* SDL's software renderer samples a scaled image or waves texture from the edge of the clip, so
-   part of one would differ from the whole: an area that meets one takes in all of it. */
-static void nk_ui_sdlr_take_in_scaled(const NkUiDrawList *list, const NkUiSdlrKept *now,
-                                      NkUiPixelRect *areas, int *count) {
-    bool grew;
-    do {
-        uint32_t i;
-        grew = false;
-        for (i = 0; i < list->ncmd && !grew; ++i) {
-            const NkUiPixelRect *box = &now[i].box;
-            int k;
-            if (list->cmd[i].kind != NK_UI_DRAW_CUSTOM) continue;
-            for (k = 0; k < *count && !grew; ++k) {
-                if (nk_ui_sdlr_meet(&areas[k], box) &&
-                    (box->x0 < areas[k].x0 || box->y0 < areas[k].y0 ||
-                     box->x1 > areas[k].x1 || box->y1 > areas[k].y1)) {
-                    nk_ui_sdlr_add_change(areas, count, *box);
-                    grew = true;
-                }
-            }
-        }
-    } while (grew);
-}
-
 static bool nk_ui_sdlr_clear_area(NkUiSdlr *r, const NkUiPixelRect *area) {
     SDL_FRect rect = {(float)area->x0, (float)area->y0, (float)(area->x1 - area->x0),
                       (float)(area->y1 - area->y0)};
@@ -1540,6 +1516,7 @@ bool nk_ui_sdlr_render_changes(NkUiSdlr *r, const NkUiDrawList *list) {
     NkUiPixelRect all = {0, 0, 0, 0};
     NkUiSdlrKept *drawn;
     uint32_t capacity;
+    uint32_t failed;
     int count = 0;
     int k;
     bool same;
@@ -1565,10 +1542,10 @@ bool nk_ui_sdlr_render_changes(NkUiSdlr *r, const NkUiDrawList *list) {
         if (!nk_ui_sdlr_changes(r->kept, r->kept_count, r->incoming, list->ncmd, areas, &count)) {
             return false;
         }
-        nk_ui_sdlr_take_in_scaled(list, r->incoming, areas, &count);
     } else {
         nk_ui_sdlr_add_change(areas, &count, all);
     }
+    failed = r->stats.images_failed;
     for (k = 0; k < count; ++k) {
         if (!nk_ui_sdlr_clear_area(r, &areas[k]) ||
             !nk_ui_sdlr_draw(r, list, &areas[k], r->incoming)) {
@@ -1586,7 +1563,8 @@ bool nk_ui_sdlr_render_changes(NkUiSdlr *r, const NkUiDrawList *list) {
     r->kept_count = list->ncmd;
     r->kept_w = all.x1;
     r->kept_h = all.y1;
-    r->kept_valid = true;
+    /* An image that could not upload was left out: the next call draws everything, to try again. */
+    r->kept_valid = r->stats.images_failed == failed;
     return true;
 }
 
