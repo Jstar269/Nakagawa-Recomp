@@ -277,7 +277,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
           cache: pip
           cache-dependency-path: |
             .pre-commit-config.yaml
@@ -397,7 +397,7 @@ jobs:
       # set up last, after pre-commit, so the hooks' environments are the ones they had.
       - name: Set up Node.js
         if: ${{ !cancelled() && needs.classify.outputs.run_markdown == 'true' }}
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "26.13.1"
 
@@ -433,7 +433,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
 
       # #293/#294: represent the release-export candidate path in hosted CI.
       # One invocation runs the publication gates, generates the public-safe
@@ -540,7 +540,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
 
       # The profile-zero guest
       # (tests/fixtures/profile_zero/main.c) is built here from source with the PSPDEV
@@ -548,7 +548,7 @@ jobs:
       # against the committed tests/fixtures/profile_zero/prebuilt/SHA256SUMS, so the repository
       # stores no generated executable (#1100, OpenSSF OSPS-QA-05.01). The Python and
       # Windows route jobs download the verified bytes as an artifact. `python3` in these
-      # steps is the CPython 3.15.2 set up above, as in public_export; profile_zero_fixture
+      # steps is the CPython 3.15.3 set up above, as in public_export; profile_zero_fixture
       # ran the image's own.
       - name: Install PSPDEV from the checked-in lock
         if: ${{ env.BUILD_PROFILE_ZERO == 'true' }}
@@ -702,7 +702,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
           cache: pip
           cache-dependency-path: |
             pyproject.toml
@@ -784,7 +784,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
 
       # The runner's Ubuntu mirror is sometimes very slow rather than stalled (2026-10-23: 43.6 kB/s,
       # 39 minutes for 103 MB; then one package per ~7 minutes), so timeouts alone do not help. The
@@ -1035,7 +1035,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
           cache: pip
           cache-dependency-path: |
             pyproject.toml
@@ -1124,7 +1124,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
 
       # The runner's Ubuntu mirror is sometimes very slow rather than stalled (2026-10-23: 43.6 kB/s,
       # 39 minutes for 103 MB; then one package per ~7 minutes), so timeouts alone do not help. The
@@ -1407,7 +1407,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
           cache: pip
           cache-dependency-path: |
             pyproject.toml
@@ -1561,7 +1561,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
 
       # The runner's Ubuntu mirror is sometimes very slow rather than stalled (2026-10-23: 43.6 kB/s,
       # 39 minutes for 103 MB; then one package per ~7 minutes), so timeouts alone do not help. The
@@ -2678,7 +2678,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
 
       # The runner's Ubuntu mirror is sometimes very slow rather than stalled (2026-10-23: 43.6 kB/s,
       # 39 minutes for 103 MB; then one package per ~7 minutes), so timeouts alone do not help. The
@@ -3450,7 +3450,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
 
       - name: Install PSPDEV from the checked-in lock
         run: |
@@ -3682,15 +3682,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Windows CPython 3.15.2
+      - name: Set up Windows CPython 3.15.3
         id: windows-cpython
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
           architecture: x64
 
       - name: Set up MSYS2 UCRT64
-        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
         with:
           msystem: UCRT64
           # Keep the toolchain dependency install explicit.  Build trees are
@@ -3709,17 +3709,17 @@ jobs:
             mingw-w64-ucrt-x86_64-vulkan-headers
             mingw-w64-ucrt-x86_64-vulkan-loader
 
-      # MSYS2 still ships Python 3.14.8. Repository tools and Make recipes use
-      # the separately installed Windows CPython 3.15.2 through PYTHON; the
+      # MSYS2 still ships Python 3.14.11. Repository tools and Make recipes use
+      # the separately installed Windows CPython 3.15.3 through PYTHON; the
       # UCRT64 compiler and libraries remain first on PATH.
-      - name: Pin the Windows Python toolchain (CPython 3.15.2)
+      - name: Pin the Windows Python toolchain (CPython 3.15.3)
         shell: pwsh
         env:
           PYTHON_EXE: ${{ steps.windows-cpython.outputs.python-path }}
         run: |
           $version = & $env:PYTHON_EXE -c "import sys; print('.'.join(map(str, sys.version_info[:3])))"
-          if ($LASTEXITCODE -ne 0 -or $version -ne "3.15.2") {
-            throw "Expected Windows CPython 3.15.2, got '$version'"
+          if ($LASTEXITCODE -ne 0 -or $version -ne "3.15.3") {
+            throw "Expected Windows CPython 3.15.3, got '$version'"
           }
           $pythonPath = $env:PYTHON_EXE.Replace('\', '/')
           $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
@@ -4395,10 +4395,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Windows CPython 3.15.2
+      - name: Set up Windows CPython 3.15.3
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
           architecture: x64
 
       - name: Download the Windows installer package
