@@ -196,6 +196,42 @@ static void test_f1_resumes_and_queue_is_dropped(void) {
     nk_overlay_host_close(g_host);
 }
 
+static uint32_t canvas_hash(const Canvas *canvas) {
+    uint32_t hash = 2166136261u;
+    for (int y = 0; y < canvas->surface->h; ++y) {
+        for (int x = 0; x < canvas->surface->w; ++x) hash = (hash ^ pixel(canvas, x, y)) * 16777619u;
+    }
+    return hash;
+}
+
+static void right_stick(Sint16 value) {
+    SDL_Event e;
+    memset(&e, 0, sizeof(e));
+    e.type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+    e.gaxis.which = 7;
+    e.gaxis.axis = SDL_GAMEPAD_AXIS_RIGHTY;
+    e.gaxis.value = value;
+    (void)nk_overlay_host_event(g_host, (const union SDL_Event *)&e);
+}
+
+/* #5337: the right stick held while the game resumes and let go in the game, where a closed
+   host hears nothing: the next pause's card, too tall for this window, stays at its top. */
+static void test_a_stick_held_at_close_scrolls_no_later_pause(void) {
+    uint32_t top;
+    CHECK(canvas_make(&g_canvas, 960, 300), "stick: a window too short for the card");
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER);
+    CHECK(settle(), "stick: the first pause draws");
+    top = canvas_hash(&g_canvas);
+    right_stick(32767);
+    CHECK(settle() && canvas_hash(&g_canvas) != top, "stick: it scrolls the card");
+    nk_overlay_host_close(g_host);
+    right_stick(0);
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER);
+    CHECK(settle() && canvas_hash(&g_canvas) == top,
+          "stick: the next pause rests at the card's top");
+    nk_overlay_host_close(g_host);
+}
+
 static bool render_reset(void) {
     SDL_Event e;
     memset(&e, 0, sizeof(e));
@@ -903,6 +939,8 @@ int main(int argc, char **argv) {
     test_menu_to_settings_and_back();
     test_f1_resumes_and_queue_is_dropped();
     test_render_device_reset_drops_the_textures();
+    test_a_stick_held_at_close_scrolls_no_later_pause();
+    CHECK(canvas_make(&g_canvas, 1280, 800), "stick: the usual window again");
     test_high_contrast_focus();
     test_pad_lost_and_resize();
     test_prompts_follow_the_pad_in_use();

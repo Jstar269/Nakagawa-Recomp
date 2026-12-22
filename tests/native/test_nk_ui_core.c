@@ -1520,8 +1520,11 @@ static int drawn_text_top(NkUi *ui, NkUiId id) {
     return y0;
 }
 
-/* The draw list of the last scroll-list frame. */
+/* When the scroll-list frames are drawn, and the draw list of the last one. */
+static double g_scroll_now = 37.0;
 static const NkUiDrawList *g_scroll_list;
+/* Whether those frames float a modal card with one button (71) over the list. */
+static bool g_scroll_card;
 
 /* Ten 44 px rows (ids 40 to 49) in a 100 px scroll container (id 30) at the
    window's top left. Returns the row activated this frame, or 0. */
@@ -1540,13 +1543,18 @@ static NkUiId draw_scroll_list(NkUi *ui, bool *wheel_left) {
     list.height = (NkUiSizing){NK_UI_SIZE_FIXED, 100.0f, 0.0f, 0.0f};
     list.direction = NK_UI_LAYOUT_COLUMN;
     list.scroll = true;
-    nk_ui_begin(ui, 37.0);
+    nk_ui_begin(ui, g_scroll_now);
     if (wheel_left != NULL) *wheel_left = nk_ui_take_event(ui, NK_UI_EV_WHEEL, &dir);
     if (nk_ui_begin_container(ui, 1u, &root, NULL)) {
         if (nk_ui_begin_container(ui, 30u, &list, NULL)) {
             for (id = 40u; id < 50u; ++id) {
-                if (nk_ui_button(ui, id, "Row", NK_UI_BUTTON_GROW)) activated = id;
+                if (nk_ui_button(ui, id, "Row", NK_UI_BUTTON_GROW |
+                                 (g_scroll_card ? NK_UI_BUTTON_DISABLED : 0u))) activated = id;
             }
+            nk_ui_end_container(ui);
+        }
+        if (g_scroll_card && nk_ui_dialog_begin(ui, 70u, 200.0f)) {
+            if (nk_ui_button(ui, 71u, "Card", 0u)) activated = 71u;
             nk_ui_end_container(ui);
         }
         nk_ui_end_container(ui);
@@ -1663,6 +1671,172 @@ static int test_scroll_container(void) {
     (void)draw_scroll_list(ui, NULL);
     CHECK(drawn_text_top(ui, 45u) == top - 200 && scroll_offset(ui) == 200.0f,
           "a container starts where nk_ui_scroll_to asked");
+    nk_ui_destroy(ui);
+    return 1;
+}
+
+static void push_stick(NkUi *ui, float push) {
+    NkUiEvent event;
+    memset(&event, 0, sizeof(event));
+    event.type = NK_UI_EV_SCROLL;
+    event.y = push;
+    nk_ui_push_event(ui, &event);
+}
+
+/* A scroll-list frame dt seconds after the last. */
+static float stick_frame(NkUi *ui, double dt) {
+    g_scroll_now += dt;
+    (void)draw_scroll_list(ui, NULL);
+    return scroll_offset(ui);
+}
+
+/* #5337: the right stick scrolls the list, faster the further it is pushed, for as long as it
+   is held, and moves no focus; the next move brings the focused row back into view. */
+static int test_right_stick_scrolls(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUi *ui;
+    float at;
+    int frame;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create stick context");
+    set_test_window(ui);
+    g_scroll_now = 100.0;
+    for (frame = 0; frame < 3; ++frame) (void)stick_frame(ui, 0.01);
+    CHECK(nk_ui_focused(ui) == 40u, "the first row starts focused");
+    push_stick(ui, 1.0f);
+    at = stick_frame(ui, 0.01);
+    CHECK(at > 11.5f && at < 12.5f && nk_ui_scroll_in_motion(ui) &&
+              nk_ui_scrolled_by_player(ui, 30u),
+          "a full push scrolls 1200 px a second, and that is the player's scrolling");
+    at = stick_frame(ui, 0.01);
+    CHECK(at > 23.5f && at < 24.5f, "and goes on while the stick is held");
+    push_stick(ui, 0.5f);
+    at = stick_frame(ui, 0.01);
+    CHECK(at > 29.5f && at < 30.5f, "half a push scrolls half as fast");
+    at = stick_frame(ui, 0.0);
+    CHECK(at < 30.5f && nk_ui_scroll_in_motion(ui),
+          "a held stick asks for the next frame even when no time passed");
+    push_stick(ui, 0.0f);
+    at = stick_frame(ui, 0.01);
+    CHECK(at < 30.5f && !nk_ui_scroll_in_motion(ui), "at rest it scrolls nothing");
+    push_stick(ui, 1.0f);
+    at = stick_frame(ui, 30.0);
+    CHECK(at > 89.0f && at < 91.0f, "the frame after an idle wait does not jump");
+    for (frame = 0; frame < 40; ++frame) at = stick_frame(ui, 0.01);
+    CHECK(at == 340.0f && !nk_ui_scroll_in_motion(ui), "it stops at the end of the list");
+    CHECK(nk_ui_focused(ui) == 40u, "the stick moved no focus");
+    push_stick(ui, 0.0f);
+    push_nav(ui, NK_UI_DIR_DOWN);
+    (void)stick_frame(ui, 0.01);
+    CHECK(nk_ui_focused(ui) == 41u && scroll_offset(ui) <= 44.0f,
+          "the next move brings the focused row back into view");
+
+    /* A card over the list has the stick: the page behind it stays. */
+    g_scroll_card = true;
+    for (frame = 0; frame < 3; ++frame) at = stick_frame(ui, 0.01);
+    CHECK(nk_ui_focused(ui) == 71u, "the card has the focus");
+    push_stick(ui, 1.0f);
+    for (frame = 0; frame < 3; ++frame) (void)stick_frame(ui, 0.01);
+    CHECK(scroll_offset(ui) == at, "the stick scrolls no page behind a card");
+    g_scroll_card = false;
+    g_scroll_now = 37.0;
+    nk_ui_destroy(ui);
+    return 1;
+}
+
+/* A tab (20), a short scrolling box (32) and a scrolling page (31) that holds a scrolling list
+   (30) and more buttons. */
+static void stick_page_frame(NkUi *ui) {
+    static const struct { NkUiId id; float height; NkUiId first; NkUiId count; } box[3] = {
+        {32u, 50.0f, 80u, 4u}, {31u, 200.0f, 60u, 6u}, {30u, 100.0f, 40u, 5u}};
+    NkUiLayout layout;
+    NkUiId id;
+    int i;
+    memset(&layout, 0, sizeof(layout));
+    layout.width = (NkUiSizing){NK_UI_SIZE_GROW, 0.0f, 0.0f, 0.0f};
+    layout.height = (NkUiSizing){NK_UI_SIZE_GROW, 0.0f, 0.0f, 0.0f};
+    layout.direction = NK_UI_LAYOUT_COLUMN;
+    g_scroll_now += 0.01;
+    nk_ui_begin(ui, g_scroll_now);
+    if (nk_ui_begin_container(ui, 1u, &layout, NULL)) {
+        (void)nk_ui_button(ui, 20u, "Tab", 0u);
+        layout.scroll = true;
+        for (i = 0; i < 3; ++i) {
+            layout.height = (NkUiSizing){NK_UI_SIZE_FIXED, box[i].height, 0.0f, 0.0f};
+            if (!nk_ui_begin_container(ui, box[i].id, &layout, NULL)) break;
+            if (box[i].id == 31u) continue; /* the list is inside the page */
+            for (id = 0u; id < box[i].count; ++id) {
+                (void)nk_ui_button(ui, box[i].first + id, "Row", NK_UI_BUTTON_GROW);
+            }
+            nk_ui_end_container(ui);
+        }
+        for (id = 0u; id < box[1].count; ++id) {
+            (void)nk_ui_button(ui, box[1].first + id, "Row", NK_UI_BUTTON_GROW);
+        }
+        nk_ui_end_container(ui);
+        nk_ui_end_container(ui);
+    }
+    (void)nk_ui_end(ui);
+}
+
+static float offset_of(const NkUi *ui, NkUiId id, float *max) {
+    NkUiScrollState state = {0.0f, 0.0f, 0.0f};
+    (void)nk_ui_scroll_state(ui, id, &state);
+    if (max != NULL) *max = state.max_offset;
+    return state.offset;
+}
+
+/* #5337: what the right stick scrolls: the list around the focus, then the page around that
+   list; with the focus in neither, the largest container. Dropped input lets it go. */
+static int test_right_stick_picks_its_container(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUi *ui;
+    float list_max;
+    float page_max;
+    float page;
+    int frame;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create stick page context");
+    set_test_window(ui);
+    g_scroll_now = 200.0;
+    for (frame = 0; frame < 3; ++frame) stick_page_frame(ui);
+    nk_ui_focus(ui, 40u);
+    for (frame = 0; frame < 3; ++frame) stick_page_frame(ui);
+    (void)offset_of(ui, 30u, &list_max);
+    (void)offset_of(ui, 31u, &page_max);
+    CHECK(nk_ui_focused(ui) == 40u && list_max > 50.0f && page_max > 50.0f,
+          "focus in a list inside a page, both longer than their room");
+    push_stick(ui, 1.0f);
+    stick_page_frame(ui);
+    stick_page_frame(ui);
+    CHECK(offset_of(ui, 30u, NULL) > 0.0f && offset_of(ui, 31u, NULL) == 0.0f,
+          "the list around the focus scrolls first");
+    for (frame = 0; frame < 100; ++frame) stick_page_frame(ui);
+    CHECK(offset_of(ui, 30u, NULL) == list_max && offset_of(ui, 31u, NULL) == page_max,
+          "at its end it hands on to the page");
+    push_stick(ui, 0.0f);
+    nk_ui_focus(ui, 20u);
+    for (frame = 0; frame < 3; ++frame) stick_page_frame(ui);
+    push_stick(ui, -1.0f);
+    stick_page_frame(ui);
+    stick_page_frame(ui);
+    page = offset_of(ui, 31u, NULL);
+    CHECK(nk_ui_focused(ui) == 20u && page < page_max && page > 0.0f &&
+              offset_of(ui, 32u, NULL) == 0.0f && offset_of(ui, 30u, NULL) == list_max,
+          "with the focus on the tab, the largest container scrolls");
+    push_stick(ui, 1.0f);
+    nk_ui_drop_input(ui);
+    stick_page_frame(ui);
+    CHECK(offset_of(ui, 31u, NULL) == page, "dropped input lets the stick go");
+    g_scroll_now = 37.0;
     nk_ui_destroy(ui);
     return 1;
 }
@@ -3792,7 +3966,9 @@ int main(int argc, char **argv) {
         !test_draw_list_digest() || !test_app_icon() ||
         !test_display_text_rules() || !test_list_lines() || !test_layout_error_kinds() ||
         !test_layout_errors_reported() || !test_pointer_hover_and_press() ||
-        !test_pointer_respects_clip() || !test_scroll_container() || !test_held_click_is_not_a_drag() ||
+        !test_pointer_respects_clip() || !test_scroll_container() || !test_right_stick_scrolls() ||
+        !test_right_stick_picks_its_container() ||
+        !test_held_click_is_not_a_drag() ||
         !test_draw_clips_nest() || !test_draw_text_runs_reused() ||
         !test_modal_card_floats() || !test_dialog_draws_over_page_scroll_bar() ||
         !test_focus_ring_floats() ||

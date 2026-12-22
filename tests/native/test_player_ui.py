@@ -4788,6 +4788,76 @@ class NativePlayerUiTests(unittest.TestCase):
                              "label": label, "message": message})
         return card, rows
 
+    @staticmethod
+    def title_scroll_states(run: dict[str, object]) -> list[tuple[int, bool, str]]:
+        """The game's page each time it changed: how far it is scrolled, whether the game's
+        title is drawn whole, and the focused control."""
+        stdout = run["stdout"]
+        assert isinstance(stdout, str)
+        return [(int(offset), title == "1", focus) for offset, title, focus in re.findall(
+            r"^\[PLAYER_UI_TEST\] next_ui_title_scroll offset=(\d+) max=\d+ title=([01]) "
+            r"focus=(\d+)\r?$", stdout, re.M)]
+
+    OPEN_GAME_AND_GO_DOWN = (("WAIT_MS=600", "PAD_SOUTH", "WAIT_MS=300") +
+                             ("PAD_DPAD_DOWN",) * 7 + ("WAIT_MS=200",))
+
+    def test_next_ui_up_to_the_first_control_shows_the_games_title(self) -> None:
+        """#5337: with a controller alone, a game's page scrolled down to its last controls comes
+        back to its title when Up reaches the first control. Failing before: the page scrolled
+        only far enough to show that control, and nothing above it takes focus."""
+        run = self.next_ui_run("library", self.OPEN_GAME_AND_GO_DOWN +
+                               ("PAD_DPAD_UP", "WAIT_MS=100") * 6, library_titles=3)
+        states = self.title_scroll_states(run)
+        first = states[0][2]
+        down = next((i for i, (offset, title, _) in enumerate(states) if offset and not title), None)
+        self.assertIsNotNone(down, f"the page never scrolled its title away: {states}")
+        back = [state for state in states[down:] if state[2] == first]
+        self.assertTrue(back, f"Up never came back to the first control: {states}")
+        self.assertEqual(back[-1], (0, True, first))
+
+    def test_next_ui_right_stick_scrolls_a_games_page_to_its_title(self) -> None:
+        """#5337: the right stick alone scrolls a game's page to its top over several frames and
+        leaves the focus where it was; the next move brings the focus back into view."""
+        run = self.next_ui_run(
+            "library", self.OPEN_GAME_AND_GO_DOWN +
+            ("PAD_RIGHT_Y=-100", "WAIT_MS=1500", "PAD_RIGHT_Y=0", "WAIT_MS=200", "PAD_DPAD_UP",
+             "WAIT_MS=200"), library_titles=3)
+        states = self.title_scroll_states(run)
+        top = max(i for i, (offset, title, _) in enumerate(states) if title and offset == 0)
+        focus = states[top][2]
+        self.assertNotEqual(focus, states[0][2], "the page's first control still has the focus")
+        start = next(i for i, state in enumerate(states) if state[2] == focus)
+        offsets = [offset for offset, _, _ in states[start:top + 1]]
+        self.assertEqual({state[2] for state in states[start:top + 1]}, {focus})
+        self.assertGreater(max(offsets), 0, states)
+        self.assertGreater(len(set(offsets)), 3, f"the page jumped instead of scrolling: {states}")
+        self.assertGreater(states[-1][0], 0, f"the move left the focus out of view: {states}")
+        self.assertNotEqual(states[-1][2], focus)
+
+    def test_next_ui_move_with_nowhere_to_go_brings_the_focus_back(self) -> None:
+        """#5337: after the right stick scrolled a game's page to its top, Down on the page's
+        last control has nowhere to go: the page scrolls back to that control."""
+        run = self.next_ui_run(
+            "library", self.OPEN_GAME_AND_GO_DOWN + ("PAD_DPAD_DOWN",) * 5 +
+            ("WAIT_MS=200", "PAD_RIGHT_Y=-100", "WAIT_MS=1500", "PAD_RIGHT_Y=0", "WAIT_MS=200",
+             "PAD_DPAD_DOWN", "WAIT_MS=200"), library_titles=3)
+        states = self.title_scroll_states(run)
+        top = max(i for i, (offset, title, _) in enumerate(states) if title and offset == 0)
+        self.assertNotEqual(states[top][2], states[0][2], states)
+        self.assertEqual(states[-1][2], states[top][2], "Down had somewhere to go")
+        self.assertGreater(states[-1][0], 0, f"the focus stayed out of view: {states}")
+
+    def test_next_ui_right_stick_let_go_while_controls_waits_stops_scrolling(self) -> None:
+        """#5337: the right stick let go while Settings > Controls waits for a binding stops
+        scrolling, so no page opened later scrolls on its own."""
+        run = self.next_ui_run(
+            "controller", ("WAIT_MS=100", "PAD_RIGHT_Y=100", "KEY_RETURN", "WAIT_MS=50",
+                           "PAD_RIGHT_Y=0", "KEY_ESCAPE", "KEY_ESCAPE", "WAIT_MS=100", "KEY_ESCAPE",
+                           "WAIT_MS=600", "PAD_SOUTH", "WAIT_MS=500"), library_titles=3)
+        states = self.title_scroll_states(run)
+        self.assertTrue(states, "the script never opened the game's page")
+        self.assertEqual({offset for offset, _, _ in states}, {0}, states)
+
     def assert_plain_rows(self, rows: list[dict[str, str]], stdout: object) -> None:
         self.assertTrue(rows, stdout)
         for row in rows:

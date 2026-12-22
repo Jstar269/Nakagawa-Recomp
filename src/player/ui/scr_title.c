@@ -624,6 +624,23 @@ void player_ui_title_report_achievement_rows(const NkUiDrawList *list, size_t co
         printf("[PLAYER_UI_TEST] next_ui_title_achievement_rows %s\n", now);
     }
 }
+
+void player_ui_title_report_scroll(const NkUi *ui, const NkUiDrawList *list) {
+    static char reported[96];
+    char now[sizeof(reported)];
+    int name[4];
+    NkUiScrollState body = {0.0f, 0.0f, 0.0f};
+    if (!nk_ui_scroll_state(ui, TITLE_ID_BODY, &body)) return;
+    snprintf(now, sizeof(now), "offset=%d max=%d title=%d focus=%u", (int)body.offset,
+             (int)body.max_offset,
+             title_find_cmd(list, TITLE_ID_NAME, NK_UI_DRAW_TEXT, name) &&
+                 !title_part_hidden(list, TITLE_ID_NAME, NK_UI_DRAW_TEXT),
+             (unsigned)nk_ui_focused(ui));
+    if (strcmp(now, reported) != 0) {
+        snprintf(reported, sizeof(reported), "%s", now);
+        printf("[PLAYER_UI_TEST] next_ui_title_scroll %s\n", now);
+    }
+}
 #endif
 
 bool player_ui_title_offer_seen(const NkUi *ui, const NkUiDrawList *list, bool window_seen) {
