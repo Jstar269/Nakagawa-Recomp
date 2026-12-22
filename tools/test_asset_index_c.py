@@ -784,5 +784,79 @@ class TestHleFontSpecTable(unittest.TestCase):
         self.assertIn('"%s", game->title_name', launch)
 
 
+class TestPosixProjectFontStaging(unittest.TestCase):
+    """POSIX runtime builds stage the 18 generated project fonts into <build>/font."""
+
+    def test_project_font_package_files_matches_windows_staging_script(self):
+        from nk_core import fonts as nk_fonts
+
+        self.assertEqual(
+            list(nk_fonts.PROJECT_FONT_PACKAGE_FILES),
+            TestProjectFontPackageContents._staged(),
+        )
+
+    def test_stage_project_fonts_copies_all_outputs_and_refuses_invalid_inputs(self):
+        from nk_core import fonts as nk_fonts
+
+        with tempfile.TemporaryDirectory(prefix="posix-project-font-stage-") as tmp:
+            root = Path(tmp)
+            generated = root / "project-font"
+            build = root / "pkg"
+            build.mkdir()
+
+            with self.assertRaisesRegex(nk_fonts.FontImportError, "PROJECT_FONT_OUTPUT_DIR_MISSING"):
+                nk_fonts.stage_project_fonts(generated, build)
+
+            generated.mkdir()
+            expected = {}
+            for name in nk_fonts.PROJECT_FONT_PACKAGE_FILES:
+                payload = f"synthetic project font output: {name}\n".encode("ascii")
+                (generated / name).write_bytes(payload)
+                expected[name] = payload
+
+            staged = nk_fonts.stage_project_fonts(generated, build)
+            self.assertEqual(len(staged), len(nk_fonts.PROJECT_FONT_PACKAGE_FILES))
+            font_dir = build / "font"
+            self.assertEqual(
+                {name: (font_dir / name).read_bytes() for name in nk_fonts.PROJECT_FONT_PACKAGE_FILES},
+                expected,
+            )
+
+            # Missing one generated output fails closed.
+            (generated / "nkjpn.pgf").unlink()
+            with self.assertRaisesRegex(nk_fonts.FontImportError, "PROJECT_FONT_OUTPUT_INCOMPLETE"):
+                nk_fonts.stage_project_fonts(generated, build)
+            (generated / "nkjpn.pgf").write_bytes(expected["nkjpn.pgf"])
+
+            # A file at <build>/font is refused rather than overwritten.
+            bad_build = root / "bad-pkg"
+            bad_build.mkdir()
+            (bad_build / "font").write_bytes(b"not a directory")
+            with self.assertRaises(nk_fonts.FontImportError):
+                nk_fonts.stage_project_fonts(generated, bad_build)
+
+            # A symlink source is refused rather than followed.
+            if hasattr(os, "symlink"):
+                sym_build = root / "sym-pkg"
+                sym_build.mkdir()
+                outside = root / "outside.pgf"
+                outside.write_bytes(b"outside")
+                (generated / "nkjpn.pgf").unlink()
+                try:
+                    os.symlink(outside, generated / "nkjpn.pgf")
+                except OSError:
+                    pass
+                else:
+                    with self.assertRaises(nk_fonts.FontImportError):
+                        nk_fonts.stage_project_fonts(generated, sym_build)
+
+    def test_posix_makefile_wires_project_font_staging_and_leaves_android_empty(self):
+        runtime_mk = (ROOT / "mk" / "runtime_sources.mk").read_text(encoding="utf-8")
+        posix_block = runtime_mk.split("ifeq ($(NK_TARGET_OS),windows)", 1)[1].split("\nelse\n", 1)[1].split("\nendif\n", 1)[0]
+        self.assertIn("stage_project_fonts", posix_block)
+        self.assertIn("$(PROJECT_FONT_GENERATED_DIR)", posix_block)
+        self.assertIn("$(filter posix,$(NK_TARGET_OS))", posix_block)
+
+
 if __name__ == "__main__":
     unittest.main()

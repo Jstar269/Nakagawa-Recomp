@@ -884,6 +884,137 @@ class Flash0FontDirRefusalNativeTests(unittest.TestCase):
         self.assertEqual(Path(result["again"]).resolve(), project.resolve())
         self.assertFalse([text for text in result["stderr"].splitlines() if text.startswith("flash0: SR_FONTDIR")])
 
+    def test_unset_font_dir_uses_sibling_font_directory_when_present(self) -> None:
+        pkg = self.tmp / "pkg-with-fonts"
+        sibling = pkg / "font"
+        parent_font = self.tmp / "font"
+        sibling.mkdir(parents=True, exist_ok=True)
+        parent_font.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ)
+        env.pop("SR_FONTDIR", None)
+        env["SR_USER_DATA_ROOT"] = str(self.tmp / "user-data")
+        env["SR_EXE_DIR"] = str(pkg)
+        run = subprocess.run([str(self.exe)], cwd=self.tmp, env=env, capture_output=True, text=True,
+                             check=False, timeout=120)
+        self.assertEqual(run.returncode, 0, run.stderr[-4000:])
+        fields = dict(line.split("=", 1) for line in run.stdout.splitlines() if "=" in line)
+        self.assertEqual(Path(fields["PROJECT"]).resolve(), sibling.resolve())
+
+
+MODULE_FONT_ROOT_HARNESS_C = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include <wchar.h>
+#include "nk_platform.h"
+#include "hle_internal.h"
+
+bool nk_platform_get_path(NkPathType type, char *out, size_t out_size) {
+    (void)type; (void)out; (void)out_size;
+    return false;
+}
+FILE *sr_fopen_utf8(const char *path, const wchar_t *mode) {
+    (void)path; (void)mode;
+    return NULL;
+}
+int sr_utf8_env_alloc(const wchar_t *name, char **value_out, int *present_out) {
+    (void)name;
+    if (value_out) *value_out = NULL;
+    if (present_out) *present_out = 0;
+    return 1;
+}
+
+int main(void) {
+    wchar_t *root = NULL;
+    if (!sr_wide_module_font_root(&root) || !root) {
+        fprintf(stderr, "sr_wide_module_font_root failed\n");
+        return 1;
+    }
+    char *utf8 = NULL;
+    if (!sr_wide_to_utf8_alloc(root, &utf8) || !utf8) {
+        free(root);
+        fprintf(stderr, "sr_wide_to_utf8_alloc failed\n");
+        return 2;
+    }
+    printf("FONT_ROOT=%s\n", utf8);
+    free(utf8);
+    free(root);
+    return 0;
+}
+"""
+
+
+class PosixModuleFontRootTests(unittest.TestCase):
+    """POSIX sr_wide_module_font_root prefers <exe_dir>/font over <exe_dir>/../font."""
+
+    exe: Path
+    scratch: scratch_dir.TemporaryDirectory
+    tmp: Path
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if sys.platform == "win32":
+            raise unittest.SkipTest("POSIX sr_wide_module_font_root harness runs on POSIX hosts")
+        compiler = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
+        if compiler is None:
+            raise unittest.SkipTest("TOOLCHAIN_MISSING: no C compiler on PATH")
+        cls.scratch = scratch_dir.TemporaryDirectory(prefix="posix-module-font-root-")
+        cls.tmp = Path(cls.scratch.name)
+        driver = cls.tmp / "driver.c"
+        driver.write_text(MODULE_FONT_ROOT_HARNESS_C, encoding="utf-8")
+        cls.exe = cls.tmp / "font_root_test"
+        flags = ["-std=gnu11", "-w"]
+        if sys.platform == "darwin":
+            flags.append("-D_DARWIN_C_SOURCE")
+        build = subprocess.run(
+            [compiler, *flags, f"-I{ROOT}", f"-I{ROOT / 'src' / 'rt'}",
+             f"-I{ROOT / 'src' / 'core'}", f"-I{ROOT / 'src' / 'core' / 'generated'}",
+             f"-I{ROOT / 'src' / 'rt' / 'atrac3p'}", f"-I{ROOT / 'src' / 'rt' / 'atrac3p' / 'libavcodec'}",
+             f"-I{ROOT / 'src' / 'rt' / 'atrac3p' / 'libavutil'}",
+             str(driver), str(ROOT / "src" / "rt" / "hle_host.c"), "-o", str(cls.exe)],
+            capture_output=True, text=True, check=False, timeout=120,
+        )
+        if build.returncode != 0:
+            cls.scratch.cleanup()
+            raise AssertionError("module font root harness did not build: " + build.stderr[-4000:])
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if hasattr(cls, "scratch"):
+            cls.scratch.cleanup()
+
+    def _query(self, exe_dir: Path) -> Path:
+        env = dict(os.environ)
+        env.pop("SR_FONTDIR", None)
+        env["SR_EXE_DIR"] = str(exe_dir)
+        run = subprocess.run([str(self.exe)], env=env, capture_output=True, text=True,
+                             check=False, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        fields = dict(line.split("=", 1) for line in run.stdout.splitlines() if "=" in line)
+        return Path(fields["FONT_ROOT"])
+
+    def test_sibling_font_dir_wins_over_parent_font_dir(self) -> None:
+        base = self.tmp / "case-sibling"
+        exe_dir = base / "pkg"
+        sibling = exe_dir / "font"
+        parent = base / "font"
+        sibling.mkdir(parents=True)
+        parent.mkdir(parents=True)
+        self.assertEqual(self._query(exe_dir).resolve(), sibling.resolve())
+
+    def test_falls_back_to_parent_font_dir_when_sibling_is_absent(self) -> None:
+        base = self.tmp / "case-parent"
+        exe_dir = base / "pkg"
+        parent = base / "font"
+        exe_dir.mkdir(parents=True)
+        parent.mkdir(parents=True)
+        self.assertEqual(self._query(exe_dir).resolve(), parent.resolve())
+
+    def test_returns_sibling_font_dir_when_neither_exists(self) -> None:
+        base = self.tmp / "case-neither"
+        exe_dir = base / "pkg"
+        exe_dir.mkdir(parents=True)
+        self.assertEqual(self._query(exe_dir).resolve(), (exe_dir / "font").resolve())
+
 
 class Flash0FontDeviceTests(unittest.TestCase):
     build_scratch: scratch_dir.TemporaryDirectory | None = None
