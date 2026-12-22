@@ -264,6 +264,7 @@ void player_ui_test_report_copied_details(bool copied, const char *report);
 PackageHttpOpen player_ui_test_update_transport(void);
 PackageHttpOpen player_ui_test_cover_art_transport(void);
 PackageHttpOpen player_ui_test_adhoc_list_transport(void);
+bool player_ui_test_adhoc_list_no_transport(void);
 PackageHttpOpen player_ui_test_cheat_db_transport(void);
 PackageHttpOpen player_ui_test_news_transport(void);
 /* RetroAchievements (#4760): every request answered from NK_UI_TEST_ACH_DIR's files, never
@@ -411,6 +412,7 @@ static inline void player_ui_test_report_copied_details(bool copied, const char 
 static inline PackageHttpOpen player_ui_test_update_transport(void) { return NULL; }
 static inline PackageHttpOpen player_ui_test_cover_art_transport(void) { return NULL; }
 static inline PackageHttpOpen player_ui_test_adhoc_list_transport(void) { return NULL; }
+static inline bool player_ui_test_adhoc_list_no_transport(void) { return false; }
 static inline PackageHttpOpen player_ui_test_cheat_db_transport(void) { return NULL; }
 static inline PackageHttpOpen player_ui_test_news_transport(void) { return NULL; }
 static inline PlayerUiTestHttpRequest player_ui_test_achievements_transport(void) {

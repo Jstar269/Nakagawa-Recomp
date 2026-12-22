@@ -6877,6 +6877,17 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         }
         printf("\n");
     }
+    /* The page's drawn text, in one line however it wraps. */
+    if (getenv("NK_UI_TEST_PAGE_TEXT") != NULL) {
+        printf("[PLAYER_UI_TEST] page_text ");
+        for (uint32_t j = 0; j < draw_list->ncmd; ++j) {
+            const NkUiDrawCmd *cmd = &draw_list->cmd[j];
+            if (cmd->kind != NK_UI_DRAW_TEXT) continue;
+            const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
+            if (run && run->text) printf("%.*s ", (int)run->length, run->text);
+        }
+        printf("\n");
+    }
     /* Report only the visible lines of the warning, including any wrapping. */
     if (app->close_confirmation_pending) {
         for (uint32_t j = 0; j < draw_list->ncmd; ++j) {

@@ -490,7 +490,7 @@ static bool g_pseudo_report_text;
 static const char *g_online_play_host = NULL;
 /* The picker's PPSSPP list is its shipped copy (the download unavailable). */
 static bool g_online_play_list_shipped = false;
-/* Whether the build can download PPSSPP's list (#4954): Windows today, not Android or Linux. */
+/* Whether the build has a transport for PPSSPP's list (#4954). */
 static bool g_online_play_list_downloadable = true;
 /* What the card's server reads as, where a case names its own (the player's model reads it
    with nk_adhoc_relay_parse_server, unit-tested in test_nk_adhoc_relay.c). */

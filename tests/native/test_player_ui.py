@@ -5360,6 +5360,40 @@ class NativePlayerUiTests(unittest.TestCase):
                 states.append(state)
         return states
 
+    def test_next_ui_online_play_without_a_transport_uses_the_shipped_list(self) -> None:
+        """#4954: a build with no HTTPS transport names no list host on the Online play card,
+        and its picker shows the shipped list and why without asking for the live one. The same
+        steps with a transport name the host and ask."""
+        host = "metadata.ppsspp.org"
+        shipped = ("This version can't download the current server list, so it uses the list that "
+                   "came with Nakagawa.")
+        reason = "Live list unavailable: this version has no secure web connection."
+        settings = {"nickname": "Player", "nickname_asked": True}
+        consented = {**settings, "online_play": True, "online_play_server": "socom.cc",
+                     "online_play_consent": "socom.cc"}
+        prefix = "[PLAYER_UI_TEST] page_text "
+
+        def drawn(run: dict[str, object]) -> str:
+            return "\n".join(line[len(prefix):] for line in str(run["stdout"]).splitlines()
+                             if line.startswith(prefix))
+
+        for transport in (False, True):
+            with self.subTest(transport=transport):
+                env = {"NK_UI_TEST_PAGE_TEXT": "1"}
+                if not transport:
+                    env["NK_UI_TEST_ADHOC_LIST_NO_TRANSPORT"] = "1"
+                card = self.next_ui_run("online-play-settings",
+                                        ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"),
+                                        settings=settings, env_extra=env)
+                self.assertEqual(self.screens(card)[-1][0], "online_play_card", card["stdout"])
+                self.assertEqual(shipped in drawn(card), not transport, drawn(card))
+                self.assertEqual(host in drawn(card), transport, drawn(card))
+                picker = self.next_ui_run("online-play-servers", ("WAIT_MS=300",),
+                                          settings=consented, env_extra=env)
+                self.assertEqual("adhoc_list_request=" in str(picker["stdout"]), transport,
+                                 picker["stdout"])
+                self.assertEqual(reason in drawn(picker), not transport, drawn(picker))
+
     def test_next_ui_online_play_list_entry_needs_its_card(self) -> None:
         """#1139, maintainer decision of 2026-11-20: PPSSPP's downloaded server list may name
         any host, and no entry connects by itself. Here the list (the UI-test transport serving

@@ -87,10 +87,11 @@ NkAdhocListStatus nk_adhoc_list_parse(const char *text, size_t len, NkAdhocServe
 NkAdhocListStatus nk_adhoc_list_load_shipped(NkAdhocServerList *out, NkAdhocListLogFn log,
                                              void *log_context);
 
-/* Whether the live list can be downloaded: `transport`, a test's or NULL, else the player's native
- * HTTPS transport. A build without one (#4954) uses the shipped list, and its consent card and
- * picker say so instead of naming the list's host. */
-bool nk_adhoc_list_downloadable(PackageHttpOpen transport);
+/* Whether this build has a transport for the live list: `transport`, a test's or NULL, else
+ * `native`, the player's own. Without one (#4954) the shipped list is used, and the consent card
+ * and the picker say so instead of naming the list's host. It is not whether a request would
+ * succeed: a transport may still find no HTTPS library when it is first used. */
+bool nk_adhoc_list_downloadable(PackageHttpOpen transport, PackageHttpOpen native);
 
 /* Downloads and reads the live list. online_play_on is the user's Online play setting: false
  * returns NK_ADHOC_LIST_OFF before any transport is touched. A NULL transport selects the player's
