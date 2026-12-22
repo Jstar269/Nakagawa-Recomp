@@ -84,7 +84,7 @@ typedef enum {
 
 /* The player tier on the title page's compatibility chip (#1297): the words
    players know from other compatibility lists. NONE draws no chip, for a
-   title no one has tried. */
+   result without a tier. */
 typedef enum {
     PLAYER_UI_TIER_NONE = 0,
     PLAYER_UI_TIER_WONT_BOOT,
@@ -348,7 +348,8 @@ typedef struct {
     const char *library_status;
     const char *library_status_detail;
     /* What to expect on this PC, in plain words, and the known issues as one
-       sentence (empty when there are none) (#1297). */
+       sentence (empty when there are none) (#1297). NULL words, no known issues and no tier:
+       nothing is known about the game, and its page has no What to expect card (#4320). */
     const char *compatibility_expect;
     const char *compatibility_known_issues;
     /* The docs/COMPATIBILITY.md category, for the developer view only: NULL

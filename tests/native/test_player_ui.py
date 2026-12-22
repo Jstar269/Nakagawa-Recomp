@@ -348,10 +348,12 @@ def synthetic_art_iso(
 def write_large_library(scratch: Path, data: Path, count: int,
                         first_title_name: str | None = None,
                         first_disc_id: str | None = None,
-                        missing_sources: tuple[int, ...] = ()) -> None:
+                        missing_sources: tuple[int, ...] = (),
+                        first_fields: dict[str, object] | None = None) -> None:
     """A saved library of `count` experimental titles, each on its own synthetic
     disc with its own one-pixel ICON0.PNG, in the player's data folder `data`.
-    The first title can have a specific name and disc ID for compatibility checks."""
+    The first title can have a specific name and disc ID for compatibility checks, and other
+    saved fields (`first_fields`), such as the status a launch leaves."""
     discs = scratch / "large-library"
     discs.mkdir()
     games = []
@@ -369,6 +371,7 @@ def write_large_library(scratch: Path, data: Path, count: int,
                            else f"Synthetic title {index}"),
             "iso_path": str(iso), "title_id": f"experimental-{disc_id.lower()}",
             "is_experimental": True, "selected_executable": "EBOOT.BIN",
+            **((first_fields or {}) if index == 0 else {}),
         })
     data.mkdir(parents=True)
     (data / "library.json").write_text(
@@ -2379,6 +2382,7 @@ class NativePlayerUiTests(unittest.TestCase):
         library_first_title_name: str | None = None,
         library_first_disc_id: str | None = None,
         library_missing_sources: tuple[int, ...] = (),
+        library_first_fields: dict[str, object] | None = None,
         dedicated_data_root: bool = False,
         settings: dict[str, object] | None = None,
         package_built_by: str | None = None,
@@ -2683,6 +2687,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     library_first_title_name,
                     library_first_disc_id,
                     library_missing_sources,
+                    library_first_fields,
                 )
             if settings is not None:
                 # A settings.json saved before this run, where the player reads it.
@@ -13446,12 +13451,13 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual((card.get("kind"), card.get("add")), (kind, "1"), card)
 
     def test_focus_disc_reports_are_distinct_from_untested_games(self) -> None:
-        """#4320: use the real library and title models with synthetic, unbuilt discs."""
+        """#4320: use the real library and title models with synthetic, unbuilt discs. A game
+        nothing is known about has no words at all: its page shows no What to expect card."""
         for disc, evidence in (
             ("ULUS10390", "Bespin"), ("ULUS-10390", "Bespin"),
             ("UCUS98744", "tutorial"), ("UCUS-98744", "tutorial"),
             ("UCUS98701", "Story Mode"), ("UCUS-98701", "Story Mode"),
-            ("SCAL00000", "No one has tried"),
+            ("SCAL00000", None),
         ):
             with self.subTest(disc=disc):
                 run = self.run_player(
@@ -13460,11 +13466,36 @@ class NativePlayerUiTests(unittest.TestCase):
                 )
                 frames = run["frames"]
                 assert isinstance(frames, list)
-                self.assertIn(evidence, frames[-1]["next_expect"].replace("_", " "))
+                expect = frames[-1]["next_expect"].replace("_", " ")
+                if evidence is None:
+                    self.assertEqual(expect, "none")
+                else:
+                    self.assertIn(evidence, expect)
                 statuses = re.findall(r"next_ui_library_status index=0 status=([^\r\n]+)",
                                       str(run["stdout"]))
                 self.assertTrue(statuses)
                 self.assertEqual("Untested" in statuses, disc == "SCAL00000", statuses)
+
+    def test_an_unrecorded_game_has_words_only_once_it_has_started(self) -> None:
+        """#4320: with no compatibility record, a game the player has seen start keeps its What to
+        expect words, and one it has not has none, imported as experimental or not."""
+        identified, boots = 1, 4  # NkGameSupportStatus (src/core/nk_types.h)
+        started = "This game starts, but no one has checked how far it plays. It may stop early."
+        boundary = "Starts, then stops at a part Nakagawa does not support yet."
+        for fields, expect in (
+            ({"status": boots}, started),
+            ({"status": identified}, "none"),
+            ({"status": boots, "is_experimental": False}, boundary),
+            ({"status": identified, "is_experimental": False}, "none"),
+        ):
+            with self.subTest(fields=fields):
+                run = self.run_player(
+                    "library", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=100"),
+                    library_titles=1, library_first_fields=fields, wait_background=True,
+                )
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual(frames[-1]["next_expect"].replace("_", " "), expect)
 
     def test_compatibility_records_carry_a_player_tier(self) -> None:
         """#1297, #4320: recorded Experimental results have no tier. Tennis is Playable.
