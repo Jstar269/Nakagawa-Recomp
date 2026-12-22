@@ -395,6 +395,8 @@ python3 tools/stage_install.py --portable-tar "$OUT/nakagawa-recomp-$VERSION-lin
   --artifact-reference "$REFERENCE" --approved-bundle "$BUNDLE"
 ```
 
+Sign its checksum file, `nakagawa-recomp-<version>-linux-x64.tar.gz.sha256`, twice as for the ZIP ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md#sign-a-release)) and attach `nakagawa-recomp-<version>-linux-x64.tar.gz.sha256.minisig` and `nakagawa-recomp-<version>-linux-x64.tar.gz.sha256.minisig2` beside it: the Linux player downloads and installs an update only under both signatures, as the Windows player does ([#5102](https://github.com/Jstar269/Nakagawa-Recomp/issues/5102)).
+
 `--archive-stage` and `--zip-stage` are the same option. The checks are the ZIP's: `SHA256SUMS.txt` is rewritten, the runtime manifest in `bin/` is verified, links, special files and `.git` are refused, and the closed archive is audited against the reference before it gets its final name. Every entry sits under one folder named after the archive (`nakagawa-recomp-<version>-linux-x64/`), so unpacking it never spreads files into the current folder; each folder has its own entry. Entries are PAX, in ordinal path order, owned by user and group 0 with no names, dated `SOURCE_DATE_EPOCH`, with mode 0755 for folders and for files that have an execute bit in the stage and 0644 for the rest; the gzip stream carries no file name and time 0. The audit holds the archive to that form: it reads the gzip stream through its CRC-32 and length trailer and refuses anything after it, and it refuses a folder that is not 0755, a file that is neither 0644 nor 0755, and a `bin/nakagawa_player` that is not 0755. An output name that is a link to another file name is refused (`PORTABLE_TAR_ALIAS`), because the top-level folder is named after the file the archive lands in. Write it on a Linux file system: on Windows the tool refuses (`PORTABLE_TAR_MODE_UNKNOWN`), because the stage's execute bits are not known there. `python tools/publish_audit.py --artifact <archive> --artifact-reference <pins>` repeats the audit on a downloaded copy.
 
 The two Linux jobs run only on a dispatch from `main` for a frozen candidate. Both passed on the dispatch at `dcb62d987` on 2026-12-21 ([run 50882838657](https://github.com/Jstar269/nakagawa-recomp/actions/runs/50882838657)). The start check runs the staged folder with offscreen and dummy drivers, so it shows no window, sound or controller; the packed archive has its own check [below](#start-the-finished-linux-archive). A failure in a later run is a defect in the job, not a reason to skip it. Without `--approved-bundle` the reference must be a separately approved pin map (the `nakagawa-release-artifact-reference` JSON above). The Linux archive has no `production_smoke` binary.
@@ -702,7 +704,8 @@ the Linux archive, add its `.tar.gz` and `.tar.gz.sha256` files as well (see
 
 For Android, add `$Apk` and `"$Apk.sha256"`, where `$Apk` names the signed Android package.
 Check the list before signing the checksums. Check it again with `"$Zip.sha256.minisig"` and
-`"$Zip.sha256.minisig2"` and, for Android, `"$Apk.sha256.minisig"` and `"$Apk.sha256.minisig2"`.
+`"$Zip.sha256.minisig2"`, for the Linux archive its `.tar.gz.sha256.minisig` and `.tar.gz.sha256.minisig2`,
+and, for Android, `"$Apk.sha256.minisig"` and `"$Apk.sha256.minisig2"`.
 Do both checks before attaching files to a release. The check validates names only.
 `tools/test_stage_install.py` keeps the rule from drifting.
 
