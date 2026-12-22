@@ -34,7 +34,7 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    matching title or disc ID is not evidence that two different revisions of the image match.
 
    Until the package is copied over, the game's page on Android shows no build button and instead tells you to
-   build for Android on a PC and copy the package to the device. Build the package on your PC in step 3 and
+   build for Android on a computer and copy the package to the device. Build the package on your PC in step 3 and
    copy it over in step 4.
 3. **Build on the PC.** On a desktop Nakagawa build that offers Android export, open the game's page and choose
    **Build for Android (Experimental)** if it is offered. Choose **Choose APK**, select the same APK you
@@ -540,9 +540,11 @@ uncompressed archive of exactly their files, the same bytes every time for the s
 from the PC). On the game's page the app's **Choose exported file** reads it through Android's own file picker
 (`ACTION_OPEN_DOCUMENT`: no storage permission and no network), copies it to private storage with the checked
 copy a picked disc image gets, and unpacks it into `files/package-import/`. Import then runs unchanged on what
-was unpacked. If the PC cannot write the file (a link or an odd file name in the package), the build says
-`ANDROID_FILE_SKIPPED` and the two folders are still the export. This route is Experimental, like the rest of
-the Android build route; the picker round trip on a device is unverified until a device result is recorded here.
+was unpacked. A disc image picked here (ISO, CSO, ZSO or CHD, told by its content) is refused with a line that
+says it is the disc and that the file comes from **Build for Android** on a computer; nothing is added. If the PC
+cannot write the file (a link or an odd file name in the package), the build says `ANDROID_FILE_SKIPPED` and the two
+folders are still the export. This route is Experimental, like the rest of the Android build route; the picker round
+trip on a device is unverified until a device result is recorded here.
 
 The file is read as untrusted input. All integers are little-endian.
 
