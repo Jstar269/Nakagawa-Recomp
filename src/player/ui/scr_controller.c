@@ -88,7 +88,7 @@ static void controller_glyph(NkUi *ui, const PlayerUiControllerModel *model, siz
     nk_ui_end_container(ui);
 }
 
-/* A control's name and its end: the longest, "L Trigger (L1)", has 14 characters. */
+/* A control's name and its end: the longest, "L trigger (L1)", has 14 characters. */
 #define PAD_NAME_CAP 64u
 /* A name on two lines is a label, not a paragraph: set at 16 px a line, the two are no taller
    than the 34 px button beside them, and at 150 % text a page whose six rows with a name of

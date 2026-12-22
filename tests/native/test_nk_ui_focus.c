@@ -987,6 +987,141 @@ static int test_place_follows_a_moved_focus(void) {
     return 1;
 }
 
+/* #4521: a card's buttons bring the card into view with them. The page (300) is 200 px tall
+   and scrolled to 400 of its 1000; the card (500) starts above the page's edge and its two
+   buttons (501, 502) are on screen. Card and button edges are in the page's viewport. An
+   inner list (301), when it is there, is taller than the page and holds the buttons. */
+typedef struct {
+    float card_top, card_bottom;
+    float button_top, button_h;
+    bool inner;
+} ContextPage;
+
+static const ContextPage k_context_page = {-100.0f, 60.0f, 20.0f, 40.0f, false};
+static ContextPage g_context_page;
+
+static bool context_rect(void *user, NkUiId id, NkUiRect *rect) {
+    const ContextPage *p = &g_context_page;
+    (void)user;
+    switch (id) {
+        case 300u: *rect = (NkUiRect){0.0f, 0.0f, 600.0f, 200.0f}; return true;
+        case 301u: *rect = (NkUiRect){0.0f, -100.0f, 600.0f, 400.0f}; return p->inner;
+        case 500u: *rect = (NkUiRect){0.0f, p->card_top, 600.0f, p->card_bottom - p->card_top}; return true;
+        case 501u: *rect = (NkUiRect){10.0f, p->button_top, 150.0f, p->button_h}; return true;
+        case 502u: *rect = (NkUiRect){170.0f, p->button_top, 150.0f, p->button_h}; return true;
+        case 503u: *rect = (NkUiRect){10.0f, 150.0f, 150.0f, 40.0f}; return true;
+        default: return false;
+    }
+}
+
+static bool context_scroll(void *user, NkUiId id, float *scroll_y, float *content_h) {
+    (void)user;
+    if (id != 300u && id != 301u) return false;
+    *scroll_y = id == 300u ? 400.0f : 0.0f;
+    *content_h = id == 300u ? 1000.0f : 400.0f;
+    return true;
+}
+
+static void context_frame(NkUiFocusGraph *g, bool named) {
+    const ContextPage *p = &g_context_page;
+    NkUiFocusScroller page = {300u, {0.0f, 0.0f, 600.0f, 200.0f}, 0.0f, 400.0f, 600.0f, 1000.0f, 0u};
+    NkUiFocusScroller list = {301u, {0.0f, -100.0f, 600.0f, 400.0f}, 0.0f, 0.0f, 600.0f, 400.0f, 300u};
+    NkUiId in = p->inner ? 301u : 300u;
+    nk_ui_focus_begin_frame(g);
+    (void)nk_ui_focus_register_scroller(g, &page);
+    if (p->inner) (void)nk_ui_focus_register_scroller(g, &list);
+    reg(g, 501u, 10.0f, p->button_top, 150.0f, p->button_h, NK_UI_FOCUS_DEFAULT, NK_UI_SCOPE_ROOT, in);
+    reg(g, 502u, 170.0f, p->button_top, 150.0f, p->button_h, 0u, NK_UI_SCOPE_ROOT, in);
+    reg(g, 503u, 10.0f, 150.0f, 150.0f, 40.0f, 0u, NK_UI_SCOPE_ROOT, 300u);
+    if (named) {
+        (void)nk_ui_focus_reveal_with(g, 501u, 500u);
+        (void)nk_ui_focus_reveal_with(g, 502u, 500u);
+    }
+    nk_ui_focus_place(g, context_rect, context_scroll, NULL);
+    nk_ui_focus_end_frame(g);
+}
+
+/* Lays out `page`, moves focus from the control under the card to its first button and returns
+   where that scrolls the page: -1 for no scroll. */
+static float context_move(NkUiFocusGraph *g, ContextPage page, bool named) {
+    NkUiFocusScrollRequest r;
+    float to = -1.0f;
+    g_context_page = page;
+    context_frame(g, named);
+    if (!nk_ui_focus_set(g, 503u) || nk_ui_focus_move(g, NK_UI_DIR_UP) != 501u) return -2.0f;
+    while (nk_ui_focus_take_scroll(g, &r)) {
+        if (r.scroller == 300u) to = r.scroll_y;
+    }
+    return to;
+}
+
+static int test_focus_shows_its_context(void) {
+    NkUiFocusGraph *g = nk_ui_focus_graph_create();
+    NkUiFocusScrollRequest r;
+    ContextPage page = k_context_page;
+    CHECK(g != NULL, "create graph");
+    CHECK(context_move(g, page, true) == 300.0f, "the page scrolls up to the card's top");
+    CHECK(nk_ui_focus_move(g, NK_UI_DIR_RIGHT) == 502u &&
+              nk_ui_focus_take_scroll(g, &r) && r.scroll_y == 300.0f,
+          "the second button shows the card too");
+    CHECK(context_move(g, page, false) == -1.0f,
+          "a frame that names no context, after one that did, needs no scroll");
+    /* A card taller than the page: the button stays whole with as much of the card above it
+       as fits, its foot at the page's edge, room for the ring included. */
+    page.card_top = -400.0f;
+    CHECK(context_move(g, page, true) == 260.0f,
+          "a tall card shows its last 200 px, the button among them");
+    nk_ui_focus_set_reveal_margin(g, 5.0f);
+    CHECK(context_move(g, page, true) == 265.0f, "a tall card leaves room for the ring");
+    nk_ui_focus_set_reveal_margin(g, 0.0f);
+    page.card_top = -80.0f;
+    page.card_bottom = 240.0f;
+    CHECK(context_move(g, page, true) == 320.0f, "the card's part below the button gives way first");
+    page.card_top = -400.0f;
+    page.card_bottom = 270.0f;
+    page.button_h = 250.0f;
+    CHECK(context_move(g, page, true) == 420.0f, "a button taller than the page shows its top");
+    /* In a list taller than the page around it, the page still shows the button whole. */
+    page = k_context_page;
+    page.inner = true;
+    page.button_top = 180.0f;
+    page.card_bottom = 220.0f;
+    g_context_page = page;
+    context_frame(g, true);
+    CHECK(nk_ui_focus_set(g, 501u) && nk_ui_focus_take_scroll(g, &r) && r.scroller == 300u &&
+              r.scroll_y == 420.0f,
+          "a nested list's button is whole in the page around the list");
+    CHECK(!nk_ui_focus_reveal_with(g, 999u, 500u) && !nk_ui_focus_reveal_with(g, 501u, 501u),
+          "a context needs a registered entry other than itself");
+    nk_ui_focus_graph_destroy(g);
+    return 1;
+}
+
+/* A press must not scroll the card into view: the button would leave the held pointer and the
+   release would land elsewhere. A control whole in view counts as shown, whatever its card. */
+static int test_press_leaves_the_context(void) {
+    NkUiFocusGraph *g = nk_ui_focus_graph_create();
+    NkUiFocusScrollRequest r;
+    int frame;
+    CHECK(g != NULL, "create graph");
+    g_context_page = k_context_page;
+    context_frame(g, true);
+    CHECK(nk_ui_focus_press(g, 502u) && nk_ui_focus_current(g) == 502u, "a press focuses the button");
+    for (frame = 0; frame < 4; ++frame) {
+        CHECK(!nk_ui_focus_take_scroll(g, &r), "a press on a button in view scrolls nothing");
+        context_frame(g, true);
+    }
+    /* The page grows by 220 px above the button, which the last frame showed whole. */
+    g_context_page.card_top += 220.0f;
+    g_context_page.card_bottom += 220.0f;
+    g_context_page.button_top += 220.0f;
+    context_frame(g, true);
+    CHECK(nk_ui_focus_take_scroll(g, &r) && r.scroller == 300u && r.scroll_y == 480.0f,
+          "a button that was in view under a hidden card top is followed");
+    nk_ui_focus_graph_destroy(g);
+    return 1;
+}
+
 static int test_scroll_into_view(void) {
     NkUiFocusGraph *g = nk_ui_focus_graph_create();
     NkUiFocusScrollRequest r;
@@ -1481,6 +1616,30 @@ static int test_prompt_style_follows_device(void) {
           "with every pad gone the keyboard and mouse glyphs return");
     CHECK(nk_ui_input_pad_prompt_style(&in) == NK_UI_PROMPT_NEUTRAL,
           "with every pad gone controller bindings are shown by position again");
+    /* #5091: the pad every page names a controller's buttons for. Two pads with the keyboard
+       used last: the one connected last. The pad used last gone: the newest still there. */
+    (void)nk_ui_input_device_change(&in, 7, NK_UI_PAD_LETTERS_A_SOUTH, true, ev, 4);
+    (void)nk_ui_input_device_change(&in, 9, NK_UI_PAD_SHAPES, true, ev, 4);
+    (void)nk_ui_input_button(&in, NK_UI_BTN_CONFIRM, true, NK_UI_DEVICE_KEYBOARD_MOUSE,
+                             NK_UI_PAD_KEYBOARD, 3.0, ev, 4);
+    (void)nk_ui_input_button(&in, NK_UI_BTN_CONFIRM, false, NK_UI_DEVICE_KEYBOARD_MOUSE,
+                             NK_UI_PAD_KEYBOARD, 3.1, ev, 4);
+    CHECK(nk_ui_input_pad_family(&in) == NK_UI_PAD_SHAPES &&
+              nk_ui_input_pad_prompt_style(&in) == NK_UI_PROMPT_SHAPES,
+          "two pads, the keyboard last: the pad connected last is the one named");
+    (void)nk_ui_input_button(&in, NK_UI_BTN_UP, true, 7, NK_UI_PAD_LETTERS_A_SOUTH, 3.2, ev, 4);
+    (void)nk_ui_input_button(&in, NK_UI_BTN_UP, false, 7, NK_UI_PAD_LETTERS_A_SOUTH, 3.3, ev, 4);
+    CHECK(nk_ui_input_pad_family(&in) == NK_UI_PAD_LETTERS_A_SOUTH,
+          "two pads, the older one used last: it is the one named");
+    (void)nk_ui_input_button(&in, NK_UI_BTN_UP, true, 9, NK_UI_PAD_SHAPES, 4.0, ev, 4);
+    (void)nk_ui_input_button(&in, NK_UI_BTN_UP, false, 9, NK_UI_PAD_SHAPES, 4.1, ev, 4);
+    (void)nk_ui_input_device_change(&in, 9, NK_UI_PAD_SHAPES, false, ev, 4);
+    CHECK(nk_ui_input_pad_family(&in) == NK_UI_PAD_LETTERS_A_SOUTH,
+          "the pad used last gone, the newest pad still there is the one named");
+    (void)nk_ui_input_device_change(&in, 7, NK_UI_PAD_LETTERS_A_SOUTH, false, ev, 4);
+    CHECK(nk_ui_input_pad_family(&in) == NK_UI_PAD_NEUTRAL &&
+              nk_ui_input_pad_family(NULL) == NK_UI_PAD_NEUTRAL,
+          "with no pad, no pad family is named");
     return 1;
 }
 
@@ -2784,6 +2943,7 @@ int main(int argc, char **argv) {
     if (!test_grid() || !test_no_default_entry() || !test_owns_horizontal() ||
         !test_pointer_only_and_named_neighbours() || !test_named_beside() ||
         !test_ragged_row() || !test_scroll_into_view() || !test_scroll_into_view_shows_the_ring() ||
+        !test_focus_shows_its_context() || !test_press_leaves_the_context() ||
         !test_place_follows_the_layout() || !test_place_follows_a_moved_focus() ||
         !test_nested_scrollers() || !test_scroller_showing_no_control() ||
         !test_move_to_the_first_control_shows_the_top() ||
