@@ -1648,7 +1648,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_UPDATE_TITLE_NOT_AVAILABLE "Not available here"
 #define NK_UI_EN_UPDATE_CHECK_UNSUPPORTED_BODY "Nakagawa can't check for updates on this device yet. The release page on GitHub " "lists every version."
 #define NK_UI_EN_UPDATE_TRANSPORT_MISSING_TITLE "libcurl is missing"
-#define NK_UI_EN_UPDATE_TRANSPORT_MISSING_BODY "Nakagawa reaches GitHub through this device's libcurl and couldn't load it. " "Install libcurl from your system's packages, then try again. The release page " "on GitHub lists every version."
+#define NK_UI_EN_UPDATE_TRANSPORT_MISSING_BODY "Nakagawa reaches GitHub through this device's libcurl and couldn't load it. " "Install libcurl from your system's packages, then restart Nakagawa. The release page " "on GitHub lists every version."
 #define NK_UI_EN_UPDATE_TRANSPORT_LOCAL_CURL_TITLE "Found libcurl beside Nakagawa"
 #define NK_UI_EN_UPDATE_TRANSPORT_LOCAL_CURL_BODY "Nakagawa stopped the update check because a libcurl file is beside the executable. " "Remove that copy, install libcurl from your system's packages if needed, and restart Nakagawa."
 #define NK_UI_EN_UPDATE_REDIRECT_REJECTED_BODY "GitHub sent Nakagawa to a host it doesn't use for updates, so it stopped. " "Nothing was downloaded."
