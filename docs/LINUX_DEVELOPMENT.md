@@ -39,7 +39,7 @@ Install with `sudo apt update && sudo apt install`:
   ([`CONTRIBUTING.md`](../CONTRIBUTING.md#dependencies)) in it.
 - `libvulkan-dev`, `vulkan-tools` (Vulkan headers and tools). `glslc` is needed only to regenerate
   the embedded shaders (the opt-in `make shaders` target). The committed shaders record the Vulkan
-  SDK 1.4.363.0 `glslc` (`GLSLC_RELEASE` in `tools/shader_embed.py`), and
+  SDK 1.4.370.0 `glslc` (`GLSLC_RELEASE` in `tools/shader_embed.py`), and
   `make shader-repro-verify` checks them byte for byte only with that `glslc`; any other is a SKIP.
 - The development packages SDL3 needs to open a window, play sound and find controllers on a
   desktop, installed before SDL3 is built from source (the release job's list, in
