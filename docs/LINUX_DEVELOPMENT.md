@@ -224,14 +224,21 @@ rebuild with SDL3_ttf installed.
   `$HOME/.steam/steam`. Exit Steam first. The player checks `$HOME/.steam/steam.pid`; a missing
   PID file is treated as closed, while a live PID or an unreadable or malformed file blocks the
   write. Steam shortcuts and artwork stay in that user's Steam account folders.
-- **Check for updates** works on Windows only for now, and so do downloading and installing an
-  update. On Linux the check stops at once (`UPDATE_PLATFORM_UNSUPPORTED`) and says that the release
-  page on GitHub lists every version.
+- **Check for updates** and **Download** reach GitHub through the system's libcurl
+  (`libcurl.so.4`, or Debian's `libcurl-gnutls.so.4`), which the player loads when the first
+  request is made. The player uses standard system library directories and refuses requests if
+  a libcurl file with either name is beside its executable. Nothing links it and no build step
+  needs it. Without it the player starts as
+  usual, and the Updates page shows a "libcurl is missing" card (`UPDATE_TRANSPORT_MISSING`) with
+  the release page link. **Download** checks the release's `linux-x64.tar.gz` against its signed
+  SHA-256 and keeps it in the data folder's `downloads` folder. Experimental until it has
+  run on a real Linux desktop ([`SETUP.md`](SETUP.md#network-use) has the request and its limits).
+- **Download cover art**, the Online play server list, **Download cheat database** and **Show news**
+  use the same libcurl transport, each only after its own switch or button. RetroAchievements stays on Windows.
 - The launcher does not bring the game window to the front: X11 and Wayland leave focus to the
   window manager.
-- **Install** of a checked update is built for Linux x86-64 too (Experimental until it has run on a real
-  Linux desktop, [#5102](https://github.com/Jstar269/Nakagawa-Recomp/issues/5102)), for when the check and
-  download reach Linux. It unpacks the release's `linux-x64.tar.gz` with the system's tar, `/usr/bin/tar` or
+- **Install** of a downloaded update works on Linux x86-64 too (Experimental until it has run on a real
+  Linux desktop, [#5102](https://github.com/Jstar269/Nakagawa-Recomp/issues/5102)). It unpacks the release's `linux-x64.tar.gz` with the system's tar, `/usr/bin/tar` or
   else `/bin/tar` (never one found on `PATH`), into a new folder beside the running copy, and tells you to
   start `bin/nakagawa_player` from there. The running copy is not touched. Without tar the page says so
   (`UPDATE_UNPACK_UNAVAILABLE`); install it from your system's packages, or unpack the archive yourself.

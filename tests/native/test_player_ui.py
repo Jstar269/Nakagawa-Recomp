@@ -1716,7 +1716,9 @@ class PlayerUiDesignTokenTests(unittest.TestCase):
 
         widgets = _c_code("src/ui/nk_ui_widgets.c")
         tile = _c_function_body(widgets, "nk_ui_tile")
-        disc = re.search(r"spec->disc_id,\s*NK_UI_TYPE_LABEL_S,\s*theme->(\w+)\)", tile)
+        disc = re.search(r"NkUiTextStyle id_style\s*=\s*nk_ui_type\(NK_UI_TYPE_LABEL_S,\s*theme->(\w+)\)", tile)
+        self.assertRegex(tile, r"nk_ui_text\(ui, nk_ui_child_id\(id, 10u\),\s*"
+                               r"nk_ui_text_clamp\(ui, spec->disc_id, &id_style,[^,]+,\s*1\), &id_style\)")
         card = re.search(r"style = nk_ui_fill\((.*?),\s*focused \|\|", tile, re.S)
         caption = re.search(r"placeholder, NK_UI_TYPE_MICRO,\s*theme->(\w+)\)",
                             _c_function_body(widgets, "nk_ui_art_content"))
@@ -1869,7 +1871,7 @@ class LaunchMusicTimingTests(unittest.TestCase):
             assert_launch_waits_for_the_music(self, stdout)
 
 
-UPDATE_RELEASES_URL = "https://api.github.com/repos/Jstar269/nakagawa-recomp/releases?per_page=10"
+UPDATE_RELEASES_URL = "https://api.github.com/repos/Jstar269/nakagawa-recomp/releases/latest"
 UPDATE_DOWNLOAD_PREFIX = "https://github.com/Jstar269/nakagawa-recomp/releases/download/"
 # The most one update step (check, download, install) may take in a WAIT_UPDATE step. A
 # ceiling, not a sleep: the script moves on as soon as the phase is reached.
@@ -2177,8 +2179,8 @@ def write_update_fixture(
 ) -> None:
     """Synthetic GitHub answers for Check for updates, as the regression build's
     transport reads them from NK_UI_TEST_UPDATE_DIR: releases.json for
-    the Releases API, then each asset by its file name. On Windows the ZIP has the
-    release ZIP's layout (bin/nakagawa_player.exe and SHA256SUMS.txt); elsewhere the
+    the Releases API's latest release, then each asset by its file name. On Windows the ZIP
+    has the release ZIP's layout (bin/nakagawa_player.exe and SHA256SUMS.txt); elsewhere the
     .tar.gz has the Linux archive's (one folder named after it, holding the program
     bin/nakagawa_player and SHA256SUMS.txt, #5102). Fixed dates keep one release's files
     the same bytes in every run. The checksum file is signed
@@ -2271,7 +2273,8 @@ def write_update_fixture(
         release["assets"].append(  # type: ignore[union-attr]
             {"name": f"{name}.sha256.minisig2", "size": len(signature_pq), "state": "uploaded",
              "browser_download_url": f"{UPDATE_DOWNLOAD_PREFIX}{tag}/{name}.sha256.minisig2"})
-    (folder / "releases.json").write_text(json.dumps([release]), encoding="utf-8")
+    # One release, not a list: what "releases/latest" answers with.
+    (folder / "releases.json").write_text(json.dumps(release), encoding="utf-8")
 
 
 def update_report(stdout: str) -> tuple[list[dict[str, str]], list[str]]:

@@ -1406,9 +1406,9 @@ _WINDOWS_INSTALLER_STEPS = {
 # runtime-object compile gate.
 _WINDOWS_EVERY_PART = (
     "Check out repository",
-    "Set up Windows CPython 3.15.2",
+    "Set up Windows CPython 3.15.3",
     "Set up MSYS2 UCRT64",
-    "Pin the Windows Python toolchain (CPython 3.15.2)",
+    "Pin the Windows Python toolchain (CPython 3.15.3)",
     "Verify default and override compiler resolution",
     "Compute the persisted compiler cache key",
     "Restore the persisted compiler cache",
@@ -1778,15 +1778,15 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
         self.assertIn(".PHONY: $(PUBLIC_TARGETS) $(INTERNAL_TARGETS)", targets)
 
     def test_windows_runtime_pins_windows_cpython_315_for_tools_and_make(self) -> None:
-        setup_name = "Set up Windows CPython 3.15.2"
+        setup_name = "Set up Windows CPython 3.15.3"
         setup = "\n".join(_required(self.steps[setup_name], f"workflow step {setup_name!r} is missing"))
-        self.assertIn('python-version: "3.15.2"', setup)
-        pin_name = "Pin the Windows Python toolchain (CPython 3.15.2)"
+        self.assertIn('python-version: "3.15.3"', setup)
+        pin_name = "Pin the Windows Python toolchain (CPython 3.15.3)"
         pin = "\n".join(_required(self.steps[pin_name], f"workflow step {pin_name!r} is missing"))
         self.assertIn("shell: pwsh", pin)
         self.assertIn("steps.windows-cpython.outputs.python-path", pin)
         self.assertIn('"PYTHON=$pythonPath`n"', pin)
-        self.assertIn("MSYS2 still ships Python 3.14.8", "\n".join(self.block))
+        self.assertIn("MSYS2 still ships Python 3.14.11", "\n".join(self.block))
         self.assertIn('cygpath -u "$PYTHON"', "\n".join(self.block))
 
     def test_native_core_tests_find_git_for_the_git_clean_check(self) -> None:
@@ -3655,7 +3655,7 @@ class PublicExportJobTests(unittest.TestCase):
         self.assertEqual(export.count('echo "a publication gate failed before the candidate audit ran" >&2'), 3)
         job = "\n".join(self.blocks["public_export"])
         self.assertIn("fetch-depth: 0", job)
-        self.assertIn('python-version: "3.15.2"', job)
+        self.assertIn('python-version: "3.15.3"', job)
 
     def test_public_export_job_is_ungated_by_path(self) -> None:
         block = self.blocks["public_export"]
@@ -3712,7 +3712,7 @@ class PublicExportJobTests(unittest.TestCase):
         checkout = [line.strip() for line in _ci_step(block, "Check out repository") or [] if line.strip()]
         self.assertEqual(checkout[-2:], ["with:", "persist-credentials: false"])
         self.assertNotIn("fetch-depth: 0", "\n".join(block))
-        self.assertIn('          python-version: "3.15.2"', _ci_step(block, "Set up Python") or [])
+        self.assertIn('          python-version: "3.15.3"', _ci_step(block, "Set up Python") or [])
         # The same runner as public_export: the classifier's 26.04 choice.
         self.assertIn(f"    runs-on: {SELF_HOSTED_RUNS_ON_2604}", block)
         self.assertNotIn("security_publication", "\n".join(block))
@@ -5156,7 +5156,7 @@ class TrustedAttestationRouteTests(unittest.TestCase):
         install_name = "Install SDL3 from the Windows prerequisite lock"
         install_index = _ci_step_index(job, install_name)
         self.assertLess(_ci_step_index(job, setup_name), install_index)
-        self.assertLess(_ci_step_index(job, "Pin the Windows Python toolchain (CPython 3.15.2)"), install_index)
+        self.assertLess(_ci_step_index(job, "Pin the Windows Python toolchain (CPython 3.15.3)"), install_index)
         self.assertLess(install_index, _ci_step_index(job, "Build the candidate player and synthetic smoke binaries"))
         setup = _named_step("\n".join(job), setup_name)
         fields = _step_fields(setup)

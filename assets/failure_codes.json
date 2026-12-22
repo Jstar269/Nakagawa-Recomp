@@ -2220,6 +2220,12 @@
         "player"
       ]
     },
+    "UPDATE_TRANSPORT_MISSING": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
     "UPDATE_UNPACK_FAILED": {
       "stage": "host",
       "in": [
