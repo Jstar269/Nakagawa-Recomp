@@ -308,15 +308,25 @@ void nk_overlay_host_destroy(NkOverlayHost *host) {
     free(host);
 }
 
-/* Tells the input model of a pad the game's input has open, the way it would have heard of it. */
-static void host_note_pad(NkOverlayHost *host, SDL_JoystickID id) {
-    SDL_Event added;
+/* Tells the input model that the game's input has a pad open (SDL_EVENT_GAMEPAD_ADDED) or no
+   longer does (SDL_EVENT_GAMEPAD_REMOVED), the way it would have heard of it. */
+static void host_note_pad(NkOverlayHost *host, Uint32 type, SDL_JoystickID id) {
+    SDL_Event change;
     NkUiEvent ignored[4];
-    memset(&added, 0, sizeof(added));
-    added.type = SDL_EVENT_GAMEPAD_ADDED;
-    added.gdevice.which = id;
-    (void)nk_ui_sdl_input_translate(&host->input, &added, (double)SDL_GetTicksNS() / 1e9,
+    memset(&change, 0, sizeof(change));
+    change.type = type;
+    change.gdevice.which = id;
+    (void)nk_ui_sdl_input_translate(&host->input, &change, (double)SDL_GetTicksNS() / 1e9,
                                     ignored, sizeof(ignored) / sizeof(ignored[0]));
+}
+
+/* Takes each pad the game's input has closed off the input model's list. SDL sends neither a
+   removed event nor the release of a held button for a pad that is closed but still connected. */
+static void host_drop_closed_pads(NkOverlayHost *host) {
+    for (size_t k = host->input.input.pad_count; k > 0u; --k) {
+        const SDL_JoystickID id = (SDL_JoystickID)host->input.input.pad_ids[k - 1u];
+        if (SDL_GetGamepadFromID(id) == NULL) host_note_pad(host, SDL_EVENT_GAMEPAD_REMOVED, id);
+    }
 }
 
 /* Tells the input model of each pad the game's input has open that it does not list yet,
@@ -330,7 +340,7 @@ static void host_note_opened_pads(NkOverlayHost *host, SDL_JoystickID gone) {
         for (size_t k = 0u; k < host->input.input.pad_count; ++k) {
             if (host->input.input.pad_ids[k] == (int)pads[i]) listed = true;
         }
-        if (!listed) host_note_pad(host, pads[i]);
+        if (!listed) host_note_pad(host, SDL_EVENT_GAMEPAD_ADDED, pads[i]);
     }
     SDL_free(pads);
 }
@@ -348,12 +358,12 @@ void nk_overlay_host_open(NkOverlayHost *host, NkOverlayOpenReason reason, uint3
     pads = SDL_GetGamepads(&count);
     for (int i = 0; pads != NULL && i < count; ++i) {
         if (pads[i] != pad_in_use && SDL_GetGamepadFromID(pads[i]) != NULL) {
-            host_note_pad(host, pads[i]);
+            host_note_pad(host, SDL_EVENT_GAMEPAD_ADDED, pads[i]);
         }
     }
     SDL_free(pads);
     if (pad_in_use != 0u && SDL_GetGamepadFromID((SDL_JoystickID)pad_in_use) != NULL) {
-        host_note_pad(host, (SDL_JoystickID)pad_in_use);
+        host_note_pad(host, SDL_EVENT_GAMEPAD_ADDED, (SDL_JoystickID)pad_in_use);
     }
 }
 
@@ -392,6 +402,10 @@ bool nk_overlay_host_event(NkOverlayHost *host, const SDL_Event *event) {
         SDL_GetGamepadFromID(event->gdevice.which) == NULL) {
         return false;
     }
+    /* A controller that takes over from a remote closes it (pad_consider in sdl3vk.c). Dropped
+       before the arrival is noted, while it is still the device used last, the remote lets go of
+       all it held (#5408). */
+    if (event->type == SDL_EVENT_GAMEPAD_ADDED) host_drop_closed_pads(host);
     count = nk_ui_sdl_input_translate(&host->input, event, (double)SDL_GetTicksNS() / 1e9,
                                       translated, sizeof(translated) / sizeof(translated[0]));
     for (size_t i = 0u; i < count; ++i) nk_ui_push_event(host->ui, &translated[i]);

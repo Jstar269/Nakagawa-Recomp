@@ -524,6 +524,89 @@ static void test_both_controls_pages_name_one_pad(void) {
     SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
 }
 
+static void pad_change(Uint32 type, SDL_JoystickID id) {
+    SDL_Event event;
+    memset(&event, 0, sizeof(event));
+    event.type = type;
+    event.gdevice.which = id;
+    (void)nk_overlay_host_event(g_host, &event);
+}
+
+static bool pad_button(SDL_JoystickID id, SDL_GamepadButton button, bool down) {
+    SDL_Event event;
+    memset(&event, 0, sizeof(event));
+    event.type = down ? SDL_EVENT_GAMEPAD_BUTTON_DOWN : SDL_EVENT_GAMEPAD_BUTTON_UP;
+    event.gbutton.which = id;
+    event.gbutton.button = (Uint8)button;
+    event.gbutton.down = down;
+    return nk_overlay_host_event(g_host, &event);
+}
+
+/* Whether the open page comes to rest and nothing makes it due again for longer than the 400 ms
+   before a held direction repeats. */
+static bool stays_at_rest(void) {
+    Uint64 deadline;
+    if (!settle()) return false;
+    deadline = SDL_GetTicksNS() + 600000000u;
+    while (SDL_GetTicksNS() < deadline) {
+        if (nk_overlay_host_due(g_host, (double)SDL_GetTicksNS() / 1e9)) return false;
+        SDL_DelayNS(4000000u);
+    }
+    return true;
+}
+
+/* #5408: a controller plugged in during the pause replaces the remote in use. The game's input
+   opens the controller and closes the remote (pad_consider in src/rt/gpu_sdl3vk/sdl3vk.c), and
+   the overlay hears only of the arrival. Failing before: the closed remote stayed listed, so
+   after a key press the buttons were named for it, and what it held stayed held. */
+static void test_controller_replaces_a_remote(void) {
+    SDL_JoystickID remote, dualsense;
+    SDL_Gamepad *remote_pad, *dualsense_pad;
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+        printf("overlay host: SKIP the replaced remote: no SDL gamepad subsystem: %s\n",
+               SDL_GetError());
+        return;
+    }
+    remote = attach_pad("Overlay test remote", 0x0000, 0x0000);
+    remote_pad = remote ? SDL_OpenGamepad(remote) : NULL;
+    CHECK(remote_pad != NULL, "remote: a virtual remote");
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, (uint32_t)remote);
+    CHECK(settle(), "remote: draws");
+    CHECK(pad_button(remote, SDL_GAMEPAD_BUTTON_WEST, true), "remote: holds a button");
+    CHECK(pad_button(remote, SDL_GAMEPAD_BUTTON_DPAD_DOWN, true), "remote: holds a direction");
+
+    dualsense = attach_pad("Overlay test DualSense", 0x054c, 0x0ce6);
+    dualsense_pad = dualsense ? SDL_OpenGamepad(dualsense) : NULL;
+    CHECK(dualsense_pad != NULL, "remote: a controller is plugged in");
+    if (remote_pad != NULL) SDL_CloseGamepad(remote_pad);
+    pad_change(SDL_EVENT_GAMEPAD_ADDED, dualsense);
+    CHECK(stays_at_rest(), "remote: the direction it held stops repeating");
+    CHECK(pad_button(dualsense, SDL_GAMEPAD_BUTTON_WEST, true),
+          "remote: a button it held can be pressed on the controller");
+    (void)pad_button(dualsense, SDL_GAMEPAD_BUTTON_WEST, false);
+    CHECK(key(SDLK_DOWN) && settle(), "remote: a key press");
+    CHECK(nk_overlay_host_pad_family(g_host) == NK_UI_PAD_SHAPES,
+          "remote: after a key the buttons are named for the controller");
+
+    /* The controller goes, and the game's input opens the remote again (pad_rescan). */
+    (void)pad_button(dualsense, SDL_GAMEPAD_BUTTON_WEST, true);
+    (void)pad_button(dualsense, SDL_GAMEPAD_BUTTON_WEST, false);
+    if (dualsense_pad != NULL) SDL_CloseGamepad(dualsense_pad);
+    if (dualsense != 0) SDL_DetachVirtualJoystick(dualsense);
+    remote_pad = remote ? SDL_OpenGamepad(remote) : NULL;
+    CHECK(remote_pad != NULL, "remote: the game's input opens the remote again");
+    pad_change(SDL_EVENT_GAMEPAD_REMOVED, dualsense);
+    CHECK(settle(), "remote: draws after the controller goes");
+    CHECK(g_model.pad_connected, "remote: opened again, it counts as connected");
+    CHECK(nk_overlay_host_pad_family(g_host) == NK_UI_PAD_LETTERS_A_SOUTH,
+          "remote: opened again, its buttons are named");
+    nk_overlay_host_close(g_host);
+
+    if (remote_pad != NULL) SDL_CloseGamepad(remote_pad);
+    if (remote != 0) SDL_DetachVirtualJoystick(remote);
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+}
+
 /* #4621: the pause pages on a handheld (a 1920x1080 window at display scale 2.625, as on a
    1080p Android handheld at 420 dpi, or at 2) and a 4K window at display scale 2 are composed
    on a canvas the GPU scales up, not at the window's size: fewer pixels composed per changed
@@ -1044,6 +1127,7 @@ int main(int argc, char **argv) {
     test_prompts_follow_the_pad_in_use();
     test_pad_lost_hears_the_pads_the_game_opens();
     test_both_controls_pages_name_one_pad();
+    test_controller_replaces_a_remote();
     test_reduce_motion_follows_the_player();
     test_canvas_composes_fewer_pixels();
     {
