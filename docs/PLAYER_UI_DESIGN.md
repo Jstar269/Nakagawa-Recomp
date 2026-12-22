@@ -812,8 +812,12 @@ sits immediately before a 46 x 26 pill at the right of the control area. Its rou
 - A disabled switch keeps the word and knob position. The word and knob use `dim`, the track uses
   `line_strong` and its edge uses `selected_neutral_edge_dimmed`.
 
-Both the word and the knob position identify the state without colour. The knob changes ends immediately,
-including with Reduce motion. Interface size scales the track and knob. Text size scales only the label.
+Both the word and the knob position identify the state without colour. When a switch on screen changes
+state, its knob slides to the other end over `NK_UI_MOTION_FAST` with the same ease-out as the other
+transitions, and the track and knob colours follow it (#5338). The state, the word, focus and input change at
+once: only the drawing eases. A switch that first appears, a list row that now shows another item
+(`nk_ui_toggle_subject`: the next page of cheats), a disabled one, and every switch under Reduce motion, is
+drawn at its end at once. Interface size scales the track and knob. Text size scales only the label.
 The full control area is a single target. It is as tall as the button the switch took the place of
 (`nk_ui_button_configuration` with the same flags: a control-height button on Controls, the wizard, the online
 and update settings, the game page and the developer log; a small button on the Settings rows and the cheat
