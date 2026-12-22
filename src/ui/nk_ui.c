@@ -46,7 +46,22 @@ typedef struct {
     bool toggle_on;
     bool toggle_disabled;
     bool toggle_held;       /* pressed and not yet released */
+    float toggle_pos;       /* where the knob is drawn: 0 at Off's end, 1 at On's (#5338) */
 } NkUiCustomSlot;
+
+/* A switch's slide (#5338): when one drawn in the last frame changes state, its knob and track
+   ease to the new end over NK_UI_MOTION_FAST. Its state changes at once: only the drawing
+   eases. Kept per switch while it is drawn. */
+#define NK_UI_TOGGLE_SLIDES 64u
+typedef struct {
+    NkUiId id;
+    uint32_t subject;       /* what the switch stood for (nk_ui_toggle_subject), 0 by default */
+    bool on;                /* the state the knob is moving to, or rests at */
+    float from;             /* where the knob was when the slide began */
+    double start_s;         /* when the slide began */
+    bool sliding;
+    bool seen;              /* drawn in this frame */
+} NkUiToggleSlide;
 
 /* A picture's fade: art that reaches a place already on screen eases in over
    NK_UI_MOTION_SLOW. Kept per picture element while it is drawn. */
@@ -172,6 +187,11 @@ struct NkUi {
     NkUiArtFade art_fades[NK_UI_ART_FADES];
     size_t art_fade_count;
     bool art_fading;        /* a picture is still fading in this frame */
+    NkUiToggleSlide toggle_slides[NK_UI_TOGGLE_SLIDES];
+    size_t toggle_slide_count;
+    bool toggle_sliding;    /* a switch is still sliding in this frame */
+    NkUiId toggle_subject_id;   /* the switch nk_ui_toggle_subject last named, and its subject */
+    uint32_t toggle_subject;
     /* The launcher's backdrop (nk_ui_backdrop): its picture, how far it has faded
        in (0-1, before easing), whether it is shown, and whether this frame drew it. */
     struct {
@@ -1946,6 +1966,63 @@ bool nk_ui_prompt_glyph_in(NkUi *ui, NkUiId id, NkUiPromptStyle style, NkUiPromp
 #define NK_UI_TOGGLE_HEIGHT 26.0f
 #define NK_UI_TOGGLE_KNOB 20.0f
 
+void nk_ui_toggle_subject(NkUi *ui, NkUiId id, uint32_t subject) {
+    if (ui == NULL) return;
+    ui->toggle_subject_id = id;
+    ui->toggle_subject = subject;
+}
+
+/* Where a switch's knob is at now_s, from 0 (Off) to 1 (On), with Clay's ease-out. */
+static float nk_ui_toggle_slide_at(const NkUiToggleSlide *slide, double now_s) {
+    const float end = slide->on ? 1.0f : 0.0f;
+    const double t = (now_s - slide->start_s) / NK_UI_MOTION_FAST;
+    double rest;
+    if (!slide->sliding || !(t < 1.0)) return end;
+    rest = t > 0.0 ? 1.0 - t : 1.0;
+    return slide->from + (end - slide->from) * (float)(1.0 - rest * rest * rest);
+}
+
+/* Where switch `id`'s knob is drawn this frame. A switch that changes state while on screen
+   slides to its new end over NK_UI_MOTION_FAST, from where its knob is (it may be in mid-slide);
+   one that first appears, one that stands for something else than in the last frame
+   (nk_ui_toggle_subject), and any under Reduce motion, is drawn at its end at once. */
+static float nk_ui_toggle_position(NkUi *ui, NkUiId id, bool on) {
+    const uint32_t subject = ui->toggle_subject_id == id ? ui->toggle_subject : 0u;
+    NkUiToggleSlide *slide = NULL;
+    size_t i;
+    for (i = 0u; i < ui->toggle_slide_count; ++i) {
+        if (ui->toggle_slides[i].id == id) {
+            slide = &ui->toggle_slides[i];
+            break;
+        }
+    }
+    if (slide == NULL) {
+        if (ui->toggle_slide_count == NK_UI_TOGGLE_SLIDES) {
+            return on ? 1.0f : 0.0f;
+        }
+        slide = &ui->toggle_slides[ui->toggle_slide_count++];
+        slide->id = id;
+        slide->subject = subject;
+        slide->on = on;
+        slide->sliding = false;
+    } else if (slide->subject != subject) {
+        slide->subject = subject;
+        slide->on = on;
+        slide->sliding = false;
+    } else if (slide->on != on) {
+        slide->from = nk_ui_toggle_slide_at(slide, ui->now_s);
+        slide->on = on;
+        slide->start_s = ui->now_s;
+        slide->sliding = true;
+    }
+    slide->seen = true;
+    if (ui->prefs.reduce_motion || !((ui->now_s - slide->start_s) / NK_UI_MOTION_FAST < 1.0)) {
+        slide->sliding = false;
+    }
+    if (slide->sliding) ui->toggle_sliding = true;
+    return nk_ui_toggle_slide_at(slide, ui->now_s);
+}
+
 void nk_ui_toggle_content(NkUi *ui, NkUiId id, const char *label, bool on, bool disabled) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkUiLayout group = {0};
@@ -1956,6 +2033,7 @@ void nk_ui_toggle_content(NkUi *ui, NkUiId id, const char *label, bool on, bool 
     slot->toggle_on = on;
     slot->toggle_disabled = disabled;
     slot->toggle_held = !disabled && nk_ui_pressed(ui, id);
+    slot->toggle_pos = nk_ui_toggle_position(ui, id, on);
     group.direction = NK_UI_LAYOUT_ROW;
     group.width.kind = group.height.kind = NK_UI_SIZE_FIT;
     group.align_y = NK_UI_ALIGN_CENTER;
@@ -1975,10 +2053,25 @@ void nk_ui_toggle_content(NkUi *ui, NkUiId id, const char *label, bool on, bool 
     nk_ui_end_container(ui);
 }
 
+/* Each channel of a and b mixed: t 0 is a, 1 is b. */
+static uint32_t nk_ui_mix_rgba(uint32_t a, uint32_t b, float t) {
+    uint32_t out = 0u;
+    int shift;
+    if (!(t > 0.0f)) return a;
+    if (!(t < 1.0f)) return b;
+    for (shift = 0; shift < 32; shift += 8) {
+        float ca = (float)((a >> shift) & 0xFFu);
+        float cb = (float)((b >> shift) & 0xFFu);
+        uint32_t c = (uint32_t)lroundf(ca + (cb - ca) * t);
+        out |= (c > 255u ? 255u : c) << shift;
+    }
+    return out;
+}
+
 /* A held switch answers as a held primary button does: an ON track takes the pressed accent,
    and an OFF track's edge lights up in the knob's tone, until the release changes it. */
 static bool nk_ui_paint_toggle(NkUi *ui, NkUiId id, NkUiRect rect, float density,
-                               bool on, bool disabled, bool held) {
+                               bool disabled, bool held, float pos) {
     const NkUiTheme *theme = &ui->theme;
     const int w = nk_ui_round_edge(NK_UI_TOGGLE_WIDTH, density);
     const int h = nk_ui_round_edge(NK_UI_TOGGLE_HEIGHT, density);
@@ -1986,15 +2079,21 @@ static bool nk_ui_paint_toggle(NkUi *ui, NkUiId id, NkUiRect rect, float density
     const int pad = (h - d) / 2;
     NkUiRect track = {(float)nk_ui_round_edge(rect.x, density),
                       (float)nk_ui_round_edge(rect.y, density), (float)w, (float)h};
-    NkUiRect knob = {track.x + (on ? w - pad - d : pad), track.y + pad, (float)d, (float)d};
-    uint32_t fill = on && !disabled ? (held ? theme->accent_pressed : theme->accent_dark)
-                                    : theme->line_strong;
-    uint32_t dot = disabled ? theme->dim : on ? theme->ink : theme->muted;
+    /* pos slides the knob between its two ends (nk_ui_toggle_position), and the track's, its
+       edge's and the knob's colours follow it; at either end they are that state's own, and
+       an ON track has no edge. */
+    const float travel = (float)(w - 2 * pad - d);
+    NkUiRect knob = {track.x + (float)pad + roundf(travel * pos), track.y + pad, (float)d, (float)d};
+    uint32_t fill_on = held ? theme->accent_pressed : theme->accent_dark;
+    uint32_t fill = disabled ? theme->line_strong
+                             : nk_ui_mix_rgba(theme->line_strong, fill_on, pos);
+    uint32_t dot = disabled ? theme->dim : nk_ui_mix_rgba(theme->muted, theme->ink, pos);
     if (!nk_ui_draw_add_rect(&ui->draw, track, 1.0f, NK_UI_RADIUS_PILL, fill, id)) return false;
-    if (!on || disabled) {
+    if (pos < 1.0f || disabled) {
         float radii[4] = {NK_UI_RADIUS_PILL, NK_UI_RADIUS_PILL, NK_UI_RADIUS_PILL, NK_UI_RADIUS_PILL};
         uint32_t edge = disabled ? theme->selected_neutral_edge_dimmed
-                        : held ? theme->muted : theme->selected_neutral_edge;
+                        : nk_ui_mix_rgba(held ? theme->muted : theme->selected_neutral_edge,
+                                         fill, pos);
         if (!nk_ui_draw_add_border_corners(&ui->draw, track, 1.0f, NK_UI_BORDER_HAIRLINE,
                                             radii, edge, id)) return false;
     }
@@ -2219,8 +2318,9 @@ static bool nk_ui_paint_custom(void *user, void *data, NkUiRect rect, float dens
         return true;
     }
     if (slot->kind == NK_UI_CUSTOM_SLOT_TOGGLE) {
-        return nk_ui_paint_toggle(ui, element_id, rect, density, slot->toggle_on, slot->toggle_disabled,
-                                  slot->toggle_held);
+        return nk_ui_paint_toggle(ui, element_id, rect, density, slot->toggle_disabled,
+                                  slot->toggle_held, slot->toggle_disabled
+                                      ? (slot->toggle_on ? 1.0f : 0.0f) : slot->toggle_pos);
     }
     if (slot->kind == NK_UI_CUSTOM_SLOT_PROMPT) {
         return nk_ui_prompt_draw(&ui->draw, &slot->prompt, rect, density, element_id);
@@ -2445,7 +2545,8 @@ const NkUiDrawList *nk_ui_end(NkUi *ui) {
                         nk_ui_paint_scrollbar, ui)) {
         ui->frame_ok = false;
     }
-    ui->transitioning = nk_ui_clay_transitioning(ui->clay) || ui->art_fading;
+    ui->transitioning = nk_ui_clay_transitioning(ui->clay) || ui->art_fading ||
+                        ui->toggle_sliding;
     /* A picture not drawn this frame starts afresh when it comes back. */
     {
         size_t kept = 0u;
@@ -2459,6 +2560,16 @@ const NkUiDrawList *nk_ui_end(NkUi *ui) {
         }
         ui->art_fade_count = kept;
         ui->art_fading = false;
+        kept = 0u;
+        for (i = 0u; i < ui->toggle_slide_count; ++i) {
+            if (ui->toggle_slides[i].seen) {
+                ui->toggle_slides[kept] = ui->toggle_slides[i];
+                ui->toggle_slides[kept].seen = false;
+                ++kept;
+            }
+        }
+        ui->toggle_slide_count = kept;
+        ui->toggle_sliding = false;
     }
     memcpy(ui->laid_ids, ui->scroll_ids, ui->scroll_count * sizeof(ui->scroll_ids[0]));
     memcpy(ui->laid_modal, ui->scroll_modal, ui->scroll_count * sizeof(ui->scroll_modal[0]));
