@@ -5907,6 +5907,12 @@ static void test_settings_pages(void) {
               strstr(dump, "aren't built") == NULL &&
               strstr(dump, "ONLINE MODE") == NULL,
           "the options step shows one plain line instead of an inert online switch");
+    CHECK(strstr(dump, "\"Developer mode\"") != NULL &&
+              strstr(dump, "Online and developer options") == NULL &&
+              strstr(dump, "\"DEVELOPER MODE: OFF\"") != NULL &&
+              strstr(dump, "\"CONTINUE\"") != NULL && strstr(dump, "\"SKIP\"") != NULL &&
+              strstr(dump, "\"BACK\"") != NULL,
+          "the options step is titled for the one switch it holds (#5356)");
     CHECK(flow_case_fits(FLOW_PAGE_ACE_OFFER, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "\"TURN ON ACE\"") && strstr(dump, "\"NOT NOW\"") &&
               !strstr(dump, "stand-in fonts"),

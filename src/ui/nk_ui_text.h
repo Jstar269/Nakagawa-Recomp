@@ -209,7 +209,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_WIZARD_PRIVACY_NOTE_DEVICE "Your games stay on this device. Offline by default."
 #define NK_UI_EN_WIZARD_CONTINUE "Continue"
 #define NK_UI_EN_WIZARD_SKIP "Skip"
-#define NK_UI_EN_WIZARD_OPTIONS_TITLE "Online and developer options"
+#define NK_UI_EN_WIZARD_OPTIONS_TITLE "Developer mode"
 #define NK_UI_EN_WIZARD_DEVELOPER_MODE "Developer mode"
 #define NK_UI_EN_WIZARD_DEVELOPER_DEFAULT "Developer mode starts off. You can change it later in Settings."
 #define NK_UI_EN_WIZARD_CHOOSE_DISC "Choose a disc image"
