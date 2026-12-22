@@ -392,7 +392,8 @@ static const PlayerUiPrereqItem k_prereqs[] = {
 typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CONSENT,
                FLOW_PROGRESS, FLOW_CANCEL_BUILD, FLOW_CANCEL_DOWNLOAD,
                FLOW_ERROR, FLOW_ERROR_LONG, FLOW_ERROR_REASON_591,
-               FLOW_ERROR_REASON_2047, FLOW_WIZ_WELCOME, FLOW_WIZ_CHOOSE,
+               FLOW_ERROR_REASON_2047, FLOW_ERROR_SENTENCE_PATH,
+               FLOW_ERROR_SENTENCE_PATH_DETAILS, FLOW_WIZ_WELCOME, FLOW_WIZ_CHOOSE,
                FLOW_WIZ_BAD_DISC, FLOW_WIZ_CHOSEN,
                FLOW_WIZ_COPYING, FLOW_WIZ_VERIFY, FLOW_WIZ_EXPERIMENTAL, FLOW_WIZ_FONTS,
                FLOW_WIZ_READY, FLOW_WIZ_STAGED, FLOW_WIZ_OPTIONS, FLOW_WIZ_BLOCKED,
@@ -1933,6 +1934,12 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
     "abcdefghijklmnopqrstuvwxyz"
 #define ERROR_REASON_END "END-OF-REASON"
 
+/* A 95-character path at the end of an error card's sentence, as the card for a build lock that
+   cannot be checked ends with the lock file to delete (#5404). */
+#define ERROR_SENTENCE_PATH \
+    "C:/synthetic/work/nakagawa-data/cache/build-locks/" \
+    "build-package-synthetic-title-0123456789.lock"
+
 static const char *error_long_reason(size_t bytes) {
     static char reasons[2][2100];
     static const char lead[] = "compile error at " ERROR_REASON_PATH " " ERROR_REASON_RUN " ";
@@ -2134,6 +2141,22 @@ static PlayerUiAction draw_flow_case(NkUi *ui, FlowCase which) {
         error.recovery_label = "Back to library";
         error.retry_label = "Try again";
         error.copy_available = true;
+        error.logical_width = g_flow_width;
+        error.logical_height = g_flow_height;
+        return player_ui_screen_error(ui, &error);
+    }
+    if (which == FLOW_ERROR_SENTENCE_PATH || which == FLOW_ERROR_SENTENCE_PATH_DETAILS) {
+        /* #5404: the sentence itself ends with a path, on the narrow card and on the wider one
+           a Details box gets. Synthetic text, no real folder. */
+        PlayerUiErrorModel error;
+        memset(&error, 0, sizeof(error));
+        error.badge = "Problem";
+        error.title = "The build tools were not removed";
+        error.message = "A synthetic lock could not be checked, so no files were removed. When no "
+                        "build is running, delete this lock file, then try again: "
+                        ERROR_SENTENCE_PATH;
+        error.details = which == FLOW_ERROR_SENTENCE_PATH_DETAILS ? "Synthetic details." : NULL;
+        error.recovery_label = "Back to library";
         error.logical_width = g_flow_width;
         error.logical_height = g_flow_height;
         return player_ui_screen_error(ui, &error);
@@ -12205,6 +12228,37 @@ static void test_error_card_keeps_a_long_reason(void) {
     g_flow_text_size_pct = 100;
 }
 
+/* #5404: a path in the error card's sentence, wider than the card, is drawn whole: broken across
+   lines inside the card as the Details box breaks one, with no line cut off at the card's edge. */
+static void test_error_card_sentence_keeps_a_long_path(void) {
+    static const struct { int w; int h; } sizes[] = {
+        {1280, 720}, {1366, 705}, {960, 540}, {853, 480}
+    };
+    static const int text_sizes[] = {100, 125, 150};
+    static const FlowCase cases[] = {FLOW_ERROR_SENTENCE_PATH, FLOW_ERROR_SENTENCE_PATH_DETAILS};
+    for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+        g_flow_text_size_pct = text_sizes[t];
+        for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+            for (size_t c = 0u; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+                NkUi *ui = NULL;
+                const NkUiDrawList *draw =
+                    flow_case_layout(cases[c], sizes[s].w, sizes[s].h, &ui);
+                char what[200];
+                (void)snprintf(what, sizeof(what),
+                               "error card %s Details, %d x %d window, %d%% text: the path in the "
+                               "sentence is drawn whole, no line cut off at the card's edge",
+                               cases[c] == FLOW_ERROR_SENTENCE_PATH ? "without" : "with",
+                               sizes[s].w, sizes[s].h, text_sizes[t]);
+                CHECK(draw_text_holds(draw, FLOW_ID_MESSAGE, ERROR_SENTENCE_PATH) &&
+                          draw_runs_not_cut_at_sides(draw, FLOW_ID_MESSAGE),
+                      what);
+                if (ui != NULL) nk_ui_destroy(ui);
+            }
+        }
+    }
+    g_flow_text_size_pct = 100;
+}
+
 /* The error card `which` in a width x height window at the test's text size, laid out for
    `frames` frames a sixtieth of a second apart with `focus` (when not 0) focused before the
    first: the card as a person sees it once it has settled. The caller destroys *out_ui. */
@@ -20358,6 +20412,7 @@ int main(int argc, char **argv) {
     test_refresh_advice_classifier();
     test_error_details_fit_the_minimum_window();
     test_error_card_keeps_a_long_reason();
+    test_error_card_sentence_keeps_a_long_path();
     test_error_card_details_take_the_room();
     test_error_card_focus_ring_settles();
     test_error_card_hint_shows_whole();
