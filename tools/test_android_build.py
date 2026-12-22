@@ -5762,8 +5762,96 @@ _HANDHELD_LANDSCAPE_PROBE = """
         static final int SCREEN_ORIENTATION_USER_LANDSCAPE = 11;
     }
 
+    /** The device the stand-ins below describe. */
+    static boolean sPad, sStick, sTelephony;
+    static int sWidthDp;
+    static int[] sHomes = {};
+
+    static final class Resources {
+        static Resources getSystem() { return new Resources(); }
+        Configuration getConfiguration() { return new Configuration(); }
+    }
+    static final class Configuration { int smallestScreenWidthDp = sWidthDp; }
+    static final class Log { static void i(String tag, String text) { } }
+    static final String TAG = "";
+    static final class Intent {
+        static final String ACTION_MAIN = "main", CATEGORY_HOME = "home";
+        Intent(String action) { if (!action.equals(ACTION_MAIN)) throw new AssertionError(action); }
+        Intent addCategory(String category) {
+            if (!category.equals(CATEGORY_HOME)) throw new AssertionError(category);
+            return this;
+        }
+    }
+    static final class ResolveInfo { int priority; HomeInfo activityInfo = new HomeInfo(); }
+    static final class HomeInfo { int screenOrientation; }
+    static final class PackageManager {
+        static final String FEATURE_TELEPHONY = "telephony";
+        static final int MATCH_SYSTEM_ONLY = 1;
+        boolean hasSystemFeature(String name) {
+            if (!name.equals(FEATURE_TELEPHONY)) throw new AssertionError(name);
+            return sTelephony;
+        }
+        java.util.List<ResolveInfo> queryIntentActivities(Intent intent, int flags) {
+            java.util.List<ResolveInfo> found = new java.util.ArrayList<>();
+            for (int home : sHomes) {
+                ResolveInfo info = new ResolveInfo();
+                info.activityInfo.screenOrientation = home;
+                found.add(info);
+            }
+            // Android's stand-in while it starts, upright, and an upright home the user installed.
+            ResolveInfo starting = new ResolveInfo();
+            starting.priority = -1000;
+            starting.activityInfo.screenOrientation = 1;
+            found.add(starting);
+            if (flags != MATCH_SYSTEM_ONLY) {
+                ResolveInfo installed = new ResolveInfo();
+                installed.activityInfo.screenOrientation = 1;
+                found.add(installed);
+            }
+            return found;
+        }
+    }
+    /** One device with buttons and no stick, one with a stick and no buttons, and the pad. */
+    static final class InputDevice {
+        static final int SOURCE_GAMEPAD = 1, SOURCE_JOYSTICK = 2;
+        final boolean pad, stick;
+        InputDevice(boolean pad, boolean stick) { this.pad = pad; this.stick = stick; }
+        static int[] getDeviceIds() { return new int[] {7, 8}; }
+        static InputDevice getDevice(int id) { return id == 7 ? null : new InputDevice(sPad, sStick); }
+        boolean supportsSource(int source) { return source == SOURCE_GAMEPAD ? pad : stick; }
+    }
+    static final class Activity {
+        final java.util.List<Integer> asked = new java.util.ArrayList<>();
+        PackageManager getPackageManager() { return new PackageManager(); }
+        void setRequestedOrientation(int orientation) { asked.add(orientation); }
+    }
+
+    /**
+     * What an activity asks for on a device: held in `want`, or, for -1, false and no request at
+     * all, so it goes on to ask for what it always did.
+     */
+    static void ask(String device, int want, boolean pad, boolean stick, boolean telephony, int widthDp,
+                    int... homes) {
+        sPad = pad;
+        sStick = stick;
+        sTelephony = telephony;
+        sWidthDp = widthDp;
+        sHomes = homes;
+        sHandheldLandscape = null;   // a new process
+        Activity activity = new Activity();
+        boolean held = holdHandheldLandscape(activity);
+        java.util.List<Integer> asked = want == -1 ? java.util.List.of() : java.util.List.of(want);
+        if (held != (want != -1) || !activity.asked.equals(asked)) {
+            throw new AssertionError(device + ": held " + held + ", asked for " + activity.asked);
+        }
+        // A pad connected or removed later never changes the answer.
+        sPad = !pad;
+        sStick = !stick;
+        if (holdHandheldLandscape(new Activity()) != held) throw new AssertionError(device + ": a later pad");
+    }
+
     static void check(String device, int want, boolean gamepad, boolean telephony, int... homes) {
-        int got = handheldLandscape(homes, gamepad, telephony);
+        int got = handheldLandscape(homes, gamepad, telephony, 468);
         if (got != want) throw new AssertionError(device + ": " + got + ", want " + want);
     }
 
@@ -5789,6 +5877,18 @@ _HANDHELD_LANDSCAPE_PROBE = """
         check("homes that only follow the sensor", turns, true, false, sensorLandscape, userLandscape);
         check("homes fixed to opposite landscapes", turns, true, false, landscape, reverse);
         check("no home found", turns, true, false);
+        // The same, from what Android says about the device to what the activity asks for.
+        ask("Retroid Pocket Duo", landscape, true, true, false, 468, landscape, userLandscape);
+        ask("a handheld just under a large screen", landscape, true, true, false, 599, landscape);
+        ask("a tablet with a landscape home and a controller", turns, true, true, false, 600, landscape);
+        ask("a phone", turns, false, false, true, 411, turns);
+        ask("a phone in a clip-on controller", turns, true, true, true, 411, turns);
+        ask("a phone with a landscape home and a controller", turns, true, true, true, 411, landscape);
+        ask("a tablet", turns, false, false, false, 800, turns);
+        ask("a foldable, open", turns, false, false, true, 673, turns);
+        ask("a landscape screen with no buttons", turns, false, false, false, 468, landscape);
+        ask("a landscape screen with a remote's buttons", turns, true, false, false, 468, landscape);
+        ask("a landscape screen with a stick alone", turns, false, true, false, 468, landscape);
     }
 }
 """
@@ -5801,7 +5901,8 @@ class AndroidHandheldLandscapeTests(unittest.TestCase):
     JAVA = ANDROID / "app/src/main/java/io/github/jstar269/nakagawa"
 
     def test_which_devices_are_held_one_way_up(self) -> None:
-        """The decision itself, compiled and run with the host JDK."""
+        """The decision, and what is read from Android for it and asked of it, compiled and run
+        with the host JDK against stand-ins for the few Android classes it uses."""
         home = os.environ.get("JAVA_HOME", "")
         javac = shutil.which("javac") or (shutil.which("javac", path=str(Path(home) / "bin")) if home else None)
         if not javac:
@@ -5809,8 +5910,14 @@ class AndroidHandheldLandscapeTests(unittest.TestCase):
         java = shutil.which("java", path=str(Path(javac).parent)) or shutil.which("java")
         assert java
         host = (self.JAVA / "NakagawaHost.java").read_text(encoding="utf-8")
-        probe = ("class HandheldProbe {\n" + _java_method(host, "    static int handheldLandscape(")
+        probe = ("import java.util.ArrayList;\nimport java.util.List;\nclass HandheldProbe {\n"
+                 "    private static final int LARGE_SCREEN_DP = 600;\n"
+                 "    private static Integer sHandheldLandscape;\n"
+                 + "".join(_java_method(host, name) for name in (
+                     "    static int handheldLandscape(", "    static synchronized boolean holdHandheldLandscape(",
+                     "    private static int[] systemHomes(", "    private static boolean hasGamepad()"))
                  + _HANDHELD_LANDSCAPE_PROBE)
+        self.assertIn("    private static final int LARGE_SCREEN_DP = 600;", host)
         with tempfile.TemporaryDirectory(prefix="handheld-") as directory:
             source = Path(directory) / "HandheldProbe.java"
             source.write_text(probe, encoding="utf-8")

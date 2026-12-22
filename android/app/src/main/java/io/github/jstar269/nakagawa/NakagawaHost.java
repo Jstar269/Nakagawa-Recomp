@@ -11,6 +11,7 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.content.res.AssetManager;
+import android.content.res.Resources;
 import android.hardware.Sensor;
 import android.os.Build;
 import android.system.ErrnoException;
@@ -138,6 +139,9 @@ final class NakagawaHost {
         }
     }
 
+    /** The smallest width from which Android calls a screen large: a tablet, or a foldable's inside. */
+    private static final int LARGE_SCREEN_DP = 600;
+
     /** What {@link #handheldLandscape} decided for this process, or null before the first question. */
     private static Integer sHandheldLandscape;
 
@@ -145,7 +149,7 @@ final class NakagawaHost {
      * The one landscape a handheld with its own buttons is held in, or SCREEN_ORIENTATION_UNSPECIFIED
      * to keep turning with the sensor (#5470). The buttons do not turn with the picture, so on such a
      * device the reversed landscape is never the right one, yet its rotation sensor can report it:
-     * a Retroid Pocket Duo lying almost flat does. Three facts must agree, and any doubt keeps the
+     * a Retroid Pocket Duo lying almost flat does. Four facts must agree, and any doubt keeps the
      * sensor:
      *
      * <ul>
@@ -157,11 +161,14 @@ final class NakagawaHost {
      * home and no buttons, such as a headset's panel. It decides nothing alone: a clip-on or
      * Bluetooth pad is one too, and Android calls the Retroid's own pad external.
      * <li>{@code telephony}. Rules out any phone whose maker fixed its home screen to landscape.
+     * <li>{@code smallestWidthDp}, the main screen's shorter side. Rules out, from Android's own
+     * large-screen line on, a tablet whose maker did the same, with a controller connected at the
+     * start: everything else about it reads as a handheld.
      * </ul>
      */
-    static int handheldLandscape(int[] homes, boolean gamepad, boolean telephony) {
+    static int handheldLandscape(int[] homes, boolean gamepad, boolean telephony, int smallestWidthDp) {
         int fixed = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
-        if (!gamepad || telephony) return fixed;
+        if (!gamepad || telephony || smallestWidthDp >= LARGE_SCREEN_DP) return fixed;
         for (int home : homes) {
             switch (home) {
                 case ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE:
@@ -192,7 +199,8 @@ final class NakagawaHost {
         if (sHandheldLandscape == null) {
             PackageManager packages = activity.getPackageManager();
             sHandheldLandscape = handheldLandscape(systemHomes(packages), hasGamepad(),
-                    packages.hasSystemFeature(PackageManager.FEATURE_TELEPHONY));
+                    packages.hasSystemFeature(PackageManager.FEATURE_TELEPHONY),
+                    Resources.getSystem().getConfiguration().smallestScreenWidthDp);
             Log.i(TAG, "HANDHELD_LANDSCAPE " + sHandheldLandscape);
         }
         if (sHandheldLandscape == ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) return false;
