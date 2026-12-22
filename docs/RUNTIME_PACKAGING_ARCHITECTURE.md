@@ -596,7 +596,10 @@ What the player does (it suggests a rebuild and never forces one):
   running is saved as `pending` and starts again. A rebuild can also name a
   `variant` (empty for Authentic, the package ID for Ace). Without it, the
   build follows PLAY when its turn comes. Schemas 1 (all rebuilds) and 2
-  keep that behavior and are rewritten as schema 3. A file
+  keep that behavior and are rewritten as schema 3. A queue that names a
+  specific image uses schema 4. Its `image` key links the entry to the selected
+  library image after restart. If that image leaves the library, the entry
+  is skipped. A file
   with another format or an unknown member is left in place and not resumed;
   a file with a newer `schema_version` is not resumed and is never replaced or
   removed. The file goes when nothing is pending.

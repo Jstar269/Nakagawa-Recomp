@@ -362,7 +362,7 @@ The enhancement subsystem was built in phases, each keeping fidelity intact:
 Many PSP titles run a 30 Hz game-logic loop by waiting two VBLANK intervals per update and tune frame-counted durations, steps, decays and per-update probabilities for $\Delta t = 1/30\text{ s}$. A frame-rate rescale package lists the instruction sites that make the loop wait two VBLANKs and the sites whose constants assume $1/30\text{ s}$, so the same logic can run once per VBLANK.
 
 1. **Authentic mode is untouched.** Without `--enhancement-package` (the default), `tools/codegen.py` output and the codegen options in the AOT cache key are byte-identical to a build without this feature. A package build records `enhancement_package_epoch` (`aot-enhancement-package-v1`), the package id and digest in its codegen options, and `nk_cli.py build-package` writes it to its own directory (`packages/<disc_id>-enhanced-<pkg_id>`), never over the authentic package. `build-package` applies a package only when its command names one; it refuses to build while the environment names one on its own (`ENHANCEMENT_PACKAGE`, also through `MAKEFLAGS`, or `--enhancement-package` in `CODEGEN_USER_ARGS`), because the Makefile would apply it.
-2. **Off at run time unless opted in.** Every rewritten site is emitted twice: the stock statement and its rewrite. The rewrite runs only when the process starts with `SR_EXPERIMENTAL_60HZ=1`; any other value runs the stock statements, so a package build with the toggle off executes the authentic instruction stream. The player sets it per title: "60 FPS game logic" on the title page, shown only for a title with a usable enhancement package, is off by default and saved as the list `enhancement_60hz_discs` in the player's settings file (no other key turns it on). A title with it on launches its enhanced package with `SR_EXPERIMENTAL_60HZ=1`; with it off, the player launches the authentic `packages/<disc_id>` with `SR_EXPERIMENTAL_60HZ=0`, even when an enhanced package exists. Started with `--experimental-60hz`, the player turns it on for every title that has an enhancement package and does not resolve to Authentic (section 10.5), for that session only; the flag is never written to the settings file.
+2. **Off at run time unless opted in.** Every rewritten site is emitted twice: the stock statement and its rewrite. The rewrite runs only when the process starts with `SR_EXPERIMENTAL_60HZ=1`; any other value runs the stock statements, so a package build with the toggle off executes the authentic instruction stream. The player sets it per title through Ace (section 10.5): a title whose mode is `ace` runs its 60 FPS game logic unless its `"title_play"` entry carries `"logic_60": "off"` (section 10.9), and no other mode and no library setting turns it on, so it is off by default. "60 FPS game logic" on the title page, shown for a title that resolves to Ace (or to Enhanced under the session flag below) and has a usable enhancement package or the part saved on, sets the title's mode to `ace` with the part on; turned off, it keeps Ace selected and writes `"logic_60": "off"`. A title that runs it launches its enhanced package with `SR_EXPERIMENTAL_60HZ=1`. A title whose saved part is on while its package is missing or not valid is not launched in its place: its build and launch are refused (`ENHANCEMENT_UNAVAILABLE`) until the player turns the part off on the title's page or puts the package back. Otherwise the player launches it with `SR_EXPERIMENTAL_60HZ=0` and without the enhanced timing build, even when one exists: the authentic `packages/<disc_id>`, or the title's culling package alone when Wider culling asks for one (section 11.3.6). Started with `--experimental-60hz`, the player turns it on for every title that has an enhancement package and does not resolve to Authentic (section 10.5), for that session only; the flag is never written to the settings file. The `enhancement_60hz_discs` list of earlier development builds is only migration input, read when `"enhanced"` is absent (section 10.9).
 3. **No faster guest clock.** System time, RTC and audio sample clocks are untouched. Only the sites the package lists change.
 4. **The target rate.** "60" is the nominal label. The guest VBLANK clock is 60000/1001 Hz (`src/rt/sched.c` carries the rational remainder, so the period does not drift) and a package changes how many VBLANKs one main update waits, from two to one (`vblank_wait_2_to_1`). At normal speed the target is therefore one main update per guest VBLANK: 60000/1001, about 59.94 updates per real second, against 30000/1001, about 29.97, for the stock game. These are arithmetic from the clock ratio, not measurements. The rate achieved depends on the host keeping up (item 4 of section 9.5), and the measured figures of section 9.10 are results, not this target.
 
@@ -1354,9 +1354,11 @@ the Vulkan picture), `src/rt/gui.c` (the setting, the wing width and the softwar
   keeps its wings. `ge_wide_drawn` is true only when a wing primitive was really drawn since that clear; the
   presenter shows black wings otherwise.
 - **Presentation.** With `wide=fill` (Settings > Enhanced > Widescreen, off by default and never in Authentic), each
-  present sets the wing width from the window's shape and shows one (480 + 2D) x 272 picture: the left wing, the frame
+  present sets the wing width from the window's shape (Adaptive, the default) or from a chosen fixed shape
+  (`wideshape=16:9`, `21:9` or `32:9`, #4966) and shows one (480 + 2D) x 272 picture: the left wing, the frame
   and the right wing. The Vulkan renderer composes it on the GPU (`gegpu_present`), the software renderer in
-  `src/rt/gui.c`, and the window fits it by its own shape, so the upscaler and window captures see one picture. Only
+  `src/rt/gui.c`, and the window fits it by its own shape (pillarboxed with black side bars when the window is
+  wider, letterboxed when narrower, never cropped), so the upscaler and window captures see one picture. Only
   the SDL3/Vulkan presenter shows wings; the headless sink shows the frame alone. In this build Fill and Smooth motion
   (section 10.6) are exclusive: Smooth motion's HUD mask and depth are sized to the 480-wide frame, so with both on,
   Fill reports itself unavailable (`ACE_MODE: wide unavailable (...)`) and the run has Smooth motion only.
@@ -1765,8 +1767,8 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   - *`[hashranges]` images.* The range changes the hash as in PPSSPP, but the image must still be a whole factor of
     the whole texture (`nk_texrepl_factor` on the texture's own size): an image drawn for the range only, which
     PPSSPP stretches over the range, is counted `bad_factor` and not drawn.
-  - *Image size.* PPSSPP draws an image of any size; here it must be 2 to 6 times the texture on both axes and at
-    most 2048 texels a side. Same-size images (factor 1), larger factors and uneven ones are not drawn.
+  - *Image size.* PPSSPP draws an image of any scale or aspect ratio (PPSSPP 2.0 refuses an empty image or a side
+    over 8192 texels); here it must be 2 to 6 times the texture on both axes and at most 2048 texels a side. Same-size images (factor 1), larger factors and uneven ones are not drawn.
   - *Mipmapped textures.* A guest texture with more than one level is never replaced, even by a pack that lists
     its levels: the reader gives the levels, but the renderer does not use them yet.
   - *Image formats.* DDS, KTX2 and ZIM files match but are not decoded, so their textures are drawn as the game
@@ -1790,7 +1792,8 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
     ([#4137](https://github.com/Jstar269/nakagawa-recomp/issues/4137)).
   - *Render targets and unreadable sources.* A texture the game renders to, or whose bytes the renderer cannot
     read directly (`tex_source_ptr`), is never hashed or replaced.
-  - *Case in a folder.* PPSSPP's folder reader ignores case on every system; this reader opens a folder pack's
+  - *Case in a folder.* PPSSPP 2.0's folder reader ignores case on every system, except for a pack reached through
+    an Android content URI, where it leaves case to that storage, which already ignores it; this reader opens a folder pack's
     files by their exact name, so on a case-sensitive file system (Linux, Android) a `[hashes]` value whose case
     differs from the file's does not load. ZIP packs ignore case everywhere.
   - *Refused here, loaded there.* Lines PPSSPP keeps as comments refuse the pack here: a line with no `=` or
@@ -2906,6 +2909,16 @@ or off: it is a host-window fact, and it changes no guest byte, no capture and n
   `render_fallback` event) is named on the game's page in the player, not over the picture: the in-game UI is made
   at start so that no present pays for it, an authentic run with nothing to say at start makes none, and the notice
   could name no action for the person to take.
+- **Out of graphics memory.** One fact met while the game runs is said over the picture (the owner's decisions of
+  2026-12-07 and 2026-12-20, [#3783](https://github.com/Jstar269/Nakagawa-Recomp/issues/3783)): a render target's or
+  depth surface's image the GPU renderer could not make for want of memory (`gegpu_target_memory_failed`), whose
+  primitives then go to the software rasterizer. From the next accepted present, once per run, the same chip says
+  "Out of graphics memory", what it costs and what may help (a lower render scale), until any pause hides it; the
+  start-up notice keeps the chip while it shows. The in-game UI is made then if it was not made at start. The
+  renderer's own log line and the exit line's counts stay as they were. Such a run prints
+  `RENDER_NOTICE: gpu_memory is shown over the picture until hidden`, or that it is not shown because the in-game UI
+  is unavailable, and `RENDER_NOTICE: gpu_memory hidden for the rest of this run` when the person hides it. The GDI
+  window has no GPU renderer, so it never shows it.
 - **Where it is drawn.** On the Vulkan presenter, a chip at the bottom left of the window, drawn by the presenter's
   UI pass on the swapchain image after the frame blit, through the in-game UI
   ([`src/rt/gpu_sdl3vk/ace_ui.h`](../src/rt/gpu_sdl3vk/ace_ui.h)). The UI is made at start when the notice is due,
@@ -2930,7 +2943,9 @@ or off: it is a host-window fact, and it changes no guest byte, no capture and n
 - **Tests.** `gui-present-selftest` checks the words, when the notice shows, that the person's pause request hides
   it through the input path every present runs and that the pad going away does not, that a present whose UI pass
   drew nothing says so once by name while one that drew it says nothing (the rule the UI pass calls, not a failing
-  Vulkan pass), and, on Windows, the GDI frame:
+  Vulkan pass), that the memory notice becomes due after the GPU renderer's latch and is drawn, yields to the
+  keyboard and the start-up notice, and hides at a pause (`gpu-coherence-selftest`'s `target-image-fail` checks that
+  a render target's failure sets the latch and a texture's does not), and, on Windows, the GDI frame:
   byte for byte the earlier `StretchDIBits` call with nothing to say or after hiding, and only the band differing
   while it shows, at six window sizes. `ace-ui-selftest` lays the chip out at thirteen window sizes and display
   scales, alone and beside Ace Mode's chips, and draws it on a Vulkan device, where every pixel outside the chip
@@ -3157,12 +3172,15 @@ Every section 9 transform rewrites guest code, so what the guest computes differ
 first section 9 transforms admitted under this section; a later section 9 transform is admitted the same way, with
 its own entry.
 
-- **Key.** The title's "60 FPS game logic" setting of section 9.1, item 2: the player's
-  `enhancement_60hz_discs` list (or `--experimental-60hz` for the session), which launches the title's enhanced
-  package with `SR_EXPERIMENTAL_60HZ=1`. A transform acts only at the sites the title's package names with it, so
-  each title's package is that title's switch for each transform.
-- **Off switch.** The same setting, per title: turning a title's 60 FPS game logic off launches its authentic
-  package with `SR_EXPERIMENTAL_60HZ=0`, and any value other than `1` runs every stock statement. This switch is
+- **Key.** The title's "60 FPS game logic" of section 9.1, item 2, for a title that does not resolve to Authentic:
+  Ace selected for it without `"logic_60": "off"` in its `"title_play"` entry (section 10.9), or
+  `--experimental-60hz` for the session when its package is usable, which launches the title's enhanced package
+  with `SR_EXPERIMENTAL_60HZ=1`. A transform acts only at the sites the title's package names with it, so each
+  title's package is that title's switch for each transform.
+- **Off switch.** The same setting, per title: turning a title's 60 FPS game logic off keeps Ace selected and
+  writes `"logic_60": "off"`, and without the session flag the title launches without the enhanced timing build,
+  with `SR_EXPERIMENTAL_60HZ=0`; the session flag still runs it for that session. Authentic turns it off on both
+  paths. Any value other than `1` runs every stock statement. This switch is
   coarser than section 11.2, item 2 asks: it turns off every section 9 transform of the title's package together,
   not these two alone, and there is no launch-line key or library setting for them alone. A package leaves either
   transform out for its title by not naming it (the site keeps its stock instruction, or names `count_x2` or

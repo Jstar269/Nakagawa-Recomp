@@ -234,6 +234,8 @@ void     gui_init(const char *title) { (void)title; }
 int      gui_on(void) { return 0; }
 /* The gate opens no window, so gui_init never refuses a display (#4545). */
 int      gui_display_refused(void) { return 0; }
+/* Nor does it need a window, so none is refused (#5083). */
+int      gui_window_refused(void) { return 0; }
 void     gui_pump(void) {}
 uint32_t gui_buttons(void) { return 0u; }
 uint32_t gui_consume_button_pulses(void) { return 0u; }

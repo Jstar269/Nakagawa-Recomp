@@ -208,6 +208,7 @@ struct PlayerUiNk {
        is wiped as soon as the form's page closes or SIGN IN takes it, and at exit. */
     PlayerUiSignInForm ra_form;
     char status_text[PLAYER_UI_TITLE_CAP][256];
+    const char *image_labels[PLAYER_UI_TITLE_CAP];
     char library_page_label[64];
     char flow_title[NK_MAX_TITLE_LEN + NK_MAX_DISC_ID_LEN + 16];
     /* The build screen's model on this frame: 1 the package is written, 0 it is
@@ -415,10 +416,11 @@ struct PlayerUiNk {
     char rebuild_notice[96];
     /* the content import notice, the failed automatic save backup, the data folder notice, the
        library file's notice, the drop summary, what the command line had that was ignored
-       (player_cli_notice), the first move's kept copies and the saves the last run's recovery
-       refused, together */
+       (player_cli_notice), the first move's kept copies, the saves the last run's recovery
+       refused and the last cancel, together */
     char library_notice[sizeof(NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED)) +
-                        4u * NK_MAX_PATH + 192u + 192u + 256u + 640u + 96u + 1024u + 768u + 8u];
+                        4u * NK_MAX_PATH + 192u + 192u + 256u + 640u + 96u + 1024u + 768u + 192u +
+                        9u];
     char verify_notice[96];     /* the library's disc check line */
     /* A rebuilding card's status word with its progress ("Rebuilding 40%"),
        or a queued card's with its place ("Queued 2 of 4"). */
@@ -1391,10 +1393,12 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
        part (#2150), which the library page names, "On (Ultra)". */
     const PlayerGraphicsPresetRow *preset =
         player_graphics_preset_row(player_app_graphics_preset(app));
+    bool wide_shown_on = false;
     for (size_t layout_index = 0;
          layout_index < sizeof(k_player_ui_enhanced_layout) / sizeof(k_player_ui_enhanced_layout[0]);
          layout_index++) {
         const int p = k_player_ui_enhanced_layout[layout_index].part;
+        if (p == PLAYER_PART_WIDE_SHAPE && !wide_shown_on) continue;
         const PlayerEnhancedPartInfo *info = player_enhanced_part(p);
         PlayerUiEnhancedRow *row = &model->enhanced_rows[model->enhanced_row_count++];
         int library = player_settings_library_part(settings, p);
@@ -1498,6 +1502,7 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
             row->disabled = true;
             row->disabled_reason = NK_UI_STR(ADAPTER_PART_LOGIC_60_ON);
         }
+        if (p == PLAYER_PART_WIDE) wide_shown_on = row->on;
     }
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     {
@@ -1780,6 +1785,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     }
     model.saves_folder = player->settings_saves;
     model.online_news = app->settings.online_news;
+    model.news_available = app->news_available;
     model.online_reports = app->settings.online_reports;
     model.developer_mode = app->settings.developer_mode;
     {
@@ -1813,6 +1819,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         model.online_play_list_status = app->online_play_list_status;
         model.online_play_list_busy = app->online_play_list_busy;
         model.online_play_list_live = app->online_play_list_live;
+        model.online_play_list_downloadable = app->online_play_list_downloadable;
         model.online_play_card_server = app->online_play_card_server;
         {
             /* The card names exactly what a game will contact: the runtime's own parser
@@ -2011,8 +2018,8 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
             /* A copy the Windows installer put in place updates through the next
                release's Setup.exe: the release page, never a ZIP unpacked beside it. */
             model.update_installed_by_setup = nk_update_installed_by_setup(app->install_root);
-            if (nk_update_install_supported() && !model.update_installed_by_setup) {
-                /* Download is offered only when the ZIP can be checked: both keys in
+            if (nk_update_download_supported() && !model.update_installed_by_setup) {
+                /* Download is offered only when the file can be checked: both keys in
                    this build and both signatures in the release (update_check.h). */
                 model.update_unverifiable = !update->can_verify;
                 model.update_unsigned = !nk_update_release_signed(newest);
@@ -2022,6 +2029,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
             model.update_zip_name = newest->zip_name;
             model.update_zip_bytes = newest->zip_size;
         }
+        model.update_download_only = !nk_update_install_supported();
         model.update_received_bytes = update->received_bytes;
         /* The folder the last step left something in: the new version, or the
            downloaded ZIP's folder. */
@@ -2801,7 +2809,7 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                    focuses CHECK FOR UPDATES. */
                 switch (app->update.phase) {
                     case PLAYER_UPDATE_AVAILABLE:
-                        focus = nk_update_install_supported() &&
+                        focus = nk_update_download_supported() &&
                                 !nk_update_installed_by_setup(app->install_root) &&
                                 app->update.check.newest.has_zip &&
                                 nk_update_release_signed(&app->update.check.newest) &&
@@ -2809,7 +2817,10 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                             ? PLAYER_UI_ID_UPDATE_DOWNLOAD : PLAYER_UI_ID_UPDATE_PAGE;
                         break;
                     case PLAYER_UPDATE_DOWNLOADING: focus = PLAYER_UI_ID_UPDATE_CANCEL; break;
-                    case PLAYER_UPDATE_DOWNLOADED: focus = PLAYER_UI_ID_UPDATE_INSTALL; break;
+                    case PLAYER_UPDATE_DOWNLOADED:
+                        focus = nk_update_install_supported() ? PLAYER_UI_ID_UPDATE_INSTALL
+                                                              : PLAYER_UI_ID_UPDATE_FOLDER;
+                        break;
                     case PLAYER_UPDATE_INSTALLED: focus = PLAYER_UI_ID_UPDATE_FOLDER; break;
                     case PLAYER_UPDATE_CHECKING:
                     case PLAYER_UPDATE_INSTALLING: focus = PLAYER_UI_ID_SETTINGS_BACK; break;
@@ -2949,6 +2960,7 @@ bool player_ui_nk_test_control_point(const PlayerUiNk *player, unsigned id, floa
     scale = nk_ui_scale_for_viewport(&player->viewport);
     if (rect.x + rect.w * 0.5f < 0.0f || rect.x + rect.w * 0.5f >= scale.logical_w ||
         rect.y + rect.h * 0.5f < 0.0f || rect.y + rect.h * 0.5f >= scale.logical_h) {
+        fprintf(stderr, "[PLAYER_UI_TEST] MOUSE_ON control=%u outside window\n", id);
         return false;
     }
     /* The inverse of nk_ui_sdl_x: logical = (window - origin) * scale. */
@@ -3013,6 +3025,10 @@ const char *player_ui_nk_test_nickname(const PlayerUiNk *player, char *count, si
 
 bool player_ui_nk_test_nickname_refused(const PlayerUiNk *player) {
     return player != NULL && player->nickname_open && player->nickname_refused;
+}
+
+bool player_ui_nk_test_touch(const PlayerUiNk *player) {
+    return player != NULL && nk_ui_input_touch_active(&player->input.input);
 }
 
 bool player_ui_nk_test_laid_out(const PlayerUiNk *player) {
@@ -3992,7 +4008,9 @@ static bool player_ui_love_all_take(PlayerUiNk *player, const NkUiEvent *transla
                     (translated->dir == NK_UI_DIR_UP || translated->dir == NK_UI_DIR_DOWN);
     bool forward;
     float step;
-    if (translated->type == NK_UI_EV_WHEEL) player->love_all_rolling = false;
+    if (translated->type == NK_UI_EV_WHEEL || translated->type == NK_UI_EV_SCROLL) {
+        player->love_all_rolling = false;
+    }
     if (!translated->down || !(vertical || translated->type == NK_UI_EV_PAGE)) return false;
     player->love_all_rolling = false;
     if (nk_ui_scroll_state(player->ui, player_ui_love_all_list_id(), &state)) {
@@ -4094,8 +4112,9 @@ bool player_ui_nk_handle_event(PlayerUiNk *player, const SDL_Event *event) {
             return true;
         }
     } else if (event->type == SDL_EVENT_KEY_DOWN && !event->key.repeat &&
-               /* A queued build can ask for tools over the library route. */
-               player->last_view != VIEW_PREREQ_CONSENT && player->last_view != VIEW_PREREQ_PROGRESS &&
+               /* Only on the library itself: a flow view (Settings, the build tools question
+                  a queued build asks, an error card) is drawn over the library route (#5024). */
+               !player_ui_nk_flow_view(player->last_view) &&
                nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_LIBRARY &&
                player->library_game_total > 0u &&
                (event->key.key == SDLK_SLASH ||
@@ -4274,6 +4293,15 @@ void player_ui_nk_note_gamepad(PlayerUiNk *player, uint32_t which, bool connecte
     (void)player_ui_nk_handle_event(player, &event);
 }
 
+void player_ui_nk_note_host_press(PlayerUiNk *player, const SDL_Event *event) {
+    NkUiEvent noted[NK_UI_INPUT_MAX_EVENTS];
+    size_t count;
+    if (player == NULL || event == NULL || !player->ready) return;
+    count = nk_ui_sdl_input_host_press(&player->input, event, noted,
+                                       sizeof(noted) / sizeof(noted[0]));
+    for (size_t i = 0u; i < count; ++i) nk_ui_push_event(player->ui, &noted[i]);
+}
+
 static PlayerUiTier player_ui_record_tier(const PlayerUiCompatibilityRecord *record) {
     return record->tier != PLAYER_UI_TIER_NONE ? record->tier
                                                : player_ui_tier_for_category(record->category);
@@ -4320,13 +4348,15 @@ static const PlayerUiCompatibilityRecord *player_ui_compatibility_record(const G
 /* The title's compatibility record: its player tier, what to expect and its
    known issues, in plain words. Returns the docs/COMPATIBILITY.md category for
    the developer view. A title with no record gets a sentence for its general
-   state and the tier its category maps to. */
+   state and the tier its category maps to, or NULL words when nothing is known
+   about it: its page then shows no What to expect card, only one plain line by
+   PLAY (#4320). */
 static const char *player_ui_compatibility_words(const GameRecord *game,
                                                  const PlayerUiCompatibilityRecord *record,
                                                  const char **expect,
                                                  const char **known_issues,
                                                  PlayerUiTier *record_tier) {
-    *expect = NK_UI_STR(ADAPTER_COMPAT_NO_TEST);
+    *expect = NULL;
     *known_issues = "";
     *record_tier = PLAYER_UI_TIER_NONE;
     if (game == NULL) return "Untested";
@@ -4341,7 +4371,6 @@ static const char *player_ui_compatibility_words(const GameRecord *game,
             *expect = NK_UI_STR(ADAPTER_COMPAT_STARTED_UNVERIFIED);
             return "Experimental";
         }
-        *expect = NK_UI_STR(ADAPTER_COMPAT_NO_BOOT_EVIDENCE);
         return "Untested";
     }
     switch (game->status) {
@@ -4463,6 +4492,7 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
             const PlayerEnhancedPartInfo *info = player_enhanced_part(p);
             char part[64];
             if (info == NULL || play.part[p] == 0) continue;
+            if (p == PLAYER_PART_WIDE_SHAPE && play.part[PLAYER_PART_WIDE] == 0) continue;
             /* "16x texture filtering" for a part with levels, else "crisp system text". */
             if (info->value_count > 2) {
                 snprintf(part, sizeof(part), NK_UI_STR(ADAPTER_TITLE_PART_WITH_VALUE),
@@ -4947,6 +4977,7 @@ static void player_ui_fill_titles(PlayerUiNk *player, const PlayerApp *app,
     for (size_t i = 0u; i < count; ++i) {
         (void)player_ui_fill_title(player, app, (int)i, false, can_build, &player->titles[i]);
     }
+    player_app_image_labels(app, player->image_labels, (int)count);
 }
 
 /* Asks the art cache for one title's disc icon (and its picture, for the
@@ -5085,6 +5116,7 @@ static PlayerUiLibraryModel player_ui_library_view(const PlayerUiNk *player, siz
     view.grid = player->library_grid;
     view.grid_count = player->library_grid_count;
     view.host = nk_platform_host_kind();
+    view.image_labels = player->image_labels;
     return view;
 }
 
@@ -5965,8 +5997,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         /* The content import notice first, then a failed automatic save backup (#3405), the
            data folder notice (#324), the library file's notice, the one summary of files
            dropped together (#2007), what the command line had that was ignored, the first move's
-           kept copies (#2744) and the saves the last run's recovery refused (#4584), in that
-           order (player_state.c). */
+           kept copies (#2744), the saves the last run's recovery refused (#4584) and the last
+           cancel (#4884), in that order (player_state.c). */
         player_app_library_notices_join(app, player->library_notice, sizeof(player->library_notice));
         if (player->library_notice[0] != '\0') model.library_notice = player->library_notice;
         if (player_app_rebuild_banner_visible(app)) {
@@ -6110,8 +6142,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 model.android_inbox_state = inbox_notice.state;
                 model.android_inbox_plays = inbox_notice.plays;
                 model.android_inbox_reason = inbox_notice.reason;
-                model.android_inbox_before = inbox_notice.before;
-                model.android_inbox_steps = inbox_notice.steps;
+                /* Not while a game runs or starts: the launch would be dropped. */
+                if (player_app_can_replace_and_play(app, index))
+                    model.android_inbox_replace = inbox_notice.replace;
             }
             model.title_index = (size_t)index;
             player_ui_title_cheats(player, app, index, &model);
@@ -6462,6 +6495,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             memset(&model, 0, sizeof(model));
             model.title = app->games[index].title_name;
             model.disc_id = app->games[index].disc_id;
+            model.image_label = player_app_image_label(app, index);
             model.title_index = (size_t)index;
             model.items = player->remove_items;
             model.item_count = player->remove_item_count;
@@ -6740,7 +6774,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         model.build_commit = NK_PLAYER_BUILD_COMMIT;
         model.data_root_line = player->data_root_line;
         model.love_all = player_app_has_theme_unlock(app, LAUNCHER_THEME_UNLOCK_WAVE);
-        model.news_on = app->settings.online_news;
+        /* Stored On in a build that cannot fetch the news shows no card (#5061). */
+        model.news_on = app->settings.online_news && app->news_available;
         model.news_state = app->news_state;
         model.news_feed = &app->news_feed;
         model.news_error = app->news_error;
@@ -6820,6 +6855,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                                                 g_title_achievement_rows);
         g_title_achievement_count = 0u;
     }
+    if (player_ui_nk_test_route(player) == PLAYER_UI_ROUTE_TITLE) {
+        player_ui_title_report_scroll(player->ui, draw_list);
+    }
 #endif
     /* The inspector's own close button turns it off in Clay; the setting follows, so the
        next frame does not turn the panel on again. */
@@ -6879,6 +6917,17 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         for (uint32_t j = 0; j < draw_list->ncmd; ++j) {
             const NkUiDrawCmd *cmd = &draw_list->cmd[j];
             if (cmd->kind != NK_UI_DRAW_TEXT || cmd->clip[3] <= cmd->clip[1]) continue;
+            const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
+            if (run && run->text) printf("%.*s ", (int)run->length, run->text);
+        }
+        printf("\n");
+    }
+    /* The page's drawn text, in one line however it wraps. */
+    if (getenv("NK_UI_TEST_PAGE_TEXT") != NULL) {
+        printf("[PLAYER_UI_TEST] page_text ");
+        for (uint32_t j = 0; j < draw_list->ncmd; ++j) {
+            const NkUiDrawCmd *cmd = &draw_list->cmd[j];
+            if (cmd->kind != NK_UI_DRAW_TEXT) continue;
             const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
             if (run && run->text) printf("%.*s ", (int)run->length, run->text);
         }
