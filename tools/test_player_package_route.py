@@ -3599,8 +3599,10 @@ class TestPlayerPackageRoute(unittest.TestCase):
             return ("WAIT_LAID_OUT=10000", f"MOUSE_ON={control}", "WAIT_MS=60",
                     "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP")
 
-        # The title's Cheats button, then the panel's switch and its first row.
-        events = ("WAIT_LAID_OUT=10000", "KEY_RETURN") + click(0x2023) + click(0x4461) + click(0x4470)
+        # The title's Cheats button, then the panel's switch and its first row. The title's page is
+        # laid out again when its package check ends, so a click before that can miss the button.
+        events = (("WAIT_LAID_OUT=10000", "KEY_RETURN", "WAIT_PACKAGE_STATUS=OK,10000")
+                  + click(0x2023) + click(0x4461) + click(0x4470))
         env = os.environ.copy()
         env.pop("NK_UI_TEST_GAME_RUNNING", None)
         env.pop("NK_UI_TEST_BIND_EBOOT", None)

@@ -268,7 +268,8 @@ display-smoke-player: player display-smoke-run
 # the player starts, with its marker in a presented frame (#4321). It needs a Windows PC (the package
 # route's tools), a Vulkan device and the UI fonts, so it is part of no aggregate gate and hosted CI
 # does not run it. Elsewhere it prints status=SKIP, which is not a pass. It reads the runtime's events
-# and stamp; display-smoke-cheats-base0 checks the guest's memory.
+# and stamp; display-smoke-cheats-base0 checks the guest's memory. A choice turned off is not yet run
+# through the player (#4321).
 .PHONY: display-smoke-player-cheats
 display-smoke-player-cheats: private export NK_DISPLAY_SMOKE_PLAYER_CHEATS := 1
 display-smoke-player-cheats:
