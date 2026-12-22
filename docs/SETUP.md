@@ -2150,13 +2150,13 @@ that random ID. The advanced **Port offset** (default `10000`, the value PPSSPP 
 game's ports on the relay; players who want to play together need the same value. Turning Online
 play off ends every connection of a running game within a moment (the lobby and each of the
 game's data streams, even after the lobby was lost), and the game opens no new one until it is
-started again. Custom server entries stay local in `settings.json`. When Online play is off, no
-host socket opens and strictly-online ad hoc imports stay fail-closed.
+started again. Custom server entries stay local in `settings.json`. When Online play and Local play are
+both off, no host socket opens and strictly-online ad hoc imports stay fail-closed.
 
 The card, the turn-off and the masking of inherited values are the player's. It always sets
 `SR_ADHOC_ENABLED`, `SR_ADHOC_SERVER`, `SR_ADHOC_PORT_OFFSET` and `SR_ADHOC_OFF_FILE` for the game
-it starts (`src/core/nk_launch.c`), off unless Online play is on, so an inherited value never turns
-it on. A developer who runs a game executable directly with `SR_ADHOC_ENABLED=1` and
+it starts (`src/core/nk_launch.c`), off unless Online play or Local play is on, so an inherited value
+never turns either on. A developer who runs a game executable directly with `SR_ADHOC_ENABLED=1` and
 `SR_ADHOC_SERVER` set connects to that server without the card, and without a turn-off file
 (`SR_ADHOC_OFF_FILE`) nothing but closing the game ends the connection.
 

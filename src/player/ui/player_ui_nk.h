@@ -2241,6 +2241,8 @@ bool player_ui_nk_test_control_point(const PlayerUiNk *player, unsigned id, floa
 const char *player_ui_nk_test_nickname(const PlayerUiNk *player, char *count, size_t cap);
 /* Test only: true while the nickname editor is open and showing its refusal note. */
 bool player_ui_nk_test_nickname_refused(const PlayerUiNk *player);
+/* Test only: true while touch is the active input, when no focus ring is drawn (#4629). */
+bool player_ui_nk_test_touch(const PlayerUiNk *player);
 /* What the library's find box holds while it is open, else NULL. */
 const char *player_ui_nk_test_find(const PlayerUiNk *player);
 /* What the open editor's or find box's note says of the last paste (#4542): "part",
@@ -2282,6 +2284,10 @@ bool player_ui_nk_handle_event(PlayerUiNk *player,
    bar's input chip follow it. `which` is the SDL joystick id. NULL player is a
    no-op. */
 void player_ui_nk_note_gamepad(PlayerUiNk *player, uint32_t which, bool connected);
+/* A key or pad press the player answers itself, before this UI sees it (a shortcut, or
+   Esc or B leaving a page): it ends touch input as any press does, so the focus ring shows
+   again (#4629). The system's Back keeps touch. NULL player is a no-op. */
+void player_ui_nk_note_host_press(PlayerUiNk *player, const union SDL_Event *event);
 /* The launcher window gained or lost input focus: the launcher music pauses
    while it is away. NULL player is a no-op. */
 void player_ui_nk_note_window_focus(PlayerUiNk *player, bool focused);
