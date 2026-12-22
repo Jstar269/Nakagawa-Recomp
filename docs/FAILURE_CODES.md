@@ -554,6 +554,7 @@ name is written as `BOOT_EVENT phase=stop reason=semantic-boundary boundary=<nam
 | `target-not-executable` | 118 | The game jumped to an address outside executable code. |
 | `unsupported-import-<name>` | 308 | The game called the system function `<name>`, which Nakagawa does not provide. The runtime's stop line and boot event cite 1139 instead for a `sceNetAdhoc` function, and 4323 for another `sceNet`, `sceHttp` or `sceSsl` function. |
 | `unsupported-interpreter-form` | 118 | The interpreter met an instruction form it does not run. |
+| `window-unavailable` | 5083 | No presenter could open the game window: the Vulkan window did not start (no display, or no Vulkan driver or loader, for example) and no GDI window could take its place, or a frame copy could not be allocated. The player sets `SR_WINDOW_REQUIRED=1` for the games it starts, and `0` for a headless acceptance launch. A launch with `1` stops before the game starts, with status 2, and the runtime prints `WINDOW_UNAVAILABLE` after the line that says what failed. The launcher's card says the game window couldn't open, what to check and where the log is. A window launch without `SR_WINDOW_REQUIRED` keeps running with no window, as before. |
 
 ## Adding a code
 

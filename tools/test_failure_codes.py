@@ -981,6 +981,10 @@ class StopBoundaryTests(unittest.TestCase):
         display = re.findall(r'#define GUI_DISPLAY_UNSUPPORTED_BOUNDARY\s+"([a-z0-9-]+)"', gui)
         self.assertEqual(len(display), 1)
         names |= set(display)
+        # And no presenter able to open the window a launch needs (#5083).
+        window = re.findall(r'#define GUI_WINDOW_UNAVAILABLE_BOUNDARY\s+"([a-z0-9-]+)"', gui)
+        self.assertEqual(len(window), 1)
+        names |= set(window)
         prefixes = set(re.findall(r'"(unsupported-import-)"', hle))
         boundaries = REGISTRY["stop_boundaries"]
         self.assertEqual(names, set(boundaries["names"]))
