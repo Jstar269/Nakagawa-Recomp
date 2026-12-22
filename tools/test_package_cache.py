@@ -392,6 +392,26 @@ class PackageCacheTests(unittest.TestCase):
         self.assertTrue(compatible.generated_c_reusable)
         self.assertIn("aot:runtime_abi_epoch", compatible.reasons)
 
+    def test_native_key_digests_path_bearing_flags(self) -> None:
+        unc_root = "\\" * 2 + "fixture-host"
+        for local in ("C:/synthetic-fixture/include", "/synthetic-fixture/include",
+                      rf"{unc_root}\synthetic-fixture\include"):
+            with self.subTest(path=local):
+                compile_flags = f'-O2 -I"{local}"'
+                link_flags = f'-Wl,-rpath,"{local}"'
+                key = self.key(compile_flags=compile_flags, link_flags=link_flags)
+                self.assertNotIn("synthetic-fixture", json.dumps(key))
+                self.assertEqual(
+                    key["native"]["components"]["compile_flags"],
+                    "sha256:" + package_cache.sha256_bytes(compile_flags.encode()),
+                )
+                for field in ("compile_flags", "link_flags"):
+                    changed = {"compile_flags": compile_flags, "link_flags": link_flags}
+                    changed[field] += " -g"
+                    decision = package_cache.compare_cache_keys(key, self.key(**changed))
+                    self.assertTrue(decision.generated_c_reusable)
+                    self.assertIn(f"native:{field}", decision.reasons)
+
     def test_a_host_key_is_unchanged_without_an_android_sdl3_library(self) -> None:
         """#3967: the SDL3 component is added only for an Android build, so a host key keeps
         its components and both digests byte for byte. The digests are pinned from the key
@@ -2471,6 +2491,40 @@ class PackageCacheTests(unittest.TestCase):
         with self.assertRaisesRegex(nk_cli.PackageBuildError, "manifest differs from the build input"):
             nk_cli._package_validate(state)
 
+    def test_an_android_export_with_makes_stamps_writes_the_exported_file(self) -> None:
+        """#5428: the stamps every Make build leaves were packaged, and the exported file's name
+        rule refuses a dot file, so no build wrote <disc>.nkandroid."""
+        disc = self.identity["disc"]["id"]
+        manifest = json.loads((ROOT / "assets/titles/display-smoke.json").read_text(encoding="utf-8"))
+        manifest["id"] = self.identity["manifest"]["id"]
+        manifest["game_name"] = "synthetic"
+        package_dir, key, _cache = self._runtime_v3_package("android-stamps")
+        self._write_build_outputs(package_dir)
+        stamps = (f".flight-identity-{'0' * 40}-none", ".recomp-trace-0")
+        for name in stamps:
+            self.assertTrue((package_dir / name).is_file(), name)
+        nk_cli._package_validate(types.SimpleNamespace(
+            actual_hash=self.inputs["executable"]["sha256"], build_dir=package_dir,
+            cache_key=key, entry={"title_id": manifest["id"], "is_experimental": False},
+            manifest=manifest, manifest_cache_path=None, module_dir=None,
+            reporter=mock.Mock(), stage_observer=None, title_input_identity=self.identity,
+            args=types.SimpleNamespace(target="android"), cache_stage_dir=None,
+        ))
+        completion = package_cache.read_bounded_json(package_dir / "completion-manifest.json")
+        listed = {item["path"] for item in completion["artifacts"]}
+        for name in stamps:
+            with self.subTest(listed=name):
+                self.assertNotIn(name, listed)
+
+        export = nk_cli.android_export_root(self.root / "user", disc)
+        target_dir = export / "packages" / disc
+        shutil.copytree(package_dir, target_dir)
+        package_cache.write_local_title_input_identity(export, self.identity)
+        reporter = mock.Mock(is_json_stdout=True)
+        nk_cli._announce_android_export(target_dir, reporter)
+        logged = [call.args[0] for call in reporter.log.call_args_list]
+        self.assertTrue((export / f"{disc}.nkandroid").is_file(), logged)
+
     def _write_build_outputs(self, package_dir: Path) -> None:
         for name, text in {
             "synthetic_recomp.c": "generated C",
@@ -2486,6 +2540,8 @@ class PackageCacheTests(unittest.TestCase):
             "codegen_profile.json": "{}",
             "runtime_profile.json": "{}",
             ".codegen-profile-12345678": "stamp",
+            f".flight-identity-{'0' * 40}-none": "stamp",
+            ".recomp-trace-0": "stamp",
         }.items():
             (package_dir / name).write_text(text, encoding="utf-8")
         staged_inputs = package_dir / "staged-inputs"
@@ -3706,9 +3762,53 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
                 raise RuntimeError("the build stopped")
         self.assertNotIn("CODEGEN_USER_ARGS", os.environ)
 
+    def test_both_cache_keys_use_the_capture_content_across_folders(self) -> None:
+        manifest_path = self.root / "synthetic.json"
+        manifest_path.write_text(json.dumps(self.MANIFEST), encoding="utf-8")
+        inputs: dict[str, object] = {
+            "manifest": {"sha256": package_cache.sha256_file(manifest_path)},
+            "executable": {"sha256": "1" * 64},
+            "modules": [], "psp_header": None,
+        }
+
+        identity = package_cache.build_title_input_identity(
+            manifest={"id": "synthetic-cache-test", "schema_version": 1},
+            executable_name="EBOOT.BIN", executable_sha256="1" * 64, modules=[],
+        )
+
+        def build_options(folder: str, words: tuple[int, ...], *, separate: bool = False):
+            capture = _write_synthetic_capture(self.root / folder, 0x08A10000, words)
+            capture_arg = f'--code-capture "{capture.as_posix()}"' if separate else self._codegen_args([capture])
+            environment = {"CODEGEN_USER_ARGS": f"--omit-aot=0x08804200 {capture_arg}"}
+            with (
+                mock.patch.dict(os.environ, environment),
+                mock.patch.object(nk_cli, "_runtime_build_environment", return_value=environment),
+                mock.patch.object(package_cache, "compiler_identity", return_value="synthetic-compiler"),
+                mock.patch.object(package_cache, "compiler_target", return_value="synthetic-target"),
+            ):
+                cli = nk_cli._current_package_cache_key(
+                    self.MANIFEST, manifest_path, "1" * 64, None, None, identity,
+                )
+                planner, options, _ = title_codegen_plan._cache_key_for_build(
+                    input_hashes=inputs, title_input_identity=identity, plan=self.PLAN,
+                    selected_optional=set(), funcs_per_chunk=nk_cli._package_codegen_options(
+                        self.MANIFEST, environment,
+                    )["funcs_per_chunk"], compiler_name="gcc",
+                )
+            self.assertEqual(cli, planner)
+            self.assertEqual(options["code_captures"], 1)
+            metadata = json.dumps(package_cache.cache_metadata(planner, options))
+            self.assertNotIn(folder, metadata)
+            self.assertIn("--omit-aot=0x08804200", metadata)
+            return planner
+
+        key = build_options("synthetic-original", (0x03E00008, 0))
+        self.assertEqual(key, build_options("synthetic moved", (0x03E00008, 0), separate=True))
+        self.assertNotEqual(key, build_options("synthetic-changed", (0x03E00008, 1)))
+
     def test_both_option_builders_count_captures_identically(self) -> None:
-        paths = [Path("/data/a/code_capture_08a10000_0123456789abcdef.nkcap"),
-                 Path("/data/a/code_capture_08a20000_fedcba9876543210.nkcap")]
+        paths = [_write_synthetic_capture(self.folder, target, (0x03E00008, 0))
+                 for target in (0x08A10000, 0x08A20000)]
         for environment in ({}, {"CODEGEN_USER_ARGS": "--omit-aot=0x1"},
                             {"CODEGEN_USER_ARGS": self._codegen_args(paths)}):
             with self.subTest(environment=environment):

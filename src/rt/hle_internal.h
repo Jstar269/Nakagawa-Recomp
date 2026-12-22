@@ -1492,6 +1492,8 @@ int data_archive_guest_path_allowed(const char *guest_path);
 uint32_t h_io_open_path(const char *path, uint32_t flags, int forced_slot);
 uint32_t hle_io_probe_open(const char *path);
 int io_host_seek(FILE *host, uint32_t offset);
+int hle_io_pgd_read_at(void *source, uint32_t offset, uint8_t *dst, uint32_t len);
+uint32_t hle_io_edata_setup(uint32_t fd, int licensee_key_set);
 int io_restore_truncated_gap(Fd *f);
 uint32_t h_IoWrite(CpuState *s);
 uint32_t h_IoRead(CpuState *s);
