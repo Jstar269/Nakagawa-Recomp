@@ -244,7 +244,7 @@ ISO/XB path, each progress update carries only:
 
 Instead of exposing raw exception stack traces or compiler lines, errors provide a stable code, human explanation, and actionable remediation. Each code below is followed by the error card's title in parentheses, then its sentence:
 
-- `ISO_CORRUPT` (*"Not a PSP disc image"*): *"This file isn't a PSP disc image."*
+- `ISO_CORRUPT` (*"Not a PSP disc image"*): *"That file isn't a PSP disc image. Choose another one."*
 - `STAGED_EXECUTABLE_INVALID` (*"Prepared game file is invalid"*): the launch check's own reason for refusing the prepared executable.
 - `LIBRARY_WRITE_FAILED` (*"Could not save to library"*): *"The game could not be saved to your library. Free some disk space and check that your user data folder can be written to, then try again."*
 - `SOURCE_NOT_FOUND` (*"Game file not found"*): *"Nakagawa could not locate the source ISO file on disk."* Only the player's `--view=error` test view raises it today.
