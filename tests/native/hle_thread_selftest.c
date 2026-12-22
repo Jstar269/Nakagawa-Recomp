@@ -31378,6 +31378,8 @@ static void test_archive_discovery_parallel_open_keeps_order(void) {
         { 4, 0, 0, 1, PARALLEL_ARCHIVES, "4 threads, no helper started" },
         { 4, 10, 0, 0, PARALLEL_ARCHIVES - 1u + 55u, "4 threads, open 10 failed" },
         { 4, 0, 10, 0, PARALLEL_ARCHIVES * 2u, "4 threads, mount 10 failed" },
+        /* The 17th adopt reserves beyond the 16-slot mount array before its name copy. */
+        { 4, 0, 17, 0, PARALLEL_ARCHIVES * 2u, "4 threads, mount 17 failed after reserve grew" },
     };
     for (size_t m = 0; m < sizeof modes / sizeof modes[0]; m++) {
         char what[160];
@@ -83482,6 +83484,13 @@ static int hle_selftest_main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--rtc-rfc2822-local") == 0) {
         test_rtc_rfc2822_local();
         fprintf(stderr, "rtc-rfc2822-local: %d checks, %d failures\n", s_checks, s_failures);
+        free(g_mem_base);
+        return s_failures ? 1 : 0;
+    }
+
+    if (argc > 1 && strcmp(argv[1], "--parallel-archive-discovery") == 0) {
+        test_archive_discovery_parallel_open_keeps_order();
+        fprintf(stderr, "parallel-archive-discovery: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
         return s_failures ? 1 : 0;
     }

@@ -347,7 +347,8 @@ def synthetic_art_iso(
 
 def write_large_library(scratch: Path, data: Path, count: int,
                         first_title_name: str | None = None,
-                        first_disc_id: str | None = None) -> None:
+                        first_disc_id: str | None = None,
+                        missing_sources: tuple[int, ...] = ()) -> None:
     """A saved library of `count` experimental titles, each on its own synthetic
     disc with its own one-pixel ICON0.PNG, in the player's data folder `data`.
     The first title can have a specific name and disc ID for compatibility checks."""
@@ -359,8 +360,9 @@ def write_large_library(scratch: Path, data: Path, count: int,
         iso = discs / f"{disc_id}.iso"
         if iso.exists():  # A second image can carry the same disc ID.
             iso = discs / f"{disc_id}-{index}.iso"
-        synthetic_art_iso(iso, include_picture=False,
-                          icon_bytes=png_pixel(index % 251, (index * 7) % 251, 90))
+        if index not in missing_sources:
+            synthetic_art_iso(iso, include_picture=False,
+                              icon_bytes=png_pixel(index % 251, (index * 7) % 251, 90))
         games.append({
             "disc_id": disc_id,
             "title_name": (first_title_name if index == 0 and first_title_name is not None
@@ -1714,7 +1716,9 @@ class PlayerUiDesignTokenTests(unittest.TestCase):
 
         widgets = _c_code("src/ui/nk_ui_widgets.c")
         tile = _c_function_body(widgets, "nk_ui_tile")
-        disc = re.search(r"spec->disc_id,\s*NK_UI_TYPE_LABEL_S,\s*theme->(\w+)\)", tile)
+        disc = re.search(r"NkUiTextStyle id_style\s*=\s*nk_ui_type\(NK_UI_TYPE_LABEL_S,\s*theme->(\w+)\)", tile)
+        self.assertRegex(tile, r"nk_ui_text\(ui, nk_ui_child_id\(id, 10u\),\s*"
+                               r"nk_ui_text_clamp\(ui, spec->disc_id, &id_style,[^,]+,\s*1\), &id_style\)")
         card = re.search(r"style = nk_ui_fill\((.*?),\s*focused \|\|", tile, re.S)
         caption = re.search(r"placeholder, NK_UI_TYPE_MICRO,\s*theme->(\w+)\)",
                             _c_function_body(widgets, "nk_ui_art_content"))
@@ -1867,7 +1871,7 @@ class LaunchMusicTimingTests(unittest.TestCase):
             assert_launch_waits_for_the_music(self, stdout)
 
 
-UPDATE_RELEASES_URL = "https://api.github.com/repos/Jstar269/nakagawa-recomp/releases?per_page=10"
+UPDATE_RELEASES_URL = "https://api.github.com/repos/Jstar269/nakagawa-recomp/releases/latest"
 UPDATE_DOWNLOAD_PREFIX = "https://github.com/Jstar269/nakagawa-recomp/releases/download/"
 # The most one update step (check, download, install) may take in a WAIT_UPDATE step. A
 # ceiling, not a sleep: the script moves on as soon as the phase is reached.
@@ -1889,6 +1893,9 @@ def _release_newer_than_player() -> str:
 
 # The release the update fixture serves as the newest one.
 UPDATE_NEWER_VERSION = _release_newer_than_player()
+# The release file a player on this host takes (update_check.h, nk_update_asset_name).
+UPDATE_PLATFORM_FILE = (f"nakagawa-recomp-{UPDATE_NEWER_VERSION}-"
+                        + ("windows-x64.zip" if sys.platform == "win32" else "linux-x64.tar.gz"))
 
 # A TEST-ONLY minisign signer for the synthetic releases: Ed25519 (RFC 8032) in plain
 # Python, so no package is needed. Its key pair is derived from a fixed label at run
@@ -2172,7 +2179,7 @@ def write_update_fixture(
 ) -> None:
     """Synthetic GitHub answers for Check for updates, as the regression build's
     transport reads them from NK_UI_TEST_UPDATE_DIR: releases.json for
-    the Releases API, then each asset by its file name. The ZIP has the release
+    the Releases API's latest release, then each asset by its file name. The ZIP has the release
     ZIP's layout (bin/nakagawa_player.exe and SHA256SUMS.txt), with fixed dates so
     one release's files are the same bytes in every run. The checksum file is signed
     both ways with the TEST-ONLY signers: a .minisig (unless signed is False;
@@ -2185,8 +2192,8 @@ def write_update_fixture(
     import zipfile
 
     # The release file a player on this host takes (update_check.h, nk_update_asset_name):
-    # the Windows ZIP on Windows, the Linux archive on Linux. Only Windows downloads it, so
-    # its bytes are the ZIP's on every host.
+    # the Windows ZIP on Windows, the Linux archive on Linux. Only Windows unpacks it (Linux
+    # downloads and checks it, #5102), so its bytes are the ZIP's on every host.
     platform_file = "windows-x64.zip" if sys.platform == "win32" else "linux-x64.tar.gz"
     name = f"nakagawa-recomp-{version}-{platform_file}"
     files = {"bin/nakagawa_player.exe": b"synthetic player\n", "START HERE.txt": b"synthetic\n"}
@@ -2243,7 +2250,8 @@ def write_update_fixture(
         release["assets"].append(  # type: ignore[union-attr]
             {"name": f"{name}.sha256.minisig2", "size": len(signature_pq), "state": "uploaded",
              "browser_download_url": f"{UPDATE_DOWNLOAD_PREFIX}{tag}/{name}.sha256.minisig2"})
-    (folder / "releases.json").write_text(json.dumps([release]), encoding="utf-8")
+    # One release, not a list: what "releases/latest" answers with.
+    (folder / "releases.json").write_text(json.dumps(release), encoding="utf-8")
 
 
 def update_report(stdout: str) -> tuple[list[dict[str, str]], list[str]]:
@@ -2343,6 +2351,7 @@ class NativePlayerUiTests(unittest.TestCase):
         library_titles: int = 0,
         library_first_title_name: str | None = None,
         library_first_disc_id: str | None = None,
+        library_missing_sources: tuple[int, ...] = (),
         dedicated_data_root: bool = False,
         settings: dict[str, object] | None = None,
         package_built_by: str | None = None,
@@ -2646,6 +2655,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     library_titles,
                     library_first_title_name,
                     library_first_disc_id,
+                    library_missing_sources,
                 )
             if settings is not None:
                 # A settings.json saved before this run, where the player reads it.
@@ -3890,6 +3900,21 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertIn("--help", completed.stderr)
                     self.assertNotIn("[PLAYER_UI_TEST] frame=", completed.stdout)
 
+    def test_a_misspelt_ui_test_option_fails_the_run(self) -> None:
+        """#3781: in the UI-test build an unknown --ui-test-* option is refused by name with exit
+        code 2, even in a start that opens the launcher. Failing before: it was ignored like any
+        unknown option, so a test with a typo in it ran the launcher and tested nothing."""
+        with tempfile.TemporaryDirectory(prefix=".player-ui-test-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            for args in (("--ui-test-evnets=QUIT",), ("--ui-test-screnshot", "shot.bmp"),
+                         ("--view=library", "--ui-test-")):
+                with self.subTest(args=args):
+                    completed = self.run_player_args(scratch, *args)
+                    self.assertEqual(completed.returncode, 2, completed.stdout + completed.stderr)
+                    name = next(arg for arg in args if arg.startswith("--ui-test-")).split("=")[0]
+                    self.assertIn(f"Unknown option: {name}.", completed.stderr)
+                    self.assertNotIn("[PLAYER_UI_TEST] frame=", completed.stdout)
+
     @staticmethod
     def library_notices(stdout: object) -> list[str]:
         """The library's notice line, word for word, each time a frame drew a new one."""
@@ -4155,6 +4180,24 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("[PLAYER_UI_TEST] pick_taken what=fonts main_thread=1", stdout)
         self.assertNotIn("main_thread=0", stdout)
 
+    def test_a_disc_picker_that_cannot_open_shows_a_card(self) -> None:
+        """#5055: when the desktop disc picker cannot open, its callback gets no file list.
+        The player shows a card that says so, with SDL's reason in the log and the details.
+        Failing before: the reason went to the console only and the library stayed as it was,
+        so pressing Choose a disc image seemed to do nothing."""
+        run = self.run_player(
+            "library", ("KEY_O", "WAIT_MS=100", "PICK_FAIL=No portal is available",
+                        "WAIT_VIEW=error,5000", "WAIT_MS=100"))
+        stdout = str(run["stdout"])
+        self.assertIn("[PLAYER_UI_TEST] pick_file answered", stdout)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[-1]["view"], "error", stdout)
+        self.assertEqual(frames[-1]["error"], "DISC_PICKER_FAILED", stdout)
+        self.assertEqual(frames[-1]["picker"], "0", "the answered picker is closed")
+        self.assertIn("DISC_PICKER_FAILED: the file picker could not open: No portal is available",
+                      str(run["stderr"]))
+
     def test_a_font_pick_of_several_documents_reaches_the_import_whole(self) -> None:
         """#4031: Android's picker answers Choose font files with several content://
         documents, and the launcher imported only the first. The regression build answers
@@ -4183,7 +4226,14 @@ class NativePlayerUiTests(unittest.TestCase):
 
         Keep everything and Esc go back to Settings with nothing moved. Reset
         renames this run's scratch user data folders to "-backup-<stamp>" and
-        quits; the test build skips starting the fresh copy and says so."""
+        quits; the test build skips starting the fresh copy and says so.
+
+        #5100: Reset also deletes the RetroAchievements sign-in token, where the PC has a
+        credential store (Windows). In this build the delete goes to the run's own store
+        (player_ui_test_credential_delete), never the PC's.
+
+        Failing before: the reset called nk_platform_credential_delete itself, so on Windows
+        this test deleted the token of the PC that ran it and the run's store saw no delete."""
         keep = self.run_player("factory-reset", ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100"))
         self.assert_next_ui_active(keep["stdout"])
         frames = keep["frames"]
@@ -4192,9 +4242,11 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(self.focus_trail(keep)[0], str(0x4517), "Keep everything has focus")
         self.assertEqual(self.screens(keep)[-1][0], "settings")
         self.assertNotIn("Factory reset: moved", keep["stdout"])
+        self.assertNotIn("ach_credential delete", keep["stdout"])
         escape = self.run_player("factory-reset", ("WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100"))
         self.assertEqual(self.screens(escape)[-1][0], "settings", "Esc goes back to Settings")
         self.assertNotIn("Factory reset: moved", escape["stdout"])
+        self.assertNotIn("ach_credential delete", escape["stdout"])
 
         reset = self.run_player("factory-reset",
                                 ("WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=50", "KEY_RETURN",
@@ -4207,6 +4259,10 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertRegex(after, r"-backup-\d{8}-\d{6}(-\d+)?$")
             self.assertTrue(after.startswith(before), (before, after))
         self.assertIn("[PLAYER_UI_TEST] factory_reset restart=skipped", stdout)
+        self.assertEqual(stdout.count("[PLAYER_UI_TEST] ach_credential delete=1"),
+                         1 if sys.platform == "win32" else 0,
+                         "the token is deleted once, from the run's own store, where the PC "
+                         "has a credential store")
 
     def test_factory_reset_view_refuses_an_explicit_data_root(self) -> None:
         refused = self.run_player("factory-reset", dedicated_data_root=True)
@@ -4789,6 +4845,7 @@ class NativePlayerUiTests(unittest.TestCase):
         "online_play": str(0x456C), "online_play_toggle": str(0x456D),
         "online_play_preset": str(0x456E), "online_play_server": str(0x456F),
         "online_play_port": str(0x4567), "local_play_toggle": str(0x4710),
+        "discord": str(0x4556),
         "cover_art": str(0x4563), "refresh_cover_art": str(0x4564),
         "build_cache": str(0x451A), "share_libraries": str(0x451B),
         "build_speed": str(0x4555),
@@ -6346,13 +6403,16 @@ class NativePlayerUiTests(unittest.TestCase):
     # run arguments, NK_UI_TEST_ACHIEVEMENTS). Each is taken at both window sizes and text sizes.
     # On Settings the focus ends on Back, past the Achievements rows: at Larger text the page
     # scrolls to show the focused control, and Back brings the last row's sentence into view.
+    # Down stops at Back, so TO_ONLINE_BACK presses it more often than the page has rows: how many
+    # there are depends on the platform and the settings (#4861).
+    TO_ONLINE_BACK = TO_ONLINE_PAGE + ("KEY_DOWN",) * 20
     RA_SCREENSHOTS: tuple[tuple[str, str, tuple[str, ...], dict[str, object], str], ...] = (
-        ("ra-settings-off", "settings", TO_ONLINE_PAGE + ("KEY_DOWN",) * 9, {}, ""),
-        ("ra-settings-on-sign-in", "settings", TO_ONLINE_PAGE + ("KEY_DOWN",) * 10,
+        ("ra-settings-off", "settings", TO_ONLINE_BACK, {}, ""),
+        ("ra-settings-on-sign-in", "settings", TO_ONLINE_BACK,
          {"settings": {"achievements_enabled": True}}, ""),
-        ("ra-settings-signed-in", "settings", TO_ONLINE_PAGE + ("KEY_DOWN",) * 10,
+        ("ra-settings-signed-in", "settings", TO_ONLINE_BACK,
          {"settings": {"achievements_enabled": True}}, "signed-in"),
-        ("ra-settings-cheats-off", "settings", TO_ONLINE_PAGE + ("KEY_DOWN",) * 10,
+        ("ra-settings-cheats-off", "settings", TO_ONLINE_BACK,
          {"settings": {"achievements_enabled": True, "cheats": True}}, "signed-in"),
         # A game's page is scrolled by the wheel to its RetroAchievements card (RA_TITLE_WHEEL).
         ("ra-title-list", "library", OPEN_TITLE,
@@ -6414,6 +6474,32 @@ class NativePlayerUiTests(unittest.TestCase):
                         shown = self.achievements_lines(run, "title")
                         self.assertTrue(shown and shown[-1].startswith(disc), (picture, shown))
                         self.assertFalse(self.enhanced_pages(run), (picture, "left the page"))
+
+    def test_next_ui_achievements_screenshot_routes_reach_back(self) -> None:
+        """#4861: each Settings route in RA_SCREENSHOTS passes the Achievements rows and ends on
+        Back. The screenshot run checks that only when it is asked for, so this walks the same
+        routes without screenshots, at both text sizes, without and with the Discord status row,
+        which shows only where the build has it or while it is stored On. Off Windows the
+        Achievements switch shows only while it is stored On, so the route with it off is left out.
+
+        Failing before: with the Discord status row the counted routes ended one row short, on
+        the cheat database."""
+        for name, view, events, kwargs, fixture in self.RA_SCREENSHOTS:
+            settings: dict[str, object] = dict(kwargs.get("settings", {}))  # type: ignore[call-overload]
+            if view != "settings" or (os.name != "nt" and "achievements_enabled" not in settings):
+                continue
+            env = {"NK_UI_TEST_ACHIEVEMENTS": fixture} if fixture else None
+            for text_size in sorted({size for _, _, size in self.RA_WINDOWS}):
+                for discord in (False, True):
+                    with self.subTest(route=name, text_size=text_size, discord=discord):
+                        run = self.next_ui_run(
+                            view, events + ("WAIT_MS=250",), env_extra=env,
+                            settings={**settings, "text_size": text_size, "discord_presence": discord})
+                        trail = self.focus_trail(run)
+                        self.assertEqual(trail[-1], self.SETTINGS_FOCUS["back"], trail)
+                        self.assertIn(self.SETTINGS_ACHIEVEMENTS, trail)
+                        if discord:
+                            self.assertIn(self.SETTINGS_FOCUS["discord"], trail)
 
     def test_next_ui_motion_tab_changes_frame_pacing(self) -> None:
         """Frame pacing keeps its fps_cap values under Enhanced > Motion: E moves from Picture
@@ -7032,6 +7118,29 @@ class NativePlayerUiTests(unittest.TestCase):
                          [self.ENHANCED_PART_KEYS[part] for part in flattened],
                          "the page reports a value for every part, in the same order")
 
+    def test_next_ui_enhanced_wide_picture_shape_row_only_when_wide_on(self) -> None:
+        """#4966: Picture shape appears right under Widescreen only when Widescreen is on."""
+        off_run = self.next_ui_run(
+            "settings", self.OPEN_ENHANCED,
+            settings={"enhanced": {"default": "enhanced", "wide": "off"}},
+        )
+        self.assertNotIn("wideshape", self.enhanced_layouts(off_run)[-1]["groups"])
+        self.assertNotIn("wideshape", self.enhanced_pages(off_run)[-1])
+        on_run = self.next_ui_run(
+            "settings",
+            self.OPEN_ENHANCED + ("KEY_DOWN", "WAIT_MS=50") * 5 +
+            ("KEY_RIGHT", "WAIT_MS=80", "KEY_RIGHT", "WAIT_MS=80", "KEY_ESCAPE", "WAIT_MS=120"),
+            settings={"enhanced": {"default": "enhanced", "wide": "fill"}},
+        )
+        self.assertIn("Picture:af,wide,wideshape,", self.enhanced_layouts(on_run)[-1]["groups"])
+        pages = self.enhanced_pages(on_run)
+        self.assertEqual([page["wideshape"] for page in pages], ["Adaptive", "16:9", "21:9"])
+        saved = on_run["settings"]
+        assert isinstance(saved, dict)
+        enhanced = saved.get("enhanced")
+        assert isinstance(enhanced, dict)
+        self.assertEqual(enhanced.get("wideshape"), "21:9")
+
     def test_next_ui_enhanced_focus_reaches_every_option_and_changes_left_right(self) -> None:
         """Each row of a tab is one stop. With the keyboard, Down from Graphics preset is Play
         mode, then the active tab, then that tab's rows from the top, each once and in the order
@@ -7092,7 +7201,7 @@ class NativePlayerUiTests(unittest.TestCase):
             "fps_cap": -1,
             "graphics_preset": "custom",
             "enhanced": {
-                "default": "enhanced", "af": "16", "wide": "off", "upscale": "off",
+                "default": "enhanced", "af": "16", "wide": "off", "wideshape": "adaptive", "upscale": "off",
                 "texpack": "off", "twin": "off", "ssaa": "off", "mips": "off",
                 "texscale": "off", "smart2d": "off", "depth": "off", "text": "off",
                 "smooth": "off",
@@ -8771,33 +8880,45 @@ class NativePlayerUiTests(unittest.TestCase):
         fixed wait once ended before the install did on a busy runner (CI run
         42312214991). The slow link (600 ms per download request, so the download
         outlasts the 1.5 s the old script gave it) keeps the script honest."""
-        events = self.UPDATE_TO_DOWNLOAD
+        events = self.UPDATE_TO_DOWNLOAD + (f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}",)
         if sys.platform == "win32":
-            events += (f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}", "KEY_RETURN",
-                       f"WAIT_UPDATE=installed,{UPDATE_STEP_TIMEOUT_MS}")
+            events += ("KEY_RETURN", f"WAIT_UPDATE=installed,{UPDATE_STEP_TIMEOUT_MS}")
         else:
-            events += ("WAIT_MS=500",)
+            events += ("WAIT_MS=300",)
         run, steps, requests = self.update_run(
             "updates", events, {}, env_extra={"NK_UI_TEST_UPDATE_REQUEST_DELAY_MS": "600"})
         names = [step["update"] for step in steps]
         self.assertEqual(steps[0]["newest"], f"v{UPDATE_NEWER_VERSION}")
         self.assertIn("available", names)
         self.assertEqual(requests[0], UPDATE_RELEASES_URL)
-        if sys.platform != "win32":
-            # No install off Windows yet (#5102): the release page only.
-            self.assertEqual(names, ["available"], steps)
-            self.assertEqual(len(requests), 1)
-            self.assertIn(f"open_url=https://github.com/Jstar269/nakagawa-recomp/releases/tag/v{UPDATE_NEWER_VERSION}",
-                          run["stdout"])
-            return
-        self.assertEqual(names, ["available", "downloaded", "installed"], steps)
+        release_file = f"v{UPDATE_NEWER_VERSION}/{UPDATE_PLATFORM_FILE}"
         self.assertEqual(
             requests[1:],
-            [UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip.sha256",
-             UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip.sha256.minisig",
-             UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip.sha256.minisig2",
-             UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip"],
-            "the checksum file and its two signatures first, then the ZIP, each once")
+            [UPDATE_DOWNLOAD_PREFIX + release_file + ".sha256",
+             UPDATE_DOWNLOAD_PREFIX + release_file + ".sha256.minisig",
+             UPDATE_DOWNLOAD_PREFIX + release_file + ".sha256.minisig2",
+             UPDATE_DOWNLOAD_PREFIX + release_file],
+            "the checksum file and its two signatures first, then the release file, each once")
+        if sys.platform != "win32":
+            # Linux (#5102): Download works and Install is not built yet. The checked file is
+            # kept, and the page's next step is its folder: no Install button, and no text
+            # written for the Windows ZIP.
+            self.assertEqual(names, ["available", "downloaded"], steps)
+            downloaded = steps[-1]
+            self.assertEqual(re.split(r"[\\/]", downloaded["zip"])[-2:],
+                             ["downloads", UPDATE_PLATFORM_FILE], downloaded)
+            self.assertEqual(downloaded["install"], "none")
+            text = self.update_texts(run["stdout"])["downloaded"]
+            self.assertIn("OPEN FOLDER", text)
+            self.assertIn("Unpack it", text)
+            for word in ("INSTALL", "Install", "Windows", "ZIP", ".exe"):
+                self.assertNotIn(word, text)
+            frames = run["frames"]
+            assert isinstance(frames, list)
+            self.assertEqual(frames[-1]["view"], "updates")
+            self.assertEqual(frames[-1]["next_focus"], str(0x4526), "Open folder has the focus")
+            return
+        self.assertEqual(names, ["available", "downloaded", "installed"], steps)
         installed = steps[-1]
         # The player writes its own separator, not the one of the Python running this test
         # (MSYS2's python has os.sep "/" on Windows), so compare the path's last components.
@@ -8839,8 +8960,8 @@ class NativePlayerUiTests(unittest.TestCase):
         as shown reads back, through the parser the player starts with (CommandLineToArgvW),
         as that folder. Failing-before: each of the three said otherwise."""
         if sys.platform != "win32":
-            self.skipTest("Download and Install run on Windows only; elsewhere the page "
-                          "offers the release page (test_update_check_finds_downloads_and_"
+            self.skipTest("Install runs on Windows only; elsewhere the page offers the "
+                          "downloaded file's folder (test_update_check_finds_downloads_and_"
                           "installs_a_newer_release checks that)")
         events = self.UPDATE_TO_DOWNLOAD + (
             f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=300", "KEY_RETURN",
@@ -9138,8 +9259,6 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[-1]["view"], "updates")
 
     def test_update_download_that_does_not_match_its_checksum_is_refused(self) -> None:
-        if sys.platform != "win32":
-            self.skipTest("the update download runs on Windows only")
         _, steps, _ = self.update_run(
             "updates", self.UPDATE_TO_DOWNLOAD + (f"WAIT_UPDATE=failed,{UPDATE_STEP_TIMEOUT_MS}",),
             {"wrong_checksum": True})
@@ -9151,8 +9270,6 @@ class NativePlayerUiTests(unittest.TestCase):
         """Owner request (v0.0.2): the checksum is trusted only under valid signatures
         from the player's keys; a bad one, classic or post-quantum (#3949), stops before
         the ZIP is asked for."""
-        if sys.platform != "win32":
-            self.skipTest("the update download runs on Windows only")
         for fixture in ({"bad_signature": True}, {"bad_signature_pq": True}):
             with self.subTest(fixture=fixture):
                 _, steps, requests = self.update_run(
@@ -9163,10 +9280,10 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(steps[-1]["zip"], "none", "nothing is kept or offered to install")
                 self.assertEqual(
                     requests[1:],
-                    [UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip.sha256",
-                     UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip.sha256.minisig",
-                     UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip.sha256.minisig2"],
-                    "the ZIP is never requested")
+                    [UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/{UPDATE_PLATFORM_FILE}.sha256",
+                     UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/{UPDATE_PLATFORM_FILE}.sha256.minisig",
+                     UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/{UPDATE_PLATFORM_FILE}.sha256.minisig2"],
+                    "the release file is never requested")
 
     def test_update_without_a_signing_key_or_signature_offers_only_the_release_page(self) -> None:
         """A build without both update-signing keys, or a release without both
@@ -9912,6 +10029,38 @@ class NativePlayerUiTests(unittest.TestCase):
             run["stdout"],
         )
 
+    def test_cache_sync_rerequests_offscreen_post_build_check(self) -> None:
+        """#4806: sync a filtered library while a completed build waits behind a real worker."""
+        run = self.next_ui_run(
+            "library",
+            ("WAIT_LAID_OUT=5000", "KEY_SLASH", "WAIT_LAID_OUT=5000", "TEXT=title 2",
+             "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_LAID_OUT=5000",
+             "QUEUE_BEHIND_BUILD_CHECK", "SYNC_DURING_BUILD_CHECK"),
+            library_titles=7,
+            # Releasing the queue exercises its ordinary missing-disc path
+            # without needing to launch any package-building tools.
+            library_missing_sources=(2, 3, 4, 5, 6),
+            wait_background=True,
+            env_extra={"NK_UI_TEST_PACKAGE_GATE_DISC": "SCAL00000"},
+        )
+        stdout = str(run["stdout"])
+        sync = re.search(r"build_check_sync before=(\d+) after=(\d+) session=(\d+)", stdout)
+        self.assertIsNotNone(sync, stdout)
+        assert sync is not None
+        self.assertGreater(int(sync[2]), int(sync[1]), stdout)
+        worker = (f"build_check_worker disc=SCAL00001 index=0 cache={sync[2]} session={sync[3]} "
+                  "forced=1 shown_only=1 shown=0 selected=0 pending=5")
+        self.assertIn(worker, stdout[sync.end():],
+                      f"No current-epoch worker for the off-screen build with five queued titles\n{stdout}")
+        completion = (rf"post_build_validation status=\d+ .*build_session_generation={sync[3]} "
+                      rf"current_build_session_generation={sync[3]}\b")
+        self.assertRegex(stdout[stdout.index(worker) + len(worker):], completion)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[-1]["rebuild_queue"], "5", stdout)
+        self.assertEqual(frames[-1]["rebuild_queue_active"], "0", stdout)
+        self.assertEqual(frames[-1]["rebuild_queue_paused"], "0", stdout)
+
     def test_worker_start_failure_does_not_block_other_title_builds(self) -> None:
         """A's worker-start failure cannot strand the post-build latch for B.
 
@@ -10235,11 +10384,14 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(error_frames[1]["error"], "ISO_CORRUPT")
         self.assertEqual(error_frames[2]["picker"], "1")
 
-        missing_source = self.run_player("error", ("KEY_RETURN",))
-        missing_source_frames = missing_source["frames"]
-        assert isinstance(missing_source_frames, list)
-        self.assertEqual(missing_source_frames[0]["error"], "SOURCE_NOT_FOUND")
-        self.assertEqual(missing_source_frames[1]["picker"], "1")
+        # The card below is the --ui-test-view error fixture's (main.c sets SOURCE_NOT_FOUND
+        # and its pick-again itself): no production route raises it (#4731). This checks only
+        # that a pick-again card's recovery opens the picker, not how a missing image is found.
+        fixture_card = self.run_player("error", ("KEY_RETURN",))
+        fixture_card_frames = fixture_card["frames"]
+        assert isinstance(fixture_card_frames, list)
+        self.assertEqual(fixture_card_frames[0]["error"], "SOURCE_NOT_FOUND")
+        self.assertEqual(fixture_card_frames[1]["picker"], "1")
 
     def test_invalid_disc_in_wizard_is_visible_without_a_selected_iso(self) -> None:
         rejected = self.run_player("wizard2", drop_invalid_iso=True)
@@ -10745,8 +10897,10 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[1]["package_cancelled"], "0")
 
     def test_next_ui_error_card_recovers_like_the_existing_card(self) -> None:
-        missing_source = self.run_player("error", ("KEY_RETURN",))
-        frames = missing_source["frames"]
+        # SOURCE_NOT_FOUND here is the --ui-test-view error fixture's pick-again card, which no
+        # production route raises (#4731): its recovery opens the picker; the codes below don't.
+        fixture_card = self.run_player("error", ("KEY_RETURN",))
+        frames = fixture_card["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[0]["error"], "SOURCE_NOT_FOUND")
         self.assertEqual(frames[1]["picker"], "1")
@@ -11447,6 +11601,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotIn("held_action_dropped", str(runs["unchanged"]["stdout"]))
         self.assertIn("held_action_dropped disc=TEST00005", str(runs["remove"]["stdout"]),
                       "a held action whose game is gone says it was dropped")
+        self.assert_held_drop_logged(runs["remove"], "TEST00005")
 
     def test_a_held_remove_with_saves_takes_only_that_games_saves(self) -> None:
         """#4555: with the saves box ticked, the held removal deletes the saves of the game the
@@ -11490,6 +11645,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 if change == "remove":
                     self.assertEqual(reported, [], stdout)
                     self.assertIn("held_action_dropped disc=TEST00005", stdout)
+                    self.assert_held_drop_logged(run, "TEST00005")
                 else:
                     self.assertEqual(len(reported), 1, stdout)
                     title = parse_qs(urlsplit(reported[0]).query)["title"][0]
@@ -11660,6 +11816,28 @@ class NativePlayerUiTests(unittest.TestCase):
         """Each (library badge, title's own choice) a run showed for `disc`, in order."""
         return re.findall(r"next_ui_play_badge index=\d+ disc=" + re.escape(disc) +
                           r" badge=(\S+) chosen=(.+)", str(run["stdout"]))
+
+    @staticmethod
+    def held_drops(run: dict[str, object]) -> list[tuple[str, str]]:
+        """Each held action the frame loop dropped: the disc it named and the developer log's
+        newest line when it was dropped (#4782)."""
+        return re.findall(r"^\[PLAYER_UI_TEST\] held_action_dropped disc=(\S+) log=(.*)$",
+                          str(run["stdout"]), re.MULTILINE)
+
+    def assert_held_drop_logged(self, run: dict[str, object], disc: str | None) -> None:
+        """#4782: a dropped held action writes its developer log line. With a disc, the game
+        left the library and the line names it; without one, the Enhanced options page that
+        held the choice is gone. Failing-before: the line was not checked, so removing
+        player_dev_log_add in player_apply_expose_action passed every test."""
+        drops = self.held_drops(run)
+        self.assertTrue(drops, run["stdout"])
+        for _, line in drops:
+            self.assertTrue(line.startswith("[ui] dropped a held "), line)
+            if disc is None:
+                self.assertIn("Enhanced options", line)
+            else:
+                self.assertIn(disc, line)
+                self.assertIn("left the library", line)
 
     @staticmethod
     def enhanced_pages(run: dict[str, object]) -> list[dict[str, str]]:
@@ -12379,10 +12557,13 @@ class NativePlayerUiTests(unittest.TestCase):
         # main-loop pass (player_ui_test_step_script) and draws every pass, so a key and the
         # next one meet in one frame only when nk_ui holds input for a new layout (the
         # held-release case, test_next_ui_play_mode_step_in_a_frame_with_a_later_move).
+        # Every other key waits for a frame laid out after the one before (WAIT_LAID_OUT), not
+        # a fixed time: on a busy PC a key could land before the title page was ready (#4995).
         settings = {"text_size": 125,
                     "title_play": {"TEST00006": {"mode": "ace", "logic_60": "off"}}}
-        events = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=300",
-                  "KEY_RETURN", "KEY_RIGHT", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=500")
+        events = ("WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_LAID_OUT=5000", "KEY_DOWN",
+                  "WAIT_LAID_OUT=5000", "KEY_RETURN", "KEY_RIGHT", "WAIT_LAID_OUT=5000",
+                  "KEY_RETURN", "WAIT_VIEW=ace_settings,10000", "WAIT_MS=150")
         run = self.next_ui_run(
             "ready", events, width=1280, height=720, post_build_ready=True,
             wait_background=True, settings=settings,
@@ -12647,6 +12828,7 @@ class NativePlayerUiTests(unittest.TestCase):
                         self.assertEqual(run["settings_json"], before["settings_json"],
                                          "a stale cycle must leave the entire file untouched")
                         self.assertIn("held_action_dropped", stdout)
+                        self.assert_held_drop_logged(run, None)
                     else:
                         self.assertNotEqual(run["settings_json"], before["settings_json"],
                                             "a cycle from the page that is still open is applied")
@@ -13435,8 +13617,11 @@ class FirstRunRouteTests(unittest.TestCase):
         )
 
     def test_window_startup_failures_report_the_error_and_show_a_box(self) -> None:
+        """Each of the three failures shows its own box, and each box says what to do if it keeps
+        happening (#5055). Failing before: one sentence, a graphics driver update, for all three."""
         # No script or capture on an interactive start. The dummy video driver
         # keeps even the successful CreateWindow off the desktop.
+        messages = {}
         for operation, failure in (
             ("SDL_Init", {"SDL_VIDEO_DRIVER": "missing-video-driver"}),
             ("SDL_CreateWindow", {"NK_UI_TEST_WINDOW_FAIL": "1"}),
@@ -13449,12 +13634,16 @@ class FirstRunRouteTests(unittest.TestCase):
                     env_extra={"SDL_VIDEO_DRIVER": "dummy", "SR_WINDOW_HIDDEN": "1", **failure})
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertRegex(result.stderr, rf"(?m)^{operation} failed: \S.*$")
-                self.assertEqual(
-                    [line for line in result.stderr.splitlines() if "DIALOG_HIDDEN" in line],
-                    ["[PLAYER] DIALOG_HIDDEN (SR_WINDOW_HIDDEN is set, so no box opened): "
-                     "Nakagawa Recomp can't start: Nakagawa can't open its window. "
-                     "Update your graphics driver, then start it again. [answered: OK]"],
-                    result.stderr)
+                boxes = [line for line in result.stderr.splitlines() if "DIALOG_HIDDEN" in line]
+                self.assertEqual(len(boxes), 1, result.stderr)
+                box = re.fullmatch(
+                    r"\[PLAYER\] DIALOG_HIDDEN \(SR_WINDOW_HIDDEN is set, so no box opened\): "
+                    r"Nakagawa Recomp can't start: (.+) \[answered: OK\]", boxes[0])
+                self.assertIsNotNone(box, boxes[0])
+                assert box is not None
+                self.assertIn("If it keeps happening, report it", box[1])
+                messages[operation] = box[1]
+        self.assertEqual(len(set(messages.values())), 3, messages)
 
     def test_window_startup_failure_stays_quiet_for_captures_and_scripts(self) -> None:
         for option in ("--screenshot", "--ui-test-events=CLOSE"):
@@ -13469,26 +13658,39 @@ class FirstRunRouteTests(unittest.TestCase):
                 self.assertNotIn("DIALOG_HIDDEN", result.stderr)
 
     def test_window_startup_failure_stays_quiet_for_headless_launch(self) -> None:
-        for experimental in (False, True):
-            with self.subTest(experimental=experimental), tempfile.TemporaryDirectory(dir=ROOT) as tmp:
-                scratch = Path(tmp)
-                args = ["--headless-launch"]
-                if experimental:
-                    iso = scratch / "experimental.iso"
-                    executable = build_plain_mips_elf() + bytes(i % 251 for i in range(70000))
-                    create_test_iso_with_executables(
-                        iso, executable, disc_id="ULUS99998", title="Experimental Fixture")
-                    args = [f"--iso={iso}", "--launch-now", *args]
-                result = self.run_route(
-                    scratch, args, env_extra={"SDL_VIDEO_DRIVER": "dummy",
-                                              "SDL_RENDER_DRIVER": "missing-render-driver",
-                                              "SR_WINDOW_HIDDEN": "1"})
-                self.assertEqual(result.returncode, 1, result.stderr)
-                if experimental:
-                    self.assertIn("EXPERIMENTAL_LAUNCH_UNAVAILABLE", result.stderr)
-                self.assertIn("SDL_CreateRenderer failed: missing-render-driver not available",
-                              result.stderr.splitlines())
-                self.assertNotIn("DIALOG_HIDDEN", result.stderr)
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            result = self.run_route(
+                scratch, ["--headless-launch"],
+                env_extra={"SDL_VIDEO_DRIVER": "dummy",
+                           "SDL_RENDER_DRIVER": "missing-render-driver",
+                           "SR_WINDOW_HIDDEN": "1"})
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("SDL_CreateRenderer failed: missing-render-driver not available",
+                          result.stderr.splitlines())
+            self.assertNotIn("DIALOG_HIDDEN", result.stderr)
+
+    def test_headless_experimental_refusal_exits_without_the_launcher(self) -> None:
+        """#4901: a --launch-now --headless-launch run that refuses an Experimental disc ends
+        there with exit code 3, the code for a disc staging cannot set up. Failing before: it
+        went on to open the launcher, which the renderer failure here ends with exit code 1."""
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            iso = scratch / "experimental.iso"
+            executable = build_plain_mips_elf() + bytes(i % 251 for i in range(70000))
+            create_test_iso_with_executables(
+                iso, executable, disc_id="ULUS99998", title="Experimental Fixture")
+            result = self.run_route(
+                scratch, [f"--iso={iso}", "--launch-now", "--headless-launch"],
+                env_extra={"SDL_VIDEO_DRIVER": "dummy",
+                           "SDL_RENDER_DRIVER": "missing-render-driver",
+                           "SR_WINDOW_HIDDEN": "1"})
+            self.assertEqual(result.returncode, 3, result.stderr)
+            self.assertIn("EXPERIMENTAL_LAUNCH_UNAVAILABLE", result.stderr)
+            self.assertNotIn("SDL_Init failed", result.stderr)
+            self.assertNotIn("SDL_CreateRenderer failed", result.stderr)
+            self.assertNotIn("DIALOG_HIDDEN", result.stderr)
+            self.assertEqual(library_disc_ids(scratch), [], "the refused disc was not added")
 
     def test_bad_startup_iso_opens_error_card_and_keeps_launcher_running(self) -> None:
         with tempfile.TemporaryDirectory(prefix=".first-run-invalid-iso-", dir=ROOT) as tmp:

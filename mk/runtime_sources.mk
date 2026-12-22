@@ -84,7 +84,9 @@ PLAYER_GUI_LDFLAGS  :=
 PLAYER_ICON_OBJ     :=
 TITLE_ICON_OBJ      :=
 # The nk_ui draw and wave code calls libm (exp, sinf); glibc keeps it out of libc.
-PLAYER_EXTRA_LIBS   := -lm
+# package_builder.c looks for the system's libcurl at run time (dlopen): libdl, which an
+# older glibc keeps apart too. Nothing links libcurl itself.
+PLAYER_EXTRA_LIBS   := -lm -ldl
 PLAYER_PLAT_SOURCES := $(PLAYER_PLATFORM_SRC)
 PLAYER_VULKAN_INC   := $(VULKAN_INC_FLAGS)
 PLAYER_VULKAN_LIB   :=

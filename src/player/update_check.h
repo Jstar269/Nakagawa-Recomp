@@ -28,9 +28,9 @@
  * player then copies into it (nk_update_portable_install_folder).
  *
  * Every network call goes through a PackageHttpOpen transport (package_builder.h):
- * NULL selects the native WinHTTP one, and tests pass their own, so no test
- * touches the internet. Nothing here starts a thread; the player runs these
- * calls on its own worker. */
+ * NULL selects the native one (WinHTTP on Windows, the system's libcurl on Linux, none
+ * elsewhere), and tests pass their own, so no test touches the internet. Nothing here
+ * starts a thread; the player runs these calls on its own worker. */
 
 #ifndef NAKAGAWA_UPDATE_CHECK_H
 #define NAKAGAWA_UPDATE_CHECK_H
@@ -49,8 +49,12 @@ extern "C" {
    use" table in docs/SETUP.md; tools/test_prereq_fetcher.py holds the list). */
 #define NK_UPDATE_REPOSITORY "Jstar269/nakagawa-recomp"
 #define NK_UPDATE_API_HOSTS "api.github.com"
+/* GitHub's "latest release": the single full release selected as Latest on GitHub.
+   Nightlies (pre-releases) cannot push it out of the answer, as they could out of a list
+   of the ten newest (#5102). It answers 404 while the
+   repository has no full release. */
 #define NK_UPDATE_RELEASES_URL \
-    "https://api.github.com/repos/" NK_UPDATE_REPOSITORY "/releases?per_page=10"
+    "https://api.github.com/repos/" NK_UPDATE_REPOSITORY "/releases/latest"
 /* Release assets download from github.com, which redirects to GitHub's asset host. */
 #define NK_UPDATE_DOWNLOAD_HOSTS "github.com;release-assets.githubusercontent.com"
 /* GitHub treats owner and repository names as case-insensitive, and its answers use the
@@ -126,6 +130,9 @@ typedef struct {
     char code[48];
     char title[96];
     char message[512];
+    /* The transport's own words for a request that got no answer (a TLS failure, a timeout),
+       or "": for the developer log, never for the page. */
+    char detail[160];
 } NkUpdateError;
 
 typedef struct {
@@ -172,7 +179,8 @@ typedef struct {
 bool nk_update_is_release_page(const char *url);
 
 /* Picks the newest release for target (NULL: nk_update_host_target()) in a GitHub
-   Releases API answer (a JSON array), with target's release file. Drafts and tags that are
+   Releases API answer (the one release "releases/latest" answers with, or a JSON array of
+   releases), with target's release file. Drafts and tags that are
    not versions are skipped, and so are the releases target's channel does not take (the
    Early Release channel: pre-releases and date-stamped versions). Fails closed when a
    release names a page or an asset outside this repository. */
@@ -216,8 +224,10 @@ bool nk_update_expected_sha256(const NkUpdateRelease *release, const NkUpdateSig
                                const char *signature_pq_text, size_t signature_pq_length,
                                char out_sha256[65], NkUpdateError *error);
 
-/* Asks GitHub for the release list and compares the newest for target (NULL:
-   nk_update_host_target()) with current_version. */
+/* Asks GitHub for the latest full release (NK_UPDATE_RELEASES_URL) and compares it, for
+   target (NULL: nk_update_host_target()), with current_version. A NULL transport is the
+   native one: where there is none the check is UPDATE_PLATFORM_UNSUPPORTED, and where the
+   host's HTTPS client is missing (Linux without libcurl) it is UPDATE_TRANSPORT_MISSING. */
 bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
                      void *transport_context, const char *current_version,
                      NkUpdateCheckResult *result, NkUpdateError *error);
@@ -282,9 +292,13 @@ bool nk_update_installed_by_setup(const char *exe_dir);
    page for such a copy, so this is reached only if something starts a step anyway. Returns false and
    clears error otherwise. */
 bool nk_update_refuse_for_setup_copy(const char *exe_dir, NkUpdateError *error);
-/* Whether nk_update_install can work on this host: Windows only. Elsewhere the
-   Settings page offers the release page, not a download. */
+/* Whether nk_update_install can work on this host: Windows only. */
 bool nk_update_install_supported(void);
+/* Whether the Settings page offers Download on this host: Windows and Linux, where the
+   verified file lands in a folder the player can open. Where Install is not supported the
+   page then names that folder and leaves the unpacking to the player. Elsewhere it offers
+   the release page. */
+bool nk_update_download_supported(void);
 
 #ifdef __cplusplus
 }
