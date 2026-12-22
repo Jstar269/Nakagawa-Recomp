@@ -237,6 +237,8 @@ void player_app_init(PlayerApp *app) {
     }
 
     (void)player_saves_recover(NULL, 0u);
+    /* Told once at start: a game whose old folder an older Nakagawa saved to after the move. */
+    player_app_check_older_saves(app, true);
 
     /* Initialize controller input settings (#357) */
     input_settings_init(&app->input_settings);
@@ -6453,6 +6455,14 @@ void player_app_set_view(PlayerApp *app, PlayerView view) {
         app->cancel_notice_visible = false;
     }
     if (view == VIEW_LIBRARY && app->cancel_notice[0]) app->cancel_notice_visible = true;
+    /* So are the games an older Nakagawa saved after the move (#4585); the library keeps
+       marking them until their saves are brought in. */
+    if (app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY &&
+        app->older_saves_notice_visible) {
+        app->older_saves_notice[0] = '\0';
+        app->older_saves_notice_visible = false;
+    }
+    if (view == VIEW_LIBRARY && app->older_saves_notice[0]) app->older_saves_notice_visible = true;
     if (view != VIEW_ACE_SETTINGS) app->enhanced_page_disc[0] = '\0';
     if (view != VIEW_PSP_FONTS) {
         app->fonts_page_from_title = false;
@@ -8973,7 +8983,7 @@ void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out
                              app->save_backup_failed ? NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED) : "",
                              app->data_folder_notice, app->library_notice, app->drop_notice,
                              app->cli_notice, app->kept_copies_notice, app->save_refused_notice,
-                             app->cancel_notice};
+                             app->cancel_notice, app->older_saves_notice};
     for (size_t i = 0u; i < sizeof(notices) / sizeof(notices[0]); ++i) {
         if (notices[i][0] == '\0') continue;
         size_t used = strlen(out);
@@ -13877,6 +13887,174 @@ static bool player_saves_recover(char *error, size_t error_size) {
     bool ok = player_swap_recover_locked(paths.saves, error, error_size);
     nk_platform_file_lock_release(&lock);
     return ok;
+}
+
+
+/* ---- Saves an older Nakagawa wrote after the move (#4585) ---- */
+
+bool player_app_save_date_text(int64_t when, char *out, size_t out_size) {
+    if (!out || out_size == 0u) return false;
+    out[0] = '\0';
+    time_t moment = (time_t)when;
+    if (when <= 0 || (int64_t)moment != when) return false;
+    struct tm *local = localtime(&moment);
+    char month[32];
+    if (!local || strftime(month, sizeof(month), "%B", local) == 0u) return false;
+    int written = snprintf(out, out_size, NK_UI_STR(OLDER_SAVES_DATE_FORMAT), month,
+                           local->tm_mday, local->tm_year + 1900);
+    if (written <= 0 || (size_t)written >= out_size) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+const PlayerOlderSave *player_app_older_save(const PlayerApp *app, int game_index) {
+    if (!app || game_index < 0 || game_index >= app->game_count ||
+        !app->games[game_index].disc_id[0])
+        return NULL;
+    for (size_t i = 0u; i < app->older_save_count; ++i) {
+        /* The slot is the old folder's own spelling, which Bring In matches without case. */
+        if (nk_ascii_casecmp(app->older_saves[i].slot, app->games[game_index].disc_id) == 0)
+            return &app->older_saves[i];
+    }
+    return NULL;
+}
+
+/* The notice's closing sentence for the `extra` games it does not name (#4585). */
+void player_older_saves_more_text(unsigned long extra, char *out, size_t size) {
+    if (!out || !size) return;
+    if (extra == 1u)
+        snprintf(out, size, "%s", NK_UI_STR(OLDER_SAVES_NOTICE_ONE_MORE));
+    else
+        snprintf(out, size, NK_UI_STR(OLDER_SAVES_NOTICE_MORE_FORMAT), extra);
+}
+
+
+/* The notice after the player starts: up to PLAYER_OLDER_SAVES_NOTICE_GAMES library games by
+   title and date, then how many more. A folder no library game uses is not named: there is no
+   Saves page to send the player to. */
+static void player_app_set_older_saves_notice(PlayerApp *app) {
+    char *notice = app->older_saves_notice;
+    const size_t size = sizeof(app->older_saves_notice);
+    unsigned long games = 0ul, named = 0ul;
+    notice[0] = '\0';
+    for (int g = 0; g < app->game_count; ++g) {
+        const PlayerOlderSave *older = player_app_older_save(app, g);
+        /* Two images with one disc ID share the old folder: one game, named by its first card. */
+        if (!older || player_app_find_game_by_disc_id(app, app->games[g].disc_id) != g) continue;
+        ++games;
+        char date[64], line[sizeof(app->older_saves_notice)];
+        if (named >= PLAYER_OLDER_SAVES_NOTICE_GAMES ||
+            !player_app_save_date_text(older->saved_at, date, sizeof(date)))
+            continue;
+        const char *title = app->games[g].title_name[0] ? app->games[g].title_name
+                                                        : app->games[g].disc_id;
+        int n = snprintf(line, sizeof(line), NK_UI_STR(OLDER_SAVES_NOTICE_LINE_FORMAT), title,
+                         date);
+        size_t used = strlen(notice);
+        if (n <= 0 || (size_t)n + 1u >= size - used) continue;
+        snprintf(notice + used, size - used, "%s%s", used ? " " : "", line);
+        ++named;
+    }
+    if (games > named && named) {
+        char more[96];
+        size_t used = strlen(notice);
+        player_older_saves_more_text(games - named, more, sizeof(more));
+        if (strlen(more) + 1u < size - used) snprintf(notice + used, size - used, " %s", more);
+    }
+    app->older_saves_notice_visible = notice[0] && app->active_view == VIEW_LIBRARY;
+    if (games)
+        printf("[PLAYER] OLDER_SAVES_AFTER_MOVE: %lu games have a save an older Nakagawa wrote "
+               "to their old folder after the move\n", games);
+}
+
+void player_app_check_older_saves(PlayerApp *app, bool announce) {
+    if (!app) return;
+    app->older_save_count = 0u;
+    if (announce) {
+        app->older_saves_notice[0] = '\0';
+        app->older_saves_notice_visible = false;
+    }
+    NkMemstickPaths paths;
+    if (!nk_memstick_layout_resolve_paths(&paths) || nk_platform_path_missing(paths.record))
+        return;
+    NkMemstickChangedSource *found = NULL;
+    size_t count = 0u;
+    bool current = true;
+    NkMemstickCollisionResult result =
+        nk_memstick_find_changed_after_move(paths.saves, &found, &count, &current);
+    if (result == NK_MEMSTICK_COLLISION_LAYOUT_BLOCKED) return;
+    if (result != NK_MEMSTICK_COLLISION_COPIED) {
+        printf("[PLAYER] OLDER_SAVES_UNCHECKED: %s: the old save folders could not be checked "
+               "for saves an older Nakagawa wrote after the move\n",
+               nk_memstick_bring_in_result_code(result));
+        return;
+    }
+    /* The record follows the finding while the stick is free; a busy stick keeps its record
+       until a later check, and the finding is shown either way. */
+    if (!current) {
+        NkFileLock lock;
+        bool io;
+        if (player_stick_take_lock(&paths, &lock, &io)) {
+            NkMemstickLayoutResult marked =
+                nk_memstick_mark_changed_after_move(paths.saves, found, count, NULL, 0u);
+            nk_platform_file_lock_release(&lock);
+            if (marked != NK_MEMSTICK_LAYOUT_OK)
+                printf("[PLAYER] OLDER_SAVES_NOT_RECORDED: %s\n",
+                       nk_memstick_layout_result_code(marked));
+        } else {
+            printf("[PLAYER] OLDER_SAVES_NOT_RECORDED: %s\n",
+                   io ? "SAVES_LAYOUT_IO" : "STICK_IN_USE");
+        }
+    }
+    for (size_t i = 0u; i < count && app->older_save_count < PLAYER_OLDER_SAVES_MAX; ++i) {
+        size_t length = strlen(found[i].slot);
+        /* A library game's folder is its disc ID; a longer name is no game's. */
+        if (length >= sizeof(app->older_saves[0].slot)) continue;
+        PlayerOlderSave *older = &app->older_saves[app->older_save_count++];
+        memcpy(older->slot, found[i].slot, length + 1u);
+        older->saved_at = found[i].saved_at;
+    }
+    free(found);
+    if (announce) player_app_set_older_saves_notice(app);
+}
+
+void player_app_bring_in_words(const NkMemstickPlanUnit *offer, char *question,
+                               size_t question_size, char *note, size_t note_size) {
+    if (!offer || !question || !question_size || !note || !note_size) return;
+    char root[NK_MAX_PATH], here[64] = "", there[64] = "";
+    int64_t offered_at = 0, stick_at = 0;
+    const bool dated =
+        offer->name[0] && nk_platform_get_path(NK_PATH_SAVES, root, sizeof(root)) &&
+        nk_memstick_bring_in_times(root, offer, &offered_at, &stick_at) ==
+            NK_MEMSTICK_COLLISION_COPIED &&
+        player_app_save_date_text(offered_at, here, sizeof(here));
+    if (dated)
+        snprintf(question, question_size, NK_UI_STR(REMOVE_SAVES_BRING_IN_ASK_DATED),
+                 offer->name, here);
+    else
+        snprintf(question, question_size, NK_UI_STR(REMOVE_SAVES_BRING_IN_ASK), offer->name);
+    switch (offer->decision) {
+    case NK_MEMSTICK_PLAN_STAGE:
+        snprintf(note, note_size, "%s", NK_UI_STR(REMOVE_SAVES_BRING_IN_ACTIVE));
+        return;
+    case NK_MEMSTICK_PLAN_DEDUPLICATE:
+        snprintf(note, note_size, "%s", NK_UI_STR(REMOVE_SAVES_BRING_IN_IDENTICAL));
+        return;
+    case NK_MEMSTICK_PLAN_KEEP:
+        break;
+    }
+    /* Which copy is the later one, by the time each was last written; the stick's stays
+       active either way (#2744). */
+    if (dated && player_app_save_date_text(stick_at, there, sizeof(there)) &&
+        offered_at != stick_at)
+        snprintf(note, note_size,
+                 offered_at > stick_at ? NK_UI_STR(REMOVE_SAVES_BRING_IN_KEEP_LATER_HERE)
+                                       : NK_UI_STR(REMOVE_SAVES_BRING_IN_KEEP_LATER_STICK),
+                 there);
+    else
+        snprintf(note, note_size, "%s", NK_UI_STR(REMOVE_SAVES_BRING_IN_KEEP));
 }
 
 
