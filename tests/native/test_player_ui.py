@@ -13217,11 +13217,20 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_the_leave_question_is_the_only_one_with_a_game_running(self) -> None:
         """#5343: a controller cannot answer the host's box, so quitting here never opens it."""
-        _, trail, quit = self.leave_run(
+        def drawn(run: dict[str, object]) -> str:
+            texts = re.findall(r"leave_text text=(.*)", str(run["stdout"]))
+            self.assertTrue(texts, "the question's text was reported")
+            return " ".join(texts[-1].split())
+
+        run, trail, quit = self.leave_run(
             "PAD_EAST", "WAIT_MS=100", "PAD_DPAD_RIGHT", "WAIT_MS=100", "PAD_SOUTH",
             env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00005",
                        "NK_UI_TEST_MESSAGEBOX_FAIL": "1"})
         self.assertEqual((trail, quit), ([self.LEAVE_CANCEL, self.LEAVE_QUIT], True))
+        self.assertIn("Nakagawa Test Program is still running. Quitting closes it, and anything "
+                      "since the game's last save is lost.", drawn(run))
+        run, _, _ = self.leave_run("PAD_EAST", "WAIT_MS=100")
+        self.assertNotIn("is still running", drawn(run))
 
     def test_back_in_the_find_box_closes_only_its_keyboard(self) -> None:
         """#5343: the first Back closes the find box; the library's question needs another."""

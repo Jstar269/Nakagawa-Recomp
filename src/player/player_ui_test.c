@@ -2669,12 +2669,36 @@ static void player_ui_test_report_queue_text(const PlayerApp *app) {
     fflush(stdout);
 }
 
+/* #5343: the text the quit question drew, so a run can read its running-game warning. */
+static void player_ui_test_report_leave_text(void) {
+    static uint64_t last_hash;
+    static bool drawn;
+    uint64_t hash;
+    if (g_ui_test_next_ui == NULL ||
+        player_ui_nk_test_route(g_ui_test_next_ui) != PLAYER_UI_ROUTE_LEAVE) {
+        last_hash = 0u;
+        drawn = false;
+        return;
+    }
+    /* The screen it opened from drew the frame the route changed on. */
+    if (!drawn) {
+        drawn = true;
+        return;
+    }
+    const char *text = player_ui_test_drawn_text(&hash);
+    if (hash == last_hash) return;
+    last_hash = hash;
+    printf("[PLAYER_UI_TEST] leave_text text=%s\n", text);
+    fflush(stdout);
+}
+
 void player_ui_test_end_frame(PlayerUiTest *t, const PlayerApp *app, SDL_Renderer *renderer,
                               bool running, const char *invalid_disc_message) {
     if (t->mode) {
         player_ui_test_report_update_text(app);
         player_ui_test_report_about_text();
         player_ui_test_report_queue_text(app);
+        player_ui_test_report_leave_text();
         t->frame++;
         player_ui_test_report_list_order(app);
         uint64_t validations = player_app_ui_test_validation_calls();
