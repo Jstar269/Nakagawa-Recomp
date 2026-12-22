@@ -286,46 +286,32 @@ jobs:
       - name: Install pre-commit
         shell: bash
         run: |
-          # Exact CPython 3.15.2 / Ubuntu 26.04 x86_64 bootstrap closure. PyYAML
-          # As of 2026-10-23, PyYAML 6.0.3 has no cp315 wheel, so build its
-          # hashed sdist with pinned tools.
-          cat > "$RUNNER_TEMP/pre-commit-build-requirements.txt" <<'LOCK'
-          Cython==3.3.1 \
-              --hash=sha256:fcb6c86dddaedd1da5d77ba2469c1a4bea52442e02d8f0653ff78667fbaaa8d9
-          setuptools==84.2.1 \
-              --hash=sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2
-          packaging==26.3 \
-              --hash=sha256:d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c
-          wheel==0.48.0 \
-              --hash=sha256:3217dcc807155e45db462d7ef2431f5ddda0d7273b700d05a67b271ceb1287ab
-          LOCK
-          python -m pip install --disable-pip-version-check --require-hashes \
-            -r "$RUNNER_TEMP/pre-commit-build-requirements.txt"
+          # Exact CPython 3.15 / Ubuntu 26.04 x86_64 bootstrap closure, hash-pinned.
           cat > "$RUNNER_TEMP/pre-commit-requirements.txt" <<'LOCK'
           cfgv==3.5.0 \
               --hash=sha256:a8dc6b26ad22ff227d2634a65cb388215ce6cc96bbcc5cfde7641ae87e8dacc0
-          distlib==0.4.4 \
-              --hash=sha256:cf09d55b1e85a89576b036aeb71550bfd68320f3f21761ca329eadadad918638
-          filelock==4.2.10 \
-              --hash=sha256:9479aaeb4db20b5a53e3da28493edd24720b66b8a0b84030aa56ccdf243d6857
+          distlib==0.4.5 \
+              --hash=sha256:5ecb9de421959c555a9c322614685c4584c5875030047663ae54042ffca80a61
+          filelock==4.7.0 \
+              --hash=sha256:4683ff145006a0a568ae9ebcacedab5b7c36974ff1852beb8d24eb543b68769b
           identify==2.6.20 \
               --hash=sha256:6a16b69b93187244e0548cbfd25b3e4a6f9a7a2ad784625c3bec2b8d27b81aaa
           nodeenv==1.12.0 \
               --hash=sha256:80644d65c10cc2be12e3e4b54b3367ff288c7ad24ae75c2dcc65454fc7449d4d
-          packaging==26.3 \
-              --hash=sha256:d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c
-          platformdirs==4.14.5 \
-              --hash=sha256:8e778c6fa421516f4d3369449f8df3b0e1b72c0e0005fe88e3ec772d0a14e750
+          packaging==26.4 \
+              --hash=sha256:81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2
+          platformdirs==4.16.0 \
+              --hash=sha256:b1e850499b77dd0c1d949a34c72f54efa964c59e66eb94bcc9ea05ceeb33dc18
           pre-commit==4.7.0 \
               --hash=sha256:2e229038ad3656081b70c27913157e4b636ef306f643f024a8a8e3f0f7b2f877
-          PyYAML==6.0.3 \
-              --hash=sha256:d76623373421df22fb4cf8817020cbb7ef15c725b9d5e45f17e189bfc384190f
-          python-discovery==1.9.5 \
-              --hash=sha256:a1fae8fca11e4bc61e38491c2aafff29e430b3c5e272d51ae52fb895bc4c0fac
-          virtualenv==21.15.6 \
-              --hash=sha256:4b99ab9b95ff11043939bb4cad2fa0449175fa5a478372864f62160cb6c1a7ed
+          PyYAML==6.0.5 \
+              --hash=sha256:0ad91b16a4731b59f48a9cf700b05bd47d4d32f12a86ea239c31e7154c435fc6
+          python-discovery==1.9.15 \
+              --hash=sha256:00d778df9a6305af0e7dbbe86a5c383f9e6e7480e847b4d7fa0b7675f4c4a63f
+          virtualenv==21.19.0 \
+              --hash=sha256:184ab6a8b4653ad148ab9bedab2c8b5c79c83736b3a7ece1d5c629780cccbb5b
           LOCK
-          python -m pip install --disable-pip-version-check --no-build-isolation --no-binary=PyYAML --require-hashes -r "$RUNNER_TEMP/pre-commit-requirements.txt"
+          python -m pip install --disable-pip-version-check --require-hashes -r "$RUNNER_TEMP/pre-commit-requirements.txt"
 
       - name: Run shared all-files checks
         env:
@@ -744,9 +730,9 @@ jobs:
         shell: bash
         run: |
           cat > "$RUNNER_TEMP/mypy-requirements.txt" <<'LOCK'
-          mypy==2.4.1 --hash=sha256:a2d4a51db92059eecc2c33b2a5194b28585ebfd917292c015fe87a77dbff6cd2
+          mypy==2.5.0 --hash=sha256:15bacc3d66716462b15ea4137193b2282488a7c6c95da07540e23311423df21b
           ast-serialize==0.13.1 --hash=sha256:121e1d08d58b75c15491cc3003609cbad71ac2b0016043c36d30a6b2032b6605
-          librt==0.16.0 --hash=sha256:e56aaf8c167548dc8e5d6f3bd0f48dcdd299a23c73be3f744aab79d99e9c7f5d
+          librt==0.17.0 --hash=sha256:dfbee84c9e0bf961781e45201e1ad110dc4e85d9ad3bad266193300d61f842ef
           mypy-extensions==1.2.0 --hash=sha256:993e7a20aa5671eb41a7132cf555af30062da99729601601b9a8382b11cae768
           pathspec==1.1.1 --hash=sha256:a00ce642f577bf7f473932318056212bc4f8bfdf53128c78bbd5af0b9b20b189
           typing-extensions==4.16.0 --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
@@ -1430,9 +1416,9 @@ jobs:
         shell: bash
         run: |
           cat > "$RUNNER_TEMP/mypy-requirements.txt" <<'LOCK'
-          mypy==2.4.1 --hash=sha256:a2d4a51db92059eecc2c33b2a5194b28585ebfd917292c015fe87a77dbff6cd2
+          mypy==2.5.0 --hash=sha256:15bacc3d66716462b15ea4137193b2282488a7c6c95da07540e23311423df21b
           ast-serialize==0.13.1 --hash=sha256:121e1d08d58b75c15491cc3003609cbad71ac2b0016043c36d30a6b2032b6605
-          librt==0.16.0 --hash=sha256:e56aaf8c167548dc8e5d6f3bd0f48dcdd299a23c73be3f744aab79d99e9c7f5d
+          librt==0.17.0 --hash=sha256:dfbee84c9e0bf961781e45201e1ad110dc4e85d9ad3bad266193300d61f842ef
           mypy-extensions==1.2.0 --hash=sha256:993e7a20aa5671eb41a7132cf555af30062da99729601601b9a8382b11cae768
           pathspec==1.1.1 --hash=sha256:a00ce642f577bf7f473932318056212bc4f8bfdf53128c78bbd5af0b9b20b189
           typing-extensions==4.16.0 --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
