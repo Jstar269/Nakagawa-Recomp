@@ -166,7 +166,7 @@ below are the ones this was built and tested with.
 
 - Android SDK with platform `android-37.2`, build-tools 37.0.0, platform-tools, CMake 4.1.2 and
   NDK 30.0.16248370 (`android sdk install` from cmdline-tools 23, or the SDK manager).
-- Gradle 9.9.3 (`android/gradle/wrapper/gradle-wrapper.properties` pins it; run
+- Gradle 9.9.4 (`android/gradle/wrapper/gradle-wrapper.properties` pins it; run
   `gradle -p android wrapper` once to create a local `gradlew`, which stays untracked).
   The root build script pins Android Gradle plugin 9.5.3 and its built-in Kotlin support to
   Kotlin Gradle plugin 2.5.0. The dependency constraints cover AGP's transitive tools
