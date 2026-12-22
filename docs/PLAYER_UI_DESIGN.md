@@ -739,7 +739,8 @@ across a restart.
 
 While it builds, BUILD is STOP BUILD (`DANGER`, never the default focus), CHOOSE APK is off, and two lines say what the
 build is doing ("Building for Android: *step* (*n* of *m* parts)") and that Back leaves the build running, which the
-card shows again when it is opened. The build never shows the PC build's card, changes the game's status or package,
+card shows again when it is opened. **Back to build** on the "Build already running" card opens this dialog too, or
+the library when the game has left it. The build never shows the PC build's card, changes the game's status or package,
 or joins the build queue; a build tools download it needs comes first, and the build for Android starts when it ends.
 When it is written, a card leads the dialog, right under the game's name and in place of the line about what the
 build makes, so its steps are on screen at 150 % text in the minimum window: ANDROID BUILD READY in `LABEL_S`

@@ -12099,6 +12099,88 @@ class NativePlayerUiTests(unittest.TestCase):
                          ("2", self.TITLE_ANDROID), "Back returns to the button")
         self.assertEqual(frames[-1]["view"], frames[0]["view"], "nothing was built")
 
+    ANDROID_BUILD = str(0x4482)
+    ANDROID_BACK = str(0x4483)
+    ANDROID_OPEN_FOLDER = str(0x4485)
+
+    def test_back_to_build_opens_the_android_dialog_of_a_build_for_android(self) -> None:
+        """#5427: Back to build on the "Build already running" card opens the Build for Android
+        dialog of the game that builds, on Back and never on Stop build, or on what comes next
+        when the build ended meanwhile; Back leaves it for that game's page. With the game gone it
+        goes to the library, and a PC build has its card.
+        Failing before: the PC build's card opened for Android's build."""
+        def run(kind: str) -> list[dict[str, str]]:
+            result = self.run_player(
+                "library", ("WAIT_MS=1000", f"BUILD_RUNNING_CARD={kind}", "WAIT_LAID_OUT=5000",
+                            "KEY_RETURN", "WAIT_MS=300", "WAIT_LAID_OUT=5000",
+                            "KEY_ESCAPE", "WAIT_MS=300", "WAIT_LAID_OUT=5000"),
+                wait_background=True, library_titles=2, timeout=120.0)
+            self.assert_next_ui_active(str(result["stdout"]))
+            frames = result["frames"]
+            assert isinstance(frames, list)
+            self.assertIn("error", [frame["view"] for frame in frames], "the card opened")
+            return frames
+
+        with self.subTest("a build for Android"):
+            frames = run("android")
+            self.assertNotIn("building_package", [frame["view"] for frame in frames])
+            dialog = [frame for frame in frames if frame["next_route"] == self.ROUTE_ANDROID]
+            self.assertTrue(dialog, "Back to build opens the dialog")
+            self.assertEqual(dialog[-1]["next_focus"], self.ANDROID_BACK)
+            self.assertEqual(dialog[-1]["selected"], "0", "the game that builds, not the one chosen")
+            self.assertEqual((frames[-1]["next_route"], frames[-1]["next_focus"]),
+                             ("2", self.TITLE_ANDROID), "Back returns to that game's page")
+        for ended, focus in (("done", self.ANDROID_OPEN_FOLDER), ("failed", self.ANDROID_BUILD),
+                             ("cancelled", self.ANDROID_BUILD)):
+            with self.subTest("a build for Android that ended while the card was up", ended=ended):
+                frames = run(f"android-{ended}")
+                self.assertNotIn("building_package", [frame["view"] for frame in frames])
+                dialog = [frame for frame in frames if frame["next_route"] == self.ROUTE_ANDROID]
+                self.assertTrue(dialog, "Back to build opens the dialog")
+                self.assertEqual((dialog[-1]["selected"], dialog[-1]["next_focus"]), ("0", focus))
+        with self.subTest("its game left the library"):
+            frames = run("android-gone")
+            self.assertNotIn("building_package", [frame["view"] for frame in frames])
+            self.assertNotIn(self.ROUTE_ANDROID, [frame["next_route"] for frame in frames])
+            self.assertEqual((frames[-1]["view"], frames[-1]["next_route"]), ("library", "1"))
+        with self.subTest("a build for this PC"):
+            frames = run("pc")
+            self.assertIn("building_package", [frame["view"] for frame in frames])
+            self.assertNotIn(self.ROUTE_ANDROID, [frame["next_route"] for frame in frames])
+
+    def test_a_view_that_opens_first_drops_the_android_dialog_request(self) -> None:
+        """#5427: a view that opens between Back to build and the next frame takes the place of
+        the Build for Android dialog. Here S opens Settings, and leaving it shows the library
+        with no dialog over it.
+        Failing before: the dialog opened once the player was back on the library."""
+        result = self.run_player(
+            "library", ("WAIT_MS=1000", "BUILD_RUNNING_CARD=android", "WAIT_LAID_OUT=5000",
+                        "KEY_RETURN", "KEY_S", "WAIT_MS=300", "WAIT_LAID_OUT=5000",
+                        "KEY_ESCAPE", "WAIT_MS=300", "WAIT_LAID_OUT=5000"),
+            wait_background=True, library_titles=2, timeout=120.0)
+        self.assert_next_ui_active(str(result["stdout"]))
+        frames = result["frames"]
+        assert isinstance(frames, list)
+        self.assertIn("settings", [frame["view"] for frame in frames])
+        self.assertEqual(frames[-1]["view"], "library")
+        self.assertNotIn(self.ROUTE_ANDROID, [frame["next_route"] for frame in frames])
+
+    def test_a_build_that_starts_first_leaves_the_android_dialog_its_game(self) -> None:
+        """#5427: the build for Android has ended and another game's build for this PC starts, as
+        the queue's next one does, between Back to build and the next frame. The dialog is still
+        the one of the game that was built for Android.
+        Failing before: the dialog of the game whose build had just started opened."""
+        result = self.run_player(
+            "library", ("WAIT_MS=1000", "BUILD_RUNNING_CARD=android-done", "WAIT_LAID_OUT=5000",
+                        "KEY_RETURN", "START_OTHER_PACKAGE_BUILD", "WAIT_MS=300",
+                        "WAIT_LAID_OUT=5000"),
+            wait_background=True, library_titles=2, timeout=120.0)
+        self.assert_next_ui_active(str(result["stdout"]))
+        frames = result["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual((frames[-1]["next_route"], frames[-1]["selected"], frames[-1]["next_focus"]),
+                         (self.ROUTE_ANDROID, "0", self.ANDROID_OPEN_FOLDER))
+
     TITLE_ANDROID_FILE = str(0x2025)
 
     def test_android_title_page_offers_choose_exported_file(self) -> None:
