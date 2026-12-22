@@ -1274,6 +1274,19 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertIn("sdl3vk_suboptimal_needs_rebuild(", source.split("static int swap_suboptimal_needs_rebuild", 1)[1]
                       .split("\n}\n", 1)[0])
 
+    def test_the_frame_rate_request_uses_the_surfaces_own_window(self) -> None:
+        """The request read the window SDL holds now, which SDL can release before the call
+        (#5089). Only Android compiles the caller, so the surface selftest's case (w) checks
+        frame_rate_window() and this checks that the caller takes its window from there."""
+        source = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
+        match = re.search(r"^static void android_send_frame_rate\(void\) \{\n(.*?)^\}$", source, re.S | re.M)
+        self.assertIsNotNone(match)
+        assert match is not None
+        self.assertEqual(re.findall(r"(?<!\.)\bwindow = ([^;]*);", match.group(1)),
+                         ["(ANativeWindow *)frame_rate_window()"])
+        self.assertIn("s_adr.set_rate(window, hz,", match.group(1))
+        self.assertNotIn("SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER", match.group(1))
+
     def test_the_swapchain_line_is_not_added_to_desktop_output(self) -> None:
         """Every desktop swapchain replacement printed a new line: it is now Android's, and a
         desktop surface's only when its transform is not the identity."""
