@@ -4726,6 +4726,43 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(shown[asked + 2][0], title,
                          f"the next Back closes the card to the title page: {shown}")
 
+    def test_next_ui_saves_names_where_a_swap_recovery_failed(self) -> None:
+        """#5028: the Saves page says where the swap was and draws the whole path. The copy each
+        marker names is missing, so its recovery fails."""
+        long_unit = "TEST00005" + "W" * 180
+        cases = {
+            "own folder": (
+                "TEST00005-backup-20261217-120000",
+                "Couldn't recover your save in this game's saves folder. Check {}."),
+            "own save": (
+                "TEST00005/PSP/SAVEDATA/.TEST00005_SLOT-replaced-20261217-120000",
+                "Couldn't recover your save in this game's saves folder. Check {}."),
+            "another game": (
+                "TEST00006-backup-20261217-120000",
+                "Couldn't recover your save. Check {}."),
+            "shared": (
+                f"Kept copies/TEST00005-restore-20261217-120000/PSP/SAVEDATA/{long_unit}",
+                "Couldn't recover your save on the shared Memory Stick. Check {}."),
+        }
+        prefix = "[PLAYER_UI_TEST] saves_problem text="
+        for name, (record, sentence) in cases.items():
+            with self.subTest(name=name):
+                run = self.next_ui_run(
+                    "library",
+                    ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=300"),
+                    dedicated_data_root=True,
+                    save_fixture={".nakagawa-save-swap": f"{record}\n".encode()})
+                stdout = run["stdout"]
+                assert isinstance(stdout, str)
+                drawn = {"".join(line[len(prefix):].split()) for line in stdout.splitlines()
+                         if line.startswith(prefix)}
+                self.assertEqual(len(drawn), 1, stdout)
+                before, after = "".join(sentence.split()).split("{}")
+                shown = drawn.pop()
+                self.assertTrue(shown.startswith(before) and shown.endswith(after), shown)
+                path = shown[len(before):-len(after)].replace("\\", "/")
+                self.assertTrue(path.endswith("/dedicated-data-root/saves/" + "".join(record.split())), path)
+
     def test_next_ui_add_save_picker_and_replacement(self) -> None:
         """A desktop pick is borrowed through the entire confirmation and survives either answer."""
         name = "TEST00005_SLOT"

@@ -15762,7 +15762,17 @@ static void test_saves_interrupted_swaps(void) {
         memcpy(parent, aside, strlen(aside) + 1u);
         *strrchr(parent, nk_platform_path_separator()) = '\0';
         assert(nk_platform_mkdir_p(parent));
-        FILE *file = nk_fopen_utf8(marker, "wb");
+        FILE *file;
+        if (i == 2u) {
+            file = nk_fopen_utf8(marker, "wb");
+            assert(file && fputs("invalid-aside\n", file) >= 0 && fclose(file) == 0);
+            PlayerSaveUnitSummary summary;
+            assert(player_app_list_save_units(s.app, 0, NULL, 0u, &summary) == 0u);
+            assert(summary.place == PLAYER_SAVES_REFUSED);
+            assert(summary.problem_kind == PLAYER_SAVE_UNITS_RECOVERY_UNKNOWN);
+            assert(strcmp(summary.recovery_path, marker) == 0);
+        }
+        file = nk_fopen_utf8(marker, "wb");
         assert(file && fprintf(file, "%s\n", cases[i].aside) > 0 && fclose(file) == 0);
         assert(nk_rename_utf8(live, aside) == 0 && nk_platform_path_missing(live));
 
@@ -15811,6 +15821,31 @@ static void test_saves_interrupted_swaps(void) {
                                            error, sizeof(error)) == PLAYER_SAVES_FAILED);
             }
             assert(nk_platform_path_missing(live) && nk_platform_file_exists(marker));
+            PlayerSaveUnitSummary summary;
+            assert(player_app_list_save_units(s.app, 0, NULL, 0u, &summary) == 0u);
+            assert(summary.place == PLAYER_SAVES_REFUSED &&
+                   summary.problem_kind == (i < 2u ? PLAYER_SAVE_UNITS_RECOVERY_OLD
+                                                   : PLAYER_SAVE_UNITS_RECOVERY_SHARED) &&
+                   strstr(summary.recovery_path, stamp) != NULL &&
+                   strstr(summary.recovery_path, "Nakagawa") != NULL);
+            /* The marker is one for all games: another game's page must not call the old
+               folder its own, and keeps the path. */
+            assert(player_app_list_save_units(s.app, 1, NULL, 0u, &summary) == 0u);
+            assert(summary.place == PLAYER_SAVES_REFUSED &&
+                   summary.problem_kind == (i < 2u ? PLAYER_SAVE_UNITS_RECOVERY_UNKNOWN
+                                                   : PLAYER_SAVE_UNITS_RECOVERY_SHARED) &&
+                   strstr(summary.recovery_path, stamp) != NULL);
+            /* #5028: while another holder has the stick's lock, recovery has not run, so the
+               lock's own reason stays the problem and no failed recovery path is shown. */
+            NkFileLock other;
+            assert(nk_platform_file_lock_acquire(&other, s.paths.lock, 0u));
+            assert(player_app_list_save_units(s.app, 0, NULL, 0u, &summary) == 0u);
+            assert(summary.place == PLAYER_SAVES_REFUSED);
+            assert(strstr(summary.problem, "STICK_IN_USE") != NULL);
+            assert(summary.problem_kind == PLAYER_SAVE_UNITS_PROBLEM_OTHER);
+            assert(summary.recovery_path[0] == '\0');
+            nk_platform_file_lock_release(&other);
+            assert(nk_platform_file_exists(marker));
             if (i == 0u) {
                 /* #5029: a launch that meets the swap it cannot recover is refused with the
                    card that says so, and the game does not start. */
