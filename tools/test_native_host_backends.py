@@ -91,6 +91,7 @@ def _compile_object(
     out = owner._object_dir / object_name
     compile_cmd = [
         "gcc", "-std=c99", "-Wall", "-Wextra", "-Werror",
+        *(("-D_DARWIN_C_SOURCE",) if sys.platform == "darwin" else ()),
         "-Isrc/core", "-Isrc/core/generated", "-Isrc/rt", *extra_flags,
         "-c", source, "-o", str(out),
     ]

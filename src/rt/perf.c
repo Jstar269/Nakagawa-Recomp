@@ -30,6 +30,9 @@
 #include <windows.h>
 #elif defined(__linux__)
 #include <unistd.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <unistd.h>
 #endif
 
 /* The scheduler thread's CPU clock (thread_cpu_now). Windows counts a thread's run time in TSC
@@ -1066,6 +1069,19 @@ static int perf_window_runtime_identity(void) {
     s_windows.runtime_pid = (uint32_t)GetCurrentProcessId();
 #elif defined(__linux__)
     file = fopen("/proc/self/exe", "rb");
+    s_windows.runtime_pid = (uint32_t)getpid();
+#elif defined(__APPLE__)
+    {
+        uint32_t cap = 0;
+        (void)_NSGetExecutablePath(NULL, &cap);
+        if (cap > 0) {
+            char *exe = (char *)malloc(cap);
+            if (exe) {
+                if (_NSGetExecutablePath(exe, &cap) == 0) file = fopen(exe, "rb");
+                free(exe);
+            }
+        }
+    }
     s_windows.runtime_pid = (uint32_t)getpid();
 #endif
     if (!file) return 0;

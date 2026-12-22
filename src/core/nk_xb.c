@@ -1211,40 +1211,12 @@ NkResult nk_xb_open_memory(const void *data, size_t data_size,
     return result;
 }
 
-/* Archive member identifiers are stored as Shift-JIS bytes. On POSIX those
- * bytes remain the filesystem name, matching the format-native VFS view. The
- * Win32 path backend is UTF-8, so transcode the validated identifier before
- * passing it to the wide-character writer. */
+/* Archive member identifiers are stored as Shift-JIS (CP932) bytes. Transcode
+ * through the platform seam: Windows and macOS (APFS/HFS+ requires UTF-8) convert
+ * CP932 to UTF-8, while other POSIX hosts keep the format-native bytes. */
 static bool xb_member_path_to_host_utf8(const char *member,
                                         char *out_path, size_t out_size) {
-    if (!member || !out_path || out_size == 0) return false;
-#if defined(_WIN32) || defined(_WIN64)
-    int wide_count = MultiByteToWideChar(932, MB_ERR_INVALID_CHARS, member, -1,
-                                         NULL, 0);
-    if (wide_count <= 0) return false;
-    WCHAR *wide = (WCHAR *)malloc((size_t)wide_count * sizeof(*wide));
-    if (!wide) return false;
-    bool okay = MultiByteToWideChar(932, MB_ERR_INVALID_CHARS, member, -1,
-                                    wide, wide_count) == wide_count;
-    if (okay) {
-        int utf8_count = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-                                             wide, -1, NULL, 0, NULL, NULL);
-        if (utf8_count <= 0 || (size_t)utf8_count > out_size) {
-            okay = false;
-        } else {
-            okay = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-                                       wide, -1, out_path, utf8_count,
-                                       NULL, NULL) == utf8_count;
-        }
-    }
-    free(wide);
-    return okay;
-#else
-    size_t length = strlen(member);
-    if (length >= out_size) return false;
-    memcpy(out_path, member, length + 1);
-    return true;
-#endif
+    return nk_platform_sjis_to_host_path(member, out_path, out_size);
 }
 
 static char *xb_strdup(const char *value) {

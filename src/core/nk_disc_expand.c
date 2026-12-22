@@ -787,10 +787,7 @@ static bool file_modified_time(const char *path, uint64_t *out) {
            data.ftLastWriteTime.dwLowDateTime;
     return true;
 #else
-    struct stat data;
-    if (stat(path, &data) != 0) return false;
-    *out = (uint64_t)data.st_mtim.tv_sec * 1000000000ull + (uint64_t)data.st_mtim.tv_nsec;
-    return true;
+    return nk_shared_posix_stat_times_ns(path, false, NULL, out, NULL, NULL, NULL);
 #endif
 }
 

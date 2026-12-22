@@ -2435,6 +2435,20 @@ static void test_posix_data_directory_rule(void) {
     free(saved_home);
     free(saved_xdg);
 }
+#elif defined(__APPLE__)
+static void test_posix_data_directory_rule(void) {
+    bool home_was_set = false;
+    char *saved_home = capture_environment_value("HOME", &home_was_set);
+    set_environment_value("HOME", "/synthetic/profile");
+
+    char data_root[256];
+    assert(nk_platform_resolve_app_data_dir(data_root, sizeof(data_root)));
+    assert(strcmp(data_root,
+                  "/synthetic/profile/Library/Application Support/" NK_APP_DATA_FOLDER "/data") == 0);
+
+    restore_environment_value("HOME", saved_home, home_was_set);
+    free(saved_home);
+}
 #elif !defined(_WIN32) && !defined(_WIN64)
 static void test_posix_data_directory_rule(void) {
     bool home_was_set = false;
@@ -4707,6 +4721,11 @@ typedef struct {
 } MemstickSkippedNameCase;
 
 static void test_memstick_skipped_name_case(const char *base, const MemstickSkippedNameCase *fixture) {
+    if (nk_platform_paths_fold_case()) {
+        printf("[LAUNCH_TEST] SKIP case-folded skipped-name check in %s (host filesystem folds case)\n",
+               fixture->fixture);
+        return;
+    }
     printf("[LAUNCH_TEST] Shared Memory Stick rejects a case-folded skipped name in %s\n", fixture->fixture);
     const NkMemstickPlanInput inputs[] = {{"test00001", NULL}, {"usable-slot", NULL}};
     char saves[NK_MAX_PATH], target[NK_MAX_PATH], path[NK_MAX_PATH], data[NK_MAX_PATH];

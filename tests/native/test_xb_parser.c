@@ -1322,7 +1322,13 @@ static void test_unpack_sjis_trail_backslash_is_not_a_separator(void) {
     NkResult result = unpack_fixture(entries, 2u, dest, sizeof(dest), error, sizeof(error));
     if (result != NK_OK) fprintf(stderr, "unpack SJIS 0x5C trail: %s\n", error);
     assert(result == NK_OK);
-#if !defined(_WIN32) && !defined(_WIN64)
+#if defined(__APPLE__)
+    char probe[600];
+    snprintf(probe, sizeof(probe), "%s/\xE3\x82\xBD.bin", dest);
+    assert(nk_platform_get_file_size(probe) == (int64_t)(sizeof(data) - 1u));
+    snprintf(probe, sizeof(probe), "%s/dir/\xE8\xA1\xA8.dat", dest);
+    assert(nk_platform_get_file_size(probe) == (int64_t)(sizeof(data) - 1u));
+#elif !defined(_WIN32) && !defined(_WIN64)
     char probe[600];
     snprintf(probe, sizeof(probe), "%s/\x83", dest);
     assert(!nk_platform_dir_exists(probe));
@@ -2322,7 +2328,7 @@ static void test_archive_vfs_sjis_trail_5c_member(void) {
 
     /* A directory whose name ends in a trail 0x5c lists its own children, whether the
      * guest names it with or without a trailing separator, with either separator. */
-    const char *nested_dirs[] = { "data/\x8f\x5c", "data\\" "\x8f\x5c\\", "/data/\x8f\x5c/",
+    const char *nested_dirs[] = { "data/\x8f\x5c", ("data\\" "\x8f\x5c\\"), "/data/\x8f\x5c/",
                                   "DATA/\x8f\x5c//" };
     for (size_t i = 0; i < sizeof(nested_dirs) / sizeof(nested_dirs[0]); i++) {
         sr_vfs_dirlist_init(&list);

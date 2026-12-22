@@ -713,6 +713,11 @@ static SDL_SharedObject *nk_ui_ttf_load_object(const char *candidate) {
 }
 #elif defined(__APPLE__)
 #define NK_UI_TTF_SONAME "libSDL3_ttf.0.dylib"
+#define NK_UI_TTF_EXTRA_DEFAULTS \
+    "libSDL3_ttf.dylib", \
+    "/opt/homebrew/lib/libSDL3_ttf.0.dylib", \
+    "/opt/homebrew/lib/libSDL3_ttf.dylib", \
+    "/usr/local/lib/libSDL3_ttf.0.dylib"
 #elif defined(__ANDROID__)
 #define NK_UI_TTF_SONAME "libSDL3_ttf.so"   /* APK libraries carry no version */
 #else
@@ -778,6 +783,23 @@ NkUiTtf *nk_ui_ttf_create(const char *const *library_paths, size_t count) {
         }
         ttf->library = library;
     }
+#if defined(NK_UI_TTF_EXTRA_DEFAULTS)
+    if (ttf->library == NULL) {
+        static const char *const extras[] = { NK_UI_TTF_EXTRA_DEFAULTS };
+        for (i = 0; i < sizeof(extras) / sizeof(extras[0]) && ttf->library == NULL; ++i) {
+            SDL_SharedObject *library = nk_ui_ttf_load_object(extras[i]);
+            if (library == NULL) {
+                snprintf(reason, sizeof(reason), "cannot load %s: %s", extras[i], SDL_GetError());
+                continue;
+            }
+            if (!nk_ui_ttf_load_symbols(ttf, library, reason, sizeof(reason))) {
+                SDL_UnloadObject(library);
+                continue;
+            }
+            ttf->library = library;
+        }
+    }
+#endif
     if (ttf->library == NULL) {
         nk_ui_ttf_set_error(reason[0] != '\0' ? reason : "SDL3_ttf library not found");
         free(ttf);
