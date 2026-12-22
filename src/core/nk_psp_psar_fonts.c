@@ -56,6 +56,16 @@ static bool refuse(NkPsarFontResult *result, const char *status, const char *mes
     return false;
 }
 
+/* `version` is a checked "N.NN", or NULL when the updater names none that can be read. */
+static bool refuse_version(Archive *a, const char *version) {
+    char text[sizeof(a->result->message)];
+    snprintf(text, sizeof(text),
+             "This updater%s%s. Fonts can be read from updaters up to version "
+             NK_PSAR_FONT_LAST_VERSION " for now. Try another of your discs with an older updater.",
+             version ? " is version " : "'s version is not supported", version ? version : "");
+    return refuse(a->result, "PSAR_FONT_VERSION", text);
+}
+
 static bool malformed(Archive *a) {
     return refuse(a->result, "PSAR_FONT_FORMAT", "The updater is incomplete or malformed");
 }
@@ -173,7 +183,7 @@ static bool read_index(Archive *a, char version[5]) {
     uint64_t start = a->pos;
     if (!take(a, header, sizeof(header)) || memcmp(header, "PSAR", 4)) return malformed(a);
     if (header[4] != 2 && header[4] != 3)
-        return refuse(a->result, "PSAR_FONT_VERSION", "Unsupported updater archive version");
+        return refuse_version(a, NULL);
     uint32_t total = nk_read_le32(header + 8);
     if (total < sizeof(header) + DESCRIPTION || total > a->end - start) return malformed(a);
     uint64_t padding = a->end - start - total;
@@ -198,10 +208,10 @@ static bool read_index(Archive *a, char version[5]) {
     const char *end = memchr(text, 0, 0x80);
     const char *v = end ? strrchr(text, ',') : NULL;
     if (v) ++v;
-    if (!v || end - v != 4 || v[1] != '.' || v[0] < '1' || v[0] > '3' ||
-        v[2] < '0' || v[2] > '9' || v[3] < '0' || v[3] > '9' ||
-        (v[0] == '3' && strcmp(v, "3.52") > 0))
-        return refuse(a->result, "PSAR_FONT_VERSION", "Unsupported or missing updater version");
+    if (!v || end - v != 4 || v[1] != '.' || v[0] < '1' || v[0] > '9' ||
+        v[2] < '0' || v[2] > '9' || v[3] < '0' || v[3] > '9')
+        return refuse_version(a, NULL);
+    if (strcmp(v, NK_PSAR_FONT_LAST_VERSION) > 0) return refuse_version(a, v);
     memcpy(version, v, 5);
     uint32_t size = nk_read_le32(first + 0x90);
     if (!a->encrypted) {
