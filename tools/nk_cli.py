@@ -439,13 +439,29 @@ def _require_child(root: Path, child: Path, label: str) -> Path:
     return resolved
 
 
+# Windows' reparse tags for a symlink and a junction. The stat module names them only on Windows.
+_LINK_REPARSE_TAGS = frozenset({0xA000000C, 0xA0000003})
+
+
 def _is_link_entry(details: os.stat_result) -> bool:
+    """A symlink or a junction. Another reparse point, such as a cloud-synced folder, is not one."""
     return (stat.S_ISLNK(details.st_mode)
-            or bool(getattr(details, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT))
+            or getattr(details, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS)
+
+
+def _is_link(path: Path) -> bool:
+    try:
+        return _is_link_entry(path.lstat())
+    except FileNotFoundError:
+        return False
 
 
 def _require_package_directory(root: Path, child: Path, label: str) -> Path:
-    """Check the named directories below the selected data root before resolving them."""
+    """Check each folder from the data root down to child before resolving it.
+
+    A build reuses, replaces and deletes what these folders hold, so none of them may lead
+    somewhere else (#4661). A folder that does not exist yet is fine.
+    """
     try:
         parts = child.absolute().relative_to(root.absolute()).parts
     except ValueError as exc:
@@ -460,11 +476,20 @@ def _require_package_directory(root: Path, child: Path, label: str) -> Path:
         except FileNotFoundError:
             break
         except OSError as exc:
-            raise PackageBuildError(f"{label} could not be checked.") from exc
+            raise PackageBuildError(
+                f"Nakagawa could not open {directory.relative_to(root).as_posix()} in its data "
+                f"folder ({exc.strerror}). Check that your account can open it, then build again."
+            ) from exc
         if _is_link_entry(details):
-            raise PackageBuildError(f"{label} must use folders without links.")
+            raise PackageBuildError(
+                f"{directory.relative_to(root).as_posix()} in the Nakagawa data folder is a link "
+                "to another folder. Replace it with a real folder, then build again."
+            )
         if not stat.S_ISDIR(details.st_mode):
-            raise PackageBuildError(f"{label} must be a folder.")
+            raise PackageBuildError(
+                f"{directory.relative_to(root).as_posix()} in the Nakagawa data folder is not a "
+                "folder. Move or delete it, then build again."
+            )
     return _require_child(root, child, label)
 
 
@@ -2772,8 +2797,8 @@ def _restore_interrupted_swap(target_dir: Path, cache_dir: Path) -> Path | None:
                 continue
             try:
                 details = path.lstat()
-            except FileNotFoundError:
-                continue
+            except OSError:
+                continue  # Gone, or unreadable: another backup may still be good.
             if stat.S_ISDIR(details.st_mode) and not _is_link_entry(details):
                 backups.append(path)
     except OSError as exc:
@@ -2810,7 +2835,7 @@ def _swap_in_package_folder(staging: Path, target_dir: Path, cache_dir: Path) ->
     one is committed; if the staging folder cannot be moved, it is put back.
     Both renames ride out a transient Windows file lock.
     """
-    if target_dir.exists() and target_dir.is_symlink():
+    if _is_link(target_dir):
         raise PackageBuildError("Existing package destination is a symlink; refusing to replace it.")
     backup = (cache_dir / f"{_swap_backup_prefix(target_dir)}{time.time_ns()}"
               if target_dir.exists() else None)
@@ -2969,7 +2994,7 @@ def _promote_cache_entry(entry_package: Path, target_dir: Path, cache_dir: Path,
     discarded and the cache entry still holds it for the next build.
     """
     _require_package_directory(user_root, target_dir, "Package destination")
-    _require_package_directory(user_root, entry_package, "Package cache entry")
+    _require_package_directory(user_root, entry_package, "Package cache")
     target_dir.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     _require_package_directory(user_root, target_dir, "Package destination")
     needed_bytes = _require_package_staging_space(entry_package, target_dir.parent)
@@ -4231,7 +4256,7 @@ def _package_cache_check(st):
 
     entry_root = package_cache.cache_entry_root(cache_dir, cache_key)
     entry_package = entry_root / "package"
-    _require_package_directory(user_root, entry_package, "Package cache entry")
+    _require_package_directory(user_root, entry_package, "Package cache")
     if entry_package.is_dir():
         entry_valid, _entry_reason = package_cache.validate_package_cache(
             entry_package,
@@ -4266,7 +4291,7 @@ def _package_cache_check(st):
     game_name = _package_game_name(manifest, None)
     aot_stage_dir = package_cache.aot_stage_root(cache_dir, cache_key)
     aot_stage_root = aot_stage_dir.parent
-    _require_package_directory(user_root, aot_stage_dir, "AOT stage cache")
+    _require_package_directory(user_root, aot_stage_dir, "Package cache")
     aot_stage_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     stage_decision = package_cache.evaluate_aot_stage(
         aot_stage_dir,
@@ -4326,7 +4351,7 @@ def _package_codegen(st):
     entry_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     build_dir = entry_package
     if build_dir.exists():
-        if build_dir.is_symlink():
+        if _is_link(build_dir):
             raise PackageBuildError("Package build staging directory is a symlink; refusing to replace it.")
         shutil.rmtree(build_dir)
     def planner_command(output_dir: Path) -> list[str]:
@@ -4661,7 +4686,7 @@ def _cache_aot_stage(
 
     required = _aot_required_outputs(game_name)
     stage_root = stage_dir.parent
-    if stage_root.is_symlink() or stage_dir.is_symlink():
+    if _is_link(stage_root) or _is_link(stage_dir):
         raise PackageBuildError("AOT stage cache entry is not a safe directory.")
     if stage_dir.exists():
         if planner_accepted and package_cache.evaluate_aot_stage(
