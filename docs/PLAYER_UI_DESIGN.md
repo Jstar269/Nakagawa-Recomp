@@ -577,6 +577,17 @@ first focus and Back closes the card as it does; STOP GAME is a `DANGER` button,
 closes by itself if the game ends meanwhile. Prompt bar: MOVE, SELECT, KEEP PLAYING. The no-new-frames card's own
 STOP GAME is already that choice, so it stops the game without a second question.
 
+### Leave full screen or quit (built)
+
+Back (Esc, Backspace, the pad's east button, the mouse's back button or Android's Back) goes back one page. In the
+library there is none, so it asks (#5343), which a controller can answer where the host's box cannot be. The Stop
+game card's shape: the title "Quit Nakagawa?", or "Leave full screen or quit?" in full screen, then CANCEL (the first
+focus), LEAVE FULL SCREEN (only in full screen) and QUIT NAKAGAWA (danger). While a game runs, one `BODY_S` `warning`
+line has the close box's words: which game, and that quitting closes it and loses anything since its last save. That
+card is the only question; closing the window still asks in the host's box. Back again is CANCEL, and focus returns to
+where it was. The find box and the nickname editor take Back first: it closes them and asks nothing. On Android
+QUIT NAKAGAWA ends the launcher as its Back did before. Prompt bar: MOVE, SELECT, CANCEL.
+
 ### Remove from library (built)
 
 A flow card, 640 px wide, opened over the title page. Cancel has the first focus, and Back closes it, as Cancel

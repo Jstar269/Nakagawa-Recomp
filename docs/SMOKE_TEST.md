@@ -53,7 +53,7 @@ moves or deletes it.
 1. Open Settings: click the **SETTINGS** tab, or press `S`.
 2. Change a setting, for example **Resolution**, **Frame pacing**, or **Motion** under **Settings > Accessibility**.
 3. Leave Settings with **DONE**.
-4. Quit the player (press `Esc` in the library, or close the window).
+4. Quit the player (press `Esc` in the library and choose **QUIT NAKAGAWA**, or close the window).
 5. Start the player again, the same executable as in Step 2 (`build/nakagawa_player.exe` or `bin/nakagawa_player.exe`), and reopen Settings.
 
 **Expected result:** Pass if `%LOCALAPPDATA%\Nakagawa\config\settings.json` was written and the settings you changed come back after the restart.

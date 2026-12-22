@@ -805,7 +805,8 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
             { "BACKSPACE", SDLK_BACKSPACE, SDL_SCANCODE_BACKSPACE },
             { "D", SDLK_D, SDL_SCANCODE_D }, { "E", SDLK_E, SDL_SCANCODE_E },
             { "Q", SDLK_Q, SDL_SCANCODE_Q }, { "SLASH", SDLK_SLASH, SDL_SCANCODE_SLASH },
-            { "F12", SDLK_F12, SDL_SCANCODE_F12 }, { "W", SDLK_W, SDL_SCANCODE_W },
+            { "F11", SDLK_F11, SDL_SCANCODE_F11 }, { "F12", SDLK_F12, SDL_SCANCODE_F12 },
+            { "W", SDLK_W, SDL_SCANCODE_W },
             { "AC_BACK", SDLK_AC_BACK, SDL_SCANCODE_AC_BACK }
         };
         for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {

@@ -49,7 +49,8 @@ typedef enum {
     PLAYER_UI_ROUTE_QUEUE = 10,    /* the build queue: its order, Remove, Resume */
     PLAYER_UI_ROUTE_LOVE_ALL = 11, /* the hidden credits (launcher_secret.h) */
     PLAYER_UI_ROUTE_CHEATS = 12,   /* a title's cheats: each one on or off (#2639) */
-    PLAYER_UI_ROUTE_ANDROID = 13   /* a title's Build for Android (#3956, Experimental) */
+    PLAYER_UI_ROUTE_ANDROID = 13,  /* a title's Build for Android (#3956, Experimental) */
+    PLAYER_UI_ROUTE_LEAVE = 14     /* Back at the library: leave full screen or quit (#5343) */
 } PlayerUiRoute;
 
 /* The player's version: the one place it is written. The About page shows
@@ -179,6 +180,8 @@ typedef enum {
     PLAYER_UI_ACTION_ACE_NOT_NOW,
     PLAYER_UI_ACTION_HIDE_FONT_NOTE,    /* the title page's font note: Hide, for .title_index's game */
     PLAYER_UI_ACTION_OPEN_LOVE_ALL,     /* About's Love All: the hidden credits */
+    PLAYER_UI_ACTION_LEAVE_FULL_SCREEN, /* the library's Back question (#5343): */
+    PLAYER_UI_ACTION_QUIT,              /* the launcher to a window, or closed */
     PLAYER_UI_ACTION_CANCEL_SAVES_MOVE, /* the start card's Cancel while the saves move (#2744) */
     PLAYER_UI_ACTION_BUILD_FOR_ANDROID, /* the title page's Build for Android (#3956) */
     PLAYER_UI_ACTION_ANDROID,           /* a Build for Android dialog control; .primary carries
@@ -1518,6 +1521,9 @@ enum {
     PLAYER_UI_ID_REMOVE_DISC_COPY = 0x4404u,
     PLAYER_UI_ID_STOP_KEEP = 0x4411u,
     PLAYER_UI_ID_STOP_CONFIRM = 0x4412u,
+    PLAYER_UI_ID_LEAVE_CANCEL = 0x4413u,
+    PLAYER_UI_ID_LEAVE_FULL_SCREEN = 0x4414u,
+    PLAYER_UI_ID_LEAVE_QUIT = 0x4415u,
     PLAYER_UI_ID_SAVES_BACK_UP = 0x4421u,
     PLAYER_UI_ID_SAVES_ADD = 0x4422u,
     PLAYER_UI_ID_SAVES_OPEN_FOLDER = 0x4423u,
@@ -1874,6 +1880,18 @@ typedef struct {
 } PlayerUiStopModel;
 
 PlayerUiAction player_ui_screen_stop(NkUi *ui, const PlayerUiStopModel *model);
+
+/* Back at the library, where there is no page to go back to (#5343): leave full
+   screen, quit, or CANCEL, which holds focus first and is Back. A launcher in a
+   window has no full screen to leave. */
+typedef struct {
+    bool full_screen;
+    const char *running_game;   /* what quitting does to the game that runs, or NULL */
+    float logical_width;
+    float logical_height;
+} PlayerUiLeaveModel;
+
+PlayerUiAction player_ui_screen_leave(NkUi *ui, const PlayerUiLeaveModel *model);
 
 /* Saves (#1883, #2744): back up, restore and add saves, open the save folder,
    or confirm bringing in an older player's save on a READY shared stick.
