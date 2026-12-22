@@ -110,6 +110,16 @@ typedef struct {
     int16_t result_trigger_extreme;
 } GuidedCalibrationState;
 
+/* Whose names a pad's inputs are given, in the binding words and on a pill: the
+ * pad's family, as its south button's label tells them apart. */
+typedef enum {
+    INPUT_PAD_NAMES_NEUTRAL = 0,
+    INPUT_PAD_NAMES_A_SOUTH,    /* A on the south button */
+    INPUT_PAD_NAMES_A_EAST,     /* A on the east button */
+    INPUT_PAD_NAMES_SHAPES,     /* a cross on the south button */
+    INPUT_PAD_NAMES_COUNT
+} InputPadNames;
+
 /**
  * In-memory controller settings editing state (SDL-free, unit-testable).
  *
@@ -162,6 +172,10 @@ typedef struct {
     /* The Controls page shows the mouse aiming settings in place of the keyboard keys
      * (#1791): input_settings_open_aim to input_settings_close_aim. */
     bool aim_open;
+
+    /* The connected pad's family, whose words the binding words and notes use
+     * (input_settings_set_pad_names): neutral until the Controls page sets it. */
+    InputPadNames pad_names;
 
     /* Guided calibration state (#357) */
     GuidedCalibrationState calib;
@@ -296,9 +310,24 @@ bool input_settings_control_bindable(const InputSettingsState *state, int contro
 #define INPUT_SETTINGS_BINDING_TEXT_MAX 20
 
 /**
- * @brief Format current host binding for a control index into a human-readable string.
+ * @brief Format current host binding for a control index into a human-readable string,
+ * in the words of the pad family `state->pad_names` names.
  */
 void input_settings_format_binding(const InputSettingsState *state, int control_idx, char *buf, size_t buf_sz);
+
+/**
+ * @brief Name pad inputs, in the binding words and the notes, the way pads of `names`
+ * print them (#4987): Cross on a PlayStation-type pad, A on an Xbox-type one. A value
+ * past the families is an unknown pad. A conflict already found is described again in
+ * the new words.
+ */
+void input_settings_set_pad_names(InputSettingsState *state, InputPadNames names);
+
+/**
+ * @brief A pad button's name in the binding words' terms (#5091): the label the pad of
+ * `state->pad_names` prints on it ("Cross", "LB", "Right Paddle 1"), never its profile name.
+ */
+const char *input_settings_pad_button_name(const InputSettingsState *state, int button);
 
 /**
  * @brief Start a "press a button to bind" capture for a control the device being
@@ -409,16 +438,6 @@ typedef enum {
     INPUT_GLYPH_ARROW_KEY,      /* one of the arrow keys */
     INPUT_GLYPH_KEY             /* any other key: a keycap with .legend */
 } InputGlyphKind;
-
-/* Whose names a pad input with no glyph of its own is given on its pill: the
- * pad's family, as its south button's label tells them apart. */
-typedef enum {
-    INPUT_PAD_NAMES_NEUTRAL = 0,
-    INPUT_PAD_NAMES_A_SOUTH,    /* A on the south button */
-    INPUT_PAD_NAMES_A_EAST,     /* A on the east button */
-    INPUT_PAD_NAMES_SHAPES,     /* a cross on the south button */
-    INPUT_PAD_NAMES_COUNT
-} InputPadNames;
 
 typedef struct {
     InputGlyphKind kind;

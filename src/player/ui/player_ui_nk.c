@@ -2152,6 +2152,9 @@ static PlayerUiAction player_ui_render_controller(PlayerUiNk *player, PlayerApp 
        even while the keyboard drives the page. */
     model.glyph_style = model.keyboard ? NK_UI_PROMPT_KEYCAPS
                                        : nk_ui_input_pad_prompt_style(&player->input.input);
+    /* The binding words, and the note a binding leaves, in that pad's words (#4987). */
+    input_settings_set_pad_names(&app->input_settings,
+                                 player_ui_pad_names(nk_ui_input_pad_prompt_style(&player->input.input)));
     for (size_t i = 0u; i < PLAYER_UI_CONTROLLER_CONTROLS; ++i) {
         model.names[i] = input_settings_control_name((int)i);
         player->pad_bindings[i][0] = '\0';
@@ -2315,7 +2318,7 @@ static PlayerUiAction player_ui_render_controller(PlayerUiNk *player, PlayerApp 
                 used += (size_t)snprintf(player->pad_live[3] + used,
                                          sizeof(player->pad_live[3]) - used, "%s%s",
                                          pressed > 0 ? ", " : "",
-                                         nk_host_button_name((NkHostGamepadButton)b));
+                                         input_settings_pad_button_name(input, b));
                 ++pressed;
             }
             if (pressed == 0) {

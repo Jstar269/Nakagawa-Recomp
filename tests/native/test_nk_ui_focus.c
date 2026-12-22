@@ -1304,6 +1304,30 @@ static int test_prompt_style_follows_device(void) {
           "with every pad gone the keyboard and mouse glyphs return");
     CHECK(nk_ui_input_pad_prompt_style(&in) == NK_UI_PROMPT_NEUTRAL,
           "with every pad gone controller bindings are shown by position again");
+    /* #5091: the pad every page names a controller's buttons for. Two pads with the keyboard
+       used last: the one connected last. The pad used last gone: the newest still there. */
+    (void)nk_ui_input_device_change(&in, 7, NK_UI_PAD_LETTERS_A_SOUTH, true, ev, 4);
+    (void)nk_ui_input_device_change(&in, 9, NK_UI_PAD_SHAPES, true, ev, 4);
+    (void)nk_ui_input_button(&in, NK_UI_BTN_CONFIRM, true, NK_UI_DEVICE_KEYBOARD_MOUSE,
+                             NK_UI_PAD_KEYBOARD, 3.0, ev, 4);
+    (void)nk_ui_input_button(&in, NK_UI_BTN_CONFIRM, false, NK_UI_DEVICE_KEYBOARD_MOUSE,
+                             NK_UI_PAD_KEYBOARD, 3.1, ev, 4);
+    CHECK(nk_ui_input_pad_family(&in) == NK_UI_PAD_SHAPES &&
+              nk_ui_input_pad_prompt_style(&in) == NK_UI_PROMPT_SHAPES,
+          "two pads, the keyboard last: the pad connected last is the one named");
+    (void)nk_ui_input_button(&in, NK_UI_BTN_UP, true, 7, NK_UI_PAD_LETTERS_A_SOUTH, 3.2, ev, 4);
+    (void)nk_ui_input_button(&in, NK_UI_BTN_UP, false, 7, NK_UI_PAD_LETTERS_A_SOUTH, 3.3, ev, 4);
+    CHECK(nk_ui_input_pad_family(&in) == NK_UI_PAD_LETTERS_A_SOUTH,
+          "two pads, the older one used last: it is the one named");
+    (void)nk_ui_input_button(&in, NK_UI_BTN_UP, true, 9, NK_UI_PAD_SHAPES, 4.0, ev, 4);
+    (void)nk_ui_input_button(&in, NK_UI_BTN_UP, false, 9, NK_UI_PAD_SHAPES, 4.1, ev, 4);
+    (void)nk_ui_input_device_change(&in, 9, NK_UI_PAD_SHAPES, false, ev, 4);
+    CHECK(nk_ui_input_pad_family(&in) == NK_UI_PAD_LETTERS_A_SOUTH,
+          "the pad used last gone, the newest pad still there is the one named");
+    (void)nk_ui_input_device_change(&in, 7, NK_UI_PAD_LETTERS_A_SOUTH, false, ev, 4);
+    CHECK(nk_ui_input_pad_family(&in) == NK_UI_PAD_NEUTRAL &&
+              nk_ui_input_pad_family(NULL) == NK_UI_PAD_NEUTRAL,
+          "with no pad, no pad family is named");
     return 1;
 }
 

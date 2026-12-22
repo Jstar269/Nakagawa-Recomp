@@ -1052,7 +1052,7 @@ static PlayerUiAction draw_controller_case(NkUi *ui, FlowCase which) {
     pad.live[0] = "Stick  -32768,  32767";
     pad.live[1] = "PSP      0, 255  moving";
     pad.live[2] = "Triggers L 32767  R 0";
-    pad.live[3] = "Pressed south, east, left_shoulder";
+    pad.live[3] = "Pressed A, B, LB";
     pad.live_count = 4u;
     if (which == FLOW_CONTROLLER_GAME) {
         /* One game's own mapping, a control waiting for a press, and a conflict. */

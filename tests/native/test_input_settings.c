@@ -167,22 +167,33 @@ static void test_binding_words_fit(void) {
     NkDigitalBinding *select = &state.profile.psp_buttons[INPUT_CONTROL_BTN_SELECT];
     memset(&select->secondary, 0, sizeof(select->secondary));
     select->secondary.type = NK_BINDING_NONE;
-    for (int button = 0; button < NK_HOST_BUTTON_COUNT; button++) {
-        select->primary.type = NK_BINDING_HOST_BUTTON;
-        select->primary.index = button;
-        input_settings_format_binding(&state, INPUT_CONTROL_BTN_SELECT, words, sizeof(words));
-        check_binding_words("a host button", words);
-    }
-    for (int axis = 0; axis < NK_HOST_AXIS_COUNT; axis++) {
-        static const NkBindingSourceType kinds[] = {NK_BINDING_HOST_TRIGGER, NK_BINDING_HOST_AXIS_POS,
-                                                    NK_BINDING_HOST_AXIS_NEG};
-        for (size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]); k++) {
-            select->primary.type = kinds[k];
-            select->primary.index = axis;
+    /* Every pad family's words (#4987), and the default L and R's two inputs in them. */
+    for (int names = 0; names < INPUT_PAD_NAMES_COUNT; names++) {
+        input_settings_set_pad_names(&state, (InputPadNames)names);
+        input_settings_format_binding(&state, INPUT_CONTROL_BTN_LTRIGGER, words, sizeof(words));
+        check_binding_words("the default L", words);
+        input_settings_format_binding(&state, INPUT_CONTROL_BTN_RTRIGGER, words, sizeof(words));
+        check_binding_words("the default R", words);
+        for (int button = 0; button < NK_HOST_BUTTON_COUNT; button++) {
+            select->primary.type = NK_BINDING_HOST_BUTTON;
+            select->primary.index = button;
             input_settings_format_binding(&state, INPUT_CONTROL_BTN_SELECT, words, sizeof(words));
-            check_binding_words("a host axis", words);
+            check_binding_words("a host button", words);
+        }
+        for (int axis = 0; axis < NK_HOST_AXIS_COUNT; axis++) {
+            static const NkBindingSourceType kinds[] = {NK_BINDING_HOST_TRIGGER,
+                                                        NK_BINDING_HOST_AXIS_POS,
+                                                        NK_BINDING_HOST_AXIS_NEG};
+            for (size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]); k++) {
+                select->primary.type = kinds[k];
+                select->primary.index = axis;
+                input_settings_format_binding(&state, INPUT_CONTROL_BTN_SELECT, words,
+                                              sizeof(words));
+                check_binding_words("a host axis", words);
+            }
         }
     }
+    input_settings_set_pad_names(&state, INPUT_PAD_NAMES_NEUTRAL);
     /* A mouse button (#1791) alone, and beside Space, either way round. Like two long key
      * names, a click beside a long key ("Middle Click / Page Down") may end in "...". */
     for (int key = NK_HOST_KEY_MOUSE_FIRST; key < NK_HOST_KEY_LIMIT; key++) {
@@ -199,6 +210,150 @@ static void test_binding_words_fit(void) {
         check_binding_words("a key and a mouse button", words);
     }
     printf("[INPUT_SETTINGS_TEST] Subtest 1b PASSED!\n");
+}
+
+/* #4987: the binding words name a pad's inputs the way that pad's family does, the
+ * names the pause menu's Controls table gives them (src/rt/overlay/overlay_controls.c),
+ * and a pad of no known family keeps the label with its other name in brackets.
+ * Failing before: every pad read in Xbox words ("A (Cross)", "Back (Select)"). */
+static void test_binding_words_follow_the_pad(void) {
+    printf("[INPUT_SETTINGS_TEST] Subtest 1c: Binding words follow the pad's family...\n");
+    static const struct {
+        NkBindingSource source;
+        const char *words[INPUT_PAD_NAMES_COUNT]; /* neutral, A south, A east, shapes */
+    } cases[] = {
+#define PAD_BUTTON(id) {NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_##id, 0}
+#define PAD_TRIGGER(id) {NK_BINDING_HOST_TRIGGER, NK_HOST_AXIS_##id##_TRIGGER, 0}
+#define EVERY_PAD(name) {name, name, name, name}
+        {PAD_BUTTON(SOUTH), {"A (Cross)", "A", "B", "Cross"}},
+        {PAD_BUTTON(EAST), {"B (Circle)", "B", "A", "Circle"}},
+        {PAD_BUTTON(WEST), {"X (Square)", "X", "Y", "Square"}},
+        {PAD_BUTTON(NORTH), {"Y (Triangle)", "Y", "X", "Triangle"}},
+        {PAD_BUTTON(BACK), {"Back (Select)", "View", "Minus", "Create"}},
+        {PAD_BUTTON(GUIDE), {"Guide (Home)", "Guide", "Home", "PS button"}},
+        {PAD_BUTTON(START), {"Start", "Menu", "Plus", "Options"}},
+        {PAD_BUTTON(LEFT_STICK), {"Left Stick Click", "LS", "Left Stick Click", "L3"}},
+        {PAD_BUTTON(RIGHT_STICK), {"Right Stick Click", "RS", "Right Stick Click", "R3"}},
+        {PAD_BUTTON(LEFT_SHOULDER), {"LB (L1)", "LB", "L", "L1"}},
+        {PAD_BUTTON(RIGHT_SHOULDER), {"RB (R1)", "RB", "R", "R1"}},
+        {PAD_BUTTON(DPAD_UP), EVERY_PAD("D-Pad Up")},
+        {PAD_BUTTON(DPAD_DOWN), EVERY_PAD("D-Pad Down")},
+        {PAD_BUTTON(DPAD_LEFT), EVERY_PAD("D-Pad Left")},
+        {PAD_BUTTON(DPAD_RIGHT), EVERY_PAD("D-Pad Right")},
+        {PAD_BUTTON(MISC1), {"Misc Button", "Share", "Capture", "Mic"}},
+        {PAD_BUTTON(RIGHT_PADDLE1), EVERY_PAD("Right Paddle 1")},
+        {PAD_BUTTON(LEFT_PADDLE1), EVERY_PAD("Left Paddle 1")},
+        {PAD_BUTTON(RIGHT_PADDLE2), EVERY_PAD("Right Paddle 2")},
+        {PAD_BUTTON(LEFT_PADDLE2), EVERY_PAD("Left Paddle 2")},
+        {PAD_BUTTON(TOUCHPAD), EVERY_PAD("Touchpad")},
+        {PAD_TRIGGER(LEFT), {"LT (L2)", "LT", "ZL", "L2"}},
+        {PAD_TRIGGER(RIGHT), {"RT (R2)", "RT", "ZR", "R2"}}
+#undef PAD_BUTTON
+#undef PAD_TRIGGER
+#undef EVERY_PAD
+    };
+    _Static_assert(sizeof(cases) / sizeof(cases[0]) == NK_HOST_BUTTON_COUNT + 2,
+                   "every pad button and both triggers have a row");
+    InputSettingsState state;
+    char words[128];
+    input_settings_init(&state);
+    assert(state.pad_names == INPUT_PAD_NAMES_NEUTRAL);
+    NkDigitalBinding *bind = &state.profile.psp_buttons[INPUT_CONTROL_BTN_SELECT];
+    bind->secondary.type = NK_BINDING_NONE;
+    bind->secondary.index = 0;
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        bind->primary = cases[c].source;
+        for (int names = 0; names < INPUT_PAD_NAMES_COUNT; names++) {
+            input_settings_set_pad_names(&state, (InputPadNames)names);
+            input_settings_format_binding(&state, INPUT_CONTROL_BTN_SELECT, words, sizeof(words));
+            if (strcmp(words, cases[c].words[names]) != 0) {
+                printf("[INPUT_SETTINGS_TEST] pad names %d: \"%s\", expected \"%s\"\n", names,
+                       words, cases[c].words[names]);
+            }
+            assert(strcmp(words, cases[c].words[names]) == 0);
+        }
+    }
+    /* The default L and R, two inputs each, in the pad's words. */
+    input_settings_init(&state);
+    input_settings_set_pad_names(&state, INPUT_PAD_NAMES_SHAPES);
+    input_settings_format_binding(&state, INPUT_CONTROL_BTN_LTRIGGER, words, sizeof(words));
+    assert(strcmp(words, "L1 / L2") == 0);
+    input_settings_set_pad_names(&state, INPUT_PAD_NAMES_A_EAST);
+    input_settings_format_binding(&state, INPUT_CONTROL_BTN_RTRIGGER, words, sizeof(words));
+    assert(strcmp(words, "R / ZR") == 0);
+    /* A value past the families is an unknown pad. */
+    input_settings_set_pad_names(&state, INPUT_PAD_NAMES_COUNT);
+    assert(state.pad_names == INPUT_PAD_NAMES_NEUTRAL);
+    /* The note after a binding names the inputs the same way. */
+    input_settings_set_pad_names(&state, INPUT_PAD_NAMES_SHAPES);
+    NkBindingSource east = { NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_EAST, 0 };
+    assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_TRIANGLE, east));
+    assert(strcmp(state.note, "Circle was Circle's. Circle now uses Triangle.") == 0);
+    /* So does the note for a control left with its other input. */
+    input_settings_init(&state);
+    input_settings_set_pad_names(&state, INPUT_PAD_NAMES_SHAPES);
+    state.profile.psp_buttons[INPUT_CONTROL_BTN_SELECT].primary.type = NK_BINDING_NONE;
+    NkBindingSource l1 = { NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_LEFT_SHOULDER, 0 };
+    assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_SELECT, l1));
+    assert(strcmp(state.note, "L1 was L Trigger (L1)'s. L Trigger (L1) keeps L2.") == 0);
+    /* A conflict found before the page named the pad, as a saved mapping's is when it is
+     * loaded, is described in the pad's words too, and again when the pad changes. */
+    input_settings_init(&state);
+    state.profile.psp_buttons[INPUT_CONTROL_BTN_SQUARE].primary =
+        state.profile.psp_buttons[INPUT_CONTROL_BTN_CROSS].primary;
+    input_settings_refresh_conflicts(&state);
+    assert(strcmp(input_settings_get_conflict_summary(&state),
+                  "Conflict: A (Cross) bound to both Cross and Square") == 0);
+    input_settings_set_pad_names(&state, INPUT_PAD_NAMES_SHAPES);
+    assert(input_settings_get_conflict_count(&state) == 1);
+    assert(strcmp(input_settings_get_conflict_summary(&state),
+                  "Conflict: Cross bound to both Cross and Square") == 0);
+    input_settings_set_pad_names(&state, INPUT_PAD_NAMES_A_EAST);
+    assert(strcmp(input_settings_get_conflict_summary(&state),
+                  "Conflict: B bound to both Cross and Square") == 0);
+    printf("[INPUT_SETTINGS_TEST] Subtest 1c PASSED!\n");
+}
+
+/* #5091: Live input names a held button the way the pad prints it, never by its profile
+ * name ("south", "left_shoulder"), and so do the binding rows for the paddles. Failing
+ * before: the paddles read "right_paddle1" and so on in every family, on the rows and in
+ * Live input, which printed every button by its profile name. */
+static void test_pad_button_names_are_plain(void) {
+    printf("[INPUT_SETTINGS_TEST] Subtest 1d: Every pad button has a plain name...\n");
+    InputSettingsState state;
+    char words[128];
+    input_settings_init(&state);
+    for (int names = 0; names < INPUT_PAD_NAMES_COUNT; names++) {
+        input_settings_set_pad_names(&state, (InputPadNames)names);
+        for (int button = 0; button < NK_HOST_BUTTON_COUNT; button++) {
+            const char *name = input_settings_pad_button_name(&state, button);
+            if (strcmp(name, nk_host_button_name((NkHostGamepadButton)button)) == 0) {
+                printf("[INPUT_SETTINGS_TEST] pad names %d: button %d is \"%s\"\n", names, button,
+                       name);
+            }
+            assert(name[0] != '\0');
+            assert(strcmp(name, nk_host_button_name((NkHostGamepadButton)button)) != 0);
+            assert(strlen(name) <= INPUT_SETTINGS_BINDING_TEXT_MAX);
+        }
+    }
+    input_settings_set_pad_names(&state, INPUT_PAD_NAMES_SHAPES);
+    assert(strcmp(input_settings_pad_button_name(&state, NK_HOST_BUTTON_SOUTH), "Cross") == 0);
+    assert(strcmp(input_settings_pad_button_name(&state, NK_HOST_BUTTON_RIGHT_SHOULDER), "R1") == 0);
+    input_settings_set_pad_names(&state, INPUT_PAD_NAMES_A_SOUTH);
+    assert(strcmp(input_settings_pad_button_name(&state, NK_HOST_BUTTON_SOUTH), "A") == 0);
+    assert(strcmp(input_settings_pad_button_name(&state, NK_HOST_BUTTON_LEFT_SHOULDER), "LB") == 0);
+    assert(strcmp(input_settings_pad_button_name(&state, NK_HOST_BUTTON_RIGHT_PADDLE1),
+                  "Right Paddle 1") == 0);
+    assert(strcmp(input_settings_pad_button_name(&state, NK_HOST_BUTTON_LEFT_PADDLE2),
+                  "Left Paddle 2") == 0);
+    /* A paddle on a binding row. */
+    NkBindingSource paddle = { NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_RIGHT_PADDLE2, 0 };
+    assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_HOLD, paddle));
+    input_settings_format_binding(&state, INPUT_CONTROL_BTN_HOLD, words, sizeof(words));
+    assert(strcmp(words, "Right Paddle 2") == 0);
+    /* No state names an unknown pad's buttons. */
+    assert(strcmp(input_settings_pad_button_name(NULL, NK_HOST_BUTTON_SOUTH), "A (Cross)") == 0);
+    printf("[INPUT_SETTINGS_TEST] Subtest 1d PASSED!\n");
 }
 
 /* -----------------------------------------------------------------------------
@@ -2171,6 +2326,8 @@ int main(void) {
     test_controller_name();
     test_default_load();
     test_binding_words_fit();
+    test_binding_words_follow_the_pad();
+    test_pad_button_names_are_plain();
     test_corrupt_file_load_diagnostic();
     test_bind_rebind_and_capture();
     test_capture_refuses_a_button_outside_the_profile();

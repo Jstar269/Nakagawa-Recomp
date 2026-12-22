@@ -77,46 +77,65 @@ static const NkKeyBinding *control_keys_const(const NkInputProfile *profile, int
     return control_keys((NkInputProfile *)profile, control_idx);
 }
 
-/* A host input by the label a pad prints on it, with its other common name in brackets
-   (the PlayStation-style label for a face button or shoulder): short enough that a
-   control's two inputs together fit its button on the Controls page
-   (INPUT_SETTINGS_BINDING_TEXT_MAX). */
-static const char *friendly_host_button_name(NkHostGamepadButton btn) {
-    switch (btn) {
-    case NK_HOST_BUTTON_SOUTH:          return "A (Cross)";
-    case NK_HOST_BUTTON_EAST:           return "B (Circle)";
-    case NK_HOST_BUTTON_WEST:           return "X (Square)";
-    case NK_HOST_BUTTON_NORTH:          return "Y (Triangle)";
-    case NK_HOST_BUTTON_BACK:           return "Back (Select)";
-    case NK_HOST_BUTTON_START:          return "Start";
-    case NK_HOST_BUTTON_LEFT_STICK:     return "Left Stick Click";
-    case NK_HOST_BUTTON_RIGHT_STICK:    return "Right Stick Click";
-    case NK_HOST_BUTTON_LEFT_SHOULDER:  return "LB (L1)";
-    case NK_HOST_BUTTON_RIGHT_SHOULDER: return "RB (R1)";
-    case NK_HOST_BUTTON_DPAD_UP:        return "D-Pad Up";
-    case NK_HOST_BUTTON_DPAD_DOWN:      return "D-Pad Down";
-    case NK_HOST_BUTTON_DPAD_LEFT:      return "D-Pad Left";
-    case NK_HOST_BUTTON_DPAD_RIGHT:     return "D-Pad Right";
-    case NK_HOST_BUTTON_GUIDE:          return "Guide (Home)";
-    case NK_HOST_BUTTON_MISC1:          return "Misc Button";
-    case NK_HOST_BUTTON_TOUCHPAD:       return "Touchpad";
-    default:                            return nk_host_button_name(btn);
+/* A host input by the label the connected pad prints on it, the name the pause menu's
+   Controls table gives it (src/rt/overlay/overlay_controls.c) for that pad's family
+   (#4987): Cross on a PlayStation-type pad, A on an Xbox-type one and B on a
+   Switch-type one for the same south button. A pad of no known family gets the label
+   with its other common name in brackets. Each is short enough that a control's two
+   inputs together fit its button on the Controls page (INPUT_SETTINGS_BINDING_TEXT_MAX).
+   Every button the profile knows has a row: none is shown by its profile name. */
+static const char *const kPadButtonWords[NK_HOST_BUTTON_COUNT][INPUT_PAD_NAMES_COUNT] = {
+    /*                                  neutral              A south           A east               shapes */
+    [NK_HOST_BUTTON_SOUTH]          = {"A (Cross)",         "A",              "B",                 "Cross"},
+    [NK_HOST_BUTTON_EAST]           = {"B (Circle)",        "B",              "A",                 "Circle"},
+    [NK_HOST_BUTTON_WEST]           = {"X (Square)",        "X",              "Y",                 "Square"},
+    [NK_HOST_BUTTON_NORTH]          = {"Y (Triangle)",      "Y",              "X",                 "Triangle"},
+    [NK_HOST_BUTTON_BACK]           = {"Back (Select)",     "View",           "Minus",             "Create"},
+    [NK_HOST_BUTTON_GUIDE]          = {"Guide (Home)",      "Guide",          "Home",              "PS button"},
+    [NK_HOST_BUTTON_START]          = {"Start",             "Menu",           "Plus",              "Options"},
+    [NK_HOST_BUTTON_LEFT_STICK]     = {"Left Stick Click",  "LS",             "Left Stick Click",  "L3"},
+    [NK_HOST_BUTTON_RIGHT_STICK]    = {"Right Stick Click", "RS",             "Right Stick Click", "R3"},
+    [NK_HOST_BUTTON_LEFT_SHOULDER]  = {"LB (L1)",           "LB",             "L",                 "L1"},
+    [NK_HOST_BUTTON_RIGHT_SHOULDER] = {"RB (R1)",           "RB",             "R",                 "R1"},
+    [NK_HOST_BUTTON_DPAD_UP]        = {"D-Pad Up",          "D-Pad Up",       "D-Pad Up",          "D-Pad Up"},
+    [NK_HOST_BUTTON_DPAD_DOWN]      = {"D-Pad Down",        "D-Pad Down",     "D-Pad Down",        "D-Pad Down"},
+    [NK_HOST_BUTTON_DPAD_LEFT]      = {"D-Pad Left",        "D-Pad Left",     "D-Pad Left",        "D-Pad Left"},
+    [NK_HOST_BUTTON_DPAD_RIGHT]     = {"D-Pad Right",       "D-Pad Right",    "D-Pad Right",       "D-Pad Right"},
+    [NK_HOST_BUTTON_MISC1]          = {"Misc Button",       "Share",          "Capture",           "Mic"},
+    /* The paddles have one name on every pad, numbered as SDL numbers them (#5091). */
+    [NK_HOST_BUTTON_RIGHT_PADDLE1]  = {"Right Paddle 1",    "Right Paddle 1", "Right Paddle 1",    "Right Paddle 1"},
+    [NK_HOST_BUTTON_LEFT_PADDLE1]   = {"Left Paddle 1",     "Left Paddle 1",  "Left Paddle 1",     "Left Paddle 1"},
+    [NK_HOST_BUTTON_RIGHT_PADDLE2]  = {"Right Paddle 2",    "Right Paddle 2", "Right Paddle 2",    "Right Paddle 2"},
+    [NK_HOST_BUTTON_LEFT_PADDLE2]   = {"Left Paddle 2",     "Left Paddle 2",  "Left Paddle 2",     "Left Paddle 2"},
+    [NK_HOST_BUTTON_TOUCHPAD]       = {"Touchpad",          "Touchpad",       "Touchpad",          "Touchpad"}
+};
+
+static const char *const kPadTriggerWords[2][INPUT_PAD_NAMES_COUNT] = {
+    {"LT (L2)", "LT", "ZL", "L2"},
+    {"RT (R2)", "RT", "ZR", "R2"}
+};
+
+static const char *friendly_host_button_name(NkHostGamepadButton btn, InputPadNames names) {
+    if ((int)btn >= 0 && (int)btn < NK_HOST_BUTTON_COUNT && kPadButtonWords[btn][names]) {
+        return kPadButtonWords[btn][names];
     }
+    return nk_host_button_name(btn);
 }
 
-static const char *friendly_host_axis_name(NkHostGamepadAxis axis) {
+static const char *friendly_host_axis_name(NkHostGamepadAxis axis, InputPadNames names) {
     switch (axis) {
     case NK_HOST_AXIS_LEFTX:         return "Left Stick X";
     case NK_HOST_AXIS_LEFTY:         return "Left Stick Y";
     case NK_HOST_AXIS_RIGHTX:        return "Right Stick X";
     case NK_HOST_AXIS_RIGHTY:        return "Right Stick Y";
-    case NK_HOST_AXIS_LEFT_TRIGGER:  return "LT (L2)";
-    case NK_HOST_AXIS_RIGHT_TRIGGER: return "RT (R2)";
+    case NK_HOST_AXIS_LEFT_TRIGGER:  return kPadTriggerWords[0][names];
+    case NK_HOST_AXIS_RIGHT_TRIGGER: return kPadTriggerWords[1][names];
     default:                         return nk_host_axis_name(axis);
     }
 }
 
-static void format_single_source(const NkBindingSource *src, char *buf, size_t buf_sz) {
+static void format_single_source(const NkBindingSource *src, InputPadNames names, char *buf,
+                                 size_t buf_sz) {
     if (!buf || buf_sz == 0) return;
     buf[0] = '\0';
     if (!src || src->type == NK_BINDING_NONE) {
@@ -125,16 +144,16 @@ static void format_single_source(const NkBindingSource *src, char *buf, size_t b
     }
     switch (src->type) {
     case NK_BINDING_HOST_BUTTON:
-        snprintf(buf, buf_sz, "%s", friendly_host_button_name((NkHostGamepadButton)src->index));
+        snprintf(buf, buf_sz, "%s", friendly_host_button_name((NkHostGamepadButton)src->index, names));
         break;
     case NK_BINDING_HOST_TRIGGER:
-        snprintf(buf, buf_sz, "%s", friendly_host_axis_name((NkHostGamepadAxis)src->index));
+        snprintf(buf, buf_sz, "%s", friendly_host_axis_name((NkHostGamepadAxis)src->index, names));
         break;
     case NK_BINDING_HOST_AXIS_POS:
-        snprintf(buf, buf_sz, "%s +", friendly_host_axis_name((NkHostGamepadAxis)src->index));
+        snprintf(buf, buf_sz, "%s +", friendly_host_axis_name((NkHostGamepadAxis)src->index, names));
         break;
     case NK_BINDING_HOST_AXIS_NEG:
-        snprintf(buf, buf_sz, "%s -", friendly_host_axis_name((NkHostGamepadAxis)src->index));
+        snprintf(buf, buf_sz, "%s -", friendly_host_axis_name((NkHostGamepadAxis)src->index, names));
         break;
     default:
         snprintf(buf, buf_sz, "Unknown");
@@ -169,15 +188,29 @@ void input_settings_format_binding(const InputSettingsState *state, int control_
 
     const NkDigitalBinding *bind = &state->profile.psp_buttons[control_idx];
     char primary_str[96] = {0};
-    format_single_source(&bind->primary, primary_str, sizeof(primary_str));
+    format_single_source(&bind->primary, state->pad_names, primary_str, sizeof(primary_str));
 
     if (bind->secondary.type != NK_BINDING_NONE) {
         char sec_str[96] = {0};
-        format_single_source(&bind->secondary, sec_str, sizeof(sec_str));
+        format_single_source(&bind->secondary, state->pad_names, sec_str, sizeof(sec_str));
         snprintf(buf, buf_sz, "%s / %s", primary_str, sec_str);
     } else {
         snprintf(buf, buf_sz, "%s", primary_str);
     }
+}
+
+void input_settings_set_pad_names(InputSettingsState *state, InputPadNames names) {
+    if (!state) return;
+    if ((unsigned)names >= (unsigned)INPUT_PAD_NAMES_COUNT) names = INPUT_PAD_NAMES_NEUTRAL;
+    if (state->pad_names == names) return;
+    state->pad_names = names;
+    /* A conflict's description holds the input's words from when it was found. */
+    input_settings_refresh_conflicts(state);
+}
+
+const char *input_settings_pad_button_name(const InputSettingsState *state, int button) {
+    return friendly_host_button_name((NkHostGamepadButton)button,
+                                     state ? state->pad_names : INPUT_PAD_NAMES_NEUTRAL);
 }
 
 void input_settings_format_key(int key, char *buf, size_t buf_sz) {
@@ -707,7 +740,7 @@ static void add_conflict(InputSettingsState *state, int a, int b, const NkBindin
     c->control_b = b;
     c->source = *source;
     char src_name[96] = {0};
-    format_single_source(source, src_name, sizeof(src_name));
+    format_single_source(source, state->pad_names, src_name, sizeof(src_name));
     snprintf(c->description, sizeof(c->description),
              "Conflict: %s bound to both %s and %s",
              src_name,
@@ -976,7 +1009,7 @@ bool input_settings_assign_binding(InputSettingsState *state, int control_idx, N
     if (source.type != NK_BINDING_NONE && sources_equal(&bind->primary, &source)) return true;
     NkBindingSource previous = bind->primary;
     if (source.type != NK_BINDING_NONE) {
-        format_single_source(&source, words, sizeof(words));
+        format_single_source(&source, state->pad_names, words, sizeof(words));
         for (int i = 0; i < INPUT_CONTROL_DIGITAL_COUNT; i++) {
             NkDigitalBinding *other = &state->profile.psp_buttons[i];
             if (i == control_idx ||
@@ -998,10 +1031,10 @@ bool input_settings_assign_binding(InputSettingsState *state, int control_idx, N
             const NkBindingSource *kept = other->primary.type != NK_BINDING_NONE
                 ? &other->primary : &other->secondary;
             if (previous.type != NK_BINDING_NONE) {
-                format_single_source(&previous, left_with, sizeof(left_with));
+                format_single_source(&previous, state->pad_names, left_with, sizeof(left_with));
                 note_moved(state, words, i, left_with, NULL, "no button");
             } else if (kept->type != NK_BINDING_NONE) {
-                format_single_source(kept, left_with, sizeof(left_with));
+                format_single_source(kept, state->pad_names, left_with, sizeof(left_with));
                 note_moved(state, words, i, NULL, left_with, "no button");
             } else {
                 note_moved(state, words, i, NULL, NULL, "no button");
