@@ -1117,7 +1117,10 @@ static bool nk_ui_sdlr_list_valid(const NkUiDrawList *list) {
            nk_ui_draw_list_valid(list);
 }
 
-/* False when SDL refuses the geometry. */
+/* False when SDL refuses the geometry. A part of a kept target is drawn without texture
+   coordinates. SDL's software renderer draws a box it finds in the triangles as a filled box,
+   whose half-pixel edges can fall on other pixels, and whether it finds one depended on what
+   stood before it in the list (#5474). Without them it finds each box every time. */
 static bool nk_ui_sdlr_draw_triangles(NkUiSdlr *r, const NkUiDrawList *list,
                                       uint32_t first, uint32_t count) {
     if (count == 0) {
@@ -1126,7 +1129,8 @@ static bool nk_ui_sdlr_draw_triangles(NkUiSdlr *r, const NkUiDrawList *list,
     return SDL_RenderGeometryRaw(r->renderer, NULL,
                                  &list->v[0].x, (int)sizeof(NkUiVertex),
                                  r->colors, (int)sizeof(SDL_FColor),
-                                 &list->v[0].u, (int)sizeof(NkUiVertex),
+                                 r->area != NULL ? NULL : &list->v[0].u,
+                                 (int)sizeof(NkUiVertex),
                                  (int)list->nv, list->idx + first, (int)count,
                                  (int)sizeof(uint32_t));
 }
