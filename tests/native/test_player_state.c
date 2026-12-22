@@ -5007,6 +5007,23 @@ static void test_every_error_code_has_a_friendly_card(void) {
 /* A launch that stopped before the game ran leads with a plain sentence and a next step under
    the game's own badge. The launcher's reason (a path, an OS error) is in the details and in
    Copy details, never the card's sentence. */
+/* A launch of `game` that finds no data folder shows `message`. */
+static void data_missing_card_says(const GameRecord *game, const char *message) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(PlayerLaunchWork));
+    assert(app != NULL && work != NULL);
+    nk_library_init(&app->library);
+    work->game_index = -1;
+    work->game = *game;
+    work->failed_step = PLAYER_LAUNCH_STEP_DATA_ROOT;
+    work->data_root_status = NK_LAUNCH_DATA_ROOT_MISSING;
+    assert(!player_app_launch_finish(app, work));
+    assert(strcmp(app->last_error.error_code, "TITLE_DATA_MISSING") == 0);
+    assert(strcmp(app->last_error.message, message) == 0);
+    free(work);
+    free(app);
+}
+
 static void test_launch_failure_cards_lead_with_a_sentence(void) {
     static const struct {
         NkResult result;
@@ -5043,6 +5060,15 @@ static void test_launch_failure_cards_lead_with_a_sentence(void) {
     assert(!player_app_launch_finish(app, work));
     assert(strcmp(app->last_error.message, player_package_not_ready_text(nk_platform_host_kind())) == 0);
     assert(strcmp(app->last_error.boundary_text, work->package_error) == 0);
+    /* #4895: this launch names no title that takes its data from the disc, so the card does
+       not say to add the disc again. The staging decision test has the title that does. */
+    memset(work, 0, sizeof(*work));
+    work->game_index = -1;
+    work->failed_step = PLAYER_LAUNCH_STEP_DATA_ROOT;
+    work->data_root_status = NK_LAUNCH_DATA_ROOT_MISSING;
+    assert(!player_app_launch_finish(app, work));
+    assert(strcmp(app->last_error.error_code, "TITLE_DATA_MISSING") == 0);
+    assert(strcmp(app->last_error.message, NK_UI_STR(ERROR_TITLE_DATA_NOT_ON_DISC_MESSAGE)) == 0);
     for (size_t i = 0; i < sizeof(prepare) / sizeof(prepare[0]); i++) {
         memset(work, 0, sizeof(*work));
         work->game_index = -1;
@@ -5050,8 +5076,16 @@ static void test_launch_failure_cards_lead_with_a_sentence(void) {
         work->result = prepare[i].result;
         snprintf(work->session.last_error, sizeof(work->session.last_error), "%s",
                  prepare[i].reason);
+        snprintf(work->game.disc_id, sizeof(work->game.disc_id), "TEST00042");
+        snprintf(work->game.iso_path, sizeof(work->game.iso_path), "/synthetic/TEST00042.iso");
         assert(!player_app_launch_finish(app, work));
         assert(strcmp(app->last_error.error_code, prepare[i].code) == 0);
+        /* #5056: the card says to report it, so Report this game sits beside Copy details, for
+           this image. Nothing to retry: the same launch would find the same files. Failing
+           before: no Report. */
+        assert(player_error_offers_report(&app->last_error));
+        assert(strcmp(app->last_error.subject_iso_path, "/synthetic/TEST00042.iso") == 0);
+        assert(player_error_retry_label(&app->last_error) == NULL);
         assert(strcmp(player_error_badge(&app->last_error), "Game not ready") == 0);
         assert(player_error_leads_with_message(&app->last_error));
         assert(strstr(app->last_error.message, "TEST00042") == NULL);
@@ -5095,6 +5129,9 @@ static void test_launch_failure_cards_lead_with_a_sentence(void) {
         assert(!player_app_launch_finish(app, work));
         assert(strcmp(player_error_badge(&app->last_error), "Game not ready") == 0);
         assert(strcmp(app->last_error.boundary_text, reason) == 0);
+        /* A launch that named no game has nothing to report or retry. */
+        assert(!player_error_offers_report(&app->last_error) &&
+               player_error_retry_label(&app->last_error) == NULL);
         assert(strstr(app->last_error.message, "moved") == NULL);
         assert(strstr(app->last_error.message, "put it back") == NULL);
         assert(strstr(app->last_error.message, "Copy details") != NULL);
@@ -5110,8 +5147,16 @@ static void test_launch_failure_cards_lead_with_a_sentence(void) {
     work->result = NK_ERROR_PROCESS_SPAWN;
     work->session.process.spawn_error = 2;
     snprintf(work->session.last_error, sizeof(work->session.last_error), "%s", spawn_reason);
+    snprintf(work->game.disc_id, sizeof(work->game.disc_id), "TEST00042");
+    snprintf(work->game.iso_path, sizeof(work->game.iso_path), "/synthetic/TEST00042.iso");
     assert(!player_app_launch_finish(app, work));
     assert(strcmp(app->last_error.error_code, "PROCESS_SPAWN_FAILED") == 0);
+    /* #5056: "Try again" and "report it" are buttons: Restart game and Report this game.
+       Failing before: Back only. */
+    assert(app->last_error.retry == PLAYER_ERROR_RETRY_RESTART_GAME);
+    assert(player_error_retry_label(&app->last_error) != NULL);
+    assert(player_error_offers_report(&app->last_error));
+    assert(strcmp(app->last_error.subject_disc_id, "TEST00042") == 0);
     assert(strcmp(player_error_badge(&app->last_error), "Game not started") == 0);
     assert(player_error_leads_with_message(&app->last_error));
     assert(strstr(app->last_error.message, "OS error") == NULL);
@@ -9003,6 +9048,8 @@ static void test_queue_start_during_setup(PlayerApp *app, const char *user_root,
             assert(nk_rename_utf8(hidden, cli) == 0);
         } else {
             assert(strcmp(app->last_error.error_code, "SPAWN_FAILED") == 0);
+            /* The queue's own Resume starts it again, not the card (#5056). */
+            assert(player_error_retry_label(&app->last_error) == NULL);
             assert(test_remove_tree(log_path));
         }
         assert(app->last_error.message[0] && app->last_error.recovery_action_label[0]);
@@ -9510,6 +9557,47 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
     test_queue_start_during_setup(app, user_root, false, QUEUE_START_OK);
     test_queue_start_during_setup(app, user_root, false, QUEUE_START_NO_CLI);
     test_queue_start_during_setup(app, user_root, false, QUEUE_START_LOG_BLOCKED);
+    /* #5056: a build the player started whose builder can't be started offers Try again for
+       that game's own image, as its text says. Failing before: Back was the only button. */
+    {
+        char logs[NK_MAX_PATH];
+        char blocked[NK_MAX_PATH + 64];
+        assert(player_app_logs_dir(logs, sizeof(logs)));
+        /* The length is given, so an optimizing build does not report a possible cut. */
+        snprintf(blocked, sizeof(blocked), "%s%cbuild_%.*s.log", logs, sep,
+                 (int)sizeof(second->disc_id) - 1, second->disc_id);
+        assert(native_test_path_within(blocked, native_test_get_root()));
+        if (nk_platform_file_exists(blocked)) assert(nk_remove_utf8(blocked) == 0);
+        assert(nk_platform_mkdir_p(blocked));
+        write_tree_file(blocked, "blocker", "fixture");
+        player_app_set_view(app, VIEW_LIBRARY);
+        assert(!player_app_start_package_build(app, 3));
+        assert(strcmp(app->last_error.error_code, "SPAWN_FAILED") == 0);
+        assert(player_error_retry_label(&app->last_error) != NULL);
+        assert(app->last_error.retry == PLAYER_ERROR_RETRY_BUILD);
+        assert(strcmp(app->last_error.subject_disc_id, app->games[3].disc_id) == 0);
+        assert(strcmp(app->last_error.subject_iso_path, app->games[3].iso_path) == 0);
+        /* A build for Android stopped the same way (its log has its own name) offers none:
+           Try again would start the build for this PC. */
+        assert(test_remove_tree(blocked));
+        snprintf(blocked, sizeof(blocked), "%s%cbuild_%.*s_android.log", logs, sep,
+                 (int)sizeof(second->disc_id) - 1, second->disc_id);
+        if (nk_platform_file_exists(blocked)) assert(nk_remove_utf8(blocked) == 0);
+        assert(nk_platform_mkdir_p(blocked));
+        write_tree_file(blocked, "blocker", "fixture");
+        memset(&app->android_export, 0, sizeof(app->android_export));
+        snprintf(app->android_export.apk_path, sizeof(app->android_export.apk_path),
+                 "%s%cretry-fixture.apk", user_root, sep);
+        write_text_file(app->android_export.apk_path, "fixture\n");
+        memset(&app->last_error, 0, sizeof(app->last_error));
+        assert(!player_app_start_android_export(app, 3));
+        assert(strcmp(app->last_error.error_code, "SPAWN_FAILED") == 0);
+        assert(player_error_retry_label(&app->last_error) == NULL);
+        assert(nk_remove_utf8(app->android_export.apk_path) == 0);
+        memset(&app->android_export, 0, sizeof(app->android_export));
+        assert(test_remove_tree(blocked));
+        player_app_set_view(app, VIEW_LIBRARY);
+    }
 #if defined(_WIN32) || defined(_WIN64)
     test_queue_start_during_setup(app, user_root, true, QUEUE_START_OK);
     test_queue_start_during_setup(app, user_root, true, QUEUE_START_NO_CLI);
@@ -10168,8 +10256,10 @@ static void assert_tools_refused_with(const PlayerApp *app, const char *message)
     assert(app->active_view == VIEW_ERROR);
     assert(strcmp(app->last_error.error_code, "TOOLS_IN_USE") == 0);
     assert(strcmp(app->last_error.message, message) == 0);
-    assert(app->last_error.return_view == VIEW_SETTINGS);
-    assert(!strstr(message, "Pause") || player_app_build_queue_offers_pause(app));
+    /* The queue card goes back to the library, where its Queue button is (#5054). */
+    bool queue_card = strstr(message, "pause it") != NULL;
+    assert(app->last_error.return_view == (queue_card ? VIEW_LIBRARY : VIEW_SETTINGS));
+    assert(!queue_card || player_app_build_queue_offers_pause(app));
 }
 
 /* The queue as it was before a case that left it stuck on a game gone from the library
@@ -10270,9 +10360,9 @@ static void test_rebuild_now_keeps_its_image(PlayerApp *app, const char *user_ro
 }
 
 static void test_remove_tools_between_queued_builds(PlayerApp *app, const char *user_root) {
-    static const char *const refused =
-        "There are games in the build queue. Pause the queue before removing the build "
-        "tools.";
+    /* #5054: Settings has no Queue button, so the card names the library's and goes back
+       there. Failing before: "Pause the queue" with only Back to settings. */
+    static const char *const refused = NK_UI_STR(SETTINGS_REMOVE_TOOLS_QUEUE);
 #if defined(_WIN32) || defined(_WIN64)
     static const char *const paused_notice =
         "Build tools removed. The queue's next build looks for tools again and may ask to "
@@ -10339,6 +10429,8 @@ static void test_remove_tools_between_queued_builds(PlayerApp *app, const char *
     assert(app->active_view == VIEW_ERROR);
     assert(strcmp(app->last_error.error_code, "TOOLS_IN_USE") == 0);
     assert(strcmp(app->last_error.message, refused) == 0);
+    assert(app->last_error.return_view == VIEW_LIBRARY &&
+           strcmp(app->last_error.recovery_action_label, "Back to library") == 0);
     assert(app->build_session.is_building && nk_platform_file_exists(marker));
     app->active_view = VIEW_LIBRARY;
     app->last_error.error_code[0] = '\0';
@@ -10375,7 +10467,7 @@ static void test_remove_tools_between_queued_builds(PlayerApp *app, const char *
         assert(app->active_view == VIEW_ERROR);
         assert(strcmp(app->last_error.error_code, "TOOLS_IN_USE") == 0);
         assert(strcmp(app->last_error.message, refused) == 0);
-        assert(app->last_error.return_view == VIEW_SETTINGS);
+        assert(app->last_error.return_view == VIEW_LIBRARY);
         assert(!app->settings_notice[0] && nk_platform_file_exists(marker));
         app->active_view = VIEW_LIBRARY;
         app->last_error.error_code[0] = '\0';
@@ -14596,6 +14688,25 @@ static void test_remove_stick_notice(const char *disc, bool shared, bool unclaim
 /* #2744: while the saves are being moved (MOVING), Back up and Open save folder still use the
    old folder, and Restore, Add a save and Remove with saves refuse by name; a damaged record
    refuses every action by its code. */
+/* #4886: the shared stick's save folder can't be made, because a file stands where it goes:
+   the reason names what to check. */
+static void test_saves_shared_folder_not_made_names_a_step(void) {
+    StickFixture s;
+    char savedata[NK_MAX_PATH * 2];
+    char opened[NK_MAX_PATH * 2];
+    char error[NK_MAX_PATH * 2 + 512];
+    stick_fixture_make(&s, "SVF04886");
+    stick_test_path(savedata, sizeof(savedata), s.paths.stick, "PSP/SAVEDATA");
+    assert(nk_platform_remove_tree(savedata, NULL));
+    write_text_file(savedata, "in the way");
+    assert(!player_app_open_save_folder_path(s.app, 0, opened, sizeof(opened), error,
+                                             sizeof(error)));
+    assert(strstr(error, "PSP/SAVEDATA folder could not be made. ") != NULL &&
+           strstr(error, NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP)) != NULL);
+    assert(nk_remove_utf8(savedata) == 0);
+    stick_fixture_free(&s);
+}
+
 static void test_saves_refuse_while_the_stick_is_moving(void) {
     RemovalFixture f;
     PlayerApp *app;
@@ -14665,6 +14776,15 @@ static void test_saves_refuse_while_the_stick_is_moving(void) {
     assert(nk_platform_path_missing(paths.record) && nk_platform_path_missing(paths.stick) &&
            nk_platform_path_missing(paths.lock));
     (void)nk_platform_remove_tree(f.saves, NULL);
+    /* #4886: a save folder that can't be made (a file stands where it goes) names what to
+       check. Failing before: the card said only that it could not be made. */
+    write_text_file(f.saves, "in the way");
+    assert(player_app_saves_place(&code) == PLAYER_SAVES_OLD_FOLDER);
+    assert(!player_app_open_save_folder_path(app, 0, folder, sizeof(folder), error,
+                                             sizeof(error)));
+    assert(strstr(error, "could not be made") != NULL &&
+           strstr(error, NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP)) != NULL);
+    assert(remove(f.saves) == 0);
     removal_test_path(pick, sizeof(pick), native_test_get_root(), "pickm2744", NULL, NULL);
     (void)nk_platform_remove_tree(pick, NULL);
     remove(app->library.library_path);
@@ -16609,6 +16729,21 @@ static void psn_test_refused(const char *path, const char *want_code, const char
     } else {
         assert(package.iso_path[0] == '\0');
     }
+}
+
+/* A refused package whose message ends with the step the player can take (#4886). */
+static void psn_test_refused_with_step(const char *path, const char *want_code,
+                                       const char *step) {
+    PlayerPsnPackage package;
+    char code[64];
+    char message[512];
+    assert(!player_psn_package_inspect(path, &package, code, sizeof(code),
+                                       message, sizeof(message)));
+    assert(strcmp(code, want_code) == 0);
+    size_t length = strlen(message);
+    size_t step_length = strlen(step);
+    assert(length > step_length && strcmp(message + length - step_length, step) == 0);
+    assert(package.iso_path[0] == '\0');
 }
 
 /* ---- Versioned per-user data ---------------------------------------------------------
@@ -19235,8 +19370,29 @@ static void test_psn_package_imports_as_its_iso(void) {
         write_binary_file(other_path, pbp, pbp_len);
         free(pbp);
         psn_test_refused(other_path, "FIRMWARE_OUT_OF_SCOPE", "refuses it as firmware");
+        /* #4886: each refusal ends with what to do instead. Failing before: they said why
+           and stopped. A PSOne Classic has no PSP disc image, so it names a PSP game. */
+        memset(psar, 0, sizeof(psar));
+        memcpy(psar, "PSISOIMG0000", 12);
+        pbp = psp_seal_pbp("ME", "SLUS99999", psar, sizeof(psar), &pbp_len);
+        write_binary_file(other_path, pbp, pbp_len);
+        free(pbp);
+        psn_test_refused_with_step(other_path, "PSONE_CLASSIC_UNSUPPORTED",
+                                   "Choose a PSP game instead.");
+        NkKeystore *step_keys = nk_keystore_create();
+        assert(step_keys != NULL);
+        assert(nk_keystore_load_builtin(step_keys, key_error, sizeof(key_error)) == NK_PSP_OK);
+        nk_psp_ctx_init(&ctx, step_keys);
+        pbp = psp_seal_npumdimg_pbp(&ctx, "TEST8090", iso, iso_len, 4u, &pbp_len);
+        nk_keystore_free(step_keys);
+        write_binary_file(other_path, pbp, pbp_len);
+        free(pbp);
+        psn_test_refused_with_step(other_path, "PBP_PACKAGE_UNSUPPORTED",
+                                   "Add the game's disc image instead.");
     }
     psn_test_refused(source_iso, "PBP_PACKAGE_UNSUPPORTED", "not a PSP package");
+    psn_test_refused_with_step(source_iso, "PBP_PACKAGE_UNSUPPORTED",
+                               "Add the game's disc image instead.");
 
     assert(nk_platform_set_app_data_dir_override(NULL));
     free(iso);
@@ -29785,9 +29941,9 @@ static void test_memstick_refusal_cards(const char *self) {
         {"SAVES_NOT_MOVED: MIGRATION_DESTINATION_CONFLICT", NK_UI_STR(ERROR_SAVES_CONFLICT_TITLE),
          NK_UI_STR(ERROR_SAVES_CONFLICT_MESSAGE)},
         {"MIGRATION_PATH_TOO_LONG", NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_TITLE),
-         NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_MESSAGE)},
+         NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_STEP_MESSAGE)},
         {"SAVES_NOT_MOVED: MIGRATION_PATH_TOO_LONG", NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_TITLE),
-         NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_MESSAGE)},
+         NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_STEP_MESSAGE)},
         {"SAVES_NOT_MOVED: MIGRATION_PATH_TOO_LONG_X", NK_UI_STR(ERROR_SAVES_NOT_MOVED_TITLE),
          NK_UI_STR(ERROR_SAVES_NOT_MOVED_MESSAGE)},
         /* A folder-specific reason that names no folder has nothing to leave out, so it takes
@@ -29834,8 +29990,37 @@ static void test_memstick_refusal_cards(const char *self) {
         assert(!strstr(app->last_error.message, "Start without"));
     }
 
+    /* #5056: the homebrew folder card says how to clear the clash, and the folder it means is
+       in the details. It no longer says nothing was changed: the first save copy may already
+       have run (docs/FAILURE_CODES.md, HOMEBREW_FOLDER_TAKEN). Failing before: it stopped at
+       "Nothing was changed." */
+    {
+        memset(work, 0, sizeof(*work));
+        work->game_index = 0;
+        work->game = app->games[0];
+        work->failed_step = PLAYER_LAUNCH_STEP_START;
+        work->result = NK_ERROR_PROCESS_SPAWN;
+        snprintf(work->session.last_error, sizeof(work->session.last_error), "%s",
+                 "HOMEBREW_FOLDER_TAKEN: PSP/GAME/MYHB");
+        assert(!player_app_launch_finish(app, work));
+        assert(strcmp(app->last_error.error_code, "HOMEBREW_FOLDER_TAKEN") == 0);
+        assert(strcmp(app->last_error.message,
+                      NK_UI_STR(ERROR_HOMEBREW_FOLDER_TAKEN_STEP_MESSAGE)) == 0);
+        assert(strstr(app->last_error.message, "move that folder") != NULL);
+        assert(strstr(app->last_error.message, "Nothing was changed") == NULL);
+        /* The launch names this reason for a folder it could not read too
+           (NK_PBP_HB_STICK_UNREADABLE in nk_launch.c), whose owner it does not know; moving
+           that folder out clears it as well. Failing before (#5258 review): the card said
+           the folder was another program's. */
+        assert(strstr(app->last_error.message, "belongs to another program or that Nakagawa "
+                                               "can't read") != NULL);
+        assert(strstr(app->last_error.boundary_text, "PSP/GAME/MYHB") != NULL);
+    }
+
     /* The words of the path card, not only which macro it takes: it says what happened, that
-       nothing was changed, and what to do, as docs/FAILURE_CODES.md does. */
+       nothing was changed, and what to do, as docs/FAILURE_CODES.md does. #4895: the card
+       itself gives the first step, closing Nakagawa and copying its folder; the guide only
+       says which folders. Failing before: the card sent the player to the guide for any step. */
     {
         memset(work, 0, sizeof(*work));
         work->game_index = 0;
@@ -29848,10 +30033,10 @@ static void test_memstick_refusal_cards(const char *self) {
         const ErrorState *card = &app->last_error;
         assert(strcmp(card->title, "The saves folder path is too long") == 0);
         assert(strstr(card->message, "The game wasn't started"));
-        assert(strstr(card->message, "would exceed the system limit"));
+        assert(strstr(card->message, "too long"));
         assert(strstr(card->message, "Your saves were not changed."));
-        assert(strstr(card->message, "Move Nakagawa to a shorter path"));
-        assert(strstr(card->message, "docs/FAILURE_CODES.md (MIGRATION_PATH_TOO_LONG)"));
+        assert(strstr(card->message, "Close Nakagawa and copy its folder to a shorter path"));
+        assert(strstr(card->message, "MIGRATION_PATH_TOO_LONG in docs/FAILURE_CODES.md"));
         assert(!strstr(card->message, "could not resume"));
     }
 
@@ -29977,7 +30162,7 @@ static void test_memstick_refusal_cards(const char *self) {
             refused = true;
             memstick_refusal_card_is(app, "SAVES_NOT_MOVED: MIGRATION_PATH_TOO_LONG",
                                      NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_TITLE),
-                                     NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_MESSAGE));
+                                     NK_UI_STR(ERROR_SAVES_PATH_TOO_LONG_STEP_MESSAGE));
             assert(!app->launch_session.shared_stick_lock.held);
             NkMemstickPaths deep_paths;
             assert(nk_memstick_layout_paths(deep_saves, &deep_paths));
@@ -31040,6 +31225,7 @@ int main(int argc, char **argv) {
     test_remove_stick_notice("SVU03511", false, true);
     test_remove_stick_notice("SVZ03511", false, false);
     test_saves_refuse_while_the_stick_is_moving();
+    test_saves_shared_folder_not_made_names_a_step();
 #if defined(NK_SAVES_TEST_SEAMS)
     test_saves_interrupted_swaps();
     test_saves_ready_stick_restore_stops_part_way();
@@ -38074,6 +38260,14 @@ int main(int argc, char **argv) {
         assert(rep->active_view == VIEW_ERROR);
         assert(strcmp(rep->last_error.error_code,
                       "LAUNCH_DETAILS_UNAVAILABLE") == 0);
+        /* #4895: the card asks the player to check a folder, and its details name it.
+           Failing before: "the app's cache folder", with no path anywhere on the card. */
+        {
+            char cache_dir[NK_MAX_PATH];
+            assert(nk_platform_get_path(NK_PATH_CACHE, cache_dir, sizeof(cache_dir)));
+            assert(strstr(rep->last_error.message, "cache folder in the details") != NULL);
+            assert(strstr(rep->last_error.details, cache_dir) != NULL);
+        }
         assert(nk_platform_dir_exists(stale_marker_path));
         assert(remove(stale_marker_child) == 0);
         assert(test_rmdir(stale_marker_path) == 0);
@@ -39983,6 +40177,9 @@ int main(int argc, char **argv) {
         assert(player_stage_title_takes_data_from_disc(&plan->request));
         free(plan);
         assert(player_app_inspected_game_needs_staging(probe));
+        /* #4895: its data-missing card says to add the disc again, which stages the data.
+           Failing before: "Add the missing files", with no page that adds them. */
+        data_missing_card_says(inspected, NK_UI_STR(ERROR_TITLE_DATA_MISSING_MESSAGE));
 
         /* ADD TO LIBRARY hands the disc to the wizard's staging worker; the
            game is saved only when its files are in place. */
@@ -40009,6 +40206,9 @@ int main(int argc, char **argv) {
         snprintf(inspected->disc_id, sizeof(inspected->disc_id), "TEST90022");
         snprintf(inspected->title_id, sizeof(inspected->title_id), "plain-data-test90022-v1");
         assert(!player_app_inspected_game_needs_staging(probe));
+        /* Adding this disc again stages nothing, so its card does not name that step (#5258
+           review). Failing before: every title's card said to add the disc again. */
+        data_missing_card_says(inspected, NK_UI_STR(ERROR_TITLE_DATA_NOT_ON_DISC_MESSAGE));
         probe->active_view = VIEW_SUPPORTED_TITLE;
         assert(player_app_add_inspected_game(probe));
         assert(probe->active_view == VIEW_LIBRARY);
@@ -40226,6 +40426,19 @@ int main(int argc, char **argv) {
         assert(rooted->active_view == VIEW_ERROR);
         assert(strcmp(rooted->last_error.error_code, "FACTORY_RESET_UNVERIFIED_ROOT") == 0);
         assert(player_app_factory_reset_folders(rooted, NULL, PLAYER_FACTORY_RESET_FOLDERS) == 0u);
+        /* #5056: the card names a step, moving the folders by hand, and its details name the
+           folders in use. Failing before: "Nothing was moved." and no folder anywhere. */
+        assert(strstr(rooted->last_error.message, "move the folders named in the details") !=
+               NULL);
+        assert(strstr(rooted->last_error.details, root) != NULL);
+        /* Android always has this layout, in storage the player can't open, so its card names
+           no step (#5258 review). Failing before: it said to move the folders too. */
+        assert(strcmp(rooted->last_error.message,
+                      player_factory_reset_unverified_text(nk_platform_host_kind(), true)) == 0);
+        assert(strcmp(player_factory_reset_unverified_text(NK_HOST_WINDOWS, true),
+                      NK_UI_STR(ERROR_FACTORY_RESET_UNVERIFIED_MESSAGE)) == 0);
+        assert(strcmp(player_factory_reset_unverified_text(NK_HOST_ANDROID, true),
+                      NK_UI_STR(ERROR_FACTORY_RESET_UNVERIFIED_NO_FOLDER_MESSAGE)) == 0);
 
         const char *const foreign[] = {prefixed_file, personal_file, NULL};
         const char notes[] = "personal notes\n";
@@ -40234,7 +40447,7 @@ int main(int argc, char **argv) {
             if (foreign[i]) write_text_file(foreign[i], notes);
             assert(!player_app_factory_reset(rooted, "20261204-010203"));
             assert(strcmp(rooted->last_error.error_code, "FACTORY_RESET_UNVERIFIED_ROOT") == 0);
-            assert(strstr(rooted->last_error.message, "Nothing was moved.") != NULL);
+            assert(strstr(rooted->last_error.message, "nothing was moved") != NULL);
             assert(!rooted->factory_reset_done && !rooted->should_quit);
             assert(!nk_platform_dir_exists(backup));
             assert(nk_platform_file_exists(library) && nk_platform_file_exists(kept_log));
@@ -40252,6 +40465,58 @@ int main(int argc, char **argv) {
         assert(test_remove_tree(root));
         printf("[PLAYER_STATE_TEST] factory reset refuses an unverified rooted layout PASSED\n");
     }
+#if defined(__linux__) && !defined(__ANDROID__)
+    {
+        /* #5258 review: with no folder to name, the details are empty, so the card does not
+           send the player to them. Here neither the data nor the settings folder resolves:
+           HOME and the XDG homes both layouts read are unset. Failing before: the card said
+           "move the folders named in the details" over empty details. */
+        static const char *const homes[] = {"HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"};
+        char *kept_home[3];
+        bool had_home[3];
+        for (size_t i = 0; i < 3u; ++i) {
+            kept_home[i] = capture_environment_value(homes[i], &had_home[i]);
+            nk_ps_set_env(homes[i], NULL);
+        }
+        char unresolved[NK_MAX_PATH];
+        bool data_unresolved = !nk_platform_resolve_path(NK_PATH_DATA, unresolved,
+                                                         sizeof(unresolved));
+        bool config_unresolved = !nk_platform_resolve_path(NK_PATH_CONFIG, unresolved,
+                                                           sizeof(unresolved));
+        PlayerApp *unnamed = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+        assert(unnamed != NULL);
+        player_app_open_factory_reset(unnamed);
+        for (size_t i = 0; i < 3u; ++i) {
+            restore_environment_value(homes[i], kept_home[i], had_home[i]);
+            free(kept_home[i]);
+        }
+        assert(data_unresolved && config_unresolved);
+        assert(unnamed->active_view == VIEW_ERROR);
+        assert(strcmp(unnamed->last_error.error_code, "FACTORY_RESET_UNVERIFIED_ROOT") == 0);
+        assert(unnamed->last_error.details[0] == '\0');
+        assert(strcmp(unnamed->last_error.message,
+                      NK_UI_STR(ERROR_FACTORY_RESET_UNVERIFIED_NO_FOLDER_MESSAGE)) == 0);
+        assert(strstr(unnamed->last_error.message, "nothing was moved") != NULL);
+        assert(strstr(unnamed->last_error.message, "details") == NULL);
+        free(unnamed);
+        printf("[PLAYER_STATE_TEST] factory reset with no folder to name points at no details "
+               "PASSED\n");
+        /* A data folder that is the filesystem root is never one to move: only the settings
+           folder in it is named. */
+        assert(nk_platform_set_app_data_dir_override("/"));
+        PlayerApp *at_root = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+        assert(at_root != NULL);
+        player_app_open_factory_reset(at_root);
+        char root_config[NK_MAX_PATH];
+        char only_config[NK_MAX_PATH + 32];
+        assert(nk_platform_resolve_path(NK_PATH_CONFIG, root_config, sizeof(root_config)));
+        snprintf(only_config, sizeof(only_config), "Folder in use: %s", root_config);
+        assert(nk_platform_set_app_data_dir_override(NULL));
+        assert(strcmp(at_root->last_error.error_code, "FACTORY_RESET_UNVERIFIED_ROOT") == 0);
+        assert(strcmp(at_root->last_error.details, only_config) == 0);
+        free(at_root);
+    }
+#endif
 #if defined(__linux__) && !defined(__ANDROID__)
     {
         /* #3761 review: the move plan nests folders by their names. A cache base that is a
@@ -40397,6 +40662,10 @@ int main(int argc, char **argv) {
         player_app_open_factory_reset(legacy_app);
         assert(legacy_app->active_view == VIEW_ERROR);
         assert(strcmp(legacy_app->last_error.error_code, "FACTORY_RESET_UNVERIFIED_ROOT") == 0);
+        /* The data and settings folder is one folder, named once. */
+        assert(strstr(legacy_app->last_error.details, "Folder in use: ") ==
+               legacy_app->last_error.details);
+        assert(strchr(legacy_app->last_error.details, '\n') == NULL);
         assert(!player_app_factory_reset(legacy_app, "20261207-010204"));
         assert(!legacy_app->factory_reset_done && nk_platform_file_exists(legacy_mark));
 

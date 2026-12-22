@@ -6133,7 +6133,9 @@ static void test_settings_pages(void) {
     CHECK(dump_flow_case(FLOW_SETTINGS_NOTICES, dump, sizeof(dump)) &&
               strstr(dump, "synthetic-compiler 14.2") != NULL &&
               strstr(dump, "build tools are incomplete") != NULL &&
-              strstr(dump, "Start a build to review the download.") != NULL &&
+              /* #5054: what the next build does, not a review the page can't start.
+                 Failing before: "Start a build to review the download." */
+              strstr(dump, "The next build will ask before downloading them") != NULL &&
               strstr(dump, "GNU GPL version 3.") != NULL &&
               strstr(dump, "also allows later versions;") != NULL,
           "the notices list the downloaded tools and the program's licence: GNU GPL version 3, "
@@ -6141,7 +6143,7 @@ static void test_settings_pages(void) {
     g_notices_host = NK_HOST_LINUX;
     CHECK(dump_flow_case(FLOW_SETTINGS_NOTICES, dump, sizeof(dump)) &&
               strstr(dump, "Use your system's Python, GCC and make.") != NULL &&
-              strstr(dump, "review the download") == NULL,
+              strstr(dump, "next build will ask") == NULL,
           "a Windows data folder on Linux points to system tools");
     g_notices_host = NK_HOST_WINDOWS;
     /* #4477: installed tools found incomplete are offered again as a repair; the card says
@@ -15660,6 +15662,11 @@ static void test_stalled_game_offers_stop_once(void) {
     CHECK(stops == 1u, "a stalled game's page offers STOP GAME once");
     CHECK(strstr(dump, "KEEP WAITING") != NULL, "the stall card keeps Keep waiting");
     CHECK(strstr(dump, "hasn't drawn anything new") != NULL, "a no-new-frames card says so");
+    /* #4885: this Stop game stops at once, with no question, so the card says what it costs.
+       Failing before: the cost was first read on the card after the stop. */
+    CHECK(strstr(dump, "Stopping it loses") != NULL &&
+              strstr(dump, "anything since its last save.") != NULL,
+          "a no-new-frames card says what Stop game loses");
     /* #308: frames keep coming but show nothing: the same card, worded for a black screen. */
     model.stalled_game_dark_picture = true;
     for (int frame = 0; frame < 2; ++frame) {
@@ -15669,6 +15676,9 @@ static void test_stalled_game_offers_stop_once(void) {
     }
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "only a black screen") != NULL, "a dark-picture card names the black screen");
+    CHECK(strstr(dump, "Stopping it loses") != NULL &&
+              strstr(dump, "anything since its last save.") != NULL,
+          "a dark-picture card says what Stop game loses");
     CHECK(strstr(dump, "hasn't drawn anything new") == NULL, "a dark-picture card drops the no-frames text");
     CHECK(strstr(dump, "KEEP WAITING") != NULL, "the dark-picture card keeps Keep waiting");
     model.stalled_game_dark_picture = false;
