@@ -2823,32 +2823,6 @@ pull request could route to the pool, or a mode took more than it names, and
 names the pool's labels directly, apart from `classify`'s own `runs-on`, or a job other than the
 listed ones reads `linux_runner` or CodeQL's `analyze_runner`.
 
-#### The first job of a landing batch
-
-Until `classify` has run, nothing is routed. While it was always hosted, a landing batch waited for
-one short hosted job, for up to an hour on a busy day, with the pool idle. `classify` therefore names
-the pool itself when the run is one of the landing desk's batches: a `pull_request` event of a `batch/`
-branch of this repository, opened and sent by the owner, while `NK_SELF_HOSTED_LINUX` is `on`,
-`landing` or `batch`. That is the classifier's rule for a batch, restated as an expression, and
-`tools/test_public_ci_wiring.py` (`FirstJobPoolRoutingTests`) evaluates the expression and fails when
-the two differ. The one difference is that Actions compares strings without letter case, so a branch
-named `Batch/` counts too; it is still the owner's own run.
-
-An expression cannot compute with times, so it cannot check the heartbeat's age. It reads a third
-repository variable instead, `NK_SELF_HOSTED_LEASE`: the UTC time until which the pool is vouched for,
-written like GitHub's own event times (`2026-12-22T01:45:00Z`). `classify` takes the pool only when the
-lease is later than the pull request's `updated_at` in the event, because two such strings compare
-in time order. The supervisor is meant to write now plus ten minutes, the heartbeat's own limit, each time it
-writes the heartbeat. While the variable is unset, malformed or out of date, `classify` is hosted, so
-a pool whose supervisor does not write it changes nothing.
-
-`classify` can still wait for a dead pool in two cases. The PC can lose power, or the supervisor can be
-killed, less than ten minutes before a batch's event, or between that event and the job's start. And a re-run
-repeats the first attempt's event, so its `updated_at` is old and only the switch protects it. Only the
-desk creates `batch/` branches, on the same PC as the pool, so a PC that is off starts no new batch.
-Recovery is the same as for any [stuck job](#self-hosted-linux-runners): the queued job starts when the
-pool returns, or the switch is set to `off` before the run is cancelled and re-run.
-
 **Stuck jobs.** A run routed to the pool whose jobs then cannot start (the pool broke
 after `classify` decided) would wait for a self-hosted runner for up to 24 hours, because
 `timeout-minutes` does not count queue time. While the pool is unhealthy, its supervisor
@@ -2869,6 +2843,47 @@ packages, Python 3.15.3 in the tool cache, CMake 3.31.6 so the SDL3 caches match
 the CodeQL bundle the pinned CodeQL action uses). Its
 build files and supervisor are kept in the maintainer's workspace, not in this
 repository, because nobody else can run them.
+
+### The first job of a landing batch
+
+Until `classify` has run, nothing is routed. While it was always hosted, a landing batch waited for
+one short hosted job, for up to an hour on a busy day, with the pool idle. `classify` therefore names
+the pool itself when the run is one of the landing desk's batches: a `pull_request` event of a `batch/`
+branch of this repository, opened and sent by the owner, while `NK_SELF_HOSTED_LINUX` is `on`,
+`landing` or `batch`. That is the classifier's rule for a batch, restated as an expression, and
+`tools/test_public_ci_wiring.py` (`FirstJobPoolRoutingTests`) evaluates the expression and fails when
+the two differ. The one difference is that Actions compares strings without letter case, so a branch
+named `Batch/` counts too; it is still the owner's own run.
+
+An expression cannot compute with times, so it cannot check the heartbeat's age. It reads a third
+repository variable instead, `NK_SELF_HOSTED_LEASE`: the UTC time until which the pool is vouched for,
+written like GitHub's own event times (`2026-12-22T01:45:00Z`). `classify` takes the pool only when the
+lease is later than the pull request's `updated_at` in the event, because two such strings compare
+in time order. The supervisor is meant to write now plus ten minutes, the heartbeat's own limit, each time it
+writes the heartbeat. While the variable is unset, malformed or out of date, `classify` is hosted, so
+a pool whose supervisor does not write it changes nothing.
+
+**When a run reads the variables.** A run keeps the repository variables it had when it was created,
+however long its jobs wait. GitHub documents this only for secrets ("read when a workflow run is
+queued"), but the logs of 2026-12-22 show it for variables: a run created at 01:40 UTC, whose
+`classify` started at 02:28, still read the switch as `off` after it had been `on` for 40 minutes. So:
+
+- The lease and the event's `updated_at` both date from the run's creation, and a wait does not change
+  their comparison.
+- `classify` compares the heartbeat it was given with the time it starts. A run that waited more than ten
+  minutes for `classify` therefore sends its later jobs to hosted runners, even with a healthy pool.
+- Turning the switch `off` does not move a run that exists. A batch created while the pool was up keeps
+  asking for the pool if the pool stops before `classify` starts, and that job waits.
+
+**A batch whose `classify` waits for a dead pool.** This happens when the pool stops after the run was
+created, or when the PC lost power or the supervisor was killed so shortly before that the lease was still
+good. Only the desk creates `batch/` branches, on the same PC as the pool, so a PC that is off starts no
+new batch. If the pool returns, the job starts by itself. A supervisor that is still running, or that stops
+in order, turns the switch `off` and cancels and re-runs the run, as for any stuck job. After a hard stop, do that by hand
+with the commands above, the switch first: a re-run repeats the first attempt's event, so the lease can
+still look good and only the switch keeps it off the pool. GitHub does not say whether a re-run reads the
+variables again. If the new attempt still asks for `nk-wsl`, cancel it, then close and reopen the pull
+request: that is a new event and a new run, which reads the current values.
 
 ## Windows Python and PATH contract
 

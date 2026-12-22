@@ -199,6 +199,7 @@ jobs:
     # an event's time, so the freshness guard here is the lease: the UTC time, written like
     # the event's own (2026-12-22T01:45:00Z), until which the pool's supervisor vouches for
     # the pool. Two such strings compare in time order. No lease, or an old one, is hosted.
+    # Both are the values of the run's creation, however long this job waits.
     runs-on: >-
       ${{ fromJSON(github.event_name == 'pull_request' &&
           github.repository == 'Jstar269/nakagawa-recomp' &&
