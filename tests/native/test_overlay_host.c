@@ -4,7 +4,7 @@
 /* The in-game overlay's runtime host (#1159, C9c) on its production path: SDL3_ttf
    and the bundled UI fonts, real SDL key and pad events through nk_ui's SDL input,
    and the pages drawn by the SDL_Renderer backend into a transparent software surface that
-   is composited over a base, as the pause presenter (src/rt/gui.c) draws them.
+   the host keeps between frames, as the pause presenter (src/rt/gui.c) draws them.
 
    Exit 77 means SKIP with the reason printed: a build without the SDL3 or SDL3_ttf
    headers, or a host where the SDL3_ttf library cannot be loaded. */
@@ -54,7 +54,7 @@ static int failures;
     } \
 } while (0)
 
-#define BASE_RGBA 0x20304050u
+#define NOTHING_RGBA 0u   /* where the pages draw nothing, the presenter shows the game */
 
 typedef struct {
     SDL_Surface *surface;
@@ -74,11 +74,15 @@ static void canvas_free(Canvas *canvas) {
     canvas->surface = NULL;
 }
 
-static bool canvas_make(Canvas *canvas, int w, int h) {
-    canvas_free(canvas);
+static bool canvas_new(Canvas *canvas, int w, int h) {
     canvas->surface = SDL_CreateSurface(w, h, SDL_PIXELFORMAT_RGBA32);
     canvas->renderer = canvas->surface ? SDL_CreateSoftwareRenderer(canvas->surface) : NULL;
     return canvas->renderer != NULL;
+}
+
+static bool canvas_make(Canvas *canvas, int w, int h) {
+    canvas_free(canvas);
+    return canvas_new(canvas, w, h);
 }
 
 static uint32_t pixel(const Canvas *canvas, int x, int y) {
@@ -87,12 +91,8 @@ static uint32_t pixel(const Canvas *canvas, int x, int y) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
 }
 
-/* One presenter frame: the base, then the pages over it. */
+/* One presenter frame. */
 static bool draw(void) {
-    SDL_FillSurfaceRect(g_canvas.surface, NULL,
-                        SDL_MapSurfaceRGBA(g_canvas.surface, (Uint8)(BASE_RGBA >> 24),
-                                           (Uint8)(BASE_RGBA >> 16), (Uint8)(BASE_RGBA >> 8),
-                                           (Uint8)BASE_RGBA));
     if (!nk_overlay_host_draw(g_host, g_canvas.renderer, 1.0f, 1.0f, NULL, &g_model, &g_last)) {
         return false;
     }
@@ -139,11 +139,11 @@ static void test_menu_to_settings_and_back(void) {
           "open: the host fills in the logical size");
     for (y = 0; y < g_canvas.surface->h; y += 4) {
         for (x = 0; x < g_canvas.surface->w; x += 4) {
-            if (pixel(&g_canvas, x, y) != BASE_RGBA) ++card_pixels;
+            if (pixel(&g_canvas, x, y) != NOTHING_RGBA) ++card_pixels;
         }
     }
-    CHECK(card_pixels > 1000u, "open: the pages are drawn over the base");
-    CHECK(pixel(&g_canvas, 2, 2) == BASE_RGBA, "open: the corner shows the base");
+    CHECK(card_pixels > 1000u, "open: the pages are drawn");
+    CHECK(pixel(&g_canvas, 2, 2) == NOTHING_RGBA, "open: the corner shows the game");
 
     /* Down to Settings, then Enter: the settings page. */
     CHECK(key(SDLK_DOWN), "menu: a key press asks for a redraw");
@@ -528,8 +528,8 @@ static void test_both_controls_pages_name_one_pad(void) {
    1080p Android handheld at 420 dpi, or at 2) and a 4K window at display scale 2 are composed
    on a canvas the GPU scales up, not at the window's size: fewer pixels composed per changed
    menu frame, with the window's own layout. A window at display scale 1 keeps its own size.
-   Each case draws the menu as the pause presenter does (the pages on a transparent layer, composited over
-   the base, gui_pause_compose), moves the highlight down and draws again, at the window's size
+   Each case draws the menu as the pause presenter does (the pages on a transparent layer the
+   GPU puts over the base, gui_pause_compose), moves the highlight down and draws again, at the window's size
    (as before #4621) and on the canvas, checks the highlight moved, and prints both frames'
    time; the checks are on pixels and layout sizes, which do not depend on the machine.
    Failing-before: composed at the window's size, every case at a display scale above 1
@@ -545,6 +545,8 @@ typedef struct {
     double changed_ms;                            /* one changed menu frame: base, pages, flush */
     float logical_w, logical_h;                   /* the layout size the pages were given */
     long long moved_pixels;                       /* pixels the highlight's move changed */
+    bool kept;                                    /* that frame left the rest of the image alone */
+    long long unlike_whole;                       /* pixels in which it differs from a whole draw */
 } CanvasFrame;
 
 /* layout: the canvas nk_overlay_canvas_for picked, passed to the host as the presenter passes
@@ -554,7 +556,9 @@ static bool canvas_frame(int w, int h, float display_scale, float share,
     Canvas canvas = {NULL, NULL};
     NkOverlayModel model;
     NkOverlayAction action;
+    Canvas whole = {NULL, NULL};
     SDL_Surface *before = NULL;
+    uint32_t *mark = NULL;
     Uint64 t0;
     int warm = 0;
     bool ok = canvas_make(&canvas, w, h);
@@ -563,28 +567,43 @@ static bool canvas_frame(int w, int h, float display_scale, float share,
     model.disc_id = "TEST00001";
     out->changed_ms = 0.0;
     out->moved_pixels = 0;
+    out->kept = false;
+    out->unlike_whole = 0;
     nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, 0u);
     /* The frames that lay the page out and fill the glyph atlas, until nothing is due: the page
        can then be navigated (it moves focus by the rectangles of the frame before). Then the
        highlight moves down, and that changed frame is the one measured. As in gui_pause_compose
-       (#5041), each changed frame clears the menu surface to transparent and draws only the
-       pages; the GPU composites it over the frozen base. */
+       (#5041), the host keeps the image between frames and draws again only what changed; the
+       GPU composites it over the frozen base. A mark in the empty top left corner shows it: the
+       changed frame must leave it. The same page is then drawn whole on a new image, and must
+       have the same pixels. */
     for (int i = 0; ok && i < 2; ++i) {
         const bool changed = i == 1;
         if (changed) {
             before = SDL_DuplicateSurface(canvas.surface);
             ok = before != NULL && key(SDLK_DOWN);
             if (!ok) break;
+            mark = (uint32_t *)canvas.surface->pixels;
+            *mark = UINT32_MAX;
         }
         do {
             t0 = SDL_GetTicksNS();
-            ok = SDL_FillSurfaceRect(canvas.surface, NULL, 0) &&
-                 nk_overlay_host_draw(g_host, canvas.renderer, display_scale, display_scale * share,
+            ok = nk_overlay_host_draw(g_host, canvas.renderer, display_scale, display_scale * share,
                                       layout, &model, &action) &&
                  SDL_RenderPresent(canvas.renderer);
             out->changed_ms = (double)(SDL_GetTicksNS() - t0) / 1e6;
         } while (ok && !changed && ++warm < 8 &&
                  nk_overlay_host_due(g_host, (double)SDL_GetTicksNS() / 1e9));
+    }
+    if (ok) {
+        out->kept = *mark == UINT32_MAX;
+        *mark = 0u;
+        /* The host lets go of its renderer, as for a resized window, and draws all of it. */
+        nk_overlay_host_unbind(g_host);
+        ok = canvas_new(&whole, w, h) &&
+             nk_overlay_host_draw(g_host, whole.renderer, display_scale, display_scale * share,
+                                  layout, &model, &action) &&
+             SDL_RenderPresent(whole.renderer);
     }
     nk_overlay_host_close(g_host);
     out->logical_w = model.logical_width;
@@ -603,6 +622,7 @@ static bool canvas_frame(int w, int h, float display_scale, float share,
             }
         }
         for (int x = 0; x < w; ++x) {
+            out->unlike_whole += pixel(&canvas, x, y) != pixel(&whole, x, y);
             if (pixel(&canvas, x, y) == 0u) continue;
             if (x < out->frame_x0) out->frame_x0 = x;
             if (y < out->frame_y0) out->frame_y0 = y;
@@ -611,6 +631,7 @@ static bool canvas_frame(int w, int h, float display_scale, float share,
         }
     }
     if (before) SDL_DestroySurface(before);
+    canvas_free(&whole);
     canvas_free(&canvas);
     return ok && warm < 8 && out->frame_x1 >= out->frame_x0;
 }
@@ -671,6 +692,14 @@ static void test_canvas_composes_fewer_pixels(void) {
             CHECK(false, "canvas: Down moves the highlight on the frame measured");
             fprintf(stderr, "  (%s: %lld pixels changed at the window's size, %lld on the "
                             "canvas)\n", what, full.moved_pixels, small.moved_pixels);
+        }
+        if (!full.kept || !small.kept) {
+            CHECK(false, "canvas: moving the highlight draws only what it changed (#5041)");
+        }
+        if (full.unlike_whole != 0 || small.unlike_whole != 0) {
+            CHECK(false, "canvas: a changed frame has the pixels of a whole draw (#5041)");
+            fprintf(stderr, "  (%s: %lld pixels differ at the window's size, %lld on the "
+                            "canvas)\n", what, full.unlike_whole, small.unlike_whole);
         }
         /* The window's layout: exactly its logical size, so every breakpoint falls the same
            way, and the pages where they are in the window, scaled (within two canvas pixels
