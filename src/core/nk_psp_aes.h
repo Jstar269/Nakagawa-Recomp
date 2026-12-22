@@ -10,6 +10,8 @@
  * nk_psp_aes.c (OpenBSD rijndael.c and rijndael-alg-fst.c 3.0, public
  * domain).  Modified for this project: include paths, header guards and
  * API surface only -- no key material is present in this file.
+ * 2026-12-22: the key-schedule prototypes take u32 and u8, as nk_psp_aes.c
+ * defines them, so they also agree where uint32_t is unsigned long.
  */
 
 #ifndef NK_PSP_AES_H
@@ -58,9 +60,9 @@ void AES_cbc_encrypt(AES_ctx *ctx, const u8 *src, u8 *dst, int size);
 void AES_cbc_decrypt(AES_ctx *ctx, const u8 *src, u8 *dst, int size);
 void AES_CMAC(AES_ctx *ctx, unsigned char *input, int length, unsigned char *mac);
 
-int	rijndaelKeySetupEnc(unsigned int [], const unsigned char [], int);
-int	rijndaelKeySetupDec(unsigned int [], const unsigned char [], int);
-void rijndaelEncrypt(const unsigned int [], int, const unsigned char [16],
-            unsigned char [16]);
+int	rijndaelKeySetupEnc(u32 [], const u8 [], int);
+int	rijndaelKeySetupDec(u32 [], const u8 [], int);
+void rijndaelEncrypt(const u32 [], int, const u8 [16],
+            u8 [16]);
 
 #endif /* NK_PSP_AES_H */
