@@ -4926,6 +4926,7 @@ class NativePlayerUiTests(unittest.TestCase):
         "online_play": str(0x456C), "online_play_toggle": str(0x456D),
         "online_play_preset": str(0x456E), "online_play_server": str(0x456F),
         "online_play_port": str(0x4567), "local_play_toggle": str(0x4710),
+        "discord": str(0x4556),
         "cover_art": str(0x4563), "refresh_cover_art": str(0x4564),
         "build_cache": str(0x451A), "share_libraries": str(0x451B),
         "build_speed": str(0x4555),
@@ -6525,13 +6526,16 @@ class NativePlayerUiTests(unittest.TestCase):
     # run arguments, NK_UI_TEST_ACHIEVEMENTS). Each is taken at both window sizes and text sizes.
     # On Settings the focus ends on Back, past the Achievements rows: at Larger text the page
     # scrolls to show the focused control, and Back brings the last row's sentence into view.
+    # Down stops at Back, so TO_ONLINE_BACK presses it more often than the page has rows: how many
+    # there are depends on the platform and the settings (#4861).
+    TO_ONLINE_BACK = TO_ONLINE_PAGE + ("KEY_DOWN",) * 20
     RA_SCREENSHOTS: tuple[tuple[str, str, tuple[str, ...], dict[str, object], str], ...] = (
-        ("ra-settings-off", "settings", TO_ONLINE_PAGE + ("KEY_DOWN",) * 9, {}, ""),
-        ("ra-settings-on-sign-in", "settings", TO_ONLINE_PAGE + ("KEY_DOWN",) * 10,
+        ("ra-settings-off", "settings", TO_ONLINE_BACK, {}, ""),
+        ("ra-settings-on-sign-in", "settings", TO_ONLINE_BACK,
          {"settings": {"achievements_enabled": True}}, ""),
-        ("ra-settings-signed-in", "settings", TO_ONLINE_PAGE + ("KEY_DOWN",) * 10,
+        ("ra-settings-signed-in", "settings", TO_ONLINE_BACK,
          {"settings": {"achievements_enabled": True}}, "signed-in"),
-        ("ra-settings-cheats-off", "settings", TO_ONLINE_PAGE + ("KEY_DOWN",) * 10,
+        ("ra-settings-cheats-off", "settings", TO_ONLINE_BACK,
          {"settings": {"achievements_enabled": True, "cheats": True}}, "signed-in"),
         # A game's page is scrolled by the wheel to its RetroAchievements card (RA_TITLE_WHEEL).
         ("ra-title-list", "library", OPEN_TITLE,
@@ -6593,6 +6597,32 @@ class NativePlayerUiTests(unittest.TestCase):
                         shown = self.achievements_lines(run, "title")
                         self.assertTrue(shown and shown[-1].startswith(disc), (picture, shown))
                         self.assertFalse(self.enhanced_pages(run), (picture, "left the page"))
+
+    def test_next_ui_achievements_screenshot_routes_reach_back(self) -> None:
+        """#4861: each Settings route in RA_SCREENSHOTS passes the Achievements rows and ends on
+        Back. The screenshot run checks that only when it is asked for, so this walks the same
+        routes without screenshots, at both text sizes, without and with the Discord status row,
+        which shows only where the build has it or while it is stored On. Off Windows the
+        Achievements switch shows only while it is stored On, so the route with it off is left out.
+
+        Failing before: with the Discord status row the counted routes ended one row short, on
+        the cheat database."""
+        for name, view, events, kwargs, fixture in self.RA_SCREENSHOTS:
+            settings: dict[str, object] = dict(kwargs.get("settings", {}))  # type: ignore[call-overload]
+            if view != "settings" or (os.name != "nt" and "achievements_enabled" not in settings):
+                continue
+            env = {"NK_UI_TEST_ACHIEVEMENTS": fixture} if fixture else None
+            for text_size in sorted({size for _, _, size in self.RA_WINDOWS}):
+                for discord in (False, True):
+                    with self.subTest(route=name, text_size=text_size, discord=discord):
+                        run = self.next_ui_run(
+                            view, events + ("WAIT_MS=250",), env_extra=env,
+                            settings={**settings, "text_size": text_size, "discord_presence": discord})
+                        trail = self.focus_trail(run)
+                        self.assertEqual(trail[-1], self.SETTINGS_FOCUS["back"], trail)
+                        self.assertIn(self.SETTINGS_ACHIEVEMENTS, trail)
+                        if discord:
+                            self.assertIn(self.SETTINGS_FOCUS["discord"], trail)
 
     def test_next_ui_motion_tab_changes_frame_pacing(self) -> None:
         """Frame pacing keeps its fps_cap values under Enhanced > Motion: E moves from Picture
