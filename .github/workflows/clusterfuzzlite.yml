@@ -50,4 +50,8 @@ jobs:
           mode: ${{ github.event_name == 'pull_request' && 'code-change' || 'batch' }}
           sanitizer: address
           fuzz-seconds: ${{ github.event_name == 'pull_request' && 60 || 300 }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+          # "none" is not a token: GitHub refuses it, so each artifact search on a pull request ends
+          # at its first request. With a real token the action pages through every artifact for the
+          # saved corpus, and again for each crash it finds, and that loop never ends when GitHub's
+          # total is higher than the artifacts it lists (docs/CI.md, "ClusterFuzzLite C fuzzing").
+          github-token: ${{ github.event_name == 'pull_request' && 'none' || secrets.GITHUB_TOKEN }}
