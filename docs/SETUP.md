@@ -585,14 +585,15 @@ Make or Python; `BUILD_LIBRARIES_MISSING` for Vulkan or SDL3, whose Fedora packa
 `~/.local/state/nakagawa-recomp/logs`; the unpacked folder holds only the program. If you used an earlier
 Linux build, Nakagawa keeps using its folders ([which ones](#switching-to-the-new-data-folder)). **Check for updates**
 uses your system's libcurl. **Download** appears only when this build and the new release both carry the project's
-update signatures; otherwise the page links to the release on GitHub. **Install** is not built on Linux yet. To
-update, unpack the new archive; if you added the desktop entry, remove the old copy's entry first (the command below,
+update signatures; otherwise the page links to the release on GitHub. **Install** (Experimental) then unpacks the
+checked archive into a new folder beside this copy with the system's tar; or unpack the new archive
+yourself. Either way, if you added the desktop entry, remove the old copy's entry first (the command below,
 in the old folder), because step 4 does not take over the entry of a copy that is still there,
 then run step 4 in the new folder. To remove it, run
 `python3 source/tools/stage_install.py --dest "$PWD" --remove-desktop-entry` in the unpacked folder if you added the
 entry, then delete that folder. Your data folders stay until you delete them yourself.
 
-**What is different from Windows.** There is no installer, and you unpack an update yourself. A game's in-game
+**What is different from Windows.** There is no installer. A game's in-game
 overlay (the pause menu pages and an Ace run's text) needs SDL3_ttf's development files on your system when the game is built
 (`pkg-config sdl3-ttf`); without them the game runs with no overlay. Ubuntu 24.04 packages no SDL3, so there that
 means building SDL3 and SDL3_ttf as [Linux development](LINUX_DEVELOPMENT.md#prerequisites) shows. When a game asks
@@ -2344,9 +2345,14 @@ file in the `downloads` folder of Nakagawa's data folder (on Windows `%LOCALAPPD
 if its SHA-256 matches that signed checksum file, and GitHub's own checksum of the ZIP when GitHub lists
 one; on any mismatch the file is deleted. A release without both signatures, a signature that doesn't
 match, or a build without both signing keys gets no download from the player: the Updates page offers the release
-page instead. **INSTALL** is a separate click: it unpacks the checked ZIP into a new folder
+page instead. **INSTALL** is a separate click: it unpacks the checked file into a new folder
 beside the running version (or in the downloads folder when Nakagawa doesn't run from a release folder) and
-tells you to start the new `bin\nakagawa_player.exe` yourself. It never replaces the running version.
+tells you to start the new `bin\nakagawa_player.exe` (on Linux, `bin/nakagawa_player`) yourself. It never
+replaces the running version. Windows' own `tar.exe` unpacks the ZIP. On Linux x86-64 (Experimental until it
+has run on a real Linux desktop) the system's tar, `/usr/bin/tar` or else `/bin/tar`, unpacks the
+`linux-x64.tar.gz`; the player refuses an archive that leaves a link, a special file or anything beside its
+one top folder, or loses a file its `SHA256SUMS.txt` lists, and removes what it unpacked
+([`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#update-check) has the details).
 The new version finds your library, saves and settings in the per-user folders by default. In portable mode,
 follow the [copy and verification steps](#portable-mode-portabletxt) before removing the old version.
 The player checks when asked or at startup if **Check at start** is on. The Updates page shows manual check
@@ -2366,8 +2372,7 @@ Linux sets a 15-second connection timeout and asks libcurl to stop a transfer wh
 below 1 byte per second for 30 seconds. The speed limit can also apply while waiting for the server's answer.
 With a synchronous DNS resolver, the lookup can exceed the connection timeout. The player checks for
 cancellation between libcurl calls, so a synchronous lookup can also delay cancellation until it returns.
-There is no **INSTALL** on Linux yet. After a download the page opens the folder that holds the checked
-archive, and you unpack it yourself. The same
+The same
 transport carries **Download cover art**, the Online play server list, **Download cheat database** and
 **Show news** on Linux, each under the control the table names; it sends no POST, so RetroAchievements stays on Windows.
 
