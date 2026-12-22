@@ -6722,6 +6722,12 @@ void player_app_error_recover(PlayerApp *app) {
     if (app->last_error.return_view == VIEW_PREREQ_CONSENT &&
         app->prerequisites.phase == PLAYER_PREREQ_FAILED) {
         player_app_prereq_retry(app);
+    } else if (app->last_error.return_view == VIEW_BUILDING_PACKAGE &&
+               player_app_build_session_is_android_export(app)) {
+        /* Back to build: a build for Android has its own dialog, never the PC build's card.
+           Asked here, not when the card opened, as the build can change while it is up. */
+        app->android_export.open_dialog = true;
+        player_app_set_view(app, VIEW_LIBRARY);
     } else {
         player_app_set_view(app, app->last_error.return_view);
         if (app->last_error.pick_again) app->request_file_picker = true;
