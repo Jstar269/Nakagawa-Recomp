@@ -515,6 +515,10 @@ typedef struct {
     /* The host (nk_platform_host_kind): its words for the machine, and whether a file
        can be dropped onto the window (player_ui_host_is_pc). */
     NkHostKind host;
+    /* For each title index, when another card has its disc ID (#4415): the end of its
+       image's path that tells the two apart (player_app_image_labels), which its card shows
+       in place of the disc ID; else NULL. A NULL array shows every disc ID. */
+    const char *const *image_labels;
 } PlayerUiLibraryModel;
 
 /* What a setup wizard control asks for (PLAYER_UI_ACTION_WIZARD; the op rides
@@ -838,7 +842,7 @@ typedef enum {
 /* Settings > Enhanced: every PlayerEnhancedPart belongs to one visual group. The macro is the
    single row-to-group table used by the page and its native screen fixture. Its length is checked
    against PLAYER_PART_COUNT in both translation units that build it. */
-#define PLAYER_UI_ENHANCED_ROWS 22
+#define PLAYER_UI_ENHANCED_ROWS 23
 typedef enum {
     PLAYER_UI_ENHANCED_GROUP_PICTURE = 0,
     PLAYER_UI_ENHANCED_GROUP_MOTION,
@@ -853,6 +857,7 @@ const char *player_ui_enhanced_group_label(PlayerUiEnhancedGroup group);
 #define PLAYER_UI_ENHANCED_LAYOUT(X) \
     X(PLAYER_PART_FILTERING, PLAYER_UI_ENHANCED_GROUP_PICTURE) \
     X(PLAYER_PART_WIDE, PLAYER_UI_ENHANCED_GROUP_PICTURE) \
+    X(PLAYER_PART_WIDE_SHAPE, PLAYER_UI_ENHANCED_GROUP_PICTURE) \
     X(PLAYER_PART_UPSCALE, PLAYER_UI_ENHANCED_GROUP_PICTURE) \
     X(PLAYER_PART_TEXPACK, PLAYER_UI_ENHANCED_GROUP_PICTURE) \
     X(PLAYER_PART_TWIN, PLAYER_UI_ENHANCED_GROUP_PICTURE) \
@@ -1046,7 +1051,8 @@ typedef struct {
     const char *update_notes;
     const char *update_page_url;
     bool update_has_zip;
-    bool update_can_download;       /* a Windows ZIP and a Windows build */
+    bool update_can_download;       /* this host's release file, checkable, on a host that offers Download */
+    bool update_download_only;      /* no Install on this host: the downloaded file's folder is offered */
     bool update_unverifiable;       /* this build lacks the update-signing keys */
     bool update_unsigned;           /* the release lists not both signatures */
     bool update_installed_by_setup; /* put here by the installer: update by running its Setup.exe */
@@ -1098,6 +1104,7 @@ typedef struct {
     const char *online_play_list_status;
     bool online_play_list_busy;           /* a download is running: Refresh waits */
     bool online_play_list_live;           /* the list was downloaded, not the shipped copy */
+    bool online_play_list_downloadable;   /* this build has a transport for it */
     /* Local play (#4085, Experimental): its switch on the Online and developer page, and its card,
        which the card page shows instead of Online play's while local_play_card is set. */
     bool local_play;
@@ -1854,6 +1861,8 @@ typedef struct {
        saves: only the record goes, and the dialog says so. */
     bool files_shared;
     const char *imported_discs[2];
+    /* Which image leaves when another has its disc ID (#4415), else NULL. */
+    const char *image_label;
     float logical_width;
     float logical_height;
 } PlayerUiRemoveModel;
@@ -2237,6 +2246,8 @@ bool player_ui_nk_test_control_point(const PlayerUiNk *player, unsigned id, floa
 const char *player_ui_nk_test_nickname(const PlayerUiNk *player, char *count, size_t cap);
 /* Test only: true while the nickname editor is open and showing its refusal note. */
 bool player_ui_nk_test_nickname_refused(const PlayerUiNk *player);
+/* Test only: true while touch is the active input, when no focus ring is drawn (#4629). */
+bool player_ui_nk_test_touch(const PlayerUiNk *player);
 /* What the library's find box holds while it is open, else NULL. */
 const char *player_ui_nk_test_find(const PlayerUiNk *player);
 /* What the open editor's or find box's note says of the last paste (#4542): "part",
@@ -2278,6 +2289,10 @@ bool player_ui_nk_handle_event(PlayerUiNk *player,
    bar's input chip follow it. `which` is the SDL joystick id. NULL player is a
    no-op. */
 void player_ui_nk_note_gamepad(PlayerUiNk *player, uint32_t which, bool connected);
+/* A key or pad press the player answers itself, before this UI sees it (a shortcut, or
+   Esc or B leaving a page): it ends touch input as any press does, so the focus ring shows
+   again (#4629). The system's Back keeps touch. NULL player is a no-op. */
+void player_ui_nk_note_host_press(PlayerUiNk *player, const union SDL_Event *event);
 /* The launcher window gained or lost input focus: the launcher music pauses
    while it is away. NULL player is a no-op. */
 void player_ui_nk_note_window_focus(PlayerUiNk *player, bool focused);
