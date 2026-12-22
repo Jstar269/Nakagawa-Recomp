@@ -1275,7 +1275,7 @@ class TestReleaseBaseline(_FlipFixture):
             status, out, err = self.job()
             self.assertEqual((status, out, len(self.launches)), (2, "", 2))
             self.assertIn("error: CAPTURE_CHANGED: ", err)
-        record.unlink()
+        record.rename(record.with_name("launches.jsonl.away"))
         self.assertIn("error: CAPTURE_CHANGED: ", self.job()[2])
         record.write_text(lines, encoding="utf-8")
         self.assertIn("| 2 accepted, 0 refused; 1 more under another plan |", self.job()[1])
