@@ -3545,6 +3545,33 @@ def _assert_refusals_do_not_echo(test: unittest.TestCase, pkg: dict[str, Any]) -
     return checked
 
 
+def _assert_long_keys_are_not_echoed(test: unittest.TestCase, pkg: dict[str, Any]) -> int:
+    """Each object of ``pkg`` in turn, once per shape, gets a 5000-character key, then 5000 short keys: a
+    refusal quotes a key only in part and lists few of them. Returns how many refusals were checked."""
+    paths: list[tuple[Any, ...]] = [(), *_field_paths(pkg)]
+    checked = 0
+    for path in paths:
+        for keys in ([_LONG_STRING], [f"zz_{n}" for n in range(5000)]):
+            bad = copy.deepcopy(pkg)
+            target: Any = bad
+            for key in path:
+                target = target[key]
+            if not isinstance(target, dict):
+                continue
+            value = copy.deepcopy(next(iter(target.values()), "x"))
+            target.update({key: copy.deepcopy(value) for key in keys})
+            with test.subTest(path=path, keys=len(keys)):
+                try:
+                    validate_package(bad)
+                except EnhancementPackageError as exc:
+                    test.assertNotIn("x" * (enhancement_package.QUOTED_VALUE_MAX + 1), str(exc))
+                    test.assertLess(str(exc).count("zz_"), enhancement_package.KEYS_SHOWN_MAX + 1)
+                    checked += 1
+                else:  # An unpublished package's own site map may name symbols that no site uses.
+                    test.assertEqual((path, len(keys)), (("site_map",), 5000))
+    return checked
+
+
 class TestRefusalsDoNotEchoUncheckedValues(unittest.TestCase):
     """#3718: a malformed package gets a named refusal, never another exception, and the refusal stays
     short: no parser error escapes the loaders, and no refusal copies a long list or string."""
@@ -3629,6 +3656,48 @@ class TestRefusalsDoNotEchoUncheckedValues(unittest.TestCase):
             load(path)
         self.assertLess(len(str(ctx.exception)), _SHORT_REFUSAL)
 
+    def test_a_long_unknown_hook_type_has_a_bounded_refusal(self) -> None:
+        package = self._version_1_package()
+        package["hooks"] = [{"symbol": "synth_hook", "type": _MIB_STRING}]
+        with self.assertRaises(EnhancementPackageError) as ctx:
+            validate_package(package)
+        self.assertEqual(str(ctx.exception), _long_refusal(
+            "hooks[0].type: Unknown hook type: ", f"; must be one of {sorted(enhancement_package.HOOK_TYPES)}"))
+
+    def test_a_long_duplicate_key_has_a_bounded_refusal(self) -> None:
+        path = self._write(f'{{"{_LONG_STRING}": 1, "{_LONG_STRING}": 2}}'.encode())
+        with self.assertRaisesRegex(EnhancementPackageError, r"^Duplicate declaration key: 'x+'\.\.\. \(4936 more"):
+            load_package(path, reject_duplicate_keys=True)
+
+    def test_a_long_symbol_map_name_has_a_bounded_refusal(self) -> None:
+        name = "0x" + "1" * 5000
+        path = self._write(json.dumps({"symbols": {name: "0x08804000"}}).encode("utf-8"))
+        for load in (enhancement_package.load_symbol_map, enhancement_package.load_symbol_map_with_digest):
+            with self.subTest(load=load.__name__), self.assertRaises(EnhancementPackageError) as ctx:
+                load(path)
+            self.assertEqual(
+                str(ctx.exception),
+                f"symbols.{name[:64]}... (4938 more characters omitted): Address-literal symbol name rejected: "
+                f"symbolic name required, found address literal or decompiler symbol {name[:64]!r}... "
+                "(4938 more characters omitted)")
+
+    def test_a_required_site_that_is_not_there_is_quoted_in_part(self) -> None:
+        package = self._version_1_package()
+        package["sites"][0]["requires"] = [_LONG_STRING]
+        with self.assertRaisesRegex(EnhancementPackageError, r"^sites\[0\]\.requires") as ctx:
+            validate_package(package)
+        self.assertLess(len(str(ctx.exception)), 2 * _SHORT_REFUSAL)
+
+    def test_a_long_key_in_any_object_of_a_version_1_package_is_not_echoed(self) -> None:
+        self.assertGreater(_assert_long_keys_are_not_echoed(self, self._version_1_package()), 8)
+
+    def test_keys_are_listed_as_before_until_they_are_many_or_long(self) -> None:
+        keys_shown = enhancement_package.keys_shown
+        few = [f"k{n}" for n in range(enhancement_package.KEYS_SHOWN_MAX)]
+        self.assertEqual(keys_shown(few), repr(few))
+        self.assertEqual(keys_shown(few + ["l", "m"]), repr(few)[:-1] + ", ... (2 more omitted)]")
+        self.assertEqual(enhancement_package.key_in_path("x" * 64), "x" * 64)
+
     def test_a_long_invalid_symbol_map_address_has_a_bounded_refusal(self) -> None:
         for invalid in (_LONG_LIST, _LONG_STRING, "0x" + _LONG_STRING):
             path = self._write(json.dumps({"symbols": {"synth": invalid}}).encode("utf-8"))
@@ -3673,6 +3742,11 @@ class TestRefusalsDoNotEchoUncheckedValues(unittest.TestCase):
             with self.subTest(package=path.name):
                 pkg = json.loads(path.read_text(encoding="utf-8"))
                 self.assertGreater(_assert_refusals_do_not_echo(self, pkg), 20)
+                self.assertGreater(_assert_long_keys_are_not_echoed(self, pkg), 4)
+                long_version = dict(pkg, version="1.0.0-" + _LONG_STRING)
+                with self.assertRaisesRegex(EnhancementPackageError, "^version: ") as ctx:
+                    validate_package(long_version)
+                self.assertLess(len(str(ctx.exception)), 2 * _SHORT_REFUSAL)
 
     def test_a_long_list_as_a_site_transform_is_refused_by_its_type_name(self) -> None:
         """The case the issue measured: a 5000-element list through load_and_validate_package() gave a
@@ -3705,6 +3779,8 @@ class TestRefusalsDoNotEchoUncheckedValues(unittest.TestCase):
         self.addCleanup(sys.set_int_max_str_digits, previous_limit)
         sys.set_int_max_str_digits(sys.int_info.str_digits_check_threshold)
         self.assertEqual(shown(big), f"{'9' * limit}... ({4000 - limit} more characters omitted)")
+        # Zeros inside the number: each decimal chunk keeps its leading zeros, so none is lost from the count.
+        self.assertEqual(shown(10 ** 4299 + 7), f"1{'0' * (limit - 1)}... ({4300 - limit} more characters omitted)")
 
 
 class TestEnhancementDataTransforms(unittest.TestCase):
@@ -11509,10 +11585,16 @@ class TestFormatVersion2(unittest.TestCase):
                 self.assertLess(len(message), _SHORT_REFUSAL)
 
     def test_a_long_list_or_string_in_any_field_is_not_echoed(self) -> None:
-        """#3718: every field of both design examples, through the version 2 validator."""
-        for name in ("_towers", "_racer"):
+        """#3718: every field of the design examples and the interval fragments, through the version 2
+        validator."""
+        for name in ("_towers", "_racer", "_selector", "_two_loops"):
             with self.subTest(package=name):
-                self.assertGreater(_assert_refusals_do_not_echo(self, getattr(self, name)()), 40)
+                self.assertGreater(_assert_refusals_do_not_echo(self, getattr(self, name)()), 30)
+
+    def test_a_long_key_in_any_object_is_not_echoed(self) -> None:
+        for name in ("_towers", "_racer", "_selector", "_two_loops"):
+            with self.subTest(package=name):
+                self.assertGreater(_assert_long_keys_are_not_echoed(self, getattr(self, name)()), 10)
 
     def test_a_long_list_as_timing_model_or_tier_is_refused_by_its_type_name(self) -> None:
         for key in ("timing_model", "tier"):

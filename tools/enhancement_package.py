@@ -392,6 +392,7 @@ def fail(path: str, message: str) -> NoReturn:
 
 
 QUOTED_VALUE_MAX = 64
+KEYS_SHOWN_MAX = 16
 
 
 def quoted(value: str) -> str:
@@ -400,6 +401,23 @@ def quoted(value: str) -> str:
     if len(value) <= QUOTED_VALUE_MAX:
         return repr(value)
     return f"{value[:QUOTED_VALUE_MAX]!r}... ({len(value) - QUOTED_VALUE_MAX} more characters omitted)"
+
+
+def keys_shown(keys: Sequence[str]) -> str:
+    """A package's own object keys or names for a refusal, as Python writes a list of strings: each one
+    quoted(), and past KEYS_SHOWN_MAX of them the count left out (#3718)."""
+    parts = [quoted(key) for key in keys[:KEYS_SHOWN_MAX]]
+    if len(keys) > KEYS_SHOWN_MAX:
+        parts.append(f"... ({len(keys) - KEYS_SHOWN_MAX} more omitted)")
+    return f"[{', '.join(parts)}]"
+
+
+def key_in_path(key: str) -> str:
+    """A symbol or site map key for a refusal's path part: whole up to QUOTED_VALUE_MAX characters, as the
+    path writes it without quotes, else its start and the count left out (#3718)."""
+    if len(key) <= QUOTED_VALUE_MAX:
+        return key
+    return f"{key[:QUOTED_VALUE_MAX]}... ({len(key) - QUOTED_VALUE_MAX} more characters omitted)"
 
 
 # Keep each decimal conversion below Python's minimum int-string limit.
@@ -484,7 +502,7 @@ def _unique_package_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
         if key in result:
-            raise EnhancementPackageError(f"Duplicate declaration key: {key!r}")
+            raise EnhancementPackageError(f"Duplicate declaration key: {quoted(key)}")
         result[key] = value
     return result
 
@@ -576,7 +594,7 @@ def load_and_validate_package(path: Path | str) -> dict[str, Any]:
 
 def _require_runtime_support(data: Mapping[str, Any]) -> None:
     if data.get("status") == "experimental":
-        fail("status", f"Experimental package {data['id']!r} has no runtime support")
+        fail("status", f"Experimental package {quoted(data['id'])} has no runtime support")
 
 
 def _experimental_address(value: Any, path: str) -> str:
@@ -705,7 +723,7 @@ def validate_package(data: Any) -> dict[str, Any]:
     # Check unknown root properties (fail-closed)
     unknown = sorted(set(data.keys()) - ROOT_KEYS)
     if unknown:
-        fail("$", f"Unknown properties forbidden: {unknown}")
+        fail("$", f"Unknown properties forbidden: {keys_shown(unknown)}")
 
     # Check schema_version first
     if "schema_version" not in data:
@@ -812,7 +830,7 @@ def validate_package(data: Any) -> dict[str, Any]:
                 fail(hook_path, f"hook entry must be an object, got {type(hook).__name__}")
             unknown_hook_keys = sorted(set(hook.keys()) - HOOK_KEYS)
             if unknown_hook_keys:
-                fail(hook_path, f"Unknown properties forbidden in hook: {unknown_hook_keys}")
+                fail(hook_path, f"Unknown properties forbidden in hook: {keys_shown(unknown_hook_keys)}")
             for req in ("symbol", "type"):
                 if req not in hook:
                     fail(hook_path, f"Missing required property {req!r} in hook")
@@ -890,7 +908,7 @@ def validate_package(data: Any) -> dict[str, Any]:
                 fail("rng_policy", f"rng_policy must be an object, got {type(rng).__name__}")
             unknown_rng_keys = sorted(set(rng.keys()) - RNG_POLICY_KEYS)
             if unknown_rng_keys:
-                fail("rng_policy", f"Unknown properties forbidden in rng_policy: {unknown_rng_keys}")
+                fail("rng_policy", f"Unknown properties forbidden in rng_policy: {keys_shown(unknown_rng_keys)}")
             for req_rng in ("mode", "reason"):
                 if req_rng not in rng:
                     fail("rng_policy", f"Missing required property {req_rng!r} in rng_policy")
@@ -925,7 +943,7 @@ def validate_package(data: Any) -> dict[str, Any]:
                 fail(site_path, f"site entry must be an object, got {type(site).__name__}")
             unknown_site_keys = sorted(set(site.keys()) - SITE_KEYS)
             if unknown_site_keys:
-                fail(site_path, f"Unknown properties forbidden in site: {unknown_site_keys}")
+                fail(site_path, f"Unknown properties forbidden in site: {keys_shown(unknown_site_keys)}")
             if experimental and "stock_values" in site:
                 fail(f"{site_path}.stock_values", "Experimental packages cannot carry stock game values")
             for req_site in ("id", "function", "insn_offset", "stock_digest", "transform"):
@@ -1011,7 +1029,8 @@ def validate_package(data: Any) -> dict[str, Any]:
                 fail("update_boundary", f"update_boundary must be an object, got {type(boundary).__name__}")
             unknown_boundary_keys = sorted(set(boundary.keys()) - UPDATE_BOUNDARY_KEYS)
             if unknown_boundary_keys:
-                fail("update_boundary", f"Unknown properties forbidden in update_boundary: {unknown_boundary_keys}")
+                fail("update_boundary",
+                     f"Unknown properties forbidden in update_boundary: {keys_shown(unknown_boundary_keys)}")
             for req_boundary in sorted(UPDATE_BOUNDARY_KEYS):
                 if req_boundary not in boundary:
                     fail("update_boundary", f"Missing required property {req_boundary!r} in update_boundary")
@@ -1062,7 +1081,7 @@ def _validate_ace_parts(data: Mapping[str, Any], site_ids: set[str]) -> None:
         fail("ace_parts", "ace_parts must be a non-empty object of part name -> part")
     unknown_parts = sorted(set(parts) - ACE_PART_NAMES)
     if unknown_parts:
-        fail("ace_parts", f"Unknown ace part {unknown_parts}; must be one of {sorted(ACE_PART_NAMES)}")
+        fail("ace_parts", f"Unknown ace part {keys_shown(unknown_parts)}; must be one of {sorted(ACE_PART_NAMES)}")
     if "load" in parts:
         if not data["sites"]:
             fail("ace_parts.load", "data-only timing packages cannot declare load instruction sites")
@@ -1374,11 +1393,11 @@ def _validate_reference_roles(sites: Sequence[Mapping[str, Any]]) -> None:
             path = f"sites[{idx}].{key}"
             transform = by_id[name]["transform"]
             if transform not in REFERENCE_TARGETS[key]:
-                fail(path, f"{key} {name!r} names a {transform} site; it must name a "
+                fail(path, f"{key} {quoted(name)} names a {transform} site; it must name a "
                            f"{' or '.join(REFERENCE_TARGETS[key])} site, so the value it pins is the one the "
                            f"title uses")
             if roles.setdefault(name, key) != key:
-                fail(path, f"site {name!r} is named as {roles[name]} and as {key}: one site pins one quantity")
+                fail(path, f"site {quoted(name)} is named as {roles[name]} and as {key}: one site pins one quantity")
 
 
 def _validate_requires(sites: Sequence[Mapping[str, Any]], ace_ids: frozenset[str] | set[str] = frozenset()) -> None:
@@ -1394,16 +1413,16 @@ def _validate_requires(sites: Sequence[Mapping[str, Any]], ace_ids: frozenset[st
             fail(path, "requires lists a site id twice (duplicate)")
         for name in required:
             if name == site["id"]:
-                fail(path, f"a site cannot require its own id {name!r}")
+                fail(path, f"a site cannot require its own id {quoted(name)}")
             if name in ace_ids:
-                fail(path, f"requires names {name!r}, an ace_parts site: a 60 Hz site cannot wait "
+                fail(path, f"requires names {quoted(name)}, an ace_parts site: a 60 Hz site cannot wait "
                            "on an Ace part, which runs only on its own SR_ACE key")
             target = by_id.get(name)
             if target is None or ("stock_values" not in target and "stock_value_digests" not in target):
                 fail(path, f"requires names sites that declare stock_values or stock_value_digests; "
-                           f"{name!r} is not one")
+                           f"{quoted(name)} is not one")
             if "requires" in target:
-                fail(path, f"required site {name!r} itself declares requires; chains are not allowed")
+                fail(path, f"required site {quoted(name)} itself declares requires; chains are not allowed")
 
 
 def _check_id(value: Any, path: str, seen: set[str], role: str) -> None:
@@ -1420,7 +1439,7 @@ def _check_keys(obj: Any, path: str, allowed: frozenset[str], required: Sequence
         fail(path, f"{role} entry must be an object, got {type(obj).__name__}")
     unknown = sorted(set(obj.keys()) - allowed)
     if unknown:
-        fail(path, f"Unknown properties forbidden in {role}: {unknown}")
+        fail(path, f"Unknown properties forbidden in {role}: {keys_shown(unknown)}")
     for req in required:
         if req not in obj:
             fail(path, f"Missing required property {req!r} in {role}")
@@ -1784,7 +1803,7 @@ def _validate_logic_v2(logic: Any) -> tuple[dict[str, int], Any, set[tuple[str, 
             variable = check_not_address_literal(selector["variable"], "logic.selector.variable", "selector variable")
             if not SYMBOL_RE.match(variable):
                 fail("logic.selector.variable",
-                     f"selector variable {variable!r} does not match required pattern {SYMBOL_RE.pattern}")
+                     f"selector variable {quoted(variable)} does not match required pattern {SYMBOL_RE.pattern}")
             if selector["type"] not in V2_SELECTOR_TYPES:
                 fail("logic.selector.type", f"selector type must be one of {list(V2_SELECTOR_TYPES)}, "
                                             f"got {shown(selector['type'])}")
@@ -1863,7 +1882,7 @@ def _site_ratios_v2(site: Mapping[str, Any], path: str, ratios: Mapping[str, int
                                   "the intervals the site runs under")
     for name in listed:
         if name not in ratios:
-            fail(f"{path}.intervals", f"intervals names {name!r}, which is not an interval of this package")
+            fail(f"{path}.intervals", f"intervals names {quoted(name)}, which is not an interval of this package")
     if data_site and len(listed) != 1:
         fail(f"{path}.intervals", "a data site is applied once, at load, so it names exactly one interval")
     if "stock_intervals" in site:
@@ -1874,12 +1893,12 @@ def _site_ratios_v2(site: Mapping[str, Any], path: str, ratios: Mapping[str, int
         for name in stock:
             if name not in ratios:
                 fail(f"{path}.stock_intervals",
-                     f"stock_intervals names {name!r}, which is not an interval of this package")
+                     f"stock_intervals names {quoted(name)}, which is not an interval of this package")
             if name in listed:
-                fail(f"{path}.stock_intervals", f"interval {name!r} is in intervals and in stock_intervals")
+                fail(f"{path}.stock_intervals", f"interval {quoted(name)} is in intervals and in stock_intervals")
             if ratios[name] == 1:
                 fail(f"{path}.stock_intervals",
-                     f"interval {name!r} is not rescaled, so every site already runs its stock statement there")
+                     f"interval {quoted(name)} is not rescaled, so every site already runs its stock statement there")
     return [ratios[name] for name in listed]
 
 
@@ -2145,7 +2164,7 @@ def _validate_package_v2(data: dict[str, Any]) -> dict[str, Any]:
     if unknown:
         hint = (" (a version 2 package declares each interval's boundary under logic)"
                 if "update_boundary" in unknown else "")
-        fail("$", f"Unknown properties forbidden in a version 2 package: {unknown}{hint}")
+        fail("$", f"Unknown properties forbidden in a version 2 package: {keys_shown(unknown)}{hint}")
     for key in _V2_REQUIRED_ROOT_KEYS:
         if key not in data:
             fail("$", f"Missing required property {key!r}")
@@ -2153,7 +2172,7 @@ def _validate_package_v2(data: dict[str, Any]) -> dict[str, Any]:
                       **{key: data[key] for key in _V2_IDENTITY_KEYS if key in data}})
     if data["category"] != "timing_frame_presentation":
         fail("category", "schema_version 2 is the frame-rate rescale format: category must be "
-                         f"'timing_frame_presentation', got {data['category']!r} (other categories are "
+                         f"'timing_frame_presentation', got {quoted(data['category'])} (other categories are "
                          "version 1 packages)")
     if data["target_title_id"] == "*":
         fail("target_title_id", "Timing rescale package must target a specific title id, not '*'")
@@ -2182,12 +2201,13 @@ def _validate_package_v2(data: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(site_map, dict) or not site_map:
             fail("site_map", "site_map must be a non-empty object of symbolic name -> address")
         for name, address in site_map.items():
-            check_not_address_literal(name, f"site_map.{name}", "site map name")
+            where = f"site_map.{key_in_path(name)}"
+            check_not_address_literal(name, where, "site map name")
             if not SYMBOL_RE.match(name):
-                fail(f"site_map.{name}", f"site map name {name!r} does not match required pattern {SYMBOL_RE.pattern}")
-            if not SITE_MAP_ADDRESS_RE.match(require_str(address, f"site_map.{name}", "address")):
-                fail(f"site_map.{name}", f"address {quoted(address)} must be a 0x%08x hex string: the guest address as "
-                                         "the loader places the module")
+                fail(where, f"site map name {quoted(name)} does not match required pattern {SYMBOL_RE.pattern}")
+            if not SITE_MAP_ADDRESS_RE.match(require_str(address, where, "address")):
+                fail(where, f"address {quoted(address)} must be a 0x%08x hex string: the guest address as "
+                            "the loader places the module")
 
     ratios, selector, boundary_words = _validate_logic_v2(data["logic"])
     several = len(ratios) > 1
@@ -2347,7 +2367,7 @@ def _parse_symbol_map(sym_path: Path, data: bytes) -> dict[str, int]:
         raise EnhancementPackageError(f"Symbol map 'symbols' must be an object in {sym_path}")
     out: dict[str, int] = {}
     for k, v in table.items():
-        check_not_address_literal(k, f"symbols.{k}", "symbol name")
+        check_not_address_literal(k, f"symbols.{key_in_path(k)}", "symbol name")
         if isinstance(v, int) and not isinstance(v, bool):
             out[k] = v & 0xFFFFFFFF
         elif isinstance(v, str):
@@ -2537,7 +2557,7 @@ def _validate_published_package(data: dict[str, Any]) -> dict[str, Any]:
         fail("executable_sha256", "A published package names the one executable it applies to")
     # Bounded text: a version carries no build metadata and a short pre-release tag at most.
     if not PUBLISHED_VERSION_RE.fullmatch(declaration["version"]):
-        fail("version", f"a published package's version {declaration['version']!r} must match "
+        fail("version", f"a published package's version {quoted(declaration['version'])} must match "
                         f"{PUBLISHED_VERSION_RE.pattern} (no build metadata)")
     if "rng_policy" in declaration and len(declaration["rng_policy"]["reason"]) > PUBLISHED_REASON_MAX:
         fail("rng_policy.reason", f"a published package's rng_policy.reason is at most {PUBLISHED_REASON_MAX} characters")
@@ -2554,27 +2574,28 @@ def _validate_published_package(data: dict[str, Any]) -> dict[str, Any]:
     alignments = _published_alignments(declaration)
     # Two names may share an address (the decomp's name and a site's own): that publishes no other address.
     for name, address in site_map.items():
-        check_not_address_literal(name, f"site_map.{name}", "site map name")
+        where = f"site_map.{key_in_path(name)}"
+        check_not_address_literal(name, where, "site map name")
         if not SYMBOL_RE.match(name):
-            fail(f"site_map.{name}", f"site map name {name!r} does not match required pattern {SYMBOL_RE.pattern}")
+            fail(where, f"site map name {quoted(name)} does not match required pattern {SYMBOL_RE.pattern}")
         # A code name, and a name no site uses (refused below), need 4 bytes; a data-only name its
         # element size (_published_alignments).
         align = alignments.get(name, 4)
-        require_str(address, f"site_map.{name}", "address")
+        require_str(address, where, "address")
         if not SITE_MAP_ADDRESS_RE.match(address) or int(address, 16) % align:
-            fail(f"site_map.{name}", f"address {quoted(address)} must be a {align}-byte-aligned 0x%08x hex string")
+            fail(where, f"address {quoted(address)} must be a {align}-byte-aligned 0x%08x hex string")
         # A project-assigned name for a function without a decompilation name ends in its own address
         # (hst_fn_0001ea64): an 8-hex suffix is that name's address and no other value.
         suffix = ADDRESS_SUFFIX_RE.search(name)
         if suffix and int(suffix.group(1), 16) != int(address, 16):
-            fail(f"site_map.{name}", f"name {name!r} ends in an address other than its own ({address})")
+            fail(where, f"name {quoted(name)} ends in an address other than its own ({address})")
     used = _published_names(declaration)
     missing = sorted(used - set(site_map))
     if missing:
         fail("site_map", f"site_map does not name {missing}: a published package resolves only its own map")
     unused = sorted(set(site_map) - used)
     if unused:
-        fail("site_map", f"site_map names {unused}, which no site uses: publish no other addresses")
+        fail("site_map", f"site_map names {keys_shown(unused)}, which no site uses: publish no other addresses")
     if "ace_parts" in declaration:
         # Two names may share an address, so the namespace is checked again by address.
         _check_ace_part_namespace(_boundary_view(declaration), lambda fn: int(site_map[fn], 16),
@@ -2875,15 +2896,15 @@ def _stock_value_bits_v2(site: Mapping[str, Any], word: int) -> list[int]:
                 bits = 0x7F800000
             if not math.isfinite(_f32(bits)):
                 raise EnhancementPackageError(
-                    f"site {sid}: stock value {value!r} is not finite as an f32 (fail-closed refusal)")
+                    f"site {sid}: stock value {shown(value)} is not finite as an f32 (fail-closed refusal)")
         else:
             if not isinstance(value, int) or not -0x80000000 <= value <= 0x7FFFFFFF:
                 raise EnhancementPackageError(
-                    f"site {sid}: stock value {value!r} of an integer store must be an integer in the s32 "
+                    f"site {sid}: stock value {shown(value)} of an integer store must be an integer in the s32 "
                     "range (fail-closed refusal)")
             bits = value & 0xFFFFFFFF
         if bits in out:
-            raise EnhancementPackageError(f"site {sid}: duplicate stock value {value!r} (fail-closed refusal)")
+            raise EnhancementPackageError(f"site {sid}: duplicate stock value {shown(value)} (fail-closed refusal)")
         out.append(bits)
     return out
 
@@ -5064,18 +5085,18 @@ def _store_value_pairs(site: Mapping[str, Any], rewrite: dict[str, Any]) -> list
             stock = _f32(bits)
             if not math.isfinite(stock):
                 raise EnhancementPackageError(
-                    f"site {sid}: stock value {value!r} is not finite as an f32 (fail-closed refusal)")
+                    f"site {sid}: stock value {shown(value)} is not finite as an f32 (fail-closed refusal)")
             try:
                 scaled_bits = _f32_bits(stock * rewrite["factor"])
             except OverflowError:
                 scaled_bits = 0x7F800000
             if not math.isfinite(_f32(scaled_bits)):
                 raise EnhancementPackageError(
-                    f"site {sid}: stock value {value!r} scaled is not finite as an f32 (fail-closed refusal)")
+                    f"site {sid}: stock value {shown(value)} scaled is not finite as an f32 (fail-closed refusal)")
         else:
             if not isinstance(value, int):
                 raise EnhancementPackageError(
-                    f"site {sid}: stock value {value!r} of an integer store must be an integer "
+                    f"site {sid}: stock value {shown(value)} of an integer store must be an integer "
                     "(fail-closed refusal)")
             if not -0x80000000 <= value <= 0x7FFFFFFF or not -0x80000000 <= 2 * value <= 0x7FFFFFFF:
                 raise EnhancementPackageError(
@@ -5084,7 +5105,7 @@ def _store_value_pairs(site: Mapping[str, Any], rewrite: dict[str, Any]) -> list
             bits, scaled_bits = value & 0xFFFFFFFF, (2 * value) & 0xFFFFFFFF
         if bits in seen:
             raise EnhancementPackageError(
-                f"site {sid}: duplicate stock value {value!r} (fail-closed refusal)")
+                f"site {sid}: duplicate stock value {shown(value)} (fail-closed refusal)")
         seen.add(bits)
         pairs.append([bits, scaled_bits])
     return pairs
