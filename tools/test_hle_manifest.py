@@ -3635,6 +3635,33 @@ class ProfileZeroImportGateTests(unittest.TestCase):
         self.assertEqual(entry["imported"], {"source": "psp module import table"})
 
 
+class PpssppGapTests(unittest.TestCase):
+    """#5680: the comparison with a PPSSPP checkout, on a synthetic one."""
+
+    TABLES = """
+const HLEFunction sceSynth[] = {
+    {0X00000010, &WrapI_I<sceSynthHandled>, "sceSynthHandled", 'i', "i"},
+    {0x0000ABCD, &WrapI_IU<sceSynthMissing>, "sceSynthMissing", 'i', "ix", HLE_NOT_IN_INTERRUPT},
+    {0x00000020, nullptr, "sceSynthNobodyHas", '?', ""},
+    // {0x00000030, &WrapI_V<sceSynthOld>, "sceSynthOld", 'i', ""},
+};
+"""
+
+    def test_lists_only_what_ppsspp_implements_and_the_runtime_lacks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "Core" / "HLE"
+            folder.mkdir(parents=True)
+            (folder / "sceSynth.cpp").write_text(self.TABLES, encoding="utf-8")
+            self.assertEqual(
+                hle_manifest.ppsspp_gaps(Path(tmp), {0x10}),
+                [{"nid": "0x0000abcd", "name": "sceSynthMissing", "source": "sceSynth.cpp"}],
+            )
+
+    def test_a_folder_without_the_tables_is_an_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(ManifestError, "not a PPSSPP checkout"):
+            hle_manifest.ppsspp_gaps(Path(tmp), set())
+
+
 class ModuleBucketTests(unittest.TestCase):
     def test_sce_prefix_becomes_the_module_bucket(self) -> None:
         self.assertEqual(hle_manifest.derive_module("sceKernelWaitSema"), "sceKernel")

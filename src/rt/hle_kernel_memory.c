@@ -15,6 +15,9 @@
 HleMemoryBlock s_memory_blocks[HLE_MAX_MEMORY_BLOCKS];
 
 static uint32_t h_SetCompiledSdkVersion(CpuState *s) { return sr_sdkver_set(&g_sdk_version, A0); }
+/* sceKernelGetCompiledSdkVersion(void): the number the last Set call stored. PSPAutotests
+ * tests/misc/sdkver.expected (rev 49ed32cd, recorded on a PSP) reads it back after every Set variant. */
+static uint32_t h_GetCompiledSdkVersion(CpuState *s) { (void)s; return sr_sdkver_get(&g_sdk_version); }
 /* sceKernelDevkitVersion (0x3fc9ae6a) returns the devkit version word of the modelled firmware. The
  * value is the single SR_PSP_FIRMWARE_DEVKIT_VERSION in sdkver.h. PSP-3000 6.61 oracle 2026-10-15,
  * record PSP-SYSTEM-001 (case model-profile), measured 0x06060110. */
@@ -629,7 +632,16 @@ static uint32_t allocate_fpl_common(CpuState *s, int is_cb) {
             if (is_cb) sched_set_current_cb_wait(0);
 
             uint32_t woken = 0;
-            if (sched_take_wake_result(&woken)) return fpl_wait_ended(uid, cur_thid, woken);
+            if (sched_take_wake_result(&woken)) {
+                /* PSPAutotests tests/threads/fpl/{cancel,delete}.expected (rev 49ed32cd, recorded on a
+                 * PSP): a 10000 us wait ended by either call holds 8 ms, so the time left is written. */
+                if (woken == SCE_KERNEL_ERROR_WAIT_CANCEL || woken == SCE_KERNEL_ERROR_WAIT_DELETE) {
+                    sched_vtime_refresh();
+                    now = sched_vtime_us();
+                    MEM_W32(toptr, now < end_time ? (uint32_t)(end_time - now) : 0u);
+                }
+                return fpl_wait_ended(uid, cur_thid, woken);
+            }
 
             p = fpl_lookup(uid);
             if (!p) return SCE_KERNEL_ERROR_WAIT_DELETE;
@@ -696,6 +708,34 @@ static uint32_t h_DeleteFpl(CpuState *s) {
         sched_wake_with_result(uid, SCE_KERNEL_ERROR_WAIT_DELETE);
         sched_preempt();
     }
+    return 0;
+}
+
+/* sceKernelCancelFpl(fplid, int *numWaitThreads). PSPAutotests tests/threads/fpl/cancel.expected (rev
+ * 49ed32cd, recorded on a PSP): 0, the number of waiting threads stored when the pointer is not NULL,
+ * every waiter returned WAIT_CANCEL and the blocks left as they were, free or handed out; a NULL,
+ * invalid or deleted id is UNKNOWN_FPLID with the count untouched. An unmapped count pointer is not
+ * measured and stops the run by name.
+ * The queue drops the waiters here, not when each one runs: a FreeFpl in between must not pick a
+ * thread that no longer waits. */
+static uint32_t h_CancelFpl(CpuState *s) {
+    const uint32_t uid = A0, nump = A1;
+    FplPool *p = fpl_lookup(uid);
+    if (!p) return SCE_KERNEL_ERROR_UNKNOWN_FPLID;
+    if (nump && !sr_guest_span_writable(nump, 4u))
+        return hle_unmodelled_stop("sceKernelCancelFpl", "with an unwritable count 0x%08x is not measured", nump);
+    uint32_t cancelled = 0u;
+    for (int i = 0; i < p->nwaiters;) {
+        const uint32_t thread = p->waiters[i].thread_uid;
+        if (sched_wake_one_object_waiter_with_result(thread, SCE_KERNEL_ERROR_WAIT_CANCEL)) {
+            fpl_remove_waiter(p, thread);
+            cancelled++;
+        } else {
+            i++;   /* running its callbacks, not parked: it keeps its place, as with a cancelled semaphore */
+        }
+    }
+    if (nump) MEM_W32(nump, cancelled);
+    if (cancelled) sched_preempt();
     return 0;
 }
 
@@ -1131,6 +1171,25 @@ static uint32_t h_DeleteVpl(CpuState *s) {
     sched_wait_cancel_object(uid, SCE_KERNEL_ERROR_WAIT_DELETE);
     if (parked) sched_preempt();
     return rc;
+}
+
+/* sceKernelCancelVpl(vplid, int *numWaitThreads). PSPAutotests tests/threads/vpl/cancel.expected (rev
+ * 49ed32cd, recorded on a PSP): 0, the number of waiting threads stored when the pointer is not NULL,
+ * every waiter returned WAIT_CANCEL, a stronger one before the cancel returns, and the allocations
+ * left as they were; id 0, an invalid id and a deleted one are UNKNOWN_VPLID. An unmapped count
+ * pointer is not measured and stops the run by name. */
+static uint32_t h_CancelVpl(CpuState *s) {
+    const uint32_t uid = A0, nump = A1;
+    VplPool *p = vpl_lookup(uid);
+    if (!p) return SCE_KERNEL_ERROR_UNKNOWN_VPLID;
+    if (nump && !sr_guest_span_writable(nump, 4u))
+        return hle_unmodelled_stop("sceKernelCancelVpl", "with an unwritable count 0x%08x is not measured", nump);
+    if (nump) MEM_W32(nump, (uint32_t)p->nwaiters);
+    if (!p->nwaiters) return 0;
+    p->nwaiters = 0;
+    sched_wait_cancel_object(uid, SCE_KERNEL_ERROR_WAIT_CANCEL);
+    sched_preempt();
+    return 0;
 }
 
 static uint32_t h_ReferVplStatus(CpuState *s) {
@@ -1585,6 +1644,9 @@ void hle_register_kernel_import_sweep_kernel_memory(void) {
     sr_hle_register(0xfe707fdf, "sceKernelAllocMemoryBlock", h_AllocMemoryBlock);
     sr_hle_register(0x342061e5, "sceKernelSetCompiledSdkVersion370", h_SetCompiledSdkVersion);
     sr_hle_register(0x315ad3a0u, "sceKernelSetCompiledSdkVersion380_390", h_SetCompiledSdkVersion);
+    sr_hle_register(0x057e7380u, "sceKernelSetCompiledSdkVersion401_402", h_SetCompiledSdkVersion);
+    sr_hle_register(0x7893f79au, "sceKernelSetCompiledSdkVersion507", h_SetCompiledSdkVersion);
+    sr_hle_register(0xfc114573u, "sceKernelGetCompiledSdkVersion", h_GetCompiledSdkVersion);
 }
 
 /* From hle_register_partition_savedata_handlers(). */
@@ -1607,6 +1669,7 @@ void hle_register_wait_conformance_kernel_memory_1(void) {
     sr_hle_register(0xd979e9bf, "sceKernelAllocateFpl", h_AllocateFpl);
     sr_hle_register(0xe7282cb6, "sceKernelAllocateFplCB", h_AllocateFplCB);
     sr_hle_register(0xf6414a71, "sceKernelFreeFpl", h_FreeFpl);
+    sr_hle_register(0xa8aa591fu, "sceKernelCancelFpl", h_CancelFpl);
     /* Not a matrix NID -- waits.cpp never probes a Try form. It is here so the
      * selftest can pin, through production dispatch, that splitting the blocking
      * Allocate forms off this handler left it alone. Registered by this same
@@ -1623,6 +1686,7 @@ void hle_register_wait_conformance_kernel_memory_1(void) {
     sr_hle_register(0xbed27435, "sceKernelAllocateVpl", h_AllocateVpl);
     sr_hle_register(0xec0a693f, "sceKernelAllocateVplCB", h_AllocateVplCB);
     sr_hle_register(0xb736e9ff, "sceKernelFreeVpl", h_FreeVpl);
+    sr_hle_register(0x1d371b8au, "sceKernelCancelVpl", h_CancelVpl);
     sr_hle_register(0x39810265, "sceKernelReferVplStatus", h_ReferVplStatus);
 }
 

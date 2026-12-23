@@ -46,13 +46,13 @@ names #341 on every entry and only shrinks: reviewing a handler retires its entr
 <!-- BEGIN GENERATED HLE STATUS CENSUS -->
 ### HLE Semantic Status Census
 
-Registered NIDs: **731** (dedicated **683**, fake_success **3**, controlled_unsupported **45**).
-Semantic handler census: **660** handlers across **30** API families, covering **690** handler-associated NID registrations.
+Registered NIDs: **758** (dedicated **710**, fake_success **3**, controlled_unsupported **45**).
+Semantic handler census: **685** handlers across **30** API families, covering **717** handler-associated NID registrations.
 
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
-| `complete` | 14 | 23 |
-| `partial` | 433 | 446 |
+| `complete` | 14 | 25 |
+| `partial` | 458 | 471 |
 | `compatibility` | 1 | 1 |
 | `controlled_unsupported` | 3 | 7 |
 | `unreviewed` | 209 | 213 |
@@ -72,7 +72,7 @@ Semantic handler census: **660** handlers across **30** API families, covering *
 | `sceHprm` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceImpose` | 0 | 0 | 0 | 0 | 2 | 2 | 2 |
 | `sceIo` | 2 | 29 | 0 | 0 | 3 | 34 | 34 |
-| `sceKernel` | 3 | 149 | 0 | 0 | 39 | 191 | 209 |
+| `sceKernel` | 3 | 162 | 0 | 0 | 39 | 204 | 224 |
 | `sceMp3` | 0 | 2 | 0 | 0 | 20 | 22 | 22 |
 | `sceMpeg` | 0 | 12 | 0 | 2 | 26 | 40 | 40 |
 | `sceMpegbase` | 0 | 6 | 0 | 0 | 0 | 6 | 6 |
@@ -82,14 +82,14 @@ Semantic handler census: **660** handlers across **30** API families, covering *
 | `scePower` | 0 | 19 | 0 | 0 | 0 | 19 | 24 |
 | `scePsmf` | 0 | 4 | 0 | 0 | 14 | 18 | 18 |
 | `sceReg` | 0 | 15 | 0 | 0 | 0 | 15 | 15 |
-| `sceRtc` | 5 | 16 | 0 | 0 | 1 | 22 | 22 |
+| `sceRtc` | 5 | 28 | 0 | 0 | 1 | 34 | 34 |
 | `sceSas` | 0 | 5 | 0 | 1 | 22 | 28 | 32 |
 | `sceUmd` | 0 | 11 | 1 | 0 | 2 | 14 | 14 |
 | `sceUtility` | 0 | 25 | 0 | 0 | 12 | 37 | 37 |
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
 | `sceWlan` | 0 | 1 | 0 | 0 | 1 | 2 | 3 |
-| **Total** | **14** | **433** | **1** | **3** | **209** | **660** | **690** |
+| **Total** | **14** | **458** | **1** | **3** | **209** | **685** | **717** |
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -123,7 +123,7 @@ Semantic handler census: **660** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_sysclib_memory_imports
   - Evidence: src/rt/hle_kernel_utils.c:h_Memset
   - Evidence: public C library contract (memset)
-- **`h_SetCompiledSdkVersion`** (`sceKernel`): `sceKernelSetCompiledSdkVersion603_605` (0x1b4217bc), `sceKernelSetCompiledSdkVersion380_390` (0x315ad3a0), `sceKernelSetCompiledSdkVersion370` (0x342061e5), `sceKernelSetCompiledSdkVersion600_602` (0x35669d4c), `sceKernelSetCompiledSdkVersion606` (0x358ca1bb), `sceKernelSetCompiledSdkVersion` (0x7591c7db), `sceKernelSetCompiledSdkVersion500_505` (0x91de343c), `sceKernelSetCompiledSdkVersion395` (0xebd5c3e6), `sceKernelSetCompilerVersion` (0xf77d77cb)
+- **`h_SetCompiledSdkVersion`** (`sceKernel`): `sceKernelSetCompiledSdkVersion401_402` (0x057e7380), `sceKernelSetCompiledSdkVersion603_605` (0x1b4217bc), `sceKernelSetCompiledSdkVersion380_390` (0x315ad3a0), `sceKernelSetCompiledSdkVersion370` (0x342061e5), `sceKernelSetCompiledSdkVersion600_602` (0x35669d4c), `sceKernelSetCompiledSdkVersion606` (0x358ca1bb), `sceKernelSetCompiledSdkVersion` (0x7591c7db), `sceKernelSetCompiledSdkVersion507` (0x7893f79a), `sceKernelSetCompiledSdkVersion500_505` (0x91de343c), `sceKernelSetCompiledSdkVersion395` (0xebd5c3e6), `sceKernelSetCompilerVersion` (0xf77d77cb)
   - Evidence: tests/native/sdkver_selftest.c
   - Evidence: tools/test_sdkver_c.py
   - Evidence: public ABI (PSPSDK sdkver.h: sceKernelSetCompiledSdkVersion)
@@ -626,6 +626,10 @@ Semantic handler census: **660** handlers across **30** API families, covering *
 - **`h_CancelEventFlag`** (`sceKernel`): `sceKernelCancelEventFlag` (0xcd203292)
   - Limitation: the cited cell measures a blocked waiter's WAIT_CANCEL outcome after event cancellation; it does not establish the cancel call's return, pattern assignment, waiter-count output, unknown-ID behavior, pointer errors, or multiple-waiter ordering
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-001: event-cancel-before-deadline-late-dispatch returns WAIT_CANCEL to the waiter)
+- **`h_CancelFpl`** (`sceKernel`): `sceKernelCancelFpl` (0xa8aa591f)
+  - Limitation: a waiter that is running its callbacks is not parked and keeps its place in the queue (not measured); an unmapped count pointer stops the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_pool_cancel_autotest
+  - Evidence: PSPAutotests tests/threads/fpl/cancel.expected (49ed32cd, recorded on a PSP)
 - **`h_CancelMsgPipe`** (`sceKernel`): `sceKernelCancelMsgPipe` (0x349b864d)
   - Limitation: releases every active send and receive waiter with WAIT_CANCEL, writes both waiter counts and each timed waiter's remaining timeout and empties the buffer; a waiter paused inside a callback, the unknown-UID code and error precedence are not hardware measured (#1381)
   - Evidence: PSPAutotests tests/threads/msgpipe (cancel case: waiters released with WAIT_CANCEL, counts and remaining timeout written)
@@ -645,6 +649,10 @@ Semantic handler census: **660** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/threads/vtimers/cancelhandler.expected at 2ed7c9c5 (clears the handler, keeps schedule and common, repeatable; from inside the timer's own handler 0x800201BF for that timer and 0x800201BE for uid 0)
   - Evidence: tests/native/hle_thread_selftest.c:test_vtimer_handler_registration_and_errors
   - Evidence: tests/native/hle_thread_selftest.c:test_vtimer_handler_catches_up_and_refuses_cancel_inside
+- **`h_CancelVpl`** (`sceKernel`): `sceKernelCancelVpl` (0x1d371b8a)
+  - Limitation: the time left of a cancelled timed wait is not recorded and not written; an unmapped count pointer stops the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_pool_cancel_autotest
+  - Evidence: PSPAutotests tests/threads/vpl/cancel.expected (49ed32cd, recorded on a PSP)
 - **`h_ChangeCurrentThreadAttr`** (`sceKernel`): `sceKernelChangeCurrentThreadAttr` (0xea748e31)
   - Limitation: the accepted and refused attribute bits follow the recorded cells; a call from interrupt context is not measured (#341)
   - Evidence: PSPAutotests tests/threads/threads/change.expected (the sceKernelChangeCurrentThreadAttr blocks)
@@ -830,6 +838,10 @@ Semantic handler census: **660** handlers across **30** API families, covering *
   - Limitation: the recorded counts are reproduced (#341)
   - Evidence: PSPAutotests tests/threads/callbacks/count.expected
   - Evidence: tests/native/hle_thread_selftest.c:test_callback_object_cells
+- **`h_GetCompiledSdkVersion`** (`sceKernel`): `sceKernelGetCompiledSdkVersion` (0xfc114573)
+  - Limitation: returns the number the last Set call stored; the value before any Set call is 0 here and not measured
+  - Evidence: tests/native/hle_thread_selftest.c:test_kernel_import_sweep_memory_blocks_and_sdk_alias
+  - Evidence: PSPAutotests tests/misc/sdkver.expected (49ed32cd, recorded on a PSP)
 - **`h_GetMemoryBlockAddr`** (`sceKernel`): `sceKernelGetMemoryBlockAddr` (0xdb83a952)
   - Limitation: resolves UIDs created by the modeled Low allocation path; output-pointer and unknown-UID results are source-tested but not hardware measured
 - **`h_GetModuleIdList`** (`sceKernel`): `sceKernelGetModuleIdList` (0x644395e2)
@@ -862,12 +874,21 @@ Semantic handler census: **660** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_threadman_id_list_cells
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAFE-SCALAR-001: tmid-9-list and tmid-10-list, an empty list returns 0 with a count of 0 and no slot written)
   - Evidence: tests/native/hle_thread_selftest.c:test_threadman_id_list
+- **`h_GetThreadmanIdType`** (`sceKernel`): `sceKernelGetThreadmanIdType` (0x57cf62dd)
+  - Limitation: a thread and the unknown ids are recorded; the numbers of the other classes are the PSPSDK's; thread event handlers do not exist in this runtime
+  - Evidence: tests/native/hle_thread_selftest.c:test_threadman_id_type
+  - Evidence: PSPAutotests tests/threads/threads/threadmanidtype.expected (49ed32cd, recorded on a PSP)
+  - Evidence: public PSPSDK contract (pspthreadman.h: sceKernelGetThreadmanIdType returns a SceKernelIdListType)
 - **`h_GetTlsAddr`** (`sceKernel`): `sceKernelGetTlsAddr` (0xfa835cde)
   - Limitation: this status covers the PSP-SAFE-SCALAR-001 TLS cells only: for a pool of four 0x100-byte blocks in partition 2 with NULL options, created without attribute 0x4000 and (twice) with it, a thread's first call returns a 0x100-aligned block and its second call the same address; the main thread's block lies 0x100 above the low bracket's head in the pool without the attribute, 0x400 below the high bracket's head in the first pool with it, and 0x800 below that head (0x400 below the first pool's block) in the second; a second thread's block is 0x100 above the main thread's in the pool without the attribute and in the first pool with it; and after the main thread's calls the status of each of the first two pools reads 3 of 4 blocks free; PSP-SAFE-SCALAR-001 recorded that on one PSP-3000 (system software 6.61, operator-declared) in one acceptance-eligible launch in the XMB context (boot 221, the probe built from 86279e852, 2026-11-17), and the selftest replays the same calls through sr_syscall in both partition layouts; the record stores distances and low bytes, never an address, and it does not measure the block's contents (the runtime zero-fills a block it hands out), an unknown or deleted pool, a call when every block is held (the runtime returns NULL and names it on stderr, #339; no wait for a block is modelled), another pool shape or partition, a third thread, or a call from interrupt context; those are not reviewed here (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAFE-SCALAR-001: tls-addr-normal, tls-status-normal, tls-addr-high, tls-status-high, tls-addr-high-2, tls-thread)
   - Evidence: tests/native/hle_thread_selftest.c:test_psp_measured_safe_scalar_tls_20261117
 - **`h_GetVTimerBase`** (`sceKernel`): `sceKernelGetVTimerBase` (0xb3a59970)
   - Limitation: returns the same base as ReferVTimerStatus, measured equal while running and 0 once stopped (PSP-HLE-VTIMER-002); the value, guest time at the most recent Start, is consistent with that run's system-clock reads, not measured exactly; NULL out-pointer returns ILLEGAL_ADDR as a runtime safety choice after PSP-3000 hung on ReferSystemStatus(NULL) (PSP-HLE-NULL-OUT-001), not as a measured VTimer result; deleted-UID code is unmeasured and reused by analogy; no game relies on the NULL output (#325)
+- **`h_GetVTimerBaseWide`** (`sceKernel`): `sceKernelGetVTimerBaseWide` (0xb7c18b77)
+  - Limitation: GetVTimerBase's value in $v0/$v1, and -1 for an unknown timer (recorded to a millisecond)
+  - Evidence: tests/native/hle_thread_selftest.c:test_vtimer_time_wide_and_setters
+  - Evidence: PSPAutotests tests/threads/vtimers/getbase.expected (49ed32cd, recorded on a PSP): the wide rows
 - **`h_GetVTimerTime`** (`sceKernel`): `sceKernelGetVTimerTime` (0x034a921f)
   - Limitation: deleted-UID code 0x800201BE with the output untouched measured (PSP-HLE-VTIMER-003); time = system time - base and the microsecond unit are consistent with PSP-HLE-VTIMER-002 (deltas within about 8%), not a precise rate measurement; NULL out-pointer returns ILLEGAL_ADDR as a runtime safety choice after PSP-3000 hung on ReferSystemStatus(NULL) (PSP-HLE-NULL-OUT-001), not as a measured VTimer result; no game relies on the output (#325)
 - **`h_GetVTimerTimeWide`** (`sceKernel`): `sceKernelGetVTimerTimeWide` (0xc0b3ffd2)
@@ -1138,6 +1159,46 @@ Semantic handler census: **660** handlers across **30** API families, covering *
 - **`h_UnlockMutex`** (`sceKernel`): `sceKernelUnlockMutex` (0x6b30100f)
   - Limitation: the cited cases cover owner release in the priority-inheritance control and interrupt-context refusal; invalid UIDs, bad counts, and multi-waiter priority ordering are not established
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-MUTEX-001: mutex-priority-inheritance owner release and accepted interrupt-context cell)
+- **`h_UtilsMd5BlockInit`** (`sceKernel`): `sceKernelUtilsMd5BlockInit` (0x9e5c5086)
+  - Limitation: the 0 and the 32 bytes written are recorded; an unwritable context stops the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_utils_hash_autotest
+  - Evidence: PSPAutotests tests/hash/md5ctx.expected (49ed32cd, recorded on a PSP)
+  - Evidence: public PSPSDK contract (psputils.h: sceKernelUtilsMd5Digest and the Block calls)
+- **`h_UtilsMd5BlockResult`** (`sceKernel`): `sceKernelUtilsMd5BlockResult` (0xb8d24e78)
+  - Limitation: the digest is recorded; the return value 0 and what the PSP leaves in the context are not, and the context is not written; a bad context or digest pointer stops the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_utils_hash_autotest
+  - Evidence: PSPAutotests tests/hash/md5ctx.expected (49ed32cd, recorded on a PSP)
+  - Evidence: public PSPSDK contract (psputils.h: sceKernelUtilsMd5Digest and the Block calls)
+- **`h_UtilsMd5BlockUpdate`** (`sceKernel`): `sceKernelUtilsMd5BlockUpdate` (0x61e1e525)
+  - Limitation: the context words are recorded and whole blocks pass through the context's buffer; the return value 0 is not recorded; a context BlockInit did not fill and unreadable data stop the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_utils_hash_autotest
+  - Evidence: PSPAutotests tests/hash/md5ctx.expected (49ed32cd, recorded on a PSP)
+  - Evidence: public PSPSDK contract (psputils.h: sceKernelUtilsMd5Digest and the Block calls)
+- **`h_UtilsMd5Digest`** (`sceKernel`): `sceKernelUtilsMd5Digest` (0xc8186a58)
+  - Limitation: the digest is recorded, the return value 0 is not; an unreadable data span or an unwritable digest stops the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_utils_hash_autotest
+  - Evidence: PSPAutotests tests/hash/md5ctx.expected (49ed32cd, recorded on a PSP)
+  - Evidence: public PSPSDK contract (psputils.h: sceKernelUtilsMd5Digest and the Block calls)
+- **`h_UtilsSha1BlockInit`** (`sceKernel`): `sceKernelUtilsSha1BlockInit` (0xf8fcd5ba)
+  - Limitation: the 0 and the 32 bytes written are recorded; an unwritable context stops the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_utils_hash_autotest
+  - Evidence: PSPAutotests tests/hash/sha1ctx.expected (49ed32cd, recorded on a PSP)
+  - Evidence: public PSPSDK contract (psputils.h: sceKernelUtilsSha1Digest and the Block calls)
+- **`h_UtilsSha1BlockResult`** (`sceKernel`): `sceKernelUtilsSha1BlockResult` (0x585f1c09)
+  - Limitation: the digest is recorded; the return value 0 and what the PSP leaves in the context are not, and the context is not written; a bad context or digest pointer stops the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_utils_hash_autotest
+  - Evidence: PSPAutotests tests/hash/sha1ctx.expected (49ed32cd, recorded on a PSP)
+  - Evidence: public PSPSDK contract (psputils.h: sceKernelUtilsSha1Digest and the Block calls)
+- **`h_UtilsSha1BlockUpdate`** (`sceKernel`): `sceKernelUtilsSha1BlockUpdate` (0x346f6da8)
+  - Limitation: the context words are recorded and whole blocks do not pass through the context's buffer; the return value 0 is not recorded; a context BlockInit did not fill and unreadable data stop the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_utils_hash_autotest
+  - Evidence: PSPAutotests tests/hash/sha1ctx.expected (49ed32cd, recorded on a PSP)
+  - Evidence: public PSPSDK contract (psputils.h: sceKernelUtilsSha1Digest and the Block calls)
+- **`h_UtilsSha1Digest`** (`sceKernel`): `sceKernelUtilsSha1Digest` (0x840259f1)
+  - Limitation: the digest is recorded, the return value 0 is not; an unreadable data span or an unwritable digest stops the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_utils_hash_autotest
+  - Evidence: PSPAutotests tests/hash/sha1ctx.expected (49ed32cd, recorded on a PSP)
+  - Evidence: public PSPSDK contract (psputils.h: sceKernelUtilsSha1Digest and the Block calls)
 - **`h_VolatileMemTryLock`** (`sceKernel`): `sceKernelVolatileMemTryLock` (0xa14f40b2), `scePowerVolatileMemTryLock` (0xfa97a599)
   - Limitation: as sceKernelVolatileMemLock (#341)
   - Evidence: PSPAutotests tests/power/volatile/trylock.expected (as lock.expected, and 0x802B0200 while locked)
@@ -1601,12 +1662,27 @@ Semantic handler census: **660** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/rtc/lookup.expected (f573fe8c, recorded on a PSP): checkRtcCheckValid and checkMaxYear
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAFE-SCALAR-001: rtc-valid-day-0, rtc-valid-feb-29-2023, rtc-valid-feb-29-1900, rtc-valid-feb-30-2024, rtc-valid-feb-31-2024, rtc-valid-apr-31-2024, rtc-valid-day-0-hour-24)
   - Evidence: tests/native/hle_thread_selftest.c:test_psp_measured_safe_scalar_rtc_20261117
+- **`h_RtcCompareTick`** (`sceRtc`): `sceRtcCompareTick` (0x9ed0ae87)
+  - Limitation: 1, 0 or -1; unsigned order for a tick with the top bit set follows the public u64 type and is not recorded; a NULL or unmapped pointer is not measured and stops the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest
+  - Evidence: PSPAutotests tests/rtc/arithmetic.expected (49ed32cd, recorded on a PSP): checkRtcCompareTick
 - **`h_RtcConvertLocalToUtc`** (`sceRtc`): `sceRtcConvertLocalTimeToUTC` (0x779242a2)
   - Limitation: applies the time zone and daylight saving of the system profile, the registry keys sceUtilityGetSystemParamInt reports; the 60-minute daylight-saving shift is the setting's meaning, not measured, and the checked-overflow failure class is not autotest-verified (#1382, #341)
   - Evidence: tests/native/hle_thread_selftest.c:test_rtc_local_time_follows_the_system_profile
 - **`h_RtcConvertUtcToLocal`** (`sceRtc`): `sceRtcConvertUtcToLocalTime` (0x34885e0d)
   - Limitation: applies the time zone and daylight saving of the system profile, the registry keys sceUtilityGetSystemParamInt reports; the 60-minute daylight-saving shift is the setting's meaning, not measured, and the checked-overflow failure class is not autotest-verified (#1382, #341)
   - Evidence: tests/native/hle_thread_selftest.c:test_rtc_local_time_follows_the_system_profile
+- **`h_RtcFormatRFC2822`** (`sceRtc`): `sceRtcFormatRFC2822` (0xc663b3b9)
+  - Limitation: offset 0 is recorded; another offset and the invalid-pointer result are PPSSPP-derived, not PSP-measured, and logged once per run
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest
+  - Evidence: PSPAutotests tests/rtc/convert.expected (49ed32cd, recorded on a PSP): checkRFC2822, offset 0
+- **`h_RtcFormatRFC3339`** (`sceRtc`): `sceRtcFormatRFC3339` (0x0498fb3c)
+  - Limitation: offset 0 with a fraction below 0.01 s is recorded; another offset, the fixed .00 for a larger fraction and the invalid-pointer result are PPSSPP-derived, not PSP-measured, and logged once per run
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest
+  - Evidence: PSPAutotests tests/rtc/convert.expected (49ed32cd, recorded on a PSP): checkRFC3339, offset 0
+- **`h_RtcFormatRFC3339Local`** (`sceRtc`): `sceRtcFormatRFC3339LocalTime` (0x27f98543)
+  - Limitation: the RFC 3339 text with the system profile's offset; PPSSPP-derived, not PSP-measured, and logged once per run for an offset other than 0
+  - Evidence: src/rt/hle_rtc.c:rtc_format
 - **`h_RtcGetCurrentClockLocal`** (`sceRtc`): `sceRtcGetCurrentClockLocalTime` (0xe7c27d1b)
   - Limitation: applies the time zone and daylight saving of the system profile, the registry keys sceUtilityGetSystemParamInt reports; on the first run the setting starts from the host's local time zone (SR_HOST_TIME_ZONE) and is retained, else the seed is the oracle console's measured setting, not a factory default; the 60-minute daylight-saving shift is the setting's meaning, not measured (#1382, #341)
   - Evidence: tests/native/hle_thread_selftest.c:test_rtc_local_time_follows_the_system_profile
@@ -1617,6 +1693,14 @@ Semantic handler census: **660** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/rtc/lookup.expected (f573fe8c, recorded on a PSP): checkDayOfWeek
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAFE-SCALAR-001: rtc-dow-month-0, rtc-dow-month-13, rtc-dow-month-13-again, rtc-dow-month-14, rtc-dow-month-24, rtc-dow-year-0, rtc-dow-year-10000, rtc-dow-day-1000001, rtc-dow-day-max)
   - Evidence: tests/native/hle_thread_selftest.c:test_psp_measured_safe_scalar_rtc_20261117
+- **`h_RtcGetDaysInMonth`** (`sceRtc`): `sceRtcGetDaysInMonth` (0x05ef322c)
+  - Limitation: the calendar length psprtc.h documents, one row recorded; a year outside 1..9999 or a month outside 1..12 is not measured and stops the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest
+  - Evidence: PSPAutotests tests/rtc/lookup.expected (49ed32cd, recorded on a PSP): checkDaysInMonth, April 2010
+- **`h_RtcGetDosTime`** (`sceRtc`): `sceRtcGetDosTime` (0x36075567)
+  - Limitation: one date recorded, and -1 for years 1979 and 2108; the word written with -1 is PPSSPP-derived, not PSP-measured, and logged once per run; a field wider than its bits and a NULL or unmapped pointer stop the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest
+  - Evidence: PSPAutotests tests/rtc/convert.expected (49ed32cd, recorded on a PSP): checkRtcGetDosTime
 - **`h_RtcGetTime64_t`** (`sceRtc`): `sceRtcGetTime64_t` (0xe1c93e47)
   - Limitation: out-of-range fields normalise by calendar carry, whose exact seconds are this arithmetic rather than measured; year 0, month 0 and day 0 are refused with 0x800001fe and a refusal leaves the output unwritten, both unmeasured; a NULL or unreadable date and an unwritable non-NULL output take the HLE guest-fault stop
   - Evidence: tests/native/hle_thread_selftest.c:test_psp_measured_rtc_time64_20261024
@@ -1629,6 +1713,27 @@ Semantic handler census: **660** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_psp_measured_safe_scalar_rtc_20261117
 - **`h_RtcGetWin32FileTime`** (`sceRtc`): `sceRtcGetWin32FileTime` (0xcf561893)
   - Limitation: cold-first-call error reporting may differ from firmware (PSPAutotests convert.c notes errors report properly only after a prior error and that the rules are hard to determine); component bounds beyond the measured year/epoch/day-carry cases stay fail-closed rather than measured (#341)
+- **`h_RtcIsLeapYear`** (`sceRtc`): `sceRtcIsLeapYear` (0x42307a17)
+  - Limitation: years 1 to 9999 by the Gregorian rule; twelve years recorded; any other year is not measured and stops the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest
+  - Evidence: PSPAutotests tests/rtc/lookup.expected (49ed32cd, recorded on a PSP): checkIsLeapYear
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAFE-SCALAR-001: rtc-valid-feb-29-1900)
+- **`h_RtcSetDosTime`** (`sceRtc`): `sceRtcSetDosTime` (0xf006f264)
+  - Limitation: the MS-DOS fields as they stand, month 0, day 0 and hour 24 included (recorded); a NULL or unmapped pointer is not measured and stops the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest
+  - Evidence: PSPAutotests tests/rtc/convert.expected (49ed32cd, recorded on a PSP): checkRtcSetDosTime
+- **`h_RtcSetTime64_t`** (`sceRtc`): `sceRtcSetTime64_t` (0x1909c99b)
+  - Limitation: 64-bit seconds from 1970-01-01, modulo 2^64 ticks (recorded); a NULL or unmapped pointer is not measured and stops the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest
+  - Evidence: PSPAutotests tests/rtc/convert.expected (49ed32cd, recorded on a PSP): checkRtcSetTime_t, the 64-bit rows
+- **`h_RtcSetTime_t`** (`sceRtc`): `sceRtcSetTime_t` (0x3a807cc8)
+  - Limitation: 0 to 0x7fffffff seconds from 1970-01-01; a time from 0x80000000 up is not recorded as signed or unsigned and stops the run by name, as a NULL or unmapped date does
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest
+  - Evidence: PSPAutotests tests/rtc/convert.expected (49ed32cd, recorded on a PSP): checkRtcSetTime_t
+- **`h_RtcSetWin32FileTime`** (`sceRtc`): `sceRtcSetWin32FileTime` (0x7ace4c04)
+  - Limitation: 100 ns units from 1601-01-01, two rows recorded; a value with the top bit set and a NULL or unmapped date are not measured and stop the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest
+  - Evidence: PSPAutotests tests/rtc/convert.expected (49ed32cd, recorded on a PSP): checkRtcSetWin32FileTime
 - **`h_RtcTickAddDays`** (`sceRtc`): `sceRtcTickAddDays` (0xe51b4b7a)
   - Limitation: adds the sign-extended 32-bit day count times 86400000000 modulo 2^64 and returns 0, a wrap past year 1 or 9999 included (pspautotests-recorded); a NULL or unmapped source or destination is not measured and stops the run by name
   - Evidence: tests/native/hle_thread_selftest.c:test_rtc_tick_add_day_of_week_check_valid_autotest
@@ -1645,6 +1750,10 @@ Semantic handler census: **660** handlers across **30** API families, covering *
   - Limitation: adds the 64-bit count times 60000000 modulo 2^64 and returns 0, a wrap past year 1 or 9999 included (pspautotests-recorded, the fixed rows; the autotest's loop rows are not checked); a NULL or unmapped source or destination is not measured and stops the run by name
   - Evidence: tests/native/hle_thread_selftest.c:test_rtc_tick_add_minutes_hours_weeks_autotest
   - Evidence: PSPAutotests tests/rtc/arithmetic.expected (f573fe8c, recorded on a PSP): checkRtcTickAddMinutes, the 8 fixed rows
+- **`h_RtcTickAddMonths`** (`sceRtc`): `sceRtcTickAddMonths` (0xdbf74f1b)
+  - Limitation: moves the calendar month and leaves dest unwritten for a result outside years 1..9999 (recorded); a day the result month does not have, a source past year 9999 and a NULL or unmapped pointer are not measured and stop the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest
+  - Evidence: PSPAutotests tests/rtc/arithmetic.expected (49ed32cd, recorded on a PSP): checkRtcTickAddMonths
 - **`h_RtcTickAddSeconds`** (`sceRtc`): `sceRtcTickAddSeconds` (0xf2a4afe5)
   - Limitation: adds the 64-bit count times 1000000 modulo 2^64 and returns 0, a wrap past year 1 or 9999 included (pspautotests-recorded); a NULL or unmapped source or destination is not measured and stops the run by name
   - Evidence: tests/native/hle_thread_selftest.c:test_rtc_tick_add_day_of_week_check_valid_autotest

@@ -135,6 +135,201 @@ static uint32_t h_SysclibSnprintf(CpuState *s) {
     return (uint32_t)written;
 }
 
+/* MD5 (RFC 1321) and SHA-1 (RFC 3174), one-shot and in blocks, project-authored from the two RFCs.
+ * PSPAutotests tests/hash/{hash,md5ctx,sha1ctx}.expected (rev 49ed32cd, recorded on a PSP) fix what the
+ * caller sees: the digests, BlockInit returning 0, and the 96-byte context the caller owns, which the
+ * public PSPSDK header psputils.h names (SceKernelUtilsMd5Context, SceKernelUtilsSha1Context):
+ *   words 0-3 or 0-4 are the chaining values, and MD5 leaves word 4 as it was;
+ *   word 5 is the number of bytes waiting in the block buffer, words 6-7 the 64-bit byte total;
+ *   byte 32 starts the 64-byte block buffer. MD5 copies whole blocks through it, SHA-1 does not.
+ * All state is in the context, so a copied context finishes on its own and two can be interleaved.
+ * The recordings print no result for the other calls; they return 0 here (the header documents a
+ * negative value for an error). What BlockResult leaves in the context is not measured: it is
+ * not written. A NULL or unmapped pointer, or a context whose waiting count is not below 64, is not
+ * measured and stops the run by name. */
+#define UTILS_HASH_CTX_BYTES 96u
+#define UTILS_HASH_BLOCK 64u
+typedef struct {
+    uint32_t h[5];
+    uint32_t fill;      /* bytes waiting in buf */
+    uint64_t total;
+    uint8_t buf[UTILS_HASH_BLOCK];
+    int sha1;
+} UtilsHash;
+
+static uint32_t rotl32(uint32_t v, unsigned n) { return (v << n) | (v >> (32u - n)); }
+
+static void md5_block(uint32_t h[5], const uint8_t *p) {
+    /* RFC 1321 section 3.4: T[i] is the integer part of 4294967296 * abs(sin(i + 1)). */
+    static const uint32_t t[64] = {
+        0xd76aa478u, 0xe8c7b756u, 0x242070dbu, 0xc1bdceeeu, 0xf57c0fafu, 0x4787c62au, 0xa8304613u, 0xfd469501u,
+        0x698098d8u, 0x8b44f7afu, 0xffff5bb1u, 0x895cd7beu, 0x6b901122u, 0xfd987193u, 0xa679438eu, 0x49b40821u,
+        0xf61e2562u, 0xc040b340u, 0x265e5a51u, 0xe9b6c7aau, 0xd62f105du, 0x02441453u, 0xd8a1e681u, 0xe7d3fbc8u,
+        0x21e1cde6u, 0xc33707d6u, 0xf4d50d87u, 0x455a14edu, 0xa9e3e905u, 0xfcefa3f8u, 0x676f02d9u, 0x8d2a4c8au,
+        0xfffa3942u, 0x8771f681u, 0x6d9d6122u, 0xfde5380cu, 0xa4beea44u, 0x4bdecfa9u, 0xf6bb4b60u, 0xbebfbc70u,
+        0x289b7ec6u, 0xeaa127fau, 0xd4ef3085u, 0x04881d05u, 0xd9d4d039u, 0xe6db99e5u, 0x1fa27cf8u, 0xc4ac5665u,
+        0xf4292244u, 0x432aff97u, 0xab9423a7u, 0xfc93a039u, 0x655b59c3u, 0x8f0ccc92u, 0xffeff47du, 0x85845dd1u,
+        0x6fa87e4fu, 0xfe2ce6e0u, 0xa3014314u, 0x4e0811a1u, 0xf7537e82u, 0xbd3af235u, 0x2ad7d2bbu, 0xeb86d391u,
+    };
+    static const uint8_t shift[4][4] = { { 7, 12, 17, 22 }, { 5, 9, 14, 20 }, { 4, 11, 16, 23 }, { 6, 10, 15, 21 } };
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
+    for (unsigned i = 0; i < 64u; i++) {
+        uint32_t f;
+        unsigned g;
+        switch (i / 16u) {
+            case 0u: f = (b & c) | (~b & d); g = i; break;
+            case 1u: f = (b & d) | (c & ~d); g = (5u * i + 1u) % 16u; break;
+            case 2u: f = b ^ c ^ d; g = (3u * i + 5u) % 16u; break;
+            default: f = c ^ (b | ~d); g = (7u * i) % 16u; break;
+        }
+        const uint32_t x = (uint32_t)p[4u * g] | ((uint32_t)p[4u * g + 1u] << 8) |
+                           ((uint32_t)p[4u * g + 2u] << 16) | ((uint32_t)p[4u * g + 3u] << 24);
+        const uint32_t next = b + rotl32(a + f + x + t[i], shift[i / 16u][i % 4u]);
+        a = d; d = c; c = b; b = next;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+}
+
+static void sha1_block(uint32_t h[5], const uint8_t *p) {
+    static const uint32_t k[4] = { 0x5a827999u, 0x6ed9eba1u, 0x8f1bbcdcu, 0xca62c1d6u };
+    uint32_t w[80];
+    for (unsigned i = 0; i < 16u; i++)
+        w[i] = ((uint32_t)p[4u * i] << 24) | ((uint32_t)p[4u * i + 1u] << 16) |
+               ((uint32_t)p[4u * i + 2u] << 8) | (uint32_t)p[4u * i + 3u];
+    for (unsigned i = 16u; i < 80u; i++) w[i] = rotl32(w[i - 3u] ^ w[i - 8u] ^ w[i - 14u] ^ w[i - 16u], 1u);
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+    for (unsigned i = 0; i < 80u; i++) {
+        const unsigned round = i / 20u;
+        const uint32_t f = round == 0u ? ((b & c) | (~b & d)) :
+                           round == 2u ? ((b & c) | (b & d) | (c & d)) : (b ^ c ^ d);
+        const uint32_t next = rotl32(a, 5u) + f + e + w[i] + k[round];
+        e = d; d = c; c = rotl32(b, 30u); b = a; a = next;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
+}
+
+static void utils_hash_init(UtilsHash *ctx, int sha1) {
+    memset(ctx, 0, sizeof *ctx);
+    ctx->h[0] = 0x67452301u; ctx->h[1] = 0xefcdab89u; ctx->h[2] = 0x98badcfeu; ctx->h[3] = 0x10325476u;
+    ctx->h[4] = 0xc3d2e1f0u;
+    ctx->sha1 = sha1;
+}
+
+static void utils_hash_bytes(UtilsHash *ctx, const uint8_t *data, uint32_t size) {
+    ctx->total += size;
+    while (size) {
+        if (ctx->sha1 && ctx->fill == 0u && size >= UTILS_HASH_BLOCK) {
+            sha1_block(ctx->h, data);
+            data += UTILS_HASH_BLOCK; size -= UTILS_HASH_BLOCK;
+            continue;
+        }
+        uint32_t take = UTILS_HASH_BLOCK - ctx->fill;
+        if (take > size) take = size;
+        memcpy(ctx->buf + ctx->fill, data, take);
+        ctx->fill += take; data += take; size -= take;
+        if (ctx->fill == UTILS_HASH_BLOCK) {
+            if (ctx->sha1) sha1_block(ctx->h, ctx->buf);
+            else md5_block(ctx->h, ctx->buf);
+            ctx->fill = 0u;
+        }
+    }
+}
+
+static uint32_t utils_hash_finish(UtilsHash ctx, uint8_t digest[20]) {
+    const uint64_t bits = ctx.total * 8u;
+    const uint32_t words = ctx.sha1 ? 5u : 4u;
+    uint8_t tail[UTILS_HASH_BLOCK + 8u] = { 0x80u };
+    const uint32_t pad = (ctx.fill < 56u ? 56u : 120u) - ctx.fill;
+    for (unsigned i = 0; i < 8u; i++) tail[pad + i] = (uint8_t)(bits >> (ctx.sha1 ? 56u - 8u * i : 8u * i));
+    utils_hash_bytes(&ctx, tail, pad + 8u);
+    for (uint32_t i = 0; i < words * 4u; i++)
+        digest[i] = (uint8_t)(ctx.h[i / 4u] >> (ctx.sha1 ? 24u - 8u * (i % 4u) : 8u * (i % 4u)));
+    return words * 4u;
+}
+
+/* The guest's data in host-sized pieces; the whole span is checked before the first is read. */
+static int utils_hash_guest(UtilsHash *ctx, uint32_t data, uint32_t size) {
+    if (size && (!data || !sr_guest_span_readable(data, size))) return 0;
+    while (size) {
+        uint8_t piece[256];
+        const uint32_t n = size < sizeof piece ? size : (uint32_t)sizeof piece;
+        for (uint32_t i = 0; i < n; i++) piece[i] = MEM_R8(data + i);
+        utils_hash_bytes(ctx, piece, n);
+        data += n; size -= n;
+    }
+    return 1;
+}
+
+static uint32_t utils_hash_result(const char *name, const UtilsHash *ctx, uint32_t out) {
+    uint8_t digest[20];
+    const uint32_t n = utils_hash_finish(*ctx, digest);
+    if (!out || !sr_guest_span_writable(out, n))
+        return hle_unmodelled_stop(name, "with an unwritable digest 0x%08x is not measured", out);
+    for (uint32_t i = 0; i < n; i++) MEM_W8(out + i, digest[i]);
+    return 0u;
+}
+
+static uint32_t utils_hash_digest(CpuState *s, const char *name, int sha1) {
+    UtilsHash ctx;
+    utils_hash_init(&ctx, sha1);
+    if (!utils_hash_guest(&ctx, A0, A1))
+        return hle_unmodelled_stop(name, "with unreadable data 0x%08x, size 0x%x, is not measured", A0, A1);
+    return utils_hash_result(name, &ctx, A2);
+}
+
+static int utils_hash_load(uint32_t addr, int sha1, UtilsHash *ctx) {
+    if (!addr || !sr_guest_span_writable(addr, UTILS_HASH_CTX_BYTES)) return 0;
+    for (uint32_t i = 0; i < 5u; i++) ctx->h[i] = MEM_R32(addr + 4u * i);
+    ctx->fill = MEM_R32(addr + 20u);
+    ctx->total = (uint64_t)MEM_R32(addr + 24u) | ((uint64_t)MEM_R32(addr + 28u) << 32);
+    for (uint32_t i = 0; i < UTILS_HASH_BLOCK; i++) ctx->buf[i] = MEM_R8(addr + 32u + i);
+    ctx->sha1 = sha1;
+    return ctx->fill < UTILS_HASH_BLOCK;
+}
+
+static void utils_hash_store_header(uint32_t addr, const UtilsHash *ctx) {
+    for (uint32_t i = 0; i < (ctx->sha1 ? 5u : 4u); i++) MEM_W32(addr + 4u * i, ctx->h[i]);
+    MEM_W32(addr + 20u, ctx->fill);
+    MEM_W32(addr + 24u, (uint32_t)ctx->total);
+    MEM_W32(addr + 28u, (uint32_t)(ctx->total >> 32));
+}
+
+static uint32_t utils_hash_block_init(CpuState *s, const char *name, int sha1) {
+    UtilsHash ctx;
+    if (!A0 || !sr_guest_span_writable(A0, UTILS_HASH_CTX_BYTES))
+        return hle_unmodelled_stop(name, "with an unwritable context 0x%08x is not measured", A0);
+    utils_hash_init(&ctx, sha1);
+    utils_hash_store_header(A0, &ctx);
+    return 0u;
+}
+
+static uint32_t utils_hash_block_update(CpuState *s, const char *name, int sha1) {
+    UtilsHash ctx;
+    if (!utils_hash_load(A0, sha1, &ctx))
+        return hle_unmodelled_stop(name, "with a context 0x%08x that BlockInit did not fill is not measured", A0);
+    if (!utils_hash_guest(&ctx, A1, A2))
+        return hle_unmodelled_stop(name, "with unreadable data 0x%08x, size 0x%x, is not measured", A1, A2);
+    utils_hash_store_header(A0, &ctx);
+    for (uint32_t i = 0; i < UTILS_HASH_BLOCK; i++) MEM_W8(A0 + 32u + i, ctx.buf[i]);
+    return 0u;
+}
+
+static uint32_t utils_hash_block_result(CpuState *s, const char *name, int sha1) {
+    UtilsHash ctx;
+    if (!utils_hash_load(A0, sha1, &ctx))
+        return hle_unmodelled_stop(name, "with a context 0x%08x that BlockInit did not fill is not measured", A0);
+    return utils_hash_result(name, &ctx, A1);
+}
+
+static uint32_t h_UtilsMd5Digest(CpuState *s) { return utils_hash_digest(s, "sceKernelUtilsMd5Digest", 0); }
+static uint32_t h_UtilsMd5BlockInit(CpuState *s) { return utils_hash_block_init(s, "sceKernelUtilsMd5BlockInit", 0); }
+static uint32_t h_UtilsMd5BlockUpdate(CpuState *s) { return utils_hash_block_update(s, "sceKernelUtilsMd5BlockUpdate", 0); }
+static uint32_t h_UtilsMd5BlockResult(CpuState *s) { return utils_hash_block_result(s, "sceKernelUtilsMd5BlockResult", 0); }
+static uint32_t h_UtilsSha1Digest(CpuState *s) { return utils_hash_digest(s, "sceKernelUtilsSha1Digest", 1); }
+static uint32_t h_UtilsSha1BlockInit(CpuState *s) { return utils_hash_block_init(s, "sceKernelUtilsSha1BlockInit", 1); }
+static uint32_t h_UtilsSha1BlockUpdate(CpuState *s) { return utils_hash_block_update(s, "sceKernelUtilsSha1BlockUpdate", 1); }
+static uint32_t h_UtilsSha1BlockResult(CpuState *s) { return utils_hash_block_result(s, "sceKernelUtilsSha1BlockResult", 1); }
+
 /* General-purpose I/O pins (TD-24 batch 4). sceKernelSetGPO stores the
  * output latch; sceKernelGetGPI reads the input pins, which are always 0 on
  * retail PSP (see the previous registration comment). The two are independent
@@ -169,6 +364,14 @@ void hle_register_bulk_memory_kernel_utils(void) {
     sr_hle_register(0x10f3bb61, "memset", h_Memset);
     sr_hle_register(0x52df196c, "strlen", h_Strlen);
     sr_hle_register(0x1839852a, "sceKernelMemcpy", h_Memcpy);
+    sr_hle_register(0xc8186a58u, "sceKernelUtilsMd5Digest", h_UtilsMd5Digest);
+    sr_hle_register(0x9e5c5086u, "sceKernelUtilsMd5BlockInit", h_UtilsMd5BlockInit);
+    sr_hle_register(0x61e1e525u, "sceKernelUtilsMd5BlockUpdate", h_UtilsMd5BlockUpdate);
+    sr_hle_register(0xb8d24e78u, "sceKernelUtilsMd5BlockResult", h_UtilsMd5BlockResult);
+    sr_hle_register(0x840259f1u, "sceKernelUtilsSha1Digest", h_UtilsSha1Digest);
+    sr_hle_register(0xf8fcd5bau, "sceKernelUtilsSha1BlockInit", h_UtilsSha1BlockInit);
+    sr_hle_register(0x346f6da8u, "sceKernelUtilsSha1BlockUpdate", h_UtilsSha1BlockUpdate);
+    sr_hle_register(0x585f1c09u, "sceKernelUtilsSha1BlockResult", h_UtilsSha1BlockResult);
     sr_hle_register(0xc2145e80u, "snprintf", h_SysclibSnprintf);
 }
 

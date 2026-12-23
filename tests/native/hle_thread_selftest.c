@@ -27357,6 +27357,154 @@ static void test_rtc_tick_add_ticks_autotest(void) {
            "sceRtcTickAddTicks stops by name on a NULL or unmapped pointer and writes nothing");
 }
 
+static int rtct_date_is(uint16_t y, uint16_t mo, uint16_t d, uint16_t h, uint16_t mi, uint16_t sec, uint32_t us) {
+    return MEM_R16(RTCT_DATE) == y && MEM_R16(RTCT_DATE + 2u) == mo && MEM_R16(RTCT_DATE + 4u) == d &&
+           MEM_R16(RTCT_DATE + 6u) == h && MEM_R16(RTCT_DATE + 8u) == mi &&
+           MEM_R16(RTCT_DATE + 10u) == sec && MEM_R32(RTCT_DATE + 12u) == us;
+}
+
+/* The date conversions of #5680 against PSPAutotests tests/rtc/{convert,lookup,arithmetic}.expected
+ * (49ed32cd, recorded on a PSP). Before these handlers each import was unregistered. */
+static void test_rtc_date_conversions_autotest(void) {
+    enum {
+        NID_SET_TIME_T = 0x3a807cc8u, NID_SET_TIME64_T = 0x1909c99bu, NID_SET_DOS = 0xf006f264u,
+        NID_GET_DOS = 0x36075567u, NID_SET_WIN32 = 0x7ace4c04u, NID_COMPARE = 0x9ed0ae87u,
+        NID_LEAP = 0x42307a17u, NID_DAYS = 0x05ef322cu, NID_ADD_MONTHS = 0xdbf74f1bu,
+        NID_RFC2822 = 0xc663b3b9u, NID_RFC3339 = 0x0498fb3cu,
+    };
+    reset_fixture();
+    sr_hle_init();
+    char what[128];
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+
+    /* checkRtcSetTime_t */
+    static const struct { uint32_t nid; uint64_t time; uint16_t y, mo, d, h, mi, sec; uint32_t us; } set[] = {
+        { NID_SET_TIME_T, 0u, 1970, 1, 1, 0, 0, 0, 0 },
+        { NID_SET_TIME_T, 2006054656u, 2033, 7, 27, 5, 24, 16, 0 },
+        { NID_SET_TIME_T, 1348125135u, 2012, 9, 20, 7, 12, 15, 0 },
+        { NID_SET_TIME64_T, 0u, 1970, 1, 1, 0, 0, 0, 0 },
+        { NID_SET_TIME64_T, 1000000u, 1970, 1, 12, 13, 46, 40, 0 },
+        { NID_SET_TIME64_T, 62135596800ull, 3939, 1, 1, 0, 0, 0, 0 },
+        { NID_SET_TIME64_T, 62135596800000000ull, 26003, 1, 28, 1, 30, 30, 157312 },
+        /* checkRtcSetWin32FileTime */
+        { NID_SET_WIN32, 0u, 1601, 1, 1, 0, 0, 0, 0 },
+        { NID_SET_WIN32, 127779156600000010ull, 2005, 12, 1, 13, 1, 0, 1 },
+        /* checkRtcSetDosTime */
+        { NID_SET_DOS, 0u, 1980, 0, 0, 0, 0, 0, 0 },
+        { NID_SET_DOS, 100u, 1980, 0, 0, 0, 3, 8, 0 },
+        { NID_SET_DOS, 100000u, 1980, 0, 1, 16, 53, 0, 0 },
+        { NID_SET_DOS, 10000000u, 1980, 4, 24, 18, 52, 0, 0 },
+        { NID_SET_DOS, (uint32_t)62135596800000000ull, 2107, 9, 11, 24, 0, 0, 0 },
+    };
+    for (size_t i = 0; i < sizeof set / sizeof set[0]; i++) {
+        const uint32_t lo = (uint32_t)set[i].time, hi = (uint32_t)(set[i].time >> 32);
+        const int wide = set[i].nid == NID_SET_TIME64_T || set[i].nid == NID_SET_WIN32;
+        rtct_date(0xffffu, 0xffffu, 0xffffu, 0xffffu, 0xffffu, 0xffffu, 0xffffffffu);
+        snprintf(what, sizeof what, "convert.expected: NID 0x%08x with %llu returns 0 and the recorded date",
+                 (unsigned)set[i].nid, (unsigned long long)set[i].time);
+        expect(td24b_dispatch4(set[i].nid, RTCT_DATE, wide ? 0xdeadbeefu : lo, wide ? lo : 0u, wide ? hi : 0u) == 0u &&
+                   rtct_date_is(set[i].y, set[i].mo, set[i].d, set[i].h, set[i].mi, set[i].sec, set[i].us),
+               what);
+    }
+
+    /* checkRtcGetDosTime */
+    rtct_date(2107u, 9u, 11u, 24u, 0u, 0u, 0u);
+    MEM_W32(RTCT_OUT, 0u); MEM_W32(RTCT_OUT + 4u, 0xdeadbeefu);
+    expect(td24b_dispatch4(NID_GET_DOS, RTCT_DATE, RTCT_OUT, 0u, 0u) == 0u && MEM_R32(RTCT_OUT) == 4281057280u &&
+               MEM_R32(RTCT_OUT + 4u) == 0xdeadbeefu,
+           "sceRtcGetDosTime writes 4281057280 as one word for 2107-09-11 24:00:00");
+    MEM_W16(RTCT_DATE, 1979u);
+    expect(td24b_dispatch4(NID_GET_DOS, RTCT_DATE, RTCT_OUT, 0u, 0u) == 0xffffffffu, "sceRtcGetDosTime is -1 for 1979");
+    MEM_W16(RTCT_DATE, 2108u);
+    expect(td24b_dispatch4(NID_GET_DOS, RTCT_DATE, RTCT_OUT, 0u, 0u) == 0xffffffffu, "sceRtcGetDosTime is -1 for 2108");
+
+    /* checkRtcCompareTick */
+    static const struct { uint64_t a, b; uint32_t result; } cmp[] = {
+        { 62135596800000000ull, 500u, 1u }, { 62135596800000000ull, 62135596800000000ull, 0u },
+        { 500u, 62135596800000000ull, 0xffffffffu }, { 500u, 500u, 0u },
+    };
+    for (size_t i = 0; i < sizeof cmp / sizeof cmp[0]; i++) {
+        MEM_W32(RTCT_SRC, (uint32_t)cmp[i].a); MEM_W32(RTCT_SRC + 4u, (uint32_t)(cmp[i].a >> 32));
+        MEM_W32(RTCT_DST, (uint32_t)cmp[i].b); MEM_W32(RTCT_DST + 4u, (uint32_t)(cmp[i].b >> 32));
+        expect(td24b_dispatch4(NID_COMPARE, RTCT_SRC, RTCT_DST, 0u, 0u) == cmp[i].result,
+               "sceRtcCompareTick returns the recorded sign");
+    }
+
+    /* checkIsLeapYear and checkDaysInMonth; 1900 is PSP-SAFE-SCALAR-001's rtc-valid-feb-29-1900. */
+    static const uint16_t leap[] = { 1636, 1776, 1872, 1948, 2004, 2096 };
+    int leap_ok = td24b_dispatch4(NID_LEAP, 1900u, 0u, 0u, 0u) == 0u;
+    for (size_t i = 0; i < sizeof leap / sizeof leap[0]; i++)
+        if (td24b_dispatch4(NID_LEAP, leap[i], 0u, 0u, 0u) != 1u ||
+            td24b_dispatch4(NID_LEAP, leap[i] + 1u, 0u, 0u, 0u) != 0u) leap_ok = 0;
+    expect(leap_ok, "sceRtcIsLeapYear returns 1 for the six recorded leap years and 0 for the others");
+    expect(td24b_dispatch4(NID_DAYS, 2010u, 4u, 0u, 0u) == 30u && td24b_dispatch4(NID_DAYS, 2004u, 2u, 0u, 0u) == 29u &&
+               td24b_dispatch4(NID_DAYS, 2005u, 2u, 0u, 0u) == 28u,
+           "sceRtcGetDaysInMonth is 30 for April 2010 and follows the leap year in February");
+
+    /* checkRtcTickAddMonths; a result outside years 1..9999 leaves dest at 0x1337. */
+    static const struct { uint16_t y, mo, d; uint32_t us; long long months; uint16_t ry, rmo; } months[] = {
+        { 1970, 1, 1, 445, -2000, 1803, 5 }, { 1970, 1, 1, 445, 2000, 2136, 9 },
+        { 1970, 1, 1, 445, -62135596800000445ll, 0, 0 }, { 1970, 1, 1, 445, 62135596800000445ll, 0, 0 },
+        { 1, 2, 1, 0, -1, 1, 1 }, { 1, 2, 1, 0, -2, 0, 0 }, { 9999, 11, 1, 0, 1, 9999, 12 },
+        { 9999, 11, 1, 0, 2, 0, 0 }, { 1970, 1, 1, 445, 0, 1970, 1 }, { 1970, 1, 1, 445, -1, 1969, 12 },
+        { 1970, 1, 1, 445, 11, 1970, 12 }, { 1970, 1, 1, 445, 12, 1971, 1 },
+    };
+    for (size_t i = 0; i < sizeof months / sizeof months[0]; i++) {
+        rtct_date(months[i].y, months[i].mo, months[i].d, 0u, 0u, 0u, months[i].us);
+        (void)td24b_dispatch4(RTCT_NID_GET_TICK, RTCT_DATE, RTCT_SRC, 0u, 0u);
+        MEM_W32(RTCT_DST, 0x1337u); MEM_W32(RTCT_DST + 4u, 0u);
+        const uint32_t rc = td24b_dispatch4(NID_ADD_MONTHS, RTCT_DST, RTCT_SRC, (uint32_t)months[i].months, 0u);
+        const int kept = MEM_R32(RTCT_DST) == 0x1337u && MEM_R32(RTCT_DST + 4u) == 0u;
+        snprintf(what, sizeof what, "arithmetic.expected: sceRtcTickAddMonths by %lld", months[i].months);
+        expect(rc == 0u && (months[i].ry ? rtct_dst_is(months[i].ry, months[i].rmo, 1u, months[i].us) : kept), what);
+    }
+
+    /* checkRFC2822 and checkRFC3339, offset 0. */
+    static const struct { uint32_t nid; uint16_t y, mo, d, h; uint32_t us; const char *text; } text[] = {
+        { NID_RFC2822, 2012, 1, 30, 2, 900, "Mon, 30 Jan 2012 02:12:15 +0000" },
+        { NID_RFC2822, 2010, 9, 20, 7, 500, "Mon, 20 Sep 2010 07:12:15 +0000" },
+        { NID_RFC3339, 2012, 1, 30, 2, 900, "2012-01-30T02:12:15.00Z" },
+        { NID_RFC3339, 2010, 9, 20, 7, 500, "2010-09-20T07:12:15.00Z" },
+    };
+    for (size_t i = 0; i < sizeof text / sizeof text[0]; i++) {
+        rtct_date(text[i].y, text[i].mo, text[i].d, text[i].h, 12u, 15u, text[i].us);
+        (void)td24b_dispatch4(RTCT_NID_GET_TICK, RTCT_DATE, RTCT_SRC, 0u, 0u);
+        uint32_t rc = td24b_dispatch4(text[i].nid, RTCT_OUT, RTCT_SRC, 0u, 0u);
+        int same = rc == 0u;
+        for (size_t c = 0; same && c <= strlen(text[i].text); c++)
+            if (MEM_R8(RTCT_OUT + (uint32_t)c) != (uint8_t)text[i].text[c]) same = 0;
+        expect(same, text[i].text);
+    }
+    rt_capture_begin();
+    (void)td24b_dispatch4(NID_RFC3339, RTCT_OUT, RTCT_SRC, (uint32_t)-90, 0u);
+    const char *log = rt_capture_end();
+    static const char zone[] = "2010-09-20T05:42:15.00-01:30";
+    int zone_ok = strstr(log, "PPSSPP-derived, not PSP-measured") != NULL;
+    for (size_t c = 0; c < sizeof zone; c++) if (MEM_R8(RTCT_OUT + (uint32_t)c) != (uint8_t)zone[c]) zone_ok = 0;
+    expect(zone_ok, "sceRtcFormatRFC3339 moves the time by the offset and says that is PPSSPP-derived");
+    expect(sr_hle_test_unmodelled_stops() == stops, "no recorded row stops the run");
+
+    /* What no recording covers stops by name. */
+    rtct_date(2012u, 1u, 31u, 0u, 0u, 0u, 0u);
+    (void)td24b_dispatch4(RTCT_NID_GET_TICK, RTCT_DATE, RTCT_SRC, 0u, 0u);
+    MEM_W16(RTCT_DATE + 2u, 16u);
+    static const struct { uint32_t nid, a0, a1, a2, a3; } refused[] = {
+        { NID_SET_TIME_T, RTCT_DATE, 0x80000000u, 0u, 0u }, { NID_SET_TIME_T, 0u, 0u, 0u, 0u },
+        { NID_SET_TIME64_T, 0u, 0u, 0u, 0u }, { NID_SET_WIN32, RTCT_DATE, 0u, 0u, 0x80000000u },
+        { NID_SET_WIN32, 0u, 0u, 0u, 0u }, { NID_SET_DOS, 0u, 0u, 0u, 0u }, { NID_GET_DOS, RTCT_DATE, 0u, 0u, 0u },
+        { NID_GET_DOS, RTCT_DATE, RTCT_OUT, 0u, 0u }, { NID_COMPARE, 0u, RTCT_SRC, 0u, 0u },
+        { NID_LEAP, 0u, 0u, 0u, 0u }, { NID_DAYS, 2010u, 13u, 0u, 0u }, { NID_DAYS, 2010u, 0u, 0u, 0u },
+        { NID_ADD_MONTHS, RTCT_DST, RTCT_SRC, 1u, 0u }, { NID_ADD_MONTHS, 0u, RTCT_SRC, 2u, 0u },
+    };
+    for (size_t i = 0; i < sizeof refused / sizeof refused[0]; i++) {
+        const uint32_t before = sr_hle_test_unmodelled_stops();
+        (void)td24b_dispatch4(refused[i].nid, refused[i].a0, refused[i].a1, refused[i].a2, refused[i].a3);
+        snprintf(what, sizeof what, "NID 0x%08x stops by name on an unmeasured argument (row %u)",
+                 (unsigned)refused[i].nid, (unsigned)i);
+        expect(sr_hle_test_unmodelled_stops() == before + 1u, what);
+    }
+}
+
 /* sceRtcTickAddMinutes, sceRtcTickAddHours and sceRtcTickAddWeeks against PSPAutotests
  * tests/rtc/arithmetic.expected (f573fe8c, recorded on a PSP): the 8 fixed rows of each function,
  * each the autotest's own (its loop rows are not checked here). Minutes
@@ -60447,6 +60595,22 @@ static void test_kernel_import_sweep_memory_blocks_and_sdk_alias(void) {
     expect(sr_syscall(&cpu, NID_SCE_KERNEL_SET_COMPILED_SDK_VERSION_370) == 0u &&
                sr_hle_test_compiled_sdk_version() == sdk_version,
            "sceKernelSetCompiledSdkVersion370 updates shared SDK-version state");
+    /* pspautotests tests/misc/sdkver.expected (49ed32cd, recorded on a PSP): each Set returns 0 and
+     * sceKernelGetCompiledSdkVersion returns the number it was given (#5680). */
+    static const uint32_t set_nids[] = { 0x057e7380u /* 401_402 */, 0x7893f79au /* 507 */ };
+    static const uint32_t versions[] = { 0xffffffffu, 0u, 0x10u, 0x1000011u, 0x4010010u, 0x5070010u, 0x11111111u };
+    for (size_t i = 0; i < sizeof set_nids / sizeof set_nids[0]; i++) {
+        for (size_t j = 0; j < sizeof versions / sizeof versions[0]; j++) {
+            memset(&cpu, 0, sizeof(cpu));
+            cpu.r[4] = versions[j];
+            expect(sr_syscall(&cpu, set_nids[i]) == 0u && sr_hle_test_compiled_sdk_version() == versions[j] &&
+                       sr_syscall(&cpu, 0xfc114573u) == versions[j],
+                   "sceKernelSetCompiledSdkVersion401_402 and 507 return 0 and Get returns their number");
+        }
+    }
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = sdk_version;
+    (void)sr_syscall(&cpu, 0x057e7380u);
 }
 
 /* #4614: Gran Turismo holds more than 256 memory blocks at once, most of them small High blocks,
@@ -63279,6 +63443,198 @@ static void test_fpl_blocking_waits(void) {
     expect(MEM_R32(out2) == 0xfeedfaceu, "FPL: deleted pool writes no output pointer");
     sr_coro_destroy(w_del.tcb->coro); w_del.tcb->coro = NULL;
     s_cur = (int)(cur - s_tcb);
+}
+
+/* sceKernelCancelFpl and sceKernelCancelVpl against pspautotests tests/threads/{fpl,vpl}/cancel.expected
+ * (49ed32cd, recorded on a PSP): the waiters return WAIT_CANCEL with the output untouched, the timed one
+ * keeps the time it had left, and the pool keeps its allocations and serves the next caller (#5680). */
+static void test_pool_cancel_autotest(void) {
+    extern void sr_hle_test_partition_reset(void);
+    enum { NID_FPL_CANCEL = 0xa8aa591fu, NID_VPL_CANCEL = 0x1d371b8au, CANCELLED = 0x800201a9u, PRESET = 0xfeedfaceu };
+    const uint32_t held = FIXTURE_LOW_RAM(0x00271010u), count = FIXTURE_LOW_RAM(0x00271014u);
+    const uint32_t out = FIXTURE_LOW_RAM(0x00271018u), timeout = FIXTURE_LOW_RAM(0x00271020u);
+    for (int vpl = 0; vpl < 2; vpl++) {
+        const uint32_t nid = vpl ? NID_VPL_CANCEL : NID_FPL_CANCEL;
+        const uint32_t unknown = vpl ? VPL_UNKNOWN_ID_ERR : FPL_UNKNOWN_ID_ERR;
+        reset_fixture();
+        sr_hle_test_partition_reset();
+        sr_hle_init();
+        expect(sr_hle_test_is_registered(nid), vpl ? "sceKernelCancelVpl is registered" : "sceKernelCancelFpl is registered");
+        TCB *cur = fixture_thread(0x101u, TH_RUNNING, 32);
+        cur->started = 1;
+        s_cur = (int)(cur - s_tcb);
+
+        const uint32_t pool = vpl ? selftest_vpl_create(0x10000u) : selftest_fpl_create(0x100u, 1u);
+        MEM_W32(count, 1337u);
+        expect(td24b_dispatch4(nid, pool, count, 0u, 0u) == 0u && MEM_R32(count) == 0u,
+               "pool cancel: with no waiter it returns 0 and stores 0");
+        MEM_W32(count, 1337u);
+        expect(td24b_dispatch4(nid, pool, 0u, 0u, 0u) == 0u && MEM_R32(count) == 1337u,
+               "pool cancel: a NULL count is allowed");
+        expect(td24b_dispatch4(nid, 0u, count, 0u, 0u) == unknown && td24b_dispatch4(nid, 0xdeadbeefu, count, 0u, 0u) == unknown &&
+                   MEM_R32(count) == 1337u,
+               "pool cancel: id 0 and an invalid id are unknown and store nothing");
+        expect((vpl ? selftest_vpl_allocate(pool, 0x8000u, held, 0u) : selftest_fpl_allocate(pool, held, 0u)) == 0u,
+               "pool cancel: the main thread takes the pool");
+
+        SelftestPoolWaiterCtx w[2];
+        memset(w, 0, sizeof w);
+        for (int i = 0; i < 2; i++) {
+            w[i].uid = 0x130u + (uint32_t)i;
+            w[i].tcb = fixture_thread(w[i].uid, TH_READY, 32);
+            w[i].tcb->started = 1;
+            w[i].pool_uid = pool;
+            w[i].req_size = 0xc000u;
+            w[i].outptr = out + 4u * (uint32_t)i;
+            w[i].toptr = i ? timeout : 0u;
+            MEM_W32(w[i].outptr, PRESET);
+            w[i].tcb->coro = sr_coro_create(vpl ? selftest_vpl_waiter_fiber_body : selftest_fpl_waiter_fiber_body,
+                                            &w[i], (size_t)4 << 20);
+        }
+        MEM_W32(timeout, 10000u);
+        for (int i = 0; i < 2; i++) { s_cur = (int)(w[i].tcb - s_tcb); sr_coro_switch(w[i].tcb->coro); }
+        expect(w[0].tcb->state == TH_WAIT_OBJ && w[1].tcb->state == TH_WAIT_OBJ, "pool cancel: both waiters block");
+
+        s_cur = (int)(cur - s_tcb);
+        s_vtime_us += 1500u;
+        expect(td24b_dispatch4(nid, pool, count, 0u, 0u) == 0u && MEM_R32(count) == 2u,
+               "pool cancel: it returns 0 and stores two waiters");
+        MEM_W32(count, 1337u);
+        expect(td24b_dispatch4(nid, pool, count, 0u, 0u) == 0u && MEM_R32(count) == 0u,
+               "pool cancel: the pool has no waiter left before the threads run");
+        /* The held block comes back before a cancelled thread runs: it stays free. */
+        expect((vpl ? selftest_vpl_free(pool, MEM_R32(held)) : selftest_fpl_free(pool, MEM_R32(held))) == 0u,
+               "pool cancel: the allocation is still there to free");
+        for (int i = 0; i < 2; i++) {
+            s_cur = (int)(w[i].tcb - s_tcb);
+            sr_coro_switch(w[i].tcb->coro);
+            expect(w[i].returned == 1 && w[i].ret == CANCELLED && MEM_R32(w[i].outptr) == PRESET,
+                   "pool cancel: a waiter returns WAIT_CANCEL and writes no address");
+            sr_coro_destroy(w[i].tcb->coro);
+            w[i].tcb->coro = NULL;
+        }
+        if (!vpl)
+            expect(MEM_R32(timeout) / 1000u == 8u, "FPL cancel: a 10000 us wait has 8 ms left, as recorded");
+        s_cur = (int)(cur - s_tcb);
+        expect((vpl ? selftest_vpl_allocate(pool, 0xc000u, held, 0u) : selftest_fpl_allocate(pool, held, 0u)) == 0u,
+               "pool cancel: the pool serves the next allocation");
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        (void)td24b_dispatch4(nid, pool, 0xfffffff0u, 0u, 0u);
+        expect(sr_hle_test_unmodelled_stops() == stops + 1u, "pool cancel: an unmapped count stops by name");
+        expect((vpl ? selftest_vpl_delete(pool) : selftest_fpl_delete(pool)) == 0u &&
+                   td24b_dispatch4(nid, pool, 0u, 0u, 0u) == unknown,
+               "pool cancel: a deleted pool is unknown");
+    }
+}
+
+/* sceKernelGetThreadmanIdType: pspautotests tests/threads/threads/threadmanidtype.expected (49ed32cd,
+ * recorded on a PSP) for a thread and for what is no ThreadMan object; the other classes are the
+ * numbers of the PSPSDK's SceKernelIdListType. */
+static void test_threadman_id_type(void) {
+    extern void sr_hle_test_partition_reset(void);
+    enum { NID_ID_TYPE = 0x57cf62ddu, NOT_FOUND = 0x800200d2u };
+    reset_fixture();
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    TCB *cur = fixture_thread(0x101u, TH_RUNNING, 32);
+    TCB *dormant = fixture_thread(0x102u, TH_DORMANT, 32);
+    s_cur = (int)(cur - s_tcb);
+    expect(td24b_dispatch4(NID_ID_TYPE, cur->uid, 0u, 0u, 0u) == 1u &&
+               td24b_dispatch4(NID_ID_TYPE, dormant->uid, 0u, 0u, 0u) == 1u,
+           "sceKernelGetThreadmanIdType is 1 for a running and a dormant thread");
+    const uint32_t dormant_uid = dormant->uid;
+    dormant->deleted = 1;
+    const uint32_t block = td24b_dispatch4(0x237dbd4fu, 2u, FPL_NAMEBUF, 0u, 0x100u);
+    expect(td24b_dispatch4(NID_ID_TYPE, dormant_uid, 0u, 0u, 0u) == NOT_FOUND &&
+               td24b_dispatch4(NID_ID_TYPE, 0u, 0u, 0u, 0u) == NOT_FOUND &&
+               td24b_dispatch4(NID_ID_TYPE, 1u, 0u, 0u, 0u) == NOT_FOUND &&
+               td24b_dispatch4(NID_ID_TYPE, 0xffffffffu, 0u, 0u, 0u) == NOT_FOUND &&
+               td24b_dispatch4(NID_ID_TYPE, block, 0u, 0u, 0u) == NOT_FOUND,
+           "sceKernelGetThreadmanIdType is 0x800200d2 for a deleted thread, 0, 1, -1 and a partition block");
+    const uint32_t vpl = selftest_vpl_create(0x1000u), fpl = selftest_fpl_create(0x100u, 1u), mbx = selftest_mbx_create(0u);
+    expect(td24b_dispatch4(NID_ID_TYPE, mbx, 0u, 0u, 0u) == 4u && td24b_dispatch4(NID_ID_TYPE, vpl, 0u, 0u, 0u) == 5u &&
+               td24b_dispatch4(NID_ID_TYPE, fpl, 0u, 0u, 0u) == 6u,
+           "a mailbox is 4, a VPL 5 and an FPL 6, as the PSPSDK numbers them");
+    (void)selftest_vpl_delete(vpl);
+    expect(td24b_dispatch4(NID_ID_TYPE, vpl, 0u, 0u, 0u) == NOT_FOUND, "a deleted VPL has no type");
+}
+
+/* The MD5 and SHA-1 utilities against pspautotests tests/hash/{md5ctx,sha1ctx}.expected (49ed32cd,
+ * recorded on a PSP): the digests of the test's text and of its first half, the context words after
+ * init, after 64 bytes and after 5 more, and two contexts interleaved (#5680). */
+static int utils_hash_is(uint32_t addr, const char *hex) {
+    for (uint32_t i = 0; hex[2u * i]; i++) {
+        unsigned byte = 0;
+        if (sscanf(hex + 2u * i, "%2x", &byte) != 1 || MEM_R8(addr + i) != byte) return 0;
+    }
+    return 1;
+}
+
+static int utils_words_are(uint32_t addr, const uint32_t want[8]) {
+    for (uint32_t i = 0; i < 8u; i++) if (MEM_R32(addr + 4u * i) != want[i]) return 0;
+    return 1;
+}
+
+static void test_utils_hash_autotest(void) {
+    static const char text[] =
+        "Lorem ipsum dolor sit amet, consectetur adipisicing elit, sed do eiusmod tempor incididunt "
+        "ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation.";
+    static const struct {
+        const char *name, *whole, *half;
+        uint32_t digest, init, update, result, digest_bytes;
+        uint32_t words[3][8];
+    } fn[2] = {
+        { "MD5", "5c2cb4d92a89056f07e6ddda4e0e2120", "b08792c1ed6c9b29e05b1c5be22c7cd9",
+          0xc8186a58u, 0x9e5c5086u, 0x61e1e525u, 0xb8d24e78u, 16u,
+          { { 0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u, 0xccccccccu, 0u, 0u, 0u },
+            { 0x632d18d4u, 0xcd1caeb8u, 0x858dcfd6u, 0x0a939a01u, 0xccccccccu, 0u, 0x40u, 0u },
+            { 0x632d18d4u, 0xcd1caeb8u, 0x858dcfd6u, 0x0a939a01u, 0xccccccccu, 5u, 0x45u, 0u } } },
+        { "SHA-1", "1d826d475c52e3168a5a738ca89e08088c054fab", "83619475ec2d75a697e1196b3bb6c3a7e32be92f",
+          0x840259f1u, 0xf8fcd5bau, 0x346f6da8u, 0x585f1c09u, 20u,
+          { { 0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u, 0xc3d2e1f0u, 0u, 0u, 0u },
+            { 0x2de4077eu, 0x7f8b726bu, 0xdab000dbu, 0x4331928cu, 0x5f7e11bdu, 0u, 0x40u, 0u },
+            { 0x2de4077eu, 0x7f8b726bu, 0xdab000dbu, 0x4331928cu, 0x5f7e11bdu, 5u, 0x45u, 0u } } },
+    };
+    const uint32_t data = FIXTURE_LOW_RAM(0x00271000u), out = data + 0x200u, a = data + 0x300u, b = data + 0x400u;
+    const uint32_t len = (uint32_t)sizeof text - 1u, half = len / 2u;
+    reset_fixture();
+    sr_hle_init();
+    for (int f = 0; f < 2; f++) {
+        char what[128];
+#define HASH_EXPECT(cond, msg) do { snprintf(what, sizeof what, "%s: %s", fn[f].name, msg); expect((cond), what); } while (0)
+        fd_guest_copy(data, text, sizeof text);
+        for (uint32_t i = 0; i < 0x100u; i++) { MEM_W8(out + i, 0xccu); MEM_W8(a + i, 0xccu); MEM_W8(b + i, 0xccu); }
+        HASH_EXPECT(td24b_dispatch4(fn[f].digest, data, len, out, 0u) == 0u && utils_hash_is(out, fn[f].whole) &&
+                        MEM_R8(out + fn[f].digest_bytes) == 0xccu, "the one-shot digest is the recorded one");
+        HASH_EXPECT(td24b_dispatch4(fn[f].init, a, 0u, 0u, 0u) == 0u && utils_words_are(a, fn[f].words[0]) &&
+                        MEM_R32(a + 32u) == 0xccccccccu, "BlockInit writes the first 32 bytes as recorded");
+        (void)td24b_dispatch4(fn[f].update, a, data, 64u, 0u);
+        HASH_EXPECT(utils_words_are(a, fn[f].words[1]) &&
+                        (MEM_R32(a + 32u) == 0xccccccccu) == (f == 1) && MEM_R32(a + 96u) == 0xccccccccu,
+                    "after 64 bytes the header is as recorded, and only MD5 went through the buffer");
+        (void)td24b_dispatch4(fn[f].update, a, data + 64u, 5u, 0u);
+        HASH_EXPECT(utils_words_are(a, fn[f].words[2]) && MEM_R32(a + 32u) == MEM_R32(data + 64u),
+                    "after 5 more bytes they wait at offset 32");
+        (void)td24b_dispatch4(fn[f].init, a, 0u, 0u, 0u);
+        (void)td24b_dispatch4(fn[f].init, b, 0u, 0u, 0u);
+        (void)td24b_dispatch4(fn[f].update, a, data, half, 0u);
+        (void)td24b_dispatch4(fn[f].update, b, data, half, 0u);
+        (void)td24b_dispatch4(fn[f].update, a, data + half, len - half, 0u);
+        HASH_EXPECT(td24b_dispatch4(fn[f].result, b, out, 0u, 0u) == 0u && utils_hash_is(out, fn[f].half),
+                    "an interleaved context gives the first half's digest");
+        HASH_EXPECT(td24b_dispatch4(fn[f].result, a, out, 0u, 0u) == 0u && utils_hash_is(out, fn[f].whole),
+                    "the other interleaved context gives the whole text's digest");
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        MEM_W32(b + 20u, 64u);
+        (void)td24b_dispatch4(fn[f].digest, 0u, 4u, out, 0u);
+        (void)td24b_dispatch4(fn[f].digest, data, len, 0u, 0u);
+        (void)td24b_dispatch4(fn[f].init, 0u, 0u, 0u, 0u);
+        (void)td24b_dispatch4(fn[f].update, b, data, 1u, 0u);
+        (void)td24b_dispatch4(fn[f].update, a, 0xfffffff0u, 64u, 0u);
+        (void)td24b_dispatch4(fn[f].result, a, 0u, 0u, 0u);
+        HASH_EXPECT(sr_hle_test_unmodelled_stops() == stops + 6u, "a bad pointer or context stops by name");
+#undef HASH_EXPECT
+    }
 }
 
 /* One sceIo* call on a descriptor argument through the production dispatch. a1 and a2 are the
@@ -79101,6 +79457,19 @@ static void test_vtimer_time_wide_and_setters(void) {
                vt_time_of(vt, "GetVTimerTime agrees") == 5000u,
            "GetVTimerTimeWide holds 5000 once stopped, the value GetVTimerTime writes");
 
+    /* getbase "Objects (wide)" and "Running (wide)" (49ed32cd): the time at Start while running, 0 when
+     * stopped, -1 for uid 0, an invalid and a deleted uid. */
+    enum { NID_VT_GET_BASE_WIDE = 0xb7c18b77u };
+    expect(vt_call64(NID_VT_GET_BASE_WIDE, vt, 0u) == 0u && vt_call64(NID_VT_GET_BASE_WIDE, 0u, 0u) == UINT64_MAX &&
+               vt_call64(NID_VT_GET_BASE_WIDE, 0xdeadbeefu, 0u) == UINT64_MAX &&
+               vt_call64(NID_VT_GET_BASE_WIDE, gone, 0u) == UINT64_MAX,
+           "GetVTimerBaseWide is 0 on a stopped timer and -1 for uid 0, an invalid and a deleted uid");
+    s_vtime_us = 0x123456789ull;
+    expect(vt_call(NID_VT_START, vt, 0u) == 0u && vt_call64(NID_VT_GET_BASE_WIDE, vt, 0u) == vt_system_time_wide(),
+           "GetVTimerBaseWide is the system time at Start, high word included");
+    expect(vt_call(NID_VT_STOP, vt, 0u) == 1u && vt_call64(NID_VT_GET_BASE_WIDE, vt, 0u) == 0u,
+           "GetVTimerBaseWide is 0 again after a stop");
+
     /* settime "Values (wide)": each Set returns the previous time, all 64 bits. */
     expect(vt_call64(NID_VT_SET_TIME_WIDE, vt, 1u) == 5000u, "SetVTimerTimeWide returns the time held before");
     expect(vt_call64(NID_VT_SET_TIME_WIDE, vt, 0x1234567890123ull) == 1u,
@@ -84608,6 +84977,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_rtc_tick_add_day_of_week_check_valid_autotest();
     test_psp_measured_safe_scalar_rtc_20261117();
     test_rtc_tick_add_ticks_autotest();
+    test_rtc_date_conversions_autotest();
     test_rtc_tick_add_minutes_hours_weeks_autotest();
     test_imports_20261102_measured_contracts();
     test_psp_measured_umd_state_20261024();
@@ -84825,6 +85195,9 @@ static int hle_selftest_main(int argc, char **argv) {
     test_query_module_info_answers_main_module_record();
     test_fpl_delete_releases_partition();
     test_fpl_blocking_waits();
+    test_pool_cancel_autotest();
+    test_threadman_id_type();
+    test_utils_hash_autotest();
     test_vpl_nonblocking_roundtrip();
     test_vpl_block_count_bounded_by_pool_size();
     test_tlspl_lifecycle_and_thread_isolation();

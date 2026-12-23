@@ -68,6 +68,12 @@
     "refusal_error": "0x80010086",
     "status": "controlled_unsupported"
   },
+  "0x0498fb3c": {
+    "classification": "dedicated",
+    "handler": "h_RtcFormatRFC3339",
+    "name": "sceRtcFormatRFC3339",
+    "status": "partial"
+  },
   "0x04b7766e": {
     "classification": "dedicated",
     "handler": "h_PowerRegisterCallback",
@@ -92,10 +98,22 @@
     "name": "sceMpegAvcCopyYCbCr",
     "status": "partial"
   },
+  "0x057e7380": {
+    "classification": "dedicated",
+    "handler": "h_SetCompiledSdkVersion",
+    "name": "sceKernelSetCompiledSdkVersion401_402",
+    "status": "complete"
+  },
   "0x05db22ce": {
     "classification": "dedicated",
     "handler": "h_GeUnsetCallback",
     "name": "sceGeUnsetCallback",
+    "status": "partial"
+  },
+  "0x05ef322c": {
+    "classification": "dedicated",
+    "handler": "h_RtcGetDaysInMonth",
+    "name": "sceRtcGetDaysInMonth",
     "status": "partial"
   },
   "0x06a70004": {
@@ -426,6 +444,12 @@
     "name": "sceKernelMemcpy",
     "status": "partial"
   },
+  "0x1909c99b": {
+    "classification": "dedicated",
+    "handler": "h_RtcSetTime64_t",
+    "name": "sceRtcSetTime64_t",
+    "status": "partial"
+  },
   "0x191cdeff": {
     "classification": "controlled_unsupported",
     "handler": "h_ControlledUnsupported",
@@ -461,6 +485,12 @@
     "classification": "dedicated",
     "handler": "h_GeListEnQueueHead",
     "name": "sceGeListEnQueueHead",
+    "status": "partial"
+  },
+  "0x1d371b8a": {
+    "classification": "dedicated",
+    "handler": "h_CancelVpl",
+    "name": "sceKernelCancelVpl",
     "status": "partial"
   },
   "0x1d8a762e": {
@@ -686,6 +716,12 @@
     "classification": "dedicated",
     "handler": "h_FontGetNumFontList",
     "name": "sceFontGetNumFontList",
+    "status": "partial"
+  },
+  "0x27f98543": {
+    "classification": "dedicated",
+    "handler": "h_RtcFormatRFC3339Local",
+    "name": "sceRtcFormatRFC3339LocalTime",
     "status": "partial"
   },
   "0x281928a9": {
@@ -935,6 +971,12 @@
     "name": "sceNetAdhocctlDisconnect",
     "status": "unreviewed"
   },
+  "0x346f6da8": {
+    "classification": "dedicated",
+    "handler": "h_UtilsSha1BlockUpdate",
+    "name": "sceKernelUtilsSha1BlockUpdate",
+    "status": "partial"
+  },
   "0x34885e0d": {
     "classification": "dedicated",
     "handler": "h_RtcConvertUtcToLocal",
@@ -1005,6 +1047,12 @@
     "classification": "dedicated",
     "handler": "h_IoWaitAsyncCB",
     "name": "sceIoWaitAsyncCB",
+    "status": "partial"
+  },
+  "0x36075567": {
+    "classification": "dedicated",
+    "handler": "h_RtcGetDosTime",
+    "name": "sceRtcGetDosTime",
     "status": "partial"
   },
   "0x362a956b": {
@@ -1101,6 +1149,12 @@
     "classification": "dedicated",
     "handler": "h_CtrlPeekBufferPositive",
     "name": "sceCtrlPeekBufferPositive",
+    "status": "partial"
+  },
+  "0x3a807cc8": {
+    "classification": "dedicated",
+    "handler": "h_RtcSetTime_t",
+    "name": "sceRtcSetTime_t",
     "status": "partial"
   },
   "0x3ad58b8c": {
@@ -1234,6 +1288,12 @@
     "classification": "dedicated",
     "handler": "h_NetAdhocMatchingGetPoolMaxAlloc",
     "name": "sceNetAdhocMatchingGetPoolMaxAlloc",
+    "status": "partial"
+  },
+  "0x42307a17": {
+    "classification": "dedicated",
+    "handler": "h_RtcIsLeapYear",
+    "name": "sceRtcIsLeapYear",
     "status": "partial"
   },
   "0x42560f23": {
@@ -1593,11 +1653,23 @@
     "name": "sceRtcGetDayOfWeek",
     "status": "partial"
   },
+  "0x57cf62dd": {
+    "classification": "dedicated",
+    "handler": "h_GetThreadmanIdType",
+    "name": "sceKernelGetThreadmanIdType",
+    "status": "partial"
+  },
   "0x57fcb733": {
     "classification": "dedicated",
     "handler": "h_FontOpenUserFile",
     "name": "sceFontOpenUserFile",
     "status": "unreviewed"
+  },
+  "0x585f1c09": {
+    "classification": "dedicated",
+    "handler": "h_UtilsSha1BlockResult",
+    "name": "sceKernelUtilsSha1BlockResult",
+    "status": "partial"
   },
   "0x58b1f937": {
     "classification": "dedicated",
@@ -1754,6 +1826,12 @@
     "classification": "dedicated",
     "handler": "h_DmacMemcpy",
     "name": "sceDmacMemcpy",
+    "status": "partial"
+  },
+  "0x61e1e525": {
+    "classification": "dedicated",
+    "handler": "h_UtilsMd5BlockUpdate",
+    "name": "sceKernelUtilsMd5BlockUpdate",
     "status": "partial"
   },
   "0x61eb33f5": {
@@ -2154,6 +2232,12 @@
     "name": "__sceSasSetPause",
     "status": "unreviewed"
   },
+  "0x7893f79a": {
+    "classification": "dedicated",
+    "handler": "h_SetCompiledSdkVersion",
+    "name": "sceKernelSetCompiledSdkVersion507",
+    "status": "complete"
+  },
   "0x7945ecda": {
     "classification": "dedicated",
     "handler": "h_NetAdhocMatchingTerm",
@@ -2182,6 +2266,12 @@
     "classification": "dedicated",
     "handler": "h_MpegBaseYCrCbCopy",
     "name": "sceMpegBaseYCrCbCopy",
+    "status": "partial"
+  },
+  "0x7ace4c04": {
+    "classification": "dedicated",
+    "handler": "h_RtcSetWin32FileTime",
+    "name": "sceRtcSetWin32FileTime",
     "status": "partial"
   },
   "0x7c0dc2a0": {
@@ -2322,6 +2412,12 @@
     "handler": "h_AtracGetSecondBufferInfo",
     "name": "sceAtracGetSecondBufferInfo",
     "status": "unreviewed"
+  },
+  "0x840259f1": {
+    "classification": "dedicated",
+    "handler": "h_UtilsSha1Digest",
+    "name": "sceKernelUtilsSha1Digest",
+    "status": "partial"
   },
   "0x840e8133": {
     "classification": "dedicated",
@@ -2778,10 +2874,22 @@
     "name": "sceNetAdhocPtpAccept",
     "status": "partial"
   },
+  "0x9e5c5086": {
+    "classification": "dedicated",
+    "handler": "h_UtilsMd5BlockInit",
+    "name": "sceKernelUtilsMd5BlockInit",
+    "status": "partial"
+  },
   "0x9ec3676a": {
     "classification": "dedicated",
     "handler": "h_SasSetADSRmode",
     "name": "__sceSasSetADSRmode",
+    "status": "partial"
+  },
+  "0x9ed0ae87": {
+    "classification": "dedicated",
+    "handler": "h_RtcCompareTick",
+    "name": "sceRtcCompareTick",
     "status": "partial"
   },
   "0x9f9b46b9": {
@@ -2979,6 +3087,12 @@
     "handler": "h_PowerCheckWlanCoexistenceClock",
     "name": "scePowerCheckWlanCoexistenceClock",
     "status": "stub"
+  },
+  "0xa8aa591f": {
+    "classification": "dedicated",
+    "handler": "h_CancelFpl",
+    "name": "sceKernelCancelFpl",
+    "status": "partial"
   },
   "0xa8e8c846": {
     "classification": "dedicated",
@@ -3215,6 +3329,12 @@
     "name": "sceGeEdramSetAddrTranslation",
     "status": "partial"
   },
+  "0xb7c18b77": {
+    "classification": "dedicated",
+    "handler": "h_GetVTimerBaseWide",
+    "name": "sceKernelGetVTimerBaseWide",
+    "status": "partial"
+  },
   "0xb7d098c6": {
     "classification": "dedicated",
     "handler": "h_CreateMutex",
@@ -3237,6 +3357,12 @@
     "classification": "dedicated",
     "handler": "h_IoChstat",
     "name": "sceIoChstat",
+    "status": "partial"
+  },
+  "0xb8d24e78": {
+    "classification": "dedicated",
+    "handler": "h_UtilsMd5BlockResult",
+    "name": "sceKernelUtilsMd5BlockResult",
     "status": "partial"
   },
   "0xb8d7b3fb": {
@@ -3455,6 +3581,12 @@
     "name": "sceUtilityLoadAvModule",
     "status": "unreviewed"
   },
+  "0xc663b3b9": {
+    "classification": "dedicated",
+    "handler": "h_RtcFormatRFC2822",
+    "name": "sceRtcFormatRFC2822",
+    "status": "partial"
+  },
   "0xc68d9437": {
     "classification": "dedicated",
     "handler": "h_StartVTimer",
@@ -3471,6 +3603,12 @@
     "classification": "dedicated",
     "handler": "h_NetAdhocGetPdpStat",
     "name": "sceNetAdhocGetPdpStat",
+    "status": "partial"
+  },
+  "0xc8186a58": {
+    "classification": "dedicated",
+    "handler": "h_UtilsMd5Digest",
+    "name": "sceKernelUtilsMd5Digest",
     "status": "partial"
   },
   "0xc8cd158c": {
@@ -3788,6 +3926,12 @@
     "handler": "h_DisplayGetFramePerSec",
     "name": "sceDisplayGetFramePerSec",
     "status": "complete"
+  },
+  "0xdbf74f1b": {
+    "classification": "dedicated",
+    "handler": "h_RtcTickAddMonths",
+    "name": "sceRtcTickAddMonths",
+    "status": "partial"
   },
   "0xdc692ee3": {
     "classification": "dedicated",
@@ -4137,6 +4281,12 @@
     "name": "sceUtilityGameSharingShutdownStart",
     "status": "partial"
   },
+  "0xf006f264": {
+    "classification": "dedicated",
+    "handler": "h_RtcSetDosTime",
+    "name": "sceRtcSetDosTime",
+    "status": "partial"
+  },
   "0xf0a26395": {
     "classification": "dedicated",
     "handler": "h_GetModuleId",
@@ -4300,6 +4450,12 @@
     "name": "sceFontPixelToPointV",
     "status": "partial"
   },
+  "0xf8fcd5ba": {
+    "classification": "dedicated",
+    "handler": "h_UtilsSha1BlockInit",
+    "name": "sceKernelUtilsSha1BlockInit",
+    "status": "partial"
+  },
   "0xf919f628": {
     "classification": "dedicated",
     "handler": "h_TotalFreeMemSize",
@@ -4374,6 +4530,12 @@
     "handler": "h_ReceiveMsgPipeCB",
     "name": "sceKernelReceiveMsgPipeCB",
     "status": "unreviewed"
+  },
+  "0xfc114573": {
+    "classification": "dedicated",
+    "handler": "h_GetCompiledSdkVersion",
+    "name": "sceKernelGetCompiledSdkVersion",
+    "status": "partial"
   },
   "0xfc6fc07b": {
     "classification": "dedicated",
