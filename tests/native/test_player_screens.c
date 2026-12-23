@@ -413,6 +413,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_SETTINGS_UPDATES, FLOW_SETTINGS_UPDATE_FAILED,
                FLOW_SETTINGS_UPDATE_NO_KEY, FLOW_SETTINGS_UPDATE_REFUSED,
                FLOW_SETTINGS_UPDATE_DISTRUSTED, FLOW_SETTINGS_UPDATE_AGAIN,
+               FLOW_SETTINGS_UPDATE_INSTALL_FAILED,
                FLOW_SETTINGS_ACCESSIBILITY, FLOW_SETTINGS_ACE, FLOW_SETTINGS_ACE_OFF,
                FLOW_SETTINGS_ACE_TITLE,
                FLOW_SETTINGS_REPORT, FLOW_SETTINGS_REPORT_NO_PYTHON, FLOW_SETTINGS_REFRESH,
@@ -660,6 +661,8 @@ static const DistrustedUpdate k_distrusted[] = {
      "The release's checksum file and GitHub's own checksum for the download don't match, so Nakagawa "
      "didn't download it. Try again later."}};
 static const DistrustedUpdate *g_update_distrusted;
+/* FLOW_SETTINGS_UPDATE_INSTALL_FAILED with a download that changed or is gone. */
+static bool g_update_download_gone = false;
 static const char k_no_fonts_summary[] =
     "None of the 18 PSP fonts is your PSP's original yet, so games show a stand-in that looks different.";
 
@@ -710,7 +713,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
             ? PLAYER_UI_SETTINGS_PAGE_PROBLEM_REPORT
         : which == FLOW_SETTINGS_UPDATES || which == FLOW_SETTINGS_UPDATE_FAILED ||
           which == FLOW_SETTINGS_UPDATE_NO_KEY || which == FLOW_SETTINGS_UPDATE_REFUSED ||
-          which == FLOW_SETTINGS_UPDATE_DISTRUSTED || which == FLOW_SETTINGS_UPDATE_AGAIN
+          which == FLOW_SETTINGS_UPDATE_DISTRUSTED || which == FLOW_SETTINGS_UPDATE_AGAIN ||
+          which == FLOW_SETTINGS_UPDATE_INSTALL_FAILED
             ? PLAYER_UI_SETTINGS_PAGE_UPDATES
         : PLAYER_UI_SETTINGS_PAGE_MAIN;
     settings.resolution = "2x (960x544)";
@@ -938,7 +942,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.current_version = "0.0.4";
     if (which == FLOW_SETTINGS_UPDATES || which == FLOW_SETTINGS_UPDATE_NO_KEY ||
         which == FLOW_SETTINGS_UPDATE_REFUSED || which == FLOW_SETTINGS_UPDATE_DISTRUSTED ||
-        which == FLOW_SETTINGS_UPDATE_AGAIN) {
+        which == FLOW_SETTINGS_UPDATE_AGAIN || which == FLOW_SETTINGS_UPDATE_INSTALL_FAILED) {
         /* A newer pre-release with its Windows ZIP, as the check found it. */
         settings.update_step = PLAYER_UI_UPDATE_AVAILABLE;
         settings.update_version = "0.1.0";
@@ -985,6 +989,15 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         settings.update_error_title = state->title;
         settings.update_error_message = state->message;
         settings.update_distrusted = true;
+    }
+    if (which == FLOW_SETTINGS_UPDATE_INSTALL_FAILED) {
+        settings.update_step = PLAYER_UI_UPDATE_FAILED;
+        settings.update_failed_step = PLAYER_UI_UPDATE_INSTALLING;
+        settings.update_folder = g_update_download_gone ? "" : "C:/synthetic/data/downloads";
+        settings.update_error_title = NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED);
+        settings.update_error_message =
+            "C:/synthetic/new-version.partial is in the way and Nakagawa did not make it. "
+            "Delete it, then try again.";
     }
     if (which == FLOW_SETTINGS_UPDATE_FAILED) {
         settings.update_step = PLAYER_UI_UPDATE_FAILED;
@@ -5229,6 +5242,8 @@ static void test_settings_pages(void) {
          "an update that may not be the project's offers Check again"},
         {FLOW_SETTINGS_UPDATE_AGAIN, PLAYER_UI_ID_UPDATE_DOWNLOAD, PLAYER_UI_SETTINGS_DOWNLOAD_UPDATE,
          "a refused release found again still offers Download"},
+        {FLOW_SETTINGS_UPDATE_INSTALL_FAILED, PLAYER_UI_ID_UPDATE_INSTALL,
+         PLAYER_UI_SETTINGS_INSTALL_UPDATE, "a failed install can be started again"},
         {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_PROBLEM_REPORT,
          PLAYER_UI_SETTINGS_OPEN_PROBLEM_REPORT, "Problem report opens its page"},
         {FLOW_SETTINGS_REPORT, PLAYER_UI_ID_REPORT_CREATE, PLAYER_UI_SETTINGS_CREATE_REPORT,
@@ -5325,6 +5340,7 @@ static void test_settings_pages(void) {
                                      FLOW_SETTINGS_UPDATES, FLOW_SETTINGS_UPDATE_FAILED,
                                      FLOW_SETTINGS_UPDATE_NO_KEY, FLOW_SETTINGS_UPDATE_REFUSED,
                                      FLOW_SETTINGS_UPDATE_DISTRUSTED, FLOW_SETTINGS_UPDATE_AGAIN,
+                                     FLOW_SETTINGS_UPDATE_INSTALL_FAILED,
                                      FLOW_SETTINGS_ACCESSIBILITY, FLOW_SETTINGS_ACE,
                                      FLOW_SETTINGS_ACE_OFF, FLOW_SETTINGS_ACE_TITLE,
                                      FLOW_SETTINGS_REPORT, FLOW_SETTINGS_REPORT_NO_PYTHON};
@@ -6998,6 +7014,18 @@ static void test_settings_pages(void) {
               strstr(dump, "\"OPEN RELEASE PAGE\"") != NULL &&
               strstr(dump, "\"CHECK AGAIN\"") != NULL && strstr(dump, "\"INSTALL\"") == NULL,
           "a download refused for its checksum file offers the release page and Check again");
+    /* #5567: a failed install whose download is still good offers Install again; one whose
+       download is gone does not. */
+    CHECK(flow_case_fits(FLOW_SETTINGS_UPDATE_INSTALL_FAILED, 960, 540, dump, sizeof(dump)) &&
+              strstr(dump, "\"INSTALL\"") != NULL && strstr(dump, "\"CHECK AGAIN\"") != NULL &&
+              strstr(dump, "\"OPEN FOLDER\"") != NULL && strstr(dump, "\"BACK\"") != NULL,
+          "a failed install offers Install, Check again and Open folder");
+    g_update_download_gone = true;
+    CHECK(flow_case_fits(FLOW_SETTINGS_UPDATE_INSTALL_FAILED, 960, 540, dump, sizeof(dump)) &&
+              strstr(dump, "\"INSTALL\"") == NULL && strstr(dump, "\"OPEN FOLDER\"") == NULL &&
+              strstr(dump, "\"CHECK AGAIN\"") != NULL,
+          "a failed install without its download offers only Check again");
+    g_update_download_gone = false;
     for (size_t i = 0u; i < sizeof(k_distrusted) / sizeof(k_distrusted[0]); ++i) {
         static const int sizes[][2] = {{960, 540}, {1280, 720}};
         g_update_distrusted = &k_distrusted[i];
@@ -16219,6 +16247,8 @@ static int capture_screens(const char *directory) {
             {FLOW_SETTINGS_UPDATE_NO_KEY, "settings-update-no-key", PLAYER_UI_ID_UPDATE_PAGE},
             {FLOW_SETTINGS_UPDATE_REFUSED, "settings-update-refused", PLAYER_UI_ID_UPDATE_CHECK},
             {FLOW_SETTINGS_UPDATE_DISTRUSTED, "settings-update-distrusted", PLAYER_UI_ID_UPDATE_CHECK},
+            {FLOW_SETTINGS_UPDATE_INSTALL_FAILED, "settings-update-install-failed",
+             PLAYER_UI_ID_UPDATE_INSTALL},
             {FLOW_SETTINGS_ACCESSIBILITY, "settings-accessibility",
              PLAYER_UI_ID_SETTINGS_INTERFACE_SIZE},
             {FLOW_CONTROLLER, "controller", PLAYER_UI_ID_CONTROLLER_BUTTON(0u)},

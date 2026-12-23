@@ -2369,7 +2369,8 @@ one; on any mismatch the file is deleted. A release without both signatures, a s
 match, or a build without both signing keys gets no download from the player: the Updates page offers the release
 page instead. **INSTALL** is a separate click: it unpacks the checked file into a new folder
 beside the running version (or in the downloads folder when Nakagawa doesn't run from a release folder) and
-tells you to start the new `bin\nakagawa_player.exe` (on Linux, `bin/nakagawa_player`) yourself. It never
+tells you to start the new `bin\nakagawa_player.exe` (on Linux, `bin/nakagawa_player`) yourself. If it fails
+and the download is still good, **INSTALL** stays on the page to try again without another download. It never
 replaces the running version. Windows' own `tar.exe` unpacks the ZIP. On Linux x86-64 (Experimental until it
 has run on a real Linux desktop) the system's tar, `/usr/bin/tar` or else `/bin/tar`, unpacks the
 `linux-x64.tar.gz`; the player refuses an archive that leaves a link, a special file or anything beside its

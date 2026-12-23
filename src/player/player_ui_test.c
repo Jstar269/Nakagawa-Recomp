@@ -2000,6 +2000,28 @@ bool player_ui_test_fail_report_thread_create(void) {
     return flag != NULL && flag[0] == '1';
 }
 
+/* NK_UI_TEST_UPDATE_BLOCK_INSTALL=1: a folder that is not Nakagawa's stands where the downloaded
+   file would unpack, until the install that meets it has failed. */
+static void player_ui_test_block_install(const PlayerApp *app) {
+    const char *flag = getenv("NK_UI_TEST_UPDATE_BLOCK_INSTALL");
+    const char *zip = app->update.zip_path;
+    const char *end = strstr(zip, ".tar.gz");
+    char folder[NK_MAX_PATH];
+    bool done;
+    if (flag == NULL || flag[0] != '1' ||
+        (app->update.phase != PLAYER_UPDATE_DOWNLOADED && app->update.phase != PLAYER_UPDATE_FAILED)) {
+        return;
+    }
+    if (end == NULL) end = strstr(zip, ".zip");
+    done = end != NULL && snprintf(folder, sizeof(folder), "%.*s.partial", (int)(end - zip), zip) <
+                              (int)sizeof(folder);
+    if (done) {
+        done = app->update.phase == PLAYER_UPDATE_DOWNLOADED ? nk_platform_mkdir_p(folder)
+                                                             : nk_platform_remove_empty_dir(folder);
+    }
+    if (!done) fprintf(stderr, "[PLAYER_UI_TEST] the install could not be blocked or unblocked\n");
+}
+
 void player_ui_test_report_update_phase(const PlayerUiTest *t, const PlayerApp *app) {
     static PlayerUpdatePhase reported = PLAYER_UPDATE_IDLE;
     static PlayerReportPhase reported_report = PLAYER_REPORT_IDLE;
@@ -2029,6 +2051,7 @@ void player_ui_test_report_update_phase(const PlayerUiTest *t, const PlayerApp *
                app->update.zip_path[0] ? app->update.zip_path : "none",
                app->update.install_dir[0] ? app->update.install_dir : "none");
         fflush(stdout);
+        player_ui_test_block_install(app);
         /* NK_UI_TEST_UPDATE_CHANGE_ZIP=append or remove: what happens to the downloaded file
            between its check and Install. */
         const char *change = getenv("NK_UI_TEST_UPDATE_CHANGE_ZIP");

@@ -656,6 +656,10 @@ typedef struct {
    release page and no address, while Download and Check again stay. */
 bool player_update_release_refused(const PlayerUpdateState *update);
 
+/* Whether Install can start: a checked download waits for it, or an install of one failed and
+   left it in its folder. Install checks the file again first either way. */
+bool player_update_can_install(const PlayerUpdateState *update);
+
 /* Settings > Problem report (#1849): `python tools/nk_cli.py report` writes a redacted
    bundle on this PC. The page lists what it would contain, then writes it on a click.
    Nothing is uploaded. */

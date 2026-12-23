@@ -882,11 +882,21 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                     break;
                 case PLAYER_UI_UPDATE_IDLE:
                 case PLAYER_UI_UPDATE_CURRENT:
-                case PLAYER_UI_UPDATE_FAILED:
+                case PLAYER_UI_UPDATE_FAILED: {
+                    /* A failed install leaves the checked ZIP, to install again or to
+                       unpack by hand. */
+                    const bool still_downloaded = step == PLAYER_UI_UPDATE_FAILED &&
+                        model->update_failed_step == PLAYER_UI_UPDATE_INSTALLING &&
+                        model->update_folder && model->update_folder[0];
+                    if (still_downloaded &&
+                        nk_ui_button(ui, PLAYER_UI_ID_UPDATE_INSTALL, NK_UI_STR(SETTINGS_INSTALL),
+                                     NK_UI_BUTTON_PRIMARY)) {
+                        *result = settings_op(PLAYER_UI_SETTINGS_INSTALL_UPDATE);
+                    }
                     if (nk_ui_button(ui, PLAYER_UI_ID_UPDATE_CHECK,
                                      step == PLAYER_UI_UPDATE_IDLE ? NK_UI_STR(SETTINGS_CHECK_FOR_UPDATES)
                                                                    : NK_UI_STR(SETTINGS_CHECK_AGAIN),
-                                     NK_UI_BUTTON_PRIMARY)) {
+                                     still_downloaded ? 0u : NK_UI_BUTTON_PRIMARY)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_CHECK_UPDATES);
                     }
                     /* A refused download still has its release page, where the
@@ -897,14 +907,12 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                         nk_ui_button(ui, PLAYER_UI_ID_UPDATE_PAGE, NK_UI_STR(SETTINGS_OPEN_RELEASE_PAGE), 0u)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_OPEN_RELEASE_PAGE);
                     }
-                    /* A failed install leaves the checked ZIP to unpack by hand. */
-                    if (step == PLAYER_UI_UPDATE_FAILED &&
-                        model->update_failed_step == PLAYER_UI_UPDATE_INSTALLING &&
-                        model->update_folder && model->update_folder[0] &&
+                    if (still_downloaded &&
                         nk_ui_button(ui, PLAYER_UI_ID_UPDATE_FOLDER, NK_UI_STR(SETTINGS_OPEN_FOLDER), 0u)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_OPEN_UPDATE_FOLDER);
                     }
                     break;
+                }
                 default:
                     break;
             }

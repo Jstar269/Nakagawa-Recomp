@@ -2210,8 +2210,8 @@ static void player_update_poll(PlayerApp *app) {
                 snprintf(app->update.refused_tag, sizeof(app->update.refused_tag), "%s",
                          job->release.tag);
             }
-            /* A download that changed, is gone or could not be checked is not one to unpack by
-               hand: the page then has no folder to open. */
+            /* A download that changed, is gone or could not be checked is not one to install or
+               to unpack by hand: the page then offers neither Install nor the folder. */
             if (job->kind == PLAYER_UPDATE_JOB_INSTALL &&
                 !nk_update_error_leaves_checked_download(job->error.code)) {
                 app->update.zip_path[0] = '\0';
@@ -3197,7 +3197,7 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             }
             break;
         case PLAYER_UI_SETTINGS_INSTALL_UPDATE:
-            if (app->update.phase == PLAYER_UPDATE_DOWNLOADED) {
+            if (player_update_can_install(&app->update)) {
                 player_update_start(app, PLAYER_UPDATE_JOB_INSTALL);
             }
             break;

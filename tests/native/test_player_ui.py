@@ -9973,6 +9973,25 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual((steps[-1]["zip"], steps[-1]["install"]), ("none", "none"))
                 self.assert_no_release_page(run)
 
+    def test_update_install_that_failed_starts_again_without_a_download(self) -> None:
+        """#5567: an install stopped by a folder in its way leaves the checked download. Install is
+        focused on the failure's card, and pressing it again installs, with nothing asked of
+        GitHub again."""
+        if sys.platform != "win32" and not (sys.platform == "linux" and platform.machine() == "x86_64"):
+            self.skipTest("the update install runs on Windows and Linux x86-64 only")
+        run, steps, requests = self.update_run(
+            "updates",
+            self.UPDATE_TO_DOWNLOAD + (
+                f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}", "KEY_RETURN",
+                f"WAIT_UPDATE=failed,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=200", "KEY_RETURN",
+                f"WAIT_UPDATE=installed,{UPDATE_STEP_TIMEOUT_MS}"),
+            {}, env_extra={"NK_UI_TEST_UPDATE_BLOCK_INSTALL": "1"})
+        self.assertEqual([step["update"] for step in steps],
+                         ["available", "downloaded", "failed", "installed"], run["stdout"])
+        self.assertEqual(steps[2]["error"], "UPDATE_INSTALL_LEFTOVER")
+        self.assertEqual(steps[2]["zip"], steps[1]["zip"])
+        self.assertEqual(len(requests), 5, "the release and its four files, each once")
+
     def test_update_without_a_signing_key_or_signature_offers_only_the_release_page(self) -> None:
         """A build without both update-signing keys, or a release without both
         signatures (a classic-only .minisig included, #3949), still shows the newer

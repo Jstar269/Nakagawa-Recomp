@@ -6846,6 +6846,12 @@ bool player_update_release_refused(const PlayerUpdateState *update) {
            strcmp(update->refused_tag, update->check.newest.tag) == 0;
 }
 
+bool player_update_can_install(const PlayerUpdateState *update) {
+    return update->phase == PLAYER_UPDATE_DOWNLOADED ||
+           (update->phase == PLAYER_UPDATE_FAILED &&
+            update->failed_step == PLAYER_UPDATE_INSTALLING && update->zip_path[0] != '\0');
+}
+
 void player_app_set_folder_open_error(PlayerApp *app, const char *path, const char *reason) {
     char message[512];
     PlayerView back;

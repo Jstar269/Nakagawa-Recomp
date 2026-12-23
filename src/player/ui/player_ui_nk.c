@@ -2823,9 +2823,10 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                 break;
             case VIEW_UPDATES:
                 /* Each step's result is a screen of its own, focused on what comes
-                   next. CANCEL is the download's only control; a finished check
-                   with nothing newer, a failure or a release without a Windows ZIP
-                   focuses CHECK FOR UPDATES. */
+                   next. CANCEL is the download's only control; a failed install whose
+                   download is still good focuses INSTALL; a finished check with
+                   nothing newer, any other failure or a release without a Windows
+                   ZIP focuses CHECK FOR UPDATES. */
                 switch (app->update.phase) {
                     case PLAYER_UPDATE_AVAILABLE:
                         focus = nk_update_download_supported() &&
@@ -2845,7 +2846,10 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                     case PLAYER_UPDATE_INSTALLED: focus = PLAYER_UI_ID_UPDATE_FOLDER; break;
                     case PLAYER_UPDATE_CHECKING:
                     case PLAYER_UPDATE_INSTALLING: focus = PLAYER_UI_ID_SETTINGS_BACK; break;
-                    default: focus = PLAYER_UI_ID_UPDATE_CHECK; break;
+                    default:
+                        focus = player_update_can_install(&app->update) ? PLAYER_UI_ID_UPDATE_INSTALL
+                                                                        : PLAYER_UI_ID_UPDATE_CHECK;
+                        break;
                 }
                 break;
             case VIEW_PROBLEM_REPORT:
