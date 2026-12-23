@@ -12,13 +12,13 @@
 
 #include "hle_internal.h"
 
-/* 0x00061e74 is the game's newlib FILE write callback used by the module-processing log
- * stream. It is a valid MIPS function entry (jr ra; move v0,zero), but lies in the four-byte
- * gap between codegen's f_00061e4c and f_00061e7c discoveries and therefore misses sr_lookup.
- * The actual callback ABI is write(cookie, buffer, byte_count). Treat the diagnostic stream as
- * a sink and report the complete byte count; returning zero makes __sfvwrite_r retry/stall.
+/* 0x00061e74 is the game's own print call for its module-processing log. It is a valid MIPS function
+ * entry (jr ra; move v0,zero), but lies between codegen's f_00061e4c and f_00061e7c discoveries and
+ * therefore misses sr_lookup. Checked against the title's own use of the call (#5000): the text
+ * arrives in the first argument, NUL-terminated, and there is no other argument, so a1 and a2 hold
+ * whatever the caller left there. Log the text and return zero, as the game's function does.
  * sr_syscall applies the standard caller-saved/HI/LO DEADBEEF poison after this returns. */
-static uint32_t h_ModuleStreamWrite(CpuState *s) {
+static uint32_t h_ModuleLogPrint(CpuState *s) {
     uint32_t buf = s->r[4];
     if (sr_inrange(buf)) {
         char temp[512];
@@ -33,7 +33,7 @@ static uint32_t h_ModuleStreamWrite(CpuState *s) {
         nk_guest_log("MODULE_LOG: %s\n", temp);
         fflush(stderr);
     }
-    return s->r[6];
+    return 0u;
 }
 static uint32_t h_Memset(CpuState *s) {
     /* a0=dst, a1=byte_val, a2=size */
@@ -175,7 +175,7 @@ void hle_register_bulk_memory_kernel_utils(void) {
 #ifndef SR_MPEG_MEDIA_SELFTEST
 /* From sr_hle_init(). */
 void hle_register_init_kernel_utils_1(void) {
-    sr_hle_register(0x00061e74u, "newlibModuleStreamWrite", h_ModuleStreamWrite);
+    sr_hle_register(0x00061e74u, "moduleLogPrint", h_ModuleLogPrint);
 }
 #endif
 

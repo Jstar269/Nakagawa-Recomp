@@ -2056,8 +2056,6 @@ def derive_module(name: str) -> str:
     m = _MODULE_RE.match(name)
     if m:
         return m.group(1)
-    if "newlib" in name:
-        return "newlib"
     return "other"
 
 

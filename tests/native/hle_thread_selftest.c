@@ -64352,15 +64352,19 @@ static void test_guest_log_framing(void) {
     const struct { uint32_t nid, arg; const char *prefix, *name; } writers[] = {
         {0x13a5abefu, buf, "GAMELOG: ", "sceKernelPrintf"},
         {0xcab439dfu, buf, "GAMELOG: ", "printf"},
-        {0x00061e74u, buf, "MODULE_LOG: ", "newlibModuleStreamWrite"},
+        {0x00061e74u, buf, "MODULE_LOG: ", "moduleLogPrint"},
         {0x42ec03acu, out, "SCETYPEWRITE[1]: ", "sceIoWrite stdout"},
         {0x42ec03acu, err, "SCETYPEWRITE[2]: ", "sceIoWrite stderr"},
         {0x0facab19u, out, "SCETYPEWRITE[1]: ", "sceIoWriteAsync stdout"},
         {0x0facab19u, err, "SCETYPEWRITE[2]: ", "sceIoWriteAsync stderr"},
     };
     for (size_t i = 0; i < sizeof(writers) / sizeof(writers[0]); ++i) {
+        /* The module log's print call has one argument, the text (#5000): a1 and a2 hold whatever
+         * the caller left there. MUTANT: read the text from a1, or stop it at a2. */
+        const int one_argument = writers[i].nid == 0x00061e74u;
         rt_capture_begin();
-        uint32_t rc = std_handle_call(writers[i].nid, writers[i].arg, buf, sizeof(text) - 1u);
+        uint32_t rc = std_handle_call(writers[i].nid, writers[i].arg, one_argument ? 0u : buf,
+                                      one_argument ? 4u : (uint32_t)sizeof(text) - 1u);
         if (writers[i].nid == 0x0facab19u) {
             expect(rc == 0, "guest log: queued the standard stream write");
             sr_hle_test_io_async_import_boundary();
@@ -64368,6 +64372,8 @@ static void test_guest_log_framing(void) {
             expect(std_handle_call(0x3251ea56u, writers[i].arg, result, 0u) == 0u &&
                    MEM_R32(result) == sizeof(text) - 1u && MEM_R32(result + 4u) == 0u,
                    "guest log: collect the queued write's unchanged byte count");
+        } else if (one_argument) {
+            expect(rc == 0u, "guest log: the module log's print call returns zero");
         } else {
             expect(rc == sizeof(text) - 1u, "guest log: unchanged guest byte count");
         }
