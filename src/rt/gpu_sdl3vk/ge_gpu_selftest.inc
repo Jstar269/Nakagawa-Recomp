@@ -8960,10 +8960,11 @@ static uint32_t litc_build(const LitCell *c) {
  * vertex colour is the specular material (MATERIALUPDATE bit 2) under a full highlight and every
  * other term is black, so with LIGHTMODE 1 and a texture the picture is the highlight alone, and
  * with LIGHTMODE 0 and no texture the same colours are vertex colours. Each renderer must draw the
- * two as one picture, within a unit, and the backend must not hand either to ge.c. */
+ * two as one picture, within a unit. The backend must not hand either to ge.c, except the triangle
+ * under the colour test: its colour differs from pixel to pixel, so both go there (GOURAUD). */
 typedef struct LitShape {
     const char *name;
-    uint32_t prim, flat, crosses, n;
+    uint32_t prim, flat, crosses, ctest, n;
     float p[3][3];              /* pixels from the middle of the screen, and view z when `crosses` */
     int px, colours;            /* at least this many pixels and colour changes along the rows */
 } LitShape;
@@ -8971,7 +8972,8 @@ typedef struct LitShape {
 static uint32_t lits_build(const LitShape *s, uint32_t separate) {
     static const uint32_t colour[3] = { 0xFF0020F0u, 0xFF40C010u, 0xFFE06080u };
     const LitCell c = { s->name, { 0x53000004u, 0x18000001u, 0x5F000001u, 0x91FFFFFFu, 0x5E000000u | separate,
-                                   0x50000000u | !s->flat, 0x1C000000u | s->crosses },
+                                   0x50000000u | !s->flat, 0x1C000000u | s->crosses, 0x27000000u | s->ctest,
+                                   0xD8000003u, 0xD9123456u, 0xDAFFFFFFu },
                         { 0, 0, 1 }, 1u, separate ? 0xFFFFFFu : 0u, 0u, 0, 0 };
     TnlpList L = litc_state(&c);
     if (s->crosses) {
@@ -9000,12 +9002,13 @@ static uint32_t lits_build(const LitShape *s, uint32_t separate) {
 
 static int coherence_run_highlight_shapes(void) {
     static const LitShape shapes[] = {
-        { "triangle", 3, 0, 0, 3, { { -60, 40, 0 }, { 60, 40, 0 }, { 0, -40, 0 } }, 1000, 100 },
-        { "flat-triangle", 3, 1, 0, 3, { { -60, 40, 0 }, { 60, 40, 0 }, { 0, -40, 0 } }, 1000, 1 },
-        { "near-crossing", 3, 0, 1, 3, { { -60, 40, -1 }, { 60, 40, -1 }, { 0, -120, 1 } }, 1000, 100 },
-        { "line", 1, 0, 0, 2, { { -60, 30, 0 }, { 60, -10, 0 } }, 60, 60 },
-        { "sprite", 6, 0, 0, 2, { { -40, -30, 0 }, { 40, 30, 0 } }, 1000, 1 },
-        { "point", 0, 0, 0, 1, { { 0, 0, 0 } }, 1, 1 },
+        { "triangle", 3, 0, 0, 0, 3, { { -60, 40, 0 }, { 60, 40, 0 }, { 0, -40, 0 } }, 1000, 100 },
+        { "flat-triangle", 3, 1, 0, 0, 3, { { -60, 40, 0 }, { 60, 40, 0 }, { 0, -40, 0 } }, 1000, 1 },
+        { "triangle-colour-test", 3, 0, 0, 1, 3, { { -60, 40, 0 }, { 60, 40, 0 }, { 0, -40, 0 } }, 1000, 100 },
+        { "near-crossing", 3, 0, 1, 0, 3, { { -60, 40, -1 }, { 60, 40, -1 }, { 0, -120, 1 } }, 1000, 100 },
+        { "line", 1, 0, 0, 0, 2, { { -60, 30, 0 }, { 60, -10, 0 } }, 60, 60 },
+        { "sprite", 6, 0, 0, 0, 2, { { -40, -30, 0 }, { 40, 30, 0 } }, 1000, 1 },
+        { "point", 0, 0, 0, 0, 1, { { 0, 0, 0 } }, 1, 1 },
     };
     static const char *const route[3] = { "software", "backend", "GPU T&L" };
     const size_t n = (size_t)TNLP_STRIDE * FB_H;
@@ -9017,7 +9020,9 @@ static int coherence_run_highlight_shapes(void) {
         const LitShape *s = &shapes[k];
         for (int mode = 0; mode < 3; mode++) {
             GeGpuFallbackCounts before, after;
+            GeGpuColorTestCounts ctest_before, ctest_after;
             gegpu_fallback_counts(&before);
+            gegpu_color_test_counts(&ctest_before);
             int drawn = 1;
             for (uint32_t separate = 0; separate < 2u; separate++) {
                 coherence_reset_targets();
@@ -9031,11 +9036,14 @@ static int coherence_run_highlight_shapes(void) {
                 ge_tnl_set_enabled(-1);
                 if (mode) {
                     GeGpuFbDescriptor desc = { .addr = fb, .format = 3, .stride = TNLP_STRIDE, .width = 480, .height = FB_H };
-                    if (gegpu_sync_guest_fb(&desc) != GEGPU_SYNC_OK) drawn = 0;
+                    const int sync = gegpu_sync_guest_fb(&desc);
+                    /* What ge.c drew is in guest memory already, with no target to read back. */
+                    if (sync != GEGPU_SYNC_OK && !(s->ctest && sync == GEGPU_SYNC_NO_TARGET)) drawn = 0;
                 }
                 memcpy(picture + separate * n, SR_HOST(fb), n * 4u);
             }
             gegpu_fallback_counts(&after);
+            gegpu_color_test_counts(&ctest_after);
             int px = 0, colours = 0, off = 0;
             uint32_t last = 0u;
             for (size_t at = 0; at < n; at++) {
@@ -9046,12 +9054,16 @@ static int coherence_run_highlight_shapes(void) {
                     if (d > off) off = d;
                 }
             }
-            const int kept = memcmp(before.sw_prims, after.sw_prims, sizeof before.sw_prims) == 0 &&
-                             (!mode || after.gpu_prims != before.gpu_prims);
-            if (!drawn || !kept || px < s->px || colours < s->colours || off > 1) {
+            unsigned long long soft = 0;
+            for (int e = 0; e < NK_RENDER_EFFECT_COUNT; e++) soft += after.sw_prims[e] - before.sw_prims[e];
+            const unsigned long long gouraud =
+                ctest_after.sw_prims[GEGPU_CTEST_GOURAUD] - ctest_before.sw_prims[GEGPU_CTEST_GOURAUD];
+            const int by_rule = !mode ? soft == 0u : s->ctest ? soft == 2u && gouraud == 2u
+                                                   : soft == 0u && after.gpu_prims != before.gpu_prims;
+            if (!drawn || !by_rule || px < s->px || colours < s->colours || off > 1) {
                 fprintf(stderr, "gpu coherence selftest [lighting/highlight-%s]: FAIL %s: %d pixels, %d colour changes, "
-                                "%d off the vertex colours at most, readback=%d gpu_drew=%d\n", s->name, route[mode],
-                        px, colours, off, drawn, mode && kept);
+                                "%d off the vertex colours at most, readback=%d by_ge_c=%llu\n", s->name, route[mode],
+                        px, colours, off, drawn, soft);
                 ok = 0;
             }
         }
