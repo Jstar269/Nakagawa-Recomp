@@ -1219,10 +1219,13 @@ static void gdi_notice_end(HDC dc, int client_w, int client_h, int band_h, const
  * gives Cross and Circle (the dialog's key switch is copied from pataport 8c47d59a, Danilo
  * Civati's, with the calls renamed). */
 static void gui_claim_keyboard(void) {
-    /* A system screen keyboard (Android's) leaves the in-window keyboard's OK row and controls
-     * line in view (#4003); a dialog asks for nothing. Read as the claim starts. */
+    /* The whole in-window keyboard is the area a system screen keyboard (Android's) should leave
+     * in view. Where it does not fit above that keyboard (a landscape screen), Android moves
+     * nothing, so the name being typed, at the top, stays in view and the lower rows are the part
+     * that is covered (#5527); the system keyboard's own Enter finishes the entry (#4003). A
+     * dialog asks for nothing. Read as the claim starts. */
     if (sr_osk_overlay_active())
-        sdl3vk_set_text_area_rows(OSK_PAINT_OK_ROW_TOP, PSP_H);
+        sdl3vk_set_text_area_rows(0, PSP_H);
     else
         sdl3vk_set_text_area_rows(0, 0);
     sdl3vk_set_text_claim(sr_osk_overlay_active() ? SDL3VK_TEXT_OSK :
@@ -6308,8 +6311,37 @@ int ace_ui_record(AceUi *ui, const AceUiTarget *target, const AceUiFrame *frame,
 /* ---- the system screen keyboard's Enter (#4003): sr_gui_feed_keyboard as the presenter calls
  * it. With the in-window keyboard open, a physical Enter types the highlighted key (SELECT), and
  * the screen keyboard's Enter (DONE) and Tab answer with the text (CONFIRM), the same confirm
- * Start gives, so the guest's OSK gets its text; the keyboard's OK row and controls line are the
- * rows kept above the screen keyboard. A dialog takes DONE as its select, and asks for no rows. */
+ * Start gives, so the guest's OSK gets its text; the whole in-window keyboard is the area asked
+ * to stay above the screen keyboard. A dialog takes DONE as its select, and asks for no rows. */
+
+/* How far Android pans a window of win_h pixels up for a focused area (top to bottom) when its
+ * soft keyboard leaves the first `visible` pixels: an area that does not fit is left where it is
+ * (ViewRootImpl.scrollToRectOrFocus). */
+static int selftest_android_pan(int top, int bottom, int visible) {
+    if (bottom - top > visible || bottom <= visible) return 0;
+    return bottom - visible;
+}
+
+/* #5527: with the rows gui_claim_keyboard asked for, the text field is in view above a soft
+ * keyboard that takes half of a landscape window, and all of the in-window keyboard is above one
+ * that takes 40 % of a portrait window. */
+static void selftest_screen_keyboard_leaves_the_name(int y0, int y1) {
+    static const struct { int pic_top, pic_h, visible, whole; } win[] = {
+        { 0, 1080, 540, 0 },        /* 1920x1080, the picture fills the height */
+        { 865, 612, 1405, 1 },      /* 1080x2342, the picture is centered */
+    };
+    for (int i = 0; i < 2; i++) {
+        const int top = win[i].pic_top + y0 * win[i].pic_h / PSP_H;
+        const int bottom = win[i].pic_top + y1 * win[i].pic_h / PSP_H;
+        const int pan = selftest_android_pan(top, bottom, win[i].visible);
+        const int field_top = win[i].pic_top + OSK_PAINT_FIELD_Y * win[i].pic_h / PSP_H - pan;
+        const int field_bottom = win[i].pic_top +
+            (OSK_PAINT_FIELD_Y + OSK_PAINT_FIELD_H) * win[i].pic_h / PSP_H - pan;
+        assert(field_top >= 0 && field_bottom <= win[i].visible);
+        if (win[i].whole) assert(win[i].pic_top + win[i].pic_h - pan <= win[i].visible);
+    }
+}
+
 static void selftest_screen_keyboard_enter_finishes(void) {
     static const int sent[] = { SDL3VK_KEY_ENTER, SDL3VK_KEY_DONE, SDL3VK_KEY_TAB };
     s_stub_osk_active = 1;
@@ -6324,8 +6356,8 @@ static void selftest_screen_keyboard_enter_finishes(void) {
     assert(s_stub_text_claim && s_stub_key_count == 4);
     sr_gui_feed_keyboard();
     assert(s_stub_text_claim == 1);
-    assert(s_stub_text_rows[0] == OSK_PAINT_OK_ROW_TOP && s_stub_text_rows[1] == PSP_H);
-    assert(OSK_PAINT_OK_ROW_TOP > 0 && OSK_PAINT_OK_ROW_TOP < PSP_H);
+    assert(s_stub_text_rows[1] > s_stub_text_rows[0]);
+    selftest_screen_keyboard_leaves_the_name(s_stub_text_rows[0], s_stub_text_rows[1]);
     assert(s_stub_osk_cell == 37);
     assert(s_stub_osk_key_count == 3 && s_stub_dialog_key_count == 0);
     assert(s_stub_osk_keys[0] == OSK_KEY_SELECT);

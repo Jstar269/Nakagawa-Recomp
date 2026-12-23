@@ -3701,14 +3701,51 @@ static void set_text_input_area(void) {
 #undef SDL_GetWindowSize
 #endif
 
+#ifdef SR_VIDEOREC_SELFTEST
+/* The offscreen driver has no screen keyboard, so the test keeps SDL's own rule
+ * (AutoShowingScreenKeyboard, no physical keyboard): a start shows it and a stop hides it unless
+ * the hint says no. */
+static int s_selftest_screen_keyboard;
+static bool selftest_screen_keyboard_allowed(void) {
+    const char *hint = SDL_GetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD);
+    return !hint || strcmp(hint, "0") != 0;
+}
+static bool selftest_start_text_input(SDL_Window *window) {
+    if (selftest_screen_keyboard_allowed()) s_selftest_screen_keyboard = 1;
+    return SDL_StartTextInput(window);
+}
+static bool selftest_stop_text_input(SDL_Window *window) {
+    if (selftest_screen_keyboard_allowed()) s_selftest_screen_keyboard = 0;
+    return SDL_StopTextInput(window);
+}
+#define SDL_StartTextInput selftest_start_text_input
+#define SDL_StopTextInput selftest_stop_text_input
+#endif
+
+/* The text input for a claim (SDL3VK_TEXT_*). SDL reads the hint at each start and stop, and a
+ * start while the input is already on still shows the screen keyboard, so a dialog that hands
+ * over to the in-window keyboard opens it then and not before (#5513). */
 static void set_text_input_on_this_stack(void *arg) {
-    if (*(const int *)arg) {
+    const int mode = *(const int *)arg;
+    if (mode == SDL3VK_TEXT_OSK) {
+        (void)SDL_ResetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD);
         set_text_input_area();
         SDL_StartTextInput(s_win);
+        return;
+    }
+    SDL_StopTextInput(s_win);   /* a screen keyboard the in-window keyboard opened goes too */
+    if (mode == SDL3VK_TEXT_DIALOG) {
+        (void)SDL_SetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD, "0");
+        SDL_StartTextInput(s_win);
     } else {
-        SDL_StopTextInput(s_win);
+        (void)SDL_ResetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD);
     }
 }
+
+#ifdef SR_VIDEOREC_SELFTEST
+#undef SDL_StartTextInput
+#undef SDL_StopTextInput
+#endif
 
 /* Start or stop the window's text input with the keyboard. Claiming also clears any queued
  * keys, so a keyboard opened now does not act on keys pressed before it. */
@@ -3719,15 +3756,14 @@ void sdl3vk_set_text_claim(int mode) {
     s_keyboard.width = 0;
     s_text_claim = mode;
     osk_key_reset();
-    if (on == was_on) return;     /* a dialog handing over to the keyboard keeps the claim */
-    if (on) {
+    if (on && !was_on) {          /* a dialog handing over to the keyboard keeps what is queued */
         s_key_head = 0;
         s_key_count = 0;
         /* A finger holding a button lets go: the game keeps none of it while the keyboard is
          * open, nor after, as with a key held then. */
         nk_touch_controls_init(&s_touch);
     }
-    if (s_win) sr_coro_call_on_thread_stack(set_text_input_on_this_stack, &on);
+    if (s_win) sr_coro_call_on_thread_stack(set_text_input_on_this_stack, &mode);
 }
 
 int sdl3vk_take_key_events(Sdl3VkKeyEvent *out, int max) {

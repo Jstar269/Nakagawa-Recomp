@@ -28,9 +28,9 @@ void osk_overlay_paint_with_hits(const OskOverlay *o, uint32_t *px, int w, int h
  * every OSK_PAINT_ROW_H rows. */
 #define OSK_PAINT_GRID_Y 56
 #define OSK_PAINT_ROW_H  28   /* key height plus gap */
-/* The first frame row of the last row of keys (CASE, SPACE, BKSP, CANCEL, OK); below it are
- * only those keys and the controls line. The presenter keeps the rows from here to the frame's
- * bottom above a system screen keyboard (#4003). */
-#define OSK_PAINT_OK_ROW_TOP (OSK_PAINT_GRID_Y + (OSK_OVERLAY_ROWS - 1) * OSK_PAINT_ROW_H)
+/* The frame rows of the text field, which must stay in view above a system screen keyboard
+ * (#5527). */
+#define OSK_PAINT_FIELD_Y 24
+#define OSK_PAINT_FIELD_H 24
 
 #endif /* SR_OSK_OVERLAY_PAINT_H */

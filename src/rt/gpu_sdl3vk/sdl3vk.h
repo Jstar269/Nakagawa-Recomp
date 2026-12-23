@@ -525,14 +525,14 @@ typedef struct {
     uint64_t field;        /* CELL only, identifies the field on screen */
 } Sdl3VkKeyEvent;
 
-/* Only the OSK interprets the active profile's keyboard bindings as pad actions. */
+/* Only the OSK interprets the active profile's keyboard bindings as pad actions, and only it opens
+ * a system screen keyboard: a dialog takes typed keys but has nothing to type into (#5513). */
 enum { SDL3VK_TEXT_NONE, SDL3VK_TEXT_DIALOG, SDL3VK_TEXT_OSK };
 void sdl3vk_set_text_claim(int mode);
 /* The rows of the PSP frame, y0 (inclusive) to y1 (exclusive), that a system screen keyboard
- * must leave in view while the text input is claimed (#4003): the in-window keyboard's OK row
- * and controls line. They become SDL's text input area as the claim starts, so Android pans the
- * window to keep them above its soft keyboard instead of covering them. y1 <= y0 asks for
- * nothing (SDL's default area). */
+ * should leave in view while the text input is claimed (#4003). They become SDL's text input area
+ * as the claim starts, so Android pans the window to keep them above its soft keyboard; an area
+ * that does not fit above it moves nothing. y1 <= y0 asks for nothing (SDL's default area). */
 void sdl3vk_set_text_area_rows(int y0, int y1);
 /* The window rectangle (in window points) of frame rows y0..y1 across the picture's width, for
  * a picture placed at plan in a swapchain of pixels_per_point pixels per window point (pure).

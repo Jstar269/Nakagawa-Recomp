@@ -212,6 +212,24 @@ static int sdl3vk_cutout_selftest(void) {
         s_selftest_text_area_window_size = (SDL_Point){ 640, 360 };
         if (!cutout_test_text_area(1920, 1080, (SDL_Rect){ 20, 293, 620, 63 })) ok = 0;
         s_selftest_text_area_window_size = (SDL_Point){ 0, 0 };
+
+        /* Only the in-window keyboard opens a system screen keyboard; a dialog takes typed keys
+         * without one, before it and after it (#5513). */
+        static const struct { int mode, active, shown; } claims[] = {
+            { SDL3VK_TEXT_NONE, 0, 0 },   { SDL3VK_TEXT_DIALOG, 1, 0 }, { SDL3VK_TEXT_OSK, 1, 1 },
+            { SDL3VK_TEXT_DIALOG, 1, 0 }, { SDL3VK_TEXT_NONE, 0, 0 },   { SDL3VK_TEXT_OSK, 1, 1 },
+            { SDL3VK_TEXT_NONE, 0, 0 },
+        };
+        for (size_t i = 0; i < sizeof(claims) / sizeof(claims[0]); i++) {
+            sdl3vk_set_text_claim(claims[i].mode);
+            const int active = SDL_TextInputActive(s_win);
+            if (active != claims[i].active || s_selftest_screen_keyboard != claims[i].shown) {
+                fprintf(stderr, "cutout_selftest: text claim step %u (mode %d): text input %d (want "
+                                "%d), screen keyboard %d (want %d)\n", (unsigned)i, claims[i].mode,
+                        active, claims[i].active, s_selftest_screen_keyboard, claims[i].shown);
+                ok = 0;
+            }
+        }
 #endif
     }
     if (win) SDL_DestroyWindow(win);
