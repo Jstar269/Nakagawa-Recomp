@@ -863,7 +863,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     # The SAS mix group's handlers that PSP-SAS-003 (sas-mix) measures and this runtime reproduces (#2807).
     # The record also calls __sceSasSetVoice, __sceSasSetVoicePCM, __sceSasSetPitch and __sceSasCore; they stay
     # unreviewed: the document publishes no SetVoice, SetVoicePCM or SetPitch answer, and the mixer's output
-    # differs from the record (no key-on delay, no in-between sample, the PCM pitch, a negative volume's rounding).
+    # differs from the record (no key-on delay, no in-between sample, a negative volume's rounding).
     "h_SasCoreWithMix": {
         "status": "partial",
         "evidence": [
