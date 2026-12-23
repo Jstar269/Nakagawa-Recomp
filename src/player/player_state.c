@@ -16352,6 +16352,99 @@ bool player_disc_keys_load(NkKeystore *keys, bool module, char *error, size_t er
            nk_keystore_load_builtin_disc_libraries(keys, error, error_size) == NK_PSP_OK;
 }
 
+/* Which disc file a decrypted copy came from (#5583). "<copy>.source" beside it holds the
+   SHA-256 of the disc's file and of the copy as it was written. A copy without that record, or
+   changed since, is the user's own. */
+static void player_sha256_hex(NkSha256 *hash, char hex[65]) {
+    uint8_t digest[32];
+    nk_sha256_finish(hash, digest);
+    for (size_t i = 0; i < sizeof(digest); i++) snprintf(hex + i * 2u, 3, "%02x", digest[i]);
+}
+
+static bool player_hash_disc_member(NkIsoReader *reader, const char *member_path, char hex[65]) {
+    enum { CHUNK = 64 * 1024 };
+    uint32_t lba = 0, size = 0;
+    bool is_dir = false;
+    NkSha256 hash;
+    uint8_t *chunk;
+    bool ok;
+    if (!reader || nk_iso_reader_lookup(reader, member_path, &lba, &size, &is_dir) != 0 ||
+        is_dir || size > PLAYER_DECRYPT_MAX_INPUT) return false;
+    chunk = (uint8_t *)malloc(CHUNK);
+    ok = chunk != NULL;
+    nk_sha256_init(&hash);
+    for (uint32_t at = 0; ok && at < size;) {
+        uint32_t take = size - at < CHUNK ? size - at : CHUNK;
+        ok = nk_iso_reader_read(reader, lba, at, chunk, take) == (int)take;
+        if (ok) nk_sha256_update(&hash, chunk, take);
+        at += take;
+    }
+    free(chunk);
+    if (ok) player_sha256_hex(&hash, hex);
+    return ok;
+}
+
+static bool player_hash_file(const char *path, char hex[65]) {
+    uint8_t chunk[4096];
+    size_t got;
+    NkSha256 hash;
+    FILE *file = nk_fopen_utf8(path, "rb");
+    if (!file) return false;
+    nk_sha256_init(&hash);
+    while ((got = fread(chunk, 1, sizeof(chunk), file)) > 0) nk_sha256_update(&hash, chunk, got);
+    bool ok = !ferror(file);
+    fclose(file);
+    if (ok) player_sha256_hex(&hash, hex);
+    return ok;
+}
+
+static bool player_decrypted_source_path(const char *copy, char *out, size_t out_size) {
+    int written = snprintf(out, out_size, "%s.source", copy);
+    return written > 0 && (size_t)written < out_size;
+}
+
+/* Removes a copy this player decrypted from another disc's file, so the disc's own is decrypted
+   again. Anything in doubt stays: no record, a copy changed since, a disc that can't be read.
+   *reader is opened on the first copy that has a record; the caller closes it. */
+static void player_drop_stale_decrypted_copy(NkIsoReader **reader, const char *iso_path,
+                                             const char *member_path, const char *copy) {
+    char record_path[NK_MAX_PATH * 2 + 340];
+    char from[65] = "", as_written[65] = "", now[65];
+    FILE *record;
+    int fields;
+    if (!player_decrypted_source_path(copy, record_path, sizeof(record_path))) return;
+    record = nk_fopen_utf8(record_path, "rb");
+    if (!record) return;
+    fields = fscanf(record, "sha256:%64[0-9a-f] sha256:%64[0-9a-f]", from, as_written);
+    fclose(record);
+    if (fields != 2 || strlen(from) != 64u || strlen(as_written) != 64u) return;
+    if (!*reader) *reader = nk_iso_reader_open(iso_path);
+    if (!player_hash_disc_member(*reader, member_path, now) || strcmp(now, from) == 0) return;
+    if (!player_hash_file(copy, now) || strcmp(now, as_written) != 0) return;
+    (void)nk_remove_utf8(copy);
+}
+
+/* Written before the copy takes its place, so no copy of this player's is ever without one. */
+static bool player_record_decrypted_source(const char *iso_path, const char *member_path,
+                                           const char *staged, const char *destination) {
+    char record_path[NK_MAX_PATH * 2 + 340];
+    char from[65], as_written[65];
+    NkIsoReader *reader;
+    FILE *record;
+    bool ok;
+    if (!player_decrypted_source_path(destination, record_path, sizeof(record_path))) return false;
+    reader = nk_iso_reader_open(iso_path);
+    ok = player_hash_disc_member(reader, member_path, from) && player_hash_file(staged, as_written);
+    if (reader) nk_iso_reader_close(reader);
+    record = ok ? nk_fopen_utf8(record_path, "wb") : NULL;
+    if (!record) return false;
+    ok = fprintf(record, "sha256:%s sha256:%s\n", from, as_written) > 0 &&
+         nk_platform_sync_file(record);
+    if (fclose(record) != 0) ok = false;
+    if (!ok) (void)nk_remove_utf8(record_path);
+    return ok;
+}
+
 static const char *player_decrypt_disc_file(const char *iso_path, const char *member_path,
                                             uint32_t size, const char *directory,
                                             const char *destination, bool module,
@@ -16421,6 +16514,11 @@ static const char *player_decrypt_disc_file(const char *iso_path, const char *me
     if (!nk_platform_path_missing(destination)) {
         (void)nk_remove_utf8(staged);
         return "OUTPUT_EXISTS";
+    }
+    if (!player_record_decrypted_source(iso_path, member_path, staged, destination)) {
+        (void)nk_remove_utf8(staged);
+        if (detail && detail_size) snprintf(detail, detail_size, "the decrypted file could not be written");
+        return "IO_FAILURE";
     }
     if (nk_rename_utf8(staged, destination) != 0) {
         (void)nk_remove_utf8(staged);
@@ -18008,6 +18106,7 @@ static bool player_check_guest_modules(const GameRecord *game,
     bool listed = true;
     NkKeystore *module_keys = NULL;
     bool module_keys_tried = false;
+    NkIsoReader *reader = NULL;
     if (!game || !game->iso_path[0] || !game->disc_id[0]) {
         return true;
     }
@@ -18064,6 +18163,7 @@ static bool player_check_guest_modules(const GameRecord *game,
             }
             continue;
         }
+        player_drop_stale_decrypted_copy(&reader, game->iso_path, module->rel_path, module_path);
         /* A user-supplied plain module always wins and is never overwritten. */
         existing = nk_fopen_utf8(module_path, "rb");
         if (module->encrypted) input->encrypted_total++;
@@ -18128,6 +18228,7 @@ static bool player_check_guest_modules(const GameRecord *game,
         }
     }
     nk_keystore_free(module_keys);
+    if (reader) nk_iso_reader_close(reader);
     if (not_ready == 0) {
         if (decrypted > 0) {
             snprintf(message, sizeof(message),
@@ -18971,6 +19072,15 @@ static void player_build_compatibility_preflight_for_game(
         static const unsigned int issues[] = { 308 };
         char decrypted_dir[NK_MAX_PATH * 2];
         char decrypted_elf[NK_MAX_PATH * 2];
+        if (disc_readable && game->iso_path[0] &&
+            player_decrypted_eboot_paths(runtime_root, game->disc_id, decrypted_dir,
+                                         sizeof(decrypted_dir), decrypted_elf,
+                                         sizeof(decrypted_elf))) {
+            NkIsoReader *reader = NULL;
+            player_drop_stale_decrypted_copy(&reader, game->iso_path,
+                                             "PSP_GAME/SYSDIR/EBOOT.BIN", decrypted_elf);
+            if (reader) nk_iso_reader_close(reader);
+        }
         PlayerDecryptedEbootState decrypted_state = player_find_decrypted_eboot(
             runtime_root, game->disc_id, decrypted_dir,
             sizeof(decrypted_dir), decrypted_elf, sizeof(decrypted_elf));

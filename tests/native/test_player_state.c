@@ -34567,7 +34567,27 @@ int main(int argc, char **argv) {
             assert(check && check->status == PREFLIGHT_OK);
             assert(strstr(check->message, "The decrypted EBOOT.elf in the title's folder") != NULL);
 
-            /* A copy the user put there wins and is never replaced. */
+            /* Another dump under the same disc ID gets its own program, not the first one's
+               (#5583). */
+            plain_elf[sizeof(plain_elf) - 1] ^= 0x33u;
+            sealed_len = seal_with_builtin_recipe(sealed, sizeof(sealed), plain_elf,
+                                                  sizeof(plain_elf), 0xD91613F0u, 0xD91613F0u);
+            write_sysdir_eboot_iso(sealed_iso, sealed, sealed_len);
+            player_app_build_compatibility_preflight(wiz, true, true, &executable_report);
+            check = find_preflight_check(&wiz->wizard.preflight, "EXECUTABLE");
+            assert(check && check->status == PREFLIGHT_OK);
+            assert(strstr(check->message, "decrypted from the disc with the built-in tables") != NULL);
+            produced = fopen(decrypted_elf, "rb");
+            assert(produced != NULL);
+            assert(fread(read_back, 1, sizeof(read_back), produced) == sizeof(plain_elf));
+            assert(fclose(produced) == 0);
+            assert(memcmp(read_back, plain_elf, sizeof(plain_elf)) == 0);
+
+            /* A copy the user put there wins and is never replaced, for another dump neither. */
+            plain_elf[sizeof(plain_elf) - 1] ^= 0x33u;
+            sealed_len = seal_with_builtin_recipe(sealed, sizeof(sealed), plain_elf,
+                                                  sizeof(plain_elf), 0xD91613F0u, 0xD91613F0u);
+            write_sysdir_eboot_iso(sealed_iso, sealed, sealed_len);
             build_synthetic_mips_elf(user_elf);
             user_elf[sizeof(user_elf) - 1] ^= 0x5Au; /* differs from the disc's */
             produced = fopen(decrypted_elf, "wb");
@@ -34756,13 +34776,14 @@ int main(int argc, char **argv) {
                     }
                 }
 
+                /* The second one finds the first one's copy, and takes the disc's own (#5583). */
+                remove(module_copy);
                 for (uint32_t tag = 0x457B05F0u; tag <= 0x457B06F0u; tag += 0x100u) {
                     library_len = seal_with_disc_library_recipe(
                         library, sizeof(library), prx_bytes, sizeof(prx_bytes), tag, tag,
                         0x0006u, 4u);
                     write_guest_module_disc(module_iso_path, "ULUS99996", "libfont.prx",
                                             library, library_len);
-                    remove(module_copy);
                     player_app_build_compatibility_preflight(wiz, true, true,
                                                              &executable_report);
                     module_check = find_preflight_check(&wiz->wizard.preflight, "GUEST_MODULES");
@@ -34776,8 +34797,8 @@ int main(int argc, char **argv) {
                            sizeof(prx_bytes));
                     assert(fclose(produced) == 0);
                     assert(memcmp(read_back, prx_bytes, sizeof(prx_bytes)) == 0);
-                    assert(remove(module_copy) == 0);
                 }
+                assert(remove(module_copy) == 0);
 
                 /* No PARAM.SFO: the image is not read as a game disc. */
                 library_len = seal_with_disc_library_recipe(
