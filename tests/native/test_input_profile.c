@@ -690,6 +690,42 @@ static void test_save_load_round_trip(void) {
     printf("[INPUT_PROFILE_TEST] Subtest 6 PASSED!\n");
 }
 
+#if defined(_WIN32) || defined(_WIN64)
+/* #5588: a write lost in the middle, with the last one succeeding, left an incomplete file in the
+ * good one's place. A lock on one byte near the end of the first 4 KiB refuses every whole buffer
+ * and lets the short last one through. */
+static void test_a_write_lost_in_the_middle_keeps_the_file(void) {
+    printf("[INPUT_PROFILE_TEST] A write lost in the middle keeps the old file...\n");
+    const char *path = "input_profile_lost_write_test.json";
+    const char *tmp = "input_profile_lost_write_test.json.tmp";
+    char diag[256];
+    static NkInputProfileFile doc, loaded;
+    nk_input_profile_file_init_default(&doc);
+    assert(nk_input_profile_file_set_title(&doc, "TEST80001", &doc.global, diag, sizeof(diag)) == NK_OK);
+    assert(nk_input_profile_file_save(&doc, path, diag, sizeof(diag)) == NK_OK);
+    FILE *f = fopen(path, "rb");
+    assert(f && fseek(f, 0, SEEK_END) == 0);
+    long size = ftell(f);
+    assert(fclose(f) == 0);
+    assert(size > 4096 && size % 4096 > 0 && size % 4096 < 4000);
+
+    HANDLE held = CreateFileA(tmp, GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    assert(held != INVALID_HANDLE_VALUE && LockFile(held, 4000, 0, 1, 0));
+    doc.global.trigger_threshold = 9999;
+    assert(nk_input_profile_file_save(&doc, path, diag, sizeof(diag)) == NK_ERROR_IO);
+    assert(strstr(diag, "failed to write temporary profile file"));
+    assert(UnlockFile(held, 4000, 0, 1, 0) && CloseHandle(held));
+
+    assert(!nk_platform_file_exists(tmp));
+    assert(nk_input_profile_file_load(&loaded, path, diag, sizeof(diag)) == NK_OK);
+    assert(loaded.title_count == 1 && loaded.global.trigger_threshold != 9999);
+    assert(nk_input_profile_file_save(&doc, path, diag, sizeof(diag)) == NK_OK);
+    remove(path);
+}
+#endif
+
 /* -----------------------------------------------------------------------------
  * Subtest 7: Per-Title Map, Selection, and Global Fallback
  * -------------------------------------------------------------------------- */
@@ -3940,6 +3976,9 @@ int main(void) {
     test_future_version_refused();
     test_conflict_detection();
     test_save_load_round_trip();
+#if defined(_WIN32) || defined(_WIN64)
+    test_a_write_lost_in_the_middle_keeps_the_file();
+#endif
     test_per_title_selection_and_fallback();
     test_schema_one_migration();
     test_per_title_fail_closed();

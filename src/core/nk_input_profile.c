@@ -16,9 +16,6 @@
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <windows.h>
-#include <io.h>
-#else
-#include <unistd.h>
 #endif
 
 /* -----------------------------------------------------------------------------
@@ -2330,23 +2327,17 @@ static NkResult profile_document_write(
     fprintf(f, "  ]\n");
     fprintf(f, "}\n");
 
-    if (fflush(f) != 0) {
-        fclose(f);
+    /* As in nk_library.c: the file takes the old one's place only once every byte is written and
+       on disk. The last flush alone also succeeds after a lost write in the middle (#5588). */
+    bool written_whole = !ferror(f) && nk_platform_sync_file(f);
+    if (fclose(f) != 0) written_whole = false;
+    if (!written_whole) {
         nk_remove_utf8(tmp_path);
-        diag_set(diag_buf, diag_buf_sz, "failed to flush temporary profile file '%s'", tmp_path);
+        diag_set(diag_buf, diag_buf_sz, "failed to write temporary profile file '%s'", tmp_path);
         return NK_ERROR_IO;
     }
 
 #if defined(_WIN32) || defined(_WIN64)
-    int fd = _fileno(f);
-    if (fd >= 0) {
-        HANDLE hFile = (HANDLE)_get_osfhandle(fd);
-        if (hFile != INVALID_HANDLE_VALUE) {
-            FlushFileBuffers(hFile);
-        }
-    }
-    fclose(f);
-
     WCHAR wtmp[32768], wtarget[32768];
     if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, tmp_path, -1, wtmp, 32768) <= 0 ||
         MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, file_path, -1, wtarget, 32768) <= 0) {
@@ -2361,10 +2352,6 @@ static NkResult profile_document_write(
         return NK_ERROR_IO;
     }
 #else
-    int fd = fileno(f);
-    if (fd >= 0) fsync(fd);
-    fclose(f);
-
     if (rename(tmp_path, file_path) != 0) {
         remove(tmp_path);
         diag_set(diag_buf, diag_buf_sz, "atomic rename failed from '%s' to '%s'", tmp_path, file_path);
