@@ -1183,12 +1183,62 @@ static const char *const s_identity_disc_files[] = {
 };
 static int s_identity_disc_files_enabled;
 
+/* The production ISO reader, under names of its own beside the stubs below (#4988). They hand
+ * every call to it while s_disc_image_enabled is set, so a test can read a disc image file
+ * through the disc syscalls. The host read of the image can fail at one byte offset. */
+typedef enum {
+    DISC_FAULT_NONE,
+    DISC_FAULT_SHORT_ONCE, /* one read stops at the offset, the next one goes on */
+    DISC_FAULT_END,        /* the image ends at the offset */
+    DISC_FAULT_ERROR,      /* a read that reaches the offset is a host I/O error */
+} DiscFault;
+static int s_disc_image_enabled;
+static DiscFault s_disc_fault;
+static long s_disc_fault_at;
+
+static size_t disc_image_fread(void *dst, size_t size, size_t count, FILE *f) {
+    const long at = ftell(f);
+    if (s_disc_fault != DISC_FAULT_NONE && size == 1u && at >= 0 && at <= s_disc_fault_at &&
+        count > (size_t)(s_disc_fault_at - at)) {
+        count = (size_t)(s_disc_fault_at - at);
+        if (s_disc_fault == DISC_FAULT_SHORT_ONCE) s_disc_fault = DISC_FAULT_NONE;
+    }
+    return fread(dst, size, count, f);
+}
+
+static int disc_image_ferror(FILE *f) {
+    return (s_disc_fault == DISC_FAULT_ERROR && ftell(f) == s_disc_fault_at) || ferror(f);
+}
+
+#define iso_init               disc_image_init
+#define iso_lookup             disc_image_lookup
+#define iso_sector_extent_path disc_image_sector_extent_path
+#define iso_read               disc_image_read
+#define iso_physical_lba       disc_image_physical_lba
+#define iso_sector_count       disc_image_sector_count
+#define iso_list               disc_image_list
+#define fread                  disc_image_fread
+#define ferror                 disc_image_ferror
+#include "iso_public.c"
+#include "iso_dir_walk.c"
+#undef ferror
+#undef fread
+#undef iso_list
+#undef iso_sector_count
+#undef iso_physical_lba
+#undef iso_read
+#undef iso_sector_extent_path
+#undef iso_lookup
+#undef iso_init
+#undef s_reader
+
 int iso_sector_extent_path(const char *guest_path, char *out, size_t out_size) {
-    (void)guest_path; (void)out; (void)out_size;
+    if (s_disc_image_enabled) return disc_image_sector_extent_path(guest_path, out, out_size);
     return 0;
 }
 
 int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
+    if (s_disc_image_enabled) return disc_image_lookup(guest_path, out_lba, out_size);
     if (s_identity_disc_files_enabled && guest_path) {
         for (uint32_t i = 0; i < sizeof(s_identity_disc_files) / sizeof(s_identity_disc_files[0]); i++) {
             if (strcmp(guest_path, s_identity_disc_files[i]) == 0) {
@@ -1267,12 +1317,14 @@ static uint8_t umd_synthetic_byte(uint64_t position) {
 }
 
 int iso_sector_count(uint32_t *out_sectors) {
+    if (s_disc_image_enabled) return disc_image_sector_count(out_sectors);
     if (!s_umd_io_synthetic_enabled || !out_sectors) return -1;
     *out_sectors = s_umd_synthetic_sectors;
     return 0;
 }
 
 int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes) {
+    if (s_disc_image_enabled) return disc_image_read(lba, offset, dst, bytes);
     if (s_umd_io_synthetic_enabled && dst) {
         if (lba == UINT32_MAX) return -1; /* synthetic split file has a host I/O failure */
         if (lba == s_pgd_fixture_lba && offset >= s_pgd_fail_offset) return -1;
@@ -1302,6 +1354,7 @@ int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes) {
     return -1;
 }
 int iso_list(const char *guest_path, uint32_t index, IsoDirEntry *out) {
+    if (s_disc_image_enabled) return disc_image_list(guest_path, index, out);
     if (s_umd_io_synthetic_enabled && guest_path && index == 0u &&
         (strcmp(guest_path, "disc0:/") == 0 ||
          strcmp(guest_path, "disc0:/PSP_GAME") == 0))
@@ -1320,6 +1373,7 @@ int iso_list(const char *guest_path, uint32_t index, IsoDirEntry *out) {
     return guest_path && strcmp(guest_path, "disc0:/") == 0 ? 0 : -1;
 }
 uint32_t iso_physical_lba(uint32_t lba_or_token) {
+    if (s_disc_image_enabled) return disc_image_physical_lba(lba_or_token);
     return lba_or_token == UINT32_MAX ? 30u : lba_or_token;
 }
 
@@ -6548,6 +6602,151 @@ static void test_io_ioctl_disc0_seek_range_and_position(void) {
     s_umd_io_synthetic_enabled = 0;
 }
 
+/* #4988: a disc image with one file of two extents, sectors 30 and 34, and other data in the
+ * sectors between them. The primary tree names it MULTI.BIN, with a Rock Ridge name; the Joliet
+ * tree gives a third name for the same extents. */
+enum {
+    DISC_IMAGE_SECTORS = 40, DISC_IMAGE_FIRST = 30, DISC_IMAGE_SECOND = 34,
+    DISC_IMAGE_TAIL = 4, DISC_IMAGE_SIZE = 2048 + DISC_IMAGE_TAIL,
+};
+
+static void disc_image_put16(uint8_t *p, uint16_t value) {
+    p[0] = p[3] = (uint8_t)value;
+    p[1] = p[2] = (uint8_t)(value >> 8);
+}
+
+static void disc_image_put32(uint8_t *p, uint32_t value) {
+    for (unsigned i = 0; i < 4u; i++) p[i] = p[7u - i] = (uint8_t)(value >> (8u * i));
+}
+
+/* One directory record (ECMA-119 9.1) with its system use area; returns the byte after it. */
+static uint8_t *disc_image_record(uint8_t *p, const void *name, size_t name_len, uint32_t lba,
+                                  uint32_t size, uint8_t flags, const void *system, size_t system_len) {
+    const size_t used = 33u + name_len + !(name_len & 1u);
+    const size_t length = (used + system_len + 1u) & ~(size_t)1u;
+    p[0] = (uint8_t)length;
+    disc_image_put32(p + 2, lba);
+    disc_image_put32(p + 10, size);
+    p[25] = flags;
+    disc_image_put16(p + 28, 1u);
+    p[32] = (uint8_t)name_len;
+    memcpy(p + 33, name, name_len);
+    if (system_len) memcpy(p + used, system, system_len);
+    return p + length;
+}
+
+static int disc_image_write(const char *path) {
+    enum { DIRECTORY = 2, MORE_EXTENTS = 128, PRIMARY_ROOT = 20, JOLIET_ROOT = 21 };
+    static const char primary[] = "MULTI.BIN;1", rock_ridge[] = "Rock Ridge name.bin";
+    static const char joliet[] = "Joliet name.bin";
+    static const uint8_t susp[] = {'S', 'P', 7, 1, 0xbe, 0xef, 0};
+    uint8_t nm[5 + sizeof(rock_ridge) - 1] = {'N', 'M', sizeof(nm), 1, 0};
+    uint8_t ucs2[2u * (sizeof(joliet) - 1u)] = {0};
+    memcpy(nm + 5, rock_ridge, sizeof(rock_ridge) - 1u);
+    for (size_t i = 0; i < sizeof(joliet) - 1u; i++) ucs2[2u * i + 1u] = (uint8_t)joliet[i];
+
+    uint8_t *image = calloc(DISC_IMAGE_SECTORS, 2048u);
+    if (!image) return 0;
+    static const uint8_t volume_type[] = {1, 2, 255};
+    for (uint32_t i = 0; i < 3u; i++) {
+        uint8_t *descriptor = image + (16u + i) * 2048u;
+        descriptor[0] = volume_type[i];
+        memcpy(descriptor + 1, "CD001\1", 6);
+        if (volume_type[i] == 255u) break;
+        disc_image_put16(descriptor + 124, 1u);
+        (void)disc_image_record(descriptor + 156, "", 1u, PRIMARY_ROOT + i, 2048u, DIRECTORY, NULL, 0u);
+    }
+    memcpy(image + 17u * 2048u + 88u, "%/E", 3);
+
+    uint8_t *p = image + PRIMARY_ROOT * 2048u;
+    p = disc_image_record(p, "", 1u, PRIMARY_ROOT, 2048u, DIRECTORY, susp, sizeof(susp));
+    p = disc_image_record(p, "\1", 1u, PRIMARY_ROOT, 2048u, DIRECTORY, NULL, 0u);
+    p = disc_image_record(p, primary, sizeof(primary) - 1u, DISC_IMAGE_FIRST, 2048u, MORE_EXTENTS,
+                          nm, sizeof(nm));
+    (void)disc_image_record(p, primary, sizeof(primary) - 1u, DISC_IMAGE_SECOND, DISC_IMAGE_TAIL, 0u,
+                            nm, sizeof(nm));
+    p = image + JOLIET_ROOT * 2048u;
+    p = disc_image_record(p, "", 1u, JOLIET_ROOT, 2048u, DIRECTORY, NULL, 0u);
+    p = disc_image_record(p, "\1", 1u, JOLIET_ROOT, 2048u, DIRECTORY, NULL, 0u);
+    p = disc_image_record(p, ucs2, sizeof(ucs2), DISC_IMAGE_FIRST, 2048u, MORE_EXTENTS, NULL, 0u);
+    (void)disc_image_record(p, ucs2, sizeof(ucs2), DISC_IMAGE_SECOND, DISC_IMAGE_TAIL, 0u, NULL, 0u);
+
+    memset(image + DISC_IMAGE_FIRST * 2048u, 'A', 2048u);
+    memset(image + (DISC_IMAGE_FIRST + 1u) * 2048u, '!',
+           (DISC_IMAGE_SECOND - DISC_IMAGE_FIRST - 1u) * 2048u);
+    memcpy(image + DISC_IMAGE_SECOND * 2048u, "tail", DISC_IMAGE_TAIL);
+
+    FILE *f = fopen(path, "wb");
+    const size_t written = f ? fwrite(image, 2048u, DISC_IMAGE_SECTORS, f) : 0u;
+    const int closed = f && fclose(f) == 0;
+    free(image);
+    return closed && written == DISC_IMAGE_SECTORS;
+}
+
+/* Reads the last 7 bytes of the split file, across its two extents, under one host fault: the
+ * syscall's result, the bytes it stored (the rest of the buffer stays '?') and the position. */
+static void disc_image_read_case(uint32_t fd, DiscFault fault, uint32_t result, const char *stored,
+                                 uint32_t position, const char *what) {
+    const uint32_t start = DISC_IMAGE_SIZE - 7u;
+    uint32_t high = 0u;
+    int ok = ms_cell_seek64(fd, start, 0u, &high) == start && high == 0u;
+    memset(SR_HOST_LINEAR(MS_CELL_BACK), '?', 8u);
+    s_disc_fault_at = DISC_IMAGE_SECOND * 2048L + 2L;
+    s_disc_fault = fault;
+    ok = ok && ms_cell_fd_call(MS_CELL_READ, fd, MS_CELL_BACK, 7u) == result;
+    s_disc_fault = DISC_FAULT_NONE;
+    ok = ok && (!stored || memcmp(SR_HOST_LINEAR(MS_CELL_BACK), stored, 8u) == 0) &&
+         ms_cell_fd_call(MS_CELL_LSEEK32, fd, 0u, 1u) == position;
+    expect(ok, what);
+}
+
+static void test_io_split_file_of_a_disc_image(void) {
+    static const char path[] = HLE_BUILD_ROOT "/hle_split_file_disc.iso";
+    static const char *const names[] = {
+        "disc0:/MULTI.BIN", "disc0:/Rock Ridge name.bin", "disc0:/Joliet name.bin",
+    };
+    const char *inherited = getenv("PSP_ISO");
+    char *previous = inherited ? strdup(inherited) : NULL;
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    nk_platform_mkdir_p(HLE_BUILD_ROOT);
+    const int ready = disc_image_write(path) && hle_test_setenv("PSP_ISO", path) &&
+                      disc_image_init() == 0;
+    expect(ready, "disc image: the production reader opens the synthetic image");
+    s_disc_image_enabled = ready;
+    for (size_t i = 0; ready && i < sizeof(names) / sizeof(names[0]); i++) {
+        const uint32_t fd = ms_cell_path_call(MS_CELL_OPEN, names[i], 1u);  /* RDONLY */
+        const int opened = fd >= 3u && fd < 64u;
+        expect(opened, "disc image: the split file opens by its primary, Rock Ridge and Joliet name");
+        if (!opened) continue;
+        uint32_t high = 0u;
+        expect(ms_cell_seek64(fd, 0, 2u, &high) == DISC_IMAGE_SIZE && high == 0u,
+               "disc image: the split file's size is the sum of its extents");
+        MEM_W32(MS_CELL_IOCTL_OUT, 0xa5a5a5a5u);
+        expect(ms_cell_ioctl(fd, 0x01020006u, 0u, 0u, MS_CELL_IOCTL_OUT, 4u) == 0u &&
+                   MEM_R32(MS_CELL_IOCTL_OUT) == DISC_IMAGE_FIRST,
+               "disc image: the start-sector ioctl gives the first extent's sector");
+        disc_image_read_case(fd, DISC_FAULT_NONE, 7u, "AAAtail?", DISC_IMAGE_SIZE,
+                             "disc image: a read across the extents skips the sectors between them");
+        disc_image_read_case(fd, DISC_FAULT_SHORT_ONCE, 7u, "AAAtail?", DISC_IMAGE_SIZE,
+                             "disc image: a read goes on after one short host read");
+        disc_image_read_case(fd, DISC_FAULT_END, 5u, "AAAta???", DISC_IMAGE_SIZE - 2u,
+                             "disc image: a read returns and counts only the bytes the image still has");
+        disc_image_read_case(fd, DISC_FAULT_ERROR, 0x80010005u, NULL, DISC_IMAGE_SIZE - 7u,
+                             "disc image: a host read error returns EIO and preserves the position");
+        disc_image_read_case(fd, DISC_FAULT_NONE, 7u, "AAAtail?", DISC_IMAGE_SIZE,
+                             "disc image: the same descriptor reads again after the error");
+        expect(ms_cell_fd_call(MS_CELL_CLOSE, fd, 0u, 0u) == 0u, "disc image: the split file closes");
+    }
+    s_disc_image_enabled = 0;
+    /* Without PSP_ISO the reader closes the image, so the file can go on Windows too. */
+    hle_test_setenv("PSP_ISO", NULL);
+    (void)disc_image_init();
+    expect(remove(path) == 0, "disc image: the reader has closed the image");
+    if (previous) hle_test_setenv("PSP_ISO", previous);
+    free(previous);
+}
+
 /* sceIoAssign / sceIoUnassign through the production syscall path. WipEout Pure's Memory
  * Stick insert handler assigns "fatms0:" to "msstor0p1:" through "fatms0:" read/write, and
  * its eject handler unassigns it; before these handlers both NIDs were unregistered and the
@@ -7877,6 +8076,7 @@ static void test_fd_namespace(void) {
     test_io_assign_through_syscall();
     test_io_memory_stick_cells_through_syscall();
     test_io_ioctl_disc0_seek_range_and_position();
+    test_io_split_file_of_a_disc_image();
     test_io_ioctl_pgd();
     test_io_pgd_resetup_and_block_failure();
     test_npdrm_edata_setup();
