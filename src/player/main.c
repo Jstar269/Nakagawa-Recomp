@@ -6750,6 +6750,11 @@ struct PlayerRun {
     bool achievements_login_abandoned;
     bool achievements_signout_pending;
     bool achievements_queue_load_checked;
+    /* When player_achievements_drop_unsupported looks again (SDL_GetTicks; 0: at once), and the
+       disc image it hashed last, with that hash. */
+    uint64_t achievements_unsupported_check_ms;
+    char achievements_unsupported_iso[NK_MAX_PATH];
+    char achievements_unsupported_hash[33];
     /* What the saved queue's load had to say, shown again once the sign-in has settled. */
     char achievements_queue_notice[160];
     /* nk_ach_events_dropped when last reported: a change is logged and shown once. */
@@ -7484,6 +7489,43 @@ static void player_achievements_report_dropped_events(PlayerRun *run) {
              player_utf8_fit(status, room), status, status[0] ? " " : "", note);
 }
 
+/* How long until the library is looked through again while saved unlocks still wait. */
+#define PLAYER_ACH_UNSUPPORTED_CHECK_MS 30000u
+
+/* v0.0.4 read the wrong memory in a game that achievements don't work in (#5659), so an unlock it
+   saved for one was not earned: it leaves the queue unsent (#5693). A game whose disc image cannot
+   be read now has no hash to find its unlocks by; it is tried again while any unlock waits. */
+static void player_achievements_drop_unsupported(PlayerRun *run, uint64_t now_ms) {
+    if (now_ms < run->achievements_unsupported_check_ms ||
+        nk_ach_pending_unlock_count(run->achievements) == 0u) return;
+    run->achievements_unsupported_check_ms = now_ms + PLAYER_ACH_UNSUPPORTED_CHECK_MS;
+    for (int i = 0; i < run->app.game_count; i++) {
+        if (!player_app_achievements_unsupported(&run->app, i)) continue;
+        const GameRecord *game = &run->app.games[i];
+        if (!run->achievements_unsupported_hash[0] ||
+            strcmp(run->achievements_unsupported_iso, game->iso_path) != 0) {
+            if (!nk_ach_psp_hash_iso(game->iso_path, run->achievements_unsupported_hash)) continue;
+            snprintf(run->achievements_unsupported_iso, sizeof run->achievements_unsupported_iso,
+                     "%s", game->iso_path);
+        }
+        const size_t dropped = nk_ach_drop_pending_game(run->achievements,
+                                                        run->achievements_unsupported_hash);
+        if (dropped) {
+            fprintf(stderr, "[PLAYER] RetroAchievements: %u saved unlock%s of %s dropped, not "
+                            "sent: achievements don't work in this game yet\n",
+                    (unsigned)dropped, dropped == 1u ? "" : "s", game->disc_id);
+        }
+    }
+}
+
+/* Sends the saved unlocks that are due. One time for both steps, so an unlock due again is looked
+   at first. */
+static void player_achievements_replay_saved(PlayerRun *run) {
+    const uint64_t now_ms = SDL_GetTicks();
+    player_achievements_drop_unsupported(run, now_ms);
+    nk_ach_replay_pending_unlocks(run->achievements, now_ms);
+}
+
 static bool player_run_sign_in_pending(const PlayerRun *run) {
     return run != NULL && run->achievements_login_pending;
 }
@@ -7563,7 +7605,8 @@ static void player_achievements_collect_events(PlayerRun *run) {
                         run, app->is_game_running && !run->guest_memory_channel_active
                                  ? "Signed in. Restart this game to start tracking."
                                  : "Signed in.");
-                    nk_ach_replay_pending_unlocks(run->achievements, SDL_GetTicks());
+                    run->achievements_unsupported_check_ms = 0u;
+                    player_achievements_replay_saved(run);
                 }
                 nk_secure_zero(username, sizeof username);
                 break;
@@ -9534,7 +9577,7 @@ static void player_frame_begin(PlayerRun *run) {
         player_achievements_collect_events(run);
         player_achievements_pump_badges(run);
         if (app->achievements_signed_in) {
-            nk_ach_replay_pending_unlocks(run->achievements, SDL_GetTicks());
+            player_achievements_replay_saved(run);
         } else if (!run->achievements_login_pending && !run->achievements_signout_pending &&
                    nk_ach_token_login_due(run->achievements, SDL_GetTicks())) {
             /* A sign-in at start that reached no server: the stored token again. */

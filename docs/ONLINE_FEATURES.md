@@ -328,7 +328,9 @@ release date. [RetroAchievements announcement, December 6, 2026](https://retroac
   does not identify its disc for RetroAchievements, asks for no achievement set, evaluates no frame and sends
   nothing, and its page says "Achievements don't work in this game yet."
   ([#5659](https://github.com/Jstar269/nakagawa-recomp/issues/5659)). An unlock that v0.0.4 saved for it while
-  offline is still sent after the next sign-in ([#5693](https://github.com/Jstar269/nakagawa-recomp/issues/5693)).
+  offline was not earned: the player drops it before the queue is sent, and its log says how many it dropped.
+  That needs the game in the library with a readable disc image, because the hash of the disc is what names the
+  game in the queue; until then its unlocks are treated like any other game's.
 - **No telemetry.** Nothing else about the player, the PC or play is sent.
 - **Tests** use rcheevos' server callback with canned responses and never touch the internet. The
   egress allowlist permits the player's existing transport as the caller, while the bridge and vendored

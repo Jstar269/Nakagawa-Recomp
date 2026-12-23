@@ -1476,6 +1476,30 @@ bool nk_ach_restore_pending_unlock(NkAch *ach, const NkAchPendingUnlock *unlock,
     return restored;
 }
 
+size_t nk_ach_drop_pending_game(NkAch *ach, const char *game_hash) {
+    if (!ach || !ach_hash_ok(game_hash)) return 0u;
+    ach_enter(ach);
+    const AchPendingReplay *replay = ach->pending_replay_current;
+    size_t kept = 0u;
+    for (size_t i = 0u; i < ach->pending_unlock_count; i++) {
+        const NkAchPendingEntry *entry = &ach->pending_unlocks[i];
+        const bool on_its_way =
+            entry->client_award_inflight ||
+            (replay && replay->achievement_id == entry->unlock.achievement_id &&
+             strcmp(replay->game_hash, entry->unlock.game_hash) == 0);
+        if (strcmp(entry->unlock.game_hash, game_hash) != 0 || on_its_way)
+            ach->pending_unlocks[kept++] = *entry;
+    }
+    const size_t dropped = ach->pending_unlock_count - kept;
+    if (dropped) {
+        memset(&ach->pending_unlocks[kept], 0, dropped * sizeof ach->pending_unlocks[0]);
+        ach->pending_unlock_count = kept;
+        ach_push(ach, NK_ACH_EVENT_QUEUE_CHANGED, 0u, 0u, 0u, NULL, NULL);
+    }
+    ach_leave(ach);
+    return dropped;
+}
+
 static void RC_CCONV ach_pending_replay_done(const NkAchResponse *response, void *done_ctx) {
     AchPendingReplay *replay = (AchPendingReplay *)done_ctx;
     NkAch *ach = replay->ach;

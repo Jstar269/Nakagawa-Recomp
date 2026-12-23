@@ -273,6 +273,7 @@ def synthetic_snd0_at3(frames: int = 16) -> bytes:
 def synthetic_art_iso(
     path: Path, *, include_picture: bool = True, icon_bytes: bytes | None = None,
     source_executable: bytes | None = None, clip: bytes | None = None,
+    param_sfo: bytes | None = None,
 ) -> None:
     sector_size = 2048
     icon_image = png_pixel(50, 190, 120) if icon_bytes is None else icon_bytes
@@ -284,6 +285,10 @@ def synthetic_art_iso(
         image += bytearray(sector_size)
     if source_executable is not None:
         assert len(source_executable) <= sector_size, "the synthetic executable must fit one sector"
+    param_lba = len(image) // sector_size
+    if param_sfo is not None:
+        assert len(param_sfo) <= sector_size, "the synthetic PARAM.SFO must fit one sector"
+        image += param_sfo.ljust(sector_size, b"\0")
 
     def both_endian(value: int) -> bytes:
         return struct.pack("<I", value) + struct.pack(">I", value)
@@ -327,6 +332,8 @@ def synthetic_art_iso(
         picture_size = len(png_pixel(50, 100, 190))
     if clip is not None:
         game_records += record(b"SND0.AT3;1", clip_lba, len(clip), False)
+    if param_sfo is not None:
+        game_records += record(b"PARAM.SFO;1", param_lba, len(param_sfo), False)
     if source_executable is not None:
         game_records += record(b"SYSDIR", 21, sector_size, True)
     image[17 * sector_size : 17 * sector_size + len(root_records)] = root_records
@@ -2480,6 +2487,7 @@ class NativePlayerUiTests(unittest.TestCase):
         portable_layout: str | None = None,
         move_portable_marker: bool = False,
         data_root_in_scratch: str | None = None,
+        saved_unlocks: bytes | None = None,
     ) -> dict[str, object]:
         with tempfile.TemporaryDirectory(prefix=".player-ui-test-", dir=ROOT) as tmp:
             scratch = Path(tmp)
@@ -2764,6 +2772,10 @@ class NativePlayerUiTests(unittest.TestCase):
                     library_missing_sources,
                     library_first_fields,
                 )
+            unlock_queue_file = data_folder / "achievements" / "unlock-queue.bin"
+            if saved_unlocks is not None:
+                unlock_queue_file.parent.mkdir(parents=True)
+                unlock_queue_file.write_bytes(saved_unlocks)
             if settings is not None:
                 # A settings.json saved before this run, where the player reads it.
                 config = (localappdata / "Nakagawa" / "config" if os.name == "nt"
@@ -2982,6 +2994,8 @@ class NativePlayerUiTests(unittest.TestCase):
                 "library": persisted_library,
                 "default_profile_files": default_profile_files(),
                 "data_folder_files": files_under(data_folder),
+                "unlock_queue": (unlock_queue_file.read_bytes() if unlock_queue_file.is_file()
+                                 else None),
                 "cheat_db_bytes": cheat_db.read_bytes() if cheat_db.is_file() else None,
                 "dedicated_files": files_under(dedicated),
                 "save_fixture": ({name: (saves / name).read_bytes() for name in files_under(saves)}
@@ -6767,6 +6781,61 @@ class NativePlayerUiTests(unittest.TestCase):
                 lines = re.findall(r"next_ui_title_achievements disc=UCUS98701 .* line=(\d)",
                                    str(run["stdout"]))
                 self.assertEqual(set(lines), {"0"}, run["stdout"])
+
+    def test_next_ui_saved_unlocks_of_hot_shots_tennis_are_dropped_not_sent(self) -> None:
+        """#5693: v0.0.4 could save an unlock nobody earned for a game that achievements don't
+        work in. After the sign-in that entry leaves the queue file unsent and the log names the
+        game; the other game's entry behind it is sent. With the game's disc image away there is
+        no hash to know its entry by, so nothing is dropped.
+
+        Failing before: the queue was checked for its account only, and both were sent."""
+        sfo, eboot = b"synthetic PARAM.SFO", b"synthetic EBOOT.BIN"
+        refused = hashlib.md5(sfo + eboot).hexdigest()
+        other = hashlib.md5(b"another synthetic game").hexdigest()
+        owner = hashlib.md5(b"Nakagawa Recomp unlock queue owner\nplayer_one").hexdigest()
+
+        def queue_file(*entries: tuple[str, int]) -> bytes:
+            return (b"NKRAQ001" + struct.pack("<II", 2, len(entries)) +
+                    (owner if entries else "0" * 32).encode() +
+                    b"".join(game.encode() + struct.pack("<IQ", number, 1_700_000_000)
+                             for game, number in entries))
+
+        sign_in = self.achievements_switch_steps() + (
+            "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN", "WAIT_VIEW=achievements_sign_in,5000",
+            "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=100", "TEXT=player_one", "KEY_RETURN",
+            "WAIT_MS=100", "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100",
+            "TEXT=hunter2", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=2000")
+        saved = queue_file((refused, 7001), (other, 5501))
+        # The server's answer names the unlock it awarded: only 5501's leaves the queue by it.
+        award = json.dumps({"Success": True, "AchievementID": 5501, "Score": 0,
+                            "SoftcoreScore": 5, "AchievementsRemaining": 1}).encode()
+        for readable in (True, False):
+            with self.subTest(readable=readable), \
+                    tempfile.TemporaryDirectory(prefix=".achievements-", dir=ROOT) as tmp:
+                folder = Path(tmp)
+                (folder / "login2.json").write_bytes(self.ACH_LOGIN_OK)
+                (folder / "awardachievement.json").write_bytes(award)
+                disc = folder / "tennis.iso"
+                if readable:
+                    synthetic_art_iso(disc, include_picture=False, source_executable=eboot,
+                                      param_sfo=sfo)
+                run = self.next_ui_run(
+                    "settings", sign_in, library_titles=1,
+                    library_first_disc_id="UCUS98701",
+                    library_first_fields={"iso_path": str(disc)}, saved_unlocks=saved,
+                    env_extra={"NK_UI_TEST_ACH_DIR": str(folder)})
+                awards = re.findall(r"ach_request .* fields=(r,\S*\ba\b\S*)", str(run["stdout"]))
+                self.assertEqual(len(awards), 1, run["stdout"])
+                dropped = re.findall(r"saved unlock.* dropped, not sent.*", str(run["stderr"]))
+                if readable:
+                    self.assertEqual(dropped, [
+                        "saved unlock of UCUS98701 dropped, not sent: achievements don't work in "
+                        "this game yet"], run["stderr"])
+                    self.assertEqual(run["unlock_queue"], queue_file(),
+                                     "the other game's unlock was sent")
+                else:
+                    self.assertEqual(dropped, [], run["stderr"])
+                    self.assertEqual(run["unlock_queue"], saved)
 
     # The smallest window at the largest text size, and the common window at design size.
     ACHIEVEMENTS_WHOLE_WINDOWS = ((960, 540, 150), (1280, 720, 100))

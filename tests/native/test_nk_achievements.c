@@ -68,6 +68,7 @@ static void note_no_channel(const char *what) {
 #define USER_RAM NK_ACH_PSP_USER_RAM_START
 #define USER_RAM_SIZE NK_ACH_PSP_USER_RAM_SIZE
 #define HASH "0123456789abcdef0123456789abcdef"
+#define HASH2 "fedcba9876543210fedcba9876543210"
 #define ACH_ADDR 0x00100u           /* user RAM offset the synthetic achievement watches */
 
 #ifndef SR_SELFTEST_BUILD_ROOT
@@ -909,6 +910,64 @@ static void test_refused_saved_unlock_does_not_hold_the_queue(uint8_t *ram) {
     nk_ach_destroy(ach);
 }
 
+/* #5693: one game's saved unlocks are dropped unsent and the other game's are sent. One already on
+ * its way is left to its answer; with no definite answer the next call drops it. */
+static void test_saved_unlocks_of_one_game_are_dropped(uint8_t *ram) {
+    Fake fake;
+    memset(&fake, 0, sizeof fake);
+    fake.award_status = 200;
+    const NkAchMemory mem = {ram, USER_RAM, USER_RAM_SIZE};
+    NkAch *ach = nk_ach_create(&mem, fake_transport, &fake);
+    CHECK(ach != NULL, "create");
+    if (!ach) return;
+    NkAchPendingUnlock first = saved_unlock(7001u);
+    NkAchPendingUnlock last = saved_unlock(7002u);
+    snprintf(first.game_hash, sizeof first.game_hash, "%s", HASH2);
+    snprintf(last.game_hash, sizeof last.game_hash, "%s", HASH2);
+    const NkAchPendingUnlock good = saved_unlock(5501u);
+    NkAchPendingUnlock left[3];
+    NkAchEvent ev[NK_ACH_EVENT_QUEUE];
+    CHECK(nk_ach_restore_pending_unlock(ach, &first, player_tag()) &&
+              nk_ach_restore_pending_unlock(ach, &good, player_tag()) &&
+              nk_ach_restore_pending_unlock(ach, &last, player_tag()), "restore three records");
+    CHECK(nk_ach_begin_login(ach, "Player", "TOKEN"), "login starts");
+    (void)take(ach, ev, NK_ACH_EVENT_QUEUE);
+
+    CHECK(nk_ach_drop_pending_game(ach, "not a hash") == 0u &&
+              nk_ach_drop_pending_game(ach, NULL) == 0u &&
+              nk_ach_drop_pending_game(ach, "00112233445566778899aabbccddeeff") == 0u &&
+              nk_ach_pending_unlock_count(ach) == 3u, "no such game drops nothing");
+    size_t n = take(ach, ev, NK_ACH_EVENT_QUEUE);
+    CHECK(has_event(ev, n, NK_ACH_EVENT_QUEUE_CHANGED) < 0, "and the file is left alone");
+
+    CHECK(nk_ach_drop_pending_game(ach, HASH2) == 2u, "both records of the game go");
+    CHECK(nk_ach_copy_pending_unlocks(ach, left, 3u) == 1u && left[0].achievement_id == 5501u &&
+              strcmp(left[0].game_hash, HASH) == 0, "the other game's record stays");
+    n = take(ach, ev, NK_ACH_EVENT_QUEUE);
+    CHECK(has_event(ev, n, NK_ACH_EVENT_QUEUE_CHANGED) >= 0, "the queue file is rewritten");
+    nk_ach_replay_pending_unlocks(ach, 1000u);
+    nk_ach_replay_pending_unlocks(ach, 40000u);
+    CHECK(count_requests(&fake, "r=awardachievement&") == 1 &&
+              strstr(fake.log[fake.requests - 1], "a=5501&") != NULL,
+          "only the other game's unlock is sent (%d award requests)",
+          count_requests(&fake, "r=awardachievement&"));
+
+    CHECK(nk_ach_restore_pending_unlock(ach, &first, player_tag()), "restore one again");
+    fake.defer = true;
+    nk_ach_replay_pending_unlocks(ach, 80000u);
+    NkAchDone done = fake.deferred_done;
+    fake.deferred_done = NULL;
+    fake.defer = false;
+    CHECK(done != NULL, "it is on its way");
+    CHECK(nk_ach_drop_pending_game(ach, HASH2) == 0u &&
+              nk_ach_pending_unlock_count(ach) == 1u, "one on its way is not called dropped");
+    const NkAchResponse busy = {"", 0u, 503};
+    if (done) done(&busy, fake.deferred_ctx);
+    CHECK(nk_ach_drop_pending_game(ach, HASH2) == 1u &&
+              nk_ach_pending_unlock_count(ach) == 0u, "with no definite answer it goes next time");
+    nk_ach_destroy(ach);
+}
+
 /* No definite answer: the record waits 30 seconds. A refused account: every record waits for
  * the next sign-in, and nothing is sent until then. */
 static void test_saved_unlock_waits_for_the_server_and_the_account(uint8_t *ram) {
@@ -1481,6 +1540,7 @@ static void test_every_entry_takes_the_lock(uint8_t *ram) {
     ENTERS((void)nk_ach_pending_unlock_count(ach), "nk_ach_pending_unlock_count");
     ENTERS((void)nk_ach_copy_pending_unlocks(ach, &record, 1u), "nk_ach_copy_pending_unlocks");
     ENTERS((void)nk_ach_copy_pending_owner(ach, tag), "nk_ach_copy_pending_owner");
+    ENTERS((void)nk_ach_drop_pending_game(ach, HASH2), "nk_ach_drop_pending_game");
     ENTERS((void)nk_ach_save_queue_file(ach, path), "nk_ach_save_queue_file");
     fake.defer = true;
     ENTERS(nk_ach_replay_pending_unlocks(ach, 1000u), "nk_ach_replay_pending_unlocks");
@@ -1574,8 +1634,6 @@ static void test_last_achievement_answered_as_the_game_ends(uint8_t *ram) {
 }
 
 /* ---- rc_client's own retries ------------------------------------------------------------ */
-
-#define HASH2 "fedcba9876543210fedcba9876543210"
 
 /* rc_client schedules a retry by its clock; the tests turn it by hand. */
 static rc_clock_t g_clock_ms;
@@ -5097,6 +5155,7 @@ int main(int argc, char **argv) {
     RUN_RAM(test_set_logic_stays_in_memory);
     RUN_RAM(test_sign_out_discards_saved_unlocks);
     RUN_RAM(test_refused_saved_unlock_does_not_hold_the_queue);
+    RUN_RAM(test_saved_unlocks_of_one_game_are_dropped);
     RUN_RAM(test_saved_unlock_waits_for_the_server_and_the_account);
     RUN_RAM(test_saved_unlocks_go_only_to_their_account);
     RUN_RAM(test_queue_file_names_its_account);
