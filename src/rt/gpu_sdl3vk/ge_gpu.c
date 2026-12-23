@@ -4939,15 +4939,19 @@ static Target *target_color_acquire(uint32_t fba, uint32_t stride, uint32_t fmt,
  * next run that draws there seeds it from guest memory again. Inside a run it is a target like any
  * other: a draw may sample it, and whatever else reads its bytes has them written back first
  * (hook_ram_prepare: a texture the cache decodes, vertices, indices, palettes, list words). */
-static int hook_ram_prepare(uint32_t addr, uint32_t bytes) {
+static int ram_targets_write_back(const Target *except, uint32_t addr, uint32_t bytes) {
     if (!s_ready || !bytes) return 1;
     int ok = 1;
     for (int i = 0; i < MAX_TGT; i++) {
         Target *t = &s_tgts[i];
-        if (!t->used || !t->gpu_valid || !key_is_ram(t->fba)) continue;
+        if (t == except || !t->used || !t->gpu_valid || !key_is_ram(t->fba)) continue;
         if (!target_readback_span(t, tgt_key(addr), bytes)) ok = 0;
     }
     return ok;
+}
+
+static int hook_ram_prepare(uint32_t addr, uint32_t bytes) {
+    return ram_targets_write_back(NULL, addr, bytes);
 }
 
 static int hook_ram_release(void) {
@@ -8895,6 +8899,17 @@ static void build_state(int persp, int sprite, Batch *b) {
             uint32_t bpp_s = src->fmt == 3 ? 4 : 2;
             uint32_t toff = tex_key - src->fba;
             s_cnt_rtt++;
+            /* A target in main RAM is bound only where its image holds every texel (#3286): ge.c reads
+             * on past the last column into the next row, and past the last row into the bytes below. A
+             * row of the texture another RAM target drew is written back first, which also puts it
+             * in src's image (target_write_back_reaches_others). */
+            const int ram_read = !is_vram(g->tex_addr);
+            const uint32_t width_s = src->stride < FB_W ? src->stride : FB_W;
+            const int ram_held = !ram_read ||
+                ((toff / bpp_s) % src->stride + (uint32_t)g->tex_w <= width_s &&
+                 (toff / bpp_s) / src->stride + (uint32_t)g->tex_h <= FB_H);
+            if (ram_read && ram_held)
+                (void)ram_targets_write_back(src, g->tex_addr, tex_span_size(g->tex_bufw, g->tex_w, g->tex_h));
             /* GPU-direct: bind the target image, addressing any pixel-aligned sub-rect
              * through the texel offset in texsize.zw — no readback, no CPU decode.
              * tex_fmt must EQUAL the target's psm: reinterpreting one 16-bit format as
@@ -8921,7 +8936,8 @@ static void build_state(int persp, int sprite, Batch *b) {
              * It decodes guest VRAM through the view, as ge.c does, once every target's pixels the
              * view can reach are there. */
             const int view_read = is_vram(g->tex_addr) && (g->tex_addr & 0x00200000u) != 0u;
-            const int plain_read = src->gpu_valid && !depth_read && !view_read && !nortt && !ge_tex_mip_active(g) &&
+            const int plain_read = src->gpu_valid && ram_held && !depth_read && !view_read && !nortt &&
+                !ge_tex_mip_active(g) &&
                 !g->tex_swizzle && (g->tex_bufw == src->stride || g->tex_bufw == 0) && (toff % bpp_s) == 0 &&
                 /* a wide row's pixels past the image are in guest VRAM alone (#3287) */
                 (src->stride <= FB_W || (toff / bpp_s) % src->stride + (uint32_t)g->tex_w <= FB_W) &&
@@ -9002,6 +9018,8 @@ static void build_state(int persp, int sprite, Batch *b) {
                 } else if (view_read) {
                     for (int i = 0; i < MAX_TGT; i++)
                         if (s_tgts[i].used && s_tgts[i].gpu_valid) (void)target_readback_span(&s_tgts[i], off, span);
+                } else if (ram_read) {
+                    (void)hook_ram_prepare(g->tex_addr, span);   /* every RAM target it runs into */
                 } else {
                     (void)target_readback_span(src, off, span);
                 }
@@ -9495,6 +9513,15 @@ static int native_alpha_mask_exact(void) {
  * runs it (F_CTEST). psp.frag also runs every logic op against the destination it reads
  * (BL_LOGIC), in every batch that writes colour: GEGPU_FALLBACK_LOGIC_OP keeps its place in the
  * counts, and no state gives it (#3285). */
+
+/* Whether a texture level's bytes meet the framebuffer the draw writes. */
+static int tex_level_meets_own_fb(uint32_t addr, uint32_t bufw, int w, int h) {
+    const GeState *g = s_ge;
+    const uint64_t fb0 = tgt_key(g->fbp), t0 = tgt_key(addr);
+    const uint64_t fb1 = fb0 + (uint64_t)(g->fbw ? g->fbw : 512u) * FB_H * ((g->fbfmt & 3u) == 3u ? 4u : 2u);
+    return t0 < fb1 && fb0 < t0 + tex_span_size(bufw, w, h);
+}
+
 /* The shader runs the stencil test before the pipeline depth test, so a stencil-fail
  * pixel the depth test would also reject, or a depth-fail pixel, can only be dropped: the
  * ops for them must be KEEP while the depth test is on. A test that always passes never
@@ -9508,10 +9535,21 @@ static int tex_reads_own_fb_tested(void) {
     const GeState *g = s_ge;
     if (!g->tex_enable || !g->tex_addr) return 0;
     if (!(g->atest_enable && (g->atest & 7u) != 1u) && !color_test_active(g)) return 0;
-    const uint64_t fb0 = tgt_key(g->fbp), t0 = tgt_key(g->tex_addr);
-    const uint64_t fb1 = fb0 + (uint64_t)(g->fbw ? g->fbw : 512u) * FB_H * ((g->fbfmt & 3u) == 3u ? 4u : 2u);
-    const uint64_t t1 = t0 + tex_span_size(g->tex_bufw, (int)g->tex_w, (int)g->tex_h);
-    return t0 < fb1 && fb0 < t1;
+    return tex_level_meets_own_fb(g->tex_addr, g->tex_bufw, g->tex_w, g->tex_h);
+}
+
+/* A draw into a framebuffer in main RAM that textures from that framebuffer's bytes, at any level.
+ * ge.c samples each pixel the draw has already stored; the GPU samples a copy from before the batch,
+ * the limit a framebuffer in VRAM has. One in main RAM stays on ge.c for such a draw (#3286). */
+static int ram_fb_feedback(void) {
+    const GeState *g = s_ge;
+    if (is_vram(g->fbp) || g->clear || !g->tex_enable || !g->tex_addr) return 0;
+    if (tex_level_meets_own_fb(g->tex_addr, g->tex_bufw, g->tex_w, g->tex_h)) return 1;
+    for (uint32_t i = 0; ge_tex_mip_active(g) && i < g->tex_max_level; i++)
+        if (tex_level_meets_own_fb(g->tex_mip_addr[i], g->tex_mip_bufw[i], 1 << g->tex_mip_wlog2[i],
+                                   1 << g->tex_mip_hlog2[i]))
+            return 1;
+    return 0;
 }
 
 static int stencil_gpu_supported(void) {
@@ -9533,11 +9571,13 @@ static int gpu_state_unsupported_reason(void) {
     if (s_ge->clear && (s_ge->clear_mode & 0x200) && !native_alpha_mask_exact())
         return GEGPU_FALLBACK_WRITE_MASK;
     /* Framebuffer placements the persistent-target model cannot represent: a color buffer whose
-     * rows leave main RAM or that lies in no memory, a stride above the largest a target takes, and
-     * a stride wider than the target images that is the depth buffer's too (zbw 0): no depth
-     * surface is that wide. */
-    if (!target_place_supported(s_ge->fbp, s_ge->fbw, s_ge->fbfmt & 3u)) return GEGPU_FALLBACK_RAM_FB;
-    if (s_ge->fbw > GEGPU_FB_MAX_STRIDE || (s_ge->fbw > FB_W && !s_ge->zbw)) return GEGPU_FALLBACK_WIDE_STRIDE;
+     * rows leave main RAM or that lies in no memory, one in main RAM the draw also textures from
+     * (ram_fb_feedback), a stride above the largest a target takes, and a depth stride (zbw, or with
+     * zbw 0 the colour stride) above the 512 pixels a depth surface holds. */
+    if (!target_place_supported(s_ge->fbp, s_ge->fbw, s_ge->fbfmt & 3u) || ram_fb_feedback())
+        return GEGPU_FALLBACK_RAM_FB;
+    if (s_ge->fbw > GEGPU_FB_MAX_STRIDE || (s_ge->zbw ? s_ge->zbw : s_ge->fbw) > FB_W)
+        return GEGPU_FALLBACK_WIDE_STRIDE;
     /* Mip levels one Vulkan mip chain cannot hold (#1373). */
     if (!tex_mip_chain_supported()) return GEGPU_FALLBACK_MIPS;
     return -1;
@@ -9719,11 +9759,10 @@ static int software_fallback_begin_counted(int forced, int cause, int counted) {
 }
 
 /* A primitive the GPU would draw but has no target for: begin_target failed (a colour target or
- * depth surface could not be made, or a depth stride above 512). It is handed to ge.c through
- * the software fallback's handover, so ge.c draws it over current guest VRAM; said once, then
- * counted. A draw past the rows of a target near the end of VRAM takes the same path, counted
- * apart (s_cnt_past_vram_end). The hook's result, as fallback_hook_result gives it (0, or 1 when
- * refused). */
+ * depth surface could not be made). It is handed to ge.c through the software fallback's handover, so
+ * ge.c draws it over current guest VRAM; said once, then counted. A draw past the
+ * rows of a target near the end of VRAM takes the same path, counted apart (s_cnt_past_vram_end). The
+ * hook's result, as fallback_hook_result gives it (0, or 1 when refused). */
 static int target_failed_fallback(void) {
     if (s_begin_past_vram_end) {
         if (!s_cnt_past_vram_end++)
