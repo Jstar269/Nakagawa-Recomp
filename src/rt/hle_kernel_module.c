@@ -170,8 +170,9 @@ static int real_module_start_enabled(void) {
  * and therefore has to cover every module, libfont included:
  *   "1"    - translated/real module_start may run for any module.
  *   unset  - translated libfont module_start runs, so the guest owns its own
- *             readiness, and so does a guest-placed module's unless host HLE serves
- *             its exports; every other module keeps the host bypass in h_StartModule.
+ *             readiness, and so does that of a guest-placed or fixed-address module
+ *             unless host HLE serves its exports; every other module keeps the host
+ *             bypass in h_StartModule.
  *   "0"    - no module_start runs for any module; libfont stops the run by name
  *             instead of synthesizing guest readiness.
  * Any other value is refused rather than guessed, and the refusal is named once. */
@@ -190,7 +191,8 @@ static ModuleStartPolicy module_start_policy(void) {
     if (!s_logged_bad_value) {
         s_logged_bad_value = 1;
         fprintf(stderr, "SR_REAL_MODULE_START: unsupported value \"%s\"; using the default "
-                        "(translated libfont and guest-placed module startup)\n", e);
+                        "(translated libfont, guest-placed and fixed-address module "
+                        "startup)\n", e);
     }
     return MODULE_START_LIBFONT_ONLY;
 }
@@ -1927,11 +1929,12 @@ answer:
 static uint32_t h_StopModule_Trace(CpuState *s) {
     uint32_t modid = A0;
     LoadedModule *mod = find_loaded_module(modid);
-    /* libfont's translated module_start runs under the default gate (module_start_policy),
-     * so its module_stop runs too. A trace-only stop here would leave the module STARTED,
-     * and sceKernelUnloadModule would refuse it with NOT_REMOVABLE. */
+    /* The translated module_start of libfont and of a module with an image runs under the
+     * default gate (module_start_policy), so its module_stop runs too. A trace-only stop here
+     * would leave the module STARTED, and sceKernelUnloadModule would refuse it with
+     * NOT_REMOVABLE. */
     if (!real_module_start_enabled() && mod &&
-        !mod->runtime_placed && !module_path_is(mod->path, "libfont.prx") &&
+        mod->image_base == 0u && !module_path_is(mod->path, "libfont.prx") &&
         mod->state == MODULE_STATE_STARTED && mod->start_entry_ran && mod->module_stop != 0) {
         uint32_t uid = sched_current_uid();
         fprintf(stderr, "TRACE_STOPMODULE: uid=0x%x pc=0x%08x ra=0x%08x modid=0x%08x\n",
@@ -2417,14 +2420,16 @@ int sr_hle_test_set_fixed_module_image(uint32_t uid, uint32_t base, uint32_t end
 #endif
 
 /* Whether sceKernelStartModule may run this module's module_start under the
- * SR_REAL_MODULE_START gate (module_start_policy). A guest-placed module is the game's own
- * code laid out by the guest allocator: its module_start runs by default, as libfont's does,
- * unless host HLE implements one of its exports -- then the host keeps serving them and the
- * guest init is bypassed like every other host-served module's. An export of a library the
- * guest owns (guest_module_owns_library) never makes its module host-served. */
+ * SR_REAL_MODULE_START gate (module_start_policy). A module with an image is the game's own
+ * code, laid out by the guest allocator (guest-placed) or at the address the manifest gives:
+ * its module_start runs by default, as libfont's does, unless host HLE implements one of its
+ * exports -- then the host keeps serving them and the guest init is bypassed like every other
+ * host-served module's. An export of a library the guest owns (guest_module_owns_library)
+ * never makes a guest-placed module host-served. */
 static int module_start_entry_allowed(const LoadedModule *mod, ModuleStartPolicy policy) {
+    int has_guest_code = mod->runtime_placed ? mod->code != NULL : mod->image_base != 0u;
     int guest_owned_start = module_path_is(mod->path, "libfont.prx") ||
-                            (mod->runtime_placed && mod->code && !mod->host_served);
+                            (has_guest_code && !mod->host_served);
     return policy == MODULE_START_ALLOW_ALL ||
            (policy == MODULE_START_LIBFONT_ONLY && guest_owned_start);
 }

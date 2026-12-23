@@ -2032,10 +2032,21 @@ static uint32_t libfont_start_call(CpuState *cpu, uint32_t uid) {
     return sr_hle_test_start_module(cpu);
 }
 
+/* One library a synthetic fixed-address PRX exports, with one function at
+ * SYNTH_LIBFONT_EXPORT_OFF. */
+typedef struct {
+    const char *name;
+    uint32_t nid;
+} SynthFixedLibrary;
+
 /* A source-owned PRX with a real module-info/export layout. Its export pointers
  * use the loaded guest-address form consumed by prx_loader; the HLE export
- * registrar must resolve those same fields back through the ELF segments. */
-static int write_synthetic_libfont_prx(const char *path, uint32_t base, int with_stop) {
+ * registrar must resolve those same fields back through the ELF segments. Its first
+ * export entry has no library name and holds module_start, the libfont export and, with
+ * with_stop, module_stop. Each of the `count` (at most two) named libraries follows as an
+ * entry of its own. */
+static int write_synthetic_fixed_prx(const char *path, uint32_t base, int with_stop,
+                                     const SynthFixedLibrary *libs, unsigned count) {
     enum { SIZE = 0x380, PHOFF = 0x34, MODOFF = 0x100, SHSTR_OFF = 0x2c0,
            SEG_SIZE = 0x200, EXPORT_VA = 0x100, TABLE_VA = 0x140,
            START_OFF = 0x70, RELOC_OFF = 0x360 };
@@ -2086,9 +2097,20 @@ static int write_synthetic_libfont_prx(const char *path, uint32_t base, int with
      * not with the $gp of whoever called StartModule/StopModule. */
     fixture_wr32(image + MODOFF + 32, SYNTH_LIBFONT_GP_LINK);
     fixture_wr32(image + MODOFF + 36, base + EXPORT_VA);
-    fixture_wr32(image + MODOFF + 40, base + EXPORT_VA + 16u);
+    fixture_wr32(image + MODOFF + 40, base + EXPORT_VA + 16u * (1u + count));
     uint8_t *entry = image + 0x80 + EXPORT_VA;
     entry[8] = 4;
+    for (unsigned i = 0; i < count; i++) {
+        const uint32_t pair_va = 0x160u + 8u * i, name_va = 0x180u + 32u * i;
+        uint8_t *lib = entry + 16u * (i + 1u);
+        fixture_wr32(lib, base + name_va);
+        lib[8] = 4;
+        fixture_wr16(lib + 10, 1);
+        fixture_wr32(lib + 12, base + pair_va);
+        fixture_wr32(image + 0x80 + pair_va, libs[i].nid);
+        fixture_wr32(image + 0x80 + pair_va + 4u, SYNTH_LIBFONT_EXPORT_OFF);
+        snprintf((char *)image + 0x80 + name_va, 32u, "%s", libs[i].name);
+    }
     /* The NIDs precede the corresponding addresses. Omit the stop function entirely
      * in the no-stop image, while keeping both the start and the regular export. */
     uint16_t function_count = with_stop ? 3u : 2u;
@@ -2129,6 +2151,128 @@ static int write_synthetic_libfont_prx(const char *path, uint32_t base, int with
     size_t written = fwrite(image, 1, sizeof(image), f);
     int close_result = fclose(f);
     return written == sizeof(image) && close_result == 0;
+}
+
+static int write_synthetic_libfont_prx(const char *path, uint32_t base, int with_stop) {
+    return write_synthetic_fixed_prx(path, base, with_stop, NULL, 0u);
+}
+
+/* The libraries a game ships as modules at fixed addresses (the "fixed-libraries" mode). The
+ * bases are synthetic; Hot Shots Tennis declares its psmf.prx and libpsmfplayer.prx so. */
+#define FIXED_PSMF_VERIFY_NID   0x2673646bu  /* scePsmfVerifyPsmf: no host handler */
+#define FIXED_MP3_INIT_NID      0x35750070u  /* sceMp3InitResource: a host handler */
+#define FIXED_CALLER_GP         0x08abc000u
+
+int sr_hle_test_module_host_served(uint32_t uid);
+
+static uint32_t s_fixed_start_calls, s_fixed_start_gp, s_fixed_stop_calls, s_fixed_psmf_calls;
+
+static void fixed_module_start(CpuState *s) {
+    s_fixed_start_calls++;
+    s_fixed_start_gp = s->r[28];
+    s->r[2] = 0u;
+}
+
+static void fixed_module_stop(CpuState *s) {
+    s_fixed_stop_calls++;
+    s->r[2] = 0u;
+}
+
+static void fixed_psmf_export(CpuState *s) {
+    s_fixed_psmf_calls++;
+    s->r[2] = 0x31u;
+}
+
+/* Write the PRX the manifest declares at `index`, load it through sceKernelLoadModule, and
+ * give it a translated module_start, export and module_stop unless `export_fn` is NULL. */
+static uint32_t fixed_library_load(unsigned index, const SynthFixedLibrary *libs, unsigned count,
+                                   RecompFn export_fn, uint32_t *base_out) {
+    const char *name = NULL, *guest_path = NULL;
+    char path[1024];
+    CpuState cpu;
+    int required = 0;
+    if (!sr_title_config_guest_module_at(index, &name, &guest_path, base_out, &required, NULL) ||
+        !runtime_module_path(path, sizeof(path), name) ||
+        !write_synthetic_fixed_prx(path, *base_out, 1, libs, count))
+        return 0u;
+    if (export_fn) {
+        sr_test_register_guest_fn(*base_out + 0x70u, fixed_module_start);
+        sr_test_register_guest_fn(*base_out + SYNTH_LIBFONT_EXPORT_OFF, export_fn);
+        sr_test_register_guest_fn(*base_out + SYNTH_LIBFONT_STOP_OFF, fixed_module_stop);
+    }
+    title_hle_write_cstr(0x08906000u, guest_path);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = 0x08906000u;
+    return sr_hle_test_load_module(&cpu);
+}
+
+static uint32_t fixed_library_call(uint32_t (*fn)(CpuState *), uint32_t uid) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = uid;
+    cpu.r[28] = FIXED_CALLER_GP;
+    return fn(&cpu);
+}
+
+/* A module the manifest places at a fixed address starts by the rule a guest-placed one
+ * does: its own translated module_start runs unless host HLE implements one of its exports. */
+static void test_fixed_library_modules(void) {
+    static const SynthFixedLibrary psmf[] = {{"scePsmf", FIXED_PSMF_VERIFY_NID}};
+    static const SynthFixedLibrary mp3[] = {{"sceMp3", FIXED_MP3_INIT_NID}};
+    CpuState cpu;
+    uint32_t base = 0, control_base = 0;
+
+    hle_test_setenv("SR_REAL_MODULE_START", NULL);
+    sr_hle_test_module_reset();
+
+    /* A library host HLE implements nothing of. Without its start the import has no provider,
+     * and calling it would stop the run at an unregistered NID, so the link is checked first. */
+    uint32_t uid = fixed_library_load(0, psmf, 1u, fixed_psmf_export, &base);
+    expect(uid != 0u && sr_hle_test_module_host_served(uid) == 0 &&
+               sr_hle_test_started_export(FIXED_PSMF_VERIFY_NID) == 0u,
+           "fixed scePsmf module: it loads, not host-served, with its export not linked yet");
+    expect(fixed_library_call(sr_hle_test_start_module, uid) == uid && s_fixed_start_calls == 1u &&
+               s_fixed_start_gp == base + SYNTH_LIBFONT_GP_LINK,
+           "fixed scePsmf module: StartModule runs its translated module_start with its own $gp");
+    int linked = sr_hle_test_started_export(FIXED_PSMF_VERIFY_NID) ==
+                 base + SYNTH_LIBFONT_EXPORT_OFF;
+    expect(linked, "fixed scePsmf module: its start links its export for importers");
+    memset(&cpu, 0, sizeof(cpu));
+    expect(linked && sr_syscall(&cpu, FIXED_PSMF_VERIFY_NID) == 0x31u && s_fixed_psmf_calls == 1u,
+           "fixed scePsmf module: an import runs the module's own function");
+
+    /* The control: host HLE implements the library and the title does not own it. */
+    uint32_t control = fixed_library_load(2, mp3, 1u, fixed_psmf_export, &control_base);
+    uint32_t starts = s_fixed_start_calls;
+    expect(control != 0u && sr_hle_test_module_host_served(control) == 1 &&
+               fixed_library_call(sr_hle_test_start_module, control) == control &&
+               s_fixed_start_calls == starts &&
+               sr_hle_test_started_export(FIXED_MP3_INIT_NID) == 0u,
+           "fixed sceMp3 module: host HLE keeps its exports and no guest code runs");
+    expect(fixed_library_call(sr_hle_test_stop_module, control) == 0u &&
+               s_fixed_stop_calls == 0u &&
+               fixed_library_call(sr_hle_test_unload_module, control) == 0u,
+           "fixed sceMp3 module: it stops without guest code and unloads");
+
+    expect(fixed_library_call(sr_hle_test_stop_module, uid) == 0u && s_fixed_stop_calls == 1u,
+           "fixed scePsmf module: StopModule runs its translated module_stop");
+    expect(fixed_library_call(sr_hle_test_unload_module, uid) == 0u &&
+               sr_hle_test_started_export(FIXED_PSMF_VERIFY_NID) == 0u &&
+               sr_hle_test_image_count() == 0u,
+           "fixed scePsmf module: it unloads and its export goes");
+
+    /* The kill switch covers it too. */
+    hle_test_setenv("SR_REAL_MODULE_START", "0");
+    starts = s_fixed_start_calls;
+    uid = fixed_library_load(0, psmf, 1u, fixed_psmf_export, &base);
+    expect(uid != 0u && fixed_library_call(sr_hle_test_start_module, uid) == uid &&
+               s_fixed_start_calls == starts &&
+               sr_hle_test_started_export(FIXED_PSMF_VERIFY_NID) == 0u &&
+               fixed_library_call(sr_hle_test_stop_module, uid) == 0u &&
+               fixed_library_call(sr_hle_test_unload_module, uid) == 0u,
+           "fixed scePsmf module: SR_REAL_MODULE_START=0 runs no guest code");
+    hle_test_setenv("SR_REAL_MODULE_START", NULL);
+    sr_hle_test_module_reset();
 }
 
 static void test_synthetic_libfont_startup(const char *name, const char *guest_path,
@@ -4277,6 +4421,10 @@ static void test_guest_module_load_binding(void) {
             expect(0, "libfont startup manifest binding is present");
         return;
     }
+    if (strcmp(mode, "fixed-libraries") == 0) {
+        test_fixed_library_modules();
+        return;
+    }
     if (!name || !guest_path || strcmp(name, "c285-runtime.prx") != 0) {
         expect(0, "runtime regression selects the declared synthetic PRX");
         return;
@@ -4428,7 +4576,6 @@ static void test_prx_export_relocation_behavior(void) {
 int sr_hle_test_last_prx_host_served(void);
 void sr_hle_test_unregister_late_imports(uint32_t lo, uint32_t hi);
 unsigned sr_hle_test_psmf_players_used(void);   /* hle_mpeg.c (#286) */
-int sr_hle_test_module_host_served(uint32_t uid);
 
 /* Replaces the first little-endian copy of `from` in the file with `to`. */
 static int fixture_patch_u32(const char *path, uint32_t from, uint32_t to) {

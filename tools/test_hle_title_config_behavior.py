@@ -79,6 +79,26 @@ def libfont_selftest_manifest(tmp_path: Path) -> Path:
     return path
 
 
+def fixed_library_selftest_manifest(tmp_path: Path) -> Path:
+    """A validated synthetic manifest with three guest modules at fixed addresses, in the
+    order the native ``fixed-libraries`` mode loads them."""
+    (tmp_path / "modules").mkdir(exist_ok=True)
+    manifest = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    manifest["modules"][:0] = [{
+        "name": name,
+        "load_address": load_address,
+        "required": True,
+        "role": "guest-prx",
+        "guest_path": f"disc0:/PSP_GAME/USRDIR/module/{name}",
+        "load_address_evidence": "provisional",
+    } for name, load_address in (("fixed-psmf.prx", 0x09F00000),
+                                 ("fixed-player.prx", 0x09F10000),
+                                 ("fixed-mp3.prx", 0x09F20000))]
+    path = tmp_path / "synthetic-fixed-libraries.json"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    return path
+
+
 def selftest_make() -> str:
     """The make that builds the production-HLE selftest on this host, or a named skip.
 
@@ -122,9 +142,10 @@ def hle_file_containing(needle: str) -> tuple[str, str]:
 
 def run_libfont_selftest(make: str, tmp_path: Path, manifest_path: Path,
                          hle_source: tuple[str, str] | None = None,
-                         build_root: Path | None = None) -> subprocess.CompletedProcess:
-    """Build and run the production HLE selftest against the synthetic libfont
-    manifest. ``hle_source`` is (path, text): the text replaces that runtime HLE
+                         build_root: Path | None = None,
+                         mode: str = "libfont-startup") -> subprocess.CompletedProcess:
+    """Build and run one guest-module ``mode`` of the production HLE selftest against
+    ``manifest_path``. ``hle_source`` is (path, text): the text replaces that runtime HLE
     source through a private Makefile, so a mutation is executed in a temporary
     directory rather than described. ``build_root`` (unmutated runs only) is a
     build root shared with other cases that link the same configuration; the
@@ -170,7 +191,7 @@ def run_libfont_selftest(make: str, tmp_path: Path, manifest_path: Path,
     env = os.environ.copy()
     env = with_toolchain_path(make, env)
     env["SR_MODULE_DIR"] = str(tmp_path / "modules")
-    env["SR_TEST_GUEST_MODULE_LOAD"] = "libfont-startup"
+    env["SR_TEST_GUEST_MODULE_LOAD"] = mode
     return subprocess.run(command, cwd=ROOT, capture_output=True, text=True,
                           env=env, timeout=300)
 
@@ -422,6 +443,19 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
             "FAIL: SR_REAL_MODULE_START=0 does not execute translated module_start",
             mutant_output,
         )
+
+    def test_fixed_address_library_modules_start_by_the_guest_placed_rule(self):
+        """A module at a fixed address runs its own start and stop code and serves its
+        importers, as a guest-placed one does, unless host HLE implements its exports."""
+        make = selftest_make()
+        with scratch_dir.TemporaryDirectory(prefix="nakagawa_fixed_libraries_") as tmp:
+            tmp_path = Path(tmp)
+            result = run_libfont_selftest(make, tmp_path, fixed_library_selftest_manifest(tmp_path),
+                                          mode="fixed-libraries")
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn("0 failures", output)
+        self.assertIn("PRX link: scePsmfVerifyPsmf (0x2673646b) -> guest 0x09f00090", output)
 
     def test_manifest_module_load_honours_address_and_refuses_collision(self):
         make = selftest_make()
