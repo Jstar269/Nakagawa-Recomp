@@ -1286,7 +1286,8 @@ an entry under Apps & features. It makes no network call.
   `%LOCALAPPDATA%\Nakagawa` (the `config`, `data`, `cache`, `logs` and `saves` folders) unless you tick "Also delete my
   games, saves and settings" on the uninstall page and confirm a second time; a silent uninstall never deletes them. A
   RetroAchievements sign-in token in Windows Credential Manager also stays unless you tick the box; the box removes
-  that token too. A junction or symbolic link inside those folders is removed as a link and what it points to is left alone. Close the
+  that token too. A portable `bin\data` always stays: when there is one, the page names it, and the box is only about
+  `%LOCALAPPDATA%\Nakagawa`. A junction or symbolic link inside those folders is removed as a link and what it points to is left alone. Close the
   player first: the uninstaller does not close it, and stops without changing anything while it runs.
 - **One copy per shortcut name:** the installer and `tools/stage_install.py` write the same Start-menu shortcut, so
   Setup refuses to install while a shortcut of that name starts another copy (for example one made by

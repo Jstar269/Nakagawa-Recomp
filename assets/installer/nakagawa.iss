@@ -605,9 +605,23 @@ begin
   Result := FileExists(Exe) and (not SaveStringToFile(Exe, '', True));
 end;
 
+{ What the uninstall page says stays. The uninstaller always keeps bin\data, the data folder of a copy that uses
+  portable.txt (docs/SETUP.md, Portable mode), and the box deletes only the folders under DataRoot. }
+function UninstallHeading(const AppDir, DataRoot: String): String;
+var
+  PortableData: String;
+begin
+  PortableData := AppDir + '\bin\data';
+  if DirExists(PortableData) then
+    Result := 'This removes the program. Your games, saves and settings in ' + PortableData + ' stay. The box below is only about those in ' + DataRoot + '.'
+  else
+    Result := 'This removes the program. Your imported games, saves and settings stay in ' + DataRoot + ' unless you tick the box below.';
+end;
+
 { The uninstall page: one box, unchecked. A silent uninstall skips it and keeps the data. }
 function InitializeUninstall(): Boolean;
 var
+  Extra: Integer;
   Form: TSetupForm;
   Heading, Detail: TNewStaticText;
   Box: TNewCheckBox;
@@ -642,11 +656,16 @@ begin
     Heading.AutoSize := False;
     Heading.WordWrap := True;
     Heading.Height := ScaleY(48);
-    Heading.Caption := 'This removes the program. Your imported games, saves and settings stay in ' + UserDataRoot + ' unless you tick the box below.';
+    Heading.Caption := UninstallHeading(ExpandConstant('{app}'), UserDataRoot);
+    { Two folder names can need more lines than the page has room for: it grows by what is missing. }
+    Extra := Heading.AdjustHeight;
+    if Extra < 0 then
+      Extra := 0;
+    Form.ClientHeight := Form.ClientHeight + Extra;
     Box := TNewCheckBox.Create(Form);
     Box.Parent := Form;
     Box.Left := ScaleX(16);
-    Box.Top := ScaleY(72);
+    Box.Top := ScaleY(72) + Extra;
     Box.Width := Form.ClientWidth - ScaleX(32);
     Box.Height := ScaleY(20);
     Box.Caption := 'Also delete my games, saves and settings';
@@ -654,7 +673,7 @@ begin
     Detail := TNewStaticText.Create(Form);
     Detail.Parent := Form;
     Detail.Left := ScaleX(36);
-    Detail.Top := ScaleY(98);
+    Detail.Top := ScaleY(98) + Extra;
     Detail.Width := Form.ClientWidth - ScaleX(52);
     Detail.AutoSize := False;
     Detail.WordWrap := True;
@@ -718,7 +737,8 @@ end;
 { Tests only (tools/test_installer.py, RealProbeTests); a release build never defines TestProbe. /PROBE=userdata
   runs RemoveUserDataIn on /ROOT= and writes its warning (if any) to /OUT= when supplied.
   /PROBE=upgrade runs RemoveDroppedFiles on /ROOT= with /OLDSUMS= as the previous
-  install's manifest; /PROBE=samepath writes same or different to /OUT= for SamePath(/A=, /B=). It then writes the
+  install's manifest; /PROBE=samepath writes same or different to /OUT= for SamePath(/A=, /B=); /PROBE=heading
+  writes UninstallHeading(/APP=, /ROOT=) to /OUT=. It then writes the
   probe's name to /DONE= and exits before the wizard, so nothing is installed, and nothing at all happens without a
   known /PROBE=. /PROBE=credential drives FinishUninstall with synthetic inputs and a fake credential store. }
 function InitializeSetup(): Boolean;
@@ -752,6 +772,9 @@ begin
     Message := FinishUninstall(Step, ExpandConstant('{param:CONFIRMED|1}') = '1',
       ExpandConstant('{param:SILENTCASE|0}') = '1', ExpandConstant('{param:ROOT|}'));
   end
+  else if Probe = 'heading' then
+    SaveStringToFile(ExpandConstant('{param:OUT|}'),
+      UninstallHeading(ExpandConstant('{param:APP|}'), ExpandConstant('{param:ROOT|}')), False)
   else if Probe = 'samepath' then
   begin
     if SamePath(ExpandConstant('{param:A|}'), ExpandConstant('{param:B|}')) then

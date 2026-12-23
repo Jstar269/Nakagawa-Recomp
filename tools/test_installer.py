@@ -301,6 +301,11 @@ class UninstallRuleTests(unittest.TestCase):
         self.assertNotIn("Result := False", body)
         self.assertIn("Result := (Found.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) <> 0;", body)
 
+    def test_the_uninstall_page_shows_the_heading_for_this_install(self):
+        # RealProbeTests runs UninstallHeading itself; this pins what the page hands it.
+        init = self.text[self.text.index("function InitializeUninstall"):]
+        self.assertIn("Heading.Caption := UninstallHeading(ExpandConstant('{app}'), UserDataRoot);", init)
+
     def test_an_uninstall_while_the_player_runs_changes_nothing(self):
         # Inno's uninstaller does not close programs (measured: a silent uninstall left the locked player behind
         # after removing the shortcut and the uninstall entry), so the script stops it first.
@@ -1039,6 +1044,22 @@ class RealProbeTests(unittest.TestCase):
         self.run_probe("credential", installer=Path(summary["installer"]), ROOT=data, OUT=out)
         self.assertFalse((data / "config").exists())
         self.assertEqual(out.read_text(encoding="utf-8").splitlines(), ["ProbePlayer/RetroAchievements 1 0"])
+
+    def test_the_uninstall_page_names_the_folder_that_stays(self):
+        out = self.root / "heading.txt"
+        app = self.root / "app"
+        root = self.root / "local" / "Nakagawa"
+        (app / "bin").mkdir(parents=True)
+        (app / "bin" / "portable.txt").touch()  # the marker alone: no data was kept there yet
+        self.run_probe("heading", APP=app, ROOT=root, OUT=out)
+        self.assertEqual(out.read_text(encoding="utf-8"),
+                         f"This removes the program. Your imported games, saves and settings stay in {root} unless you "
+                         "tick the box below.")
+        (app / "bin" / "data").mkdir()
+        self.run_probe("heading", APP=app, ROOT=root, OUT=out)
+        self.assertEqual(out.read_text(encoding="utf-8"),
+                         f"This removes the program. Your games, saves and settings in {app / 'bin' / 'data'} stay. "
+                         f"The box below is only about those in {root}.")
 
     def same_path(self, a: str, b: str) -> str:
         out = self.root / "samepath.txt"
