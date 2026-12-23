@@ -8258,8 +8258,7 @@ static int videorec_audio_hooks(const char *dir, const char *which) {
                      : output2 ? guest_mpeg_import(PB_NID_OUT2_BLOCK, 0x8000u, PB_AU_A, 0, 0, 0)
                                : guest_mpeg_import(PB_NID_OUTPUT_BLOCK, (uint32_t)channel, 0x8000u,
                                                    PB_AU_A, 0, 0);
-        /* sceAudioOutput2OutputBlocking returns 0; the other two return the sample count. */
-        CHECK(r == (output2 ? 0u : (uint32_t)PB_FRAMES),
+        CHECK(r == (uint32_t)PB_FRAMES,   /* each of the three returns the sample count */
               "videorec-audio: the production output handler takes the block");
     }
     s_vcount++;

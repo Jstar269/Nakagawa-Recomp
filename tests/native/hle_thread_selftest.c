@@ -24958,8 +24958,7 @@ static void test_audio_reserve_auto_channel_order(void) {
  * inside the first one's wait, where the scheduler would run it.
  *
  * MUTANT: drop the audio_waiting check in audio_output_mode -- the second output is pushed too.
- * MUTANT: drop it in audio_src_output -- the 48000 Hz cell pushes twice.
- * MUTANT: leave the record set after the wait -- the output after it is refused. */
+ * MUTANT: drop it in audio_src_output -- the 48000 Hz cell pushes twice. */
 enum { AUDIO_CONTEND_BUF = 0x08a00000u, AUDIO_CONTEND_BUSY = 0x80260002u };
 static uint32_t s_contend_nid, s_contend_a0, s_contend_a1, s_contend_a2;
 static unsigned s_contend_waits;
@@ -26073,7 +26072,7 @@ static void test_audio_src_matches_the_measured_contract(void) {
  * and full level.
  *
  * MUTANT: size the converted buffer for 4111 frames again -- every rate below 44100 Hz comes up short.
- * MUTANT: take rate 0 as the rate before it -- 4111 samples become 3776 frames. */
+ * MUTANT: take rate 0 as 48000 Hz -- 4111 samples become 3776 frames. */
 static void test_audio_src_plays_every_psp_rate(void) {
     enum { RATE_BUF = 0x08a00000u, BLOCK = 4111u, TONE_HZ = 1000u, LEVEL = 8000 };
     static const uint32_t rates[] = {8000u, 11025u, 12000u, 16000u, 22050u, 24000u, 32000u, 44100u, 48000u, 0u};
