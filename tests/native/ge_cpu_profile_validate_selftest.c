@@ -4146,6 +4146,67 @@ static void test_ge_bounding_box_branch(void) {
     printf("BBOX cases=%u (software and GPU hooks)\n", (unsigned)(sizeof cases / sizeof cases[0]));
 }
 
+/* #5690: BOUNDINGBOX uses up its vertices as a draw does. Each row is one box and how far a PSP moved
+ * VADDR and IADDR over it (pspautotests gpu/bounding/vertexaddr.expected); then a box and a sprite
+ * share one vertex array with VADDR set once, and the sprite is drawn from the vertices after the
+ * box's. */
+static void test_ge_bounding_box_advance(void) {
+    static const struct { const char *name; uint32_t vtype; uint32_t count, vertices, indices; } cases[] = {
+        {"float", 3u << 7, 1u, 12u, 0u},
+        {"s16", 2u << 7, 1u, 6u, 0u},
+        {"s8", 1u << 7, 1u, 3u, 0u},
+        {"through", (3u << 7) | (1u << 23), 1u, 12u, 0u},
+        {"normal-texcoord-s8", (1u << 7) | (1u << 5) | 1u, 1u, 8u, 0u},
+        {"weights-8", 3u | (7u << 2) | (3u << 5) | (3u << 7) | (3u << 9) | (7u << 14), 1u, 68u, 0u},
+        {"morphs-8", 3u | (7u << 2) | (3u << 5) | (3u << 7) | (3u << 9) | (7u << 18), 1u, 320u, 0u},
+        {"weights-and-morphs", 3u | (7u << 2) | (3u << 5) | (3u << 7) | (3u << 9) | (7u << 14) | (7u << 18), 1u,
+         544u, 0u},
+        {"index16", (3u << 7) | (2u << 11), 64u, 0u, 128u},
+        {"index8", (3u << 7) | (1u << 11), 64u, 0u, 64u},
+        {"index32", (3u << 7) | (3u << 11), 64u, 0u, 256u},
+    };
+    memset(SR_HOST(BBOX_VERTS), 0, 0x400u);
+    memset(SR_HOST(BBOX_INDICES), 0, 0x100u);
+    for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        char name[64];
+        snprintf(name, sizeof name, "bbox_advance[%s]", cases[k].name);
+        s_pc = LIST_BBOX;
+        emit_setup();
+        W(0x12, cases[k].vtype);
+        W(0x01, BBOX_VERTS & 0xFFFFFFu);
+        W(0x02, BBOX_INDICES & 0xFFFFFFu);
+        W(0x07, cases[k].count);
+        W(0x0F, 0); W(0x0C, 0);
+        run_list(LIST_BBOX, name);
+        const GeState *g = ge_state_ptr();
+        if (g->vaddr != BBOX_VERTS + cases[k].vertices || g->iaddr != BBOX_INDICES + cases[k].indices) {
+            fprintf(stderr, "%s: VADDR moved by %d and IADDR by %d, recorded %u and %u\n", name,
+                    (int)(g->vaddr - BBOX_VERTS), (int)(g->iaddr - BBOX_INDICES), cases[k].vertices, cases[k].indices);
+            expect(0, name, "BOUNDINGBOX did not use up its vertices as a PSP does");
+        }
+    }
+
+    uint32_t v = depth_test_vertex(BBOX_SPRITES, 10u, 10u, 0u, BBOX_RED);   /* the box */
+    v = depth_test_vertex(v, 14u, 14u, 0u, BBOX_RED);
+    v = depth_test_vertex(v, 30u, 10u, 0u, BBOX_GREEN);                     /* the object */
+    (void)depth_test_vertex(v, 34u, 14u, 0u, BBOX_GREEN);
+    MEM_W32(bbox_px(BBOX_FB_A, 11u, 11u), BBOX_SENTINEL);
+    MEM_W32(bbox_px(BBOX_FB_A, 31u, 11u), BBOX_SENTINEL);
+    s_pc = LIST_BBOX;
+    emit_setup();
+    W(0x9C, BBOX_FB_A & 0xFFFFFFu); W(0x9D, 512u); W(0xD2, 3u);
+    W(0x21, 0); W(0x22, 0); W(0x24, 0); W(0x27, 0); W(0x28, 0); W(0xD3, 0); W(0xE8, 0); W(0xE9, 0);
+    W(0x12, BBOX_THROUGH16);
+    W(0x01, BBOX_SPRITES & 0xFFFFFFu);
+    W(0x07, 2u);
+    W(0x04, (6u << 16) | 2u);
+    W(0x0F, 0); W(0x0C, 0);
+    run_list(LIST_BBOX, "bbox_advance[draw]");
+    expect(MEM_R32(bbox_px(BBOX_FB_A, 31u, 11u)) == BBOX_GREEN &&
+           MEM_R32(bbox_px(BBOX_FB_A, 11u, 11u)) == BBOX_SENTINEL, "bbox_advance[draw]",
+           "the draw after a box did not go on after the box's vertices");
+}
+
 /* ---- Render-state motion tap (#2081) on the production GE object ----
  *
  * One list on a display framebuffer with depth: a clear sprite, a triangle strip skinned by two
@@ -6428,6 +6489,7 @@ int main(int argc, char **argv) {
     test_ge_fb_direct_access();
     test_ge_vram_depth_bit13_absolute_xor();
     test_ge_bounding_box_branch();
+    test_ge_bounding_box_advance();
     test_ge_vram_view_decode();
     test_ge_vram_view_sources();
     test_ge_vertex_cache(strip_cache);

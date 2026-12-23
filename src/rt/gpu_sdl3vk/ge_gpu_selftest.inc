@@ -7248,7 +7248,9 @@ static int coherence_run_lines(void) {
  * pictures must be the same, and nothing may take the software fallback.
  *   sprite-corners  a 2x2 picture on one sprite per order of corners: from the top right or the bottom
  *                   left corner it is turned by 90 degrees (#5668, pspautotests gpu/textures/rotate.expected);
- *   long-lines      lines that start or end far off the screen reach their ends on it (#5674, measured). */
+ *   long-lines      lines that start or end far off the screen reach their ends on it (#5674, measured);
+ *   box-then-draw   a sprite after a BOUNDINGBOX, with the vertex address set once, is drawn from the
+ *                   vertices after the box's (#5690, pspautotests gpu/bounding/vertexaddr.expected). */
 #define PRI_VERTS 0x08060000u
 #define PRI_VT (3u | (7u << 2) | (3u << 7))      /* float texcoord, 8888 colour, float position: CtpTexVtx */
 #define PRI_SPAN(n) ((uint32_t)(n) * (uint32_t)sizeof(CtpTexVtx))
@@ -7347,10 +7349,26 @@ static int pri_scene_long_lines(PriList *p, PriMark *m) {
     return n;
 }
 
+static int pri_scene_box_then_draw(PriList *p, PriMark *m) {
+    const uint32_t at = p->vaddr;
+    pri_vtx(p, 0xFF0000FFu, 0.0f, 0.0f, 50.0f, 50.0f);     /* the box, in view */
+    pri_vtx(p, 0xFF0000FFu, 0.0f, 0.0f, 60.0f, 60.0f);
+    pri_vtx(p, 0xFF00FF00u, 0.0f, 0.0f, 70.0f, 50.0f);     /* the object */
+    pri_vtx(p, 0xFF00FF00u, 0.0f, 0.0f, 80.0f, 60.0f);
+    stp_emit(&p->l, 0x01, at & 0x00FFFFFFu);
+    stp_emit(&p->l, 0x07, 2u);
+    stp_emit(&p->l, 0x04, (6u << 16) | 2u);
+    m[0] = (PriMark){ 55, 55, PRI_BG };
+    m[1] = (PriMark){ 70, 50, 0x00FF00u };
+    m[2] = (PriMark){ 79, 59, 0x00FF00u };
+    return 3;
+}
+
 static int coherence_run_primitives(void) {
     static const struct { const char *name; int (*build)(PriList *p, PriMark *m); } scenes[] = {
         { "sprite-corners", pri_scene_sprite_corners },
         { "long-lines", pri_scene_long_lines },
+        { "box-then-draw", pri_scene_box_then_draw },
     };
     const uint32_t base = 0x04000000u | 0x00140000u, bytes = FB_W * FB_H * 4u;
     uint8_t *out[2] = { (uint8_t *)malloc(bytes), (uint8_t *)malloc(bytes) };   /* ge.c's, the GPU's */

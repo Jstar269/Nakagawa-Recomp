@@ -5956,9 +5956,23 @@ static int transform_vtx_3d(uint32_t addr, const VFmt *vf, Vtx *o) {
  * box enclosing the view), a vertex at or behind the eye (w <= 0) or non-finite, the depth
  * range and the near/far planes, the drawing region, through-mode vertex types, a zero
  * count, a vertex or index span outside guest memory, and the PSP's handling of counts
- * above 0x100 (every vertex is tested here).  Whether BOUNDINGBOX advances VADDR/IADDR as PRIM does is also unmeasured;
- * it leaves them unchanged. */
+ * above 0x100 (every vertex is tested here).  Public PSP recordings now answer some of these
+ * (pspautotests gpu/bounding: count, planes); this test does not use them yet.
+ *
+ * The command uses up its vertices as a draw does, whatever the answer (ge_advance_vertices). */
 #define GE_BBOX_GUARD_PX 1.0f
+
+/* PRIM and BOUNDINGBOX leave VADDR behind the vertices they used, or IADDR behind the indices of an
+ * indexed draw, so the next command goes on from there. PSP recording for BOUNDINGBOX: pspautotests
+ * gpu/bounding/vertexaddr.expected (#5690). */
+static void ge_advance_vertices(uint32_t count) {
+    VFmt vf;
+    decode_vtype(ge.vtype, &vf);
+    const uint32_t idxfmt = (ge.vtype >> 11) & 3u;
+    if (idxfmt) ge.iaddr += count << (idxfmt - 1u);
+    else        ge.vaddr += count * (uint32_t)vf.stride;
+}
+
 static int ge_bounding_box_visible(uint32_t count) {
     VFmt vf;
     decode_vtype(ge.vtype, &vf);
@@ -8441,9 +8455,7 @@ static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr,
                 type, count, ge.vtype, vf.through, idxfmt, ge.tex_enable, ge.tex_fmt, ge.fbp, ge.vaddr, ge.iaddr, nthrough, ntransform);
     }
     uint32_t vbase = ge.vaddr, ibase = ge.iaddr;
-    /* Advance vertex/index pointer (PPSSPP GPUCommon::AdvanceVerts). */
-    if (idxfmt) ge.iaddr += (uint32_t)(count << (idxfmt - 1));
-    else        ge.vaddr += (uint32_t)(count * vf.stride);
+    ge_advance_vertices((uint32_t)count);
 
     /* The scene record (ge_scene.h): one predicted branch without a consumer. */
     if (__builtin_expect(s_scene_fn != NULL, 0))
@@ -9853,6 +9865,7 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
                 break;
             case GE_BOUNDINGBOX:
                 s_bbox_visible = ge_bounding_box_visible(data & 0xFFFFu);
+                ge_advance_vertices(data & 0xFFFFu);
 #if SR_GE_LIST_WINDOW_MUTANT != 8
                 ge_list_window_drop(&lw);
 #endif
