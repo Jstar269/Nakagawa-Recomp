@@ -216,11 +216,16 @@ NkResult input_settings_save(InputSettingsState *state, const char *custom_path)
  */
 bool input_settings_set_scope(InputSettingsState *state, const char *disc_id);
 
+/* The page opens for the selected game: on its own mapping if it has one, otherwise on the
+   global one, never on the game edited before (#5587). Creates no mapping. */
+void input_settings_open_for_disc(InputSettingsState *state, const char *disc_id);
+
 /**
  * @brief Switch between the global mapping and `disc_id`'s own mapping.
  *
  * Leaving a per-title scope for the global one drops that disc's entry, so a
- * disc the user put back on the global mapping really launches on it.
+ * disc the user put back on the global mapping really launches on it. Another
+ * disc's mapping being edited is left as it is, and `disc_id`'s own opens.
  * @return true when the scope changed; false when the switch was refused.
  */
 bool input_settings_toggle_scope(InputSettingsState *state, const char *disc_id);

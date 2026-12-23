@@ -567,11 +567,13 @@ static bool find_prx_source(const char *file_name, char *out_path,
                             size_t out_size) {
     if (!file_name || !file_name[0] || !out_path || out_size == 0) return false;
 #if defined(_WIN32) || defined(_WIN64)
-    const char *appdata = getenv("APPDATA");
-    const char *userprofile = getenv("USERPROFILE");
-    if (appdata && try_prx_tree(appdata, "PPSSPP", file_name, out_path, out_size)) return true;
-    if (userprofile && try_prx_tree(userprofile, "Documents/PPSSPP", file_name,
-                                    out_path, out_size)) return true;
+    /* As UTF-8: the narrow getenv gives an account name outside plain English in code-page
+       bytes, and then neither folder is found (#5558). */
+    char folder[NK_MAX_PATH];
+    if (nk_platform_env_utf8("APPDATA", folder, sizeof(folder)) == 1 && folder[0] &&
+        try_prx_tree(folder, "PPSSPP", file_name, out_path, out_size)) return true;
+    if (nk_platform_env_utf8("USERPROFILE", folder, sizeof(folder)) == 1 && folder[0] &&
+        try_prx_tree(folder, "Documents/PPSSPP", file_name, out_path, out_size)) return true;
 #else
     const char *home = getenv("HOME");
     const char *xdg_data = getenv("XDG_DATA_HOME");

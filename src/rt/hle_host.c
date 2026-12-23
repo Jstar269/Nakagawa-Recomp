@@ -517,6 +517,11 @@ FILE *ms0_fopen_utf8(const char *host_path, const wchar_t *mode) {
     return ms0_fopen_existence_utf8(host_path, mode, MS0_OPEN_BY_MODE);
 }
 
+/* The legacy-flat import's destination: a new file, never one that is there (#5629). */
+static FILE *ms0_create_import_utf8(const char *host_path) {
+    return ms0_fopen_existence_utf8(host_path, L"w+b", MS0_OPEN_NEW);
+}
+
 /* Removes a file the legacy-flat import created beneath the unified root and could not finish. */
 static int ms0_remove_import_utf8(const char *host_path) {
     return nk_remove_utf8(host_path) == 0;
@@ -1101,13 +1106,13 @@ FILE *ms0_fopen_guest_utf8(const char *guest_path, const wchar_t *mode,
     return ms0_fopen_rel_utf8(rel, mode, existence, status_out);
 }
 
-/* Compatibility helper for the legacy-flat import, whose destination was
- * already resolved beneath the unified root. The final open still enters the
- * descriptor-relative seam and never opens the joined pathname. */
-FILE *ms0_fopen_utf8(const char *host_path, const wchar_t *mode) {
+/* The legacy-flat import's destination, already resolved beneath the unified
+ * root: a new file, never one that is there (#5629). The final open still
+ * enters the descriptor-relative seam and never opens the joined pathname. */
+static FILE *ms0_create_import_utf8(const char *host_path) {
     char rel[SR_CD_REL_MAX];
     if (ms0_posix_host_relpath(host_path, rel, sizeof(rel)) != SR_CD_OK) return NULL;
-    return ms0_fopen_rel_utf8(rel, mode, MS0_OPEN_BY_MODE, NULL);
+    return ms0_fopen_rel_utf8(rel, L"w+b", MS0_OPEN_NEW, NULL);
 }
 
 /* Removes a file the legacy-flat import created beneath the unified root and could not finish,
@@ -1176,7 +1181,7 @@ int ms0_try_legacy_flat_import(const char *guest_path, const char *host_path) {
     FILE *src = sr_fopen_utf8(flat, L"rb");
     free(flat);
     if (!src) return 0;
-    FILE *dst = ms0_fopen_utf8(host_path, L"w+b");
+    FILE *dst = ms0_create_import_utf8(host_path);
     if (!dst) {
         fclose(src);
         return 0;

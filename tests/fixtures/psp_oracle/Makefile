@@ -190,6 +190,10 @@ else ifeq ($(CASE),hle-power-clock)
 CASE_ID = 92
 else ifeq ($(CASE),hle-hprm)
 CASE_ID = 93
+# 213: #5678's calls that SDL and other PSPDEV libraries make: the remote's key and latches,
+# scePowerTick, the Mt19937 pair and sceGeGetMtx (probe_hle_measure.c, PSP-HLE-HPRM-002).
+else ifeq ($(CASE),hle-hprm-keys)
+CASE_ID = 213
 else ifeq ($(CASE),hle-ctrl-latch)
 CASE_ID = 94
 else ifeq ($(CASE),hle-sysparam)
@@ -687,6 +691,9 @@ TARGET = $(BUILD_DIR)/hle_power_clock
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_power_imports.o
 else ifeq ($(CASE),hle-hprm)
 TARGET = $(BUILD_DIR)/hle_hprm
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_hprm_imports.o
+else ifeq ($(CASE),hle-hprm-keys)
+TARGET = $(BUILD_DIR)/hle_hprm_keys
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_hprm_imports.o
 else ifeq ($(CASE),hle-ctrl-latch)
 TARGET = $(BUILD_DIR)/hle_ctrl_latch

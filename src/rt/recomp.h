@@ -1751,6 +1751,14 @@ void sr_enhancement_update_begin(void);
  * flip wait (h_DisplayWaitVblankStart returning CAN_NOT_WAIT): the update's work
  * is done if it is the thread that passed the boundary. Only the first call per update counts. */
 void sr_enhancement_update_waits(void);
+/* A gated call with runs_on_press (section 9.2). The pad code calls the first when a guest read,
+ * peek or latch call is handed a button that was up in the sample handed before. The second, from
+ * generated code at the site, is nonzero when that happened since the current logic update began:
+ * a title that computes its button edges once per update shows a press in that update only, so the
+ * site makes its call in it even when the gate would skip it. Neither changes anything the guest
+ * reads. */
+void sr_enhancement_pad_press_handed(void);
+int sr_enhancement_pad_press(void);
 int sr_enhancement_logic_slowed(unsigned *rate);
 /* A clip_x_widen site (section 10.8), from generated code right after the call at the site
  * returns: the guest pointer `base` plus each of the `count` offsets addresses a column-major 4x4

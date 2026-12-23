@@ -1626,10 +1626,11 @@ static void test_download(void) {
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
                                zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_OFFLINE") == 0);
-    /* The three failures whose text says not to download by hand, and no other. */
+    /* The four failures after which the player offers no release page, and no other. */
     assert(nk_update_error_distrusts_release("UPDATE_SIGNATURE_INVALID"));
     assert(nk_update_error_distrusts_release("UPDATE_SIGNATURE_UNKNOWN_KEY"));
     assert(nk_update_error_distrusts_release("UPDATE_HASH_MISMATCH"));
+    assert(nk_update_error_distrusts_release("UPDATE_CHECKSUM_CONFLICT"));
     assert(!nk_update_error_distrusts_release("UPDATE_CHECKSUM_WRONG_FILE"));
     assert(!nk_update_error_distrusts_release("UPDATE_SIGNATURE_UNREADABLE"));
     assert(!nk_update_error_distrusts_release("UPDATE_OFFLINE"));
@@ -2056,6 +2057,32 @@ static void test_redirect_rule(void) {
             assert(script.requests == 1 && script.closed == 1);
         }
     }
+    /* package_http_open_following_any hands such an answer back for the caller to read, from the
+       URL that gave it; what the redirects may do stays the same (#5557). */
+    memset(&script, 0, sizeof(script));
+    script_hop(&script, 302, hops[0], NULL);
+    script_hop(&script, 404, NULL, "gone");
+    assert(package_http_open_following_any(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
+                                           &response));
+    assert(response.http_status == 404 && strcmp(response.final_url, hops[0]) == 0);
+    assert(response.has_content_length && response.content_length == 4u);
+    assert(response.read(response.context, body, sizeof(body), &got) && got == 4u);
+    response.close(response.context);
+    assert(script.requests == 2 && script.closed == 2);
+    memset(&script, 0, sizeof(script));
+    script_hop(&script, 302, "https://example.com/elsewhere", NULL);
+    script_hop(&script, 200, NULL, "hello");
+    assert(package_http_open_following_any(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
+                                           &response));
+    assert(script.requests == 1 &&
+           strcmp(response.final_url, "https://example.com/elsewhere") == 0);
+    response.close(response.context);
+    memset(&script, 0, sizeof(script));
+    for (size_t i = 0; i < 6; i++) script_hop(&script, 302, hops[i], NULL);
+    script_hop(&script, 200, NULL, "hello");
+    assert(!package_http_open_following_any(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
+                                            &response));
+    assert(script.requests == 6 && script.closed == script.opened);
     memset(&script, 0, sizeof(script));
     script_hop(&script, 0, NULL, NULL);
     assert(!package_http_open_following(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
