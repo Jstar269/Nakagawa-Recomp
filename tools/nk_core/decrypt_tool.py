@@ -182,41 +182,39 @@ def renew_decrypted_copies(iso_path: Union[Path, str], user_data_root: Union[Pat
     out_dir = ii.decrypted_module_dir(user_data_root, disc_id)
     if out_dir is None or not any(out_dir.glob("*.source")):
         return
-    stale: list[Path] = []
+    members: dict[str, tuple[str, ...]] = {"EBOOT.elf": ("PSP_GAME", "SYSDIR", "EBOOT.BIN")}
+    iso = ii._plain_iso_path(Path(iso_path), user_data_root)
     try:
-        iso = ii._plain_iso_path(Path(iso_path), user_data_root)
-        members: dict[str, tuple[str, ...]] = {"EBOOT.elf": ("PSP_GAME", "SYSDIR", "EBOOT.BIN")}
-        try:
-            # Plain ones too: the copy in the folder is preferred to the module on the disc.
-            members.update((candidate["name"], tuple(candidate["members"][0]))
-                           for candidate in ii.list_disc_module_candidates(iso))
-        except ii.IsoInspectionError:
-            pass  # the build stops at that boundary by itself
-        size = iso.stat().st_size
-        with iso.open("rb") as stream:
-            for name, member in members.items():
-                copy = out_dir / name
-                record = copy.with_name(name + ".source")
-                if not copy.is_file() or not record.is_file():
+        # Plain ones too: the copy in the folder is preferred to the module on the disc.
+        members.update((candidate["name"], tuple(candidate["members"][0]))
+                       for candidate in ii.list_disc_module_candidates(iso))
+    except ii.IsoInspectionError:
+        pass  # the build stops at that boundary by itself
+    size = iso.stat().st_size
+    with iso.open("rb") as stream:
+        for name, member in members.items():
+            copy = out_dir / name
+            record = copy.with_name(name + ".source")
+            if not copy.is_file() or not record.is_file():
+                continue
+            try:
+                match = re.fullmatch(rb"sha256:([0-9a-f]{64}) sha256:([0-9a-f]{64})\s*",
+                                     record.read_bytes())
+                if match is None or match[2].decode("ascii") != _file_sha256(copy):
                     continue
-                match = re.fullmatch(r"sha256:([0-9a-f]{64}) sha256:([0-9a-f]{64})\s*",
-                                     record.read_text(encoding="ascii"))
-                extent = ii._lookup_iso_file(stream, size, member)
-                if match is None or extent is None:
-                    continue
-                if match[1] != _member_sha256(stream, size, extent) and \
-                        match[2] == _file_sha256(copy):
-                    stale.append(copy)
-    except (OSError, UnicodeDecodeError, ii.IsoInspectionError):
-        pass  # what was not compared stays; the build reads the disc again and names its fault
-    for copy in stale:
-        try:
-            copy.unlink()
-        except OSError as exc:
-            raise StaleDecryptedCopyError(
-                f"{copy.name} was decrypted from another disc image with this disc ID and could "
-                f"not be replaced: {exc.strerror or exc}. Close the program that uses it, then "
-                "try again.") from exc
+                try:
+                    extent = ii._lookup_iso_file(stream, size, member)
+                    if extent is None or \
+                            match[1].decode("ascii") == _member_sha256(stream, size, extent):
+                        continue
+                except ii.IsoInspectionError:
+                    continue  # the build names what is wrong with the disc
+                copy.unlink()
+            except OSError as exc:
+                raise StaleDecryptedCopyError(
+                    f"{name} may have been decrypted from another disc image with this disc ID "
+                    f"and could not be checked or replaced: {exc.strerror or exc}. Close the "
+                    "program that uses it, then try again.") from exc
 
 
 def decrypt_disc(iso_path: Union[Path, str], user_data_root: Union[Path, str], disc_id: str,

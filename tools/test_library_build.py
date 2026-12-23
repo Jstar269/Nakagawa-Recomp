@@ -767,8 +767,15 @@ class LibraryBuildTests(unittest.TestCase):
             self.assertEqual(check(0, True), [elves[0]] * 2)
             self.assertEqual(check(1, False), [elves[0]] * 2, "nk_cli inspect changes nothing")
             with mock.patch.object(Path, "unlink", side_effect=PermissionError("in use")), \
-                    self.assertRaisesRegex(decrypt_tool.StaleDecryptedCopyError, "could not be replaced"):
+                    self.assertRaisesRegex(decrypt_tool.StaleDecryptedCopyError, "could not be checked or"):
                 check(1, True)
+            # A program copy with a damaged record is taken for the user's; the module after it is
+            # still compared.
+            record = folder / "EBOOT.elf.source"
+            kept = record.read_bytes()
+            record.write_bytes(b"\xff")
+            self.assertEqual(check(1, True), elves)
+            record.write_bytes(kept)
             self.assertEqual(check(1, True), [elves[1]] * 2)
             self.assertEqual(check(1, True), [elves[1]] * 2)
             # Plain on the other disc: its own module serves, not the copy.
