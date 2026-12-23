@@ -202,7 +202,9 @@ typedef struct NkTexReplChain {
     int cover_w, cover_h;
 } NkTexReplChain;
 /* Level 0 as nk_texrepl_lookup finds it, and the levels that follow it (nk_texrepl_lookup_level), at
- * most `most` in all. Returns 1 and fills `out` (give it back with nk_texrepl_unpin_chain), or 0. */
+ * most `most` in all and none below the image's 1x1 one, so the count is always one a mip chain of
+ * level 0's size can have; files listed past it are not read. Returns 1 and fills `out` (give it back
+ * with nk_texrepl_unpin_chain), or 0. */
 int nk_texrepl_lookup_chain(NkTexRepl *pack, const NkTexReplId *id, int most, NkTexReplChain *out);
 void nk_texrepl_unpin_chain(NkTexRepl *pack, NkTexReplChain *chain);
 /* Decodes PNG bytes as a pack image is decoded: refused, with a reason in `why`, unless the bytes

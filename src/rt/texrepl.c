@@ -2683,7 +2683,11 @@ int nk_texrepl_lookup_chain(NkTexRepl *p, const NkTexReplId *id, int most, NkTex
     memset(out, 0, sizeof(*out));
     Alias *a = drawable(p, id);
     if (!a) return 0;
-    while (out->levels < most && out->levels < NK_TEXREPL_MAX_LEVELS && pin_level(p, a, out->levels, &out->level[out->levels]))
+    const NkTexReplHit *const top = &out->level[0];
+    while (out->levels < most && out->levels < NK_TEXREPL_MAX_LEVELS &&
+           /* the image's 1x1 level is its last: a pack made from a dump lists a file for each of the texture's */
+           (!out->levels || (top->w > top->h ? top->w : top->h) >> out->levels) &&
+           pin_level(p, a, out->levels, &out->level[out->levels]))
         out->levels++;
     if (!out->levels) { p->stats.misses++; return 0; }
     p->stats.hits++;

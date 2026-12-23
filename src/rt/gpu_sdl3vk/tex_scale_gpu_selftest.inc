@@ -37,6 +37,10 @@
  *                    selects, constant or automatic, shows that level of the pack's image, levels the
  *                    pack does not bring are made from its last one, and new bytes in any level retire
  *                    the copy;
+ *   replace-tiny     1x1 and 2x2 images whose pack lists a file for each of the game's levels, more than
+ *                    the image has, are drawn, with their last level for the levels below it;
+ *   replace-target   a mip-mapped texture whose level 2 lies in a live render target is drawn as the GE
+ *                    made it, never from the pack's image, which is drawn while no target is there;
  *   replace-pal      a CLUT8 texture a pack file named the way PPSSPP names it lists (key and palette
  *                    identity written out from PPSSPP's formula in the cell) is drawn from the pack's
  *                    image; the build with NK_TEXREPL_MUTANT_NO_CLUTFORMAT_XOR fails here;
@@ -1529,6 +1533,124 @@ static int xst_cell_replace_chain(int f) {
     return ok;
 }
 
+/* Images smaller than the game's mip levels (#2580): a pack made from a dump lists a file for each of the
+ * texture's levels, so a small image has more files than levels. The files past its 1x1 level are not
+ * used, and the image is drawn all the same. */
+static int xst_cell_replace_tiny(int f) {
+    (void)f;
+    static const char *const cell = "replace-tiny";
+    static const struct { int side, game_levels; const char *what; } k[3] = {
+        { 2, 3, "a 2x2 image listed with three levels, for a texture with three" },
+        { 1, 3, "a 1x1 image listed with three levels, for a texture with three" },
+        { 1, 1, "a 1x1 image listed with three levels, for a texture with one" },
+    };
+    char dir[400], name[64], what[160];
+    uint32_t tex[XST_W * XST_H];
+    snprintf(dir, sizeof(dir), "%s/texrepl_gpu_tiny_pack", SR_SELFTEST_BUILD_ROOT);
+    int ok = nk_platform_mkdir_p(dir);
+    for (uint32_t c = 0; ok && c < 3u; c++) {
+        xst_pattern(tex, 840u + c);
+        xst_repl_name(tex, name, sizeof(name));
+        name[strlen(name) - 4u] = '\0';
+        for (int l = 0; ok && l < 3; l++) {
+            const int side = k[c].side >> l > 0 ? k[c].side >> l : 1;
+            char suffix[8] = "";
+            if (l) snprintf(suffix, sizeof(suffix), "_%d", l);
+            ok = xst_solid_png(dir, name, suffix, side, side, k_xst_level[l]);
+        }
+    }
+    xst_reset();
+    nk_tex_scale_set_sync(1);
+    NkTexRepl *saved = s_repl;
+    ok = ok && xst_repl_use(cell, dir);
+    for (uint32_t c = 0; ok && c < 3u; c++) {
+        const int last = k[c].side == 2 ? 1 : 0;   /* the image's 1x1 level */
+        xst_pattern(tex, 840u + c);
+        xst_upload(tex);
+        xst_chain_level(1u, 0x870u);
+        xst_chain_level(2u, 0x880u);
+        for (int l = 0; ok && l < k[c].game_levels; l++) {
+            const int x = 20 + 40 * l, y = 100 + 40 * (int)c;
+            const uint64_t bound0 = s_cnt_repl_bound;
+            if (k[c].game_levels > 1) xst_chain_state(1u, (float)l);
+            else xst_state(XST_BASE, XST_TEX, 3u, 1, 1);   /* filtered linearly, so its levels are looked up */
+            snprintf(what, sizeof(what), "%s, level %d", k[c].what, l);
+            ok = xst_quad(x, y, 16, 16, 16.0f, 16.0f);
+            if (ok && s_cnt_repl_bound == bound0) {
+                fprintf(stderr, "gpu texscale selftest: FAIL %s: %s, is not drawn\n", cell, what);
+                ok = 0;
+            }
+            ok = ok && xst_expect_solid(cell, what, x, y, 16, k_xst_level[l < last ? l : last]);
+        }
+    }
+    nk_texrepl_close(s_repl);
+    s_repl = saved;
+    xst_state(XST_BASE, XST_TEX, 3u, 1, 1);
+    if (ok) printf("gpu texscale selftest: PASS %-12s 1x1 and 2x2 images listed with more levels than they have are drawn\n", cell);
+    return ok;
+}
+
+/* A mip-mapped texture whose level 2 is at XST_RTT: replaced while that is plain VRAM, and drawn as the GE
+ * made it once a render target the GE drew lies there, whose pixels no pack image may stand for. */
+static int xst_cell_replace_target(int f) {
+    (void)f;
+    static const char *const cell = "replace-target";
+    const uint32_t drawn = 0xFF3355AAu;
+    char dir[400], name[64];
+    uint32_t tex[XST_W * XST_H];
+    snprintf(dir, sizeof(dir), "%s/texrepl_gpu_target_pack", SR_SELFTEST_BUILD_ROOT);
+    xst_pattern(tex, 850u);
+    xst_repl_name(tex, name, sizeof(name));
+    name[strlen(name) - 4u] = '\0';
+    int ok = nk_platform_mkdir_p(dir) && xst_solid_png(dir, name, "", 32, 32, k_xst_level[0]);
+    xst_reset();
+    nk_tex_scale_set_sync(1);
+    NkTexRepl *saved = s_repl;
+    ok = ok && xst_repl_use(cell, dir);
+    if (ok) {
+        xst_upload(tex);
+        xst_chain_level(1u, 0x890u);
+        memset(SR_HOST(XST_RTT), 0, XST_STRIDE * FB_H * 4u);
+        xst_wrote(XST_RTT, XST_STRIDE * FB_H * 4u);
+        xst_chain_state(1u, 2.0f);
+        s_ge->tex_mip_addr[1] = XST_RTT;
+        ge_state_note_external_write();
+        const uint64_t bound0 = s_cnt_repl_bound;
+        ok = xst_quad(20, 100, 16, 16, 16.0f, 16.0f) &&
+             xst_expect_solid(cell, "level 2 outside every target", 20, 100, 16, k_xst_level[0]);
+        if (ok && s_cnt_repl_bound == bound0) {
+            fprintf(stderr, "gpu texscale selftest: FAIL %s: the image is not drawn while no target is there\n", cell);
+            ok = 0;
+        }
+    }
+    if (ok) {
+        GeVtx p0, p1;
+        s_xst_rtt_target = 1;   /* the draws below write it back */
+        xst_state(XST_RTT, XST_TEX, 3u, 0, 1);
+        s_ge->tex_enable = 0;
+        ge_state_note_external_write();
+        wrap_vtx(&p0, 0.0f, 0.0f, drawn);
+        wrap_vtx(&p1, 64.0f, 64.0f, drawn);
+        s_tmpl_ok = 0;
+        ok = hook_sprite(&p0, &p1, 0) && submit_pending();
+        xst_chain_state(1u, 2.0f);
+        s_ge->tex_mip_addr[1] = XST_RTT;
+        ge_state_note_external_write();
+        const uint64_t bound0 = s_cnt_repl_bound;
+        ok = ok && xst_quad(60, 100, 16, 16, 16.0f, 16.0f);
+        if (ok && s_cnt_repl_bound != bound0) {
+            fprintf(stderr, "gpu texscale selftest: FAIL %s: a texture with a level in a render target is drawn from the pack\n", cell);
+            ok = 0;
+        }
+        ok = ok && xst_expect_solid(cell, "level 2 inside a target", 60, 100, 16, drawn);
+    }
+    nk_texrepl_close(s_repl);
+    s_repl = saved;
+    xst_state(XST_BASE, XST_TEX, 3u, 1, 1);
+    if (ok) printf("gpu texscale selftest: PASS %-12s a texture with a mip level in a render target is never replaced\n", cell);
+    return ok;
+}
+
 /* A replacement image for a 16x16 texture at factor rf, the same bytes wherever a cell needs it. */
 static uint32_t *xst_repl_image(int rf, uint32_t salt) {
     const int n = XST_W * rf * XST_H * rf;
@@ -1744,6 +1866,8 @@ static int xst_cell_dump(int f) {
         text[got] = '\0';
         if (!strstr(text, "[games]\nTEST00042 = textures.ini\n"))
             return xst_dump_fail("the dump's textures.ini does not name the run's game in [games]");
+        if (strstr(text, "2 to 6 times") || !strstr(text, "to any size up to 2048 pixels a side"))
+            return xst_dump_fail("the dump's textures.ini does not say how large its images may be made");
     }
     if (!xst_dump_draw()) return xst_dump_fail("a draw failed");
     if (!xst_dump_has(dir, name_b)) return xst_dump_fail("a texture already in the cache was not written when drawn again");
@@ -3028,6 +3152,7 @@ int gegpu_texscale_selftest(void) {
     static int (*const cells[])(int) = { xst_cell_scaled_draw, xst_cell_large, xst_cell_upload_cap,
                                          xst_cell_not_ready, xst_cell_rewrite, xst_cell_clut, xst_cell_replace,
                                          xst_cell_replace_size, xst_cell_replace_mips, xst_cell_replace_chain,
+                                         xst_cell_replace_tiny, xst_cell_replace_target,
                                          xst_cell_replace_palette, xst_cell_dump, xst_cell_dump_xxh,
                                          xst_cell_dump_palette, xst_cell_dump_mip, xst_cell_dump_redump,
                                          xst_cell_dump_async, xst_cell_dump_exit, xst_cell_dump_stuck,
@@ -3035,6 +3160,7 @@ int gegpu_texscale_selftest(void) {
                                          xst_cell_rtt, xst_cell_color_test, xst_cell_onetoone };
     static const char *const names[] = { "scaled-draw", "large", "upload-cap", "not-ready", "rewrite", "clut",
                                          "replace", "replace-size", "replace-mips", "replace-chain",
+                                         "replace-tiny", "replace-target",
                                          "replace-pal", "dump", "dump-xxh",
                                          "dump-pal", "dump-mip", "dump-redump", "dump-async", "dump-exit",
                                          "dump-stuck", "dump-thread", "dump-thread-busy", "budget", "rtt", "color-test",

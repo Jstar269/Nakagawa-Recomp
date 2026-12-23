@@ -6446,7 +6446,8 @@ static int tex_repl_find(const TexEnt *e, uint32_t levels, NkTexReplChain *chain
     img->h = chain->level[0].h;
     img->given = img->levels = chain->levels;
     for (int l = 0; l < chain->levels; l++) img->px[l] = chain->level[l].rgba;
-    /* An image smaller than the texture has fewer levels; the sampler then stays on its last. */
+    /* chain->levels is never more than the image's size has (nk_texrepl_lookup_chain), or no copy could be
+     * made of it. An image smaller than the texture has fewer levels; the sampler then stays on its last. */
     while (img->levels < (int)levels && (img->w > img->h ? img->w : img->h) >> img->levels) img->levels++;
     img->factor = nk_texrepl_lattice(img->w, img->h, chain->cover_w, chain->cover_h);
     *repl = (XsRepl){ img->w, img->h, img->levels, chain->cover_w, chain->cover_h, levels == 1u && img->levels > 1 };
@@ -6911,8 +6912,9 @@ int gegpu_texdump_start(const char *dir, char *err, size_t err_cap) {
         char text[512];
         int n = snprintf(text, sizeof(text),
                          "; Written by Nakagawa's texture dump. The PNG files beside it are named for the\n"
-                         "; textures they hold; enlarge them (2 to 6 times) and choose this folder as the\n"
-                         "; game's texture pack.\n[options]\nversion = 1\nhash = quick\n");
+                         "; textures they hold. Enlarge them, to any size up to %d pixels a side, keep their\n"
+                         "; names, and choose this folder as the game's texture pack.\n"
+                         "[options]\nversion = 1\nhash = quick\n", NK_TEXREPL_MAX_DIM);
         if (n > 0 && n < (int)sizeof(text) && game[0]) n += snprintf(text + n, sizeof(text) - (size_t)n, "[games]\n%s = textures.ini\n", game);
         /* Published whole and never over an ini the player has made meanwhile (read below). */
         if (n <= 0 || n >= (int)sizeof(text) || sr_file_publish_new(ini, text, (size_t)n) == SR_PUBLISH_FAILED) {

@@ -1759,7 +1759,9 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
     levels of its own, those are the whole chain and the files listed for other levels are not read, with a note.
     Otherwise a level counts only when every level below it is a readable image and level *n* is level 0's size halved
     *n* times (at least 1), as PPSSPP
-    loads a chain. `nk_texrepl_lookup_chain` gives the renderer the levels it can use.
+    loads a chain. `nk_texrepl_lookup_chain` gives the renderer the levels it can use: none
+    below the image's 1x1 one, so files a pack lists past it, as one made from a dump does for a small image, are
+    not read.
   - *Reported, not applied:* `[filtering]` (the game's own filtering is kept), `[games]`' per-game ini
     overrides (its list of disc IDs is read, as **Settings** says), `saveIndexed`, and any key or section this reader does not know, one `TEX_REPLACE: note:` line
     each. A texture `[indexed]` marks (`true`, `1` or `gpu`, looked up with the same wildcards) is not
@@ -2125,7 +2127,9 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   texture, uneven, equal and smaller, and one for a hash range, and checks every pixel; its `replace-mips` cell
   checks which of an image's own levels each render scale shows; and its `replace-chain` cell draws a mip-mapped
   texture at each constant level and at each automatic one, with a pack that brings every level and one that brings
-  level 0 alone, and checks that new bytes in level 2 retire the copy. The same cells run under the host twin, pixel
+  level 0 alone, and checks that new bytes in level 2 retire the copy. Its `replace-tiny` cell draws 1x1 and 2x2 images
+  listed with more levels than they have, and its `replace-target` cell checks that a texture with a mip level in a
+  render target is not replaced. The same cells run under the host twin, pixel
   for pixel. `tex-mips-selftest` checks how a missing level is made, and `tex-scale-selftest` that a worker makes it.
   `texrepl-selftest` also finds the pack below a chosen folder in each of those places, never another game's, and
   counts the images a folder and a ZIP name and do not hold. `ace-selftest` checks the key (optional, off when

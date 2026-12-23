@@ -2944,7 +2944,8 @@ static void test_lattice(void) {
 }
 
 /* A chain comes back whole and pinned: from separate files, stopping at the first unusable level or at the
- * number asked for, and from one DDS file. A budget that holds one chain cannot drop a level of it for
+ * number asked for, and from one DDS file. An image has no level below its 1x1 one, whatever files a pack
+ * lists there: a dump names a file for each of the texture's levels. A budget that holds one chain cannot drop a level of it for
  * another texture's image until it is given back. */
 static void test_chain_lookup(void) {
     char dir[512], path[600], err[256] = "";
@@ -2954,6 +2955,12 @@ static void test_chain_lookup(void) {
     save_png_spec("texrepl_chain", "a2.png", 2, 1, 0x403u);
     save_png_spec("texrepl_chain", "a3.png", 2, 2, 0x404u);   /* 1x1 is level 3's size */
     save_png_spec("texrepl_chain", "b.png", 8, 4, 0x405u);
+    save_png_spec("texrepl_chain", "d.png", 2, 1, 0x406u);
+    for (uint32_t i = 0; i < 4u; i++) {
+        char one[16];
+        snprintf(one, sizeof(one), "e%u.png", (unsigned)i);
+        save_png_spec("texrepl_chain", one, 1, 1, 0x407u + i);
+    }
     uint8_t blocks[24];
     for (size_t i = 0; i < sizeof(blocks); i += 8) memcpy(blocks + i, i == 8 ? kDxt1Key : kDxt1, 8);
     const DdsSpec sp = { 4, 4, 3, "DXT1", 0, { 0, 0, 0, 0 }, 0 };
@@ -2965,6 +2972,8 @@ static void test_chain_lookup(void) {
     pack_path(path, sizeof(path), "texrepl_chain", "textures.ini");
     write_text(path, "[options]\nhash = quick\n[hashes]\n0880f00000000403000000a1 = a0.png|a1.png|a2.png|a3.png\n"
                      "0880f00000000403000000b1 = b.png\n0880f00000000403000000c1 = c.dds\n"
+                     "0880f00000000403000000d2 = d.png|e0.png|e1.png\n"
+                     "0880f00000000403000000e1 = e0.png|e1.png|e2.png|e3.png\n"
                      "[hashranges]\n0880f000,8,16 = 8,4\n");
     const uint64_t a_bytes = (32u + 8u + 2u) * 4u;
     NkTexRepl *p = nk_texrepl_open(dir, a_bytes, err, sizeof(err));
@@ -2987,6 +2996,14 @@ static void test_chain_lookup(void) {
     CHECK(nk_texrepl_lookup_chain(p, &id, 12, &c) == 1 && c.levels == 3 && c.level[1].rgba == c.level[0].rgba + 16 &&
           c.level[2].rgba == c.level[1].rgba + 4 && c.level[1].rgba[0] == kDxt1KeyRow[0], "a chain in one DDS: %d levels", c.levels);
     nk_texrepl_unpin_chain(p, &c);
+    id.hash = 0xd2u;
+    CHECK(nk_texrepl_lookup_chain(p, &id, 12, &c) == 1 && c.levels == 2 && c.level[1].w == 1 && c.level[1].h == 1,
+          "a 2x1 image listed with three levels: %d", c.levels);
+    nk_texrepl_unpin_chain(p, &c);
+    id.hash = 0xe1u;
+    CHECK(nk_texrepl_lookup_chain(p, &id, 3, &c) == 1 && c.levels == 1 && c.level[0].w == 1,
+          "a 1x1 image listed with four levels: %d", c.levels);
+    nk_texrepl_unpin_chain(p, &c);
     id.dim = 0x0303u;   /* 8x8: no line gives it a range */
     id.hash = 0xd1u;
     CHECK(!nk_texrepl_lookup_chain(p, &id, 12, &c) && c.levels == 0, "an unlisted texture has a chain");
@@ -3008,6 +3025,7 @@ static void test_find_pack(void) {
     static const char *const kFiles[] = {
         "itself/textures.ini", "itself/PSP/TEXTURES/ULUS10515/textures.ini",
         "zipped/textures.zip", "named/0880c00000000303aaaa0001_1.dds",
+        "stick/MUSIC/x.txt", "stick/seplugins/x.txt",   /* so PSP is not the only folder of the stick */
         "stick/PSP/TEXTURES/ULUS10515/textures.ini", "stick/PSP/TEXTURES/ULES00001/textures.ini",
         "portable/memstick/PSP/TEXTURES/ULUS10515/textures.ini", "portable/assets/x.txt",
         "case/psp/Textures/ulus-10515/textures.ini", "psp folder/TEXTURES/ULUS10515/textures.ini",
