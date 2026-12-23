@@ -14011,6 +14011,11 @@ class NativePlayerUiTests(unittest.TestCase):
                 screens, focus = self.add_build_run(*events)
                 self.assertEqual(focus[0], self.ADD_BUILD_CANCEL)
                 self.assertEqual(screens[-1][0], "error", "the launch ran, for a game with no package")
+        # Leaving the app with Add in focus and coming back starts at Cancel again.
+        screens, focus = self.add_build_run("KEY_RIGHT", "WAIT_MS=100", "FOCUS_LOST", "WAIT_MS=300",
+                                            "FOCUS_GAINED", "WAIT_MS=300")
+        self.assertEqual(focus, [self.ADD_BUILD_CANCEL, self.ADD_BUILD_ADD, self.ADD_BUILD_CANCEL])
+        self.assertEqual(screens[-1], self.ADD_BUILD_VIEW)
         # A card over the question ends it, also with the focus on Add; the page is back after it.
         for card in ("ASK_ADD_BUILD=card-over", "ASK_ADD_BUILD=view-over"):
             with self.subTest(over=card):

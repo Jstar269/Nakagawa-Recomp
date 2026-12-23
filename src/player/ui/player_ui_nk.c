@@ -4253,6 +4253,8 @@ static void player_ui_push_system_back(const PlayerUiNk *player) {
 void player_ui_nk_note_window_focus(PlayerUiNk *player, bool focused) {
     if (player == NULL) return;
     player->window_unfocused = !focused;
+    /* Someone who comes back to "Add this game build?" starts at Cancel again. */
+    if (!focused && player->add_build_pushed) player->add_build_focus_pending = true;
 }
 
 /* Sounds follow the setting, and stay closed while a game starts or runs so its own
