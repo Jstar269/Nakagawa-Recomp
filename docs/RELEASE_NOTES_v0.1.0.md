@@ -184,11 +184,11 @@ and Vulkan 1.1. To try a PSP game you own, build it on a PC with the Android Nat
 2. On your PC, add your disc image to Nakagawa. On the game's page in the desktop version for this release, choose
    **Build for Android (Experimental)** if it is offered. Choose **Choose APK**, pick the same APK you installed on
    your device, then select **Build** or **Build again**, whichever is shown.
-3. Follow the transfer instructions on the PC. They copy one `.nkandroid` file to your device, or two folders if that
-   file is not there.
-4. Add the same disc image on your device and open the game's page. If you copied the `.nkandroid` file, choose
-   **Choose exported file** and pick it. Once the package check finishes, choose **IMPORT AND PLAY** if offered. An
-   already installed, ready package shows **PLAY** instead.
+3. Follow the transfer instructions on the PC. You copy one `.nkandroid` file to your device, for example by USB.
+4. Add the same disc image on your device and open the game's page. Choose **Choose exported file** and pick the
+   file. Once the package check finishes, choose **IMPORT AND PLAY** if offered. An
+   already installed, ready package shows **PLAY** instead. To replace it with a newer build, choose the newer file the
+   same way, then **Replace and play**. Your saves are kept.
 
 With a debug build of the app, four retail games have started from unchanged PC exports on one device (a Pixel 11
 Pro Fold) and reached their first screens. None of the four was played beyond those screens in this test, so
