@@ -13312,6 +13312,57 @@ static bool player_saves_folder_name_ok(const char *name) {
     return true;
 }
 
+typedef enum {
+    PLAYER_SAVE_SFO_PLAIN = 0,
+    PLAYER_SAVE_SFO_ENCRYPTED,
+    PLAYER_SAVE_SFO_UNREADABLE
+} PlayerSaveSfo;
+
+#define PLAYER_SAVE_SFO_MAX (1024u * 1024u)
+
+/* Whether games can load the save with this PARAM.SFO, by the runtime's rule
+   (savedata_crypt_mode in src/rt/savedata.c): the first byte of SAVEDATA_PARAMS is 0 for an
+   unencrypted save, as is a save without that entry; any other *mode is an encrypted one. The
+   runtime loads neither an encrypted save nor one whose PARAM.SFO does not parse, and does not
+   let a game save over either. */
+static PlayerSaveSfo player_saves_read_sfo(const char *path, uint8_t *mode) {
+    static const char key[] = "SAVEDATA_PARAMS";
+    PlayerSaveSfo state = PLAYER_SAVE_SFO_UNREADABLE;
+    FILE *file = nk_platform_open_regular_file(path);
+    uint8_t *sfo = file ? (uint8_t *)malloc(PLAYER_SAVE_SFO_MAX + 1u) : NULL;
+    size_t size = 0u;
+    *mode = 0u;
+    if (sfo) {
+        size = fread(sfo, 1, PLAYER_SAVE_SFO_MAX + 1u, file);
+        if (ferror(file) || size > PLAYER_SAVE_SFO_MAX) size = 0u;
+    }
+    if (file) fclose(file);
+    if (size > 20u && memcmp(sfo, "\0PSF", 4) == 0) {
+        const size_t keys = nk_read_le32(sfo + 8);
+        const size_t data = nk_read_le32(sfo + 12);
+        const size_t count = nk_read_le32(sfo + 16);
+        if (keys <= size && data <= size && count <= (size - 20u) / 16u) {
+            state = PLAYER_SAVE_SFO_PLAIN;
+            for (size_t i = 0; i < count; ++i) {
+                const uint8_t *entry = sfo + 20u + 16u * i;
+                const size_t name = nk_read_le16(entry);
+                const size_t length = nk_read_le32(entry + 4);
+                const size_t value = nk_read_le32(entry + 12);
+                if (name > size - keys || size - keys - name < sizeof(key) ||
+                    memcmp(sfo + keys + name, key, sizeof(key)) != 0 ||
+                    value > size - data || length > size - data - value) {
+                    continue;
+                }
+                if (length > 0u) *mode = sfo[data + value];
+                if (*mode != 0u) state = PLAYER_SAVE_SFO_ENCRYPTED;
+                break;
+            }
+        }
+    }
+    free(sfo);
+    return state;
+}
+
 typedef struct {
     char *name;
     bool folder;
@@ -15195,6 +15246,24 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
                            "\"%s\" has no PARAM.SFO, so it is not a PSP save. Pick a save's own "
                            "folder inside SAVEDATA.", name);
         return PLAYER_SAVES_FAILED;
+    }
+    /* Checked before the question to replace a save and before anything is copied (#2577): in
+       place, this save would stop the game from loading or saving under its name. */
+    {
+        uint8_t mode;
+        PlayerSaveSfo sfo = player_saves_read_sfo(param, &mode);
+        if (sfo != PLAYER_SAVE_SFO_PLAIN) {
+            player_saves_error(error, error_size,
+                               sfo == PLAYER_SAVE_SFO_ENCRYPTED
+                                   ? "\"%s\" is a PSP save Nakagawa can't read yet, because it is "
+                                     "encrypted. No save was added."
+                                   : "\"%s\" has a PARAM.SFO that can't be read, so the save may be "
+                                     "damaged. No save was added.", name);
+            player_dev_log_add(app, "saves", "add of %s refused: PARAM.SFO %s (mode 0x%02x)", name,
+                               sfo == PLAYER_SAVE_SFO_ENCRYPTED ? "marks it encrypted"
+                                                                : "does not parse", (unsigned)mode);
+            return PLAYER_SAVES_FAILED;
+        }
     }
     {
         const char *code = NULL;

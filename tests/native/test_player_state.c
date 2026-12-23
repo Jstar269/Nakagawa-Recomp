@@ -15099,6 +15099,22 @@ static size_t saves_test_zip_names_under(const char *zip_path, const char *root)
     return count;
 }
 
+/* A PARAM.SFO holding only SAVEDATA_PARAMS, whose first byte is the encryption mode. */
+static void saves_test_write_sfo(const char *path, uint8_t mode) {
+    uint8_t sfo[180];
+    memset(sfo, 0, sizeof(sfo));
+    memcpy(sfo, "\0PSF", 4);
+    sfo[4] = sfo[5] = 1u;               /* version 1.1 */
+    sfo[8] = 36u;                       /* the key table: 20 + 16 */
+    sfo[12] = 52u;                      /* the data table */
+    sfo[16] = 1u;                       /* one entry */
+    sfo[22] = 4u;                       /* format 0x0004: binary */
+    sfo[24] = sfo[28] = 128u;           /* its length and room */
+    memcpy(sfo + 36, "SAVEDATA_PARAMS", 16);
+    sfo[52] = mode;
+    write_binary_file(path, sfo, sizeof(sfo));
+}
+
 /* A synthetic Memory Stick: the save root with one save and a loose file. */
 static void saves_test_make_save(const char *saves, const char *data) {
     char savedata[NK_MAX_PATH * 2];
@@ -15229,7 +15245,7 @@ static void test_saves_back_up_restore_and_add(void) {
                       "SVB01883DATA00");
     assert(nk_platform_mkdir_p(pick));
     removal_test_path(pick_file, sizeof(pick_file), pick, "PARAM.SFO", NULL, NULL);
-    write_text_file(pick_file, "PSF added save");
+    saves_test_write_sfo(pick_file, 0u);
     removal_test_path(pick_file, sizeof(pick_file), pick, "DATA.BIN", NULL, NULL);
     write_text_file(pick_file, "added bytes");
     assert(player_app_add_save(app, 0, pick, false, false, "20261104-100500", added, sizeof(added),
@@ -15299,6 +15315,105 @@ static void test_saves_back_up_restore_and_add(void) {
     remove(app->library.library_path);
     free(app);
     printf("PASS: saves back up, restore (and refuse a hostile backup), add and survive removal\n");
+}
+
+/* #2577: a save games could not load is refused when it is added, before the question to replace
+   the save of that name and before anything is copied: one a PSP encrypted (SAVEDATA_PARAMS
+   0x01, 0x21 and 0x41 are its modes 1, 3 and 5, and any other value is unknown), and one whose
+   PARAM.SFO does not parse. The runtime refuses to load both and to save over them.
+   Failing before: each was added, and with `replace` took the place of a save that worked. */
+static void test_add_save_refuses_a_save_games_cannot_load(void) {
+    static const uint8_t modes[] = {0x01u, 0x21u, 0x41u, 0x80u};
+    RemovalFixture f;
+    PlayerApp *app;
+    char error[NK_MAX_PATH + 512];
+    char added[72];
+    char pick[NK_MAX_PATH * 2];
+    char param[NK_MAX_PATH * 3];
+    char data[NK_MAX_PATH * 3];
+    char save_dir[NK_MAX_PATH * 2];
+    char other[NK_MAX_PATH * 2];
+    char data_bin[NK_MAX_PATH * 3];
+    size_t total = 0u;
+    PlayerSaveBackup list[2];
+    uint8_t sfo[180];
+    removal_fixture_make(&f, "SVE02577");
+    app = removal_test_app(&f, "SVE02577");
+    saves_test_make_save(f.saves, "working save");
+    removal_test_path(save_dir, sizeof(save_dir), f.saves, "PSP", "SAVEDATA", "SVB01883DATA00");
+    removal_test_path(data_bin, sizeof(data_bin), save_dir, "DATA.BIN", NULL, NULL);
+    removal_test_path(pick, sizeof(pick), native_test_get_root(), "pickE2577", "SAVEDATA",
+                      "SVB01883DATA00");
+    removal_test_path(param, sizeof(param), pick, "PARAM.SFO", NULL, NULL);
+    removal_test_path(data, sizeof(data), pick, "DATA.BIN", NULL, NULL);
+    assert(nk_platform_mkdir_p(pick));
+    write_text_file(data, "added bytes");
+    for (size_t i = 0; i < sizeof(modes); ++i) {
+        saves_test_write_sfo(param, modes[i]);
+        for (int replace = 0; replace < 2; ++replace) {
+            assert(player_app_add_save(app, 0, pick, replace != 0, false, "20261223-120000", added,
+                                       sizeof(added), error, sizeof(error)) ==
+                   PLAYER_SAVES_FAILED);
+            assert(strstr(error, "SVB01883DATA00") != NULL && strstr(error, "encrypted") != NULL &&
+                   strstr(error, "No save was added.") != NULL);
+            assert(saves_test_has_text(data_bin, "working save"));
+        }
+    }
+    /* A PARAM.SFO that does not parse: no SFO, one cut off, tables or a count outside the file,
+       and none of the bytes. */
+    saves_test_write_sfo(param, 0u);
+    {
+        char *whole = read_text_file(param);
+        memcpy(sfo, whole, sizeof(sfo));
+        free(whole);
+    }
+    for (int damage = 0; damage < 6; ++damage) {
+        uint8_t bad[sizeof(sfo)];
+        size_t size = sizeof(bad);
+        memcpy(bad, sfo, sizeof(bad));
+        if (damage == 0) bad[1] = 'Q';
+        else if (damage == 1) size = 20u;
+        else if (damage == 2) bad[11] = 0xffu;   /* the key table's offset */
+        else if (damage == 3) bad[15] = 0xffu;   /* the data table's offset */
+        else if (damage == 4) bad[16] = 11u;     /* one entry more than 180 bytes hold */
+        else size = 0u;
+        write_binary_file(param, bad, size);
+        assert(player_app_add_save(app, 0, pick, true, false, "20261223-120100", added,
+                                   sizeof(added), error, sizeof(error)) == PLAYER_SAVES_FAILED);
+        assert(strstr(error, "has a PARAM.SFO that can't be read") != NULL);
+        assert(saves_test_has_text(data_bin, "working save"));
+    }
+    assert(player_app_list_save_backups(app, 0, list, 2u, &total) == 0u && total == 0u);
+
+    /* An unencrypted save is added as before, and so is one without the entry or whose entry
+       lies outside the file, which the runtime loads as unencrypted. */
+    write_binary_file(param, sfo, sizeof(sfo));
+    assert(player_app_add_save(app, 0, pick, false, false, "20261223-120200", added, sizeof(added),
+                               error, sizeof(error)) == PLAYER_SAVES_EXISTS);
+    for (int variant = 0; variant < 3; ++variant) {
+        uint8_t plain[sizeof(sfo)];
+        char leaf[32];
+        memcpy(plain, sfo, sizeof(plain));
+        if (variant == 1) plain[16] = 0u;
+        if (variant == 2) {
+            plain[52] = 0x41u;
+            plain[24] = 129u;
+        }
+        snprintf(leaf, sizeof(leaf), "SVB01883DATA1%d", variant);
+        removal_test_path(pick, sizeof(pick), native_test_get_root(), "pickE2577", "SAVEDATA",
+                          leaf);
+        assert(nk_platform_mkdir_p(pick));
+        removal_test_path(param, sizeof(param), pick, "PARAM.SFO", NULL, NULL);
+        write_binary_file(param, plain, sizeof(plain));
+        assert(player_app_add_save(app, 0, pick, false, false, "20261223-120300", added,
+                                   sizeof(added), error, sizeof(error)) == PLAYER_SAVES_DONE);
+        removal_test_path(other, sizeof(other), f.saves, "PSP", "SAVEDATA", leaf);
+        assert(nk_platform_dir_exists(other));
+    }
+    remove(app->library.library_path);
+    free(app);
+    printf("PASS: Add a save refuses an encrypted save and an unreadable PARAM.SFO before it "
+           "changes anything\n");
 }
 
 /* A symlink at `link` to the file `target`: false where this host does not let a test make
@@ -15506,7 +15621,7 @@ static void test_saves_change_nothing_without_a_whole_backup(void) {
                       "SVB01883DATA00");
     assert(nk_platform_mkdir_p(pick));
     removal_test_path(pick_file, sizeof(pick_file), pick, "PARAM.SFO", NULL, NULL);
-    write_text_file(pick_file, "PSF added save");
+    saves_test_write_sfo(pick_file, 0u);
     removal_test_path(pick_file, sizeof(pick_file), pick, "DATA.BIN", NULL, NULL);
     write_text_file(pick_file, "added bytes");
 
@@ -15766,6 +15881,14 @@ static void stick_test_file(const char *root, const char *relative, const char *
     write_text_file(path, text);
 }
 
+/* The PARAM.SFO of an unencrypted save. */
+static void stick_test_sfo(const char *root, const char *relative) {
+    char path[NK_MAX_PATH * 3];
+    stick_test_file(root, relative, "");
+    stick_test_path(path, sizeof(path), root, relative);
+    saves_test_write_sfo(path, 0u);
+}
+
 static bool stick_test_has_text(const char *root, const char *relative, const char *text) {
     char path[NK_MAX_PATH * 3];
     stick_test_path(path, sizeof(path), root, relative);
@@ -15983,7 +16106,7 @@ static void test_saves_on_a_ready_shared_stick(void) {
     removal_test_path(pick_root, sizeof(pick_root), native_test_get_root(), "pick2744", NULL,
                       NULL);
     snprintf(relative, sizeof(relative), "SAVEDATA/%sDATA00/PARAM.SFO", "SVS02744");
-    stick_test_file(pick_root, relative, "PSF added save");
+    stick_test_sfo(pick_root, relative);
     snprintf(relative, sizeof(relative), "SAVEDATA/%sDATA00/DATA.BIN", "SVS02744");
     stick_test_file(pick_root, relative, "added own");
     stick_test_path(pick, sizeof(pick), pick_root, "SAVEDATA/SVS02744DATA00");
@@ -16114,7 +16237,7 @@ static void test_saves_on_a_ready_shared_stick(void) {
     assert(saves_test_entries_named(s.f.saves_root, ".SVS02744-restore-") == 0u);
 
     /* Add a save: a name that is not the game's asks first, then goes in. */
-    stick_test_file(pick_root, "SAVEDATA/FOREIGN001/PARAM.SFO", "PSF foreign save");
+    stick_test_sfo(pick_root, "SAVEDATA/FOREIGN001/PARAM.SFO");
     stick_test_file(pick_root, "SAVEDATA/FOREIGN001/DATA.BIN", "foreign");
     stick_test_path(pick, sizeof(pick), pick_root, "SAVEDATA/FOREIGN001");
     assert(player_app_add_save(app, 0, pick, false, false, "20261129-100300", added, sizeof(added),
@@ -16125,13 +16248,13 @@ static void test_saves_on_a_ready_shared_stick(void) {
                                error, sizeof(error)) == PLAYER_SAVES_DONE);
     assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/FOREIGN001/DATA.BIN", "foreign"));
     /* Another game's save of that name, and a shared one, are refused by name. */
-    stick_test_file(pick_root, "SAVEDATA/RMV01305DATA00/PARAM.SFO", "PSF other save");
+    stick_test_sfo(pick_root, "SAVEDATA/RMV01305DATA00/PARAM.SFO");
     stick_test_path(pick, sizeof(pick), pick_root, "SAVEDATA/RMV01305DATA00");
     assert(player_app_add_save(app, 0, pick, true, true, "20261129-100310", added, sizeof(added),
                                error, sizeof(error)) == PLAYER_SAVES_FAILED);
     assert(strstr(error, "RMV01305DATA00") != NULL && strstr(error, "another game's") != NULL);
     assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "other's"));
-    stick_test_file(pick_root, "SAVEDATA/SHARED01/PARAM.SFO", "PSF shared save");
+    stick_test_sfo(pick_root, "SAVEDATA/SHARED01/PARAM.SFO");
     stick_test_path(pick, sizeof(pick), pick_root, "SAVEDATA/SHARED01");
     assert(player_app_add_save(app, 0, pick, true, true, "20261129-100320", added, sizeof(added),
                                error, sizeof(error)) == PLAYER_SAVES_FAILED);
@@ -16343,7 +16466,7 @@ static void test_saves_refuse_while_the_stick_is_moving(void) {
                       "SVM02744DATA09");
     assert(nk_platform_mkdir_p(pick));
     removal_test_path(pick_file, sizeof(pick_file), pick, "PARAM.SFO", NULL, NULL);
-    write_text_file(pick_file, "PSF moving save");
+    saves_test_write_sfo(pick_file, 0u);
     assert(player_app_add_save(app, 0, pick, false, false, "20261129-120200", added, sizeof(added),
                                error, sizeof(error)) == PLAYER_SAVES_FAILED);
     assert(strstr(error, "SAVES_NOT_MOVED") != NULL);
@@ -16474,7 +16597,7 @@ static void test_saves_interrupted_swaps(void) {
             } else {
                 stick_test_path(input, sizeof(input), native_test_get_root(),
                                 "pick4944/SAVEDATA/SVA04944DATA00");
-                stick_test_file(input, "PARAM.SFO", "PSF new");
+                stick_test_sfo(input, "PARAM.SFO");
                 stick_test_file(input, "DATA.BIN", "replacement");
                 stick_test_file(live, "DATA.BIN", "latest");
                 player_saves_test_fail_renames_from(3u);
@@ -33569,6 +33692,7 @@ int main(int argc, char **argv) {
     test_boot_event_file_is_deleted_under_non_ascii_folder();
     test_user_identity_is_redacted_in_utf8();
     test_saves_back_up_restore_and_add();
+    test_add_save_refuses_a_save_games_cannot_load();
     test_automatic_launch_save_backups(self_executable);
     test_automatic_launch_save_backups_shared_stick(self_executable);
     test_pending_play_follows_its_image();

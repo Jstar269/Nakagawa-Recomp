@@ -660,7 +660,9 @@ under them says what the last action did, in `ready` when it worked. A `LABEL_S`
 RESTORE asks first, in the same card: "Restore the backup from *date*?" in `BODY` `paper`, "Your current saves
 are backed up first and kept, so you can go back to them." in `muted`, then CANCEL (first focus) and RESTORE
 (`PRIMARY`). On desktop, ADD A SAVE opens the system's folder picker. Pick one save's own folder
-containing `PARAM.SFO`; it can be a backup stored outside `SAVEDATA`. The player copies the selected folder into
+containing `PARAM.SFO`; it can be a backup stored outside `SAVEDATA`. A save that is encrypted, or whose `PARAM.SFO`
+can't be read, is refused with the error card before anything is copied or replaced, because no game could load it or
+save over it (#2577). The player copies the selected folder into
 `PSP/SAVEDATA` for the game. On Experimental Android,
 ADD A SAVE asks for a folder picker, but the on-device round trip is not verified. A save of the same name
 already there asks "A save named *name* is already here. Replace it?" with CANCEL (first focus) and REPLACE

@@ -2130,6 +2130,8 @@ PlayerSavesResult player_app_restore_saves(PlayerApp *app, int game_index,
  * title's PSP/SAVEDATA. A save of that name already there is replaced only when `replace`
  * is true, after a backup (BEFORE_ADD); otherwise EXISTS and nothing changes. `added` gets
  * the save's folder name. On DONE, error may hold a note about something left behind.
+ * A save whose PARAM.SFO marks it encrypted or cannot be read is refused (FAILED) before any
+ * question and any copy (#2577): the runtime cannot load it, nor lets the game save over it.
  * On the shared stick a name that begins with none of the game's names returns ASK_NAME, and
  * nothing changes, unless `other_name` is true (the user said yes); a save of that name that is
  * another game's or shared is refused (FAILED); the save it replaces moves to Kept copies. */

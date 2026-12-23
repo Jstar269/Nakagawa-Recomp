@@ -466,7 +466,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `PYTHON_NOT_FOUND` | player | The verified Python runtime is not in app data. |
 | `REDIRECT_REJECTED` | player | A download was redirected to a host it does not use. |
 | `REMOVE_FAILED` | player | The game could not be removed from the library. The card says whether anything was removed, and names any saves left outside their folder. |
-| `SAVES_ADD_FAILED` | player | A save folder could not be added to a title's saves. |
+| `SAVES_ADD_FAILED` | player | A save folder could not be added to a title's saves. An encrypted PSP save, or one whose `PARAM.SFO` can't be read, is refused before anything is copied. |
 | `SAVES_BACKUP_FAILED` | player | A title's saves could not be backed up. |
 | `SAVES_PICKER_FAILED` | player | The folder picker for adding a save could not open. |
 | `SAVES_RESTORE_FAILED` | player | Nakagawa refused the backup or could not finish restoring it. Read the card before retrying: if the swap could not be undone, the old saves are in the folder it names. On a shared stick the message can report a partial restore. Keep the backup and any copies left aside, and don't save new progress until you have found the expected save. |
