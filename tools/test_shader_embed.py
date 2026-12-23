@@ -59,6 +59,49 @@ class ShaderEmbedTests(unittest.TestCase):
         data = bytes.fromhex("0302230700000100")
         self.assertEqual(shader_embed.parse_embedding(shader_embed.format_embedding(data)), data)
 
+    def test_gl_source_leaves_no_vulkan_declaration(self) -> None:
+        """Outside the interlock variant's blocks, nothing GLSL 3.30 and ES 3.00 lack remains."""
+        for stage in shader_embed.GL_REWRITES:
+            for api, preamble in shader_embed.GL_PREAMBLES.items():
+                with self.subTest(stage=stage, api=api):
+                    text = shader_embed.gl_shader_source(stage, api)
+                    self.assertTrue(text.startswith(preamble))
+                    self.assertEqual(text.count("#version"), 1)
+                    code = re.sub(r"/\*.*?\*/", " ", text, flags=re.DOTALL)
+                    kept, depth = [], [True]   # is the innermost block compiled?
+                    for line in code.splitlines():
+                        word = line.strip()
+                        if word.startswith("#ifdef SR_DST_INTERLOCK"):
+                            depth.append(False)
+                        elif word.startswith("#ifndef SR_DST_INTERLOCK"):
+                            depth.append(True)
+                        elif word.startswith("#if"):
+                            self.fail(f"a conditional this test does not follow: {word}")
+                        elif word.startswith("#else"):
+                            depth[-1] = not depth[-1]
+                        elif word.startswith("#endif"):
+                            depth.pop()
+                        elif all(depth):
+                            kept.append(line)
+                    active = "\n".join(kept)
+                    self.assertIn("void main()", active)
+                    for word in ("noperspective", "push_constant", "set =", "constant_id", "precise",
+                                 "Interlock", "image2D", "#extension", "Fine("):
+                        self.assertNotIn(word, active)
+
+    def test_gl_source_refuses_a_shader_its_rewrites_no_longer_fit(self) -> None:
+        frag = (shader_embed.GPU_DIR / "shaders" / "psp.frag").read_text(encoding="utf-8")
+        vert = (shader_embed.GPU_DIR / "shaders" / "psp.vert").read_text(encoding="utf-8")
+        edits = (
+            ("frag", frag.replace("void main()", "layout(set = 4, binding = 0) uniform sampler2D u_more;\n"
+                                  "void main()", 1), "sampler2D"),
+            ("frag", frag + "\nfloat more(float v) { return dFdxFine(v); }\n", "Fine"),
+            ("vert", vert.replace("in_pos.z * (1.0 / 65535.0)", "in_pos.z / 65535.0", 1), "65535"),
+        )
+        for stage, text, named in edits:
+            with self.subTest(named=named), self.assertRaisesRegex(ValueError, f"psp.{stage}: .*{named}"):
+                shader_embed.gl_shader_source(stage, "gles-3.0", text)
+
     def test_ui_shader_sources_and_embeddings_match_manifest(self) -> None:
         self.assertEqual(
             shader_embed.verify(

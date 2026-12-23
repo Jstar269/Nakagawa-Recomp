@@ -7,12 +7,17 @@ The common PS demux is portable and the Media Foundation decoder backend is Wind
 These tests pin both production boundaries by source shape only. They do not execute
 src/rt/mpeg.c, so the u32_mul_checked/u32_add_checked overflow refusals are not exercised
 here; native compilation and private title acceptance remain separate evidence labels.
+One test compiles mpeg.c: the movie code of a host with a decoder and another presenter is the
+SDL3/Vulkan runtime's (#3688).
 """
 
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import unittest
 
+CC = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 
@@ -48,6 +53,31 @@ class TestMpegH264Bounds(unittest.TestCase):
         self.assertIn("!u32_add_checked(data, dataBytes", construct)
         self.assertIn("requiredBytes > size", construct)
         self.assertNotIn("data + numPackets * 2048u", construct)
+
+    @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: no C compiler on PATH")
+    def test_the_decoder_and_not_the_presenter_turns_movies_on(self) -> None:
+        """A host built with the FFmpeg decoder and without SDL3/Vulkan compiles the same movie code.
+
+        A port with its own window had to edit mpeg.c to play a movie: every feed and picture pull
+        hung on SR_SDL3VK. psmf-media-selftest runs that code; here the assembly must be the same
+        text with either define, and different with neither (the timestamp model of #283).
+        """
+        assert CC is not None
+
+        def assembly(*defines: str) -> str:
+            built = subprocess.run(
+                [CC, "-std=c11", "-D_GNU_SOURCE", "-O1", "-w", "-Isrc/rt", "-Isrc/core", *defines,
+                 "-S", "src/rt/mpeg.c", "-o", "-"],
+                capture_output=True, text=True, cwd=ROOT, timeout=300,
+            )
+            self.assertEqual(built.returncode, 0, built.stderr)
+            return built.stdout
+
+        desktop = assembly("-DSR_SDL3VK")
+        self.assertIn("sr_h264_feed", desktop)
+        self.assertTrue(assembly("-DSR_H264_FFMPEG") == desktop,
+                        "mpeg.c differs between a build with the FFmpeg decoder and the SDL3/Vulkan runtime")
+        self.assertNotIn("sr_h264_feed", assembly())
 
     def test_common_demux_and_decoder_accumulators_have_caps_and_checked_growth(self) -> None:
         for cap in ("H264_MAX_ES_BYTES", "H264_MAX_ES_CHUNKS", "H264_MAX_OUTPUT_BYTES"):

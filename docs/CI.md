@@ -631,12 +631,17 @@ gate runs in exactly one part with the command it had in the serial job:
   capture selftest, the coherence and VRAM view identity selftests, texture scaling, the Ace
   and mip chain selftests and their mutants, the utility dialog renderer selftest
   (`hle-dialog-render-selftest`, #3507), the FSR 3 pass selftest and frame generation's
-  refusal. The OpenGL presenter test (#3612) uses the pinned SDL3 offscreen driver and Mesa llvmpipe.
-  It runs `python3 -m unittest discover -s tools -p 'test_gl_*.py' -v` and prints the harness output.
+  refusal. The OpenGL tests use the pinned SDL3 offscreen driver and Mesa llvmpipe: the presenter
+  (#3612), and the GE's own shader against the software GE (#3493). The step
+  runs `python3 -m unittest discover -s tools -p 'test_gl_*.py' -v` and prints the harness output.
   Changes to those test modules route the native matrix on a full pull request run. The step
-  requires both the `API desktop-gl-3.3-core` and `API gles-3.0` lines to report llvmpipe,
-  six passing pixel cases per API and a bare unittest `OK`. A missing context, a different
-  renderer or any unittest skip fails this part and therefore `CI required`.
+  requires a bare unittest `OK`, and that both the `API desktop-gl-3.3-core` and `API gles-3.0`
+  lines report llvmpipe. Only the presenter prints those lines, and `OK` alone does not prove its
+  APIs: its six pixel cases run on each API the host offers. The GE shader's test prints `GEAPI`
+  lines and, with the step's `NK_GL_PRESENT_LOG=1`, itself requires both APIs, each with the 55
+  display-list cells within their recorded bounds and all 65,536 depth values. In either test a
+  missing context or any unittest skip fails this part and therefore `CI required`; so does a
+  presenter renderer other than llvmpipe.
   It reproduces the embedded
   SPIR-V byte for byte with the pinned compilers: the FSR 3 sets with DXC v1.10.2611 and the
   GPU backend's and player UI's GLSL sets with the Vulkan SDK 1.4.370.0 glslc
