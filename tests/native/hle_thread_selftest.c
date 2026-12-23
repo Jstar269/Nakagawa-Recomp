@@ -39242,6 +39242,11 @@ static void rq_main_fn(CpuState *cpu) {
         rq_mark('M');
         rq_check(cpu, steps[i].cell, steps[i].want);
     }
+    rq_start(cpu, 0, 0, 0x20);   /* not a line of the files: A, B started, with work before M */
+    rq_start(cpu, 1, 0, 0x20);
+    for (int i = 0; i < 3 * TIMESLICE; i++) SR_YIELD(cpu, RQ_MAIN);
+    rq_mark('M');
+    rq_check(cpu, "A, B started, main busy for three slices", "MAB");
     rq_start(cpu, 0, 0, 0x20);
     (void)rq_call(cpu, NID_SCE_KERNEL_CHANGE_THREAD_PRIORITY, 0u, 0x21u, 0u, 0u);
     rq_mark('M');
@@ -40774,7 +40779,12 @@ static void test_callback_wakeup_resumes_delay_wait_in_slot_order(void) {
     sr_test_guest_fn_reset();
 }
 
+/* A thread that loops on sceKernelDelayThread(0) keeps the CPU from a ready thread of its own
+ * priority. The call itself is measured on a PSP (docs/HARDWARE_ORACLE.md, CASE=delay-zero); the
+ * loop runs over two slices, and the end of a slice gives no turn away (sr_yield).
+ * MUTANT: ready the thread at the back when its slice ends -- the peer runs in the loop. */
 static volatile uint32_t s_delay_zero_loop_iterations;
+static volatile uint32_t s_delay_zero_loop_peer_runs_in_loop;
 static volatile uint32_t s_delay_zero_loop_peer_runs;
 static volatile uint32_t s_delay_zero_loop_last_ret;
 static volatile uint32_t s_delay_zero_loop_peer_equal_ready;
@@ -40792,26 +40802,27 @@ static void delay_zero_loop_peer_guest_fn(CpuState *cpu) {
 static void delay_zero_loop_guest_fn(CpuState *cpu) {
     int priority = sched_current_priority();
     uint32_t peer_uid = sched_create_thread(DELAY_ZERO_LOOP_PEER_ENTRY, priority, 0x2000u);
-    expect(peer_uid != 0u, "delay-zero-timeslice: equal-priority peer is created");
+    expect(peer_uid != 0u, "delay-zero-loop: equal-priority peer is created");
     if (peer_uid == 0u) return;
 
     TCB *peer = tcb_by_uid(peer_uid);
     expect(sched_start_thread(peer_uid, 0u, 0u) == 0u,
-           "delay-zero-timeslice: equal-priority peer is started");
+           "delay-zero-loop: equal-priority peer is started");
     s_delay_zero_loop_peer_equal_ready =
         peer && peer->state == TH_READY && peer->priority == priority;
 
-    for (uint32_t i = 0; i < (uint32_t)TIMESLICE * 2u &&
+    for (uint32_t i = 0; i < (uint32_t)TIMESLICE * 2u + 10u &&
                          s_delay_zero_loop_peer_runs == 0u; i++) {
         cpu->r[4] = 0u;
         s_delay_zero_loop_last_ret = sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
         s_delay_zero_loop_iterations++;
         SR_YIELD(cpu, DELAY_ZERO_LOOP_ENTRY);
     }
+    s_delay_zero_loop_peer_runs_in_loop = s_delay_zero_loop_peer_runs;
     cpu->r[2] = 0u;
 }
 
-static void test_delay_thread_zero_loop_still_preempts_at_timeslice(void) {
+static void test_delay_thread_zero_loop_keeps_the_cpu(void) {
     reset_fixture();
     sr_hle_init();
     sr_test_guest_fn_reset();
@@ -40828,15 +40839,14 @@ static void test_delay_thread_zero_loop_still_preempts_at_timeslice(void) {
     sched_run(DELAY_ZERO_LOOP_ENTRY, 0u, 0u);
 
     expect(s_delay_zero_loop_peer_equal_ready,
-           "delay-zero-timeslice: peer was ready at the caller's priority");
+           "delay-zero-loop: peer was ready at the caller's priority");
     expect(s_delay_zero_loop_last_ret == 0u,
-           "delay-zero-timeslice: each sceKernelDelayThread(0) result is success");
+           "delay-zero-loop: each sceKernelDelayThread(0) result is success");
+    expect(s_delay_zero_loop_iterations == (uint32_t)TIMESLICE * 2u + 10u &&
+               s_delay_zero_loop_peer_runs_in_loop == 0u,
+           "delay-zero-loop: the equal-priority peer did not run during two whole slices");
     expect(s_delay_zero_loop_peer_runs == 1u,
-           "delay-zero-timeslice: equal-priority peer ran during the loop");
-    expect(s_delay_zero_loop_iterations >= (uint32_t)TIMESLICE,
-           "delay-zero-timeslice: peer did not run before SR_YIELD timeslice expiration");
-    expect(s_delay_zero_loop_iterations <= (uint32_t)TIMESLICE * 2u,
-           "delay-zero-timeslice: peer ran within the bounded loop window");
+           "delay-zero-loop: the peer ran once the looping thread had ended");
     sr_test_guest_fn_reset();
 }
 
@@ -84676,7 +84686,7 @@ static int hle_selftest_main(int argc, char **argv) {
 
     if (argc > 1 && strcmp(argv[1], "--delay-zero-selftest") == 0) {
         test_delay_zero_probe_semantics();
-        test_delay_thread_zero_loop_still_preempts_at_timeslice();
+        test_delay_thread_zero_loop_keeps_the_cpu();
         test_delay_threadcb_zero_bounds_a_self_renotifying_callback();
         fprintf(stderr, "delay-zero-selftest: %d checks, %d failures\n",
                 s_checks, s_failures);
@@ -85016,7 +85026,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_delay_advances_unified_timeline();
     test_rtc_epoch_is_fixed_in_a_deterministic_run();
     test_delay_zero_probe_semantics();
-    test_delay_thread_zero_loop_still_preempts_at_timeslice();
+    test_delay_thread_zero_loop_keeps_the_cpu();
     test_delay_threadcb_zero_bounds_a_self_renotifying_callback();
     test_callback_check_pump_services_pending_in_slot_order();
     test_callback_table_reuses_deleted_slots_in_creation_order();

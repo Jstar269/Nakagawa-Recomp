@@ -202,9 +202,10 @@ expired timed wait promotes its thread into strict-priority contention
 rather than granting the CPU directly [C5]. Retail firmware's allocator
 mutations assume interrupt suspension also suppresses preemption on the
 single CPU [C1]. The timeslice quantum itself is a project decision
-(internal pacing, not PSP truth); what is normative is fairness (no ready
-thread starves while a lower-or-equal peer spins) and the inert-when-off
-rule from §1 [C1], [C5].
+(internal pacing, not PSP truth): its end is a scheduler boundary, where time
+passes and interrupts are delivered. It is not a turn: a thread that spins
+keeps the CPU from its equals, as on a PSP (#5644), and only a stronger ready
+thread takes over. The inert-when-off rule from §1 is normative [C1], [C5].
 
 ### 3.3 UIDs
 

@@ -6,17 +6,18 @@
 // See NOTICE.md for upstream lineage and modification provenance.
 
 /* *
- * PSP threads are priority-scheduled and a busy-waiting thread is preempted by its timeslice
- * so a sibling can run. The recompiled code is straight C, so to suspend a thread mid-call-
+ * PSP threads are priority-scheduled: a running thread keeps the CPU until it waits, gives way
+ * or a better one is ready. The recompiled code is straight C, so to suspend a thread mid-call-
  * stack we run each guest thread on its own coroutine (sr_coro: Win32 fibers on Windows,
  * ucontext on POSIX) and switch between them. All threads
  * share one CpuState; on a switch its contents are saved into the outgoing thread's control
  * block and the incoming thread's are loaded, so the single register file follows whichever
  * thread is running. SR_YIELD (emitted by codegen at function entry and loop back-edges) burns
- * the timeslice and switches when it reaches zero, giving preemption without a real timer.
+ * the timeslice and enters the scheduler when it reaches zero, where time passes, interrupts are
+ * delivered and a better thread takes over, giving preemption without a real timer.
  *
  * The highest-priority ready thread runs; ready threads of one priority run in the order they
- * became ready (pick_next), and one whose slice ends goes behind the others;
+ * became ready (pick_next), and the end of a slice does not change whose turn it is;
  * sceKernelDelayThread blocks until enough yields have elapsed. It is enough to interleave the
  * boot threads the way the game's startup expects, not a cycle-accurate kernel.
  */
@@ -133,7 +134,7 @@ atomic_int_least32_t sr_preempt_due = 0;
  * sees more time pass, and one that does the same work sees the same time, whatever the host
  * did. It decides guest results, so a picture-gate reference records it. */
 #define SCHED_DET_SLICE_US_DEFAULT 100u
-#define TIMESLICE 1000           /* yields per thread run before preemption (smaller = more frequent vblank delivery, fixes UMD-init spin) */
+#define TIMESLICE 1000           /* yield points between two scheduler boundaries (smaller = more frequent vblank delivery) */
 #define MAXTHREADS 128
 
 enum { TH_DORMANT = 0, TH_READY, TH_RUNNING, TH_WAIT_DELAY, TH_WAIT_OBJ };
@@ -4866,8 +4867,15 @@ void sr_yield(CpuState *s) {
      * closed. */
     if (!s_dispatch_enabled && !stopping) { sched_preempt_timer_arm(); return; }
     memcpy(&t->saved, s, sizeof(CpuState));
-    /* The slice is over: behind the ready threads of this priority. */
-    if (t->state == TH_RUNNING) sched_ready_at_back(t);
+    /* The end of the slice is a scheduler boundary, not a turn: a ready thread of the same
+     * priority waits until this one waits or gives way itself (#5644), so only a better one
+     * takes the CPU here. PSP-recorded for about 100 us of polling: pspautotests
+     * tests/display/isstate.expected ("[x] Vblank timing checked out") and hcount.expected
+     * ("[x] Wrapped around to 0: OK"), where [x] says that the harness's ready thread, which has
+     * the caller's priority, did not run since the line before. No recording found covers a
+     * longer spin; PPSSPP has no time slice either (3bc60270eae3069f13dfbfdb7292a7e1375de6f6,
+     * Core/HLE/sceKernelThread.cpp). */
+    if (t->state == TH_RUNNING) sched_ready_at_front(t);
     s_pause_switch_from_yield = 1;
     t->yield_switched = 1;
     switch_to_scheduler();

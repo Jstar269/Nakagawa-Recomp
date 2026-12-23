@@ -1289,8 +1289,8 @@ static void test_determinism(void) {
  *
  * MUTANT: drop the sched_preempt_timer_arm() call at the switch-in in sched_run -- nothing
  *   is published, the slice runs to its count, and the stronger thread runs TIMESLICE
- *   yields late. MUTANT: compare priorities with <= in sched_preempt_timer_target_us() --
- *   the equal-priority waiter takes the CPU early and the second cell fails. */
+ *   yields late. MUTANT: ready the thread at the back when its slice ends (sr_yield) -- the
+ *   equal-priority waiter takes the CPU at the end of a slice and the second cell fails. */
 enum {
     PT_WEAK_ENTRY = 0x09300000u,
     PT_WAITER_ENTRY = 0x09300100u,
@@ -1517,9 +1517,9 @@ static void test_stop_request_returns_a_lone_runner_to_the_scheduler(void) {
 /* The COSIM guest lane holds the scheduler (#2201). A cosim call's guest lane runs the game's
  * own export and refuses any import it reaches; its refusal and memory rollback are
  * process-wide, so no other thread or interrupt handler may run inside it. Here the lane's
- * thread has an equal-priority peer ready and VBLANK periods elapse at each yield. While held,
+ * thread has a better thread ready and VBLANK periods elapse at each yield. While held,
  * sr_yield switches to no other fiber and delivers no VBLANK, but guest time still follows the
- * host clock; the first yield after the lane switches to the peer and delivers what came due.
+ * host clock; the first yield after the lane switches to that thread and delivers what came due.
  *
  * MUTANT: drop the hold's early return in sr_yield -- the peer runs and VBLANKs are delivered
  *   inside the held lane. */
@@ -1535,7 +1535,7 @@ static void guest_lane_body(CpuState *s) {
         g_gl_peer_ran++;
         return;
     }
-    const uint32_t peer = sched_create_thread(GL_PEER, 32, 0x4000u);
+    const uint32_t peer = sched_create_thread(GL_PEER, 31, 0x4000u);
     sched_start_thread(peer, 0u, 0u);
     const unsigned vblank_before = g_test_vblank_delivered;
     uint64_t host_us = GL_START_US;
@@ -1580,7 +1580,7 @@ static void test_guest_lane_hold_defers_switches_and_interrupts(void) {
     expect(g_gl_vtime_held > g_gl_vtime_before,
            "guest lane: guest time still follows the host clock while held");
     expect(g_gl_peer_ran_after == 1,
-           "guest lane: the first yield after the lane switches to the ready peer");
+           "guest lane: the first yield after the lane switches to the better ready thread");
     expect(g_gl_vblank_after > 0u,
            "guest lane: the first yield after the lane delivers the VBLANKs that came due");
 }
@@ -2297,9 +2297,8 @@ static void test_slice_tick_ends_the_slice_at_its_count(void) {
 static void test_preempt_timer_hands_cpu_to_stronger_due_thread(void) {
     expect(preempt_timer_run(16, 0, 0) == PT_DUE_AT_YIELD,
            "a stronger thread whose delay ran out runs at the weak thread's next yield point");
-    const unsigned equal = preempt_timer_run(32, 0, 0);
-    expect(equal != UINT32_MAX && equal > PT_DUE_AT_YIELD,
-           "an equal-priority waiter whose delay ran out does not take the CPU early");
+    expect(preempt_timer_run(32, 0, 0) == UINT32_MAX,
+           "an equal-priority waiter whose delay ran out does not run in three slices of a busy thread");
     /* The weak thread's slice ends by its count before the timer fires, and the stronger
      * thread it switches to has no stronger waiter of its own: the weak thread's deadline is
      * spent with the slice and must not stay armed to end the new thread's slices.
