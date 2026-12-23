@@ -359,6 +359,8 @@ def _branch_cases(kinds: list[Kind]) -> tuple[list[Case], list[list[int]]]:
 
 @unittest.skipUnless(GCC, "TOOLCHAIN_MISSING: gcc is required to execute generated C")
 class BranchPairTests(unittest.TestCase):
+    runtime: Runtime
+
     @classmethod
     def setUpClass(cls):
         tmp = scratch_dir.TemporaryDirectory(prefix="codegen_pairs_")
@@ -369,7 +371,8 @@ class BranchPairTests(unittest.TestCase):
         """Each run whose lanes or path disagree, as (kind, what), and the number of runs."""
         cases, bodies = _branch_cases(kinds)
         fixture = Fixture(self.runtime, name, bodies, mutant=mutant)
-        runs, owners = [], []
+        runs: list[tuple[int, ...]] = []
+        owners: list[Case] = []
         for case, entry in zip(cases, fixture.entries[1:], strict=True):
             for a0, a1, fcc, cc in CONDITIONS[case.kind.unit]:
                 runs.append((entry, fcc, cc, a0, a1, SCRATCH))
@@ -583,6 +586,8 @@ class RoutinePairTests(unittest.TestCase):
     WRONG_STORE = ("real = codegen.effect\n"
                    "codegen.effect = lambda addr, w, *a, **k: "
                    "real(addr, 0xA0660000 if w == 0xA066FFFF else w, *a, **k)")
+
+    runs: list[RoutineRun]
 
     @classmethod
     def setUpClass(cls):
