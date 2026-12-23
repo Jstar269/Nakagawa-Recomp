@@ -3122,7 +3122,7 @@ DIRECT_IMPORTS = (
     ("sceCtrl", (("sceCtrlSetSamplingMode", 0x1F4011E6), ("sceCtrlPeekBufferPositive", 0x3A622550),
                  ("sceCtrlReadBufferPositive", 0x1F803938))),
 )
-V0, S2 = 2, 18
+V0 = 2
 
 
 class _Assembler:
@@ -3325,7 +3325,8 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.emit(_i(0x09, ZERO, A1, STRIDE), _i(0x09, ZERO, A2, PIXEL_FORMAT))
     asm.call("sceDisplaySetFrameBuf", _i(0x09, ZERO, A3, 1))
     asm.call("sceDisplayWaitVblankStart")
-    asm.emit(_i(0x09, S0, S0, 1), _i(0x23, S1, T0, shared("frames")), _r(S0, T0, T1, 0, 0x2A))
+    # The wait's answer, 0, is part of the frame count: another would show in every later frame.
+    asm.emit(_r(S0, V0, S0, 0, 0x21), _i(0x09, S0, S0, 1), _i(0x23, S1, T0, shared("frames")), _r(S0, T0, T1, 0, 0x2A))
     asm.branch(0x05, T1, ZERO, "frame")
     asm.li(T0, DIRECT_FRAMES_DONE)
     asm.emit(_i(0x2B, T0, S0, 0), _i(0x09, ZERO, T1, 1), _i(0x2B, S1, T1, shared("stop")))
@@ -3379,6 +3380,8 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.li(A0, DIRECT_PAD + 0x40)
     asm.call("sceCtrlReadBufferPositive", _i(0x09, ZERO, A1, 1))
     asm.label("ticked")
+    # The wait's answer goes into the sum the main thread logs.
+    asm.emit(_i(0x23, S1, T0, shared("tick_sum")), _r(T0, V0, T0, 0, 0x21), _i(0x2B, S1, T0, shared("tick_sum")))
     asm.call("sceKernelGetSystemTimeLow")
     asm.emit(_i(0x23, S1, T0, shared("tick_sum")), _r(T0, V0, T0, 0, 0x21), _i(0x2B, S1, T0, shared("tick_sum")),
              _i(0x23, S1, T1, shared("ticks")), _i(0x09, T1, T1, 1), _i(0x2B, S1, T1, shared("ticks")),
