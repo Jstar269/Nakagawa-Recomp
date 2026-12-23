@@ -48,6 +48,8 @@
 #include <time.h>
 
 #if !defined(_WIN32) && !defined(_WIN64)
+#include <signal.h>
+#include <sys/resource.h>
 #include <utime.h>
 #endif
 
@@ -5489,29 +5491,35 @@ static void memstick_bring_in_skip_leg(const char *leg, const char *root, const 
 }
 
 /* Setting a copy's time flushes it, and a flush that fails (a full disk) empties the buffer: the
-   sync after it succeeded, and a cut-off save would have counted as copied. */
+   sync after it succeeded, and a cut-off save would have counted as copied. Only the one write
+   fails here; everything after it would succeed. */
 static void test_sync_reports_a_write_lost_before(const char *base) {
     puts("[LAUNCH_TEST] A write lost while the time was set fails the sync");
     const NkFileWriteTime when = {1600000000, 0u};
-    FILE *lost = NULL;
-#if defined(_WIN32) || defined(_WIN64)
     char path[NK_MAX_PATH];
     memstick_fixture_path(path, base, "lost-write.bin");
-    write_file_utf8(path, "kept");
-    FILE *reader = nk_fopen_utf8(path, "rb");
-    assert(reader);
-    lost = _fdopen(_dup(_fileno(reader)), "wb");   /* no write gets through this descriptor */
-    fclose(reader);
-#elif defined(__linux__)
-    (void)base;
-    lost = fopen("/dev/full", "wb");               /* every write finds the disk full */
-#else
-    (void)base;
-    puts("[LAUNCH_TEST]   SKIP: this host has no file whose writes always fail");
-    return;
-#endif
+    FILE *lost = nk_fopen_utf8(path, "wb");
     assert(lost && fputc('x', lost) == 'x');
+#if defined(_WIN32) || defined(_WIN64)
+    WCHAR wide[NK_MAX_PATH];
+    assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, NK_MAX_PATH) > 0);
+    HANDLE other = CreateFileW(wide, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    assert(other != INVALID_HANDLE_VALUE && LockFile(other, 0, 0, 16, 0));
     assert(!nk_platform_set_file_write_time(lost, when));
+    assert(UnlockFile(other, 0, 0, 16, 0) && CloseHandle(other));
+#else
+    struct rlimit before, none;
+    assert(getrlimit(RLIMIT_FSIZE, &before) == 0);
+    none = before;
+    none.rlim_cur = 0;
+    void (*handler)(int) = signal(SIGXFSZ, SIG_IGN);
+    assert(setrlimit(RLIMIT_FSIZE, &none) == 0);
+    const bool set = nk_platform_set_file_write_time(lost, when);
+    assert(setrlimit(RLIMIT_FSIZE, &before) == 0);
+    (void)signal(SIGXFSZ, handler);
+    assert(!set);
+#endif
     assert(!nk_platform_sync_file(lost));
     (void)fclose(lost);
 }
