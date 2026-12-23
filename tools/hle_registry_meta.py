@@ -1325,7 +1325,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     },
     "h_DeleteVTimer": {
         "status": "partial",
-        "limitation": "delete of a stopped timer returns 0 (PSP-HLE-VTIMER-002) and a second delete returns 0x800201BE (PSP-HLE-VTIMER-001, -003); inside an interrupt handler it returns 0x80020064 (pspautotests tests/threads/vtimers/interrupt, issue #5681), checked after the uid here, an order that is unmeasured (#325)",
+        "limitation": "delete of a stopped timer returns 0 (PSP-HLE-VTIMER-002) and a second delete returns 0x800201BE (PSP-HLE-VTIMER-001, -003); inside an interrupt handler it returns 0x80020064, uid 0 too (pspautotests tests/threads/vtimers/interrupt, issue #5681) (#325)",
     },
     "h_GetVTimerTime": {
         "status": "partial",
@@ -2036,8 +2036,10 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (PSP-B1-01: VPL pool accounting, allocation placement, and free sequence)",
+            "PSPAutotests tests/threads/vpl/free.expected (0x800200D3 for 0xDEADBEEF, before the pool is checked; 0x8002019C for an unknown pool; 0x800201B6 for NULL, a repeated free and an address that is no block of the pool)",
+            "tests/native/hle_thread_selftest.c:test_vpl_blocking_waits",
         ],
-        "limitation": "valid frees under the measured pool accounting are covered; invalid IDs/addresses, misalignment, arbitrary fragmentation/coalescing, and zero-size allocation behavior are not established",
+        "limitation": "valid frees under the measured pool accounting and the recorded refusals are covered; misalignment, arbitrary fragmentation/coalescing, and zero-size allocation behavior are not established",
     },
     "h_ReleaseWaitThread": {
         "status": "partial",
@@ -2340,7 +2342,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_ge_blocking_sync_waits_for_stalled_list",
             "tests/native/hle_thread_selftest.c:test_ge_sync_ids_match_psp",
         ],
-        "limitation": "the syncType 1 peeks (paused 4, stalled 3, 0x80000100 for an unknown id, a reset-removed list or a list after a sceGeDrawSync(0)), the 0x80000107 for other sync types and the syncType 0 results (0 at once for a completed list, no return for a list a reset removed) are measured (PSP-GE-CONTROL-001, PSP-GE-SYNC-001); the queued peek 1 follows uofw unmeasured; a completed list's peek before any sceGeDrawSync(0) read 0 in one PSP launch and often 0x80000100 in others, and the runtime keeps 0 until a sceGeDrawSync(0); with dispatch suspended syncType 0 returns 0x800201A7 (pspautotests tests/gpu/ge/intrsuspend, issue #5681); command-boundary timing is not measured",
+        "limitation": "the syncType 1 peeks (paused 4, stalled 3, 0x80000100 for an unknown id, a reset-removed list or a list after a sceGeDrawSync(0)), the 0x80000107 for other sync types and the syncType 0 results (0 at once for a completed list, no return for a list a reset removed) are measured (PSP-GE-CONTROL-001, PSP-GE-SYNC-001); the queued peek 1 follows uofw unmeasured; a completed list's peek before any sceGeDrawSync(0) read 0 in one PSP launch and often 0x80000100 in others, and the runtime keeps 0 until a sceGeDrawSync(0); with dispatch or interrupts suspended syncType 0 returns 0x800201A7 (pspautotests tests/gpu/ge/intrsuspend, issue #5681); command-boundary timing is not measured",
     },
     "h_GeDrawSync": {
         "status": "partial",
@@ -2351,7 +2353,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_ge_blocking_sync_waits_for_stalled_list",
             "tests/native/hle_thread_selftest.c:test_ge_sync_ids_match_psp",
         ],
-        "limitation": "the mode 1 peeks (paused 2, stalled 3, 0 after a reset) and the 0x80000107 for modes 2 and -1 are measured (PSP-GE-CONTROL-001, PSP-GE-SYNC-001); the mode 0 wait frees completed lists' slots, so their peeks read 0x80000100 afterwards (measured); after a reset of a stalled list the PSP's mode 0 returned in some launches and did not return in others, and the runtime returns; with dispatch suspended mode 0 returns 0x800201A7 (pspautotests tests/gpu/ge/intrsuspend, issue #5681)",
+        "limitation": "the mode 1 peeks (paused 2, stalled 3, 0 after a reset) and the 0x80000107 for modes 2 and -1 are measured (PSP-GE-CONTROL-001, PSP-GE-SYNC-001); the mode 0 wait frees completed lists' slots, so their peeks read 0x80000100 afterwards (measured); after a reset of a stalled list the PSP's mode 0 returned in some launches and did not return in others, and the runtime returns; with dispatch or interrupts suspended mode 0 returns 0x800201A7 (pspautotests tests/gpu/ge/intrsuspend, issue #5681)",
     },
     "h_DcacheRangeMaintenance": {
         "status": "partial",

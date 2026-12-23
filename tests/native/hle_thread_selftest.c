@@ -36099,6 +36099,8 @@ static void test_b23_second_round(void) {
 #define NID_VPL_REFER         0x39810265u
 /* PSP-measured (docs/HARDWARE_ORACLE.md kernel-object error table, PSP-B1-01): unknown VPL id. */
 #define VPL_UNKNOWN_ID_ERR    0x8002019cu
+#define VPL_BAD_BLOCK_ERR     0x800201b6u   /* a readable address that is no live block */
+#define VPL_BAD_ADDR_ERR      0x800200d3u
 /* A request no free block can hold: SCE_KERNEL_ERROR_NO_MEMORY, production's VPL_NO_SPACE
  * (pspautotests tests/threads/vpl/try.expected; the 16th allocation of PSP-HLE-KERNEL-STATUS-002
  * on the PSP-3000). */
@@ -47240,10 +47242,66 @@ static void test_umd_read_parks_its_thread_for_the_drives_time(void) {
  * for sync types other than 0 and 1. Every expected value is a PSP-GE-SYNC-001 cell
  * (PSP-3000, probe ge-sync-ids, captured by the runs of 96fe29f6 and f6da6125 on
  * 2026-10-31; tools/psp_oracle/manifest.json) unless the line says otherwise. */
+/* A thread that ends inside its own callback and is started again is not inside a callback any more:
+ * its sceKernelCheckCallback runs callbacks. Real scheduler threads and sceKernelExitThread. */
+#define CBX_MAIN_ENTRY   0x08a38100u
+#define CBX_WORKER_ENTRY 0x08a38140u
+static struct { unsigned starts, calls; uint32_t check_rc[2]; int main_done; } s_cbx;
+
+static void cbx_callback_fn(CpuState *cpu) {
+    if (s_cbx.calls++ == 0u) (void)gsw_call(NID_SCE_KERNEL_EXIT_THREAD, 0u, 0u, 0u, 0u);
+    cpu->r[2] = 0u;
+}
+
+static void cbx_worker_fn(CpuState *cpu) {
+    const unsigned n = s_cbx.starts++;
+    const uint32_t cb = wakeup_create_callback(WAKEUP_FIRST_NAME, "exit-inside", WAKEUP_FIRST_ENTRY, 0u);
+    (void)wakeup_notify(cb, 0u);
+    const uint32_t rc = gsw_call(hle_selftest_nid("sceKernelCheckCallback"), 0u, 0u, 0u, 0u);
+    if (n < 2u) s_cbx.check_rc[n] = rc;   /* not reached in the first run: its callback ended the thread */
+    wakeup_delete_callback(cb);
+    cpu->r[2] = 0u;
+}
+
+static void cbx_main_fn(CpuState *cpu) {
+    title_hle_write_cstr(WAKEUP_SECOND_NAME, "cbx-worker");
+    const uint32_t w = gsw_call(NID_SCE_KERNEL_CREATE_THREAD, WAKEUP_SECOND_NAME, CBX_WORKER_ENTRY, 0x18u, 0x1000u);
+    for (unsigned i = 0; i < 2u; i++) {
+        (void)gsw_call(NID_SCE_KERNEL_START_THREAD, w, 0u, 0u, 0u);
+        (void)gsw_call(NID_SCE_KERNEL_WAIT_THREAD_END, w, 0u, 0u, 0u);
+    }
+    (void)gsw_call(NID_SCE_KERNEL_DELETE_THREAD, w, 0u, 0u, 0u);
+    s_cbx.main_done = 1;
+    cpu->r[2] = 0u;
+}
+
+static void test_callback_check_after_an_exit_inside_a_callback(void) {
+    extern int s_callback_dispatch_depth;   /* the callback passes under way (hle.c) */
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    sr_test_register_guest_fn(WAKEUP_FIRST_ENTRY, cbx_callback_fn);
+    sr_test_register_guest_fn(CBX_WORKER_ENTRY, cbx_worker_fn);
+    sr_test_register_guest_fn(CBX_MAIN_ENTRY, cbx_main_fn);
+    memset(&s_cbx, 0, sizeof s_cbx);
+    s_cbx.check_rc[0] = s_cbx.check_rc[1] = 0xffffffffu;
+    sched_run(CBX_MAIN_ENTRY, 0u, 0u);
+    expect(s_cbx.main_done && s_cbx.starts == 2u && s_cbx.check_rc[0] == 0xffffffffu,
+           "callback exit: the worker's first run ends inside its callback and it is started again");
+    expect(s_cbx.check_rc[1] == 1u && s_cbx.calls >= 2u,
+           "callback exit: sceKernelCheckCallback of the restarted thread runs its callback and returns 1");
+    /* The pass the exit left never ended, so its count stays up and the callback table would not drop
+     * deleted slots in the tests after this one. Known runtime gap, not checked here. */
+    s_callback_dispatch_depth = 0;
+    sr_test_guest_fn_reset();
+    s_cur = -1;
+}
+
 /* pspautotests tests/gpu/ge/intrsuspend (issue #5681): the waiting forms of sceGeListSync and
  * sceGeDrawSync return 0x800201A7 while thread switching is suspended, even with everything drawn.
+ * Its first section records the same with the CPU's interrupts suspended.
  * The refused DrawSync frees no completed list. */
-static void test_ge_wait_refused_with_dispatch_suspended(void) {
+static void test_ge_wait_refused_with_dispatch_or_interrupts_suspended(void) {
     const uint32_t dl = 0x08922000u;
     reset_fixture();
     sr_hle_init();
@@ -47266,6 +47324,21 @@ static void test_ge_wait_refused_with_dispatch_suspended(void) {
     expect(gsw_call(NID_SCE_GE_LIST_SYNC, done, 0u, 0u, 0u) == 0u &&
                gsw_call(NID_SCE_GE_DRAW_SYNC, 0u, 0u, 0u, 0u) == 0u,
            "with dispatch resumed both waits return 0");
+
+    /* The list is enqueued with the interrupts already off, as the recording does. */
+    const uint32_t intr = gsw_call(NID_SCE_KERNEL_CPU_SUSPEND_INTR, 0u, 0u, 0u, 0u);
+    const uint32_t masked = gsw_call(NID_SCE_GE_LIST_ENQUEUE, dl, 0u, 0xffffffffu, 0u);
+    expect(gsw_call(NID_SCE_GE_LIST_SYNC, masked, 1u, 0u, 0u) == 0u &&
+               gsw_call(NID_SCE_GE_DRAW_SYNC, 1u, 0u, 0u, 0u) == 0u,
+           "a list enqueued with interrupts suspended is drawn, and the peeks still answer");
+    expect(gsw_call(NID_SCE_GE_LIST_SYNC, masked, 0u, 0u, 0u) == 0x800201a7u,
+           "sceGeListSync(0) on a drawn list with interrupts suspended is 0x800201A7");
+    expect(gsw_call(NID_SCE_GE_DRAW_SYNC, 0u, 0u, 0u, 0u) == 0x800201a7u,
+           "sceGeDrawSync(0) with everything drawn and interrupts suspended is 0x800201A7");
+    (void)gsw_call(NID_SCE_KERNEL_CPU_RESUME_INTR, intr, 0u, 0u, 0u);
+    expect(gsw_call(NID_SCE_GE_LIST_SYNC, masked, 0u, 0u, 0u) == 0u &&
+               gsw_call(NID_SCE_GE_DRAW_SYNC, 0u, 0u, 0u, 0u) == 0u,
+           "with interrupts resumed both waits return 0");
     sr_hle_test_ge_lists_reset();
     s_cur = -1;
 }
@@ -62218,9 +62291,9 @@ static void test_vpl_nonblocking_roundtrip(void) {
     expect(MEM_R32(VPL_INFO + 40) == 0xe0u && MEM_R32(VPL_INFO + 44) == 0x70u,
            "vpl status reports pool and free sizes");
     memset(&cpu, 0, sizeof cpu); cpu.r[4] = vpl; cpu.r[5] = first;
-    expect(sr_syscall(&cpu, NID_VPL_FREE) == VPL_UNKNOWN_ID_ERR, "vpl double free is rejected");
+    expect(sr_syscall(&cpu, NID_VPL_FREE) == VPL_BAD_BLOCK_ERR, "vpl double free is rejected");
     memset(&cpu, 0, sizeof cpu); cpu.r[4] = vpl; cpu.r[5] = 0xdead0000u;
-    expect(sr_syscall(&cpu, NID_VPL_FREE) == VPL_UNKNOWN_ID_ERR, "vpl unknown address is rejected");
+    expect(sr_syscall(&cpu, NID_VPL_FREE) == VPL_BAD_ADDR_ERR, "vpl address outside memory is rejected");
 
     /* Delete releases the single backing partition block, so same-size recreate reuses it. */
     memset(&cpu, 0, sizeof cpu); cpu.r[4] = vpl;
@@ -63749,10 +63822,26 @@ static void test_vpl_blocking_waits(void) {
     expect(MEM_R32(out3) == 0xfeedfaceu, "VPL: exhausted try_allocate leaves outptr untouched");
 
     expect(selftest_vpl_free(0x7ffffff0u, addr1) == VPL_UNKNOWN_ID_ERR, "VPL: bad UID free is rejected");
-    expect(selftest_vpl_free(vpool, 0xdeadbeefu) == VPL_UNKNOWN_ID_ERR, "VPL: unknown address free is rejected");
+    /* pspautotests tests/threads/vpl/free.expected (issue #5681): the refused addresses by class. */
+    expect(selftest_vpl_free(vpool, 0xdeadbeefu) == VPL_BAD_ADDR_ERR,
+           "VPL: a free of an address outside memory is 0x800200D3");
+    expect(selftest_vpl_free(0u, 0xdeadbeefu) == VPL_BAD_ADDR_ERR,
+           "VPL: the address is checked before the pool: 0xDEADBEEF with pool 0 is 0x800200D3");
+    expect(selftest_vpl_free(0u, addr1) == VPL_UNKNOWN_ID_ERR, "VPL: a free of a live block with pool 0 is 0x8002019C");
+    expect(selftest_vpl_free(vpool, 0u) == VPL_BAD_BLOCK_ERR, "VPL: a free of NULL is 0x800201B6");
+    expect(selftest_vpl_free(vpool, out1) == VPL_BAD_BLOCK_ERR,
+           "VPL: a free of memory outside the pool is 0x800201B6");
+    expect(selftest_vpl_free(vpool, addr1 + 4u) == VPL_BAD_BLOCK_ERR &&
+               selftest_vpl_free(vpool, addr1 - 4u) == VPL_BAD_BLOCK_ERR,
+           "VPL: a free 4 bytes beside a block's address is 0x800201B6");
+    const uint32_t foreign = selftest_vpl_create(0x130u);
+    expect(selftest_vpl_free(foreign, addr1) == VPL_BAD_BLOCK_ERR, "VPL: a free of another pool's block is 0x800201B6");
+    expect(selftest_vpl_delete(foreign) == 0u && selftest_vpl_free(foreign, addr1) == VPL_UNKNOWN_ID_ERR,
+           "VPL: a free through a deleted pool is 0x8002019C");
+    expect(selftest_vpl_try_allocate(vpool, 64, out3) == VPL_NO_SPACE_ERR, "VPL: no refused free gave a block back");
 
     expect(selftest_vpl_free(vpool, addr1) == 0, "VPL: FreeVpl succeeds");
-    expect(selftest_vpl_free(vpool, addr1) == VPL_UNKNOWN_ID_ERR, "VPL: double free is rejected");
+    expect(selftest_vpl_free(vpool, addr1) == VPL_BAD_BLOCK_ERR, "VPL: a double free is 0x800201B6");
 
     expect(selftest_vpl_allocate(vpool, 128, out3, 0) == 0, "VPL: allocate after free succeeds");
     expect(MEM_R32(out3) == addr1, "VPL: freed address is reused");
@@ -75596,13 +75685,32 @@ static void test_psmf_silent_movie_and_missing_file(void) {
                psmf_call(&cpu, NID_SCE_PSMF_PLAYER_SET_PSMF_CB, PSMF_SELFTEST_PLAYER,
                          PSMF_SELFTEST_PATH) == 0x800200d2u,
            "scePsmfPlayerSetPsmf of a file that does not exist is 0x800200D2");
-    /* This player reads the disc only, so it cannot say that a Memory Stick file does not exist. */
-    title_hle_write_cstr(PSMF_SELFTEST_PATH, "ms0:/NO_SUCH.PMF");
-    expect(psmf_call(&cpu, NID_SCE_PSMF_PLAYER_SET_PSMF, PSMF_SELFTEST_PLAYER,
-                     PSMF_SELFTEST_PATH) == PSMF_ERR_PARAM,
-           "scePsmfPlayerSetPsmf of a file on another device keeps the parameter error");
+    /* The recording's own path is on host0:, not on the disc. */
+    static const char *const elsewhere[] = {"host0:/tests/video/psmfplayer/DOES_NOT_EXIST.pmf", "ms0:/NO_SUCH.PMF"};
+    for (size_t i = 0; i < sizeof elsewhere / sizeof elsewhere[0]; i++) {
+        title_hle_write_cstr(PSMF_SELFTEST_PATH, elsewhere[i]);
+        expect(psmf_call(&cpu, NID_SCE_PSMF_PLAYER_SET_PSMF, PSMF_SELFTEST_PLAYER,
+                         PSMF_SELFTEST_PATH) == 0x800200d2u &&
+                   psmf_call(&cpu, NID_SCE_PSMF_PLAYER_SET_PSMF_CB, PSMF_SELFTEST_PLAYER,
+                             PSMF_SELFTEST_PATH) == 0x800200d2u,
+               "scePsmfPlayerSetPsmf of a file that is not on another device is 0x800200D2");
+    }
 
+    /* A file with invalid data is recorded as 0x800200D2 too; one too short for a header is read here
+     * as such a file. */
     title_hle_write_cstr(PSMF_SELFTEST_PATH, s_psmf_synthetic_path);
+    s_psmf_synthetic[0] = 'X';
+    expect(psmf_call(&cpu, NID_SCE_PSMF_PLAYER_SET_PSMF, PSMF_SELFTEST_PLAYER,
+                     PSMF_SELFTEST_PATH) == 0x800200d2u,
+           "scePsmfPlayerSetPsmf of a file with invalid data is 0x800200D2");
+    s_psmf_synthetic[0] = 'P';
+    s_psmf_synthetic_size = 2047u;
+    expect(psmf_call(&cpu, NID_SCE_PSMF_PLAYER_SET_PSMF, PSMF_SELFTEST_PLAYER,
+                     PSMF_SELFTEST_PATH) == 0x800200d2u,
+           "scePsmfPlayerSetPsmf of a file shorter than a header is 0x800200D2");
+    s_psmf_synthetic_size = (uint32_t)sizeof(s_psmf_synthetic);
+    expect(psmf_call(&cpu, NID_SCE_PSMF_PLAYER_GET_STATUS, PSMF_SELFTEST_PLAYER, 0u) == 1u,
+           "psmf silent: the refused files leave the player in INIT");
     expect(psmf_call(&cpu, NID_SCE_PSMF_PLAYER_SET_PSMF, PSMF_SELFTEST_PLAYER,
                      PSMF_SELFTEST_PATH) == 0u, "psmf silent: the movie without sound is opened");
     for (size_t i = 0; i < sizeof formats / sizeof formats[0]; i++) {
@@ -75615,8 +75723,54 @@ static void test_psmf_silent_movie_and_missing_file(void) {
         expect(psmf_call(&cpu, NID_SCE_PSMF_PLAYER_STOP, PSMF_SELFTEST_PLAYER, 0u) == 0u,
                "psmf silent: the player stops");
     }
+    MEM_W32(PSMF_SELFTEST_CONFIG + 8, 0xfu);
+    MEM_W32(PSMF_SELFTEST_CONFIG + 12, 1u);
+    expect(psmf_start_call(&cpu, 0u, 0u) == 0u, "psmf silent: Start with sound stream 1 plays");
     expect(psmf_call(&cpu, NID_SCE_PSMF_PLAYER_DELETE, PSMF_SELFTEST_PLAYER, 0u) == 0u,
            "psmf silent: the player is deleted");
+    s_psmf_synthetic_enabled = 0;
+}
+
+/* pspautotests tests/video/psmfplayer/start: a movie with sound takes sound formats 1 and 0xF and
+ * answers 0x80616003 for 0, 0x0E, 0x1E and 0x8000000F. */
+static void test_psmf_sound_movie_checks_its_format(void) {
+    static const uint32_t refused[] = {0u, 0x0eu, 0x1eu, 0x8000000fu}, taken[] = {1u, 0xfu};
+    CpuState cpu;
+
+    sr_hle_init();
+    psmf_synthetic_build();
+    s_psmf_synthetic[0x81] = 2;                         /* a second stream entry: */
+    s_psmf_synthetic[0x92] = 0xBD;                      /* sound, */
+    s_psmf_synthetic[0x92 + 14] = 2;                    /* two channels */
+    s_psmf_synthetic_enabled = 1;
+    MEM_W32(PSMF_SELFTEST_CREATE + 0, PSMF_SELFTEST_BUFFER);
+    MEM_W32(PSMF_SELFTEST_CREATE + 4, FIXTURE_LOW_RAM(0x00285800u));
+    MEM_W32(PSMF_SELFTEST_CREATE + 8, 0x30u);
+    MEM_W32(PSMF_SELFTEST_CONFIG + 0, 0x0eu);           /* H.264 video */
+    for (uint32_t i = 4u; i < 24u; i += 4u) MEM_W32(PSMF_SELFTEST_CONFIG + i, 0u);
+    title_hle_write_cstr(PSMF_SELFTEST_PATH, s_psmf_synthetic_path);
+    expect(psmf_call(&cpu, NID_SCE_PSMF_PLAYER_CREATE, PSMF_SELFTEST_PLAYER,
+                     PSMF_SELFTEST_CREATE) == 0u &&
+               psmf_call(&cpu, NID_SCE_PSMF_PLAYER_SET_PSMF, PSMF_SELFTEST_PLAYER,
+                         PSMF_SELFTEST_PATH) == 0u, "psmf sound: the movie with sound is opened");
+    for (size_t i = 0; i < sizeof refused / sizeof refused[0]; i++) {
+        char msg[128];
+        MEM_W32(PSMF_SELFTEST_CONFIG + 8, refused[i]);
+        snprintf(msg, sizeof msg, "psmf sound: Start with sound format 0x%x is 0x80616003", refused[i]);
+        expect(psmf_start_call(&cpu, 0u, 0u) == 0x80616003u, msg);
+    }
+    for (size_t i = 0; i < sizeof taken / sizeof taken[0]; i++) {
+        char msg[128];
+        MEM_W32(PSMF_SELFTEST_CONFIG + 8, taken[i]);
+        snprintf(msg, sizeof msg, "psmf sound: Start with sound format 0x%x plays", taken[i]);
+        expect(psmf_start_call(&cpu, 0u, 0u) == 0u &&
+                   psmf_call(&cpu, NID_SCE_PSMF_PLAYER_STOP, PSMF_SELFTEST_PLAYER, 0u) == 0u, msg);
+    }
+    MEM_W32(PSMF_SELFTEST_CONFIG + 12, 1u);
+    expect(psmf_start_call(&cpu, 0u, 0u) == 0x80616006u,
+           "psmf sound: a sound stream the movie does not have is still refused");
+    expect(psmf_call(&cpu, NID_SCE_PSMF_PLAYER_DELETE, PSMF_SELFTEST_PLAYER, 0u) == 0u,
+           "psmf sound: the player is deleted");
     s_psmf_synthetic_enabled = 0;
 }
 
@@ -79371,6 +79525,7 @@ static int s_vth_intr[8];
 static int s_vth_cancel_inside;
 static uint32_t s_vth_cancel_self_rc, s_vth_cancel_zero_rc;
 static uint32_t s_vth_delete_uid, s_vth_delete_rc;   /* a timer the handler deletes, when set */
+static uint32_t s_vth_delete_zero_rc;                /* ... and what it got for uid 0 */
 
 static uint32_t vth_call(uint32_t nid, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                          uint32_t t0, uint32_t t1) {
@@ -79405,7 +79560,10 @@ static void vth_handler_fn(CpuState *cpu) {
         s_vth_cancel_self_rc = vt_call(NID_VT_CANCEL_HANDLER, cpu->r[4], 0u);
         s_vth_cancel_zero_rc = vt_call(NID_VT_CANCEL_HANDLER, 0u, 0u);
     }
-    if (s_vth_delete_uid) s_vth_delete_rc = vt_call(NID_VT_DELETE, s_vth_delete_uid, 0u);
+    if (s_vth_delete_uid) {
+        s_vth_delete_rc = vt_call(NID_VT_DELETE, s_vth_delete_uid, 0u);
+        s_vth_delete_zero_rc = vt_call(NID_VT_DELETE, 0u, 0u);
+    }
     cpu->r[2] = n < 8u ? s_vth_returns[n] : 0u;
 }
 
@@ -79542,7 +79700,8 @@ static void test_vtimer_handler_catches_up_and_refuses_cancel_inside(void) {
 }
 
 /* pspautotests tests/threads/vtimers/interrupt (issue #5681): sceKernelDeleteVTimer inside an
- * interrupt handler returns 0x80020064 and the timer stays. */
+ * interrupt handler returns 0x80020064 and the timer stays; uid 0 gets the same code there
+ * ("sceKernelDeleteVTimer 0"), so the context is checked before the uid. */
 static void test_vtimer_delete_inside_a_handler_is_refused(void) {
     int saved_pace = s_pace_on;
     vth_fixture();
@@ -79550,11 +79709,14 @@ static void test_vtimer_delete_inside_a_handler_is_refused(void) {
     uint32_t other = vt_create_named("vth-other");
     expect(vt_call(NID_VT_START, vt, 0u) == 0u, "the timer starts");
     s_vth_delete_uid = other;
-    s_vth_delete_rc = 0xffffffffu;
+    s_vth_delete_rc = s_vth_delete_zero_rc = 0xffffffffu;
     expect(vth_set(vt, 400u, VTH_ENTRY, 0u) == 0u, "the deleting handler is set");
     vth_run_until(2000400u);
     expect(s_vth_calls == 1u && s_vth_delete_rc == 0x80020064u,
            "DeleteVTimer inside an interrupt handler returns 0x80020064");
+    expect(s_vth_delete_zero_rc == 0x80020064u,
+           "DeleteVTimer(0) inside an interrupt handler returns 0x80020064, not the uid's error");
+    expect(vt_call(NID_VT_DELETE, 0u, 0u) == VT_BAD_ID_ERR, "DeleteVTimer(0) from a thread is an unknown timer");
     expect(vt_refer(other, VT_INFO_SIZE) == 0u, "the refused delete keeps the timer");
     expect(vt_call(NID_VT_DELETE, other, 0u) == 0u && vt_call(NID_VT_DELETE, vt, 0u) == 0u,
            "both timers delete from a thread");
@@ -84629,7 +84791,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_list_choice_parked_save_and_a_second_thread();
     test_umd_read_parks_its_thread_for_the_drives_time();
     test_ge_sync_ids_match_psp();
-    test_ge_wait_refused_with_dispatch_suspended();
+    test_ge_wait_refused_with_dispatch_or_interrupts_suspended();
     test_ge_enqueue_refuses_misaligned_addresses();
     test_ge_enqueue_busy_on_active_list();
     test_ge_enqueue_busy_uses_the_paused_resume_address();
@@ -84860,6 +85022,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_delay_threadcb_zero_bounds_a_self_renotifying_callback();
     test_callback_check_pump_services_pending_in_slot_order();
     test_callback_check_inside_a_callback_is_refused();
+    test_callback_check_after_an_exit_inside_a_callback();
     test_callback_table_reuses_deleted_slots_in_creation_order();
     test_quit_request_notifies_registered_exit_callback();
     test_quit_stop_decision();
@@ -85165,6 +85328,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_psmf_get_current_pts_after_stop_stops_by_name();
     test_psmf_start_reads_init_pts_from_the_third_argument();
     test_psmf_silent_movie_and_missing_file();
+    test_psmf_sound_movie_checks_its_format();
     test_psmf_set_psmf_and_change_play_mode();
     test_flight_recorder_trace();
     test_flight_recorder_trigger_modes();

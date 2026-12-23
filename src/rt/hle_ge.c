@@ -142,10 +142,10 @@ static void ge_enqueue_trace_result(CpuState *s, const char *op,
 
 /* Park the calling thread until the next GE list transition. Returns 1 to re-read the
  * list table; 0 with *result set when the wait ended without one (a released or
- * deleted wait) or cannot happen. A blocking sync that has no waitable guest thread,
- * or runs with interrupts or dispatch disabled, can never be completed by a producer
- * thread; the PSP result there is UNMEASURED, so the run stops by name rather than
- * report it complete. */
+ * deleted wait) or cannot happen. A blocking sync that has no waitable guest thread can
+ * never be completed by a producer thread; this runtime has no result for it, so the run
+ * stops by name rather than report it complete. Interrupts or dispatch suspended by a
+ * thread are refused before this (ge_sync_wait_refused). */
 static int ge_sync_block(const char *api, uint32_t *result) {
     if (!sched_guest_thread_running() || !sched_wait_permitted()) {
         *result = hle_unmodelled_stop(
@@ -160,10 +160,11 @@ static int ge_sync_block(const char *api, uint32_t *result) {
     }
     return 1;
 }
-/* pspautotests tests/gpu/ge/intrsuspend, as read in issue #5681: with thread dispatch suspended, the
- * waiting forms of both syncs answer CAN_NOT_WAIT whether or not anything is left to draw. */
+/* pspautotests tests/gpu/ge/intrsuspend (issue #5681): with thread dispatch or the CPU's interrupts
+ * suspended, the waiting forms of both syncs answer CAN_NOT_WAIT whether or not anything is left to
+ * draw. Interrupt context is not decided here. */
 static int ge_sync_wait_refused(void) {
-    return !sched_dispatch_enabled() && !sched_is_intr_context();
+    return !sched_wait_permitted() && !sched_is_intr_context();
 }
 static int s_ge_free_ready;                      /* the FIFO has been built */
 uint64_t s_ge_list_order;
@@ -688,10 +689,10 @@ unsigned sr_hle_test_ge_late_stall_ignored(void) { return s_ge_late_stall_ignore
  *      sceGeDrawSync(0) in between, and others as 0 (ge-list-sync-after-reenqueue,
  *      ge-list-sync-stale-1..3); the driver's list lifecycle has no transition that frees
  *      a slot there, so this keeps 0 until a sceGeDrawSync(0).
- *   0, the wait: CAN_NOT_WAIT with dispatch suspended (ge_sync_wait_refused); otherwise returns 0
- *      once the slot's completion bit is set, as the driver waits on the list's event flag bit
- *      (see GE_LIST_FREE above). A caller with no guest thread to park stops the run by name
- *      instead. */
+ *   0, the wait: CAN_NOT_WAIT with dispatch or interrupts suspended (ge_sync_wait_refused);
+ *      otherwise returns 0 once the slot's completion bit is set, as the driver waits on the
+ *      list's event flag bit (see GE_LIST_FREE above). A caller with no guest thread to park
+ *      stops the run by name instead. */
 static uint32_t h_GeListSync(CpuState *s) {
     if (ge_signal_handler_running()) return ge_signal_reentry_stop("sceGeListSync");
     uint32_t qid = A0;
@@ -715,10 +716,9 @@ static uint32_t h_GeListSync(CpuState *s) {
             ge_lists_finish_stopped(s);
             if (l->status == GE_LIST_DRAWING) {
                 /* Opt-in timing model: delay until the modelled completion has been delivered.
-                 * A caller that cannot be delayed (interrupt context), or whose completion
-                 * interrupt cannot be delivered (interrupts suspended), would otherwise be told
-                 * the list is done before its finish callback ran; that has no measured result,
-                 * so the run stops by name. */
+                 * A caller that cannot be delayed (interrupt context) would otherwise be told the
+                 * list is done before its finish callback ran; this runtime has no result for
+                 * that, so the run stops by name. */
                 ge_timing_wait(slot);
                 if (l->status == GE_LIST_DRAWING)
                     return hle_unmodelled_stop(

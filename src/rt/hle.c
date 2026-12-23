@@ -4052,8 +4052,8 @@ uint32_t ge_call_guest_gp_rv(CpuState *s, uint32_t fn, uint32_t gp,
  *     been handled, then 0 (measured, C3).  sceGeDrawSync(0) and sceGeListSync(qid, 0) delay
  *     the calling thread until the modelled time; the scheduler delivers the due completion
  *     before the thread runs again, so they return after the callback (measured, C2/C6).
- *     With CPU interrupts suspended the completion cannot be delivered and a blocking sync
- *     returns once the time has passed: UNMEASURED.
+ *     With CPU interrupts suspended the completion cannot be delivered, and a blocking sync
+ *     is refused with 0x800201A7 (hle_ge.c ge_sync_wait_refused).
  * Known divergences: a SIGNAL with behaviour CONTINUE calls the signal callback mid-list on a
  * PSP (measured, C4) but signal callbacks are not dispatched here; sceGeBreak(0) does not pause
  * a drawing list (UNMEASURED); sceGeListEnQueueHead appends to the timeline instead of jumping

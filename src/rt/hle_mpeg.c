@@ -845,16 +845,14 @@ static uint32_t psmf_set_psmf(CpuState *s) {
     if (!guest_cstr(A1, path, sizeof(path))) return PSMF_ERR_PARAM;
     uint32_t lba = 0, sz = 0;
     uint8_t h[2048];
-    if (iso_lookup(path, &lba, &sz) != 0) {
-        /* pspautotests tests/video/psmfplayer/setpsmf, as read in issue #5681: a file that does not
-         * exist. Only the disc is searched here, so a path on another device is not said to be missing. */
-        if (strchr(path, ':') && !io_path_is_disc_device(path)) return PSMF_ERR_PARAM;
-        return SCE_KERNEL_ERROR_ILLEGAL_ARGUMENT;
-    }
-    if (sz < sizeof(h) ||
+    /* pspautotests tests/video/psmfplayer/setpsmf (issue #5681) records one code for a file that does
+     * not exist (its path is on host0:), for a directory and for a file with invalid data. A file too
+     * short for a header, one that cannot be read and any file on another device than the disc, which
+     * this player does not read, get the same code; those are not recorded. */
+    if (iso_lookup(path, &lba, &sz) != 0 || sz < sizeof(h) ||
         iso_read(lba, 0, h, sizeof(h)) != (int)sizeof(h) ||
         !psmf_parse_header(p, h, sizeof(h)))
-        return PSMF_ERR_PARAM;
+        return SCE_KERNEL_ERROR_ILLEGAL_ARGUMENT;
     if (p->producer) sr_psmf_producer_close(p->producer);
     p->producer = NULL;
     p->source.lba = lba;
@@ -906,13 +904,13 @@ static uint32_t h_PsmfStart(CpuState *s) {
     uint32_t d = A1, vc = MEM_R32(d), vs = MEM_R32(d + 4), ac = MEM_R32(d + 8), as = MEM_R32(d + 12);
     int32_t mode = (int32_t)MEM_R32(d + 16), speed = (int32_t)MEM_R32(d + 20), pts = (int32_t)A2;
     if (mode < 0 || mode > PSMF_PLAY_MODE_REWIND || vs >= p->videoStreams ||
-        (p->audioStreams ? (as >= p->audioStreams) : (as > 0 && as != (uint32_t)-1)))
+        (p->audioStreams && as >= p->audioStreams))
         return PSMF_ERR_CONFIG;
     if (vc && vc != PSMF_VIDEO_CODEC_AVC) return PSMF_ERR_STREAM;
     /* An audio codec of 1 is the other value the reference player accepts. */
     if (p->audioStreams && ac != 1 && ac != PSMF_AUDIO_CODEC_ATRAC3PLUS) return PSMF_ERR_STREAM;
-    /* A movie without sound starts whatever sound format is named (pspautotests
-     * tests/video/psmfplayer/start, as read in issue #5681). */
+    /* A movie without sound starts whatever sound format is named, and with sound stream 1 (pspautotests
+     * tests/video/psmfplayer/start, issue #5681); that it takes every other stream number is inferred. */
     if (p->playerVersion == PSMF_PLAYER_VERSION_BASIC && pts != 0) return PSMF_ERR_PARAM;
     p->videoCodec = vc;
     p->videoStreamNum = vs;
