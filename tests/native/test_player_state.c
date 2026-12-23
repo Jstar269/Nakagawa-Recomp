@@ -20590,12 +20590,15 @@ static void test_setup_text_by_host(void) {
         NkHostKind host = hosts[i];
         PlayerPsnPackage package = {0};
         PlayerPreflightCheck check = {0};
-        ok &= setup_text_matches(host, player_stage_extraction_text(host, NK_ERROR_IO),
+        ok &= setup_text_matches(host, player_stage_extraction_text(host, NK_DEVICE_UNKNOWN, NK_ERROR_IO),
             NK_UI_EN_WIZARD_STORAGE_IO, NK_UI_EN_WIZARD_STORAGE_IO_DEVICE);
-        ok &= setup_text_matches(host, player_stage_extraction_text(host, NK_ERROR_OUT_OF_MEMORY),
+        ok &= setup_text_matches(host, player_stage_extraction_text(host, NK_DEVICE_UNKNOWN, NK_ERROR_OUT_OF_MEMORY),
             "[STAGE_MEMORY] The computer ran out of memory while setting up the game. "
             "Close other programs and try again.",
             "[STAGE_MEMORY] This device ran out of memory during setup. Close other apps and try again.");
+        /* #5109: a handheld is called a device on every system. */
+        ok &= strcmp(player_stage_extraction_text(host, NK_DEVICE_HANDHELD, NK_ERROR_OUT_OF_MEMORY),
+                     NK_UI_EN_WIZARD_MEMORY_DEVICE) == 0;
 
         strcpy(check.code, "RUNTIME_PACKAGE");
         check.status = PREFLIGHT_MISSING;
@@ -35747,16 +35750,21 @@ int main(int argc, char **argv) {
         assert(psp_app->wizard.font_message_kind == PLAYER_NOTE_WARNING);
         /* #4034: Android cannot see a PSP connected by USB, so its words name no PC and no USB
            and send the user to Choose font files; every PC keeps the USB route. */
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID), "this device") != NULL);
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID), "Choose font files") !=
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID, NK_DEVICE_UNKNOWN), "this device") != NULL);
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID, NK_DEVICE_UNKNOWN), "Choose font files") !=
                NULL);
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID), "PC") == NULL);
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID), "USB") == NULL);
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_WINDOWS), "by USB") != NULL);
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_LINUX), "by USB") != NULL);
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_MACOS), "by USB") != NULL);
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID, NK_DEVICE_UNKNOWN), "PC") == NULL);
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID, NK_DEVICE_UNKNOWN), "USB") == NULL);
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_WINDOWS, NK_DEVICE_UNKNOWN), "by USB") != NULL);
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_LINUX, NK_DEVICE_UNKNOWN), "by USB") != NULL);
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_MACOS, NK_DEVICE_UNKNOWN), "by USB") != NULL);
+        /* #5109: a handheld still looks for a PSP by USB, but it is not called a PC. */
+        const char *deck = player_psp_fonts_not_found_text(NK_HOST_LINUX, NK_DEVICE_HANDHELD);
+        assert(strstr(deck, "this device's drives") != NULL && strstr(deck, "by USB") != NULL &&
+               strstr(deck, "PC") == NULL);
         assert(strcmp(psp_app->wizard.font_message,
-                      player_psp_fonts_not_found_text(nk_platform_host_kind())) == 0);
+                      player_psp_fonts_not_found_text(nk_platform_host_kind(),
+                                                      nk_platform_device_form())) == 0);
 
         /* The message names the storage and the drive's own name, never the folder's path: a
            Linux mount point such as /media/<user>/<drive> holds the user's name (#1630). */

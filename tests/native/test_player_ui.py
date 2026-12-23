@@ -12650,6 +12650,29 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("pick_file answered", str(run["stdout"]), "the button asked for the picker")
         self.assertIn("ANDROID_FILE_FAILED", str(run["stderr"]), "the picked file went to the job")
 
+    def test_a_handheld_is_a_device_and_its_buttons_lead(self) -> None:
+        """#5109: on a Steam Deck (SteamDeck=1, which Steam sets) a game's page says "this device",
+        and with no input yet its prompts name the controller's buttons; a key goes back to the
+        keyboard's. Another PC reads as before.
+        Failing before: both said "this PC" and began with the keyboard's prompts."""
+        for deck, word in (("1", "device"), ("0", "PC")):
+            with self.subTest(steam_deck=deck):
+                with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+                    session = Path(tmp) / "session.txt"
+                    session.write_bytes(b"")
+                    run = self.run_player(
+                        "ready", ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=500", "WAIT_LAID_OUT=5000"),
+                        post_build_ready=True, wait_background=True, timeout=120.0,
+                        env_extra={"SteamDeck": deck, "NK_UI_TEST_GAME_EVENTS": str(session),
+                                   "NK_UI_TEST_PAGE_TEXT": "1"})
+                output = str(run["stdout"])
+                draws = [" ".join(line.split())
+                         for line in re.findall(r"title_draw running=\d (.*)", output)]
+                self.assertIn(f"Built for this {word} and ready to play.", draws[-1])
+                self.assertIn("KEYBOARD AND MOUSE", draws[-1], "the key pressed decides the prompts")
+                first = re.findall(r"page_text (.*)", output)[0]
+                self.assertEqual("XBOX-STYLE CONTROLLER" in first, deck == "1", first)
+
     def test_android_title_page_follows_a_developer_mode_change(self) -> None:
         """#5509: Developer mode turned on in Settings shows the import folder's path when the
         game's page is opened again, in the same run.

@@ -1640,6 +1640,23 @@ static int test_prompt_style_follows_device(void) {
     CHECK(nk_ui_input_pad_family(&in) == NK_UI_PAD_NEUTRAL &&
               nk_ui_input_pad_family(NULL) == NK_UI_PAD_NEUTRAL,
           "with no pad, no pad family is named");
+    /* #5109: a handheld's own buttons lead before any input, and again with every pad gone, but
+       a key or a connected pad decides as on any device.
+       Failing before: the keyboard's glyphs led on every device (pad_first did not exist). */
+    nk_ui_input_init(&in);
+    in.pad_first = true;
+    CHECK(nk_ui_input_prompt_style(&in) == NK_UI_PROMPT_LETTERS_A_SOUTH,
+          "a handheld with no input yet names its controller's buttons");
+    (void)nk_ui_input_button(&in, NK_UI_BTN_CONFIRM, true, NK_UI_DEVICE_KEYBOARD_MOUSE,
+                             NK_UI_PAD_KEYBOARD, 5.0, ev, 4);
+    CHECK(nk_ui_input_prompt_style(&in) == NK_UI_PROMPT_KEYCAPS,
+          "a key pressed on a handheld switches to the keyboard's glyphs");
+    (void)nk_ui_input_device_change(&in, 9, NK_UI_PAD_SHAPES, true, ev, 4);
+    CHECK(nk_ui_input_prompt_style(&in) == NK_UI_PROMPT_SHAPES,
+          "a pad connected to a handheld names its own buttons");
+    (void)nk_ui_input_device_change(&in, 9, NK_UI_PAD_SHAPES, false, ev, 4);
+    CHECK(nk_ui_input_prompt_style(&in) == NK_UI_PROMPT_LETTERS_A_SOUTH,
+          "with that pad gone a handheld's own buttons lead again");
     return 1;
 }
 

@@ -622,7 +622,7 @@ static PlayerUiAction library_demos(NkUi *ui, const PlayerUiLibraryModel *model,
             if (nk_ui_begin_container(ui, LIBRARY_ID_DEMOS_LABEL, &label, NULL)) {
                 NkUiTextStyle lead = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
                 nk_ui_eyebrow(ui, LIBRARY_ID_DEMOS_EYEBROW,
-                              player_ui_host_is_pc(model->host)
+                              nk_device_is_pc(model->host, model->form)
                                   ? NK_UI_STR(LIBRARY_DEMOS_HEADING)
                                   : NK_UI_STR(LIBRARY_DEMOS_HEADING_DEVICE));
                 nk_ui_text(ui, LIBRARY_ID_DEMOS_LEAD,

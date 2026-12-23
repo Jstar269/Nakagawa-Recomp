@@ -20424,6 +20424,99 @@ static void test_host_words_on_android(void) {
     }
 }
 
+/* #5109: a Steam Deck is a Linux PC to the host kind, but the person holds a handheld. Every line
+   that says "this PC" on a desktop says "this device" there, while what the host can do (build, take
+   a dropped file, look for a PSP by USB) stays. An unknown form reads as before.
+   Failing before: the words went by the host, so a Steam Deck was called a PC. */
+static void test_device_words_by_form(void) {
+    static const struct { NkDeviceForm form; bool pc; } cases[] = {
+        {NK_DEVICE_HANDHELD, false}, {NK_DEVICE_TV, false}, {NK_DEVICE_DESKTOP, true},
+        {NK_DEVICE_UNKNOWN, true},
+    };
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config;
+    static char dump[CASE_DUMP_CAP];
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const bool pc = cases[i].pc;
+        NkUi *ui = screen_ui_create(&config);
+        PlayerUiLibraryModel library = {0};
+        PlayerUiWizardModel wizard = {0};
+        PlayerUiTitleModel title = {0};
+        PlayerUiQueueModel queue = {0};
+        PlayerUiSettingsModel settings = {0};
+        CHECK(ui != NULL, "create a UI for the device's words");
+        if (ui == NULL) return;
+        set_test_viewport(ui, 1280, 800);
+        library.host = wizard.host = title.host = queue.host = settings.host = NK_HOST_LINUX;
+        library.form = wizard.form = title.form = queue.form = settings.form = cases[i].form;
+        library.logical_width = wizard.logical_width = title.logical_width = queue.logical_width =
+            settings.logical_width = 1280.0f;
+        library.logical_height = wizard.logical_height = title.logical_height =
+            queue.logical_height = settings.logical_height = 800.0f;
+
+        library.titles = k_demo_only_titles;
+        library.title_count = sizeof(k_demo_only_titles) / sizeof(k_demo_only_titles[0]);
+        library.page_size = player_ui_library_page_size_with_demos(1280.0f, 800.0f, 2u,
+                                                                   &library.columns);
+        (void)library_frame_dump(ui, &library, NULL);
+        const char *frame = library_frame_dump(ui, &library, NULL);
+        CHECK((strstr(frame, "\"TEST THIS PC\"") != NULL) == pc &&
+                  (strstr(frame, "\"TEST THIS DEVICE\"") != NULL) == !pc,
+              "the empty library's demos name the device");
+        CHECK(strstr(frame, "Or drop a disc image onto this window.") != NULL,
+              "the drop goes by the host, whatever the form");
+
+        (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
+        CHECK(dump_says(dump, pc ? NK_UI_EN_WIZARD_PRIVACY_NOTE : NK_UI_EN_WIZARD_PRIVACY_NOTE_DEVICE) &&
+                  dump_says(dump, pc ? NK_UI_EN_WIZARD_GRAPHICS_REQUIREMENT
+                                     : NK_UI_EN_WIZARD_GRAPHICS_REQUIREMENT_DEVICE) &&
+                  dump_says(dump, pc ? NK_UI_EN_WIZARD_INPUT_REQUIREMENT
+                                     : NK_UI_EN_WIZARD_INPUT_REQUIREMENT_DEVICE) &&
+                  dump_says(dump, "gets it ready to build and play."),
+              "the welcome step names the device and still offers to build");
+        wizard.step = 2;
+        (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
+        CHECK(dump_says(dump, NK_UI_EN_WIZARD_DROP_DISC_HINT), "the drop hint goes by the host");
+        wizard.step = 4;
+        (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
+        CHECK(strstr(dump, "\"GET FONTS FROM MY PSP\"") != NULL, "the USB search goes by the host");
+
+        title.title = &k_titles[0];
+        (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
+        CHECK(dump_says(dump, pc ? NK_UI_EN_TITLE_PACKAGE_READY : NK_UI_EN_TITLE_PACKAGE_READY_DEVICE),
+              "a ready package is built for this PC or this device");
+
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_queue(ui, &queue);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(dump_says(dump, pc ? NK_UI_EN_BUILD_QUEUE_FOOTER_RUNNING
+                                 : NK_UI_EN_BUILD_QUEUE_FOOTER_RUNNING_DEVICE),
+              "the build queue's hint names the device");
+
+        settings.page = PLAYER_UI_SETTINGS_PAGE_NOTICES;
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_settings(ui, &settings);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(dump_says(dump, pc ? NK_UI_EN_SETTINGS_NOTICES_NO_DOWNLOADED_TOOLS
+                                 : NK_UI_EN_SETTINGS_NOTICES_NO_DOWNLOADED_TOOLS_DEVICE),
+              "the notices page names the device");
+        settings.page = PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_CARD;
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_settings(ui, &settings);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(dump_says(dump, pc ? NK_UI_EN_SETTINGS_ACHIEVEMENTS_CONSENT_UNSHARED_DATA
+                                 : NK_UI_EN_SETTINGS_ACHIEVEMENTS_CONSENT_UNSHARED_DATA_DEVICE),
+              "the achievements consent names the device");
+        nk_ui_destroy(ui);
+    }
+}
+
 /* With touch, the top bar's chip says TOUCH and the library's prompt bar offers FIND and
    SETTINGS as buttons, with no key glyphs, MOVE or OPEN: a tap on SETTINGS opens Settings
    as F1 and Start do. */
@@ -22186,6 +22279,7 @@ int main(int argc, char **argv) {
     test_android_exported_file_page();
     test_android_inbox_folder_needs_developer_mode();
     test_host_words_on_android();
+    test_device_words_by_form();
     test_android_fonts_offer_no_psp_search();
     test_safe_area_pixel_rect();
     test_library_touch_prompts();

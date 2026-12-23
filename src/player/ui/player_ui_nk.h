@@ -521,9 +521,11 @@ typedef struct {
        nothing. */
     const char *verify_notice;
     bool verify_offers_cancel;
-    /* The host (nk_platform_host_kind): its words for the machine, and whether a file
-       can be dropped onto the window (player_ui_host_is_pc). */
+    /* The host (nk_platform_host_kind): whether a file can be dropped onto the window
+       (player_ui_host_is_pc). With the device's form (nk_platform_device_form) it picks the
+       words for the machine (nk_device_is_pc, #5109). */
     NkHostKind host;
+    NkDeviceForm form;
     /* For each title index, when another card has its disc ID (#4415): the end of its
        image's path that tells the two apart (player_app_image_labels), which its card shows
        in place of the disc ID; else NULL. A NULL array shows every disc ID. */
@@ -633,6 +635,7 @@ typedef struct {
        offers Check again and Open folder instead of only choosing another disc. */
     PlayerUiInputGuide input_guide;
     NkHostKind host;                /* as PlayerUiLibraryModel.host */
+    NkDeviceForm form;
     bool build_unavailable;         /* independent of the device wording */
 } PlayerUiWizardModel;
 
@@ -1154,6 +1157,7 @@ typedef struct {
     /* As PlayerUiLibraryModel.host: PSP fonts tells a device to copy the files to itself,
        and offers Get fonts from my PSP only on a PC (#4031). */
     NkHostKind host;
+    NkDeviceForm form;
     bool build_unavailable;
 } PlayerUiSettingsModel;
 
@@ -1464,6 +1468,7 @@ typedef struct {
        and Open folder (#308); file_count 0 when it waits for none. */
     PlayerUiInputGuide input_guide;
     NkHostKind host;        /* as PlayerUiLibraryModel.host */
+    NkDeviceForm form;
     bool build_unavailable;
     /* The game has a compatibility record and its rating is Won't boot. An unrecorded game
        can show that tier from its status alone, which nobody has tried (#5355). */
@@ -2119,6 +2124,8 @@ typedef struct {
     bool tools_cancelled;       /* the first game's build tools request was cancelled */
     bool held;                  /* the person paused it: Resume goes on */
     bool building;              /* a game builds now (it finishes while paused) */
+    NkHostKind host;            /* as PlayerUiLibraryModel.host */
+    NkDeviceForm form;
     float logical_width;
     float logical_height;
 } PlayerUiQueueModel;
@@ -2199,8 +2206,9 @@ typedef struct {
 void player_ui_apply_display(NkUi *ui, NkUiViewport *viewport, const PlayerUiDisplay *display,
                              NkUiPromptStyle prompt_style);
 
-/* The launcher runs on a PC: its copy says "this PC" and its window takes dropped disc
-   images. Android is a phone, tablet, headset or handheld, whose window takes none. */
+/* The launcher runs on a PC's system: its window takes dropped disc images and it can look
+   for a PSP connected by USB. Android does neither. Its words go by the device's form too
+   (nk_device_is_pc). */
 bool player_ui_host_is_pc(NkHostKind host);
 
 /* Where the launcher draws its UI, in output pixels (x0, y0 inclusive; x1, y1 exclusive):

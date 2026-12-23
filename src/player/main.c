@@ -5678,7 +5678,8 @@ static int player_prepare_build_package(PlayerApp *app, int index, bool outdated
         return 0;
     }
 
-    snprintf(line, sizeof(line), "Building %s for this PC. This can take a while.", what);
+    snprintf(line, sizeof(line), "Building %s for this %s. This can take a while.", what,
+             nk_device_word(nk_platform_host_kind(), nk_platform_device_form()));
     player_prepare_progress(base, line);
     if (!player_app_start_package_build(app, index)) {
         fprintf(stderr, "[PLAYER] The build did not start: %s\n",
@@ -7434,7 +7435,8 @@ static void player_achievements_save_queue_or_report(PlayerRun *run) {
     if (!run || !run->achievements || !player_achievements_queue_saves_allowed(run) ||
         player_achievements_save_queue(run)) return;
     snprintf(run->app.achievements_status, sizeof run->app.achievements_status,
-             "The offline unlock queue could not be saved to this PC.");
+             "The offline unlock queue could not be saved to this %s.",
+             nk_device_word(nk_platform_host_kind(), nk_platform_device_form()));
 }
 
 /* The user's Sign out, once the credential is gone: the session ends, the unlocks still
@@ -9091,10 +9093,11 @@ static int player_command_line_launch(PlayerRun *run) {
             if (run->launch_title) {
                 char message[320];
                 (void)snprintf(message, sizeof(message),
-                               "%s is not built for this PC yet. Open Nakagawa Recomp and "
+                               "%s is not built for this %s yet. Open Nakagawa Recomp and "
                                "build it from its page, then start it from Steam again.",
                                launch_game.title_name[0] ? launch_game.title_name
-                                                         : launch_game.disc_id);
+                                                         : launch_game.disc_id,
+                               nk_device_word(nk_platform_host_kind(), nk_platform_device_form()));
                 player_launch_title_refused(run, message);
             }
             return 3;

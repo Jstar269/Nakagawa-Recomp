@@ -14,7 +14,7 @@
 extern "C" {
 #endif
 
-const char *player_stage_extraction_text(NkHostKind host, NkResult result);
+const char *player_stage_extraction_text(NkHostKind host, NkDeviceForm form, NkResult result);
 
 typedef bool (*PlayerStageCancelCallback)(void *userdata);
 /* File counts track the stable inventory copied from the disc. They exclude

@@ -66,14 +66,15 @@ own `SteamDeck=1` on any desktop system; on Android `NK_ANDROID_DEVICE_FORM` fro
 or tablet. Nothing is sent anywhere. The rule is `nk_device_form_from`, inline in `nk_platform.h`, so it compiles and
 is tested on every host (`shared-helpers-selftest`). Unknown keeps today's behaviour.
 
-Today it names a handheld or TV beside the system in a compatibility report (`player_platform_name`). The plan,
-one small change at a time:
+Today it names a handheld or TV beside the system in a compatibility report (`player_platform_name`), picks the
+launcher's words ("this PC" on a desktop, "this device" elsewhere: `nk_device_is_pc`), and lets a handheld's own
+buttons lead the launcher's prompts until a key is pressed. What the host can do, such as build a game, never goes by
+the form. The plan, one small change at a time:
 
 1. the Android launcher sets `NK_ANDROID_DEVICE_FORM=tv` from `UiModeManager` (leanback devices);
 2. Windows handhelds from their SMBIOS strings, read by the Windows backend;
-3. defaults by form: UI scale, whether touch controls show, and whether controller or keyboard hints lead;
-4. wording: "this PC" on a desktop and "this device" elsewhere, from the form instead of one string pair per system;
-5. the updater's choice of release file, where a form needs its own.
+3. defaults by form: UI scale and whether touch controls show;
+4. the updater's choice of release file, where a form needs its own.
 
 ## Port steps and status
 

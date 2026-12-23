@@ -1064,6 +1064,18 @@ static inline const char *nk_device_form_name(int form) {
 
 NkDeviceForm nk_platform_device_form(void);
 
+/* This is a desktop computer, so words for the person say "this PC"; on any other device they
+   say "this device" (#5109). NK_DEVICE_UNKNOWN goes by the host alone, as before. For wording
+   only: whether this host can build games or take a dropped file is a question of the host. */
+static inline bool nk_device_is_pc(NkHostKind host, NkDeviceForm form) {
+    return host != NK_HOST_ANDROID && (form == NK_DEVICE_UNKNOWN || form == NK_DEVICE_DESKTOP);
+}
+
+/* The one word for this machine inside a sentence: "PC" or "device". */
+static inline const char *nk_device_word(NkHostKind host, NkDeviceForm form) {
+    return nk_device_is_pc(host, form) ? "PC" : "device";
+}
+
 /* Linux Steam integration: discover the common per-user Steam root and conservatively check
    `$HOME/.steam/steam.pid`. The supplied account check distinguishes usable roots from ones
    containing only a userdata directory. These POSIX helpers return false on non-Linux hosts. */

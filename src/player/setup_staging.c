@@ -1203,7 +1203,7 @@ static bool stage_record_matches(const char *tree, const char *identity,
 
 /* Plain words for a failed extraction. The extractor's own technical detail
  * follows the sentence when it adds something. */
-const char *player_stage_extraction_text(NkHostKind host, NkResult result) {
+const char *player_stage_extraction_text(NkHostKind host, NkDeviceForm form, NkResult result) {
     switch (result) {
         case NK_ERROR_CANCELLED:
             return "[STAGE_CANCELLED] Setup was canceled before the game's files were in place, so nothing was added. Start setup again whenever you are ready.";
@@ -1222,8 +1222,8 @@ const char *player_stage_extraction_text(NkHostKind host, NkResult result) {
         case NK_ERROR_PERMISSION:
             return "[STAGE_PERMISSION] Permission was denied while writing the game's files. Check the permissions of Nakagawa's data folder, then try again.";
         case NK_ERROR_OUT_OF_MEMORY:
-            return host == NK_HOST_ANDROID ? NK_UI_STR(WIZARD_MEMORY_DEVICE)
-                                           : NK_UI_STR(WIZARD_MEMORY);
+            return nk_device_is_pc(host, form) ? NK_UI_STR(WIZARD_MEMORY)
+                                               : NK_UI_STR(WIZARD_MEMORY_DEVICE);
         default:
             return "[STAGE_FAILED] The game's files could not be set up. Try again; if it keeps happening, the details below say what stopped it.";
     }
@@ -1231,7 +1231,8 @@ const char *player_stage_extraction_text(NkHostKind host, NkResult result) {
 
 static void stage_title_extraction_message(NkResult result, const char *detail,
                                            char *message, size_t message_size) {
-    const char *sentence = player_stage_extraction_text(nk_platform_host_kind(), result);
+    const char *sentence = player_stage_extraction_text(nk_platform_host_kind(),
+                                                        nk_platform_device_form(), result);
     if (result != NK_ERROR_CANCELLED && detail && detail[0] && detail[0] != '[') {
         stage_title_message(message, message_size, "%s Details: %s", sentence, detail);
     } else {

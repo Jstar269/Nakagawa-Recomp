@@ -12101,8 +12101,10 @@ void player_app_remove_prerequisites(PlayerApp *app) {
                  "A package build you cancelled has not stopped yet, so it may still be "
                  "using the build tools. Wait a moment, then try again. If it does not "
                  "stop, end process %d in your system's task manager or restart the "
-                 "computer, then remove the build tools.",
-                 app->build_session.process.process_id);
+                 "%s, then remove the build tools.",
+                 app->build_session.process.process_id,
+                 nk_device_is_pc(nk_platform_host_kind(), nk_platform_device_form()) ? "computer"
+                                                                                     : "device");
         player_app_set_error(app, "TOOLS_IN_USE", "Build tools are in use", why,
                              "Back to settings", VIEW_SETTINGS);
         return;
@@ -18841,11 +18843,15 @@ static void psp_font_source_words(const char *folder, char *out, size_t out_size
     }
 }
 
-const char *player_psp_fonts_not_found_text(NkHostKind host) {
+const char *player_psp_fonts_not_found_text(NkHostKind host, NkDeviceForm form) {
     if (host == NK_HOST_ANDROID) {
         return "No PSP fonts were found on this device. Copy the .pgf files from flash0:/font "
                "on your PSP to this device as docs/SETUP.md, \"Copying the fonts from your "
                "PSP\", describes, then pick them with Choose font files.";
+    }
+    if (!nk_device_is_pc(host, form)) {
+        return "No PSP fonts were found on this device's drives. Connect your PSP by USB as "
+               "docs/SETUP.md, \"Copying the fonts from your PSP\", describes, then try again.";
     }
     return "No PSP fonts were found on this PC's drives. Connect your PSP by USB as "
            "docs/SETUP.md, \"Copying the fonts from your PSP\", describes, then try again.";
@@ -18863,7 +18869,8 @@ bool player_app_fonts_import_from_psp_roots(PlayerApp *app, const char *const *r
                           : nk_font_find_psp_folder(folder, sizeof(folder));
     if (found <= 0) {
         snprintf(app->wizard.font_message, sizeof(app->wizard.font_message), "%s",
-                 player_psp_fonts_not_found_text(nk_platform_host_kind()));
+                 player_psp_fonts_not_found_text(nk_platform_host_kind(),
+                                                 nk_platform_device_form()));
         app->wizard.font_message_kind = PLAYER_NOTE_WARNING;
         player_app_refresh_font_status(app);
         return false;

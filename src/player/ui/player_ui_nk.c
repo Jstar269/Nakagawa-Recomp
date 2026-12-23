@@ -813,6 +813,7 @@ PlayerUiNk *player_ui_nk_create(SDL_Renderer *renderer, SDL_Window *window, Play
     }
 #endif
     nk_ui_sdl_input_init(&player->input);
+    player->input.input.pad_first = nk_platform_device_form() == NK_DEVICE_HANDHELD;
     player_ui_version_line(NK_PLAYER_VERSION, (long long)NK_PLAYER_BUILD_EPOCH,
                            player->version_line, sizeof(player->version_line));
     {
@@ -1066,6 +1067,7 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
     char size[48];
     memset(&model, 0, sizeof(model));
     model.host = nk_platform_host_kind();
+    model.form = nk_platform_device_form();
     model.build_unavailable = !title_page_can_build_here(model.host);
     model.step = (int)app->wizard.step;
     model.logical_width = scale.logical_w;
@@ -1657,6 +1659,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     PlayerUiSettingsModel model;
     memset(&model, 0, sizeof(model));
     model.host = nk_platform_host_kind();
+    model.form = nk_platform_device_form();
     /* Settings > Online and developer builds its Discord status row from these (#4896); they
        are set for every page, not only Updates. */
     model.discord_presence = app->settings.discord_presence;
@@ -2505,6 +2508,8 @@ static PlayerUiAction player_ui_render_queue(PlayerUiNk *player, const PlayerApp
     player->queue_follow_disc[0] = '\0';
     player->queue_follow_back = false;
     memset(&model, 0, sizeof(model));
+    model.host = nk_platform_host_kind();
+    model.form = nk_platform_device_form();
     model.rows = player->queue_rows;
     model.row_count = shown;
     model.first_row = player->queue_first;
@@ -4863,7 +4868,9 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         can_build && player_ui_host_is_pc(nk_platform_host_kind()) && !android_import_ready &&
         game->executable_eboot_kind == NK_ISO_EXEC_PSP_ENCRYPTED &&
         game->executable_selection == NK_ISO_EXEC_SELECTION_NONE
-            ? NK_UI_STR(ADAPTER_TITLE_DECRYPT_LOCALLY)
+            ? (nk_device_is_pc(nk_platform_host_kind(), nk_platform_device_form())
+                   ? NK_UI_STR(ADAPTER_TITLE_DECRYPT_LOCALLY)
+                   : NK_UI_STR(ADAPTER_TITLE_DECRYPT_LOCALLY_DEVICE))
             : "";
     if (starting) {
         out->library_status = NK_UI_STR(ADAPTER_LIBRARY_STARTING);
@@ -5228,6 +5235,7 @@ static PlayerUiLibraryModel player_ui_library_view(const PlayerUiNk *player, siz
     view.grid = player->library_grid;
     view.grid_count = player->library_grid_count;
     view.host = nk_platform_host_kind();
+    view.form = nk_platform_device_form();
     view.image_labels = player->image_labels;
     return view;
 }
@@ -6249,6 +6257,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             const GameRecord *game = &app->games[index];
             memset(&model, 0, sizeof(model));
             model.host = nk_platform_host_kind();
+            model.form = nk_platform_device_form();
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
             if (getenv("NK_UI_TEST_ANDROID_TITLE")) model.host = NK_HOST_ANDROID;
 #endif

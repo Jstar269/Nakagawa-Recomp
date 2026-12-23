@@ -112,10 +112,12 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
     PlayerUiAction result = action(PLAYER_UI_ACTION_NONE, 0u, PLAYER_UI_PRIMARY_NONE);
     float inner;
     char line[256];
-    bool pc;
+    bool pc;        /* what the host can do: a dropped file, a PSP by USB */
+    bool says_pc;   /* the words: "this PC" or "this device" (#5109) */
     if (ui == NULL || model == NULL) return result;
     theme = nk_ui_theme(ui);
     pc = player_ui_host_is_pc(model->host);
+    says_pc = nk_device_is_pc(model->host, model->form);
     const bool can_build = !model->build_unavailable;
     inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
                        model->logical_height > 80.0f ? model->logical_height : 800.0f, 860.0f);
@@ -132,7 +134,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
         };
         wizard_text(ui, 0u, NK_UI_STR(WIZARD_WELCOME_TITLE), NK_UI_TYPE_TITLE_XL, theme->paper);
         wizard_text(ui, 1u,
-                    pc ? NK_UI_STR(WIZARD_WELCOME_INTRO)
+                    says_pc ? NK_UI_STR(WIZARD_WELCOME_INTRO)
                        : can_build ? NK_UI_STR(WIZARD_WELCOME_INTRO_DEVICE_BUILD)
                                    : NK_UI_STR(WIZARD_WELCOME_INTRO_DEVICE),
                     NK_UI_TYPE_BODY_L, theme->muted);
@@ -141,17 +143,17 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             wizard_text(ui, 3u, NK_UI_STR(WIZARD_DISC_REQUIREMENT), NK_UI_TYPE_BODY_S,
                         theme->paper);
             wizard_text(ui, 4u,
-                        pc ? NK_UI_STR(WIZARD_GRAPHICS_REQUIREMENT)
+                        says_pc ? NK_UI_STR(WIZARD_GRAPHICS_REQUIREMENT)
                            : NK_UI_STR(WIZARD_GRAPHICS_REQUIREMENT_DEVICE),
                         NK_UI_TYPE_BODY_S, theme->paper);
             wizard_text(ui, 5u,
-                        pc ? NK_UI_STR(WIZARD_INPUT_REQUIREMENT)
+                        says_pc ? NK_UI_STR(WIZARD_INPUT_REQUIREMENT)
                            : NK_UI_STR(WIZARD_INPUT_REQUIREMENT_DEVICE),
                         NK_UI_TYPE_BODY_S, theme->paper);
             nk_ui_end_container(ui);
         }
         wizard_text(ui, 6u,
-                    pc ? NK_UI_STR(WIZARD_PRIVACY_NOTE) : NK_UI_STR(WIZARD_PRIVACY_NOTE_DEVICE),
+                    says_pc ? NK_UI_STR(WIZARD_PRIVACY_NOTE) : NK_UI_STR(WIZARD_PRIVACY_NOTE_DEVICE),
                     NK_UI_TYPE_CAPTION, theme->muted);
         wizard_buttons(ui, WIZ_ID_BUTTONS, buttons, 2u, &result);
         break;

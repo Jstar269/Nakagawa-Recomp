@@ -11,8 +11,8 @@ NkUiTextBackend nk_ui_text_fixed(void);
 
 /* Shared English UI copy (#2747). Keep each message a literal expression so it can
  * initialize static screen descriptors and retain printf format diagnostics.
- * A _DEVICE message is its PC message's wording on a host that is not a PC (Android:
- * player_ui_host_is_pc). */
+ * A _DEVICE message is its PC message's wording on a device that is not a desktop
+ * computer (nk_device_is_pc). */
 
 /* Shared widgets and navigation. */
 #define NK_UI_EN_SHARED_DISC_TILE_BADGE "Your disc"
@@ -559,6 +559,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_BUILD_QUEUE_EARLIER "Earlier games"
 #define NK_UI_EN_BUILD_QUEUE_LATER "Later games"
 #define NK_UI_EN_BUILD_QUEUE_FOOTER_RUNNING "One build at a time, so this PC stays usable."
+#define NK_UI_EN_BUILD_QUEUE_FOOTER_RUNNING_DEVICE "One build at a time, so this device stays usable."
 #define NK_UI_EN_BUILD_QUEUE_FOOTER_ACTIVE_PAUSE "Paused after this build. Resume starts the next game."
 #define NK_UI_EN_BUILD_QUEUE_FOOTER_PAUSED "Paused. Resume starts the next game."
 #define NK_UI_EN_DISC_CHECKED "Checked"
@@ -781,6 +782,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_ACHIEVEMENTS_CONSENT_RICH_PRESENCE "- Every two minutes while a game runs, its Rich Presence text: what the game's " "achievement set says you are doing."
 #define NK_UI_EN_SETTINGS_ACHIEVEMENTS_CONSENT_UNLOCKS "- The achievements you unlock."
 #define NK_UI_EN_SETTINGS_ACHIEVEMENTS_CONSENT_UNSHARED_DATA "Nakagawa never sends your game files, your saves, the game's memory " "or anything else from your PC."
+#define NK_UI_EN_SETTINGS_ACHIEVEMENTS_CONSENT_UNSHARED_DATA_DEVICE "Nakagawa never sends your game files, your saves, the game's memory " "or anything else from your device."
 #define NK_UI_EN_SETTINGS_ACHIEVEMENTS_CONSENT_USER_AGENT "- With each request: this player's name and version, your operating system and " "the rcheevos version."
 #define NK_UI_EN_SETTINGS_ACHIEVEMENTS_CONSENT_USERNAME_TOKEN "- Your RetroAchievements username and its sign-in token."
 #define NK_UI_EN_SETTINGS_ACHIEVEMENTS_OFF_PENDING_CONSENT "RetroAchievements stays off until you turn it on and agree to what is sent."
@@ -925,6 +927,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_NOTICES_TOOLS_INCOMPLETE "The downloaded build tools are incomplete. Start a build to review the download."
 #define NK_UI_EN_SETTINGS_NOTICES_SYSTEM_TOOLS "The Windows build tools are incomplete. Use your system's Python, GCC and make."
 #define NK_UI_EN_SETTINGS_NOTICES_NO_DOWNLOADED_TOOLS "No build tools have been downloaded on this PC yet."
+#define NK_UI_EN_SETTINGS_NOTICES_NO_DOWNLOADED_TOOLS_DEVICE "No build tools have been downloaded on this device yet."
 #define NK_UI_EN_SETTINGS_OFF "Off"
 #define NK_UI_EN_SETTINGS_OFF_LOWERCASE "off"
 #define NK_UI_EN_SETTINGS_OFF_OPTIONS "Off: options"
@@ -1471,6 +1474,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ADAPTER_TITLE_SMOOTH_HELD " Smooth motion is off while it runs at 60 FPS: this build " "smooths only 30 FPS games."
 #define NK_UI_EN_ADAPTER_TITLE_CULL_UNSUPPORTED " Wider culling does nothing in this game. "
 #define NK_UI_EN_ADAPTER_TITLE_DECRYPT_LOCALLY "Nakagawa decrypts this game's program from your own disc, on this PC."
+#define NK_UI_EN_ADAPTER_TITLE_DECRYPT_LOCALLY_DEVICE "Nakagawa decrypts this game's program from your own disc, on this device."
 #define NK_UI_EN_ADAPTER_LIBRARY_STARTING "Starting"
 #define NK_UI_EN_ADAPTER_LIBRARY_CHECKING "Checking"
 #define NK_UI_EN_ADAPTER_LIBRARY_RUNNING "Running"

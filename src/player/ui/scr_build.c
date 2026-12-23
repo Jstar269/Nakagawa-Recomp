@@ -529,7 +529,9 @@ PlayerUiAction player_ui_screen_queue(NkUi *ui, const PlayerUiQueueModel *model)
         scr_flow_end(ui, "", prompts, 3u);
         return result;
     }
-    scr_flow_end(ui, !stopped ? NK_UI_STR(BUILD_QUEUE_FOOTER_RUNNING)
+    scr_flow_end(ui, !stopped ? (nk_device_is_pc(model->host, model->form)
+                                    ? NK_UI_STR(BUILD_QUEUE_FOOTER_RUNNING)
+                                    : NK_UI_STR(BUILD_QUEUE_FOOTER_RUNNING_DEVICE))
                      : model->held && model->building
                          ? NK_UI_STR(BUILD_QUEUE_FOOTER_ACTIVE_PAUSE)
                          : NK_UI_STR(BUILD_QUEUE_FOOTER_PAUSED),
