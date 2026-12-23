@@ -21598,7 +21598,6 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_movie_texture()) ok = 0;   /* #2111 */
     if (!coherence_run_movie_target()) ok = 0;
     if (!coherence_run_movie_strip_coverage()) ok = 0;
-    if (!coherence_run_movie_forms()) ok = 0;
     if (!coherence_run_linear_sprite()) ok = 0;
     if (!coherence_run_tflt_filters()) ok = 0;
     if (!coherence_run_ring_wrap()) ok = 0;
@@ -21606,6 +21605,9 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_upload_sequence()) ok = 0;
     if (!coherence_run_texture_dirty_same_state()) ok = 0;
     if (!coherence_run_texture_clean_page_index()) ok = 0;
+    /* After texture-clean-page-index: its strips are notified a strip at a time into the pages of
+     * that case's textures, whose first store must find them unmarked. */
+    if (!coherence_run_movie_forms()) ok = 0;
     if (!coherence_run_texture_ram_unnotified_change()) ok = 0;
     if (!coherence_run_texture_ram_dcache_line()) ok = 0;
     if (!coherence_run_texture_ram_linear_tail()) ok = 0;

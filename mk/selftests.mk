@@ -1955,8 +1955,8 @@ gpu-coherence-twin-mutants: $(GPU_COHERENCE_BIN)
 # that differ only in their top bit) must then fail with "a copy that differs from the picture was found
 # (two alpha bits)". Two more builds of ge.c must fail movie-forms: NK_MOVIE_MUTANT_NO_STRIPS, where every
 # strip is a picture of its own (seventeen strips evict their first), and NK_MOVIE_MUTANT_ONE_COLOUR, where a
-# black picture is found in any black texture. Exit 77 (no Vulkan device) prints a SKIP line and fails the
-# target with status 77.
+# black picture is found in any black texture.
+# Exit 77 (no Vulkan device) prints a SKIP line and fails the target with status 77.
 gpu-coherence-selftest-movie-mutant: shader-verify $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
 	@bin=$(BUILD_DIR)/gpu_coherence_movie_mutant.exe; kill="FAIL movie frame not found"; \
