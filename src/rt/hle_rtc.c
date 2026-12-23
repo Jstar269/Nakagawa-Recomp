@@ -398,6 +398,14 @@ static uint32_t rtc_tick_add(const char *name, uint32_t dest, uint32_t src, uint
         return hle_unmodelled_stop(name, "with an unwritable destination 0x%08x is not measured", dest);
     return rtc_write_u64(dest, tick + delta) ? 0u : RTC_ILLEGAL_ADDR;
 }
+/* sceRtcTickAddTicks(u64 *dest, const u64 *src, u64 ticks): the PSP adds the 64-bit count in $a2/$a3 as
+ * it stands. PSPAutotests tests/rtc/arithmetic.expected (rev 49ed32cd, recorded on a PSP,
+ * checkRtcTickAddTicks): 62135596800000445 with -62135596800000445, +62135596800000445 and
+ * +621355968000 returns 0 and gives 0, 124271193600000890 and 62136218155968445. */
+static uint32_t h_RtcTickAddTicks(CpuState *s) {
+    (void)s;
+    return rtc_tick_add("sceRtcTickAddTicks", A0, A1, (uint64_t)A2 | ((uint64_t)A3 << 32));
+}
 static uint32_t h_RtcTickAddMicroseconds(CpuState *s) {
     (void)s;
     return rtc_tick_add("sceRtcTickAddMicroseconds", A0, A1, (uint64_t)A2 | ((uint64_t)A3 << 32));
@@ -573,6 +581,7 @@ void hle_register_time_rtc(void) {
 
 /* From hle_register_unregistered_import_batch(). */
 void hle_register_unregistered_import_rtc(void) {
+    sr_hle_register(0x44f45e05, "sceRtcTickAddTicks", h_RtcTickAddTicks);
     sr_hle_register(0xf2a4afe5, "sceRtcTickAddSeconds", h_RtcTickAddSeconds);
     sr_hle_register(0x26d25a5d, "sceRtcTickAddMicroseconds", h_RtcTickAddMicroseconds);
     sr_hle_register(0xe51b4b7a, "sceRtcTickAddDays", h_RtcTickAddDays);

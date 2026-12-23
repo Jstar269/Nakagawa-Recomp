@@ -27322,6 +27322,41 @@ static uint32_t rtca_check_valid(uint16_t y, uint16_t mo, uint16_t d, uint16_t h
     return td24b_dispatch4(RTCA_NID_CHECK_VALID, RTCT_DATE, 0u, 0u, 0u);
 }
 
+/* sceRtcTickAddTicks against PSPAutotests tests/rtc/arithmetic.expected (49ed32cd, recorded on a PSP,
+ * checkRtcTickAddTicks), its three rows, then a carry out of the low word and a borrow through it. */
+static void test_rtc_tick_add_ticks_autotest(void) {
+    reset_fixture();
+    sr_hle_init();
+    enum { NID_ADD_TICKS = 0x44f45e05u };
+    expect(sr_hle_test_is_registered(NID_ADD_TICKS), "sceRtcTickAddTicks is registered (#3941)");
+    static const struct { uint64_t source, ticks, result; } rows[] = {
+        { 62135596800000445ull, (uint64_t)-62135596800000445ll, 0ull },
+        { 62135596800000445ull, 62135596800000445ull, 124271193600000890ull },
+        { 62135596800000445ull, 621355968000ull, 62136218155968445ull },
+        { 0x00000001ffffffffull, 1ull, 0x0000000200000000ull },
+        { 0x0000000200000000ull, UINT64_MAX, 0x00000001ffffffffull },
+    };
+    for (size_t i = 0; i < sizeof rows / sizeof rows[0]; i++) {
+        char what[96];
+        MEM_W32(RTCT_SRC, (uint32_t)rows[i].source); MEM_W32(RTCT_SRC + 4u, (uint32_t)(rows[i].source >> 32));
+        MEM_W32(RTCT_DST, 0x1337u); MEM_W32(RTCT_DST + 4u, 0x1337u);
+        snprintf(what, sizeof what, "sceRtcTickAddTicks row %u returns 0 and writes the 64-bit sum", (unsigned)i);
+        expect(td24b_dispatch4(NID_ADD_TICKS, RTCT_DST, RTCT_SRC, (uint32_t)rows[i].ticks,
+                               (uint32_t)(rows[i].ticks >> 32)) == 0u &&
+                   MEM_R32(RTCT_DST) == (uint32_t)rows[i].result &&
+                   MEM_R32(RTCT_DST + 4u) == (uint32_t)(rows[i].result >> 32) &&
+                   MEM_R32(RTCT_SRC) == (uint32_t)rows[i].source,
+               what);
+    }
+    MEM_W32(RTCT_DST, 0x1337u);
+    uint32_t stops = sr_hle_test_unmodelled_stops();
+    (void)td24b_dispatch4(NID_ADD_TICKS, 0u, RTCT_SRC, 1u, 0u);
+    (void)td24b_dispatch4(NID_ADD_TICKS, RTCT_DST, 0u, 1u, 0u);
+    (void)td24b_dispatch4(NID_ADD_TICKS, RTCT_DST, 0xfffffff0u, 1u, 0u);
+    expect(sr_hle_test_unmodelled_stops() == stops + 3u && MEM_R32(RTCT_DST) == 0x1337u,
+           "sceRtcTickAddTicks stops by name on a NULL or unmapped pointer and writes nothing");
+}
+
 /* sceRtcTickAddMinutes, sceRtcTickAddHours and sceRtcTickAddWeeks against PSPAutotests
  * tests/rtc/arithmetic.expected (f573fe8c, recorded on a PSP): the 8 fixed rows of each function,
  * each the autotest's own (its loop rows are not checked here). Minutes
@@ -84572,6 +84607,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_rtc_time_t_add_years_resolution_autotest();
     test_rtc_tick_add_day_of_week_check_valid_autotest();
     test_psp_measured_safe_scalar_rtc_20261117();
+    test_rtc_tick_add_ticks_autotest();
     test_rtc_tick_add_minutes_hours_weeks_autotest();
     test_imports_20261102_measured_contracts();
     test_psp_measured_umd_state_20261024();

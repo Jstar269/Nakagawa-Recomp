@@ -46,13 +46,13 @@ names #341 on every entry and only shrinks: reviewing a handler retires its entr
 <!-- BEGIN GENERATED HLE STATUS CENSUS -->
 ### HLE Semantic Status Census
 
-Registered NIDs: **730** (dedicated **682**, fake_success **3**, controlled_unsupported **45**).
-Semantic handler census: **659** handlers across **30** API families, covering **689** handler-associated NID registrations.
+Registered NIDs: **731** (dedicated **683**, fake_success **3**, controlled_unsupported **45**).
+Semantic handler census: **660** handlers across **30** API families, covering **690** handler-associated NID registrations.
 
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
 | `complete` | 14 | 23 |
-| `partial` | 432 | 445 |
+| `partial` | 433 | 446 |
 | `compatibility` | 1 | 1 |
 | `controlled_unsupported` | 3 | 7 |
 | `unreviewed` | 209 | 213 |
@@ -82,14 +82,14 @@ Semantic handler census: **659** handlers across **30** API families, covering *
 | `scePower` | 0 | 19 | 0 | 0 | 0 | 19 | 24 |
 | `scePsmf` | 0 | 4 | 0 | 0 | 14 | 18 | 18 |
 | `sceReg` | 0 | 15 | 0 | 0 | 0 | 15 | 15 |
-| `sceRtc` | 5 | 15 | 0 | 0 | 1 | 21 | 21 |
+| `sceRtc` | 5 | 16 | 0 | 0 | 1 | 22 | 22 |
 | `sceSas` | 0 | 5 | 0 | 1 | 22 | 28 | 32 |
 | `sceUmd` | 0 | 11 | 1 | 0 | 2 | 14 | 14 |
 | `sceUtility` | 0 | 25 | 0 | 0 | 12 | 37 | 37 |
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
 | `sceWlan` | 0 | 1 | 0 | 0 | 1 | 2 | 3 |
-| **Total** | **14** | **432** | **1** | **3** | **209** | **659** | **689** |
+| **Total** | **14** | **433** | **1** | **3** | **209** | **660** | **690** |
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -1649,6 +1649,10 @@ Semantic handler census: **659** handlers across **30** API families, covering *
   - Limitation: adds the 64-bit count times 1000000 modulo 2^64 and returns 0, a wrap past year 1 or 9999 included (pspautotests-recorded); a NULL or unmapped source or destination is not measured and stops the run by name
   - Evidence: tests/native/hle_thread_selftest.c:test_rtc_tick_add_day_of_week_check_valid_autotest
   - Evidence: PSPAutotests tests/rtc/arithmetic.expected (f573fe8c, recorded on a PSP): checkRtcTickAddSeconds
+- **`h_RtcTickAddTicks`** (`sceRtc`): `sceRtcTickAddTicks` (0x44f45e05)
+  - Limitation: adds the 64-bit count modulo 2^64 and returns 0 (pspautotests-recorded, three rows); a NULL or unmapped source or destination is not measured and stops the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_tick_add_ticks_autotest
+  - Evidence: PSPAutotests tests/rtc/arithmetic.expected (49ed32cd, recorded on a PSP): checkRtcTickAddTicks
 - **`h_RtcTickAddWeeks`** (`sceRtc`): `sceRtcTickAddWeeks` (0xcf3a2ca8)
   - Limitation: adds the sign-extended 32-bit week count times 604800000000 modulo 2^64 and returns 0, a wrap past year 1 or 9999 included (pspautotests-recorded, the fixed rows; the autotest's loop rows are not checked); a NULL or unmapped source or destination is not measured and stops the run by name
   - Evidence: tests/native/hle_thread_selftest.c:test_rtc_tick_add_minutes_hours_weeks_autotest

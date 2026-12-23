@@ -1663,6 +1663,14 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "adds the sign-extended 32-bit hour count times 3600000000 modulo 2^64 and returns 0, a wrap past year 1 or 9999 included (pspautotests-recorded, the fixed rows; the autotest's loop rows are not checked); a NULL or unmapped source or destination is not measured and stops the run by name",
     },
+    "h_RtcTickAddTicks": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_rtc_tick_add_ticks_autotest",
+            "PSPAutotests tests/rtc/arithmetic.expected (49ed32cd, recorded on a PSP): checkRtcTickAddTicks",
+        ],
+        "limitation": "adds the 64-bit count modulo 2^64 and returns 0 (pspautotests-recorded, three rows); a NULL or unmapped source or destination is not measured and stops the run by name",
+    },
     "h_RtcTickAddWeeks": {
         "status": "partial",
         "evidence": [

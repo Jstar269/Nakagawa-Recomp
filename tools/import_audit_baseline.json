@@ -1291,6 +1291,12 @@
     "name": "sceMp3Init",
     "status": "unreviewed"
   },
+  "0x44f45e05": {
+    "classification": "dedicated",
+    "handler": "h_RtcTickAddTicks",
+    "name": "sceRtcTickAddTicks",
+    "status": "partial"
+  },
   "0x4571cc64": {
     "classification": "dedicated",
     "handler": "h_MpegAvcDecodeFlush",
