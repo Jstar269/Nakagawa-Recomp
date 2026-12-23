@@ -5845,20 +5845,28 @@ static void project_cvtx(const CVtx *c, Vtx *o) {
     o->r = c->r; o->g = c->g; o->b = c->b; o->a = c->a;
 }
 
-/* The end of a transform-mode line. A PSP keeps it in sixteenths of a pixel, counted from the viewport's
- * centre and cut off towards that centre; the line then takes, at the centre of each pixel along it, the
- * row its value lies in. PSP-GE-FAMILY-002 (#5777): 33 lines of 58 to 3760 pixels, 18 of them with ends off
- * the grid, half of those drawn from the other end. Rounding to the nearest or the lower sixteenth misses up
- * to six pixels of a line. Measured with viewport centres from 2048 to 4095. */
-static float line_end_grid(float from_centre) { return truncf(from_centre * 16.0f) / 16.0f; }
+/* Where a PSP puts a transform-mode corner on one axis: `from_centre`, the position times the viewport's
+ * scale, is added to the viewport's centre with 16 significant bits, which cuts it off (towards the centre)
+ * at the last bit of the larger of the two, and the sum is rounded down to a sixteenth of a pixel. With a
+ * centre from 2048 to 4095 that bit is a sixteenth itself. PSP-GE-FAMILY-002 (#5777) for lines: 33 of 58 to
+ * 3760 pixels, 18 of them with ends off the grid, half of those drawn from the other end; rounding to the
+ * nearest or the lower sixteenth misses up to six pixels of a line. PSP-GE-FAMILY-003 for the centre's last
+ * bit (centres 1000, 2048 and 3000, triangles). */
+static float line_end_grid(float from_centre, float centre) {
+    const float larger = fmaxf(fabsf(from_centre), fabsf(centre));
+    int e = 0;
+    (void)frexpf(larger, &e);                       /* larger is in [2^(e-1), 2^e) */
+    const float bit = ldexpf(1.0f, e - 16);
+    return floorf((truncf(from_centre / bit) * bit + centre) * 16.0f) / 16.0f;
+}
 
 static void project_line_cvtx(const CVtx *c, Vtx *o) {
     const float inv_w = 1.0f / c->cw;
     project_cvtx(c, o);
-    o->x = line_end_grid(c->cx * inv_w * decode_float24(ge.viewport_raw[0])) +
-           decode_float24(ge.viewport_raw[3]) - (float)(ge.offsetx & 0xFFFF) / 16.0f;
-    o->y = line_end_grid(c->cy * inv_w * decode_float24(ge.viewport_raw[1])) +
-           decode_float24(ge.viewport_raw[4]) - (float)(ge.offsety & 0xFFFF) / 16.0f;
+    o->x = line_end_grid(c->cx * inv_w * decode_float24(ge.viewport_raw[0]), decode_float24(ge.viewport_raw[3])) -
+           (float)(ge.offsetx & 0xFFFF) / 16.0f;
+    o->y = line_end_grid(c->cy * inv_w * decode_float24(ge.viewport_raw[1]), decode_float24(ge.viewport_raw[4])) -
+           (float)(ge.offsety & 0xFFFF) / 16.0f;
 }
 
 /* ---- render-state motion tap (#2081): what the sites hand to the listener -----------------
