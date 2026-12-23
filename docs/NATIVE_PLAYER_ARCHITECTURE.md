@@ -175,8 +175,8 @@ is not built
      run left behind (an unpromoted `.staging_<disc_id>/` tree, or a replaced tree not
      yet removed) is cleared and never promoted.
    - An existing `games/<disc_id>/` tree is reused when its staging record
-     (`EXTRACTED/staging-record.txt`: disc ID, disc version, image size, data root,
-     loose-content roots, asset counts) matches and every required folder is
+     (`EXTRACTED/staging-record.txt`: disc ID, disc version, image size and write time,
+     data root, loose-content roots, asset counts) matches and every required folder is
      present; an older or incomplete tree is replaced only after its replacement
      is complete.
    - Staging directory created under `.staging_<disc_id>/` in the per-user data

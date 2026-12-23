@@ -88,6 +88,11 @@ typedef struct {
  * needs only its executable. */
 bool player_stage_title_takes_data_from_disc(const PlayerStageTitleRequest *request);
 
+/* True when the staged tree's record says it came from a disc image with another write time than
+ * iso_path has now: the image was patched or replaced (#5570). False when that can't be told, as
+ * for a tree an older version staged. */
+bool player_stage_image_changed(const char *prepared_root, const char *iso_path);
+
 typedef enum {
     /* The disc's files were extracted now and moved into place. */
     PLAYER_STAGE_TITLE_STAGED = 0,

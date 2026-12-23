@@ -817,7 +817,12 @@ bool player_merge_readded_game(const GameRecord *existing, GameRecord *incoming)
         strcmp(existing->disc_version, incoming->disc_version) != 0 ||
         existing->iso_size_bytes != incoming->iso_size_bytes) return false;
     bool merged = false;
-    if (existing->assets_staged && !incoming->assets_staged && existing->prepared_root[0]) {
+    /* An image patched in place or replaced by one of the same size has other files (#5570).
+       With the same checksum it is the same image, whatever its write time says. */
+    const bool same_content = existing->content_sha1[0] &&
+                              strcmp(existing->content_sha1, incoming->content_sha1) == 0;
+    if (existing->assets_staged && !incoming->assets_staged && existing->prepared_root[0] &&
+        (same_content || !player_stage_image_changed(existing->prepared_root, incoming->iso_path))) {
         incoming->assets_staged = true;
         incoming->is_prepared = existing->is_prepared;
         snprintf(incoming->prepared_root, sizeof(incoming->prepared_root), "%s",

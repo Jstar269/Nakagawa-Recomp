@@ -33504,6 +33504,31 @@ int main(int argc, char **argv) {
         assert(again.extracted_asset_count == 42);
         assert(strcmp(again.last_played, "2026-09-25") == 0);
 
+        /* The image was patched in place: same ID, version and size, another write time than the
+           staged files' record says (#5570). The same checksum means the same image. */
+        {
+            char tree[NK_MAX_PATH], file[NK_MAX_PATH + 64];
+            const char sep = nk_platform_path_separator();
+            snprintf(tree, sizeof(tree), "%.200s%creadd-patched", native_test_get_root(), sep);
+            snprintf(file, sizeof(file), "%s%cEXTRACTED", tree, sep);
+            assert(nk_platform_mkdir_p(file));
+            snprintf(file, sizeof(file), "%s%cEXTRACTED%cstaging-record.txt", tree, sep, sep);
+            write_text_file(file, "nakagawa-staged-title 1\niso_size=4\niso_time=1.000000000\n");
+            snprintf(file, sizeof(file), "%s%cimage.iso", tree, sep);
+            write_text_file(file, "disc");
+            snprintf(staged.prepared_root, sizeof(staged.prepared_root), "%s", tree);
+            GameRecord patched;
+            seed_entry(&patched, "TEST00001", "First");
+            snprintf(patched.iso_path, sizeof(patched.iso_path), "%.500s", file);
+            (void)player_merge_readded_game(&staged, &patched);
+            assert(!patched.assets_staged && patched.prepared_root[0] == '\0');
+            assert(strcmp(patched.last_played, "2026-09-25") == 0);
+            snprintf(staged.content_sha1, sizeof(staged.content_sha1), "%s", "same");
+            snprintf(patched.content_sha1, sizeof(patched.content_sha1), "%s", "same");
+            assert(player_merge_readded_game(&staged, &patched) && patched.assets_staged);
+            staged.content_sha1[0] = '\0';
+        }
+
         GameRecord other_disc;
         seed_entry(&other_disc, "TEST00001", "First");
         other_disc.iso_size_bytes = staged.iso_size_bytes + 2048;

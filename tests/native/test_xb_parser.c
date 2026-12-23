@@ -2703,6 +2703,27 @@ static void write_title_fixture_iso(const char *path, bool with_xbdata,
     free(image);
 }
 
+/* Another write time, with the bytes as they are. */
+static void title_age_file(const char *path) {
+#if defined(_WIN32) || defined(_WIN64)
+    WCHAR wide[NATIVE_TEST_PATH_MAX];
+    ULARGE_INTEGER ticks;
+    FILETIME time;
+    assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, NATIVE_TEST_PATH_MAX) > 0);
+    HANDLE file = CreateFileW(wide, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, NULL);
+    assert(file != INVALID_HANDLE_VALUE);
+    ticks.QuadPart = (1700000000ull + 11644473600ull) * 10000000ull;
+    time.dwLowDateTime = ticks.LowPart;
+    time.dwHighDateTime = ticks.HighPart;
+    assert(SetFileTime(file, NULL, NULL, &time));
+    assert(CloseHandle(file));
+#else
+    const struct timespec times[2] = {{1700000000, 0}, {1700000000, 0}};
+    assert(utimensat(AT_FDCWD, path, times, 0) == 0);
+#endif
+}
+
 static void title_join(char *out, size_t out_size, const char *root,
                        const char *relative) {
     int written = snprintf(out, out_size, "%s%c%s", root,
@@ -2937,6 +2958,38 @@ static void test_title_staging_transaction(void) {
     assert(outcome == PLAYER_STAGE_TITLE_REUSED);
     assert(memcmp(&reused, &summary, sizeof(summary)) == 0);
     assert(nk_platform_file_exists(marker));
+
+    /* 2b. An image patched in place, with its size unchanged, is extracted again (#5570). A record
+     * an older version wrote has no write time, and its tree is still reused. */
+    {
+        char record[NATIVE_TEST_PATH_MAX], text[4096], *line;
+        assert(!player_stage_image_changed(paths.final_root, request.iso_path));
+        title_age_file(request.iso_path);
+        assert(player_stage_image_changed(paths.final_root, request.iso_path));
+        assert(run_title_stage(&request, NULL, &reused, &outcome, prepared_root,
+                               sizeof(prepared_root), message, sizeof(message)) == NK_OK);
+        assert(outcome == PLAYER_STAGE_TITLE_STAGED);
+        assert(!nk_platform_file_exists(marker));
+        assert(!player_stage_image_changed(paths.final_root, request.iso_path));
+
+        title_join(record, sizeof(record), paths.final_root, "EXTRACTED/staging-record.txt");
+        FILE *file = fopen(record, "rb");
+        assert(file != NULL);
+        size_t length = fread(text, 1, sizeof(text) - 1u, file);
+        assert(fclose(file) == 0 && length < sizeof(text) - 1u);
+        text[length] = '\0';
+        line = strstr(text, "\niso_time=");
+        assert(line != NULL);
+        char *next = strchr(line + 1, '\n');
+        assert(next != NULL);
+        memmove(line, next, strlen(next) + 1u);
+        write_file_bytes(record, text, strlen(text));
+        write_file_bytes(marker, "kept", 4);
+        assert(!player_stage_image_changed(paths.final_root, request.iso_path));
+        assert(run_title_stage(&request, NULL, &reused, &outcome, prepared_root,
+                               sizeof(prepared_root), message, sizeof(message)) == NK_OK);
+        assert(outcome == PLAYER_STAGE_TITLE_REUSED && nk_platform_file_exists(marker));
+    }
 
     /* 3. What an interrupted run leaves (an unpromoted staging tree and a
      * replaced tree not yet removed) is cleared, never promoted. */
