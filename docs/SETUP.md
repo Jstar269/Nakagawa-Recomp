@@ -545,7 +545,9 @@ names the folders on your system and offers two ways:
   **Also delete logs and disc images**, which is off each time. The disc images are everything in `data/discs` and
   `data/imports`, each `.iso`, `.cso`, `.zso`, `.chd` and `.pbp` file, whether you added it or not, and any other file
   in your library. An image under another name that is not in your library is deleted. If Nakagawa can't tell which
-  images there are, because your library didn't load or it can't read a part of the folders, it deletes nothing.
+  images there are, because your library didn't load or it can't read a part of the folders, it deletes nothing. The
+  same goes for something that stays and has too long a path: the reset adds 25 characters or more to it for a moment,
+  and Windows takes about 260.
 
 A disc image anywhere else is never touched, in either case. If a folder can't be moved, because a program has a file in
 it open, the reset stops and nothing is deleted. If a moved folder can't be deleted completely, Nakagawa names it: look

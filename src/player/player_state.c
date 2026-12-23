@@ -12354,6 +12354,11 @@ static void player_reset_add_tail(PlayerFactoryDeletePlan *plan, size_t folder, 
     ++plan->stay_count;
 }
 
+/* Whether nothing is at `path`. Windows also calls a path that is too long for it missing. */
+static bool player_reset_surely_missing(const char *path, NkEntryKind kind) {
+    return kind == NK_ENTRY_MISSING && !nk_platform_path_exceeds_limit(path, false);
+}
+
 /* Adds `path` when it lies in one of the folders. A path elsewhere, or that does not exist,
    needs nothing; one that is there but does not say where leaves the stays unknown. */
 static void player_reset_add_stay(PlayerFactoryDeletePlan *plan, const char *path) {
@@ -12361,7 +12366,7 @@ static void player_reset_add_stay(PlayerFactoryDeletePlan *plan, const char *pat
     uint64_t size = 0u;
     if (!path[0]) return;
     if (!nk_platform_real_path(path, actual, sizeof(actual))) {
-        if (nk_platform_inspect_target(path, &size) != NK_ENTRY_MISSING)
+        if (!player_reset_surely_missing(path, nk_platform_inspect_target(path, &size)))
             player_reset_stays_unknown(plan, path);
         return;
     }
@@ -12441,7 +12446,8 @@ static bool player_reset_images_skipped(const char *name, void *ctx) {
     if (kind == NK_ENTRY_DIRECTORY) {
         player_reset_images_in(w);
     } else if (kind == NK_ENTRY_UNKNOWN ||
-               (kind == NK_ENTRY_OTHER && nk_platform_dir_exists(w->path))) {
+               (kind == NK_ENTRY_OTHER && nk_platform_dir_exists(w->path)) ||
+               (kind == NK_ENTRY_MISSING && !player_reset_surely_missing(w->path, kind))) {
         player_reset_stays_unknown(w->plan, w->path);
     } else if (kind != NK_ENTRY_MISSING && player_reset_image_name(name)) {
         player_reset_add_tail(w->plan, w->folder, w->path + w->root_length, w->path);
@@ -12650,10 +12656,15 @@ static void player_factory_reset_leftover(PlayerApp *app, const char *path) {
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
 static unsigned s_factory_reset_fail_delete_at;
 static unsigned s_factory_reset_fail_stay_at;
+static bool s_factory_reset_skip_length_check;
 
 void player_factory_reset_test_fail(unsigned delete_nth, unsigned stay_nth) {
     s_factory_reset_fail_delete_at = delete_nth;
     s_factory_reset_fail_stay_at = stay_nth;
+}
+
+void player_factory_reset_test_skip_length_check(bool skip) {
+    s_factory_reset_skip_length_check = skip;
 }
 
 static bool player_factory_reset_remove_tree(const char *path) {
@@ -12727,8 +12738,39 @@ static void player_factory_reset_fresh_stick(const PlayerApp *app,
         fprintf(stderr, "[PLAYER] Factory reset: no fresh Memory Stick: %s\n", err);
 }
 
+/* Where a stay is while its folder is named `folder`. */
+static void player_reset_stay_path(char *out, size_t size, const char *folder,
+                                   const PlayerResetStay *stay) {
+    snprintf(out, size, "%.*s%s", (int)player_reset_trimmed_length(folder), folder, stay->tail);
+}
+
+/* Whether everything that stays can still be reached once its folder has its longer name in
+   `moved`. If not, the card names the first that cannot; nothing has moved yet. */
+static bool player_factory_reset_check_lengths(PlayerApp *app, const PlayerFactoryDeletePlan *plan,
+                                               char moved[][NK_MAX_PATH + 64]) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (s_factory_reset_skip_length_check) return true;
+#endif
+    for (size_t i = 0; i < plan->stay_count; ++i) {
+        const PlayerResetStay *stay = &plan->stays[i];
+        char path[NK_MAX_PATH * 2 + 64];
+        char details[sizeof(path) + 32];
+        player_reset_stay_path(path, sizeof(path), moved[stay->folder], stay);
+        if (!nk_platform_path_exceeds_limit(path, false)) continue;
+        player_reset_stay_path(path, sizeof(path), plan->folders[stay->folder], stay);
+        snprintf(details, sizeof(details), NK_UI_STR(ERROR_FACTORY_DELETE_LONG_PATH_FORMAT), path);
+        player_app_set_error_with_details(app, "FACTORY_RESET_FAILED",
+                                          "Factory reset didn't finish",
+                                          NK_UI_STR(ERROR_FACTORY_DELETE_LONG_PATH_MESSAGE),
+                                          details, "Back to settings", VIEW_SETTINGS);
+        return false;
+    }
+    return true;
+}
+
 /* Deletes the folders the reset moved to `moved`, once everything that stays is back in its
-   place. A folder that something could not be put back from is not deleted. */
+   place. A folder that something could not be put back from is not deleted. All that stays was
+   there when the plan was made, so one that seems missing now is not put back either. */
 static void player_factory_reset_delete_moved(PlayerApp *app, const PlayerFactoryDeletePlan *plan,
                                               char moved[][NK_MAX_PATH + 64], bool extra) {
     bool holds_stay[PLAYER_FACTORY_RESET_FOLDERS] = {false};
@@ -12738,11 +12780,8 @@ static void player_factory_reset_delete_moved(PlayerApp *app, const PlayerFactor
         char from[NK_MAX_PATH * 2 + 64];
         char to[NK_MAX_PATH * 2];
         char parent[NK_MAX_PATH * 2];
-        snprintf(from, sizeof(from), "%s%s", moved[stay->folder], stay->tail);
-        snprintf(to, sizeof(to), "%.*s%s",
-                 (int)player_reset_trimmed_length(plan->folders[stay->folder]),
-                 plan->folders[stay->folder], stay->tail);
-        if (nk_platform_path_missing(from)) continue;
+        player_reset_stay_path(from, sizeof(from), moved[stay->folder], stay);
+        player_reset_stay_path(to, sizeof(to), plan->folders[stay->folder], stay);
         if (!player_path_parent_folder(to, parent, sizeof(parent)) ||
             !nk_platform_mkdir_p(parent) || !player_factory_reset_put_back(from, to)) {
             holds_stay[stay->folder] = true;
@@ -12779,6 +12818,7 @@ static bool player_factory_reset_run(PlayerApp *app, const char *stamp,
     const char *kind = plan ? "deleting" : "backup";
     char folders[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH];
     char moved[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH + 64];
+    bool named[PLAYER_FACTORY_RESET_FOLDERS] = {false};
     size_t count;
     if (plan) {
         count = plan->folder_count;
@@ -12795,8 +12835,11 @@ static bool player_factory_reset_run(PlayerApp *app, const char *stamp,
             written = snprintf(moved[i], sizeof(moved[i]), "%s-%s-%s-%d", folders[i],
                                kind, stamp, n);
         }
-        bool renamed = written > 0 && (size_t)written < sizeof(moved[i]) &&
-                       !nk_platform_dir_exists(moved[i]) &&
+        named[i] = written > 0 && (size_t)written < sizeof(moved[i]);
+    }
+    if (plan && !extra && !player_factory_reset_check_lengths(app, plan, moved)) return false;
+    for (size_t i = 0; i < count; ++i) {
+        bool renamed = named[i] && !nk_platform_dir_exists(moved[i]) &&
                        nk_rename_utf8(folders[i], moved[i]) == 0;
         if (!renamed) {
             int os_error = nk_platform_last_os_error();

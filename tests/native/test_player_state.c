@@ -14991,7 +14991,146 @@ static void test_factory_reset_delete_unread(void) {
     printf("PASS: a reset that cannot tell which disc images to keep deletes nothing\n");
 }
 
+static bool saves_test_make_link(const char *link, const char *target);
+
+/* #4318: a link with a disc image's name goes, and what it leads to in the folders stays under
+   the name it has. */
+static void test_factory_reset_delete_keeps_link_target(void) {
+    DeleteFixture *f = (DeleteFixture *)calloc(1, sizeof(*f));
+    char data[NK_MAX_PATH], folder[NK_MAX_PATH * 2], target[NK_MAX_PATH * 2 + 32];
+    char link[NK_MAX_PATH * 2];
+    assert(f != NULL);
+    delete_fixture_begin(f);
+    assert(nk_platform_resolve_path(NK_PATH_DATA, data, sizeof(data)));
+    removal_test_path(folder, sizeof(folder), data, "linked-to", NULL, NULL);
+    removal_test_tree(folder, "image.bin", 7u);
+    removal_test_path(target, sizeof(target), folder, "image.bin", NULL, NULL);
+    removal_test_path(link, sizeof(link), data, "games", "link.iso", NULL);
+    bool linked = saves_test_make_link(link, target);
 #if defined(_WIN32) || defined(_WIN64)
+    if (!linked) {
+        /* A junction needs no right that a symlink does, and leads to the folder. */
+        char command[NK_MAX_PATH * 4 + 32];
+        snprintf(command, sizeof(command), "cmd /c mklink /J \"%s\" \"%s\" >NUL", link, folder);
+        for (char *c = command + strlen("cmd /c mklink /J "); *c; ++c) if (*c == '/') *c = '\\';
+        linked = system(command) == 0;
+    }
+#endif
+    if (linked) {
+        assert(player_app_factory_delete(f->app, "20261223-010210", false));
+        assert(f->app->factory_reset_leftover[0] == '\0');
+        assert(nk_platform_file_exists(target) && nk_platform_path_missing(link));
+        for (size_t i = 4; i < DELETE_FILES; ++i) assert(nk_platform_file_exists(f->files[i]));
+        printf("PASS: a reset keeps the disc image a link in the folders leads to\n");
+    } else {
+        note_case_not_run("the factory reset's link to a disc image: this host makes no link");
+    }
+    delete_fixture_end(f);
+    free(f);
+}
+
+#if defined(_WIN32) || defined(_WIN64)
+/* The extended-length form of path, which no length limit holds back. */
+static void delete_test_extended(char *out, size_t size, const char *path) {
+    int n = snprintf(out, size, "\\\\?\\%s", path);
+    assert(n > 0 && (size_t)n < size);
+    for (char *c = out; *c; ++c) if (*c == '/') *c = '\\';
+}
+
+static bool delete_test_long_exists(const char *path) {
+    char extended[NK_MAX_PATH * 3];
+    delete_test_extended(extended, sizeof(extended), path);
+    return nk_platform_file_exists(extended);
+}
+
+/* Makes dir\nnn...\name with a full path of `length` characters. A cloud file that is not on
+   this computer has the offline attribute, which any file can be given. */
+static void delete_test_long_file(char *out, size_t size, const char *dir, const char *name,
+                                  size_t length, bool offline) {
+    char extended[NK_MAX_PATH * 3];
+    WCHAR wide[NK_MAX_PATH * 3];
+    size_t used = strlen(dir) + strlen(name) + 2u;
+    assert(length > used && length - used < 250u && length < size);
+    snprintf(out, size, "%s\\%0*d", dir, (int)(length - used), 0);
+    delete_test_extended(extended, sizeof(extended), out);
+    assert(MultiByteToWideChar(CP_UTF8, 0, extended, -1, wide, NK_MAX_PATH * 3) > 0);
+    assert(CreateDirectoryW(wide, NULL));
+    snprintf(out + strlen(out), size - strlen(out), "\\%s", name);
+    assert(strlen(out) == length);
+    delete_test_extended(extended, sizeof(extended), out);
+    assert(MultiByteToWideChar(CP_UTF8, 0, extended, -1, wide, NK_MAX_PATH * 3) > 0);
+    HANDLE file = CreateFileW(wide, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    assert(file != INVALID_HANDLE_VALUE && CloseHandle(file));
+    if (offline) assert(SetFileAttributesW(wide, FILE_ATTRIBUTE_OFFLINE));
+}
+
+/* #4318: Windows calls a path of 260 characters or more missing, and a reset that deletes makes
+   each path 25 characters longer for a moment. A disc image is never deleted for that. */
+static void test_factory_reset_delete_long_paths(void) {
+    static const struct {
+        const char *name;
+        size_t length;
+        bool offline, in_library;
+        const char *refusal; /* what the card says, NULL when the reset goes on */
+    } cases[] = {
+        {"cloud.iso", 200u, true, false, NULL},
+        {"edge.iso", 234u, false, false, NULL},
+        {"long.iso", 235u, false, false, "too long"},
+        {"long.iso", 245u, false, false, "too long"},
+        {"long.iso", 280u, false, false, "too long"},
+        {"cloud.iso", 280u, true, false, "couldn't read"},
+        {"library.img", 280u, false, true, "couldn't read"},
+    };
+    char saves[NK_MAX_PATH], image[NK_MAX_PATH];
+    DeleteFixture *f = (DeleteFixture *)calloc(1, sizeof(*f));
+    assert(f != NULL);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        memset(f, 0, sizeof(*f));
+        delete_fixture_begin(f);
+        assert(nk_platform_resolve_path(NK_PATH_SAVES, saves, sizeof(saves)));
+        delete_test_long_file(image, sizeof(image), saves, cases[i].name, cases[i].length,
+                              cases[i].offline);
+        /* No manifest gives this program long paths. */
+        assert(nk_platform_path_exceeds_limit(image, false) == (cases[i].length >= 260u));
+        if (cases[i].in_library)
+            delete_fixture_copy(f->app->games[0].iso_path, sizeof(f->app->games[0].iso_path), image);
+        if (cases[i].refusal) {
+            delete_test_refused(f, cases[i].name);
+            assert(strstr(f->app->last_error.message, cases[i].refusal) != NULL);
+        } else {
+            assert(player_app_factory_delete(f->app, "20261223-010211", false));
+            assert(f->app->factory_reset_leftover[0] == '\0' && delete_fixture_leftovers() == 0u);
+            for (size_t j = 0; j < 4u; ++j) assert(nk_platform_path_missing(f->files[j]));
+        }
+        assert(delete_test_long_exists(image));
+        assert(nk_platform_remove_tree(saves, NULL));
+        delete_fixture_end(f);
+    }
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    {
+        /* Without the refusal, the image seems missing when it should go back: its folder is
+           kept and named. */
+        char kept[NK_MAX_PATH * 2];
+        memset(f, 0, sizeof(*f));
+        delete_fixture_begin(f);
+        assert(nk_platform_resolve_path(NK_PATH_SAVES, saves, sizeof(saves)));
+        delete_test_long_file(image, sizeof(image), saves, "long.iso", 245u, false);
+        player_factory_reset_test_skip_length_check(true);
+        assert(player_app_factory_delete(f->app, "20261223-010212", false));
+        player_factory_reset_test_skip_length_check(false);
+        snprintf(kept, sizeof(kept), "%s-deleting-20261223-010212", saves);
+        assert(strcmp(f->app->factory_reset_leftover, kept) == 0);
+        assert(delete_fixture_leftovers() == 1u);
+        snprintf(kept + strlen(kept), sizeof(kept) - strlen(kept), "%s", image + strlen(saves));
+        assert(delete_test_long_exists(kept));
+        assert(nk_platform_remove_tree(f->app->factory_reset_leftover, NULL));
+        delete_fixture_end(f);
+    }
+#endif
+    free(f);
+    printf("PASS: a reset never takes a disc image with a long path for missing\n");
+}
+
 /* Walkthrough blocker #4: Remove from library on a package cache deeper than
    MAX_PATH. The player has no long-path manifest and a default Windows install
    has long paths off, so the plain path API could neither list nor delete the
@@ -42943,6 +43082,10 @@ int main(int argc, char **argv) {
     test_factory_reset_deletes();
     test_factory_reset_delete_half_way();
     test_factory_reset_delete_unread();
+    test_factory_reset_delete_keeps_link_target();
+#if defined(_WIN32) || defined(_WIN64)
+    test_factory_reset_delete_long_paths();
+#endif
     {
         /* #3742: names do not establish that a rooted layout belongs to the player.
            Keep both a personal library-prefixed file and a personal games folder in place. */

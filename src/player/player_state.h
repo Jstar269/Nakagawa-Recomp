@@ -2036,6 +2036,8 @@ extern bool (*g_player_state_test_stick_move_step)(void *context, size_t done, s
 /* Test seam: the nth deletion, and the nth put-back (of a disc image or, when a reset stops, of
    a folder), a factory reset makes from now fail, as one refused by the system would; 0 turns either off. */
 void player_factory_reset_test_fail(unsigned delete_nth, unsigned stay_nth);
+/* Test seam: a factory reset goes on although something that stays gets too long a path. */
+void player_factory_reset_test_skip_length_check(bool skip);
 #endif
 
 #if defined(NK_SAVES_TEST_SEAMS)
@@ -3943,7 +3945,8 @@ bool player_app_factory_reset(PlayerApp *app, const char *stamp);
  * file and any other image of the library) stay in their places unless `extra` is set; a disc
  * image outside the folders is never touched. When it cannot tell which images there are (the
  * library did not load, or a part of the folders cannot be read), a reset without `extra` deletes
- * nothing and raises FACTORY_RESET_FAILED naming what it could not read.
+ * nothing and raises FACTORY_RESET_FAILED naming what it could not read. So it does when something
+ * that stays would get too long a path for the system under its folder's "-deleting-" name.
  *
  * player_app_open_factory_delete opens the second question. It refuses what
  * player_app_open_factory_reset refuses, and a folder that is a link, whose contents

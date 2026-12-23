@@ -159,6 +159,8 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ERROR_FACTORY_DELETE_IMAGES_MESSAGE "Nakagawa can't tell which disc images to keep: it couldn't read the place in the details. Nothing was deleted. Close other apps and try again, or choose Reset and keep a backup."
 #define NK_UI_EN_ERROR_FACTORY_DELETE_LINK_TITLE "Factory reset can't delete this folder"
 #define NK_UI_EN_ERROR_FACTORY_DELETE_LINK_MESSAGE "The folder in the details is a link to another place, so Nakagawa can't delete what is in it. Nothing was deleted. Choose Reset and keep a backup instead."
+#define NK_UI_EN_ERROR_FACTORY_DELETE_LONG_PATH_FORMAT "Path too long: %s"
+#define NK_UI_EN_ERROR_FACTORY_DELETE_LONG_PATH_MESSAGE "The path in the details is too long for Nakagawa to keep what is there and delete the rest. Nothing was deleted. Move it to a shorter path and try again, or choose Reset and keep a backup."
 #define NK_UI_EN_ERROR_FACTORY_DELETE_PLAN_MESSAGE "Nakagawa couldn't list your data folders. Nothing was deleted. Close other apps and try again."
 #define NK_UI_EN_ERROR_FACTORY_DELETE_UNREAD_FORMAT "Couldn't read: %s"
 #define NK_UI_EN_ERROR_FACTORY_DELETE_BUSY_MESSAGE "Stop the game, and let any build, tool download, update or problem report finish, then reset again. Nothing was deleted."
