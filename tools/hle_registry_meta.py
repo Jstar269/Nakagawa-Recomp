@@ -1489,7 +1489,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "the non-blocking output with one volume; no PSP measurement of this API; a "
         "negative volume plays at the channel's own, PPSSPP-derived (caa91b54b535 "
-        "Core/HLE/__sceAudio.cpp __AudioEnqueue) (#5652)",
+        "`Core/HLE/__sceAudio.cpp` `__AudioEnqueue`) (#5652)",
     },
     # sceAudioOutputPannedBlocking (#341): no PSP record measures this API. The refusal codes
     # follow PPSSPP as a behaviour reference; PSPAutotests output.expected corroborates the

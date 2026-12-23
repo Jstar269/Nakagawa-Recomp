@@ -178,7 +178,7 @@ Semantic handler census: **660** handlers across **30** API families, covering *
   - Evidence: tests/fixtures/psp_oracle/probe.c:run_audio_query
   - Evidence: PSP-AUDIO-001 cell: audio-ch-reserve
 - **`h_AudioOutput`** (`sceAudio`): `sceAudioOutput` (0x8c1009b2)
-  - Limitation: the non-blocking output with one volume; no PSP measurement of this API; a negative volume plays at the channel's own, PPSSPP-derived (caa91b54b535 Core/HLE/__sceAudio.cpp __AudioEnqueue) (#5652)
+  - Limitation: the non-blocking output with one volume; no PSP measurement of this API; a negative volume plays at the channel's own, PPSSPP-derived (caa91b54b535 `Core/HLE/__sceAudio.cpp` `__AudioEnqueue`) (#5652)
   - Evidence: tests/native/hle_thread_selftest.c:test_audio_channel_volume_and_plain_output
   - Evidence: PSPAutotests tests/audio/sceaudio/output.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, a third-party expectation file; corroboration only): the length for a first output and for NULL data, 0x80260002 for one straight after it, 0x8026000b for a volume of 65536 and up, and the length for a negative one
 - **`h_AudioOutput2Blocking`** (`sceAudio`): `sceAudioOutput2OutputBlocking` (0x2d53f36e)
