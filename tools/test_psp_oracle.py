@@ -5183,6 +5183,8 @@ class PspDmacProbeTests(unittest.TestCase):
                 # The 2026-12-22 (UTC) hle-io-open-cells (#2811) and cpu-edges (#3915) runs of
                 # f9cb9ff68 and cd8d0a20f, XMB context, three launches each on a boot of its own.
                 "PSP-HLE-IO-OPEN-001", "PSP-CPU-EDGES-001",
+                # The 2026-12-23 (UTC) hle-hprm-keys run of e8f96af26 (#5678, boot 358, XMB context).
+                "PSP-HLE-HPRM-002",
             },
         )
         self.assertEqual(
@@ -7395,6 +7397,9 @@ class HleMeasureProbeTests(unittest.TestCase):
         # #2811: rows named in the k_hle_ioc_* tables; HleIoOpenCellsProbeTests checks them.
         ("hle-io-open-cells", 208, "hle_io_open_cells", None,
          "HLE_CASE_IO_OPEN_CELLS", "PSP-HLE-IO-OPEN-001"),
+        # #5678: rows written by one helper per call; HleHprmKeysProbeTests checks them.
+        ("hle-hprm-keys", 213, "hle_hprm_keys", "hle_hprm_imports.S",
+         "HLE_CASE_HPRM_KEYS", "PSP-HLE-HPRM-002"),
     )
     # Families added after the 2026-10-15 single-launch set, with literal record calls; the
     # single-launch class pins only cases 97-104.
@@ -7475,6 +7480,12 @@ class HleMeasureProbeTests(unittest.TestCase):
     # guard, on top of the block's pins above: hle_utility_imports.S adds the four savedata
     # dialog calls for hle-savedata-getsize (104) alone, so hle-sysparam keeps exactly its Get pair.
     CASE_EXTRA_PINS = {
+        # hle-hprm-keys (213): the current key and the two latches, beside the presence flags.
+        ("hle_hprm_imports.S", 213): {
+            "sceHprmPeekCurrentKey": 0x1910B327,
+            "sceHprmPeekLatch": 0x2BCEC83E,
+            "sceHprmReadLatch": 0x40D2F9F0,
+        },
         ("hle_utility_imports.S", 104): {
             "sceUtilitySavedataInitStart": 0x50C4CD57,
             "sceUtilitySavedataGetStatus": 0x8874DBE0,
@@ -7612,6 +7623,8 @@ class HleMeasureProbeTests(unittest.TestCase):
         "sceIoWriteAsync", "sceIoPollAsync", "sceIoWaitAsync",
         # hle-io-open-cells: the flash0: asynchronous seeks.
         "sceIoLseekAsync", "sceIoLseek32Async",
+        # hle-hprm-keys: the random-number pair, the matrix read and the power tick.
+        "sceKernelUtilsMt19937Init", "sceKernelUtilsMt19937UInt", "sceGeGetMtx", "scePowerTick",
         "sceNetInit", "sceNetTerm", "sceNetInetInit", "sceNetInetTerm",
         "sceNetApctlInit", "sceNetApctlTerm", "sceNetAdhocInit", "sceNetAdhocTerm",
         "sceNetAdhocctlInit", "sceNetAdhocctlTerm",
@@ -17873,6 +17886,38 @@ class HleIoSeekMemoryStickSetupAndCleanupTests(unittest.TestCase):
         self.assertNotIn("while (", body)
 
 
+class HleHprmKeysProbeTests(unittest.TestCase):
+    """CASE=hle-hprm-keys (213, PSP-HLE-HPRM-002) in probe_hle_measure.c (#5678)."""
+
+    section: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        probe = probe_source(fixture / "probe_hle_measure.c")
+        start = probe.rindex("#if PSP_ORACLE_CASE == HLE_CASE_HPRM_KEYS\n")
+        cls.section = _c_code(probe[start:probe.index("#endif /* HLE_CASE_HPRM_KEYS */", start)])
+
+    def test_the_stream_is_the_run_in_order(self) -> None:
+        spec, counts = CAMPAIGN_PROBE_CASES["hle-hprm-keys"]
+        run = _c_function_bodies(self.section)["hle_run"]
+        rows = re.findall(r'(?:hle_record|hle_hk_key|hle_hk_latch|hle_hk_random)\("([a-z0-9-]+)"', run)
+        self.assertEqual((*rows, *(f"hk-matrix-{kind}" for kind in range(13)), "hle-hprm-keys-done"),
+                         spec.ordered_cases)
+        for row, words in (("hk-exist", 3), ("hk-key-1", 3), ("hk-read-latch-2", 6), ("hk-power-tick", 4),
+                           ("hk-random-seed-0", 8), ("hk-matrix-10", 5)):
+            self.assertEqual(counts[row], words, row)
+
+    def test_no_bad_pointer_is_passed(self) -> None:
+        calls = re.findall(r"\b(sceHprmPeekCurrentKey|sceGeGetMtx|sceKernelUtilsMt19937\w+)\(([^;]*?)\)[;}, ]",
+                           self.section)
+        self.assertEqual({(name, args) for name, args in calls}, {
+            ("sceHprmPeekCurrentKey", "key"), ("sceGeGetMtx", "type, m"),
+            ("sceKernelUtilsMt19937Init", "&ctx, seed"), ("sceKernelUtilsMt19937UInt", "&ctx")})
+        self.assertIn("const int rc = call(latch);", self.section)
+        self.assertNotIn("NULL", self.section)
+
+
 class HleIoOpenCellsProbeTests(unittest.TestCase):
     """CASE=hle-io-open-cells (208, PSP-HLE-IO-OPEN-001) in probe_hle_measure.c (#2811)."""
 
@@ -23437,6 +23482,7 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-io-seek-edges", "PSP-HLE-IO-SEEK-002", "MEASURED"),
             ("hle-io-open-cells", "PSP-HLE-IO-OPEN-001", "MEASURED"),
             ("cpu-edges", "PSP-CPU-EDGES-001", "MEASURED"),
+            ("hle-hprm-keys", "PSP-HLE-HPRM-002", "MEASURED"),
             ("ge-raster-bounds", "PSP-GE-RASTER-002", "MEASURED"),
             ("ge-depth-round", "PSP-GE-RASTER-003", "MEASURED"),
             ("ge-depth-bounds", "PSP-GE-RASTER-004", "MEASURED"),

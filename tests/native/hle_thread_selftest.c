@@ -36562,6 +36562,18 @@ static uint32_t td24b_dispatch4(uint32_t nid, uint32_t a0, uint32_t a1,
     return sr_syscall(&cpu, nid);
 }
 
+/* PSP-HLE-HPRM-002 hk-key-0 and hk-key-1 (#5678, 2026-12-23, PSP-3000, no remote plugged in). */
+static void test_hprm_current_key(void) {
+    const uint32_t out = 0x08900000u;
+    MEM_W32(out, 0xa5a5a5a5u);
+    MEM_W32(out + 4u, 0xa5a5a5a5u);
+    expect(td24b_dispatch4(0x1910b327u, out, 0u, 0u, 0u) == 0u && MEM_R32(out) == 0u &&
+               MEM_R32(out + 4u) == 0xa5a5a5a5u,
+           "PSP-HLE-HPRM-002 hk-key: sceHprmPeekCurrentKey returns 0 and writes one word, no key");
+    expect(td24b_dispatch4(0x1910b327u, 0u, 0u, 0u, 0u) == 0x800200d3u,
+           "sceHprmPeekCurrentKey refuses a NULL output (UNMEASURED)");
+}
+
 /* #1287: the interrupt manager's sub-interrupt answers, measured on a PSP by pspautotests
  * tests/intr/registersub.expected, releasesub.expected and enablesub.expected at
  * f573fe8c9122a8ff5db4f030d74557bed644b4e0. Each table is the expected file's column of codes
@@ -36910,6 +36922,8 @@ static void test_td24b_cheap_hle_batch(void) {
     sr_hle_test_hprm_set_microphone(1);
     expect(td24b_dispatch4(0x219c58f1u, 0u, 0u, 0u, 0u) == 1u,
            "sceHprmIsMicrophoneExist returns to the measured default when the model reattaches it");
+
+    test_hprm_current_key();
 
     /* scePowerIsLowBattery (0xd3075926): the modeled battery is full, so the default is not low (0);
      * the answer follows the battery model. The PSPSDK header leaves the return encoding undocumented. */

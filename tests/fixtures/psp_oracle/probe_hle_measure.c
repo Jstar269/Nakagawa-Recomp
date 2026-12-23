@@ -641,12 +641,10 @@ static void hle_hk_random(const char *row, uint32_t seed)
 
 /* One GE matrix, 5 words: the return, the words written (of 17), the OR of their top bytes and of
    their low bytes, and the first word. */
-static void hle_hk_matrix(int type)
+static void hle_hk_matrix(const char *row, int type)
 {
-    static char row[24];
     uint32_t m[17];
     for (unsigned i = 0; i < 17u; i++) m[i] = HLE_SENTINEL;
-    snprintf(row, sizeof(row), "hk-matrix-%d", type);
     hle_step(row);
     uint32_t w[5] = {(uint32_t)sceGeGetMtx(type, m), 0u, 0u, 0u, m[0]};
     w[4] = m[0];
@@ -669,6 +667,7 @@ static int hle_run(void)
     hle_hk_latch("hk-peek-latch-0", sceHprmPeekLatch);
     hle_hk_latch("hk-read-latch-0", sceHprmReadLatch);
     hle_hk_latch("hk-read-latch-1", sceHprmReadLatch);
+    hle_step("hk-wait");
     sceKernelDelayThread(100000);
     hle_hk_key("hk-key-1");
     hle_hk_latch("hk-peek-latch-1", sceHprmPeekLatch);
@@ -682,7 +681,11 @@ static int hle_run(void)
     hle_hk_random("hk-random-seed-0", 0u);
     hle_hk_random("hk-random-seed-5489", 5489u);
     hle_hk_random("hk-random-seed-max", 0xffffffffu);
-    for (int type = 0; type <= 12; type++) hle_hk_matrix(type);
+    static const char *const matrices[13] = {
+        "hk-matrix-0", "hk-matrix-1", "hk-matrix-2", "hk-matrix-3", "hk-matrix-4", "hk-matrix-5", "hk-matrix-6",
+        "hk-matrix-7", "hk-matrix-8", "hk-matrix-9", "hk-matrix-10", "hk-matrix-11", "hk-matrix-12",
+    };
+    for (int type = 0; type <= 12; type++) hle_hk_matrix(matrices[type], type);
     return 1;
 }
 
