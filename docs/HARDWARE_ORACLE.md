@@ -1773,6 +1773,35 @@ One console is one data point; see §11. Nothing here closes issue #70
   The 2026-12-08 attempts of earlier commits took an exception in the enqueue of their first transfer list:
   those lists wrote the texture registers `0xa0`, `0xa8`, `0xa1` and `0xa9` where the transfer registers
   `0xb2` to `0xb5` belong.
+- **PSP-3000 run of `hle-io-names` (2026-12-23 UTC)**: one PSP-3000, XMB context, system software 6.61
+  (operator-declared; PSPLink `pspver` reports 6.6.0), PSPLink v3.2.1, custom firmware ARK-5 5.2.0
+  (operator-declared), one launch on boot 357 after a Nakagawa Link restart and the `transport-write` preflight
+  (PSP-TRANSPORT-001 is not re-cited), case 212 in `tests/fixtures/psp_oracle/probe_hle_measure.c` at `1ee181287`
+  (`hle_io_names.prx` sha256 `57d30b81516df3b2161e72d3889434905e2400c71a777b397b9d591925d0e59e`).
+  Acceptance-eligible with 0 blockers: 67 records and the done record, all PASS. The case wrote only its own folder
+  `ms0:/NKIOSK04` and removed it. The raw envelope and host0 log stay in the private run directory.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-23) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-IO-NAMES-001` | `io-rename-*`, `io-openasync-*`, `io-path-*`, `io-stat-*`, `io-list-*`, `io-chstat-*`, `io-readonly-use`, `hle-io-names-done` | `io-chdir-*`: a missing folder and a file both returned 0, where PSPAutotests recorded an error for a missing folder, so the point is open; the disc, which was not used | MEASURED |
+
+  What it establishes:
+  - *`sceIoRename` (#5620).* The file stays in its own folder: only the last part of the new name counts, whatever
+    folder it names, a missing one included. A name taken in the file's own folder, by a file or a folder, gives
+    `0x80010011` and changes nothing; so does the file's own name, also in other case. Another device gives
+    `0x80020322`, and `fatms0:` is the same device. A missing source gives `0x80010002`. An open file can be renamed.
+    Folders follow the same rule.
+  - *`sceIoOpenAsync` (#5621).* It returns a descriptor for a missing file (result `0x80010002`), a folder
+    (`0x8001000d`) and an existing file with `CREAT` and `EXCL` (`0x80010011`). Once that result is read, the
+    descriptor is gone (`0x80020323`). An unknown device is refused at once (`0x80020321`).
+  - *Dates, lists and modes (#5622).* Created and changed carry date and time in even seconds, last used only a date,
+    which `sceIoChstat` does not change. `.` and `..` come first in a folder below the top; the top has neither. Mode
+    `0444`, with or without the type bits, gives `0x216d` and attributes `0x21`; `0777` gives `0x21ff` and `0x20`. A
+    read-only file refuses a write open and a removal with `0x8001000d`. `sceIoGetstat` gives `0x80010016` for the top
+    folder and for a path that ends in a slash.
+  - *Paths (#5619).* `..` is worked out as text, so what stands before it need not exist. A `..` above the top gives
+    `0x80010002`, and doubled slashes give `0x80010016`.
+
 - **PSP-3000 runs of `hle-io-open-cells` and `cpu-edges` (2026-12-22 UTC)**: one PSP-3000, XMB context, three
   launches of each case, one launch per boot after the `transport-write` preflight (PSP-TRANSPORT-001 is not
   re-cited): `hle-io-open-cells` on boots 335, 337 and 339, `cpu-edges` on boots 336, 338 and 340. Boot 335 was found idle;
@@ -4548,6 +4577,7 @@ not expected PSP values.
 | `hle-io-seek` | `PSP-HLE-IO-SEEK-001` | `MEASURED` (2026-11-08, PSP-3000, boot 156, `59520eb0`; 30 records) | #1380: flash0 seeks (64- and 32-bit), sceIoIoctl file commands, and writes on read-only descriptors. |
 | `hle-io-seek-edges` | `PSP-HLE-IO-SEEK-002` | `MEASURED` (2026-11-11, PSP-3000, boot 192, `1a5157e37`; 24 records) | #1380: flash0 SEEK_CUR and past-0x100000000 seeks, and Memory Stick open-flag and async-write cells on a probe-owned file. |
 | `hle-io-open-cells` | `PSP-HLE-IO-OPEN-001` | `MEASURED` (2026-12-22, PSP-3000, boots 335, 337 and 339, `f9cb9ff68` and `cd8d0a20f`; 83 records, three runs with the same results) | #2811: `ms0:` and `fatms0:` open flags, seeks past 4 GiB off `flash0:`, `sceIoIoctl` forms, async writes on read-only descriptors, and `flash0:` async seeks and other fonts. |
+| `hle-io-names` | `PSP-HLE-IO-NAMES-001` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 357, `1ee181287`; 68 records) | #5619 to #5622: Memory Stick renames, asynchronous opens, paths with `..`, dates, folder lists and `sceIoChstat`, in a folder of the probe's own. The `io-chdir` rows are not cited. |
 | `cpu-edges` | `PSP-CPU-EDGES-001` | `MEASURED` (2026-12-22, PSP-3000, boots 336, 338 and 340, `f9cb9ff68` and `cd8d0a20f`; 38 records, three runs) | #3915: `div`/`divu` edges, `sc` after a store, a syscall or a thread switch, `mtic` against Status.IE, the COP0 Count rate at 222 and 333 MHz, and `sceRegCloseRegistry` on closed and forged handles. |
 | `hle-nickname-limit` | `PSP-HLE-NICKNAME-001` | `MEASURED` (2026-11-08, PSP-3000, boot 155, `07e58170`; 16 records) | W-NET-1 (#2197): the owner_name key type and the nickname string call at eight buffer lengths; no value bytes. |
 | `vfpu-unmodeled` | `PSP-VFPU-UNMODELED-001` | `MEASURED` (2026-11-08, PSP-3000, boot 157, `d1d8558a`; 115 records; the PSP needed its watchdog afterwards) | #326: VFPU forms the runtime refuses (vcrs, vcmov imm3 7, control 255, VFPU9 widths). POWER RISK. |

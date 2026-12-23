@@ -2214,6 +2214,43 @@ HLE_IO_OPEN_CELLS_ROWS = (
 _register_campaign_probe(
     "hle-io-open-cells", "PSP-HLE-IO-OPEN-001", HLE_IO_OPEN_CELLS_ROWS,
 )
+# hle-io-names (212, probe_hle_measure.c): #5619 to #5622's Memory Stick cells on a probe-owned
+# folder: renames, asynchronous opens, spellings of a path, sceIoChdir, sceIoGetstat, a folder's
+# entries and sceIoChstat. Every row has a fixed word count.
+HLE_IO_NAMES_RENAMES = (
+    "io-rename-bare", "io-rename-path", "io-rename-other-dir", "io-rename-missing-dir",
+    "io-rename-taken", "io-rename-taken-by-dir", "io-rename-taken-here-only", "io-rename-self",
+    "io-rename-self-lower", "io-rename-missing", "io-rename-open", "io-rename-device",
+    "io-rename-fatms",
+)
+HLE_IO_NAMES_ASYNCS = (
+    "io-openasync-existing", "io-openasync-missing", "io-openasync-missing-dir", "io-openasync-dir",
+    "io-openasync-excl", "io-openasync-device",
+)
+HLE_IO_NAMES_PATHS = (
+    "io-path-plain", "io-path-dir-up", "io-path-missing-up", "io-path-file-up", "io-path-top-up",
+    "io-path-top-up-twice", "io-path-dot", "io-path-slashes", "io-path-no-slash", "io-path-lower",
+    "io-path-relative-up", "io-path-relative-dot-up", "io-path-rooted", "io-path-trailing-slash",
+    "io-path-fatms-up",
+)
+HLE_IO_NAMES_ROWS = (
+    ("io-names-setup", 4),
+    *((row, 8) for row in HLE_IO_NAMES_RENAMES),
+    *((row, 9) for row in HLE_IO_NAMES_ASYNCS),
+    *((row, 3) for row in HLE_IO_NAMES_PATHS),
+    *((f"io-chdir-{row}", 2) for row in ("up", "missing", "down", "missing-up", "file", "back")),
+    *((f"io-stat-{row}", 10) for row in ("file", "dir", "dir-slash", "top", "top-no-slash")),
+    *((f"io-list-{slot}", 6) for slot in range(4)),
+    ("io-list-top", 3),
+    ("io-chstat-mode-0444", 4),
+    ("io-readonly-use", 4),
+    *((f"io-chstat-{row}", 4) for row in ("mode-0777", "mode-typed", "attr-20", "attr-23", "attr-back",
+                                          "size", "none", "missing", "times")),
+    ("io-stat-times-set", 10),
+    *((f"io-rename-{row}", 4) for row in ("dir", "dir-back", "dir-self")),
+    ("io-names-cleanup", 4),
+)
+_register_campaign_probe("hle-io-names", "PSP-HLE-IO-NAMES-001", HLE_IO_NAMES_ROWS)
 # hle-nickname-limit (164, probe_hle_measure.c): W-NET-1, read-only. The registry walk to the
 # owner_name key (type and size only; no value call and no value bytes), then the system-parameter
 # string with eight buffer lengths (the return only) and one summary row. Every row is emitted on
@@ -4259,7 +4296,7 @@ VFPU_RAW_WORD_CASES = frozenset({"vfpu-transcendental-corpus"})
 HLE_OBSERVATION_CASES = frozenset({"hle-issues-batch", "vfpu-forms", "intr-cause", "vfpu-forms2",
                                    "vfpu-funnel", "vfpu-sort", "vfpu-unmodeled", "vfpu-quad-wb", "vfpu-convert", "vfpu-cc-cmov", "vfpu-vus2i", "vfpu-basic-arith",
                                    "hle-io-seek", "hle-io-seek-edges", "hle-nickname-limit", "hle-self-stop-unload",
-                                   "hle-io-open-cells", "cpu-edges",
+                                   "hle-io-open-cells", "hle-io-names", "cpu-edges",
                                    "hle-module-nostart", "vfpu-wide-dot-matrix",
                                    "vfpu-mfv-mtv", "vfpu-constants", "vfpu-round-sep",
                                    "vfpu-prefix-state",

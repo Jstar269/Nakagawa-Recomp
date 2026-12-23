@@ -107,6 +107,7 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_IO_SEEK 162
 #define HLE_CASE_IO_SEEK_EDGES 186
 #define HLE_CASE_IO_OPEN_CELLS 208
+#define HLE_CASE_IO_NAMES 212
 #define HLE_CASE_NICKNAME_LIMIT 164
 
 #if PSP_ORACLE_CASE == HLE_CASE_KERNEL_STATUS
@@ -241,6 +242,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-io-open-cells"
 #define HLE_TEST_ID "PSP-HLE-IO-OPEN-001"
 #define HLE_LOG "host0:/hle_io_open_cells_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_IO_NAMES
+#define HLE_CAMPAIGN_ID "hle-io-names"
+#define HLE_TEST_ID "PSP-HLE-IO-NAMES-001"
+#define HLE_LOG "host0:/hle_io_names_log.txt"
 #elif PSP_ORACLE_CASE == HLE_CASE_NICKNAME_LIMIT
 #define HLE_CAMPAIGN_ID "hle-nickname-limit"
 #define HLE_TEST_ID "PSP-HLE-NICKNAME-001"
@@ -7811,6 +7816,406 @@ static int hle_run(void)
 }
 
 #endif /* HLE_CASE_IO_OPEN_CELLS */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_IO_NAMES
+
+/* PSP-HLE-IO-NAMES-001 (#5619, #5620, #5621, #5622): what sceIoRename does with the folder of its
+   new name and with a name that is taken, when sceIoOpenAsync reports a missing file, which dates,
+   modes and entries a Memory Stick folder shows, what sceIoChstat changes, and how "..", "." and
+   doubled slashes in a path are read.
+
+   Writes touch only ms0:/NKIOSK04, a directory the probe creates and removes (every later row is
+   left out when it already exists): two synthetic files, A.TXT and B.TXT, and the folders D1 and
+   D2 below it. The current directory is set below it before any bare name is used, so no bare name
+   can reach another folder. On flash0: nothing is named; no disc0:, UMD, registry or dialog call is
+   made. The top folder of the Memory Stick is opened only to see whether its first two entries are
+   "." and ".."; no entry of the owner's is recorded.
+
+   Every row is emitted with a fixed word count; a word that does not apply is HLE_SENTINEL. The
+   only waiting loop is the sceIoPollAsync poll, bounded to HLE_ION_POLL_CAP polls HLE_ION_POLL_US
+   apart; sceIoWaitAsync is called only on a descriptor whose request a poll reported complete, or
+   that a poll refused. */
+
+#define HLE_ION_DIR "ms0:/NKIOSK04"
+#define HLE_ION_A HLE_ION_DIR "/A.TXT"
+#define HLE_ION_B HLE_ION_DIR "/B.TXT"
+#define HLE_ION_POLL_CAP 200u
+#define HLE_ION_POLL_US 10000u
+#define HLE_ION_NONE 0xffffffffu        /* no such file */
+
+/* Every name a rename row can leave a file under; the cleanup removes them all. */
+static const char *const k_hle_ion_files[] = {
+    HLE_ION_A, HLE_ION_B, HLE_ION_DIR "/C.TXT", HLE_ION_DIR "/D1/A.TXT", HLE_ION_DIR "/D1/B.TXT",
+    HLE_ION_DIR "/D1/C.TXT", HLE_ION_DIR "/D2/C.TXT",
+};
+#define HLE_ION_FILES (sizeof(k_hle_ion_files) / sizeof(k_hle_ion_files[0]))
+
+/* The size of a file, HLE_ION_NONE when sceIoGetstat finds none. A.TXT is made 5 bytes long and
+   B.TXT 9, so a size names the content. */
+static uint32_t hle_ion_size(const char *path)
+{
+    SceIoStat st;
+    memset(&st, 0, sizeof(st));
+    return sceIoGetstat(path, &st) < 0 ? HLE_ION_NONE : (uint32_t)st.st_size;
+}
+
+static int hle_ion_make(const char *path, uint32_t size)
+{
+    static const char text[] = "nakagawa";
+    const SceUID fd = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    if (fd < 0) return 0;
+    const int wrote = sceIoWrite(fd, text, size);
+    return sceIoClose(fd) >= 0 && wrote == (int)size;
+}
+
+/* A.TXT (5 bytes) and B.TXT (9) in the probe's folder and no other file: 1 when so. */
+static int hle_ion_reset(void)
+{
+    for (unsigned i = 0; i < HLE_ION_FILES; i++) {
+        if (hle_ion_size(k_hle_ion_files[i]) != HLE_ION_NONE) (void)sceIoRemove(k_hle_ion_files[i]);
+    }
+    return hle_ion_make(HLE_ION_A, 5u) && hle_ion_make(HLE_ION_B, 9u);
+}
+
+struct hle_ion_rename_row {
+    const char *row;
+    const char *from;
+    const char *to;
+    int open;           /* a read-only descriptor on A.TXT is held across the call */
+};
+static const struct hle_ion_rename_row k_hle_ion_renames[] = {
+    {"io-rename-bare", HLE_ION_A, "C.TXT", 0},          /* the current directory is D1 */
+    {"io-rename-path", HLE_ION_A, HLE_ION_DIR "/C.TXT", 0},
+    {"io-rename-other-dir", HLE_ION_A, HLE_ION_DIR "/D1/C.TXT", 0},
+    {"io-rename-missing-dir", HLE_ION_A, HLE_ION_DIR "/NONE/C.TXT", 0},
+    {"io-rename-taken", HLE_ION_A, HLE_ION_B, 0},
+    {"io-rename-taken-by-dir", HLE_ION_A, HLE_ION_DIR "/D1", 0},
+    {"io-rename-taken-here-only", HLE_ION_A, HLE_ION_DIR "/D1/B.TXT", 0},
+    {"io-rename-self", HLE_ION_A, HLE_ION_A, 0},
+    {"io-rename-self-lower", HLE_ION_A, HLE_ION_DIR "/a.txt", 0},
+    {"io-rename-missing", HLE_ION_DIR "/NONE.TXT", HLE_ION_DIR "/C.TXT", 0},
+    {"io-rename-open", HLE_ION_A, HLE_ION_DIR "/C.TXT", 1},
+    {"io-rename-device", HLE_ION_A, "host0:/nk_io_names.txt", 0},
+    {"io-rename-fatms", HLE_ION_A, "fatms0:/NKIOSK04/C.TXT", 0},
+};
+#define HLE_ION_RENAMES (sizeof(k_hle_ion_renames) / sizeof(k_hle_ion_renames[0]))
+
+/* One rename, 8 words: the return, then the sizes at A.TXT, B.TXT, C.TXT, D1/A.TXT, D1/B.TXT,
+   D1/C.TXT and D2/C.TXT afterwards. */
+static void hle_ion_rename(const struct hle_ion_rename_row *r)
+{
+    uint32_t w[8];
+    hle_step(r->row);
+    const int ready = hle_ion_reset();
+    const SceUID fd = r->open ? sceIoOpen(HLE_ION_A, PSP_O_RDONLY, 0) : -1;
+    w[0] = ready ? (uint32_t)sceIoRename(r->from, r->to) : HLE_SENTINEL;
+    if (fd >= 0) (void)sceIoClose(fd);
+    for (unsigned i = 0; i < HLE_ION_FILES; i++) w[1u + i] = hle_ion_size(k_hle_ion_files[i]);
+    hle_record(r->row, ready ? "PASS" : "FAIL", w[0], w, 8u);
+}
+
+/* Renaming a folder, 4 words each: the return and whether D1, D2 and D1/D2 exist after it. */
+static void hle_ion_rename_dirs(void)
+{
+    static const char *const rows[3][3] = {
+        {"io-rename-dir", HLE_ION_DIR "/D1", "D2"},
+        {"io-rename-dir-back", HLE_ION_DIR "/D2", HLE_ION_DIR "/D1"},
+        {"io-rename-dir-self", HLE_ION_DIR "/D1", HLE_ION_DIR "/D1"},
+    };
+    for (unsigned i = 0; i < 3u; i++) {
+        uint32_t w[4];
+        hle_step(rows[i][0]);
+        w[0] = (uint32_t)sceIoRename(rows[i][1], rows[i][2]);
+        w[1] = hle_ion_size(HLE_ION_DIR "/D1") != HLE_ION_NONE;
+        w[2] = hle_ion_size(HLE_ION_DIR "/D2") != HLE_ION_NONE;
+        w[3] = hle_ion_size(HLE_ION_DIR "/D1/D2") != HLE_ION_NONE;
+        hle_record(rows[i][0], "PASS", w[0], w, 4u);
+    }
+}
+
+struct hle_ion_async_row {
+    const char *row;
+    const char *path;
+    int flags;
+};
+static const struct hle_ion_async_row k_hle_ion_asyncs[] = {
+    {"io-openasync-existing", HLE_ION_A, PSP_O_RDONLY},
+    {"io-openasync-missing", HLE_ION_DIR "/NONE.TXT", PSP_O_RDONLY},
+    {"io-openasync-missing-dir", HLE_ION_DIR "/NONE/A.TXT", PSP_O_RDONLY},
+    {"io-openasync-dir", HLE_ION_DIR "/D1", PSP_O_RDONLY},
+    {"io-openasync-excl", HLE_ION_A, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_EXCL},
+    {"io-openasync-device", "nknone0:/A.TXT", PSP_O_RDONLY},
+};
+#define HLE_ION_ASYNCS (sizeof(k_hle_ion_asyncs) / sizeof(k_hle_ion_asyncs[0]))
+
+/* One asynchronous open, 9 words: 1 when the call returned a descriptor, else its error; the polls
+   made; the last poll's return and its result (low, high; HLE_ION_NONE - 1 when the result is the
+   descriptor itself); a second poll's return; a sceIoWaitAsync's; a 4-byte read's; the close's. */
+static void hle_ion_async(const struct hle_ion_async_row *r)
+{
+    uint32_t w[9];
+    SceInt64 result = 0;
+    for (unsigned i = 0; i < 9u; i++) w[i] = HLE_SENTINEL;
+    hle_step(r->row);
+    const SceUID fd = sceIoOpenAsync(r->path, r->flags, 0777);
+    w[0] = fd >= 0 ? 1u : (uint32_t)fd;
+    if (fd >= 0) {
+        int poll = 1;
+        w[1] = 0u;
+        while (poll == 1 && w[1] < HLE_ION_POLL_CAP) {
+            sceKernelDelayThread(HLE_ION_POLL_US);
+            poll = sceIoPollAsync(fd, &result);
+            w[1]++;
+        }
+        w[2] = (uint32_t)poll;
+        w[3] = result == (SceInt64)fd ? HLE_ION_NONE - 1u : (uint32_t)((uint64_t)result & 0xffffffffu);
+        w[4] = (uint32_t)((uint64_t)result >> 32);
+        if (poll != 1) {
+            uint8_t got[4];
+            const int again = sceIoPollAsync(fd, &result);
+            w[5] = (uint32_t)again;
+            if (again != 1) w[6] = (uint32_t)sceIoWaitAsync(fd, &result);
+            w[7] = (uint32_t)sceIoRead(fd, got, 4);
+            w[8] = (uint32_t)sceIoClose(fd);
+        }
+    }
+    hle_record(r->row, w[2] == 1u ? "TIMEOUT" : "PASS", w[0], w, 9u);
+}
+
+/* A date and time as two words: year << 16 | month << 8 | day, and hour << 24 | minute << 16 |
+   second << 8 | whether the microseconds are not 0. */
+static void hle_ion_time(uint32_t *w, const ScePspDateTime *t)
+{
+    w[0] = ((uint32_t)t->year << 16) | ((uint32_t)t->month << 8) | t->day;
+    w[1] = ((uint32_t)t->hour << 24) | ((uint32_t)t->minute << 16) | ((uint32_t)t->second << 8) |
+           (t->microsecond != 0u);
+}
+
+/* sceIoGetstat, 10 words: the return, mode, attributes, size, and the created, last used and
+   changed times. */
+static void hle_ion_stat(const char *row, const char *path)
+{
+    uint32_t w[10];
+    SceIoStat st;
+    memset(&st, 0, sizeof(st));
+    hle_step(row);
+    w[0] = (uint32_t)sceIoGetstat(path, &st);
+    w[1] = (uint32_t)st.st_mode;
+    w[2] = st.st_attr;
+    w[3] = (uint32_t)st.st_size;
+    hle_ion_time(&w[4], &st.sce_st_ctime);
+    hle_ion_time(&w[6], &st.sce_st_atime);
+    hle_ion_time(&w[8], &st.sce_st_mtime);
+    hle_record(row, "PASS", w[0], w, 10u);
+}
+
+/* sceIoChstat with one set of bits, 4 words: the return, then mode, attributes and size read back. */
+static void hle_ion_chstat(const char *row, const char *path, SceIoStat *set, int bits)
+{
+    uint32_t w[4];
+    SceIoStat st;
+    hle_step(row);
+    w[0] = (uint32_t)sceIoChstat(path, set, bits);
+    memset(&st, 0, sizeof(st));
+    (void)sceIoGetstat(path, &st);
+    w[1] = (uint32_t)st.st_mode;
+    w[2] = st.st_attr;
+    w[3] = (uint32_t)st.st_size;
+    hle_record(row, "PASS", w[0], w, 4u);
+}
+
+static void hle_ion_chstats(void)
+{
+    SceIoStat set;
+    uint32_t w[4];
+    memset(&set, 0, sizeof(set));
+    set.st_mode = 0444;
+    hle_ion_chstat("io-chstat-mode-0444", HLE_ION_A, &set, 1);
+    /* On the read-only file: an open for writing, one for reading, a rename and a remove. */
+    hle_step("io-readonly-use");
+    const SceUID wr = sceIoOpen(HLE_ION_A, PSP_O_WRONLY, 0777);
+    w[0] = wr >= 0 ? 1u : (uint32_t)wr;
+    if (wr >= 0) (void)sceIoClose(wr);
+    const SceUID rd = sceIoOpen(HLE_ION_A, PSP_O_RDONLY, 0777);
+    w[1] = rd >= 0 ? 1u : (uint32_t)rd;
+    if (rd >= 0) (void)sceIoClose(rd);
+    w[2] = (uint32_t)sceIoRemove(HLE_ION_A);
+    w[3] = hle_ion_size(HLE_ION_A);
+    hle_record("io-readonly-use", "PASS", w[0], w, 4u);
+    if (w[3] == HLE_ION_NONE) (void)hle_ion_make(HLE_ION_A, 5u);
+    set.st_mode = 0777;
+    hle_ion_chstat("io-chstat-mode-0777", HLE_ION_A, &set, 1);
+    set.st_mode = 0x2000 | 0444;
+    hle_ion_chstat("io-chstat-mode-typed", HLE_ION_A, &set, 1);
+    set.st_attr = 0x20;
+    hle_ion_chstat("io-chstat-attr-20", HLE_ION_A, &set, 2);
+    set.st_attr = 0x23;
+    hle_ion_chstat("io-chstat-attr-23", HLE_ION_A, &set, 2);
+    set.st_attr = 0x20;
+    hle_ion_chstat("io-chstat-attr-back", HLE_ION_A, &set, 2);
+    set.st_size = 2;
+    hle_ion_chstat("io-chstat-size", HLE_ION_A, &set, 4);
+    hle_ion_chstat("io-chstat-none", HLE_ION_A, &set, 0);
+    hle_ion_chstat("io-chstat-missing", HLE_ION_DIR "/NONE.TXT", &set, 1);
+    /* Three different times, an odd second in each: created, last used, changed. */
+    const ScePspDateTime times[3] = {{2012, 3, 4, 5, 6, 7, 890000}, {2013, 4, 5, 6, 7, 9, 0},
+                                     {2014, 5, 6, 7, 8, 11, 0}};
+    set.sce_st_ctime = times[0];
+    set.sce_st_atime = times[1];
+    set.sce_st_mtime = times[2];
+    hle_ion_chstat("io-chstat-times", HLE_ION_A, &set, 0x08 | 0x10 | 0x20);
+    hle_ion_stat("io-stat-times-set", HLE_ION_A);
+}
+
+/* A folder's entries in order, one row per slot, 6 words: sceIoDread's return, the first four and
+   the next four bytes of the name, the attributes, the mode and the changed date. The folder D1
+   holds A.TXT, so slots 0 to 3 cover ".", "..", the file and the end. */
+static void hle_ion_list(void)
+{
+    static const char *const rows[4] = {"io-list-0", "io-list-1", "io-list-2", "io-list-3"};
+    SceIoDirent d;
+    (void)hle_ion_make(HLE_ION_DIR "/D1/A.TXT", 5u);
+    const SceUID dir = sceIoDopen(HLE_ION_DIR "/D1");
+    for (unsigned i = 0; i < 4u; i++) {
+        uint32_t w[6], t[2];
+        hle_step(rows[i]);
+        memset(&d, 0, sizeof(d));
+        w[0] = dir >= 0 ? (uint32_t)sceIoDread(dir, &d) : (uint32_t)dir;
+        memcpy(&w[1], d.d_name, 8u);
+        w[3] = d.d_stat.st_attr;
+        w[4] = (uint32_t)d.d_stat.st_mode;
+        hle_ion_time(t, &d.d_stat.sce_st_mtime);
+        w[5] = t[0];
+        hle_record(rows[i], "PASS", w[0], w, 6u);
+    }
+    if (dir >= 0) (void)sceIoDclose(dir);
+    /* The top folder: the open's outcome and whether each of the first two names is "." or "..". */
+    uint32_t w[3] = {HLE_SENTINEL, HLE_SENTINEL, HLE_SENTINEL};
+    hle_step("io-list-top");
+    const SceUID top = sceIoDopen("ms0:/");
+    w[0] = top >= 0 ? 1u : (uint32_t)top;
+    for (unsigned i = 0; i < 2u && top >= 0; i++) {
+        memset(&d, 0, sizeof(d));
+        const int got = sceIoDread(top, &d);
+        w[1u + i] = got > 0 && (strcmp(d.d_name, ".") == 0 || strcmp(d.d_name, "..") == 0);
+    }
+    if (top >= 0) (void)sceIoDclose(top);
+    hle_record("io-list-top", "PASS", w[0], w, 3u);
+}
+
+struct hle_ion_path_row {
+    const char *row;
+    const char *path;
+};
+/* A.TXT through other spellings; the current directory is D1. */
+static const struct hle_ion_path_row k_hle_ion_paths[] = {
+    {"io-path-plain", HLE_ION_A},
+    {"io-path-dir-up", HLE_ION_DIR "/D1/../A.TXT"},
+    {"io-path-missing-up", HLE_ION_DIR "/NONE/../A.TXT"},
+    {"io-path-file-up", HLE_ION_DIR "/B.TXT/../A.TXT"},
+    {"io-path-top-up", "ms0:/../NKIOSK04/A.TXT"},
+    {"io-path-top-up-twice", "ms0:/../../NKIOSK04/D1/../../NKIOSK04/A.TXT"},
+    {"io-path-dot", HLE_ION_DIR "/./A.TXT"},
+    {"io-path-slashes", "ms0://NKIOSK04///A.TXT"},
+    {"io-path-no-slash", "ms0:NKIOSK04/A.TXT"},
+    {"io-path-lower", "ms0:/nkiosk04/a.txt"},
+    {"io-path-relative-up", "../A.TXT"},
+    {"io-path-relative-dot-up", "./../A.TXT"},
+    {"io-path-rooted", "/NKIOSK04/A.TXT"},
+    {"io-path-trailing-slash", HLE_ION_DIR "/A.TXT/"},
+    {"io-path-fatms-up", "fatms0:/NKIOSK04/D1/../A.TXT"},
+};
+#define HLE_ION_PATHS (sizeof(k_hle_ion_paths) / sizeof(k_hle_ion_paths[0]))
+
+/* One spelling, 3 words: sceIoOpen's outcome (1 or the error), the bytes a 16-byte read got and
+   sceIoGetstat's return. */
+static void hle_ion_path(const struct hle_ion_path_row *r)
+{
+    uint32_t w[3] = {HLE_SENTINEL, HLE_SENTINEL, HLE_SENTINEL};
+    SceIoStat st;
+    uint8_t got[16];
+    hle_step(r->row);
+    const SceUID fd = sceIoOpen(r->path, PSP_O_RDONLY, 0);
+    w[0] = fd >= 0 ? 1u : (uint32_t)fd;
+    if (fd >= 0) {
+        w[1] = (uint32_t)sceIoRead(fd, got, sizeof(got));
+        (void)sceIoClose(fd);
+    }
+    memset(&st, 0, sizeof(st));
+    w[2] = (uint32_t)sceIoGetstat(r->path, &st);
+    hle_record(r->row, "PASS", w[0], w, 3u);
+}
+
+/* sceIoChdir, 2 words: its return, then the outcome of opening the bare name A.TXT, which exists in
+   the probe's folder and not in D1. */
+static void hle_ion_chdir(const char *row, const char *path)
+{
+    uint32_t w[2];
+    hle_step(row);
+    w[0] = (uint32_t)sceIoChdir(path);
+    const SceUID fd = sceIoOpen("A.TXT", PSP_O_RDONLY, 0);
+    w[1] = fd >= 0 ? 1u : (uint32_t)fd;
+    if (fd >= 0) (void)sceIoClose(fd);
+    hle_record(row, "PASS", w[0], w, 2u);
+}
+
+static int hle_run(void)
+{
+    uint32_t w[4];
+    /* If the directory exists it is not the probe's, so nothing below may touch it. */
+    hle_step("io-names-setup");
+    const SceUID pre = sceIoDopen(HLE_ION_DIR);
+    if (pre >= 0) (void)sceIoDclose(pre);
+    const int made = pre >= 0 ? -1 : sceIoMkdir(HLE_ION_DIR, 0777);
+    const int sub = made >= 0 ? sceIoMkdir(HLE_ION_DIR "/D1", 0777) : -1;
+    const int cwd = sub >= 0 ? sceIoChdir(HLE_ION_DIR "/D1") : -1;
+    w[0] = (uint32_t)pre;
+    w[1] = (uint32_t)made;
+    w[2] = (uint32_t)sub;
+    w[3] = (uint32_t)cwd;
+    const int ready = cwd >= 0 && hle_ion_reset();
+    hle_record("io-names-setup", ready ? "PASS" : "FAIL", (uint32_t)made, w, 4u);
+    if (ready) {
+        for (unsigned i = 0; i < HLE_ION_RENAMES; i++) hle_ion_rename(&k_hle_ion_renames[i]);
+        (void)hle_ion_reset();
+        for (unsigned i = 0; i < HLE_ION_ASYNCS; i++) hle_ion_async(&k_hle_ion_asyncs[i]);
+        for (unsigned i = 0; i < HLE_ION_PATHS; i++) hle_ion_path(&k_hle_ion_paths[i]);
+        hle_ion_chdir("io-chdir-up", "..");
+        hle_ion_chdir("io-chdir-missing", "NONE");
+        hle_ion_chdir("io-chdir-down", "D1");
+        hle_ion_chdir("io-chdir-missing-up", HLE_ION_DIR "/NONE/..");
+        hle_ion_chdir("io-chdir-file", HLE_ION_A);
+        hle_ion_chdir("io-chdir-back", HLE_ION_DIR "/D1");
+        hle_ion_stat("io-stat-file", HLE_ION_A);
+        hle_ion_stat("io-stat-dir", HLE_ION_DIR "/D1");
+        hle_ion_stat("io-stat-dir-slash", HLE_ION_DIR "/D1/");
+        hle_ion_stat("io-stat-top", "ms0:/");
+        hle_ion_stat("io-stat-top-no-slash", "ms0:");
+        hle_ion_list();
+        hle_ion_chstats();
+        /* Leave D1 before it is renamed. */
+        (void)sceIoChdir(HLE_ION_DIR);
+        (void)hle_ion_reset();
+        hle_ion_rename_dirs();
+    }
+    if (made >= 0) {
+        hle_step("io-names-cleanup");
+        (void)sceIoChdir("host0:/");
+        for (unsigned i = 0; i < HLE_ION_FILES; i++) (void)sceIoRemove(k_hle_ion_files[i]);
+        w[0] = (uint32_t)sceIoRmdir(HLE_ION_DIR "/D1");
+        w[1] = (uint32_t)sceIoRmdir(HLE_ION_DIR "/D2");
+        w[2] = (uint32_t)sceIoRmdir(HLE_ION_DIR);
+        const SceUID post = sceIoDopen(HLE_ION_DIR);
+        w[3] = (uint32_t)post;
+        if (post >= 0) (void)sceIoDclose(post);
+        /* A directory that is still there after the cleanup is left on the Memory Stick: FAIL. */
+        hle_record("io-names-cleanup", post >= 0 ? "FAIL" : "PASS", w[2], w, 4u);
+    }
+    return 1;
+}
+
+#endif /* HLE_CASE_IO_NAMES */
 
 /* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == HLE_CASE_NICKNAME_LIMIT
