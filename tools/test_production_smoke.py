@@ -41,7 +41,6 @@ import hle_sources  # noqa: E402
 import imports as imports_tool  # noqa: E402
 import nk_cli  # noqa: E402
 import prxload  # noqa: E402
-import stage_runtime_dlls  # noqa: E402
 import title_codegen_plan  # noqa: E402
 from test_build_truth import _class_scratch_build_root  # noqa: E402
 from test_flight_diff import event as flight_event_fixture, make_bundle as flight_bundle_fixture  # noqa: E402
@@ -1602,10 +1601,10 @@ class TestProductionSmokePackage(unittest.TestCase):
         required = ("mingw32-make", "gcc", "pwsh")
         if not all(shutil.which(name) for name in required):
             self.skipTest("WINDOWS_ONLY: the production package route requires mingw32-make, gcc, and pwsh")
-        # Where the package route looks for the DLL: the toolchain on PATH, not only the default folder,
-        # which a hosted runner's MSYS2 does not use (#5734).
-        if os.name == "nt" and not any(
-                (folder / "SDL3.dll").is_file() for folder in stage_runtime_dlls.default_search_dirs()):
+        # The package route takes the DLL from the toolchain on PATH, then from the default folder, which a
+        # hosted runner's MSYS2 does not use (#5734).
+        toolchains = [Path(shutil.which("gcc") or "").resolve().parent, Path("C:/msys64/ucrt64/bin")]
+        if os.name == "nt" and not any((folder / "SDL3.dll").is_file() for folder in toolchains):
             self.skipTest("the player package route requires the SDL3 runtime DLL")
 
         user_root = self.root / "cli-user-data"
