@@ -7,6 +7,7 @@
 
 #include "ge_capture.h"
 #include "ge_shared.h"
+#include "ge_thread.h"
 #include "recomp.h"
 #include "gpu_sdl3vk/ge_gpu.h"
 #include "gpu_sdl3vk/sdl3vk.h"
@@ -116,6 +117,13 @@ static int write_ppm(const char *path, const GeState *state) {
     return ok;
 }
 
+/* 64-bit FNV-1a of the 2 MiB of VRAM as a CPU reads it. */
+static uint64_t vram_digest(void) {
+    uint64_t h = 14695981039346656037ull;
+    for (uint32_t a = 0; a < 0x00200000u; a += 2u) h = (h ^ sr_r16(0x04000000u + a)) * 1099511628211ull;
+    return h;
+}
+
 /* A whole decimal count: digits only, nothing after them, inside unsigned long. strtoul alone
  * would take "5x" as 5, "1e6" as 1 and "-1" as ULONG_MAX. */
 static int replay_parse_count(const char *text, unsigned long *out) {
@@ -130,6 +138,7 @@ static int replay_parse_count(const char *text, unsigned long *out) {
 
 static void usage(const char *exe) {
     fprintf(stderr, "usage: %s <fixture.ngef> [--backend software|vulkan] [--repeat N] [--output frame.ppm] [--runs]\n"
+                    "         [--digest] [--ge-thread]\n"
                     "       %s <fixture.ngef> --first-bad-draw [--mode auto|linear|bisect] [--report PREFIX]\n"
                     "         (either Vulkan form also takes --dst-read snapshot|interlock: SR_GPU_DST_READ)\n"
                     "       %s --write-synthetic <fixture.ngef> [basic|overlap|wide|past|narrow|empty|many|deep|stall]\n"
@@ -474,9 +483,26 @@ static uint32_t replay_run_commands(void) {
  * left at its stall address, or one the scheduler stopped at the frame's end, has only stale
  * words past that address. The stall address is set to the address the captured run returned;
  * a run the capture saw reach its END runs under the stall address it had. No stall address
- * is moved here to get a list past its stop. */
+ * is moved here to get a list past its stop.
+ *
+ * --ge-thread (#4276) hands the run to the GE thread and takes it back when it has stopped, so
+ * the renderer records and submits on one thread and is reset, read back and shut down on
+ * another, as in a run with SR_GE_THREAD=1. Pictures, stops and counts must not change. */
+static int s_replay_on_thread;
 static uint32_t replay_run(const GeCaptureFixture *fixture, uint32_t index) {
     const GeCaptureRun *run = &fixture->runs[index];
+    if (s_replay_on_thread) {
+        const GeThreadList list = {
+            .pc = fixture->list_addrs[index],
+            .resume = (run->flags & GE_CAPTURE_RUN_RESUME) != 0,
+            .signal_stacks = g_ge_signal_stack_limit,
+            .first = { .stall = run->end_addr ? run->end_addr : run->stall_addr },
+        };
+        GeThreadResult result;
+        ge_thread_open(&list);
+        ge_thread_take(&result);
+        return result.run.next;
+    }
     g_ge_stall_addr = run->end_addr ? run->end_addr : run->stall_addr;
     uint32_t next = ge_run_list(fixture->list_addrs[index],
                                 (run->flags & GE_CAPTURE_RUN_RESUME) != 0);
@@ -1288,7 +1314,7 @@ int main(int argc, char **argv) {
     const char *fbd_report = NULL;
     const char *dst_read = NULL;
     unsigned long repeat = 1;
-    int show_runs = 0;
+    int show_runs = 0, show_digest = 0;
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) backend = argv[++i];
         else if (strcmp(argv[i], "--repeat") == 0 && i + 1 < argc) {
@@ -1296,6 +1322,8 @@ int main(int argc, char **argv) {
         }
         else if (strcmp(argv[i], "--output") == 0 && i + 1 < argc) output = argv[++i];
         else if (strcmp(argv[i], "--runs") == 0) show_runs = 1;
+        else if (strcmp(argv[i], "--digest") == 0) show_digest = 1;
+        else if (strcmp(argv[i], "--ge-thread") == 0) s_replay_on_thread = 1;
         else if (strcmp(argv[i], "--first-bad-draw") == 0) { if (!fbd_mode) fbd_mode = "auto"; }
         else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) fbd_mode = argv[++i];
         else if (strcmp(argv[i], "--report") == 0 && i + 1 < argc) fbd_report = argv[++i];
@@ -1311,6 +1339,8 @@ int main(int argc, char **argv) {
         if (!replay_setenv("SR_GPU_DST_READ", dst_read)) return 2;
     }
     if (fbd_mode) {
+        /* A draw prefix stops through ge.c's draw observer, which keeps its lists on this thread. */
+        if (s_replay_on_thread) { usage(argv[0]); return 2; }
         if (strcmp(fbd_mode, "auto") != 0 && strcmp(fbd_mode, "linear") != 0 &&
             strcmp(fbd_mode, "bisect") != 0) { usage(argv[0]); return 2; }
         backend = "vulkan";
@@ -1351,6 +1381,7 @@ int main(int argc, char **argv) {
         return rc;
     }
     ge_cpu_profile_reset();
+    if (s_replay_on_thread && !ge_thread_start()) return 2;
 
     int wall_profile = env_enabled("SR_GE_REPLAY_WALL_PROFILE") ||
                        env_enabled("SR_GPU_CPU_PROFILE");
@@ -1402,6 +1433,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "ge_replay: could not write %s\n", output);
         return 3;
     }
+    if (show_digest) printf("GE_REPLAY_DIGEST vram=%016llx\n", (unsigned long long)vram_digest());
     GeGpuReplayStats stats;
     memset(&stats, 0, sizeof(stats));
     if (vulkan) REPLAY_RENDERER(replay_stats_get)(&stats);

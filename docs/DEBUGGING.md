@@ -2875,6 +2875,11 @@ player and game behave as they do for everyone ([#314](https://github.com/Jstar2
   The selftest also replays the `stall` capture with the software GE, which needs no Vulkan device: a
   list that stops at a stall address, goes on when the address moves and is left stalled in front of
   stale words must replay as the same two runs and the frame the live GE drew.
+- **Replay a capture through the GE thread.** `ge_replay <capture.ngef> --ge-thread` (either backend) hands
+  each list to the thread `SR_GE_THREAD=1` uses ([The GE thread](ARCHITECTURE.md#the-ge-thread)), and `--digest` prints
+  a digest of the 2 MiB of VRAM after the replay. The frame, the digest and the `--runs` lines must be those of the
+  same replay without `--ge-thread`. `mingw32-make ge-thread-replay-selftest` checks that on every generated
+  capture, through the software GE and the Vulkan backend.
 - **Check the Vulkan renderer under the validation layer.** With the Khronos validation layer installed (the Vulkan
   SDK on Windows, `vulkan-validationlayers` on Ubuntu), set `SR_VULKAN_VALIDATION=1` and
   `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true` (the layer's synchronization validation) and run

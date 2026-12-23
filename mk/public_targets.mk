@@ -230,6 +230,7 @@ PUBLIC_TARGETS := \
 	glyph-recon-mutant \
 	ge-replay \
 	ge-first-bad-draw-selftest \
+	ge-thread-replay-selftest \
 	run \
 	run_elf \
 	vfpu_fuzz \
@@ -478,6 +479,7 @@ HELP_DESCRIPTION_gpu-glyph-selftest := run sharp game text on a real Vulkan devi
 HELP_DESCRIPTION_gpu-glyph-mutant := prove the GPU glyph cells kill a bound stale tile, a missing per-present count, and the removed VRAM, hard-edge, colour and Ace guards
 HELP_DESCRIPTION_ge-replay := run the graphics-engine replay selftest
 HELP_DESCRIPTION_ge-first-bad-draw-selftest := prove ge_replay --first-bad-draw finds the draw an executed Vulkan mutant changes (SKIPs without Vulkan)
+HELP_DESCRIPTION_ge-thread-replay-selftest := prove a replay with its lists on the GE thread leaves the same frame and VRAM (the Vulkan half SKIPs without Vulkan)
 HELP_DESCRIPTION_run := build and launch the current title runtime
 HELP_DESCRIPTION_run_elf := build the reference interpreter runner
 HELP_DESCRIPTION_vfpu_fuzz := build and run the VFPU differential fuzzer

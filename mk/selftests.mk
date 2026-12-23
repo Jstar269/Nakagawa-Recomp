@@ -1434,6 +1434,7 @@ native-core-tests: asset-index-selftest
 HIDDEN_WINDOW_TARGETS := \
 	ge-first-bad-draw-selftest \
 	ge-replay \
+	ge-thread-replay-selftest \
 	gpu-ace-selftest \
 	gpu-capture-selftest \
 	gpu-coherence-pcache-mutant \
@@ -2641,8 +2642,41 @@ gpu-selftest-status: $(GPU_SELFTEST_PREREQS)
 ge-replay: shader-verify $(RT_GE_O)
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections $(LDFLAGS) $(LD_GC_SECTIONS) \
 		-o $(BUILD_DIR)/ge_replay.exe \
-		src/rt/ge_replay.c src/rt/ge_capture.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
+		src/rt/ge_replay.c src/rt/ge_capture.c src/rt/ge_thread.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
 		$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS)
+
+# ge-thread-replay-selftest — ge_replay --ge-thread (#4276) on every generated capture (no game
+# data): each one replayed on one thread and then with its lists on the GE thread must run the same
+# runs and leave the same frame and the same 2 MiB of VRAM, through the software GE and then
+# through the Vulkan backend, which records and submits on the GE thread and is reset, read back
+# and shut down on the main one. The Vulkan half is a SKIP (GE_FBD_SKIP_STATUS) without a device.
+# hle-thread-selftest proves the order of what the guest sees; this proves the pictures.
+GE_THREAD_REPLAY_DIR = $(BUILD_DIR)/ge_thread_replay
+GE_THREAD_REPLAY_KINDS = basic overlap wide past narrow empty many deep stall
+ge-thread-replay-selftest: ge-replay
+	$(NK_REQUIRE_POSIX_SHELL)
+	@"$(PYTHON)" -c "from pathlib import Path; Path('$(GE_THREAD_REPLAY_DIR)').mkdir(parents=True, exist_ok=True)"
+	@for kind in $(GE_THREAD_REPLAY_KINDS); do \
+		$(BUILD_DIR)/ge_replay.exe --write-synthetic $(GE_THREAD_REPLAY_DIR)/$$kind.ngef $$kind > /dev/null || exit 1; done
+	@for backend in software vulkan; do \
+		for kind in $(GE_THREAD_REPLAY_KINDS); do \
+			for side in one two; do \
+				out=$(GE_THREAD_REPLAY_DIR)/$$kind-$$backend-$$side; result=0; \
+				if test $$side = two; then thread=--ge-thread; else thread=; fi; \
+				$(BUILD_DIR)/ge_replay.exe $(GE_THREAD_REPLAY_DIR)/$$kind.ngef --backend $$backend --repeat 3 --runs --digest $$thread \
+					--output $$out.ppm > $$out.log 2>&1 || result=$$?; \
+				if test $$result -eq 2 && test $$backend = vulkan && grep -Fq "Vulkan initialization failed" $$out.log; then \
+					cat $$out.log; echo "SKIP ge-thread-replay-selftest vulkan (no Vulkan device); the software half passed"; exit $(GE_FBD_SKIP_STATUS); fi; \
+				if test $$result -ne 0 || test "$$(grep -c '^GE_REPLAY_DIGEST ' $$out.log)" -ne 1; then \
+					cat $$out.log; echo "FAIL ge-thread-replay-selftest: $$kind did not replay on $$backend (side $$side, exit $$result)" >&2; exit 1; fi; \
+				grep -E '^GE_REPLAY_(RUN|DIGEST|STALLED) ' $$out.log > $$out.facts; \
+			done; \
+			base=$(GE_THREAD_REPLAY_DIR)/$$kind-$$backend; \
+			if ! cmp $$base-one.facts $$base-two.facts || ! cmp $$base-one.ppm $$base-two.ppm; then \
+				echo "FAIL ge-thread-replay-selftest: $$kind differs on $$backend with its lists on the GE thread" >&2; exit 1; fi; \
+		done; \
+		echo "ge-thread-replay-selftest: $(words $(GE_THREAD_REPLAY_KINDS)) captures leave the same runs, frame and VRAM on $$backend"; \
+	done
 
 # ge-first-bad-draw-selftest — ge_replay --first-bad-draw (#2141) on a generated capture (no game
 # data): the comparison rules without a GPU, NO_DIFFERENCE from the unchanged backend, then each
@@ -2774,7 +2808,7 @@ ge-first-bad-draw-selftest: ge-replay
 	@for m in 1 2; do \
 		bin=$(BUILD_DIR)/ge_replay_fbd_mutant$$m.exe; \
 		$(CC) $(CFLAGS) -DSR_GE_FBD_MUTANT=$$m -ffunction-sections -fdata-sections $(LDFLAGS) $(LD_GC_SECTIONS) \
-			-o $$bin src/rt/ge_replay.c src/rt/ge_capture.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
+			-o $$bin src/rt/ge_replay.c src/rt/ge_capture.c src/rt/ge_thread.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
 			$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS) || exit 1; \
 		for mode in linear bisect; do \
 			log=$(GE_FBD_DIR)/mutant$$m-$$mode.log; result=0; \
