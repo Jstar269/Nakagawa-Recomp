@@ -670,23 +670,28 @@ static void folder_move_subtest(void) {
         assert(mkdir(from, 0700) == 0);
         folder_move_file(staged);
         assert(nk_rename_noreplace_utf8(from, to) == 0);
-        assert(access(entry, F_OK) == 0 && access(from, F_OK) != 0);
+        assert(!nk_platform_path_missing(entry) && nk_platform_path_missing(from));
         /* Taken by a folder with a file in it, an empty folder, a link to nowhere and a file. */
         assert(mkdir(from, 0700) == 0);
-        assert(nk_rename_noreplace_utf8(from, to) == 1 && access(entry, F_OK) == 0);
+        assert(nk_rename_noreplace_utf8(from, to) == 1 && !nk_platform_path_missing(entry));
         assert(unlink(entry) == 0);
-        assert(nk_rename_noreplace_utf8(from, to) == 1 && access(from, F_OK) == 0);
+        assert(nk_rename_noreplace_utf8(from, to) == 1 && !nk_platform_path_missing(from));
         assert(rmdir(to) == 0 && symlink("nowhere", to) == 0);
         assert(nk_rename_noreplace_utf8(from, to) == 1 && unlink(to) == 0);
         folder_move_file(to);
         assert(nk_rename_noreplace_utf8(from, to) == 1 && unlink(to) == 0);
         assert(rmdir(from) == 0);
         assert(nk_rename_noreplace_utf8(from, to) == -1);   /* nothing to move */
+        /* A part of the new path is a file: a failure, not a taken name. */
+        assert(mkdir(from, 0700) == 0);
+        folder_move_file(to);
+        assert(nk_rename_noreplace_utf8(from, entry) == -1);
+        assert(unlink(to) == 0 && rmdir(from) == 0);
     }
 #if defined(__linux__) && defined(SYS_renameat2)
     folder_move_file(from);
     assert(nk_rename_noreplace_utf8(from, to) == -1);
-    assert(access(from, F_OK) == 0 && access(to, F_OK) != 0 && unlink(from) == 0);
+    assert(!nk_platform_path_missing(from) && nk_platform_path_missing(to) && unlink(from) == 0);
 #endif
     s_refuse_noreplace = false;
     assert(rmdir(root) == 0);

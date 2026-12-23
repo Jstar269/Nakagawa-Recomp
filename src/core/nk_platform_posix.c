@@ -113,12 +113,15 @@ int nk_rename_utf8(const char *from, const char *to) {
  * with something in it, so for a folder it keeps the promise of nk_rename_noreplace_utf8 even
  * when an entry appears between the check and the move. */
 static int rename_folder_noreplace(const char *from, const char *to) {
-    struct stat st;
-    if (lstat(from, &st) != 0 || !S_ISDIR(st.st_mode)) return -1;
-    if (lstat(to, &st) == 0) return 1;
-    if (errno != ENOENT) return -1;
+    uint64_t size;
+    if (nk_platform_inspect_entry(from, &size) != NK_ENTRY_DIRECTORY) return -1;
+    NkEntryKind there = nk_platform_inspect_entry(to, &size);
+    if (there == NK_ENTRY_UNKNOWN) return -1;
+    if (there != NK_ENTRY_MISSING) return 1;
     if (rename(from, to) == 0) return 0;
-    return errno == EEXIST || errno == ENOTEMPTY || errno == ENOTDIR ? 1 : -1;
+    if (errno == EEXIST || errno == ENOTEMPTY) return 1;
+    /* A file is there now, or a part of the path is a file and nothing can be there. */
+    return errno == ENOTDIR && !nk_platform_path_missing(to) ? 1 : -1;
 }
 
 int nk_rename_noreplace_utf8(const char *from, const char *to) {
