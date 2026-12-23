@@ -3706,20 +3706,12 @@ static void set_text_input_area(void) {
  * (AutoShowingScreenKeyboard, no physical keyboard): a start shows it and a stop hides it unless
  * the hint says no. */
 static int s_selftest_screen_keyboard;
-static bool selftest_screen_keyboard_allowed(void) {
+static void selftest_text_input_switched(int started) {
     const char *hint = SDL_GetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD);
-    return !hint || strcmp(hint, "0") != 0;
+    if (!hint || strcmp(hint, "0") != 0) s_selftest_screen_keyboard = started;
 }
-static bool selftest_start_text_input(SDL_Window *window) {
-    if (selftest_screen_keyboard_allowed()) s_selftest_screen_keyboard = 1;
-    return SDL_StartTextInput(window);
-}
-static bool selftest_stop_text_input(SDL_Window *window) {
-    if (selftest_screen_keyboard_allowed()) s_selftest_screen_keyboard = 0;
-    return SDL_StopTextInput(window);
-}
-#define SDL_StartTextInput selftest_start_text_input
-#define SDL_StopTextInput selftest_stop_text_input
+#else
+#define selftest_text_input_switched(started) ((void)0)
 #endif
 
 /* The text input for a claim (SDL3VK_TEXT_*). SDL reads the hint at each start and stop, and a
@@ -3731,21 +3723,19 @@ static void set_text_input_on_this_stack(void *arg) {
         (void)SDL_ResetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD);
         set_text_input_area();
         SDL_StartTextInput(s_win);
+        selftest_text_input_switched(1);
         return;
     }
     SDL_StopTextInput(s_win);   /* a screen keyboard the in-window keyboard opened goes too */
+    selftest_text_input_switched(0);
     if (mode == SDL3VK_TEXT_DIALOG) {
         (void)SDL_SetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD, "0");
         SDL_StartTextInput(s_win);
+        selftest_text_input_switched(1);
     } else {
         (void)SDL_ResetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD);
     }
 }
-
-#ifdef SR_VIDEOREC_SELFTEST
-#undef SDL_StartTextInput
-#undef SDL_StopTextInput
-#endif
 
 /* Start or stop the window's text input with the keyboard. Claiming also clears any queued
  * keys, so a keyboard opened now does not act on keys pressed before it. */
