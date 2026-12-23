@@ -9014,6 +9014,22 @@
       "reset": "one PRX launch; a Nakagawa Link restart before the next launch"
     },
     {
+      "id": "PSP-GE-FAMILY-002",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Built as case 215. No hardware run is cited.",
+      "group": "ge",
+      "source": "tests/fixtures/psp_oracle/probe_ge_sample.c",
+      "prx": "ge_family_edges.prx",
+      "apis": ["sceGeEdramGetAddr", "sceGeListEnQueue", "sceGeDrawSync", "sceGeBreak"],
+      "diagnostic_case_ids": ["ge-family-edges"],
+      "case_ids": ["ls-*", "rs-*", "cut-*", "nx-*", "vram-restore"],
+      "invariant": "Each cell is one display list, or two, of project-written words; its whole 64x32 buffer is recorded, every wait is bounded, and a cell the menu drew into is drawn again.",
+      "issues": [2808, 343, 5717, 5776, 5777],
+      "risk": "low; writes only video memory 0x100000 to 0x1027ff, which it saves and puts back; depth writes are off",
+      "reset": "one PRX launch; a Nakagawa Link restart before the next launch"
+    },
+    {
       "id": "PSP-CPU-EDGES-001",
       "status": "implemented",
       "hardware_evidence": "MEASURED",

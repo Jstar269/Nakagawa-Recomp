@@ -351,6 +351,10 @@ CASE_ID = 201
 # formats, swizzled, wide-index and DXT textures, the drawing area's edge and the depth planes.
 else ifeq ($(CASE),ge-family)
 CASE_ID = 210
+# 215: what the family cells left open (probe_ge_sample.c): the row steps of long sloped lines, a
+# drawing region that does not start at 0, flat triangles cut by the depth planes, PRIM type 7.
+else ifeq ($(CASE),ge-family-edges)
+CASE_ID = 215
 # 194: #3325's antialiased-line cells (probe_ge_aa_line.c, PSP-GE-AALINE-001): the coverage alpha
 # of an antialiased line pixel and where an antialiased textured line takes its texel from.
 else ifeq ($(CASE),ge-aa-line)
@@ -942,6 +946,9 @@ else ifeq ($(CASE),ge-overlap)
 TARGET = $(BUILD_DIR)/ge_overlap
 OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
 # The GE family cells: the same source as the sample-point cells, case 210.
+else ifeq ($(CASE),ge-family-edges)
+TARGET = $(BUILD_DIR)/ge_family_edges
+OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),ge-family)
 TARGET = $(BUILD_DIR)/ge_family
 OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o

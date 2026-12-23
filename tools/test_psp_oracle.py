@@ -4060,7 +4060,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201, 202, 203}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
-                         | {204, 206, 207, 208, 209, 210, 213},
+                         | {204, 206, 207, 208, 209, 210, 213, 215},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -20276,8 +20276,8 @@ class GeFamilyProbeTests(unittest.TestCase):
         fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
         cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
         cls.probe = probe_source(fixture / "probe_ge_sample.c")
-        start = cls.probe.index("#if PSP_ORACLE_CASE == GE_CASE_FAMILY\n\n")
-        cls.section = cls.probe[start:cls.probe.index("#endif /* GE_CASE_FAMILY */", start)]
+        start = cls.probe.index("#if PSP_ORACLE_CASE == GE_CASE_FAMILY || PSP_ORACLE_CASE == GE_CASE_FAMILY_EDGES\n")
+        cls.section = cls.probe[start:cls.probe.index("#else /* GE_CASE_FAMILY_EDGES */", start)]
 
     def test_route_registration_and_log(self) -> None:
         self.assertIn("else ifeq ($(CASE),ge-family)\nCASE_ID = 210\n", self.makefile)
@@ -20334,6 +20334,64 @@ class GeFamilyProbeTests(unittest.TestCase):
         self.assertEqual(depth, ["1e0000", "1c0000"])
         self.assertEqual(code.count("0x23000001u"), 2)
         self.assertLessEqual(max(int(offset, 16) for offset in depth) + 256 * 256 * 2, 0x200000)
+
+
+class GeFamilyEdgeProbeTests(unittest.TestCase):
+    """CASE=ge-family-edges (215, PSP-GE-FAMILY-002) in probe_ge_sample.c (#5717, #5776, #5777)."""
+
+    makefile: ClassVar[str]
+    probe: ClassVar[str]
+    section: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+        cls.probe = probe_source(fixture / "probe_ge_sample.c")
+        start = cls.probe.index("#else /* GE_CASE_FAMILY_EDGES */\n")
+        cls.section = cls.probe[start:cls.probe.index("#endif /* GE_CASE_FAMILY or GE_CASE_FAMILY_EDGES */", start)]
+
+    def test_route_registration_and_log(self) -> None:
+        self.assertIn("else ifeq ($(CASE),ge-family-edges)\nCASE_ID = 215\n", self.makefile)
+        self.assertIn("#define GE_CASE_FAMILY_EDGES 215\n", self.probe)
+        log = _campaign_host0_log_path(Path("/scratch"), "ge-family-edges").name
+        self.assertIn('#define HLE_CAMPAIGN_ID "ge-family-edges"\n#define HLE_TEST_ID "PSP-GE-FAMILY-002"\n'
+                      f'#define HLE_LOG "host0:/{log}"', self.probe)
+        self.assertEqual(_campaign_completeness_contract("ge-family-edges"), "strict-golden-sequence")
+
+    def test_stream_is_the_cell_table(self) -> None:
+        names = tuple(re.findall(r'\{"([a-z0-9-]+)", G2_', self.section))
+        self.assertEqual(names, parse_golden.GE_FAMILY_EDGE_CELLS)
+        self.assertEqual(len(set(names)), len(names))
+        self.assertIn(f"#define G2_CELL_COUNT {len(names)}u\n", self.section)
+        spec, counts = CAMPAIGN_PROBE_CASES["ge-family-edges"]
+        self.assertEqual(spec.ordered_cases[:6], tuple(f"ls-3760-up-{part}" for part in (
+            "draw", "m0", "m1", "m2", "m3", "px")))
+        self.assertEqual(spec.ordered_cases[-2:], ("vram-restore", "ge-family-edges-done"))
+        self.assertEqual((counts["nx-list-draw"], counts["nx-list-px"], counts["vram-restore"]), (14, 64, 2))
+
+    def test_every_other_line_is_the_one_before_it_from_the_other_end(self) -> None:
+        body = self.section[self.section.index("g2_lines[18][4] = {"):]
+        ends = [tuple(row.split(", ")) for row in re.findall(r"\{(-?[\d.]+f, [^{}]+)\}", body[:body.index("};")])]
+        self.assertEqual(len(ends), 18)
+        for there, back in zip(ends[::2], ends[1::2], strict=True):
+            self.assertEqual(there, back[2:] + back[:2])
+
+    def test_only_the_saved_block_is_written_and_every_wait_is_bounded(self) -> None:
+        code = _c_code(self.section)
+        self.assertEqual(set(re.findall(r"\b(sce\w+)\s*\(", code)), {
+            "sceGeListEnQueue", "sceGeDrawSync", "sceGeBreak", "sceKernelDcacheWritebackAll",
+            "sceKernelDelayThread", "sceKernelGetSystemTimeLow"})
+        self.assertEqual(code.count("while ("), 1)
+        self.assertIn("} while (r.idle && r.guard != 0u && attempts < GF_ATTEMPTS);", code)
+        run = _c_function_bodies(code)["hle_run"]
+        self.assertLess(run.index("s_gf_save[i] = fb[i];"), run.index("g2_draw("))
+        self.assertLess(run.index("g2_draw("), run.index("fb[i] = s_gf_save[i];"))
+        # No cell turns on a buffer the base state leaves off (depth writes, stencil, blending).
+        self.assertEqual(set(re.findall(r"G2_W\((0x[0-9a-f]+)", code)),
+                         {"0x04", "0x45", "0x4c", "0x50", "0x48", "0x01", "0x12", "0x0f", "0x0c"})
+        words = {word[:4] for word in re.findall(r"0x[0-9a-f]{8}u", code[code.index("g2_cells["):code.index("g2_lines[")])}
+        self.assertEqual(words, {"0x15", "0x1c"})
 
 
 class GeOverlapProbeTests(unittest.TestCase):
@@ -23562,6 +23620,7 @@ class Record20261015Tests(unittest.TestCase):
             ("cpu-edges", "PSP-CPU-EDGES-001", "MEASURED"),
             ("hle-hprm-keys", "PSP-HLE-HPRM-002", "MEASURED"),
             ("ge-family", "PSP-GE-FAMILY-001", "MEASURED"),
+            ("ge-family-edges", "PSP-GE-FAMILY-002", "NOT_RUN"),
             ("ge-raster-bounds", "PSP-GE-RASTER-002", "MEASURED"),
             ("ge-depth-round", "PSP-GE-RASTER-003", "MEASURED"),
             ("ge-depth-bounds", "PSP-GE-RASTER-004", "MEASURED"),

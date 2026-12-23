@@ -3727,6 +3727,27 @@ _register_campaign_probe(
     {**{case: (14 if case.endswith("-draw") else 16) for case in GE_FAMILY_CASES}, "vram-restore": 2},
 )
 
+# ge-family-edges (215, probe_ge_sample.c): what the family cells left open. Per cell of the g2_cells
+# table, in order, one `-draw` record (14 words), the 64x32 buffer as four `-mN` records of a nibble
+# per pixel and `-px`, 64 pixels of no vertex colour; then `vram-restore` (2 words).
+GE_FAMILY_EDGE_CELLS = (
+    "ls-3760-up", "ls-3760-up-b", "ls-1860-up", "ls-1860-up-b", "ls-960-up", "ls-960-up-b",
+    "ls-360-up", "ls-360-up-b", "ls-120-up", "ls-120-up-b", "ls-3760-dn", "ls-3760-dn-b",
+    "ls-58-up", "ls-58-up-b", "ls-steep", "ls-steep-b", "ls-steep-long", "ls-steep-long-b",
+    "rs-spr-0-0", "rs-spr-1-0", "rs-spr-0-1", "rs-spr-8-0", "rs-spr-0-4", "rs-spr-19-9",
+    "rs-spr-24-0", "rs-spr-0-10", "rs-full-8-0", "rs-full-0-4", "rs-full-19-9", "rs-tri-0-0",
+    "rs-tri-19-9", "cut-n-a", "cut-n-b", "cut-n-c", "cut-n-ab", "cut-n-bc", "cut-n-ca", "cut-f-a",
+    "cut-f-b", "cut-f-c", "cut-f-ab", "cut-f-bc", "cut-f-ca", "nx-plain", "nx-world", "nx-view",
+    "nx-centre", "nx-offset", "nx-shade", "nx-tscale", "nx-format", "nx-twice", "nx-tris", "nx-fan",
+    "nx-lines", "nx-sprite", "nx-sprite-world", "nx-list", "nx-to-through", "nx-to-xf",
+)
+GE_FAMILY_EDGE_CASES = tuple(case for cell in GE_FAMILY_EDGE_CELLS
+                             for case in (f"{cell}-draw", *(f"{cell}-m{i}" for i in range(4)), f"{cell}-px"))
+_register_campaign_probe(
+    "ge-family-edges", "PSP-GE-FAMILY-002",
+    {**{case: (14 if case.endswith("-draw") else 64) for case in GE_FAMILY_EDGE_CASES}, "vram-restore": 2},
+)
+
 # ge-clut-mip (154, probe_ge_sample.c): the #2031 GE multi-CLUT mip cells. Per cell of the
 # gc_cells table, in order: one `-draw` record (9 words) and the window's first row (`-r0`).
 GE_CLUT_MIP_FAMILIES = ("t8-off", "t8-on", "t8-on-b40", "t4-off", "t4-on", "t4-on-small",

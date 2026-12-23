@@ -125,6 +125,7 @@ PSP_HEAP_SIZE_KB(64);
 #define GE_CASE_SOLID_TRIANGLE 193
 #define GE_CASE_TRANSFER_MIRROR 201
 #define GE_CASE_FAMILY 210
+#define GE_CASE_FAMILY_EDGES 215
 
 #if PSP_ORACLE_CASE == GE_CASE_SAMPLE
 #define HLE_CAMPAIGN_ID "ge-sample"
@@ -184,6 +185,10 @@ static volatile int s_solid_restore_pending;
 #define HLE_TEST_ID "PSP-GE-XFER-MIRROR-001"
 #define HLE_LOG "host0:/ge_transfer_mirror_log.txt"
 static volatile int s_gx_pending;
+#elif PSP_ORACLE_CASE == GE_CASE_FAMILY_EDGES
+#define HLE_CAMPAIGN_ID "ge-family-edges"
+#define HLE_TEST_ID "PSP-GE-FAMILY-002"
+#define HLE_LOG "host0:/ge_family_edges_log.txt"
 #elif PSP_ORACLE_CASE == GE_CASE_FAMILY
 #define HLE_CAMPAIGN_ID "ge-family"
 #define HLE_TEST_ID "PSP-GE-FAMILY-001"
@@ -6123,7 +6128,7 @@ static int hle_run(void)
 #endif /* GE_CASE_TRANSFER_MIRROR */
 
 /* ------------------------------------------------------------------------- */
-#if PSP_ORACLE_CASE == GE_CASE_FAMILY
+#if PSP_ORACLE_CASE == GE_CASE_FAMILY || PSP_ORACLE_CASE == GE_CASE_FAMILY_EDGES
 
 /* ==== GE family cells (PSP-GE-FAMILY-001, #2808) ====
  * This block is carried byte for byte by tests/fixtures/psp_oracle/probe_ge_sample.c (the PSP
@@ -6655,7 +6660,6 @@ static uint8_t s_gf_vtx[GF_VTX_BYTES] __attribute__((aligned(64)));
 static uint8_t s_gf_idx[GF_IDX_BYTES] __attribute__((aligned(64)));
 static uint8_t s_gf_tex[GF_TEX_BYTES] __attribute__((aligned(64)));
 static uint8_t s_gf_clut[GF_CLUT_BYTES] __attribute__((aligned(64)));
-static uint32_t s_gf_win[GF_N];
 static uint32_t s_gf_save[GF_SAVE_WORDS];
 static PspGeContext s_gf_ctx;
 
@@ -6670,6 +6674,10 @@ static volatile uint32_t *gf_fb(void)
     const uint32_t vram = (uint32_t)(uintptr_t)sceGeEdramGetAddr();
     return (volatile uint32_t *)(uintptr_t)((vram | 0x40000000u) + GF_FB_OFFSET);
 }
+
+#if PSP_ORACLE_CASE == GE_CASE_FAMILY
+
+static uint32_t s_gf_win[GF_N];
 
 /* What one draw of a cell gave. */
 struct gf_result {
@@ -6813,7 +6821,387 @@ static int hle_run(void)
     return going;
 }
 
-#endif /* GE_CASE_FAMILY */
+#else /* GE_CASE_FAMILY_EDGES */
+
+/* ==== GE family edge cells (PSP-GE-FAMILY-002, #2808) ====
+ * Carried byte for byte by tests/fixtures/psp_oracle/probe_ge_sample.c (CASE=ge-family-edges) and
+ * tests/native/hle_thread_selftest.c, like the GE family cells above, whose base state, vertex writer,
+ * texture and 64x32 colour buffer it uses. The result is the whole buffer, which holds 0 before the list
+ * runs. The questions the first 95 cells left open: at which columns a long sloped line changes its row
+ * (#5777), what a drawing region that does not start at 0 does to a draw and which corner's colour a flat
+ * triangle keeps where the near or the far plane cuts it (#5717), and what a PRIM of type 7, which goes
+ * on with the last primitive, makes of the vertices before it when the state between the two changed
+ * (#5776). */
+
+enum { G2_LINE, G2_REGION, G2_CUT, G2_NEXT };
+
+/* arg: the g2_lines row; what a region cell draws (0 the textured 16x4 sprite of the first cells, 1 a
+   sprite of one colour over the buffer, 2 a triangle in transform mode); the corners past the plane (bits
+   0..2, bit 3: the far plane); the G2_N_* form. w: a command word after the base state, 0 for none. */
+struct g2_cell {
+    const char *name;
+    uint8_t kind, arg;
+    uint32_t w;
+};
+
+/* PLAIN to SHADE: a strip of four vertices, one state change, two more by type 7. */
+enum { G2_N_PLAIN, G2_N_WORLD, G2_N_VIEW, G2_N_CENTRE, G2_N_OFFSET, G2_N_SHADE,
+       G2_N_TSCALE,                        /* textured: the texture scale changes */
+       G2_N_FORMAT,                        /* the last two vertices have 565 colours */
+       G2_N_TWICE,                         /* two PRIMs of type 7 with one vertex each */
+       G2_N_TRIS, G2_N_FAN, G2_N_LINES, G2_N_SPRITE, G2_N_SPRITE_WORLD,
+       G2_N_LIST,                          /* the type 7 is the first PRIM of a second list */
+       G2_N_TO_THROUGH, G2_N_TO_XF };
+
+#define G2_CELL_COUNT 60u
+static const struct g2_cell g2_cells[G2_CELL_COUNT] = {
+    {"ls-3760-up", G2_LINE, 0, 0}, {"ls-3760-up-b", G2_LINE, 1, 0},
+    {"ls-1860-up", G2_LINE, 2, 0}, {"ls-1860-up-b", G2_LINE, 3, 0},
+    {"ls-960-up", G2_LINE, 4, 0}, {"ls-960-up-b", G2_LINE, 5, 0},
+    {"ls-360-up", G2_LINE, 6, 0}, {"ls-360-up-b", G2_LINE, 7, 0},
+    {"ls-120-up", G2_LINE, 8, 0}, {"ls-120-up-b", G2_LINE, 9, 0},
+    {"ls-3760-dn", G2_LINE, 10, 0}, {"ls-3760-dn-b", G2_LINE, 11, 0},
+    {"ls-58-up", G2_LINE, 12, 0}, {"ls-58-up-b", G2_LINE, 13, 0},
+    {"ls-steep", G2_LINE, 14, 0}, {"ls-steep-b", G2_LINE, 15, 0},
+    {"ls-steep-long", G2_LINE, 16, 0}, {"ls-steep-long-b", G2_LINE, 17, 0},
+    {"rs-spr-0-0", G2_REGION, 0, 0x15000000u}, {"rs-spr-1-0", G2_REGION, 0, 0x15000001u},
+    {"rs-spr-0-1", G2_REGION, 0, 0x15000400u}, {"rs-spr-8-0", G2_REGION, 0, 0x15000008u},
+    {"rs-spr-0-4", G2_REGION, 0, 0x15001000u}, {"rs-spr-19-9", G2_REGION, 0, 0x15002413u},
+    {"rs-spr-24-0", G2_REGION, 0, 0x15000018u}, {"rs-spr-0-10", G2_REGION, 0, 0x15002800u},
+    {"rs-full-8-0", G2_REGION, 1, 0x15000008u}, {"rs-full-0-4", G2_REGION, 1, 0x15001000u},
+    {"rs-full-19-9", G2_REGION, 1, 0x15002413u}, {"rs-tri-0-0", G2_REGION, 2, 0x15000000u},
+    {"rs-tri-19-9", G2_REGION, 2, 0x15002413u},
+    {"cut-n-a", G2_CUT, 1, 0x1c000001u}, {"cut-n-b", G2_CUT, 2, 0x1c000001u},
+    {"cut-n-c", G2_CUT, 4, 0x1c000001u}, {"cut-n-ab", G2_CUT, 3, 0x1c000001u},
+    {"cut-n-bc", G2_CUT, 6, 0x1c000001u}, {"cut-n-ca", G2_CUT, 5, 0x1c000001u},
+    {"cut-f-a", G2_CUT, 9, 0x1c000001u}, {"cut-f-b", G2_CUT, 10, 0x1c000001u},
+    {"cut-f-c", G2_CUT, 12, 0x1c000001u}, {"cut-f-ab", G2_CUT, 11, 0x1c000001u},
+    {"cut-f-bc", G2_CUT, 14, 0x1c000001u}, {"cut-f-ca", G2_CUT, 13, 0x1c000001u},
+    {"nx-plain", G2_NEXT, G2_N_PLAIN, 0}, {"nx-world", G2_NEXT, G2_N_WORLD, 0},
+    {"nx-view", G2_NEXT, G2_N_VIEW, 0}, {"nx-centre", G2_NEXT, G2_N_CENTRE, 0},
+    {"nx-offset", G2_NEXT, G2_N_OFFSET, 0}, {"nx-shade", G2_NEXT, G2_N_SHADE, 0},
+    {"nx-tscale", G2_NEXT, G2_N_TSCALE, 0}, {"nx-format", G2_NEXT, G2_N_FORMAT, 0},
+    {"nx-twice", G2_NEXT, G2_N_TWICE, 0}, {"nx-tris", G2_NEXT, G2_N_TRIS, 0},
+    {"nx-fan", G2_NEXT, G2_N_FAN, 0}, {"nx-lines", G2_NEXT, G2_N_LINES, 0},
+    {"nx-sprite", G2_NEXT, G2_N_SPRITE, 0}, {"nx-sprite-world", G2_NEXT, G2_N_SPRITE_WORLD, 0},
+    {"nx-list", G2_NEXT, G2_N_LIST, 0}, {"nx-to-through", G2_NEXT, G2_N_TO_THROUGH, 0},
+    {"nx-to-xf", G2_NEXT, G2_N_TO_XF, 0},
+};
+
+/* x and y of both ends, in buffer pixels; each odd row is the row before it from the other end. The
+   first is the first cells' ln-long-slope. */
+static const float g2_lines[18][4] = {
+    {-3700.0f, -64.5f, 60.0f, 10.7f}, {60.0f, 10.7f, -3700.0f, -64.5f},
+    {-1800.0f, -64.5f, 60.0f, 20.3f}, {60.0f, 20.3f, -1800.0f, -64.5f},
+    {-900.0f, -40.2f, 60.0f, 25.4f}, {60.0f, 25.4f, -900.0f, -40.2f},
+    {-300.0f, -20.6f, 60.0f, 27.1f}, {60.0f, 27.1f, -300.0f, -20.6f},
+    {-60.0f, 1.3f, 60.0f, 29.8f}, {60.0f, 29.8f, -60.0f, 1.3f},
+    {-3700.0f, 164.5f, 60.0f, 4.2f}, {60.0f, 4.2f, -3700.0f, 164.5f},
+    {2.0f, 3.3f, 60.0f, 28.6f}, {60.0f, 28.6f, 2.0f, 3.3f},
+    {10.3f, -100.0f, 50.9f, 30.0f}, {50.9f, 30.0f, 10.3f, -100.0f},
+    {-60.4f, -1900.0f, 40.2f, 30.0f}, {40.2f, 30.0f, -60.4f, -1900.0f},
+};
+
+/* The first cells' row whose base state the cell uses: transform mode, textured, the vertex type. Both
+   cells that change the mode start from transform mode, so that its matrices and viewport are set. */
+static struct gf_cell g2_base(const struct g2_cell *c)
+{
+    struct gf_cell b = {"", GF_K_PAIR, GF_XF, 0, 0, 0, GF_VC, {0}};
+    if ((c->kind == G2_REGION && c->arg == 0u) || (c->kind == G2_NEXT && c->arg == G2_N_TSCALE)) {
+        b.flags = c->kind == G2_REGION ? GF_TEX : GF_XF | GF_TEX;
+        b.tfmt = 3;
+        b.seed = 1;
+        b.vt = GF_VT;
+    } else if (c->kind == G2_REGION && c->arg == 1u) {
+        b.flags = 0;
+    }
+    if (c->kind == G2_LINE) {
+        b.w[0] = 0x45456f80u;            /* the buffer starts at x 3800 of the drawing area */
+        b.w[1] = 0x4c00ed80u;
+    } else {
+        b.w[0] = c->w;
+    }
+    return b;
+}
+
+/* The six corners of a G2_NEXT cell: a strip of columns 4, 20 and 36, rows 4 and 20. */
+static const float g2_corners[12] = {4.0f, 4.0f, 4.0f, 20.0f, 20.0f, 4.0f,
+                                     20.0f, 20.0f, 36.0f, 4.0f, 36.0f, 20.0f};
+#define G2_ALT 512u                     /* where the second form of those vertices starts */
+
+/* The vertices of the cell; returns the size of one. */
+static uint32_t g2_vertices(const struct g2_cell *c, uint8_t *out)
+{
+    const struct gf_cell b = g2_base(c);
+    uint32_t at = 0, size = 0;
+    if (c->kind == G2_LINE) {
+        const float *l = g2_lines[c->arg];
+        size = gf_vertex(&b, out, 0, 0.0f, 0.0f, gf_col(6), l[0], l[1], 0.0f);
+        (void)gf_vertex(&b, out, size, 0.0f, 0.0f, gf_col(6), l[2], l[3], 0.0f);
+    } else if (c->kind == G2_REGION && c->arg < 2u) {
+        const int all = c->arg == 1u;
+        size = gf_vertex(&b, out, 0, 0.0f, 0.0f, gf_col(6), all ? 0.0f : 16.0f, all ? 0.0f : 8.0f, 0.0f);
+        (void)gf_vertex(&b, out, size, 16.0f, 4.0f, gf_col(6), all ? 64.0f : 32.0f, all ? 32.0f : 12.0f,
+                        0.0f);
+    } else if (c->kind != G2_NEXT) {
+        static const float xy[6] = {2.0f, 2.0f, 60.0f, 2.0f, 2.0f, 30.0f};
+        const uint32_t past = c->kind == G2_CUT ? c->arg : 0u;
+        for (uint32_t k = 0; k < 3u; k++) {
+            const float z = ((past >> k) & 1u) == 0u ? 0.0f : (past & 8u) != 0u ? 2.0f : -2.0f;
+            at = gf_vertex(&b, out, at, 0.0f, 0.0f, gf_col(k), xy[2u * k], xy[2u * k + 1u], z);
+            size = k == 0u ? at : size;
+        }
+    } else {
+        struct gf_cell own = b, alt = b;
+        if (c->arg == G2_N_FORMAT) {
+            alt.vt = 0x190u;             /* 565 colour, float position */
+        } else if (c->arg == G2_N_TO_THROUGH) {
+            alt.flags = 0;
+        } else if (c->arg == G2_N_TO_XF) {
+            own.flags = 0;
+        }
+        for (uint32_t k = 0; k < 6u; k++) {
+            const float x = g2_corners[2u * k], y = g2_corners[2u * k + 1u];
+            at = gf_vertex(&own, out, at, (x - 4.0f) / 2.0f, (y - 4.0f) / 2.0f, gf_col(k), x, y, 0.0f);
+            size = k == 0u ? at : size;
+        }
+        at = G2_ALT;
+        for (uint32_t k = 0; k < 6u; k++) {
+            const uint32_t col = c->arg == G2_N_FORMAT ? 0x8410u : gf_col(k);
+            at = gf_vertex(&alt, out, at, 0.0f, 0.0f, col, g2_corners[2u * k], g2_corners[2u * k + 1u], 0.0f);
+        }
+    }
+    return size;
+}
+
+/* Display list `part` (0 or 1) of the cell for its vertices, texture and CLUT at these physical
+   addresses; returns the word count, 0 when the cell has no second list. */
+static uint32_t g2_list(const struct g2_cell *c, uint32_t part, uint32_t vtx, uint32_t tex, uint32_t clut,
+                        uint32_t *out)
+{
+    const struct gf_cell b = g2_base(c);
+    if (part != 0u && (c->kind != G2_NEXT || c->arg != G2_N_LIST)) {
+        return 0u;
+    }
+    uint32_t n = gf_list(&b, vtx, 0, tex, clut, out) - 3u;      /* up to its PRIM */
+    if (c->kind == G2_NEXT && c->arg == G2_N_TO_XF) {
+        out[n - 1u] |= 0x00800000u;                             /* its VTYPE: through mode first */
+    }
+    const uint32_t type = out[n - 1u], address = n - 2u;
+#define G2_W(cmd, data) (out[n++] = ((uint32_t)(cmd) << 24) | ((uint32_t)(data) & 0x00ffffffu))
+#define G2_PRIM(prim, count) G2_W(0x04, ((uint32_t)(prim) << 16) | (count))
+    if (c->kind == G2_LINE) {
+        G2_PRIM(1, 2);
+    } else if (c->kind == G2_REGION && c->arg < 2u) {
+        G2_PRIM(6, 2);
+    } else if (c->kind != G2_NEXT) {
+        G2_PRIM(3, 3);
+    } else if (part != 0u) {
+        out[address] = 0x01000000u | ((vtx + 64u) & 0x00ffffffu);     /* the fifth vertex, 16 bytes each */
+        G2_PRIM(7, 2);
+    } else {
+        const uint32_t form = c->arg;
+        const uint32_t sprite = form == G2_N_SPRITE || form == G2_N_SPRITE_WORLD;
+        if (sprite) {
+            G2_PRIM(6, 1);
+        } else {
+            G2_PRIM(form == G2_N_TRIS ? 3 : form == G2_N_FAN ? 5 : form == G2_N_LINES ? 2 : 4, 4);
+        }
+        if (form == G2_N_WORLD || form == G2_N_VIEW || form == G2_N_SPRITE_WORLD) {
+            const uint32_t matrix = form == G2_N_VIEW ? 0x3cu : 0x3au;
+            G2_W(matrix, 9);                                    /* 16 pixels to the right */
+            G2_W(matrix + 1u, gf_fbits(0.5f) >> 8);
+        } else if (form == G2_N_CENTRE) {
+            G2_W(0x45, gf_fbits(2064.0f) >> 8);
+        } else if (form == G2_N_OFFSET) {
+            G2_W(0x4c, (2048u - 48u) << 4);
+        } else if (form == G2_N_SHADE) {
+            G2_W(0x50, 1);
+        } else if (form == G2_N_TSCALE) {
+            G2_W(0x48, gf_fbits(0.5f) >> 8);
+        } else if (form == G2_N_FORMAT || form == G2_N_TO_THROUGH || form == G2_N_TO_XF) {
+            G2_W(0x01, vtx + G2_ALT + 64u);                     /* the fifth vertex of the second form */
+            G2_W(0x12, form == G2_N_FORMAT ? 0x190u : type ^ 0x00800000u);
+        }
+        if (sprite) {
+            G2_W(0x01, vtx + 48u);                              /* the fourth corner */
+            G2_PRIM(7, 1);
+        } else if (form == G2_N_TWICE) {
+            G2_PRIM(7, 1);
+            G2_PRIM(7, 1);
+        } else if (form != G2_N_LIST) {
+            G2_PRIM(7, 2);
+        }
+    }
+    G2_W(0x0f, 0);
+    G2_W(0x0c, 0);
+#undef G2_PRIM
+#undef G2_W
+    return n;
+}
+
+/* FNV-1a 64 over the whole buffer, each word little-endian. */
+static uint64_t g2_digest(const uint32_t *px)
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (uint32_t i = 0; i < GF_STRIDE * GF_ROWS; i++) {
+        for (uint32_t b = 0; b < 4u; b++) {
+            h ^= (px[i] >> (8u * b)) & 0xffu;
+            h *= 0x100000001b3ull;
+        }
+    }
+    return h;
+}
+/* ==== end of the GE family edge cells ==== */
+
+#define G2_PIXELS 64u               /* pixels of no vertex colour that a cell records */
+
+static uint32_t s_g2_list[GF_LIST_WORDS] __attribute__((aligned(64)));
+static uint32_t s_g2_px[GF_BLOCK_WORDS];
+
+struct g2_result {
+    int qid, qid2, draw_state, idle, reset_rc;
+    uint32_t elapsed, guard;
+};
+
+/* One draw of the whole buffer, as gf_attempt of the first cells: clear, queue one list or two, wait
+   (bounded) and read back. */
+static void g2_attempt(uint32_t second, struct g2_result *r)
+{
+    volatile uint32_t *fb = gf_fb();
+    memset(r, 0, sizeof(*r));
+    for (uint32_t i = 0; i < GF_SAVE_WORDS; i++) {
+        fb[i] = 0u;
+    }
+    __asm__ volatile("sync" ::: "memory");
+    PspGeListArgs args;
+    memset(&args, 0, sizeof(args));
+    args.size = sizeof(args);
+    args.context = &s_gf_ctx;
+    sceKernelDcacheWritebackAll();
+    const uint32_t t0 = sceKernelGetSystemTimeLow();
+    r->qid = sceGeListEnQueue(s_gf_list, NULL, -1, &args);
+    if (second != 0u && r->qid >= 0) {
+        r->qid2 = sceGeListEnQueue(s_g2_list, NULL, -1, &args);
+    }
+    for (unsigned i = 0; i < GF_WAIT_POLLS; i++) {
+        r->draw_state = sceGeDrawSync(1);
+        r->idle = r->draw_state == PSP_GE_LIST_DONE;
+        if (r->idle) {
+            break;
+        }
+        sceKernelDelayThread(GF_WAIT_POLL_US);
+    }
+    r->elapsed = sceKernelGetSystemTimeLow() - t0;
+    if (!r->idle) {
+        PspGeBreakParam param;
+        memset(&param, 0, sizeof(param));
+        r->reset_rc = sceGeBreak(1, &param);
+        for (unsigned i = 0; i < GF_WAIT_POLLS; i++) {
+            if (sceGeDrawSync(1) == PSP_GE_LIST_DONE) {
+                break;
+            }
+            sceKernelDelayThread(GF_WAIT_POLL_US);
+        }
+    }
+    for (uint32_t i = 0; i < GF_BLOCK_WORDS; i++) {
+        s_g2_px[i] = fb[i];
+    }
+    for (uint32_t i = GF_BLOCK_WORDS; i < GF_SAVE_WORDS; i++) {
+        r->guard += fb[i] != 0u;
+    }
+}
+
+/* One cell, then its records: `<cell>-draw` (both queue ids, the wait outcome, the digest of the buffer,
+   its lit pixels, the draws made and the guard words found written), `<cell>-m0..m3`, eight rows each: a
+   nibble per pixel, the leftmost in the low bits, 0 not drawn, 1 + k vertex colour k, 15 any other; and
+   `<cell>-px`, the first 64 pixels of class 15 in reading order. Returns 0 when a list did not end. */
+static int g2_draw(const struct g2_cell *c)
+{
+    static char row[48];
+    static uint32_t map[GF_BLOCK_WORDS / 8u];
+    static uint32_t other[G2_PIXELS];
+    struct g2_result r;
+    uint32_t attempts = 0u, lit = 0u, others = 0u;
+    hle_step(c->name);
+    const uint32_t size = g2_vertices(c, s_gf_vtx);
+    gf_bytes(1u, s_gf_tex, GF_TEX_BYTES);
+    const uint32_t words = g2_list(c, 0u, gf_phys(s_gf_vtx), gf_phys(s_gf_tex), gf_phys(s_gf_clut), s_gf_list);
+    const uint32_t second = g2_list(c, 1u, gf_phys(s_gf_vtx), gf_phys(s_gf_tex), gf_phys(s_gf_clut),
+                                    s_g2_list);
+    do {
+        g2_attempt(second, &r);
+        attempts++;
+    } while (r.idle && r.guard != 0u && attempts < GF_ATTEMPTS);
+    memset(map, 0, sizeof(map));
+    memset(other, 0, sizeof(other));
+    for (uint32_t i = 0; i < GF_BLOCK_WORDS; i++) {
+        uint32_t cls = s_g2_px[i] != 0u ? 15u : 0u;
+        for (uint32_t k = 0; k < 8u; k++) {
+            /* The alpha byte is the stencil, which no cell writes. */
+            cls = cls != 0u && ((s_g2_px[i] ^ gf_col(k)) & 0x00ffffffu) == 0u ? k + 1u : cls;
+        }
+        lit += cls != 0u;
+        if (cls == 15u && others < G2_PIXELS) {
+            other[others++] = s_g2_px[i];
+        }
+        map[i / 8u] |= cls << (4u * (i % 8u));
+    }
+    const uint64_t digest = g2_digest(s_g2_px);
+    const uint32_t draw[14] = {(uint32_t)r.qid, (uint32_t)r.qid2, (uint32_t)r.draw_state, r.elapsed,
+                               (uint32_t)r.idle, (uint32_t)r.reset_rc, words, second, (uint32_t)digest,
+                               (uint32_t)(digest >> 32), lit, size, attempts, r.guard};
+    snprintf(row, sizeof(row), "%s-draw", c->name);
+    hle_record(row, !r.idle ? "TIMEOUT" : r.qid < 0 || r.qid2 < 0 || r.guard != 0u ? "FAIL" : "PASS",
+               (uint32_t)r.qid, draw, 14);
+    for (uint32_t i = 0; i < 4u; i++) {
+        snprintf(row, sizeof(row), "%s-m%u", c->name, (unsigned int)i);
+        hle_record(row, "PASS", i, &map[64u * i], 64);
+    }
+    snprintf(row, sizeof(row), "%s-px", c->name);
+    hle_record(row, "PASS", others, other, G2_PIXELS);
+    return r.idle;
+}
+
+static int hle_run(void)
+{
+    volatile uint32_t *fb = gf_fb();
+    (void)gf_cells;     /* only the first cells' base state and helpers are used here */
+    (void)gf_indices;
+    (void)gf_vertices;
+    (void)gf_blocks;
+    (void)gf_dst;
+    (void)gf_digest;
+    hle_step("vram-save");
+    for (uint32_t i = 0; i < GF_SAVE_WORDS; i++) {
+        s_gf_save[i] = fb[i];
+    }
+    gf_bytes(30u, s_gf_clut, GF_CLUT_BYTES);
+    int going = 1;
+    for (uint32_t i = 0; i < G2_CELL_COUNT && going; i++) {
+        going = g2_draw(&g2_cells[i]);
+    }
+    hle_step("vram-restore");
+    /* An XMB frame between the copy and the check changes the block, as in g2_draw. */
+    uint32_t mismatches = 1u;
+    for (uint32_t attempt = 0; attempt < GF_ATTEMPTS && mismatches != 0u; attempt++) {
+        for (uint32_t i = 0; i < GF_SAVE_WORDS; i++) {
+            fb[i] = s_gf_save[i];
+        }
+        __asm__ volatile("sync" ::: "memory");
+        mismatches = 0u;
+        for (uint32_t i = 0; i < GF_SAVE_WORDS; i++) {
+            mismatches += fb[i] != s_gf_save[i];
+        }
+    }
+    const uint32_t restore[2] = {GF_SAVE_WORDS, mismatches};
+    hle_record("vram-restore", mismatches == 0u ? "PASS" : "FAIL", 0, restore, 2);
+    return going;
+}
+
+#endif /* GE_CASE_FAMILY or GE_CASE_FAMILY_EDGES */
+
+#endif /* the GE family cases */
 
 /* ------------------------------------------------------------------------- */
 
