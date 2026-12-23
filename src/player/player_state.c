@@ -12517,6 +12517,12 @@ void player_saves_test_fail_remove(unsigned nth) {
     s_saves_remove_calls = 0;
 }
 
+static int s_saves_aside_folder_error;
+
+void player_saves_test_fail_aside_folder(int os_error) {
+    s_saves_aside_folder_error = os_error;
+}
+
 static bool player_saves_remove_tree(const char *path) {
     if (s_saves_remove_fail_at != 0u && ++s_saves_remove_calls == s_saves_remove_fail_at) {
         return false;
@@ -14541,21 +14547,36 @@ typedef enum {
     PLAYER_SAVES_ASIDE_LEFT        /* the same, but a save could not go back (its moved is set) */
 } PlayerSavesAsideResult;
 
+/* Moves one save aside, making the folder it goes into. *drive_full: that failed because the
+   drive has no room, as for the folder (#5807). */
+static bool player_saves_move_aside(const PlayerSavesAside *item, bool *drive_full) {
+    char parent[NK_MAX_PATH * 2];
+    *drive_full = false;
+    if (!player_path_parent_folder(item->aside, parent, sizeof(parent))) return false;
+#if defined(NK_SAVES_TEST_SEAMS)
+    if (s_saves_aside_folder_error != 0) {
+        *drive_full = nk_platform_os_error_is_disk_full(s_saves_aside_folder_error);
+        return false;
+    }
+#endif
+    if (nk_platform_mkdir_p(parent)) {
+        if (!nk_platform_path_missing(item->aside)) return false;
+        if (player_saves_publish(item->live, item->aside) == 0) return true;
+    }
+    *drive_full = nk_platform_os_error_is_disk_full(nk_platform_last_os_error());
+    return false;
+}
+
 /* A removal deletes a title's saves together or not at all (#4947). A save a program has open
    cannot move, so all of them move aside before the first is deleted, and one that cannot
-   (*refused) sends the others back. The caller has backed them up. */
+   (*refused, and *drive_full as above) sends the others back. */
 static PlayerSavesAsideResult player_saves_set_aside(PlayerSavesAside *items, size_t count,
-                                                     size_t *refused) {
+                                                     size_t *refused, bool *drive_full) {
     size_t i;
     PlayerSavesAsideResult result = PLAYER_SAVES_ASIDE_PUT_BACK;
     for (i = 0; i < count; ++i) {
-        char parent[NK_MAX_PATH * 2];
         if (nk_platform_path_missing(items[i].live)) continue;
-        if (!player_path_parent_folder(items[i].aside, parent, sizeof(parent)) ||
-            !nk_platform_mkdir_p(parent) || !nk_platform_path_missing(items[i].aside) ||
-            player_saves_publish(items[i].live, items[i].aside) != 0) {
-            break;
-        }
+        if (!player_saves_move_aside(&items[i], drive_full)) break;
         items[i].moved = true;
     }
     if (i == count) return PLAYER_SAVES_ASIDE_ALL;
@@ -14640,6 +14661,7 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
     size_t refused = 0u;
     size_t named = 0u;
     bool units_left = false;
+    bool drive_full = false;
     bool ok = false;
     PlayerSavesAsideResult moved;
     *stayed_shared = 0u;
@@ -14685,7 +14707,7 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
         }
         ++count;
     }
-    moved = player_saves_set_aside(items, count, &refused);
+    moved = player_saves_set_aside(items, count, &refused, &drive_full);
     if (moved != PLAYER_SAVES_ASIDE_ALL) {
         for (size_t i = 0; i < on_stick; ++i) units_left = units_left || items[i].moved;
         if (units_left) player_saves_name_note(left, sizeof(left), &named, units_aside);
@@ -14696,6 +14718,10 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
         if (moved == PLAYER_SAVES_ASIDE_LEFT) {
             player_saves_error(error, error_size, "Not all saves could be deleted, so the game "
                                "wasn't removed. Some are now in %s.%s", left, backup_note);
+        } else if (drive_full) {
+            player_saves_error(error, error_size, "\"%s\" couldn't be moved aside, so nothing was "
+                               "removed. %s", player_saves_aside_name(&items[refused]),
+                               NK_UI_STR(REMOVE_NO_BACKUP_DRIVE_FULL));
         } else {
             player_saves_error(error, error_size, "\"%s\" couldn't be deleted, so nothing was "
                                "removed. Close programs that use it and try again.",

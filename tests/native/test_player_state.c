@@ -17039,6 +17039,34 @@ static void test_saves_ready_stick_removal_asks_when_no_backup_can_be_made(void)
         nk_platform_file_lock_release(&other);
         assert(stick_test_has_text(s.paths.stick, own_data, "own old"));
 
+        if (why == PLAYER_NO_BACKUP_DRIVE_FULL) {
+            /* The drive has no room for the folder the saves move into either: nothing goes, and
+               the message gives that reason. Any other reason keeps the usual message.
+               Failing before: it said to close programs that use the save. */
+#ifdef _WIN32
+            const int reasons[] = {ERROR_DISK_FULL, ERROR_ACCESS_DENIED};
+#else
+            const int reasons[] = {ENOSPC, EACCES};
+#endif
+            static const char *const says[] = {
+                "couldn't be moved aside, so nothing was removed. There isn't enough free space.",
+                "couldn't be deleted, so nothing was removed. Close programs that use it and try "
+                "again."
+            };
+            for (size_t r = 0; r < sizeof(says) / sizeof(says[0]); ++r) {
+                char expected[PLAYER_ERROR_DETAILS_MAX];
+                player_saves_test_fail_aside_folder(reasons[r]);
+                assert(!player_app_remove_game_and_data(
+                    s.app, 0, PLAYER_REMOVE_ALSO_SAVES | PLAYER_REMOVE_WITHOUT_BACKUP, error,
+                    sizeof(error)));
+                player_saves_test_fail_aside_folder(0);
+                snprintf(expected, sizeof(expected), "\"%s\" %s", strrchr(s.own, '/') + 1, says[r]);
+                assert(strcmp(error, expected) == 0);
+                assert(s.app->remove_ask.why == PLAYER_NO_BACKUP_NONE && s.app->game_count == 2);
+                assert(stick_test_has_text(s.paths.stick, own_data, "own old"));
+                assert(saves_test_entries_containing(s.f.saves_root, "-remove-") == 0u);
+            }
+        }
         assert(player_app_remove_game_and_data(
             s.app, 0, PLAYER_REMOVE_ALSO_SAVES | PLAYER_REMOVE_WITHOUT_BACKUP, error,
             sizeof(error)));
