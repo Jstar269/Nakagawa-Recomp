@@ -1749,7 +1749,31 @@ static uint32_t s_vbl_event_period_rem; /* 59.94 Hz event period carry, denomina
 /* The host's monotonic clock and precise sleep (SCHED_HOST_SDL3 at the includes says which). */
 #if SCHED_HOST_SDL3
 static uint64_t sched_host_clock_ns(void) { return SDL_GetTicksNS(); }
-static void sched_host_delay_ns(uint64_t ns) { SDL_DelayPrecise(ns); }
+
+/* SDL_DelayPrecise sleeps in 1 ms steps, learns from them how late this host wakes, and spins for
+ * the last part: about 15 sleeps for a VBLANK period, each a system call and a timer interrupt
+ * (#4668). Where s_host_long_sleep is set, one sleep covers all but the last SCHED_DELAY_END_NS and
+ * SDL_DelayPrecise does the rest: 3 sleeps.
+ *
+ * It is set on Linux and Android, once the host grants the scheduler's thread high priority.
+ * Measured on Linux 6.18 (x86-64), the 99th percentile of how late a wait ended: with every core
+ * busy at nice -10, 47 us against 25 us for the steps (5 ms waits), and on an idle host 114 us
+ * against 41 us (16.7 ms waits). At nice 0 with every core busy a long sleep ended over 1 ms late
+ * in 9 % of the waits, the steps in under 1 %, so without the priority the steps stay. No other
+ * host is measured, so the others keep them too. */
+enum { SCHED_DELAY_END_NS = 2000000 };
+static int s_host_long_sleep;
+
+static void sched_host_delay_ns(uint64_t ns) {
+    if (s_host_long_sleep && ns > SCHED_DELAY_END_NS + 1000000u) {
+        const uint64_t until = sched_host_clock_ns() + ns;
+        SDL_DelayNS(ns - SCHED_DELAY_END_NS);
+        const uint64_t now = sched_host_clock_ns();
+        if (now >= until) return;
+        ns = until - now;
+    }
+    SDL_DelayPrecise(ns);
+}
 #elif defined(_WIN32)
 /* No SDL3 on Windows: the performance counter, and Sleep, which counts whole milliseconds and
  * wakes on the system timer's tick, so the last millisecond yields the core until the deadline. */
@@ -4409,7 +4433,8 @@ static void sched_preempt_timer_rearm(void) { sched_preempt_timer_publish(1); }
  * and no rtkit), and which threads the raised thread creates later inherit. A host that
  * refuses keeps normal priority, and the first refusal is reported once, with its cause. */
 #if SCHED_HOST_SDL3
-static void sched_host_thread_raise(const char *which) {
+/* Returns 1 when the host granted it. */
+static int sched_host_thread_raise(const char *which) {
     static atomic_flag s_said = ATOMIC_FLAG_INIT;
     if (SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH)) {
 #if defined(__ANDROID__)
@@ -4421,17 +4446,18 @@ static void sched_host_thread_raise(const char *which) {
                 which, nice_now, errno ? ", read back failed" : "");
         fflush(stderr);
 #endif
-        return;
+        return 1;
     }
-    if (atomic_flag_test_and_set(&s_said)) return;
+    if (atomic_flag_test_and_set(&s_said)) return 0;
     fprintf(stderr, "sched: the host refused high priority for the %s thread (%s); on a busy host "
                     "a timed wake can come late\n", which, SDL_GetError());
     fflush(stderr);
+    return 0;
 }
 
 static int SDLCALL sched_preempt_timer_main(void *unused) {
     (void)unused;
-    sched_host_thread_raise("preemption timer");
+    (void)sched_host_thread_raise("preemption timer");
     SDL_LockMutex(s_preempt_timer_mutex);
     for (;;) {
         const uint64_t at = s_preempt_timer_at_ns;
@@ -4467,7 +4493,12 @@ void sched_preempt_timer_start(void) {
     pace_setup();
     if (!s_pace_on || s_preempt_timer_mode != SCHED_PREEMPT_TIMER_OFF) return;
 #if SCHED_HOST_SDL3
-    sched_host_thread_raise("scheduler");   /* the driver calls this on the scheduler's thread */
+    const int raised = sched_host_thread_raise("scheduler");   /* the driver calls this on the scheduler's thread */
+#if defined(__linux__)
+    s_host_long_sleep = raised;
+#else
+    (void)raised;
+#endif
     s_preempt_timer_mutex = SDL_CreateMutex();
     s_preempt_timer_cond = SDL_CreateCondition();
     SDL_Thread *thread = s_preempt_timer_mutex && s_preempt_timer_cond
