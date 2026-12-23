@@ -25,9 +25,9 @@ that an HLE NID routed to a generic success handler is always `unverified`.
 | Class | HLE NIDs | VFPU forms |
 | --- | ---: | ---: |
 | `hardware-measured` | 64 | 77 |
-| `ppsspp-derived` | 205 | 88 |
+| `ppsspp-derived` | 204 | 88 |
 | `game-route` | 0 | 0 |
-| `synthetic` | 432 | 187 |
+| `synthetic` | 433 | 187 |
 | `unverified` | 29 | 22 |
 | total | 730 | 374 |
 
@@ -448,7 +448,7 @@ a title that translates none has generated code unchanged.
 | `0x7591c7db` | `sceKernelSetCompiledSdkVersion` | kernel_memory | `synthetic` | registry evidence `tools/test_sdkver_c.py` |
 | `0x75ecd386` | `sceNetAdhocctlGetState` | network | `synthetic` | HLE selftest dispatch |
 | `0x769bebb6` | `sceMpegRingbufferQueryPackNum` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
-| `0x76f01aca` | `__sceSasSetKeyOn` | audio | `ppsspp-derived` | handler comment names PPSSPP |
+| `0x76f01aca` | `__sceSasSetKeyOn` | audio | `synthetic` | HLE selftest dispatch |
 | `0x773dd3a3` | `sceDisplayGetCurrentHcount` | display | `ppsspp-derived` | handler comment names PPSSPP |
 | `0x779103a0` | `sceIoRename` | io | `unverified` | no recorded evidence |
 | `0x779242a2` | `sceRtcConvertLocalTimeToUTC` | rtc | `synthetic` | HLE selftest dispatch |

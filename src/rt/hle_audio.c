@@ -1828,8 +1828,8 @@ static uint32_t h_SasGetEndFlag(CpuState *s) {
  * accepts it after a key-off and on a voice with no source, where a second one is refused too. A
  * refused call changes nothing, so a voice that plays plays on.
  * What a keyed voice does when the game then sets its source is not recorded: here a setter stops
- * the voice and lifts its key (sas_voice_clear_source), so a key-on after it starts the new source.
- * PPSSPP starts or continues the voice there instead (#5651). */
+ * the voice and lifts its key (sas_voice_clear_source), so a key-on after it starts the new source
+ * (#5651). */
 static uint32_t h_SasSetKeyOn(CpuState *s) {
     SasVoice *v; uint32_t e = sas_voice_for(A0, A1, &v);
     if (e) return e;
