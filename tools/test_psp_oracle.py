@@ -5185,6 +5185,8 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-HLE-IO-OPEN-001", "PSP-CPU-EDGES-001",
                 # The 2026-12-23 (UTC) hle-hprm-keys run of e8f96af26 (#5678, boot 358, XMB context).
                 "PSP-HLE-HPRM-002",
+                # The 2026-12-23 (UTC) hle-intr-order run of 6f5ee9fbc (#325, boot 363, XMB context).
+                "PSP-HLE-INTR-002",
             },
         )
         self.assertEqual(
@@ -23551,7 +23553,7 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-io-seek-edges", "PSP-HLE-IO-SEEK-002", "MEASURED"),
             ("hle-io-open-cells", "PSP-HLE-IO-OPEN-001", "MEASURED"),
             ("cpu-edges", "PSP-CPU-EDGES-001", "MEASURED"),
-            ("hle-intr-order", "PSP-HLE-INTR-002", "NOT_RUN"),
+            ("hle-intr-order", "PSP-HLE-INTR-002", "MEASURED"),
             ("hle-hprm-keys", "PSP-HLE-HPRM-002", "MEASURED"),
             ("ge-raster-bounds", "PSP-GE-RASTER-002", "MEASURED"),
             ("ge-depth-round", "PSP-GE-RASTER-003", "MEASURED"),

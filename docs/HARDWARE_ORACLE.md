@@ -1860,6 +1860,37 @@ One console is one data point; see §11. Nothing here closes issue #70
   - *`sceRegCloseRegistry`* returns `0x80082715` for a handle already closed and for the forged handle `0xffffffff`.
     That is not the `0x8008272E` that `sceRegGetKeysNum` gives a forged handle.
 
+- **PSP-3000 runs of `hle-intr-order` (2026-12-23 UTC)**: one PSP-3000, XMB context, system software 6.61
+  (operator-declared; PSPLink `pspver` reports 6.6.0), PSPLink v3.2.1, custom firmware ARK-5 5.2.0
+  (operator-declared), case 216 in `tests/fixtures/psp_oracle/probe_hle_issues.c`, each launch on a fresh boot after a
+  Nakagawa Link restart and the `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited). The cited launch is
+  boot 363 at `6f5ee9fbc` (`hle_intr_order.prx` sha256
+  `3933700e2e06c823283d9c56f9c7e9bf30f42e2e20ca38558528df12f2a67faf`): 38 records and the done record, all PASS,
+  acceptance-eligible with 0 blockers. Boots 361 and 362 at `e213860bb`, also eligible, gave the same order in every
+  pass but one: on boot 362 the thread woke 3.2 ms after its VBLANK, too late for the 3 ms alarm of
+  `mask-alarm-again-p2`, and the probe asked for a wrapped delay. That cell now uses 5 ms, and a pass that starts too
+  late is a FAIL record. The raw envelopes and host0 logs stay in the private run directories.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-23) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-INTR-002` | `vbl-register`, `free-*`, `mask-*`, `hold-*`, `vbl-release` | `hle-intr-order-done`; the game context; two alarms with the same due time; GE and other interrupts | MEASURED: 38 records and the done record, all PASS |
+
+  What it establishes (#325), in all three passes of each cell and on all three boots:
+  - *A VBLANK and an alarm that came due inside one `sceKernelCpuSuspendIntr` window:* the alarm's handler runs first
+    and the VBLANK's 60 to 130 us later, whether the alarm was due before the VBLANK or after it (18 of 18 windows).
+  - *Two timers that came due inside a window* run in the order of their due times, about 9 us apart: two alarms in
+    either order of setting them, and an alarm and a VTimer either way round.
+  - *The resume.* The first pending handler runs before the statement after `sceKernelCpuResumeIntr`.
+  - *An alarm that reschedules itself and fell behind* gets one call at the resume. Its other late calls follow about
+    215 us apart, and the interrupted thread runs in between. A call that is not late comes at its scheduled time.
+  - *Handlers do not nest.* An alarm due inside a 3 ms VBLANK handler, a VBLANK inside a 3 ms alarm handler and an
+    alarm inside another alarm's handler each run after that handler has returned, 70 to 220 us later.
+
+  Runtime comparison: `src/rt/sched.c` ran a VBLANK before every due alarm. At the resume of a window that owes a
+  VBLANK it now runs the due timers first (`test_alarms_of_a_masked_window_run_before_its_vblank` in
+  `tests/native/sched_selftest.c`). The other rows match it. Which of the two a PSP takes first when both come due
+  with interrupts enabled is a matter of time order there, and stays as it was here.
+
 - **PSP-3000 single-case run of `hle-io-seek-edges` (2026-11-11 UTC)**: one PSP-3000, XMB context, one launch on
   its own boot (boot 192) after the `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited). Firmware
   identity: console PSP-3000; system software 6.61 (operator-declared; `flash0:/vsh/etc/version.txt` read
@@ -4574,7 +4605,7 @@ not expected PSP values.
 | `hle-io-seek-edges` | `PSP-HLE-IO-SEEK-002` | `MEASURED` (2026-11-11, PSP-3000, boot 192, `1a5157e37`; 24 records) | #1380: flash0 SEEK_CUR and past-0x100000000 seeks, and Memory Stick open-flag and async-write cells on a probe-owned file. |
 | `hle-io-open-cells` | `PSP-HLE-IO-OPEN-001` | `MEASURED` (2026-12-22, PSP-3000, boots 335, 337 and 339, `f9cb9ff68` and `cd8d0a20f`; 83 records, three runs with the same results) | #2811: `ms0:` and `fatms0:` open flags, seeks past 4 GiB off `flash0:`, `sceIoIoctl` forms, async writes on read-only descriptors, and `flash0:` async seeks and other fonts. |
 | `hle-hprm-keys` | `PSP-HLE-HPRM-002` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 358, `e8f96af26`; 27 records) | #5678: `sceHprmPeekCurrentKey` and the two `sceHprm` latches with no remote plugged in, `scePowerTick`, the Mt19937 pair and `sceGeGetMtx`. |
-| `hle-intr-order` | `PSP-HLE-INTR-002` | `NOT_RUN` | Built cells for two interrupt sources at once (#325); no hardware result is claimed. |
+| `hle-intr-order` | `PSP-HLE-INTR-002` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 363, `6f5ee9fbc`; 39 records; boots 361 and 362 agree) | #325: two interrupt sources at once. After a masked window an alarm runs before the VBLANK and timers run by due time; handlers do not nest. |
 | `cpu-edges` | `PSP-CPU-EDGES-001` | `MEASURED` (2026-12-22, PSP-3000, boots 336, 338 and 340, `f9cb9ff68` and `cd8d0a20f`; 38 records, three runs) | #3915: `div`/`divu` edges, `sc` after a store, a syscall or a thread switch, `mtic` against Status.IE, the COP0 Count rate at 222 and 333 MHz, and `sceRegCloseRegistry` on closed and forged handles. |
 | `hle-nickname-limit` | `PSP-HLE-NICKNAME-001` | `MEASURED` (2026-11-08, PSP-3000, boot 155, `07e58170`; 16 records) | W-NET-1 (#2197): the owner_name key type and the nickname string call at eight buffer lengths; no value bytes. |
 | `vfpu-unmodeled` | `PSP-VFPU-UNMODELED-001` | `MEASURED` (2026-11-08, PSP-3000, boot 157, `d1d8558a`; 115 records; the PSP needed its watchdog afterwards) | #326: VFPU forms the runtime refuses (vcrs, vcmov imm3 7, control 255, VFPU9 widths). POWER RISK. |

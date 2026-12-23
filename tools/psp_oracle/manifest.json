@@ -9015,8 +9015,10 @@
     {
       "id": "PSP-HLE-INTR-002",
       "status": "implemented",
-      "hardware_evidence": "NOT_RUN",
-      "evidence_note": "Built as case 216. No hardware run is cited.",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+      "evidence_cases": ["vbl-register", "free-*", "mask-*", "hold-*", "vbl-release"],
+      "measurement_note": "Cited: one 2026-12-23 (UTC) PSP-3000 launch (system software 6.61, pspver recorded as 6.6.0; custom firmware ARK-5 5.2.0, operator-declared; PSPLink v3.2.1; boot 363, XMB context, after the transport-write preflight) of commit 6f5ee9fbc, case hle-intr-order: 38 records and the done record, all PASS, acceptance-eligible with 0 blockers. Boots 361 and 362 at e213860bb gave the same order in every pass but one whose alarm was set too late. After a masked window the due alarm runs before the VBLANK, timers run by due time, and handlers do not nest.",
       "group": "kernel",
       "source": "tests/fixtures/psp_oracle/probe_hle_issues.c",
       "prx": "hle_intr_order.prx",
