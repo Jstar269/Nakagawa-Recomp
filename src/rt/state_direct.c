@@ -85,6 +85,63 @@ static void finish_import(CpuState *s, uint32_t nid) {
     sr_hle_import_finish_restored(s, nid, sched_finish_parked_wait());
 }
 
+/* ---- a thread's host frames, as data --------------------------------------------------------- */
+
+static SrResumeStatus describe_thread(uint32_t uid, SrResumeFrame *frames, uint32_t capacity, uint32_t *count,
+                                      char *detail, size_t detail_cap) {
+    SrStateThreadPark park;
+    const char *why = "";
+    const SrResumeStatus status = sched_state_park(uid, &park, &why);
+    *count = 0u;
+    if (status != SR_RESUME_OK) {
+        snprintf(detail, detail_cap, "%s", why);
+        return status;
+    }
+    if (park.pending) {
+        memcpy(frames, park.pending, park.pending_count * sizeof *frames);   /* one a state held: it fits */
+        *count = park.pending_count;
+        return SR_RESUME_OK;
+    }
+    if (!park.in_import) return sr_resume_describe(park.stack, s_cpu, frames, capacity, count, detail, detail_cap);
+    if (!import_continues(park.nid, park.wait)) {
+        const char *name = hle_import_name(park.nid);
+        snprintf(detail, detail_cap, "inside %s (0x%08" PRIx32 "), which cannot be continued from data",
+                 name ? name : "an import", park.nid);
+        return SR_RESUME_NOT_PARKED;
+    }
+    return sr_resume_describe_import(park.stack, s_cpu, park.nid, frames, capacity, count, detail, detail_cap);
+}
+
+/* Check a loaded thread's frames against this build and against the thread itself: an import point
+ * names the import the thread waits in. Then give them to the scheduler. */
+static SrResumeStatus adopt_thread(const SrStateThreadRef *thread, const SrResumeFrame *frames, uint32_t count,
+                                   char *detail, size_t detail_cap) {
+    const SrResumeStatus status = sr_resume_validate(s_cpu, frames, count, detail, detail_cap);
+    if (status != SR_RESUME_OK) return status;
+    const SrResumeFrame *innermost = &frames[count - 1u];
+    const int in_import = innermost->kind == SR_RESUME_POINT_IMPORT;
+    if (in_import != thread->in_import ||
+        (in_import && (innermost->pc != thread->nid || !import_continues(thread->nid, thread->wait)))) {
+        snprintf(detail, detail_cap, "it waits in import 0x%08" PRIx32 ", its frames end at 0x%08" PRIx32,
+                 thread->nid, innermost->pc);
+        return SR_RESUME_NO_RESUME_POINT;
+    }
+    if (sched_state_attach(thread->uid, frames, count)) return SR_RESUME_OK;
+    snprintf(detail, detail_cap, "no host stack for it, or it has ended");
+    return SR_RESUME_BUSY;
+}
+
+static void resume_thread(CpuState *s, uint32_t uid, const SrResumeFrame *frames, uint32_t count) {
+    char detail[160] = "";
+    const SrResumeStatus status = dispatch_resume_from_host(s, frames, count, detail, sizeof detail);
+    if (status == SR_RESUME_OK) return;
+    /* adopt_thread checked these frames; a refusal now is a defect of the runtime. */
+    fprintf(stderr, "SEMANTIC_BOUNDARY: RESUME_FAULT: thread 0x%" PRIx32 " cannot resume: %s (%s)\n", uid,
+            sr_resume_status_name(status), detail);
+    fflush(stderr);
+    exit(1);
+}
+
 /* ---- the segments ----------------------------------------------------------------------------- */
 
 typedef struct {
@@ -178,9 +235,9 @@ static NkStateStatus frame_set_describe(FrameSet *set, char *detail, size_t deta
     for (uint32_t i = 0; i < set->count; i++) {
         char why[160] = "";
         if (!set->refs[i].has_frames) continue;
-        const SrResumeStatus status = sched_state_describe(set->refs[i].uid, import_continues, set->threads[i].frames,
-                                                           set->threads[i].capacity, &set->threads[i].count, why,
-                                                           sizeof why);
+        const SrResumeStatus status = describe_thread(set->refs[i].uid, set->threads[i].frames,
+                                                      set->threads[i].capacity, &set->threads[i].count, why,
+                                                      sizeof why);
         if (status == SR_RESUME_OK) continue;
         snprintf(detail, detail_cap, "thread 0x%" PRIx32 ": %s (%s)", set->refs[i].uid,
                  sr_resume_status_name(status), why);
@@ -208,8 +265,8 @@ static NkStateStatus frames_load(void *ctx, const uint8_t *payload, size_t len, 
         const uint32_t uid = s_frames.refs[i].uid, count = s_frames.threads[i].count;
         char why[160] = "";
         if (!s_frames.refs[i].has_frames && count == 0u) continue;
-        const SrResumeStatus adopted = sched_state_adopt(uid, import_continues, s_frames.threads[i].frames, count,
-                                                         why, sizeof why);
+        const SrResumeStatus adopted = adopt_thread(&s_frames.refs[i], s_frames.threads[i].frames, count, why,
+                                                    sizeof why);
         if (adopted == SR_RESUME_OK) continue;
         snprintf(detail, detail_cap, "thread 0x%" PRIx32 ": %s (%s)", uid, sr_resume_status_name(adopted), why);
         status = NKSTATE_SEGMENT_PAYLOAD;
@@ -251,8 +308,17 @@ static void save_refused(const char *reason, const char *detail) {
     fflush(stderr);
 }
 
+/* A run changed by an enhancement keeps state of its own (ace.h), which no segment holds. */
+static int authentic(char *detail, size_t cap) {
+    const char *what = g_ace_on ? "Ace Mode" : g_timing_package_on ? "a timing package" : NULL;
+    if (!what) return 1;
+    snprintf(detail, cap, "%s is on, and its state has no exporter", what);
+    return 0;
+}
+
 /* 1 when the program and the runtime hold nothing a state would miss, whatever the moment. */
 static int save_possible(char *detail, size_t cap) {
+    if (!authentic(detail, cap)) return 0;
     if (s_other_called) {
         const char *name = hle_import_name(s_other_nid);
         snprintf(detail, cap, "%s (0x%08" PRIx32 "), called at frame %" PRIu32 ": the state behind it has no exporter",
@@ -315,6 +381,11 @@ static void state_point(void) {
     if (s_pending) save_at_point();
 }
 
+/* The run ends with a request still waiting for its point: say so, never leave it silent. */
+static void state_exit(void) {
+    if (s_pending) save_refused(nkstate_status_name(NKSTATE_NOT_QUIET), "the run ended before a state could be taken");
+}
+
 /* ---- loading ------------------------------------------------------------------------------------ */
 
 static void load_refused(const char *reason, const char *detail) {
@@ -332,7 +403,8 @@ static int state_restore(void) {
     NkStateBuf file = {0};
     s_config.load_path = NULL;
     if (!path) return 0;
-    if (!ge_state_quiet(detail, sizeof detail) || !hle_ctrl_state_quiet(detail, sizeof detail))
+    if (!authentic(detail, sizeof detail) || !ge_state_quiet(detail, sizeof detail) ||
+        !hle_ctrl_state_quiet(detail, sizeof detail))
         load_refused(nkstate_status_name(NKSTATE_MISSING_EXPORTER), detail);
     const NkStateExpect expect = {&s_config.self, 1, k_exporters, EXPORTER_COUNT};
     NkStateStatus status = nkstate_read_file(path, &file, detail, sizeof detail);
@@ -352,7 +424,6 @@ void sr_direct_state_install(void) {
     if (!sr_direct_state_config(&s_config)) return;
     const char *why = sr_resume_body_count() == 0u
         ? "reason=no-resume-points frame=start detail=this program was not translated with codegen.py --state-resume"
-        : g_ace_on ? "reason=missing-exporter frame=start detail=Ace Mode is on, and its state has no exporter"
         : sr_stale_enabled()
         ? "reason=missing-exporter frame=start detail=stale-code detection is on, and its record has no exporter"
         : NULL;
@@ -363,9 +434,11 @@ void sr_direct_state_install(void) {
     }
     sr_hle_init();   /* before a load: the first import must find nothing left to set up */
     sr_resume_import = finish_import;
+    sr_sched_resume_thread = resume_thread;
     if (s_config.save_path) {
         sr_import_note = note_import;
         sr_sched_state_point = state_point;
+        (void)atexit(state_exit);
     }
     if (s_config.load_path) sr_sched_state_restore = state_restore;
 }

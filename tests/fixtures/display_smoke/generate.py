@@ -3598,17 +3598,18 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
              {"SR_LOADSTATE": str(state), "SR_DETERMINISTIC_SLICE_US": "500"}),
         ]
         # Programs and moments a state cannot hold: (what, settings, the refusal's reason and text).
-        frames = 90
         holds = [
             ("a semaphore", {"mode": DIRECT_MODE_SEMAPHORE}, "missing-exporter", "sceKernelCreateSema"),
             ("a wait in sceCtrlReadBufferPositive", {"mode": DIRECT_MODE_PAD_WAIT}, "not-quiet", "0x1f803938"),
             ("a stalled display list", {"mode": DIRECT_MODE_STALLED_LIST}, "not-quiet", "display list"),
             ("an input script", {"SR_PADSCRIPT": load("pad", b"5 0008 4\n")}, "missing-exporter", "input script"),
+            ("an enhanced run", {"SR_ACE": TIMING_ACE_LINE}, "missing-exporter", "Ace Mode"),
+            ("a run that ends first", {"mode": DIRECT_MODE_STALLED_LIST, "frames": 40}, "not-quiet", "the run ended"),
         ]
         try:
             loads = [pool.submit(_direct_run, build_dir, **{**on, **settings}) for _, _, settings in refusals]
-            saves = [pool.submit(_direct_run, build_dir, frames=frames, SR_SAVESTATE_DIR=str(folders["refused"]),
-                                 SR_SAVESTATE_AT="20", **{**on, **settings}) for _, settings, _, _ in holds]
+            asking = {**on, "frames": 90, "SR_SAVESTATE_DIR": str(folders["refused"]), "SR_SAVESTATE_AT": "20"}
+            saves = [pool.submit(_direct_run, build_dir, **{**asking, **settings}) for _, settings, _, _ in holds]
             for (what, reason, _), future in zip(refusals, loads, strict=True):
                 code, out = future.result()
                 need(code == 1 and f"DIRECTSTATE_LOAD_REFUSED reason={reason} " in out and "DISPLAY_SET_MODE" not in out,

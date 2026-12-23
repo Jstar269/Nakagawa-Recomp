@@ -82,7 +82,7 @@
     X("SR_DETERMINISTIC_SLICE_US", "number", "100", "sched.c", "Guest microseconds the deterministic clock charges per scheduler boundary; a value outside 1..100000 or not a number is rejected.") \
     X("SR_DEVELOPER_MODE", "flag-nonzero", "off", "gpu_sdl3vk/sdl3vk.c", "Marks a hand-started run as a developer run in the SDL3 Vulkan presenter.") \
     X("SR_DIALOG_UI", "string", "unset: shown only to a person at a visible window", "gui.c", "Whether the message dialog and the savedata list are shown in the game window and wait for an answer: 0 never, any other value also in a hidden or scripted run.") \
-    X("SR_DIRECT_STATE", "string", "empty (off)", "replay_checkpoint.c", "Developer switch (#2146): 1 makes SR_SAVESTATE_DIR, SR_SAVESTATE_AT, F2 and SR_LOADSTATE save and load the running guest itself, with no replay (state_direct.h); needs codegen.py --state-resume.") \
+    X("SR_DIRECT_STATE", "string", "empty (off)", "replay_checkpoint.c", "Developer switch (#2146): 1 makes the save-state variables save and load the running guest itself; needs codegen.py --state-resume (state_direct.h).") \
     X("SR_DISC_ID", "string", "unset", "cheats.c,gui.c,hle_display.c,replay_checkpoint.c,gpu_sdl3vk/ge_gpu.c", "Disc ID set by the launcher: pause overlay, screenshot names, texture pack and dump [games] checks, and the cheat file's _S sections.") \
     X("SR_DISPLOG", "flag-presence", "off", "guest_interp.c,recomp.c", "Logs each guest dispatch with target, source pc and return address to stderr.") \
     X("SR_DLGLOG", "flag-presence", "off", "debug.h,hle_utility.c,savedata.c", "Prints diagnostic lines to stderr for utility dialogs and savedata dialog calls.") \

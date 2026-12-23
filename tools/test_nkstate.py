@@ -314,9 +314,11 @@ class SaveStateWiringTest(unittest.TestCase):
         rt_srcs = self.RUNTIME_SOURCES_MK[self.RUNTIME_SOURCES_MK.index("RT_SRCS    :="):].split("\n\n", 1)[0]
         self.assertIn("src/rt/replay_checkpoint.c", rt_srcs)
         self.assertIn("src/rt/nkstate.c", rt_srcs)
+        self.assertIn("src/rt/state_direct.c", rt_srcs)
         cmake = self.CMAKE[self.CMAKE.index("set(NK_RUNTIME_SOURCES"):].split(")", 1)[0]
         self.assertIn("src/rt/replay_checkpoint.c", cmake)
         self.assertIn("src/rt/nkstate.c", cmake)
+        self.assertIn("src/rt/state_direct.c", cmake)
 
     def test_every_selftest_that_links_the_replay_links_the_container(self) -> None:
         # A link names its sources on its own lines, through a variable, or through the response
@@ -335,6 +337,43 @@ class SaveStateWiringTest(unittest.TestCase):
         recipe = SELFTESTS_MK[SELFTESTS_MK.index("nkstate-selftest: "):].split("\n\n", 1)[0]
         self.assertIn('-DSR_BUILD_ID=\\"$(NKSTATE_SELFTEST_BUILD_ID)\\"', recipe)
         self.assertIn("test_save_load();", SELFTEST_C)
+
+
+class DirectStateImportListTest(unittest.TestCase):
+    """Direct save states (#2146): the imports whose state a segment holds, ``src/rt/state_direct.c``.
+
+    A wrong NID there would let a state miss something without a word, so each one is the import its
+    comment names, and the route's guest calls only listed ones but for the one that must be refused.
+    """
+
+    SOURCE = (ROOT / "src" / "rt" / "state_direct.c").read_text(encoding="utf-8")
+    NAMES = dict(re.findall(r'\{(0x[0-9a-f]{8})u, "(\w+)"\}',
+                            (ROOT / "src" / "rt" / "nid_names.h").read_text(encoding="utf-8")))
+
+    def held(self) -> dict[str, str]:
+        table = self.SOURCE.split("k_held_imports[] = {", 1)[1].split("};", 1)[0]
+        return dict(re.findall(r"(0x[0-9a-f]{8})u, /\* (\w+) \*/", table))
+
+    def test_every_listed_nid_is_the_import_it_names(self) -> None:
+        held = self.held()
+        self.assertGreater(len(held), 20)
+        self.assertEqual(held, {nid: self.NAMES.get(nid) for nid in held})
+        self.assertEqual(len(re.findall(r"^    0x", self.SOURCE.split("k_held_imports[] = {", 1)[1].split("};", 1)[0],
+                                        re.MULTILINE)), len(held))
+
+    def test_a_wait_that_continues_from_data_is_a_listed_import(self) -> None:
+        body = self.SOURCE.split("static int import_continues(", 1)[1].split("\n}\n", 1)[0]
+        cases = dict(re.findall(r"case (0x[0-9a-f]{8})u: /\* (\w+) \*/", body))
+        self.assertEqual(sorted(cases.values()),
+                         ["sceDisplayWaitVblank", "sceDisplayWaitVblankStart", "sceKernelDelayThread"])
+        self.assertEqual(cases, {nid: self.held().get(nid) for nid in cases})
+
+    def test_the_guest_calls_one_import_a_state_does_not_hold(self) -> None:
+        generator = (ROOT / "tests" / "fixtures" / "display_smoke" / "generate.py").read_text(encoding="utf-8")
+        table = generator.split("DIRECT_IMPORTS = (", 1)[1].split("\n)\n", 1)[0]
+        called = {nid.lower(): name for name, nid in re.findall(r'\("(\w+)", (0x[0-9A-F]{8})\)', table)}
+        self.assertEqual(called, {nid: self.NAMES.get(nid) for nid in called})
+        self.assertEqual([name for nid, name in called.items() if nid not in self.held()], ["sceKernelCreateSema"])
 
 
 class CheckpointTest(unittest.TestCase):

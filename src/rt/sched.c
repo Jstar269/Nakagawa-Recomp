@@ -1632,10 +1632,7 @@ static void sched_vblank_block(void) {
      * delivered, so the caller waits for the next edge, a period more than it would have if that
      * edge had been delivered when it came due. The count reads no state the wait uses. */
     if (sr_perf_enabled) sr_perf_vblank_wait((uint32_t)(s_vblank_episodes_served - served_before));
-    /* Nothing is left to do after this block but to answer 0 (sched_finish_parked_wait). */
-    if (s_cur >= 0) s_tcb[s_cur].park_wait = SR_PARK_VBLANK;
     sched_block_on(VBLANK_WAIT_OBJ);
-    if (s_cur >= 0) s_tcb[s_cur].park_wait = SR_PARK_NONE;
 }
 
 /* sceDisplayWaitVblankStart: block until the NEXT vblank start edge, always. */
@@ -3268,24 +3265,18 @@ static void sched_turbo_advance_to_vblank(void) {
     scheduler_service_pending();
 }
 
+void (*sr_sched_resume_thread)(CpuState *s, uint32_t uid, const SrResumeFrame *frames, uint32_t count);
+
 /* The body of a thread a direct state restored: its host frames are made again from its resume
  * frames and it goes on from there, until the thread's entry returns as in dispatch_from_host. */
 static void sched_run_restored(TCB *t) {
-    char detail[160] = "";
     t->resume_pending = 0;
     if (t->yield_switched) {
         /* What sr_yield does when its own switch returns. */
         t->yield_switched = 0;
         s_pause_switch_from_yield = 0;
     }
-    const SrResumeStatus status = dispatch_resume_from_host(s_cpu, t->resume_frames, t->resume_count,
-                                                            detail, sizeof detail);
-    if (status == SR_RESUME_OK) return;
-    /* The load checked these frames (sched_state_adopt); a refusal now is a runtime defect. */
-    fprintf(stderr, "SEMANTIC_BOUNDARY: RESUME_FAULT: thread 0x%x cannot resume: %s (%s)\n", t->uid,
-            sr_resume_status_name(status), detail);
-    fflush(stderr);
-    exit(1);
+    sr_sched_resume_thread(s_cpu, t->uid, t->resume_frames, t->resume_count);
 }
 
 static void coro_body(void *param) {
@@ -5071,6 +5062,10 @@ void sched_state_walk(SrStateIo *io) {
     SR_STATE_FIELD(io, s_alarm_seq);
     SR_STATE_FIELD(io, s_wait_sequence);
     SR_STATE_FIELD(io, s_pause_switch_from_yield);
+    if (!io->failed && (s_stack_free_count < 0 || s_stack_free_count > SR_STACK_RANGE_MAX ||
+                        s_last_pick < -1 || s_last_pick >= MAXTHREADS || s_hold_expiry < -1 ||
+                        s_hold_expiry >= MAXTHREADS))
+        sr_state_fail(io, "a scheduler index is out of range");
 }
 
 uint32_t sched_state_threads(SrStateThreadRef *out) {
@@ -5082,65 +5077,45 @@ uint32_t sched_state_threads(SrStateThreadRef *out) {
         out[n].uid = t->uid;
         out[n].cpu = &t->saved;
         out[n].has_frames = t->started && t->state != TH_DORMANT;
+        out[n].in_import = t->import_active != 0;
+        out[n].nid = t->import_nid;
+        out[n].wait = (SrParkWait)t->park_wait;
         n++;
     }
     return n;
 }
 
-SrResumeStatus sched_state_describe(uint32_t uid, SrImportContinues continues,
-                                    SrResumeFrame *frames, uint32_t capacity, uint32_t *count,
-                                    char *detail, size_t detail_cap) {
+SrResumeStatus sched_state_park(uint32_t uid, SrStateThreadPark *out, const char **why_out) {
     TCB *t = tcb_by_uid(uid);
+    memset(out, 0, sizeof *out);
+    *why_out = "";
     if (t != NULL && t->resume_pending) {
         /* Restored and not run yet: its frames are still the ones it was given. */
-        if (t->resume_count > capacity) return SR_RESUME_TOO_MANY_FRAMES;
-        memcpy(frames, t->resume_frames, t->resume_count * sizeof *frames);
-        *count = t->resume_count;
+        out->pending = t->resume_frames;
+        out->pending_count = t->resume_count;
         return SR_RESUME_OK;
     }
     if (t == NULL || !t->started || t->coro == NULL || t->state == TH_DORMANT ||
         (int)(t - s_tcb) == s_cur || !t->import_active)
-        return sched_resume_describe(uid, frames, capacity, count, detail, detail_cap);
-    *count = 0u;
-    /* Inside an import: only a wait whose continuation is data, in an import that ends with it. */
-    if (!continues(t->import_nid, (SrParkWait)t->park_wait)) {
-        snprintf(detail, detail_cap, "thread 0x%" PRIx32 " is inside import 0x%08" PRIx32
-                 ", which cannot be continued from data", uid, t->import_nid);
-        return SR_RESUME_NOT_PARKED;
-    }
-    return sr_resume_describe_import(&t->aot_return_boundary_stack, s_cpu, t->import_nid, frames,
-                                     capacity, count, detail, detail_cap);
+        return sched_resume_switched_out(uid, &out->stack, why_out);
+    out->stack = &t->aot_return_boundary_stack;
+    out->in_import = 1;
+    out->nid = t->import_nid;
+    out->wait = (SrParkWait)t->park_wait;
+    return SR_RESUME_OK;
 }
 
-SrResumeStatus sched_state_adopt(uint32_t uid, SrImportContinues continues, const SrResumeFrame *frames,
-                                 uint32_t count, char *detail, size_t detail_cap) {
+int sched_state_attach(uint32_t uid, const SrResumeFrame *frames, uint32_t count) {
     TCB *t = tcb_by_uid(uid);
-    if (t == NULL || !t->started || t->state == TH_DORMANT || t->coro != NULL) {
-        snprintf(detail, detail_cap, "thread 0x%" PRIx32 " takes no frames", uid);
-        return SR_RESUME_BAD_FRAMES;
-    }
-    const SrResumeStatus status = sr_resume_validate(s_cpu, frames, count, detail, detail_cap);
-    if (status != SR_RESUME_OK) return status;
-    const SrResumeFrame *innermost = &frames[count - 1u];
-    const int in_import = innermost->kind == SR_RESUME_POINT_IMPORT;
-    if (in_import != (t->import_active != 0) ||
-        (in_import && (innermost->pc != t->import_nid ||
-                       !continues(t->import_nid, (SrParkWait)t->park_wait)))) {
-        snprintf(detail, detail_cap, "thread 0x%" PRIx32 " waits in import 0x%08" PRIx32
-                 ", its frames end at 0x%08" PRIx32, uid, t->import_nid, innermost->pc);
-        return SR_RESUME_NO_RESUME_POINT;
-    }
+    if (t == NULL || !t->started || t->state == TH_DORMANT || t->coro != NULL || count == 0u) return 0;
     t->resume_frames = (SrResumeFrame *)malloc(count * sizeof *frames);
     t->coro = t->resume_frames ? sr_coro_create(coro_body, t, SR_GUEST_CORO_STACK_SIZE) : NULL;
-    if (t->coro == NULL) {
-        snprintf(detail, detail_cap, "no host stack for thread 0x%" PRIx32, uid);
-        return SR_RESUME_BUSY;
-    }
+    if (t->coro == NULL) return 0;
     memcpy(t->resume_frames, frames, count * sizeof *frames);
     t->resume_count = count;
     t->resume_pending = 1;
     sr_host_stack_window_clear();   /* as sched_run does for a stack it makes */
-    return SR_RESUME_OK;
+    return 1;
 }
 
 /* PSP scheduling is strict-priority preemptive: the moment a higher-priority thread becomes
@@ -5332,7 +5307,11 @@ void sched_block_on(uint32_t obj) {
     t->pending_wait_kind = 0;
     t->wake_result_valid = 0;
     t->wake = SCHED_WAIT_FOREVER;     /* infinite: only sched_wake releases it */
+    /* A display wait has nothing left to do after this block but to answer 0, so a direct save
+     * state can finish it from data (sched_finish_parked_wait). */
+    if (obj == VBLANK_WAIT_OBJ) t->park_wait = SR_PARK_VBLANK;
     switch_to_scheduler();
+    t->park_wait = SR_PARK_NONE;
 }
 
 /* Block on obj, but also wake after usec of virtual time (a timed sema/event wait). Returns 1

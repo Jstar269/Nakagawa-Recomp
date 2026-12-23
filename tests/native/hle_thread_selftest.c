@@ -80400,6 +80400,10 @@ static char s_resume_park_other_detail[160];
 static SrResumeFrame s_resume_park_frames[4];
 static uint32_t s_resume_park_count;
 static char s_resume_park_detail[160];
+/* The same threads as a direct save state asks for them (state_direct.h, #2146). */
+static SrResumeStatus s_state_park_yield, s_state_park_wait, s_state_park_itself;
+static SrStateThreadPark s_state_yield, s_state_wait;
+static int s_state_quiet_while_running;
 
 static void resume_park_alarm_handler(CpuState *s) {
     /* Interrupt context, under the parking thread's own sr_yield: its point is named, and
@@ -80427,6 +80431,14 @@ static void resume_park_peer(CpuState *s) {
         s_resume_park_uid, s_resume_park_frames, 4u, &s_resume_park_count,
         s_resume_park_detail, sizeof s_resume_park_detail);
     s_resume_park_peer_itself = sched_resume_describe(sched_current_uid(), frames, 4u, &count, NULL, 0u);
+    {
+        SrStateThreadPark itself;
+        const char *why = "";
+        char quiet[96];
+        s_state_park_yield = sched_state_park(s_resume_park_uid, &s_state_yield, &why);
+        s_state_park_itself = sched_state_park(sched_current_uid(), &itself, &why);
+        s_state_quiet_while_running = sched_state_quiet(quiet, sizeof quiet);
+    }
     if (t != NULL) {
         /* The same records inside an import (a flag check: a thread at the yield's own
          * switch is in no import). */
@@ -80490,7 +80502,56 @@ static void resume_park_body(CpuState *s) {
         s_resume_park_other_switch = sched_resume_describe(
             s_resume_park_peer_uid, frames, 4u, &count,
             s_resume_park_other_detail, sizeof s_resume_park_other_detail);
+        const char *why = "";
+        s_state_park_wait = sched_state_park(s_resume_park_peer_uid, &s_state_wait, &why);
     }
+}
+
+/* The scheduler's walk (#2146) saves and loads through one list of fields: a load puts back what the
+ * save read, saves the same bytes again, and refuses a segment cut short or made under another
+ * clock setting. Called with no guest thread running and every thread ended. */
+static void check_scheduler_state_walk(void) {
+    char why[96] = "";
+    expect(sched_state_quiet(why, sizeof why), "direct state: a scheduler with nothing pending is quiet");
+    const uint32_t alarm = sched_alarm_set(1000u, RESUME_PARK_ALARM, 0u);
+    expect(!sched_state_quiet(why, sizeof why) && strstr(why, "alarm") != NULL,
+           "direct state: a pending alarm, which the walk leaves out, is named");
+    (void)sched_alarm_cancel(alarm);
+
+    SrStateIo saved = {0}, again = {0};
+    const uint64_t vtime = s_vtime_us, tick = s_tick;
+    const int threads = s_ntcb;
+    TCB first = s_tcb[0];
+    sched_state_walk(&saved);
+    expect(!saved.failed && saved.out_len > 0u, "direct state: the scheduler saves");
+    s_vtime_us += 12345u;
+    s_tick++;
+    s_ntcb = 0;
+    s_tcb[0].priority ^= 1;
+    s_tcb[0].wakeups += 3;
+    SrStateIo loaded = {.loading = 1, .in = saved.out, .in_len = saved.out_len};
+    sched_state_walk(&loaded);
+    expect(!loaded.failed && loaded.in_pos == saved.out_len, "direct state: the scheduler loads all of it");
+    expect(s_vtime_us == vtime && s_tick == tick && s_ntcb == threads && s_tcb[0].uid == first.uid &&
+               s_tcb[0].priority == first.priority && s_tcb[0].wakeups == first.wakeups &&
+               s_tcb[0].stack_base == first.stack_base,
+           "direct state: a load puts the clock and the threads back");
+    sched_state_walk(&again);
+    expect(again.out_len == saved.out_len && memcmp(again.out, saved.out, saved.out_len) == 0,
+           "direct state: a loaded scheduler saves the same bytes");
+
+    SrStateIo cut = {.loading = 1, .in = saved.out, .in_len = saved.out_len - 1u};
+    sched_state_walk(&cut);
+    expect(cut.failed && strstr(cut.why, "ends early") != NULL, "direct state: a segment cut short is refused");
+    const uint64_t slice = s_det_slice_us;
+    s_det_slice_us = slice + 1u;
+    SrStateIo other = {.loading = 1, .in = saved.out, .in_len = saved.out_len};
+    sched_state_walk(&other);
+    s_det_slice_us = slice;
+    expect(other.failed && strstr(other.why, "SR_DETERMINISTIC_SLICE_US") != NULL,
+           "direct state: a state made under another clock setting is refused by its name");
+    free(saved.out);
+    free(again.out);
 }
 
 static void test_resume_describe_from_the_scheduler(void) {
@@ -80517,6 +80578,11 @@ static void test_resume_describe_from_the_scheduler(void) {
     s_resume_park_peer_marked_in_wait = 1;
     s_resume_park_other_detail[0] = '\0';
     s_resume_park_count = 0u;
+    s_state_park_yield = s_state_park_wait = SR_RESUME_BAD_FRAMES;
+    s_state_park_itself = SR_RESUME_OK;
+    s_state_quiet_while_running = 1;
+    memset(&s_state_yield, 0, sizeof s_state_yield);
+    memset(&s_state_wait, 0, sizeof s_state_wait);
     memset(s_resume_park_frames, 0, sizeof s_resume_park_frames);
     s_resume_park_detail[0] = '\0';
     sr_test_register_guest_fn(RESUME_PARK_ENTRY, resume_park_body);
@@ -80562,6 +80628,14 @@ static void test_resume_describe_from_the_scheduler(void) {
     expect(s_resume_park_peer_waited, "resume describe: the peer's delay ended and it finished");
     expect(s_resume_park_in_import == SR_RESUME_NOT_PARKED,
            "resume describe: a thread inside an import is not parked");
+    expect(s_state_park_yield == SR_RESUME_OK && !s_state_yield.in_import && s_state_yield.stack != NULL,
+           "direct state: a thread at its yield's own switch gives its call records");
+    expect(s_state_park_wait == SR_RESUME_OK && s_state_wait.in_import && s_state_wait.stack != NULL &&
+               s_state_wait.nid == NID_SCE_KERNEL_DELAY_THREAD && s_state_wait.wait == SR_PARK_DELAY,
+           "direct state: a thread in sceKernelDelayThread gives its import and its wait");
+    expect(s_state_park_itself == SR_RESUME_NOT_PARKED && !s_state_quiet_while_running,
+           "direct state: the running thread is refused, and so is a state while it runs");
+    check_scheduler_state_walk();
     sr_aot_return_boundaries_reset();
     sr_test_guest_fn_reset();
 }

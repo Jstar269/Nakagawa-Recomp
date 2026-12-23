@@ -104,10 +104,20 @@ static inline void sr_state_bytes(SrStateIo *io, void *bytes, size_t len) {
 
 /* ---- the scheduler (sched.c) --------------------------------------------------------------- */
 
+/* The blocks whose continuation is data: after the wait nothing is left but an answer. */
+typedef enum SrParkWait {
+    SR_PARK_NONE = 0,
+    SR_PARK_VBLANK,   /* sched_wait_vblank_start, sched_wait_vblank */
+    SR_PARK_DELAY,    /* sched_delay_thread_current */
+} SrParkWait;
+
 typedef struct SrStateThreadRef {
     uint32_t uid;
     CpuState *cpu;     /* its registers while it is switched out */
     int has_frames;    /* it has started and not ended: a load needs its resume frames */
+    int in_import;     /* it waits inside import `nid`, in block `wait` (SrParkWait) */
+    uint32_t nid;
+    SrParkWait wait;
 } SrStateThreadRef;
 
 /* Called at the top of each pass of sched_run's loop, where no guest thread runs. NULL: nothing. */
@@ -122,21 +132,24 @@ void sched_state_walk(SrStateIo *io);
 /* The threads that exist, in table order; the count. `out` holds SR_STATE_MAX_THREADS. */
 #define SR_STATE_MAX_THREADS 128u
 uint32_t sched_state_threads(SrStateThreadRef *out);
-/* The resume frames of a switched-out thread that has started: parked by sr_yield
- * (sched_resume_describe), or waiting in an import that `continues` accepts for that wait. */
-typedef enum SrParkWait {
-    SR_PARK_NONE = 0,
-    SR_PARK_VBLANK,   /* sched_wait_vblank_start, sched_wait_vblank */
-    SR_PARK_DELAY,    /* sched_delay_thread_current */
-} SrParkWait;
-typedef int (*SrImportContinues)(uint32_t nid, SrParkWait wait);
-SrResumeStatus sched_state_describe(uint32_t uid, SrImportContinues continues,
-                                    SrResumeFrame *frames, uint32_t capacity, uint32_t *count,
-                                    char *detail, size_t detail_cap);
-/* After a load: check a thread's frames against this build and against the thread itself (an
- * import point names the import the thread waits in), and make its host stack. */
-SrResumeStatus sched_state_adopt(uint32_t uid, SrImportContinues continues, const SrResumeFrame *frames,
-                                 uint32_t count, char *detail, size_t detail_cap);
+/* Where a thread that has started and not ended is switched out. */
+typedef struct SrStateThreadPark {
+    const SrAotReturnBoundaryStack *stack; /* its call records, or NULL with `pending` */
+    int in_import;                         /* it waits inside import `nid`, in block `wait` */
+    uint32_t nid;
+    SrParkWait wait;
+    const SrResumeFrame *pending;          /* a load gave it these and it has not run since */
+    uint32_t pending_count;
+} SrStateThreadPark;
+/* SR_RESUME_OK for a thread inside an import or parked by sr_yield's own switch
+ * (sched_resume_switched_out); otherwise the refusal and why. */
+SrResumeStatus sched_state_park(uint32_t uid, SrStateThreadPark *out, const char **why_out);
+/* After a load: the frames a thread goes on from, checked by the caller, and a host stack for it.
+ * 0 when the thread takes none or no stack can be made. */
+int sched_state_attach(uint32_t uid, const SrResumeFrame *frames, uint32_t count);
+/* Runs a thread from the frames sched_state_attach gave it, on its own host stack; returns when the
+ * thread's entry returns. Set before the first attach. */
+extern void (*sr_sched_resume_thread)(CpuState *s, uint32_t uid, const SrResumeFrame *frames, uint32_t count);
 /* The current thread's data-only wait has ended: what sched_wait_* or sched_delay_* would return
  * to the import's handler, whose result it is. */
 uint32_t sched_finish_parked_wait(void);

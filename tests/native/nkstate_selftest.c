@@ -675,6 +675,51 @@ static void test_segment_payload_refusals(void) {
     nkstate_buf_free(&out);
 }
 
+/* ---- "PAGE": the guest arena, only its pages that hold anything ------------------------ */
+
+static void test_pages_segment(void) {
+    enum { PAGES = 5 };
+    static uint8_t src[PAGES * NKSTATE_PAGE_BYTES], dst[sizeof src], before[sizeof src];
+    const size_t entry = 4u + (size_t)NKSTATE_PAGE_BYTES;
+    NkStateBuf seg = {0}, back = {0};
+    char detail[256] = "";
+    memset(src, 0, sizeof src);
+    src[1u * NKSTATE_PAGE_BYTES] = 1u;                        /* a page's first byte */
+    src[4u * NKSTATE_PAGE_BYTES + NKSTATE_PAGE_BYTES - 1u] = 2u; /* the arena's last byte */
+    memset(dst, 0xA5, sizeof dst);
+    memcpy(before, dst, sizeof dst);
+    CHECK(nkstate_pages_save(src, sizeof src, &seg, detail, sizeof detail) == NKSTATE_OK, "pages save: %s", detail);
+    CHECK(seg.len == 12u + 2u * entry, "two held pages make a segment of %zu bytes", seg.len);
+
+    /* Every refusal comes before a byte is written. */
+    CHECK(nkstate_pages_load(dst, sizeof dst - NKSTATE_PAGE_BYTES, seg.data, seg.len, detail, sizeof detail) ==
+              NKSTATE_SEGMENT_PAYLOAD, "an arena of another size was loaded");
+    CHECK(nkstate_pages_load(dst, sizeof dst, seg.data, seg.len - 1u, detail, sizeof detail) ==
+              NKSTATE_SEGMENT_PAYLOAD, "a short segment was loaded");
+    CHECK(nkstate_pages_load(dst, sizeof dst, seg.data, 11u, detail, sizeof detail) == NKSTATE_SEGMENT_PAYLOAD,
+          "a segment with no whole header was loaded");
+    const uint8_t second = seg.data[12u + entry];
+    seg.data[12u + entry] = 1u;   /* the first held page again */
+    CHECK(nkstate_pages_load(dst, sizeof dst, seg.data, seg.len, detail, sizeof detail) == NKSTATE_SEGMENT_PAYLOAD,
+          "a page named twice was loaded");
+    seg.data[12u + entry] = PAGES;
+    CHECK(nkstate_pages_load(dst, sizeof dst, seg.data, seg.len, detail, sizeof detail) == NKSTATE_SEGMENT_PAYLOAD,
+          "a page past the arena was loaded");
+    seg.data[12u + entry] = second;
+    CHECK(memcmp(dst, before, sizeof dst) == 0, "a refused pages load wrote bytes");
+
+    /* A page the segment does not hold is zero, whatever was there. */
+    CHECK(nkstate_pages_load(dst, sizeof dst, seg.data, seg.len, detail, sizeof detail) == NKSTATE_OK,
+          "pages load: %s", detail);
+    CHECK(memcmp(src, dst, sizeof src) == 0, "the loaded arena differs");
+    CHECK(nkstate_pages_save(dst, sizeof dst, &back, detail, sizeof detail) == NKSTATE_OK && back.len == seg.len &&
+              memcmp(back.data, seg.data, seg.len) == 0, "the loaded arena saves back differently");
+    CHECK(nkstate_pages_save(src, sizeof src - 1u, &back, detail, sizeof detail) == NKSTATE_SEGMENT_PAYLOAD,
+          "an arena of a page and a part was saved");
+    nkstate_buf_free(&seg);
+    nkstate_buf_free(&back);
+}
+
 /* ---- "FRMS": resume frames are bound to the build that wrote them (#2172) ------------- */
 
 typedef struct {
@@ -2348,6 +2393,7 @@ int main(int argc, char **argv) {
     test_capture_refusals();
     test_capture_writes_required_first();
     test_segment_payload_refusals();
+    test_pages_segment();
     test_frames_segment();
     test_golden();
     test_checkpoints();
