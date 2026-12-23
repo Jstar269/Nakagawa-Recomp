@@ -5154,6 +5154,35 @@ static int sdl3vk_present_pacing_selftest(void) {
         ok = 0;
     }
 
+    /* The acquired image's last submission is another slot's (#5228): the present is shown without
+     * reaching the wait for that slot's fence, and leaves no acquired image or signalled semaphore,
+     * so more presents than there are images are shown after it. The armed IMAGE_WAIT step fails a
+     * present that waits; it stays armed when none does. */
+    int image_shown = 0, image_waits = 0, image_after = 0;
+    for (int k = 0; k < 60 && !image_shown && !s_renderer_terminal; k++) {
+        const VkFence other = s_frame[(s_frame_cursor + PRESENT_FRAMES - 1) % PRESENT_FRAMES].fence;
+        for (size_t i = 0; i < sizeof s_swap_img_fence / sizeof s_swap_img_fence[0]; i++)
+            s_swap_img_fence[i] = other;
+        s_pstep_fault = PSTEP_IMAGE_WAIT;
+        s_pstep_fault_result = VK_TIMEOUT;
+        image_shown = sdl3vk_present_rgba(px) == 1;
+        if (s_pstep_fault != PSTEP_IMAGE_WAIT) image_waits++;
+        s_pstep_fault = PSTEP_NONE;
+        s_pstep_fault_result = VK_SUCCESS;
+        if (!image_shown) SDL_DelayPrecise(period);
+    }
+    const int image_want = (int)s_swap_n + 1;
+    for (int k = 0; k < 60 && image_after < image_want && !s_renderer_terminal; k++) {
+        if (sdl3vk_present_rgba(px) == 1) image_after++;
+        else SDL_DelayPrecise(period);
+    }
+    if (!image_shown || image_waits || image_after != image_want) {
+        fprintf(stderr, "pacing: with the acquired image's last submission in another slot, the present was "
+                        "shown %d time(s), waited for that submission %d time(s), and %d present(s) followed "
+                        "(want 1, 0, %d)\n", image_shown, image_waits, image_after, image_want);
+        ok = 0;
+    }
+
     /* No-wait off: the present waits for the display and shows the frame. */
     sdl3vk_set_present_nowait(0);
     s_pace_test_busy = 1;

@@ -304,7 +304,9 @@ UNDEFINED-layout image and published a PPM under a `.png` name. It is gone. In i
   present never waits for the presentation engine (`sdl3vk_set_present_nowait`, set by
   `gui_present`). The present polls its frame slot's fence and acquires with timeout 0; when a
   FIFO (VSync) display still holds every image, or the frame slot's earlier submission is still
-  pending (under MAILBOX, a GPU frames behind), it returns `SDL3VK_PRESENT_DISPLAY_BUSY`. The
+  pending (under MAILBOX, a GPU frames behind), it returns `SDL3VK_PRESENT_DISPLAY_BUSY`. It does
+  not wait for the last submission that drew to the image it acquired either: the acquire
+  semaphore orders the new submission after it on the GPU (#5228). The
   window keeps the frame it has, and the guest's VBLANK clock goes on. These frames count as
   `vblanks.present_busy` in the perf JSON (apart from the output cap's `present_skips`), and
   shutdown prints how many there were, by cause. A frame not shown is not recorded either, so a
