@@ -2181,6 +2181,10 @@ static void player_update_poll(PlayerApp *app) {
             app->update.phase = PLAYER_UPDATE_IDLE;
         } else {
             app->update.error = job->error;
+            if (nk_update_error_distrusts_release(job->error.code)) {
+                snprintf(app->update.refused_tag, sizeof(app->update.refused_tag), "%s",
+                         job->release.tag);
+            }
             /* A download that changed, is gone or could not be checked is not one to unpack by
                hand: the page then has no folder to open. */
             if (job->kind == PLAYER_UPDATE_JOB_INSTALL &&
@@ -2200,6 +2204,7 @@ static void player_update_poll(PlayerApp *app) {
         player_dev_log_add(app, "update", "newest release %s; this is %s",
                            job->check.newest.tag, NK_PLAYER_VERSION);
     } else if (job->kind == PLAYER_UPDATE_JOB_DOWNLOAD) {
+        app->update.refused_tag[0] = '\0';
         snprintf(app->update.zip_path, sizeof(app->update.zip_path), "%s", job->zip_path);
         app->update.archive_identity = job->archive_identity;
         app->update.received_bytes = job->release.zip_size;
@@ -2812,10 +2817,7 @@ static void player_online_play_open_servers(PlayerApp *app) {
 
 static void player_update_open_release_page(PlayerApp *app) {
     const char *url = app->update.check.newest.page_url;
-    if (app->update.phase == PLAYER_UPDATE_FAILED &&
-        nk_update_error_distrusts_release(app->update.error.code)) {
-        return;   /* the page offers no such button then */
-    }
+    if (player_update_release_refused(&app->update)) return;   /* the page offers no such button */
     /* Only this repository's release pages, as the check verified. */
     if (!nk_update_is_release_page(url)) {
         return;

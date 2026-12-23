@@ -114,8 +114,9 @@ already are.
   [#2743](https://github.com/Jstar269/nakagawa-recomp/issues/2743).
 - A build without the keys, a release without a signature, and a signature that does not verify all fail
   closed: no download and a plain card. The card links to the release page, except when the signature is
-  wrong or made with an unknown key, or the file does not match its SHA-256: it then says not to download
-  the release by hand. The signed checksum names the ZIP, whose name
+  wrong or made with an unknown key, the file does not match its SHA-256, or the signed checksum and GitHub's
+  own disagree. After one of these four the player offers no release page for that release until a download of
+  it passes the check or the player is restarted; Download and Check again stay. The signed checksum names the ZIP, whose name
   carries the version, so an older signed checksum served for a newer release is refused. The ZIP itself carries no
   build-provenance attestation; the files in it do.
 

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import atexit
+import base64
 from contextlib import contextmanager, nullcontext
 import os
 import platform
@@ -2246,7 +2247,7 @@ def write_update_fixture(
     folder: Path, version: str = UPDATE_NEWER_VERSION, *, wrong_checksum: bool = False,
     missing_file: bool = False, signed: bool = True, bad_signature: bool = False,
     player_key: bool = True, signed_pq: bool = True, bad_signature_pq: bool = False,
-    player_key_pq: bool = True,
+    player_key_pq: bool = True, unknown_key: bool = False, digest_conflict: bool = False,
 ) -> None:
     """Synthetic GitHub answers for Check for updates, as the regression build's
     transport reads them from NK_UI_TEST_UPDATE_DIR: releases.json for
@@ -2260,7 +2261,9 @@ def write_update_fixture(
     signed_pq is False; bad_signature_pq signs other bytes). update_signing_key.pub
     and update_signing_key_pq.pub give the regression player those signers' public
     keys (unless player_key is False: a build with no keys; player_key_pq False
-    leaves out the second, which the player treats the same way)."""
+    leaves out the second, which the player treats the same way; unknown_key gives the
+    player another classic key). digest_conflict lists another SHA-256 for the release file,
+    as GitHub's own digest."""
     import gzip
     import io
     import tarfile
@@ -2307,7 +2310,14 @@ def write_update_fixture(
     signer = TestOnlyMinisigner()
     signer_pq = TestOnlyMinisigner2()
     if player_key:
-        (folder / "update_signing_key.pub").write_bytes(signer.public_file())
+        public = signer.public_file()
+        if unknown_key:
+            # The player's own key is then another one: the key ID follows the two algorithm bytes.
+            comment_line, key_line = public.decode("ascii").splitlines()
+            key = bytearray(base64.b64decode(key_line))
+            key[2] ^= 1
+            public = f"{comment_line}\n{base64.b64encode(key).decode('ascii')}\n".encode("ascii")
+        (folder / "update_signing_key.pub").write_bytes(public)
         if player_key_pq:
             (folder / "update_signing_key_pq.pub").write_bytes(signer_pq.public_file())
     comment = f"nakagawa-recomp {version} windows-x64 zip checksum"
@@ -2331,6 +2341,7 @@ def write_update_fixture(
         "body": "Second preview. Faster builds.",
         "assets": [
             {"name": name, "size": len(data), "state": "uploaded",
+             **({"digest": "sha256:" + "0" * 64} if digest_conflict else {}),
              "browser_download_url": f"{UPDATE_DOWNLOAD_PREFIX}{tag}/{name}"},
             {"name": f"{name}.sha256", "size": 105, "state": "uploaded",
              "browser_download_url": f"{UPDATE_DOWNLOAD_PREFIX}{tag}/{name}.sha256"},
@@ -9753,6 +9764,63 @@ class NativePlayerUiTests(unittest.TestCase):
                      UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/{UPDATE_PLATFORM_FILE}.sha256.minisig",
                      UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/{UPDATE_PLATFORM_FILE}.sha256.minisig2"],
                     "the release file is never requested")
+
+    # The four refusals after which the player offers no release page for that release.
+    UPDATE_REFUSALS = (
+        ({"bad_signature": True}, "UPDATE_SIGNATURE_INVALID"),
+        ({"unknown_key": True}, "UPDATE_SIGNATURE_UNKNOWN_KEY"),
+        ({"wrong_checksum": True}, "UPDATE_HASH_MISMATCH"),
+        ({"digest_conflict": True}, "UPDATE_CHECKSUM_CONFLICT"),
+    )
+    # A refused download, then Check again, which has the focus.
+    UPDATE_REFUSED_THEN_CHECKED = UPDATE_TO_DOWNLOAD + (
+        f"WAIT_UPDATE=failed,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=200", "KEY_RETURN",
+        f"WAIT_UPDATE=available,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=200")
+
+    def test_a_refused_release_found_again_offers_no_release_page(self) -> None:
+        """Check again finds the same release after each of the four refusals: Download has the
+        focus, the control beside it is Back, and nothing opens the release page."""
+        for fixture, code in self.UPDATE_REFUSALS:
+            with self.subTest(code=code):
+                run, steps, _ = self.update_run(
+                    "updates", self.UPDATE_REFUSED_THEN_CHECKED + ("KEY_RIGHT", "KEY_RETURN", "WAIT_MS=200"),
+                    fixture)
+                self.assertEqual([step["update"] for step in steps], ["available", "failed", "available"])
+                self.assertEqual(steps[1]["error"], code)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                focus = [frame["next_focus"] for frame in frames if frame["view"] == "updates"]
+                moves = [control for control, _ in itertools.groupby(focus)]
+                # PLAYER_UI_ID_UPDATE_DOWNLOAD, then PLAYER_UI_ID_SETTINGS_BACK beside it.
+                self.assertEqual(moves[-2:], [str(0x4523), str(0x4517)])
+                self.assertNotEqual(frames[-1]["view"], "updates", "Back leaves the page")
+                self.assertNotIn("open_url=", str(run["stdout"]))
+
+    def test_a_repaired_release_and_a_newer_one_offer_the_release_page_again(self) -> None:
+        """The same release, repaired, downloads and passes the check, and the release page is
+        offered for it again. A newer version found by Check again offers its own at once."""
+        page = "open_url=https://github.com/Jstar269/nakagawa-recomp/releases/tag/v"
+        with tempfile.TemporaryDirectory(prefix=".update-next-", dir=ROOT) as tmp:
+            write_update_fixture(Path(tmp))
+            run, steps, _ = self.update_run(
+                "updates", self.UPDATE_REFUSED_THEN_CHECKED + (
+                    "KEY_RETURN", f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=200",
+                    "KEY_ESCAPE", "WAIT_MS=200", "KEY_RETURN",
+                    f"WAIT_UPDATE=available,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=200",
+                    "KEY_RIGHT", "KEY_RETURN", "WAIT_MS=200"),
+                {"bad_signature": True}, env_extra={"NK_UI_TEST_UPDATE_NEXT_DIR": tmp})
+        self.assertEqual([step["update"] for step in steps],
+                         ["available", "failed", "available", "downloaded", "available"], run["stdout"])
+        self.assertIn(page + UPDATE_NEWER_VERSION, str(run["stdout"]))
+        major, minor, patch = (int(part) for part in UPDATE_NEWER_VERSION.split("-")[0].split("."))
+        newer = f"{major}.{minor}.{patch + 1}"
+        with tempfile.TemporaryDirectory(prefix=".update-next-", dir=ROOT) as tmp:
+            write_update_fixture(Path(tmp), newer)
+            run, steps, _ = self.update_run(
+                "updates", self.UPDATE_REFUSED_THEN_CHECKED + ("KEY_RIGHT", "KEY_RETURN", "WAIT_MS=200"),
+                {"bad_signature": True}, env_extra={"NK_UI_TEST_UPDATE_NEXT_DIR": tmp})
+        self.assertEqual(steps[-1]["newest"], f"v{newer}")
+        self.assertIn(page + newer, str(run["stdout"]))
 
     def test_update_install_checks_the_download_again(self) -> None:
         """A download that changed after it was checked is refused as one that never matched: no

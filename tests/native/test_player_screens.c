@@ -412,7 +412,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_SETTINGS_FONTS_DEVICE,
                FLOW_SETTINGS_UPDATES, FLOW_SETTINGS_UPDATE_FAILED,
                FLOW_SETTINGS_UPDATE_NO_KEY, FLOW_SETTINGS_UPDATE_REFUSED,
-               FLOW_SETTINGS_UPDATE_DISTRUSTED,
+               FLOW_SETTINGS_UPDATE_DISTRUSTED, FLOW_SETTINGS_UPDATE_AGAIN,
                FLOW_SETTINGS_ACCESSIBILITY, FLOW_SETTINGS_ACE, FLOW_SETTINGS_ACE_OFF,
                FLOW_SETTINGS_ACE_TITLE,
                FLOW_SETTINGS_REPORT, FLOW_SETTINGS_REPORT_NO_PYTHON, FLOW_SETTINGS_REFRESH,
@@ -639,7 +639,7 @@ static bool g_fonts_disc_added;
 static bool g_fonts_details;
 /* A failed import's message on the PSP fonts page, in place of the done one, when set. */
 static const char *g_fonts_failure;
-/* The three refused updates whose page never leads to the release page: the title, and the
+/* The four refused updates whose page never leads to the release page: the title, and the
    text the owner approved, word for word. FLOW_SETTINGS_UPDATE_DISTRUSTED shows
    g_update_distrusted, or the first. */
 typedef struct {
@@ -655,7 +655,10 @@ static const DistrustedUpdate k_distrusted[] = {
      "download it by hand. Try again later."},
     {"Signed with another key",
      "This update is signed with a key Nakagawa doesn't know, so it wasn't downloaded. Wait for news "
-     "from the project before you install it."}};
+     "from the project before you install it."},
+    {"Checksums disagree",
+     "The release's checksum file and GitHub's own checksum for the download don't match, so Nakagawa "
+     "didn't download it. Try again later."}};
 static const DistrustedUpdate *g_update_distrusted;
 static const char k_no_fonts_summary[] =
     "None of the 18 PSP fonts is your PSP's original yet, so games show a stand-in that looks different.";
@@ -707,7 +710,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
             ? PLAYER_UI_SETTINGS_PAGE_PROBLEM_REPORT
         : which == FLOW_SETTINGS_UPDATES || which == FLOW_SETTINGS_UPDATE_FAILED ||
           which == FLOW_SETTINGS_UPDATE_NO_KEY || which == FLOW_SETTINGS_UPDATE_REFUSED ||
-          which == FLOW_SETTINGS_UPDATE_DISTRUSTED
+          which == FLOW_SETTINGS_UPDATE_DISTRUSTED || which == FLOW_SETTINGS_UPDATE_AGAIN
             ? PLAYER_UI_SETTINGS_PAGE_UPDATES
         : PLAYER_UI_SETTINGS_PAGE_MAIN;
     settings.resolution = "2x (960x544)";
@@ -934,7 +937,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     }
     settings.current_version = "0.0.4";
     if (which == FLOW_SETTINGS_UPDATES || which == FLOW_SETTINGS_UPDATE_NO_KEY ||
-        which == FLOW_SETTINGS_UPDATE_REFUSED || which == FLOW_SETTINGS_UPDATE_DISTRUSTED) {
+        which == FLOW_SETTINGS_UPDATE_REFUSED || which == FLOW_SETTINGS_UPDATE_DISTRUSTED ||
+        which == FLOW_SETTINGS_UPDATE_AGAIN) {
         /* A newer pre-release with its Windows ZIP, as the check found it. */
         settings.update_step = PLAYER_UI_UPDATE_AVAILABLE;
         settings.update_version = "0.1.0";
@@ -971,8 +975,10 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         settings.update_error_title = NK_UI_STR(UPDATE_CHECKSUM_INVALID_TITLE);
         settings.update_error_message = NK_UI_STR(UPDATE_CHECKSUM_INVALID_BODY);
     }
+    /* The refused release, found again by Check again. */
+    if (which == FLOW_SETTINGS_UPDATE_AGAIN) settings.update_distrusted = true;
     if (which == FLOW_SETTINGS_UPDATE_DISTRUSTED) {
-        /* The release may not be the project's: the text says not to download it by hand. */
+        /* The release may not be the project's: no release page. */
         const DistrustedUpdate *state = g_update_distrusted ? g_update_distrusted : &k_distrusted[0];
         settings.update_step = PLAYER_UI_UPDATE_FAILED;
         settings.update_failed_step = PLAYER_UI_UPDATE_DOWNLOADING;
@@ -5221,6 +5227,8 @@ static void test_settings_pages(void) {
         {FLOW_SETTINGS_UPDATE_DISTRUSTED, PLAYER_UI_ID_UPDATE_CHECK,
          PLAYER_UI_SETTINGS_CHECK_UPDATES,
          "an update that may not be the project's offers Check again"},
+        {FLOW_SETTINGS_UPDATE_AGAIN, PLAYER_UI_ID_UPDATE_DOWNLOAD, PLAYER_UI_SETTINGS_DOWNLOAD_UPDATE,
+         "a refused release found again still offers Download"},
         {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_PROBLEM_REPORT,
          PLAYER_UI_SETTINGS_OPEN_PROBLEM_REPORT, "Problem report opens its page"},
         {FLOW_SETTINGS_REPORT, PLAYER_UI_ID_REPORT_CREATE, PLAYER_UI_SETTINGS_CREATE_REPORT,
@@ -5316,7 +5324,7 @@ static void test_settings_pages(void) {
                                      FLOW_SETTINGS_REMOVE, FLOW_SETTINGS_BUILD_CACHE,
                                      FLOW_SETTINGS_UPDATES, FLOW_SETTINGS_UPDATE_FAILED,
                                      FLOW_SETTINGS_UPDATE_NO_KEY, FLOW_SETTINGS_UPDATE_REFUSED,
-                                     FLOW_SETTINGS_UPDATE_DISTRUSTED,
+                                     FLOW_SETTINGS_UPDATE_DISTRUSTED, FLOW_SETTINGS_UPDATE_AGAIN,
                                      FLOW_SETTINGS_ACCESSIBILITY, FLOW_SETTINGS_ACE,
                                      FLOW_SETTINGS_ACE_OFF, FLOW_SETTINGS_ACE_TITLE,
                                      FLOW_SETTINGS_REPORT, FLOW_SETTINGS_REPORT_NO_PYTHON};
@@ -7003,12 +7011,17 @@ static void test_settings_pages(void) {
             CHECK(strcmp(k_distrusted[i].message,
                          i == 0u ? NK_UI_STR(UPDATE_SIGNATURE_INVALID_BODY)
                                  : i == 1u ? NK_UI_STR(UPDATE_HASH_MISMATCH_BODY)
-                                           : NK_UI_STR(UPDATE_SIGNATURE_UNKNOWN_KEY_BODY)) == 0 &&
+                                 : i == 2u ? NK_UI_STR(UPDATE_SIGNATURE_UNKNOWN_KEY_BODY)
+                                           : NK_UI_STR(UPDATE_CHECKSUM_CONFLICT_BODY)) == 0 &&
                       dump_holds_words(dump, k_distrusted[i].message),
                   "an update that may not be the project's shows its approved text whole");
         }
     }
     g_update_distrusted = NULL;
+    CHECK(flow_case_fits(FLOW_SETTINGS_UPDATE_AGAIN, 960, 540, dump, sizeof(dump)) &&
+              strstr(dump, "Version 0.1.0 is out.") != NULL && strstr(dump, "\"DOWNLOAD\"") != NULL &&
+              strstr(dump, "RELEASE PAGE") == NULL && strstr(dump, "releases/tag") == NULL,
+          "a refused release found again offers Download, no release page and no address");
 }
 
 /* Settings > PSP fonts requires a selected disc and an explicit action.
