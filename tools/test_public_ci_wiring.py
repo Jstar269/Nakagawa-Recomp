@@ -8423,6 +8423,32 @@ class ClusterFuzzLiteWiringTests(unittest.TestCase):
             with self.subTest(header=header):
                 self.assertIn(f"src/core/{header}", self._paths())
 
+    def test_a_pull_request_fuzzes_without_an_api_token(self) -> None:
+        """The action's artifact search can page without end and spend the hourly GITHUB_TOKEN budget
+        every workflow shares. A refused token ends each search at its first request. The runs that
+        save and extend the corpus keep the real one."""
+        block = "\n".join(_workflow_job_blocks("clusterfuzzlite.yml")["nk-json"])
+        step = _named_step(block, "Run changed-code fuzzing")
+
+        def value(name: str, event: str) -> object:
+            found = re.findall(rf"(?m)^ {{10}}{name}: \$\{{\{{ (.+) \}}\}}$", step)
+            self.assertEqual(len(found), 1, name)
+            return _actions_value(
+                found[0], {"github": {"event_name": event}, "secrets": {"GITHUB_TOKEN": "real-token"}})
+
+        for event, token, mode in (
+            # Not empty: an empty value could be read as an anonymous request, which is answered.
+            ("pull_request", "none", "code-change"),
+            ("schedule", "real-token", "batch"),
+            ("workflow_dispatch", "real-token", "batch"),
+        ):
+            with self.subTest(event=event):
+                self.assertEqual(value("github-token", event), token)
+                self.assertEqual(value("mode", event), mode)
+        # No other way in: the action reads the token from this input's environment variable.
+        self.assertNotRegex(step, r"(?m)^ {8}env:")
+        self.assertNotRegex(self.text, r"(?m)^\s*GITHUB_TOKEN:")
+
     def test_the_image_copies_only_the_fuzzed_inputs(self) -> None:
         """Docker uses the checkout as the build context, so `COPY .` bakes whatever a local
         working tree holds (build/, logs/, oracle/, place_game_here/, keys/) into an image
