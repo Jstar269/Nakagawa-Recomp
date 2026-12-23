@@ -40934,6 +40934,21 @@ int main(int argc, char **argv) {
             player_app_stop_game(rep);
             assert(raised && once && !rep->is_game_running);
 
+            /* It ends while that card is up: nobody asked for this stop, so the card then says
+               that the game didn't start, with Restart game. */
+            assert(player_app_launch_game(rep, 0));
+            rep->launch_time_ms = 20000;
+            native_test_make_unstoppable(&rep->launch_session.process, &real);
+            raised = !player_app_monitor_game_session(rep, 35000) &&
+                     strcmp(rep->last_error.error_code, "GAME_STOP_FAILED") == 0;
+            native_test_make_stoppable(&rep->launch_session.process, &real);
+            rep->launch_session.is_running = true;
+            nk_platform_terminate_process(&rep->launch_session.process);
+            assert(player_app_monitor_game_session(rep, 36000));
+            assert(raised && !rep->is_game_running && rep->active_view == VIEW_ERROR);
+            assert(strcmp(rep->last_error.error_code, "RUNTIME_START_TIMEOUT") == 0);
+            assert(strcmp(player_error_retry_label(&rep->last_error), "Restart game") == 0);
+
             /* With no process number the game never said it started (Android), so there is
                nothing to follow: the timeout ends the session as before. */
             assert(player_app_launch_game(rep, 0));
