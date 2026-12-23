@@ -853,7 +853,7 @@ static void test_schema_one_migration(void) {
     size_t rb = fread(readback, 1, sizeof(readback) - 1, f);
     fclose(f);
     readback[rb] = '\0';
-    assert(strstr(readback, "\"schema_version\": 7") != NULL);
+    assert(strstr(readback, "\"schema_version\": 6") != NULL);
     assert(strstr(readback, "\"per_title\"") != NULL);
 
     NkInputProfileFile reloaded;
@@ -2508,7 +2508,7 @@ static void test_keyboard_bindings(void) {
     size_t rb = fread(readback, 1, sizeof(readback) - 1, f);
     fclose(f);
     readback[rb] = '\0';
-    assert(strstr(readback, "\"schema_version\": 7") != NULL);
+    assert(strstr(readback, "\"schema_version\": 6") != NULL);
     assert(strstr(readback, "\"keyboard_bindings\"") != NULL);
     assert(strstr(readback, "\"kp_2\"") != NULL);
 
@@ -2736,7 +2736,7 @@ static void test_stick_keys(void) {
     size_t rb = fread(readback, 1, sizeof(readback) - 1, f);
     fclose(f);
     readback[rb] = '\0';
-    assert(strstr(readback, "\"schema_version\": 7") != NULL);
+    assert(strstr(readback, "\"schema_version\": 6") != NULL);
     {
         /* psp_bindings also names "hold", so look from the keyboard list on. */
         const char *kb = strstr(readback, "\"keyboard_bindings\"");
@@ -3177,14 +3177,16 @@ static void versioned_profile_case(const char *fixture, int version, int title_c
 
     assert(versioned_bytes_equal(path, original, original_size));
     assert(nk_input_profile_file_save(&doc, path, diag, sizeof(diag)) == NK_OK);
-    if (version < NK_INPUT_PROFILE_SCHEMA_VERSION) {
+    /* No fixture turns the touch pad off, so each is written as schema 6 (#5727). */
+    if (version < NK_INPUT_PROFILE_MOUSE_BUTTONS_SCHEMA_VERSION) {
         assert(versioned_bytes_equal(backup, original, original_size));
     } else {
         FILE *none = fopen(backup, "rb");
         assert(none == NULL);
     }
     char *saved = versioned_read(path);
-    snprintf(schema, sizeof(schema), "\"schema_version\": %d,", NK_INPUT_PROFILE_SCHEMA_VERSION);
+    snprintf(schema, sizeof(schema), "\"schema_version\": %d,",
+             NK_INPUT_PROFILE_MOUSE_BUTTONS_SCHEMA_VERSION);
     assert(saved != NULL && strstr(saved, schema) != NULL);
     free(saved);
     assert(nk_input_profile_file_load(&reloaded, path, diag, sizeof(diag)) == NK_OK);
@@ -3330,10 +3332,10 @@ static void test_mouse_aim(void) {
     /* A schema 4 file cannot carry aim (an older build would ignore it), and one with no
      * aim loads with aiming off. */
     {
-        const char *at = strstr(saved, "\"schema_version\": 7");
+        const char *at = strstr(saved, "\"schema_version\": 6");
         assert(at != NULL);
         snprintf(text, sizeof(text), "%.*s\"schema_version\": 4%s", (int)(at - saved), saved,
-                 at + strlen("\"schema_version\": 7"));
+                 at + strlen("\"schema_version\": 6"));
         assert(nk_input_profile_parse_json(&parsed, text, strlen(text), diag, sizeof(diag)) !=
                NK_OK);
         assert(strstr(diag, "aim") != NULL);
@@ -3567,7 +3569,7 @@ static void test_mouse_buttons(void) {
     fclose(file);
     saved[size] = '\0';
     remove(path);
-    assert(strstr(saved, "\"schema_version\": 7") != NULL);
+    assert(strstr(saved, "\"schema_version\": 6") != NULL);
     assert(strstr(saved, "\"mouse:left\"") != NULL && strstr(saved, "\"mouse:x1\"") != NULL);
     assert(nk_input_profile_parse_json(&parsed, saved, size, diag, sizeof(diag)) == NK_OK);
     assert(memcmp(parsed.psp_keys, profile.psp_keys, sizeof(profile.psp_keys)) == 0);
@@ -3576,9 +3578,9 @@ static void test_mouse_buttons(void) {
     /* A schema 5 file cannot name a mouse button: a build that knows none would refuse the
      * whole profile, so the button only exists from the schema that writes it. */
     {
-        const char *at = strstr(saved, "\"schema_version\": 7");
+        const char *at = strstr(saved, "\"schema_version\": 6");
         snprintf(text, sizeof(text), "%.*s\"schema_version\": 5%s", (int)(at - saved), saved,
-                 at + strlen("\"schema_version\": 7"));
+                 at + strlen("\"schema_version\": 6"));
         assert(nk_input_profile_parse_json(&parsed, text, strlen(text), diag, sizeof(diag)) !=
                NK_OK);
         assert(strstr(diag, "cannot carry mouse buttons (introduced in 6)") != NULL);
@@ -3598,10 +3600,10 @@ static void test_mouse_buttons(void) {
         saved[size] = '\0';
         remove(path);
         assert(nk_input_profile_parse_json(&from_six, saved, size, diag, sizeof(diag)) == NK_OK);
-        const char *at = strstr(saved, "\"schema_version\": 7");
+        const char *at = strstr(saved, "\"schema_version\": 6");
         assert(at != NULL);
         snprintf(text, sizeof(text), "%.*s\"schema_version\": 5%s", (int)(at - saved), saved,
-                 at + strlen("\"schema_version\": 7"));
+                 at + strlen("\"schema_version\": 6"));
         assert(nk_input_profile_parse_json(&parsed, text, strlen(text), diag, sizeof(diag)) == NK_OK);
         assert(memcmp(parsed.psp_keys, from_six.psp_keys, sizeof(parsed.psp_keys)) == 0);
         assert(memcmp(parsed.stick_keys, from_six.stick_keys, sizeof(parsed.stick_keys)) == 0);
@@ -3668,6 +3670,26 @@ static void test_touch_pad_schema(void) {
            NK_ERROR_NEWER_SCHEMA);
     assert(found == NK_INPUT_PROFILE_TOUCH_PAD_SCHEMA_VERSION);
     assert(versioned_bytes_equal(path, saved, size));
+
+    /* #5727: the pad on again, or off for no disc, needs nothing of schema 7. The same file is
+     * written as schema 6, which v0.0.3 and v0.0.4 read, over the schema 7 one and with no
+     * backup, since nothing is lost. Failing before: every save wrote schema 7. */
+    static NkInputProfileFile doc;
+    char backup[560];
+    snprintf(backup, sizeof(backup), "%s.v7.bak", path);
+    remove(backup);
+    nk_input_profile_file_init_default(&doc);
+    assert(nk_input_profile_file_set_title(&doc, "TEST80001", &def, diag, sizeof(diag)) == NK_OK);
+    assert(nk_input_profile_file_needs_schema(&doc) == 6);
+    assert(nk_input_profile_file_save(&doc, path, diag, sizeof(diag)) == NK_OK);
+    assert(nk_user_data_file_version(path, NK_INPUT_PROFILE_MAX_FILE_BYTES) == 6);
+    assert(!nk_platform_file_exists(backup));
+    /* One disc's pad off is enough to need schema 7. */
+    assert(nk_input_profile_file_set_title(&doc, "TEST80001", &off, diag, sizeof(diag)) == NK_OK);
+    assert(nk_input_profile_file_save(&doc, path, diag, sizeof(diag)) == NK_OK);
+    assert(nk_user_data_file_version(path, NK_INPUT_PROFILE_MAX_FILE_BYTES) == 7);
+    snprintf(backup, sizeof(backup), "%s.v6.bak", path);
+    remove(backup);
     remove(path);
     printf("[INPUT_PROFILE_TEST] Subtest 20 PASSED!\n");
 }
@@ -3707,7 +3729,7 @@ static void test_versioned_profile_files(void) {
         size_t text_size;
         char *text = versioned_read_contents(path, &text_size);
         assert(text != NULL);
-        char *version = strstr(text, "\"schema_version\": 7,");
+        char *version = strstr(text, "\"schema_version\": 6,");
         assert(version != NULL);
         version[strlen("\"schema_version\": ")] = '5';
         versioned_write_bytes(path, text, text_size);
@@ -3721,7 +3743,7 @@ static void test_versioned_profile_files(void) {
         assert(nk_input_profile_file_save(&doc, path, diag, sizeof(diag)) == NK_OK);
         assert(versioned_bytes_equal(backup, text, text_size));
         char *saved = versioned_read(path);
-        assert(saved != NULL && strstr(saved, "\"schema_version\": 7,") != NULL);
+        assert(saved != NULL && strstr(saved, "\"schema_version\": 6,") != NULL);
         assert(nk_input_profile_file_load(&reloaded, path, diag, sizeof(diag)) == NK_OK);
         assert(memcmp(&reloaded.global, &doc.global, sizeof(doc.global)) == 0);
         free(text);
@@ -3790,7 +3812,7 @@ static void test_versioned_profile_files(void) {
         assert(nk_input_profile_file_save(&doc, large_path, diag, sizeof(diag)) == NK_OK);
         assert(versioned_bytes_equal(large_backup, large, strlen(large)));
         char *replaced = versioned_read(large_path);
-        assert(replaced != NULL && strstr(replaced, "\"schema_version\": 7,") != NULL);
+        assert(replaced != NULL && strstr(replaced, "\"schema_version\": 6,") != NULL);
         free(replaced);
         free(large);
         remove(large_backup);
