@@ -4046,6 +4046,17 @@
       }
     },
     {
+      "path": "src/player/ui/player_ui_access.c",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "player_ui_access_2748_20261223",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
       "path": "src/player/ui/player_ui_art.c",
       "classification": "project_authored_attested",
       "evidence": {
