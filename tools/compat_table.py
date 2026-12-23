@@ -82,12 +82,6 @@ TIER_LABELS = {
 }
 VERIFICATION_COLUMNS = (disc_verify.VERIFIED_RETAIL, disc_verify.MODIFIED, disc_verify.UNKNOWN,
                         disc_verify.NOT_CHECKED)
-VERIFICATION_LABELS = {
-    disc_verify.VERIFIED_RETAIL: "Verified retail",
-    disc_verify.MODIFIED: "Unlisted copy",
-    disc_verify.UNKNOWN: "Unknown",
-    disc_verify.NOT_CHECKED: "Not checked",
-}
 BUILD_FAILURES = frozenset({"BUILD_FAILED", "TIMED_OUT", "NO_REPORT"})
 NOT_RUN_YET = frozenset({"PENDING", "RUNNING"})
 # The issue that owns each named cause. A cause not listed belongs to the end-to-end
@@ -298,7 +292,7 @@ def render_markdown(summary: dict[str, Any], date: str) -> str:
     else:
         lines += ["No Redump list was found for this run (neither the bundled list nor an import), "
                   "so every disc is **Not checked**.", ""]
-    header = "| Tier | " + " | ".join(VERIFICATION_LABELS[column] for column in VERIFICATION_COLUMNS)
+    header = "| Tier | " + " | ".join(disc_verify.TIER_LABELS[column] for column in VERIFICATION_COLUMNS)
     lines += ["The **Verified retail** column is the library's compatibility; unlisted and unknown "
               "images are counted beside it, apart.", ""]
     lines += [header + " | All |", "| :--- |" + " ---: |" * (len(VERIFICATION_COLUMNS) + 1)]

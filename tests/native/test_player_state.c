@@ -4241,6 +4241,24 @@ static void test_image_labels(void) {
            "their paths PASS\n");
 }
 
+/* The disc check's developer log lines since first, each without its "[disc check] <ID>: ",
+   joined by spaces. */
+static void disc_check_log_since(const PlayerApp *app, size_t first, const char *disc_id,
+                                 char *out, size_t out_size) {
+    char prefix[64];
+    size_t used = 0;
+    snprintf(prefix, sizeof(prefix), "[disc check] %s: ", disc_id);
+    out[0] = '\0';
+    for (size_t i = first; i < player_dev_log_count(app); i++) {
+        const char *line = player_dev_log_line(app, i);
+        assert(strncmp(line, prefix, strlen(prefix)) == 0);
+        int n = snprintf(out + used, out_size - used, "%s%s", used ? " " : "",
+                         line + strlen(prefix));
+        assert(n > 0 && (size_t)n < out_size - used);
+        used += (size_t)n;
+    }
+}
+
 static void test_disc_check_after_add(void) {
     printf("[PLAYER_STATE_TEST] Subtest: disc check after an add\n");
     char cache[512];
@@ -4381,6 +4399,26 @@ static void test_disc_check_after_add(void) {
     int translated_index = player_app_find_added_game(app, &translated);
     assert(translated_index >= 0 &&
            app->games[translated_index].disc_verification == NK_DISC_TIER_MODIFIED);
+
+    /* Checked again now that its disc ID is known, it is an unlisted copy. The developer
+       log holds the whole reason, the advice at its end included, and then the card's
+       label: no line calls the image modified (#5549). */
+    {
+        char logged[1024], expected[1024];
+        size_t first = player_dev_log_count(app);
+        assert(player_app_disc_check_queue(app, &app->games[translated_index]));
+        assert(player_app_disc_check_take(app, &item, &verified_elsewhere) && verified_elsewhere);
+        assert(nk_disc_verify_image(item.iso_path, data_root, NULL, item.disc_id,
+                                    verified_elsewhere, NULL, &check));
+        assert(check.tier == NK_DISC_TIER_MODIFIED);
+        player_app_disc_check_finish(app, &check);
+        disc_check_log_since(app, first, "TEST70021", logged, sizeof(logged));
+        snprintf(expected, sizeof(expected), "%s Unlisted copy", check.reason);
+        assert(strcmp(logged, expected) == 0);
+        assert(strstr(logged, "MODIFIED") == NULL && strstr(logged, "odified") == NULL);
+        translated_index = player_app_find_added_game(app, &translated);
+        assert(translated_index >= 0);
+    }
 
     /* Removing one card plans no folder (they are the disc ID's, and the other
        image uses them) and takes only its own record. */

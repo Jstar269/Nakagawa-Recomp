@@ -124,7 +124,8 @@ void __wrap_nk_platform_file_lock_release(NkFileLock *lock) {
 /* With NK_TEST_WRAP_SYNC the link also wraps nk_platform_sync_file and
    nk_platform_sync_dir (beside the malloc wrap) so one chosen flush can fail, as a full
    or failing drive makes it: each counter counts down the calls still to pass. When a
-   flush fails, s_sync_watch (a record's path) is looked at. */
+   flush fails, s_sync_watch (a record's path) is looked at. The folders flushed are kept
+   in s_sync_dirs, so a test sees which folder each flush was for. */
 #if defined(NK_TEST_WRAP_SYNC)
 bool __real_nk_platform_sync_file(FILE *f);
 bool __wrap_nk_platform_sync_file(FILE *f);
@@ -134,6 +135,8 @@ static long s_sync_file_fail_at = -1;
 static long s_sync_dir_fail_at = -1;
 static const char *s_sync_watch = NULL;
 static bool s_sync_watch_present = false;
+static char s_sync_dirs[2][NATIVE_TEST_PATH_MAX + 192];
+static size_t s_sync_dir_count = 0;
 static bool sync_fails(long *fail_at) {
     if (*fail_at < 0 || (*fail_at)-- != 0) return false;
     s_sync_watch_present = s_sync_watch && !nk_platform_path_missing(s_sync_watch);
@@ -143,6 +146,10 @@ bool __wrap_nk_platform_sync_file(FILE *f) {
     return !sync_fails(&s_sync_file_fail_at) && __real_nk_platform_sync_file(f);
 }
 bool __wrap_nk_platform_sync_dir(const char *dir) {
+    if (s_sync_dir_count < sizeof(s_sync_dirs) / sizeof(s_sync_dirs[0])) {
+        snprintf(s_sync_dirs[s_sync_dir_count], sizeof(s_sync_dirs[0]), "%s", dir);
+    }
+    s_sync_dir_count++;
     return !sync_fails(&s_sync_dir_fail_at) && __real_nk_platform_sync_dir(dir);
 }
 #endif
@@ -3152,8 +3159,16 @@ static void test_import_flush_failure(void) {
         snprintf(name, sizeof(name), "%s.iso.part", identity);
         expanded_path(ref, sizeof(ref), root, name);
         CHECK(nk_platform_path_missing(ref));
-        /* The same file imports once the drive takes it. */
+        /* The same file imports once the drive takes it. Both folder flushes are for the
+           folder the image went to, before the records and after them. */
+        s_sync_dir_count = 0;
         CHECK(nk_disc_import(src, root, NULL, &result, &status) && !result.reused);
+        CHECK(s_sync_dir_count == 2);
+        for (size_t d = 0; d < 2; d++) {
+            size_t len = strlen(s_sync_dirs[d]);
+            CHECK(len > 0 && strncmp(result.iso_path, s_sync_dirs[d], len) == 0 &&
+                  strrchr(result.iso_path, nk_platform_path_separator()) == result.iso_path + len);
+        }
         CHECK(file_equals(result.iso_path, g_iso, ISO_BYTES));
     }
     free(image.data);

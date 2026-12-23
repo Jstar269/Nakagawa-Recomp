@@ -1348,8 +1348,30 @@ static void player_disc_check_record(PlayerApp *app, const PlayerDiscCheckItem *
                  "A disc check could not be saved");
         return;
     }
+    /* The card's label, not the stored name: MODIFIED would call a store copy modified. */
+    const char *label = player_disc_tier_badge(updated.disc_verification);
     player_dev_log_add(app, "disc check", "%s: %s", item->disc_id,
-                       nk_disc_tier_name((NkDiscTier)updated.disc_verification));
+                       label ? label
+                             : nk_disc_tier_name((NkDiscTier)updated.disc_verification));
+}
+
+/* A check's reason in the developer log, over as many lines as it needs: one line holds
+   less than the sentences for an unlisted copy, and the last of them says what to do. */
+static void player_disc_check_log_reason(PlayerApp *app, const char *disc_id,
+                                         const char *reason) {
+    size_t used = strlen("[disc check] : ") + strlen(disc_id);
+    size_t room = PLAYER_DEV_LOG_LINE_MAX - 1u - used;
+    while (*reason) {
+        size_t len = strlen(reason);
+        if (len > room) {
+            len = room;
+            while (len > 0 && reason[len] != ' ') --len;
+            if (len == 0) len = room;
+        }
+        player_dev_log_add(app, "disc check", "%s: %.*s", disc_id, (int)len, reason);
+        reason += len;
+        while (*reason == ' ') ++reason;
+    }
 }
 
 void player_app_disc_check_finish(PlayerApp *app, const NkDiscVerification *result) {
@@ -1364,9 +1386,7 @@ void player_app_disc_check_finish(PlayerApp *app, const NkDiscVerification *resu
     check->running = false;
     check->cancel_requested = false;
     check->percent = 0;
-    if (result->reason[0]) {
-        player_dev_log_add(app, "disc check", "%s: %s", item.disc_id, result->reason);
-    }
+    player_disc_check_log_reason(app, item.disc_id, result->reason);
     static const char *const results[] = {"HASHED", "CANCELLED", "READ_FAILED", "LIST_UNUSABLE"};
     /* Which Redump list the image was compared with (NkDiscListSource). */
     static const char *const lists[] = {"none", "imported", "bundled"};
