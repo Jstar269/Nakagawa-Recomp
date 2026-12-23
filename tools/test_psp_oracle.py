@@ -4060,7 +4060,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201, 202, 203}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
-                         | {204, 206, 207, 208, 209},
+                         | {204, 206, 207, 208, 209, 211},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -5183,6 +5183,8 @@ class PspDmacProbeTests(unittest.TestCase):
                 # The 2026-12-22 (UTC) hle-io-open-cells (#2811) and cpu-edges (#3915) runs of
                 # f9cb9ff68 and cd8d0a20f, XMB context, three launches each on a boot of its own.
                 "PSP-HLE-IO-OPEN-001", "PSP-CPU-EDGES-001",
+                # The 2026-12-23 (UTC) dma-timing-large runs of 9fa372c2f (#303, boots 352 and 353).
+                "PSP-DMAC-003",
             },
         )
         self.assertEqual(
@@ -14432,7 +14434,7 @@ class DmaTimingProbeTests(unittest.TestCase):
         cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
         cls.manifest = json.loads((root / "tools" / "psp_oracle" / "manifest.json")
                                   .read_text(encoding="utf-8"))
-        start = cls.probe.index("#if PSP_ORACLE_CASE == DMAC_CASE_TIMING\n\n")
+        start = cls.probe.index("/* What both cases use. */")
         end = cls.probe.index("#endif /* DMAC_CASE_TIMING */", start)
         cls.section = _c_code(cls.probe[start:end])
 
@@ -14531,6 +14533,66 @@ class DmaTimingProbeTests(unittest.TestCase):
         self.assertEqual(row["prx"], "dma_timing.prx")
         self.assertEqual(row["diagnostic_case_ids"], ["dma-timing"])
         self.assertEqual(row["issues"], [303])
+
+
+class DmacTimingLargeProbeTests(unittest.TestCase):
+    """CASE=dma-timing-large (211, PSP-DMAC-003) in probe_dmac_timing.c (#303): DMAC time for up to
+    8 MiB at both bus clocks, main RAM only, so the case needs no empty scanout."""
+
+    makefile: ClassVar[str]
+    probe: ClassVar[str]
+    section: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+        cls.probe = probe_source(fixture / "probe_dmac_timing.c")
+        start = cls.probe.index("#if PSP_ORACLE_CASE == DMAC_CASE_TIMING_LARGE\n\n")
+        cls.section = _c_code(cls.probe[start:cls.probe.index("#endif /* DMAC_CASE_TIMING_LARGE */", start)])
+
+    def test_route_and_the_log_the_runner_reads(self) -> None:
+        self.assertIn("else ifeq ($(CASE),dma-timing-large)\nCASE_ID = 211\n", self.makefile)
+        self.assertIn("else ifeq ($(CASE),dma-timing-large)\nTARGET = $(BUILD_DIR)/dma_timing_large\n"
+                      "OBJS = $(BUILD_DIR)/probe_dmac_timing.o $(BUILD_DIR)/threadman_user_imports.o\n",
+                      self.makefile)
+        self.assertIn("#define DMAC_CASE_TIMING_LARGE 211\n", self.probe)
+        # The runner names a dma-* case's log dmac_*; another name reads as a probe that never ended.
+        log = _campaign_host0_log_path(Path("/scratch"), "dma-timing-large").name
+        self.assertIn('#define HLE_CAMPAIGN_ID "dma-timing-large"\n#define HLE_TEST_ID "PSP-DMAC-003"\n'
+                      f'#define HLE_LOG "host0:/{log}"', self.probe)
+        self.assertEqual(_campaign_completeness_contract("dma-timing-large"), "strict-golden-sequence")
+
+    def test_only_owned_main_ram_and_volatile_clocks(self) -> None:
+        self.assertEqual(set(re.findall(r"\b(sce\w+)\s*\(", self.section)), {
+            "scePowerSetClockFrequency", "scePowerGetCpuClockFrequencyInt",
+            "scePowerGetBusClockFrequencyInt"})
+        self.assertNotIn("DT_VRAM", self.section)
+        self.assertNotIn("DT_API_TRY", self.section)
+        for banned in ("while (", "for (;;)", "goto ", "malloc("):
+            self.assertNotIn(banned, self.section)
+        run = " ".join(_c_function_bodies(self.section)["hle_run"].split())
+        # Both blocks hold the largest request, its offset and the guard after it.
+        self.assertIn("s_dt_a = dt_alloc(0, \"dt-large-a\", DT_LARGE_CAP);", run)
+        self.assertIn("s_dt_b = dt_alloc(1, \"dt-large-b\", DT_LARGE_BLOCK);", run)
+        self.assertLess(run.index("return 0;"), run.index("dt_time_cell("))
+        # The clocks found are put back before the last cells.
+        self.assertLess(run.index('dt_clock("clk-restore", cpu, bus)'), run.index("s_dt_apart[k]"))
+
+    def test_stream_is_the_registry(self) -> None:
+        spec, counts = CAMPAIGN_PROBE_CASES["dma-timing-large"]
+        self.assertEqual(spec.test_id, "PSP-DMAC-003")
+        sizes = re.search(r"s_dt_large\[8\] = \{([^}]*)\}", self.section)
+        apart = re.search(r"s_dt_apart\[4\] = \{([^}]*)\}", self.section)
+        self.assertEqual(tuple(int(v.strip().rstrip("u"), 16) for v in _matched(sizes).group(1).split(",")),
+                         parse_golden.DMA_TIMING_LARGE_SIZES)
+        self.assertEqual(tuple(int(v.strip().rstrip("u"), 16) for v in _matched(apart).group(1).split(",")),
+                         parse_golden.DMA_TIMING_LARGE_APART)
+        self.assertEqual(len(spec.ordered_cases), 1 + 2 * 9 + 1 + 4 + 1)
+        self.assertEqual(spec.ordered_cases[:3], ("tl-setup", "clk-111", "tl-111-001000"))
+        self.assertEqual(spec.ordered_cases[-6:], ("clk-restore", "tp-0040", "tp-1000", "tp-2000",
+                                                   "tp-8000", "dma-timing-large-done"))
+        self.assertEqual((counts["tl-setup"], counts["clk-166"], counts["tl-166-800000"]), (5, 3, 13))
 
 
 class MemoryEdgeProbeTests(unittest.TestCase):
@@ -16420,7 +16482,9 @@ class XmbVramRefusalTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
         cls.ge = _c_code(probe_source(fixture / "probe_ge_sample.c"))
-        cls.dmac = _c_code(probe_source(fixture / "probe_dmac_timing.c"))
+        # dma-timing's part of the file; the dma-timing-large section after it uses no VRAM.
+        dmac = _c_code(probe_source(fixture / "probe_dmac_timing.c"))
+        cls.dmac = dmac[:dmac.index("#if PSP_ORACLE_CASE == DMAC_CASE_TIMING_LARGE\n\n")]
 
     def _section(self, case: str) -> dict[str, str]:
         macro = self.MACROS[case]
@@ -23437,6 +23501,7 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-io-seek-edges", "PSP-HLE-IO-SEEK-002", "MEASURED"),
             ("hle-io-open-cells", "PSP-HLE-IO-OPEN-001", "MEASURED"),
             ("cpu-edges", "PSP-CPU-EDGES-001", "MEASURED"),
+            ("dma-timing-large", "PSP-DMAC-003", "MEASURED"),
             ("ge-raster-bounds", "PSP-GE-RASTER-002", "MEASURED"),
             ("ge-depth-round", "PSP-GE-RASTER-003", "MEASURED"),
             ("ge-depth-bounds", "PSP-GE-RASTER-004", "MEASURED"),

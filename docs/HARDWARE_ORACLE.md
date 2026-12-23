@@ -152,9 +152,8 @@ proposals. Each claim covers only the exact fixture named:
   of the pattern unique). Nothing in either block's redzones changed and the source stayed intact. The slowest
   of the three calls took 54,437 us (`sceDmacMemcpy`) and 54,138 us (`sceDmacTryMemcpy`). The runtime copies
   the whole span, as measured; its channel window for sizes above `0x100000` extends the `0x80000`-`0x100000`
-  timing segment and gives about 69,319 us here, longer than any measured call. That is one size and a
-  slowest-of-three figure, not the mean of 16 back-to-back calls the timing table uses, so it does not give the
-  curve above 1 MiB. An earlier launch of the same cell at `2b6e62156` (boot 333) is CAPTURED only: its
+  timing segment and gave about 69,319 us here, longer than any measured call. That run did not record the clocks;
+  `PSP-DMAC-003` below measures the same size at 222/111 and 333/166 MHz, and these calls fit the faster pair. An earlier launch of the same cell at `2b6e62156` (boot 333) is CAPTURED only: its
   plain High blocks were not page aligned under the XMB, so both records were setup SKIPs and no DMA ran.
 - **VFPU fixtures** (live record: issue #40): Group A vhdp/vdot NaN/Inf
   matrix, 13 records PASS across 4 launches in two sessions; Group B 91-cell
@@ -1310,6 +1309,44 @@ One console is one data point; see §11. Nothing here closes issue #70
     16 trials, both when the first to arrive was the weaker (priorities 0x1c then 0x18) and the stronger.
   - *Busy window.* A weaker thread polling a 0x10000-byte Try saw the channel busy until the first call returned
     (within -142 to +31 us of its return; 0x10000 to 0x100000 bytes).
+
+- **PSP-3000 runs of `dma-timing-large` (2026-12-23 UTC)**: one PSP-3000, XMB context, system software 6.61
+  (operator-declared; PSPLink `pspver` reports 6.6.0), PSPLink v3.2.1, custom firmware ARK-5 5.2.0
+  (operator-declared), case 211 in `tests/fixtures/psp_oracle/probe_dmac_timing.c` at `9fa372c2f`
+  (`dma_timing_large.prx` sha256 `3b4bc5635417c6743ab7c4cafcfaf56950e8506a0829a495dfedc13b0f9ecadf`). Two launches, on
+  boots 352 and 353, each on a boot of its own after a Nakagawa Link restart and the `transport-write` preflight
+  (PSP-TRANSPORT-001 is not re-cited). Both envelopes are acceptance-eligible with 0 blockers: 24 records and the done
+  record, all PASS. The raw envelopes and host0 logs stay in the private run directory.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-23) |
+  | --- | --- | --- | --- |
+  | `PSP-DMAC-003` | `tl-*`, `clk-*`, `tp-*`, `dma-timing-large-done` | the slowest of the eight single calls; VRAM; `sceDmacTryMemcpy`; clock pairs other than 222/111 and 333/166 | MEASURED, twice |
+
+  Each cell copies between two probe-owned main-RAM blocks with `sceDmacMemcpy`; every byte of every destination was
+  checked. Microseconds per call, both launches:
+
+  | Bytes | 222/111 MHz: shortest of 16 calls | mean of 16 back-to-back calls | 333/166 MHz: shortest | mean |
+  | --- | --- | --- | --- | --- |
+  | `0x1000` | 56 | 59, 227 | 37 | 37, 37 |
+  | `0x10000` | 521 | 536, 811 | 339 | 354, 511 |
+  | `0x40000` | 2,241 | 2,741, 2,745 | 1,453 | 1,695, 1,675 |
+  | `0x100000` | 8,425 | 10,503, 10,669 | 5,495 | 6,280, 6,232 |
+  | `0x200000` | 16,505 | 20,687, 20,480 | 10,820 | 12,265, 12,431 |
+  | `0x300000` | 24,678 | 30,838, 31,065 | 17,274 | 18,275, 18,376 |
+  | `0x400000` | 37,726 | 40,738, 41,298 | 23,476 | 24,636, 24,529 |
+  | `0x800000` | 68,654 | 79,568, 80,121 | 43,154 | 47,226, 46,983 |
+
+  What they establish (#303):
+  - *The clocks set the time.* The shortest calls of `0x1000` to `0x100000` bytes at 333/166 MHz take 0.65 to 0.66 of
+    their time at 222/111 MHz: the ratio of the clocks. The runtime's table was measured at 222/111 MHz, and the
+    runtime now scales it by the bus clock.
+  - *No change of rate above 1 MiB.* The mean time per byte at 1 and at 8 MiB differs by 5 to 7 % in each launch and
+    clock pair, so the runtime keeps extending the table's last segment.
+  - *The distance between the spans does not matter.* 1 MiB copies with the destination `0x40`, `0x1000`, `0x2000`
+    or `0x8000` bytes past a multiple of `0x10000` (`tp-*`) average 10,263 to 10,593 us, as at a multiple.
+  - *The XMB takes part of the time.* Its own drawing runs during these calls, so from `0x40000`
+    bytes the means are 5 to 27 % above the shortest calls, and at 222/111 MHz they are above the game-context means
+    of `PSP-DMAC-002`. They are not a title's figures.
 
 - **PSP-3000 single-case runs of the `ge-raster` probe (2026-10-29)**: firmware 6.6.1, PSPLink 3.2.1,
   operator-declared model PSP-3000, case 123 in `tests/fixtures/psp_oracle/probe_ge_sample.c` (built as case 118 at the measured commits; renumbered because other probes took 118 and 120), each launch after the
@@ -4519,6 +4556,7 @@ not expected PSP values.
 | `hle-utility-none` | `PSP-HLE-UTILITY-NONE-001` | `MEASURED` (2026-11-04, `999f3ce3`, boot 115, XMB context; single launch, not in the campaign queue) | #1386: `GetStatus`, `Update(1)` and `ShutdownStart` of savedata, the message dialog, netconf, gamedata install and game sharing with no `InitStart`; no dialog is started |
 | `ge-sample` | `PSP-GE-SAMPLE-001` | `MEASURED` (2026-10-28, `86e55611`; single launch, not in the campaign queue) | #282: the raw 8888 pixels of a 16x16 window after 48 through-mode draws (triangle pair and sprite, nearest and bilinear, two parity textures) over 1:1, +0.5-texel, 2x-magnified and 20-to-12 mappings with float and 16-bit vertex words. 816 result records. |
 | `dma-timing` | `PSP-DMAC-002` | `MEASURED` (2026-10-29, `0e40e7d3`, `281a21a4` and `1310e632`; single launches, not in the campaign queue) | #303: `sceDmacMemcpy` / `sceDmacTryMemcpy` per-call duration by size (0x10 to 0x100000) and main-RAM/VRAM pair, relative-alignment cost, BUSY against the NULL and zero-size checks, what a refused Try copies, the order of queued callers, the busy window, and the sizes a pending transfer lets through. 202 result records in the last build. |
+| `dma-timing-large` | `PSP-DMAC-003` | `MEASURED` (2026-12-23 UTC, PSP-3000, boots 352 and 353, XMB context, `9fa372c2f`; 25 records, two runs) | #303: `sceDmacMemcpy` time from 4 KiB to 8 MiB, main RAM to main RAM, at 222/111 and 333/166 MHz, and at four distances between the spans. |
 | `ge-raster` | `PSP-GE-RASTER-001` | `MEASURED` (2026-10-29, `990748ec`; single launch, not in the campaign queue) | #343: the raw pixels of a 16x4 window after 189 project-written display lists: blend factors and equations, alpha, colour, stencil and depth tests, texture functions, formats, CLUT modes and row pitch, wrap and clamp, triangle, line and point coverage, 16-bit framebuffers, dithering, pixel masks, logic operations, clear mode, and transform-mode triangles, sprites and fog. 945 result records. |
 | `ge-through-z` | `PSP-GE-THROUGHZ-001` | `MEASURED` (2026-11-10, PSP-3000, boot 180, XMB context, `e4e6a3a2`; 23 records) | Through-mode vertex z outside 0..65535, fractional, infinite and NaN: the depth word the GE writes under a 16x16 sprite (depth test ALWAYS, writes on, cleared to 0x1234) and whether colour is written: clamp, wrap or a dropped draw (a Ridge Racer 2 fix). Every z, +inf and NaN included, drew all 256 colour pixels; no word of the depth block the probe read linearly changed, so the stored depth, and clamp or wrap, is not shown. Run again on 2026-11-20 UTC (boot 226, XMB context, `6380c2c5a`, 22 records and the done record) with the depth words read at word index XOR 0x1020: the z is clamped to 0..65535 and its fraction dropped (0x0000 for -1.0 to 0.5, 0x0001 for 1.5, 0xffff from 65535.0 up, for +inf and for the quiet NaN). Run a third time on 2026-11-20 UTC (boot 229, `1972d515c`, 23 records and the done record) after the case gained its VRAM save and restore: the same depth words, exactly 256 colour pixels per cell, and 0 words differing after the restore. |
 | `ge-raster-bounds` | `PSP-GE-RASTER-002` | `MEASURED` (2026-11-13 UTC, PSP-3000, boot 214, XMB context, `05aafe975`; 38 records and the done record, all PASS, acceptance-eligible; unattended run; the depth cells UNDECIDED) | #2193: colour writes past the frame-buffer stride (fbw 512, 500, 256), depth writes past zbw 256, and a depth-only clear under a scissor. Colour written past the frame-buffer width continues linearly (8012 pixels at fbw 500, 2784 at fbw 256) and only the scissor clips; drawn 8888 pixels keep the fill's alpha byte (`0x5a00ff00`). The depth view read 0 for every word, so `depth-zbw256-past` and `depth-clear-scissor` are UNDECIDED, not measured. See the `ge-raster-bounds` run in the measured-to-date index. Development runs of earlier builds (PSP-3000, XMB context, 2026-11-12, boots 194 and 195) are not results. |
