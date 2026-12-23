@@ -134,6 +134,11 @@ bool nk_launch_runtime_reads_cheat_choices(const char *executable_path) {
     return launch_runtime_names(executable_path, "SR_CHEATS_" "CHOICES");
 }
 
+/* The key's own name, in the runtime's table of the line's keys (src/rt/ace.c). */
+bool nk_launch_runtime_reads_wide_shape(const char *executable_path) {
+    return launch_runtime_names(executable_path, "wide" "shape");
+}
+
 /* The cheat file a launch with cheats on names (#2639): the one the session names, else
    <user_data_root>/cheats/<DISC>.ini with the disc ID as the package folders spell it
    (ULUS12345), or, when that file does not exist, <user_data_root>/cheats/cheat.db if that
