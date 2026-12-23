@@ -1461,6 +1461,22 @@ class AndroidAppContractTests(unittest.TestCase):
         # The third caller is the exported-file job (#4212): one private copy, unpacked by the consume step.
         self.assertEqual(source.count("player_host_import_content_uri("), 3)
 
+    def test_the_launcher_opens_no_file_from_its_start(self) -> None:
+        """SDLActivity.onCreate (SDL3 3.4.22) hands the path of the start intent's data to
+        onNativeDropFile, and the player opens a dropped file. The launcher clears that data before
+        SDL's onCreate runs; its pickers answer through onActivityResult with an intent of their own.
+        An SDL update needs a new look at where SDLActivity reads an intent, so the version is
+        pinned here too."""
+        java = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
+                ).read_text(encoding="utf-8")
+        create = java.split("protected void onCreate(Bundle savedInstanceState) {", 1)[1].split("\n    }\n", 1)[0]
+        clear = "        Intent start = getIntent();\n        if (start != null) start.setData(null);\n"
+        self.assertIn(clear, create)
+        self.assertLess(create.index(clear), create.index("super.onCreate(savedInstanceState);"))
+        self.assertNotIn("setIntent(", java)
+        deps = (ANDROID / "app/deps.cmake").read_text(encoding="utf-8")
+        self.assertRegex(deps, r"set\(NK_SDL3_COMMIT [0-9a-f]{40}\)\s+# release-3\.4\.22\n")
+
     def test_saves_use_a_transient_directory_grant(self) -> None:
         java = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
                 ).read_text(encoding="utf-8")

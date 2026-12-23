@@ -61,6 +61,7 @@
 #include <stdint.h>
 #include <inttypes.h>
 #include <string.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9060,6 +9061,13 @@ static int ge_cmd_pipeline_state(uint32_t cmd, uint32_t data, uint32_t addr) {
     return 1;
 }
 
+/* The step after a matrix DATA word. The cursor counts the discarded words past a matrix's end too
+ * (the traces print it) and stops at INT_MAX, so it is never negative: DATA checks only the upper
+ * bound before it writes. */
+static void matrix_cursor_advance(int *cursor) {
+    if (*cursor < INT_MAX) ++*cursor;
+}
+
 /* Register-write commands: matrix uploads, viewport and offset. Returns 0 when `cmd` is not one of them. */
 static int ge_cmd_matrices_viewport(uint32_t cmd, uint32_t data) {
     switch (cmd) {
@@ -9080,7 +9088,7 @@ static int ge_cmd_matrices_viewport(uint32_t cmd, uint32_t data) {
             } else if (s_tr_enabled > 0) {
                 s_tr_bone_drop++;
             }
-            ge.bone_num++;
+            matrix_cursor_advance(&ge.bone_num);
             break;
         case GE_MORPHWEIGHT0+0: case GE_MORPHWEIGHT0+1:
         case GE_MORPHWEIGHT0+2: case GE_MORPHWEIGHT0+3:
@@ -9103,7 +9111,7 @@ static int ge_cmd_matrices_viewport(uint32_t cmd, uint32_t data) {
             } else if (s_tr_enabled > 0) {
                 s_tr_world_drop++;
             }
-            ge.world_num++;
+            matrix_cursor_advance(&ge.world_num);
             break;
         case GE_VIEWMATRIXNUMBER: ge.view_num = (int)(data & 0xF); break;
         case GE_VIEWMATRIXDATA:
@@ -9116,7 +9124,7 @@ static int ge_cmd_matrices_viewport(uint32_t cmd, uint32_t data) {
             } else if (s_tr_enabled > 0) {
                 s_tr_view_drop++;
             }
-            ge.view_num++;
+            matrix_cursor_advance(&ge.view_num);
             break;
         case GE_PROJMATRIXNUMBER: ge.proj_num = (int)(data & 0xF); break;
         case GE_PROJMATRIXDATA:
@@ -9129,7 +9137,7 @@ static int ge_cmd_matrices_viewport(uint32_t cmd, uint32_t data) {
             } else if (s_tr_enabled > 0) {
                 s_tr_proj_drop++;
             }
-            ge.proj_num++;
+            matrix_cursor_advance(&ge.proj_num);
             break;
 
         /* ---- Viewport / offset ---- */
@@ -9253,7 +9261,7 @@ static int ge_cmd_texture(uint32_t cmd, uint32_t data) {
         case GE_TGENMATRIXNUMBER: ge.tgen_num = (int)(data & 0xF); break;
         case GE_TGENMATRIXDATA:
             if (ge.tgen_num < 12) ge.tgen[ge.tgen_num] = decode_float24(data);
-            ge.tgen_num++;
+            matrix_cursor_advance(&ge.tgen_num);
             break;
         /* sceGuTexLevelMode: mode | trunc(bias * 16) << 16, a signed 4.4 level bias. */
         case GE_TEXLEVEL:
