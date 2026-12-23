@@ -6155,6 +6155,74 @@ static void test_alarm_waits_for_enabled_interrupts_and_follows_vblank(void) {
     expect(g_alarm_seen_vblanks == 1u, "the VBLANK episode ran before the alarm handler");
 }
 
+/* PSP-HLE-INTR-002 (mask-vbl-alarm, mask-alarm-vbl): a VBLANK and an alarm that both came due inside
+ * a CpuSuspendIntr window run at the resume, the alarm first, whichever was due first. An episode
+ * owed from before the window stays in front of both. */
+static void test_alarms_of_a_masked_window_run_before_its_vblank(void) {
+    static const uint32_t due[2] = {4000u, 18000u};    /* the period ends in between */
+    for (unsigned i = 0; i < 2u; i++) {
+        alarm_fixture();
+        begin_clock_fixture(1, 0u);
+        g_test_body = alarm_body;
+        s_cur = mk(0x247u + i, TH_RUNNING, 20);
+        g_test_vblank_handler = 0x00001234u;
+        set_host_us(100u);
+        vtime_refresh();
+        scheduler_service_pending();                   /* the fixture's period due at 0 */
+        g_test_handler_calls = 0u;
+        s_vbl_next_us = 16683u;
+        const uint32_t token = sched_suspend_interrupts();
+        sched_alarm_set(due[i], ALARM_HANDLER, 0x60u + i);
+        sched_alarm_set(2000u, ALARM_HANDLER, 0x70u);
+        set_host_us(20000u);
+        vtime_refresh();
+        expect(s_vblank_masked_pending && g_alarm_calls == 0u && g_test_handler_calls == 0u,
+               "the window holds back a VBLANK and two alarms");
+        sched_resume_interrupts(token);
+        expect(g_alarm_calls == 2u && g_test_handler_calls == 1u, "the resume delivers all three");
+        expect(g_alarm_order[0] == 0x70u && g_alarm_order[1] == 0x60u + i,
+               "the window's alarms run by deadline");
+        expect(g_alarm_seen_vblanks == 0u, "both alarms ran before the window's VBLANK");
+    }
+
+    /* Two periods owed from before the mask: they are older than the window's alarm. */
+    alarm_fixture();
+    begin_clock_fixture(1, 0u);
+    g_test_body = alarm_body;
+    s_cur = mk(0x249u, TH_RUNNING, 20);
+    g_test_vblank_handler = 0x00001234u;
+    set_host_us(25000u);
+    vtime_refresh();
+    const uint32_t token = sched_suspend_interrupts();
+    sched_alarm_set(1000u, ALARM_HANDLER, 0x80u);
+    set_host_us(45000u);
+    vtime_refresh();
+    sched_resume_interrupts(token);
+    expect(g_alarm_calls == 1u && g_test_handler_calls == 3u && g_alarm_seen_vblanks == 3u,
+           "a VBLANK owed from before the window keeps the backlog ahead of its alarm");
+
+    /* An alarm that falls behind gets one call before the VBLANK and its other calls after it. */
+    alarm_fixture();
+    begin_clock_fixture(1, 0u);
+    g_test_body = alarm_body;
+    s_cur = mk(0x24au, TH_RUNNING, 20);
+    g_test_vblank_handler = 0x00001234u;
+    set_host_us(100u);
+    vtime_refresh();
+    scheduler_service_pending();
+    g_test_handler_calls = 0u;
+    s_vbl_next_us = 16683u;
+    const uint32_t again = sched_suspend_interrupts();
+    g_alarm_ret = 6000u;
+    sched_alarm_set(6000u, ALARM_HANDLER, 0x90u);
+    set_host_us(20000u);
+    vtime_refresh();
+    sched_resume_interrupts(again);
+    expect(g_alarm_calls == 3u && g_test_handler_calls == 1u && g_alarm_seen_vblanks == 1u,
+           "a rescheduling alarm cannot hold the window's VBLANK back");
+    s_host_ns_fn = NULL;
+}
+
 static void test_alarm_is_a_wake_source_for_the_idle_scheduler(void) {
     alarm_fixture();
     uint32_t uid = sched_alarm_set(5000u, ALARM_HANDLER, 1u);
@@ -9105,6 +9173,7 @@ int main(int argc, char **argv) {
     test_alarm_rearm_counts_from_the_scheduled_time();
     test_alarm_cancel_and_ordering();
     test_alarm_waits_for_enabled_interrupts_and_follows_vblank();
+    test_alarms_of_a_masked_window_run_before_its_vblank();
     test_alarm_is_a_wake_source_for_the_idle_scheduler();
     test_ge_timing_completion_is_an_interrupt_source();
     test_ge_timing_completion_is_an_idle_wake_source();

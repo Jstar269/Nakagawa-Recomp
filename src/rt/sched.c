@@ -691,6 +691,7 @@ static void sched_auto_load_reset(void);
 static void sched_preempt_timer_arm(void);
 static void sched_preempt_timer_rearm(void);
 static void sched_alarm_reset(void);
+static void scheduler_service_window_timers(void);
 static void scheduler_add_time(uint64_t delta);
 static uint64_t scheduler_deadline_after(uint64_t delta);
 
@@ -1169,10 +1170,14 @@ void sched_resume_interrupts(uint32_t state) {
      * would be misclassified as enabled time and spuriously advance VCOUNT even
      * though the complete interval elapsed under the mask. */
     int was_enabled = s_interrupts_enabled;
+    int timers_first = 0;
     if (!was_enabled)
         scheduler_progress_time();
     s_interrupts_enabled = 1;
     if (!was_enabled && s_vblank_masked_pending) {
+        /* The window's own VBLANK runs after the timers that came due with it. An episode owed
+         * from before the window is older than both and keeps its place in front. */
+        timers_first = s_pending_vblanks == 0u;
         /* HARDWARE_MEASURED (PSP-3001 / 6.61-ARK, 12/12 trials at each of
          * 4/16.7/30/50 ms): however many source periods elapsed under the mask,
          * resume credits VCOUNT exactly ONE -- +1 when one period crossed, +1
@@ -1195,6 +1200,7 @@ void sched_resume_interrupts(uint32_t state) {
     }
     if (was_enabled)
         scheduler_progress_time();
+    if (timers_first) scheduler_service_window_timers();
     scheduler_latch_due_events();
     scheduler_service_pending();
     sched_preempt();
@@ -2780,8 +2786,12 @@ static int vblank_event_producible(void) {
  *     delivery does: scheduler_service_pending(), which only runs while CPU interrupts
  *     are enabled and never re-enters itself.  An alarm that comes due under a
  *     CpuSuspendIntr window therefore runs at the matching resume, and a handler runs
- *     to completion before any other interrupt source or thread.  VBLANK episodes are
- *     delivered ahead of alarms; due alarms run in deadline order, oldest set first.
+ *     to completion before any other interrupt source or thread, as on a PSP
+ *     (PSP-HLE-INTR-002, hold-*).  Due alarms run in deadline order, oldest set first
+ *     (mask-alarms-*; the tie is unmeasured).  VBLANK episodes are delivered ahead of
+ *     alarms, except when both came due inside one CpuSuspendIntr window: a PSP runs the
+ *     alarm first then, whichever was due first (mask-vbl-alarm, mask-alarm-vbl;
+ *     scheduler_service_window_timers).
  *   - The handler gets the `common` word in $a0.  Its $v0 is the re-arm period in
  *     microseconds: non-zero re-arms the SAME alarm UID that many microseconds after
  *     the call's SCHEDULED time, not the time it was delivered (docs/HARDWARE_ORACLE.md:
@@ -3142,6 +3152,33 @@ static SchedEndState sched_classify_end(void) {
     return end;
 }
 
+/* Run the most overdue timer, an alarm or a VTimer handler; the earlier deadline goes first
+ * (PSP-HLE-INTR-002, mask-vtimer-alarm and mask-alarm-vtimer). Returns 0 when none is due. */
+static int scheduler_timer_service_one(void) {
+    const int alarm = scheduler_alarm_due_slot();
+    if (scheduler_vtimer_due() &&
+        (alarm < 0 || sched_vtimer_next_deadline() < s_alarms[alarm].deadline)) {
+        scheduler_vtimer_service();
+        return 1;
+    }
+    return scheduler_alarm_service_one();
+}
+
+/* The resume of a CpuSuspendIntr window that owes a VBLANK: the timers due by now run before it
+ * (PSP-HLE-INTR-002: 18 of 18 windows, with the alarm due before and after the VBLANK). At most one
+ * call per due timer, so an alarm that reschedules itself into the past leaves its later calls to
+ * the service loop. A PSP's next call of such an alarm came about 215 us later; how it orders
+ * against the VBLANK is unmeasured. */
+static void scheduler_service_window_timers(void) {
+    if (!s_interrupts_enabled || s_servicing_interrupts) return;
+    unsigned due = scheduler_vtimer_due() ? 1u : 0u;
+    for (unsigned i = 0; s_alarm_live && i < SCHED_ALARM_MAX; i++)
+        if (s_alarms[i].uid && s_alarms[i].deadline <= s_vtime_us) due++;
+    s_servicing_interrupts = 1;
+    while (due-- && s_interrupts_enabled && scheduler_timer_service_one()) {}
+    s_servicing_interrupts = 0;
+}
+
 /* Deliver every VBLANK episode the display source has raised.
  *
  * The source raises a COUNT (s_pending_vblanks), one per elapsed display period,
@@ -3163,15 +3200,10 @@ static void scheduler_service_pending(void) {
            ((s_pending_interrupts & SCHED_INTR_VBLANK) || s_pending_vblanks ||
             scheduler_ge_due() || scheduler_alarm_due_slot() >= 0 || scheduler_vtimer_due())) {
         /* Timers are the lowest-priority source here: only once no VBLANK episode is owed.
-         * A due GE completion (opt-in model) sits between the two. Between a due alarm and
-         * a due VTimer handler the earlier deadline runs first (an unmeasured order). */
+         * A due GE completion (opt-in model) sits between the two. */
         if (!(s_pending_interrupts & SCHED_INTR_VBLANK) && !s_pending_vblanks) {
-            int alarm = scheduler_alarm_due_slot();
             if (scheduler_ge_due()) scheduler_ge_service();
-            else if (scheduler_vtimer_due() &&
-                     (alarm < 0 || sched_vtimer_next_deadline() < s_alarms[alarm].deadline))
-                scheduler_vtimer_service();
-            else scheduler_alarm_service_one();
+            else (void)scheduler_timer_service_one();
             continue;
         }
         s_pending_interrupts &= ~SCHED_INTR_VBLANK;
