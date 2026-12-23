@@ -1691,14 +1691,18 @@ def plan_uninstall(dest: Path) -> dict:
     keep: list[Path] = []
     # Use the host's name comparison for paths the player opens by their lowercase names.
     portable_names = (PORTABLE_DATA_LEAF, PORTABLE_MARKER)
-    portable = (dest / "bin" / PORTABLE_MARKER).is_file()
+    portable = False
     for name in OWNED_ENTRIES:
         entry = dest / name
         if not (entry.exists() or entry.is_symlink()):
             continue
-        if name == "bin" and portable and entry.is_dir() and not entry.is_symlink() and not entry.is_junction():
-            # Portable mode: the program goes, the user's data and their marker stay.
-            for child in sorted(entry.iterdir()):
+        inner = (sorted(entry.iterdir()) if name == "bin" and entry.is_dir() and not entry.is_symlink()
+                 and not entry.is_junction() else [])
+        if any(os.path.normcase(child.name) in portable_names for child in inner):
+            # Portable mode: the program goes, the user's data and their marker stay. The data stays
+            # without the marker too: the guide says to set it aside to leave that mode (#5576).
+            portable = True
+            for child in inner:
                 if os.path.normcase(child.name) in portable_names:
                     keep.append(child)
                 else:
