@@ -645,7 +645,9 @@ target_compile_definitions(test_nk_ui_sdlr PRIVATE
     SR_SELFTEST_BUILD_ROOT="${NK_TEST_BUILD_ROOT}"
 )
 if(TARGET SDL3::SDL3 AND TARGET SDL3_ttf::SDL3_ttf)
-    target_compile_definitions(test_nk_ui_sdlr PRIVATE NK_UI_WITH_SDL NK_UI_WITH_SDL_TTF)
+    # As in mk/native_ui_tests.mk: the test hands nk_ui_ttf.c SDL3_ttf calls that it can make fail.
+    target_compile_definitions(test_nk_ui_sdlr PRIVATE NK_UI_WITH_SDL NK_UI_WITH_SDL_TTF
+        SDL_LoadFunction=nk_test_load_function)
     target_link_libraries(test_nk_ui_sdlr PRIVATE SDL3::SDL3 SDL3_ttf::SDL3_ttf)
 endif()
 if(NOT WIN32)
