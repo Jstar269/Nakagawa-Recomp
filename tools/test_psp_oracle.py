@@ -37,7 +37,7 @@ from import_fixtures import (
     build_interleaved_import_elf,
 )
 from psp_import_table import UNATTRIBUTED_LIBRARY
-from psp_oracle import user_mode_imports
+from psp_oracle import run_psplink, user_mode_imports
 from psp_oracle import parse_golden, protocol
 from psp_oracle.protocol import (
     ProtocolError,
@@ -5849,6 +5849,230 @@ class UserModeImportGateTests(unittest.TestCase):
                          self.makefile.rfind("ifeq (", 0, start))
         shared = (self.fixture / "threadman_user_imports.S").read_text(encoding="utf-8")
         self.assertEqual(re.findall(r'IMPORT_START\s+"([^"]+)"', shared), ["ThreadManForUser"])
+
+
+class ProbeInspectionTests(unittest.TestCase):
+    """The static check of a built PRX before it is loaded (#3914)."""
+
+    CASE = "smoke"
+    COMMIT = "a" * 40
+    IMPORTS: ClassVar[list[tuple[str, list[int]]]] = [("IoFileMgrForUser", [0x109F50BC, 0x42EC03AC])]
+    CODE = (0x3C080001, 0x25088000, 0xAD090010,   # lui t0, %hi(data); addiu t0, %lo(data); sw t1, 16(t0)
+            0x3C084400, 0xAD090004,               # lui t0, 0x4400; sw t1, 4(t0): the listed VRAM store
+            0x03E00008, 0x00000000)               # jr ra; nop
+    STRINGS = ("host0:/smoke_log.txt", "NAKAGAWA_PSP_TEST schema=1 case_id=%s result=0x%08x\n", COMMIT)
+
+    @classmethod
+    def module(cls, code: tuple[int, ...] = CODE, strings: tuple[str, ...] = STRINGS,
+               imports: list[tuple[str, list[int]]] | None = None) -> bytes:
+        """A synthetic PRX: the import fixture with .text, its relocations and .rodata added."""
+        data = bytearray(build_import_elf(cls.IMPORTS if imports is None else imports))
+        shoff, count = struct.unpack_from("<I", data, 32)[0], struct.unpack_from("<H", data, 48)[0]
+        headers = bytes(data[shoff:shoff + 40 * count])
+        for kind, flags, address, content in (
+            (1, 6, 0x100, struct.pack(f"<{len(code)}I", *code)),
+            (0x700000A0, 0, 0, struct.pack("<4I", 0x100, 5, 0x104, 6)),
+            (1, 2, 0x18000, b"".join(text.encode() + b"\0" for text in strings)),
+        ):
+            headers += struct.pack("<10I", 0, kind, flags, address, len(data), len(content), 0, 0, 4, 0)
+            data += content
+        struct.pack_into("<I", data, 32, len(data))
+        struct.pack_into("<H", data, 48, count + 3)
+        return bytes(data) + headers
+
+    @classmethod
+    def reviewed(cls) -> dict[str, dict[str, Any]]:
+        found = user_mode_imports.inspect(cls.module())
+        del found["commits"]
+        return {cls.CASE: found}
+
+    def refused(self, data: bytes, commit: str = COMMIT) -> list[str]:
+        known, problems = user_mode_imports.refusals(data, self.CASE, commit, self.reviewed())
+        self.assertTrue(known)
+        return list(problems)
+
+    def test_the_reviewed_module_passes_and_lists_what_it_does(self) -> None:
+        self.assertEqual(self.refused(self.module()), [])
+        found = self.reviewed()[self.CASE]
+        self.assertEqual(found["imports"], {"IoFileMgrForUser": ["0x109f50bc", "0x42ec03ac"]})
+        # The store through the relocated address is the module's own data, so it is not listed.
+        self.assertEqual(found["absolute_stores"], {"4@0x44000004": 1})
+        self.assertEqual(found["device_paths"], ["host0:/smoke_log.txt"])
+
+    def test_an_extra_import_is_refused(self) -> None:
+        data = self.module(imports=[("IoFileMgrForUser", [0x109F50BC, 0x42EC03AC, 0xF27A9C51])])
+        self.assertEqual(self.refused(data), ["imports: IoFileMgrForUser: unlisted '0xf27a9c51'"])
+        data = self.module(imports=[*self.IMPORTS, ("sceDmac", [0x617F3FE6])])
+        self.assertEqual(self.refused(data), ["imports: sceDmac: unlisted '0x617f3fe6'"])
+
+    def test_an_extra_store_to_an_unlisted_address_is_refused(self) -> None:
+        for name, extra, address in (
+            ("hardware register", (0x3C08BC10, 0x3508004C, 0xAD090000), "4@0xbc10004c"),
+            ("another word of a listed block", (0x3C084400, 0xAD090008), "4@0x44000008"),
+            ("a byte through a moved base", (0x3C0ABE00, 0x01404025, 0xA1090003), "1@0xbe000003"),
+            ("a quad", (0x3C084400, 0xF9000010), "16@0x44000010"),
+        ):
+            with self.subTest(name):
+                problems = self.refused(self.module((*self.CODE[:-2], *extra, *self.CODE[-2:])))
+                self.assertIn(f"absolute stores: {address}: reviewed 0, found 1", problems)
+
+    def test_a_register_that_a_call_may_change_is_no_known_address(self) -> None:
+        code = (*self.CODE[:-2], 0x3C084400, 0x0C000040, 0x00000000, 0xAD090020, *self.CODE[-2:])
+        self.assertEqual(self.refused(self.module(code)), [])
+
+    def test_a_second_output_path_and_a_changed_record_are_refused(self) -> None:
+        log, record, commit = self.STRINGS
+        problems = self.refused(self.module(strings=(log, "ms0:/copy.txt", record, commit)))
+        self.assertEqual(problems, ["device paths: unlisted 'ms0:/copy.txt'"])
+        longer = record.replace("\n", " out0=0x%08x\n")
+        problems = self.refused(self.module(strings=(log, longer, commit)))
+        self.assertEqual(problems, [f"record lines: unlisted {longer!r}", f"record lines: missing {record!r}"])
+
+    def test_an_unexpected_instruction_is_refused_even_without_a_reviewed_build(self) -> None:
+        for word, problem in ((0x4080E000, "special instructions: cop0: reviewed 0, found 1"),
+                              (0xBC010000, "special instructions: cache: reviewed 0, found 1"),
+                              (0x7C00003B, "unknown instructions: 0x7c00003b: reviewed 0, found 1")):
+            with self.subTest(word=hex(word)):
+                self.assertEqual(self.refused(self.module((word, *self.CODE[1:]))),
+                                 [problem])
+        known, problems = user_mode_imports.refusals(self.module((0x7C00003B, *self.CODE)), "new-case", None, {})
+        self.assertFalse(known)
+        self.assertEqual(problems, ["unknown instruction 0x7c00003b"])
+
+    def test_a_stale_build_and_a_cut_module_are_refused(self) -> None:
+        self.assertEqual(self.refused(self.module(), "b" * 40),
+                         [f"it was built from commit {self.COMMIT}, not {'b' * 40}"])
+        data = self.module()
+        for size in (0, 40, len(data) // 2, len(data) - 1):
+            with self.subTest(size=size):
+                self.assertEqual(len(self.refused(data[:size])), 1)
+
+    def test_the_command_writes_a_review_and_then_holds_a_build_to_it(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            prx, stored = Path(folder) / "probe.prx", Path(folder) / "manifest.json"
+            prx.write_bytes(self.module())
+            around = '{\n  "schema": 1,\n  "probe_inspections": {},\n  "tests": [ 1 ]\n}\n'
+            stored.write_text(around, encoding="utf-8")
+
+            def run(*extra: str) -> tuple[int, str]:
+                out = io.StringIO()
+                with redirect_stdout(out), redirect_stderr(out):
+                    status = user_mode_imports.main(["--inspect", self.CASE, str(prx),
+                                                     "--manifest", str(stored), *extra])
+                return status, out.getvalue()
+
+            self.assertEqual(run()[0], 1)
+            self.assertIn("NOT_RUN smoke", run()[1])
+            self.assertEqual(run("--write"), (0, "PROBE_INSPECTION: WROTE smoke\n"))
+            self.assertEqual(run(), (0, "PROBE_INSPECTION: OK smoke\n"))
+            written = stored.read_text(encoding="utf-8")
+            self.assertEqual(json.loads(written)["probe_inspections"], self.reviewed())
+            self.assertTrue(written.endswith('\n  },\n  "tests": [ 1 ]\n}\n'), "the rest stays as it was")
+            self.assertEqual(run("--write")[0], 0)
+            self.assertEqual(stored.read_text(encoding="utf-8"), written)
+            prx.write_bytes(self.module(strings=(*self.STRINGS, "host0:/second.bin")))
+            status, text = run()
+            self.assertEqual(status, 1)
+            self.assertIn("REFUSED smoke: device paths: unlisted 'host0:/second.bin'", text)
+
+    def test_the_committed_inspections_cover_the_preflight(self) -> None:
+        cases = user_mode_imports.load_inspections()
+        self.assertIn("transport-write", cases)
+        fields = set(self.reviewed()[self.CASE])
+        for case_id, found in cases.items():
+            self.assertEqual(set(found), fields, case_id)
+            self.assertIn(f"host0:/{case_id.replace('-', '_')}_log.txt", found["device_paths"])
+
+    def test_the_campaign_runner_refuses_before_it_opens_the_connection(self) -> None:
+        build_root = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle" / "build"
+        build_root.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="probe-inspection-", dir=build_root) as scratch:
+            prx = Path(scratch) / "smoke.prx"
+            prx.write_bytes(self.module(strings=(*self.STRINGS, "ms0:/copy.txt")))
+            error = io.StringIO()
+            with (patch.object(user_mode_imports, "load_inspections", self.reviewed),
+                  patch("psp_oracle.run_psplink.PsplinkProcessTransport",
+                        side_effect=AssertionError("the PSP was contacted")),
+                  redirect_stderr(error), self.assertRaises(SystemExit) as stopped):
+                run_psplink_main(["--campaign-case", f"smoke={prx}", "--source-commit", self.COMMIT,
+                                  "--model", "PSP-3000", "--firmware", "6.6.1", "--host0-root", scratch,
+                                  "--session-id", "test-inspection"])
+        self.assertEqual(stopped.exception.code, 2)
+        self.assertIn("probe inspection: smoke: device paths: unlisted 'ms0:/copy.txt'", error.getvalue())
+
+
+class RawRecordReaderTests(unittest.TestCase):
+    """The second reader of a raw record catches a fault in the first (#3914)."""
+
+    RAW = (
+        f"NAKAGAWA_PSP_META schema=1 source=psp model=unknown firmware=unknown "
+        f"binary_sha256={'0' * 64} source_commit={'c' * 40}\n"
+        "NAKAGAWA_PSP_STEP schema=1 case_id=one step=begin\n"
+        "NAKAGAWA_PSP_TEST schema=1 test_id=PSP-X-001 case_id=one status=PASS result=0x00000000 out0=0x00000012\n"
+        "NAKAGAWA_PSP_TEST schema=1 test_id=PSP-X-001 case_id=two status=FAIL result=0x80010002 out0=0x00000003\n"
+    )
+
+    def check(self, parsed: protocol.ParsedOutput) -> list[str]:
+        return list(run_psplink.raw_record_disagreements(self.RAW, parsed.metadata, parsed.results))
+
+    def test_a_correct_reading_agrees(self) -> None:
+        self.assertEqual(self.check(parse_output(self.RAW)), [])
+        # What the host may fill in: the model, the firmware and an unmeasured digest.
+        filled = self.RAW.replace("model=unknown firmware=unknown", "model=PSP-3000 firmware=6.6.1").replace(
+            "0" * 64, "d" * 64)
+        self.assertEqual(self.check(parse_output(filled)), [])
+
+    def test_each_fault_of_the_first_reader_is_named(self) -> None:
+        real = protocol._fields
+
+        def faulty(change: Any) -> list[str]:
+            """Run the real first reader with one fault put in its field parser."""
+            def fields(tokens: Any, *, line_number: int) -> dict[str, str]:
+                values: dict[str, str] = real(tokens, line_number=line_number)
+                change(values)
+                return values
+            with patch.object(protocol, "_fields", fields):
+                return self.check(protocol.parse_output(self.RAW))
+
+        def lose_high_bit(values: dict[str, str]) -> None:
+            if values.get("result") == "0x80010002":
+                values["result"] = "0x00010002"
+
+        def pass_everything(values: dict[str, str]) -> None:
+            if values.get("status") == "FAIL":
+                values["status"] = "PASS"
+
+        def drop_output(values: dict[str, str]) -> None:
+            values.pop("out0", None)
+
+        def other_commit(values: dict[str, str]) -> None:
+            if "source_commit" in values:
+                values["source_commit"] = "e" * 40
+
+        self.assertEqual(faulty(lose_high_bit),
+                         ["record 2: raw result=0x80010002, parsed result=0x00010002"])
+        self.assertEqual(faulty(pass_everything), ["record 2: raw status=FAIL, parsed status=PASS"])
+        self.assertEqual(len(faulty(drop_output)), 2)
+        self.assertEqual(faulty(other_commit),
+                         [f"metadata source_commit: raw '{'c' * 40}', parsed '{'e' * 40}'"])
+
+    def test_a_lost_or_reordered_record_is_named(self) -> None:
+        parsed = parse_output(self.RAW)
+        lost = dataclasses.replace(parsed, results=parsed.results[:1])
+        self.assertEqual(self.check(lost), ["the raw text holds 2 records, the parsed stream 1"])
+        self.assertEqual(len(self.check(dataclasses.replace(parsed, results=parsed.results[::-1]))), 2)
+
+    def test_it_shares_no_code_with_the_first_reader(self) -> None:
+        """Every module-level name the second reader uses is its own."""
+        own = {"_raw_pairs", "_read_raw_record", "_raw_value_measured", "raw_record_disagreements",
+               "_RAW_RECORD_WORD", "_RAW_META_WORD"}
+        tree = ast.parse(Path(run_psplink.__file__).read_text(encoding="utf-8"))
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in own]
+        self.assertEqual(len(functions), 4)
+        used = {node.id for function in functions for statement in function.body
+                for node in ast.walk(statement) if isinstance(node, ast.Name)}
+        annotations_only = {"Any", "Iterable"}
+        self.assertEqual((used & set(vars(run_psplink))) - own - annotations_only, set())
 
 
 class ProbeProgressAndBoundedWaitTests(unittest.TestCase):

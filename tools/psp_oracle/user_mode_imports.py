@@ -45,13 +45,44 @@ call outside the read-only set, an --exact-library set differs, a
 a library without an --exact-library set or any variable is imported, 2 when a
 module cannot be read, its import table is malformed, or the arguments are
 malformed.
+
+``--inspect`` looks at the whole built module, the PRX that goes to the console, before it is
+loaded (#3914). It compares what it finds with the inspection of a reviewed build, kept under
+``probe_inspections`` in ``manifest.json``:
+
+* every import, by library and NID;
+* every instruction that is not an ordinary user-mode one, with its count, and every word that
+  is no known Allegrex instruction;
+* every store to a constant address outside the module, which is how code reaches hardware
+  registers, VRAM or another module's memory;
+* every device path the module holds, so its one ``host0:`` log and nothing more;
+* every ``NAKAGAWA_PSP_`` line it can print, so the fields and size of its records.
+
+A module that is cut short or was built from another commit is refused as well, and so is an
+unknown word in a case with no recorded inspection. ``run_psplink.py`` calls :func:`refusals` for
+each campaign PRX before it opens the connection to the PSP.
+
+What this cannot see: a store through a pointer that was loaded from memory or passed in, and a
+path or a line that the code puts together from pieces. The import list bounds what such code
+can call.
+
+Usage: user_mode_imports.py --inspect CASE [--source-commit COMMIT] [--write] PRX
+``--write`` records the PRX as the case's reviewed build. Read the difference before committing it.
+Exit status: 0 when the module matches, 1 when it is refused or its case has no inspection yet,
+2 when the arguments or the manifest cannot be used.
 """
 
 from __future__ import annotations
 
+import argparse
+from collections import Counter
 from dataclasses import dataclass
+import json
 from pathlib import Path
+import re
+import struct
 import sys
+from typing import Any
 
 _TOOLS_DIR = Path(__file__).resolve().parents[1]
 if str(_TOOLS_DIR) not in sys.path:
@@ -269,8 +300,297 @@ def format_result(name: str, result: GateResult) -> str:
     return "\n".join(lines)
 
 
+# ---- Static inspection of a built probe before it is loaded (#3914) ----
+
+#: The oracle manifest, whose ``probe_inspections`` object holds the reviewed builds.
+MANIFEST = Path(__file__).with_name("manifest.json")
+
+SHT_NOBITS = 8
+SHT_PRXREL = 0x700000A0
+SHF_ALLOC, SHF_EXECINSTR = 2, 4
+R_MIPS_HI16, R_MIPS_LO16 = 5, 6
+
+DEVICE_PATH_RE = re.compile(
+    r"\b(?:host|ms|fatms|flash|lflash|flashfat|disc|umd|isofs|ef|fatef|msstor|mscmhc|irda)\d+(?:p\d+)?:",
+    re.IGNORECASE)
+STRING_RE = re.compile(rb"[\x09\x0a\x0d\x20-\x7e]{4,}(?=\x00)")
+COMMIT_RE = re.compile(r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])")
+RECORD_PREFIX = "NAKAGAWA_PSP_"
+
+# Allegrex instructions a user-mode module runs without touching anything but its own registers
+# and the memory it addresses.
+ORDINARY_SPECIAL = frozenset((0, 2, 3, 4, 6, 7, 8, 9, 10, 11, 16, 17, 18, 19, 22, 23, 24, 25, 26,
+                              27, 28, 29, *range(32, 40), 42, 43, 44, 45, 46, 47))
+ORDINARY_REGIMM = frozenset((0, 1, 2, 3, 16, 17, 18, 19))
+ORDINARY_COP1 = frozenset((0, 2, 4, 6, 8, 16, 20))
+ORDINARY_BSHFL = frozenset((2, 3, 16, 20, 24))
+ORDINARY_MAJOR = frozenset((*range(2, 16), *range(20, 24), *range(32, 39), *range(40, 44), 46, 49, 57))
+VFPU_MAJOR = frozenset((18, 24, 25, 27, 50, 52, 53, 54, 55, 58, 60, 61, 62, 63))
+STORE_WIDTHS = {40: 1, 41: 2, 42: 4, 43: 4, 46: 4, 56: 4, 57: 4, 58: 4, 61: 16, 62: 16}
+
+
+class InspectionError(ValueError):
+    """A module or an inspection file that cannot be read."""
+
+
+def instruction_kind(word: int) -> str | None:
+    """``""`` for an ordinary instruction, the name of a special one, or None for an unknown word."""
+    major, rs, funct = word >> 26, word >> 21 & 31, word & 63
+    if major == 0:
+        if funct in ORDINARY_SPECIAL:
+            return ""
+        return {12: "syscall", 13: "break", 15: "sync"}.get(funct)
+    if major == 1:
+        return "" if word >> 16 & 31 in ORDINARY_REGIMM else None
+    if major == 16:
+        return "cop0"
+    if major == 17:
+        return "" if rs in ORDINARY_COP1 else None
+    if major == 28:
+        return {0: "halt", 0x24: "mfic", 0x26: "mtic"}.get(funct)
+    if major == 31:
+        return "" if funct in (0, 4) or (funct == 32 and word >> 6 & 31 in ORDINARY_BSHFL) else None
+    if major in VFPU_MAJOR:
+        return "vfpu"
+    if major in ORDINARY_MAJOR:
+        return ""
+    return {47: "cache", 48: "ll", 56: "sc"}.get(major)
+
+
+def _sections(data: bytes) -> list[tuple[int, int, int, bytes]]:
+    """(type, flags, address, bytes) of each section, every bound checked against the file."""
+    if len(data) < 52 or data[:7] != b"\x7fELF\x01\x01\x01":
+        raise InspectionError("not a little-endian ELF32 module")
+    shoff, shentsize, shnum = struct.unpack_from("<I10xHH", data, 32)
+    if shentsize != 40 or not shnum or shoff + shnum * 40 > len(data):
+        raise InspectionError("the section table is missing or cut short")
+    sections = []
+    for index in range(shnum):
+        _name, kind, flags, address, offset, size = struct.unpack_from("<6I", data, shoff + index * 40)
+        if kind == SHT_NOBITS:
+            size = 0
+        if offset + size > len(data):
+            raise InspectionError(f"section {index} is cut short")
+        sections.append((kind, flags, address, data[offset:offset + size]))
+    return sections
+
+
+def _relocated_words(sections: list[tuple[int, int, int, bytes]]) -> set[int]:
+    """The addresses whose immediate the loader changes: they name the module's own memory."""
+    relocated: set[int] = set()
+    for kind, _flags, _address, content in sections:
+        if kind != SHT_PRXREL:
+            continue
+        for offset, info in struct.iter_unpack("<II", content[:len(content) & ~7]):
+            if info & 0xFF in (R_MIPS_HI16, R_MIPS_LO16):
+                relocated.add(offset)
+    return relocated
+
+
+def _absolute_stores(address: int, words: tuple[int, ...], relocated: set[int]) -> list[str]:
+    """Stores whose address is a constant the loader does not relocate, as ``width@address``.
+
+    Constants are followed along the code in address order. They survive a branch target, which
+    can name a store too many but not too few, and end at a write to their register, at a jump
+    that does not come back, and for the registers a call may change, at a call.
+    """
+    constants: dict[int, int] = {0: 0}
+    stores = []
+    pending = ""   # what the previous word's transfer does once this delay slot has run
+    for index, word in enumerate(words):
+        pc = address + index * 4
+        major, rs, rt, rd = word >> 26, word >> 21 & 31, word >> 16 & 31, word >> 11 & 31
+        immediate = (word & 0xFFFF) - (0x10000 if word & 0x8000 else 0)
+        ending, pending = pending, ""
+        if major in STORE_WIDTHS:
+            offset = immediate & ~3 if major in (58, 61, 62) else immediate
+            if rs in constants and pc not in relocated:
+                stores.append(f"{STORE_WIDTHS[major]}@0x{constants[rs] + offset & 0xFFFFFFFF:08x}")
+        written, value = None, None
+        if major == 15:
+            written, value = rt, (word & 0xFFFF) << 16
+        elif major in (8, 9, 13):
+            written = rt
+            if rs in constants:
+                value = (constants[rs] | word & 0xFFFF) if major == 13 else constants[rs] + immediate
+        elif major == 0 and word & 63 in (33, 37) and rs in constants and rt in constants:
+            written, value = rd, constants[rs] + constants[rt]   # a move has $zero as one operand
+        elif major in (0, 28):
+            written = rd
+        elif 10 <= major <= 14 or 32 <= major <= 38 or major in (31, 48, 56):
+            written = rd if major == 31 and word & 63 == 32 else rt
+        elif major in (17, 18) and rs in (0, 2, 3):
+            written = rt
+        if written:
+            constants.pop(written, None)
+            if value is not None and pc not in relocated:
+                constants[written] = value & 0xFFFFFFFF
+        if ending == "call":
+            constants = {reg: known for reg, known in constants.items() if reg == 0 or 16 <= reg <= 23 or reg == 30}
+        elif ending == "jump":
+            constants = {0: 0}
+        if major == 3 or (major == 0 and word & 63 == 9) or (major == 1 and rt >= 16):
+            pending = "call"
+        elif major == 2 or (major == 0 and word & 63 == 8) or (major == 4 and rs == rt):
+            pending = "jump"
+    return stores
+
+
+def inspect(data: bytes) -> dict[str, Any]:
+    """What one linked probe module imports, runs, stores to, opens and prints."""
+    sections = _sections(data)
+    try:
+        table = parse_import_table(data)
+    except ImportTableError as exc:
+        raise InspectionError(f"its import table cannot be read: {exc}") from exc
+    imports: dict[str, list[str]] = {}
+    for func in table.funcs:
+        imports.setdefault(func.library, []).append(f"0x{func.nid:08x}")
+    stubs = {func.stub_addr + offset for func in table.funcs for offset in (0, 4)}
+    relocated = _relocated_words(sections)
+    special: Counter[str] = Counter()
+    unknown: Counter[str] = Counter()
+    stores: Counter[str] = Counter()
+    strings: list[str] = []
+    code = 0
+    for _kind, flags, address, content in sections:
+        if not flags & SHF_ALLOC or not content:
+            continue
+        if not flags & SHF_EXECINSTR:
+            strings += [match.group().decode("ascii") for match in STRING_RE.finditer(content)]
+            continue
+        words = struct.unpack(f"<{len(content) // 4}I", content[:len(content) & ~3])
+        code += len(words)
+        for index, word in enumerate(words):
+            if address + index * 4 in stubs:   # the loader writes these; the imports name them
+                continue
+            kind_name = instruction_kind(word)
+            if kind_name is None:
+                unknown[f"0x{word:08x}"] += 1
+            elif kind_name:
+                special[kind_name] += 1
+        stores.update(_absolute_stores(address, words, relocated))
+    if not code:
+        raise InspectionError("it holds no code")
+    return {
+        "module_attributes": f"0x{table.module_attributes:04x}",
+        "imports": {library: sorted(nids) for library, nids in sorted(imports.items())},
+        "imported_variables": {library: count for library, count in sorted(table.variables)},
+        "special_instructions": dict(sorted(special.items())),
+        "absolute_stores": dict(sorted(stores.items())),
+        "device_paths": sorted({text for text in strings if DEVICE_PATH_RE.search(text)}),
+        "record_lines": sorted({COMMIT_RE.sub("<commit>", text) for text in strings if RECORD_PREFIX in text}),
+        "unknown_instructions": dict(sorted(unknown.items())),
+        "commits": sorted({commit for text in strings for commit in COMMIT_RE.findall(text) if commit.strip("0")}),
+    }
+
+
+def load_inspections(path: Path = MANIFEST) -> dict[str, dict[str, Any]]:
+    """The reviewed inspections of the oracle manifest, by campaign case."""
+    try:
+        cases = json.loads(path.read_text(encoding="utf-8"))["probe_inspections"]
+        if not isinstance(cases, dict):
+            raise ValueError("probe_inspections is not an object")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise InspectionError(f"{path.name}: {exc!r}") from exc
+    return cases
+
+
+def _store_inspections(cases: dict[str, dict[str, Any]], path: Path) -> None:
+    """Rewrite the manifest's ``probe_inspections`` object and leave every other line alone."""
+    text = path.read_text(encoding="utf-8")
+    block = json.dumps(dict(sorted(cases.items())), indent=2).replace("\n", "\n  ")
+    start = text.index('\n  "probe_inspections": {') + 1
+    end = text.index("},\n", start) if text.startswith('  "probe_inspections": {}', start) else (
+        text.index("\n  },\n", start) + 3)
+    path.write_text(text[:start] + '  "probe_inspections": ' + block + text[end + 1:],
+                    encoding="utf-8", newline="\n")
+
+
+def _differences(name: str, reviewed: Any, found: Any) -> list[str]:
+    """One line for each thing the two sides of one field do not share."""
+    if reviewed == found:
+        return []
+    label = name.replace("_", " ")
+    if isinstance(found, dict) and isinstance(reviewed, dict):
+        lines = []
+        for key in sorted(reviewed.keys() | found.keys()):
+            if isinstance(found.get(key, []), list) and isinstance(reviewed.get(key, []), list):
+                lines += _differences(f"{label}: {key}", reviewed.get(key, []), found.get(key, []))
+            elif reviewed.get(key) != found.get(key):
+                lines.append(f"{label}: {key}: reviewed {reviewed.get(key, 0)}, found {found.get(key, 0)}")
+        return lines
+    if isinstance(found, list) and isinstance(reviewed, list):
+        return ([f"{label}: unlisted {item!r}" for item in found if item not in reviewed]
+                + [f"{label}: missing {item!r}" for item in reviewed if item not in found])
+    return [f"{label}: reviewed {reviewed!r}, found {found!r}"]
+
+
+def refusals(data: bytes, case_id: str, source_commit: str | None = None,
+             cases: dict[str, dict[str, Any]] | None = None) -> tuple[bool, list[str]]:
+    """Whether the case has a reviewed inspection, and every reason not to load the module."""
+    if cases is None:
+        cases = load_inspections()
+    reviewed = cases.get(case_id)
+    try:
+        found = inspect(data)
+    except InspectionError as exc:
+        return reviewed is not None, [str(exc)]
+    problems = []
+    commits = found.pop("commits")
+    if source_commit:
+        problems += [f"it was built from commit {commit}, not {source_commit.lower()}"
+                     for commit in commits if commit != source_commit.lower()]
+    if reviewed is None:
+        problems += [f"unknown instruction {word}" for word in found["unknown_instructions"]]
+    else:
+        for name in sorted(reviewed.keys() | found.keys()):
+            problems += _differences(name, reviewed.get(name), found.get(name))
+    return reviewed is not None, problems
+
+
+def _main_inspect(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="user_mode_imports.py --inspect",
+                                     description="Inspect a built PSP probe before it is loaded.")
+    parser.add_argument("case", help="the campaign case id the PRX was built for")
+    parser.add_argument("prx", type=Path)
+    parser.add_argument("--source-commit", help="the full commit the PRX must have been built from")
+    parser.add_argument("--manifest", type=Path, default=MANIFEST)
+    parser.add_argument("--write", action="store_true", help="record this PRX as the reviewed build")
+    args = parser.parse_args(argv)
+    try:
+        data = args.prx.read_bytes()
+        cases = load_inspections(args.manifest)
+    except (OSError, InspectionError) as exc:
+        print(f"PROBE_INSPECTION: {exc}", file=sys.stderr)
+        return EXIT_UNREADABLE
+    if args.write:
+        try:
+            cases[args.case] = {name: value for name, value in inspect(data).items() if name != "commits"}
+        except InspectionError as exc:
+            print(f"PROBE_INSPECTION: REFUSED {args.case}: {exc}", file=sys.stderr)
+            return 1
+    known, problems = refusals(data, args.case, args.source_commit, cases)
+    for problem in problems:
+        print(f"PROBE_INSPECTION: REFUSED {args.case}: {problem}", file=sys.stderr)
+    if problems:
+        return 1
+    if args.write:
+        _store_inspections(cases, args.manifest)
+        print(f"PROBE_INSPECTION: WROTE {args.case}")
+        return EXIT_OK
+    if not known:
+        print(f"PROBE_INSPECTION: NOT_RUN {args.case}: no reviewed build is recorded; see --write",
+              file=sys.stderr)
+        return 1
+    print(f"PROBE_INSPECTION: OK {args.case}")
+    return EXIT_OK
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    if args[:1] == ["--inspect"]:
+        return _main_inspect(args[1:])
     exact: dict[str, frozenset[int]] = {}
     forbidden: set[str] = set()
     only_exact = False

@@ -68,6 +68,33 @@ Bounded follow-up cases for issues #69, #311, and #303 are `CASE=ge-nan`,
 `CASE=delay-zero` records were measured on the accepted 2026-10-01 PSPLink
 campaign and are indexed in `docs/HARDWARE_ORACLE.md`.
 
+## Checking a built probe before it is loaded
+
+A probe is reviewed as source, but the PSP runs the PRX the toolchain made from it.
+[`user_mode_imports.py --inspect`](../../../tools/psp_oracle/user_mode_imports.py) reads that PRX
+without running it and compares its imports, unusual instructions, stores to constant addresses
+outside the module, device paths and record lines with a reviewed build (`probe_inspections` in
+[`manifest.json`](../../../tools/psp_oracle/manifest.json)). `run_psplink.py` does this for every campaign
+PRX before it connects to the PSP and refuses the whole campaign when one differs, is cut short or
+was built from another commit. Its report names each case's result under `probe_inspections`:
+`MATCHED`, or `NOT_RUN` for a case with no reviewed build yet, which loads as before.
+
+To add a case, or after a change that is meant to alter one, build it, record it and read the
+difference before committing it:
+
+```bash
+python tools/psp_oracle/user_mode_imports.py --inspect <case> --write <path to the PRX>
+git diff tools/psp_oracle/manifest.json
+```
+
+It follows constant addresses only. A store through a pointer from memory, or a path put together at
+run time, is not seen, so the import list and the source review still matter. A helper PRX that a
+probe loads by itself is not checked.
+
+After a run, the runner reads the raw host0 record a second time (`raw_record_disagreements` in
+`run_psplink.py`), without any code from the first reader, and rejects the case when the two readings
+differ.
+
 ## Transport write-readback (`CASE=transport-write`)
 
 The PSP writes a fixed 64-byte pattern (byte `i` =

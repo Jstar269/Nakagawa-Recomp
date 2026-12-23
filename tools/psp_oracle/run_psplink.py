@@ -45,9 +45,11 @@ if _PACKAGE_PARENT not in sys.path:
 try:
     from . import parse_golden as _parse_golden
     from . import protocol as _protocol
+    from . import user_mode_imports as _user_mode_imports
 except ImportError:  # direct ``python tools/psp_oracle/run_psplink.py`` invocation
     from psp_oracle import parse_golden as _parse_golden  # type: ignore[no-redef]
     from psp_oracle import protocol as _protocol  # type: ignore[no-redef]
+    from psp_oracle import user_mode_imports as _user_mode_imports  # type: ignore[no-redef]
 
 ParsedOutput = _protocol.ParsedOutput
 ProtocolError = _protocol.ProtocolError
@@ -2446,6 +2448,10 @@ class PsplinkCampaignRunner:
                 _validate_model_code_expectation(device_model_raw_value, self.model_code)
                 canonical = _canonicalize_psp(host0_record_text, metadata_args)
                 canonical_parsed = parse_case_records(canonical)
+                for problem in raw_record_disagreements(
+                    host0_record_text, canonical_parsed.metadata, canonical_parsed.results
+                ):
+                    disqualify(f"the second reader of the raw record disagrees: {problem}")
                 parsed_ok = bool(canonical_parsed.results) and all(
                     item.status == "PASS" for item in canonical_parsed.results
                 )
@@ -3948,6 +3954,31 @@ def _has_newer_qualified_boot(
     )
 
 
+def _inspect_campaign_binaries(
+    cases: Iterable[CampaignCase], source_commit: str | None
+) -> tuple[dict[str, str], str | None]:
+    """Inspect each PRX statically before anything reaches the PSP (#3914).
+
+    Returns the verdict of each case, ``MATCHED`` or ``NOT_RUN`` when no reviewed inspection is
+    recorded for it, and the reason to refuse the whole campaign, if any.
+    """
+
+    commit = source_commit if source_commit and _FULL_COMMIT_RE.fullmatch(source_commit) else None
+    verdicts: dict[str, str] = {}
+    problems: list[str] = []
+    try:
+        reviewed = _user_mode_imports.load_inspections()
+        for case in cases:
+            known, refused = _user_mode_imports.refusals(
+                case.binary.read_bytes(), case.case_id, commit, reviewed
+            )
+            verdicts[case.case_id] = "REFUSED" if refused else "MATCHED" if known else "NOT_RUN"
+            problems += [f"{case.case_id}: {problem}" for problem in refused]
+    except (OSError, ValueError) as exc:
+        problems.append(f"probe inspection could not run ({type(exc).__name__})")
+    return verdicts, "probe inspection: " + "; ".join(problems) if problems else None
+
+
 def run_campaign_plan(
     plan_path: Path,
     *,
@@ -3966,6 +3997,9 @@ def run_campaign_plan(
         return 2, {"status": "REFUSED", "reason": str(exc)}
 
     summary = _campaign_queue_summary()
+    inspections, refused = _inspect_campaign_binaries(cases, str(plan["source_commit"]))
+    if refused:
+        return 2, {"status": "REFUSED", "reason": refused, **summary}
     if dry_run:
         source_problem = _check_source_tree(str(plan["source_commit"]))
         if source_problem:
@@ -3975,6 +4009,7 @@ def run_campaign_plan(
             "campaign_id": plan["campaign_id"],
             "case_count": len(cases),
             "hardware_started": False,
+            "probe_inspections": inspections,
             **summary,
         }
 
@@ -4144,6 +4179,7 @@ def run_campaign_plan(
     report.update({
         "campaign_id": plan["campaign_id"],
         "queue_case_count": len(cases),
+        "probe_inspections": inspections,
         "start_case_index": start_index,
         "checkpoint_state": state.get("state"),
         "checkpoint_next_case_index": state.get("next_case_index"),
@@ -4535,6 +4571,92 @@ def _device_identity(text: str, args: argparse.Namespace) -> dict[str, object]:
         "DEVICE_IDENTITY_STATUS": _combine_identity(commit_status, digest_status),
         "DEVICE_IDENTITY_BLOCKERS": blockers,
     }
+
+
+# ---- A second reader of the raw record, to check the first (#3914) ----
+# protocol.py parses a probe's host0 log and _canonicalize_psp completes its metadata. Every later
+# step trusts what they return, so a fault there would turn a correct measurement into a wrong one
+# unnoticed. These functions read the same raw text on their own and name each value the two
+# readings do not share. They call nothing else in this package on purpose, which a test holds:
+# code that both readers shared could be wrong in both. They check agreement, not validity;
+# whether a stream is complete and allowed is the first reader's and the campaign contract's to say.
+_RAW_RECORD_WORD = "NAKAGAWA_PSP_TEST"
+_RAW_META_WORD = "NAKAGAWA_PSP_META"
+
+
+def _raw_pairs(line: str) -> list[tuple[str, str]]:
+    """The ``name=value`` words after a line's first word, in order."""
+    pairs = []
+    word = ""
+    first = True
+    for char in line + " ":
+        if char not in " \t":
+            word += char
+            continue
+        if word and not first:
+            cut = word.find("=")
+            pairs.append((word, "") if cut < 0 else (word[:cut], word[cut + 1:]))
+        if word:
+            first = False
+        word = ""
+    return pairs
+
+
+def _read_raw_record(text: str) -> tuple[dict[str, str], list[list[tuple[str, str]]]]:
+    """The metadata and, in stream order, the fields of each result record."""
+    metadata: dict[str, str] = {}
+    records = []
+    start = 0
+    while start < len(text):
+        end = text.find("\n", start)
+        end = len(text) if end < 0 else end
+        line = text[start:end].strip("\r \t")
+        start = end + 1
+        if line[:len(_RAW_META_WORD) + 1] == _RAW_META_WORD + " ":
+            metadata.update(_raw_pairs(line))
+        elif line[:len(_RAW_RECORD_WORD) + 1] == _RAW_RECORD_WORD + " ":
+            records.append(_raw_pairs(line))
+    return metadata, records
+
+
+def _raw_value_measured(value: str) -> bool:
+    """A probe prints ``unknown`` or zeros for what only the host can fill in."""
+    return value.lower() not in ("", "unknown") and value.strip("0") != ""
+
+
+def raw_record_disagreements(raw_text: str, metadata: Iterable[tuple[str, str]], results: Iterable[Any]) -> list[str]:
+    """Each point where a parsed stream differs from the raw text, empty when they agree.
+
+    ``results`` holds records with ``test_id``, ``case_id``, ``status`` and ``values`` (name and
+    value pairs), as ``protocol.ParsedOutput`` does.
+    """
+    raw_metadata, raw_records = _read_raw_record(raw_text)
+    parsed_metadata = dict(metadata)
+    parsed = list(results)
+    problems = []
+    for name, value in raw_metadata.items():
+        other = parsed_metadata.get(name)
+        # The host fills in the model and firmware the operator recorded, and may complete a commit.
+        if name in ("source_commit", "binary_sha256"):
+            if len(value) not in (40, 64) or not _raw_value_measured(value):
+                continue
+            value, other = value.lower(), other and other.lower()
+        elif name in ("model", "firmware"):
+            continue
+        if other != value:
+            problems.append(f"metadata {name}: raw {value!r}, parsed {other!r}")
+    if len(raw_records) != len(parsed):
+        problems.append(f"the raw text holds {len(raw_records)} records, the parsed stream {len(parsed)}")
+    for number, (raw, record) in enumerate(zip(raw_records, parsed, strict=False), 1):
+        expected = sorted(pair for pair in raw if pair[0] != "schema")
+        found = sorted([("test_id", record.test_id), ("case_id", record.case_id),
+                        ("status", record.status), *record.values])
+        if expected != found:
+            only_raw = [f"{name}={value}" for name, value in expected if (name, value) not in found]
+            only_parsed = [f"{name}={value}" for name, value in found if (name, value) not in expected]
+            problems.append(f"record {number}: raw {' '.join(only_raw) or 'the same names'}, "
+                            f"parsed {' '.join(only_parsed) or 'without them'}")
+    return problems
 
 
 def _canonicalize_psp(text: str, args: argparse.Namespace) -> str:
@@ -5013,6 +5135,9 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error("campaign --out cannot replace the transport-write evidence file")
             if campaign_output in {case.binary for case in cases}:
                 parser.error("campaign --out cannot replace a probe PRX")
+        inspections, refused = _inspect_campaign_binaries(cases, args.source_commit)
+        if refused:
+            parser.error(refused)
         pspsh_argv = _argv_json(parser, args.pspsh_argv_json, "--pspsh-argv-json")
         usbhostfs_argv = _argv_json(
             parser, args.usbhostfs_argv_json, "--usbhostfs-argv-json"
@@ -5032,6 +5157,7 @@ def main(argv: list[str] | None = None) -> int:
             shell_verification_timeout=args.shell_verification_timeout,
         )
         report = runner.run(cases)
+        report["probe_inspections"] = inspections
         rendered = dump_json(report)
         if args.out:
             args.out.parent.mkdir(parents=True, exist_ok=True)

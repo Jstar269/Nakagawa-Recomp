@@ -120,6 +120,19 @@ FAULT_SEMANTIC = "semantic"
 FAULT_EVIDENCE = "evidence"
 
 
+_real_inspection = run_psplink_module._inspect_campaign_binaries
+
+
+def setUpModule() -> None:
+    """These tests drive the runner's scheduling with placeholder files in place of PRXs, which the
+    static inspection before a load (#3914) refuses. It has its own tests in
+    tools/test_psp_oracle.py, and the plan's dry run below runs the real one."""
+    inspection = patch.object(run_psplink_module, "_inspect_campaign_binaries",
+                              lambda cases, _commit: ({case.case_id: "NOT_RUN" for case in cases}, None))
+    inspection.start()
+    unittest.addModuleCleanup(inspection.stop)
+
+
 class ProtocolError(ValueError):
     """A frame violates the wire format."""
 
@@ -3657,6 +3670,20 @@ class HardwareRunnerProtocolTests(unittest.TestCase):
                 sum(row["estimated_seconds"] for row in report["queue"]),
             )
             self.assertFalse((output_root / "checkpoint.json").exists())
+            self.assertEqual(set(report["probe_inspections"]), set(CAMPAIGN_QUEUE_CASES))
+
+            # #3914: the plan's own binaries are inspected first, and these are no PSP modules.
+            with patch.object(run_psplink_module, "_inspect_campaign_binaries", _real_inspection):
+                code, report = run_campaign_plan(
+                    plan_path,
+                    dry_run=False,
+                    pspsh_argv=["pspsh", "-e", "{remote_command}"],
+                    usbhostfs_argv=["usbhostfs_pc", "{host0_root}"],
+                    transport_factory=lambda **_kwargs: self.fail("the PSP was contacted"),
+                )
+            self.assertEqual((code, report["status"]), (2, "REFUSED"))
+            self.assertIn("probe inspection: transport-write: not a little-endian ELF32 module",
+                          str(report["reason"]))
 
     def test_campaign_resets_between_cases_and_reuses_preflight_qualification(self):
         with tempfile.TemporaryDirectory(

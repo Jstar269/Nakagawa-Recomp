@@ -9,6 +9,240 @@
     "MEASURED": "committed, publication-eligible documentation records a real-hardware run of the cases named in evidence_cases; evidence_ref names that document section and evidence_cases must each appear in it verbatim",
     "citation_rule": "tools/hle_manifest.py grants HARDWARE_MEASURED only from hardware_evidence, and only when MEASURED resolves its evidence_ref through assets/public_source_profile.json and every evidence_case appears in the cited section; status describes the probe source and never grants evidence"
   },
+  "probe_inspections": {
+    "smoke": {
+      "module_attributes": "0x0000",
+      "imports": {
+        "InterruptManager": [
+          "0xd61e6961"
+        ],
+        "IoFileMgrForUser": [
+          "0x109f50bc",
+          "0x27eb27b8",
+          "0x42ec03ac",
+          "0x54f5fb11",
+          "0x55f4717d",
+          "0x6a638d83",
+          "0x810c4bc3",
+          "0xace946e8",
+          "0xb29ddf9c",
+          "0xe3eb004c",
+          "0xeb092469",
+          "0xf27a9c51"
+        ],
+        "Kernel_Library": [
+          "0x092968f4",
+          "0x15b6446b",
+          "0x47a0b729",
+          "0x5f10d406",
+          "0xb55249d2",
+          "0xbea46419"
+        ],
+        "LoadExecForUser": [
+          "0x05572a5f"
+        ],
+        "ModuleMgrForUser": [
+          "0xd675ebb8"
+        ],
+        "StdioForUser": [
+          "0x172d316e",
+          "0xa6bab2e9",
+          "0xf78ba90a"
+        ],
+        "SysMemUserForUser": [
+          "0x237dbd4f",
+          "0x9d9a5ba1",
+          "0xa291f107",
+          "0xb6d61d02"
+        ],
+        "ThreadManForUser": [
+          "0x17c1684e",
+          "0x19cff145",
+          "0x278c0df5",
+          "0x28b6489c",
+          "0x293b45b8",
+          "0x33be4024",
+          "0x383f7bcc",
+          "0x3f53e640",
+          "0x446d8de6",
+          "0x4e3a1105",
+          "0x60107536",
+          "0x74829b76",
+          "0x876dbfad",
+          "0x884c9f90",
+          "0x9ace131e",
+          "0x9fa03cd3",
+          "0xaa73c935",
+          "0xceadeb47",
+          "0xd59ead2f",
+          "0xd6da4ba1",
+          "0xdf52098f",
+          "0xf0b7da1c",
+          "0xf475845d"
+        ],
+        "UtilsForUser": [
+          "0x79d1c3fa"
+        ],
+        "sceAudio": [
+          "0x6fc46853"
+        ],
+        "sceNetInet": [
+          "0x7aa671bc",
+          "0x8d7284ea",
+          "0xcda85c99",
+          "0xfbabe411"
+        ],
+        "scePower": [
+          "0x843fbf43",
+          "0xb8d7b3fb",
+          "0xbd681969",
+          "0xfdb5bfe9"
+        ],
+        "sceUtility": [
+          "0xa5da2406"
+        ]
+      },
+      "imported_variables": {},
+      "special_instructions": {
+        "break": 24,
+        "mfic": 1,
+        "mtic": 2
+      },
+      "absolute_stores": {
+        "4@0x00000001": 1,
+        "4@0xfffffffe": 1
+      },
+      "device_paths": [
+        "host0:/",
+        "host0:/nakagawa_transport_write.bin",
+        "host0:/smoke_log.txt"
+      ],
+      "record_lines": [
+        "NAKAGAWA_PSP_COMPLETE schema=1 status=%s\n",
+        "NAKAGAWA_PSP_COMPLETE schema=1 status=FAIL\n",
+        "NAKAGAWA_PSP_META schema=1 source=%s model=unknown firmware=unknown binary_sha256=0000000000000000000000000000000000000000000000000000000000000000 source_commit=<commit> fixture=%s\n",
+        "NAKAGAWA_PSP_ORACLE",
+        "NAKAGAWA_PSP_TEST schema=1 test_id=PSP-SMOKE-001 case_id=sum-1-to-100 status=%s result=0x%08x out0=0x%08x\n"
+      ],
+      "unknown_instructions": {}
+    },
+    "transport-write": {
+      "module_attributes": "0x0000",
+      "imports": {
+        "InterruptManager": [
+          "0xd61e6961"
+        ],
+        "IoFileMgrForUser": [
+          "0x109f50bc",
+          "0x27eb27b8",
+          "0x42ec03ac",
+          "0x54f5fb11",
+          "0x55f4717d",
+          "0x6a638d83",
+          "0x810c4bc3",
+          "0xace946e8",
+          "0xb29ddf9c",
+          "0xe3eb004c",
+          "0xeb092469",
+          "0xf27a9c51"
+        ],
+        "Kernel_Library": [
+          "0x092968f4",
+          "0x15b6446b",
+          "0x47a0b729",
+          "0x5f10d406",
+          "0xb55249d2",
+          "0xbea46419"
+        ],
+        "LoadExecForUser": [
+          "0x05572a5f"
+        ],
+        "ModuleMgrForUser": [
+          "0xd675ebb8"
+        ],
+        "StdioForUser": [
+          "0x172d316e",
+          "0xa6bab2e9",
+          "0xf78ba90a"
+        ],
+        "SysMemUserForUser": [
+          "0x237dbd4f",
+          "0x9d9a5ba1",
+          "0xa291f107",
+          "0xb6d61d02"
+        ],
+        "ThreadManForUser": [
+          "0x17c1684e",
+          "0x19cff145",
+          "0x278c0df5",
+          "0x28b6489c",
+          "0x293b45b8",
+          "0x33be4024",
+          "0x383f7bcc",
+          "0x3f53e640",
+          "0x446d8de6",
+          "0x4e3a1105",
+          "0x60107536",
+          "0x74829b76",
+          "0x876dbfad",
+          "0x884c9f90",
+          "0x9ace131e",
+          "0x9fa03cd3",
+          "0xaa73c935",
+          "0xceadeb47",
+          "0xd59ead2f",
+          "0xd6da4ba1",
+          "0xdf52098f",
+          "0xf0b7da1c",
+          "0xf475845d"
+        ],
+        "UtilsForUser": [
+          "0x79d1c3fa"
+        ],
+        "sceAudio": [
+          "0x6fc46853"
+        ],
+        "sceNetInet": [
+          "0x7aa671bc",
+          "0x8d7284ea",
+          "0xcda85c99",
+          "0xfbabe411"
+        ],
+        "scePower": [
+          "0x843fbf43",
+          "0xb8d7b3fb",
+          "0xbd681969",
+          "0xfdb5bfe9"
+        ],
+        "sceUtility": [
+          "0xa5da2406"
+        ]
+      },
+      "imported_variables": {},
+      "special_instructions": {
+        "break": 24,
+        "mfic": 1,
+        "mtic": 2
+      },
+      "absolute_stores": {
+        "4@0x00000001": 1,
+        "4@0xfffffffe": 1
+      },
+      "device_paths": [
+        "host0:/",
+        "host0:/nakagawa_transport_write.bin",
+        "host0:/transport_write_log.txt"
+      ],
+      "record_lines": [
+        "NAKAGAWA_PSP_COMPLETE schema=1 status=%s\n",
+        "NAKAGAWA_PSP_COMPLETE schema=1 status=FAIL\n",
+        "NAKAGAWA_PSP_META schema=1 source=%s model=unknown firmware=unknown binary_sha256=0000000000000000000000000000000000000000000000000000000000000000 source_commit=<commit> fixture=%s\n",
+        "NAKAGAWA_PSP_ORACLE",
+        "NAKAGAWA_PSP_TEST schema=1 test_id=%s case_id=%s status=%s result=0x%08x"
+      ],
+      "unknown_instructions": {}
+    }
+  },
   "tests": [
     {
       "id": "PSP-SMOKE-001",
