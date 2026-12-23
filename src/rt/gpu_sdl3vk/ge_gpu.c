@@ -13,11 +13,11 @@
  * Architecture: ge.c keeps doing vertex decode + T&L + clipping + primitive acceptance
  * (the parts validated against PPSSPP), then hands SCREEN-SPACE primitives to this
  * backend through the GeGpuHooks seam. Primitives render on the GPU, except the states it
- * cannot draw exactly (gpu_state_unsupported_reason, textured lines, clear-mode lines and points,
- * textured points with mip levels): those go to
- * ge.c's software rasterizer, counted by reason (GEGPU_FALLBACK_*); unmappable blend modes
- * are approximated (see build_state). GE framebuffers are PERSISTENT GPU images (color RGBA8 + shared D16
- * depth keyed by zbp): no guest-VRAM upload/readback per flush. Guest VRAM is read only
+ * cannot draw exactly (gpu_state_unsupported_reason, clear-mode lines and points, textured ones
+ * with mip levels, lines textured from the framebuffer they draw): those go to
+ * ge.c's software rasterizer, counted by reason (GEGPU_FALLBACK_*); blend modes fixed function
+ * cannot express run in the fragment shader (see build_state). GE framebuffers are PERSISTENT GPU
+ * images (color RGBA8 + shared D16 depth keyed by zbp): no guest-VRAM upload/readback per flush. Guest VRAM is read only
  * when a target is first created (or invalidated by a CPU write: movie decode, DMA),
  * and written only on the rare paths that genuinely consume it (CLUT load from VRAM,
  * target eviction). Presentation blits the GPU image directly to the swapchain.
@@ -96,8 +96,9 @@
  *    back to ge.c (gpu_state_unsupported_reason).
  *  - Lines: a line runs ge.c draw_line_vtx's DDA here and draws its pixels as one-pixel
  *    quads (hook_line), a textured one at the texel each pixel samples in ge.c. A point is a
- *    one-pixel quad with ge.c's values (hook_point). Lines whose filter pick is linear,
- *    textures with mip levels on a line or a point, and clear-mode lines and points fall back to ge.c.
+ *    one-pixel quad with ge.c's values (hook_point). Lines textured from
+ *    the framebuffer they draw, textures with mip levels on a line or a point, and clear-mode lines
+ *    and points fall back to ge.c.
  *  - Render scale (default 1): SR_RESOLUTION_SCALE carries the player's Settings >
  *    Internal Render Resolution choice (1..4); SR_GPU_SCALE overrides it as an
  *    explicit diagnostic (sr_parse_render_scale in ge_gpu.h). Targets/depth/snapshot images are

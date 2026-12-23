@@ -75,8 +75,7 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   is rendered and written back to guest VRAM + the software z-buffer in the native
   format (16-bit round trip is lossless). Anything unsupported — clear-mode lines and
   points, textured ones with mip levels, lines textured from the framebuffer they draw,
-  doubled-alpha blend factors, min/max/absdiff blend equations, two distinct FIX
-  constants, partial-byte write masks — flushes and falls back to the software
+  partial-channel write masks — flushes and falls back to the software
   rasterizer in correct order. Presentation/snapshot code is unchanged.
 - A target is known by its address. When the GE draws at that address with another stride or format,
   as a glow pass draws its smaller 8888 copies over the 5650 back buffer several times a frame, the
@@ -102,7 +101,10 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   list words) has them written back first (`hook_ram_prepare`, by the span in `g_ge_ram_lo` and
   `g_ge_ram_hi`). A framebuffer whose 272 rows leave main RAM stays on `ge.c` (`ram_fb`), and so does a draw
   into one that textures, at any level, from rows of it inside the scissor, where `ge.c` samples pixels the
-  same draw has stored. `ram-target` in `gpu-coherence-selftest` compares guest memory at each run's end.
+  same draw has stored. A blend into an 8888 RAM framebuffer that fixed function can express uses the
+  fixed-function blend, as one in VRAM does, so guest memory may then differ from `ge.c`'s by up to 2 a colour
+  channel for each blend over a pixel (the bound below), never in alpha. `ram-target` in `gpu-coherence-selftest`
+  compares guest memory at each run's end, and holds its blended 8888 cell to that bound.
 - Ordered dithering is reproduced: `psp.frag` adds the GE's 4x4 matrix (the `dith` push
   constant, enabled by flag bit 512) at the guest pixel position, after the shader blend and
   before the 16-bit store quantization, as `ge.c` does. Fixed-function

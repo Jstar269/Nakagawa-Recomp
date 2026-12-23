@@ -21741,9 +21741,11 @@ static int rfb_run(int gpu, uint32_t fmt, uint8_t *out) {
  * rows, a mip level or a palette that the second target drew must be its pixels; a texture that runs
  * past the last column or the last row reads the bytes ge.c reads there, not the edge of the
  * image; one of buffer width 0 has rows of its own width, as ge.c reads it; and a texture that meets
- * the rows the scissor lets the draw write, at any level, stays on ge.c. */
+ * the rows the scissor lets the draw write, at any level, stays on ge.c. RFB_NEAR_BLEND reads no texture:
+ * one blended sprite over each tile of the 8888 target takes the fixed-function blend, as in a VRAM
+ * target, so guest memory may differ from ge.c's by PARITY_FF_BOUND a colour channel, never in alpha. */
 enum { RFB_NEAR_5650, RFB_NEAR_8888, RFB_NEAR_LEVEL, RFB_NEAR_PALETTE, RFB_NEAR_COLUMNS, RFB_NEAR_ROWS,
-       RFB_NEAR_WIDTH0, RFB_NEAR_WIDTH0_STRIDE, RFB_NEAR_BELOW, RFB_NEAR_ABOVE,
+       RFB_NEAR_WIDTH0, RFB_NEAR_WIDTH0_STRIDE, RFB_NEAR_BELOW, RFB_NEAR_ABOVE, RFB_NEAR_BLEND,
        RFB_NEAR_INTO, RFB_NEAR_SELF, RFB_NEAR_SELF_LEVEL, RFB_NEAR_SCISSOR_LAST, RFB_NEAR_SCISSOR_FIRST,
        RFB_NEAR_KINDS };   /* the kinds from RFB_NEAR_INTO on stay on ge.c */
 #define RFB_NEXT (RFB_BASE + 0x40000u)
@@ -21776,6 +21778,13 @@ static uint32_t rfb_near_list(int kind) {
     } else if (kind == RFB_NEAR_ABOVE || kind == RFB_NEAR_SCISSOR_FIRST) { /* rows 64 to 95; rows from 96, or 95 */
         stp_emit(&l, 0xD4, (kind == RFB_NEAR_ABOVE ? 96u : 95u) << 10);
         rfb_read(&l, &vaddr, RFB_NEXT + 64u * 2048u, 3u, 256u, 20.0f, 80.0f);
+    } else if (kind == RFB_NEAR_BLEND) {                   /* source alpha, one minus source alpha, add */
+        stp_emit(&l, 0x21, 1); stp_emit(&l, 0xDF, 2u | (3u << 4));
+        for (uint32_t i = 0; i < 40u; i++) {
+            const float x = (float)(60u * (i % 8u)), y = 48.0f * (float)(i / 8u);
+            stp_sprite(&l, &vaddr, wrap_hash(0x6286u + i), x + 4.0f, y + 4.0f, x + 56.0f, y + 44.0f, 0.0f);
+        }
+        stp_emit(&l, 0x21, 0);
     } else if (kind == RFB_NEAR_SELF_LEVEL) {              /* level 1 is rows 20 to 35; rows 22 to 53 drawn */
         for (uint32_t i = 0; i < 512u * 32u; i++) ((uint32_t *)SR_HOST(CTP_TEX))[i] = wrap_hash(0x4286u + i);
         rfb_read_level(&l, &vaddr, CTP_TEX, 512u, RFB_NEXT + 20u * 2048u, 3u, 256u, 0.0f, 22.0f);
@@ -21827,6 +21836,7 @@ static int rfb_near_cells(void) {
         "a mip level in the second target", "a palette in the second target", "a texture past the last column",
         "a texture past the last row", "a texture of buffer width 0", "a texture of buffer width 0, as wide as the stride",
         "a texture below the scissor's rows", "a texture above the scissor's rows",
+        "sprites blended into the 8888 target",
         "a texture that runs into the framebuffer", "a texture inside the framebuffer",
         "a mip level inside the framebuffer", "a texture from the scissor's last row",
         "a texture to the scissor's first row" };
@@ -21846,7 +21856,12 @@ static int rfb_near_cells(void) {
                                         kind == RFB_NEAR_BELOW || kind == RFB_NEAR_ABOVE;
         const unsigned long long soft = kind >= RFB_NEAR_INTO;
         unsigned diff = 0;
-        for (uint32_t i = 0; i < total; i += 4u) diff += memcmp(gpu_out + i, sw_out + i, 4u) != 0;
+        const int bound = kind == RFB_NEAR_BLEND ? PARITY_FF_BOUND : 0;
+        for (uint32_t i = 0; i < total; i += 4u) {
+            int over = gpu_out[i + 3u] != sw_out[i + 3u];
+            for (uint32_t c = 0; c < 3u; c++) over |= abs((int)gpu_out[i + c] - (int)sw_out[i + c]) > bound;
+            diff += over != 0;
+        }
         if (diff || fell != soft || failed || direct != want) {
             fprintf(stderr, "gpu coherence selftest [ram-target]: %s: %u pixels differ from ge.c, %llu software "
                             "primitives (want %llu), %lu without a target, %llu direct binds (want %llu)\n",
@@ -21903,7 +21918,8 @@ static int coherence_run_ram_target(void) {
     coherence_reset_depths();
     if (ok) printf("gpu coherence selftest: PASS %-22s four formats: a framebuffer in main RAM drawn on the GPU, sampled, "
                    "read as a palette and vertices, copied and stalled; guest memory equal to ge.c's at each run's "
-                   "end; %d reads at a RAM target's edges equal too\n", "ram-target", RFB_NEAR_KINDS);
+                   "end; %d reads at a RAM target's edges equal too, blended 8888 sprites within %d a channel\n",
+                   "ram-target", RFB_NEAR_KINDS - 1, PARITY_FF_BOUND);
     return ok;
 }
 
