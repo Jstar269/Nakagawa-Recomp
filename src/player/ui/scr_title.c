@@ -1322,12 +1322,18 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     (void)snprintf(label, sizeof(label), NK_UI_STR(TITLE_ENHANCEMENT_60HZ_FORMAT),
                                    title->enhancement_on ? NK_UI_STR(TITLE_ON) : NK_UI_STR(TITLE_OFF));
                     row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
-                    /* Up goes to the Fonts card over this one, when it is there: with a page
-                       scrolled down to its last cards the tab strip can be nearer. */
-                    const NkUiId above = model->achievements_status == NULL &&
-                                                 model->achievements_notice == NULL &&
-                                                 player_ui_host_is_pc(model->host)
-                                             ? PLAYER_UI_ID_TITLE_FONT_NOTE_GET : 0u;
+                    /* Up from this card's first line goes to the Fonts card over it, or to PLAY
+                       without one: with a page scrolled down to its last cards the tab strip
+                       can be nearer. */
+                    const bool fonts_above = !model->offer_ace && model->font_note_text != NULL &&
+                                             model->font_note_text[0] != '\0';
+                    NkUiId above = 0u;
+                    if (model->achievements_status == NULL && model->achievements_notice == NULL &&
+                        player_ui_host_is_pc(model->host)) {
+                        above = fonts_above ? PLAYER_UI_ID_TITLE_FONT_NOTE_GET
+                                : title->primary_action == PLAYER_UI_PRIMARY_PLAY
+                                    ? PLAYER_UI_ID_TITLE_PRIMARY : 0u;
+                    }
                     if (nk_ui_flow_begin(ui, &buttons, TITLE_ID_ACE_ROW, &row, inner)) {
                         if (title->ace_shown && !model->mode_by_play &&
                             title_mode_button(ui, &buttons, title, 0u, above)) {
@@ -1336,11 +1342,14 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                         }
                         if (title->options_shown) {
                             const char *options = NK_UI_STR(TITLE_ENHANCED_OPTIONS);
+                            const uint32_t first_row = buttons.rows;
                             nk_ui_flow_item(ui, &buttons, nk_ui_button_width(ui, options, 0u));
-                            if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_PLAY_OPTIONS, options,
-                                             NK_UI_BUTTON_NOT_DEFAULT |
-                                                 (title->options_enabled ? 0u
-                                                                         : NK_UI_BUTTON_DISABLED))) {
+                            if (nk_ui_button_between(ui, PLAYER_UI_ID_TITLE_PLAY_OPTIONS, options,
+                                                     NK_UI_BUTTON_NOT_DEFAULT |
+                                                         (title->options_enabled ? 0u
+                                                                                 : NK_UI_BUTTON_DISABLED),
+                                                     buttons.rows == first_row ? above : 0u,
+                                                     0u)) {
                                 result = action(PLAYER_UI_ACTION_OPEN_PLAY_OPTIONS,
                                                 model->title_index, PLAYER_UI_PRIMARY_NONE);
                             }
