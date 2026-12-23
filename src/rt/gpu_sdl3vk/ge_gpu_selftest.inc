@@ -6888,7 +6888,11 @@ static void ptp_transform_setup(StpList *l, int outside) {
  * GEQUAL depth test with depth writes over a striped depth buffer, a line strip, lines under
  * the color test, and antialiased lines (ANTIALIASENABLE, #3325; Gouraud, blended by source alpha),
  * which hook_line must hand to ge.c (line_forced), every one of them for the line reason, so that
- * only ge.c draws the coverage alpha. Textured kinds (#3284; REPLACE with the texel's alpha, so each pixel shows the
+ * only ge.c draws the coverage alpha. A clear-mode kind (#3249) draws Gouraud lines with CLEAR =
+ * 1|0x700 over the striped depth list's fill: ge.c runs its GEQUAL depth test and ordinary writes
+ * for them where the GPU path's sprite clear state would test nothing, so hook_line must hand every
+ * one to ge.c for the line reason, the first with the one readback of the GPU-drawn fill, and the
+ * guest picture and depth ge.c leaves must equal a software-only run's. Textured kinds (#3284; REPLACE with the texel's alpha, so each pixel shows the
  * texel ge.c picked): nearest with the texture repeated, with coordinates over three repeats and,
  * on the pixel-centre lines, one texel per pixel from a texel edge, which lands each pixel's
  * coordinate on or a few ulps below an edge; nearest clamped, with coordinates beyond both edges;
@@ -6906,14 +6910,15 @@ static void ptp_transform_setup(StpList *l, int outside) {
  * screen, which no line draws, and the odd ones the pixel below and to the right of their own,
  * which this line or an earlier one may have drawn). */
 enum { LTP_FLAT_8888, LTP_GOURAUD_8888, LTP_GOURAUD_5650, LTP_GOURAUD_4444, LTP_DEPTH_8888,
-       LTP_STRIP_8888, LTP_CTEST_8888, LTP_AA_8888, LTP_TEX_8888, LTP_TEXCLAMP_8888, LTP_TEXMAG_8888,
-       LTP_TEXMIN_8888, LTP_TEXXFORM_8888, LTP_TEXBLEND_5551, LTP_TEXFEEDBACK_8888, LTP_TEXLIN_8888,
-       LTP_KINDS };
+       LTP_STRIP_8888, LTP_CTEST_8888, LTP_AA_8888, LTP_CLEAR_8888, LTP_TEX_8888, LTP_TEXCLAMP_8888,
+       LTP_TEXMAG_8888, LTP_TEXMIN_8888, LTP_TEXXFORM_8888, LTP_TEXBLEND_5551, LTP_TEXFEEDBACK_8888,
+       LTP_TEXLIN_8888, LTP_KINDS };
 #define LTP_LINES 160u
 
 static int ltp_textured(int kind) { return kind >= LTP_TEX_8888; }
 static int ltp_stays(int kind) {
-    return kind == LTP_TEXLIN_8888 || kind == LTP_TEXFEEDBACK_8888 || kind == LTP_AA_8888;
+    return kind == LTP_TEXLIN_8888 || kind == LTP_TEXFEEDBACK_8888 || kind == LTP_AA_8888 ||
+           kind == LTP_CLEAR_8888;
 }
 
 static uint32_t ltp_fmt(int kind) {
@@ -6996,7 +7001,8 @@ static void ltp_texture(StpList *l, int kind, uint32_t base) {
 
 static uint32_t ltp_list(uint32_t base, int kind) {
     const int transform = ltp_transform(kind), twice = kind == LTP_TEXBLEND_5551;
-    const int depth = kind == LTP_DEPTH_8888 || transform, strip = kind == LTP_STRIP_8888;
+    const int clear = kind == LTP_CLEAR_8888;
+    const int depth = kind == LTP_DEPTH_8888 || clear || transform, strip = kind == LTP_STRIP_8888;
     const int textured = ltp_textured(kind);
     StpList l; stp_begin(&l, base, ltp_fmt(kind), depth);
     stp_emit(&l, 0x24, 0);                               /* no stencil test */
@@ -7073,7 +7079,9 @@ static uint32_t ltp_list(uint32_t base, int kind) {
             v[k] = (ParityGuestVtx){ wrap_hash(0x5A1u + k) | 0xFF000000u, x, y, z };
         }
         stp_emit(&l, 0x01, vaddr & 0x00FFFFFFu);
+        if (clear) stp_emit(&l, 0xD3, 1u | 0x700u);    /* clear mode: colour, alpha and depth bits */
         stp_emit(&l, 0x04, ((strip ? 2u : 1u) << 16) | n);
+        if (clear) stp_emit(&l, 0xD3, 0);
         if (kind == LTP_AA_8888) { stp_emit(&l, 0x25, 0); stp_emit(&l, 0x21, 0); }
     }
     stp_emit(&l, 0x27, 0);
@@ -7087,7 +7095,8 @@ static int dro_interlock_refused(void);
 static int coherence_run_lines(void) {
     static const char *const names[LTP_KINDS] = { "flat-8888", "gouraud-8888", "gouraud-5650",
                                                   "gouraud-4444", "depth-8888", "strip-8888",
-                                                  "color-test-8888", "aa-8888", "textured-8888", "tex-clamp-8888",
+                                                  "color-test-8888", "aa-8888", "clear-8888", "textured-8888",
+                                                  "tex-clamp-8888",
                                                   "tex-min-linear-8888", "tex-mag-linear-8888",
                                                   "tex-transform-8888", "tex-blend-twice-5551",
                                                   "tex-feedback-8888", "tex-linear-8888" };
@@ -7103,22 +7112,31 @@ static int coherence_run_lines(void) {
     }
     GeState saved = *s_ge;
     int ok = 1;
-    unsigned differing = 0, min_drawn = UINT32_MAX;
+    unsigned differing = 0, min_drawn = UINT32_MAX, clear_writes = 0;
     for (int kind = 0; kind < LTP_KINDS; kind++) {
         const uint32_t fmt = ltp_fmt(kind), bpp = fmt == 3u ? 4u : 2u;
-        const int stays = ltp_stays(kind), zkind = kind == LTP_DEPTH_8888 || ltp_transform(kind);
+        const int stays = ltp_stays(kind), clear = kind == LTP_CLEAR_8888;
+        const int zkind = kind == LTP_DEPTH_8888 || clear || ltp_transform(kind);
         const char *name = names[kind];
         const GeGpuReplayStats before = s_replay_stats;
         const unsigned long long line_before = s_fallback_sw_prims[GEGPU_FALLBACK_LINE];
         const int sync = ctp_run(base, fmt, ltp_list(base, kind), 1, gpu_out);
         const GeGpuReplayStats after = s_replay_stats;
         const unsigned long long line_fell = s_fallback_sw_prims[GEGPU_FALLBACK_LINE] - line_before;
-        /* The depth lists' lines write depth: read the GPU's back into s_zbuf and keep it. */
+        const unsigned long long line_reads = after.fallback_readbacks[GEGPU_FALLBACK_LINE] -
+                                              before.fallback_readbacks[GEGPU_FALLBACK_LINE];
+        /* The depth lists' lines write depth: read the GPU's back into s_zbuf and keep it. After
+         * the clear-mode list's handover no GPU target is left, and ge.c's depth buffer holds the
+         * GPU-drawn fill under the lines ge.c drew. */
         int zok = 1;
         if (zkind && sync == GEGPU_SYNC_OK) {
             Target *t = target_find_by_fba(vram_off(base));
             zok = t && t->dep && depth_to_cpu(t->dep);
             if (zok) memcpy(gpu_z, s_zbuf, FB_W * FB_H * 2u);
+        } else if (zkind) {
+            const uint16_t *z = clear && sync == GEGPU_SYNC_NO_TARGET ? ge_zbuf_ptr() : NULL;
+            zok = z != NULL;
+            if (zok) memcpy(gpu_z, z, FB_W * FB_H * 2u);
         }
         (void)ctp_run(base, fmt, ltp_list(base, kind), 0, sw_out);
         if (zkind) {
@@ -7142,11 +7160,18 @@ static int coherence_run_lines(void) {
                     stays ? "all" : "0");
             ok = 0;
         }
-        if (!stays && sync != GEGPU_SYNC_OK) {
+        if ((!stays || clear) && sync != GEGPU_SYNC_OK && !(clear && sync == GEGPU_SYNC_NO_TARGET)) {
             fprintf(stderr, "gpu coherence selftest [lines]: %s list: the GPU target did not sync "
                             "(status %d)\n", name, sync);
             ok = 0;
             break;
+        }
+        /* The first clear-mode line hands the GPU-drawn fill to ge.c; the target is not the GPU's
+         * after that, so the later lines read nothing back. */
+        if (clear && line_reads != 1u) {
+            fprintf(stderr, "gpu coherence selftest [lines]: %s list read the target back %llu times for "
+                            "the line reason, want 1\n", name, line_reads);
+            ok = 0;
         }
         unsigned drawn = 0, kind_diff = 0;
         for (uint32_t i = 0; i < FB_W * FB_H; i++) {
@@ -7155,12 +7180,23 @@ static int coherence_run_lines(void) {
             const uint32_t bg = fmt == 3u ? wrap_hash(0x3C1u + i * 40503u)
                                           : (uint32_t)(uint16_t)wrap_hash(0x3C1u + i * 40503u);
             if (w != bg) drawn++;
-            if (stays && sync != GEGPU_SYNC_OK) continue;   /* ge.c drew it: nothing to compare */
+            /* The clear-mode lines' own writes: a pixel whose colour and depth both differ from the
+             * fill's (the lines that pass ge.c's depth test). */
+            if (clear && i % FB_W < 480u && (w & 0xFFFFFFu) != 0x808080u &&
+                s_zbuf[i] != (((i % FB_W) & 4u) ? 49152u : 16384u))
+                clear_writes++;
+            /* ge.c drew it: nothing to compare, except the clear-mode list, whose guest picture is
+             * the GPU-drawn fill handed to ge.c and ge.c's lines over it. */
+            if (stays && !clear && sync != GEGPU_SYNC_OK) continue;
             memcpy(&g, gpu_out + i * bpp, bpp);
             if (i % FB_W >= 480u || g == w) continue;
             if (!kind_diff++)
                 fprintf(stderr, "gpu coherence selftest [lines]: %s x=%u y=%u gpu=%08x ge_c=%08x\n",
                         name, i % FB_W, i / FB_W, g, w);
+        }
+        if (clear && !clear_writes) {
+            fprintf(stderr, "gpu coherence selftest [lines]: %s list's lines wrote no colour and depth\n", name);
+            ok = 0;
         }
         if (kind_diff) {
             fprintf(stderr, "gpu coherence selftest [lines]: %s: %u pixels differ from ge.c\n", name, kind_diff);
@@ -7182,7 +7218,8 @@ static int coherence_run_lines(void) {
     }
     printf("gpu coherence selftest: PASS %-22s lists=%d on the GPU: fallback_prims=0, exact (depth too "
            "where written); linear-textured, own-framebuffer-textured and antialiased lists on ge.c; "
-           "min drawn=%u\n", "lines", LTP_KINDS - 3, min_drawn);
+           "clear-mode list on ge.c after one readback, colour and depth exact (%u line writes); "
+           "min drawn=%u\n", "lines", LTP_KINDS - 4, clear_writes, min_drawn);
     return 1;
 }
 
@@ -7205,22 +7242,24 @@ static int coherence_run_lines(void) {
  * every point outside [minz, maxz], which ge.c drops before its clear-mode drawing, so the hook
  * drops it before the clear-mode fallback and the list needs no readback; and two that stay on
  * ge.c: textured with mip levels, and clear mode, which ge.c draws with its tests and without
- * touching alpha (depth compared too). Three kinds read the
- * destination with every pixel drawn twice by two different points of one primitive: the
- * absolute-difference blend, a dithered source-alpha blend, and the stencil test on 4444
- * (increment on pass, zero on fail). On the snapshot route a batch reads the destination from
- * before it, so a point on a pixel its batch drew must open a batch of its own
- * (point_batch_place). Exact kinds must equal ge.c bit for bit. Linear magnification and the
- * modulated, blended kind compute in floating point where ge.c truncates: each channel, alpha
- * included, within PTP_FLOAT_BOUND (the texel within 1, the product and the doubling within 1
- * more, the fixed-function blend within PARITY_FF_BOUND more). The alpha test is not run on a
- * modulated alpha here: a float alpha one step from ge.c's crosses the reference at some texels,
+ * touching alpha (depth compared too). The absolute-difference and dithered source-alpha blends
+ * revisit each position, and the dense list cycles over an 8x8 square. On the snapshot route a
+ * batch reads the destination from before it, so point_batch_place must split on a repeated pixel.
+ * Stencil on 4444 (increment on pass, zero on fail) also revisits each position, but stencil's
+ * own self-dependency rule already separates overlapping draws on the snapshot route.
+ * Exact kinds must equal ge.c bit for bit. Linear REPLACE allows one step per channel, alpha
+ * included, for filtering where ge.c truncates. Only the modulated, blended kind allows another
+ * step for the product and doubling and PARITY_FF_BOUND more for blending. The alpha test is not
+ * run on a modulated alpha here: a float alpha one step from ge.c's crosses the reference at some texels,
  * which is the fragment stage's, not the point's. */
 enum { PTP_FLAT_8888, PTP_FLAT_5650, PTP_FLAT_4444, PTP_DEPTH_8888, PTP_CTEST_8888, PTP_TEXN_8888,
        PTP_TEXL_8888, PTP_ABSDIFF_8888, PTP_MODBLEND_8888, PTP_TRANSFORM_8888, PTP_DITHBLEND_8888,
        PTP_CLUT_5551, PTP_CLAMP_8888, PTP_MINLIN_8888, PTP_MAGLIN_8888, PTP_STENCIL_4444, PTP_MASK_8888,
-       PTP_ZRANGE_8888, PTP_MIP_8888, PTP_CLEAR_8888, PTP_KINDS };
+       PTP_ZRANGE_8888, PTP_MIP_8888, PTP_CLEAR_8888, PTP_DENSE_8888, PTP_KINDS };
 #define PTP_POINTS 2048u
+#define PTP_STRIPE_WIDTH 4u
+#define PTP_DENSE_SIDE 8u
+#define PTP_DENSE_PIXELS (PTP_DENSE_SIDE * PTP_DENSE_SIDE)
 #define PTP_FLOAT_BOUND (2 + PARITY_FF_BOUND)
 #define PTP_CLUT (CTP_TEX + 0x800u)                     /* 256 8888 entries after the texture */
 
@@ -7229,8 +7268,9 @@ static uint32_t ptp_fmt(int kind) {
          : kind == PTP_FLAT_4444 || kind == PTP_STENCIL_4444 ? 2u : 3u;
 }
 
-static int ptp_exact(int kind) {
-    return kind != PTP_TEXL_8888 && kind != PTP_MODBLEND_8888 && kind != PTP_MAGLIN_8888;
+static int ptp_bound(int kind) {
+    if (kind == PTP_MODBLEND_8888) return PTP_FLOAT_BOUND;
+    return kind == PTP_TEXL_8888 || kind == PTP_MAGLIN_8888 ? 1 : 0;
 }
 
 /* The kinds whose every pixel two points of the list draw, the second over the first. */
@@ -7329,9 +7369,9 @@ static uint32_t ptp_list(uint32_t base, int kind) {
     uint32_t vaddr = 0x08060000u;
     if (depth) {
         stp_emit(&l, 0xD3, 1u | 0x400u | 0x100u);        /* fill depth and colour */
-        for (uint32_t x = 0; x < 480u; x += 4u)
-            stp_sprite(&l, &vaddr, 0xFF808080u, (float)x, 0.0f, (float)(x + 4u), (float)FB_H,
-                       (x & 4u) ? 49152.0f : 16384.0f);
+        for (uint32_t x = 0; x < 480u; x += PTP_STRIPE_WIDTH)
+            stp_sprite(&l, &vaddr, 0xFF808080u, (float)x, 0.0f, (float)(x + PTP_STRIPE_WIDTH), (float)FB_H,
+                       (x & PTP_STRIPE_WIDTH) ? 49152.0f : 16384.0f);
         stp_emit(&l, 0xD3, 0);
         stp_emit(&l, 0xDE, transform ? 1u : 7u);         /* ALWAYS (a fractional depth), GEQUAL */
         stp_emit(&l, 0xE7, 0u);                          /* depth writes on */
@@ -7344,7 +7384,7 @@ static uint32_t ptp_list(uint32_t base, int kind) {
         stp_emit(&l, 0xD9, 0x000080u);
         stp_emit(&l, 0xDA, 0x000080u);                   /* drops pixels with red >= 128 */
     }
-    if (kind == PTP_ABSDIFF_8888) {
+    if (kind == PTP_ABSDIFF_8888 || kind == PTP_DENSE_8888) {
         stp_emit(&l, 0x21, 1);
         stp_emit(&l, 0xDF, 5u << 8);                     /* |source - destination| */
     }
@@ -7402,7 +7442,10 @@ static uint32_t ptp_list(uint32_t base, int kind) {
         ParityGuestVtx *v = (ParityGuestVtx *)SR_HOST(vaddr);
         for (uint32_t i = 0; i < PTP_POINTS; i++) {
             float x, y;
-            ptp_pos(i % places, &x, &y);
+            if (kind == PTP_DENSE_8888) {
+                x = 32.0f + (float)(i % PTP_DENSE_SIDE);
+                y = 32.0f + (float)((i / PTP_DENSE_SIDE) % PTP_DENSE_SIDE);
+            } else ptp_pos(i % places, &x, &y);
             const uint32_t rgba = wrap_hash(0x9E10u + i);
             v[i] = (ParityGuestVtx){ kind == PTP_DITHBLEND_8888 ? rgba : rgba | 0xFF000000u, x, y,
                                      (float)((wrap_hash(0x9D10u + i) >> 8) & 0xFFFFu) };
@@ -7422,6 +7465,38 @@ static uint32_t ptp_list(uint32_t base, int kind) {
     return 0x08040000u;
 }
 
+/* White-box stale identity cases. Keep the real batch and generation from hook_point, but
+ * invalidate just one saved field before drawing a different pixel. A matching identity
+ * extends the batch; each stale one must start a new batch without counting an overlap.
+ * These probe the guards, without assuming a guest list can make each field stale alone. */
+static int ptp_identity(uint32_t base) {
+    static const char *const cases[] = { "first point", "extend", "flushgen", "nbatch", "first", "count" };
+    coherence_reset_targets();
+    wrap_state(base, FB_W);
+    s_ge->blend_enable = 1;
+    s_ge->blend_mode = 5u << 8;
+    ge_state_note_external_write();
+    const unsigned long long splits = s_cnt_point_splits;
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        switch (i) {
+        case 2: s_point_open.flushgen++; break;
+        case 3: s_point_open.nbatch++; break;
+        case 4: s_point_open.first++; break;
+        case 5: s_point_open.count++; break;
+        }
+        GeVtx v;
+        wrap_vtx(&v, 10.0f + (float)i, 10.0f, 0xFF123456u);
+        const unsigned want = i ? i : 1u;
+        if (!hook_point(&v, 0) || s_nbatch != want || !s_batch[want - 1u].point ||
+            s_cnt_point_splits != splits) {
+            fprintf(stderr, "gpu coherence selftest [points]: identity %s: batches=%u want=%u splits=%llu\n",
+                    cases[i], s_nbatch, want, s_cnt_point_splits - splits);
+            return 0;
+        }
+    }
+    return submit_pending();
+}
+
 static int coherence_run_points(void) {
     static const char *const names[PTP_KINDS] = { "flat-8888", "flat-5650", "flat-4444", "depth-8888",
                                                   "color-test-8888", "nearest-8888", "linear-8888",
@@ -7429,7 +7504,7 @@ static int coherence_run_points(void) {
                                                   "dither-blend-8888", "clut8-5551", "clamp-8888",
                                                   "min-linear-8888", "mag-linear-8888", "stencil-4444",
                                                   "color-mask-8888", "depth-range-clear-8888", "mips-8888",
-                                                  "clear-8888" };
+                                                  "clear-8888", "dense-8888" };
     if (dro_interlock_refused()) {
         printf("gpu coherence selftest: SKIP points (SR_GPU_DST_READ=interlock was refused; the reason "
                "is printed above)\n");
@@ -7440,22 +7515,74 @@ static int coherence_run_points(void) {
     uint16_t *gpu_z = (uint16_t *)malloc(FB_W * FB_H * 2u);
     if (!gpu_out || !sw_out || !gpu_z) { free(gpu_out); free(sw_out); free(gpu_z); return 0; }
     GeState saved = *s_ge;
-    int ok = 1, max_delta = 0;
-    unsigned differing = 0, min_drawn = UINT32_MAX;
+    int ok = 1, max_linear = 0, max_modulated = 0;
+    unsigned differing = 0, min_drawn = UINT32_MAX, clear_writes = 0;
     for (int kind = 0; kind < PTP_KINDS && ok; kind++) {
         const uint32_t fmt = ptp_fmt(kind), bpp = fmt == 3u ? 4u : 2u;
-        const int stays = kind == PTP_MIP_8888 || kind == PTP_CLEAR_8888, exact = ptp_exact(kind);
+        const int stays = kind == PTP_MIP_8888 || kind == PTP_CLEAR_8888, bound = ptp_bound(kind);
         const char *name = names[kind];
+        const uint32_t list = ptp_list(base, kind);
         const GeGpuReplayStats before = s_replay_stats;
-        const int sync = ctp_run(base, fmt, ptp_list(base, kind), 1, gpu_out);
+        const unsigned long long point0 = s_fallback_sw_prims[GEGPU_FALLBACK_POINT];
+        const unsigned long long splits0 = s_cnt_point_splits, ops0 = s_cnt_rmw_ops;
+        const unsigned long refused0 = s_cnt_fallback_refused, failed0 = s_cnt_target_failed;
+        const unsigned long past0 = s_cnt_past_vram_end, sprites0 = s_cnt_spr;
+        const uint64_t start = SDL_GetTicksNS();
+        const int sync = ctp_run(base, fmt, list, 1, gpu_out);
+        const uint64_t elapsed = SDL_GetTicksNS() - start;
         const GeGpuReplayStats after = s_replay_stats;
+        const unsigned long long point_fell = s_fallback_sw_prims[GEGPU_FALLBACK_POINT] - point0;
+        /* A refused handover still counts a fallback. Target failures bypass the reason
+         * counters altogether, even when ge.c can reproduce the expected picture. */
+        if (s_cnt_fallback_refused != refused0 || s_cnt_target_failed != failed0 || s_cnt_past_vram_end != past0) {
+            fprintf(stderr, "gpu coherence selftest [points]: %s refused=%lu target_failed=%lu past_end=%lu\n",
+                    name, s_cnt_fallback_refused - refused0, s_cnt_target_failed - failed0, s_cnt_past_vram_end - past0);
+            ok = 0;
+        }
+        /* The first clear point must hand the GPU-drawn stripes back to ge.c. Later
+         * points on that same surface have no live GPU target to read back again. */
+        if (kind == PTP_CLEAR_8888) {
+            const unsigned long long reads = after.fallback_readbacks[GEGPU_FALLBACK_POINT] -
+                                             before.fallback_readbacks[GEGPU_FALLBACK_POINT];
+            if (s_cnt_spr - sprites0 != 480u / PTP_STRIPE_WIDTH || reads != 1u) {
+                fprintf(stderr, "gpu coherence selftest [points]: clear-8888 GPU sprites=%lu point readbacks=%llu\n",
+                        s_cnt_spr - sprites0, reads);
+                ok = 0;
+            }
+        }
+        if (sync != GEGPU_SYNC_OK && !(stays && sync == GEGPU_SYNC_NO_TARGET)) {
+            fprintf(stderr, "gpu coherence selftest [points]: %s list: unexpected sync status %d\n", name, sync);
+            ok = 0;
+            break;
+        }
+        if (kind == PTP_DENSE_8888) {
+            const unsigned passes = PTP_POINTS / PTP_DENSE_PIXELS;
+            const unsigned long long splits = s_cnt_point_splits - splits0, ops = s_cnt_rmw_ops - ops0;
+            const unsigned long long batches = after.batches - before.batches;
+            const unsigned long long copies = after.snapshot_copies - before.snapshot_copies;
+            printf("points dense-8888 path=%s scale=%d points=%u pixels=%u splits=%llu batches=%llu "
+                   "snapshot_copies=%llu interlock_ops=%llu list_and_sync_ms=%.3f\n",
+                   s_dst_interlock ? "interlock" : "snapshot", s_scale, PTP_POINTS, PTP_DENSE_PIXELS,
+                   splits, batches, copies, ops, (double)elapsed / 1e6);
+            if (splits != passes - 1u || batches != passes ||
+                (s_dst_interlock ? (copies || !ops) : (copies != passes || ops))) {
+                fprintf(stderr, "gpu coherence selftest [points]: dense-8888 expected %u overlapping "
+                        "batches and one copy per batch only on snapshot\n", passes);
+                ok = 0;
+            }
+        }
+        /* ctp_run already saved guest colour. After a fallback with no live GPU target,
+         * ge.c owns the depth left by the handover and the subsequent points. */
+        const int zkind = ptp_depth(kind);
         int zok = 1;
-        /* A list ge.c drew whole leaves no GPU depth; the colour comparison below skips it too. */
-        const int zkind = ptp_depth(kind) && !(stays && sync != GEGPU_SYNC_OK);
-        if (zkind && sync == GEGPU_SYNC_OK) {
-            Target *t = target_find_by_fba(vram_off(base));
-            zok = t && t->dep && depth_to_cpu(t->dep);
-            if (zok) memcpy(gpu_z, s_zbuf, FB_W * FB_H * 2u);
+        if (zkind) {
+            if (sync == GEGPU_SYNC_OK) {
+                Target *t = target_find_by_fba(vram_off(base));
+                zok = t && t->dep && depth_to_cpu(t->dep);
+            }
+            const uint16_t *z = zok ? ge_zbuf_ptr() : NULL;
+            zok = z != NULL;
+            if (zok) memcpy(gpu_z, z, FB_W * FB_H * 2u);
         }
         (void)ctp_run(base, fmt, ptp_list(base, kind), 0, sw_out);
         if (zkind) {
@@ -7468,7 +7595,7 @@ static int coherence_run_points(void) {
                 }
             if (!zok || zdiff) {
                 fprintf(stderr, "gpu coherence selftest [points]: %s: %s, %u depth values differ\n", name,
-                        zok ? "read back" : "no GPU depth to read back", zdiff);
+                        zok ? "compared" : "no depth to compare", zdiff);
                 ok = 0;
             }
         }
@@ -7476,17 +7603,12 @@ static int coherence_run_points(void) {
         unsigned long long readbacks = 0;
         for (int r = 0; r < GEGPU_FALLBACK_REASONS; r++)
             readbacks += after.fallback_readbacks[r] - before.fallback_readbacks[r];
-        if (stays ? fell != PTP_POINTS : (fell != 0u || readbacks != 0u)) {
+        if (stays ? (fell != PTP_POINTS || point_fell != PTP_POINTS) : (fell || readbacks)) {
             fprintf(stderr, "gpu coherence selftest [points]: %s list took the software fallback for %llu "
-                            "primitives with %llu readbacks, want %s\n", name, fell, readbacks,
+                            "primitives (%llu for points) with %llu readbacks, want %s\n",
+                    name, fell, point_fell, readbacks,
                     stays ? "all" : "0 and 0");
             ok = 0;
-        }
-        if (!stays && sync != GEGPU_SYNC_OK) {
-            fprintf(stderr, "gpu coherence selftest [points]: %s list: the GPU target did not sync "
-                            "(status %d)\n", name, sync);
-            ok = 0;
-            break;
         }
         unsigned drawn = 0;
         for (uint32_t i = 0; i < FB_W * FB_H; i++) {
@@ -7495,17 +7617,21 @@ static int coherence_run_points(void) {
             const uint32_t bg = fmt == 3u ? wrap_hash(0x3C1u + i * 40503u)
                                           : (uint32_t)(uint16_t)wrap_hash(0x3C1u + i * 40503u);
             if (w != bg) drawn++;
-            if (stays && sync != GEGPU_SYNC_OK) continue;   /* ge.c drew it: nothing to compare */
+            /* Clear's setup sprites already changed the background. Count pixels where
+             * the points themselves changed both the grey fill and its striped depth. */
+            if (kind == PTP_CLEAR_8888 && i % FB_W < 480u && (w & 0xFFFFFFu) != 0x808080u &&
+                s_zbuf[i] != (((i % FB_W) & PTP_STRIPE_WIDTH) ? 49152u : 16384u)) clear_writes++;
             memcpy(&g, gpu_out + i * bpp, bpp);
             if (i % FB_W >= 480u || g == w) continue;
             int bad = 1;
-            if (!exact) {
+            if (bound) {
+                int *max_delta = kind == PTP_MODBLEND_8888 ? &max_modulated : &max_linear;
                 bad = 0;
                 for (int c = 0; c < 4; c++) {
                     int d = (int)((g >> (8 * c)) & 0xFFu) - (int)((w >> (8 * c)) & 0xFFu);
                     if (d < 0) d = -d;
-                    if (d > max_delta) max_delta = d;
-                    if (d > PTP_FLOAT_BOUND) bad = 1;
+                    if (d > *max_delta) *max_delta = d;
+                    if (d > bound) bad = 1;
                 }
             }
             if (!bad) continue;
@@ -7514,23 +7640,30 @@ static int coherence_run_points(void) {
                         name, i % FB_W, i / FB_W, g, w);
             ok = 0;
         }
-        if (drawn < 512u) {
+        if (kind == PTP_CLEAR_8888 && !clear_writes) {
+            fprintf(stderr, "gpu coherence selftest [points]: clear-8888 left no colour and depth writes\n");
+            ok = 0;
+        }
+        if (kind == PTP_DENSE_8888 ? drawn != PTP_DENSE_PIXELS : drawn < 512u) {
             fprintf(stderr, "gpu coherence selftest [points]: %s list drew only %u pixels\n", name, drawn);
             ok = 0;
         }
-        if (drawn < min_drawn) min_drawn = drawn;
+        if (kind != PTP_DENSE_8888 && drawn < min_drawn) min_drawn = drawn;
         coherence_reset_targets();
     }
+    if (ok) ok = ptp_identity(base);
+    coherence_reset_targets();
     free(gpu_out); free(sw_out); free(gpu_z);
     *s_ge = saved;
+    ge_state_note_external_write();
     if (!ok) {
         fprintf(stderr, "gpu coherence selftest [points]: %u pixels differ from ge.c\n", differing);
         return 0;
     }
-    printf("gpu coherence selftest: PASS %-22s lists=%d of %u points: fallback_prims=0 and no readback, "
-           "exact (linear and modulated-blended: max channel delta=%d, bound %d); mip levels and "
-           "clear mode: ge.c; depth lists' depth exact; min drawn=%u\n", "points", PTP_KINDS, PTP_POINTS, max_delta,
-           PTP_FLOAT_BOUND, min_drawn);
+    printf("gpu coherence selftest: PASS %-22s lists=%d of %u points: no fallback or fallback readback "
+           "except mips and clear (all points on ge.c); depth exact including clear (%u writes); colour exact except "
+           "linear max=%d/1 and modulated-blended max=%d/%d; non-dense min drawn=%u; batch identity OK\n",
+           "points", PTP_KINDS, PTP_POINTS, clear_writes, max_linear, max_modulated, PTP_FLOAT_BOUND, min_drawn);
     return 1;
 }
 
@@ -7742,13 +7875,16 @@ static int coherence_run_fallback_reasons(void) {
         }
     }
     s_ge->fog_enable = 0;
-    /* An antialiased line (line_forced) stays on ge.c, textured or not, in either mode; clear mode
-     * and the bit off keep the GPU's own verdict. */
+    /* An antialiased line (line_forced) stays on ge.c, textured or not, in either mode, and so does
+     * any line in clear mode (#3249); with the bit off outside clear mode the GPU keeps its own
+     * verdict. */
     struct { const char *what; int aa, tex, clear, persp; int want; } aal[] = {
         {"antialiased line, untextured", 1, 0, 0, 0, GEGPU_FALLBACK_LINE},
         {"antialiased line, nearest texture", 1, 1, 0, 0, GEGPU_FALLBACK_LINE},
         {"antialiased line, transform mode", 1, 1, 0, 1, GEGPU_FALLBACK_LINE},
-        {"antialiased line in clear mode", 1, 0, 1, 0, -1},
+        {"antialiased line in clear mode", 1, 0, 1, 0, GEGPU_FALLBACK_LINE},
+        {"line in clear mode, untextured", 0, 0, 1, 0, GEGPU_FALLBACK_LINE},
+        {"line in clear mode, texture enabled, transform mode", 0, 1, 1, 1, GEGPU_FALLBACK_LINE},
         {"line with antialiasing off, nearest texture", 0, 1, 0, 0, -1},
     };
     s_ge->tex_filter = 0u; s_ge->tex_func = 3u; s_ge->tex_max_level = 0u; s_ge->color_test_enable = 0;
@@ -11631,6 +11767,7 @@ int gegpu_selftest_init_left(void) {
     for (int i = 0; i < READBACK_FRAMES; i++)
         n += s_readback[i].fence != VK_NULL_HANDLE || s_readback[i].buf != VK_NULL_HANDLE ||
              s_readback[i].mem != VK_NULL_HANDLE;
+    n += s_tex_n + s_tex_retired_n + s_xs_retired_n;
     return n;
 }
 
@@ -18954,6 +19091,22 @@ static int coherence_run_batch_state_elision(void) {
 
 /* ---- full caches, freed targets and failed boundaries (audit 2026-11-17) -----------------
  *
+ * tex-evict-bound (alone: it fills the texture cache): with the cache full, no lookup destroys more
+ * than TEX_EVICT_STEP textures, so none holds the scheduler thread for the time a quarter of the
+ * cache takes (#1296), and no evicted texture is destroyed while a recording that may sample it is
+ * open or unfinished. A recording never holds back more than half the retired list, retired
+ * textures go once the GPU is done (at a present too), and an eviction whose lookup then fails
+ * leaves every kept entry findable. Failing before: one lookup destroyed 256.
+ *
+ * tex-evict-draw (alone, under the validation layer): 2040 textures, each drawn once in a cell of
+ * its own, so half of them are evicted while queued, open or submitted draws sample them. Every
+ * cell shows its texture. Textures stay retired at the end, for shutdown to free.
+ *
+ * tex-evict-submit-fail (alone, under the validation layer: the backend records nothing more after
+ * it): the wait for a full retired list submits the open recording, and the submit fails. The
+ * lookup draws white and evicts nothing; later evictions stay inside the list, and shutdown frees
+ * what is retired.
+ *
  * tex-evict-fail (alone: it fills the texture cache): a full cache whose eviction cannot retire
  * the GPU's work (the drain fails, injected) takes no entry past the cache. The lookup draws the
  * texture white, the cache keeps MAX_TEX entries, and the next lookup evicts and caches again.
@@ -18993,6 +19146,245 @@ static int coherence_run_batch_state_elision(void) {
 #define AUD_NEW  0x001B0000u   /* 8888, stride 128 */
 #define AUD_Z    0x001E0000u   /* the list's depth buffer: stride 128, below the end of VRAM */
 _Static_assert(AUD_FILL_END <= AUD_NEW, "target-evict-pending's filler targets end below AUD_NEW");
+
+/* Point the texture state at texture `i` of the tex-evict cells, its bytes new in guest RAM. */
+static void aud_tex_new(uint32_t i) {
+    const uint32_t addr = AUD_TEX + i * 256u;
+    coherence_fill_raw((uint8_t *)SR_HOST(addr), 64u, 4u, 0xFF000000u | ((i * 2654435761u) >> 8));
+    sr_gpu_vram_dirty(addr, 256u);
+    s_ge->tex_addr = s_ge->tex_mip_addr[0] = addr;
+}
+
+static int coherence_run_tex_evict_bound(void) {
+    const char *name = "tex-evict-bound";
+    coherence_reset_targets();
+    if (s_nbatch) (void)submit_pending();
+    GeState saved = *s_ge;
+    s_ge->tex_fmt = 3u; s_ge->tex_w = 8; s_ge->tex_h = 8; s_ge->tex_bufw = 8u;
+    s_ge->tex_swizzle = 0; s_ge->tex_filter = 0u; s_ge->tex_wrap = 0u; s_ge->tex_max_level = 0u;
+    s_ge->tex_mip_bufw[0] = 8u; s_ge->tex_mip_wlog2[0] = 3u; s_ge->tex_mip_hlog2[0] = 3u;
+    int ok = 1;
+    uint32_t i = 0;
+    for (; ok && s_tex_n < MAX_TEX; i++) {
+        aud_tex_new(i);
+        const int n0 = s_tex_n;
+        if (tex_get() == s_white_set || s_tex_n != n0 + 1) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL texture %u did not enter the cache\n", name, i);
+            ok = 0;
+        }
+    }
+    if (ok) {   /* new contents for the last texture: their upload is in a recording that stays open */
+        coherence_fill_raw((uint8_t *)SR_HOST(s_ge->tex_addr), 64u, 4u, 0xFF708090u);
+        sr_gpu_vram_dirty(s_ge->tex_addr, 256u);
+        ok = tex_get() != s_white_set;
+    }
+    /* Half the cache again, so evictions follow one another as a scene change makes them. */
+    unsigned long most = 0, total = 0;
+    uint64_t longest_ns = 0;
+    int first = 1, held = 0;
+    for (uint32_t j = 0; ok && j < MAX_TEX / 2u; j++, i++) {
+        aud_tex_new(i);
+        const int evicts = s_tex_n >= MAX_TEX;
+        const uint64_t open_serial = s_submit_serial + (s_cmd_slot ? 1u : 0u);
+        const unsigned long freed0 = s_selftest_tex_freed;
+        const uint64_t t0 = SDL_GetTicksNS();
+        const VkDescriptorSet set = tex_get();
+        const uint64_t took = SDL_GetTicksNS() - t0;
+        const unsigned long freed = s_selftest_tex_freed - freed0;
+        if (took > longest_ns) longest_ns = took;
+        if (freed > most) most = freed;
+        total += freed;
+        if (set == s_white_set || s_tex_n > MAX_TEX) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL texture %u: white=%d entries=%d\n", name, i,
+                    set == s_white_set, s_tex_n);
+            ok = 0;
+        }
+        int behind_open = 0;
+        for (int r = 0; r < s_tex_retired_n; r++) behind_open += s_tex_retired[r].after > s_submit_serial;
+        if (behind_open > held) held = behind_open;
+        if (!evicts || !first) continue;
+        first = 0;
+        /* The uploads above are in a recording that is still open: it is the last that may name what
+         * this eviction took, so nothing of it goes, however often it is asked, until it finishes. */
+        const TexRetired *last = &s_tex_retired[TEX_EVICT_STEP - 1];
+        const int none = tex_retire_collect();
+        if (freed || none || !s_cmd_slot || s_tex_retired_n != TEX_EVICT_STEP || last->after != open_serial) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL the first eviction destroyed %lu textures, then "
+                    "%d, and kept %d (want 0, 0 and %d) behind recording %llu (want %llu, open=%d)\n", name,
+                    freed, none, s_tex_retired_n, TEX_EVICT_STEP, (unsigned long long)last->after,
+                    (unsigned long long)open_serial, s_cmd_slot != NULL);
+            ok = 0;
+        }
+    }
+    if (ok && (most > (unsigned long)TEX_EVICT_STEP || !total)) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL one lookup destroyed %lu textures (want at most %d); "
+                "%lu went in all\n", name, most, TEX_EVICT_STEP, total);
+        ok = 0;
+    }
+    if (ok && held >= TEX_RETIRE_MAX / 2) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL an open recording held back %d retired textures "
+                "(want fewer than %d)\n", name, held, TEX_RETIRE_MAX / 2);
+        ok = 0;
+    }
+    /* A full cache again, then an eviction whose new texture fails to upload: nothing is added to the
+     * index after it, and every entry it kept or moved must still be found. */
+    for (; ok && s_tex_n < MAX_TEX; i++) { aud_tex_new(i); ok = tex_get() != s_white_set; }
+    if (ok) {
+        aud_tex_new(i++);
+        s_selftest_upload_fail_after = 0u;
+        const VkDescriptorSet set = tex_get();
+        const int failed = s_selftest_upload_fail_after == UINT32_MAX;
+        s_selftest_upload_fail_after = UINT32_MAX;
+        const int kept = s_tex_n;
+        int lost = !failed || set != s_white_set || kept != MAX_TEX - TEX_EVICT_STEP ? kept : -1;
+        for (int e = 0; lost < 0 && e < kept; e++) {
+            s_ge->tex_addr = s_ge->tex_mip_addr[0] = s_tex[e].addr;
+            if (tex_get() == s_white_set || s_tex_n != kept) lost = e;
+        }
+        if (lost >= 0) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL an eviction whose upload failed (injected=%d "
+                    "white=%d) kept %d entries, and entry %d was not found again\n", name, failed,
+                    set == s_white_set, kept, lost);
+            ok = 0;
+        }
+    }
+    /* Misses until two steps are retired, the newest behind the open recording. Then the GPU finishes
+     * with nobody waiting on a fence: a step goes when asked, and one at a present. */
+    for (int m = 0; ok && (s_tex_retired_n < 2 * TEX_EVICT_STEP ||
+                           s_tex_retired[s_tex_retired_n - 1].after <= s_submit_serial); m++) {
+        aud_tex_new(i++);
+        ok = tex_get() != s_white_set && m < MAX_TEX / 2;
+    }
+    if (s_nbatch) (void)submit_pending();
+    if (ok) {
+        ok = cmd_batch_flush() && vkQueueWaitIdle(s_queue) == VK_SUCCESS;
+        const int n0 = s_tex_retired_n;
+        const uint64_t newest = s_tex_retired[n0 - 1].after;
+        const int unseen = newest > s_submit_done, asked = tex_retire_collect();
+        if (!unseen || newest > s_submit_done) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL the last recording finished unnoticed (new=%d)\n",
+                    name, unseen);
+            ok = 0;
+        }
+        (void)gegpu_present(0x08000000u, 3, 512u);
+        if (!ok || asked != TEX_EVICT_STEP || s_tex_retired_n != n0 - 2 * TEX_EVICT_STEP) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL %d retired textures: %d went when asked, and %d "
+                    "stay after a present (want %d and %d)\n", name, n0, asked, s_tex_retired_n, TEX_EVICT_STEP,
+                    n0 - 2 * TEX_EVICT_STEP);
+            ok = 0;
+        }
+    }
+    *s_ge = saved;
+    if (ok) printf("gpu coherence selftest: PASS %s at most %lu textures destroyed per lookup, %lu in all; longest "
+                   "lookup %.3f ms\n", name, most, total, (double)longest_ns / 1e6);
+    return ok;
+}
+
+static int coherence_run_tex_evict_draw(void) {
+    const char *name = "tex-evict-draw";
+    enum { CELLS = 2040, ACROSS = 60 };
+    _Static_assert(CELLS > MAX_TEX + 2 * TEX_RETIRE_MAX && CELLS / ACROSS * 8 <= FB_H, "evictions, and room for a cell each");
+    const uint32_t base = 0x04100000u;
+    uint32_t *fb = (uint32_t *)SR_HOST(base);
+    coherence_reset_targets();
+    memset(fb, 0, 512u * FB_H * 4u);
+    sr_gpu_vram_dirty(base, 512u * FB_H * 4u);
+    GeState saved = *s_ge;
+    wrap_state(base, 512u);
+    s_ge->tex_enable = 1; s_ge->tex_func = 3;
+    s_ge->tex_fmt = 3u; s_ge->tex_w = 8; s_ge->tex_h = 8; s_ge->tex_bufw = 8u;
+    s_ge->tex_mip_bufw[0] = 8u; s_ge->tex_mip_wlog2[0] = 3u; s_ge->tex_mip_hlog2[0] = 3u;
+    ge_set_gpu_hooks(&k_hooks);
+    int ok = 1;
+    unsigned long most = 0;
+    int peak = 0;
+    for (uint32_t i = 0; ok && i < CELLS; i++) {
+        aud_tex_new(i);
+        GeVtx a, b;
+        const float x = (float)(i % ACROSS * 8u), y = (float)(i / ACROSS * 8u);
+        wrap_vtx(&a, x, y, 0xFFFFFFFFu); a.u = 0.0f; a.v = 0.0f;
+        wrap_vtx(&b, x + 8.0f, y + 8.0f, 0xFFFFFFFFu); b.u = 8.0f; b.v = 8.0f;
+        s_tmpl_ok = 0;   /* the texture state changed without a GE command */
+        const unsigned long freed0 = s_selftest_tex_freed;
+        ok = hook_sprite(&a, &b, 0);
+        if (s_selftest_tex_freed - freed0 > most) most = s_selftest_tex_freed - freed0;
+        if (s_tex_retired_n > peak) peak = s_tex_retired_n;
+    }
+    ok = submit_pending() && ok && s_cur && target_readback(s_cur);
+    unsigned bad = 0, first = 0;
+    for (uint32_t i = 0; ok && i < CELLS; i++) {
+        const uint32_t want = ((i * 2654435761u) >> 8) & 0xFFFFFFu;
+        const uint32_t got = fb[(i / ACROSS * 8u + 4u) * 512u + i % ACROSS * 8u + 4u] & 0xFFFFFFu;
+        if (got != want && !bad++) first = i;
+    }
+    if (!ok || bad || most > (unsigned long)TEX_EVICT_STEP || peak > TEX_RETIRE_MAX || !s_tex_retired_n) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL drawn=%d, %u of %d cells wrong (first %u), %lu "
+                "destroyed at one draw, %d retired at most and %d at the end\n", name, ok, bad, CELLS, first,
+                most, peak, s_tex_retired_n);
+        ok = 0;
+    }
+    *s_ge = saved;
+    if (ok) printf("gpu coherence selftest: PASS %s %d textures drawn with %d cached; at most %lu destroyed at one "
+                   "draw and %d retired\n", name, CELLS, MAX_TEX, most, peak);
+    return ok;
+}
+
+static int coherence_run_tex_evict_submit_fail(void) {
+    const char *name = "tex-evict-submit-fail";
+    coherence_reset_targets();
+    if (s_nbatch) (void)submit_pending();
+    s_ge->tex_fmt = 3u; s_ge->tex_w = 8; s_ge->tex_h = 8; s_ge->tex_bufw = 8u;
+    s_ge->tex_swizzle = 0; s_ge->tex_filter = 0u; s_ge->tex_wrap = 0u; s_ge->tex_max_level = 0u;
+    s_ge->tex_mip_bufw[0] = 8u; s_ge->tex_mip_wlog2[0] = 3u; s_ge->tex_mip_hlog2[0] = 3u;
+    /* A full list and a full cache. A GPU this fast never lets the list fill, so what is retired is
+     * marked as waiting for a later recording, and at the end for the one that is open. */
+    int ok = 1;
+    uint32_t i = 0;
+    while (ok && (s_tex_n < MAX_TEX || s_tex_retired_n < TEX_RETIRE_MAX || !s_cmd_slot)) {
+        aud_tex_new(i++);
+        ok = tex_get() != s_white_set && i < 4u * MAX_TEX;
+        for (int r = 0; r < s_tex_retired_n; r++) s_tex_retired[r].after = s_submit_serial + 1000u;
+    }
+    if (!ok) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL setup: entries=%d retired=%d\n", name, s_tex_n,
+                s_tex_retired_n);
+        return 0;
+    }
+    for (int r = 0; r < s_tex_retired_n; r++) s_tex_retired[r].after = s_submit_serial + 1u;
+    const unsigned long freed0 = s_selftest_tex_freed;
+    s_selftest_submit_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    aud_tex_new(i++);
+    const VkDescriptorSet set = tex_get();
+    const int injected = s_selftest_submit_result == VK_SUCCESS;
+    s_selftest_submit_result = VK_SUCCESS;
+    if (!injected || set != s_white_set || s_tex_n != MAX_TEX || s_tex_retired_n != TEX_RETIRE_MAX ||
+        s_selftest_tex_freed != freed0) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the lookup whose submit failed: injected=%d white=%d "
+                "entries=%d (want %d) retired=%d (want %d) destroyed=%lu (want 0)\n", name, injected,
+                set == s_white_set, s_tex_n, MAX_TEX, s_tex_retired_n, TEX_RETIRE_MAX,
+                s_selftest_tex_freed - freed0);
+        return 0;
+    }
+    /* The dropped recording is over as soon as the work before it is: a drain says so, and what
+     * waited for it goes. More evictions than the list holds must stay inside it. */
+    if (!cmd_drain(GEGPU_BOUNDARY_LIFETIME) || tex_retire_collect() != TEX_EVICT_STEP) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL textures retired behind the dropped recording stay "
+                "(%d)\n", name, s_tex_retired_n);
+        return 0;
+    }
+    for (int e = 0; ok && e < 2 * TEX_RETIRE_MAX / TEX_EVICT_STEP; e++) {
+        aud_tex_new(i++);
+        const int white = tex_get() == s_white_set, evicted = tex_evict_lru();
+        if (!white || !evicted || s_tex_retired_n > TEX_RETIRE_MAX) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL after the failed submit: white=%d evicted=%d "
+                    "retired=%d (the list holds %d)\n", name, white, evicted, s_tex_retired_n, TEX_RETIRE_MAX);
+            ok = 0;
+        }
+    }
+    if (ok) printf("gpu coherence selftest: PASS %s evicted nothing at the failed submit and at most a list "
+                   "after it; %d stay retired for shutdown\n", name, s_tex_retired_n);
+    return ok;
+}
 
 static int coherence_run_tex_evict_fail(void) {
     const char *name = "tex-evict-fail";
@@ -19040,13 +19432,19 @@ static int coherence_run_tex_evict_fail(void) {
             ok = 0;
         }
     }
-    /* Entries used again out of slot order, so the least recently used are not the first slots. */
-    for (uint32_t j = 0; ok && j < MAX_TEX / 2; j++) {
-        const uint32_t addr = AUD_TEX + ((j * 37u) % MAX_TEX) * 256u;
-        s_ge->tex_addr = s_ge->tex_mip_addr[0] = addr;
+    /* Entries used again out of slot order: the next step's victims first, the last slots among them,
+     * so an earlier victim's slot takes an entry that goes later in the same step. */
+    static const int oldest[TEX_EVICT_STEP] = { 5, MAX_TEX - 1, 9, MAX_TEX - 2, 700, MAX_TEX - 5, 3, MAX_TEX - 4 };
+    for (int j = 0; ok && j < TEX_EVICT_STEP + MAX_TEX; j++) {
+        const int slot = j < TEX_EVICT_STEP ? oldest[j] : (j - TEX_EVICT_STEP) * 37 % MAX_TEX;
+        int victim = 0;
+        for (int v = 0; j >= TEX_EVICT_STEP && v < TEX_EVICT_STEP; v++) victim |= oldest[v] == slot;
+        if (victim) continue;
+        s_ge->tex_addr = s_ge->tex_mip_addr[0] = s_tex[slot].addr;
         const int n0 = s_tex_n;
         if (tex_get() == s_white_set || s_tex_n != n0) {
-            fprintf(stderr, "gpu coherence selftest [%s]: FAIL texture %08x was not found again\n", name, addr);
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL slot %d (%08x) was not found again\n", name, slot,
+                    s_tex[slot].addr);
             ok = 0;
         }
         if (s_nbatch) (void)submit_pending();
@@ -19056,22 +19454,22 @@ static int coherence_run_tex_evict_fail(void) {
     static uint64_t want_lru[MAX_TEX];
     int want_n = s_tex_n;
     for (int t = 0; t < want_n; t++) { want_addr[t] = s_tex[t].addr; want_lru[t] = s_tex[t].lru; }
-    for (int r = 0; r < MAX_TEX / 4 && want_n > 0; r++) {
+    for (int r = 0; r < TEX_EVICT_STEP && want_n > 0; r++) {
         int v = 0;
         for (int t = 1; t < want_n; t++)
             if (want_lru[t] < want_lru[v]) v = t;
         want_n--;
         want_addr[v] = want_addr[want_n]; want_lru[v] = want_lru[want_n];
     }
-    if (ok) {   /* the drain works again: the next miss evicts a quarter and caches */
+    if (ok) {   /* the wait works again: the next miss evicts one step and caches */
         const uint32_t addr = AUD_TEX + i++ * 256u;
         coherence_fill_raw((uint8_t *)SR_HOST(addr), 64u, 4u, 0xFF405060u);
         sr_gpu_vram_dirty(addr, 256u);
         s_ge->tex_addr = s_ge->tex_mip_addr[0] = addr;
         VkDescriptorSet set = tex_get();
-        if (set == s_white_set || s_tex_n != MAX_TEX - MAX_TEX / 4 + 1) {
+        if (set == s_white_set || s_tex_n != MAX_TEX - TEX_EVICT_STEP + 1) {
             fprintf(stderr, "gpu coherence selftest [%s]: FAIL the lookup after the failure: white=%d "
-                    "entries=%d (want %d)\n", name, set == s_white_set, s_tex_n, MAX_TEX - MAX_TEX / 4 + 1);
+                    "entries=%d (want %d)\n", name, set == s_white_set, s_tex_n, MAX_TEX - TEX_EVICT_STEP + 1);
             ok = 0;
         }
         int moved = -1;
@@ -19079,7 +19477,7 @@ static int coherence_run_tex_evict_fail(void) {
             if (s_tex[t].addr != want_addr[t]) { moved = t; break; }
         if (ok && (moved >= 0 || s_tex[want_n].addr != addr)) {
             fprintf(stderr, "gpu coherence selftest [%s]: FAIL the eviction left slot %d holding %08x (want "
-                    "%08x): not the least recently used quarter, swap-removed oldest first\n", name,
+                    "%08x): not the least recently used entries, swap-removed oldest first\n", name,
                     moved >= 0 ? moved : want_n, moved >= 0 ? s_tex[moved].addr : s_tex[want_n].addr,
                     moved >= 0 ? want_addr[moved] : addr);
             ok = 0;
@@ -19922,20 +20320,26 @@ static int coherence_run_target_image_fail(void) {
     const int capturing = tif_capture_begin(&cap);
     int hook_c[TRIES], tried_c[TRIES], hook_d[TRIES], tried_d[TRIES], white[TEX_TRIES], tried_t[TEX_TRIES];
     int empty_c = 1, empty_d = 1;
+    /* The window's memory notice (#3783) reads this latch: a target's failure sets it, a texture's
+     * does not. Cleared here so this case shows which one set it. */
+    atomic_store(&s_target_memory_failed, 0);
     for (int k = 0; k < TRIES; k++) {
         hook_c[k] = tif_sprite(zba, 1, &tried_c[k]);
         empty_c = empty_c && !target_find_by_fba(AUD_X) && tif_slots_empty();
     }
+    const int latched_c = gegpu_target_memory_failed();
     int unused = 0;
     const int made_c = tif_sprite(zba, 0, &unused);
     const Target *t = target_find_by_fba(AUD_X);
     const int target_made = t && t->gpu_valid;
+    atomic_store(&s_target_memory_failed, 0);
     for (int k = 0; k < TRIES; k++) {
         hook_d[k] = tif_sprite(zba2, 1, &tried_d[k]);
         int found = 0;
         for (int i = 0; i < MAX_DEP; i++) found |= s_deps[i].used && s_deps[i].zba == zba2;
         empty_d = empty_d && !found && tif_slots_empty();
     }
+    const int latched_d = gegpu_target_memory_failed();
     const int made_d = tif_sprite(zba2, 0, &unused);
     if (s_nbatch) (void)submit_pending();
     /* Textures: as tex-make-fail's first leg, at an address no case has cached. */
@@ -19946,6 +20350,7 @@ static int coherence_run_target_image_fail(void) {
     s_ge->tex_bufw = s_ge->tex_mip_bufw[0] = 32u;
     coherence_fill_raw((uint8_t *)SR_HOST(tex_addr), tex_bytes / 4u, 4u, 0xFF507030u);
     sr_gpu_vram_dirty(tex_addr, tex_bytes);
+    atomic_store(&s_target_memory_failed, 0);
     for (int k = 0; k < TEX_TRIES; k++) {
         s_selftest_alloc_fail = TIF_FAIL_ALL;
         white[k] = tex_get() == s_white_set;
@@ -19953,6 +20358,7 @@ static int coherence_run_target_image_fail(void) {
         s_selftest_alloc_fail = 0;
     }
     if (s_nbatch) (void)submit_pending();
+    const int latched_t = gegpu_target_memory_failed();
     tif_capture_end(&cap, log, sizeof log);
     *s_ge = saved;
     const long counted = tif_image_failed();
@@ -19995,8 +20401,15 @@ static int coherence_run_target_image_fail(void) {
                 " -- the exit line counts no failed image" : "");
         return 0;
     }
+    if (!latched_c || !latched_d || latched_t) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the memory notice's latch: "
+                "color %d (want 1), depth %d (want 1), texture %d (want 0)\n",
+                name, latched_c, latched_d, latched_t);
+        return 0;
+    }
     printf("gpu coherence selftest: PASS %s images whose memory could not be allocated left no object behind; "
-           "their primitives went to ge.c, each surface's failure was said once and every one was counted\n", name);
+           "their primitives went to ge.c, each surface's failure was said once and every one was counted, "
+           "and a render target's set the memory notice's latch\n", name);
     return 1;
 }
 
@@ -20981,6 +21394,9 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "psp-raster") == 0) return coherence_run_psp_raster();
         if (strcmp(only, "clear-masks") == 0) return coherence_run_clear_masks();
         if (strcmp(only, "soft-shadow") == 0) return coherence_run_soft_shadow();
+        if (strcmp(only, "tex-evict-bound") == 0) return coherence_run_tex_evict_bound();
+        if (strcmp(only, "tex-evict-draw") == 0) return coherence_run_tex_evict_draw();
+        if (strcmp(only, "tex-evict-submit-fail") == 0) return coherence_run_tex_evict_submit_fail();
         if (strcmp(only, "tex-evict-fail") == 0) return coherence_run_tex_evict_fail();
         if (strcmp(only, "target-evict-pending") == 0) return coherence_run_target_evict_pending();
         if (strcmp(only, "target-rekey") == 0) return coherence_run_target_rekey();
@@ -21166,9 +21582,11 @@ int gegpu_ace_af_selftest(void) {
         fprintf(stderr, "gpu ace selftest: SKIP (this device has no anisotropic filtering)\n");
         return 77;
     }
-    if (s_tex_pool_sets != 2u * MAX_TEX) {
+    /* Two sets per entry, for the cached entries and the evicted ones not yet destroyed. */
+    const uint32_t want_sets = 2u * (MAX_TEX + TEX_RETIRE_MAX);
+    if (s_tex_pool_sets != want_sets) {
         fprintf(stderr, "gpu ace selftest: FAIL texture pool has %u sets, expected %u\n",
-                s_tex_pool_sets, 2u * MAX_TEX);
+                s_tex_pool_sets, want_sets);
         return 0;
     }
     if (!coherence_run_psp_sample_points()) return 0;
@@ -21219,7 +21637,8 @@ static struct {
     uint32_t bits[ACE_SMOOTH_HUD_WORDS];
 } s_ahc;
 
-static void *ace_hud_cell_show(void *cmd, void *src, int *w, int *h) {
+static void *ace_hud_cell_show(void *cmd, void *src, int *w, int *h, const struct OskHitMap **keyboard) {
+    (void)keyboard;
     (void)cmd; (void)w; (void)h;
     const AceSmoothAux *aux = ace_hud_take((VkImage)src);
     s_ahc.calls++;

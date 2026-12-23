@@ -20,7 +20,9 @@ your own, with its own provenance authority, see [docs/FORKING.md](docs/FORKING.
    [`good first issue`](https://github.com/Jstar269/nakagawa-recomp/labels/good%20first%20issue) (small,
    self-contained, no PSP or retail game needed) or
    [`help wanted`](https://github.com/Jstar269/nakagawa-recomp/labels/help%20wanted) (a contributor can take
-   it). The maintainer reserves unclaimed starter tasks for contributors. Check the issue's comments, assignees
+   it). The maintainer reserves unclaimed starter tasks for contributors, except that in the last week before a
+   milestone's release date (its due date on GitHub) the maintainer's agents may take unclaimed `good first issue`
+   tasks on that milestone; a milestone without a due date has no such window. Check the issue's comments, assignees
    and linked pull requests for a claim on the task you want. If it is free, comment with the task name to take it.
    Issues labelled `needs-psp-hardware` need a physical PSP run, and `needs-owner-decision` waits on a
    maintainer. Search existing issues before you open a new one. Title an issue `Area: summary`, for example
@@ -222,7 +224,8 @@ tiers in [Quick and full checks](docs/CI.md#quick-and-full-checks).
 | nk_json parser (AddressSanitizer) | Only when the change touches `src/core/nk_json.c`, `src/core/nk_json.h`, `tests/fuzzers/`, `.clusterfuzzlite/` or its workflow: ClusterFuzzLite fuzzes the changed parser code under AddressSanitizer. Not required | Read the crash in the log ([ClusterFuzzLite C fuzzing](docs/CI.md#clusterfuzzlite-c-fuzzing)) |
 | Build site | Only when the change touches the project website (`docs/index.html`, its share card, screenshots or clip, `tools/test_site_mobile.py`) or its workflow: the site is assembled and rendered at phone and desktop widths | Run `python -m unittest tools.test_site_mobile` (its browser half reports SKIP without Playwright and its Chromium) |
 | Generated files and repository lints | On a quick run: every generated file is current, the documentation lints and the README image tests pass, format specifiers in the portable core are 32-bit clean, and the tools mypy baseline holds | Run `python tools/regen_all.py --check`, `python -m unittest tools.test_lint_docs`, `python -m unittest tools.test_readme_images`, `python tools/format_portability_check.py` or `python tools/mypy_baseline.py`, whichever the log names |
-| CI quick checks | The aggregate of the quick checks | Fix the failing job it names |
+| Quick Linux C compile, Quick Python tests (selected), Quick player UI tests | On a quick run only, each when your changed paths route it: every CMake target built with the strict Linux flags (the default and the Release configuration) after a C or CMake change; the Python test modules `contrib-check` selects for your change; the player UI tests after a change under `src/player/` or `src/ui/` or to their tests. The full checks run the same commands again before landing ([Early gates](docs/CI.md#early-gates)) | Run the command the failing step shows; for the Python job, `python -m unittest tools.<module>` |
+| CI quick checks | The aggregate of the quick checks, the routed quick jobs above included | Fix the failing job it names |
 | CI required | The aggregate of the full checks; skipped on a quick run | Fix the failing job it names |
 | Trusted CI verdict | The status the `main` ruleset requires: the default branch's copy of the verdict checks that each job your change routes ran once at your exact head and passed, and refuses a change to a workflow, an action or a CI tool until a maintainer approves it | Fix the job it names; a CI change waits for the maintainer ([Trusted CI verdict](docs/CI.md#trusted-ci-verdict)) |
 
@@ -308,7 +311,20 @@ Keep text written by launcher screens and shared widgets in the English catalog 
 For example, the Library's move prompt is `NK_UI_EN_LIBRARY_MOVE`; the screen uses
 `NK_UI_STR(LIBRARY_MOVE)`. The macro expands to a string literal, including in static menu descriptors.
 Keep a whole formatted sentence together and preserve the type and order of its format arguments.
+Give a singular and a plural form separate IDs. A value the user, the game or another library supplies (a
+title, a path, a count, a library's own error text) goes in as a format argument, never into the message
+itself.
 Use model values and control IDs for decisions. Labels can change with the language.
+
+Where each kind of text belongs:
+
+| Text | Where it goes | What checks it |
+| --- | --- | --- |
+| Launcher screens and shared widgets (`src/player/ui`, `src/ui`) | The catalog, through `NK_UI_STR(<ID>)` | `PlayerUiStringSourceTests` in `tests/native/test_player_ui.py` |
+| The in-game overlay's pages (`src/rt/overlay`) | The catalog, as `NK_UI_EN_OVERLAY_*` IDs. The runtime reads them through `src/ui`, not the launcher | The same test |
+| Errors and notices the player builds outside a screen for a card or notice to show: the update check and installer (`src/player/update_check.c`), status, retry and preflight text in `src/player/player_state.c`, launch refusals in `src/core/nk_launch.c` | The catalog. Core code includes `src/ui/nk_ui_text.h` itself, as `src/core/nk_title_manifest.c` does, so it needs nothing from the launcher | The test covers `update_check.c`. The others are moving into the catalog under [#2953](https://github.com/Jstar269/nakagawa-recomp/issues/2953) |
+| Data shown or read as it is: error codes, file and folder names, JSON and settings keys, input-profile key names, format mnemonics | A literal beside the code that uses it, never translated | The test's per-file rules name each kind it allows |
+| Diagnostics for stderr or the session log, never drawn | A literal | Files the test lists as sink-only get only its call-site check |
 
 A translation header defines `NK_UI_LOCAL_<ID>` for every English ID. A build selects that header with
 `NK_UI_TRANSLATION_HEADER`. English is the only catalog shipped to players. Run
@@ -344,26 +360,27 @@ For Markdown, `contrib-check` runs the version of `markdownlint-cli2` pinned in 
 It uses `npx` offline and installs nothing. If npm reports `ENOTCACHED`, run the
 [documentation check](#the-full-gates) once with network access to cache that version, then retry.
 
-Each Python test module runs in a `unittest` process of its own, one after another. Its time limit
-is six times its measured seconds in `tools/ci_test_weights.json`, never less than 30 minutes, and
-counts from that module's own start, so slow modules before it, or a machine busy with other
-builds, do not spend it. A module's output goes to temporary files, so a process it leaves behind
-cannot hold the step, and every process it started (the player, Make, the compiler) is stopped when
-it ends. A module that passes needs `unittest`'s closing `OK`; one whose process ends without it is
-a `FAIL` with its exit status and the last test it started. A module that ends with `OK` although
-no test of it is known to have run is a `SKIP`, not a `PASS`: every test skipped (the line gives the
-reasons), or `unittest` counted skips that its result lines do not account for and that could cover
-every test, so the gate cannot tell. A module that takes longer than its
-limit is stopped and reported as a `FAIL` naming `UNITTEST_TIME_LIMIT`, the module and the last test
-it started; no further module starts after it, and those left are listed as not started, so a hang
-costs one limit, not one per module. Ctrl+C, or `SIGTERM` (Ctrl+Break on Windows), stops the
-running modules and starts no more. On Linux and macOS a module's processes are its process group,
-so a process that leaves it (`setsid`) is not stopped; on Windows they are its job object. Each
-module's result and time is printed as it finishes. Set `CONTRIB_TEST_JOBS` to a larger number to
-run up to that many lanes of modules in parallel, packed by those measured seconds as the hosted
-shards are (one lane per 300 measured seconds at most). The modules that change tracked files (that
-file's `separate` groups) then run afterwards, one at a time. Parallel lanes share your checkout and
-memory, so use them only when nothing else is running.
+Each Python test module runs in a `unittest` process of its own, in parallel lanes (two by default;
+see below). Its time limit is six times its measured seconds in `tools/ci_test_weights.json`, never
+less than 30 minutes, and counts from that module's own start, so slow modules before it, or a
+machine busy with other builds, do not spend it. A module's output goes to temporary files, so a
+process it leaves behind cannot hold the step, and every process it started (the player, Make, the
+compiler) is stopped when it ends. A module that passes needs `unittest`'s closing `OK`; one whose
+process ends without it is a `FAIL` with its exit status and the last test it started. A module that
+ends with `OK` although no test of it is known to have run is a `SKIP`, not a `PASS`: every test
+skipped (the line gives the reasons), or `unittest` counted skips that its result lines do not
+account for and that could cover every test, so the gate cannot tell. A module that takes longer
+than its limit is stopped and reported as a `FAIL` naming `UNITTEST_TIME_LIMIT`, the module and the
+last test it started; no further module starts after it, and those left are listed as not started,
+so a hang costs one limit, not one per module. Ctrl+C, or `SIGTERM` (Ctrl+Break on Windows), stops
+the running modules and starts no more. On Linux and macOS a module's processes are its process
+group, so a process that leaves it (`setsid`) is not stopped; on Windows they are its job object.
+Each module's result and time is printed as it finishes. The modules run in up to
+`CONTRIB_TEST_JOBS` lanes in parallel, two by default, packed by those measured seconds as the
+hosted shards are (one lane per 300 measured seconds at most, so a light selection runs in one
+lane). The modules that change tracked files (that file's `separate` groups) then run afterwards,
+one at a time. Parallel lanes share your checkout and memory: set `CONTRIB_TEST_JOBS=1` to run the
+modules one after another, or a larger number when nothing else is running.
 
 Narrowing is opt-in, module by module. Each entry in `NARROWABLE_MODULES` in
 `tools/contrib_check.py` records a review of the module's test classes. When a module on
@@ -414,9 +431,9 @@ Ruff, the strict compile, markdownlint, the documentation-freshness lint, the co
 publication gates do not depend on the test modules. They run while the Python step runs, except
 when a selected module edits tracked files (a `separate` group), since the publication audit reads
 the tracked tree; then they run after it. They also run in parallel with one another, but a run
-starts at most three heavy jobs at once by default: beside one lane of test modules, two of these
-gates; with no test module, three. Set `CONTRIB_GATE_JOBS` to choose how many of them run at once.
-However they finish, the summary lists each gate once, in the same order.
+starts at most three heavy jobs at once by default: beside two lanes of test modules, one of these
+gates; beside one lane, two; with no test module, three. Set `CONTRIB_GATE_JOBS` to choose how many
+of them run at once. However they finish, the summary lists each gate once, in the same order.
 
 What the Python step does not stop or catch:
 

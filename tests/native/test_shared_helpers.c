@@ -439,6 +439,82 @@ static void test_preset_refusal_events(void) {
           "empty reasons and unrelated lines are not FSR 1 refusals");
 }
 
+/* #4584: a refused save folder's event carries the folder's own name and back, with no two
+   folders sharing a token, and how many folders are refused.
+   MUTANT: a byte outside the plain set is written '?' -- "NKA B" and "NKA=B" share a token. */
+static void test_savedata_events(void) {
+    static const char *const names[] = {"ULUS99999DATA00", "NKA B", "NKA=B", "NKA%B", "NKA?B",
+                                        "NKA/B", "NK\x01\xff"};
+    char lines[sizeof(names) / sizeof(names[0])][NK_SAVEDATA_EVENT_LINE_MAX];
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        char back[NK_SAVEDATA_EVENT_NAME_MAX];
+        unsigned long refused = 0ul;
+        const size_t length = nk_savedata_event_format(NK_SAVEDATA_EVENT_REFUSED, names[i], 7ul + i,
+                                                       lines[i], sizeof(lines[i]));
+        const char *token = strstr(lines[i], " save=");
+        CHECK(length == strlen(lines[i]) && length > 0u && token != NULL &&
+                  strchr(token + 1, ' ') == strstr(lines[i], " refused="),
+              "a save folder's event is one token, then its count");
+        char timed[NK_SAVEDATA_EVENT_LINE_MAX + 16];
+        const int n = snprintf(timed, sizeof(timed), "%s t_ns=5\r\n", lines[i]);
+        CHECK(n > 0 && (size_t)n < sizeof(timed) &&
+                  nk_savedata_event_parse(timed, back, sizeof(back), &refused) ==
+                      NK_SAVEDATA_EVENT_REFUSED &&
+                  strcmp(back, names[i]) == 0 && refused == 7ul + i,
+              "the player reads back the folder's own name and the count");
+        for (size_t j = 0; j < i; ++j) {
+            const char *other = strstr(lines[j], " save=");
+            CHECK(other != NULL && token != NULL &&
+                      strncmp(token, other, (size_t)(strstr(token, " refused=") - token) + 1u) != 0,
+                  "two folders never share a token");
+        }
+    }
+    char line[NK_SAVEDATA_EVENT_LINE_MAX], back[NK_SAVEDATA_EVENT_NAME_MAX];
+    unsigned long refused = 9ul;
+    CHECK(nk_savedata_event_format(NK_SAVEDATA_EVENT_RECOVERED, "NKA B", 0ul, line, sizeof(line)) > 0u &&
+              strcmp(line, "BOOT_EVENT phase=savedata_recovered save=NKA%20B refused=0") == 0 &&
+              nk_savedata_event_parse(line, back, sizeof(back), &refused) == NK_SAVEDATA_EVENT_RECOVERED &&
+              strcmp(back, "NKA B") == 0 && refused == 0ul,
+          "a recovery is its own kind, with its count");
+    char long_name[NK_SAVEDATA_EVENT_NAME_MAX + 1u];
+    memset(long_name, 'A', sizeof(long_name) - 1u);
+    long_name[sizeof(long_name) - 1u] = '\0';
+    CHECK(nk_savedata_event_format(NK_SAVEDATA_EVENT_REFUSED, long_name, 1ul, line, sizeof(line)) == 0u &&
+              line[0] == '\0' &&
+              nk_savedata_event_format(NK_SAVEDATA_EVENT_NONE, "NKA", 1ul, line, sizeof(line)) == 0u &&
+              nk_savedata_event_format(NK_SAVEDATA_EVENT_REFUSED, "", 1ul, line, sizeof(line)) == 0u &&
+              nk_savedata_event_format(NK_SAVEDATA_EVENT_REFUSED, "NK A", 1ul, line, 52u) == 0u &&
+              line[0] == '\0',
+          "a name too long, no kind, no name or no room writes nothing");
+    static const char *const bad[] = {
+        "BOOT_EVENT phase=savedata_recovery_refused save=NKA",
+        "BOOT_EVENT phase=savedata_recovery_refused save=NKA refused=",
+        "BOOT_EVENT phase=savedata_recovery_refused save=NKA refused=1x",
+        "BOOT_EVENT phase=savedata_recovery_refused save= refused=1",
+        "BOOT_EVENT phase=savedata_recovery_refused save=NK%2 refused=1",
+        "BOOT_EVENT phase=savedata_recovery_refused save=NK%2g refused=1",
+        "BOOT_EVENT phase=savedata_recovery_refused save=NK%00A refused=1",
+        "BOOT_EVENT phase=savedata_recovery_refused save=NK=A refused=1",
+        "BOOT_EVENT phase=savedata_recovery_refused save=NKA refused=99999999999999999999999",
+        "BOOT_EVENT phase=savedata_recovery_refusedX save=NKA refused=1",
+        "stderr: BOOT_EVENT phase=savedata_recovered save=NKA refused=1",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        refused = 9ul;
+        CHECK(nk_savedata_event_parse(bad[i], back, sizeof(back), &refused) == NK_SAVEDATA_EVENT_NONE &&
+                  back[0] == '\0' && refused == 0ul,
+              "a line with no count, a bad escape, a raw separator or another phase is no event");
+    }
+    char too_long[NK_SAVEDATA_EVENT_LINE_MAX];
+    const int n = snprintf(too_long, sizeof(too_long),
+                           "BOOT_EVENT phase=savedata_recovered save=%s refused=1", long_name);
+    CHECK(n > 0 && (size_t)n < sizeof(too_long) &&
+              nk_savedata_event_parse(too_long, back, sizeof(back), &refused) == NK_SAVEDATA_EVENT_NONE &&
+              nk_savedata_event_parse("BOOT_EVENT phase=savedata_recovered save=NKABC refused=1", back, 4u,
+                                      &refused) == NK_SAVEDATA_EVENT_NONE,
+          "a name that does not fit is no event, never a shorter name");
+}
+
 static void test_render_path(void) {
     static const struct {
         bool vulkan_asked, vulkan_started, gpu_ge_asked, gpu_ge_started, vulkan_cpu;
@@ -1202,7 +1278,48 @@ static void test_read_file_bounded(void) {
     }
 }
 
+/* #5109: the device form beside the host kind, from what the system reports locally. */
+static void test_device_form(void) {
+    NkDeviceFacts facts;
+    memset(&facts, 0, sizeof(facts));
+    facts.host = NK_HOST_LINUX;
+    CHECK(nk_device_form_from(&facts) == NK_DEVICE_DESKTOP, "nk_device_form_from(&facts) == NK_DEVICE_DESKTOP");
+    facts.board_vendor = "Valve\n";
+    facts.product_name = "Jupiter\n";                    /* the Steam Deck LCD's /sys lines */
+    CHECK(nk_device_form_from(&facts) == NK_DEVICE_HANDHELD, "nk_device_form_from(&facts) == NK_DEVICE_HANDHELD");
+    facts.product_name = "Galileo";                      /* the OLED model */
+    CHECK(nk_device_form_from(&facts) == NK_DEVICE_HANDHELD, "nk_device_form_from(&facts) == NK_DEVICE_HANDHELD");
+    facts.product_name = "Jupiter2";                     /* exact names only */
+    CHECK(nk_device_form_from(&facts) == NK_DEVICE_DESKTOP, "nk_device_form_from(&facts) == NK_DEVICE_DESKTOP");
+    facts.board_vendor = "Other";
+    facts.product_name = "Jupiter";                      /* Valve's board, not only the name */
+    CHECK(nk_device_form_from(&facts) == NK_DEVICE_DESKTOP, "nk_device_form_from(&facts) == NK_DEVICE_DESKTOP");
+    facts.steam_deck = "1";                              /* Steam's own variable, any desktop host */
+    CHECK(nk_device_form_from(&facts) == NK_DEVICE_HANDHELD, "nk_device_form_from(&facts) == NK_DEVICE_HANDHELD");
+    facts.host = NK_HOST_WINDOWS;
+    CHECK(nk_device_form_from(&facts) == NK_DEVICE_HANDHELD, "nk_device_form_from(&facts) == NK_DEVICE_HANDHELD");
+    facts.steam_deck = "0";
+    CHECK(nk_device_form_from(&facts) == NK_DEVICE_DESKTOP, "nk_device_form_from(&facts) == NK_DEVICE_DESKTOP");
+    memset(&facts, 0, sizeof(facts));
+    facts.host = NK_HOST_ANDROID;
+    CHECK(nk_device_form_from(&facts) == NK_DEVICE_PHONE_OR_TABLET, "nk_device_form_from(&facts) == NK_DEVICE_PHONE_OR_TABLET");
+    facts.android_form = "tv";
+    CHECK(nk_device_form_from(&facts) == NK_DEVICE_TV, "nk_device_form_from(&facts) == NK_DEVICE_TV");
+    facts.android_form = "TV";                           /* the launcher's word, exactly */
+    CHECK(nk_device_form_from(&facts) == NK_DEVICE_PHONE_OR_TABLET, "nk_device_form_from(&facts) == NK_DEVICE_PHONE_OR_TABLET");
+    facts.steam_deck = "1";                              /* not an Android signal */
+    facts.android_form = NULL;
+    CHECK(nk_device_form_from(&facts) == NK_DEVICE_PHONE_OR_TABLET, "nk_device_form_from(&facts) == NK_DEVICE_PHONE_OR_TABLET");
+    facts.host = NK_HOST_OTHER_POSIX;
+    CHECK(nk_device_form_from(&facts) == NK_DEVICE_UNKNOWN, "nk_device_form_from(&facts) == NK_DEVICE_UNKNOWN");
+    CHECK(nk_device_form_from(NULL) == NK_DEVICE_UNKNOWN, "nk_device_form_from(NULL) == NK_DEVICE_UNKNOWN");
+    CHECK(strcmp(nk_device_form_name(NK_DEVICE_HANDHELD), "handheld") == 0, "strcmp(nk_device_form_name(NK_DEVICE_HANDHELD), \"handheld\") == 0");
+    CHECK(strcmp(nk_device_form_name(NK_DEVICE_TV), "TV") == 0, "strcmp(nk_device_form_name(NK_DEVICE_TV), \"TV\") == 0");
+    CHECK(strcmp(nk_device_form_name(99), "unknown") == 0, "strcmp(nk_device_form_name(99), \"unknown\") == 0");
+}
+
 int main(void) {
+    test_device_form();
     test_path_joins();
     test_legacy_path_contracts();
     test_text_copy();
@@ -1212,6 +1329,7 @@ int main(void) {
     test_size_format();
     test_boot_events();
     test_preset_refusal_events();
+    test_savedata_events();
     test_render_path();
     test_render_missing_features();
     test_render_fallback_event();

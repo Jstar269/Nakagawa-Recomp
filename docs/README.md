@@ -77,6 +77,8 @@ Each row is something you are about to do. Find yours and read what it points to
   records the schema history.
 - [`DEBUGGING.md`](DEBUGGING.md) — diagnostics and safe local troubleshooting.
 - [`PORTING.md`](PORTING.md) — generic title-manifest/code-generation boundaries.
+- [`GHIDRA_WORKFLOW.md`](GHIDRA_WORKFLOW.md) — Ghidra beside the analyzer on a program of your own, with
+  the public `gu-cube` sample as the example, and how names and entries come back to the build.
 - [`PLATFORMS.md`](PLATFORMS.md) covers platform support tiers, the host contract and how to add a target.
 - [`PLATFORM_PORTABILITY.md`](PLATFORM_PORTABILITY.md) — portability plan.
 - [`LINUX_DEVELOPMENT.md`](LINUX_DEVELOPMENT.md) — Linux/WSL development commands and gate inventory (issue #306).
@@ -151,6 +153,8 @@ a target and what isn't built yet.
   v0.0.1 release, kept as released.
 - [`RELEASE_SIGNING.md`](RELEASE_SIGNING.md) — the owner's update-signing key and
   how each release's checksum file is signed for the player's update download.
+- [`PUBLISHING.md`](PUBLISHING.md) — where each release is listed besides GitHub, what each listing needs
+  per release, and the release-day steps for them.
 
 ## Archive
 
@@ -248,6 +252,7 @@ Every substantial document carries one status.
 | `decisions/0007-no-vfpu-simd.md` | CURRENT | Decision record: No VFPU SIMD fast paths (#292) |
 | `FAILURE_CODES.md` | CURRENT | Failure-code taxonomy: every emitted code by stage; `assets/failure_codes.json` is its machine-readable form |
 | `PORTING.md` | CURRENT | Title-manifest/codegen boundaries; second-title readiness record |
+| `GHIDRA_WORKFLOW.md` | CURRENT | Contributor guide: the headless Ghidra driver, the cross-check and the analysis IR on the public `gu-cube` sample |
 | `TITLE_CODEGEN_PLAN.md` | CURRENT | Manifest-to-build ownership chain |
 | `PLATFORMS.md` | CURRENT | Platform support tiers, host contract and bring-up order |
 | `PLATFORM_PORTABILITY.md` | CURRENT | Portability plan; host-neutral gate is not platform support |
@@ -259,7 +264,7 @@ Every substantial document carries one status.
 | `COMPILER_COMPARISON.md` | CURRENT | GCC/Clang and default/lld experiment results; correctness veto governs performance reporting (#317) |
 | `HARDWARE_ORACLE.md` | CURRENT | Bounded proposal + measured-cells index; trace oracle unbuilt |
 | `HARDWARE_RUNNER_AUTONOMY.md` | CURRENT | Runner autonomy design; simulated-transport conformance suite and the one-command matrix; PSP-side framed runner unbuilt |
-| `PROVENANCE_MERGE_GATE.md` | CURRENT | Merge-path provenance control (observation mode) |
+| `PROVENANCE_MERGE_GATE.md` | CURRENT | Merge-path provenance control, judged by the Trusted CI verdict |
 | `PUBLICATION_READINESS.md` | CURRENT | Publication gates incl. the trusted refresh workflow |
 | `PUBLIC_SOURCE_PROFILE.md` | CURRENT | Include/exclude policy explanation |
 | `PROJECT_MODEL.md` | CURRENT | Repository and project model |
@@ -281,9 +286,10 @@ Every substantial document carries one status.
 | `RELEASE_NOTES_v0.0.2.md` | HISTORICAL | Notes of the v0.0.2 release, kept as released |
 | `RELEASE_NOTES_v0.0.1.md` | HISTORICAL | Notes of the v0.0.1 release, kept as released |
 | `RELEASE_SIGNING.md` | CURRENT | Update-signing key procedure (minisign, offline) and what the player checks before an update download |
+| `PUBLISHING.md` | CURRENT | Where releases are listed (GitHub, Obtainium) and the candidates not listed yet |
 | `NATIVE_PLAYER_ARCHITECTURE.md` | CURRENT | Maintained native-shell architecture; the wizard's bounded ISO/XB staging exists and the player decrypts the user's own disc locally and checks it against Redump's PSP list, while one-click play without compiling on the user's PC is not built and is marked inline |
 | `PLAYER_UI_DESIGN.md` | CURRENT | Player UI design system for the default launcher: tokens, components, states, messages, contrast with its known shortfalls, the screen specs C6-C8 build against, and a machine-readable token record the player UI tests check against the source |
-| `ONLINE_FEATURES.md` | DRAFT | Design for the launcher's opt-in online mode (update check, news, user-sent reports) and developer mode, asked in the setup wizard; the switches, the wizard step, the developer log panel, the update check and Discord status are built; news and in-player reports are not |
+| `ONLINE_FEATURES.md` | DRAFT | Launcher opt-ins, network consent, developer mode and the setup wizard. The About news card and report links are built. In-player reports are planned. |
 | `AOT_PRODUCTIZATION_ARCHITECTURE.md` | CURRENT | Maintained evaluation of end-user recompilation routes A-G; the zero-toolchain recommended routes remain unimplemented |
 | `RUNTIME_PACKAGING_ARCHITECTURE.md` | CURRENT | Maintained process-isolation decision record; installers and one-click end-user preparation remain unbuilt |
 | `ISO_ONLY_GAP_ANALYSIS.md` | CURRENT | Maintained LLE gap analysis; existing bounded ISO helpers and the remaining retail-preparation stages are distinguished inline |

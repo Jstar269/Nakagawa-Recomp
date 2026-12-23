@@ -9,6 +9,7 @@ import ast
 import datetime as dt
 import json
 import os
+import re
 from pathlib import Path
 import socket
 import subprocess
@@ -121,6 +122,25 @@ class RedactionTests(unittest.TestCase):
         # Short names are redacted only when they occupy a whole non-alphanumeric token.
         short = rb.Identity(user_names=("ab",), host_names=("xy",))
         self.assertEqual(rb.redact_text("a cab ab; host xy", short), "a cab <user>; host <host>")
+
+    def test_shared_name_vectors(self) -> None:
+        """#5038, #4648: the vectors in tests/native/test_player_state.c (k_report_name_vectors),
+        which Copy details and the report link pass too: one name rule for both redactors, and
+        the redaction's own <path>, <user> and <host> kept whatever the names are."""
+        source = (ROOT / "tests/native/test_player_state.c").read_text(encoding="utf-8")
+        table = re.search(r"k_report_name_vectors\[\] = \{\n(.*?)\n\};", source, re.S)
+        assert table is not None
+        literal = r'"(?:[^"\\]|\\.)*"'
+        rows = re.findall(r"^\s*\{(%s), (%s), (%s), (%s)\},$" % ((literal,) * 4),
+                          table.group(1), re.M)
+        self.assertEqual(len(rows), len(table.group(1).splitlines()))
+        self.assertGreaterEqual(len(rows), 9)
+        for row in rows:
+            user, host, text, expected = (ast.literal_eval(item) for item in row)
+            identity = rb.Identity(user_names=(user,) if user else (),
+                                   host_names=(host,) if host else ())
+            with self.subTest(user=user, host=host, text=text):
+                self.assertEqual(rb.redact_text(text, identity), expected)
 
     def test_sensitive_json_values_are_removed_regardless_of_container_shape(self) -> None:
         marker = "SYNTHETIC-" + "REDACTION-MARKER"
@@ -247,6 +267,8 @@ class ExclusionTests(unittest.TestCase):
             "decrypted/boot.txt", "discs/x.txt", "titles/ULUS/log.txt", "savedata.sav",
             "idstorage.txt", "fuseid.txt", "license.rif", "private_key.txt", "x.pem",
             "console-secret.txt", "libs.dll", "tool.exe",
+            # The player's private console file (#5126), by its folder and by its name.
+            "keys/console_fuse_id.json", "console_fuse_id.json",
         ]
         for name in refused:
             with self.subTest(name=name):
@@ -304,6 +326,9 @@ class Fixture:
         (self.logs / "psp.key").write_text("KEY-MARKER\n", encoding="utf-8")
         (self.logs / "frame-0001.png").write_bytes(b"\x89PNG FRAME-MARKER")
         (self.config / "fuseid.json").write_text('{"fuse": "FUSE-MARKER"}', encoding="utf-8")
+        (self.data / "keys").mkdir()
+        (self.data / "keys" / "console_fuse_id.json").write_text(
+            '{"entries": {"console.fuse_id": "FUSE-MARKER"}}', encoding="utf-8")
         (self.config / "keys.json").write_text('{"k": "KEY-MARKER"}', encoding="utf-8")
         (self.config / "input_profiles").mkdir()
         (self.config / "input_profiles" / "TEST00001.json").write_text("{}", encoding="utf-8")
@@ -343,6 +368,39 @@ class BundleTests(unittest.TestCase):
     def written(self, plan: rb.BundlePlan) -> zipfile.ZipFile:
         path = rb.write_bundle(plan, self.base / "reports", now=NOW)
         return zipfile.ZipFile(path)
+
+    def test_build_log_keeps_raw_lines_and_report_routing_is_unchanged(self) -> None:
+        """#4530 item 3: the Build screen's marked sentences change no log. The build runs as
+        BUILD PACKAGE starts it (the command line test_package_builder.c pins: --progress-json
+        and --log-file in the logs folder), and its log keeps every progress event as the raw
+        "[stage] STATUS: message" line. The problem report collects that logs folder as it
+        always has: the runtime logs, player output and the developer log, not build logs, so
+        nothing here copies the build log into another file to make it appear there."""
+        logs = self.fx.logs
+        progress = logs / "build_TEST00001_progress.jsonl"
+        log = logs / "build_TEST00001.log"
+        cli_root = self.base / "cli-user-data"  # no library: the build stops in preflight
+        cli_root.mkdir()
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "nk_cli.py"), "build-package", "TEST00001",
+             "--build-speed", "balanced", "--progress-json", str(progress), "--log-file", str(log),
+             "--user-data-root", str(cli_root)],
+            cwd=ROOT, capture_output=True, text=True, timeout=120, check=False)
+        self.assertNotEqual(proc.returncode, 0, proc.stderr)
+        events = [json.loads(line) for line in progress.read_text(encoding="utf-8").splitlines()
+                  if line.strip()]
+        self.assertTrue(events, proc.stderr)
+        self.assertEqual(events[-1]["status"], "FAIL")
+        raw = [f"[{e['stage']}] {e['status']}: {e['message']}" for e in events]
+        logged = [line for line in log.read_text(encoding="utf-8").splitlines() if line.startswith("[")]
+        self.assertEqual(logged, raw)
+        with self.written(build(self.fx.inputs())) as archive:
+            names = archive.namelist()
+            self.assertNotIn("logs/" + log.name, names)
+            self.assertNotIn("logs/" + progress.name, names)
+            self.assertIn("logs/player-output.txt", names)
+            for name in names:
+                self.assertNotIn(raw[-1].encode("utf-8"), archive.read(name), name)
 
     def test_expected_files_are_present(self) -> None:
         plan = build(self.fx.inputs())
@@ -407,6 +465,35 @@ class BundleTests(unittest.TestCase):
                        "Title id: TEST00001", "Region: US", "package built; game staged",
                        "logs/game-TEST00001-last.txt", "Made: 2026-11-02 12:30:44Z"):
             self.assertIn(needle, about)
+
+    def test_about_keeps_its_own_words_whatever_the_account_is_called(self) -> None:
+        """#4648: about.txt's own words stay when the account or machine is named like one of
+        them; the values it quotes are still redacted."""
+        identity = rb.Identity(user_names=("game", "user"), host_names=("name",))
+        plan = rb.build_plan(self.fx.inputs(), identity, ROOT, now=NOW, doctor=no_doctor,
+                             gpu=lambda: ["game GPU"], memory=lambda: None)
+        about = next(e for e in plan.entries if e.arcname == "about.txt").data.decode()
+        self.assertIn("your account name as <user> and this PC's\n", about)
+        self.assertIn("name as <host>. Game files, saves, dumps, traces and keys", about)
+        self.assertIn("Title name: ", about)
+        self.assertIn("GPU and driver: <user> GPU\n", about)
+
+    def test_about_redacts_each_value_it_quotes(self) -> None:
+        """#4648: about.txt redacts value by value, so a name in any of them is masked."""
+        identity = rb.Identity(user_names=("alice",), host_names=())
+        given = self.fx.inputs()
+        inputs = rb.ReportInputs(given.user_data_root, given.logs_dir, given.config_dir,
+                                 title_id="alice", title_name="alice", region="alice")
+        entries = [rb.BundleEntry("logs/alice.txt", b"", note="kept by alice")]
+        with mock.patch.object(rb.platform, "platform", return_value="OS alice"), \
+                mock.patch.object(rb.platform, "processor", return_value="CPU alice"):
+            about = rb.build_about(inputs, entries, ROOT, NOW, lambda: ["GPU alice"], lambda: None,
+                                   lambda text: rb.redact_text(text, identity))
+        for line in ("OS: OS <user>\n", "CPU: CPU <user>\n", "GPU and driver: GPU <user>\n",
+                     "Title id: <user>\n", "Title name: <user>\n", "Region: <user>\n",
+                     "  logs/<user>.txt  (0 bytes)  kept by <user>\n"):
+            self.assertIn(line, about)
+        self.assertNotIn("alice", about)
 
     def test_preview_lists_exactly_what_is_written(self) -> None:
         plan = build(self.fx.inputs())

@@ -29,6 +29,12 @@
 #define TITLE_ID_STATUS_EYEBROW TITLE_ID(0x000025u)
 #define TITLE_ID_STATUS_PILL TITLE_ID(0x000026u)
 #define TITLE_ID_STATUS_DETAIL TITLE_ID(0x00000Au)
+#define TITLE_ID_INBOX_NOTICE TITLE_ID(0x0000D1u)
+#define TITLE_ID_INBOX_REPLACE TITLE_ID(0x0000D2u)
+#define TITLE_ID_INBOX_PLAYS TITLE_ID(0x0000D4u)
+#define TITLE_ID_INBOX_REASON TITLE_ID(0x0000D5u)
+#define TITLE_ID_INBOX_FOLDER TITLE_ID(0x0000D6u)
+#define TITLE_ID_INBOX_WORKING TITLE_ID(0x0000D7u)
 #define TITLE_ID_NOTE TITLE_ID(0x00000Bu)
 #define TITLE_ID_NOTE_TEXT TITLE_ID(0x00000Cu)
 #define TITLE_ID_CRUMB TITLE_ID(0x000002u)
@@ -42,6 +48,7 @@
 #define TITLE_ID_BUILD_FOLDER TITLE_ID(0x000031u)
 #define TITLE_ID_INPUT_ACTIONS TITLE_ID(0x000032u)
 #define TITLE_ID_INPUT_GUIDE TITLE_ID(0x000100u)
+#define TITLE_ID_STALL_CODE TITLE_ID(0x000034u)
 #define TITLE_ID_STALL_NOTICE TITLE_ID(0x000035u)
 #define TITLE_ID_STALL_EYEBROW TITLE_ID(0x000036u)
 #define TITLE_ID_STALL_TEXT TITLE_ID(0x000037u)
@@ -51,10 +58,16 @@
 #define TITLE_ID_RENDER_EYEBROW TITLE_ID(0x000072u)
 #define TITLE_ID_RENDER_PILL TITLE_ID(0x000073u)
 #define TITLE_ID_RENDER_TEXT TITLE_ID(0x000074u)
+#define TITLE_ID_LOCAL_PLAY TITLE_ID(0x000075u) /* Local play: this game hosts the room */
+#define TITLE_ID_WONT_BOOT_BUILD TITLE_ID(0x000076u)
 #define TITLE_ID_FONT_NOTE TITLE_ID(0x000078u)
 #define TITLE_ID_FONT_EYEBROW TITLE_ID(0x000079u)
 #define TITLE_ID_FONT_TEXT TITLE_ID(0x00007Au)
 #define TITLE_ID_FONT_ACTIONS TITLE_ID(0x00007Bu)
+#define TITLE_ID_OFFER_CARD TITLE_ID(0x00007Cu)
+#define TITLE_ID_OFFER_HEADING TITLE_ID(0x00007Du)
+#define TITLE_ID_OFFER_TEXT TITLE_ID(0x00007Eu)
+#define TITLE_ID_OFFER_ACTIONS TITLE_ID(0x00007Fu)
 #define TITLE_ID_START_CARD TITLE_ID(0x000039u)
 #define TITLE_ID_START_NAME TITLE_ID(0x00003Au)
 #define TITLE_ID_START_TEXT TITLE_ID(0x00003Bu)
@@ -91,6 +104,7 @@
 #define TITLE_ID_COMPAT_EXPECT TITLE_ID(0x000008u)
 #define TITLE_ID_COMPAT_ISSUES TITLE_ID(0x00002Eu)
 #define TITLE_ID_COMPAT_CATEGORY TITLE_ID(0x00002Du)
+#define TITLE_ID_COMPAT_UNKNOWN TITLE_ID(0x00002Bu) /* no test results: one line by PLAY */
 #define TITLE_ID_REMOVE_ROW TITLE_ID(0x00002Fu)
 #define TITLE_ID_ENH_CARD TITLE_ID(0x000060u)
 #define TITLE_ID_ENH_HEAD TITLE_ID(0x000061u)
@@ -162,21 +176,66 @@ static uint32_t tier_rgba(const NkUiTheme *theme, PlayerUiTier tier) {
     }
 }
 
+void player_ui_package_action(PlayerUiTitle *title, bool can_build, NkRuntimePackageStatus status,
+                              bool import_ready, bool blocked) {
+    title->primary_action = PLAYER_UI_PRIMARY_NONE;
+    if (status == NK_RUNTIME_PACKAGE_MISSING && import_ready) {
+        title->input_note = "";
+        title->primary_action_label = NK_UI_STR(ADAPTER_TITLE_ACTION_IMPORT_AND_PLAY);
+        title->primary_action = PLAYER_UI_PRIMARY_PLAY;
+    } else if (!can_build) {
+        title->primary_action_label = "";
+        /* Keep any diagnostic on the package card. Without one the card
+           already shows the transfer instructions as its default sentence. */
+        if (title->library_status_detail && title->library_status_detail[0]) {
+            title->input_note = NK_UI_STR(SHARED_PACKAGE_TO_PHONE);
+        }
+    } else {
+        title->primary_action_label = status == NK_RUNTIME_PACKAGE_MISSING
+            ? NK_UI_STR(ADAPTER_TITLE_ACTION_BUILD_PACKAGE)
+            : NK_UI_STR(ADAPTER_TITLE_ACTION_REBUILD_PACKAGE);
+        if (status == NK_RUNTIME_PACKAGE_INCOMPATIBLE) {
+            title->primary_action = PLAYER_UI_PRIMARY_REBUILD;
+        } else if (!blocked) {
+            title->primary_action = PLAYER_UI_PRIMARY_BUILD;
+        }
+    }
+    title->primary_action_enabled = title->primary_action != PLAYER_UI_PRIMARY_NONE;
+}
+
 /* The package card's sentence for each package state (#1297). */
-static const char *package_state_text(PlayerUiPackageState state, NkHostKind host) {
-    switch (state) {
+static const char *package_state_text(const PlayerUiTitleModel *model) {
+    switch (model->title->package_state) {
         case PLAYER_UI_PACKAGE_READY:
-            return player_ui_host_is_pc(host) ? NK_UI_STR(TITLE_PACKAGE_READY)
-                                              : NK_UI_STR(TITLE_PACKAGE_READY_DEVICE);
+            return player_ui_host_is_pc(model->host) ? NK_UI_STR(TITLE_PACKAGE_READY)
+                                                     : NK_UI_STR(TITLE_PACKAGE_READY_DEVICE);
         case PLAYER_UI_PACKAGE_CHECKING: return NK_UI_STR(TITLE_PACKAGE_CHECKING);
         case PLAYER_UI_PACKAGE_BUILDING: return NK_UI_STR(TITLE_PACKAGE_BUILDING);
         case PLAYER_UI_PACKAGE_CHECK_FAILED: return NK_UI_STR(TITLE_PACKAGE_CHECK_FAILED);
         case PLAYER_UI_PACKAGE_STARTING:
             return NK_UI_STR(TITLE_PACKAGE_STARTING);
         case PLAYER_UI_PACKAGE_RUNNING:
-            return NK_UI_STR(TITLE_PACKAGE_RUNNING);
+            return model->build_unavailable ? NK_UI_STR(TITLE_PACKAGE_RUNNING_DEVICE)
+                                            : NK_UI_STR(TITLE_PACKAGE_RUNNING);
         case PLAYER_UI_PACKAGE_MISSING:
-        default: return NK_UI_STR(TITLE_PACKAGE_NOT_READY);
+        default:
+            return model->title->primary_action == PLAYER_UI_PRIMARY_PLAY || !model->build_unavailable
+                ? NK_UI_STR(TITLE_PACKAGE_NOT_READY) : NK_UI_STR(SHARED_PACKAGE_TO_PHONE);
+    }
+}
+
+/* Replace the generic transfer advice with the inbox diagnosis. Only
+   player_ui_package_action decides whether the live check permits import. */
+void player_ui_title_inbox(PlayerUiTitle *title, NkInboxCopy copy) {
+    title->input_note = "";
+    switch (copy) {
+    case NK_INBOX_PENDING: title->library_status_detail = NK_UI_STR(TITLE_PACKAGE_CHECKING); break;
+    case NK_INBOX_EMPTY: title->library_status_detail = NK_UI_STR(TITLE_INBOX_EMPTY); break;
+    case NK_INBOX_NESTED: title->library_status_detail = NK_UI_STR(TITLE_INBOX_NESTED); break;
+    case NK_INBOX_MISSING_IDENTITY: title->library_status_detail = NK_UI_STR(TITLE_INBOX_IDENTITY); break;
+    case NK_INBOX_MISSING_MANIFEST: title->library_status_detail = NK_UI_STR(TITLE_INBOX_MANIFEST); break;
+    case NK_INBOX_UNAVAILABLE: title->library_status_detail = NK_UI_STR(TITLE_INBOX_UNAVAILABLE); break;
+    case NK_INBOX_READY: title->library_status_detail = NK_UI_STR(TITLE_INBOX_READY); break;
     }
 }
 
@@ -566,12 +625,72 @@ void player_ui_title_report_achievement_rows(const NkUiDrawList *list, size_t co
         printf("[PLAYER_UI_TEST] next_ui_title_achievement_rows %s\n", now);
     }
 }
+
+void player_ui_title_report_scroll(const NkUi *ui, const NkUiDrawList *list) {
+    static char reported[96];
+    char now[sizeof(reported)];
+    int name[4];
+    NkUiScrollState body = {0.0f, 0.0f, 0.0f};
+    if (!nk_ui_scroll_state(ui, TITLE_ID_BODY, &body)) return;
+    snprintf(now, sizeof(now), "offset=%d max=%d title=%d focus=%u", (int)body.offset,
+             (int)body.max_offset,
+             title_find_cmd(list, TITLE_ID_NAME, NK_UI_DRAW_TEXT, name) &&
+                 !title_part_hidden(list, TITLE_ID_NAME, NK_UI_DRAW_TEXT),
+             (unsigned)nk_ui_focused(ui));
+    if (strcmp(now, reported) != 0) {
+        snprintf(reported, sizeof(reported), "%s", now);
+        printf("[PLAYER_UI_TEST] next_ui_title_scroll %s\n", now);
+    }
+}
 #endif
+
+/* Whether anything is known about the game: words, known issues or a tier (#4320). */
+static bool title_compatibility_known(const PlayerUiTitle *title) {
+    return (title->compatibility_expect != NULL && title->compatibility_expect[0] != '\0') ||
+           (title->compatibility_known_issues != NULL &&
+            title->compatibility_known_issues[0] != '\0') ||
+           player_ui_tier_word(title->compatibility_tier) != NULL;
+}
+
+bool player_ui_title_offer_seen(const NkUi *ui, const NkUiDrawList *list, bool window_seen) {
+    bool drawn = false;
+    NkUiRect card;
+    if (!window_seen || ui == NULL || list == NULL ||
+        !nk_ui_scroll_settled(ui) || !nk_ui_element_rect(ui, TITLE_ID_OFFER_CARD, &card) ||
+        nk_ui_floating_over(ui, card)) {
+        return false;
+    }
+    for (uint32_t i = 0; i < list->ncmd; i++) {
+        const NkUiDrawCmd *c = &list->cmd[i];
+        if (c->element_id != TITLE_ID_OFFER_CARD || c->kind != NK_UI_DRAW_RECTANGLE) continue;
+        if (c->bounds[2] <= c->bounds[0] || c->bounds[3] <= c->bounds[1] ||
+            c->clip[0] > c->bounds[0] || c->clip[1] > c->bounds[1] ||
+            c->clip[2] < c->bounds[2] || c->clip[3] < c->bounds[3]) {
+            return false;
+        }
+        drawn = true;
+    }
+    return drawn;
+}
+
+static bool title_mode_button(NkUi *ui, NkUiFlowRow *flow, const PlayerUiTitle *title,
+                              uint32_t size) {
+    const char *label = safe_text(title->ace_label, NK_UI_STR(TITLE_PLAY_MODE));
+    uint32_t flags = size | NK_UI_BUTTON_NOT_DEFAULT |
+        (title->ace_in_effect ? NK_UI_BUTTON_PRIMARY : 0u) |
+        (title->ace_enabled ? 0u : NK_UI_BUTTON_DISABLED);
+    float room = flow->width;
+    if (flow->used >= 0.0f) room -= flow->used + flow->layout.gap;
+    if (nk_ui_button_width(ui, label, flags) > room) label = NK_UI_STR(TITLE_PLAY_MODE);
+    nk_ui_flow_item(ui, flow, nk_ui_button_width(ui, label, flags));
+    return nk_ui_button(ui, PLAYER_UI_ID_TITLE_ACE, label, flags);
+}
 
 PlayerUiAction player_ui_screen_title(NkUi *ui,
                                       const PlayerUiTitleModel *model) {
     const NkUiTheme *theme;
     const PlayerUiTitle *title;
+    bool compat_known;
     NkUiLayout layout;
     PlayerUiAction result = action(PLAYER_UI_ACTION_NONE, 0u, PLAYER_UI_PRIMARY_NONE);
     float width;
@@ -581,6 +700,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
     if (ui == NULL || model == NULL || model->title == NULL) return result;
     theme = nk_ui_theme(ui);
     title = model->title;
+    compat_known = title_compatibility_known(title);
     width = model->logical_width > 80.0f ? model->logical_width : 1280.0f;
     height = model->logical_height > 80.0f ? model->logical_height : 800.0f;
     gutter = width < NK_UI_NARROW_WIDTH ? NK_UI_GUTTER_NARROW : NK_UI_GUTTER;
@@ -610,6 +730,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
        at the design text size it can still be taller than the room, and a body that did not
        scroll pushed the prompt bar out of the window. A page that fits does not move. */
     layout.scroll = SCR_PAGE_BODY_SCROLLS;
+    layout.scroll_bar = SCR_PAGE_BODY_SCROLLS;
     if (nk_ui_begin_container(ui, TITLE_ID_BODY, &layout, NULL)) {
         /* Left column: the art and what the package needs. */
         layout = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(aside), sizing_grow(),
@@ -641,8 +762,10 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                            package card describes the package. */
                         nk_ui_status_pill(ui, TITLE_ID_STATUS_PILL, "\xE2\x97\x8F", NK_UI_STR(TITLE_READY),
                                           theme->ready);
-                    } else if (title->library_status != NULL &&
-                               title->library_status[0] != '\0') {
+                    } else if (title->library_status != NULL && title->library_status[0] != '\0' &&
+                               (title->package_state != PLAYER_UI_PACKAGE_READY ||
+                                strcmp(title->library_status, NK_UI_STR(ADAPTER_LIBRARY_READY)) != 0)) {
+                        /* An older build can still play. Keep its warning here too. */
                         nk_ui_status_pill(ui, TITLE_ID_STATUS_PILL, title->status_marker,
                                           title->library_status, title->status_rgba);
                     }
@@ -653,14 +776,14 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                        reason, or the package state's own sentence. */
                     bool live = title->package_state == PLAYER_UI_PACKAGE_STARTING ||
                                 title->package_state == PLAYER_UI_PACKAGE_RUNNING;
-                    const char *state_text = package_state_text(title->package_state, model->host);
+                    const char *state_text = package_state_text(model);
                     nk_ui_text_role(ui, TITLE_ID_STATUS_DETAIL,
                                     live ? state_text
                                          : safe_text(title->library_status_detail, state_text),
                                     NK_UI_TYPE_BODY_S, theme->muted);
                 }
-                /* The decrypted-files note belongs to the steps that need those
-                   files: a built, starting or running package has them (#1297). */
+                /* Instructions for supplying a package or decrypted files are
+                   only relevant while the package is not ready. */
                 if (title->input_note != NULL && title->input_note[0] != '\0' &&
                     (title->package_state == PLAYER_UI_PACKAGE_MISSING ||
                      title->package_state == PLAYER_UI_PACKAGE_CHECKING ||
@@ -717,23 +840,38 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
             if (model->stalled_game_notice_visible &&
                 nk_ui_card_begin(ui, TITLE_ID_STALL_NOTICE, sizing_grow(), sizing_fit(),
                                  NK_UI_SPACE_2)) {
-                nk_ui_eyebrow(ui, TITLE_ID_STALL_EYEBROW,
-                              model->stalled_game_dark_picture ? NK_UI_STR(TITLE_BLACK_SCREEN) : NK_UI_STR(TITLE_NO_NEW_FRAMES));
-                nk_ui_text_role(ui, TITLE_ID_STALL_TEXT,
-                                model->stalled_game_dark_picture
-                                    ? NK_UI_STR(TITLE_BLACK_SCREEN_DETAIL)
-                                    : NK_UI_STR(TITLE_NO_NEW_FRAMES_DETAIL),
-                                NK_UI_TYPE_BODY_S, theme->paper);
+                if (model->startup_stop) {
+                    nk_ui_text_role(ui, TITLE_ID_STALL_TEXT, NK_UI_STR(TITLE_STARTUP_STOP),
+                                    NK_UI_TYPE_HEADING, theme->paper);
+                    nk_ui_eyebrow(ui, TITLE_ID_STALL_EYEBROW, NK_UI_STR(ERROR_DETAILS));
+                    NkUiTextStyle code = nk_ui_type(NK_UI_TYPE_DATA, theme->paper);
+                    code.wrap = true;
+                    float inner = width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside - 2.0f * NK_UI_SPACE_5;
+                    nk_ui_text(ui, TITLE_ID_STALL_CODE,
+                               nk_ui_text_break(ui, model->startup_stop, &code, inner), &code);
+                } else {
+                    nk_ui_eyebrow(ui, TITLE_ID_STALL_EYEBROW,
+                                  model->stalled_game_dark_picture ? NK_UI_STR(TITLE_BLACK_SCREEN)
+                                                                   : NK_UI_STR(TITLE_NO_NEW_FRAMES));
+                    nk_ui_text_role(ui, TITLE_ID_STALL_TEXT,
+                                    model->stalled_game_dark_picture
+                                        ? NK_UI_STR(TITLE_BLACK_SCREEN_STOP_DETAIL)
+                                        : NK_UI_STR(TITLE_NO_NEW_FRAMES_STOP_DETAIL),
+                                    NK_UI_TYPE_BODY_S, theme->paper);
+                }
                 row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
                 row.align_y = NK_UI_ALIGN_CENTER;
                 if (nk_ui_begin_container(ui, TITLE_ID_STALL_ACTIONS, &row, NULL)) {
-                    if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_STALL_KEEP_WAITING,
+                    if (!model->startup_stop &&
+                        nk_ui_button(ui, PLAYER_UI_ID_TITLE_STALL_KEEP_WAITING,
                                      NK_UI_STR(TITLE_KEEP_WAITING), NK_UI_BUTTON_LARGE)) {
                         result = action(PLAYER_UI_ACTION_STALL_KEEP_WAITING,
                                         model->title_index, PLAYER_UI_PRIMARY_NONE);
                     }
                     if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_STALL_STOP_GAME,
-                                     NK_UI_STR(TITLE_STOP_GAME), NK_UI_BUTTON_LARGE | NK_UI_BUTTON_DANGER)) {
+                                     model->startup_stop ? NK_UI_STR(OVERLAY_MENU_QUIT)
+                                                         : NK_UI_STR(TITLE_STOP_GAME),
+                                     NK_UI_BUTTON_LARGE | NK_UI_BUTTON_DANGER)) {
                         result = action(PLAYER_UI_ACTION_STALL_STOP_GAME,
                                         model->title_index, PLAYER_UI_PRIMARY_NONE);
                     }
@@ -765,52 +903,52 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 }
                 nk_ui_end_container(ui);
             }
-            /* The font note (owner request 2026-11-19): Authentic is the game as released, and
-               stand-in or replacement fonts are not, so the page says so in one sentence, with
-               the way to the PSP's own fonts and Hide. A fact in the page's own colours, never a
-               warning: nothing stops the game from starting, and it is never the default focus,
-               which stays on PLAY. */
-            if (model->font_note_text != NULL && model->font_note_text[0] != '\0' &&
-                nk_ui_card_begin(ui, TITLE_ID_FONT_NOTE, sizing_grow(), sizing_fit(),
+            /* One card in the font note's place, with PLAY still the default. */
+            if (model->offer_ace &&
+                nk_ui_card_begin(ui, TITLE_ID_OFFER_CARD, sizing_grow(), sizing_fit(),
                                  NK_UI_SPACE_2)) {
-                nk_ui_eyebrow(ui, TITLE_ID_FONT_EYEBROW, NK_UI_STR(TITLE_FONTS_HEADING));
-                nk_ui_text_role(ui, TITLE_ID_FONT_TEXT, model->font_note_text, NK_UI_TYPE_BODY_S,
-                                theme->paper);
+                nk_ui_eyebrow(ui, TITLE_ID_OFFER_HEADING, title->enhancement_released
+                    ? NK_UI_STR(TITLE_TRY_ACE) : NK_UI_STR(TITLE_TRY_ACE_EXPERIMENTAL));
+                nk_ui_text_role(ui, TITLE_ID_OFFER_TEXT, NK_UI_STR(TITLE_ACE_OFFER),
+                                NK_UI_TYPE_BODY_S, theme->paper);
+                NkUiFlowRow buttons;
+                const uint32_t flags = NK_UI_BUTTON_NOT_DEFAULT;
+                const char *accept = NK_UI_STR(TITLE_TURN_ON_ACE);
+                const char *later = NK_UI_STR(TITLE_ACE_NOT_NOW);
                 row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
-                row.align_y = NK_UI_ALIGN_CENTER;
-                {
-                    /* Full-size secondary buttons (NK_UI_CONTROL_HEIGHT, 44 px), as the
-                       ENHANCEMENTS card's: the small control is kept for the library's heading row
-                       and the on-screen keyboard (docs/PLAYER_UI_DESIGN.md, Accessibility). */
-                    NkUiFlowRow flow;
-                    const uint32_t flags = NK_UI_BUTTON_NOT_DEFAULT;
-                    /* Only a PC can find a PSP connected by USB: on Android the search lists
-                       drive roots the app cannot read, so there the note offers Choose font
-                       files on Settings > PSP fonts instead (#4034). */
-                    const bool pc = player_ui_host_is_pc(model->host);
-                    const char *get_label =
-                        pc ? NK_UI_STR(TITLE_GET_PSP_FONTS) : NK_UI_STR(TITLE_CHOOSE_FONTS);
-                    if (nk_ui_flow_begin(ui, &flow, TITLE_ID_FONT_ACTIONS, &row,
-                                         width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside -
-                                             2.0f * NK_UI_SPACE_5)) {
-                        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, get_label, flags));
-                        if (nk_ui_button(ui,
-                                         pc ? PLAYER_UI_ID_TITLE_FONT_NOTE_GET
-                                            : PLAYER_UI_ID_TITLE_FONT_NOTE_CHOOSE,
-                                         get_label, flags)) {
-                            result = action(pc ? PLAYER_UI_ACTION_FONT_NOTE_GET_FONTS
-                                               : PLAYER_UI_ACTION_FONT_NOTE_CHOOSE_FONTS,
-                                            model->title_index, PLAYER_UI_PRIMARY_NONE);
-                        }
-                        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(TITLE_HIDE), flags));
-                        if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_FONT_NOTE_HIDE, NK_UI_STR(TITLE_HIDE), flags)) {
-                            result = action(PLAYER_UI_ACTION_HIDE_FONT_NOTE, model->title_index,
-                                            PLAYER_UI_PRIMARY_NONE);
-                        }
-                        nk_ui_flow_end(ui, &flow);
+                if (nk_ui_flow_begin(ui, &buttons, TITLE_ID_OFFER_ACTIONS, &row,
+                                     width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside -
+                                         2.0f * NK_UI_SPACE_5)) {
+                    nk_ui_flow_item(ui, &buttons, nk_ui_button_width(ui, accept, flags));
+                    if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_TURN_ON_ACE, accept, flags)) {
+                        result = action(PLAYER_UI_ACTION_TURN_ON_ACE, model->title_index,
+                                        PLAYER_UI_PRIMARY_NONE);
                     }
+                    /* Focus on either button shows the card's heading and text with it, so a
+                       page scrolled past the card does not leave them out of view (#4521). */
+                    nk_ui_focus_shows(ui, PLAYER_UI_ID_TITLE_TURN_ON_ACE, TITLE_ID_OFFER_CARD);
+                    nk_ui_flow_item(ui, &buttons, nk_ui_button_width(ui, later, flags));
+                    if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_ACE_NOT_NOW, later, flags)) {
+                        result = action(PLAYER_UI_ACTION_ACE_NOT_NOW, model->title_index,
+                                        PLAYER_UI_PRIMARY_NONE);
+                    }
+                    nk_ui_focus_shows(ui, PLAYER_UI_ID_TITLE_ACE_NOT_NOW, TITLE_ID_OFFER_CARD);
+                    nk_ui_flow_end(ui, &buttons);
                 }
                 nk_ui_end_container(ui);
+            }
+            /* Local play (#4085): while this game hosts the room, the page says so and names the
+               address the others join, in the brand blue; it is a fact, not a control. */
+            if (model->local_play_line != NULL && model->local_play_line[0] != '\0') {
+                nk_ui_text_role(ui, TITLE_ID_LOCAL_PLAY, model->local_play_line, NK_UI_TYPE_BODY_S,
+                                theme->accent_dark);
+            }
+            /* Rated as not starting (#5355): building stays possible, so the page says right
+               above the build button that the game may not start up yet. */
+            if (model->recorded_no_start &&
+                title->package_state == PLAYER_UI_PACKAGE_MISSING && !model->build_unavailable) {
+                nk_ui_text_role(ui, TITLE_ID_WONT_BOOT_BUILD, NK_UI_STR(TITLE_WONT_BOOT_BUILD),
+                                NK_UI_TYPE_BODY_S, theme->warning);
             }
             /* One action row on the column's left edge, every button the same
                52 px height; the focus ring may spill into the column gap. */
@@ -833,15 +971,22 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                                        : NK_UI_BUTTON_DISABLED);
                     uint32_t save_flags = NK_UI_BUTTON_LARGE |
                         (title->save_folder_enabled ? 0u : NK_UI_BUTTON_DISABLED);
-                    if (!stop_in_stall_card) {
+                    /* An empty label means there is no action on this host. */
+                    if (!stop_in_stall_card &&
+                        (title->primary_action_label == NULL || title->primary_action_label[0])) {
                         nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, primary, primary_flags));
                         if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_PRIMARY, primary, primary_flags)) {
                             result = action(PLAYER_UI_ACTION_PRIMARY, model->title_index,
                                             title->primary_action);
                         }
                     }
-                    /* An older Nakagawa built the package: PLAY stays first, and
-                       Rebuild sits beside it (the package card says why). */
+                    if (title->ace_shown && model->mode_by_play &&
+                        title_mode_button(ui, &flow, title, NK_UI_BUTTON_LARGE)) {
+                        result = action(PLAYER_UI_ACTION_CYCLE_PLAY_MODE, model->title_index,
+                                        PLAYER_UI_PRIMARY_NONE);
+                    }
+                    /* An older Nakagawa built the package: PLAY stays first,
+                       and the package card says why Rebuild appears. */
                     if (title->rebuild_offered) {
                         nk_ui_flow_item(ui, &flow,
                                         nk_ui_button_width(ui, NK_UI_STR(TITLE_REBUILD), NK_UI_BUTTON_LARGE));
@@ -867,6 +1012,18 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                                 : PLAYER_UI_QUEUE_REMOVE));
                         }
                     }
+                    /* An exported file (#4212): the way in wherever the page has an inbox folder.
+                       While one is being added the line under the row says so instead. */
+                    if (!player_ui_host_is_pc(model->host) && model->inbox_folder &&
+                        model->inbox_folder[0] && model->android_file_working == NULL) {
+                        const char *choose = NK_UI_STR(TITLE_CHOOSE_ANDROID_FILE);
+                        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, choose, NK_UI_BUTTON_LARGE));
+                        if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_ANDROID_FILE, choose,
+                                         NK_UI_BUTTON_LARGE | NK_UI_BUTTON_NOT_DEFAULT)) {
+                            result = action(PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE, model->title_index,
+                                            PLAYER_UI_PRIMARY_NONE);
+                        }
+                    }
                     /* Saves (#1883): back up, restore, add a save, open the folder. */
                     nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(TITLE_SAVES), save_flags));
                     if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_SAVES, NK_UI_STR(TITLE_SAVES), save_flags)) {
@@ -890,6 +1047,51 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                         PLAYER_UI_PRIMARY_NONE);
                     }
                     nk_ui_flow_end(ui, &flow);
+                }
+            }
+            /* Nothing is known about this game (#4320): no What to expect card, and one plain
+               line under PLAY says so, unless the game is running. */
+            if (!compat_known && title->package_state != PLAYER_UI_PACKAGE_RUNNING) {
+                nk_ui_text_role(ui, TITLE_ID_COMPAT_UNKNOWN, NK_UI_STR(TITLE_COMPATIBILITY_NO_RESULTS),
+                                NK_UI_TYPE_BODY_S, theme->muted);
+            }
+            if (!player_ui_host_is_pc(model->host) && model->inbox_folder && model->inbox_folder[0]) {
+                /* The page asks for the exported file, not for this folder, so only Developer
+                   mode shows its path (#5509). */
+                if (model->inbox_folder_shown) {
+                    NkUiTextStyle path = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
+                    path.wrap = true;
+                    float room = width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside;
+                    nk_ui_text(ui, TITLE_ID_INBOX_FOLDER,
+                               nk_ui_text_break_path(ui, model->inbox_folder, &path, room), &path);
+                }
+                if (model->android_file_working != NULL) {
+                    nk_ui_text_role(ui, TITLE_ID_INBOX_WORKING, model->android_file_working,
+                                    NK_UI_TYPE_BODY_S, theme->paper);
+                }
+            }
+            /* The Android inbox notice (#4498) sits under the action row, so PLAY stays on
+               screen at rest whatever the notice says; the notice scrolls with the page. */
+            if (model->android_inbox_state != NULL) {
+                const struct { NkUiId id; const char *text; uint32_t rgba; } lines[] = {
+                    {TITLE_ID_INBOX_NOTICE, model->android_inbox_state, theme->paper},
+                    {TITLE_ID_INBOX_PLAYS, model->android_inbox_plays, theme->muted},
+                    {TITLE_ID_INBOX_REASON, model->android_inbox_reason, theme->muted},
+                    {TITLE_ID_INBOX_REPLACE, model->android_inbox_replace, theme->paper},
+                };
+                for (size_t i = 0u; i < sizeof(lines) / sizeof(lines[0]); ++i) {
+                    if (lines[i].text != NULL) {
+                        nk_ui_text_role(ui, lines[i].id, lines[i].text, NK_UI_TYPE_BODY_S,
+                                        lines[i].rgba);
+                    }
+                }
+                /* Never the default focus: PLAY keeps it, and starts the installed build. */
+                if (model->android_inbox_replace != NULL &&
+                    nk_ui_button(ui, PLAYER_UI_ID_TITLE_INBOX_REPLACE,
+                                 NK_UI_STR(TITLE_INBOX_REPLACE_BUTTON),
+                                 NK_UI_BUTTON_LARGE | NK_UI_BUTTON_NOT_DEFAULT)) {
+                    result = action(PLAYER_UI_ACTION_REPLACE_ANDROID_PACKAGE, model->title_index,
+                                    PLAYER_UI_PRIMARY_NONE);
                 }
             }
             if (scr_input_guide_present(&model->input_guide)) {
@@ -931,7 +1133,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                opened (v0.0.1 walkthrough); a chip and one line in the package
                card are easy to miss in that wait, so a card says what is
                happening, with a moving bar. */
-            if (title->package_state == PLAYER_UI_PACKAGE_STARTING &&
+            if (!model->startup_stop && title->package_state == PLAYER_UI_PACKAGE_STARTING &&
                 nk_ui_card_begin(ui, TITLE_ID_START_CARD, sizing_grow(), sizing_fit(),
                                  NK_UI_SPACE_3)) {
                 float bar = width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside -
@@ -979,11 +1181,69 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 }
                 nk_ui_end_container(ui);
             }
+            /* The font note (owner request 2026-11-19): Authentic is the game as released, and
+               stand-in or replacement fonts are not, so the page says so in one sentence, with
+               the way to the PSP's own fonts and Hide. A fact in the page's own colours, never a
+               warning: nothing stops the game from starting, and it is never the default focus,
+               which stays on PLAY. */
+            if (!model->offer_ace && model->font_note_text != NULL && model->font_note_text[0] != '\0' &&
+                nk_ui_card_begin(ui, TITLE_ID_FONT_NOTE, sizing_grow(), sizing_fit(),
+                                 NK_UI_SPACE_2)) {
+                nk_ui_eyebrow(ui, TITLE_ID_FONT_EYEBROW, NK_UI_STR(TITLE_FONTS_HEADING));
+                nk_ui_text_role(ui, TITLE_ID_FONT_TEXT, model->font_note_text, NK_UI_TYPE_BODY_S,
+                                theme->paper);
+                row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+                row.align_y = NK_UI_ALIGN_CENTER;
+                {
+                    /* Full-size secondary buttons (NK_UI_CONTROL_HEIGHT, 44 px), as the
+                       ENHANCEMENTS card's: the small control is kept for the library's heading row
+                       and the on-screen keyboard (docs/PLAYER_UI_DESIGN.md, Accessibility). */
+                    NkUiFlowRow flow;
+                    const uint32_t flags = NK_UI_BUTTON_NOT_DEFAULT;
+                    /* Only a PC can find a PSP connected by USB: on Android the search lists
+                       drive roots the app cannot read, so there the note offers Choose font
+                       files on Settings > PSP fonts instead (#4034). */
+                    const bool pc = player_ui_host_is_pc(model->host);
+                    const char *get_label =
+                        pc ? NK_UI_STR(TITLE_GET_PSP_FONTS) : NK_UI_STR(TITLE_CHOOSE_FONTS);
+                    if (nk_ui_flow_begin(ui, &flow, TITLE_ID_FONT_ACTIONS, &row,
+                                         width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside -
+                                             2.0f * NK_UI_SPACE_5)) {
+                        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, get_label, flags));
+                        /* The wide Fonts button can be closer to Saves than to PLAY.
+                           Return to PLAY while leaving setup actions in spatial order. */
+                        NkUiId up = title->primary_action == PLAYER_UI_PRIMARY_PLAY
+                            ? PLAYER_UI_ID_TITLE_PRIMARY : 0u;
+                        const NkUiId get = pc ? PLAYER_UI_ID_TITLE_FONT_NOTE_GET
+                                              : PLAYER_UI_ID_TITLE_FONT_NOTE_CHOOSE;
+                        if (nk_ui_button_between(ui, get, get_label, flags, up, 0u)) {
+                            result = action(pc ? PLAYER_UI_ACTION_FONT_NOTE_GET_FONTS
+                                               : PLAYER_UI_ACTION_FONT_NOTE_CHOOSE_FONTS,
+                                            model->title_index, PLAYER_UI_PRIMARY_NONE);
+                        }
+                        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(TITLE_HIDE), flags));
+                        if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_FONT_NOTE_HIDE, NK_UI_STR(TITLE_HIDE), flags)) {
+                            result = action(PLAYER_UI_ACTION_HIDE_FONT_NOTE, model->title_index,
+                                            PLAYER_UI_PRIMARY_NONE);
+                        }
+                        nk_ui_flow_end(ui, &flow);
+                        /* Nothing sits to the right of Hide, so by position Right went wherever
+                           the widths of the buttons around it put it (#5122). Right from Hide
+                           reaches Back, the action row's last button, which every game's page
+                           has; the two buttons reach each other where the row wraps. */
+                        nk_ui_focus_beside(ui, get, 0u, PLAYER_UI_ID_TITLE_FONT_NOTE_HIDE);
+                        nk_ui_focus_beside(ui, PLAYER_UI_ID_TITLE_FONT_NOTE_HIDE, get,
+                                           PLAYER_UI_ID_TITLE_BACK);
+                    }
+                }
+                nk_ui_end_container(ui);
+            }
             /* The player tier, then what to expect in plain words and any
                known issues (#1297). The docs category describes the
-               project's test route, so only the developer view names it. */
-            if (nk_ui_card_begin(ui, TITLE_ID_COMPAT, sizing_grow(), sizing_fit(),
-                                 NK_UI_SPACE_3)) {
+               project's test route, so only the developer view names it. A game
+               nothing is known about has no card (#4320). */
+            if (compat_known && nk_ui_card_begin(ui, TITLE_ID_COMPAT, sizing_grow(), sizing_fit(),
+                                                 NK_UI_SPACE_3)) {
                 NkUiLayout head = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
                                               NK_UI_SPACE_3);
                 head.align_y = NK_UI_ALIGN_CENTER;
@@ -996,10 +1256,10 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     }
                     nk_ui_end_container(ui);
                 }
-                nk_ui_text_role(ui, TITLE_ID_COMPAT_EXPECT,
-                                safe_text(title->compatibility_expect,
-                                          NK_UI_STR(TITLE_COMPATIBILITY_UNTRIED)),
-                                NK_UI_TYPE_BODY_S, theme->paper);
+                if (title->compatibility_expect != NULL && title->compatibility_expect[0] != '\0') {
+                    nk_ui_text_role(ui, TITLE_ID_COMPAT_EXPECT, title->compatibility_expect,
+                                    NK_UI_TYPE_BODY_S, theme->paper);
+                }
                 if (title->compatibility_known_issues != NULL &&
                     title->compatibility_known_issues[0] != '\0') {
                     nk_ui_text_role(ui, TITLE_ID_COMPAT_ISSUES,
@@ -1040,8 +1300,8 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     }
                     nk_ui_end_container(ui);
                 }
-                /* The play mode (#2055): library default, Authentic, Enhanced or Ace for this
-                   game; its Enhanced options; then Ace's 60 FPS switch on the same row. */
+                /* Play mode sits with PLAY on games with Ace. Enhanced options
+                   and Ace's own 60 FPS switch stay in this card. */
                 {
                     float inner = width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside -
                                   2.0f * NK_UI_SPACE_5;
@@ -1051,17 +1311,10 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                    title->enhancement_on ? NK_UI_STR(TITLE_ON) : NK_UI_STR(TITLE_OFF));
                     row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
                     if (nk_ui_flow_begin(ui, &buttons, TITLE_ID_ACE_ROW, &row, inner)) {
-                        if (title->ace_shown) {
-                            const char *ace = safe_text(title->ace_label, NK_UI_STR(TITLE_PLAY_MODE));
-                            nk_ui_flow_item(ui, &buttons, nk_ui_button_width(ui, ace, 0u));
-                            if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_ACE, ace,
-                                             NK_UI_BUTTON_NOT_DEFAULT |
-                                                 (title->ace_in_effect ? NK_UI_BUTTON_PRIMARY : 0u) |
-                                                 (title->ace_enabled ? 0u
-                                                                     : NK_UI_BUTTON_DISABLED))) {
-                                result = action(PLAYER_UI_ACTION_CYCLE_PLAY_MODE, model->title_index,
-                                                PLAYER_UI_PRIMARY_NONE);
-                            }
+                        if (title->ace_shown && !model->mode_by_play &&
+                            title_mode_button(ui, &buttons, title, 0u)) {
+                            result = action(PLAYER_UI_ACTION_CYCLE_PLAY_MODE, model->title_index,
+                                            PLAYER_UI_PRIMARY_NONE);
                         }
                         if (title->options_shown) {
                             const char *options = NK_UI_STR(TITLE_ENHANCED_OPTIONS);
@@ -1075,17 +1328,35 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                             }
                         }
                         if (title->enhancement_shown) {
-                            nk_ui_flow_item(ui, &buttons, nk_ui_button_width(ui, label, 0u));
-                            if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_60FPS, label,
-                                             NK_UI_BUTTON_NOT_DEFAULT |
-                                             (title->enhancement_on ? NK_UI_BUTTON_PRIMARY : 0u) |
-                                             (title->enhancement_enabled ? 0u
-                                                                         : NK_UI_BUTTON_DISABLED))) {
+                            /* Keep the old button's wrap when the track is narrower. Down
+                               still finds the next line, and Up returns to Enhanced options
+                               even when Play mode is closer to the wrapped switch. */
+                            float old_width = nk_ui_button_width(ui, label, 0u);
+                            float width_needed = nk_ui_toggle_width(ui, label);
+                            uint32_t previous_row = buttons.rows;
+                            nk_ui_flow_item(ui, &buttons, width_needed > old_width ? width_needed : old_width);
+                            NkUiId up = title->options_shown && buttons.rows != previous_row
+                                            ? PLAYER_UI_ID_TITLE_PLAY_OPTIONS : 0u;
+                            if (nk_ui_toggle_between(ui, PLAYER_UI_ID_TITLE_60FPS, label,
+                                                     title->enhancement_on, NK_UI_BUTTON_NOT_DEFAULT |
+                                                     (title->enhancement_enabled ? 0u : NK_UI_BUTTON_DISABLED),
+                                                     up, 0u)) {
                                 result = action(PLAYER_UI_ACTION_TOGGLE_60FPS, model->title_index,
                                                 PLAYER_UI_PRIMARY_NONE);
                             }
                         }
                         nk_ui_flow_end(ui, &buttons);
+                        /* The 60 FPS switch (word and track) is not as wide as the button it
+                           replaced (#4530), so where the row wraps it can start the next line at
+                           a window a few pixels from where the button did. Right from the control
+                           before it reaches it and Left comes back, on one line or wrapped. */
+                        if (title->enhancement_shown &&
+                            (title->options_shown || (title->ace_shown && !model->mode_by_play))) {
+                            NkUiId before = title->options_shown ? PLAYER_UI_ID_TITLE_PLAY_OPTIONS
+                                                                 : PLAYER_UI_ID_TITLE_ACE;
+                            nk_ui_focus_beside(ui, before, 0u, PLAYER_UI_ID_TITLE_60FPS);
+                            nk_ui_focus_beside(ui, PLAYER_UI_ID_TITLE_60FPS, before, 0u);
+                        }
                     }
                     /* What the play mode turns on, then what it did last time, each its own
                        paragraph and each whole: the last session shows nowhere else, the parts

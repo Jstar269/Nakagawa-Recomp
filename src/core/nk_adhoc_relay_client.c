@@ -14,8 +14,8 @@
  * client/headers are GPL-3.0-only).
  *
  * Evidence label: PPSSPP-derived, not PSP-measured. No PSP was measured for what this file does;
- * it runs only when the user turns Online play on (SR_ADHOC_ENABLED=1), and src/rt/hle_network.c
- * logs the tier's first use once per run.
+ * it runs only when the user turns Online play or Local play on (SR_ADHOC_ENABLED=1), and
+ * src/rt/hle_network.c logs the tier's first use once per run.
  *
  * Modified for Nakagawa Recomp (2026-11-16; see src/core/PROVENANCE.md):
  *   - C99 non-blocking Winsock2 / poll(2) TCP state machine with 512 KiB bounded TX/RX
@@ -328,7 +328,19 @@ static void chan_close(TcpChan *ch) {
     ch->rx_cap = 0u;
 }
 
+#ifdef SR_HLE_THREAD_SELFTEST
+/* Count attempts, including sockets that fail or close before the test can observe them. */
+static RelayCounter s_socket_attempts;
+unsigned nk_relay_client_socket_attempts_for_test(void);
+unsigned nk_relay_client_socket_attempts_for_test(void) {
+    return relay_counter_read(&s_socket_attempts);
+}
+#endif
+
 static bool chan_connect_existing_tx(TcpChan *ch, const struct sockaddr *addr, socklen_t len) {
+#ifdef SR_HLE_THREAD_SELFTEST
+    relay_counter_add(&s_socket_attempts, 1);
+#endif
     NkSockFd fd = socket(addr->sa_family, SOCK_STREAM, 0);
     if (fd == NK_INVALID_SOCK) {
         ch->dead = 1;

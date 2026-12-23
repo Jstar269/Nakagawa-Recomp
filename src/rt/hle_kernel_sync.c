@@ -181,7 +181,7 @@ static uint32_t h_CreateMsgPipe(CpuState *s) {
         p->data = data;
         memcpy(p->name, name, sizeof(p->name));
         if (hle_log_on() || msg_pipe_log_on())
-            fprintf(stderr, "HLE: CreateMsgPipe uid=0x%x name='%s' attr=0x%x size=%u\n",
+            nk_guest_log("HLE: CreateMsgPipe uid=0x%x name='%s' attr=0x%x size=%u\n",
                     p->uid, p->name, p->attr, p->capacity);
         return p->uid;
     }
@@ -192,7 +192,7 @@ static uint32_t h_DeleteMsgPipe(CpuState *s) {
     MsgPipe *p = msg_pipe_find(A0);
     if (!p) return SCE_KERNEL_ERROR_UNKNOWN_MPPID;
     if (msg_pipe_log_on())
-        fprintf(stderr, "HLE: DeleteMsgPipe uid=0x%x name='%s' queued=%u send=%u receive=%u\n",
+        nk_guest_log("HLE: DeleteMsgPipe uid=0x%x name='%s' queued=%u send=%u receive=%u\n",
                 p->uid, p->name, p->count, p->send_calls, p->receive_calls);
     free(p->data);
     free(p->waiters);
@@ -751,7 +751,7 @@ static uint32_t h_CancelMsgPipe(CpuState *s) {
     p->reserved = 0u;
     p->reservation = 0;
     if (msg_pipe_log_on())
-        fprintf(stderr, "HLE: CancelMsgPipe uid=0x%x name='%s' send=%u receive=%u\n",
+        nk_guest_log("HLE: CancelMsgPipe uid=0x%x name='%s' send=%u receive=%u\n",
                 p->uid, p->name, senders, receivers);
     /* No waiter: no wake result to latch. Completing an invocation records its
      * result without detaching it, so p->waiters is stable during the walk. */

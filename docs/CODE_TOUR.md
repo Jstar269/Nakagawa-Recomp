@@ -59,10 +59,16 @@ file out of the image itself and decrypts it with the other `src/core/nk_psp_*.c
 (`src/core/nk_decrypt_main.c`). The firmware refusal (by tag, by form and, in a disc image, by path) runs before any decryption step,
 and decrypted output never leaves the user's machine.
 
+The Experimental **Get fonts from a game disc** action and `nk_decrypt psar-fonts` call
+`nk_psp_import_fonts()` in `src/core/nk_psp_psar_fonts.c` ([#4314](https://github.com/Jstar269/nakagawa-recomp/issues/4314)).
+This separate reader walks the updater's descriptions, skips unrelated payloads by size, and passes the
+validated PGFs through `nk_font_import_folder()` in staging. The game reads the published cache through
+`src/rt/flash0_font.c`. [Your own firmware](SETUP.md#your-own-firmware) lists the limits.
+
 ## 3. Building the runtime package
 
 Each game becomes its own native program, called its runtime package. When the user presses
-BUILD PACKAGE, `src/player/package_builder.c` finds Python and the build tools and runs
+BUILD GAME, `src/player/package_builder.c` finds Python and the build tools and runs
 `tools/nk_cli.py build-package <disc id>` (`cmd_build_package()`), then shows the JSON progress
 lines that command prints as stages and a progress bar. A package that is still valid for the
 same inputs is reused, not rebuilt.
@@ -151,8 +157,10 @@ until the scheduler wakes them.
 A game calls the PSP's system libraries through import stubs. Code generation turns each stub
 into a call to `sr_syscall()` with the function's NID, the number that identifies it.
 `sr_syscall()` at the end of `src/rt/hle.c` finds the NID's handler (`hle_find()`) and calls it.
-Handlers read arguments 1-4 from `$a0`-`$a3` and 5-8 from `$t0`-`$t3`, and return the result in
-`$v0`. Each handler is registered by name with `sr_hle_register()`, for example
+Handlers read 32-bit integer and pointer arguments 1-4 from `$a0`-`$a3` and 5-8 from `$t0`-`$t3`
+(a 64-bit argument takes an aligned register pair, a float argument `$f12` onward), and return an
+integer result in `$v0` (`$v1` holds the high word of a 64-bit result, `$f0` a floating-point
+result). Each handler is registered by name with `sr_hle_register()`, for example
 `sr_hle_register(0x289d82fe, "sceDisplaySetFrameBuf", h_DisplaySetFrameBuf)`.
 
 The handlers live in one file per subsystem, `src/rt/hle_<subsystem>.c` (`hle_display.c`,

@@ -12,6 +12,7 @@
 #include "launcher_themes.h"
 #include "nk_ui.h"
 #include "nk_ui_draw.h"
+#include "nk_ui_waves.h"
 #include "nk_ui_widgets.h"
 
 #include <math.h>
@@ -361,12 +362,36 @@ static void check_contrast(const char *what, uint32_t fg, uint32_t bg, double wa
     }
 }
 
+/* The brightest wave the launcher draws behind text is a luminance, not a colour
+   (NK_UI_WAVES_LUMINANCE_MAX), so text over the waves is checked against that luminance. */
+static double srgb_relative_luminance(uint32_t rgba) {
+    double lin[3];
+    unsigned i;
+    for (i = 0u; i < 3u; ++i) {
+        double c = (double)((rgba >> (24u - 8u * i)) & 0xFFu) / 255.0;
+        lin[i] = c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+    }
+    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+}
+
+static void check_over_waves(const char *what, uint32_t fg, double want) {
+    double got = (srgb_relative_luminance(fg) + 0.05) / (NK_UI_WAVES_LUMINANCE_MAX + 0.05);
+    if (got + 1e-6 < want) {
+        fprintf(stderr, "FAIL %s: %.2f:1 < %.2f:1 over the brightest wave (%08X)\n", what, got,
+                want, fg);
+        ++g_failures;
+    }
+}
+
 static void check_derived(uint32_t accent, uint32_t ground) {
     NkUiTheme t;
     launcher_theme_derive(accent, ground, &t);
     check_contrast("paper on surface", t.paper, t.surface, 7.0);
     check_contrast("paper on surface_high", t.paper, t.surface_high, 7.0);
     check_contrast("muted on surface_high", t.muted, t.surface_high, 4.5);
+    check_over_waves("paper", t.paper, 4.5);
+    check_over_waves("muted", t.muted, 4.5);
+    check_over_waves("error", t.error, 4.5);
     check_contrast("dim on surface_high", t.dim, t.surface_high, 3.0);
     check_contrast("accent on surface_high", t.accent_dark, t.surface_high, 3.0);
     check_contrast("ink on accent", t.ink, t.accent_dark, 4.5);
@@ -506,6 +531,70 @@ static void check_card_texts(const NkUiDrawList *draw, const char *theme, const 
     }
 }
 
+/* #5006: a page's scroll bar thumb reads at 3:1 on its track and on the page, in every shipped
+   theme. The thumb and the track are the first rectangles drawn for their parts. */
+static void test_scroll_bar_thumb_contrast(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    const NkUiId page = 0x50u;
+    for (size_t index = 0u; index < launcher_theme_count(); ++index) {
+        const LauncherTheme *theme = launcher_theme_at(index);
+        const NkUiDrawList *draw = NULL;
+        NkUiTheme colors;
+        NkUiConfig config;
+        NkUiViewport viewport;
+        NkUiLayout layout;
+        uint32_t thumb = 0u;
+        uint32_t track = 0u;
+        NkUi *ui;
+        launcher_theme_colors(theme, &colors);
+        memset(&config, 0, sizeof(config));
+        config.host = NK_UI_HOST_LAUNCHER;
+        config.text = &fixed;
+        config.theme = &colors;
+        ui = nk_ui_create(&config);
+        CHECK(ui != NULL);
+        if (ui == NULL) continue;
+        memset(&viewport, 0, sizeof(viewport));
+        viewport.pixel_w = 640;
+        viewport.pixel_h = 400;
+        viewport.display_scale = 1.0f;
+        viewport.text_size_pct = 100;
+        nk_ui_set_viewport(ui, &viewport);
+        memset(&layout, 0, sizeof(layout));
+        layout.width = (NkUiSizing){NK_UI_SIZE_GROW, 0.0f, 0.0f, 0.0f};
+        layout.height = (NkUiSizing){NK_UI_SIZE_FIXED, 120.0f, 0.0f, 0.0f};
+        layout.direction = NK_UI_LAYOUT_COLUMN;
+        layout.scroll = true;
+        layout.scroll_bar = true;
+        for (int frame = 0; frame < 3; ++frame) {
+            nk_ui_begin(ui, 1.0);
+            if (nk_ui_begin_container(ui, page, &layout, NULL)) {
+                for (NkUiId id = 0x51u; id < 0x5Bu; ++id) {
+                    (void)nk_ui_button(ui, id, "Row", NK_UI_BUTTON_GROW);
+                }
+                nk_ui_end_container(ui);
+            }
+            draw = nk_ui_end(ui);
+        }
+        for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+            if (draw->cmd[i].kind != NK_UI_DRAW_RECTANGLE) continue;
+            if (thumb == 0u &&
+                draw->cmd[i].element_id == nk_ui_child_id(page, NK_UI_SCROLLBAR_THUMB_PART)) {
+                thumb = draw->cmd[i].rgba_pm;
+            }
+            if (track == 0u &&
+                draw->cmd[i].element_id == nk_ui_child_id(page, NK_UI_SCROLLBAR_TRACK_PART)) {
+                track = draw->cmd[i].rgba_pm;
+            }
+        }
+        CHECK(thumb != 0u && track != 0u);
+        CHECK((thumb & 0xFFu) == 0xFFu && (track & 0xFFu) == 0xFFu);
+        check_contrast(theme->id, thumb, track, 3.0);
+        check_contrast(theme->id, thumb, colors.surface, 3.0);
+        nk_ui_destroy(ui);
+    }
+}
+
 static void test_card_text_contrast(void) {
     NkUiTextBackend fixed = nk_ui_text_fixed();
     const char *keys[4] = {NULL, NULL, NULL, NULL};
@@ -626,6 +715,7 @@ int main(void) {
     test_theme_date_rule();
     test_theme_colors();
     test_card_text_contrast();
+    test_scroll_bar_thumb_contrast();
     test_credits_table();
     if (g_failures != 0) {
         fprintf(stderr, "test_launcher_secret: %d failure(s)\n", g_failures);

@@ -15,6 +15,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -307,26 +308,74 @@ void nk_overlay_host_destroy(NkOverlayHost *host) {
     free(host);
 }
 
-void nk_overlay_host_open(NkOverlayHost *host, NkOverlayOpenReason reason) {
+/* Tells the input model that the game's input has a pad open (SDL_EVENT_GAMEPAD_ADDED) or no
+   longer does (SDL_EVENT_GAMEPAD_REMOVED), the way it would have heard of it. */
+static void host_note_pad(NkOverlayHost *host, Uint32 type, SDL_JoystickID id) {
+    SDL_Event change;
+    NkUiEvent ignored[4];
+    memset(&change, 0, sizeof(change));
+    change.type = type;
+    change.gdevice.which = id;
+    (void)nk_ui_sdl_input_translate(&host->input, &change, (double)SDL_GetTicksNS() / 1e9,
+                                    ignored, sizeof(ignored) / sizeof(ignored[0]));
+}
+
+/* Takes each pad the game's input has closed off the input model's list. SDL sends neither a
+   removed event nor the release of a held button for a pad that is closed but still connected. */
+static void host_drop_closed_pads(NkOverlayHost *host) {
+    for (size_t k = host->input.input.pad_count; k > 0u; --k) {
+        const SDL_JoystickID id = (SDL_JoystickID)host->input.input.pad_ids[k - 1u];
+        if (SDL_GetGamepadFromID(id) == NULL) host_note_pad(host, SDL_EVENT_GAMEPAD_REMOVED, id);
+    }
+}
+
+/* Whether the event is a button or an axis of a pad the game's input has closed: SDL can queue
+   one behind the arrival of the controller that replaced the pad. */
+static bool host_event_of_closed_pad(const SDL_Event *event) {
+    switch (event->type) {
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+    case SDL_EVENT_GAMEPAD_BUTTON_UP: return SDL_GetGamepadFromID(event->gbutton.which) == NULL;
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION: return SDL_GetGamepadFromID(event->gaxis.which) == NULL;
+    default: return false;
+    }
+}
+
+/* Tells the input model of each pad the game's input has open that it does not list yet,
+   other than the pad that has gone. */
+static void host_note_opened_pads(NkOverlayHost *host, SDL_JoystickID gone) {
+    int count = 0;
+    SDL_JoystickID *pads = SDL_GetGamepads(&count);
+    for (int i = 0; pads != NULL && i < count; ++i) {
+        bool listed = false;
+        if (pads[i] == gone || SDL_GetGamepadFromID(pads[i]) == NULL) continue;
+        for (size_t k = 0u; k < host->input.input.pad_count; ++k) {
+            if (host->input.input.pad_ids[k] == (int)pads[i]) listed = true;
+        }
+        if (!listed) host_note_pad(host, SDL_EVENT_GAMEPAD_ADDED, pads[i]);
+    }
+    SDL_free(pads);
+}
+
+void nk_overlay_host_open(NkOverlayHost *host, NkOverlayOpenReason reason, uint32_t pad_in_use) {
     int count = 0;
     SDL_JoystickID *pads;
     if (host == NULL) return;
     nk_overlay_open(&host->state, reason);
     host->page_frames = 0;
-    /* The pads connected now, each told to the input model the way it would have
-       heard of them: their connections went to the game's input while it ran. */
+    /* The pads the game's input has open, each told to the input model: their connections
+       went to the game's input while it ran. A pad it left closed sends no input, so it is
+       not one (#4981); the pad in use is told last, so the prompts follow it. */
     nk_ui_sdl_input_init(&host->input);
     pads = SDL_GetGamepads(&count);
     for (int i = 0; pads != NULL && i < count; ++i) {
-        SDL_Event added;
-        NkUiEvent ignored[4];
-        memset(&added, 0, sizeof(added));
-        added.type = SDL_EVENT_GAMEPAD_ADDED;
-        added.gdevice.which = pads[i];
-        (void)nk_ui_sdl_input_translate(&host->input, &added, (double)SDL_GetTicksNS() / 1e9,
-                                        ignored, sizeof(ignored) / sizeof(ignored[0]));
+        if (pads[i] != pad_in_use && SDL_GetGamepadFromID(pads[i]) != NULL) {
+            host_note_pad(host, SDL_EVENT_GAMEPAD_ADDED, pads[i]);
+        }
     }
     SDL_free(pads);
+    if (pad_in_use != 0u && SDL_GetGamepadFromID((SDL_JoystickID)pad_in_use) != NULL) {
+        host_note_pad(host, SDL_EVENT_GAMEPAD_ADDED, (SDL_JoystickID)pad_in_use);
+    }
 }
 
 void nk_overlay_host_close(NkOverlayHost *host) {
@@ -356,9 +405,28 @@ bool nk_overlay_host_event(NkOverlayHost *host, const SDL_Event *event) {
         return host->state.open;
     }
     if (!host->state.open) return false;
+    /* No release would follow a press taken here (#5408). */
+    if (host_event_of_closed_pad(event)) return false;
+    /* A pad that arrives while the menu is open and that the game's input leaves closed (a
+       remote beside a controller) sends no input: it neither leads the prompts nor counts as
+       connected (#4981). The game's input sees the event first (poll_input_on_this_stack in
+       sdl3vk.c), so a pad it takes, a controller plugged back in among them, is open by now. */
+    if (event->type == SDL_EVENT_GAMEPAD_ADDED &&
+        SDL_GetGamepadFromID(event->gdevice.which) == NULL) {
+        return false;
+    }
+    /* A controller that takes over from a remote closes it (pad_consider in sdl3vk.c). Dropped
+       here, the remote lets go of all it held (#5408). */
+    if (event->type == SDL_EVENT_GAMEPAD_ADDED) host_drop_closed_pads(host);
     count = nk_ui_sdl_input_translate(&host->input, event, (double)SDL_GetTicksNS() / 1e9,
                                       translated, sizeof(translated) / sizeof(translated[0]));
     for (size_t i = 0u; i < count; ++i) nk_ui_push_event(host->ui, &translated[i]);
+    /* When the pad in use goes, the game's input opens another connected pad in its place
+       (pad_rescan in sdl3vk.c) before this event comes here, and no added event follows for
+       it: told now, it counts as connected and the prompts follow it (#4981). */
+    if (event->type == SDL_EVENT_GAMEPAD_REMOVED) {
+        host_note_opened_pads(host, event->gdevice.which);
+    }
     /* A pad coming or going changes the controller dialog and the prompt set even
        when it brings no UI event. */
     return count > 0u || event->type == SDL_EVENT_GAMEPAD_ADDED ||
@@ -372,15 +440,15 @@ bool nk_overlay_host_due(const NkOverlayHost *host, double now_s) {
     return nk_ui_input_next_wake(&host->input.input, &at) && now_s >= at;
 }
 
-bool nk_overlay_reduce_motion(const char *choice, bool system) {
+bool nk_overlay_system_choice(const char *choice, bool system) {
     if (choice != NULL && strcmp(choice, "on") == 0) return true;
     if (choice != NULL && strcmp(choice, "off") == 0) return false;
     return system;
 }
 
 bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float display_scale,
-                          float pixels_per_point, NkOverlayModel *model,
-                          NkOverlayAction *action) {
+                          float pixels_per_point, const NkOverlayCanvas *canvas,
+                          NkOverlayModel *model, NkOverlayAction *action) {
     int pixel_w = 0;
     int pixel_h = 0;
     NkUiScale scale;
@@ -410,8 +478,10 @@ bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float dis
     memset(&prefs, 0, sizeof(prefs));
     prefs.prompt_style = nk_ui_input_prompt_style(&host->input.input);
     /* The player's choice, or with it on Automatic the system's setting as it is now. */
-    prefs.reduce_motion = nk_overlay_reduce_motion(getenv("SR_REDUCE_MOTION"),
+    prefs.reduce_motion = nk_overlay_system_choice(getenv("SR_REDUCE_MOTION"),
                                                    nk_platform_prefers_reduced_motion());
+    prefs.high_contrast_focus = nk_overlay_system_choice(getenv("SR_HIGH_CONTRAST_FOCUS"),
+                                                         nk_platform_high_contrast());
     nk_ui_set_prefs(host->ui, &prefs);
     nk_ui_sdl_input_set_event_scale(&host->input,
                                     (pixels_per_point > 0.0f ? pixels_per_point
@@ -423,8 +493,15 @@ bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float dis
     repeat_count = nk_ui_input_poll(&host->input.input, now_s, repeats,
                                     sizeof(repeats) / sizeof(repeats[0]));
     for (size_t i = 0u; i < repeat_count; ++i) nk_ui_push_event(host->ui, &repeats[i]);
+    /* On a smaller image the pages choose their layout by the window's logical size: the
+       image's sides are rounded up to whole pixels, so its own logical size is a little
+       larger and could cross a page's breakpoint (#4621). */
     model->logical_width = scale.logical_w;
     model->logical_height = scale.logical_h;
+    if (canvas != NULL && canvas->logical_w > 0.0f && canvas->logical_h > 0.0f) {
+        model->logical_width = canvas->logical_w;
+        model->logical_height = canvas->logical_h;
+    }
     model->pad_connected = nk_ui_input_pad_connected(&host->input.input);
     before = host->state.screen;
     nk_ui_begin(host->ui, now_s);
@@ -441,7 +518,48 @@ bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float dis
         ++host->page_frames;
     }
     if (list == NULL) return false;
-    return nk_ui_sdlr_render(host->backend, list);
+    return nk_ui_sdlr_render_changes(host->backend, list);
+}
+
+NkOverlayCanvas nk_overlay_canvas_for(int window_w, int window_h, float display_scale) {
+    NkOverlayCanvas canvas;
+    NkUiViewport viewport;
+    NkUiScale scale;
+    double logical;
+    double density;
+    double share;
+    canvas.w = window_w;
+    canvas.h = window_h;
+    canvas.display_scale = display_scale;
+    canvas.share = 1.0f;
+    canvas.logical_w = 0.0f;
+    canvas.logical_h = 0.0f;
+    if (window_w <= 0 || window_h <= 0) return canvas;
+    /* The window's layout, as nk_overlay_host_draw makes it. */
+    memset(&viewport, 0, sizeof(viewport));
+    viewport.pixel_w = window_w;
+    viewport.pixel_h = window_h;
+    viewport.display_scale = display_scale > 0.0f ? display_scale : 1.0f;
+    viewport.text_size_pct = 100;
+    scale = nk_ui_scale_for_viewport(&viewport);
+    canvas.logical_w = scale.logical_w;
+    canvas.logical_h = scale.logical_h;
+    logical = (double)scale.logical_w * (double)scale.logical_h;
+    if (!(logical > 0.0)) return canvas;
+    density = sqrt((double)NK_OVERLAY_CANVAS_PIXELS / logical);
+    if (density < 1.0) density = 1.0;
+    if (density >= (double)scale.density) return canvas;
+    share = density / (double)scale.density;
+    /* Rounded up, so the image holds the whole layout: at this density the window's logical
+       size never needs more than its sides (a thousandth of a pixel is float noise, not a
+       pixel more). The pages choose their layout by logical_w x logical_h all the same. */
+    canvas.w = (int)ceil((double)window_w * share - 1e-3);
+    canvas.h = (int)ceil((double)window_h * share - 1e-3);
+    if (canvas.w < 1) canvas.w = 1;
+    if (canvas.h < 1) canvas.h = 1;
+    canvas.display_scale = (float)density;
+    canvas.share = (float)share;
+    return canvas;
 }
 
 void nk_overlay_host_unbind(NkOverlayHost *host) {
@@ -460,16 +578,8 @@ size_t nk_overlay_host_font_bytes(const NkOverlayHost *host) {
 }
 
 NkUiPadFamily nk_overlay_host_pad_family(const NkOverlayHost *host) {
-    const NkUiInput *input;
-    NkUiPadFamily family;
-    if (host == NULL) return NK_UI_PAD_NEUTRAL;
-    input = &host->input.input;
-    family = nk_ui_input_last_family(input);
-    if (family == NK_UI_PAD_KEYBOARD) {
-        /* The keyboard was used last: name the buttons for the pad that is there. */
-        family = input->pad_count > 0u ? input->pad_families[0] : NK_UI_PAD_NEUTRAL;
-    }
-    return family;
+    /* The launcher's Controls page asks the same of its own pad (#5091). */
+    return host != NULL ? nk_ui_input_pad_family(&host->input.input) : NK_UI_PAD_NEUTRAL;
 }
 
 NkOverlayScreen nk_overlay_host_screen(const NkOverlayHost *host) {

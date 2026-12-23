@@ -3,8 +3,13 @@
 
 /* Check for updates: see update_check.h for what it does and does not do. */
 
-#if !defined(_WIN32) && !defined(_WIN64) && !defined(_POSIX_C_SOURCE)
+#if !defined(_WIN32) && !defined(_WIN64)
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 #endif
 
 #include "update_check.h"
@@ -12,6 +17,7 @@
 #include "nk_json.h"
 #include "nk_launch.h"
 #include "nk_platform.h"
+#include "nk_shared_helpers.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,7 +25,22 @@
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <windows.h>
+/* Install unpacks the Windows ZIP with Windows' own tar.exe. */
+#define UPDATE_INSTALL_WINDOWS 1
+#elif defined(__linux__) && !defined(__ANDROID__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>   /* access: the system's tar and the new player are programs */
+/* Install unpacks the Linux archive with the system's tar (#5102). */
+#define UPDATE_INSTALL_LINUX 1
 #endif
+
+/* An install message in this host's words, chosen at run time (nk_platform.h): the Linux one
+   names the archive and the system's tar where the Windows one names the ZIP, tar.exe or
+   Windows Security. */
+#define UPDATE_INSTALL_TEXT(windows_id, linux_id) \
+    (nk_platform_host_kind() == NK_HOST_LINUX ? NK_UI_STR(linux_id) : NK_UI_STR(windows_id))
 
 static void set_error(NkUpdateError *error, const char *code, const char *title,
                       const char *message) {
@@ -154,6 +175,60 @@ int nk_semver_compare(const NkSemver *a, const NkSemver *b) {
         return a->prerelease[0] ? -1 : 1;
     }
     return compare_prerelease(a->prerelease, b->prerelease);
+}
+
+bool nk_semver_is_date_stamped(const NkSemver *version) {
+    const char *p = version ? version->prerelease : "";
+    while (*p) {
+        size_t length = strcspn(p, ".");
+        if (length == 8) {
+            bool digits = true;
+            for (size_t i = 0; i < 8; i++) if (!is_digit(p[i])) digits = false;
+            if (digits) {
+                int month = (p[4] - '0') * 10 + (p[5] - '0');
+                int day = (p[6] - '0') * 10 + (p[7] - '0');
+                if (month >= 1 && month <= 12 && day >= 1 && day <= 31) return true;
+            }
+        }
+        p += length;
+        if (*p == '.') p++;
+    }
+    return false;
+}
+
+/* ---- Targets -------------------------------------------------------------------- */
+
+/* Each release file is built for one CPU as well as one host: the CPU is the compiler's to
+   say, the host is nk_platform's (tools/test_platform_seam.py). */
+#if defined(__x86_64__) || defined(_M_X64) || defined(_M_AMD64)
+#define UPDATE_BUILD_X64 true
+#else
+#define UPDATE_BUILD_X64 false
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+#define UPDATE_BUILD_ARM64 true
+#else
+#define UPDATE_BUILD_ARM64 false
+#endif
+
+NkUpdateTarget nk_update_host_target(void) {
+    NkUpdateTarget target;
+    target.platform = NK_UPDATE_PLATFORM_NONE;
+    target.channel = NK_UPDATE_CHANNEL_EARLY_RELEASE;
+    switch (nk_platform_host_kind()) {
+        case NK_HOST_WINDOWS:
+            if (UPDATE_BUILD_X64) target.platform = NK_UPDATE_PLATFORM_WINDOWS_X64;
+            break;
+        case NK_HOST_LINUX:
+            if (UPDATE_BUILD_X64) target.platform = NK_UPDATE_PLATFORM_LINUX_X64;
+            break;
+        case NK_HOST_ANDROID:
+            if (UPDATE_BUILD_ARM64) target.platform = NK_UPDATE_PLATFORM_ANDROID_ARM64;
+            break;
+        default:
+            break;
+    }
+    return target;
 }
 
 /* ---- Release notes -------------------------------------------------------------- */
@@ -376,14 +451,45 @@ static bool unexpected_release(NkUpdateError *error) {
     return false;
 }
 
-/* The Windows ZIP, its checksum file and that file's two signatures among a release's
-   assets. */
-static bool read_assets(const NkJsonNode *assets, NkUpdateRelease *release, NkUpdateError *error) {
+bool nk_update_asset_name(NkUpdatePlatform platform, const char *version, char *out,
+                          size_t out_size) {
+    int n;
+    if (!out || out_size == 0) return false;
+    out[0] = '\0';
+    /* The version is a tag's, as the release list reads one: never a path. */
+    if (!safe_tag(version)) return false;
+    switch (platform) {
+        case NK_UPDATE_PLATFORM_WINDOWS_X64:
+            n = snprintf(out, out_size, "nakagawa-recomp-%s-windows-x64.zip", version);
+            break;
+        case NK_UPDATE_PLATFORM_LINUX_X64:
+            n = snprintf(out, out_size, "nakagawa-recomp-%s-linux-x64.tar.gz", version);
+            break;
+        case NK_UPDATE_PLATFORM_ANDROID_ARM64:
+            n = snprintf(out, out_size, "nakagawa-recomp-%s-android-arm64.apk", version);
+            break;
+        case NK_UPDATE_PLATFORM_NONE:
+        default:
+            return false;
+    }
+    if (n < 0 || (size_t)n >= out_size) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+/* The platform's release file, its checksum file and that file's two signatures among a
+   release's assets. A platform with no release file takes none of them. */
+static bool read_assets(const NkJsonNode *assets, NkUpdatePlatform platform,
+                        NkUpdateRelease *release, NkUpdateError *error) {
     char checksum_name[160];
     char signature_name[168];
     char signature_pq_name[176];
-    snprintf(release->zip_name, sizeof(release->zip_name), "nakagawa-recomp-%s-windows-x64.zip",
-             release->version);
+    if (!nk_update_asset_name(platform, release->version, release->zip_name,
+                              sizeof(release->zip_name))) {
+        return true;
+    }
     snprintf(checksum_name, sizeof(checksum_name), "%s.sha256", release->zip_name);
     snprintf(signature_name, sizeof(signature_name), "%s.minisig", checksum_name);
     snprintf(signature_pq_name, sizeof(signature_pq_name), "%s.minisig2", checksum_name);
@@ -436,26 +542,35 @@ static bool read_assets(const NkJsonNode *assets, NkUpdateRelease *release, NkUp
     return true;
 }
 
-bool nk_update_parse_releases(const char *json, size_t length, NkUpdateRelease *newest,
-                              NkUpdateError *error) {
+bool nk_update_parse_releases(const NkUpdateTarget *target, const char *json, size_t length,
+                              NkUpdateRelease *newest, NkUpdateError *error) {
     char parse_error[128];
     const NkJsonNode *best = NULL;
     NkSemver best_version;
+    NkUpdateTarget host = nk_update_host_target();
     bool ok = false;
     clear_error(error);
+    if (!target) target = &host;
     if (!newest) return false;
     memset(newest, 0, sizeof(*newest));
     NkJsonNode *root = json ? nk_json_parse(json, length, parse_error, sizeof(parse_error)) : NULL;
-    if (!nk_json_is_array(root)) {
+    /* "releases/latest" answers with one release, a list request with an array of them: the
+       one release is read as a list of one, so every rule below holds for it too. An object
+       that names no tag is GitHub's error answer, not a release. */
+    const bool one_release = nk_json_is_object(root) && json_string(root, "tag_name") != NULL;
+    size_t count;
+    if (!one_release && !nk_json_is_array(root)) {
         set_error(error, "UPDATE_ANSWER_UNREADABLE", NK_UI_STR(UPDATE_TITLE_UNEXPECTED_ANSWER),
                   NK_UI_STR(UPDATE_ANSWER_UNREADABLE_BODY));
         nk_json_free(root);
         return false;
     }
+    count = one_release ? 1u : nk_json_array_count(root);
     memset(&best_version, 0, sizeof(best_version));
-    for (size_t i = 0; i < nk_json_array_count(root); i++) {
-        const NkJsonNode *release = nk_json_array_get(root, i);
+    for (size_t i = 0; i < count; i++) {
+        const NkJsonNode *release = one_release ? root : nk_json_array_get(root, i);
         bool draft = false;
+        bool prerelease = false;
         NkSemver version;
         const char *tag;
         if (!nk_json_is_object(release)) continue;
@@ -467,6 +582,17 @@ bool nk_update_parse_releases(const char *json, size_t length, NkUpdateRelease *
             nk_json_free(root);
             return unexpected_release(error);
         }
+        /* The Early Release channel, the only one so far, whatever target->channel holds
+           (update_check.h): a GitHub pre-release is a Nightly's, and by SemVer
+           "0.1.1-20261225" is newer than "0.1.0", so a date-stamped name is skipped too. */
+        /* GitHub always sends a boolean. Only false is a full release; any other value that is
+           present (null, a string, a number) is read as a pre-release, so an odd answer never
+           offers a Nightly (#5119). An entry without the field is a full release, as before. */
+        {
+            const NkJsonNode *flag = nk_json_obj_get(release, "prerelease");
+            if (flag && !nk_json_get_bool(flag, &prerelease)) prerelease = true;
+        }
+        if (prerelease || nk_semver_is_date_stamped(&version)) continue;
         if (!best || nk_semver_compare(&version, &best_version) > 0) {
             best = release;
             best_version = version;
@@ -492,7 +618,7 @@ bool nk_update_parse_releases(const char *json, size_t length, NkUpdateRelease *
             snprintf(newest->published, sizeof(newest->published), "%.10s", published);
         }
         nk_update_short_notes(body, newest->notes, sizeof(newest->notes));
-        ok = read_assets(nk_json_obj_get(best, "assets"), newest, error);
+        ok = read_assets(nk_json_obj_get(best, "assets"), target->platform, newest, error);
     }
     nk_json_free(root);
     if (!ok) memset(newest, 0, sizeof(*newest));
@@ -704,6 +830,26 @@ static void offline_error(NkUpdateError *error) {
               NK_UI_STR(UPDATE_OFFLINE_BODY));
 }
 
+/* A request the transport did not open: the host has no HTTPS client to send it with
+   (PACKAGE_HTTP_REFUSED_NO_CLIENT), or GitHub was not reached. The transport's own words, a
+   TLS failure's among them, go to detail for the developer log. */
+static void unopened_error(const PackageHttpResponse *response, NkUpdateError *error) {
+    if (response->refused && strcmp(response->refused, PACKAGE_HTTP_REFUSED_LOCAL_CURL) == 0) {
+        set_error(error, "UPDATE_TRANSPORT_MISSING", NK_UI_STR(UPDATE_TRANSPORT_LOCAL_CURL_TITLE),
+                  NK_UI_STR(UPDATE_TRANSPORT_LOCAL_CURL_BODY));
+        return;
+    }
+    if (response->refused && strcmp(response->refused, PACKAGE_HTTP_REFUSED_NO_CLIENT) == 0) {
+        set_error(error, "UPDATE_TRANSPORT_MISSING", NK_UI_STR(UPDATE_TRANSPORT_MISSING_TITLE),
+                  NK_UI_STR(UPDATE_TRANSPORT_MISSING_BODY));
+        return;
+    }
+    offline_error(error);
+    if (error && response->failure) {
+        snprintf(error->detail, sizeof(error->detail), "%s", response->failure);
+    }
+}
+
 static PackageHttpOpen resolve_transport(PackageHttpOpen transport, void **context) {
     static const PackageHttpOptions options = { NK_UPDATE_USER_AGENT, NULL };
     if (transport) return transport;
@@ -717,10 +863,11 @@ static bool unsupported(NkUpdateError *error) {
     return false;
 }
 
-/* Reads a whole answer of at most cap bytes into a NUL-terminated buffer. */
+/* Reads a whole answer of at most cap bytes into a NUL-terminated buffer. When the request
+   was answered with a status that is not 200, *refused_status (when given) is that status. */
 static bool fetch_text(PackageHttpOpen transport, void *context, const char *url,
                        const char *allowed_hosts, size_t cap, char **out, size_t *out_length,
-                       NkUpdateError *error) {
+                       int *refused_status, NkUpdateError *error) {
     PackageHttpResponse response;
     char *buffer = NULL;
     size_t capacity;
@@ -729,9 +876,11 @@ static bool fetch_text(PackageHttpOpen transport, void *context, const char *url
     *out = NULL;
     *out_length = 0;
     memset(&response, 0, sizeof(response));
+    if (refused_status) *refused_status = 0;
     if (!url_host_allowed(url, allowed_hosts)) return unexpected_release(error);
     if (!transport(context, url, allowed_hosts, &response)) {
-        offline_error(error);
+        if (refused_status) *refused_status = response.http_status;
+        unopened_error(&response, error);
         return false;
     }
     if (!response.final_url || !url_host_allowed(response.final_url, allowed_hosts) ||
@@ -801,11 +950,12 @@ done:
     return ok;
 }
 
-bool nk_update_check(PackageHttpOpen transport, void *transport_context,
-                     const char *current_version, NkUpdateCheckResult *result,
-                     NkUpdateError *error) {
+bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
+                     void *transport_context, const char *current_version,
+                     NkUpdateCheckResult *result, NkUpdateError *error) {
     char *json = NULL;
     size_t length = 0;
+    int status = 0;
     bool ok;
     clear_error(error);
     if (!result) return false;
@@ -818,10 +968,16 @@ bool nk_update_check(PackageHttpOpen transport, void *transport_context,
     transport = resolve_transport(transport, &transport_context);
     if (!transport) return unsupported(error);
     if (!fetch_text(transport, transport_context, NK_UPDATE_RELEASES_URL, NK_UPDATE_API_HOSTS,
-                    NK_UPDATE_MAX_RELEASES_BYTES, &json, &length, error)) {
+                    NK_UPDATE_MAX_RELEASES_BYTES, &json, &length, &status, error)) {
+        /* GitHub answers 404 while the repository has no full release. */
+        if (status == 404) {
+            set_error(error, "UPDATE_NO_RELEASES", NK_UI_STR(UPDATE_NO_RELEASES_TITLE),
+                      NK_UI_STR(UPDATE_NO_RELEASES_BODY));
+            if (error) error->detail[0] = '\0';
+        }
         return false;
     }
-    ok = nk_update_parse_releases(json, length, &result->newest, error);
+    ok = nk_update_parse_releases(target, json, length, &result->newest, error);
     free(json);
     if (ok) result->newer = nk_semver_compare(&result->newest.semver, &result->current) > 0;
     return ok;
@@ -863,7 +1019,7 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
                         const NkUpdateRelease *release, const NkUpdateSigningKeys *keys,
                         const char *downloads_dir, PackageDownloadContinue progress,
                         void *progress_context, char *out_zip_path, size_t out_zip_path_size,
-                        NkUpdateError *error) {
+                        NkUpdateArchiveIdentity *out_identity, NkUpdateError *error) {
     PackagePrerequisite item;
     char *checksum = NULL;
     size_t checksum_length = 0;
@@ -877,10 +1033,11 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
     bool trusted;
     int n;
     clear_error(error);
+    if (out_identity) memset(out_identity, 0, sizeof(*out_identity));
     if (out_zip_path && out_zip_path_size) out_zip_path[0] = '\0';
     if (!release || !downloads_dir || !out_zip_path || !release->has_zip) {
-        set_error(error, "UPDATE_NO_WINDOWS_ZIP", NK_UI_STR(UPDATE_NO_WINDOWS_ZIP_TITLE),
-                  NK_UI_STR(UPDATE_NO_WINDOWS_ZIP_BODY));
+        set_error(error, "UPDATE_NO_WINDOWS_ZIP", NK_UI_STR(UPDATE_NO_DOWNLOAD_TITLE),
+                  NK_UI_STR(UPDATE_NO_DOWNLOAD_BODY));
         return false;
     }
     /* Nothing is fetched that could not be checked: no keys, no checksum file or
@@ -894,18 +1051,18 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
     if (!transport) return unsupported(error);
     if (!fetch_text(transport, transport_context, release->checksum_url,
                     NK_UPDATE_DOWNLOAD_HOSTS, NK_UPDATE_MAX_CHECKSUM_BYTES, &checksum,
-                    &checksum_length, error)) {
+                    &checksum_length, NULL, error)) {
         return false;
     }
     if (!fetch_text(transport, transport_context, release->signature_url,
                     NK_UPDATE_DOWNLOAD_HOSTS, NK_UPDATE_MAX_SIGNATURE_BYTES, &signature,
-                    &signature_length, error)) {
+                    &signature_length, NULL, error)) {
         free(checksum);
         return false;
     }
     if (!fetch_text(transport, transport_context, release->signature_pq_url,
                     NK_UPDATE_DOWNLOAD_HOSTS, NK_UPDATE_MAX_SIGNATURE_PQ_BYTES, &signature_pq,
-                    &signature_pq_length, error)) {
+                    &signature_pq_length, NULL, error)) {
         free(signature);
         free(checksum);
         return false;
@@ -943,13 +1100,20 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
         download_error(code, message, downloads_dir, error);
         return false;
     }
-    /* Antivirus software may remove a file as soon as it is written. */
+    /* Antivirus software may remove a file as soon as it is written: on Windows the card
+       names Windows Security, elsewhere only what to do. */
     if (!nk_platform_file_exists(destination)) {
         set_error(error, "UPDATE_DOWNLOAD_REMOVED", NK_UI_STR(UPDATE_DOWNLOAD_REMOVED_TITLE),
-                  NK_UI_STR(UPDATE_DOWNLOAD_REMOVED_BODY));
+                  nk_platform_host_kind() == NK_HOST_WINDOWS
+                      ? NK_UI_STR(UPDATE_DOWNLOAD_REMOVED_BODY)
+                      : NK_UI_STR(UPDATE_DOWNLOAD_REMOVED_ELSEWHERE_BODY));
         return false;
     }
     snprintf(out_zip_path, out_zip_path_size, "%s", destination);
+    if (out_identity) {
+        memcpy(out_identity->sha256, item.sha256, sizeof(out_identity->sha256));
+        out_identity->size_bytes = item.size_bytes;
+    }
     return true;
 }
 
@@ -968,6 +1132,18 @@ static size_t last_component(const char *path, size_t length) {
     return i;
 }
 
+/* The length of the release file's name without its suffix, which is the new version's
+   folder name: ".zip" for the Windows ZIP, ".tar.gz" for the Linux archive. 0 for a name
+   with neither, or with a path in it. */
+static size_t archive_stem_length(const char *name) {
+    size_t length;
+    if (strchr(name, '/') || strchr(name, '\\')) return 0;
+    length = strlen(name);
+    if (length > 4 && strcmp(name + length - 4, ".zip") == 0) return length - 4;
+    if (length > 7 && strcmp(name + length - 7, ".tar.gz") == 0) return length - 7;
+    return 0;
+}
+
 bool nk_update_install_folder(const char *exe_dir, const char *downloads_dir,
                               const char *zip_name, char *out, size_t out_size) {
     char marker[NK_MAX_PATH];
@@ -975,22 +1151,25 @@ bool nk_update_install_folder(const char *exe_dir, const char *downloads_dir,
     int n = -1;
     if (!downloads_dir || !zip_name || !out || out_size == 0) return false;
     out[0] = '\0';
-    name_length = strlen(zip_name);
-    if (name_length <= 4 || strcmp(zip_name + name_length - 4, ".zip") != 0 ||
-        strchr(zip_name, '/') || strchr(zip_name, '\\')) {
-        return false;
-    }
-    name_length -= 4;
+    name_length = archive_stem_length(zip_name);
+    if (name_length == 0) return false;
     if (exe_dir && exe_dir[0]) {
-        /* <parent>\<install>\bin\nakagawa_player.exe: the release ZIP's layout. */
+        /* <parent>/<install>/bin/<player>: a release folder's layout, unpacked from the
+           Windows ZIP or the Linux archive. */
         size_t bin_end = trimmed_length(exe_dir);
         size_t bin_start = last_component(exe_dir, bin_end);
         if (bin_end - bin_start == 3 && strncmp(exe_dir + bin_start, "bin", 3) == 0 &&
             bin_start > 1) {
             size_t install_end = bin_start - 1;
             size_t install_start = last_component(exe_dir, install_end);
-            int m = snprintf(marker, sizeof(marker), "%.*s%cSTART HERE.txt", (int)install_end,
-                             exe_dir, nk_platform_path_separator());
+            /* The file that makes <install> a release folder: the Windows ZIP's START
+               HERE.txt; elsewhere SHA256SUMS.txt, which every release folder holds (the
+               Linux archive may carry no START HERE.txt, which tools/stage_install.py
+               writes for the Windows ZIP's readers). */
+            int m = snprintf(marker, sizeof(marker),
+                             nk_platform_host_kind() == NK_HOST_WINDOWS ? "%.*s%cSTART HERE.txt"
+                                                                        : "%.*s%cSHA256SUMS.txt",
+                             (int)install_end, exe_dir, nk_platform_path_separator());
             if (install_start > 1 && m > 0 && (size_t)m < sizeof(marker) &&
                 nk_platform_file_exists(marker)) {
                 n = snprintf(out, out_size, "%.*s%.*s", (int)install_start, exe_dir,
@@ -1009,7 +1188,38 @@ bool nk_update_install_folder(const char *exe_dir, const char *downloads_dir,
     return true;
 }
 
-#if defined(_WIN32) || defined(_WIN64)
+bool nk_update_portable_install_folder(const char *exe_dir, const char *zip_name,
+                                       char *out, size_t out_size) {
+    size_t name_length;
+    size_t copy_end;
+    size_t copy_start;
+    int n;
+    if (!exe_dir || !exe_dir[0] || !zip_name || !out || out_size == 0) return false;
+    out[0] = '\0';
+    name_length = archive_stem_length(zip_name);
+    if (name_length == 0) return false;
+    /* The copy's own folder: the one that holds bin, or the executable's folder. */
+    copy_end = trimmed_length(exe_dir);
+    {
+        size_t bin_start = last_component(exe_dir, copy_end);
+        if (copy_end - bin_start == 3 && strncmp(exe_dir + bin_start, "bin", 3) == 0 &&
+            bin_start > 1) {
+            copy_end = bin_start - 1;
+        }
+    }
+    copy_start = last_component(exe_dir, copy_end);
+    /* A bin folder at a drive's or the file system's root: the copy is that root, with
+       nothing beside it. */
+    if (copy_start <= 1 || copy_start >= copy_end) return false;
+    n = snprintf(out, out_size, "%.*s%.*s", (int)copy_start, exe_dir, (int)name_length, zip_name);
+    if (n < 0 || (size_t)n >= out_size) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+#if defined(UPDATE_INSTALL_WINDOWS) || defined(UPDATE_INSTALL_LINUX)
 /* name has a path component of dots alone ("..", "..."), with either separator; dots
    inside a file name ("notes..txt") are not one. */
 static bool has_dots_component(const char *name) {
@@ -1023,9 +1233,10 @@ static bool has_dots_component(const char *name) {
 }
 
 /* Every file the release's SHA256SUMS.txt lists is present under root. The
-   ZIP itself was verified, so a missing file means unpacking lost it (an
+   archive itself was verified, so a missing file means unpacking lost it (an
    antivirus removal, a full disk). Writes the first missing file to missing;
-   *too_long says instead that a listed file's path does not fit under root. */
+   *too_long says instead that a listed file's path does not fit under root. The
+   list names files with "/" on every host. */
 static bool listed_files_present(const char *root, char *missing, size_t missing_size,
                                  bool *sums_found, bool *too_long) {
     char sums_path[NK_MAX_PATH];
@@ -1035,8 +1246,13 @@ static bool listed_files_present(const char *root, char *missing, size_t missing
     *sums_found = false;
     *too_long = false;
     missing[0] = '\0';
+#if defined(UPDATE_INSTALL_WINDOWS)
     if (snprintf(sums_path, sizeof(sums_path), "%s\\SHA256SUMS.txt", root) >=
         (int)sizeof(sums_path)) {
+#else
+    if (snprintf(sums_path, sizeof(sums_path), "%s/SHA256SUMS.txt", root) >=
+        (int)sizeof(sums_path)) {
+#endif
         return false;
     }
     sums = nk_fopen_utf8(sums_path, "rb");
@@ -1064,13 +1280,16 @@ static bool listed_files_present(const char *root, char *missing, size_t missing
             snprintf(missing, missing_size, "%.200s", name);
             return false;
         }
-        if (!whole || snprintf(path, sizeof(path), "%s\\%s", root, name) >= (int)sizeof(path)) {
+        if (!whole || snprintf(path, sizeof(path), "%s%c%s", root, nk_platform_path_separator(),
+                               name) >= (int)sizeof(path)) {
             fclose(sums);
             snprintf(missing, missing_size, "%.200s", name);
             *too_long = true;
             return false;
         }
+#if defined(UPDATE_INSTALL_WINDOWS)
         for (char *c = path; *c; c++) if (*c == '/') *c = '\\';
+#endif
         if (!nk_platform_file_exists(path)) {
             fclose(sums);
             snprintf(missing, missing_size, "%.200s", name);
@@ -1146,7 +1365,8 @@ bool nk_update_claim_staging(const char *staging, NkUpdateError *error) {
     clear_error(error);
     if (!staging || !staging[0] || !staging_mark_path(staging, mark, sizeof(mark))) {
         set_error(error, "UPDATE_INSTALL_PATH", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED),
-                  NK_UI_STR(UPDATE_INSTALL_PATH_TOO_LONG_BODY));
+                  UPDATE_INSTALL_TEXT(UPDATE_INSTALL_PATH_TOO_LONG_BODY,
+                                      UPDATE_INSTALL_PATH_TOO_LONG_BODY_LINUX));
         return false;
     }
     if (!nk_platform_path_missing(staging)) {
@@ -1168,51 +1388,351 @@ bool nk_update_claim_staging(const char *staging, NkUpdateError *error) {
     }
     if (!nk_platform_mkdir_p(staging)) {
         snprintf(text, sizeof(text),
-                 NK_UI_STR(UPDATE_INSTALL_CREATE_FAILED_BODY), staging);
+                 UPDATE_INSTALL_TEXT(UPDATE_INSTALL_CREATE_FAILED_BODY,
+                                     UPDATE_INSTALL_CREATE_FAILED_BODY_LINUX), staging);
         set_error(error, "UPDATE_INSTALL_NOT_WRITABLE", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED), text);
         return false;
     }
     if (!write_staging_mark(mark)) {
         (void)nk_platform_remove_tree(staging, NULL);
         snprintf(text, sizeof(text),
-                 NK_UI_STR(UPDATE_INSTALL_MARK_FAILED_BODY), staging);
+                 UPDATE_INSTALL_TEXT(UPDATE_INSTALL_MARK_FAILED_BODY,
+                                     UPDATE_INSTALL_MARK_FAILED_BODY_LINUX), staging);
         set_error(error, "UPDATE_INSTALL_NOT_WRITABLE", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED), text);
         return false;
     }
     return true;
 }
 
-bool nk_update_install_supported(void) {
-#if defined(_WIN32) || defined(_WIN64)
+#if defined(UPDATE_INSTALL_WINDOWS)
+/* Windows' own tar.exe, from the system folder: never one found on PATH. */
+static bool find_unpacker(char *out, size_t out_size) {
+    WCHAR system_directory_w[MAX_PATH];
+    char system_directory[NK_MAX_PATH];
+    DWORD length = GetSystemDirectoryW(system_directory_w,
+                                       sizeof(system_directory_w) / sizeof(system_directory_w[0]));
+    return length && length < sizeof(system_directory_w) / sizeof(system_directory_w[0]) &&
+           WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, system_directory_w, -1,
+                               system_directory, sizeof(system_directory), NULL, NULL) > 0 &&
+           snprintf(out, out_size, "%s\\tar.exe", system_directory) < (int)out_size;
+}
+#elif defined(UPDATE_INSTALL_LINUX)
+/* The system's tar by its fixed path, /usr/bin/tar then /bin/tar, as Windows names
+   System32\tar.exe: never one found on PATH. */
+static bool find_unpacker(char *out, size_t out_size) {
+    static const char *const candidates[] = { "/usr/bin/tar", "/bin/tar" };   /* data */
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        if (nk_platform_file_exists(candidates[i]) && access(candidates[i], X_OK) == 0) {
+            return snprintf(out, out_size, "%s", candidates[i]) < (int)out_size;
+        }
+    }
+    return false;
+}
+
+/* How deep a release's folders nest under its one folder at most; deeper is not a release. */
+#define UPDATE_UNPACKED_MAX_DEPTH 32
+
+/* A plain file met on the walk: its identity and its name relative to staging. */
+typedef struct {
+    uint64_t volume, id_high, id_low;
+    char *name;
+} UnpackedFile;
+
+/* One walk over what tar left in staging (unpacked_tree_plain). */
+typedef struct {
+    char path[NK_MAX_PATH];   /* the folder being listed, then each entry in it */
+    size_t rel_start;         /* where a name relative to staging starts in path */
+    const char *top;          /* the release's one folder */
+    int depth;                /* 0: staging itself */
+    bool failed;
+    char foreign[256];        /* the first entry that is not a release's */
+    UnpackedFile *files;
+    size_t file_count, file_capacity;
+} UnpackedWalk;
+
+static bool unpacked_foreign(UnpackedWalk *walk, const char *name) {
+    if (!walk->failed) {
+        snprintf(walk->foreign, sizeof(walk->foreign), "%.200s", name);
+        walk->failed = true;
+    }
+    return false;
+}
+
+/* An entry the listing says is neither a plain file, a folder nor a link: a device, a pipe,
+   a socket, or one whose details could not be read. */
+static bool unpacked_skipped(const char *name, void *context) {
+    UnpackedWalk *walk = (UnpackedWalk *)context;
+    char shown[NK_MAX_PATH];
+    snprintf(shown, sizeof(shown), "%s%s%s", walk->depth > 0 ? walk->path + walk->rel_start : "",
+             walk->depth > 0 ? "/" : "", name);
+    return unpacked_foreign(walk, shown);
+}
+
+static bool unpacked_remember(UnpackedWalk *walk, const NkDirSizedEntry *entry) {
+    UnpackedFile *file;
+    if (entry->volume == 0 && entry->id_high == 0 && entry->id_low == 0) return true;
+    if (walk->file_count == walk->file_capacity) {
+        size_t capacity = walk->file_capacity ? walk->file_capacity * 2u : 256u;
+        UnpackedFile *grown = (UnpackedFile *)realloc(walk->files, capacity * sizeof(*grown));
+        if (!grown) return false;
+        walk->files = grown;
+        walk->file_capacity = capacity;
+    }
+    file = &walk->files[walk->file_count];
+    file->volume = entry->volume;
+    file->id_high = entry->id_high;
+    file->id_low = entry->id_low;
+    {
+        const char *name = walk->path + walk->rel_start;
+        size_t size = strlen(name) + 1u;
+        file->name = (char *)malloc(size);
+        if (!file->name) return false;
+        memcpy(file->name, name, size);
+    }
+    walk->file_count++;
     return true;
+}
+
+static bool unpacked_entry(const NkDirSizedEntry *entry, void *context) {
+    UnpackedWalk *walk = (UnpackedWalk *)context;
+    size_t length = strlen(walk->path);
+    bool ok;
+    if (snprintf(walk->path + length, sizeof(walk->path) - length, "/%s", entry->name) >=
+        (int)(sizeof(walk->path) - length)) {
+        walk->path[length] = '\0';
+        return unpacked_skipped(entry->name, walk);
+    }
+    if (walk->depth == 0 && strcmp(entry->name, NK_UPDATE_STAGING_MARK) == 0) {
+        ok = entry->kind == NK_DIR_ENTRY_FILE;
+    } else if (walk->depth == 0 && strcmp(entry->name, walk->top) != 0) {
+        ok = false;
+    } else if (entry->kind == NK_DIR_ENTRY_DIR) {
+        ok = walk->depth < UPDATE_UNPACKED_MAX_DEPTH;
+        if (ok) {
+            walk->depth++;
+            ok = nk_platform_list_dir_sized(walk->path, unpacked_entry, unpacked_skipped, walk) &&
+                 !walk->failed;
+            walk->depth--;
+        }
+    } else {
+        ok = entry->kind == NK_DIR_ENTRY_FILE && walk->depth > 0 && unpacked_remember(walk, entry);
+    }
+    if (!ok) unpacked_foreign(walk, walk->path + walk->rel_start);
+    walk->path[length] = '\0';
+    return ok;
+}
+
+static int unpacked_file_order(const void *a, const void *b) {
+    const UnpackedFile *x = (const UnpackedFile *)a;
+    const UnpackedFile *y = (const UnpackedFile *)b;
+    if (x->volume != y->volume) return x->volume < y->volume ? -1 : 1;
+    if (x->id_high != y->id_high) return x->id_high < y->id_high ? -1 : 1;
+    if (x->id_low != y->id_low) return x->id_low < y->id_low ? -1 : 1;
+    return strcmp(x->name, y->name);
+}
+
+/* What tar left in staging is a release's and nothing else (#5102): staging holds only its
+   mark (a plain file) and the folder named top, and every entry under that folder is a
+   folder or a plain file with one name, nested no deeper than a release nests. A symbolic
+   link, a second name of a file (a hard link), a device, a pipe or a socket is refused, and
+   so is any other entry beside top. GNU tar already writes nothing outside staging (it
+   strips a leading "/" and every component up to the last "..", from link targets too, and
+   makes a link to an absolute or ".." target only after every other entry), but a link the
+   archive carries would still lead out of the new version once it is in place. Nothing is
+   followed through a link. False with the first such entry's name, relative to staging, in
+   foreign. */
+static bool unpacked_tree_plain(const char *staging, const char *top, char *foreign,
+                                size_t foreign_size) {
+    UnpackedWalk *walk = (UnpackedWalk *)calloc(1, sizeof(*walk));
+    bool ok;
+    if (!walk) {
+        snprintf(foreign, foreign_size, "%.200s", top);
+        return false;
+    }
+    snprintf(walk->path, sizeof(walk->path), "%s", staging);
+    walk->rel_start = strlen(walk->path) + 1u;
+    walk->top = top;
+    ok = nk_platform_list_dir_sized(walk->path, unpacked_entry, unpacked_skipped, walk) &&
+         !walk->failed;
+    if (!ok) unpacked_foreign(walk, top);
+    if (ok && walk->file_count > 1u) {
+        qsort(walk->files, walk->file_count, sizeof(walk->files[0]), unpacked_file_order);
+        for (size_t i = 1; ok && i < walk->file_count; i++) {
+            const UnpackedFile *a = &walk->files[i - 1u];
+            const UnpackedFile *b = &walk->files[i];
+            if (a->volume == b->volume && a->id_high == b->id_high && a->id_low == b->id_low) {
+                ok = unpacked_foreign(walk, b->name);
+            }
+        }
+    }
+    snprintf(foreign, foreign_size, "%s", walk->foreign);
+    for (size_t i = 0; i < walk->file_count; i++) free(walk->files[i].name);
+    free(walk->files);
+    free(walk);
+    return ok;
+}
+#endif
+
+bool nk_update_install_supported(void) {
+#if defined(UPDATE_INSTALL_WINDOWS)
+    return true;
+#elif defined(UPDATE_INSTALL_LINUX)
+    /* The one Linux release file is the x86-64 archive. */
+    return UPDATE_BUILD_X64;
 #else
     return false;
 #endif
 }
 
+bool nk_update_download_supported(void) {
+    const NkHostKind host = nk_platform_host_kind();
+    return host == NK_HOST_WINDOWS || host == NK_HOST_LINUX;
+}
+
+bool nk_update_unpack_argv(const char *tar_path, const char *archive, const char *staging,
+                           char *archive_arg, size_t archive_arg_size,
+                           const char *argv[NK_UPDATE_UNPACK_ARGV_MAX]) {
+    size_t count = 0;
+    int written;
+    if (!tar_path || !archive || !staging || !archive_arg || archive_arg_size == 0u || !argv) {
+        return false;
+    }
+#if defined(UPDATE_INSTALL_LINUX)
+    /* GNU tar reads a name with a colon before its first "/" as another computer's file
+       (host:file), so the archive is always named by a path with a "/" first. */
+    written = snprintf(archive_arg, archive_arg_size, "%s%s", archive[0] == '/' ? "" : "./", archive);
+#else
+    written = snprintf(archive_arg, archive_arg_size, "%s", archive);
+#endif
+    argv[count++] = tar_path;
+#if defined(UPDATE_INSTALL_LINUX)
+    /* Run as root, GNU tar would give each file the archive's owner and keep its setuid,
+       setgid and sticky bits; the signed archive never needs either. */
+    argv[count++] = "--no-same-owner";
+    argv[count++] = "--no-same-permissions";
+#endif
+    argv[count++] = "-xf";
+    argv[count++] = archive_arg;
+    argv[count++] = "-C";
+    argv[count++] = staging;
+    argv[count] = NULL;
+    return written >= 0 && written < (int)archive_arg_size;
+}
+
+#if defined(UPDATE_INSTALL_LINUX)
+/* Check the immutable snapshot, then pass that same file to tar. Keeping the original
+   download open alone would still allow writes to its inode after verification. */
+static FILE *verified_archive_snapshot(const char *path, const NkUpdateArchiveIdentity *identity) {
+    FILE *source = NULL;
+    FILE *snapshot = NULL;
+    unsigned char buffer[65536];
+    unsigned char digest[32];
+    char hex[65];
+    struct stat st;
+    NkSha256 hash;
+    uint64_t remaining;
+    size_t count;
+    int fd;
+    bool verified = false;
+
+    if (!identity || !identity->size_bytes || identity->sha256[64] != '\0' ||
+        !hex_span(identity->sha256, 64)) return NULL;
+    fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return NULL;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0 &&
+        (uint64_t)st.st_size == identity->size_bytes) {
+        source = fdopen(fd, "rb");
+    }
+    if (!source) {
+        close(fd);
+        return NULL;
+    }
+    fd = memfd_create("nakagawa-update", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (fd >= 0) {
+        snapshot = fdopen(fd, "w+b");
+        if (!snapshot) close(fd);
+    }
+    if (!snapshot) goto done;
+
+    /* The checked transfer size bounds the copy, even if the source grows while open. */
+    for (remaining = identity->size_bytes; remaining > 0; remaining -= count) {
+        count = remaining < sizeof(buffer) ? (size_t)remaining : sizeof(buffer);
+        if (fread(buffer, 1, count, source) != count ||
+            fwrite(buffer, 1, count, snapshot) != count) goto done;
+    }
+    if (fgetc(source) != EOF || ferror(source) || fflush(snapshot) != 0 ||
+        fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK) != 0 ||
+        fseek(snapshot, 0, SEEK_SET) != 0) goto done;
+
+    nk_sha256_init(&hash);
+    while ((count = fread(buffer, 1, sizeof(buffer), snapshot)) != 0) {
+        nk_sha256_update(&hash, buffer, count);
+    }
+    if (ferror(snapshot) || fseek(snapshot, 0, SEEK_SET) != 0) goto done;
+    nk_sha256_finish(&hash, digest);
+    for (size_t i = 0; i < sizeof(digest); i++) {
+        snprintf(hex + i * 2, 3, "%02x", (unsigned)digest[i]);
+    }
+    verified = strcmp(hex, identity->sha256) == 0;
+
+done:
+    fclose(source);
+    if (!verified && snapshot) fclose(snapshot);
+    return verified ? snapshot : NULL;
+}
+#endif
+
 bool nk_update_install(const char *zip_path, const char *target_dir, const char *log_path,
-                       NkUpdateError *error) {
+                       const NkUpdateArchiveIdentity *identity, NkUpdateError *error) {
     clear_error(error);
-#if defined(_WIN32) || defined(_WIN64)
+#if !defined(UPDATE_INSTALL_LINUX)
+    (void)identity;
+#endif
+#if defined(UPDATE_INSTALL_WINDOWS) || defined(UPDATE_INSTALL_LINUX)
     char staging[NK_MAX_PATH];
     char staging_mark[NK_MAX_PATH];
     char tar_exe[NK_MAX_PATH];
-    char player[NK_MAX_PATH];
+    char archive[NK_MAX_PATH];
+    /* The unpacked release: staging itself for the Windows ZIP; the archive's one folder,
+       named as the new version's, inside staging for the Linux archive. */
+    char root[NK_MAX_PATH];
+    char player[NK_MAX_PATH] = "";
     char missing[256];
     char text[512];
-    WCHAR system_directory_w[MAX_PATH];
-    char system_directory[NK_MAX_PATH];
+    const char *unpack_argv[NK_UPDATE_UNPACK_ARGV_MAX];
+    const char *unpack_archive = zip_path;
     NkProcessHandle process;
+    bool spawned;
     bool sums_found = false;
     bool too_long = false;
     bool listed;
     int exit_code;
-    DWORD length;
+#if defined(UPDATE_INSTALL_LINUX)
+    static const char *const unpack_environment[] = { "PATH=/usr/bin:/bin", NULL };
+    FILE *snapshot;
+    char top[NK_MAX_PATH];
+    size_t target_end = target_dir ? trimmed_length(target_dir) : 0u;
+    size_t top_start = target_dir ? last_component(target_dir, target_end) : 0u;
+    int top_length = (int)(target_end - top_start);
+    unpack_archive = "/proc/self/fd/0";   /* tar opens its own stdin as a seekable file */
+#endif
     if (!zip_path || !target_dir || !target_dir[0] ||
         snprintf(staging, sizeof(staging), "%s.partial", target_dir) >= (int)sizeof(staging) ||
-        !staging_mark_path(staging, staging_mark, sizeof(staging_mark))) {
+        !staging_mark_path(staging, staging_mark, sizeof(staging_mark)) ||
+        /* tar_exe is filled in once the unpacker is found; argv keeps its address. */
+        !nk_update_unpack_argv(tar_exe, unpack_archive, staging, archive, sizeof(archive), unpack_argv) ||
+#if defined(UPDATE_INSTALL_LINUX)
+        top_length <= 0 ||
+        snprintf(top, sizeof(top), "%.*s", top_length, target_dir + top_start) >= (int)sizeof(top) ||
+        strcmp(top, ".") == 0 || strcmp(top, "..") == 0 ||
+        snprintf(root, sizeof(root), "%s/%s", staging, top) >= (int)sizeof(root)
+#else
+        snprintf(root, sizeof(root), "%s", staging) >= (int)sizeof(root)
+#endif
+    ) {
         set_error(error, "UPDATE_INSTALL_PATH", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED),
-                  NK_UI_STR(UPDATE_INSTALL_PATH_TOO_LONG_BODY));
+                  UPDATE_INSTALL_TEXT(UPDATE_INSTALL_PATH_TOO_LONG_BODY,
+                                      UPDATE_INSTALL_PATH_TOO_LONG_BODY_LINUX));
         return false;
     }
     if (!nk_platform_path_missing(target_dir)) {
@@ -1222,67 +1742,135 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
         return false;
     }
     if (!nk_update_claim_staging(staging, error)) return false;
-    length = GetSystemDirectoryW(system_directory_w,
-                                 sizeof(system_directory_w) / sizeof(system_directory_w[0]));
-    if (!length || length >= sizeof(system_directory_w) / sizeof(system_directory_w[0]) ||
-        WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, system_directory_w, -1,
-                            system_directory, sizeof(system_directory), NULL, NULL) <= 0 ||
-        snprintf(tar_exe, sizeof(tar_exe), "%s\\tar.exe", system_directory) >=
-            (int)sizeof(tar_exe)) {
+    if (!find_unpacker(tar_exe, sizeof(tar_exe))) {
         (void)remove_staging(staging);
         set_error(error, "UPDATE_UNPACK_UNAVAILABLE", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED),
-                  NK_UI_STR(UPDATE_UNPACK_UNAVAILABLE_BODY));
+                  UPDATE_INSTALL_TEXT(UPDATE_UNPACK_UNAVAILABLE_BODY,
+                                      UPDATE_UNPACK_UNAVAILABLE_BODY_LINUX));
         return false;
     }
-    {
-        const char *argv[] = { tar_exe, "-xf", zip_path, "-C", staging, NULL };
-        memset(&process, 0, sizeof(process));
-        if (!nk_platform_spawn_tool(tar_exe, argv, NULL, NULL, log_path, &process)) {
-            NkSpawnBlockReport block;
-            (void)remove_staging(staging);
-            if (nk_launch_describe_spawn_block(process.spawn_error,
-                                               NK_UI_STR(UPDATE_ARCHIVE_TOOL_NAME),
-                                               NK_UI_STR(UPDATE_ARCHIVE_TOOL_SHORT_NAME), tar_exe, &block)) {
-                set_error(error, block.code, block.title, block.message);
-            } else {
-                set_error(error, "UPDATE_UNPACK_FAILED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED),
-                          NK_UI_STR(UPDATE_UNPACK_NOT_STARTED_BODY));
-            }
+    memset(&process, 0, sizeof(process));
+#if defined(UPDATE_INSTALL_LINUX)
+    snapshot = verified_archive_snapshot(zip_path, identity);
+    if (!snapshot) {
+        (void)remove_staging(staging);
+        set_error(error, "UPDATE_INSTALL_ARCHIVE_UNVERIFIED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED),
+                  NK_UI_STR(UPDATE_INSTALL_ARCHIVE_UNVERIFIED_BODY));
+        return false;
+    }
+    spawned = nk_platform_spawn_tool_with_input(tar_exe, unpack_argv, unpack_environment,
+                                               fileno(snapshot), log_path, &process);
+    fclose(snapshot);
+#else
+    spawned = nk_platform_spawn_tool(tar_exe, unpack_argv, NULL, NULL, log_path, &process);
+#endif
+    if (!spawned) {
+        (void)remove_staging(staging);
+#if defined(UPDATE_INSTALL_WINDOWS)
+        NkSpawnBlockReport block;
+        if (nk_launch_describe_spawn_block(process.spawn_error,
+                                           NK_UI_STR(UPDATE_ARCHIVE_TOOL_NAME),
+                                           NK_UI_STR(UPDATE_ARCHIVE_TOOL_SHORT_NAME), tar_exe, &block)) {
+            set_error(error, block.code, block.title, block.message);
             return false;
         }
+#endif
+        set_error(error, "UPDATE_UNPACK_FAILED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED),
+                  UPDATE_INSTALL_TEXT(UPDATE_UNPACK_NOT_STARTED_BODY,
+                                      UPDATE_UNPACK_NOT_STARTED_BODY_LINUX));
+        return false;
     }
     exit_code = nk_platform_wait_process(&process, -1);
     nk_platform_close_process(&process);
     if (exit_code != 0) {
         (void)remove_staging(staging);
-        snprintf(text, sizeof(text),
-                 NK_UI_STR(UPDATE_UNPACK_FAILED_BODY), exit_code, log_path ? log_path : NK_UI_STR(UPDATE_LOGS_FOLDER));
+        /* The tool's output went to log_path only when there was one (#5216): with no log
+           folder, no sentence points the user at output that was never kept. */
+        if (log_path && log_path[0]) {
+            snprintf(text, sizeof(text),
+                     UPDATE_INSTALL_TEXT(UPDATE_UNPACK_FAILED_BODY, UPDATE_UNPACK_FAILED_BODY_LINUX),
+                     exit_code, log_path);
+        } else {
+            snprintf(text, sizeof(text),
+                     UPDATE_INSTALL_TEXT(UPDATE_UNPACK_FAILED_NO_LOG_BODY,
+                                         UPDATE_UNPACK_FAILED_NO_LOG_BODY_LINUX),
+                     exit_code);
+        }
         set_error(error, "UPDATE_UNPACK_FAILED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED), text);
         return false;
     }
-    listed = listed_files_present(staging, missing, sizeof(missing), &sums_found, &too_long);
+#if defined(UPDATE_INSTALL_LINUX)
+    /* Before anything in it is read: only the release's one folder, and no link. */
+    {
+        if (!unpacked_tree_plain(staging, top, missing, sizeof(missing))) {
+            (void)remove_staging(staging);
+            snprintf(text, sizeof(text), NK_UI_STR(UPDATE_INSTALL_FOREIGN_ENTRY_BODY), missing);
+            set_error(error, "UPDATE_INSTALL_INCOMPLETE", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED),
+                      text);
+            return false;
+        }
+    }
+#endif
+    listed = listed_files_present(root, missing, sizeof(missing), &sums_found, &too_long);
     if (too_long) {
         (void)remove_staging(staging);
         snprintf(text, sizeof(text),
-                 NK_UI_STR(UPDATE_INSTALL_LISTED_PATH_TOO_LONG_BODY),
+                 UPDATE_INSTALL_TEXT(UPDATE_INSTALL_LISTED_PATH_TOO_LONG_BODY,
+                                     UPDATE_INSTALL_LISTED_PATH_TOO_LONG_BODY_LINUX),
                  missing);
         set_error(error, "UPDATE_INSTALL_PATH", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED), text);
         return false;
     }
-    if (!listed ||
-        snprintf(player, sizeof(player), "%s\\bin\\nakagawa_player.exe", staging) >=
-            (int)sizeof(player) ||
-        !nk_platform_file_exists(player)) {
+#if defined(UPDATE_INSTALL_WINDOWS)
+    if (listed && snprintf(player, sizeof(player), "%s\\bin\\nakagawa_player.exe", root) >=
+                      (int)sizeof(player)) {
+        listed = false;
+    }
+    if (!missing[0]) snprintf(missing, sizeof(missing), "bin\\nakagawa_player.exe");
+#else
+    if (listed && snprintf(player, sizeof(player), "%s/bin/nakagawa_player", root) >=
+                      (int)sizeof(player)) {
+        listed = false;
+    }
+    if (!missing[0]) snprintf(missing, sizeof(missing), "bin/nakagawa_player");
+#endif
+    if (!listed || !nk_platform_file_exists(player)) {
         (void)remove_staging(staging);
         if (sums_found) {
-            snprintf(text, sizeof(text), NK_UI_STR(UPDATE_INSTALL_LEFT_OUT_BODY),
-                     missing[0] ? missing : "bin\\nakagawa_player.exe");
+            snprintf(text, sizeof(text),
+                     UPDATE_INSTALL_TEXT(UPDATE_INSTALL_LEFT_OUT_BODY,
+                                         UPDATE_INSTALL_LEFT_OUT_BODY_LINUX),
+                     missing);
         } else {
-            snprintf(text, sizeof(text), "%s", NK_UI_STR(UPDATE_INSTALL_NO_FILE_LIST_BODY));
+            snprintf(text, sizeof(text), "%s",
+                     UPDATE_INSTALL_TEXT(UPDATE_INSTALL_NO_FILE_LIST_BODY,
+                                         UPDATE_INSTALL_NO_FILE_LIST_BODY_LINUX));
         }
         set_error(error, "UPDATE_INSTALL_INCOMPLETE", NK_UI_STR(UPDATE_INSTALL_INCOMPLETE_TITLE), text);
         return false;
     }
+#if defined(UPDATE_INSTALL_LINUX)
+    /* The archive carries each program's execute bit; a player without it cannot start. */
+    if (access(player, X_OK) != 0) {
+        (void)remove_staging(staging);
+        set_error(error, "UPDATE_INSTALL_INCOMPLETE", NK_UI_STR(UPDATE_INSTALL_INCOMPLETE_TITLE),
+                  NK_UI_STR(UPDATE_INSTALL_NOT_A_PROGRAM_BODY));
+        return false;
+    }
+    /* The release's folder takes the new version's name beside staging; the mark stays in
+       staging, so the installed folder holds exactly the release's files. */
+    if (rename(root, target_dir) != 0) {
+        (void)remove_staging(staging);
+        snprintf(text, sizeof(text),
+                 NK_UI_STR(UPDATE_INSTALL_MOVE_FAILED_BODY), target_dir);
+        set_error(error, "UPDATE_INSTALL_MOVE_FAILED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED), text);
+        return false;
+    }
+    /* Only the mark is left. A staging folder that does not go keeps it, so the next try
+       removes it; the new version is in place either way. */
+    (void)remove_staging(staging);
+    return true;
+#else
     /* The mark goes before the folder takes the new version's name: the installed
        folder holds exactly the release's files. */
     if (nk_remove_utf8(staging_mark) != 0) {
@@ -1303,6 +1891,7 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
         return false;
     }
     return true;
+#endif
 #else
     (void)zip_path;
     (void)target_dir;

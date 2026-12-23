@@ -15,8 +15,8 @@ Nothing here reads retail bytes or private inputs:
     ``ZERO_START_CBC_CIPHER``);
 *   the container keys are generated per-run as *clearly fake* random bytes
     and written into a throwaway key file outside the repository, except in
-    ``TestBuiltinTables``, which seals with one recipe read at run time from
-    the public built-in table ``src/core/nk_psp_builtin_keys.c``;
+    tests of the built-in game and PSAR recipes, which seal with values read
+    at run time from ``src/core/nk_psp_builtin_keys.c``;
 *   the sealed ``~PSP`` container is built by this test around a tiny,
     project-authored ELF32/MIPS image using the same format rules the
     production decoder implements (the synthetic sealer is an independent
@@ -38,9 +38,11 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
-from typing import Any, ClassVar, cast
+import zlib
+from typing import Any, Callable, ClassVar, cast
 from pathlib import Path
 from unittest import mock
 
@@ -664,7 +666,7 @@ class TestDecryptToolBuildCache(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="nk-decrypt-cache-") as tmpdir:
             root = Path(tmpdir)
-            for relative in decrypt_tool.SOURCES:
+            for relative in decrypt_tool.CLI_SOURCES:
                 source = root / relative
                 source.parent.mkdir(parents=True, exist_ok=True)
                 source.write_bytes(relative.encode("utf-8"))
@@ -1339,13 +1341,22 @@ class TestBuiltinTables(unittest.TestCase):
             self.assertEqual((recipe["code"], recipe["key144"], recipe["xor"]),
                              (0x5B, "NULL", "NULL"))
             self.assertEqual(recipe["code"], self.recipes[0x3ACE4DCE]["code"])
+        # The two raw arrays are private to the font walker. Even those must
+        # remain absent from the game KeyStore and the file-key schema.
+        arrays, _, _ = builtin_table()
+        self.assertEqual({name: len(value) for name, value in arrays.items()
+                          if name.startswith("psar_")},
+                         {"psar_updater_key": 144, "psar_demangle_key": 16})
+        for name in ("psar_updater_key", "psar_demangle_key"):
+            self.assertFalse(arrays[name] in self.values.values(), name)
         self.assertFalse([name for name in self.values if name.startswith("psar.")])
         used = {recipe["code"] for recipe in self.recipes.values()}
         rows = {int(name.rsplit(".", 1)[1]) for name in self.values
                 if name.startswith("kirk.keyvault.")}
         # The recipes' rows, plus the three the DRM BB MAC and cipher use for PSN
-        # UMD images (amctrl: 0x38, 0x39, 0x63).
-        self.assertEqual(rows, used | {NP_MAC_ROW, NP_CIPHER_ROW, NP_WRAP_ROW})
+        # UMD images (amctrl: 0x38, 0x39, 0x63) and the type-2 MAC's row (#5126).
+        self.assertEqual(rows, used | {NP_MAC_ROW, NP_CIPHER_ROW, NP_WRAP_ROW,
+                                       CONSOLE_MAC_ROW})
         self.assertEqual({name for name in self.values if name.startswith("amctrl.")},
                          set(NP_VALUES))
         self.assertTrue(all(len(self.values[name]) == 16 for name in NP_VALUES))
@@ -2652,6 +2663,730 @@ def build_disc_image(files: dict[str, bytes], *, disc_id: str | None = "TEST9323
     return bytes(image)
 
 
+PSAR_DISC_MEMBER = "PSP_GAME/SYSDIR/UPDATE/DATA.BIN"
+PSAR_TEST_VERSION = b"2.98"
+
+
+def psar_pgfs() -> dict[str, bytes]:
+    from tools.test_font_provisioning import japanese_pgf, korean_pgf, latin_strike_pgf
+
+    return {"jpn0.pgf": japanese_pgf(), "kr0.pgf": korean_pgf(),
+            **{f"ltn{i}.pgf": latin_strike_pgf(f"Nakagawa Test Glyphs {i}", (8 + i) * 64)
+               for i in range(16)}}
+
+
+def psar_font_entries(fonts: dict[str, bytes]) -> list[tuple[bytes, bytes, int]]:
+    return [(b"flash0:/font/" + name.encode("ascii"), zlib.compress(pgf), len(pgf))
+            for name, pgf in fonts.items()]
+
+
+def synthetic_psar(
+    entries: list[tuple[bytes, bytes, int]],
+    *,
+    version: bytes = PSAR_TEST_VERSION,
+    seal: Callable[[bytes], bytes] | None = None,
+) -> tuple[bytes, dict[bytes, tuple[int, int]]]:
+    """Make sequential descriptions and return the exact payload spans."""
+    first = bytearray(0x110)
+    metadata = b"333,Nakagawa synthetic updater," + version
+    first[0x10:0x10 + len(metadata)] = metadata
+    second = bytes(0x70)
+    struct.pack_into("<I", first, 0x90, len(second))
+    psar = bytearray(b"PSAR\x02" + bytes(11))
+    if seal is None:
+        seal = bytes
+    psar += seal(bytes(first)) + seal(second)
+    spans = {}
+    for name, payload, expanded_size in entries:
+        encoded = seal(payload) if expanded_size else payload
+        record = bytearray(0x110)
+        assert 0 < len(name) < 0xFC
+        record[4:4 + len(name)] = name
+        struct.pack_into("<II", record, 0x104, len(encoded), expanded_size)
+        psar += seal(bytes(record))
+        start = len(psar)
+        psar += encoded
+        spans[name] = (start, len(psar))
+    struct.pack_into("<I", psar, 8, len(psar))
+    return bytes(psar), spans
+
+
+def wrap_psar(psar: bytes) -> bytes:
+    return build_pbp(build_sfo({"DISC_ID": "MSTKUPDATE", "CATEGORY": "MG"}), b"", psar)
+
+
+def psar_sealer(*, type1: bool) -> Callable[[bytes], bytes]:
+    """Seal project-authored records using the carried PSAR keys in memory."""
+    arrays, _, _ = builtin_table()
+    row = arrays["keyvault_51"]
+    recipe = aes_cbc_decrypt(row, arrays["psar_updater_key"])
+
+    def seal(payload: bytes) -> bytes:
+        prx = seal_type01_psp(
+            payload, 0x0E000000, recipe, arrays["kirk1_key"], row,
+            type1=type1, elf_size=len(payload),
+        )
+        return prx[:0x20] + aes_cbc_encrypt(arrays["psar_demangle_key"], prx[0x20:0x150]) + prx[0x150:]
+
+    return seal
+
+
+@unittest.skipUnless(CC, "TOOLCHAIN_MISSING: no C compiler on PATH")
+class TestPsarFonts(unittest.TestCase):
+    exe: ClassVar[Path]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.exe = build_tool()
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="nk_psar_fonts_")
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        self.data = self.folder / "data"
+
+    def run_fonts(self, psar: bytes, *, disc=False, wrapped=True, tool=None, env=None):
+        update_data = wrap_psar(psar) if wrapped else psar
+        return self.run_input(update_data, disc=disc, tool=tool, env=env)
+
+    def run_input(self, update_data: bytes, *, disc=False, tool=None, env=None):
+        if disc:
+            input_path = self.folder / "game.iso"
+            input_path.write_bytes(build_disc_image({PSAR_DISC_MEMBER: update_data}))
+        else:
+            input_path = self.folder / "EBOOT.PBP"
+            input_path.write_bytes(update_data)
+        return run_bounded(
+            [str(tool or self.exe), "psar-fonts", "--iso" if disc else "--in", str(input_path),
+             "--user-data-root", str(self.data)],
+            env=env, capture_output=True, text=True,
+        )
+
+    def assert_result(self, result, status: str, ok=False):
+        output = result.stderr + result.stdout
+        self.assertEqual(result.returncode == 0, ok, output)
+        self.assertIn(status, output)
+
+    def assert_fonts(self, fonts: dict[str, bytes], *, version: bytes = PSAR_TEST_VERSION):
+        firmware = self.data / "firmware" / version.decode("ascii") / "flash0" / "font"
+        self.assertEqual({f.name: f.read_bytes() for f in firmware.iterdir()}, fonts)
+        cache = self.data / "fonts" / "v2"
+        manifest = json.loads((cache / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["schema_version"], 2)
+        entries = manifest["files"] | manifest["latin_indices"]
+        cached_names = {"jpn0.pgf": "nkjpn.pgf", "kr0.pgf": "nkkr.pgf"}
+        expected = {cached_names.get(name, name): pgf for name, pgf in fonts.items()}
+        self.assertEqual(set(entries), set(expected))
+        for name, pgf in expected.items():
+            self.assertEqual((cache / name).read_bytes(), pgf)
+            self.assertEqual(entries[name]["size"], len(pgf))
+            self.assertEqual(entries[name]["sha256"], hashlib.sha256(pgf).hexdigest())
+
+    def test_loose_updater_imports_exactly_the_18_fonts(self):
+        fonts = psar_pgfs()
+        non_font = [(b"flash0:/font/license.txt", b"ignored", 100)]
+        psar, _ = synthetic_psar(psar_font_entries(fonts) + non_font)
+        result = self.run_fonts(psar)
+        self.assert_result(result, "PSAR_FONT_OK", ok=True)
+        self.assertIn("18 of 18", result.stderr + result.stdout)
+        self.assert_fonts(fonts)
+
+    def test_encrypted_updaters_use_only_carried_psar_keys(self):
+        fonts = psar_pgfs()
+        for type1 in (False, True):
+            with self.subTest(type1=type1):
+                self.data = self.folder / f"type{int(type1)}"
+                psar, spans = synthetic_psar(psar_font_entries(fonts), seal=psar_sealer(type1=type1))
+                self.assert_result(self.run_fonts(psar), "PSAR_FONT_OK", ok=True)
+                self.assert_fonts(fonts)
+                encrypted_data = bytearray(psar)
+                first, _ = spans[b"flash0:/font/ltn0.pgf"]
+                encrypted_data[first + 0x150] ^= 1
+                self.data = self.folder / f"corrupt_type{int(type1)}"
+                self.assert_result(self.run_fonts(bytes(encrypted_data)), "PSAR_FONT_DECODE")
+                self.assertFalse((self.data / "fonts").exists())
+
+    def test_revision_three_with_direct_paths_obeys_the_declared_end(self):
+        fonts = {"kr0.pgf": psar_pgfs()["kr0.pgf"]}
+        archive, _ = synthetic_psar(psar_font_entries(fonts))
+        revision_three = archive[:4] + bytes([3]) + archive[5:]
+        self.assert_result(self.run_fonts(revision_three + bytes(16)), "PSAR_FONT_PARTIAL", ok=True)
+        self.assert_fonts(fonts)
+        self.assert_result(self.run_fonts(revision_three + bytes(17)), "PSAR_FONT_FORMAT")
+
+    def test_disc_updater_has_separate_bare_and_pbp_inputs(self):
+        fonts = {"jpn0.pgf": psar_pgfs()["jpn0.pgf"]}
+        psar, _ = synthetic_psar(psar_font_entries(fonts))
+        for wrapped in (False, True):
+            with self.subTest(wrapped=wrapped):
+                self.data = self.folder / f"disc_{wrapped}"
+                self.assert_result(self.run_fonts(psar, disc=True, wrapped=wrapped),
+                                   "PSAR_FONT_PARTIAL", ok=True)
+                self.assert_fonts(fonts)
+
+    def test_disc_rejects_malformed_records_and_mismatched_extent_copies(self):
+        archive, _ = synthetic_psar(psar_font_entries({"kr0.pgf": psar_pgfs()["kr0.pgf"]}))
+        image = build_disc_image({PSAR_DISC_MEMBER: wrap_psar(archive)})
+        root = 16 * NP_SECTOR + 156
+        directory = image.index(b"UPDATE", 18 * NP_SECTOR) - 33
+        file = image.index(b"DATA.BIN;1") - 33
+        path = self.folder / "bad.iso"
+        for offset in (directory, directory + 32, root + 6, root + 14,
+                       directory + 6, directory + 14, file + 6, file + 14):
+            with self.subTest(offset=offset):
+                bad = bytearray(image)
+                bad[offset] = 33 if offset == directory else 255
+                path.write_bytes(bad)
+                run = run_bounded([str(self.exe), "psar-fonts", "--iso", str(path),
+                                   "--user-data-root", str(self.data)], capture_output=True, text=True)
+                self.assert_result(run, "PSAR_FONT_FORMAT")
+                self.assertFalse(self.data.exists())
+
+    def test_encrypted_extent_allows_the_header_outside_the_payload_cap(self):
+        # Make the full wire extent without sealing 16 MiB in Python. A malformed
+        # authentication code must reach the decoder only at or below the cap.
+        seal = psar_sealer(type1=False)
+        key = builtin_table()[0]["psar_demangle_key"]
+        name = b"flash0:/font/ltn0.pgf"
+        for size, status in ((1 << 24, "PSAR_FONT_DECODE"), ((1 << 24) + 1, "PSAR_FONT_FORMAT")):
+            with self.subTest(size=size):
+                block = seal(bytes(16))
+                header = bytearray(aes_cbc_decrypt(key, block[0x20:0x150]))
+                struct.pack_into("<I", header, 0xb0 - 0x20, size)
+                payload = block[:0x20] + aes_cbc_encrypt(key, header) + bytes(_round16(size))
+                archive, _ = synthetic_psar([(name, b"payload", 512)],
+                                            seal=lambda data, payload=payload: payload if data == b"payload" else seal(data))
+                self.assert_result(self.run_fonts(archive), status)
+                self.assertFalse(self.data.exists())
+
+    def test_updater_at_another_disc_path_is_ignored(self):
+        psar, _ = synthetic_psar(psar_font_entries({"ltn0.pgf": psar_pgfs()["ltn0.pgf"]}))
+        iso = self.folder / "game.iso"
+        iso.write_bytes(build_disc_image({"PSP_GAME/USRDIR/UPDATE/DATA.BIN": psar}))
+        result = run_bounded(
+            [str(self.exe), "psar-fonts", "--iso", str(iso), "--user-data-root", str(self.data)],
+            capture_output=True, text=True,
+        )
+        self.assert_result(result, "PSAR_FONT_NO_UPDATER")
+        self.assertFalse(self.data.exists())
+
+    def test_partial_import_counts_only_valid_fonts(self):
+        fonts = psar_pgfs()
+        included = {"ltn0.pgf": fonts["ltn0.pgf"], "kr0.pgf": fonts["kr0.pgf"]}
+        # One structurally invalid font and one valid PGF with the wrong script for its name.
+        invalid = {"ltn1.pgf": b"not PGF", "jpn0.pgf": fonts["ltn0.pgf"]}
+        psar, _ = synthetic_psar(psar_font_entries(included | invalid))
+        result = self.run_fonts(psar)
+        self.assert_result(result, "PSAR_FONT_PARTIAL", ok=True)
+        self.assertIn("2 of 18", result.stderr + result.stdout)
+        self.assert_fonts(included)
+
+    def test_zero_fonts_reports_a_named_result(self):
+        psar, _ = synthetic_psar([])
+        self.assert_result(self.run_fonts(psar), "PSAR_FONT_NONE")
+        self.assertFalse((self.data / "fonts").exists())
+        self.assertFalse((self.data / "firmware").exists())
+
+    def test_rejects_a_bad_stream_without_publishing_the_earlier_font(self):
+        fonts = psar_pgfs()
+        entries = psar_font_entries({"kr0.pgf": fonts["kr0.pgf"]})
+        pgf = fonts["ltn0.pgf"]
+        stream = zlib.compress(pgf)
+        for payload, size in ((stream[:-1], len(pgf)), (stream + b"x", len(pgf)),
+                              (stream, len(pgf) - 1), (stream, len(pgf) + 1)):
+            with self.subTest(stored=len(payload), declared=size):
+                archive, _ = synthetic_psar(entries + [(b"flash0:/font/ltn0.pgf", payload, size)])
+                self.assert_result(self.run_fonts(archive), "PSAR_FONT_DECODE")
+                self.assertFalse(self.data.exists())
+
+    def test_conflicting_firmware_copy_is_preserved(self):
+        fonts = psar_pgfs()
+        archive, _ = synthetic_psar(psar_font_entries({"kr0.pgf": fonts["kr0.pgf"]}))
+        folder = self.data / "firmware" / PSAR_TEST_VERSION.decode() / "flash0" / "font"
+        folder.mkdir(parents=True)
+        prior = folder / "kr0.pgf"
+        prior.write_bytes(b"previous contents")
+        self.assert_result(self.run_fonts(archive), "PSAR_FONT_FIRMWARE_CONFLICT")
+        self.assertEqual(prior.read_bytes(), b"previous contents")
+        self.assertFalse((self.data / "fonts").exists())
+
+    def test_cache_conflict_leaves_no_lock_or_firmware_tree(self):
+        cache = self.data / "fonts" / "v2"
+        cache.mkdir(parents=True)
+        prior = cache / "ltn0.pgf"
+        prior.write_bytes(b"original")
+        archive, _ = synthetic_psar(psar_font_entries({"ltn0.pgf": psar_pgfs()["ltn0.pgf"]}))
+        self.assert_result(self.run_fonts(archive), "PSAR_FONT_CACHE_CONFLICT")
+        self.assertEqual(os.listdir(cache), [prior.name])
+        self.assertEqual(prior.read_bytes(), b"original")
+        self.assertFalse((self.data / "firmware").exists())
+
+    def test_archive_names_cannot_escape_or_alias_fonts(self):
+        for name in (b"flash0:/font/../ltn0.pgf", b"FLASH0:/FONT/LTN0.PGF",
+                     b"flash0:\\font\\ltn0.pgf", b"flash0:/font/ltn00.pgf",
+                     b"flash0:/font/ltn16.pgf", b"flash0:/font/ltn0.pgf.bak",
+                     b"flash0:/font/ltn0.pgf\0suffix"):
+            with self.subTest(name=name):
+                psar, _ = synthetic_psar([(name, b"bad", 11)])
+                self.assert_result(self.run_fonts(psar), "PSAR_FONT_NAME")
+                self.assertFalse((self.data / "firmware").exists())
+        ltn0 = psar_font_entries({"ltn0.pgf": psar_pgfs()["ltn0.pgf"]})
+        duplicate, _ = synthetic_psar(ltn0 * 2)
+        self.assert_result(self.run_fonts(duplicate), "PSAR_FONT_NAME")
+        self.assertFalse((self.data / "fonts").exists())
+
+    def test_unknown_layouts_and_versions_are_refused(self):
+        for name in (b"00001", b"com:00000", b"01g:00001"):
+            with self.subTest(name=name):
+                psar, _ = synthetic_psar([(name, b"undecipherable", 1024)])
+                self.assert_result(self.run_fonts(psar), "PSAR_FONT_LAYOUT")
+        direct, _ = synthetic_psar([])
+        for revision in (1, 0xFF):
+            with self.subTest(revision=revision):
+                mutated = direct[:4] + bytes([revision]) + direct[5:]
+                for disc in (False, True):
+                    self.assert_version_refusal(self.run_fonts(mutated, disc=disc), None, disc=disc)
+        wrong_pbp = bytearray(wrap_psar(direct))
+        struct.pack_into("<I", wrong_pbp, 4, 0xFFFFFFFF)
+        self.assert_result(self.run_input(bytes(wrong_pbp)), "PSAR_FONT_VERSION")
+        # A newer updater is refused by its own version, from a disc and from a loose file (#5340).
+        for version in ("3.53", "3.90", "4.00", "6.98"):
+            for disc in (False, True):
+                with self.subTest(version=version, disc=disc):
+                    later, _ = synthetic_psar([], version=version.encode("ascii"))
+                    self.assert_version_refusal(self.run_fonts(later, disc=disc), version, disc=disc)
+        # Text that is not a plain version is never repeated back.
+        for unsafe in (b"../../escape", b"6.9x", b"6.x8", b"3./1", b"6x98", b"0.98", b"6.980", b""):
+            with self.subTest(unsafe=unsafe):
+                archive, _ = synthetic_psar([], version=unsafe)
+                for disc in (False, True):
+                    self.assert_version_refusal(self.run_fonts(archive, disc=disc), None, disc=disc)
+        self.assertFalse((self.data / "firmware").exists())
+
+    def assert_version_refusal(self, result, version: str | None, *, disc: bool) -> None:
+        self.assert_result(result, "PSAR_FONT_VERSION")
+        if disc and version:
+            message = (f"This disc's updater (version {version}) is too new to get fonts from. "
+                       "Try a disc with version 3.52 or older.")
+        elif disc:
+            message = ("Nakagawa can't get fonts from this disc's updater. "
+                       "Try a disc with version 3.52 or older.")
+        elif version:
+            message = (f"This updater (version {version}) is too new to get fonts from. "
+                       "Try version 3.52 or older.")
+        else:
+            message = "Nakagawa can't get fonts from this updater. Try version 3.52 or older."
+        self.assertIn(f"PSAR_FONT_VERSION: {message}\n", result.stderr)
+
+    def test_the_last_supported_version_is_read(self):
+        fonts = {"ltn0.pgf": psar_pgfs()["ltn0.pgf"]}
+        psar, _ = synthetic_psar(psar_font_entries(fonts), version=b"3.52")
+        self.assert_result(self.run_fonts(psar), "PSAR_FONT_PARTIAL", ok=True)
+        self.assert_fonts(fonts, version=b"3.52")
+
+    def test_bad_bounds_are_refused_before_output(self):
+        def changed32(data: bytes, offset: int, value: int) -> bytes:
+            changed = bytearray(data)
+            struct.pack_into("<I", changed, offset, value)
+            return bytes(changed)
+
+        fonts = {"ltn0.pgf": psar_pgfs()["ltn0.pgf"]}
+        complete, spans = synthetic_psar(psar_font_entries(fonts))
+        start, _ = spans[b"flash0:/font/ltn0.pgf"]
+        skipped = b"ipl:/psp_nandipl.bin"
+        two_entries, spans = synthetic_psar(
+            [(skipped, bytes(32), 0xFFFFFFFF)] + psar_font_entries(fonts),
+        )
+        skip_start, skip_end = spans[skipped]
+        # The first extent still fits in the file, but encroaches on the next description.
+        overlapping = changed32(two_entries, skip_start - 0x0C, skip_end - skip_start + 4)
+        pbp = wrap_psar(complete)
+        cases = {
+            "truncated_pbp": pbp[:0x26],
+            "pbp_offsets_overlap_header": changed32(pbp, 8, 0x24),
+            "pbp_offsets_nonmonotonic": changed32(pbp, 0x20, len(pbp)),
+            "pbp_offsets_past_file": changed32(pbp, 0x24, len(pbp) + 1),
+            "truncated_psar": wrap_psar(complete[:-1]),
+            "truncated_description": wrap_psar(changed32(complete[:start - 1], 8, start - 1)),
+            "oversized_archive": wrap_psar(changed32(complete, 8, 0xFFFFFFFF)),
+            "oversized_second_record": wrap_psar(changed32(complete, 0x10 + 0x90, 0xFFFFFFFF)),
+            "oversized_payload_extent": wrap_psar(changed32(complete, start - 0x0C, 0xFFFFFFFF)),
+            "payload_overlaps_next_record": wrap_psar(overlapping),
+            "payload_has_impossible_expansion": wrap_psar(changed32(complete, start - 8, 0xFFFFFFFF)),
+            "loose_bare_psar": complete,
+        }
+        for case, malformed in cases.items():
+            with self.subTest(case=case):
+                self.assert_result(self.run_input(malformed), "PSAR_FONT_FORMAT")
+                self.assertFalse((self.data / "firmware").exists())
+                self.assertFalse((self.data / "fonts").exists())
+
+    def test_game_entry_points_still_refuse_the_fonts_updater(self):
+        psar, _ = synthetic_psar(psar_font_entries(psar_pgfs()))
+        pbp, iso, archive, out = (self.folder / name for name in
+                                  ("EBOOT.PBP", "game.iso", "raw.psar", "output"))
+        pbp.write_bytes(wrap_psar(psar))
+        iso.write_bytes(build_disc_image({PSAR_DISC_MEMBER: psar}))
+        archive.write_bytes(psar)
+        for cmd in (["decrypt", "--in", str(archive)],
+                    ["disc-member", "--iso", str(iso), "--member", PSAR_DISC_MEMBER],
+                    ["npumdimg", "--in", str(pbp)]):
+            with self.subTest(entry=cmd[0]):
+                result = run_bounded([str(self.exe), *cmd, "--out", str(out)],
+                                     capture_output=True, text=True)
+                self.assertEqual(result.returncode, 10, result.stdout + result.stderr)
+                self.assert_result(result, "FIRMWARE_OUT_OF_SCOPE")
+                self.assertFalse(out.exists())
+
+    def test_an_existing_cache_file_is_never_overwritten(self):
+        from tools.test_font_provisioning import latin_strike_pgf
+
+        old_fonts = {"ltn0.pgf": psar_pgfs()["ltn0.pgf"]}
+        first, _ = synthetic_psar(psar_font_entries(old_fonts))
+        self.assert_result(self.run_fonts(first), "PSAR_FONT_PARTIAL", ok=True)
+        self.assert_fonts(old_fonts)
+        self.assert_result(self.run_fonts(first), "PSAR_FONT_PARTIAL", ok=True)
+        cache = self.data / "fonts" / "v2"
+        manifest = (cache / "manifest.json").read_bytes()
+        other_fonts = {"ltn0.pgf": latin_strike_pgf("Different synthetic PGF", 8 * 64)}
+        other, _ = synthetic_psar(psar_font_entries(other_fonts), version=b"2.99")
+        self.assert_result(self.run_fonts(other), "PSAR_FONT_CACHE_CONFLICT")
+        self.assertEqual((cache / "manifest.json").read_bytes(), manifest)
+        self.assert_fonts(old_fonts)
+
+    def test_output_refuses_a_link_outside_user_data(self):
+        psar, _ = synthetic_psar(psar_font_entries({"ltn0.pgf": psar_pgfs()["ltn0.pgf"]}))
+        target = self.folder / "outside"
+        target.mkdir()
+        sentinel = target / "existing-file"
+        sentinel.write_bytes(b"keep this")
+        for component in ("fonts", "firmware"):
+            with self.subTest(component=component):
+                self.data = self.folder / f"data-for-{component}"
+                self.data.mkdir()
+                link = self.data / component
+                if os.name == "nt":
+                    import _winapi
+
+                    _winapi.CreateJunction(str(target).replace("/", "\\"), str(link).replace("/", "\\"))
+                    self.addCleanup(link.rmdir)
+                else:
+                    link.symlink_to(target, target_is_directory=True)
+                    self.addCleanup(link.unlink)
+                self.assert_result(self.run_fonts(psar), "PSAR_FONT_WRITE_FAILED")
+                self.assertEqual(os.listdir(target), ["existing-file"])
+                self.assertEqual(sentinel.read_bytes(), b"keep this")
+
+
+@unittest.skipUnless(CC, "TOOLCHAIN_MISSING: no C compiler on PATH")
+class TestPsarFontReadAndPublishBoundaries(unittest.TestCase):
+    """The production CLI built with source-owned read and interruption canaries."""
+
+    exe: ClassVar[Path]
+
+    @classmethod
+    def setUpClass(cls):
+        from tools.nk_core import decrypt_tool
+
+        tmp = tempfile.TemporaryDirectory(prefix="nk_psar_fonts_instrumented_")
+        cls.addClassCleanup(tmp.cleanup)
+        cls.exe = Path(tmp.name) / ("nk_decrypt.exe" if os.name == "nt" else "nk_decrypt")
+        cmd = [str(CC), "-std=c99", "-O2", "-Wall", "-Wextra", "-DNK_PSAR_FONT_TEST",
+               "-I", str(ROOT / "src" / "core")]
+        cmd.extend(str(ROOT / rel) for rel in decrypt_tool.CLI_SOURCES)
+        cls.wrap_dir_rename = sys.platform != "darwin"
+        if cls.wrap_dir_rename:
+            seam = Path(tmp.name) / "nk_psar_dir_rename_seam.c"
+            seam.write_text(
+                '#include <stdlib.h>\n'
+                '#include <string.h>\n'
+                '#include "nk_platform.h"\n'
+                'int __real_nk_rename_noreplace_utf8(const char *from, const char *to);\n'
+                'int __wrap_nk_rename_noreplace_utf8(const char *from, const char *to) {\n'
+                '    const char *mode = getenv("NK_PSAR_NO_DIR_RENAME");\n'
+                '    if (mode && strcmp(mode, "1") == 0 && nk_platform_dir_exists(from)) return -1;\n'
+                '    return __real_nk_rename_noreplace_utf8(from, to);\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            cmd.extend([str(seam), "-Wl,--wrap=nk_rename_noreplace_utf8"])
+        cmd.extend(decrypt_tool.HOST_LIBS)
+        cmd.extend(["-o", str(cls.exe)])
+        built = run_bounded(cmd, timeout=COMPILE_TIMEOUT_S, capture_output=True, text=True)
+        if built.returncode:
+            raise RuntimeError(built.stdout + built.stderr)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="nk_psar_fonts_boundary_")
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        self.data = self.folder / "data"
+
+    def run_pbp(self, pbp: bytes, **env):
+        path = self.folder / "EBOOT.PBP"
+        path.write_bytes(pbp)
+        return run_bounded(
+            [str(self.exe), "psar-fonts", "--in", str(path), "--user-data-root", str(self.data)],
+            env={**os.environ, **env}, capture_output=True, text=True,
+        )
+
+    def test_skipped_payloads_are_never_read_from_the_archive(self):
+        fonts = {"ltn0.pgf": psar_pgfs()["ltn0.pgf"]}
+        skipped = (b"ipl:/psp_nandipl.bin", b"flash0:/kd/kernel.prx",
+                   b"flash0:/vsh/module/vsh.prx", b"flash0:/kd/meimg.img",
+                   b"flash0:/data/other.bin")
+        for seal in (None, psar_sealer(type1=False)):
+            # The declared output sizes and bytes would poison any decompression attempt.
+            archive, spans = synthetic_psar(
+                [(name, b"invalid compressed data", 0xFFFFFFFF) for name in skipped] +
+                psar_font_entries(fonts), seal=seal,
+            )
+            pbp = wrap_psar(archive)
+            archive_offset = struct.unpack_from("<I", pbp, 0x24)[0]
+
+            self.data = self.folder / f"canary-calibration-{seal is not None}"
+            start, end = spans[b"flash0:/font/ltn0.pgf"]
+            blocked = self.run_pbp(pbp, NK_PSAR_FORBID_READ=f"{archive_offset + start}:{archive_offset + end}")
+            self.assertEqual(blocked.returncode, 85, blocked.stdout + blocked.stderr)
+            self.assertFalse((self.data / "fonts").exists())
+
+            for index, name in enumerate(skipped):
+                with self.subTest(encrypted=seal is not None, skipped=name):
+                    self.data = self.folder / f"skipped-{seal is not None}-{index}"
+                    start, end = spans[name]
+                    run = self.run_pbp(pbp, NK_PSAR_FORBID_READ=f"{archive_offset + start}:{archive_offset + end}")
+                    self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                    self.assertIn("PSAR_FONT_PARTIAL", run.stdout + run.stderr)
+                    cache = self.data / "fonts" / "v2"
+                    self.assertEqual((cache / "ltn0.pgf").read_bytes(), fonts["ltn0.pgf"])
+
+    def test_failures_before_commit_restore_the_old_cache(self):
+        pgfs = psar_pgfs()
+        first, _ = synthetic_psar(psar_font_entries({"ltn0.pgf": pgfs["ltn0.pgf"]}))
+        second, _ = synthetic_psar(psar_font_entries({f"ltn{i}.pgf": pgfs[f"ltn{i}.pgf"]
+                                                      for i in range(3)}), version=b"2.99")
+        self.assertEqual(self.run_pbp(wrap_psar(first)).returncode, 0)
+        cache = self.data / "fonts" / "v2"
+        prior = {p.name: p.read_bytes() for p in cache.iterdir()}
+        for point in ("file-sync", "journal-write", "journal-sync", "ltn1.pgf", "ltn2.pgf",
+                      "cache-sync", "manifest-rename"):
+            with self.subTest(point=point):
+                run = self.run_pbp(wrap_psar(second), NK_PSAR_FAIL=point)
+                self.assertEqual(run.returncode, 1, run.stderr)
+                self.assertIn("PSAR_FONT_WRITE_FAILED", run.stderr)
+                self.assertIn("import count=0", run.stderr)
+                self.assertEqual({p.name: p.read_bytes() for p in cache.iterdir()}, prior)
+                self.assertFalse((self.data / "firmware" / "2.99").exists())
+
+    def test_failed_first_import_leaves_no_live_folders(self):
+        archive, _ = synthetic_psar(psar_font_entries({"jpn0.pgf": psar_pgfs()["jpn0.pgf"]}))
+        for point in ("lock", "source-sync", "manifest-file-sync", "journal-rename", "manifest-rename"):
+            with self.subTest(point=point):
+                self.data = self.folder / point
+                run = self.run_pbp(wrap_psar(archive), NK_PSAR_FAIL=point)
+                self.assertEqual(run.returncode, 1, run.stderr)
+                self.assertIn("PSAR_FONT_WRITE_FAILED", run.stderr)
+                self.assertIn("import count=0", run.stderr)
+                self.assertEqual(os.listdir(self.data), [])
+
+    def test_rollback_failure_is_named_and_recoverable(self):
+        archive, _ = synthetic_psar(psar_font_entries({"jpn0.pgf": psar_pgfs()["jpn0.pgf"]}))
+        run = self.run_pbp(wrap_psar(archive), NK_PSAR_FAIL="manifest-rename", NK_PSAR_FAIL_ALSO="rollback")
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertIn("PSAR_FONT_RECOVERY_REQUIRED", run.stderr)
+        self.assertIn("import count=0", run.stderr)
+        cache = self.data / "fonts" / "v2"
+        self.assertFalse((cache / "manifest.json").exists())
+        self.assertTrue((cache / ".psar-fonts-pending").is_file())
+        self.assertFalse((self.data / "firmware").exists())
+        retry = self.run_pbp(wrap_psar(archive))
+        self.assertIn("PSAR_FONT_PARTIAL", retry.stderr)
+        self.assertIn("import count=1", retry.stderr)
+        self.assertFalse((cache / ".psar-fonts-pending").exists())
+
+    def test_failures_after_commit_report_the_live_count(self):
+        from tools.nk_core.fonts import inspect_font_cache
+
+        archive, _ = synthetic_psar(psar_font_entries(psar_pgfs()))
+        for point in ("manifest-sync", "firmware-mkdir", "firmware-rename", "firmware-sync",
+                      "journal-remove", "stage-remove"):
+            with self.subTest(point=point):
+                self.data = self.folder / point
+                run = self.run_pbp(wrap_psar(archive), NK_PSAR_FAIL=point)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIn("PSAR_FONT_INSTALLED_WITH_WARNING", run.stderr)
+                self.assertIn("import count=18", run.stderr)
+                self.assertIn("18 of 18", run.stderr)
+                self.assertEqual(inspect_font_cache(self.data)[0], "OK")
+                cache = self.data / "fonts" / "v2"
+                manifest = json.loads((cache / "manifest.json").read_bytes())
+                self.assertEqual(len(manifest["files"] | manifest["latin_indices"]), 18)
+                self.assertEqual(len(list(self.data.glob("firmware/*/flash0/font/*.pgf"))),
+                                 0 if point in ("firmware-mkdir", "firmware-rename") else 18)
+                retry = self.run_pbp(wrap_psar(archive))
+                self.assertIn("PSAR_FONT_OK", retry.stderr)
+                self.assertEqual(len(list(self.data.glob("firmware/*/flash0/font/*.pgf"))), 18)
+        self.data = self.folder / "two-warnings"
+        run = self.run_pbp(wrap_psar(archive), NK_PSAR_FAIL="firmware-rename", NK_PSAR_FAIL_ALSO="stage-remove")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("Retry to save the firmware copy", run.stderr)
+        self.assertIn("Could not remove the temporary font folder", run.stderr)
+
+    def test_interrupted_files_do_not_block_a_different_import(self):
+        from tools.nk_core.fonts import inspect_font_cache
+        from tools.test_font_provisioning import latin_strike_pgf
+
+        pgfs = psar_pgfs()
+        first, _ = synthetic_psar(psar_font_entries({"ltn0.pgf": pgfs["ltn0.pgf"]}))
+        second, _ = synthetic_psar(psar_font_entries({"ltn1.pgf": pgfs["ltn1.pgf"],
+                                                      "kr0.pgf": pgfs["kr0.pgf"]}), version=b"2.99")
+        other = latin_strike_pgf("Different synthetic PGF", 9 * 64)
+        retry, _ = synthetic_psar(psar_font_entries({"ltn1.pgf": other}), version=b"2.99")
+        for point in ("ltn1.pgf", "manifest-rename", "manifest-sync"):
+            with self.subTest(point=point):
+                self.data = self.folder / point
+                self.assertEqual(self.run_pbp(wrap_psar(first)).returncode, 0)
+                cache = self.data / "fonts" / "v2"
+                manifest = cache / "manifest.json"
+                prior = manifest.read_bytes()
+                run = self.run_pbp(wrap_psar(second), NK_PSAR_INTERRUPT=point)
+                self.assertEqual(run.returncode, 86, run.stderr)
+                self.assertFalse((self.data / "firmware" / "2.99").exists())
+                self.assertTrue((cache / ".psar-fonts-pending").is_file())
+                self.assertEqual((cache / "nkkr.pgf").read_bytes(), pgfs["kr0.pgf"])
+                self.assertEqual(inspect_font_cache(self.data)[0], "OK")
+                if point == "manifest-sync":
+                    self.assertNotEqual(manifest.read_bytes(), prior)
+                    run = self.run_pbp(wrap_psar(retry))
+                    self.assertIn("PSAR_FONT_CACHE_CONFLICT", run.stderr)
+                    self.assertEqual((cache / "ltn1.pgf").read_bytes(), pgfs["ltn1.pgf"])
+                    self.assertEqual(self.run_pbp(wrap_psar(second)).returncode, 0)
+                else:
+                    self.assertEqual(manifest.read_bytes(), prior)
+                    run = self.run_pbp(wrap_psar(retry))
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertEqual((cache / "ltn1.pgf").read_bytes(), other)
+                    self.assertFalse((cache / "nkkr.pgf").exists())
+                    self.assertIn(pgfs["kr0.pgf"], [p.read_bytes() for p in
+                                                   self.data.glob(".psar-fonts-*-recovered-*")])
+                self.assertFalse((cache / ".psar-fonts-pending").exists())
+                self.assertEqual((cache / "ltn0.pgf").read_bytes(), pgfs["ltn0.pgf"])
+                self.assertEqual(inspect_font_cache(self.data)[0], "OK")
+
+    def test_interruption_before_manifest_publish_leaves_old_cache_valid(self):
+        from tools.nk_core.fonts import inspect_font_cache
+
+        pgfs = psar_pgfs()
+        first, _ = synthetic_psar(psar_font_entries({"ltn0.pgf": pgfs["ltn0.pgf"]}))
+        result = self.run_pbp(wrap_psar(first))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        cache = self.data / "fonts" / "v2"
+        manifest = cache / "manifest.json"
+        prior = manifest.read_bytes()
+        old_firmware = self.data / "firmware" / PSAR_TEST_VERSION.decode("ascii") / "flash0" / "font"
+        second, _ = synthetic_psar(psar_font_entries({"ltn1.pgf": pgfs["ltn1.pgf"]}), version=b"2.99")
+        interrupted = self.run_pbp(wrap_psar(second), NK_PSAR_INTERRUPT="1")
+        self.assertEqual(interrupted.returncode, 86, interrupted.stdout + interrupted.stderr)
+        self.assertEqual(manifest.read_bytes(), prior)
+        self.assertFalse((self.data / "firmware" / "2.99").exists())
+        self.assertFalse((cache / "ltn1.pgf").exists())
+        self.assertEqual((cache / "ltn0.pgf").read_bytes(), pgfs["ltn0.pgf"])
+        self.assertEqual((old_firmware / "ltn0.pgf").read_bytes(), pgfs["ltn0.pgf"])
+        self.assertEqual(inspect_font_cache(self.data)[0], "OK")
+        resumed = self.run_pbp(wrap_psar(second))
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        entries = json.loads(manifest.read_bytes())["latin_indices"]
+        self.assertEqual(set(entries), {"ltn0.pgf", "ltn1.pgf"})
+        self.assertEqual((cache / "ltn1.pgf").read_bytes(), pgfs["ltn1.pgf"])
+        self.assertEqual(inspect_font_cache(self.data)[0], "OK")
+
+    def test_firmware_directory_fallback_preserves_no_overwrite_and_recovery(self):
+        from tools.nk_core.fonts import inspect_font_cache
+        from tools.test_font_provisioning import latin_strike_pgf
+
+        pgfs = psar_pgfs()
+        archive, _ = synthetic_psar(psar_font_entries(pgfs))
+        pbp = wrap_psar(archive)
+        version = PSAR_TEST_VERSION.decode("ascii")
+        no_dir_env = {"NK_PSAR_NO_DIR_RENAME": "1"} if self.wrap_dir_rename else {
+            "NK_PSAR_FAIL": "firmware-rename-dir-unsupported",
+        }
+
+        # 1. Fresh install succeeds when no-replace rename rejects directories.
+        self.data = self.folder / "fallback-fresh"
+        run = self.run_pbp(pbp, **no_dir_env)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("PSAR_FONT_OK", run.stderr)
+        self.assertIn("import count=18", run.stderr)
+        fw_fonts = self.data / "firmware" / version / "flash0" / "font"
+        self.assertEqual({p.name: p.read_bytes() for p in fw_fonts.iterdir()}, pgfs)
+        self.assertEqual(inspect_font_cache(self.data)[0], "OK")
+
+        # 2. Conflicting destinations are still refused without overwriting or creating cache.
+        for case in ("different-file", "empty-dir", "regular-file"):
+            with self.subTest(conflict=case):
+                self.data = self.folder / f"fallback-conflict-{case}"
+                target = self.data / "firmware" / version / "flash0" / "font"
+                if case == "regular-file":
+                    target.parent.mkdir(parents=True)
+                    target.write_bytes(b"not a directory")
+                else:
+                    target.mkdir(parents=True)
+                    if case == "different-file":
+                        (target / "kr0.pgf").write_bytes(b"previous contents")
+                run = self.run_pbp(pbp, **no_dir_env)
+                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                self.assertIn("PSAR_FONT_FIRMWARE_CONFLICT", run.stderr)
+                self.assertIn("import count=0", run.stderr)
+                self.assertFalse((self.data / "fonts").exists())
+                if case == "regular-file":
+                    self.assertEqual(target.read_bytes(), b"not a directory")
+                elif case == "different-file":
+                    self.assertEqual((target / "kr0.pgf").read_bytes(), b"previous contents")
+
+        # 3. Clean failure mid-move rolls back the new firmware folder so retry finishes cleanly.
+        self.data = self.folder / "fallback-rollback"
+        fail_env = dict(no_dir_env)
+        fail_key = "NK_PSAR_FAIL_ALSO" if "NK_PSAR_FAIL" in fail_env else "NK_PSAR_FAIL"
+        fail_env[fail_key] = "firmware-file-ltn2.pgf"
+        run = self.run_pbp(pbp, **fail_env)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("PSAR_FONT_INSTALLED_WITH_WARNING", run.stderr)
+        self.assertIn("import count=18", run.stderr)
+        self.assertIn("Retry to save the firmware copy", run.stderr)
+        fw_fonts = self.data / "firmware" / version / "flash0" / "font"
+        self.assertFalse(fw_fonts.exists())
+        retry = self.run_pbp(pbp, **no_dir_env)
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertIn("PSAR_FONT_OK", retry.stderr)
+        self.assertEqual({p.name: p.read_bytes() for p in fw_fonts.iterdir()}, pgfs)
+
+        # 4. Hard interruption mid-move leaves an incomplete marker; conflicts stay refused
+        #    and retrying the same updater completes the firmware copy cleanly.
+        self.data = self.folder / "fallback-interrupt"
+        interrupted = self.run_pbp(pbp, **no_dir_env, NK_PSAR_INTERRUPT="firmware-file-ltn2.pgf")
+        self.assertEqual(interrupted.returncode, 86, interrupted.stdout + interrupted.stderr)
+        fw_fonts = self.data / "firmware" / version / "flash0" / "font"
+        self.assertTrue((fw_fonts / ".psar-fonts-incomplete").is_file())
+        self.assertEqual((fw_fonts / "ltn1.pgf").read_bytes(), pgfs["ltn1.pgf"])
+        self.assertFalse((fw_fonts / "ltn2.pgf").exists())
+
+        other_ltn1 = latin_strike_pgf("Different fallback PGF", 9 * 64)
+        conflicting, _ = synthetic_psar(psar_font_entries({"ltn1.pgf": other_ltn1}))
+        refused = self.run_pbp(wrap_psar(conflicting), **no_dir_env)
+        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+        self.assertIn("PSAR_FONT_FIRMWARE_CONFLICT", refused.stderr)
+        self.assertEqual((fw_fonts / "ltn1.pgf").read_bytes(), pgfs["ltn1.pgf"])
+
+        resumed = self.run_pbp(pbp, **no_dir_env)
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        self.assertIn("PSAR_FONT_OK", resumed.stderr)
+        self.assertIn("import count=18", resumed.stderr)
+        self.assertEqual({p.name: p.read_bytes() for p in fw_fonts.iterdir()}, pgfs)
+        self.assertFalse((self.data / "fonts" / "v2" / ".psar-fonts-pending").exists())
+        self.assertEqual(inspect_font_cache(self.data)[0], "OK")
+
+
 def sce_wrap(container: bytes) -> bytes:
     """The ``~SCE`` outer header the disc libraries carry: its size at +4, then the module."""
     return b"~SCE" + struct.pack("<I", 0x40) + bytes(0x38) + container
@@ -3517,7 +4252,7 @@ class TestAmctrlAndLzrcBounds(unittest.TestCase):
             self.assertTrue(lines[name].startswith("CONTEXT_REQUIRED "), lines[name])
             self.assertIn("fuse ID", lines[name])
             self.assertIn("never uses a default", lines[name])
-        self.assertEqual(lines["mac1"], "UNSUPPORTED_SCHEME")
+        self.assertEqual(lines["mac1"], "VALIDATED_DECRYPTED")
         self.assertEqual(lines["encrypt"], "UNSUPPORTED_SCHEME")
 
     def test_malformed_lzrc_streams_stay_inside_the_buffer(self):
@@ -3623,6 +4358,301 @@ int main(void) {
         self.assertEqual(got["exact"], "100")
         self.assertEqual(got["short_input"], "-1")
         self.assertEqual(got["short_output"], "-1")
+
+
+
+# ---------------------------------------------------------------------------
+# Console-bound DRM BB (#5126): MAC and cipher type 2 with the player's own Fuse ID.
+# ---------------------------------------------------------------------------
+
+CONSOLE_MAC_ROW = 0x3A  # DRM BB MAC type 2
+NK_CONSOLE_NAME = "console_fuse_id.json"  # NK_CONSOLE_FILE_NAME in nk_psp_keystore.h
+
+
+def _synthetic(label: str, n: int) -> bytes:
+    """A made-up value for one test entry, the same on every run (no real key or console)."""
+    return hashlib.sha256(b"nk5126 synthetic " + label.encode("ascii")).digest()[:n]
+
+
+
+def per_console_key(seed_key: bytes, fuse_id: bytes) -> bytes:
+    """KIRK's seed-1 key (commands 5 and 8) from a Fuse ID, written from psdevwiki's
+    key-mesh description: the Fuse ID twice, encrypted and decrypted three times under
+    the seed key; three rounds of three encryptions under the first make the mesh; the
+    key is the mesh's second block encrypted under its third."""
+    sub1 = sub2 = fuse_id * 2
+    for _ in range(3):
+        sub1 = aes_ecb_encrypt(seed_key, sub1)
+        sub2 = _decrypt_block(seed_key, sub2)
+    mesh = []
+    for _ in range(3):
+        for _ in range(3):
+            sub2 = aes_ecb_encrypt(sub1, sub2)
+        mesh.append(sub2)
+    return aes_ecb_encrypt(mesh[2], mesh[1])
+
+
+def console_bb_mac(values: dict, fuse_id: bytes, message: bytes, vkey: bytes) -> bytes:
+    """The type-2 DRM BB MAC: AES-CMAC under row 0x3A, the amctrl constant, a pass
+    under the console's own key and one under the row, then the version key."""
+    row = values[f"kirk.keyvault.{CONSOLE_MAC_ROW}"]
+    mac = _xor(aes_cmac(row, message), values["amctrl.loc_1CD4"])
+    mac = aes_ecb_encrypt(row, aes_ecb_encrypt(per_console_key(values["kirk.cmd16.key"],
+                                                               fuse_id), mac))
+    return aes_ecb_encrypt(row, _xor(mac, vkey))
+
+
+def console_bb_crypt(values: dict, fuse_id: bytes, header_key: bytes, vkey: bytes,
+                     seed: int, data: bytes) -> bytes:
+    """The type-2 DRM BB cipher (its own inverse): counter blocks from a base the
+    console's own key unwraps, each decrypted under row 0x63 and XORed with the
+    counter block before it (zero before counter 1)."""
+    pc = per_console_key(values["kirk.cmd16.key"], fuse_id)
+    base = _xor(_decrypt_block(pc, _xor(_xor(header_key, vkey), values["amctrl.loc_1CF4"])),
+                values["amctrl.loc_1CE4"])
+    wrap = values[f"kirk.keyvault.{NP_WRAP_ROW}"]
+    out = bytearray()
+    counter = seed + 1
+    while len(out) < len(data):
+        block = base[:12] + struct.pack("<I", counter)
+        previous = base[:12] + struct.pack("<I", counter - 1) if counter > 1 else bytes(16)
+        out += _xor(_decrypt_block(wrap, block), previous)
+        counter += 1
+    return _xor(data, bytes(out[:len(data)]))
+
+
+_CONSOLE_HARNESS_C = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "nk_psp_amctrl.h"
+#include "nk_psp_keystore.h"
+
+static const unsigned char message[] = {@MESSAGE@};
+static const unsigned char tag[] = {@TAG@};
+static const unsigned char vkey[16] = {@VKEY@};
+static const unsigned char header_key[16] = {@HKEY@};
+static const unsigned char cipher[] = {@CIPHER@};
+static const unsigned char clear[] = {@CLEAR@};
+static const unsigned int seed = @SEED@;
+
+/* One line per step: a name, the named result and the boundary's message. */
+static void line(const char *name, int rc, const NkPspCtx *ctx) {
+    printf("%s %s %s\n", name, nk_psp_status_name(rc), ctx->message);
+}
+
+int main(int argc, char **argv) {
+    NkKeystore *ks = nk_keystore_create();
+    NkPspCtx ctx;
+    MAC_KEY mac;
+    CIPHER_KEY ck;
+    char err[256];
+    unsigned char got[16], data[sizeof(cipher)];
+    int rc;
+    if (argc != 3 || ks == NULL) return 2;
+    rc = nk_keystore_load_file(ks, argv[1], err, sizeof(err));
+    printf("keys %s\n", nk_psp_status_name(rc));
+    rc = nk_keystore_load_console_file(ks, argv[2], err, sizeof(err));
+    printf("console %d %s\n", rc, err);
+
+    nk_psp_ctx_init(&ctx, ks);
+    rc = sceDrmBBMacInit(&ctx, &mac, 2);
+    if (!rc) rc = sceDrmBBMacUpdate(&ctx, &mac, message, (int)sizeof(message));
+    if (!rc) rc = sceDrmBBMacFinal2(&ctx, &mac, tag, vkey);
+    line("mac2", rc, &ctx);
+
+    nk_psp_ctx_init(&ctx, ks);
+    memset(got, 0, sizeof(got));
+    rc = sceDrmBBMacInit(&ctx, &mac, 2);
+    if (!rc) rc = sceDrmBBMacUpdate(&ctx, &mac, message, (int)sizeof(message));
+    if (!rc) rc = bbmac_getkey(&ctx, &mac, tag, got);
+    printf("getkey %s %s\n", nk_psp_status_name(rc),
+           !rc && !memcmp(got, vkey, 16) ? "same" : "different");
+
+    nk_psp_ctx_init(&ctx, ks);
+    memcpy(data, cipher, sizeof(data));
+    rc = sceDrmBBCipherInit(&ctx, &ck, 2, 2, header_key, vkey, seed);
+    if (!rc) rc = sceDrmBBCipherUpdate(&ctx, &ck, data, (int)sizeof(data));
+    sceDrmBBCipherFinal(&ck);
+    printf("cipher2 %s %s %s\n", nk_psp_status_name(rc),
+           !rc && !memcmp(data, clear, sizeof(clear)) ? "clear" : "not-clear", ctx.message);
+    nk_keystore_free(ks);
+    return 0;
+}
+"""
+
+
+@unittest.skipUnless(CC, "TOOLCHAIN_MISSING: no C compiler on PATH")
+class TestConsoleBoundDrm(unittest.TestCase):
+    """#5126: console-bound DRM BB (MAC and cipher type 2) decrypts with the player's
+    own Fuse ID from the private console file, and only with it.
+
+    Every value is made up in this test: the keyvault rows, the amctrl constants,
+    KIRK's per-console seed key and the Fuse ID. The data is built by the
+    independent Python reference above, so the C side is checked against it: the
+    right Fuse ID decrypts, a wrong one fails the MAC, a missing one is refused by
+    name, a malformed console file adds nothing, and no output carries the value."""
+
+    tmp: Path
+    values: dict[str, bytes]
+    exe: Path
+
+    FUSE = _synthetic("fuse id", 8)
+    OTHER_FUSE = _synthetic("another console", 8)
+
+    @classmethod
+    def setUpClass(cls):
+        from tools.nk_core import decrypt_tool
+
+        cls.tmp = Path(tempfile.mkdtemp(prefix="nk_psp_console_"))
+        cls.addClassCleanup(shutil.rmtree, cls.tmp, ignore_errors=True)
+        cls.values = {name: _synthetic(name, 16) for name in (
+            "kirk.cmd16.key", f"kirk.keyvault.{CONSOLE_MAC_ROW}",
+            f"kirk.keyvault.{NP_WRAP_ROW}", *NP_VALUES)}
+        cls.message = _synthetic("header", 16) * 6 + b"\x80\x01\x02"
+        cls.vkey = _synthetic("version key", 16)
+        cls.header_key = _synthetic("header key", 16)
+        cls.seed = 3
+        # Two KIRK chunks and a tail: the counter carries across 2 KiB chunks.
+        cls.clear = (b"console-bound " * 200)[:0x900 + 7]
+        cls.cipher = console_bb_crypt(cls.values, cls.FUSE, cls.header_key, cls.vkey,
+                                      cls.seed, cls.clear)
+        cls.tag = console_bb_mac(cls.values, cls.FUSE, cls.message, cls.vkey)
+        source = cls.tmp / "console_harness.c"
+        code = _CONSOLE_HARNESS_C
+        for name, data in (("MESSAGE", cls.message), ("TAG", cls.tag), ("VKEY", cls.vkey),
+                           ("HKEY", cls.header_key), ("CIPHER", cls.cipher),
+                           ("CLEAR", cls.clear)):
+            code = code.replace(f"@{name}@", _c_bytes(data))
+        source.write_text(code.replace("@SEED@", str(cls.seed)), encoding="utf-8")
+        cls.exe = cls.tmp / "console_harness.exe"
+        cmd = [CC, "-std=c99", "-O2", "-Wall", "-Wextra", "-I", str(ROOT / "src" / "core"),
+               str(source)]
+        cmd.extend(str(ROOT / rel) for rel in decrypt_tool.SOURCES
+                   if not rel.endswith("nk_decrypt_main.c"))
+        cmd.extend(["-o", str(cls.exe)])
+        proc = run_bounded(cmd, timeout=COMPILE_TIMEOUT_S, capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    def _keys(self, name: str, *, drop: str = "") -> Path:
+        path = self.tmp / f"{name}.keys.json"
+        write_keyfile(path, {key: value.hex() for key, value in self.values.items()
+                             if key != drop})
+        return path
+
+    def _console(self, name: str, text: "str | None") -> Path:
+        path = require_scratch_path(self.tmp / f"{name}.{NK_CONSOLE_NAME}")
+        if text is not None:
+            path.write_text(text, encoding="utf-8")
+        return path
+
+    def _console_entries(self, name: str, entries: dict) -> Path:
+        return self._console(name, json.dumps(
+            {"format": "nakagawa-psp-keystore-1", "entries": entries}))
+
+    def _run(self, keys: Path, console: Path) -> dict[str, str]:
+        out = run_bounded([str(self.exe), str(keys), str(console)],
+                          capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        # The value never leaves the private file: not in any message, in either case,
+        # whatever happened.
+        for fuse in (self.FUSE, self.OTHER_FUSE):
+            for text in (fuse.hex(), fuse.hex().upper()):
+                self.assertNotIn(text, out.stdout + out.stderr)
+        self.assertEqual(out.stderr, "")
+        return dict(line.split(" ", 1) for line in out.stdout.splitlines())
+
+    def test_the_right_fuse_id_decrypts(self):
+        got = self._run(self._keys("right"),
+                        self._console_entries("right", {"console.fuse_id": self.FUSE.hex()}))
+        self.assertEqual(got["keys"], "VALIDATED_DECRYPTED")
+        self.assertEqual(got["console"].strip(), "0")
+        self.assertEqual(got["mac2"].strip(), "VALIDATED_DECRYPTED")
+        self.assertEqual(got["getkey"], "VALIDATED_DECRYPTED same")
+        self.assertTrue(got["cipher2"].startswith("VALIDATED_DECRYPTED clear"), got["cipher2"])
+
+    def test_upper_case_hex_is_the_same_value(self):
+        got = self._run(self._keys("upper"), self._console_entries(
+            "upper", {"console.fuse_id": self.FUSE.hex().upper()}))
+        self.assertEqual(got["mac2"].strip(), "VALIDATED_DECRYPTED")
+
+    def test_a_wrong_fuse_id_fails_the_mac_and_does_not_decrypt(self):
+        got = self._run(self._keys("wrong"), self._console_entries(
+            "wrong", {"console.fuse_id": self.OTHER_FUSE.hex()}))
+        self.assertEqual(got["console"].strip(), "0")
+        self.assertTrue(got["mac2"].startswith("INTEGRITY_FAILURE "), got["mac2"])
+        self.assertTrue(got["cipher2"].startswith("VALIDATED_DECRYPTED not-clear"),
+                        got["cipher2"])
+
+    def test_no_console_file_is_refused_by_name_and_says_where_it_goes(self):
+        got = self._run(self._keys("absent"), self._console("absent", None))
+        self.assertEqual(got["console"].strip(), "1")
+        for name in ("mac2", "cipher2"):
+            self.assertTrue(got[name].startswith("CONTEXT_REQUIRED "), got[name])
+            self.assertIn("fuse ID", got[name])
+            self.assertIn("never uses a default", got[name])
+            self.assertIn(f"keys/{NK_CONSOLE_NAME}", got[name])
+        self.assertTrue(got["getkey"].startswith("CONTEXT_REQUIRED "), got["getkey"])
+
+    def test_the_seed_key_and_the_mac_row_are_named_when_missing(self):
+        console = self._console_entries("named", {"console.fuse_id": self.FUSE.hex()})
+        got = self._run(self._keys("no_seed", drop="kirk.cmd16.key"), console)
+        self.assertTrue(got["mac2"].startswith("KEY_REQUIRED "), got["mac2"])
+        self.assertIn("kirk.cmd16.key", got["mac2"])
+        row = f"kirk.keyvault.{CONSOLE_MAC_ROW}"
+        got = self._run(self._keys("no_row", drop=row), console)
+        self.assertTrue(got["mac2"].startswith("KEY_REQUIRED "), got["mac2"])
+        self.assertIn(row, got["mac2"])
+
+    def test_a_malformed_console_file_adds_nothing(self):
+        fuse = self.FUSE.hex()
+        cases = {
+            "short": {"console.fuse_id": fuse[:14]},
+            "long": {"console.fuse_id": fuse + "00"},
+            "not_hex": {"console.fuse_id": "zz" + fuse[2:]},
+            "number": {"console.fuse_id": int(fuse, 16)},
+            # A key file cannot ride in as a console file: any other entry is refused.
+            "key_entry": {"console.fuse_id": fuse,
+                          f"kirk.keyvault.{CONSOLE_MAC_ROW}": self.values[
+                              f"kirk.keyvault.{CONSOLE_MAC_ROW}"].hex()},
+            # The value typed where a name goes is not quoted back.
+            "value_as_name": {fuse: fuse},
+        }
+        paths = {name: self._console_entries(name, entries) for name, entries in cases.items()}
+        paths["wrong_format"] = self._console("wrong_format", json.dumps(
+            {"format": "nakagawa-console-0", "entries": {"console.fuse_id": fuse}}))
+        paths["not_json"] = self._console("not_json", "console.fuse_id = " + fuse)
+        paths["empty"] = self._console("empty", "")
+        keys = self._keys("malformed")
+        for name, path in paths.items():
+            with self.subTest(name=name):
+                got = self._run(keys, path)
+                code, _, message = got["console"].partition(" ")
+                self.assertEqual(code, "-4", got["console"])
+                self.assertIn("console file is not valid", message)
+                self.assertNotIn(str(path), message)
+                self.assertTrue(got["mac2"].startswith("CONTEXT_REQUIRED "), got["mac2"])
+                self.assertTrue(got["cipher2"].startswith("CONTEXT_REQUIRED "), got["cipher2"])
+
+    def test_the_built_in_tables_carry_no_console_value(self):
+        _, _, extra = builtin_table()
+        self.assertFalse([name for name in extra["values"] if name.startswith("console.")])
+        # The two values the per-console route needs are carried: KIRK's seed key and
+        # the type-2 MAC row (PPSSPP v2.0's kirk_engine.c).
+        self.assertEqual(len(extra["values"]["kirk.cmd16.key"]), 16)
+        self.assertEqual(len(extra["values"][f"kirk.keyvault.{CONSOLE_MAC_ROW}"]), 16)
+
+    def test_a_second_console_value_is_refused_not_merged(self):
+        # One console value per store: a second console file is refused, not merged.
+        console = self._console_entries("twice", {"console.fuse_id": self.FUSE.hex()})
+        keys = self.tmp / "twice.keys.json"
+        write_keyfile(keys, {**{key: value.hex() for key, value in self.values.items()},
+                             "console.fuse_id": self.OTHER_FUSE.hex()})
+        got = self._run(keys, console)
+        code, _, message = got["console"].partition(" ")
+        self.assertEqual(code, "-4", got["console"])
+        self.assertIn("already loaded", message)
 
 
 if __name__ == "__main__":

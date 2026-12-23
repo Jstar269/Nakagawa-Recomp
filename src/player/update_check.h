@@ -20,13 +20,17 @@
  * or invalid signature fails closed, and so does a build without both keys: it
  * still checks for updates but offers only the release page. Install only
  * unpacks the verified ZIP into a new folder; it never replaces the running
- * version and never touches the user's data, which lives in the per-user data
- * folders, not in the install folder.
+ * version and never touches the user's data. A new version finds data in the
+ * per-user data folders on its own. In portable mode the data is in the install
+ * folder (bin\data), and under --user-data-root it is in that folder, so the
+ * Updates page names the folder and the step to take instead (#4583). A portable
+ * copy's new version is unpacked beside it, never inside the data folder the
+ * player then copies into it (nk_update_portable_install_folder).
  *
  * Every network call goes through a PackageHttpOpen transport (package_builder.h):
- * NULL selects the native WinHTTP one, and tests pass their own, so no test
- * touches the internet. Nothing here starts a thread; the player runs these
- * calls on its own worker. */
+ * NULL selects the native one (WinHTTP on Windows, the system's libcurl on Linux, none
+ * elsewhere), and tests pass their own, so no test touches the internet. Nothing here
+ * starts a thread; the player runs these calls on its own worker. */
 
 #ifndef NAKAGAWA_UPDATE_CHECK_H
 #define NAKAGAWA_UPDATE_CHECK_H
@@ -45,8 +49,12 @@ extern "C" {
    use" table in docs/SETUP.md; tools/test_prereq_fetcher.py holds the list). */
 #define NK_UPDATE_REPOSITORY "Jstar269/nakagawa-recomp"
 #define NK_UPDATE_API_HOSTS "api.github.com"
+/* GitHub's "latest release": the single full release selected as Latest on GitHub.
+   Nightlies (pre-releases) cannot push it out of the answer, as they could out of a list
+   of the ten newest (#5102). It answers 404 while the
+   repository has no full release. */
 #define NK_UPDATE_RELEASES_URL \
-    "https://api.github.com/repos/" NK_UPDATE_REPOSITORY "/releases?per_page=10"
+    "https://api.github.com/repos/" NK_UPDATE_REPOSITORY "/releases/latest"
 /* Release assets download from github.com, which redirects to GitHub's asset host. */
 #define NK_UPDATE_DOWNLOAD_HOSTS "github.com;release-assets.githubusercontent.com"
 /* GitHub treats owner and repository names as case-insensitive, and its answers use the
@@ -81,10 +89,50 @@ bool nk_semver_parse(const char *text, NkSemver *out);
 /* <0, 0 or >0 as a has lower, equal or higher precedence than b. */
 int nk_semver_compare(const NkSemver *a, const NkSemver *b);
 
+/* True when one of version's dot-separated pre-release identifiers is an eight-digit date
+   (YYYYMMDD, month 01-12, day 01-31), as in a Nightly's name "0.1.1-20261225". */
+bool nk_semver_is_date_stamped(const NkSemver *version);
+
+/* Which release file a player downloads and which releases count for it (#5102). Each
+   release carries one file per platform, named as tools/stage_install.py names them; a
+   platform without one is offered the release page only. */
+typedef enum {
+    NK_UPDATE_PLATFORM_NONE = 0,       /* no release file (Linux arm64, Android x86_64, ...) */
+    NK_UPDATE_PLATFORM_WINDOWS_X64,    /* nakagawa-recomp-<version>-windows-x64.zip */
+    NK_UPDATE_PLATFORM_LINUX_X64,      /* nakagawa-recomp-<version>-linux-x64.tar.gz */
+    NK_UPDATE_PLATFORM_ANDROID_ARM64   /* nakagawa-recomp-<version>-android-arm64.apk */
+} NkUpdatePlatform;
+
+typedef enum {
+    /* Full releases only, as decided on #5102: Early Releases are full GitHub releases and
+       Nightlies are pre-releases in the same repository, so a release GitHub marks
+       "prerelease" is skipped, and so is a date-stamped version (nk_semver_is_date_stamped),
+       a Nightly's name, should one be published as a full release. Until a Nightly channel
+       exists every value is read this way, so a stray value never offers a Nightly. */
+    NK_UPDATE_CHANNEL_EARLY_RELEASE = 0
+} NkUpdateChannel;
+
+typedef struct {
+    NkUpdatePlatform platform;
+    NkUpdateChannel channel;
+} NkUpdateTarget;
+
+/* This build's target: the platform it was built for, on the Early Release channel. */
+NkUpdateTarget nk_update_host_target(void);
+
+/* The name of platform's release file for version ("0.0.2"): "nakagawa-recomp-0.0.2-
+   windows-x64.zip". False, with out empty, for NK_UPDATE_PLATFORM_NONE, a version that is
+   not a tag's (NULL, empty, or holding a path), or a name that does not fit. */
+bool nk_update_asset_name(NkUpdatePlatform platform, const char *version, char *out,
+                          size_t out_size);
+
 typedef struct {
     char code[48];
     char title[96];
     char message[512];
+    /* The transport's own words for a request that got no answer (a TLS failure, a timeout),
+       or "": for the developer log, never for the page. */
+    char detail[160];
 } NkUpdateError;
 
 typedef struct {
@@ -95,7 +143,9 @@ typedef struct {
     char page_url[256];       /* the release page on github.com */
     char published[16];       /* "2026-10-28", or "" */
     char notes[480];          /* the first lines of the release notes, as plain text */
-    bool has_zip;             /* the release lists the Windows ZIP */
+    /* The zip_ fields describe the target's release file (nk_update_asset_name), which is
+       the Windows ZIP on Windows; the names stay from when it was the only one. */
+    bool has_zip;             /* the release lists the target's file */
     char zip_name[128];       /* "nakagawa-recomp-0.0.2-windows-x64.zip" */
     char zip_url[512];
     uint64_t zip_size;
@@ -128,11 +178,14 @@ typedef struct {
    (the repository part in any case) followed by a tag. */
 bool nk_update_is_release_page(const char *url);
 
-/* Picks the newest release in a GitHub Releases API answer (a JSON array).
-   Drafts and tags that are not versions are skipped; pre-releases count. Fails
-   closed when a release names a page or an asset outside this repository. */
-bool nk_update_parse_releases(const char *json, size_t length, NkUpdateRelease *newest,
-                              NkUpdateError *error);
+/* Picks the newest release for target (NULL: nk_update_host_target()) in a GitHub
+   Releases API answer (the one release "releases/latest" answers with, or a JSON array of
+   releases), with target's release file. Drafts and tags that are
+   not versions are skipped, and so are the releases target's channel does not take (the
+   Early Release channel: pre-releases and date-stamped versions). Fails closed when a
+   release names a page or an asset outside this repository. */
+bool nk_update_parse_releases(const NkUpdateTarget *target, const char *json, size_t length,
+                              NkUpdateRelease *newest, NkUpdateError *error);
 
 /* Release notes (Markdown) to a few plain sentences: quotes, headings, HTML
    comments, fenced code blocks and formatting are dropped, links keep their text.
@@ -171,27 +224,48 @@ bool nk_update_expected_sha256(const NkUpdateRelease *release, const NkUpdateSig
                                const char *signature_pq_text, size_t signature_pq_length,
                                char out_sha256[65], NkUpdateError *error);
 
-/* Asks GitHub for the release list and compares the newest with current_version. */
-bool nk_update_check(PackageHttpOpen transport, void *transport_context,
-                     const char *current_version, NkUpdateCheckResult *result,
-                     NkUpdateError *error);
+/* Asks GitHub for the latest full release (NK_UPDATE_RELEASES_URL) and compares it, for
+   target (NULL: nk_update_host_target()), with current_version. A NULL transport is the
+   native one: where there is none the check is UPDATE_PLATFORM_UNSUPPORTED, and where the
+   host's HTTPS client is missing (Linux without libcurl) it is UPDATE_TRANSPORT_MISSING. */
+bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
+                     void *transport_context, const char *current_version,
+                     NkUpdateCheckResult *result, NkUpdateError *error);
 
-/* Downloads the release's Windows ZIP into downloads_dir and verifies it: the
-   checksum file and its two signatures first (nk_update_expected_sha256, with
-   keys; NULL asks for nothing and fails with UPDATE_NO_SIGNING_KEY), then
-   the ZIP. On success out_zip_path names the verified file; on any failure nothing
-   is left behind. progress may cancel by returning false. */
+typedef struct {
+    char sha256[65];
+    uint64_t size_bytes;
+} NkUpdateArchiveIdentity;
+
+/* Downloads the release's file for its target (release->zip_name) into downloads_dir and
+   verifies it: the checksum file and its two signatures first (nk_update_expected_sha256,
+   with keys; NULL asks for nothing and fails with UPDATE_NO_SIGNING_KEY), then the file.
+   On success out_zip_path names the verified file and out_identity, if supplied, receives
+   the authenticated digest and checked size. On any failure nothing is left behind.
+   progress may cancel by returning false. */
 bool nk_update_download(PackageHttpOpen transport, void *transport_context,
                         const NkUpdateRelease *release, const NkUpdateSigningKeys *keys,
                         const char *downloads_dir, PackageDownloadContinue progress,
                         void *progress_context, char *out_zip_path, size_t out_zip_path_size,
-                        NkUpdateError *error);
+                        NkUpdateArchiveIdentity *out_identity, NkUpdateError *error);
 
 /* The folder Install unpacks zip_name into: beside the running version's folder
-   when the player runs from a release ZIP's bin folder (exe_dir), otherwise in
-   downloads_dir. The folder is named after the ZIP without ".zip". */
+   when the player runs from a release folder's bin folder (exe_dir: <install>/bin, with
+   the Windows ZIP's START HERE.txt in <install>, or on Linux the SHA256SUMS.txt every
+   release folder holds), otherwise in downloads_dir. The folder is named after the
+   release file without ".zip" (the Windows ZIP) or ".tar.gz" (the Linux archive). */
 bool nk_update_install_folder(const char *exe_dir, const char *downloads_dir,
                               const char *zip_name, char *out, size_t out_size);
+
+/* The folder Install unpacks zip_name into for a portable copy (#4583). Its data is
+   in its own folder (bin\data, #1850) and the downloads folder is inside that data, so
+   a new version unpacked there would sit inside the folder the player is told to copy
+   into it. It goes beside this copy instead: beside the folder that holds bin (the
+   release layout, with or without START HERE.txt), or beside the executable's own
+   folder in any other layout. False, and never the downloads folder, when this copy
+   has no folder beside it (it sits at a drive root) or the path does not fit. */
+bool nk_update_portable_install_folder(const char *exe_dir, const char *zip_name,
+                                       char *out, size_t out_size);
 
 /* The file nk_update_claim_staging writes into a staging folder: it says the folder is
    Nakagawa's own unpack in progress, so a later try may remove it. */
@@ -205,14 +279,36 @@ bool nk_update_install_folder(const char *exe_dir, const char *downloads_dir,
    UPDATE_INSTALL_LEFTOVER. Any host. */
 bool nk_update_claim_staging(const char *staging, NkUpdateError *error);
 
-/* Unpacks the verified ZIP into target_dir, which must not exist yet: first into
+/* Unpacks the verified release file into target_dir, which must not exist yet: first into
    "<target_dir>.partial" (nk_update_claim_staging), then checks that every file the
-   release's SHA256SUMS.txt lists arrived, removes the staging mark, then renames it into
-   place. Until that rename the running version's folder is untouched, so an interrupted
-   install leaves it working. log_path takes the unpacker's output. Windows only
-   (Windows' own tar.exe unpacks). */
+   release's SHA256SUMS.txt lists arrived, then renames it into place. Until that rename
+   the running version's folder is untouched, so an interrupted install leaves it working.
+   A nonempty log_path takes the unpacker's output.
+   Windows: Windows' own tar.exe (System32) unpacks the ZIP; the staging folder, its mark
+   removed, becomes target_dir.
+   Linux (#5102): the system's tar (/usr/bin/tar, then /bin/tar; never a PATH lookup)
+   unpacks a sealed snapshot that matches the download's identity, using a fixed environment.
+   The archive's files sit under one folder named like target_dir's last
+   component. Before anything in it is read, staging must hold only its mark and that
+   folder, and nothing under it may be a link (symbolic or hard), a device, a pipe or a
+   socket, else UPDATE_INSTALL_INCOMPLETE; bin/nakagawa_player must be a program.
+   That folder then becomes target_dir and the staging folder, holding only its mark, is
+   removed. The unpacker's arguments are nk_update_unpack_argv's. Elsewhere
+   UPDATE_PLATFORM_UNSUPPORTED. */
 bool nk_update_install(const char *zip_path, const char *target_dir, const char *log_path,
-                       NkUpdateError *error);
+                       const NkUpdateArchiveIdentity *identity, NkUpdateError *error);
+/* The unpacker's command line for nk_update_install, NULL-terminated in argv: tar_path, the
+   options, then -xf archive_arg -C staging. archive_arg receives the archive's path as tar
+   must read it. On Linux (#5102) the options are --no-same-owner and --no-same-permissions,
+   so GNU tar never applies the archive's owners, nor its setuid, setgid and sticky bits, even
+   when Nakagawa runs as root; and a relative archive path gets a "./" first, so a colon
+   before its first "/" is never read as another computer's file (host:file). argv keeps the
+   pointers it is given (tar_path may be filled in later). False when archive_arg is too
+   small or an argument is missing. */
+#define NK_UPDATE_UNPACK_ARGV_MAX 8
+bool nk_update_unpack_argv(const char *tar_path, const char *archive, const char *staging,
+                           char *archive_arg, size_t archive_arg_size,
+                           const char *argv[NK_UPDATE_UNPACK_ARGV_MAX]);
 /* Whether the running player was put in place by the Windows installer (Setup.exe):
    exe_dir is <install>/bin and Inno's uninstaller "unins000.exe" sits in <install>.
    Such a copy updates by running the new release's Setup.exe, which upgrades it in
@@ -226,9 +322,15 @@ bool nk_update_installed_by_setup(const char *exe_dir);
    page for such a copy, so this is reached only if something starts a step anyway. Returns false and
    clears error otherwise. */
 bool nk_update_refuse_for_setup_copy(const char *exe_dir, NkUpdateError *error);
-/* Whether nk_update_install can work on this host: Windows only. Elsewhere the
-   Settings page offers the release page, not a download. */
+/* Whether nk_update_install can work on this host: Windows and, Experimental until it
+   has run on a real Linux desktop (#5102), Linux x86-64, the hosts with a release file to
+   unpack. */
 bool nk_update_install_supported(void);
+/* Whether the Settings page offers Download on this host: Windows and Linux, where the
+   verified file lands in a folder the player can open. Where Install is not supported the
+   page then names that folder and leaves the unpacking to the player. Elsewhere it offers
+   the release page. */
+bool nk_update_download_supported(void);
 
 #ifdef __cplusplus
 }

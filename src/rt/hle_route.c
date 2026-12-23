@@ -1504,7 +1504,10 @@ static int ctrl_pulse_would_be_suppressed(uint32_t keys) {
     return gui_interactive() && !ctrl_pulse_requested();
 }
 #ifdef SR_HLE_THREAD_SELFTEST
-void sr_ctrl_test_reset_live_input(void) { s_live_input_seen = 0; }
+void sr_ctrl_test_reset_live_input(void) {
+    s_live_input_seen = 0;
+    s_ctrl_dialog_held = 0u;
+}
 int sr_ctrl_test_live_input_seen(void) { return s_live_input_seen; }
 /* Exercise the exact production gate with synthetic key masks (the harness stubs
  * gui_on()/gui_buttons() to neutral, so production keys are always 0 there). */
@@ -1680,15 +1683,30 @@ void sr_ctrl_sample(void) {
     sr_dialog_ui_pad(scripted_keys, pulses);
     /* The keyboard owns every sample taken while it is open, including the one whose press
      * confirms or cancels it: that press closed the dialog and must not reach the title as a
-     * START or CIRCLE in the same frame. Masking the pad while the keyboard is open is a
-     * project choice, not yet measured on hardware. */
+     * START or CIRCLE. Masking the pad while the keyboard is open is a project choice, not yet
+     * measured on hardware. A button still held when the dialog closes stays the dialog's until
+     * it is released (#5246): the title read nothing while the dialog was open, so the held
+     * button would reach it as a new press. Assumed, not measured: on a PSP the title keeps
+     * reading the pad under a utility dialog, so a button held across the close is no new press. */
     keyboard_took_sample = keyboard_took_sample || dialog_took_sample || sr_osk_overlay_active() ||
                            sr_dialog_ui_active();
-    if (keyboard_took_sample) buttons = 0u;
+    if (keyboard_took_sample) {
+        s_ctrl_dialog_held = buttons;
+        buttons = 0u;
+    } else {
+        s_ctrl_dialog_held &= buttons;
+        buttons &= ~s_ctrl_dialog_held;
+    }
     /* Late pad sampling (ace.h): a button pulse a refresh consumed into the previous sample, which
      * no guest call was handed, would without the part still be pending here, so this sample
      * carries it, and keeps it as a tap if it is refreshed in turn. 0 unless a refresh ran. */
-    const uint32_t refresh_taps = keyboard_took_sample ? 0u : ctrl_unread_refresh_taps();
+    uint32_t refresh_taps = keyboard_took_sample ? 0u : ctrl_unread_refresh_taps();
+    if (refresh_taps && s_ctrl_sampling_cycle) {
+        /* A due cycle sample already takes the refreshed input. Carry only what remains
+         * pending after it latches. */
+        ctrl_cycle_catch_up();
+        refresh_taps = ctrl_unread_refresh_taps();
+    }
     buttons |= refresh_taps;
     /* The sample is final here: SR_RECORD writes it down and SR_REPLAY hands back the recorded
      * one, before anything below reads it (replay_checkpoint.h). */
@@ -2035,7 +2053,7 @@ static atomic_uint s_enh_slow_rate;   /* updates in the last second while slowed
  * on. Without a line that asks for pad=late (Authentic, or Enhanced or Ace without the key or
  * with pad=off) it returns at once and nothing is planned, held, refreshed or measured. With
  * pad=late the plan measures every update: from the end of the boundary to its thread's first
- * VBLANK wait (sr_enhancement_update_waits, from the scheduler), and it may hold
+ * VBLANK wait (sr_enhancement_update_waits, from the scheduler or display handler), and it may hold
  * the thread in an ordinary delay, so the title's other threads run as they would while it
  * waits for the VBLANK, and when the delay ends the window is pumped and the newest pad sample,
  * which no read has been handed yet, takes the host's input of that moment.

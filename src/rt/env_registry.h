@@ -30,6 +30,7 @@
     X("HOME", "system", "set by the host", "core/nk_platform_posix.c", "POSIX home folder: the base of the default per-user folders when no XDG home is set, and of the desktop and personal folders.") \
     X("NK_ANDROID_APP_DIR", "path", "unset (set by the Android activity)", "core/nk_platform_posix.c", "Android only: the folder the app unpacked its bundled files to; host startup makes it the working directory.") \
     X("NK_ANDROID_DATA_DIR", "path", "unset (set by the Android activity)", "core/nk_platform_posix.c", "Android only: the app's private files folder, under which the per-user settings, data, saves, cache and logs are laid out.") \
+    X("NK_ANDROID_DEVICE_FORM", "string", "unset (a phone or tablet)", "core/nk_platform_posix.c", "Android only: tv when the launcher reports a TV, which nk_platform_device_form then names (#5109); any other value is a phone or tablet.") \
     X("NK_ANDROID_LOG_FILE", "path", "unset (logcat only)", "core/nk_platform_posix.c", "Android only: file the host appends each stdout and stderr line to, beside logcat.") \
     X("NK_ANDROID_PACKAGE_INBOX", "path", "unset (set by the Android launcher)", "core/nk_platform_posix.c", "Arm64 Android only: the app-specific external inbox for PC-built packages and title input identities.") \
     X("NK_INPUT_PROFILE", "path", "unset: SR_INPUT_PROFILE, then input_profile.json in the config folder", "core/nk_input_profile.c", "Input profile the runtime loads; the launcher sets it to a disc's own mapping.") \
@@ -171,6 +172,7 @@
     X("SR_HEAP_DIAG", "flag-presence", "off", "recomp.c", "When set, prints live heap blocks and rejected foreign frees to stderr.") \
     X("SR_HEAP_REUSE_OFF", "flag-presence", "off (heap free-list reuse enabled)", "recomp.c", "Disables guest heap block reuse so free is a no-op, restoring bump-only allocation.") \
     X("SR_HEAP_WATCH", "flag-presence", "off", "recomp.c", "Tracks first writes to freed allocator headers and reports them to stderr.") \
+    X("SR_HIGH_CONTRAST_FOCUS", "string", "Automatic (system setting)", "gui.c,overlay/overlay_host.c", "Player's high-contrast focus choice for the in-game UI, falling back to the platform preference.") \
     X("SR_HLELOG", "flag-presence", "off", "debug.h,hle.c", "Enables general HLE call logging.") \
     X("SR_HLE_DIAGNOSTICS", "flag-presence", "off", "title_config.c", "When set, enables HLE diagnostics if the title config has a valid diagnostics profile.") \
     X("SR_HOST_TIME_ZONE", "string", "unset (time zone keeps its seed)", "hle.c", "Host time zone as <minutes>,<0|1> (offset and daylight flag); invalid values are ignored with a message.") \
@@ -181,6 +183,7 @@
     X("SR_IOLOG", "flag-presence", "off", "debug.h,hle_data.c,hle_io.c", "When set, logs file I/O operations to stderr and enables the file-system debug category.") \
     X("SR_LAUNCHER_DISPLAY_BOUNDS", "list", "unset (primary display)", "gpu_sdl3vk/sdl3vk.c,gui.c", "Display bounds as x,y,w,h used to open the launcher window on a chosen display.") \
     X("SR_LOADSTATE", "path", "unset (no state is loaded)", "cheats.c,replay_checkpoint.c", "Loads a save state (#2146): the run replays it, checks the guest state at its frame, prints a LOADSTATE_ verdict and goes live; needs SR_DETERMINISTIC_CLOCK=1.") \
+    X("SR_LOCAL_PLAY_HOST", "string", "unset (not hosting)", "hle_network.c", "Local play: address/prefix this game hosts on (the address in SR_ADHOC_SERVER); empty: nothing listens.") \
     X("SR_LOOSE_CONTENT_ROOTS", "list", "unset (no loose content roots)", "hle_thread_selftest.c", "Serialized list of extra loose-content root directories bound alongside the primary root.") \
     X("SR_MASTER_VOLUME", "number", "100", "audio_sdl3.c", "Master audio volume as a percentage, converted to a gain by the audio backend.") \
     X("SR_MEMSTICK", "path", "memstick", "hle_thread_selftest.c,vfs_path.h", "Host directory that serves as the guest ms0: memory stick root.") \
@@ -316,7 +319,9 @@
     X("SR_WATCH_CONTEXT_PC", "number", "unset", "debug.c", "Guest PC (any C integer base, up to 32 bits) used as the watch context.") \
     X("SR_WATCH_N", "string", "unset", "debug.c", "Memory watch slot N (0..15), formatted 0xSTART,0xEND,label.") \
     X("SR_WINDOW_HIDDEN", "flag-nonzero", "off", "gpu_sdl3vk/sdl3vk.c,gui.c,osk_text_entry.c,player/player_host.c", "Nonzero: the presenter and GDI windows are made hidden, no native keyboard box opens, and a player message box goes to stderr with its Escape answer instead.") \
+    X("SR_WINDOW_REQUIRED", "flag-nonzero", "off: a window launch no presenter could open runs without a window", "gui.c", "Nonzero (the player sets 1): a window launch that no presenter could open stops before the game starts, named window-unavailable (#5083).") \
     X("SR_YIELDLOG", "flag-presence", "off", "sched.c", "Logs the first 200 worker-thread yields to stderr.") \
+    X("SteamDeck", "system", "set by Steam on a Steam Deck", "core/nk_platform_posix.c,core/nk_platform_win32.c", "1 on a Steam Deck: nk_platform_device_form then names the device a handheld (#5109).") \
     X("TEMP", "system", "falls back to TMPDIR, then current dir or /tmp", "audio_sdl3.c,profiler_selftest.c", "Host temporary directory used for scratch files by the audio and profiler code.") \
     X("TMPDIR", "system", "unset: falls back to the current directory", "audio_sdl3.c,profiler_selftest.c,vfs_contained_selftest.c", "Host temp directory (after TEMP) where self-tests place their scratch files.") \
     X("USER", "system", "set by the host", "core/nk_platform_posix.c", "POSIX user name the platform layer reports (nk_platform_env_user_name).") \

@@ -8,6 +8,7 @@
 #define NK_UI_WITH_VULKAN 1
 #include "ace_ui.h"
 
+#include "nk_ui_draw.h"
 #include "nk_ui_theme.h"
 #include "nk_ui_widgets.h"
 #include "backend/nk_ui_vk.h"
@@ -938,6 +939,13 @@ size_t ace_ui_touch_pad_shapes(const NkTouchPadView *view, NkUiShape *out, size_
         pad_arrow(&s, (p & NK_PSP_BTN_LEFT_BIT) ? TOUCH_PAD_INK_HELD : TOUCH_PAD_INK, q, -1.0f, 0.0f);
         pad_arrow(&s, (p & NK_PSP_BTN_RIGHT_BIT) ? TOUCH_PAD_INK_HELD : TOUCH_PAD_INK, q, 1.0f, 0.0f);
     }
+    /* Pause opens the host menu on touch-down, so it has no held state. */
+    {
+        const NkTouchZone *q = &z[NK_TOUCH_ZONE_PAUSE];
+        const float bar = 0.25f * q->r;
+        pad_rect(&s, TOUCH_PAD_INK, q->cx - 1.5f * bar, q->cy - 2 * bar, bar, 4 * bar);
+        pad_rect(&s, TOUCH_PAD_INK, q->cx + 0.5f * bar, q->cy - 2 * bar, bar, 4 * bar);
+    }
     /* The stick's knob, moved as far as the stick is: a full deflection puts its edge on the
      * zone's rim. */
     {
@@ -1410,8 +1418,32 @@ static void dialog_track(const AceUiFrame *f, NkUiVkTrack *track) {
     }
 }
 
-int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f, int *dialog_drawn) {
+/* Each command's clip is its bounds intersected with all enclosing scissors,
+ * already in device pixels. Clamp it to the framebuffer as the Vulkan pass does.
+ * Only the cap fills count, never their labels, borders or padded containers. */
+void ace_ui_keyboard_hits(OskHitMap *hits, const NkUiDrawList *list, int width, int height) {
+    memset(hits, 0, sizeof(*hits));
+    for (uint32_t i = 0; i < list->ncmd; i++) {
+        const NkUiDrawCmd *c = &list->cmd[i];
+        if (c->kind != NK_UI_DRAW_RECTANGLE || !c->count || c->element_id < ACE_UI_ID_KEYBOARD_KEYS)
+            continue;
+        const uint32_t offset = c->element_id - ACE_UI_ID_KEYBOARD_KEYS;
+        if (offset >= 2u * OSK_OVERLAY_CELLS || (offset & 1u)) continue;
+        const int x0 = c->clip[0] < 0 ? 0 : c->clip[0];
+        const int y0 = c->clip[1] < 0 ? 0 : c->clip[1];
+        const int x1 = c->clip[2] > width ? width : c->clip[2];
+        const int y1 = c->clip[3] > height ? height : c->clip[3];
+        if (x0 >= x1 || y0 >= y1) continue;
+        int *r = hits->cell[offset / 2u];
+        r[0] = x0; r[1] = y0; r[2] = x1; r[3] = y1;
+    }
+}
+
+int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f,
+                  int *dialog_drawn, int *notice_drawn) {
+    if (f && f->keyboard_hits) memset(f->keyboard_hits, 0, sizeof(*f->keyboard_hits));
     if (dialog_drawn) *dialog_drawn = 0;
+    if (notice_drawn) *notice_drawn = 0;
     if (!ui || !t || !t->cmd || !f || !ace_ui_frame_wants(f)) return 0;
     if (t->image_index >= t->image_count || t->frame_slot >= ui->init.frames_in_flight) return 0;
     if (!ensure_pass(ui, t->format) || !ensure_targets(ui, t)) return 0;
@@ -1435,6 +1467,16 @@ int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f, int *dia
     struct VkCommandBuffer_T *cmd = (struct VkCommandBuffer_T *)t->cmd;
     NkUiVkTrack track;
     dialog_track(f, &track);
+    const int track_notice = notice_drawn && !track.required_count && f->host_notice && f->host_notice[0];
+    if (track_notice) {
+        track.required[track.required_count++] = ACE_UI_ID_HOST_NOTICE_TEXT;
+        if (f->host_notice_head && f->host_notice_head[0])
+            track.required[track.required_count++] = ACE_UI_ID_HOST_NOTICE_HEAD;
+        if (f->host_notice_hint && f->host_notice_hint[0])
+            track.required[track.required_count++] = ACE_UI_ID_HOST_NOTICE_HINT;
+        for (NkUiId line = 1; line < ACE_UI_HOST_NOTICE_LINES; ++line)
+            track.optional[track.optional_count++] = ACE_UI_ID_HOST_NOTICE_TEXT + line;
+    }
     if (!nk_ui_vk_prepare_tracked(ui->vk, list, cmd, t->frame_slot, &track)) return 0;
     VkRenderPassBeginInfo rbi;
     memset(&rbi, 0, sizeof(rbi));
@@ -1444,10 +1486,18 @@ int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f, int *dia
     rbi.renderArea.extent = t->extent;
     NkUiVkDrawResult result;
     ui->CmdBeginRenderPass(t->cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
-    nk_ui_vk_render_tracked(ui->vk, list, cmd, t->extent.width, t->extent.height, &result);
+    const int rendered = nk_ui_vk_render_tracked(ui->vk, list, cmd, t->extent.width, t->extent.height,
+                                                  &result);
     ui->CmdEndRenderPass(t->cmd);
-    if (dialog_drawn) {
-        *dialog_drawn = result.tracked && (message_complete || !dialog_open(f) || !f->dialog->yesno);
+    if (rendered && result.any && f->keyboard_hits && f->keyboard &&
+        f->keyboard->status == OSK_OVERLAY_OPEN) {
+        ace_ui_keyboard_hits(f->keyboard_hits, list, frame.pixel_w, frame.pixel_h);
+        f->keyboard_hits->field = f->keyboard->field;
     }
+    if (dialog_drawn) {
+        *dialog_drawn = !track_notice && result.tracked &&
+                       (message_complete || !dialog_open(f) || !f->dialog->yesno);
+    }
+    if (notice_drawn) *notice_drawn = track_notice && result.tracked;
     return result.any;
 }

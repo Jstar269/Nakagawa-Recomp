@@ -20,7 +20,7 @@ case-insensitive `true` or `false`; missing or malformed control state is red.
 
 | Event/change | Jobs that run | Jobs intentionally skipped |
 | --- | --- | --- |
-| Pull request, quick run: a Draft, and, while `NK_CI_TIERS` is `on`, every pull request from a branch of this repository that is not a `batch/`, `carry/` or `desk/` branch and has no `ci-full-matrix` label | the quick checks: classification, hygiene/security with its Markdown step, the public export audit, `Generated files and repository lints` and `CI quick checks` (see [Quick and full checks](#quick-and-full-checks)) | Python tooling, native/translation, the GCC 16 canary, the Android launcher build, Windows, the guest fixture builds and `CI required`, whatever the changed paths |
+| Pull request, quick run: a Draft, and, while `NK_CI_TIERS` is `on`, every pull request from a branch of this repository that is not a `batch/`, `carry/` or `desk/` branch and has no `ci-full-matrix` label | the quick checks: classification, hygiene/security with its Markdown step, the public export audit, `Generated files and repository lints`, the early gates the changed paths route (`Quick Linux C compile`, `Quick Python tests (selected)`, `Quick player UI tests`) and `CI quick checks` (see [Quick and full checks](#quick-and-full-checks)) | Python tooling, native/translation, the GCC 16 canary, the Android launcher build, Windows, the guest fixture builds and `CI required`, whatever the changed paths; an early gate the paths do not route |
 | Pull request, full run, docs-only | classification, hygiene/security with its Markdown step, CI required; Python tooling (the whole suite) when a module under `tools/` names a changed document's file name, since a Python test can pin its text (`docs/SETUP.md`'s Network use list, for one), or when a changed document is a generator's output (`docs/HLE_COVERAGE.md`, for one); native/translation, Windows and Windows installer when a Python test outside `tools/` names a changed document in its code (`tests/native/test_player_ui.py` names `docs/PLAYER_UI_DESIGN.md`) | native/translation and Windows unless a Python test outside `tools/` names a changed document; Python tooling when no `tools/` module names any changed document and none is a generator's output |
 | Pull request, full run, native C/build files | classification, hygiene/security, Python tooling, native/translation, Windows, Windows installer, CI required | none of the substantive public gates |
 | Pull request, full run, recipe-only edit of phony targets in `Makefile` | classification, hygiene/security, Python tooling on the Makefile-coupled modules over five shards, native/translation, Windows, Windows installer, CI required | the Python modules that cannot observe a Makefile recipe |
@@ -45,7 +45,7 @@ of 2026-11-02, whole history, hosted runners):
 
 | Workflow | Per push before | Now | Measured cost |
 | --- | --- | --- | --- |
-| `CodeQL wake` then `Trusted CodeQL` | 1 wake + prepare + 3 analyses + upload (6 jobs) | none on a pull request head that is not a `batch/` branch of this repository; on a batch head, 6 jobs when the diff touches C/C++, Python or workflow files, otherwise 3 (wake, prepare, upload) | `codeql.yml` is 38.5k hosted minutes over 2,732 runs, about 14 minutes a run |
+| `CodeQL wake` then `Trusted CodeQL` | 1 wake + prepare + 3 analyses + upload (6 jobs) | none on a pull request head that is not a `batch/` branch of this repository; on a batch head, 7 jobs (wake, prepare, 4 analyses, upload) when the diff touches C/C++, Java, Python or workflow files, otherwise 3 (wake, prepare, upload) | `codeql.yml` is 38.5k hosted minutes over 2,732 runs, about 14 minutes a run |
 | `ClusterFuzzLite` | 1 job, every pull request | 1 job only when the fuzz target's inputs change; none otherwise | 6.8k minutes over 1,767 runs, about 3.8 minutes a run |
 | `OSV-Scanner`, `Dependency Review`, `Trusted provenance attestation` | 1 job each | unchanged | cheap per run (4.5-5.6k runs) but supply-chain controls |
 | `Trusted CI verdict` | about 4 runs, 1 job each | 2 runs (a new head, CI's completion); none for a superseded head's cancelled CI. `ready_for_review` starts none itself; the CI run it starts re-judges the head when it completes | 16 s average run |
@@ -77,7 +77,7 @@ where it ran before:
   export still failed `CI required`. They are their own job again, `guest_fixtures` (see
   [Hygiene beside the substantive gates](#hygiene-beside-the-substantive-gates)), and wait
   for the export step no more.
-- The profile-zero steps' `python3` is the job's CPython 3.15.2, not the runner image's own;
+- The profile-zero steps' `python3` is the job's CPython 3.15.3, not the runner image's own;
   `guest_fixtures` keeps that Python setup.
 
 The jobs:
@@ -100,6 +100,7 @@ The jobs:
 | `ci_required` | 1 job | unchanged on a full run; does not run on a quick one |
 | `quick_checks` ("Generated files and repository lints") | not present | 1 job, on a quick run only ([Quick and full checks](#quick-and-full-checks)) |
 | `ci_quick` ("CI quick checks") | not present | 1 job, on a quick run only, where it stands in for `ci_required` |
+| `quick_c_compile`, `quick_python`, `quick_player_ui` (the early gates) | not present | up to 3 jobs, on a quick run only and each only when the changed paths route it ([Early gates](#early-gates)); a full run has none |
 
 - **Hygiene.** The check keeps its name, which the ruleset and the
   [Trusted CI verdict](#trusted-ci-verdict) require. The main smoke steps carry
@@ -118,7 +119,7 @@ The jobs:
 - **Guest fixtures.** The job runs under the former job's condition (`allow_substantive` and
   `run_python` or `run_windows`) plus `run_installer`, the condition its steps carried in
   `public_export` as `BUILD_PROFILE_ZERO` and still carry. It builds the profile-zero fixture
-  and uploads the same `profile-zero-fixture` artifact, with `python3` the job's CPython 3.15.2
+  and uploads the same `profile-zero-fixture` artifact, with `python3` the job's CPython 3.15.3
   as in `public_export`, rather than the runner image's. It then builds Nakagawa Font Copy and
   the two homebrew fixtures
   (`tests/fixtures/pspdev_phase5`, `tests/fixtures/homebrew_view`) and uploads them as `homebrew-fixtures`
@@ -196,10 +197,9 @@ The jobs:
   own command (`python -m tools.nk_core.prereq_fetcher --bundle-dest`, as in
   [`PREVIEW_RELEASE.md`](PREVIEW_RELEASE.md)), from an Actions cache of the downloaded archives
   keyed by `assets/prereq_manifest.json`; staging checks each archive's pinned size and SHA-256
-  before use. A cache miss downloads about 290 MB: the binaries from `repo.msys2.org` and
-  `www.python.org`, and the sources whose licence files the bundle copies from `repo.msys2.org`,
-  `github.com` (whose downloads redirect to `release-assets.githubusercontent.com` or
-  `codeload.github.com`), `sourceware.org` and `www.bytereef.org`. It then runs
+  before use. A cache miss downloads about 330 MB: the binaries from `repo.msys2.org` and
+  `www.python.org`, and the sources whose licence files the bundle copies from `www.python.org`,
+  `repo.msys2.org` and `github.com` (whose downloads redirect to `codeload.github.com`). It then runs
   `TestPlayerPackageRoute.test_release_zip_builds_a_title_with_only_its_own_prereqs`
   (`tools/test_player_package_route.py`) with `NK_RELEASE_PREREQS_REQUIRED=1`: `bin/`, `source/` and
   that `prereqs/` side by side, checked first by `release_layout_problems`, and the player's BUILD
@@ -232,6 +232,13 @@ fixture steps, 15 each for it and `guest_fixtures` now, each Windows group 25 pe
 limit of each step in it (smoke-ladder-fuzz 75, player 25, homebrew 75 with the homebrew import
 routes' 15 and the release prerequisites route's 35, routes 25, cosim 25, selftests 45 with the Windows-only Python tests' 20), and each Python shard 60, twice the former 30 because it
 does about twice the work.
+
+Since #4694 six limits hold more than that, each about twice the slowest successful run among the 60
+newest `CI` runs on 2026-12-16, because a slow hosted runner cancelled the Windows `routes` group at its
+limit in 7 of 17 runs (its native core suite took 13 to 22 minutes): Windows `routes` 50 (slowest
+successful run 22.9 minutes), `cosim` 35 (16.0) and `player` 30 (13.6), `native_tools` 60 (29.1), `linux_gcc16` 35
+(15.2), `linux_arm64` 35 (15.4) and `c_coverage` 105 (51.7, one run). A limit still ends a hung job;
+`tools/test_public_ci_wiring.py` pins the Windows groups' numbers.
 
 The trade-offs: a step that fails stops the later steps of its own job, so a pull request that
 fails, for example, the Windows smoke part does not learn about its ladder part in the same run
@@ -308,15 +315,17 @@ On a batch head or a dispatched pull request, `prepare` and `upload` always run,
 `prepare` decides, from the default branch's `tools/ci_paths.py --codeql-scope BASE
 MERGE`, whether the diff can change a result:
 
-- **Analysed in full:** any added, changed, deleted or renamed C/C++ source or header, Python
+- **Analysed in full:** any added, changed, deleted or renamed C/C++ source or header, Java
+  source, `AndroidManifest.xml`, Python
   file, workflow, action or `.github/codeql/` file; an unreadable diff or any name that cannot
   be classified with confidence (the diff is read with `git diff -z`, so names are verbatim;
   a quote, backslash, control character or edge whitespace still forces a scan); a
   merge-queue group; a push to `main`; the weekly schedule; and a manual dispatch with `force_scan`.
 - **Skipped:** a diff made only of other files (documentation, assets, `Makefile` and `mk/`,
-  JSON, PowerShell). `build-mode: none` means the C analysis reads source files and never
-  builds, so a build file cannot change it. The `upload` job then writes one empty SARIF
-  result for each of the three categories, each carrying a note that the analysis was
+  JSON, PowerShell, Gradle build files). `build-mode: none` means the C analysis reads source
+  files and never builds, so a build file cannot change it, and the Java analysis is given no
+  build file at all ([The Java analysis](#the-java-analysis)). The `upload` job then writes one empty SARIF
+  result for each of the four categories, each carrying a note that the analysis was
   skipped and why, and sends it through the same stale-head checks and the same upload as a
   real result. The required `CodeQL` check reports on the exact merge commit as before.
 
@@ -361,8 +370,9 @@ settings.
 ### Quick and full checks
 
 Hosted CI has two tiers. The **quick checks** are `Classify change`, `Hygiene and security` (with its
-Markdown step), the public export audit, `Generated files and repository lints` and their aggregate,
-`CI quick checks`, which take a few minutes. The **full checks** add the Python
+Markdown step), the public export audit, `Generated files and repository lints`, the early gates the
+changed paths route ([Early gates](#early-gates)) and their aggregate, `CI quick checks`, which take a
+few minutes. The **full checks** add the Python
 tooling gates, the native and translation gates, the GCC 16 and Linux arm64 canaries, the Android launcher build, the
 Windows runtime gate, the Windows installer job and the guest fixture builds, as the changed
 paths route them, and their aggregate, `CI required`, which take about half an hour for a change that routes
@@ -396,6 +406,56 @@ of a documentation-only change still checks it):
 `python tools/regen_all.py --check --base <the pull request's base SHA>`,
 and the tools mypy baseline (`tools/mypy_baseline.py --scope
 issue-1391`, then without `--scope`, with the Python tooling job's pinned install).
+
+#### Early gates
+
+A landing batch used to be the first run of the full checks on a pull request, so one late failure took the
+whole batch down. An audit of the 60 failed landing batches before 2026-12-17 found that most of those
+failures came from three cheap checks the full tier runs: a Linux `-Werror` or C99 error in test C (12),
+the player UI tests (13), and a Python test the change selected only by the whole suite (for example #4071
+and #4443). A quick run now runs those three early, each only when the changed paths route it, and repeats
+the full tier's own commands for it. They run as well as, never instead of, the full checks: a batch still
+runs every gate it ran before.
+
+| Job | Runs on a quick run when | What it runs | Typical time |
+| --- | --- | --- | --- |
+| `Quick Linux C compile` (`quick_c_compile`) | `run_quick_c`: a changed `.c`, `.h`, `.inc`, `.cpp` or `.hpp` file anywhere, a `CMakeLists.txt` or a `*.cmake` file | `native_tools`' own setup steps, byte for byte, then every CMake target, test executables included, in the two configurations `native_tools` builds, the default one (no build type) and Release (`-std=c99`, extensions off, `-Wall -Wextra -Werror`; Release adds `-O3`), four jobs at a time | about 4 minutes, half of it building the pinned SDL3 and SDL3_ttf |
+| `Quick Python tests (selected)` (`quick_python`) | `run_python`, the flag that routes the Python tooling job | the test modules `tools/contrib_check.py` selects for the changed paths (`python_test_modules` and the tree readers it names), planned into four parallel lanes from the measured weights by `python tools/ci_test_shards.py --quick` | 4 to 7 minutes |
+| `Quick player UI tests` (`quick_player_ui`) | `run_quick_player_ui`: a change under `src/player/` or `src/ui/`, a test file the `player-ui-regressions` and `player-ui-tests` targets build or run, or a document a native test reads | `native_tools`' setup, then its two player UI steps: `make CC=gcc player-ui-regressions` and the headless `make CC=gcc player-ui-tests` (`tests/native/test_player_ui.py`) | about 8 minutes |
+
+Each early gate is part of the quick verdict: `CI quick checks` waits for all three and fails unless each
+routed one succeeded and each unrouted one was skipped (`tools/ci_required.py --quick`; a flag that is not
+an explicit `true` or `false` is red). So `LIGHT_CI_GREEN` comes no sooner than before for a change that
+routes none of them, and later, by the slowest routed gate, for one that does. A full run starts none of
+them: its own jobs run the same commands.
+
+The quick Python lanes leave out what a quick budget cannot hold: any test unit measured over 120 seconds,
+and then the heaviest units until every lane fits in 180 planned seconds. The weights are measured one
+process to a runner, and four lanes on one four-core runner take 1.5 to 2.8 times their planned seconds,
+so a full lane runs about six minutes. The step names what it left out. Those
+units, and every module the selection does not name, run in the Python shards at batch time as before (six, or five for a recipe-only `Makefile` edit).
+The selection is a speed-up, not a gate of its own: if it misses a module, the batch still runs it.
+
+What the early gates do not cover, deliberately:
+
+- The GCC 16 canary's own compile. Three of the 12 C failures were that canary (not required) rejecting
+  an implicit `usleep` declaration in test C that only a Makefile target builds; GCC 13 warns there. The
+  canary takes about 8 minutes in its container, so it stays in the full tier.
+- `src/core/` for the player UI tests. The UI tests read the player's state through `src/core`, but routing
+  every core change to a nine-minute UI job would cost more than the two batches it would have saved.
+- The rest of `native_tools` (the runtime selftests, the translation gates) and the Windows gates.
+
+`tools/contrib_check.py` is not a CI-protected file. `tools/ci_test_shards.py`, which is, imports it only
+for the selection. A change that weakens the selection can only make the quick run test less; it cannot
+skip a gate, because the full tier does not use it.
+
+Cost per push of a quick run, on top of the existing quick checks, measured on #4865's own runs: a C change
+under `src/player/` added about 20 runner-minutes (all three gates: 4, 7 and 8 minutes) and `CI quick checks`
+finished 5 minutes after hygiene did; a Python change added about 4 runner-minutes (the Python gate alone,
+its four lanes on one runner) and 2.5 minutes of wait. Another C change routes the C and Python gates, about
+8 to 11 runner-minutes. A documentation-only change that no `tools/` module names routes none of them and
+adds nothing. The gates start together after `Classify change`, so a quick run holds at most three more of
+the account's 20 concurrent runners.
 
 A quick run is never green for landing. `CI required` does not run on it, and `tools/ci_required.py`
 fails any pull-request run whose substantive gates were suppressed, so the
@@ -451,6 +511,13 @@ Clang/libFuzzer build is defined by `.clusterfuzzlite/Dockerfile` and
 `.clusterfuzzlite/build.sh`. AddressSanitizer code-change fuzzing is capped
 at 60 seconds with a 4 KiB maximum input. The target does not use title files,
 retail inputs, or hardware.
+
+A hang fails the check in minutes: `Build fuzzers` (normally about one minute) stops at 6
+minutes, the fuzzing step (a little over five minutes on the nightly run) at 8, and the whole job
+at 16. The build sets the action's `keep-unaffected-fuzz-targets` input. Without it, a pull request
+run searches the repository's artifacts for a coverage report to decide which fuzz targets to
+drop, and that search hung for up to 19 minutes (#5444). The project uploads no coverage report
+and has one target, so the search had nothing to decide.
 
 ### Project website (GitHub Pages)
 
@@ -556,19 +623,27 @@ gate runs in exactly one part with the command it had in the serial job:
   six passing pixel cases per API and a bare unittest `OK`. A missing context, a different
   renderer or any unittest skip fails this part and therefore `CI required`.
   It reproduces the embedded
-  SPIR-V byte for byte with the pinned compilers: the FSR 3 sets with the DXC release and the
-  GPU backend's and player UI's GLSL sets with the Vulkan SDK 1.4.363.0 glslc
+  SPIR-V byte for byte with the pinned compilers: the FSR 3 sets with DXC v1.10.2611 and the
+  GPU backend's and player UI's GLSL sets with the Vulkan SDK 1.4.370.0 glslc
   (`tools/shader_embed.py`, `DXC_RELEASE` and `GLSLC_RELEASE`). Each archive is checked against
   the SHA-256 written in the workflow before it is unpacked, and a SKIP (any other compiler)
   fails the step. The nightly schedule also
   runs `gpu-coherence-twin-mutants` on lavapipe: its fourteen mutants each build their own
   coherence selftest, which is too long for every run.
 - `player`: present pacing, the player UI tests and regressions, the CMake player and its
-  Release build, the showcase and the two player smokes that stage its ISO.
+  Release build, the showcase and the two player smokes that stage its ISO. A third CMake tree
+  configures with `NK_BOOTSTRAP_SDL3=ON`, with the SDL3 and SDL3_ttf package lookups off so that
+  the pinned installs are not found, and builds `SDL3-shared` and `nakagawa_player` against the
+  SDL3 release the bootstrap downloads and checks by its SHA-256: no other job builds that SDL3, so
+  a change that let the project's `-Werror` reach its sources again (#3614) would otherwise be
+  found by a user ([#4118](https://github.com/Jstar269/nakagawa-recomp/issues/4118)). The step
+  fails unless the configure reports the bootstrap; it downloads from `github.com`, as the other
+  pinned downloads of this job do.
 
 The `routes` part builds the pinned PSPSDK `gu-cube` sample offline and runs it through a fresh
 native player profile under Xvfb and lavapipe. It checks the refused filename, package validation,
-120 accepted presents and changing cube pixels. The environment requires the test to run.
+120 accepted presents, changing cube pixels, and a scripted pause: the guest's clock stops, the
+pause menu is drawn, and the guest's frames continue after it. The environment requires the test to run.
 [Homebrew corpus](COMPATIBILITY.md#homebrew-corpus) gives the local command.
 The same part runs the profile-zero production route (`make profile-zero-e2e` with
 `NK_PROFILE_ZERO_REQUIRED=1`). Both build their own player and guest under a scratch build root,
@@ -662,7 +737,10 @@ skip counted at coefficient 0) and requires each to fail with its own message.
 
 Every `ci.yml` step that installs Ubuntu packages (the native parts' and `c_coverage`'s
 dependencies, and `libc6-dev-i386` for the quick checks' 32-bit format check) runs one helper, the
-workflow-level `NK_APT_INSTALL`. It installs only the packages that are missing, so an
+workflow-level `NK_APT_INSTALL`. So does the candidate Linux build of `provenance-attestation.yml`, the
+release's Linux bundle, from a byte-for-byte copy of the helper and its mirror list in that workflow
+([#4590](https://github.com/Jstar269/nakagawa-recomp/issues/4590)); no other workflow installs Ubuntu
+packages. It installs only the packages that are missing, so an
 image that carries them needs no mirror. Otherwise it probes each mirror in
 `NK_APT_MIRRORS` once for the release's `InRelease`, points the Ubuntu sources at the
 mirrors that answered, in list order, and makes up to three attempts, moving the head mirror to
@@ -671,7 +749,15 @@ for the index update and 8 for downloading the packages (`apt-get install --down
 The install that then unpacks and configures them from the local archive has no per-attempt
 bound, because a kill while dpkg works leaves it interrupted and every later attempt would fail
 on that whichever mirror it used: the step's or job's own limit ends a hung install, and attempts
-2 and 3 first run `dpkg --configure -a` (audit 2026-11-17 F-e5b6b12f). The list starts with the Azure mirror and `archive.ubuntu.com` and goes on to
+2 and 3 first run `dpkg --configure -a` (audit 2026-11-17 F-e5b6b12f). apt reads only the Ubuntu source files: the helper gives apt a private configuration
+(`APT_CONFIG`) whose source list and source folder hold copies of the image's source files that
+name the mirror list, and leaves the others, such as the image's `packages.microsoft.com` source,
+unread, saying so on standard error. The choice is by file: a file holding both an Ubuntu entry and
+another source's entry is copied whole, so that source is still read (the hosted image keeps them in
+separate files). On 2026-12-12 that host answered 403 to every attempt's index
+update and failed the native job though every Ubuntu mirror answered; no package this project
+installs comes from it. The system's own apt files are not changed for that. When no source names
+the mirror list the step fails. The list starts with the Azure mirror and `archive.ubuntu.com` and goes on to
 mirrors outside `ubuntu.com`: on 2026-11-11 the hosted runners reached none of Canonical's
 hosts, and the image's own mirror list holds only those. apt checks every index against
 the Ubuntu archive key whichever mirror serves it: the helper keeps each source's
@@ -688,7 +774,9 @@ never reach the pool's image or the next job, and every job repeats the fetch un
 image carries the package.
 
 `tools/test_public_ci_wiring.py` (`AptInstallHelperTests`) runs the helper against stubs. It
-fails if a `ci.yml` step calls `apt-get` itself, if the helper drops a source's `Signed-By`, or if
+fails if a step of any workflow or action runs `apt-get` (or `apt install` or `apt update`) itself, if
+a workflow's copy of the helper or the mirror list is not `ci.yml`'s byte for byte, if a failing source
+outside Ubuntu fails the install, if the helper drops a source's `Signed-By`, or if
 any workflow switches apt's signature check off: `--allow-unauthenticated`,
 `--allow-insecure-repositories`, `--allow-downgrade-to-insecure-repositories`, `force-yes`
 as a flag or setting, a `trusted` source option with any value, or an `AllowInsecure*`,
@@ -697,7 +785,7 @@ as a flag or setting, a `trusted` source option with any value, or an `AllowInse
 ### Android launcher build
 
 The `android_build` job (#360) runs whenever the native gates do (`run_native`), beside
-them, and `CI required` reads its result (`ANDROID_RESULT`). On `ubuntu-24.04` it installs
+them, and `CI required` reads its result (`ANDROID_RESULT`). On `ubuntu-26.04` it installs
 the SDK platform, build-tools, NDK and CMake versions that `android/app/build.gradle.kts`
 names, downloads the Gradle distribution named in
 `android/gradle/wrapper/gradle-wrapper.properties` and checks it against that file's
@@ -745,8 +833,8 @@ starts a new entry. `AndroidGradleDependencyStoreTests` in `tools/test_public_ci
 strict mode, the key, the save rule and the file's form. No title is
 bundled and nothing runs: running needs a device or an emulator
 ([`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md)). The APK is kept for 14 days as the
-artifact `nakagawa-android-arm64-debug`, for installing on a phone
-([Test on a phone](ANDROID_DEVELOPMENT.md#test-on-a-phone)). The repository keeps no Gradle wrapper
+artifact `nakagawa-android-arm64-debug`, for installing on a device
+([Test on a device](ANDROID_DEVELOPMENT.md#test-on-a-device)). The repository keeps no Gradle wrapper
 jar or scripts, as it keeps no other generated executable (#1100).
 `tools/test_public_ci_wiring.py` (`AndroidBuildWiringTests`) fails when the job's versions,
 the Gradle files and `ANDROID_DEVELOPMENT.md` disagree.
@@ -755,7 +843,8 @@ The same job then compiles a real generated-C title for `aarch64-linux-android` 
 It installs PSPDEV with the same step and lock as `native_tools`, builds the two source-owned
 showcase PRXs (`showcase.py build-prx`), and builds their packages with
 `showcase.py build --target android --prebuilt-prx-dir`, using the pinned NDK's
-`aarch64-linux-android29-clang` (the app's `minSdk`), the `libSDL3.so` from the APK it just built,
+`aarch64-linux-android29-clang` (the API level a title library links for, `ANDROID_TITLE_API` in
+`tools/nk_cli.py`, which is no higher than the app's `minSdk`), the `libSDL3.so` from the APK it just built,
 and the SDL3 headers Gradle fetched. `python -m unittest tools.test_android_build.AndroidShowcaseBuildTests`
 then checks each package: its `lib<game>.so` is an AArch64 shared object with a `PT_LOAD`
 segment and one `PT_DYNAMIC` segment at its `.dynamic` section, exports
@@ -767,6 +856,19 @@ unresolved: the loader binds it to zero, and the NDK's own `libclang_rt.builtins
 address, to tell an API 29 device from API 30. Any other unresolved weak symbol fails the check. The step sets `NK_ANDROID_SHOWCASE_REQUIRED=1`, so a missing build fails instead of
 skipping. The packages are not kept and nothing runs them: this is compile and link evidence for
 two synthetic fixtures, not a device result.
+
+Two more checks then run on the APK the job built, each with `NK_ANDROID_EXPORT_REQUIRED=1`, which
+turns a missing input into a failure instead of a `NOT_RUN` skip, and each step passes only on
+unittest's bare `OK`. `AndroidApkLicenceTextTests` compares every licence text in the APK, byte for
+byte, with the project's root documents and with the SDL3_ttf texts of the pinned checkout Gradle
+fetched (`NK_ANDROID_DEPS_DIR`, [#4644](https://github.com/Jstar269/nakagawa-recomp/issues/4644)).
+`AndroidPackageExportRouteTests` runs Build for Android's export route end to end
+(`tools/nk_cli.py build-package --target android`,
+[#4977](https://github.com/Jstar269/nakagawa-recomp/issues/4977)): a source-owned title built with
+the pinned NDK against the APK's `libSDL3.so` and written to the folder the phone imports, then
+exported again for a copy of the APK whose `libSDL3.so` differs, which must relink. The step names
+the pinned NDK in `ANDROID_NDK_HOME`, because the runner image's own value names another version
+and the build looks there first. Neither check runs anything on a device.
 
 The full-tree pre-commit run retains the publication audit and the Betterleaks
 current-tree scan; the hook runs Betterleaks in directory mode over the files it
@@ -783,7 +885,7 @@ self-tests, registered NIDs and the reviewed allowlist in that file (one entry p
 with its reason). A fix for one game goes in its title config, not the core. Markdown linting is separate from the native and Windows jobs. Those jobs remain
 synthetic/public-input gates; no private game input is put in Actions.
 
-The shared pre-commit hooks include `mypy-tools`, which requires mypy 2.4.1 and checks the clean
+The shared pre-commit hooks include `mypy-tools`, which requires mypy 2.5.0 and checks the clean
 issue #1391 scope. Hygiene skips that local hook because the `python_tools` job installs
 the same version from a hash-locked requirements file, runs the clean-scope check, then runs the
 full `tools/` per-module ratchet, in its first shard only (the baseline reads the whole tree). This keeps the developer hook and hosted checks on one pin
@@ -863,12 +965,14 @@ plants a symbolic link in its place).
 The Linux job also runs `hle-title-selftest`, the same harness built under the generic and both
 fixture title configurations.
 
-By their hosted image, seven Linux jobs run on Ubuntu 26.04 (`classify`, `hygiene`, `public_export`,
-`guest_fixtures`, `linux_gcc16`, `ci_quick` and `ci_required`) and seven on Ubuntu 24.04 (`quick_checks`,
-`python_tools`, `native_tools`, `c_coverage`, `coverage_upload` and `android_build`, and `linux_arm64` on
-`ubuntu-24.04-arm`). The `native_tools` job stays on Ubuntu 24.04 because its
-translation gate installs `gcc-mipsel-linux-gnu`, which is absent from the Ubuntu 26.04 package
-archive ([Ubuntu 24.04 package](https://packages.ubuntu.com/noble/gcc-mipsel-linux-gnu)). It builds
+Hosted Linux jobs use Ubuntu 26.04, with an Ubuntu 24.04 cohort for the translation gate and
+its companion checks. The `native_tools` translation gate installs `gcc-mipsel-linux-gnu`, which is
+absent from the Ubuntu 26.04 package archive
+([Ubuntu 24.04 package](https://packages.ubuntu.com/noble/gcc-mipsel-linux-gnu)).
+`quick_c_compile`, `quick_player_ui` and `c_coverage` share its setup, apt archives and SDL caches.
+`quick_checks` uses the same compiler for its 32-bit format check as the full gate. The Linux
+release bundle build and startup check in the provenance workflow use Ubuntu 24.04 for the glibc
+2.39 baseline. The `native_tools` job builds
 SDL3 from its pinned 3.4.22 release commit with X11, Vulkan, offscreen, desktop OpenGL and OpenGL ES enabled,
 and SDL3_ttf 3.2.2 from upstream commit
 `a1ce3670aec736ecbf0936c43f2f0cc53aa61e5b`, with vendored FreeType and HarfBuzz enabled.
@@ -894,6 +998,9 @@ cells on the snapshot path with the native twin, and target-image-fail for #3783
 validation layer with synchronization validation, and an error the layer reports fails the leg (#3479). They would print a SKIP line without the layer, but the capture selftest's step before
 this one fails without it. The submit-batch leg with the native twin fails unless the case records twin ops, and on a
 device that refuses the twin it prints a SKIP line and checks nothing, so it never passes as an authentic-only run.
+That SKIP line fails the hosted step, as a dst-read mutant's does, and so does a log without the leg's own
+`PASS submit-batch twin=on twin_ops=<n> scale=4` line, which the selftest prints only after the twin recorded ops:
+lavapipe provides the twin ([#3993](https://github.com/Jstar269/nakagawa-recomp/issues/3993)).
 The interlock dst-read, stencil-once and stencil-order cells would SKIP on a device that refuses the interlock, but the
 hosted lavapipe check before this step requires `VK_EXT_fragment_shader_interlock` and fails without it. Its scaled-upload case then runs alone at render scales 2 and 4, where
 every device pixel of an uploaded target must hold its guest pixel, and so does its mip-lod case,
@@ -966,13 +1073,13 @@ operation (#3285) seven ways (`SR_GPU_LOGIC_MUTANT`: no split where a logic-op b
 fixed-function blend kept for a blended logic-op state, the wrong operation handed to the shader, the operation run
 in clear mode, a logic-op state left out of the destination reads, no logic-op state in a stencil-pass draw
 sent to ge.c, and the logic op left out of the built-state template's key), and `gpu-line-mutants` breaks the
-textured line path fourteen ways (`SR_GPU_LINE_MUTANT`, the lines and fallback-reasons cases: the endpoint rule, the texel coordinate's place along the
+line path fifteen ways (`SR_GPU_LINE_MUTANT`, the lines and fallback-reasons cases: the endpoint rule, the texel coordinate's place along the
 line, depth along the line, the major-axis choice, the footprint's filter pick, the texel-centre placement, the
 batch placement of lines that read the destination on the snapshot route, the rule that keeps a line whose
 texture overlaps its own framebuffer on ge.c, that rule's framebuffer size and its overlap test, the filter
 gate's last pixel in transform mode, its threshold at exactly one texel per pixel, an antialiased line
-drawn on the GPU, and `hook_line` asking the textured rule alone, so an antialiased list drawn through the
-hook reaches the GPU).
+drawn on the GPU, `hook_line` asking the textured rule alone, so an antialiased list drawn through the
+hook reaches the GPU, and a clear-mode line drawn on the GPU with a sprite's clear state).
 A mutant target that gets exit 77 (no Vulkan device) prints a SKIP line and fails with status 77, so a
 host without a device never counts a mutant killed; only an interlock leg on a device without the
 interlock is a SKIP that passes the target, and the hosted step fails on a dst-read mutant's.
@@ -1037,7 +1144,11 @@ under the same condition (`run_native`). Windows already compiles with GCC 16.2:
 ships it and `assets/prereq_manifest.json` pins it. This job adds GCC 16 against glibc.
 
 - **Image and packages.** No hosted Ubuntu image ships GCC 16, so the job runs in the
-  `fedora:45` container, pinned by digest, on a hosted `ubuntu-26.04` runner. A container job
+  `fedora:45` container, pinned by digest, on a hosted `ubuntu-26.04` runner. The image comes
+  from Docker's own official-image mirror on Amazon ECR Public
+  (`public.ecr.aws/docker/library/fedora`), which serves the same digest as Docker Hub: on
+  2026-12-16 Docker Hub refused anonymous pulls ("authentication required") and failed both
+  canaries in five landing batches. The digest pin makes the registry irrelevant to what runs. A container job
   needs Docker on the runner, so it does not use the self-hosted pool. `dnf --repo=fedora`
   installs from Fedora 45's GA repository only. That repository never changes after release,
   and the `updates` repository is never enabled.
@@ -1061,9 +1172,8 @@ ships it and `assets/prereq_manifest.json` pins it. This job adds GCC 16 against
     `test_player_state`'s #511 git-clean check can run `git status` on it. That test points
     `HOME` at its own temporary folder, so a user (`--global`) entry would not reach it. Without
     the entry the check could not run, the test exits 77, and `native-core-tests` fails.
-  - The job needs network access to the Docker registry and Fedora's mirrors. An
-    unauthenticated Docker Hub pull limit or a mirror outage can fail it without any code
-    change.
+  - The job needs network access to the image registry and Fedora's mirrors. A registry or
+    mirror outage can fail it without any code change.
 - **Not required.** `ci_required` does not need the job, so `CI required` never reads it, and the
   Trusted CI verdict, which judges `CI required`, does not judge the job either. A failure shows red
   on this job and on the run without blocking a merge. The job has no `continue-on-error`, so a
@@ -1101,7 +1211,7 @@ the names are the ones in the ruleset snapshot `tools/test_public_ci_wiring.py` 
 The `linux_arm64` job ("Linux arm64 canary") runs the native core suite (`native-core-tests`),
 the FPU conversion selftest (`fp-convert-selftest`), the vendored FFmpeg H.264 media selftest
 (`psmf-media-selftest` with `H264_FFMPEG=1`, plain C on every host as the Android app carries it)
-and the headless display smoke (`display-smoke-run`) on a hosted `ubuntu-24.04-arm` runner,
+and the headless display smoke (`display-smoke-run`) on a hosted `ubuntu-26.04-arm` runner,
 under the same condition as
 `native_tools` (`run_native`). It is stage 2 of
 [#3444](https://github.com/Jstar269/nakagawa-recomp/issues/3444): the AArch64 host paths, the
@@ -1115,7 +1225,7 @@ CI.
   image, and the same pinned packages, which Fedora 45's GA repository carries for aarch64 at
   the same versions. Its `--init`, `SR_SOURCE_COMMIT` and `safe.directory` steps are there for
   the reasons [GCC 16 canary](#gcc-16-canary) gives.
-- **The machine is checked.** The `runs-on: ubuntu-24.04-arm` label is what selects a native
+- **The machine is checked.** The `runs-on: ubuntu-26.04-arm` label is what selects a native
   arm64 runner. The install step first requires `uname -m` inside the container to be
   `aarch64`, so a run whose container sees x86-64 fails instead of passing for the wrong
   architecture. The check does not prove the run is native: an AArch64 process under QEMU's
@@ -1428,7 +1538,13 @@ proves that every `tools/test_*.py` module is scheduled on exactly one shard (ev
 class of a split module on exactly one, and no split module whole), that
 the separated modules stay apart, and that the workflow captures the planner's
 output before using it (a failing planner must stop the step instead of handing
-`unittest` an empty module list, which would fall back to discovery). Refresh the
+`unittest` an empty module list, which would fall back to discovery).
+
+`python tools/ci_test_shards.py --quick <file of changed paths>` plans the quick run's
+selected tests ([Early gates](#early-gates)) from the same weights: one `LANE<TAB>UNIT`
+line per unit over four lanes, a split module by class, and on standard error the units it
+left to the full tier. It exits 2 when the file cannot be read, and prints nothing for a
+change that selects no test. Refresh the
 weights when the suite's cost moves materially, or when the shards' step times drift
 apart. The shard step runs `unittest -v`, and every hosted log line carries a
 timestamp, so each test's time on the hosted runner, under coverage, is the gap between
@@ -1667,7 +1783,7 @@ Both reports are uploaded by `coverage_upload`, a short job of its own, with
 authenticated with that job's OIDC identity (`use_oidc: true`). `coverage_upload` is the only job
 that declares `id-token: write` beside `contents: read`, and no byte of the candidate may run in
 it. Its steps are the pinned checkout, artifact download and Codecov actions, with no `run` step,
-on a hosted `ubuntu-24.04` runner:
+on a hosted `ubuntu-26.04` runner:
 
 - The checkout goes into `commit-files/` only so the uploader can list the commit's files for
   Codecov's path fixing (`root_dir`). The Codecov steps run in the workspace root, which holds
@@ -1890,10 +2006,10 @@ The trusted workflow never checks out or executes candidate files. For a pull re
 exact merge tree as blobs and binds the upload to the merge ref; for a push or
 schedule it scans the `main` commit. For a merge-queue group it reads the group
 commit's tree as blobs and binds the upload to the queue ref and the group commit
-(see [Merge-queue groups](#merge-queue-groups)). It analyzes `actions`, `c-cpp` and `python`
-without uploading partial results and uploads all three in one SARIF. Each run's
+(see [Merge-queue groups](#merge-queue-groups)). It analyzes `actions`, `c-cpp`, `java-kotlin` and `python`
+without uploading partial results and uploads all four in one SARIF. Each run's
 `automationDetails.id` is `/language:<lang>/`: code scanning stores a run under the
-part of the id before its last `/`, so the trailing slash keeps the three languages
+part of the id before its last `/`, so the trailing slash keeps the four languages
 in separate categories instead of letting one replace the others. TRAP caching is off:
 a run that restored the cache was observed to extract no C/C++ file at all. Each API call of the
 upload step (the stale-target check, the upload and the processing-status reads) is retried on a
@@ -1901,6 +2017,55 @@ upload step (the stale-target check, the upload and the processing-status reads)
 or a fifth 5xx, fails the step and names the call. An edit to this
 workflow reaches pull requests only after it lands on `main`, or through a manual
 dispatch run with `--ref` naming the branch.
+
+### One copy in the working directory
+
+Each `analyze` job checks out the default branch and downloads the candidate's copy into
+`codeql-source/`, the source root. With `build-mode: none` the CodeQL Action runs the extractor
+in the job's working directory, and the C/C++ and Python extractors index all of it, not only the
+source root. In the dispatched run 50521624738 the C/C++ leg indexed 1,116 sources and 1,070
+headers of a tree with 558 and 535, and the Python leg extracted each of the 504 modules twice.
+Every file was read twice, and a candidate source could be analysed against the checkout's copy
+of a header or module ([#5132](https://github.com/Jstar269/Nakagawa-Recomp/issues/5132)).
+
+So before CodeQL starts, the `c-cpp` and `python` legs leave two things in their working
+directory: the checkout's `.git` (`git sparse-checkout` takes the checkout's files out) and the
+candidate's copy. The step fails the leg if anything else is still there, or if the copy is
+missing or empty. No later step of the job reads a file of the checkout, and the analysis still
+reads the commit from `.git`. `tools/test_public_ci_wiring.py` (`CodeqlOneCopyTests`) runs the
+step's script on a sample checkout.
+
+The `actions` leg keeps the checkout. Its extractor reads `.github/workflows/` at the top of the
+working directory only: in the same run it read the checkout's 11 workflows and none under
+`codeql-source/`. On a pull request it therefore analyses the default branch's workflows, not
+the candidate's. That is not changed here.
+
+### The Java analysis
+
+The `java-kotlin` leg analyses the Java sources of the Android app (`android/`) and of the
+Ghidra helper scripts (`tools/ghidra_scripts/`) with `build-mode: none`, like the other legs.
+For Java that mode alone does not keep the rule above, for two reasons:
+
+- The extractor still runs Gradle or Maven on every build definition it finds, to ask for the
+  dependencies, and a build definition is code.
+- The extractor scans the job's whole working directory, not only the source root. That
+  directory also holds the default-branch checkout, so the extractor would read both trees,
+  run the checkout's Gradle project, and keep one file of each pair that defines the same
+  class, the checkout's or the candidate's.
+
+So before CodeQL starts, the leg leaves two things in its working directory: the checkout's
+`.git` (`git sparse-checkout` takes the checkout's files out), and the candidate's copy reduced
+to its Java sources (`*.java`) and `AndroidManifest.xml` files. With no build definition left,
+no build tool runs, and the extractor infers the libraries from the package names the sources
+import. The step fails the leg if anything else is still in the working directory, or if no
+source is left to analyse. `tools/test_public_ci_wiring.py` (`CodeqlJavaLegTests`) runs the
+step's script on a sample checkout.
+
+What this costs: the analysis sees no generated code and resolves the Android and library
+types less exactly than a real Gradle build would, so a query that needs a precise type can
+miss a result. Kotlin needs a build, so a Kotlin source would not be analysed; the app has
+none. A change to a Gradle file or a resource cannot change the result, so it does not start
+an analysis by itself.
 
 ## Merge-queue groups
 
@@ -2157,7 +2322,8 @@ and each token's remaining budget.
 | `DRAFT_LIGHT_CI` | the pull request is a Draft, or its draft state cannot be read: CI ran only the quick checks ([Draft pull requests](#draft-pull-requests)); mark it Ready for review |
 
 `LIGHT_CI_GREEN` is not in that table because it is not a failure. The newest CI run at the head was a
-quick one: `CI required` did not run and `CI quick checks` succeeded. The verdict is then `pending`, and its
+quick one: `CI required` did not run and `CI quick checks` succeeded, which it does only after every early
+gate the change routes has passed ([Early gates](#early-gates)). The verdict is then `pending`, and its
 description starts with the code, which is how the landing desk tells a head that is ready for a batch from
 one whose checks are still running. Any other way for `CI required` not to succeed stays `JOB_FAILED`, which
 names `CI quick checks` when that is the job that failed ([Quick and full checks](#quick-and-full-checks)).
@@ -2589,10 +2755,10 @@ hosted images, exactly as before.
 
 **What runs there.** The classifier's `linux_runner` and `linux_runner_2604` outputs
 (`tools/ci_paths.py`) name the runner for these Linux jobs of CI: the native and translation gates and
-the Python shards (hosted fallback `ubuntu-24.04`), and hygiene with its Markdown and main smoke steps,
-the export audit, the guest fixture builds, and `CI required` (hosted fallback
-`ubuntu-26.04`; the
-pool's image is Ubuntu 24.04 for all of them). The other Linux jobs never read them and stay on
+the Python shards, hygiene with its Markdown and main smoke steps, the export audit, the guest
+fixture builds, and `CI required`. The native and translation gates use the `ubuntu-24.04` hosted
+fallback. The other pool-routed jobs use `ubuntu-26.04` when hosted. The pool's image is Ubuntu
+24.04 for all of them. The other Linux jobs never read them and stay on
 their fixed hosted images: `classify`, which decides, the quick checks (`quick_checks`, `ci_quick`),
 the GCC 16 and arm64 canaries, `c_coverage`, `coverage_upload` and `android_build`. The Windows gates
 stay on GitHub's Windows runners. The outputs name the pool only for a trusted run, whose code is
@@ -2608,7 +2774,7 @@ already the maintainer's:
   but a pull request they open or a push they make isn't the owner's event, so its runs stay on
   hosted runners. The code on the owner's own branches already runs on the owner's PC.
 
-Trusted CodeQL (`.github/workflows/codeql.yml`) sends its three analyses there for the
+Trusted CodeQL (`.github/workflows/codeql.yml`) sends its four analyses there for the
 same targets: its `prepare` job, which stays hosted, runs the default branch's
 classifier (`python tools/ci_paths.py --codeql-runner`) and the `analyze` jobs run on
 the runner it names. That workflow always runs the default branch's definition and
@@ -2678,7 +2844,7 @@ WSL distro and every runner container; a fine-grained token scoped to this repos
 with only those permissions is the intended form.
 
 The pool's image matches what the hosted Ubuntu 24.04 jobs rely on (the native apt
-packages, Python 3.15.2 in the tool cache, CMake 3.31.6 so the SDL3 caches match, and
+packages, Python 3.15.3 in the tool cache, CMake 3.31.6 so the SDL3 caches match, and
 the CodeQL bundle the pinned CodeQL action uses). Its
 build files and supervisor are kept in the maintainer's workspace, not in this
 repository, because nobody else can run them.
@@ -2690,9 +2856,9 @@ first on `PATH` (#294). The contract is explicit:
 
 | Job / environment | Python running `tools/*` and the fixture generators |
 | --- | --- |
-| Linux jobs (`hygiene`, `public_export`, `guest_fixtures`, `python_tools`, `native_tools`) | `actions/setup-python` CPython 3.15.2 |
+| Linux jobs (`hygiene`, `public_export`, `guest_fixtures`, `python_tools`, `native_tools`) | `actions/setup-python` CPython 3.15.3 |
 | `classify` and `ci_required` | the runner image's own `python`: these two jobs have no `actions/setup-python` step |
-| `windows_runtime` (MSYS2 UCRT64 shell) | Windows CPython 3.15.2 from `actions/setup-python`, passed through `PYTHON`; MSYS2's UCRT64 Python 3.14.8 is not used for repository tools |
+| `windows_runtime` (MSYS2 UCRT64 shell) | Windows CPython 3.15.3 from `actions/setup-python`, passed through `PYTHON`; MSYS2's UCRT64 Python 3.14.11 is not used for repository tools |
 | Local Windows runs | Windows CPython 3.15.x from the python.org installer; set `PYTHON` explicitly when MSYS2 comes first on `PATH` |
 
 Stages that invoke the repository's PowerShell asset-copy script opt into
@@ -2776,7 +2942,7 @@ developer runs locally, without private inputs:
   validates the guest ProgramImage, generates a public AOT package, launches it
   through the headless production runtime, and checks all seven named
   guest-service cases for each manifest. It runs in the `routes` part, in the
-  `routes` group (25 minutes) of the `windows_runtime` job, and took about 123 seconds locally for both package
+  `routes` group (50 minutes) of the `windows_runtime` job, and took about 123 seconds locally for both package
   builds and runtime launches. The guest bytes are built from the fixture's own
   `main.c` and `Makefile` by the profile-zero steps of the `guest_fixtures` job (pinned PSPDEV, checked
   against the committed `tests/fixtures/profile_zero/prebuilt/SHA256SUMS`) and downloaded

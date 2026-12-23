@@ -20,6 +20,7 @@ struct NkUiRouter {
     PlayerUiRouteEntry entries[PLAYER_UI_ROUTE_DEPTH_MAX];
     size_t depth;
     NkUiId focus_restore; /* 0: nothing to restore */
+    unsigned generation;  /* moves on every change of route: what a pick's reply must still match */
 };
 
 NkUiRouter *nk_ui_router_create(void) {
@@ -43,13 +44,15 @@ static bool nk_ui_router_known(PlayerUiRoute route) {
            route == PLAYER_UI_ROUTE_STOP || route == PLAYER_UI_ROUTE_REBUILD ||
            route == PLAYER_UI_ROUTE_SAVES || route == PLAYER_UI_ROUTE_STEAM ||
            route == PLAYER_UI_ROUTE_QUEUE || route == PLAYER_UI_ROUTE_LOVE_ALL ||
-           route == PLAYER_UI_ROUTE_CHEATS || route == PLAYER_UI_ROUTE_ANDROID;
+           route == PLAYER_UI_ROUTE_CHEATS || route == PLAYER_UI_ROUTE_ANDROID ||
+           route == PLAYER_UI_ROUTE_LEAVE;
 }
 
 bool nk_ui_router_replace(NkUiRouter *router, PlayerUiRoute route) {
     if (router == NULL || !nk_ui_router_known(route)) {
         return false;
     }
+    if (router->depth != 1u || router->entries[0].route != route) router->generation++;
     router->entries[0].route = route;
     router->entries[0].focus = 0u;
     router->depth = 1u;
@@ -64,6 +67,7 @@ bool nk_ui_router_push(NkUiRouter *router, PlayerUiRoute route) {
         return false;
     }
     entry = &router->entries[router->depth++];
+    router->generation++;
     entry->route = route;
     entry->focus = 0u;
     router->focus_restore = 0u;
@@ -75,6 +79,7 @@ bool nk_ui_router_pop(NkUiRouter *router) {
         return false;
     }
     --router->depth;
+    router->generation++;
     router->focus_restore = router->entries[router->depth - 1u].focus;
     return true;
 }
@@ -90,6 +95,10 @@ bool nk_ui_router_handle_event(NkUiRouter *router, const NkUiEvent *event) {
 PlayerUiRoute nk_ui_router_current(const NkUiRouter *router) {
     return router != NULL && router->depth > 0u
         ? router->entries[router->depth - 1u].route : 0;
+}
+
+unsigned nk_ui_router_generation(const NkUiRouter *router) {
+    return router != NULL ? router->generation : 0u;
 }
 
 size_t nk_ui_router_depth(const NkUiRouter *router) {

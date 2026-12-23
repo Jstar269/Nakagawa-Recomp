@@ -3,15 +3,16 @@
 <!--
   Project website for Nakagawa Recomp, published to GitHub Pages by .github/workflows/pages.yml.
   One self-contained page: inline CSS, two small inline scripts (the theme choice, applied before the first paint,
-  and the theme picker), system fonts, and no web fonts. The page itself loads no script or file from another site
-  except the showcase video's YouTube player (youtube-nocookie.com), embedded in the opening section, which runs
-  YouTube's own scripts and video inside its frame. The page stores
+  and the theme picker with the video poster's click-to-play handler), system fonts, and no web fonts. The page itself
+  loads no script or file from another site on load; clicking the showcase video's poster swaps in YouTube's player
+  (youtube-nocookie.com), which runs YouTube's own scripts and video inside its frame. Without script, the poster
+  links directly to the video on YouTube. The page stores
   one thing, the visitor's theme choice, in their own browser. The Nakagawa mark is drawn inline so it follows the
   bar's colours, and the favicon is the mark.
 
   Layout: one calm column under a deep-blue top bar. The opening section carries the monospaced "MIPS → C → x86-64"
-  line that the share card also shows, a Download button that jumps to the download table, and the showcase video,
-  embedded from YouTube at the column's full width. Sections are
+  line that the share card also shows, a Download button that jumps to the download table, and the showcase video's
+  poster at the column's full width, which swaps in YouTube's player on click. Sections are
   separated by space and hairlines. New releases go in as the first row of the download table, with the "Latest"
   badge; the first row's button is filled and older rows' buttons are outlined. Under the table, "What's new"
   is a short list for the newest release: it says nothing the release notes do not, with the same caveats. A row gives its date and size
@@ -41,7 +42,7 @@
     })();
   </script>
   <title>Nakagawa Recomp: play your PSP games as native Windows programs</title>
-  <meta name="description" content="Nakagawa Recomp translates the code of a PSP game you own into C ahead of time and compiles it into a native Windows program. Like an emulator, its runtime re-creates the PSP's system software, graphics and sound. Version 0.1.0 is the first full release. Hot Shots Tennis: Get a Grip is playable, and most other games are untested or stop early.">
+  <meta name="description" content="Nakagawa Recomp turns a PSP game you own into a native Windows program for higher frame rates, faster loading and widescreen.">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#1c3d6e" media="(prefers-color-scheme: light)" data-scheme="light">
   <meta name="theme-color" content="#152c50" media="(prefers-color-scheme: dark)" data-scheme="dark">
@@ -49,7 +50,7 @@
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='14 14 212 212'%3E%3Crect x='14' y='14' width='212' height='212' rx='40' fill='%23102F57'/%3E%3Cpath fill='%238FB8F2' d='M34 34h46v62.8H34zM34 104h46v29.2H34zM34 140.4h46v29.2H34zM34 176.8h46v29.2H34z'/%3E%3Cpath fill='%23F5F7FA' d='M34 34h54l118 161.1V206h-46zM160 34h46v172h-46z'/%3E%3C/svg%3E">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Nakagawa Recomp">
-  <meta property="og:description" content="Play your PSP games as native Windows programs. Version 0.1.0 is the first full release. You supply your own game.">
+  <meta property="og:description" content="Play your PSP games as native Windows programs. Version 0.1.0 is out for Windows 11. You supply your own game.">
   <meta property="og:url" content="https://jstar269.github.io/Nakagawa-Recomp/">
   <meta property="og:image" content="https://jstar269.github.io/Nakagawa-Recomp/images/brand/og-card-2.png">
   <meta property="og:image:width" content="1200">
@@ -177,8 +178,16 @@
     .btn.ghost, .dl tbody tr + tr .btn { background: transparent; color: var(--accent); border-color: var(--accent); }
     .small { font-size: 14px; color: var(--muted); margin: 12px 0 0; }
     .small + .small { margin-top: 6px; }
-    /* The showcase video: YouTube's player, 16:9, the column's full width. */
-    .video { display: block; width: 100%; aspect-ratio: 16 / 9; border: 0; border-radius: 8px; margin-top: 28px; }
+    /* The showcase video: a 16:9 poster link that swaps in YouTube's player on click, the column's full width. */
+    .video { position: relative; display: block; width: 100%; aspect-ratio: 16 / 9; border: 0; border-radius: 8px;
+      margin-top: 28px; overflow: hidden; }
+    .video img { display: block; width: 100%; height: 100%; object-fit: cover; }
+    .video .play { position: absolute; inset: 0; margin: auto; width: 68px; height: 48px; }
+    .video .play rect { fill: rgba(20, 24, 30, 0.82); }
+    .video:hover .play rect, .video:focus-visible .play rect { fill: var(--accent); }
+    .video .play polygon { fill: #ffffff; }
+    /* On the accent the triangle takes the accent's own text colour: white is 2.7:1 on the dark theme's accent. */
+    .video:hover .play polygon, .video:focus-visible .play polygon { fill: var(--accent-fg); }
 
     /* What's new and Why Nakagawa: a short list, in the same measure as a paragraph. */
     ul.new { margin: 0; padding-left: 1.25em; max-width: 64ch; display: grid; gap: 10px; }
@@ -236,21 +245,23 @@
       <div class="in">
         <p class="kicker">MIPS <span class="to">→</span> C <span class="to">→</span> x86-64</p>
         <h1 id="intro-h">Play your PSP games as native Windows programs.</h1>
-        <p class="intro">Nakagawa Recomp translates the code of a PSP game you own into C ahead of time and compiles it
-          into a native Windows program. Like an emulator, its runtime re-creates the PSP's system software, graphics
-          and sound, and a small interpreter runs valid code that wasn't translated, inside code the analyzer found. It
-          includes no games: you play your own copy.</p>
-        <p class="status">v0.1.0 is the first full release. Start with Windows 11. Hot
+        <p class="intro">Nakagawa Recomp turns a PSP game you own into a native Windows program for higher frame rates,
+          faster loading and widescreen. It is a work in progress and includes no games: you play your own copy.</p>
+        <p class="status">Nakagawa runs on Windows 11; Linux and Android are Experimental. Hot
           Shots Tennis: Get a Grip is playable, in Authentic, Enhanced or Ace mode, and most other games are untested or stop
           early.</p>
         <div class="cta">
           <a class="btn" href="#download">Download v0.1.0</a>
           <a class="btn ghost" href="https://github.com/Jstar269/Nakagawa-Recomp/blob/main/docs/COMPATIBILITY.md">See what works</a>
         </div>
-        <iframe class="video" src="https://www.youtube-nocookie.com/embed/mddOVOH1U6g"
-          title="Nakagawa Recomp showcase video (2:53), on YouTube"
-          allow="accelerometer; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
-          referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe>
+        <a class="video" href="https://youtu.be/mddOVOH1U6g">
+          <img src="media/hst-rally-poster.png" width="960" height="544"
+            alt="Play the Nakagawa Recomp showcase video (2:53): a rally in Hot Shots Tennis: Get a Grip">
+          <svg class="play" viewBox="0 0 68 48" aria-hidden="true" focusable="false">
+            <rect width="68" height="48" rx="12"/>
+            <polygon points="27,15 27,33 45,24"/>
+          </svg>
+        </a>
         <p class="small">The showcase video (2:53): the launcher, Enhanced and Ace modes, and games still in
           development. <a href="https://youtu.be/mddOVOH1U6g">Watch it on YouTube</a>. The games shown belong to their
           publishers; this site contains no game data, and you need your own copy of a game to play it.</p>
@@ -264,8 +275,9 @@
           <table class="dl">
             <thead><tr><th scope="col">Version</th><th scope="col" class="rel">Released</th><th scope="col" class="size">Size</th><th scope="col"><span class="visually-hidden">Download</span></th></tr></thead>
             <tbody><tr>
-              <td class="ver">v0.1.0 <span class="latest">Latest</span><span class="plat">Windows 11, 64-bit</span><span class="meta">Pending · Pending</span></td>
-              <td class="rel">Pending</td>
+              <!-- Release day (owner): set the date and the ZIP's size, twice each, then delete this comment. -->
+              <td class="ver">v0.1.0 <span class="latest">Latest</span><span class="plat">Windows 11, 64-bit</span><span class="meta"><time datetime="2026-12-24">Dec 24, 2026</time> · Pending</span></td>
+              <td class="rel"><time datetime="2026-12-24">Dec 24, 2026</time></td>
               <td class="size">Pending</td>
               <td><a class="btn" href="https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.1.0">Download</a></td>
             </tr><tr>
@@ -294,14 +306,18 @@
         <p class="small">You need Windows 11, 64-bit, a Vulkan graphics card, 8 GB of memory (16 GB recommended) and
           5 GB of free space (10 GB recommended). The download includes the build tools and no retail game data. To try
           a game you own, add a disc image of your own disc.</p>
-        <p class="small">For Windows, choose <code>nakagawa-recomp-0.1.0-windows-x64.zip</code>.
-          Linux x64 and Android ARM64 are Experimental. Android is rough around the edges and needs a PC to build games.</p>
+        <p class="small">The Windows download is the portable ZIP
+          <code>nakagawa-recomp-0.1.0-windows-x64.zip</code>. The release page also has the Experimental
+          <a href="https://github.com/Jstar269/Nakagawa-Recomp/blob/v0.1.0/docs/RELEASE_NOTES_v0.1.0.md#linux-x64-archive-experimental">Linux
+          archive</a> and
+          <a href="https://github.com/Jstar269/Nakagawa-Recomp/blob/v0.1.0/docs/RELEASE_NOTES_v0.1.0.md#android-arm64-experimental">Android
+          app</a>.</p>
         <p class="small"><b>Try the bundled demos.</b> Extract the ZIP, open <code>bin\nakagawa_player.exe</code>,
           and choose <b>3D Showcase</b> or <b>Breakout Showcase</b> under <b>TEST THIS PC</b>.
           Both run without a PSP disc or game files.
           <a href="https://github.com/Jstar269/Nakagawa-Recomp/discussions/3026">Tell us how the demos run on your PC</a>.</p>
-        <p class="small">Updating from v0.0.4 or older? Download v0.1.0 by hand. Back up your saves and extract
-          the ZIP into a new folder. If you use portable mode, copy your data before you start the new player.</p>
+        <p class="small">Updating from v0.0.4 or older: extract v0.1.0 into a new folder. It finds your library, saves and
+          settings, and <b>Rebuild all</b> in the library rebuilds the games an older version built.</p>
         <p class="small">The download isn't code-signed, so Windows may warn you the first time.
           <a href="https://github.com/Jstar269/Nakagawa-Recomp/blob/v0.1.0/docs/RELEASE_NOTES_v0.1.0.md#checking-your-download">How to check your download</a>.</p>
       </div>
@@ -311,10 +327,16 @@
       <div class="in">
         <h2 id="new-h">What's new in v0.1.0</h2>
         <ul class="new">
-          <li><b>Shared saves on desktop.</b> Games share one Memory Stick. The player copies old saves and
-            leaves the originals in place. The Saves page shows which copies it kept.</li>
-          <li><b>Build queue.</b> Queued builds continue after the build tools finish downloading.</li>
-          <li><b>Android controls.</b> Try the on-screen pad or connect a controller.</li>
+          <li><b>One Memory Stick for your saves.</b> Your desktop games share one, as they do on a PSP. Your old saves
+            are copied there and the originals stay.</li>
+          <li><b>Automatic save backups.</b> Before you play, the player backs up that game's saves if they
+            changed.</li>
+          <li><b>Local play, Experimental.</b> Play with devices on your home network, with no internet server.</li>
+          <li><b>A Cheats panel</b> on each game's page, for the cheat files you supply.</li>
+          <li><b>Widescreen shapes.</b> Follow your window, or choose 16:9, 21:9 or 32:9.</li>
+          <li><b>More games open.</b> More games can read their protected data files, and signed homebrew can be added.
+            Hot Shots Tennis: Get a Grip is still the one retail game rated Playable.</li>
+          <li><b>Android and Linux, Experimental.</b> The first Android app and Linux archive.</li>
         </ul>
         <p class="small"><a href="https://github.com/Jstar269/Nakagawa-Recomp/blob/v0.1.0/docs/RELEASE_NOTES_v0.1.0.md">Read the release notes</a>
           for what was measured, what is Experimental and what is known not to work.</p>
@@ -327,7 +349,7 @@
         <ol class="steps">
           <li><div><h3>Add your game</h3><p>Extract the download, start <code>bin\nakagawa_player.exe</code> and drag in
             a disc image of a game you own. The player checks it and gets it ready, all on your PC.</p></div></li>
-          <li><div><h3>Build it</h3><p>Press <b>BUILD PACKAGE</b>. The player translates the game's code into C and compiles
+          <li><div><h3>Build it</h3><p>Press <b>BUILD GAME</b>. The player translates the game's code into C and compiles
             it into a Windows program. It takes a few minutes and needs no internet.</p></div></li>
           <li><div><h3>Play</h3><p>Press <b>PLAY</b> to start the game, as released in Authentic mode, or in Enhanced mode
             with options such as Smooth motion and Widescreen. A game that has an Ace package also offers Ace mode.
@@ -352,11 +374,10 @@
         <ul class="new">
           <li><b>A native Windows program per game.</b> The game's code is translated once, before you play, so a
             package can change the game's own code when it is built.</li>
-          <li><b>60 FPS game logic.</b> Ace, an opt-in mode, adds one such package: the game's own logic updates 60
-            times a second instead of 30, with its timings rescaled to keep the same speed, not in-between frames. It
-            ships for Hot Shots Tennis, short of a steady 60, and as Experimental for LittleBigPlanet. The other modes
-            are unchanged
-            (<a href="https://github.com/Jstar269/Nakagawa-Recomp/blob/v0.0.3/docs/RELEASE_NOTES_v0.0.3.md#ace-mode-60-fps-game-logic">what was measured</a>).</li>
+          <li><b>60 FPS game logic.</b> Ace, an opt-in mode, adds one such package: the game's own logic targets 60
+            updates a second instead of 30, with its timings rescaled to keep the same speed, not in-between frames. It
+            ships for Hot Shots Tennis and as Experimental for LittleBigPlanet. The other modes are unchanged
+            (<a href="https://github.com/Jstar269/Nakagawa-Recomp/blob/main/docs/COMPATIBILITY.md#ace-mode-what-was-measured">what was measured</a>).</li>
           <li><b>Ultrawide for 3D scenes.</b> On a screen wider than 16:9, the Widescreen option shows more of a game's
             3D scene; objects a game skips off screen can pop in at the edges, and it can't be combined with Smooth
             motion.</li>
@@ -368,7 +389,7 @@
           originally released under the GPL 2.0 (and later), and its files carry their own notices. It works offline by
           default, with no telemetry (<a href="https://github.com/Jstar269/Nakagawa-Recomp/blob/main/docs/SETUP.md#network-use">network use</a>).</p>
         <p class="small">For general PSP play on a PC, phone or handheld, especially if you want save states,
-          <b>use PPSSPP.</b> Nakagawa has one retail game rated Playable.</p>
+          <b>use PPSSPP.</b> Nakagawa is a work in progress with one playable retail game.</p>
       </div>
     </section>
 
@@ -421,7 +442,8 @@
   </footer>
 
   <script>
-    /* The theme picker. Auto follows the system; a picked theme is remembered in this browser only. */
+    /* The theme picker (Auto follows the system; a picked theme is remembered in this browser only) and the video
+       poster's click-to-play handler. */
     (function () {
       var root = document.documentElement;
       var colours = { light: "#1c3d6e", dark: "#152c50" };
@@ -447,6 +469,29 @@
             else { window.localStorage.setItem("nk-theme", choice); }
           } catch (e) { /* Storage blocked: the choice lasts for this visit only. */ }
         });
+      }
+      var poster = document.querySelector("a.video");
+      if (poster) {
+        function playVideo(event) {
+          if (event.type === "click" && (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0)) {
+            return;
+          }
+          if (event.type === "keydown" && event.key !== " ") {
+            return;
+          }
+          event.preventDefault();
+          var frame = document.createElement("iframe");
+          frame.className = "video";
+          frame.src = "https://www.youtube-nocookie.com/embed/mddOVOH1U6g?autoplay=1";
+          frame.title = "Nakagawa Recomp showcase video (2:53), on YouTube";
+          frame.allow = "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share";
+          frame.setAttribute("referrerpolicy", "strict-origin-when-cross-origin");
+          frame.setAttribute("allowfullscreen", "");
+          poster.parentNode.replaceChild(frame, poster);
+          frame.focus();
+        }
+        poster.addEventListener("click", playVideo);
+        poster.addEventListener("keydown", playVideo);
       }
     })();
   </script>

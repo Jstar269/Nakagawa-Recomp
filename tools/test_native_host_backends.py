@@ -70,6 +70,7 @@ CORE_SOURCES = [
     "src/core/nk_psp_amctrl.c",
     "src/core/nk_psp_lzrc.c",
     "src/core/nk_psp_npumdimg.c",
+    "src/core/nk_psp_psar_fonts.c",
     "src/core/nk_pbp_homebrew.c",
     "src/core/nk_disc_expand.c",
     "src/core/nk_disc_verify.c",
@@ -90,6 +91,9 @@ def _compile_object(
     out = owner._object_dir / object_name
     compile_cmd = [
         "gcc", "-std=c99", "-Wall", "-Wextra", "-Werror",
+        # As the make and CMake builds of test_player_state set it, for every object it links: without
+        # it the test cannot hide this machine's own MSYS2 from the build tools' search (#5236).
+        "-DNK_PLAYER_STATE_TEST_SEAMS",
         "-Isrc/core", "-Isrc/core/generated", "-Isrc/rt", *extra_flags,
         "-c", source, "-o", str(out),
     ]
@@ -134,8 +138,9 @@ def _build_and_run(
     link_cmd.append(str(owner._objects[test_source]))
     if _WINDOWS:
         # The same host libraries the player links (Makefile PLAYER_EXTRA_LIBS):
-        # package_builder.c fetches verified prerequisites through WinHTTP/BCrypt.
-        link_cmd.extend(("-lshell32", "-lole32", "-luuid", "-lwinhttp", "-lbcrypt"))
+        # package_builder.c fetches verified prerequisites through WinHTTP/BCrypt, and
+        # nk_adhoc_lan_host.c lists Local play's addresses through Winsock.
+        link_cmd.extend(("-lshell32", "-lole32", "-luuid", "-lwinhttp", "-lbcrypt", "-lws2_32"))
 
     build = subprocess.run(link_cmd, cwd=ROOT, capture_output=True, text=True)
     test_case.assertEqual(
@@ -426,6 +431,11 @@ class NativeHostBackendTests(unittest.TestCase):
         cls._objects["src/player/setup_staging.c"] = _compile_object(
             cls, "src/player/setup_staging.c", "setup_staging.o", ("-Isrc/player",)
         )
+        # Local play's LAN host (#4085): the player lists this device's home-network
+        # addresses with it for the Local play card.
+        cls._objects["src/core/nk_adhoc_lan_host.c"] = _compile_object(
+            cls, "src/core/nk_adhoc_lan_host.c", "nk_adhoc_lan_host.o"
+        )
         # The texture pack reader: the player reads a title's pack as the runtime will
         # (player_texture_pack_inspect), so player_state.c links against it.
         cls._objects["src/rt/texrepl.c"] = _compile_object(
@@ -434,7 +444,10 @@ class NativeHostBackendTests(unittest.TestCase):
         harnesses = {
             "tests/native/test_launch_resolution.c": (),
             "tests/native/test_player_state.c": ("-Isrc/player",),
-            "tests/native/test_package_builder.c": ("-Isrc/player",),
+            # Its build sets the define that declares the lock-probe test hook.
+            "tests/native/test_package_builder.c": (
+                "-Isrc/player", "-DNK_PLAYER_UI_REGRESSION_TEST",
+            ),
             "tests/native/test_pgf_public.c": ("-Isrc/rt",),
         }
         if not _WINDOWS:
@@ -454,10 +467,18 @@ class NativeHostBackendTests(unittest.TestCase):
 
     def test_player_state(self) -> None:
         """Library entry lookup and honest add results, with no SDL involved."""
+        from tools.test_psp_decrypt import (
+            PSAR_DISC_MEMBER, build_disc_image, psar_font_entries, psar_pgfs,
+            psar_sealer, synthetic_psar, wrap_psar,
+        )
+
         # The package-validator mode, which the production smoke and player package
         # route tests run, must leave the developer's profile alone too.
         runtime_root = self.enterContext(
             scratch_dir.TemporaryDirectory(prefix="nk_backend_runtime_"))
+        disc = Path(runtime_root) / "fonts.iso"
+        archive, _ = synthetic_psar(psar_font_entries(psar_pgfs()), seal=psar_sealer(type1=True))
+        disc.write_bytes(build_disc_image({PSAR_DISC_MEMBER: wrap_psar(archive)}))
         stdout = _build_and_run(
             self, "tests/native/test_player_state.c", "test_player_state",
             extra_sources=(
@@ -468,9 +489,11 @@ class NativeHostBackendTests(unittest.TestCase):
                 "src/player/iso_reader.c",
                 "src/player/package_builder.c",
                 "src/player/setup_staging.c",
+                "src/core/nk_adhoc_lan_host.c",
                 "src/rt/texrepl.c",
             ),
             extra_runs=(
+                ("--fonts-disc-action", str(disc)),
                 ("--validate-package", runtime_root, "ULUS99998", "SYNTH00001", "1",
                  "EBOOT.BIN"),
             ),
@@ -780,9 +803,10 @@ class NativeHostExitSourceTests(unittest.TestCase):
         self.assertNotIn("gui_window_closed_exit", gui)
         # gui_pump (SDL3, Win32), gui_present (GPU and software presenters), the pause overlay's
         # frame (poll, present) and leave (poll), its Quit to library (#1159), the pause's own
-        # quit helper, and the named stop of a renderer that turned terminal (#3741).
+        # quit helper, and the named stop of a renderer that turned terminal (#3741), after
+        # either of its two stop lines (a lost device, or a display it cannot use, #4545).
         sites = {"if (!sdl3vk_poll()) gui_quit_request();": 2,
-                 "GUI_RENDERER_LOST_BOUNDARY);\n    gui_quit_request();\n}": 1,
+                 "GUI_RENDERER_LOST_BOUNDARY);\n    }\n    gui_quit_request();\n}": 1,
                  "if (msg.message == WM_QUIT) { gui_quit_request(); continue; }": 1,
                  "if (gpu_action == GUI_GPU_CLOSED) gui_quit_request();": 1,
                  "if (cpu_result == 0) gui_quit_request();": 1,
@@ -866,6 +890,39 @@ class NativeHostExitSourceTests(unittest.TestCase):
         for call in ("ShowWindow(", "SetWindowPos(", "AnimateWindow("):
             self.assertNotIn(call, gui, f"{call} could show a window made hidden")
 
+    def test_a_launch_that_needs_a_window_stops_when_none_opens(self) -> None:
+        """#5083: gui_init is outside every native harness, so its wiring is pinned here (the
+        stop itself runs in gui-present-selftest, the driver's end in
+        tools.test_native_driver_hardening). Every place gui_init gives up the window, the
+        explicit offscreen sink aside, offers the named stop right after its window_unavailable
+        event, before it returns; the lines that say what failed claim "running without a window"
+        only through gui_no_window_outcome, which says the game is not started when the launch
+        needs a window; and the driver ends a refused launch before the game starts."""
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        init = _function_body(gui, "void gui_init(const char *title) {")
+        events = re.findall(r'sr_gui_boot_event\("BOOT_EVENT phase=window_unavailable backend=(\w+)"\);'
+                            r'\n(\s*)(\S[^\n]*)', init)
+        self.assertEqual(sorted(backend for backend, _, _ in events),
+                         ["gdi", "gdi", "none", "offscreen", "vulkan"])
+        for backend, _, following in events:
+            with self.subTest(backend=backend):
+                if backend == "offscreen":
+                    self.assertEqual(following, "return;", "the explicit offscreen sink stops")
+                else:
+                    self.assertEqual(following, "gui_window_unavailable_stop();")
+        self.assertNotIn("running without a window", init)
+        self.assertEqual(init.count("gui_no_window_outcome()"), 3)
+        outcome = _function_body(gui, "static const char *gui_no_window_outcome(void) {")
+        self.assertIn("gui_window_required() ? \"the game is not started\"", outcome)
+        stop = _function_body(gui, "static void gui_window_unavailable_stop(void) {")
+        self.assertIn("if (!gui_window_required() || s_window_refused) return;", stop)
+        self.assertIn('getenv("SR_WINDOW_REQUIRED")',
+                      _function_body(gui, "static int gui_window_required(void) {"))
+        driver = (ROOT / "src" / "rt" / "driver.c").read_text(encoding="utf-8")
+        refused = driver.index("if (gui_requested && gui_window_refused()) {")
+        self.assertLess(refused, driver.index("sr_sched_stop_requested = driver_stop_requested;"))
+        self.assertIn("return driver_run_end(2, ", driver[refused:refused + 200])
+
     def test_presenter_claims_and_choices_match_what_happened(self) -> None:
         """Three presenter paths no native harness reaches (gui.c's gui_init, pause overlay and
         release are outside gui-present-selftest), pinned in the source (audit 2026-11-17).
@@ -891,11 +948,63 @@ class NativeHostExitSourceTests(unittest.TestCase):
         act = compose.index("gui_pause_act(action);", draw)
         self.assertLess(act, compose.index("if (!drawn) return 0;", draw),
                         "a choice made on a frame that could not be drawn is thrown away")
+        # #4621: with the pages up, the image is the canvas nk_overlay_canvas_for picks (a
+        # window at a high display scale is composed on fewer pixels and scaled up on the GPU),
+        # the base and the pages are composed at its size, the pages laid out for the window
+        # (the canvas passed to the host), and only that image is presented and uploaded. The
+        # native tests reach none of this, so it is pinned here (round 2: leaving out the
+        # canvas choice composed every changed frame at the window's size again, and every
+        # check passed).
+        choice = "if (s_pause_host) canvas = nk_overlay_canvas_for(w, h, display_scale);"
+        made = "s_pause_surface = SDL_CreateSurface(canvas.w, canvas.h, format);"
+        self.assertIn(choice, compose, "the pages are composed at the window's size again")
+        self.assertIn(made, compose, "the pause image is not made at the canvas's size")
+        self.assertLess(compose.index(choice), compose.index(made),
+                        "the pause image is made before its size is picked")
+        self.assertIn("gui_pause_compose_base(canvas.w, canvas.h, format, w, h)", compose)
+        self.assertNotIn("SDL_BlitSurface(s_pause_base,", compose,
+                         "gui_pause_compose still copies the whole base surface on the CPU")
+        self.assertIn("s_pause_base_dirty = 0;\n        s_pause_base_upload = 1;", compose,
+                      "a recomposed base is not marked for upload")
+        # #5041: the host keeps the pages' layer and draws again only what changed, so the
+        # presenter clears it only for the notice, which draws all of it.
+        clear_menu = "SDL_FillSurfaceRect(s_pause_surface, NULL, 0)"
+        pages, notice = compose.split("        if (!drawn) return 0;\n    } else {\n")
+        self.assertNotIn(clear_menu, pages, "the pages' layer is cleared, so all of it is drawn again")
+        self.assertLess(notice.index("SDL_SetSurfaceClipRect(s_pause_surface, NULL);"),
+                        notice.index(clear_menu),
+                        "the notice's layer is cleared inside the last clip, not the whole layer")
+        self.assertLess(notice.index(clear_menu), notice.index("pause_notice_layout("),
+                        "the notice's layer must be cleared before drawing")
+        self.assertIn("nk_overlay_host_draw(s_pause_host, s_pause_ren, canvas.display_scale,\n"
+                      "                                          pixels_per_point * canvas.share, &canvas, &model,",
+                      compose, "the pages are drawn for another image than the canvas")
         frame = _function_body(gui, "SrPauseFrame gui_pause_frame(void) {")
-        failed = frame[frame.index("if (!gui_pause_compose(w, h, rgba)) {"):]
-        failed = failed[:failed.index("px = s_pause_surface->pixels;")]
+        failed = frame[frame.index("gui_pause_compose(w, h, rgba)"):]
+        failed = failed[failed.index("if (!composed) {"):failed.index("menu_px = s_pause_surface->pixels;")]
         self.assertIn("return s_pause_resume ? SR_PAUSE_FRAME_RESUME : SR_PAUSE_FRAME_CONTINUE;",
                       failed)
+        for layered in ("base_px = s_pause_base_upload ? s_pause_base->pixels : NULL;",
+                        "pw = s_pause_surface->w;", "ph = s_pause_surface->h;",
+                        "sdl3vk_present_overlay_layers(base_px, base_pitch, menu_px, menu_pitch, pw, ph);"):
+            self.assertIn(layered, frame, "the presenter is not given both pause layers and their size")
+        self.assertEqual(frame.count("s_pause_base_upload = 0;"), 1,
+                         "the base upload flag is cleared in more than one place")
+        after_present = frame[frame.index("sdl3vk_present_overlay_layers("):]
+        self.assertLess(after_present.index("if (presented == 1) {"),
+                        after_present.index("s_pause_base_upload = 0;"))
+        self.assertLess(after_present.index("s_pause_base_upload = 0;"),
+                        after_present.index("if (presented == 0)"),
+                        "the base upload flag is cleared only after a successful present")
+
+        leave = _function_body(gui, "void gui_pause_leave(void) {")
+        self.assertIn("gui_pause_stats_log();", leave,
+                      "pause stats summary is not logged once on pause leave")
+        stats_log = _function_body(gui, "static void gui_pause_stats_log(void) {")
+        self.assertIn("SR_PAUSE: stats canvas=%dx%d display=%dx%d", stats_log)
+        for private_field in ("SR_GAME_TITLE", "SR_DISC_ID", "game_title"):
+            self.assertNotIn(private_field, stats_log,
+                             "pause stats line must print numbers and dimensions only")
 
         release = _function_body(gui, "static void gui_release_presenter(void) {")
         destroy = release.find("nk_overlay_host_destroy(s_pause_host);")
@@ -954,8 +1063,10 @@ class NativeHostExitSourceTests(unittest.TestCase):
         notice = compose.split(pages_end, 1)[1]
         self.assertIn("pause_notice_layout(&notice, w, h, display_scale, s_pause_host_error)", notice)
         self.assertIn("if (!pause_notice_paint(s_pause_ren, &notice)) {", notice)
-        self.assertIn("SDL_BlitSurface(s_pause_base, NULL, s_pause_surface, NULL)) return 0;\n"
-                      "            return 1;", notice)
+        self.assertNotIn("SDL_BlitSurface(s_pause_base,", notice,
+                         "notice failure fallback still re-blits the base surface")
+        self.assertIn("SDL_FillSurfaceRect(s_pause_surface, NULL, 0)) return 0;\n            return 1;", notice,
+                      "notice failure fallback does not clear the menu layer to transparent and go on")
 
         enter = _function_body(gui, "void gui_pause_enter(void) {")
         create = enter.index("nk_overlay_host_create(")

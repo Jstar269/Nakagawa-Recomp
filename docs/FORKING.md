@@ -107,7 +107,7 @@ Because the data folder is its own, a renamed build starts with an empty library
 Nakagawa Recomp data folder, and its uninstaller never offers to delete one.
 
 **What keeps the name Nakagawa Recomp.** The About page's credits, the licence notice, the
-copyright line in the version resource and the OpenXR engine name name the upstream in every build.
+copyright line in the version resource and the OpenXR engine name all name the upstream in every build.
 Those are credit and licence text, not your application's identity, and the licence asks you to keep
 them. The sentences inside the launcher, the executable and release file names, the update source
 and the Android package are not changed by the two settings either.
@@ -466,7 +466,7 @@ public issue ([`AGENTS.md`](../AGENTS.md#5-private-and-public-boundaries)).
 3. **Read the `HLE` lines on stderr.** They appear in every run
    ([`DEBUGGING.md`](DEBUGGING.md#the-hle-lines-on-stderr)):
    - `HLE: unimplemented nid 0x<nid> (<name>)` means the game called an import with no handler; the
-     next line names where to add one in `src/rt/hle.c`.
+     next line names where to add one: the subsystem's own `src/rt/hle_<subsystem>.c`.
    - `UNSUPPORTED_IMPORT: <name> <detail>; the run stops here (#<issue>)` is an unmodelled stop: a handler
      met a case the runtime does not model. The run exits with code 7 and the player shows an
      `unsupported-import-<name>` card. Model the case; never work around the stop.

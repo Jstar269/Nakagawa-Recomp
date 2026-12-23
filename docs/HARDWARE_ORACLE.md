@@ -141,6 +141,21 @@ proposals. Each claim covers only the exact fixture named:
   band changed exactly as far as the request reached; with a source tail the over-read guard bytes arrived in
   the destination. Nothing past a request changed and the source stayed intact. Every request lies inside
   memory the probe owns, so these cells say nothing about a span across an unmapped edge.
+- **DMA 8 MiB copy** (issue #303, large transfers): on a PSP-3000 / system software 6.61, pspver 6.6.0, XMB
+  context (2026-12-20, boot 334, commit `c25ed74c4`; `dma-size-matrix-cell` PRX built with
+  `DMAC_SIZE_REQUEST=0x00800000u`, sha256 `29d56861387bbcf3180dff56be8dd3cad10cea949269f24959f0e968c1fa81c5`,
+  after the `transport-write` preflight, sha256
+  `befeef79c2f1b3c8ccc26984278f66237c041c33a96e256ad14522ce922beddd`; both envelopes acceptance-eligible),
+  `size-matrix-memcpy-0x00800000` and `size-matrix-try-0x00800000` each returned 0 in 3/3 calls and moved
+  all `0x800000` bytes between two `0x802000`-byte partition-2 blocks the probe owns (HighAligned at 4 KiB,
+  main RAM, both spans page aligned, cache written back and invalidated around each call; every 4-byte word
+  of the pattern unique). Nothing in either block's redzones changed and the source stayed intact. The slowest
+  of the three calls took 54,437 us (`sceDmacMemcpy`) and 54,138 us (`sceDmacTryMemcpy`). The runtime copies
+  the whole span, as measured; its channel window for sizes above `0x100000` extends the `0x80000`-`0x100000`
+  timing segment and gives about 69,319 us here, longer than any measured call. That is one size and a
+  slowest-of-three figure, not the mean of 16 back-to-back calls the timing table uses, so it does not give the
+  curve above 1 MiB. An earlier launch of the same cell at `2b6e62156` (boot 333) is CAPTURED only: its
+  plain High blocks were not page aligned under the XMB, so both records were setup SKIPs and no DMA ran.
 - **VFPU fixtures** (live record: issue #40): Group A vhdp/vdot NaN/Inf
   matrix, 13 records PASS across 4 launches in two sessions; Group B 91-cell
   overlap matrix, all PASS across 3 bitwise-identical launches; same qualified
@@ -1208,8 +1223,8 @@ One console is one data point; see §11. Nothing here closes issue #70
   `check_vfpu_forms_measured` in `tests/native/vfpu_interp_selftest.c` pins every no-prefix word above in both lanes.
   `vwbn.s` applies the rule at every exponent; only the eight listed have cells. Unmeasured, and failing closed in
   both lanes: a pending prefix (the T and D prefixes were never set), the other widths, `vf2h`, `vrnds`, and
-  `vc2i`. `vus2i.s/.p` are implemented in both lanes from an unrecorded PSP read (probe case `vfpu-vus2i`,
-  which also read `vs2i`). The exact identity-prefix `vus2i.t` word `0xd03a8008` uses
+  `vc2i`. `vus2i.s/.p` are implemented in both lanes from the recorded PSP read `PSP-VFPU-VUS2I-001` (probe case
+  `vfpu-vus2i` on a PSP-3000, 2026-11-08, which also read `vs2i`). The exact identity-prefix `vus2i.t` word `0xd03a8008` uses
   the later `PSP-VFPU-RESERVED-001` result. Other `.t` operand encodings and `.q` still stop.
   `vuc2i` and `vc2i` with `.q` size bits (a source register field with neither the transpose nor the offset bit)
   are taken in both lanes from the words pspautotests `e37443a6` recorded on a PSP, not from this run;
@@ -1654,16 +1669,78 @@ One console is one data point; see §11. Nothing here closes issue #70
   `tests/native/hle_thread_selftest.c` (`test_psp_measured_partition_place_20261208`) replays them relative to its
   own partition's top and lowest free address.
 
-  Three rules the runtime follows are inferred, not measured, and this run is no evidence for them:
+  Two rules the runtime follows are inferred, not measured, and this run is no evidence for them:
   - LowAligned with an alignment under `0x100` places the block on 256 bytes, as every Low block. The PSP's
     lowest free address was 4 KiB aligned, so the `0x10` to `0x1000` rows cannot tell.
-  - With fragmented free memory, LowAligned takes the first free block in address order that holds the aligned
-    block, and HighAligned takes the highest free range that holds the aligned block, passing over one that
-    holds it only unaligned. The run had one free range. Where the block lies inside the range it takes is
-    the measured rule above.
   - A block with alignment `0x1000000` lies on 16 MiB. The PSP row records only that the call is accepted.
 
-  `test_partition_place_inferred_rules` in the same file asserts them, each message marked inferred.
+  `test_partition_place_inferred_rules` in the same file asserts them, each message marked inferred. Which free
+  range a block takes when free memory is fragmented was inferred too; `partition-frag` and
+  `partition-high-frag` (below) measured it.
+- **PSP-3000 runs of `partition-frag` and `partition-high-frag` (2026-12-22 UTC)**: one PSP-3000, system software
+  6.61, through PSPLink, XMB context (`pspver` reports 6.6.0 there), three launches of each case built from
+  `e51849dfe`, one launch per boot after the `transport-write` preflight, each boot a Nakagawa Link restart:
+  `partition-frag` (case 202) on boots 341, 343 and 345, `partition-high-frag` (case 203) on boots 342, 344 and 346. All six envelopes
+  are acceptance-eligible with 0 blockers, and every record is PASS. Both cases are in
+  `tests/fixtures/psp_oracle/probe_kernel_semantics.c`. #4050: which free range `sceKernelAllocPartitionMemory`
+  takes in the user partition (2) when two or more hold the block. The raw host0 logs stay in the private run
+  directory.
+
+  Earlier launches on 2026-12-09 (boots 311, 312 and 313) are captured only and not cited. No completion contract
+  was registered for either case then, so the runner classed boots 311 and 313 `UNQUALIFIED_CAPTURE`; that was their
+  only blocker. Boot 312 made no request. Boots 311 and 313 chose ranges by the same rules. Boot 311 had the same
+  ranges and gave the same addresses as boots 343 and 345 below. Boot 313's layout differs: T was `0x4b600` bytes and
+  the hole could not hold the request at `0x10000`, so that block lay in the rest of the largest range; on 2026-12-22
+  T was `0x41600` bytes and the hole holds it.
+
+  Three further sittings on 2026-12-22 stopped before any launch and gave no data: one could not prove its restart
+  (the PSPLINK module id had not changed), one timed out on a check on the PC, and one found no fresh Nakagawa Link
+  heartbeat.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-22) |
+  | --- | --- | --- | --- |
+  | `PSP-KERNEL-PARTITION-002` | `pf-free-start`, `pf-low-fit`, `pf-low-aligned-skip`, `pf-free-end`, `partition-frag-done` | `pf-high-fit` and `pf-high-aligned-skip`, which made no request in any run: the partition already held a second free range above the largest, so their layout did not form | MEASURED: 7 records, all PASS, three times |
+  | `PSP-KERNEL-PARTITION-003` | `pf3-free-start`, `pf3-layout`, `pf3-high-fit`, `pf3-high-aligned-skip`, `pf3-free-end`, `partition-high-frag-done` | none | MEASURED: 6 records, all PASS, three times |
+
+  The free layout can differ between boots, so the tables give the values per boot; the ranges chosen follow the same
+  rules every time.
+
+  `partition-frag`, `0x90000` bytes a request. In `pf-low-fit` the lower range is the larger. In
+  `pf-low-aligned-skip` the lower range holds the block only unaligned at `0x10000`:
+
+  | Boot | `pf-low-fit` free ranges | Low, LowAligned `0x100` | LowAligned `0x10000` | `pf-low-aligned-skip` free ranges | LowAligned `0x10000` | then Low |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 341 | `[0x0a0ef100, 0x0a1af100)`, `[0x0a1b0100, 0x0a250100)` | `0x0a0ef100` | `0x0a0f0000` | `[0x0a0f8000, 0x0a18f000)`, `[0x0a190000, 0x0a250000)` | `0x0a190000` | `0x0a0f8000` |
+  | 343 | `[0x0a0ef300, 0x0a1af300)`, `[0x0a1b0300, 0x0a250300)` | `0x0a0ef300` | `0x0a0f0000` | `[0x0a0f8000, 0x0a18f000)`, `[0x0a190000, 0x0a250000)` | `0x0a190000` | `0x0a0f8000` |
+  | 345 | `[0x0a0ef300, 0x0a1af300)`, `[0x0a1b0300, 0x0a250300)` | `0x0a0ef300` | `0x0a0f0000` | `[0x0a0f8000, 0x0a18f000)`, `[0x0a190000, 0x0a250000)` | `0x0a190000` | `0x0a0f8000` |
+
+  `partition-high-frag`, `pf3-high-fit`. The largest range is "main". T is the largest range above it. The only
+  other free memory above main is `0x40000` bytes, too little for the request. The hole is cut at main's top, is
+  `0x100` bytes smaller than T, and is the best fit:
+
+  | Boot | Main | T | Hole | Request | High, HighAligned `0x100` | HighAligned `0x10000` |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 342 | `[0x0a0eed00, 0x0b721300)` | `[0x0b723800, 0x0b764e00)` | `[0x0b6dfe00, 0x0b721300)` | `0x40b00` | `0x0b724300` | `0x0b6e0000` (hole) |
+  | 344 | `[0x0a0eee00, 0x0b721100)` | `[0x0b723800, 0x0b764e00)` | `[0x0b6dfc00, 0x0b721100)` | `0x40b00` | `0x0b724300` | `0x0b6e0000` (hole) |
+  | 346 | `[0x0a0eec00, 0x0b721200)` | `[0x0b723800, 0x0b764e00)` | `[0x0b6dfd00, 0x0b721200)` | `0x40b00` | `0x0b724300` | `0x0b6e0000` (hole) |
+
+  `pf3-high-aligned-skip`, with T and main free. The first alignment is the smallest at which T cannot hold the
+  request:
+
+  | Boot | Request | HighAligned, T cannot hold it | HighAligned, T can | High |
+  | --- | --- | --- | --- | --- |
+  | 342 | `0x40100` | `0x8000`: `0x0b6e0000` | `0x4000`: `0x0b724000` | `0x0b724d00` |
+  | 344 | `0x40100` | `0x8000`: `0x0b6e0000` | `0x4000`: `0x0b724000` | `0x0b724d00` |
+  | 346 | `0x40100` | `0x8000`: `0x0b6e0000` | `0x4000`: `0x0b724000` | `0x0b724d00` |
+
+  The free sizes were the same before and after every run.
+
+  The rules: Low and LowAligned take the first free range in address order that holds the block at the
+  alignment asked, High and HighAligned the highest; neither picks the best fit, and a range that holds the
+  block only unaligned is passed over. Inside the range taken, the block lies as `partition-place` measured.
+  The runtime already placed blocks this way; `test_psp_measured_partition_frag` in
+  `tests/native/hle_thread_selftest.c` replays the rows in the runtime's own partition, and the cells of
+  `test_partition_place_inferred_rules` that these rows cover now cite them.
 - **PSP-3000 single-case run of `ge-transfer-mirror` (2026-12-09 UTC)**: one PSP-3000, system software 6.61,
   through PSPLink, game context (`pspver` `0x06060110`, "6.6.1", as that context prints it), one launch on boot 314.
   `ge-transfer-mirror` (case 201, `tests/fixtures/psp_oracle/probe_ge_sample.c`) at `beabf427d`: 14 records (13
@@ -1696,6 +1773,68 @@ One console is one data point; see §11. Nothing here closes issue #70
   The 2026-12-08 attempts of earlier commits took an exception in the enqueue of their first transfer list:
   those lists wrote the texture registers `0xa0`, `0xa8`, `0xa1` and `0xa9` where the transfer registers
   `0xb2` to `0xb5` belong.
+- **PSP-3000 runs of `hle-io-open-cells` and `cpu-edges` (2026-12-22 UTC)**: one PSP-3000, XMB context, three
+  launches of each case, one launch per boot after the `transport-write` preflight (PSP-TRANSPORT-001 is not
+  re-cited): `hle-io-open-cells` on boots 335, 337 and 339, `cpu-edges` on boots 336, 338 and 340. Boot 335 was found idle;
+  each later boot followed a Nakagawa Link restart. A first `cpu-edges` attempt on boot 336
+  stopped while the link was starting, before any module was loaded; the launch cited for that boot followed it. No
+  physical step was needed. Firmware identity: system software
+  6.61 (operator-declared); PSPLink `pspver` reports 6.6.0 in the XMB context; custom firmware ARK-5 5.2.0
+  (operator-declared, not read by a tool); PSPLink v3.2.1 built from `pspdev/psplinkusb` `7a0035d9`. The first
+  two launches of each case were built from `f9cb9ff68` and the third from `cd8d0a20f`, which adds progress steps to case 208 and
+  leaves its measured calls, their order and its records as they were: case 208 in `tests/fixtures/psp_oracle/probe_hle_measure.c` (82 records and the done record) and
+  case 209 in `tests/fixtures/psp_oracle/probe_hle_issues.c` (37 records and the done record). All six envelopes are
+  acceptance-eligible with 0 blockers (evidence class `PSP_HARDWARE`), every record is PASS, and every stream ends
+  COMPLETE PASS. The three `hle-io-open-cells` streams give the same return values and positions. They differ only in
+  how many polls the nine `io-flash-async-*` requests took: 2 in the first two launches and 1 in the third, whose
+  build writes a progress step before the first poll. So the poll count is not cited. The three `cpu-edges` streams
+  are identical except the measured counts and times of `count-rate-222` and `count-rate-333`. The probe removed its `ms0:/NKIOSK03`
+  directory each time. The raw envelopes and host0 logs stay in the private run directory.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-22) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-IO-OPEN-001` | `io-open-*`, `io-seek-*`, `io-ioctl-ms-*`, `io-write-async-*`, `io-flash-*`, `io-host-*`, `hle-io-open-cells-done` | writes on `flash0:` (never attempted), `disc0:` and UMD devices, the poll counts of `io-flash-async-*`, the high word of a refused seek on fonts other than `ltn0.pgf` | MEASURED: 82 records and the done record, all PASS, three times |
+  | `PSP-CPU-EDGES-001` | `div-*`, `divu-*`, `llsc-*`, `mtic-*`, `count-rate-*`, `registry-close*`, `cpu-edges-done` | a system-timer interrupt's acknowledge, `sceRegOpenRegistry` with an invalid mode (neither was attempted) | MEASURED: 37 records and the done record, all PASS, three times |
+
+  What `hle-io-open-cells` establishes (#2811), with a 16-byte probe-owned file:
+  - *Read-only creates.* `ms0:` and `fatms0:` answer alike. `PSP_O_RDONLY | PSP_O_CREAT` opens an existing file and is
+    `0x80010016` on a missing one. With `PSP_O_APPEND` or with `PSP_O_TRUNC` it is `0x80010016` on an existing and on a
+    missing file. With `PSP_O_EXCL` it is `0x80010011` on an existing file, `0x80010016` on a missing one and
+    `0x80010002` under a missing directory. Nothing was created or cut.
+  - *Truncating opens.* `PSP_O_RDONLY | PSP_O_TRUNC` on an existing file (both names) and `PSP_O_RDWR | PSP_O_TRUNC |
+    PSP_O_APPEND` on an existing `ms0:` file are `0x80010016`; the file keeps its 16 bytes.
+  - *Seeks on a read-only descriptor.* On `ms0:` and `fatms0:` a destination of `0x100000000` or more, from any
+    whence, and `SEEK_SET` -1 return `0x80010016` (high word `0xffffffff`) and leave the position at 8; size+16 is
+    reached. A `host0:` file (PSPLink's USB file system, not a game device) reaches every 64-bit destination up to
+    `0x7fffffffffffffff` and returns -1 for `SEEK_SET` -1.
+  - *`sceIoIoctl` on an `ms0:` file.* All 17 calls return `0x80020325` and change neither the output nor the position:
+    `0x01010005` with `SEEK_CUR`, `SEEK_END`, a nonzero reserved word, a 12-byte or no input; `0x01020004` with a 2-byte
+    output or an input; `0x01020007` with a 4-byte output; `0x01030008` with an input; `0x01020001`, `0x01020002`,
+    `0x01d20001`, `0x01f30003`, `0x01f100a6`; and the PGD commands `0x04100001`, `0x04100002` and `0x04100010` on this
+    file, which is not a PGD and was opened without the protected-file flag.
+  - *`sceIoWriteAsync` on a `PSP_O_RDONLY` descriptor* returns `0x80020323` at once on `fatms0:` and `host0:`, as on
+    `ms0:`; the file is unchanged.
+  - *`flash0:` asynchronous seeks* (`ltn0.pgf`, opened read-only). The call returns 0 and the request completes with
+    the direct call's answer: 16 for `SEEK_SET` 16; otherwise `0x80010016`, position unchanged, with high word 0 for
+    `0x100000000` and `0xffffffff` for size+16, -1, `SEEK_CUR` -9 and `SEEK_END` +16. `sceIoLseek32Async` matches.
+  - *Other fonts.* `ltn8.pgf`, `jpn0.pgf` and `kr0.pgf` refuse size+16, -1, `SEEK_END` +16 and `0x100000000` with
+    `0x80010016` and keep the position, as `ltn0.pgf` does.
+
+  What `cpu-edges` establishes (#3915):
+  - *`div` and `divu`.* A zero divisor leaves HI = rs. `div` then leaves LO 1 for a negative rs and `0xffffffff`
+    otherwise; `divu` leaves LO `0xffff` for rs up to `0xffff` and `0xffffffff` from `0x10000`. `0x80000000 / -1`
+    leaves LO `0x80000000` and HI 0. The values HI and LO held before make no difference.
+  - *`ll`/`sc`.* `sc` stores and writes 1 in 8 of 8 trials with nothing between, after a store to the same word and
+    after a store to the next word; it writes 0 and stores nothing in 8 of 8 trials after a `sceKernelGetThreadId`
+    call and after a 1 ms `sceKernelDelayThread`.
+  - *`mfic`/`mtic`.* With interrupts enabled the interrupt-enable word reads 1 and Status `0x00088601`. `mtic` of 0
+    clears Status.IE: the next instruction reads `0x00088600`, and the word reads 0. Writing 1 back restores both.
+    Inside `sceKernelCpuSuspendIntr` the word is 0 and Status `0x00088600`. So the word and Status.IE are one state.
+  - *COP0 Count* advances once per CPU clock cycle: 220.8 to 221.1 counts per system-clock microsecond at 222 MHz
+    and 331.2 to 331.6 at 333 MHz, over windows of about 0.1 s.
+  - *`sceRegCloseRegistry`* returns `0x80082715` for a handle already closed and for the forged handle `0xffffffff`.
+    That is not the `0x8008272E` that `sceRegGetKeysNum` gives a forged handle.
+
 - **PSP-3000 single-case run of `hle-io-seek-edges` (2026-11-11 UTC)**: one PSP-3000, XMB context, one launch on
   its own boot (boot 192) after the `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited). Firmware
   identity: console PSP-3000; system software 6.61 (operator-declared; `flash0:/vsh/etc/version.txt` read
@@ -4374,6 +4513,8 @@ not expected PSP values.
 | `io-umd-eof` | `PSP-IO-EOF-002` | `MEASURED` (2026-11-04, `999f3ce3`, boot 116; single launch, not in the campaign queue) | #1380: read-only, a game disc in the drive: seeks past the end and before the start of two `disc0:` files and of the raw device `umd0:` through `sceIoLseek` and `sceIoLseek32`, each with the position after it, reads across and at the end (count, bytes changed, position), and the UMD state before and after; sizes, the last sector's number and the bytes read stay private |
 | `safe-scalar` | `PSP-SAFE-SCALAR-001` | `MEASURED` (2026-11-17 UTC, PSP-3000, boot 221, XMB context, `86279e852`; 49 records and the done record, all PASS, acceptance-eligible; built as case 141; single launch, not in the campaign queue) | #2640: cells the runtime stops at by name or answers from an emulator, with no device, dialog, GE or radio call and no handler installed: `sceRtcCheckValid` for a day of 0 or past the month's length; `sceRtcGetDayOfWeek` for a month of 0 or 13 to 24, a year of 0 or 10000 and a day past 1000000; `sceRtcGetTime_t` before 1970, past 32 bits and with one field out of range; `sceRtcTickAddYears` from a tick past year 9999; `sceKernelGetThreadmanIdList` for the thread event handler and alarm classes; and where `sceKernelCreateTlspl` places a pool without and with attribute `0x4000`, each address recorded only as a difference from a block the probe allocated; the first TLS row records whether the free memory was one run ([how to read the TLS rows](#reading-the-safe-scalar-tls-rows)). 49 records. See the [2026-11-17 `safe-scalar` bullet](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `partition-place` | `PSP-KERNEL-PARTITION-001` | `MEASURED` (2026-12-08, PSP-3000, firmware 6.61, boot 303, XMB context, `d40719a76`; 20 records, all PASS; built as case 200; single launch, not in the campaign queue) | #3908: where `sceKernelAllocPartitionMemory` places Low, High, LowAligned and HighAligned blocks in the user partition (2), whether Low and High ignore the fifth argument, where an aligned block lies for alignments `0x10` to `0x10000`, and which alignments the aligned types refuse; every block freed before the next row |
+| `partition-frag` | `PSP-KERNEL-PARTITION-002` | `MEASURED` (2026-12-22, PSP-3000, system software 6.61, boots 341, 343 and 345, XMB context, `e51849dfe`; 7 records, all PASS, acceptance-eligible, three runs; built as case 202; not in the campaign queue) | #4050: which free range Low and LowAligned blocks take when a larger lower and a smaller higher range both hold them, and when the lower holds one only unaligned; the High rows made no request |
+| `partition-high-frag` | `PSP-KERNEL-PARTITION-003` | `MEASURED` (2026-12-22, PSP-3000, system software 6.61, boots 342, 344 and 346, XMB context, `e51849dfe`; 6 records, all PASS, acceptance-eligible, three runs; built as case 203; not in the campaign queue) | #4050: the free layout above the largest range, found by bounded search, then which range High and HighAligned blocks take when two or more hold them, and when the higher holds one only unaligned |
 | `ge-transfer-mirror` | `PSP-GE-XFER-MIRROR-001` | `MEASURED` (2026-12-09 UTC, PSP-3000, system software 6.61, boot 314, game context, `beabf427d`; 14 records, all PASS; built as case 201; single launch, not in the campaign queue) | #3578: where a GE block transfer reads and writes when its rectangle lies in or crosses the `0x04200000` and `0x04600000` VRAM views, RAM to VRAM and VRAM to RAM, after two controls that touch no VRAM |
 | `hle-utility-none` | `PSP-HLE-UTILITY-NONE-001` | `MEASURED` (2026-11-04, `999f3ce3`, boot 115, XMB context; single launch, not in the campaign queue) | #1386: `GetStatus`, `Update(1)` and `ShutdownStart` of savedata, the message dialog, netconf, gamedata install and game sharing with no `InitStart`; no dialog is started |
 | `ge-sample` | `PSP-GE-SAMPLE-001` | `MEASURED` (2026-10-28, `86e55611`; single launch, not in the campaign queue) | #282: the raw 8888 pixels of a 16x16 window after 48 through-mode draws (triangle pair and sprite, nearest and bilinear, two parity textures) over 1:1, +0.5-texel, 2x-magnified and 20-to-12 mappings with float and 16-bit vertex words. 816 result records. |
@@ -4406,6 +4547,8 @@ not expected PSP values.
 | `hle-adhocctl-switch` | `PSP-HLE-ADHOCCTL-SWITCH-001` | `MEASURED` (WLAN OFF, `bfbfc20d63b1`) | #4084, case 204. See the [WLAN-off measurement](#psp-hle-adhocctl-switch-001-wlan-off-measurement) for the exact calls and return codes. Each switch position uses a separate boot. |
 | `hle-io-seek` | `PSP-HLE-IO-SEEK-001` | `MEASURED` (2026-11-08, PSP-3000, boot 156, `59520eb0`; 30 records) | #1380: flash0 seeks (64- and 32-bit), sceIoIoctl file commands, and writes on read-only descriptors. |
 | `hle-io-seek-edges` | `PSP-HLE-IO-SEEK-002` | `MEASURED` (2026-11-11, PSP-3000, boot 192, `1a5157e37`; 24 records) | #1380: flash0 SEEK_CUR and past-0x100000000 seeks, and Memory Stick open-flag and async-write cells on a probe-owned file. |
+| `hle-io-open-cells` | `PSP-HLE-IO-OPEN-001` | `MEASURED` (2026-12-22, PSP-3000, boots 335, 337 and 339, `f9cb9ff68` and `cd8d0a20f`; 83 records, three runs with the same results) | #2811: `ms0:` and `fatms0:` open flags, seeks past 4 GiB off `flash0:`, `sceIoIoctl` forms, async writes on read-only descriptors, and `flash0:` async seeks and other fonts. |
+| `cpu-edges` | `PSP-CPU-EDGES-001` | `MEASURED` (2026-12-22, PSP-3000, boots 336, 338 and 340, `f9cb9ff68` and `cd8d0a20f`; 38 records, three runs) | #3915: `div`/`divu` edges, `sc` after a store, a syscall or a thread switch, `mtic` against Status.IE, the COP0 Count rate at 222 and 333 MHz, and `sceRegCloseRegistry` on closed and forged handles. |
 | `hle-nickname-limit` | `PSP-HLE-NICKNAME-001` | `MEASURED` (2026-11-08, PSP-3000, boot 155, `07e58170`; 16 records) | W-NET-1 (#2197): the owner_name key type and the nickname string call at eight buffer lengths; no value bytes. |
 | `vfpu-unmodeled` | `PSP-VFPU-UNMODELED-001` | `MEASURED` (2026-11-08, PSP-3000, boot 157, `d1d8558a`; 115 records; the PSP needed its watchdog afterwards) | #326: VFPU forms the runtime refuses (vcrs, vcmov imm3 7, control 255, VFPU9 widths). POWER RISK. |
 | `vfpu-quad-wb` | `PSP-VFPU-QUADWB-001` | `MEASURED` (2026-11-08, PSP-3000, boot 159, `ecc203af`; 19 records) | #326: lv.q and sv.q with the write-back flag; the base register is unchanged and the access is base plus offset. |

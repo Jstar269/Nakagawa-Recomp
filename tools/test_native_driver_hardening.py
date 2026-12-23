@@ -254,6 +254,12 @@ void dispatch_from_host(CpuState *s, uint32_t entry) {{
 int sr_trace_open(const char *path, const char *title, uint32_t entry) {{ (void)path; (void)title; (void)entry; return 0; }}
 void sr_trace_close(void) {{ g_trace_close_calls++; }}
 void gui_init(const char *title) {{ (void)title; }}
+/* #4545: gui_init refused the display (the "display_refused" mode sets it). */
+static int g_display_refused = 0;
+int gui_display_refused(void) {{ return g_display_refused; }}
+/* #5083: no presenter could open the window a launch needed (the "window_refused" mode sets it). */
+static int g_window_refused = 0;
+int gui_window_refused(void) {{ return g_window_refused; }}
 /* Headless title-acceptance seam (gui.c, sched.c): this harness never requests an acceptance launch. */
 int gui_headless_acceptance_requested(void) {{ return 0; }}
 int gui_headless_acceptance_ready(void) {{ return 0; }}
@@ -786,6 +792,37 @@ int main(int argc, char **argv) {{
         return result;
     }}
 
+    if (strcmp(mode, "display_refused") == 0 || strcmp(mode, "window_refused") == 0) {{
+        /* #4545: a window launch (--gui) whose display gui_init refused ends with status 2
+         * before the game starts: no scheduler run, no audio open, no guest instruction, and the
+         * run's ordered teardown once. "usable": the same launch on a display gui_init took runs
+         * the game. #5083: a launch that needed a window no presenter could open ends the same
+         * way ("window_refused" mode). */
+        if (argc < 4) return 134;
+        if (strcmp(mode, "window_refused") == 0) g_window_refused = strcmp(argv[3], "refused") == 0;
+        else g_display_refused = strcmp(argv[3], "refused") == 0;
+        char *argv_fake[] = {{
+            "driver", "--image", argv[2], "0x08000000", "0x08000010", "none", "none", "--gui"
+        }};
+        int result = driver_main(8, argv_fake);
+        if (g_display_refused || g_window_refused) {{
+            if (g_sched_runs != 0 || g_audio_init_calls != 0 ||
+                g_audio_init_calls_at_guest_start >= 0 || g_gui_shutdown_calls != 1 ||
+                g_trace_close_calls != 1) {{
+                fprintf(stderr, "refused %s: %d scheduler run(s), %d audio open(s), guest "
+                                "started %d, gui_shutdown %d, sr_trace_close %d (want 0, 0, 0, "
+                                "1, 1)\\n", mode, g_sched_runs, g_audio_init_calls,
+                        g_audio_init_calls_at_guest_start >= 0, g_gui_shutdown_calls,
+                        g_trace_close_calls);
+                return 135;
+            }}
+        }} else if (g_sched_runs != 1) {{
+            fprintf(stderr, "usable (%s): %d scheduler run(s), want 1\\n", mode, g_sched_runs);
+            return 136;
+        }}
+        return result;
+    }}
+
     if (strcmp(mode, "audio_open_sched") == 0) {{
         /* #2361: the scheduler path opens the host audio device once, after the scheduler
          * thread is raised (sched_preempt_timer_start), before the guest's first instruction,
@@ -994,7 +1031,7 @@ int main(int argc, char **argv) {{
                 encoding="ascii",
             )
             build_harness(lite_title, ["-DSR_LITE_COMPACT_MEMORY", "-include", str(layout)],
-                          str(RT_DIR / "iso_public.c"))
+                          str(RT_DIR / "iso_public.c"), str(RT_DIR / "iso_dir_walk.c"))
             self.check_lite_disc_load(lite, lite_title, tmpdir, sample_img)
 
             # 1. Valid seed trace
@@ -1123,6 +1160,19 @@ int main(int argc, char **argv) {{
                     self.assertEqual(audio_sched.returncode, 0,
                                      f"open fails={fails} {restart}: "
                                      f"{audio_sched.stderr}{audio_sched.stdout}")
+            # 6c'. #4545: a window launch whose display gui_init refused (no picture mode the
+            # window can show the game, its pause menu and its HUD in) ends with status 2 before
+            # the game starts, after the run's ordered teardown; on a usable display the same
+            # launch runs the game and ends as a normal run.
+            # #5083: so does a launch that needed a window no presenter could open.
+            for mode in ("display_refused", "window_refused"):
+                for display, status in (("refused", 2), ("usable", 0)):
+                    with self.subTest(mode=mode, display=display):
+                        shown = subprocess.run(
+                            [str(exe), mode, str(sample_img), display],
+                            capture_output=True, text=True, timeout=60,
+                        )
+                        self.assertEqual(shown.returncode, status, shown.stderr + shown.stdout)
             # 6d. A scheduler run whose module_start thread could not be created ran no guest
             # thread: the driver ends it with status 2, never as a run that returned (exit 0).
             no_entry_env = os.environ.copy()

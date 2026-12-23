@@ -28,6 +28,7 @@
 #define LIBRARY_ID_PAGER LIBRARY_ID(0x000025u)
 #define LIBRARY_ID_PAGE_LABEL LIBRARY_ID(0x000007u)
 #define LIBRARY_ID_GRID LIBRARY_ID(0x000030u)
+#define LIBRARY_ID_IMAGE_PREVIEW LIBRARY_ID(0x000031u)
 #define LIBRARY_ID_ROW_BASE LIBRARY_ID(0x000100u)
 #define LIBRARY_ID_ROW_BASE_SPAN 0x20u
 /* Disc verification on the library: an added image's check, its progress and
@@ -59,6 +60,7 @@
 #define LIBRARY_ID_FIND_FIELD LIBRARY_ID(0x000091u)
 #define LIBRARY_ID_FIND_BOX LIBRARY_ID(0x000191u)
 #define LIBRARY_ID_FIND_TEXT LIBRARY_ID(0x000092u)
+#define LIBRARY_ID_FIND_NOTE LIBRARY_ID(0x000093u) /* a paste that left something out */
 #define LIBRARY_ID_FIND_ROW_BASE LIBRARY_ID(0x0000A0u)
 #define LIBRARY_ID_FIND_ROW_BASE_SPAN 0x10u
 #define LIBRARY_ID_NO_MATCH LIBRARY_ID(0x0000B0u)
@@ -249,6 +251,25 @@ bool player_ui_library_right_edge(const NkUi *ui, float *right) {
     return found;
 }
 
+/* Base status before launch, package check and rebuild notices take precedence. */
+void player_ui_library_status(PlayerUiTitle *title, const NkUiTheme *theme, bool package_ready,
+                              bool unrecorded, bool seen_boot) {
+    if (package_ready) {
+        title->library_status = NK_UI_STR(ADAPTER_LIBRARY_READY);
+        title->status_marker = "●";
+        title->status_rgba = nk_ui_theme_n1()->ready;
+    } else if (unrecorded) {
+        title->library_status = seen_boot ? NK_UI_STR(ADAPTER_COMPAT_EXPERIMENTAL)
+                                          : NK_UI_STR(ADAPTER_COMPAT_UNTESTED);
+        title->status_marker = seen_boot ? "◆" : "?";
+        title->status_rgba = seen_boot ? nk_ui_theme_n1()->info : theme->muted;
+    } else {
+        title->library_status = NK_UI_STR(ADAPTER_LIBRARY_NEEDS_SETUP);
+        title->status_marker = "▲";
+        title->status_rgba = nk_ui_theme_n1()->warning;
+    }
+}
+
 size_t player_ui_library_grid_count(const PlayerUiLibraryModel *model) {
     if (model == NULL || model->titles == NULL) return 0u;
     if (model->grid != NULL) return model->grid_count;
@@ -366,6 +387,14 @@ static PlayerUiAction library_find_box(NkUi *ui, const PlayerUiLibraryModel *mod
             nk_ui_end_container(ui);
         }
     }
+    if (model->find_paste != UI_KEYBOARD_PASTE_WHOLE) {
+        /* A paste that was cut or refused says so (#4542), until the next edit. */
+        nk_ui_text_role(ui, LIBRARY_ID_FIND_NOTE,
+                        model->find_paste == UI_KEYBOARD_PASTE_PART
+                            ? NK_UI_STR(SHARED_KEYBOARD_PASTE_PART)
+                            : NK_UI_STR(SHARED_KEYBOARD_PASTE_NOTHING),
+                        NK_UI_TYPE_CAPTION, theme->warning);
+    }
     if (model->find_keyboard != NULL) {
         UiKeyboardView view;
         memset(&view, 0, sizeof(view));
@@ -385,6 +414,10 @@ static PlayerUiAction library_find_box(NkUi *ui, const PlayerUiLibraryModel *mod
             break;
         case UI_KEYBOARD_CANCEL:
             result = action(PLAYER_UI_ACTION_FIND_KEY, PLAYER_UI_FIND_CANCEL,
+                            PLAYER_UI_PRIMARY_NONE);
+            break;
+        case UI_KEYBOARD_PASTE:
+            result = action(PLAYER_UI_ACTION_FIND_KEY, PLAYER_UI_FIND_PASTE,
                             PLAYER_UI_PRIMARY_NONE);
             break;
         default:
@@ -456,7 +489,7 @@ static PlayerUiAction library_empty(NkUi *ui, bool with_icon, NkHostKind host) {
         if (pc) {
             nk_ui_text_role(ui, LIBRARY_ID_EMPTY_NOTE,
                             NK_UI_STR(LIBRARY_DROP_DISC_HINT),
-                            NK_UI_TYPE_CAPTION, theme->dim);
+                            NK_UI_TYPE_CAPTION, theme->muted);
         }
         nk_ui_end_container(ui);
     }
@@ -667,6 +700,34 @@ static bool library_heading_fits(NkUi *ui, const PlayerUiLibraryModel *model,
     return used <= room;
 }
 
+/* A path can differ beyond the tile's text width. Show it whole for the card under
+   the pointer or with keyboard/controller focus, without moving its hit target. */
+static void library_image_preview(NkUi *ui, const char *path, float width, float height,
+                                  float gutter) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    const float card_width = width - 2.0f * gutter;
+    NkUiLayout layer = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(width), sizing_fixed(height), 0.0f);
+    NkUiLayout card = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(card_width), sizing_fit(), 0.0f);
+    NkUiStyle box = {0};
+    NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
+    layer.align_x = NK_UI_ALIGN_CENTER;
+    layer.align_y = NK_UI_ALIGN_END;
+    layer.padding_bottom = NK_UI_PROMPT_BAR_HEIGHT + NK_UI_SPACE_3;
+    card.padding_left = card.padding_right = NK_UI_SPACE_4;
+    card.padding_top = card.padding_bottom = NK_UI_SPACE_2;
+    box.fill_rgba = theme->surface_raised;
+    box.border_rgba = theme->line_strong;
+    box.border_width = NK_UI_BORDER_HAIRLINE;
+    box.corner_radius = NK_UI_RADIUS_CONTROL;
+    if (!nk_ui_begin_overlay(ui, LIBRARY_ID_IMAGE_PREVIEW, &layer, NULL, 12)) return;
+    if (nk_ui_begin_container(ui, nk_ui_child_id(LIBRARY_ID_IMAGE_PREVIEW, 1u), &card, &box)) {
+        nk_ui_text(ui, nk_ui_child_id(LIBRARY_ID_IMAGE_PREVIEW, 2u),
+                   nk_ui_text_break_path(ui, path, &text, card_width - 2.0f * NK_UI_SPACE_4), &text);
+        nk_ui_end_container(ui);
+    }
+    nk_ui_end_container(ui);
+}
+
 PlayerUiAction player_ui_screen_library(NkUi *ui,
                                         const PlayerUiLibraryModel *model) {
     const NkUiTheme *theme;
@@ -678,6 +739,9 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
     size_t demo_count;
     size_t game_count;
     bool has_games;
+    bool hovered_title = false;
+    const char *hovered_image = NULL;
+    const char *focused_image = NULL;
     UiKeyboardPad find_pad;
     memset(&find_pad, 0, sizeof(find_pad));
     if (ui == NULL || model == NULL) {
@@ -724,6 +788,7 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
        prompt bar off the window, at any text size (the other pages do the same:
        SCR_PAGE_BODY_SCROLLS in scr_shared.h). */
     layout.scroll = true;
+    layout.scroll_bar = true;
     if (nk_ui_begin_container(ui, LIBRARY_ID_BODY, &layout, NULL)) {
         size_t columns = model->columns > 0u ? model->columns : 1u;
         size_t page_size;
@@ -967,9 +1032,24 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
                                                             : (NkUiArtKind)title->art_kind;
                             tile.icon = title->cover != NULL ? title->cover : title->icon;
                             tile.width = tile_width;
-                            if (nk_ui_tile(ui, PLAYER_UI_ID_LIBRARY_ITEM(index), &tile)) {
+                            /* Another card has this disc ID (#4415): this one names its file
+                               where the shared disc ID would be, and keeps the disc's art tint. */
+                            if (model->image_labels != NULL && model->image_labels[index] != NULL &&
+                                model->image_labels[index][0] != '\0') {
+                                tile.art_key = title->disc_id;
+                                tile.disc_id = model->image_labels[index];
+                            }
+                            NkUiId id = PLAYER_UI_ID_LIBRARY_ITEM(index);
+                            if (nk_ui_tile(ui, id, &tile)) {
                                 result = action(PLAYER_UI_ACTION_OPEN_TITLE, index,
                                                 PLAYER_UI_PRIMARY_NONE);
+                            }
+                            if (nk_ui_hovered(ui, id)) {
+                                hovered_title = true;
+                                hovered_image = tile.art_key ? tile.disc_id : NULL;
+                            }
+                            if (nk_ui_button_focused(ui, id) && tile.art_key) {
+                                focused_image = tile.disc_id;
                             }
                         } else if (nk_ui_add_tile(ui, PLAYER_UI_ID_LIBRARY_ADD,
                                                   NK_UI_STR(LIBRARY_ADD_DISC_TITLE),
@@ -990,6 +1070,8 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
         nk_ui_end_container(ui);
     }
     library_prompts(ui, has_games, model->find_open);
+    const char *image = hovered_title ? hovered_image : focused_image;
+    if (image && !model->find_open) library_image_preview(ui, image, width, height, gutter);
     nk_ui_end_container(ui);
     return result;
 }

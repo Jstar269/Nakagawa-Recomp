@@ -87,6 +87,18 @@ bool nk_platform_dir_exists(const char *path);
  * unreadable parent) is not missing, so a caller about to delete a name must not take it for
  * gone. An entry of any kind, a directory included, is not missing. */
 bool nk_platform_path_missing(const char *path);
+/* Inspect the final component without following links or junctions. Callers
+ * checking a relative path must inspect its parents first. MISSING is the
+ * nk_platform_path_missing answer; any other failed lookup (access denied, a name
+ * the file system refuses, a lost device) is UNKNOWN. A FILE fills *size. */
+typedef enum {
+    NK_ENTRY_UNKNOWN, NK_ENTRY_MISSING, NK_ENTRY_OTHER, NK_ENTRY_DIRECTORY, NK_ENTRY_FILE
+} NkEntryKind;
+NkEntryKind nk_platform_inspect_entry(const char *path, uint64_t *size);
+/* The same answer for what a link or junction at the final component names: a link
+ * whose target is gone is MISSING, and a link is never OTHER here. */
+NkEntryKind nk_platform_inspect_target(const char *path, uint64_t *size);
+
 /* Call fn(name, ctx) for each regular file directly inside dir (names in UTF-8,
  * unsorted; subdirectories are skipped). Stops early when fn returns false.
  * Returns false when dir cannot be opened. */
@@ -114,6 +126,28 @@ bool nk_platform_list_dir_counted(const char *dir, NkDirEntryFn fn, void *ctx,
  * stop it early by returning false. */
 bool nk_platform_list_dir_report_skipped(const char *dir, NkDirEntryFn fn,
                                         NkDirFileFn skipped_name, void *ctx);
+/* One entry of nk_platform_list_dir_sized, read from the listing itself. */
+typedef enum { NK_DIR_ENTRY_FILE, NK_DIR_ENTRY_DIR, NK_DIR_ENTRY_LINK } NkDirEntryKind;
+typedef struct {
+    const char *name;
+    NkDirEntryKind kind;
+    /* A file's length, or a link's own length, never its target's. 0 for a directory. */
+    uint64_t bytes;
+    /* A file's identity, the same under each of its hard links: the volume serial
+       number and file ID on Win32, st_dev and st_ino on POSIX. All zero when the
+       file system gives none. */
+    uint64_t volume, id_high, id_low;
+    /* A file's number of names (hard links) on its volume: st_nlink on POSIX. 0 on
+       Win32, whose listing does not carry it. */
+    uint32_t links;
+} NkDirSizedEntry;
+typedef bool (*NkDirSizedFn)(const NkDirSizedEntry *entry, void *ctx);
+/* nk_platform_list_dir_report_skipped for a walk that adds up sizes, with no call
+   per file. A symlink or a junction is a NK_DIR_ENTRY_LINK, never followed; any
+   other reparse point, a cloud file not on this computer and any other kind of
+   entry go to skipped_name (required). */
+bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn skipped_name,
+                                void *ctx);
 /* Flush f's buffered bytes and have the operating system put them on the disk
  * (fflush, then FlushFileBuffers or fsync). False when either fails. */
 bool nk_platform_sync_file(FILE *f);
@@ -122,9 +156,8 @@ bool nk_platform_sync_file(FILE *f);
 bool nk_platform_random_bytes(void *out, size_t n);
 /* Put dir's own entries (names added, renamed or removed in it) on the disk:
  * fsync on the directory on POSIX, where a file system that cannot sync a
- * directory (EINVAL) counts as done. NTFS journals directory changes and
- * nk_rename_utf8 renames with MOVEFILE_WRITE_THROUGH, so Win32 has nothing to
- * do and returns true when dir exists. */
+ * directory (EINVAL) counts as done. FlushFileBuffers on the directory's handle
+ * on Win32, where a file system that has no such flush counts as done too. */
 bool nk_platform_sync_dir(const char *dir);
 /* Call fn(root, ctx) for the root of each drive the computer has mounted that a user could
  * plug in or carry: on Win32 the root of every fixed or removable drive letter; on macOS each
@@ -157,11 +190,48 @@ typedef enum {
  * exist or cannot be resolved. */
 bool nk_platform_volume_info(const char *path, NkVolumeKind *kind, bool *is_volume_root,
                              char *resolved, size_t resolved_size);
-/* The bytes of every regular file under path (path itself when it is a file),
- * without following a symlink, junction or other reparse point: one counts as
- * nothing. A top-level child of path named skip_child (NULL for none) is left
- * out. A missing path is 0 bytes and true; false means a part could not be read. */
+/* The space the regular files under path take (path itself when it is a file):
+ * each file once, however many names (hard links) it has there (#4557). Built on
+ * nk_platform_list_dir_sized, so the sizes come from the listing. A symlink,
+ * junction or other reparse point is not followed and counts as nothing, and so
+ * does an entry the listing cannot size. A top-level child of path named
+ * skip_child (NULL for none) is left out. A missing path is 0 bytes and true;
+ * false means a part could not be read. */
 bool nk_platform_tree_size(const char *path, const char *skip_child, uint64_t *out_bytes);
+/* One name of a file, met by nk_platform_tree_tally. */
+typedef struct {
+    uint64_t volume, id_high, id_low; /* as NkDirSizedEntry; all zero: no identity */
+    uint64_t bytes;
+    uint32_t links; /* the file's names on its volume; 0 when not asked for or not known */
+    uint32_t walk;
+} NkTreeName;
+/* The files under one or more trees, each walk tagged by the caller. Start it
+ * zeroed; free it with nk_platform_tree_tally_free. */
+typedef struct {
+    /* Set before the first walk to learn each file's number of names too, so that
+       nk_platform_tree_tally_files can tell a file that also has a name outside
+       the walks. The POSIX listing carries it; Win32 opens each file for it, and a
+       file it cannot open keeps 0 (not known) and still counts, instead of failing
+       the walk. */
+    bool want_links;
+    /* Every name met: what a copy of the trees writes, links not kept. */
+    uint64_t name_bytes;
+    NkTreeName *names;
+    size_t count, capacity;
+} NkTreeTally;
+/* Adds the regular files under path (path itself when it is a file, which then
+ * has no identity), as nk_platform_tree_size walks them, tagged walk (below 32).
+ * A missing path adds nothing and is true. False when a part could not be read;
+ * nothing of this walk is kept then. */
+bool nk_platform_tree_tally(NkTreeTally *tally, const char *path, const char *skip_child,
+                            uint32_t walk);
+/* Called once per file the walks met: its bytes, the walks that met one of its
+ * names (bit 1u << walk), and whether they met every name it has (true when its
+ * number of names is not known). */
+typedef void (*NkTreeFileFn)(uint64_t bytes, uint32_t walks, bool every_name, void *ctx);
+/* Calls fn for each file of tally (it sorts the names it holds). */
+void nk_platform_tree_tally_files(NkTreeTally *tally, NkTreeFileFn fn, void *ctx);
+void nk_platform_tree_tally_free(NkTreeTally *tally);
 /* Delete path and everything under it, without following a symlink, junction or
  * other reparse point: the link itself is removed, never its target. A
  * top-level child named skip_child (NULL for none) is kept, and then so is
@@ -184,6 +254,12 @@ bool nk_platform_mkdir_p(const char *dir_path);
  * any name the host gives it (on Win32 an 8.3 short name or a case-folded
  * spelling among them): NULL with errno EEXIST otherwise, never a truncation. */
 bool nk_platform_mkdir_p_private(const char *dir_path);
+/* Create a single private directory at `dir_path` only when nothing is at `dir_path` yet.
+ * The parent directory must already exist. POSIX uses owner-only permissions (0700) and
+ * refuses any existing entry (a symlink included); Win32 uses CreateDirectoryW.
+ * Returns 0 when created, 1 when an entry already exists at `dir_path`, -1 on any other
+ * failure. */
+int nk_platform_mkdir_exclusive_private(const char *dir_path);
 FILE *nk_platform_fopen_private(const char *path, const char *mode);
 
 /* The operating system's name and version for a User-Agent's system part, such as
@@ -522,6 +598,13 @@ void nk_platform_single_instance_release(NkSingleInstance *instance);
    file each time this one locks it (lock->failure HELD), or the file cannot be opened or
    locked (IO). */
 bool nk_platform_file_lock_acquire(NkFileLock *lock, const char *path, unsigned timeout_ms);
+/* Test once, without waiting, whether another holder keeps the lock on an existing file,
+   the same lock nk_platform_file_lock_acquire takes. Nothing is created: the file is
+   opened only when it exists (POSIX: never through a symlink), locked, and released at
+   once. True when it was free. False with *failure (may be NULL) HELD when another holder
+   keeps it, or IO when it cannot be opened or locked (a missing file included), or when
+   the name no longer opens the file that was locked (removed or replaced meanwhile). */
+bool nk_platform_file_lock_probe_existing(const char *path, NkFileLockFailure *failure);
 /* Release a lock; one not held is left alone. */
 void nk_platform_file_lock_release(NkFileLock *lock);
 /* Close this reference without unlocking: on POSIX a child that inherited the locked
@@ -819,6 +902,12 @@ bool nk_platform_spawn_tool(
     NkProcessHandle *out_process
 );
 
+/* POSIX desktop only. Runs a tool with input_fd as standard input and the supplied
+ * complete environment. The caller owns input_fd and keeps it open through spawn. */
+bool nk_platform_spawn_tool_with_input(const char *executable_path, const char *const *argv,
+                                       const char *const *environment, int input_fd,
+                                       const char *output_log_path, NkProcessHandle *out_process);
+
 /* nk_platform_spawn_tool, with the child started at `priority` as
  * nk_platform_spawn_process_at_priority starts it. On Android the tool-folder rule applies
  * first, at every priority, and a low tool child is niced before exec as on the desktop. */
@@ -862,8 +951,9 @@ bool nk_platform_bring_process_window_to_front(const NkProcessHandle *process);
 /* Ends the process and its children, then waits a bounded time for it to go, so a stopped
    process is not still writing once the caller goes on. POSIX sends SIGTERM, then SIGKILL,
    and reaps the child (up to about 3 s). Win32 terminates its job and the process and waits
-   up to NK_PLATFORM_TERMINATE_WAIT_MS; is_active stays true there when it had not ended by
-   then. The caller's thread blocks for that wait. */
+   up to NK_PLATFORM_TERMINATE_WAIT_MS. On both, is_active stays true when it had not ended
+   by then, and the handle stays valid for a later nk_platform_is_process_running. The
+   caller's thread blocks for that wait. */
 #define NK_PLATFORM_TERMINATE_WAIT_MS 2000
 void nk_platform_terminate_process(NkProcessHandle *process);
 void nk_platform_close_process(NkProcessHandle *process);
@@ -890,6 +980,78 @@ typedef enum {
 } NkHostKind;
 
 NkHostKind nk_platform_host_kind(void);
+
+/* What kind of device this is, beside which system it runs (#5109): a Steam Deck is a Linux PC
+   and a TV box runs Android, but neither is used like a desk computer. Decided once, from what
+   the system reports locally (nothing is sent anywhere), by nk_device_form_from's rule below,
+   so the rule compiles and is tested on every host. NK_DEVICE_UNKNOWN
+   means "keep today's behaviour"; callers treat it like the host kind alone. */
+typedef enum {
+    NK_DEVICE_UNKNOWN = 0,
+    NK_DEVICE_DESKTOP,
+    NK_DEVICE_HANDHELD,
+    NK_DEVICE_PHONE_OR_TABLET,
+    NK_DEVICE_TV
+} NkDeviceForm;
+
+/* What the platform layer read about the device, each NULL when the system did not say
+   (nk_platform_device_form, #5109). host is an NkHostKind. */
+typedef struct {
+    int host;
+    const char *board_vendor;  /* Linux: /sys/devices/virtual/dmi/id/board_vendor */
+    const char *product_name;  /* Linux: /sys/devices/virtual/dmi/id/product_name */
+    const char *steam_deck;    /* SteamDeck, which Steam sets to 1 on a Steam Deck */
+    const char *android_form;  /* NK_ANDROID_DEVICE_FORM from the launcher: "tv" or "touch" */
+} NkDeviceFacts;
+
+/* True when fact, its trailing whitespace ignored, is exactly word. */
+static inline bool nk_device_fact_is(const char *fact, const char *word) {
+    if (!fact) return false;
+    size_t n = strlen(fact);
+    while (n && (fact[n - 1] == '\n' || fact[n - 1] == '\r' || fact[n - 1] == ' ' ||
+                 fact[n - 1] == '\t')) {
+        --n;
+    }
+    return n == strlen(word) && strncmp(fact, word, n) == 0;
+}
+
+/* The device form (an NkDeviceForm) for facts: a Steam Deck (Valve's board, product Jupiter or
+   Galileo, or SteamDeck=1) is a handheld; another Windows, Linux or macOS machine a desktop; an
+   Android device a TV when the launcher says so, else a phone or tablet; anything else unknown.
+   Trailing whitespace in a fact is ignored, as /sys files end with a newline. Inline, so a
+   harness that builds one platform file alone links nothing more. */
+static inline int nk_device_form_from(const NkDeviceFacts *facts) {
+    if (!facts) return NK_DEVICE_UNKNOWN;
+    switch ((NkHostKind)facts->host) {
+        case NK_HOST_WINDOWS:
+        case NK_HOST_LINUX:
+        case NK_HOST_MACOS:
+            if (nk_device_fact_is(facts->steam_deck, "1") ||
+                (nk_device_fact_is(facts->board_vendor, "Valve") &&
+                 (nk_device_fact_is(facts->product_name, "Jupiter") ||
+                  nk_device_fact_is(facts->product_name, "Galileo")))) {
+                return NK_DEVICE_HANDHELD;
+            }
+            return NK_DEVICE_DESKTOP;
+        case NK_HOST_ANDROID:
+            return nk_device_fact_is(facts->android_form, "tv") ? NK_DEVICE_TV : NK_DEVICE_PHONE_OR_TABLET;
+        default:
+            return NK_DEVICE_UNKNOWN;
+    }
+}
+
+/* "desktop", "handheld", "phone or tablet", "TV" or "unknown". */
+static inline const char *nk_device_form_name(int form) {
+    switch (form) {
+        case NK_DEVICE_DESKTOP: return "desktop";
+        case NK_DEVICE_HANDHELD: return "handheld";
+        case NK_DEVICE_PHONE_OR_TABLET: return "phone or tablet";
+        case NK_DEVICE_TV: return "TV";
+        default: return "unknown";
+    }
+}
+
+NkDeviceForm nk_platform_device_form(void);
 
 /* Linux Steam integration: discover the common per-user Steam root and conservatively check
    `$HOME/.steam/steam.pid`. The supplied account check distinguishes usable roots from ones
@@ -935,6 +1097,11 @@ const char *nk_platform_env_user_name(void);
    variable is unset (`out` empty), and -1 when it does not fit `cap` bytes or is not valid
    UTF-16 (`out` empty). */
 int nk_platform_env_utf8(const char *name, char *out, size_t cap);
+/* This machine's name in UTF-8 as the system reports it, whatever the environment says:
+   gethostname on POSIX, GetComputerNameW on Win32. A desktop session on Linux or macOS often
+   has no exported HOSTNAME, so a report's redaction asks here too (#5038). True with the name
+   in `out`; false, `out` empty, when the system gives none or it does not fit `cap` bytes. */
+bool nk_platform_machine_name_utf8(char *out, size_t cap);
 
 /* This process's id (_getpid on Win32, getpid on POSIX). */
 unsigned long nk_platform_process_id(void);

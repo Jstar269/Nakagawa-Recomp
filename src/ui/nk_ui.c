@@ -33,7 +33,8 @@ typedef struct {
 typedef enum {
     NK_UI_CUSTOM_SLOT_PROMPT = 1,
     NK_UI_CUSTOM_SLOT_SHAPES = 2,
-    NK_UI_CUSTOM_SLOT_IMAGE = 3
+    NK_UI_CUSTOM_SLOT_IMAGE = 3,
+    NK_UI_CUSTOM_SLOT_TOGGLE = 4
 } NkUiCustomSlotKind;
 
 typedef struct {
@@ -42,7 +43,25 @@ typedef struct {
     NkUiShapeArt art;
     NkUiImageArt image;
     float image_alpha;      /* how far the image has faded in, 0..1 */
+    bool toggle_on;
+    bool toggle_disabled;
+    bool toggle_held;       /* pressed and not yet released */
+    float toggle_pos;       /* where the knob is drawn: 0 at Off's end, 1 at On's (#5338) */
 } NkUiCustomSlot;
+
+/* A switch's slide (#5338): when one drawn in the last frame changes state, its knob and track
+   ease to the new end over NK_UI_MOTION_FAST. Its state changes at once: only the drawing
+   eases. Kept per switch while it is drawn. */
+#define NK_UI_TOGGLE_SLIDES 64u
+typedef struct {
+    NkUiId id;
+    uint32_t subject;       /* what the switch stood for (nk_ui_toggle_subject), 0 by default */
+    bool on;                /* the state the knob is moving to, or rests at */
+    float from;             /* where the knob was when the slide began */
+    double start_s;         /* when the slide began */
+    bool sliding;
+    bool seen;              /* drawn in this frame */
+} NkUiToggleSlide;
 
 /* A picture's fade: art that reaches a place already on screen eases in over
    NK_UI_MOTION_SLOW. Kept per picture element while it is drawn. */
@@ -64,6 +83,11 @@ typedef struct {
    notch. A held pointer that scrolls a container further than the slop is a
    drag, so its release is no click. */
 #define NK_UI_WHEEL_NOTCH_PX 48.0f
+/* The right stick pushed all the way scrolls this many logical px a second, and less in
+   proportion. A frame after an idle wait counts as no longer than NK_UI_STICK_FRAME_S, so
+   the first one does not jump by the time the launcher slept. */
+#define NK_UI_STICK_SCROLL_PX_S 1200.0f
+#define NK_UI_STICK_FRAME_S 0.05f
 #define NK_UI_DRAG_SLOP 8.0f
 /* Floating layers: a modal card over the page, the focus ring over both. */
 #define NK_UI_Z_MODAL 1
@@ -91,6 +115,7 @@ enum {
     NK_UI_ERROR_OPEN_CONTAINER,
     NK_UI_ERROR_DRAW,
     NK_UI_ERROR_EVENT_QUEUE,
+    NK_UI_ERROR_SCREEN_CACHE,
     NK_UI_ERROR_END             /* one past the last; stays at most 29 */
 };
 /* Compile-time check in the C99 form (no _Static_assert under -std=c99): an
@@ -134,25 +159,39 @@ struct NkUi {
     bool pointer_hover;
     bool pointer_sent;          /* this frame's events already told Clay */
     NkUiId hover_id;
-    float press_travel;         /* how far a held pointer has scrolled since the press */
+    float press_x;              /* where the pointer went down, to tell a drag from a click */
+    float press_y;
     /* Scroll containers: the ones this frame opens, the ones the last layout
        held (Clay's scrolling and the wheel work on those), the innermost one
        open now, the wheel notches this frame's events gave them, and whether
        one moved. */
     NkUiId scroll_ids[NK_UI_SCROLL_MAX];
+    bool scroll_bars[NK_UI_SCROLL_MAX];
+    bool scroll_modal[NK_UI_SCROLL_MAX]; /* the frame's modal card, or in it */
     size_t scroll_count;
     NkUiId laid_ids[NK_UI_SCROLL_MAX];
+    bool laid_modal[NK_UI_SCROLL_MAX];
     size_t laid_count;
     NkUiId open_scroller;
     NkUiId scroller_stack[64];
     NkUiId container_ids[64];   /* the open containers, outermost first */
     float wheel_notches;
+    float stick_push;           /* the right stick's last NK_UI_EV_SCROLL */
     bool scroll_moving;
+    /* The laid containers the player's wheel, stick, drag or a drag's momentum moved in this
+       frame's nk_ui_begin (nk_ui_scrolled_by_player). */
+    NkUiId player_scrolled[NK_UI_SCROLL_MAX];
+    size_t player_scrolled_count;
     bool transitioning;     /* a transition ran in the last frame's layout */
     uint32_t ring_generation; /* the focus ring's element; a new one cuts to a new page */
     NkUiArtFade art_fades[NK_UI_ART_FADES];
     size_t art_fade_count;
     bool art_fading;        /* a picture is still fading in this frame */
+    NkUiToggleSlide toggle_slides[NK_UI_TOGGLE_SLIDES];
+    size_t toggle_slide_count;
+    bool toggle_sliding;    /* a switch is still sliding in this frame */
+    NkUiId toggle_subject_id;   /* the switch nk_ui_toggle_subject last named, and its subject */
+    uint32_t toggle_subject;
     /* The launcher's backdrop (nk_ui_backdrop): its picture, how far it has faded
        in (0-1, before easing), whether it is shown, and whether this frame drew it. */
     struct {
@@ -185,6 +224,12 @@ struct NkUi {
     bool wave_palette_ok;
     NkUiCustomSlot custom[NK_UI_CUSTOM_SLOTS];
     size_t custom_count;
+    /* What this frame floated over its page (nk_ui_floating_over): whether it declared a
+       modal card, and the overlays it declared (overlays_lost: more than were kept). */
+    bool modal_declared;
+    bool overlays_lost;
+    size_t overlay_count;
+    NkUiId overlays[8];
     NkUiTextBlock *text_blocks;    /* the chain, first block first */
     NkUiTextBlock *text_block;     /* the block being filled this frame */
     size_t (*display_text)(const char *in, char *out, size_t out_size);
@@ -195,6 +240,8 @@ struct NkUi {
     size_t tap_count;
     bool taps_queued;
     bool tapped_back;
+    void *screen_cache;
+    void (*screen_cache_destroy)(void *cache);
 };
 
 void *nk_ui_clay_create(size_t arena_bytes, float width, float height,
@@ -231,10 +278,11 @@ bool nk_ui_clay_appeared(void *clay, NkUiId id);
 void nk_ui_clay_set_debug(void *clay, bool enabled);
 bool nk_ui_clay_debug(void *clay);
 float nk_ui_clay_update_scroll(void *clay, const NkUiId *ids, size_t count, float wheel_px,
-                               float delta_s);
+                               float delta_s, float *by_player);
 NkUiId nk_ui_clay_pointer_target(void *clay, bool (*accept)(void *user, NkUiId id), void *user);
 bool nk_ui_clay_end(void *clay, NkUiDrawBuffer *draw, float density,
-                    float delta_s, NkUiClayPaint paint, void *paint_user);
+                    float delta_s, NkUiClayPaint paint, NkUiClayScissorEnd on_scissor_end,
+                    void *paint_user);
 size_t nk_ui_dump_draw_list(const NkUiDrawList *list, char *out, size_t cap);
 void nk_ui_clay_report_own(void *clay, unsigned bit, const char *kind, const char *text,
                            bool fatal);
@@ -343,16 +391,22 @@ static void nk_ui_update_focus_from_events(NkUi *ui) {
             ui->pointer_hover = true;
             nk_ui_send_pointer(ui);
             focused = press || release ? nk_ui_pointer_target(ui) : 0u;
+            if (!press && !release && event->down && ui->pointer_press_id != 0u &&
+                hypotf(event->x - ui->press_x, event->y - ui->press_y) > NK_UI_DRAG_SLOP) {
+                /* The pointer moved far enough while held: a drag, never a click. */
+                ui->pointer_press_id = 0u;
+            }
             if (press) {
                 ui->pointer_press_id = focused;
-                ui->press_travel = 0.0f;
-                if (focused != 0u && nk_ui_focus_set(ui->focus_graph, focused)) {
+                ui->press_x = event->x;
+                ui->press_y = event->y;
+                if (focused != 0u && nk_ui_focus_press(ui->focus_graph, focused)) {
                     nk_ui_bind_activations(ui, i, focused);
                     ui->focused = focused;
                 }
                 nk_ui_consume_event(ui, i);
             } else if (release && focused != 0u && focused == ui->pointer_press_id &&
-                       nk_ui_focus_set(ui->focus_graph, focused)) {
+                       nk_ui_focus_press(ui->focus_graph, focused)) {
                 nk_ui_bind_activations(ui, i, focused);
                 ui->pointer_press_id = 0u;
                 ui->focused = focused;
@@ -549,6 +603,11 @@ void nk_ui_destroy(NkUi *ui) {
     if (ui == NULL) {
         return;
     }
+    if (ui->screen_cache != NULL && ui->screen_cache_destroy != NULL) {
+        ui->screen_cache_destroy(ui->screen_cache);
+        ui->screen_cache = NULL;
+        ui->screen_cache_destroy = NULL;
+    }
     nk_ui_clay_destroy(ui->clay);
     nk_ui_focus_graph_destroy(ui->focus_graph);
     nk_ui_draw_buffer_destroy(&ui->draw);
@@ -595,12 +654,18 @@ void nk_ui_drop_input(NkUi *ui) {
     ui->event_count = 0u;
     ui->held_count = 0u;
     ui->input_held = false;
+    ui->stick_push = 0.0f;
 }
 
 void nk_ui_push_event(NkUi *ui, const NkUiEvent *event) {
     bool down;
     size_t i;
     if (ui == NULL || event == NULL) {
+        return;
+    }
+    if (event->type == NK_UI_EV_SCROLL) {
+        /* A state, not a press: only the newest counts, so none waits in the queue. */
+        ui->stick_push = isfinite(event->y) ? fmaxf(-1.0f, fminf(1.0f, event->y)) : 0.0f;
         return;
     }
     if (ui->event_count == sizeof(ui->events) / sizeof(ui->events[0])) {
@@ -656,6 +721,74 @@ static void nk_ui_restore_held_events(NkUi *ui) {
     ui->held_count = 0u;
 }
 
+/* The container the right stick scrolls towards push (down positive), or 0: the innermost
+   one around the focused control with room that way, so a list at its end hands on to its
+   page. Focus outside every container that can scroll (a card's buttons under its text, a
+   top bar's tab) leaves the largest one; a modal card's page never moves behind it. */
+static NkUiId nk_ui_stick_target(const NkUi *ui, float push, NkUiScrollState *state) {
+    NkUiId around[NK_UI_SCROLL_MAX];
+    size_t count = nk_ui_focus_containers(ui->focus_graph, ui->focused, around, NK_UI_SCROLL_MAX);
+    NkUiId target = 0u;
+    float largest = 0.0f;
+    bool scrolls = false;
+    size_t i;
+    for (i = 0u; i < count; ++i) {
+        if (!nk_ui_clay_scroll_state(ui->clay, around[i], state) || state->max_offset <= 0.0f) {
+            continue;
+        }
+        scrolls = true;
+        if (push > 0.0f ? state->offset < state->max_offset : state->offset > 0.0f) {
+            return around[i];
+        }
+    }
+    for (i = 0u; !scrolls && i < ui->laid_count; ++i) {
+        NkUiScrollState laid;
+        NkUiRect rect;
+        if ((!ui->modal_declared || ui->laid_modal[i]) &&
+            nk_ui_clay_scroll_state(ui->clay, ui->laid_ids[i], &laid) &&
+            laid.max_offset > 0.0f && nk_ui_clay_element_rect(ui->clay, ui->laid_ids[i], &rect) &&
+            rect.w * rect.h > largest) {
+            largest = rect.w * rect.h;
+            target = ui->laid_ids[i];
+            *state = laid;
+        }
+    }
+    return target;
+}
+
+/* The right stick's scrolling for this frame, after Clay's own. */
+static void nk_ui_stick_scroll(NkUi *ui) {
+    NkUiScrollState state;
+    NkUiId target;
+    float offset;
+    size_t i;
+    if (ui->stick_push == 0.0f) {
+        return;
+    }
+    target = nk_ui_stick_target(ui, ui->stick_push, &state);
+    if (target == 0u) {
+        return;
+    }
+    offset = state.offset + ui->stick_push * NK_UI_STICK_SCROLL_PX_S *
+                                fminf((float)ui->frame_delta_s, NK_UI_STICK_FRAME_S);
+    offset = fmaxf(0.0f, fminf(state.max_offset, offset));
+    /* A held stick with room left is in motion even on a frame that added no time, so the
+       host does not go back to waiting for input. */
+    if (ui->stick_push > 0.0f ? state.offset < state.max_offset : state.offset > 0.0f) {
+        ui->scroll_moving = true;
+    }
+    if (offset == state.offset) {
+        return;
+    }
+    nk_ui_clay_scroll_to(ui->clay, target, offset);
+    for (i = 0u; i < ui->player_scrolled_count; ++i) {
+        if (ui->player_scrolled[i] == target) return;
+    }
+    if (ui->player_scrolled_count < NK_UI_SCROLL_MAX) {
+        ui->player_scrolled[ui->player_scrolled_count++] = target;
+    }
+}
+
 void nk_ui_begin(NkUi *ui, double now_s) {
     size_t first_spatial;
     size_t i;
@@ -707,17 +840,22 @@ void nk_ui_begin(NkUi *ui, double now_s) {
     ui->hover_id = ui->pointer_hover && ui->pointer_inside ? nk_ui_pointer_target(ui) : 0u;
     {
         NkUiFocusScrollRequest request;
+        float by_player[NK_UI_SCROLL_MAX];
+        size_t laid;
         float moved = nk_ui_clay_update_scroll(ui->clay, ui->laid_ids, ui->laid_count,
                                                ui->wheel_notches * NK_UI_WHEEL_NOTCH_PX,
-                                               (float)ui->frame_delta_s);
+                                               (float)ui->frame_delta_s, by_player);
         ui->scroll_moving = moved > 0.0f;
+        /* The page's own scrolling (a focus ring brought into view under a press) is not the
+           pointer's travel: a drag is the pointer moving past NK_UI_DRAG_SLOP while held. */
         ui->wheel_notches = 0.0f;
-        if (ui->pointer_down) {
-            ui->press_travel += moved;
-            if (ui->press_travel > NK_UI_DRAG_SLOP) {
-                ui->pointer_press_id = 0u;
+        ui->player_scrolled_count = 0u;
+        for (laid = 0u; laid < ui->laid_count && laid < NK_UI_SCROLL_MAX; ++laid) {
+            if (by_player[laid] > 0.01f) {
+                ui->player_scrolled[ui->player_scrolled_count++] = ui->laid_ids[laid];
             }
         }
+        nk_ui_stick_scroll(ui);
         /* Focus that moved into a scroll container brings its control into view. */
         while (nk_ui_focus_take_scroll(ui->focus_graph, &request)) {
             nk_ui_clay_scroll_to(ui->clay, request.scroller, request.scroll_y);
@@ -734,6 +872,9 @@ void nk_ui_begin(NkUi *ui, double now_s) {
     ui->frame_ok = true;
     memset(&ui->waves, 0, sizeof(ui->waves));
     ui->custom_count = 0u;
+    ui->modal_declared = false;
+    ui->overlays_lost = false;
+    ui->overlay_count = 0u;
     {
         NkUiTextBlock *block;
         for (block = ui->text_blocks; block != NULL; block = block->next) {
@@ -789,6 +930,9 @@ static bool nk_ui_open(NkUi *ui, NkUiId id, const NkUiLayout *layout, const NkUi
             nk_ui_fail(ui, NK_UI_ERROR_SCROLL_MAX, "SCROLL_CONTAINERS_EXCEEDED",
                        "The frame opened more scroll containers than NK_UI_SCROLL_MAX.");
         } else {
+            ui->scroll_bars[ui->scroll_count] = layout->scroll_bar;
+            ui->scroll_modal[ui->scroll_count] =
+                ui->modal_declared || (floating != NULL && floating->z == NK_UI_Z_MODAL);
             ui->scroll_ids[ui->scroll_count++] = id;
         }
         nk_ui_register_scroller(ui, id);
@@ -817,7 +961,11 @@ bool nk_ui_begin_modal(NkUi *ui, NkUiId id, const NkUiLayout *layout, const NkUi
     memset(&modal, 0, sizeof(modal));
     modal.z = NK_UI_Z_MODAL;
     modal.centered = true;
-    return nk_ui_open(ui, id, layout, style, &modal);
+    if (!nk_ui_open(ui, id, layout, style, &modal)) {
+        return false;
+    }
+    ui->modal_declared = true;
+    return true;
 }
 
 bool nk_ui_begin_overlay(NkUi *ui, NkUiId id, const NkUiLayout *layout, const NkUiStyle *style,
@@ -826,7 +974,15 @@ bool nk_ui_begin_overlay(NkUi *ui, NkUiId id, const NkUiLayout *layout, const Nk
     memset(&overlay, 0, sizeof(overlay));
     overlay.z = z > NK_UI_Z_RING ? z : (int16_t)(NK_UI_Z_RING + 1);
     overlay.passthrough = true;
-    return nk_ui_open(ui, id, layout, style, &overlay);
+    if (!nk_ui_open(ui, id, layout, style, &overlay)) {
+        return false;
+    }
+    if (ui->overlay_count < sizeof(ui->overlays) / sizeof(ui->overlays[0])) {
+        ui->overlays[ui->overlay_count++] = id;
+    } else {
+        ui->overlays_lost = true;
+    }
+    return true;
 }
 
 void nk_ui_end_container(NkUi *ui) {
@@ -884,9 +1040,6 @@ void nk_ui_button_configuration(const NkUi *ui, uint32_t flags,
     } else if (primary) {
         style->fill_rgba = ui->theme.accent_dark;
         style->border_rgba = ui->theme.accent_dark;
-    } else if ((flags & NK_UI_BUTTON_ON) != 0u) {
-        style->fill_rgba = ui->theme.surface_high;
-        style->border_rgba = ui->theme.accent_dark;
     } else {
         style->fill_rgba = 0x00000000u;
         style->border_rgba = ui->theme.line_strong;
@@ -905,9 +1058,6 @@ uint32_t nk_ui_button_text_rgba(const NkUi *ui, uint32_t flags) {
     }
     if ((flags & NK_UI_BUTTON_DANGER) != 0u) {
         return ui->theme.error;
-    }
-    if ((flags & NK_UI_BUTTON_ON) != 0u) {
-        return ui->theme.accent_dark;
     }
     return ui->theme.paper;
 }
@@ -1062,8 +1212,49 @@ float nk_ui_text_scale(const NkUi *ui) {
     return ui != NULL ? ui->text_scale : 1.0f;
 }
 
+float nk_ui_density(const NkUi *ui) {
+    return ui != NULL ? ui->scale.density : 1.0f;
+}
+
 float nk_ui_layout_width(const NkUi *ui) {
     return ui != NULL ? ui->scale.logical_w : 0.0f;
+}
+
+void *nk_ui_screen_cache(const NkUi *ui) {
+    return ui != NULL ? ui->screen_cache : NULL;
+}
+
+void nk_ui_set_screen_cache(NkUi *ui, void *cache, void (*destroy)(void *cache)) {
+    if (ui == NULL) {
+        if (cache != NULL && destroy != NULL) {
+            destroy(cache);
+        }
+        return;
+    }
+    if (ui->screen_cache != NULL && ui->screen_cache != cache &&
+        ui->screen_cache_destroy != NULL) {
+        ui->screen_cache_destroy(ui->screen_cache);
+    }
+    ui->screen_cache = cache;
+    ui->screen_cache_destroy = cache != NULL ? destroy : NULL;
+}
+
+void *nk_ui_screen_cache_of(const NkUi *ui, void (*destroy)(void *cache)) {
+    return ui != NULL && destroy != NULL && ui->screen_cache_destroy == destroy
+               ? ui->screen_cache
+               : NULL;
+}
+
+void nk_ui_free_screen_cache_of(NkUi *ui, void (*destroy)(void *cache)) {
+    if (nk_ui_screen_cache_of(ui, destroy) != NULL) nk_ui_set_screen_cache(ui, NULL, NULL);
+}
+
+void nk_ui_report_screen_cache_error(NkUi *ui) {
+    if (ui == NULL) {
+        return;
+    }
+    nk_ui_fail(ui, NK_UI_ERROR_SCREEN_CACHE, "SCREEN_CACHE_FULL",
+               "screen cache exceeded capacity or allocation failed");
 }
 
 float nk_ui_text_width(const NkUi *ui, const char *text, const NkUiTextStyle *style) {
@@ -1770,6 +1961,145 @@ bool nk_ui_prompt_glyph_in(NkUi *ui, NkUiId id, NkUiPromptStyle style, NkUiPromp
     return true;
 }
 
+/* Round the track once. Insetting a second Clay box can move just one
+   edge a pixel at fractional density, and a Clay border is in logical units. */
+#define NK_UI_TOGGLE_HEIGHT 26.0f
+#define NK_UI_TOGGLE_KNOB 20.0f
+
+void nk_ui_toggle_subject(NkUi *ui, NkUiId id, uint32_t subject) {
+    if (ui == NULL) return;
+    ui->toggle_subject_id = id;
+    ui->toggle_subject = subject;
+}
+
+/* Where a switch's knob is at now_s, from 0 (Off) to 1 (On), with Clay's ease-out. */
+static float nk_ui_toggle_slide_at(const NkUiToggleSlide *slide, double now_s) {
+    const float end = slide->on ? 1.0f : 0.0f;
+    const double t = (now_s - slide->start_s) / NK_UI_MOTION_FAST;
+    double rest;
+    if (!slide->sliding || !(t < 1.0)) return end;
+    rest = t > 0.0 ? 1.0 - t : 1.0;
+    return slide->from + (end - slide->from) * (float)(1.0 - rest * rest * rest);
+}
+
+/* Where switch `id`'s knob is drawn this frame. A switch that changes state while on screen
+   slides to its new end over NK_UI_MOTION_FAST, from where its knob is (it may be in mid-slide);
+   one that first appears, one that stands for something else than in the last frame
+   (nk_ui_toggle_subject), and any under Reduce motion, is drawn at its end at once. */
+static float nk_ui_toggle_position(NkUi *ui, NkUiId id, bool on) {
+    const uint32_t subject = ui->toggle_subject_id == id ? ui->toggle_subject : 0u;
+    NkUiToggleSlide *slide = NULL;
+    size_t i;
+    for (i = 0u; i < ui->toggle_slide_count; ++i) {
+        if (ui->toggle_slides[i].id == id) {
+            slide = &ui->toggle_slides[i];
+            break;
+        }
+    }
+    if (slide == NULL) {
+        if (ui->toggle_slide_count == NK_UI_TOGGLE_SLIDES) {
+            return on ? 1.0f : 0.0f;
+        }
+        slide = &ui->toggle_slides[ui->toggle_slide_count++];
+        slide->id = id;
+        slide->subject = subject;
+        slide->on = on;
+        slide->sliding = false;
+    } else if (slide->subject != subject) {
+        slide->subject = subject;
+        slide->on = on;
+        slide->sliding = false;
+    } else if (slide->on != on) {
+        slide->from = nk_ui_toggle_slide_at(slide, ui->now_s);
+        slide->on = on;
+        slide->start_s = ui->now_s;
+        slide->sliding = true;
+    }
+    slide->seen = true;
+    if (ui->prefs.reduce_motion || !((ui->now_s - slide->start_s) / NK_UI_MOTION_FAST < 1.0)) {
+        slide->sliding = false;
+    }
+    if (slide->sliding) ui->toggle_sliding = true;
+    return nk_ui_toggle_slide_at(slide, ui->now_s);
+}
+
+void nk_ui_toggle_content(NkUi *ui, NkUiId id, const char *label, bool on, bool disabled) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    NkUiLayout group = {0};
+    NkUiLayout track = {0};
+    NkUiCustomSlot *slot = nk_ui_custom_slot(ui);
+    if (slot == NULL) return;
+    slot->kind = NK_UI_CUSTOM_SLOT_TOGGLE;
+    slot->toggle_on = on;
+    slot->toggle_disabled = disabled;
+    slot->toggle_held = !disabled && nk_ui_pressed(ui, id);
+    slot->toggle_pos = nk_ui_toggle_position(ui, id, on);
+    group.direction = NK_UI_LAYOUT_ROW;
+    group.width.kind = group.height.kind = NK_UI_SIZE_FIT;
+    group.align_y = NK_UI_ALIGN_CENTER;
+    group.gap = NK_UI_SPACE_2;
+    track.width = (NkUiSizing){NK_UI_SIZE_FIXED, NK_UI_TOGGLE_WIDTH, 0.0f, 0.0f};
+    track.height = (NkUiSizing){NK_UI_SIZE_FIXED, NK_UI_TOGGLE_HEIGHT, 0.0f, 0.0f};
+    if (!nk_ui_begin_container(ui, nk_ui_child_id(id, 6u), &group, NULL)) return;
+    nk_ui_text_role(ui, id, label ? nk_ui_caps(ui, label)
+                                  : on ? NK_UI_STR(OVERLAY_SETTINGS_TOGGLE_ON)
+                                       : NK_UI_STR(OVERLAY_SETTINGS_TOGGLE_OFF),
+                    NK_UI_TYPE_LABEL_S, disabled ? theme->dim : on ? theme->paper : theme->muted);
+    if (nk_ui_clay_open_element(ui->clay, nk_ui_child_id(id, 4u), &track, NULL, slot)) {
+        nk_ui_clay_close_container(ui->clay);
+    } else {
+        ui->frame_ok = false;
+    }
+    nk_ui_end_container(ui);
+}
+
+/* Each channel of a and b mixed: t 0 is a, 1 is b. */
+static uint32_t nk_ui_mix_rgba(uint32_t a, uint32_t b, float t) {
+    uint32_t out = 0u;
+    int shift;
+    if (!(t > 0.0f)) return a;
+    if (!(t < 1.0f)) return b;
+    for (shift = 0; shift < 32; shift += 8) {
+        float ca = (float)((a >> shift) & 0xFFu);
+        float cb = (float)((b >> shift) & 0xFFu);
+        uint32_t c = (uint32_t)lroundf(ca + (cb - ca) * t);
+        out |= (c > 255u ? 255u : c) << shift;
+    }
+    return out;
+}
+
+/* A held switch answers as a held primary button does: an ON track takes the pressed accent,
+   and an OFF track's edge lights up in the knob's tone, until the release changes it. */
+static bool nk_ui_paint_toggle(NkUi *ui, NkUiId id, NkUiRect rect, float density,
+                               bool disabled, bool held, float pos) {
+    const NkUiTheme *theme = &ui->theme;
+    const int w = nk_ui_round_edge(NK_UI_TOGGLE_WIDTH, density);
+    const int h = nk_ui_round_edge(NK_UI_TOGGLE_HEIGHT, density);
+    const int d = nk_ui_round_edge(NK_UI_TOGGLE_KNOB, density);
+    const int pad = (h - d) / 2;
+    NkUiRect track = {(float)nk_ui_round_edge(rect.x, density),
+                      (float)nk_ui_round_edge(rect.y, density), (float)w, (float)h};
+    /* pos slides the knob between its two ends (nk_ui_toggle_position), and the track's, its
+       edge's and the knob's colours follow it; at either end they are that state's own, and
+       an ON track has no edge. */
+    const float travel = (float)(w - 2 * pad - d);
+    NkUiRect knob = {track.x + (float)pad + roundf(travel * pos), track.y + pad, (float)d, (float)d};
+    uint32_t fill_on = held ? theme->accent_pressed : theme->accent_dark;
+    uint32_t fill = disabled ? theme->line_strong
+                             : nk_ui_mix_rgba(theme->line_strong, fill_on, pos);
+    uint32_t dot = disabled ? theme->dim : nk_ui_mix_rgba(theme->muted, theme->ink, pos);
+    if (!nk_ui_draw_add_rect(&ui->draw, track, 1.0f, NK_UI_RADIUS_PILL, fill, id)) return false;
+    if (pos < 1.0f || disabled) {
+        float radii[4] = {NK_UI_RADIUS_PILL, NK_UI_RADIUS_PILL, NK_UI_RADIUS_PILL, NK_UI_RADIUS_PILL};
+        uint32_t edge = disabled ? theme->selected_neutral_edge_dimmed
+                        : nk_ui_mix_rgba(held ? theme->muted : theme->selected_neutral_edge,
+                                         fill, pos);
+        if (!nk_ui_draw_add_border_corners(&ui->draw, track, 1.0f, NK_UI_BORDER_HAIRLINE,
+                                            radii, edge, id)) return false;
+    }
+    return nk_ui_draw_add_rect(&ui->draw, knob, 1.0f, NK_UI_RADIUS_PILL, dot, nk_ui_child_id(id, 1u));
+}
+
 bool nk_ui_shapes(NkUi *ui, NkUiId id, NkUiSizing width, NkUiSizing height,
                   const NkUiShapeArt *art) {
     NkUiCustomSlot *slot;
@@ -1987,6 +2317,11 @@ static bool nk_ui_paint_custom(void *user, void *data, NkUiRect rect, float dens
     if (ui == NULL || slot == NULL) {
         return true;
     }
+    if (slot->kind == NK_UI_CUSTOM_SLOT_TOGGLE) {
+        return nk_ui_paint_toggle(ui, element_id, rect, density, slot->toggle_disabled,
+                                  slot->toggle_held, slot->toggle_disabled
+                                      ? (slot->toggle_on ? 1.0f : 0.0f) : slot->toggle_pos);
+    }
     if (slot->kind == NK_UI_CUSTOM_SLOT_PROMPT) {
         return nk_ui_prompt_draw(&ui->draw, &slot->prompt, rect, density, element_id);
     }
@@ -2096,6 +2431,80 @@ static bool nk_ui_paint_backdrop(NkUi *ui) {
                                ui->backdrop.id);
 }
 
+/* Draws a thin display-only scroll bar at the right edge of a scrolling
+   container that opted in (`layout.scroll_bar = true`), right before its
+   scissor closes so it overlays its own content without affecting layout,
+   focus, pointer input or modal z-order. Hidden when the content fits. */
+static bool nk_ui_paint_scrollbar(void *user, NkUiId id, NkUiRect viewport, float density) {
+    NkUi *ui = (NkUi *)user;
+    NkUiScrollState state;
+    bool enabled = false;
+    const float bar_w = 4.0f;
+    const float inset_x = 4.0f;
+    float inset_y = NK_UI_SPACE_2;
+    float bar_x;
+    float track_y;
+    float track_h;
+    float content;
+    float thumb_h;
+    float fraction;
+    float thumb_y;
+    NkUiRect track_rect;
+    NkUiRect thumb_rect;
+    if (ui == NULL || id == 0u) {
+        return true;
+    }
+    for (size_t i = 0u; i < ui->scroll_count; ++i) {
+        if (ui->scroll_ids[i] == id) {
+            enabled = ui->scroll_bars[i];
+            break;
+        }
+    }
+    if (!enabled) {
+        return true;
+    }
+    if (!nk_ui_clay_scroll_state(ui->clay, id, &state) || state.max_offset <= 0.5f ||
+        state.viewport <= 1.0f || viewport.w < bar_w + 2.0f || viewport.h <= 1.0f) {
+        return true;
+    }
+    if (viewport.h <= 2.0f * inset_y + 4.0f) {
+        inset_y = 0.0f;
+    }
+    bar_x = viewport.x + viewport.w - inset_x - bar_w;
+    if (bar_x < viewport.x) {
+        bar_x = viewport.x;
+    }
+    track_y = viewport.y + inset_y;
+    track_h = viewport.h - 2.0f * inset_y;
+    content = state.max_offset + state.viewport;
+    thumb_h = track_h * (state.viewport / content);
+    if (thumb_h < 24.0f) {
+        thumb_h = 24.0f;
+    }
+    if (thumb_h > track_h) {
+        thumb_h = track_h;
+    }
+    fraction = state.offset / state.max_offset;
+    if (fraction < 0.0f) {
+        fraction = 0.0f;
+    }
+    if (fraction > 1.0f) {
+        fraction = 1.0f;
+    }
+    thumb_y = track_y + (track_h - thumb_h) * fraction;
+    track_rect = (NkUiRect){bar_x, track_y, bar_w, track_h};
+    thumb_rect = (NkUiRect){bar_x, thumb_y, bar_w, thumb_h};
+    if (!nk_ui_draw_add_rect(&ui->draw, track_rect, density, 2.0f, ui->theme.line,
+                             nk_ui_child_id(id, NK_UI_SCROLLBAR_TRACK_PART))) {
+        return false;
+    }
+    /* The neutral edge, not dim: it reads at 3:1 on the line track as well as on the page in
+       every launcher theme (#5006); in N1 the two are the same colour. */
+    return nk_ui_draw_add_rect(&ui->draw, thumb_rect, density, 2.0f,
+                               ui->theme.selected_neutral_edge,
+                               nk_ui_child_id(id, NK_UI_SCROLLBAR_THUMB_PART));
+}
+
 const NkUiDrawList *nk_ui_end(NkUi *ui) {
     if (ui == NULL || !ui->frame_open) {
         return NULL;
@@ -2132,10 +2541,12 @@ const NkUiDrawList *nk_ui_end(NkUi *ui) {
        a transition starting now gets one frame of it, not the whole wait for
        input, and begins its course where it should. */
     if (!nk_ui_clay_end(ui->clay, &ui->draw, ui->scale.density,
-                        (float)nk_ui_transition_delta(ui), nk_ui_paint_custom, ui)) {
+                        (float)nk_ui_transition_delta(ui), nk_ui_paint_custom,
+                        nk_ui_paint_scrollbar, ui)) {
         ui->frame_ok = false;
     }
-    ui->transitioning = nk_ui_clay_transitioning(ui->clay) || ui->art_fading;
+    ui->transitioning = nk_ui_clay_transitioning(ui->clay) || ui->art_fading ||
+                        ui->toggle_sliding;
     /* A picture not drawn this frame starts afresh when it comes back. */
     {
         size_t kept = 0u;
@@ -2149,8 +2560,19 @@ const NkUiDrawList *nk_ui_end(NkUi *ui) {
         }
         ui->art_fade_count = kept;
         ui->art_fading = false;
+        kept = 0u;
+        for (i = 0u; i < ui->toggle_slide_count; ++i) {
+            if (ui->toggle_slides[i].seen) {
+                ui->toggle_slides[kept] = ui->toggle_slides[i];
+                ui->toggle_slides[kept].seen = false;
+                ++kept;
+            }
+        }
+        ui->toggle_slide_count = kept;
+        ui->toggle_sliding = false;
     }
     memcpy(ui->laid_ids, ui->scroll_ids, ui->scroll_count * sizeof(ui->scroll_ids[0]));
+    memcpy(ui->laid_modal, ui->scroll_modal, ui->scroll_count * sizeof(ui->scroll_modal[0]));
     ui->laid_count = ui->scroll_count;
     nk_ui_focus_place(ui->focus_graph, nk_ui_clay_element_rect, nk_ui_layout_scroll, ui->clay);
     if (ui->focus_pending) {
@@ -2220,6 +2642,26 @@ NkUiId nk_ui_focused(const NkUi *ui) {
     return ui != NULL ? ui->focused : 0u;
 }
 
+bool nk_ui_scroll_settled(const NkUi *ui) {
+    return ui != NULL && !ui->scroll_moving && !nk_ui_focus_scroll_pending(ui->focus_graph);
+}
+
+bool nk_ui_floating_over(const NkUi *ui, NkUiRect rect) {
+    size_t i;
+    if (ui == NULL || ui->modal_declared || ui->overlays_lost) {
+        return ui != NULL;
+    }
+    for (i = 0; i < ui->overlay_count; ++i) {
+        NkUiRect over;
+        if (nk_ui_clay_element_rect(ui->clay, ui->overlays[i], &over) &&
+            over.x < rect.x + rect.w && rect.x < over.x + over.w &&
+            over.y < rect.y + rect.h && rect.y < over.y + over.h) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void nk_ui_focus(NkUi *ui, NkUiId id) {
     if (ui != NULL) {
         ui->focused = id;
@@ -2276,11 +2718,25 @@ void nk_ui_register_button_between(NkUi *ui, NkUiId id, uint32_t flags, NkUiId u
     entry.scroller = ui->open_scroller;
     entry.up = up;
     entry.down = down;
+    entry.left = 0u;
+    entry.right = 0u;
     (void)nk_ui_focus_register(ui->focus_graph, &entry);
     /* Controls that may not take default focus, disabled ones included, do
        not use up the default. */
     if ((entry.flags & NK_UI_FOCUS_DEFAULT) != 0u) {
         ++ui->focus_entry_count;
+    }
+}
+
+void nk_ui_focus_beside(NkUi *ui, NkUiId id, NkUiId left, NkUiId right) {
+    if (ui != NULL && ui->focus_graph != NULL) {
+        (void)nk_ui_focus_link_beside(ui->focus_graph, id, left, right);
+    }
+}
+
+void nk_ui_focus_shows(NkUi *ui, NkUiId id, NkUiId context) {
+    if (ui != NULL && ui->focus_graph != NULL) {
+        (void)nk_ui_focus_reveal_with(ui->focus_graph, id, context);
     }
 }
 
@@ -2314,6 +2770,14 @@ bool nk_ui_element_rect(const NkUi *ui, NkUiId id, NkUiRect *out) {
 
 bool nk_ui_scroll_in_motion(const NkUi *ui) {
     return ui != NULL && ui->scroll_moving;
+}
+
+bool nk_ui_scrolled_by_player(const NkUi *ui, NkUiId id) {
+    size_t i;
+    for (i = 0u; ui != NULL && id != 0u && i < ui->player_scrolled_count; ++i) {
+        if (ui->player_scrolled[i] == id) return true;
+    }
+    return false;
 }
 
 bool nk_ui_in_motion(const NkUi *ui) {

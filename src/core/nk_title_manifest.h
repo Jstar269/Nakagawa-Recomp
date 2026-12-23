@@ -303,11 +303,50 @@ NkRuntimePackageStatus nk_title_manifest_validate_aot_package(
     size_t reason_size
 );
 
+/* Presence only. Import still validates the staged files against the disc. */
+typedef enum {
+    NK_INBOX_PENDING,
+    NK_INBOX_UNAVAILABLE,
+    NK_INBOX_EMPTY,
+    NK_INBOX_NESTED,
+    NK_INBOX_MISSING_IDENTITY,
+    NK_INBOX_MISSING_MANIFEST,
+    NK_INBOX_READY
+} NkInboxCopy;
+
+NkInboxCopy nk_title_manifest_inspect_inbox(const char *inbox, const char *disc_id);
+/* The same two records, without searching subfolders, for the launch gate. */
+bool nk_title_manifest_inbox_ready(const char *inbox, const char *disc_id);
+
+/* The single exported file (#4212): <disc-id>.nkandroid, one uncompressed archive of the two
+ * folders the PC export writes (packages/<disc>/ and title-input-identities/<disc>/). The file is
+ * hostile input. On true, both folders for `disc_id` are in `inbox` (the same layout
+ * nk_title_manifest_inspect_inbox reads), a folder already there for that disc replaced. On false
+ * nothing in `inbox` changed and `error` holds one plain sentence for the player. The archive is
+ * never trusted: format in docs/ANDROID_DEVELOPMENT.md, "The exported file". */
+#define NK_ANDROID_FILE_EXTENSION ".nkandroid"
+#define NK_ANDROID_FILE_MAX_BYTES (2ULL * 1024ULL * 1024ULL * 1024ULL)
+bool nk_title_manifest_unpack_android_file(const char *file_path, const char *disc_id,
+                                           const char *inbox, char *error, size_t error_size);
+
 /* Import a stock PC-built arm64 Android package for an existing library disc.
  * The inbox mirrors packages/ and title-input-identities/. Validate a private
  * staging copy against the live disc before publishing it, without replacing a
- * package or a different identity already in the library. */
+ * package or a different identity already in the library. Once it is in place, the
+ * import record (imported-packages/<DISC>.json) names it for the title page (#4942). */
 bool nk_title_manifest_import_android_package(
+    const char *inbox, const char *user_data_root, const char *disc_id,
+    const char *title_id, bool is_experimental, const char *selected_executable,
+    const char *disc_version, const char *iso_path, uint32_t player_abi_version,
+    char *reason, size_t reason_size);
+
+/* Replace the installed package with the inbox's (#4498): the same staging copy and check as
+ * Import, and the installed package is swapped out only after that check passes. On false the
+ * installed package is as it was, except where `reason` says otherwise: it could not be put back
+ * and is kept in the folder the reason names (ADAPTER_REPLACE_LOST), or the new one is in place
+ * but the device did not confirm the change (ADAPTER_REPLACE_UNCONFIRMED). Saves, the identity
+ * record and the library are untouched. */
+bool nk_title_manifest_replace_android_package(
     const char *inbox, const char *user_data_root, const char *disc_id,
     const char *title_id, bool is_experimental, const char *selected_executable,
     const char *disc_version, const char *iso_path, uint32_t player_abi_version,
@@ -353,6 +392,53 @@ NkRuntimePackageStatus nk_title_manifest_validate_aot_package_for_display(
     char *reason,
     size_t reason_size
 );
+
+typedef enum {
+    NK_ANDROID_INBOX_NONE = 0, /* No installed/inbox pair to compare. */
+    NK_ANDROID_INBOX_SAME,
+    NK_ANDROID_INBOX_DIFFERENT, /* differs, and Import would accept it */
+    NK_ANDROID_INBOX_UNKNOWN,   /* not confirmed: no offer (`doubt` says why) */
+    NK_ANDROID_INBOX_ARRIVING,  /* inbox files missing, or changing while read */
+    NK_ANDROID_INBOX_UNUSABLE,  /* complete and unchanged, but Import would refuse it */
+    NK_ANDROID_INBOX_BLOCKED,   /* differs, but Import refuses its identity record */
+    NK_ANDROID_INBOX_CANCELLED
+} NkAndroidInboxComparison;
+
+/* Why a result is UNKNOWN. READ is looked at again on every check; the others hold for
+ * as long as the stamp does. */
+typedef enum {
+    NK_ANDROID_INBOX_DOUBT_READ = 0, /* a file it reads changed, or is there but unreadable */
+    NK_ANDROID_INBOX_DOUBT_INSTALLED /* the installed build's file list is missing or invalid */
+} NkAndroidInboxDoubt;
+
+typedef struct {
+    NkAndroidInboxComparison result;
+    NkAndroidInboxDoubt doubt; /* for UNKNOWN */
+    bool installed_plays; /* the installed package passed the launch validator */
+    bool library_shared;  /* the player's: the library file holds another image of the disc */
+    /* DIFFERENT, with an installed package that plays: the inbox copy is the one Import last
+       installed (its import record, imported-packages/<DISC>.json), so the installed build
+       has replaced it since (#4942). */
+    bool inbox_imported;
+    bool stamp_ok;
+    char stamp[65];       /* file metadata of both trees and the disc image */
+} NkAndroidInboxReport;
+
+/* Read-only package comparison, not approval to import or launch. The inbox
+ * package goes through Import's own acceptance check (package_import_check), read
+ * as Import's staging copy of it (only the files its completion record lists). A
+ * `previous` report with the same stamp is reused, as the validation cache does, but
+ * only after every file the decision reads opens again; otherwise `rechecking` (may be
+ * NULL) is called before anything is validated, and a result is given only if every
+ * input still has its first stamp afterwards. `cancel` stops a package hash within one
+ * 32 KiB read (source-media hashing reads 1 MiB). Both callbacks get `cancel_user`.
+ * The player's rule for offering Replace and play is at player_android_package_recheck. */
+NkAndroidInboxComparison nk_title_manifest_compare_android_package(
+    const char *inbox, const char *root, const char *disc_id,
+    const char *title_id, bool is_experimental, const char *selected_executable,
+    const char *disc_version, const char *iso_path, uint32_t player_abi_version,
+    bool (*cancel)(void *user), void (*rechecking)(void *user), void *cancel_user,
+    const NkAndroidInboxReport *previous, NkAndroidInboxReport *out);
 
 /* The source-media step of validation on its own: true when the image at iso_path holds the
  * executable and every module that the title input identity record (JSON text, an object
@@ -458,6 +544,18 @@ bool nk_package_build_identity_equal(const NkPackageBuildIdentity *a,
 typedef void (*NkPackageValidationCheckpointFn)(void *ctx);
 void nk_title_manifest_test_set_validation_checkpoint(
     NkPackageValidationCheckpointFn checkpoint, void *ctx);
+/* Fail the nth write or move of nk_title_manifest_unpack_android_file (0 turns it off). */
+void nk_title_manifest_test_fail_android_file_step(unsigned step);
+/* Fail the steps of nk_title_manifest_replace_android_package's swap whose bits are set: 1 the
+   installed package's move aside, 2 the new one's move into place, 4 the old one's move back
+   after that fails, 8 the packages folder's sync after both moves (0 turns it off). */
+void nk_title_manifest_test_fail_android_replace_steps(unsigned steps);
+/* Runs where the inbox comparison has its result and is about to read every input's
+   stamp again before giving it. */
+void nk_title_manifest_test_set_android_inbox_checkpoint(
+    NkPackageValidationCheckpointFn checkpoint, void *ctx);
+/* How many files package_hash_file has hashed in this process. */
+size_t nk_title_manifest_test_hashed_files(void);
 bool nk_title_manifest_test_package_cache_entry(uint64_t *out_catalog_epoch,
                                                 char out_status_identity[65]);
 bool nk_title_manifest_test_source_iso_path_valid(const char *path);

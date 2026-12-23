@@ -26,6 +26,7 @@
 #include <windows.h>
 #endif
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -128,6 +129,11 @@ static int flat_entry_length(const char *name)
 {
     static const struct { const char *name; int len; } exact[] = {
         {"kirk.cmd1.key", 16},
+        /* KIRK's per-console key seed (PPSSPP's kirk16_key): the mesh that
+         * turns the user's Fuse ID into the key of KIRK commands 5 and 8. */
+        {"kirk.cmd16.key", 16},
+        /* The user's own value, never a built-in one (#5126). */
+        {NK_PSP_CONSOLE_FUSE_ID, NK_PSP_CONSOLE_FUSE_ID_BYTES},
         {"kirk.ecdsa.p", 20},
         {"kirk.ecdsa.a", 20},
         {"kirk.ecdsa.b1", 20},
@@ -140,6 +146,7 @@ static int flat_entry_length(const char *name)
         {"kirk.ecdsa.gy2", 20},
         {"kirk.ecdsa.px1", 20},
         {"kirk.ecdsa.py1", 20},
+        {NK_PSP_PGD_DNAS_KEY, 16},
         {"amctrl.loc_1CD4", 16},
         {"amctrl.loc_1CE4", 16},
         {"amctrl.loc_1CF4", 16},
@@ -450,7 +457,9 @@ int nk_keystore_load_builtin(NkKeystore *ks, char *err, size_t err_len)
     for (size_t i = 0; i < nk_psp_builtin_value_count; i++) {
         const NkPspBuiltinValue *value = &nk_psp_builtin_values[i];
         int want = flat_entry_length(value->name);
+        /* A console value comes only from the user, never from the tables. */
         if (want < 0 || value->bytes == NULL || (size_t)want != value->len ||
+            strncmp(value->name, "console.", 8) == 0 ||
             ks->flat_count >= NK_KEYSTORE_MAX_ENTRIES ||
             nk_keystore_get(ks, value->name, NULL, NULL) == 0) {
             snprintf(err, err_len, "built-in value %s is malformed or repeated",
@@ -513,6 +522,66 @@ int nk_keystore_load_file(NkKeystore *ks, const char *path,
      * release for the same reason the entry arrays are. */
     nk_secure_zero(buffer, NK_KEYSTORE_MAX_BYTES + 1);
     free(buffer);
+    return status;
+}
+
+int nk_keystore_load_console_file(NkKeystore *ks, const char *path,
+                                  char *err, size_t err_len)
+{
+    if (err_len) err[0] = '\0';
+    if (ks == NULL || path == NULL) return NK_PSP_ERR_KEYFILE;
+    /* Absent is not an error: the user has not added a console value. */
+    FILE *probe = nk_fopen_utf8(path, "rb");
+    if (probe == NULL) {
+        if (errno == ENOENT) return 1;
+        snprintf(err, err_len, "the console file could not be opened");
+        return NK_PSP_ERR_KEYFILE;
+    }
+    fclose(probe);
+    /* Parsed into a store of its own first, so a refused file adds nothing
+     * and no other kind of entry can reach ks through this route. */
+    NkKeystore *staged = nk_keystore_create();
+    if (staged == NULL) {
+        snprintf(err, err_len, "out of memory reading the console file");
+        return NK_PSP_ERR_KEYFILE;
+    }
+    /* The loader's own messages can quote a name from the file, and a user may
+     * have typed the value where a name goes, so none of them is passed on:
+     * every refusal below is a fixed sentence. */
+    static const char invalid[] =
+        "the console file is not valid: it must be a \"" NK_KEYSTORE_FORMAT
+        "\" file whose only entry is \"" NK_PSP_CONSOLE_FUSE_ID
+        "\", 16 hexadecimal digits";
+    char detail[192];
+    int status = nk_keystore_load_file(staged, path, detail, sizeof(detail));
+    if (status != NK_PSP_OK) {
+        snprintf(err, err_len, "%s", invalid);
+        status = NK_PSP_ERR_KEYFILE;
+    } else if (staged->tag_count != 0) {
+        snprintf(err, err_len, "%s", invalid);
+        status = NK_PSP_ERR_KEYFILE;
+    } else {
+        for (size_t i = 0; i < staged->flat_count && status == NK_PSP_OK; i++) {
+            const FlatEntry *entry = &staged->flat[i];
+            if (strncmp(entry->name, "console.", 8) != 0) {
+                snprintf(err, err_len, "%s", invalid);
+                status = NK_PSP_ERR_KEYFILE;
+            } else if (nk_keystore_get(ks, entry->name, NULL, NULL) == 0) {
+                snprintf(err, err_len, "a console value is already loaded");
+                status = NK_PSP_ERR_KEYFILE;
+            }
+        }
+        if (status == NK_PSP_OK &&
+            ks->flat_count + staged->flat_count > NK_KEYSTORE_MAX_ENTRIES) {
+            snprintf(err, err_len, "too many entries (max %d)", NK_KEYSTORE_MAX_ENTRIES);
+            status = NK_PSP_ERR_KEYFILE;
+        }
+        for (size_t i = 0; i < staged->flat_count && status == NK_PSP_OK; i++) {
+            ks->flat[ks->flat_count++] = staged->flat[i];
+        }
+    }
+    nk_secure_zero(detail, sizeof(detail));
+    nk_keystore_free(staged);
     return status;
 }
 

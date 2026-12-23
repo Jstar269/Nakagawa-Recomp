@@ -51,6 +51,8 @@ static void reg(NkUiFocusGraph *g, NkUiId id, float x, float y, float w, float h
     e.scroller = scroller;
     e.up = 0u;
     e.down = 0u;
+    e.left = 0u;
+    e.right = 0u;
     if (!nk_ui_focus_register(g, &e)) {
         fprintf(stderr, "register failed for id %u\n", (unsigned)id);
         exit(2);
@@ -163,6 +165,8 @@ static void reg_between(NkUiFocusGraph *g, NkUiId id, float x, float y, float w,
     e.scroller = 0u;
     e.up = up;
     e.down = down;
+    e.left = 0u;
+    e.right = 0u;
     if (!nk_ui_focus_register(g, &e)) {
         fprintf(stderr, "register failed for id %u\n", (unsigned)id);
         exit(2);
@@ -191,6 +195,58 @@ static void rows_and_tabs_frame(NkUiFocusGraph *g, bool named) {
     }
     reg_between(g, 50u, 0.0f, 230.0f, 100.0f, 44.0f, 0u, named ? 22u : 0u, 0u);
     nk_ui_focus_end_frame(g);
+}
+
+/* Two columns of rows, as on Settings (#4530): the right column's second name wraps, so its
+   rows sit lower than the left column's. Ids 1 to 3 on the left, 11 to 13 on the right; 12 is
+   the tall row. Left and right stay in their row (ROW_MEMBER). 3 is disabled when asked. */
+static void beside_frame(NkUiFocusGraph *g, bool named, bool disabled, uint32_t owns) {
+    nk_ui_focus_begin_frame(g);
+    reg(g, 1u, 0.0f, 0.0f, 200.0f, 34.0f, NK_UI_FOCUS_ROW_MEMBER, NK_UI_SCOPE_ROOT, 0u);
+    reg(g, 2u, 0.0f, 42.0f, 200.0f, 34.0f, NK_UI_FOCUS_ROW_MEMBER, NK_UI_SCOPE_ROOT, 0u);
+    reg(g, 3u, 0.0f, 84.0f, 200.0f, 34.0f,
+        NK_UI_FOCUS_ROW_MEMBER | owns | (disabled ? NK_UI_FOCUS_DISABLED : 0u), NK_UI_SCOPE_ROOT, 0u);
+    reg(g, 11u, 300.0f, 0.0f, 200.0f, 34.0f, NK_UI_FOCUS_ROW_MEMBER, NK_UI_SCOPE_ROOT, 0u);
+    reg(g, 12u, 300.0f, 42.0f, 200.0f, 59.0f, NK_UI_FOCUS_ROW_MEMBER, NK_UI_SCOPE_ROOT, 0u);
+    reg(g, 13u, 300.0f, 109.0f, 200.0f, 34.0f, NK_UI_FOCUS_ROW_MEMBER, NK_UI_SCOPE_ROOT, 0u);
+    if (named) {
+        for (NkUiId row = 1u; row <= 3u; ++row) {
+            if (!nk_ui_focus_link_beside(g, row, 0u, row + 10u) ||
+                !nk_ui_focus_link_beside(g, row + 10u, row, 0u)) {
+                fprintf(stderr, "link failed for row %u\n", (unsigned)row);
+                exit(2);
+            }
+        }
+    }
+    nk_ui_focus_end_frame(g);
+}
+
+static int test_named_beside(void) {
+    NkUiFocusGraph *g = nk_ui_focus_graph_create();
+    CHECK(g != NULL, "create graph");
+    beside_frame(g, false, false, 0u);
+    CHECK(nk_ui_focus_set(g, 3u) && nk_ui_focus_move(g, NK_UI_DIR_RIGHT) == 12u,
+          "by position, right from the third row lands on the tall second row beside it");
+    CHECK(nk_ui_focus_move(g, NK_UI_DIR_LEFT) == 2u, "and left from that row is the second row");
+    beside_frame(g, true, false, 0u);
+    CHECK(nk_ui_focus_set(g, 3u) && nk_ui_focus_move(g, NK_UI_DIR_RIGHT) == 13u,
+          "a named right neighbour wins: the third row beside");
+    CHECK(nk_ui_focus_move(g, NK_UI_DIR_LEFT) == 3u, "a named left neighbour comes back");
+    CHECK(nk_ui_focus_set(g, 12u) && nk_ui_focus_move(g, NK_UI_DIR_LEFT) == 2u &&
+              nk_ui_focus_move(g, NK_UI_DIR_RIGHT) == 12u,
+          "the second rows pair up the same way");
+    CHECK(nk_ui_focus_set(g, 11u) && nk_ui_focus_move(g, NK_UI_DIR_RIGHT) == 0u,
+          "a link left at 0 moves by position: nothing right of the right column");
+    beside_frame(g, true, true, 0u);
+    CHECK(nk_ui_focus_set(g, 13u) && nk_ui_focus_move(g, NK_UI_DIR_LEFT) == 0u,
+          "a disabled named neighbour is passed over, and position finds no other in the row");
+    beside_frame(g, true, false, NK_UI_FOCUS_OWNS_HORIZONTAL);
+    CHECK(nk_ui_focus_set(g, 3u) && nk_ui_focus_move(g, NK_UI_DIR_RIGHT) == 0u,
+          "a control that owns left and right keeps them, whatever it names");
+    CHECK(!nk_ui_focus_link_beside(g, 99u, 1u, 2u) && !nk_ui_focus_link_beside(NULL, 1u, 0u, 0u),
+          "only a registered entry takes links");
+    nk_ui_focus_graph_destroy(g);
+    return 1;
 }
 
 static int test_pointer_only_and_named_neighbours(void) {
@@ -405,6 +461,183 @@ static int test_nested_scrollers(void) {
     return 1;
 }
 
+/* A page body (scroller 400, 200 high, 900 of content) under a tab (50), laid out scrolled by
+   scroll_y: a title that takes no focus, `head` high, then buttons 51 to 53, 100 apart. */
+static void headed_page(NkUiFocusGraph *g, float scroll_y, float head) {
+    NkUiFocusScroller page = {400u, {0.0f, 100.0f, 400.0f, 200.0f}, 0.0f, scroll_y, 400.0f,
+                              900.0f, 0u};
+    int i;
+    nk_ui_focus_begin_frame(g);
+    if (!nk_ui_focus_register_scroller(g, &page)) {
+        exit(2);
+    }
+    reg(g, 50u, 0.0f, 0.0f, 100.0f, 10.0f, 0u, NK_UI_SCOPE_ROOT, 0u);
+    for (i = 0; i < 3; ++i) {
+        reg(g, (NkUiId)(51 + i), 0.0f, 100.0f + head + 100.0f * (float)i - scroll_y, 200.0f, 40.0f,
+            0u, NK_UI_SCOPE_ROOT, 400u);
+    }
+    nk_ui_focus_end_frame(g);
+}
+
+/* #5337: what lies above a page's first control takes no focus, so a move there shows it. */
+static int test_move_to_the_first_control_shows_the_top(void) {
+    NkUiFocusScrollRequest r;
+    NkUiId around[4];
+    NkUiFocusGraph *g = nk_ui_focus_graph_create();
+    CHECK(g != NULL, "create graph");
+    headed_page(g, 250.0f, 120.0f);
+    CHECK(nk_ui_focus_containers(g, 52u, around, 4u) == 1u && around[0] == 400u &&
+              nk_ui_focus_containers(g, 50u, around, 4u) == 0u,
+          "a control names the containers around it");
+    CHECK(nk_ui_focus_set(g, 53u), "focus the last button");
+    while (nk_ui_focus_take_scroll(g, &r)) {
+    }
+    CHECK(nk_ui_focus_move(g, NK_UI_DIR_UP) == 52u && nk_ui_focus_take_scroll(g, &r) &&
+              r.scroll_y > 200.0f && r.scroll_y <= 220.0f,
+          "a control with another above it scrolls by the least it takes");
+    headed_page(g, 210.0f, 120.0f);
+    while (nk_ui_focus_take_scroll(g, &r)) {
+    }
+    CHECK(nk_ui_focus_move(g, NK_UI_DIR_UP) == 51u && nk_ui_focus_take_scroll(g, &r) &&
+              r.scroller == 400u && r.scroll_y == 0.0f,
+          "a move to the first control scrolls the page to its top");
+    CHECK(nk_ui_focus_set(g, 52u) && nk_ui_focus_cycle(g, true) == 51u &&
+              nk_ui_focus_take_scroll(g, &r) && r.scroll_y == 0.0f,
+          "Shift+Tab to the first control scrolls the page to its top");
+    CHECK(nk_ui_focus_set(g, 51u) && nk_ui_focus_take_scroll(g, &r) &&
+              r.scroll_y > 100.0f && r.scroll_y <= 120.0f,
+          "a press on the first control scrolls no further than it takes");
+
+    /* A title taller than the room above the control: the control wins, then Up shows the top. */
+    headed_page(g, 400.0f, 300.0f);
+    CHECK(nk_ui_focus_set(g, 52u), "a tall title");
+    while (nk_ui_focus_take_scroll(g, &r)) {
+    }
+    CHECK(nk_ui_focus_move(g, NK_UI_DIR_UP) == 51u && nk_ui_focus_take_scroll(g, &r) &&
+              r.scroll_y > 280.0f && r.scroll_y <= 300.0f,
+          "a first control that does not fit with the top is shown itself");
+    headed_page(g, 300.0f, 300.0f);
+    CHECK(nk_ui_focus_move(g, NK_UI_DIR_UP) == 50u && nk_ui_focus_take_scroll(g, &r) &&
+              r.scroller == 400u && r.scroll_y == 0.0f && !nk_ui_focus_take_scroll(g, &r),
+          "Up out of the page scrolls it to its top");
+    nk_ui_focus_graph_destroy(g);
+    return 1;
+}
+
+/* The next layout of headed_page's body, not scrolled yet, for nk_ui_focus_place. */
+static bool headed_rect(void *user, NkUiId id, NkUiRect *rect) {
+    const float *at = (const float *)user; /* the scroll and the title's height */
+    if (id == 400u) {
+        *rect = (NkUiRect){0.0f, 100.0f, 400.0f, 200.0f};
+    } else if (id >= 51u && id <= 53u) {
+        *rect = (NkUiRect){0.0f, 100.0f + at[1] + 100.0f * (float)(id - 51u) - at[0], 200.0f,
+                           40.0f};
+    } else {
+        *rect = (NkUiRect){0.0f, 0.0f, 100.0f, 10.0f};
+    }
+    return true;
+}
+
+static bool headed_scroll(void *user, NkUiId id, float *scroll_y, float *content_h) {
+    const float *at = (const float *)user;
+    (void)id;
+    *scroll_y = at[0];
+    *content_h = 900.0f;
+    return true;
+}
+
+/* #5337: the layouts after a move keep to what the move asked for: the page's top. */
+static int test_the_layouts_after_a_move_keep_the_top(void) {
+    float at[2] = {210.0f, 120.0f};
+    NkUiFocusScrollRequest r;
+    NkUiFocusGraph *g = nk_ui_focus_graph_create();
+    CHECK(g != NULL, "create graph");
+    headed_page(g, at[0], at[1]);
+    CHECK(nk_ui_focus_set(g, 52u) && nk_ui_focus_move(g, NK_UI_DIR_UP) == 51u,
+          "move to the first control");
+    while (nk_ui_focus_take_scroll(g, &r)) {
+    }
+    nk_ui_focus_place(g, headed_rect, headed_scroll, at);
+    CHECK(nk_ui_focus_take_scroll(g, &r) && r.scroll_y == 0.0f,
+          "the layout after the move still asks for the top");
+    nk_ui_focus_graph_destroy(g);
+    return 1;
+}
+
+/* #5337: the stick scrolled the focused control away: a move or Tab with nowhere to go brings
+   it back, and moves nothing when it is in view. */
+static int test_a_move_with_nowhere_to_go_shows_the_focus(void) {
+    static const NkUiNavDir dirs[3] = {NK_UI_DIR_DOWN, NK_UI_DIR_LEFT, NK_UI_DIR_RIGHT};
+    NkUiFocusScroller page = {400u, {0.0f, 40.0f, 400.0f, 200.0f}, 0.0f, 0.0f, 400.0f, 900.0f,
+                              0u};
+    NkUiFocusScrollRequest r;
+    size_t i;
+    NkUiFocusGraph *g = nk_ui_focus_graph_create();
+    CHECK(g != NULL, "create graph");
+    headed_page(g, 0.0f, 120.0f);
+    CHECK(nk_ui_focus_set(g, 53u), "focus the last button");
+    while (nk_ui_focus_take_scroll(g, &r)) {
+    }
+    for (i = 0u; i < 3u; ++i) {
+        CHECK(nk_ui_focus_move(g, dirs[i]) == 0u && nk_ui_focus_current(g) == 53u &&
+                  nk_ui_focus_take_scroll(g, &r) && r.scroller == 400u && r.scroll_y >= 160.0f,
+              "a move with nothing there brings the focused control back into view");
+    }
+    headed_page(g, 200.0f, 120.0f);
+    CHECK(nk_ui_focus_move(g, NK_UI_DIR_DOWN) == 0u && !nk_ui_focus_take_scroll(g, &r),
+          "and scrolls nothing when it is in view");
+    nk_ui_focus_begin_frame(g);
+    CHECK(nk_ui_focus_register_scroller(g, &page), "register the page");
+    reg(g, 53u, 0.0f, 640.0f, 200.0f, 40.0f, 0u, NK_UI_SCOPE_ROOT, 400u);
+    nk_ui_focus_end_frame(g);
+    CHECK(nk_ui_focus_cycle(g, false) == 0u && nk_ui_focus_take_scroll(g, &r) &&
+              r.scroll_y >= 440.0f,
+          "Tab on the only control brings it back into view");
+    nk_ui_focus_graph_destroy(g);
+    return 1;
+}
+
+/* #5337: Up on a page's first control with nothing above it: focus stays, the top shows. */
+static int test_up_with_nothing_above_shows_the_top(void) {
+    NkUiFocusScroller page = {400u, {0.0f, 40.0f, 400.0f, 200.0f}, 0.0f, 300.0f, 400.0f, 900.0f,
+                              0u};
+    NkUiFocusScrollRequest r;
+    NkUiFocusGraph *g = nk_ui_focus_graph_create();
+    CHECK(g != NULL, "create the graph");
+    nk_ui_focus_begin_frame(g);
+    CHECK(nk_ui_focus_register_scroller(g, &page), "register the page");
+    reg(g, 51u, 0.0f, 50.0f, 200.0f, 40.0f, 0u, NK_UI_SCOPE_ROOT, 400u);
+    reg(g, 52u, 0.0f, 150.0f, 200.0f, 40.0f, 0u, NK_UI_SCOPE_ROOT, 400u);
+    nk_ui_focus_end_frame(g);
+    CHECK(nk_ui_focus_set(g, 51u), "focus the first control");
+    while (nk_ui_focus_take_scroll(g, &r)) {
+    }
+    CHECK(nk_ui_focus_move(g, NK_UI_DIR_UP) == 0u && nk_ui_focus_current(g) == 51u &&
+              nk_ui_focus_take_scroll(g, &r) && r.scroller == 400u && r.scroll_y == 0.0f,
+          "Up with nothing above scrolls the page to its top and keeps the focus");
+    CHECK(nk_ui_focus_move(g, NK_UI_DIR_LEFT) == 0u && !nk_ui_focus_take_scroll(g, &r),
+          "a left move with nothing there scrolls nothing");
+    /* Up pressed again before the layouts after the last move are done: they do not pull the
+       page back down to a control that does not fit with its top. */
+    {
+        float at[2] = {300.0f, 300.0f};
+        nk_ui_focus_begin_frame(g);
+        CHECK(nk_ui_focus_register_scroller(g, &page), "register the page again");
+        reg(g, 51u, 0.0f, 40.0f, 200.0f, 40.0f, 0u, NK_UI_SCOPE_ROOT, 400u);
+        reg(g, 52u, 0.0f, 140.0f, 200.0f, 40.0f, 0u, NK_UI_SCOPE_ROOT, 400u);
+        nk_ui_focus_end_frame(g);
+        CHECK(nk_ui_focus_set(g, 52u) && nk_ui_focus_move(g, NK_UI_DIR_UP) == 51u &&
+                  nk_ui_focus_move(g, NK_UI_DIR_UP) == 0u && nk_ui_focus_take_scroll(g, &r) &&
+                  r.scroll_y == 0.0f,
+              "two quick Up presses show the top");
+        at[0] = 0.0f;
+        nk_ui_focus_place(g, headed_rect, headed_scroll, at);
+        CHECK(!nk_ui_focus_take_scroll(g, &r), "and the next layout leaves it there");
+    }
+    nk_ui_focus_graph_destroy(g);
+    return 1;
+}
+
 /* A page body that scrolls (scroller 300) under a top bar, holding one control, a button
    far down its text (the About page's Third-party notices at Larger text). With the body
    scrolled to text and the button out of view, the body shows none of its controls: Down from
@@ -554,6 +787,8 @@ static int test_ragged_row(void) {
     list[0].scroller = list[1].scroller = list[2].scroller = 0u;
     list[0].up = list[1].up = list[2].up = 0u;
     list[0].down = list[1].down = list[2].down = 0u;
+    list[0].left = list[1].left = list[2].left = 0u;
+    list[0].right = list[1].right = list[2].right = 0u;
     CHECK(nk_ui_focus_directional(list, 3, 1u, NK_UI_DIR_RIGHT) == 3u,
           "an overlapping row beats a staggered one");
     CHECK(nk_ui_focus_directional(list, 2, 1u, NK_UI_DIR_RIGHT) == 2u,
@@ -631,6 +866,258 @@ static int test_place_follows_the_layout(void) {
           "row 2, half above the drawn list, scrolls back into view");
     CHECK(nk_ui_focus_scroll_into_view(g, 3u, &r) && r.scroll_y == 250.0f,
           "row 3, which the layout did not place, keeps its registered rect");
+    nk_ui_focus_graph_destroy(g);
+    return 1;
+}
+
+/* One frame of list_frame's rows as nk_ui runs it: the list opened (and registered) with the
+   scroll g_shift_laid, which its layout uses, and every row from g_shift_from on pushed
+   g_shift down its content (a card appeared above them, or a control moved to another row of
+   the page). After the layout the list reports g_shift_now: a scroll asked for while the
+   frame was built (a Page key's) reaches the layout only on the next frame. */
+static float g_shift_laid;
+static float g_shift_now;
+static float g_shift;
+static int g_shift_from;
+
+static bool shifted_rect(void *user, NkUiId id, NkUiRect *rect) {
+    (void)user;
+    if (id == 100u) {
+        *rect = (NkUiRect){0.0f, 0.0f, 300.0f, 200.0f};
+        return true;
+    }
+    if (id < 1u || id > 10u) return false;
+    *rect = (NkUiRect){0.0f, (float)((int)id - 1) * 100.0f - g_shift_laid +
+                                 ((int)id >= g_shift_from ? g_shift : 0.0f),
+                       300.0f, 100.0f};
+    return true;
+}
+
+static bool shifted_scroll(void *user, NkUiId id, float *scroll_y, float *content_h) {
+    (void)user;
+    if (id != 100u) return false;
+    *scroll_y = g_shift_now;
+    *content_h = 1000.0f + g_shift;
+    return true;
+}
+
+static void shifted_frame(NkUiFocusGraph *g, float laid, float now, float shift, int from) {
+    NkUiFocusScroller s;
+    NkUiRect row;
+    int i;
+    g_shift_laid = laid;
+    g_shift_now = now;
+    g_shift = shift;
+    g_shift_from = from;
+    nk_ui_focus_begin_frame(g);
+    s.id = 100u;
+    s.viewport = (NkUiRect){0.0f, 0.0f, 300.0f, 200.0f};
+    s.scroll_x = 0.0f;
+    s.scroll_y = laid;
+    s.content_w = 300.0f;
+    s.content_h = 1000.0f + shift;
+    s.parent = 0u;
+    if (!nk_ui_focus_register_scroller(g, &s)) {
+        exit(2);
+    }
+    for (i = 0; i < 10; ++i) {
+        (void)shifted_rect(NULL, (NkUiId)(i + 1), &row);
+        reg(g, (NkUiId)(i + 1), row.x, row.y, row.w, row.h, 0u, NK_UI_SCOPE_ROOT, 100u);
+    }
+    nk_ui_focus_end_frame(g);
+    nk_ui_focus_place(g, shifted_rect, shifted_scroll, NULL);
+}
+
+static void shifted_layout(NkUiFocusGraph *g, float scroll_y, float shift, int from) {
+    shifted_frame(g, scroll_y, scroll_y, shift, from);
+}
+
+/* #4505 review: long after focus last moved, the page changes shape under the focused control
+   on its own (a library refresh moved Play mode to another row; a card appeared above it). A
+   control the screen showed whole, moved out of view by that layout, is brought into view
+   again; nothing moves for a scroll alone, for a move that keeps it in view, or for a control
+   the user had scrolled away from. Focus never changes. */
+static int test_place_follows_a_moved_focus(void) {
+    NkUiFocusGraph *g = nk_ui_focus_graph_create();
+    NkUiFocusScrollRequest r;
+    CHECK(g != NULL, "create graph");
+    list_frame(g, 300.0f);
+    CHECK(nk_ui_focus_set(g, 4u), "focus row 4, at the top of the list");
+    CHECK(!nk_ui_focus_take_scroll(g, &r), "which is in view");
+    shifted_layout(g, 300.0f, 0.0f, 1);
+    shifted_layout(g, 300.0f, 0.0f, 1);
+    shifted_layout(g, 300.0f, 0.0f, 1);
+    CHECK(!nk_ui_focus_take_scroll(g, &r), "layouts that keep it in place ask for nothing");
+    /* A card 250 tall appears above rows 3 on: row 4 is now 550..650 of the content, below
+       the list's 300..500. */
+    shifted_layout(g, 300.0f, 250.0f, 3);
+    CHECK(nk_ui_focus_take_scroll(g, &r) && r.scroller == 100u && r.scroll_y == 450.0f,
+          "row 4, pushed under the list's edge, is brought into view");
+    CHECK(!nk_ui_focus_take_scroll(g, &r), "by one scroll");
+    CHECK(nk_ui_focus_current(g) == 4u, "focus stays on row 4");
+    shifted_layout(g, 450.0f, 250.0f, 3);
+    CHECK(!nk_ui_focus_take_scroll(g, &r), "the scroll shows it: nothing more");
+    /* The card goes again: row 4 moves up the content to 300..400, above the list's 450. */
+    shifted_layout(g, 450.0f, 0.0f, 3);
+    CHECK(nk_ui_focus_take_scroll(g, &r) && r.scroll_y == 300.0f,
+          "row 4, moved above the list's top, is brought into view");
+    shifted_layout(g, 300.0f, 0.0f, 3);
+    CHECK(!nk_ui_focus_take_scroll(g, &r), "and is shown");
+    /* A move that keeps it whole asks for nothing. */
+    shifted_layout(g, 300.0f, 50.0f, 3);
+    CHECK(!nk_ui_focus_take_scroll(g, &r), "row 4 moved 50 and is still whole");
+    /* A Page key scrolls the list to 600 while the frame is built: that frame's layout still
+       has the list at 300, the next one at 600, with row 4 above its top (the Online play
+       card's Page Up, test_player_screens.c). */
+    shifted_frame(g, 300.0f, 600.0f, 50.0f, 3);
+    CHECK(!nk_ui_focus_take_scroll(g, &r), "a scroll asked for during the frame is no move");
+    shifted_layout(g, 600.0f, 50.0f, 3);
+    CHECK(!nk_ui_focus_take_scroll(g, &r), "the list stays where the Page key scrolled it");
+    shifted_layout(g, 300.0f, 50.0f, 3);
+    CHECK(!nk_ui_focus_take_scroll(g, &r), "scrolled back, row 4 is whole again");
+    /* The user scrolls row 4 out of view: a scroll alone is no move. */
+    shifted_layout(g, 700.0f, 50.0f, 3);
+    CHECK(!nk_ui_focus_take_scroll(g, &r), "the list stays where the user scrolled it");
+    /* Moved while out of view, it stays out of view. */
+    shifted_layout(g, 700.0f, 0.0f, 3);
+    CHECK(!nk_ui_focus_take_scroll(g, &r),
+          "a control the user scrolled away from is not brought back by a later layout");
+    CHECK(nk_ui_focus_current(g) == 4u, "focus never moved");
+    nk_ui_focus_graph_destroy(g);
+    return 1;
+}
+
+/* #4521: a card's buttons bring the card into view with them. The page (300) is 200 px tall
+   and scrolled to 400 of its 1000; the card (500) starts above the page's edge and its two
+   buttons (501, 502) are on screen. Card and button edges are in the page's viewport. An
+   inner list (301), when it is there, is taller than the page and holds the buttons. */
+typedef struct {
+    float card_top, card_bottom;
+    float button_top, button_h;
+    bool inner;
+} ContextPage;
+
+static const ContextPage k_context_page = {-100.0f, 60.0f, 20.0f, 40.0f, false};
+static ContextPage g_context_page;
+
+static bool context_rect(void *user, NkUiId id, NkUiRect *rect) {
+    const ContextPage *p = &g_context_page;
+    (void)user;
+    switch (id) {
+        case 300u: *rect = (NkUiRect){0.0f, 0.0f, 600.0f, 200.0f}; return true;
+        case 301u: *rect = (NkUiRect){0.0f, -100.0f, 600.0f, 400.0f}; return p->inner;
+        case 500u: *rect = (NkUiRect){0.0f, p->card_top, 600.0f, p->card_bottom - p->card_top}; return true;
+        case 501u: *rect = (NkUiRect){10.0f, p->button_top, 150.0f, p->button_h}; return true;
+        case 502u: *rect = (NkUiRect){170.0f, p->button_top, 150.0f, p->button_h}; return true;
+        case 503u: *rect = (NkUiRect){10.0f, 150.0f, 150.0f, 40.0f}; return true;
+        default: return false;
+    }
+}
+
+static bool context_scroll(void *user, NkUiId id, float *scroll_y, float *content_h) {
+    (void)user;
+    if (id != 300u && id != 301u) return false;
+    *scroll_y = id == 300u ? 400.0f : 0.0f;
+    *content_h = id == 300u ? 1000.0f : 400.0f;
+    return true;
+}
+
+static void context_frame(NkUiFocusGraph *g, bool named) {
+    const ContextPage *p = &g_context_page;
+    NkUiFocusScroller page = {300u, {0.0f, 0.0f, 600.0f, 200.0f}, 0.0f, 400.0f, 600.0f, 1000.0f, 0u};
+    NkUiFocusScroller list = {301u, {0.0f, -100.0f, 600.0f, 400.0f}, 0.0f, 0.0f, 600.0f, 400.0f, 300u};
+    NkUiId in = p->inner ? 301u : 300u;
+    nk_ui_focus_begin_frame(g);
+    (void)nk_ui_focus_register_scroller(g, &page);
+    if (p->inner) (void)nk_ui_focus_register_scroller(g, &list);
+    reg(g, 501u, 10.0f, p->button_top, 150.0f, p->button_h, NK_UI_FOCUS_DEFAULT, NK_UI_SCOPE_ROOT, in);
+    reg(g, 502u, 170.0f, p->button_top, 150.0f, p->button_h, 0u, NK_UI_SCOPE_ROOT, in);
+    reg(g, 503u, 10.0f, 150.0f, 150.0f, 40.0f, 0u, NK_UI_SCOPE_ROOT, 300u);
+    if (named) {
+        (void)nk_ui_focus_reveal_with(g, 501u, 500u);
+        (void)nk_ui_focus_reveal_with(g, 502u, 500u);
+    }
+    nk_ui_focus_place(g, context_rect, context_scroll, NULL);
+    nk_ui_focus_end_frame(g);
+}
+
+/* Lays out `page`, moves focus from the control under the card to its first button and returns
+   where that scrolls the page: -1 for no scroll. */
+static float context_move(NkUiFocusGraph *g, ContextPage page, bool named) {
+    NkUiFocusScrollRequest r;
+    float to = -1.0f;
+    g_context_page = page;
+    context_frame(g, named);
+    if (!nk_ui_focus_set(g, 503u) || nk_ui_focus_move(g, NK_UI_DIR_UP) != 501u) return -2.0f;
+    while (nk_ui_focus_take_scroll(g, &r)) {
+        if (r.scroller == 300u) to = r.scroll_y;
+    }
+    return to;
+}
+
+static int test_focus_shows_its_context(void) {
+    NkUiFocusGraph *g = nk_ui_focus_graph_create();
+    NkUiFocusScrollRequest r;
+    ContextPage page = k_context_page;
+    CHECK(g != NULL, "create graph");
+    CHECK(context_move(g, page, true) == 300.0f, "the page scrolls up to the card's top");
+    CHECK(nk_ui_focus_move(g, NK_UI_DIR_RIGHT) == 502u &&
+              nk_ui_focus_take_scroll(g, &r) && r.scroll_y == 300.0f,
+          "the second button shows the card too");
+    CHECK(context_move(g, page, false) == -1.0f,
+          "a frame that names no context, after one that did, needs no scroll");
+    /* A card taller than the page: the button stays whole with as much of the card above it
+       as fits, its foot at the page's edge, room for the ring included. */
+    page.card_top = -400.0f;
+    CHECK(context_move(g, page, true) == 260.0f,
+          "a tall card shows its last 200 px, the button among them");
+    nk_ui_focus_set_reveal_margin(g, 5.0f);
+    CHECK(context_move(g, page, true) == 265.0f, "a tall card leaves room for the ring");
+    nk_ui_focus_set_reveal_margin(g, 0.0f);
+    page.card_top = -80.0f;
+    page.card_bottom = 240.0f;
+    CHECK(context_move(g, page, true) == 320.0f, "the card's part below the button gives way first");
+    page.card_top = -400.0f;
+    page.card_bottom = 270.0f;
+    page.button_h = 250.0f;
+    CHECK(context_move(g, page, true) == 420.0f, "a button taller than the page shows its top");
+    /* In a list taller than the page around it, the page still shows the button whole. */
+    page = k_context_page;
+    page.inner = true;
+    page.button_top = 180.0f;
+    page.card_bottom = 220.0f;
+    g_context_page = page;
+    context_frame(g, true);
+    CHECK(nk_ui_focus_set(g, 501u) && nk_ui_focus_take_scroll(g, &r) && r.scroller == 300u &&
+              r.scroll_y == 420.0f,
+          "a nested list's button is whole in the page around the list");
+    CHECK(!nk_ui_focus_reveal_with(g, 999u, 500u) && !nk_ui_focus_reveal_with(g, 501u, 501u),
+          "a context needs a registered entry other than itself");
+    nk_ui_focus_graph_destroy(g);
+    return 1;
+}
+
+/* A press must not scroll the card into view: the button would leave the held pointer and the
+   release would land elsewhere. A control whole in view counts as shown, whatever its card. */
+static int test_press_leaves_the_context(void) {
+    NkUiFocusGraph *g = nk_ui_focus_graph_create();
+    NkUiFocusScrollRequest r;
+    int frame;
+    CHECK(g != NULL, "create graph");
+    g_context_page = k_context_page;
+    context_frame(g, true);
+    CHECK(nk_ui_focus_press(g, 502u) && nk_ui_focus_current(g) == 502u, "a press focuses the button");
+    for (frame = 0; frame < 4; ++frame) {
+        CHECK(!nk_ui_focus_take_scroll(g, &r), "a press on a button in view scrolls nothing");
+        context_frame(g, true);
+    }
+    /* The page grows by 220 px above the button, which the last frame showed whole. */
+    g_context_page.card_top += 220.0f;
+    g_context_page.card_bottom += 220.0f;
+    g_context_page.button_top += 220.0f;
+    context_frame(g, true);
+    CHECK(nk_ui_focus_take_scroll(g, &r) && r.scroller == 300u && r.scroll_y == 480.0f,
+          "a button that was in view under a hidden card top is followed");
     nk_ui_focus_graph_destroy(g);
     return 1;
 }
@@ -842,6 +1329,88 @@ static int test_tab_cycle_and_repair(void) {
     return 1;
 }
 
+/* list_frame's ten rows scrolled by scroll_y, with row `gone` left out (0: none), row `off`
+   disabled, row `dflt` the DEFAULT entry and row 1 destructive (NO_DEFAULT), and, when
+   `dialog`, a dialog's two buttons over it. */
+static void repair_frame(NkUiFocusGraph *g, float scroll_y, NkUiId gone, NkUiId off,
+                         NkUiId dflt, bool dialog) {
+    NkUiFocusScroller s;
+    int i;
+    nk_ui_focus_begin_frame(g);
+    s.id = 100u;
+    s.viewport = (NkUiRect){0.0f, 0.0f, 300.0f, 200.0f};
+    s.scroll_x = 0.0f;
+    s.scroll_y = scroll_y;
+    s.content_w = 300.0f;
+    s.content_h = 1000.0f;
+    s.parent = 0u;
+    if (!nk_ui_focus_register_scroller(g, &s)) {
+        exit(2);
+    }
+    for (i = 1; i <= 10; ++i) {
+        uint32_t flags = (i == 1 ? NK_UI_FOCUS_NO_DEFAULT : 0u) |
+                         ((NkUiId)i == off ? NK_UI_FOCUS_DISABLED : 0u) |
+                         ((NkUiId)i == dflt ? NK_UI_FOCUS_DEFAULT : 0u);
+        if ((NkUiId)i == gone) continue;
+        reg(g, (NkUiId)i, 0.0f, (float)((i - 1) * 100) - scroll_y, 300.0f, 100.0f, flags,
+            NK_UI_SCOPE_ROOT, 100u);
+    }
+    if (dialog) {
+        reg(g, 50u, 20.0f, 20.0f, 100.0f, 40.0f, NK_UI_FOCUS_DEFAULT, NK_UI_SCOPE_DIALOG, 0u);
+        reg(g, 51u, 130.0f, 20.0f, 100.0f, 40.0f, 0u, NK_UI_SCOPE_DIALOG, 0u);
+    }
+    nk_ui_focus_end_frame(g);
+}
+
+/* #4505 review: a card replaced or removed under the focused control, or the control turned
+   off, with no input. Focus falls back as before (the scope's DEFAULT, else its first entry
+   that is not destructive) and that control is brought into view, as a move would bring
+   it: the Ace offer replaced the Fonts card and focus sat on SAVES under the prompt bar. A
+   scope a closed dialog hands back, or one entered afresh, keeps its scroll. */
+static int test_repair_brings_the_stand_in_into_view(void) {
+    NkUiFocusGraph *g = nk_ui_focus_graph_create();
+    NkUiFocusScrollRequest r;
+    CHECK(g != NULL, "create graph");
+    repair_frame(g, 0.0f, 0u, 0u, 8u, false);
+    CHECK(nk_ui_focus_set(g, 2u), "focus row 2, in view");
+    while (nk_ui_focus_take_scroll(g, &r)) {
+    }
+    repair_frame(g, 0.0f, 0u, 0u, 8u, false);
+    CHECK(nk_ui_focus_current(g) == 2u && !nk_ui_focus_take_scroll(g, &r), "nothing moves");
+    /* Row 2's card goes: focus falls back to the DEFAULT row 8 (700..800), out of view. */
+    repair_frame(g, 0.0f, 2u, 0u, 8u, false);
+    CHECK(nk_ui_focus_current(g) == 8u, "a vanished focus falls back to the DEFAULT entry");
+    CHECK(nk_ui_focus_take_scroll(g, &r) && r.scroller == 100u && r.scroll_y == 600.0f,
+          "the stand-in is brought into view");
+    CHECK(!nk_ui_focus_take_scroll(g, &r), "by one scroll");
+    repair_frame(g, 600.0f, 2u, 0u, 8u, false);
+    CHECK(nk_ui_focus_current(g) == 8u && !nk_ui_focus_take_scroll(g, &r), "and stays put");
+    /* Row 8 turns off with no DEFAULT left: the first entry that is not destructive, row 2
+       (row 1 is destructive), above the list's top. */
+    repair_frame(g, 600.0f, 0u, 8u, 0u, false);
+    CHECK(nk_ui_focus_current(g) == 2u, "a disabled focus falls back past a destructive row");
+    CHECK(nk_ui_focus_take_scroll(g, &r) && r.scroll_y == 100.0f,
+          "the stand-in for a disabled control is brought into view");
+    /* The user scrolls away from row 2, opens a dialog and closes it: the root scope gets
+       its remembered row back and the list stays where the user left it. */
+    repair_frame(g, 700.0f, 0u, 0u, 0u, false);
+    CHECK(!nk_ui_focus_take_scroll(g, &r), "a scroll alone asks for nothing");
+    repair_frame(g, 700.0f, 0u, 0u, 0u, true);
+    CHECK(nk_ui_focus_current(g) == 50u, "the dialog takes focus");
+    while (nk_ui_focus_take_scroll(g, &r)) {
+    }
+    repair_frame(g, 700.0f, 0u, 0u, 0u, false);
+    CHECK(nk_ui_focus_current(g) == 2u, "the closed dialog hands back row 2");
+    CHECK(!nk_ui_focus_take_scroll(g, &r), "and the list keeps the user's scroll");
+    /* A scope entered afresh (nk_ui_focus(ui, 0)) keeps its scroll too. */
+    nk_ui_focus_clear(g);
+    repair_frame(g, 700.0f, 0u, 0u, 3u, false);
+    CHECK(nk_ui_focus_current(g) == 3u && !nk_ui_focus_take_scroll(g, &r),
+          "a scope entered afresh asks for no scroll");
+    nk_ui_focus_graph_destroy(g);
+    return 1;
+}
+
 /* ------------------------------------------------------------------ */
 /* Input model                                                          */
 /* ------------------------------------------------------------------ */
@@ -1047,6 +1616,30 @@ static int test_prompt_style_follows_device(void) {
           "with every pad gone the keyboard and mouse glyphs return");
     CHECK(nk_ui_input_pad_prompt_style(&in) == NK_UI_PROMPT_NEUTRAL,
           "with every pad gone controller bindings are shown by position again");
+    /* #5091: the pad every page names a controller's buttons for. Two pads with the keyboard
+       used last: the one connected last. The pad used last gone: the newest still there. */
+    (void)nk_ui_input_device_change(&in, 7, NK_UI_PAD_LETTERS_A_SOUTH, true, ev, 4);
+    (void)nk_ui_input_device_change(&in, 9, NK_UI_PAD_SHAPES, true, ev, 4);
+    (void)nk_ui_input_button(&in, NK_UI_BTN_CONFIRM, true, NK_UI_DEVICE_KEYBOARD_MOUSE,
+                             NK_UI_PAD_KEYBOARD, 3.0, ev, 4);
+    (void)nk_ui_input_button(&in, NK_UI_BTN_CONFIRM, false, NK_UI_DEVICE_KEYBOARD_MOUSE,
+                             NK_UI_PAD_KEYBOARD, 3.1, ev, 4);
+    CHECK(nk_ui_input_pad_family(&in) == NK_UI_PAD_SHAPES &&
+              nk_ui_input_pad_prompt_style(&in) == NK_UI_PROMPT_SHAPES,
+          "two pads, the keyboard last: the pad connected last is the one named");
+    (void)nk_ui_input_button(&in, NK_UI_BTN_UP, true, 7, NK_UI_PAD_LETTERS_A_SOUTH, 3.2, ev, 4);
+    (void)nk_ui_input_button(&in, NK_UI_BTN_UP, false, 7, NK_UI_PAD_LETTERS_A_SOUTH, 3.3, ev, 4);
+    CHECK(nk_ui_input_pad_family(&in) == NK_UI_PAD_LETTERS_A_SOUTH,
+          "two pads, the older one used last: it is the one named");
+    (void)nk_ui_input_button(&in, NK_UI_BTN_UP, true, 9, NK_UI_PAD_SHAPES, 4.0, ev, 4);
+    (void)nk_ui_input_button(&in, NK_UI_BTN_UP, false, 9, NK_UI_PAD_SHAPES, 4.1, ev, 4);
+    (void)nk_ui_input_device_change(&in, 9, NK_UI_PAD_SHAPES, false, ev, 4);
+    CHECK(nk_ui_input_pad_family(&in) == NK_UI_PAD_LETTERS_A_SOUTH,
+          "the pad used last gone, the newest pad still there is the one named");
+    (void)nk_ui_input_device_change(&in, 7, NK_UI_PAD_LETTERS_A_SOUTH, false, ev, 4);
+    CHECK(nk_ui_input_pad_family(&in) == NK_UI_PAD_NEUTRAL &&
+              nk_ui_input_pad_family(NULL) == NK_UI_PAD_NEUTRAL,
+          "with no pad, no pad family is named");
     return 1;
 }
 
@@ -1082,6 +1675,25 @@ static int test_touch_input(void) {
           "a key ends touch, and its device is announced again");
     (void)nk_ui_input_button(&in, NK_UI_BTN_DOWN, false, NK_UI_DEVICE_KEYBOARD_MOUSE,
                              NK_UI_PAD_KEYBOARD, 2.1, ev, 4);
+    /* #4629: a press the host answers itself (Esc leaving Settings, Start in the library)
+       ends touch too, and makes no action. */
+    (void)nk_ui_input_touch(&in, 10.0f, 10.0f, true, ev, 4);
+    (void)nk_ui_input_touch(&in, 10.0f, 10.0f, false, ev, 4);
+    n = nk_ui_input_host_press(&in, NK_UI_DEVICE_KEYBOARD_MOUSE, NK_UI_PAD_KEYBOARD, ev, 4);
+    CHECK(n == 1u && ev[0].type == NK_UI_EV_DEVICE && ev[0].pad_family == NK_UI_PAD_KEYBOARD &&
+              !nk_ui_input_touch_active(&in) && !in.down[NK_UI_BTN_BACK],
+          "a key the host answers itself ends touch, with no action");
+    CHECK(nk_ui_input_host_press(&in, NK_UI_DEVICE_KEYBOARD_MOUSE, NK_UI_PAD_KEYBOARD, ev, 4) ==
+              0u,
+          "a second one from the same keyboard announces nothing");
+    (void)nk_ui_input_touch(&in, 10.0f, 10.0f, true, ev, 4);
+    (void)nk_ui_input_touch(&in, 10.0f, 10.0f, false, ev, 4);
+    n = nk_ui_input_host_press(&in, 5, NK_UI_PAD_LETTERS_A_SOUTH, ev, 4);
+    CHECK(n == 1u && ev[0].device == 5 && !nk_ui_input_touch_active(&in) &&
+              nk_ui_input_prompt_style(&in) == NK_UI_PROMPT_LETTERS_A_SOUTH,
+          "a pad button the host answers itself ends touch and shows the pad's glyphs");
+    CHECK(nk_ui_input_host_press(NULL, 5, NK_UI_PAD_LETTERS_A_SOUTH, ev, 4) == 0u,
+          "no input model, nothing written");
     (void)nk_ui_input_touch(&in, 10.0f, 10.0f, true, ev, 4);
     (void)nk_ui_input_touch(&in, 10.0f, 10.0f, false, ev, 4);
     (void)nk_ui_input_pointer(&in, 10.0f, 10.0f, true, ev, 4);
@@ -1364,6 +1976,43 @@ static int test_prompt_bounds(void) {
         spec.action = NK_UI_PROMPT_ACT_COUNT;
         CHECK(!nk_ui_prompt_draw(&buffer, &spec, rect, 1.0f, 1u), "unknown action");
         nk_ui_draw_buffer_destroy(&buffer);
+    }
+    return 1;
+}
+
+/* Without its pictures a PlayStation-type pad still shows its own face buttons
+   (#5092): cross, circle, square and triangle, each its own drawing and none of
+   them the neutral set's position dots. */
+static int test_prompt_shapes_fallback(void) {
+    static const NkUiPromptAction faces[4] = {
+        NK_UI_PROMPT_ACT_CONFIRM, NK_UI_PROMPT_ACT_BACK, NK_UI_PROMPT_ACT_OPTIONS,
+        NK_UI_PROMPT_ACT_DETAILS
+    };
+    static const float densities[2] = {1.0f, 2.0f};
+    static char shapes[4][4096];
+    static char dots[4096];
+    int d;
+    int i;
+    int j;
+    for (d = 0; d < 2; ++d) {
+        for (i = 0; i < 4; ++i) {
+            CHECK(dump_prompt(NK_UI_PROMPT_SHAPES, faces[i], 24.0f, densities[d], shapes[i],
+                              sizeof(shapes[i])) &&
+                      dump_prompt(NK_UI_PROMPT_NEUTRAL, faces[i], 24.0f, densities[d], dots,
+                                  sizeof(dots)),
+                  "shape and dot glyphs draw");
+            CHECK(strcmp(shapes[i], dots) != 0,
+                  "a PlayStation-type face button is its shape, not the position dots");
+            CHECK(strstr(shapes[i], "9AA4B2") == NULL && strstr(shapes[i], "18202BFF") != NULL &&
+                      strstr(shapes[i], "F5F7FAFF") != NULL,
+                  "a shape is drawn in the foreground on the button face, with no muted dots");
+        }
+        for (i = 0; i < 4; ++i) {
+            for (j = i + 1; j < 4; ++j) {
+                CHECK(strcmp(shapes[i], shapes[j]) != 0,
+                      "cross, circle, square and triangle are four different glyphs");
+            }
+        }
     }
     return 1;
 }
@@ -1869,6 +2518,68 @@ static int test_sdl_translation(void) {
             (void)tr(&s, &e, 3.849 + 0.01 * (double)m);
         }
     }
+    {
+        /* #4629: a press the player answers itself, before the UI sees it, ends touch. */
+        SDL_Event tap;
+        memset(&tap, 0, sizeof(tap));
+        tap.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+        tap.button.which = SDL_TOUCH_MOUSEID;
+        tap.button.button = SDL_BUTTON_LEFT;
+        tap.button.down = true;
+        (void)tr(&s, &tap, 3.9);
+        tap.type = SDL_EVENT_MOUSE_BUTTON_UP;
+        tap.button.down = false;
+        (void)tr(&s, &tap, 3.91);
+        e = key_event(SDLK_ESCAPE, true, false, 0);
+        e.key.scancode = SDL_SCANCODE_AC_BACK;
+        CHECK(nk_ui_sdl_input_host_press(&s, (const union SDL_Event *)&e, g_out,
+                                         NK_UI_INPUT_MAX_EVENTS) == 0u &&
+                  nk_ui_input_touch_active(&s.input),
+              "the system's Back the host answers keeps touch");
+        e = key_event(SDLK_AC_BACK, true, false, 0);
+        e.key.scancode = SDL_SCANCODE_UNKNOWN;
+        CHECK(nk_ui_sdl_input_host_press(&s, (const union SDL_Event *)&e, g_out,
+                                         NK_UI_INPUT_MAX_EVENTS) == 0u &&
+                  nk_ui_input_touch_active(&s.input),
+              "the system's Back known by its key alone keeps touch");
+        e = key_event(SDLK_ESCAPE, true, true, 0);
+        CHECK(nk_ui_sdl_input_host_press(&s, (const union SDL_Event *)&e, g_out,
+                                         NK_UI_INPUT_MAX_EVENTS) == 0u &&
+                  nk_ui_input_touch_active(&s.input),
+              "an OS key repeat is no press");
+        e = key_event(SDLK_ESCAPE, false, false, 0);
+        CHECK(nk_ui_sdl_input_host_press(&s, (const union SDL_Event *)&e, g_out,
+                                         NK_UI_INPUT_MAX_EVENTS) == 0u &&
+                  nk_ui_input_touch_active(&s.input),
+              "a release is no press");
+        e = key_event(SDLK_ESCAPE, true, false, 0);
+        e.key.scancode = SDL_SCANCODE_ESCAPE;
+        n = nk_ui_sdl_input_host_press(&s, (const union SDL_Event *)&e, g_out,
+                                       NK_UI_INPUT_MAX_EVENTS);
+        CHECK(n == 1u && g_out[0].type == NK_UI_EV_DEVICE && !nk_ui_input_touch_active(&s.input),
+              "Esc the host answers itself ends touch, with no Back");
+        tap.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+        tap.button.down = true;
+        (void)tr(&s, &tap, 3.93);
+        tap.type = SDL_EVENT_MOUSE_BUTTON_UP;
+        tap.button.down = false;
+        (void)tr(&s, &tap, 3.94);
+        e = pad_button(SDL_GAMEPAD_BUTTON_START, false);
+        CHECK(nk_ui_sdl_input_host_press(&s, (const union SDL_Event *)&e, g_out,
+                                         NK_UI_INPUT_MAX_EVENTS) == 0u &&
+                  nk_ui_input_touch_active(&s.input),
+              "a pad button's release is no press");
+        e = pad_button(SDL_GAMEPAD_BUTTON_START, true);
+        n = nk_ui_sdl_input_host_press(&s, (const union SDL_Event *)&e, g_out,
+                                       NK_UI_INPUT_MAX_EVENTS);
+        CHECK(n == 1u && g_out[0].type == NK_UI_EV_DEVICE && g_out[0].device == 41 &&
+                  !nk_ui_input_touch_active(&s.input),
+              "Start the host answers itself ends touch");
+        e = key_event(SDLK_ESCAPE, true, false, 0);
+        (void)tr(&s, &e, 3.95);
+        e = key_event(SDLK_ESCAPE, false, false, 0);
+        (void)tr(&s, &e, 3.96);
+    }
     e = key_event(SDLK_Z, true, false, 0);
     CHECK(tr(&s, &e, 4.0) == 0u, "an unmapped key is ignored");
 
@@ -2054,6 +2765,65 @@ static int test_sdl_translation(void) {
         CHECK(!nk_ui_input_next_wake(&gone.input, &wake),
               "removal: no repeat survives the pad that held the D-pad");
     }
+    {
+        /* And of a button (#5408): the first press of it on another pad counts. A button the
+           keyboard holds stays held. */
+        NkUiSdlInput gone;
+        nk_ui_sdl_input_init(&gone);
+        e = pad_button(SDL_GAMEPAD_BUTTON_WEST, true);
+        n = tr(&gone, &e, 60.0);
+        CHECK(n >= 1 && g_out[n - 1].type == NK_UI_EV_OPTIONS, "removal: pad 41 holds a button");
+        e = key_event(SDLK_RETURN, true, false, SDL_KMOD_NONE);
+        n = tr(&gone, &e, 60.1);
+        CHECK(n >= 1 && g_out[n - 1].type == NK_UI_EV_ACTIVATE, "removal: the keyboard holds Enter");
+        memset(&e, 0, sizeof(e));
+        e.type = SDL_EVENT_GAMEPAD_REMOVED;
+        e.gdevice.which = 41;
+        (void)tr(&gone, &e, 60.2);
+        e = pad_button(SDL_GAMEPAD_BUTTON_WEST, true);
+        e.gbutton.which = 52;
+        n = tr(&gone, &e, 60.3);
+        CHECK(n >= 1 && g_out[n - 1].type == NK_UI_EV_OPTIONS,
+              "removal: a button the pad held can be pressed on another pad");
+        e = key_event(SDLK_RETURN, false, false, SDL_KMOD_NONE);
+        n = tr(&gone, &e, 60.4);
+        CHECK(n == 1 && g_out[0].type == NK_UI_EV_ACTIVATE && !g_out[0].down,
+              "removal: the keyboard still held Enter");
+    }
+
+    /* #5337: the right stick scrolls by how far it is pushed, and belongs to the pad that
+       pushed it until it comes back to rest or that pad goes. */
+    {
+        NkUiSdlInput stick;
+        nk_ui_sdl_input_init(&stick);
+        memset(&e, 0, sizeof(e));
+        e.type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+        e.gaxis.which = 41;
+        e.gaxis.axis = SDL_GAMEPAD_AXIS_RIGHTY;
+        e.gaxis.value = 6000;
+        CHECK(tr(&stick, &e, 60.0) == 0u && nk_ui_input_last_device(&stick.input) != 41,
+              "right stick: its drift at rest is nothing, and no pad in use");
+        e.gaxis.value = -32768;
+        n = tr(&stick, &e, 60.1);
+        CHECK(n >= 1u && g_out[n - 1u].type == NK_UI_EV_SCROLL && g_out[n - 1u].y == -1.0f &&
+                  g_out[n - 1u].device == 41 && nk_ui_input_last_device(&stick.input) == 41,
+              "right stick: pushed all the way up");
+        CHECK(tr(&stick, &e, 60.2) == 0u, "right stick: an unchanged push is no news");
+        e.gaxis.which = 52;
+        e.gaxis.value = 0;
+        CHECK(tr(&stick, &e, 60.3) == 0u, "right stick: a resting second pad stops nothing");
+        e.gaxis.which = 41;
+        e.gaxis.value = 19661;
+        n = tr(&stick, &e, 60.4);
+        CHECK(n == 1u && g_out[0].y > 0.49f && g_out[0].y < 0.51f,
+              "right stick: a part push counts from the edge of the dead zone");
+        memset(&e, 0, sizeof(e));
+        e.type = SDL_EVENT_GAMEPAD_REMOVED;
+        e.gdevice.which = 41;
+        n = tr(&stick, &e, 60.5);
+        CHECK(n >= 1u && g_out[0].type == NK_UI_EV_SCROLL && g_out[0].y == 0.0f,
+              "right stick: a pad pulled out while pushing it stops the scrolling");
+    }
 
     /* Mouse and wheel, scaled into logical pixels. */
     nk_ui_sdl_input_set_event_scale(&s, 0.5f);
@@ -2196,16 +2966,23 @@ int main(int argc, char **argv) {
         }
     }
     if (!test_grid() || !test_no_default_entry() || !test_owns_horizontal() ||
-        !test_pointer_only_and_named_neighbours() ||
+        !test_pointer_only_and_named_neighbours() || !test_named_beside() ||
         !test_ragged_row() || !test_scroll_into_view() || !test_scroll_into_view_shows_the_ring() ||
-        !test_place_follows_the_layout() ||
+        !test_focus_shows_its_context() || !test_press_leaves_the_context() ||
+        !test_place_follows_the_layout() || !test_place_follows_a_moved_focus() ||
         !test_nested_scrollers() || !test_scroller_showing_no_control() ||
+        !test_move_to_the_first_control_shows_the_top() ||
+        !test_up_with_nothing_above_shows_the_top() ||
+        !test_the_layouts_after_a_move_keep_the_top() ||
+        !test_a_move_with_nowhere_to_go_shows_the_focus() ||
         !test_nested_scroller_hides_its_list() || !test_dialog_trap_and_scope_memory() || !test_tab_cycle_and_repair() ||
+        !test_repair_brings_the_stand_in_into_view() ||
         !test_repeat_timing() || !test_direction_holders() || !test_stick_hysteresis() ||
         !test_event_construction() ||
         !test_prompt_style_follows_device() || !test_touch_input() ||
         !test_utf8() || !test_label_table() || !test_prompt_bounds() ||
-        !test_prompt_labels() || !test_prompt_images() || !test_glyph_goldens()) {
+        !test_prompt_shapes_fallback() || !test_prompt_labels() || !test_prompt_images() ||
+        !test_glyph_goldens()) {
         return 1;
     }
     puts("nk_ui focus graph, input model, label table, prompt glyph goldens and images passed");
