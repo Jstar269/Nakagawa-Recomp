@@ -8938,6 +8938,15 @@ void player_launch_work_run(PlayerLaunchWork *work) {
                                    player_game_has_timing_package(game),
                                    work->headless_accept_presented_frames > 0u, &session->config,
                                    &ace);
+        if (strstr(session->config.ace_spec, ";wideshape=") &&
+            !nk_launch_runtime_reads_wide_shape(session->executable_path)) {
+            /* This game was built before the picture shapes (#5727): it gets the line it knows. */
+            ace.part[PLAYER_PART_WIDE_SHAPE] = ACE_WIDE_SHAPE_ADAPTIVE;
+            (void)player_play_launch_line(&ace, session->config.ace_spec,
+                                          sizeof(session->config.ace_spec));
+            printf("[PLAYER] %s was built before Picture shape existed: Widescreen follows the "
+                   "window. Rebuild the game to use the chosen shape.\n", game->disc_id);
+        }
         work->play_mode = ace.on ? ace.mode : PLAYER_PLAY_AUTHENTIC;
         if (ace.on && ace.ssaa_lowered) {
             printf("[PLAYER] Supersampling 4x runs at 2x at render scale %dx: 4x anyway is not "
@@ -9836,7 +9845,9 @@ static NkResult player_resolve_input_profile(PlayerApp *app, const GameRecord *g
         if (app->input_settings.profile_path[0]) {
             snprintf(out, out_size, "%s", app->input_settings.profile_path);
         }
-        return NK_OK;
+        if (!input_settings_file_newer_than_mapping(&app->input_settings)) return NK_OK;
+        /* That file is of a schema only the newest games read, and this mapping does not need
+         * it: the disc gets a file of its own, which an older game reads too (#5727). */
     }
 
     char path[NK_MAX_PATH] = {0};
