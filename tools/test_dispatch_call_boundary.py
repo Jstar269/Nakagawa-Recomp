@@ -4152,6 +4152,28 @@ class GeneratedCallDepthTests(unittest.TestCase):
         # The caller unwound its own frame before returning (base: 8 bytes low).
         self.assertEqual(fields.get("v1"), _PROBE_SP, output)
 
+    def test_a_jump_past_the_padding_after_a_return_runs_translated_code(self):
+        """#5708: a hash loop calls the leaf at F and later jumps to F + 16. F is three words and
+        a padding `nop`, so the jump lands on the first instruction after the padding."""
+        words = _probe_program([
+            0x03E04821,                    # 0x1010: move t1, ra
+            _jal(0x1030), _NOP,            # 0x1014: jal F
+            _lui(_T8, 0), _ori(_T8, _T8, 0x1030),   # 0x101C: t8 = F
+            _addiu(_T8, _T8, 16),          # 0x1024
+            _jr(_T8), _NOP,                # 0x1028: jr F + 16
+            _addiu(_V0, _V0, 1),           # 0x1030: F
+            _jr(_RA), _addiu(_V0, _V0, 2),
+            _NOP,                          # 0x103C: padding
+            0x0120F821,                    # 0x1040: F + 16: move ra, t1
+            _jr(_RA), _addiu(_V0, _V0, 4),
+        ])
+        generated, results = self._probe(words, (0,))
+        rc, output, fields = results[0]
+        self.assertEqual((rc, fields.get("v0"), fields.get("fatal")), (0, 7, 0), output)
+        self.assertEqual(fields.get("interp"), 0, f"F + 16 ran in the interpreter\n{output}")
+        self.assertNotIn("DISPATCH_MISS_NEW", output)
+        self.assertIn("void f_00001040(CpuState *s) {", generated)
+
     # --- #855 residual: direct CALL depth stops at the dispatcher's named boundary -----
     #
     # A `jal` to a known body is a native call that never enters the dispatcher, so before

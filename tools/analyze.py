@@ -2778,6 +2778,30 @@ def _promote_tail_calls(d):
     return pending_tail_calls
 
 
+def _entry_after_padding(d, gap):
+    """The first instruction after the `nop` padding a gap function begins with, or ``None``.
+
+    ``gap`` is the word after a return's delay slot. A compiler or a hand-written block pads
+    there to align what follows, so the code starts at the first word that is no `nop`, and a
+    pointer to it (a hash loop that jumps to a leaf's address plus its padded size, #5708)
+    names that word, not the padding. ``None`` when there is no padding, when known code or
+    another entry already has the word, when the padding ends the image's code, or when the word
+    is a bare `jr $ra`: as beside known code (_fill_gaps), a thin return stub is an entry only
+    when a pointer names it."""
+    def word_at(address):
+        raw = d.elf.read_at_vaddr(address, 4)
+        return None if raw is None or len(raw) < 4 else int.from_bytes(raw, "little")
+    if word_at(gap - 8) != 0x03E00008:
+        return None
+    entry = gap
+    while in_ranges(entry, d.ranges) and word_at(entry) == 0:
+        entry += 4
+    if (entry == gap or entry in d.functions or entry in d.covered or entry in d.non_code
+            or not in_ranges(entry, d.ranges) or word_at(entry) in (None, 0x03E00008)):
+        return None
+    return entry
+
+
 def _fill_gaps(d, pending_tail_calls):
     elf, ranges, noisy, covered, functions = d.elf, d.ranges, d.noisy, d.covered, d.functions
     callable_target, trace, trace_ranges_for_entry = d.callable_target, d.trace, d.trace_ranges_for_entry
@@ -2820,7 +2844,10 @@ def _fill_gaps(d, pending_tail_calls):
                         covered.add(c)
                         covered.add(c + 4)
                         continue
+                after_padding = _entry_after_padding(d, c)
                 functions.add(c)
+                if after_padding is not None:
+                    functions.add(after_padding)
                 drain_calls(trace(c, ranges))
                 changed = True
 

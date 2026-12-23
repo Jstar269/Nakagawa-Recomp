@@ -266,6 +266,10 @@ These tools run on the development host before the native compiler.
 `codegen.py` is the translation core.
 
 - **Function discovery:** consumes `analyze.py` results.
+- **Code after padding:** code that nothing names but that follows a return is an entry at the word
+  after the return's delay slot. When that word is `nop` padding, the first instruction after the
+  padding is an entry too (#5708), because a computed jump to it names that instruction. A bare
+  `jr $ra` there is not one, nor is a word that known code already owns.
 - **Non-code in an image without relocation evidence:** when the analyzer has no relocation
   evidence for an image (`relocated_words` is `None`), it cannot tell a word that holds a code
   address from any other. That is an overlay or an `ET_EXEC` executable loaded at a fixed address,
