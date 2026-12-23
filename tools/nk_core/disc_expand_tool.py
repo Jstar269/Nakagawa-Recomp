@@ -26,6 +26,8 @@ import shutil
 import subprocess
 from typing import Optional, Union
 
+from . import plain_names
+
 ROOT = Path(__file__).resolve().parents[2]
 
 MAGICS = {b"CISO": "cso", b"ZISO": "zso", b"MComprHD": "chd"}
@@ -115,7 +117,9 @@ def _platform_source() -> str:
 
 def find_or_build_tool(root: Union[Path, str] = ROOT) -> Path:
     """Return the built ``nk_disc_expand`` binary, building it when its sources change."""
-    root = Path(root)
+    # The assembler and the linker it calls can't read every folder name on Windows (#5618).
+    plain_names.use_for_tools()
+    root = plain_names.NAMES.name(Path(root))
     cc = _compiler()
     if not cc:
         raise RuntimeError("no C compiler found (set CC or put gcc on PATH)")
@@ -130,7 +134,7 @@ def find_or_build_tool(root: Union[Path, str] = ROOT) -> Path:
     link_libraries = ("-lshell32", "-lole32", "-luuid") if os.name == "nt" else ()
 
     digest = hashlib.sha256()
-    digest.update(cc.encode("utf-8"))
+    digest.update(plain_names.real_names(cc).encode("utf-8"))
     for rel in core + CORE_HEADERS + LIBCHDR_SOURCES:
         digest.update(rel.encode("utf-8"))
         digest.update((root / rel).read_bytes())
@@ -150,12 +154,12 @@ def find_or_build_tool(root: Union[Path, str] = ROOT) -> Path:
     for rel in LIBCHDR_SOURCES:
         obj = objects / (Path(rel).stem + ".o")
         cmd = [cc, *LIBCHDR_FLAGS, "-c", rel, "-o", str(obj)]
-        proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+        proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, errors="replace")
         if proc.returncode != 0:
             raise RuntimeError(f"failed to build libchdr ({rel}):\n{proc.stdout}{proc.stderr}")
         object_paths.append(str(obj))
     cmd = [cc, *link_flags, *core, *object_paths, "-o", str(out), *link_libraries]
-    proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+    proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, errors="replace")
     if proc.returncode != 0:
         raise RuntimeError("failed to build nk_disc_expand:\n" + proc.stdout + proc.stderr)
     stamp.write_text(key, encoding="utf-8")
