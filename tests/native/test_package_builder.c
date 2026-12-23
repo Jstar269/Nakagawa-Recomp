@@ -1757,8 +1757,9 @@ static void test_build_path_leads_with_ucrt64(void) {
 
 #if defined(_WIN32) || defined(_WIN64)
 /* #5558: a PATH folder with a letter outside plain English, as the account of someone called José
- * puts there, stopped every build: PATH was read in the code page, and the spawn refused it. The child starts, gets the whole PATH, and a tool in such a folder is found. (Where the
- * system's code page is UTF-8 this passed before as well.) */
+ * puts there, stopped every build: PATH was read in the code page, and the spawn refused it.
+ * The child starts, gets the whole PATH, and a tool in such a folder is found. (Where the system's
+ * code page is UTF-8 this passed before as well.) */
 static void test_build_path_keeps_non_english_folders(void) {
     printf("[PACKAGE_BUILDER_TEST] Subtest: PATH folders outside plain English reach the build "
            "(#5558)\n");
