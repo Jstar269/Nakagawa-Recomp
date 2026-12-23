@@ -24002,7 +24002,8 @@ static void reset_fixture(void) {
     memset(&s_cpu_store, 0, sizeof(s_cpu_store));
     s_ntcb = 0;
     s_cur = -1;
-    s_last_pick = -1;
+    s_ready_back = s_ready_front = 0;
+    s_wait_order = 0;
     sr_aot_return_boundaries_reset();
 #ifdef SR_SCHED_LIVENESS_TEST
     sched_liveness_reset();
@@ -35017,6 +35018,99 @@ static void test_lock_lwmutex_cb_runs_callbacks(void) {
     s_cur = -1;
 }
 
+/* ---- A CB call that is satisfied at once runs a pending callback first --------------
+ * PSP-recorded (pspautotests at 49ed32c): tests/threads/callbacks/afterwait.expected,
+ * "sceKernelWaitSemaCB (available)" and "After sceKernelSleepThreadCB with a pending callback"
+ * (a wakeup is stored), and tests/threads/callbacks/callbacks.expected, "Lock 0 => 1" with
+ * sceKernelLockMutexCB. There "Lock 0 => 5" (ILLEGAL_COUNT) and "Lock 1 => 1" (already owned)
+ * run no callback. What a callback changes is seen by the call: a count it takes makes the
+ * wait block, an object it deletes ends the call with WAIT_DELETE (the rule of the blocking
+ * path, not recorded for a call that would have been satisfied).
+ * MUTANT: drop one of the three dispatches -- that call returns 0 with its callback pending. */
+#define CBNOW_LOCK_MUTEX_CB 0x5bf4dd27u
+static uint32_t s_cbnow_sema;
+static int s_cbnow_action;   /* 1: take the semaphore's count, 2: delete it */
+static void cbnow_fn(CpuState *cpu) {
+    s_rv_cb_calls++;
+    if (s_cbnow_action == 1)
+        expect(b1_call(0x58b1f937u, s_cbnow_sema, 1u, 0u, 0u) == 0u,
+               "CB at once: the callback takes the count");
+    if (s_cbnow_action == 2) wsv_delete(s_cbnow_sema);
+    cpu->r[2] = 0u;
+}
+static uint32_t cbnow_call(TCB *w, uint32_t nid, uint32_t a0, uint32_t a1, int *blocked) {
+    RvCall c = { nid, { a0, a1, 0u, 0u }, 0xffffffffu, 0 };
+    w->state = TH_READY;
+    w->coro = sr_coro_create(rv_call_body, &c, (size_t)1 << 20);
+    expect(w->coro != NULL, "CB at once: caller coroutine created");
+    if (!w->coro) return 0xffffffffu;
+    rv_resume(w);
+    *blocked = !c.returned;
+    if (*blocked) {   /* let it out, so that its coroutine can go */
+        (void)sched_wake_one_object_waiter_with_result(w->uid, 0x800201aau);
+        rv_resume(w);
+    }
+    sr_coro_destroy(w->coro);
+    w->coro = NULL;
+    return c.ret;
+}
+static void test_cb_call_satisfied_at_once_runs_callback(void) {
+    TCB *self = wsv_begin();
+    sr_test_register_guest_fn(RV_CB_ENTRY, cbnow_fn);
+    TCB *w = fixture_thread(0x1f7u, TH_READY, 40);
+    w->started = 1;
+    int blocked = 0;
+    s_rv_cb_calls = 0;
+    s_cbnow_action = 0;
+    const uint32_t cb = rv_make_pending_callback(w);
+
+    s_cbnow_sema = wsv_create(1, 1);
+    b1_expect(cbnow_call(w, NID_CNW_WAIT_SEMA_CB, s_cbnow_sema, 1u, &blocked), 0u,
+              "CB at once: WaitSemaCB with the count there");
+    expect(!blocked && s_rv_cb_calls == 1u && wsv_count(s_cbnow_sema) == 0,
+           "CB at once: WaitSemaCB runs the pending callback once, then takes the count");
+
+    const uint32_t mutex = b1_call(0xb7d098c6u, WSV_NAMEBUF, 0u, 0u, 0u);
+    (void)b1_call(NID_WSV_NOTIFY_CALLBACK, cb, 1u, 0u, 0u);
+    b1_expect(cbnow_call(w, CBNOW_LOCK_MUTEX_CB, mutex, 5u, &blocked), 0x800201bdu,
+              "CB at once: LockMutexCB with a refused count");
+    expect(s_rv_cb_calls == 1u, "CB at once: a refused LockMutexCB runs no callback");
+    b1_expect(cbnow_call(w, CBNOW_LOCK_MUTEX_CB, mutex, 1u, &blocked), 0u,
+              "CB at once: LockMutexCB of a free mutex");
+    expect(!blocked && s_rv_cb_calls == 2u,
+           "CB at once: LockMutexCB of a free mutex runs the pending callback");
+    (void)b1_call(NID_WSV_NOTIFY_CALLBACK, cb, 1u, 0u, 0u);
+    b1_expect(cbnow_call(w, CBNOW_LOCK_MUTEX_CB, mutex, 1u, &blocked), 0x800201c8u,
+              "CB at once: LockMutexCB of a mutex the caller owns");
+    expect(s_rv_cb_calls == 2u, "CB at once: LockMutexCB of an owned mutex runs no callback");
+    (void)b1_call(0xf8170fbeu, mutex, 0u, 0u, 0u);
+
+    w->wakeups = 1;
+    b1_expect(cbnow_call(w, NID_CNW_SLEEP_THREAD_CB, 0u, 0u, &blocked), 0u,
+              "CB at once: SleepThreadCB with a stored wakeup");
+    expect(!blocked && s_rv_cb_calls == 3u && w->wakeups == 0,
+           "CB at once: SleepThreadCB runs the pending callback, then uses the wakeup");
+
+    (void)b1_call(NID_WSV_SIGNAL_SEMA, s_cbnow_sema, 1u, 0u, 0u);
+    (void)b1_call(NID_WSV_NOTIFY_CALLBACK, cb, 1u, 0u, 0u);
+    s_cbnow_action = 1;
+    (void)cbnow_call(w, NID_CNW_WAIT_SEMA_CB, s_cbnow_sema, 1u, &blocked);
+    expect(blocked && s_rv_cb_calls == 4u && wsv_count(s_cbnow_sema) == 0,
+           "CB at once: WaitSemaCB waits when its callback took the count");
+    (void)b1_call(NID_WSV_SIGNAL_SEMA, s_cbnow_sema, 1u, 0u, 0u);
+    (void)b1_call(NID_WSV_NOTIFY_CALLBACK, cb, 1u, 0u, 0u);
+    s_cbnow_action = 2;
+    b1_expect(cbnow_call(w, NID_CNW_WAIT_SEMA_CB, s_cbnow_sema, 1u, &blocked), 0x800201b5u,
+              "CB at once: WaitSemaCB whose callback deletes the semaphore");
+    expect(!blocked && s_rv_cb_calls == 5u, "CB at once: the deleting callback ran once");
+
+    s_cbnow_action = 0;
+    (void)b1_call(NID_RV_DELETE_CALLBACK, cb, 0u, 0u, 0u);
+    s_cur = (int)(self - s_tcb);
+    sr_test_guest_fn_reset();
+    s_cur = -1;
+}
+
 /* ---- LockLwMutexCB: a callback that takes the mutex cannot wrap the level -----------
  * Issue #3063 review: the recursion bound must hold where the wait loop adds the count,
  * not only at entry. The waiter calls LockLwMutexCB(INT_MAX) while another thread holds the
@@ -38710,7 +38804,6 @@ static void test_suspend_resume_errors_and_ready_thread(void) {
 
     /* ---- suspend a ready thread: it is never selected ---------------------- */
     expect(pick_next() == ready_idx, "control: the ready thread is selectable before suspension");
-    s_last_pick = -1;
     expect(srt_call(NID_SCE_KERNEL_SUSPEND_THREAD, ready->uid) == 0u,
            "SuspendThread of a ready thread succeeds");
     expect(ready->suspended && ready->state == TH_READY,
@@ -38859,13 +38952,12 @@ static void test_change_thread_priority_contract(void) {
     self->state = TH_RUNNING;
 
     /* ---- the caller goes behind its equal-priority ready peers -------------- */
-    /* The caller holds slot 0 and the cursor is reset, so without the move to the back
-     * of the queue the next selection at 0x20 would be the caller again. */
+    /* Without the move to the back of the queue the next selection at 0x20 would be the
+     * caller again, as after any interruption. */
     const int self_idx = (int)(self - s_tcb);
     const int ready_idx = (int)(ready - s_tcb);
     self->priority = 0x20;
     ready->priority = 0x20;
-    s_last_pick = -1;
     expect(srt_change_priority(0u, 0x20u) == 0u && self->priority == 0x20 &&
            self->state == TH_READY,
            "ChangeThreadPriority(0) to the caller's own priority yields to an equal ready peer");
@@ -38873,7 +38965,6 @@ static void test_change_thread_priority_contract(void) {
     ready->state = TH_READY;
     self->state = TH_RUNNING;
     s_cur = self_idx;
-    s_last_pick = -1;
     expect(srt_change_priority(self->uid, 0x20u) == 0u && self->state == TH_READY,
            "ChangeThreadPriority of the caller's own UID yields to an equal ready peer");
     expect(pick_next() == ready_idx, "the peer runs first after the caller's own UID");
@@ -38935,6 +39026,7 @@ static void srt_pick_order(int n, int *out) {
     for (int k = 0; k < n; k++) {
         int idx = pick_next();
         out[k] = idx;
+        if (idx >= 0) sched_ready_at_back(&s_tcb[idx]);
     }
 }
 
@@ -38950,14 +39042,12 @@ static void test_rotate_ready_queue_selection_order(void) {
     s_cur = (int)(runner - s_tcb);
     const int ia = (int)(a - s_tcb), ib = (int)(b - s_tcb), ic = (int)(c - s_tcb);
 
-    /* Control: with no rotation the peers are chosen in slot order. */
-    s_last_pick = -1;
+    /* Control: with no rotation the peers are chosen in their order. */
     srt_pick_order(3, order);
     expect(order[0] == ia && order[1] == ib && order[2] == ic,
-           "control: three equal-priority peers are selected in slot order");
+           "control: three equal-priority peers are selected in their order");
 
     /* Rotating priority 20 moves its head (A) behind B and C. */
-    s_last_pick = -1;
     expect(srt_call(NID_SCE_KERNEL_ROTATE_THREAD_READY_QUEUE, 20u) == 0u,
            "RotateThreadReadyQueue(20) succeeds");
     expect(runner->state == TH_RUNNING,
@@ -38966,24 +39056,25 @@ static void test_rotate_ready_queue_selection_order(void) {
     expect(order[0] == ib && order[1] == ic && order[2] == ia,
            "rotation moved the head thread behind its equal-priority peers");
 
-    /* The rotation is consumed once: the next lap starts where the cursor is. */
+    /* The queue keeps that order: the rotation happened once. */
     srt_pick_order(3, order);
     expect(order[0] == ib && order[1] == ic && order[2] == ia,
-           "after the rotation was consumed selection continues round-robin");
+           "the next lap keeps the rotated order");
 
     /* Priority 0 means the CALLER's priority (10), not 20: the priority-20 queue
      * is untouched, and with no peer at priority 10 the caller keeps the CPU. */
-    s_last_pick = -1;
     expect(srt_call(NID_SCE_KERNEL_ROTATE_THREAD_READY_QUEUE, 0u) == 0u,
            "RotateThreadReadyQueue(0) succeeds");
     expect(runner->state == TH_RUNNING,
            "rotating a queue with no peers does not yield");
     srt_pick_order(3, order);
-    expect(order[0] == ia && order[1] == ib && order[2] == ic,
+    expect(order[0] == ib && order[1] == ic && order[2] == ia,
            "priority 0 rotated the caller's queue, leaving the priority-20 queue alone");
 
     /* A suspended head is not in the ready queue: the first READY thread is rotated. */
-    s_last_pick = -1;
+    expect(srt_call(NID_SCE_KERNEL_ROTATE_THREAD_READY_QUEUE, 20u) == 0u &&
+               srt_call(NID_SCE_KERNEL_ROTATE_THREAD_READY_QUEUE, 20u) == 0u && pick_next() == ia,
+           "two rotations bring A to the head again");
     expect(srt_call(NID_SCE_KERNEL_SUSPEND_THREAD, a->uid) == 0u, "suspend the queue head");
     expect(srt_call(NID_SCE_KERNEL_ROTATE_THREAD_READY_QUEUE, 20u) == 0u,
            "rotate a queue whose first slot is suspended");
@@ -39028,6 +39119,166 @@ static void srt_peer_body(void *arg) {
     selftest_park_on_scheduler();
 }
 
+/* ---- The recorded ready-queue orders, by running the recorded programs' steps ---------
+ * PSP-recorded: pspautotests at 49ed32c, tests/threads/scheduling/readyqueue.expected and
+ * vblankwake.expected. Every order below is a line of those files. The program runs through
+ * sched_run and the production handlers: M is the main thread (0x20), each other thread logs its
+ * letter when it gets on, and "drain" is main's 5000 us delay.
+ * MUTANT: wake in table order (sched_wake) -- "Equal to main" is not MABC. MUTANT: ready the
+ * interrupted thread at the back -- "FIFO, mixed" is ACMB. MUTANT: keep a resumed or
+ * re-prioritised thread's place -- the last cells are MAB. */
+enum { RQ_MAIN = 0x08990300u, RQ_THREAD = 0x08990340u };
+static char s_rq_log[16];
+static int s_rq_n, s_rq_kind;   /* what a started thread does first: 0 nothing, 1 sema, 2 flag, 3 sleep, 4 vblank */
+static uint32_t s_rq_uid[4], s_rq_obj;
+static void rq_mark(char c) {
+    if (s_rq_n < (int)sizeof s_rq_log - 1) { s_rq_log[s_rq_n++] = c; s_rq_log[s_rq_n] = '\0'; }
+}
+static uint32_t rq_call(CpuState *cpu, uint32_t nid, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    cpu->r[4] = a0; cpu->r[5] = a1; cpu->r[6] = a2; cpu->r[7] = a3; cpu->r[8] = 0u;
+    return sr_syscall(cpu, nid);
+}
+static void rq_thread_fn(CpuState *cpu) {
+    int me = 0;
+    const int kind = s_rq_kind;
+    while (me < 3 && s_rq_uid[me] != sched_current_uid()) me++;
+    if (kind == 1) (void)rq_call(cpu, NID_CNW_WAIT_SEMA, s_rq_obj, 1u, 0u, 0u);
+    if (kind == 2) (void)rq_call(cpu, NID_CNW_WAIT_EVF, s_rq_obj, 1u, 1u, 0u);
+    if (kind == 3) (void)rq_call(cpu, 0x9ace131eu, 0u, 0u, 0u, 0u);
+    if (kind == 4) (void)rq_call(cpu, NID_CNW_WAIT_VBLANK_START, 0u, 0u, 0u, 0u);
+    rq_mark((char)('A' + me));
+    cpu->r[2] = 0u;
+}
+static void rq_start(CpuState *cpu, int i, int kind, int priority) {
+    s_rq_kind = kind;
+    s_rq_uid[i] = sched_create_thread(RQ_THREAD, priority, 0x2000u);
+    expect(rq_call(cpu, NID_SCE_KERNEL_START_THREAD, s_rq_uid[i], 0u, 0u, 0u) == 0u, "ready queue: thread starts");
+}
+static void rq_drain(CpuState *cpu) { (void)rq_call(cpu, NID_CNW_DELAY_THREAD, 5000u, 0u, 0u, 0u); }
+static void rq_check(CpuState *cpu, const char *cell, const char *want) {
+    char msg[160];
+    rq_drain(cpu);
+    snprintf(msg, sizeof msg, "ready queue: %s: %s (got %s)", cell, want, s_rq_log);
+    expect(strcmp(s_rq_log, want) == 0, msg);
+    for (int i = 0; i < 4; i++)
+        if (s_rq_uid[i]) (void)rq_call(cpu, NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, s_rq_uid[i], 0u, 0u, 0u);
+    memset(s_rq_uid, 0, sizeof s_rq_uid);
+    s_rq_n = 0; s_rq_log[0] = '\0';
+}
+static void rq_main_fn(CpuState *cpu) {
+    static const int worse[] = { 0x30, 0x28, 0x30 }, equal[] = { 0x20, 0x20, 0x20 },
+                     better[] = { 0x18, 0x10, 0x18 }, mixed[] = { 0x18, 0x30, 0x20 },
+                     vmixed[] = { 0x30, 0x10, 0x18 };
+    static const struct { const char *cell; int kind; uint32_t attr, count; const int *prio; const char *want; } waits[] = {
+        { "sema FIFO, worse", 1, 0u, 3u, worse, "MBAC" },
+        { "sema FIFO, equal", 1, 0u, 3u, equal, "MABC" },
+        { "sema FIFO, better", 1, 0u, 3u, better, "BACM" },
+        { "sema FIFO, mixed", 1, 0u, 3u, mixed, "AMCB" },
+        { "sema priority, worse", 1, 0x100u, 3u, worse, "MBAC" },
+        { "sema priority, better", 1, 0x100u, 3u, better, "BACM" },
+        { "sema FIFO, one, better", 1, 0u, 1u, better, "AM" },
+        { "sema priority, one, better", 1, 0x100u, 1u, better, "BM" },
+        { "event flag, worse", 2, 0x200u, 1u, worse, "MBAC" },
+        { "event flag, equal", 2, 0x200u, 1u, equal, "MABC" },
+        { "event flag, better", 2, 0x200u, 1u, better, "BACM" },
+        { "VBLANK, mixed", 4, 0u, 0u, vmixed, "BCMA" },
+        { "VBLANK, equal to main", 4, 0u, 0u, equal, "MABC" },
+        { "VBLANK, better than main", 4, 0u, 0u, better, "BACM" },
+    };
+    (void)rq_call(cpu, NID_SCE_KERNEL_CHANGE_THREAD_PRIORITY, 0u, 0x20u, 0u, 0u);
+    for (size_t i = 0; i < sizeof waits / sizeof waits[0]; i++) {
+        const int kind = waits[i].kind;
+        if (kind == 1) s_rq_obj = rq_call(cpu, NID_CNW_CREATE_SEMA, WSV_NAMEBUF, waits[i].attr, 0u, 8u);
+        if (kind == 2) s_rq_obj = rq_call(cpu, NID_B1_CREATE_EVF, WSV_NAMEBUF, waits[i].attr, 0u, 0u);
+        if (kind == 4) (void)rq_call(cpu, NID_CNW_WAIT_VBLANK_START, 0u, 0u, 0u, 0u);
+        for (int k = 0; k < 3; k++) rq_start(cpu, k, kind, waits[i].prio[k]);
+        if (kind != 4) rq_drain(cpu);
+        s_rq_n = 0; s_rq_log[0] = '\0';
+        if (kind == 1) (void)rq_call(cpu, NID_WSV_SIGNAL_SEMA, s_rq_obj, waits[i].count, 0u, 0u);
+        if (kind == 2) (void)rq_call(cpu, NID_B1_SET_EVF, s_rq_obj, 1u, 0u, 0u);
+        if (kind == 4) (void)rq_call(cpu, NID_CNW_WAIT_VBLANK_START, 0u, 0u, 0u, 0u);
+        rq_mark('M');
+        rq_check(cpu, waits[i].cell, waits[i].want);
+        if (kind == 1) (void)rq_call(cpu, NID_WSV_DELETE_SEMA, s_rq_obj, 0u, 0u, 0u);
+        if (kind == 2) (void)rq_call(cpu, NID_B1_DELETE_EVF, s_rq_obj, 0u, 0u, 0u);
+    }
+    /* A sleeping thread (A) woken after or before another one (B) is started. */
+    for (int woken_first = 0; woken_first <= 1; woken_first++) {
+        rq_start(cpu, 0, 3, 0x20);
+        rq_drain(cpu);
+        if (woken_first) (void)rq_call(cpu, NID_SCE_KERNEL_WAKEUP_THREAD, s_rq_uid[0], 0u, 0u, 0u);
+        rq_start(cpu, 1, 0, 0x20);
+        if (!woken_first) (void)rq_call(cpu, NID_SCE_KERNEL_WAKEUP_THREAD, s_rq_uid[0], 0u, 0u, 0u);
+        rq_mark('M');
+        rq_check(cpu, woken_first ? "W woken, then R started" : "R started, then W woken",
+                 woken_first ? "MAB" : "MBA");
+    }
+    static const struct { const char *cell; int a, b, step; const char *want; } steps[] = {
+        { "A, B started", 0x20, 0x20, 0, "MAB" },
+        { "main rotates (0)", 0x20, 0x20, 1, "ABM" },
+        { "main rotates (0x20)", 0x20, 0x20, 2, "ABM" },
+        { "A, B at 0x30, main rotates (0x30)", 0x30, 0x30, 3, "MBA" },
+        { "A changed to its own priority", 0x20, 0x20, 4, "MBA" },
+        { "main changed to its own priority", 0x20, 0x20, 5, "ABM" },
+        { "A 0x30, B 0x28, A raised to 0x28", 0x30, 0x28, 6, "MBA" },
+        { "A suspended and resumed", 0x20, 0x20, 7, "MBA" },
+    };
+    for (size_t i = 0; i < sizeof steps / sizeof steps[0]; i++) {
+        rq_start(cpu, 0, 0, steps[i].a);
+        rq_start(cpu, 1, 0, steps[i].b);
+        switch (steps[i].step) {
+        case 1: (void)rq_call(cpu, NID_SCE_KERNEL_ROTATE_THREAD_READY_QUEUE, 0u, 0u, 0u, 0u); break;
+        case 2: (void)rq_call(cpu, NID_SCE_KERNEL_ROTATE_THREAD_READY_QUEUE, 0x20u, 0u, 0u, 0u); break;
+        case 3: (void)rq_call(cpu, NID_SCE_KERNEL_ROTATE_THREAD_READY_QUEUE, 0x30u, 0u, 0u, 0u); break;
+        case 4: (void)rq_call(cpu, NID_SCE_KERNEL_CHANGE_THREAD_PRIORITY, s_rq_uid[0], 0x20u, 0u, 0u); break;
+        case 5: (void)rq_call(cpu, NID_SCE_KERNEL_CHANGE_THREAD_PRIORITY, 0u, 0x20u, 0u, 0u); break;
+        case 6: (void)rq_call(cpu, NID_SCE_KERNEL_CHANGE_THREAD_PRIORITY, s_rq_uid[0], 0x28u, 0u, 0u); break;
+        case 7:
+            (void)rq_call(cpu, NID_SCE_KERNEL_SUSPEND_THREAD, s_rq_uid[0], 0u, 0u, 0u);
+            (void)rq_call(cpu, NID_SCE_KERNEL_RESUME_THREAD, s_rq_uid[0], 0u, 0u, 0u);
+            break;
+        default: break;
+        }
+        rq_mark('M');
+        rq_check(cpu, steps[i].cell, steps[i].want);
+    }
+    rq_start(cpu, 0, 0, 0x20);   /* not a line of the files: A, B started, with work before M */
+    rq_start(cpu, 1, 0, 0x20);
+    for (int i = 0; i < 3 * TIMESLICE; i++) SR_YIELD(cpu, RQ_MAIN);
+    rq_mark('M');
+    rq_check(cpu, "A, B started, main busy for three slices", "MAB");
+    rq_start(cpu, 0, 0, 0x20);
+    (void)rq_call(cpu, NID_SCE_KERNEL_CHANGE_THREAD_PRIORITY, 0u, 0x21u, 0u, 0u);
+    rq_mark('M');
+    (void)rq_call(cpu, NID_SCE_KERNEL_CHANGE_THREAD_PRIORITY, 0u, 0x20u, 0u, 0u);
+    rq_check(cpu, "main lowers itself to 0x21 and back", "AM");
+    rq_start(cpu, 0, 3, 0x30);   /* W, asleep; released after R was started */
+    rq_drain(cpu);
+    rq_start(cpu, 1, 0, 0x20);
+    (void)rq_call(cpu, NID_SCE_KERNEL_CHANGE_THREAD_PRIORITY, s_rq_uid[0], 0x20u, 0u, 0u);
+    (void)rq_call(cpu, 0x2c34e053u, s_rq_uid[0], 0u, 0u, 0u);
+    rq_mark('M');
+    rq_check(cpu, "R started, then W released", "MBA");
+    s_rq_kind = 99;   /* the program ran to its end */
+    cpu->r[2] = 0u;
+}
+static void test_ready_queue_recorded_orders(void) {
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    sr_test_register_guest_fn(RQ_MAIN, rq_main_fn);
+    sr_test_register_guest_fn(RQ_THREAD, rq_thread_fn);
+    g_worker_uid = SR_ROLE_UID_NONE;
+    memset(s_cpu, 0, sizeof(*s_cpu));
+    memset(s_rq_uid, 0, sizeof s_rq_uid);
+    s_rq_n = 0; s_rq_log[0] = '\0';
+    s_vbl_next_us = 16683u;
+    sched_run(RQ_MAIN, 0u, 0u);
+    expect(s_rq_kind == 99, "ready queue: the recorded program ran to its end");
+    sr_test_guest_fn_reset();
+    s_cur = -1;
+}
+
 static void test_rotate_equal_priority_yields_to_peers(void) {
     reset_fixture();
     sr_hle_init();
@@ -39040,7 +39291,6 @@ static void test_rotate_equal_priority_yields_to_peers(void) {
         if (!peer[i]->coro) { s_cur = -1; return; }
     }
     s_srt_log_n = 0;
-    s_last_pick = -1;
     for (int guard = 0; guard < 32; guard++) {
         int idx = pick_next();
         if (idx < 0) break;
@@ -40529,7 +40779,12 @@ static void test_callback_wakeup_resumes_delay_wait_in_slot_order(void) {
     sr_test_guest_fn_reset();
 }
 
+/* A thread that loops on sceKernelDelayThread(0) keeps the CPU from a ready thread of its own
+ * priority. The call itself is measured on a PSP (docs/HARDWARE_ORACLE.md, CASE=delay-zero); the
+ * loop runs over two slices, and the end of a slice gives no turn away (sr_yield).
+ * MUTANT: ready the thread at the back when its slice ends -- the peer runs in the loop. */
 static volatile uint32_t s_delay_zero_loop_iterations;
+static volatile uint32_t s_delay_zero_loop_peer_runs_in_loop;
 static volatile uint32_t s_delay_zero_loop_peer_runs;
 static volatile uint32_t s_delay_zero_loop_last_ret;
 static volatile uint32_t s_delay_zero_loop_peer_equal_ready;
@@ -40547,26 +40802,27 @@ static void delay_zero_loop_peer_guest_fn(CpuState *cpu) {
 static void delay_zero_loop_guest_fn(CpuState *cpu) {
     int priority = sched_current_priority();
     uint32_t peer_uid = sched_create_thread(DELAY_ZERO_LOOP_PEER_ENTRY, priority, 0x2000u);
-    expect(peer_uid != 0u, "delay-zero-timeslice: equal-priority peer is created");
+    expect(peer_uid != 0u, "delay-zero-loop: equal-priority peer is created");
     if (peer_uid == 0u) return;
 
     TCB *peer = tcb_by_uid(peer_uid);
     expect(sched_start_thread(peer_uid, 0u, 0u) == 0u,
-           "delay-zero-timeslice: equal-priority peer is started");
+           "delay-zero-loop: equal-priority peer is started");
     s_delay_zero_loop_peer_equal_ready =
         peer && peer->state == TH_READY && peer->priority == priority;
 
-    for (uint32_t i = 0; i < (uint32_t)TIMESLICE * 2u &&
+    for (uint32_t i = 0; i < (uint32_t)TIMESLICE * 2u + 10u &&
                          s_delay_zero_loop_peer_runs == 0u; i++) {
         cpu->r[4] = 0u;
         s_delay_zero_loop_last_ret = sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
         s_delay_zero_loop_iterations++;
         SR_YIELD(cpu, DELAY_ZERO_LOOP_ENTRY);
     }
+    s_delay_zero_loop_peer_runs_in_loop = s_delay_zero_loop_peer_runs;
     cpu->r[2] = 0u;
 }
 
-static void test_delay_thread_zero_loop_still_preempts_at_timeslice(void) {
+static void test_delay_thread_zero_loop_keeps_the_cpu(void) {
     reset_fixture();
     sr_hle_init();
     sr_test_guest_fn_reset();
@@ -40583,15 +40839,14 @@ static void test_delay_thread_zero_loop_still_preempts_at_timeslice(void) {
     sched_run(DELAY_ZERO_LOOP_ENTRY, 0u, 0u);
 
     expect(s_delay_zero_loop_peer_equal_ready,
-           "delay-zero-timeslice: peer was ready at the caller's priority");
+           "delay-zero-loop: peer was ready at the caller's priority");
     expect(s_delay_zero_loop_last_ret == 0u,
-           "delay-zero-timeslice: each sceKernelDelayThread(0) result is success");
+           "delay-zero-loop: each sceKernelDelayThread(0) result is success");
+    expect(s_delay_zero_loop_iterations == (uint32_t)TIMESLICE * 2u + 10u &&
+               s_delay_zero_loop_peer_runs_in_loop == 0u,
+           "delay-zero-loop: the equal-priority peer did not run during two whole slices");
     expect(s_delay_zero_loop_peer_runs == 1u,
-           "delay-zero-timeslice: equal-priority peer ran during the loop");
-    expect(s_delay_zero_loop_iterations >= (uint32_t)TIMESLICE,
-           "delay-zero-timeslice: peer did not run before SR_YIELD timeslice expiration");
-    expect(s_delay_zero_loop_iterations <= (uint32_t)TIMESLICE * 2u,
-           "delay-zero-timeslice: peer ran within the bounded loop window");
+           "delay-zero-loop: the peer ran once the looping thread had ended");
     sr_test_guest_fn_reset();
 }
 
@@ -57422,7 +57677,7 @@ static void test_msgpipe_safety(void) {
     int transfers_ok = 1;
     uint32_t cap = st.capacity; /* 64 */
     for (uint32_t phase = 0; phase < 200u && invariants_ok && transfers_ok; phase++) {
-        /* 1..cap: a 0-length request is ILLEGAL_SIZE by contract. */
+        /* 1..cap: a 0-length request moves nothing. */
         uint32_t n = 1u + (phase * 7u + 3u) % cap;
         for (uint32_t i = 0; i < n; i++) {
             MEM_W8(GUEST_BUF + i, (uint8_t)(phase * 31u + i));
@@ -57581,8 +57836,8 @@ static void test_msgpipe_blocking(void) {
     expect(MEM_R32(GUEST_RES) == 0u,
            "blocking receive zeros resultSize before parameter rejection");
     msgpipe_wait_setup(&cpu, pipe, GUEST_BUF, 0u, 0u, GUEST_RES, 0u);
-    expect(sr_syscall(&cpu, NID_SCE_KERNEL_SEND_MSG_PIPE) == SCE_KERNEL_ERROR_ILLEGAL_SIZE,
-           "blocking send rejects size zero");
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_SEND_MSG_PIPE) == 0u,
+           "blocking send of zero bytes is OK (send.expected, 0 length)");
     msgpipe_wait_setup(&cpu, pipe, GUEST_OUT, 0xffffffffu, 0u, GUEST_RES, 0u);
     expect(sr_syscall(&cpu, NID_SCE_KERNEL_RECEIVE_MSG_PIPE) == SCE_KERNEL_ERROR_ILLEGAL_ADDR,
            "blocking receive rejects a negative size with ILLEGAL_ADDR");
@@ -57684,7 +57939,7 @@ static void test_msgpipe_blocking(void) {
     send_waiter.pipe_uid = pipe;
     send_waiter.buffer = GUEST_BUF + 4u;
     send_waiter.size = 2u;
-    send_waiter.resultp = GUEST_RES;
+    send_waiter.resultp = GUEST_RES + 4u;
     send_waiter.is_send = 1;
     send_waiter.is_cb = 1;
     send_waiter.tcb->coro = sr_coro_create(selftest_msgpipe_waiter_fiber_body, &send_waiter, (size_t)4 << 20);
@@ -57701,7 +57956,7 @@ static void test_msgpipe_blocking(void) {
     expect(send_waiter.tcb->state == TH_READY, "receiver wakes the blocked sender");
     s_cur = (int)(send_waiter.tcb - s_tcb);
     sr_coro_switch(send_waiter.tcb->coro);
-    expect(send_waiter.returned && send_waiter.ret == 0u && MEM_R32(GUEST_RES) == 2u,
+    expect(send_waiter.returned && send_waiter.ret == 0u && MEM_R32(GUEST_RES + 4u) == 2u,
            "blocked send resumes successfully with its result size");
     expect(send_waiter.tcb->is_cb_wait == 0,
            "blocking send CB clears the callback-aware wait flag after wake");
@@ -57880,8 +58135,13 @@ static void test_msgpipe_rendezvous(void) {
                "direct send writes the receiver and leaves no buffered bytes");
         if (buffered) {
             msgpipe_setup(&cpu, pipe, src, 3u, 0u, send_result);
-            expect(sr_syscall(&cpu, NID_SCE_KERNEL_TRY_SEND_MSG_PIPE) == 0x800201b3u,
-                   "pending direct receiver reserves pipe capacity");
+            expect(sr_syscall(&cpu, NID_SCE_KERNEL_TRY_SEND_MSG_PIPE) == 0u &&
+                   sr_hle_test_msgpipe_state(pipe, &st) && st.count == 3u,
+                   "a served receiver takes no pipe capacity while its thread has not run "
+                   "(send.expected: free=100 right after the send)");
+            msgpipe_setup(&cpu, pipe, dst + 8u, 3u, 0u, send_result);
+            expect(sr_syscall(&cpu, NID_SCE_KERNEL_TRY_RECEIVE_MSG_PIPE) == 0u,
+                   "buffered rendezvous pipe drained");
         }
         if (receiver.tcb->state == TH_READY) selftest_msgpipe_waiter_resume(&receiver);
         expect(receiver.returned && receiver.ret == 0u && MEM_R32(receive_result) == 2u,
@@ -57928,16 +58188,16 @@ static void test_msgpipe_rendezvous(void) {
             msgpipe_setup(&cpu, pipe, src, 2u, 0u, send_result);
             expect(sr_syscall(&cpu, NID_SCE_KERNEL_SEND_MSG_PIPE) == 0u &&
                    cancelled.tcb->state == TH_READY && MEM_R8(dst) == 0xa1u,
-                   "blocking send reserves the direct receiver before cancellation");
+                   "blocking send completes the waiting receiver before the cancellation");
             memset(&cpu, 0, sizeof cpu); cpu.r[4] = pipe;
-            expect(sr_syscall(&cpu, 0x349b864du) == 0u, "cancel clears a pending direct reservation");
+            expect(sr_syscall(&cpu, 0x349b864du) == 0u, "cancel after the receiver was served");
             if (cancelled.tcb->state == TH_READY) selftest_msgpipe_waiter_resume(&cancelled);
-            expect(cancelled.returned && cancelled.ret == 0x800201a9u,
-                   "cancelled reserved receiver reports WAIT_CANCEL");
+            expect(cancelled.returned && cancelled.ret == 0u && MEM_R32(receive_result) == 2u,
+                   "a served receiver returns its bytes whatever happens before its thread runs");
             s_cur = main_idx;
             msgpipe_setup(&cpu, pipe, dst, 2u, 0u, receive_result);
             expect(sr_syscall(&cpu, NID_SCE_KERNEL_TRY_RECEIVE_MSG_PIPE) == 0x800201b4u,
-                   "cancel discards reserved pipe bytes");
+                   "the served receiver's bytes are not in the pipe as well");
             sr_coro_destroy(cancelled.tcb->coro);
         }
         memset(&cpu, 0, sizeof cpu); cpu.r[4] = pipe;
@@ -58025,7 +58285,8 @@ static void test_msgpipe_cancel_and_refer(void) {
            MEM_R32(GUEST_INFO + 52u) == 0u && MEM_R32(GUEST_INFO + 56u) == 0xeeeeeeeeu,
            "ReferMsgPipeStatus fills SceKernelMppInfo and stops at 56 bytes");
 
-    /* Half-fill the pipe, then park one receiver and two senders on it. */
+    /* Half-fill the pipe, then park two senders on it. A receiver cannot wait beside them: it
+     * would take the queued bytes and theirs (test_msgpipe_recorded_transfer_cells). */
     CpuState cpu;
     msgpipe_setup(&cpu, pipe, GUEST_BUF, 2u, 0u, GUEST_RES);
     expect(sr_syscall(&cpu, NID_SCE_KERNEL_TRY_SEND_MSG_PIPE) == 0u,
@@ -58033,22 +58294,19 @@ static void test_msgpipe_cancel_and_refer(void) {
     SelftestMsgPipeWaiterCtx receiver = {0}, sender = {0}, sender_cb = {0};
     sender.toptr = GUEST_TMO;
     MEM_W32(GUEST_TMO, 1000000u);
-    selftest_msgpipe_waiter_start_sized(&receiver, 0x13811u, 40, pipe, GUEST_OUT, 4u,
-                                        GUEST_RES, 0, 0);
     selftest_msgpipe_waiter_start_sized(&sender, 0x13812u, 40, pipe, GUEST_BUF, 4u,
                                         GUEST_RES + 4u, 1, 0);
     selftest_msgpipe_waiter_start_sized(&sender_cb, 0x13813u, 40, pipe, GUEST_BUF, 3u,
                                         GUEST_RES + 8u, 1, 1);
     s_cur = owner_index;
-    expect(!receiver.returned && receiver.tcb->state == TH_WAIT_OBJ &&
-           !sender.returned && sender.tcb->state == TH_WAIT_OBJ &&
+    expect(!sender.returned && sender.tcb->state == TH_WAIT_OBJ &&
            !sender_cb.returned && sender_cb.tcb->state == TH_WAIT_OBJ,
-           "a four-byte receive and two oversized sends block on the half-full pipe");
+           "two oversized sends block on the half-full pipe");
     /* The kernel read the timeout at entry; poison the word to see the rewrite. */
     MEM_W32(GUEST_TMO, 0xdeadbeefu);
     expect(selftest_msgpipe_refer(pipe, GUEST_INFO) == 0u &&
            MEM_R32(GUEST_INFO + 44u) == 2u && MEM_R32(GUEST_INFO + 48u) == 2u &&
-           MEM_R32(GUEST_INFO + 52u) == 1u,
+           MEM_R32(GUEST_INFO + 52u) == 0u,
            "ReferMsgPipeStatus reports free bytes and both waiter counts");
 
     /* Cancel: lookup error and output-pointer preflight leave waiters parked. */
@@ -58058,26 +58316,33 @@ static void test_msgpipe_cancel_and_refer(void) {
                SCE_KERNEL_ERROR_ILLEGAL_ADDR,
            "CancelMsgPipe rejects an unwritable receive-count pointer");
     SrMsgPipeState state;
-    expect(receiver.tcb->state == TH_WAIT_OBJ && sender.tcb->state == TH_WAIT_OBJ &&
-           sender_cb.tcb->state == TH_WAIT_OBJ &&
+    expect(sender.tcb->state == TH_WAIT_OBJ && sender_cb.tcb->state == TH_WAIT_OBJ &&
            sr_hle_test_msgpipe_state(pipe, &state) == 1 && state.count == 2u,
            "a rejected CancelMsgPipe releases no waiter and keeps the buffer");
 
     MEM_W32(GUEST_COUNTS, 0xffffffffu);
     MEM_W32(GUEST_COUNTS + 4u, 0xffffffffu);
     expect(selftest_msgpipe_cancel(pipe, GUEST_COUNTS, GUEST_COUNTS + 4u) == 0u,
-           "CancelMsgPipe succeeds with waiters on both sides");
-    expect(MEM_R32(GUEST_COUNTS) == 2u && MEM_R32(GUEST_COUNTS + 4u) == 1u,
+           "CancelMsgPipe succeeds with waiting senders");
+    expect(MEM_R32(GUEST_COUNTS) == 2u && MEM_R32(GUEST_COUNTS + 4u) == 0u,
            "CancelMsgPipe writes the send and receive waiter counts");
-    expect(receiver.tcb->state == TH_READY && sender.tcb->state == TH_READY &&
-           sender_cb.tcb->state == TH_READY,
-           "CancelMsgPipe readies every sender and receiver waiter");
+    expect(sender.tcb->state == TH_READY && sender_cb.tcb->state == TH_READY,
+           "CancelMsgPipe readies every waiting sender");
     expect(sr_hle_test_msgpipe_state(pipe, &state) == 1 && state.count == 0u &&
            state.read_pos == 0u && state.write_pos == 0u,
            "CancelMsgPipe empties the pipe buffer");
-    selftest_msgpipe_waiter_resume(&receiver);
     selftest_msgpipe_waiter_resume(&sender);
     selftest_msgpipe_waiter_resume(&sender_cb);
+    selftest_msgpipe_waiter_start_sized(&receiver, 0x13811u, 40, pipe, GUEST_OUT, 4u,
+                                        GUEST_RES, 0, 0);
+    s_cur = owner_index;
+    expect(receiver.tcb->state == TH_WAIT_OBJ && selftest_msgpipe_refer(pipe, GUEST_INFO) == 0u &&
+           MEM_R32(GUEST_INFO + 48u) == 0u && MEM_R32(GUEST_INFO + 52u) == 1u &&
+           selftest_msgpipe_cancel(pipe, GUEST_COUNTS, GUEST_COUNTS + 4u) == 0u &&
+           MEM_R32(GUEST_COUNTS) == 0u && MEM_R32(GUEST_COUNTS + 4u) == 1u &&
+           receiver.tcb->state == TH_READY,
+           "ReferMsgPipeStatus and CancelMsgPipe count a waiting receiver");
+    selftest_msgpipe_waiter_resume(&receiver);
     s_cur = owner_index;
     expect(receiver.returned && receiver.ret == 0x800201a9u && MEM_R32(GUEST_RES) == 0u,
            "cancelled receiver returns WAIT_CANCEL with no bytes");
@@ -58122,217 +58387,273 @@ static void test_msgpipe_cancel_and_refer(void) {
     }
 }
 
-/* Priority-ordered Message Pipe wakes must still satisfy the requested transfer
- * amount. A stronger waiter for eight bytes is not eligible after a two-byte
- * edge, so the eligible lower-priority successor must be selected directly;
- * otherwise the stronger waiter wakes, reblocks, and strands the successor
- * until a second transfer edge arrives. Exercise both resource directions
- * through the production nonblocking transfer NIDs. */
-static void test_msgpipe_priority_wake_skips_ineligible_waiter(void) {
-    const uint32_t buf = 0x08010000u, out = 0x08020000u;
-    const uint32_t name = 0x08030000u, res = 0x08040000u;
-    for (int is_send = 0; is_send < 2; ++is_send) {
-        reset_fixture();
-        sr_hle_init();
-        MEM_W8(name, is_send ? 's' : 'r');
-        MEM_W8(name + 1u, 'p');
-        MEM_W8(name + 2u, 0u);
-        for (uint32_t i = 0; i < 16u; ++i) MEM_W8(buf + i, (uint8_t)(0xa0u + i));
+static uint32_t issue339_create_pending_callback(void);
 
-        /* Keep the producer above both waiters so this test observes the wake
-         * choice before scheduler preemption runs either continuation. */
-        TCB *owner = fixture_thread(0x33980u + (uint32_t)is_send, TH_RUNNING, 1);
-        owner->started = 1;
-        int owner_index = (int)(owner - s_tcb);
-        s_cur = owner_index;
-        uint32_t attr = is_send ? 0x0100u : 0x1000u;
-        uint32_t pipe = selftest_msgpipe_create(name, attr, 8u);
-        expect(pipe != 0u && pipe < 0x80000000u,
-               is_send ? "priority-send fixture creates an eight-byte pipe" :
-                         "priority-receive fixture creates an eight-byte pipe");
-        if (!pipe || pipe >= 0x80000000u) continue;
+/* ---- Buffered pipes: the recorded transfer cells -----------------------------------
+ * PSP-recorded: pspautotests tests/threads/msgpipe at 49ed32c, each cell named below. A pipe of
+ * 0x100 bytes unless noted; "main" never waits in these cells. The bytes move during the call
+ * that brings the two sides together, so every check is made before the woken threads run.
+ * MUTANT: count only the buffer in msg_pipe_movable -- the first cell answers EMPTY, or blocks.
+ * MUTANT: drop msg_pipe_feed_receivers' partial feed or msg_pipe_direct for buffered sends -- the
+ * second receiver has no bytes and the pipe is not empty. */
+#define MPC_BUF(i)  (0x08010000u + (uint32_t)(i) * 0x200u)
+#define MPC_OUT(i)  (0x08020000u + (uint32_t)(i) * 0x200u)
+#define MPC_RES(i)  (0x08040000u + (uint32_t)(i) * 4u)
+#define MPC_TMO(i)  (0x08050000u + (uint32_t)(i) * 4u)
+#define MPC_INFO    0x08060000u
+#define MPC_NAME    0x08030000u
+static int s_mpc_main;
+static uint32_t mpc_begin(uint32_t attr, uint32_t capacity) {
+    reset_fixture();
+    sr_hle_init();
+    title_hle_write_cstr(MPC_NAME, "cells");
+    TCB *main_t = fixture_thread(0x34000u, TH_RUNNING, 1);
+    main_t->started = 1;
+    s_cur = s_mpc_main = (int)(main_t - s_tcb);
+    const uint32_t pipe = selftest_msgpipe_create(MPC_NAME, attr, capacity);
+    expect((int32_t)pipe > 0, "message pipe cells: pipe created");
+    return pipe;
+}
+static void mpc_wait(SelftestMsgPipeWaiterCtx *w, int n, uint32_t pipe, int is_send, uint32_t size,
+                     uint32_t mode, int priority) {
+    memset(w, 0, sizeof *w);
+    w->wait_mode = mode;
+    w->toptr = MPC_TMO(n);
+    MEM_W32(MPC_TMO(n), 10000u);
+    selftest_msgpipe_waiter_start_sized(w, 0x34010u + (uint32_t)n, priority, pipe,
+                                        is_send ? MPC_BUF(n) : MPC_OUT(n), size, MPC_RES(n), is_send, 0);
+    s_cur = s_mpc_main;
+}
+static uint32_t mpc_call(uint32_t nid, uint32_t pipe, uint32_t buffer, uint32_t size, uint32_t mode) {
+    CpuState cpu;
+    MEM_W32(MPC_RES(9), 1337u);
+    msgpipe_wait_setup(&cpu, pipe, buffer, size, mode, MPC_RES(9), 0u);
+    s_cur = s_mpc_main;
+    return sr_syscall(&cpu, nid);
+}
+static int mpc_status(uint32_t pipe, uint32_t free_bytes, uint32_t sending, uint32_t receiving) {
+    MEM_W32(MPC_INFO, MSGPIPE_SELFTEST_INFO_SIZE);
+    return selftest_msgpipe_refer(pipe, MPC_INFO) == 0u && MEM_R32(MPC_INFO + 44u) == free_bytes &&
+           MEM_R32(MPC_INFO + 48u) == sending && MEM_R32(MPC_INFO + 52u) == receiving;
+}
+static int mpc_bytes(uint32_t addr, const char *want) {
+    for (uint32_t i = 0; want[i]; i++) if (MEM_R8(addr + i) != (uint8_t)want[i]) return 0;
+    return 1;
+}
+static void mpc_fill(uint32_t addr, uint8_t value, uint32_t size) {
+    for (uint32_t i = 0; i < size; i++) MEM_W8(addr + i, value);
+}
+static int mpc_is(uint32_t addr, uint8_t value, uint32_t size) {
+    for (uint32_t i = 0; i < size; i++) if (MEM_R8(addr + i) != value) return 0;
+    return 1;
+}
+static int mpc_done(SelftestMsgPipeWaiterCtx *w, uint32_t ret, uint32_t moved) {
+    if (!w->returned && w->tcb->state == TH_READY) selftest_msgpipe_waiter_resume(w);
+    s_cur = s_mpc_main;
+    return w->returned && w->ret == ret && MEM_R32(w->resultp) == moved;
+}
+static void mpc_end(uint32_t pipe, SelftestMsgPipeWaiterCtx *w, int n) {
+    CpuState cpu = {0};
+    cpu.r[4] = pipe;
+    s_cur = s_mpc_main;
+    (void)sr_syscall(&cpu, NID_SCE_KERNEL_DELETE_MSG_PIPE);
+    for (int i = 0; i < n; i++) {
+        if (!w[i].tcb) continue;
+        if (!w[i].returned && w[i].tcb->state == TH_READY) selftest_msgpipe_waiter_resume(&w[i]);
+        if (w[i].tcb->coro) { sr_coro_destroy(w[i].tcb->coro); w[i].tcb->coro = NULL; }
+    }
+    s_cur = -1;
+}
+static void test_msgpipe_recorded_transfer_cells(void) {
+    SelftestMsgPipeWaiterCtx w[4];
+    uint32_t pipe;
+    for (int poll = 0; poll <= 1; poll++) {
+        const uint32_t receive = poll ? NID_SCE_KERNEL_TRY_RECEIVE_MSG_PIPE : NID_SCE_KERNEL_RECEIVE_MSG_PIPE;
+        const uint32_t send = poll ? NID_SCE_KERNEL_TRY_SEND_MSG_PIPE : NID_SCE_KERNEL_SEND_MSG_PIPE;
+        /* receive.expected and tryreceive.expected, "With partial receive timeout" */
+        pipe = mpc_begin(0u, 0x100u);
+        memset(w, 0, sizeof w);
+        mpc_fill(MPC_BUF(0), 0x11u, 0x80u);
+        mpc_fill(MPC_BUF(1), 0x22u, 0x80u);
+        mpc_fill(MPC_BUF(1) + 0x80u, 0x33u, 0x80u);
+        mpc_wait(&w[0], 0, pipe, 1, 0x80u, 0u, 0x60);
+        mpc_wait(&w[1], 1, pipe, 1, 0x100u, 0u, 0x60);
+        expect(mpc_done(&w[0], 0u, 0x80u) && w[1].tcb->state == TH_WAIT_OBJ && mpc_status(pipe, 0x80u, 1u, 0u),
+               "msgpipe cell: a send of the whole pipe waits behind a half-full buffer");
+        expect(mpc_call(receive, pipe, MPC_OUT(9), 0x100u, 0u) == 0u && MEM_R32(MPC_RES(9)) == 0x100u,
+               "msgpipe cell: the receive takes the buffer and the rest from the waiting sender");
+        expect(mpc_is(MPC_OUT(9), 0x11u, 0x80u) && mpc_is(MPC_OUT(9) + 0x80u, 0x22u, 0x80u) &&
+                   mpc_status(pipe, 0x80u, 0u, 0u),
+               "msgpipe cell: in order, and the sender's other half is in the buffer");
+        expect(mpc_done(&w[1], 0u, 0x100u) && MEM_R32(MPC_TMO(1)) > 0u,
+               "msgpipe cell: the waiting sender is done");
+        expect(mpc_call(receive, pipe, MPC_OUT(9), 0x80u, 0u) == 0u && mpc_is(MPC_OUT(9), 0x33u, 0x80u),
+               "msgpipe cell: the sender's last bytes come out last");
+        mpc_end(pipe, w, 2);
 
-        CpuState cpu = {0};
-        if (is_send) {
-            msgpipe_setup(&cpu, pipe, buf, 8u, 0u, res + 12u);
-            expect(sr_syscall(&cpu, NID_SCE_KERNEL_TRY_SEND_MSG_PIPE) == 0u,
-                   "priority-send fixture fills the pipe before waiters park");
+        /* send.expected and trysend.expected, "With partial receive timeout", with the third
+         * receiver of receive.expected, "With interleaved receive waits" */
+        pipe = mpc_begin(0u, 0x100u);
+        memset(w, 0, sizeof w);
+        mpc_wait(&w[0], 0, pipe, 0, 0x80u, 0u, 0x60);
+        mpc_wait(&w[1], 1, pipe, 0, 0x100u, 0u, 0x60);
+        mpc_wait(&w[2], 2, pipe, 0, 0x80u, 0u, 0x60);
+        expect(mpc_status(pipe, 0x100u, 0u, 3u), "msgpipe cell: three receivers wait");
+        mpc_fill(MPC_BUF(9), 0x44u, 0x80u);
+        mpc_fill(MPC_BUF(9) + 0x80u, 0x55u, 0x80u);
+        expect(mpc_call(send, pipe, MPC_BUF(9), 0x100u, 0u) == 0u && MEM_R32(MPC_RES(9)) == 0x100u &&
+                   mpc_status(pipe, 0x100u, 0u, 2u) && mpc_is(MPC_OUT(0), 0x44u, 0x80u) &&
+                   mpc_is(MPC_OUT(1), 0x55u, 0x80u) && MEM_R32(MPC_RES(1)) == 0x80u &&
+                   MEM_R32(MPC_RES(2)) == 0u,
+               "msgpipe cell: a send goes to the receivers in their order, the second one's part included");
+        expect(mpc_done(&w[0], 0u, 0x80u), "msgpipe cell: the first receiver is done");
+        s_vtime_us += 10001u;
+        sched_promote_expired_waits();
+        expect(mpc_done(&w[1], 0x800201a8u, 0x80u) && mpc_done(&w[2], 0x800201a8u, 0u) &&
+                   MEM_R32(MPC_TMO(1)) == 0u,
+               "msgpipe cell: the others time out with 0x80 and 0 bytes received");
+        mpc_end(pipe, w, 3);
+
+        /* send.expected, "With interleaved send waits" */
+        pipe = mpc_begin(0u, 0x100u);
+        memset(w, 0, sizeof w);
+        mpc_wait(&w[0], 0, pipe, 1, 0x80u, 0u, 0x60);
+        mpc_wait(&w[1], 1, pipe, 1, 0x100u, 0u, 0x60);
+        mpc_wait(&w[2], 2, pipe, 1, 0x80u, 0u, 0x60);
+        expect(mpc_done(&w[0], 0u, 0x80u) && mpc_status(pipe, 0x80u, 2u, 0u), "msgpipe cell: two senders wait");
+        expect(mpc_call(receive, pipe, MPC_OUT(9), 0x100u, 0u) == 0u && mpc_status(pipe, 0u, 0u, 0u) &&
+                   mpc_done(&w[1], 0u, 0x100u) && mpc_done(&w[2], 0u, 0x80u),
+               "msgpipe cell: one receive ends both waiting sends");
+        mpc_end(pipe, w, 3);
+    }
+
+    /* "0 length" and "NULL and 0 length" of all four files, with and without a buffer */
+    static const uint32_t nids[] = { NID_SCE_KERNEL_SEND_MSG_PIPE, NID_SCE_KERNEL_SEND_MSG_PIPE_CB,
+        NID_SCE_KERNEL_TRY_SEND_MSG_PIPE, NID_SCE_KERNEL_RECEIVE_MSG_PIPE,
+        NID_SCE_KERNEL_RECEIVE_MSG_PIPE_CB, NID_SCE_KERNEL_TRY_RECEIVE_MSG_PIPE };
+    for (uint32_t capacity = 0u; capacity <= 0x100u; capacity += 0x100u) {
+        pipe = mpc_begin(0u, capacity);
+        for (size_t i = 0; i < sizeof nids / sizeof nids[0]; i++)
+            expect(mpc_call(nids[i], pipe, MPC_BUF(9), 0u, 0u) == 0u && MEM_R32(MPC_RES(9)) == 0u &&
+                       mpc_call(nids[i], pipe, 0u, 0u, 0u) == 0u && MEM_R32(MPC_RES(9)) == 0u,
+                   "msgpipe cell: a send or receive of 0 bytes is OK with 0 bytes moved");
+        mpc_end(pipe, w, 0);
+    }
+
+    /* data.expected, "Using receive priorities": a four-byte pipe with attribute 0x1000 */
+    pipe = mpc_begin(0x1000u, 4u);
+    memset(w, 0, sizeof w);
+    for (int i = 0; i < 3; i++) mpc_wait(&w[i], i, pipe, 0, 4u, 0u, 0x33 - i);
+    static const char *const three[] = { "msg", "1ms", "g2m", "sg3" };
+    static const int after[] = { -1, 2, 1, 0 };
+    for (int i = 0; i < 4; i++) {
+        title_hle_write_cstr(MPC_BUF(9), three[i]);
+        expect(mpc_call(NID_SCE_KERNEL_SEND_MSG_PIPE, pipe, MPC_BUF(9), 3u, 0u) == 0u &&
+                   MEM_R32(MPC_RES(9)) == 3u, "msgpipe cell: receive priorities, a send goes through");
+        for (int k = 0; k < 3; k++) {
+            int done = 0;
+            for (int j = 0; j <= i; j++) done |= after[j] == k;
+            expect((w[k].tcb->state == TH_READY) == done,
+                   "msgpipe cell: receive priorities, the best receiver is filled first");
         }
+    }
+    expect(mpc_done(&w[2], 0u, 4u) && mpc_done(&w[1], 0u, 4u) && mpc_done(&w[0], 0u, 4u) &&
+               mpc_bytes(MPC_OUT(2), "msg1") && mpc_bytes(MPC_OUT(1), "msg2") &&
+               mpc_bytes(MPC_OUT(0), "msg3") && mpc_status(pipe, 4u, 0u, 0u),
+           "msgpipe cell: receive priorities, msg1 msg2 msg3");
+    mpc_end(pipe, w, 3);
 
-        SelftestMsgPipeWaiterCtx high = {0}, low = {0};
-        if (is_send) {
-            selftest_msgpipe_waiter_start_sized(&high, 0x33982u, 8, pipe,
-                                                buf + 8u, 8u, res, 1, 0);
-            selftest_msgpipe_waiter_start_sized(&low, 0x33983u, 45, pipe,
-                                                buf + 8u, 2u, res + 4u, 1, 0);
-        } else {
-            selftest_msgpipe_waiter_start_sized(&high, 0x33984u, 8, pipe,
-                                                out, 8u, res, 0, 0);
-            selftest_msgpipe_waiter_start_sized(&low, 0x33985u, 45, pipe,
-                                                out + 8u, 2u, res + 4u, 0, 0);
+    /* data.expected, "Using send priorities" (attribute 0x100) and "Using ASAP" (mode 1) */
+    for (int asap = 0; asap <= 1; asap++) {
+        static const char *const got[2][3] = { { "msgs", "g3g2", "m1ms" }, { "msg1", "g2ms", "" } };
+        pipe = mpc_begin(asap ? 0u : 0x100u, 4u);
+        memset(w, 0, sizeof w);
+        for (int i = 0; i < 4; i++) {
+            title_hle_write_cstr(MPC_BUF(i), three[i]);
+            mpc_wait(&w[i], i, pipe, 1, 3u, (uint32_t)asap, asap ? 0x60 : 0x39 - i);
         }
-        expect(high.tcb->state == TH_WAIT_OBJ && low.tcb->state == TH_WAIT_OBJ,
-               is_send ? "priority senders park with distinct requested sizes" :
-                         "priority receivers park with distinct requested sizes");
-
-        s_cur = owner_index;
-        if (is_send) {
-            msgpipe_wait_setup(&cpu, pipe, out + 16u, 2u, 0u, res + 12u, 0u);
-            expect(sr_syscall(&cpu, NID_SCE_KERNEL_TRY_RECEIVE_MSG_PIPE) == 0u,
-                   "two-byte receive creates free space for priority senders");
-        } else {
-            msgpipe_setup(&cpu, pipe, buf + 8u, 2u, 0u, res + 12u);
-            expect(sr_syscall(&cpu, NID_SCE_KERNEL_TRY_SEND_MSG_PIPE) == 0u,
-                   "two-byte send creates data for priority receivers");
+        expect(mpc_done(&w[0], 0u, 3u) && (asap ? mpc_done(&w[1], 0u, 1u) : w[1].tcb->state == TH_WAIT_OBJ) &&
+                   w[2].tcb->state == TH_WAIT_OBJ && w[3].tcb->state == TH_WAIT_OBJ,
+               "msgpipe cell: the sends that find room end, the others wait");
+        for (int i = 0; i < 3 - asap; i++) {
+            expect(mpc_call(NID_SCE_KERNEL_RECEIVE_MSG_PIPE, pipe, MPC_OUT(9), 4u, (uint32_t)asap) == 0u &&
+                       MEM_R32(MPC_RES(9)) == 4u && mpc_bytes(MPC_OUT(9), got[asap][i]),
+                   "msgpipe cell: send priorities or ASAP, the received bytes");
+            if (i == 0)
+                expect(mpc_done(&w[3], 0u, asap ? 1u : 3u) &&
+                           (asap ? mpc_done(&w[2], 0u, 3u) : w[2].tcb->state == TH_WAIT_OBJ),
+                       "msgpipe cell: the first receive ends the sends that the recording shows");
+            if (i == 1 && !asap)
+                expect(mpc_done(&w[2], 0u, 3u) && mpc_done(&w[1], 0u, 3u),
+                       "msgpipe cell: send priorities, the second receive ends the last two sends");
         }
-
-        /* The pre-fix implementation readies high first because it ranks by
-         * priority before checking eligibility. Let it take that wake and
-         * reblock so the stranded-successor failure is observable. */
-        if (high.tcb->state == TH_READY && !high.returned)
-            selftest_msgpipe_waiter_resume(&high);
-        expect(high.tcb->state == TH_WAIT_OBJ && low.tcb->state == TH_READY,
-               is_send ? "priority send wake skips an ineligible eight-byte head" :
-                         "priority receive wake skips an ineligible eight-byte head");
-        if (low.tcb->state == TH_READY)
-            selftest_msgpipe_waiter_resume(&low);
-        expect(low.returned && low.ret == 0u && MEM_R32(res + 4u) == 2u,
-               is_send ? "eligible lower-priority sender consumes two free bytes" :
-                         "eligible lower-priority receiver consumes two queued bytes");
-
-        s_cur = owner_index;
-        cpu = (CpuState){0};
-        cpu.r[4] = pipe;
-        expect(sr_syscall(&cpu, NID_SCE_KERNEL_DELETE_MSG_PIPE) == 0u,
-               "priority wake fixture deletes its Message Pipe");
-        if (high.tcb->state == TH_READY && !high.returned)
-            selftest_msgpipe_waiter_resume(&high);
-        if (low.tcb->state == TH_READY && !low.returned)
-            selftest_msgpipe_waiter_resume(&low);
-        expect(high.returned && high.ret == 0x800201b5u,
-               "ineligible high-priority waiter exits through WAIT_DELETE cleanup");
-        expect(low.returned,
-               "priority wake fixture retires the lower-priority waiter during cleanup");
-        if (high.tcb->coro) {
-            sr_coro_destroy(high.tcb->coro);
-            high.tcb->coro = NULL;
-        }
-        if (low.tcb->coro) {
-            sr_coro_destroy(low.tcb->coro);
-            low.tcb->coro = NULL;
-        }
+        expect(mpc_status(pipe, 4u, 0u, 0u), "msgpipe cell: the pipe is empty at the end");
+        mpc_end(pipe, w, 4);
     }
 }
 
-static uint32_t issue339_create_pending_callback(void);
-
-/* Departure must hand existing bytes/space to a successor, not wait for
- * another transfer edge. All operations enter registered production NIDs. */
-static void test_msgpipe_departure_reconsiders_successor(void) {
-    const uint32_t buf = 0x08010000u, out = 0x08020000u;
-    const uint32_t name = 0x08030000u, res = 0x08040000u;
-    const uint32_t timeout = 0x08050000u;
-    for (int is_send = 0; is_send < 2; ++is_send) {
-        /* error, timeout, ReleaseWaitThread, TerminateThread */
-        for (int departure = 0; departure < 4; ++departure) {
-            reset_fixture();
-            sr_hle_init();
-            MEM_W8(name, 'd'); MEM_W8(name + 1u, 0u);
-            for (uint32_t i = 0; i < 8u; ++i) MEM_W8(buf + i, (uint8_t)(0x90u + i));
-            TCB *owner = fixture_thread(0x33960u, TH_RUNNING, 10);
-            owner->started = 1;
-            int owner_index = (int)(owner - s_tcb);
-            s_cur = owner_index;
-            uint32_t pipe = selftest_msgpipe_create(name, 0u, 8u);
-            expect(pipe && pipe < 0x80000000u, "departure fixture creates pipe");
-            if (!pipe || pipe >= 0x80000000u) return;
-            CpuState cpu = {0};
-            if (is_send) {
-                msgpipe_setup(&cpu, pipe, buf, 8u, 0u, res + 8u);
-                expect(sr_syscall(&cpu, NID_SCE_KERNEL_TRY_SEND_MSG_PIPE) == 0u,
-                       "departure sender fixture starts full");
-            }
-            SelftestMsgPipeWaiterCtx head = {0}, next = {0};
-            head.tcb = fixture_thread(0x33961u, TH_READY, 40);
-            head.tcb->started = 1;
-            head.pipe_uid = pipe;
-            head.buffer = departure == 0 ? 0xdead0000u : (is_send ? buf : out);
-            head.size = departure == 0 ? 2u : 8u;
-            head.resultp = res;
-            head.is_send = is_send;
-            if (departure == 1) {
-                MEM_W32(timeout, 1000000u);
-                head.toptr = timeout;
-            }
-            head.tcb->coro = sr_coro_create(selftest_msgpipe_waiter_fiber_body,
-                                           &head, (size_t)4 << 20);
-            expect(head.tcb->coro != NULL, "departure head coroutine allocated");
-            if (!head.tcb->coro) return;
-            selftest_msgpipe_waiter_resume(&head);
-            if (is_send)
-                selftest_msgpipe_send_waiter_start(&next, 0x33962u, 45, pipe, buf, res + 4u, 0);
-            else
-                selftest_msgpipe_waiter_start(&next, 0x33962u, 45, pipe, out + 8u, res + 4u, 0);
-            expect(head.tcb->state == TH_WAIT_OBJ && next.tcb->state == TH_WAIT_OBJ,
-                   "departure fixture has two blocked invocations");
-            s_cur = owner_index;
-            msgpipe_setup(&cpu, pipe, is_send ? out + 16u : buf, 2u, 0u, res + 8u);
-            expect(sr_syscall(&cpu, is_send ? NID_SCE_KERNEL_TRY_RECEIVE_MSG_PIPE :
-                                             NID_SCE_KERNEL_TRY_SEND_MSG_PIPE) == 0u,
-                   "departure fixture supplies two bytes or free slots");
-            if (departure == 0) {
-                expect(head.tcb->state == TH_READY && next.tcb->state == TH_WAIT_OBJ,
-                       "eligible FIFO head is selected before its successor");
-                selftest_msgpipe_waiter_resume(&head);
-                expect(head.returned && head.ret == SCE_KERNEL_ERROR_ILLEGAL_ADDR,
-                       "selected head fails transfer without consuming resource");
-                expect(next.tcb->state == TH_READY,
-                       "failed eligible head departure readies its successor");
-            } else {
-                expect(head.tcb->state == TH_WAIT_OBJ && next.tcb->state == TH_READY,
-                       "priority wake skips an ineligible head and selects its successor");
-                selftest_msgpipe_waiter_resume(&next);
-                expect(next.returned && next.ret == 0u && MEM_R32(res + 4u) == 2u,
-                       "eligible successor consumes the transfer edge directly");
-                s_cur = owner_index;
-                if (departure == 1) {
-                    sr_hle_advance_time(1000001u);
-                    sched_promote_expired_waits();
-                    selftest_msgpipe_waiter_resume(&head);
-                    expect(head.returned && head.ret == 0x800201a8u && MEM_R32(timeout) == 0u,
-                           "unsatisfiable head departs on timeout");
-                } else {
-                    cpu = (CpuState){0}; cpu.r[4] = head.tcb->uid;
-                    expect(sr_syscall(&cpu, departure == 2 ? 0x2c34e053u :
-                                                            NID_SCE_KERNEL_TERMINATE_THREAD) == 0u,
-                           "unsatisfiable head is released or terminated");
-                    if (departure == 2) {
-                        selftest_msgpipe_waiter_resume(&head);
-                        expect(head.returned && head.ret == 0x800201aau,
-                               "unsatisfiable head consumes WAIT_RELEASE");
-                    } else {
-                        expect(head.tcb->state == TH_DORMANT && !head.tcb->coro,
-                               "unsatisfiable head teardown destroys its continuation");
-                    }
-                }
-            }
-            if (departure == 0) {
-                selftest_msgpipe_waiter_resume(&next);
-                expect(next.returned && next.ret == 0u && MEM_R32(res + 4u) == 2u,
-                       "departure successor consumes existing resource exactly once");
-                if (!is_send)
-                    expect(MEM_R8(out + 8u) == 0x90u && MEM_R8(out + 9u) == 0x91u,
-                           "departure successor receives exact original bytes");
-            }
-            s_cur = owner_index;
-            cpu = (CpuState){0}; cpu.r[4] = pipe;
-            expect(sr_syscall(&cpu, NID_SCE_KERNEL_DELETE_MSG_PIPE) == 0u,
-                   "departure fixture deletes pipe");
-            if (!next.returned) selftest_msgpipe_waiter_resume(&next);
-            if (head.tcb->coro) { sr_coro_destroy(head.tcb->coro); head.tcb->coro = NULL; }
-            if (next.tcb->coro) { sr_coro_destroy(next.tcb->coro); next.tcb->coro = NULL; }
+/* ---- The first waiting call is not passed, and its departure serves the next one ------
+ * A small call does not pass a bigger one of its side that waits longer, or, under the side's
+ * priority attribute, has the better priority (the recorded orders above). When the first one
+ * leaves by timeout, release or termination, whoever fits next is served at once, before the
+ * leaving thread runs. The departures are the project's model; the PSP records only that a
+ * receiver that timed out keeps the bytes it had (above).
+ * MUTANT: skip to the next waiter that fits -- the small call ends first. MUTANT: do not settle
+ * when a waiter leaves, or only when its thread runs -- the small call stays blocked. */
+static void test_msgpipe_departure_serves_the_next_waiter(void) {
+    for (int is_send = 0; is_send < 2; is_send++) for (int priority = 0; priority < 2; priority++)
+    for (int departure = 0; departure < 3; departure++) {
+        SelftestMsgPipeWaiterCtx w[2];
+        memset(w, 0, sizeof w);
+        const uint32_t pipe = mpc_begin(priority ? (is_send ? 0x100u : 0x1000u) : 0u, 8u);
+        mpc_fill(MPC_BUF(9), 0x66u, 8u);
+        mpc_fill(MPC_BUF(1), 0x77u, 2u);
+        /* Six of the eight bytes used, or two there, before anybody waits. */
+        expect(mpc_call(NID_SCE_KERNEL_TRY_SEND_MSG_PIPE, pipe, MPC_BUF(9), is_send ? 6u : 2u, 0u) == 0u,
+               "msgpipe departure: the pipe is prepared");
+        mpc_wait(&w[0], 0, pipe, is_send, 8u, 0u, 20);
+        mpc_wait(&w[1], 1, pipe, is_send, 2u, 0u, 40);
+        if (!is_send && priority) {   /* not recorded: only the bytes count, so it takes them */
+            expect(w[1].returned && w[1].ret == 0u, "msgpipe departure: a priority receive that fits");
+            mpc_end(pipe, w, 2);
+            continue;
         }
+        expect(w[0].tcb->state == TH_WAIT_OBJ && w[1].tcb->state == TH_WAIT_OBJ,
+               "msgpipe departure: the small call queues behind the big one");
+        if (is_send) {
+            expect(mpc_call(NID_SCE_KERNEL_TRY_RECEIVE_MSG_PIPE, pipe, MPC_OUT(9), 2u, 0u) == 0u &&
+                       w[0].tcb->state == TH_WAIT_OBJ && w[1].tcb->state == TH_WAIT_OBJ,
+                   "msgpipe departure: room that only the small call could use passes nobody");
+        }
+        if (departure == 0) {
+            MEM_W32(MPC_TMO(1), 0xdeadbeefu);
+            w[1].tcb->wake = UINT64_MAX;   /* only the first one's time runs out */
+            s_vtime_us += 10001u;
+            sched_promote_expired_waits();
+        } else {
+            CpuState cpu = {0};
+            cpu.r[4] = w[0].tcb->uid;
+            expect(sr_syscall(&cpu, departure == 1 ? 0x2c34e053u : NID_SCE_KERNEL_TERMINATE_THREAD) == 0u,
+                   "msgpipe departure: the big call is released or its thread terminated");
+        }
+        expect(w[1].tcb->state == TH_READY && MEM_R32(MPC_RES(1)) == 2u,
+               "msgpipe departure: the small call is served before the leaving thread runs");
+        if (departure != 2)
+            expect(mpc_done(&w[0], departure ? 0x800201aau : 0x800201a8u, 0u),
+                   "msgpipe departure: the big call's result");
+        expect(mpc_done(&w[1], 0u, 2u), "msgpipe departure: the small call returns 0");
+        SrMsgPipeState st;
+        expect(sr_hle_test_msgpipe_state(pipe, &st) && st.count == (is_send ? 6u : 0u) &&
+                   (is_send || mpc_is(MPC_OUT(1), 0x66u, 2u)),
+               "msgpipe departure: its bytes moved exactly once");
+        mpc_end(pipe, w, 2);
     }
+    /* A buffer that is not guest memory is refused before the call waits. */
+    const uint32_t pipe = mpc_begin(0u, 8u);
+    expect(mpc_call(NID_SCE_KERNEL_RECEIVE_MSG_PIPE, pipe, 0xdead0000u, 2u, 0u) == SCE_KERNEL_ERROR_ILLEGAL_ADDR &&
+               !s_wait_invocations, "msgpipe departure: an unmapped receive buffer does not wait");
+    SelftestMsgPipeWaiterCtx none;
+    mpc_end(pipe, &none, 0);
 }
 
 static SrWaitHandle s_msgpipe_lifetime_parent, s_msgpipe_lifetime_child;
@@ -58826,11 +59147,12 @@ static void test_msgpipe_repeated_transfer_skips_readied_waiter(int reverse_resu
 
     if (reverse_resume && second.tcb->state == TH_READY) {
         selftest_msgpipe_waiter_resume(&second);
-        expect(!second.returned && second.tcb->state == TH_WAIT_OBJ,
-               "later receiver cannot consume bytes ahead of a pending reservation");
+        expect(second.returned && second.ret == 0u && MEM_R8(GUEST_OUT + 2u) == 0xa2u &&
+               MEM_R8(GUEST_OUT + 3u) == 0xa3u,
+               "the later receiver has its own bytes even when its thread runs first");
     }
     if (first.tcb->state == TH_READY) selftest_msgpipe_waiter_resume(&first);
-    if (second.tcb->state == TH_READY) selftest_msgpipe_waiter_resume(&second);
+    if (second.tcb->state == TH_READY && !second.returned) selftest_msgpipe_waiter_resume(&second);
     int fifo_bytes_match = first.returned && second.returned &&
         first.ret == 0u && second.ret == 0u &&
         MEM_R32(GUEST_RES) == 2u && MEM_R32(GUEST_RES + 4u) == 2u &&
@@ -59056,7 +59378,10 @@ static void test_msgpipe_callback_wakeup_skips_stale_send_priority_waiter(void) 
     }
 }
 
-static void test_msgpipe_termination_requeues_readied_waiters(void) {
+/* A served call is over (send.expected: Refer counts it no more before its thread runs), so
+ * terminating its thread gives nothing back: the receiver's bytes are in its memory, the
+ * sender's in the pipe. The next waiter is served by the next call. */
+static void test_msgpipe_termination_after_transfer(void) {
     const uint32_t GUEST_BUF = 0x08010000u;
     const uint32_t GUEST_OUT = 0x08020000u;
     const uint32_t GUEST_NAME = 0x08030000u;
@@ -59068,10 +59393,6 @@ static void test_msgpipe_termination_requeues_readied_waiters(void) {
     MEM_W8(GUEST_BUF, 0xc0u); MEM_W8(GUEST_BUF + 1u, 0xc1u);
     MEM_W8(GUEST_OUT, 0xeeu); MEM_W8(GUEST_OUT + 1u, 0xeeu);
 
-    /* The producer outranks the first receiver but not the queued successor.
-     * FIFO wakeup leaves the first receiver READY without preempting; after
-     * that receiver is terminated, cleanup must yield to the higher-priority
-     * replacement only after the target is fully dormant. */
     TCB *owner = fixture_thread(0x33940u, TH_RUNNING, 20);
     owner->started = 1;
     int owner_index = (int)(owner - s_tcb);
@@ -59107,24 +59428,21 @@ static void test_msgpipe_termination_requeues_readied_waiters(void) {
     if (owner->coro) sr_coro_switch(owner->coro);
     expect(terminated.tcb->state == TH_DORMANT && !terminated.tcb->coro,
            "TerminateThread destroys the readied receiver coroutine");
-    expect(owner->state == TH_READY && !terminator.terminate_returned &&
-           survivor.tcb->state == TH_READY,
-           "termination cleanup yields to the higher-priority replacement receiver");
+    expect(terminator.terminate_returned && survivor.tcb->state == TH_WAIT_OBJ &&
+           MEM_R8(GUEST_OUT) == 0xc0u,
+           "the terminated receiver's bytes stay in its memory and nobody else gets them");
+    s_tcb[owner_index].priority = 5;   /* keep the CPU while the next receiver is served */
+    msgpipe_setup(&cpu, pipe, GUEST_BUF, 2u, 0u, GUEST_RES + 8u);
+    s_cur = owner_index;
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_TRY_SEND_MSG_PIPE) == 0u, "the next send serves the next receiver");
 
     if (survivor.tcb->state == TH_READY && !survivor.returned)
         selftest_msgpipe_waiter_resume(&survivor);
     expect(survivor.returned && survivor.ret == 0u &&
            MEM_R32(GUEST_RES + 4u) == 2u &&
            MEM_R8(GUEST_OUT) == 0xc0u && MEM_R8(GUEST_OUT + 1u) == 0xc1u,
-           "surviving receiver consumes the queued bytes without another transfer");
-
-    if (!terminator.terminate_returned && owner->coro) {
-        owner->state = TH_RUNNING;
-        s_cur = owner_index;
-        sr_coro_switch(owner->coro);
-    }
-    expect(terminator.terminate_returned && terminator.terminate_result == 0u,
-           "preempted TerminateThread resumes and returns success");
+           "surviving receiver gets the next send's bytes");
+    expect(terminator.terminate_result == 0u, "TerminateThread returns success");
 
     /* If a future regression strands the successor, delete the pipe to release
      * it before returning from the test. */
@@ -59153,8 +59471,8 @@ static void test_msgpipe_termination_requeues_readied_waiters(void) {
         owner->coro = NULL;
     }
 
-    /* Mirror the same lost-wakeup window for blocked senders: a receive frees
-     * the full pipe, then the producer terminates the sender it just readied. */
+    /* The same for blocked senders: a receive frees the full pipe, then the
+     * consumer terminates the sender it just readied. */
     reset_fixture();
     sr_hle_init();
     MEM_W8(GUEST_NAME, 's'); MEM_W8(GUEST_NAME + 1u, 't');
@@ -59203,26 +59521,25 @@ static void test_msgpipe_termination_requeues_readied_waiters(void) {
     if (owner->coro) sr_coro_switch(owner->coro);
     expect(terminated.tcb->state == TH_DORMANT && terminated.tcb->deleted &&
            !terminated.tcb->coro,
-           "TerminateDeleteThread deletes the readied sender before replacement preemption");
-    expect(owner->state == TH_READY && !terminator.terminate_returned &&
-           survivor.tcb->state == TH_READY,
-           "termination cleanup yields to the higher-priority replacement sender");
+           "TerminateDeleteThread deletes the readied sender");
+    SrMsgPipeState state;
+    expect(terminator.terminate_returned && survivor.tcb->state == TH_WAIT_OBJ &&
+           sr_hle_test_msgpipe_state(pipe, &state) == 1 && state.count == 2u,
+           "the terminated sender's bytes stay in the pipe and the next sender waits");
+    s_tcb[owner_index].priority = 5;
+    msgpipe_wait_setup(&cpu, pipe, GUEST_OUT + 4u, 2u, 0u, GUEST_RES + 12u, 0u);
+    s_cur = owner_index;
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_TRY_RECEIVE_MSG_PIPE) == 0u &&
+           MEM_R8(GUEST_OUT + 4u) == 0xb0u && MEM_R8(GUEST_OUT + 5u) == 0xb1u,
+           "the terminated sender's bytes are received");
 
     if (survivor.tcb->state == TH_READY && !survivor.returned)
         selftest_msgpipe_waiter_resume(&survivor);
-    SrMsgPipeState state;
     expect(survivor.returned && survivor.ret == 0u &&
            MEM_R32(GUEST_RES + 8u) == 2u &&
            sr_hle_test_msgpipe_state(pipe, &state) == 1 && state.count == 2u,
-           "surviving sender uses the available pipe space without another transfer");
-
-    if (!terminator.terminate_returned && owner->coro) {
-        owner->state = TH_RUNNING;
-        s_cur = owner_index;
-        sr_coro_switch(owner->coro);
-    }
-    expect(terminator.terminate_returned && terminator.terminate_result == 0u,
-           "preempted sender TerminateThread resumes and returns success");
+           "surviving sender uses the room the receive made");
+    expect(terminator.terminate_result == 0u, "TerminateDeleteThread returns success");
 
     if (survivor.returned && survivor.ret == 0u) {
         CpuState cpu = {0};
@@ -59918,6 +60235,153 @@ static void test_sema_signal_hands_count_in_service_order(void) {
     svc_sema_case(0x000u, 1, 1, 0, "FIFO semaphore");
     svc_sema_case(0x100u, 1, 1, 1, "priority semaphore");
     svc_sema_case(0x000u, 2, 1, 1, "FIFO semaphore, first need too large");
+}
+
+/* ---- A FIFO semaphore's queue: signal counts its waiters, arrivals wait their turn ---
+ * PSP-recorded (pspautotests at 49ed32c). tests/threads/semaphores/signal.expected: with count 0,
+ * maximum 1 and one waiter, "Same + 2" answers 0 and wakes it, where "Basic +2" and "Other + 1"
+ * without one are 0x800201AE. tests/threads/semaphores/fifo.expected: count 1, thread 1 waits for
+ * 5 and then thread 2 for 1; thread 2 gets its count when thread 1's 200 us wait times out.
+ * Thread 1's timeout, release and termination all let thread 2 go; only the timeout is recorded.
+ * MUTANT: drop the waiter count in h_SignalSema -- the signal of 2 is refused. MUTANT: drop
+ * sema_waiting_ahead in the wait loop -- thread 2 takes the count at once. MUTANT: drop the
+ * scheduler's expiry hook, or the release or termination call -- thread 2 stays blocked. */
+#define SFQ_TIMEOUT_1 FIXTURE_LOW_RAM(0x00244f10u)
+#define SFQ_TIMEOUT_2 FIXTURE_LOW_RAM(0x00244f14u)
+static void test_sema_signal_counts_waiting_threads(void) {
+    TCB *self = wsv_begin();
+    uint32_t sema = wsv_create(0, 1);
+    b1_expect(wsv_wait(NID_WSV_SIGNAL_SEMA, sema, 2u, 0u), 0x800201aeu, "sema signal: Basic +2");
+    RvCall c = { NID_CNW_WAIT_SEMA, { sema, 1u, 0u, 0u }, 0u, 0 };
+    TCB *w = rv_spawn(&c, 0x1f0u, 40);
+    b1_expect(wsv_wait(NID_WSV_SIGNAL_SEMA, sema, 3u, 0u), 0x800201aeu,
+              "sema signal: past the room one waiter makes");
+    expect(w->state == TH_WAIT_OBJ && wsv_count(sema) == 0,
+           "sema signal: a refused signal wakes nobody and leaves the count");
+    b1_expect(wsv_wait(NID_WSV_SIGNAL_SEMA, sema, 2u, 0u), 0u, "sema signal: Same + 2");
+    expect(w->state == TH_READY && wsv_count(sema) == 1,
+           "sema signal: the waiter is woken and the count stays at the maximum");
+    rv_resume(w);
+    expect(c.returned && c.ret == 0u, "sema signal: the woken waiter returns 0");
+    b1_expect(wsv_wait(NID_WSV_SIGNAL_SEMA, sema, 1u, 0u), 0x800201aeu, "sema signal: Other + 1");
+    rv_end(w);
+    wsv_delete(sema);
+    (void)self;
+    s_cur = -1;
+}
+static void test_sema_fifo_arrivals_wait_their_turn(void) {
+    /* How thread 1 leaves: its timeout, ReleaseWaitThread, TerminateThread, both waits past
+     * their deadlines at one scheduler look, or a signal that gives it its count. */
+    static const char *const how[] = { "timeout", "release", "termination", "late timeout", "signal" };
+    for (int cb = 0; cb <= 1; cb++) for (int leave = 0; leave < 5; leave++) {
+        char msg[200];
+        TCB *self = wsv_begin();
+        const uint32_t nid = cb ? NID_CNW_WAIT_SEMA_CB : NID_CNW_WAIT_SEMA;
+        const uint32_t sema = wsv_create(1, 10);
+        MEM_W32(SFQ_TIMEOUT_1, 200u);
+        MEM_W32(SFQ_TIMEOUT_2, 1000u);
+        RvCall c1 = { nid, { sema, 5u, SFQ_TIMEOUT_1, 0u }, 0u, 0 };
+        RvCall c2 = { nid, { sema, 1u, SFQ_TIMEOUT_2, 0u }, 0u, 0 };
+        TCB *t1 = rv_spawn(&c1, 0x1f1u, 33);
+        TCB *t2 = rv_spawn(&c2, 0x1f2u, 33);
+#define SFQ_SAY(what) (snprintf(msg, sizeof msg, "sema FIFO (%s, %s): %s", cb ? "CB" : "plain", how[leave], what), msg)
+        expect(t1->state == TH_WAIT_OBJ && !c2.returned && t2->state == TH_WAIT_OBJ &&
+                   wsv_count(sema) == 1, SFQ_SAY("the second thread queues behind the first"));
+        expect(wsv_wait(0x58b1f937u, sema, 1u, 0u) == 0x800201adu && wsv_count(sema) == 1,
+               SFQ_SAY("a poll does not pass the waiting threads (PPSSPP-derived)"));
+        if (leave == 0 || leave == 3) {
+            s_vtime_us += leave ? 1500u : 300u;
+            sched_promote_expired_waits();
+        } else if (leave == 1) {
+            b1_expect(b1_call(0x2c34e053u, t1->uid, 0u, 0u, 0u), 0u, "sema FIFO: ReleaseWaitThread");
+        } else if (leave == 2) {
+            b1_expect(b1_call(NID_SCE_KERNEL_TERMINATE_THREAD, t1->uid, 0u, 0u, 0u), 0u,
+                      "sema FIFO: TerminateThread");
+        } else {
+            b1_expect(wsv_wait(NID_WSV_SIGNAL_SEMA, sema, 5u, 0u), 0u, "sema FIFO: SignalSema");
+        }
+        expect(t2->state == TH_READY && wsv_count(sema) == 0,
+               SFQ_SAY("the second thread is served before the first one runs"));
+        if (leave != 2) {
+            rv_resume(t1);
+            expect(c1.returned && c1.ret == (leave == 4 ? 0u : leave == 1 ? 0x800201aau : 0x800201a8u),
+                   SFQ_SAY("the first thread's result"));
+        }
+        rv_resume(t2);
+        expect(c2.returned && c2.ret == 0u && wsv_count(sema) == 0,
+               SFQ_SAY("the second thread returns 0"));
+        b1_expect(wsv_wait(NID_WSV_SIGNAL_SEMA, sema, 1u, 0u), 0u, "sema FIFO: signal, nobody waits");
+        b1_expect(wsv_wait(0x58b1f937u, sema, 1u, 0u), 0u, "sema FIFO: poll, nobody waits");
+#undef SFQ_SAY
+        rv_end(t1); rv_end(t2);
+        wsv_delete(sema);
+        (void)self;
+        s_cur = -1;
+    }
+}
+/* A WaitSemaCB that wakes for its callbacks and waits again keeps its place in the queue.
+ * MUTANT: give a new place at every block -- the later thread is ahead and gets the count. */
+static void test_sema_fifo_callback_keeps_the_place(void) {
+    TCB *self = wsv_begin();
+    sr_test_register_guest_fn(RV_CB_ENTRY, rv_cb_count_fn);
+    s_rv_cb_calls = 0;
+    const uint32_t sema = wsv_create(0, 1);
+    RvCall c1 = { NID_CNW_WAIT_SEMA_CB, { sema, 1u, 0u, 0u }, 0u, 0 }, c2 = c1;
+    TCB *t1 = rv_spawn(&c1, 0x1f1u, 33);
+    TCB *t2 = rv_spawn(&c2, 0x1f2u, 33);
+    const uint32_t cb = rv_make_pending_callback(t1);
+    expect(t1->state == TH_READY, "sema FIFO: the callback readies its waiting thread");
+    rv_resume(t1);
+    expect(s_rv_cb_calls == 1u && !c1.returned && t1->state == TH_WAIT_OBJ,
+           "sema FIFO: the thread ran its callback and waits again");
+    b1_expect(wsv_wait(NID_WSV_SIGNAL_SEMA, sema, 1u, 0u), 0u, "sema FIFO: signal after a callback");
+    expect(t1->state == TH_READY && t2->state == TH_WAIT_OBJ,
+           "sema FIFO: the thread that waited first is served first after its callback");
+    rv_resume(t1);
+    b1_expect(wsv_wait(NID_WSV_SIGNAL_SEMA, sema, 1u, 0u), 0u, "sema FIFO: second signal");
+    rv_resume(t2);
+    expect(c1.returned && c1.ret == 0u && c2.returned && c2.ret == 0u,
+           "sema FIFO: both threads get their count");
+    (void)b1_call(NID_RV_DELETE_CALLBACK, cb, 0u, 0u, 0u);
+    rv_end(t1); rv_end(t2);
+    wsv_delete(sema);
+    sr_test_guest_fn_reset();
+    (void)self;
+    s_cur = -1;
+}
+
+/* The first thread of the queue is terminated while a callback of its WaitSemaCB waits: the thread
+ * queued behind it is served. MUTANT: drop the record around the dispatch -- it stays blocked. */
+static void sfq_waiting_callback_fn(CpuState *cpu) {
+    s_rv_cb_calls++;
+    (void)b1_call(NID_CNW_DELAY_THREAD, 100000u, 0u, 0u, 0u);
+    cpu->r[2] = 0u;
+}
+static void test_sema_fifo_termination_in_a_callback(void) {
+    TCB *self = wsv_begin();
+    sr_test_register_guest_fn(RV_CB_ENTRY, sfq_waiting_callback_fn);
+    s_rv_cb_calls = 0;
+    const uint32_t sema = wsv_create(1, 10);
+    RvCall c1 = { NID_CNW_WAIT_SEMA_CB, { sema, 5u, 0u, 0u }, 0u, 0 };
+    RvCall c2 = { NID_CNW_WAIT_SEMA, { sema, 1u, 0u, 0u }, 0u, 0 };
+    TCB *t1 = rv_spawn(&c1, 0x1f1u, 33);
+    TCB *t2 = rv_spawn(&c2, 0x1f2u, 33);
+    (void)rv_make_pending_callback(t1);
+    rv_resume(t1);
+    expect(s_rv_cb_calls == 1u && t1->state == TH_WAIT_DELAY && t2->state == TH_WAIT_OBJ,
+           "sema FIFO: the first thread's callback waits, the second thread stays queued");
+    b1_expect(b1_call(NID_SCE_KERNEL_TERMINATE_THREAD, t1->uid, 0u, 0u, 0u), 0u,
+              "sema FIFO: TerminateThread in a callback");
+    expect(t2->state == TH_READY && wsv_count(sema) == 0,
+           "sema FIFO: the second thread is served when the first one ends in a callback");
+    if (t2->state != TH_READY) (void)wsv_wait(NID_WSV_SIGNAL_SEMA, sema, 1u, 0u);
+    rv_resume(t2);
+    expect(c2.returned && c2.ret == 0u, "sema FIFO: the second thread returns 0");
+    rv_end(t1); rv_end(t2);
+    wsv_delete(sema);
+    sr_test_guest_fn_reset();
+    (void)self;
+    s_cur = -1;
 }
 
 static void test_hle_liveness_event_handoff(void) {
@@ -65276,6 +65740,20 @@ static void test_mbx_lifecycle_and_ordering(void) {
     MEM_W32(out, 0);
     expect(selftest_mbx_poll(mbx, out) == 0, "MBX: priority poll 4");
     expect(MEM_R32(out) == m0, "MBX: priority order [3] == pri 5");
+    /* pspautotests tests/threads/mbx/poll/poll.expected, "uint16 priority" (PSP-recorded): only
+     * the byte at +4 is the priority. The last packet's word is negative as a signed number. */
+    mbx_init_packet(m0, 0x1510u);
+    mbx_init_packet(m1, 0x0510u);
+    mbx_init_packet(m2, 0x1010u);
+    mbx_init_packet(m3, 0xffffff11u);
+    const uint32_t byte_order[4] = {m0, m1, m2, m3};
+    for (int i = 0; i < 4; i++)
+        expect(selftest_mbx_send(mbx, byte_order[i]) == 0, "MBX: priority Send with leftovers after the byte");
+    for (int i = 0; i < 4; i++) {
+        MEM_W32(out, 0);
+        expect(selftest_mbx_poll(mbx, out) == 0 && MEM_R32(out) == byte_order[i],
+               "MBX: the three bytes after the priority do not change the order");
+    }
     expect(selftest_mbx_delete(mbx) == 0, "MBX: priority DeleteMbx succeeds");
 
     /* ---- 5. Timeout == 0 on empty mailbox writes remaining 0 and WAIT_TIMEOUT ---- */
@@ -80460,14 +80938,14 @@ static void resume_park_body(CpuState *s) {
     const uint32_t sp_entry = s->r[29];
     s_resume_park_sp = sp_entry;
 
-    /* An alarm that is due when the yield services interrupts, and a peer of the same
-     * priority for the yield to switch to afterwards. */
+    /* An alarm that is due when the yield services interrupts, and a thread of better
+     * priority, started without a preemption, for the yield to switch to afterwards. */
     CpuState sc;
     memset(&sc, 0, sizeof sc);
     sc.r[4] = 1000u;
     sc.r[5] = RESUME_PARK_ALARM;
     const uint32_t alarm = sr_syscall(&sc, NID_SCE_KERNEL_SET_ALARM);
-    const uint32_t peer = sched_create_thread(RESUME_PARK_PEER, s_tcb[s_cur].priority, 0x4000u);
+    const uint32_t peer = sched_create_thread(RESUME_PARK_PEER, s_tcb[s_cur].priority - 1, 0x4000u);
     if (peer != 0u) (void)sched_start_thread(peer, 0u, 0u);
     for (unsigned i = 0; i < SCHED_ALARM_MAX; i++)
         if (s_alarms[i].uid == alarm && s_vtime_us < s_alarms[i].deadline)
@@ -84242,7 +84720,7 @@ static int hle_selftest_main(int argc, char **argv) {
 
     if (argc > 1 && strcmp(argv[1], "--delay-zero-selftest") == 0) {
         test_delay_zero_probe_semantics();
-        test_delay_thread_zero_loop_still_preempts_at_timeslice();
+        test_delay_thread_zero_loop_keeps_the_cpu();
         test_delay_threadcb_zero_bounds_a_self_renotifying_callback();
         fprintf(stderr, "delay-zero-selftest: %d checks, %d failures\n",
                 s_checks, s_failures);
@@ -84530,6 +85008,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_change_thread_priority_contract();
     test_get_thread_current_priority();
     test_rotate_ready_queue_selection_order();
+    test_ready_queue_recorded_orders();
     test_rotate_equal_priority_yields_to_peers();
     test_suspended_waiter_keeps_wait_semantics();
     test_released_timed_wait_reports_release_not_clock();
@@ -84581,7 +85060,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_delay_advances_unified_timeline();
     test_rtc_epoch_is_fixed_in_a_deterministic_run();
     test_delay_zero_probe_semantics();
-    test_delay_thread_zero_loop_still_preempts_at_timeslice();
+    test_delay_thread_zero_loop_keeps_the_cpu();
     test_delay_threadcb_zero_bounds_a_self_renotifying_callback();
     test_callback_check_pump_services_pending_in_slot_order();
     test_callback_table_reuses_deleted_slots_in_creation_order();
@@ -84655,6 +85134,10 @@ static int hle_selftest_main(int argc, char **argv) {
     test_expired_timed_object_waits_enter_strict_priority();
     test_hle_liveness_sema_handoff();
     test_sema_signal_hands_count_in_service_order();
+    test_sema_signal_counts_waiting_threads();
+    test_sema_fifo_arrivals_wait_their_turn();
+    test_sema_fifo_callback_keeps_the_place();
+    test_sema_fifo_termination_in_a_callback();
     test_hle_liveness_event_handoff();
     test_hle_liveness_callback_reblock();
     test_hle_liveness_timeout_cancel_delete();
@@ -84670,6 +85153,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_lwmutex_delete_schedules_released_waiter(32); /* equal */
     test_lwmutex_delete_schedules_released_waiter(40); /* weaker */
     test_lock_lwmutex_cb_runs_callbacks();
+    test_cb_call_satisfied_at_once_runs_callback();
     test_lock_lwmutex_cb_overflow_after_callback();
     test_umd_cancel_wait_drive_stat();
     test_evf_cb_immediate();
@@ -84757,17 +85241,17 @@ static int hle_selftest_main(int argc, char **argv) {
     test_psp_oracle_refusal_is_a_fail_record();
     test_guest_module_fixture_path_needs_its_directory();
     test_msgpipe_cancel_and_refer();
-    test_msgpipe_departure_reconsiders_successor();
+    test_msgpipe_recorded_transfer_cells();
+    test_msgpipe_departure_serves_the_next_waiter();
     test_msgpipe_invocation_lifetime();
     test_msgpipe_waiter_order();
     test_msgpipe_send_queues_behind_waiting_senders();
     test_msgpipe_try_send_beside_waiting_sender();
-    test_msgpipe_priority_wake_skips_ineligible_waiter();
     test_msgpipe_repeated_transfer_skips_readied_waiter(0);
     test_msgpipe_repeated_transfer_skips_readied_waiter(1);
     test_msgpipe_callback_wakeup_skips_stale_head_waiter();
     test_msgpipe_callback_wakeup_skips_stale_send_priority_waiter();
-    test_msgpipe_termination_requeues_readied_waiters();
+    test_msgpipe_termination_after_transfer();
     test_msgpipe_callback_and_delete();
     test_msgpipe_delete_unknown_ids();
     test_msgpipe_nested_callback_wait_scopes();

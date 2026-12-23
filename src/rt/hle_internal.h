@@ -1086,8 +1086,6 @@ typedef struct {
     int used;
     uint32_t uid, attr, capacity, read_pos, write_pos, count;
     uint32_t send_calls, receive_calls;
-    SrWaitHandle reservation;
-    uint32_t reserved;
     uint8_t *data;
     MsgPipeWaiter *waiters;
     int nwaiters, wait_cap;
@@ -1627,6 +1625,10 @@ void hle_sync_reset(void);
 /* LwMutex wait records (hle_kernel_sync.c): a thread torn down while it waits leaves its
  * record and its numWaitThreads count; LoadExec forgets every record. */
 void sr_hle_lwmutex_release_thread(uint32_t thread_uid);
+/* A thread left its wait on `object` without what it waited for, or a thread is torn down: a
+ * semaphore or message pipe serves the threads queued behind it (hle_kernel_sync.c). */
+void sr_hle_object_waiter_left(uint32_t object);
+void sr_hle_sema_release_thread(uint32_t thread_uid);
 void sr_hle_lwmutex_waits_reset(void);
 extern Mutex **s_mutexes;
 extern size_t s_mutex_len;

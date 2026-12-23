@@ -16,6 +16,8 @@
 #define PSP_MPP_ATTR_SEND_PRIORITY     0x0100u
 #define PSP_MPP_ATTR_RECEIVE_PRIORITY  0x1000u
 
+static void sema_waiter_left(uint32_t object);
+
 static int msg_pipe_add_waiter(MsgPipe *p, SrWaitHandle invocation, int is_send,
                                uint32_t size, uint32_t wait_mode, uint32_t buffer,
                                uint32_t resultp, uint32_t progress, uint32_t toptr,
@@ -49,83 +51,159 @@ static void msg_pipe_remove_waiter(MsgPipe *p, SrWaitHandle invocation) {
     }
 }
 
-static int msg_pipe_select_waiter_available(const MsgPipe *p, int is_send, int eligible_only,
-                                            uint32_t available, SrWaitHandle *invocation_out) {
-    int priority = (p->attr & (is_send ? PSP_MPP_ATTR_SEND_PRIORITY :
-                                         PSP_MPP_ATTR_RECEIVE_PRIORITY)) != 0u;
-    int best = -1;
-    int best_priority = INT_MAX;
-    for (int i = 0; i < p->nwaiters; i++) {
-        const MsgPipeWaiter *waiter = &p->waiters[i];
-        SrWaitState state;
-        uint32_t owner;
-        if (waiter->is_send != is_send ||
-            !sched_wait_state(waiter->invocation, &state, &owner) ||
-            state != SR_WAIT_BLOCKED) continue;
-        if (eligible_only && (waiter->wait_mode == 0u ? available < waiter->size :
-                                                       available == 0u)) continue;
-        SrThreadRunStatus status;
-        if (sched_thread_run_status(owner, &status) != 0 ||
-            status.waitType == 0u || status.waitId != p->uid) continue;
-        if (!priority) {
-            best = i;
-            break;
-        }
-        if (best < 0 || (int)status.currentPriority < best_priority) {
-            best = i;
-            best_priority = (int)status.currentPriority;
-        }
-    }
-    if (best < 0) return 0;
-    *invocation_out = p->waiters[best].invocation;
+/* Whether a call is blocked on the pipe, the only state in which another call may serve it: not
+ * one that has its result or that runs its callbacks. */
+static int msg_pipe_waiter_blocked(const MsgPipe *p, const MsgPipeWaiter *waiter,
+                                   int *priority_out) {
+    SrWaitState state;
+    uint32_t owner;
+    SrThreadRunStatus status;
+    if (!sched_wait_state(waiter->invocation, &state, &owner) || state != SR_WAIT_BLOCKED ||
+        sched_thread_run_status(owner, &status) != 0 || status.waitType == 0u ||
+        status.waitId != p->uid) return 0;
+    *priority_out = (int)status.currentPriority;
     return 1;
 }
 
-static int msg_pipe_select_waiter(const MsgPipe *p, int is_send, int eligible_only,
-                                  SrWaitHandle *invocation_out) {
-    uint32_t available = is_send ? p->capacity - p->count - p->reserved : p->count;
-    return msg_pipe_select_waiter_available(p, is_send, eligible_only, available, invocation_out);
+/* The first thread that waits to send (is_send) or to receive: by arrival, or by current
+ * priority (arrival among equals) under the pipe's attribute for that side. */
+static MsgPipeWaiter *msg_pipe_first_waiter(const MsgPipe *p, int is_send) {
+    int priority = (p->attr & (is_send ? PSP_MPP_ATTR_SEND_PRIORITY :
+                                         PSP_MPP_ATTR_RECEIVE_PRIORITY)) != 0u;
+    MsgPipeWaiter *best = NULL;
+    int best_priority = INT_MAX;
+    for (int i = 0; i < p->nwaiters; i++) {
+        MsgPipeWaiter *waiter = &p->waiters[i];
+        int current;
+        if (waiter->is_send != is_send || !msg_pipe_waiter_blocked(p, waiter, &current)) continue;
+        if (!priority) return waiter;
+        if (!best || current < best_priority) {
+            best = waiter;
+            best_priority = current;
+        }
+    }
+    return best;
 }
 
-static int msg_pipe_wake_one_waiter(MsgPipe *p, int is_send) {
-    SrWaitHandle invocation;
-    return msg_pipe_select_waiter(p, is_send, 1, &invocation) &&
-           sched_wait_notify(invocation);
+/* The bytes every blocked sender still offers, or every blocked receiver still wants. */
+static uint64_t msg_pipe_waiting_bytes(const MsgPipe *p, int is_send) {
+    uint64_t bytes = 0u;
+    for (int i = 0; i < p->nwaiters; i++) {
+        const MsgPipeWaiter *waiter = &p->waiters[i];
+        int current;
+        if (waiter->is_send == is_send && msg_pipe_waiter_blocked(p, waiter, &current))
+            bytes += waiter->size - waiter->progress;
+    }
+    return bytes;
 }
 
-static void msg_pipe_wake_waiter(MsgPipe *p, int is_send) {
-    if (msg_pipe_wake_one_waiter(p, is_send)) sched_preempt();
+/* `amount` more bytes of a waiting call have moved. The call ends when it has them all, or any
+ * byte in ASAP mode: its result, count and remaining time are written here, before its thread
+ * runs. Returns 1 when that readied the thread. */
+static int msg_pipe_waiter_moved(MsgPipeWaiter *waiter, uint32_t amount) {
+    waiter->progress += amount;
+    if (waiter->resultp) MEM_W32(waiter->resultp, waiter->progress);
+    if (waiter->progress != waiter->size && waiter->wait_mode != 1u) return 0;
+    if (waiter->toptr) {
+        sched_vtime_refresh();
+        uint64_t now = sched_vtime_us();
+        MEM_W32(waiter->toptr, now < waiter->deadline ? (uint32_t)(waiter->deadline - now) : 0u);
+    }
+    return sched_wait_complete(waiter->invocation, 0u);
 }
 
-static void msg_pipe_wake_after_transfer(MsgPipe *p, int is_send) {
-    if (is_send) {
-        if (p->count) msg_pipe_wake_waiter(p, 0);
-    } else {
-        if (p->count < p->capacity) msg_pipe_wake_waiter(p, 1);
-        if (p->count) msg_pipe_wake_waiter(p, 0);
+static void msg_pipe_buffer_put(MsgPipe *p, uint32_t source, uint32_t amount) {
+    for (uint32_t i = 0; i < amount; i++) {
+        p->data[p->write_pos] = MEM_R8(source + i);
+        p->write_pos = (p->write_pos + 1u) % p->capacity;
+    }
+    p->count += amount;
+}
+static void msg_pipe_buffer_take(MsgPipe *p, uint32_t dest, uint32_t amount) {
+    for (uint32_t i = 0; i < amount; i++) {
+        MEM_W8(dest + i, p->data[p->read_pos]);
+        p->read_pos = (p->read_pos + 1u) % p->capacity;
+    }
+    p->count -= amount;
+}
+
+/* Move bytes straight between a call and the threads waiting on the other side, first waiter
+ * first, until the call has moved `size` or nobody waits. *progress counts the call's bytes.
+ * Each blocked call keeps its own progress, including partial FULL waits. */
+static void msg_pipe_direct(MsgPipe *p, int is_send, uint32_t buffer, uint32_t size,
+                            uint32_t *progress, int *woke) {
+    while (*progress < size) {
+        MsgPipeWaiter *other = msg_pipe_first_waiter(p, !is_send);
+        if (!other) break;
+        uint32_t amount = size - *progress;
+        if (amount > other->size - other->progress) amount = other->size - other->progress;
+        uint32_t source = is_send ? buffer + *progress : other->buffer + other->progress;
+        uint32_t dest = is_send ? other->buffer + other->progress : buffer + *progress;
+        for (uint32_t i = 0; i < amount; i++) MEM_W8(dest + i, MEM_R8(source + i));
+        *progress += amount;
+        *woke |= msg_pipe_waiter_moved(other, amount);
     }
 }
 
-/* Every finish/abandon uses this hook, including transfer errors and blocked
- * owner teardown. Reconsider actual requests; being blocked says nothing about
- * a smaller successor's eligibility. This hook never preempts: teardown may
- * still be inside a composite TerminateDeleteThread operation. */
+/* What the buffer holds goes to the waiting receivers in their order, even when it is not yet
+ * all that the last of them wants. */
+static int msg_pipe_feed_receivers(MsgPipe *p) {
+    int woke = 0;
+    MsgPipeWaiter *receiver;
+    while (p->count && (receiver = msg_pipe_first_waiter(p, 0)) != NULL) {
+        uint32_t amount = receiver->size - receiver->progress;
+        if (amount > p->count) amount = p->count;
+        msg_pipe_buffer_take(p, receiver->buffer + receiver->progress, amount);
+        woke |= msg_pipe_waiter_moved(receiver, amount);
+    }
+    return woke;
+}
+
+/* After bytes left the buffer, or a waiting call went away: end every waiting call that can end
+ * now. Each side is served in its order, so the first one that cannot end holds back those
+ * behind it; a sender's bytes enter the buffer only when they all fit (ASAP: as many as fit).
+ * Returns 1 when a thread was readied; never preempts, because a thread's teardown and the
+ * scheduler's expiry step come here too. */
+static int msg_pipe_settle(MsgPipe *p) {
+    int woke = 0;
+    for (;;) {
+        MsgPipeWaiter *waiter = msg_pipe_first_waiter(p, 0);
+        if (waiter) {
+            const uint32_t want = waiter->size - waiter->progress;
+            const uint64_t there = p->count + msg_pipe_waiting_bytes(p, 1);
+            if (waiter->wait_mode == 1u ? there != 0u : there >= want) {
+                uint32_t amount = want < p->count ? want : p->count;
+                msg_pipe_buffer_take(p, waiter->buffer + waiter->progress, amount);
+                uint32_t moved = amount;
+                msg_pipe_direct(p, 0, waiter->buffer + waiter->progress, want, &moved, &woke);
+                woke |= msg_pipe_waiter_moved(waiter, moved);
+                continue;
+            }
+        }
+        waiter = msg_pipe_first_waiter(p, 1);
+        const uint32_t room = p->capacity - p->count;
+        if (!waiter || !room) return woke;
+        uint32_t amount = waiter->size - waiter->progress;
+        if (amount > room) {
+            if (waiter->wait_mode != 1u) return woke;
+            amount = room;
+        }
+        msg_pipe_buffer_put(p, waiter->buffer + waiter->progress, amount);
+        woke |= msg_pipe_waiter_moved(waiter, amount);
+    }
+}
+
+/* Every finish and abandon of a wait comes here, with or without its bytes. */
 static int msg_pipe_detach_invocation(SrWaitHandle invocation, uint32_t object) {
     MsgPipe *p = msg_pipe_find(object);
     if (!p) return 0;
-    if (p->reservation == invocation) {
-        p->count += p->reserved;
-        p->reserved = 0u;
-        p->reservation = 0;
-    }
     msg_pipe_remove_waiter(p, invocation);
-    SrWaitHandle successor;
-    int notified = 0;
-    if (msg_pipe_select_waiter(p, 0, 1, &successor))
-        notified |= sched_wait_notify(successor);
-    if (msg_pipe_select_waiter(p, 1, 1, &successor))
-        notified |= sched_wait_notify(successor);
-    return notified;
+    return msg_pipe_settle(p);
+}
+void sr_hle_object_waiter_left(uint32_t object) {
+    MsgPipe *p = msg_pipe_find(object);
+    if (p) (void)msg_pipe_settle(p);
+    else sema_waiter_left(object);
 }
 
 /* SR_MSGLOG is read once: the Try* paths test it on every message (HST's worker
@@ -137,8 +215,6 @@ static int msg_pipe_log_on(void) {
 static int msg_pipe_trace_call(uint32_t calls) {
     return msg_pipe_log_on() && (calls <= 16u || (calls & (calls - 1u)) == 0u);
 }
-static uint32_t msg_pipe_transfer(MsgPipe *p, uint32_t buffer, uint32_t amount,
-                                 uint32_t resultp, int is_send, int *direct_wake);
 
 static uint32_t h_CreateMsgPipe(CpuState *s) {
     /* a0=name, a1=partition, a2=attr, a3=bufferSize, t0=option. */
@@ -202,46 +278,12 @@ static uint32_t h_DeleteMsgPipe(CpuState *s) {
     return 0;
 }
 
-/* Zero-buffer pipes transfer bytes directly between opposite wait queues.
- * Each blocked invocation keeps its own progress, including partial FULL waits. */
 static MsgPipeWaiter *msg_pipe_waiter_by_handle(MsgPipe *p, SrWaitHandle handle) {
     for (int i = 0; i < p->nwaiters; i++)
         if (p->waiters[i].invocation == handle) return &p->waiters[i];
     return NULL;
 }
-static int msg_pipe_direct(MsgPipe *p, int is_send, uint32_t buffer, uint32_t size,
-                           uint32_t *progress, int *woke) {
-    while (*progress < size) {
-        SrWaitHandle other_handle;
-        if (!msg_pipe_select_waiter_available(p, !is_send, p->capacity != 0u,
-                                              size - *progress, &other_handle)) break;
-        MsgPipeWaiter *other = msg_pipe_waiter_by_handle(p, other_handle);
-        if (!other || other->progress >= other->size) return 0;
-        uint32_t amount = size - *progress;
-        if (amount > other->size - other->progress) amount = other->size - other->progress;
-        uint32_t source = is_send ? buffer + *progress : other->buffer + other->progress;
-        uint32_t dest = is_send ? other->buffer + other->progress : buffer + *progress;
-        if (!sr_guest_span_readable(source, amount) || !sr_guest_span_writable(dest, amount)) {
-            /* The caller's span was checked before rendezvous; an invalid
-             * opposite waiter must fail on its own, not fail this caller. */
-            *woke |= sched_wait_complete(other_handle, SCE_KERNEL_ERROR_ILLEGAL_ADDR);
-            continue;
-        }
-        for (uint32_t i = 0; i < amount; i++) MEM_W8(dest + i, MEM_R8(source + i));
-        *progress += amount;
-        other->progress += amount;
-        if (other->resultp) MEM_W32(other->resultp, other->progress);
-        if (other->progress == other->size || other->wait_mode == 1u) {
-            if (other->toptr) {
-                sched_vtime_refresh();
-                uint64_t now = sched_vtime_us();
-                MEM_W32(other->toptr, now < other->deadline ? (uint32_t)(other->deadline - now) : 0u);
-            }
-            *woke |= sched_wait_complete(other_handle, 0u);
-        }
-    }
-    return 1;
-}
+/* A zero-buffer pipe transfers bytes only between a call and the opposite wait queue. */
 static uint32_t msg_pipe_rendezvous(CpuState *s, MsgPipe *p, int is_send, int is_cb, int poll) {
     uint32_t uid = A0, buffer = A1, size = A2, mode = A3;
     uint32_t resultp = stack_arg(s, 0), toptr = poll ? 0u : stack_arg(s, 1);
@@ -251,7 +293,7 @@ static uint32_t msg_pipe_rendezvous(CpuState *s, MsgPipe *p, int is_send, int is
     if (!poll && !sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
     uint32_t progress = 0u;
     int woke = 0;
-    if (!msg_pipe_direct(p, is_send, buffer, size, &progress, &woke)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+    msg_pipe_direct(p, is_send, buffer, size, &progress, &woke);
     if (progress == size || (mode == 1u && progress)) {
         if (resultp) MEM_W32(resultp, progress);
         if (woke) sched_preempt();
@@ -291,9 +333,7 @@ static uint32_t msg_pipe_rendezvous(CpuState *s, MsgPipe *p, int is_send, int is
         MsgPipeWaiter *self = msg_pipe_waiter_by_handle(p, handle);
         if (!self) { result = SCE_KERNEL_ERROR_WAIT_DELETE; break; }
         progress = self->progress;
-        if (!msg_pipe_direct(p, is_send, buffer, size, &progress, &woke)) {
-            result = SCE_KERNEL_ERROR_ILLEGAL_ADDR; break;
-        }
+        msg_pipe_direct(p, is_send, buffer, size, &progress, &woke);
         self = msg_pipe_waiter_by_handle(p, handle);
         if (!self) { result = SCE_KERNEL_ERROR_WAIT_DELETE; break; }
         self->progress = progress;
@@ -322,28 +362,44 @@ static uint32_t msg_pipe_rendezvous(CpuState *s, MsgPipe *p, int is_send, int is
     return result;
 }
 
-static uint32_t msg_pipe_reserve_receiver(MsgPipe *p, uint32_t buffer, uint32_t amount) {
-    /* Reserve a direct handoff until the receiver actually resumes.  The
-     * bytes occupy pipe capacity and can be restored if its wait departs. */
-    SrWaitHandle receiver;
-    uint32_t direct = 0u;
-    if (!p->count && !p->reserved &&
-        msg_pipe_select_waiter_available(p, 0, 1, amount, &receiver)) {
-        MsgPipeWaiter *waiter = msg_pipe_waiter_by_handle(p, receiver);
-        uint32_t n = waiter->size < amount ? waiter->size : amount;
-        if (sr_guest_span_writable(waiter->buffer, n)) {
-            for (uint32_t i = 0; i < n; i++) {
-                uint8_t byte = MEM_R8(buffer + i);
-                MEM_W8(waiter->buffer + i, byte);
-                p->data[p->write_pos] = byte;
-                p->write_pos = (p->write_pos + 1u) % p->capacity;
-            }
-            p->reservation = receiver;
-            p->reserved = direct = n;
-            (void)sched_wait_notify(receiver);
-        }
+/* How many of `size` bytes a call on a buffered pipe can move now: with the buffer and the threads
+ * waiting on the other side together. 0 when it must wait: nothing can move, or, in FULL mode,
+ * not everything. */
+static uint32_t msg_pipe_movable(const MsgPipe *p, int is_send, uint32_t size, uint32_t wait_mode) {
+    const uint64_t there = (is_send ? p->capacity - p->count : p->count) +
+                           msg_pipe_waiting_bytes(p, !is_send);
+    if (there >= size) return size;
+    return wait_mode == 1u ? (uint32_t)there : 0u;
+}
+
+/* Move `amount` bytes, which msg_pipe_movable allowed, for a call on a buffered pipe.
+ *
+ * pspautotests tests/threads/msgpipe (PSP-recorded, at 49ed32c): the bytes move during the call
+ * and a waiting call that has its bytes is over then; its thread only still has to run.
+ * - send.expected, "With partial receive timeout" and receive.expected, "With interleaved receive
+ *   waits": a send of 0x100 to receivers of 0x80, 0x100 and 0x80 completes the first and leaves
+ *   0x80 in the second one's memory, which then times out with 0x80 received; the third gets
+ *   nothing. The status right after the send already shows the pipe empty (free=100).
+ * - receive.expected and tryreceive.expected, "With partial receive timeout": with 0x80 in the
+ *   0x100-byte buffer and a sender waiting with 0x100, a receive of 0x100 takes both halves, and
+ *   the rest of the sender's bytes enter the buffer, which ends the send.
+ * - data.expected gives the byte order: buffer first, then the waiting senders in theirs. */
+static uint32_t msg_pipe_transfer(MsgPipe *p, int is_send, uint32_t buffer, uint32_t amount,
+                                  int *woke) {
+    uint32_t moved = 0u;
+    if (is_send) {
+        if (!sr_guest_span_readable(buffer, amount)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+        *woke |= msg_pipe_feed_receivers(p);
+        msg_pipe_direct(p, 1, buffer, amount, &moved, woke);
+        msg_pipe_buffer_put(p, buffer + moved, amount - moved);
+    } else {
+        if (!sr_guest_span_writable(buffer, amount)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+        moved = amount < p->count ? amount : p->count;
+        msg_pipe_buffer_take(p, buffer, moved);
+        msg_pipe_direct(p, 0, buffer, amount, &moved, woke);
+        *woke |= msg_pipe_settle(p);
     }
-    return direct;
+    return 0u;
 }
 
 static uint32_t h_TrySendMsgPipe(CpuState *s) {
@@ -364,7 +420,8 @@ static uint32_t h_TrySendMsgPipe(CpuState *s) {
      * wait mode 2 is ILLEGAL_MODE (0x80020195). */
     if (A3 > 1u) return 0x80020195u;
     if ((int32_t)A2 < 0) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
-    if (A2 == 0 || (p->capacity && A2 > p->capacity)) return SCE_KERNEL_ERROR_ILLEGAL_SIZE;
+    if (A2 == 0u) return 0u;   /* trysend.expected, "0 length: OK (bytes=0)" */
+    if (p->capacity && A2 > p->capacity) return SCE_KERNEL_ERROR_ILLEGAL_SIZE;
     if (!p->capacity) {
         uint32_t rc = msg_pipe_rendezvous(s, p, 1, 0, 1);
         if (rc == SCE_KERNEL_ERROR_MPP_FULL && A3 == 0u && resultp)
@@ -372,19 +429,15 @@ static uint32_t h_TrySendMsgPipe(CpuState *s) {
         return rc;
     }
     p->send_calls++;
-    uint32_t free_bytes = p->capacity - p->count - p->reserved;
-    uint32_t amount = A2;
-    if (amount > free_bytes) {
-        if (A3 == 0 || free_bytes == 0) {
-            if (msg_pipe_trace_call(p->send_calls))
-                fprintf(stderr, "MSGPIPE: send uid=0x%x thread=0x%x call=%u requested=%u queued=%u -> FULL\n",
-                        p->uid, sched_current_uid(), p->send_calls, A2, p->count);
-            /* Measured (PSP-B3-01): an all-or-nothing send without room
-             * answers MPP_FULL without writing the result. */
-            if (resultp) MEM_W32(resultp, saved_result);
-            return SCE_KERNEL_ERROR_MPP_FULL;
-        }
-        amount = free_bytes;
+    const uint32_t amount = msg_pipe_movable(p, 1, A2, A3);
+    if (!amount) {
+        if (msg_pipe_trace_call(p->send_calls))
+            fprintf(stderr, "MSGPIPE: send uid=0x%x thread=0x%x call=%u requested=%u queued=%u -> FULL\n",
+                    p->uid, sched_current_uid(), p->send_calls, A2, p->count);
+        /* Measured (PSP-B3-01): an all-or-nothing send without room
+         * answers MPP_FULL without writing the result. */
+        if (resultp) MEM_W32(resultp, saved_result);
+        return SCE_KERNEL_ERROR_MPP_FULL;
     }
     /* Issue #178: preflight the complete source span for the ACTUAL transfer
      * amount before mutating FIFO indices/count.  Per-byte MEM_R8 reads are
@@ -397,14 +450,14 @@ static uint32_t h_TrySendMsgPipe(CpuState *s) {
                     p->uid, sched_current_uid(), p->send_calls, A2, A1, amount);
         return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     }
-    int direct = 0;
-    uint32_t rc = msg_pipe_transfer(p, A1, amount, resultp, 1, &direct);
+    int woke = 0;
+    uint32_t rc = msg_pipe_transfer(p, 1, A1, amount, &woke);
     if (rc) return rc;
+    if (resultp) MEM_W32(resultp, amount);
     if (msg_pipe_trace_call(p->send_calls))
         fprintf(stderr, "MSGPIPE: send uid=0x%x thread=0x%x call=%u requested=%u transferred=%u queued=%u\n",
                 p->uid, sched_current_uid(), p->send_calls, A2, amount, p->count);
-    msg_pipe_wake_after_transfer(p, 1);
-    if (direct) sched_preempt();
+    if (woke) sched_preempt();
     return 0;
 }
 
@@ -423,19 +476,16 @@ static uint32_t h_TryReceiveMsgPipe(CpuState *s) {
     /* Measured (PSP-B3-01): wait mode 2 is ILLEGAL_MODE (0x80020195). */
     if (A3 > 1u) return 0x80020195u;
     if ((int32_t)A2 < 0) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
-    if (A2 == 0 || (p->capacity && A2 > p->capacity)) return SCE_KERNEL_ERROR_ILLEGAL_SIZE;
+    if (A2 == 0u) return 0u;   /* tryreceive.expected, "0 length: OK (bytes=0)" */
+    if (p->capacity && A2 > p->capacity) return SCE_KERNEL_ERROR_ILLEGAL_SIZE;
     if (!p->capacity) return msg_pipe_rendezvous(s, p, 0, 0, 1);
     p->receive_calls++;
-    uint32_t amount = A2;
-    uint32_t available = p->reserved ? 0u : p->count;
-    if (amount > available) {
-        if (A3 == 0 || available == 0) {
-            if (msg_pipe_trace_call(p->receive_calls))
-                fprintf(stderr, "MSGPIPE: receive uid=0x%x thread=0x%x call=%u requested=%u queued=%u -> EMPTY\n",
-                        p->uid, sched_current_uid(), p->receive_calls, A2, p->count);
-            return SCE_KERNEL_ERROR_MPP_EMPTY;
-        }
-        amount = available;
+    const uint32_t amount = msg_pipe_movable(p, 0, A2, A3);
+    if (!amount) {
+        if (msg_pipe_trace_call(p->receive_calls))
+            fprintf(stderr, "MSGPIPE: receive uid=0x%x thread=0x%x call=%u requested=%u queued=%u -> EMPTY\n",
+                    p->uid, sched_current_uid(), p->receive_calls, A2, p->count);
+        return SCE_KERNEL_ERROR_MPP_EMPTY;
     }
     /* Issue #178: preflight the complete destination span for the ACTUAL
      * transfer amount before mutating FIFO indices/count, so an invalid
@@ -446,63 +496,32 @@ static uint32_t h_TryReceiveMsgPipe(CpuState *s) {
                     p->uid, sched_current_uid(), p->receive_calls, A2, A1, amount);
         return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     }
-    int direct = 0;
-    uint32_t rc = msg_pipe_transfer(p, A1, amount, resultp, 0, &direct);
+    int woke = 0;
+    uint32_t rc = msg_pipe_transfer(p, 0, A1, amount, &woke);
     if (rc) return rc;
+    if (resultp) MEM_W32(resultp, amount);
     if (msg_pipe_trace_call(p->receive_calls))
         fprintf(stderr, "MSGPIPE: receive uid=0x%x thread=0x%x call=%u requested=%u transferred=%u queued=%u\n",
                 p->uid, sched_current_uid(), p->receive_calls, A2, amount, p->count);
-    msg_pipe_wake_after_transfer(p, 0);
-    return 0;
-}
-
-static int msg_pipe_transfer_ready(const MsgPipe *p, int is_send, uint32_t size,
-                                  uint32_t wait_mode, uint32_t *amount_out) {
-    uint32_t available = is_send ? p->capacity - p->count - p->reserved :
-                         (p->reserved ? 0u : p->count);
-    if (wait_mode == 0u) {
-        if (available < size) return 0;
-        *amount_out = size;
-        return 1;
-    }
-    if (available == 0u) return 0;
-    *amount_out = available < size ? available : size;
-    return 1;
-}
-
-static uint32_t msg_pipe_transfer(MsgPipe *p, uint32_t buffer, uint32_t amount,
-                                 uint32_t resultp, int is_send, int *direct_wake) {
-    if (is_send) {
-        if (!sr_guest_span_readable(buffer, amount)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
-        uint32_t direct = msg_pipe_reserve_receiver(p, buffer, amount);
-        for (uint32_t i = direct; i < amount; i++) {
-            p->data[p->write_pos] = MEM_R8(buffer + i);
-            p->write_pos = (p->write_pos + 1u) % p->capacity;
-        }
-        p->count += amount - direct;
-        if (resultp) MEM_W32(resultp, amount);
-        if (direct) *direct_wake = 1;
-        return 0u;
-    } else {
-        if (!sr_guest_span_writable(buffer, amount)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
-        for (uint32_t i = 0; i < amount; i++) {
-            MEM_W8(buffer + i, p->data[p->read_pos]);
-            p->read_pos = (p->read_pos + 1u) % p->capacity;
-        }
-        p->count -= amount;
-    }
-    if (resultp) MEM_W32(resultp, amount);
+    if (woke) sched_preempt();
     return 0;
 }
 
 static int msg_pipe_waiter_waiting(const MsgPipeWaiter *waiter);
 
-/* Whether a sender queued ahead of `self` (every queued sender when `self` is
- * 0) still waits. Waiters are kept in arrival order. */
-static int msg_pipe_sender_waiting_ahead(const MsgPipe *p, SrWaitHandle self) {
+/* Whether a blocking call must queue: a call on its side queued ahead of `self` (any when `self`
+ * is 0) still waits. Waiters are kept in arrival order.
+ * pspautotests tests/threads/msgpipe/send.expected, "With interleaved send waits"
+ * (PSP-recorded): a sender that arrives while other senders wait gets in line behind them, even
+ * when the free space would fit its message. Receivers are served in their order too
+ * (receive.expected, "With interleaved receive waits"), so a small receive does not pass a
+ * bigger one that waits; under the receive-priority attribute that is not recorded, and only
+ * the bytes count. */
+static int msg_pipe_waiting_ahead(const MsgPipe *p, int is_send, SrWaitHandle self) {
+    if (!is_send && (p->attr & PSP_MPP_ATTR_RECEIVE_PRIORITY)) return 0;
     for (int i = 0; i < p->nwaiters; i++) {
         if (self && p->waiters[i].invocation == self) return 0;
-        if (p->waiters[i].is_send && msg_pipe_waiter_waiting(&p->waiters[i])) return 1;
+        if (p->waiters[i].is_send == is_send && msg_pipe_waiter_waiting(&p->waiters[i])) return 1;
     }
     return 0;
 }
@@ -522,30 +541,35 @@ static uint32_t msg_pipe_blocking_common(CpuState *s, int is_send, int is_cb) {
         return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     if (A3 > 1u) return 0x80020195u; /* PSP-B3-01: ILLEGAL_MODE. */
     if ((int32_t)A2 < 0) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
-    if (A2 == 0u || (p->capacity && A2 > p->capacity)) return SCE_KERNEL_ERROR_ILLEGAL_SIZE;
-    if (!p->capacity) return msg_pipe_rendezvous(s, p, is_send, is_cb, 0);
+    if (p->capacity && A2 > p->capacity) return SCE_KERNEL_ERROR_ILLEGAL_SIZE;
+    if (p->capacity == 0u && A2 != 0u) return msg_pipe_rendezvous(s, p, is_send, is_cb, 0);
     if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    /* send.expected and receive.expected, "0 length" and "NULL and 0 length": OK (bytes=0), with
+     * and without a buffer. */
+    if (A2 == 0u) return 0u;
 
     uint32_t uid = A0;
     uint32_t buffer = A1;
     uint32_t size = A2;
     uint32_t wait_mode = A3;
-    uint32_t amount = 0u;
-    int direct_wake = 0;
+    int woke = 0;
     if (is_send) p->send_calls++;
     else p->receive_calls++;
 
-    /* pspautotests tests/threads/msgpipe/send.expected, "With interleaved send
-     * waits" (PSP-recorded): a sender that arrives while other senders wait gets
-     * in line behind them, even when the free space would fit its message. */
-    if (!(is_send && msg_pipe_sender_waiting_ahead(p, 0)) &&
-        msg_pipe_transfer_ready(p, is_send, size, wait_mode, &amount)) {
-        uint32_t transfer_rc = msg_pipe_transfer(p, buffer, amount, resultp, is_send, &direct_wake);
-        if (transfer_rc != 0u) return transfer_rc;
-        msg_pipe_wake_after_transfer(p, is_send);
-        if (direct_wake) sched_preempt();
-        return 0u;
+    if (!msg_pipe_waiting_ahead(p, is_send, 0)) {
+        const uint32_t amount = msg_pipe_movable(p, is_send, size, wait_mode);
+        if (amount) {
+            uint32_t transfer_rc = msg_pipe_transfer(p, is_send, buffer, amount, &woke);
+            if (transfer_rc != 0u) return transfer_rc;
+            if (resultp) MEM_W32(resultp, amount);
+            if (woke) sched_preempt();
+            return 0u;
+        }
     }
+    /* Other calls copy to or from this buffer while the thread waits, so it is checked here, as
+     * for a pipe without a buffer. */
+    if (is_send ? !sr_guest_span_readable(buffer, size) : !sr_guest_span_writable(buffer, size))
+        return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
 
     uint64_t end_time = 0u;
     int has_timeout = 0;
@@ -596,68 +620,25 @@ static uint32_t msg_pipe_blocking_common(CpuState *s, int is_send, int is_cb) {
             remaining = (uint32_t)(end_time - now);
         }
 
-        /* Callback code may have completed a transfer while this invocation
-         * was running, when the scheduler could not wake it. Recheck the pipe
-         * before marking this scope parked so that this call cannot miss that
-         * state change and sleep forever without another transfer edge. A
-         * sender still stays in line behind the senders queued before it. */
-        if (!(is_send && msg_pipe_sender_waiting_ahead(p, waiter_scope)) &&
-            msg_pipe_transfer_ready(p, is_send, size, wait_mode, &amount)) {
-            uint32_t transfer_rc = msg_pipe_transfer(p, buffer, amount, resultp, is_send, &direct_wake);
-            if (transfer_rc != 0u) {
-                result = transfer_rc;
+        /* While this call ran callbacks it was not waiting, so nobody served it. Look at the
+         * pipe before it waits (again): what can move now needs no further call. It keeps its
+         * place, and the bytes it had already moved. */
+        MsgPipeWaiter *self = msg_pipe_waiter_by_handle(p, waiter_scope);
+        if (!self) { result = SCE_KERNEL_ERROR_WAIT_DELETE; break; }
+        if (!msg_pipe_waiting_ahead(p, is_send, waiter_scope)) {
+            const uint32_t amount = msg_pipe_movable(p, is_send, size - self->progress, wait_mode);
+            if (amount) {
+                result = msg_pipe_transfer(p, is_send, buffer + self->progress, amount, &woke);
+                if (result == 0u) (void)msg_pipe_waiter_moved(self, amount);
+                (void)sched_wait_take_result(waiter_scope, &result);
                 break;
             }
-            if (toptr) {
-                sched_vtime_refresh();
-                uint64_t now = sched_vtime_us();
-                uint32_t remaining = now < end_time ? (uint32_t)(end_time - now) : 0u;
-                MEM_W32(toptr, remaining);
-            }
-            result = 0u;
-            break;
         }
 
         int timed_out = sched_wait_block(waiter_scope, remaining, has_timeout);
         if (sched_wait_take_result(waiter_scope, &result)) break;
         p = msg_pipe_find(uid);
         if (!p) { result = SCE_KERNEL_ERROR_WAIT_DELETE; break; }
-
-        if (!is_send && p->reservation == waiter_scope) {
-            amount = p->reserved;
-            if (!sr_guest_span_writable(buffer, amount)) {
-                result = SCE_KERNEL_ERROR_ILLEGAL_ADDR;
-                break;
-            }
-            for (uint32_t i = 0; i < amount; i++)
-                MEM_W8(buffer + i, p->data[(p->read_pos + i) % p->capacity]);
-            p->read_pos = (p->read_pos + amount) % p->capacity;
-            p->reserved = 0u;
-            p->reservation = 0;
-            if (resultp) MEM_W32(resultp, amount);
-            if (toptr) {
-                sched_vtime_refresh();
-                uint64_t now = sched_vtime_us();
-                MEM_W32(toptr, now < end_time ? (uint32_t)(end_time - now) : 0u);
-            }
-            result = 0u;
-            break;
-        }
-        if (msg_pipe_transfer_ready(p, is_send, size, wait_mode, &amount)) {
-            uint32_t transfer_rc = msg_pipe_transfer(p, buffer, amount, resultp, is_send, &direct_wake);
-            if (transfer_rc != 0u) {
-                result = transfer_rc;
-                break;
-            }
-            if (toptr) {
-                sched_vtime_refresh();
-                uint64_t now = sched_vtime_us();
-                uint32_t remaining = now < end_time ? (uint32_t)(end_time - now) : 0u;
-                MEM_W32(toptr, remaining);
-            }
-            result = 0u;
-            break;
-        }
 
         if (timed_out) {
             if (toptr) MEM_W32(toptr, 0u);
@@ -676,7 +657,7 @@ static uint32_t msg_pipe_blocking_common(CpuState *s, int is_send, int is_cb) {
     }
     /* All departures detach/reconsider through the same object hook. Only the
      * normal syscall boundary may preempt; owner abandonment never does here. */
-    if (sched_wait_finish(waiter_scope) || direct_wake) sched_preempt();
+    if (sched_wait_finish(waiter_scope) || woke) sched_preempt();
     return result;
 }
 
@@ -702,10 +683,9 @@ static uint32_t h_ReceiveMsgPipeCB(CpuState *s) {
  * already released with a result (TERMINAL) is no longer a waiter. A
  * callback-aware wait whose owner is running callbacks is paused, not
  * waiting: it neither counts nor is cancelled, and resumes waiting when the
- * callbacks return (the PPSSPP pause model; not measured here). A readied
- * waiter has not transferred yet, whereas the PSP serves a waiter directly
- * (docs/HARDWARE_ORACLE.md, PSP-B3-01), so a Cancel or Delete between the
- * wake and the retry still releases it without its bytes. */
+ * callbacks return (the PPSSPP pause model; not measured here). A waiter that
+ * was served has its bytes and its result (TERMINAL), so a Cancel or Delete
+ * before its thread runs no longer touches it. */
 static int msg_pipe_waiter_waiting(const MsgPipeWaiter *waiter) {
     SrWaitState state;
     uint32_t owner;
@@ -748,8 +728,6 @@ static uint32_t h_CancelMsgPipe(CpuState *s) {
     p->read_pos = 0u;
     p->write_pos = 0u;
     p->count = 0u;
-    p->reserved = 0u;
-    p->reservation = 0;
     if (msg_pipe_log_on())
         nk_guest_log("HLE: CancelMsgPipe uid=0x%x name='%s' send=%u receive=%u\n",
                 p->uid, p->name, senders, receivers);
@@ -804,7 +782,7 @@ static uint32_t h_ReferMsgPipeStatus(CpuState *s) {
         info.name[i] = p->name[i];
     info.attr = p->attr;
     info.bufSize = (int32_t)p->capacity;
-    info.freeSize = (int32_t)(p->capacity - p->count - p->reserved);
+    info.freeSize = (int32_t)(p->capacity - p->count);
     info.numSendWaitThreads = (int32_t)senders;
     info.numReceiveWaitThreads = (int32_t)receivers;
     for (uint32_t i = 0; i < write_len; i++)
@@ -888,14 +866,18 @@ static uint32_t mbx_add_waiter(Mbx *m, uint32_t thid, uint32_t out, int at_head)
     return 0u;
 }
 
-/* Attr 0x400 delivers by ascending msgPriority, FIFO among equals; otherwise append. */
+/* Attr 0x400 delivers by ascending msgPriority, FIFO among equals; otherwise append.
+ * SceKernelMsgPacket (PSPSDK pspthreadman.h) holds msgPriority as one unsigned byte at +4 and
+ * three unused bytes after it. pspautotests tests/threads/mbx/poll/poll.expected, "uint16
+ * priority" (PSP-recorded): packets with 0x1510, 0x0510 and 0x1010 there arrive in sending
+ * order, so what the unused bytes hold does not count. */
 static void mbx_enqueue(Mbx *m, uint32_t msg) {
     mbx_reserve_msg(m);
     int pos = m->nmsgs;
     if (m->attr & PSP_MBX_ATTR_PRIORITY) {
-        int32_t pri = (int32_t)MEM_R32(msg + 4);
+        const uint8_t pri = MEM_R8(msg + 4);
         for (int i = 0; i < m->nmsgs; i++) {
-            if (pri < (int32_t)MEM_R32(m->msgs[i] + 4)) { pos = i; break; }
+            if (pri < MEM_R8(m->msgs[i] + 4)) { pos = i; break; }
         }
     }
     for (int j = m->nmsgs; j > pos; j--) m->msgs[j] = m->msgs[j - 1];
@@ -1317,6 +1299,10 @@ static uint32_t h_DeleteSema(CpuState *s) {
  * waiter runs sees the count already taken. Waiters are served in arrival order, or by
  * current priority (arrival order among equals) when the semaphore has attr 0x100; a
  * waiter whose need does not fit is passed over and the next one is tried.
+ * Between signals a FIFO semaphore's queue is strict (pspautotests
+ * tests/threads/semaphores/fifo.expected, PSP-recorded): a thread that arrives while
+ * others wait queues behind them even when its own need fits the count, and is served
+ * once those ahead of it have left (sema_waiting_ahead, sema_serve_head).
  * PPSSPP-derived, not PSP-measured: hrydgard/ppsspp 0697e8bd6f488b891a17e275b3eb5cd5815c96d7,
  * Core/HLE/sceKernelSemaphore.cpp, sceKernelSignalSema and __KernelUnlockSemaForThread.
  * A record is used only while its thread is still blocked on that semaphore
@@ -1336,17 +1322,20 @@ static int sema_waiter_live(const SemaWaiter *w) {
     return w->active && sched_thread_run_status(w->thread, &rs) == 0 &&
            rs.waitType == 3u && rs.waitId == w->sema;
 }
-static void sema_waiter_end(void) {
-    uint32_t self = sched_current_uid();
+/* End one call's record. A thread can have several: a callback of its WaitSemaCB may wait too. */
+static void sema_waiter_end(uint64_t order) {
     for (int i = 0; i < SEMA_WAITER_MAX; i++)
-        if (s_sema_waiters[i].active && s_sema_waiters[i].thread == self) s_sema_waiters[i].active = 0;
+        if (s_sema_waiters[i].active && s_sema_waiters[i].order == order) s_sema_waiters[i].active = 0;
 }
-static void sema_waiter_begin(uint32_t sema, int need) {
-    sema_waiter_end();
+/* *order is the call's place in the queue: 0 before its first block, which gives it one. A
+ * WaitSemaCB that blocks again after its callbacks keeps its place. */
+static void sema_waiter_begin(uint32_t sema, int need, uint64_t *order) {
+    if (*order) sema_waiter_end(*order);
+    else *order = ++s_sema_wait_order;
     for (int pass = 0; pass < 2; pass++) {
         for (int i = 0; i < SEMA_WAITER_MAX; i++)
             if (!s_sema_waiters[i].active) {
-                s_sema_waiters[i] = (SemaWaiter){sema, sched_current_uid(), need, ++s_sema_wait_order, 1};
+                s_sema_waiters[i] = (SemaWaiter){sema, sched_current_uid(), need, *order, 1};
                 return;
             }
         for (int i = 0; i < SEMA_WAITER_MAX; i++)
@@ -1355,8 +1344,26 @@ static void sema_waiter_begin(uint32_t sema, int need) {
     fprintf(stderr, "HLE: semaphore waiter table full; uid=0x%x thread=0x%x not recorded\n",
             sema, sched_current_uid());
 }
-/* Hand m's count to its live waiters in service order. Returns 1 when one was readied. */
-static int sema_hand_over(Sync *m) {
+static int sema_live_waiters(uint32_t sema) {
+    int n = 0;
+    for (int i = 0; i < SEMA_WAITER_MAX; i++)
+        n += s_sema_waiters[i].sema == sema && sema_waiter_live(&s_sema_waiters[i]);
+    return n;
+}
+/* Whether a thread waits on the FIFO semaphore m ahead of the call whose place is `order` (0:
+ * it has none yet, so everyone who waits is ahead). A priority semaphore (attr 0x100) is not
+ * recorded and keeps the count alone as its test. */
+static int sema_waiting_ahead(const Sync *m, uint64_t order) {
+    if (m->attr & PSP_SEMA_ATTR_PRIORITY) return 0;
+    for (int i = 0; i < SEMA_WAITER_MAX; i++) {
+        const SemaWaiter *w = &s_sema_waiters[i];
+        if (w->sema == m->uid && (!order || w->order < order) && sema_waiter_live(w)) return 1;
+    }
+    return 0;
+}
+/* Hand m's count to its live waiters in service order. A waiter whose need does not fit is
+ * passed over, or, with stop_at_first, ends the service. Returns 1 when one was readied. */
+static int sema_hand_over(Sync *m, int stop_at_first) {
     int order[SEMA_WAITER_MAX];
     uint32_t pri[SEMA_WAITER_MAX];
     int n = 0;
@@ -1384,7 +1391,10 @@ static int sema_hand_over(Sync *m) {
     int woke = 0;
     for (int k = 0; k < n && m->count > 0; k++) {
         SemaWaiter *w = &s_sema_waiters[order[k]];
-        if (w->need > m->count) continue;
+        if (w->need > m->count) {
+            if (stop_at_first) break;
+            continue;
+        }
         m->count -= w->need;
         w->active = 0;
         if (!s_sema_handoff_noted) {
@@ -1395,6 +1405,29 @@ static int sema_hand_over(Sync *m) {
         woke |= sched_wake_one_object_waiter_with_result(w->thread, 0u);
     }
     return woke;
+}
+/* A waiter has left semaphore `sema` without its count (timeout, release or termination), so a
+ * thread queued behind it may fit now: fifo.expected gives the second thread its count when the
+ * first one's wait times out. The queue is served up to the first thread that must still wait.
+ * Returns 1 when one was readied; never preempts, since the scheduler calls it too. */
+static int sema_serve_head(uint32_t sema) {
+    Sync *m = sync_find(sema, SYNC_KIND_SEMA);
+    if (!m || m->count <= 0 || (m->attr & PSP_SEMA_ATTR_PRIORITY)) return 0;
+    return sema_hand_over(m, 1);
+}
+static void sema_waiter_left(uint32_t object) { (void)sema_serve_head(object); }
+void sr_hle_sema_release_thread(uint32_t thread_uid) {
+    /* The thread may still read as blocked here; its record is gone, so it holds nobody back. */
+    for (int i = 0; i < SEMA_WAITER_MAX; i++) {
+        if (!s_sema_waiters[i].active || s_sema_waiters[i].thread != thread_uid) continue;
+        s_sema_waiters[i].active = 0;
+        (void)sema_serve_head(s_sema_waiters[i].sema);
+    }
+}
+/* The caller's own wait ended with an error: the same, from its call. */
+static uint32_t sema_wait_left(uint32_t sema, uint32_t result) {
+    if (sema_serve_head(sema)) sched_preempt();
+    return result;
 }
 
 /* Entry contract shared by sceKernelWaitSema and sceKernelWaitSemaCB.
@@ -1516,7 +1549,8 @@ static uint32_t h_WaitSema(CpuState *s) {
      * resumes after the deadline times out instead of starting a fresh full wait. */
     uint64_t wait_end = 0;
     int wait_end_set = 0;
-    while (m->count < need) {
+    uint64_t order = 0;
+    while (m->count < need || sema_waiting_ahead(m, order)) {
         /* Measured (PSP-B3-01): ReferThreadStatus reports sema waits as
          * waitType 3 with waitId = the semaphore UID. */
         sched_set_current_wait_kind(3);
@@ -1532,23 +1566,23 @@ static uint32_t h_WaitSema(CpuState *s) {
                 usec = now >= wait_end ? 0u : (uint32_t)(wait_end - now);
                 if (usec == 0u) {
                     MEM_W32(toptr, 0u);
-                    return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
+                    return sema_wait_left(uid, SCE_KERNEL_ERROR_WAIT_TIMEOUT);
                 }
             }
-            sema_waiter_begin(uid, need);
+            sema_waiter_begin(uid, need, &order);
             const int timed_out = sched_block_on_timeout(uid, usec);
-            sema_waiter_end();
+            sema_waiter_end(order);
             if (timed_out) {
                 /* Measured (PSP-B2-01): an expired timed wait writes the
                  * remaining time (0 at the deadline) to *timeout and answers
                  * WAIT_TIMEOUT. */
                 MEM_W32(toptr, 0u);
-                return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
+                return sema_wait_left(uid, SCE_KERNEL_ERROR_WAIT_TIMEOUT);
             }
         } else {
-            sema_waiter_begin(uid, need);
+            sema_waiter_begin(uid, need, &order);
             sched_block_on(uid);
-            sema_waiter_end();
+            sema_waiter_end(order);
         }
         /* Measured (PSP-B2-01): a cancelled/deleted/released wait answers
          * its wake result instead of resuming into a satisfied count. A
@@ -1558,7 +1592,7 @@ static uint32_t h_WaitSema(CpuState *s) {
             uint32_t woken = 0;
             if (sched_take_wake_result(&woken)) {
                 if (woken == 0u) sema_write_timeout_left(toptr, wait_end_set, wait_end);
-                return woken;
+                return woken ? sema_wait_left(uid, woken) : 0u;
             }
         }
         /* Gone without a wake result: sema_wait_gone above (PPSSPP-derived). */
@@ -1583,10 +1617,25 @@ static uint32_t h_WaitSemaCB(CpuState *s) {
     uint64_t start = sched_vtime_us();
     uint64_t end = start + (toptr ? MEM_R32(toptr) : 0);
     int blocked = 0;
+    uint64_t order = 0;
 
-    while (m->count < need) {
+    /* A pending callback runs first even when the count is there already: pspautotests
+     * tests/threads/callbacks/afterwait.expected, "sceKernelWaitSemaCB (available)"
+     * (PSP-recorded). It may change or delete the semaphore, so look again after it. */
+    if (sr_thread_has_pending_callbacks(sched_current_uid())) {
+        sr_thread_dispatch_callbacks();
+        m = sync_find(uid, SYNC_KIND_SEMA); if (!m) return sema_wait_gone(uid, "sceKernelWaitSemaCB");
+        if ((m->count < need || sema_waiting_ahead(m, order)) && !sched_wait_permitted())
+            return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+        sched_vtime_refresh();
+    }
+    while (m->count < need || sema_waiting_ahead(m, order)) {
         if (sr_thread_has_pending_callbacks(sched_current_uid())) {
+            /* A record that is not live: if the thread ends in a callback, the threads queued
+             * behind this call are served (sr_hle_sema_release_thread). */
+            if (order) sema_waiter_begin(uid, need, &order);
             sr_thread_dispatch_callbacks();
+            if (order) sema_waiter_end(order);
             m = sync_find(uid, SYNC_KIND_SEMA); if (!m) return sema_wait_gone(uid, "sceKernelWaitSemaCB");
             sched_vtime_refresh();
             continue;
@@ -1597,30 +1646,30 @@ static uint32_t h_WaitSemaCB(CpuState *s) {
                 /* Measured (PSP-B2-01): the expired wait reports its
                  * remaining timeout (0), it does not leave the caller's word. */
                 MEM_W32(toptr, 0u);
-                return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
+                return sema_wait_left(uid, SCE_KERNEL_ERROR_WAIT_TIMEOUT);
             }
             uint32_t remaining = (uint32_t)(end - sched_vtime_us());
             MEM_W32(toptr, remaining);
             sched_set_current_cb_wait(1);
             /* Measured (PSP-B3-01): sema CB waits report waitType 3. */
             sched_set_current_wait_kind(3);
-            sema_waiter_begin(uid, need);
+            sema_waiter_begin(uid, need, &order);
             blocked = 1;
             int timed_out = sched_block_on_timeout(uid, remaining);
-            sema_waiter_end();
+            sema_waiter_end(order);
             sched_set_current_cb_wait(0);
             if (timed_out) {
                 /* Measured (PSP-B2-01): same remaining-0 contract after
                  * a real timed block. */
                 MEM_W32(toptr, 0u);
-                return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
+                return sema_wait_left(uid, SCE_KERNEL_ERROR_WAIT_TIMEOUT);
             }
         } else {
             sched_set_current_cb_wait(1);
             sched_set_current_wait_kind(3);
-            sema_waiter_begin(uid, need);
+            sema_waiter_begin(uid, need, &order);
             sched_block_on(uid);
-            sema_waiter_end();
+            sema_waiter_end(order);
             sched_set_current_cb_wait(0);
         }
         /* Measured (PSP-B2-01): a cancelled/deleted/released wait answers
@@ -1630,7 +1679,7 @@ static uint32_t h_WaitSemaCB(CpuState *s) {
             uint32_t woken = 0;
             if (sched_take_wake_result(&woken)) {
                 if (woken == 0u) sema_write_timeout_left(toptr, blocked, end);
-                return woken;
+                return woken ? sema_wait_left(uid, woken) : 0u;
             }
         }
         m = sync_find(uid, SYNC_KIND_SEMA); if (!m) return sema_wait_gone(uid, "sceKernelWaitSemaCB");
@@ -1647,16 +1696,22 @@ static uint32_t h_SignalSema(CpuState *s) {
     int signals = (int)A1;
     int64_t new_count = (int64_t)m->count + signals;
     /* Measured (PSP-B1-01): an overflow past maxCount rejects with
-     * 800201AE and leaves the count unchanged; it does not cap. */
-    if (new_count > m->maxc) return 0x800201aeu;
+     * 800201AE and leaves the count unchanged; it does not cap. Each waiting thread makes
+     * room for one more: pspautotests tests/threads/semaphores/signal.expected, "Same + 2"
+     * (PSP-recorded), signals 2 on count 0, maximum 1 with one thread waiting for 1, answers 0
+     * and wakes it; without a waiter "Other + 1" and "Basic +2" are refused. The count ends at
+     * or below the maximum: a waiter left waiting needs more than what remains, and no need is
+     * above the maximum; with none left, each has taken at least 1. */
+    if (new_count - sema_live_waiters(m->uid) > m->maxc) return 0x800201aeu;
     m->count = (int32_t)(uint32_t)new_count;
-    (void)sema_hand_over(m);
+    (void)sema_hand_over(m, 0);
     sched_preempt();    /* a woken higher-priority waiter runs immediately */
     return 0;
 }
 /* Unchanged behavior: the two literals below are now the same named constants the
  * blocking forms use, so the family cannot drift to two different spellings of
  * one error. sceKernelPollSema has no context gate because it never blocks. */
+static int s_poll_sema_queue_noted;
 static uint32_t h_PollSema(CpuState *s) {
     int need = (int)A1;
     /* pspautotests tests/threads/semaphores/poll.expected: "NULL" id with count 0 answers
@@ -1669,6 +1724,18 @@ static uint32_t h_PollSema(CpuState *s) {
      * satisfy. */
     if (need > m->maxc) return SCE_KERNEL_ERROR_ILLEGAL_COUNT;
     if (m->count < need) return 0x800201adu;   /* SCE_KERNEL_ERROR_SEMA_ZERO */
+    /* A poll does not pass the threads that wait on a FIFO semaphore, as WaitSema does not.
+     * PPSSPP-derived, not PSP-measured (poll.expected polls with a waiter only at count 0):
+     * hrydgard/ppsspp 3bc60270eae3069f13dfbfdb7292a7e1375de6f6,
+     * Core/HLE/sceKernelSemaphore.cpp, sceKernelPollSema; logged once per run. */
+    if (sema_waiting_ahead(m, 0)) {
+        if (!s_poll_sema_queue_noted) {
+            s_poll_sema_queue_noted = 1;
+            fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceKernelPollSema "
+                            "(NID 0x58b1f937) answers SEMA_ZERO while other threads wait\n");
+        }
+        return 0x800201adu;
+    }
     m->count -= need;
     return 0;
 }
@@ -2514,6 +2581,19 @@ static uint32_t h_LockMutex_impl(CpuState *s, int is_cb) {
         return SCE_KERNEL_ERROR_ILLEGAL_COUNT;
 
     uint32_t cur_thid = sched_current_uid();
+
+    /* LockMutexCB of a free mutex runs a pending callback first: pspautotests
+     * tests/threads/callbacks/callbacks.expected, "Lock 0 => 1" (PSP-recorded). A count that is
+     * refused above, or a non-recursive mutex the caller owns ("Lock 1 => 1"), runs none; an
+     * owned recursive mutex is not recorded and runs none here. The callback may take or delete
+     * the mutex, so every check below reads it afresh. */
+    if (is_cb && m->current_count == 0 && sr_thread_has_pending_callbacks(cur_thid)) {
+        sr_thread_dispatch_callbacks();
+        m = mutex_find(uid);
+        if (!m) return SCE_KERNEL_ERROR_WAIT_DELETE;
+        if (m->current_count > 0 && m->lock_thread != cur_thid && !sched_wait_permitted())
+            return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    }
 
     if (m->current_count > 0 && m->lock_thread == cur_thid) {
         if (!(m->attr & PSP_MUTEX_ATTR_ALLOW_RECURSIVE)) {

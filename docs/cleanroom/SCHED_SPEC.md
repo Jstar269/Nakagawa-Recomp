@@ -192,16 +192,20 @@ of its own for a thread.
 
 ### 3.2 Priority selection and preemption
 
-Strict priority wins; equal priority rotates fairly; a sleeping, blocked,
-or dormant thread never wins over a ready one; a running thread that
+Strict priority wins; ready threads of equal priority run first in, first
+out: a thread that becomes ready goes behind them, one that a stronger
+thread interrupted goes on first (PSP-recorded, pspautotests
+`tests/threads/scheduling/readyqueue.expected` and
+`vblankwake.expected`, #5644); a sleeping, blocked, or dormant thread never wins over a ready one; a running thread that
 becomes non-runnable loses the CPU at the next boundary [C5], [C7]. An
 expired timed wait promotes its thread into strict-priority contention
 rather than granting the CPU directly [C5]. Retail firmware's allocator
 mutations assume interrupt suspension also suppresses preemption on the
 single CPU [C1]. The timeslice quantum itself is a project decision
-(internal pacing, not PSP truth); what is normative is fairness (no ready
-thread starves while a lower-or-equal peer spins) and the inert-when-off
-rule from §1 [C1], [C5].
+(internal pacing, not PSP truth): its end is a scheduler boundary, where time
+passes and interrupts are delivered. It is not a turn: a thread that spins
+keeps the CPU from its equals, as on a PSP (#5644), and only a stronger ready
+thread takes over. The inert-when-off rule from §1 is normative [C1], [C5].
 
 ### 3.3 UIDs
 
@@ -568,6 +572,7 @@ rationale, per the reading rule in §0.
 | `sched_thread_set_gp` | §3.1 | Sets the thread's initial `$gp`, which the scheduler installs before the guest entry runs and again when a dormant thread starts. Used for runtime-placed module entry points. Project decision; the register value comes from the loaded image. |
 | `sched_module_range_busy` | §3.1 | Reports whether a READY or RUNNING thread (except `ignored_uid`) has a continuation PC or return address inside `[start, end)`. WAIT threads do not keep a module image alive: PSP-3000 issue #1106 measured that module-owned waiters may remain blocked after unload. Project decision: refusing an executing continuation is a named synthetic safety rule, not measured PSP error behavior. |
 | `sched_set_thread_exit_hook` | §3.1 | Installs the scheduler-owned callback invoked after a thread object is removed. It is used to finish deferred self-stop/unload cleanup after the caller can no longer execute in its module image. Project decision; the callback does not run guest code. |
+| `sched_set_wait_expired_hook` | §3.2 | Installs the HLE step called with the object's uid when a timed object wait expires, before any thread runs. A semaphore or message pipe then serves the threads queued behind the expired one (#5642, #5647). It readies threads and never switches or runs guest code. NULL: not called. Project decision. |
 | `sched_set_watchdog_describers` | §3.1 | Installs the HLE callbacks the watchdog's thread dump uses to name what a stalled thread waits on: a describer for the kernel object behind an object wait (returns 0 when no object has the uid) and a NID namer. NULL leaves the dump with the scheduler's own fields. Diagnostics only; neither callback changes scheduling or runs guest code. Project decision. |
 | `sched_note_import_return` | §3.1 | Records, on the current thread, the import that just returned, its return value, and how many times in a row it returned that value, for the same dump. Diagnostics only; no scheduling decision reads it. Project decision. |
 | `sched_set_ge_timing_hooks` | §3.6 | Installs the HLE GE completion source: a next-deadline query and a service step the scheduler calls from interrupt service once the deadline is reached. NULL hooks leave the scheduler unchanged. The service step runs the waiting finish callbacks first. The deadline query reports a finish callback that waits for interrupts to be resumed as due at once, and a drawing list's completion time only with `SR_GE_TIMING=1`; otherwise it reports nothing. Project decision (issue #1296); the deadline comes from the GE time model in `src/rt/ge.c`, measured on a PSP-3000 with `CASE=ge-timing`. |
