@@ -3284,6 +3284,11 @@ static uint32_t h_NetAdhocPollSocket(CpuState *s) {
 #define MATCH_MAX_CONTEXTS 15
 #define MATCH_MAX_PEERS 16
 #define MATCH_MAX_EVENTS 64
+/* The matching thread reads a packet, or looks for a peer that timed out, only while fewer events
+ * than this wait for the game's callback (#4949). The rest of the queue is for the events of the
+ * game's own calls, at most one ESTABLISHED and one DATA_ACK for each peer, so no event finds the
+ * queue full. Packets not read yet wait in the context's PDP socket, whose limits are a PSP's. */
+#define MATCH_READ_EVENTS (MATCH_MAX_EVENTS - 2 * MATCH_MAX_PEERS)
 #define MATCH_SCRATCH_BYTES 4096u
 #define MATCH_MAX_RXBUFLEN (1024u * 1024u)
 #define MATCH_PKT_PING   0
@@ -3426,9 +3431,10 @@ static MatchPeer *match_add_peer(MatchContext *ctx, const uint8_t mac[6], int st
     return NULL;
 }
 
-/* An event the context cannot queue (its MATCH_MAX_EVENTS queue is full, or its data could not
- * be copied) is lost to the game. It is counted on the context and the first one is logged by
- * the context and the event's number, so a game left waiting for it has a named cause. */
+/* An event the context cannot queue is lost to the game: its data could not be copied, or its
+ * MATCH_MAX_EVENTS queue is full, which MATCH_READ_EVENTS prevents. It is counted on the context
+ * and the first one is logged by the context and the event's number, so a game left waiting for
+ * it has a named cause. */
 static void match_drop_event(MatchContext *ctx, int op, const char *why) {
     if (ctx->ev_dropped++ == 0u) {
         fprintf(stderr, "HLE: sceNetAdhocMatching context %d dropped event %d (%s); the game does "
@@ -3799,7 +3805,22 @@ static void matching_thread_body(CpuState *s, void *arg) {
             }
             ctx->last_ping = now;
         }
-        for (int i = 0; i < MATCH_MAX_PEERS; i++) {
+        int unread = 0; /* packets may still wait in the socket */
+        while (match_pdp_valid(ctx)) {
+            uint8_t smac[6];
+            uint16_t sport = 0u;
+            uint32_t rlen = 0u;
+            if (ctx->ev_count >= MATCH_READ_EVENTS) {
+                unread = 1;
+                break;
+            }
+            if (adhoc_pdp_recv_raw(ctx->pdp_id, smac, &sport, ctx->rxbuf, (uint32_t)ctx->rxbuflen,
+                                   &rlen) != 0u)
+                break;
+            match_handle_packet(ctx, smac, sport, (int)rlen);
+        }
+        /* A peer is silent only once every packet that arrived from it has been read. */
+        for (int i = 0; !unread && ctx->ev_count < MATCH_READ_EVENTS && i < MATCH_MAX_PEERS; i++) {
             MatchPeer *p = &ctx->peers[i];
             if (p->used && p->data_timeout_at && now >= p->data_timeout_at) {
                 p->data_timeout_at = 0u;
@@ -3810,15 +3831,6 @@ static void matching_thread_body(CpuState *s, void *arg) {
                 match_spawn_event(ctx, MATCH_EV_TIMEOUT, p->mac, 0, NULL);
                 p->used = 0;
             }
-        }
-        while (match_pdp_valid(ctx)) {
-            uint8_t smac[6];
-            uint16_t sport = 0u;
-            uint32_t rlen = 0u;
-            if (adhoc_pdp_recv_raw(ctx->pdp_id, smac, &sport, ctx->rxbuf, (uint32_t)ctx->rxbuflen,
-                                   &rlen) != 0u)
-                break;
-            match_handle_packet(ctx, smac, sport, (int)rlen);
         }
         if (ctx->ev_count > 0) {
             MatchEvent ev = ctx->events[ctx->ev_head];

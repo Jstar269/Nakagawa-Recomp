@@ -14468,14 +14468,16 @@ static void test_adhoc_audit_20261117_shim(void) {
     s_adh_p2_net = NULL;
 }
 
-/* ---- Audit 2026-11-17, second unit: AbortSendData ends the aborted send, a full matching event
- * queue reports what it drops, and GetPtpStat counts no pending bytes on a socket with no
+/* ---- Audit 2026-11-17, second unit: AbortSendData ends the aborted send, matching reads no more
+ * packets than its event queue has room for (#4949), and GetPtpStat counts no pending bytes on a socket with no
  * transport. Over the shim, with peer 0 as the matching child. */
 extern uint32_t sr_hle_test_match_events_dropped(void);
 static NkAdhocTransport *s_u02_peer;
 static int s_u02_peer_pdp;
 static uint8_t s_u02_self_mac[6];
 static int s_u02_flood;    /* BULK packets peer 0 sends at the next DATA delivery */
+static int s_u02_slow;     /* the next DATA delivery takes 11 s, past the peer timeout, and peer 0
+                              sends a PING before it ends */
 static int s_u02_events[16];
 static int s_u02_done;
 
@@ -14489,6 +14491,13 @@ static void u02_match_cb_fn(CpuState *cpu) {
         for (int i = 0; i < n; i++)
             (void)s_u02_peer->ops->pdp_send(s_u02_peer, s_u02_peer_pdp, s_u02_self_mac, 0x5102u, pkt,
                                             sizeof(pkt));
+    }
+    if (ev == 11 /* DATA */ && s_u02_slow) {
+        static const uint8_t ping[1] = {0u};
+        s_u02_slow = 0;
+        adh_audit_delay(cpu, 11000000u);
+        (void)s_u02_peer->ops->pdp_send(s_u02_peer, s_u02_peer_pdp, s_u02_self_mac, 0x5102u, ping,
+                                        sizeof(ping));
     }
     cpu->r[2] = 0u;
 }
@@ -14572,10 +14581,9 @@ static void adh_u02_main_fn(CpuState *cpu) {
     adh_audit_delay(cpu, 50000u);
     expect(s_u02_events[12] == 1, "adhoc audit u02: the send after the abort gets its DATA_ACK");
 
-    /* F-995596b0: a full event queue reports each event it cannot hold. 50 DATA packets, what
-     * a PDP socket holds, wait at the first delivery (25 already moved to the socket's queue by
-     * GetPtpStat's pump, 25 in the medium); the first DATA delivery has peer 0 send 32 more, which
-     * meet a queue with 15 free slots. */
+    /* #4949: a burst longer than the event queue loses no event. 50 DATA packets, what a PDP socket
+     * holds, wait at the first delivery (25 already moved to the socket's queue by GetPtpStat's
+     * pump, 25 in the medium); the first DATA delivery has peer 0 send 32 more. */
     const int data0 = s_u02_events[11];
     u02_peer_send_bulk(25);
     MEM_W32(ADH_P2_LEN, 0u);
@@ -14587,9 +14595,21 @@ static void adh_u02_main_fn(CpuState *cpu) {
         const int delivered = s_u02_events[11] - data0;
         const uint32_t dropped = sr_hle_test_match_events_dropped();
         char msg[192];
-        snprintf(msg, sizeof(msg), "adhoc audit u02: 82 DATA events, each delivered or counted as dropped "
+        snprintf(msg, sizeof(msg), "adhoc audit u02: all 82 DATA events are delivered "
                  "(delivered %d, dropped %u)", delivered, dropped);
-        expect(s_u02_flood == 0 && dropped > 0u && delivered + (int)dropped == 82, msg);
+        expect(s_u02_flood == 0 && delivered == 82 && dropped == 0u, msg);
+    }
+
+    /* A callback that outlasts the peer timeout: the PING that arrived meanwhile is read before the
+     * peer is judged silent, so the game gets no TIMEOUT for it. */
+    s_u02_slow = 1;
+    u02_peer_send_bulk(1);
+    for (int w = 0; w < 112; w++) adh_audit_delay(cpu, 100000u); /* 11.2 s: the callback has ended */
+    {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "adhoc audit u02: no TIMEOUT for a peer whose PING waited (TIMEOUT %d)",
+                 s_u02_events[8]);
+        expect(s_u02_slow == 0 && s_u02_events[8] == 0, msg);
     }
 
     /* F-05efa617: once peer 0 has left the group a send waits for its timeout; AbortSendData ends
