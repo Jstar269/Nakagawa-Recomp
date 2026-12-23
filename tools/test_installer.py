@@ -328,6 +328,8 @@ class UninstallRuleTests(unittest.TestCase):
         # RealProbeTests runs UninstallHeading itself; this pins what the page hands it.
         init = self.text[self.text.index("function InitializeUninstall"):]
         self.assertIn("Heading.Caption := UninstallHeading(ExpandConstant('{app}'), UserDataRoot);", init)
+        # Without this a folder named R&D is shown as RD, with the D underlined.
+        self.assertIn("Heading.ShowAccelChar := False;", init)
 
     def test_an_uninstall_while_the_player_runs_changes_nothing(self):
         # Inno's uninstaller does not close programs (measured: a silent uninstall left the locked player behind

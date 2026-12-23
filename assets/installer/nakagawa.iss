@@ -659,6 +659,7 @@ begin
     Heading.AutoSize := False;
     Heading.WordWrap := True;
     Heading.Height := ScaleY(48);
+    Heading.ShowAccelChar := False; { an & in a folder name is shown, not taken as a shortcut key }
     Heading.Caption := UninstallHeading(ExpandConstant('{app}'), UserDataRoot);
     { Two folder names can need more lines than the page has room for: it grows by what is missing. }
     Extra := Heading.AdjustHeight;
