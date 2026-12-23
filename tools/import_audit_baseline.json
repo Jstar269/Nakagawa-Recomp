@@ -357,6 +357,12 @@
     "name": "sceKernelDelaySysClockThreadCB",
     "status": "unreviewed"
   },
+  "0x12748eb9": {
+    "classification": "dedicated",
+    "handler": "h_NetResolverWaitAsync",
+    "name": "sceNetResolverWaitAsync",
+    "status": "partial"
+  },
   "0x132f1eca": {
     "classification": "dedicated",
     "handler": "h_AtracReinit",
@@ -385,6 +391,12 @@
     "classification": "dedicated",
     "handler": "h_AudioOutputPannedBlocking",
     "name": "sceAudioOutputPannedBlocking",
+    "status": "partial"
+  },
+  "0x14c17ef9": {
+    "classification": "dedicated",
+    "handler": "h_NetResolverStartNtoAAsync",
+    "name": "sceNetResolverStartNtoAAsync",
     "status": "partial"
   },
   "0x15540184": {
@@ -506,6 +518,12 @@
     "classification": "dedicated",
     "handler": "h_Mp3LowLevelInit",
     "name": "sceMp3LowLevelInit",
+    "status": "partial"
+  },
+  "0x1bdf5d13": {
+    "classification": "dedicated",
+    "handler": "h_NetInetInetAton",
+    "name": "sceNetInetInetAton",
     "status": "partial"
   },
   "0x1c0d95a6": {
@@ -641,6 +659,12 @@
     "name": "sceMpegQueryStreamOffset",
     "status": "unreviewed"
   },
+  "0x224c5f44": {
+    "classification": "dedicated",
+    "handler": "h_NetResolverStartNtoA",
+    "name": "sceNetResolverStartNtoA",
+    "status": "partial"
+  },
   "0x2255551e": {
     "classification": "controlled_unsupported",
     "handler": "h_ControlledUnsupported",
@@ -672,6 +696,12 @@
     "name": "scePowerVolatileMemLock",
     "status": "partial"
   },
+  "0x244172af": {
+    "classification": "dedicated",
+    "handler": "h_NetResolverCreate",
+    "name": "sceNetResolverCreate",
+    "status": "partial"
+  },
   "0x24ac31eb": {
     "classification": "dedicated",
     "handler": "h_GamedataDialogInit",
@@ -683,6 +713,12 @@
     "handler": "h_ImposeGetLanguageMode",
     "name": "sceImposeGetLanguageMode",
     "status": "unreviewed"
+  },
+  "0x24fe91a1": {
+    "classification": "dedicated",
+    "handler": "h_NetApctlDisconnect",
+    "name": "sceNetApctlDisconnect",
+    "status": "partial"
   },
   "0x267a6dd2": {
     "classification": "dedicated",
@@ -821,6 +857,12 @@
     "handler": "h_PsmfBreak",
     "name": "scePsmfPlayerBreak",
     "status": "unreviewed"
+  },
+  "0x2befdf23": {
+    "classification": "dedicated",
+    "handler": "h_NetApctlGetInfo",
+    "name": "sceNetApctlGetInfo",
+    "status": "partial"
   },
   "0x2c0db9dd": {
     "classification": "dedicated",
@@ -1568,6 +1610,12 @@
     "name": "sceKernelWaitSema",
     "status": "partial"
   },
+  "0x4ee99358": {
+    "classification": "dedicated",
+    "handler": "h_NetResolverPollAsync",
+    "name": "sceNetResolverPollAsync",
+    "status": "partial"
+  },
   "0x4f160bf4": {
     "classification": "dedicated",
     "handler": "h_VideocodecReleaseEDRAM",
@@ -1581,11 +1629,10 @@
     "status": "unreviewed"
   },
   "0x50647530": {
-    "classification": "controlled_unsupported",
-    "handler": "h_ControlledUnsupported",
+    "classification": "dedicated",
+    "handler": "h_NetFreeThreadinfo",
     "name": "sceNetFreeThreadinfo",
-    "refusal_error": "0x80010086",
-    "status": "controlled_unsupported"
+    "status": "partial"
   },
   "0x50a14dfc": {
     "classification": "dedicated",
@@ -1905,6 +1952,12 @@
     "classification": "dedicated",
     "handler": "h_ReferSystemStatus",
     "name": "sceKernelReferSystemStatus",
+    "status": "partial"
+  },
+  "0x629e2fb7": {
+    "classification": "dedicated",
+    "handler": "h_NetResolverStartAtoN",
+    "name": "sceNetResolverStartAtoN",
     "status": "partial"
   },
   "0x6332aa39": {
@@ -2408,6 +2461,12 @@
     "name": "sceMpegAtracDecode",
     "status": "partial"
   },
+  "0x808f6063": {
+    "classification": "dedicated",
+    "handler": "h_NetResolverStop",
+    "name": "sceNetResolverStop",
+    "status": "partial"
+  },
   "0x809ce29b": {
     "classification": "dedicated",
     "handler": "h_ExitDeleteThread",
@@ -2777,6 +2836,12 @@
     "name": "sceNetAdhocDiscoverGetStatus",
     "refusal_error": "0x80010086",
     "status": "controlled_unsupported"
+  },
+  "0x94523e09": {
+    "classification": "dedicated",
+    "handler": "h_NetResolverDelete",
+    "name": "sceNetResolverDelete",
+    "status": "partial"
   },
   "0x946963f3": {
     "classification": "dedicated",
@@ -3215,6 +3280,12 @@
     "name": "sceKernelExitThread",
     "status": "partial"
   },
+  "0xaac09184": {
+    "classification": "dedicated",
+    "handler": "h_NetResolverStartAtoNAsync",
+    "name": "sceNetResolverStartAtoNAsync",
+    "status": "partial"
+  },
   "0xab1abe07": {
     "classification": "dedicated",
     "handler": "h_HttpInit",
@@ -3243,6 +3314,12 @@
     "classification": "dedicated",
     "handler": "h_IoGetstat",
     "name": "sceIoGetstat",
+    "status": "partial"
+  },
+  "0xad6844c6": {
+    "classification": "dedicated",
+    "handler": "h_NetThreadAbort",
+    "name": "sceNetThreadAbort",
     "status": "partial"
   },
   "0xad84d37f": {
@@ -3423,6 +3500,12 @@
     "classification": "dedicated",
     "handler": "h_FreeVpl",
     "name": "sceKernelFreeVpl",
+    "status": "partial"
+  },
+  "0xb75d5b0a": {
+    "classification": "dedicated",
+    "handler": "h_NetInetInetAddr",
+    "name": "sceNetInetInetAddr",
     "status": "partial"
   },
   "0xb7660a23": {
@@ -3835,11 +3918,23 @@
     "refusal_error": "0x80010086",
     "status": "controlled_unsupported"
   },
+  "0xcfb957c6": {
+    "classification": "dedicated",
+    "handler": "h_NetApctlConnect",
+    "name": "sceNetApctlConnect",
+    "status": "partial"
+  },
   "0xd021c0fb": {
     "classification": "dedicated",
     "handler": "h_Mp3Decode",
     "name": "sceMp3Decode",
     "status": "unreviewed"
+  },
+  "0xd0792666": {
+    "classification": "dedicated",
+    "handler": "h_NetInetInetNtop",
+    "name": "sceNetInetInetNtop",
+    "status": "partial"
   },
   "0xd0a56296": {
     "classification": "dedicated",
@@ -3883,6 +3978,12 @@
     "handler": "h_StopModule_Trace",
     "name": "sceKernelStopModule",
     "status": "unreviewed"
+  },
+  "0xd27961c9": {
+    "classification": "dedicated",
+    "handler": "h_NetEtherStrton",
+    "name": "sceNetEtherStrton",
+    "status": "partial"
   },
   "0xd2d615ef": {
     "classification": "dedicated",
@@ -4206,6 +4307,12 @@
     "classification": "dedicated",
     "handler": "h_NetApctlInit",
     "name": "sceNetApctlInit",
+    "status": "partial"
+  },
+  "0xe30b8c19": {
+    "classification": "dedicated",
+    "handler": "h_NetInetInetPton",
+    "name": "sceNetInetInetPton",
     "status": "partial"
   },
   "0xe3eb004c": {

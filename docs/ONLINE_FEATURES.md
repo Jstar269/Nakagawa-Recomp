@@ -467,8 +467,9 @@ default 10000).
     system id (type 2) stops the run, since it would send a program from the game disc to another console
     ([#3365](https://github.com/Jstar269/nakagawa-recomp/issues/3365)).
     The ad hoc game-mode and discovery calls (`sceNetAdhocGameMode*`, `sceNetAdhocDiscover*`) are registered
-    refusals: they return `0x80010086` to the game and log one line naming the call. `sceNetApctlInit`, `Term`,
-    `GetState`, `AddHandler` and `DelHandler` run the access-point library with no access point. `sceHttp` keeps a
+    refusals: they return `0x80010086` to the game and log one line naming the call. `sceNetApctl` runs with no
+    access point: a game can start it, read its state, add handlers and end it, as often as it likes, but its
+    scans stop the run by name. `sceNetResolver` gives out resolvers, and every lookup fails at once. `sceHttp` keeps a
     game's templates, connections and requests as on a PSP; a send fails at the host lookup and nothing is sent.
     `sceSslInit`, `sceHttpsInit` and the calls around them succeed and do nothing, since no connection is ever
     made ([#5679](https://github.com/Jstar269/nakagawa-recomp/issues/5679)). A network import with no

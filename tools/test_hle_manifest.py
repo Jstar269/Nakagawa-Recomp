@@ -2528,8 +2528,7 @@ static uint32_t h_SynthReal(CpuState *s) {
                 "0x0c116e1b": ("sceAtracLowLevelDecode", "0x80630004"),
                 "0x1575d64b": ("sceAtracLowLevelInitDecoder", "0x80630004"),
                 "0x2255551e": ("sceHttpGetNetworkPspError", "0x80010086"),
-                # The net stack's thread and pool bookkeeping and adhoc discovery stop (offline).
-                "0x50647530": ("sceNetFreeThreadinfo", "0x80010086"),
+                # The net stack's pool bookkeeping and adhoc discovery stop (offline).
                 "0xcc393e48": ("sceNetGetMallocStat", "0x80010086"),
                 "0x941b3877": ("sceNetAdhocDiscoverInitStart", "0x80010086"),
                 "0x52de1b97": ("sceNetAdhocDiscoverUpdate", "0x80010086"),

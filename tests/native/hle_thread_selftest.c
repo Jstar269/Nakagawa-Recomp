@@ -12056,11 +12056,11 @@ static int resolver_test_start_inet_stack(void) {
 
 /* #2999: exercise local lifecycle, including the reference-derived initial cell without the
  * prior object operations in the PSP test. Parent and LoadExec reset cases verify runtime scope. */
-static void test_net_resolver_lifecycle_without_network(int stop_at_lookup) {
+static void test_net_resolver_lifecycle_without_network(int stop_at_socket) {
     enum {
         NID_NET_TERM = 0x281928a9u, NID_INET_TERM = 0xa9ed66b9u,
         NID_RESOLVER_INIT = 0xf3370e61u, NID_RESOLVER_TERM = 0x6138194au,
-        NID_RESOLVER_CREATE = 0x244172afu, NID_RESOLVER_LOOKUP = 0x224c5f44u,
+        NID_RESOLVER_CREATE = 0x244172afu, NID_RESOLVER_LOOKUP = 0x224c5f44u, NID_INET_SOCKET = 0x8b7b220fu,
         NID_UNLOAD_NET = 0x64d50c56u,
         NET_COMMON = 1u, NET_INET = 3u,
     };
@@ -12073,11 +12073,12 @@ static void test_net_resolver_lifecycle_without_network(int stop_at_lookup) {
     sr_hle_init();
     const int init_registered = sr_hle_test_is_registered(NID_RESOLVER_INIT);
     const int term_registered = sr_hle_test_is_registered(NID_RESOLVER_TERM);
-    const int lookup_registered = sr_hle_test_is_registered(NID_RESOLVER_LOOKUP);
+    const int socket_registered = sr_hle_test_is_registered(NID_INET_SOCKET);
     expect(init_registered, "Resolver lifecycle registers the Init NID");
     expect(term_registered, "Resolver lifecycle registers the Term NID");
-    expect(!sr_hle_test_is_registered(NID_RESOLVER_CREATE) && !lookup_registered,
-           "Resolver lifecycle leaves object creation and lookup unregistered");
+    expect(sr_hle_test_is_registered(NID_RESOLVER_CREATE) && sr_hle_test_is_registered(NID_RESOLVER_LOOKUP) &&
+               !socket_registered,
+           "Resolver lifecycle registers object creation and lookup, and leaves sockets unregistered (#4323)");
     if (!init_registered || !term_registered) return;
 
     s_fixture_loaded_end = 0x08a00000u;
@@ -12112,11 +12113,11 @@ static void test_net_resolver_lifecycle_without_network(int stop_at_lookup) {
     const int resolver_ready = net_call(NID_RESOLVER_INIT, 0, 0, 0, 0, 0) == 0u;
     expect(resolver_ready && sr_hle_test_net_inited() && sr_hle_test_net_pool_uid() == pool,
            "Resolver lifecycle: initial Init without prior object operations preserves the Net pool");
-    if (stop_at_lookup) {
-        /* Never exercise a lookup if a future change registers this import. */
-        if (inet_ready && resolver_ready && !lookup_registered && s_failures == initial_failures) {
+    if (stop_at_socket) {
+        /* Never exercise a socket if a future change registers this import. */
+        if (inet_ready && resolver_ready && !socket_registered && s_failures == initial_failures) {
             sr_sched_on = 1;
-            (void)net_call(NID_RESOLVER_LOOKUP, 0, 0, 0, 0, 0);
+            (void)net_call(NID_INET_SOCKET, 2u, 2u, 0, 0, 0);
         }
         return;
     }
@@ -12140,9 +12141,9 @@ static void test_net_resolver_lifecycle_without_network(int stop_at_lookup) {
                net_call(NID_RESOLVER_TERM, 0, 0, 0, 0, 0) == 0u &&
                sr_hle_test_net_pool_uid() == pool,
            "Resolver lifecycle: first and repeated Term return zero and leave core Net alive");
-    expect(net_call(NID_RESOLVER_INIT, 0, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
-               sr_hle_test_unmodelled_stops() == stops + 5u,
-           "Resolver lifecycle: the unmeasured re-init order stops by name");
+    expect(net_call(NID_RESOLVER_INIT, 0, 0, 0, 0, 0) == 0u && net_call(NID_RESOLVER_TERM, 0, 0, 0, 0, 0) == 0u &&
+               sr_hle_test_unmodelled_stops() == stops + 4u,
+           "Resolver lifecycle: Init after a Term starts the library again (PPSSPP-derived)");
     expect(net_call(NID_INET_TERM, 0, 0, 0, 0, 0) == 0u &&
                net_call(NID_NET_TERM, 0, 0, 0, 0, 0) == 0u &&
                net_call(NID_UNLOAD_NET, NET_INET, 0, 0, 0, 0) == 0u &&
@@ -12150,11 +12151,10 @@ static void test_net_resolver_lifecycle_without_network(int stop_at_lookup) {
            "Resolver lifecycle: normal Inet and core teardown follows Resolver Term");
     expect(resolver_test_start_inet_stack(), "Resolver lifecycle: the parent Inet stack can start again");
     expect(net_call(NID_RESOLVER_TERM, 0, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
-               sr_hle_test_unmodelled_stops() == stops + 6u,
+               sr_hle_test_unmodelled_stops() == stops + 5u,
            "Resolver lifecycle: repeat Term does not carry into the rebuilt Inet stack");
-    expect(net_call(NID_RESOLVER_INIT, 0, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
-               sr_hle_test_unmodelled_stops() == stops + 7u,
-           "Resolver lifecycle: re-init in a later Inet lifetime stops by name");
+    expect(net_call(NID_RESOLVER_INIT, 0, 0, 0, 0, 0) == 0u && sr_hle_test_unmodelled_stops() == stops + 5u,
+           "Resolver lifecycle: a second try to go online can Init in a later Inet lifetime (PPSSPP-derived)");
     sr_hle_loadexec_reset_guest_state();
     expect(resolver_test_start_inet_stack() &&
                net_call(NID_RESOLVER_INIT, 0, 0, 0, 0, 0) == 0u,
@@ -12201,7 +12201,7 @@ static void test_net_apctl_lifecycle_without_network(void) {
                            sr_hle_test_is_registered(NID_APCTL_ADD) &&
                            sr_hle_test_is_registered(NID_APCTL_DEL);
     expect(registered, "Apctl: Init, Term, AddHandler and DelHandler have production registrations");
-    expect(!sr_hle_test_is_registered(NID_APCTL_GET_INFO), "Apctl: GetInfo stays unregistered (#4323)");
+    expect(sr_hle_test_is_registered(NID_APCTL_GET_INFO), "Apctl: GetInfo has a production registration (#4323)");
     if (!registered) return;
 
     s_fixture_loaded_end = 0x08a00000u;
@@ -12241,8 +12241,9 @@ static void test_net_apctl_lifecycle_without_network(void) {
     expect(net_call(NID_APCTL_TERM, 0, 0, 0, 0, 0) == 0u, "Apctl: Term before first Init returns 0");
     const int get_state = sr_hle_test_is_registered(NID_APCTL_GET_STATE);
     sr_w32(STATE, 0x11223344u);
-    expect(get_state && net_call(NID_APCTL_GET_STATE, STATE, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
-               sr_r32(STATE) == 0x11223344u, "Apctl: GetState before Init stops without writing");
+    expect(get_state && net_call(NID_APCTL_GET_STATE, STATE, 0, 0, 0, 0) == 0x80410a0du &&
+               net_call(NID_APCTL_GET_STATE, 0, 0, 0, 0, 0) == 0x80410a0du && sr_r32(STATE) == 0x11223344u,
+           "Apctl: GetState before Init is 0x80410a0d without writing, as recorded");
     const uint32_t before_init = sr_hle_test_unmodelled_stops();
     memset(log, 0, sizeof(log));
     capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
@@ -12260,6 +12261,21 @@ static void test_net_apctl_lifecycle_without_network(void) {
     expect(get_state && net_call(NID_APCTL_GET_STATE, STATE, 0, 0, 0, 0) == 0u &&
                sr_r32(STATE) == 0u && sr_r32(STATE + 4u) == 0x55667788u,
            "Apctl: GetState returns 0 and writes disconnected state 0");
+    static const uint32_t info_codes[] = { 0u, 1u, 2u, 8u, 10u, 11u, 20u };
+    int info_ok = 1;
+    for (size_t i = 0; i < sizeof info_codes / sizeof info_codes[0]; i++)
+        if (net_call(NID_APCTL_GET_INFO, info_codes[i], STATE, 0, 0, 0) != 0x80410a05u) info_ok = 0;
+    expect(info_ok && sr_r32(STATE) == 0u, "Apctl: GetInfo is 0x80410a05 for every recorded code while disconnected");
+    expect(net_call(NID_APCTL_GET_STATE, 0, 0, 0, 0, 0) == 0x80410a03u, "Apctl: GetState with NULL is 0x80410a03");
+    expect(net_call(0xcfb957c6u, 10u, 0, 0, 0, 0) == 0x80110601u && net_call(0xcfb957c6u, 11u, 0, 0, 0, 0) == 0x80110601u &&
+               net_call(0xcfb957c6u, 100u, 0, 0, 0, 0) == 0x80110601u &&
+               net_call(0xcfb957c6u, 0xffffffffu, 0, 0, 0, 0) == 0x80110602u && net_call(0x24fe91a1u, 0, 0, 0, 0, 0) == 0u,
+           "Apctl: Connect to a profile that cannot exist and Disconnect answer as recorded");
+    const uint32_t connect_stops = sr_hle_test_unmodelled_stops();
+    expect(net_call(0xcfb957c6u, 0, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               net_call(0xcfb957c6u, 1u, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               sr_hle_test_unmodelled_stops() == connect_stops + 2u,
+           "Apctl: Connect to a profile the console may have stops by name");
     expect(get_state && net_call(NID_APCTL_GET_STATE, 0x13ffeu, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED,
            "Apctl: GetState stops for an output crossing the scratchpad end");
     const uint32_t active_stops = sr_hle_test_unmodelled_stops();
@@ -12291,12 +12307,13 @@ static void test_net_apctl_lifecycle_without_network(void) {
                net_call(NID_APCTL_DEL, 99u, 0, 0, 0, 0) == 0x80410a82u &&
                net_call(NID_APCTL_DEL, 2u, 0, 0, 0, 0) == 0x80410a82u,
            "Apctl: ids 100, -1, 99 and 2 return 0x80410a82");
-    expect(net_call(NID_APCTL_TERM, 0, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
-               sr_hle_test_unmodelled_stops() == after_repeat + 1u,
-           "Apctl: Term with handlers still added stops by name");
-    expect(net_call(NID_APCTL_DEL, 1u, 0, 0, 0, 0) == 0u &&
+    expect(net_call(NID_APCTL_TERM, 0, 0, 0, 0, 0) == 0u && net_call(NID_APCTL_INIT, 0x1600u, 0x30u, 0, 0, 0) == 0u &&
+               net_call(NID_APCTL_DEL, 0, 0, 0, 0, 0) == 0x80410a09u && net_call(NID_APCTL_DEL, 1u, 0, 0, 0, 0) == 0x80410a09u &&
+               sr_hle_test_unmodelled_stops() == after_repeat,
+           "Apctl: Term with handlers still added drops them (PPSSPP-derived)");
+    expect(net_call(NID_APCTL_ADD, HANDLER_C, 0, 0, 0, 0) == 0u &&
                net_call(NID_APCTL_ADD, 0, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
-               sr_hle_test_unmodelled_stops() == after_repeat + 2u && net_call(NID_APCTL_DEL, 0, 0, 0, 0, 0) == 0u,
+               sr_hle_test_unmodelled_stops() == after_repeat + 1u && net_call(NID_APCTL_DEL, 0, 0, 0, 0, 0) == 0u,
            "Apctl: a NULL handler with a free id stops by name");
 
     /* net/adhoc/apctlinit: Term, Term again, Init after Term, then the game's teardown. */
@@ -12331,12 +12348,16 @@ static void test_net_apctl_lifecycle_without_network(void) {
                net_call(NID_UNLOAD_NET, NET_COMMON, 0, 0, 0, 0) == 0u,
            "Apctl: the resolver, Inet and core Net tear down after Apctl Term");
     expect(net_call(NID_APCTL_TERM, 0, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
-               sr_hle_test_unmodelled_stops() == after_repeat + 3u,
+               sr_hle_test_unmodelled_stops() == after_repeat + 2u,
            "Apctl: Term after Inet is gone stops by name");
-    expect(resolver_test_start_inet_stack() &&
-               net_call(NID_APCTL_INIT, 0x1000u, 0x20u, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
-               sr_hle_test_unmodelled_stops() == after_repeat + 4u,
-           "Apctl: Init in a later Inet lifetime stops by name (#4323)");
+    /* A second try to go online in the same run (#4323): the libraries start, answer and end again. */
+    expect(resolver_test_start_inet_stack() && net_call(NID_RESOLVER_INIT, 0, 0, 0, 0, 0) == 0u &&
+               net_call(NID_APCTL_INIT, 0x1000u, 0x20u, 0, 0, 0) == 0u &&
+               net_call(NID_APCTL_GET_INFO, 8u, STATE, 0, 0, 0) == 0x80410a05u &&
+               net_call(NID_APCTL_TERM, 0, 0, 0, 0, 0) == 0u && net_call(NID_RESOLVER_TERM, 0, 0, 0, 0, 0) == 0u &&
+               net_call(NID_INET_TERM, 0, 0, 0, 0, 0) == 0u && net_call(NID_NET_TERM, 0, 0, 0, 0, 0) == 0u &&
+               sr_hle_test_unmodelled_stops() == after_repeat + 2u,
+           "Apctl: a second infrastructure attempt in one run starts and ends like the first");
     sr_hle_loadexec_reset_guest_state();
     expect(resolver_test_start_inet_stack() && net_call(NID_APCTL_INIT, 0x1000u, 0x20u, 0, 0, 0) == 0u &&
                net_call(NID_APCTL_ADD, HANDLER_B, 0, 0, 0, 0) == 0u,
@@ -12358,6 +12379,140 @@ static void test_net_apctl_lifecycle_without_network(void) {
     expect(net_call(NID_APCTL_DEL, 1u, 0, 0, 0, 0) == 0x80410a09u &&
                net_call(NID_APCTL_ADD, HANDLER_C, 0, 0, 0, 0) == 1u,
            "Apctl: rejecting an unmapped handler leaves id 1 available");
+    sr_hle_loadexec_reset_guest_state();
+    s_fixture_loaded_end = loaded_end;
+    sr_hle_test_partition_reset();
+}
+
+/* #4323: the resolver's objects and the sceNet and sceNetInet utilities with no access point, against
+ * PSPAutotests tests/net/inet/offline.expected, tests/net/inet/addr.expected and
+ * tests/net/primary/ether.expected (49ed32cd, recorded on a PSP). Each was an import with no handler. */
+static void test_net_offline_utilities(void) {
+    enum {
+        NID_CREATE = 0x244172afu, NID_DELETE = 0x94523e09u, NID_NTOA = 0x224c5f44u, NID_ATON = 0x629e2fb7u,
+        NID_NTOA_ASYNC = 0x14c17ef9u, NID_ATON_ASYNC = 0xaac09184u, NID_POLL = 0x4ee99358u, NID_WAIT = 0x12748eb9u,
+        NID_STOP = 0x808f6063u, NID_RESOLVER_INIT = 0xf3370e61u, NID_RESOLVER_TERM = 0x6138194au,
+        NID_ABORT = 0xad6844c6u, NID_FREE_INFO = 0x50647530u, NID_STRTON = 0xd27961c9u,
+        NID_INET_ADDR = 0xb75d5b0au, NID_INET_ATON = 0x1bdf5d13u, NID_INET_PTON = 0xe30b8c19u, NID_INET_NTOP = 0xd0792666u,
+        RID = 0x08944000u, BUF = 0x08944040u, TEXT = 0x08944100u, OUT = 0x08944180u, EMPTY = 0x089441f0u,
+        FAILED = 0x80410402u, NO_ID = 0x80410408u, NULL_PTR = 0x80410403u,
+    };
+    extern void sr_hle_test_partition_reset(void);
+    const uint32_t loaded_end = s_fixture_loaded_end;
+    reset_fixture();
+    s_fixture_loaded_end = 0x08a00000u;
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    sr_hle_loadexec_reset_guest_state();
+    TCB *thread = fixture_thread(0x33c1u, TH_RUNNING, 32), *ended = fixture_thread(0x33c2u, TH_DORMANT, 32);
+    s_cur = (int)(thread - s_tcb);
+    uint32_t stops = sr_hle_test_unmodelled_stops();
+    expect(net_call(NID_CREATE, RID, BUF, 128u, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               net_call(NID_ABORT, thread->uid, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               sr_hle_test_unmodelled_stops() == stops + 2u,
+           "Net utilities: without core Net the resolver and ThreadAbort stop by name");
+    expect(resolver_test_start_inet_stack(), "Net utilities: the offline Net and Inet start");
+    stops = sr_hle_test_unmodelled_stops();
+    fd_guest_copy(TEXT, "www.ppsspp.org", 15u);
+    sr_w32(EMPTY, 0u);
+
+    /* offline.expected "Resolver" */
+    sr_w32(RID, 0xffffffffu);
+    expect(net_call(NID_CREATE, RID, BUF, 128u, 0, 0) == 0u && sr_r32(RID) < 0x80000000u, "Resolver: Create before Init is 0");
+    uint32_t rid = sr_r32(RID);
+    expect(net_call(NID_NTOA, rid, TEXT, OUT, 1u, 1u) == FAILED && net_call(NID_STOP, rid, 0, 0, 0, 0) == 0x8041040au &&
+               net_call(NID_DELETE, rid, 0, 0, 0, 0) == 0u && net_call(NID_RESOLVER_INIT, 0, 0, 0, 0, 0) == 0u,
+           "Resolver: a lookup, Stop and Delete before Init answer as recorded");
+    expect(net_call(NID_CREATE, 0, BUF, 128u, 0, 0) == NULL_PTR && net_call(NID_CREATE, RID, 0, 0, 0, 0) == NULL_PTR &&
+               net_call(NID_CREATE, RID, BUF, 0, 0, 0) == 0x80410404u,
+           "Resolver: Create refuses a NULL id pointer, a NULL buffer and a buffer of 0 bytes");
+    int twenty = 1;
+    for (int i = 0; i < 20; i++) if (net_call(NID_CREATE, RID, BUF, 1u, 0, 0) != 0u) twenty = 0;
+    for (uint32_t i = 1u; i <= 20u; i++) if (net_call(NID_DELETE, i, 0, 0, 0, 0) != 0u) twenty = 0;
+    expect(twenty && net_call(NID_DELETE, 100u, 0, 0, 0, 0) == NO_ID, "Resolver: twenty at once, and a bad id is refused");
+    (void)net_call(NID_CREATE, RID, BUF, 128u, 0, 0);
+    rid = sr_r32(RID);
+    sr_w32(OUT, 0xccccccccu);
+    char log[2048] = {0};
+    FILE *capture;
+    int saved_fd;
+    const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    const uint32_t lookup = net_call(NID_NTOA, rid, TEXT, OUT, 0, 0);
+    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof log);
+    expect(lookup == FAILED && sr_r32(OUT) == 0xccccccccu && capturing && strstr(log, "sceNetResolverStartNtoA: no network") != NULL,
+           "Resolver: a lookup fails with 0x80410402, writes nothing and is logged");
+    expect(net_call(NID_NTOA, rid, EMPTY, OUT, 1u, 1u) == 0x80410418u && net_call(NID_NTOA, rid, 0, OUT, 1u, 1u) == NULL_PTR &&
+               net_call(NID_NTOA, rid, TEXT, 0, 1u, 1u) == NULL_PTR && net_call(NID_NTOA, 100u, TEXT, OUT, 1u, 1u) == NO_ID &&
+               net_call(NID_ATON, rid, TEXT, OUT, 0, 1u) == FAILED,
+           "Resolver: the empty and NULL names, a bad id and AtoN answer as recorded");
+    sr_w32(OUT, 0x1234u);
+    expect(net_call(NID_NTOA_ASYNC, rid, TEXT, RID, 1u, 1u) == 0u && net_call(NID_NTOA_ASYNC, rid, TEXT, RID, 1u, 1u) == 0x80410409u &&
+               net_call(NID_POLL, rid, OUT, 0, 0, 0) == FAILED && net_call(NID_WAIT, rid, OUT, 0, 0, 0) == 0x8041041au &&
+               net_call(NID_POLL, rid, OUT, 0, 0, 0) == 0x8041041au && net_call(NID_ATON_ASYNC, rid, TEXT, BUF, 64u, 1u) == 0u &&
+               net_call(NID_WAIT, rid, OUT, 0, 0, 0) == FAILED && sr_r32(OUT) == 0x1234u,
+           "Resolver: an asynchronous lookup is collected once and leaves the status word alone");
+    expect(net_call(NID_POLL, 100u, OUT, 0, 0, 0) == NO_ID && net_call(NID_POLL, rid, 0, 0, 0, 0) == 0x80410419u &&
+               net_call(NID_STOP, rid, 0, 0, 0, 0) == 0x8041040au && net_call(NID_STOP, 100u, 0, 0, 0, 0) == NO_ID &&
+               net_call(NID_DELETE, rid, 0, 0, 0, 0) == 0u && net_call(NID_DELETE, rid, 0, 0, 0, 0) == NO_ID,
+           "Resolver: Poll, Stop and Delete errors are the recorded ones");
+    expect(net_call(NID_RESOLVER_TERM, 0, 0, 0, 0, 0) == 0u && net_call(NID_CREATE, RID, BUF, 128u, 0, 0) == 0u,
+           "Resolver: Create after Term is 0");
+
+    /* offline.expected "ThreadAbort / FreeThreadinfo" */
+    expect(net_call(NID_ABORT, thread->uid, 0, 0, 0, 0) == 0u && net_call(NID_ABORT, 0, 0, 0, 0, 0) == 0x80410104u &&
+               net_call(NID_ABORT, 0x1234u, 0, 0, 0, 0) == 0x80410104u && net_call(NID_FREE_INFO, thread->uid, 0, 0, 0, 0) == 0u &&
+               net_call(NID_FREE_INFO, ended->uid, 0, 0, 0, 0) == 0u && net_call(NID_FREE_INFO, 0, 0, 0, 0, 0) == 0x80410104u &&
+               net_call(NID_FREE_INFO, 0x1234u, 0, 0, 0, 0) == 0x80410104u,
+           "Net utilities: ThreadAbort and FreeThreadinfo answer as recorded");
+
+    /* ether.expected and offline.expected "Ether strings" */
+    static const char *const macs[] = { "AB:CD:12:34:65:43", "ab:cd:12:34:65:43", "AB:CD:12:34:65:43:99", "AB CD 12 34 65 43",
+                                        "ABZCDZ12Z34Z65Z43", "AB-CD-12-34-65-43" };
+    static const uint8_t mac[6] = { 0xabu, 0xcdu, 0x12u, 0x34u, 0x65u, 0x43u };
+    for (size_t i = 0; i < sizeof macs / sizeof macs[0]; i++) {
+        fd_guest_copy(TEXT, macs[i], (uint32_t)strlen(macs[i]) + 1u);
+        memset(SR_HOST(OUT), 0xee, 8u);
+        expect(net_call(NID_STRTON, TEXT, OUT, 0, 0, 0) == 0x43u && memcmp(SR_HOST(OUT), mac, 6u) == 0 && MEM_R8(OUT + 6u) == 0xeeu,
+               macs[i]);
+    }
+    expect(net_call(NID_STRTON, 0, OUT, 0, 0, 0) == 0u, "sceNetEtherStrton with a NULL name returns 0");
+
+    /* addr.expected */
+    static const struct { const char *text; uint32_t addr; int aton, pton; } addrs[] = {
+        { "127.0.0.1", 0x0100007fu, 1, 1 }, { "0.0.0.0", 0u, 1, 1 }, { "255.255.255.255", 0xffffffffu, 1, 1 },
+        { "192.168.1.20", 0x1401a8c0u, 1, 1 }, { "1.2.3", 0x03000201u, 1, 0 }, { "1.2", 0x02000001u, 1, 0 },
+        { "16909060", 0x04030201u, 1, 0 }, { "0x7f.1", 0x0100007fu, 1, 0 }, { "0x7f000001", 0x0100007fu, 1, 0 },
+        { "010.0.0.1", 0x01000008u, 1, 0 }, { "256.0.0.1", 0xffffffffu, 0, 0 }, { "1.2.3.4.5", 0xffffffffu, 0, 0 },
+        { "1.2.3.4 ", 0x04030201u, 1, 1 }, { " 1.2.3.4", 0xffffffffu, 0, 0 }, { "1.2.3.", 0xffffffffu, 0, 0 },
+        { "", 0xffffffffu, 0, 0 }, { "abc", 0xffffffffu, 0, 0 }, { "1..2.3", 0xffffffffu, 0, 0 },
+    };
+    for (size_t i = 0; i < sizeof addrs / sizeof addrs[0]; i++) {
+        char what[96];
+        fd_guest_copy(TEXT, addrs[i].text, (uint32_t)strlen(addrs[i].text) + 1u);
+        sr_w32(OUT, 0xccccccccu); sr_w32(OUT + 4u, 0xccccccccu);
+        const uint32_t addr = net_call(NID_INET_ADDR, TEXT, 0, 0, 0, 0);
+        const uint32_t aton = net_call(NID_INET_ATON, TEXT, OUT, 0, 0, 0), pton = net_call(NID_INET_PTON, 2u, TEXT, OUT + 4u, 0, 0);
+        snprintf(what, sizeof what, "addr.expected: '%s' through InetAddr, InetAton and InetPton", addrs[i].text);
+        expect(addr == addrs[i].addr && aton == (uint32_t)addrs[i].aton && pton == (uint32_t)addrs[i].pton &&
+                   sr_r32(OUT) == (aton ? addrs[i].addr : 0xccccccccu) && sr_r32(OUT + 4u) == (pton ? addrs[i].addr : 0xccccccccu),
+               what);
+    }
+    sr_w32(TEXT, 0xffffffffu);
+    expect(net_call(NID_INET_NTOP, 2u, TEXT, OUT, 16u, 0) == OUT && strcmp((const char *)SR_HOST(OUT), "255.255.255.255") == 0,
+           "sceNetInetInetNtop writes 255.255.255.255 into 16 bytes and returns the buffer");
+    expect(sr_hle_test_unmodelled_stops() == stops, "Net utilities: no recorded call stops the run");
+
+    fd_guest_copy(TEXT, "1:2:3:4:5:6", 12u);
+    (void)net_call(NID_STRTON, TEXT, OUT, 0, 0, 0);
+    fd_guest_copy(TEXT, "4294967296", 11u);
+    (void)net_call(NID_INET_ADDR, TEXT, 0, 0, 0, 0);
+    (void)net_call(NID_INET_PTON, 23u, TEXT, OUT, 0, 0);
+    (void)net_call(NID_INET_NTOP, 2u, TEXT, OUT, 8u, 0);
+    (void)net_call(NID_ATON, sr_r32(RID), 0, OUT, 16u, 1u);
+    expect(sr_hle_test_unmodelled_stops() == stops + 5u, "Net utilities: what no recording covers stops by name");
+    sr_hle_loadexec_reset_guest_state();
+    expect(resolver_test_start_inet_stack() && net_call(NID_DELETE, sr_r32(RID), 0, 0, 0, 0) == NO_ID,
+           "Resolver: a new program starts with no resolver");
     sr_hle_loadexec_reset_guest_state();
     s_fixture_loaded_end = loaded_end;
     sr_hle_test_partition_reset();
@@ -84614,7 +84769,7 @@ static int hle_selftest_main(int argc, char **argv) {
         free(g_mem_base);
         return 98;
     }
-    if (argc > 1 && strcmp(argv[1], "--resolver-lookup-stop-child") == 0) {
+    if (argc > 1 && strcmp(argv[1], "--resolver-socket-stop-child") == 0) {
         test_net_resolver_lifecycle_without_network(1);
         free(g_mem_base);
         return 1;
@@ -84873,6 +85028,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sysparam_nickname_from_launcher();
     test_ge_edram_addr_translation();
     test_named_refusals();
+    test_net_offline_utilities();
     test_http_without_network();
     test_net_core_without_network();
     test_net_inet_lifecycle_without_network(0);

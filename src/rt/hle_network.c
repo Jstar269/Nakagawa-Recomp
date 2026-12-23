@@ -102,6 +102,7 @@ typedef enum {
 static NetResolverState s_netresolver_state;
 static int s_netresolver_init_noted;
 static int s_netresolver_duplicate_noted;
+static int s_netresolver_again_noted;
 /* sceNetApctl's lifecycle in the same shape as the resolver's (see h_NetApctlInit). */
 typedef enum {
     NET_APCTL_UNSTARTED,
@@ -221,6 +222,102 @@ static int net_offline_inet_stack_ready(CpuState *s) {
     return s_netinet_inited && !adhocctl_inited() && h_WlanOn(s);
 }
 
+/* ---- Resolver objects with no network (#4323). PSPAutotests
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279, tests/net/inet/offline.expected, recorded on a PSP with the
+ * WLAN switch on and no access point: Create needs no sceNetResolverInit; it takes a buffer of 1 byte or
+ * more (0 bytes 0x80410404, a NULL id pointer or buffer 0x80410403) and gave twenty ids at once. Every
+ * lookup of a name or an address fails at once with 0x80410402 and writes nothing, whatever its time-out
+ * and retry count; an empty name is 0x80410418, a NULL name or address 0x80410403 and an id never given
+ * or deleted 0x80410408. The asynchronous forms return 0, and one Poll or Wait then collects the
+ * 0x80410402, its status word untouched; a second start before that is 0x80410409, and a Poll or Wait
+ * with nothing to collect is 0x8041041a (0x80410419 for a NULL status). Stop with no lookup running is
+ * 0x8041040a.
+ * The recording does not print the ids: they count from 1 here. */
+#define RESOLVER_FAILED 0x80410402u
+#define RESOLVER_INVALID_PTR 0x80410403u
+#define RESOLVER_BAD_ID 0x80410408u
+#define RESOLVER_MAX 32u         /* the PSP's own limit is not measured */
+static struct { int used, pending; } s_resolver[RESOLVER_MAX];
+
+static int resolver_live(uint32_t rid) { return rid >= 1u && rid <= RESOLVER_MAX && s_resolver[rid - 1u].used; }
+
+static uint32_t resolver_no_stack(const char *name) {
+    return hle_unmodelled_stop(name, "outside the disconnected Inet stack with WLAN on (UNMEASURED)");
+}
+
+static uint32_t h_NetResolverCreate(CpuState *s) {
+    static const char name[] = "sceNetResolverCreate";
+    if (!net_offline_inet_stack_ready(s)) return resolver_no_stack(name);
+    if (!A0 || !A1) return RESOLVER_INVALID_PTR;
+    if (A2 == 0u) return 0x80410404u;
+    if ((int32_t)A2 < 0 || !sr_guest_span_writable(A0, 4u) || !sr_guest_span_writable(A1, A2))
+        return hle_unmodelled_stop(name, "with id pointer 0x%08x, buffer 0x%08x and size 0x%x is not measured", A0, A1, A2);
+    for (uint32_t i = 0; i < RESOLVER_MAX; i++) {
+        if (s_resolver[i].used) continue;
+        s_resolver[i].used = 1;
+        s_resolver[i].pending = 0;
+        MEM_W32(A0, i + 1u);
+        return 0u;
+    }
+    return hle_unmodelled_stop(name, "with %u resolvers alive is not measured", (unsigned)RESOLVER_MAX);
+}
+
+static uint32_t h_NetResolverDelete(CpuState *s) {
+    static const char name[] = "sceNetResolverDelete";
+    if (!net_offline_inet_stack_ready(s)) return resolver_no_stack(name);
+    if (!resolver_live(A0)) return RESOLVER_BAD_ID;
+    if (s_resolver[A0 - 1u].pending) return hle_unmodelled_stop(name, "with a lookup not collected is not measured");
+    s_resolver[A0 - 1u].used = 0;
+    return 0u;
+}
+
+/* A lookup by name or address, waiting for the answer or not. No query is made. */
+static uint32_t resolver_lookup(CpuState *s, const char *name, int by_name, int async) {
+    if (!net_offline_inet_stack_ready(s)) return resolver_no_stack(name);
+    if (!resolver_live(A0)) return RESOLVER_BAD_ID;
+    if (s_resolver[A0 - 1u].pending) {
+        if (async) return 0x80410409u;
+        return hle_unmodelled_stop(name, "with a lookup not collected is not measured");
+    }
+    if (by_name && !async && (!A1 || !A2)) return RESOLVER_INVALID_PTR;
+    if (!A1 || !sr_guest_span_readable(A1, by_name ? 1u : 4u) || !A2 || !sr_guest_span_writable(A2, by_name ? 4u : 1u))
+        return hle_unmodelled_stop(name, "with source 0x%08x and output 0x%08x is not measured", A1, A2);
+    if (by_name && MEM_R8(A1) == 0u) {
+        if (async) return hle_unmodelled_stop(name, "with an empty name is not measured");
+        return 0x80410418u;
+    }
+    fprintf(stderr, "HLE: %s: no network, so the lookup fails with 0x80410402; nothing was sent\n", name);
+    if (!async) return RESOLVER_FAILED;
+    s_resolver[A0 - 1u].pending = 1;
+    return 0u;
+}
+static uint32_t h_NetResolverStartNtoA(CpuState *s) { return resolver_lookup(s, "sceNetResolverStartNtoA", 1, 0); }
+static uint32_t h_NetResolverStartAtoN(CpuState *s) { return resolver_lookup(s, "sceNetResolverStartAtoN", 0, 0); }
+static uint32_t h_NetResolverStartNtoAAsync(CpuState *s) { return resolver_lookup(s, "sceNetResolverStartNtoAAsync", 1, 1); }
+static uint32_t h_NetResolverStartAtoNAsync(CpuState *s) { return resolver_lookup(s, "sceNetResolverStartAtoNAsync", 0, 1); }
+
+static uint32_t resolver_collect(CpuState *s, const char *name, int poll) {
+    if (!net_offline_inet_stack_ready(s)) return resolver_no_stack(name);
+    if (!resolver_live(A0)) return RESOLVER_BAD_ID;
+    const int pending = s_resolver[A0 - 1u].pending;
+    if (!A1) {
+        if (poll && !pending) return 0x80410419u;
+        return hle_unmodelled_stop(name, "with a NULL status is measured only for a Poll with nothing to collect");
+    }
+    s_resolver[A0 - 1u].pending = 0;
+    return pending ? RESOLVER_FAILED : 0x8041041au;
+}
+static uint32_t h_NetResolverPollAsync(CpuState *s) { return resolver_collect(s, "sceNetResolverPollAsync", 1); }
+static uint32_t h_NetResolverWaitAsync(CpuState *s) { return resolver_collect(s, "sceNetResolverWaitAsync", 0); }
+
+static uint32_t h_NetResolverStop(CpuState *s) {
+    static const char name[] = "sceNetResolverStop";
+    if (!net_offline_inet_stack_ready(s)) return resolver_no_stack(name);
+    if (!resolver_live(A0)) return RESOLVER_BAD_ID;
+    if (s_resolver[A0 - 1u].pending) return hle_unmodelled_stop(name, "with a lookup not collected is not measured");
+    return 0x8041040au;
+}
+
 /* #4323 measured Resolver first. For Resolver calls while Apctl is active,
  * PPSSPP-derived, not PSP-measured: sceNetResolverInit and
  * sceNetApctlInit each consult only their own initialized flag (3bc60270eae3069f13dfbfdb7292a7e1375de6f6, Core/HLE/sceNet.cpp;
@@ -246,8 +343,13 @@ static uint32_t h_NetResolverInit(CpuState *s) {
         }
         return 0x80000020u;
     }
-    if (s_netresolver_state != NET_RESOLVER_UNSTARTED)
-        return hle_unmodelled_stop("sceNetResolverInit", "after a prior Term (UNMEASURED re-init order)");
+    /* PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655,
+     * Core/HLE/sceNetResolver.cpp, sceNetResolverInit): Init after a Term, in the same or a later Inet
+     * lifetime, starts the library again, as a second try to go online needs (#4323). */
+    if (s_netresolver_state != NET_RESOLVER_UNSTARTED && !s_netresolver_again_noted) {
+        s_netresolver_again_noted = 1;
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceNetResolverInit after a Term returns 0\n");
+    }
     s_netresolver_state = NET_RESOLVER_ACTIVE;
     if (!s_netresolver_init_noted) {
         s_netresolver_init_noted = 1;
@@ -266,6 +368,13 @@ static uint32_t h_NetResolverTerm(CpuState *s) {
         s_netresolver_state == NET_RESOLVER_INET_ENDED)
         return hle_unmodelled_stop("sceNetResolverTerm",
                                    "before a successful Init in this Inet lifetime (UNMEASURED)");
+    /* The recording deletes its resolvers first. PPSSPP-derived, not PSP-measured (sceNetResolverTerm in
+     * the same file): Term drops the ones still there. */
+    for (uint32_t i = 0; i < RESOLVER_MAX; i++) {
+        if (!s_resolver[i].used) continue;
+        memset(s_resolver, 0, sizeof s_resolver);
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceNetResolverTerm drops the resolvers still there\n");
+    }
     s_netresolver_state = NET_RESOLVER_TERMINATED;
     return 0u;
 }
@@ -294,7 +403,8 @@ static uint32_t h_NetResolverTerm(CpuState *s) {
 enum {
     NET_APCTL_NOTE_ARGS, NET_APCTL_NOTE_DUPLICATE, NET_APCTL_NOTE_STACK, NET_APCTL_NOTE_PRIORITY,
     NET_APCTL_NOTE_FULL, NET_APCTL_NOTE_FULL_UNMAPPED,
-    NET_APCTL_NOTE_FREE_ID, NET_APCTL_NOTE_BAD_ID, NET_APCTL_NOTE_COUNT
+    NET_APCTL_NOTE_FREE_ID, NET_APCTL_NOTE_BAD_ID, NET_APCTL_NOTE_AGAIN, NET_APCTL_NOTE_TERM_HANDLERS,
+    NET_APCTL_NOTE_INFO, NET_APCTL_NOTE_CONNECT, NET_APCTL_NOTE_NO_INIT, NET_APCTL_NOTE_COUNT
 };
 static int s_netapctl_noted[NET_APCTL_NOTE_COUNT];
 static void net_apctl_note(int cell, const char *line) {
@@ -320,8 +430,8 @@ static uint32_t h_NetApctlInit(CpuState *s) {
         return 0x80410a01u;
     }
     if (s_netapctl_state == NET_APCTL_INET_ENDED)
-        return hle_unmodelled_stop("sceNetApctlInit", "in a later Inet lifetime than its Term "
-                                   "(UNMEASURED re-init order)");
+        net_apctl_note(NET_APCTL_NOTE_AGAIN, "PPSSPP-derived, not PSP-measured: sceNetApctlInit in a later Inet "
+                                             "lifetime than its Term");
     if (stack_size == 0x1600u && (priority == 0x07u || priority == 0x78u)) {
         net_apctl_note(NET_APCTL_NOTE_PRIORITY, "sceNetApctlInit: invalid priority returns 0x80020193");
         return 0x80020193u;
@@ -348,10 +458,14 @@ static uint32_t h_NetApctlTerm(CpuState *s) {
     if (s_netapctl_state == NET_APCTL_INET_ENDED)
         return hle_unmodelled_stop("sceNetApctlTerm", "before a successful Init in this Inet lifetime "
                                    "(UNMEASURED)");
-    for (uint32_t id = 0; id < NET_APCTL_HANDLER_MAX; id++)
-        if (s_netapctl_handler[id])
-            return hle_unmodelled_stop("sceNetApctlTerm", "with handler %u still added (UNMEASURED: "
-                                       "the recording deletes its handlers first)", (unsigned)id);
+    /* The recordings delete their handlers first. PPSSPP-derived, not PSP-measured (NetApctl_Term in the
+     * same file): Term drops the ones still added. */
+    for (uint32_t id = 0; id < NET_APCTL_HANDLER_MAX; id++) {
+        if (!s_netapctl_handler[id]) continue;
+        s_netapctl_handler[id] = 0u;
+        net_apctl_note(NET_APCTL_NOTE_TERM_HANDLERS, "PPSSPP-derived, not PSP-measured: sceNetApctlTerm drops the "
+                                                     "handlers still added");
+    }
     s_netapctl_state = NET_APCTL_TERMINATED;
     return 0u;
 }
@@ -365,9 +479,17 @@ static int net_apctl_mapped(uint32_t addr, uint32_t width) {
            phys - 0x00010000u <= 0x4000u - width;
 }
 
+/* sceNetApctlGetState(int *state). PSPAutotests tests/net/adhoc/apctlinit.expected (49ed32cd, recorded on a
+ * PSP): 0x80410a0d before sceNetInetInit, before Init and after Term, nothing written, a NULL output
+ * included; a NULL output after Init is 0x80410a03. */
 static uint32_t h_NetApctlGetState(CpuState *s) {
+    if (s_netlib.inited && hle_utility_inet_modules_loaded() && h_WlanOn(s) && s_netapctl_state != NET_APCTL_ACTIVE) {
+        net_apctl_note(NET_APCTL_NOTE_NO_INIT, "sceNetApctlGetState before sceNetApctlInit returns 0x80410a0d");
+        return 0x80410a0du;
+    }
     if (!net_offline_inet_stack_ready(s) || s_netapctl_state != NET_APCTL_ACTIVE)
         return hle_unmodelled_stop("sceNetApctlGetState", "outside an initialized sceNetApctl (UNMEASURED)");
+    if (!A0) return 0x80410a03u;
     if (!net_apctl_mapped(A0, 4u) || !sr_guest_span_writable(A0, 4u))
         return hle_unmodelled_stop("sceNetApctlGetState", "with output 0x%08x (UNMEASURED)", A0);
     MEM_W32(A0, 0u); /* disconnected */
@@ -421,6 +543,167 @@ static uint32_t h_NetApctlDelHandler(CpuState *s) {
     }
     s_netapctl_handler[id] = 0u;
     return 0u;
+}
+
+static int adhoc_online_mode(void);
+/* sceNetApctlGetInfo(code, info): while disconnected 0x80410a05 for every code, nothing written.
+ * PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP) has codes 0, 1, 2, 8, 10,
+ * 11 and 20; the others take the same answer, since it says that there is no connection to describe. */
+static uint32_t h_NetApctlGetInfo(CpuState *s) {
+    if (!net_offline_inet_stack_ready(s) || s_netapctl_state != NET_APCTL_ACTIVE)
+        return hle_unmodelled_stop("sceNetApctlGetInfo", "outside an initialized sceNetApctl (UNMEASURED)");
+    net_apctl_note(NET_APCTL_NOTE_INFO, "sceNetApctlGetInfo: no access point, so every code returns 0x80410a05");
+    return 0x80410a05u;
+}
+
+/* sceNetApctlConnect(profile) and sceNetApctlDisconnect(void), in the same recording: a profile the
+ * console cannot have (10, 11, 100) is 0x80110601 and -1 is 0x80110602, with no event; Disconnect while
+ * disconnected is 0. Profile 0 starts to connect on a PSP and 1 to 9 depend on what its owner saved, so
+ * those stop the run by name. */
+static uint32_t h_NetApctlConnect(CpuState *s) {
+    if (!net_offline_inet_stack_ready(s) || s_netapctl_state != NET_APCTL_ACTIVE)
+        return hle_unmodelled_stop("sceNetApctlConnect", "outside an initialized sceNetApctl (UNMEASURED)");
+    if (A0 != 0xffffffffu && (A0 < 10u || A0 > 100u))
+        return hle_unmodelled_stop("sceNetApctlConnect", "to profile %d is not measured", (int)A0);
+    net_apctl_note(NET_APCTL_NOTE_CONNECT, "sceNetApctlConnect: no such profile returns 0x80110601 or 0x80110602");
+    return A0 == 0xffffffffu ? 0x80110602u : 0x80110601u;
+}
+
+static uint32_t h_NetApctlDisconnect(CpuState *s) {
+    if (!net_offline_inet_stack_ready(s) || s_netapctl_state != NET_APCTL_ACTIVE)
+        return hle_unmodelled_stop("sceNetApctlDisconnect", "outside an initialized sceNetApctl (UNMEASURED)");
+    return 0u;
+}
+
+/* sceNetThreadAbort(thid) and sceNetFreeThreadinfo(thid), in the same recording: 0 for the current thread
+ * and, for FreeThreadinfo, an ended one; 0 and an unknown id are 0x80410104. An abort ends a socket call a
+ * thread waits in; no call modelled here waits offline, so there is nothing to end. With ad hoc play on
+ * one can, and an abort then stops the run by name. */
+static void net_thread_match(uint32_t uid, void *ctx) {
+    uint32_t *wanted = (uint32_t *)ctx;
+    if (uid == *wanted) *wanted = 0u;
+}
+static uint32_t net_thread_call(CpuState *s, const char *name, int abort_wait) {
+    if (!s_netlib.inited) return hle_unmodelled_stop(name, "before sceNetInit is not measured");
+    if (abort_wait && adhoc_online_mode()) return hle_unmodelled_stop(name, "with ad hoc play on is not modelled");
+    uint32_t wanted = A0;
+    if (!wanted) return 0x80410104u;
+    (void)sched_visit_threadman_ids(SR_TMID_THREAD, net_thread_match, &wanted);
+    return wanted ? 0x80410104u : 0u;
+}
+static uint32_t h_NetThreadAbort(CpuState *s) { return net_thread_call(s, "sceNetThreadAbort", 1); }
+static uint32_t h_NetFreeThreadinfo(CpuState *s) { return net_thread_call(s, "sceNetFreeThreadinfo", 0); }
+
+/* sceNetEtherStrton(const char *name, unsigned char *mac). PSPAutotests tests/net/primary/ether.expected
+ * and tests/net/inet/offline.expected (49ed32cd, recorded on a PSP): six pairs of hex digits, one other
+ * character between two pairs whatever it is, the rest ignored; the last byte is returned, and a NULL name
+ * returns 0 and writes nothing. For any other text the PSP writes bytes that follow from what lies behind
+ * the string, so it stops the run by name, as an unwritable output does. */
+static int net_hex_digit(uint32_t c) {
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    c |= 0x20u;
+    return c >= 'a' && c <= 'f' ? (int)(c - 'a') + 10 : -1;
+}
+static uint32_t h_NetEtherStrton(CpuState *s) {
+    static const char name[] = "sceNetEtherStrton";
+    uint8_t mac[6];
+    if (!A0) return 0u;
+    if (!A1 || !sr_guest_span_writable(A1, 6u))
+        return hle_unmodelled_stop(name, "with an unwritable output 0x%08x is not measured", A1);
+    for (uint32_t i = 0; i < 6u; i++) {
+        int digit[2] = { -1, -1 };
+        for (uint32_t j = 0; j < 2u && sr_guest_span_readable(A0 + 3u * i + j, 1u); j++) {
+            digit[j] = net_hex_digit(MEM_R8(A0 + 3u * i + j));
+            if (digit[j] < 0) break;
+        }
+        const int joined = i == 5u || (sr_guest_span_readable(A0 + 3u * i + 2u, 1u) && MEM_R8(A0 + 3u * i + 2u) != 0u);
+        if (digit[0] < 0 || digit[1] < 0 || !joined)
+            return hle_unmodelled_stop(name, "with text that is not six pairs of hex digits is not modelled");
+        mac[i] = (uint8_t)(digit[0] * 16 + digit[1]);
+    }
+    for (uint32_t i = 0; i < 6u; i++) MEM_W8(A1 + i, mac[i]);
+    return mac[5];
+}
+
+/* The address text calls of sceNetInet, which need no network: InetAddr(text), InetAton(text, addr),
+ * InetPton(family, text, addr) and InetNtop(family, addr, text, size), family 2 only. PSPAutotests
+ * tests/net/inet/addr.expected (49ed32cd, recorded on a PSP), 18 texts: InetAddr and InetAton take one to
+ * four parts, each decimal, octal (0) or hex (0x), the last filling the bytes that are left; InetPton
+ * takes four decimal parts without a leading 0; all three allow a space behind. A failure is -1, 0 and 0
+ * with nothing written. A part past 32 bits, another family, and an InetNtop buffer that is too small
+ * (their error is read with sceNetInetGetErrno, which has no handler) stop the run by name. */
+enum { INET_TEXT_BAD, INET_TEXT_OK, INET_TEXT_UNMEASURED };
+static int inet_parse(const char *text, int strict, uint32_t *out) {
+    uint32_t part[4] = { 0 };
+    int count = 0;
+    for (;;) {
+        unsigned base = 10u;
+        if (*text < '0' || *text > '9' || count == 4) return INET_TEXT_BAD;
+        if (*text == '0' && text[1] >= '0' && text[1] <= '9') base = 8u;
+        else if (*text == '0' && (text[1] | 0x20) == 'x') { base = 16u; text += 2; }
+        if (strict && base != 10u) return INET_TEXT_BAD;
+        uint64_t value = 0;
+        int digits = 0;
+        for (int digit; (digit = net_hex_digit((uint8_t)*text)) >= 0; text++, digits++) {
+            if ((unsigned)digit >= base) return INET_TEXT_BAD;
+            value = value * base + (unsigned)digit;
+            if (value > UINT32_MAX) return INET_TEXT_UNMEASURED;
+        }
+        if (!digits) return INET_TEXT_BAD;
+        part[count++] = (uint32_t)value;
+        if (*text != '.') break;
+        text++;
+    }
+    if (*text && *text != ' ') return INET_TEXT_BAD;
+    if (strict && count != 4) return INET_TEXT_BAD;
+    uint32_t address = 0;
+    for (int i = 0; i < count - 1; i++) {
+        if (part[i] > 255u) return INET_TEXT_BAD;
+        address |= part[i] << (24 - 8 * i);
+    }
+    if ((uint64_t)part[count - 1] >> (8 * (5 - count))) return INET_TEXT_BAD;
+    address |= part[count - 1];
+    *out = (address >> 24) | ((address >> 8) & 0xff00u) | ((address << 8) & 0xff0000u) | (address << 24);
+    return INET_TEXT_OK;
+}
+/* 1 and the address, 0 for a text that is no address, or -1 after a named stop, whose result is *stop. */
+static int inet_text(const char *name, uint32_t addr, int strict, uint32_t *out, uint32_t *stop) {
+    char text[64];
+    const int parsed = guest_cstr(addr, text, sizeof text) ? inet_parse(text, strict, out) : INET_TEXT_UNMEASURED;
+    if (parsed != INET_TEXT_UNMEASURED) return parsed == INET_TEXT_OK;
+    *stop = hle_unmodelled_stop(name, "with an unreadable, long or overflowing text 0x%08x is not measured", addr);
+    return -1;
+}
+static uint32_t h_NetInetInetAddr(CpuState *s) {
+    uint32_t address, stop;
+    const int ok = inet_text("sceNetInetInetAddr", A0, 0, &address, &stop);
+    return ok < 0 ? stop : ok ? address : 0xffffffffu;
+}
+static uint32_t inet_text_to(const char *name, uint32_t text, uint32_t out, int strict) {
+    uint32_t address, stop;
+    if (!out || !sr_guest_span_writable(out, 4u))
+        return hle_unmodelled_stop(name, "with an unwritable output 0x%08x is not measured", out);
+    const int ok = inet_text(name, text, strict, &address, &stop);
+    if (ok < 0) return stop;
+    if (ok) MEM_W32(out, address);
+    return (uint32_t)ok;
+}
+static uint32_t h_NetInetInetAton(CpuState *s) { return inet_text_to("sceNetInetInetAton", A0, A1, 0); }
+static uint32_t h_NetInetInetPton(CpuState *s) {
+    if (A0 != 2u) return hle_unmodelled_stop("sceNetInetInetPton", "with family %u needs sceNetInetGetErrno", A0);
+    return inet_text_to("sceNetInetInetPton", A1, A2, 1);
+}
+static uint32_t h_NetInetInetNtop(CpuState *s) {
+    static const char name[] = "sceNetInetInetNtop";
+    char text[16];
+    if (A0 != 2u || !A1 || !sr_guest_span_readable(A1, 4u))
+        return hle_unmodelled_stop(name, "with family %u and address 0x%08x is not modelled", A0, A1);
+    const uint32_t n = (uint32_t)snprintf(text, sizeof text, "%u.%u.%u.%u", MEM_R8(A1), MEM_R8(A1 + 1u),
+                                          MEM_R8(A1 + 2u), MEM_R8(A1 + 3u)) + 1u;
+    if (!A2 || A3 < n || !sr_guest_span_writable(A2, n))
+        return hle_unmodelled_stop(name, "with buffer 0x%08x of size %u is not modelled", A2, A3);
+    for (uint32_t i = 0; i < n; i++) MEM_W8(A2 + i, (uint8_t)text[i]);
+    return A2;
 }
 
 /* ---- sceNetAdhocctl on a console alone (#1139 phase 1a). The ad hoc control library is a state
@@ -4639,6 +4922,7 @@ void hle_net_reset(void) {
     s_netinet_inited = 0;
     s_netresolver_state = NET_RESOLVER_UNSTARTED;
     s_netapctl_state = NET_APCTL_UNSTARTED;
+    memset(s_resolver, 0, sizeof s_resolver);
     memset(s_netapctl_handler, 0, sizeof(s_netapctl_handler));
     adhoc_close_sockets_and_matching();
     adhoc_release_transport();
@@ -4706,10 +4990,28 @@ void hle_register_unregistered_import_network_1(void) {
     sr_hle_register(0xb3edd0ecu, "sceNetApctlTerm", h_NetApctlTerm);
     sr_hle_register(0x8abadd51u, "sceNetApctlAddHandler", h_NetApctlAddHandler);
     sr_hle_register(0x5963991bu, "sceNetApctlDelHandler", h_NetApctlDelHandler);
-    /* The net stack's thread and memory bookkeeping, and ad hoc discovery, which has no peers to
+    sr_hle_register(0x2befdf23u, "sceNetApctlGetInfo", h_NetApctlGetInfo);
+    sr_hle_register(0xcfb957c6u, "sceNetApctlConnect", h_NetApctlConnect);
+    sr_hle_register(0x24fe91a1u, "sceNetApctlDisconnect", h_NetApctlDisconnect);
+    sr_hle_register(0x244172afu, "sceNetResolverCreate", h_NetResolverCreate);
+    sr_hle_register(0x94523e09u, "sceNetResolverDelete", h_NetResolverDelete);
+    sr_hle_register(0x224c5f44u, "sceNetResolverStartNtoA", h_NetResolverStartNtoA);
+    sr_hle_register(0x629e2fb7u, "sceNetResolverStartAtoN", h_NetResolverStartAtoN);
+    sr_hle_register(0x14c17ef9u, "sceNetResolverStartNtoAAsync", h_NetResolverStartNtoAAsync);
+    sr_hle_register(0xaac09184u, "sceNetResolverStartAtoNAsync", h_NetResolverStartAtoNAsync);
+    sr_hle_register(0x4ee99358u, "sceNetResolverPollAsync", h_NetResolverPollAsync);
+    sr_hle_register(0x12748eb9u, "sceNetResolverWaitAsync", h_NetResolverWaitAsync);
+    sr_hle_register(0x808f6063u, "sceNetResolverStop", h_NetResolverStop);
+    sr_hle_register(0xad6844c6u, "sceNetThreadAbort", h_NetThreadAbort);
+    sr_hle_register(0x50647530u, "sceNetFreeThreadinfo", h_NetFreeThreadinfo);
+    sr_hle_register(0xd27961c9u, "sceNetEtherStrton", h_NetEtherStrton);
+    sr_hle_register(0xb75d5b0au, "sceNetInetInetAddr", h_NetInetInetAddr);
+    sr_hle_register(0x1bdf5d13u, "sceNetInetInetAton", h_NetInetInetAton);
+    sr_hle_register(0xe30b8c19u, "sceNetInetInetPton", h_NetInetInetPton);
+    sr_hle_register(0xd0792666u, "sceNetInetInetNtop", h_NetInetInetNtop);
+    /* The net stack's memory bookkeeping, and ad hoc discovery, which has no peers to
      * find, stay refused with the offline network code 0x80010086 (SCE_KERNEL_ERROR_ERRNO_
      * FUNCTION_NOT_SUPPORTED): their answers with no network are not modelled yet. */
-    sr_hle_register_unsupported(0x50647530u, "sceNetFreeThreadinfo", 0x80010086u);
     sr_hle_register_unsupported(0xcc393e48u, "sceNetGetMallocStat", 0x80010086u);
     sr_hle_register_unsupported(0x941b3877u, "sceNetAdhocDiscoverInitStart", 0x80010086u);
     sr_hle_register_unsupported(0x52de1b97u, "sceNetAdhocDiscoverUpdate", 0x80010086u);

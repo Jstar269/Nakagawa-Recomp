@@ -46,13 +46,13 @@ names #341 on every entry and only shrinks: reviewing a handler retires its entr
 <!-- BEGIN GENERATED HLE STATUS CENSUS -->
 ### HLE Semantic Status Census
 
-Registered NIDs: **785** (dedicated **745**, fake_success **3**, controlled_unsupported **37**).
-Semantic handler census: **720** handlers across **33** API families, covering **752** handler-associated NID registrations.
+Registered NIDs: **803** (dedicated **764**, fake_success **3**, controlled_unsupported **36**).
+Semantic handler census: **739** handlers across **33** API families, covering **771** handler-associated NID registrations.
 
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
 | `complete` | 14 | 25 |
-| `partial` | 493 | 506 |
+| `partial` | 512 | 525 |
 | `compatibility` | 1 | 1 |
 | `controlled_unsupported` | 3 | 7 |
 | `unreviewed` | 209 | 213 |
@@ -78,7 +78,7 @@ Semantic handler census: **720** handlers across **33** API families, covering *
 | `sceMp3` | 0 | 2 | 0 | 0 | 20 | 22 | 22 |
 | `sceMpeg` | 0 | 12 | 0 | 2 | 26 | 40 | 40 |
 | `sceMpegbase` | 0 | 6 | 0 | 0 | 0 | 6 | 6 |
-| `sceNet` | 0 | 53 | 0 | 0 | 13 | 66 | 66 |
+| `sceNet` | 0 | 72 | 0 | 0 | 13 | 85 | 85 |
 | `sceNp` | 0 | 4 | 0 | 0 | 0 | 4 | 4 |
 | `sceOpen` | 0 | 0 | 0 | 0 | 1 | 1 | 1 |
 | `scePower` | 0 | 19 | 0 | 0 | 0 | 19 | 24 |
@@ -92,7 +92,7 @@ Semantic handler census: **720** handlers across **33** API families, covering *
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
 | `sceWlan` | 0 | 1 | 0 | 0 | 1 | 2 | 3 |
-| **Total** | **14** | **493** | **1** | **3** | **209** | **720** | **752** |
+| **Total** | **14** | **512** | **1** | **3** | **209** | **739** | **771** |
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -1620,34 +1620,71 @@ Semantic handler census: **720** handlers across **33** API families, covering *
   - Evidence: PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): the same callback gets ids 0 and 1. After deleting id 1 a distinct callback gets 1, then a third returns 0x80410a0f
   - Evidence: PSPAutotests tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected capture): with Apctl initialized and disconnected, a first and a second handler get ids; with those two added, the second function again and NULL return 0x80410a0f; a freed id is given again
   - Evidence: PPSSPP Core/HLE/sceNet.cpp:sceNetApctlAddHandler and NetApctl_AddHandler (3bc60270eae3069f13dfbfdb7292a7e1375de6f6): two handlers for a game, checked first, and the lowest free id from 0
+- **`h_NetApctlConnect`** (`sceNet`): `sceNetApctlConnect` (0xcfb957c6)
+  - Limitation: recorded for profiles 10, 11, 100 and -1, and applied to 10 to 100; no connection is ever made; profiles 0 to 9 and any other stop by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
 - **`h_NetApctlDelHandler`** (`sceNet`): `sceNetApctlDelHandler` (0x5963991b)
   - Limitation: 0x80410a82 for ids from 2 up other than 2, 99, 100 and -1 is PPSSPP-derived. Each modelled error logs once. Calls outside initialized Apctl stop by name
   - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
   - Evidence: PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): ids 2 and 99 return 0x80410a82. Deleting the duplicate registration succeeds
   - Evidence: PSPAutotests tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected capture): DelHandler of an added id returns 0, again on the freed id 0x80410a09, and ids 100 and -1 return 0x80410a82
   - Evidence: PPSSPP Core/HLE/sceNet.cpp:sceNetApctlDelHandler (3bc60270eae3069f13dfbfdb7292a7e1375de6f6): every id from the two-handler limit up returns 0x80410a82
+- **`h_NetApctlDisconnect`** (`sceNet`): `sceNetApctlDisconnect` (0x24fe91a1)
+  - Limitation: 0 while disconnected (recorded), which is the only state here; a call before Init stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
+- **`h_NetApctlGetInfo`** (`sceNet`): `sceNetApctlGetInfo` (0x2befdf23)
+  - Limitation: 0x80410a05 while disconnected, recorded for codes 0, 1, 2, 8, 10, 11 and 20 and applied to the others; a call before Init stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
 - **`h_NetApctlGetState`** (`sceNet`): `sceNetApctlGetState` (0x5deac81b)
-  - Limitation: only initialized, disconnected Apctl with WLAN on. Unsupported ordering or an invalid output span stops by name
+  - Limitation: disconnected with WLAN on. 0x80410a0d before Init and after Term, NULL output included, and 0x80410a03 for NULL after Init are recorded (PSPAutotests tests/net/adhoc/apctlinit.expected, 49ed32cd). A call before core Net or the modules are ready, or an invalid output span, stops by name
   - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
   - Evidence: PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): GetState returns 0 and writes state 0
 - **`h_NetApctlInit`** (`sceNet`): `sceNetApctlInit` (0xe2f91f9b)
-  - Limitation: disconnected Inet with WLAN on only. No thread is created. The smallest successful stack is unknown. Other successes above 0x200 within priorities 0x08-0x77 are PPSSPP-derived and log once. Unsupported arguments, later Inet lifetimes and Inet Term while active stop by name
+  - Limitation: disconnected Inet with WLAN on only. No thread is created. The smallest successful stack is unknown. Other successes above 0x200 within priorities 0x08-0x77 are PPSSPP-derived and log once. Init in a later Inet lifetime is PPSSPP-derived and logs once. Unsupported arguments and Inet Term while active stop by name
   - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
   - Evidence: PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): with stack 0x1600 priorities 0x08, 0x30 and 0x77 succeed, 0x07 and 0x78 return 0x80020193. At priority 0x30 stacks 0x1ff and 0x200 return 0x80410a0e
   - Evidence: PSPAutotests tests/net/adhoc/apctlinit and tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected captures): after Net and Inet setup with no access point, sceNetApctlInit(0x1600, 0x30) returns 0, again 0x80410a01, and Init after Term 0 in the same Inet lifetime
   - Evidence: PPSSPP Core/HLE/sceNet.cpp:sceNetApctlInit (3bc60270eae3069f13dfbfdb7292a7e1375de6f6): Init consults only the initialized flag, whatever its stack size and priority
 - **`h_NetApctlTerm`** (`sceNet`): `sceNetApctlTerm` (0xb3edd0ec)
-  - Limitation: disconnected Inet with WLAN on only. Term with handlers still added or in a later Inet lifetime stops by name. LoadExec resets Apctl and its handlers
+  - Limitation: disconnected Inet with WLAN on only. Term with handlers still added drops them, which is PPSSPP-derived and logs once. Term in a later Inet lifetime stops by name. LoadExec resets Apctl and its handlers
   - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
   - Evidence: PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): Term before the first Init returns 0
   - Evidence: PSPAutotests tests/net/adhoc/apctlinit and tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected captures): Term after Init returns 0 and Term again returns 0, with no handler left added
 - **`h_NetEtherNtostr`** (`sceNet`): `sceNetEtherNtostr` (0x89360950)
   - Limitation: formats a readable six-byte MAC address into the bounded 18-byte lowercase text form without a network stack and returns the text address; the return value (PPSSPP treats the call as void), invalid pointer precedence and the complete text domain are not hardware measured
   - Evidence: tests/native/hle_thread_selftest.c:test_named_refusals
+- **`h_NetEtherStrton`** (`sceNet`): `sceNetEtherStrton` (0xd27961c9)
+  - Limitation: six pairs of hex digits with one character between them; other text, for which the PSP writes bytes read past the string, stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
+  - Evidence: PSPAutotests tests/net/primary/ether.expected (49ed32cd, recorded on a PSP)
+- **`h_NetFreeThreadinfo`** (`sceNet`): `sceNetFreeThreadinfo` (0x50647530)
+  - Limitation: 0 for a live or ended thread and 0x80410104 for an unknown id (recorded); there is no per-thread network state to free
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
 - **`h_NetGetLocalEtherAddr`** (`sceNet`): `sceNetGetLocalEtherAddr` (0x0bf0a3ae)
   - Limitation: always 0x80410180, because no ad hoc group and no access point connection ever starts with no network; the address a PSP returns once one has started is not modelled; the answer before sceNetInit is UNMEASURED
   - Evidence: tests/native/hle_thread_selftest.c:test_net_core_without_network
   - Evidence: PSPAutotests tests/net (70e72391, recorded on a PSP): 0x80410180 with the buffer untouched before, during and after sceNetApctlInit (net/adhoc/apctlinit) and before an ad hoc group (net/adhoc/adhocctl, net/adhoc/pdp)
+- **`h_NetInetInetAddr`** (`sceNet`): `sceNetInetInetAddr` (0xb75d5b0a)
+  - Limitation: the 18 recorded texts and their rule; a part past 32 bits or an unreadable text stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/addr.expected (49ed32cd, recorded on a PSP)
+- **`h_NetInetInetAton`** (`sceNet`): `sceNetInetInetAton` (0x1bdf5d13)
+  - Limitation: the 18 recorded texts and their rule; a part past 32 bits or an unreadable text stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/addr.expected (49ed32cd, recorded on a PSP)
+- **`h_NetInetInetNtop`** (`sceNet`): `sceNetInetInetNtop` (0xd0792666)
+  - Limitation: family 2 only; another family or a buffer that is too small stops by name, because its error is read with sceNetInetGetErrno, which has no handler
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/addr.expected (49ed32cd, recorded on a PSP)
+- **`h_NetInetInetPton`** (`sceNet`): `sceNetInetInetPton` (0xe30b8c19)
+  - Limitation: family 2 only; another family stops by name, because its error is read with sceNetInetGetErrno, which has no handler
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/addr.expected (49ed32cd, recorded on a PSP)
 - **`h_NetInetInit`** (`sceNet`): `sceNetInetInit` (0x17943399)
   - Limitation: models only Inet lifecycle state after core Net and both COMMON and INET modules are ready; duplicate Init and unmet setup stop by name; guest pool and thread effects beyond core Net are unmeasured, and sockets, access-point control, DNS, and host transport are not enabled
   - Evidence: tests/native/hle_thread_selftest.c:test_net_inet_lifecycle_without_network
@@ -1660,19 +1697,59 @@ Semantic handler census: **720** handlers across **33** API families, covering *
   - Limitation: the library's state and its pool (from the user partition) only: no network stack, no socket and no host network API; the SceNetCallout and SceNetNetintr threads are not created; the PSP results were recorded with the WLAN switch on, and with the console profile's switch off sceNetInit still returns 0 (UNMEASURED; PPSSPP does not consult the switch either); the pool-size and priority codes, the pool's placement and the Init failure codes follow PPSSPP (a behaviour reference, UNMEASURED); a second Init without Term starts over with one pool, but checks its arguments before releasing the first pool, unlike PPSSPP (the PSP's order is UNMEASURED); a pool size whose 256-byte rounding passes 4 GB is refused with NO_MEMORY; core re-Init while Inet is active stops by name
   - Evidence: tests/native/hle_thread_selftest.c:test_net_core_without_network
   - Evidence: PSPAutotests tests/net (70e72391, recorded on a PSP): sceNetInit(0x20000, 0x20, 0x1000, 0x20, 0x1000) returns 0 in every net test with no access point connected, and again after sceNetTerm (net/adhoc/socketids)
+- **`h_NetResolverCreate`** (`sceNet`): `sceNetResolverCreate` (0x244172af)
+  - Limitation: only the disconnected Inet stack with WLAN on; any other state stops by name; ids count from 1 here, which the recording does not print; the 33rd live resolver stops
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
+- **`h_NetResolverDelete`** (`sceNet`): `sceNetResolverDelete` (0x94523e09)
+  - Limitation: only the disconnected Inet stack with WLAN on; any other state stops by name; with an asynchronous lookup not collected it stops
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
 - **`h_NetResolverInit`** (`sceNet`): `sceNetResolverInit` (0xf3370e61)
-  - Limitation: tracks only lifecycle in the disconnected Inet stack with WLAN on; first Init without prior object operations is PPSSPP-derived and logs once; unsupported ordering stops by name; resolver objects, DNS and host transport remain outside the handler
+  - Limitation: tracks only lifecycle in the disconnected Inet stack with WLAN on; first Init without prior object operations, and Init after a Term in the same or a later Inet lifetime, are PPSSPP-derived and each logs once; Init outside that stack stops by name
   - Evidence: tests/native/hle_thread_selftest.c:test_net_resolver_lifecycle_without_network
   - Evidence: PSPAutotests tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected capture): after normal Net/Inet setup, AP Term and a preceding resolver Create/lookup/Stop/Delete, first Init returns 0 and duplicate Init returns 0x80000020
   - Evidence: PPSSPP Core/HLE/sceNetResolver.cpp:sceNetResolverInit (cdf563b85c42c275ec2835a0883f48d63a9c9406): Init consults only the initialized flag; equivalence of Init without prior resolver object operations is reference-derived
+- **`h_NetResolverPollAsync`** (`sceNet`): `sceNetResolverPollAsync` (0x4ee99358)
+  - Limitation: only the disconnected Inet stack with WLAN on; any other state stops by name; a NULL status is recorded only with nothing to collect and stops otherwise
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
+- **`h_NetResolverStartAtoN`** (`sceNet`): `sceNetResolverStartAtoN` (0x629e2fb7)
+  - Limitation: only the disconnected Inet stack with WLAN on; any other state stops by name; every lookup fails with 0x80410402 and is logged; NULL pointers stop
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
+- **`h_NetResolverStartAtoNAsync`** (`sceNet`): `sceNetResolverStartAtoNAsync` (0xaac09184)
+  - Limitation: only the disconnected Inet stack with WLAN on; any other state stops by name; the failure is ready at once; NULL pointers stop
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
+- **`h_NetResolverStartNtoA`** (`sceNet`): `sceNetResolverStartNtoA` (0x224c5f44)
+  - Limitation: only the disconnected Inet stack with WLAN on; any other state stops by name; every lookup fails with 0x80410402 and is logged; no query is made
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
+- **`h_NetResolverStartNtoAAsync`** (`sceNet`): `sceNetResolverStartNtoAAsync` (0x14c17ef9)
+  - Limitation: only the disconnected Inet stack with WLAN on; any other state stops by name; the failure is ready at once; an empty or NULL name stops
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
+- **`h_NetResolverStop`** (`sceNet`): `sceNetResolverStop` (0x808f6063)
+  - Limitation: only the disconnected Inet stack with WLAN on; any other state stops by name; no lookup is ever running, so 0x8041040a; with an asynchronous lookup not collected it stops
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
 - **`h_NetResolverTerm`** (`sceNet`): `sceNetResolverTerm` (0x6138194a)
   - Limitation: clears active Resolver and permits repeated Term in the same disconnected Inet lifetime with WLAN on; Term without successful Init in this lifetime stops by name; LoadExec resets the lifecycle state
   - Evidence: tests/native/hle_thread_selftest.c:test_net_resolver_lifecycle_without_network
   - Evidence: PSPAutotests tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected capture): first and repeated Resolver Term return 0 after Init and deletion of the resolver objects
+- **`h_NetResolverWaitAsync`** (`sceNet`): `sceNetResolverWaitAsync` (0x12748eb9)
+  - Limitation: only the disconnected Inet stack with WLAN on; any other state stops by name; never waits, because a failed lookup is ready at once; a NULL status stops
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
 - **`h_NetTerm`** (`sceNet`): `sceNetTerm` (0x281928a9)
   - Limitation: frees the pool and clears the library state; sceNetTerm before sceNetInit returns 0 as PPSSPP does (UNMEASURED); core Term while Inet is active stops by name
   - Evidence: tests/native/hle_thread_selftest.c:test_net_core_without_network
   - Evidence: PSPAutotests tests/net (70e72391, recorded on a PSP): sceNetTerm returns 0 after sceNetInit (net/adhoc/apctl, apctlinit, loopback)
+- **`h_NetThreadAbort`** (`sceNet`): `sceNetThreadAbort` (0xad6844c6)
+  - Limitation: offline only: no call modelled here waits, so an abort of a live thread returns 0 and ends nothing; with ad hoc play on it stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
 - **`h_NpDrmClearLicenseeKey`** (`sceNp`): `sceNpDrmClearLicenseeKey` (0x9b745542)
   - Limitation: forgets the recorded key and returns 0; not hardware measured
 - **`h_NpDrmEdataGetDataSize`** (`sceNp`): `sceNpDrmEdataGetDataSize` (0x219ef5cc)

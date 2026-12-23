@@ -721,7 +721,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected capture): after normal Net/Inet setup, AP Term and a preceding resolver Create/lookup/Stop/Delete, first Init returns 0 and duplicate Init returns 0x80000020",
             "PPSSPP Core/HLE/sceNetResolver.cpp:sceNetResolverInit (cdf563b85c42c275ec2835a0883f48d63a9c9406): Init consults only the initialized flag; equivalence of Init without prior resolver object operations is reference-derived",
         ],
-        "limitation": "tracks only lifecycle in the disconnected Inet stack with WLAN on; first Init without prior object operations is PPSSPP-derived and logs once; unsupported ordering stops by name; resolver objects, DNS and host transport remain outside the handler",
+        "limitation": "tracks only lifecycle in the disconnected Inet stack with WLAN on; first Init without prior object operations, and Init after a Term in the same or a later Inet lifetime, are PPSSPP-derived and each logs once; Init outside that stack stops by name",
     },
     "h_NetResolverTerm": {
         "status": "partial",
@@ -731,6 +731,159 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "clears active Resolver and permits repeated Term in the same disconnected Inet lifetime with WLAN on; Term without successful Init in this lifetime stops by name; LoadExec resets the lifecycle state",
     },
+    "h_NetResolverCreate": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "only the disconnected Inet stack with WLAN on; any other state stops by name; ids count from 1 here, which the recording does not print; the 33rd live resolver stops",
+    },
+    "h_NetResolverDelete": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "only the disconnected Inet stack with WLAN on; any other state stops by name; with an asynchronous lookup not collected it stops",
+    },
+    "h_NetResolverStartNtoA": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "only the disconnected Inet stack with WLAN on; any other state stops by name; every lookup fails with 0x80410402 and is logged; no query is made",
+    },
+    "h_NetResolverStartAtoN": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "only the disconnected Inet stack with WLAN on; any other state stops by name; every lookup fails with 0x80410402 and is logged; NULL pointers stop",
+    },
+    "h_NetResolverStartNtoAAsync": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "only the disconnected Inet stack with WLAN on; any other state stops by name; the failure is ready at once; an empty or NULL name stops",
+    },
+    "h_NetResolverStartAtoNAsync": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "only the disconnected Inet stack with WLAN on; any other state stops by name; the failure is ready at once; NULL pointers stop",
+    },
+    "h_NetResolverPollAsync": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "only the disconnected Inet stack with WLAN on; any other state stops by name; a NULL status is recorded only with nothing to collect and stops otherwise",
+    },
+    "h_NetResolverWaitAsync": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "only the disconnected Inet stack with WLAN on; any other state stops by name; never waits, because a failed lookup is ready at once; a NULL status stops",
+    },
+    "h_NetResolverStop": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "only the disconnected Inet stack with WLAN on; any other state stops by name; no lookup is ever running, so 0x8041040a; with an asynchronous lookup not collected it stops",
+    },
+    "h_NetApctlGetInfo": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network",
+            "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "0x80410a05 while disconnected, recorded for codes 0, 1, 2, 8, 10, 11 and 20 and applied to the others; a call before Init stops by name",
+    },
+    "h_NetApctlConnect": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network",
+            "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "recorded for profiles 10, 11, 100 and -1, and applied to 10 to 100; no connection is ever made; profiles 0 to 9 and any other stop by name",
+    },
+    "h_NetApctlDisconnect": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network",
+            "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "0 while disconnected (recorded), which is the only state here; a call before Init stops by name",
+    },
+    "h_NetThreadAbort": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only: no call modelled here waits, so an abort of a live thread returns 0 and ends nothing; with ad hoc play on it stops by name",
+    },
+    "h_NetFreeThreadinfo": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "0 for a live or ended thread and 0x80410104 for an unknown id (recorded); there is no per-thread network state to free",
+    },
+    "h_NetEtherStrton": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
+            "PSPAutotests tests/net/primary/ether.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "six pairs of hex digits with one character between them; other text, for which the PSP writes bytes read past the string, stops by name",
+    },
+    "h_NetInetInetAddr": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/addr.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "the 18 recorded texts and their rule; a part past 32 bits or an unreadable text stops by name",
+    },
+    "h_NetInetInetAton": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/addr.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "the 18 recorded texts and their rule; a part past 32 bits or an unreadable text stops by name",
+    },
+    "h_NetInetInetPton": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/addr.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "family 2 only; another family stops by name, because its error is read with sceNetInetGetErrno, which has no handler",
+    },
+    "h_NetInetInetNtop": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/addr.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "family 2 only; another family or a buffer that is too small stops by name, because its error is read with sceNetInetGetErrno, which has no handler",
+    },
     "h_NetApctlInit": {
         "status": "partial",
         "evidence": [
@@ -739,7 +892,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/net/adhoc/apctlinit and tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected captures): after Net and Inet setup with no access point, sceNetApctlInit(0x1600, 0x30) returns 0, again 0x80410a01, and Init after Term 0 in the same Inet lifetime",
             "PPSSPP Core/HLE/sceNet.cpp:sceNetApctlInit (3bc60270eae3069f13dfbfdb7292a7e1375de6f6): Init consults only the initialized flag, whatever its stack size and priority",
         ],
-        "limitation": "disconnected Inet with WLAN on only. No thread is created. The smallest successful stack is unknown. Other successes above 0x200 within priorities 0x08-0x77 are PPSSPP-derived and log once. Unsupported arguments, later Inet lifetimes and Inet Term while active stop by name",
+        "limitation": "disconnected Inet with WLAN on only. No thread is created. The smallest successful stack is unknown. Other successes above 0x200 within priorities 0x08-0x77 are PPSSPP-derived and log once. Init in a later Inet lifetime is PPSSPP-derived and logs once. Unsupported arguments and Inet Term while active stop by name",
     },
     "h_NetApctlTerm": {
         "status": "partial",
@@ -748,7 +901,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): Term before the first Init returns 0",
             "PSPAutotests tests/net/adhoc/apctlinit and tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected captures): Term after Init returns 0 and Term again returns 0, with no handler left added",
         ],
-        "limitation": "disconnected Inet with WLAN on only. Term with handlers still added or in a later Inet lifetime stops by name. LoadExec resets Apctl and its handlers",
+        "limitation": "disconnected Inet with WLAN on only. Term with handlers still added drops them, which is PPSSPP-derived and logs once. Term in a later Inet lifetime stops by name. LoadExec resets Apctl and its handlers",
     },
     "h_NetApctlGetState": {
         "status": "partial",
@@ -756,7 +909,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network",
             "PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): GetState returns 0 and writes state 0",
         ],
-        "limitation": "only initialized, disconnected Apctl with WLAN on. Unsupported ordering or an invalid output span stops by name",
+        "limitation": "disconnected with WLAN on. 0x80410a0d before Init and after Term, NULL output included, and 0x80410a03 for NULL after Init are recorded (PSPAutotests tests/net/adhoc/apctlinit.expected, 49ed32cd). A call before core Net or the modules are ready, or an invalid output span, stops by name",
     },
     "h_NetApctlAddHandler": {
         "status": "partial",
