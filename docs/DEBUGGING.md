@@ -1865,8 +1865,8 @@ its own host coroutine, and a thread waiting in an import or at a loop back-edge
 native frames that its `CpuState` does not describe. So save states start as a verified
 deterministic replay (stage 1, below): a state is the run's own input from boot, and loading it
 replays the run under `SR_DETERMINISTIC_CLOCK=1` and checks the guest state before going live.
-Direct states and fast rewind need the runtime to resume a thread at a guest PC with no host
-frames, which is tracked in #2172; the stages are in
+Direct states resume a thread at a guest PC with no host frames; the first ones exist behind a
+developer switch (below), and the rest, with fast rewind, is tracked in #2172; the stages are in
 [the design on #2146](https://github.com/Jstar269/nakagawa-recomp/issues/2146#issuecomment-7285067811).
 
 ##### Saving and loading (stage 1, opt-in)
@@ -1935,6 +1935,42 @@ What stage 1 does not do, by design or not yet:
   checkpoint before its save frame.
 - One slot per disc, no in-game load key, no launcher switch and no rewind. The key is in the
   SDL3/Vulkan window only.
+
+##### Direct states (developer switch)
+
+`SR_DIRECT_STATE=1` makes the same variables save and load the running guest itself: loading replays
+nothing. It is a developer switch for programs that stay inside what a direct state holds today, which
+is little more than threads, the display, the GE's software renderer and the pad. The player does not
+offer it, and a program that opens a file, plays sound or creates a semaphore is refused by name. The
+program must be translated with resume points:
+
+```bash
+make CC=gcc display-smoke-direct-state    # the project's own guest: save, load, compare, every refusal
+```
+
+For a program of your own, add `CODEGEN_USER_ARGS=--state-resume` to its `make all` command, then:
+
+```powershell
+$env:SR_DETERMINISTIC_CLOCK = "1"
+$env:SR_DIRECT_STATE = "1"
+$env:SR_SAVESTATE_DIR = "<your private states folder>"   # F2 writes <disc ID>-direct.nkstate there
+# later, a new run of the same executable:
+$env:SR_LOADSTATE = "<your private states folder>\<disc ID>-direct.nkstate"
+```
+
+| Line on stderr | Meaning |
+| --- | --- |
+| `DIRECTSTATE_SAVED frame=<f> asked=<f> bytes=<n> threads=<n> path=<file>` | saved, at the first point after the request where every thread could be described |
+| `DIRECTSTATE_REFUSED reason=missing-exporter ... detail=<import>` | the program has called that import, and no segment holds the state behind it; the same for the Vulkan GE renderer, Ace Mode, a timing package and an input script. The run goes on; nothing is written |
+| `DIRECTSTATE_REFUSED reason=not-quiet ... detail=<why>` | for 60 VBLANKs some thread was where its host frames cannot be described, or a display list was in flight |
+| `DIRECTSTATE_REFUSED reason=not-reached ... detail=<why>` | the run ended before a frame `SR_SAVESTATE_AT` names |
+| `DIRECTSTATE_REFUSED reason=<name> frame=start ...` | exit 1 before the guest runs: `no-resume-points`, `clock-not-deterministic`, `no-runtime-identity`, or stale-code detection is on |
+| `DIRECTSTATE_LOADED frame=<f> bytes=<n> threads=<n>` | every segment was checked, loaded and saved back to the same bytes, and the guest goes on from that frame |
+| `DIRECTSTATE_LOAD_REFUSED reason=<name> detail=<why>` | exit 1 before the guest runs: another executable, runtime build, `CpuState` ABI or disc, another setting that decides guest results (the clock's, `SR_GE_TIMING`, or a GE bisecting switch such as `SR_NO2DZ`), a changed byte, or a value no run saves |
+
+A direct state holds guest memory, only its pages that are not all zero, so it is private like any
+state. It does not hold the Memory Stick. `docs/ARCHITECTURE.md`, "What a direct state has to hold",
+lists every piece of state, where it is and what happens to it.
 
 `tests/native/nkstate_selftest.c` (`mingw32-make nkstate-selftest`) saves its synthetic decoder at
 frame 12, plays on to frame 24, loads the state in a fresh process and plays on again: both end in

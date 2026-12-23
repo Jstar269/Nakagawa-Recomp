@@ -946,18 +946,29 @@ continuation.
 | Field | Meaning |
 | --- | --- |
 | `body` | The entry address of the generated body the frame runs in. One guest PC can sit in several bodies, so the PC alone does not name it. |
-| `pc`, `kind` | The resume point. `SR_RESUME_POINT_CALL`: the frame is inside a direct call and continues at the call's return PC once the frame above returns. `SR_RESUME_POINT_YIELD`: the body is parked at a loop edge's yield and continues at the edge's target. `SR_RESUME_POINT_ENTRY`: it is parked at its entry yield and runs from its first instruction. One PC can be two points with two continuations (a loop head that is also a call's return PC), so the kind is part of the key. |
+| `pc`, `kind` | The resume point. `SR_RESUME_POINT_CALL`: the frame is inside a direct call and continues at the call's return PC once the frame above returns. `SR_RESUME_POINT_YIELD`: the body is parked at a loop edge's yield and continues at the edge's target. `SR_RESUME_POINT_ENTRY`: it is parked at its entry yield and runs from its first instruction. `SR_RESUME_POINT_IMPORT`: the frame is an import's stub, the thread waits inside the import, and `pc` is the import's NID. One PC can be two points with two continuations (a loop head that is also a call's return PC), so the kind is part of the key. |
 | `sp` | The body's entry `$sp`, its `_sp_entry`: the one C local a callable body keeps across statements. |
 
-Every frame but the innermost is a call point; the innermost is a parked point. The live `$ra` is
-not part of it, as at a `dispatch_call`.
+Every frame but the innermost is a call point; the innermost is a parked point or an import point.
+The live `$ra` is not part of it, as at a `dispatch_call`.
+
+**A thread inside an import.** Most threads of a real program are switched out in a blocking import,
+under `sr_syscall` and a handler. Those frames are rebuilt only where nothing of them is left but an
+answer: the handler's last act is a wait whose result the scheduler already keeps for the thread
+(`TCB.park_wait`, `sched_finish_parked_wait`). Today that is `sceDisplayWaitVblankStart`,
+`sceDisplayWaitVblank` and `sceKernelDelayThread` (`import_continues` in `src/rt/state_direct.c`);
+every other import is refused by name. The innermost call record must have entered the import's own
+stub, which is checked by its first guest word, `jr $ra`: finishing the import then finishes the
+body. No generated code is entered or changed for this point. After the resumed call point, the
+runtime finishes the import as `sr_syscall` would have (`sr_hle_import_finish_restored`) and the
+call's own tail runs. A wait added to that list needs its handler read to the end: one that loops,
+writes guest memory or reads host state after its wait has a continuation that is not data yet.
 
 A frame list means something only to the generated code that wrote it: it names bodies and
 points in them, and another build has other bodies. `sr_resume_validate` checks structure, not
-origin, so the binding is the state file's. An `nkstate` file has a field for the SHA-256 of the
-generated code and refuses another build as `executable-identity` before any loader runs. No
-capture fills that field for a state yet; the one that does has to hash the generated code that
-is running. The frame lists
+origin, so the binding is the state file's. An `nkstate` file names the executable it was written by
+and refuses another build as `executable-identity` before any loader runs. A direct state fills that
+field with the digest of the running executable, which contains the generated code. The frame lists
 travel only in that file, in its `FRMS` segment (`nkstate_frames_save`, `nkstate_frames_load`),
 whose version (`NKSTATE_FRAMES_VERSION`) changes with what a frame holds. `nkstate-selftest` loads
 a state with that segment under its own identity and requires `executable-identity` under another,
@@ -1011,7 +1022,8 @@ form this contract was proved in, not the form it keeps. The pass has to read ba
 write, and there are things it cannot do at all: flush a promoted register at a point, reach an
 LLVM body, or give a call a point when the emitter put a flow check after it. The emitters know
 each of these by construction. The points therefore move into the emitters, for the entry, the
-loop edge and the direct call and in both backends, before any new park shape is added (#2172).
+loop edge and the direct call and in both backends, before any new park shape is added to generated
+code (#2172). An import point is no such shape: codegen writes nothing for it.
 The frame list, the refusals and the test below do not change with that move.
 
 **Describing a thread** (`sched_resume_describe`, then `sr_resume_describe`) reads the
@@ -1066,18 +1078,74 @@ every thread to be refused. The cells, the mutants and the limits of the evidenc
 **What is not claimed, and is refused today.** This is the generated-code half of a direct state.
 Not built yet, each a separate change under #2172:
 
-- a thread parked anywhere else: in a blocking import (its continuation is "return this value
-  from the import", data the wait must latch), at the dispatcher's own yield point, under a
-  dispatched call, under a tail drain (the chain's state has to become data on the call record),
-  or in a body with a checked `$sp` load;
-- the scheduler's side of a restore: making a thread from its saved registers and frame list,
-  starting its fiber in `dispatch_resume_from_host`, and the state the scheduler holds for it
-  outside both (the slice counter, the wait and wake fields);
-- every subsystem's own segment, and the quiet point at which a capture is allowed. Nothing
-  writes a state with a `FRMS` segment yet; the segment and its binding exist.
+- a thread parked anywhere else: in a blocking import whose continuation is not data yet, at the
+  dispatcher's own yield point, under a dispatched call, under a tail drain (the chain's state has
+  to become data on the call record), or in a body with a checked `$sp` load;
+- the segment of every subsystem marked **refused** in the table below;
+- a load into a running process. A state is loaded once, before the first guest thread exists, in a
+  fresh run that has done what the saved run had done by then.
 
 A capture that meets any of them refuses and names it. A resumed thread that parks again is
 described from its rebuilt records like any other.
+
+#### What a direct state has to hold
+
+Every piece of state below decides something a guest can observe later, and none of it is in guest memory except the
+first row. File and line name the state as it stood at commit `350b94389`; the symbol is what to search for later. The
+last column is what a direct state (`SR_DIRECT_STATE=1`, `src/rt/state_direct.h`) does with it: **held** (a segment
+carries it), **refused** (a capture names it and writes nothing) or **host only** (rebuilt, never part of a state).
+
+| State | Where | Direct state |
+| --- | --- | --- |
+| Guest memory: RAM, VRAM, scratchpad, one arena | `g_mem`, `src/rt/recomp.c:45`; `SR_GUEST_ARENA_SIZE`, `src/rt/recomp.h:1242` | held (`PAGE`) |
+| Registers of each thread, and the live register file | `TCB.saved`, `src/rt/sched.c:211`; `s_cpu`, `src/rt/sched.c:453` | held (`CPU`) |
+| Host frames of each thread, as resume frames | `TCB.coro` and `TCB.aot_return_boundary_stack`, `src/rt/sched.c:198` and `:215`; `sr_resume_describe`, `src/rt/recomp.c:3572` | held (`FRMS`); a thread parked anywhere else is refused |
+| Threads: states, waits, deadlines, wake results, joins, stacks | `s_tcb`, `src/rt/sched.c:278` | held (`SCHD`) |
+| Guest clock, VBLANK deadline and owed episodes, dispatch count | `src/rt/sched.c:446`, `:664`, `:1545` to `:1556`, `:1692` to `:1705`, `:2181` | held (`SCHD`) |
+| Interrupt and dispatch masks, rotation cursor, stack arena | `src/rt/sched.c:431`, `:438`, `:460` to `:463` | held (`SCHD`) |
+| Alarms, DMA channel, semantic waits (message pipes) | `s_alarms`, `src/rt/sched.c:2817`; `s_xfer_obj`, `:3854`; `s_wait_invocations`, `:424` | refused |
+| Nested host-to-guest calls | `s_frames`, `src/rt/nested_frames.c:52` | refused |
+| Object identifiers and the user partition | `s_uid`, `src/rt/hle.c:335`; `s_heap`, `:353`; `s_blocks`, `:424`; `s_free_blocks`, `:467` | held (`KERN`) |
+| Semaphores, event flags, mutexes, lightweight mutexes, mailboxes, message pipes | `s_sync_chunks`, `src/rt/hle.c:4247`; `s_mbx_table`, `:4181`; `s_mutexes`, `:4309`; `s_msg_pipes`, `:4146`; waiters, `src/rt/hle_kernel_sync.c:1329`, `:1799` | refused |
+| Memory pools and blocks, thread-local pools, the volatile lock | `s_fpl_table`, `src/rt/hle.c:2476`; `s_memory_blocks`, `src/rt/hle_kernel_memory.c:15`; `s_tlspls`, `:1172`; `s_volatile_locked`, `:1448` | refused |
+| Callbacks, VTimers, interrupt handlers | `s_callbacks`, `src/rt/hle.c:3179`; `s_vtimers`, `:3395`; `g_vbl`, `src/rt/hle_kernel_interrupt.c:109` | refused |
+| Loaded modules, their images and export links | `s_loaded_modules`, `src/rt/hle.c:2622`; `s_late_imports`, `:156` | refused |
+| Open files, folders, asynchronous operations, the disc drive's timing, the running figure of the Memory Stick's free space | `s_fds`, `src/rt/hle.c:3722`; `s_dirfds`, `:3723`; `s_io_disc_fetches`, `src/rt/hle_io.c:721`; `s_ms_running`, `src/rt/hle_io.c` | refused |
+| Display: scanout, pending latch, VCOUNT | `s_display_active`, `src/rt/hle_display.c:60`; `s_vcount`, `src/rt/hle_route.c:1751` | held (`DISP`) |
+| GE registers, matrices, palette memory, immediate-mode window, depth surface | `ge`, `src/rt/ge.c:211`; `s_ge_command`, `:220`; `s_zbuf`, `:1140`; `s_imm_win`, `:8508` | held (`GE`), software renderer only |
+| GE list queue and callbacks | `s_ge_lists`, `src/rt/hle_route.c:2758`; `s_ge_cb`, `:2247` | held (`GELQ`) with no list in flight; a live list is refused |
+| Pad: sample ring, latch cursor, sampling mode and cycle, the buttons last handed to the guest | `s_ctrl_ring`, `src/rt/hle_input.c:167` to `:187`; `s_ctrl_handed_btn`, `src/rt/hle_input.c` | held (`CTRL`) |
+| Audio channels, SAS voices and noise seed | `s_audio_len`, `src/rt/hle_audio.c:44`; `s_vq_frames`, `:199`; `s_sasv`, `:1080` | refused |
+| ATRAC and MP3 decoders, with their history | `s_atrac`, `src/rt/hle_audio_codec.c:57`; `s_mp3`, `:1939`; `Atrac3pBridge`, `src/rt/atrac3p_bridge.c:24`; `Mp3Bridge`, `src/rt/mp3_bridge.c:29` | refused |
+| Video decoders and players | `s_mpeg`, `src/rt/mpeg.c:236`; `s_psmf_players`, `src/rt/hle_mpeg.c:56`; `s_vc`, `src/rt/hle_videocodec.c:295`; `s_ff`, `src/rt/h264_ffmpeg.c:58` | refused |
+| Utility dialogs, savedata, on-screen keyboard | `s_utility_slot`, `src/rt/hle.c:3082`; `s_list_open`, `src/rt/savedata.c:3735`; `s_session`, `src/rt/osk_overlay.c:351` | refused |
+| Fonts, network, power, clock (RTC), UMD, registry, DRM | `s_fontlibs`, `src/rt/hle_font.c:213`; `s_adhocctl`, `src/rt/hle_network.c:784`; `s_pll_freq`, `src/rt/hle_power.c:66`; `s_rtc_epoch_tick`, `src/rt/hle.c:3517`; `s_umd_drive_stat`, `src/rt/hle_umd.c:34`; `s_sreg_nodes`, `src/rt/hle.c:1489`; `s_npdrm_licensee_key`, `src/rt/hle_npdrm.c:24` | refused |
+| Vulkan GE renderer: targets, depth and caches the GPU owns | `s_gpu`, `src/rt/ge.c:799`; `src/rt/gpu_sdl3vk/ge_gpu.c` | refused |
+| Ace Mode's canvases, twin and statistics; a timing package's update count and the update of the last new button press | `s_wide_slot`, `src/rt/ge.c:826`; `s_twin_slot`, `:3581`; `s_enh_updates` and `s_enh_press_update`, `src/rt/hle_route.c` | refused |
+| Settings that decide what a held import does: the clock slice, the GE time model, the software GE's bisecting switches | `s_det_slice_us`, `src/rt/sched.c`; `SR_GE_TIMING`, `src/rt/hle.c`; `SR_NO2DZ`, `SR_NOATEST`, `SR_NOBILINEAR`, `SR_NOCULL`, `SR_NOFOG`, `SR_NOLIGHT`, `src/rt/ge.c` | held (`SCHD`, `SETT`); a load under another value is refused by the setting's name |
+| Memory Stick contents and settings, and the pad after a load (`SR_NOINPUT`, `SR_PAD` and its cadence) | host | host input, not in a state |
+| Presenter, texture replacement, audio device queue, performance counters, logs | host | host only |
+
+**How a refused row is noticed.** Host state behind the HLE changes only when the guest calls an import (or, for the
+pad, the display and the clock, at a VBLANK, and those are held). So a run with the switch on notes every import from
+the first instruction, and one outside `k_held_imports` in `src/rt/state_direct.c` refuses every state by that import's
+name. The list claims, for each import on it, that its handler changes nothing outside the held rows; an import that is
+not on it needs an exporter first. Rows that no import guards (the Vulkan renderer, Ace Mode, stale-code records, an
+input script) are asked directly.
+
+**When a state is taken.** At the top of `sched_run`'s loop, where no guest thread runs: every thread is described, or
+the request waits for a later pass, up to 60 VBLANKs, and is then refused as `not-quiet` with the last reason. Nothing
+is switched, charged or delivered for the save, so the saving run stays the run it was. The depth surface the software
+GE holds is written back to VRAM first, as before any CPU read.
+
+**One list of fields.** Each subsystem states its fields once, in a walk that both saves and loads (`SrStateIo`), and
+`nkstate_restore` checks that every loaded segment saves back to the same bytes. A walk also refuses a value the
+runtime would use as an index and could not have saved, because the hashes find damage and not a file somebody made.
+Neither notices a field the walk leaves out. That is what the comparison with an uninterrupted run is for:
+`display-smoke-direct-state` compares every later checkpoint, and its guest logs in RAM what the held imports answer,
+so it fails when the whole `KERN`, `CTRL`, `DISP`, `GE` or `GELQ` walk is missing. A single field can still slip by it,
+one that matters only at a moment its save points do not meet. After changing a walk, compare the `.data` and `.bss` of
+the two processes at the same VBLANK too. Only host addresses, host clocks, caches and counters may differ.
 
 ### HLE boundary
 

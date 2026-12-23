@@ -11,6 +11,7 @@
  * Extracted from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "state_direct.h" /* direct save states: input and GE callbacks (#2146) */
 #if defined(__3DS__) && defined(SR_LITE_COMPACT_MEMORY)
 #include "../platform/n3ds/lite_log.h"
 #endif
@@ -1550,6 +1551,20 @@ static uint32_t auto_pulse_keys(uint32_t mask, uint32_t period, uint32_t width, 
     return mask;
 }
 
+/* Direct save states (state_direct.h). An input script is a list that starts at boot, with its own
+ * place in it: a state holds none of that, so a run that has one is refused. */
+int hle_ctrl_state_quiet(char *why, size_t cap) {
+    route_load_once();
+    if (s_route_state == ROUTE_OFF && !s_route_learn) return 1;
+    snprintf(why, cap, "input script (SR_PADSCRIPT): a direct state does not hold its position");
+    return 0;
+}
+
+void hle_route_pulse_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, s_pulse);
+    SR_STATE_FIELD(io, s_live_input_seen);
+}
+
 static uint32_t h_CtrlButtons(void) {
     /* Live keyboard (windowed mode) is OR'd with the auto-input pulse below -- in this headless
      * window environment no key is ever pressed, so without the pulse the intro movie never gets
@@ -2504,6 +2519,13 @@ static int s_ge_signal_depth;
 static uint32_t s_ge_signal_owner;
 
 int ge_finish_masked_pending(void) { return s_ge_finish_masked_count != 0u; }
+
+/* No GE callback runs, waits or is owed (hle_ge_state_quiet). */
+int hle_ge_finish_state_quiet(void) {
+    for (int i = 0; i < GE_FINISH_RUNS_MAX; i++)
+        if (s_ge_finish_runs[i].active) return 0;
+    return s_ge_finish_masked_count == 0u && s_ge_signal_depth == 0 && !s_ge_finish_from_ge_interrupt;
+}
 
 /* The next ge_finish_callback() is raised by the GE finish interrupt itself (the SR_GE_TIMING=1
  * model's completion service), not by a list that ran to its end inside the guest's own call. */

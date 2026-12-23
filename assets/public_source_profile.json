@@ -1143,6 +1143,8 @@
     "src/rt/sr_h264.h",
     "src/rt/stale_code.c",
     "src/rt/stale_code.h",
+    "src/rt/state_direct.c",
+    "src/rt/state_direct.h",
     "src/rt/strbuf.h",
     "src/rt/texrepl.c",
     "src/rt/texrepl.h",

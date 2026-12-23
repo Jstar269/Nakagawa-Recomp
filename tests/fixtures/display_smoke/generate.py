@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import hashlib
 import json
@@ -63,6 +64,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import NamedTuple
 import zlib
 
 
@@ -104,7 +106,6 @@ BSS_SIZE = DATA_MEMORY_SIZE - DATA_FILE_SIZE
 
 TEXT_FILE_OFFSET = 0x100
 DATA_FILE_OFFSET = 0x200
-RELOCATION_FILE_OFFSET = DATA_FILE_OFFSET + DATA_FILE_SIZE
 
 LIBRARY = "sceDisplay"
 GE_LIBRARY = "sceGe_user"
@@ -471,34 +472,32 @@ def build_data_segment() -> bytes:
     return bytes(data)
 
 
-def build_prx(frames: int = DEFAULT_FRAMES, double_buffer: bool = False) -> bytes:
-    text = build_text_segment(frames, double_buffer)
-    data = build_data_segment()
-    relocations = relocation_records(double_buffer)
-    relocation_bytes = b"".join(struct.pack("<II", *record) for record in relocations)
+class _PrxSection(NamedTuple):
+    """One section of a guest's data segment: its name, type, flags and extent. Not a dataclass: the
+    loaders of this file do not put it in sys.modules, which one needs before Python 3.15."""
 
+    name: str
+    kind: int
+    flags: int
+    offset: int
+    size: int
+    alignment: int
+
+
+def _link_prx(text: bytes, code_size: int, stub_offset: int, stub_size: int, data: bytes, data_memory_size: int,
+              data_sections: tuple[_PrxSection, ...], relocations: list[tuple[int, int]],
+              data_file_offset: int = DATA_FILE_OFFSET) -> bytes:
+    """A two-segment ET_SCE_PRX: .text with the import stubs behind it, then the data segment."""
+    relocation_bytes = b"".join(struct.pack("<II", *record) for record in relocations)
+    relocation_file_offset = data_file_offset + len(data)
     section_names = (
         b"\0.text\0.sceStub.text\0.rodata.sceModuleInfo\0.rodata\0.lib.stub\0"
         b".rodata.sceNid\0.data\0.reloc.sceModuleInfo\0.bss\0.shstrtab\0"
     )
-    names = {
-        name: section_names.index(name.encode("ascii"))
-        for name in (
-            ".text",
-            ".sceStub.text",
-            ".rodata.sceModuleInfo",
-            ".rodata",
-            ".lib.stub",
-            ".rodata.sceNid",
-            ".data",
-            ".reloc.sceModuleInfo",
-            ".bss",
-            ".shstrtab",
-        )
-    }
-    shstr_offset = RELOCATION_FILE_OFFSET + len(relocation_bytes)
+
+    shstr_offset = relocation_file_offset + len(relocation_bytes)
     section_table_offset = (shstr_offset + len(section_names) + 3) & ~3
-    section_count = 11
+    section_count = 6 + len(data_sections)
 
     ident = b"\x7fELF" + bytes([1, 1, 1, 0]) + b"\0" * 8
     elf_header = ident + struct.pack(
@@ -517,95 +516,51 @@ def build_prx(frames: int = DEFAULT_FRAMES, double_buffer: bool = False) -> byte
         section_count,
         section_count - 1,
     )
-    program_headers = b"".join(
-        [
-            struct.pack(
-                "<8I", 1, TEXT_FILE_OFFSET, 0, 0,
-                TEXT_FILE_SIZE, TEXT_FILE_SIZE, 5, 0x1000,
-            ),
-            struct.pack(
-                "<8I", 1, DATA_FILE_OFFSET, DATA_VADDR, DATA_VADDR,
-                DATA_FILE_SIZE, DATA_MEMORY_SIZE, 6, 0x1000,
-            ),
-        ]
+    program_headers = struct.pack(
+        "<8I", 1, TEXT_FILE_OFFSET, 0, 0, len(text), len(text), 5, 0x1000,
+    ) + struct.pack(
+        "<8I", 1, data_file_offset, DATA_VADDR, DATA_VADDR, len(data), data_memory_size, 6, 0x1000,
     )
 
-    def section(
-        name: str,
-        section_type: int,
-        flags: int,
-        address: int,
-        offset: int,
-        size: int,
-        alignment: int,
-        entry_size: int = 0,
-    ) -> bytes:
-        return struct.pack(
-            "<10I",
-            names[name],
-            section_type,
-            flags,
-            address,
-            offset,
-            size,
-            0,
-            0,
-            alignment,
-            entry_size,
-        )
+    def section(name: str, section_type: int, flags: int, address: int, offset: int, size: int,
+                alignment: int, entry_size: int = 0) -> bytes:
+        return struct.pack("<10I", section_names.index(name.encode("ascii")), section_type, flags, address, offset, size, 0, 0,
+                           alignment, entry_size)
 
-    sections = [struct.pack("<10I", *([0] * 10))]
-    sections.extend(
-        [
-            section(".text", 1, 6, 0, TEXT_FILE_OFFSET, _entry_size(double_buffer), 4),
-            section(
-                ".sceStub.text", 1, 6, STUB_OFFSET,
-                TEXT_FILE_OFFSET + STUB_OFFSET, len(NIDS) * 8, 4,
-            ),
-            section(
-                ".rodata.sceModuleInfo", 1, 2, DATA_VADDR,
-                DATA_FILE_OFFSET, MODULE_INFO_SIZE, 4,
-            ),
-            section(
-                ".rodata", 1, 2, DATA_VADDR + LIBRARY_NAME_OFFSET,
-                DATA_FILE_OFFSET + LIBRARY_NAME_OFFSET,
-                LIBSTUB_OFFSET - LIBRARY_NAME_OFFSET, 1,
-            ),
-            section(
-                ".lib.stub", 1, 2, DATA_VADDR + LIBSTUB_OFFSET,
-                DATA_FILE_OFFSET + LIBSTUB_OFFSET,
-                LIBSTUB_END_OFFSET - LIBSTUB_OFFSET, 4,
-            ),
-            section(
-                ".rodata.sceNid", 1, 2, DATA_VADDR + NID_TABLE_OFFSET,
-                DATA_FILE_OFFSET + NID_TABLE_OFFSET, len(NIDS) * 4, 4,
-            ),
-            section(
-                ".data", 1, 3, DATA_VADDR + NID_TABLE_OFFSET + len(NIDS) * 4,
-                DATA_FILE_OFFSET + NID_TABLE_OFFSET + len(NIDS) * 4,
-                DATA_FILE_SIZE - NID_TABLE_OFFSET - len(NIDS) * 4, 4,
-            ),
-            section(
-                ".reloc.sceModuleInfo", SHT_PRX_RELOC, 0, 0,
-                RELOCATION_FILE_OFFSET, len(relocation_bytes), 4, 8,
-            ),
-            section(
-                ".bss", 8, 3, DATA_VADDR + DATA_FILE_SIZE,
-                DATA_FILE_OFFSET + DATA_FILE_SIZE, BSS_SIZE, 16,
-            ),
-            section(".shstrtab", 3, 0, 0, shstr_offset, len(section_names), 1),
-        ]
-    )
+    sections = b"".join([
+        struct.pack("<10I", *([0] * 10)),
+        section(".text", 1, 6, 0, TEXT_FILE_OFFSET, code_size, 4),
+        section(".sceStub.text", 1, 6, stub_offset, TEXT_FILE_OFFSET + stub_offset, stub_size, 4),
+        *(section(entry.name, entry.kind, entry.flags, DATA_VADDR + entry.offset, data_file_offset + entry.offset,
+                  entry.size, entry.alignment) for entry in data_sections),
+        section(".reloc.sceModuleInfo", SHT_PRX_RELOC, 0, 0, relocation_file_offset, len(relocation_bytes), 4, 8),
+        section(".bss", 8, 3, DATA_VADDR + len(data), data_file_offset + len(data),
+                data_memory_size - len(data), 16),
+        section(".shstrtab", 3, 0, 0, shstr_offset, len(section_names), 1),
+    ])
 
     blob = bytearray(section_table_offset + section_count * 40)
-    blob[0 : len(elf_header)] = elf_header
-    blob[52 : 52 + len(program_headers)] = program_headers
-    blob[TEXT_FILE_OFFSET : TEXT_FILE_OFFSET + len(text)] = text
-    blob[DATA_FILE_OFFSET : DATA_FILE_OFFSET + len(data)] = data
-    blob[RELOCATION_FILE_OFFSET : RELOCATION_FILE_OFFSET + len(relocation_bytes)] = relocation_bytes
-    blob[shstr_offset : shstr_offset + len(section_names)] = section_names
-    blob[section_table_offset : section_table_offset + len(b"".join(sections))] = b"".join(sections)
+    for offset, part in ((0, elf_header), (52, program_headers), (TEXT_FILE_OFFSET, text), (data_file_offset, data),
+                         (relocation_file_offset, relocation_bytes), (shstr_offset, section_names),
+                         (section_table_offset, sections)):
+        blob[offset : offset + len(part)] = part
     return bytes(blob)
+
+
+def build_prx(frames: int = DEFAULT_FRAMES, double_buffer: bool = False) -> bytes:
+    nid_end = NID_TABLE_OFFSET + len(NIDS) * 4
+    return _link_prx(
+        build_text_segment(frames, double_buffer), _entry_size(double_buffer), STUB_OFFSET, len(NIDS) * 8,
+        build_data_segment(), DATA_MEMORY_SIZE,
+        (
+            _PrxSection(".rodata.sceModuleInfo", 1, 2, 0, MODULE_INFO_SIZE, 4),
+            _PrxSection(".rodata", 1, 2, LIBRARY_NAME_OFFSET, LIBSTUB_OFFSET - LIBRARY_NAME_OFFSET, 1),
+            _PrxSection(".lib.stub", 1, 2, LIBSTUB_OFFSET, LIBSTUB_END_OFFSET - LIBSTUB_OFFSET, 4),
+            _PrxSection(".rodata.sceNid", 1, 2, NID_TABLE_OFFSET, len(NIDS) * 4, 4),
+            _PrxSection(".data", 1, 3, nid_end, DATA_FILE_SIZE - nid_end, 4),
+        ),
+        relocation_records(double_buffer),
+    )
 
 
 def build_psp_header() -> bytes:
@@ -3033,6 +2988,28 @@ def _savestate_env(**values: str | None) -> dict[str, str | None]:
     return env
 
 
+def _offscreen_run(command: list[str], env: dict[str, str | None]) -> tuple[int, str]:
+    """Run a guest on the no-window presenter with this environment; its exit code and output."""
+    run_env = os.environ.copy()
+    run_env.update({
+        "SDL_VIDEO_DRIVER": "dummy", "SDL_VIDEODRIVER": "dummy",
+        "SDL_AUDIO_DRIVER": "dummy", "SDL_AUDIODRIVER": "dummy",
+        "SR_VIDEO": "offscreen",
+    })
+    for key in ("SR_VIDEOREC_DIR", "SR_TEX_DUMP", "SR_FLIGHT", "SR_FLIGHT_OUTPUT", "SR_FLIGHT_TRIGGER",
+                "SR_CHEATS", "SR_PADSCRIPT", "SR_EXIT_AT_VBLANK", "SR_DIRECT_STATE", "SR_DETERMINISTIC_SLICE_US",
+                "SR_GE_TIMING"):
+        run_env.pop(key, None)
+    for key, value in env.items():
+        if value is None:
+            run_env.pop(key, None)
+        else:
+            run_env[key] = value
+    completed = subprocess.run(command, cwd=ROOT, env=run_env, capture_output=True, text=True,
+                               timeout=300, check=False)
+    return completed.returncode, completed.stdout + completed.stderr
+
+
 def _savestate_run(build_dir: Path, env: dict[str, str | None]) -> tuple[int, str]:
     """Run the guest offscreen with this environment; its exit code and output, kept in its log."""
     executable = (build_dir / f"{ARTIFACT_STEM}.exe").resolve()
@@ -3046,25 +3023,9 @@ def _savestate_run(build_dir: Path, env: dict[str, str | None]) -> tuple[int, st
         f"0x{BASE:08x}", f"0x{ENTRY:08x}", "none", "none", "--sched", "--gui",
         f"--expect-u32=0x{final_buffer:08x}:0x{final_frame_first_pixel(frames):08x}",
     ]
-    run_env = os.environ.copy()
-    run_env.update({
-        "SDL_VIDEO_DRIVER": "dummy", "SDL_VIDEODRIVER": "dummy",
-        "SDL_AUDIO_DRIVER": "dummy", "SDL_AUDIODRIVER": "dummy",
-        "SR_VIDEO": "offscreen",
-    })
-    for key in ("SR_VIDEOREC_DIR", "SR_TEX_DUMP", "SR_FLIGHT", "SR_FLIGHT_OUTPUT", "SR_FLIGHT_TRIGGER",
-                "SR_CHEATS", "SR_PADSCRIPT", "SR_EXIT_AT_VBLANK"):
-        run_env.pop(key, None)
-    for key, value in env.items():
-        if value is None:
-            run_env.pop(key, None)
-        else:
-            run_env[key] = value
-    completed = subprocess.run(command, cwd=ROOT, env=run_env, capture_output=True, text=True,
-                               timeout=300, check=False)
-    output = completed.stdout + completed.stderr
+    code, output = _offscreen_run(command, env)
     write_if_changed(build_dir / f"{ARTIFACT_STEM}.savestate.log", output.encode("utf-8"))
-    return completed.returncode, output
+    return code, output
 
 
 def savestate_smoke(build_dir: Path) -> int:
@@ -3139,6 +3100,626 @@ def savestate_smoke(build_dir: Path) -> int:
         f"DISPLAY_SMOKE_SAVESTATE status=PASS frames={frames} saved={frame} checkpoints={checkpoints} "
         f"refusals={len(refusals)}"
     )
+    return 0
+
+
+# ---- the direct save state guest (#2146, SR_DIRECT_STATE) ----------------------------------------
+#
+# A small homebrew program whose state at any VBLANK is spread over everything a direct state holds:
+#
+#   main (module_start)  sets the GE up once, then per frame reads the pad and the clock, creates a
+#                        thread, draws one blended, depth-tested sprite over what is already in VRAM,
+#                        flips and waits for VBLANK, and logs every answer it gets in RAM: the pad's
+#                        history, the new object's id, the display list's id and state, the buffer
+#                        shown and what the wait left in a register
+#   worker, weaker       computes for ever, two calls deep, so it is always parked in a loop or at a
+#                        function's entry, never in an import
+#   ticker, stronger     sleeps 3 ms at a time in sceKernelDelayThread
+#
+# A frame's picture depends on every frame before it, and the GE registers it needs are written only
+# in the first list. Two words of .data, which a test may change in a copy of the image, set the frame
+# count and make the guest do something a state cannot hold.
+
+DIRECT_BUILD_STEM = "display-smoke-direct"
+DIRECT_FRAMES = 60
+DIRECT_LOG = 0x08A00000            # per frame, DIRECT_LOG_BYTES: every answer the guest got (_direct_code)
+DIRECT_LOG_BYTES = 64
+DIRECT_LISTS = 0x08B00000          # set-up list, frame list, vertices, pad buffers
+DIRECT_FRAMES_DONE = 0x08B00800
+DIRECT_FRAME_LIST = DIRECT_LISTS + 0x200
+DIRECT_VERTICES = DIRECT_LISTS + 0x400
+DIRECT_PAD = DIRECT_LISTS + 0x600  # the peeked samples, those main reads, the ticker's one
+DIRECT_PAD_READ = DIRECT_PAD + 0x80
+DIRECT_PAD_TICKER = DIRECT_PAD + 0xC0
+DIRECT_PEEKED = 8
+DIRECT_SHOWN_STEP = 0x80000        # main shows FRAMEBUFFER and, every other frame, this far behind it
+DIRECT_DEPTH_OFFSET = 0x110000     # the depth surface's offset in VRAM
+DIRECT_MODE_NORMAL, DIRECT_MODE_SEMAPHORE, DIRECT_MODE_PAD_WAIT, DIRECT_MODE_STALLED_LIST = range(4)
+
+DIRECT_IMPORTS = (
+    ("sceDisplay", (("sceDisplaySetMode", 0x0E20F177), ("sceDisplaySetFrameBuf", 0x289D82FE),
+                    ("sceDisplayWaitVblankStart", 0x984C27E7), ("sceDisplayGetFrameBuf", 0xEEDA2E54))),
+    ("sceGe_user", (("sceGeListEnQueue", 0xAB49E76A), ("sceGeDrawSync", 0xB287BD61),
+                    ("sceGeListSync", 0x03444EB4))),
+    ("ThreadManForUser", (("sceKernelCreateThread", 0x446D8DE6), ("sceKernelStartThread", 0xF475845D),
+                          ("sceKernelDelayThread", 0xCEADEB47), ("sceKernelGetSystemTimeLow", 0x369ED59D),
+                          ("sceKernelCreateSema", 0xD6DA4BA1))),
+    ("sceCtrl", (("sceCtrlSetSamplingMode", 0x1F4011E6), ("sceCtrlPeekBufferPositive", 0x3A622550),
+                 ("sceCtrlReadBufferPositive", 0x1F803938))),
+)
+V0, S2 = 2, 18
+
+
+class _Assembler:
+    """MIPS words with labels. ``la`` and ``call`` record the relocations a PSP linker would."""
+
+    def __init__(self) -> None:
+        self.words: list[int] = []
+        self.labels: dict[str, int] = {}
+        self.fixups: list[tuple[int, str, str]] = []
+
+    def label(self, name: str) -> None:
+        self.labels[name] = len(self.words) * 4
+
+    def emit(self, *words: int) -> None:
+        self.words.extend(words)
+
+    def li(self, register: int, value: int) -> None:
+        self.emit(_i(0x0F, ZERO, register, value >> 16), _i(0x0D, register, register, value))
+
+    def move(self, to: int, register: int) -> None:
+        self.emit(_r(register, ZERO, to, 0, 0x21))
+
+    def la(self, register: int, label: str) -> None:
+        self.fixups.append((len(self.words) * 4, "address", label))
+        self.emit(_i(0x0F, ZERO, register, 0), _i(0x09, register, register, 0))
+
+    def call(self, label: str, delay: int = 0) -> None:
+        self.fixups.append((len(self.words) * 4, "call", label))
+        self.emit(0, delay)
+
+    def branch(self, opcode: int, rs: int, rt: int, label: str, delay: int = 0) -> None:
+        self.fixups.append((len(self.words) * 4, "branch", label))
+        self.emit(_i(opcode, rs, rt, 0), delay)
+
+    def prologue(self, *saved: int) -> None:
+        self.emit(_i(0x09, SP, SP, -48), _i(0x2B, SP, RA, 44))
+        for index, register in enumerate(saved):
+            self.emit(_i(0x2B, SP, register, 40 - 4 * index))
+
+    def epilogue(self, *saved: int) -> None:
+        self.emit(_i(0x23, SP, RA, 44))
+        for index, register in enumerate(saved):
+            self.emit(_i(0x23, SP, register, 40 - 4 * index))
+        self.emit(_r(RA, 0, 0, 0, 0x08), _i(0x09, SP, SP, 48))
+
+    def link(self) -> tuple[bytes, list[tuple[int, int]]]:
+        relocations = []
+        for offset, kind, label in self.fixups:
+            target, index = self.labels[label], offset // 4
+            if kind == "branch":
+                self.words[index] |= ((target - offset - 4) >> 2) & 0xFFFF
+            elif kind == "call":
+                self.words[index] = _j(0x03, target)
+                relocations.append((offset, relocation_info(R_MIPS_26, 0, 0)))
+            else:
+                self.words[index] |= (target + 0x8000) >> 16
+                self.words[index + 1] |= target & 0xFFFF
+                relocations += [(offset, relocation_info(R_MIPS_HI16, 0, 0)),
+                                (offset + 4, relocation_info(R_MIPS_LO16, 0, 0))]
+        return _words(self.words), relocations
+
+
+def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list[tuple[int, int]], int]:
+    """The data segment, the offsets of its named words, its sections, its relocations (the stub
+    table's text words are relocated by the caller's stub offset) and its size in memory."""
+    names = bytearray()
+    offsets: dict[str, int] = {}
+    for text in ("worker", "ticker", *(library for library, _ in DIRECT_IMPORTS)):
+        offsets[text] = MODULE_INFO_SIZE + len(names)
+        names += text.encode("ascii") + b"\0"
+    libstub = (MODULE_INFO_SIZE + len(names) + 3) & ~3
+    nids = libstub + 20 * len(DIRECT_IMPORTS)
+    config = nids + 4 * sum(len(functions) for _, functions in DIRECT_IMPORTS)
+    end = config + 8
+    offsets.update(libstub=libstub, nids=nids, frames=config, mode=config + 4)
+    for index, name in enumerate(("stop", "count", "value", "ticks", "tick_sum")):
+        offsets[name] = end + 4 * index
+    data = bytearray(end)
+    data[0:MODULE_INFO_SIZE] = struct.pack("<HH28s5I", 0, 0x0100, DIRECT_BUILD_STEM.encode("ascii"), 0, 0, 0,
+                                           libstub, nids)
+    data[MODULE_INFO_SIZE : MODULE_INFO_SIZE + len(names)] = names
+    relocations = [(0x2C, relocation_info(R_MIPS_32, 1, 1)), (0x30, relocation_info(R_MIPS_32, 1, 1))]
+    nid_at, stub = nids, 0
+    for index, (library, functions) in enumerate(DIRECT_IMPORTS):
+        at = libstub + 20 * index
+        struct.pack_into("<IHHBBHII", data, at, offsets[library], 0x0101, 0x0009, 5, 0, len(functions), nid_at, stub)
+        relocations += [(at, relocation_info(R_MIPS_32, 1, 1)), (at + 12, relocation_info(R_MIPS_32, 1, 1)),
+                        (at + 16, relocation_info(R_MIPS_32, 1, 0))]
+        for _, nid in functions:
+            struct.pack_into("<I", data, nid_at, nid)
+            nid_at += 4
+            stub += 8
+    struct.pack_into("<2I", data, config, DIRECT_FRAMES, DIRECT_MODE_NORMAL)
+    sections = (
+        _PrxSection(".rodata.sceModuleInfo", 1, 2, 0, MODULE_INFO_SIZE, 4),
+        _PrxSection(".rodata", 1, 2, MODULE_INFO_SIZE, libstub - MODULE_INFO_SIZE, 1),
+        _PrxSection(".lib.stub", 1, 2, libstub, nids - libstub, 4),
+        _PrxSection(".rodata.sceNid", 1, 2, nids, config - nids, 4),
+        _PrxSection(".data", 1, 3, config, end - config, 4),
+    )
+    return bytes(data), offsets, sections, relocations, end + 32
+
+
+def _direct_code(at: dict[str, int]) -> _Assembler:
+    """The guest's code; ``at`` holds the data segment's offsets."""
+    asm = _Assembler()
+
+    def shared(name: str) -> int:
+        """A shared word's displacement from its base register, which holds ``stop``'s address."""
+        return at[name] - at["stop"]
+
+    def shared_base(register: int) -> None:
+        asm.li(register, BASE + DATA_VADDR + at["stop"])
+
+    def store_list(address: int, commands: list[int]) -> None:
+        asm.li(T0, address)
+        for index, command in enumerate(commands):
+            asm.li(T1, command)
+            asm.emit(_i(0x2B, T0, T1, 4 * index))
+
+    # main
+    asm.prologue(S0, S1, S2)
+    asm.move(S0, ZERO)
+    shared_base(S1)
+    asm.call("sceCtrlSetSamplingMode", _i(0x09, ZERO, A0, 1))
+    asm.move(A0, ZERO)
+    asm.emit(_i(0x09, ZERO, A1, DISPLAY_WIDTH))
+    asm.call("sceDisplaySetMode", _i(0x09, ZERO, A2, DISPLAY_HEIGHT))
+    # Set once: an RGBA target, its depth surface, blending half and half, depth test "greater or
+    # equal", through-mode vertices of a colour and a 16-bit position.
+    store_list(DIRECT_LISTS, [
+        0x9C000000, 0x9D040000 | STRIDE, 0xD2000000 | PIXEL_FORMAT,
+        0x9E000000 | DIRECT_DEPTH_OFFSET, 0x9F040000 | STRIDE,
+        0xD4000000, 0xD5000000 | (DISPLAY_HEIGHT - 1) << 10 | (DISPLAY_WIDTH - 1),
+        0xD6000000, 0xD700FFFF, 0x23000001, 0xDE000007, 0xE7000000,
+        0x21000001, 0xDF0000AA, 0xE0808080, 0xE17F7F7F,
+        0x12000000 | 1 << 23 | 7 << 2 | 2 << 7, 0x50000001, 0x0F000000, 0x0C000000,
+    ])
+    store_list(DIRECT_FRAME_LIST, [
+        0x10000000 | (DIRECT_VERTICES >> 24) << 16, 0x01000000 | (DIRECT_VERTICES & 0xFFFFFF),
+        0x04000000 | 6 << 16 | 2, 0x0F000000, 0x0C000000,
+    ])
+    asm.li(A0, DIRECT_LISTS)
+    asm.move(A1, ZERO)
+    asm.emit(_i(0x09, ZERO, A2, -1))
+    asm.call("sceGeListEnQueue", _r(ZERO, ZERO, A3, 0, 0x21))
+    asm.emit(_i(0x23, S1, T0, shared("mode")), _i(0x09, ZERO, T1, DIRECT_MODE_SEMAPHORE))
+    asm.branch(0x05, T0, T1, "threads")
+    asm.li(A0, BASE + DATA_VADDR + at["worker"])
+    asm.move(A1, ZERO)
+    asm.emit(_i(0x09, ZERO, A2, 1), _i(0x09, ZERO, A3, 1))
+    asm.call("sceKernelCreateSema", _r(ZERO, ZERO, T0, 0, 0x21))
+    asm.label("threads")
+    for name, priority in (("worker", 0x30), ("ticker", 0x18)):
+        asm.li(A0, BASE + DATA_VADDR + at[name])
+        asm.la(A1, name)
+        asm.emit(_i(0x09, ZERO, A2, priority), _i(0x09, ZERO, A3, 0x1000))
+        asm.call("sceKernelCreateThread", _r(ZERO, ZERO, T0, 0, 0x21))
+        asm.move(A0, V0)
+        asm.emit(_i(0x09, ZERO, A1, 4))
+        # The argument is one word of the caller's: the worker's seed.
+        asm.call("sceKernelStartThread", _i(0x09, S1, A2, shared("frames")))
+    asm.label("frame")
+    asm.li(S2, DIRECT_LOG)
+    asm.emit(_r(ZERO, S0, T1, 6, 0x00), _r(S2, T1, S2, 0, 0x21))
+    # The newest samples, read before or not, summed so that each one's place counts: 24.
+    asm.li(A0, DIRECT_PAD)
+    asm.call("sceCtrlPeekBufferPositive", _i(0x09, ZERO, A1, DIRECT_PEEKED))
+    asm.li(T0, DIRECT_PAD)
+    asm.emit(_i(0x09, T0, T1, 16 * DIRECT_PEEKED), _r(ZERO, ZERO, T2, 0, 0x21))
+    asm.label("peeked")
+    for word in (0, 4):   # the time and the buttons
+        asm.emit(_i(0x23, T0, T3, word), _r(T2, T2, T2, 0, 0x21), _r(T2, T3, T2, 0, 0x21))
+    asm.emit(_i(0x09, T0, T0, 16))
+    asm.branch(0x05, T0, T1, "peeked")
+    asm.emit(_i(0x2B, S2, T2, 24))
+    # How many samples came since the last read: 16. The stronger ticker takes them all when it reads.
+    asm.emit(_i(0x23, S1, T0, shared("mode")), _i(0x09, ZERO, T1, DIRECT_MODE_PAD_WAIT))
+    asm.branch(0x04, T0, T1, "read")
+    asm.li(A0, DIRECT_PAD_READ)
+    asm.call("sceCtrlReadBufferPositive", _i(0x09, ZERO, A1, 4))
+    asm.emit(_i(0x2B, S2, V0, 16))
+    asm.label("read")
+    # The next object id, of a thread that is never started: 20.
+    asm.li(A0, BASE + DATA_VADDR + at["worker"])
+    asm.la(A1, "worker")
+    asm.emit(_i(0x09, ZERO, A2, 0x30), _i(0x09, ZERO, A3, 0x1000))
+    asm.call("sceKernelCreateThread", _r(ZERO, ZERO, T0, 0, 0x21))
+    asm.emit(_i(0x2B, S2, V0, 20))
+    asm.call("sceKernelGetSystemTimeLow")
+    # The worker's value, the clock, the newest buttons, the tick sum: 0 to 12.
+    asm.li(T2, DIRECT_PAD + 16 * (DIRECT_PEEKED - 1))
+    asm.emit(_i(0x23, S1, T3, shared("value")), _i(0x23, T2, T4, 4), _i(0x23, S1, T5, shared("tick_sum")),
+             _i(0x2B, S2, T3, 0), _i(0x2B, S2, V0, 4), _i(0x2B, S2, T4, 8), _i(0x2B, S2, T5, 12))
+    # One sprite: corner from the frame, colour and depth from the worker's value.
+    asm.li(T0, DIRECT_VERTICES)
+    asm.emit(
+        _r(ZERO, S0, T1, 3, 0x00), _i(0x0C, T1, T1, 0xFF),      # x = frame * 8 & 255
+        _r(ZERO, S0, T2, 2, 0x00), _i(0x0C, T2, T2, 0x7F),      # y = frame * 4 & 127
+        _i(0x0C, T3, T4, 0x7FFF),                               # z
+        _i(0x2B, T0, T3, 0), _i(0x29, T0, T1, 4), _i(0x29, T0, T2, 6), _i(0x29, T0, T4, 8),
+        _i(0x09, T1, T1, 200), _i(0x09, T2, T2, 120),
+        _i(0x2B, T0, T3, 12), _i(0x29, T0, T1, 16), _i(0x29, T0, T2, 18), _i(0x29, T0, T4, 20),
+        _i(0x23, S1, T0, shared("mode")), _i(0x09, ZERO, T1, DIRECT_MODE_STALLED_LIST),
+    )
+    asm.branch(0x05, T0, T1, "draw")
+    # A list stalled at its first word, once: it holds the queue from here on.
+    asm.branch(0x05, S0, ZERO, "flip")
+    asm.li(A0, DIRECT_FRAME_LIST)
+    asm.move(A1, A0)
+    asm.emit(_i(0x09, ZERO, A2, -1))
+    asm.call("sceGeListEnQueue", _r(ZERO, ZERO, A3, 0, 0x21))
+    asm.branch(0x04, ZERO, ZERO, "flip")
+    asm.label("draw")
+    asm.li(A0, DIRECT_FRAME_LIST)
+    asm.move(A1, ZERO)
+    asm.emit(_i(0x09, ZERO, A2, -1))
+    asm.call("sceGeListEnQueue", _r(ZERO, ZERO, A3, 0, 0x21))
+    # The list's id and its state: 28 and 32.
+    asm.emit(_i(0x2B, S2, V0, 28), _r(V0, ZERO, A0, 0, 0x21))
+    asm.call("sceGeListSync", _i(0x09, ZERO, A1, 1))
+    asm.emit(_i(0x2B, S2, V0, 32))
+    asm.call("sceGeDrawSync", _r(ZERO, ZERO, A0, 0, 0x21))
+    asm.label("flip")
+    asm.li(A0, FRAMEBUFFER)
+    asm.emit(_i(0x0C, S0, T0, 1), _r(ZERO, T0, T0, DIRECT_SHOWN_STEP.bit_length() - 1, 0x00), _r(A0, T0, A0, 0, 0x21))
+    asm.emit(_i(0x09, ZERO, A1, STRIDE), _i(0x09, ZERO, A2, PIXEL_FORMAT))
+    asm.call("sceDisplaySetFrameBuf", _i(0x09, ZERO, A3, 1))
+    asm.call("sceDisplayWaitVblankStart")
+    # What the wait left in $t0, and the buffer that VBLANK began to show: 36 and 40. Its answer, 0,
+    # is part of the frame count: another would show in every later frame.
+    asm.emit(_i(0x2B, S2, T0, 36), _r(S0, V0, S0, 0, 0x21), _i(0x09, S2, A0, 40))
+    asm.move(A1, ZERO)
+    asm.move(A2, ZERO)
+    asm.call("sceDisplayGetFrameBuf", _r(ZERO, ZERO, A3, 0, 0x21))
+    asm.emit(_i(0x09, S0, S0, 1), _i(0x23, S1, T0, shared("frames")), _r(S0, T0, T1, 0, 0x2A))
+    asm.branch(0x05, T1, ZERO, "frame")
+    asm.li(T0, DIRECT_FRAMES_DONE)
+    asm.emit(_i(0x2B, T0, S0, 0), _i(0x09, ZERO, T1, 1), _i(0x2B, S1, T1, shared("stop")))
+    asm.move(V0, ZERO)
+    asm.epilogue(S0, S1, S2)
+
+    # worker(arglen, argp)
+    asm.label("worker")
+    asm.prologue(S0, S1)
+    asm.emit(_i(0x23, A1, S0, 0))
+    shared_base(S1)
+    asm.label("work")
+    asm.call("mix", _r(ZERO, S0, A0, 0, 0x21))
+    asm.move(S0, V0)
+    asm.emit(_i(0x2B, S1, S0, shared("value")), _i(0x23, S1, T0, shared("count")), _i(0x09, T0, T0, 1),
+             _i(0x2B, S1, T0, shared("count")), _i(0x23, S1, T1, shared("stop")))
+    asm.branch(0x04, T1, ZERO, "work")
+    asm.move(V0, ZERO)
+    asm.epilogue(S0, S1)
+
+    # mix(value): 400 steps
+    asm.label("mix")
+    asm.prologue(S0, S1)
+    asm.move(S0, A0)
+    asm.emit(_i(0x09, ZERO, S1, 400))
+    asm.label("mix_loop")
+    asm.move(A0, S0)
+    asm.call("step", _r(ZERO, S1, A1, 0, 0x21))
+    asm.move(S0, V0)
+    asm.emit(_i(0x09, S1, S1, -1))
+    asm.branch(0x05, S1, ZERO, "mix_loop")
+    asm.move(V0, S0)
+    asm.epilogue(S0, S1)
+
+    # step(value, n): one xorshift, plus n
+    asm.label("step")
+    for shift, function in ((13, 0x00), (17, 0x02), (5, 0x00)):
+        asm.emit(_r(ZERO, A0, T0, shift, function), _r(A0, T0, A0, 0, 0x26))
+    asm.emit(_r(RA, 0, 0, 0, 0x08), _r(A0, A1, V0, 0, 0x21))
+
+    # ticker
+    asm.label("ticker")
+    asm.prologue(S1)
+    shared_base(S1)
+    asm.label("tick")
+    asm.emit(_i(0x23, S1, T0, shared("mode")), _i(0x09, ZERO, T1, DIRECT_MODE_PAD_WAIT))
+    asm.branch(0x04, T0, T1, "tick_pad")
+    asm.call("sceKernelDelayThread", _i(0x09, ZERO, A0, 3000))
+    asm.branch(0x04, ZERO, ZERO, "ticked")
+    asm.label("tick_pad")
+    asm.li(A0, DIRECT_PAD_TICKER)
+    asm.call("sceCtrlReadBufferPositive", _i(0x09, ZERO, A1, 1))
+    asm.label("ticked")
+    # The wait's answer and what it left in $t0 go into the sum the main thread logs.
+    asm.emit(_r(V0, T0, V0, 0, 0x21), _i(0x23, S1, T0, shared("tick_sum")), _r(T0, V0, T0, 0, 0x21), _i(0x2B, S1, T0, shared("tick_sum")))
+    asm.call("sceKernelGetSystemTimeLow")
+    asm.emit(_i(0x23, S1, T0, shared("tick_sum")), _r(T0, V0, T0, 0, 0x21), _i(0x2B, S1, T0, shared("tick_sum")),
+             _i(0x23, S1, T1, shared("ticks")), _i(0x09, T1, T1, 1), _i(0x2B, S1, T1, shared("ticks")),
+             _i(0x23, S1, T2, shared("stop")))
+    asm.branch(0x04, T2, ZERO, "tick")
+    asm.move(V0, ZERO)
+    asm.epilogue(S1)
+    return asm
+
+
+def build_direct_prx() -> tuple[bytes, bytes, dict[str, int]]:
+    """The direct-state guest, its ~PSP header and the image offsets of its two settings."""
+    data, at, sections, data_relocations, memory_size = _direct_data()
+    asm = _direct_code(at)
+    code_size = len(asm.words) * 4
+    stub_offset = (code_size + 15) & ~15
+    stubs = [name for _, functions in DIRECT_IMPORTS for name, _ in functions]
+    for index, name in enumerate(stubs):
+        asm.labels[name] = stub_offset + 8 * index
+    code, relocations = asm.link()
+    text = code.ljust(stub_offset, b"\0") + _words([0x03E00008, 0x0000000C] * len(stubs))
+    if len(text) > DATA_VADDR:
+        raise AssertionError("the direct-state guest's text reaches its data segment")
+    table = bytearray(data)
+    for index in range(len(DIRECT_IMPORTS)):
+        struct.pack_into("<I", table, at["libstub"] + 20 * index + 16,
+                         stub_offset + struct.unpack_from("<I", data, at["libstub"] + 20 * index + 16)[0])
+    prx = _link_prx(text, code_size, stub_offset, 8 * len(stubs), bytes(table), memory_size, sections,
+                    relocations + data_relocations, (TEXT_FILE_OFFSET + len(text) + 0xFF) & ~0xFF)
+    header = bytearray(build_psp_header())
+    struct.pack_into("<I", header, 0x38, memory_size - len(data))
+    struct.pack_into("<4I", header, 0x54, len(text), memory_size, 0, 0)
+    return prx, bytes(header), {"frames": DATA_VADDR + at["frames"], "mode": DATA_VADDR + at["mode"]}
+
+
+def generate_direct(out_dir: Path) -> int:
+    prx, psp_header, settings = build_direct_prx()
+    manifest = {"schema": 1, "kind": "source-owned-psp-direct-state", "base": f"0x{BASE:08x}", "settings": settings,
+                "prx_sha256": sha256(prx)}
+    outputs = {out_dir / "guest.prx": prx, out_dir / "guest.psp": psp_header,
+               out_dir / "manifest.json": (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("ascii")}
+    changed = [path for path, contents in outputs.items() if write_if_changed(path, contents)]
+    print(f"DISPLAY_SMOKE_DIRECT_FIXTURE state={'updated' if changed else 'unchanged'} prx_sha256={sha256(prx)}")
+    return 0
+
+
+#: Guest time charged per scheduler boundary: ten times the default, so a run computes a tenth as long.
+DIRECT_SLICE_US = "1000"
+DIRECT_FILE = "NODISC-direct.nkstate"
+
+
+def _direct_run(build_dir: Path, *, frames: int = DIRECT_FRAMES, mode: int = DIRECT_MODE_NORMAL,
+                executable: Path | None = None, **values: str | None) -> tuple[int, str]:
+    """Run the direct-state guest, with its two settings written into a copy of its image."""
+    if executable is None:
+        executable = build_dir / f"{DIRECT_BUILD_STEM}.exe"
+        if not executable.exists():
+            executable = build_dir / DIRECT_BUILD_STEM
+    settings = _read_manifest(build_dir / "fixture")["settings"]
+    image = bytearray((build_dir / f"{DIRECT_BUILD_STEM}_image.bin").read_bytes())
+    struct.pack_into("<I", image, settings["frames"], frames)
+    struct.pack_into("<I", image, settings["mode"], mode)
+    with tempfile.TemporaryDirectory(prefix="display-smoke-direct-image-") as temp_dir:
+        image_path = Path(temp_dir) / "image.bin"
+        image_path.write_bytes(bytes(image))
+        return _offscreen_run(
+            [str(executable), "--image", str(image_path), f"0x{BASE:08x}", f"0x{ENTRY:08x}", "none", "none",
+             "--sched", "--gui", f"--expect-u32=0x{DIRECT_FRAMES_DONE:08x}:0x{frames:08x}"],
+            _savestate_env(**{"SR_DETERMINISTIC_SLICE_US": DIRECT_SLICE_US, "SR_REPLAY_CHECKPOINT_EVERY": "16",
+                              # Presses all through the run, so the pad's history differs from the boot's.
+                              "SR_PADPERIOD": "9", "SR_PADWIDTH": "4",
+                              **values}))
+
+
+def _direct_stream(path: Path) -> dict[int, str]:
+    """A checkpoint stream as its lines by VBLANK."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return {int(line.split()[2].removeprefix("frame=")): line for line in lines if line.startswith("NKCKPT v=1 ")}
+
+
+def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> int:
+    """Direct save states (#2146, #2172) on the direct-state guest in the full runtime.
+
+    The uninterrupted run, a run that saves mid-way and a fresh process that loads that state must
+    agree: the saving run's checkpoint stream is the uninterrupted one, and every checkpoint after
+    the save (each thread's registers, the scheduler, all of RAM and VRAM) is the same in the loaded
+    run, which replays nothing. The loaded run saves again, and that state continues the same way.
+    As a control, a state with one changed register word and correct hashes loads and does not agree.
+    Then the refusals: a state this build may not load, each before the guest runs, and a program or
+    a moment a state cannot hold, each by name, with nothing written and the run going on.
+    """
+    build_dir = build_dir.resolve()
+    tools = str(ROOT / "tools")
+    if tools not in sys.path:
+        sys.path.append(tools)
+    import nkstate
+
+    executable = build_dir / f"{DIRECT_BUILD_STEM}.exe"
+    if not executable.exists():
+        executable = build_dir / DIRECT_BUILD_STEM
+    other = executable.with_name(f"{DIRECT_BUILD_STEM}-other{executable.suffix}")
+
+    def need(condition: bool, what: str, output: str) -> None:
+        if not condition:
+            sys.stderr.write(output)
+            raise RuntimeError(what)
+
+    def saved_frame(output: str) -> int:
+        match = re.search(r"^DIRECTSTATE_SAVED frame=(\d+) asked=\d+ bytes=\d+ threads=\d+ path=", output, re.MULTILINE)
+        need(match is not None and "DIRECTSTATE_REFUSED" not in output, "the saving run saved nothing", output)
+        assert match is not None
+        return int(match.group(1))
+
+    def same_after(frame: int, stream: Path, plain: dict[int, str]) -> bool:
+        loaded = _direct_stream(stream)
+        later = [at for at in plain if at > frame]
+        return len(later) >= 1 and all(loaded.get(at) == plain[at] for at in later)
+
+    with tempfile.TemporaryDirectory(prefix="display-smoke-direct-") as temp_dir, ThreadPoolExecutor(3) as pool:
+        temp = Path(temp_dir)
+        folders = {name: temp / name for name in ("first", "second", "refused")}
+        for folder in folders.values():
+            folder.mkdir()
+        on = {"SR_DIRECT_STATE": "1"}
+
+        plain_run = pool.submit(_direct_run, build_dir, SR_REPLAY_CHECKPOINTS=str(temp / "plain.ckpt"))
+        saving_run = pool.submit(_direct_run, build_dir, SR_REPLAY_CHECKPOINTS=str(temp / "saved.ckpt"),
+                                 SR_SAVESTATE_DIR=str(folders["first"]), SR_SAVESTATE_AT="13", **on)
+        for name, future in (("uninterrupted", plain_run), ("saving", saving_run)):
+            code, out = future.result()
+            need(code == 0 and "status=PASS" in out, f"the {name} run exited {code}", out)
+        first = saved_frame(out)
+        plain = _direct_stream(temp / "plain.ckpt")
+        need((temp / "saved.ckpt").read_bytes() == (temp / "plain.ckpt").read_bytes(),
+             "the saving run's checkpoints differ from the uninterrupted run's", out)
+
+        state = folders["first"] / DIRECT_FILE
+        contents = state.read_bytes()
+        parsed = nkstate.parse(contents)
+
+        def rebuilt(segments: list[nkstate.Segment], **changes: object) -> bytes:
+            identity = nkstate.Identity(**{**vars(parsed.identity), **changes})
+            return nkstate.build(identity, segments)
+
+        # The control: the computing thread's loop counter ($s1), changed in a file that is otherwise
+        # valid. The CPU segment is a count, then per thread its uid and registers; the first is the
+        # live register file, and the worker is the third.
+        def with_changed_word(segment: nkstate.Segment) -> nkstate.Segment:
+            if segment.tag != "CPU ":
+                return segment
+            payload = bytearray(segment.payload)
+            payload[4 + 2 * (4 + nkstate.CPUSTATE_SIZE) + 4 + 4 * S1] ^= 1
+            return nkstate.Segment(segment.tag, segment.version, bytes(payload))
+
+        control = temp / "control.nkstate"
+        control.write_bytes(rebuilt([with_changed_word(segment) for segment in parsed.segments]))
+
+        loading = pool.submit(_direct_run, build_dir, SR_REPLAY_CHECKPOINTS=str(temp / "loaded.ckpt"),
+                              SR_LOADSTATE=str(state), SR_SAVESTATE_DIR=str(folders["second"]),
+                              SR_SAVESTATE_AT="37", **on)
+        control_run = pool.submit(_direct_run, build_dir, SR_REPLAY_CHECKPOINTS=str(temp / "control.ckpt"),
+                                  SR_LOADSTATE=str(control), **on)
+        code, out = loading.result()
+        need(code == 0 and "status=PASS" in out and f"DIRECTSTATE_LOADED frame={first} " in out
+             and "replaying" not in out, f"the loading run exited {code}", out)
+        need(same_after(first, temp / "loaded.ckpt", plain),
+             f"the run loaded at frame {first} differs from the uninterrupted run", out)
+        second = saved_frame(out)
+        code, out = control_run.result()
+        need(code == 0 and "DIRECTSTATE_LOADED " in out and not same_after(first, temp / "control.ckpt", plain),
+             "a state with a changed register went unnoticed", out)
+
+        code, out = _direct_run(build_dir, SR_REPLAY_CHECKPOINTS=str(temp / "again.ckpt"),
+                                SR_LOADSTATE=str(folders["second"] / DIRECT_FILE), **on)
+        need(code == 0 and "status=PASS" in out and f"DIRECTSTATE_LOADED frame={second} " in out
+             and same_after(second, temp / "again.ckpt", plain),
+             f"the state saved at frame {second} of a loaded run does not continue", out)
+
+        # Loads this build must refuse, each before a guest instruction runs.
+        def load(name: str, data: bytes) -> str:
+            path = temp / f"{name}.nkstate"
+            path.write_bytes(data)
+            return str(path)
+
+        damaged = bytearray(contents)
+        damaged[len(damaged) // 2] ^= 1
+
+        def with_moved_point(segment: nkstate.Segment, thread: int) -> nkstate.Segment:
+            """That thread's innermost frame at a point its body does not have. The segment is a
+            count, then per thread its uid, its frame count and its frames of four words."""
+            if segment.tag != "FRMS":
+                return segment
+            payload = bytearray(segment.payload)
+            at = 4
+            for _ in range(thread):
+                at += 8 + 16 * struct.unpack_from("<I", payload, at + 4)[0]
+            innermost = at + 8 + 16 * (struct.unpack_from("<I", payload, at + 4)[0] - 1)
+            struct.pack_into("<I", payload, innermost + 4, 0x12345678)
+            return nkstate.Segment(segment.tag, segment.version, bytes(payload))
+
+        def with_bytes(tag: str, offset: int, value: bytes) -> bytes:
+            """The state with these bytes in one segment and correct hashes: a file somebody made."""
+            segments = []
+            for entry in parsed.segments:
+                payload = entry.payload
+                if entry.tag == tag:
+                    payload = payload[:offset] + value + payload[offset + len(value):]
+                segments.append(nkstate.Segment(entry.tag, entry.version, payload))
+            return rebuilt(segments)
+
+        # GELQ is 64 lists of 80 bytes, a word of 64 bits, then the 64 free slots (hle_ge.c). The GE
+        # segment opens with GeState, whose world matrix cursor is at byte 248 (ge_shared.h).
+        slots = with_bytes("GELQ", 64 * 80 + 8, b"\xff" * 64)
+        cursor = with_bytes("GE  ", 248, struct.pack("<i", -1000))
+
+        shutil.copy2(executable, other)
+        with other.open("ab") as stream:
+            stream.write(b"\0")
+        # (what, the refusal's reason, a text its line holds, settings)
+        refusals = [
+            ("another executable", "executable-identity", "", {"executable": other, "SR_LOADSTATE": str(state)}),
+            ("another runtime build", "runtime-identity", "",
+             {"SR_LOADSTATE": load("runtime", rebuilt(parsed.segments, runtime="0" * 40))}),
+            ("another CpuState ABI", "abi-version", "",
+             {"SR_LOADSTATE": load("abi", nkstate.build(parsed.identity, parsed.segments,
+                                                        abi_version=parsed.abi_version + 1))}),
+            ("a damaged file", "segment-hash", "", {"SR_LOADSTATE": load("damaged", bytes(damaged))}),
+            ("a missing segment", "missing-segment", "GELQ",
+             {"SR_LOADSTATE": load("missing", rebuilt([entry for entry in parsed.segments if entry.tag != "GELQ"]))}),
+            ("a point the computing thread's body has not", "segment-payload", "",
+             {"SR_LOADSTATE": load("point", rebuilt([with_moved_point(entry, 1) for entry in parsed.segments]))}),
+            ("a wait in an import the thread is not in", "segment-payload", "",
+             {"SR_LOADSTATE": load("import", rebuilt([with_moved_point(entry, 2) for entry in parsed.segments]))}),
+            ("another clock setting", "segment-payload", "SR_DETERMINISTIC_SLICE_US",
+             {"SR_LOADSTATE": str(state), "SR_DETERMINISTIC_SLICE_US": "500"}),
+            ("another GE time model", "segment-payload", "SR_GE_TIMING",
+             {"SR_LOADSTATE": str(state), "SR_GE_TIMING": "1"}),
+            ("another drawing switch", "segment-payload", "SR_NO2DZ", {"SR_LOADSTATE": str(state), "SR_NO2DZ": "1"}),
+            ("a free slot past the list table", "segment-payload", "free-list index",
+             {"SR_LOADSTATE": load("slots", slots)}),
+            ("a matrix cursor before its matrix", "segment-payload", "GE register",
+             {"SR_LOADSTATE": load("cursor", cursor)}),
+        ]
+        # Programs and moments a state cannot hold: (what, settings, the refusal's reason and text).
+        holds = [
+            ("a semaphore", {"mode": DIRECT_MODE_SEMAPHORE}, "missing-exporter", "sceKernelCreateSema"),
+            ("a wait in sceCtrlReadBufferPositive", {"mode": DIRECT_MODE_PAD_WAIT}, "not-quiet", "0x1f803938"),
+            ("a stalled display list", {"mode": DIRECT_MODE_STALLED_LIST}, "not-quiet", "display list"),
+            ("an input script", {"SR_PADSCRIPT": load("pad", b"5 0008 4\n")}, "missing-exporter", "input script"),
+            ("an enhanced run", {"SR_ACE": TIMING_ACE_LINE}, "missing-exporter", "Ace Mode"),
+            ("a request past the run's end", {"SR_SAVESTATE_AT": "5000"}, "not-reached", "5000"),
+            ("a run that ends first", {"mode": DIRECT_MODE_STALLED_LIST, "frames": 40}, "not-quiet", "the run ended"),
+        ]
+        try:
+            loads = [pool.submit(_direct_run, build_dir, **{**on, **settings}) for _, _, _, settings in refusals]
+            asking = {**on, "frames": 90, "SR_SAVESTATE_DIR": str(folders["refused"]), "SR_SAVESTATE_AT": "20"}
+            saves = [pool.submit(_direct_run, build_dir, **{**asking, **settings}) for _, settings, _, _ in holds]
+            for (what, reason, text, _), future in zip(refusals, loads, strict=True):
+                code, out = future.result()
+                line = re.search(r"^DIRECTSTATE_LOAD_REFUSED .*$", out, re.MULTILINE)
+                need(code == 1 and line is not None and f"reason={reason} " in line.group(0) and text in line.group(0)
+                     and "DISPLAY_SET_MODE" not in out,
+                     f"a load with {what} was not refused as {reason} naming {text or 'nothing'} (exit {code})", out)
+            for (what, _, reason, text), future in zip(holds, saves, strict=True):
+                code, out = future.result()
+                line = re.search(r"^DIRECTSTATE_REFUSED .*$", out, re.MULTILINE)
+                need(code == 0 and "status=PASS" in out and line is not None and f"reason={reason} " in line.group(0)
+                     and text in line.group(0) and not any(folders["refused"].iterdir()),
+                     f"{what} was not refused as {reason} naming {text} (exit {code})", out)
+        finally:
+            other.unlink()
+
+        code, out = _direct_run(build_dir, SR_LOADSTATE=str(state), SR_DETERMINISTIC_CLOCK=None, **on)
+        need(code == 1 and "DIRECTSTATE_REFUSED reason=clock-not-deterministic " in out, "the host clock was taken", out)
+        if plain_build_dir is not None:
+            code, out = _savestate_run(plain_build_dir.resolve(), _savestate_env(
+                SR_SAVESTATE_DIR=str(folders["refused"]), **on))
+            need(code == 1 and "DIRECTSTATE_REFUSED reason=no-resume-points " in out,
+                 "a program with no resume points was taken", out)
+    print(f"DISPLAY_SMOKE_DIRECT_STATE status=PASS saved={first},{second} checkpoints={len(plain)} "
+          f"load_refusals={len(refusals) + 1} save_refusals={len(holds) + (plain_build_dir is not None)}")
     return 0
 
 
@@ -3335,6 +3916,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="run the guest at its manifest's 0x08810000 with cheats on: every cheat is refused",
     )
     cheats_relocated_parser.add_argument("--build-dir", type=Path, required=True)
+    generate_direct_parser = subparsers.add_parser(
+        "generate-direct", help="write the direct save state guest (#2146)")
+    generate_direct_parser.add_argument("--out-dir", type=Path, required=True)
+    direct_state_parser = subparsers.add_parser(
+        "direct-state",
+        help="save the running direct-state guest, load it in a fresh run and compare both with an uninterrupted run",
+    )
+    direct_state_parser.add_argument("--build-dir", type=Path, required=True)
+    direct_state_parser.add_argument("--plain-build-dir", type=Path,
+                                     help="a display-smoke build, which has no resume points")
     savestate_parser = subparsers.add_parser(
         "savestate",
         help="save a state mid-run, load it in a fresh run, and compare both with an uninterrupted run",
@@ -3406,6 +3997,10 @@ def main(argv: list[str] | None = None) -> int:
             return cheats_relocated(args.build_dir)
         if args.command == "savestate":
             return savestate_smoke(args.build_dir)
+        if args.command == "generate-direct":
+            return generate_direct(args.out_dir)
+        if args.command == "direct-state":
+            return direct_state_smoke(args.build_dir, args.plain_build_dir)
         if args.command == "cheats-windowed":
             return cheats_windowed(args.build_dir)
         if args.command == "timing-package":

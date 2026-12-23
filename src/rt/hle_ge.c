@@ -11,6 +11,7 @@
  * from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "state_direct.h" /* direct save states: the list queue (#2146) */
 
 /* Bounded provenance trace for issue #143.  The missing post-match/menu panels
  * reproduce in both renderers, so the next useful split is whether the guest
@@ -799,6 +800,41 @@ static uint32_t h_GeEdramSetAddrTranslation(CpuState *s) {
 /* Test-build-only reset to the measured boot width. */
 void sr_hle_test_ge_edram_reset(void) { s_ge_edram_width = GE_EDRAM_WIDTH_BOOT; }
 #endif
+/* Direct save states (state_direct.h). A list that has not reached its END keeps its place in the
+ * walk (ge.c's call stacks and pending SIGNAL), and one the timing model draws still owes its
+ * interrupt, so a state waits until no list is in flight. */
+int hle_ge_state_quiet(char *why, size_t cap) {
+    for (int i = 0; i < GE_LIST_MAX; i++) {
+        const int st = s_ge_lists[i].status;
+        if (st != GE_LIST_QUEUED && st != GE_LIST_STALLED && st != GE_LIST_PAUSED && st != GE_LIST_DRAWING)
+            continue;
+        snprintf(why, cap, "GE: display list 0x%08x is in flight", s_ge_lists[i].uid);
+        return 0;
+    }
+    if (hle_ge_finish_state_quiet()) return 1;
+    snprintf(why, cap, "GE: a finish or signal callback runs or waits");
+    return 0;
+}
+
+void hle_ge_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, s_ge_lists);
+    SR_STATE_FIELD(io, s_ge_list_done_bits);
+    SR_STATE_FIELD(io, s_ge_free_slots);
+    SR_STATE_FIELD(io, s_ge_free_head);
+    SR_STATE_FIELD(io, s_ge_free_count);
+    SR_STATE_FIELD(io, s_ge_free_ready);
+    SR_STATE_FIELD(io, s_ge_list_order);
+    SR_STATE_FIELD(io, s_ge_busy_until_ns);
+    SR_STATE_FIELD(io, s_ge_timing_seq);
+    SR_STATE_FIELD(io, s_ge_cb);
+    SR_STATE_FIELD(io, s_ge_edram_width);
+    int in_range = s_ge_free_head < GE_LIST_MAX && s_ge_free_count <= GE_LIST_MAX;
+    for (int i = 0; i < GE_LIST_MAX; i++) in_range &= s_ge_free_slots[i] < GE_LIST_MAX;
+    if (!io->failed && !in_range) sr_state_fail(io, "a GE free-list index is out of range");
+    char why[96];
+    if (io->loading && !io->failed && !hle_ge_state_quiet(why, sizeof why)) sr_state_fail(io, "%s", why);
+}
+
 static uint32_t h_GeDrawSync(CpuState *s) {
     if (ge_signal_handler_running()) return ge_signal_reentry_stop("sceGeDrawSync");
     /* sceGeDrawSync(mode): wait for (mode 0) or peek at (mode 1) the end of every queued GE

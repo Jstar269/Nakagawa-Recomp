@@ -2099,10 +2099,15 @@ int sr_aot_return_boundary_capture_return(CpuState *s, uint32_t target, const ui
 #define SR_RESUME_POINT_ENTRY 1u /* parked at the body's entry yield: it runs from its first word */
 #define SR_RESUME_POINT_YIELD 2u /* parked at a loop edge's yield: it continues at the edge's target */
 #define SR_RESUME_POINT_CALL  3u /* inside a direct call: it continues when the frame above returns */
+/* Inside an import whose wait is data (sched_state_describe): the frame is the import's stub, whose
+ * whole body is the import, and pc is the import's NID. No generated code is entered for it: the
+ * runtime finishes the import (sr_resume_import) and the call below continues. */
+#define SR_RESUME_POINT_IMPORT 4u
 
 typedef struct SrResumeFrame {
     uint32_t body; /* entry address of the generated body this frame runs in */
-    uint32_t pc;   /* the resume point: the parked PC, or the return PC of the frame's live call */
+    uint32_t pc;   /* the resume point: the parked PC, the return PC of the frame's live call, or
+                    * the NID of the import the frame waits in */
     uint32_t kind; /* SR_RESUME_POINT_*; one PC can be two kinds of point with two continuations */
     uint32_t sp;   /* the body's entry $sp: the $sp of the call that entered it */
 } SrResumeFrame;
@@ -2151,9 +2156,21 @@ SrResumeStatus sr_resume_describe(const SrAotReturnBoundaryStack *stack, const C
                                   SrResumeFrame *frames, uint32_t capacity, uint32_t *count,
                                   char *detail, size_t detail_cap);
 
+/* The same for a thread switched out inside the import `nid`, whose stub the innermost call
+ * entered: every frame but the last is a call point, and the last is the stub's import point. The
+ * stub is checked: its first guest word is `jr $ra`, so finishing the import finishes its body.
+ * Whether the import's wait can be continued from data is the caller's question. */
+SrResumeStatus sr_resume_describe_import(const SrAotReturnBoundaryStack *stack, const CpuState *s,
+                                         uint32_t nid, SrResumeFrame *frames, uint32_t capacity,
+                                         uint32_t *count, char *detail, size_t detail_cap);
+
+/* Finishes the import `nid` a restored thread was waiting in, as its handler and sr_syscall would
+ * have after the wait. NULL (the default) refuses every import point. */
+extern void (*sr_resume_import)(CpuState *s, uint32_t nid);
+
 /* Whether this build can resume `frames`: every body registered, current and state-resumable,
- * every point one the body has, a call point in every frame but the innermost and a parked
- * point there, and each call point's callee the body of the frame above. Asks each body about
+ * every point one the body has, a call point in every frame but the innermost and a parked or an
+ * import point there, and each call point's callee the body of the frame above. Asks each body about
  * its point: the body's first statement takes the question to its switch, so no guest
  * instruction, yield point or host-stack check runs, no guest state changes, and it may be
  * called from any host context. */
@@ -2179,6 +2196,7 @@ typedef struct SrResumeEntry {
 extern const SrResumeFrame *sr_resume_request;
 extern size_t sr_tail_drains_live;
 void sr_resume_register_body(uint32_t body, RecompFn fn);
+size_t sr_resume_body_count(void);   /* 0: the program was not translated with --state-resume */
 SrResumeEntry sr_resume_take(CpuState *s, uint32_t body);
 void sr_resume_inner(CpuState *s);
 void sr_resume_probe_hit(uint32_t kind, uint32_t callee);
