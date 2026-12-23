@@ -1582,8 +1582,15 @@ static size_t seal_with_disc_library_recipe(uint8_t *out, size_t cap, const uint
  * lib01.prx, ... in PSP_GAME/USRDIR/module: PVD at 16, root 17, PSP_GAME 18,
  * SYSDIR 19, USRDIR 20, module directory 21, PARAM.SFO 22, EBOOT.BIN 23, one
  * sector per module from 24. Synthetic bytes only. */
-static void write_input_class_iso(const char *path, const char *disc_id,
-                                  bool encrypted_eboot, size_t module_count) {
+typedef struct {
+    const uint8_t *data;
+    size_t size;
+} SealedFile;
+
+/* With eboot and module, those bytes take the place of the EBOOT.BIN and of every module. */
+static void write_sealed_class_iso(const char *path, const char *disc_id,
+                                   bool encrypted_eboot, size_t module_count,
+                                   const SealedFile *eboot, const SealedFile *module) {
     enum { SECTOR = 2048, ROOT = 17, GAME = 18, SYSDIR = 19, USRDIR = 20,
            MODDIR = 21, SFO = 22, EBOOT = 23, FIRST_MODULE = 24 };
     static const uint8_t dot[1] = { 0 };
@@ -1603,6 +1610,11 @@ static void write_input_class_iso(const char *path, const char *disc_id,
     encrypted[0x27] = 1;    /* one segment */
     encrypted[0x55] = 0x10; /* of 0x1000 bytes */
     build_synthetic_mips_elf(plain);
+    const SealedFile unreadable = { encrypted, sizeof(encrypted) };
+    const SealedFile unsealed = { plain, sizeof(plain) };
+    if (eboot == NULL) eboot = encrypted_eboot ? &unreadable : &unsealed;
+    if (module == NULL) module = &unreadable;
+    assert(eboot->size <= SECTOR && module->size <= SECTOR);
 
     uint8_t *pvd = image + 16 * SECTOR;
     pvd[0] = 1;
@@ -1628,8 +1640,7 @@ static void write_input_class_iso(const char *path, const char *disc_id,
     off = iso_dir_record(sysdir, dot, 1, SYSDIR, SECTOR, true);
     off += iso_dir_record(sysdir + off, dotdot, 1, GAME, SECTOR, true);
     iso_dir_record(sysdir + off, (const uint8_t *)"EBOOT.BIN;1", 11, EBOOT,
-                   encrypted_eboot ? (uint32_t)sizeof(encrypted) : (uint32_t)sizeof(plain),
-                   false);
+                   (uint32_t)eboot->size, false);
 
     uint8_t *usrdir = image + USRDIR * SECTOR;
     off = iso_dir_record(usrdir, dot, 1, USRDIR, SECTOR, true);
@@ -1643,23 +1654,24 @@ static void write_input_class_iso(const char *path, const char *disc_id,
         char name[16];
         snprintf(name, sizeof(name), "lib%02u.prx", (unsigned)i);
         off += iso_dir_record(moddir + off, (const uint8_t *)name, strlen(name),
-                              (uint32_t)(FIRST_MODULE + i), (uint32_t)sizeof(encrypted),
+                              (uint32_t)(FIRST_MODULE + i), (uint32_t)module->size,
                               false);
-        memcpy(image + (FIRST_MODULE + i) * SECTOR, encrypted, sizeof(encrypted));
+        memcpy(image + (FIRST_MODULE + i) * SECTOR, module->data, module->size);
     }
     assert(off <= SECTOR);
 
     memcpy(image + SFO * SECTOR, sfo, sfo_size);
-    if (encrypted_eboot) {
-        memcpy(image + EBOOT * SECTOR, encrypted, sizeof(encrypted));
-    } else {
-        memcpy(image + EBOOT * SECTOR, plain, sizeof(plain));
-    }
+    memcpy(image + EBOOT * SECTOR, eboot->data, eboot->size);
     FILE *file = fopen(path, "wb");
     assert(file != NULL);
     assert(fwrite(image, 1, total, file) == total);
     assert(fclose(file) == 0);
     free(image);
+}
+
+static void write_input_class_iso(const char *path, const char *disc_id,
+                                  bool encrypted_eboot, size_t module_count) {
+    write_sealed_class_iso(path, disc_id, encrypted_eboot, module_count, NULL, NULL);
 }
 
 /* A prototype disc that boots its plain BOOT.BIN beside an all-zero EBOOT.BIN, under
@@ -21340,6 +21352,127 @@ static void test_game_build_check_names_the_executable_build(void) {
    title's folder. The synthetic ~PSP containers here do not decrypt with the
    built-in tables (#295), so each stays needed until the test writes a plain
    copy, as a user would. */
+static void expect_file_bytes(const char *path, const unsigned char *bytes, size_t size) {
+    unsigned char read_back[256];
+    FILE *file = fopen(path, "rb");
+    assert(file != NULL && size < sizeof(read_back));
+    assert(fread(read_back, 1, sizeof(read_back), file) == size);
+    assert(fclose(file) == 0);
+    assert(memcmp(read_back, bytes, size) == 0);
+}
+
+/* #5583: two dumps with one disc ID. Each build gets the program and module of its own disc,
+   looking at the other one changes nothing, and the user's own copy stays. */
+static void test_each_dump_builds_from_its_own_copies(void) {
+    const char sep = nk_platform_path_separator();
+    char root[256], user[300], iso[2][NK_MAX_PATH], elf[NK_MAX_PATH], prx[NK_MAX_PATH];
+    unsigned char program[2][88], module[2][88], own[88];
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    assert(strlen(native_test_get_root()) < 200);
+    snprintf(root, sizeof(root), "%.200s%ctwo-dumps", native_test_get_root(), sep);
+    snprintf(user, sizeof(user), "%s%cuser", root, sep);
+    snprintf(elf, sizeof(elf), "%s%ctitles%cTEST00014%cdecrypted%cEBOOT.elf", user, sep, sep, sep, sep);
+    snprintf(prx, sizeof(prx), "%s%ctitles%cTEST00014%cdecrypted%clib00.prx", user, sep, sep, sep, sep);
+    assert(nk_platform_mkdir_p(user));
+    player_app_set_runtime_root(app, user);
+    for (int i = 0; i < 2; i++) {
+        uint8_t sealed_program[0x150 + 96], sealed_module[0x150 + 96];
+        SealedFile eboot = { sealed_program, 0 }, library = { sealed_module, 0 };
+        build_synthetic_mips_elf(program[i]);
+        build_synthetic_guest_prx(module[i]);
+        program[i][87] ^= (unsigned char)(0x11 * i);
+        module[i][87] ^= (unsigned char)(0x11 * i);
+        eboot.size = seal_with_builtin_recipe(sealed_program, sizeof(sealed_program), program[i],
+                                              sizeof(program[i]), 0xD91613F0u, 0xD91613F0u);
+        library.size = seal_with_disc_library_recipe(sealed_module, sizeof(sealed_module), module[i],
+                                                     sizeof(module[i]), 0x457B05F0u, 0x457B05F0u,
+                                                     0x0006u, 4u);
+        snprintf(iso[i], sizeof(iso[i]), "%s%cdump-%d.iso", root, sep, i);
+        write_sealed_class_iso(iso[i], "TEST00014", true, 1, &eboot, &library);
+    }
+    app->game_count = 1;
+    snprintf(app->games[0].disc_id, sizeof(app->games[0].disc_id), "TEST00014");
+    snprintf(app->games[0].title_id, sizeof(app->games[0].title_id), "experimental-test00014");
+    snprintf(app->games[0].title_name, sizeof(app->games[0].title_name), "Two dumps");
+    snprintf(app->games[0].disc_version, sizeof(app->games[0].disc_version), "1.00");
+    snprintf(app->games[0].selected_executable, sizeof(app->games[0].selected_executable), "EBOOT.BIN");
+    app->games[0].is_experimental = true;
+    app->games[0].executable_eboot_kind = NK_ISO_EXEC_PSP_ENCRYPTED;
+    app->games[0].executable_selection = NK_ISO_EXEC_SELECTION_NONE;
+    write_experimental_profile_fixture(user, "TEST00014", "experimental-test00014", "EBOOT.BIN",
+                                       FIXTURE_SHA256);
+#define SELECT_DUMP(i) snprintf(app->games[0].iso_path, sizeof(app->games[0].iso_path), "%s", iso[i])
+
+    SELECT_DUMP(0);
+    app->games[0].iso_size_bytes = (uint64_t)nk_platform_get_file_size(iso[0]);
+    assert(player_app_build_package_preflight(app, 0, true));
+    expect_file_bytes(elf, program[0], sizeof(program[0]));
+    expect_file_bytes(prx, module[0], sizeof(module[0]));
+
+    /* The second dump picked, its page opened, or checked while a build runs: nothing moves. */
+    {
+        IsoInspectResult inspected;
+        memset(&inspected, 0, sizeof(inspected));
+        assert(iso_inspect_file(iso[1], &inspected) && inspected.success);
+        app->inspecting_game = app->games[0];
+        snprintf(app->inspecting_game.iso_path, sizeof(app->inspecting_game.iso_path), "%s", iso[1]);
+        player_app_build_compatibility_preflight(app, true, true, &inspected.executables);
+    }
+    SELECT_DUMP(1);
+    assert(player_app_build_package_preflight(app, 0, false));
+    app->build_session.is_building = true;
+    assert(player_app_build_package_preflight(app, 0, true));
+    app->build_session.is_building = false;
+    expect_file_bytes(elf, program[0], sizeof(program[0]));
+    expect_file_bytes(prx, module[0], sizeof(module[0]));
+
+#if defined(_WIN32) || defined(_WIN64)
+    /* A copy that can't be replaced stops the build; the other disc's is never used. Both are
+       held at first, or the check would already renew the one that is free. */
+    {
+        const char *const held_path[2] = { elf, prx };
+        HANDLE held[2];
+        for (int file = 0; file < 2; file++) {
+            held[file] = CreateFileA(held_path[file], GENERIC_READ, FILE_SHARE_READ, NULL,
+                                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            assert(held[file] != INVALID_HANDLE_VALUE);
+        }
+        for (int file = 0; file < 2; file++) {
+            const PlayerPreflightCheck *blocker;
+            assert(!player_app_build_package_preflight(app, 0, true));
+            blocker = player_app_package_build_preflight_blocker(app, 0);
+            assert(blocker && strcmp(blocker->code, file ? "GUEST_MODULES" : "EXECUTABLE") == 0);
+            assert(strstr(blocker->message, "could not be replaced") != NULL);
+            assert(CloseHandle(held[file]));
+        }
+    }
+#endif
+    /* The build of the second dump starts, and then one of the first again. */
+    for (int i = 1; i >= 0; i--) {
+        SELECT_DUMP(i);
+        assert(player_app_build_package_preflight(app, 0, true));
+        expect_file_bytes(elf, program[i], sizeof(program[i]));
+        expect_file_bytes(prx, module[i], sizeof(module[i]));
+    }
+
+    /* The user's own program stays, whichever disc is built. */
+    build_synthetic_mips_elf(own);
+    own[87] ^= 0x5Au;
+    {
+        FILE *file = fopen(elf, "wb");
+        assert(file != NULL && fwrite(own, 1, sizeof(own), file) == sizeof(own));
+        assert(fclose(file) == 0);
+    }
+    SELECT_DUMP(1);
+    assert(player_app_build_package_preflight(app, 0, true));
+    expect_file_bytes(elf, own, sizeof(own));
+    expect_file_bytes(prx, module[1], sizeof(module[1]));
+#undef SELECT_DUMP
+    free(app);
+    printf("[PLAYER_STATE_TEST] each dump builds from its own decrypted copies PASS\n");
+}
+
 /* Owner decision of 2026-11-20 on F-2281ebab (option b): a prototype disc's library
  * entry made under the v1 key keeps it. Check again on the disc being added under that
  * key, and the package check of its library entry, both read the disc as that entry's,
@@ -34567,27 +34700,7 @@ int main(int argc, char **argv) {
             assert(check && check->status == PREFLIGHT_OK);
             assert(strstr(check->message, "The decrypted EBOOT.elf in the title's folder") != NULL);
 
-            /* Another dump under the same disc ID gets its own program, not the first one's
-               (#5583). */
-            plain_elf[sizeof(plain_elf) - 1] ^= 0x33u;
-            sealed_len = seal_with_builtin_recipe(sealed, sizeof(sealed), plain_elf,
-                                                  sizeof(plain_elf), 0xD91613F0u, 0xD91613F0u);
-            write_sysdir_eboot_iso(sealed_iso, sealed, sealed_len);
-            player_app_build_compatibility_preflight(wiz, true, true, &executable_report);
-            check = find_preflight_check(&wiz->wizard.preflight, "EXECUTABLE");
-            assert(check && check->status == PREFLIGHT_OK);
-            assert(strstr(check->message, "decrypted from the disc with the built-in tables") != NULL);
-            produced = fopen(decrypted_elf, "rb");
-            assert(produced != NULL);
-            assert(fread(read_back, 1, sizeof(read_back), produced) == sizeof(plain_elf));
-            assert(fclose(produced) == 0);
-            assert(memcmp(read_back, plain_elf, sizeof(plain_elf)) == 0);
-
-            /* A copy the user put there wins and is never replaced, for another dump neither. */
-            plain_elf[sizeof(plain_elf) - 1] ^= 0x33u;
-            sealed_len = seal_with_builtin_recipe(sealed, sizeof(sealed), plain_elf,
-                                                  sizeof(plain_elf), 0xD91613F0u, 0xD91613F0u);
-            write_sysdir_eboot_iso(sealed_iso, sealed, sealed_len);
+            /* A copy the user put there wins and is never replaced. */
             build_synthetic_mips_elf(user_elf);
             user_elf[sizeof(user_elf) - 1] ^= 0x5Au; /* differs from the disc's */
             produced = fopen(decrypted_elf, "wb");
@@ -34776,14 +34889,13 @@ int main(int argc, char **argv) {
                     }
                 }
 
-                /* The second one finds the first one's copy, and takes the disc's own (#5583). */
-                remove(module_copy);
                 for (uint32_t tag = 0x457B05F0u; tag <= 0x457B06F0u; tag += 0x100u) {
                     library_len = seal_with_disc_library_recipe(
                         library, sizeof(library), prx_bytes, sizeof(prx_bytes), tag, tag,
                         0x0006u, 4u);
                     write_guest_module_disc(module_iso_path, "ULUS99996", "libfont.prx",
                                             library, library_len);
+                    remove(module_copy);
                     player_app_build_compatibility_preflight(wiz, true, true,
                                                              &executable_report);
                     module_check = find_preflight_check(&wiz->wizard.preflight, "GUEST_MODULES");
@@ -34797,8 +34909,8 @@ int main(int argc, char **argv) {
                            sizeof(prx_bytes));
                     assert(fclose(produced) == 0);
                     assert(memcmp(read_back, prx_bytes, sizeof(prx_bytes)) == 0);
+                    assert(remove(module_copy) == 0);
                 }
-                assert(remove(module_copy) == 0);
 
                 /* No PARAM.SFO: the image is not read as a game disc. */
                 library_len = seal_with_disc_library_recipe(
@@ -42954,6 +43066,7 @@ int main(int argc, char **argv) {
     fflush(stdout);
     test_input_classification_and_check_again();
     test_prototype_entry_keeps_its_v1_key();
+    test_each_dump_builds_from_its_own_copies();
     test_prototype_expansion_follows_its_entry_key();
     test_prototype_old_key_keeps_its_catalog_entry();
     test_game_build_check_names_the_executable_build();

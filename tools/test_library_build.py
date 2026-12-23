@@ -712,6 +712,22 @@ class LibraryBuildTests(unittest.TestCase):
         self.assertEqual(decrypt_tool.decrypt_disc(plain, self.data, "TEST70061", runner=runner),
                          [], "a plain executable needs nothing")
 
+        # Another dump with the same disc ID gets its own program (#5583), and a second run on it
+        # keeps that. The user's own copy, which no longer matches the record, always stays.
+        other = self.discs / "other.iso"
+        create_test_iso_with_executables(other, b"~PSP" + b"\1" * 60, disc_id="TEST70060")
+        first_elf = decrypted_elf
+        decrypted_elf = first_elf[:-1] + bytes([first_elf[-1] ^ 0x11])
+        rows = decrypt_tool.decrypt_disc(other, self.data, "TEST70060", runner=runner)
+        self.assertNotIn("kept", rows[0])
+        self.assertEqual(target.read_bytes(), decrypted_elf)
+        rows = decrypt_tool.decrypt_disc(other, self.data, "TEST70060", runner=runner)
+        self.assertIs(rows[0].get("kept"), True)
+        target.write_bytes(first_elf)
+        rows = decrypt_tool.decrypt_disc(encrypted, self.data, "TEST70060", runner=runner)
+        self.assertIs(rows[0].get("kept"), True)
+        self.assertEqual(target.read_bytes(), first_elf)
+
         # A module set the intake refuses keeps its boundary; the executable is still decrypted.
         from nk_core import iso_inspect
         refused = iso_inspect.IsoInspectionError("DUPLICATE_DISC_MODULE_BASENAME: synthetic")

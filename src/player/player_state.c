@@ -16405,23 +16405,24 @@ static bool player_decrypted_source_path(const char *copy, char *out, size_t out
 
 /* Removes a copy this player decrypted from another disc's file, so the disc's own is decrypted
    again. Anything in doubt stays: no record, a copy changed since, a disc that can't be read.
+   False only for a copy that is another disc's and could not be removed: it must not be used.
    *reader is opened on the first copy that has a record; the caller closes it. */
-static void player_drop_stale_decrypted_copy(NkIsoReader **reader, const char *iso_path,
+static bool player_drop_stale_decrypted_copy(NkIsoReader **reader, const char *iso_path,
                                              const char *member_path, const char *copy) {
     char record_path[NK_MAX_PATH * 2 + 340];
     char from[65] = "", as_written[65] = "", now[65];
     FILE *record;
     int fields;
-    if (!player_decrypted_source_path(copy, record_path, sizeof(record_path))) return;
+    if (!player_decrypted_source_path(copy, record_path, sizeof(record_path))) return true;
     record = nk_fopen_utf8(record_path, "rb");
-    if (!record) return;
+    if (!record) return true;
     fields = fscanf(record, "sha256:%64[0-9a-f] sha256:%64[0-9a-f]", from, as_written);
     fclose(record);
-    if (fields != 2 || strlen(from) != 64u || strlen(as_written) != 64u) return;
+    if (fields != 2 || strlen(from) != 64u || strlen(as_written) != 64u) return true;
     if (!*reader) *reader = nk_iso_reader_open(iso_path);
-    if (!player_hash_disc_member(*reader, member_path, now) || strcmp(now, from) == 0) return;
-    if (!player_hash_file(copy, now) || strcmp(now, as_written) != 0) return;
-    (void)nk_remove_utf8(copy);
+    if (!player_hash_disc_member(*reader, member_path, now) || strcmp(now, from) == 0) return true;
+    if (!player_hash_file(copy, now) || strcmp(now, as_written) != 0) return true;
+    return nk_remove_utf8(copy) == 0;
 }
 
 /* Written before the copy takes its place, so no copy of this player's is ever without one. */
@@ -18089,7 +18090,7 @@ static PlayerModuleScanStatus player_scan_disc_modules(
    each unusable user copy is recorded in preflight->input. */
 static bool player_check_guest_modules(const GameRecord *game,
                                        PlayerCompatibilityPreflight *preflight,
-                                       const char *runtime_root) {
+                                       const char *runtime_root, bool renew_copies) {
     PlayerInputReport *input = &preflight->input;
     PlayerModuleCandidate *modules = NULL;
     char decrypted_dir[NK_MAX_PATH * 2];
@@ -18163,7 +18164,19 @@ static bool player_check_guest_modules(const GameRecord *game,
             }
             continue;
         }
-        player_drop_stale_decrypted_copy(&reader, game->iso_path, module->rel_path, module_path);
+        if (renew_copies && !player_drop_stale_decrypted_copy(&reader, game->iso_path,
+                                                              module->rel_path, module_path)) {
+            if (module->encrypted) input->encrypted_total++;
+            player_input_note_file(input, module->name, module->rel_path,
+                                   PLAYER_INPUT_FILE_UNUSABLE);
+            not_ready++;
+            if (first_name[0] == '\0') {
+                snprintf(first_name, sizeof(first_name), "%.200s", module->name);
+                snprintf(first_detail, sizeof(first_detail),
+                         "the copy of another disc's module could not be replaced");
+            }
+            continue;
+        }
         /* A user-supplied plain module always wins and is never overwritten. */
         existing = nk_fopen_utf8(module_path, "rb");
         if (module->encrypted) input->encrypted_total++;
@@ -18996,10 +19009,13 @@ static void player_classify_input(const GameRecord *game, const char *runtime_ro
     }
 }
 
+/* renew_copies: a decrypted copy made from another disc's file is made again from this one
+   (#5583). Only the check that starts a build asks for it: a disc that is just looked at must
+   not take the copies of the game in the library, which a build may be reading. */
 static void player_build_compatibility_preflight_for_game(
     PlayerApp *app, const GameRecord *game,
     PlayerCompatibilityPreflight *preflight, bool disc_readable,
-    bool param_sfo_parsed, const NkIsoExecutableReport *executables) {
+    bool param_sfo_parsed, const NkIsoExecutableReport *executables, bool renew_copies) {
     if (!app || !game || !preflight) return;
     memset(preflight, 0, sizeof(*preflight));
     char runtime_root[NK_MAX_PATH];
@@ -19072,13 +19088,14 @@ static void player_build_compatibility_preflight_for_game(
         static const unsigned int issues[] = { 308 };
         char decrypted_dir[NK_MAX_PATH * 2];
         char decrypted_elf[NK_MAX_PATH * 2];
-        if (disc_readable && game->iso_path[0] &&
+        bool stale_copy = false;
+        if (renew_copies && disc_readable && game->iso_path[0] &&
             player_decrypted_eboot_paths(runtime_root, game->disc_id, decrypted_dir,
                                          sizeof(decrypted_dir), decrypted_elf,
                                          sizeof(decrypted_elf))) {
             NkIsoReader *reader = NULL;
-            player_drop_stale_decrypted_copy(&reader, game->iso_path,
-                                             "PSP_GAME/SYSDIR/EBOOT.BIN", decrypted_elf);
+            stale_copy = !player_drop_stale_decrypted_copy(
+                &reader, game->iso_path, "PSP_GAME/SYSDIR/EBOOT.BIN", decrypted_elf);
             if (reader) nk_iso_reader_close(reader);
         }
         PlayerDecryptedEbootState decrypted_state = player_find_decrypted_eboot(
@@ -19086,7 +19103,13 @@ static void player_build_compatibility_preflight_for_game(
             sizeof(decrypted_dir), decrypted_elf, sizeof(decrypted_elf));
         const char *decrypt_status = "";
         char decrypt_detail[320] = "";
-        if (decrypted_state == PLAYER_DECRYPTED_EBOOT_MISSING && device_path) {
+        if (stale_copy) {
+            decrypted_state = PLAYER_DECRYPTED_EBOOT_MISSING;
+            decrypt_status = "IO_FAILURE";
+            (void)nk_shared_text_copy(decrypt_detail, sizeof(decrypt_detail),
+                                      "the copy of another disc's program could not be replaced",
+                                      NK_SHARED_TEXT_COPY_TRUNCATE);
+        } else if (decrypted_state == PLAYER_DECRYPTED_EBOOT_MISSING && device_path) {
             /* Never opened (#3337): the result of a disc that cannot be read, with why. */
             decrypt_status = "IO_FAILURE";
             (void)nk_shared_text_copy(decrypt_detail, sizeof(decrypt_detail),
@@ -19234,7 +19257,7 @@ static void player_build_compatibility_preflight_for_game(
         }
     }
 
-    if (disc_readable && !player_check_guest_modules(game, preflight, runtime_root)) {
+    if (disc_readable && !player_check_guest_modules(game, preflight, runtime_root, renew_copies)) {
         input_unsupported = true;
     }
     player_classify_input(game, runtime_root, input, input_unsupported);
@@ -19342,7 +19365,7 @@ void player_app_build_compatibility_preflight(
     if (!app) return;
     player_build_compatibility_preflight_for_game(
         app, &app->inspecting_game, &app->wizard.preflight,
-        disc_readable, param_sfo_parsed, executables);
+        disc_readable, param_sfo_parsed, executables, false);
     player_dev_log_add(app, "disc", "%.16s program input: %s, %u of %u encrypted files have "
                        "a decrypted copy, %u still to supply",
                        app->inspecting_game.disc_id[0] ? app->inspecting_game.disc_id : "disc",
@@ -19698,7 +19721,7 @@ bool player_app_build_package_preflight(PlayerApp *app, int game_index,
 
     player_build_compatibility_preflight_for_game(
         app, game, &checks, inspected.success, inspected.param_sfo_parsed,
-        &inspected.executables);
+        &inspected.executables, force && !app->build_session.is_building);
     preflight->input = checks.input;
     player_input_file_sizes(&preflight->input, preflight->input_file_sizes);
     blocking = player_preflight_blocking_check(&checks);
