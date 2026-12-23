@@ -2,13 +2,17 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <!-- Copyright (C) 2026 the Nakagawa Recomp authors -->
 <!-- Debug builds only: TitleActivity can be started from adb (am start) to run a bundled title
-     without the launcher, for device tests. Release builds keep it private. -->
+     without the launcher, for device tests. Release builds keep it private.
+     android.permission.DUMP: a caller must hold it (#5129). adb's shell does; an ordinary app is
+     not granted it, only system apps or one a person grants it to over adb. The launcher, in
+     this app, needs none. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
     <application>
         <activity
             android:name=".TitleActivity"
             android:exported="true"
+            android:permission="android.permission.DUMP"
             tools:replace="android:exported" />
     </application>
 </manifest>

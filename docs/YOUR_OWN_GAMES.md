@@ -243,7 +243,8 @@ aren't supported.
 ### Homebrew
 
 PSP homebrew (programs the community wrote, with no game from a shop in them) is added the same way: pick its
-`EBOOT.PBP`. The player accepts unencrypted homebrew, which needs no keys. The player writes a small disc image
+`EBOOT.PBP`. The player accepts unencrypted homebrew, which needs no keys, and signed homebrew, whose encrypted
+program it decrypts with the built-in game tables as it does a disc's. The player writes a small disc image
 from the package once, on this PC, in `<user data>/discs/<key>/<key>.iso`, holding the program and its icon, and
 adds that image as if you had picked it. The folder the `EBOOT.PBP` is in comes with it, copied beside the image
 (`<key>.ms0`): the program runs from `ms0:/PSP/GAME/<folder>/` on the launch's Memory Stick, so it finds its files.
@@ -270,10 +271,10 @@ is replaced. Homebrew is
 **Experimental**: nobody has checked a program unless [`COMPATIBILITY.md`](COMPATIBILITY.md#homebrew-limits)
 says so. Your `EBOOT.PBP` and its folder are only read, never changed.
 
-Some homebrew can't run, and the player says which kind when you pick it: an encrypted program, kernel-mode
-homebrew and custom-firmware plugins (they need the PSP's own kernel), and anything that is not a PSP program.
-A program that writes its own machine code while it runs, such as an emulator with a JIT, starts and then stops
-at the first jump into that code. A folder too large to copy (over 1 GiB, 4,096 files and folders, or 16 levels
+Some homebrew can't run, and the player says which kind when you pick it: an encrypted program it can't
+decrypt, kernel-mode homebrew and custom-firmware plugins (they need the PSP's own kernel), and anything that is
+not a PSP program. A program that writes its own machine code while it runs, such as an emulator with a JIT,
+starts and then stops at the first jump into that code. A folder too large to copy (over 1 GiB, 4,096 files and folders, or 16 levels
 of folders), one that holds a link or a file kept in the cloud, one with a name a PSP's Memory Stick can't hold,
 and one that is or holds one of your personal folders (your home folder, Desktop, Documents, Downloads and the
 like) is refused when you pick the program. [Homebrew limits](COMPATIBILITY.md#homebrew-limits) lists each kind.
@@ -473,10 +474,10 @@ The warning appears once per run
 - **PlayStation Store package:** a file that starts with the `PBP` package
   signature is a package, not a disc image, whatever it is called. The player
   turns a PSN release of a UMD game into its disc image (see
-  [What an encrypted file reports](#what-an-encrypted-file-reports)) and imports supported unencrypted
+  [What an encrypted file reports](#what-an-encrypted-file-reports)) and imports supported
   homebrew. A PSOne Classic is refused as `PSONE_CLASSIC_UNSUPPORTED` and a system software update as
-  `FIRMWARE_OUT_OF_SCOPE`. Unsupported programs can also get a more specific reason, such as
-  `PBP_ENCRYPTED_EXECUTABLE_UNSUPPORTED` or `HOMEBREW_KERNEL_MODE_UNSUPPORTED`. Command-line inspection
+  `FIRMWARE_OUT_OF_SCOPE`. Unsupported programs can also get a more specific reason, such as a
+  decryption result (`KEY_REQUIRED`) or `HOMEBREW_KERNEL_MODE_UNSUPPORTED`. Command-line inspection
   refuses PBP inputs. It reports `PBP_PACKAGE_UNSUPPORTED` if the package header and metadata pass its
   checks, or a specific error such as `PBP_HEADER_TRUNCATED` if the header is incomplete.
 - **Encrypted program:** the player decrypts it from your own disc
@@ -528,7 +529,7 @@ every part of the PSP, with the issues that track them.
 
 | Area | Today | Tracking |
 | --- | --- | --- |
-| Encrypted programs and PRX modules | The player decrypts UMD disc images (`.iso`) with built-in tables, and turns PSN releases of UMD games (`EBOOT.PBP`) into their disc image first. A file it can't decrypt is named, and a decrypted copy from your own disc can stand in. PGD-protected data files on your disc are read in memory while the game runs, with no setting. Other PSN packages aren't decrypted. | [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308) |
+| Encrypted programs and PRX modules | The player decrypts UMD disc images (`.iso`) with built-in tables, and turns PSN releases of UMD games (`EBOOT.PBP`) into their disc image first. A homebrew `EBOOT.PBP` whose program is encrypted (signed homebrew) is decrypted the same way. A file it can't decrypt is named, and a decrypted copy from your own disc can stand in. PGD-protected data files on your disc are read in memory while the game runs, with no setting. Other PSN packages aren't decrypted. | [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308) |
 | Commercial-game packages in public builds | Packages build with the public runtime, and public builds draw imported PGF fonts through the project-authored reader for supported inputs (PR [#474](https://github.com/Jstar269/nakagawa-recomp/pull/474)). The reader draws supported composite glyphs and uses ranges for glyph lookup when the first compressed character-map subtable has ranges ([#521](https://github.com/Jstar269/nakagawa-recomp/issues/521)). A populated shadow map requires 16-bit entries. An empty shadow map allows a declared entry width of 0 or 16 bits. | [PGF_SPEC.md §4](cleanroom/PGF_SPEC.md#4-non-requirements-and-named-boundaries) |
 | Games other than the maintainer-tested ones | Other games import as **UNTESTED**, and read **EXPERIMENTAL** only once someone has seen them start. | [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308) |
 
@@ -568,11 +569,11 @@ any command with `--help` for its exact options. The runtime's environment switc
 | `inspect <iso> [--json] [--user-data-root DIR]` | A PSP `.iso` and its `PSP_GAME/PARAM.SFO` | Title, disc ID, executable kind and whether packages, fonts and decrypted inputs are present |
 | `prepare <iso> [--dest DIR] [--user-data-root DIR] [--player EXE]` | A PSP `.iso` | Adds the disc to the library (raw discs may go to `--dest`); archive discs are set up through the player executable |
 | `build-package <disc_id> [--module-dir DIR] [--psp-header HDR] [--progress-json [FILE]] [--log-file FILE]` | The selected library entry and its build inputs | Builds or reuses a package. `--progress-json` emits one JSON object per progress event. |
-| `launch <game_dir> [--profile NAME] [--fps-cap N] [--software]` | A prepared game directory with its `manifest.json` | Prints a summary with the executable, ISO, content data root, loose-content roots, planned FPS cap, user data root and font directory. `--profile` accepts `Standard`, `Performance`, `Benchmark` or `Diagnostics`, and `--software` selects the software GE rasterizer in the plan. The summary omits the profile's debug setting and the renderer setting. |
+| `launch <game_dir> [--profile NAME] [--fps-cap N] [--software]` | A prepared game directory with its `manifest.json` | Prints a summary with the executable, ISO, content data root, loose-content roots, planned FPS cap, user data root and font directory. `--profile` sets the runtime's debug logging in the plan: `Standard` leaves `SR_DEBUG` as the environment sets it, `Performance` turns it off, `Benchmark` logs file operations (`SR_DEBUG=0x20`) and `Diagnostics` logs every category (`SR_DEBUG=0xFF`). `--software` selects the software GE rasterizer in the plan. The summary omits the profile's debug setting and the renderer setting. |
 | `fonts import <folder> [--choose SLOT=FILE] [--json]` | `.pgf` font files you dumped from your own PSP | Copies them into the player data for the `japanese`, `latin` and `korean` slots |
 | `fonts status [--project-root DIR] [--json]` | The player data and project `font/` folder | The source of each font slot |
 | `fonts remove (--slot SLOT \| --all)` | The player data | Removes fonts this tool imported |
-| `bringup <iso> --work-dir DIR --report FILE [--decrypt-with-disc-check] [--launch-timeout S] [--instruction-trace] [--capture-rounds N]` | A PSP `.iso` | Runs bring-up in a private work folder with a launch timeout and a local JSON report. A stop at a new code capture can trigger another build within the `N`-round limit ([code capture](DEBUGGING.md)). With `--decrypt-with-disc-check`, it first runs the player's disc check to decrypt supported programs and modules from the disc into the [per-title folder](SETUP.md#per-title-decrypted-input-folder-standalone-player-and-cli). |
+| `bringup <iso> --work-dir DIR --report FILE [--launch-timeout S] [--instruction-trace] [--capture-rounds N]` | A PSP `.iso` | Runs bring-up in a private work folder with a launch timeout and a local JSON report. A stop at a new code capture can trigger another build within the `N`-round limit ([code capture](DEBUGGING.md)). It first runs the player's disc check to decrypt supported programs and modules from the disc into the [per-title folder](SETUP.md#per-title-decrypted-input-folder-standalone-player-and-cli), as `inspect` and `build-package` do. |
 | `vram <image> --addr A --width W --height H --format F [...] --output PNG` | A 2 MiB raw VRAM capture | Decodes one surface to PNG; `--from-sidecar FILE --out-dir DIR` exports every surface a runtime capture describes |
 
 ### Privacy boundary

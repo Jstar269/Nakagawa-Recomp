@@ -13,7 +13,7 @@
  * differs from them is refused by name and nothing is written.
  *
  * Nothing here opens a connection on its own and nothing here names a network API: the caller
- * passes the transport (the player passes the native WinHTTP one, from a click), and both
+ * passes the transport (the player passes the host's native one, from a click), and both
  * requests go to NK_CHEAT_DB_HOST only. The list and the database are untrusted input: each is
  * read under a size cap, the list by a bounded JSON reader, the database by the project's
  * CWCheat reader (src/core/nk_cheats.h) before it may replace anything. */

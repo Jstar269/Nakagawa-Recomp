@@ -1736,6 +1736,7 @@ void nk_lite_poll_pad(void);
 extern uint64_t s_ctrl_live_poll_ns;
 extern uint32_t s_ctrl_live_taps;
 extern int s_ctrl_live_keyboard;
+extern uint32_t s_ctrl_dialog_held;   /* held from a system dialog until released (#5246) */
 uint64_t ctrl_last_read_poll_ns(void);
 /* How many guest calls, of every read path (buffer reads and peeks, latch reads and peeks),
  * have been handed the newest sample; monotonic, so a reader that kept an earlier value can tell

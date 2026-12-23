@@ -138,6 +138,7 @@ round constant, MD5's first sine constant). A file that only calls another file'
 | `tools/nk_cli.py` | CRC-32 | PNG chunk checksum | Keep: the format requires it |
 | `tools/ppm2png.py` | CRC-32 | PNG chunk checksum | Keep: the format requires it |
 | `tools/ppsspp_ref.py` | CRC-32 | PNG chunk checksum | Keep: the format requires it |
+| `tools/publish_audit.py` | CRC-32 | PNG chunk checksum of a screenshot the local hooks let through before admission ([#5111](https://github.com/Jstar269/Nakagawa-Recomp/issues/5111)); the file's integrity as a PNG, not a security check | Keep: the format requires it |
 | `src/rt/fbcap.c` | CRC-32 | PNG chunk checksum of F12 screenshots | Keep: the format requires it |
 | `src/player/player_ui_test.c` | CRC-32 | PNG chunk checksum of the UI regression player's synthetic sample badges | Keep: the format requires it |
 | `src/core/nk_psp_inflate.c` | CRC-32 | gzip member trailer of a decrypted PSP payload (RFC 1952) | Keep: the format requires it |
@@ -171,6 +172,7 @@ round constant, MD5's first sine constant). A file that only calls another file'
 | `src/core/nk_platform_win32.c` | FNV-64 | Non-cryptographic hash of the data-folder path (`single_instance_hash`), used only to name the launcher's single-instance mutex and its owner page | Keep: a name, not integrity; a collision only makes two data folders share one launcher |
 | `tools/nk_core/iso_inspect.py` | FNV-32 | Disc-path suffix that keeps two disc modules with the same file name apart in the per-title module folder (`disc_module_qualified_name`), mirrored by `src/player/player_state.c` | Keep: file-name key, not integrity |
 | `src/player/player_state.c` | FNV-32 | Same disc-path suffix for the player's disc check (`player_module_qualified_name`), matching `tools/nk_core/iso_inspect.py` | Keep: file-name key, not integrity |
+| `src/player/player_state.c` | FNV-64 | Names the image a build queue entry builds from (`player_rebuild_image_key`, #4923): FNV-1a over the image's path, compared with the library's images of the entry's disc ID; kept for the session only | Keep: picks one of a few library entries, not integrity or security; a collision between two images of one disc ID could only build from the first of them, as before #4923 |
 | `src/player/player_ui_test.c` | FNV-64 | Rendered-frame hash printed by the player's UI test mode | Keep: test fingerprint |
 | `src/ui/backend/nk_ui_sdlr.c` | FNV-32 | Glyph atlas cache key | Keep: cache key, not integrity |
 | `src/ui/backend/nk_ui_vk.c` | FNV-32 | Glyph atlas cache key, as in `nk_ui_sdlr.c` | Keep: cache key, not integrity |

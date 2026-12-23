@@ -28,6 +28,7 @@
 #define LIBRARY_ID_PAGER LIBRARY_ID(0x000025u)
 #define LIBRARY_ID_PAGE_LABEL LIBRARY_ID(0x000007u)
 #define LIBRARY_ID_GRID LIBRARY_ID(0x000030u)
+#define LIBRARY_ID_IMAGE_PREVIEW LIBRARY_ID(0x000031u)
 #define LIBRARY_ID_ROW_BASE LIBRARY_ID(0x000100u)
 #define LIBRARY_ID_ROW_BASE_SPAN 0x20u
 /* Disc verification on the library: an added image's check, its progress and
@@ -488,7 +489,7 @@ static PlayerUiAction library_empty(NkUi *ui, bool with_icon, NkHostKind host) {
         if (pc) {
             nk_ui_text_role(ui, LIBRARY_ID_EMPTY_NOTE,
                             NK_UI_STR(LIBRARY_DROP_DISC_HINT),
-                            NK_UI_TYPE_CAPTION, theme->dim);
+                            NK_UI_TYPE_CAPTION, theme->muted);
         }
         nk_ui_end_container(ui);
     }
@@ -699,6 +700,34 @@ static bool library_heading_fits(NkUi *ui, const PlayerUiLibraryModel *model,
     return used <= room;
 }
 
+/* A path can differ beyond the tile's text width. Show it whole for the card under
+   the pointer or with keyboard/controller focus, without moving its hit target. */
+static void library_image_preview(NkUi *ui, const char *path, float width, float height,
+                                  float gutter) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    const float card_width = width - 2.0f * gutter;
+    NkUiLayout layer = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(width), sizing_fixed(height), 0.0f);
+    NkUiLayout card = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(card_width), sizing_fit(), 0.0f);
+    NkUiStyle box = {0};
+    NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
+    layer.align_x = NK_UI_ALIGN_CENTER;
+    layer.align_y = NK_UI_ALIGN_END;
+    layer.padding_bottom = NK_UI_PROMPT_BAR_HEIGHT + NK_UI_SPACE_3;
+    card.padding_left = card.padding_right = NK_UI_SPACE_4;
+    card.padding_top = card.padding_bottom = NK_UI_SPACE_2;
+    box.fill_rgba = theme->surface_raised;
+    box.border_rgba = theme->line_strong;
+    box.border_width = NK_UI_BORDER_HAIRLINE;
+    box.corner_radius = NK_UI_RADIUS_CONTROL;
+    if (!nk_ui_begin_overlay(ui, LIBRARY_ID_IMAGE_PREVIEW, &layer, NULL, 12)) return;
+    if (nk_ui_begin_container(ui, nk_ui_child_id(LIBRARY_ID_IMAGE_PREVIEW, 1u), &card, &box)) {
+        nk_ui_text(ui, nk_ui_child_id(LIBRARY_ID_IMAGE_PREVIEW, 2u),
+                   nk_ui_text_break_path(ui, path, &text, card_width - 2.0f * NK_UI_SPACE_4), &text);
+        nk_ui_end_container(ui);
+    }
+    nk_ui_end_container(ui);
+}
+
 PlayerUiAction player_ui_screen_library(NkUi *ui,
                                         const PlayerUiLibraryModel *model) {
     const NkUiTheme *theme;
@@ -710,6 +739,9 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
     size_t demo_count;
     size_t game_count;
     bool has_games;
+    bool hovered_title = false;
+    const char *hovered_image = NULL;
+    const char *focused_image = NULL;
     UiKeyboardPad find_pad;
     memset(&find_pad, 0, sizeof(find_pad));
     if (ui == NULL || model == NULL) {
@@ -1000,9 +1032,24 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
                                                             : (NkUiArtKind)title->art_kind;
                             tile.icon = title->cover != NULL ? title->cover : title->icon;
                             tile.width = tile_width;
-                            if (nk_ui_tile(ui, PLAYER_UI_ID_LIBRARY_ITEM(index), &tile)) {
+                            /* Another card has this disc ID (#4415): this one names its file
+                               where the shared disc ID would be, and keeps the disc's art tint. */
+                            if (model->image_labels != NULL && model->image_labels[index] != NULL &&
+                                model->image_labels[index][0] != '\0') {
+                                tile.art_key = title->disc_id;
+                                tile.disc_id = model->image_labels[index];
+                            }
+                            NkUiId id = PLAYER_UI_ID_LIBRARY_ITEM(index);
+                            if (nk_ui_tile(ui, id, &tile)) {
                                 result = action(PLAYER_UI_ACTION_OPEN_TITLE, index,
                                                 PLAYER_UI_PRIMARY_NONE);
+                            }
+                            if (nk_ui_hovered(ui, id)) {
+                                hovered_title = true;
+                                hovered_image = tile.art_key ? tile.disc_id : NULL;
+                            }
+                            if (nk_ui_button_focused(ui, id) && tile.art_key) {
+                                focused_image = tile.disc_id;
                             }
                         } else if (nk_ui_add_tile(ui, PLAYER_UI_ID_LIBRARY_ADD,
                                                   NK_UI_STR(LIBRARY_ADD_DISC_TITLE),
@@ -1023,6 +1070,8 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
         nk_ui_end_container(ui);
     }
     library_prompts(ui, has_games, model->find_open);
+    const char *image = hovered_title ? hovered_image : focused_image;
+    if (image && !model->find_open) library_image_preview(ui, image, width, height, gutter);
     nk_ui_end_container(ui);
     return result;
 }
