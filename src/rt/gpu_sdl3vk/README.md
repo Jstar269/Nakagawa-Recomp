@@ -421,9 +421,10 @@ go on decides the transition:
   270 degree transform (Android with the phone turned to landscape) may give its extent in the
   display's native orientation (a phone's driver) or the window's (the emulator's), so the extent
   is swapped when its orientation differs from SDL's window size, and the compositor rotates the
-  finished image. On Android a new window pixel size or display orientation from SDL also rebuilds
-  the swapchain at the next present or pause-overlay query, for drivers that report neither
-  suboptimal nor out of date. The picture is letterboxed upright in that image and is never
+  finished image. A new window pixel size from SDL also rebuilds the swapchain at the next present
+  or pause-overlay query, for drivers that report neither suboptimal nor out of date (a Wayland
+  surface has no size of its own), unless the swapchain already has that size. On Android a new
+  display orientation does so too, and there the rebuild is made at an equal size as well. The picture is letterboxed upright in that image and is never
   pre-rotated, so creating the swapchain with the surface's own transform, as before, showed it on
   its side and stretched. Android reports a swapchain whose transform differs from the display's as
   suboptimal on every frame; when the compositor rotates by design, such a result rebuilds only if
