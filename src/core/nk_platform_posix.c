@@ -571,22 +571,28 @@ bool nk_platform_mkdir_p(const char *dir_path) {
     if (!dir_path || !*dir_path) return false;
     char tmp[1024];
     size_t len = strlen(dir_path);
-    if (len >= sizeof(tmp)) return false;
+    if (len >= sizeof(tmp)) {
+        errno = ENAMETOOLONG;
+        return false;
+    }
     memcpy(tmp, dir_path, len + 1);
 
+    /* The first missing folder that could not be made is why the rest could not. */
+    int cause = 0;
     for (char *p = tmp + 1; *p; p++) {
         if (*p == '/') {
             *p = '\0';
-            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
-                /* Ignore error if directory already exists */
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST && cause == 0) {
+                int failed = errno;
+                if (!nk_platform_dir_exists(tmp)) cause = failed;
             }
             *p = '/';
         }
     }
-    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
-        /* check exists */
-    }
-    return nk_platform_dir_exists(dir_path);
+    if (mkdir(tmp, 0755) != 0 && cause == 0) cause = errno;
+    if (nk_platform_dir_exists(dir_path)) return true;
+    if (cause != 0) errno = cause;
+    return false;
 }
 
 bool nk_platform_mkdir_p_private(const char *dir_path) {
@@ -1429,17 +1435,48 @@ bool nk_platform_get_personal_dir(NkPersonalDir which, char *out_path, size_t ma
  * (nk_platform_spawn_tool), are ordinary forked children; these posix_child_* functions are the
  * one implementation of starting, polling, waiting for, ending and closing them. */
 
+/* A descriptor the forked child keeps or moves onto standard input, output or error must not
+ * itself be one of them. A player started with any of the three closed gets 0, 1 or 2 back
+ * for the next file it opens, and the child's dup2 onto one of them would then replace a
+ * descriptor it still needs: the unpacker's verified archive on 2, say, overwritten by the
+ * log before it became standard input, or the log closed again after it was moved onto 2.
+ * The parent therefore moves each such descriptor to 3 or above before fork. The copy is
+ * close-on-exec from the same call, so no other thread's child inherits it. A descriptor
+ * this file opened (owned) is closed once copied; the caller's own stays open. Returns
+ * false with errno set. */
+static bool posix_fd_above_standard(int fd, int *out_fd, bool owned) {
+    *out_fd = fd;
+    if (fd < 0 || fd > STDERR_FILENO) return true;
+    int copy = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    if (copy < 0) return false;
+    if (owned) close(fd);
+    *out_fd = copy;
+    return true;
+}
+
 /* The pipe a forked child reports a failed set-up or exec through. Both ends close on exec,
  * so the parent's read sees end-of-file once the program has started. On Linux and Android
  * pipe2 sets that in the same call, so no other thread's child can inherit the write end
- * and hold the parent's read open; elsewhere (macOS) the flag is set right after. */
+ * and hold the parent's read open; elsewhere (macOS) the flag is set right after. Both ends
+ * sit above the standard descriptors, out of reach of the child's redirection. */
 static int posix_status_pipe(int fds[2]) {
+    bool made = false;
 #if defined(__linux__) && defined(SYS_pipe2)
-    if (syscall(SYS_pipe2, fds, O_CLOEXEC) == 0) return 0;
-    if (errno != ENOSYS) return -1;
+    if (syscall(SYS_pipe2, fds, O_CLOEXEC) == 0) made = true;
+    else if (errno != ENOSYS) return -1;
 #endif
-    if (pipe(fds) != 0) return -1;
-    if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(fds[1], F_SETFD, FD_CLOEXEC) != 0) {
+    if (!made) {
+        if (pipe(fds) != 0) return -1;
+        if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(fds[1], F_SETFD, FD_CLOEXEC) != 0) {
+            int saved = errno;
+            close(fds[0]);
+            close(fds[1]);
+            errno = saved;
+            return -1;
+        }
+    }
+    if (!posix_fd_above_standard(fds[0], &fds[0], true) ||
+        !posix_fd_above_standard(fds[1], &fds[1], true)) {
         int saved = errno;
         close(fds[0]);
         close(fds[1]);
@@ -1467,24 +1504,36 @@ static bool posix_child_spawn(
     const char *output_log_path,
     NkProcessPriority priority,
     int inherited_lock_fd,
+    int input_fd,
     NkProcessHandle *out_process
 ) {
     if (!executable_path || !out_process) return false;
     memset(out_process, 0, sizeof(*out_process));
 
+    /* The log, the input and the status pipe all reach the child above the standard
+       descriptors (posix_fd_above_standard), so moving one onto 0, 1 or 2 never replaces
+       another. child_input is input_fd, or this call's own copy of it. */
     int output_fd = -1;
     if (output_log_path && output_log_path[0]) {
-        output_fd = open(output_log_path, O_WRONLY | O_CREAT | O_APPEND, 0600);
-        if (output_fd < 0) {
+        int opened = open(output_log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        if (opened < 0 || !posix_fd_above_standard(opened, &output_fd, true)) {
             out_process->spawn_error = errno;
+            if (opened >= 0) close(opened);
             return false;
         }
+    }
+    int child_input = -1;
+    if (input_fd >= 0 && !posix_fd_above_standard(input_fd, &child_input, false)) {
+        out_process->spawn_error = errno;
+        if (output_fd >= 0) close(output_fd);
+        return false;
     }
 
     int status_pipe[2];
     if (posix_status_pipe(status_pipe) != 0) {
         out_process->spawn_error = errno;
         if (output_fd >= 0) close(output_fd);
+        if (child_input != input_fd) close(child_input);
         return false;
     }
 
@@ -1492,6 +1541,7 @@ static bool posix_child_spawn(
     if (pid < 0) {
         out_process->spawn_error = errno;
         if (output_fd >= 0) close(output_fd);
+        if (child_input != input_fd) close(child_input);
         close(status_pipe[0]);
         close(status_pipe[1]);
         return false;
@@ -1546,6 +1596,16 @@ static bool posix_child_spawn(
             }
         }
 
+        char * const default_argv[] = { (char *)executable_path, NULL };
+        char * const *exec_argv = argv ? (char * const *)argv : default_argv;
+        if (child_input >= 0) {
+            if (dup2(child_input, STDIN_FILENO) < 0 || fcntl(STDIN_FILENO, F_SETFD, 0) < 0) {
+                posix_child_fail(status_pipe[1]);
+            }
+            execve(executable_path, exec_argv, (char *const *)envp);
+            posix_child_fail(status_pipe[1]);
+        }
+
         /* If custom envp provided, apply it. The entries are const (callers pass
          * string literals), so the name is copied out rather than split in place. */
         if (envp) {
@@ -1567,15 +1627,13 @@ static bool posix_child_spawn(
             }
         }
 
-        char * const default_argv[] = { (char *)executable_path, NULL };
-        char * const *exec_argv = argv ? (char * const *)argv : default_argv;
-
         execv(executable_path, exec_argv);
         posix_child_fail(status_pipe[1]);
     }
 
     close(status_pipe[1]);
     if (output_fd >= 0) close(output_fd);
+    if (child_input != input_fd) close(child_input);
 
     /* Parent process: close race by setting child's process group */
     (void)setpgid(pid, pid);
@@ -1828,7 +1886,7 @@ bool nk_platform_spawn_process(const char *executable_path, const char * const *
                                const char * const *envp, const char *working_directory,
                                const char *output_log_path, NkProcessHandle *out_process) {
     return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                             NK_PROCESS_PRIORITY_NORMAL, -1, out_process);
+                             NK_PROCESS_PRIORITY_NORMAL, -1, -1, out_process);
 }
 
 bool nk_platform_spawn_locked_process(const char *executable_path,
@@ -1837,7 +1895,7 @@ bool nk_platform_spawn_locked_process(const char *executable_path,
                                       const NkFileLock *lock, NkProcessHandle *out_process) {
     if (!lock || !lock->held || lock->fd < 0) return false;
     return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                             NK_PROCESS_PRIORITY_NORMAL, lock->fd, out_process);
+                             NK_PROCESS_PRIORITY_NORMAL, lock->fd, -1, out_process);
 }
 
 /* The child keeps a duplicate of the locked descriptor across exec (nk_platform.h). */
@@ -1852,7 +1910,7 @@ bool nk_platform_spawn_process_at_priority(const char *executable_path, const ch
                                            NkProcessPriority priority,
                                            NkProcessHandle *out_process) {
     return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                             priority, -1, out_process);
+                             priority, -1, -1, out_process);
 }
 
 /* Every desktop program is an ordinary child, a tool included (nk_platform.h). */
@@ -1862,6 +1920,21 @@ bool nk_platform_spawn_tool(const char *executable_path, const char * const *arg
     return nk_platform_spawn_tool_at_priority(executable_path, argv, envp, working_directory,
                                               output_log_path, NK_PROCESS_PRIORITY_NORMAL,
                                               out_process);
+}
+
+bool nk_platform_spawn_tool_with_input(const char *executable_path, const char *const *argv,
+                                       const char *const *environment, int input_fd,
+                                       const char *output_log_path, NkProcessHandle *out_process) {
+    if (!environment || input_fd < 0) return false;
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (executable_path && out_process && !nk_launch_test_spawn_allowed(executable_path)) {
+        memset(out_process, 0, sizeof(*out_process));
+        out_process->spawn_error = EACCES;
+        return false;
+    }
+#endif
+    return posix_child_spawn(executable_path, argv, environment, NULL, output_log_path,
+                             NK_PROCESS_PRIORITY_NORMAL, -1, input_fd, out_process);
 }
 
 bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char * const *argv,
@@ -1876,7 +1949,7 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
     }
 #endif
     return posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                             priority, -1, out_process);
+                             priority, -1, -1, out_process);
 }
 
 bool nk_platform_process_priority(const NkProcessHandle *process, NkProcessPriority *out) {
@@ -1983,7 +2056,7 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
         return false;
     }
     if (!posix_child_spawn(executable_path, argv, envp, working_directory, output_log_path,
-                           priority, -1, out_process)) {
+                           priority, -1, -1, out_process)) {
         return false;
     }
     out_process->tool_child = true;
@@ -2817,6 +2890,22 @@ void nk_platform_local_pipe_close(NkLocalPipe *pipe) {
 
 int nk_platform_last_os_error(void) {
     return errno;
+}
+
+void nk_platform_clear_stream_error(void) {
+    errno = 0;
+}
+
+int nk_platform_last_stream_error(void) {
+    return errno;
+}
+
+bool nk_platform_os_error_is_disk_full(int os_error) {
+    return os_error == ENOSPC;
+}
+
+bool nk_platform_os_error_is_path_too_long(int os_error) {
+    return os_error == ENAMETOOLONG;
 }
 
 bool nk_platform_find_system_ui_font(char *out_path, size_t out_len) {

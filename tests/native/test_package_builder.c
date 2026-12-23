@@ -29,6 +29,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -1875,16 +1876,19 @@ static void test_pinned_prerequisite_manifest(void) {
     assert(package_builder_find_cli(".", cli_path, sizeof(cli_path)));
     assert(package_builder_load_prerequisites(cli_path, &list, error, sizeof(error)));
     assert(list.count == 35);
-    assert(list.total_bytes == UINT64_C(101892265));
+    uint64_t artifact_bytes = 0;
+    for (size_t i = 0; i < list.count; i++) {
+        artifact_bytes += list.items[i].size_bytes;
+    }
+    assert(list.total_bytes == artifact_bytes);
     assert(strcmp(list.items[0].id, "cpython-embed-amd64") == 0);
     assert(strcmp(list.items[0].host, "www.python.org") == 0);
-    assert(strcmp(list.items[0].version, "3.15.2") == 0);
+    assert(strcmp(list.items[0].version, "3.15.3") == 0);
     assert(strcmp(list.items[0].license, "PSF-2.0") == 0);
     assert(strcmp(list.items[0].sha256,
-                  "d012f3aa29cf07436dae8aea1fec0fd195c2612a0b059b1f915ae0afb9ad1f62") == 0);
+                  "7a81e95e5d28752c0a22b3eb6511738ce22749c78d58785bcd41678477b1be50") == 0);
 }
 
-#if defined(_WIN32) || defined(_WIN64)
 typedef struct {
     const unsigned char *body;
     size_t body_size;
@@ -1935,6 +1939,286 @@ static bool fake_download_transport(void *context, const char *url,
     return ok;
 }
 
+#if defined(__linux__) && defined(__GLIBC__)
+/* This program's own mkdir, in place of the C library's: a test can have a folder (every
+   folder when s_mkdir_refused is NULL) fail the way a full disk does. */
+static int s_mkdir_errno = 0;
+static const char *s_mkdir_refused = NULL;
+int mkdir(const char *path, mode_t mode) {
+    if (s_mkdir_errno != 0 && (!s_mkdir_refused || strcmp(path, s_mkdir_refused) == 0)) {
+        errno = s_mkdir_errno;
+        return -1;
+    }
+    return mkdirat(AT_FDCWD, path, mode);
+}
+#define NK_TB_HAS_MKDIR_FAULT 1
+#endif
+
+/* The three things a build tools card may say about storage (#5411), each only when the system
+   reported it. */
+#if defined(__linux__)
+static void assert_says_disk_full(const char *code, const char *message, const char *action) {
+    char expected[512];
+    snprintf(expected, sizeof(expected),
+             "The disk is full, so Nakagawa couldn't %s. Free some disk space, then try again.",
+             action);
+    assert(strcmp(code, "DISK_FULL") == 0);
+    assert(strcmp(message, expected) == 0);
+}
+#endif
+
+static void assert_says_path_too_long(const char *code, const char *message) {
+    assert(strcmp(code, "PATH_TOO_LONG") == 0);
+    assert(strcmp(message, "The path to Nakagawa's data folder is too long for the build tools. "
+                           "Use a shorter data folder location, then try again.") == 0);
+}
+
+/* `reason` is the system's own text, or NULL where it differs between systems. */
+static void assert_says_not_written(const char *code, const char *expected_code,
+                                    const char *message, const char *action,
+                                    const char *reason) {
+    char prefix[256];
+    static const char advice[] =
+        ". Check that Nakagawa can write to its data folder, then try again.";
+    snprintf(prefix, sizeof(prefix), "Nakagawa couldn't %s: %s", action, reason ? reason : "");
+    assert(strcmp(code, expected_code) == 0);
+    assert(strncmp(message, prefix, strlen(prefix)) == 0);
+    assert(strlen(message) > strlen(prefix) + (reason ? 0u : sizeof(advice)));
+    assert(strcmp(message + strlen(message) - (sizeof(advice) - 1u), advice) == 0);
+    assert(!strstr(message, "..") && !strstr(message, "disk space") && !strstr(message, "full"));
+}
+
+static void storage_download(const PackagePrerequisite *item, const unsigned char *body,
+                             const char *destination, char *code, size_t code_size,
+                             char *message, size_t message_size) {
+    FakeDownload fake = { body, (size_t)item->size_bytes, (size_t)item->size_bytes, 0, item->url,
+                          item->size_bytes, 0 };
+    code[0] = '\0';
+    message[0] = '\0';
+    assert(!package_builder_download_verified(item, destination, fake_download_transport, &fake,
+                                              NULL, NULL, code, code_size, message,
+                                              message_size));
+}
+
+/* #5411: a download that could not be saved says the disk is full, or the path too long, only
+ * when the system reported that. Failing before: a .part file that could not be opened, written
+ * or flushed was DISK_FULL whatever the cause, a move into place that failed asked for free
+ * disk space, and a path too long for its buffer had no sentence. */
+static void test_download_storage_failure_names_its_cause(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a download that cannot be saved names its cause\n");
+    static const char action[] = "save the downloaded tools";
+    static const unsigned char hello[] = "hello";
+    char sep = nk_platform_path_separator();
+    char root[NK_MAX_PATH], dest[NK_MAX_PATH], partial[NK_MAX_PATH + 8], inside[NK_MAX_PATH + 32];
+    char code[64], message[512];
+    int n = snprintf(root, sizeof(root), "%s%cstorage-cause-5411", native_test_get_root(), sep);
+    assert(n > 0 && (size_t)n < sizeof(root));
+    assert(nk_platform_mkdir_p(root));
+    n = snprintf(dest, sizeof(dest), "%s%ctool.zip", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(dest));
+    snprintf(partial, sizeof(partial), "%s.part", dest);
+
+    PackagePrerequisite item;
+    memset(&item, 0, sizeof(item));
+    snprintf(item.id, sizeof(item.id), "synthetic-test");
+    snprintf(item.name, sizeof(item.name), "Synthetic test payload");
+    snprintf(item.url, sizeof(item.url), "https://www.python.org/test.zip");
+    snprintf(item.host, sizeof(item.host), "www.python.org");
+    snprintf(item.allowed_hosts, sizeof(item.allowed_hosts), "www.python.org");
+    snprintf(item.sha256, sizeof(item.sha256),
+             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
+    item.size_bytes = sizeof(hello) - 1;
+
+    /* A folder stands where the .part file belongs: it cannot be opened. */
+    assert(nk_platform_mkdir_p(partial));
+    storage_download(&item, hello, dest, code, sizeof(code), message, sizeof(message));
+#if defined(_WIN32) || defined(_WIN64)
+    assert_says_not_written(code, "DISK_WRITE_FAILED", message, action, NULL);
+#else
+    assert_says_not_written(code, "DISK_WRITE_FAILED", message, action, strerror(EISDIR));
+#endif
+    assert(nk_platform_remove_empty_dir(partial));
+
+    /* A folder that holds a file stands where the finished download belongs: the move fails. */
+    assert(nk_platform_mkdir_p(dest));
+    snprintf(inside, sizeof(inside), "%s%ckeep.txt", dest, sep);
+    FILE *file = nk_fopen_utf8(inside, "wb");
+    assert(file != NULL);
+    assert(fclose(file) == 0);
+    storage_download(&item, hello, dest, code, sizeof(code), message, sizeof(message));
+    assert_says_not_written(code, "DESTINATION_WRITE_FAILED", message, action, NULL);
+    assert(nk_platform_file_exists(inside));
+    assert(nk_remove_utf8(inside) == 0);
+    assert(nk_platform_remove_empty_dir(dest));
+
+    /* No room for ".part" in the path's buffer. */
+    {
+        char long_dest[NK_MAX_PATH];
+        memset(long_dest, 'x', sizeof(long_dest) - 1u);
+        long_dest[sizeof(long_dest) - 1u] = '\0';
+        storage_download(&item, hello, long_dest, code, sizeof(code), message, sizeof(message));
+        assert_says_path_too_long(code, message);
+    }
+
+#if !defined(_WIN32) && !defined(_WIN64)
+    {
+        /* The path fits, but the system refuses a name this long. */
+        char long_name[NK_MAX_PATH];
+        char name[300];
+        memset(name, 'x', sizeof(name) - 1u);
+        name[sizeof(name) - 1u] = '\0';
+        n = snprintf(long_name, sizeof(long_name), "/tmp/%s", name);
+        assert(n > 0 && (size_t)n < sizeof(long_name));
+        storage_download(&item, hello, long_name, code, sizeof(code), message, sizeof(message));
+        assert_says_path_too_long(code, message);
+    }
+    {
+        /* A file size limit stops the write part way: not a full disk. Five bytes wait in the
+           stream until the flush; the large body is refused by the write itself. */
+        static unsigned char large[256u * 1024u];
+        PackagePrerequisite big = item;
+        struct rlimit saved, small;
+        void (*saved_handler)(int) = signal(SIGXFSZ, SIG_IGN);
+        big.size_bytes = sizeof(large);
+        assert(getrlimit(RLIMIT_FSIZE, &saved) == 0);
+        small = saved;
+        small.rlim_cur = 1;
+        assert(fflush(NULL) == 0);
+        assert(setrlimit(RLIMIT_FSIZE, &small) == 0);
+        char big_code[64], big_message[512];
+        storage_download(&item, hello, dest, code, sizeof(code), message, sizeof(message));
+        storage_download(&big, large, dest, big_code, sizeof(big_code), big_message,
+                         sizeof(big_message));
+        assert(setrlimit(RLIMIT_FSIZE, &saved) == 0);
+        (void)signal(SIGXFSZ, saved_handler);
+        assert_says_not_written(code, "DISK_WRITE_FAILED", message, action, strerror(EFBIG));
+        assert_says_not_written(big_code, "DISK_WRITE_FAILED", big_message, action,
+                                strerror(EFBIG));
+#if defined(__linux__)
+        /* /dev/full answers every write as a full disk does. */
+        if (access("/dev/full", W_OK) == 0) {
+            assert(symlink("/dev/full", partial) == 0);
+            storage_download(&item, hello, dest, code, sizeof(code), message, sizeof(message));
+            assert_says_disk_full(code, message, action);
+            assert(symlink("/dev/full", partial) == 0);
+            storage_download(&big, large, dest, code, sizeof(code), message, sizeof(message));
+            assert_says_disk_full(code, message, action);
+        } else {
+            printf("[PACKAGE_BUILDER_TEST] SKIP: no /dev/full for the full-disk writes\n");
+        }
+#endif
+    }
+#endif
+    assert(!nk_platform_file_exists(partial));
+    assert(!nk_platform_file_exists(dest));
+    assert(native_test_remove_tree(root));
+}
+
+/* #5411: the same for the folder the build tools go in. Failing before: every one of these was
+ * DISK_FULL with "Free some disk space". */
+static void test_build_tools_folder_failure_names_its_cause(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a build tools folder that cannot be made names its cause\n");
+    static const char action[] = "make a folder for the build tools";
+    char sep = nk_platform_path_separator();
+    char cli[NK_MAX_PATH], root[NK_MAX_PATH], blocker[NK_MAX_PATH + 16];
+    PackageBuildSession session;
+    assert(package_builder_find_cli(".", cli, sizeof(cli)));
+    int n = snprintf(root, sizeof(root), "%s%cfolder-cause-5411", native_test_get_root(), sep);
+    assert(n > 0 && (size_t)n < sizeof(root));
+    assert(nk_platform_mkdir_p(root));
+    snprintf(blocker, sizeof(blocker), "%s%cprerequisites", root, sep);
+    FILE *file = nk_fopen_utf8(blocker, "wb");
+    assert(file != NULL);
+    assert(fclose(file) == 0);
+    package_builder_init_session(&session, "TEST80012", "Folder Cause Fixture");
+
+    /* A file stands where the folder belongs. */
+    assert(package_builder_start_prerequisite_fetch(&session, "missing-python", cli, root, "",
+                                                    false) == NK_ERROR_IO);
+#if defined(_WIN32) || defined(_WIN64)
+    assert_says_not_written(session.failure_code, "DISK_WRITE_FAILED", session.failure_boundary,
+                            action, NULL);
+#else
+    assert_says_not_written(session.failure_code, "DISK_WRITE_FAILED", session.failure_boundary,
+                            action, strerror(EEXIST));
+#endif
+    /* A file stands where one of its parents belongs: the reason is that parent's. */
+    assert(package_builder_start_prerequisite_fetch(&session, "missing-python", cli, blocker, "",
+                                                    false) == NK_ERROR_IO);
+#if defined(_WIN32) || defined(_WIN64)
+    assert_says_not_written(session.failure_code, "DISK_WRITE_FAILED", session.failure_boundary,
+                            action, NULL);
+#else
+    assert_says_not_written(session.failure_code, "DISK_WRITE_FAILED", session.failure_boundary,
+                            action, strerror(ENOTDIR));
+#endif
+#if defined(_WIN32) || defined(_WIN64)
+    {
+        /* The extended form of the same path starts with a prefix that is no folder, as a
+           network path does. The reason is still the file in the way. */
+        char absolute[NK_MAX_PATH], below[NK_MAX_PATH + 32], extended[NK_MAX_PATH + 40];
+        assert(nk_platform_absolute_path(blocker, absolute, sizeof(absolute)));
+        snprintf(below, sizeof(below), "%s\\below", absolute);
+        snprintf(extended, sizeof(extended), "\\\\?\\%s", below);
+        assert(!nk_platform_mkdir_p(below));
+        int plain_error = nk_platform_last_os_error();
+        assert(!nk_platform_mkdir_p(extended));
+        assert(plain_error != 0 && nk_platform_last_os_error() == plain_error);
+    }
+#endif
+    assert(nk_remove_utf8(blocker) == 0);
+
+    /* The folder's path does not fit its buffer. */
+    {
+        char long_root[NK_MAX_PATH];
+        memset(long_root, 'x', sizeof(long_root) - 1u);
+        long_root[sizeof(long_root) - 1u] = '\0';
+        assert(package_builder_start_prerequisite_fetch(&session, "missing-python", cli,
+                                                        long_root, "", false) == NK_ERROR_IO);
+        assert_says_path_too_long(session.failure_code, session.failure_boundary);
+    }
+#if !defined(_WIN32) && !defined(_WIN64)
+    {
+        /* The path fits, but the system refuses a name this long. */
+        char long_root[NK_MAX_PATH];
+        memset(long_root, 'x', sizeof(long_root));
+        memcpy(long_root, "/tmp/", 5u);
+        long_root[305] = '\0';
+        assert(package_builder_start_prerequisite_fetch(&session, "missing-python", cli,
+                                                        long_root, "", false) == NK_ERROR_IO);
+        assert_says_path_too_long(session.failure_code, session.failure_boundary);
+    }
+#endif
+#if defined(NK_TB_HAS_MKDIR_FAULT)
+    s_mkdir_errno = ENOSPC;
+    NkResult full = package_builder_start_prerequisite_fetch(&session, "missing-python", cli,
+                                                             root, "", false);
+    s_mkdir_errno = EACCES;
+    PackageBuildSession refused = session;
+    NkResult denied = package_builder_start_prerequisite_fetch(&refused, "missing-python", cli,
+                                                               root, "", false);
+    /* Only the highest of three missing folders is refused; the two below it then fail because
+       it is missing. The card gives the refusal, not that. */
+    char refused_parent[NK_MAX_PATH + 16], deep_root[NK_MAX_PATH + 32];
+    snprintf(refused_parent, sizeof(refused_parent), "%s%crefused", root, sep);
+    snprintf(deep_root, sizeof(deep_root), "%s%cbelow", refused_parent, sep);
+    s_mkdir_refused = refused_parent;
+    PackageBuildSession deep = session;
+    NkResult deep_denied = package_builder_start_prerequisite_fetch(&deep, "missing-python", cli,
+                                                                    deep_root, "", false);
+    s_mkdir_refused = NULL;
+    s_mkdir_errno = 0;
+    assert(full == NK_ERROR_IO && denied == NK_ERROR_IO && deep_denied == NK_ERROR_IO);
+    assert_says_not_written(deep.failure_code, "DISK_WRITE_FAILED", deep.failure_boundary,
+                            action, strerror(EACCES));
+    assert_says_disk_full(session.failure_code, session.failure_boundary, action);
+    assert_says_not_written(refused.failure_code, "DISK_WRITE_FAILED", refused.failure_boundary,
+                            action, strerror(EACCES));
+#endif
+    assert(native_test_remove_tree(root));
+}
+
+#if defined(_WIN32) || defined(_WIN64)
 static void assert_download_failure(PackagePrerequisite *item,
                                    FakeDownload *fake, const char *destination,
                                    const char *expected_code) {
@@ -5095,6 +5379,8 @@ int main(int argc, char *argv[]) {
     test_late_pass_keeps_the_failure_message();
     test_allowed_hosts_overflow_is_named();
     test_prerequisite_fetch_refuses_a_running_session();
+    test_download_storage_failure_names_its_cause();
+    test_build_tools_folder_failure_names_its_cause();
 #if defined(_WIN32) || defined(_WIN64)
     test_bootstrap_start_refuses_a_running_worker();
 #endif

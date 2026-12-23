@@ -47,7 +47,7 @@ what is sent." When **Achievements** is on, the page shows the account row and s
 
 | Switch or setting | Default | What it does |
 | --- | --- | --- |
-| Developer mode (`developer_mode`) | Off | Shows a local developer log. |
+| Developer mode (`developer_mode`) | Off | Shows a local developer log, and on Android the import folder's path on the page of a game with no package. |
 | Show news (`online_news`) | Off | "Get the latest information on Nakagawa Recomp!", with the details line "Reads the news from raw.githubusercontent.com." |
 | `online_reports` | Off | Reserved for in-player reports. |
 | `news_area_version` | Written as `1` | Records the version of the news consent in this file. |
@@ -66,9 +66,9 @@ turns every online feature off is proposed in #4959.
 ## Update check
 
 Built for v0.0.2: a way for users to check for updates and, when they choose, download and unpack the newer
-version. Check and Download work on Windows and, through the system's libcurl, on Linux (Experimental until run
-on a real Linux desktop). Install works on Windows only for now: on Linux the page opens the folder with the
-checked archive. Elsewhere the player says so and points to the release page. It
+version. Check and Download work on Windows and, through the system's libcurl, on Linux; Install works on Windows
+and, through the system's tar, on Linux x86-64 (all three Experimental on Linux until run on a real Linux
+desktop). Elsewhere the player says so and points to the release page. It
 replaces the signed `updates.json` design this section held before: the update check is its own opt-in feature, and it uses GitHub, where the releases
 already are.
 
@@ -89,6 +89,23 @@ already are.
   fetched only after that, and kept only if its SHA-256 matches the signed checksum file and GitHub's own
   digest of the asset; Install unpacks it into a new folder and tells the user how to start it. Nothing is
   replaced and nothing runs on its own.
+- **INSTALL on Linux** (x86-64, Experimental until it has run on a real Linux desktop,
+  [#5102](https://github.com/Jstar269/Nakagawa-Recomp/issues/5102)) unpacks the checked `linux-x64.tar.gz`
+  with the system's tar, `/usr/bin/tar` or else `/bin/tar`. Install takes a sealed snapshot of the
+  download and checks its SHA-256 against the checksum authenticated at Download before tar can read
+  it. If that check fails, the player asks for a fresh download. tar reads only the snapshot and runs
+  with `PATH=/usr/bin:/bin` as its entire environment, into the marked staging folder
+  (`<new folder>.partial`). Its `--no-same-owner` and `--no-same-permissions` flags avoid keeping the
+  archive's owner or a setuid, setgid or sticky bit, even when Nakagawa runs as root. GNU tar skips a member whose name holds `..` and stops with an error, strips a
+  leading `/` so an absolute name lands inside staging, and makes a symbolic link with an absolute or `..`
+  target only after every other member, so nothing is written through it. The player then walks the unpacked
+  tree without following links and removes it all when it holds a link, a second name of one file (a hard
+  link), a device or other special file, or anything beside the archive's one top folder. It checks every
+  file `SHA256SUMS.txt` lists and that `bin/nakagawa_player` is a program, and only then renames the top
+  folder to the new version's folder. The tests unpack hostile archives (a `..` member, an absolute name,
+  links, a file written through a link, a tree nested 32 folders deep, a setuid player owned by another
+  user, installed as a user namespace's root where the host allows one) with the system's own tar:
+  `test_linux_install` in `tests/native/test_update_check.c`.
 - **The keys.** The player embeds the two public keys from `assets/update_signing_key.pub` and
   `assets/update_signing_key_pq.pub` when those files are present at build time (`mk/pipeline.mk`). A build
   without them can't verify, and so can't install, an update. Committing them is an owner step, tracked in

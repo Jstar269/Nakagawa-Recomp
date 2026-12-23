@@ -59,6 +59,7 @@
 #define TITLE_ID_RENDER_PILL TITLE_ID(0x000073u)
 #define TITLE_ID_RENDER_TEXT TITLE_ID(0x000074u)
 #define TITLE_ID_LOCAL_PLAY TITLE_ID(0x000075u) /* Local play: this game hosts the room */
+#define TITLE_ID_WONT_BOOT_BUILD TITLE_ID(0x000076u)
 #define TITLE_ID_FONT_NOTE TITLE_ID(0x000078u)
 #define TITLE_ID_FONT_EYEBROW TITLE_ID(0x000079u)
 #define TITLE_ID_FONT_TEXT TITLE_ID(0x00007Au)
@@ -942,6 +943,13 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 nk_ui_text_role(ui, TITLE_ID_LOCAL_PLAY, model->local_play_line, NK_UI_TYPE_BODY_S,
                                 theme->accent_dark);
             }
+            /* Rated as not starting (#5355): building stays possible, so the page says right
+               above the build button that the game may not start up yet. */
+            if (model->recorded_no_start &&
+                title->package_state == PLAYER_UI_PACKAGE_MISSING && !model->build_unavailable) {
+                nk_ui_text_role(ui, TITLE_ID_WONT_BOOT_BUILD, NK_UI_STR(TITLE_WONT_BOOT_BUILD),
+                                NK_UI_TYPE_BODY_S, theme->warning);
+            }
             /* One action row on the column's left edge, every button the same
                52 px height; the focus ring may spill into the column gap. */
             row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
@@ -1004,8 +1012,8 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                                 : PLAYER_UI_QUEUE_REMOVE));
                         }
                     }
-                    /* An exported file (#4212): beside the inbox folder line it is the way in, and
-                       while one is being added the line under the row says so instead. */
+                    /* An exported file (#4212): the way in wherever the page has an inbox folder.
+                       While one is being added the line under the row says so instead. */
                     if (!player_ui_host_is_pc(model->host) && model->inbox_folder &&
                         model->inbox_folder[0] && model->android_file_working == NULL) {
                         const char *choose = NK_UI_STR(TITLE_CHOOSE_ANDROID_FILE);
@@ -1048,11 +1056,15 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                 NK_UI_TYPE_BODY_S, theme->muted);
             }
             if (!player_ui_host_is_pc(model->host) && model->inbox_folder && model->inbox_folder[0]) {
-                NkUiTextStyle path = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
-                path.wrap = true;
-                float room = width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside;
-                nk_ui_text(ui, TITLE_ID_INBOX_FOLDER,
-                           nk_ui_text_break_path(ui, model->inbox_folder, &path, room), &path);
+                /* The page asks for the exported file, not for this folder, so only Developer
+                   mode shows its path (#5509). */
+                if (model->inbox_folder_shown) {
+                    NkUiTextStyle path = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
+                    path.wrap = true;
+                    float room = width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside;
+                    nk_ui_text(ui, TITLE_ID_INBOX_FOLDER,
+                               nk_ui_text_break_path(ui, model->inbox_folder, &path, room), &path);
+                }
                 if (model->android_file_working != NULL) {
                     nk_ui_text_role(ui, TITLE_ID_INBOX_WORKING, model->android_file_working,
                                     NK_UI_TYPE_BODY_S, theme->paper);

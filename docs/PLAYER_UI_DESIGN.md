@@ -557,6 +557,10 @@ draws the whole card inside the page's visible area, with the page at rest and n
 it, a card that passes through the view for one frame, a dialog over the page, a minimised window or a frame SDL
 refused to present does not use it up.
 
+A game whose recorded rating is WON'T BOOT that can be built on this device has one sentence in `BODY_S` `warning`
+right above the action row: "You can build this game, but it may not start up yet." A game nobody has rated, an
+untested one included, has no such line. Building stays possible (#5355).
+
 One action row on the column's left edge has 52 px buttons (the primary action, PLAY when
 the package is ready, STARTING… while the launch starts, STOP GAME while a game runs, PLAY MODE beside it
 for a game with Ace, then SAVES (the
@@ -666,9 +670,13 @@ backups above the limit. Backups stay on this device. Prompt bar: MOVE, SELECT, 
 
 With a ready shared Memory Stick (#2744), the title's Saves card offers BRING IN for a
 new or changed save found in that title's legacy folder. The question names the whole
-save folder and focuses CANCEL first. If the shared stick already holds a different
-save of that name, its progress stays active and the older version goes to Kept copies.
-An interrupted copy can be confirmed again. BRING IN leaves the older player's folder
+save folder, with the date the older Nakagawa saved it, and focuses CANCEL first. If the
+shared stick already holds a different save of that name, the stick's save stays active
+and the legacy folder's copy goes to Kept copies; the note gives the stick save's date and
+says which of the two copies is the later one (#4585). An interrupted copy can be confirmed
+again. When an older Nakagawa saved into a title's legacy folder after the first move, the
+library says so once after the player starts, naming the title and the date, and the
+title's card shows "Save to bring in" until that save is brought in (#4585). BRING IN leaves the older player's folder
 in place. This action requires a ready stick. First migration and the switch to shared
 storage for ordinary launches are separate.
 
@@ -739,7 +747,8 @@ across a restart.
 
 While it builds, BUILD is STOP BUILD (`DANGER`, never the default focus), CHOOSE APK is off, and two lines say what the
 build is doing ("Building for Android: *step* (*n* of *m* parts)") and that Back leaves the build running, which the
-card shows again when it is opened. The build never shows the PC build's card, changes the game's status or package,
+card shows again when it is opened. **Back to build** on the "Build already running" card opens this dialog too, or
+the library when the game has left it. The build never shows the PC build's card, changes the game's status or package,
 or joins the build queue; a build tools download it needs comes first, and the build for Android starts when it ends.
 When it is written, a card leads the dialog, right under the game's name and in place of the line about what the
 build makes, so its steps are on screen at 150 % text in the minimum window: ANDROID BUILD READY in `LABEL_S`
@@ -1145,11 +1154,11 @@ developer mode ends. The screens keep their width, so the panel covers their rig
 
 ### First run (C7)
 
-Built now: the setup wizard's four steps (Welcome, Options, Game, Verify) on the existing wizard state, in the
+Built now: the setup wizard's four steps (Welcome, Developer, Game, Verify) on the existing wizard state, in the
 dialog card the build and error screens use. Copying the disc's files at Verify ends on the library card, where the
 game is built and played, and the PSP fonts are imported in Settings > PSP fonts, so the step chips name only those
 four steps. The older Fonts and Ready step states remain only for state-only callers.
-Options (titled "Developer mode", the one thing it sets; [`ONLINE_FEATURES.md`](ONLINE_FEATURES.md)) comes right after Welcome because it needs no game: one line saying "Turn on online features in Settings.", one switch row (Developer mode, with its sentence beside it), then CONTINUE (the default focus, so Enter never flips a switch), SKIP and BACK. A strip of step chips sits at the top (current: accent fill; done:
+Developer (titled "Developer mode", the one thing it sets; [`ONLINE_FEATURES.md`](ONLINE_FEATURES.md)) comes right after Welcome because it needs no game: one line saying "Turn on online features in Settings.", one switch row (Developer mode, with its sentence beside it), then CONTINUE (the default focus, so Enter never flips a switch), SKIP and BACK. A strip of step chips sits at the top (current: accent fill; done:
 `ready` edge and a check); each step has one primary action first, then Back and Cancel. Every control returns
 `PLAYER_UI_ACTION_WIZARD` with an op that `main.c` runs through the handlers the existing wizard calls. The Welcome
 step says the privacy promise once. The left rail below is a design that is not built:

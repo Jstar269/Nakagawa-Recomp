@@ -6141,6 +6141,179 @@ static void test_memstick_bring_in_after_full_move(const char *base) {
     assert(!offer.name[0]);
 }
 
+/* The source's status in the layout record, which must hold it. */
+static NkMemstickSourceStatus memstick_changed_status(const char *saves, const char *slot,
+                                                      char record[NK_MAX_PATH]) {
+    NkMemstickLayout layout;
+    assert(nk_memstick_layout_read(saves, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    const NkMemstickSource *source = nk_memstick_layout_find_source(&layout, slot);
+    assert(source && source->record[0] && strlen(source->record) < NK_MAX_PATH);
+    if (record) memcpy(record, source->record, strlen(source->record) + 1u);
+    NkMemstickSourceStatus status = source->status;
+    nk_memstick_layout_free(&layout);
+    return status;
+}
+
+/* What nk_memstick_find_changed_after_move finds now: COPIED with at most one folder, whose
+   entry goes to *entry. Returns how many it found and sets *current. */
+static size_t memstick_changed_find(const char *saves, NkMemstickChangedSource *entry,
+                                    bool *current) {
+    NkMemstickChangedSource *found = NULL;
+    size_t count = 99u;
+    assert(nk_memstick_find_changed_after_move(saves, &found, &count, current) ==
+           NK_MEMSTICK_COLLISION_COPIED);
+    assert(count <= 1u && (count == 0u) == (found == NULL));
+    memset(entry, 0, sizeof(*entry));
+    if (count) *entry = found[0];
+    free(found);
+    return count;
+}
+
+static void memstick_changed_mark(const char *saves, const NkMemstickPaths *paths) {
+    NkMemstickChangedSource *found = NULL;
+    size_t count = 0u;
+    char error[256];
+    NkFileLock lock;
+    assert(nk_memstick_find_changed_after_move(saves, &found, &count, NULL) ==
+           NK_MEMSTICK_COLLISION_COPIED);
+    assert(nk_platform_file_lock_acquire(&lock, paths->lock, 0u));
+    assert(nk_memstick_mark_changed_after_move(saves, found, count, error, sizeof(error)) ==
+           NK_MEMSTICK_LAYOUT_OK);
+    nk_platform_file_lock_release(&lock);
+    free(found);
+}
+
+/* #4585: an older Nakagawa (v0.0.4) still saves into the game's old folder after the move. The
+   finding names that folder, its latest such save and when it was written, by the bytes the
+   move copied and the time of the move's record; the status "changed-after-move" is written
+   from it and goes back to "moved" once Bring In took the save. No save moves. */
+static void test_memstick_changed_after_move(const char *base) {
+    puts("[LAUNCH_TEST] A save an older Nakagawa wrote after the move is found and recorded");
+    const uint32_t moved = 1765000000u;   /* 2025-12-06 05:46:40 UTC */
+    const uint32_t before = 1764000000u;  /* earlier than the move */
+    const uint32_t later = 1765800000u;   /* 2025-12-15 12:00:00 UTC */
+    const uint32_t latest = 1765900000u;
+    const char *slot = "TEST02101";
+    char saves[NK_MAX_PATH], path[NK_MAX_PATH], file[NK_MAX_PATH], error[512];
+    char record_name[NK_MAX_PATH], record[NK_MAX_PATH];
+    memstick_fixture_path(saves, base, "memstick-changed-after-move");
+    memstick_fixture_path(path, saves, "TEST02101/PSP/SAVEDATA/ALPHA00001");
+    assert(nk_platform_mkdir_p(path));
+    memstick_fixture_path(file, path, "DATA.BIN");
+    memstick_write_aged_file(file, "moved save", before);
+
+    NkMemstickPaths paths;
+    NkMemstickChangedSource entry;
+    bool current = false;
+    assert(nk_memstick_layout_paths(saves, &paths));
+    /* No stick yet: nothing to find, and nothing is made. */
+    NkMemstickChangedSource *none = NULL;
+    size_t none_count = 7u;
+    assert(nk_memstick_find_changed_after_move(saves, &none, &none_count, NULL) ==
+           NK_MEMSTICK_COLLISION_LAYOUT_BLOCKED);
+    assert(!none && !none_count && nk_platform_path_missing(paths.record));
+
+    NkFileLock lock;
+    NkMemstickSavePlan plan;
+    assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+    assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+    assert(nk_memstick_prepare_shared(saves, &plan, "test-player 1.2.3", error, sizeof(error)) ==
+           NK_MEMSTICK_SHARED_READY);
+    nk_memstick_save_plan_free(&plan);
+    nk_platform_file_lock_release(&lock);
+    assert(memstick_changed_status(saves, slot, record_name) == NK_MEMSTICK_SOURCE_MOVED);
+    /* The move's own record of this folder, written once at the promotion: its time is the
+       time of the move. */
+    assert(!strncmp(record_name, NK_MEMSTICK_MIGRATION_NAME "/", sizeof(NK_MEMSTICK_MIGRATION_NAME)));
+    memstick_fixture_path(record, paths.migration, record_name + sizeof(NK_MEMSTICK_MIGRATION_NAME));
+    char *record_text = read_text_file(record);
+    assert(record_text);
+    memstick_write_aged_file(record, record_text, moved);
+    free(record_text);
+    assert(memstick_changed_find(saves, &entry, &current) == 0u && current);
+
+    /* The moved save with a later time and the same bytes was not saved again. */
+    memstick_write_aged_file(file, "moved save", later);
+    assert(memstick_changed_find(saves, &entry, &current) == 0u && current);
+    /* Other bytes with a time before the move are no later save (Bring In still offers them). */
+    memstick_fixture_path(path, saves, "TEST02101/PSP/SAVEDATA/GAMMA00001");
+    assert(nk_platform_mkdir_p(path));
+    memstick_fixture_path(file, path, "DATA.BIN");
+    memstick_write_aged_file(file, "restored copy", before);
+    assert(memstick_changed_find(saves, &entry, &current) == 0u && current);
+    char *layout_before = read_text_file(paths.record);
+    assert(layout_before);
+    memstick_changed_mark(saves, &paths);
+    assert_file_text(paths.record, layout_before);
+    free(layout_before);
+
+    /* The older Nakagawa saves twice after the move, into its own save and a new one. */
+    memstick_fixture_path(file, saves, "TEST02101/PSP/SAVEDATA/ALPHA00001/DATA.BIN");
+    memstick_write_aged_file(file, "older player's progress", later);
+    memstick_fixture_path(path, saves, "TEST02101/PSP/SAVEDATA/BETA00001");
+    assert(nk_platform_mkdir_p(path));
+    memstick_fixture_path(file, path, "DATA.BIN");
+    memstick_write_aged_file(file, "older player's new save", latest);
+    assert(memstick_changed_find(saves, &entry, &current) == 1u && !current);
+    assert(!strcmp(entry.slot, slot) && !strcmp(entry.name, "BETA00001") &&
+           entry.saved_at == (int64_t)latest && entry.count == 2u);
+    memstick_changed_mark(saves, &paths);
+    char kept_record[NK_MAX_PATH];
+    assert(memstick_changed_status(saves, slot, kept_record) ==
+           NK_MEMSTICK_SOURCE_CHANGED_AFTER_MOVE);
+    assert(!strcmp(kept_record, record_name));
+    assert(memstick_changed_find(saves, &entry, &current) == 1u && current);
+    char *layout_marked = read_text_file(paths.record);
+    assert(layout_marked && strstr(layout_marked, "\"changed-after-move\""));
+    memstick_changed_mark(saves, &paths);
+    assert_file_text(paths.record, layout_marked);
+    free(layout_marked);
+    /* Neither the mark nor the finding moved or changed a save. */
+    assert_file_text(file, "older player's new save");
+    memstick_fixture_path(file, paths.stick, "PSP/SAVEDATA/ALPHA00001/DATA.BIN");
+    assert_file_text(file, "moved save");
+    memstick_fixture_path(file, paths.stick, "PSP/SAVEDATA/BETA00001");
+    assert(nk_platform_path_missing(file));
+
+    /* A count with no list is refused before anything is read. */
+    assert(nk_memstick_mark_changed_after_move(saves, NULL, 1u, error, sizeof(error)) ==
+           NK_MEMSTICK_LAYOUT_INVALID);
+
+    /* Bring In takes both; then nothing is left, and the status goes back to "moved". */
+    NkMemstickPlanUnit offer;
+    for (int taken = 0; taken < 2; ++taken) {
+        assert(nk_memstick_savedata_bring_in_offer(saves, slot, &offer) ==
+               NK_MEMSTICK_COLLISION_COPIED);
+        size_t deepest;
+        if (!memstick_bring_in_fits(&paths, slot, offer.name, "DATA.BIN",
+                                    offer.decision == NK_MEMSTICK_PLAN_KEEP, &deepest)) {
+            memstick_bring_in_skip_leg("memstick-changed-after-move", saves, slot, &paths, &offer,
+                                       deepest);
+            return;
+        }
+        int64_t offered_at = 0, stick_at = 0;
+        assert(nk_memstick_bring_in_times(saves, &offer, &offered_at, &stick_at) ==
+               NK_MEMSTICK_COLLISION_COPIED);
+        if (!strcmp(offer.name, "ALPHA00001")) {
+            /* The older player's copy is the later one; the stick's is the moved one. */
+            assert(offer.decision == NK_MEMSTICK_PLAN_KEEP && offered_at == (int64_t)later &&
+                   stick_at > 0 && stick_at != (int64_t)later);
+        } else {
+            assert(!strcmp(offer.name, "BETA00001") && offer.decision == NK_MEMSTICK_PLAN_STAGE &&
+                   offered_at == (int64_t)latest && stick_at == 0);
+        }
+        assert(nk_memstick_savedata_bring_in(saves, slot, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    }
+    /* GAMMA, the copy with the earlier time, is still offered, and still no later save. */
+    assert(nk_memstick_savedata_bring_in_offer(saves, slot, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(!strcmp(offer.name, "GAMMA00001"));
+    assert(memstick_changed_find(saves, &entry, &current) == 0u && !current);
+    memstick_changed_mark(saves, &paths);
+    assert(memstick_changed_status(saves, slot, kept_record) == NK_MEMSTICK_SOURCE_MOVED);
+    assert(!strcmp(kept_record, record_name));
+    assert(memstick_changed_find(saves, &entry, &current) == 0u && current);
+}
+
 /* A claims record's text with `count` generated entries in one list (#2744). */
 static char *claims_fixture_text(const char *game_names, const char *paths) {
     size_t length = strlen(game_names) + strlen(paths) + 128u;
@@ -8541,6 +8714,7 @@ int main(int argc, char **argv) {
     test_memstick_full_legacy(base);
     test_memstick_loose_occupant_blocks_resume(base);
     test_memstick_bring_in_after_full_move(base);
+    test_memstick_changed_after_move(base);
     test_memstick_leave_out_by_choice(base);
     test_memstick_claims_record(base);
     test_memstick_ownership(base);

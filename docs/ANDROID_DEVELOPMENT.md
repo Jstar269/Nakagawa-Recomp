@@ -50,7 +50,9 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    copy `packages` and `title-input-identities`, with their contents and names intact, into
    `Android/data/io.github.jstar269.nakagawa/files/package-import/` on the handheld's primary Android profile.
    For example, the result should contain `package-import/packages/<DISC_ID>/completion-manifest.json` and
-   `package-import/title-input-identities/<DISC_ID>/title-input-identity.json`. Don't copy the whole
+   `package-import/title-input-identities/<DISC_ID>/title-input-identity.json`. The page of a game with no
+   package shows this folder's path only while **Developer mode** is on (**Settings > Online and developer
+   options**); the import works either way. Don't copy the whole
    `<DISC_ID>` export folder as another layer, and don't substitute files from the PC's normal package folder.
    If your transfer method cannot write there, see the [PC transfer example](#build-the-package-on-the-pc-experimental).
 5. **Start the game.** Open the matching disc's page. Wait if it says **CHECKING BUILD**. Choose
@@ -148,7 +150,8 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
 
 ## Online play (Experimental)
 
-The app declares one permission, `android.permission.INTERNET`, so the game in `:title` can connect to the relay you choose.
+The app declares `android.permission.INTERNET`, so the game in `:title` can connect to the relay you choose. The other
+permissions are [below](#permissions-5103).
 
 [Online play](ONLINE_FEATURES.md#online-play) is off by default. Android grants the permission to the whole app
 at install time. The player still asks you to approve each server. The relay uses unencrypted TCP through
@@ -1287,7 +1290,7 @@ checks the list below, where each one is asked for, and what a refusal leaves wo
 
 | Permission | What uses it | When Android asks | If it is refused |
 | --- | --- | --- | --- |
-| `INTERNET` | Online play and the update check ([above](#online-play-experimental)) | Never: granted at install | Not applicable |
+| `INTERNET` | Online play ([above](#online-play-experimental)) and Local play | Never: granted at install | Not applicable |
 | `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`, `WAKE_LOCK` | `BuildService`, while a package build runs on the device | Never: granted at install | Not applicable |
 | `POST_NOTIFICATIONS` | `BuildService`'s notification: the game's title and the build's percent | Android 13 and later, when a build on the device starts (not on its later progress) | The build runs as before; Android lists the service in its task manager instead of showing the notification |
 | `ACCESS_LOCAL_NETWORK` | Local play's sockets, in the launcher and in `:title` | Android 17 and later, at Local play's **TURN ON** | Local play stays on, and its row in Settings > Online and developer says it can't connect until Nearby devices is allowed |
@@ -1324,7 +1327,8 @@ shows at **TURN ON** also covers the game in `:title`. A player who already allo
 permission is not asked again. An Online play relay on a home-network address is blocked the same way; the app
 asks only at Local play's **TURN ON**.
 
-The update check's install permission (`REQUEST_INSTALL_PACKAGES`, asked for only when the player presses
+Nothing else uses the network on Android: the update check, news, cover art and the cheat database have no HTTPS client
+there yet. The update check's install permission (`REQUEST_INSTALL_PACKAGES`, asked for only when the player presses
 Install) is part of [#5102](https://github.com/Jstar269/nakagawa-recomp/issues/5102). Network state, vibration and
 Wi-Fi multicast, which #5103 also names, are not declared: nothing uses them yet.
 

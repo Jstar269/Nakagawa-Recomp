@@ -290,7 +290,7 @@ static const PlayerUiTitle k_titles[] = {
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
      NULL, NULL, false, false, 0ul, 0ul, false},
     {"Synthetic Phase Five", "TEST00004", "Needs setup", "",
-     "Player launch stops at the package boundary.", "", NULL, "",
+     NK_UI_EN_ADAPTER_COMPAT_CANNOT_RUN, "", NULL, "",
      "", "", NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_WONT_BOOT, true, false, false, false, false, false, false, "",
@@ -475,6 +475,8 @@ static bool g_android_file_working = false;
 #define INBOX_CASES 8
 /* The older copy this app already imported (TITLE_INBOX_IMPORTED): the last case. */
 #define INBOX_CASE_IMPORTED (INBOX_CASES - 1)
+/* FLOW_PAGE_TITLE_ANDROID_FILE with Developer mode on: the page draws the import folder's path. */
+static bool g_android_folder_shown = false;
 
 static NkHostKind g_notices_host = NK_HOST_WINDOWS;
 /* The window size the game-found and Settings cases lay out for. */
@@ -1811,6 +1813,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         title.host = NK_HOST_ANDROID;
         title.build_unavailable = true;
         title.inbox_folder = "Android/data/io.github.jstar269.nakagawa/files/package-import";
+        title.inbox_folder_shown = g_android_folder_shown;
         if (g_android_file_working) {
             (void)snprintf(working, sizeof(working), NK_UI_STR(TITLE_ANDROID_FILE_WORKING_FORMAT), 42);
             title.android_file_working = working;
@@ -3958,7 +3961,11 @@ static int pseudo_layout_report(bool pseudo) {
             pseudo_check_flow(FLOW_PAGE_TITLE_ANDROID_FILE, report_case + 3);
             g_android_file_working = true;
             pseudo_check_flow(FLOW_PAGE_TITLE_ANDROID_FILE, report_case + 4);
+            g_android_folder_shown = true;
+            pseudo_check_flow(FLOW_PAGE_TITLE_ANDROID_FILE, report_case + 5);
             g_android_file_working = false;
+            pseudo_check_flow(FLOW_PAGE_TITLE_ANDROID_FILE, report_case + 6);
+            g_android_folder_shown = false;
             /* Build tools and cache with its sizes still being measured (#4313). */
             g_storage_measuring = true;
             pseudo_check_flow(FLOW_SETTINGS_BUILD_CACHE, report_case + 2);
@@ -7798,6 +7805,9 @@ static void controller_live_input_reads_whole(const char *trigger_value) {
          "Pressed Cross, Circle, L1"},
         {"Stick  -32768, -32768", "PSP    128, 128  in dead zone", "Triggers L 32767  R 32767",
          "Pressed Cross, Circle, L1"},
+        /* Three of the longer names on a PlayStation-type pad: whole as well. */
+        {"Stick  -32768, -32768", "PSP    128, 128  in dead zone", "Triggers L 32767  R 32767",
+         "Pressed Triangle, Create, Options"},
         /* Four held buttons, or three on a pad of no known family, whose names are the longest,
            may end in an ellipsis; they still take no more than two rows. */
         {"Stick  -32768, -32768", "PSP    128, 128  in dead zone", "Triggers L 32767  R 32767",
@@ -7839,7 +7849,7 @@ static void controller_live_input_reads_whole(const char *trigger_value) {
                         (void)snprintf(message, sizeof(message),
                                        "the live input reads \"%.80s\", not \"%s\", at %d x %d "
                                        "with %d%% text", seen, states[n][line], w, h, pct);
-                        CHECK(strcmp(seen, states[n][line]) == 0 || (n >= 3u && line == 3u),
+                        CHECK(strcmp(seen, states[n][line]) == 0 || (n >= 4u && line == 3u),
                               message);
                         CHECK(controls_line_count(draw, CONTROLS_TEST_LIVE_ID(line)) <=
                                   (line == 1u || line == 3u ? 2 : 1),
@@ -16007,8 +16017,7 @@ static int capture_screens(const char *directory) {
     }
     title.title = &setup_fixture;
     title.title_index = 4u;
-    setup_fixture.library_status_detail =
-        "Build the package for this PC before playing. It takes a few minutes.";
+    setup_fixture.library_status_detail = NK_UI_EN_TITLE_PACKAGE_NOT_READY;
     setup_fixture.input_note =
         "Nakagawa decrypts this game's program from your own disc, on this PC.";
     nk_ui_focus(ui, PLAYER_UI_ID_TITLE_PRIMARY);
@@ -16500,6 +16509,107 @@ static void test_title_enhancement_card(void) {
     nk_ui_destroy(ui);
 }
 
+/* #5355: a game recorded as Won't boot can still be built, so its page says beside the build
+   button that it may not start up yet. A game nobody recorded gets no such line, whatever tier
+   its status gives it. */
+static void test_title_wont_boot_warning(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const struct {
+        PlayerUiTier tier;
+        bool recorded;
+        PlayerUiPackageState state;
+        NkRuntimePackageStatus package;
+        bool blocked;
+        bool can_build;
+        bool warned;
+        const char *what;
+    } cases[] = {
+        {PLAYER_UI_TIER_WONT_BOOT, true, PLAYER_UI_PACKAGE_MISSING, NK_RUNTIME_PACKAGE_MISSING, false,
+         true, true, "a Won't boot game offered for a build has the warning"},
+        {PLAYER_UI_TIER_WONT_BOOT, true, PLAYER_UI_PACKAGE_MISSING, NK_RUNTIME_PACKAGE_INCOMPATIBLE,
+         false, true, true, "a Won't boot game offered for a rebuild has the warning"},
+        {PLAYER_UI_TIER_WONT_BOOT, true, PLAYER_UI_PACKAGE_MISSING, NK_RUNTIME_PACKAGE_MISSING, true,
+         true, true, "a Won't boot game whose build waits for files has the warning"},
+        {PLAYER_UI_TIER_WONT_BOOT, true, PLAYER_UI_PACKAGE_MISSING, NK_RUNTIME_PACKAGE_MISSING, false,
+         false, false, "a device that cannot build has no build warning"},
+        {PLAYER_UI_TIER_WONT_BOOT, true, PLAYER_UI_PACKAGE_BUILDING, NK_RUNTIME_PACKAGE_MISSING, true,
+         true, false, "a game being built has no build warning"},
+        {PLAYER_UI_TIER_TITLE_SCREEN, false, PLAYER_UI_PACKAGE_MISSING, NK_RUNTIME_PACKAGE_MISSING,
+         false, true, false, "a game that starts has no build warning"},
+        {PLAYER_UI_TIER_NONE, false, PLAYER_UI_PACKAGE_MISSING, NK_RUNTIME_PACKAGE_MISSING, false, true,
+         false, "an unrated game has no build warning"},
+        {PLAYER_UI_TIER_WONT_BOOT, false, PLAYER_UI_PACKAGE_MISSING, NK_RUNTIME_PACKAGE_MISSING,
+         false, true, false, "a game nobody recorded as not starting has no build warning"},
+    };
+    static const int sizes[][3] = {{1280, 800, 100}, {960, 540, 150}};
+    NkUiTextBackend text = screen_test_text_backend();
+    for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+        for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+            NkUiConfig config;
+            PlayerUiTitle game = k_titles[4];
+            PlayerUiTitleModel model;
+            PlayerUiAction pressed;
+            const NkUiDrawList *draw;
+            const NkUiDrawCmd *button, *first = NULL, *last = NULL;
+            NkUiViewport viewport = {sizes[s][0], sizes[s][1], 1.0f, 100, sizes[s][2], 0.0f, 0.0f};
+            NkUi *ui;
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_LAUNCHER;
+            config.text = &text;
+            ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "create the Won't boot page");
+            if (ui == NULL) return;
+            nk_ui_set_viewport(ui, &viewport);
+            memset(&model, 0, sizeof(model));
+            model.title = &game;
+            model.logical_width = (float)sizes[s][0];
+            model.logical_height = (float)sizes[s][1];
+            model.build_unavailable = !cases[i].can_build;
+            model.recorded_no_start = cases[i].recorded;
+            game.compatibility_tier = cases[i].tier;
+            game.package_state = cases[i].state;
+            player_ui_package_action(&game, cases[i].can_build, cases[i].package, false,
+                                     cases[i].blocked);
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_title(ui, &model);
+            draw = end_frame(ui);
+            (void)dump_frame(ui, dump, sizeof(dump));
+            CHECK(dump_says(dump, "You can build this game, but it may not start up yet.") ==
+                      cases[i].warned,
+                  cases[i].what);
+            CHECK(strstr(dump, "package boundary") == NULL &&
+                      dump_says(dump, "It doesn't start yet."),
+                  "the rating line reads in player words");
+            /* A build that waits for files is a disabled button: a dashed
+               outline with no fill, whose first dash starts past the corner. */
+            button = find_command(draw, PLAYER_UI_ID_TITLE_PRIMARY,
+                                  game.primary_action_enabled ? NK_UI_DRAW_RECTANGLE
+                                                              : NK_UI_DRAW_BORDER, 0u);
+            for (uint32_t c = 0u; draw != NULL && c < draw->ncmd; ++c) {
+                if (draw->cmd[c].element_id != NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x76u)) continue;
+                if (first == NULL) first = &draw->cmd[c];
+                last = &draw->cmd[c];
+            }
+            if (cases[i].warned) {
+                CHECK(button != NULL && first != NULL &&
+                          (cases[i].blocked || first->bounds[0] == button->bounds[0]) &&
+                          last->bounds[3] <= button->bounds[1] &&
+                          button->bounds[1] - last->bounds[3] <= 32,
+                      "the warning sits right above the build button, on its left edge");
+                char colored[32];
+                (void)snprintf(colored, sizeof(colored), "%08X \"You can build",
+                               (unsigned)nk_ui_theme(ui)->warning);
+                CHECK(strstr(dump, colored) != NULL, "the warning is in the warning colour");
+            }
+            pressed = activate_title_button(PLAYER_UI_ID_TITLE_PRIMARY, &model);
+            CHECK(pressed.kind == (game.primary_action_enabled ? PLAYER_UI_ACTION_PRIMARY
+                                                               : PLAYER_UI_ACTION_NONE),
+                  "the warning does not change what the build button does");
+            nk_ui_destroy(ui);
+        }
+    }
+}
+
 /* #4320 (the owner, 2026-12-11): a game nothing is known about has no What to expect card;
    one plain line right under the action row says there are no test results and the game may
    not start, whatever its package state and host. Words, known issues or a tier alone each
@@ -16557,6 +16667,7 @@ static void test_title_unknown_game_has_no_expect_card(void) {
                 if (android) {
                     model.host = NK_HOST_ANDROID;
                     model.inbox_folder = "Android/data/synthetic/package-import/";
+                    model.inbox_folder_shown = true;
                 }
                 nk_ui_begin(ui, 0.0);
                 (void)player_ui_screen_title(ui, &model);
@@ -17040,13 +17151,63 @@ static void test_wizard_steps_match_the_route(void) {
         CHECK(dump_flow_case(route[i], dump, sizeof(dump)), "lay out a wizard step");
         CHECK(!dump_has_step_chip(dump, "FONTS") && !dump_has_step_chip(dump, "READY"),
               "no Fonts or Ready chip promises a step the first run never shows");
-        CHECK(strstr(dump, "WELCOME\"") != NULL && strstr(dump, "OPTIONS\"") != NULL &&
-                  strstr(dump, "GAME\"") != NULL && strstr(dump, "VERIFY\"") != NULL,
-              "the chips name Welcome, Options, Game and Verify");
+        CHECK(strstr(dump, "WELCOME\"") != NULL && strstr(dump, "DEVELOPER\"") != NULL &&
+                  !dump_has_step_chip(dump, "OPTIONS") && strstr(dump, "GAME\"") != NULL &&
+                  strstr(dump, "VERIFY\"") != NULL,
+              "the chips name Welcome, Developer, Game and Verify (#5508)");
     }
     CHECK(dump_flow_case(FLOW_WIZ_WELCOME, dump, sizeof(dump)) &&
               strstr(dump, "\"4  VERIFY\"") != NULL,
           "Verify is the last of four steps");
+}
+
+/* #5508: every chip's words fit their chip, the Developer step's among them, before, on and
+   after that step, in the smallest window and at every text size. A chip grows with words too
+   long for it and takes the room from the others, so equally wide chips are part of the fit. */
+static void test_wizard_chips_hold_their_words(void) {
+    static const FlowCase cases[] = {FLOW_WIZ_WELCOME, FLOW_WIZ_OPTIONS, FLOW_WIZ_CHOOSE};
+    static const struct { int w, h; } windows[] = {
+        {640, 480}, {800, 360}, {960, 540}, {1280, 720}, {1280, 800}};
+    static const int pcts[] = {100, 125, 150};
+    const int saved = g_flow_text_size_pct;
+    for (size_t p = 0u; p < sizeof(pcts) / sizeof(pcts[0]); ++p) {
+        for (size_t w = 0u; w < sizeof(windows) / sizeof(windows[0]); ++w) {
+            for (size_t c = 0u; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+                NkUi *ui = NULL;
+                g_flow_text_size_pct = pcts[p];
+                const NkUiDrawList *draw = flow_case_layout(cases[c], windows[w].w, windows[w].h, &ui);
+                int first_width = 0;
+                for (uint32_t step = 0u; step < PLAYER_UI_WIZARD_ROUTE_STEPS; ++step) {
+                    const NkUiDrawCmd *chip = NULL, *words = NULL;
+                    int runs = 0;
+                    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+                        const NkUiDrawCmd *cmd = &draw->cmd[i];
+                        if (cmd->kind == NK_UI_DRAW_RECTANGLE &&
+                            cmd->element_id == NK_UI_ID(NK_UI_ID_SCREEN_WIZARD, 0x000002u + step)) {
+                            chip = cmd;
+                        }
+                        if (cmd->kind == NK_UI_DRAW_TEXT &&
+                            cmd->element_id == NK_UI_ID(NK_UI_ID_SCREEN_WIZARD, 0x000101u + step)) {
+                            words = cmd;
+                            ++runs;
+                        }
+                    }
+                    CHECK(chip != NULL && words != NULL && runs == 1 &&
+                              words->bounds[0] >= chip->bounds[0] &&
+                              words->bounds[2] <= chip->bounds[2] &&
+                              words->bounds[1] >= chip->bounds[1] &&
+                              words->bounds[3] <= chip->bounds[3],
+                          "a step chip holds its words on one line");
+                    const int width = chip != NULL ? chip->bounds[2] - chip->bounds[0] : 0;
+                    if (step == 0u) first_width = width;
+                    CHECK(width > 0 && abs(width - first_width) <= 1,
+                          "no step chip's words are too long for an equal share of the row");
+                }
+                if (ui != NULL) nk_ui_destroy(ui);
+            }
+        }
+    }
+    g_flow_text_size_pct = saved;
 }
 
 /* The walkthrough: lines that report something that worked, or nothing at
@@ -17184,6 +17345,33 @@ static void test_saves_dialog(void) {
     action = activate_saves_button(PLAYER_UI_ID_SAVES_BACK, &saves);
     CHECK(action.kind == PLAYER_UI_ACTION_BACK, "Back leaves the dialog");
     check_saves_folder(ui, saves);
+
+    char problem[411] = "Check ";
+    memset(problem + 6, 'W', 400u);
+    strcpy(problem + 406, ".end");
+    /* Render through the Saves screen and account for every byte of the long path. */
+    saves.units_problem = problem;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_saves(ui, &saves);
+    const NkUiDrawList *draw = end_frame(ui);
+    char shown[sizeof(problem)] = "";
+    size_t used = 0u;
+    for (uint32_t i = 0; i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->kind != NK_UI_DRAW_TEXT || cmd->element_id != FLOW_ID_DETAILS + 2u) continue;
+        const NkUiTextRun *run = cmd->custom;
+        CHECK(cmd->bounds[0] == cmd->clip[0] && cmd->bounds[2] == cmd->clip[2] &&
+                  cmd->bounds[0] >= 0 && cmd->bounds[2] <= 1280,
+              "all Saves recovery lines fit horizontally");
+        for (size_t j = 0; j < run->length && used < sizeof(shown) - 1u; ++j) {
+            char c = run->text[j];
+            if (c != ' ' && c != '\n') shown[used++] = c;
+        }
+    }
+    CHECK(strncmp(shown, "Check", 5u) == 0 &&
+              strcmp(shown + 5u, problem + 6u) == 0,
+          "the complete Saves recovery path reaches the draw list");
+    saves.units_problem = NULL;
     saves.total = 9u;
     saves.first_row = 4u;
     nk_ui_begin(ui, 0.0);
@@ -19386,6 +19574,7 @@ static void test_android_inbox_page(void) {
     model.build_unavailable = !title_page_can_build_here(model.host);
     model.logical_width = 1280.0f;
     model.logical_height = 800.0f;
+    model.inbox_folder_shown = true;
     CHECK(!title_page_can_build_here(model.host) && title_page_can_build_here(NK_HOST_WINDOWS),
           "only the desktop offers a build for a missing package");
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
@@ -19410,8 +19599,71 @@ static void test_android_inbox_page(void) {
     nk_ui_destroy(ui);
 }
 
-/* #4212: an Android game's page with no package offers Choose exported file beside the inbox
-   folder line; a PC's page does not; while a file is being added the button gives way to one
+/* The top of element `id`'s first shown command, or -1 when it draws nothing. */
+static int draw_top_of(const NkUiDrawList *draw, NkUiId id) {
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->element_id == id && cmd->bounds[3] > cmd->bounds[1]) return cmd->bounds[1];
+    }
+    return -1;
+}
+
+/* #5509: an Android game's page draws the import folder's path only in Developer mode. Without
+   it what follows takes its place, with no gap, and nothing above it moves; with it the path
+   reads in full. The sentence that asks for the .nkandroid file is there either way. On a
+   phone's and a handheld's window, at every text size.
+   Failing before: the path was drawn whatever Developer mode said. */
+static void test_android_inbox_folder_needs_developer_mode(void) {
+    static const char folder[] = "Android/data/io.github.jstar269.nakagawa/files/package-import";
+    static char dump[CASE_DUMP_CAP];
+    static const struct { int w, h; } windows[] = {
+        {800, 360}, {960, 540}, {640, 480}, {1280, 720}, {1280, 800}};
+    static const int pcts[] = {100, 125, 150};
+    const NkUiId folder_id = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x0000D6u);
+    const NkUiId working_id = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x0000D7u);
+    const int saved = g_flow_text_size_pct;
+    g_android_file_working = true;
+    for (size_t p = 0u; p < sizeof(pcts) / sizeof(pcts[0]); ++p) {
+        for (size_t w = 0u; w < sizeof(windows) / sizeof(windows[0]); ++w) {
+            NkUi *with_ui = NULL, *without_ui = NULL;
+            char what[160];
+            g_flow_text_size_pct = pcts[p];
+            g_android_folder_shown = true;
+            const NkUiDrawList *with = flow_case_layout(FLOW_PAGE_TITLE_ANDROID_FILE, windows[w].w,
+                                                        windows[w].h, &with_ui);
+            g_android_folder_shown = false;
+            const NkUiDrawList *without = flow_case_layout(FLOW_PAGE_TITLE_ANDROID_FILE,
+                                                           windows[w].w, windows[w].h, &without_ui);
+            const int path_top = draw_top_of(with, folder_id);
+            (void)snprintf(what, sizeof(what), "at %d x %d with %d%% text ", windows[w].w,
+                           windows[w].h, pcts[p]);
+            const size_t used = strlen(what);
+            (void)snprintf(what + used, sizeof(what) - used, "Developer mode shows the whole path");
+            CHECK(path_top >= 0 && draw_text_is(with, folder_id, folder), what);
+            (void)snprintf(what + used, sizeof(what) - used, "no path without Developer mode");
+            CHECK(without != NULL && draw_top_of(without, folder_id) < 0, what);
+            (void)snprintf(what + used, sizeof(what) - used, "the next line takes the path's place");
+            CHECK(draw_top_of(with, working_id) > path_top &&
+                      draw_top_of(without, working_id) == path_top, what);
+            (void)snprintf(what + used, sizeof(what) - used, "the page asks for the file either way");
+            CHECK(with_ui != NULL && nk_ui_dump(with_ui, dump, sizeof(dump)) > 0u &&
+                      dump_says(dump, NK_UI_EN_TITLE_INBOX_EMPTY), what);
+            CHECK(without_ui != NULL && nk_ui_dump(without_ui, dump, sizeof(dump)) > 0u &&
+                      dump_says(dump, NK_UI_EN_TITLE_INBOX_EMPTY), what);
+            (void)snprintf(what + used, sizeof(what) - used, "the buttons above stay where they were");
+            CHECK(draw_top_of(with, PLAYER_UI_ID_TITLE_BACK) >= 0 &&
+                      draw_top_of(with, PLAYER_UI_ID_TITLE_BACK) ==
+                          draw_top_of(without, PLAYER_UI_ID_TITLE_BACK), what);
+            if (with_ui != NULL) nk_ui_destroy(with_ui);
+            if (without_ui != NULL) nk_ui_destroy(without_ui);
+        }
+    }
+    g_android_file_working = false;
+    g_flow_text_size_pct = saved;
+}
+
+/* #4212: an Android game's page with no package offers Choose exported file, with or without
+   its inbox folder's path; a PC's page does not; while a file is being added the button gives way to one
    line with the percent; the page and the PC's Build for Android card fit small windows and big
    text. Failing before: neither the button, the action nor the line existed, and the card's steps
    told the user to copy the two folders only. */
@@ -19436,13 +19688,18 @@ static void test_android_exported_file_page(void) {
     model.logical_height = 800.0f;
     player_ui_package_action(&game, false, NK_RUNTIME_PACKAGE_MISSING, false, false);
     player_ui_title_inbox(&game, NK_INBOX_EMPTY);
-    PlayerUiAction act = android_fonts_frame(ui, &model, NULL, 0u, dump, sizeof(dump));
-    act = android_fonts_frame(ui, &model, NULL, 0u, dump, sizeof(dump));
-    CHECK(strstr(dump, "\"CHOOSE EXPORTED FILE\"") != NULL,
-          "an Android page with a missing package offers Choose exported file");
-    act = android_fonts_frame(ui, &model, NULL, PLAYER_UI_ID_TITLE_ANDROID_FILE, dump, sizeof(dump));
-    CHECK(act.kind == PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE && act.title_index == 3u,
-          "pressing it asks for the picker for that game");
+    PlayerUiAction act;
+    for (int shown = 0; shown < 2; ++shown) {
+        /* The way in does not depend on Developer mode, which only draws the path (#5509). */
+        model.inbox_folder_shown = shown != 0;
+        (void)android_fonts_frame(ui, &model, NULL, 0u, dump, sizeof(dump));
+        (void)android_fonts_frame(ui, &model, NULL, 0u, dump, sizeof(dump));
+        CHECK(strstr(dump, "\"CHOOSE EXPORTED FILE\"") != NULL,
+              "an Android page with a missing package offers Choose exported file");
+        act = android_fonts_frame(ui, &model, NULL, PLAYER_UI_ID_TITLE_ANDROID_FILE, dump, sizeof(dump));
+        CHECK(act.kind == PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE && act.title_index == 3u,
+              "pressing it asks for the picker for that game");
+    }
 
     /* While a file is being added: the line with its percent, and no button to press again. */
     model.android_file_working = "Adding the exported file: 42%";
@@ -19466,7 +19723,7 @@ static void test_android_exported_file_page(void) {
     (void)android_fonts_frame(ui, &model, NULL, 0u, dump, sizeof(dump));
     (void)android_fonts_frame(ui, &model, NULL, 0u, dump, sizeof(dump));
     CHECK(strstr(dump, "CHOOSE EXPORTED FILE") == NULL,
-          "an Android page that has no inbox folder line offers no file either");
+          "an Android page that has no inbox folder offers no file either");
     nk_ui_destroy(ui);
 
     /* The page fits: the button whole at the small window and at 150 % text, and the working
@@ -20556,10 +20813,13 @@ static size_t test_display_home(const char *in, char *out, size_t out_size) {
     return used;
 }
 
+/* The host the next Updates page is drawn for (#5102): Windows unless a test says. */
+static NkHostKind g_update_page_host = NK_HOST_WINDOWS;
+
 /* One Settings > Updates frame at `step`, with the folder or error message given,
    drawn by a context that applies test_display_home. data_folder and portable say
    where this copy keeps its data when a new version would not find it (#4583). */
-/* A host with Download and no Install (Linux, #5102): the model of the next page drawn. */
+/* A host with Download and no Install (#5102): the model of the next page drawn. */
 static bool g_update_page_download_only;
 
 static bool dump_update_page_data(PlayerUiUpdateStep step, const char *folder, const char *message,
@@ -20578,6 +20838,7 @@ static bool dump_update_page_data(PlayerUiUpdateStep step, const char *folder, c
     set_test_viewport(ui, 1280, 800);
     memset(&settings, 0, sizeof(settings));
     settings.page = PLAYER_UI_SETTINGS_PAGE_UPDATES;
+    settings.host = g_update_page_host;
     settings.current_version = "0.0.5";
     settings.update_step = step;
     settings.update_version = "0.0.6";
@@ -20611,6 +20872,59 @@ static bool dump_update_page_data(PlayerUiUpdateStep step, const char *folder, c
 static bool dump_update_page(PlayerUiUpdateStep step, const char *folder, const char *message,
                              char *dump, size_t cap) {
     return dump_update_page_data(step, folder, message, NULL, false, dump, cap);
+}
+
+/* #5102: on Linux the downloaded update says Install is experimental there, and the
+   finished texts name the Linux player, bin/nakagawa_player, for a per-user copy, a portable
+   copy and a --user-data-root copy alike; nothing names Windows, the ZIP or an .exe. On
+   Windows the texts are unchanged. Failing-before: every host was told to start
+   bin\nakagawa_player.exe. */
+static void test_update_page_linux_words(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const char folder[] = "/srv/games/nakagawa-recomp-0.0.6-linux-x64";
+    static const char data[] = "/srv/games/nakagawa-recomp-0.0.5-linux-x64/bin/data";
+    static const char root[] = "/srv/NakagawaData";
+    static const char *const windows_words[] = { "Windows", ".exe", "ZIP", "tar.exe" };
+    struct {
+        PlayerUiUpdateStep step;
+        const char *data;
+        bool portable;
+        const char *needs;
+    } cases[] = {
+        { PLAYER_UI_UPDATE_DOWNLOADED, NULL, false, "experimental" },
+        { PLAYER_UI_UPDATE_INSTALLED, NULL, false, "carry" },
+        { PLAYER_UI_UPDATE_INSTALLED, data, true, "portable.txt" },
+        { PLAYER_UI_UPDATE_INSTALLED, root, false, "--user-data-root" },
+    };
+    g_update_page_host = NK_HOST_LINUX;
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        bool ok = dump_update_page_data(cases[i].step, folder, NULL, cases[i].data,
+                                        cases[i].portable, dump, sizeof(dump)) &&
+                  strstr(dump, cases[i].needs) != NULL;
+        for (size_t w = 0u; ok && w < sizeof(windows_words) / sizeof(windows_words[0]); ++w) {
+            ok = strstr(dump, windows_words[w]) == NULL;
+        }
+        if (cases[i].step == PLAYER_UI_UPDATE_INSTALLED) {
+            ok = ok && strstr(dump, "bin/nakagawa_player") != NULL;
+        } else {
+            ok = ok && strstr(dump, "\"INSTALL\"") != NULL && strstr(dump, "stays") != NULL;
+        }
+        CHECK(ok, "Linux: the Updates page names the Linux player and says Install is experimental");
+    }
+    g_update_page_host = NK_HOST_WINDOWS;
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_INSTALLED, folder, NULL, NULL, false, dump,
+                                sizeof(dump)) &&
+              strstr(dump, "nakagawa_player.exe") != NULL &&
+              strstr(dump, "bin/nakagawa_player") == NULL,
+          "Windows: the finished text still names bin\\nakagawa_player.exe");
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_INSTALLED, folder, NULL, root, false, dump,
+                                sizeof(dump)) &&
+              strstr(dump, "nakagawa_player.exe") != NULL && strstr(dump, root) != NULL,
+          "Windows: the --user-data-root text names the player before the option");
+    CHECK(dump_update_page_data(PLAYER_UI_UPDATE_DOWNLOADED, folder, NULL, NULL, false, dump,
+                                sizeof(dump)) &&
+              strstr(dump, "experimental") == NULL && strstr(dump, "Install unpacks") != NULL,
+          "Windows: the downloaded text is unchanged");
 }
 
 /* #4583: a portable copy keeps its data in bin\data beside it, and a copy started with
@@ -20744,7 +21058,7 @@ static void test_update_page_shows_a_long_data_folder_whole(void) {
     }
 }
 
-/* #5102: where Download works and Install is not built (Linux), the page offers the
+/* #5102: where Download works and Install is not built, the page offers the
    download, then the folder that holds the checked file, and never Install: no Install
    button, no step that needs one, and nothing that names Windows, a ZIP or an .exe.
    Failing-before: the page had one text for every host, so a downloaded update offered
@@ -20901,6 +21215,59 @@ static void test_wizard_refused_pick_is_not_chosen(void) {
               strstr(dump, "TEST00007") == NULL,
           "a refused pick shows no disc as chosen");
     CHECK(strstr(dump, expect) != NULL, "the refusal reads in the warning colour");
+}
+
+/* #5363: a missing file's message starts with its file name, up to 60 bytes that can be one long
+   word. The error card and the wizard's Game step break it onto lines and show all of it. */
+static void test_missing_file_name_stays_in_its_box(void) {
+    static const char message[] =
+        "Synthetic-Showcase-Scene-With-A-L...ng-File-Name-In-Full.iso may have been moved or deleted.";
+    static const char name_end[] = "ng-File-Name-In-Full.iso";
+    static const struct { int w; int h; int text_pct; } sizes[] = {
+        {1280, 720, 100}, {960, 540, 150}, {640, 480, 150}};
+    static const NkUiId status_text = NK_UI_ID(NK_UI_ID_SCREEN_WIZARD, 0x001005u);
+    for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+        for (int card = 0; card <= 1; ++card) {
+            const NkUiId id = card ? FLOW_ID_MESSAGE : status_text;
+            NkUiTextBackend text = screen_test_text_backend();
+            NkUiViewport viewport = {sizes[s].w, sizes[s].h, 1.0f, 100, sizes[s].text_pct, 0.0f,
+                                     0.0f};
+            NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+            const NkUiDrawList *draw = NULL;
+            PlayerUiWizardModel wizard;
+            PlayerUiErrorModel error;
+            NkUiConfig config;
+            NkUi *ui;
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_LAUNCHER;
+            config.text = &text;
+            ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "create the missing file's UI");
+            if (ui == NULL) return;
+            nk_ui_set_viewport(ui, &viewport);
+            memset(&wizard, 0, sizeof(wizard));
+            wizard.step = 2;
+            wizard.status_message = message;
+            wizard.logical_width = scale.logical_w;
+            wizard.logical_height = scale.logical_h;
+            memset(&error, 0, sizeof(error));
+            error.title = "File not found";
+            error.message = message;
+            error.recovery_label = "Choose another disc";
+            error.logical_width = scale.logical_w;
+            error.logical_height = scale.logical_h;
+            for (int frame = 0; frame < 2; ++frame) {
+                nk_ui_begin(ui, 0.0);
+                if (card) (void)player_ui_screen_error(ui, &error);
+                else (void)player_ui_screen_wizard(ui, &wizard);
+                draw = end_frame(ui);
+            }
+            CHECK(draw_runs_not_cut_at_sides(draw, id) && draw_text_holds(draw, id, name_end),
+                  card ? "the error card shows a missing file's whole name"
+                       : "the wizard shows a missing file's whole name");
+            nk_ui_destroy(ui);
+        }
+    }
 }
 
 /* #1316: RetroAchievements' consent card and sign-in form are launcher pages, not a Windows
@@ -21560,6 +21927,7 @@ int main(int argc, char **argv) {
     test_design_system_layout();
     test_title_unknown_game_has_no_expect_card();
     test_title_with_a_running_game();
+    test_title_wont_boot_warning();
     test_title_enhancement_card();
     test_stalled_game_offers_stop_once();
     test_default_focus_lands_on_the_main_action();
@@ -21576,10 +21944,13 @@ int main(int argc, char **argv) {
     test_update_page_without_install();
     test_update_page_shows_a_long_data_folder_whole();
     test_wizard_refused_pick_is_not_chosen();
+    test_missing_file_name_stays_in_its_box();
+    test_update_page_linux_words();
     test_add_to_steam_dialog();
     test_build_for_android_dialog();
     test_android_ready_card_deep_path_and_widths();
     test_wizard_steps_match_the_route();
+    test_wizard_chips_hold_their_words();
     test_outcome_lines_take_their_colour();
     test_cancel_job_questions();
     test_stop_game_asks_first();
@@ -21593,6 +21964,7 @@ int main(int argc, char **argv) {
     test_shared_device_words();
     test_android_inbox_page();
     test_android_exported_file_page();
+    test_android_inbox_folder_needs_developer_mode();
     test_host_words_on_android();
     test_android_fonts_offer_no_psp_search();
     test_safe_area_pixel_rect();

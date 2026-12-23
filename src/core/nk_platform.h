@@ -246,6 +246,8 @@ int64_t nk_platform_get_file_size(const char *path);
 /* Bytes this user can still write on the volume holding `path`, an existing file or
  * directory. False, leaving *available alone, when the volume cannot be asked. */
 bool nk_platform_available_disk_bytes(const char *path, uint64_t *available);
+/* Create a directory and its missing parents. False when it is not there afterwards; the OS
+ * error (nk_platform_last_os_error) is then the one that stopped it. */
 bool nk_platform_mkdir_p(const char *dir_path);
 /* Create a directory tree and private files for user-owned source material.
  * POSIX uses owner-only permissions and refuses a final symlink; Win32 uses
@@ -902,6 +904,12 @@ bool nk_platform_spawn_tool(
     NkProcessHandle *out_process
 );
 
+/* POSIX desktop only. Runs a tool with input_fd as standard input and the supplied
+ * complete environment. The caller owns input_fd and keeps it open through spawn. */
+bool nk_platform_spawn_tool_with_input(const char *executable_path, const char *const *argv,
+                                       const char *const *environment, int input_fd,
+                                       const char *output_log_path, NkProcessHandle *out_process);
+
 /* nk_platform_spawn_tool, with the child started at `priority` as
  * nk_platform_spawn_process_at_priority starts it. On Android the tool-folder rule applies
  * first, at every priority, and a low tool child is niced before exec as on the desktop. */
@@ -1128,6 +1136,14 @@ void nk_platform_local_pipe_close(NkLocalPipe *pipe);
 /* The OS error code of the last failed nk_platform or nk_*_utf8 file call on this thread:
    GetLastError() on Win32, errno on POSIX. Read it straight after the failing call. */
 int nk_platform_last_os_error(void);
+/* The same for a C stream call (fopen, fwrite, fflush, fclose), which Win32 reports apart from
+   GetLastError(); 0 when the call named none. Clear it just before the call: a call that works
+   leaves an older error in place. */
+void nk_platform_clear_stream_error(void);
+int nk_platform_last_stream_error(void);
+/* Whether an OS error code says that the disk is full, or that a path is too long. */
+bool nk_platform_os_error_is_disk_full(int os_error);
+bool nk_platform_os_error_is_path_too_long(int os_error);
 
 /* The first system UI font file found (Win32: the open-source fonts in the per-user fonts
    folder, then %WINDIR%\Fonts; macOS and Linux: a short table of system font paths).

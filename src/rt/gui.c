@@ -3739,9 +3739,8 @@ static int gui_pause_compose(int w, int h, int rgba) {
         s_pause_base_dirty = 0;
         s_pause_base_upload = 1;
     }
-    /* The software renderer leaves its last clip on the surface, and the fill honours it. */
-    SDL_SetSurfaceClipRect(s_pause_surface, NULL);
-    if (!SDL_FillSurfaceRect(s_pause_surface, NULL, 0)) return 0;
+    /* The host keeps the pages' layer between frames and draws again only what changed, so
+     * nothing else may draw on it (#5041). */
     if (s_pause_host) {
         NkOverlayModel model;
         NkOverlayAction action;
@@ -3800,6 +3799,9 @@ static int gui_pause_compose(int w, int h, int rgba) {
     } else {
         /* No pages: the notice says why and how to resume (#3403). */
         PauseNotice notice;
+        /* The software renderer leaves its last clip on the surface, and the fill honours it. */
+        SDL_SetSurfaceClipRect(s_pause_surface, NULL);
+        if (!SDL_FillSurfaceRect(s_pause_surface, NULL, 0)) return 0;
         if (!pause_notice_layout(&notice, w, h, display_scale, s_pause_host_error)) {
             if (!s_pause_notice_unfit_reported) {
                 s_pause_notice_unfit_reported = 1;

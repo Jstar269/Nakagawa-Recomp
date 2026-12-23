@@ -521,6 +521,7 @@ static void content_import_shutdown(void) {
 static void player_inspect_picked_file(PlayerApp *app, const char *selected_path) {
     player_ui_test_report_pick_taken("disc");
     printf("[PLAYER] ISO Selected: %s\n", selected_path);
+    if (player_app_refuse_missing_file(app, selected_path)) return;
     player_app_remember_picker_folder(app, selected_path, false);
     if (player_path_is_pbp_package(selected_path)) {
         player_take_picked_package(app, selected_path);
@@ -2003,6 +2004,7 @@ typedef struct {
     bool has_signing_keys;       /* false: the download fails closed, asking nothing */
     char downloads_dir[NK_MAX_PATH];
     char zip_path[NK_MAX_PATH];
+    NkUpdateArchiveIdentity archive_identity;
     char install_dir[NK_MAX_PATH];
     char log_path[NK_MAX_PATH];
     bool ok;
@@ -2044,11 +2046,13 @@ static int SDLCALL player_update_thread_main(void *userdata) {
             job->ok = nk_update_download(job->transport, job->transport_context, &job->release,
                                          job->has_signing_keys ? &job->signing_keys : NULL,
                                          job->downloads_dir, player_update_progress, job,
-                                         job->zip_path, sizeof(job->zip_path), &job->error);
+                                         job->zip_path, sizeof(job->zip_path),
+                                         &job->archive_identity, &job->error);
             break;
         case PLAYER_UPDATE_JOB_INSTALL:
             job->ok = nk_update_install(job->zip_path, job->install_dir,
-                                        job->log_path[0] ? job->log_path : NULL, &job->error);
+                                        job->log_path[0] ? job->log_path : NULL,
+                                        &job->archive_identity, &job->error);
             break;
     }
     SDL_SetAtomicInt(&job->done, 1);
@@ -2093,6 +2097,7 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
     job->release = app->update.check.newest;
     job->has_signing_keys = player_update_signing_keys(&job->signing_keys);
     snprintf(job->zip_path, sizeof(job->zip_path), "%s", app->update.zip_path);
+    job->archive_identity = app->update.archive_identity;
     if (!nk_platform_get_path(NK_PATH_DATA, data_dir, sizeof(data_dir)) ||
         snprintf(job->downloads_dir, sizeof(job->downloads_dir), "%s%cdownloads", data_dir,
                  nk_platform_path_separator()) >= (int)sizeof(job->downloads_dir)) {
@@ -2113,9 +2118,13 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
                                            job->install_dir, sizeof(job->install_dir))) {
         free(job);
         player_update_fail(app, step, "UPDATE_INSTALL_PATH", "Couldn't install",
-                           "Nakagawa couldn't choose a folder beside this portable copy for the "
-                           "new version. Unpack the ZIP yourself, outside this copy's data "
-                           "folder.");
+                           nk_platform_host_kind() == NK_HOST_WINDOWS
+                               ? "Nakagawa couldn't choose a folder beside this portable copy for "
+                                 "the new version. Unpack the ZIP yourself, outside this copy's "
+                                 "data folder."
+                               : "Nakagawa couldn't choose a folder beside this portable copy for "
+                                 "the new version. Unpack the archive yourself, outside this "
+                                 "copy's data folder.");
         return;
     }
     if (kind == PLAYER_UPDATE_JOB_INSTALL && !player_app_uses_portable_data(app) &&
@@ -2124,8 +2133,11 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
                                   sizeof(job->install_dir))) {
         free(job);
         player_update_fail(app, step, "UPDATE_INSTALL_PATH", "Couldn't install",
-                           "The new version's folder path is too long. Unpack the "
-                           "ZIP yourself.");
+                           nk_platform_host_kind() == NK_HOST_WINDOWS
+                               ? "The new version's folder path is too long. Unpack the "
+                                 "ZIP yourself."
+                               : "The new version's folder path is too long. Unpack the "
+                                 "archive yourself.");
         return;
     }
     job->thread = SDL_CreateThread(player_update_thread_main, "nakagawa-update", job);
@@ -2143,6 +2155,7 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
         memset(&app->update.check, 0, sizeof(app->update.check));
         app->update.can_verify = job->has_signing_keys;
         app->update.zip_path[0] = '\0';
+        memset(&app->update.archive_identity, 0, sizeof(app->update.archive_identity));
         app->update.install_dir[0] = '\0';
     }
     player_dev_log_add(app, "update", "%s started",
@@ -2182,6 +2195,7 @@ static void player_update_poll(PlayerApp *app) {
                            job->check.newest.tag, NK_PLAYER_VERSION);
     } else if (job->kind == PLAYER_UPDATE_JOB_DOWNLOAD) {
         snprintf(app->update.zip_path, sizeof(app->update.zip_path), "%s", job->zip_path);
+        app->update.archive_identity = job->archive_identity;
         app->update.received_bytes = job->release.zip_size;
         app->update.phase = PLAYER_UPDATE_DOWNLOADED;
     } else {
@@ -8371,6 +8385,13 @@ static int player_load_library(PlayerRun *run) {
             fprintf(stderr, "[PLAYER] Failed to load external manifest overlay: %s\n", err_msg);
             return 1;
         }
+    }
+
+    if (run->initial_iso_path && !run->stage_only && !app->launch_headless &&
+        player_app_refuse_missing_file(app, run->initial_iso_path)) {
+        fprintf(stderr, "[PLAYER] SOURCE_NOT_FOUND: the file given as --iso is not there.\n");
+        run->initial_iso_path = NULL;
+        run->populate_sample = false;
     }
 
     /* In an interactive run, a compressed disc image or a PSN package given as --iso is

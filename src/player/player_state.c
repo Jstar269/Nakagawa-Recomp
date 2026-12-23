@@ -237,6 +237,8 @@ void player_app_init(PlayerApp *app) {
     }
 
     (void)player_saves_recover(NULL, 0u);
+    /* Told once at start: a game whose old folder an older Nakagawa saved to after the move. */
+    player_app_check_older_saves(app, true);
 
     /* Initialize controller input settings (#357) */
     input_settings_init(&app->input_settings);
@@ -6453,6 +6455,14 @@ void player_app_set_view(PlayerApp *app, PlayerView view) {
         app->cancel_notice_visible = false;
     }
     if (view == VIEW_LIBRARY && app->cancel_notice[0]) app->cancel_notice_visible = true;
+    /* So are the games an older Nakagawa saved after the move (#4585); the library keeps
+       marking them until their saves are brought in. */
+    if (app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY &&
+        app->older_saves_notice_visible) {
+        app->older_saves_notice[0] = '\0';
+        app->older_saves_notice_visible = false;
+    }
+    if (view == VIEW_LIBRARY && app->older_saves_notice[0]) app->older_saves_notice_visible = true;
     if (view != VIEW_ACE_SETTINGS) app->enhanced_page_disc[0] = '\0';
     if (view != VIEW_PSP_FONTS) {
         app->fonts_page_from_title = false;
@@ -6722,6 +6732,12 @@ void player_app_error_recover(PlayerApp *app) {
     if (app->last_error.return_view == VIEW_PREREQ_CONSENT &&
         app->prerequisites.phase == PLAYER_PREREQ_FAILED) {
         player_app_prereq_retry(app);
+    } else if (app->last_error.return_view == VIEW_BUILDING_PACKAGE &&
+               player_app_build_session_is_android_export(app)) {
+        /* Back to build: a build for Android has its own dialog, never the PC build's card.
+           Asked here, not when the card opened, as the build can change while it is up. */
+        app->android_export.open_dialog = true;
+        player_app_set_view(app, VIEW_LIBRARY);
     } else {
         player_app_set_view(app, app->last_error.return_view);
         if (app->last_error.pick_again) app->request_file_picker = true;
@@ -8973,7 +8989,7 @@ void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out
                              app->save_backup_failed ? NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED) : "",
                              app->data_folder_notice, app->library_notice, app->drop_notice,
                              app->cli_notice, app->kept_copies_notice, app->save_refused_notice,
-                             app->cancel_notice};
+                             app->cancel_notice, app->older_saves_notice};
     for (size_t i = 0u; i < sizeof(notices) / sizeof(notices[0]); ++i) {
         if (notices[i][0] == '\0') continue;
         size_t used = strlen(out);
@@ -12344,7 +12360,8 @@ static bool player_saves_sync_dir(const char *path) {
 static bool player_swap_begin(const char *root, bool shared, const char *live, const char *aside,
                               char *marker, size_t size);
 static void player_swap_finish(const char *marker);
-static bool player_swap_recover_locked(const char *root, char *error, size_t error_size);
+static bool player_swap_recover_locked(const char *root, char *error, size_t error_size,
+                                       const char *disc_id, PlayerSaveUnitSummary *summary);
 
 /* The Saves page on a READY shared stick (#2744), defined with Add a save below. */
 static void player_saves_place_refusal(PlayerSavesPlace place, const char *code,
@@ -13554,7 +13571,7 @@ static bool player_stick_open_library(PlayerApp *log_app, const PlayerStickLibra
             return false;
         }
         stick->locked = true;
-        if (!player_swap_recover_locked(stick->paths.saves, error, error_size)) {
+        if (!player_swap_recover_locked(stick->paths.saves, error, error_size, NULL, NULL)) {
             if (code_out) *code_out = nk_memstick_layout_result_code(NK_MEMSTICK_LAYOUT_IO);
             player_stick_close(stick);
             return false;
@@ -13817,7 +13834,17 @@ static NkEntryKind player_swap_entry(char *path, size_t start) {
     return nk_platform_inspect_entry(path, &bytes);
 }
 
-static bool player_swap_recover_locked(const char *root, char *error, size_t error_size) {
+/* Whether an old-folder swap record, "<disc ID>-backup-..." or "<disc ID>/PSP/SAVEDATA/...", is
+   for this game. All games share one marker, so the page open may be another game's. */
+static bool player_swap_is_for(const char *record, const char *disc_id) {
+    size_t length = disc_id ? strlen(disc_id) : 0u;
+    if (!length || strncmp(record, disc_id, length) != 0) return false;
+    return record[length] == '/' || strncmp(record + length, "-backup-", 8u) == 0;
+}
+
+/* A failure's place and path go to summary when it is not NULL; disc_id is the game shown. */
+static bool player_swap_recover_locked(const char *root, char *error, size_t error_size,
+                                       const char *disc_id, PlayerSaveUnitSummary *summary) {
     char marker[NK_MAX_PATH + 64];
     if (!player_stick_join(root, PLAYER_SWAP_MARKER, marker, sizeof(marker))) return false;
     char record[NK_MAX_PATH * 2], relative[NK_MAX_PATH * 2];
@@ -13836,6 +13863,9 @@ static bool player_swap_recover_locked(const char *root, char *error, size_t err
     if (!player_swap_live(record, shared, relative, sizeof(relative)) ||
         !player_stick_join(root, record, aside, sizeof(aside)) ||
         !player_stick_join(root, relative, live, sizeof(live))) goto failed;
+    if (summary && shared) summary->problem_kind = PLAYER_SAVE_UNITS_RECOVERY_SHARED;
+    else if (summary && player_swap_is_for(record, disc_id))
+        summary->problem_kind = PLAYER_SAVE_UNITS_RECOVERY_OLD;
     where = aside;
     if (player_app_saves_place(NULL) != (shared ? PLAYER_SAVES_SHARED_STICK : PLAYER_SAVES_OLD_FOLDER))
         goto failed;
@@ -13857,11 +13887,13 @@ static bool player_swap_recover_locked(const char *root, char *error, size_t err
     return true;
 failed:
     fprintf(stderr, "[PLAYER] Save recovery failed. Check %s\n", where);
+    if (summary) snprintf(summary->recovery_path, sizeof(summary->recovery_path), "%s", where);
     player_saves_error(error, error_size, "Couldn't recover your save. Check %s", where);
     return false;
 }
 
-static bool player_saves_recover(char *error, size_t error_size) {
+static bool player_saves_recover_detail(char *error, size_t error_size, const char *disc_id,
+                                        PlayerSaveUnitSummary *summary) {
     char marker[NK_MAX_PATH + 64];
     NkMemstickPaths paths;
     NkFileLock lock;
@@ -13869,14 +13901,189 @@ static bool player_saves_recover(char *error, size_t error_size) {
     if (!nk_memstick_layout_resolve_paths(&paths) ||
         !player_stick_join(paths.saves, PLAYER_SWAP_MARKER, marker, sizeof(marker)) ||
         nk_platform_path_missing(marker)) return true;
+    /* A busy lock is not a failed recovery: its own reason (STICK_IN_USE) stays the problem. */
     if (!player_stick_take_lock(&paths, &lock, &io)) {
         player_stick_lock_refusal(io, "", error, error_size);
         fprintf(stderr, "[PLAYER] Save recovery waiting for the lock. Check %s\n", marker);
         return false;
     }
-    bool ok = player_swap_recover_locked(paths.saves, error, error_size);
+    if (summary) summary->problem_kind = PLAYER_SAVE_UNITS_RECOVERY_UNKNOWN;
+    bool ok = player_swap_recover_locked(paths.saves, error, error_size, disc_id, summary);
     nk_platform_file_lock_release(&lock);
+    if (ok && summary) summary->problem_kind = PLAYER_SAVE_UNITS_PROBLEM_OTHER;
     return ok;
+}
+
+static bool player_saves_recover(char *error, size_t error_size) {
+    return player_saves_recover_detail(error, error_size, NULL, NULL);
+}
+
+
+/* ---- Saves an older Nakagawa wrote after the move (#4585) ---- */
+
+bool player_app_save_date_text(int64_t when, char *out, size_t out_size) {
+    if (!out || out_size == 0u) return false;
+    out[0] = '\0';
+    time_t moment = (time_t)when;
+    if (when <= 0 || (int64_t)moment != when) return false;
+    struct tm *local = localtime(&moment);
+    char month[32];
+    if (!local || strftime(month, sizeof(month), "%B", local) == 0u) return false;
+    int written = snprintf(out, out_size, NK_UI_STR(OLDER_SAVES_DATE_FORMAT), month,
+                           local->tm_mday, local->tm_year + 1900);
+    if (written <= 0 || (size_t)written >= out_size) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+const PlayerOlderSave *player_app_older_save(const PlayerApp *app, int game_index) {
+    if (!app || game_index < 0 || game_index >= app->game_count ||
+        !app->games[game_index].disc_id[0])
+        return NULL;
+    for (size_t i = 0u; i < app->older_save_count; ++i) {
+        /* The slot is the old folder's own spelling, which Bring In matches without case. */
+        if (nk_ascii_casecmp(app->older_saves[i].slot, app->games[game_index].disc_id) == 0)
+            return &app->older_saves[i];
+    }
+    return NULL;
+}
+
+/* The notice's closing sentence for the `extra` games it does not name (#4585). */
+void player_older_saves_more_text(unsigned long extra, char *out, size_t size) {
+    if (!out || !size) return;
+    if (extra == 1u)
+        snprintf(out, size, "%s", NK_UI_STR(OLDER_SAVES_NOTICE_ONE_MORE));
+    else
+        snprintf(out, size, NK_UI_STR(OLDER_SAVES_NOTICE_MORE_FORMAT), extra);
+}
+
+
+/* The notice after the player starts: up to PLAYER_OLDER_SAVES_NOTICE_GAMES library games by
+   title and date, then how many more. A folder no library game uses is not named: there is no
+   Saves page to send the player to. */
+static void player_app_set_older_saves_notice(PlayerApp *app) {
+    char *notice = app->older_saves_notice;
+    const size_t size = sizeof(app->older_saves_notice);
+    unsigned long games = 0ul, named = 0ul;
+    notice[0] = '\0';
+    for (int g = 0; g < app->game_count; ++g) {
+        const PlayerOlderSave *older = player_app_older_save(app, g);
+        /* Two images with one disc ID share the old folder: one game, named by its first card. */
+        if (!older || player_app_find_game_by_disc_id(app, app->games[g].disc_id) != g) continue;
+        ++games;
+        char date[64], line[sizeof(app->older_saves_notice)];
+        if (named >= PLAYER_OLDER_SAVES_NOTICE_GAMES ||
+            !player_app_save_date_text(older->saved_at, date, sizeof(date)))
+            continue;
+        const char *title = app->games[g].title_name[0] ? app->games[g].title_name
+                                                        : app->games[g].disc_id;
+        int n = snprintf(line, sizeof(line), NK_UI_STR(OLDER_SAVES_NOTICE_LINE_FORMAT), title,
+                         date);
+        size_t used = strlen(notice);
+        if (n <= 0 || (size_t)n + 1u >= size - used) continue;
+        snprintf(notice + used, size - used, "%s%s", used ? " " : "", line);
+        ++named;
+    }
+    if (games > named && named) {
+        char more[96];
+        size_t used = strlen(notice);
+        player_older_saves_more_text(games - named, more, sizeof(more));
+        if (strlen(more) + 1u < size - used) snprintf(notice + used, size - used, " %s", more);
+    }
+    app->older_saves_notice_visible = notice[0] && app->active_view == VIEW_LIBRARY;
+    if (games)
+        printf("[PLAYER] OLDER_SAVES_AFTER_MOVE: %lu games have a save an older Nakagawa wrote "
+               "to their old folder after the move\n", games);
+}
+
+void player_app_check_older_saves(PlayerApp *app, bool announce) {
+    if (!app) return;
+    app->older_save_count = 0u;
+    if (announce) {
+        app->older_saves_notice[0] = '\0';
+        app->older_saves_notice_visible = false;
+    }
+    NkMemstickPaths paths;
+    if (!nk_memstick_layout_resolve_paths(&paths) || nk_platform_path_missing(paths.record))
+        return;
+    NkMemstickChangedSource *found = NULL;
+    size_t count = 0u;
+    bool current = true;
+    NkMemstickCollisionResult result =
+        nk_memstick_find_changed_after_move(paths.saves, &found, &count, &current);
+    if (result == NK_MEMSTICK_COLLISION_LAYOUT_BLOCKED) return;
+    if (result != NK_MEMSTICK_COLLISION_COPIED) {
+        printf("[PLAYER] OLDER_SAVES_UNCHECKED: %s: the old save folders could not be checked "
+               "for saves an older Nakagawa wrote after the move\n",
+               nk_memstick_bring_in_result_code(result));
+        return;
+    }
+    /* The record follows the finding while the stick is free; a busy stick keeps its record
+       until a later check, and the finding is shown either way. */
+    if (!current) {
+        NkFileLock lock;
+        bool io;
+        if (player_stick_take_lock(&paths, &lock, &io)) {
+            NkMemstickLayoutResult marked =
+                nk_memstick_mark_changed_after_move(paths.saves, found, count, NULL, 0u);
+            nk_platform_file_lock_release(&lock);
+            if (marked != NK_MEMSTICK_LAYOUT_OK)
+                printf("[PLAYER] OLDER_SAVES_NOT_RECORDED: %s\n",
+                       nk_memstick_layout_result_code(marked));
+        } else {
+            printf("[PLAYER] OLDER_SAVES_NOT_RECORDED: %s\n",
+                   io ? "SAVES_LAYOUT_IO" : "STICK_IN_USE");
+        }
+    }
+    for (size_t i = 0u; i < count && app->older_save_count < PLAYER_OLDER_SAVES_MAX; ++i) {
+        size_t length = strlen(found[i].slot);
+        /* A library game's folder is its disc ID; a longer name is no game's. */
+        if (length >= sizeof(app->older_saves[0].slot)) continue;
+        PlayerOlderSave *older = &app->older_saves[app->older_save_count++];
+        memcpy(older->slot, found[i].slot, length + 1u);
+        older->saved_at = found[i].saved_at;
+    }
+    free(found);
+    if (announce) player_app_set_older_saves_notice(app);
+}
+
+void player_app_bring_in_words(const NkMemstickPlanUnit *offer, char *question,
+                               size_t question_size, char *note, size_t note_size) {
+    if (!offer || !question || !question_size || !note || !note_size) return;
+    char root[NK_MAX_PATH], here[64] = "", there[64] = "";
+    int64_t offered_at = 0, stick_at = 0;
+    const bool dated =
+        offer->name[0] && nk_platform_get_path(NK_PATH_SAVES, root, sizeof(root)) &&
+        nk_memstick_bring_in_times(root, offer, &offered_at, &stick_at) ==
+            NK_MEMSTICK_COLLISION_COPIED &&
+        player_app_save_date_text(offered_at, here, sizeof(here));
+    if (dated)
+        snprintf(question, question_size, NK_UI_STR(REMOVE_SAVES_BRING_IN_ASK_DATED),
+                 offer->name, here);
+    else
+        snprintf(question, question_size, NK_UI_STR(REMOVE_SAVES_BRING_IN_ASK), offer->name);
+    switch (offer->decision) {
+    case NK_MEMSTICK_PLAN_STAGE:
+        snprintf(note, note_size, "%s", NK_UI_STR(REMOVE_SAVES_BRING_IN_ACTIVE));
+        return;
+    case NK_MEMSTICK_PLAN_DEDUPLICATE:
+        snprintf(note, note_size, "%s", NK_UI_STR(REMOVE_SAVES_BRING_IN_IDENTICAL));
+        return;
+    case NK_MEMSTICK_PLAN_KEEP:
+        break;
+    }
+    /* Which copy is the later one, by the time each was last written; the stick's stays
+       active either way (#2744). */
+    if (dated && player_app_save_date_text(stick_at, there, sizeof(there)) &&
+        offered_at != stick_at)
+        snprintf(note, note_size,
+                 offered_at > stick_at ? NK_UI_STR(REMOVE_SAVES_BRING_IN_KEEP_LATER_HERE)
+                                       : NK_UI_STR(REMOVE_SAVES_BRING_IN_KEEP_LATER_STICK),
+                 there);
+    else
+        snprintf(note, note_size, "%s", NK_UI_STR(REMOVE_SAVES_BRING_IN_KEEP));
 }
 
 
@@ -14123,7 +14330,10 @@ size_t player_app_list_save_units(const PlayerApp *app, int game_index, PlayerSa
     size_t written = 0u;
     if (!summary) summary = &local;
     memset(summary, 0, sizeof(*summary));
-    if (!player_saves_recover(summary->problem, sizeof(summary->problem))) {
+    const char *disc_id = app && game_index >= 0 && game_index < app->game_count
+                              ? app->games[game_index].disc_id : NULL;
+    if (!player_saves_recover_detail(summary->problem, sizeof(summary->problem), disc_id,
+                                     summary)) {
         summary->place = PLAYER_SAVES_REFUSED;
         return 0u;
     }
@@ -14848,7 +15058,7 @@ static bool player_saves_hold_old_folder(NkFileLock *lock, bool *held, const cha
     if (player_app_saves_place(NULL) != PLAYER_SAVES_OLD_FOLDER) {
         nk_platform_file_lock_release(lock);
         *held = false;
-    } else if (!player_swap_recover_locked(real, error, error_size)) {
+    } else if (!player_swap_recover_locked(real, error, error_size, NULL, NULL)) {
         nk_platform_file_lock_release(lock);
         *held = false;
         return false;
@@ -15577,6 +15787,22 @@ void player_app_wizard_refuse(PlayerApp *app, const char *code, const char *mess
     /* The code alone: the sentence can name the file's folder. */
     player_dev_log_add(app, "setup", "%s: the Setup wizard refused the picked file",
                        code && code[0] ? code : "ERROR_UNKNOWN");
+}
+
+bool player_app_refuse_missing_file(PlayerApp *app, const char *path) {
+    char name[64];
+    char message[sizeof(app->wizard.status_message)];
+    if (!app || !nk_platform_path_missing(path)) return false;
+    player_shorten_file_name(player_path_base_name(path), name, sizeof(name));
+    if (!name[0]) return false; /* a path that ends in a separator names no file */
+    snprintf(message, sizeof(message), "%s may have been moved or deleted.", name);
+    if (app->active_view == VIEW_SETUP_WIZARD) {
+        player_app_wizard_refuse(app, "SOURCE_NOT_FOUND", message);
+    } else {
+        player_app_set_pick_again_error(app, "SOURCE_NOT_FOUND", "File not found", message,
+                                        VIEW_LIBRARY);
+    }
+    return true;
 }
 
 void player_app_wizard_reset_extraction(PlayerApp *app) {

@@ -216,6 +216,9 @@ struct PlayerUiNk {
     int build_built;
     int build_checking;
     int build_details;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    bool test_no_start_note; /* the title page drawn last had a recorded does-not-start (#5355) */
+#endif
     /* The build card's scrolling, kept for the build whose session_generation is
        build_scroll_session: a new build starts it again. */
     PlayerUiBuildScroll build_scroll;
@@ -365,12 +368,16 @@ struct PlayerUiNk {
     size_t saves_unit_count;
     size_t saves_units_more;
     char saves_units_note[160];
-    char saves_units_problem[256];
+    char saves_units_problem[NK_MAX_PATH * 2 + 128]; /* holds a whole recovery path */
     char saves_kept_text[PLAYER_UI_SAVES_UNIT_CAP][NK_MAX_PATH]; /* the first move's kept copies */
     const char *saves_kept[PLAYER_UI_SAVES_UNIT_CAP];
     size_t saves_kept_count;
     size_t saves_kept_more;
     NkMemstickPlanUnit saves_bring_in;
+    /* The question and note for the offer, with each copy's date (#4585), made with the offer
+       and not each frame, since they read the saves. */
+    char saves_bring_in_question[NK_MAX_PATH + 160];
+    char saves_bring_in_note[320];
     char saves_bring_in_problem[160];
     char saves_status[NK_MAX_PATH + 200];
     PlayerUiNoteKind saves_status_kind;
@@ -417,13 +424,8 @@ struct PlayerUiNk {
     PlayerUiRebuildOp rebuild_origin;
     char rebuild_text[256];
     char rebuild_notice[96];
-    /* the content import notice, the failed automatic save backup, the data folder notice, the
-       library file's notice, the drop summary, what the command line had that was ignored
-       (player_cli_notice), the first move's kept copies, the saves the last run's recovery
-       refused and the last cancel, together */
-    char library_notice[sizeof(NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED)) +
-                        4u * NK_MAX_PATH + 192u + 192u + 256u + 640u + 96u + 1024u + 768u + 192u +
-                        9u];
+    /* every library notice whole, together (player_app_library_notices_join) */
+    char library_notice[PLAYER_LIBRARY_NOTICES_MAX];
     char verify_notice[96];     /* the library's disc check line */
     /* A rebuilding card's status word with its progress ("Rebuilding 40%"),
        or a queued card's with its place ("Queued 2 of 4"). */
@@ -2945,6 +2947,16 @@ int player_ui_nk_test_route(const PlayerUiNk *player) {
     return player != NULL ? (int)nk_ui_router_current(player->router) : 0;
 }
 
+bool player_ui_nk_test_no_start_note(const PlayerUiNk *player) {
+    bool note = false;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    note = player != NULL && player->test_no_start_note;
+#else
+    (void)player;
+#endif
+    return note;
+}
+
 int player_ui_nk_test_build_built(const PlayerUiNk *player) {
     return player != NULL ? player->build_built : -1;
 }
@@ -3179,8 +3191,19 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
         player->saves_kept_more = kept_total > player->saves_kept_count
             ? kept_total - player->saves_kept_count : 0u;
     } else if (summary.place == PLAYER_SAVES_REFUSED) {
-        (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
-                       NK_UI_STR(REMOVE_SAVES_UNITS_PROBLEM_FORMAT), summary.problem);
+        if (summary.problem_kind != PLAYER_SAVE_UNITS_PROBLEM_OTHER &&
+            summary.recovery_path[0] != '\0') {
+            const char *format = NK_UI_STR(REMOVE_SAVES_RECOVERY_UNKNOWN_FORMAT);
+            if (summary.problem_kind == PLAYER_SAVE_UNITS_RECOVERY_OLD)
+                format = NK_UI_STR(REMOVE_SAVES_RECOVERY_OLD_FORMAT);
+            else if (summary.problem_kind == PLAYER_SAVE_UNITS_RECOVERY_SHARED)
+                format = NK_UI_STR(REMOVE_SAVES_RECOVERY_SHARED_FORMAT);
+            (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
+                           format, summary.recovery_path);
+        } else {
+            (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
+                           NK_UI_STR(REMOVE_SAVES_UNITS_PROBLEM_FORMAT), summary.problem);
+        }
     } else if (player_app_save_folder(&app->games[index], folder, sizeof(folder)) &&
                !nk_platform_path_missing(folder) && nk_platform_tree_size(folder, NULL, &bytes) &&
                bytes > 0u) {
@@ -3189,6 +3212,13 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
     }
     NkMemstickCollisionResult offer = player_app_bring_in_offer(app, index, &player->saves_bring_in);
     player->saves_bring_in_problem[0] = '\0';
+    player->saves_bring_in_question[0] = '\0';
+    player->saves_bring_in_note[0] = '\0';
+    if (player->saves_bring_in.name[0])
+        player_app_bring_in_words(&player->saves_bring_in, player->saves_bring_in_question,
+                                  sizeof(player->saves_bring_in_question),
+                                  player->saves_bring_in_note,
+                                  sizeof(player->saves_bring_in_note));
     if (offer != NK_MEMSTICK_COLLISION_COPIED && offer != NK_MEMSTICK_COLLISION_LAYOUT_BLOCKED &&
         offer != NK_MEMSTICK_COLLISION_INVALID) {
         (void)snprintf(player->saves_bring_in_problem, sizeof(player->saves_bring_in_problem),
@@ -3241,15 +3271,6 @@ static void player_ui_saves_status(PlayerUiNk *player, PlayerUiNoteKind kind, co
 static NkUiId player_ui_saves_initial_focus(const PlayerUiNk *player) {
     if (player->saves_bring_in.name[0]) return PLAYER_UI_ID_SAVES_BRING_IN;
     return player->saves_has ? PLAYER_UI_ID_SAVES_BACK_UP : PLAYER_UI_ID_SAVES_ADD;
-}
-
-static const char *player_ui_saves_bring_in_note(NkMemstickPlanDecision decision) {
-    switch (decision) {
-    case NK_MEMSTICK_PLAN_KEEP: return NK_UI_STR(REMOVE_SAVES_BRING_IN_KEEP);
-    case NK_MEMSTICK_PLAN_DEDUPLICATE: return NK_UI_STR(REMOVE_SAVES_BRING_IN_IDENTICAL);
-    case NK_MEMSTICK_PLAN_STAGE: return NK_UI_STR(REMOVE_SAVES_BRING_IN_ACTIVE);
-    }
-    return NULL;
 }
 
 /* Add to Steam (#2152): finds Steam, its accounts and the shortcut; writes nothing. */
@@ -3637,6 +3658,8 @@ static void player_ui_saves_bring_in(PlayerUiNk *player, PlayerApp *app, int ind
     NkMemstickCollisionResult result = player_app_bring_in(app, index, &selected);
     char text[sizeof(player->saves_status)];
     player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
+    /* A save brought in is no longer one the library marks (#4585). */
+    if (result == NK_MEMSTICK_COLLISION_COPIED) player_app_check_older_saves(app, false);
     player_ui_saves_reload(player, app, index);
     player->saves_focus = player_ui_saves_initial_focus(player);
     if (result == NK_MEMSTICK_COLLISION_COPIED) {
@@ -4680,6 +4703,10 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
 static NkInboxCopy player_ui_inbox_copy(const PlayerUiNk *player, const GameRecord *game,
                                         bool import_ready) {
     if (import_ready) return NK_INBOX_READY;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    /* The regression run's Android page: its stand-in import folder is empty. */
+    if (getenv("NK_UI_TEST_ANDROID_TITLE")) return NK_INBOX_EMPTY;
+#endif
     if (!nk_platform_android_package_inbox()) return NK_INBOX_UNAVAILABLE;
     if (!player->inbox_check.checked_this_visit ||
         !player_android_inbox_same_game(&player->inbox_check.game, game))
@@ -4845,6 +4872,21 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         if (rebuild.rebuilding) out->package_state = PLAYER_UI_PACKAGE_BUILDING;
         out->rebuild_offered = rebuild.can_rebuild && package_ready && !app->launch_pending &&
                                !app->is_game_running && !app->build_session.is_building;
+    }
+    /* An older Nakagawa saved to this game's old folder after the move (#4585): the card
+       says so, with the date, until the save is brought in. A stop below says more. */
+    const PlayerOlderSave *older_save = starting || running || older
+        ? NULL : player_app_older_save(app, index);
+    char older_date[64];
+    if (older_save && player_app_save_date_text(older_save->saved_at, older_date,
+                                                sizeof(older_date))) {
+        out->library_status = NK_UI_STR(ADAPTER_LIBRARY_OLDER_SAVE);
+        out->status_rgba = PLAYER_UI_WARNING;
+        out->status_marker = "▲";
+        int n = snprintf(player->status_text[index], sizeof(player->status_text[index]),
+                         NK_UI_STR(ADAPTER_LIBRARY_OLDER_SAVE_DETAIL), older_date);
+        out->library_status_detail = n > 0 && (size_t)n < sizeof(player->status_text[index])
+            ? player->status_text[index] : NK_UI_STR(ADAPTER_LIBRARY_OLDER_SAVE);
     }
     if (on_title_page && out->package_state == PLAYER_UI_PACKAGE_READY &&
         !older && game->last_startup_stop[0]) {
@@ -5656,6 +5698,27 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_TITLE);
         }
     }
+    /* Back to build while Android's build runs (#5427): its game's page with the Build for
+       Android dialog over it, or the library when that game is gone. A view that opened before
+       this frame takes its place, so leaving that view later does not open the dialog. The game
+       is the export's, not the session's: the build can have ended since, and the queue's next
+       build can own the session. */
+    const bool open_android = app->android_export.open_dialog;
+    app->android_export.open_dialog = false;
+    if (open_android && !player_ui_nk_flow_view(app->active_view)) {
+        int index = player_app_find_built_game(app, app->android_export.disc_id,
+                                               app->android_export.iso_path);
+        (void)nk_ui_router_replace(player->router, PLAYER_UI_ROUTE_LIBRARY);
+        if (index >= 0) {
+            app->selected_game_index = index;
+            player->title_game = player_game_identity(&app->games[index]);
+            (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_TITLE);
+            nk_ui_router_set_focus(player->router, PLAYER_UI_ID_TITLE_ANDROID);
+            player_ui_open_android(player, app);
+            player->android_focus = player_ui_android_focus_for(player_ui_android_stage(app, index));
+            (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_ANDROID);
+        }
+    }
     {
         /* The owner's first run: one click on COPY FILES AND CONTINUE swapped
            in the copy screen, whose CANCEL sits where the button was, and the
@@ -6109,6 +6172,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             const GameRecord *game = &app->games[index];
             memset(&model, 0, sizeof(model));
             model.host = nk_platform_host_kind();
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+            if (getenv("NK_UI_TEST_ANDROID_TITLE")) model.host = NK_HOST_ANDROID;
+#endif
             const bool can_build = title_page_can_build_here(model.host);
             model.build_unavailable = !can_build;
             /* The page plays this game's own startup clip (player_ui_snd0.h). */
@@ -6132,21 +6198,24 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player->titles[index].can_build_for_android =
                 player_app_can_build_for_android(app, index);
             player_ui_title_art(player, app, (size_t)index, true);
-#ifdef NK_PLAYER_UI_REGRESSION_TEST
-            if (getenv("NK_UI_TEST_ANDROID_TITLE")) model.host = NK_HOST_ANDROID;
-#endif
             model.title = &player->titles[index];
+            {
+                const PlayerUiCompatibilityRecord *record = player_ui_compatibility_record(game);
+                model.recorded_no_start =
+                    record != NULL && player_ui_record_tier(record) == PLAYER_UI_TIER_WONT_BOOT;
+            }
             if (!can_build &&
                 player_app_cached_runtime_package_status(app, game) == NK_RUNTIME_PACKAGE_MISSING &&
                 model.title->package_state == PLAYER_UI_PACKAGE_MISSING)
                 model.inbox_folder = nk_platform_android_package_inbox();
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
             /* A PC has no inbox: the regression run's Android page gets a stand-in path, so the
-               page's inbox line and its Choose exported file can be looked at. */
+               page's inbox folder and its Choose exported file can be looked at. */
             if (model.host == NK_HOST_ANDROID && !model.inbox_folder &&
                 model.title->package_state == PLAYER_UI_PACKAGE_MISSING)
                 model.inbox_folder = "Android/data/test/files/package-import";
 #endif
+            model.inbox_folder_shown = app->settings.developer_mode;
             {
                 /* The exported file being added for this game: one line with its percent. */
                 static char working[96];
@@ -6348,6 +6417,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                     player->title_primary_refocus = false;
                 }
             }
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+            player->test_no_start_note = model.recorded_no_start;
+#endif
             action = player_ui_screen_title(player->ui, &model);
             /* The package worker checks the newly selected variant. Never build
                on an empty cache, a failed check, a different card or a later visit. */
@@ -6623,7 +6695,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.ask_name = player->saves_ask_name;
             if (player->saves_bring_in.name[0]) {
                 model.bring_in_name = player->saves_bring_in.name;
-                model.bring_in_note = player_ui_saves_bring_in_note(player->saves_bring_in.decision);
+                model.bring_in_question = player->saves_bring_in_question;
+                model.bring_in_note = player->saves_bring_in_note;
             }
             model.bring_in_problem = player->saves_bring_in_problem;
             if (player->saves_place == PLAYER_SAVES_SHARED_STICK) {
@@ -6986,6 +7059,17 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             if (cmd->kind != NK_UI_DRAW_TEXT) continue;
             const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
             if (run && run->text) printf("%.*s ", (int)run->length, run->text);
+        }
+        printf("\n");
+    }
+    /* The Saves page's problem, in one line however it wraps. */
+    if (route == PLAYER_UI_ROUTE_SAVES && player->saves_units_problem[0] != '\0') {
+        printf("[PLAYER_UI_TEST] saves_problem text=");
+        for (uint32_t j = 0; j < draw_list->ncmd; ++j) {
+            const NkUiDrawCmd *cmd = &draw_list->cmd[j];
+            if (cmd->kind != NK_UI_DRAW_TEXT || cmd->element_id != FLOW_ID_DETAILS + 2u) continue;
+            const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
+            printf("%.*s ", (int)run->length, run->text);
         }
         printf("\n");
     }

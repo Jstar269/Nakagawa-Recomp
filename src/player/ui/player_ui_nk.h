@@ -1406,15 +1406,16 @@ typedef struct {
 typedef struct {
     const PlayerUiTitle *title;
     const char *inbox_folder; /* The destination for a missing package. */
+    bool inbox_folder_shown;  /* Developer mode: the page draws that path (#5509). */
     /* The Android inbox notice (#4498), in drawing order; NULL lines are not drawn. */
     const char *android_inbox_state;
     const char *android_inbox_plays;
     const char *android_inbox_reason;
     /* What Replace and play does (#4498); the page draws that button under it. */
     const char *android_inbox_replace;
-    /* The exported file (#4212): the page offers Choose exported file beside the inbox folder
-       line. While a copy runs, android_file_working is its one line ("... 42%") and the button
-       is not drawn. */
+    /* The exported file (#4212): the page offers Choose exported file where it has an inbox
+       folder, its path drawn or not. While a copy runs, android_file_working is its one line
+       ("... 42%") and the button is not drawn. */
     const char *android_file_working;
     size_t title_index;
     const char *achievements_status; /* the signed-in game's achievement status, or NULL */
@@ -1459,6 +1460,9 @@ typedef struct {
     PlayerUiInputGuide input_guide;
     NkHostKind host;        /* as PlayerUiLibraryModel.host */
     bool build_unavailable;
+    /* The game has a compatibility record and its rating is Won't boot. An unrecorded game
+       can show that tier from its status alone, which nobody has tried (#5355). */
+    bool recorded_no_start;
 } PlayerUiTitleModel;
 
 typedef struct {
@@ -1945,6 +1949,7 @@ typedef struct {
     size_t ask_row;             /* the row Restore asks about, on this page */
     const char *ask_name;       /* the save Add a save would replace */
     const char *bring_in_name;  /* the next legacy save offered, or NULL */
+    const char *bring_in_question; /* the question with the save's date (#4585), or NULL */
     const char *bring_in_note;  /* where the offered save will go */
     const char *bring_in_problem; /* why an older save could not be inspected */
     const char *const *units;   /* on a READY shared stick, the game's saves there, one line
@@ -2255,6 +2260,8 @@ size_t player_ui_nk_shown_titles(const PlayerUiNk *player, int *out, size_t cap)
 const PlayerUiTitle *player_ui_nk_test_title(const PlayerUiNk *player, size_t index);
 /* Test only: the route the next UI shows, or 0 when it has none. */
 int player_ui_nk_test_route(const PlayerUiNk *player);
+/* Regression builds: the title page's model says the game is recorded as not starting. */
+bool player_ui_nk_test_no_start_note(const PlayerUiNk *player);
 /* Test only: what the last frame's build screen drew: 1 a written package
    ("Package built", Back to library), 0 a build running, -1 no build screen. */
 int player_ui_nk_test_build_built(const PlayerUiNk *player);

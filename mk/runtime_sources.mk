@@ -70,12 +70,12 @@ TITLE_ICON_OBJ      = $(BUILD_DIR)/nakagawa_icon.o
 PLAYER_VULKAN_INC   := -I"$(VULKAN_SDK)/Include" -I"$(VULKAN_SDK)/include"
 PLAYER_VULKAN_LIB   :=
 EXE_EXT             := .exe
-# Post-link asset copy for the runtime `compile` link. On Windows this is the
-# existing PowerShell step, so the Windows link line stays byte-identical. On
-# Linux there is no SDL3.dll to stage and the runtime resolves font/ through
-# its own executable-anchored root, so the step is absent rather than emulated
-# by a second copy script. A missing asset is reported by the runtime itself
-# (font_load / data walk), never silently ignored here.
+# Post-link asset copy for the runtime `compile` link, which both `make compile` and a
+# player's package build run. On Windows this is the PowerShell step: the runtime DLLs and
+# the project fonts. A POSIX build has no DLL to stage, so its step copies only the project
+# fonts (PROJECT_FONT_FILES, mk/housekeeping.mk) into the build's font/ folder, where the
+# runtime looks for them beside its executable; a file missing from the generated set fails
+# the build. An Android library takes them from the APK (android/app/build.gradle.kts).
 ASSET_COPY_STEP     = $(POWERSHELL) -NoProfile -ExecutionPolicy Bypass -File tools/copy_build_assets.ps1 -BuildDir "$(BUILD_DIR)" -ProjectFontDir "$(PROJECT_FONT_GENERATED_DIR)" -Sdl3DllPath "$(SDL3_DLL)" $(ASSET_COPY_ARGS)
 else
 PLAYER_PLATFORM_SRC := src/core/nk_platform_posix.c
@@ -91,7 +91,7 @@ PLAYER_PLAT_SOURCES := $(PLAYER_PLATFORM_SRC)
 PLAYER_VULKAN_INC   := $(VULKAN_INC_FLAGS)
 PLAYER_VULKAN_LIB   :=
 EXE_EXT             :=
-ASSET_COPY_STEP     =
+ASSET_COPY_STEP     = $(if $(filter posix,$(NK_TARGET_OS)),mkdir -p "$(BUILD_DIR)/font" && cp $(foreach file,$(PROJECT_FONT_FILES),"$(PROJECT_FONT_GENERATED_DIR)/$(file)") "$(BUILD_DIR)/font/")
 endif
 
 RT_GE_O    := $(BUILD_DIR)/ge.o
