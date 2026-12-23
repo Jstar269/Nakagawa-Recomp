@@ -1087,6 +1087,7 @@ static int s_sas_max_voices = SAS_VOICES;
 static int s_sas_withmix_raw_noted, s_sas_withmix_gain_noted;
 static int s_sas_reverb_noted;   /* likewise, once per process */
 static int s_sas_loop_start_noted, s_sas_pitch_zero_noted;   /* likewise: the two PPSSPP-derived rules */
+static int s_sas_key_before_source_noted;   /* likewise */
 /* The noise voices' shared generator. A guest reset starts it again, so a program's noise does not
  * depend on how much noise the program before it mixed (audit 2026-11-17). */
 #define SAS_NOISE_SEED 0x12345678u
@@ -1178,6 +1179,7 @@ void sr_hle_test_sas_reset(void) {
     s_sas_withmix_raw_noted = s_sas_withmix_gain_noted = 0;   /* observe the once-per-process notes */
     s_sas_reverb_noted = 0;
     s_sas_loop_start_noted = s_sas_pitch_zero_noted = 0;
+    s_sas_key_before_source_noted = 0;
 }
 #endif
 
@@ -1683,8 +1685,14 @@ static void sas_voice_restart(SasVoice *v) {
 }
 
 /* Before a setter gives a voice its new source: the voice stops, and no VAG, PCM or noise source,
- * loop setting or decoder state is left from the one before. */
+ * loop setting or decoder state is left from the one before. That also drops a key-on the voice
+ * took while it had no source, which is noted because the game was told it succeeded (#5651). */
 static void sas_voice_clear_source(SasVoice *v) {
+    if (v->keyed && v->type == SAS_VOICE_OFF && !s_sas_key_before_source_noted) {
+        s_sas_key_before_source_noted = 1;
+        fputs("HLE: SAS_KEY_ON_BEFORE_SOURCE: a SAS voice was keyed on before its sound was set. It stays "
+              "silent until the next key-on.\n", stderr);
+    }
     v->on = v->keyed = 0; v->type = SAS_VOICE_OFF;
     v->vag = v->vag_size = 0; v->loop_requested = 0; v->loop_start = -1;
     v->pcm = v->pcm_samples = 0; v->pcm_loop_start = -1;
@@ -1872,9 +1880,9 @@ static uint32_t h_SasGetAllEnvelopeHeights(CpuState *s) {
  * tests/audio/sascore/pause.expected (recorded on a PSP, rev ea71108f; corroborative, not measured
  * by this project): pause values 1, 2, -1 and 0x80000000 all pause, 0 resumes, either call twice
  * changes nothing, and a playing voice paused across a __sceSasCore keeps its envelope height.
- * A paused voice is not mixed (the mixer skips it) and refuses __sceSasSetKeyOn with 0x80420016,
- * as PPSSPP's SCE_SAS_ERROR_VOICE_PAUSED (hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b,
- * Core/HLE/sceSas.cpp; PPSSPP-derived, not PSP-measured). */
+ * A paused voice is not mixed: the mixer skips it (hrydgard/ppsspp
+ * caa91b54b53585811b0fd84405ea04aec72a952b, Core/HLE/sceSas.cpp; PPSSPP-derived, not PSP-measured).
+ * It also refuses __sceSasSetKeyOn, which keyon.expected records (h_SasSetKeyOn). */
 static uint32_t h_SasGetPauseFlag(CpuState *s) {
     uint32_t e = sas_require_core(A0), m = 0;
     if (e) return e;

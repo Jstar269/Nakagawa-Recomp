@@ -57226,7 +57226,7 @@ static void test_sas_pause_flags_and_paused_voice(void) {
     expect(silent, "sas-pause: the paused voice adds nothing to the grain (PPSSPP-derived)");
     expect(sas_voice_call(&cpu, NID_SAS_SET_KEY_ON, CORE, 0u) == SAS_ERROR_VOICE_PAUSED &&
                sas_pause_flag(&cpu, CORE) == 1u,
-           "sas-pause: KeyOn on the paused voice returns 0x80420016 and leaves it paused (PPSSPP-derived)");
+           "sas-pause: KeyOn on the paused voice returns 0x80420016 (keyon.expected: While paused) and leaves it paused");
     expect(sas_set_pause(&cpu, CORE, 1u, 0u) == 0u && sas_pause_flag(&cpu, CORE) == 0u,
            "sas-pause: voice 0 resumes (Resume)");
     cpu.r[4] = CORE; cpu.r[5] = OUT;
@@ -57248,7 +57248,7 @@ static void test_sas_pause_flags_and_paused_voice(void) {
  * ea71108f00933712c4662276261b39cd42249b1e) against its keyon.expected, which was recorded on a PSP:
  * corroborative, not measured by this project. The height it records after the last grain (0x00060000) is not
  * asserted: this runtime has no key-on delay (#1296). The cells after the replay are this runtime's own: a
- * setter lifts the key, and so does the end of the sound data. */
+ * setter lifts the key, and so do the end of the sound data and an envelope that ends by itself. */
 static void test_sas_key_on_refused_while_the_key_is_down(void) {
     CpuState cpu;
     const uint32_t CORE = SAS_MIX_CORE, PCM = SAS_MIX_PCM;
@@ -57286,6 +57286,53 @@ static void test_sas_key_on_refused_while_the_key_is_down(void) {
     expect(sas_mix_core(&cpu) == 0u && (sas_mix_end_flag(&cpu) & 1u) != 0u &&
                sas_voice_call(&cpu, NID_SAS_SET_KEY_ON, CORE, 0u) == 0u,
            "sas-key: a voice whose data ended takes a key-on without a key-off");
+
+    /* A looping voice whose sustain falls to 0 in 64 samples ends with no key-off. */
+    sas_mix_cell_begin(&cpu);
+    int falls = sas_mix_init(&cpu, 0u) == 0u;
+    cpu.r[4] = CORE; cpu.r[5] = 0; cpu.r[6] = SAS_MIX_FLAT; cpu.r[7] = SAS_MIX_VAG_BLOCKS * 16u; cpu.r[8] = 1u;
+    falls = falls && sr_syscall(&cpu, NID_SAS_MIX_SET_VOICE) == 0u && sas_mix_envelope(&cpu) == 0u &&
+            sas_adsr_set_rates(&cpu, SAS_ADSR_EVERYTHING, 0x40000000u, 0x00100000u, 0x01000000u, 0x00040000u) == 0u &&
+            sas_voice_call(&cpu, NID_SAS_SET_KEY_ON, CORE, 0u) == 0u && sas_mix_core(&cpu) == 0u &&
+            sas_mix_core(&cpu) == 0u;
+    expect(falls && (sas_mix_end_flag(&cpu) & 1u) != 0u, "sas-key: a sustain that falls to 0 ends the voice");
+    expect(sas_voice_call(&cpu, NID_SAS_SET_KEY_ON, CORE, 0u) == 0u,
+           "sas-key: a voice whose envelope ended takes a key-on without a key-off");
+    int sounds = 0;
+    if (sas_mix_core(&cpu) == 0u)
+        for (uint32_t i = 0; i < SAS_MIX_GRAIN * 2u; i++) sounds |= sas_mix_short(i) != 0;
+    expect(sounds, "sas-key: that key-on plays the voice again");
+}
+
+/* A key-on that returned 0 on a voice without a source is dropped when the source is set, and that is noted
+ * once (#5651). Replacing the source of a voice that has one notes nothing. */
+static void test_sas_key_on_before_the_source_is_noted_once(void) {
+    static const struct { uint32_t voice; int sourced; int notes; const char *what; } cells[] = {
+        {0u, 1, 0, "sas-key: a new source for a keyed voice that has one notes nothing"},
+        {1u, 0, 1, "sas-key: a source set after the key-on is noted"},
+        {2u, 0, 0, "sas-key: the note is printed once"},
+    };
+    CpuState cpu;
+    sas_mix_cell_begin(&cpu);
+    expect(sas_mix_init(&cpu, 0u) == 0u, "sas-key: __sceSasInit for the note");
+    for (size_t c = 0; c < sizeof(cells) / sizeof(cells[0]); c++) {
+        FILE *capture = NULL;
+        int saved_fd = -1;
+        char log[2048];
+        if (!hle_data_stderr_capture_begin(&capture, &saved_fd)) {
+            expect(0, "sas-key: capture stderr for the note");
+            return;
+        }
+        int ok = 1;
+        for (int set = cells[c].sourced ? 0 : 1; set < 2; set++) {
+            if (set == 1) ok = ok && sas_voice_call(&cpu, NID_SAS_SET_KEY_ON, SAS_MIX_CORE, cells[c].voice) == 0u;
+            cpu.r[4] = SAS_MIX_CORE; cpu.r[5] = cells[c].voice; cpu.r[6] = SAS_MIX_PCM; cpu.r[7] = 256u;
+            cpu.r[8] = 0u;
+            ok = ok && sr_syscall(&cpu, NID_SAS_SET_VOICE_PCM) == 0u;
+        }
+        (void)hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+        expect(ok && count_occurrences(log, "SAS_KEY_ON_BEFORE_SOURCE") == cells[c].notes, cells[c].what);
+    }
 }
 
 /* Loop marks in a VAG voice (#5651) replay pspautotests tests/audio/sascore/vag.cpp, testVAGData with
@@ -84921,6 +84968,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sas_reinit_is_a_fresh_init();
     test_sas_pause_flags_and_paused_voice();
     test_sas_key_on_refused_while_the_key_is_down();
+    test_sas_key_on_before_the_source_is_noted_once();
     test_sas_vag_loop_without_a_start_mark();
     test_sas_pitch_range_and_pitch_zero();
     test_sas_init_codes_and_set_grain();
