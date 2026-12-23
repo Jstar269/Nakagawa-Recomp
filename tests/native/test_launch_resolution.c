@@ -3284,6 +3284,84 @@ static void test_keep_run_log(const char *base, char sep) {
     test_rmdir(log_dir);
 }
 
+/* The problem marks in the part a keep cuts stay in the kept log, whole and in order, before the
+ * tail (#3404): the pause menu said that the report lists them. */
+static void test_keep_run_log_marks(const char *base, char sep) {
+#define MARK_LINE(kind, frame) "SR_MARK: problem=" kind " utc=2026-11-02T12:05:09Z run_ms=20000 " \
+                               "vblank=" frame " mode=authentic\n"
+    static char run[40000];
+    static char text[40000];
+    char events[700];
+    char log_dir[700];
+    char last[800];
+    char prev[800];
+    char kept[800];
+    char lock_file[820];
+    printf("[LAUNCH_TEST] Subtest 22b: a cut run keeps its problem marks\n");
+    fflush(stdout);
+    snprintf(events, sizeof(events), "%s%crun-marks.events", base, sep);
+    snprintf(log_dir, sizeof(log_dir), "%s%crun-marks", base, sep);
+    snprintf(last, sizeof(last), "%s%cgame-TEST00001-last.txt", log_dir, sep);
+    snprintf(prev, sizeof(prev), "%s%cgame-TEST00001-prev.txt", log_dir, sep);
+
+    /* One mark first, one across the 16 KiB the keep reads at a time, lines that only mention a
+       mark or are too long to be one, a mark the cut lands in, and one in the kept tail. */
+    size_t used = (size_t)snprintf(run, sizeof(run), "%sguest says %s", MARK_LINE("audio", "1"),
+                                   MARK_LINE("other", "90"));
+    used += (size_t)snprintf(run + used, sizeof(run) - used, "SR_MARK: problem=audio %0300d\n", 0);
+    while (used < 16384u - 20u) run[used++] = 'x';
+    run[used++] = '\n';
+    used += (size_t)snprintf(run + used, sizeof(run) - used, "%s", MARK_LINE("video", "2"));
+    assert(used > 16384u);
+    used += (size_t)snprintf(run + used, sizeof(run) - used, "frame\n%s", MARK_LINE("input", "3"));
+    const size_t cut = used;
+    used += (size_t)snprintf(run + used, sizeof(run) - used, "tail\n%slast line\n",
+                             MARK_LINE("other", "4"));
+    write_file(events, run);
+    assert(nk_launch_keep_run_log_in(events, log_dir, "TEST00001", (uint64_t)(used - cut) + 10u,
+                                     kept, sizeof(kept)));
+    assert(read_small_file(last, text, sizeof(text)) > 0);
+    static const char expected[] =
+        "[nakagawa] problem marks in the cut part: 3; the last 3 are kept here\n"
+        MARK_LINE("audio", "1") MARK_LINE("video", "2") MARK_LINE("input", "3")
+        "tail\n" MARK_LINE("other", "4") "last line\n";
+    const char *body = strchr(text, '\n');
+    assert(strncmp(text, "[nakagawa] the first ", 21) == 0 && body != NULL);
+    assert(strcmp(body + 1, expected) == 0);
+
+    /* More marks than a cut keeps: the newest are kept, and the count says how many there were. */
+    const unsigned marks = NK_LAUNCH_RUN_LOG_MARKS_MAX + 3u;
+    used = 0;
+    for (unsigned i = 0; i < marks; ++i) {
+        used += (size_t)snprintf(run + used, sizeof(run) - used,
+                                 "SR_MARK: problem=audio n=%u\r\n", i);
+    }
+    used += (size_t)snprintf(run + used, sizeof(run) - used, "0123456789\nend\n");
+    write_file(events, run);
+    assert(nk_launch_keep_run_log_in(events, log_dir, "TEST00001", 10u, kept, sizeof(kept)));
+    assert(read_small_file(last, text, sizeof(text)) > 0);
+    char line[120];
+    snprintf(line, sizeof(line), "problem marks in the cut part: %u; the last %u are kept here\n",
+             marks, NK_LAUNCH_RUN_LOG_MARKS_MAX);
+    body = strstr(text, line);
+    assert(body != NULL);
+    body += strlen(line);
+    for (unsigned i = 3u; i < marks; ++i) {
+        int length = snprintf(line, sizeof(line), "SR_MARK: problem=audio n=%u\r\n", i);
+        assert(strncmp(body, line, (size_t)length) == 0);
+        body += length;
+    }
+    assert(strcmp(body, "end\n") == 0);
+
+    remove(events);
+    remove(last);
+    remove(prev);
+    snprintf(lock_file, sizeof(lock_file), "%s.lock", last);
+    remove(lock_file);
+    test_rmdir(log_dir);
+#undef MARK_LINE
+}
+
 #if defined(NK_LAUNCH_TEST_SEAMS)
 /* usleep left POSIX in 2008, the edition this file asks for (_POSIX_C_SOURCE above), so a call is
  * an implicit declaration: a warning in GCC 13, an error from GCC 14 on. nanosleep replaces it. */
@@ -9701,6 +9779,7 @@ int main(int argc, char **argv) {
 #endif
 
     test_keep_run_log(base, sep);
+    test_keep_run_log_marks(base, sep);
     test_keep_run_log_publish_safety(argv[0], base, sep);
 
     test_launcher_display_choice();

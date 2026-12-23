@@ -3448,6 +3448,66 @@ static bool launch_run_log_recover(const char *last, const char *prev, const cha
     return ok;
 }
 
+/* The problem marks of a run's cut part (pause_mark_write in src/rt/gui.c, #3404). */
+#define LAUNCH_RUN_LOG_MARK_PREFIX "SR_MARK: "
+typedef struct {
+    uint64_t count;                                     /* all of them; the last ones are kept */
+    size_t length[NK_LAUNCH_RUN_LOG_MARKS_MAX];
+    char line[NK_LAUNCH_RUN_LOG_MARKS_MAX][160];        /* whole lines, their line end included */
+} LaunchRunLogMarks;
+
+/* Read the first `cut` bytes of a run, which end with a whole line, for its mark lines. A line
+   too long to be a mark is passed over. False when the run cannot be read. */
+static bool launch_run_log_read_marks(FILE *in, uint64_t cut, LaunchRunLogMarks *marks) {
+    const size_t prefix = sizeof(LAUNCH_RUN_LOG_MARK_PREFIX) - 1u;
+    const size_t line_max = sizeof(marks->line[0]);
+    char buffer[16384];
+    char line[sizeof(marks->line[0])];
+    size_t used = 0; /* of the line read so far; line_max + 1 once it is too long */
+    marks->count = 0;
+    if (nk_fseek64(in, 0, SEEK_SET) != 0) return false;
+    while (cut > 0) {
+        size_t want = cut < sizeof(buffer) ? (size_t)cut : sizeof(buffer);
+        size_t got = fread(buffer, 1, want, in);
+        if (got == 0) return false;
+        cut -= got;
+        for (size_t at = 0; at < got;) {
+            const char *end = (const char *)memchr(buffer + at, '\n', got - at);
+            size_t length = end ? (size_t)(end - (buffer + at)) + 1u : got - at;
+            if (used <= line_max && length <= line_max - used) {
+                memcpy(line + used, buffer + at, length);
+                used += length;
+            } else {
+                used = line_max + 1u;
+            }
+            at += length;
+            if (!end) break;
+            if (used <= line_max && used > prefix &&
+                memcmp(line, LAUNCH_RUN_LOG_MARK_PREFIX, prefix) == 0) {
+                size_t slot = (size_t)(marks->count++ % NK_LAUNCH_RUN_LOG_MARKS_MAX);
+                memcpy(marks->line[slot], line, used);
+                marks->length[slot] = used;
+            }
+            used = 0;
+        }
+    }
+    return true;
+}
+
+/* Write the marks launch_run_log_read_marks found, oldest first, after a line that counts them. */
+static bool launch_run_log_write_marks(FILE *out, const LaunchRunLogMarks *marks) {
+    uint64_t kept = marks->count < NK_LAUNCH_RUN_LOG_MARKS_MAX ? marks->count
+                                                               : NK_LAUNCH_RUN_LOG_MARKS_MAX;
+    if (kept == 0) return true;
+    if (fprintf(out, "[nakagawa] problem marks in the cut part: %llu; the last %llu are kept here\n",
+                (unsigned long long)marks->count, (unsigned long long)kept) <= 0) return false;
+    for (uint64_t i = marks->count - kept; i < marks->count; ++i) {
+        size_t slot = (size_t)(i % NK_LAUNCH_RUN_LOG_MARKS_MAX);
+        if (fwrite(marks->line[slot], 1, marks->length[slot], out) != marks->length[slot]) return false;
+    }
+    return true;
+}
+
 /* The keep itself, with the game's log lock held. */
 static bool launch_run_log_keep_locked(const char *events_path, uint64_t max_bytes,
                                        const char *last, const char *prev, const char *part,
@@ -3472,6 +3532,15 @@ static bool launch_run_log_keep_locked(const char *events_path, uint64_t max_byt
             if (ch == '\n') break;
         }
     }
+    /* The pause menu told the player that the problem report lists each mark, so the marks of the
+       cut part are kept. */
+    LaunchRunLogMarks marks;
+    marks.count = 0;
+    if (cut > 0 && (!launch_run_log_read_marks(in, cut, &marks) ||
+                    nk_fseek64(in, (int64_t)cut, SEEK_SET) != 0)) {
+        fclose(in);
+        return false;
+    }
     /* Only the lock holder writes the staging file (no released build opens this name), so a
        file there is one a stopped keep left; it is replaced, and never kept as a log. */
     FILE *out = nk_fopen_utf8(part, "wb");
@@ -3479,7 +3548,8 @@ static bool launch_run_log_keep_locked(const char *events_path, uint64_t max_byt
     if (ok && cut > 0) {
         ok = fprintf(out, "[nakagawa] the first %llu bytes of this run were cut; "
                           "the last %llu bytes are kept\n",
-                     (unsigned long long)cut, (unsigned long long)((uint64_t)size - cut)) > 0;
+                     (unsigned long long)cut, (unsigned long long)((uint64_t)size - cut)) > 0 &&
+             launch_run_log_write_marks(out, &marks);
     }
     char buffer[16384];
     size_t got;

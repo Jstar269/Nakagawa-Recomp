@@ -484,6 +484,17 @@ static int pause_mark_write(FILE *log, int kind, uint32_t vblank) {
                            vblank, (uint32_t)run_ms, mode);
     return 1;
 }
+
+/* The last "Mark a problem here" reached the log (the page says which it was). */
+static int s_pause_mark_written;
+
+/* Marks the problem the person chose and returns 1, or returns 0 for any other action. The log is
+ * passed in, so the selftest reads what a choice writes. */
+static int pause_mark_act(NkOverlayAction action, FILE *log, uint32_t vblank) {
+    if (action.kind != NK_OVERLAY_ACT_MARK_PROBLEM) return 0;
+    s_pause_mark_written = pause_mark_write(log, action.value, vblank);
+    return 1;
+}
 #endif
 
 /* Output slots sit on a host-time grid one period apart, its phase set by the first present.
@@ -3695,9 +3706,6 @@ static void gui_texdump_at_start(void) {
     if (v && strcmp(v, "1") == 0) gui_pause_texdump(1);
 }
 
-/* The last "Mark a problem here" reached the log (the page says which it was). */
-static int s_pause_mark_written;
-
 /* A mark is for the launcher's problem report, which a one-game Lite build does not have and the
  * Android app cannot make: the menu offers no mark there. */
 #if defined(SR_LITE_PROFILE) || defined(__ANDROID__)
@@ -3750,7 +3758,7 @@ static void gui_pause_act(NkOverlayAction action) {
         s_pause_dirty = 1;
         break;
     case NK_OVERLAY_ACT_MARK_PROBLEM:
-        s_pause_mark_written = pause_mark_write(stderr, action.value, sr_display_vcount());
+        (void)pause_mark_act(action, stderr, sr_display_vcount());
         s_pause_dirty = 1;
         break;
     default:
@@ -4459,14 +4467,19 @@ static void selftest_pause_mark(const char *argv0) {
         s_selftest_mark_class = (int)(i % 2u);
         s_selftest_mark_events = 0;
 #endif
+        /* The choice as the page sends it. An action of another kind writes and says nothing. */
+        NkOverlayAction act = { NK_OVERLAY_ACT_SET_HUD, cases[c].kind };
         log = fopen(path, "w");
-        assert(log && pause_mark_write(log, cases[c].kind, frame));
+        s_pause_mark_written = 0;
+        assert(log && !pause_mark_act(act, log, frame) && !s_pause_mark_written);
+        act.kind = NK_OVERLAY_ACT_MARK_PROBLEM;
+        assert(pause_mark_act(act, log, frame) && s_pause_mark_written);
         fclose(log);
         g_ace_on = 0;
         log = fopen(path, "r");
         assert(log && fgets(line, sizeof(line), log) && !fgets(rest, sizeof(rest), log));
         /* A log that takes no more writes is said, never taken for a mark. */
-        assert(!pause_mark_write(log, cases[c].kind, frame));
+        assert(pause_mark_act(act, log, frame) && !s_pause_mark_written);
         fclose(log);
         assert(sscanf(line, "SR_MARK: problem=%15s utc=%4d-%2d-%2dT%2d:%2d:%2dZ run_ms=%llu vblank=%u "
                             "mode=%15s%n", word, &year, &month, &day, &hour, &minute, &second, &run_ms,

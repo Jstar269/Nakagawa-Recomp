@@ -517,7 +517,9 @@ void nk_launch_stop(NkLaunchSession *session);
  * it is copied, unchanged, to <log_dir>/game-<disc id>-last.txt. An existing
  * -last file first becomes game-<disc id>-prev.txt, replacing the older -prev.
  * A run longer than max_bytes keeps its tail from the first whole line, after
- * one line saying how many bytes were cut. The disc ID must be 1-32 letters,
+ * one line saying how many bytes were cut. The pause menu's problem marks (SR_MARK
+ * lines, #3404) in the cut part are kept too, on top of max_bytes: after a second
+ * line that counts them, the last NK_LAUNCH_RUN_LOG_MARKS_MAX. The disc ID must be 1-32 letters,
  * digits, '-' or '_'. Returns true and writes the kept path to out_path; on
  * failure out_path is empty and both earlier logs keep their names. One keep of
  * a disc's logs runs at a time, across processes (the lock file -last.txt.lock,
@@ -531,6 +533,7 @@ void nk_launch_stop(NkLaunchSession *session);
  * player end a run of the same game at the same moment in the same logs folder,
  * one of the two runs' logs can be lost although both report it kept. */
 #define NK_LAUNCH_RUN_LOG_MAX_BYTES (16u * 1024u * 1024u)
+#define NK_LAUNCH_RUN_LOG_MARKS_MAX 64u
 bool nk_launch_keep_run_log_in(const char *events_path, const char *log_dir,
                                const char *disc_id, uint64_t max_bytes,
                                char *out_path, size_t out_size);

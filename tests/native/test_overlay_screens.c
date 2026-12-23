@@ -951,6 +951,9 @@ static void test_menu_height_sweep(void) {
     const NkUiId title_id = NK_UI_ID(NK_UI_ID_SCREEN_OVERLAY, 0x001002u); /* MENU_ID_TITLE */
     const NkUiId card_id = NK_UI_ID(NK_UI_ID_SCREEN_OVERLAY, 0x000003u);  /* OVERLAY_ID_CARD */
     const NkUiTheme *theme = nk_ui_theme_n1();
+    /* A taller window never scrolls a menu that a lower one showed whole: the menu goes from its
+       compact card to the full one only where the full one fits, every entry counted. */
+    bool shown_whole[2] = {false, false};
     for (int height = 272; height <= 800; height += 8) {
         for (int developer = 0; developer < 2; ++developer) {
             NkUi *ui = overlay_ui(960, height, 1.0f);
@@ -999,6 +1002,8 @@ static void test_menu_height_sweep(void) {
                         scrolls ? "scrolls" : "does not scroll");
             }
             CHECK(ok, "the pause menu fits, or scrolls with RESUME shown, at every height");
+            CHECK(!(scrolls && shown_whole[developer]), "a taller window keeps the whole menu in view");
+            shown_whole[developer] = shown_whole[developer] || !scrolls;
             nk_ui_destroy(ui);
         }
     }

@@ -467,7 +467,8 @@ _MARK_WORDS = {"audio": "Sound", "video": "Picture", "input": "Controls", "other
 def problem_marks(path: Path) -> list[str]:
     """The moments the player marked in a runtime log, oldest first, one line each. The whole log is
     read, a piece of a line at a time: a mark from early in a long run stays listed although the
-    bundle keeps only the log's tail. Only the fields the game writes are used, never other text."""
+    bundle keeps only the log's tail. A log the launcher cut has the earlier marks at its top
+    (nk_launch_keep_run_log_in). Only the fields the game writes are used, never other text."""
     marks: list[str] = []
     try:
         with path.open("rb") as stream:

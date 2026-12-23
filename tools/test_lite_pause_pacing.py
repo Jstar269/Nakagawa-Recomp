@@ -122,6 +122,18 @@ class LitePausePacingTests(unittest.TestCase):
         self.assertRegex(gui, r"#ifdef SR_LITE_PROFILE\n#define PAUSE_PACING_FIXED 1\n#else\n"
                               r"#define PAUSE_PACING_FIXED 0\n#endif")
 
+    def test_a_marked_problem_has_no_other_route(self) -> None:
+        """#3404: the selftest runs pause_mark_act. The menu's action goes through it to the run log,
+        and the page says "marked" from nothing else."""
+        runtime = GUI_C.read_text(encoding="utf-8").split("#undef NDEBUG", 1)[0]
+        self.assertRegex(_function_body(runtime, "gui_pause_act"),
+                         r"case NK_OVERLAY_ACT_MARK_PROBLEM:\s*"
+                         r"\(void\)pause_mark_act\(action, stderr, sr_display_vcount\(\)\);")
+        self.assertEqual(re.findall(r"s_pause_mark_written = [^;]*;", runtime),
+                         ["s_pause_mark_written = pause_mark_write(log, action.value, vblank);"])
+        self.assertEqual(re.findall(r"model\.mark_written = [^;]*;", runtime),
+                         ["model.mark_written = s_pause_mark_written != 0;"])
+
 
 if __name__ == "__main__":
     unittest.main()

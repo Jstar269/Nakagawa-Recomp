@@ -2306,7 +2306,8 @@ with `NAN_TRAP=1` also records each `SR_NAN_TRAP` origin into the `fault` class 
 
 The pause menu's **Mark a problem here** (#3404) writes one line to the run log,
 `SR_MARK: problem=<audio|video|input|other> utc=<time> run_ms=<host ms since the run started> vblank=<count>
-mode=<authentic|enhanced|ace>`, which the local problem report lists first. With the `present` class on it is also a
+mode=<authentic|enhanced|ace>`, which the local problem report lists first. The launcher keeps the last 16 MiB of a run's log; the marks from
+before that (the last 64) stay at its top, after a line that counts them. With the `present` class on it is also a
 problem-mark event (kind 32): what went wrong (`arg0`: 1 sound, 2 picture, 3 controls, 4 something else), the VBLANK
 count (`arg1`), the host milliseconds (`arg2`) and the play mode (`arg3`: 0 Authentic, 1 Enhanced, 2 Ace).
 `SR_FLIGHT_TRIGGER=checkpoint:32:1:0` keeps the events up to the first mark. A mark is an event like any other, so
