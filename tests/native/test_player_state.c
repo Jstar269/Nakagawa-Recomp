@@ -31748,6 +31748,7 @@ static void memstick_clear_by_hand(PlayerApp *app, const char *saves, const NkMe
     memstick_old_files_unchanged(untouched, 3u);
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
 /* #5727: a game built before Picture shape (#4966) refuses an SR_ACE line that carries
    wideshape, and then runs with no Enhanced option at all. Its launch leaves the shape out and
    keeps the rest; a game whose runtime knows the key gets the chosen shape. Failing before: both
@@ -31803,6 +31804,7 @@ static void test_launch_line_fits_an_older_game(void) {
     free(work);
     free(app);
 }
+#endif
 
 static void test_memstick_refusal_cards(const char *self) {
     native_test_create_root("memstick-refusal-cards");
@@ -33164,7 +33166,9 @@ int main(int argc, char **argv) {
         char self[NK_MAX_PATH];
         assert(nk_platform_get_executable_path(self, sizeof(self)));
         test_memstick_refusal_cards(self);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
         test_launch_line_fits_an_older_game();
+#endif
         return 0;
     }
     if (argc > 1 && strcmp(argv[1], "--image") == 0) {
