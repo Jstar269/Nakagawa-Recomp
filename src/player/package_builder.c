@@ -2639,7 +2639,8 @@ bool package_builder_replace_tree(const char *staged_dir, const char *final_dir)
     int written = snprintf(old_dir, sizeof(old_dir), "%s.old", final_dir);
     if (written < 0 || (size_t)written >= sizeof(old_dir)) return false;
     if (nk_platform_path_missing(final_dir) && !nk_platform_path_missing(old_dir)) {
-        (void)nk_rename_wait_utf8(old_dir, final_dir);
+        /* The only whole tree there is: when it can't go back, it stays where it is. */
+        if (nk_rename_wait_utf8(old_dir, final_dir) != 0) return false;
     }
     if (!bootstrap_remove_tree(old_dir)) return false;
     const bool replaces = !nk_platform_path_missing(final_dir);

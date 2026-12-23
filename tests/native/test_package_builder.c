@@ -2872,6 +2872,23 @@ static void test_replacing_a_tree_never_leaves_none(void) {
     assert(!package_builder_replace_tree(staged, final));
     replace_tree_expect(final, "fourth");
     assert(CloseHandle(held));
+    /* The only whole tree is the one a stop left aside, and it is held for good: it stays whole
+       there, and the new one stays too. Let go, the next call puts it back and goes on. */
+    char extra[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(extra, sizeof(extra), final, "a.dll");
+    FILE *file = nk_fopen_utf8(extra, "wb");
+    assert(file && fclose(file) == 0);
+    assert(nk_rename_noreplace_utf8(final, old) == 0);
+    held = replace_tree_hold(old);
+    assert(!package_builder_replace_tree(staged, final));
+    assert(nk_platform_path_missing(final));
+    replace_tree_expect(old, "fourth");
+    bundle_test_path(extra, sizeof(extra), old, "a.dll");
+    assert(nk_platform_file_exists(extra));
+    replace_tree_expect(staged, "fifth");
+    assert(CloseHandle(held));
+    assert(package_builder_replace_tree(staged, final));
+    replace_tree_expect(final, "fifth");
 #endif
     assert(native_test_remove_tree(root));
 }

@@ -761,6 +761,12 @@ typedef struct {
     PackagePrerequisite item;
 } PackageBootstrapSession;
 
+/* Puts the finished tree at staged_dir in final_dir's place. The old tree is moved to
+ * "<final_dir>.old" and removed only once the new one is in place; when that fails it comes
+ * back, so there is always one of the two (#5571). An older one a stop left there is put back
+ * first. False leaves staged_dir where it is. */
+bool package_builder_replace_tree(const char *staged_dir, const char *final_dir);
+
 /* Windows-only install of the pinned embedded CPython ("cpython-embed-amd64") into
  * <data_root>/prerequisites/python on a worker thread: it downloads and verifies the
  * archive, expands it into python.pending, then moves it into place. start returns
@@ -769,12 +775,6 @@ typedef struct {
  * poll reports progress and, once `finished`, the outcome with its error code and
  * message; it returns false only for a NULL session or an unsupported platform.
  * cancel asks the worker to stop; close waits for it and releases its handle. */
-/* Puts the finished tree at staged_dir in final_dir's place. The old tree is moved to
- * "<final_dir>.old" and removed only once the new one is in place; when that fails it comes
- * back, so there is always one of the two (#5571). An older one a stop left there is put back
- * first. False leaves staged_dir where it is. */
-bool package_builder_replace_tree(const char *staged_dir, const char *final_dir);
-
 bool package_builder_bootstrap_python_start(
     PackageBootstrapSession *session, const PackagePrerequisite *python_item,
     const char *data_root);
