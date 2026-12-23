@@ -323,9 +323,11 @@ release date. [RetroAchievements announcement, December 6, 2026](https://retroac
   guest `0x08000000`-`0x0BFFFFFF` (kernel, user and extended RAM). That is right for a game whose image is
   where a PSP loads it, which is nearly every game.
 - **Not yet in Hot Shots Tennis.** Its title file loads the game at address 0 (`"base": 0`), so its memory is
-  not where the achievements look ([where an address is](SETUP.md#cheats-cwcheat-files)). Such a game loads no
-  achievement set, evaluates no frame and sends nothing about the game to RetroAchievements, and its page says
-  "Achievements don't work in this game yet." ([#5659](https://github.com/Jstar269/nakagawa-recomp/issues/5659)).
+  not where the achievements look ([where an address is](SETUP.md#cheats-cwcheat-files)). Starting such a game
+  does not identify its disc for RetroAchievements, asks for no achievement set, evaluates no frame and sends
+  nothing, and its page says "Achievements don't work in this game yet."
+  ([#5659](https://github.com/Jstar269/nakagawa-recomp/issues/5659)). An unlock that v0.0.4 saved for it while
+  offline is still sent after the next sign-in ([#5693](https://github.com/Jstar269/nakagawa-recomp/issues/5693)).
 - **No telemetry.** Nothing else about the player, the PC or play is sent.
 - **Tests** use rcheevos' server callback with canned responses and never touch the internet. The
   egress allowlist permits the player's existing transport as the caller, while the bridge and vendored

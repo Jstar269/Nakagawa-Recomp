@@ -7880,8 +7880,8 @@ static void player_achievements_prepare_launch(PlayerRun *run, PlayerLaunchWork 
         !run->app.achievements_store_available || !run->achievements ||
         player_ui_test_active(&run->ui_test)) return;
     /* An unlock is earned only in the game as released, read where a PSP has it: with cheats, the
-       60 FPS game-logic package or a game loaded elsewhere no set is loaded, no frame is evaluated
-       and nothing about the game is sent, and the status line says why. */
+       60 FPS game-logic package or a game loaded elsewhere this launch identifies no disc, asks for
+       no set, evaluates no frame and sends nothing, and the status line says why. */
     const char *blocked = player_launch_achievements_block(work);
     if (blocked) {
         snprintf(run->app.achievements_status, sizeof run->app.achievements_status, "%s",
