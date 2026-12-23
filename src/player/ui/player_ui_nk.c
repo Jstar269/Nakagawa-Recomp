@@ -4168,6 +4168,14 @@ bool player_ui_nk_handle_event(PlayerUiNk *player, const SDL_Event *event) {
                                      translated,
                                      sizeof(translated) / sizeof(translated[0]));
     for (size_t i = 0u; i < count; ++i) {
+        /* On the Controls page a pad's buttons are tried: LB, RB, Start and B do not leave it
+           (B held does, player_frame_controls_back in main.c). */
+        if (player->last_view == VIEW_CONTROLLER_SETTINGS &&
+            event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN &&
+            (translated[i].type == NK_UI_EV_TAB || translated[i].type == NK_UI_EV_MENU ||
+             translated[i].type == NK_UI_EV_BACK)) {
+            continue;
+        }
         if (nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_LOVE_ALL &&
             player_ui_love_all_take(player, &translated[i])) {
             continue;

@@ -858,6 +858,11 @@ PlayerUiAction player_ui_screen_controller(NkUi *ui, const PlayerUiControllerMod
         {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(CONTROLLER_MOVE)}, {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(CONTROLLER_CHANGE)},
         {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(CONTROLLER_BACK_TO_SETTINGS)}
     };
+    /* A pad's buttons are tried on this page, so its Back is held. */
+    static const NkUiPromptItem prompts_pad[] = {
+        {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(CONTROLLER_MOVE)}, {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(CONTROLLER_CHANGE)},
+        {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(CONTROLLER_HOLD_TO_GO_BACK)}
+    };
     static const NkUiPromptItem prompts_calibrating[] = {
         {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(CONTROLLER_SELECT)}, {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(CONTROLLER_CANCEL)}
     };
@@ -911,7 +916,9 @@ PlayerUiAction player_ui_screen_controller(NkUi *ui, const PlayerUiControllerMod
         nk_ui_end_container(ui);
     }
     nk_ui_prompt_bar(ui, PAD_ID_PROMPTS, "",
-                     aiming ? prompts_aim : calibrating ? prompts_calibrating : prompts,
+                     aiming ? prompts_aim : calibrating ? prompts_calibrating
+                         : nk_ui_prompt_style(ui) != NK_UI_PROMPT_KEYCAPS && !nk_ui_touch_input(ui)
+                             ? prompts_pad : prompts,
                      calibrating ? 2u : 3u);
     nk_ui_end_container(ui);
     return result;

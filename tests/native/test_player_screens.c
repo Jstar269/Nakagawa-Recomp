@@ -7071,6 +7071,40 @@ static bool developer_log_op_is(PlayerUiAction action, PlayerUiDeveloperLogOp op
 /* Controller settings and the developer log in the next UI. Every control
    returns the op main.c runs with the player's handlers, and each
    page fits the 960 x 540 minimum window with no text over other text. */
+/* The prompt bar's Back on the Controls page: a pad's buttons are tried there, so the pad holds
+   it; the keyboard's Esc and the other steps' Back act at once. */
+static void test_controller_back_prompt(void) {
+    static const struct { FlowCase which; NkUiPromptStyle style; const char *back; } cases[] = {
+        {FLOW_CONTROLLER, NK_UI_PROMPT_KEYCAPS, "\"BACK TO SETTINGS\""},
+        {FLOW_CONTROLLER, NK_UI_PROMPT_LETTERS_A_SOUTH, "\"HOLD TO GO BACK\""},
+        {FLOW_CONTROLLER, NK_UI_PROMPT_SHAPES, "\"HOLD TO GO BACK\""},
+        {FLOW_CONTROLLER_KEYS, NK_UI_PROMPT_NEUTRAL, "\"HOLD TO GO BACK\""},
+        {FLOW_CONTROLLER_AIM, NK_UI_PROMPT_LETTERS_A_SOUTH, "\"BACK TO THE KEYS\""},
+        {FLOW_CALIBRATE_REST, NK_UI_PROMPT_LETTERS_A_SOUTH, "\"CANCEL\""}
+    };
+    static char dump[CASE_DUMP_CAP];
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        NkUi *ui = NULL;
+        size_t used = 0u;
+        (void)flow_case_layout(cases[i].which, 1280, 720, &ui);
+        if (ui != NULL) {
+            set_still_prefs(ui, cases[i].style);
+            for (int frame = 0; frame < 2; ++frame) {
+                nk_ui_begin(ui, 0.0);
+                (void)draw_flow_case(ui, cases[i].which);
+                (void)end_frame(ui);
+            }
+            used = nk_ui_dump(ui, dump, sizeof(dump));
+            nk_ui_destroy(ui);
+        }
+        CHECK(used > 0u && used < sizeof(dump) && strstr(dump, cases[i].back) != NULL,
+              cases[i].back);
+        CHECK(used == 0u || (strstr(dump, "HOLD TO GO BACK") != NULL) ==
+                                (strstr(cases[i].back, "HOLD") != NULL),
+              "only a pad on the buttons holds Back");
+    }
+}
+
 static void test_controller_and_developer_log_pages(void) {
     static char dump[CASE_DUMP_CAP];
     static const struct { FlowCase which; NkUiId id; PlayerUiControllerOp op; const char *what; }
@@ -21910,6 +21944,7 @@ int main(int argc, char **argv) {
     test_online_play_device_row_measures_its_own_name();
     test_display_settings_reach_the_design_system();
     test_accessibility_settings_reach_the_design_system();
+    test_controller_back_prompt();
     test_controller_and_developer_log_pages();
     test_controller_keyboard_page();
     test_controller_mouse_aim();

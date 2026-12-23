@@ -784,6 +784,15 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->gaxis.value = (Sint16)(percent * 32767 / 100);
         return 1;
     }
+    if (strcmp(token, "PAD_LEFT_TRIGGER=100") == 0 || strcmp(token, "PAD_LEFT_TRIGGER=0") == 0 ||
+        strcmp(token, "PAD_RIGHT_TRIGGER=100") == 0 || strcmp(token, "PAD_RIGHT_TRIGGER=0") == 0) {
+        /* A trigger pressed all the way, or let go. */
+        event->type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+        event->gaxis.axis = token[4] == 'L' ? SDL_GAMEPAD_AXIS_LEFT_TRIGGER
+                                            : SDL_GAMEPAD_AXIS_RIGHT_TRIGGER;
+        event->gaxis.value = strstr(token, "=100") != NULL ? 32767 : 0;
+        return 1;
+    }
     if (strncmp(token, "TEXT=", 5) == 0) {
         /* Typed text, as SDL reports it while text input is on. */
         static char text[64];
@@ -884,6 +893,7 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
             { "DPAD_UP", SDL_GAMEPAD_BUTTON_DPAD_UP },
             { "DPAD_DOWN", SDL_GAMEPAD_BUTTON_DPAD_DOWN },
             { "START", SDL_GAMEPAD_BUTTON_START },
+            { "BACK", SDL_GAMEPAD_BUTTON_BACK },
             { "LEFT_SHOULDER", SDL_GAMEPAD_BUTTON_LEFT_SHOULDER },
             { "RIGHT_SHOULDER", SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER }
         };

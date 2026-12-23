@@ -8715,6 +8715,69 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual([view for view, _ in self.screens(leave)], ["controller", "settings"],
                          "Back again leaves without saving")
 
+    def test_next_ui_controls_page_stays_while_pad_buttons_are_tried(self) -> None:
+        """No button of a controller leaves the Controls page while its buttons are tried.
+        Failing before: LB went to About, Start and B closed the page, and Select + RB opened
+        the developer log."""
+        presses = ("PAD_LEFT_SHOULDER", "PAD_RIGHT_SHOULDER", "PAD_START", "PAD_BACK", "PAD_EAST",
+                   "PAD_NORTH", "PAD_WEST", "PAD_LEFT_TRIGGER=100", "PAD_LEFT_TRIGGER=0",
+                   "PAD_RIGHT_TRIGGER=100", "PAD_RIGHT_TRIGGER=0")
+        for press in presses:
+            if press.endswith("=0"):
+                continue
+            with self.subTest(press=press):
+                steps = [press, press.replace("=100", "=0")] if "=" in press else [press]
+                run = self.next_ui_run("controller", ("WAIT_MS=100", *steps, "WAIT_MS=150"))
+                self.assertEqual([view for view, _ in self.screens(run)], ["controller"])
+        chord = self.next_ui_run(
+            "controller", ("WAIT_MS=100", "PAD_BACK_HOLD", "PAD_RIGHT_SHOULDER", "PAD_BACK_UP",
+                           "WAIT_MS=150"), settings={"developer_mode": True})
+        self.assertEqual([view for view, _ in self.screens(chord)], ["controller"])
+        # The keyboard's Esc leaves at once, and the other pages keep the shoulders.
+        for view, press, seen in (("controller", "KEY_ESCAPE", ["controller", "settings"]),
+                                  ("settings", "PAD_EAST", ["settings", "library"])):
+            with self.subTest(view=view, press=press):
+                run = self.next_ui_run(view, ("WAIT_MS=100", press, "WAIT_MS=150"))
+                self.assertEqual([shown for shown, _ in self.screens(run)], seen)
+        shoulder = self.next_ui_run("settings", ("WAIT_MS=100", "PAD_LEFT_SHOULDER", "WAIT_MS=150"))
+        self.assertNotEqual(shoulder["frames"][-1]["view"], "settings")  # type: ignore[index]
+
+    def test_next_ui_controls_page_goes_back_when_b_is_held(self) -> None:
+        """B held for a second is the pad's way out of the Controls page. Held for less, or
+        pressed to end a calibration or as the button a control waits for, it stays."""
+        held = self.next_ui_run(
+            "controller", ("WAIT_MS=100", "PAD_EAST_HOLD", "WAIT_MS=1400", "PAD_EAST_UP",
+                           "WAIT_MS=100"))
+        self.assertEqual([view for view, _ in self.screens(held)], ["controller", "settings"])
+        self.assertEqual(self.focus_trail(held)[-1], self.SETTINGS_FOCUS["controller"],
+                         "it returns to Settings on Controls, as Back does")
+        short = self.next_ui_run(
+            "controller", ("WAIT_MS=100", "PAD_EAST_HOLD", "WAIT_MS=300", "PAD_EAST_UP",
+                           "WAIT_MS=1200"))
+        self.assertEqual([view for view, _ in self.screens(short)], ["controller"])
+        bound = self.next_ui_run(
+            "controller", ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=50", "PAD_EAST_HOLD",
+                           "WAIT_MS=1400", "PAD_EAST_UP", "WAIT_MS=100"))
+        frames = bound["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual([view for view, _ in self.screens(bound)], ["controller"])
+        self.assertIn("1", [frame["controller_capturing"] for frame in frames])
+        self.assertEqual(frames[-1]["controller_capturing"], "0")
+        self.assertNotEqual(frames[-1]["select_binding"], frames[0]["select_binding"],
+                            "B is the button Select waited for")
+        for press, calibrating in (("PAD_EAST", "0"), ("PAD_LEFT_SHOULDER", "1"),
+                                   ("PAD_START", "1")):
+            with self.subTest(calibrating=press):
+                run = self.next_ui_run(
+                    "controller", ("WAIT_MS=100",) + self.TO_CALIBRATE +
+                    ("KEY_RETURN", "WAIT_MS=50", press + "_HOLD", "WAIT_MS=1400", press + "_UP",
+                     "WAIT_MS=100"))
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual([view for view, _ in self.screens(run)][-1], "controller")
+                self.assertNotIn("settings", [frame["view"] for frame in frames])
+                self.assertEqual(frames[-1]["calibrating"], calibrating)
+
     def test_next_ui_calibration_rest_sampling_survives_a_visit_to_the_developer_log(
             self) -> None:
         """Audit 2026-11-17 F-4403fc76: the stick calibration runs on the frame's own clock.
