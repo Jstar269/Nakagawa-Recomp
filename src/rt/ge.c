@@ -4992,8 +4992,9 @@ GE_POW_FN float ge_light_pow(float x, float e) {
 float ge_light_pow_for_test(float x, float e) { return ge_light_pow(x, e); }
 
 /* A lighting exponent register as the GE uses it: the top 4 bits of the mantissa, so 5.1 acts as
- * 5 and 0.3 as 0.296875 (MEASURED for the material's exponent, pspautotests
- * gpu/lighting/specular). A register holding an infinity or a NaN acts as a very large number of
+ * 5 and 0.3 as 0.296875. The cut is stated by the source of the recording pspautotests
+ * gpu/lighting/specular for the material's exponent; it is not MEASURED, because the recorded
+ * values fit a cut and an uncut exponent alike. For a spot light's it is assumed. A register holding an infinity or a NaN acts as a very large number of
  * its sign (MEASURED for a spot light's, gpu/commands/light). */
 static float light_exponent(float e) {
     int bits = floatBitsToInt(e) & ~0x7FFFF;
@@ -5182,7 +5183,7 @@ static int light_vertex(float wx, float wy, float wz, float nx, float ny, float 
             att = den > 0.0f ? clampf01(1.0f/den) : den < 0.0f ? 0.0f : 1.0f;
             if (d > 0.0f) { lx/=d; ly/=d; lz/=d; }
             /* The cone of a spot light scales all of its light, the ambient part too (MEASURED,
-             * gpu/commands/light "Spot *"). That its exponent is cut like the material's is not. */
+             * gpu/commands/light "Spot *"). */
             if (l->spot) {
                 const float c = lx*l->dir[0] + ly*l->dir[1] + lz*l->dir[2];
                 att *= c >= l->spot_cut ? ge_light_pow(c, l->spot_exp) : 0.0f;

@@ -1530,6 +1530,9 @@ static void test_ge_specular_skip(void) {
 #define LIST_LIGHT  0x08150000u
 #define LIGHT_VERTS 0x08158000u
 #define LIGHT_WORDS 24
+#define LIST_HIGHLIGHT  0x08160000u
+#define HIGHLIGHT_VERTS 0x08168000u
+#define HIGHLIGHT_TEX   0x08170000u
 
 static int light_draw(const char *scenario, const uint32_t *words, int n, const float normal[3],
                       const uint32_t *color) {
@@ -1687,6 +1690,12 @@ static void test_ge_specular_recording(void) {
                ge_light_pow_for_test(0.5f, 0x1p64f) == 0.0f && ge_light_pow_for_test(1.0f, 0x1p64f) == 1.0f &&
                ge_light_pow_for_test(0.75f, 2.0f) == 0.5f,
            "specular_recording", "the power's edges are not the PSP's");
+    /* The exponent's cut to 4 mantissa bits, which the recording's source states and none of its
+     * values shows: 17.9 acts as 17, so N.H = 0.96 gives 105 where an uncut 17.9 gives 100. */
+    const float normal[3] = { 0.28f, 0.0f, 0.96f };
+    const uint32_t w[] = { 0x57FFFFFFu, (0x5Bu << 24) | f24(17.9f), 0x18000001u, 0x5F000001u, 0x91FFFFFFu };
+    if (light_draw("specular_exponent_cut", w, (int)(sizeof w / sizeof w[0]), normal, NULL))
+        expect(s_spec_vtx[0].r == 105, "specular_exponent_cut", "the exponent keeps more than 4 mantissa bits");
 }
 
 /* Texture map mode 2 as a PSP computes it (#5687): every cell of the public recording pspautotests
@@ -1758,7 +1767,8 @@ static void test_ge_shade_map_recording(void) {
  * pspautotests gpu/commands/light (same revision). Left out are "Attenuation large" and "Spot 1.0
  * cutoff=1.0", whose values hang on where inside a two-pixel quad the PSP samples. `add` is the light's position from the vertex (its direction for a
  * directional light); the spot and exponent registers are raw words, so that NaN and infinity are
- * the recording's. Colours are GE words, 0xBBGGRR: ambient blue, diffuse green, specular red. A
+ * the recording's. Every cell runs on each of the four lights in turn; the other three stay off, with
+ * a direction, exponent and cutoff that would leave a spot light dark. Colours are GE words, 0xBBGGRR: ambient blue, diffuse green, specular red. A
  * value may be one unit off: the PSP rounds its products in a way the recording does not explain. */
 static void test_ge_light_recording(void) {
     enum { NONE = -1 };
@@ -1862,27 +1872,37 @@ static void test_ge_light_recording(void) {
           0x000000u, 0xC2C800u, 0x400000u, -1, { NONE, 0xFF8000, NONE, NONE, 0xFF7F00, NONE, NONE, 0xFF7F00, NONE } },
     };
     for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
-        for (uint32_t k = 0; k < 9u; k++) {
+        for (uint32_t run = 0; run < 36u; run++) {
+            const uint32_t k = run % 9u, light = run / 9u;
             if (cells[i].want[k] == NONE) continue;
             const uint32_t type = k / 3u, comp = k % 3u;
             const float at[3] = { -1.0f, -1.0f, FRONT };      /* light_draw's first vertex */
             const float normal[3] = { 0.0f, 0.0f, (float)cells[i].nz };
-            uint32_t w[24];
+            uint32_t w[48];
             int n = 0;
             w[n++] = 0x55FFFFFFu; w[n++] = 0x56FFFFFFu; w[n++] = 0x57FFFFFFu;
             w[n++] = 0x5B000000u | cells[i].coef;
-            w[n++] = 0x18000001u;
-            w[n++] = 0x5F000000u | (type << 8) | comp;
-            for (uint32_t c = 0; c < 3u; c++) {
-                w[n++] = ((0x63u + c) << 24) | f24(cells[i].add[c] + (type ? at[c] : 0.0f));
-                w[n++] = ((0x6Fu + c) << 24) | cells[i].dir[c];
-                w[n++] = ((0x7Bu + c) << 24) | f24(cells[i].att[c]);
+            for (uint32_t other = 0; other < 4u; other++) {
+                if (other == light) continue;
+                for (uint32_t c = 0; c < 3u; c++) w[n++] = ((0x6Fu + 3u * other + c) << 24) | f24(-1.0f);
+                w[n++] = ((0x87u + other) << 24) | f24(64.0f);
+                w[n++] = ((0x8Bu + other) << 24) | f24(2.0f);
             }
-            w[n++] = 0x87000000u | cells[i].spot_exp;
-            w[n++] = 0x8B000000u | cells[i].spot_cut;
-            w[n++] = 0x8FFF0000u; w[n++] = 0x9000FF00u; w[n++] = 0x910000FFu;
+            w[n++] = ((0x18u + light) << 24) | 1u;
+            w[n++] = ((0x5Fu + light) << 24) | (type << 8) | comp;
+            for (uint32_t c = 0; c < 3u; c++) {
+                w[n++] = ((0x63u + 3u * light + c) << 24) | f24(cells[i].add[c] + (type ? at[c] : 0.0f));
+                w[n++] = ((0x6Fu + 3u * light + c) << 24) | cells[i].dir[c];
+                w[n++] = ((0x7Bu + 3u * light + c) << 24) | f24(cells[i].att[c]);
+            }
+            w[n++] = ((0x87u + light) << 24) | cells[i].spot_exp;
+            w[n++] = ((0x8Bu + light) << 24) | cells[i].spot_cut;
+            w[n++] = ((0x8Fu + 3u * light) << 24) | 0xFF0000u;
+            w[n++] = ((0x90u + 3u * light) << 24) | 0x00FF00u;
+            w[n++] = ((0x91u + 3u * light) << 24) | 0x0000FFu;
             char scenario[96];
-            snprintf(scenario, sizeof scenario, "light_recording[%s/%u]", cells[i].name, (unsigned)k);
+            snprintf(scenario, sizeof scenario, "light_recording[light%u/%s/%u]", (unsigned)light, cells[i].name,
+                     (unsigned)k);
             if (!light_draw(scenario, w, n, normal, NULL)) continue;
             const GeVtx *v = &s_spec_vtx[0];
             const int want = cells[i].want[k];
@@ -1914,6 +1934,84 @@ static void test_ge_separate_highlight(void) {
         const GeVtx *v = &s_spec_vtx[0];
         expect(v->r == cells[i].rgb && v->g == v->r && v->b == v->r && v->highlight == cells[i].highlight,
                scenario, "the vertex colour and the highlight are not the PSP's");
+    }
+}
+
+/* A separate highlight that differs from vertex to vertex, drawn by the software renderer as each
+ * primitive that carries one. The vertex colour is the specular material (MATERIALUPDATE bit 2)
+ * under a full highlight, and every other term is black, so with LIGHTMODE 1 and a texture the
+ * picture is the highlight alone, and with LIGHTMODE 0 and no texture it is the same colours as
+ * vertex colours. The two must be one picture: the highlight is interpolated, clipped and picked
+ * per primitive as a vertex colour is. The Vulkan half is gpu-coherence-selftest's lighting case. */
+static void test_ge_highlight_shapes(void) {
+    static const struct { const char *name; uint32_t type; int flat; int n; float p[3][3]; int px, colours; } shapes[] = {
+        { "triangle", 3, 0, 3, { { -1, -1, FRONT }, { 1, -1, FRONT }, { 0, 1, FRONT } }, 1000, 100 },
+        { "flat-triangle", 3, 1, 3, { { -1, -1, FRONT }, { 1, -1, FRONT }, { 0, 1, FRONT } }, 1000, 1 },
+        { "near-crossing", 3, 0, 3, { { -1, -1, FRONT }, { 1, -1, FRONT }, { 0, 1, BEHIND } }, 1000, 100 },
+        { "line", 1, 0, 2, { { -1, -1, FRONT }, { 1, 0.5f, FRONT } }, 60, 60 },
+        { "sprite", 6, 0, 2, { { -1, 1, FRONT }, { 1, -1, FRONT } }, 1000, 1 },
+        { "point", 0, 0, 1, { { 0, 0, FRONT } }, 1, 1 },
+    };
+    static const uint32_t colour[3] = { 0xFF0020F0u, 0xFF40C010u, 0xFFE06080u };
+    static uint32_t picture[2][512u * 272u];
+    for (size_t i = 0; i < sizeof shapes / sizeof shapes[0]; i++) {
+        char scenario[64];
+        snprintf(scenario, sizeof scenario, "highlight_shape[%s]", shapes[i].name);
+        for (uint32_t separate = 0; separate < 2u; separate++) {
+            s_pc = LIST_HIGHLIGHT;
+            emit_setup();
+            W(0xD6, 0); W(0xD7, 0xFFFF);
+            W(0x1D, 0);
+            W(0x50, shapes[i].flat ? 0u : 1u);
+            W(0x17, 1);
+            W(0x18, 1); W(0x19, 0); W(0x1A, 0); W(0x1B, 0);
+            W(0x53, 4);                                /* specular material from the vertex */
+            for (uint32_t cmd = 0x54; cmd <= 0x57; cmd++) W(cmd, 0);
+            W(0x58, 0xFF); W(0x5B, f24(1.0f));
+            W(0x5C, 0); W(0x5D, 0xFF); W(0x5E, separate);
+            W(0x5F, 1);                                /* directional along +z, with a highlight */
+            W(0x63, 0); W(0x64, 0); W(0x65, f24(1.0f));
+            W(0x8F, 0); W(0x90, 0); W(0x91, 0xFFFFFFu);
+            W(0xC0, 0);
+            W(0x1E, separate);
+            W(0xA0, HIGHLIGHT_TEX & 0x00FFFFFFu);
+            W(0xA8, 8u | ((HIGHLIGHT_TEX & 0xFF000000u) >> 8));
+            W(0xB8, (3u << 8) | 3u);
+            W(0xC2, 0); W(0xC3, 3); W(0xC6, 0); W(0xC7, 0); W(0xC9, 0); W(0xCB, 0);
+            memset(SR_HOST(HIGHLIGHT_TEX), 0xFF, 64u * 4u);
+            W(0x12, VT_TRANSFORM);
+            const float normal[3] = { 0.0f, 0.0f, 1.0f };
+            for (int v = 0; v < shapes[i].n; v++) {
+                const uint32_t at = HIGHLIGHT_VERTS + (uint32_t)v * VSTRIDE;
+                memcpy(SR_HOST(at), &colour[v], 4);
+                memcpy(SR_HOST(at + 4u), normal, 12);
+                memcpy(SR_HOST(at + 16u), shapes[i].p[v], 12);
+            }
+            prim(shapes[i].type, (uint32_t)shapes[i].n, HIGHLIGHT_VERTS);
+            W(0x17, 0); W(0x1E, 0); W(0x5E, 0); W(0x53, 0); W(0x50, 1);
+            W(0x0F, 0);                                /* FINISH */
+            W(0x0C, 0);                                /* END */
+            memset(SR_HOST(0x04044000u), 0, sizeof picture[0]);
+            ge_set_gpu_hooks(NULL);
+            expect(ge_run_list(LIST_HIGHLIGHT, 0) == 0, scenario, "list did not reach END");
+            memcpy(picture[separate], SR_HOST(0x04044000u), sizeof picture[0]);
+            s_scenarios++;
+        }
+        int px = 0, colours = 0, off = 0;
+        uint32_t last = 0u;
+        for (size_t at = 0; at < sizeof picture[0] / sizeof picture[0][0]; at++) {
+            const uint32_t want = picture[0][at] & 0xFFFFFFu, got = picture[1][at] & 0xFFFFFFu;
+            if (want) { px++; if (want != last) { colours++; last = want; } }
+            for (int sh = 0; sh < 24; sh += 8) {
+                const int d = abs((int)((want >> sh) & 0xFFu) - (int)((got >> sh) & 0xFFu));
+                if (d > off) off = d;
+            }
+        }
+        if (px < shapes[i].px || colours < shapes[i].colours || off > 1) {
+            fprintf(stderr, "%s: %d pixels, %d colour changes, %d off at most\n", scenario, px, colours, off);
+            expect(0, scenario, off > 1 ? "the highlight is not drawn as the vertex colour is"
+                                        : "the primitive drew too little to show its highlight");
+        }
     }
 }
 
@@ -6754,6 +6852,7 @@ int main(int argc, char **argv) {
     test_ge_shade_map_recording();
     test_ge_light_recording();
     test_ge_separate_highlight();
+    test_ge_highlight_shapes();
 
     printf("ge_cpu_profile_validate_selftest: strip_cache=%s vertex_cache=%s scenarios=%u faults=%u "
            "failures=%d\n", strip_cache ? "on" : "off", vertex_cache ? "on" : "off", s_scenarios,

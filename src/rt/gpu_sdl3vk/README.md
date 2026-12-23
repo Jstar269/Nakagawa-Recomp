@@ -197,7 +197,8 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   `tools/test_shader_embed.py` keeps the two copies identical and runs the shader's copy as C
   against ge.c's, and the `specular`, `specular-fraction` and `light-4-power` parity cells compare
   the routes on a device that runs the T&L stage. The `lighting` cells of `gpu-coherence-selftest`
-  compare both renderers with recorded PSP colours.
+  compare both renderers with recorded PSP colours, and its `lighting-highlight` shapes hold a
+  separate highlight that varies over a primitive to the same colours drawn as vertex colours.
 - With LIGHTMODE 1 a textured draw's highlight is a second colour per vertex (`GeVtx.highlight`),
   which `psp.frag` adds after the texture function, as ge.c's `shade()` does. It is 0 for every other
   draw. The motion tap (`motion_tap.h`) does not carry it.

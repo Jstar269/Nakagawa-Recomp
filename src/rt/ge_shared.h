@@ -1107,9 +1107,8 @@ void      ge_cpu_profile_get(GeCpuProfileStats *out);
  * none counts. */
 extern unsigned long g_ge_vertex_cache_hits, g_ge_vertex_cache_misses, g_ge_vertex_cache_bypasses;
 /* Calls of the specular power light_vertex avoided, whole run: a term whose light or material
- * specular colour is zero in every channel adds +0 for any finite power, so its power is not
- * computed (#1296). A term whose coefficient is not positive takes ndh for its power and calls
- * nothing either way, so its skip is not counted. */
+ * specular colour is zero in every channel adds +0, so its half vector and power are not computed
+ * (#1296). Each such term counts, whatever the exponent, when the vertex faces the light. */
 extern unsigned long g_ge_specular_skips;
 /* Vertex decodes, whole run, that read a vertex in VRAM from its host bytes after one check of
  * its span (ge_vram_quiet_span), in place of one read preparation per field. */

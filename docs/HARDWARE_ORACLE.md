@@ -1490,7 +1490,8 @@ One console is one data point; see §11. Nothing here closes issue #70
     correctly rounded power. The formula comes from a public PSP recording, pspautotests
     `gpu/lighting/specular`: exp2(k log2 z), with log2 and exp2 each a straight line between powers of two,
     and k cut to the top 4 bits of its mantissa. `ge_light_pow` in `src/rt/ge.c` computes it. It gives all 32
-    recorded values, in their steps of four. Against these cells it is up to 16 (k 2) to 28 (k 128) below and,
+    recorded values, in their steps of four. The cut is stated by the recording's source; its values do not tell
+    a cut k from an uncut one, and every k of `ge-light` fits in 4 bits, so no recorded value shows it. Against these cells it is up to 16 (k 2) to 28 (k 128) below and,
     at k 3.5, up to 1.6 above, so a unit or two of the PSP's rounding is still unexplained.
 
   `ge-clut-mip` (#2031): a four-level indexed texture whose level-L texel in column x holds index
