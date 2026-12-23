@@ -20,12 +20,18 @@ the two demos under **Test this PC**.
   the originals ([how that works](#your-saves-on-desktop)).
 - Before you play, Nakagawa backs up that game's saves if they changed. It keeps five versions. Change the number or
   turn it off in **Settings > Game > Auto save backups**.
+- The shared Memory Stick holds up to 32 GB if your drive has the room, and saving stays quick with many files on it.
+- On Windows, opening a file that another program is using no longer empties it.
 - If you close Nakagawa while a game is running, it warns you first. Close it again to quit, and you lose what the game
   hasn't saved.
 
 ### Games
 
 - More games can read their protected data files, and signed homebrew can be added.
+- On Windows, you can build games when your user folder's name has accents, foreign letters, an apostrophe or
+  brackets, such as `José` or `O'Brien`.
+- Compressed textures show the right colours. Red and blue were swapped.
+- Homebrew made with SDL 2 or SDL 3 opens its screen instead of stopping there.
 - After a game with an Ace package first plays, its page offers **Try Ace**.
 - With **Widescreen** on (in Enhanced and Ace), **Picture shape** follows your window (**Adaptive**) or stays at 16:9,
   21:9 or 32:9.
@@ -63,7 +69,8 @@ it on. New in v0.1.0: Local play, the **Cheats** panel on a game's page, and an 
 Tennis.
 
 - **Ace for Hot Shots Tennis** plays a match at about 60 FPS instead of 30, in one test on a quiet Windows PC
-  ([what was measured](COMPATIBILITY.md#ace-mode-what-was-measured)). Choose Ace on the game's page.
+  ([what was measured](COMPATIBILITY.md#ace-mode-what-was-measured)). Choose Ace on the game's page. The game's
+  messages no longer miss button presses. The launcher asks you to rebuild the game once to get this.
 - **Ace for LittleBigPlanet** is Experimental and works with disc version 2.00 only. It has not been measured at
   60 FPS.
 - **Texture packs** (Experimental) replace a game's textures in Enhanced and Ace, once you choose a pack
@@ -350,6 +357,12 @@ folder. A portable copy has its own data folder; follow the [portable update ste
 
 ## Known issues
 
+- **LittleBigPlanet's online part doesn't work yet.** Choosing it can end the game with "Game stopped early". Save first
+  ([#5679](https://github.com/Jstar269/Nakagawa-Recomp/issues/5679)).
+- **Hot Shots Tennis can't unlock achievements yet.** Its page says so
+  ([#5659](https://github.com/Jstar269/Nakagawa-Recomp/issues/5659)).
+- **Smooth motion can slow a handheld down and make the sound drop out,** as seen on one Android handheld. It is off by
+  default, so leave it off there ([#5721](https://github.com/Jstar269/Nakagawa-Recomp/issues/5721)).
 - **Sound reverb isn't played yet.** A game that turns on the PSP's sound reverb keeps running, and you hear its
   sound without the echo. The log says `SAS_REVERB_UNMODELED` once per run
   ([#3413](https://github.com/Jstar269/Nakagawa-Recomp/issues/3413)).
