@@ -9924,6 +9924,24 @@ int ge_state_quiet(char *why, size_t cap) {
     return 0;
 }
 
+/* 1 when every register the walk loaded is one a display list could have left: ge.c indexes its
+ * arrays with these and tests only what a command word cannot rule out. */
+static int ge_state_in_range(void) {
+    const int cursors[] = {ge.world_num, ge.view_num, ge.proj_num, ge.bone_num, ge.tgen_num};
+    for (size_t i = 0; i < sizeof cursors / sizeof cursors[0]; i++)
+        if (cursors[i] < 0) return 0;
+    const int scissor[] = {ge.scis_x1, ge.scis_y1, ge.scis_x2, ge.scis_y2};
+    for (size_t i = 0; i < sizeof scissor / sizeof scissor[0]; i++)
+        if (scissor[i] < 0 || scissor[i] > 0x3FF) return 0;
+    if (ge.tex_fmt > 0xFu || ge.tex_max_level > 7u) return 0;
+    for (size_t i = 0; i < sizeof ge.tex_mip_wlog2; i++)
+        if (ge.tex_mip_wlog2[i] > 0xFu || ge.tex_mip_hlog2[i] > 0xFu) return 0;
+    if (!s_zbuf_guest_valid) return !s_zbuf_guest_dirty;
+    uint32_t first, end;
+    return ge_zbuf_layout_valid(s_zbuf_guest_base, s_zbuf_guest_stride, &first, &end) &&
+           s_zbuf_guest_first == first && s_zbuf_guest_end == end;
+}
+
 void ge_state_walk(SrStateIo *io) {
     SR_STATE_FIELD(io, ge);
     SR_STATE_FIELD(io, s_ge_command);
@@ -9945,6 +9963,7 @@ void ge_state_walk(SrStateIo *io) {
     SR_STATE_FIELD(io, s_zbuf_guest_dirty);
     SR_STATE_FIELD(io, s_zbuf_layout_accepted);
     if (io->loading) {
+        if (!io->failed && !ge_state_in_range()) sr_state_fail(io, "a GE register is out of range");
         g_sr_vram_read_pending = s_zbuf_guest_dirty;
         ge_state_note_external_write();
     }

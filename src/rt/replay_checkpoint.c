@@ -1292,6 +1292,10 @@ int sr_direct_state_config(SrDirectStateConfig *out) {
 
 int sr_direct_state_asked(uint32_t vcount) { return s_direct_path != NULL && ss_asked(vcount); }
 
+uint32_t sr_direct_state_unreached(void) {
+    return s_direct_path != NULL && s_ss_at_next < s_ss_at_count ? s_ss_at[s_ss_at_next] : 0u;
+}
+
 #if defined(SR_HLE_THREAD_SELFTEST)
 static jmp_buf *s_test_stop;
 void sr_replay_test_set_loading(int on) {

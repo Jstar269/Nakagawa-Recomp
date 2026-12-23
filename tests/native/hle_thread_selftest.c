@@ -80554,6 +80554,25 @@ static void check_scheduler_state_walk(void) {
     free(again.out);
 }
 
+/* What sr_syscall leaves after a handler has answered, sr_hle_import_finish_restored leaves too: the
+ * same registers, and no import active, so the next capture asks the thread for its own frames. */
+static void check_restored_import_finish(void) {
+    CpuState called, restored;
+    memset(&called, 0, sizeof called);
+    for (unsigned i = 1; i < 32u; i++) called.r[i] = 0x11110000u + i;
+    called.hi = 0x22220000u;
+    called.lo = 0x33330000u;
+    restored = called;
+    const uint32_t answer = sr_syscall(&called, NID_SCE_KERNEL_GET_THREAD_ID);
+    sr_import_active = 1;
+    sr_import_nid = NID_SCE_KERNEL_GET_THREAD_ID;
+    sr_hle_import_finish_restored(&restored, NID_SCE_KERNEL_GET_THREAD_ID, answer);
+    expect(memcmp(called.r, restored.r, sizeof called.r) == 0 && called.hi == restored.hi &&
+               called.lo == restored.lo && restored.r[8] == 0xDEADBEEFu && restored.r[16] == 0x11110010u,
+           "direct state: a finished import leaves the registers a returning one leaves");
+    expect(sr_import_active == 0 && sr_import_nid == 0u, "direct state: a finished import is no longer active");
+}
+
 static void test_resume_describe_from_the_scheduler(void) {
     reset_fixture();
     sr_hle_init();
@@ -80636,6 +80655,7 @@ static void test_resume_describe_from_the_scheduler(void) {
     expect(s_state_park_itself == SR_RESUME_NOT_PARKED && !s_state_quiet_while_running,
            "direct state: the running thread is refused, and so is a state while it runs");
     check_scheduler_state_walk();
+    check_restored_import_finish();
     sr_aot_return_boundaries_reset();
     sr_test_guest_fn_reset();
 }

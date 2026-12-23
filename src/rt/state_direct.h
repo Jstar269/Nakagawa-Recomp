@@ -23,6 +23,8 @@
  *     import from the first instruction on, and a program that has called one outside the list in
  *     state_direct.c, whose handlers touch nothing but exported state, is refused by that import's
  *     name. A decoder, an open file, a semaphore: each refuses until it has an exporter.
+ *   - A setting that decides what a held import does (SR_GE_TIMING, the software GE's bisecting
+ *     switches, the clock's slice) is held too, and a load under another one is refused by name.
  *   - A load checks the whole file first, then each segment, then that each segment saves back to
  *     the same bytes, then that every thread's frames can be resumed; the guest runs only after
  *     all of it. A refusal ends the run with status 1.

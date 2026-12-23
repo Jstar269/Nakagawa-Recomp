@@ -254,6 +254,8 @@ typedef struct SrDirectStateConfig {
 int sr_direct_state_config(SrDirectStateConfig *out);
 /* 1, once per request, when F2 or SR_SAVESTATE_AT has asked for a state by this VBLANK. */
 int sr_direct_state_asked(uint32_t vcount);
+/* The first VBLANK of SR_SAVESTATE_AT that sr_direct_state_asked has not been given yet, or 0. */
+uint32_t sr_direct_state_unreached(void);
 /* Implemented in sched.c: from now on, nonzero makes each delivered VBLANK wait for the host (live
  * play in save-state mode on the deterministic clock); 0 is the default. replay_checkpoint.c sets
  * it once the run is live, so sched.c needs nothing from this module. */

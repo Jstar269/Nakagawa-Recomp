@@ -4960,6 +4960,8 @@ static void sched_state_walk_thread(SrStateIo *io, TCB *t) {
     SR_STATE_FIELD(io, t->init_priority);
     SR_STATE_FIELD(io, t->attr);
     SR_STATE_FIELD(io, t->name);
+    if (!io->failed && memchr(t->name, 0, sizeof t->name) == NULL)
+        sr_state_fail(io, "a thread's name does not end");
     SR_STATE_FIELD(io, t->entry);
     SR_STATE_FIELD(io, t->arglen);
     SR_STATE_FIELD(io, t->argp);

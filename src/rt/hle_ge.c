@@ -821,8 +821,11 @@ void hle_ge_state_walk(SrStateIo *io) {
     SR_STATE_FIELD(io, s_ge_timing_seq);
     SR_STATE_FIELD(io, s_ge_cb);
     SR_STATE_FIELD(io, s_ge_edram_width);
-    if (!io->failed && (s_ge_free_head >= GE_LIST_MAX || s_ge_free_count > GE_LIST_MAX))
-        sr_state_fail(io, "a GE free-list index is out of range");
+    int in_range = s_ge_free_head < GE_LIST_MAX && s_ge_free_count <= GE_LIST_MAX;
+    for (int i = 0; i < GE_LIST_MAX; i++) in_range &= s_ge_free_slots[i] < GE_LIST_MAX;
+    if (!io->failed && !in_range) sr_state_fail(io, "a GE free-list index is out of range");
+    char why[96];
+    if (io->loading && !io->failed && !hle_ge_state_quiet(why, sizeof why)) sr_state_fail(io, "%s", why);
 }
 
 static uint32_t h_GeDrawSync(CpuState *s) {

@@ -1941,9 +1941,10 @@ $env:SR_LOADSTATE = "<your private states folder>\<disc ID>-direct.nkstate"
 | `DIRECTSTATE_SAVED frame=<f> asked=<f> bytes=<n> threads=<n> path=<file>` | saved, at the first point after the request where every thread could be described |
 | `DIRECTSTATE_REFUSED reason=missing-exporter ... detail=<import>` | the program has called that import, and no segment holds the state behind it; the same for the Vulkan GE renderer, Ace Mode, a timing package and an input script. The run goes on; nothing is written |
 | `DIRECTSTATE_REFUSED reason=not-quiet ... detail=<why>` | for 60 VBLANKs some thread was where its host frames cannot be described, or a display list was in flight |
+| `DIRECTSTATE_REFUSED reason=not-reached ... detail=<why>` | the run ended before a frame `SR_SAVESTATE_AT` names |
 | `DIRECTSTATE_REFUSED reason=<name> frame=start ...` | exit 1 before the guest runs: `no-resume-points`, `clock-not-deterministic`, `no-runtime-identity`, or stale-code detection is on |
 | `DIRECTSTATE_LOADED frame=<f> bytes=<n> threads=<n>` | every segment was checked, loaded and saved back to the same bytes, and the guest goes on from that frame |
-| `DIRECTSTATE_LOAD_REFUSED reason=<name> detail=<why>` | exit 1 before the guest runs: another executable, runtime build, `CpuState` ABI, disc or clock setting, or a changed byte |
+| `DIRECTSTATE_LOAD_REFUSED reason=<name> detail=<why>` | exit 1 before the guest runs: another executable, runtime build, `CpuState` ABI or disc, another setting that decides guest results (the clock's, `SR_GE_TIMING`, or a GE bisecting switch such as `SR_NO2DZ`), a changed byte, or a value no run saves |
 
 A direct state holds guest memory, only its pages that are not all zero, so it is private like any
 state. It does not hold the Memory Stick. `docs/ARCHITECTURE.md`, "What a direct state has to hold",

@@ -1114,7 +1114,8 @@ carries it), **refused** (a capture names it and writes nothing) or **host only*
 | Fonts, network, power, clock (RTC), UMD, registry, DRM | `s_fontlibs`, `src/rt/hle_font.c:213`; `s_adhocctl`, `src/rt/hle_network.c:784`; `s_pll_freq`, `src/rt/hle_power.c:66`; `s_rtc_epoch_tick`, `src/rt/hle.c:3517`; `s_umd_drive_stat`, `src/rt/hle_umd.c:34`; `s_sreg_nodes`, `src/rt/hle.c:1489`; `s_npdrm_licensee_key`, `src/rt/hle_npdrm.c:24` | refused |
 | Vulkan GE renderer: targets, depth and caches the GPU owns | `s_gpu`, `src/rt/ge.c:799`; `src/rt/gpu_sdl3vk/ge_gpu.c` | refused |
 | Ace Mode's canvases, twin and statistics | `s_wide_slot`, `src/rt/ge.c:826`; `s_twin_slot`, `:3581` | refused |
-| Memory Stick contents and settings | host files | host input, not in a state |
+| Settings that decide what a held import does: the clock slice, the GE time model, the software GE's bisecting switches | `s_det_slice_us`, `src/rt/sched.c`; `SR_GE_TIMING`, `src/rt/hle.c`; `SR_NO2DZ`, `SR_NOATEST`, `SR_NOBILINEAR`, `SR_NOCULL`, `SR_NOFOG`, `SR_NOLIGHT`, `src/rt/ge.c` | held (`SCHD`, `SETT`); a load under another value is refused by the setting's name |
+| Memory Stick contents and settings, and the pad after a load (`SR_NOINPUT`, `SR_PAD` and its cadence) | host | host input, not in a state |
 | Presenter, texture replacement, audio device queue, performance counters, logs | host | host only |
 
 **How a refused row is noticed.** Host state behind the HLE changes only when the guest calls an import (or, for the
@@ -1130,10 +1131,13 @@ is switched, charged or delivered for the save, so the saving run stays the run 
 GE holds is written back to VRAM first, as before any CPU read.
 
 **One list of fields.** Each subsystem states its fields once, in a walk that both saves and loads (`SrStateIo`), and
-`nkstate_restore` checks that every loaded segment saves back to the same bytes. Neither notices a field the walk
-leaves out. That is what the comparison with an uninterrupted run is for: `display-smoke-direct-state` compares every
-later checkpoint, and after changing a walk, compare the `.data` and `.bss` of the two processes at the same VBLANK
-too. Only host addresses, host clocks, caches and counters may differ.
+`nkstate_restore` checks that every loaded segment saves back to the same bytes. A walk also refuses a value the
+runtime would use as an index and could not have saved, because the hashes find damage and not a file somebody made.
+Neither notices a field the walk leaves out. That is what the comparison with an uninterrupted run is for:
+`display-smoke-direct-state` compares every later checkpoint, and its guest logs in RAM what the held imports answer,
+so it fails when the whole `KERN`, `CTRL`, `DISP`, `GE` or `GELQ` walk is missing. A single field can still slip by it,
+one that matters only at a moment its save points do not meet. After changing a walk, compare the `.data` and `.bss` of
+the two processes at the same VBLANK too. Only host addresses, host clocks, caches and counters may differ.
 
 ### HLE boundary
 

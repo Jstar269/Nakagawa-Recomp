@@ -2981,7 +2981,8 @@ def _offscreen_run(command: list[str], env: dict[str, str | None]) -> tuple[int,
         "SR_VIDEO": "offscreen",
     })
     for key in ("SR_VIDEOREC_DIR", "SR_TEX_DUMP", "SR_FLIGHT", "SR_FLIGHT_OUTPUT", "SR_FLIGHT_TRIGGER",
-                "SR_CHEATS", "SR_PADSCRIPT", "SR_EXIT_AT_VBLANK", "SR_DIRECT_STATE", "SR_DETERMINISTIC_SLICE_US"):
+                "SR_CHEATS", "SR_PADSCRIPT", "SR_EXIT_AT_VBLANK", "SR_DIRECT_STATE", "SR_DETERMINISTIC_SLICE_US",
+                "SR_GE_TIMING"):
         run_env.pop(key, None)
     for key, value in env.items():
         if value is None:
@@ -3090,9 +3091,11 @@ def savestate_smoke(build_dir: Path) -> int:
 #
 # A small homebrew program whose state at any VBLANK is spread over everything a direct state holds:
 #
-#   main (module_start)  sets the GE up once, then per frame reads the pad and the clock, logs them in
-#                        RAM, draws one blended, depth-tested sprite over what is already in VRAM,
-#                        flips and waits for VBLANK
+#   main (module_start)  sets the GE up once, then per frame reads the pad and the clock, creates a
+#                        thread, draws one blended, depth-tested sprite over what is already in VRAM,
+#                        flips and waits for VBLANK, and logs every answer it gets in RAM: the pad's
+#                        history, the new object's id, the display list's id and state, the buffer
+#                        shown and what the wait left in a register
 #   worker, weaker       computes for ever, two calls deep, so it is always parked in a loop or at a
 #                        function's entry, never in an import
 #   ticker, stronger     sleeps 3 ms at a time in sceKernelDelayThread
@@ -3103,26 +3106,32 @@ def savestate_smoke(build_dir: Path) -> int:
 
 DIRECT_BUILD_STEM = "display-smoke-direct"
 DIRECT_FRAMES = 60
-DIRECT_LOG = 0x08A00000            # per frame: worker value, clock, pad buttons, tick sum
-DIRECT_LISTS = 0x08B00000          # set-up list, frame list, vertices, pad buffer
+DIRECT_LOG = 0x08A00000            # per frame, DIRECT_LOG_BYTES: every answer the guest got (_direct_code)
+DIRECT_LOG_BYTES = 64
+DIRECT_LISTS = 0x08B00000          # set-up list, frame list, vertices, pad buffers
 DIRECT_FRAMES_DONE = 0x08B00800
 DIRECT_FRAME_LIST = DIRECT_LISTS + 0x200
 DIRECT_VERTICES = DIRECT_LISTS + 0x400
-DIRECT_PAD = DIRECT_LISTS + 0x600
+DIRECT_PAD = DIRECT_LISTS + 0x600  # the peeked samples, those main reads, the ticker's one
+DIRECT_PAD_READ = DIRECT_PAD + 0x80
+DIRECT_PAD_TICKER = DIRECT_PAD + 0xC0
+DIRECT_PEEKED = 8
+DIRECT_SHOWN_STEP = 0x80000        # main shows FRAMEBUFFER and, every other frame, this far behind it
 DIRECT_DEPTH_OFFSET = 0x110000     # the depth surface's offset in VRAM
 DIRECT_MODE_NORMAL, DIRECT_MODE_SEMAPHORE, DIRECT_MODE_PAD_WAIT, DIRECT_MODE_STALLED_LIST = range(4)
 
 DIRECT_IMPORTS = (
     ("sceDisplay", (("sceDisplaySetMode", 0x0E20F177), ("sceDisplaySetFrameBuf", 0x289D82FE),
-                    ("sceDisplayWaitVblankStart", 0x984C27E7))),
-    ("sceGe_user", (("sceGeListEnQueue", 0xAB49E76A), ("sceGeDrawSync", 0xB287BD61))),
+                    ("sceDisplayWaitVblankStart", 0x984C27E7), ("sceDisplayGetFrameBuf", 0xEEDA2E54))),
+    ("sceGe_user", (("sceGeListEnQueue", 0xAB49E76A), ("sceGeDrawSync", 0xB287BD61),
+                    ("sceGeListSync", 0x03444EB4))),
     ("ThreadManForUser", (("sceKernelCreateThread", 0x446D8DE6), ("sceKernelStartThread", 0xF475845D),
                           ("sceKernelDelayThread", 0xCEADEB47), ("sceKernelGetSystemTimeLow", 0x369ED59D),
                           ("sceKernelCreateSema", 0xD6DA4BA1))),
     ("sceCtrl", (("sceCtrlSetSamplingMode", 0x1F4011E6), ("sceCtrlPeekBufferPositive", 0x3A622550),
                  ("sceCtrlReadBufferPositive", 0x1F803938))),
 )
-V0 = 2
+V0, S2 = 2, 18
 
 
 class _Assembler:
@@ -3244,7 +3253,7 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
             asm.emit(_i(0x2B, T0, T1, 4 * index))
 
     # main
-    asm.prologue(S0, S1)
+    asm.prologue(S0, S1, S2)
     asm.move(S0, ZERO)
     shared_base(S1)
     asm.call("sceCtrlSetSamplingMode", _i(0x09, ZERO, A0, 1))
@@ -3286,15 +3295,37 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
         # The argument is one word of the caller's: the worker's seed.
         asm.call("sceKernelStartThread", _i(0x09, S1, A2, shared("frames")))
     asm.label("frame")
+    asm.li(S2, DIRECT_LOG)
+    asm.emit(_r(ZERO, S0, T1, 6, 0x00), _r(S2, T1, S2, 0, 0x21))
+    # The newest samples, read before or not, summed so that each one's place counts: 24.
     asm.li(A0, DIRECT_PAD)
-    asm.call("sceCtrlPeekBufferPositive", _i(0x09, ZERO, A1, 1))
+    asm.call("sceCtrlPeekBufferPositive", _i(0x09, ZERO, A1, DIRECT_PEEKED))
+    asm.li(T0, DIRECT_PAD)
+    asm.emit(_i(0x09, T0, T1, 16 * DIRECT_PEEKED), _r(ZERO, ZERO, T2, 0, 0x21))
+    asm.label("peeked")
+    for word in (0, 4):   # the time and the buttons
+        asm.emit(_i(0x23, T0, T3, word), _r(T2, T2, T2, 0, 0x21), _r(T2, T3, T2, 0, 0x21))
+    asm.emit(_i(0x09, T0, T0, 16))
+    asm.branch(0x05, T0, T1, "peeked")
+    asm.emit(_i(0x2B, S2, T2, 24))
+    # How many samples came since the last read: 16. The stronger ticker takes them all when it reads.
+    asm.emit(_i(0x23, S1, T0, shared("mode")), _i(0x09, ZERO, T1, DIRECT_MODE_PAD_WAIT))
+    asm.branch(0x04, T0, T1, "read")
+    asm.li(A0, DIRECT_PAD_READ)
+    asm.call("sceCtrlReadBufferPositive", _i(0x09, ZERO, A1, 4))
+    asm.emit(_i(0x2B, S2, V0, 16))
+    asm.label("read")
+    # The next object id, of a thread that is never started: 20.
+    asm.li(A0, BASE + DATA_VADDR + at["worker"])
+    asm.la(A1, "worker")
+    asm.emit(_i(0x09, ZERO, A2, 0x30), _i(0x09, ZERO, A3, 0x1000))
+    asm.call("sceKernelCreateThread", _r(ZERO, ZERO, T0, 0, 0x21))
+    asm.emit(_i(0x2B, S2, V0, 20))
     asm.call("sceKernelGetSystemTimeLow")
-    # log[frame] = value, clock, buttons, tick sum
-    asm.li(T0, DIRECT_LOG)
-    asm.emit(_r(ZERO, S0, T1, 4, 0x00), _r(T0, T1, T0, 0, 0x21))
-    asm.li(T2, DIRECT_PAD)
+    # The worker's value, the clock, the newest buttons, the tick sum: 0 to 12.
+    asm.li(T2, DIRECT_PAD + 16 * (DIRECT_PEEKED - 1))
     asm.emit(_i(0x23, S1, T3, shared("value")), _i(0x23, T2, T4, 4), _i(0x23, S1, T5, shared("tick_sum")),
-             _i(0x2B, T0, T3, 0), _i(0x2B, T0, V0, 4), _i(0x2B, T0, T4, 8), _i(0x2B, T0, T5, 12))
+             _i(0x2B, S2, T3, 0), _i(0x2B, S2, V0, 4), _i(0x2B, S2, T4, 8), _i(0x2B, S2, T5, 12))
     # One sprite: corner from the frame, colour and depth from the worker's value.
     asm.li(T0, DIRECT_VERTICES)
     asm.emit(
@@ -3319,19 +3350,29 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.move(A1, ZERO)
     asm.emit(_i(0x09, ZERO, A2, -1))
     asm.call("sceGeListEnQueue", _r(ZERO, ZERO, A3, 0, 0x21))
+    # The list's id and its state: 28 and 32.
+    asm.emit(_i(0x2B, S2, V0, 28), _r(V0, ZERO, A0, 0, 0x21))
+    asm.call("sceGeListSync", _i(0x09, ZERO, A1, 1))
+    asm.emit(_i(0x2B, S2, V0, 32))
     asm.call("sceGeDrawSync", _r(ZERO, ZERO, A0, 0, 0x21))
     asm.label("flip")
     asm.li(A0, FRAMEBUFFER)
+    asm.emit(_i(0x0C, S0, T0, 1), _r(ZERO, T0, T0, DIRECT_SHOWN_STEP.bit_length() - 1, 0x00), _r(A0, T0, A0, 0, 0x21))
     asm.emit(_i(0x09, ZERO, A1, STRIDE), _i(0x09, ZERO, A2, PIXEL_FORMAT))
     asm.call("sceDisplaySetFrameBuf", _i(0x09, ZERO, A3, 1))
     asm.call("sceDisplayWaitVblankStart")
-    # The wait's answer, 0, is part of the frame count: another would show in every later frame.
-    asm.emit(_r(S0, V0, S0, 0, 0x21), _i(0x09, S0, S0, 1), _i(0x23, S1, T0, shared("frames")), _r(S0, T0, T1, 0, 0x2A))
+    # What the wait left in $t0, and the buffer that VBLANK began to show: 36 and 40. Its answer, 0,
+    # is part of the frame count: another would show in every later frame.
+    asm.emit(_i(0x2B, S2, T0, 36), _r(S0, V0, S0, 0, 0x21), _i(0x09, S2, A0, 40))
+    asm.move(A1, ZERO)
+    asm.move(A2, ZERO)
+    asm.call("sceDisplayGetFrameBuf", _r(ZERO, ZERO, A3, 0, 0x21))
+    asm.emit(_i(0x09, S0, S0, 1), _i(0x23, S1, T0, shared("frames")), _r(S0, T0, T1, 0, 0x2A))
     asm.branch(0x05, T1, ZERO, "frame")
     asm.li(T0, DIRECT_FRAMES_DONE)
     asm.emit(_i(0x2B, T0, S0, 0), _i(0x09, ZERO, T1, 1), _i(0x2B, S1, T1, shared("stop")))
     asm.move(V0, ZERO)
-    asm.epilogue(S0, S1)
+    asm.epilogue(S0, S1, S2)
 
     # worker(arglen, argp)
     asm.label("worker")
@@ -3377,11 +3418,11 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.call("sceKernelDelayThread", _i(0x09, ZERO, A0, 3000))
     asm.branch(0x04, ZERO, ZERO, "ticked")
     asm.label("tick_pad")
-    asm.li(A0, DIRECT_PAD + 0x40)
+    asm.li(A0, DIRECT_PAD_TICKER)
     asm.call("sceCtrlReadBufferPositive", _i(0x09, ZERO, A1, 1))
     asm.label("ticked")
-    # The wait's answer goes into the sum the main thread logs.
-    asm.emit(_i(0x23, S1, T0, shared("tick_sum")), _r(T0, V0, T0, 0, 0x21), _i(0x2B, S1, T0, shared("tick_sum")))
+    # The wait's answer and what it left in $t0 go into the sum the main thread logs.
+    asm.emit(_r(V0, T0, V0, 0, 0x21), _i(0x23, S1, T0, shared("tick_sum")), _r(T0, V0, T0, 0, 0x21), _i(0x2B, S1, T0, shared("tick_sum")))
     asm.call("sceKernelGetSystemTimeLow")
     asm.emit(_i(0x23, S1, T0, shared("tick_sum")), _r(T0, V0, T0, 0, 0x21), _i(0x2B, S1, T0, shared("tick_sum")),
              _i(0x23, S1, T1, shared("ticks")), _i(0x09, T1, T1, 1), _i(0x2B, S1, T1, shared("ticks")),
@@ -3451,6 +3492,8 @@ def _direct_run(build_dir: Path, *, frames: int = DIRECT_FRAMES, mode: int = DIR
             [str(executable), "--image", str(image_path), f"0x{BASE:08x}", f"0x{ENTRY:08x}", "none", "none",
              "--sched", "--gui", f"--expect-u32=0x{DIRECT_FRAMES_DONE:08x}:0x{frames:08x}"],
             _savestate_env(**{"SR_DETERMINISTIC_SLICE_US": DIRECT_SLICE_US, "SR_REPLAY_CHECKPOINT_EVERY": "16",
+                              # Presses all through the run, so the pad's history differs from the boot's.
+                              "SR_PADPERIOD": "9", "SR_PADWIDTH": "4",
                               **values}))
 
 
@@ -3488,7 +3531,7 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
             raise RuntimeError(what)
 
     def saved_frame(output: str) -> int:
-        match = re.search(r"^DIRECTSTATE_SAVED frame=(\d+) asked=\d+ bytes=\d+ threads=3 path=", output, re.MULTILINE)
+        match = re.search(r"^DIRECTSTATE_SAVED frame=(\d+) asked=\d+ bytes=\d+ threads=\d+ path=", output, re.MULTILINE)
         need(match is not None and "DIRECTSTATE_REFUSED" not in output, "the saving run saved nothing", output)
         assert match is not None
         return int(match.group(1))
@@ -3580,25 +3623,48 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
             struct.pack_into("<I", payload, innermost + 4, 0x12345678)
             return nkstate.Segment(segment.tag, segment.version, bytes(payload))
 
+        def with_bytes(tag: str, offset: int, value: bytes) -> bytes:
+            """The state with these bytes in one segment and correct hashes: a file somebody made."""
+            segments = []
+            for entry in parsed.segments:
+                payload = entry.payload
+                if entry.tag == tag:
+                    payload = payload[:offset] + value + payload[offset + len(value):]
+                segments.append(nkstate.Segment(entry.tag, entry.version, payload))
+            return rebuilt(segments)
+
+        # GELQ is 64 lists of 80 bytes, a word of 64 bits, then the 64 free slots (hle_ge.c). The GE
+        # segment opens with GeState, whose world matrix cursor is at byte 248 (ge_shared.h).
+        slots = with_bytes("GELQ", 64 * 80 + 8, b"\xff" * 64)
+        cursor = with_bytes("GE  ", 248, struct.pack("<i", -1000))
+
         shutil.copy2(executable, other)
         with other.open("ab") as stream:
             stream.write(b"\0")
+        # (what, the refusal's reason, a text its line holds, settings)
         refusals = [
-            ("another executable", "executable-identity", {"executable": other, "SR_LOADSTATE": str(state)}),
-            ("another runtime build", "runtime-identity",
+            ("another executable", "executable-identity", "", {"executable": other, "SR_LOADSTATE": str(state)}),
+            ("another runtime build", "runtime-identity", "",
              {"SR_LOADSTATE": load("runtime", rebuilt(parsed.segments, runtime="0" * 40))}),
-            ("another CpuState ABI", "abi-version",
+            ("another CpuState ABI", "abi-version", "",
              {"SR_LOADSTATE": load("abi", nkstate.build(parsed.identity, parsed.segments,
                                                         abi_version=parsed.abi_version + 1))}),
-            ("a damaged file", "segment-hash", {"SR_LOADSTATE": load("damaged", bytes(damaged))}),
-            ("a missing segment", "missing-segment",
+            ("a damaged file", "segment-hash", "", {"SR_LOADSTATE": load("damaged", bytes(damaged))}),
+            ("a missing segment", "missing-segment", "GELQ",
              {"SR_LOADSTATE": load("missing", rebuilt([entry for entry in parsed.segments if entry.tag != "GELQ"]))}),
-            ("a point the computing thread's body has not", "segment-payload",
+            ("a point the computing thread's body has not", "segment-payload", "",
              {"SR_LOADSTATE": load("point", rebuilt([with_moved_point(entry, 1) for entry in parsed.segments]))}),
-            ("a wait in an import the thread is not in", "segment-payload",
+            ("a wait in an import the thread is not in", "segment-payload", "",
              {"SR_LOADSTATE": load("import", rebuilt([with_moved_point(entry, 2) for entry in parsed.segments]))}),
-            ("another clock setting", "segment-payload",
+            ("another clock setting", "segment-payload", "SR_DETERMINISTIC_SLICE_US",
              {"SR_LOADSTATE": str(state), "SR_DETERMINISTIC_SLICE_US": "500"}),
+            ("another GE time model", "segment-payload", "SR_GE_TIMING",
+             {"SR_LOADSTATE": str(state), "SR_GE_TIMING": "1"}),
+            ("another drawing switch", "segment-payload", "SR_NO2DZ", {"SR_LOADSTATE": str(state), "SR_NO2DZ": "1"}),
+            ("a free slot past the list table", "segment-payload", "free-list index",
+             {"SR_LOADSTATE": load("slots", slots)}),
+            ("a matrix cursor before its matrix", "segment-payload", "GE register",
+             {"SR_LOADSTATE": load("cursor", cursor)}),
         ]
         # Programs and moments a state cannot hold: (what, settings, the refusal's reason and text).
         holds = [
@@ -3607,16 +3673,19 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
             ("a stalled display list", {"mode": DIRECT_MODE_STALLED_LIST}, "not-quiet", "display list"),
             ("an input script", {"SR_PADSCRIPT": load("pad", b"5 0008 4\n")}, "missing-exporter", "input script"),
             ("an enhanced run", {"SR_ACE": TIMING_ACE_LINE}, "missing-exporter", "Ace Mode"),
+            ("a request past the run's end", {"SR_SAVESTATE_AT": "5000"}, "not-reached", "5000"),
             ("a run that ends first", {"mode": DIRECT_MODE_STALLED_LIST, "frames": 40}, "not-quiet", "the run ended"),
         ]
         try:
-            loads = [pool.submit(_direct_run, build_dir, **{**on, **settings}) for _, _, settings in refusals]
+            loads = [pool.submit(_direct_run, build_dir, **{**on, **settings}) for _, _, _, settings in refusals]
             asking = {**on, "frames": 90, "SR_SAVESTATE_DIR": str(folders["refused"]), "SR_SAVESTATE_AT": "20"}
             saves = [pool.submit(_direct_run, build_dir, **{**asking, **settings}) for _, settings, _, _ in holds]
-            for (what, reason, _), future in zip(refusals, loads, strict=True):
+            for (what, reason, text, _), future in zip(refusals, loads, strict=True):
                 code, out = future.result()
-                need(code == 1 and f"DIRECTSTATE_LOAD_REFUSED reason={reason} " in out and "DISPLAY_SET_MODE" not in out,
-                     f"a load with {what} was not refused as {reason} (exit {code})", out)
+                line = re.search(r"^DIRECTSTATE_LOAD_REFUSED .*$", out, re.MULTILINE)
+                need(code == 1 and line is not None and f"reason={reason} " in line.group(0) and text in line.group(0)
+                     and "DISPLAY_SET_MODE" not in out,
+                     f"a load with {what} was not refused as {reason} naming {text or 'nothing'} (exit {code})", out)
             for (what, _, reason, text), future in zip(holds, saves, strict=True):
                 code, out = future.result()
                 line = re.search(r"^DIRECTSTATE_REFUSED .*$", out, re.MULTILINE)

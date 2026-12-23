@@ -170,6 +170,34 @@ static NkStateStatus walk_load(void *ctx, const uint8_t *payload, size_t len, ch
     return NKSTATE_SEGMENT_PAYLOAD;
 }
 
+/* The settings that decide what a held import does or draws, beside the clock's own, which the
+ * scheduler's walk holds: a state goes on under the ones it was made with. Host input is not one:
+ * the pad after a load is whatever the loaded run's keys, pad or SR_PAD pulse give. */
+static const struct {
+    const char *name;
+    int only_one;   /* on only when exactly "1"; otherwise on whenever it is set */
+} k_settings[] = {
+    {"SR_GE_TIMING", 1},      /* when lists complete */
+    {"SR_NO2DZ", 0},          /* the software GE's bisecting switches: what it draws into VRAM */
+    {"SR_NOATEST", 0},
+    {"SR_NOBILINEAR", 0},
+    {"SR_NOCULL", 0},
+    {"SR_NOFOG", 0},
+    {"SR_NOLIGHT", 0},
+};
+
+static void settings_walk(SrStateIo *io) {
+    for (size_t i = 0; i < sizeof k_settings / sizeof k_settings[0]; i++) {
+        const char *value = getenv(k_settings[i].name);
+        const uint8_t here = value != NULL && (!k_settings[i].only_one || strcmp(value, "1") == 0);
+        uint8_t held = here;
+        SR_STATE_FIELD(io, held);
+        if (!io->failed && held != here)
+            sr_state_fail(io, "%s is %s, the state's is %s", k_settings[i].name, here ? "on" : "off",
+                          held ? "on" : "off");
+    }
+}
+
 /* The registers: the live file, which an interrupt taken while no thread runs starts from, as
  * uid 0, then each thread's. The scheduler's segment is loaded first, so the threads exist. */
 static uint32_t cpu_list(NkStateThread *list) {
@@ -275,6 +303,7 @@ static NkStateStatus frames_load(void *ctx, const uint8_t *payload, size_t len, 
     return status;
 }
 
+static Walk s_settings_walk = {settings_walk};
 static Walk s_sched_walk = {sched_state_walk};
 static Walk s_kernel_walk = {hle_kernel_state_walk};
 static Walk s_ctrl_walk = {hle_ctrl_state_walk};
@@ -282,8 +311,9 @@ static Walk s_display_walk = {hle_display_state_walk};
 static Walk s_ge_walk = {ge_state_walk};
 static Walk s_ge_list_walk = {hle_ge_state_walk};
 
-/* In load order: the registers and frames need the threads, the frames need guest memory. */
+/* In load order: the settings first, then the registers and frames need the threads, the frames need guest memory. */
 static const NkStateExporter k_exporters[] = {
+    {"SETT", "settings", 1u, walk_save, walk_load, &s_settings_walk},
     {"SCHD", "scheduler", 1u, walk_save, walk_load, &s_sched_walk},
     {"CPU ", "registers", 1u, cpu_save, cpu_load, NULL},
     {NKSTATE_PAGES_TAG, "guest memory", NKSTATE_PAGES_VERSION, pages_save, pages_load, NULL},
@@ -300,6 +330,7 @@ static const NkStateExporter k_exporters[] = {
 
 static int s_pending;              /* a state was asked for and not taken yet */
 static uint32_t s_asked_vcount;
+static int s_ran;                  /* the scheduler has made a pass: the guest was started */
 
 static void save_refused(const char *reason, const char *detail) {
     s_pending = 0;
@@ -374,6 +405,7 @@ static void save_at_point(void) {
 
 static void state_point(void) {
     const uint32_t vcount = sr_display_vcount();
+    s_ran = 1;
     if (sr_direct_state_asked(vcount) && !s_pending) {
         s_pending = 1;
         s_asked_vcount = vcount;
@@ -381,9 +413,15 @@ static void state_point(void) {
     if (s_pending) save_at_point();
 }
 
-/* The run ends with a request still waiting for its point: say so, never leave it silent. */
+/* The run ends with a request still waiting for its point, or before the VBLANK of one: say so,
+ * never leave it silent. */
 static void state_exit(void) {
+    char detail[96];
     if (s_pending) save_refused(nkstate_status_name(NKSTATE_NOT_QUIET), "the run ended before a state could be taken");
+    const uint32_t unreached = sr_direct_state_unreached();
+    if (!s_ran || unreached == 0u) return;
+    snprintf(detail, sizeof detail, "the run ended before frame %" PRIu32 ", which SR_SAVESTATE_AT asks for", unreached);
+    save_refused("not-reached", detail);
 }
 
 /* ---- loading ------------------------------------------------------------------------------------ */
