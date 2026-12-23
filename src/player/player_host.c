@@ -409,8 +409,10 @@ static jbyteArray player_host_bytes(JNIEnv *env, const char *text) {
 
 bool player_host_save_copy(PlayerSaveOperation operation, const PlayerSaveCopy *copy,
                            PlayerSaveCopyResult *result) {
+    /* With no answer from the launcher, a copy that had begun may have left its folder. */
     memset(result, 0, sizeof(*result));
-    result->end = PLAYER_SAVE_COPY_UNAVAILABLE;
+    result->end = operation == PLAYER_SAVE_OPEN ? PLAYER_SAVE_COPY_UNAVAILABLE : PLAYER_SAVE_COPY_STOPPED;
+    (void)snprintf(result->folder, sizeof(result->folder), "%s", copy->folder);
 #if defined(__ANDROID__)
     /* LauncherActivity.SaveCopy's words; "folder", "write" and "compare" are the step it failed in. */
     static const struct { const char *word; PlayerSaveCopyEnd end; } ends[] = {
@@ -441,7 +443,7 @@ bool player_host_save_copy(PlayerSaveOperation operation, const PlayerSaveCopy *
             for (size_t i = 0; words[0] && i < sizeof(ends) / sizeof(ends[0]); ++i) {
                 if (strcmp(words[0], ends[i].word) == 0) result->end = ends[i].end;
             }
-            if (words[1]) (void)snprintf(result->folder, sizeof(result->folder), "%s", words[1]);
+            if (words[0]) (void)snprintf(result->folder, sizeof(result->folder), "%s", words[1] ? words[1] : "");
             if (words[2]) (void)snprintf(result->other, sizeof(result->other), "%s", words[2]);
             for (size_t i = 0; i < 3u; ++i) free(words[i]);
         }
@@ -450,8 +452,6 @@ bool player_host_save_copy(PlayerSaveOperation operation, const PlayerSaveCopy *
     (*env)->PopLocalFrame(env, NULL);
     return over;
 #else
-    (void)operation;
-    (void)copy;
     return true;
 #endif
 }
