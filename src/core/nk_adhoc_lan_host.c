@@ -34,7 +34,7 @@
  *   - CHAT is read and dropped: the project's client shows no chat, so the host relays none.
  *   - The idle timeout runs on the host's own clock, which advances at most LAN_HOST_CLOCK_STEP_MS
  *     per pump: a host that stalls (a paused game, a slow frame) does not count the stall as its
- *     peers' silence.
+ *     peers' silence, and what they sent meanwhile is no flood.
  *   - Left out: the product-code overrides (game_product_override), the status log and the
  *     shutdown chat message.
  *
@@ -235,6 +235,8 @@ typedef struct Link {
     uint64_t win_ms;
     uint32_t win_frames;
     uint64_t win_bytes;
+    uint64_t late_frames; /* over the limits, but excused: what fits in the host's pauses (#5664) */
+    uint64_t late_bytes;
     int eof;
     int closing;   /* 0, or 1 + a WHY_ reason */
     int drain;     /* 0, or 1 + a WHY_ reason: closes once what is queued to it is sent */
@@ -316,6 +318,7 @@ struct NkLanHost {
     uint64_t rx_moved;    /* bytes moved inside receive buffers since start */
 #ifdef NK_LAN_HOST_TEST_HOOKS
     uint64_t ptp_bytes_queued;
+    uint64_t paused_ms;   /* added to the real clock by nk_lan_host_pause_for_test */
 #endif
     NkLanHostStats st;
     uint32_t logged[WHY_COUNT];
@@ -572,7 +575,15 @@ static void link_flush(Link *l, uint64_t now) {
     }
 }
 
-/* One packet, frame or block toward the per-second limits; false once over either. */
+/* The host did not read for missed_ms: what the peer sent then arrives at once, so the limits for
+ * that time are excused. A connection never passes more than its limits times the real time. */
+static void link_excuse(Link *l, uint64_t missed_ms, uint32_t frames_limit, uint64_t bytes_limit) {
+    l->late_frames += missed_ms * frames_limit / 1000u;
+    l->late_bytes += missed_ms * bytes_limit / 1000u;
+}
+
+/* One packet, frame or block toward the per-second limits; false once over either, with nothing
+ * excused left. */
 static bool link_rate_ok(Link *l, uint64_t now, uint32_t frames_limit, uint64_t bytes_limit,
                          size_t bytes) {
     if (now - l->win_ms >= 1000u) {
@@ -582,6 +593,16 @@ static bool link_rate_ok(Link *l, uint64_t now, uint32_t frames_limit, uint64_t 
     }
     l->win_frames++;
     l->win_bytes += bytes;
+    if (l->win_frames > frames_limit && l->late_frames > 0u) {
+        l->win_frames--;
+        l->late_frames--;
+    }
+    if (l->win_bytes > bytes_limit) {
+        const uint64_t over = l->win_bytes - bytes_limit;
+        const uint64_t excused = over < l->late_bytes ? over : l->late_bytes;
+        l->win_bytes -= excused;
+        l->late_bytes -= excused;
+    }
     return l->win_frames <= frames_limit && l->win_bytes <= bytes_limit;
 }
 
@@ -1493,9 +1514,13 @@ void nk_lan_host_stop(NkLanHost *h) {
 
 void nk_lan_host_pump(NkLanHost *h) {
     if (!h) return;
-    const uint64_t real = host_now_ms();
+    uint64_t real = host_now_ms();
+#ifdef NK_LAN_HOST_TEST_HOOKS
+    real += h->paused_ms;
+#endif
     uint64_t step = real >= h->last_real_ms ? real - h->last_real_ms : 0u;
-    if (step > LAN_HOST_CLOCK_STEP_MS) step = LAN_HOST_CLOCK_STEP_MS;
+    const uint64_t missed = step > LAN_HOST_CLOCK_STEP_MS ? step - LAN_HOST_CLOCK_STEP_MS : 0u;
+    step -= missed;
     h->last_real_ms = real;
     h->clock_ms += step;
     const uint64_t now = h->clock_ms;
@@ -1509,6 +1534,16 @@ void nk_lan_host_pump(NkLanHost *h) {
 
     accept_lobby(h, now);
     accept_data(h, now);
+    if (missed > 0u) {
+        /* The connections just accepted too: they may have waited, and sent, since the pause began.
+         * The lobby has no limit in bytes. */
+        for (unsigned i = 0u; i < NK_LAN_HOST_MAX_LOBBY; i++)
+            if (h->players[i].state != LOBBY_FREE)
+                link_excuse(&h->players[i].link, missed, h->lim.lobby_packets_per_s, 0u);
+        for (unsigned i = 0u; i < NK_LAN_HOST_MAX_DATA; i++)
+            if (h->data[i].state != DATA_FREE)
+                link_excuse(&h->data[i].link, missed, h->lim.data_frames_per_s, h->lim.data_bytes_per_s);
+    }
     for (unsigned i = 0u; i < NK_LAN_HOST_MAX_LOBBY; i++) {
         Player *p = &h->players[i];
         if (p->state == LOBBY_FREE) continue;
@@ -1563,6 +1598,10 @@ void nk_lan_host_work_for_test(const NkLanHost *h, NkLanHostWorkForTest *out) {
 bool nk_lan_host_stream_input_done_for_test(size_t buffered, size_t needed) {
     const Link l = {.rx_off = 8u, .rx_len = 8u + buffered, .rx_need = needed};
     return stream_input_done(&l);
+}
+
+void nk_lan_host_pause_for_test(NkLanHost *h, uint32_t ms) {
+    if (h) h->paused_ms += ms;
 }
 #endif
 

@@ -74,6 +74,7 @@ typedef struct NkLanHostLimits {
     uint32_t slow_ms;           /* [10000] a peer that reads none of the bytes queued to it for
                                  * this long is disconnected */
     uint32_t ptp_accept_ms;     /* [10000] a PTP connect not accepted in this time is refused */
+    /* The rates also allow, once, what fits in the time the host itself did not read (a pause). */
     uint32_t lobby_packets_per_s; /* [256] */
     uint32_t data_frames_per_s;   /* [4096] PDP datagrams or PTP blocks, per connection */
     uint32_t data_bytes_per_s;    /* [8 MiB] per connection */
@@ -167,6 +168,8 @@ typedef struct NkLanHostWorkForTest {
 } NkLanHostWorkForTest;
 void nk_lan_host_work_for_test(const NkLanHost *host, NkLanHostWorkForTest *out);
 bool nk_lan_host_stream_input_done_for_test(size_t buffered, size_t needed);
+/* Tests only: the next pump finds that `ms` more passed since the last one, as after a pause. */
+void nk_lan_host_pause_for_test(NkLanHost *host, uint32_t ms);
 #endif
 
 #ifdef __cplusplus

@@ -545,7 +545,8 @@ client already speaks, so the same client serves Local play and Online play.
   connections, queued bytes and rates, handshake, idle and slow-reader timeouts, and no path from a packet to a
   file, a host call, guest memory or an outbound connection.
 - **Pauses.** The host is pumped with the game's own ad hoc threads, and its clock advances at most 250 ms a pump,
-  so while the hosting game is paused the room waits and nobody is timed out for it. A joining player whose game
+  so while the hosting game is paused the room waits and nobody is timed out for it. What the others send meanwhile
+  is read when it resumes, and is not counted as a flood. A joining player whose game
   stays paused longer than the idle limit (15 seconds) leaves the room, as a PSP that stops answering does.
 - **Unencrypted.** The traffic is plain TCP: devices on the network can read it, and any program that speaks this
   protocol can join the room. The card says so.

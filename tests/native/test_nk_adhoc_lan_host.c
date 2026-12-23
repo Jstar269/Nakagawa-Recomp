@@ -829,6 +829,122 @@ static void test_idle_timeout_and_stalled_host(void) {
     rig_stop(&r);
 }
 
+/* Port 0x5000 of B sends datagram `n` of a run to port 0x5000 of A: the number, low byte first. */
+enum { BACKLOG_FRAME = NK_RELAY_PDP_HEADER_SIZE + 2 };
+static void backlog_build(uint8_t *out, unsigned count) {
+    for (unsigned i = 0u; i < count; i++) {
+        uint8_t *f = out + i * BACKLOG_FRAME;
+        (void)nk_relay_pdp_header(f, MAC_A, 0x5000u, 2u);
+        f[BACKLOG_FRAME - 2] = (uint8_t)i;
+        f[BACKLOG_FRAME - 1] = (uint8_t)(i >> 8);
+    }
+}
+
+/* Sends what the socket takes now, without pumping the host. */
+static void backlog_send(Raw *x, const uint8_t *data, size_t size, size_t *sent) {
+    while (*sent < size) {
+#ifdef _WIN32
+        const int n = send(x->fd, (const char *)data + *sent, (int)(size - *sent), TSND);
+#else
+        const ssize_t n = send(x->fd, data + *sent, size - *sent, TSND);
+#endif
+        if (n <= 0) return;
+        *sent += (size_t)n;
+    }
+}
+
+/* The hosting game is paused for three minutes while B goes on sending 60 datagrams a second and a
+ * PING every 5 s. What piled up reaches the host at once, far over the limit of 4096 a second, and
+ * B stays connected (#5664). With opened_in_pause, B opens its socket during the pause too. */
+static void test_backlog_after_a_pause(bool opened_in_pause) {
+    enum { PAUSE_S = 180, COUNT = 60 * PAUSE_S };
+    const char *what = opened_in_pause ? "a socket opened in the host's pause" : "a socket open before the host's pause";
+    static uint8_t backlog[COUNT * BACKLOG_FRAME];
+    Raw a = {.fd = T_INV}, b = {.fd = T_INV}, pa = {.fd = T_INV}, pb = {.fd = T_INV};
+    Rig r;
+    if (!rig_start(&r, NULL)) return;
+    CHECK(raw_login(&r, &a, MAC_A, "Host", PRODUCT, 0u) && raw_login(&r, &b, MAC_B, "Joiner", PRODUCT, 0u),
+          "%s: both log in", what);
+    raw_data(&r, &pa, NK_RELAY_INIT_PDP, MAC_A, 0x5000u, NULL, 0u, 0u, 0);
+    /* A datagram A sends to its own socket comes back once that socket is A's. */
+    CHECK(raw_pdp_send(&r, &pa, MAC_A, 0x5000u, "a", 1u), "%s: A sends to itself", what);
+    SPIN_UNTIL(&r, raw_has(&pa, NK_RELAY_PDP_HEADER_SIZE + 1u), 2000u);
+    raw_consume(&pa, pa.in_len);
+    if (!opened_in_pause) {
+        raw_data(&r, &pb, NK_RELAY_INIT_PDP, MAC_B, 0x5000u, NULL, 0u, 0u, 0);
+        CHECK(raw_pdp_send(&r, &pb, MAC_A, 0x5000u, "b", 1u), "%s: B sends before the pause", what);
+        SPIN_UNTIL(&r, raw_has(&pa, NK_RELAY_PDP_HEADER_SIZE + 1u), 2000u);
+        raw_consume(&pa, pa.in_len);
+    }
+
+    /* The pause: nothing pumps the host. */
+    const NkLanHostStats before = stats(&r);
+    uint8_t pings[PAUSE_S / 5];
+    memset(pings, NK_LOBBY_PING, sizeof pings);
+    (void)raw_send(&r, &b, pings, sizeof pings);
+    if (opened_in_pause) raw_data(&r, &pb, NK_RELAY_INIT_PDP, MAC_B, 0x5000u, NULL, 0u, 0u, 0);
+    backlog_build(backlog, COUNT);
+    size_t sent = 0u;
+    backlog_send(&pb, backlog, sizeof backlog, &sent);
+    nk_lan_host_pause_for_test(r.h, PAUSE_S * 1000u);
+
+    /* The host resumes. What the system could not hold follows as the host reads; A reads too. */
+    uint32_t handled = 0u;
+    const uint64_t end = test_now_ms() + 5000u;
+    while (handled < COUNT && !raw_closed(&pb) && test_now_ms() < end) {
+        nk_lan_host_pump(r.h);
+        backlog_send(&pb, backlog, sizeof backlog, &sent);
+        raw_poll(&pa);
+        raw_consume(&pa, pa.in_len);
+        const NkLanHostStats now = stats(&r);
+        handled = now.pdp_delivered + now.pdp_dropped_full + now.pdp_no_receiver -
+                  (before.pdp_delivered + before.pdp_dropped_full + before.pdp_no_receiver);
+    }
+    CHECK(handled == COUNT, "%s: the host takes all %u datagrams (%u)", what, (unsigned)COUNT, (unsigned)handled);
+    CHECK(stats(&r).closed_flood == 0u && !raw_closed(&pb), "%s: B is not cut off as a flood", what);
+    CHECK(stats(&r).players == 2u && !raw_closed(&b), "%s: B stays in the room", what);
+
+    /* And B's socket still works. */
+    const uint32_t delivered = stats(&r).pdp_delivered;
+    CHECK(raw_pdp_send(&r, &pb, MAC_A, 0x5000u, "z", 1u), "%s: B sends again", what);
+    SPIN_UNTIL(&r, stats(&r).pdp_delivered > delivered, 2000u);
+    CHECK(stats(&r).pdp_delivered == delivered + 1u, "%s: and reaches A", what);
+    raw_close(&pb);
+    raw_close(&pa);
+    raw_close(&b);
+    raw_close(&a);
+    rig_stop(&r);
+}
+
+/* A pause excuses only what its length allows: 100 seconds at 50 datagrams a second is 5000, so
+ * 6000 at once are a flood. */
+static void test_flood_after_a_pause(void) {
+    enum { COUNT = 6000 };
+    static uint8_t burst[COUNT * BACKLOG_FRAME];
+    NkLanHostLimits lim;
+    memset(&lim, 0, sizeof lim);
+    lim.data_frames_per_s = 50u;
+    Raw b = {.fd = T_INV}, pb = {.fd = T_INV};
+    Rig r;
+    if (!rig_start(&r, &lim)) return;
+    CHECK(raw_login(&r, &b, MAC_B, "Joiner", PRODUCT, 0u), "a flood after a pause: B logs in");
+    raw_data(&r, &pb, NK_RELAY_INIT_PDP, MAC_B, 0x5000u, NULL, 0u, 0u, 0);
+    backlog_build(burst, COUNT);
+    size_t sent = 0u;
+    nk_lan_host_pause_for_test(r.h, 100000u);
+    const uint64_t end = test_now_ms() + 5000u;
+    while (stats(&r).closed_flood == 0u && stats(&r).pdp_no_receiver < COUNT && test_now_ms() < end) {
+        backlog_send(&pb, burst, sizeof burst, &sent);
+        nk_lan_host_pump(r.h);
+    }
+    CHECK(stats(&r).closed_flood == 1u && stats(&r).pdp_no_receiver >= 4900u,
+          "a flood after a pause: B is cut off, after what the pause excuses (%u datagrams)",
+          (unsigned)stats(&r).pdp_no_receiver);
+    raw_close(&pb);
+    raw_close(&b);
+    rig_stop(&r);
+}
+
 /* ---- hostile lobby input ------------------------------------------------------------------- */
 
 static bool closed_after(Rig *r, Raw *x, const void *bytes, size_t n) {
@@ -2137,6 +2253,9 @@ int main(void) {
     test_ptp_send_then_close();
     test_four_real_clients();
     test_idle_timeout_and_stalled_host();
+    test_backlog_after_a_pause(false);
+    test_backlog_after_a_pause(true);
+    test_flood_after_a_pause();
     test_hostile_lobby();
     test_slow_lobby_reader();
     test_hostile_data();
