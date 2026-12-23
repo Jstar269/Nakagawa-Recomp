@@ -196,6 +196,7 @@ extern uint32_t sr_hle_test_unload_module(CpuState *s);
 extern uint32_t sr_hle_test_register_module(const char *path, uint32_t module_start, uint32_t module_stop);
 extern int sr_hle_test_set_module_image(uint32_t uid, uint32_t base, uint32_t end, uint32_t gp);
 extern void sr_hle_test_module_reset(void);
+extern int partition_block_record_free(void);
 /* Test-build-only: drop the virtual system registry and its handles, as a new process starts. */
 extern void sr_hle_test_sysreg_reset(void);
 extern uint32_t sr_hle_test_started_export(uint32_t nid);
@@ -60540,6 +60541,105 @@ static void test_memory_blocks_past_256_live(void) {
     sr_hle_test_partition_reset();
 }
 
+static uint32_t partition_alloc_call(uint32_t type, uint32_t size, uint32_t addr) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = 2u; cpu.r[6] = type; cpu.r[7] = size; cpu.r[8] = addr;
+    return sr_syscall(&cpu, 0x237dbd4fu);   /* sceKernelAllocPartitionMemory */
+}
+
+static uint32_t partition_free_call(uint32_t uid) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = uid;
+    return sr_syscall(&cpu, 0xb6d61d02u);   /* sceKernelFreePartitionMemory */
+}
+
+/* The free-range table full (#4638): a free or a placement that needs one more range stops the run
+ * by name. Before, the freed range was dropped for the rest of the run, a fixed or High request
+ * was refused with 0x800200D9 although memory was free, and a Low request skipped the range a PSP
+ * gives it. Free ranges are separated by live blocks or thread stacks, so more ranges than blocks
+ * need stacks between them. From the bottom: three packed blocks, a range that starts 0x80 into its
+ * slot, 4089 one-slot gaps, then a fixed block at the top of user RAM, whose skipped gap goes back as
+ * the pieces around five live stacks: 4095 blocks and 4096 ranges, the last ending 0x80 into a slot.
+ *
+ * MUTANT: free_list_insert_sorted only logs -- the free of the packed middle block counts no stop. */
+static void test_partition_free_range_table_full(void) {
+    extern void sr_hle_test_partition_reset(void);
+    extern uint32_t sr_hle_test_partition_heap_ptr(void);
+    extern int sr_hle_test_partition_free_block_count(void);
+    enum { NGAPS = 4089, NSTACKS = 10, STACK = 0x8000 };
+    uint32_t stacks[NSTACKS], packed[3], gap_uid = 0u;
+    reset_fixture();
+    s_fixture_loaded_end = 0x08a00000u;   /* a main image in user RAM, as a game's is */
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    uint32_t at = sr_hle_test_partition_heap_ptr();
+
+    /* Ten stacks down from the top; every other one goes away, the topmost first. */
+    int ok = 1;
+    for (int i = 0; i < NSTACKS; i++) {
+        stacks[i] = sched_create_thread(0x2000u, 32, STACK);
+        if (!stacks[i]) ok = 0;
+    }
+    CpuState cpu;
+    for (int i = 0; i < NSTACKS; i += 2) {
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = stacks[i];
+        if (sr_syscall(&cpu, NID_SCE_KERNEL_DELETE_THREAD) != 0u) ok = 0;
+    }
+    for (int i = 0; i < 3; i++, at += 0x100u) {
+        packed[i] = partition_alloc_call(0u, 0x100u, 0u);
+        if (packed[i] >= 0x80000000u) ok = 0;
+    }
+    if (partition_alloc_call(2u, 0x100u, at + 0x400u) >= 0x80000000u ||
+        partition_alloc_call(2u, 0x80u, at) >= 0x80000000u)
+        ok = 0;
+    at += 0x500u;
+    for (int i = 0; i < NGAPS; i++, at += 0x200u) {
+        const uint32_t uid = partition_alloc_call(2u, 0x100u, at + 0x100u);
+        if (uid >= 0x80000000u) ok = 0;
+        if (i == NGAPS / 2) gap_uid = uid;
+    }
+    const uint32_t top_hole = SR_STACK_ARENA_CEIL - STACK;
+    if (partition_alloc_call(2u, STACK - 0x1080u, top_hole + 0x1080u) >= 0x80000000u) ok = 0;
+    expect(ok && sr_hle_test_partition_free_block_count() == 4096 && partition_block_record_free(),
+           "free ranges: 4096 free ranges are live with a block record to spare");
+
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    (void)partition_alloc_call(2u, 0x100u, SR_STACK_ARENA_CEIL - 3u * STACK + 0x1000u);
+    expect(sr_hle_test_unmodelled_stops() == stops + 1u,
+           "free ranges: a fixed block inside a free range stops by name when the table is full");
+    (void)partition_alloc_call(1u, 0x100u, 0u);
+    expect(sr_hle_test_unmodelled_stops() == stops + 2u,
+           "free ranges: a High block that splits a free range stops by name when the table is full");
+    (void)partition_alloc_call(0u, 0x200u, 0u);
+    expect(sr_hle_test_unmodelled_stops() == stops + 3u,
+           "free ranges: a Low block that splits a free range stops by name when the table is full");
+    rt_capture_begin();
+    (void)partition_free_call(packed[1]);
+    const char *out = rt_capture_end();
+    expect(sr_hle_test_unmodelled_stops() == stops + 4u &&
+               strstr(out, "UNSUPPORTED_IMPORT: sceKernelFreePartitionMemory with 4096 free ranges in "
+                           "the user partition") != NULL,
+           "free ranges: a free that needs one more range stops by name instead of losing the memory");
+
+    /* A free that joins its neighbours needs no new range, and the one it gives back is usable. */
+    expect(partition_free_call(gap_uid) == 0u && sr_hle_test_partition_free_block_count() == 4095 &&
+               partition_alloc_call(0u, 0x200u, 0u) < 0x80000000u &&
+               sr_hle_test_partition_free_block_count() == 4096 &&
+               sr_hle_test_unmodelled_stops() == stops + 4u,
+           "free ranges: with one range to spare the same Low block is placed and nothing stops");
+
+    for (int i = 1; i < NSTACKS; i += 2) {
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = stacks[i];
+        (void)sr_syscall(&cpu, NID_SCE_KERNEL_DELETE_THREAD);
+    }
+    s_fixture_loaded_end = FIXTURE_LOW_RAM(0x00400000u);
+    sr_hle_test_partition_reset();
+}
+
 /* The free sizes count live blocks only (#4728): pspautotests tests/sysmem/freesize.expected at
  * 49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP, line by line. Eight 0x8000-byte Low
  * blocks lower both sizes by 262144; freeing the sixth raises the total by its 0x8000 and leaves the
@@ -84836,6 +84936,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_td23_guest_pointer_validation();
     test_kernel_import_sweep_memory_blocks_and_sdk_alias();
     test_memory_blocks_past_256_live();
+    test_partition_free_range_table_full();
     test_free_sizes_follow_live_blocks();
     test_memory_block_high_in_low_based_partition();
     test_td28_partition_free_reuse();
