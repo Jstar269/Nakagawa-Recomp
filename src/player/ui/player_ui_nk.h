@@ -1080,7 +1080,7 @@ typedef struct {
     bool update_data_portable;      /* update_data_folder is this copy's portable data folder */
     const char *update_error_title;
     const char *update_error_message;
-    bool update_distrusted;   /* the failure says not to download the release by hand: no release page */
+    bool update_distrusted;   /* this release was refused (player_update_release_refused): no release page */
     /* Problem report (VIEW_PROBLEM_REPORT): the files it would hold, then where it went */
     PlayerUiReportStep report_step;
     const char *report_lines[PLAYER_UI_REPORT_LINES];   /* "name  (size)" */
@@ -2009,7 +2009,7 @@ typedef struct {
     size_t chosen;              /* the account Add to Steam writes to */
     const char *command;        /* what the shortcut starts: "nakagawa_player.exe --launch-title=..." */
     bool portable;              /* the shortcut breaks if this folder moves */
-    bool achievements;          /* this PC can have achievements, which need Play (#5660) */
+    bool achievements;          /* the game can have achievements here, with Play (#5660) */
     const char *blocked;        /* why nothing can be added, or NULL */
     const char *status;         /* what the last Add to Steam did, or NULL */
     PlayerUiNoteKind status_kind;
@@ -2345,6 +2345,9 @@ void player_ui_nk_test_fail_presents(unsigned count);
 #endif
 bool player_ui_nk_handle_event(PlayerUiNk *player,
                                const union SDL_Event *event);
+/* A pad button pressed while the Controls page is open, where a pad's buttons are tried: as
+   player_ui_nk_handle_event, but it changes no section, opens no Settings and goes nowhere back. */
+bool player_ui_nk_try_pad_button(PlayerUiNk *player, const union SDL_Event *event);
 /* A pad was opened (connected) or went away: the prompt glyphs and the top
    bar's input chip follow it. `which` is the SDL joystick id. NULL player is a
    no-op. */

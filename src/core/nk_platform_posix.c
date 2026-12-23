@@ -505,7 +505,8 @@ bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn sk
 }
 
 bool nk_platform_sync_file(FILE *f) {
-    if (!f || fflush(f) != 0) return false;
+    /* A flush that failed before this one emptied the buffer, so only ferror still knows of it. */
+    if (!f || fflush(f) != 0 || ferror(f)) return false;
     int fd = fileno(f);
     if (fd < 0) return false;
     return fsync(fd) == 0;
@@ -1326,6 +1327,12 @@ bool nk_platform_file_write_time(FILE *file, NkFileWriteTime *out) {
     *out = (NkFileWriteTime){st.st_mtim.tv_sec, (uint32_t)st.st_mtim.tv_nsec};
 #endif
     return true;
+}
+
+bool nk_platform_set_file_write_time(FILE *file, NkFileWriteTime when) {
+    const struct timespec times[2] = {
+        {0, UTIME_OMIT}, {(time_t)when.seconds, (long)when.nanoseconds}};
+    return file && fflush(file) == 0 && futimens(fileno(file), times) == 0;
 }
 
 FILE *nk_platform_open_read_deny_writes(const char *path, bool *opened_shared) {

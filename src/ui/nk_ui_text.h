@@ -1182,6 +1182,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_CONTROLLER_FINISH "Finish"
 #define NK_UI_EN_CONTROLLER_FRAME_RATE_KEY_HINT "F3 shows the frame rate."
 #define NK_UI_EN_CONTROLLER_GLOBAL_MAPPING "global mapping"
+#define NK_UI_EN_CONTROLLER_HOLD_TO_GO_BACK "Hold to go back"
 #define NK_UI_EN_CONTROLLER_INCREASE "+"
 #define NK_UI_EN_CONTROLLER_INVERT_LEFT_AND_RIGHT "Invert left and right"
 #define NK_UI_EN_CONTROLLER_INVERT_UP_AND_DOWN "Invert up and down"
