@@ -839,7 +839,8 @@ else()
     target_link_libraries(test_update_check PRIVATE ${CMAKE_DL_LIBS})
 endif()
 add_test(NAME update_check_test COMMAND test_update_check)
-# Exit 77: a case could not run on this host (run as root, a download that cannot be deleted).
+# Exit 77: every other case passed, but one could not run here: the undeletable download as root on
+# Linux, or the link case where Windows makes no junction.
 set_tests_properties(update_check_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} SKIP_RETURN_CODE 77)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_compile_definitions(test_update_check PRIVATE NK_TEST_CURL_ORIGIN)
@@ -994,6 +995,8 @@ add_executable(test_portable_mode
 target_include_directories(test_portable_mode PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
 target_link_libraries(test_portable_mode PRIVATE nakagawa_core)
 add_test(NAME portable_mode_test COMMAND test_portable_mode)
+# Exit 77: every other case passed, but Windows could not make the too-long folder.
+set_tests_properties(portable_mode_test PROPERTIES SKIP_RETURN_CODE 77)
 
 add_executable(test_data_migrate
     tests/native/test_data_migrate.c
