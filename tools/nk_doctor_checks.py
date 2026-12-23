@@ -1392,7 +1392,7 @@ def linux_vulkan_gaps(environ: Mapping[str, str], *,
 
 
 def linux_system_read_only(path: str = "/usr") -> bool:
-    """Whether no one can write to this system's own files, so its packages cannot be added.
+    """Whether no one can write to this system's own files, so the usual package install fails.
 
     The same two questions as nk_platform_folder_is_read_only (src/core/nk_platform_posix.c):
     the mount's read-only flag, and access(2)'s EROFS for a read-only btrfs subvolume, which
@@ -1422,7 +1422,7 @@ def linux_build_library_gaps(
     Without them the build used to run for minutes and stop in the compiler with no name
     the player could show. The message names each missing piece and what provides it, or,
     when the Vulkan check could give no answer, why (a check with no answer never passes).
-    Where the system's own files are read-only its packages cannot be added, so the message
+    Where the system's own files are read-only the usual package install fails, so the message
     names the container route instead (#4057).
 
     The package planner (tools/title_codegen_plan.py --check-build-libraries) asks this as
