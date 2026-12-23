@@ -6186,13 +6186,12 @@ static void memstick_changed_mark(const char *saves, const NkMemstickPaths *path
 /* #5572: the move stopped between the stick's rename and its record, and an older Nakagawa saved
    before the next start. That start finishes the move, the stick keeps the moved save, and the
    later one is found for Bring In. A stick that differs from the plan is still refused. */
-static void test_memstick_stopped_promotion_with_a_later_save(const char *base) {
-    puts("[LAUNCH_TEST] A move stopped after the rename finishes, with a later save in the old folder");
+static void memstick_stopped_promotion(const char *base, const char *folder, bool also_new_folder) {
     const uint32_t saved = 1764000000u, promoted = 1765000000u, later = 1765800000u;
     const char *slot = "TEST02151";
     char saves[NK_MAX_PATH], old_file[NK_MAX_PATH], path[NK_MAX_PATH], error[512];
     char occupied[NK_MAX_PATH], marker[NK_MAX_PATH], stick_file[NK_MAX_PATH], aside[NK_MAX_PATH];
-    memstick_fixture_path(saves, base, "memstick-stopped-promotion");
+    memstick_fixture_path(saves, base, folder);
     memstick_fixture_path(path, saves, "TEST02151/PSP/SAVEDATA/ALPHA00001");
     assert(nk_platform_mkdir_p(path));
     memstick_fixture_path(old_file, path, "DATA.BIN");
@@ -6231,11 +6230,13 @@ static void test_memstick_stopped_promotion_with_a_later_save(const char *base) 
            NK_MEMSTICK_SHARED_REFUSED);
     assert(strstr(error, "MIGRATION_DESTINATION_CONFLICT"));
     write_file_utf8(stick_file, "moved save");
-    /* A game the older player saved for the first time since: Bring In offers it later. */
-    memstick_fixture_path(path, saves, "TEST02150/PSP/SAVEDATA/GAMMA00001");
-    assert(nk_platform_mkdir_p(path));
-    memstick_fixture_path(aside, path, "DATA.BIN");
-    memstick_write_aged_file(aside, "first save of another game", later);
+    if (also_new_folder) {
+        /* A game the older player saved for the first time since: Bring In offers it later. */
+        memstick_fixture_path(path, saves, "TEST02150/PSP/SAVEDATA/GAMMA00001");
+        assert(nk_platform_mkdir_p(path));
+        memstick_fixture_path(aside, path, "DATA.BIN");
+        memstick_write_aged_file(aside, "first save of another game", later);
+    }
     /* That new folder does not hide one that can't be read: a file where a folder was. */
     memstick_fixture_path(path, saves, "TEST02152");
     memstick_fixture_path(aside, saves, "fixture-second-folder");
@@ -6258,13 +6259,21 @@ static void test_memstick_stopped_promotion_with_a_later_save(const char *base) 
     assert(memstick_changed_find(saves, &entry, &current) == 1u && !current);
     assert(!strcmp(entry.slot, slot) && !strcmp(entry.name, "ALPHA00001") &&
            entry.saved_at == (int64_t)later && entry.count == 1u);
-    /* Bring In offers both later saves, the one in the folder that is new since included. */
+    /* Bring In offers each later save, one in a folder that is new since included. */
     NkMemstickPlanUnit offer;
     assert(nk_memstick_savedata_bring_in_offer(saves, slot, &offer) == NK_MEMSTICK_COLLISION_COPIED);
     assert(!strcmp(offer.name, "ALPHA00001"));
+    if (!also_new_folder) return;
     assert(nk_memstick_savedata_bring_in_offer(saves, "TEST02150", &offer) ==
            NK_MEMSTICK_COLLISION_COPIED);
     assert(!strcmp(offer.name, "GAMMA00001"));
+}
+
+static void test_memstick_stopped_promotion_with_a_later_save(const char *base) {
+    puts("[LAUNCH_TEST] A move stopped after the rename finishes, with a later save in the old folder");
+    /* Alone, as in #5572: only the bytes of a save it moved differ, no folder is new. */
+    memstick_stopped_promotion(base, "memstick-stopped-promotion-changed", false);
+    memstick_stopped_promotion(base, "memstick-stopped-promotion", true);
 }
 
 /* #4585: an older Nakagawa (v0.0.4) still saves into the game's old folder after the move. The

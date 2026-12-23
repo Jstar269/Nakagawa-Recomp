@@ -354,8 +354,8 @@ typedef struct {
  * a save written after the move: a PSP/SAVEDATA folder the move did not copy (its bytes are in
  * no unit of the frozen plan) and Bring In has not taken (no receipt), whose latest file is
  * newer than the move (the older write time of the file the source's "record" names, which the
- * move writes once, and of the promotion's marker). Other bytes with an older time, or a newer time on bytes the move copied, are
- * not such a save. Reads only. COPIED with *out (free it) and *count set, possibly to none;
+ * move writes once, and of the promotion's marker). Other bytes with an older time, or a newer
+ * time on bytes the move copied, are not such a save. Reads only. COPIED with *out (free it) and *count set, possibly to none;
  * LAYOUT_BLOCKED when there is no READY stick; any other result names what could not be read,
  * with *out empty. *record_current, when given, says whether the record's statuses already
  * match: false means nk_memstick_mark_changed_after_move would change it. */
