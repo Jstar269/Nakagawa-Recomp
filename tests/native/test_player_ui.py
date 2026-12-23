@@ -1138,6 +1138,15 @@ class PlayerUiIdSourceTests(unittest.TestCase):
     """Two controls with one PLAYER_UI_ID value share a layout element, and the second
     one's screen lays out empty (the title page's Report a problem and Rebuild once did)."""
 
+    def test_every_scripted_step_has_a_number_of_its_own(self) -> None:
+        """Two steps of the UI test script with one number run the first one's action for both.
+        Failing before: "Add this game build?" and "Build already running" shared one."""
+        header = (ROOT / "src" / "player" / "player_ui_test.h").read_text(encoding="utf-8")
+        steps = re.findall(r"(PLAYER_UI_TEST_ACTION_\w+)\s*=\s*(-?\d+)", header)
+        self.assertGreater(len(steps), 10)
+        numbers = [number for _, number in steps]
+        self.assertEqual([step for step in steps if numbers.count(step[1]) > 1], [])
+
     def test_every_player_ui_id_value_is_unique(self) -> None:
         header = (ROOT / "src" / "player" / "ui" / "player_ui_nk.h").read_text(encoding="utf-8")
         seen: dict[int, str] = {}
