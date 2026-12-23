@@ -51566,7 +51566,8 @@ static void test_display_static_scanout(void) {
  *
  * MUTANT: drop display_refused_present_due() from sr_vblank_tick -- the last picture is never
  *   presented. MUTANT: let_pass always 0 -- the guest that flips every period shows an older
- *   picture at the VBLANK. */
+ *   picture at the VBLANK. MUTANT: drop the ace_smooth_holds_newest() branch -- the VBLANK
+ *   presents the picture smooth motion holds and shows itself. */
 static void refused_flip_vblank(void) {
     sr_display_advance_vcount(1u);
     sr_vblank_tick();
@@ -51635,6 +51636,32 @@ static void test_display_refused_flip_is_presented_again(void) {
     expect(display_set(last, 512, 3, 1) == 0u, "refused flip: a flip on a virtual clock");
     for (int i = 0; i < 3; i++) refused_flip_vblank();
     expect(s_test_gui_present_calls == off + 1u, "refused flip: a virtual clock does not present it again");
+
+    /* Smooth motion holds the newest picture after an in-between, and its own present shows it
+     * (gui_ace_vblank, a stub here). A second flip of that picture is refused: no VBLANK presents
+     * it as well. The title drew a new picture every second VBLANK until then. */
+    s_pace_on = 1;
+    expect(ace_init_spec("v1;tier=enhanced;af=16;text=on;readout=off;notice=on;wide=off;smooth=x2;sas=off;"
+                         "tess=off;twin=off", NULL) == 1, "refused flip: smooth motion is on");
+    uint64_t ns = 0u;
+    for (uint32_t vc = 2u; vc <= 300u; vc += 2u) {
+        ns += 33366667u;
+        if (ace_smooth_vblank(vc - 1u)) ace_smooth_note_present(ACE_PRESENT_HELD, ns - 16683333u);
+        ace_note_target_draw(0u);
+        (void)ace_flip(0u, 0x88000u, vc, ns);
+        if (ace_smooth_take() == ACE_SHOW_BETWEEN) ace_smooth_shown_between(ns);
+    }
+    expect(ace_smooth_holds_newest(), "refused flip: smooth motion holds the newest picture");
+    s_test_gui_refuse_once = 1;
+    const unsigned long held = s_test_gui_present_calls;
+    expect(display_set(first, 512, 3, 0) == 0u && s_test_gui_present_calls == held + 1u &&
+               !s_test_gui_refuse_once && ace_smooth_holds_newest(),
+           "refused flip: the display is too busy for the held picture's second flip");
+    for (int i = 0; i < 3; i++) refused_flip_vblank();
+    expect(s_test_gui_present_calls == held + 1u,
+           "refused flip: no VBLANK presents the picture smooth motion shows itself");
+    (void)ace_init_spec("off", NULL);
+    s_pace_on = 0;
     s_test_gui_refuse_once = 0;
     s_test_gui_on = 0;
 }
@@ -76463,6 +76490,12 @@ static void selftest_vblank_waiter_fiber_body(void *arg) {
     selftest_park_on_scheduler();
 }
 
+/* One VBLANK as the scheduler makes it: the source counts it in VCOUNT, then it is delivered. */
+static void vblank_edge(void) {
+    sr_display_advance_vcount(1u);
+    deliver_vblank();
+}
+
 static void test_kernel_import_sweep_display_multi(void) {
     reset_fixture();
     sr_hle_init();
@@ -76576,7 +76609,7 @@ static void test_kernel_import_sweep_display_multi(void) {
            "sceDisplayWaitVblankStartMulti blocks on the first VBLANK period");
 
     s_cur = (int)(owner - s_tcb);
-    deliver_vblank();
+    vblank_edge();
     expect(waiter->state == TH_READY && s_vbl_count == 1u,
            "the first delivered VBLANK wakes the multi-period waiter");
     s_cur = (int)(waiter - s_tcb);
@@ -76586,7 +76619,7 @@ static void test_kernel_import_sweep_display_multi(void) {
            "sceDisplayWaitVblankStartMulti waits again for its remaining period");
 
     s_cur = (int)(owner - s_tcb);
-    deliver_vblank();
+    vblank_edge();
     expect(waiter->state == TH_READY && s_vbl_count == 2u,
            "the second delivered VBLANK satisfies the requested count");
     s_cur = (int)(waiter - s_tcb);
@@ -76793,7 +76826,7 @@ static void test_display_multi_cb_wait(void) {
            "MultiCB services a callback then blocks on the first VBLANK period");
 
     s_cur = (int)(owner - s_tcb);
-    deliver_vblank();
+    vblank_edge();
     s_cur = (int)(waiter - s_tcb);
     if (waiter->coro) sr_coro_switch(waiter->coro);
     expect(!wait.returned && waiter->state == TH_WAIT_OBJ &&
@@ -76801,7 +76834,7 @@ static void test_display_multi_cb_wait(void) {
            "MultiCB waits again for its remaining period");
 
     s_cur = (int)(owner - s_tcb);
-    deliver_vblank();
+    vblank_edge();
     s_cur = (int)(waiter - s_tcb);
     if (waiter->coro) sr_coro_switch(waiter->coro);
     expect(wait.returned && wait.ret == 0u && s_vbl_count == 2u,

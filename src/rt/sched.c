@@ -40,10 +40,9 @@
 #include "ace.h"            /* Ace Mode observation counters (Ace on only) */
 #include "replay_checkpoint.h" /* sched_for_each_thread_cpu (#2147) */
 #include "cpu_lle.h"          /* sr_guest_lane_hold: the COSIM guest lane (#2201) */
-#if defined(__ANDROID__)   /* the nice value a raised host thread was granted (#4578) */
+#if defined(__linux__)   /* the nice value a raised host thread was granted (#4578, #4668) */
 #include <errno.h>
 #include <sys/resource.h>
-#include <unistd.h>
 #endif
 
 /* Test-only scheduler liveness instrumentation (#290). Declared here, not in recomp.h, so the
@@ -1710,14 +1709,15 @@ int sched_wait_vblank_periods(uint32_t periods, int callbacks) {
     const TCB *t = &s_tcb[s_cur];
     const uint32_t from = t->vblank_wait_vcount;
     const uint32_t passed = sr_display_vcount() - from;
-    uint32_t left = t->vblank_waited && passed < periods ? periods - passed : 1u;
-    const uint32_t target = sr_display_vcount() + left;
-    for (; left; left--) {
+    const uint32_t target = sr_display_vcount() +
+                            (t->vblank_waited && passed < periods ? periods - passed : 1u);
+    /* VCOUNT decides, not the number of waits: the thread can resume after more than one VBLANK,
+     * behind a stronger one, and a callback-aware wait can return without blocking, when a callback
+     * ran across the delivery of an edge that VCOUNT had counted before this call. */
+    do {
         if (!callbacks) sched_wait_vblank_start();
         else if (sched_wait_vblank_cb(1) < 0) return -1;
-        /* The thread can resume after more than one VBLANK, behind a stronger one. */
-        if ((int32_t)(sr_display_vcount() - target) >= 0) break;
-    }
+    } while ((int32_t)(sr_display_vcount() - target) < 0);
     return 0;
 }
 
@@ -1755,13 +1755,15 @@ static uint64_t sched_host_clock_ns(void) { return SDL_GetTicksNS(); }
  * (#4668). Where s_host_long_sleep is set, one sleep covers all but the last SCHED_DELAY_END_NS and
  * SDL_DelayPrecise does the rest: 3 sleeps.
  *
- * It is set on Linux and Android, once the host grants the scheduler's thread high priority.
+ * It is set on Linux and Android, once the scheduler's thread has the nice value SDL asks for at
+ * high priority, SCHED_LONG_SLEEP_NICE, read back from the host: on Android SDL reports success
+ * whatever the thread was granted (#4578).
  * Measured on Linux 6.18 (x86-64), the 99th percentile of how late a wait ended: with every core
  * busy at nice -10, 47 us against 25 us for the steps (5 ms waits), and on an idle host 114 us
  * against 41 us (16.7 ms waits). At nice 0 with every core busy a long sleep ended over 1 ms late
- * in 9 % of the waits, the steps in under 1 %, so without the priority the steps stay. No other
- * host is measured, so the others keep them too. */
-enum { SCHED_DELAY_END_NS = 2000000 };
+ * in 9 % of the waits, the steps in under 1 %, so without the priority the steps stay. Neither a
+ * nice value between the two nor another host is measured, so those keep them too. */
+enum { SCHED_DELAY_END_NS = 2000000, SCHED_LONG_SLEEP_NICE = -10 };
 static int s_host_long_sleep;
 
 static void sched_host_delay_ns(uint64_t ns) {
@@ -4433,20 +4435,28 @@ static void sched_preempt_timer_rearm(void) { sched_preempt_timer_publish(1); }
  * and no rtkit), and which threads the raised thread creates later inherit. A host that
  * refuses keeps normal priority, and the first refusal is reported once, with its cause. */
 #if SCHED_HOST_SDL3
-/* Returns 1 when the host granted it. */
+/* Returns 1 when the host granted it and one long sleep then ends a paced wait on time
+ * (s_host_long_sleep). */
 static int sched_host_thread_raise(const char *which) {
     static atomic_flag s_said = ATOMIC_FLAG_INIT;
     if (SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH)) {
-#if defined(__ANDROID__)
-        /* What Android granted is not in SDL's return value (#4578): each thread says once, as it
-         * raises itself, the nice value it now has, so a log shows whether the raise took effect. */
+#if defined(__linux__)
+        /* What Android granted is not in SDL's return value (#4578), so the thread's own nice value
+         * decides. On Linux and Android PRIO_PROCESS with 0 names the calling thread. */
         errno = 0;
-        const int nice_now = getpriority(PRIO_PROCESS, (id_t)gettid());
+        const int nice_now = getpriority(PRIO_PROCESS, 0);
+        const int nice_error = errno;
+#if defined(__ANDROID__)
+        /* Each thread says it once, as it raises itself, so a log shows whether the raise took
+         * effect. */
         fprintf(stderr, "sched: the host granted high priority to the %s thread (nice %d%s)\n",
-                which, nice_now, errno ? ", read back failed" : "");
+                which, nice_now, nice_error ? ", read back failed" : "");
         fflush(stderr);
 #endif
-        return 1;
+        return !nice_error && nice_now <= SCHED_LONG_SLEEP_NICE;
+#else
+        return 0;   /* not measured on this host */
+#endif
     }
     if (atomic_flag_test_and_set(&s_said)) return 0;
     fprintf(stderr, "sched: the host refused high priority for the %s thread (%s); on a busy host "
@@ -4493,12 +4503,7 @@ void sched_preempt_timer_start(void) {
     pace_setup();
     if (!s_pace_on || s_preempt_timer_mode != SCHED_PREEMPT_TIMER_OFF) return;
 #if SCHED_HOST_SDL3
-    const int raised = sched_host_thread_raise("scheduler");   /* the driver calls this on the scheduler's thread */
-#if defined(__linux__)
-    s_host_long_sleep = raised;
-#else
-    (void)raised;
-#endif
+    s_host_long_sleep = sched_host_thread_raise("scheduler");   /* the driver calls this on the scheduler's thread */
     s_preempt_timer_mutex = SDL_CreateMutex();
     s_preempt_timer_cond = SDL_CreateCondition();
     SDL_Thread *thread = s_preempt_timer_mutex && s_preempt_timer_cond
