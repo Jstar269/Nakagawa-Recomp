@@ -2081,7 +2081,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         }
         model.update_error_title = update->error.title;
         model.update_error_message = update->error.message;
-        model.update_distrusted = nk_update_error_distrusts_release(update->error.code);
+        model.update_distrusted = player_update_release_refused(update);
     }
     if (model.page == PLAYER_UI_SETTINGS_PAGE_PROBLEM_REPORT) {
         const PlayerReportState *report = &app->report;
@@ -2835,7 +2835,9 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                                 app->update.check.newest.has_zip &&
                                 nk_update_release_signed(&app->update.check.newest) &&
                                 app->update.can_verify
-                            ? PLAYER_UI_ID_UPDATE_DOWNLOAD : PLAYER_UI_ID_UPDATE_PAGE;
+                            ? PLAYER_UI_ID_UPDATE_DOWNLOAD
+                            : player_update_release_refused(&app->update)
+                                ? PLAYER_UI_ID_SETTINGS_BACK : PLAYER_UI_ID_UPDATE_PAGE;
                         break;
                     case PLAYER_UPDATE_DOWNLOADING: focus = PLAYER_UI_ID_UPDATE_CANCEL; break;
                     case PLAYER_UPDATE_DOWNLOADED:
@@ -4196,7 +4198,8 @@ static void player_ui_add_build_pointer(PlayerUiNk *player, const NkUiEvent *eve
     }
 }
 
-bool player_ui_nk_handle_event(PlayerUiNk *player, const SDL_Event *event) {
+/* With `stay`, what would leave the page is dropped (player_ui_nk_try_pad_button). */
+static bool player_ui_take_event(PlayerUiNk *player, const SDL_Event *event, bool stay) {
     NkUiEvent translated[8];
     size_t count;
     double now_s;
@@ -4239,6 +4242,10 @@ bool player_ui_nk_handle_event(PlayerUiNk *player, const SDL_Event *event) {
                                      translated,
                                      sizeof(translated) / sizeof(translated[0]));
     for (size_t i = 0u; i < count; ++i) {
+        if (stay && (translated[i].type == NK_UI_EV_TAB || translated[i].type == NK_UI_EV_MENU ||
+                     translated[i].type == NK_UI_EV_BACK)) {
+            continue;
+        }
         if (nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_LOVE_ALL &&
             player_ui_love_all_take(player, &translated[i])) {
             continue;
@@ -4277,6 +4284,14 @@ bool player_ui_nk_handle_event(PlayerUiNk *player, const SDL_Event *event) {
         }
     }
     return true;
+}
+
+bool player_ui_nk_handle_event(PlayerUiNk *player, const SDL_Event *event) {
+    return player_ui_take_event(player, event, false);
+}
+
+bool player_ui_nk_try_pad_button(PlayerUiNk *player, const SDL_Event *event) {
+    return player_ui_take_event(player, event, true);
 }
 
 /* A tapped Back on the prompt bar is the system's Back, so every view goes back the way it
@@ -5768,6 +5783,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         int index = player_app_find_built_game(app, app->launch_session.disc_id, app->running_iso_path);
         if (index >= 0 && nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_LIBRARY) {
             app->selected_game_index = index;
+            player->title_game = player_game_identity(&app->games[index]);
             nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
             (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_TITLE);
         }
@@ -6404,10 +6420,13 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 } else {
                     model.achievements_status = NK_UI_STR(ADAPTER_ACHIEVEMENT_PLAY_TO_LOAD);
                 }
-                /* With cheats or the 60 FPS game-logic package nothing is earned, and the page
+                /* With cheats, the 60 FPS game-logic package or a game whose memory is not
+                   where a PSP has it nothing is earned, and the page
                    says why before the game starts (player_app_achievements_block), in the
                    notice shape. */
                 model.achievements_notice = player_app_achievements_block(app, index);
+                /* Neither signing in nor playing would load a set for such a game. */
+                if (player_app_achievements_unsupported(app, index)) model.achievements_status = NULL;
             }
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
             {
@@ -6430,11 +6449,12 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                     printf(" more_hex=");
                     for (const char *c = model.achievements_more; *c; c++)
                         printf("%02x", (unsigned)(unsigned char)*c);
-                    printf(" notice=%d rows=%zu unlocked=%u points=%u/%u\n",
+                    printf(" notice=%d rows=%zu unlocked=%u points=%u/%u line=%d\n",
                            model.achievements_notice ? 1 : 0, model.achievement_count,
                            (unsigned)model.achievements_unlocked,
                            (unsigned)model.achievements_points_unlocked,
-                           (unsigned)model.achievements_points_total);
+                           (unsigned)model.achievements_points_total,
+                           model.achievements_status ? 1 : 0);
                     for (size_t i = 0; i < model.achievement_count; i++) {
                         printf("[PLAYER_UI_TEST] next_ui_title_achievement disc=%s index=%zu "
                                "state=%s icon=%s points=%u title_hex=",

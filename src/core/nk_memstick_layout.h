@@ -124,7 +124,7 @@ extern "C" {
 /* What the shared stick holds, for all games together: the limit the runtime refuses a write past
    (src/rt/hle_io.c, "The Memory Stick card") and the Saves page shows (#5716). Each file takes
    whole clusters. */
-#define NK_MEMSTICK_CLUSTERS 65535u
+#define NK_MEMSTICK_CLUSTERS 1048576u   /* 32 GiB (#5615) */
 #define NK_MEMSTICK_CLUSTER_BYTES 32768u
 
 /* The names in <saves> that belong to the layout. */

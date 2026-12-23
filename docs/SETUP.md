@@ -308,6 +308,12 @@ folder. The `saves` folder holds:
 | `nakagawa-saves.json` | the layout record: whether the stick is in place, and what happened to each old folder |
 | `.nakagawa-migration/`, `.nakagawa-claims/`, `.nakagawa-stick.lock`, `.nakagawa-stick.owner` | Nakagawa's own bookkeeping: the first move's plan and progress, which saves each game made, and the lock below |
 
+**How much fits.** The shared stick holds 32 GB: saves, data installs, homebrew and anything else in the
+`Memory Stick` folder, for all games together. The free space of the drive it is on limits it too. When either
+runs out, a game that saves gets the PSP's "no free space" error and shows its own message. Delete what you no
+longer need from the folder, or free up space on the drive, then save again. A game sees at most 2 GB, because
+some games misread a larger stick as full, so the free space a game shows can be less than there really is.
+
 **How full it is.** A game's **Saves** page says how much of the shared stick is used, for all games together.
 With less than 512 MB left, on the stick or on its drive, the page says so and names the largest folders.
 
