@@ -411,17 +411,53 @@ void nk_shared_format_size(char *out, size_t out_capacity, uint64_t bytes) {
     }
 }
 
-static void boot_event_write_line(FILE *stream, const char *format, uint64_t timestamp_ns,
-                                  va_list args) {
+size_t nk_shared_event_line_format(char *out, size_t out_capacity, bool fresh_line,
+                                   uint64_t timestamp_ns, const char *format, va_list args) {
+    static const char prefix[] = "BOOT_EVENT ";
+    const size_t start = fresh_line ? 1u : 0u;
+    char stamp[32] = "";
     va_list copy;
-    va_copy(copy, args);
-    vfprintf(stream, format, copy);
-    va_end(copy);
+    if (!out || out_capacity < NK_EVENT_LINE_BUFFER_BYTES) return 0u;
+    if (fresh_line) out[0] = '\n';
     if (timestamp_ns != 0u) {
-        fprintf(stream, " t_ns=%llu\n", (unsigned long long)timestamp_ns);
-    } else {
-        fputc('\n', stream);
+        snprintf(stamp, sizeof(stamp), " t_ns=%llu", (unsigned long long)timestamp_ns);
     }
+    va_copy(copy, args);
+    int length = vsnprintf(out + start, NK_EVENT_LINE_MAX + 1u, format, copy);
+    va_end(copy);
+    if (length < 0) {
+        length = snprintf(out + start, NK_EVENT_LINE_MAX + 1u,
+                          "BOOT_EVENT phase=event_not_written reason=format");
+    } else if ((size_t)length + strlen(stamp) > NK_EVENT_LINE_MAX) {
+        /* The start of the refused event says which one it was. Its own "BOOT_EVENT " is left
+           out, so no reader takes this line for the event it stands for. */
+        char head[NK_EVENT_LINE_HEAD_BYTES + 1u];
+        const char *text = out + start;
+        if (strncmp(text, prefix, sizeof(prefix) - 1u) == 0) text += sizeof(prefix) - 1u;
+        size_t kept = strcspn(text, "\r\n");
+        if (kept > NK_EVENT_LINE_HEAD_BYTES) kept = NK_EVENT_LINE_HEAD_BYTES;
+        memcpy(head, text, kept);
+        head[kept] = '\0';
+        length = snprintf(out + start, NK_EVENT_LINE_MAX + 1u,
+                          "BOOT_EVENT phase=event_not_written reason=too_long bytes=%llu "
+                          "limit=%u event=%s",
+                          (unsigned long long)((size_t)length + strlen(stamp)),
+                          (unsigned)NK_EVENT_LINE_MAX, head);
+    }
+    size_t used = start + (size_t)length;
+    memcpy(out + used, stamp, strlen(stamp));
+    used += strlen(stamp);
+    out[used++] = '\n';
+    out[used] = '\0';
+    return used;
+}
+
+/* One line, one fwrite. What the stream still holds goes out first, so a buffered stream has
+   room for the whole line and its flush is one write too. */
+static void event_line_put(FILE *stream, const char *line, size_t length) {
+    (void)fflush(stream);
+    (void)fwrite(line, 1u, length, stream);
+    (void)fflush(stream);
 }
 
 static FILE *open_boot_event_file(void) {
@@ -440,12 +476,14 @@ static FILE *open_boot_event_file(void) {
 void nk_shared_boot_event_vwrite(FILE *stderr_stream, uint64_t timestamp_ns,
                                  const char *format,
                                  va_list args) {
-    if (!stderr_stream) stderr_stream = stderr;
-    boot_event_write_line(stderr_stream, format, timestamp_ns, args);
-    fflush(stderr_stream);
+    char line[NK_EVENT_LINE_BUFFER_BYTES];
+    size_t length = nk_shared_event_line_format(line, sizeof(line), false, timestamp_ns, format,
+                                                args);
+    if (length == 0u) return;
+    event_line_put(stderr_stream ? stderr_stream : stderr, line, length);
     FILE *file = open_boot_event_file();
     if (!file) return;
-    boot_event_write_line(file, format, timestamp_ns, args);
+    event_line_put(file, line, length);
     fclose(file);
 }
 

@@ -19,6 +19,9 @@
 #include <fcntl.h> /* _O_BINARY: the test pipe */
 #include <io.h>    /* _pipe, _write, _close */
 #else
+#include <signal.h>
+#include <sys/socket.h> /* a datagram pair: one write is one record */
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -306,9 +309,13 @@ static void test_boot_events(void) {
     CHECK(set_boot_event_path(path) == 0, "boot event output path is set");
     emit_boot_event(console, 17u, "event=%s", "ready");
     emit_boot_event(console, 0u, "event=untimed");
-    char long_message[2049];
+    /* The longest event keeps every byte; one byte more is refused by name, not cut. */
+    char long_message[NK_EVENT_LINE_MAX + 2u];
     memset(long_message, 'L', sizeof(long_message) - 1u);
     long_message[sizeof(long_message) - 1u] = '\0';
+    static const char refused_start[] =
+        "BOOT_EVENT phase=event_not_written reason=too_long bytes=1024 limit=1023 event=LLL";
+    emit_boot_event(console, 0u, "%s", long_message + 1);
     emit_boot_event(console, 0u, "%s", long_message);
     rewind(console);
     char console_contents[2300];
@@ -317,10 +324,12 @@ static void test_boot_events(void) {
     CHECK(strstr(console_contents,
                  "event=stderr-only\nevent=ready t_ns=17\nevent=untimed\n") != NULL,
           "boot event writer preserves stderr records and timestamps");
-    CHECK(strlen(console_contents) ==
-              strlen("event=stderr-only\nevent=ready t_ns=17\nevent=untimed\n") +
-                  strlen(long_message) + 1u,
-          "boot event writer does not truncate stderr records");
+    const char *longest = strstr(console_contents, long_message + 1);
+    CHECK(longest != NULL && longest[NK_EVENT_LINE_MAX] == '\n',
+          "boot event writer does not truncate the longest stderr record");
+    CHECK(longest != NULL && strncmp(longest + NK_EVENT_LINE_MAX + 1u, refused_start,
+                                     sizeof(refused_start) - 1u) == 0,
+          "a longer event is refused by name on stderr");
     fclose(console);
 
     char contents[2300];
@@ -332,9 +341,11 @@ static void test_boot_events(void) {
         fclose(file);
         CHECK(strstr(contents, "event=ready t_ns=17\nevent=untimed\n") != NULL,
               "boot event writer preserves timestamp and untimed record formats");
-        CHECK(strlen(contents) == strlen("event=ready t_ns=17\nevent=untimed\n") +
-                                  strlen(long_message) + 1u,
-              "boot event writer does not truncate an overlong record");
+        longest = strstr(contents, long_message + 1);
+        CHECK(longest != NULL && longest[NK_EVENT_LINE_MAX] == '\n' &&
+                  strncmp(longest + NK_EVENT_LINE_MAX + 1u, refused_start,
+                          sizeof(refused_start) - 1u) == 0,
+              "the event file has the longest record whole and the longer one refused by name");
     }
     CHECK(remove_test_file(path) == 0, "boot event test file cleanup succeeds");
     clear_boot_event_path();
@@ -386,6 +397,123 @@ static void test_boot_events(void) {
     CHECK(nk_shared_boot_event_format_path(short_path, sizeof(short_path), NULL, '/',
                                            42ul, 7u) == 0 && short_path[0] == '\0',
           "boot path formatter clears output when the cache directory is unavailable");
+}
+
+static size_t format_event_line(char *out, size_t out_capacity, bool fresh_line,
+                                uint64_t timestamp_ns, const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    size_t length = nk_shared_event_line_format(out, out_capacity, fresh_line, timestamp_ns,
+                                                format, args);
+    va_end(args);
+    return length;
+}
+
+/* #4253: the whole line, the line end before it included, is one buffer. */
+static void test_event_line_format(void) {
+    char line[NK_EVENT_LINE_BUFFER_BYTES];
+    char text[NK_EVENT_LINE_MAX + 1u];
+    CHECK(format_event_line(line, sizeof(line), true, 17u, "BOOT_EVENT phase=%s", "init") == 31u &&
+              strcmp(line, "\nBOOT_EVENT phase=init t_ns=17\n") == 0,
+          "a fresh line starts with a line end");
+    CHECK(format_event_line(line, sizeof(line), false, 0u, "BOOT_EVENT phase=init") == 22u &&
+              strcmp(line, "BOOT_EVENT phase=init\n") == 0,
+          "an untimed event is its text and a line end");
+    CHECK(format_event_line(line, sizeof(line) - 1u, false, 0u, "x") == 0u,
+          "a buffer that cannot hold the longest line is refused");
+    /* The bound counts the timestamp: the text alone would fit. */
+    memset(text, 'L', sizeof(text) - 1u);
+    text[sizeof(text) - 1u] = '\0';
+    memcpy(text, "BOOT_EVENT phase=stop ", 22u);
+    size_t length = format_event_line(line, sizeof(line), true, 17u, "%s", text);
+    static const char refused[] = "\nBOOT_EVENT phase=event_not_written reason=too_long "
+                                  "bytes=1031 limit=1023 event=phase=stop LL";
+    CHECK(length > 0u && length <= NK_EVENT_LINE_MAX + 2u && line[length - 1u] == '\n' &&
+              strncmp(line, refused, sizeof(refused) - 1u) == 0 &&
+              strstr(line, " t_ns=17\n") != NULL,
+          "an event too long with its timestamp is refused by name");
+    CHECK(strstr(line, "BOOT_EVENT phase=stop") == NULL,
+          "the refused event's line cannot be read as that event");
+}
+
+/* #4253: an event reaches its stream in one write, so nothing another writer sends to the same
+   pipe lands inside it. */
+static void test_boot_event_is_one_write(void) {
+#if defined(_WIN32) || defined(_WIN64)
+    printf("SKIP: the one-write boot event cases need a datagram pair and fork\n");
+#else
+    enum { EVENTS = 2000 };
+    int pair[2];
+    clear_boot_event_path();
+    CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) == 0, "datagram pair opens");
+    for (int buffered = 0; buffered < 2; buffered++) {
+        char record[256];
+        FILE *stream = fdopen(dup(pair[1]), "w");
+        CHECK(stream != NULL, "datagram stream opens");
+        if (!stream) break;
+        CHECK(setvbuf(stream, NULL, buffered ? _IOFBF : _IONBF, buffered ? 4096u : 0u) == 0,
+              "stream buffering is set");
+        if (buffered) (void)fputs("held text", stream);
+        emit_boot_event(stream, 17u, "BOOT_EVENT phase=%s", "one_write");
+        ssize_t got = recv(pair[0], record, sizeof(record) - 1u, MSG_DONTWAIT);
+        if (buffered) {
+            CHECK(got == 9 && memcmp(record, "held text", 9u) == 0,
+                  "what the stream held is written before the event");
+            got = recv(pair[0], record, sizeof(record) - 1u, MSG_DONTWAIT);
+        }
+        record[got > 0 ? got : 0] = '\0';
+        CHECK(strcmp(record, "BOOT_EVENT phase=one_write t_ns=17\n") == 0,
+              "the event, its timestamp and its line end are one write");
+        CHECK(recv(pair[0], record, sizeof(record), MSG_DONTWAIT) < 0,
+              "nothing follows the event");
+        fclose(stream);
+    }
+    close(pair[0]);
+    close(pair[1]);
+
+    /* The same on a pipe that another writer floods with text that ends no line. */
+    int pipe_fds[2];
+    CHECK(pipe(pipe_fds) == 0, "event pipe opens");
+    fflush(NULL);
+    pid_t flood = fork();
+    if (flood == 0) {
+        close(pipe_fds[0]);
+        for (;;) {
+            if (write(pipe_fds[1], "no line end ", 12u) < 0) _exit(0);
+        }
+    }
+    pid_t writer = fork();
+    if (writer == 0) {
+        FILE *events = fdopen(pipe_fds[1], "w");
+        if (!events || setvbuf(events, NULL, _IONBF, 0u) != 0) _exit(1);
+        for (int i = 1; i <= EVENTS; i++) {
+            emit_boot_event(events, (uint64_t)i, "BOOT_EVENT phase=flood event=%d", i);
+        }
+        _exit(0);
+    }
+    CHECK(flood > 0 && writer > 0, "flood and event writers start");
+    close(pipe_fds[1]);
+    /* A line ends only where an event does, so each line must end with one whole event. */
+    FILE *reader = fdopen(pipe_fds[0], "r");
+    char *line = NULL;
+    size_t capacity = 0u;
+    int whole = 0;
+    while (reader && flood > 0 && writer > 0 && whole < EVENTS) {
+        char expected[96];
+        ssize_t length = getline(&line, &capacity, reader);
+        int size = snprintf(expected, sizeof(expected), "BOOT_EVENT phase=flood event=%d t_ns=%d\n",
+                            whole + 1, whole + 1);
+        if (length < size || strcmp(line + length - size, expected) != 0) break;
+        whole++;
+    }
+    CHECK(whole == EVENTS, "every event stays whole while another writer floods the pipe");
+    if (writer > 0) (void)kill(writer, SIGKILL);
+    if (flood > 0) (void)kill(flood, SIGKILL);
+    if (reader) fclose(reader);
+    free(line);
+    if (writer > 0) (void)waitpid(writer, NULL, 0);
+    if (flood > 0) (void)waitpid(flood, NULL, 0);
+#endif
 }
 
 /* #2151: each start-up outcome gives its path, and the event line the runtime writes reads
@@ -1328,6 +1456,8 @@ int main(void) {
     test_read_file_bounded();
     test_size_format();
     test_boot_events();
+    test_event_line_format();
+    test_boot_event_is_one_write();
     test_preset_refusal_events();
     test_savedata_events();
     test_render_path();
