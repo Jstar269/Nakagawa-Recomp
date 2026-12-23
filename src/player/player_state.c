@@ -6218,23 +6218,25 @@ static PlayerLibraryFileImages player_library_file_other_image(const PlayerApp *
 }
 
 /* Backs up one saves folder of the title before it is deleted (#1883); defined with the
-   other saves code below. */
+   other saves code below. On FAILED, *why (when given) says whether it cannot be made. */
 static PlayerSavesResult player_saves_zip(PlayerApp *app, const GameRecord *game,
                                           const char *folder, const char *stamp,
                                           PlayerSaveBackupKind kind, unsigned first_sequence,
-                                          char *out_path, size_t out_size, char *error, size_t error_size);
+                                          char *out_path, size_t out_size, PlayerNoBackup *why,
+                                          char *error, size_t error_size);
 /* Remove with saves on a READY shared stick (#2744), defined with the saves code below: open
-   the stick under its lock and back up the title's units, then delete its own units with
-   the other saves, then close. */
+   the stick under its lock and back up the title's units (unless `backup` is false), then delete
+   its own units with the other saves, then close. */
 struct PlayerStick;
 static struct PlayerStick *player_saves_remove_stick_open(PlayerApp *app, int game_index,
-                                                          const char *stamp, char *error,
+                                                          const char *stamp, bool backup,
+                                                          PlayerNoBackup *why, char *error,
                                                           size_t error_size);
 /* Deletes the title's own units on `stick` (NULL without one) and the plan's save folders, all
-   of them or none (#4947). */
+   of them or none (#4947). backed_up: a backup of them was made first. */
 static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *stick,
                                     const PlayerRemovalPlan *plan, const char *stamp,
-                                    size_t *deleted, size_t *stayed_shared,
+                                    bool backed_up, size_t *deleted, size_t *stayed_shared,
                                     size_t *stayed_unclaimed, char *error, size_t error_size);
 static void player_saves_remove_stick_close(struct PlayerStick *stick);
 static void player_saves_place_refusal(PlayerSavesPlace place, const char *code,
@@ -6243,11 +6245,34 @@ static bool player_saves_folder_has_entries(const char *folder);
 static void player_saves_no_backup(PlayerSavesResult result, const char *done, const char *reason,
                                    char *error, size_t error_size);
 
+const char *player_no_backup_text(PlayerNoBackup why) {
+    switch (why) {
+        case PLAYER_NO_BACKUP_DRIVE_FULL: return NK_UI_STR(REMOVE_NO_BACKUP_DRIVE_FULL);
+        case PLAYER_NO_BACKUP_TOO_BIG: return NK_UI_STR(REMOVE_NO_BACKUP_TOO_BIG);
+        case PLAYER_NO_BACKUP_NAME: return NK_UI_STR(REMOVE_NO_BACKUP_NAME);
+        case PLAYER_NO_BACKUP_FOLDER: return NK_UI_STR(REMOVE_NO_BACKUP_FOLDER);
+        case PLAYER_NO_BACKUP_UNCHECKED: return NK_UI_STR(REMOVE_NO_BACKUP_UNCHECKED);
+        case PLAYER_NO_BACKUP_NONE:
+        default: return "";
+    }
+}
+
+/* Leaves the question about a backup that could not be made (#5807); NONE asks nothing. */
+static void player_app_remove_ask_set(PlayerApp *app, int game_index, unsigned also,
+                                      PlayerNoBackup why) {
+    if (why == PLAYER_NO_BACKUP_NONE) return;
+    app->remove_ask.why = why;
+    app->remove_ask.game = player_game_identity(&app->games[game_index]);
+    app->remove_ask.also = also;
+}
+
 bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned also,
                                      char *error, size_t error_size) {
     bool delete_saves = (also & PLAYER_REMOVE_ALSO_SAVES) != 0u;
     bool delete_disc_copy = (also & PLAYER_REMOVE_ALSO_DISC_COPY) != 0u;
+    const bool backup = (also & PLAYER_REMOVE_WITHOUT_BACKUP) == 0u;
     if (error && error_size) error[0] = '\0';
+    if (app) memset(&app->remove_ask, 0, sizeof(app->remove_ask));
     PlayerRemovalPlan plan;
     const char *blocker = player_app_removal_blocker(app, game_index);
     if (blocker) {
@@ -6334,26 +6359,32 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
     /* The stick's units are backed up first under the stick lock, which stays held until
        they are deleted. */
     if (on_stick) {
-        stick = player_saves_remove_stick_open(app, game_index, stamp, error, error_size);
+        PlayerNoBackup why = PLAYER_NO_BACKUP_NONE;
+        stick = player_saves_remove_stick_open(app, game_index, stamp, backup, &why, error,
+                                               error_size);
         if (!stick) {
+            player_app_remove_ask_set(app, game_index, also, why);
             if (locked) nk_platform_file_lock_release(&lock);
             return false;
         }
     }
     /* Saves that go are backed up first (#1883), into the title's backup folder, which a
        removal leaves alone: adding the game again lists them under Saves. Without a backup
-       nothing is deleted; only a folder that is empty when it is looked at needs none. */
-    if (delete_saves && plan.path_count > 0) {
+       nothing is deleted, unless the person chose that when it could not be made (#5807);
+       only a folder that is empty when it is looked at needs none. */
+    if (delete_saves && backup && plan.path_count > 0) {
         char reason[PLAYER_ERROR_DETAILS_MAX];
         for (size_t i = 0; i < plan.path_count; ++i) {
             if (!plan.paths[i].saves) continue;
             bool full = player_saves_folder_has_entries(plan.paths[i].path);
+            PlayerNoBackup why = PLAYER_NO_BACKUP_NONE;
             PlayerSavesResult backed_up =
                 player_saves_zip(app, &app->games[game_index], plan.paths[i].path, stamp,
-                                 PLAYER_SAVE_BACKUP_BEFORE_REMOVE, 1u, NULL, 0, reason,
+                                 PLAYER_SAVE_BACKUP_BEFORE_REMOVE, 1u, NULL, 0, &why, reason,
                                  sizeof(reason));
             if (backed_up == PLAYER_SAVES_FAILED || (full && backed_up != PLAYER_SAVES_DONE)) {
                 player_saves_no_backup(backed_up, "removed", reason, error, error_size);
+                player_app_remove_ask_set(app, game_index, also, why);
                 player_saves_remove_stick_close(stick);
                 if (locked) nk_platform_file_lock_release(&lock);
                 return false;
@@ -6364,8 +6395,8 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
        the extracted files around it. On the shared stick only the game's own units go. */
     size_t deleted = 0;
     if (delete_saves) {
-        bool gone = player_saves_remove_all(app, stick, &plan, stamp, &deleted, &stayed_shared,
-                                            &stayed_unclaimed, error, error_size);
+        bool gone = player_saves_remove_all(app, stick, &plan, stamp, backup, &deleted,
+                                            &stayed_shared, &stayed_unclaimed, error, error_size);
         player_saves_remove_stick_close(stick);
         stick = NULL;
         if (!gone) {
@@ -12792,23 +12823,57 @@ static PlayerSavesResult player_saves_zip_into(PlayerApp *app, const GameRecord 
                                                const char *folder, const char *const *paths,
                                                size_t path_count, const char *stamp,
                                                PlayerSaveBackupKind kind, unsigned first_sequence,
-                                               char *out_path, size_t out_size, char *error,
+                                               char *out_path, size_t out_size,
+                                               PlayerNoBackup *why, char *error,
                                                size_t error_size);
 
 static PlayerSavesResult player_saves_zip(PlayerApp *app, const GameRecord *game,
                                           const char *folder, const char *stamp,
                                           PlayerSaveBackupKind kind, unsigned first_sequence,
-                                          char *out_path, size_t out_size, char *error, size_t error_size) {
+                                          char *out_path, size_t out_size, PlayerNoBackup *why,
+                                          char *error, size_t error_size) {
     return player_saves_zip_into(app, game, folder, NULL, 0u, stamp, kind, first_sequence,
-                                 out_path, out_size, error, error_size);
+                                 out_path, out_size, why, error, error_size);
+}
+
+/* Why a backup whose own folder or file failed cannot be made. */
+static PlayerNoBackup player_saves_output_reason(int os_error) {
+    return nk_platform_os_error_is_disk_full(os_error) ? PLAYER_NO_BACKUP_DRIVE_FULL
+                                                       : PLAYER_NO_BACKUP_FOLDER;
+}
+
+/* Why the archive writer cannot make the backup, or NONE when another try may work or a save was
+   the trouble: one that cannot be read or is gone, or an entry the backup leaves out. */
+static PlayerNoBackup player_saves_archive_reason(const NkZipError *zerr) {
+    if (zerr->output == NK_ZIP_OUTPUT_FULL) return PLAYER_NO_BACKUP_DRIVE_FULL;
+    if (zerr->output == NK_ZIP_OUTPUT_FAILED) return PLAYER_NO_BACKUP_FOLDER;
+    switch (zerr->status) {
+        case NK_ZIP_ERR_TOO_LARGE:
+        case NK_ZIP_ERR_TOO_MANY_ENTRIES:
+            return PLAYER_NO_BACKUP_TOO_BIG;
+        case NK_ZIP_ERR_NAME_TOO_LONG:
+        case NK_ZIP_ERR_NAME_BACKSLASH:
+        case NK_ZIP_ERR_NAME_DRIVE:
+        case NK_ZIP_ERR_NAME_CHARACTER:
+        case NK_ZIP_ERR_NAME_RESERVED:
+        case NK_ZIP_ERR_NAME_ENCODING:
+        case NK_ZIP_ERR_NAME_TOO_DEEP:
+        case NK_ZIP_ERR_NAME_DUPLICATE:
+        case NK_ZIP_ERR_NAME_CONFLICT:
+            return PLAYER_NO_BACKUP_NAME;
+        default:
+            return PLAYER_NO_BACKUP_NONE;
+    }
 }
 
 static PlayerSavesResult player_saves_zip_into(PlayerApp *app, const GameRecord *game,
                                                const char *folder, const char *const *paths,
                                                size_t path_count, const char *stamp,
                                                PlayerSaveBackupKind kind, unsigned first_sequence,
-                                               char *out_path, size_t out_size, char *error,
+                                               char *out_path, size_t out_size,
+                                               PlayerNoBackup *why, char *error,
                                                size_t error_size) {
+    PlayerNoBackup unused;
     char backups[NK_MAX_PATH];
     char base[NK_MAX_PATH + 96];
     char path[NK_MAX_PATH + 128];
@@ -12820,6 +12885,8 @@ static PlayerSavesResult player_saves_zip_into(PlayerApp *app, const GameRecord 
     uint16_t dos_time = 0;
     size_t entries = 0;
     uint64_t bytes = 0;
+    if (!why) why = &unused;
+    *why = PLAYER_NO_BACKUP_NONE;
     if (out_path && out_size) out_path[0] = '\0';
 #if defined(NK_SAVES_TEST_SEAMS)
     if (g_player_saves_test_before_backup) g_player_saves_test_before_backup(folder);
@@ -12830,6 +12897,7 @@ static PlayerSavesResult player_saves_zip_into(PlayerApp *app, const GameRecord 
     }
     if (!player_app_save_backup_folder(game, backups, sizeof(backups)) ||
         !nk_platform_mkdir_p_private(backups)) {
+        *why = player_saves_output_reason(backups[0] ? nk_platform_last_os_error() : 0);
         player_saves_error(error, error_size, "The backup folder %s could not be made.",
                            backups[0] ? backups : "for this game");
         return PLAYER_SAVES_FAILED;
@@ -12838,6 +12906,7 @@ static PlayerSavesResult player_saves_zip_into(PlayerApp *app, const GameRecord 
              game->disc_id, stamp, k_save_backup_suffix[kind]);
     unsigned last_sequence = kind == PLAYER_SAVE_BACKUP_BEFORE_LAUNCH ? PLAYER_SAVES_LAUNCH_SEQUENCE_LAST : 99u;
     if (!player_saves_free_path(path, sizeof(path), base, ".zip", first_sequence, last_sequence)) {
+        *why = PLAYER_NO_BACKUP_FOLDER;
         player_saves_error(error, error_size, "No free name for a backup in %s.", backups);
         return PLAYER_SAVES_FAILED;
     }
@@ -12855,6 +12924,7 @@ static PlayerSavesResult player_saves_zip_into(PlayerApp *app, const GameRecord 
                                         &entries, &bytes, &zerr)
                    : nk_zip_write_folder(folder, part, dos_date, dos_time, &entries, &bytes, &zerr);
     if (status != NK_ZIP_OK) {
+        *why = player_saves_archive_reason(&zerr);
         player_saves_zip_error(error, error_size, "The saves could not be backed up.", &zerr);
         player_dev_log_add(app, "saves", "backup of %s refused: %s %s", folder,
                            nk_zip_status_code(status), zerr.entry);
@@ -12868,10 +12938,12 @@ static PlayerSavesResult player_saves_zip_into(PlayerApp *app, const GameRecord 
     }
     if (status != NK_ZIP_OK) {
         (void)nk_remove_utf8(part);
+        if (status != NK_ZIP_ERR_NO_MEMORY) *why = PLAYER_NO_BACKUP_UNCHECKED;
         player_saves_zip_error(error, error_size, "The backup did not read back whole.", &zerr);
         return PLAYER_SAVES_FAILED;
     }
     if (player_saves_publish(part, path) != 0) {
+        *why = player_saves_output_reason(nk_platform_last_os_error());
         (void)nk_remove_utf8(part);
         player_saves_error(error, error_size, "The backup could not be saved as %s.", path);
         return PLAYER_SAVES_FAILED;
@@ -12879,6 +12951,7 @@ static PlayerSavesResult player_saves_zip_into(PlayerApp *app, const GameRecord 
     /* The archive's bytes are on the disk (nk_zip_write_folder); so is its name before
        anything that trusts the backup deletes or replaces the saves. */
     if (!player_saves_sync_dir(backups)) {
+        *why = PLAYER_NO_BACKUP_UNCHECKED;
         player_saves_error(error, error_size,
                            "The backup %s was written, but could not be confirmed on the disk.",
                            path);
@@ -12973,7 +13046,7 @@ static void player_saves_snapshot_locked(const GameRecord *game, const char *fol
         }
         PlayerSavesResult result = player_saves_zip_into(
             NULL, game, folder, paths, path_count, stamp, PLAYER_SAVE_BACKUP_BEFORE_LAUNCH,
-            sequence, NULL, 0, error, error_size);
+            sequence, NULL, 0, NULL, error, error_size);
         if (result == PLAYER_SAVES_FAILED) return;
         if (result == PLAYER_SAVES_NOTHING) {
             player_saves_error(error, error_size, "The save folder changed while it was being backed up.");
@@ -13112,7 +13185,7 @@ PlayerSavesResult player_app_back_up_saves(PlayerApp *app, int game_index, const
         return PLAYER_SAVES_FAILED;
     }
     return player_saves_zip(app, &app->games[game_index], folder, stamp, kind, 1u, out_path,
-                            out_path_size, error, error_size);
+                            out_path_size, NULL, error, error_size);
 }
 
 /* Why a restore or a removal stops when the saves it would replace or delete have no backup;
@@ -13214,7 +13287,7 @@ static PlayerSavesResult player_saves_restore_held(PlayerApp *app, int game_inde
     if (full) {
         PlayerSavesResult backed_up =
             player_saves_zip(app, game, folder, stamp, PLAYER_SAVE_BACKUP_BEFORE_RESTORE, 1u, NULL,
-                             0, sub, sizeof(sub));
+                             0, NULL, sub, sizeof(sub));
         if (backed_up != PLAYER_SAVES_DONE) {
             nk_zip_reader_close(reader);
             player_saves_no_backup(backed_up, "restored", sub, error, error_size);
@@ -14285,7 +14358,8 @@ static bool player_saves_name_is_games(const char *name, const NkMemstickGameUni
 static PlayerSavesResult player_saves_zip_stick(PlayerApp *app, const GameRecord *game,
                                                 const PlayerStick *stick, const char *stamp,
                                                 PlayerSaveBackupKind kind, char *out_path,
-                                                size_t out_size, char *error, size_t error_size) {
+                                                size_t out_size, PlayerNoBackup *why, char *error,
+                                                size_t error_size) {
     size_t count = stick->units.unit_count;
     const char **paths;
     PlayerSavesResult result;
@@ -14298,7 +14372,7 @@ static PlayerSavesResult player_saves_zip_stick(PlayerApp *app, const GameRecord
     }
     for (size_t i = 0; i < count; ++i) paths[i] = stick->units.units[i].path;
     result = player_saves_zip_into(app, game, stick->paths.stick, paths, count, stamp, kind, 1u,
-                                   out_path, out_size, error, error_size);
+                                   out_path, out_size, why, error, error_size);
     free(paths);
     return result;
 }
@@ -14316,7 +14390,7 @@ static PlayerSavesResult player_saves_back_up_stick(PlayerApp *app, int game_ind
         return PLAYER_SAVES_FAILED;
     }
     result = player_saves_zip_stick(app, &app->games[game_index], &stick, stamp, kind, out_path,
-                                    out_size, error, error_size);
+                                    out_size, NULL, error, error_size);
     player_stick_close(&stick);
     return result;
 }
@@ -14361,7 +14435,8 @@ static void player_save_backup_before_launch_stick(PlayerLaunchWork *work) {
 }
 
 static struct PlayerStick *player_saves_remove_stick_open(PlayerApp *app, int game_index,
-                                                          const char *stamp, char *error,
+                                                          const char *stamp, bool backup,
+                                                          PlayerNoBackup *why, char *error,
                                                           size_t error_size) {
     char sub[PLAYER_ERROR_DETAILS_MAX];
     PlayerStick *stick = (PlayerStick *)calloc(1u, sizeof(*stick));
@@ -14375,10 +14450,11 @@ static struct PlayerStick *player_saves_remove_stick_open(PlayerApp *app, int ga
         return NULL;
     }
     /* A title with no units on the stick has nothing to back up. */
-    if (stick->units.unit_count > 0u) {
+    if (backup && stick->units.unit_count > 0u) {
         PlayerSavesResult backed_up =
             player_saves_zip_stick(app, &app->games[game_index], stick, stamp,
-                                   PLAYER_SAVE_BACKUP_BEFORE_REMOVE, NULL, 0u, sub, sizeof(sub));
+                                   PLAYER_SAVE_BACKUP_BEFORE_REMOVE, NULL, 0u, why, sub,
+                                   sizeof(sub));
         if (backed_up != PLAYER_SAVES_DONE) {
             player_saves_no_backup(backed_up, "removed", sub, error, error_size);
             player_stick_close(stick);
@@ -14485,9 +14561,11 @@ static bool player_saves_folder_aside(const PlayerRemovalPlan *plan, const char 
    stick, where no game lists them, into one folder. */
 static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *stick,
                                     const PlayerRemovalPlan *plan, const char *stamp,
-                                    size_t *deleted, size_t *stayed_shared,
+                                    bool backed_up, size_t *deleted, size_t *stayed_shared,
                                     size_t *stayed_unclaimed, char *error, size_t error_size) {
     const size_t unit_count = stick ? stick->units.unit_count : 0u;
+    const char *backups =
+        backed_up ? " The backups made first hold all of this game's saves." : "";
     PlayerSavesAside *items =
         (PlayerSavesAside *)calloc(unit_count + PLAYER_REMOVAL_PATH_CAP, sizeof(*items));
     char base[NK_MAX_PATH + 96];
@@ -14556,9 +14634,8 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
         }
         if (moved == PLAYER_SAVES_ASIDE_LEFT) {
             player_saves_error(error, error_size, "%s%s could not be deleted, so the removal "
-                               "stopped. Saves that could not be moved back are in %s. The "
-                               "backups made first hold all of this game's saves.", what, where,
-                               left);
+                               "stopped. Saves that could not be moved back are in %s.%s", what,
+                               where, left, backups);
         } else {
             player_saves_error(error, error_size, "%s%s could not be deleted, so nothing was "
                                "removed. Close any program using it and try again.", what, where);
@@ -14576,13 +14653,16 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
     if (named > 0u) {
         player_saves_error(error, error_size, "This game's saves were removed, but %s could not be "
                            "deleted. Close any program using it and delete it yourself, then "
-                           "remove the game again. The backups made first hold all of this game's "
-                           "saves.", left);
+                           "remove the game again.%s", left, backups);
         player_dev_log_add(app, "saves", "removed saves not deleted: %s", left);
         goto done;
     }
     *deleted += count;
     ok = true;
+    if (!backed_up) {
+        player_dev_log_add(app, "saves", "%s: the saves were deleted without a backup, as chosen",
+                           plan->disc_id);
+    }
     if (stick) {
         player_dev_log_add(app, "saves", "removed the game's own units from the shared stick; %lu "
                            "shared and %lu unclaimed stayed", (unsigned long)*stayed_shared,
@@ -14940,7 +15020,7 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
     if (stick.units.unit_count > 0u) {
         PlayerSavesResult backed_up =
             player_saves_zip_stick(app, game, &stick, stamp, PLAYER_SAVE_BACKUP_BEFORE_RESTORE,
-                                   NULL, 0u, sub, sizeof(sub));
+                                   NULL, 0u, NULL, sub, sizeof(sub));
         if (backed_up != PLAYER_SAVES_DONE) {
             player_saves_no_backup(backed_up, "restored", sub, error, error_size);
             goto done;
@@ -15146,7 +15226,7 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
     }
     if (exists &&
         player_saves_zip_stick(app, game, &stick, stamp, PLAYER_SAVE_BACKUP_BEFORE_ADD, NULL, 0u,
-                               sub, sizeof(sub)) == PLAYER_SAVES_FAILED) {
+                               NULL, sub, sizeof(sub)) == PLAYER_SAVES_FAILED) {
         player_saves_error(error, error_size, "Your saves could not be backed up first, so \"%s\" "
                            "was not replaced. %s", name, sub);
         goto done;
@@ -15332,8 +15412,8 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
         return PLAYER_SAVES_FAILED;
     }
     if (exists &&
-        player_saves_zip(app, game, folder, stamp, PLAYER_SAVE_BACKUP_BEFORE_ADD, 1u, NULL, 0, sub,
-                         sizeof(sub)) == PLAYER_SAVES_FAILED) {
+        player_saves_zip(app, game, folder, stamp, PLAYER_SAVE_BACKUP_BEFORE_ADD, 1u, NULL, 0, NULL,
+                         sub, sizeof(sub)) == PLAYER_SAVES_FAILED) {
         player_saves_error(error, error_size,
                            "Your saves could not be backed up first, so \"%s\" was not "
                            "replaced. %s", name, sub);

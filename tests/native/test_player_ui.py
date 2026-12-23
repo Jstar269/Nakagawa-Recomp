@@ -12189,6 +12189,71 @@ class NativePlayerUiTests(unittest.TestCase):
                       "a held action whose game is gone says it was dropped")
         self.assert_held_drop_logged(runs["remove"], "TEST00005")
 
+    REMOVE_SAVES = str(0x4403)
+    NO_BACKUP_BACK = str(0x4405)
+    NO_BACKUP_DELETE = str(0x4406)
+
+    def test_remove_with_saves_that_cannot_be_backed_up_asks(self) -> None:
+        """#5807: with a file where the game's backup folder goes, Remove with the saves asks
+        whether to delete them anyway, with Back focused, for saves on the shared Memory Stick and
+        in the game's own folder, with the keyboard alone and a controller alone. The Back button
+        and the Back press return to the dialog with its box still ticked and change nothing;
+        Delete without a backup removes the game and its saves. Failing-before: the error card,
+        and no way to delete the saves."""
+        stick = {**self.ready_stick_bring_in_fixture(),
+                 "Memory Stick/PSP/SAVEDATA/TEST00006_SLOT/PARAM.SFO": b"the other game's",
+                 # The first move's record: it moved nothing, so a save's name says whose it is.
+                 ".nakagawa-migration/psp-savedata/plan.json": (
+                     b'{"schema_version":2,"complete_legacy_scope":true,'
+                     b'"includes_stock_discovery":true,"sources":[],"units":[]}\n')}
+        own = {"TEST00005/PSP/SAVEDATA/TEST00005_SLOT/PARAM.SFO": b"first",
+               "TEST00006/PSP/SAVEDATA/TEST00006_SLOT/PARAM.SFO": b"second"}
+        blocked = {"../titles/TEST00005/save-backups": b"not a folder"}
+        devices = {"keyboard": ("KEY_RETURN", "KEY_ESCAPE", "KEY_"),
+                   "controller": ("PAD_SOUTH", "PAD_EAST", "PAD_DPAD_")}
+        for place, saves, gone in (
+                ("stick", stick, "Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/"),
+                ("own folder", own, "TEST00005/")):
+            for device, (activate, back, arrow) in devices.items():
+                def step(*keys: str) -> tuple[str, ...]:
+                    return tuple(event for key in keys for event in (key, "WAIT_MS=120"))
+
+                up, down, left, right = (f"{arrow}{way}" for way in ("UP", "DOWN", "LEFT", "RIGHT"))
+                ask = ("WAIT_MS=200", *step(activate, *(down,) * 6, left, right, activate,
+                                            up, activate, down, left, right, activate))
+                again = step(right, activate)
+                for ending, events in (("back", (*ask, *step(activate), *again, *step(back))),
+                                       ("delete", (*ask, *step(right, activate), "WAIT_MS=300"))):
+                    with self.subTest(place=place, device=device, ending=ending):
+                        run = self.next_ui_run("library", events, wait_background=True,
+                                               dedicated_data_root=True,
+                                               save_fixture={**saves, **blocked})
+                        frames = run["frames"]
+                        assert isinstance(frames, list)
+                        trail = [focus for focus, _ in itertools.groupby(
+                            frame["next_focus"] for frame in frames
+                            if frame["next_route"] == self.ROUTE_REMOVE)]
+                        asked = trail.index(self.NO_BACKUP_BACK)
+                        self.assertIn(self.REMOVE_SAVES, trail[:asked], trail)
+                        self.assertNotIn("error", [frame["view"] for frame in frames])
+                        kept = {name: data for name, data in run["save_fixture"].items()
+                                if name in saves}
+                        last = frames[-1]
+                        if ending == "back":
+                            self.assertEqual(trail.count(self.NO_BACKUP_BACK), 2, trail)
+                            self.assertNotIn(self.NO_BACKUP_DELETE, trail)
+                            self.assertEqual((last["next_route"], last["next_focus"]),
+                                             (self.ROUTE_REMOVE, self.REMOVE_CANCEL), trail)
+                            self.assertEqual(last["games"], frames[0]["games"])
+                            self.assertEqual(kept, saves)
+                        else:
+                            self.assertEqual(trail[asked:],
+                                             [self.NO_BACKUP_BACK, self.NO_BACKUP_DELETE], trail)
+                            self.assertEqual(last["next_route"], "1", trail)
+                            self.assertEqual(int(last["games"]), int(frames[0]["games"]) - 1)
+                            self.assertEqual(kept, {name: data for name, data in saves.items()
+                                                    if not name.startswith(gone)})
+
     def test_a_held_remove_with_saves_takes_only_that_games_saves(self) -> None:
         """#4555: with the saves box ticked, the held removal deletes the saves of the game the
         dialog named, never those of the game now at its position, and none when that game is

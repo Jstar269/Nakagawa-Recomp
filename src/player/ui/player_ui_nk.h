@@ -134,6 +134,7 @@ typedef enum {
     PLAYER_UI_ACTION_REMOVE_TOGGLE_DISC_COPY, /* its decrypted files and disc copy box */
     /* remove it; .primary holds PLAYER_UI_REMOVE_ALSO_* for what goes with it */
     PLAYER_UI_ACTION_REMOVE_CONFIRM,
+    PLAYER_UI_ACTION_REMOVE_NO_BACKUP_BACK,   /* back to the dialog: nothing is removed (#5807) */
     PLAYER_UI_ACTION_STALL_KEEP_WAITING,
     PLAYER_UI_ACTION_STALL_STOP_GAME,
     PLAYER_UI_ACTION_OPEN_BUILD_INPUT_FOLDER, /* fix a package-build preflight blocker */
@@ -1540,6 +1541,8 @@ enum {
     PLAYER_UI_ID_REMOVE_CONFIRM = 0x4402u,
     PLAYER_UI_ID_REMOVE_SAVES = 0x4403u,
     PLAYER_UI_ID_REMOVE_DISC_COPY = 0x4404u,
+    PLAYER_UI_ID_REMOVE_NO_BACKUP_BACK = 0x4405u,    /* the question when the saves could not be */
+    PLAYER_UI_ID_REMOVE_NO_BACKUP_DELETE = 0x4406u,  /* backed up (#5807) */
     PLAYER_UI_ID_STOP_KEEP = 0x4411u,
     PLAYER_UI_ID_STOP_CONFIRM = 0x4412u,
     PLAYER_UI_ID_LEAVE_CANCEL = 0x4413u,
@@ -1866,6 +1869,7 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
 /* What a confirmed removal also deletes, in PLAYER_UI_ACTION_REMOVE_CONFIRM's .primary. */
 #define PLAYER_UI_REMOVE_ALSO_SAVES 1u
 #define PLAYER_UI_REMOVE_ALSO_DISC_COPY 2u
+#define PLAYER_UI_REMOVE_WITHOUT_BACKUP 4u   /* only from the question about it (#5807) */
 typedef struct {
     const char *label;          /* "Built package" */
     uint64_t bytes;
@@ -1890,6 +1894,9 @@ typedef struct {
     const char *imported_discs[2];
     /* Which image leaves when another has its disc ID (#4415), else NULL. */
     const char *image_label;
+    /* Why the saves could not be backed up: the screen is then the question whether to delete
+       them anyway (#5807). NULL: the dialog itself. */
+    const char *no_backup;
     float logical_width;
     float logical_height;
 } PlayerUiRemoveModel;

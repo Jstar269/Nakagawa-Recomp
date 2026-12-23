@@ -425,7 +425,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_PAGE_LIBRARY, FLOW_PAGE_LIBRARY_FIND, FLOW_PAGE_TITLE, FLOW_PAGE_ABOUT,
                FLOW_ABOUT_NEWS_LOADING, FLOW_ABOUT_NEWS_READY, FLOW_ABOUT_NEWS_FAILED,
                FLOW_ABOUT_NEWS_EMPTY,
-               FLOW_PAGE_REMOVE,
+               FLOW_PAGE_REMOVE, FLOW_PAGE_REMOVE_NO_BACKUP,
                FLOW_PAGE_STOP, FLOW_PAGE_TITLE_ACE, FLOW_PAGE_TITLE_ENHANCED,
                FLOW_PAGE_TITLE_AUTHENTIC, FLOW_PAGE_TITLE_RENDER,
                FLOW_PAGE_TITLE_RENDER_EFFECTS, FLOW_PAGE_TITLE_FONT_NOTE,
@@ -1579,7 +1579,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         about.logical_height = g_flow_height;
         return player_ui_screen_about(ui, &about);
     }
-    if (which == FLOW_PAGE_REMOVE) {
+    if (which == FLOW_PAGE_REMOVE || which == FLOW_PAGE_REMOVE_NO_BACKUP) {
         static const PlayerUiRemoveItem items[] = {
             {"Built package", 3u * 1024u * 1024u}, {"Build cache", 512u * 1024u},
             {"Disc files Nakagawa copied", 40u * 1024u * 1024u}
@@ -1594,6 +1594,10 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         remove.disc_copy_bytes = 700u * 1024u * 1024u;
         remove.items = items;
         remove.item_count = sizeof(items) / sizeof(items[0]);
+        if (which == FLOW_PAGE_REMOVE_NO_BACKUP) {
+            remove.delete_saves = true;
+            remove.no_backup = NK_UI_STR(REMOVE_NO_BACKUP_NAME);
+        }
         remove.logical_width = g_flow_width;
         remove.logical_height = g_flow_height;
         return player_ui_screen_remove(ui, &remove);
@@ -15732,6 +15736,7 @@ static bool capture_text_size(const char *directory, const NkUiTextBackend *text
         {FLOW_PAGE_TITLE_ANDROID_FILE, "android-file-working", PLAYER_UI_ID_TITLE_SAVES, true},
         {FLOW_PAGE_ANDROID_READY, "android-ready", PLAYER_UI_ID_ANDROID_OPEN_FOLDER, false},
         {FLOW_PAGE_LEAVE, "leave", PLAYER_UI_ID_LEAVE_CANCEL, false},
+        {FLOW_PAGE_REMOVE_NO_BACKUP, "remove-no-backup", PLAYER_UI_ID_REMOVE_NO_BACKUP_BACK, false},
         {FLOW_PAGE_ADD_BUILD, "add-build", PLAYER_UI_ID_ADD_BUILD_CANCEL, false}
     };
     SDL_Surface *surface = SDL_CreateSurface(pixel_w, pixel_h, SDL_PIXELFORMAT_RGBA32);
@@ -18899,6 +18904,49 @@ static void test_leave_asks_first(void) {
         CHECK(flow_case_text_holds(FLOW_PAGE_LEAVE, sizes[i].w, sizes[i].h, FLOW_ID_LEAD,
                                    "Synthetic"),
               "the running game is still named");
+    }
+    g_flow_text_size_pct = saved;
+}
+
+/* The question a removal asks when the saves could not be backed up (#5807): the approved words
+   and the reason, Back drawn before the danger button, what each answers, and whole buttons in
+   small windows and with big text. */
+static void test_remove_no_backup_question(void) {
+    static const struct { int w, h, pct; } sizes[] = {
+        {1280, 720, 100}, {960, 540, 100}, {960, 540, 150}, {640, 480, 150}};
+    static const char *const labels[] = {"BACK", "DELETE WITHOUT A BACKUP"};
+    static char dump[65536];
+    const int saved = g_flow_text_size_pct;
+    PlayerUiAction result;
+    CHECK(dump_flow_case(FLOW_PAGE_REMOVE_NO_BACKUP, dump, sizeof(dump)) &&
+              dump_says(dump, "The saves couldn't be backed up.") &&
+              dump_says(dump, "Delete them anyway? This can't be undone.") &&
+              dump_says(dump, NK_UI_STR(REMOVE_NO_BACKUP_NAME)),
+          "the question says what failed, why, and what deleting means");
+    CHECK(strstr(dump, "\"BACK\"") != NULL &&
+              strstr(dump, "\"BACK\"") < strstr(dump, "\"DELETE WITHOUT A BACKUP\""),
+          "Back comes before Delete without a backup");
+    CHECK(!dump_says(dump, "Remove Synthetic Untested Fixture?"),
+          "the question takes the dialog's place");
+    result = activate_flow_button(PLAYER_UI_ID_REMOVE_NO_BACKUP_BACK, FLOW_PAGE_REMOVE_NO_BACKUP);
+    CHECK(result.kind == PLAYER_UI_ACTION_REMOVE_NO_BACKUP_BACK, "Back removes nothing");
+    result = activate_flow_button(PLAYER_UI_ID_REMOVE_NO_BACKUP_DELETE,
+                                  FLOW_PAGE_REMOVE_NO_BACKUP);
+    CHECK(result.kind == PLAYER_UI_ACTION_REMOVE_CONFIRM &&
+              (unsigned)result.primary ==
+                  (PLAYER_UI_REMOVE_ALSO_SAVES | PLAYER_UI_REMOVE_WITHOUT_BACKUP),
+          "Delete without a backup removes the saves too, and says so");
+    result = activate_flow_button(PLAYER_UI_ID_REMOVE_CONFIRM, FLOW_PAGE_REMOVE);
+    CHECK(result.kind == PLAYER_UI_ACTION_REMOVE_CONFIRM &&
+              ((unsigned)result.primary & PLAYER_UI_REMOVE_WITHOUT_BACKUP) == 0u,
+          "the dialog's own Remove always asks for the backup");
+    for (size_t i = 0u; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        g_flow_text_size_pct = sizes[i].pct;
+        for (size_t b = 0u; b < sizeof(labels) / sizeof(labels[0]); ++b) {
+            CHECK(flow_case_scrolled_shows_whole(FLOW_PAGE_REMOVE_NO_BACKUP, sizes[i].w,
+                                                 sizes[i].h, labels[b]),
+                  "the question's buttons are whole");
+        }
     }
     g_flow_text_size_pct = saved;
 }
@@ -22116,6 +22164,7 @@ int main(int argc, char **argv) {
     test_cancel_job_questions();
     test_stop_game_asks_first();
     test_leave_asks_first();
+    test_remove_no_backup_question();
     test_add_build_asks_first();
     test_rebuild_prompt_reminder_and_banner();
     test_rebuild_choice_goldens();

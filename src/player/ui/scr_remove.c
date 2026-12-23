@@ -4,7 +4,8 @@
 /* Remove from library (#1304): the game, what Nakagawa built for it with
    sizes, the promise about the disc image, and two boxes that stay off until
    the user ticks them: the saves, and the decrypted files and disc copy
-   (#2003). Cancel holds focus first.
+   (#2003). Cancel holds focus first. When the saves could not be backed up, it asks
+   whether to delete them anyway (#5807).
 
    Saves (#1883), Add to Steam (#2152) and Cheats (#2639), the title page's other
    dialogs, are here too: player_ui_screen_saves, player_ui_screen_steam and
@@ -52,6 +53,59 @@ static bool remove_choice_button(NkUi *ui, NkUiId id, const char *label, float w
     return nk_ui_take_activation(ui, id);
 }
 
+static PlayerUiPrimaryAction remove_also(const PlayerUiRemoveModel *model, unsigned with) {
+    if (model->delete_saves) with |= PLAYER_UI_REMOVE_ALSO_SAVES;
+    if (model->delete_disc_copy && model->has_disc_copy && !model->files_shared) {
+        with |= PLAYER_UI_REMOVE_ALSO_DISC_COPY;
+    }
+    return (PlayerUiPrimaryAction)with;
+}
+
+/* The saves could not be backed up before the removal (#5807): whether to delete them anyway.
+   Back, the button or the press, returns to the dialog with its boxes as they were. */
+static PlayerUiAction remove_no_backup(NkUi *ui, const PlayerUiRemoveModel *model) {
+    static const NkUiPromptItem prompts[] = {
+        {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(REMOVE_MOVE)}, {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(REMOVE_SELECT)},
+        {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(REMOVE_BACK)}
+    };
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    const char *remove = NK_UI_STR(REMOVE_NO_BACKUP_DELETE);
+    PlayerUiAction result = action(PLAYER_UI_ACTION_NONE, 0u, PLAYER_UI_PRIMARY_NONE);
+    NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+    NkUiFlowRow flow;
+    float inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
+                                 model->logical_height > 80.0f ? model->logical_height : 800.0f,
+                                 640.0f);
+    if (inner <= 0.0f) return result;
+    scr_flow_eyebrow(ui, FLOW_MARK_TRIANGLE, NK_UI_STR(REMOVE_HEADING), theme->warning);
+    nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(REMOVE_NO_BACKUP_TITLE), NK_UI_TYPE_TITLE,
+                    theme->paper);
+    if (model->no_backup[0] != '\0') {
+        nk_ui_text_role(ui, FLOW_ID_DETAILS, model->no_backup, NK_UI_TYPE_BODY_S, theme->muted);
+    }
+    nk_ui_text_role(ui, FLOW_ID_MESSAGE, NK_UI_STR(REMOVE_NO_BACKUP_ASK), NK_UI_TYPE_BODY,
+                    theme->paper);
+    if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
+        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(REMOVE_BACK), 0u));
+        if (nk_ui_button(ui, PLAYER_UI_ID_REMOVE_NO_BACKUP_BACK, NK_UI_STR(REMOVE_BACK), 0u)) {
+            result = action(PLAYER_UI_ACTION_REMOVE_NO_BACKUP_BACK, model->title_index,
+                            PLAYER_UI_PRIMARY_NONE);
+        }
+        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, remove, NK_UI_BUTTON_DANGER));
+        if (nk_ui_button(ui, PLAYER_UI_ID_REMOVE_NO_BACKUP_DELETE, remove, NK_UI_BUTTON_DANGER)) {
+            result = action(PLAYER_UI_ACTION_REMOVE_CONFIRM, model->title_index,
+                            remove_also(model, PLAYER_UI_REMOVE_WITHOUT_BACKUP));
+        }
+        nk_ui_flow_end(ui, &flow);
+    }
+    if (result.kind == PLAYER_UI_ACTION_NONE && nk_ui_take_event(ui, NK_UI_EV_BACK, NULL)) {
+        result = action(PLAYER_UI_ACTION_REMOVE_NO_BACKUP_BACK, model->title_index,
+                        PLAYER_UI_PRIMARY_NONE);
+    }
+    scr_flow_end(ui, "", prompts, 3u);
+    return result;
+}
+
 PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *model) {
     static const NkUiPromptItem prompts[] = {
         {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(REMOVE_MOVE)}, {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(REMOVE_SELECT)},
@@ -65,6 +119,7 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
     unsigned long long total = 0ull;
     size_t shown;
     if (ui == NULL || model == NULL) return result;
+    if (model->no_backup != NULL) return remove_no_backup(ui, model);
     theme = nk_ui_theme(ui);
     inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
                        model->logical_height > 80.0f ? model->logical_height : 800.0f, 640.0f);
@@ -180,13 +235,8 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
                                 PLAYER_UI_PRIMARY_NONE);
             }
             if (nk_ui_button(ui, PLAYER_UI_ID_REMOVE_CONFIRM, NK_UI_STR(REMOVE_CONFIRM), NK_UI_BUTTON_DANGER)) {
-                unsigned also =
-                    (model->delete_saves ? PLAYER_UI_REMOVE_ALSO_SAVES : 0u) |
-                    (model->delete_disc_copy && model->has_disc_copy && !model->files_shared
-                         ? PLAYER_UI_REMOVE_ALSO_DISC_COPY
-                         : 0u);
                 result = action(PLAYER_UI_ACTION_REMOVE_CONFIRM, model->title_index,
-                                (PlayerUiPrimaryAction)also);
+                                remove_also(model, 0u));
             }
             nk_ui_end_container(ui);
         }

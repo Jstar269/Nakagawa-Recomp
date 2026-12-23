@@ -344,6 +344,7 @@ struct PlayerUiNk {
     bool remove_delete_saves;
     bool remove_delete_disc_copy;
     bool remove_focus_pending;
+    PlayerNoBackup remove_no_backup;   /* the dialog asks about a backup that failed (#5807) */
     /* Saves (#1883): the title the dialog is for, its backups newest first and
        the page shown, the question it asks, and what the last action did. */
     NkUiId saves_focus;                 /* focus to give next frame, or 0 */
@@ -3119,7 +3120,26 @@ static bool player_ui_open_remove(PlayerUiNk *player, const PlayerApp *app, int 
     player->remove_delete_saves = false;
     player->remove_delete_disc_copy = false;
     player->remove_focus_pending = true;
+    player->remove_no_backup = PLAYER_NO_BACKUP_NONE;
     return true;
+}
+
+/* The removal ran and its saves could not be backed up (#5807): its game's page and dialog
+   again, as they were, with the question over the dialog. */
+static void player_ui_ask_no_backup(PlayerUiNk *player, PlayerApp *app) {
+    const PlayerRemoveAsk ask = app->remove_ask;
+    const int index = player_app_resolve_game(app, &ask.game);
+    memset(&app->remove_ask, 0, sizeof(app->remove_ask));
+    if (index < 0 || !player_ui_open_remove(player, app, index)) return;
+    player->remove_delete_saves = (ask.also & PLAYER_REMOVE_ALSO_SAVES) != 0u;
+    player->remove_delete_disc_copy = (ask.also & PLAYER_REMOVE_ALSO_DISC_COPY) != 0u;
+    player->remove_no_backup = ask.why;
+    app->selected_game_index = index;
+    player->title_game = ask.game;
+    (void)nk_ui_router_replace(player->router, PLAYER_UI_ROUTE_LIBRARY);
+    (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_TITLE);
+    nk_ui_router_set_focus(player->router, PLAYER_UI_ID_TITLE_REMOVE);
+    (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_REMOVE);
 }
 
 /* Saves (#1883). The dialog reads the save folder and the backups when it
@@ -4214,6 +4234,11 @@ bool player_ui_nk_handle_event(PlayerUiNk *player, const SDL_Event *event) {
                    player->saves_ask != PLAYER_UI_SAVES_ASK_NONE) {
             /* The Saves card's question answers Back with Cancel and the card
                stays (docs/PLAYER_UI_DESIGN.md); the router would close it. */
+            if (translated[i].down) nk_ui_push_event(player->ui, &translated[i]);
+        } else if (translated[i].type == NK_UI_EV_BACK &&
+                   nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_REMOVE &&
+                   player->remove_no_backup != PLAYER_NO_BACKUP_NONE) {
+            /* So does the removal's question about a backup that failed. */
             if (translated[i].down) nk_ui_push_event(player->ui, &translated[i]);
         } else if (translated[i].type == NK_UI_EV_BACK) {
             nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
@@ -5748,6 +5773,10 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_ANDROID);
         }
     }
+    if (app->remove_ask.why != PLAYER_NO_BACKUP_NONE &&
+        !player_ui_nk_flow_view(app->active_view)) {
+        player_ui_ask_no_backup(player, app);
+    }
     {
         /* The owner's first run: one click on COPY FILES AND CONTINUE swapped
            in the copy screen, whose CANCEL sits where the button was, and the
@@ -6709,7 +6738,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         } else {
             PlayerUiRemoveModel model;
             if (player->remove_focus_pending) {
-                nk_ui_focus(player->ui, PLAYER_UI_ID_REMOVE_CANCEL);
+                nk_ui_focus(player->ui, player->remove_no_backup != PLAYER_NO_BACKUP_NONE
+                                            ? PLAYER_UI_ID_REMOVE_NO_BACKUP_BACK
+                                            : PLAYER_UI_ID_REMOVE_CANCEL);
                 player->remove_focus_pending = false;
             }
             memset(&model, 0, sizeof(model));
@@ -6726,6 +6757,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.disc_copy_bytes = player->remove_plan.disc_copy_bytes;
             model.delete_disc_copy = player->remove_delete_disc_copy;
             model.files_shared = player->remove_plan.files_shared;
+            if (player->remove_no_backup != PLAYER_NO_BACKUP_NONE) {
+                model.no_backup = player_no_backup_text(player->remove_no_backup);
+            }
             for (size_t i = 0; i < sizeof(model.imported_discs) / sizeof(model.imported_discs[0]); i++) {
                 const char *path = player->remove_plan.imported_discs[i];
                 const char *name = path + strlen(path);
@@ -6737,6 +6771,10 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             action = player_ui_screen_remove(player->ui, &model);
             if (action.kind == PLAYER_UI_ACTION_BACK) {
                 (void)nk_ui_router_pop(player->router);
+                action.kind = PLAYER_UI_ACTION_NONE;
+            } else if (action.kind == PLAYER_UI_ACTION_REMOVE_NO_BACKUP_BACK) {
+                player->remove_no_backup = PLAYER_NO_BACKUP_NONE;
+                player->remove_focus_pending = true;
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_REMOVE_TOGGLE_SAVES) {
                 player->remove_delete_saves = !player->remove_delete_saves;

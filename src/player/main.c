@@ -3823,8 +3823,12 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         unsigned picked = (unsigned)action->primary;
         unsigned also = ((picked & PLAYER_UI_REMOVE_ALSO_SAVES) ? PLAYER_REMOVE_ALSO_SAVES : 0u) |
                         ((picked & PLAYER_UI_REMOVE_ALSO_DISC_COPY) ? PLAYER_REMOVE_ALSO_DISC_COPY
+                                                                    : 0u) |
+                        ((picked & PLAYER_UI_REMOVE_WITHOUT_BACKUP) ? PLAYER_REMOVE_WITHOUT_BACKUP
                                                                     : 0u);
-        if (!player_app_remove_game_and_data(app, index, also, reason, sizeof(reason))) {
+        /* With remove_ask set, the launcher asks whether to go on without a backup (#5807). */
+        if (!player_app_remove_game_and_data(app, index, also, reason, sizeof(reason)) &&
+            app->remove_ask.why == PLAYER_NO_BACKUP_NONE) {
             player_app_set_error(app, "REMOVE_FAILED", "The game was not removed", reason,
                                  "Back to library", VIEW_LIBRARY);
         }
