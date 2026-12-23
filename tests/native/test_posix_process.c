@@ -57,6 +57,9 @@ int main(void) {
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <sys/sysmacros.h>
+#endif
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -388,6 +391,41 @@ static void mkdir_private_symlink_subtest(void) {
     remove(link);
     rmdir(real);
     rmdir(root);
+}
+
+/* A folder on a read-only mount is told from one this user may not write (#4057). */
+static void folder_read_only_subtest(void) {
+    printf("[POSIX_PROCESS_TEST] Subtest: a read-only file system\n");
+    char root[NK_MAX_PATH], missing[NK_MAX_PATH + 16];
+    scratch_root(root, sizeof(root), "nk-read-only");
+    snprintf(missing, sizeof(missing), "%s/missing", root);
+    assert(!nk_platform_folder_is_read_only(root));
+    assert(chmod(root, 0500) == 0);
+    assert(!nk_platform_folder_is_read_only(root));
+    assert(!nk_platform_folder_is_read_only(missing));
+    assert(!nk_platform_folder_is_read_only(""));
+    assert(!nk_platform_folder_is_read_only(NULL));
+    rmdir(root);
+#if defined(__linux__) && !defined(__ANDROID__)
+    /* A test cannot mount without privileges, so ask about a read-only mount this system
+       already has. The device number tells it from another file system mounted over it. */
+    FILE *mounts = fopen("/proc/self/mountinfo", "r");
+    char line[4096], folder[NK_MAX_PATH], options[NK_MAX_PATH];
+    bool found = false;
+    while (mounts && !found && fgets(line, sizeof(line), mounts)) {
+        unsigned int device_major = 0u, device_minor = 0u;
+        struct stat st;
+        if (sscanf(line, "%*s %*s %u:%u %*s %511s %511s", &device_major, &device_minor, folder,
+                   options) != 4 ||
+            (strcmp(options, "ro") != 0 && strncmp(options, "ro,", 3) != 0) ||
+            stat(folder, &st) != 0 || major(st.st_dev) != device_major ||
+            minor(st.st_dev) != device_minor) continue;
+        found = true;
+        assert(nk_platform_folder_is_read_only(folder));
+    }
+    if (mounts) fclose(mounts);
+    if (!found) printf("[POSIX_PROCESS_TEST] SKIP: this system has no read-only mount to ask about\n");
+#endif
 }
 
 /* 13. The per-user folders nk_platform_get_path creates are owner-only. They were made
@@ -803,6 +841,7 @@ int main(int argc, char **argv) {
     desktop_tool_subtest();
 #endif
     mkdir_private_symlink_subtest();
+    folder_read_only_subtest();
     get_path_private_subtest();
     list_files_dot_subtest();
     child_signal_state_subtest();

@@ -49,7 +49,9 @@ Experimental archive ([install and what to check](SETUP.md#linux-x64-archive-exp
 builds from source. Hosted CI builds the runtime and the player on Linux and smoke-tests them without a display; a
 window, sound and controllers on a real Linux desktop are unreported
 ([#306](https://github.com/Jstar269/Nakagawa-Recomp/issues/306)). The **Steam Deck** is untested, and SteamOS ships
-no compiler, which building a game on Linux needs ([#4057](https://github.com/Jstar269/Nakagawa-Recomp/issues/4057)).
+no compiler, which building a game on Linux needs. An Experimental route builds games
+[in a container](SETUP.md#build-games-on-a-read-only-system) there, with no device result yet
+([#4057](https://github.com/Jstar269/Nakagawa-Recomp/issues/4057)).
 Wine and Proton aren't supported platforms ([details](SETUP.md#wine-and-proton)).
 
 **Next:** `main` is the development line toward v0.1.0, and the

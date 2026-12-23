@@ -987,6 +987,12 @@ typedef enum {
 
 NkHostKind nk_platform_host_kind(void);
 
+/* Whether nobody can write to this folder because its file system is read-only, rather than
+   for want of permission: true for /usr on a Linux system that is updated as one image, where
+   the distribution's packages cannot be added. False when the folder is missing or the host
+   does not say (Windows). */
+bool nk_platform_folder_is_read_only(const char *path);
+
 /* What kind of device this is, beside which system it runs (#5109): a Steam Deck is a Linux PC
    and a TV box runs Android, but neither is used like a desk computer. Decided once, from what
    the system reports locally (nothing is sent anywhere), by nk_device_form_from's rule below,

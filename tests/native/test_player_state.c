@@ -4973,6 +4973,16 @@ static void test_platform_seam_answers_for_this_host(void) {
     /* #5057: Android has no xdg-open; its card names no Linux program. */
     assert(strstr(player_folder_open_failure_hint(NK_HOST_ANDROID), "xdg") == NULL);
     assert(strstr(player_folder_open_failure_hint(NK_HOST_ANDROID), "Android") != NULL);
+    /* #4057: only Linux has the container route, and only where its system is read-only. */
+    assert(strstr(player_build_tool_missing_text(NK_HOST_LINUX, "gcc", true), "distrobox") != NULL);
+    assert(strstr(player_build_tool_missing_text(NK_HOST_LINUX, "gcc", false), "needs GCC") != NULL);
+    assert(strstr(player_build_tool_missing_text(NK_HOST_LINUX, "make", false),
+                  "needs GNU Make") != NULL);
+    assert(strstr(player_build_tool_missing_text(NK_HOST_LINUX, "python", false),
+                  "needs Python") != NULL);
+    assert(strstr(player_build_tool_missing_text(NK_HOST_MACOS, "gcc", true), "distrobox") == NULL);
+    assert(player_build_tool_missing_text(NK_HOST_ANDROID, "python", true) == NULL);
+    assert(player_build_tool_missing_text(NK_HOST_WINDOWS, "gcc", true) == NULL);
     {
         char message[1024];
         player_launcher_unavailable_message_for_host(NK_HOST_WINDOWS, "", false,
@@ -13418,6 +13428,18 @@ static void test_git_snapshot_sees_a_second_change(void) {
     printf("[PLAYER_STATE_TEST] the git-clean snapshot sees a change to a dirty file PASS\n");
 }
 
+#if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
+static bool folder_is_writable(const char *path) {
+    (void)path;
+    return false;
+}
+#if defined(__linux__)
+static bool usr_is_read_only(const char *path) {
+    return strcmp(path, "/usr") == 0;
+}
+#endif
+#endif
+
 static void test_package_build_lifecycle(const char *self_executable) {
     assert(self_executable && self_executable[0]);
     char sep = nk_platform_path_separator();
@@ -13661,14 +13683,31 @@ static void test_package_build_lifecycle(const char *self_executable) {
     /* gcc alone: the card names make and the package that provides it, and says
        nothing is downloaded here. It used to say only that Linux build-tool
        installation was in the works, even with every tool installed. */
+    package_builder_folder_read_only = folder_is_writable;
     assert(!player_app_rebuild_package(rebuild_app, 0));
     assert(rebuild_app->active_view == VIEW_ERROR);
     assert(strcmp(rebuild_app->last_error.error_code, "BUILD_TOOLCHAIN_MISSING") == 0);
-    assert(strstr(rebuild_app->last_error.message, "make was not found on PATH") != NULL);
+    assert(strstr(rebuild_app->last_error.message, "needs GNU Make") != NULL);
     assert(strstr(rebuild_app->last_error.message, "build-essential") != NULL);
-    assert(strstr(rebuild_app->last_error.message, "downloads build tools only on Windows") != NULL);
+    assert(strstr(rebuild_app->last_error.message, "BUILD_TOOLCHAIN_MISSING") == NULL);
+    assert(strstr(rebuild_app->last_error.details, "make was not found on PATH") != NULL);
+    assert(strstr(rebuild_app->last_error.details, "downloads build tools only on Windows") != NULL);
     assert(strstr(rebuild_app->last_error.message, "in the works") == NULL);
     assert(!rebuild_app->build_session.is_building);
+#if defined(__linux__)
+    /* #4057: where the system's own files are read-only (SteamOS, Fedora Silverblue) the
+       card sends the person to a container, not to packages they cannot install. */
+    package_builder_folder_read_only = usr_is_read_only;
+    rebuild_app->active_view = VIEW_LIBRARY;
+    assert(!player_app_rebuild_package(rebuild_app, 0));
+    assert(strcmp(rebuild_app->last_error.error_code, "BUILD_TOOLCHAIN_MISSING") == 0);
+    assert(strcmp(rebuild_app->last_error.message,
+                  player_build_tool_missing_text(NK_HOST_LINUX, "make", true)) == 0);
+    assert(strstr(rebuild_app->last_error.message, "build-essential") == NULL);
+    assert(strstr(rebuild_app->last_error.details, "distrobox enter nakagawa") != NULL);
+    assert(!rebuild_app->build_session.is_building);
+#endif
+    package_builder_folder_read_only = nk_platform_folder_is_read_only;
     snprintf(tool_path, sizeof(tool_path), "%s%cmake", host_tools, sep);
     write_text_file(tool_path, "fixture\n");
     rebuild_app->last_error.error_code[0] = '\0';
@@ -42000,8 +42039,8 @@ int main(int argc, char **argv) {
            this host has a 3.14 or 3.15 interpreter in a standard location. */
         assert(!player_app_start_package_build(capp, 0));
         assert(strcmp(capp->last_error.error_code, "BUILD_TOOLCHAIN_MISSING") == 0);
-        assert(strstr(capp->last_error.message, "was not found on PATH") != NULL);
-        assert(strstr(capp->last_error.message, "downloads build tools only on Windows") != NULL);
+        assert(strstr(capp->last_error.details, "was not found on PATH") != NULL);
+        assert(strstr(capp->last_error.details, "downloads build tools only on Windows") != NULL);
         assert(strstr(capp->last_error.message, "in the works") == NULL);
         assert(strstr(capp->last_error.message, "#") == NULL);
         assert(capp->prerequisites.phase != PLAYER_PREREQ_CONSENT);

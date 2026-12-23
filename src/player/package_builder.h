@@ -475,6 +475,8 @@ extern bool package_builder_test_download_available;
 /* The default MSYS2 UCRT64 install the build and its preflight look in after MSYS_PATH
  * ("C:/msys64/ucrt64"); a test points it at a folder of its own, or at none (NULL). */
 extern const char *package_builder_msys_default_prefix;
+/* What package_builder_system_read_only asks about /usr. */
+extern bool (*package_builder_folder_read_only)(const char *path);
 #endif
 
 /* Bundled build prerequisites (#1285). A release zip carries the pinned tree in
@@ -826,14 +828,21 @@ const char *package_builder_make_tool_name(void);
  * and a missing one is reported by package_builder_toolchain_missing. */
 bool package_builder_toolchain_download_available(void);
 
+/* Whether this is a Linux system whose own files are read-only (SteamOS, Fedora
+ * Silverblue, Bazzite), so its packages cannot be added in place. False in a
+ * container on such a system, whose own /usr is writable. */
+bool package_builder_system_read_only(void);
+
 /* Pure: report the first missing build tool (python, gcc, then the make
  * package_builder_make_tool_name names). Returns false and clears the outputs
  * when all three are present. On success out_tool holds the tool name and
  * out_message a BUILD_TOOLCHAIN_MISSING card body that names it and how to
  * install it: on Windows through the pinned prerequisite consent card, elsewhere
- * from the system's own packages, since no other platform has a download. */
+ * from the system's own packages, since no other platform has a download. On Linux
+ * with system_read_only (package_builder_system_read_only) those packages cannot be
+ * added, so it names the container route instead (#4057). */
 bool package_builder_toolchain_missing(
-    bool have_python, bool have_gcc, bool have_make,
+    bool have_python, bool have_gcc, bool have_make, bool system_read_only,
     char *out_tool, size_t out_tool_size,
     char *out_message, size_t out_message_size
 );

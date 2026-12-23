@@ -286,6 +286,12 @@ NkEntryKind (*package_builder_inspect_entry)(const char *, uint64_t *) = nk_plat
 #define package_builder_inspect_entry nk_platform_inspect_entry
 #endif
 
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+bool (*package_builder_folder_read_only)(const char *path) = nk_platform_folder_is_read_only;
+#else
+#define package_builder_folder_read_only nk_platform_folder_is_read_only
+#endif
+
 /* The default MSYS2 UCRT64 install (docs/SETUP.md, "PATH order"): on Windows the build
    and its preflight look in it after MSYS_PATH. Only their Windows branches read it. */
 #define PACKAGE_MSYS_DEFAULT_PREFIX "C:/msys64/ucrt64"
@@ -4057,6 +4063,10 @@ bool package_builder_toolchain_download_available(void) {
 #endif
 }
 
+bool package_builder_system_read_only(void) {
+    return nk_platform_host_kind() == NK_HOST_LINUX && package_builder_folder_read_only("/usr");
+}
+
 #if defined(_WIN32) || defined(_WIN64)
 #define PACKAGE_BUNDLE_EXE ".exe"
 #else
@@ -4189,7 +4199,7 @@ PackageBundleStatus package_builder_resolve_bundled_tools(const char *install_ro
 }
 
 bool package_builder_toolchain_missing(
-    bool have_python, bool have_gcc, bool have_make,
+    bool have_python, bool have_gcc, bool have_make, bool system_read_only,
     char *out_tool, size_t out_tool_size,
     char *out_message, size_t out_message_size
 ) {
@@ -4227,6 +4237,16 @@ bool package_builder_toolchain_missing(
         "Nakagawa downloads build tools only on Windows; here it uses the ones your system "
         "provides.";
 #endif
+    if (system_read_only && nk_platform_host_kind() == NK_HOST_LINUX) {
+        /* Ubuntu 24.04 is the oldest system the Linux archive supports, so what is built
+           there needs no newer glibc than the system outside the container has. */
+        python_fix = gcc_fix = make_fix =
+            "This system's own files are read-only, so its packages cannot add it. Build in a "
+            "container instead: distrobox create --name nakagawa --image "
+            "docker.io/library/ubuntu:24.04, then distrobox enter nakagawa.";
+        source =
+            "The other steps are in docs/SETUP.md, \"Build games on a read-only system\".";
+    }
     /* Android text is chosen at run time (nk_platform_host_kind), so it compiles on every host. */
     const char *python_where = python_path_where;
     if (nk_platform_host_kind() == NK_HOST_ANDROID) {

@@ -6791,6 +6791,17 @@ const char *player_folder_open_failure_hint(NkHostKind host) {
            "did not work here.";
 }
 
+const char *player_build_tool_missing_text(NkHostKind host, const char *tool,
+                                           bool system_read_only) {
+    if (host == NK_HOST_WINDOWS || host == NK_HOST_ANDROID || !tool) return NULL;
+    if (host == NK_HOST_LINUX && system_read_only) {
+        return NK_UI_STR(ERROR_BUILD_TOOLS_READ_ONLY_SYSTEM);
+    }
+    if (strcmp(tool, "python") == 0) return NK_UI_STR(ERROR_BUILD_TOOLS_NO_PYTHON);
+    if (strcmp(tool, "gcc") == 0) return NK_UI_STR(ERROR_BUILD_TOOLS_NO_GCC);
+    return NK_UI_STR(ERROR_BUILD_TOOLS_NO_MAKE);
+}
+
 const char *player_data_dir_unavailable_text(NkHostKind host) {
     switch (host) {
         case NK_HOST_WINDOWS:
@@ -10945,11 +10956,16 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
            package that provides it. */
         char missing_tool[32];
         char missing_message[1024];
-        (void)package_builder_toolchain_missing(have_python, have_gcc, have_make,
+        const bool read_only = package_builder_system_read_only();
+        (void)package_builder_toolchain_missing(have_python, have_gcc, have_make, read_only,
                                                 missing_tool, sizeof(missing_tool),
                                                 missing_message, sizeof(missing_message));
-        player_app_set_error(app, "BUILD_TOOLCHAIN_MISSING", "Build tools not found",
-                             missing_message, "Back to library", VIEW_LIBRARY);
+        const char *text = player_build_tool_missing_text(nk_platform_host_kind(), missing_tool,
+                                                          read_only);
+        player_app_set_error_with_details(app, "BUILD_TOOLCHAIN_MISSING", "Build tools not found",
+                                          text ? text : missing_message,
+                                          text ? missing_message : "",
+                                          "Back to library", VIEW_LIBRARY);
         return false;
     }
     if (!have_python || missing_toolchain) {

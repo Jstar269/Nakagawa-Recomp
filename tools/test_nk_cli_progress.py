@@ -1120,7 +1120,8 @@ class NkCliProgressTests(unittest.TestCase):
         from test_iso_parity import build_plain_mips_elf
 
         refusal = nk_doctor_checks.linux_build_library_gaps(
-            {}, sdl3_gap=lambda: "SDL3 dependency is missing.", vulkan_gaps=lambda _environ: (False, True))
+            {}, sdl3_gap=lambda: "SDL3 dependency is missing.", vulkan_gaps=lambda _environ: (False, True),
+            system_read_only=lambda: False)
         assert refusal is not None
         went_on = title_codegen_plan.PackageRouteError("PACKAGE_INVALID_GAME_NAME", "the planner went on")
         with tempfile.TemporaryDirectory(prefix="nk_cli_libs_test_") as tmpdir:
@@ -1169,7 +1170,8 @@ class NkCliProgressTests(unittest.TestCase):
         def gaps(sdl3: str | None, vulkan: tuple[bool, bool]) -> str:
             """The refusal, or an empty string when the build may go on."""
             refusal = nk_doctor_checks.linux_build_library_gaps(
-                {}, sdl3_gap=lambda: sdl3, vulkan_gaps=lambda _environ: vulkan)
+                {}, sdl3_gap=lambda: sdl3, vulkan_gaps=lambda _environ: vulkan,
+                system_read_only=lambda: False)
             self.assertIsInstance(refusal, (str, type(None)))
             return str(refusal) if refusal is not None else ""
 
@@ -1184,6 +1186,34 @@ class NkCliProgressTests(unittest.TestCase):
         self.assertNotIn("Vulkan", only_sdl3)
         everything = gaps("missing", (False, False))
         self.assertLessEqual(len(everything) - len("BUILD_LIBRARIES_MISSING: "), 400)
+
+    def test_a_read_only_linux_system_is_sent_to_a_container_for_its_libraries(self) -> None:
+        """#4057: SteamOS or Fedora Silverblue cannot add a distribution package in place."""
+        def gaps(sdl3: str | None, vulkan: tuple[bool, bool]) -> str | None:
+            refusal = nk_doctor_checks.linux_build_library_gaps(
+                {}, sdl3_gap=lambda: sdl3, vulkan_gaps=lambda _environ: vulkan,
+                system_read_only=lambda: True)
+            self.assertIsInstance(refusal, (str, type(None)))
+            return str(refusal) if refusal is not None else None
+
+        self.assertIsNone(gaps(None, (True, True)))
+        refusal = gaps("missing", (False, False))
+        assert refusal is not None
+        for words in ("SDL3's development files", "Vulkan's headers and loader library",
+                      "distrobox", "Build games on a read-only system", "docs/SETUP.md"):
+            self.assertIn(words, refusal)
+        for words in ("libvulkan-dev", "libsdl3-dev"):
+            self.assertNotIn(words, refusal)
+        self.assertLessEqual(len(refusal) - len("BUILD_LIBRARIES_MISSING: "), 400)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "asks Linux's own file systems")
+    def test_a_read_only_system_is_told_from_a_folder_this_user_may_not_write(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertFalse(nk_doctor_checks.linux_system_read_only(folder))
+            self.assertFalse(nk_doctor_checks.linux_system_read_only(folder + "/missing"))
+            with patch("os.statvfs") as mount:
+                mount.return_value.f_flag = os.ST_RDONLY
+                self.assertTrue(nk_doctor_checks.linux_system_read_only(folder))
 
     def test_the_linux_library_check_does_not_run_on_another_host_or_for_android(self) -> None:
         import title_codegen_plan

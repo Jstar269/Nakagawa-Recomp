@@ -2744,6 +2744,15 @@ NkHostKind nk_platform_host_kind(void) {
 #endif
 }
 
+bool nk_platform_folder_is_read_only(const char *path) {
+    struct statvfs info;
+    if (!path || !path[0] || statvfs(path, &info) != 0) return false;
+    if (info.f_flag & ST_RDONLY) return true;
+    /* A read-only btrfs subvolume on a writable mount has no mount flag; only the
+       write check answers, with EROFS before any permission. */
+    return access(path, W_OK) != 0 && errno == EROFS;
+}
+
 bool nk_platform_linux_steam_find_root(char *root, size_t root_cap,
                                       bool (*has_accounts)(const char *)) {
     char home[NK_MAX_PATH];

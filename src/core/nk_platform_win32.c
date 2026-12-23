@@ -2711,6 +2711,11 @@ NkHostKind nk_platform_host_kind(void) {
     return NK_HOST_WINDOWS;
 }
 
+bool nk_platform_folder_is_read_only(const char *path) {
+    (void)path;
+    return false;
+}
+
 NkDeviceForm nk_platform_device_form(void) {
     /* Windows handhelds report themselves only through SMBIOS strings this backend does not
        read yet (#5109); the rule then calls the machine a desktop, today's behaviour. */

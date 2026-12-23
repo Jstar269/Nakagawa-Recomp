@@ -37,7 +37,7 @@ caller:
 - Feature capabilities are asked, not inferred from the host: `package_builder_toolchain_download_available()`
   and `nk_update_install_supported()`.
 - User-facing text that names a host's own tools or folders takes an `NkHostKind`
-  (`player_data_dir_unavailable_text`, `player_folder_open_failure_hint`,
+  (`player_data_dir_unavailable_text`, `player_folder_open_failure_hint`, `player_build_tool_missing_text`,
   `player_launcher_unavailable_message_for_host`), so every host's words compile and are tested on
   every host.
 

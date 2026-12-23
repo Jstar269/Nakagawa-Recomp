@@ -140,6 +140,10 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ERROR_STICK_FOLDER_TITLE "Can't use this Memory Stick folder"
 #define NK_UI_EN_ERROR_STICK_FOLDER_MESSAGE "The game didn't start. Use a separate folder on this device's internal drive for your saves, then try again."
 #define NK_UI_EN_ERROR_FOLDER_OPEN_ANDROID "Android could not open it."
+#define NK_UI_EN_ERROR_BUILD_TOOLS_NO_PYTHON "Building a game needs Python 3.15 or 3.14, and none was found. Install it (on Ubuntu 24.04, python3.15 from the deadsnakes PPA), then build again."
+#define NK_UI_EN_ERROR_BUILD_TOOLS_NO_GCC "Building a game needs GCC, and it was not found. Install it from your distribution's packages (on Ubuntu, build-essential), then build again."
+#define NK_UI_EN_ERROR_BUILD_TOOLS_NO_MAKE "Building a game needs GNU Make, and it was not found. Install it from your distribution's packages (on Ubuntu, build-essential), then build again."
+#define NK_UI_EN_ERROR_BUILD_TOOLS_READ_ONLY_SYSTEM "This system's own files are read-only, so the tools that build a game can't be installed. Build your games in a distrobox container, then play them here (Experimental). The steps are in docs/SETUP.md, under \"Build games on a read-only system\"."
 #define NK_UI_EN_ERROR_SAVES_PATH_TOO_LONG_TITLE "The saves folder path is too long"
 #define NK_UI_EN_ERROR_SAVES_PATH_TOO_LONG_MESSAGE "The game wasn't started: Nakagawa's folder path is so long that moving saves to the shared Memory Stick would exceed the system limit. Your saves were not changed. Move Nakagawa to a shorter path; docs/FAILURE_CODES.md (MIGRATION_PATH_TOO_LONG) has the steps."
 /* Cards that name a next step (#4886, #4895, #5056, #5054). */

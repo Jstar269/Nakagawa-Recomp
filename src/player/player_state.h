@@ -2164,6 +2164,11 @@ const char *player_data_dir_unavailable_text(NkHostKind host);
    folder: Windows' own shell, Android's (through SDL), or xdg-open (through SDL)
    elsewhere. */
 const char *player_folder_open_failure_hint(NkHostKind host);
+/* The BUILD_TOOLCHAIN_MISSING card's sentence for the missing tool
+   package_builder_toolchain_missing named, or NULL where the card shows that function's own
+   message (Android, and Windows, which offers a download). */
+const char *player_build_tool_missing_text(NkHostKind host, const char *tool,
+                                           bool system_read_only);
 /* FOLDER_OPEN_FAILED: the file manager could not be asked to show path (reason
    is the host's error, or empty). The card names the folder so the user can
    open it themselves, and returns to the view it was raised from. The path is the

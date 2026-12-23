@@ -1433,12 +1433,12 @@ static void test_toolchain_preflight(void) {
     char tool[32];
     char msg[1024];
 
-    assert(!package_builder_toolchain_missing(true, true, true,
+    assert(!package_builder_toolchain_missing(true, true, true, false,
                                               tool, sizeof(tool), msg, sizeof(msg)));
     assert(tool[0] == '\0');
     assert(msg[0] == '\0');
 
-    assert(package_builder_toolchain_missing(true, false, true,
+    assert(package_builder_toolchain_missing(true, false, true, false,
                                              tool, sizeof(tool), msg, sizeof(msg)));
     assert(strcmp(tool, "gcc") == 0);
     assert(strstr(msg, "BUILD_TOOLCHAIN_MISSING") != NULL);
@@ -1471,7 +1471,7 @@ static void test_toolchain_preflight(void) {
 #else
     assert(strcmp(package_builder_make_tool_name(), "make") == 0);
 #endif
-    assert(package_builder_toolchain_missing(true, true, false,
+    assert(package_builder_toolchain_missing(true, true, false, false,
                                              tool, sizeof(tool), msg, sizeof(msg)));
     assert(strcmp(tool, package_builder_make_tool_name()) == 0);
     assert(strstr(msg, package_builder_make_tool_name()) != NULL);
@@ -1479,7 +1479,7 @@ static void test_toolchain_preflight(void) {
     assert(strstr(msg, "mingw32-make") == NULL);
 #endif
 
-    assert(package_builder_toolchain_missing(false, true, true,
+    assert(package_builder_toolchain_missing(false, true, true, false,
                                              tool, sizeof(tool), msg, sizeof(msg)));
     assert(strcmp(tool, "python") == 0);
     assert(strstr(msg, "python") != NULL);
@@ -1489,9 +1489,25 @@ static void test_toolchain_preflight(void) {
 #endif
 
     /* With several absent, the compiler is named first. */
-    assert(package_builder_toolchain_missing(true, false, false,
+    assert(package_builder_toolchain_missing(true, false, false, false,
                                              tool, sizeof(tool), msg, sizeof(msg)));
     assert(strcmp(tool, "gcc") == 0);
+
+    /* #4057: a Linux system with read-only system files cannot add its own packages, so
+       every missing tool gets the container route there, and no other host does. */
+    for (int missing = 0; missing < 3; missing++) {
+        assert(package_builder_toolchain_missing(missing != 0, missing != 1, missing != 2, true,
+                                                 tool, sizeof(tool), msg, sizeof(msg)));
+        const bool container = strstr(msg, "distrobox create --name nakagawa") != NULL;
+        assert(container == (nk_platform_host_kind() == NK_HOST_LINUX));
+        assert(strstr(msg, tool) != NULL);
+        if (container) {
+            assert(strstr(msg, "Build games on a read-only system") != NULL);
+            assert(strstr(msg, "build-essential") == NULL && strstr(msg, "deadsnakes") == NULL);
+        }
+    }
+    assert(!package_builder_toolchain_missing(true, true, true, true,
+                                              tool, sizeof(tool), msg, sizeof(msg)));
 
     /* PATH lookup refuses a name that cannot exist anywhere. */
     char found[NK_MAX_PATH];
