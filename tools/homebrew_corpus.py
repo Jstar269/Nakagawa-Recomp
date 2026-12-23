@@ -64,6 +64,8 @@ _SHA1 = re.compile(r"[0-9a-f]{40}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _ID = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
 _TARGET = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+#: One job of this repository's hosted CI, whose log shows the result.
+_HOSTED_JOB = re.compile(r"https://github\.com/Jstar269/[Nn]akagawa-[Rr]ecomp/actions/runs/[0-9]+/job/[0-9]+")
 _REPOSITORY = re.compile(r"https://[a-z0-9.-]+(/[A-Za-z0-9._-]+)+")
 #: The two route steps a smoke needs (docs/DEBUGGING.md, "Naming the buttons a route presses").
 _PAD_STEP = re.compile(r"DELAY [1-9][0-9]{0,3}|PRESS [A-Z]+(\+[A-Z]+)* [1-9][0-9]{0,3}")
@@ -138,6 +140,24 @@ def _check_git_source(source_id: str, source: dict[str, Any]) -> None:
             _fail(f"{source_id}: {key} must be a full 40-hex Git ID, never a branch or tag")
     if not _is_contained_relative(source.get("license_file")) or not source.get("project"):
         _fail(f"{source_id}: project and license_file are required")
+
+
+def _check_evidence(program_id: str, evidence: object, checks: list[str]) -> None:
+    """A PASS rests on a hosted run of a gate that still re-runs it; a local run never makes one."""
+    keys = {"commit", "environment", "gate", "checks", "run"}
+    if not isinstance(evidence, dict) or set(evidence) != keys:
+        _fail(f"{program_id}: PASS needs expected.evidence with exactly {', '.join(sorted(keys))}")
+    if not _SHA1.fullmatch(str(evidence["commit"])):
+        _fail(f"{program_id}: evidence.commit must be the full 40-hex Nakagawa commit that ran")
+    if not isinstance(evidence["environment"], str) or not evidence["environment"].startswith("GitHub-hosted "):
+        _fail(f"{program_id}: evidence.environment must name the GitHub-hosted runner it ran on")
+    if not isinstance(evidence["gate"], str) or not evidence["gate"].strip():
+        _fail(f"{program_id}: evidence.gate must name the hosted CI step that re-runs the check")
+    if not isinstance(evidence["run"], str) or not _HOSTED_JOB.fullmatch(evidence["run"]):
+        _fail(f"{program_id}: evidence.run must link the hosted job")
+    measured = evidence["checks"]
+    if not isinstance(measured, list) or sorted(map(str, measured)) != sorted(checks):
+        _fail(f"{program_id}: evidence.checks must be the program's smoke checks, {', '.join(checks)}")
 
 
 def _check_smoke(program_id: str, smoke: object, checks: list[str]) -> None:
@@ -230,9 +250,8 @@ def validate(corpus: dict[str, Any], lock: dict[str, Any] | None = None) -> None
         if status not in statuses:
             _fail(f"{program_id}: expected.status {status!r} is not one of {sorted(statuses)}")
         if status == "PASS":
-            _fail(f"{program_id}: PASS is refused: the corpus schema has no evidence field yet and every result "
-                  "stays UNMEASURED until a smoke run has measured it")
-        if "evidence" in expected:
+            _check_evidence(program_id, expected.get("evidence"), checks)
+        elif "evidence" in expected:
             _fail(f"{program_id}: expected.evidence is refused on {status}: only a measured PASS can carry evidence")
         issue = expected.get("issue")
         if status == "KNOWN_FAIL" and not (type(issue) is int and issue > 0):

@@ -81,8 +81,18 @@
         "nonblank_frame"
       ],
       "expected": {
-        "status": "UNMEASURED",
+        "status": "PASS",
         "issue": null,
+        "evidence": {
+          "commit": "7edfd673cc98b04fae106b01f5d90918a1d57e29",
+          "environment": "GitHub-hosted ubuntu-24.04, software Vulkan (lavapipe), Xvfb",
+          "gate": "Run the pinned gu-cube player smoke",
+          "checks": [
+            "first_frame",
+            "nonblank_frame"
+          ],
+          "run": "https://github.com/Jstar269/Nakagawa-Recomp/actions/runs/51032626811/job/157560599655"
+        },
         "note": "3D triangles through sceGu; the generality proof for the GE path with no title patches."
       }
     },

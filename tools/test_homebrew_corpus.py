@@ -185,24 +185,37 @@ class CorpusPinTests(unittest.TestCase):
             with self.assertRaises(homebrew_corpus.CorpusError):
                 homebrew_corpus.validate(broken)
 
-        refused(status="PASS")
-        refused(status="PASS", evidence="")
-        refused(status="PASS", evidence="reports/smoke/gu-cube.log")
-        refused(evidence="reports/smoke/gu-cube.log")
+        evidence = self.corpus["programs"][0]["expected"]["evidence"]
+        for broken_evidence in (None, "", "reports/smoke/gu-cube.log", {}, evidence | {"note": "extra"},
+                                {key: value for key, value in evidence.items() if key != "gate"}):
+            refused(status="PASS", evidence=broken_evidence)
+        for change in (
+            {"commit": "7edfd673c"},
+            {"environment": "a local container"},
+            {"gate": " "},
+            {"checks": ["first_frame"]},
+            {"checks": ["first_frame", "nonblank_frame", "audio_output"]},
+            {"run": "https://github.com/someone/fork/actions/runs/1/job/2"},
+            {"run": evidence["run"] + "\n"},
+        ):
+            refused(status="PASS", evidence=evidence | change)
+        # Only a PASS carries evidence.
+        refused(status="UNMEASURED")
+        refused(status="KNOWN_FAIL", issue=2144)
         for issue in (True, "308", 0, -1, 3.5):
             refused(status="KNOWN_FAIL", issue=issue)
 
     def test_known_fail_must_name_its_issue(self) -> None:
         broken = copy.deepcopy(self.corpus)
-        broken["programs"][0]["expected"].update(status="KNOWN_FAIL", issue=None)
+        broken["programs"][1]["expected"].update(status="KNOWN_FAIL", issue=None)
         with self.assertRaisesRegex(homebrew_corpus.CorpusError, "KNOWN_FAIL needs"):
             homebrew_corpus.validate(broken)
-        broken["programs"][0]["expected"]["issue"] = 308
+        broken["programs"][1]["expected"]["issue"] = 308
         homebrew_corpus.validate(broken)
 
-        self.corpus["programs"][0]["expected"] = {"status": "KNOWN_FAIL", "issue": 2144, "boundary": "sceExampleCall"}
+        self.corpus["programs"][1]["expected"] = {"status": "KNOWN_FAIL", "issue": 2144, "boundary": "sceExampleCall"}
         homebrew_corpus.validate(self.corpus)
-        self.corpus["programs"][0]["expected"] = {"status": "UNMEASURED", "issue": None, "boundary": "sceExampleCall"}
+        self.corpus["programs"][1]["expected"] = {"status": "UNMEASURED", "issue": None, "boundary": "sceExampleCall"}
         with self.assertRaisesRegex(homebrew_corpus.CorpusError, "where a KNOWN_FAIL stops"):
             homebrew_corpus.validate(self.corpus)
 
@@ -617,6 +630,15 @@ class CorpusRecordsTests(unittest.TestCase):
             self.assertIsNotNone(row, program["id"])
             assert row is not None
             self.assertTrue(row.rstrip(" |").endswith(f"| {program['expected']['status'].lower()}"), row)
+
+    def test_a_recorded_pass_names_a_step_hosted_ci_still_runs(self) -> None:
+        workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        page = COMPATIBILITY.read_text(encoding="utf-8")
+        for program in self.corpus["programs"]:
+            if program["expected"]["status"] == "PASS":
+                evidence = program["expected"]["evidence"]
+                self.assertIn(f"      - name: {evidence['gate']}\n", workflow)
+                self.assertIn(evidence["run"], page)
 
     def test_every_copyright_holder_is_credited(self) -> None:
         for program in self.corpus["programs"]:

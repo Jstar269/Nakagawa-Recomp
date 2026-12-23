@@ -209,7 +209,7 @@ The table shows the results recorded in the corpus manifest.
 
 | Program | PSPSDK sample | Smoke checks | Recorded result |
 | :--- | :--- | :--- | :--- |
-| `gu-cube` | `gu/cube` | first_frame, nonblank_frame | unmeasured |
+| `gu-cube` | `gu/cube` | first_frame, nonblank_frame | pass |
 | `controller-basic` | `controller/basic` | first_frame, scripted_input | unmeasured |
 | `audio-polyphonic` | `audio/polyphonic` | first_frame, audio_output | unmeasured |
 | `savedata-utility` | `savedata/utility` | first_frame, scripted_input, save_round_trip | unmeasured |
@@ -222,8 +222,9 @@ passed hosted Linux CI with 120 accepted presents
 A local `controller-basic` run at `753fa4bb` showed the expected neutral and held-Cross glyphs with 159 accepted
 presents in each case ([controller run in PR #2997](https://github.com/Jstar269/nakagawa-recomp/pull/2997)).
 On 2026-12-23, all five programs passed `smoke` in a local Ubuntu 24.04 container with a software Vulkan device
-(lavapipe). The manifest still records every result as unmeasured: a local run doesn't make a pass, and the schema
-has no evidence field for a hosted one yet.
+(lavapipe). A local run doesn't make a pass. A pass needs a hosted run, named in the manifest with its commit,
+its environment, its checks and the CI step that repeats it. Only `gu-cube` has one: the nightly run at `7edfd673c`
+([CI job](https://github.com/Jstar269/Nakagawa-Recomp/actions/runs/51032626811/job/157560599655)).
 
 ## Title compatibility
 
