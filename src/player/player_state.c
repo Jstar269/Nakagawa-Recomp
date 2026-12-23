@@ -6766,22 +6766,40 @@ void player_app_set_pick_again_error(PlayerApp *app, const char *code, const cha
     app->last_error.pick_again = true;
 }
 
-void player_app_error_recover(PlayerApp *app) {
-    if (!app) return;
-    player_app_discard_launch_request(app);
-    if (app->last_error.return_view == VIEW_PREREQ_CONSENT &&
-        app->prerequisites.phase == PLAYER_PREREQ_FAILED) {
-        player_app_prereq_retry(app);
-    } else if (app->last_error.return_view == VIEW_BUILDING_PACKAGE &&
-               player_app_build_session_is_android_export(app)) {
+/* The screen a card came from, for its button and for Back. */
+static void player_app_error_show_return_view(PlayerApp *app) {
+    if (app->last_error.return_view == VIEW_BUILDING_PACKAGE &&
+        player_app_build_session_is_android_export(app)) {
         /* Back to build: a build for Android has its own dialog, never the PC build's card.
            Asked here, not when the card opened, as the build can change while it is up. */
         app->android_export.open_dialog = true;
         player_app_set_view(app, VIEW_LIBRARY);
     } else {
         player_app_set_view(app, app->last_error.return_view);
-        if (app->last_error.pick_again) app->request_file_picker = true;
     }
+}
+
+void player_app_error_recover(PlayerApp *app) {
+    if (!app) return;
+    player_app_discard_launch_request(app);
+    if (app->last_error.return_view == VIEW_PREREQ_CONSENT &&
+        app->prerequisites.phase == PLAYER_PREREQ_FAILED) {
+        player_app_prereq_retry(app);
+        return;
+    }
+    player_app_error_show_return_view(app);
+    if (app->last_error.pick_again) app->request_file_picker = true;
+}
+
+void player_app_error_back(PlayerApp *app) {
+    if (!app) return;
+    player_app_discard_launch_request(app);
+    if (app->last_error.return_view == VIEW_PREREQ_CONSENT) {
+        /* Only Retry download asks the build tools question again (player_app_prereq_retry). */
+        player_app_set_view(app, VIEW_LIBRARY);
+        return;
+    }
+    player_app_error_show_return_view(app);
 }
 
 void player_app_set_error_with_details(PlayerApp *app, const char *code, const char *title,

@@ -2141,6 +2141,9 @@ void player_app_set_pick_again_error(PlayerApp *app, const char *code, const cha
 /* The error card's recovery button: back to its return view, opening the disc picker only for a
    card that still asks to pick again; a failed build tools download retries instead. */
 void player_app_error_recover(PlayerApp *app);
+/* Esc and the controller's B on the error card: back to its return view, never the button's own
+   action. A failed build tools download has no question to go back to, so it leaves to the library. */
+void player_app_error_back(PlayerApp *app);
 /* player_app_set_error, plus the technical text a plain card keeps in its
    details box and in Copy details (a tool's own error line, a path). */
 void player_app_set_error_with_details(PlayerApp *app, const char *code, const char *title,

@@ -1290,7 +1290,8 @@ Drawn by the runtime over the frozen game frame under the `scrim` while the game
    (`nk_ui_text_break`), as in Details.
 5. Details (`DATA`, `muted`, wrapped in a ground-filled box): paths, the boundary, the log file.
 6. Buttons: the recovery action first and primary (default "Back to library"), then a retry when the failure can
-   be retried, then COPY DETAILS.
+   be retried (or "Open data folder" on the factory reset refusal), then COPY DETAILS. Esc and the controller's B
+   go back to the screen the card came from and never run the recovery action.
 7. A reportable game-stop error with a disc ID adds REPORT THIS GAME and SEE EXISTING REPORTS. When the stop maps
    to a known issue, the row also says "This is a known issue (#N)." and offers VIEW ISSUE #N ON GITHUB.
    COPY DETAILS writes text to the clipboard; review it before sharing because it can still show local paths

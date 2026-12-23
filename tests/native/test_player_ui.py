@@ -4331,6 +4331,15 @@ class NativePlayerUiTests(unittest.TestCase):
         back = self.run_player("psp-fonts", ("WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100"))
         self.assertEqual(self.screens(back)[-1][0], "settings", "Esc goes back to Settings")
 
+    def test_back_on_a_card_from_settings_returns_to_settings(self) -> None:
+        """#5556: Esc and the pad's B on an error card go where the card's own button goes.
+        Failing before: a card raised in Settings left to the library."""
+        for press in ("KEY_RETURN", "KEY_ESCAPE", "PAD_EAST"):
+            with self.subTest(press=press):
+                run = self.run_player("factory-reset", ("WAIT_MS=100", press, "WAIT_MS=100"),
+                                      dedicated_data_root=True)
+                self.assertEqual([view for view, _ in self.screens(run)], ["error", "settings"])
+
     @unittest.skipUnless(sys.platform == "win32", "the Windows shell's Open folder (player_host.c)")
     def test_open_folder_reports_a_folder_the_shell_could_not_open(self) -> None:
         """Audit 2026-11-17: Open folder handed the UTF-8 path to ShellExecuteA, which reads

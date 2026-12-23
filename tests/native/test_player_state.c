@@ -29418,6 +29418,38 @@ static void test_replaced_pick_again_card_opens_no_picker(void) {
     free(app);
 }
 
+/* #5556: Back (Esc or B) on a card goes where the card came from and never does what its button
+   does: no disc picker, no second try at the build tools download. */
+static void test_back_on_a_card_goes_where_it_came_from(void) {
+    static const PlayerView views[] = {VIEW_SETTINGS, VIEW_PSP_FONTS, VIEW_SETUP_WIZARD,
+                                       VIEW_BUILDING_PACKAGE, VIEW_LIBRARY};
+    printf("[PLAYER_STATE_TEST] Subtest: Back on a card goes where it came from\n");
+    fflush(stdout);
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    for (size_t i = 0; i < sizeof(views) / sizeof(views[0]); i++) {
+        player_app_set_pick_again_error(app, "ISO_CORRUPT", "Title", "x", views[i]);
+        player_app_error_back(app);
+        assert(app->active_view == views[i] && !app->request_file_picker);
+    }
+
+    app->prerequisites.phase = PLAYER_PREREQ_DOWNLOAD;
+    player_app_prereq_fail(app, "PREREQUISITE_INSTALL_FAILED", "A plain sentence.");
+    player_app_error_back(app);
+    assert(app->active_view == VIEW_LIBRARY);
+    assert(app->prerequisites.phase == PLAYER_PREREQ_FAILED);
+
+    /* A build for Android shows its own dialog over the library, as the button does. */
+    app->build_session.session_generation = app->prerequisite_session_generation + 1;
+    snprintf(app->build_session.android_apk_path, sizeof(app->build_session.android_apk_path),
+             "%s", "game.apk");
+    player_app_set_error(app, "PACKAGE_BUILD_IN_PROGRESS", "Title", "x", "Back to build",
+                         VIEW_BUILDING_PACKAGE);
+    player_app_error_back(app);
+    assert(app->active_view == VIEW_LIBRARY && app->android_export.open_dialog);
+    free(app);
+}
+
 /* #5363: a file to add that is not there gets its own card, with its name and Choose another
  * disc; one that is there, whatever it holds, is left for the disc check. */
 static void test_missing_file_to_add_says_so(void) {
@@ -42996,6 +43028,7 @@ int main(int argc, char **argv) {
     test_prerequisite_resume_follows_the_title();
     test_picker_reply_must_match_its_request();
     test_replaced_pick_again_card_opens_no_picker();
+    test_back_on_a_card_goes_where_it_came_from();
     test_missing_file_to_add_says_so();
     test_android_file_job();
     test_android_file_job_refuses_a_disc();
