@@ -1142,6 +1142,8 @@
     "src/rt/strbuf.h",
     "src/rt/texrepl.c",
     "src/rt/texrepl.h",
+    "src/rt/texrepl_dds.c",
+    "src/rt/texrepl_dds.h",
     "src/rt/title_config.c",
     "src/rt/title_config.h",
     "src/rt/verify.c",
