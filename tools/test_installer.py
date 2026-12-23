@@ -59,6 +59,10 @@ def _section(text: str, name: str) -> str:
     return match.group(1) if match else ""
 
 
+def _files_lines(text: str) -> list[str]:
+    return [line for line in _code(_section(text, "Files")).splitlines() if line.strip()]
+
+
 class InstallerScriptTests(unittest.TestCase):
     """Rules the script keeps; each is a promise in the design (docs and issue #2208)."""
 
@@ -134,10 +138,14 @@ class InstallerScriptTests(unittest.TestCase):
         self.assertIsNone(re.search(r"(?i)\bpostinstall\b", script), "Setup must have no postinstall flag")
 
     def test_the_files_are_the_package_and_get_deterministic_times(self):
-        files = [line for line in _section(self.text, "Files").splitlines() if line.strip()]
-        self.assertEqual(len(files), 1)
+        files = _files_lines(self.text)
+        self.assertEqual(len(files), 2)
         self.assertTrue(files[0].startswith('Source: "{#PackageDir}\\*"'))
-        self.assertIn("touch", files[0].split("Flags:")[1])
+        # Everything but the list, then the list: an interrupted upgrade keeps the previous install's (#5578).
+        self.assertIn(f'Excludes: "\\{build_installer.SUMS_NAME}"', files[0])
+        self.assertTrue(files[1].startswith(f'Source: "{{#PackageDir}}\\{build_installer.SUMS_NAME}"'))
+        for line in files:
+            self.assertIn("touch", line.split("Flags:")[1])
         self.assertEqual(_directive(self.text, "TouchDate"), "{#TouchDate}")
         self.assertEqual(_directive(self.text, "TouchTime"), "{#TouchTime}")
         self.assertEqual(_directive(self.text, "TimeStampsInUTC"), "yes")
@@ -945,6 +953,42 @@ class RealCompilerTests(unittest.TestCase):
             later = build_installer.build_installer(package, "0.0.2", root / "out-later", source_date_epoch=1793900000 + 86400,
                                                     verify_runtime=lambda _bin: None)
             self.assertNotEqual(later["sha256"], digests[0])
+
+
+@unittest.skipUnless(_RUN_COMPILER_TESTS, _NO_COMPILER)
+class RealInterruptedUpgradeTests(unittest.TestCase):
+    """The script's own ``[Files]`` lines in a Setup that only copies: no uninstall entry, shortcut or ``[Code]``."""
+
+    def test_an_interrupted_upgrade_keeps_the_previous_list_until_every_file_is_copied(self):
+        with tempfile.TemporaryDirectory(prefix="nk-installer-interrupt-") as temp:
+            root = Path(temp)
+            package = root / "package"
+            _player_package(package)
+            script = root / "copy-only.iss"
+            script.write_text(
+                "[Setup]\nAppName=Nakagawa copy-only test\nAppVersion=1\nDefaultDirName={autopf}\\nakagawa-copy-only-test\n"
+                "PrivilegesRequired=lowest\nUninstallable=no\nCloseApplications=no\nOutputBaseFilename=copy-only\n"
+                "[Files]\n" + "\n".join(_files_lines(SCRIPT.read_text(encoding="utf-8"))) + "\n", encoding="utf-8")
+            compiled = subprocess.run([str(build_installer.find_iscc()), "/Q", f"/DPackageDir={package}", f"/O{root}",
+                                       str(script)], capture_output=True, text=True, timeout=120, check=False)
+            self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
+
+            app = root / "app"
+            player = app / "bin" / "nakagawa_player.exe"
+            player.parent.mkdir(parents=True)
+            for path in (player, app / "LICENSE", app / build_installer.SUMS_NAME):
+                path.write_bytes(b"previous")
+            command = [str(root / "copy-only.exe"), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/CURRENTUSER", "/NORESTART",
+                       "/SP-", f"/DIR={app}"]
+            # On Windows an open file cannot be replaced, so Setup stops at the player with other files copied.
+            with player.open("rb"):
+                stopped = subprocess.run(command, timeout=120, check=False)
+            self.assertNotEqual(stopped.returncode, 0)
+            self.assertEqual((app / "LICENSE").read_bytes(), b"licence")
+            self.assertEqual((app / build_installer.SUMS_NAME).read_bytes(), b"previous")
+
+            self.assertEqual(subprocess.run(command, timeout=120, check=False).returncode, 0)
+            self.assertEqual(verify_installer.compare_installed(package, app), [])
 
 
 def _junction(target: Path, link: Path) -> None:

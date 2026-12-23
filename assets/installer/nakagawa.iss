@@ -107,7 +107,10 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; Flags: unchecked
 
 [Files]
-Source: "{#PackageDir}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion touch
+; SHA256SUMS.txt is copied last (Setup copies in this order): an upgrade that is stopped halfway leaves the previous
+; install's list in place, so the next run still knows which files to clean up (CurStepChanged).
+Source: "{#PackageDir}\*"; DestDir: "{app}"; Excludes: "\SHA256SUMS.txt"; Flags: recursesubdirs createallsubdirs ignoreversion touch
+Source: "{#PackageDir}\SHA256SUMS.txt"; DestDir: "{app}"; Flags: ignoreversion touch
 
 [Icons]
 Name: "{userprograms}\{#ShortcutName}"; Filename: "{app}\bin\{#AppExe}"; WorkingDir: "{app}\bin"; AppUserModelID: "{#AppUserModelID}"
