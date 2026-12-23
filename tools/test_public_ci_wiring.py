@@ -736,7 +736,7 @@ class PublicCiWiringTests(unittest.TestCase):
         step = "\n".join(_ci_step(
             native_tools,
             "Run native core test suite (hostile parsers, catalog, launch resolution, POSIX process)") or [])
-        self.assertIn("run: NK_REQUIRE_SDL3=1 make CC=gcc native-core-tests", step)
+        self.assertIn('run: NK_REQUIRE_SDL3=1 make -j"$(nproc)" CC=gcc native-core-tests', step)
         make = shutil.which("mingw32-make") or shutil.which("make")
         if not make:
             self.skipTest("GNU Make is required for the behavioural check")
@@ -871,7 +871,7 @@ class PublicCiWiringTests(unittest.TestCase):
         """#3523: native_tools runs the parser selftests under clang UBSan in trap mode so
         pointer-overflow on NULL + 0 (not trapped by gcc UBSan) is caught in CI."""
         native_tools = _ci_job_blocks()["native_tools"]
-        deps = _ci_step(native_tools, "Install native test dependencies")
+        deps = _ci_step(native_tools, "Key the native apt packages")
         self.assertIsNotNone(deps)
         assert deps is not None
         self.assertRegex("\n".join(deps), r"\bclang\b")
@@ -1000,7 +1000,7 @@ class PublicCiWiringTests(unittest.TestCase):
         self.assertLess(sdl_step, player_step)
         self.assertLess(showcase_step, stage_step)
         self.assertIn("-DBUILD_PLAYER=ON", native_tools)
-        self.assertIn('cmake --build "$player_build" --parallel 2', native_tools)
+        self.assertIn('cmake --build "$player_build" --parallel "$(nproc)"', native_tools)
         self.assertIn('ctest --test-dir "$player_build" --output-on-failure', native_tools)
         self.assertIn('"$player_build/nakagawa_player" --help', native_tools)
         self.assertIn('grep -Fq "Usage: nakagawa_player"', native_tools)
@@ -1139,8 +1139,6 @@ class PublicCiWiringTests(unittest.TestCase):
             self.skipTest(reason)
 
         jobs = _ci_job_blocks()
-        workflow = ROOT / ".github" / "workflows" / "ci.yml"
-        workflow_hash = hashlib.sha256(workflow.read_bytes()).hexdigest()[:16]
         version = "3.4.22"
         commit = "4efb4a0d95e8187a77f2574d197e6843e483c5bf"
         tools = textwrap.dedent("""\
@@ -1160,16 +1158,21 @@ class PublicCiWiringTests(unittest.TestCase):
                 github_env = Path(tmp) / "env"
                 github_output = Path(tmp) / "output"
                 env = dict(os.environ, LC_ALL="C", GITHUB_ENV=_bash_path(github_env),
-                           GITHUB_OUTPUT=_bash_path(github_output))
+                           GITHUB_OUTPUT=_bash_path(github_output), NK_APT_PACKAGES="clang cmake",
+                           RUNNER_TEMP=_bash_path(tmp))
                 result = subprocess.run(
                     [*shell, script], cwd=ROOT, env=env,
                     capture_output=True, text=True, timeout=30, check=False,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(github_env.read_text(encoding="utf-8").splitlines(),
-                                 [f"SDL3_VERSION={version}", f"SDL3_COMMIT={commit}"])
-                self.assertEqual(github_output.read_text(encoding="utf-8").splitlines(),
-                                 [f"key=sdl3-{version}-{commit}-gcc13.3.0-cmake3.31.6-{workflow_hash}"])
+                exported = github_env.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(exported[:2], [f"SDL3_VERSION={version}", f"SDL3_COMMIT={commit}"])
+                self.assertEqual(len(exported), 3)
+                recipe = (Path(tmp) / "build-sdl3.sh").read_bytes()
+                recipe_hash = hashlib.sha256(b"clang cmake\n" + recipe).hexdigest()[:16]
+                published = f"sdl3-v2-{version}-{commit}-gcc13.3.0-cmake3.31.6-{recipe_hash}"
+                self.assertEqual(exported[2], f"NK_SDL3_KEY={published}")
+                self.assertEqual(github_output.read_text(encoding="utf-8").splitlines(), [f"key={published}"])
 
                 directory = Path(tmp) / "directory"
                 directory.mkdir()
@@ -1190,7 +1193,7 @@ class PublicCiWiringTests(unittest.TestCase):
                     capture_output=True, text=True, timeout=30, check=False,
                 )
                 self.assertEqual(result.returncode, 65, result.stderr)
-                self.assertFalse(failed_output.exists(), "a failed workflow hash must not publish a cache key")
+                self.assertFalse(failed_output.exists(), "a failed recipe hash must not publish a cache key")
 
     def test_workflow_run_scalar_preserves_comments_and_heredoc_payload(self) -> None:
         job = textwrap.dedent("""\
@@ -2005,11 +2008,11 @@ _NATIVE_SERIAL_GATES = {
     "Run import-coverage and fake-success audit gate": "run: python tools/import_audit_gate.py",
     "Run provenance record and disposition gap check": "run: python tools/provenance_record_gap.py --check",
     "Compile host-neutral runtime objects on Linux":
-        "run: make GAME_NAME=ci BUILD_DIR=build/portable-check CC=gcc portable-core-objects",
+        'run: make -j"$(nproc)" GAME_NAME=ci BUILD_DIR=build/portable-check CC=gcc portable-core-objects',
     "Check 32-bit format specifier portability across portable core":
         "run: python tools/format_portability_check.py",
     "Run native core test suite (hostile parsers, catalog, launch resolution, POSIX process)":
-        "run: NK_REQUIRE_SDL3=1 make CC=gcc native-core-tests",
+        'run: NK_REQUIRE_SDL3=1 make -j"$(nproc)" CC=gcc native-core-tests',
     "Run the parser mutation fuzzers under ASan and UBSan":
         'run: make CC=gcc BUILD_ROOT="$RUNNER_TEMP/fuzz-parsers-build" FUZZ_ITERS=5000 fuzz-parsers',
     "Run the parser selftests under clang UBSan (trap mode)":
@@ -2056,7 +2059,7 @@ _NATIVE_SERIAL_GATES = {
     "Configure, build, and test CMake Linux player": 'ctest --test-dir "$player_build" --output-on-failure',
     "Build the CMake Linux Release configuration": "-DBUILD_PLAYER=ON -DCMAKE_BUILD_TYPE=Release",
     "Build the CMake Linux player against the bootstrapped SDL3":
-        'cmake --build "$bootstrap_build" --parallel 2 --target SDL3-shared nakagawa_player',
+        'cmake --build "$bootstrap_build" --parallel "$(nproc)" --target SDL3-shared nakagawa_player',
     "Run the pinned gu-cube player smoke":
         "python -m unittest -v tools.test_homebrew_corpus.CorpusRuntimeSmokeTests.test_gu_cube_runtime_smoke",
     "Build and run the Linux showcase headlessly": "make CC=gcc showcase-linux",
@@ -2098,6 +2101,7 @@ _NATIVE_SERIAL_GATES = {
 _NATIVE_EVERY_PART = (
     "Check out repository",
     "Set up Python",
+    "Key the native apt packages",
     "Restore the native apt package cache",
     "Install native test dependencies",
     "Key the pinned SDL3 install",
@@ -2110,9 +2114,16 @@ _NATIVE_EVERY_PART = (
     "Select the lavapipe Vulkan ICD",
     "Create build directory",
 )
-# Steps with their own condition: the cache-miss library builds (every part) and the
+# Steps with their own condition: the cache-miss library builds (every part), the main-only
+# save of the apt archives (core) and the
 # showcase evidence upload, which can only fire in the part that ran the showcase.
 _NATIVE_OWN_CONDITION = {
+    "Keep only this run's apt archives for the main save":
+        "if: needs.classify.outputs.save_compiler_cache == 'true' && matrix.part == 'core' && "
+        "runner.environment == 'github-hosted'",
+    "Save the native apt packages from a main run":
+        "if: needs.classify.outputs.save_compiler_cache == 'true' && matrix.part == 'core' && "
+        "runner.environment == 'github-hosted' && steps.apt-archives.outputs.key != ''",
     "Build pinned SDL3 for headless Linux runtime": "if: steps.sdl3-cache.outputs.cache-hit != 'true'",
     "Build pinned SDL3_ttf with vendored FreeType and HarfBuzz":
         "if: steps.sdl3-ttf-cache.outputs.cache-hit != 'true'",
@@ -2199,7 +2210,7 @@ class NativeToolsPartitionTests(unittest.TestCase):
                          'cmake -S . -B "$release_build" -G Ninja',
                          "-DCMAKE_C_COMPILER=gcc -DCMAKE_PREFIX_PATH=/usr/local",
                          "-DBUILD_PLAYER=ON -DCMAKE_BUILD_TYPE=Release",
-                         'cmake --build "$release_build" --parallel 2'):
+                         'cmake --build "$release_build" --parallel "$(nproc)"'):
             self.assertIn(required, step)
         self.assertNotIn("continue-on-error", step)
         self.assertNotIn("nakagawa-cmake-player", step)
@@ -2223,7 +2234,7 @@ class NativeToolsPartitionTests(unittest.TestCase):
                          'cmake -S . -B "$bootstrap_build" -G Ninja',
                          "-DCMAKE_C_COMPILER=gcc -DBUILD_PLAYER=ON -DNK_BOOTSTRAP_SDL3=ON",
                          "-DCMAKE_DISABLE_FIND_PACKAGE_SDL3=ON -DCMAKE_DISABLE_FIND_PACKAGE_SDL3_ttf=ON",
-                         'cmake --build "$bootstrap_build" --parallel 2 --target SDL3-shared nakagawa_player'):
+                         'cmake --build "$bootstrap_build" --parallel "$(nproc)" --target SDL3-shared nakagawa_player'):
             self.assertIn(required, step)
         self.assertNotIn("CMAKE_PREFIX_PATH", step)
         self.assertNotIn("continue-on-error", step)
@@ -2276,11 +2287,10 @@ class NativeToolsPartitionTests(unittest.TestCase):
                         'export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"'):
             self.assertIn(setting, step)
         self.assertNotIn("continue-on-error", step)
-        apt = _uncommented("\n".join(_required(self.steps["Install native test dependencies"], "missing apt step")))
+        apt = _uncommented("\n".join(_required(self.steps["Key the native apt packages"], "missing apt list")))
         for package in ("libegl-dev", "libegl-mesa0", "libgl-dev", "libgl1-mesa-dri", "libgles-dev", "libgles2"):
             self.assertIn(package, apt.split())
-        sdl = _uncommented("\n".join(_required(self.steps["Build pinned SDL3 for headless Linux runtime"],
-                                              "missing SDL3 build")))
+        sdl = _uncommented("\n".join(_required(self.steps["Key the pinned SDL3 install"], "missing SDL3 options")))
         for option in ("SDL_OFFSCREEN", "SDL_OPENGL", "SDL_OPENGLES"):
             self.assertIn(f"-D{option}=ON", sdl)
 
@@ -2383,7 +2393,7 @@ class NativeToolsPartitionTests(unittest.TestCase):
                          [_NATIVE_OWN_CONDITION["Upload the Linux showcase smoke evidence on failure"]])
         # The setup the GPU and route steps read: Xvfb, lavapipe and the Vulkan tools from apt,
         # the pinned SDL3, PSPDEV, the recorded lavapipe ICD and the build directory.
-        apt = "\n".join(_required(self.steps["Install native test dependencies"], "missing apt step"))
+        apt = "\n".join(_required(self.steps["Key the native apt packages"], "missing apt list"))
         for package in ("libvulkan-dev", "mesa-vulkan-drivers", "vulkan-tools", "vulkan-validationlayers",
                         "xauth", "xvfb"):
             self.assertRegex(apt, rf"(?<![\w-]){re.escape(package)}(?![\w-])", package)
@@ -2941,6 +2951,210 @@ class AndroidGradleDependencyStoreTests(unittest.TestCase):
         self.assertIn('echo "attempts=$attempt" >> "$GITHUB_OUTPUT"', helper)
 
 
+class NativeCacheKeyTests(unittest.TestCase):
+    """#5445: the apt, SDL3 and SDL3_ttf caches are keyed on what determines their content, only a
+    run on main saves the apt archives, and the Linux builds use every core.
+
+    The keys used to hash the whole of ci.yml, so any edit to it made every job rebuild both
+    libraries and save the packages again, once per pull request."""
+
+    JOBS = ("quick_c_compile", "quick_player_ui", "native_tools", "c_coverage")
+    APT_STEP, SDL_STEP, TTF_STEP = (
+        "Key the native apt packages", "Key the pinned SDL3 install", "Key the pinned SDL3_ttf install")
+    RESTORE = "Restore the native apt package cache"
+    TRIM = "Keep only this run's apt archives for the main save"
+    SAVE = "Save the native apt packages from a main run"
+    RECIPES = {SDL_STEP: "build-sdl3.sh", TTF_STEP: "build-sdl3-ttf.sh"}
+    TOOLS = "gcc() { echo 13.3.0; }\ncmake() { echo 'cmake version 3.31.6'; }\n"
+
+    def setUp(self) -> None:
+        self.blocks = _ci_job_blocks()
+        self.native = self.blocks["native_tools"]
+
+    def _step(self, name: str, job: str = "native_tools") -> str:
+        return "\n".join(_required(_ci_step(self.blocks[job], name), f"{job} lost the step {name!r}"))
+
+    def _script(self, name: str) -> str:
+        step = _named_step("\n".join(self.native), name)
+        # Only an explicit bash gets pipefail, without which a failed hash would publish an empty one.
+        self.assertEqual(_step_fields(step).get("shell"), "bash", name)
+        return _step_script(step)
+
+    def _keys(self, *edits: tuple[str, str, str]) -> dict[str, str]:
+        """The key each step publishes, run in order in an empty folder, after ``edits``: (step, old, new)."""
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        keys: dict[str, str] = {}
+        with tempfile.TemporaryDirectory(prefix="cache keys ") as tmp:
+            exported: dict[str, str] = {}
+            for name in (self.APT_STEP, self.SDL_STEP, self.TTF_STEP):
+                script = self._script(name)
+                for step, old, new in edits:
+                    if step == name:
+                        self.assertEqual(script.count(old), 1, f"{name}: {old!r}")
+                        script = script.replace(old, new)
+                github_env, output = Path(tmp) / f"{len(keys)}.env", Path(tmp) / f"{len(keys)}.out"
+                workdir = Path(tmp) / f"{len(keys)}.empty"
+                workdir.mkdir()
+                result = subprocess.run(
+                    [bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", self.TOOLS + script], cwd=workdir,
+                    env={**os.environ, **exported, "LC_ALL": "C", "GITHUB_ENV": _bash_path(github_env),
+                         "GITHUB_OUTPUT": _bash_path(output), "RUNNER_TEMP": _bash_path(tmp)},
+                    capture_output=True, text=True, timeout=30, check=False)
+                self.assertEqual(result.returncode, 0, f"{name}: {result.stderr}")
+                for line in github_env.read_text(encoding="utf-8").splitlines():
+                    variable, _, value = line.partition("=")
+                    exported[variable] = value
+                line, = output.read_text(encoding="utf-8").splitlines()
+                self.assertTrue(line.startswith("key="), line)
+                keys[name] = line[len("key="):]
+        return keys
+
+    def test_no_cache_key_hashes_a_workflow_file(self) -> None:
+        for path in sorted((ROOT / ".github").rglob("*.yml")):
+            text = _uncommented(path.read_text(encoding="utf-8"))
+            with self.subTest(path=path.name):
+                self.assertNotRegex(text, r"hashFiles\([^)]*\.github/")
+                self.assertNotRegex(text, r"sha256sum[^\n|]*\.github/workflows")
+
+    def test_each_key_changes_with_its_content_and_with_nothing_else(self) -> None:
+        # The steps run in an empty folder, so no key can depend on the workflow file.
+        base = self._keys()
+        self.assertEqual(base, self._keys())
+        self.assertEqual(len(set(base.values())), 3)
+        for step in self.RECIPES:
+            self.assertIn("-gcc13.3.0-cmake3.31.6-", base[step])
+        everything = {self.APT_STEP, self.SDL_STEP, self.TTF_STEP}
+        libraries = {self.SDL_STEP, self.TTF_STEP}
+        for step, old, new, changed in (
+            (self.APT_STEP, " xvfb", " xvfb libwayland-dev", everything),
+            (self.SDL_STEP, "SDL3_VERSION=3.4.22", "SDL3_VERSION=3.4.23", libraries),
+            (self.SDL_STEP, "SDL3_COMMIT=4efb4a0d", "SDL3_COMMIT=00000000", libraries),
+            (self.SDL_STEP, "-DSDL_X11=ON", "-DSDL_X11=OFF", libraries),
+            # A change to the build outside its options, and a rebuild asked for by hand.
+            (self.SDL_STEP, '\ncmake -S "$RUNNER_TEMP/SDL" ', '\nCFLAGS=-O0 cmake -S "$RUNNER_TEMP/SDL" ', libraries),
+            (self.SDL_STEP, "sdl3-v2-", "sdl3-v3-", libraries),
+            (self.TTF_STEP, "--init --depth 1", "--init --recursive", {self.TTF_STEP}),
+            (self.TTF_STEP, "SDL3_TTF_COMMIT=a1ce3670", "SDL3_TTF_COMMIT=00000000", {self.TTF_STEP}),
+            (self.TTF_STEP, "-DSDLTTF_HARFBUZZ=ON", "-DSDLTTF_HARFBUZZ=OFF", {self.TTF_STEP}),
+        ):
+            with self.subTest(step=step, new=new):
+                keys = self._keys((step, old, new))
+                self.assertEqual({name for name in base if keys[name] != base[name]}, changed)
+
+    def test_the_steps_take_their_content_only_from_what_the_keys_hash(self) -> None:
+        for job in self.JOBS:
+            with self.subTest(job=job):
+                install = _uncommented(self._step("Install native test dependencies", job))
+                self.assertIn('read -ra packages <<< "${NK_APT_PACKAGES:?}"', install)
+                self.assertRegex(install, r'(?m) nk-apt-install "\$\{packages\[@\]\}"$')
+                job_text = "\n".join(self.blocks[job])
+                for key_step, build_step, commit in (
+                    (self.SDL_STEP, "Build pinned SDL3 for headless Linux runtime", "SDL3_COMMIT"),
+                    (self.TTF_STEP, "Build pinned SDL3_ttf with vendored FreeType and HarfBuzz", "SDL3_TTF_COMMIT"),
+                ):
+                    # The build step runs the hashed recipe and adds nothing to it.
+                    fields = _step_fields(_named_step(job_text, build_step))
+                    self.assertEqual(set(fields), {"if", "run"})
+                    self.assertEqual(fields["run"], f'bash "$RUNNER_TEMP/{self.RECIPES[key_step]}"')
+                    head = f"""cat > "$RUNNER_TEMP/{self.RECIPES[key_step]}" <<'RECIPE'\n"""
+                    recipe = _step_script(_named_step(job_text, key_step)).partition(head)[2].partition("RECIPE\n")[0]
+                    self.assertTrue(recipe.startswith("set -euo pipefail\noptions=(\n"), recipe)
+                    self.assertIn('"${options[@]}"', recipe)
+                    self.assertIn(f'fetch --depth 1 origin "${commit}"', recipe)
+                    self.assertEqual(re.findall(r"(?m)^(\w+)=\S+ ", recipe), ["DESTDIR"],
+                                     "a build setting belongs in the options, not in front of a command")
+                # A variable set for the whole job would reach the library builds but not their keys.
+                self.assertNotRegex(_uncommented(job_text),
+                                    r"(?m)^\s+(?:CC|CXX|C(?:XX|PP)?FLAGS|LDFLAGS|CMAKE_\w+)\s*:")
+
+    def test_only_a_main_run_saves_the_apt_archives(self) -> None:
+        ci = _workflow_text("ci.yml")
+        for job in self.JOBS:
+            with self.subTest(job=job):
+                restore = self._step(self.RESTORE, job)
+                self.assertRegex(restore, r"uses: actions/cache/restore@[0-9a-f]{40} # v\d")
+                self.assertIn("key: ${{ steps.apt-key.outputs.key }}", restore)
+                self.assertIn("            ${{ steps.apt-key.outputs.key }}-\n", restore)
+        # actions/cache (without /restore) saves in its post step on every event.
+        self.assertNotRegex(ci, r"uses: actions/cache@[0-9a-f]{40}[^\n]*\n(?:\s+with:\n)?\s+path:[^\n]*apt-archives")
+        saves = [(job, line) for job, lines in self.blocks.items() for line in lines
+                 if "name: " + self.SAVE in line or "name: " + self.TRIM in line]
+        self.assertEqual([job for job, _ in saves], ["native_tools", "native_tools"])
+        save = self._step(self.SAVE)
+        self.assertRegex(save, r"uses: actions/cache/save@[0-9a-f]{40} # v\d")
+        self.assertIn("key: ${{ steps.apt-archives.outputs.key }}", save)
+        for step in (self._step(self.TRIM), save):
+            condition, = re.findall(r"(?m)^\s+if: (.*)$", step)
+            # tools/test_ci_paths.py proves this output false for every pull request and landing batch.
+            self.assertTrue(condition.startswith("needs.classify.outputs.save_compiler_cache == 'true' && "), condition)
+            self.assertNotIn("||", condition)
+            # The pool's image already has the packages, so a run there would save a smaller set.
+            for environment, main, saved in (
+                ("github-hosted", "true", True), ("self-hosted", "true", False), ("github-hosted", "false", False),
+            ):
+                with self.subTest(step=step.splitlines()[0].strip(), environment=environment, main=main):
+                    self.assertIs(_actions_eval(condition, {
+                        "needs": {"classify": {"outputs": {"save_compiler_cache": main}}},
+                        "matrix": {"part": "core"}, "runner": {"environment": environment},
+                        "steps": {"apt-archives": {"outputs": {"key": "apt-x"}}}}), saved)
+        path = "path: ${{ runner.temp }}/apt-archives"
+        self.assertIn(path, save)
+        self.assertIn(path, self._step(self.RESTORE))
+
+    def test_the_main_save_keeps_the_installed_archives_and_skips_an_unchanged_set(self) -> None:
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        # Archives are named package_version_arch.deb; only cmake 2 and xvfb 1 are installed.
+        stubs = textwrap.dedent("""\
+            dpkg-deb() { local name="${!#}"; name="${name%.deb}"; echo "${name//_/ }"; }
+            dpkg-query() { case "${!#}" in cmake:amd64) printf 2 ;; xvfb:all) printf 1 ;; *) return 1 ;; esac; }
+        """)
+        script = stubs + self._script(self.TRIM)
+
+        def run(names: Sequence[str], restored: str) -> tuple[list[str], str]:
+            with tempfile.TemporaryDirectory(prefix="apt archives ") as tmp:
+                archives = Path(tmp) / "apt-archives"
+                archives.mkdir()
+                for name in names:
+                    (archives / name).touch()
+                output = Path(tmp) / "out"
+                output.touch()
+                result = subprocess.run(
+                    [bash or "", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+                    env={**os.environ, "RUNNER_TEMP": _bash_path(Path(tmp)), "GITHUB_OUTPUT": _bash_path(output),
+                         "PACKAGES_KEY": "apt-x", "RESTORED_KEY": restored},
+                    capture_output=True, text=True, timeout=60, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return sorted(path.name for path in archives.iterdir()), output.read_text(encoding="utf-8").strip()
+
+        current = ["cmake_2_amd64.deb", "xvfb_1_all.deb"]
+        kept, first = run([*current, "cmake_1_amd64.deb", "dropped_1_amd64.deb"], "")
+        self.assertEqual(kept, current)
+        self.assertRegex(first, r"^key=apt-x-[0-9a-f]{16}$")
+        self.assertEqual(run(current, first[len("key="):]), (current, ""), "an unchanged set must not be saved")
+        self.assertEqual(run(current, "apt-x-0123456789abcdef"), (current, first))
+        self.assertNotEqual(run(["cmake_2_amd64.deb"], "")[1], first, "the key must name the archives")
+        self.assertEqual(run([], ""), ([], ""), "nothing to save")
+
+    def test_the_linux_builds_use_every_core(self) -> None:
+        ci = _uncommented(_workflow_text("ci.yml"))
+        builds = re.findall(r"cmake --build [^\n]*", ci)
+        self.assertGreaterEqual(len(builds), 13)
+        for build in builds:
+            self.assertIn('--parallel "$(nproc)"', build)
+        for name, target in (
+            ("Compile host-neutral runtime objects on Linux", "portable-core-objects"),
+            ("Run native core test suite (hostile parsers, catalog, launch resolution, POSIX process)",
+             "native-core-tests"),
+        ):
+            with self.subTest(target=target):
+                command, = re.findall(rf"(?m)^\s+run: (.*\b{target})$", self._step(name))
+                self.assertIn('make -j"$(nproc)" ', command)
+
+
 class WindowsCompilerCacheTests(unittest.TestCase):
     """#735 item 2: Windows compiles go through a compiler cache that only main writes.
 
@@ -3034,9 +3248,10 @@ class WindowsCompilerCacheTests(unittest.TestCase):
         for step in (self.trim, self.save):
             self.assertIn(_WINDOWS_MAIN_SAVE_CONDITION, " ".join(line.strip() for line in step.splitlines()))
         self.assertIn('ccache --evict-older-than "${age}s"', self.trim)
-        # The other save is the Android job's Gradle dependency store (AndroidGradleDependencyStoreTests).
-        self.assertEqual(_workflow_text("ci.yml").count("uses: actions/cache/save@"), 2,
-                         "the compiler cache and the Gradle dependency store are the only saves")
+        # The others are the Android job's Gradle dependency store (AndroidGradleDependencyStoreTests)
+        # and the native apt archives (NativeCacheKeyTests).
+        self.assertEqual(_workflow_text("ci.yml").count("uses: actions/cache/save@"), 3,
+                         "the compiler cache, the Gradle dependency store and the apt archives are the only saves")
         self.assertIn(
             "save_compiler_cache: ${{ steps.paths.outputs.save_compiler_cache }}",
             "\n".join(_ci_job_blocks()["classify"]),
@@ -3055,7 +3270,8 @@ class WindowsCompilerCacheTests(unittest.TestCase):
         self.assertNotRegex(ci, r"uses: actions/cache@[0-9a-f]{40}[^\n]*\n(?:\s+with:\n)?\s+path:[^\n]*ccache")
         self.assertNotRegex(ci, r"uses: actions/cache@[0-9a-f]{40}[^\n]*\n(?:\s+with:\n)?\s+path:[^\n]*gradle")
         writes = {"windows_runtime": [self.TRIM, self.SAVE],
-                  "android_build": [AndroidGradleDependencyStoreTests.SAVE]}
+                  "android_build": [AndroidGradleDependencyStoreTests.SAVE],
+                  "native_tools": [NativeCacheKeyTests.SAVE]}
         for job, lines in _ci_job_blocks().items():
             step = None
             for line in lines:
@@ -3922,6 +4138,7 @@ class CoverageWiringTests(unittest.TestCase):
     C_SETUP_STEPS = (
         "Check out repository",
         "Set up Python",
+        "Key the native apt packages",
         "Restore the native apt package cache",
         "Install native test dependencies",
         "Key the pinned SDL3 install",
@@ -4051,7 +4268,7 @@ class CoverageWiringTests(unittest.TestCase):
         # The native gates run unprofiled: no instrumented build, no upload in their job.
         self.assertNotIn("--coverage", "\n".join(native))
         self.assertNotIn("codecov", "\n".join(native))
-        self.assertIn("make CC=gcc native-core-tests", "\n".join(_ci_step(
+        self.assertIn('make -j"$(nproc)" CC=gcc native-core-tests', "\n".join(_ci_step(
             native, "Run native core test suite (hostile parsers, catalog, launch resolution, POSIX process)") or []))
         # It runs when native_tools does, and only on the nightly schedule or a manual run: the
         # Trusted CI verdict waits for the whole CI run, which this job would outlast.
@@ -6030,8 +6247,11 @@ class AptInstallHelperTests(unittest.TestCase):
         self.assertLess(lint_text.index(invocation), lint_text.index("python tools/format_portability_check.py"))
         self.assertIn("set -euo pipefail", lint_text)
         self.assertNotIn("continue-on-error", lint_text)
-        self.assertIn(f"{invocation} build-essential", native_text)
-        self.assertIn("libc6-dev-i386", native_text)
+        self.assertIn(f'{invocation} "${{packages[@]}}"', native_text)
+        self.assertIn('read -ra packages <<< "${NK_APT_PACKAGES:?}"', native_text)
+        listed = "\n".join(_ci_step(blocks["native_tools"], "Key the native apt packages") or []).split()
+        self.assertIn("build-essential", listed)
+        self.assertIn("libc6-dev-i386", listed)
         self.assertIn("set -euo pipefail", native_text)
 
     # A line that runs apt itself, outside a comment: apt-get, or apt with an install or index command.
@@ -7068,6 +7288,7 @@ class QuickTierJobTests(CiRunHarness):
     SETUP_STEPS = (
         "Check out repository",
         "Set up Python",
+        "Key the native apt packages",
         "Restore the native apt package cache",
         "Install native test dependencies",
         "Key the pinned SDL3 install",
@@ -7159,8 +7380,8 @@ class QuickTierJobTests(CiRunHarness):
         self.assertEqual(quick, full)
         build = _folded_run(_ci_step(self.blocks["quick_c_compile"],
                                      "Build every CMake target in the default and Release configurations") or [])
-        self.assertIn('cmake --build "$player_build" --parallel 4', build)
-        self.assertIn('cmake --build "$release_build" --parallel 4', build)
+        self.assertIn('cmake --build "$player_build" --parallel "$(nproc)"', build)
+        self.assertIn('cmake --build "$release_build" --parallel "$(nproc)"', build)
         self.assertIn("set -euo pipefail", build)
         self.assertNotIn("--target", build)
 
