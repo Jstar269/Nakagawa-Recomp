@@ -504,12 +504,13 @@ Pull requests that change the fuzzed code run the pinned ClusterFuzzLite workflo
 check is not a required status, so a pull request that skips it waits on nothing). A nightly
 and a manual run fuzz the whole target for five minutes in `batch` mode, since there is no
 diff for `code-change` mode to follow. On a pull request the fuzzing step gets the word `none`
-in place of `GITHUB_TOKEN`, so it starts from the seed corpus. With a token, the action lists the
-repository's artifacts to find the saved corpus, and again for each crash it finds, to look for
-an older build this project never uploads. Its loop ends only after as many artifacts as GitHub's
-`total_count`, which can be higher than the number GitHub lists: on 2026-12-22 the same loop in
-the build step spent nearly all of the repository's 5,000 hourly `GITHUB_TOKEN` requests in 18
-minutes. A crash still fails the check. The nightly and manual runs keep the token and the
+in place of `GITHUB_TOKEN`, so it starts from the seed corpus. With a token, the action searches the
+repository's artifacts for the saved corpus and, after a reproducible crash, up to three more times
+for an older build this project never uploads. A search that finds nothing ends only after as many
+artifacts as GitHub's `total_count`, which can be higher than the number GitHub lists: on 2026-12-22
+the same loop in the build step spent nearly all of the repository's 5,000 hourly `GITHUB_TOKEN`
+requests in 18 minutes. A reproducible crash still fails the check; the action drops one it can't
+reproduce, with or without a token. The nightly and manual runs keep the token and the
 saved corpus. The C target
 `tests/fuzzers/test_nk_json_fuzzer.c` calls the public `nk_json_parse` API
 with bounded synthetic bytes and exercises nesting at the `NK_JSON_MAX_DEPTH`
