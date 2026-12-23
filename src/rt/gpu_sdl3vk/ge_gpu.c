@@ -2108,6 +2108,17 @@ static int target_rows_cover_scissor(uint32_t fba, uint32_t stride, uint32_t fmt
     return last < (int)rows;
 }
 
+/* Whether the next primitive's depth test stays inside the rows the current depth buffer has: near
+ * the end of VRAM they can be fewer than FB_H (ge_zbuf_rows, #5670). The depth image has FB_H, so a
+ * test past them would pass or fail on values that have no place in guest VRAM, where ge.c drops
+ * the pixel. A clear never reads depth, and depth it leaves in the image past the rows is neither
+ * tested nor written back. */
+static int depth_rows_cover_scissor(uint32_t zba, uint32_t zstride) {
+    if (!s_ge->ztest_enable || s_ge->clear) return 1;
+    const int last = s_ge->scis_y2 < (int)FB_H - 1 ? s_ge->scis_y2 : (int)FB_H - 1;
+    return last < (int)ge_zbuf_rows(0x04000000u + zba, zstride);
+}
+
 static Target *target_containing(uint32_t a);
 static int target_readback(Target *t);
 static int target_claim_batches(Target *t, const Batch *arr, uint32_t n);
@@ -5018,7 +5029,8 @@ static int depth_readback_to_guest(DepthEnt *d) {
     if (!cmd_submit_wait(SR_PERF_GE_DEPTH_READBACK)) return 0;
 
     uint32_t width = d->zstride < FB_W ? d->zstride : FB_W;
-    for (uint32_t y = 0; y < FB_H; y++) {
+    const uint32_t rows = ge_zbuf_rows(0x04000000u + d->zba, d->zstride);
+    for (uint32_t y = 0; y < rows; y++) {
         for (uint32_t x = 0; x < width; x++) {
             uint32_t linear = (y * d->zstride + x) * 2u;
             uint32_t addr = 0x04000000u + ((d->zba + linear) ^ 0x2040u);
@@ -5233,6 +5245,10 @@ static int begin_target(void) {
      * target, and its next draws then test and write the other depth buffer. */
     uint32_t zba = vram_off(s_ge->zbp);
     uint32_t zstride = s_ge->zbw ? s_ge->zbw : stride;
+    if (!depth_rows_cover_scissor(zba, zstride)) {
+        s_begin_past_vram_end = 1;
+        return 0;
+    }
     if (s_cur && s_cur->used && s_cur->fba == fba &&
         s_cur->fmt == (s_ge->fbfmt & 3) && s_cur->stride == stride && s_cur->gpu_valid &&
         s_cur->dep && s_cur->dep->zba == zba && s_cur->dep->zstride == zstride) {
@@ -8560,13 +8576,14 @@ static Target *target_containing(uint32_t a) {
     return best;
 }
 
-/* The depth buffer the renderer holds whose span (its stride times 272 rows of 16-bit values from
- * its base) holds VRAM offset `a`, or NULL. A texture that starts there and inside a colour target
+/* The depth buffer the renderer holds whose span (its stride times its rows of 16-bit values from
+ * its base, ge_zbuf_rows) holds VRAM offset `a`, or NULL. A texture that starts there and inside a colour target
  * reads whichever of the two was written last (build_state). */
 static DepthEnt *depth_containing(uint32_t a) {
     for (int i = 0; i < MAX_DEP; i++) {
         DepthEnt *d = &s_deps[i];
-        if (d->used && a >= d->zba && (uint64_t)a < (uint64_t)d->zba + (uint64_t)d->zstride * FB_H * 2u) return d;
+        if (d->used && a >= d->zba &&
+            a < d->zba + d->zstride * ge_zbuf_rows(0x04000000u + d->zba, d->zstride) * 2u) return d;
     }
     return NULL;
 }

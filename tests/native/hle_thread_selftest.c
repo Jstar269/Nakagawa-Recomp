@@ -50479,9 +50479,10 @@ static void test_ge_block_transfer_vram_mirror(void) {
 
 /* The software depth surface lies inside the 2 MiB of physical VRAM, seen through the linear
  * 0x040 view. Its accessors copy it through SR_HOST_LINEAR, which does not translate the
- * 0x042-0x046 mirrors, so a span that ends past 0x04200000, or one based in a mirror view,
- * would land in arena bytes no CPU load or VRAM view reads. Each is refused by name
- * (VRAM_DEPTH_SPAN_UNSUPPORTED); before, any span below 0x04800000 was accepted. */
+ * 0x042-0x046 mirrors, so a row past 0x04200000, or a surface based in a mirror view, would land
+ * in arena bytes no CPU load or VRAM view reads. A surface near the end holds its whole rows
+ * inside VRAM (#5670: a PSP draws with one there); one with no whole row, or based in a mirror
+ * view, is refused by name (VRAM_DEPTH_SPAN_UNSUPPORTED). */
 static void test_ge_depth_span_stays_inside_vram(void) {
     reset_fixture();
     sr_hle_init();
@@ -50489,9 +50490,14 @@ static void test_ge_depth_span_stays_inside_vram(void) {
     state->zbw = 512u;
     state->zbp = 0x04088000u;                     /* ends at 0x040cc000 */
     expect(ge_zbuf_ptr() != NULL, "a depth surface inside the 2 MiB of VRAM is accepted");
-    state->zbp = 0x041d0000u;                     /* 272 rows of 1 KiB end past 0x04210000 */
-    expect(ge_zbuf_ptr() == NULL,
-           "a depth surface that runs past the end of the 2 MiB of VRAM is refused");
+    uint32_t first = 0u, end = 0u;
+    state->zbp = 0x041d0000u;                     /* 192 rows of 1 KiB end at 0x04200000 */
+    expect(ge_zbuf_ptr() != NULL && ge_zbuf_rows(0x041d0000u, 512u) == 192u &&
+               ge_zbuf_guest_span_bounds(0x041d0000u, 512u, &first, &end) &&
+               first == 0x041d0000u && end == 0x04200000u,
+           "a depth surface near the end of the 2 MiB of VRAM holds the rows inside it");
+    state->zbp = 0x041ffe00u;                     /* half a row before the end */
+    expect(ge_zbuf_ptr() == NULL, "a depth surface with no whole row inside VRAM is refused");
     state->zbp = 0x04288000u;                     /* the same placement through the 0x042 view */
     expect(ge_zbuf_ptr() == NULL,
            "a depth surface based in a swizzled VRAM mirror view is refused");

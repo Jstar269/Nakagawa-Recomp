@@ -1142,6 +1142,7 @@ void ge_test_set_raster_mutant(int mutant) { s_raster_mutant = mutant; }
 static uint16_t s_zbuf[272 * 512];
 static uint32_t s_zbuf_guest_base;
 static uint32_t s_zbuf_guest_stride;
+static uint32_t s_zbuf_guest_rows;      /* ge_zbuf_rows of the two above, set where the span below is */
 /* The installed surface's guest span, [first, end): ge_zbuf_guest_span_bounds of the base and
  * stride above, stored by each path that sets s_zbuf_guest_valid and read only while it is set.
  * Every colour pixel the rasteriser loads or stores and every CPU access to VRAM asks whether it
@@ -1158,8 +1159,8 @@ static uint32_t zbuf_stride(void) { return ge.zbw ? ge.zbw : (ge.fbw ? ge.fbw : 
 
 /* Extremes of (v ^ mask) over every integer v in [lo, hi]. The range is covered by aligned
  * power-of-two blocks: inside one block the XOR only permutes the low bits, so each block maps onto
- * one aligned interval. The result is exact for the even addresses a 16-bit surface uses and may
- * include an odd neighbour at each end, which only widens the bound. */
+ * one aligned interval. The maximum may be the odd byte above the highest even address a 16-bit
+ * surface uses, which the caller rounds. */
 static void ge_xor_range_extremes(uint64_t lo, uint64_t hi, uint64_t mask,
                                   uint64_t *min_out, uint64_t *max_out) {
     uint64_t mn = UINT64_MAX, mx = 0u;
@@ -1181,17 +1182,31 @@ static void ge_xor_range_extremes(uint64_t lo, uint64_t hi, uint64_t mask,
     *max_out = mx;
 }
 
+/* The rows of a depth buffer: 272, or, for a base too near the end of VRAM for them, the whole rows
+ * that lie inside VRAM (0 when not one does, or when the base is outside the linear 0x040 view).
+ * The GE has no buffer height, and a title may keep the buffer of a short picture there: a PSP-3000
+ * draws with a 256-wide one at offset 0x1E0000, whose 256 rows end with VRAM (#5670). What it does
+ * in the rows past the end is unmeasured; zbuf_past_block_address drops their words by name. */
+uint32_t ge_zbuf_rows(uint32_t base, uint32_t stride) {
+    const uint32_t end = SR_VRAM_CPU_BASE + 0x00200000u;
+    if (stride == 0u || base < SR_VRAM_CPU_BASE || base >= end) return 0u;
+    const uint32_t fit = (end - base) / 2u / stride;
+    return fit < 272u ? fit : 272u;
+}
+
 /* The GE XORs bits 6 and 13 of the absolute address of each depth pixel (PSP-3000 6.6.1, measured
  * 2026-10-21 with zbp 0x0ce000). The span is therefore the XOR image of the surface's absolute range. */
 static int ge_zbuf_guest_span_bounds_uncached(uint32_t base, uint32_t stride,
                                               uint32_t *first, uint32_t *end) {
-    uint32_t pixels = stride * 272u;
+    uint32_t pixels = stride * ge_zbuf_rows(base, stride);
     if (pixels == 0u) return 0;
     uint64_t lo = base;
     uint64_t hi = (uint64_t)base + 2u * ((uint64_t)pixels - 1u);
     uint64_t min_addr, max_addr;
     ge_xor_range_extremes(lo, hi, 0x2040u, &min_addr, &max_addr);
-    uint64_t end64 = max_addr + 2u;
+    /* Past the last word: max_addr is that word's address or its odd byte's. Exact, as a surface
+     * may end where VRAM does (#5670). */
+    uint64_t end64 = (max_addr | 1u) + 1u;
     if (min_addr > UINT32_MAX || end64 > UINT32_MAX) return 0;
     *first = (uint32_t)min_addr;
     *end = (uint32_t)end64;
@@ -1253,13 +1268,13 @@ static int ge_zbuf_layout_valid(uint32_t base, uint32_t stride,
                          "depth buffers with bit 6 set are not supported yet: the PSP wrote no depth for zbp 0x0cc040 (2026-10-21), so that placement is unresolved.");
         return 0;
     }
-    /* The surface must lie in the 2 MiB of physical VRAM through the linear 0x040 view: its
-     * accessors copy through SR_HOST_LINEAR, which does not translate the 0x042-0x046
+    /* The surface's rows (ge_zbuf_rows) lie in the 2 MiB of physical VRAM through the linear 0x040
+     * view: its accessors copy through SR_HOST_LINEAR, which does not translate the 0x042-0x046
      * mirrors, so a span past 0x04200000 or based in a mirror would miss VRAM. */
     if (!ge_zbuf_guest_span_bounds(base, stride, first, end) ||
         *first < SR_VRAM_CPU_BASE || *end > SR_VRAM_CPU_BASE + 0x00200000u) {
         ge_zbuf_boundary("VRAM_DEPTH_SPAN_UNSUPPORTED",
-                         "depth buffers that cross the end of VRAM are not supported yet.");
+                         "depth buffers without one whole row in VRAM's 0x04000000 view are not supported yet: draws that use depth are dropped.");
         return 0;
     }
     return 1;
@@ -1280,7 +1295,7 @@ static int ge_zbuf_range_overlaps(uint32_t addr, uint32_t width) {
 
 int ge_zbuf_materialize_current(void) {
     if (!s_zbuf_guest_valid || !s_zbuf_guest_dirty) return 1;
-    for (uint32_t y = 0; y < 272u; y++) {
+    for (uint32_t y = 0; y < s_zbuf_guest_rows; y++) {
         uint32_t row = y * s_zbuf_guest_stride;
         for (uint32_t x = 0; x < s_zbuf_guest_stride; x++) {
             uint32_t addr = ge_zbuf_guest_address(x, y,
@@ -1305,6 +1320,7 @@ int ge_zbuf_prepare_current(void) {
         return 1;
     uint32_t first, end;
     if (!ge_zbuf_layout_valid(base, stride, &first, &end)) return 0;
+    const uint32_t rows = ge_zbuf_rows(base, stride);
 
     if (!s_zbuf_guest_valid || s_zbuf_guest_base != base ||
         s_zbuf_guest_stride != stride) {
@@ -1313,7 +1329,7 @@ int ge_zbuf_prepare_current(void) {
                              "the previous depth surface could not be written to guest VRAM yet.");
             return 0;
         }
-        for (uint32_t y = 0; y < 272u; y++) {
+        for (uint32_t y = 0; y < rows; y++) {
             uint32_t row = y * stride;
             for (uint32_t x = 0; x < stride; x++) {
                 uint32_t addr = ge_zbuf_guest_address(x, y, base, stride);
@@ -1324,10 +1340,13 @@ int ge_zbuf_prepare_current(void) {
                 memset(s_zbuf + row + stride, 0,
                        (size_t)(512u - stride) * sizeof s_zbuf[0]);
         }
+        if (rows < 272u)
+            memset(s_zbuf + rows * stride, 0, sizeof s_zbuf - (size_t)rows * stride * sizeof s_zbuf[0]);
         s_zbuf_guest_base = base;
         s_zbuf_guest_stride = stride;
         s_zbuf_guest_dirty = 0;
     }
+    s_zbuf_guest_rows = rows;
     s_zbuf_guest_first = first;
     s_zbuf_guest_end = end;
     s_zbuf_guest_valid = 1;
@@ -1349,6 +1368,7 @@ void ge_zbuf_note_external_write(void) {
     if (!ge_zbuf_layout_valid(base, stride, &first, &end)) return;
     s_zbuf_guest_base = base;
     s_zbuf_guest_stride = stride;
+    s_zbuf_guest_rows = ge_zbuf_rows(base, stride);
     s_zbuf_guest_first = first;
     s_zbuf_guest_end = end;
     s_zbuf_guest_valid = 1;
@@ -1489,14 +1509,15 @@ static inline int raster_columns(void);
  * 0x11100 words, 256 x 272 + 256). Only zbw 256 and 512 were measured; the index is the one
  * ztest_compare_px always read.
  *
- * s_zbuf holds the 272 rows that ge_zbuf_prepare_current loads and ge_zbuf_materialize_current
- * writes back, at the buffer's stride. A word at or past 272 * zbw is outside that copy: it is
+ * s_zbuf holds the rows (ge_zbuf_rows: 272, or fewer near the end of VRAM) that
+ * ge_zbuf_prepare_current loads and ge_zbuf_materialize_current writes back, at the buffer's
+ * stride. A word at or past rows * zbw is outside that copy: it is
  * read and written in guest VRAM, at the address the same rule gives (ge_zbuf_guest_address),
  * through the guest accessors so the coherence hooks and the GE capture see it as they see a
  * colour pixel. Every index formed is in range of s_zbuf: zbuf_write_px and ztest_compare_px
  * take x below 512 and y below 272 (raster_columns, the 272-row clamp) at a stride of at most 512
  * (ge_zbuf_layout_valid refuses a wider one), so y * zbw + x is at most 271 * 512 + 511, and
- * s_zbuf itself is indexed only below 272 * zbw. */
+ * s_zbuf itself is indexed only below rows * zbw. */
 static int zbuf_past_block_address(uint32_t idx, uint32_t *addr) {
     static int reported;
     if (idx < 272u * 512u) {
@@ -1534,7 +1555,7 @@ static inline void zbuf_write_px(int x, int y, uint16_t z) {
     const uint32_t cols = s_raster_mutant == GE_RASTER_MUTANT_DEPTH_STOPS_AT_ZBW ? stride : 512u;
     if ((uint32_t)x >= cols || (uint32_t)y >= 272u || stride > 512u) return;
     const uint32_t idx = (uint32_t)y * stride + (uint32_t)x;
-    if (__builtin_expect(idx < 272u * stride, 1)) {
+    if (__builtin_expect(idx < s_zbuf_guest_rows * stride, 1)) {
         s_zbuf[idx] = z;
         ge_zbuf_note_write();
     } else {
@@ -1579,9 +1600,9 @@ static void zbuf_fill_rect(int x0, int y0, int x1, int y1, uint16_t z) {
     if (y1 > last_row) y1 = last_row;
     if (x0 > x1 || y0 > y1) return;
     /* Row y covers words y * zbw + x0 to y * zbw + x1, at most 271 * 512 + 511; the part below
-     * 272 * zbw is in s_zbuf. Rows overlap when the rectangle is wider than zbw; every word
+     * rows * zbw is in s_zbuf. Rows overlap when the rectangle is wider than zbw; every word
      * gets the same z, so the order does not matter. */
-    const uint32_t block = 272u * stride;
+    const uint32_t block = s_zbuf_guest_rows * stride;
     for (int y = y0; y <= y1; y++) {
         const uint32_t first = (uint32_t)y * stride + (uint32_t)x0;
         const uint32_t end = (uint32_t)y * stride + (uint32_t)x1 + 1u;
@@ -1608,7 +1629,7 @@ static int ztest_compare_px(int x, int y, uint16_t z) {
         /* The word zbuf_write_px writes for (x, y), a column past zbw included. */
         const uint32_t stride = zbuf_stride();
         const uint32_t idx = (uint32_t)(y * (int)stride + x);
-        if (__builtin_expect(idx < 272u * stride, 1)) cur = s_zbuf[idx];
+        if (__builtin_expect(idx < s_zbuf_guest_rows * stride, 1)) cur = s_zbuf[idx];
         else if (!zbuf_past_block_load(idx, &cur)) return 0;
     }
     int pass;
@@ -4635,7 +4656,7 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
                     s_pixwho_n++;
                     /* 99999: a word past the buffer's last row, which s_zbuf does not hold. */
                     uint32_t zidx = (uint32_t)(y * (int)zbuf_stride() + x);
-                    const int zcached = zidx < 272u * zbuf_stride();
+                    const int zcached = zidx < s_zbuf_guest_rows * zbuf_stride();
                     unsigned curz = zcached ? s_zbuf[zidx] : 99999u;
                     /* zpass: the verdict the depth test will actually give this pixel. */
                     int zpass = 1;

@@ -20639,6 +20639,92 @@ static int coherence_run_target_near_vram_end(void) {
     return 1;
 }
 
+/* depth-near-vram-end: a 256x256 picture whose 256-wide depth buffer lies at VRAM offset 0x1E0000,
+ * where its 256 rows end with VRAM (#5670). The same list is drawn by ge.c and by the GPU: a near
+ * sprite, then a farther one across it and past it, under a GEQUAL test. With the scissor at row
+ * 255 the GPU draws both, and colour and depth are ge.c's; with it at row 271 a tested draw stays
+ * on ge.c, which drops its pixels in the rows the buffer does not have. Failing before: neither
+ * renderer drew anything. */
+static void dne_frame(int gpu, int last_row, uint32_t *colour, uint16_t *depth) {
+    const uint32_t fb = 0x04100000u, zb = 0x041E0000u, stride = 256u, list = 0x08560000u, verts = 0x08561000u;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    coherence_fill_raw((uint8_t *)SR_HOST(fb), stride * FB_H, 4u, 0xFF000000u);
+    memset(SR_HOST(zb), 0, stride * 256u * 2u);
+    ge_zbuf_invalidate_guest_span(zb, stride * 256u * 2u);
+    sr_gpu_vram_dirty(fb, stride * FB_H * 4u);
+    sr_gpu_vram_dirty(zb, stride * 256u * 2u);
+    wrap_state(fb, stride);
+    s_ge->base = 0;
+    s_ge->zbp = zb;
+    s_ge->ztest_enable = 1;
+    s_ge->ztest = 7;                                        /* greater or equal */
+    ge_state_note_external_write();
+    static const struct { uint32_t c; int16_t x, y, z, pad; } v[4] = {
+        { 0xFF112233u, 16, 200, 0x2000, 0 }, { 0xFF112233u, 80, 272, 0x2000, 0 },
+        { 0xFF445566u, 48, 8, 0x1000, 0 },   { 0xFF445566u, 200, 272, 0x1000, 0 },
+    };
+    memcpy(SR_HOST(verts), v, sizeof v);
+    const uint32_t words[] = {
+        0xD4000000u, 0xD5000000u | ((uint32_t)last_row << 10) | 255u,   /* SCISSOR1, SCISSOR2 */
+        0x12000000u | (1u << 23) | (2u << 7) | (7u << 2),   /* VTYPE: 8888 colour, 16-bit position, through */
+        0x10000000u | ((verts >> 24) << 16),                /* BASE */
+        0x01000000u | (verts & 0x00FFFFFFu),
+        0x04000000u | (6u << 16) | 4u,                      /* PRIM: two sprites */
+        0x0F000000u, 0x0C000000u,
+    };
+    memcpy(SR_HOST(list), words, sizeof words);
+    ge_set_gpu_hooks(gpu ? &k_hooks : NULL);
+    ge_run_list(list, 0);
+    /* CPU reads: each collects what the renderer that drew still holds. */
+    for (uint32_t i = 0; i < stride * FB_H; i++) colour[i] = MEM_R32(fb + i * 4u) & 0x00FFFFFFu;
+    for (uint32_t i = 0; i < stride * 256u; i++) depth[i] = MEM_R16((zb + i * 2u) ^ 0x2040u);
+    ge_set_gpu_hooks(&k_hooks);
+}
+
+static int coherence_run_depth_near_vram_end(void) {
+    const char *name = "depth-near-vram-end";
+    enum { W = 256, PX = W * FB_H, ZPX = W * 256 };
+    static uint32_t colour[2][PX];
+    static uint16_t depth[2][ZPX];
+    GeState saved = *s_ge;
+    int ok = 1;
+    for (int last_row = 255; last_row <= 271; last_row += 16) {
+        const int inside = last_row == 255;
+        const uint64_t past = *(const uint64_t *)(const void *)SR_HOST_LINEAR(0x04200000u);
+        dne_frame(0, last_row, colour[0], depth[0]);
+        const unsigned long sprites0 = s_cnt_spr, past0 = s_cnt_past_vram_end;
+        dne_frame(1, last_row, colour[1], depth[1]);
+        const unsigned long sprites = s_cnt_spr - sprites0, handed = s_cnt_past_vram_end - past0;
+        unsigned wrong = 0, differ = 0, zdiffer = 0;
+        for (int y = 0; y < FB_H; y++)
+            for (int x = 0; x < W; x++) {
+                const int near = x >= 16 && x < 80 && y >= 200, far = x >= 48 && x < 200 && y >= 8;
+                const uint32_t want = y > 255 ? 0u : near ? 0x112233u : far ? 0x445566u : 0u;
+                wrong += colour[0][y * W + x] != want;
+                differ += colour[1][y * W + x] != colour[0][y * W + x];
+                if (y < 256) {
+                    wrong += depth[0][y * W + x] != (near ? 0x2000u : far ? 0x1000u : 0u);
+                    zdiffer += depth[1][y * W + x] != depth[0][y * W + x];
+                }
+            }
+        const int kept = past == *(const uint64_t *)(const void *)SR_HOST_LINEAR(0x04200000u);
+        if (wrong || differ || zdiffer || !kept || sprites != (inside ? 2u : 0u) || handed != (inside ? 0u : 2u)) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL scissor to row %d: ge.c has %u wrong pixels and "
+                    "depths; the GPU's frame differs in %u pixels and %u depths; past VRAM kept=%d; sprites on the "
+                    "GPU=%lu, handed to ge.c=%lu (want %u, %u)\n", name, last_row, wrong, differ, zdiffer, kept,
+                    sprites, handed, inside ? 2u : 0u, inside ? 0u : 2u);
+            ok = 0;
+        }
+    }
+    *s_ge = saved;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (ok) printf("gpu coherence selftest: PASS %s a depth buffer that ends with VRAM is tested and written in "
+                   "all its rows, as ge.c does it\n", name);
+    return ok;
+}
+
 /* The near-end-* cases pin each bound a target near the end of VRAM keeps (target_rows): the same
  * 8888 target as target-near-vram-end, 208 rows of a 512-pixel stride at VRAM offset 0x198000.
  * Its rows past the end of VRAM would be guest addresses from 0x04200000 on, the first view of
@@ -21586,6 +21672,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "target-fail-handover") == 0) return coherence_run_target_fail_handover();
         if (strcmp(only, "target-image-fail") == 0) return coherence_run_target_image_fail();
         if (strcmp(only, "target-near-vram-end") == 0) return coherence_run_target_near_vram_end();
+        if (strcmp(only, "depth-near-vram-end") == 0) return coherence_run_depth_near_vram_end();
         if (strcmp(only, "near-end-upload-clip") == 0) return coherence_run_near_end_upload_clip();
         if (strcmp(only, "near-end-readback-clamp") == 0) return coherence_run_near_end_readback_clamp();
         if (strcmp(only, "near-end-present") == 0) return coherence_run_near_end_present();
@@ -21674,6 +21761,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_target_fail_handover()) ok = 0;
     if (!coherence_run_target_image_fail()) ok = 0;
     if (!coherence_run_target_near_vram_end()) ok = 0;
+    if (!coherence_run_depth_near_vram_end()) ok = 0;
     if (!coherence_run_near_end_upload_clip()) ok = 0;
     if (!coherence_run_near_end_readback_clamp()) ok = 0;
     if (!coherence_run_near_end_present()) ok = 0;

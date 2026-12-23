@@ -970,6 +970,8 @@ int       sr_movie_held(void);
 void      sr_vram_mark_renderer_pending(void);
 int       ge_zbuf_prepare_current(void);
 int       ge_zbuf_materialize_current(void);
+/* The rows of a depth buffer at `base` (0x04......): 272, or the whole ones before the end of VRAM. */
+uint32_t  ge_zbuf_rows(uint32_t base, uint32_t stride);
 int       ge_zbuf_guest_span_bounds(uint32_t base, uint32_t stride,
                                      uint32_t *first, uint32_t *end);
 void      ge_zbuf_invalidate_guest_span(uint32_t addr, uint32_t bytes);

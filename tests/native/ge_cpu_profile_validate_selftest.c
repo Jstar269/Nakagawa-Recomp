@@ -1137,6 +1137,66 @@ static void test_ge_zbuf_installed_span(void) {
            "the adopted depth layout did not publish the linear depth data");
 }
 
+/* A 256-wide depth buffer at VRAM offset 0x1E0000: its 256 rows end exactly where VRAM ends (#5670;
+ * a PSP-3000 draws with it as with one at 0x1C0000). A tested sprite is drawn in every row the
+ * buffer has and stores its depth there; a farther one drawn over it fails the test. A tested pixel
+ * in a row past the buffer is dropped, and nothing is stored past the end of VRAM. Before, every
+ * draw with the depth test on was dropped. */
+static void test_ge_zbuf_near_vram_end(void) {
+    const char *scenario = "zbuf_near_vram_end";
+    const uint32_t fb = 0x04100000u, zb = 0x041E0000u, stride = 256u;
+    const uint32_t near_color = 0xFF112233u, far_color = 0xFF445566u;
+    const uint32_t sprite = VRAM_TEST_VERTS + 0x700u;
+    memset(SR_HOST(fb), 0, stride * 272u * 4u);
+    sr_gpu_vram_dirty(fb, stride * 272u * 4u);
+    memset(SR_HOST(zb), 0, 0x20000u);
+    ge_zbuf_invalidate_guest_span(zb, 0x20000u);
+    uint16_t past_before[stride], past_after[stride];
+    memcpy(past_before, SR_HOST_LINEAR(0x04200000u), sizeof past_before);
+    uint32_t vertex = depth_test_vertex(sprite, 0u, 250u, 0x2000u, near_color);
+    vertex = depth_test_vertex(vertex, 8u, 272u, 0x2000u, near_color);
+    vertex = depth_test_vertex(vertex, 4u, 250u, 0x1000u, far_color);
+    (void)depth_test_vertex(vertex, 12u, 272u, 0x1000u, far_color);
+    s_pc = LIST_FB_DIRECT;
+    W(0x10, 0x080000u);
+    W(0x9C, fb & 0x00FFFFFFu);
+    W(0x9D, stride);
+    W(0xD2, 3u);
+    W(0x9E, zb & 0x00FFFFFFu);
+    W(0x9F, stride);
+    W(0xD4, 0u);
+    W(0xD5, (271u << 10) | 255u);
+    for (uint32_t cmd = 0x17; cmd <= 0x28; cmd++) W(cmd, 0u);   /* every unit off */
+    W(0xD3, 0u);
+    W(0xE7, 0u);
+    W(0xE8, 0u);
+    W(0xE9, 0u);
+    W(0x23, 1u);
+    W(0xDE, 7u);                                                /* greater or equal */
+    W(0x12, (7u << 2) | (2u << 7) | (1u << 23));
+    prim(6u, 2u, sprite);
+    prim(6u, 2u, sprite + 24u);
+    W(0x23, 0u);
+    W(0x0C, 0u);
+    expect(ge_run_list(LIST_FB_DIRECT, 0) == 0, scenario, "list did not reach END");
+    unsigned rows = 0, past = 0;
+    for (uint32_t y = 250u; y < 272u; y++) {
+        const uint32_t left = MEM_R32(fb + (y * stride + 5u) * 4u) & 0x00FFFFFFu;
+        const uint32_t right = MEM_R32(fb + (y * stride + 9u) * 4u) & 0x00FFFFFFu;
+        if (y < 256u)
+            rows += left == (near_color & 0x00FFFFFFu) && right == (far_color & 0x00FFFFFFu) &&
+                    MEM_R16((zb + (y * stride + 5u) * 2u) ^ 0x2040u) == 0x2000u &&
+                    MEM_R16((zb + (y * stride + 9u) * 2u) ^ 0x2040u) == 0x1000u;
+        else
+            past += left == 0u && right == 0u;
+    }
+    expect(rows == 6u, scenario, "a row inside the depth buffer was not drawn and stored as tested");
+    expect(past == 16u, scenario, "a tested pixel past the depth buffer's last row was drawn");
+    memcpy(past_after, SR_HOST_LINEAR(0x04200000u), sizeof past_after);
+    expect(memcmp(past_before, past_after, sizeof past_before) == 0, scenario,
+           "a depth word was stored past the end of VRAM");
+}
+
 /* Immediate-mode vertices arrive as VSCX/VSCY/VSCZ/VTCS/VTCT/VTCQ/VCV/VFC/VSCV
  * register writes followed by a VAP submit. VAP bit 10:8 names PRIM type 0-6,
  * or 7 to continue the previous stream; bits 23:11 carry the primitive flags
@@ -6363,6 +6423,7 @@ int main(int argc, char **argv) {
     test_ge_list_window_backend();
     test_ge_vertex_cache_benchmark();
     test_ge_zbuf_installed_span();
+    test_ge_zbuf_near_vram_end();
     test_ge_rgb_only_clear();
     test_ge_rgb_clear_twin();
     test_ge_specular_skip();
