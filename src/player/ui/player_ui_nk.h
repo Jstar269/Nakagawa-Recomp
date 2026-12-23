@@ -2212,6 +2212,20 @@ bool player_ui_host_is_pc(NkHostKind host);
 NkUiPixelRect player_ui_safe_pixel_rect(int window_w, int window_h, int pixel_w, int pixel_h,
                                         NkUiPixelRect safe_points);
 
+/* The launcher's window for a screen reader (player_ui_access.c, #2748): Windows' UI Automation
+   reads `ui`'s last frame through it. `window` is the native window (an HWND). NULL, which the
+   others take, on any other system or when the window cannot be served. Create, call and
+   destroy it on the thread that draws, and destroy it before `ui` and the window. */
+typedef struct PlayerUiAccess PlayerUiAccess;
+PlayerUiAccess *player_ui_access_create(void *window, NkUi *ui);
+/* After each finished frame, with where the UI's top left corner is in the window's pixels:
+   says where the focus went and what changed, when a program listens. */
+void player_ui_access_frame(PlayerUiAccess *access, float left_px, float top_px);
+/* Another page opened: the next frame names the focused control even when it has the id the last
+   page's had, as the setup wizard's main button does on every step. */
+void player_ui_access_page(PlayerUiAccess *access);
+void player_ui_access_destroy(PlayerUiAccess *access);
+
 /* The build date for an epoch (Unix seconds, UTC) as MM-DD-YYYY. Returns false
    for a negative epoch or a short buffer. */
 bool player_ui_build_date(long long epoch, char *out, size_t cap);

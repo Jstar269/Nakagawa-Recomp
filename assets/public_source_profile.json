@@ -531,6 +531,7 @@
     "src/player/ui/launcher_themes.c",
     "src/player/ui/launcher_themes.h",
     "src/player/ui/love_all_credits.c",
+    "src/player/ui/player_ui_access.c",
     "src/player/ui/player_ui_art.c",
     "src/player/ui/player_ui_art.h",
     "src/player/ui/player_ui_at3.c",

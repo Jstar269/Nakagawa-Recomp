@@ -1344,8 +1344,11 @@ wording, do not exist yet.
   visual cue.
 - Colour never carries meaning alone: a status is a marker shape and a word, a selected value has an edge or a fill
   as well as its text colour, and a key the on-screen keyboard cannot type loses its outline as well as dimming.
-- Not there yet: no screen-reader support
-  ([#2748](https://github.com/Jstar269/nakagawa-recomp/issues/2748)); English is the only shipped language;
+- On Windows the launcher gives a screen reader each control's name, role and state, the text around them, and the
+  focus as it moves ([#2748](https://github.com/Jstar269/nakagawa-recomp/issues/2748)). `src/ui` lists them from the
+  calls that draw the page (`nk_ui_access_item`), and `src/player/ui/player_ui_access.c` answers UI Automation with
+  that list. No screen reader has been tried with it.
+- Not there yet: no screen-reader support in the in-game menu, on Linux or on Android; English is the only shipped language;
   no light theme and no colour-blind palette;
   a Windows contrast theme changes the focus ring only. The full list, with workarounds, is in
   [`ACCESSIBILITY.md`](../ACCESSIBILITY.md#known-limitations).

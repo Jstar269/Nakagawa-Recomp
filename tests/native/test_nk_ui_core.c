@@ -2466,6 +2466,203 @@ static int test_tab_rule_slides(void) {
     return 1;
 }
 
+/* One frame of a page with a line of text, a "-" button named by its row, a switch, a pointer
+   part inside a control, a disabled button and a tab bar. Returns the control activated. */
+static NkUiId draw_access_page(NkUi *ui) {
+    static const NkUiSection sections[] = {{"Library", true, 21u, 0u}, {"About", false, 22u, 0u}};
+    NkUiLayout page = {0};
+    NkUiId activated = 0u;
+    page.width = page.height = (NkUiSizing){NK_UI_SIZE_GROW, 0.0f, 0.0f, 0.0f};
+    page.direction = NK_UI_LAYOUT_COLUMN;
+    nk_ui_begin(ui, 37.0);
+    if (nk_ui_begin_container(ui, 1u, &page, NULL)) {
+        NkUiLayout row = {0};
+        (void)nk_ui_section_tabs(ui, 20u, sections, 2u, 60.0f);
+        nk_ui_label(ui, 2u, "Two\nlines", 0, 16);
+        if (nk_ui_button(ui, 3u, "-", 0u)) activated = 3u;
+        nk_ui_access_set(ui, 3u, "Volume");
+        nk_ui_access_add(ui, 3u, NULL);
+        nk_ui_access_add(ui, 3u, "80%");
+        if (nk_ui_toggle(ui, 4u, NULL, true, 0u)) activated = 4u;
+        nk_ui_access_set(ui, 4u, "VSync");
+        row.width = row.height = (NkUiSizing){NK_UI_SIZE_FIT, 0.0f, 0.0f, 0.0f};
+        nk_ui_register_button(ui, 5u, 0u);
+        if (nk_ui_begin_container(ui, 5u, &row, NULL)) {
+            nk_ui_label(ui, 6u, "Drawn", 0, 16);
+            nk_ui_register_button(ui, 7u, NK_UI_BUTTON_POINTER_ONLY);
+            if (nk_ui_begin_container(ui, 7u, &row, NULL)) {
+                nk_ui_label(ui, 8u, "<", 0, 16);
+                nk_ui_end_container(ui);
+            }
+            nk_ui_label(ui, 9u, "words", 0, 16);
+            nk_ui_end_container(ui);
+        }
+        (void)nk_ui_button(ui, 10u, "Remove", NK_UI_BUTTON_DISABLED);
+        nk_ui_end_container(ui);
+    }
+    (void)nk_ui_end(ui);
+    return activated;
+}
+
+/* What a screen reader is told of a frame (#2748): each control with its role, words, state
+   and place, the text around them, and nothing of a control's own pointer parts. */
+static int test_access_list(void) {
+    static const struct {
+        NkUiId id;
+        NkUiAccessRole role;
+        bool enabled;
+        bool on;
+        const char *words;
+    } wanted[] = {
+        {21u, NK_UI_ACCESS_TAB, true, true, "Library"},
+        {22u, NK_UI_ACCESS_TAB, true, false, "About"},
+        {2u, NK_UI_ACCESS_TEXT, true, false, "Two lines"},
+        {3u, NK_UI_ACCESS_BUTTON, true, false, "Volume, 80%"},
+        {4u, NK_UI_ACCESS_SWITCH, true, true, "VSync"},
+        {5u, NK_UI_ACCESS_BUTTON, true, false, "Drawn, words"},
+        {10u, NK_UI_ACCESS_BUTTON, false, false, "Remove"},
+    };
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUiAccessItem item;
+    NkUi *ui;
+    char words[64];
+    size_t i;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create access list context");
+    set_test_window(ui);
+    CHECK(nk_ui_access_count(ui) == 0u && !nk_ui_access_item(ui, 0u, &item),
+          "nothing is listed before the first frame");
+    (void)draw_access_page(ui);
+    CHECK(nk_ui_access_count(ui) == sizeof(wanted) / sizeof(wanted[0]), "every item is listed once");
+    for (i = 0u; i < sizeof(wanted) / sizeof(wanted[0]); ++i) {
+        CHECK(nk_ui_access_item(ui, i, &item) && item.id == wanted[i].id &&
+              item.role == wanted[i].role && item.enabled == wanted[i].enabled &&
+              item.on == wanted[i].on, "an item has its control's role and state");
+        CHECK(nk_ui_access_words(ui, i, words, sizeof(words)) == strlen(wanted[i].words) &&
+              strcmp(words, wanted[i].words) == 0, "an item has its control's words");
+        CHECK(item.rect.w > 0.0f && item.rect.h > 0.0f, "an item has a place");
+    }
+    CHECK(!nk_ui_access_item(ui, i, &item), "the list ends");
+    CHECK(nk_ui_access_words(ui, 3u, words, 9u) == 11u && strcmp(words, "Volume, ") == 0,
+          "words cut to fit say how long they are");
+
+    CHECK(!nk_ui_access_focus(ui, 10u, true) && !nk_ui_access_focus(ui, 99u, true),
+          "a disabled or missing control is not pressed");
+    CHECK(nk_ui_access_focus(ui, 4u, false) && nk_ui_focused(ui) == 4u &&
+          draw_access_page(ui) == 0u, "focus alone presses nothing");
+    CHECK(nk_ui_access_focus(ui, 3u, true) && draw_access_page(ui) == 3u &&
+          nk_ui_focused(ui) == 3u, "a press activates the control once");
+    CHECK(draw_access_page(ui) == 0u, "and only once");
+    nk_ui_destroy(ui);
+
+    config.host = NK_UI_HOST_OVERLAY;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create overlay access context");
+    set_test_window(ui);
+    (void)draw_access_page(ui);
+    CHECK(nk_ui_access_count(ui) == 0u, "the in-game overlay keeps no list");
+    nk_ui_destroy(ui);
+    return 1;
+}
+
+/* A press belongs to the control it was made on, whatever moves the focus before the next frame
+   takes it: another request from a screen reader, or a key that was already queued. */
+static int test_access_press_keeps_its_control(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUiEvent enter;
+    NkUiEvent down;
+    NkUi *ui;
+    int frame;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    memset(&enter, 0, sizeof(enter));
+    enter.type = NK_UI_EV_ACTIVATE;
+    enter.down = true;
+    memset(&down, 0, sizeof(down));
+    down.type = NK_UI_EV_NAV;
+    down.dir = NK_UI_DIR_DOWN;
+    down.down = true;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create access press context");
+    set_test_window(ui);
+
+    (void)draw_access_page(ui);
+    nk_ui_push_event(ui, &down);
+    CHECK(nk_ui_access_focus(ui, 3u, true) && draw_access_page(ui) == 0u &&
+          draw_access_page(ui) == 3u,
+          "a move that waits for the first layout does not take the press along");
+    for (frame = 0; frame < 2; ++frame) (void)draw_access_page(ui);
+
+    CHECK(nk_ui_access_focus(ui, 3u, true) && nk_ui_access_focus(ui, 4u, false) &&
+          draw_access_page(ui) == 3u && nk_ui_focused(ui) == 4u,
+          "a press stays with its control when the focus is set elsewhere");
+    CHECK(nk_ui_access_focus(ui, 3u, false) && draw_access_page(ui) == 0u, "back on the first");
+    nk_ui_push_event(ui, &enter);
+    CHECK(nk_ui_access_focus(ui, 4u, false) && draw_access_page(ui) == 3u,
+          "and so does a key's press that was queued before");
+    CHECK(nk_ui_access_focus(ui, 3u, false) && draw_access_page(ui) == 0u, "back again");
+    nk_ui_push_event(ui, &down);
+    nk_ui_push_event(ui, &enter);
+    CHECK(nk_ui_access_focus(ui, 3u, false) && draw_access_page(ui) == 4u &&
+          nk_ui_focused(ui) == 3u, "a key's press after a queued move is where the move went");
+    nk_ui_destroy(ui);
+    return 1;
+}
+
+/* A control's place is the part its scroll container shows, and none when it is scrolled out. */
+static int test_access_place_is_cut_by_the_scroller(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUiAccessItem item[3];
+    NkUi *ui;
+    size_t i;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create access cut place context");
+    set_test_window(ui);
+    for (i = 0u; i < 2u; ++i) (void)draw_clipped_column(ui);
+    for (i = 0u; i < 3u; ++i) {
+        CHECK(nk_ui_access_item(ui, i, &item[i]) && item[i].id == 20u + i, "a row is listed");
+    }
+    CHECK(item[0].rect.h > 0.0f && item[1].rect.h > 0.0f && item[1].rect.h < item[0].rect.h &&
+          fabsf(item[1].rect.y + item[1].rect.h - 50.0f) < 0.01f, "a row is cut at the list's edge");
+    CHECK(item[2].rect.w == 0.0f && item[2].rect.h == 0.0f, "a row scrolled out has no place");
+    nk_ui_destroy(ui);
+    return 1;
+}
+
+/* Words are cut before a whole UTF-8 character, never inside one. */
+static int test_access_words_cut_on_a_character(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUi *ui;
+    char words[8];
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create access cut context");
+    set_test_window(ui);
+    nk_ui_begin(ui, 37.0);
+    (void)nk_ui_button(ui, 3u, "a\xE3\x81\x82\xE3\x81\x84", 0u);
+    (void)nk_ui_end(ui);
+    CHECK(nk_ui_access_words(ui, 0u, words, 8u) == 7u && strlen(words) == 7u, "both fit");
+    CHECK(nk_ui_access_words(ui, 0u, words, 7u) == 7u && strcmp(words, "a\xE3\x81\x82") == 0,
+          "a split character goes whole");
+    CHECK(nk_ui_access_words(ui, 0u, words, 5u) == 7u && strcmp(words, "a\xE3\x81\x82") == 0,
+          "a whole one stays");
+    nk_ui_destroy(ui);
+    return 1;
+}
+
 /* How long a host may wait before the next frame: until the waves' next 30 Hz
    step while they play (the launcher waited 50 ms, so they stepped at 20 Hz),
    one display frame while something moves, the idle wait otherwise and under
@@ -4078,6 +4275,8 @@ int main(int argc, char **argv) {
         !test_focus_ring_floats() ||
         !test_focus_ring_moves() || !test_focus_ring_waits_for_keys_after_touch() ||
         !test_prompt_bar_is_tappable_in_touch_mode() || !test_hover_fill_eases() || !test_switch_slides() || !test_tab_rule_slides() ||
+        !test_access_list() || !test_access_press_keeps_its_control() ||
+        !test_access_place_is_cut_by_the_scroller() || !test_access_words_cut_on_a_character() ||
         !test_wait_follows_motion() || !test_art_fades_in() ||
         !test_backdrop_rests_and_fades() ||
         !test_layout_debug() || !test_pointer_state_once_a_frame() ||

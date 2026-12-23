@@ -318,6 +318,7 @@ struct PlayerUiNk {
     NkUiPromptImages prompt_images;  /* Kenney glyphs; empty ones keep the geometry */
     PlayerUiArt *art;                /* disc ICON0 / PIC1, decoded at run time */
     PlayerUiSounds *sounds;          /* optional launcher sounds (ui_sounds) */
+    PlayerUiAccess *access;          /* the window for a screen reader; NULL: not served */
     PlayerUiMusic *music;            /* optional launcher music (launcher_music, #2207) */
     PlayerUiSnd0 *snd0;              /* the open game page's SND0.AT3 (launcher_game_music) */
     size_t snd0_index;               /* the game whose page this frame shows, or SIZE_MAX */
@@ -771,6 +772,12 @@ PlayerUiNk *player_ui_nk_create(SDL_Renderer *renderer, SDL_Window *window, Play
         player_ui_nk_destroy(player);
         return NULL;
     }
+    if (window != NULL) {
+        player->access = player_ui_access_create(
+            SDL_GetPointerProperty(SDL_GetWindowProperties(window),
+                                   SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL),
+            player->ui);
+    }
     player->backend = nk_ui_sdlr_create(renderer, &player->text);
     if (player->backend == NULL) {
         player_ui_set_error(error, error_size,
@@ -850,6 +857,7 @@ void player_ui_nk_destroy(PlayerUiNk *player) {
     player_ui_sounds_destroy(player->sounds);
     player_ui_art_destroy(player->art);
     nk_ui_sdlr_destroy(player->backend);
+    player_ui_access_destroy(player->access);
     nk_ui_destroy(player->ui);
     nk_ui_prompt_images_free(&player->prompt_images);
     nk_ui_ttf_destroy(player->ttf);
@@ -2920,6 +2928,7 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
         }
     }
     if (screen == player->flow_screen) return;
+    player_ui_access_page(player->access);
     if (app->asking_cancel && (app->active_view == VIEW_BUILDING_PACKAGE ||
                                app->active_view == VIEW_PREREQ_PROGRESS)) {
         player->job_screen = player->flow_screen;
@@ -7117,6 +7126,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     }
 #endif
     if (draw_list == NULL) return false;
+    player_ui_access_frame(player->access, (float)safe_px.x0, (float)safe_px.y0);
     /* Counted once the frame is on the window, below. */
     if (player->ace_offer_unseen >= 0 &&
         !player_ui_title_offer_seen(player->ui, draw_list, player->window_seen)) {

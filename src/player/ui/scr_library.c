@@ -521,6 +521,10 @@ static bool library_demo_card(NkUi *ui, NkUiId id, const PlayerUiTitle *title, f
     if (!nk_ui_begin_container(ui, id, &layout, &style)) return false;
     if (focused) nk_ui_focus_ring(ui, id, NK_UI_RADIUS_TILE);
     activated = nk_ui_take_activation(ui, id);
+    access_row(ui, id, safe_text(title->title, NK_UI_STR(LIBRARY_DEMO_FALLBACK)),
+               title->library_status,
+               title->render_notice != NULL && title->render_notice[0] != '\0'
+                   ? NK_UI_STR(LIBRARY_GRAPHICS_NOTE) : NULL);
     {
         /* The art panel, flush with the card's left edge. */
         NkUiLayout art = layout_make(NK_UI_LAYOUT_ROW, sizing_fixed(LIBRARY_DEMO_ART_WIDTH),

@@ -186,6 +186,7 @@ static bool draw_key(NkUi *ui, NkUiId id, uint32_t flags, const NkUiLayout *layo
     bool focused;
     bool activated;
     nk_ui_register_button(ui, id, flags);
+    if (!usable) nk_ui_access_dim(ui, id);
     memset(&style, 0, sizeof(style));
     /* A key that cannot type now (the cap, or the filter) loses its outline as well as
        its label colour, so colour is not the only cue: its shape changes too. The
@@ -235,10 +236,14 @@ static bool character_key(NkUi *ui, NkUiId id, const char *label, bool usable) {
 static bool space_key(NkUi *ui, NkUiId id, uint32_t flags, bool usable) {
     NkUiLayout layout;
     NkUiStyle resting;
+    bool pressed;
     if (usable) return nk_ui_button(ui, id, NK_UI_STR(SHARED_KEYBOARD_SPACE), flags);
     nk_ui_button_configuration(ui, flags, &layout, &resting);
-    return draw_key(ui, id, flags, &layout, nk_ui_caps(ui, NK_UI_STR(SHARED_KEYBOARD_SPACE)),
-                    nk_ui_type(nk_ui_button_role(flags), 0u), false);
+    pressed = draw_key(ui, id, flags, &layout, nk_ui_caps(ui, NK_UI_STR(SHARED_KEYBOARD_SPACE)),
+                       nk_ui_type(nk_ui_button_role(flags), 0u), false);
+    /* A screen reader can spell out capitals, so it gets the word nk_ui_button gives it. */
+    nk_ui_access_set(ui, id, NK_UI_STR(SHARED_KEYBOARD_SPACE));
+    return pressed;
 }
 
 static NkUiLayout keyboard_row(float gap) {
