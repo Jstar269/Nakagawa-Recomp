@@ -4060,7 +4060,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201, 202, 203}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
-                         | {204, 206, 207, 208, 209, 210, 213, 215},
+                         | {204, 206, 207, 208, 209, 210, 213, 215, 217},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -5185,8 +5185,9 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-HLE-IO-OPEN-001", "PSP-CPU-EDGES-001",
                 # The 2026-12-23 (UTC) hle-hprm-keys run of e8f96af26 (#5678, boot 358, XMB context).
                 "PSP-HLE-HPRM-002",
-                # The 2026-12-23 (UTC) ge-family run of 96b5208f0 (#2808, boot 360, XMB context).
-                "PSP-GE-FAMILY-001",
+                # The 2026-12-23 (UTC) ge-family run of 96b5208f0 (#2808, boot 360, XMB context) and the ge-family-edges
+                # run of c23ecf0e9 (boot 365).
+                "PSP-GE-FAMILY-001", "PSP-GE-FAMILY-002",
             },
         )
         self.assertEqual(
@@ -20276,7 +20277,7 @@ class GeFamilyProbeTests(unittest.TestCase):
         fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
         cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
         cls.probe = probe_source(fixture / "probe_ge_sample.c")
-        start = cls.probe.index("#if PSP_ORACLE_CASE == GE_CASE_FAMILY || PSP_ORACLE_CASE == GE_CASE_FAMILY_EDGES\n")
+        start = cls.probe.index("#if PSP_ORACLE_CASE == GE_CASE_FAMILY || PSP_ORACLE_CASE == GE_CASE_FAMILY_EDGES ||")
         cls.section = cls.probe[start:cls.probe.index("#else /* GE_CASE_FAMILY_EDGES */", start)]
 
     def test_route_registration_and_log(self) -> None:
@@ -20354,14 +20355,20 @@ class GeFamilyEdgeProbeTests(unittest.TestCase):
     def test_route_registration_and_log(self) -> None:
         self.assertIn("else ifeq ($(CASE),ge-family-edges)\nCASE_ID = 215\n", self.makefile)
         self.assertIn("#define GE_CASE_FAMILY_EDGES 215\n", self.probe)
+        self.assertIn("else ifeq ($(CASE),ge-corner-grid)\nCASE_ID = 217\n", self.makefile)
+        self.assertIn("#define GE_CASE_CORNER_GRID 217\n", self.probe)
         log = _campaign_host0_log_path(Path("/scratch"), "ge-family-edges").name
         self.assertIn('#define HLE_CAMPAIGN_ID "ge-family-edges"\n#define HLE_TEST_ID "PSP-GE-FAMILY-002"\n'
                       f'#define HLE_LOG "host0:/{log}"', self.probe)
         self.assertEqual(_campaign_completeness_contract("ge-family-edges"), "strict-golden-sequence")
 
     def test_stream_is_the_cell_table(self) -> None:
-        names = tuple(re.findall(r'\{"([a-z0-9-]+)", G2_', self.section))
+        names = tuple(re.findall(r'\{"([a-z0-9-]+)", G2_(?!SNAP)', self.section))
         self.assertEqual(names, parse_golden.GE_FAMILY_EDGE_CELLS)
+        self.assertEqual(tuple(re.findall(r'\{"([a-z0-9-]+)", G2_SNAP', self.section)),
+                         parse_golden.GE_CORNER_GRID_CELLS)
+        self.assertEqual(CAMPAIGN_PROBE_CASES["ge-corner-grid"][0].ordered_cases[-2:],
+                         ("vram-restore", "ge-corner-grid-done"))
         self.assertEqual(len(set(names)), len(names))
         self.assertIn(f"#define G2_CELL_COUNT {len(names)}u\n", self.section)
         spec, counts = CAMPAIGN_PROBE_CASES["ge-family-edges"]
@@ -23620,7 +23627,8 @@ class Record20261015Tests(unittest.TestCase):
             ("cpu-edges", "PSP-CPU-EDGES-001", "MEASURED"),
             ("hle-hprm-keys", "PSP-HLE-HPRM-002", "MEASURED"),
             ("ge-family", "PSP-GE-FAMILY-001", "MEASURED"),
-            ("ge-family-edges", "PSP-GE-FAMILY-002", "NOT_RUN"),
+            ("ge-family-edges", "PSP-GE-FAMILY-002", "MEASURED"),
+            ("ge-corner-grid", "PSP-GE-FAMILY-003", "NOT_RUN"),
             ("ge-raster-bounds", "PSP-GE-RASTER-002", "MEASURED"),
             ("ge-depth-round", "PSP-GE-RASTER-003", "MEASURED"),
             ("ge-depth-bounds", "PSP-GE-RASTER-004", "MEASURED"),

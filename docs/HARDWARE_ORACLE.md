@@ -92,12 +92,12 @@ and PSP-GE-RASTER-004 (their entries below). Not measured at all:
 - depth writes and the depth test at columns at or past the depth buffer width, and a depth-only clear under
   a scissor, outside PSP-GE-RASTER-004's cells (PSP-GE-RASTER-002's own depth cells stay UNDECIDED: its depth
   view read 0 for every word);
-- clipping, the guard band and back-face culling;
-- scissor rectangles smaller than the surface: every cell scissors to the full surface;
-- index buffers, and vertex formats no cell uses;
-- swizzled, DXT and 32-bit-index CLUT textures;
-- lighting beyond PSP-GE-LIGHT-001's cells (other light types and colours, several lights), texture
-  projection and texture-coordinate generation, and splines and patches;
+- clipping, the guard band, back-face culling, scissor and region rectangles, index buffers, vertex formats,
+  and swizzled, DXT and 16- and 32-bit-index CLUT textures outside the cells of PSP-GE-FAMILY-001 and
+  PSP-GE-FAMILY-002 (their entry below);
+- lighting beyond the cells of PSP-GE-LIGHT-001 and PSP-GE-FAMILY-001 (other light types and colours, several
+  lights), texture projection and texture-coordinate generation, and splines and patches. Public recordings of
+  a PSP cover much of this; #2808 names them;
 - on Vulkan: render scales above 1, the 23 fallback cells (no Vulkan claim), the 20 rounding cells
   (a known gap, tracked on #343), and the `ge-weight` and `ge-rtt` cells, which no Vulkan case
   draws.
@@ -1797,6 +1797,36 @@ One console is one data point; see §11. Nothing here closes issue #70
     `0x18fe69a3`, `0x1c924122`, `0xe991ec0c`.
   - *`sceGeGetMtx`* on an idle GE returns 0 for types 0 to 11 and writes 12 words, 16 for type 10, each with a zero top
     byte. Type 12 returns `0x80000102` and writes nothing.
+- **PSP-3000 run of `ge-family-edges` (2026-12-23 UTC)**: one PSP-3000, XMB context, system software 6.61
+  (operator-declared; PSPLink `pspver` reports 6.6.0), PSPLink v3.2.1, custom firmware ARK-5 5.2.0
+  (operator-declared), case 215 in `tests/fixtures/psp_oracle/probe_ge_sample.c`, each launch on a fresh boot after a
+  Nakagawa Link restart and the `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited). The cited launch is
+  boot 365 at `c23ecf0e9` (`ge_family_edges.prx` sha256 `c25c42a6a19eda6351be6ba88c826d86160149e0b3b2296ebd3170a1303e49e5`): 469 records and the done record, all PASS,
+  acceptance-eligible with 0 blockers. Boot 364 at `817ed5d55` had 60 of these cells. It gave the same buffer in
+  58 of the 59 cells both launches have. The other, `nx-fan`, has four pixels of the system menu beside the shape on
+  boot 365, so its value here is boot 364's. Boot 364 is not eligible, because one cell drew into the guard row behind
+  the buffer; that cell is replaced. The raw envelopes and host0 logs stay in the private run directories.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-23) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-FAMILY-002` | all 78 cells (`ls-*`, `lg-*`, `rs-*`, `cut-*`, `nx-*`) | `vram-restore`; Gouraud shading, textures and culling where a plane cuts; REGION1 with other formats and strides; type 7 after a light, fog or texture size command | MEASURED: 469 records and the done record, all PASS |
+
+  What it establishes:
+  - *PRIM type 7 (#5776).* It goes on with the vertices as the PRIM before it left them. A world or view matrix, viewport
+    or offset set in between moves only the new vertices, a texture scale only their texture coordinates, and a new
+    vertex format is read for them alone. A shade mode set in between has no effect. The primitive also goes on between
+    through and transform mode, over two PRIMs of type 7 in a row, and in the next display list.
+  - *The drawing region's start (REGION1, #5717).* The picture moves up by the start's y and left by its x rounded up to
+    a multiple of 4, and pixels before the start are not drawn. With an x that is no multiple of 4, the pixels of the
+    group of four it lies in land elsewhere (x 17, 18 and 19 were tried: one to three columns near the right edge, 15 rows further down).
+  - *A flat triangle that the near plane cuts (#5717), with clipping on.* Let P be the last visible corner before the
+    outline leaves, L the point where it leaves and E the one where it comes back. The triangle P, L, E has the colour
+    interpolated at L, the rest the one at E, and the two meet along P-E. Half way between `ff` and `00` the colour is
+    `7f`. A corner past the far plane cuts nothing here, where the viewport maps every depth to one value.
+  - *Long sloped lines (#5777).* A line lights the same pixels from either end. Each end is kept in sixteenths of a
+    pixel, counted from the viewport's centre and cut off towards it. At the centre of each pixel along the line the
+    row is the one that the line's value lies in. That gives every pixel of all 33 lines, 58 to 3760 pixels long;
+    rounding the ends to the nearest or to the lower sixteenth does not. The viewport centres were 2048 and 3832.
 - **PSP-3000 runs of `ge-family` (2026-12-23 UTC)**: one PSP-3000, XMB context, system software 6.61
   (operator-declared; PSPLink `pspver` reports 6.6.0), PSPLink v3.2.1, custom firmware ARK-5 5.2.0
   (operator-declared), case 210 in `tests/fixtures/psp_oracle/probe_ge_sample.c`, each launch on a fresh boot after a
@@ -4604,7 +4634,8 @@ not expected PSP values.
 | `hle-io-seek-edges` | `PSP-HLE-IO-SEEK-002` | `MEASURED` (2026-11-11, PSP-3000, boot 192, `1a5157e37`; 24 records) | #1380: flash0 SEEK_CUR and past-0x100000000 seeks, and Memory Stick open-flag and async-write cells on a probe-owned file. |
 | `hle-io-open-cells` | `PSP-HLE-IO-OPEN-001` | `MEASURED` (2026-12-22, PSP-3000, boots 335, 337 and 339, `f9cb9ff68` and `cd8d0a20f`; 83 records, three runs with the same results) | #2811: `ms0:` and `fatms0:` open flags, seeks past 4 GiB off `flash0:`, `sceIoIoctl` forms, async writes on read-only descriptors, and `flash0:` async seeks and other fonts. |
 | `hle-hprm-keys` | `PSP-HLE-HPRM-002` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 358, `e8f96af26`; 27 records) | #5678: `sceHprmPeekCurrentKey` and the two `sceHprm` latches with no remote plugged in, `scePowerTick`, the Mt19937 pair and `sceGeGetMtx`. |
-| `ge-family-edges` | `PSP-GE-FAMILY-002` | `NOT_RUN` | Built cells for what `ge-family` left open (#5717, #5776, #5777); no hardware result is claimed. |
+| `ge-corner-grid` | `PSP-GE-FAMILY-003` | `NOT_RUN` | Built cells for the rounding of triangle and sprite corners; no hardware result is claimed. |
+| `ge-family-edges` | `PSP-GE-FAMILY-002` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 365, `c23ecf0e9`; 470 records; boot 364 agrees) | #2808: long sloped lines (#5777), the drawing region's start and flat triangles cut by the near plane (#5717), and PRIM type 7 after a state change (#5776). |
 | `ge-family` | `PSP-GE-FAMILY-001` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 360, `96b5208f0`; 477 records) | #2808: 95 GE cells: culling, scissor and region, index buffers, vertex formats, swizzled, wide-index and DXT textures, the drawing area's edge, the near and far planes, material order, separate highlights, a depth buffer at the end of video memory and long lines. |
 | `cpu-edges` | `PSP-CPU-EDGES-001` | `MEASURED` (2026-12-22, PSP-3000, boots 336, 338 and 340, `f9cb9ff68` and `cd8d0a20f`; 38 records, three runs) | #3915: `div`/`divu` edges, `sc` after a store, a syscall or a thread switch, `mtic` against Status.IE, the COP0 Count rate at 222 and 333 MHz, and `sceRegCloseRegistry` on closed and forged handles. |
 | `hle-nickname-limit` | `PSP-HLE-NICKNAME-001` | `MEASURED` (2026-11-08, PSP-3000, boot 155, `07e58170`; 16 records) | W-NET-1 (#2197): the owner_name key type and the nickname string call at eight buffer lengths; no value bytes. |

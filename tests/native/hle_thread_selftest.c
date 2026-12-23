@@ -45539,6 +45539,451 @@ static void test_ge_family_cells_match_psp(void) {
     expect(known == rows, "each known PSP-GE-FAMILY-001 difference is still there");
 }
 
+/* ==== GE family edge cells (PSP-GE-FAMILY-002, #2808) ====
+ * Carried byte for byte by tests/fixtures/psp_oracle/probe_ge_sample.c (CASE=ge-family-edges) and
+ * tests/native/hle_thread_selftest.c, like the GE family cells above, whose base state, vertex writer,
+ * texture and 64x32 colour buffer it uses. The result is the whole buffer, which holds 0 before the list
+ * runs. The questions the first 95 cells left open: at which columns a long sloped line changes its row
+ * (#5777), what a drawing region that does not start at 0 does to a draw and which corner's colour a flat
+ * triangle keeps where the near or the far plane cuts it (#5717), and what a PRIM of type 7, which goes
+ * on with the last primitive, makes of the vertices before it when the state between the two changed
+ * (#5776). */
+
+enum { G2_LINE, G2_REGION, G2_CUT, G2_NEXT, G2_SNAP };
+
+/* arg: the g2_lines row; what a region cell draws (0 the textured 16x4 sprite of the first cells, 1 a
+   sprite of one colour over the buffer, 2 a triangle in transform mode); the corners past the plane (bits
+   0..2, bit 3: the far plane); the G2_N_* form. w: a command word after the base state, 0 for none. */
+struct g2_cell {
+    const char *name;
+    uint8_t kind, arg;
+    uint32_t w;
+};
+
+/* PLAIN to SHADE: a strip of four vertices, one state change, two more by type 7. */
+enum { G2_N_PLAIN, G2_N_WORLD, G2_N_VIEW, G2_N_CENTRE, G2_N_OFFSET, G2_N_SHADE,
+       G2_N_TSCALE,                        /* textured: the texture scale changes */
+       G2_N_FORMAT,                        /* the last two vertices have 565 colours */
+       G2_N_TWICE,                         /* two PRIMs of type 7 with one vertex each */
+       G2_N_TRIS, G2_N_FAN, G2_N_LINES, G2_N_SPRITE, G2_N_SPRITE_WORLD,
+       G2_N_LIST,                          /* the type 7 is the first PRIM of a second list */
+       G2_N_TO_THROUGH, G2_N_TO_XF };
+
+#define G2_CELL_COUNT 78u
+static const struct g2_cell g2_cells[G2_CELL_COUNT] = {
+    {"ls-3760-up", G2_LINE, 0, 0}, {"ls-3760-up-b", G2_LINE, 1, 0},
+    {"ls-1860-up", G2_LINE, 2, 0}, {"ls-1860-up-b", G2_LINE, 3, 0},
+    {"ls-960-up", G2_LINE, 4, 0}, {"ls-960-up-b", G2_LINE, 5, 0},
+    {"ls-360-up", G2_LINE, 6, 0}, {"ls-360-up-b", G2_LINE, 7, 0},
+    {"ls-120-up", G2_LINE, 8, 0}, {"ls-120-up-b", G2_LINE, 9, 0},
+    {"ls-3760-dn", G2_LINE, 10, 0}, {"ls-3760-dn-b", G2_LINE, 11, 0},
+    {"ls-58-up", G2_LINE, 12, 0}, {"ls-58-up-b", G2_LINE, 13, 0},
+    {"ls-steep", G2_LINE, 14, 0}, {"ls-steep-b", G2_LINE, 15, 0},
+    {"ls-steep-long", G2_LINE, 16, 0}, {"ls-steep-long-b", G2_LINE, 17, 0},
+    {"lg-64", G2_LINE, 18, 0}, {"lg-96", G2_LINE, 19, 0}, {"lg-128", G2_LINE, 20, 0},
+    {"lg-200", G2_LINE, 21, 0}, {"lg-256", G2_LINE, 22, 0}, {"lg-500", G2_LINE, 23, 0},
+    {"lg-512", G2_LINE, 24, 0}, {"lg-1000", G2_LINE, 25, 0}, {"lg-1024", G2_LINE, 26, 0},
+    {"lg-1500", G2_LINE, 27, 0}, {"lg-2000", G2_LINE, 28, 0}, {"lg-2048", G2_LINE, 29, 0},
+    {"lg-3000", G2_LINE, 30, 0}, {"lg-3600", G2_LINE, 31, 0}, {"lg-3700", G2_LINE, 32, 0},
+    {"rs-spr-0-0", G2_REGION, 0, 0x15000000u}, {"rs-spr-1-0", G2_REGION, 0, 0x15000001u},
+    {"rs-spr-0-1", G2_REGION, 0, 0x15000400u}, {"rs-spr-8-0", G2_REGION, 0, 0x15000008u},
+    {"rs-spr-0-4", G2_REGION, 0, 0x15001000u}, {"rs-spr-19-9", G2_REGION, 0, 0x15002413u},
+    {"rs-spr-24-0", G2_REGION, 0, 0x15000018u}, {"rs-spr-0-10", G2_REGION, 0, 0x15002800u},
+    {"rs-spr-17-0", G2_REGION, 0, 0x15000011u}, {"rs-spr-18-0", G2_REGION, 0, 0x15000012u},
+    {"rs-spr-19-0", G2_REGION, 0, 0x15000013u},
+    {"rs-full-8-0", G2_REGION, 1, 0x15000008u}, {"rs-full-0-4", G2_REGION, 1, 0x15001000u},
+    {"rs-full-16-8", G2_REGION, 1, 0x15002010u}, {"rs-tri-0-0", G2_REGION, 2, 0x15000000u},
+    {"rs-tri-19-9", G2_REGION, 2, 0x15002413u},
+    {"cut-n-a", G2_CUT, 1, 0x1c000001u}, {"cut-n-b", G2_CUT, 2, 0x1c000001u},
+    {"cut-n-c", G2_CUT, 4, 0x1c000001u}, {"cut-n-ab", G2_CUT, 3, 0x1c000001u},
+    {"cut-n-bc", G2_CUT, 6, 0x1c000001u}, {"cut-n-ca", G2_CUT, 5, 0x1c000001u},
+    {"cut-f-a", G2_CUT, 9, 0x1c000001u}, {"cut-f-b", G2_CUT, 10, 0x1c000001u},
+    {"cut-f-c", G2_CUT, 12, 0x1c000001u}, {"cut-f-ab", G2_CUT, 11, 0x1c000001u},
+    {"cut-f-bc", G2_CUT, 14, 0x1c000001u}, {"cut-f-ca", G2_CUT, 13, 0x1c000001u},
+    {"nx-plain", G2_NEXT, G2_N_PLAIN, 0}, {"nx-world", G2_NEXT, G2_N_WORLD, 0},
+    {"nx-view", G2_NEXT, G2_N_VIEW, 0}, {"nx-centre", G2_NEXT, G2_N_CENTRE, 0},
+    {"nx-offset", G2_NEXT, G2_N_OFFSET, 0}, {"nx-shade", G2_NEXT, G2_N_SHADE, 0},
+    {"nx-tscale", G2_NEXT, G2_N_TSCALE, 0}, {"nx-format", G2_NEXT, G2_N_FORMAT, 0},
+    {"nx-twice", G2_NEXT, G2_N_TWICE, 0}, {"nx-tris", G2_NEXT, G2_N_TRIS, 0},
+    {"nx-fan", G2_NEXT, G2_N_FAN, 0}, {"nx-lines", G2_NEXT, G2_N_LINES, 0},
+    {"nx-sprite", G2_NEXT, G2_N_SPRITE, 0}, {"nx-sprite-world", G2_NEXT, G2_N_SPRITE_WORLD, 0},
+    {"nx-list", G2_NEXT, G2_N_LIST, 0}, {"nx-to-through", G2_NEXT, G2_N_TO_THROUGH, 0},
+    {"nx-to-xf", G2_NEXT, G2_N_TO_XF, 0},
+};
+
+/* PSP-GE-FAMILY-003 (CASE=ge-corner-grid): where a corner that is no whole sixteenth of a pixel goes. Each
+   cell draws 16 rectangles whose left or top edge lies (i - 8) / 64 of a pixel past a pixel's centre, i = 0
+   to 15: the pixel is lit while the corner's rounded place is not past its centre. arg: bit 0 through mode,
+   bit 1 sprites instead of triangles, bit 2 the top edge, bit 3 the far side of the viewport's centre (x 32,
+   y 16), bit 4 a negative viewport scale, bits 5 and 6 the viewport's centre at 1000 or 3000 (else 2048). */
+#define G3_CELL_COUNT 24u
+static const struct g2_cell g3_cells[G3_CELL_COUNT] = {
+    {"sn-tri-xf-x-lo", G2_SNAP, 0, 0}, {"sn-tri-xf-x-hi", G2_SNAP, 8, 0},
+    {"sn-tri-xf-y-lo", G2_SNAP, 4, 0}, {"sn-tri-xf-y-hi", G2_SNAP, 12, 0},
+    {"sn-tri-thr-x-lo", G2_SNAP, 1, 0}, {"sn-tri-thr-x-hi", G2_SNAP, 9, 0},
+    {"sn-tri-thr-y-lo", G2_SNAP, 5, 0}, {"sn-tri-thr-y-hi", G2_SNAP, 13, 0},
+    {"sn-spr-xf-x-lo", G2_SNAP, 2, 0}, {"sn-spr-xf-x-hi", G2_SNAP, 10, 0},
+    {"sn-spr-xf-y-lo", G2_SNAP, 6, 0}, {"sn-spr-xf-y-hi", G2_SNAP, 14, 0},
+    {"sn-spr-thr-x-lo", G2_SNAP, 3, 0}, {"sn-spr-thr-x-hi", G2_SNAP, 11, 0},
+    {"sn-spr-thr-y-lo", G2_SNAP, 7, 0}, {"sn-spr-thr-y-hi", G2_SNAP, 15, 0},
+    {"sn-tri-neg-x-lo", G2_SNAP, 16, 0}, {"sn-tri-neg-x-hi", G2_SNAP, 24, 0},
+    {"sn-tri-neg-y-lo", G2_SNAP, 20, 0}, {"sn-tri-neg-y-hi", G2_SNAP, 28, 0},
+    {"sn-tri-c1000-x-lo", G2_SNAP, 32, 0}, {"sn-tri-c1000-x-hi", G2_SNAP, 40, 0},
+    {"sn-tri-c3000-x-lo", G2_SNAP, 64, 0}, {"sn-tri-c3000-x-hi", G2_SNAP, 72, 0},
+};
+
+/* x and y of both ends, in buffer pixels. Of the first 18, each odd row is the row before it from the
+   other end; the first is the first cells' ln-long-slope. The others (lg-*) are 64 to 3700 pixels long
+   with a slope of about 0.29 and whole pixels at both ends, so that no rounding of the ends shows. */
+static const float g2_lines[33][4] = {
+    {-3700.0f, -64.5f, 60.0f, 10.7f}, {60.0f, 10.7f, -3700.0f, -64.5f},
+    {-1800.0f, -64.5f, 60.0f, 20.3f}, {60.0f, 20.3f, -1800.0f, -64.5f},
+    {-900.0f, -40.2f, 60.0f, 25.4f}, {60.0f, 25.4f, -900.0f, -40.2f},
+    {-300.0f, -20.6f, 60.0f, 27.1f}, {60.0f, 27.1f, -300.0f, -20.6f},
+    {-60.0f, 1.3f, 60.0f, 29.8f}, {60.0f, 29.8f, -60.0f, 1.3f},
+    {-3700.0f, 164.5f, 60.0f, 4.2f}, {60.0f, 4.2f, -3700.0f, 164.5f},
+    {2.0f, 3.3f, 60.0f, 28.6f}, {60.0f, 28.6f, 2.0f, 3.3f},
+    {10.3f, -100.0f, 50.9f, 30.0f}, {50.9f, 30.0f, 10.3f, -100.0f},
+    {-60.4f, -1900.0f, 40.2f, 30.0f}, {40.2f, 30.0f, -60.4f, -1900.0f},
+    {-4.0f, 5.0f, 60.0f, 24.0f}, {-36.0f, -3.0f, 60.0f, 24.0f}, {-68.0f, -13.0f, 60.0f, 24.0f},
+    {-140.0f, -33.0f, 60.0f, 24.0f}, {-196.0f, -51.0f, 60.0f, 24.0f},
+    {-440.0f, -121.0f, 60.0f, 24.0f}, {-452.0f, -125.0f, 60.0f, 24.0f},
+    {-940.0f, -267.0f, 60.0f, 24.0f}, {-964.0f, -273.0f, 60.0f, 24.0f},
+    {-1440.0f, -411.0f, 60.0f, 24.0f}, {-1940.0f, -557.0f, 60.0f, 24.0f},
+    {-1988.0f, -569.0f, 60.0f, 24.0f}, {-2940.0f, -845.0f, 60.0f, 24.0f},
+    {-3540.0f, -1021.0f, 60.0f, 24.0f}, {-3640.0f, -1049.0f, 60.0f, 24.0f},
+};
+
+/* The first cells' row whose base state the cell uses: transform mode, textured, the vertex type. Both
+   cells that change the mode start from transform mode, so that its matrices and viewport are set. */
+static struct gf_cell g2_base(const struct g2_cell *c)
+{
+    struct gf_cell b = {"", GF_K_PAIR, GF_XF, 0, 0, 0, GF_VC, {0}};
+    if ((c->kind == G2_REGION && c->arg == 0u) || (c->kind == G2_NEXT && c->arg == G2_N_TSCALE)) {
+        b.flags = c->kind == G2_REGION ? GF_TEX : GF_XF | GF_TEX;
+        b.tfmt = 3;
+        b.seed = 1;
+        b.vt = GF_VT;
+    } else if ((c->kind == G2_REGION && c->arg == 1u) || (c->kind == G2_SNAP && (c->arg & 1u) != 0u)) {
+        b.flags = 0;
+    }
+    if (c->kind == G2_LINE) {
+        b.w[0] = 0x45456f80u;            /* the buffer starts at x 3800 of the drawing area */
+        b.w[1] = 0x4c00ed80u;
+    } else if (c->kind == G2_SNAP) {
+        uint32_t n = 0;
+        if ((c->arg & 16u) != 0u) {      /* the scale of the tested axis: -32 or -16 */
+            b.w[n++] = (c->arg & 4u) != 0u ? 0x43c18000u : 0x42c20000u;
+        }
+        if ((c->arg & 96u) != 0u) {      /* the centre's x, and the offset that keeps the buffer in place */
+            const uint32_t centre = (c->arg & 32u) != 0u ? 1000u : 3000u;
+            b.w[n++] = 0x45000000u | (gf_fbits((float)centre) >> 8);
+            b.w[n++] = 0x4c000000u | ((centre - 32u) << 4);
+        }
+    } else {
+        b.w[0] = c->w;
+    }
+    return b;
+}
+
+/* The six corners of a G2_NEXT cell: a strip of columns 4, 20 and 36, rows 4 and 20. */
+static const float g2_corners[12] = {4.0f, 4.0f, 4.0f, 20.0f, 20.0f, 4.0f,
+                                     20.0f, 20.0f, 36.0f, 4.0f, 36.0f, 20.0f};
+#define G2_ALT 512u                     /* where the second form of those vertices starts */
+
+/* The vertices of the cell; returns the size of one. */
+static uint32_t g2_vertices(const struct g2_cell *c, uint8_t *out)
+{
+    const struct gf_cell b = g2_base(c);
+    uint32_t at = 0, size = 0;
+    if (c->kind == G2_SNAP) {
+        const int down = (c->arg & 4u) != 0u, far = (c->arg & 8u) != 0u, neg = (c->arg & 16u) != 0u;
+        for (uint32_t i = 0; i < 16u; i++) {
+            const float edge = (down ? far ? 20.5f : 4.5f : far ? 44.5f : 12.5f) + ((float)i - 8.0f) / 64.0f;
+            const float x0 = down ? 4.0f * (float)i : edge, y0 = down ? edge : 2.0f * (float)i;
+            const float x1 = down ? x0 + 4.0f : far ? 52.0f : 20.0f, y1 = down ? far ? 26.0f : 10.0f : y0 + 2.0f;
+            static const uint8_t corner[8] = {0u, 1u, 2u, 2u, 1u, 3u, 0u, 3u};
+            const uint32_t first = (c->arg & 2u) != 0u ? 6u : 0u, last = first != 0u ? 8u : 6u;
+            for (uint32_t k = first; k < last; k++) {
+                const float x = (corner[k] & 1u) != 0u ? x1 : x0, y = corner[k] >= 2u ? y1 : y0;
+                at = gf_vertex(&b, out, at, 0.0f, 0.0f, gf_col(6), neg && !down ? 64.0f - x : x,
+                               neg && down ? 32.0f - y : y, 0.0f);
+                size = size == 0u ? at : size;
+            }
+        }
+    } else if (c->kind == G2_LINE) {
+        const float *l = g2_lines[c->arg];
+        size = gf_vertex(&b, out, 0, 0.0f, 0.0f, gf_col(6), l[0], l[1], 0.0f);
+        (void)gf_vertex(&b, out, size, 0.0f, 0.0f, gf_col(6), l[2], l[3], 0.0f);
+    } else if (c->kind == G2_REGION && c->arg < 2u) {
+        const int all = c->arg == 1u;
+        size = gf_vertex(&b, out, 0, 0.0f, 0.0f, gf_col(6), all ? 0.0f : 16.0f, all ? 0.0f : 8.0f, 0.0f);
+        (void)gf_vertex(&b, out, size, 16.0f, 4.0f, gf_col(6), all ? 64.0f : 32.0f, all ? 32.0f : 12.0f,
+                        0.0f);
+    } else if (c->kind != G2_NEXT) {
+        static const float xy[6] = {2.0f, 2.0f, 60.0f, 2.0f, 2.0f, 30.0f};
+        const uint32_t past = c->kind == G2_CUT ? c->arg : 0u;
+        for (uint32_t k = 0; k < 3u; k++) {
+            const float z = ((past >> k) & 1u) == 0u ? 0.0f : (past & 8u) != 0u ? 2.0f : -2.0f;
+            at = gf_vertex(&b, out, at, 0.0f, 0.0f, gf_col(k), xy[2u * k], xy[2u * k + 1u], z);
+            size = k == 0u ? at : size;
+        }
+    } else {
+        struct gf_cell own = b, alt = b;
+        if (c->arg == G2_N_FORMAT) {
+            alt.vt = 0x190u;             /* 565 colour, float position */
+        } else if (c->arg == G2_N_TO_THROUGH) {
+            alt.flags = 0;
+        } else if (c->arg == G2_N_TO_XF) {
+            own.flags = 0;
+        }
+        for (uint32_t k = 0; k < 6u; k++) {
+            const float x = g2_corners[2u * k], y = g2_corners[2u * k + 1u];
+            at = gf_vertex(&own, out, at, (x - 4.0f) / 2.0f, (y - 4.0f) / 2.0f, gf_col(k), x, y, 0.0f);
+            size = k == 0u ? at : size;
+        }
+        at = G2_ALT;
+        for (uint32_t k = 0; k < 6u; k++) {
+            const uint32_t col = c->arg == G2_N_FORMAT ? 0x8410u : gf_col(k);
+            at = gf_vertex(&alt, out, at, 0.0f, 0.0f, col, g2_corners[2u * k], g2_corners[2u * k + 1u], 0.0f);
+        }
+    }
+    return size;
+}
+
+/* Display list `part` (0 or 1) of the cell for its vertices, texture and CLUT at these physical
+   addresses; returns the word count, 0 when the cell has no second list. */
+static uint32_t g2_list(const struct g2_cell *c, uint32_t part, uint32_t vtx, uint32_t tex, uint32_t clut,
+                        uint32_t *out)
+{
+    const struct gf_cell b = g2_base(c);
+    if (part != 0u && (c->kind != G2_NEXT || c->arg != G2_N_LIST)) {
+        return 0u;
+    }
+    uint32_t n = gf_list(&b, vtx, 0, tex, clut, out) - 3u;      /* up to its PRIM */
+    if (c->kind == G2_NEXT && c->arg == G2_N_TO_XF) {
+        out[n - 1u] |= 0x00800000u;                             /* its VTYPE: through mode first */
+    }
+    const uint32_t type = out[n - 1u], address = n - 2u;
+#define G2_W(cmd, data) (out[n++] = ((uint32_t)(cmd) << 24) | ((uint32_t)(data) & 0x00ffffffu))
+#define G2_PRIM(prim, count) G2_W(0x04, ((uint32_t)(prim) << 16) | (count))
+    if (c->kind == G2_SNAP) {
+        const uint32_t sprites = (c->arg & 2u) != 0u;
+        G2_PRIM(sprites ? 6 : 3, sprites ? 32 : 96);
+    } else if (c->kind == G2_LINE) {
+        G2_PRIM(1, 2);
+    } else if (c->kind == G2_REGION && c->arg < 2u) {
+        G2_PRIM(6, 2);
+    } else if (c->kind != G2_NEXT) {
+        G2_PRIM(3, 3);
+    } else if (part != 0u) {
+        out[address] = 0x01000000u | ((vtx + 64u) & 0x00ffffffu);     /* the fifth vertex, 16 bytes each */
+        G2_PRIM(7, 2);
+    } else {
+        const uint32_t form = c->arg;
+        const uint32_t sprite = form == G2_N_SPRITE || form == G2_N_SPRITE_WORLD;
+        if (sprite) {
+            G2_PRIM(6, 1);
+        } else {
+            G2_PRIM(form == G2_N_TRIS ? 3 : form == G2_N_FAN ? 5 : form == G2_N_LINES ? 2 : 4, 4);
+        }
+        if (form == G2_N_WORLD || form == G2_N_VIEW || form == G2_N_SPRITE_WORLD) {
+            const uint32_t matrix = form == G2_N_VIEW ? 0x3cu : 0x3au;
+            G2_W(matrix, 9);                                    /* 16 pixels to the right */
+            G2_W(matrix + 1u, gf_fbits(0.5f) >> 8);
+        } else if (form == G2_N_CENTRE) {
+            G2_W(0x45, gf_fbits(2064.0f) >> 8);
+        } else if (form == G2_N_OFFSET) {
+            G2_W(0x4c, (2048u - 48u) << 4);
+        } else if (form == G2_N_SHADE) {
+            G2_W(0x50, 1);
+        } else if (form == G2_N_TSCALE) {
+            G2_W(0x48, gf_fbits(0.5f) >> 8);
+        } else if (form == G2_N_FORMAT || form == G2_N_TO_THROUGH || form == G2_N_TO_XF) {
+            G2_W(0x01, vtx + G2_ALT + 64u);                     /* the fifth vertex of the second form */
+            G2_W(0x12, form == G2_N_FORMAT ? 0x190u : type ^ 0x00800000u);
+        }
+        if (sprite) {
+            G2_W(0x01, vtx + 48u);                              /* the fourth corner */
+            G2_PRIM(7, 1);
+        } else if (form == G2_N_TWICE) {
+            G2_PRIM(7, 1);
+            G2_PRIM(7, 1);
+        } else if (form != G2_N_LIST) {
+            G2_PRIM(7, 2);
+        }
+    }
+    G2_W(0x0f, 0);
+    G2_W(0x0c, 0);
+#undef G2_PRIM
+#undef G2_W
+    return n;
+}
+
+/* FNV-1a 64 over the whole buffer, each word little-endian. */
+static uint64_t g2_digest(const uint32_t *px)
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (uint32_t i = 0; i < GF_STRIDE * GF_ROWS; i++) {
+        for (uint32_t b = 0; b < 4u; b++) {
+            h ^= (px[i] >> (8u * b)) & 0xffu;
+            h *= 0x100000001b3ull;
+        }
+    }
+    return h;
+}
+/* ==== end of the GE family edge cells ==== */
+
+/* PSP-GE-FAMILY-002: the digest of the 64x32 buffer and its count of drawn pixels that each cell left on a
+ * PSP-3000 (system software 6.61, probe case ge-family-edges, docs/HARDWARE_ORACLE.md). Index k is
+ * g2_cells[k]. nx-fan is boot 364's: boot 365's has four pixels of the system menu beside the shape. */
+static const struct {
+    const char *name;
+    uint64_t psp;
+    uint32_t lit;
+} s_g2_psp[G2_CELL_COUNT] = {
+    {"ls-3760-up", 0x767ac796fbb1c425ull, 60u},
+    {"ls-3760-up-b", 0x767ac796fbb1c425ull, 60u},
+    {"ls-1860-up", 0xbeb335cd2db1c425ull, 60u},
+    {"ls-1860-up-b", 0xbeb335cd2db1c425ull, 60u},
+    {"ls-960-up", 0x7f1611bf1b3dc425ull, 60u},
+    {"ls-960-up-b", 0x7f1611bf1b3dc425ull, 60u},
+    {"ls-360-up", 0xfb3357988c15c425ull, 60u},
+    {"ls-360-up-b", 0xfb3357988c15c425ull, 60u},
+    {"ls-120-up", 0x71c79988e2f3c425ull, 60u},
+    {"ls-120-up-b", 0x71c79988e2f3c425ull, 60u},
+    {"ls-3760-dn", 0xb75ce892a0dae225ull, 60u},
+    {"ls-3760-dn-b", 0xb75ce892a0dae225ull, 60u},
+    {"ls-58-up", 0x48b55474d6a54b25ull, 58u},
+    {"ls-58-up-b", 0x48b55474d6a54b25ull, 58u},
+    {"ls-steep", 0xb9b7d759e65b9925ull, 30u},
+    {"ls-steep-b", 0xb9b7d759e65b9925ull, 30u},
+    {"ls-steep-long", 0xa0ce80f4564e6825ull, 30u},
+    {"ls-steep-long-b", 0xa0ce80f4564e6825ull, 30u},
+    {"lg-64", 0xc5d76e3fc31dc425ull, 60u},
+    {"lg-96", 0x769616fc42cfc425ull, 60u},
+    {"lg-128", 0xbf1dcf1fd801c425ull, 60u},
+    {"lg-200", 0x9878e938cf7bc425ull, 60u},
+    {"lg-256", 0xfb4082bf72e7c425ull, 60u},
+    {"lg-500", 0x0b1ff96687d5c425ull, 60u},
+    {"lg-512", 0x660051355eb9c425ull, 60u},
+    {"lg-1000", 0x660051355eb9c425ull, 60u},
+    {"lg-1024", 0x0b1ff96687d5c425ull, 60u},
+    {"lg-1500", 0x0b1ff96687d5c425ull, 60u},
+    {"lg-2000", 0x0b1ff96687d5c425ull, 60u},
+    {"lg-2048", 0x5e49bda51b1bc425ull, 60u},
+    {"lg-3000", 0x5e49bda51b1bc425ull, 60u},
+    {"lg-3600", 0x0b1ff96687d5c425ull, 60u},
+    {"lg-3700", 0x0b1ff96687d5c425ull, 60u},
+    {"rs-spr-0-0", 0x7656e350120830c9ull, 64u},
+    {"rs-spr-1-0", 0x19ecfb67dbbb1d21ull, 64u},
+    {"rs-spr-0-1", 0xb64fdcd00fc2c0c9ull, 64u},
+    {"rs-spr-8-0", 0x591446d8955a73c9ull, 64u},
+    {"rs-spr-0-4", 0xeccbf889e67270c9ull, 64u},
+    {"rs-spr-19-9", 0xbc941c5c060f737bull, 39u},
+    {"rs-spr-24-0", 0x21401d1434e4b1acull, 32u},
+    {"rs-spr-0-10", 0x6dff9a905a8311dcull, 32u},
+    {"rs-spr-17-0", 0xe70046283530911dull, 60u},
+    {"rs-spr-18-0", 0xe975374e0f30775bull, 56u},
+    {"rs-spr-19-0", 0xf3e9fde0c9013bb5ull, 52u},
+    {"rs-full-8-0", 0x747185935c3ce325ull, 1792u},
+    {"rs-full-0-4", 0xffe9f75296c4a325ull, 1792u},
+    {"rs-full-16-8", 0x3c0cb4a5c59ca325ull, 1152u},
+    {"rs-tri-0-0", 0x2ce8720315094015ull, 812u},
+    {"rs-tri-19-9", 0x403d8ad464e281a2ull, 169u},
+    {"cut-n-a", 0xcf8dead4476df941ull, 609u},
+    {"cut-n-b", 0x710076c5593b3513ull, 609u},
+    {"cut-n-c", 0x085a2246e429eb05ull, 609u},
+    {"cut-n-ab", 0xda73224d9057e21dull, 203u},
+    {"cut-n-bc", 0xf2043dc22a3702a7ull, 203u},
+    {"cut-n-ca", 0xf31868b2cc8e9ebbull, 203u},
+    {"cut-f-a", 0x2ce8720315094015ull, 812u},
+    {"cut-f-b", 0x2ce8720315094015ull, 812u},
+    {"cut-f-c", 0x2ce8720315094015ull, 812u},
+    {"cut-f-ab", 0x2ce8720315094015ull, 812u},
+    {"cut-f-bc", 0x2ce8720315094015ull, 812u},
+    {"cut-f-ca", 0x2ce8720315094015ull, 812u},
+    {"nx-plain", 0x03d95526b9474aa5ull, 512u},
+    {"nx-world", 0x76dfaf584d27d245ull, 768u},
+    {"nx-view", 0x76dfaf584d27d245ull, 768u},
+    {"nx-centre", 0x76dfaf584d27d245ull, 768u},
+    {"nx-offset", 0x76dfaf584d27d245ull, 768u},
+    {"nx-shade", 0x03d95526b9474aa5ull, 512u},
+    {"nx-tscale", 0x51b4f5ae35d127edull, 512u},
+    {"nx-format", 0xbd2e317265f77905ull, 512u},
+    {"nx-twice", 0x03d95526b9474aa5ull, 512u},
+    {"nx-tris", 0xeaef4f30d65538c5ull, 256u},
+    {"nx-fan", 0x2c6432e9d64c76edull, 403u},
+    {"nx-lines", 0x63d68e07155a08deull, 78u},
+    {"nx-sprite", 0xc606f6253abb0d25ull, 256u},
+    {"nx-sprite-world", 0x35a4899e1ecb7725ull, 512u},
+    {"nx-list", 0x03d95526b9474aa5ull, 512u},
+    {"nx-to-through", 0x03d95526b9474aa5ull, 512u},
+    {"nx-to-xf", 0x03d95526b9474aa5ull, 512u},
+};
+
+/* The PSP-GE-FAMILY-002 cells the software GE is known to draw differently, each with its issue. */
+static const char *const s_g2_known[] = {
+    "ls-3760-up", "ls-3760-up-b", "ls-120-up", "ls-120-up-b", "ls-3760-dn", "ls-3760-dn-b", "ls-58-up",
+    "ls-58-up-b", "lg-2048", "lg-3000", "lg-3600", "lg-3700", "rs-spr-1-0", "rs-spr-0-1", "rs-spr-8-0",
+    "rs-spr-0-4", "rs-spr-19-9", "rs-spr-24-0", "rs-spr-0-10", "rs-spr-17-0", "rs-spr-18-0", "rs-spr-19-0",
+    "rs-full-8-0", "rs-full-0-4", "rs-full-16-8", "rs-tri-19-9", "cut-n-a", "cut-n-b", "cut-n-c",
+    "cut-n-ab", "cut-n-bc", "cut-n-ca", "nx-plain", "nx-world", "nx-view", "nx-centre", "nx-offset",
+    "nx-shade", "nx-tscale", "nx-format", "nx-twice", "nx-tris", "nx-fan", "nx-lines", "nx-sprite",
+    "nx-sprite-world", "nx-list", "nx-to-through", "nx-to-xf",
+};
+
+/* The software GE's buffer for every PSP-GE-FAMILY-002 cell, through production dispatch with the
+ * probe's own lists, vertices and texture. Each cell matches the PSP but for exactly the known ones. */
+static void test_ge_family_edge_cells_match_psp(void) {
+    CpuState cpu;
+    reset_fixture();
+    sr_hle_init();
+    const uint32_t list = 0x08900000u, vtx = 0x08904000u, tex = 0x08910000u, clut = 0x08918000u;
+    const uint32_t fb = 0x04000000u + GF_FB_OFFSET;
+    const size_t rows = sizeof(s_g2_known) / sizeof(s_g2_known[0]);
+    static uint32_t px[GF_STRIDE * GF_ROWS];
+    unsigned names_ok = 1, synced = 1, count = 0, known = 0;
+    gf_bytes(30u, (uint8_t *)SR_HOST(clut), GF_CLUT_BYTES);
+    gf_bytes(1u, (uint8_t *)SR_HOST(tex), GF_TEX_BYTES);
+    for (uint32_t k = 0; k < G2_CELL_COUNT; k++) {
+        const struct g2_cell *c = &g2_cells[k];
+        memset(SR_HOST(fb), 0, sizeof(px));
+        (void)g2_vertices(c, (uint8_t *)SR_HOST(vtx));
+        for (uint32_t part = 0; part < 2u; part++) {
+            if (g2_list(c, part, vtx, tex, clut, (uint32_t *)SR_HOST(list)) == 0u) continue;
+            memset(&cpu, 0, sizeof(cpu));
+            cpu.r[4] = list;
+            const uint32_t qid = sr_syscall(&cpu, NID_SCE_GE_LIST_ENQUEUE);
+            memset(&cpu, 0, sizeof(cpu));
+            cpu.r[4] = qid;
+            if ((qid & 0xFF000000u) != 0x35000000u || sr_syscall(&cpu, NID_SCE_GE_LIST_SYNC) != 0u) synced = 0;
+        }
+        uint32_t lit = 0;
+        for (uint32_t i = 0; i < GF_STRIDE * GF_ROWS; i++) {
+            px[i] = MEM_R32(fb + i * 4u);
+            lit += px[i] != 0u;
+        }
+        if (strcmp(s_g2_psp[k].name, c->name) != 0) names_ok = 0;
+        const uint64_t digest = g2_digest(px);
+        if (digest == s_g2_psp[k].psp && lit == s_g2_psp[k].lit) continue;
+        count++;
+        size_t row = 0;
+        while (row < rows && strcmp(s_g2_known[row], c->name) != 0) row++;
+        if (row < rows) {
+            known++;
+            continue;
+        }
+        fprintf(stderr, "GE-FAMILY-EDGE %s software=0x%016llx (%u pixels) psp=0x%016llx (%u)\n", c->name,
+                (unsigned long long)digest, (unsigned)lit, (unsigned long long)s_g2_psp[k].psp,
+                (unsigned)s_g2_psp[k].lit);
+    }
+    expect(names_ok, "PSP-GE-FAMILY-002 digest table rows name the cells in table order");
+    expect(synced, "every PSP-GE-FAMILY-002 list is accepted and completes");
+    expect(count == known, "every PSP-GE-FAMILY-002 cell but the known ones matches the PSP");
+    expect(known == rows, "each known PSP-GE-FAMILY-002 difference is still there");
+}
+
 /* ==== GE weight cells (PSP-GE-WEIGHT-001, #343) ====
  * The lists of probe_ge_sample.c's CASE=ge-weight, through production dispatch and the software
  * GE, checked against the raw windows a PSP-3000 recorded (docs/HARDWARE_ORACLE.md;
@@ -85816,6 +86261,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_linear_filter_stays_inside_region();
     test_ge_raster_cells_match_psp();
     test_ge_family_cells_match_psp();
+    test_ge_family_edge_cells_match_psp();
     test_dxt_blocks_match_psp();
     test_ge_weight_cells_match_psp();
     test_ge_alpha_only_clear_keeps_colour_under_dither();

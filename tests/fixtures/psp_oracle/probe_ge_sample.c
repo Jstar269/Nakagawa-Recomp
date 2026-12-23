@@ -126,6 +126,7 @@ PSP_HEAP_SIZE_KB(64);
 #define GE_CASE_TRANSFER_MIRROR 201
 #define GE_CASE_FAMILY 210
 #define GE_CASE_FAMILY_EDGES 215
+#define GE_CASE_CORNER_GRID 217
 
 #if PSP_ORACLE_CASE == GE_CASE_SAMPLE
 #define HLE_CAMPAIGN_ID "ge-sample"
@@ -185,6 +186,10 @@ static volatile int s_solid_restore_pending;
 #define HLE_TEST_ID "PSP-GE-XFER-MIRROR-001"
 #define HLE_LOG "host0:/ge_transfer_mirror_log.txt"
 static volatile int s_gx_pending;
+#elif PSP_ORACLE_CASE == GE_CASE_CORNER_GRID
+#define HLE_CAMPAIGN_ID "ge-corner-grid"
+#define HLE_TEST_ID "PSP-GE-FAMILY-003"
+#define HLE_LOG "host0:/ge_corner_grid_log.txt"
 #elif PSP_ORACLE_CASE == GE_CASE_FAMILY_EDGES
 #define HLE_CAMPAIGN_ID "ge-family-edges"
 #define HLE_TEST_ID "PSP-GE-FAMILY-002"
@@ -6128,7 +6133,8 @@ static int hle_run(void)
 #endif /* GE_CASE_TRANSFER_MIRROR */
 
 /* ------------------------------------------------------------------------- */
-#if PSP_ORACLE_CASE == GE_CASE_FAMILY || PSP_ORACLE_CASE == GE_CASE_FAMILY_EDGES
+#if PSP_ORACLE_CASE == GE_CASE_FAMILY || PSP_ORACLE_CASE == GE_CASE_FAMILY_EDGES || \
+    PSP_ORACLE_CASE == GE_CASE_CORNER_GRID
 
 /* ==== GE family cells (PSP-GE-FAMILY-001, #2808) ====
  * This block is carried byte for byte by tests/fixtures/psp_oracle/probe_ge_sample.c (the PSP
@@ -6833,7 +6839,7 @@ static int hle_run(void)
  * on with the last primitive, makes of the vertices before it when the state between the two changed
  * (#5776). */
 
-enum { G2_LINE, G2_REGION, G2_CUT, G2_NEXT };
+enum { G2_LINE, G2_REGION, G2_CUT, G2_NEXT, G2_SNAP };
 
 /* arg: the g2_lines row; what a region cell draws (0 the textured 16x4 sprite of the first cells, 1 a
    sprite of one colour over the buffer, 2 a triangle in transform mode); the corners past the plane (bits
@@ -6895,6 +6901,27 @@ static const struct g2_cell g2_cells[G2_CELL_COUNT] = {
     {"nx-to-xf", G2_NEXT, G2_N_TO_XF, 0},
 };
 
+/* PSP-GE-FAMILY-003 (CASE=ge-corner-grid): where a corner that is no whole sixteenth of a pixel goes. Each
+   cell draws 16 rectangles whose left or top edge lies (i - 8) / 64 of a pixel past a pixel's centre, i = 0
+   to 15: the pixel is lit while the corner's rounded place is not past its centre. arg: bit 0 through mode,
+   bit 1 sprites instead of triangles, bit 2 the top edge, bit 3 the far side of the viewport's centre (x 32,
+   y 16), bit 4 a negative viewport scale, bits 5 and 6 the viewport's centre at 1000 or 3000 (else 2048). */
+#define G3_CELL_COUNT 24u
+static const struct g2_cell g3_cells[G3_CELL_COUNT] = {
+    {"sn-tri-xf-x-lo", G2_SNAP, 0, 0}, {"sn-tri-xf-x-hi", G2_SNAP, 8, 0},
+    {"sn-tri-xf-y-lo", G2_SNAP, 4, 0}, {"sn-tri-xf-y-hi", G2_SNAP, 12, 0},
+    {"sn-tri-thr-x-lo", G2_SNAP, 1, 0}, {"sn-tri-thr-x-hi", G2_SNAP, 9, 0},
+    {"sn-tri-thr-y-lo", G2_SNAP, 5, 0}, {"sn-tri-thr-y-hi", G2_SNAP, 13, 0},
+    {"sn-spr-xf-x-lo", G2_SNAP, 2, 0}, {"sn-spr-xf-x-hi", G2_SNAP, 10, 0},
+    {"sn-spr-xf-y-lo", G2_SNAP, 6, 0}, {"sn-spr-xf-y-hi", G2_SNAP, 14, 0},
+    {"sn-spr-thr-x-lo", G2_SNAP, 3, 0}, {"sn-spr-thr-x-hi", G2_SNAP, 11, 0},
+    {"sn-spr-thr-y-lo", G2_SNAP, 7, 0}, {"sn-spr-thr-y-hi", G2_SNAP, 15, 0},
+    {"sn-tri-neg-x-lo", G2_SNAP, 16, 0}, {"sn-tri-neg-x-hi", G2_SNAP, 24, 0},
+    {"sn-tri-neg-y-lo", G2_SNAP, 20, 0}, {"sn-tri-neg-y-hi", G2_SNAP, 28, 0},
+    {"sn-tri-c1000-x-lo", G2_SNAP, 32, 0}, {"sn-tri-c1000-x-hi", G2_SNAP, 40, 0},
+    {"sn-tri-c3000-x-lo", G2_SNAP, 64, 0}, {"sn-tri-c3000-x-hi", G2_SNAP, 72, 0},
+};
+
 /* x and y of both ends, in buffer pixels. Of the first 18, each odd row is the row before it from the
    other end; the first is the first cells' ln-long-slope. The others (lg-*) are 64 to 3700 pixels long
    with a slope of about 0.29 and whole pixels at both ends, so that no rounding of the ends shows. */
@@ -6927,12 +6954,22 @@ static struct gf_cell g2_base(const struct g2_cell *c)
         b.tfmt = 3;
         b.seed = 1;
         b.vt = GF_VT;
-    } else if (c->kind == G2_REGION && c->arg == 1u) {
+    } else if ((c->kind == G2_REGION && c->arg == 1u) || (c->kind == G2_SNAP && (c->arg & 1u) != 0u)) {
         b.flags = 0;
     }
     if (c->kind == G2_LINE) {
         b.w[0] = 0x45456f80u;            /* the buffer starts at x 3800 of the drawing area */
         b.w[1] = 0x4c00ed80u;
+    } else if (c->kind == G2_SNAP) {
+        uint32_t n = 0;
+        if ((c->arg & 16u) != 0u) {      /* the scale of the tested axis: -32 or -16 */
+            b.w[n++] = (c->arg & 4u) != 0u ? 0x43c18000u : 0x42c20000u;
+        }
+        if ((c->arg & 96u) != 0u) {      /* the centre's x, and the offset that keeps the buffer in place */
+            const uint32_t centre = (c->arg & 32u) != 0u ? 1000u : 3000u;
+            b.w[n++] = 0x45000000u | (gf_fbits((float)centre) >> 8);
+            b.w[n++] = 0x4c000000u | ((centre - 32u) << 4);
+        }
     } else {
         b.w[0] = c->w;
     }
@@ -6949,7 +6986,22 @@ static uint32_t g2_vertices(const struct g2_cell *c, uint8_t *out)
 {
     const struct gf_cell b = g2_base(c);
     uint32_t at = 0, size = 0;
-    if (c->kind == G2_LINE) {
+    if (c->kind == G2_SNAP) {
+        const int down = (c->arg & 4u) != 0u, far = (c->arg & 8u) != 0u, neg = (c->arg & 16u) != 0u;
+        for (uint32_t i = 0; i < 16u; i++) {
+            const float edge = (down ? far ? 20.5f : 4.5f : far ? 44.5f : 12.5f) + ((float)i - 8.0f) / 64.0f;
+            const float x0 = down ? 4.0f * (float)i : edge, y0 = down ? edge : 2.0f * (float)i;
+            const float x1 = down ? x0 + 4.0f : far ? 52.0f : 20.0f, y1 = down ? far ? 26.0f : 10.0f : y0 + 2.0f;
+            static const uint8_t corner[8] = {0u, 1u, 2u, 2u, 1u, 3u, 0u, 3u};
+            const uint32_t first = (c->arg & 2u) != 0u ? 6u : 0u, last = first != 0u ? 8u : 6u;
+            for (uint32_t k = first; k < last; k++) {
+                const float x = (corner[k] & 1u) != 0u ? x1 : x0, y = corner[k] >= 2u ? y1 : y0;
+                at = gf_vertex(&b, out, at, 0.0f, 0.0f, gf_col(6), neg && !down ? 64.0f - x : x,
+                               neg && down ? 32.0f - y : y, 0.0f);
+                size = size == 0u ? at : size;
+            }
+        }
+    } else if (c->kind == G2_LINE) {
         const float *l = g2_lines[c->arg];
         size = gf_vertex(&b, out, 0, 0.0f, 0.0f, gf_col(6), l[0], l[1], 0.0f);
         (void)gf_vertex(&b, out, size, 0.0f, 0.0f, gf_col(6), l[2], l[3], 0.0f);
@@ -7005,7 +7057,10 @@ static uint32_t g2_list(const struct g2_cell *c, uint32_t part, uint32_t vtx, ui
     const uint32_t type = out[n - 1u], address = n - 2u;
 #define G2_W(cmd, data) (out[n++] = ((uint32_t)(cmd) << 24) | ((uint32_t)(data) & 0x00ffffffu))
 #define G2_PRIM(prim, count) G2_W(0x04, ((uint32_t)(prim) << 16) | (count))
-    if (c->kind == G2_LINE) {
+    if (c->kind == G2_SNAP) {
+        const uint32_t sprites = (c->arg & 2u) != 0u;
+        G2_PRIM(sprites ? 6 : 3, sprites ? 32 : 96);
+    } else if (c->kind == G2_LINE) {
         G2_PRIM(1, 2);
     } else if (c->kind == G2_REGION && c->arg < 2u) {
         G2_PRIM(6, 2);
@@ -7070,6 +7125,15 @@ static uint64_t g2_digest(const uint32_t *px)
 /* ==== end of the GE family edge cells ==== */
 
 #define G2_PIXELS 64u               /* pixels of no vertex colour that a cell records */
+
+/* Both cases of this section differ only in the table they draw. */
+#if PSP_ORACLE_CASE == GE_CASE_CORNER_GRID
+#define G2_TABLE g3_cells
+#define G2_TABLE_COUNT G3_CELL_COUNT
+#else
+#define G2_TABLE g2_cells
+#define G2_TABLE_COUNT G2_CELL_COUNT
+#endif
 
 static uint32_t s_g2_list[GF_LIST_WORDS] __attribute__((aligned(64)));
 static uint32_t s_g2_px[GF_BLOCK_WORDS];
@@ -7187,6 +7251,8 @@ static int hle_run(void)
 {
     volatile uint32_t *fb = gf_fb();
     (void)gf_cells;     /* only the first cells' base state and helpers are used here */
+    (void)g2_cells;
+    (void)g3_cells;
     (void)gf_indices;
     (void)gf_vertices;
     (void)gf_blocks;
@@ -7198,8 +7264,8 @@ static int hle_run(void)
     }
     gf_bytes(30u, s_gf_clut, GF_CLUT_BYTES);
     int going = 1;
-    for (uint32_t i = 0; i < G2_CELL_COUNT && going; i++) {
-        going = g2_draw(&g2_cells[i]);
+    for (uint32_t i = 0; i < G2_TABLE_COUNT && going; i++) {
+        going = g2_draw(&G2_TABLE[i]);
     }
     hle_step("vram-restore");
     /* An XMB frame between the copy and the check changes the block, as in g2_draw. */

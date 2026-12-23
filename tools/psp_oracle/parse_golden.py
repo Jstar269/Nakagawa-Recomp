@@ -3750,6 +3750,22 @@ _register_campaign_probe(
     {**{case: (14 if case.endswith("-draw") else 64) for case in GE_FAMILY_EDGE_CASES}, "vram-restore": 2},
 )
 
+# ge-corner-grid (217, probe_ge_sample.c): the corner rounding cells, the g3_cells table, with the records
+# of ge-family-edges.
+GE_CORNER_GRID_CELLS = (
+    "sn-tri-xf-x-lo", "sn-tri-xf-x-hi", "sn-tri-xf-y-lo", "sn-tri-xf-y-hi", "sn-tri-thr-x-lo",
+    "sn-tri-thr-x-hi", "sn-tri-thr-y-lo", "sn-tri-thr-y-hi", "sn-spr-xf-x-lo", "sn-spr-xf-x-hi",
+    "sn-spr-xf-y-lo", "sn-spr-xf-y-hi", "sn-spr-thr-x-lo", "sn-spr-thr-x-hi", "sn-spr-thr-y-lo",
+    "sn-spr-thr-y-hi", "sn-tri-neg-x-lo", "sn-tri-neg-x-hi", "sn-tri-neg-y-lo", "sn-tri-neg-y-hi",
+    "sn-tri-c1000-x-lo", "sn-tri-c1000-x-hi", "sn-tri-c3000-x-lo", "sn-tri-c3000-x-hi",
+)
+GE_CORNER_GRID_CASES = tuple(case for cell in GE_CORNER_GRID_CELLS
+                             for case in (f"{cell}-draw", *(f"{cell}-m{i}" for i in range(4)), f"{cell}-px"))
+_register_campaign_probe(
+    "ge-corner-grid", "PSP-GE-FAMILY-003",
+    {**{case: (14 if case.endswith("-draw") else 64) for case in GE_CORNER_GRID_CASES}, "vram-restore": 2},
+)
+
 # ge-clut-mip (154, probe_ge_sample.c): the #2031 GE multi-CLUT mip cells. Per cell of the
 # gc_cells table, in order: one `-draw` record (9 words) and the window's first row (`-r0`).
 GE_CLUT_MIP_FAMILIES = ("t8-off", "t8-on", "t8-on-b40", "t4-off", "t4-on", "t4-on-small",
