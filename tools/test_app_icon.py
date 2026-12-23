@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from xml.etree import ElementTree
 from unittest.mock import patch
 import zlib
 
@@ -400,6 +401,17 @@ class VersionInfoScriptTests(unittest.TestCase):
         self.assertIn("FILEFLAGS 0x2L", text, "a -dev build is marked pre-release")
         self.assertIn("FILEFLAGS 0x0L", make_app_icon.render_version_rc("x", "x.exe", "1.0.0"))
 
+    def test_only_a_title_gets_the_utf8_manifest(self) -> None:
+        self.assertNotIn("activeCodePage",
+                         make_app_icon.render_version_rc("Nakagawa Recomp", "nakagawa_player.exe", "1.0.0"))
+        text = make_app_icon.render_version_rc("x", "x.exe", "1.0.0", utf8_paths=True)
+        self.assertIn("\n1 24\nBEGIN\n", text)
+        manifest = "\n".join(make_app_icon.TITLE_MANIFEST_XML)
+        self.assertNotIn('"', manifest, "a quote would end the resource's string")
+        root = ElementTree.fromstring(manifest.encode("utf-8"))
+        settings = "{http://schemas.microsoft.com/SMI/2019/WindowsSettings}activeCodePage"
+        self.assertEqual([node.text for node in root.iter(settings)], ["UTF-8"])
+
     def test_script_is_reproducible_and_holds_no_host_detail(self) -> None:
         first = make_app_icon.render_version_rc("Nakagawa Recomp", "nakagawa_player.exe", "0.0.2-dev")
         self.assertEqual(first, make_app_icon.render_version_rc("Nakagawa Recomp", "nakagawa_player.exe", "0.0.2-dev"))
@@ -508,7 +520,8 @@ class VersionInfoWindowsExecutableTests(unittest.TestCase):
             raise unittest.SkipTest("TOOLCHAIN_MISSING: gcc is needed beside windres")
         cls.windres, cls.gcc, cls.powershell = windres, gcc, powershell
 
-    def build_exe(self, tmp: Path, name: str, *tool_args: str) -> Path:
+    def build_exe(self, tmp: Path, name: str, *tool_args: str,
+                  source: str = "int main(void) { return 0; }\n") -> Path:
         rc, obj, src, exe = (tmp / "nakagawa_icon.rc", tmp / "nakagawa_icon.o",
                              tmp / "main.c", tmp / name)
         subprocess.run([sys.executable, "-I", str(ROOT / "tools" / "make_app_icon.py"),
@@ -516,7 +529,7 @@ class VersionInfoWindowsExecutableTests(unittest.TestCase):
         subprocess.run([self.windres, "--input-format=rc", "--output-format=coff",
                         f"--include-dir={ROOT / 'assets' / 'brand'}", "-i", str(rc), "-o", str(obj)],
                        check=True)
-        src.write_text("int main(void) { return 0; }\n", encoding="ascii")
+        src.write_text(source, encoding="ascii")
         subprocess.run([self.gcc, str(src), str(obj), "-o", str(exe)], check=True)
         return exe
 
@@ -556,6 +569,28 @@ class VersionInfoWindowsExecutableTests(unittest.TestCase):
                 exe = self.build_exe(Path(tmp), "title.exe", "--title-name", title)
                 self.assertEqual(self.version_info(exe)["FileDescription"],
                                  f"{title} (Nakagawa Recomp)")
+
+    def test_a_title_opens_files_in_any_folder(self) -> None:
+        """#5618: the name in argv and in the environment, through fopen, as the runtime does."""
+        source = (
+            "#include <stdio.h>\n#include <stdlib.h>\n"
+            "static int opens(const char *p) { FILE *f = p ? fopen(p, \"rb\") : 0;\n"
+            "    if (f) fclose(f);\n    return f != 0; }\n"
+            "int main(int argc, char **argv) {\n"
+            "    return argc == 2 && opens(argv[1]) && opens(getenv(\"NK_TEST_FILE\")) ? 0 : 1; }\n")
+        # The class runs on Windows only; the check is for type checkers on other systems.
+        if sys.platform != "win32" or sys.getwindowsversion().build < 18362:
+            self.skipTest("SKIP: Windows reads activeCodePage from version 1903 on")
+        with tempfile.TemporaryDirectory() as tmp:
+            title = self.build_exe(Path(tmp), "title.exe", "--title-name", "x", source=source)
+            for folder in ("Lukas", "José", "Łukasz", "Иван", "山田"):
+                with self.subTest(folder=folder):
+                    file = Path(tmp) / folder / "image.bin"
+                    file.parent.mkdir()
+                    file.write_bytes(b"x")
+                    done = subprocess.run([str(title), str(file)], check=False,
+                                          env={**os.environ, "NK_TEST_FILE": str(file)})
+                    self.assertEqual(done.returncode, 0)
 
     def test_the_icon_survives_next_to_the_version(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

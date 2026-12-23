@@ -508,8 +508,37 @@ def _rc_string(text: str) -> str:
     return '"' + text.replace("\\", "\\\\").replace('"', '""') + '"'
 
 
-def render_version_rc(description: str, original_filename: str, version: str) -> str:
-    """The complete resource script, as text with LF line endings."""
+# Windows then gives the program its arguments and environment in UTF-8 and reads the names it
+# opens as UTF-8 (Windows 10 1903 and later). Without it the runtime's getenv and fopen get them in
+# the PC's code page, which can't hold every folder name (#5618). The rest is what the toolchain's
+# own default manifest says, which this one replaces.
+TITLE_MANIFEST_XML = (
+    "<?xml version='1.0' encoding='UTF-8' standalone='yes'?>",
+    "<assembly xmlns='urn:schemas-microsoft-com:asm.v1' manifestVersion='1.0'>",
+    "<trustInfo xmlns='urn:schemas-microsoft-com:asm.v3'><security><requestedPrivileges>",
+    "<requestedExecutionLevel level='asInvoker' uiAccess='false'/>",
+    "</requestedPrivileges></security></trustInfo>",
+    "<compatibility xmlns='urn:schemas-microsoft-com:compatibility.v1'><application>",
+    "<supportedOS Id='{e2011457-1546-43c5-a5fe-008deee3d3f0}'/>",
+    "<supportedOS Id='{35138b9a-5d96-4fbd-8e2d-a2440225f93a}'/>",
+    "<supportedOS Id='{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}'/>",
+    "<supportedOS Id='{1f676c76-80e1-4239-95bb-83d0f6d0da78}'/>",
+    "<supportedOS Id='{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}'/>",
+    "</application></compatibility>",
+    "<application xmlns='urn:schemas-microsoft-com:asm.v3'><windowsSettings>",
+    "<activeCodePage xmlns='http://schemas.microsoft.com/SMI/2019/WindowsSettings'>UTF-8"
+    "</activeCodePage></windowsSettings></application>",
+    "</assembly>",
+)
+
+
+def render_version_rc(description: str, original_filename: str, version: str,
+                      *, utf8_paths: bool = False) -> str:
+    """The complete resource script, as text with LF line endings.
+
+    ``utf8_paths`` adds the manifest a game program needs (TITLE_MANIFEST_XML). The player reads
+    its names as UTF-16 itself and goes without.
+    """
     fields = numeric_version(version)
     numeric = ",".join(str(field) for field in fields)
     flags = _VS_FF_PRERELEASE if "-" in version else 0
@@ -560,6 +589,10 @@ def render_version_rc(description: str, original_filename: str, version: str) ->
         "END",
         "",
     ]
+    if utf8_paths:
+        lines += ["/* 24 is RT_MANIFEST, 1 a program's own. */", "1 24", "BEGIN"]
+        lines += [f'    "{line}\\n"' for line in TITLE_MANIFEST_XML]
+        lines += ["END", ""]
     return "\n".join(lines)
 
 
@@ -578,7 +611,7 @@ def write_version_rc(args: argparse.Namespace) -> int:
                 raise ResourceError("--title-name is blank")
             description = f"{name} ({PRODUCT_NAME})"
         text = render_version_rc(description, args.original_filename,
-                                 read_version(args.version_header))
+                                 read_version(args.version_header), utf8_paths=not args.player)
     except ResourceError as exc:
         print(f"make_app_icon: {exc}", file=sys.stderr)
         return 1
