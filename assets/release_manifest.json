@@ -927,6 +927,57 @@
       "comment": "Presentation screenshot of the Nakagawa player from the v0.0.1 release build, approved by the maintainer on 2026-10-27. Game art and names shown belong to their publishers; not licensed under this repository. Published with its notice under the presentation-media rule (AGENTS.md section 5)."
     },
     {
+      "id": "docs-launcher-first-start",
+      "name": "Guide screenshot: the launcher's empty library",
+      "type": "asset",
+      "relationship": "CONTAINS",
+      "presence": "required",
+      "source_path": "docs/media/launcher-first-start.png",
+      "license": "NOASSERTION",
+      "notice_path": "NOTICE.md",
+      "disposition": "approved_binary",
+      "public_scope_included": true,
+      "optional": false,
+      "hashes": {
+        "sha256": "2d014bd84c5bd6375023fc5b6f8cb6b5d1923a9239930fdb2cf50c96f4d51e00"
+      },
+      "comment": "Presentation screenshot of the Nakagawa launcher toward v0.1.0. It shows only the project's own demos and no game. Published with its notice under the presentation-media rule (AGENTS.md section 5)."
+    },
+    {
+      "id": "docs-launcher-game-page",
+      "name": "Guide screenshot: a built game's page",
+      "type": "asset",
+      "relationship": "CONTAINS",
+      "presence": "required",
+      "source_path": "docs/media/launcher-game-page.png",
+      "license": "NOASSERTION",
+      "notice_path": "NOTICE.md",
+      "disposition": "approved_binary",
+      "public_scope_included": true,
+      "optional": false,
+      "hashes": {
+        "sha256": "443a6d5f7a960a902be05e1f0ab4e74a84d73a0c4de6bd3f3c54712fa4bae59f"
+      },
+      "comment": "Presentation screenshot of the Nakagawa launcher toward v0.1.0, with the disc art of Hot Shots Tennis: Get a Grip. The game belongs to its publisher; not licensed under this repository. Published with its notice under the presentation-media rule (AGENTS.md section 5)."
+    },
+    {
+      "id": "docs-pause-menu",
+      "name": "Guide screenshot: the pause menu over a game",
+      "type": "asset",
+      "relationship": "CONTAINS",
+      "presence": "required",
+      "source_path": "docs/media/pause-menu.png",
+      "license": "NOASSERTION",
+      "notice_path": "NOTICE.md",
+      "disposition": "approved_binary",
+      "public_scope_included": true,
+      "optional": false,
+      "hashes": {
+        "sha256": "470b8e2c79521066917433f1c9817135c8c740782332a0818cfc9b76e9209128"
+      },
+      "comment": "Presentation screenshot of the pause menu toward v0.1.0 over a dimmed match of Hot Shots Tennis: Get a Grip running in Nakagawa Recomp. The game belongs to its publisher; not licensed under this repository. Published with its notice under the presentation-media rule (AGENTS.md section 5)."
+    },
+    {
       "id": "fixture-fonts-gowundodum-regular",
       "name": "Pinned permissively redistributable Korean font source: GowunDodum-Regular.ttf",
       "source_path": "tests/fixtures/fonts/gowundodum/GowunDodum-Regular.ttf",
