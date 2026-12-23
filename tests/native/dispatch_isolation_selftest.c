@@ -1280,6 +1280,24 @@ static void test_store_watch_hit_names_its_context(void) {
 #endif
 }
 
+/* #2809: a debug command moves an armed watch. The old range falls silent, the new one reports,
+ * and a range the watch cannot hold leaves it where it was. */
+static void test_store_watch_moves_to_another_range(void) {
+    if (watch_hits(WATCH_RAM_ADDR, 4u) == 0u) return;
+#if defined(SR_FLIGHT_RECORDER_LINKED) && !defined(SR_FLIGHT_RECORDER_STANDALONE)
+    const uint32_t moved = WATCH_RAM_ADDR + 0x40u;
+    CHECK(sr_watch_repoint(moved, 4u) == 1, "an armed watch did not move");
+    CHECK(sr_watch_repoint(moved, 0u) == -1 && sr_watch_repoint(0xfffffffcu, 8u) == -1,
+          "an empty or overflowing range was accepted");
+    const uint64_t before = sr_watch_match_count();
+    MEM_W32_PC(WATCH_RAM_ADDR, 1u, WATCH_AOT_PC);
+    CHECK(sr_watch_match_count() == before, "the watch still reports its old range");
+    MEM_W32_PC(moved, 2u, WATCH_AOT_PC);
+    CHECK(sr_watch_match_count() == before + 1u, "the watch does not report its new range");
+    CHECK(sr_watch_repoint(WATCH_RAM_ADDR, 4u) == 1, "the watch did not move back");
+#endif
+}
+
 /* The interpreter's `sw` reaches the same context: the production shape runs guest code on the
  * scheduler's register file, so s_cpu is the dispatched state. The first memory-watch-selftest
  * run arms INTERP_DATA_ADDR:4. */
@@ -3303,6 +3321,7 @@ int main(int argc, char **argv) {
     test_aot_store_watch_synthetic_guest();
     test_ram_store_watch_every_width();
     test_store_watch_hit_names_its_context();
+    test_store_watch_moves_to_another_range();
     test_interpreter_store_watch_hit_names_its_context();
     test_aot_call_returns_before_native_continuation();
     test_interpreter_tail_transfers_remain_untyped();

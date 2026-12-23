@@ -540,7 +540,11 @@ function: the dispatcher reaches them only as a miss, which stops the run.
 - interpreter entries by reason (`dispatch_miss`, `stale_block`) and exits (`aot_handoff`,
   `call_return`, `other`);
 - interpreter instructions, distinct interpreter entry points, distinct miss targets, and entries
-  whose PC did not fit the 2048-entry set (`entry_points_overflow`).
+  whose PC did not fit the 2048-entry set (`entry_points_overflow`);
+- in the JSON only, `ranked_entries`: up to 64 interpreter entry PCs, the one that cost the most
+  interpreted instructions first, each with its `instructions`, its `entries` and whether a dispatch
+  miss reached it (`miss`). An instruction counts to the innermost interpreter run on its own thread,
+  so the ranking names the functions worth translating first (#2809).
 
 **Feeding misses back into analysis (#1848).** `miss_targets` counts guest addresses the dispatcher
 reached with no registered body. Setting `SR_MISS_SEEDS=<file>` makes the runtime also write those
@@ -2228,6 +2232,39 @@ spec line the reader cannot use (unknown type, bad number, more than 32 samples 
 stops the run before it starts. Sampling reads guest memory and never writes it, so two runs of
 the same route are comparable. Addresses are guest addresses, so a spec belongs with the private
 route it measures and is never committed.
+
+### Looking at guest memory while the game runs
+
+`SR_DEBUG_COMMANDS=<file>` reads commands from a text file while the game runs (#2809). Create the
+file first (it may be empty), start the run, then add lines to it from another window. Each complete
+line runs once, at the end of the next vblank:
+
+```powershell
+$env:SR_DEBUG_COMMANDS = 'debug-commands.txt'
+# from another PowerShell 7 window, in the same folder:
+'find u32 100 0x08800000 0x1800000' >> debug-commands.txt
+```
+
+| Command | What it does |
+| --- | --- |
+| `find <type> <value or any> <address> <length>` | Finds every aligned value in the range that equals the value, or takes them all with `any`. |
+| `compare <same, changed, less, greater or value>` | Reads the last find's range again and keeps only the matches that did that since the last `find` or `compare`, or that now equal the value. |
+| `peek <type> <address> [<count>]` | Shows up to 256 values. |
+| `dump <address> <length> <name>` | Writes the bytes to `logs/debug-<name>.bin`. An existing dump is never overwritten. |
+| `watch <address> <length>` | Moves an armed `SR_WATCH` to another range. It does not arm one: start the run with `SR_WATCH`. |
+
+The types are those of the sampler above, and `#` starts a comment. So a counter that nobody has an
+address for takes a `find u16 any ...`, then a `compare greater` after each time it went up, until few
+matches are left.
+
+Results go to `logs/debug_commands.txt` in the run's folder, written anew by each run, and never to
+stderr, because a game's log can end up in a problem report. The results and dumps are game memory:
+keep them private. A command that cannot run says why there and the run goes on. A run whose command
+file or log cannot be opened stops at its first vblank. No command writes guest state. A range in VRAM is
+read as a guest load would read it, so it can make the renderer bring VRAM back first, and a `find`
+over all of RAM holds the game up for a moment. Add lines to the file, do not rewrite it: a file that got
+shorter is read again from its start. Windows PowerShell 5 writes `>>` as UTF-16, which is refused as
+not plain ASCII; use PowerShell 7 or `Add-Content`.
 
 ### Adding Watches in Code
 

@@ -172,9 +172,14 @@ SR_EXEC_INLINE int sr_exec_enter(int tier) {
 SR_EXEC_INLINE void sr_exec_leave(int previous) {
     if (sr_exec_tier != previous) sr_exec_tier_switch(previous);
 }
-void     sr_exec_interp_entry(uint32_t entry_pc);
-void     sr_exec_interp_exit(int returned_to_aot, int call_return);
-void     sr_exec_slice_begin(int tier);
+/* Interpreted instructions are also counted per entry PC (#2809), each to the innermost
+ * interpreter run on the running thread. An entry returns the run it interrupts and its exit
+ * takes that back, so a run nested in another keeps its own count. */
+unsigned sr_exec_interp_entry(uint32_t entry_pc);
+void     sr_exec_interp_exit(int returned_to_aot, int call_return, unsigned previous_run);
+/* A suspended thread's execution state is one opaque number: the tier and the interpreter run
+ * it was in. SR_EXEC_TIER_NONE is the state of a thread that is in neither. */
+void     sr_exec_slice_begin(int state);
 int      sr_exec_slice_end(void);
 uint64_t sr_exec_now_ns(void);
 void     sr_exec_idle(uint64_t started_ns);

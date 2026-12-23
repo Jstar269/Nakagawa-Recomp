@@ -15,6 +15,7 @@
 #include "../platform/n3ds/lite_log.h"
 #endif
 #include "../core/nk_shared_helpers.h"
+#include <float.h>
 #include "ge_scene.h"
 #include "nid_names.h"   /* sr_nid_name(): names unknown NIDs in the trap below */
 #include "replay_checkpoint.h" /* sr_replay_pad_skip, sr_replay_pad_sample */
@@ -2025,6 +2026,325 @@ void hle_state_sample_close(void) {
     }
 }
 
+/* SR_DEBUG_COMMANDS=<file>: read-only debug commands for a running game (#2809,
+ * docs/DEBUGGING.md, "Looking at guest memory while the game runs"). The file is read as it
+ * grows: each complete line added to it runs once, at the end of the next serviced vblank. No
+ * command writes guest state. Results go to logs/debug_commands.txt and dumps to
+ * logs/debug-<name>.bin, never to stderr, because a game's log can reach a problem report and
+ * guest memory must not. A command that cannot run says why there and the run goes on. Unset,
+ * nothing is read or written. */
+enum { HLE_DEBUG_LINE_MAX = 256, HLE_DEBUG_TOKENS = 6, HLE_DEBUG_SHOWN = 32 };
+#define HLE_DEBUG_LOG "logs/debug_commands.txt"
+typedef struct {
+    char name[4];
+    uint32_t width;
+    double min, max;
+} HleDebugType;
+static const HleDebugType s_debug_types[] = {
+    {"u8", 1u, 0.0, 255.0},          {"s8", 1u, -128.0, 127.0},
+    {"u16", 2u, 0.0, 65535.0},       {"s16", 2u, -32768.0, 32767.0},
+    {"u32", 4u, 0.0, 4294967295.0},  {"s32", 4u, -2147483648.0, 2147483647.0},
+    {"f32", 4u, -FLT_MAX, FLT_MAX},
+};
+static struct {
+    int state;                 /* 0 not configured, 1 reading, -1 off */
+    const char *path;
+    FILE *log;
+    long offset;               /* bytes of the command file already read */
+    char line[HLE_DEBUG_LINE_MAX];
+    size_t length;
+    int unusable;              /* the line being read is too long or not plain ASCII */
+    /* The last find: the values it saw and one bit per value that still matches. */
+    const HleDebugType *type;
+    uint32_t start, count;
+    uint8_t *seen, *matches;
+} s_debug_cmd;
+
+/* Every type is exact in a double. Guest memory is little-endian on every host. */
+static double debug_value(const HleDebugType *type, const uint8_t *bytes) {
+    uint32_t raw = 0u;
+    for (uint32_t i = 0; i < type->width; i++) raw |= (uint32_t)bytes[i] << (8u * i);
+    if (type->name[0] == 'f') {
+        float value;
+        memcpy(&value, &raw, sizeof value);
+        return (double)value;
+    }
+    if (type->name[0] == 'u') return (double)raw;
+    return type->width == 1u ? (double)(int8_t)raw
+         : type->width == 2u ? (double)(int16_t)raw : (double)(int32_t)raw;
+}
+
+static int debug_number(const char *text, uint32_t *out) {
+    char *end = NULL;
+    errno = 0;
+    unsigned long long value = strtoull(text, &end, 0);
+    if (text[0] < '0' || text[0] > '9' || *end || errno || value > UINT32_MAX) return 0;
+    *out = (uint32_t)value;
+    return 1;
+}
+
+static int debug_typed_value(const HleDebugType *type, const char *text, double *out) {
+    char *end = NULL;
+    double value;
+    errno = 0;
+    if (type->name[0] == 'f') {
+        value = strtod(text, &end);
+        if (value >= type->min && value <= type->max) value = (double)(float)value;
+    } else {
+        value = (double)strtoll(text, &end, 0);
+    }
+    if (end == text || *end || errno || !(value >= type->min && value <= type->max)) return 0;
+    *out = value;
+    return 1;
+}
+
+static const HleDebugType *debug_type(const char *name) {
+    for (size_t i = 0; i < sizeof s_debug_types / sizeof s_debug_types[0]; i++)
+        if (strcmp(name, s_debug_types[i].name) == 0) return &s_debug_types[i];
+    return NULL;
+}
+
+/* A host copy of guest bytes, or NULL after naming the reason in the log. */
+static uint8_t *debug_copy(uint32_t address, uint32_t length) {
+    if (length == 0u || !sr_inrange_n(address, length)) {
+        fprintf(s_debug_cmd.log, "  error: 0x%08x to 0x%08llx is not readable guest memory\n",
+                (unsigned)address, (unsigned long long)address + length);
+        return NULL;
+    }
+    uint8_t *copy = malloc(length);
+    if (!copy || !sr_guest_copy_in(copy, address, length)) {
+        fprintf(s_debug_cmd.log, "  error: %u bytes could not be copied\n", (unsigned)length);
+        free(copy);
+        return NULL;
+    }
+    return copy;
+}
+
+static void debug_print_value(uint32_t address, const HleDebugType *type, const uint8_t *bytes) {
+    fprintf(s_debug_cmd.log, "  0x%08x %s %.9g 0x", (unsigned)address, type->name,
+            debug_value(type, bytes));
+    for (uint32_t i = type->width; i > 0u; i--) fprintf(s_debug_cmd.log, "%02x", bytes[i - 1u]);
+    fputc('\n', s_debug_cmd.log);
+}
+
+static void debug_find_forget(void) {
+    free(s_debug_cmd.seen);
+    free(s_debug_cmd.matches);
+    s_debug_cmd.seen = s_debug_cmd.matches = NULL;
+    s_debug_cmd.count = 0u;
+}
+
+/* Prints how many values still match and the first of them. */
+static void debug_find_report(void) {
+    uint32_t matches = 0u;
+    const HleDebugType *type = s_debug_cmd.type;
+    for (uint32_t i = 0; i < s_debug_cmd.count; i++) {
+        if (!(s_debug_cmd.matches[i / 8u] >> (i % 8u) & 1u)) continue;
+        if (matches++ < HLE_DEBUG_SHOWN)
+            debug_print_value(s_debug_cmd.start + i * type->width, type,
+                              s_debug_cmd.seen + (size_t)i * type->width);
+    }
+    fprintf(s_debug_cmd.log, "  matches: %u%s\n", (unsigned)matches,
+            matches > HLE_DEBUG_SHOWN ? " (the first 32 are listed)" : "");
+}
+
+static const char *debug_find(char **tokens, int count) {
+    const HleDebugType *type = count == 5 ? debug_type(tokens[1]) : NULL;
+    uint32_t address, length;
+    double wanted = 0.0;
+    if (!type) return "expected find <type> <value|any> <address> <length>";
+    int any = strcmp(tokens[2], "any") == 0;
+    if (!any && !debug_typed_value(type, tokens[2], &wanted)) return "the value does not fit the type";
+    if (!debug_number(tokens[3], &address) || !debug_number(tokens[4], &length) ||
+        address % type->width || length < type->width)
+        return "the address must be aligned to the type, and the length hold one value";
+    length -= length % type->width;
+    uint8_t *seen = debug_copy(address, length);
+    if (!seen) return NULL;
+    uint32_t values = length / type->width;
+    uint8_t *matches = calloc(values / 8u + 1u, 1u);
+    if (!matches) {
+        free(seen);
+        return "not enough memory";
+    }
+    for (uint32_t i = 0; i < values; i++)
+        if (any || debug_value(type, seen + (size_t)i * type->width) == wanted)
+            matches[i / 8u] |= (uint8_t)(1u << (i % 8u));
+    debug_find_forget();
+    s_debug_cmd.type = type;
+    s_debug_cmd.start = address;
+    s_debug_cmd.count = values;
+    s_debug_cmd.seen = seen;
+    s_debug_cmd.matches = matches;
+    debug_find_report();
+    return NULL;
+}
+
+/* Keeps the matches whose value now compares as asked with the value the last find or compare
+ * saw, or equals the given value. */
+static const char *debug_compare(char **tokens, int count) {
+    enum { SAME, CHANGED, LESS, GREATER, VALUE } how;
+    const HleDebugType *type = s_debug_cmd.type;
+    double wanted = 0.0;
+    if (count != 2) return "expected compare <same|changed|less|greater|value>";
+    if (!s_debug_cmd.seen) return "nothing to compare: run find first";
+    if (strcmp(tokens[1], "same") == 0) how = SAME;
+    else if (strcmp(tokens[1], "changed") == 0) how = CHANGED;
+    else if (strcmp(tokens[1], "less") == 0) how = LESS;
+    else if (strcmp(tokens[1], "greater") == 0) how = GREATER;
+    else if (debug_typed_value(type, tokens[1], &wanted)) how = VALUE;
+    else return "expected compare <same|changed|less|greater|value>";
+    uint8_t *now = debug_copy(s_debug_cmd.start, s_debug_cmd.count * type->width);
+    if (!now) return NULL;
+    for (uint32_t i = 0; i < s_debug_cmd.count; i++) {
+        const uint8_t *new_bytes = now + (size_t)i * type->width;
+        const uint8_t *old_bytes = s_debug_cmd.seen + (size_t)i * type->width;
+        int same = memcmp(new_bytes, old_bytes, type->width) == 0;
+        double value = debug_value(type, new_bytes), old = debug_value(type, old_bytes);
+        int keep = how == SAME ? same : how == CHANGED ? !same
+                 : how == LESS ? value < old : how == GREATER ? value > old : value == wanted;
+        if (!keep) s_debug_cmd.matches[i / 8u] &= (uint8_t)~(1u << (i % 8u));
+    }
+    free(s_debug_cmd.seen);
+    s_debug_cmd.seen = now;
+    debug_find_report();
+    return NULL;
+}
+
+static const char *debug_peek(char **tokens, int count) {
+    const HleDebugType *type = count == 3 || count == 4 ? debug_type(tokens[1]) : NULL;
+    uint32_t address, values = 1u;
+    if (!type) return "expected peek <type> <address> [<count>]";
+    if (!debug_number(tokens[2], &address) || address % type->width)
+        return "the address must be aligned to the type";
+    if (count == 4 && (!debug_number(tokens[3], &values) || values == 0u || values > 256u))
+        return "the count must be 1 to 256";
+    uint8_t *bytes = debug_copy(address, values * type->width);
+    if (!bytes) return NULL;
+    for (uint32_t i = 0; i < values; i++)
+        debug_print_value(address + i * type->width, type, bytes + (size_t)i * type->width);
+    free(bytes);
+    return NULL;
+}
+
+static const char *debug_dump(char **tokens, int count) {
+    uint32_t address, length;
+    char path[96];
+    if (count != 4 || !debug_number(tokens[1], &address) || !debug_number(tokens[2], &length))
+        return "expected dump <address> <length> <name>";
+    /* The name is one file name in the logs folder, whatever the command says. */
+    size_t named = strspn(tokens[3], "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-");
+    if (tokens[3][named] || named > 48u) return "the name may hold only letters, digits, - and _ (at most 48)";
+    snprintf(path, sizeof path, "logs/debug-%s.bin", tokens[3]);
+    FILE *out = fopen(path, "rb");
+    if (out) {
+        fclose(out);
+        return "that dump exists already; choose another name";
+    }
+    uint8_t *bytes = debug_copy(address, length);
+    if (!bytes) return NULL;
+    out = fopen(path, "wb");
+    int written = out && fwrite(bytes, 1, length, out) == length;
+    if (out && fclose(out) != 0) written = 0;
+    free(bytes);
+    if (!written) return "the dump could not be written";
+    fprintf(s_debug_cmd.log, "  wrote %u bytes to %s\n", (unsigned)length, path);
+    return NULL;
+}
+
+static const char *debug_watch(char **tokens, int count) {
+    uint32_t address, length;
+    if (count != 3 || !debug_number(tokens[1], &address) || !debug_number(tokens[2], &length))
+        return "expected watch <address> <length>";
+    int moved = sr_watch_repoint(address, length);
+    if (moved == 0) return "no watch is armed: start the run with SR_WATCH";
+    if (moved < 0) return "the watch cannot hold that range";
+    fprintf(s_debug_cmd.log, "  the watch covers 0x%08x to 0x%08llx\n", (unsigned)address,
+            (unsigned long long)address + length);
+    return NULL;
+}
+
+static void debug_run_line(uint32_t vcount) {
+    static const struct {
+        const char *name;
+        const char *(*run)(char **tokens, int count);
+    } commands[] = {{"find", debug_find}, {"compare", debug_compare}, {"peek", debug_peek},
+                    {"dump", debug_dump}, {"watch", debug_watch}};
+    const char *error = "unknown command; expected find, compare, peek, dump or watch";
+    char *tokens[HLE_DEBUG_TOKENS];
+    int count = 0;
+    s_debug_cmd.line[s_debug_cmd.length] = '\0';
+    if (s_debug_cmd.unusable) {
+        fprintf(s_debug_cmd.log, "vblank %u: a line was not run\n", (unsigned)vcount);
+        error = "it is longer than 255 characters or not plain ASCII text";
+    } else {
+        char *hash = strchr(s_debug_cmd.line, '#');
+        if (hash) *hash = '\0';
+        if (!s_debug_cmd.line[strspn(s_debug_cmd.line, " \t")]) return;
+        fprintf(s_debug_cmd.log, "vblank %u: %s\n", (unsigned)vcount, s_debug_cmd.line);
+        for (char *t = strtok(s_debug_cmd.line, " \t"); t && count < HLE_DEBUG_TOKENS;
+             t = strtok(NULL, " \t"))
+            tokens[count++] = t;
+        for (size_t i = 0; i < sizeof commands / sizeof commands[0]; i++)
+            if (strcmp(tokens[0], commands[i].name) == 0) error = commands[i].run(tokens, count);
+    }
+    if (error) fprintf(s_debug_cmd.log, "  error: %s\n", error);
+    fflush(s_debug_cmd.log);
+}
+
+static void debug_commands_open(void) {
+    s_debug_cmd.state = -1;
+    const char *path = getenv("SR_DEBUG_COMMANDS");
+    if (!path || !path[0]) return;
+    const char *why = NULL;
+    FILE *in = fopen(path, "rb");
+    if (in) fclose(in);
+    else why = "the command file cannot be read";
+    if (!why && (!nk_platform_mkdir_p("logs") || !(s_debug_cmd.log = fopen(HLE_DEBUG_LOG, "w"))))
+        why = HLE_DEBUG_LOG " cannot be written";
+    if (why) {
+        fprintf(stderr, "SR_DEBUG_COMMANDS: %s; the run stops here\n", why);
+        sr_run_end(2, "debug_commands_refused", "SR_DEBUG_COMMANDS was refused");
+    }
+    s_debug_cmd.path = path;
+    s_debug_cmd.state = 1;
+    fprintf(stderr, "SR_DEBUG_COMMANDS: reading commands; results go to " HLE_DEBUG_LOG "\n");
+}
+
+void hle_debug_commands_vblank(uint32_t vcount) {
+    if (s_debug_cmd.state == 0) debug_commands_open();
+    if (s_debug_cmd.state < 0) return;
+    /* Opened anew each time, so a buffer never answers for a file that was replaced. One that
+     * cannot be opened now, say while an editor saves it, is read at a later vblank. */
+    FILE *in = fopen(s_debug_cmd.path, "rb");
+    if (!in) return;
+    long size = fseek(in, 0, SEEK_END) == 0 ? ftell(in) : -1;
+    if (size >= 0 && size < s_debug_cmd.offset) {   /* shorter than what was read: a new file */
+        s_debug_cmd.offset = 0;
+        s_debug_cmd.length = 0u;
+        s_debug_cmd.unusable = 0;
+    }
+    if (size > s_debug_cmd.offset && fseek(in, s_debug_cmd.offset, SEEK_SET) == 0) {
+        int ch;
+        while (s_debug_cmd.offset < size && (ch = getc(in)) != EOF) {
+            s_debug_cmd.offset++;
+            if (ch == '\n') {
+                debug_run_line(vcount);
+                s_debug_cmd.length = 0u;
+                s_debug_cmd.unusable = 0;
+            } else if (ch == '\r') {
+                continue;
+            } else if (((ch >= 0x20 && ch < 0x7f) || ch == '\t') &&
+                       s_debug_cmd.length + 1u < sizeof s_debug_cmd.line) {
+                s_debug_cmd.line[s_debug_cmd.length++] = (char)ch;
+            } else {
+                s_debug_cmd.unusable = 1;
+            }
+        }
+    }
+    fclose(in);
+}
+
 /* 60 FPS logic speed (docs/ENHANCEMENT_CONTRACT.md section 9.5). An enhancement build with
  * the toggle on registers its logic-update counter. Once a second the runtime compares it with
  * the previous second: logic that runs but stays under 57 updates for three seconds in a row
@@ -2242,6 +2562,13 @@ void sr_hle_test_state_sample_vblank(uint32_t vcount) { hle_state_sample_vblank(
 void sr_hle_test_state_sample_reset(void) {
     hle_state_sample_close();
     s_sample_count = -1;
+}
+void sr_hle_test_debug_commands_vblank(uint32_t vcount) { hle_debug_commands_vblank(vcount); }
+/* Forgets the command file, so the next vblank reads SR_DEBUG_COMMANDS again. */
+void sr_hle_test_debug_commands_reset(void) {
+    if (s_debug_cmd.log) fclose(s_debug_cmd.log);
+    debug_find_forget();
+    memset(&s_debug_cmd, 0, sizeof s_debug_cmd);
 }
 void sr_hle_test_enhancement_speed_vblank(uint32_t vcount) { hle_enhancement_speed_vblank(vcount); }
 GeCallback s_ge_cb[16];

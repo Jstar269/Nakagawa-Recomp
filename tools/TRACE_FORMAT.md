@@ -141,6 +141,31 @@ the required record count to the comparator. The default two-argument
 invocation keeps its permissive v1 equality behavior for maintained informational
 callers; it is not proof that execution matched.
 
+## Comparing function entries
+
+Two long traces of the same code can differ at many instructions without a fault: a scratch
+register, or the instructions inside a routine that one side runs in the host. To compare only
+what each called function can see, use:
+
+```text
+tracediff.py --function-entries <trace-a> <trace-b> [--ignore r29,r31]
+```
+
+It follows the calls (`jal`, `jalr` and the linked branches) in both traces and compares, at each
+function's first instruction, the address, the registers a function must preserve (`$s0`-`$s7`,
+`$gp`, `$sp`, `$fp`, `$ra`, `f20`-`f31`) and the argument registers (`$a0`-`$a3`, `$t0`-`$t3`,
+`f12`-`f19`). An argument register counts only when either trace wrote it since the last call or
+return. One that nobody wrote holds an old value, which differs between two correct runs. A trace
+does not say how many arguments a function takes, so a scratch write to an argument register just
+before a call is still reported: read the function before calling it a fault.
+
+`--ignore` leaves out registers that differ by design, such as `r29` when the two sides place the
+stack differently. Values that one trace never showed are counted on a `NOT COMPARED` line. The exit
+status is 0 when every entry agrees, 1 at the first difference, and 2 for a malformed trace or a
+pair with no call at all. A jump without a link enters nothing here, and a trace that mixes guest
+threads is not a call sequence: compare a stretch of one thread. A PPSSPP trace is corroboration,
+never hardware evidence.
+
 ## Shrinking a divergence
 
 A divergence found in a long run becomes a focused regression with:

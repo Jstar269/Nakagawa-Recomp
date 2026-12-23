@@ -32,7 +32,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 import zipfile
 
 try:
@@ -553,6 +553,131 @@ def _gpu_lines() -> list[str]:
     return lines[:4]
 
 
+def _power_text(plugged_in: bool | None, percent: int | None) -> str:
+    if plugged_in is None:
+        return "unknown"
+    text = "plugged in" if plugged_in else "on battery"
+    return text if percent is None else f"{text}, {percent}% charged"
+
+
+def _windows_power(kernel32: Any) -> str:
+    """GetSystemPowerStatus: 255 is unknown for each field, battery flag 128 is no battery."""
+    import ctypes
+
+    class PowerStatus(ctypes.Structure):
+        _fields_ = [("ac_line", ctypes.c_uint8), ("battery_flag", ctypes.c_uint8),
+                    ("percent", ctypes.c_uint8), ("system_flag", ctypes.c_uint8),
+                    ("life", ctypes.c_uint32), ("full_life", ctypes.c_uint32)]
+
+    status = PowerStatus()
+    if not kernel32.GetSystemPowerStatus(ctypes.byref(status)):
+        return "unknown"
+    battery = status.battery_flag == 255 or not status.battery_flag & 128
+    return _power_text({0: False, 1: True}.get(status.ac_line),
+                       status.percent if battery and status.percent <= 100 else None)
+
+
+def _linux_power(supplies: Path) -> str:
+    """The PC's own supplies under sysfs; a mouse's or a controller's battery has scope Device."""
+    def value(supply: Path, name: str) -> str:
+        try:
+            return (supply / name).read_text(encoding="ascii", errors="replace").strip()
+        except OSError:
+            return ""
+
+    online: list[bool] = []
+    discharging: list[bool] = []
+    percent: int | None = None
+    for supply in sorted(supplies.iterdir()):
+        if value(supply, "scope") == "Device":
+            continue
+        kind = value(supply, "type")
+        if kind == "Battery":
+            discharging.append(value(supply, "status") == "Discharging")
+            capacity = value(supply, "capacity")
+            if percent is None and capacity.isdecimal() and int(capacity) <= 100:
+                percent = int(capacity)
+        elif kind in ("Mains", "USB") and value(supply, "online") in ("0", "1"):
+            online.append(value(supply, "online") != "0")
+    if online:
+        return _power_text(any(online), percent)
+    return _power_text(not any(discharging) if discharging else None, percent)
+
+
+def _power_state() -> str:
+    """Whether the PC runs on its battery, which slows many laptops; best effort and read-only."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            return _windows_power(ctypes.windll.kernel32)
+        if sys.platform.startswith("linux"):
+            return _linux_power(Path("/sys/class/power_supply"))
+    except (OSError, AttributeError):
+        pass
+    return "unknown"
+
+
+def _windows_refresh_rates(user32: Any) -> list[str]:
+    """The current rate of each display on the desktop, the main one first. A driver answers 0
+    or 1 for its default rate, which names no number."""
+    import ctypes
+
+    class DisplayDevice(ctypes.Structure):
+        _fields_ = [("size", ctypes.c_uint32), ("name", ctypes.c_uint16 * 32),
+                    ("description", ctypes.c_uint16 * 128), ("state", ctypes.c_uint32),
+                    ("id", ctypes.c_uint16 * 128), ("key", ctypes.c_uint16 * 128)]
+
+    class DisplayMode(ctypes.Structure):  # DEVMODEW, 220 bytes
+        _fields_ = [("name", ctypes.c_uint16 * 32), ("versions", ctypes.c_uint16 * 2),
+                    ("size", ctypes.c_uint16), ("extra", ctypes.c_uint16),
+                    ("fields", ctypes.c_uint32), ("position", ctypes.c_uint32 * 4),
+                    ("printer", ctypes.c_uint16 * 5), ("form", ctypes.c_uint16 * 32),
+                    ("log_pixels", ctypes.c_uint16), ("bits", ctypes.c_uint32),
+                    ("width", ctypes.c_uint32), ("height", ctypes.c_uint32),
+                    ("flags", ctypes.c_uint32), ("frequency", ctypes.c_uint32),
+                    ("rest", ctypes.c_uint32 * 8)]
+
+    attached, primary, current_settings = 1, 4, 0xFFFFFFFF
+    rates: list[tuple[bool, str]] = []
+    for index in range(16):
+        device = DisplayDevice(size=ctypes.sizeof(DisplayDevice))
+        if not user32.EnumDisplayDevicesW(None, index, ctypes.byref(device), 0):
+            break
+        mode = DisplayMode(size=ctypes.sizeof(DisplayMode))
+        if (device.state & attached
+                and user32.EnumDisplaySettingsW(device.name, current_settings, ctypes.byref(mode))
+                and mode.frequency > 1):
+            rates.append((not device.state & primary, f"{mode.frequency} Hz"))
+    return [rate for _secondary, rate in sorted(rates, key=lambda item: item[0])]
+
+
+def _xrandr_refresh_rates(text: str) -> list[str]:
+    """The rate ``xrandr --current`` marks with ``*`` for each output, the primary one first."""
+    rates: list[tuple[bool, str]] = []
+    is_primary = False
+    for line in text.splitlines():
+        if line[:1].strip():
+            is_primary = " connected primary " in line
+        elif match := re.search(r"\s(\d+(?:\.\d+)?)\*", line):
+            rates.append((not is_primary, f"{match.group(1)} Hz"))
+    return [rate for _secondary, rate in sorted(rates, key=lambda item: item[0])]
+
+
+def _refresh_rates() -> list[str]:
+    """The displays' refresh rates the OS reports, best effort and read-only."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            return _windows_refresh_rates(ctypes.windll.user32)
+        if sys.platform.startswith("linux"):
+            done = subprocess.run(["xrandr", "--current"], capture_output=True, text=True,
+                                  timeout=20, check=False)
+            return _xrandr_refresh_rates(done.stdout)
+    except (OSError, AttributeError, subprocess.SubprocessError):
+        pass
+    return []
+
+
 def _project_identity(project_root: Path, build_commit: str = "") -> tuple[str, str]:
     """The Nakagawa version and source commit, best effort. The commit is the player's own
     (the About page's) when it was given; an installed copy has no git folder to ask (#4316)."""
@@ -596,7 +721,9 @@ def _tools_version(project_root: Path) -> str:
 def build_about(inputs: ReportInputs, entries: Sequence[BundleEntry], project_root: Path,
                 now: _dt.datetime, gpu: Callable[[], list[str]] = _gpu_lines,
                 memory: Callable[[], int | None] = _memory_bytes,
-                redact: Callable[[str], str] = lambda text: text) -> str:
+                redact: Callable[[str], str] = lambda text: text,
+                power: Callable[[], str] = _power_state,
+                refresh: Callable[[], list[str]] = _refresh_rates) -> str:
     """``about.txt``: versions, machine, title, package state and the file list with times.
     ``redact`` is applied to each value the file quotes, never to its own words, so they stay
     whatever the account or machine is called (#4648)."""
@@ -622,6 +749,8 @@ def build_about(inputs: ReportInputs, entries: Sequence[BundleEntry], project_ro
     lines.extend("                " + extra for extra in adapters[1:])
     state, package_times = _package_state(inputs)
     lines += [
+        f"Display refresh rate: {', '.join(refresh()) or 'unknown'}",
+        f"Power: {power()}",
         f"Title id: {redact(inputs.title_id) if inputs.title_id else 'none chosen'}",
         f"Title name: {redact(inputs.title_name) if inputs.title_name else 'none chosen'}",
         f"Region: {redact(inputs.region or disc_region(inputs.title_id) or 'unknown')}",
@@ -694,7 +823,9 @@ def build_plan(inputs: ReportInputs, identity: Identity, project_root: Path,
                now: _dt.datetime | None = None,
                doctor: Callable[[Path], str] = run_doctor,
                gpu: Callable[[], list[str]] = _gpu_lines,
-               memory: Callable[[], int | None] = _memory_bytes) -> BundlePlan:
+               memory: Callable[[], int | None] = _memory_bytes,
+               power: Callable[[], str] = _power_state,
+               refresh: Callable[[], list[str]] = _refresh_rates) -> BundlePlan:
     """Collect, check and redact everything the report will hold; write nothing."""
     now = now or _dt.datetime.now(_dt.timezone.utc)
     if inputs.title_id and not _ID_OK.match(inputs.title_id):
@@ -754,7 +885,7 @@ def build_plan(inputs: ReportInputs, identity: Identity, project_root: Path,
     doctor_text = redact_text(doctor(project_root), identity)
     plan.entries.append(BundleEntry("nk_doctor.txt", (doctor_text.rstrip() + "\n").encode("utf-8")))
     about = build_about(inputs, plan.entries, project_root, now, gpu, memory,
-                        lambda text: redact_text(text, identity))
+                        lambda text: redact_text(text, identity), power, refresh)
     plan.entries.insert(0, BundleEntry("about.txt", about.encode("utf-8")))
     return plan
 

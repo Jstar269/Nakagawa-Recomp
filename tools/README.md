@@ -182,7 +182,7 @@ set, so a new subpackage cannot ship undiscoverable either:
 | `microtest_gate.py` | Run the generated micro-tests for translator regressions. |
 | `funcdiff_cmp.py` | Fail-closed per-function trace comparison against a developer-supplied oracle trace. |
 | `verify_gates.py` | Run the optional differential verification gates without shell-specific syntax. |
-| `tracediff.py` | Diff two runtime traces in the format documented in `TRACE_FORMAT.md`. |
+| `tracediff.py` | Diff two runtime traces in the format documented in `TRACE_FORMAT.md`, instruction by instruction or at function entries only (`--function-entries`). |
 | `nksnap.py` | Read and write `nksnap` v1 snapshots and parse the snapshot runner's verdict lines (#1842). |
 | `form_sweep.py` | Census-driven sweep of every scalar ALU/FPU instruction form `codegen.py` emits: builds one synthetic function per register-aliasing and edge-value instance and reports MATCH, MISMATCH, NOT_CHECKED or MISSING against the reference interpreter (#1844). |
 | `import_audit.py` | Classify a PSP ELF's imports against the HLE registration manifest. |

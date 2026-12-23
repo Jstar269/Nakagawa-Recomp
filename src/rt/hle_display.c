@@ -1516,6 +1516,7 @@ void sr_vblank_tick(void) {
      * It ends the process; it never skips guest work, changes pacing, or touches rendering.
      * Exit status 0 -- reaching the requested vblank is success, unlike the watchdog abort. */
     hle_state_sample_vblank(s_vcount);
+    hle_debug_commands_vblank(s_vcount);
     hle_enhancement_speed_vblank(s_vcount);
 #if defined(__3DS__) || defined(SR_HLE_THREAD_SELFTEST)
     if (ge_finish_masked_pending()) sched_scanout_invalidate();

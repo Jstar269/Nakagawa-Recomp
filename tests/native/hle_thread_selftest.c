@@ -1064,8 +1064,10 @@ void sr_at_process_end(void (*report)(void)) {
 int sr_exec_tier;
 uint64_t sr_exec_interp_instructions;
 void sr_exec_tier_switch(int tier) { sr_exec_tier = tier; }
-void sr_exec_interp_entry(uint32_t entry_pc) { (void)entry_pc; }
-void sr_exec_interp_exit(int returned_to_aot, int call_return) { (void)returned_to_aot; (void)call_return; }
+unsigned sr_exec_interp_entry(uint32_t entry_pc) { (void)entry_pc; return 0u; }
+void sr_exec_interp_exit(int returned_to_aot, int call_return, unsigned previous_run) {
+    (void)returned_to_aot; (void)call_return; (void)previous_run;
+}
 void sr_exec_slice_begin(int tier) { sr_exec_tier = tier; }
 int sr_exec_slice_end(void) { int tier = sr_exec_tier; sr_exec_tier = 0; return tier; }
 uint64_t sr_exec_now_ns(void) { return 0; }
@@ -4810,6 +4812,106 @@ static void test_state_sampler_rows(void) {
     remove(out_path);
 }
 
+/* SR_DEBUG_COMMANDS runs each line added to its file once, answers in logs/debug_commands.txt and
+ * changes no guest byte (#2809; docs/DEBUGGING.md, "Looking at guest memory while the game runs"). */
+static void debug_commands_add(const char *path, const char *mode, const char *text) {
+    FILE *file = fopen(path, mode);
+    expect(file != NULL, "debug commands: the command file is written");
+    if (!file) return;
+    fputs(text, file);
+    fclose(file);
+}
+
+static void test_debug_commands(void) {
+    extern void sr_hle_test_debug_commands_vblank(uint32_t vcount);
+    extern void sr_hle_test_debug_commands_reset(void);
+    enum { AREA = 0x09018700u, AREA_BYTES = 0x40u };
+    static const char path[] = HLE_BUILD_ROOT "/debug_commands.txt";
+    static const char log_path[] = "logs/debug_commands.txt";
+    static const char dump_path[] = "logs/debug-hle_selftest.bin";
+    uint8_t before[AREA_BYTES], after[AREA_BYTES], dumped[AREA_BYTES + 1u];
+    char text[8192] = "";
+    const int failures = s_failures;
+
+    remove(dump_path);
+    for (uint32_t i = 0; i < AREA_BYTES; i += 4u) MEM_W32(AREA + i, 0u);
+    MEM_W32(AREA + 4u, 100u);
+    MEM_W32(AREA + 8u, 100u);
+    MEM_W32(AREA + 0x10u, 0xffffff9cu);   /* -100 */
+    MEM_W32(AREA + 0x14u, 0x3fc00000u);   /* 1.5f */
+
+    debug_commands_add(path, "wb", "find u32 100 0x09018700 0x40   # two\r\npeek s32 0x09018710\n"
+                                   "peek f32 0x09018714 1\npeek u8 0x090187");
+    hle_test_setenv("SR_DEBUG_COMMANDS", path);
+    sr_hle_test_debug_commands_reset();
+    sr_hle_test_debug_commands_vblank(5u);
+    sr_hle_test_debug_commands_vblank(6u);          /* the unfinished line waits */
+    MEM_W32(AREA + 8u, 101u);
+    sr_guest_copy_in(before, AREA, sizeof before);
+    debug_commands_add(path, "ab", "04 2\ncompare greater\ncompare same\ncompare 100\n"
+                                   "find s8 any 0x09018700 0x40\n"
+                                   "dump 0x09018700 0x40 hle_selftest\n"
+                                   "dump 0x09018700 0x40 hle_selftest\n"
+                                   "dump 0x09018700 0x40 ../escape\n"
+                                   "peek u32 0x0c000000\npeek u32 0x0bfffffc 2\npeek u32 0x09018701\n"
+                                   "find u8 300 0x09018700 0x40\nfind u32 1 0xfffffffc 0xffffffff\n"
+                                   "watch 0x09018700 4\npoke u32 0x09018700 1\n\x01\n");
+    sr_hle_test_debug_commands_vblank(7u);
+    sr_hle_test_debug_commands_vblank(8u);
+    sr_guest_copy_in(after, AREA, sizeof after);
+    expect(memcmp(before, after, sizeof before) == 0, "debug commands: no command changes guest memory");
+    /* A shorter file was replaced: it is read from its start. */
+    debug_commands_add(path, "wb", "peek u32 0x09018704\n");
+    sr_hle_test_debug_commands_vblank(9u);
+    sr_hle_test_debug_commands_reset();
+    hle_test_setenv("SR_DEBUG_COMMANDS", "");
+    sr_hle_test_debug_commands_vblank(10u);          /* off again: reads and writes nothing */
+    sr_hle_test_debug_commands_reset();
+
+    FILE *log = fopen(log_path, "rb");
+    size_t got = log ? fread(text, 1, sizeof text - 1u, log) : 0u;
+    if (log) fclose(log);
+    text[got] = '\0';
+    static const char *const expected[] = {
+        "vblank 5: find u32 100 0x09018700 0x40   \n"
+        "  0x09018704 u32 100 0x00000064\n  0x09018708 u32 100 0x00000064\n  matches: 2\n",
+        "vblank 5: peek s32 0x09018710\n  0x09018710 s32 -100 0xffffff9c\n",
+        "vblank 5: peek f32 0x09018714 1\n  0x09018714 f32 1.5 0x3fc00000\n"
+        "vblank 7: peek u8 0x09018704 2\n  0x09018704 u8 100 0x64\n  0x09018705 u8 0 0x00\n"
+        "vblank 7: compare greater\n  0x09018708 u32 101 0x00000065\n  matches: 1\n"
+        "vblank 7: compare same\n  0x09018708 u32 101 0x00000065\n  matches: 1\n"
+        "vblank 7: compare 100\n  matches: 0\n",
+        "  matches: 64 (the first 32 are listed)\n",
+        "  wrote 64 bytes to logs/debug-hle_selftest.bin\n",
+        "  error: that dump exists already; choose another name\n",
+        "  error: the name may hold only letters, digits, - and _ (at most 48)\n",
+        "  error: 0x0c000000 to 0x0c000004 is not readable guest memory\n",
+        "  error: 0x0bfffffc to 0x0c000004 is not readable guest memory\n",
+        "  error: the address must be aligned to the type\n",
+        "  error: the value does not fit the type\n",
+        "  error: 0xfffffffc to 0x1fffffff8 is not readable guest memory\n",
+        "  error: no watch is armed: start the run with SR_WATCH\n",
+        "vblank 7: poke u32 0x09018700 1\n"
+        "  error: unknown command; expected find, compare, peek, dump or watch\n",
+        "vblank 7: a line was not run\n  error: it is longer than 255 characters or not plain ASCII text\n"
+        "vblank 9: peek u32 0x09018704\n  0x09018704 u32 100 0x00000064\n",
+    };
+    for (size_t i = 0; i < sizeof expected / sizeof expected[0]; i++)
+        if (!strstr(text, expected[i])) {
+            fprintf(stderr, "debug commands: missing\n%s", expected[i]);
+            expect(0, "debug commands: each command answers in the log");
+        }
+    if (s_failures != failures) fprintf(stderr, "debug commands log:\n%s", text);
+    FILE *dump = fopen(dump_path, "rb");
+    got = dump ? fread(dumped, 1, sizeof dumped, dump) : 0u;
+    if (dump) fclose(dump);
+    expect(got == sizeof before && memcmp(dumped, before, sizeof before) == 0,
+           "debug commands: a dump holds exactly the bytes asked for");
+    remove(dump_path);
+    remove(log_path);
+    remove(path);
+}
+
 /* 60 FPS logic under 57 updates/s for three seconds in a row is reported as slowed; a fast
  * second clears it, and a second with no update (a load or a pause) never counts. */
 static void test_enhancement_logic_speed(void) {
@@ -7885,6 +7987,7 @@ static void test_fd_namespace(void) {
     test_io_pgd_read_checks();
     test_data_guest_key_keeps_sjis_pairs();
     test_state_sampler_rows();
+    test_debug_commands();
     test_enhancement_logic_speed();
     test_timing_package_activation();
 

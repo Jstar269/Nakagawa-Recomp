@@ -6,12 +6,14 @@
 from __future__ import annotations
 
 import ast
+import ctypes
 import datetime as dt
 import json
 import os
 import re
 from pathlib import Path
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -45,6 +47,7 @@ def no_gpu() -> list[str]:
 
 
 def build(inputs: rb.ReportInputs, **kwargs: object) -> rb.BundlePlan:
+    kwargs = {"power": lambda: "plugged in", "refresh": lambda: ["60 Hz"], **kwargs}
     return rb.build_plan(inputs, IDENTITY, ROOT, now=NOW, doctor=no_doctor, gpu=no_gpu,
                          memory=lambda: 16 * 1024 ** 3, **kwargs)  # type: ignore[arg-type]
 
@@ -877,6 +880,81 @@ class BundleTests(unittest.TestCase):
         self.assertIn("Secondary GPU | driver 2.0", about)
         self.assertIn("Package state: no title chosen", about)
 
+    def test_about_names_the_power_state_and_the_refresh_rates(self) -> None:
+        """#2809: a laptop on its battery and a mixed-rate desktop explain many speed reports."""
+        def about(power: str, rates: list[str]) -> str:
+            plan = build(self.fx.inputs(), power=lambda: power, refresh=lambda: rates)
+            return str(next(e for e in plan.entries if e.arcname == "about.txt").data, "utf-8")
+
+        text = about("on battery, 54% charged", ["144 Hz", "60 Hz"])
+        self.assertIn("\nDisplay refresh rate: 144 Hz, 60 Hz\nPower: on battery, 54% charged\n", text)
+        self.assertIn("\nDisplay refresh rate: unknown\nPower: unknown\n", about("unknown", []))
+
+    def test_windows_power_status_fields(self) -> None:
+        def read(ac: int, flag: int, percent: int, answered: int = 1) -> str:
+            def fill(pointer: object) -> int:
+                ctypes.memmove(pointer, bytes([ac, flag, percent, 0]) + bytes(8), 12)  # type: ignore[arg-type]
+                return answered
+            return str(rb._windows_power(mock.Mock(GetSystemPowerStatus=fill)))
+
+        self.assertEqual(read(1, 8, 80), "plugged in, 80% charged")
+        self.assertEqual(read(0, 1, 54), "on battery, 54% charged")
+        self.assertEqual(read(1, 128, 255), "plugged in")       # a desktop has no battery
+        self.assertEqual(read(0, 255, 255), "on battery")
+        self.assertEqual(read(255, 255, 255), "unknown")
+        self.assertEqual(read(1, 8, 80, answered=0), "unknown")
+
+    def test_linux_power_supplies(self) -> None:
+        def read(**supplies: dict[str, str]) -> str:
+            with tempfile.TemporaryDirectory() as folder:
+                for name, values in supplies.items():
+                    (Path(folder) / name).mkdir()
+                    for key, value in values.items():
+                        (Path(folder) / name / key).write_text(value + "\n", encoding="ascii")
+                return str(rb._linux_power(Path(folder)))
+
+        battery = {"type": "Battery", "status": "Discharging", "capacity": "54"}
+        self.assertEqual(read(AC={"type": "Mains", "online": "0"}, BAT0=battery), "on battery, 54% charged")
+        self.assertEqual(read(AC={"type": "Mains", "online": "1"},
+                              BAT0={**battery, "status": "Charging"}), "plugged in, 54% charged")
+        self.assertEqual(read(BAT0=battery), "on battery, 54% charged")
+        self.assertEqual(read(mouse={**battery, "scope": "Device"}), "unknown")
+        self.assertEqual(read(), "unknown")
+
+    def test_windows_refresh_rates_read_the_documented_structures(self) -> None:
+        """The fake writes at the byte offsets of DISPLAY_DEVICEW and DEVMODEW."""
+        displays = [(1, 60), (0, 75), (1 | 4, 144), (1, 1)]   # state (attached 1, primary 4), rate
+
+        def devices(_adapter: None, index: int, pointer: object, _flags: int) -> int:
+            if index >= len(displays):
+                return 0
+            raw = ctypes.cast(pointer, ctypes.POINTER(ctypes.c_uint8 * 840)).contents  # type: ignore[arg-type]
+            self.assertEqual(struct.unpack_from("<I", raw, 0)[0], 840)
+            struct.pack_into("<H", raw, 4, index + 1)
+            struct.pack_into("<I", raw, 324, displays[index][0])
+            return 1
+
+        def settings(name: object, which: int, pointer: object) -> int:
+            self.assertEqual(which, 0xFFFFFFFF)
+            raw = ctypes.cast(pointer, ctypes.POINTER(ctypes.c_uint8 * 220)).contents  # type: ignore[arg-type]
+            self.assertEqual(struct.unpack_from("<H", raw, 68)[0], 220)
+            struct.pack_into("<I", raw, 184, displays[name[0] - 1][1])  # type: ignore[index]
+            return 1
+
+        user32 = mock.Mock(EnumDisplayDevicesW=devices, EnumDisplaySettingsW=settings)
+        self.assertEqual(rb._windows_refresh_rates(user32), ["144 Hz", "60 Hz"])
+
+    def test_xrandr_refresh_rates(self) -> None:
+        text = ("Screen 0: minimum 16 x 16, current 4480 x 1440, maximum 32767 x 32767\n"
+                "HDMI-1 connected 1920x1080+2560+0 (normal left inverted) 520mm x 290mm\n"
+                "   1920x1080     60.00*+  50.00\n"
+                "   1280x720      59.94\n"
+                "DP-1 connected primary 2560x1440+0+0 (normal left inverted) 600mm x 340mm\n"
+                "   2560x1440    143.97 +  119.88*\n"
+                "DP-2 disconnected (normal left inverted)\n")
+        self.assertEqual(rb._xrandr_refresh_rates(text), ["119.88 Hz", "60.00 Hz"])
+        self.assertEqual(rb._xrandr_refresh_rates(""), [])
+
     def test_doctor_and_about_outputs_are_redacted(self) -> None:
         """Identity strings in nk_doctor.txt and about.txt must be redacted before entering the bundle."""
         plan = rb.build_plan(
@@ -1062,7 +1140,8 @@ class InstalledCopyGapTests(unittest.TestCase):
         (self.staged / "tools" / "nk_doctor.py").touch()
         with mock.patch.object(rb.subprocess, "run", side_effect=error) as launch:
             plan = rb.build_plan(self.fx.inputs(build_commit="0123abc"), IDENTITY, self.staged, now=NOW,
-                                 gpu=no_gpu, memory=lambda: None)
+                                 gpu=no_gpu, memory=lambda: None, power=lambda: "unknown",
+                                 refresh=lambda: [])
         launch.assert_called_once()
         written = rb.write_bundle(plan, self.base / "reports", now=NOW)
         with zipfile.ZipFile(written) as archive:

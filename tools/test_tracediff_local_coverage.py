@@ -194,6 +194,114 @@ class StrictLocalTraceCoverageTests(unittest.TestCase):
         self.assertIn("traces identical, 3 steps", proc.stdout)
 
 
+class FunctionEntryDiffTests(unittest.TestCase):
+    """tools/tracediff.py --function-entries (#2809): only the state a callee can see counts."""
+
+    # The caller sets $s2 and $a0, calls 0x08900100 through a jal, and calls it again without
+    # setting $a0. The first callee leaves its own scratch value in $a0 before it returns.
+    STEPS = (
+        "pc=0x08900000 op=0x24120005 r18=0x00000005",   # addiu s2, zero, 5
+        "pc=0x08900004 op=0x0e240040 r31=0x0890000c",   # jal 0x08900100
+        "pc=0x08900008 op=0x24040007 r4=0x00000007",    # addiu a0, zero, 7 (delay slot)
+        "pc=0x08900100 op=0x24040063 r4=0x00000063",    # addiu a0, zero, 99: scratch
+        "pc=0x08900104 op=0x03e00008",                  # jr ra
+        "pc=0x08900108 op=0x00000000",
+        "pc=0x0890000c op=0x0e240040 r31=0x08900014",   # jal 0x08900100
+        "pc=0x08900010 op=0x00000000",
+        "pc=0x08900100 op=0x03e00008",
+        "pc=0x08900104 op=0x00000000",
+    )
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(prefix="tracediff_entries_")
+        self.addCleanup(folder.cleanup)
+        self.dir = Path(folder.name)
+
+    def run_pair(self, steps_a, steps_b, *extra):
+        paths = []
+        for name, steps in (("a", steps_a), ("b", steps_b)):
+            path = self.dir / f"{name}.trace"
+            path.write_text(HEADER + "".join(f"{i} {step}\n" for i, step in enumerate(steps)),
+                            encoding="utf-8", newline="\n")
+            paths.append(str(path))
+        proc = subprocess.run([sys.executable, str(TRACEDIFF), "--function-entries", *paths, *extra],
+                              capture_output=True, text=True, check=False)
+        self.assertNotIn("Traceback", proc.stderr)
+        return proc.returncode, proc.stdout + proc.stderr
+
+    def changed(self, index, old, new):
+        steps = list(self.STEPS)
+        self.assertIn(old, steps[index])
+        steps[index] = steps[index].replace(old, new)
+        return steps
+
+    def test_equal_traces_agree(self):
+        rc, output = self.run_pair(self.STEPS, self.STEPS)
+        self.assertEqual((rc, output), (0, "OK: 2 function entries agree\n"))
+
+    def test_a_wrong_saved_register_is_reported_at_the_first_entry(self):
+        rc, output = self.run_pair(self.STEPS, self.changed(0, "r18=0x00000005", "r18=0x00000006"))
+        self.assertEqual(rc, 1, output)
+        self.assertIn("function entry 0 (A step 3, B step 3), pc 0x08900100: "
+                      "r18 A=0x00000005 B=0x00000006", output)
+        rc, output = self.run_pair(self.STEPS, self.changed(0, "r18=0x00000005", "r18=0x00000006"),
+                                   "--ignore", "r18,r29")
+        self.assertEqual(rc, 0, output)
+
+    def test_a_stale_argument_register_is_not_reported(self):
+        # Failing for the full comparison, which stops at the callee's scratch value.
+        stale = self.changed(3, "r4=0x00000063", "r4=0x00000064")
+        rc, output = self.run_pair(self.STEPS, stale)
+        self.assertEqual((rc, output), (0, "OK: 2 function entries agree\n"))
+
+    def test_a_wrong_argument_is_reported(self):
+        rc, output = self.run_pair(self.STEPS, self.changed(2, "r4=0x00000007", "r4=0x00000008"))
+        self.assertEqual(rc, 1, output)
+        self.assertIn("r4 A=0x00000007 B=0x00000008", output)
+
+    def test_an_argument_rewritten_with_its_own_value_still_counts(self):
+        """Before the second call both sides set $a0 again: A to the value it held, so A's trace
+        lists no change. The instruction word says that it was written."""
+        def again(value):
+            steps = list(self.STEPS)
+            steps[7] = "pc=0x08900010 op=0x8fa40000" + value   # lw a0, 0(sp)
+            return steps
+
+        rc, output = self.run_pair(again(""), again(" r4=0x00000001"))
+        self.assertEqual(rc, 1, output)
+        self.assertIn("function entry 1", output)
+        self.assertIn("r4 A=0x00000063 B=0x00000001", output)
+
+    def test_a_different_callee_and_a_short_trace_are_reported(self):
+        other = self.changed(8, "pc=0x08900100", "pc=0x08900200")
+        rc, output = self.run_pair(self.STEPS, other)
+        self.assertEqual(rc, 1, output)
+        self.assertIn("function entry 1 (A step 8, B step 8): A enters 0x08900100, B enters 0x08900200",
+                      output)
+        rc, output = self.run_pair(self.STEPS, self.STEPS[:6])
+        self.assertEqual(rc, 1, output)
+        self.assertIn("B ends after 1 function entries; A enters 0x08900100 at step 8", output)
+
+    def test_a_value_one_trace_never_showed_is_counted_not_passed_over(self):
+        rc, output = self.run_pair(self.STEPS, self.changed(0, " r18=0x00000005", ""))
+        self.assertEqual(rc, 0, output)
+        self.assertIn("NOT COMPARED: 2 register values that one trace never showed", output)
+
+    def test_a_pc_read_is_no_entry_and_no_entry_is_no_evidence(self):
+        pc_read = ("pc=0x08900000 op=0x0e240002 r31=0x08900008",   # jal .+8
+                   "pc=0x08900004 op=0x00000000", "pc=0x08900008 op=0x00000000")
+        rc, output = self.run_pair(pc_read, pc_read)
+        self.assertEqual(rc, 2, output)
+        self.assertIn("neither trace enters a function through a call", output)
+
+    def test_bad_input_is_refused(self):
+        rc, output = self.run_pair(("pc=0x08900000",), self.STEPS)
+        self.assertEqual(rc, 2, output)
+        rc, output = self.run_pair(self.STEPS, self.STEPS, "--ignore", "r8,zz")
+        self.assertEqual(rc, 2, output)
+        self.assertIn("--ignore names no compared register: zz", output)
+
+
 class GateRequiredCoverageTests(unittest.TestCase):
     """The gate callers must state the length they require, not just truncate."""
 

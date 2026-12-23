@@ -19,6 +19,7 @@
 #     coverage, so an incomplete stream cannot pass.
 # --shrink <a> <b> <out-dir> cuts a diverging pair to a short window before the first
 # divergence, with the state at the window's start, for a focused regression (shrink()).
+# --function-entries <a> <b> compares only the state at each function entry (function_entry_diff()).
 
 import re
 import sys
@@ -670,6 +671,160 @@ def strict_local_diff(path_a, path_b, expect_steps=None):
     return None
 
 
+# The registers the PSP's calling convention gives a meaning at a function's first instruction.
+# A callee must hand the first set back unchanged, so their values always count. The second set
+# carries arguments, and outside a call's own arguments it holds whatever ran last.
+ENTRY_PRESERVED = tuple([f"r{n}" for n in (*range(16, 24), 28, 29, 30, 31)]
+                        + [f"f{n}" for n in range(20, 32)])
+ENTRY_ARGUMENTS = tuple([f"r{n}" for n in range(4, 12)] + [f"f{n}" for n in range(12, 20)])
+JR_RA = 0x03E00008
+
+
+def _written_register(op):
+    """The general or floating-point register one instruction word writes, or None.
+
+    A trace lists a register only when its value changed. The instruction word says that it was
+    written, also with the value it already held.
+    """
+    major, rs, rt, rd = op >> 26, op >> 21 & 31, op >> 16 & 31, op >> 11 & 31
+    number = None
+    if major == 0 or major == 0x1C:
+        number = rd
+    elif major == 0x1F:  # ext and ins write rt; seb, seh, wsbh, wsbw and bitrev write rd
+        number = rt if op & 63 in (0, 4) else rd
+    elif 8 <= major <= 15 or 0x20 <= major <= 0x26 or major == 0x30:
+        number = rt
+    elif major in (0x11, 0x12) and rs in (0, 2, 3):  # mfc1, cfc1, mfv and mfvc
+        number = rt
+    elif major == 0x11 and rs == 4:  # mtc1
+        return f"f{rd}"
+    elif major == 0x11 and rs in (16, 20) and op & 63 < 48:  # arithmetic; a compare writes no fd
+        return f"f{op >> 6 & 31}"
+    elif major == 0x31:  # lwc1
+        return f"f{rt}"
+    return f"r{number}" if number else None
+
+
+def _is_call(op):
+    return (op >> 26 == 3 or (op >> 26 == 0 and op & 63 == 9)
+            or (op >> 26 == 1 and op >> 16 & 31 in (16, 17, 18, 19)))
+
+
+def function_entries(path):
+    """Yield (step, pc, values, written) for each function a trace's calls enter.
+
+    ``values`` holds the registers the trace has shown so far, ``written`` the registers written
+    since the last call or return. The trace is read as a stream, so its length costs no memory.
+    An instruction that a call reaches at its own return address reads the PC and enters nothing.
+    """
+    values = {}
+    written = set()
+    header = False
+    transfer = None  # (pc of the jump, whether it is a call), until its delay slot has run
+    try:
+        handle = open(path, "r", encoding="utf-8")
+    except OSError as exc:
+        _local_error(path, None, f"cannot read trace: {exc}")
+    with handle:
+        for lineno, line in _decode_trace_lines(handle, path, _local_error):
+            if not line.strip():
+                continue
+            if line.startswith("#"):
+                header = header or _is_identity_header(line)
+                continue
+            if not header:
+                _local_error(path, lineno, "step record appears before the identity header")
+            step, pc_text, op_text, writes = parse_step_line(line, lineno, path, _local_report)
+            try:
+                pc, op = int(pc_text, 16), int(op_text, 16)
+            except ValueError:
+                _local_error(path, lineno, "pc and op must be hexadecimal words")
+            if transfer is not None and pc != transfer[0] + 4:
+                source, is_call = transfer
+                transfer = None
+                if is_call and pc != source + 8:
+                    yield step, pc, dict(values), frozenset(written)
+                if not is_call or pc != source + 8:
+                    written.clear()
+            values.update((name, value.lower()) for name, value in writes.items()
+                          if not name.startswith("m"))
+            written.update(writes)
+            register = _written_register(op)
+            if register is not None:
+                written.add(register)
+            if _is_call(op) or op == JR_RA:
+                transfer = (pc, op != JR_RA)
+    if not header:
+        _local_error(path, None, "missing required '# psp-recomp trace' identity header")
+
+
+def function_entry_diff(path_a, path_b, ignore=()):
+    """Compare two traces at their function entries only (#2809).
+
+    Returns (entries, unshown, detail): the number of entries that agreed, the number of register
+    values that could not be compared because one trace never showed them, and the first
+    difference or None. A preserved register is always compared. An argument register is compared
+    only when either trace wrote it since the last call or return: a caller leaves the ones its
+    call does not use as they were, so a difference there is stale and says nothing.
+    """
+    entries_a, entries_b = function_entries(path_a), function_entries(path_b)
+    count = unshown = 0
+    while True:
+        a, b = next(entries_a, None), next(entries_b, None)
+        if a is None and b is None:
+            if not count:
+                _local_error(path_a, None, "neither trace enters a function through a call")
+            return count, unshown, None
+        if a is None or b is None:
+            step, pc = (a or b)[:2]
+            ended, other = ("A", "B") if a is None else ("B", "A")
+            return count, unshown, (f"{ended} ends after {count} function entries; {other} enters "
+                                    f"0x{pc:08x} at step {step}")
+        where = f"function entry {count} (A step {a[0]}, B step {b[0]})"
+        if a[1] != b[1]:
+            return count, unshown, f"{where}: A enters 0x{a[1]:08x}, B enters 0x{b[1]:08x}"
+        differences = []
+        for name in ENTRY_PRESERVED + ENTRY_ARGUMENTS:
+            if name in ignore or (name in ENTRY_ARGUMENTS
+                                  and name not in a[3] and name not in b[3]):
+                continue
+            value_a, value_b = a[2].get(name), b[2].get(name)
+            if value_a is None or value_b is None:
+                unshown += value_a is not value_b
+            elif value_a != value_b:
+                differences.append(f"{name} A={value_a} B={value_b}")
+        if differences:
+            return count, unshown, f"{where}, pc 0x{a[1]:08x}: " + ", ".join(differences)
+        count += 1
+
+
+def _main_function_entries(args):
+    ignore = ()
+    if len(args) >= 2 and args[-2] == "--ignore":
+        ignore = tuple(args[-1].split(","))
+        unknown = [name for name in ignore if name not in ENTRY_PRESERVED + ENTRY_ARGUMENTS]
+        if unknown:
+            sys.stderr.write(f"--ignore names no compared register: {', '.join(unknown)}\n")
+            return 2
+        args = args[:-2]
+    if len(args) != 2:
+        sys.stderr.write("usage: tracediff.py --function-entries <trace-a> <trace-b> "
+                         "[--ignore r29,r31]\n")
+        return 2
+    try:
+        count, unshown, detail = function_entry_diff(args[0], args[1], ignore)
+    except LocalTraceError as exc:
+        print(f"REJECTED: {exc}", file=sys.stderr)
+        return 2
+    if unshown:
+        print(f"NOT COMPARED: {unshown} register values that one trace never showed")
+    if detail is None:
+        print(f"OK: {count} function entries agree")
+        return 0
+    print(f"DIVERGENCE at {detail}")
+    return 1
+
+
 def main(argv):
     if len(argv) >= 2 and argv[1] == "--strict-hardware":
         if len(argv) != 4:
@@ -692,11 +847,14 @@ def main(argv):
         return _main_strict_local(argv[2:])
     if len(argv) >= 2 and argv[1] == "--shrink":
         return _main_shrink(argv[2:])
+    if len(argv) >= 2 and argv[1] == "--function-entries":
+        return _main_function_entries(argv[2:])
     if len(argv) != 3:
         sys.stderr.write(
             "usage: tracediff.py [--strict-hardware|--strict-local] <trace-a> <trace-b>\n"
             "                            [--expect-steps N]\n"
             "       tracediff.py --shrink <trace-a> <trace-b> <out-dir> [--context N]\n"
+            "       tracediff.py --function-entries <trace-a> <trace-b> [--ignore r29,r31]\n"
         )
         return 2
     _, a = load(argv[1])
