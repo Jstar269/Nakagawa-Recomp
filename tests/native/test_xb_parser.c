@@ -3034,11 +3034,39 @@ static void test_title_staging_transaction(void) {
     assert(nk_platform_file_exists(path));
     assert(!nk_platform_dir_exists(paths.retired_root));
 
-    /* A different disc revision does not reuse the earlier revision's files. */
+    /* A different disc revision does not reuse the earlier revision's files. The saves of a game
+     * started from the tree itself come along (#5614). */
+    char save[NATIVE_TEST_PATH_MAX];
+    title_join(save, sizeof(save), paths.final_root, "memstick/PSP/SAVEDATA/TEST");
+    assert(nk_platform_mkdir_p(save));
+    title_join(save, sizeof(save), paths.final_root, "memstick/PSP/SAVEDATA/TEST/DATA.BIN");
+    write_file_bytes(save, "save", 4);
     request.disc_version = "1.01";
     assert(run_title_stage(&request, NULL, &summary, &outcome, prepared_root,
                            sizeof(prepared_root), message, sizeof(message)) == NK_OK);
     assert(outcome == PLAYER_STAGE_TITLE_STAGED);
+    assert(nk_platform_file_exists(save));
+    assert(!nk_platform_dir_exists(paths.retired_root));
+    /* A stop after the new tree was put in place, before the saves followed: the next setup
+     * brings them, and does not delete them with the leftover. */
+    char moved[NATIVE_TEST_PATH_MAX], left[NATIVE_TEST_PATH_MAX];
+    title_join(moved, sizeof(moved), paths.final_root, "memstick");
+    title_join(left, sizeof(left), paths.retired_root, "memstick");
+    assert(nk_platform_mkdir_p(paths.retired_root));
+    assert(rename(moved, left) == 0);
+    assert(run_title_stage(&request, NULL, &summary, &outcome, prepared_root,
+                           sizeof(prepared_root), message, sizeof(message)) == NK_OK);
+    assert(outcome == PLAYER_STAGE_TITLE_REUSED && nk_platform_file_exists(save));
+    assert(!nk_platform_dir_exists(paths.retired_root));
+    /* The game was removed and only its saves stayed: adding the disc again keeps them. */
+    assert(nk_platform_mkdir_p(paths.staging_root));
+    title_join(left, sizeof(left), paths.staging_root, "memstick");
+    assert(rename(moved, left) == 0);
+    assert(native_test_remove_tree(paths.final_root));
+    assert(rename(paths.staging_root, paths.final_root) == 0);
+    assert(run_title_stage(&request, NULL, &summary, &outcome, prepared_root,
+                           sizeof(prepared_root), message, sizeof(message)) == NK_OK);
+    assert(outcome == PLAYER_STAGE_TITLE_STAGED && nk_platform_file_exists(save));
     assert(run_title_stage(&request, NULL, &summary, &outcome, prepared_root,
                            sizeof(prepared_root), message, sizeof(message)) == NK_OK);
     assert(outcome == PLAYER_STAGE_TITLE_REUSED);

@@ -1111,7 +1111,7 @@ static const char *stage_tree_missing_entry(const char *tree,
 /* The image's write time as the record's line, or "" when it can't be read. */
 static void stage_image_time_line(const char *iso_path, char line[PLAYER_STAGE_TIME_LINE_MAX]) {
     NkFileWriteTime written;
-    FILE *image = nk_platform_open_regular_file(iso_path);
+    FILE *image = nk_fopen_utf8(iso_path, "rb"); /* as the copy opens it, through a link too */
     line[0] = '\0';
     if (!image) return;
     if (nk_platform_file_write_time(image, &written)) {
@@ -1291,6 +1291,19 @@ static bool stage_tree_discard(const char *tree) {
     return player_stage_discard(tree);
 }
 
+/* The saves of a game started without a package are in the staged tree itself (nk_launch.c puts
+ * its Memory Stick at <tree>/memstick). They go to the tree that takes its place, so replacing the
+ * disc's files never deletes them (#5614). False when they are still in `from`, which then must
+ * not be discarded: they could not be moved, or `to` has a Memory Stick of its own. */
+static bool stage_keep_saves(const char *from, const char *to) {
+    char old_stick[PLAYER_STAGE_PATH_MAX];
+    char new_stick[PLAYER_STAGE_PATH_MAX];
+    if (!stage_title_join(old_stick, sizeof(old_stick), from, "memstick")) return false;
+    if (nk_platform_path_missing(old_stick)) return true;
+    return stage_title_join(new_stick, sizeof(new_stick), to, "memstick") &&
+           stage_rename_directory(old_stick, new_stick);
+}
+
 /* Ends a failed transaction: the unpromoted tree goes, the lock is released,
  * and no counts are reported for work that did not land. */
 static NkResult stage_title_fail(PlayerStageLock *lock, const char *staging_root,
@@ -1453,7 +1466,8 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
             if (nk_platform_dir_exists(paths.staging_root)) {
                 (void)stage_tree_discard(paths.staging_root);
             }
-            if (nk_platform_dir_exists(paths.retired_root)) {
+            if (nk_platform_dir_exists(paths.retired_root) &&
+                stage_keep_saves(paths.retired_root, paths.final_root)) {
                 (void)stage_tree_discard(paths.retired_root);
             }
             snprintf(prepared_root, prepared_root_size, "%s", paths.final_root);
@@ -1478,7 +1492,8 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
     if ((nk_platform_dir_exists(paths.staging_root) &&
          !stage_tree_discard(paths.staging_root)) ||
         (nk_platform_dir_exists(paths.retired_root) &&
-         !stage_tree_discard(paths.retired_root))) {
+         (!stage_keep_saves(paths.retired_root, paths.final_root) ||
+          !stage_tree_discard(paths.retired_root)))) {
         stage_title_message(message, message_size, "%s",
             "[STAGE_CLEANUP_BLOCKED] An unfinished earlier setup of this game could not be cleared. Close any program that is using the game's folder, then try again.");
         return stage_title_fail(&lock, NULL, summary, NK_ERROR_IO);
@@ -1539,8 +1554,19 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
         return stage_title_fail(&lock, paths.staging_root, summary, NK_ERROR_IO);
     }
     /* A replaced tree that cannot be removed now is removed by the next
-     * staging of this title; the new tree is already complete and in place. */
-    if (replace_existing) (void)stage_tree_discard(paths.retired_root);
+     * staging of this title; the new tree is already complete and in place.
+     * Its saves come along first. When they can't, the old tree comes back:
+     * the game must not start on an empty Memory Stick. */
+    if (replace_existing) {
+        if (!stage_keep_saves(paths.retired_root, paths.final_root)) {
+            if (stage_rename_directory(paths.final_root, paths.staging_root))
+                (void)stage_rename_directory(paths.retired_root, paths.final_root);
+            stage_title_message(message, message_size, "%s",
+                "[STAGE_PROMOTE_FAILED] An older copy of this game's files could not be replaced. Close any program that is using the game's folder, then try again.");
+            return stage_title_fail(&lock, paths.staging_root, summary, NK_ERROR_IO);
+        }
+        (void)stage_tree_discard(paths.retired_root);
+    }
 
     snprintf(prepared_root, prepared_root_size, "%s", paths.final_root);
     stage_lock_release(&lock);
