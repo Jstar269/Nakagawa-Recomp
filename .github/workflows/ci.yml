@@ -3459,9 +3459,16 @@ jobs:
           # that status would fail the step, so only sdkmanager's own status counts.
           { yes || true; } | "$sdkmanager" --licenses > /dev/null
           "$sdkmanager" --install "platforms;android-37.2" "build-tools;37.0.0" \
-            "ndk;30.0.16248370" "cmake;4.1.2" > /dev/null
+            "ndk;30.0.16248370" "cmake;4.4.5" > /dev/null
           test -d "$ANDROID_HOME/ndk/30.0.16248370"
-          test -x "$ANDROID_HOME/cmake/4.1.2/bin/cmake"
+          test -x "$ANDROID_HOME/cmake/4.4.5/bin/cmake"
+
+      - name: Install Temurin JDK for Gradle
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '27.0.1.1+4'
+          set-default: false
 
       - name: Install the pinned Gradle distribution
         run: |
@@ -3555,7 +3562,7 @@ jobs:
             exit "$status"
         run: |
           set -euo pipefail
-          export JAVA_HOME="$JAVA_HOME_21_X64"
+          export JAVA_HOME="$JAVA_HOME_27_X64"
           # Without its verification metadata Gradle checks nothing, whatever the mode says.
           grep -Fq '<verify-metadata>true</verify-metadata>' android/gradle/verification-metadata.xml
           # The first attempt runs in the Gradle user home the store was restored into.

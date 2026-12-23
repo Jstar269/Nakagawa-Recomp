@@ -157,14 +157,15 @@ The manifest keeps `usesCleartextTraffic="false"` for components that enforce it
 Command-line tools from the Android SDK are enough; Android Studio is not needed. The versions
 below are the ones this was built and tested with.
 
-- Android SDK with platform `android-37.2`, build-tools 37.0.0, platform-tools, CMake 4.1.2 and
+- Android SDK with platform `android-37.2`, build-tools 37.0.0, platform-tools, CMake 4.4.5 and
   NDK 30.0.16248370 (`android sdk install` from cmdline-tools 23, or the SDK manager).
 - Gradle 9.9.4 (`android/gradle/wrapper/gradle-wrapper.properties` pins it; run
   `gradle -p android wrapper` once to create a local `gradlew`, which stays untracked).
   The root build script pins Android Gradle plugin 9.5.3 and its built-in Kotlin support to
   Kotlin Gradle plugin 2.5.0. The dependency constraints cover AGP's transitive tools
   from #3683 on the buildscript and Android lint classpaths.
-- A JDK 17 or later (Android Studio's bundled JBR works).
+- A JDK 17 or later (Android Studio's bundled JBR works). CI runs Gradle on Eclipse
+  Temurin 27.0.1.1+4. The app uses Java 17 source and target compatibility.
 - Git, for the pinned SDL3 3.4.22 and SDL3_ttf 3.2.2 sources the build fetches into
   `build/android-deps` (the commits hosted CI builds for Linux; `android/app/deps.cmake`), or
   checks there when they are declared ([Dependency sources](#dependency-sources)).
@@ -1120,7 +1121,7 @@ file and `NK_ANDROID_TEST_DIR`, a folder under `/data/local/tmp`:
 
 ```bash
 cmake -S . -B build/android-arm64-ctest -G Ninja \
-  -DCMAKE_MAKE_PROGRAM=$ANDROID_HOME/cmake/4.1.2/bin/ninja.exe \
+  -DCMAKE_MAKE_PROGRAM=$ANDROID_HOME/cmake/4.4.5/bin/ninja.exe \
   -DCMAKE_TOOLCHAIN_FILE=$ANDROID_HOME/ndk/30.0.16248370/build/cmake/android.toolchain.cmake \
   -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-30 -DBUILD_PLAYER=OFF \
   -DNK_ANDROID_TEST_DIR=/data/local/tmp/<folder>
@@ -1174,8 +1175,8 @@ section covers building it and putting it in the APK.
      --bionic <bionic clone> --extra <pinned files> \
      --make-tarball <dl>/make-4.4.1.tar.gz \
      --python-tarball <dl>/python-3.15.3-aarch64-linux-android.tar.gz \
-     --sh C:/msys64/usr/bin/sh.exe --cmake <sdk>/cmake/4.1.2/bin/cmake.exe \
-     --ninja <sdk>/cmake/4.1.2/bin/ninja.exe --work <scratch>/tc-work --out <scratch>/tc-out --jobs 3
+     --sh C:/msys64/usr/bin/sh.exe --cmake <sdk>/cmake/4.4.5/bin/cmake.exe \
+     --ninja <sdk>/cmake/4.4.5/bin/ninja.exe --work <scratch>/tc-work --out <scratch>/tc-out --jobs 3
    ```
 
    The first build takes about three hours at `--jobs 3`; each stage keeps a `.done` stamp, so an

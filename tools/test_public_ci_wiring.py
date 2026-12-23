@@ -2460,10 +2460,24 @@ class AndroidBuildWiringTests(unittest.TestCase):
         self.assertIn(f'"ndk;{pinned["ndk"]}"', self.job)
         self.assertIn(f'"cmake;{pinned["cmake"]}"', self.job)
         self.assertIn(f'test -d "$ANDROID_HOME/ndk/{pinned["ndk"]}"', self.job)
+        self.assertIn(f'test -x "$ANDROID_HOME/cmake/{pinned["cmake"]}/bin/cmake"', self.job)
         # Gradle comes from the wrapper properties and is checked against their digest.
         self.assertIn("distributionSha256Sum", self.wrapper)
         self.assertIn("properties=android/gradle/wrapper/gradle-wrapper.properties", self.job)
         self.assertIn("sha256sum --check --strict", self.job)
+
+    def test_gradle_uses_the_provisioned_temurin_jdk(self) -> None:
+        job = self.job.splitlines()
+        setup_name = "Install Temurin JDK for Gradle"
+        build_name = "Build the Android launcher APK for arm64-v8a"
+        setup = "\n".join(_required(_ci_step(job, setup_name), setup_name))
+        build = "\n".join(_required(_ci_step(job, build_name), build_name))
+        self.assertLess(_ci_step_index(job, setup_name), _ci_step_index(job, build_name))
+        self.assertRegex(setup, r"uses: actions/setup-java@[a-f0-9]{40}\b")
+        self.assertIn("distribution: temurin", setup)
+        self.assertIn("java-version: '27.0.1.1+4'", setup)
+        self.assertIn("set-default: false", setup)
+        self.assertIn('export JAVA_HOME="$JAVA_HOME_27_X64"', build)
 
     def test_docs_name_the_same_toolchain(self) -> None:
         pinned = self._pinned()

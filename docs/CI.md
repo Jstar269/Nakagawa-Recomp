@@ -799,7 +799,9 @@ as a flag or setting, a `trusted` source option with any value, or an `AllowInse
 The `android_build` job (#360) runs whenever the native gates do (`run_native`), beside
 them, and `CI required` reads its result (`ANDROID_RESULT`). On `ubuntu-26.04` it installs
 the SDK platform, build-tools, NDK and CMake versions that `android/app/build.gradle.kts`
-names, downloads the Gradle distribution named in
+names and provisions Eclipse Temurin 27.0.1.1+4 with the pinned setup-java action.
+The job selects that JDK for the APK build and keeps the runner's default Java for
+the SDK tools. It downloads the Gradle distribution named in
 `android/gradle/wrapper/gradle-wrapper.properties` and checks it against that file's
 `distributionSha256Sum`, then builds the launcher-only debug APK for arm64-v8a
 (`gradle -p android assembleDebug -Pnk.abis=arm64-v8a`) and checks that it carries
