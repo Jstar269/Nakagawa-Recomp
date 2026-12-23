@@ -549,9 +549,9 @@ typedef bool (*PackageDownloadContinue)(void *context, uint64_t received,
  * timeouts). package_http_cancel ends the request using it now: a WinHTTP call in progress on it
  * fails (its handle is closed), and no later call on it, a read of its response included, starts. A
  * request started after it is refused before anything is opened or sent, and one it ends before
- * the answer is reported the same way (PackageHttpResponse.refused). The libcurl transport checks a flag between library calls.
- * A synchronous DNS lookup can delay that check until it returns. Destroy it only
- * once no request uses it. NULL from create when there is no memory. */
+ * the answer is reported the same way (PackageHttpResponse.refused). The libcurl transport checks
+ * a flag between library calls. A synchronous DNS lookup can delay that check until it returns.
+ * Destroy it only once no request uses it. NULL from create when there is no memory. */
 typedef struct PackageHttpCancel PackageHttpCancel;
 PackageHttpCancel *package_http_cancel_create(void);
 void package_http_cancel(PackageHttpCancel *cancel);
@@ -639,8 +639,8 @@ typedef struct {
                  size_t *bytes_read);
     void (*close)(void *context);
     /* With false returned, and either may stay NULL: why nothing was sent, or that a cancel
-       ended the request (PackageHttpResponse.refused), or the client's own words for a request that got no
-       answer (PackageHttpResponse.failure). Both must outlive the call. */
+       ended the request (PackageHttpResponse.refused), or the client's own words for a request
+       that got no answer (PackageHttpResponse.failure). Both must outlive the call. */
     const char *refused;
     const char *failure;
 } PackageHttpHop;
