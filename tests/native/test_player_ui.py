@@ -25,7 +25,7 @@ import tempfile
 import threading
 import time
 import unittest
-from typing import Callable, Iterator, Sequence
+from typing import Any, Callable, Iterator, Sequence
 from urllib.parse import parse_qs, quote, urlsplit
 import zipfile
 import zlib
@@ -12445,6 +12445,38 @@ class NativePlayerUiTests(unittest.TestCase):
                          for line in re.findall(r"title_draw running=\d (.*)", str(run["stdout"]))]
                 self.assertIn(words, draws[-1])
                 self.assertNotIn(unusable if words == nothing else nothing, draws[-1])
+
+    def test_an_android_launcher_never_offers_a_build(self) -> None:
+        """#4922: the launcher's own models on an Android host, screen by screen, beside the same
+        screen on a PC: the setup wizard, the game-found card, Settings and a game's page with no
+        package and with one that is out of date. A caller that inverted or dropped the build
+        answer shows the other host's words."""
+        page = ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300", "WAIT_LAID_OUT=5000")
+        to_device = "then copy the build to this device."
+        # Screen, view, steps, fixture, then words only a PC shows and words only a device shows.
+        cases: tuple[tuple[str, str, tuple[str, ...], dict[str, Any], str, str | None], ...] = (
+            ("wizard", "wizard", ("WAIT_MS=300",), {},
+             "gets it ready to build and play", "Your games stay on this device."),
+            ("game found", "supported", ("WAIT_MS=300",), {}, "then build it there to play", to_device),
+            ("Settings", "settings", ("WAIT_MS=300",), {}, "BUILD TOOLS AND CACHE", None),
+            ("page, no package", "library", page, {"library_titles": 1},
+             " BUILD GAME ", "CHOOSE EXPORTED FILE"),
+            ("page, out of date", "ready", page, {"stale_package": True}, " REBUILD GAME ", to_device),
+        )
+        prefix = "[PLAYER_UI_TEST] page_text "
+        for label, view, events, options, on_pc, on_device in cases:
+            for android in (False, True):
+                with self.subTest(screen=label, android=android):
+                    run = self.run_player(
+                        view, events, wait_background=True, timeout=120.0,
+                        env_extra={"NK_UI_TEST_PAGE_TEXT": "1",
+                                   **({"NK_UI_TEST_HOST": "android"} if android else {})},
+                        **options)
+                    drawn = [line[len(prefix):] for line in str(run["stdout"]).splitlines()
+                             if line.startswith(prefix)][-1]
+                    self.assertEqual(on_pc in drawn, not android, drawn)
+                    if on_device is not None:
+                        self.assertEqual(on_device in drawn, android, drawn)
 
     def test_android_page_of_an_installed_game_offers_choose_exported_file(self) -> None:
         """#5524: a game with a build keeps Choose exported file, beside PLAY and never the first

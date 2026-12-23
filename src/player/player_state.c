@@ -17227,6 +17227,13 @@ static bool player_homebrew_package_convert(const PlayerPsnPackage *package,
     return false;
 }
 
+const char *player_psn_unreadable_text(NkHostKind host, bool opened) {
+    if (host == NK_HOST_ANDROID) {
+        return opened ? NK_UI_STR(WIZARD_PSN_UNREADABLE_DEVICE) : NK_UI_STR(WIZARD_PSN_UNOPENED_DEVICE);
+    }
+    return opened ? NK_UI_STR(WIZARD_PSN_UNREADABLE) : NK_UI_STR(WIZARD_PSN_UNOPENED);
+}
+
 /* A failed identity read (the first or the second) as the conversion's result. */
 static void player_psn_identity_failed(const NkDiscExpandStatus *status, bool image_removed,
                                        char *code, size_t code_size,
@@ -17271,9 +17278,8 @@ static bool player_psn_retail_convert(const PlayerPsnPackage *package,
     int rc;
     bridge.callbacks = callbacks;
     if (!nk_disc_source_stamp(package->pbp_path, &stamp)) {
-        player_psn_result(code, code_size, NK_DISC_READ_FAILED, message, message_size,
-                          "The package could not be read. Check that the drive it is on is "
-                          "connected, then add it again.");
+        player_psn_result(code, code_size, NK_DISC_READ_FAILED, message, message_size, "%s",
+                          player_psn_unreadable_text(nk_platform_host_kind(), true));
         return false;
     }
     if (!nk_disc_file_identity(package->pbp_path, &identity_hooks, identity, NULL,
@@ -17403,12 +17409,11 @@ bool player_psn_package_convert(const PlayerPsnPackage *package,
     held = nk_platform_open_read_deny_writes(package->pbp_path, &shared);
     if (held == NULL) {
         player_psn_result(code, code_size, NK_DISC_READ_FAILED, message, message_size,
-                          errno == EACCES
+                          "%s", errno == EACCES
                               ? "Access to the package was denied, so it could not be read. "
                                 "Check that your account may read the file (its permissions), "
                                 "then add it again."
-                              : "The package could not be opened for reading. Check that the "
-                                "drive it is on is connected, then add it again.");
+                              : player_psn_unreadable_text(nk_platform_host_kind(), false));
         return false;
     }
     if (shared) {
@@ -20448,6 +20453,8 @@ static void player_rebuild_queue_drop(PlayerRebuildQueue *queue, int index) {
 static bool player_rebuild_queue_add(PlayerApp *app, const char *disc_id, const char *iso_path,
                                      PlayerQueueKind kind) {
     PlayerRebuildQueue *queue = &app->rebuild_queue;
+    /* No caller can queue a build that could not start here (#4922). */
+    if (!title_page_can_build_here(nk_platform_host_kind())) return false;
     if (!player_rebuild_disc_id_valid(disc_id)) return false;
     int game = iso_path ? player_app_find_game_by_image(app, disc_id, iso_path)
                         : player_app_find_game_by_disc_id(app, disc_id);

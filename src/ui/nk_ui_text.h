@@ -314,6 +314,10 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_WIZARD_STORAGE_IO "[STAGE_STORAGE_IO] Couldn't write the game's files. Check that the drive has free space and that Nakagawa can write to its data folder, then try again."
 #define NK_UI_EN_WIZARD_STORAGE_IO_DEVICE "[STAGE_STORAGE_IO] Couldn't save the game files. Check that this device has free space and Nakagawa can write to its data folder, then try again."
 #define NK_UI_EN_WIZARD_MEMORY "[STAGE_MEMORY] The computer ran out of memory while setting up the game. Close other programs and try again."
+#define NK_UI_EN_WIZARD_PSN_UNOPENED "The package could not be opened for reading. Check that the drive it is on is connected, then add it again."
+#define NK_UI_EN_WIZARD_PSN_UNOPENED_DEVICE "The package could not be opened for reading. Check that it is still on this device, then add it again."
+#define NK_UI_EN_WIZARD_PSN_UNREADABLE "The package could not be read. Check that the drive it is on is connected, then add it again."
+#define NK_UI_EN_WIZARD_PSN_UNREADABLE_DEVICE "The package could not be read. Check that it is still on this device, then add it again."
 #define NK_UI_EN_WIZARD_MEMORY_DEVICE "[STAGE_MEMORY] This device ran out of memory during setup. Close other apps and try again."
 
 /* Library and game pages. */

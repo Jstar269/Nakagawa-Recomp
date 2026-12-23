@@ -9606,6 +9606,39 @@ static void test_build_queue(PlayerApp *app, const char *user_root) {
     assert(!player_app_game_is_outdated(app, &app->games[0]));
     assert(player_app_game_is_outdated(app, &app->games[1]));
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    /* #4922: the same library on a device, which cannot build. Every request that would queue or
+       start a build is refused, the ones no page offers included, and nothing is queued; the
+       calls below then queue the same games on a PC. */
+    {
+        PlayerOutdatedScan *scan = (PlayerOutdatedScan *)calloc(1, sizeof(*scan));
+        const PlayerView view = app->active_view;
+        assert(scan != NULL);
+        write_text_file(queue_path,
+            "{\"format\":\"nakagawa-rebuild-queue\",\"schema_version\":2,"
+            "\"titles\":[{\"disc_id\":\"ULUS99997\",\"kind\":\"rebuild\",\"state\":\"pending\"}]}\n");
+        nk_platform_test_host_kind = NK_HOST_ANDROID;
+        assert(!player_app_outdated_scan_begin(app, scan));
+        assert(!player_app_selected_package_outdated(app, &app->games[1]));
+        assert(!player_app_rebuild_queue_load(app));
+        assert(!player_app_build_queue_add(app, 0));
+        assert(!player_app_rebuild_enqueue(app, app->games[1].disc_id));
+        assert(!player_app_rebuild_all(app));
+        assert(!player_app_rebuild_packages(app, app->games[1].disc_id));
+        assert(!queue->active && queue->count == 0);
+        assert(!player_app_start_package_build(app, 0) && !app->build_session.is_building);
+        assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_REFUSED") == 0 &&
+               strcmp(app->last_error.message, NK_UI_EN_SHARED_PACKAGE_TO_PHONE) == 0);
+        nk_platform_test_host_kind = -1;
+        assert(player_app_selected_package_outdated(app, &app->games[1]));
+        assert(nk_remove_utf8(queue_path) == 0);
+        memset(&app->last_error, 0, sizeof(app->last_error));
+        app->active_view = view;
+        free(scan);
+        printf("[PLAYER_STATE_TEST] a device refuses every request to build or queue PASS\n");
+    }
+#endif
+
     /* Order: each game goes last, and a game that waits is not added twice. */
     assert(player_app_build_queue_add(app, 0));
     assert(player_app_build_queue_add(app, 1));
@@ -20643,6 +20676,16 @@ static void test_setup_text_by_host(void) {
             "Close other programs and try again.",
             "[STAGE_MEMORY] This device ran out of memory during setup. Close other apps and try again.");
 
+        ok &= setup_text_matches(host, player_psn_unreadable_text(host, true),
+            "The package could not be read. Check that the drive it is on is connected, then add it "
+            "again.",
+            "The package could not be read. Check that it is still on this device, then add it again.");
+        ok &= setup_text_matches(host, player_psn_unreadable_text(host, false),
+            "The package could not be opened for reading. Check that the drive it is on is "
+            "connected, then add it again.",
+            "The package could not be opened for reading. Check that it is still on this device, "
+            "then add it again.");
+
         strcpy(check.code, "RUNTIME_PACKAGE");
         check.status = PREFLIGHT_MISSING;
         ok &= setup_text_matches(host, player_preflight_plain_message_for_host(&check, host),
@@ -20746,6 +20789,26 @@ static void test_psn_package_imports_as_its_iso(void) {
     assert(strcmp(package.disc_id, "TEST80901") == 0);
     assert(strcmp(package.title, "Synthetic PSN package") == 0);
     assert(!package.iso_ready);
+
+    /* #4922: a package gone since it was inspected names the drive on a PC and never on a
+       device. */
+    {
+        PlayerPsnPackage gone = package;
+        assert((size_t)snprintf(gone.pbp_path, sizeof(gone.pbp_path), "%s%cGONE.PBP", base, sep) <
+               sizeof(gone.pbp_path));
+        assert(!player_psn_package_convert(&gone, NULL, code, sizeof(code), message,
+                                           sizeof(message)));
+        assert(strcmp(code, NK_DISC_READ_FAILED) == 0 && strstr(message, "the drive it is on"));
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+        nk_platform_test_host_kind = NK_HOST_ANDROID;
+        assert(!player_psn_package_convert(&gone, NULL, code, sizeof(code), message,
+                                           sizeof(message)));
+        nk_platform_test_host_kind = -1;
+        assert(strcmp(message, "The package could not be opened for reading. Check that it is still "
+                               "on this device, then add it again.") == 0);
+#endif
+        assert(nk_platform_path_missing(expected_iso));
+    }
 
     /* A cancel while the package is read for its identity keeps nothing, and so does one in
        the conversion, which removes the partial image. */

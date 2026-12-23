@@ -2715,6 +2715,11 @@ NkHostKind nk_platform_host_kind(void) {
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     if (nk_platform_test_host_kind >= 0) return (NkHostKind)nk_platform_test_host_kind;
 #endif
+#if defined(NK_PLAYER_UI_REGRESSION_TEST)
+    /* The player's UI test can run the whole launcher as the Android app's. */
+    const char *test_host = getenv("NK_UI_TEST_HOST");
+    if (test_host && strcmp(test_host, "android") == 0) return NK_HOST_ANDROID;
+#endif
     return NK_HOST_WINDOWS;
 }
 

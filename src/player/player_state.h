@@ -3281,6 +3281,8 @@ bool player_psn_package_inspect(const char *pbp_path, PlayerPsnPackage *package,
  * that identity is used as it is, nothing written. On failure code is the
  * boundary's named result (CANCELLED for a cancel, DISC_IMAGE_READ_FAILED when
  * the package could not be read to its end). */
+/* A package gone since it was inspected: it was opened but not read, or not opened. */
+const char *player_psn_unreadable_text(NkHostKind host, bool opened);
 bool player_psn_package_convert(const PlayerPsnPackage *package,
                                 const PlayerPsnConvertCallbacks *callbacks,
                                 char *code, size_t code_size,
