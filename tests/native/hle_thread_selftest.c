@@ -65276,6 +65276,20 @@ static void test_mbx_lifecycle_and_ordering(void) {
     MEM_W32(out, 0);
     expect(selftest_mbx_poll(mbx, out) == 0, "MBX: priority poll 4");
     expect(MEM_R32(out) == m0, "MBX: priority order [3] == pri 5");
+    /* pspautotests tests/threads/mbx/poll/poll.expected, "uint16 priority" (PSP-recorded): only
+     * the byte at +4 is the priority. The last packet's word is negative as a signed number. */
+    mbx_init_packet(m0, 0x1510u);
+    mbx_init_packet(m1, 0x0510u);
+    mbx_init_packet(m2, 0x1010u);
+    mbx_init_packet(m3, 0xffffff11u);
+    const uint32_t byte_order[4] = {m0, m1, m2, m3};
+    for (int i = 0; i < 4; i++)
+        expect(selftest_mbx_send(mbx, byte_order[i]) == 0, "MBX: priority Send with leftovers after the byte");
+    for (int i = 0; i < 4; i++) {
+        MEM_W32(out, 0);
+        expect(selftest_mbx_poll(mbx, out) == 0 && MEM_R32(out) == byte_order[i],
+               "MBX: the three bytes after the priority do not change the order");
+    }
     expect(selftest_mbx_delete(mbx) == 0, "MBX: priority DeleteMbx succeeds");
 
     /* ---- 5. Timeout == 0 on empty mailbox writes remaining 0 and WAIT_TIMEOUT ---- */

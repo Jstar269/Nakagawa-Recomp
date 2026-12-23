@@ -888,14 +888,18 @@ static uint32_t mbx_add_waiter(Mbx *m, uint32_t thid, uint32_t out, int at_head)
     return 0u;
 }
 
-/* Attr 0x400 delivers by ascending msgPriority, FIFO among equals; otherwise append. */
+/* Attr 0x400 delivers by ascending msgPriority, FIFO among equals; otherwise append.
+ * SceKernelMsgPacket (PSPSDK pspthreadman.h) holds msgPriority as one unsigned byte at +4 and
+ * three unused bytes after it. pspautotests tests/threads/mbx/poll/poll.expected, "uint16
+ * priority" (PSP-recorded): packets with 0x1510, 0x0510 and 0x1010 there arrive in sending
+ * order, so what the unused bytes hold does not count. */
 static void mbx_enqueue(Mbx *m, uint32_t msg) {
     mbx_reserve_msg(m);
     int pos = m->nmsgs;
     if (m->attr & PSP_MBX_ATTR_PRIORITY) {
-        int32_t pri = (int32_t)MEM_R32(msg + 4);
+        const uint8_t pri = MEM_R8(msg + 4);
         for (int i = 0; i < m->nmsgs; i++) {
-            if (pri < (int32_t)MEM_R32(m->msgs[i] + 4)) { pos = i; break; }
+            if (pri < MEM_R8(m->msgs[i] + 4)) { pos = i; break; }
         }
     }
     for (int j = m->nmsgs; j > pos; j--) m->msgs[j] = m->msgs[j - 1];
