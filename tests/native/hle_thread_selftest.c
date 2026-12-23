@@ -24193,6 +24193,42 @@ static void test_osk_nested_ranges(void) {
         osk_finish_malformed(&cpu, what);
     }
 
+    /* A field count the keyboard does not take, or no field array: nothing is read or written, the
+     * result words included (what a PSP writes is UNMEASURED), and the log names the block once. */
+    static const struct { uint32_t count, fields; } unusable[] = {
+        { 0u, OSK_FIELDS_ADDR }, { 9u, OSK_FIELDS_ADDR }, { 0xffffffffu, OSK_FIELDS_ADDR },
+        { 9u, 0u }, { 1u, 0u }, { 8u, 0u },
+    };
+    for (unsigned i = 0; i < sizeof(unusable) / sizeof(unusable[0]); i++) {
+        const char *what = "an OSK block with an unusable field count or no field array";
+        char log[4096], want[80];
+        FILE *capture = NULL;
+        int saved_fd = -1;
+        osk_guest_build(1, 16u, 0u);
+        MEM_W32(OSK_PARAM_ADDR + 0x30u, unusable[i].count);
+        MEM_W32(OSK_PARAM_ADDR + 0x34u, unusable[i].fields);
+        MEM_W32(OSK_PARAM_ADDR + 0x1cu, OSK_CANARY);
+        MEM_W32(OSK_FIELDS_ADDR + 0x2cu, OSK_CANARY);
+        const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+        osk_run_malformed(&cpu, what);
+        log[0] = '\0';
+        if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+        fputs(log, stderr);
+        if (unusable[i].count >= 1u && unusable[i].count <= 8u)   /* only the array is missing */
+            snprintf(want, sizeof(want), "osk: no field array (field count %d)",
+                     (int)unusable[i].count);
+        else
+            snprintf(want, sizeof(want), "osk: %d fields at 0x%08" PRIx32 " cannot be shown",
+                     (int)unusable[i].count, unusable[i].fields);
+        const char *named = strstr(log, want);
+        expect(capturing && named && !strstr(named + 1, want),
+               "an OSK block with an unusable field count or no field array is named once");
+        expect(MEM_R32(OSK_PARAM_ADDR + 0x1cu) == OSK_CANARY &&
+                   MEM_R32(OSK_FIELDS_ADDR + 0x2cu) == OSK_CANARY && MEM_R16(osk_out_addr(0)) == 0u,
+               "an OSK block with an unusable field count or no field array has nothing written");
+        osk_finish_malformed(&cpu, what);
+    }
+
     /* The outtext buffer: three UTF-16 units and a terminator do not fit in the last two bytes
      * of guest memory, so none of them may land. */
     {

@@ -794,15 +794,27 @@ class NativeHostExitSourceTests(unittest.TestCase):
                              "thread that owns the perf counters")
         # The quit paths themselves end nothing; a deliberate fail-closed stop elsewhere in gui.c
         # would still be allowed (AGENTS.md section 6).
-        for head in ("void gui_pump(void) {",
-                     "int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {",
-                     "static void gui_pause_act(NkOverlayAction action) {",
-                     "SrPauseFrame gui_pause_frame(void) {",
-                     "void gui_pause_leave(void) {",
-                     "static void gui_quit_request(void) {",
-                     "static SrPauseFrame gui_pause_quit(void) {",
-                     "int gui_stop_requested(void) {",
-                     "static void gui_renderer_lost_check(void) {"):
+        heads = ("void gui_pump(void) {",
+                 "static void gui_pump_sdl3(void) {",
+                 "void gui_ace_vblank(uint32_t vcount) {",
+                 "int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {",
+                 "static void gui_pause_act(NkOverlayAction action) {",
+                 "SrPauseFrame gui_pause_frame(void) {",
+                 "void gui_pause_leave(void) {",
+                 "static void gui_quit_request(void) {",
+                 "static SrPauseFrame gui_pause_quit(void) {",
+                 "int gui_stop_requested(void) {",
+                 "static void gui_renderer_lost_check(void) {")
+        # A quit site that moves to another function takes this check with it.
+        definition = ""
+        for line in gui.splitlines():
+            if re.match(r"[A-Za-z_].*\) \{$", line):
+                definition = line
+            elif line == "}":
+                definition = ""
+            elif "gui_quit_request();" in line:
+                self.assertIn(definition, heads, "a function with a quit site is not checked here")
+        for head in heads:
             body = _function_body(gui, head)
             code = [line.split("//", 1)[0] for line in body.splitlines()
                     if not line.lstrip().startswith("*")]
