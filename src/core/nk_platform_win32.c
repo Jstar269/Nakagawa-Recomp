@@ -3085,6 +3085,56 @@ bool nk_platform_rotate_log_files(const char *path, unsigned keep) {
     return ok;
 }
 
+/* Below this many files a thread costs more than it saves. */
+#define FILE_OPEN_PARALLEL_MIN 32u
+#define RUN_SLOTS_THREADS_MAX 16u
+
+size_t nk_platform_file_open_threads(size_t count, size_t most) {
+    if (count < FILE_OPEN_PARALLEL_MIN) return 1u;
+    size_t threads = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    if (threads > count / 4u) threads = count / 4u;
+    if (threads > most) threads = most;
+    return threads > 1u ? threads : 1u;
+}
+
+typedef struct {
+    size_t count;
+    void (*run)(void *ctx, size_t slot);
+    void *ctx;
+    volatile LONG64 next;
+} RunSlotsJob;
+
+static void run_slots_drain(RunSlotsJob *job) {
+    for (;;) {
+        ULONG64 slot = (ULONG64)(InterlockedIncrement64(&job->next) - 1);
+        if (slot >= job->count) return;
+        job->run(job->ctx, (size_t)slot);
+    }
+}
+
+static unsigned __stdcall run_slots_worker(void *arg) {
+    run_slots_drain((RunSlotsJob *)arg);
+    return 0u;
+}
+
+size_t nk_platform_run_slots(size_t count, size_t threads, void (*run)(void *ctx, size_t slot),
+                             void *ctx) {
+    HANDLE started[RUN_SLOTS_THREADS_MAX];
+    size_t started_count = 0;
+    RunSlotsJob job = { count, run, ctx, 0 };
+    if (threads > RUN_SLOTS_THREADS_MAX) threads = RUN_SLOTS_THREADS_MAX;
+    while (started_count + 1u < threads) {
+        /* _beginthreadex, not CreateThread: the slots run C runtime file and allocation code. */
+        uintptr_t handle = _beginthreadex(NULL, 0u, run_slots_worker, &job, 0u, NULL);
+        if (!handle) break;
+        started[started_count++] = (HANDLE)handle;
+    }
+    run_slots_drain(&job);
+    if (started_count) WaitForMultipleObjects((DWORD)started_count, started, TRUE, INFINITE);
+    for (size_t i = 0; i < started_count; i++) CloseHandle(started[i]);
+    return started_count;
+}
+
 /* Android only: a Windows process gets its environment from the process that started it. */
 bool nk_platform_android_import_environment(void *jni_env) {
     (void)jni_env;

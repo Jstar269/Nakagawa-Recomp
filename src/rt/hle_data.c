@@ -270,8 +270,8 @@ static void (*s_data_test_archive_walk_hook)(const wchar_t *dir);
  * (SR_DATA_FINAL_PATH_*, #4483). */
 static int s_data_test_loose_refusal;
 static int s_data_test_fail_final_path;
-/* Windows archive discovery's opens (#4813): a pause inside each open, so a test can see
- * opens overlap, and the most opens seen in flight at once. */
+/* The Windows opens of archive discovery (#4813) and of the walk's readability check (#4820): a
+ * pause inside each open, so a test can see opens overlap, and the most seen in flight at once. */
 #ifdef _WIN32
 static int s_data_test_open_pace_ms;
 static volatile LONG s_data_test_opens_active;
@@ -610,6 +610,108 @@ static int data_walk_push(DataWalkDir **stack, size_t *count, size_t *capacity,
     return 1;
 }
 
+#ifdef _WIN32
+#define DATA_OPEN_THREADS_MAX 16u
+
+/* The threads to open `count` files on (nk_platform_file_open_threads). */
+static size_t data_open_threads(size_t count) {
+    size_t threads = nk_platform_file_open_threads(count, DATA_OPEN_THREADS_MAX);
+#ifdef SR_HLE_THREAD_SELFTEST
+    if (s_data_test_open_threads > 0) threads = (size_t)s_data_test_open_threads;
+#endif
+    return threads;
+}
+
+static void data_open_all(size_t count, size_t threads, void (*open_one)(void *ctx, size_t slot),
+                          void *ctx) {
+#ifdef SR_HLE_THREAD_SELFTEST
+    if (s_data_test_fail_helper_start) threads = 1u;
+#endif
+    size_t started = nk_platform_run_slots(count, threads, open_one, ctx);
+#ifdef SR_HLE_THREAD_SELFTEST
+    s_data_test_helpers_started = (long)started;
+#else
+    (void)started;
+#endif
+}
+
+#ifdef SR_HLE_THREAD_SELFTEST
+static void data_test_open_enter(void) {
+    LONG active = InterlockedIncrement(&s_data_test_opens_active);
+    for (LONG peak = InterlockedCompareExchange(&s_data_test_opens_peak, 0, 0); active > peak;
+         peak = InterlockedCompareExchange(&s_data_test_opens_peak, 0, 0)) {
+        if (InterlockedCompareExchange(&s_data_test_opens_peak, active, peak) == peak) break;
+    }
+    if (s_data_test_open_pace_ms > 0) sr_host_sleep_ms(s_data_test_open_pace_ms);
+}
+static void data_test_open_leave(void) { InterlockedDecrement(&s_data_test_opens_active); }
+#endif
+
+/* The regular files a walk found, opened once each before the index is published so that one the
+ * guest could not open refuses the whole index. They are opened together after the walk: one at a
+ * time, a tree of thousands of files Defender has no verdict for costs about 10 ms each (#4820). */
+typedef struct {
+    wchar_t **paths;
+    DWORD *errors;
+    size_t count, capacity;
+} DataProbeList;
+
+static int data_probe_push(DataProbeList *list, wchar_t *path) {
+    if (list->count == list->capacity) {
+        size_t next = list->capacity ? list->capacity * 2u : 64u;
+        if (next > SIZE_MAX / sizeof(*list->paths) || next < list->capacity) return 0;
+        wchar_t **grown = (wchar_t **)realloc(list->paths, next * sizeof(*grown));
+        if (!grown) return 0;
+        list->paths = grown;
+        list->capacity = next;
+    }
+    list->paths[list->count++] = path;
+    return 1;
+}
+
+static void data_probe_one(void *ctx, size_t slot) {
+    DataProbeList *list = (DataProbeList *)ctx;
+#ifdef SR_HLE_THREAD_SELFTEST
+    data_test_open_enter();
+#endif
+    HANDLE probe = CreateFileW(list->paths[slot], GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    list->errors[slot] = probe == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+    if (probe != INVALID_HANDLE_VALUE) CloseHandle(probe);
+#ifdef SR_HLE_THREAD_SELFTEST
+    data_test_open_leave();
+#endif
+}
+
+/* 1 when every listed file opened. */
+static int data_probe_all(DataProbeList *list) {
+    if (list->count == 0u) return 1;
+#ifdef SR_HLE_THREAD_SELFTEST
+    s_data_test_scan_probes += list->count;
+#endif
+    list->errors = (DWORD *)calloc(list->count, sizeof(*list->errors));
+    if (!list->errors) {
+        fprintf(stderr, "host_data: readability-check allocation failed\n");
+        return 0;
+    }
+    data_open_all(list->count, data_open_threads(list->count), data_probe_one, list);
+    for (size_t i = 0; i < list->count; i++) {
+        if (list->errors[i] == ERROR_SUCCESS) continue;
+        fprintf(stderr, "host_data: indexed file readability check failed (entry=%zu error=%lu)\n",
+                i, list->errors[i]);
+        return 0;
+    }
+    return 1;
+}
+
+static void data_probe_free(DataProbeList *list) {
+    for (size_t i = 0; i < list->count; i++) free(list->paths[i]);
+    free(list->paths);
+    free(list->errors);
+}
+#endif
+
 static int data_loose_path_excluded(const char *relative,
                                    const char exclude_paths[][241],
                                    size_t exclude_count) {
@@ -655,6 +757,7 @@ static int data_walk(const wchar_t *root, const char *mount,
     }
 
     int ok = 1;
+    DataProbeList probes = {0};
     while (ok && stack_count != 0u) {
         DataWalkDir current = stack[--stack_count];
 #ifdef SR_HLE_THREAD_SELFTEST
@@ -724,23 +827,14 @@ static int data_walk(const wchar_t *root, const char *mount,
                 } else if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
                     fprintf(stderr, "host_data: refusing reparse-point file\n");
                     ok = 0;
+                } else if (!sr_wide_to_utf8_alloc(child_host, &host_utf8)) {
+                    fprintf(stderr, "host_data: host-path conversion failed during enumeration\n");
+                    ok = 0;
+                } else if (!data_probe_push(&probes, child_host)) {
+                    fprintf(stderr, "host_data: readability-check allocation failed\n");
+                    ok = 0;
                 } else {
-#ifdef SR_HLE_THREAD_SELFTEST
-                    s_data_test_scan_probes++;
-#endif
-                    HANDLE probe = CreateFileW(child_host, GENERIC_READ,
-                                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                                NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-                    DWORD probe_error = probe == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
-                    if (probe != INVALID_HANDLE_VALUE) CloseHandle(probe);
-                    if (probe == INVALID_HANDLE_VALUE) {
-                        fprintf(stderr, "host_data: indexed file readability check failed (entry=%zu error=%lu)\n",
-                                index->count, probe_error);
-                        ok = 0;
-                    } else if (!sr_wide_to_utf8_alloc(child_host, &host_utf8)) {
-                        fprintf(stderr, "host_data: host-path conversion failed during enumeration\n");
-                        ok = 0;
-                    }
+                    child_host = NULL;
                 }
                 if (ok && host_utf8) {
                     int variant = -1;
@@ -791,6 +885,8 @@ static int data_walk(const wchar_t *root, const char *mount,
         free(pending.rel);
     }
     free(stack);
+    if (ok) ok = data_probe_all(&probes);
+    data_probe_free(&probes);
     return ok;
 }
 #elif defined(SR_CD_BACKEND_3DS)
@@ -1063,60 +1159,33 @@ static int archive_unpack_folder_skipped(const wchar_t *child) {
  * discovery opens the archives on several threads (8 threads: 2.4 ms each, 16: 1.5 ms)
  * and then mounts them on this thread in the sorted order, one by one, exactly as the
  * single-threaded loop did: the index, its precedence and the refusal on a bad archive
- * are the same (#4813). Below ARCHIVE_OPEN_PARALLEL_MIN archives a thread costs more than
- * it saves. From the first archive in sorted order whose parallel open failed, every
+ * are the same (#4813). From the first archive in sorted order whose parallel open failed, every
  * archive opened ahead of it is closed and the rest are mounted one at a time as the loop
  * before #4813 did, holding only the earlier mounts. If instead adding an opened archive
  * to the index failed, the index may have grown before the failure, so it is emptied and
  * every archive is mounted again by that loop from the first. Either way a failure that
  * came only from several parses holding memory at once does not refuse an archive set
  * that loop accepted, and a bad archive fails again and is refused with the same message. */
-#define ARCHIVE_OPEN_PARALLEL_MIN 32u
-#define ARCHIVE_OPEN_THREADS_MAX 16u
-
 typedef struct {
     const ArchiveCandidate *candidates;
-    size_t count;
     NkXbArchive *archives;
     NkResult *results;
-    volatile LONG next;
 } ArchiveOpenJob;
 
-static NkResult archive_open_one(const char *path, NkXbArchive *archive) {
+static void archive_open_one(void *ctx, size_t slot) {
+    ArchiveOpenJob *job = (ArchiveOpenJob *)ctx;
 #ifdef SR_HLE_THREAD_SELFTEST
-    LONG active = InterlockedIncrement(&s_data_test_opens_active);
-    for (LONG peak = InterlockedCompareExchange(&s_data_test_opens_peak, 0, 0); active > peak;
-         peak = InterlockedCompareExchange(&s_data_test_opens_peak, 0, 0)) {
-        if (InterlockedCompareExchange(&s_data_test_opens_peak, active, peak) == peak) break;
+    if (s_data_test_fail_parallel_open > 0 && slot + 1u == (size_t)s_data_test_fail_parallel_open) {
+        job->results[slot] = NK_ERROR_OUT_OF_MEMORY;
+        return;
     }
-    if (s_data_test_open_pace_ms > 0) sr_host_sleep_ms(s_data_test_open_pace_ms);
+    data_test_open_enter();
 #endif
-    NkResult result = nk_xb_open_file_lazy(path, false, NULL, archive, NULL, 0);
+    job->results[slot] = nk_xb_open_file_lazy(job->candidates[slot].path, false, NULL,
+                                              &job->archives[slot], NULL, 0);
 #ifdef SR_HLE_THREAD_SELFTEST
-    InterlockedDecrement(&s_data_test_opens_active);
+    data_test_open_leave();
 #endif
-    return result;
-}
-
-static void archive_open_drain(ArchiveOpenJob *job) {
-    for (;;) {
-        LONG claimed = InterlockedIncrement(&job->next) - 1;
-        if (claimed < 0 || (size_t)claimed >= job->count) return;
-#ifdef SR_HLE_THREAD_SELFTEST
-        if (s_data_test_fail_parallel_open == claimed + 1) {
-            job->results[claimed] = NK_ERROR_OUT_OF_MEMORY;
-            continue;
-        }
-#endif
-        job->results[claimed] =
-            archive_open_one(job->candidates[claimed].path, &job->archives[claimed]);
-    }
-}
-
-/* _beginthreadex, not CreateThread: the opens run C runtime file and allocation code. */
-static unsigned __stdcall archive_open_worker(void *arg) {
-    archive_open_drain((ArchiveOpenJob *)arg);
-    return 0u;
 }
 
 #ifdef SR_HLE_THREAD_SELFTEST
@@ -1136,42 +1205,18 @@ static void archive_test_note_takeover(const SrArchiveVfs *vfs, const NkXbArchiv
  * mount). Every archive opened and not mounted is closed. */
 static int archive_mount_parallel(SrArchiveVfs *vfs, const ArchiveCandidate *candidates,
                                   size_t count) {
-    if (count < ARCHIVE_OPEN_PARALLEL_MIN || count > (size_t)LONG_MAX) return -1;
     if (vfs->mount_count != 0u || vfs->index_count != 0u) return -1;
-    DWORD processors = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-    size_t threads = processors > 1u ? (size_t)processors : 1u;
-    if (threads > ARCHIVE_OPEN_THREADS_MAX) threads = ARCHIVE_OPEN_THREADS_MAX;
-    if (threads > count / 4u) threads = count / 4u;
-#ifdef SR_HLE_THREAD_SELFTEST
-    if (s_data_test_open_threads > 0) threads = (size_t)s_data_test_open_threads;
-    if (threads > ARCHIVE_OPEN_THREADS_MAX) threads = ARCHIVE_OPEN_THREADS_MAX;
-#endif
+    size_t threads = data_open_threads(count);
     if (threads < 2u) return -1;
     NkXbArchive *archives = (NkXbArchive *)calloc(count, sizeof(*archives));
     NkResult *results = (NkResult *)calloc(count, sizeof(*results));
-    HANDLE handles[ARCHIVE_OPEN_THREADS_MAX];
     if (!archives || !results) {
         free(archives);
         free(results);
         return -1;
     }
-    ArchiveOpenJob job = { candidates, count, archives, results, 0 };
-    size_t started = 0;
-    for (size_t i = 0; i + 1u < threads; i++) {
-        uintptr_t handle = 0;
-#ifdef SR_HLE_THREAD_SELFTEST
-        if (!s_data_test_fail_helper_start)
-#endif
-            handle = _beginthreadex(NULL, 0u, archive_open_worker, &job, 0u, NULL);
-        if (!handle) break;   /* fewer helpers: this thread drains the rest */
-        handles[started++] = (HANDLE)handle;
-    }
-    archive_open_drain(&job);
-    if (started) WaitForMultipleObjects((DWORD)started, handles, TRUE, INFINITE);
-    for (size_t i = 0; i < started; i++) CloseHandle(handles[i]);
-#ifdef SR_HLE_THREAD_SELFTEST
-    s_data_test_helpers_started = (long)started;
-#endif
+    ArchiveOpenJob job = { candidates, archives, results };
+    data_open_all(count, threads, archive_open_one, &job);
     size_t first_failed = 0;
     int mount_failed = 0;
     for (; first_failed < count; first_failed++) {
@@ -2356,8 +2401,9 @@ int sr_hle_test_data_key_seen(const char *key_prefix) {
     return 0;
 }
 
-/* Windows archive discovery's opens (#4813): pace each open by `ms`, and the most opens
- * seen in flight at once since the last reset (-1 on POSIX, which opens them in turn). */
+/* The Windows opens of archive discovery (#4813) and of the walk's readability check (#4820):
+ * pace each open by `ms`, and the most opens seen in flight at once since the last reset (-1 on
+ * POSIX, which opens them in turn). */
 void sr_hle_test_data_archive_open_pace(int ms) {
 #ifdef _WIN32
     s_data_test_open_pace_ms = ms;
@@ -2365,7 +2411,7 @@ void sr_hle_test_data_archive_open_pace(int ms) {
     (void)ms;
 #endif
 }
-/* Force the number of threads Windows discovery opens archives on (0: automatic, 1: one at a
+/* Force the number of threads Windows opens those files on (0: automatic, 1: one at a
  * time), and make the parallel open of the 1-based `slot` report out of memory (0: none). */
 void sr_hle_test_data_archive_open_threads(int threads, int fail_slot) {
 #ifdef _WIN32

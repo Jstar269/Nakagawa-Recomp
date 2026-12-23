@@ -3560,7 +3560,8 @@ bool player_source_root_from_cli(const char *cli, char *out, size_t out_size);
 /* The same check run now, on this thread, for one game of the library: an older Nakagawa
    built the package the game selects at this moment. --prepare asks it for each package
    it is about to keep, so a new release builds each again on its own age. Nothing is shown
-   or saved, but this player's own identity, once hashed, is kept for the next call. */
+   or saved, but this player's own identity, once hashed, is kept for the next call. The first
+   call can take seconds, so no launcher page calls it (#4820). */
 bool player_app_selected_package_outdated(PlayerApp *app, const GameRecord *game);
 
 bool player_app_game_is_outdated(const PlayerApp *app, const GameRecord *game);

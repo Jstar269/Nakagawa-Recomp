@@ -2994,4 +2994,18 @@ bool nk_platform_rotate_log_files(const char *path, unsigned keep) {
     return ok;
 }
 
+/* No scanner stands between open and the file here, so one thread opens them all. */
+size_t nk_platform_file_open_threads(size_t count, size_t most) {
+    (void)count;
+    (void)most;
+    return 1u;
+}
+
+size_t nk_platform_run_slots(size_t count, size_t threads, void (*run)(void *ctx, size_t slot),
+                             void *ctx) {
+    (void)threads;
+    for (size_t slot = 0; slot < count; slot++) run(ctx, slot);
+    return 0u;
+}
+
 #endif /* !_WIN32 */

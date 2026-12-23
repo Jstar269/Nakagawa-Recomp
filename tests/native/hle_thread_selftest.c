@@ -31950,6 +31950,75 @@ static void test_archive_discovery_parallel_open_keeps_order(void) {
     rmdir(base);
 }
 
+/* 2c-ter. #4820: the walk of an extracted tree checks that each file can be opened before it
+ * publishes the index. Windows does those opens side by side after the walk, for the same reason as
+ * 2c-bis. Every file is still opened once, and one that cannot be opened still refuses the index. */
+static void test_loose_walk_checks_files_side_by_side(void) {
+    enum { LOOSE_FILES = 64 };
+    char scratch[MAX_PATH] = "", base[MAX_PATH] = "", path[MAX_PATH];
+    int made = hle_scratch_root(scratch, sizeof scratch) &&
+        hle_loose_fits(snprintf(base, sizeof base, "%s/loose_parallel_%lu", scratch,
+                                (unsigned long)getpid()), sizeof base);
+    for (unsigned i = 0; made && i < LOOSE_FILES; i++) {
+        char tail[40], body[32];
+        snprintf(tail, sizeof tail, "/data/p%u", i % 4u);
+        made = hle_fixture_path(path, sizeof path, base, tail) && hle_make_directory(path);
+        snprintf(tail, sizeof tail, "/data/p%u/f%03u.to", i % 4u, i);
+        snprintf(body, sizeof body, "loose-%03u", i);
+        made = made && hle_fixture_path(path, sizeof path, base, tail) && hle_loose_write(path, body);
+    }
+    expect(made, "the many-file loose tree was created");
+    static const struct { int threads, no_helpers; const char *name; } modes[] = {
+        { 4, 0, "4 threads" }, { 1, 0, "one at a time" }, { 4, 1, "4 threads, no helper started" },
+    };
+    for (size_t m = 0; made && m < sizeof modes / sizeof modes[0]; m++) {
+        char what[160];
+        prewarm_env_restore();
+        hle_test_setenv("SR_DATAROOT", base);
+        sr_hle_test_data_reset(0);
+        sr_hle_test_data_archive_open_pace(3);
+        sr_hle_test_data_archive_open_threads(modes[m].threads, 0);
+        sr_hle_test_data_archive_open_faults(modes[m].no_helpers);
+        snprintf(what, sizeof what, "%s: a loose tree of 64 files reaches READY", modes[m].name);
+        expect(sr_host_data_prepare() == SR_DATA_TEST_STATE_READY &&
+                   sr_hle_test_data_entry_count() == LOOSE_FILES, what);
+        snprintf(what, sizeof what, "%s: each loose file is opened once", modes[m].name);
+        expect(sr_hle_test_data_scan_probes() == LOOSE_FILES, what);
+#ifdef _WIN32
+        bool parallel = modes[m].threads > 1 && !modes[m].no_helpers;
+        snprintf(what, sizeof what, "%s: the walk's opens overlap only with helpers", modes[m].name);
+        expect(parallel ? sr_hle_test_data_archive_opens_peak() >= 2
+                        : sr_hle_test_data_archive_opens_peak() == 1, what);
+#endif
+        snprintf(what, sizeof what, "%s: the first and last loose files are served", modes[m].name);
+        expect(hle_archive_route_file_matches("disc0:/PSP_GAME/USRDIR/data/p0/f000.to", "loose-000") &&
+                   hle_archive_route_file_matches("disc0:/PSP_GAME/USRDIR/data/p3/f063.to",
+                                                  "loose-063"), what);
+    }
+#ifdef _WIN32
+    /* A file another program holds without sharing cannot be opened. */
+    if (made && hle_fixture_path(path, sizeof path, base, "/data/p1/f033.to")) {
+        HANDLE held = CreateFileA(path, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+        expect(held != INVALID_HANDLE_VALUE, "one loose file is held without sharing");
+        sr_hle_test_data_reset(0);
+        sr_hle_test_data_archive_open_threads(4, 0);
+        expect(sr_host_data_prepare() == SR_DATA_TEST_STATE_FAILED,
+               "one loose file among 64 that cannot be opened refuses the whole index");
+        if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
+    }
+#endif
+    prewarm_env_restore();
+    sr_hle_test_data_reset(0);
+    for (unsigned i = 0; base[0] && i < LOOSE_FILES; i++) {
+        char tail[40];
+        snprintf(tail, sizeof tail, "/data/p%u/f%03u.to", i % 4u, i);
+        if (hle_fixture_path(path, sizeof path, base, tail)) nk_remove_utf8(path);
+    }
+    static const char *const dirs[] = { "/data/p0", "/data/p1", "/data/p2", "/data/p3", "/data", "" };
+    for (size_t i = 0; base[0] && i < sizeof dirs / sizeof dirs[0]; i++)
+        if (hle_fixture_path(path, sizeof path, base, dirs[i])) rmdir(path);
+}
+
 /* 2d. A directory that vanishes between archive discovery pushing it and opening it (a
  * concurrent delete) is skipped, and the walk goes on: the archives in the directories
  * still on the stack are mounted. The test seam removes whichever of the two archive
@@ -84152,6 +84221,7 @@ static int hle_selftest_main(int argc, char **argv) {
 
     if (argc > 1 && strcmp(argv[1], "--parallel-archive-discovery") == 0) {
         test_archive_discovery_parallel_open_keeps_order();
+    test_loose_walk_checks_files_side_by_side();
         fprintf(stderr, "parallel-archive-discovery: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
         return s_failures ? 1 : 0;
@@ -84804,6 +84874,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_disc_route_serves_archive_and_loose_content_in_one_namespace();
     test_archive_discovery_skips_unpack_folders_only();
     test_archive_discovery_parallel_open_keeps_order();
+    test_loose_walk_checks_files_side_by_side();
     test_archive_discovery_walks_past_a_vanished_directory();
     test_primary_extracted_archive_duplicates_match_main();
     test_direct_xb_read_precedence_and_listing();

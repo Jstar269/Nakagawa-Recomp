@@ -1137,6 +1137,19 @@ long nk_platform_local_pipe_read(NkLocalPipe *pipe, void *buf, size_t cap);
 /* Close it; safe on a zeroed or closed pipe. */
 void nk_platform_local_pipe_close(NkLocalPipe *pipe);
 
+/* Opening many files side by side. Microsoft Defender scans a file it holds no current verdict for
+   when the file is opened, about 10 ms each on an NVMe SSD, and scans of different files run at the
+   same time (#4813, #4820).
+   nk_platform_file_open_threads: how many threads, at most `most`, to open `count` files on; 1 where
+   more threads save nothing (few files, one processor, or not Win32).
+   nk_platform_run_slots: calls run(ctx, slot) once for each slot below count and returns when every
+   call has ended. With threads above 1 on Win32 the calls overlap, on that many threads, this one
+   included; fewer when a thread cannot start. Elsewhere they run in turn on this thread. Returns the
+   threads it started. */
+size_t nk_platform_file_open_threads(size_t count, size_t most);
+size_t nk_platform_run_slots(size_t count, size_t threads, void (*run)(void *ctx, size_t slot),
+                             void *ctx);
+
 /* The OS error code of the last failed nk_platform or nk_*_utf8 file call on this thread:
    GetLastError() on Win32, errno on POSIX. Read it straight after the failing call. */
 int nk_platform_last_os_error(void);
