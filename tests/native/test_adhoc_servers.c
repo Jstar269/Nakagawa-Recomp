@@ -52,6 +52,8 @@ typedef struct {
     size_t size;
     bool reachable;
     const char *refused;     /* with reachable false: why nothing was sent, or NULL */
+    int http_status;         /* with reachable false: the HTTP error the host answered with, or 0 */
+    const char *failure;     /* with reachable false: the client's own reason, or NULL */
     bool has_content_length;
     uint64_t declared_length;
     bool fail_read;
@@ -90,6 +92,8 @@ static bool fake_open(void *context, const char *url, const char *allowed_hosts,
     snprintf(net->hosts, sizeof(net->hosts), "%s", allowed_hosts);
     if (!net->answer.reachable) {
         response->refused = net->answer.refused;
+        response->http_status = net->answer.http_status;
+        response->failure = net->answer.failure;
         return false;
     }
     net->offset = 0u;
@@ -181,33 +185,51 @@ static void test_fetch_refusals(void) {
     FakeNet net = net_with(k_two, sizeof(k_two) - 1u);
     net.answer.reachable = false;
     CHECK(nk_adhoc_list_fetch(fake_open, &net, true, &list, sink, &log) == NK_ADHOC_LIST_UNREACHABLE &&
-              logged(&log, "did not answer"),
+              logged(&log, "the request to " NK_ADHOC_LIST_HOST " failed"),
           "an unreachable list host is a named state");
     {
         /* #5446: a transport with no libcurl to use sends nothing, so the picker says what is wrong
-           on this device and never blames the list's host. Any other failure keeps that sentence. */
+           on this device and never blames the list's host. #5451: every other failure has one
+           sentence that is true for each, and the log line says which it was. */
+        static const char kNotDownloaded[] =
+            "Live list unavailable: the list couldn't be downloaded.";
         static const struct {
             const char *refused;
+            int http_status;
+            const char *failure;
             NkAdhocListStatus status;
             const char *said;
+            const char *line; /* the end of the one log line */
         } cases[] = {
-            {PACKAGE_HTTP_REFUSED_NO_CLIENT, NK_ADHOC_LIST_NO_CLIENT,
+            {PACKAGE_HTTP_REFUSED_NO_CLIENT, 0, NULL, NK_ADHOC_LIST_NO_CLIENT,
              "Live list unavailable: Nakagawa couldn't load this device's libcurl. Install it from "
-             "your system's packages, then restart Nakagawa."},
-            {PACKAGE_HTTP_REFUSED_LOCAL_CURL, NK_ADHOC_LIST_LOCAL_CURL,
+             "your system's packages, then restart Nakagawa.",
+             "nothing was sent: " PACKAGE_HTTP_REFUSED_NO_CLIENT},
+            {PACKAGE_HTTP_REFUSED_LOCAL_CURL, 0, NULL, NK_ADHOC_LIST_LOCAL_CURL,
              "Live list unavailable: a libcurl file is beside the Nakagawa executable. Remove it, "
-             "then restart Nakagawa."},
-            {"refused: another reason", NK_ADHOC_LIST_UNREACHABLE,
-             "Live list unavailable: the list server did not answer."},
-            {NULL, NK_ADHOC_LIST_UNREACHABLE,
-             "Live list unavailable: the list server did not answer."},
+             "then restart Nakagawa.",
+             "nothing was sent: " PACKAGE_HTTP_REFUSED_LOCAL_CURL},
+            {"refused: another reason", 0, NULL, NK_ADHOC_LIST_UNREACHABLE, kNotDownloaded,
+             "nothing was sent: refused: another reason"},
+            {NULL, 404, NULL, NK_ADHOC_LIST_UNREACHABLE, kNotDownloaded,
+             ": " NK_ADHOC_LIST_HOST " answered HTTP 404"},
+            {NULL, 500, NULL, NK_ADHOC_LIST_UNREACHABLE, kNotDownloaded,
+             ": " NK_ADHOC_LIST_HOST " answered HTTP 500"},
+            {NULL, 0, "SSL certificate problem: certificate has expired", NK_ADHOC_LIST_UNREACHABLE,
+             kNotDownloaded,
+             ": the request to " NK_ADHOC_LIST_HOST
+             " failed: SSL certificate problem: certificate has expired"},
+            {NULL, 0, NULL, NK_ADHOC_LIST_UNREACHABLE, kNotDownloaded,
+             ": the request to " NK_ADHOC_LIST_HOST " failed"},
         };
         for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++) {
-            const bool sent = cases[i].status == NK_ADHOC_LIST_UNREACHABLE;
             LogSink said = {0};
+            size_t line_len, end_len = strlen(cases[i].line);
             net = net_with(k_two, sizeof(k_two) - 1u);
             net.answer.reachable = false;
             net.answer.refused = cases[i].refused;
+            net.answer.http_status = cases[i].http_status;
+            net.answer.failure = cases[i].failure;
             memset(&list, 0x5a, sizeof(list)); /* a refusal must clear it */
             const NkAdhocListStatus got =
                 nk_adhoc_list_fetch(fake_open, &net, true, &list, sink, &said);
@@ -217,11 +239,11 @@ static void test_fetch_refusals(void) {
                   (int)cases[i].status, list.count);
             CHECK(strcmp(text, cases[i].said) == 0, "refusal %zu: the picker says \"%s\"", i, text);
             CHECK(strlen(text) < 160u, "refusal %zu: the sentence fits the player's buffer", i);
-            CHECK(said.count == 1u && logged(&said, NK_ADHOC_LIST_HOST) == sent &&
-                      logged(&said, "nothing was sent") == !sent &&
-                      (sent || logged(&said, cases[i].refused)),
-                  "refusal %zu: the log names the host only when it was asked, else the reason: %s", i,
-                  said.lines[0]);
+            line_len = strlen(said.lines[0]);
+            CHECK(said.count == 1u && line_len > end_len &&
+                      strcmp(said.lines[0] + line_len - end_len, cases[i].line) == 0,
+                  "refusal %zu: the log says what happened: \"%s\" (wanted \"...%s\")", i,
+                  said.lines[0], cases[i].line);
         }
     }
     net = net_with(k_two, sizeof(k_two) - 1u);
@@ -718,7 +740,8 @@ static void test_route_over_loopback(void) {
        sentence it shows. */
     {
         static const char kElsewhere[] = "https://relays.evil.example/adhoc-servers.json";
-        static const char kUnreachable[] = "Live list unavailable: the list server did not answer.";
+        static const char kNotDownloaded[] =
+            "Live list unavailable: the list couldn't be downloaded.";
         static const char kUnreadable[] = "Live list refused: it can't be read.";
         static const char kTooLarge[] = "Live list refused: the list is too large.";
         static const char kElsewhereSaid[] = "Live list refused: it was sent from another host.";
@@ -742,7 +765,7 @@ static void test_route_over_loopback(void) {
             size_t requests;
             const char *said;
         } cases[] = {
-            {"host unreachable", good, 1u, false, NK_ADHOC_LIST_UNREACHABLE, 0u, kUnreachable},
+            {"host unreachable", good, 1u, false, NK_ADHOC_LIST_UNREACHABLE, 0u, kNotDownloaded},
             {"answer cut short", cut, 1u, true, NK_ADHOC_LIST_MALFORMED, 1u, kUnreadable},
             {"a page labelled as a list", page_as_list, 1u, true, NK_ADHOC_LIST_MALFORMED, 1u,
              kUnreadable},
@@ -752,7 +775,7 @@ static void test_route_over_loopback(void) {
                other host, which the list refuses, and no request goes there. */
             {"redirect to another host", elsewhere, 2u, true, NK_ADHOC_LIST_REDIRECT_REFUSED, 1u,
              kElsewhereSaid},
-            {"no such file", gone, 1u, true, NK_ADHOC_LIST_UNREACHABLE, 1u, kUnreachable},
+            {"no such file", gone, 1u, true, NK_ADHOC_LIST_UNREACHABLE, 1u, kNotDownloaded},
         };
         memset(too_big, ' ', sizeof(too_big));
         for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -778,6 +801,9 @@ static void test_route_over_loopback(void) {
             }
             lb_finish(&srv);
         }
+        /* The last answer was the 404: the log has its status (#5451). */
+        CHECK(log.count > 0u && strstr(log.lines[log.count - 1u], "answered HTTP 404") != NULL,
+              "the log gives the HTTP status: %s", log.count ? log.lines[log.count - 1u] : "");
     }
 }
 
