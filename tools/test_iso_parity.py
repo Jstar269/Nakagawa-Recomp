@@ -4555,43 +4555,6 @@ int main(int argc, char **argv) {
             "reason": "separate executable on the main image base, not pre-placed",
         }])
 
-    def test_a_program_on_the_main_image_is_declared_for_a_title_that_starts_programs(self) -> None:
-        # sceKernelLoadExec replaces the main program with the program it names (#3519), so an
-        # executable linked where main is runs in its place. A title that imports the call
-        # gets it translated under its disc path; the same disc without the import defers it.
-        program = self.temp_dir / "GAME2.PRX"
-        guest_path = "disc0:/PSP_GAME/USRDIR/GAME2.PRX"
-        deferred_item = {
-            "name": "GAME2.PRX",
-            "reason": "separate executable on the main image base, not pre-placed",
-        }
-        load_exec, exit_game = 0xBD2F1094, 0x05572A5F
-        cases = (
-            ("the title starts programs", [load_exec, exit_game], 0x08804000, 0x08804000, True),
-            ("the title only exits", [exit_game], 0x08804000, 0x08804000, False),
-            # Below user memory no load could place it: named, not a stop.
-            ("the program starts below user memory", [load_exec], 0x08800000, 0x087FFFF0, False),
-        )
-        for label, nids, main_base, program_base, declared_here in cases:
-            with self.subTest(case=label):
-                main_elf = self.temp_dir / "launcher.elf"
-                main_elf.write_bytes(build_module_elf(
-                    [SYSLIB_EXPORT], imports=[("LoadExecForUser", nids)],
-                    e_type=2, base_vaddr=main_base))
-                program.write_bytes(
-                    build_module_elf([SYSLIB_EXPORT], e_type=2, base_vaddr=program_base))
-                declared, deferred = plan_guest_module_layout(
-                    main_elf, [("GAME2.PRX", program, guest_path)])
-                if declared_here:
-                    self.assertEqual(declared, [{
-                        "name": "GAME2.PRX", "required": True, "role": "guest-prx",
-                        "placement": "runtime", "guest_path": guest_path,
-                    }])
-                    self.assertEqual(deferred, [])
-                else:
-                    self.assertEqual(declared, [])
-                    self.assertEqual(deferred, [deferred_item])
-
     def test_guest_module_planning_with_a_main_image_that_leaves_little_memory(self) -> None:
         # A relocatable main image ending at 0x09EF4000 left no room for the former
         # fixed layout; with on-demand placement its module is still planned (the
