@@ -641,8 +641,12 @@ def _pspautotests_selftests(word: int, op: int, size: object) -> list[str]:
     not an evidence row of docs/HARDWARE_ORACLE.md, so tools/verification_ledger.py does not count
     them as hardware-measured): vdet.p/.t/.q, vsbn.s, vt5551.q/vt5650.q, the vc2i/vuc2i words
     with .q size bits and the words recorded under a prefix."""
-    if word in _prefix_recorded_words():
-        return ["vfpu-interp-selftest:check_pspautotests_prefixes"]
+    prefixed = ["vfpu-interp-selftest:check_pspautotests_prefixes"] if word in _prefix_recorded_words() else []
+    return prefixed + _pspautotests_form_selftests(word, op, size)
+
+
+def _pspautotests_form_selftests(word: int, op: int, size: object) -> list[str]:
+    """The checks _pspautotests_selftests credits by form."""
     sub3, jump, sel = (word >> 23) & 7, (word >> 21) & 0x1F, (word >> 16) & 0x1F
     if (op, sub3) == (0x19, 6) and size in {2, 3, 4}:
         return ["vfpu-interp-selftest:check_pspautotests_vdet"]
