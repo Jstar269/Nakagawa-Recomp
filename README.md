@@ -57,7 +57,7 @@ Nakagawa is a work in progress, and you bring your own game.
 
 **[Download the latest release](https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.1.0)**: one ZIP for
 Windows 11 (64-bit) with a Vulkan graphics card, build tools included
-([system requirements](docs/SETUP.md#system-requirements)).
+([system requirements](docs/SETUP.md#system-requirements)). The release page also has an installer.
 
 1. Extract the ZIP and start `bin\nakagawa_player.exe`.
 2. Drag in a disc image of a game you own: an `.iso`, `.cso`, `.zso` or `.chd`, or the `EBOOT.PBP` of a PSN release

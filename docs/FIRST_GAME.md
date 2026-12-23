@@ -29,6 +29,8 @@ To import your own later, open **Settings**, then **PSP fonts**.
 
 ## 2. Download and check the ZIP
 
+This guide uses the ZIP. If you prefer the installer, [check it first](RELEASE_NOTES_v0.1.0.md#checking-your-download).
+
 1. Open the [Releases page](https://github.com/Jstar269/Nakagawa-Recomp/releases) and the **v0.1.0** release.
 2. Download `nakagawa-recomp-0.1.0-windows-x64.zip` and `nakagawa-recomp-0.1.0-windows-x64.zip.sha256`, and keep them
    in one folder. The `nakagawa-recomp-<version>-prerequisite-sources.zip` file (the sources of the build tools the
