@@ -1500,6 +1500,25 @@ static void test_download(void) {
         assert(!nk_platform_file_exists(partial));
     }
 
+    /* #5411: a folder stands where the ZIP's .part file belongs, so the download cannot be
+       saved. The shared download's DISK_WRITE_FAILED shows the updater's own save card, not
+       the build tools sentence that comes with it. */
+    {
+        char partial[NATIVE_TEST_PATH_MAX + 200];
+        snprintf(partial, sizeof(partial), "%s.part", expected_zip);
+        assert(nk_platform_mkdir_p(partial));
+        memset(&net, 0, sizeof(net));
+        add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
+        add_answer(&net, release.signature_url, good_sig, strlen(good_sig));
+        add_answer(&net, release.signature_pq_url, good_sig2, strlen(good_sig2));
+        add_answer(&net, release.zip_url, "hello", 5);
+        assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
+                                   zip, sizeof(zip), NULL, &error));
+        assert(strcmp(error.code, "UPDATE_SAVE_FAILED") == 0 && net.request_count == 4);
+        assert(strstr(error.message, "build tools") == NULL);
+        assert(nk_platform_remove_empty_dir(partial));
+    }
+
     /* The checksum file redirected off GitHub: stop before the signature. */
     memset(&net, 0, sizeof(net));
     add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
@@ -3648,17 +3667,18 @@ static void test_install_unpack_failures(void) {
     assert(!nk_update_install(archive, target, log_path, NULL, &error));
     assert(strcmp(error.code, "UPDATE_UNPACK_FAILED") == 0);
     assert(strstr(error.message, "stopped with code") != NULL);
+    assert(strstr(error.message, "Couldn't unpack the new version (Windows' archive tool ") == error.message);
     assert(strstr(error.message, log_path) != NULL);
-    assert(strstr(error.message, "Unpack the ZIP yourself.") != NULL);
+    assert(strstr(error.message, "You can also unpack the ZIP yourself.") != NULL);
     assert(nk_platform_file_exists(log_path));
     assert(nk_platform_path_missing(target));
 
     assert(!nk_update_install(archive, target, NULL, NULL, &error));
     assert(strcmp(error.code, "UPDATE_UNPACK_FAILED") == 0);
     assert(strstr(error.message, "stopped with code") != NULL);
-    assert(strstr(error.message, "output") == NULL);
+    assert(strstr(error.message, "details") == NULL);
     assert(strstr(error.message, "logs folder") == NULL);
-    assert(strstr(error.message, "Unpack the ZIP yourself.") != NULL);
+    assert(strstr(error.message, "). You can also unpack the ZIP yourself.") != NULL);
     assert(nk_platform_path_missing(target));
 
     /* Unpacked whole, but without the player the release lists. */

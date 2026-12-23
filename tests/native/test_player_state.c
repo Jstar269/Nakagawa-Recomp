@@ -4928,6 +4928,19 @@ static void test_platform_seam_answers_for_this_host(void) {
                  nk_platform_process_id());
         assert(nk_rename_utf8(missing, SR_SELFTEST_BUILD_ROOT "/platform-seam-target") != 0);
         assert(nk_platform_last_os_error() != 0);
+
+        /* So does a failed C stream call, and neither is a full disk or a long path. */
+        char reason[160];
+        nk_platform_clear_stream_error();
+        assert(nk_platform_last_stream_error() == 0);
+        assert(nk_fopen_utf8(missing, "rb") == NULL);
+        int stream_error = nk_platform_last_stream_error();
+        assert(stream_error != 0);
+        assert(nk_platform_describe_os_error(stream_error, reason, sizeof(reason)));
+        assert(!nk_platform_os_error_is_disk_full(stream_error));
+        assert(!nk_platform_os_error_is_path_too_long(stream_error));
+        assert(!nk_platform_os_error_is_disk_full(0));
+        assert(!nk_platform_os_error_is_path_too_long(0));
     }
 
     /* A system font, when the backend finds one, is a file that opens. */
@@ -12366,7 +12379,11 @@ static void test_download_cancel_question(void) {
     assert(package_builder_bootstrap_python_start(worker, &python, blocker));
     app->prerequisite_job_started = true;
     assert(WaitForSingleObject(worker->thread_handle, 30000) == WAIT_OBJECT_0);
-    assert(worker->done && !worker->succeeded && !strcmp(worker->error_code, "DISK_FULL"));
+    assert(worker->done && !worker->succeeded && !strcmp(worker->error_code, "DISK_WRITE_FAILED"));
+    /* #5411: the system's own reason, and no guess at a full disk. */
+    assert(!strncmp(worker->error_message,
+                    "Nakagawa couldn't make a folder for the build tools: ", 53));
+    assert(!strstr(worker->error_message, "disk space"));
     player_app_answer_cancel_job(app, true);
     assert(!app->asking_cancel && !app->prerequisites.cancel_requested);
     assert(app->prerequisites.phase == PLAYER_PREREQ_BOOTSTRAP && app->prerequisite_job_started);
@@ -12374,7 +12391,8 @@ static void test_download_cancel_question(void) {
     app->prerequisite_job_started = false;
     player_app_prereq_fail(app, worker->error_code, worker->error_message);
     assert(app->prerequisites.phase == PLAYER_PREREQ_FAILED && app->active_view == VIEW_ERROR);
-    assert(!strcmp(app->last_error.error_code, "DISK_FULL"));
+    assert(!strcmp(app->last_error.error_code, "DISK_WRITE_FAILED"));
+    assert(!strcmp(player_error_badge(&app->last_error), "Install failed"));
     assert(!strcmp(app->last_error.recovery_action_label, "Retry download"));
 
     /* A published success must also survive to start the remaining downloads. */
@@ -41607,6 +41625,36 @@ int main(int argc, char **argv) {
             assert(strcmp(player_error_badge(&capp->last_error), "Build not started") == 0);
             assert(native_test_remove_tree(data_root));
             printf("[PLAYER_STATE_TEST] a build tools download that cannot start names the install PASS\n");
+        }
+
+        /* #5411: the build tools folder cannot be made because a file stands in its place, or
+           because its path is too long. Neither card may say the disk is full. Failing before:
+           both had the badge "Disk full". */
+        {
+            char cli[NK_MAX_PATH];
+            char data_root[NK_MAX_PATH];
+            assert(package_builder_find_cli(capp->install_root, cli, sizeof(cli)));
+            snprintf(data_root, sizeof(data_root), "%s%cprereq-folder-blocked-5411",
+                     native_test_get_root(), nk_platform_path_separator());
+            write_text_file(data_root, "fixture");
+            assert(player_app_prereq_begin(capp, 0, false, true));
+            player_app_prereq_accept(capp, false);
+            assert(!player_app_prereq_start_fetch(capp, "no-such-python", cli, data_root, ""));
+            assert(capp->active_view == VIEW_ERROR);
+            assert(strcmp(capp->last_error.error_code, "DISK_WRITE_FAILED") == 0);
+            assert(strcmp(player_error_badge(&capp->last_error), "Install failed") == 0);
+            assert(strstr(capp->last_error.message, "disk space") == NULL);
+            assert(strcmp(capp->last_error.recovery_action_label, "Retry download") == 0);
+            assert(remove(data_root) == 0);
+
+            memset(data_root, 'x', sizeof(data_root) - 1u);
+            data_root[sizeof(data_root) - 1u] = '\0';
+            player_app_prereq_retry(capp);
+            player_app_prereq_accept(capp, false);
+            assert(!player_app_prereq_start_fetch(capp, "no-such-python", cli, data_root, ""));
+            assert(strcmp(capp->last_error.error_code, "PATH_TOO_LONG") == 0);
+            assert(strcmp(player_error_badge(&capp->last_error), "Path too long") == 0);
+            assert(strstr(capp->last_error.message, "disk space") == NULL);
         }
 
         /* Restore the process environment before any later probe. */
