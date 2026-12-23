@@ -3861,8 +3861,11 @@ def _package_preflight(st):
     if keyed is None:
         raise PackageBuildError(f"ISO identity {metadata.disc_id} no longer matches library entry {disc_id}.")
     metadata = keyed
-    _disc_check(iso_path, user_root, metadata.disc_id,
-                lambda line: reporter.log_output(line + "\n", sys.stderr))
+    try:
+        _disc_check(iso_path, user_root, metadata.disc_id,
+                    lambda line: reporter.log_output(line + "\n", sys.stderr), renew=True)
+    except decrypt_tool.StaleDecryptedCopyError as exc:
+        raise PackageBuildError(str(exc)) from exc
     if metadata.qualification_error and not register_local_identity:
         raise PackageBuildError(
             metadata.qualification_error +
@@ -7409,7 +7412,7 @@ def _bringup_expand_disc(st):
 
 
 def _disc_check(iso_path: Path, user_root: Path, disc_id: str,
-                say: Callable[[str], None] | None = None) -> None:
+                say: Callable[[str], None] | None = None, *, renew: bool = False) -> None:
     """Run the player's disc check here, as every route that reads the disc's program does (#5127).
 
     The disc's own encrypted program and modules are decrypted by the project's one
@@ -7419,7 +7422,13 @@ def _disc_check(iso_path: Path, user_root: Path, disc_id: str,
     own included, is kept, and the tool is built only when a file has to be decrypted.
     This route decides nothing about a file: one the boundary refuses stays encrypted and
     is named here, and the route then stops at its own boundary for that file.
+
+    ``renew`` is for a route that builds: copies decrypted from another disc with the same ID
+    are made again from this one (#5583). One that can't be replaced raises
+    ``StaleDecryptedCopyError``, so the build never uses it.
     """
+    if renew:
+        decrypt_tool.renew_decrypted_copies(iso_path, user_root, disc_id)
     if say is None:
         say = print  # looked up now, so a caller that captures print sees these lines
     try:
@@ -7468,7 +7477,11 @@ def _bringup_inspect(st):
         metadata = metadata_for_new_library_record(
             metadata, _bringup_library_records(user_root), registry
         )
-        _disc_check(iso_path, user_root, metadata.disc_id)
+        try:
+            _disc_check(iso_path, user_root, metadata.disc_id, renew=True)
+        except decrypt_tool.StaleDecryptedCopyError as exc:
+            print(exc, file=sys.stderr)
+            raise
         preflight = inspect_compatibility_preflight(
             iso_path, metadata=metadata, runtime_root=user_root
         )
