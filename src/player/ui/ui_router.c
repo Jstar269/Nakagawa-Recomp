@@ -45,7 +45,7 @@ static bool nk_ui_router_known(PlayerUiRoute route) {
            route == PLAYER_UI_ROUTE_SAVES || route == PLAYER_UI_ROUTE_STEAM ||
            route == PLAYER_UI_ROUTE_QUEUE || route == PLAYER_UI_ROUTE_LOVE_ALL ||
            route == PLAYER_UI_ROUTE_CHEATS || route == PLAYER_UI_ROUTE_ANDROID ||
-           route == PLAYER_UI_ROUTE_LEAVE;
+           route == PLAYER_UI_ROUTE_LEAVE || route == PLAYER_UI_ROUTE_ADD_BUILD;
 }
 
 bool nk_ui_router_replace(NkUiRouter *router, PlayerUiRoute route) {
