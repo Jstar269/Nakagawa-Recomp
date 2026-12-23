@@ -488,6 +488,13 @@ static bool nk_ui_ttf_need_text(NkUiTtf *ttf, const NkUiTtfInstance *instance,
     return read;
 }
 
+/* Whether a font could be opened at this size later when it cannot now: it is registered, the
+   size is one it can have, and its file was not refused for good (nk_ui_ttf_read_deferred). */
+static bool nk_ui_ttf_may_open(const NkUiTtf *ttf, int font, int px) {
+    return font >= 0 && font < NK_UI_TTF_MAX_FONTS && ttf->files[font].used &&
+           !ttf->files[font].deferred_failed && px >= 1 && px <= NK_UI_TTF_MAX_PX;
+}
+
 static int nk_ui_ttf_shape(void *user, int font, int px, const char *text, size_t length,
                            NkUiGlyph *out, int max) {
     NkUiTtf *ttf = (NkUiTtf *)user;
@@ -496,6 +503,7 @@ static int nk_ui_ttf_shape(void *user, int font, int px, const char *text, size_
     int count = 0;
     int i;
     int total_width = 0;
+    bool laid;
     size_t counted_to = 0u; /* text[0, counted_to) holds `counted` characters */
     uint32_t counted = 0u;
     if (ttf == NULL || text == NULL || out == NULL || max <= 0 || length == 0 ||
@@ -507,15 +515,16 @@ static int nk_ui_ttf_shape(void *user, int font, int px, const char *text, size_
         instance = nk_ui_ttf_instance(ttf, font, px);
     }
     if (instance == NULL) {
-        return 0;
+        return nk_ui_ttf_may_open(ttf, font, px) ? -1 : 0;
     }
     ttf->op_count = 0;
     laid_out = ttf->api.TTF_CreateText(&ttf->engine, instance->face[0], text, length);
     if (laid_out == NULL) {
-        return 0;
+        return -1;
     }
     /* UpdateText lays the text out and calls nk_ui_ttf_engine_create. */
-    if (ttf->api.TTF_UpdateText(laid_out)) {
+    laid = ttf->api.TTF_UpdateText(laid_out);
+    if (laid) {
         total_width = laid_out->internal != NULL ? laid_out->internal->w : 0;
     } else {
         ttf->op_count = 0;
@@ -562,7 +571,7 @@ static int nk_ui_ttf_shape(void *user, int font, int px, const char *text, size_
         out[i].advance_x = next > out[i].x ? next - out[i].x : 0.0f;
     }
     ttf->api.TTF_DestroyText(laid_out);
-    return count;
+    return laid ? count : -1;
 }
 
 static bool nk_ui_ttf_raster(void *user, int font, int px, uint32_t glyph,
@@ -587,11 +596,12 @@ static bool nk_ui_ttf_raster(void *user, int font, int px, uint32_t glyph,
     }
     image = ttf->api.TTF_GetGlyphImageForIndex(instance->face[depth],
                                                glyph & 0x00FFFFFFu, &type);
-    if (image == NULL || image->w <= 0 || image->h <= 0) {
-        if (image != NULL) {
-            SDL_DestroySurface(image);
-        }
+    if (image == NULL) {
         return false;
+    }
+    if (image->w <= 0 || image->h <= 0) {
+        SDL_DestroySurface(image);
+        return true; /* a blank glyph */
     }
     if (image->format != SDL_PIXELFORMAT_ARGB8888) {
         argb = SDL_ConvertSurface(image, SDL_PIXELFORMAT_ARGB8888);

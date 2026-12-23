@@ -2060,7 +2060,7 @@ static bool g_shape_fails;
 
 static int failing_shape(void *user, int font, int px, const char *s, size_t n, NkUiGlyph *out,
                          int max) {
-    return g_shape_fails ? 0 : overstating_shape(user, font, px, s, n, out, max);
+    return g_shape_fails ? -1 : overstating_shape(user, font, px, s, n, out, max);
 }
 
 static int test_a_text_left_out_is_tried_again(void) {
@@ -2090,6 +2090,158 @@ static int test_a_text_left_out_is_tried_again(void) {
     CHECK(stats.glyphs_drawn == 4u && stats.changes_px == 0u, "a page that is whole is kept");
     nk_ui_draw_buffer_destroy(&buffer);
     nk_ui_sdlr_destroy(backend);
+    target_close(&target);
+    return 1;
+}
+
+static int test_a_text_without_glyphs_is_drawn_once(void) {
+    /* Ideographic spaces and tabs lay out to no glyphs. Nothing failed, so the page is whole: the
+       same page draws nothing, and a page with one other box draws that box (#5507). */
+    static const char *const blanks[] = {"\xE3\x80\x80\xE3\x80\x80\xE3\x80\x80", " ", "\t"};
+    NkUiTextBackend text = nk_ui_ttf_backend(g_ttf);
+    size_t t;
+    for (t = 0; t < sizeof(blanks) / sizeof(blanks[0]); ++t) {
+        Target target;
+        NkUiSdlr *backend;
+        NkUiSdlrStats stats;
+        NkUiDrawBuffer buffer;
+        NkUiGlyph glyphs[8];
+        int page;
+        CHECK(text.shape(text.user, 0, 16, blanks[t], strlen(blanks[t]), glyphs, 8) == 0,
+              "a blank text shapes to no glyphs, which is no failure");
+        memset(&buffer, 0, sizeof(buffer));
+        CHECK(target_open(&target, 400, 300), "open a render target");
+        backend = nk_ui_sdlr_create(target.renderer, &text);
+        CHECK(backend != NULL, "create the backend");
+        for (page = 0; page < 3; ++page) {
+            nk_ui_draw_buffer_reset(&buffer);
+            CHECK(nk_ui_draw_add_text(&buffer, (NkUiPixelRect){20, 20, 200, 44}, blanks[t],
+                                      strlen(blanks[t]), 0, 16, 0xFFFFFFFFu, 1u) &&
+                      nk_ui_draw_add_rect(&buffer, (NkUiRect){40.0f, 100.0f, 20.0f, 10.0f}, 1.0f,
+                                          0.0f, page == 2 ? 0xFF0000FFu : 0x00FF00FFu, 2u),
+                  "queue a blank text and a box");
+            CHECK(nk_ui_sdlr_render_changes(backend, &buffer.list), "draw the page");
+            nk_ui_sdlr_get_stats(backend, &stats);
+            if (page == 0) CHECK(stats.changes_px == 400u * 300u, "the first call draws everything");
+            if (page == 1) CHECK(stats.changes_px == 0u, "the same page draws nothing");
+            if (page == 2) CHECK(stats.changes_px == 22u * 12u, "another box draws only the box");
+        }
+        nk_ui_draw_buffer_destroy(&buffer);
+        nk_ui_sdlr_destroy(backend);
+        target_close(&target);
+    }
+    CHECK(text.shape(text.user, 0, 16, "A", 1, NULL, 8) == 0, "no room for glyphs is no failure");
+    return 1;
+}
+
+static bool g_raster_fails;
+static bool g_measure_fails;
+
+static bool failing_raster(void *user, int font, int px, uint32_t glyph, NkUiGlyphBitmap *out) {
+    return !g_raster_fails && square_raster(user, font, px, glyph, out);
+}
+
+static bool blank_raster(void *user, int font, int px, uint32_t glyph, NkUiGlyphBitmap *out) {
+    (void)user;
+    (void)font;
+    (void)px;
+    (void)glyph;
+    memset(out, 0, sizeof(*out));
+    return true;
+}
+
+static NkUiTextSize failing_measure(void *user, int font, int px, const char *s, size_t n) {
+    NkUiTextSize size = {0.0f, 8.0f, 8.0f};
+    (void)user;
+    (void)font;
+    (void)px;
+    (void)s;
+    if (!g_measure_fails) size.width = (float)n * 4.0f;
+    return size;
+}
+
+static int test_a_glyph_left_out_is_tried_again(void) {
+    /* A glyph that could not be drawn is no blank one: neither a kept target nor a full draw
+       remembers it. One that is blank is remembered, and leaves the page whole (#5507). */
+    NkUiTextBackend text;
+    Target target;
+    NkUiSdlr *backend;
+    NkUiSdlrStats stats;
+    NkUiDrawBuffer buffer;
+    int kept;
+    memset(&text, 0, sizeof(text));
+    text.shape = failing_shape;
+    text.raster = failing_raster;
+    memset(&buffer, 0, sizeof(buffer));
+    CHECK(target_open(&target, 64, 16), "open a render target");
+    CHECK(nk_ui_draw_add_text(&buffer, (NkUiPixelRect){0, 0, 64, 16}, "xxxx", 4, 0, 8, 0xFFFFFFFFu, 1u),
+          "queue a text");
+    for (kept = 0; kept < 2; ++kept) {
+        bool (*draw)(NkUiSdlr *, const NkUiDrawList *) =
+            kept ? nk_ui_sdlr_render_changes : nk_ui_sdlr_render;
+        backend = nk_ui_sdlr_create(target.renderer, &text);
+        CHECK(backend != NULL, "create the backend");
+        g_raster_fails = true;
+        CHECK(draw(backend, &buffer.list), "the frame is drawn without the glyphs");
+        g_raster_fails = false;
+        nk_ui_sdlr_get_stats(backend, &stats);
+        CHECK(stats.glyphs_drawn == 0u && stats.atlas_glyphs == 0u, "no glyph is taken for blank");
+        CHECK(draw(backend, &buffer.list), "draw the same page again");
+        nk_ui_sdlr_get_stats(backend, &stats);
+        CHECK(stats.glyphs_drawn == 4u, "the glyphs are there");
+        nk_ui_sdlr_destroy(backend);
+    }
+    text.raster = blank_raster;
+    backend = nk_ui_sdlr_create(target.renderer, &text);
+    CHECK(backend != NULL, "create the backend");
+    CHECK(nk_ui_sdlr_render_changes(backend, &buffer.list) &&
+              nk_ui_sdlr_render_changes(backend, &buffer.list), "draw a page of blank glyphs twice");
+    nk_ui_sdlr_get_stats(backend, &stats);
+    CHECK(stats.atlas_glyphs == 1u && stats.changes_px == 0u, "a blank glyph leaves the page whole");
+    nk_ui_draw_buffer_destroy(&buffer);
+    nk_ui_sdlr_destroy(backend);
+    target_close(&target);
+    return 1;
+}
+
+static int test_a_centered_text_waits_for_its_width(void) {
+    /* Without its width a centered text has no place: it is left out, never drawn half a text to
+       the right and kept there (#5507). One that is not centered needs no width. */
+    NkUiTextBackend text;
+    Target target;
+    NkUiSdlr *backend;
+    NkUiSdlrStats stats;
+    NkUiDrawBuffer buffer;
+    int centered;
+    memset(&text, 0, sizeof(text));
+    text.measure = failing_measure;
+    text.shape = failing_shape;
+    text.raster = square_raster;
+    memset(&buffer, 0, sizeof(buffer));
+    CHECK(target_open(&target, 64, 16), "open a render target");
+    for (centered = 0; centered < 2; ++centered) {
+        const NkUiPixelRect box = {0, 0, 64, 16};
+        nk_ui_draw_buffer_reset(&buffer);
+        CHECK(centered ? nk_ui_draw_add_text_centered(&buffer, box, "xxxx", 4, 0, 8, 0xFFFFFFFFu, 1u)
+                       : nk_ui_draw_add_text(&buffer, box, "xxxx", 4, 0, 8, 0xFFFFFFFFu, 1u),
+              "queue a text");
+        backend = nk_ui_sdlr_create(target.renderer, &text);
+        CHECK(backend != NULL, "create the backend");
+        g_measure_fails = true;
+        CHECK(nk_ui_sdlr_render_changes(backend, &buffer.list), "draw without a width");
+        g_measure_fails = false;
+        nk_ui_sdlr_get_stats(backend, &stats);
+        CHECK(stats.glyphs_drawn == (centered ? 0u : 4u), "only a centered text is left out");
+        CHECK(nk_ui_sdlr_render_changes(backend, &buffer.list), "draw the same page again");
+        nk_ui_sdlr_get_stats(backend, &stats);
+        CHECK(stats.glyphs_drawn == 4u, "the text is there");
+        CHECK(target_pixel(&target, centered ? 24 : 0, 10) == 0xFFFFFFFFu, "and in its place");
+        CHECK(nk_ui_sdlr_render_changes(backend, &buffer.list), "and once more");
+        nk_ui_sdlr_get_stats(backend, &stats);
+        CHECK(stats.changes_px == 0u, "a page that is whole is kept");
+        nk_ui_sdlr_destroy(backend);
+    }
+    nk_ui_draw_buffer_destroy(&buffer);
     target_close(&target);
     return 1;
 }
@@ -2345,6 +2497,9 @@ int main(void) {
     RUN(test_one_change_in_the_same_box_is_drawn);
     RUN(test_an_image_left_out_is_tried_again);
     RUN(test_a_text_left_out_is_tried_again);
+    RUN(test_a_text_without_glyphs_is_drawn_once);
+    RUN(test_a_glyph_left_out_is_tried_again);
+    RUN(test_a_centered_text_waits_for_its_width);
     RUN(test_changes_leave_the_pixels_of_a_whole_draw);
 #undef RUN
     nk_ui_ttf_destroy(g_ttf);

@@ -204,8 +204,11 @@ typedef struct {
     float advance_y;
 } NkUiGlyphBitmap;
 
-/* shape writes at most `max` glyphs to `out` and returns how many it wrote;
-   renderers draw no more than `max` whatever it returns. */
+/* measure returns a width of 0 for a text it could not measure, as for one that has none.
+   shape writes at most `max` glyphs to `out` and returns how many it wrote: 0 for a text that
+   has none, such as spaces, and a negative number for one it could not lay out now but may later
+   (no memory). Renderers draw no more than `max` whatever it returns. raster returns false for a
+   glyph it could not draw, and true with no pixels for a blank one. */
 typedef struct {
     void *user;
     NkUiTextSize (*measure)(void *user, int font, int px, const char *s, size_t n);
