@@ -1640,7 +1640,8 @@ const PlayerEnhancedPartInfo *player_enhanced_part(int part) {
 /* The Experimental parts (#5067): their rows carry the "Experimental" tag beside the name. A new
    Experimental part is added here, not named in its row's name or sentence. */
 bool player_enhanced_part_experimental(int part) {
-    return part == PLAYER_PART_LOAD || part == PLAYER_PART_TEXPACK;
+    return part == PLAYER_PART_LOAD || part == PLAYER_PART_TEXPACK ||
+           part == PLAYER_PART_LATENCY || part == PLAYER_PART_HDR;
 }
 
 /* The index of `value` in the part's list, or -1. */

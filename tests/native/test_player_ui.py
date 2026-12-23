@@ -7541,10 +7541,12 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_next_ui_enhanced_rows_say_when_a_session_found_no_support(self) -> None:
         """#2298, #2299: once a session reported that this display or driver cannot do HDR output or
-        Low latency, that part's row on the page says that it has no effect here, and the other
+        Low latency, that part's row on the page says that it has no effect, and the other
         part's row keeps its own sentence."""
-        own = {"latency": "Skips a frame when frames wait in line for the display. Needs VSync.",
-               "hdr": "Shows the game on an HDR display with white at this brightness. Colors stay as they are."}
+        own = {"latency": "Less delay between your button press and the picture. Needs VSync.",
+               "hdr": "Shows the game on an HDR display. The number sets how bright white is."}
+        no_effect = {"latency": "Has no effect with this graphics driver.",
+                     "hdr": "Has no effect: HDR is off or your display doesn't have it."}
         for option, part in (("low_latency", "latency"), ("hdr", "hdr")):
             for state in ("unavailable", "on"):
                 with self.subTest(option=option, state=state):
@@ -7558,7 +7560,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     if state == "on":
                         self.assertEqual(page[f"{part}_sentence"], own[part])
                     else:
-                        self.assertTrue(page[f"{part}_sentence"].startswith("Has no effect here: "), page)
+                        self.assertEqual(page[f"{part}_sentence"], no_effect[part])
 
     def test_next_ui_enhanced_options_group_every_part_in_visual_order(self) -> None:
         """Every part is on one of the six tabs, once. ENHANCED_GROUPS is the order as a person

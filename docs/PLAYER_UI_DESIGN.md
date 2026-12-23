@@ -900,16 +900,17 @@ GRAPHICS PRESET and PLAY MODE remain pinned above six category tabs: PICTURE, MO
 ADVANCED. L and R on a controller, or Q and E on a keyboard, switch tabs; clicking a tab selects it. The explicit
 part-group table covers every PlayerEnhancedPart once, with the existing part IDs, values and settings keys intact.
 PICTURE contains TEXTURE FILTERING; WIDESCREEN; SHARPER ENLARGING; TEXTURE PACK; FULL 32-BIT COLOUR; SUPERSAMPLING;
-SMOOTH FAR TEXTURES; TEXTURE SCALING; SMART 2D FILTER; 32-BIT DEPTH; CRISP SYSTEM TEXT. MOTION contains SMOOTH MOTION and the
-existing global FRAME PACING control. SOUND contains CLEAN PITCHED SOUND and UNCLIPPED SOUND. CONTROLS contains
+SMOOTH FAR TEXTURES; TEXTURE SCALING; SMART 2D FILTER; 32-BIT DEPTH; CRISP SYSTEM TEXT; HDR OUTPUT.
+MOTION contains SMOOTH MOTION, LOW LATENCY and the existing global FRAME PACING control.
+SOUND contains CLEAN PITCHED SOUND and UNCLIPPED SOUND. CONTROLS contains
 STICK DEAD ZONE. ON-SCREEN contains SPEED READOUT and GAME BADGE. ADVANCED contains FINER PATCHES, WIDER CULLING,
 LOADING SPEED, LATE PAD SAMPLING and SOFT SHADOWS. Loading speed offers Automatic, Short waits (Ace) and Off.
 Automatic works in Enhanced or Ace without an Ace package. Older game packages need rebuilding to use Automatic.
 Short waits requires Ace and a package with declared loading waits. On a game's page TEXTURE PACK FOLDER (EXPERIMENTAL) and, with a folder chosen,
 REMOVE TEXTURE PACK are the last rows of Picture.
 Each option has one focus stop and its name on the left, with an ACE ONLY tag where it applies. An Experimental
-option (LOADING SPEED and TEXTURE PACK, #5067) carries an EXPERIMENTAL tag the same way, and the panel repeats it. A library
-row with just On and Off uses the shared switch. A game also offers Library, so it keeps the value boxes.
+option (LOADING SPEED and TEXTURE PACK, #5067; LOW LATENCY and HDR OUTPUT) carries an EXPERIMENTAL tag the same way, and the
+panel repeats it. A library row with just On and Off uses the shared switch. A game also offers Library, so it keeps the value boxes.
 Other choices, including FSR 1 and Off, keep their 34 px boxes. The current choice uses the accent with
 `ink` text when on or chosen (16X, ON, FSR 1).
 A current OFF is never filled with the accent: it is marked by the raised box (`surface_high`) with a
@@ -1025,7 +1026,7 @@ its library parts as written, and an Enhanced session takes the preset's parts o
 on in the library launches with FSR 1 off; the page says `OFF (HIGH)`).
 LOW LATENCY (#2299) and HDR OUTPUT (#2298) are presentation parts too, and no preset sets them: they need a driver
 extension or an HDR display, and neither has been measured on a real display. When a session finds that this display or
-graphics driver cannot do one, its row's description says that it has no effect here (`player_display_part_sentence`)
+graphics driver cannot do one, its row's description says that it has no effect (`player_display_part_sentence`)
 until a session finds that it can; the choice stays as it is.
 The focused preset's detail panel also names device refusals from the latest launch. FSR 1 startup
 failures name the missing compute queue or failed startup; later image-limit or allocation failures

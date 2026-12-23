@@ -2980,7 +2980,7 @@ frame for it.
 - **Without the extensions.** The path is chosen by what the device lists and supports, both extensions and both
   features (`sdl3vk_pick_latency_path`). Without them frames are shown as before, one log line names what is missing,
   and `BOOT_EVENT phase=display_option option=low_latency state=unavailable` makes the part's row say that it has no
-  effect here, until a later session reports `state=on`.
+  effect, until a later session reports `state=on`.
 - **Measuring.** `SR_LOW_LATENCY=measure` counts the waiting frames and skips none, in any play mode: the "before"
   figure. The performance HUD's Queue row and a line at shutdown give the mean. The launcher passes `measure` on to an
   Enhanced or Ace game, whatever the part is set to; it still starts an Authentic one with `off`.
@@ -3012,11 +3012,13 @@ from 80 to 500, which acts only in a run whose `SR_ACE` line is on, so an Authen
   `VK_EXT_swapchain_colorspace` (`sdl3vk_pick_hdr10_pair`), and on Windows HDR must be on for the display the window is
   on (`hdr_system_on`). Every new swapchain is judged again. Otherwise, and when the pass or the swapchain cannot be made, the window is SDR as without
   the part, one log line says why, and `BOOT_EVENT phase=display_option option=hdr state=unavailable` makes the part's
-  row say that it has no effect here, until a later session reports `state=on`.
+  row say that it has no effect, until a later session reports `state=on`.
 - **What it never changes.** Guest memory, captures and recordings: they are read before the pass, and stay SDR.
 - **Limits.** scRGB swapchains are not used. A system HDR switch flipped while a game runs, or a window moved to another
   display, acts at the next swapchain, such as a window resize. On Windows, SDL knows another display's HDR as it was
-  when that display appeared: if it was switched after that and before the window moved there, the old state counts. SDL
+  when that display appeared: if it was switched after that and before the window moved there, the old state counts.
+  SDL reports a switch made after the move only when it changes the HDR values the window last had, so HDR turned off
+  on a display that took the window from an SDR one can be missed, and the next swapchain is then still HDR10. SDL
   also calls HDR off when the display's peak is not above the system's SDR white level, so a dim HDR display with the
   SDR brightness slider high stays SDR. The pass runs once per present at the window's size, and its GPU cost has not been measured.
   No HDR display has been tried: the evidence is the encoded texels, read back on a software Vulkan device.

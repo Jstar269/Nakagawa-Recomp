@@ -1766,8 +1766,8 @@ Anime4K stages and 0.75 ms with FSR 1 to 3811x2160 on an RTX 3080 (`anime4k-self
 
 ### Low latency (`SR_LOW_LATENCY`)
 
-In the player this is **Low latency** on Settings > Enhanced > Motion and on each game's page, off for a new library.
-With VSync on, a moment's hitch can leave finished frames waiting in line for the display, and every later frame is
+**Experimental.** In the player this is **Low latency** on Settings > Enhanced > Motion and on each game's page, off for a
+new library. With VSync on, a moment's hitch can leave finished frames waiting in line for the display, and every later frame is
 then shown a frame or more late. `SR_LOW_LATENCY=on` finds such a line and skips one frame for each that stays in it.
 It acts only in an Enhanced or Ace run, needs a graphics driver with `VK_KHR_present_id` and `VK_KHR_present_wait`,
 and changes nothing the game sees. Without them the log and the setting's row say that it has no effect. `off` is the
@@ -1782,8 +1782,8 @@ variable and turn **Low latency** on. The performance HUD (F3) shows the mean nu
 
 ### HDR output (`SR_HDR`)
 
-In the player this is **HDR output** on Settings > Enhanced > Picture and on each game's page, off for a new library.
-It shows the game's normal picture on an HDR display with white at a fixed brightness: **200 nits**, **300 nits** or
+**Experimental.** In the player this is **HDR output** on Settings > Enhanced > Picture and on each game's page, off for a
+new library. It shows the game's normal picture on an HDR display with white at a fixed brightness: **200 nits**, **300 nits** or
 **400 nits**. Nothing in the picture is brighter than that, and the pause menu and the in-game UI have the same white.
 `SR_HDR` takes any whole number from 80 to 500, or `off`, the default, and acts only in an Enhanced or Ace run.
 

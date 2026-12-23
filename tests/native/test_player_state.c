@@ -21880,10 +21880,11 @@ static void test_play_mode_settings(void) {
         assert(info->ace_only == (strncmp(info->sentence, "Ace only", 8) == 0));
         /* #5067 (owner decision): an Experimental part says so by the tag beside its row's name
            (player_enhanced_part_experimental), not in its name or at the start of its sentence.
-           Loading speed and the library's Texture pack switch are the Experimental parts; the
-           screen test's fixture tags the same two. */
+           Loading speed, the library's Texture pack switch, Low latency and HDR output are the
+           Experimental parts; the screen test's fixture tags the same four. */
         assert(player_enhanced_part_experimental(p) ==
-               (p == PLAYER_PART_LOAD || p == PLAYER_PART_TEXPACK));
+               (p == PLAYER_PART_LOAD || p == PLAYER_PART_TEXPACK || p == PLAYER_PART_LATENCY ||
+                p == PLAYER_PART_HDR));
         assert(strstr(info->name, "Experimental") == NULL &&
                strncmp(info->sentence, "Experimental", 12) != 0);
     }

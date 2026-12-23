@@ -311,17 +311,17 @@ readout and Game badge), and **Advanced** (Finer patches, Wider culling, Loading
 shadows). Each option is one row: move between rows with Up and Down, change the focused row's value with Left and
 Right, or click the value you want. A panel on the right gives the focused option's value, description and caveats.
 On a game's page, inherited values are shown as `Library (value)` in muted text and an override is highlighted.
-Ace-only options carry a tag; options that cannot apply as the page stands stay visible but dimmed, with the reason
-in the panel. A game's **Texture pack folder** and **Remove texture pack** rows are the last rows of Picture.
+Ace-only and Experimental options carry a tag; options that cannot apply as the page stands stay visible but dimmed,
+with the reason in the panel. A game's **Texture pack folder** and **Remove texture pack** rows are the last rows of Picture.
 
 **Widescreen** shows more of a game's 3D scene on a screen wider than 16:9. Objects a game skips off screen can pop
 in at the edges. With **Smooth motion** on, Widescreen is unavailable.
 
-**HDR output** shows a game's normal picture on an HDR display, with white at the brightness you choose. Turn HDR on in
-your system's display settings first; without it the option has no effect, and its panel says so after a game has run.
+**HDR output** (Experimental) shows a game's normal picture on an HDR display, with white at the brightness you
+choose. Turn HDR on in your system's display settings first; without it the option has no effect, and its panel says so after a game has run.
 
-**Low latency** skips a frame when finished frames stay in line for the display, so what you see follows your input
-sooner. It needs **VSync** and a graphics driver that tells when a frame was shown; after a game has run without one,
+**Low latency** (Experimental) skips a frame when finished frames stay in line for the display, so what you see
+follows your input sooner. It needs **VSync** and a graphics driver that tells when a frame was shown; after a game has run without one,
 the option's panel says that it has no effect.
 
 To speed up silent disc reads, open **Advanced > Loading speed** and choose **Automatic**. Choose it on the library
