@@ -10,6 +10,7 @@ import contextlib
 import hashlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -4697,8 +4698,8 @@ def _on_block(text: str) -> list[str]:
 #: outputs (tools/ci_paths.py, docs/CI.md "Self-hosted Linux runners").
 SELF_HOSTED_RUNS_ON = """${{ fromJSON(needs.classify.outputs.linux_runner || '"ubuntu-24.04"') }}"""
 SELF_HOSTED_RUNS_ON_2604 = """${{ fromJSON(needs.classify.outputs.linux_runner_2604 || '"ubuntu-26.04"') }}"""
-#: The jobs that read each: every Linux job of CI except classify, which decides, and
-#: linux_gcc16, a container job that needs Docker on a hosted runner.
+#: The jobs that read each. classify, which decides, cannot: its own ``runs-on`` restates
+#: the rule for a batch pull request (FirstJobPoolRoutingTests).
 SELF_HOSTED_JOBS = frozenset({"native_tools"})
 SELF_HOSTED_JOBS_2604 = frozenset({"hygiene", "public_export", "guest_fixtures", "python_tools", "ci_required"})
 #: Trusted CodeQL's analyses read the runner its prepare job chose (tools/ci_paths.py
@@ -4787,7 +4788,20 @@ def _job_if(block: list[str]) -> str:
     raise AssertionError("job has no if:")
 
 
-_EXPRESSION_TOKEN = re.compile(r"\s*(\|\||&&|==|!=|!|\(|\)|,|'(?:[^']|'')*'|\d+(?:\.\d+)?|[A-Za-z_][A-Za-z0-9_.-]*)")
+def _job_runs_on(block: list[str]) -> str:
+    """A job's ``runs-on:`` value, folded ``>-`` continuation lines joined."""
+    for index, line in enumerate(block):
+        if not line.startswith("    runs-on:"):
+            continue
+        value = line[len("    runs-on:"):].strip()
+        if value != ">-":
+            return value
+        return " ".join(part.strip() for part in itertools.takewhile(
+            lambda continuation: continuation.startswith(" " * 5), block[index + 1:]))
+    raise AssertionError("job has no runs-on:")
+
+
+_EXPRESSION_TOKEN = re.compile(r"\s*(\|\||&&|==|!=|>|!|\(|\)|,|'(?:[^']|'')*'|\d+(?:\.\d+)?|[A-Za-z_][A-Za-z0-9_.-]*)")
 
 
 _ACTIONS_LITERALS: dict[str, object] = {"true": True, "false": False, "null": None}
@@ -4801,11 +4815,14 @@ def _actions_eval(expression: str, context: Mapping[str, object]) -> bool:
 def _actions_value(expression: str, context: Mapping[str, object]) -> object:
     """Evaluate the GitHub Actions expression subset the job guards and run names use.
 
-    Supported: ``||``, ``&&``, ``!``, ``==``, ``!=``, parentheses, single-quoted strings, number literals,
-    the ``true``, ``false`` and ``null`` literals, context paths (a missing or null step reads as null), ``startsWith``, ``format`` and ``always``.
+    Supported: ``||``, ``&&``, ``!``, ``==``, ``!=``, ``>``, parentheses, single-quoted strings, number literals,
+    the ``true``, ``false`` and ``null`` literals, context paths (a missing or null step reads as null), ``startsWith``,
+    ``endsWith``, ``contains`` (of a string), ``format``, ``fromJSON``, ``toJSON`` and ``always``.
     As in Actions, ``!`` binds tighter than ``==`` and ``!=``, two strings compare without
     case, operands of different types compare as numbers (null and '' are 0, a non-numeric
-    string is NaN), and ``startsWith`` reads null as the empty string.
+    string is NaN), ``>`` orders two strings by their upper-cased characters (the runner's
+    ``EvaluationResult.AbstractGreaterThan``, OrdinalIgnoreCase), and ``startsWith``,
+    ``endsWith`` and ``contains`` ignore case and read null as the empty string.
     """
     tokens: list[str] = []
     position = 0
@@ -4859,6 +4876,11 @@ def _actions_value(expression: str, context: Mapping[str, object]) -> object:
             return left == right
         return number(left) == number(right)
 
+    def greater(left: object, right: object) -> bool:
+        if isinstance(left, str) and isinstance(right, str):
+            return left.upper() > right.upper()
+        return number(left) > number(right)
+
     def primary() -> object:
         token = take()
         if token == "(":
@@ -4881,12 +4903,19 @@ def _actions_value(expression: str, context: Mapping[str, object]) -> object:
                 return True
             if token == "cancelled" and not arguments:
                 return truthy(context.get("cancelled"))
-            if token == "startsWith" and len(arguments) == 2:
-                text, prefix = (str(value or "").casefold() for value in arguments)
-                return text.startswith(prefix)
+            if token in ("startsWith", "endsWith", "contains") and len(arguments) == 2:
+                text, part = (str(value or "").casefold() for value in arguments)
+                if token == "startsWith":
+                    return text.startswith(part)
+                return text.endswith(part) if token == "endsWith" else part in text
+            if token == "toJSON" and len(arguments) == 1:
+                return json.dumps(arguments[0])
             if token == "format" and arguments:
                 values = ["" if value is None else str(value) for value in arguments[1:]]
                 return re.sub(r"\{(\d+)\}", lambda match: values[int(match.group(1))], str(arguments[0]))
+            if token == "fromJSON" and len(arguments) == 1:
+                decoded: object = json.loads(str(arguments[0]))
+                return decoded
             raise AssertionError(f"unsupported function {token}")
         # Actions reads these three words as literals, never as context names.
         if token in _ACTIONS_LITERALS:
@@ -4905,6 +4934,9 @@ def _actions_value(expression: str, context: Mapping[str, object]) -> object:
             operator = take()
             right = negation()
             return equal(left, right) == (operator == "==")
+        if peek() == ">":
+            take(">")
+            return greater(left, negation())
         return left
 
     def conjunction() -> object:
@@ -4987,6 +5019,19 @@ class ActionsExpressionEvaluatorTests(unittest.TestCase):
         self.assertIs(_actions_value("true", {"true": "a context named true"}), True)
 
     def test_strings_compare_without_case(self) -> None:
+        self.assertTrue(_actions_eval("'2026-12-22T01:45:00Z' > '2026-12-22T01:44:59Z'", {}))
+        self.assertFalse(_actions_eval("'2026-12-22T01:45:00Z' > '2026-12-22T01:45:00Z'", {}))
+        self.assertTrue(_actions_eval("'b' > 'A'", {}))
+        # A string against null compares as numbers, and NaN is never greater.
+        self.assertFalse(_actions_eval("'2026-12-22T01:45:00Z' > missing", {}))
+        self.assertFalse(_actions_eval("missing > '2026-12-22T01:45:00Z'", {}))
+        self.assertTrue(_actions_eval("endsWith('01:45:00Z', 'z') && contains('22T01', 't')", {}))
+        self.assertFalse(_actions_eval("endsWith(missing, 'Z') || contains(missing, 'T')", {}))
+        # null == false holds; only their JSON tells a missing flag from an explicit false.
+        self.assertTrue(_actions_eval("missing == false", {}))
+        self.assertFalse(_actions_eval("toJSON(missing) == 'false'", {}))
+        self.assertTrue(_actions_eval("toJSON(flag) == 'false'", {"flag": False}))
+        self.assertEqual(_actions_value("fromJSON('[\"a\",\"b\"]')", {}), ["a", "b"])
         self.assertTrue(_actions_eval("github.repository == 'jstar269/NAKAGAWA-recomp'",
                                       {"github": {"repository": THIS_REPOSITORY}}))
 
@@ -5948,21 +5993,34 @@ class SelfHostedRunnerWiringTests(unittest.TestCase):
     def test_no_workflow_names_the_pool_directly(self) -> None:
         for path in sorted((ROOT / ".github" / "workflows").glob("*.y*ml")):
             code = _uncommented(path.read_text(encoding="utf-8"))
+            if path.name == "ci.yml":
+                # The one exception: classify's own runs-on, whose rule FirstJobPoolRoutingTests checks.
+                line = f"          '{FIRST_JOB_POOL}' || '\"ubuntu-26.04\"') }}}}"
+                self.assertEqual(code.count(line), 1)
+                self.assertIn(line, "\n".join(_ci_job_blocks()["classify"]))
+                code = code.replace(line, "")
             for label in ("self-hosted", "nk-wsl"):
                 with self.subTest(workflow=path.name, label=label):
                     self.assertNotIn(label, code)
 
     def test_every_runs_on_is_hosted_or_the_classifier_output(self) -> None:
+        folded = []
         for path in sorted((ROOT / ".github" / "workflows").glob("*.y*ml")):
             for line in path.read_text(encoding="utf-8").splitlines():
                 stripped = line.strip()
                 if not stripped.startswith("runs-on:"):
                     continue
                 value = stripped[len("runs-on:"):].strip()
+                if value == ">-":
+                    folded.append(path.name)
+                    continue
                 with self.subTest(workflow=path.name, runs_on=value):
                     if value in POOL_ROUTED.get(path.name, ()):
                         continue
                     self.assertRegex(value, _HOSTED_RUNS_ON)
+        # One folded value in all: classify's (FirstJobPoolRoutingTests).
+        self.assertEqual(folded, ["ci.yml"])
+        self.assertIn("    runs-on: >-", _ci_job_blocks()["classify"])
 
     def test_only_the_listed_jobs_read_the_classifier_runner(self) -> None:
         blocks = _ci_job_blocks()
@@ -5974,8 +6032,8 @@ class SelfHostedRunnerWiringTests(unittest.TestCase):
         ci = _workflow_text("ci.yml")
         self.assertEqual(ci.count("needs.classify.outputs.linux_runner "), len(SELF_HOSTED_JOBS))
         self.assertEqual(ci.count("needs.classify.outputs.linux_runner_2604 "), len(SELF_HOSTED_JOBS_2604))
-        # The classifier, which decides, and the Windows gates stay hosted.
-        self.assertIn("    runs-on: ubuntu-26.04", "\n".join(blocks["classify"]))
+        # The classifier reads no output of its own, and the Windows gates stay hosted.
+        self.assertNotIn("needs.", _job_runs_on(blocks["classify"]))
         self.assertIn("    runs-on: windows-2025", "\n".join(blocks["windows_runtime"]))
         for job in SELF_HOSTED_JOBS | SELF_HOSTED_JOBS_2604:
             block = "\n".join(blocks[job])
@@ -6007,6 +6065,9 @@ class SelfHostedRunnerWiringTests(unittest.TestCase):
         step_text = "\n".join(step)
         self.assertIn("          NK_SELF_HOSTED_LINUX: ${{ vars.NK_SELF_HOSTED_LINUX }}", step_text)
         self.assertIn("          NK_SELF_HOSTED_HEARTBEAT: ${{ vars.NK_SELF_HOSTED_HEARTBEAT }}", step_text)
+        self.assertIn(f"          {ci_paths.RUN_TOKEN_VARIABLE}: ${{{{ github.token }}}}", step_text)
+        self.assertIn("    permissions:\n      actions: read\n      contents: read\n      pull-requests: read\n",
+                      prepare_text)
         self.assertIn('run: python tools/ci_paths.py --codeql-runner --github-output "$GITHUB_OUTPUT"', step_text)
         # The classifier it runs is the default branch's copy: the only checkout before it
         # is the default branch.
@@ -6029,8 +6090,6 @@ class SelfHostedRunnerWiringTests(unittest.TestCase):
         self.assertIn("          NK_SELF_HOSTED_LINUX: ${{ vars.NK_SELF_HOSTED_LINUX }}", step_text)
         self.assertIn("          NK_SELF_HOSTED_HEARTBEAT: ${{ vars.NK_SELF_HOSTED_HEARTBEAT }}", step_text)
         self.assertIn('run: python tools/ci_paths.py --github-output "$GITHUB_OUTPUT"', step_text)
-        # The classifier, which decides, always runs on a hosted image.
-        self.assertIn("    runs-on: ubuntu-26.04", block)
 
     def test_ci_has_no_trigger_that_runs_a_pull_request_with_base_privileges(self) -> None:
         on_block = "\n".join(_on_block(_workflow_text("ci.yml")))
@@ -6042,9 +6101,149 @@ class SelfHostedRunnerWiringTests(unittest.TestCase):
                                     "## Self-hosted Linux runners")
         for fact in ("`NK_SELF_HOSTED_LINUX`", "`NK_SELF_HOSTED_HEARTBEAT`", "`carry/pr-<N>`", "job-started hook",
                      "fork", "`linux_runner`", "`landing`", "`batch`", "The routing is not the security boundary",
-                     "which is the boundary", "`all_external_contributors`", "`gh run rerun <run>`"):
+                     "which is the boundary", "`all_external_contributors`", "`gh run cancel --force <run>`",
+                     "`gh run rerun <run>`",
+                     "`NK_SELF_HOSTED_LEASE`", "`FirstJobPoolRoutingTests`"):
             with self.subTest(fact=fact):
                 self.assertIn(fact, section)
+
+
+#: The pool's labels as classify's ``runs-on`` spells them.
+FIRST_JOB_POOL = json.dumps(list(ci_paths.SELF_HOSTED_LINUX_RUNNER), separators=(",", ":"))
+
+
+class FirstJobPoolRoutingTests(unittest.TestCase):
+    """``classify`` takes the pool for a batch pull request only, by the classifier's own rule.
+
+    Its ``runs-on`` cannot read the classifier's output, so ``ci.yml`` restates the rule.
+    These tests evaluate that expression and compare it with ``tools/ci_paths.py``.
+    """
+
+    REPO = ci_paths.SELF_HOSTED_REPOSITORY
+    OWNER = REPO.split("/", 1)[0]
+    POOL: ClassVar[object] = list(ci_paths.SELF_HOSTED_LINUX_RUNNER)
+    HOSTED = "ubuntu-26.04"
+    UPDATED = "2026-12-22T01:40:39Z"
+    LEASE = "2026-12-22T01:50:00Z"
+    BATCH: ClassVar[dict[str, object]] = {
+        "event_name": "pull_request", "repository": REPO, "head_ref": "batch/desk-20261222T013449Z",
+        "head_repo": REPO, "base_repo": REPO, "fork": False, "user": OWNER, "sender": OWNER,
+        "switch": "batch", "lease": LEASE, "updated_at": UPDATED, "run_attempt": "1",
+    }
+    #: Other values of each field the classifier's rule reads.
+    OTHERS: ClassVar[dict[str, tuple[object, ...]]] = {
+        "event_name": ("push", "merge_group", "schedule", "workflow_dispatch", "pull_request_target"),
+        "repository": ("someone/nakagawa-recomp", "Jstar269/other", "Jstar269/Nakagawa-Recomp"),
+        "head_ref": ("batch", "batches/x", "fix/batch/x", "xbatch/x", "b", "desk/pr-1", "carry/pr-1", "main", "", None),
+        "head_repo": ("someone/nakagawa-recomp", "Jstar269/other", "Jstar269/Nakagawa-Recomp", None),
+        "base_repo": ("someone/nakagawa-recomp", "Jstar269/Nakagawa-Recomp", None),
+        "fork": (True, None, "false", 0),
+        "user": ("someone", "dependabot[bot]", "", None),
+        "sender": ("someone", "claude[bot]", "", None),
+        "switch": ("on", "landing", "off", "", "true", "batches", "o", None),
+    }
+
+    def expression(self) -> str:
+        value = _job_runs_on(_ci_job_blocks()["classify"])
+        return _matched(re.fullmatch(r"\$\{\{(.*)\}\}", value)).group(1).strip()
+
+    def github(self, run: Mapping[str, object]) -> dict[str, object]:
+        event: dict[str, object] = {"sender": {"login": run["sender"]}}
+        if str(run["event_name"]).startswith("pull_request"):
+            event["pull_request"] = {
+                "head": {"ref": run["head_ref"], "repo": {"full_name": run["head_repo"], "fork": run["fork"]}},
+                "base": {"ref": "main", "repo": {"full_name": run["base_repo"]}},
+                "user": {"login": run["user"]}, "draft": False, "updated_at": run["updated_at"],
+            }
+        return {"event_name": run["event_name"], "repository": run["repository"], "run_attempt": run["run_attempt"],
+                "repository_owner": str(run["repository"]).split("/", 1)[0], "event": event}
+
+    def route(self, **changes: object) -> object:
+        run = self.BATCH | changes
+        variables = {"NK_SELF_HOSTED_LINUX": run["switch"], "NK_SELF_HOSTED_LEASE": run["lease"]}
+        return _actions_value(self.expression(), {"github": self.github(run), "vars": variables})
+
+    def classifier(self, **changes: object) -> object:
+        """What the classifier gives the later 26.04 jobs of the same run, with a fresh heartbeat."""
+        run = self.BATCH | changes
+        event = _required_dict(self.github(run)["event"], "the event must be a dictionary")
+        decoded: object = json.loads(ci_paths.linux_runner(
+            str(run["event_name"]), event, repository=str(run["repository"]), ref="refs/pull/1/merge",
+            switch=str(run["switch"] or ""), heartbeat="1000", started=lambda: 1000.0, hosted=ci_paths.HOSTED_LINUX_RUNNER_2604))
+        return decoded
+
+    def test_a_batch_uses_the_pool_while_a_known_switch_value_is_set(self) -> None:
+        for switch in ci_paths.SELF_HOSTED_SWITCHES:
+            for prefix in ci_paths.SELF_HOSTED_LANDING_PREFIXES:
+                with self.subTest(switch=switch, prefix=prefix):
+                    self.assertEqual(self.route(switch=switch, head_ref=f"{prefix}desk-1"), self.POOL)
+                    self.assertEqual(self.classifier(switch=switch, head_ref=f"{prefix}desk-1"), self.POOL)
+
+    def test_every_other_run_keeps_the_hosted_image(self) -> None:
+        for event_name in ("push", "merge_group", "schedule", "workflow_dispatch"):
+            for switch in ci_paths.SELF_HOSTED_SWITCHES:
+                with self.subTest(event=event_name, switch=switch):
+                    self.assertEqual(self.route(event_name=event_name, switch=switch), self.HOSTED)
+        for head_ref in ("fix/thing", "ci/batch/thing", "batches/x", "desk/batch/x", "carry/pr-1"):
+            with self.subTest(head_ref=head_ref):
+                self.assertEqual(self.route(head_ref=head_ref, switch="on"), self.HOSTED)
+        for changes in ({"head_repo": "someone/nakagawa-recomp", "fork": True}, {"fork": True},
+                        {"user": "someone"}, {"sender": "someone"}, {"switch": "off"}, {"switch": None}):
+            with self.subTest(changes=changes):
+                self.assertEqual(self.route(**changes), self.HOSTED)
+        # A batch branch of another repository, its owner's own in every other respect.
+        for owner, name in (("someone", "nakagawa-recomp"), (self.OWNER, "other")):
+            repository = f"{owner}/{name}"
+            with self.subTest(repository=repository):
+                self.assertEqual(self.route(repository=repository, head_repo=repository, base_repo=repository,
+                                            user=owner, sender=owner), self.HOSTED)
+
+    def test_the_expression_is_the_classifiers_rule_for_batch_heads(self) -> None:
+        """One and two changed fields at a time: the pool exactly when the classifier gives a batch the pool."""
+        compared = 0
+        for count in (0, 1, 2):
+            for fields in itertools.combinations(self.OTHERS, count):
+                for values in itertools.product(*(self.OTHERS[field] for field in fields)):
+                    changes = dict(zip(fields, values, strict=True))
+                    run = self.BATCH | changes
+                    batch = str(run["head_ref"] or "").startswith(ci_paths.SELF_HOSTED_LANDING_PREFIXES)
+                    expected = self.classifier(**changes) if batch else self.HOSTED
+                    with self.subTest(changes=changes):
+                        self.assertEqual(self.route(**changes), expected)
+                    compared += 1
+        self.assertGreater(compared, 500)
+
+    def test_letter_case_never_admits_an_untrusted_run(self) -> None:
+        """Actions compares strings without case; the classifier compares the branch and logins exactly.
+
+        A capitalised prefix therefore reaches the pool here though the classifier reads it as
+        a task branch. It is still one of the owner's own runs, which ``on`` admits.
+        """
+        for head_ref in ("Batch/x", "BATCH/x"):
+            with self.subTest(head_ref=head_ref):
+                self.assertEqual(self.route(head_ref=head_ref), self.POOL)
+                event = _required_dict(self.github(self.BATCH | {"head_ref": head_ref})["event"], "event")
+                self.assertTrue(ci_paths.trusted_for_self_hosted(
+                    "pull_request", event, repository=self.REPO, ref="refs/pull/1/merge"))
+        for changes in ({"user": "someone"}, {"sender": "someone"}, {"fork": True}):
+            with self.subTest(changes=changes):
+                self.assertEqual(self.route(head_ref="Batch/x", **changes), self.HOSTED)
+
+    def test_only_a_lease_that_outlives_the_event_opens_the_pool(self) -> None:
+        self.assertEqual(self.route(lease="2026-12-22T01:40:40Z"), self.POOL)
+        self.assertEqual(self.route(lease="2027-01-01T00:00:00Z"), self.POOL)
+        for lease in (None, "", self.UPDATED, "2026-12-22T01:40:38Z", "2025-12-31T23:59:59Z",
+                      "on", "off", "x", "1797905373", "9999999999", "209", "20z", "2027-01-01", "tonight, 22Z",
+                      "2026-12-22T10:50:00+09:00"):
+            with self.subTest(lease=lease):
+                self.assertEqual(self.route(lease=lease, switch="on"), self.HOSTED)
+        self.assertEqual(self.route(updated_at=None), self.HOSTED)
+
+    def test_a_re_run_is_hosted_whatever_the_lease_says(self) -> None:
+        """A re-run repeats the first event, so a lease that ran out since still beats its time."""
+        for attempt in ("2", "10", None):
+            with self.subTest(attempt=attempt):
+                self.assertEqual(self.route(run_attempt=attempt, switch="on"), self.HOSTED)
 
 
 def _workflow_env_value(name: str, key: str) -> str:
@@ -6707,7 +6906,8 @@ class MergeQueueTriggerWiringTests(unittest.TestCase):
         self.assertIn("github.event_name == 'workflow_dispatch'", python_tools)
         for job in ("classify", "hygiene", "guest_fixtures", "windows_runtime"):
             with self.subTest(job=job):
-                self.assertNotIn("github.event_name", "\n".join(blocks[job]))
+                # classify names the event once, to choose its runner (FirstJobPoolRoutingTests).
+                self.assertEqual("\n".join(blocks[job]).count("github.event_name"), int(job == "classify"))
         # ci_required names the event once, and not to select anything: it hands GitHub's own event name
         # to the aggregate, which lets only a push count a suppressed gate as passed.
         required = [line.strip() for line in blocks["ci_required"] if "github.event_name" in line
@@ -7301,11 +7501,13 @@ class TwoTierInvariantTests(CiRunHarness):
             if not line.startswith("      "):
                 break
             granted.append(line.strip())
-        self.assertEqual(granted, ["contents: read", "pull-requests: read"])
+        self.assertEqual(granted, ["actions: read", "contents: read", "pull-requests: read"])
+        self.assertIn(f"          {ci_paths.RUN_TOKEN_VARIABLE}: ${{{{ github.token }}}}", text)
         # The token and the variable go to the classify step alone.
         ci = _workflow_text("ci.yml")
         self.assertEqual(ci.count("vars.NK_CI_TIERS"), 1)
         self.assertEqual(ci.count(ci_paths.LABEL_TOKEN_VARIABLE), 1)
+        self.assertEqual(ci.count(ci_paths.RUN_TOKEN_VARIABLE), 1)
 
     def test_no_label_event_starts_ci(self) -> None:
         # GitHub cannot filter pull_request events by label name: `labeled` would start a run for every
