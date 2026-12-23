@@ -27,6 +27,9 @@
  *     its own Winsock reference and a destroyed client's pending lookup runs on detached.
  *   - 2026-11-20: a PDP socket whose queue is full leaves the rest of its stream unread instead
  *     of dropping datagrams; nk_relay_client_is_shut_down.
+ *   - 2026-12-23: while the lobby is up, a PDP socket or PTP listener whose stream ended is opened
+ *     again, as PPSSPP does (pdp_postoffice_recover, ptp_listen_postoffice_recover), at most every
+ *     two seconds and never after a frame that does not parse; nk_relay_client_reconnect (#5661).
  */
 
 #ifndef _WIN32
@@ -141,6 +144,7 @@ static unsigned relay_counter_read(RelayCounter *c) {
 #define NK_RELAY_PTP_SOCKETS 16u
 #define NK_RELAY_PTP_BACKLOG 8u
 #define NK_RELAY_PING_INTERVAL_MS UINT64_C(5000)
+#define NK_RELAY_REOPEN_MS UINT64_C(2000) /* the least time between two connects for one purpose */
 #define NK_RELAY_MAX_ADDRS 8u
 
 /* The addresses a server name resolved to, in resolver order, each with the lobby and data
@@ -169,6 +173,7 @@ typedef struct TcpChan {
     int connected;
     int remote_eof;
     int dead;
+    unsigned hold_polls; /* nk_relay_client_hold_connects_for_test */
     uint8_t *tx;
     size_t tx_len;
     size_t tx_cap;
@@ -176,6 +181,14 @@ typedef struct TcpChan {
     size_t rx_len;
     size_t rx_cap;
 } TcpChan;
+
+/* What a PDP socket or a PTP listener keeps across the streams it opens (stream_keep_open). */
+typedef struct StreamLife {
+    uint64_t opened_ms; /* when its stream was last opened */
+    int down;           /* the stream ended and no new one has connected: calls answer NK_NET_DEAD */
+    int reopening;      /* a new stream was started and has not been counted as open yet */
+    int refused;        /* the relay sent a frame that does not parse: never opened again */
+} StreamLife;
 
 typedef struct PdpDatagram {
     uint8_t mac[NK_RELAY_MAC_LEN];
@@ -188,6 +201,7 @@ typedef struct RelayPdpSocket {
     int used;
     uint16_t lport;
     TcpChan chan;
+    StreamLife life;
     PdpDatagram queue[NK_NET_PDP_QUEUE];
     unsigned head;
     unsigned count;
@@ -204,6 +218,7 @@ typedef struct RelayPtpSocket {
     int pending_handles[NK_RELAY_PTP_BACKLOG];
     unsigned pending_count;
     TcpChan chan;
+    StreamLife life; /* a listener's */
     uint8_t *app_rx;
     size_t app_rx_len;
     size_t app_rx_cap;
@@ -235,6 +250,9 @@ struct NkAdhocRelayClient {
 
     TcpChan lobby;
     uint64_t last_lobby_tx_ms;
+    uint64_t login_ms; /* when the last login began */
+    uint32_t streams_reopened;
+    uint16_t reopened_port;
     NkLobbyEvent events[NK_NET_EVENT_QUEUE];
     unsigned ev_head;
     unsigned ev_count;
@@ -252,13 +270,21 @@ static const NkAdhocRelayClient *as_const_client(const NkAdhocTransport *t) {
     return (const NkAdhocRelayClient *)t;
 }
 
+static uint64_t s_clock_ahead_ms; /* nk_relay_client_advance_clock_for_test */
+
+void nk_relay_client_advance_clock_for_test(uint64_t ms) { s_clock_ahead_ms += ms; }
+
+static unsigned s_hold_connect_polls; /* nk_relay_client_hold_connects_for_test */
+
+void nk_relay_client_hold_connects_for_test(unsigned polls) { s_hold_connect_polls = polls; }
+
 static uint64_t monotonic_ms(void) {
 #ifdef _WIN32
-    return (uint64_t)GetTickCount64();
+    return s_clock_ahead_ms + (uint64_t)GetTickCount64();
 #else
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
-    return (uint64_t)ts.tv_sec * UINT64_C(1000) + (uint64_t)(ts.tv_nsec / 1000000L);
+    return s_clock_ahead_ms + (uint64_t)ts.tv_sec * UINT64_C(1000) + (uint64_t)(ts.tv_nsec / 1000000L);
 #endif
 }
 
@@ -361,6 +387,7 @@ static bool chan_connect_existing_tx(TcpChan *ch, const struct sockaddr *addr, s
     if (err_would_block(err)) {
         ch->fd = fd;
         ch->connecting = 1;
+        ch->hold_polls = s_hold_connect_polls;
         return true;
     }
     sock_close_fd(fd);
@@ -389,6 +416,10 @@ static bool buf_append(uint8_t **buf, size_t *len, size_t *cap, const uint8_t *d
 
 static void chan_poll_connect(TcpChan *ch) {
     if (!ch->connecting || ch->fd == NK_INVALID_SOCK || ch->dead) return;
+    if (ch->hold_polls > 0u) {
+        ch->hold_polls--;
+        return;
+    }
     int ready = 0;
 #ifdef _WIN32
     fd_set wfds, efds;
@@ -812,6 +843,9 @@ static void lobby_fall_back(NkAdhocRelayClient *c) {
 }
 
 static bool ensure_data_chan_connected(NkAdhocRelayClient *c, TcpChan *ch) {
+    /* A stream has a connection of its own: it outlives the lobby's, also while the lobby looks
+     * its server up again (nk_relay_client_reconnect). */
+    if (ch->fd != NK_INVALID_SOCK) return true;
     if (!addr_committed(c)) {
         if (c->lobby.dead && !lobby_has_fallback(c)) ch->dead = 1;
         return false;
@@ -930,6 +964,34 @@ static bool open_data_chan(NkAdhocRelayClient *c, TcpChan *ch, NkRelayInit type,
     return false;
 }
 
+static bool chan_ended(const TcpChan *ch) { return ch->dead || ch->remote_eof; }
+
+/* Opens the ended stream of a PDP socket or a PTP listener again while the lobby is up, as PPSSPP
+ * does (#5661). The first time is silent when the stream had run for NK_RELAY_REOPEN_MS; otherwise,
+ * and while the relay does not take the new connection, the socket reads as dead (life->down). A
+ * started connect may still be refused, so the stream counts as opened again once it connected. */
+static void stream_keep_open(NkAdhocRelayClient *c, TcpChan *ch, StreamLife *life, NkRelayInit type,
+                             uint16_t port) {
+    if (life->reopening && ch->connected) {
+        life->reopening = 0;
+        c->streams_reopened++;
+        c->reopened_port = port;
+    }
+    if (!chan_ended(ch)) {
+        if (ch->connected) life->down = 0;
+        return;
+    }
+    const uint64_t now = monotonic_ms();
+    const bool may_open = !life->refused && nk_relay_client_lobby_connected(c) &&
+                          now - life->opened_ms >= NK_RELAY_REOPEN_MS;
+    if (!may_open || !ch->connected) life->down = 1;
+    if (!may_open) return;
+    life->opened_ms = now;
+    life->reopening = open_data_chan(c, ch, type, port, NULL, 0u) ? 1 : 0;
+}
+
+static bool pdp_down(const RelayPdpSocket *s) { return chan_ended(&s->chan) || s->life.down; }
+
 /* Decodes the PDP frames received so far while the socket's queue has room, as parse_lobby_rx does
  * for the lobby: a frame the queue cannot hold stays in the receive buffer, chan_pump_rx stops
  * reading at NK_RELAY_CHAN_MAX_BUF, and TCP holds the rest at the relay until the game reads.
@@ -944,6 +1006,7 @@ static void parse_pdp_rx(NkAdhocRelayClient *c, RelayPdpSocket *s) {
         uint32_t plen = 0u;
         if (!nk_relay_parse_pdp_header(s->chan.rx, src_mac, &wire_port, &plen)) {
             s->chan.dead = 1;
+            s->life.refused = 1;
             set_error(c, "relay rejected oversized PDP frame");
             break;
         }
@@ -974,6 +1037,9 @@ static void pump_pdp_socket(NkAdhocRelayClient *c, RelayPdpSocket *s) {
         chan_pump_rx(&s->chan);
     }
     parse_pdp_rx(c, s);
+    /* A full queue may have left whole frames in the ended stream's buffer: they go first. */
+    if (s->count < NK_NET_PDP_QUEUE)
+        stream_keep_open(c, &s->chan, &s->life, NK_RELAY_INIT_PDP, s->lport);
 }
 
 static unsigned count_accepting_for(const NkAdhocRelayClient *c, int listen_handle) {
@@ -1018,6 +1084,8 @@ static void pump_ptp_socket(NkAdhocRelayClient *c, int idx) {
                 close_ptp_slot(c, child_idx);
             }
         }
+        if (ps->chan.rx_len < NK_RELAY_PTP_CONNECT_SIZE)
+            stream_keep_open(c, &ps->chan, &ps->life, NK_RELAY_INIT_PTP_LISTEN, ps->lport);
         return;
     }
 
@@ -1076,26 +1144,10 @@ static void rc_pump(NkAdhocTransport *t) {
     for (unsigned i = 0u; i < NK_RELAY_PTP_SOCKETS; i++) pump_ptp_socket(c, (int)i);
 }
 
-static int rc_login(NkAdhocTransport *t, const uint8_t mac[NK_RELAY_MAC_LEN], const char *nickname,
-                    const char *product) {
-    NkAdhocRelayClient *c = as_client(t);
-    if (!c || !mac || !nickname || !product) return NK_NET_BAD_ARG;
-    uint8_t frame[NK_LOBBY_LOGIN_SIZE];
-    if (nk_lobby_login(frame, mac, nickname, product) != NK_LOBBY_LOGIN_SIZE) return NK_NET_BAD_ARG;
-    /* A client that was shut down stays down: its reason stays the last error. */
-    if (c->shut_down) return NK_NET_DEAD;
-
-    if (c->logged_in) {
-        release_resolve_job(&c->resolve_job);
-        close_all_sockets(c);
-        chan_close(&c->lobby);
-        c->logged_in = 0;
-        c->in_group = 0;
-        c->scanning = 0;
-        c->resolved = 0;
-    }
-
+/* Looks the server up, connects the lobby and queues the login frame. */
+static int lobby_open(NkAdhocRelayClient *c, const uint8_t frame[NK_LOBBY_LOGIN_SIZE]) {
     c->last_error[0] = '\0';
+    c->login_ms = monotonic_ms();
     chan_close(&c->lobby);
     release_resolve_job(&c->resolve_job);
     c->resolved = 0;
@@ -1117,16 +1169,13 @@ static int rc_login(NkAdhocTransport *t, const uint8_t mac[NK_RELAY_MAC_LEN], co
         set_error(c, "could not connect to lobby server");
         return NK_NET_DEAD;
     }
-    if (!buf_append(&c->lobby.tx, &c->lobby.tx_len, &c->lobby.tx_cap, frame, sizeof(frame),
+    if (!buf_append(&c->lobby.tx, &c->lobby.tx_len, &c->lobby.tx_cap, frame, NK_LOBBY_LOGIN_SIZE,
                     NK_RELAY_CHAN_MAX_BUF)) {
         release_resolve_job(&c->resolve_job);
         chan_close(&c->lobby);
         set_error(c, "lobby send buffer full");
         return NK_NET_DEAD;
     }
-    memcpy(c->mac, mac, NK_RELAY_MAC_LEN);
-    snprintf(c->nickname, sizeof(c->nickname), "%s", nickname);
-    snprintf(c->product, sizeof(c->product), "%s", product);
     c->logged_in = 1;
     c->in_group = 0;
     c->scanning = 0;
@@ -1134,8 +1183,46 @@ static int rc_login(NkAdhocTransport *t, const uint8_t mac[NK_RELAY_MAC_LEN], co
     c->ev_count = 0u;
     c->ev_dropped = 0u;
     c->last_lobby_tx_ms = monotonic_ms();
-    rc_pump(t);
+    rc_pump(&c->base);
     return NK_NET_OK;
+}
+
+static int rc_login(NkAdhocTransport *t, const uint8_t mac[NK_RELAY_MAC_LEN], const char *nickname,
+                    const char *product) {
+    NkAdhocRelayClient *c = as_client(t);
+    if (!c || !mac || !nickname || !product) return NK_NET_BAD_ARG;
+    uint8_t frame[NK_LOBBY_LOGIN_SIZE];
+    if (nk_lobby_login(frame, mac, nickname, product) != NK_LOBBY_LOGIN_SIZE) return NK_NET_BAD_ARG;
+    /* A client that was shut down stays down: its reason stays the last error. */
+    if (c->shut_down) return NK_NET_DEAD;
+
+    if (c->logged_in) {
+        release_resolve_job(&c->resolve_job);
+        close_all_sockets(c);
+        chan_close(&c->lobby);
+        c->logged_in = 0;
+        c->in_group = 0;
+        c->scanning = 0;
+    }
+    memcpy(c->mac, mac, NK_RELAY_MAC_LEN);
+    snprintf(c->nickname, sizeof(c->nickname), "%s", nickname);
+    snprintf(c->product, sizeof(c->product), "%s", product);
+    return lobby_open(c, frame);
+}
+
+int nk_relay_client_reconnect(NkAdhocRelayClient *client) {
+    if (!client) return NK_NET_BAD_ARG;
+    if (client->shut_down) return NK_NET_DEAD;
+    if (!client->logged_in) return NK_NET_NOT_LOGGED_IN;
+    if (!nk_relay_client_lobby_dead(client)) return NK_NET_OK;
+    /* A server that ends each session at once is not asked again on every call of the game's. */
+    if (monotonic_ms() - client->login_ms < NK_RELAY_REOPEN_MS) return NK_NET_DEAD;
+    uint8_t frame[NK_LOBBY_LOGIN_SIZE];
+    if (nk_lobby_login(frame, client->mac, client->nickname, client->product) != NK_LOBBY_LOGIN_SIZE)
+        return NK_NET_BAD_ARG;
+    const int rc = lobby_open(client, frame);
+    if (rc != NK_NET_OK) client->lobby.dead = 1;
+    return rc;
 }
 
 static int queue_lobby_cmd(NkAdhocRelayClient *c, const uint8_t *bytes, size_t n) {
@@ -1240,6 +1327,7 @@ static int rc_pdp_open(NkAdhocTransport *t, uint16_t port) {
     }
     s->used = 1;
     s->lport = port;
+    s->life.opened_ms = monotonic_ms();
     return slot;
 }
 
@@ -1252,7 +1340,8 @@ static int rc_pdp_send(NkAdhocTransport *t, int handle, const uint8_t mac[NK_REL
     if (len > NK_RELAY_PDP_MAX) return NK_NET_TOO_BIG;
     RelayPdpSocket *s = &c->pdp[handle];
     chan_flush_tx(&s->chan);
-    if (s->chan.dead || s->chan.remote_eof) return NK_NET_DEAD;
+    if (chan_ended(&s->chan)) pump_pdp_socket(c, s); /* may open the stream again */
+    if (pdp_down(s)) return NK_NET_DEAD;
     uint8_t hdr[NK_RELAY_PDP_HEADER_SIZE];
     const uint16_t wire_port = nk_relay_port_out(port, c->port_offset);
     if (nk_relay_pdp_header(hdr, mac, wire_port, len) != NK_RELAY_PDP_HEADER_SIZE)
@@ -1266,7 +1355,10 @@ static int rc_pdp_send(NkAdhocTransport *t, int handle, const uint8_t mac[NK_REL
         return NK_NET_DEAD;
     }
     chan_flush_tx(&s->chan);
-    return s->chan.dead ? NK_NET_DEAD : NK_NET_OK;
+    if (!s->chan.dead) return NK_NET_OK;
+    /* The stream broke under this datagram, which is lost, as a datagram may be. */
+    pump_pdp_socket(c, s);
+    return pdp_down(s) ? NK_NET_DEAD : NK_NET_OK;
 }
 
 static int rc_pdp_recv(NkAdhocTransport *t, int handle, uint8_t mac[NK_RELAY_MAC_LEN],
@@ -1277,7 +1369,7 @@ static int rc_pdp_recv(NkAdhocTransport *t, int handle, uint8_t mac[NK_RELAY_MAC
     if (!mac || !port || !len || (cap && !buf)) return NK_NET_BAD_ARG;
     RelayPdpSocket *s = &c->pdp[handle];
     pump_pdp_socket(c, s);
-    if (s->count == 0u) return (s->chan.dead || s->chan.remote_eof) ? NK_NET_DEAD : NK_NET_AGAIN;
+    if (s->count == 0u) return pdp_down(s) ? NK_NET_DEAD : NK_NET_AGAIN;
     PdpDatagram *d = &s->queue[s->head];
     *len = d->len;
     if (d->len > cap) return NK_NET_SHORT_BUFFER;
@@ -1326,6 +1418,7 @@ static int rc_ptp_listen(NkAdhocTransport *t, uint16_t sport, int backlog) {
     RelayPtpSocket *ps = &c->ptp[slot];
     ps->state = PTP_STATE_LISTEN;
     ps->lport = sport;
+    ps->life.opened_ms = monotonic_ms();
     ps->max_backlog =
         backlog < 1 ? 1 : (backlog > (int)NK_RELAY_PTP_BACKLOG ? (int)NK_RELAY_PTP_BACKLOG : backlog);
     if (!open_data_chan(c, &ps->chan, NK_RELAY_INIT_PTP_LISTEN, sport, NULL, 0u)) {
@@ -1345,7 +1438,7 @@ static int rc_ptp_accept(NkAdhocTransport *t, int listen_handle, uint8_t peer_ma
     rc_pump(t);
     RelayPtpSocket *ls = &c->ptp[listen_handle];
     if (ls->pending_count == 0u) {
-        return (ls->chan.dead || ls->chan.remote_eof) ? NK_NET_DEAD : NK_NET_AGAIN;
+        return (chan_ended(&ls->chan) || ls->life.down) ? NK_NET_DEAD : NK_NET_AGAIN;
     }
     const int child_handle = ls->pending_handles[0];
     for (unsigned i = 1u; i < ls->pending_count; i++) {
@@ -1560,6 +1653,11 @@ void nk_relay_client_shutdown(NkAdhocRelayClient *client, const char *reason) {
 
 bool nk_relay_client_is_shut_down(const NkAdhocRelayClient *client) {
     return client && client->shut_down;
+}
+
+uint32_t nk_relay_client_streams_reopened(const NkAdhocRelayClient *client, uint16_t *port) {
+    if (port) *port = client ? client->reopened_port : 0u;
+    return client ? client->streams_reopened : 0u;
 }
 
 const char *nk_relay_client_last_error(const NkAdhocRelayClient *client) {

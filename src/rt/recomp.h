@@ -2761,6 +2761,10 @@ typedef struct SrPauseHost {
     int (*audio_release)(void);
 } SrPauseHost;
 extern const SrPauseHost *sr_sched_pause_host;
+/* Called on every turn of an open pause, the app in the background included; NULL when nothing
+ * needs it. An online ad hoc session keeps its connections with it (hle_network.c, #5661). It runs
+ * no guest code and leaves guest memory and the clock alone. */
+extern void (*sr_sched_pause_keep_alive)(void);
 /* The window's pause presenter (src/rt/gui.c, C9b). gui_pause_presenter is 1 when the
  * SDL3/Vulkan window can draw the overlay; only then does the driver install enter, frame
  * and leave. busy_reason applies to every presenter. */

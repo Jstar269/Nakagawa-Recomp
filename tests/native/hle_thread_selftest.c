@@ -13733,6 +13733,52 @@ static void adh_p2_loop_main_fn(CpuState *cpu) {
     expect(adh(0x7f27bb5eu /* PdpDelete */, (uint32_t)pdp_id, 0u, 0u) == 0u,
            "adhoc loopnet: PdpDelete succeeds");
 
+    /* #4859: PdpCreate refuses an address that is not the console's own, and makes no socket. */
+    {
+        char msg[160];
+        const uint32_t other_rc = adh(0x6f92741bu /* PdpCreate */, ADH_P2_PEER_MAC, 0x3004u, 1024u);
+        MEM_W32(ADH_P2_LEN, 0xffu);
+        const uint32_t stat_rc = adh(0xc7c1fc57u /* GetPdpStat */, ADH_P2_LEN, 0u, 0u);
+        snprintf(msg, sizeof(msg), "adhoc PDP: PdpCreate on another console's address answers INVALID_ADDR "
+                 "and makes no socket (got 0x%08x, GetPdpStat 0x%08x, %u bytes)", other_rc, stat_rc,
+                 MEM_R32(ADH_P2_LEN));
+        expect(other_rc == 0x80410702u && stat_rc == 0u && MEM_R32(ADH_P2_LEN) == 0u, msg);
+    }
+
+    /* #4859: a PDP socket keeps the first 50 datagrams, however small they are, and drops the rest;
+     * every send returns 0. The console sends to its own address, as the PSP measurement did. */
+    {
+        extern int sr_hle_test_adhoc_pdp_counts(int id, uint32_t *arrived, uint32_t *drop_full,
+                                                uint32_t *drop_slots);
+        char msg[160];
+        const int32_t sid = (int32_t)adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, 0x3005u, 1024u);
+        expect(sid > 0, "adhoc PDP slots: PdpCreate with a 1024-byte buffer succeeds");
+        unsigned sent = 0u, kept = 0u;
+        for (uint32_t k = 0u; k < 80u; k++) {
+            MEM_W32(ADH_P2_BUF, k);
+            if (adh_call_full(0xabed3790u /* PdpSend */, cpu->r[29], (uint32_t)sid, ADH_P2_SELF_MAC,
+                              0x3005u, ADH_P2_BUF, 4u, 0u, 1u, 0u) == 0u)
+                sent++;
+        }
+        uint32_t arrived = 0u, drop_full = 0u, drop_slots = 0u;
+        const int counted = sr_hle_test_adhoc_pdp_counts(sid, &arrived, &drop_full, &drop_slots);
+        for (;;) {
+            MEM_W32(ADH_P2_LEN, 64u);
+            if (adh_call_full(0xdfe53e03u /* PdpRecv */, cpu->r[29], (uint32_t)sid, ADH_P2_BUF + 64u,
+                              ADH_P2_PORT, ADH_P2_BUF, ADH_P2_LEN, 0u, 1u /* NONBLOCK */, 0u) != 0u ||
+                MEM_R32(ADH_P2_LEN) != 4u || MEM_R32(ADH_P2_BUF) != kept)
+                break;
+            kept++;
+        }
+        snprintf(msg, sizeof(msg), "adhoc PDP slots: 80 sends of 4 bytes return 0 and the first 50 are kept "
+                 "in order (sent %u, kept %u, arrived %u, dropped %u + %u)", sent, kept, arrived, drop_full,
+                 drop_slots);
+        expect(sent == 80u && kept == 50u && counted && arrived == 80u && drop_full == 0u &&
+                   drop_slots == 30u, msg);
+        expect(adh(0x7f27bb5eu /* PdpDelete */, (uint32_t)sid, 0u, 0u) == 0u,
+               "adhoc PDP slots: PdpDelete succeeds");
+    }
+
     /* #4740: a PDP socket holds the bytes the game asked for in PdpCreate, drops the rest as a PSP
      * and PPSSPP do, and counts every drop: five 484-byte datagrams into a 1444-byte socket
      * leave two (968 bytes; a third would make 1452) and three dropped, repeated over five
@@ -13782,7 +13828,7 @@ static void adh_p2_loop_main_fn(CpuState *cpu) {
                        strstr(drop_log, "has dropped 10 datagram(s) of 18 so far") != NULL,
                    "adhoc PDP drops: the log names the first drop and the tenth, not every one");
             expect(strstr(drop_log, "HLE: PDP socket port 12291 closed: 15 of 25 received datagram(s) "
-                                    "dropped (15 did not fit its 1444-byte buffer, 0 found all 64 queue "
+                                    "dropped (15 did not fit its 1444-byte buffer, 0 found all 50 queue "
                                     "slots in use)") != NULL,
                    "adhoc PDP drops: closing the socket logs the total");
         }
@@ -13910,6 +13956,102 @@ static void test_adhoc_online_loopnet_e2e(void) {
     sr_hle_test_set_adhoc_transport(nk_loopnet_console(s_adh_p2_net, 1));
     adh_run(ADH_P2_MAIN, adh_p2_loop_main_fn);
     expect(s_adh_p2_loop_done == 1, "adhoc loopnet: full two-console HLE flow completed");
+    hle_net_reset();
+    sr_hle_test_set_adhoc_transport(NULL);
+    adh_fixture_end(loaded_end);
+    nk_loopnet_destroy(s_adh_p2_net);
+    s_adh_p2_net = NULL;
+}
+
+/* #4765: what a PDP socket drops, and what the log says of it, for a buffer of 0 or less, for full
+ * queue slots, for several sockets at once, at the hundredth drop, and when sceNetAdhocTerm closes
+ * the sockets. The console sends to its own address, so no peer is needed. */
+extern int sr_hle_test_adhoc_pdp_counts(int id, uint32_t *arrived, uint32_t *drop_full,
+                                        uint32_t *drop_slots);
+static int s_pdp_limits_done;
+static char s_pdp_limits_log[8192];
+
+/* Sends n datagrams of 4 bytes to the console's own port; returns how many sends returned 0. */
+static unsigned pdp_limits_send_self(CpuState *cpu, int32_t from, uint32_t port, unsigned n) {
+    unsigned ok = 0u;
+    for (unsigned k = 0u; k < n; k++)
+        if (adh_call_full(0xabed3790u /* PdpSend */, cpu->r[29], (uint32_t)from, ADH_P2_SELF_MAC, port,
+                          ADH_P2_BUF, 4u, 0u, 1u, 0u) == 0u)
+            ok++;
+    return ok;
+}
+
+static void pdp_limits_expect(int32_t id, const char *what, uint32_t arrived, uint32_t full, uint32_t slots) {
+    char msg[192];
+    uint32_t a = 0u, f = 0u, s = 0u;
+    const int ok = sr_hle_test_adhoc_pdp_counts(id, &a, &f, &s);
+    snprintf(msg, sizeof(msg), "adhoc PDP limits: %s (id %d: arrived %u, %u did not fit, %u found no slot)",
+             what, id, a, f, s);
+    expect(ok && a == arrived && f == full && s == slots, msg);
+}
+
+static void pdp_limits_main_fn(CpuState *cpu) {
+    expect(adh_startup() && adh(0x0c622081u /* sceWlanGetEtherAddr */, ADH_P2_SELF_MAC, 0u, 0u) == 0u &&
+               adh(0xe1d621d7u /* AdhocInit */, 0x20000u, 0u, 0u) == 0u,
+           "adhoc PDP limits: Net, Adhocctl and Adhoc init");
+    const int32_t zero = (int32_t)adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, 0x3011u, 0u);
+    const int32_t negative = (int32_t)adh(0x6f92741bu, ADH_P2_SELF_MAC, 0x3012u, 0xffffffffu);
+    const int32_t small = (int32_t)adh(0x6f92741bu, ADH_P2_SELF_MAC, 0x3013u, 1024u);
+    const int32_t quiet = (int32_t)adh(0x6f92741bu, ADH_P2_SELF_MAC, 0x3014u, 1024u);
+    expect(zero > 0 && negative > 0 && small > 0 && quiet > 0,
+           "adhoc PDP limits: a buffer of 0, of -1 and of 1024 bytes each make a socket");
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    const unsigned sent = pdp_limits_send_self(cpu, quiet, 0x3011u, 120u) +
+                          pdp_limits_send_self(cpu, quiet, 0x3012u, 3u) +
+                          pdp_limits_send_self(cpu, quiet, 0x3013u, 80u) +
+                          pdp_limits_send_self(cpu, quiet, 0x3014u, 5u);
+    expect(sent == 208u, "adhoc PDP limits: every send returns 0");
+    pdp_limits_expect(zero, "a buffer of 0 bytes holds nothing", 120u, 120u, 0u);
+    pdp_limits_expect(negative, "a buffer of -1 bytes holds nothing", 3u, 3u, 0u);
+    pdp_limits_expect(small, "80 small datagrams fill 50 slots", 80u, 0u, 30u);
+    pdp_limits_expect(quiet, "a socket beside them keeps its own count", 5u, 0u, 0u);
+    expect(adh(0xa62c6f57u /* AdhocTerm */, 0u, 0u, 0u) == 0u, "adhoc PDP limits: AdhocTerm");
+    s_pdp_limits_log[0] = '\0';
+    expect(capturing, "adhoc PDP limits: stderr capture");
+    if (capturing) {
+        hle_data_stderr_capture_end(capture, saved_fd, s_pdp_limits_log, sizeof(s_pdp_limits_log));
+        fprintf(stderr, "%s", s_pdp_limits_log);
+    }
+    expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u && net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u,
+           "adhoc PDP limits: AdhocctlTerm + NetTerm");
+    s_pdp_limits_done = 1;
+}
+
+static void test_adhoc_pdp_limits(void) {
+    extern void sr_hle_test_set_adhoc_transport(NkAdhocTransport *t);
+    s_adh_p2_net = nk_loopnet_create();
+    expect(s_adh_p2_net != NULL, "adhoc PDP limits: create NkAdhocLoopNet");
+    if (!s_adh_p2_net) return;
+    s_pdp_limits_done = 0;
+    const uint32_t loaded_end = adh_fixture_begin();
+    sr_hle_test_set_adhoc_transport(nk_loopnet_console(s_adh_p2_net, 1));
+    adh_run(ADH_P2_MAIN, pdp_limits_main_fn);
+    expect(s_pdp_limits_done == 1, "adhoc PDP limits: flow completed");
+    const char *log = s_pdp_limits_log;
+    expect(count_occurrences(log, "HLE: PDP socket port 12305 has dropped") == 3 &&
+               strstr(log, "port 12305 has dropped 1 datagram(s) of 1 so far") != NULL &&
+               strstr(log, "port 12305 has dropped 10 datagram(s) of 10 so far") != NULL &&
+               strstr(log, "port 12305 has dropped 100 datagram(s) of 100 so far") != NULL,
+           "adhoc PDP limits: the log names drops 1, 10 and 100 of 120");
+    expect(strstr(log, "did not fit the buffer (queued=0 bytes in 0 datagram(s), bufsize=0)") != NULL &&
+               strstr(log, "found all queue slots in use (queued=200 bytes in 50 datagram(s), bufsize=1024)") !=
+                   NULL &&
+               strstr(log, "the size the game asked for") == NULL,
+           "adhoc PDP limits: the log says which limit a datagram met");
+    expect(count_occurrences(log, " closed: ") == 3 &&
+               strstr(log, "port 12305 closed: 120 of 120 received datagram(s) dropped (120 did not fit its "
+                           "0-byte buffer, 0 found all 50 queue slots in use)") != NULL &&
+               strstr(log, "port 12306 closed: 3 of 3 received") != NULL &&
+               strstr(log, "port 12307 closed: 30 of 80 received datagram(s) dropped (0 did not fit its "
+                           "1024-byte buffer, 30 found all 50 queue slots in use)") != NULL,
+           "adhoc PDP limits: sceNetAdhocTerm logs the total of each socket that dropped anything");
     hle_net_reset();
     sr_hle_test_set_adhoc_transport(NULL);
     adh_fixture_end(loaded_end);
@@ -14281,16 +14423,21 @@ static void adh_audit_main_fn(CpuState *cpu) {
     const int32_t pdp_b = (int32_t)adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, 0x3102u, 0x4000u);
     expect(pdp_b > 0, "adhoc audit: PdpCreate B");
     s_adh_shim.pdp_send_force = NK_NET_DEAD;
+    s_adh_shim.pdp_recv_dead = 1;
     const uint32_t bdead_rc = adh_call_full(0xabed3790u /* PdpSend */, cpu->r[29], (uint32_t)pdp_b,
                                             ADH_P2_FLIP_MAC, 0x3102u, ADH_P2_BUF, 8u, 0u, 1u, 0u);
-    s_adh_shim.pdp_send_force = 0;
     const uint32_t after_rc = adh_call_full(0xabed3790u /* PdpSend */, cpu->r[29], (uint32_t)pdp_b,
                                             ADH_P2_PEER_MAC, 0x3102u, ADH_P2_BUF, 8u, 0u, 1u, 0u);
+    s_adh_shim.pdp_send_force = 0;
+    s_adh_shim.pdp_recv_dead = 0;
+    const uint32_t back_rc = adh_call_full(0xabed3790u /* PdpSend */, cpu->r[29], (uint32_t)pdp_b,
+                                           ADH_P2_PEER_MAC, 0x3102u, ADH_P2_BUF, 8u, 0u, 1u, 0u);
     {
-        char msg[192];
-        snprintf(msg, sizeof(msg), "adhoc audit: a broadcast on a dead stream answers DISCONNECTED and the "
-                 "socket stays lost (got 0x%08x, then 0x%08x)", bdead_rc, after_rc);
-        expect(bdead_rc == 0x8041070cu && after_rc == 0x8041070cu, msg);
+        char msg[224];
+        snprintf(msg, sizeof(msg), "adhoc audit: a broadcast on a dead stream answers DISCONNECTED, the "
+                 "socket stays lost while the stream is, and works again with it (got 0x%08x, 0x%08x, "
+                 "then 0x%08x)", bdead_rc, after_rc, back_rc);
+        expect(bdead_rc == 0x8041070cu && after_rc == 0x8041070cu && back_rc == 0u, msg);
     }
 
     expect(adh(0x7f27bb5eu /* PdpDelete */, (uint32_t)pdp_a, 0u, 0u) == 0u &&
@@ -14326,14 +14473,16 @@ static void test_adhoc_audit_20261117_shim(void) {
     s_adh_p2_net = NULL;
 }
 
-/* ---- Audit 2026-11-17, second unit: AbortSendData ends the aborted send, a full matching event
- * queue reports what it drops, and GetPtpStat counts no pending bytes on a socket with no
+/* ---- Audit 2026-11-17, second unit: AbortSendData ends the aborted send, matching reads no more
+ * packets than its event queue has room for (#4949), and GetPtpStat counts no pending bytes on a socket with no
  * transport. Over the shim, with peer 0 as the matching child. */
 extern uint32_t sr_hle_test_match_events_dropped(void);
 static NkAdhocTransport *s_u02_peer;
 static int s_u02_peer_pdp;
 static uint8_t s_u02_self_mac[6];
 static int s_u02_flood;    /* BULK packets peer 0 sends at the next DATA delivery */
+static int s_u02_slow;     /* the next DATA delivery takes 11 s, past the peer timeout, and peer 0
+                              sends a PING before it ends */
 static int s_u02_events[16];
 static int s_u02_done;
 
@@ -14347,6 +14496,13 @@ static void u02_match_cb_fn(CpuState *cpu) {
         for (int i = 0; i < n; i++)
             (void)s_u02_peer->ops->pdp_send(s_u02_peer, s_u02_peer_pdp, s_u02_self_mac, 0x5102u, pkt,
                                             sizeof(pkt));
+    }
+    if (ev == 11 /* DATA */ && s_u02_slow) {
+        static const uint8_t ping[1] = {0u};
+        s_u02_slow = 0;
+        adh_audit_delay(cpu, 11000000u);
+        (void)s_u02_peer->ops->pdp_send(s_u02_peer, s_u02_peer_pdp, s_u02_self_mac, 0x5102u, ping,
+                                        sizeof(ping));
     }
     cpu->r[2] = 0u;
 }
@@ -14430,24 +14586,35 @@ static void adh_u02_main_fn(CpuState *cpu) {
     adh_audit_delay(cpu, 50000u);
     expect(s_u02_events[12] == 1, "adhoc audit u02: the send after the abort gets its DATA_ACK");
 
-    /* F-995596b0: a full event queue reports each event it cannot hold. 64 DATA packets wait at
-     * the first delivery (32 already moved to the socket's queue by GetPtpStat's pump, 32 in the
-     * medium); the first DATA delivery has peer 0 send 32 more, which meet a queue with one free
-     * slot. */
+    /* #4949: a burst longer than the event queue loses no event. 50 DATA packets, what a PDP socket
+     * holds, wait at the first delivery (25 already moved to the socket's queue by GetPtpStat's
+     * pump, 25 in the medium); the first DATA delivery has peer 0 send 32 more. */
     const int data0 = s_u02_events[11];
-    u02_peer_send_bulk(32);
+    u02_peer_send_bulk(25);
     MEM_W32(ADH_P2_LEN, 0u);
     (void)adh(0xb9685118u /* GetPtpStat */, ADH_P2_LEN, 0u, 0u);
-    u02_peer_send_bulk(32);
+    u02_peer_send_bulk(25);
     s_u02_flood = 32;
     for (int w = 0; w < 10; w++) adh_audit_delay(cpu, 20000u);
     {
         const int delivered = s_u02_events[11] - data0;
         const uint32_t dropped = sr_hle_test_match_events_dropped();
         char msg[192];
-        snprintf(msg, sizeof(msg), "adhoc audit u02: 96 DATA events, each delivered or counted as dropped "
+        snprintf(msg, sizeof(msg), "adhoc audit u02: all 82 DATA events are delivered "
                  "(delivered %d, dropped %u)", delivered, dropped);
-        expect(s_u02_flood == 0 && dropped > 0u && delivered + (int)dropped == 96, msg);
+        expect(s_u02_flood == 0 && delivered == 82 && dropped == 0u, msg);
+    }
+
+    /* A callback that outlasts the peer timeout: the PING that arrived meanwhile is read before the
+     * peer is judged silent, so the game gets no TIMEOUT for it. */
+    s_u02_slow = 1;
+    u02_peer_send_bulk(1);
+    for (int w = 0; w < 112; w++) adh_audit_delay(cpu, 100000u); /* 11.2 s: the callback has ended */
+    {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "adhoc audit u02: no TIMEOUT for a peer whose PING waited (TIMEOUT %d)",
+                 s_u02_events[8]);
+        expect(s_u02_slow == 0 && s_u02_events[8] == 0, msg);
     }
 
     /* F-05efa617: once peer 0 has left the group a send waits for its timeout; AbortSendData ends
@@ -14574,6 +14741,28 @@ static void adh_u02_scan_main_fn(CpuState *cpu) {
         expect(s_adh_events == 2u && ADH_AT(1).event == 3 && ADH_AT(1).error == 0u && info_rc == 0u &&
                    MEM_R32(ADH_P2_LEN) == 2u * 28u, msg);
     }
+
+    /* #4950: in a group, a lobby that says nothing for longer than the request timeout costs the
+     * game no member: Scan and Create there start no request. */
+    expect(adh(ADH_NID_CONNECT, adh_name(0, "NKSCANA1"), 0u, 0u) == 0u,
+           "adhoc audit u02 scan: Connect joins peer 0's group");
+    adh_p2_wait_state(cpu, 1u, 3u);
+    s_adh_shim.hold_lobby = 1;
+    s_adh_shim.hold_budget = 0u;
+    const uint32_t in_scan_rc = adh(ADH_NID_SCAN, 0u, 0u, 0u);
+    const uint32_t in_create_rc = adh(ADH_NID_CREATE, adh_name(0, "NKOTHER1"), 0u, 0u);
+    for (int w = 0; w < 120; w++) adh_audit_delay(cpu, 50000u); /* 6 s > 5 s */
+    {
+        const uint8_t want[1][6] = {{0x02u, 0x11u, 0x22u, 0x33u, 0x44u, 0x81u}};
+        char msg[224];
+        snprintf(msg, sizeof(msg), "adhoc audit u02 scan: a silent lobby leaves the group and its member "
+                 "alone (Scan 0x%08x, Create 0x%08x, state %u, events %u, last 0x%08x)", in_scan_rc,
+                 in_create_rc, adh_state(), s_adh_events, ADH_AT(s_adh_events - 1u).error);
+        expect(in_scan_rc == 0u && in_create_rc == 0u && adh_state() == 1u && s_adh_events == 5u &&
+                   ADH_AT(3).error == 0x80410b02u && ADH_AT(4).error == 0x80410b02u &&
+                   adh_audit_peer_list_is(want, 1), msg);
+    }
+    s_adh_shim.hold_lobby = 0;
     expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u && net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u,
            "adhoc audit u02 scan: cleanup");
     s_u02_scan_done = 1;
@@ -15970,6 +16159,9 @@ typedef struct {
     /* Progress the guest waits for in host time (#3042), counted once the frames are sent. */
     atomic_int joins_answered;    /* group joins answered with their BSSID */
     atomic_int mid_session_drops; /* pump passes that closed every in-group lobby connection */
+    atomic_int pings_seen;        /* lobby PING frames */
+    atomic_int drop_streams;      /* closes every PDP socket's and PTP listener's stream once */
+    atomic_int stream_drops;      /* passes that did */
     volatile int silent_lobby;
     volatile int hold_connect_reply; /* joins the group but keeps the members and the BSSID back */
     volatile int inject_late_reply;  /* sends a member and a BSSID to a logged-in client once */
@@ -16090,6 +16282,7 @@ static void mr_pump_once(AdhP2MiniRelay *r) {
             /* A silent lobby holds a scan back unanswered, as a slow server does: TCP keeps the
              * request, and the server answers it, in order, once it speaks again. */
             if (op == 4u && r->silent_lobby) break;
+            if (op == 0u) atomic_fetch_add(&r->pings_seen, 1);
             if (op == 1u) {
                 memcpy(p->mac, p->rx + 1, 6u);
                 memcpy(p->nick, p->rx + 7, 128u);
@@ -16162,6 +16355,14 @@ static void mr_pump_once(AdhP2MiniRelay *r) {
         }
     }
     if (dropped_mid_session) atomic_fetch_add(&r->mid_session_drops, 1);
+    if (atomic_exchange(&r->drop_streams, 0)) {
+        for (int i = 0; i < 24; i++) {
+            MiniRelayConn *dc = &r->conns[i];
+            if (!dc->active || (dc->kind != 0 && dc->kind != 1)) continue;
+            adh_p2_close_sock(dc->fd); dc->fd = ADH_P2_BAD_SOCK; dc->active = 0;
+        }
+        atomic_fetch_add(&r->stream_drops, 1);
+    }
     for (int i = 0; i < 24; i++) {
         MiniRelayConn *dc = &r->conns[i];
         if (!dc->active) continue;
@@ -16275,6 +16476,9 @@ static int mr_start(AdhP2MiniRelay *r) {
     atomic_init(&r->drop_lobby_mid_session, 0);
     atomic_init(&r->joins_answered, 0);
     atomic_init(&r->mid_session_drops, 0);
+    atomic_init(&r->pings_seen, 0);
+    atomic_init(&r->drop_streams, 0);
+    atomic_init(&r->stream_drops, 0);
     r->lobby_lsn = socket(AF_INET, SOCK_STREAM, 0);
     r->data_lsn = socket(AF_INET, SOCK_STREAM, 0);
     if (r->lobby_lsn == ADH_P2_BAD_SOCK || r->data_lsn == ADH_P2_BAD_SOCK) return 0;
@@ -16551,8 +16755,17 @@ static void d3_main_fn(CpuState *cpu) {
     expect(s_adh_events == 1u && ADH_AT(0).event == 2 &&
            ADH_AT(0).error == 0x80410b09u && adh_state() == 0u, msg);
     const uint32_t after_dead = adh(ADH_NID_SCAN, 0u, 0u, 0u);
-    snprintf(msg, sizeof(msg), "d3.1: Scan after dead lobby returns DISCONNECTED, not BUSY (0x%08x)", after_dead);
+    snprintf(msg, sizeof(msg), "d3.1: Scan straight after dead lobby returns DISCONNECTED, not BUSY (0x%08x)",
+             after_dead);
     expect(after_dead == 0x80410b09u, msg);
+    /* #5661: from two seconds after the last login on, a request logs in again. */
+    nk_relay_client_advance_clock_for_test(3000u);
+    s_d3_srv->drop_lobby_on_connect = 0;
+    const uint32_t later_rc = adh(ADH_NID_SCAN, 0u, 0u, 0u);
+    for (int w = 0; w < 200 && s_adh_events < 2u; w++) d3_step(cpu);
+    snprintf(msg, sizeof(msg), "d3.1: a later Scan logs in again and completes (rc=0x%08x events=%u ev=%d)",
+             later_rc, s_adh_events, s_adh_events > 1u ? ADH_AT(1).event : -1);
+    expect(later_rc == 0u && s_adh_events == 2u && ADH_AT(1).event == 3 && ADH_AT(1).error == 0u, msg);
     expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u &&
            net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u, "d3.1: cleanup");
 
@@ -16593,10 +16806,23 @@ static void d3_main_fn(CpuState *cpu) {
            adh_init(0x2000u, 0x30u, ADH_ID) == 0u &&
            adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u &&
            adh(ADH_NID_SCAN, 0u, 0u, 0u) == 0u, "d3.3: Scan starts against silent lobby");
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    static char timeout_log[4096];
+    timeout_log[0] = '\0';
+    for (int w = 0; w < 20; w++) d3_step(cpu); /* the login reaches the server in real time */
+    const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
     for (int w = 0; w < 120 && s_adh_events == 0u; w++) {
         cpu->r[4] = 50000u; /* 120 * 50ms = 6.0s virtual time > 5.0s adhocDefaultTimeout */
         (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
     }
+    if (capturing) {
+        hle_data_stderr_capture_end(capture, saved_fd, timeout_log, sizeof(timeout_log));
+        fprintf(stderr, "%s", timeout_log);
+    }
+    expect(strstr(timeout_log, "HLE: online ad hoc scan given up: the server did not answer within 5000 ms; "
+                               "the game gets TIMEOUT and can ask again") != NULL,
+           "d3.3: the log names the request and that the server was silent");
     snprintf(msg, sizeof(msg),
              "d3.3: silent lobby times out Scan with ERROR/TIMEOUT (events=%u ev=%d err=0x%08x state=%u)",
              s_adh_events, s_adh_events ? ADH_AT(0).event : -1,
@@ -17102,6 +17328,290 @@ static void test_adhoc_turned_off_ends_data_streams(void) {
 #ifdef _WIN32
     WSACleanup();
 #endif
+}
+
+/* ---- #5661: a paused game keeps its place, and a short loss ends with the game connected -------- */
+static AdhP2MiniRelay *s_back_srv;
+static NkAdhocTransport *s_back_peer;
+static int s_back_done;
+static int s_back_pings0;
+static unsigned s_back_frames;
+static uint64_t s_back_frame_deadline;
+
+/* The pause menu's frame: each turn stands for six seconds, longer than the PING interval, until the
+ * relay has read three PINGs or five seconds of real time have passed. */
+static SrPauseFrame back_pause_frame(void) {
+    if (s_back_frames++ == 0u) s_back_frame_deadline = sr_host_monotonic_ms() + ADH_P2_PEER_WAIT_MS;
+    if (s_back_frames <= 3u) nk_relay_client_advance_clock_for_test(6000u);
+#ifdef _WIN32
+    Sleep(2u);
+#else
+    adh_p2_usleep(2000u);
+#endif
+    return atomic_load(&s_back_srv->pings_seen) - s_back_pings0 >= 3 ||
+                   sr_host_monotonic_ms() >= s_back_frame_deadline
+               ? SR_PAUSE_FRAME_RESUME
+               : SR_PAUSE_FRAME_CONTINUE;
+}
+
+/* Lobby connections the relay holds: the peer's and the game's. */
+static int back_lobbies(void) {
+    int n = 0;
+    for (int i = 0; i < 6; i++) n += s_back_srv->peers[i].active ? 1 : 0;
+    return n;
+}
+
+static const char *s_back_off_path;
+
+/* The launcher turns Online play off while the pause menu is open. */
+static SrPauseFrame back_turn_off_frame(void) {
+    if (s_back_frames++ == 0u) {
+        FILE *marker = fopen(s_back_off_path, "wb");
+        if (marker) fclose(marker);
+        s_back_frame_deadline = sr_host_monotonic_ms() + ADH_P2_PEER_WAIT_MS;
+    }
+#ifdef _WIN32
+    Sleep(2u);
+#else
+    adh_p2_usleep(2000u);
+#endif
+    return back_lobbies() == 1 || sr_host_monotonic_ms() >= s_back_frame_deadline ? SR_PAUSE_FRAME_RESUME
+                                                                                  : SR_PAUSE_FRAME_CONTINUE;
+}
+
+static void back_step(CpuState *cpu) {
+    s_back_peer->ops->pump(s_back_peer);
+    d3_step(cpu);
+}
+
+static uint32_t back_pdp_recv(CpuState *cpu, int32_t pdp) {
+    MEM_W32(ADH_P2_LEN, 64u);
+    return adh_call_full(0xdfe53e03u /* PdpRecv */, cpu->r[29], (uint32_t)pdp, ADH_P2_STAT, ADH_P2_PORT,
+                         ADH_P2_BUF, ADH_P2_LEN, 0u, 1u /* nonblock */, 0u);
+}
+
+/* The peer sends one datagram to the game's socket; whether the game receives it. */
+static bool back_pdp_works(CpuState *cpu, int peer_pdp, const uint8_t self_mac[6], int32_t pdp, char tag) {
+    uint32_t rc = 0x80410709u;
+    for (int w = 0; w < 200 && rc != 0u; w++) {
+        if (w % 40 == 0)
+            (void)s_back_peer->ops->pdp_send(s_back_peer, peer_pdp, self_mac, 0x5400u, &tag, 1u);
+        back_step(cpu);
+        rc = back_pdp_recv(cpu, pdp);
+    }
+    while (back_pdp_recv(cpu, pdp) == 0u) {} /* a repeated one */
+    return rc == 0u && MEM_R8(ADH_P2_BUF) == (uint8_t)tag;
+}
+
+static void back_drop_streams(CpuState *cpu) {
+    const int before = atomic_load(&s_back_srv->stream_drops);
+    atomic_store(&s_back_srv->drop_streams, 1);
+    expect(adh_p2_wait_peer(cpu, &s_back_srv->stream_drops, before + 1),
+           "back: fixture relay closed the data streams");
+}
+
+static void back_main_fn(CpuState *cpu) {
+    static const uint8_t peer_mac[6] = {0x02u, 0x54u, 0x55u, 0x66u, 0x77u, 0x88u};
+    const uint8_t grp[8] = {'B', 'A', 'C', 'K', 'G', 'R', 'P', '1'};
+    char msg[256];
+    NkAdhocRelayConfig pcfg = {"127.0.0.1", s_back_srv->lobby_port, s_back_srv->data_port, 0u};
+    NkAdhocRelayClient *peer_rc = nk_relay_client_create(&pcfg);
+    s_back_peer = peer_rc ? nk_relay_client_transport(peer_rc) : NULL;
+    const bool peer_up = s_back_peer &&
+                         s_back_peer->ops->login(s_back_peer, peer_mac, "BackPeer", "TEST00001") == NK_NET_OK &&
+                         s_back_peer->ops->connect(s_back_peer, grp) == NK_NET_OK;
+    expect(peer_up, "back: the peer logs in");
+    if (!peer_up) goto cleanup;
+    const int peer_pdp = s_back_peer->ops->pdp_open(s_back_peer, 0x5401u);
+    for (int w = 0; w < 400 && atomic_load(&s_back_srv->joins_answered) == 0; w++) back_step(cpu);
+    s_adh_events = 0u;
+    expect(adh_startup() && adh(ADH_NID_WLAN_ETHER, ADH_P2_SELF_MAC, 0u, 0u) == 0u &&
+               adh(ADH_NID_CREATE, adh_name(0, "BACKGRP1"), 0u, 0u) == 0u &&
+               adh(0xe1d621d7u /* AdhocInit */, 0x20000u, 0u, 0u) == 0u, "back: the game asks for the group");
+    uint8_t self_mac[6];
+    for (uint32_t i = 0u; i < 6u; i++) self_mac[i] = MEM_R8(ADH_P2_SELF_MAC + i);
+    for (int w = 0; w < 400 && adh_state() != 1u; w++) back_step(cpu);
+    const int32_t pdp = (int32_t)adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, 0x5400u, 0x1000u);
+    const int32_t lsn = (int32_t)adh_call_full(0xe08bdac1u /* PtpListen */, cpu->r[29], ADH_P2_SELF_MAC,
+                                               0x5402u, 0x1000u, 100000u, 3u, 2u, 0u, 0u);
+    expect(adh_state() == 1u && pdp > 0 && lsn > 0 && peer_pdp >= 0 &&
+               back_pdp_works(cpu, peer_pdp, self_mac, pdp, 'a'),
+           "back: in the group with a PDP socket that receives and a PTP listener");
+
+    /* A pause of 18 seconds: the relay still hears from the game. */
+    static const SrPauseHost pause_host = {.frame = back_pause_frame};
+    const SrPauseHost *old_host = sr_sched_pause_host;
+    sr_sched_pause_host = &pause_host;
+    s_back_frames = 0u;
+    s_back_pings0 = atomic_load(&s_back_srv->pings_seen);
+    const uint64_t pauses0 = sched_pause_count();
+    const SrPauseVerdict asked = sched_pause_request(SR_PAUSE_SRC_SCRIPT);
+    for (int w = 0; w < 20 && sched_pause_count() == pauses0; w++) d3_step(cpu);
+    sr_sched_pause_host = old_host;
+    const int pings = atomic_load(&s_back_srv->pings_seen) - s_back_pings0;
+    snprintf(msg, sizeof(msg), "back: a paused game still pings the relay (verdict %d, pauses %u, turns %u, "
+             "PINGs %d)", (int)asked, (unsigned)(sched_pause_count() - pauses0), s_back_frames, pings);
+    expect(asked == SR_PAUSE_ACCEPTED && sched_pause_count() == pauses0 + 1u && pings >= 3 &&
+               adh_state() == 1u && s_adh_events == 1u, msg);
+
+    /* The relay ends the data streams, the lobby stays up: the sockets go on. */
+    back_drop_streams(cpu);
+    int gone = 0;
+    for (int w = 0; w < 60; w++) {
+        back_step(cpu);
+        if (back_pdp_recv(cpu, pdp) == 0x8041070cu) gone++;
+    }
+    snprintf(msg, sizeof(msg), "back: the PDP socket receives on a new stream and never answered "
+             "DISCONNECTED (%d times)", gone);
+    expect(back_pdp_works(cpu, peer_pdp, self_mac, pdp, 'b') && gone == 0, msg);
+    const int conn = s_back_peer->ops->ptp_open(s_back_peer, 0x5403u, self_mac, 0x5402u);
+    uint32_t child = 0x80410709u;
+    for (int w = 0; w < 200 && (int32_t)child <= 0; w++) {
+        back_step(cpu);
+        child = adh_call_full(0x9df81198u /* PtpAccept */, cpu->r[29], (uint32_t)lsn, 0u, 0u, 0u,
+                              1u /* nonblock */, 0u, 0u, 0u);
+    }
+    snprintf(msg, sizeof(msg), "back: the PTP listener accepts on a new stream (peer %d, PtpAccept 0x%08x)",
+             conn, child);
+    expect(conn >= 0 && (int32_t)child > 0, msg);
+
+    /* The lobby and the streams are lost: the game is told once, and its next Connect brings the
+     * lobby back, and the PDP socket with it. */
+    if (!mr_drop_lobby_mid_session(cpu, s_back_srv, "back")) goto cleanup;
+    back_drop_streams(cpu);
+    uint32_t lost_rc = 0u;
+    for (int w = 0; w < 200 && (s_adh_events < 2u || lost_rc != 0x8041070cu); w++) {
+        back_step(cpu);
+        lost_rc = back_pdp_recv(cpu, pdp);
+    }
+    snprintf(msg, sizeof(msg), "back: with the lobby lost the game gets DISCONNECT and its socket "
+             "DISCONNECTED (events %u, state %u, PdpRecv 0x%08x)", s_adh_events, adh_state(), lost_rc);
+    expect(s_adh_events == 2u && ADH_AT(1).event == 2 && ADH_AT(1).error == 0x80410b09u &&
+               adh_state() == 0u && lost_rc == 0x8041070cu, msg);
+    nk_relay_client_advance_clock_for_test(3000u);
+    expect(nk_relay_client_reconnect(peer_rc) == NK_NET_OK &&
+               s_back_peer->ops->connect(s_back_peer, grp) == NK_NET_OK, "back: the peer returns");
+    const uint32_t join_rc = adh(ADH_NID_CONNECT, adh_name(0, "BACKGRP1"), 0u, 0u);
+    for (int w = 0; w < 400 && s_adh_events < 3u; w++) back_step(cpu);
+    snprintf(msg, sizeof(msg), "back: the next Connect logs in again and joins (rc 0x%08x, events %u, "
+             "state %u)", join_rc, s_adh_events, adh_state());
+    expect(join_rc == 0u && s_adh_events == 3u && ADH_AT(2).event == 1 && ADH_AT(2).error == 0u &&
+               adh_state() == 1u, msg);
+    expect(back_pdp_works(cpu, peer_pdp, self_mac, pdp, 'c'),
+           "back: the PDP socket made before the loss receives again");
+
+    /* Online play turned off in the launcher ends the connections of a paused game too. */
+    static const SrPauseHost off_host = {.frame = back_turn_off_frame};
+    const int lobbies = back_lobbies();
+    s_back_frames = 0u;
+    sr_sched_pause_host = &off_host;
+    const uint64_t pauses1 = sched_pause_count();
+    (void)sched_pause_request(SR_PAUSE_SRC_SCRIPT);
+    for (int w = 0; w < 20 && sched_pause_count() == pauses1; w++) d3_step(cpu);
+    sr_sched_pause_host = old_host;
+    snprintf(msg, sizeof(msg), "back: turned off during a pause, the game's lobby connection ends (%d, then "
+             "%d)", lobbies, back_lobbies());
+    expect(lobbies == 2 && back_lobbies() == 1 && sched_pause_count() == pauses1 + 1u, msg);
+cleanup:
+    nk_relay_client_destroy(peer_rc);
+    s_back_peer = NULL;
+    (void)adh(0xa62c6f57u /* AdhocTerm */, 0u, 0u, 0u);
+    (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
+    (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
+    expect(sr_sched_pause_keep_alive == NULL, "back: no pause calls into an ended session");
+    s_back_done = 1;
+}
+
+static void test_adhoc_pause_and_reconnect(void) {
+#ifdef _WIN32
+    WSADATA wsa;
+    expect(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "back: WSAStartup");
+#endif
+    AdhP2MiniRelay srv;
+    expect(mr_start(&srv), "back: mini relay started");
+    if (srv.running) {
+        static char off_path[512];
+        snprintf(off_path, sizeof(off_path), "%s/hle_adhoc_pause_off.marker", HLE_BUILD_ROOT);
+        (void)remove(off_path);
+        s_back_srv = &srv;
+        s_back_off_path = off_path;
+        char srv_spec[64];
+        snprintf(srv_spec, sizeof(srv_spec), "127.0.0.1:%u,%u", (unsigned)srv.lobby_port,
+                 (unsigned)srv.data_port);
+        s_back_done = 0;
+        const uint32_t loaded_end = adh_fixture_begin();
+        hle_test_setenv("SR_ADHOC_ENABLED", "1");
+        hle_test_setenv("SR_ADHOC_SERVER", srv_spec);
+        hle_test_setenv("SR_ADHOC_PORT_OFFSET", "0");
+        hle_test_setenv("SR_ADHOC_OFF_FILE", off_path);
+        hle_net_reset();
+        adh_run(ADH_P2_MAIN, back_main_fn);
+        expect(s_back_done == 1, "back: flow completed");
+        hle_net_reset();
+        hle_test_setenv("SR_ADHOC_OFF_FILE", NULL);
+        (void)remove(off_path);
+        hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+        hle_test_setenv("SR_ADHOC_SERVER", NULL);
+        hle_test_setenv("SR_ADHOC_PORT_OFFSET", NULL);
+        adh_fixture_end(loaded_end);
+        mr_stop(&srv);
+        s_back_srv = NULL;
+    }
+#ifdef _WIN32
+    WSACleanup();
+#endif
+}
+
+/* #4765: a run that ends with a PDP socket still open logs what the socket dropped. The child leaves
+ * the socket to the exit handler the relay client installs. */
+static void pdp_exit_child_fn(CpuState *cpu) {
+    int32_t id = 0;
+    if (adh_startup() && adh(ADH_NID_WLAN_ETHER, ADH_P2_SELF_MAC, 0u, 0u) == 0u &&
+        adh(0xe1d621d7u /* AdhocInit */, 0x20000u, 0u, 0u) == 0u)
+        id = (int32_t)adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, 0x3021u, 8u);
+    exit(id > 0 && pdp_limits_send_self(cpu, id, 0x3021u, 7u) == 7u ? 0 : 97);
+}
+
+static int run_adhoc_pdp_exit_child(void) {
+    char log[MAX_PATH];
+    static AdhP2MiniRelay srv; /* its thread runs until the process ends */
+    if (!adh_fault_log(log, sizeof(log), getenv("SR_FLIGHT_OUTPUT")) || !freopen(log, "w", stderr)) return 96;
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 95;
+#endif
+    if (!mr_start(&srv)) return 94;
+    char srv_spec[64];
+    snprintf(srv_spec, sizeof(srv_spec), "127.0.0.1:%u,%u", (unsigned)srv.lobby_port, (unsigned)srv.data_port);
+    (void)adh_fixture_begin();
+    hle_test_setenv("SR_ADHOC_ENABLED", "1");
+    hle_test_setenv("SR_ADHOC_SERVER", srv_spec);
+    hle_test_setenv("SR_ADHOC_PORT_OFFSET", "0");
+    hle_net_reset();
+    adh_run(ADH_P2_MAIN, pdp_exit_child_fn);
+    return 98; /* the run never comes back here */
+}
+
+static void test_adhoc_pdp_drops_logged_at_exit(const char *self) {
+    char log[MAX_PATH], bundle[MAX_PATH];
+    if (!self || !adh_fault_paths(log, bundle, sizeof(log))) {
+        expect(0, "adhoc PDP exit: the selftest knows its own path and its scratch root");
+        return;
+    }
+    remove(log);
+    hle_test_setenv("SR_FLIGHT_OUTPUT", bundle);
+    const int status = aot_spawn_self(self, "--adhoc-pdp-exit-child");
+    hle_test_setenv("SR_FLIGHT_OUTPUT", NULL);
+    static char text[16384];
+    char msg[160];
+    (void)adh_read_file(log, text, sizeof(text));
+    snprintf(msg, sizeof(msg), "adhoc PDP exit: a run that ends with the socket open logs its total (status %d)",
+             status);
+    expect(status == 0 &&
+               strstr(text, "HLE: PDP socket port 12321 closed: 5 of 7 received datagram(s) dropped (5 did not "
+                            "fit its 8-byte buffer, 0 found all 50 queue slots in use)") != NULL, msg);
+    remove(log);
+    remove(bundle);
 }
 
 static void test_adhoc_d3_dead_and_silent_lobby(void) {
@@ -84625,6 +85135,8 @@ static int hle_selftest_main(int argc, char **argv) {
 
     if (argc > 1 && strcmp(argv[1], "--adhocctl-handler-fault-child") == 0)
         return run_adhocctl_handler_fault_child();
+    if (argc > 1 && strcmp(argv[1], "--adhoc-pdp-exit-child") == 0)
+        return run_adhoc_pdp_exit_child();
     if (argc > 1 && strcmp(argv[1], "--adhoc-two-process-host") == 0)
         return run_adhoc_two_process_child(ADH2P_ROLE_HOST, false);
     if (argc > 1 && strcmp(argv[1], "--adhoc-two-process-join") == 0)
@@ -84685,6 +85197,8 @@ static int hle_selftest_main(int argc, char **argv) {
         test_adhoc_online_play_init_contract();
         test_adhoc_offline_refusal_stays_closed();
         test_adhoc_online_loopnet_e2e();
+        test_adhoc_pdp_limits();
+        test_adhoc_pdp_drops_logged_at_exit(argv[0]);
         test_netconf_adhoc_dialog();
         test_adhoc_audit_20261117_shim();
         test_adhoc_audit_20261117_u02();
@@ -84697,6 +85211,7 @@ static int hle_selftest_main(int argc, char **argv) {
         test_adhoc_d3_dead_and_silent_lobby();
         test_adhoc_turned_off_in_launcher();
         test_adhoc_turned_off_ends_data_streams();
+        test_adhoc_pause_and_reconnect();
         test_adhoc_d8_d9_regressions();
         test_adhoc_online_all_39_handlers_real_tcp();
         test_adhoc_two_process_loopback(argv[0]);
@@ -84934,6 +85449,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_adhoc_online_play_init_contract();
     test_adhoc_offline_refusal_stays_closed();
     test_adhoc_online_loopnet_e2e();
+    test_adhoc_pdp_limits();
+    test_adhoc_pdp_drops_logged_at_exit(argc > 0 ? argv[0] : NULL);
     test_netconf_adhoc_dialog();
     test_adhoc_audit_20261117_shim();
     test_adhoc_audit_20261117_u02();
@@ -84946,6 +85463,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_adhoc_d3_dead_and_silent_lobby();
     test_adhoc_turned_off_in_launcher();
     test_adhoc_turned_off_ends_data_streams();
+    test_adhoc_pause_and_reconnect();
     test_adhoc_d8_d9_regressions();
     test_adhoc_online_all_39_handlers_real_tcp();
     test_adhoc_two_process_loopback(argv[0]);

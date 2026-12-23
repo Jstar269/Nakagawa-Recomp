@@ -7099,6 +7099,43 @@ static void test_pause_s7_forces_lone_busy_thread_switch(void) {
     s_tcb[spinner].coro = NULL;
 }
 
+/* #5661: an open pause calls sr_sched_pause_keep_alive on every turn, with the menu open and with the
+ * app in the background, and a game that runs never does. */
+static unsigned g_keep_alive_calls, g_keep_alive_away_turns;
+static void keep_alive_count(void) {
+    g_keep_alive_calls++;
+    expect(sched_pause_active() && s_vtime_us == 1000u, "S21 the keep-alive runs only while the guest stands still");
+}
+static int keep_alive_backgrounded(void) { return g_keep_alive_away_turns != 0u; }
+static void keep_alive_drain(void) {
+    if (g_keep_alive_away_turns) g_keep_alive_away_turns--;
+}
+
+static void test_pause_s21_keep_alive_on_every_turn(void) {
+    pause_test_reset(1, 1000u);
+    SrPauseHost host = s_pause_test_host;
+    host.backgrounded = keep_alive_backgrounded;
+    host.drain = keep_alive_drain;
+    sr_sched_pause_host = &host;
+    s_clock_epoch_ns = 0u;
+    s_vbl_next_ns = 0u;
+    s_vbl_next_us = UINT64_MAX;
+    s_vtime_us = 1000u;
+    g_keep_alive_calls = 0u;
+    g_keep_alive_away_turns = 0u;
+    g_pause_test_resume_after = 5u;
+    sr_sched_pause_keep_alive = keep_alive_count;
+    expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_ACCEPTED && g_keep_alive_calls == 0u,
+           "S21 a pause that has not begun calls nothing");
+    expect(sched_pause_run() == SR_PAUSE_EXIT_RESUME && g_keep_alive_calls == 5u,
+           "S21 five turns of the pause menu, five calls");
+    g_keep_alive_away_turns = 3u;
+    expect(sched_pause_run() == SR_PAUSE_EXIT_RESUME && g_keep_alive_calls == 8u,
+           "S21 three turns in the background, three more");
+    sr_sched_pause_keep_alive = NULL;
+    sr_sched_pause_host = &s_pause_test_host;
+}
+
 static int g_pause_defer_kind;
 static int g_pause_defer_seen;
 static void pause_defer_body(CpuState *s) {
@@ -9132,6 +9169,7 @@ int main(int argc, char **argv) {
     test_hold_h11_audio_summary_and_restart();
     test_hold_h12_hold_resets_the_readout_window();
     test_hold_h13_auto_load_ended_inside_a_hold();
+    test_pause_s21_keep_alive_on_every_turn();
     test_pause_s7_forces_lone_busy_thread_switch();
     test_pause_s8_defers_illegal_switch_windows();
     test_pause_s9_loop_does_no_guest_work();

@@ -778,7 +778,8 @@ static struct {
     int abandoned_scans;     /* scans given up at their timeout whose answer the lobby may still
                                 send (this project's, after abandoned_joins: PPSSPP's scan has no
                                 timeout) */
-    int lobby_lost_reported; /* logged dead-lobby warning once for this session */
+    int lobby_lost_reported; /* the lost lobby was logged, and it has not answered since */
+    uint32_t streams_reopened; /* the relay client's count, as far as it was logged */
     unsigned error_events;   /* ALREADY_CONNECTED events still to deliver */
     struct { int used; uint32_t fn, arg; } handlers[ADHOCCTL_HANDLERS];
 } s_adhocctl;
@@ -869,6 +870,20 @@ static void adhoc_apply_turn_off(void) {
 
 #endif
 
+/* A pause stops the game's ad hoc threads, which pump the connection, and a relay drops a player it
+ * has not heard from for about 30 seconds. PPSSPP keeps pinging from a thread of its own
+ * (AdhocctlKeepalive, Core/HLE/proAdhoc.cpp); here the pause loop calls this on every turn (#5661).
+ * What arrives waits in the relay client's own buffers for the game. Local play's host is not
+ * pumped: its room stands still while the hosting game is paused. */
+#ifndef __3DS__
+static void adhoc_pause_keep_alive(void) {
+    if (!s_adhoc_relay_client) return;
+    adhoc_apply_turn_off();
+    NkAdhocTransport *t = nk_relay_client_transport(s_adhoc_relay_client);
+    t->ops->pump(t);
+}
+#endif
+
 static void adhoc_release_transport(void) {
     adhoc_detach_transport_slots();
     if (s_adhoc_active_transport && s_adhoc_active_transport->ops &&
@@ -876,6 +891,7 @@ static void adhoc_release_transport(void) {
         (void)s_adhoc_active_transport->ops->logout(s_adhoc_active_transport);
     }
 #ifndef __3DS__
+    sr_sched_pause_keep_alive = NULL;
     if (s_adhoc_relay_client) {
         nk_relay_client_destroy(s_adhoc_relay_client);
         s_adhoc_relay_client = NULL;
@@ -1050,13 +1066,52 @@ static void adhocctl_call_handlers(CpuState *s, uint32_t gen, uint32_t sp, uint3
     }
 }
 
+/* 1 when a count of repeated events reaches 1, 10, 100 and so on, the ones worth a log line. */
+static int adhoc_log_step(uint32_t n) {
+    uint32_t step = 1u;
+    while (step <= n / 10u) step *= 10u;
+    return n == step;
+}
+
 #ifndef __3DS__
+/* Names the streams the relay client opened again by itself (#5661): the game saw nothing of it, but
+ * what was on its way in the old stream is lost. */
+static void adhoc_note_reopened(void) {
+    uint16_t port = 0u;
+    const uint32_t n = nk_relay_client_streams_reopened(s_adhoc_relay_client, &port);
+    while (s_adhocctl.streams_reopened < n) {
+        if (adhoc_log_step(++s_adhocctl.streams_reopened))
+            fprintf(stderr, "HLE: online ad hoc stream opened again after the server ended or refused "
+                            "it (last port %u, %u in this session)\n", (unsigned)port, s_adhocctl.streams_reopened);
+    }
+}
+
+/* Logs in again when the lobby connection was lost (#5661), for the request the game is making.
+ * PPSSPP-derived, not PSP-measured: PPSSPP's Scan, Create and Connect ask for a new login the same
+ * way (isAdhocctlNeedLogin, Core/HLE/sceNetAdhoc.cpp:2791 and 3269). The game's sockets stay. */
+static void adhocctl_reconnect_lobby(void) {
+    if (!s_adhoc_relay_client || !nk_relay_client_lobby_dead(s_adhoc_relay_client)) return;
+    adhoc_apply_turn_off();
+    if (nk_relay_client_reconnect(s_adhoc_relay_client) != NK_NET_OK) return;
+    s_adhocctl.lobby_group = 0;
+    s_adhocctl.abandoned_joins = 0;
+    s_adhocctl.abandoned_scans = 0;
+}
+
+/* The lobby answered a request: after a lost connection, the log says it is back. */
+static void adhocctl_lobby_answered(void) {
+    if (!s_adhocctl.lobby_lost_reported) return;
+    s_adhocctl.lobby_lost_reported = 0;
+    fprintf(stderr, "HLE: online ad hoc lobby connected again\n");
+}
+
 static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp) {
     NkAdhocTransport *t = s_adhoc_active_transport;
     if (!t || !t->ops) return;
     adhoc_apply_turn_off();
     adhoc_lan_host_pump();
     if (t->ops->pump) t->ops->pump(t);
+    adhoc_note_reopened();
     NkLobbyEvent ev[16];
     size_t n = t->ops->take_events ? t->ops->take_events(t, ev, 16u) : 0u;
     for (size_t i = 0u; i < n && s_adhocctl.gen == gen; i++) {
@@ -1099,6 +1154,7 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
                 }
                 break;
             }
+            adhocctl_lobby_answered();
             s_adhocctl.state = 0;
             s_adhocctl.request = ADHOCCTL_REQ_NONE;
             adhocctl_call_handlers(s, gen, sp, gp, ADHOCCTL_EVENT_SCAN, 0u);
@@ -1130,6 +1186,7 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
                 }
                 break;
             }
+            adhocctl_lobby_answered();
             memcpy(s_adhocctl.bssid, ev[i].bssid, 6u);
             s_adhocctl.state = 1;
             s_adhocctl.request = ADHOCCTL_REQ_NONE;
@@ -1146,8 +1203,8 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
      * What the guest is told here is this project's modelled error, not PPSSPP's behaviour and
      * UNMEASURED on a PSP: one named log line, the group and its peers dropped, and
      * ADHOCCTL_EVENT_DISCONNECT with ADHOCCTL_ERROR_DISCONNECTED to the handlers, because Create,
-     * Connect, Join and Scan have already returned 0 and would otherwise wait forever. Later
-     * requests answer ADHOCCTL_ERROR_DISCONNECTED until the game runs Term and Init again. */
+     * Connect, Join and Scan have already returned 0 and would otherwise wait forever. The
+     * game's next request logs in again (adhocctl_reconnect_lobby). */
     if (is_relay && nk_relay_client_lobby_dead(s_adhoc_relay_client)) {
         const int had_work = (s_adhocctl.request == ADHOCCTL_REQ_CREATE ||
                               s_adhocctl.request == ADHOCCTL_REQ_CONNECT ||
@@ -1184,18 +1241,23 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
      * is counted as abandoned and withdrawn from the lobby, as PPSSPP does for the game-mode join
      * it gives up (NetAdhocctl_GameModeTimedOut and AbandonGroupJoin,
      * Core/HLE/sceNetAdhoc.cpp:1727-1736 and 813-825), and its late answer is dropped above. A scan
- * given up this way is counted the same way (this project's: PPSSPP's scan has no timeout), so
- * its late groups and SCAN_COMPLETE do not answer a scan started since. */
+     * given up this way is counted the same way (this project's: PPSSPP's scan has no timeout), so
+     * its late groups and SCAN_COMPLETE do not answer a scan started since.
+     * A console in a group never comes here (#4950): Create, Connect, Join and Scan start no request
+     * then (adhocctl_start answers with ALREADY_CONNECTED), so the peers cleared below are the ones
+     * the lobby named for a join it did not finish. */
     if ((s_adhocctl.request == ADHOCCTL_REQ_CREATE ||
          s_adhocctl.request == ADHOCCTL_REQ_CONNECT ||
          s_adhocctl.request == ADHOCCTL_REQ_SCAN) &&
         sched_vtime_us() >= s_adhocctl.request_due) {
         const int req_kind = s_adhocctl.request;
-        const char *err = is_relay ? nk_relay_client_last_error(s_adhoc_relay_client) : NULL;
-        fprintf(stderr, "HLE: online ad hocctl request (%d) timed out after %u ms%s%s%s\n",
-                req_kind, ADHOCCTL_ONLINE_REQUEST_TIMEOUT_US / 1000u,
-                (err && err[0]) ? " (" : "", (err && err[0]) ? err : "",
-                (err && err[0]) ? ")" : "");
+        const int connecting = is_relay && !nk_relay_client_lobby_connected(s_adhoc_relay_client);
+        fprintf(stderr, "HLE: online ad hoc %s given up: %s within %u ms; the game gets TIMEOUT and can "
+                        "ask again\n",
+                req_kind == ADHOCCTL_REQ_CREATE ? "create"
+                    : req_kind == ADHOCCTL_REQ_CONNECT ? "join" : "scan",
+                connecting ? "the server was not reached" : "the server did not answer",
+                ADHOCCTL_ONLINE_REQUEST_TIMEOUT_US / 1000u);
         if (req_kind == ADHOCCTL_REQ_SCAN)
             s_adhocctl.abandoned_scans++; /* its late answer is dropped above */
         else
@@ -1284,6 +1346,7 @@ static void adhocctl_teardown(void) {
     s_adhocctl.abandoned_joins = 0;
     s_adhocctl.abandoned_scans = 0;
     s_adhocctl.lobby_lost_reported = 0;
+    s_adhocctl.streams_reopened = 0u;
     s_adhocctl.thread_uid = 0u;
     s_adhocctl.state = 0;
     s_adhocctl.request = ADHOCCTL_REQ_NONE;
@@ -1367,6 +1430,7 @@ static int adhocctl_attach_online_transport(const uint8_t id13[13], uint32_t *ou
             (void)atexit(adhoc_process_exit);
         }
         t = nk_relay_client_transport(s_adhoc_relay_client);
+        sr_sched_pause_keep_alive = adhoc_pause_keep_alive;
     }
     s_adhoc_active_transport = t;
     if (t->ops->login(t, s_console.mac, nick, product) != NK_NET_OK) {
@@ -1447,6 +1511,7 @@ static uint32_t h_NetAdhocctlInit(CpuState *s) {
     s_adhocctl.abandoned_joins = 0;
     s_adhocctl.abandoned_scans = 0;
     s_adhocctl.lobby_lost_reported = 0;
+    s_adhocctl.streams_reopened = 0u;
     s_adhocctl.state = 0;
     s_adhocctl.request = ADHOCCTL_REQ_NONE;
     s_adhocctl.error_events = 0u;
@@ -1611,6 +1676,7 @@ static uint32_t adhocctl_start(const char *name, int request, uint32_t group_add
     if (s_adhocctl.online_active && s_adhoc_active_transport && s_adhoc_active_transport->ops) {
         NkAdhocTransport *t = s_adhoc_active_transport;
         int trc = NK_NET_OK;
+        adhocctl_reconnect_lobby();
         if (request == ADHOCCTL_REQ_SCAN) {
             s_adhoc_scan_count = 0;
             trc = t->ops->scan(t);
@@ -2050,7 +2116,10 @@ static uint32_t h_NetGetLocalEtherAddr(CpuState *s) {
 #define ADHOC_MAX_SOCKETS 255
 #define ADHOC_SOCK_PDP 1
 #define ADHOC_SOCK_PTP 2
-#define ADHOC_PDP_QUEUE_SLOTS 64
+/* PSP-measured (#4859: a PSP-3000, case 207): a PDP socket holds at most 50 datagrams, whatever its
+ * buffer (1,024 or 4,096 bytes) and their length (1, 4 or 8 bytes). It keeps the first 50 and drops
+ * the rest, and each send still returns 0. */
+#define ADHOC_PDP_QUEUE_SLOTS 50
 
 typedef struct AdhocDgram {
     uint8_t src_mac[6];
@@ -2064,8 +2133,9 @@ typedef struct AdhocSockSlot {
     uint32_t gen;
     int type; /* ADHOC_SOCK_PDP / ADHOC_SOCK_PTP */
     int transport_handle;
-    int transport_lost; /* 1 after adhoc_release_transport detached transport_handle, or once
-                           the relay's PDP stream for it answered DEAD */
+    int transport_lost; /* 1 after adhoc_release_transport detached transport_handle, or while
+                           the relay's PDP stream for it answers DEAD */
+    uint32_t lost_count; /* how often that stream was lost */
     int bcast_drop_logged; /* a broadcast's first undelivered peer was logged */
     int flags;         /* ADHOC_F_ALERT* */
     int alerted_flags;
@@ -2116,17 +2186,15 @@ static void adhoc_pdp_note_drop(AdhocSockSlot *sk, uint32_t len, int slots_full)
     if (slots_full) sk->rx_drop_slots++;
     else sk->rx_drop_full++;
     const uint32_t dropped = sk->rx_drop_full + sk->rx_drop_slots;
-    uint32_t step = 1u;
-    while (step <= dropped / 10u) step *= 10u;
-    if (dropped != step) return;
+    if (!adhoc_log_step(dropped)) return;
     fprintf(stderr,
             "HLE: PDP socket port %u has dropped %u datagram(s) of %u so far; the latest was %u "
-            "bytes and %s (queued=%u bytes in %u datagram(s), bufsize=%u, the size the game "
-            "asked for); a PSP drops what does not fit, the total is logged when the socket "
-            "closes\n",
+            "bytes and %s (queued=%u bytes in %u datagram(s), bufsize=%u); a PSP drops what does "
+            "not fit the buffer and what comes after %u waiting datagrams, the total is logged "
+            "when the socket closes\n",
             (unsigned)sk->lport, dropped, sk->rx_arrived, len,
-            slots_full ? "all queue slots were in use" : "did not fit the buffer",
-            sk->queued_bytes, sk->rx_count, sk->bufsize);
+            slots_full ? "found all queue slots in use" : "did not fit the buffer",
+            sk->queued_bytes, sk->rx_count, sk->bufsize, (unsigned)ADHOC_PDP_QUEUE_SLOTS);
 }
 
 /* One line when the socket has dropped anything: how many of the datagrams that reached it, and
@@ -2146,7 +2214,8 @@ static void adhoc_pdp_queue_datagram(AdhocSockSlot *sk, const uint8_t mac[6], ui
                                      const void *data, uint32_t len) {
     /* PPSSPP pdpQueueDatagram (Core/HLE/sceNetAdhoc.cpp:951-961): drop datagrams that do not
      * fit in the socket's receive buffer rather than stalling the queue or transport. The
-     * buffer is the size the game passed to sceNetAdhocPdpCreate, in bytes, as in PPSSPP. */
+     * buffer is the size the game passed to sceNetAdhocPdpCreate, in bytes, as in PPSSPP; one of 0
+     * holds no data at all. */
     if (!sk || sk->type != ADHOC_SOCK_PDP) return;
     sk->rx_arrived++;
     const int too_big = (uint64_t)sk->queued_bytes + (uint64_t)len > (uint64_t)sk->bufsize;
@@ -2166,20 +2235,20 @@ static void adhoc_pdp_queue_datagram(AdhocSockSlot *sk, const uint8_t mac[6], ui
     sk->queued_bytes += len;
 }
 
-/* The relay closed or broke this socket's PDP stream: nothing more arrives or leaves on it.
- * PdpRecv and PdpSend then answer DISCONNECTED and PollSocket raises DISCONNECT, and the log
- * names the socket once. */
+/* The relay closed or broke this socket's PDP stream: nothing arrives or leaves on it. PdpRecv and
+ * PdpSend answer DISCONNECTED and PollSocket raises DISCONNECT until the relay client has opened it
+ * again (#5661), which adhoc_pdp_fill_queue finds. The log names the 1st, 10th, 100th ... loss. */
 static void adhoc_pdp_mark_lost(AdhocSockSlot *sk, const char *what) {
     if (sk->transport_lost) return;
     sk->transport_lost = 1;
-    fprintf(stderr, "HLE: ad hoc PDP socket on port %u lost its relay stream (%s answered DEAD); "
-                    "it answers DISCONNECTED from now on\n", (unsigned)sk->lport, what);
+    if (adhoc_log_step(++sk->lost_count))
+        fprintf(stderr, "HLE: ad hoc PDP socket on port %u lost its relay stream (%s answered DEAD); "
+                        "it answers DISCONNECTED until the stream is open again (loss %u)\n",
+                (unsigned)sk->lport, what, sk->lost_count);
 }
 
 static void adhoc_pdp_fill_queue(AdhocSockSlot *sk) {
-    if (!sk || !sk->used || sk->type != ADHOC_SOCK_PDP ||
-        sk->transport_lost || sk->transport_handle < 0)
-        return;
+    if (!sk || !sk->used || sk->type != ADHOC_SOCK_PDP || sk->transport_handle < 0) return;
     NkAdhocTransport *t = s_adhoc_active_transport;
     if (!t || !t->ops || !t->ops->pdp_recv) return;
     for (;;) {
@@ -2204,6 +2273,12 @@ static void adhoc_pdp_fill_queue(AdhocSockSlot *sk) {
             if (!heap_buf) break;
             rc = t->ops->pdp_recv(t, sk->transport_handle, smac, &sport, heap_buf, got, &got);
             dst = heap_buf;
+        }
+        if (sk->transport_lost && (rc == NK_NET_OK || rc == NK_NET_AGAIN)) {
+            sk->transport_lost = 0;
+            if (adhoc_log_step(sk->lost_count))
+                fprintf(stderr, "HLE: ad hoc PDP socket on port %u has its relay stream again\n",
+                        (unsigned)sk->lport);
         }
         if (rc != NK_NET_OK) {
             free(heap_buf);
@@ -2337,7 +2412,7 @@ static int adhoc_pdp_open_internal(uint16_t port, uint32_t bufsize) {
     sk->gen = ++s_adhoc.next_sock_gen;
     sk->type = ADHOC_SOCK_PDP;
     sk->transport_handle = th;
-    sk->bufsize = bufsize ? bufsize : PSP_ADHOC_PDP_MFS;
+    sk->bufsize = bufsize;
     memcpy(sk->laddr, self_mac, 6u);
     sk->lport = port;
     return free_idx + 1;
@@ -2369,6 +2444,7 @@ static uint32_t adhoc_pdp_send_raw(int id, const uint8_t dst_mac[6], uint16_t dp
         return adhoc_pdp_deliver_local(sk->lport, dport, data, len);
     }
     if (s_adhocctl.state != 1) return 0u; /* out of a group, datagrams drop silently */
+    if (sk->transport_lost) adhoc_pdp_fill_queue(sk); /* the stream may be open again */
     if (sk->transport_lost || sk->transport_handle < 0) return SCE_NET_ADHOC_ERROR_DISCONNECTED;
     NkAdhocTransport *t = s_adhoc_active_transport;
     if (!t || !t->ops || !t->ops->pdp_send) return SCE_NET_ERROR_INTERNAL;
@@ -2466,12 +2542,20 @@ static uint32_t h_NetAdhocPdpCreate(CpuState *s) {
         return SCE_NET_ADHOC_ERROR_INVALID_ARG;
     uint8_t req_mac[6];
     for (uint32_t i = 0u; i < 6u; i++) req_mac[i] = MEM_R8(mac_ptr + i);
-    if (!s_adhocctl.inited || is_zero_mac(req_mac) || (req_mac[0] & 1u) != 0u)
+    /* An address that is not the console's own is refused and makes no socket: pspautotests
+     * 70e72391 net/adhoc/pdp.expected, "Other mac", and a PSP-3000 (#4859). PPSSPP takes any on
+     * purpose. What a PSP answers for its own address with only byte 0 changed is UNMEASURED, so
+     * that is accepted, as everywhere here (is_mac_match). */
+    uint8_t self_mac[6];
+    if (!s_adhocctl.inited || is_zero_mac(req_mac) || (req_mac[0] & 1u) != 0u ||
+        (adhoc_local_mac(self_mac) && !is_mac_match(self_mac, req_mac)))
         return SCE_NET_ADHOC_ERROR_INVALID_ADDR;
     if (port == 0xffff) return SCE_NET_ADHOC_ERROR_INVALID_PORT;
     if (port != 0 && adhoc_pdp_port_in_use((uint16_t)port)) return SCE_NET_ADHOC_ERROR_PORT_IN_USE;
-    uint32_t effective_buf = bufsize > 0 ? (uint32_t)bufsize : PSP_ADHOC_PDP_MFS;
-    const int id = adhoc_pdp_open_internal((uint16_t)port, effective_buf);
+    /* A PSP makes the socket for any buffer size: pspautotests 70e72391 net/adhoc/pdp.expected,
+     * "Bufsize 0" and "Bufsize -1". One of 0 or less then receives nothing: PPSSPP-derived, not PSP-measured here
+     * (rev 3bc60270, Core/HLE/sceNetAdhoc.cpp NetAdhocPdpCreate, queueSize). */
+    const int id = adhoc_pdp_open_internal((uint16_t)port, bufsize > 0 ? (uint32_t)bufsize : 0u);
     if (id < 0) return SCE_NET_ADHOC_ERROR_SOCKET_ID_NOT_AVAIL;
     s_adhoc.slots[id - 1].is_client = (port == 0);
     return (uint32_t)id;
@@ -3272,6 +3356,11 @@ static uint32_t h_NetAdhocPollSocket(CpuState *s) {
 #define MATCH_MAX_CONTEXTS 15
 #define MATCH_MAX_PEERS 16
 #define MATCH_MAX_EVENTS 64
+/* The matching thread reads a packet, or looks for a peer that timed out, only while fewer events
+ * than this wait for the game's callback (#4949). The rest of the queue is for the events of the
+ * game's own calls, at most one ESTABLISHED and one DATA_ACK for each peer, so no event finds the
+ * queue full. Packets not read yet wait in the context's PDP socket, whose limits are a PSP's. */
+#define MATCH_READ_EVENTS (MATCH_MAX_EVENTS - 2 * MATCH_MAX_PEERS)
 #define MATCH_SCRATCH_BYTES 4096u
 #define MATCH_MAX_RXBUFLEN (1024u * 1024u)
 #define MATCH_PKT_PING   0
@@ -3414,9 +3503,10 @@ static MatchPeer *match_add_peer(MatchContext *ctx, const uint8_t mac[6], int st
     return NULL;
 }
 
-/* An event the context cannot queue (its MATCH_MAX_EVENTS queue is full, or its data could not
- * be copied) is lost to the game. It is counted on the context and the first one is logged by
- * the context and the event's number, so a game left waiting for it has a named cause. */
+/* An event the context cannot queue is lost to the game: its data could not be copied, or its
+ * MATCH_MAX_EVENTS queue is full, which MATCH_READ_EVENTS prevents. It is counted on the context
+ * and the first one is logged by the context and the event's number, so a game left waiting for
+ * it has a named cause. */
 static void match_drop_event(MatchContext *ctx, int op, const char *why) {
     if (ctx->ev_dropped++ == 0u) {
         fprintf(stderr, "HLE: sceNetAdhocMatching context %d dropped event %d (%s); the game does "
@@ -3787,7 +3877,22 @@ static void matching_thread_body(CpuState *s, void *arg) {
             }
             ctx->last_ping = now;
         }
-        for (int i = 0; i < MATCH_MAX_PEERS; i++) {
+        int unread = 0; /* packets may still wait in the socket */
+        while (match_pdp_valid(ctx)) {
+            uint8_t smac[6];
+            uint16_t sport = 0u;
+            uint32_t rlen = 0u;
+            if (ctx->ev_count >= MATCH_READ_EVENTS) {
+                unread = 1;
+                break;
+            }
+            if (adhoc_pdp_recv_raw(ctx->pdp_id, smac, &sport, ctx->rxbuf, (uint32_t)ctx->rxbuflen,
+                                   &rlen) != 0u)
+                break;
+            match_handle_packet(ctx, smac, sport, (int)rlen);
+        }
+        /* A peer is silent only once every packet that arrived from it has been read. */
+        for (int i = 0; !unread && ctx->ev_count < MATCH_READ_EVENTS && i < MATCH_MAX_PEERS; i++) {
             MatchPeer *p = &ctx->peers[i];
             if (p->used && p->data_timeout_at && now >= p->data_timeout_at) {
                 p->data_timeout_at = 0u;
@@ -3798,15 +3903,6 @@ static void matching_thread_body(CpuState *s, void *arg) {
                 match_spawn_event(ctx, MATCH_EV_TIMEOUT, p->mac, 0, NULL);
                 p->used = 0;
             }
-        }
-        while (match_pdp_valid(ctx)) {
-            uint8_t smac[6];
-            uint16_t sport = 0u;
-            uint32_t rlen = 0u;
-            if (adhoc_pdp_recv_raw(ctx->pdp_id, smac, &sport, ctx->rxbuf, (uint32_t)ctx->rxbuflen,
-                                   &rlen) != 0u)
-                break;
-            match_handle_packet(ctx, smac, sport, (int)rlen);
         }
         if (ctx->ev_count > 0) {
             MatchEvent ev = ctx->events[ctx->ev_head];
