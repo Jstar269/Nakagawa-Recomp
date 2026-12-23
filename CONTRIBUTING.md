@@ -102,9 +102,9 @@ make contrib-refresh          # Linux
 mingw32-make contrib-refresh  # Windows (MSYS2 UCRT64 on PATH)
 ```
 
-`contrib-refresh` runs `tools/contrib_refresh.py` with `CONTRIB_BASE` as its base ref, which defaults to
-`origin/main`. The base must be an ancestor of HEAD. The script's own default, when run without
-`--base`, is the merge base of HEAD and `origin/main`. On a successful refresh it reports retained claims,
+`contrib-refresh` runs `tools/contrib_refresh.py`, which measures from the merge base of HEAD and
+`origin/main`, so a branch behind `origin/main` needs no merge first. Set `CONTRIB_BASE` to give another
+base, which must be an ancestor of HEAD. On a successful refresh it reports retained claims,
 regenerates the ledger and export, and stages the three controls. Add `CONTRIB_REFRESH_CHECK=--check` to preview changes.
 
 The refresh uses the repository's public controls. **Trusted provenance attestation** uses private
