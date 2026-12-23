@@ -1006,7 +1006,7 @@ second draw of each render op and its GPU memory stay off unless asked for. Wher
 1, the normal scaling filter stays, as for the part. `fsr1-selftest` reports the pass's cost at each of these sizes
 (`docs/SETUP.md`). No preset sets frame pacing, the play mode, SMOOTH MOTION, WIDESCREEN, TEXTURE FILTERING, CLEAN
 PITCHED SOUND, FINER PATCHES, STICK DEAD ZONE, LOADING SPEED, WIDER CULLING, LATE PAD SAMPLING, SOFT SHADOWS, UNCLIPPED
-SOUND, TEXTURE SCALING, the SMART 2D FILTER, 32-BIT DEPTH, the SPEED READOUT or
+SOUND, TEXTURE SCALING, the SMART 2D FILTER, 32-BIT DEPTH, SHARP GAME TEXT, SHARPER MOVIES, the SPEED READOUT or
 the GAME BADGE: they change timing, framing, input, sound, guest-visible output or the HUD, or have no measured cost on
 low-end GPUs, so they stay the library's and each game's. FULL 32-BIT COLOUR stays out of every preset but ULTRA for
 the same reason: its cost (a second draw of each render op and the twin's GPU memory) is not measured on any GPU, so

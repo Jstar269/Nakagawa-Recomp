@@ -914,8 +914,9 @@ void      sr_texdump_exit_finish(void);
  * it uploads or a target it presents against the notes. A note holds the picture's movie address
  * (sr_movie_address), stride in pixels, GE pixel format (0 5650, 1 5551, 2 4444, 3 8888), size, a
  * sequence number from one increasing clock, and a hash of its rows taken when it was written.
- * A title that converts a picture strip by strip, top to bottom, makes one note that grows with
- * each strip (sr_movie_note_strip), so the number of strips does not matter.
+ * A picture converted strip by strip, top to bottom, is one note that grows with each strip
+ * (sr_movie_note_strip), so the number of strips does not matter. A strip is known by where the
+ * decoder's planes hold its rows, never by sceMpegAvcCsc's range y, which selects no rows.
  * A note stops matching when:
  *   - its bytes change (every match re-hashes the rows: a CPU, DMA or software-GE write over
  *     any pixel, or the buffer reused for anything else);
@@ -936,7 +937,7 @@ typedef struct SrMoviePicture {
     uint32_t addr;                         /* sr_movie_address of the first pixel */
     uint32_t stride, fmt, width, height;   /* stride and size in pixels */
     uint32_t owner;                        /* the decoder's guest handle */
-    uint32_t row;                          /* the decoded picture's row the note starts at */
+    uint32_t below;                        /* SrMovieRows.below of its last rows; 0: it never grows */
     uint64_t seq;                          /* > 0; later notes have larger numbers */
     uint64_t first;                        /* seq when its first strip was noted; seq for one strip */
     uint64_t hash;                         /* of the rows when noted */
@@ -952,10 +953,14 @@ uint64_t  sr_movie_clock(void);
 uint32_t  sr_movie_address(uint32_t addr);
 void      sr_movie_note_picture(uint32_t owner, uint32_t addr, uint32_t stride, uint32_t fmt,
                                 uint32_t width, uint32_t height);
-/* The same for `height` rows from row `row` of the decoded picture (sceMpegAvcCsc converts any
- * range). Rows right below a held note's, in the picture and in guest memory, extend that note. */
+/* Where a conversion's rows lie in the decoded picture: the guest address of the first row's first
+ * luma byte, of the byte the row below the last has there, and the picture's height in rows. */
+typedef struct SrMovieRows { uint32_t at, below, height; } SrMovieRows;
+/* The same for a conversion of some of a picture's rows. Rows of one owner right below a held
+ * note's, in the decoded picture and in guest memory alike, extend that note, up to the picture's
+ * height. rows NULL: a whole picture, which no strip extends. */
 void      sr_movie_note_strip(uint32_t owner, uint32_t addr, uint32_t stride, uint32_t fmt,
-                              uint32_t width, uint32_t height, uint32_t row);
+                              uint32_t width, uint32_t height, const SrMovieRows *rows);
 void      sr_movie_forget_owner(uint32_t owner);
 /* 1 when the note with this sequence number is still held (not replaced, forgotten or dropped);
  * its bytes are not re-hashed. */

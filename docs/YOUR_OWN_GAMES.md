@@ -315,6 +315,9 @@ muted text and an override is highlighted. Ace-only options carry a tag; options
 stay visible but dimmed, with the reason in the panel. A game's **Texture pack folder** and **Remove texture pack**
 rows are the last rows of Picture.
 
+**Sharper movies** enlarges a game's movies. If the graphics card can't run the GPU renderer and the game is drawn in
+software, it enlarges the whole game's picture instead.
+
 **Widescreen** shows more of a game's 3D scene on a screen wider than 16:9. Objects a game skips off screen can pop
 in at the edges. With **Smooth motion** on, Widescreen is unavailable.
 

@@ -89,20 +89,27 @@ Presentation enhancements operate strictly after or alongside the host graphics 
   under the software GE or with the upscaler off):
   - the media HLE's own arguments when it writes a decoded picture (`sceMpegAvcDecode`, an 8888
     `sceMpegAvcCsc`, the PSMF player's video output): the picture's guest address, stride, format,
-    size, first row and decoder handle, kept as a host-side note (`src/rt/ge_shared.h`), at most
-    eight at a time;
+    size and decoder handle, kept as a host-side note (`src/rt/ge_shared.h`), at most eight at a
+    time;
   - the bytes of each noted picture's rows (width x height pixels at its stride, the bytes between
-    rows excluded), hashed when it is noted and again each time a match below relies on it, and
-    compared once with its first pixel, to know a picture of one colour;
+    rows excluded), hashed when it is noted and again each time a match below relies on it;
   - the bytes of a texture the renderer uploads (single-level, direct-colour, unswizzled, the note's
     stride and format), compared with a note's rows byte for byte until the first difference;
   - the GE state the renderer already holds: the texture address, stride and format, the descriptor
     set a draw binds, and the presented target's address, stride, format and write order.
 
+  *Pending: not covered by the 2026-11-13 decision until the owner confirms it.* The settled forms
+  below also use three things that the list above, which the owner admitted, does not name:
+  - the same noted rows are compared once with the picture's first pixel, to know a picture of one
+    colour;
+  - a picture written through one of the two VRAM views that reorder bytes (0x042, 0x046) is noted,
+    and read at its address in that view, as a CPU load there reads it;
+  - a note of an 8888 `sceMpegAvcCsc` also keeps where the converted rows lie in the decoded picture
+    (a luma plane pointer and the picture's height, from the YCbCr header the call reads anyway), to
+    know the strips of one picture.
+
   Every read is read-only, through checked guest spans and never through the read path that prepares
-  VRAM, so it pulls no GPU-held write back into guest memory. A picture written through one of the
-  two VRAM views that reorder bytes is read at its address in that view, as a CPU load there reads
-  it. Nothing is written to guest memory, guest VRAM, a guest register, a GE command or a readback,
+  VRAM, so it pulls no GPU-held write back into guest memory. Nothing is written to guest memory, guest VRAM, a guest register, a GE command or a readback,
   and no guest call waits on it. It adds host work on the emulation thread: one hash of each picture
   when it is noted; for each qualifying upload, a comparison with each held note of its stride and
   format, up to the first differing byte; and a re-hash of a note when such a comparison matches,
@@ -130,9 +137,14 @@ Presentation enhancements operate strictly after or alongside the host graphics 
     block transfer after it, even one pixel of UI, leaves the frame to the GE (a CPU copy into VRAM
     outside the picture does not).
 
-  A title may convert a picture in strips (`sceMpegAvcCsc` takes any range of rows). A strip right
-  below a held note's rows, in the decoded picture and in guest memory alike, extends that note, so a
-  picture is one note however many strips it took. Under the target rule a GE write between two of its
+  A picture can be converted in strips. The y of `sceMpegAvcCsc`'s range never selects source rows
+  (measured, PSP-MPEG-001): the call converts from the top of the planes the YCbCr header points to,
+  so a strip lower in the picture is one whose header has its plane pointers moved down. That moved
+  pointers give those rows follows from the measured plane layout and from the call reading the planes
+  through the header; it was not measured itself, and no title is known to convert in strips. Rows
+  right below a held note's, in the decoder's planes and in guest memory alike, of the same decoder and
+  up to the picture's height, extend that note, so a picture is one note however many strips it took.
+  Calls that move only the range's y write the picture's top rows again and stay separate notes. Under the target rule a GE write between two of its
   strips counts as one after the first, and leaves the frame to the GE.
 
   A note stops matching when its rows' hash changes (a probabilistic change detector: a CPU, DMA or
@@ -166,20 +178,23 @@ Presentation enhancements operate strictly after or alongside the host graphics 
   through the production path, check every way a note stops matching, and compare one frame's guest
   VRAM with tracking on and off; `movie-strip-coverage` checks sparse, overlapping and contiguous
   strips, the half-screen threshold, overlays and framebuffer equality with tracking on and off;
-  `movie-forms` checks seventeen strips into a texture and into the target, a reordering view, a
-  black picture, a swizzled read and a partial copy; `gpu-mips-selftest`'s `movie` cell draws a
+  `movie-forms` checks seventeen strips into a texture and into the target, which rows join a note
+  and which do not, a picture whose first strip is black, a reordering view, a black picture, a
+  swizzled read and a partial copy; `gpu-mips-selftest`'s `movie` cell draws a
   transformed, linearly filtered movie quad with the mip chain bound and without it;
   `gpu-coherence-selftest-movie-mutant` builds the renderer without the match (both cases must
   fail), with the copy judged by a word-wise hash (the alpha-bit cell must fail), with every strip a
   picture of its own, and with a one-colour picture matched as a copy (`movie-forms` must fail);
-  `psmf-media-selftest` checks the notes each HLE writer makes. `display-smoke-movie` (a local gate
+  `psmf-media-selftest` checks the notes each HLE writer makes, and that the strips it joins are byte
+  for byte the picture a whole conversion makes. `display-smoke-movie` (a local gate
   that needs a Vulkan device; NOT_RUN without one) runs the whole runtime: a guest that converts a
-  picture a frame with its own `sceMpegAvcCsc` calls and shows it each way, on the deterministic
+  picture a frame with its own `sceMpegAvcCsc` calls, in seventeen strips, and shows it each way, on the deterministic
   clock, recorded at 960x544 with the upscaler off, `fsr1` and `anime4k`. The three runs are one to
   the guest (registers, scheduler, main RAM, VRAM, calls and results, guest clock, flight events,
   readbacks), the window's and the recording's upscaler each take every movie frame, every recorded
   movie picture changes, Anime4K makes of them what it makes of the same pictures when the CPU
-  presents them, and a scene with no movie records the same pictures. The same guest on a renderer
+  presents them, a guest that converts each picture whole shows and records the same pictures, and a
+  scene with no movie records the same pictures. The same guest on a renderer
   without the match fails for both ways. A run's `GEGPU stats` line (`SR_GPU_STATS`) and its
   shutdown line (`gegpu: movie frames (#2111)`) count movie frames, presents that stayed GE frames
   while a picture was held, and dropped notes. Not measured: a title's own movies (the

@@ -1016,23 +1016,23 @@ uint64_t sr_movie_clock(void) { return s_movie_clock; }
 
 void sr_movie_note_picture(uint32_t owner, uint32_t addr, uint32_t stride, uint32_t fmt,
                            uint32_t width, uint32_t height) {
-    sr_movie_note_strip(owner, addr, stride, fmt, width, height, 0u);
+    sr_movie_note_strip(owner, addr, stride, fmt, width, height, NULL);
 }
 
 void sr_movie_note_strip(uint32_t owner, uint32_t addr, uint32_t stride, uint32_t fmt,
-                         uint32_t width, uint32_t height, uint32_t row) {
+                         uint32_t width, uint32_t height, const SrMovieRows *rows) {
     if (!s_movie_tracking) return;
     uint32_t canon, bytes;
     if (!movie_span(addr, stride, fmt, width, height, &canon, &bytes)) return;
     SrMoviePicture *slot = NULL;
 #ifndef NK_MOVIE_MUTANT_NO_STRIPS   /* the selftest's mutant: every strip is a picture of its own */
     /* The rows right below a held note's, in the decoded picture and in guest memory alike: the
-     * note grows by them. A lower strip of another picture, or one put elsewhere, is a new note. */
-    for (int i = 0; row && i < SR_MOVIE_NOTES && !slot; i++) {
+     * note grows by them. Rows of another decoder, other rows, or rows put elsewhere are a new note. */
+    for (int i = 0; rows && rows->at && i < SR_MOVIE_NOTES && !slot; i++) {
         SrMoviePicture *n = &s_movie_notes[i];
         uint32_t grown_at, grown;
         if (n->seq && n->owner == owner && n->stride == stride && n->fmt == fmt && n->width == width &&
-            n->row + n->height == row && n->addr + n->height * stride * movie_bpp(fmt) == canon &&
+            n->below == rows->at && n->height + height <= rows->height && n->addr + n->height * stride * movie_bpp(fmt) == canon &&
             movie_span(n->addr, stride, fmt, width, n->height + height, &grown_at, &grown))
             slot = n;
     }
@@ -1044,6 +1044,7 @@ void sr_movie_note_strip(uint32_t owner, uint32_t addr, uint32_t stride, uint32_
         slot->one_colour = slot->one_colour && movie_one_colour(canon, stride, fmt, width, height, slot->addr);
         slot->hash = movie_hash_rows(canon, stride, fmt, width, height, slot->hash);
         slot->height += height;
+        slot->below = rows->below;
         slot->seq = ++s_movie_clock;
         return;
     }
@@ -1061,7 +1062,7 @@ void sr_movie_note_strip(uint32_t owner, uint32_t addr, uint32_t stride, uint32_
     slot->width = width;
     slot->height = height;
     slot->owner = owner;
-    slot->row = row;
+    slot->below = rows ? rows->below : 0u;
     slot->one_colour = movie_one_colour(canon, stride, fmt, width, height, canon);
     slot->hash = movie_hash_rows(canon, stride, fmt, width, height, 0u);
     slot->seq = slot->first = ++s_movie_clock;

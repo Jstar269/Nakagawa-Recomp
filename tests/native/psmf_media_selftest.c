@@ -4444,9 +4444,10 @@ static void test_movie_provenance_psmf_player(void) {
 }
 
 /* Movie provenance (#2111) on sceMpegAvcCsc: an 8888 conversion notes the w x h picture at the
- * destination, with the context's handle; four conversions of 16 rows, each below the last, make one
- * note; the same rows put elsewhere, or a lower strip alone, are notes of their own; a 16-bit conversion, whose 32-pixel blocks lie 64 pixels
- * apart, notes nothing; overwriting one pixel of the picture ends its note; sceMpegDelete forgets
+ * destination, with the context's handle; four conversions of 16 rows that are the picture, each
+ * below the last in the decoded planes and at the destination, make one note; rows put elsewhere,
+ * the top rows again, another column or another buffer are notes of their own; a 16-bit conversion,
+ * whose 32-pixel blocks lie 64 pixels apart, notes nothing; overwriting one pixel of the picture ends its note; sceMpegDelete forgets
  * the context's pictures. */
 static void test_movie_provenance_mpeg_csc(void) {
     enum {
@@ -4504,22 +4505,68 @@ static void test_movie_provenance_mpeg_csc(void) {
     CHECK(guest_mpeg_import(0x31bd0272u, MC_DESC, MC_YCBCR, MC_RANGE, 128u, MC_DEST) == 0 &&
               sr_movie_find_pixel(MC_DEST, 128u, 3u, NULL, NULL, NULL),
           "movie-csc: converting again notes the picture again");
-    /* The picture in strips: one note that grows, unless a strip lands somewhere else. */
+    /* The picture in strips. The range's y never selects source rows (PSP-MPEG-001), so a strip of the
+     * picture is made with y 0 and the header's plane pointers moved down to its rows. The picture's
+     * luma changes with every row, so rows from the wrong place show. */
+    enum { MC_PITCH = 128u * 4u, MC_STRIP = 16u, MC_BELOW = MC_DEST + 64u * 128u * 4u };
+    static uint8_t whole[64u * 128u * 4u];
+    uint32_t planes[8];
+    for (int i = 0; i < 8; i++) planes[i] = MEM_R32(MC_YCBCR + 16u + 4u * (uint32_t)i);
+    for (uint32_t y = 0; y < height; y++)
+        for (uint32_t x = 0; x < width; x++)
+            MEM_W8(planes[((x >> 4) & 1u) + 2u * (y & 1u)] + (x >> 5) * 8u * height + (y >> 1) * 16u + (x & 15u),
+                   (uint8_t)(40u + 2u * y + (x >> 3)));
+    CHECK(guest_mpeg_import(0x31bd0272u, MC_DESC, MC_YCBCR, MC_RANGE, 128u, MC_DEST) == 0,
+          "movie-csc: the picture converts whole");
+    memcpy(whole, SR_HOST(MC_DEST), sizeof(whole));
+    CHECK(memcmp(whole, whole + MC_STRIP * MC_PITCH, width * 4u) != 0, "movie-csc: the fixture's strips differ");
+    memset(SR_HOST(MC_DEST), 0, sizeof(whole));
+    MEM_W32(MC_RANGE + 12u, MC_STRIP);
     const uint64_t strips = sr_movie_clock();
-    for (uint32_t row = 0; row < height; row += 16u) {
-        MEM_W32(MC_RANGE + 4u, row); MEM_W32(MC_RANGE + 12u, 16u);
-        CHECK(guest_mpeg_import(0x31bd0272u, MC_DESC, MC_YCBCR, MC_RANGE, 128u, MC_DEST + row * 512u) == 0,
+    for (uint32_t row = 0; row < height; row += MC_STRIP) {
+        for (int i = 0; i < 8; i++)
+            MEM_W32(MC_YCBCR + 16u + 4u * (uint32_t)i, planes[i] + row * (i < 4 ? 8u : 4u));
+        CHECK(guest_mpeg_import(0x31bd0272u, MC_DESC, MC_YCBCR, MC_RANGE, 128u, MC_DEST + row * MC_PITCH) == 0,
               "movie-csc: a strip converts");
     }
-    CHECK(sr_movie_find_pixel(MC_DEST, 128u, 3u, &pic, NULL, NULL) && pic.addr == MC_DEST && pic.row == 0u &&
+    int same = 1;
+    for (uint32_t y = 0; y < height; y++)
+        same = same && memcmp((const uint8_t *)SR_HOST(MC_DEST) + y * MC_PITCH, whole + y * MC_PITCH, width * 4u) == 0;
+    CHECK(same, "movie-csc: four strips are the picture a whole conversion makes");
+    CHECK(sr_movie_find_pixel(MC_DEST, 128u, 3u, &pic, NULL, NULL) && pic.addr == MC_DEST &&
               pic.height == height && pic.first == strips + 1u && pic.seq == strips + 4u,
           "movie-csc: four strips of a picture are one note");
-    MEM_W32(MC_RANGE + 4u, 16u);
-    CHECK(guest_mpeg_import(0x31bd0272u, MC_DESC, MC_YCBCR, MC_RANGE, 128u, MC_DEST + height * 512u) == 0 &&
-              sr_movie_find_pixel(MC_DEST + height * 512u, 128u, 3u, &pic, NULL, NULL) && pic.row == 16u &&
-              pic.height == 16u && sr_movie_find_pixel(MC_DEST, 128u, 3u, &pic, NULL, NULL) && pic.height == height,
+    /* The header still names the last strip's rows: put elsewhere, they are a note of their own. */
+    CHECK(guest_mpeg_import(0x31bd0272u, MC_DESC, MC_YCBCR, MC_RANGE, 128u, MC_BELOW) == 0 &&
+              sr_movie_find_pixel(MC_BELOW, 128u, 3u, &pic, NULL, NULL) && pic.height == MC_STRIP &&
+              sr_movie_find_pixel(MC_DEST, 128u, 3u, &pic, NULL, NULL) && pic.height == height,
           "movie-csc: rows of the picture that do not follow the note's are a note of their own");
-    MEM_W32(MC_RANGE + 4u, 0u); MEM_W32(MC_RANGE + 12u, height);
+    for (int i = 0; i < 8; i++) MEM_W32(MC_YCBCR + 16u + 4u * (uint32_t)i, planes[i]);
+    /* Moving only the range's y converts the top rows again and again: not a picture, so not one note. */
+    for (uint32_t row = 0; row < height; row += MC_STRIP) {
+        MEM_W32(MC_RANGE + 4u, row);
+        CHECK(guest_mpeg_import(0x31bd0272u, MC_DESC, MC_YCBCR, MC_RANGE, 128u, MC_DEST + row * MC_PITCH) == 0 &&
+                  memcmp(SR_HOST(MC_DEST + row * MC_PITCH), whole, width * 4u) == 0,
+              "movie-csc: the range's y does not select source rows");
+    }
+    CHECK(sr_movie_find_pixel(MC_DEST, 128u, 3u, &pic, NULL, NULL) && pic.height == MC_STRIP,
+          "movie-csc: the top rows converted four times are not one picture");
+    /* Two whole columns, one under the other: the second does not continue the first's rows. */
+    MEM_W32(MC_RANGE + 4u, 0u); MEM_W32(MC_RANGE + 8u, 32u); MEM_W32(MC_RANGE + 12u, height);
+    CHECK(guest_mpeg_import(0x31bd0272u, MC_DESC, MC_YCBCR, MC_RANGE, 128u, MC_DEST) == 0,
+          "movie-csc: the left half converts");
+    MEM_W32(MC_RANGE, 32u);
+    CHECK(guest_mpeg_import(0x31bd0272u, MC_DESC, MC_YCBCR, MC_RANGE, 128u, MC_BELOW) == 0 &&
+              sr_movie_find_pixel(MC_DEST, 128u, 3u, &pic, NULL, NULL) && pic.height == height &&
+              sr_movie_find_pixel(MC_BELOW, 128u, 3u, &pic, NULL, NULL) && pic.height == height,
+          "movie-csc: a note never grows past the decoded picture's rows");
+    /* Two buffers one after the other, a whole picture in each. */
+    MEM_W32(MC_RANGE, 0u); MEM_W32(MC_RANGE + 8u, width);
+    CHECK(guest_mpeg_import(0x31bd0272u, MC_DESC, MC_YCBCR, MC_RANGE, 128u, MC_DEST) == 0 &&
+              guest_mpeg_import(0x31bd0272u, MC_DESC, MC_YCBCR, MC_RANGE, 128u, MC_BELOW) == 0 &&
+              sr_movie_find_pixel(MC_DEST, 128u, 3u, &pic, NULL, NULL) && pic.height == height &&
+              sr_movie_find_pixel(MC_BELOW, 128u, 3u, &pic, NULL, NULL) && pic.height == height,
+          "movie-csc: two adjacent buffers are two pictures");
     /* 16-bit: a 64-pixel range, the measured shape (#302). */
     MEM_W32(MC_MODE + 4u, 0u);
     CHECK(guest_mpeg_import(0xa11c7026u, MC_DESC, MC_MODE, 0u, 0u, 0u) == 0, "movie-csc: 5650 output");

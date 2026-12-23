@@ -1746,7 +1746,8 @@ def display_refusal(build_dir: Path) -> int:
 # a page of anti-aliased coverage in main RAM, whose two glyphs change places halfway through.
 #
 # The movie scenes (#2111) show a 480 x 272 picture a frame, converted by the title's own
-# sceMpegAvcCsc calls in seventeen strips of 16 rows. movie-texture converts into main RAM and draws
+# sceMpegAvcCsc calls in seventeen strips of 16 rows, or by one call with NK_GE_SCENE_WHOLE set, which
+# makes the same picture. movie-texture converts into main RAM and draws
 # the buffer as a textured sprite with a subtitle over it; movie-target draws a GE frame and converts
 # into that framebuffer after it. The guest fills the YCbCr planes itself, in the layout a decode
 # leaves (src/rt/mpeg.c), so no H.264 stream or decoder is needed.
@@ -1938,17 +1939,24 @@ static void movie_open(CpuState *s) {{
     call(s, 0xA11C7026u, MPEG, MPEG + 0x20000u, 0u, 0u);    /* sceMpegAvcDecodeMode: 8888 */
 }}
 
-/* The picture into `dest`, seventeen sceMpegAvcCsc calls of 16 rows. */
+/* The picture into `dest`: seventeen sceMpegAvcCsc calls of 16 rows, or one of 272. The range's y never
+ * selects source rows, so the header's plane pointers move down to each strip's rows (8 bytes of each
+ * luma plane a row, 4 of each chroma plane) and then back. */
 static void movie_convert(CpuState *s, uint32_t dest) {{
-    for (uint32_t y = 0; y < 272u; y += 16u) {{
+    const uint32_t rows = getenv("NK_GE_SCENE_WHOLE") ? 272u : 16u;
+    uint32_t plane[8];
+    memcpy(plane, SR_HOST(YCBCR + 16u), sizeof plane);
+    for (uint32_t y = 0; y < 272u; y += rows) {{
+        for (uint32_t i = 0; i < 8u; i++) put32(YCBCR + 16u + 4u * i, plane[i] + y * (i < 4u ? 8u : 4u));
         put32(MPEG + 0x20010u, 0u);
-        put32(MPEG + 0x20014u, y);
+        put32(MPEG + 0x20014u, 0u);
         put32(MPEG + 0x20018u, 480u);
-        put32(MPEG + 0x2001Cu, 16u);
+        put32(MPEG + 0x2001Cu, rows);
         s->r[8] = dest + y * 2048u;
         if (call(s, 0x31BD0272u, MPEG, YCBCR, MPEG + 0x20010u, 512u) != 0u)
             fprintf(stderr, "GE_SCENE_TITLE: a conversion status=FAIL v0=0x%08x\\n", s->r[2]);
     }}
+    for (uint32_t i = 0; i < 8u; i++) put32(YCBCR + 16u + 4u * i, plane[i]);
 }}
 
 static void scene_movie(CpuState *s, int into_target) {{
@@ -2176,7 +2184,8 @@ def movie_scene(build_dir: Path, title: str = "", scenes: tuple[str, ...] = MOVI
     (_ge_scene_same_guest), while every picture of the movie in the recording is another picture with
     each upscaler, and the window's and the recording's upscaler both count GE movie frames. What
     Anime4K makes of movie-target's pictures must be what it makes of the same pictures when the
-    software GE runs and the CPU presents them. The glyphs scene, which holds no movie, must record
+    software GE runs and the CPU presents them. A run that converts each picture whole must show and
+    record the same pictures as the strips, so the strips are the movie. The glyphs scene, which holds no movie, must record
     the same pictures with the upscaler on and off.
     """
     build_dir = build_dir.resolve()
@@ -2191,6 +2200,7 @@ def movie_scene(build_dir: Path, title: str = "", scenes: tuple[str, ...] = MOVI
 
         for scene in scenes:
             env_sets = {name: env_for(scene, name, name) for name in ("off", "fsr1", "anime4k")}
+            env_sets["whole"] = env_for(scene, "whole", "off", NK_GE_SCENE_WHOLE="1")
             if scene == "movie-target":
                 env_sets["cpu"] = env_for(scene, "cpu", "anime4k", SR_GPU_GE="0")
             try:
@@ -2203,6 +2213,8 @@ def movie_scene(build_dir: Path, title: str = "", scenes: tuple[str, ...] = MOVI
             base = runs["off"]
             if _MOVIE_PRESENTS_RE.search(base.log):
                 raise RuntimeError(f"the {scene} scene used the movie upscaler with it off")
+            if (runs["whole"].picture, runs["whole"].video) != (base.picture, base.video):
+                raise RuntimeError(f"{scene}'s strips are not the picture a whole conversion makes")
             for name in ("fsr1", "anime4k"):
                 run = runs[name]
                 _ge_scene_same_guest(f"{scene} with SR_MOVIE_UPSCALE={name}", base, run, True)
@@ -2234,7 +2246,7 @@ def movie_scene(build_dir: Path, title: str = "", scenes: tuple[str, ...] = MOVI
         _ge_scene_same_guest("a scene with no movie and SR_MOVIE_UPSCALE=anime4k", plain["off"], plain["anime4k"], True)
         if plain["off"].video != plain["anime4k"].video or _MOVIE_PRESENTS_RE.search(plain["anime4k"].log):
             raise RuntimeError("the movie upscaler took a scene that holds no movie")
-    print(f"DISPLAY_SMOKE_MOVIE status=PASS {' '.join(results)} guest=IDENTICAL cpu_presented=SAME_PICTURES "
+    print(f"DISPLAY_SMOKE_MOVIE status=PASS {' '.join(results)} guest=IDENTICAL strips=WHOLE_PICTURE cpu_presented=SAME_PICTURES "
           "no_movie=UNCHANGED")
     return 0
 
