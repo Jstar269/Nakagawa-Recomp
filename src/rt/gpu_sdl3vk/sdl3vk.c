@@ -660,33 +660,38 @@ static int s_swap_rotated_by_compositor = 0;
  * window resized under a rotated swapchain does. One-shot; 0 in production. */
 static int s_swap_want_wider_fault = 0;
 
+/* The extent create_swapchain would pick now, clamped as it clamps, to compare with the clamped
+ * extent the swapchain has: a surface whose largest image is smaller than its current extent must
+ * not look changed on every frame. 0 when the surface does not answer. */
+static int swap_wanted_extent(unsigned *w, unsigned *h) {
+    VkSurfaceCapabilitiesKHR caps;
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(s_pdev, s_surf, &caps) != VK_SUCCESS) return 0;
+    int win_w = 0, win_h = 0;
+    if (s_win) (void)SDL_GetWindowSizeInPixels(s_win, &win_w, &win_h);
+    (void)sdl3vk_swap_extent((int)caps.supportedTransforms, (int)caps.currentTransform,
+                             caps.currentExtent.width, caps.currentExtent.height,
+                             (unsigned)win_w, (unsigned)win_h,
+                             caps.minImageExtent.width, caps.minImageExtent.height,
+                             caps.maxImageExtent.width, caps.maxImageExtent.height, w, h);
+    if (s_swap_want_wider_fault) { s_swap_want_wider_fault = 0; *w += 1u; }
+    return 1;
+}
+
 /* Whether a suboptimal result asks for a rebuild. Android reports a swapchain whose transform
  * differs from the display's as suboptimal on every frame; when the compositor rotates it by
  * design, only a change of the window's own size needs a new swapchain, so a rebuild per frame
  * is not made. Everywhere else a suboptimal result rebuilds. */
 static int swap_suboptimal_needs_rebuild(void) {
-    if (!s_swap_rotated_by_compositor) return 1;
-    VkSurfaceCapabilitiesKHR caps;
-    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(s_pdev, s_surf, &caps) != VK_SUCCESS) return 1;
     unsigned w = 0, h = 0;
-    int win_w = 0, win_h = 0;
-    if (s_win) (void)SDL_GetWindowSizeInPixels(s_win, &win_w, &win_h);
-    /* The extent create_swapchain would pick now, clamped as it clamps, against the clamped
-     * extent the swapchain has: a surface whose largest image is smaller than its current extent
-     * must not look changed on every frame. */
-    (void)sdl3vk_swap_extent((int)caps.supportedTransforms, (int)caps.currentTransform,
-                             caps.currentExtent.width, caps.currentExtent.height,
-                             (unsigned)win_w, (unsigned)win_h,
-                             caps.minImageExtent.width, caps.minImageExtent.height,
-                             caps.maxImageExtent.width, caps.maxImageExtent.height, &w, &h);
-    if (s_swap_want_wider_fault) { s_swap_want_wider_fault = 0; w += 1u; }
+    if (!s_swap_rotated_by_compositor || !swap_wanted_extent(&w, &h)) return 1;
     return sdl3vk_suboptimal_needs_rebuild(1, w, h, s_swap_ext.width, s_swap_ext.height);
 }
 
-/* Set (Android only) when SDL reports a new pixel size or display orientation for the window: the
- * Android driver does not report a rotated or resized window as suboptimal or out of date on every
- * device (the emulator never does), so the swapchain it made for the old size would go on showing
- * the picture stretched into the new window. The next present or overlay query rebuilds it. */
+/* Set when SDL reports a new pixel size for the window (on Android a new display orientation
+ * too). Not every driver reports a resized window as suboptimal or out of date: a Wayland surface
+ * has no size of its own (#5667), and on Android the emulator never does. The swapchain made for
+ * the old size would go on showing the picture stretched into the new window. The next present
+ * or overlay query rebuilds it. */
 static int s_swapchain_resize_pending = 0;
 
 /* Rebuilds the swapchain for a window size change SDL reported. 0 when the renderer can go on
@@ -698,6 +703,19 @@ static void touch_pad_follow_pad(void);
 static int apply_pending_resize(void) {
     if (!sdl3vk_resize_rebuild_due(s_swapchain_resize_pending, s_swap != VK_NULL_HANDLE,
                                    s_app_background, s_surface_lost)) return 0;
+#if !defined(__ANDROID__)
+    /* The driver may have reported the resize first (Windows, X11), and the swapchain then has
+     * the new size already. A minimized window has no size: the event waits until it has one.
+     * Android always rebuilds: its event can also be a turn of the display at the same size. */
+    unsigned w = 0, h = 0;
+    if (swap_wanted_extent(&w, &h)) {
+        if (!w || !h) return 0;
+        if (w == s_swap_ext.width && h == s_swap_ext.height) {
+            s_swapchain_resize_pending = 0;
+            return 0;
+        }
+    }
+#endif
     s_swapchain_resize_pending = 0;
     fprintf(stderr, "sdl3vk: the window changed size; the swapchain is rebuilt\n");
     if (!create_swapchain() && s_renderer_terminal) return -1;
@@ -3200,10 +3218,10 @@ static void poll_input_on_this_stack(void *arg) {
             break;
         case SDL_EVENT_SCREEN_KEYBOARD_SHOWN: s_screen_keyboard_shown = 1; break;
         case SDL_EVENT_SCREEN_KEYBOARD_HIDDEN: s_screen_keyboard_shown = 0; break;
-#if defined(__ANDROID__)
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
             if (s_win && ev.window.windowID == SDL_GetWindowID(s_win)) s_swapchain_resize_pending = 1;
             break;
+#if defined(__ANDROID__)
         case SDL_EVENT_DISPLAY_ORIENTATION:
             if (s_win && ev.display.displayID == SDL_GetDisplayForWindow(s_win))
                 s_swapchain_resize_pending = 1;
