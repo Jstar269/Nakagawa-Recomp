@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -2668,6 +2669,79 @@ class PackageCacheTests(unittest.TestCase):
         self.assertTrue(entries[5].is_dir(), "the newest unreferenced entry is the one previous build kept")
         self.assertFalse(entries[1].exists())
         self.assertFalse(entries[3].exists())
+
+    def test_cache_cleanup_leaves_a_linked_folder_alone(self) -> None:
+        """#5447: a junction is no symlink to Path.is_symlink(), so cleanup went through one."""
+        for parent, prune in (("entries", package_cache.prune_cache),
+                              ("aot-stages", package_cache.prune_aot_stages)):
+            with self.subTest(folder=parent):
+                elsewhere = self.root / f"elsewhere-{parent}"
+                for index in range(3):
+                    folder = elsewhere / f"{index + 1:016x}"
+                    folder.mkdir(parents=True)
+                    (folder / "kept.txt").write_text("kept", encoding="utf-8")
+                cache_root = self.root / f"linked-{parent}"
+                cache_root.mkdir()
+                _link_folder(cache_root / parent, elsewhere)
+                self.assertEqual(prune(cache_root), (0, 0))
+                self.assertEqual(len(list(elsewhere.glob("*/kept.txt"))), 3)
+
+                # A linked entry takes no place in the history: the real one stays.
+                cache_root = self.root / f"entry-{parent}"
+                real = cache_root / parent / ("a" * 16)
+                real.mkdir(parents=True)
+                os.utime(real, (1, 1))
+                _link_folder(cache_root / parent / ("b" * 16), elsewhere)
+                self.assertEqual(prune(cache_root), (0, 1))
+                self.assertTrue(real.is_dir())
+                self.assertEqual(len(list(elsewhere.glob("*/kept.txt"))), 3)
+
+    def test_cache_cleanup_leaves_an_entry_it_cannot_look_at(self) -> None:
+        cache_root = self.root / "unreadable"
+        for index in range(3):
+            (cache_root / "entries" / f"{index + 1:016x}").mkdir(parents=True)
+        with mock.patch.object(package_cache, "is_link", side_effect=PermissionError("synthetic")):
+            self.assertEqual(package_cache.prune_cache(cache_root), (0, 0))
+        self.assertEqual(len(list((cache_root / "entries").iterdir())), 3)
+
+    def test_cleanup_is_skipped_when_a_package_folder_is_a_link(self) -> None:
+        """#5447: the packages that protect cache entries are read from real folders only."""
+        disc = "TEST00001"
+        for linked in ("cache", "packages", "package", "export"):
+            with self.subTest(linked=linked):
+                user_root = self.root.resolve() / f"user-{linked}"
+                cache_dir = user_root / "cache" / "packages" / disc
+                links = {"cache": cache_dir, "packages": user_root / "packages",
+                         "package": user_root / "packages" / disc,
+                         "export": nk_cli.android_export_root(user_root, disc) / "packages"}
+                elsewhere = user_root / "elsewhere"
+                for index in range(3):
+                    (elsewhere / "entries" / f"{index + 1:016x}").mkdir(parents=True)
+                    if linked != "cache":
+                        (cache_dir / "entries" / f"{index + 1:016x}").mkdir(parents=True)
+                links[linked].parent.mkdir(parents=True, exist_ok=True)
+                _link_folder(links[linked], elsewhere)
+                self.assertIsNone(nk_cli._installed_package_cache_references(cache_dir))
+                with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+                    nk_cli._prune_package_cache(cache_dir)
+                self.assertIn("CACHE_PRUNE_SKIPPED", output.getvalue())
+                self.assertEqual(len(list((cache_dir / "entries").iterdir())), 3)
+
+    def test_the_input_identity_is_not_written_through_a_link(self) -> None:
+        """#5447: a link to another folder of the data folder passed the escape check."""
+        disc = self.identity["disc"]["id"]
+        for name in ("identities", "disc"):
+            with self.subTest(linked=name):
+                user_root = self.root / f"identity-{name}"
+                record = package_cache.local_title_input_identity_path(user_root, disc)
+                folder = record.parent.parent if name == "identities" else record.parent
+                elsewhere = user_root / "elsewhere"
+                elsewhere.mkdir(parents=True)
+                folder.parent.mkdir(parents=True, exist_ok=True)
+                _link_folder(folder, elsewhere)
+                with self.assertRaisesRegex(package_cache.PackageCacheError, "is a link"):
+                    package_cache.write_local_title_input_identity(user_root, self.identity)
+                self.assertEqual(list(elsewhere.iterdir()), [])
 
     def test_runtime_package_v3_validates_without_generated_objects(self) -> None:
         package_dir, key, cache = self._new_package_dir("runtime-v3")

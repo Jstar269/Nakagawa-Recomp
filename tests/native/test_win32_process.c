@@ -23,6 +23,46 @@
 #if defined(_WIN32) || defined(_WIN64)
 #include <windows.h>
 
+/* This program's import slot for FlushFileBuffers: what nk_platform_win32.c calls through. */
+extern BOOL(WINAPI *__imp_FlushFileBuffers)(HANDLE);
+
+static DWORD s_flush_error;
+static DWORD s_flush_calls;
+
+static BOOL WINAPI failing_flush(HANDLE handle) {
+    (void)handle;
+    s_flush_calls++;
+    SetLastError(s_flush_error);
+    return FALSE;
+}
+
+static void set_flush(BOOL(WINAPI *flush)(HANDLE)) {
+    DWORD protection;
+    assert(VirtualProtect(&__imp_FlushFileBuffers, sizeof(flush), PAGE_READWRITE, &protection));
+    __imp_FlushFileBuffers = flush;
+    assert(VirtualProtect(&__imp_FlushFileBuffers, sizeof(flush), protection, &protection));
+}
+
+/* Only the errors that say the file system has no flush for a folder count as done (#5447). */
+static void test_directory_sync_errors(void) {
+    const DWORD last_error = 1999;
+    int accepted = 0;
+    BOOL(WINAPI *flush)(HANDLE) = __imp_FlushFileBuffers;
+    set_flush(failing_flush);
+    for (s_flush_error = 1; s_flush_error <= last_error; s_flush_error++) {
+        if (nk_platform_sync_dir(SR_SELFTEST_BUILD_ROOT)) {
+            assert(s_flush_error == ERROR_INVALID_FUNCTION || s_flush_error == ERROR_NOT_SUPPORTED ||
+                   s_flush_error == ERROR_INVALID_PARAMETER);
+            accepted++;
+        }
+    }
+    set_flush(flush);
+    assert(s_flush_calls == last_error);
+    assert(accepted == 3);
+    assert(nk_platform_sync_dir(SR_SELFTEST_BUILD_ROOT));
+    puts("[PROCESS_TEST] Directory sync reports every flush error but the three for no such flush.");
+}
+
 static void test_directory_sync(void) {
     char dir[NK_MAX_PATH];
     int length = snprintf(dir, sizeof(dir), "%s\\directory-sync-%lu",
@@ -54,6 +94,7 @@ int main(int argc, char *argv[]) {
 
 #if defined(_WIN32) || defined(_WIN64)
     test_directory_sync();
+    test_directory_sync_errors();
     if (argc == 2 && strcmp(argv[1], "--directory-sync") == 0) return 0;
     const char *helper_exe = SR_SELFTEST_BUILD_ROOT "\\argv_echo_helper.exe";
 

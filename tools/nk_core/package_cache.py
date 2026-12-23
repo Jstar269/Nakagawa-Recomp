@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shlex
 import shutil
+import stat
 import struct
 import subprocess
 import tempfile
@@ -90,6 +91,32 @@ class CacheDecision:
     @property
     def rebuild_components(self) -> tuple[str, ...]:
         return self.reasons
+
+
+# Windows' reparse tags for a symlink and a junction. The stat module names them only on Windows.
+_LINK_REPARSE_TAGS = frozenset({0xA000000C, 0xA0000003})
+
+
+def is_link_entry(details: os.stat_result) -> bool:
+    """A symlink or a junction. Another reparse point, such as a cloud-synced folder, is not one."""
+    return (stat.S_ISLNK(details.st_mode)
+            or getattr(details, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS)
+
+
+def is_link(path: Path) -> bool:
+    """Path.is_symlink() is False for a junction; this is not."""
+    try:
+        return is_link_entry(path.lstat())
+    except FileNotFoundError:
+        return False
+
+
+def is_link_or_unreadable(path: Path) -> bool:
+    """What cache cleanup leaves alone: a link, or a path it cannot look at."""
+    try:
+        return is_link(path)
+    except OSError:
+        return True
 
 
 def canonical_json(value: Any) -> str:
@@ -399,8 +426,8 @@ def write_local_title_input_identity(
         raise PackageCacheError("title input identity must be stored outside the public repository")
     destination = local_title_input_identity_path(user_root, disc_id)
     for directory in (destination.parent.parent, destination.parent):
-        if directory.is_symlink():
-            raise PackageCacheError("title input identity directory is a symlink")
+        if is_link(directory):
+            raise PackageCacheError("title input identity directory is a link")
     destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if user_root not in destination.parent.resolve(strict=True).parents:
         raise PackageCacheError("title input identity path escaped the user data directory")
@@ -906,12 +933,12 @@ def prune_cache(
         raise PackageCacheError("cache entry limit must be a positive integer")
     root = Path(cache_root_path).expanduser().resolve(strict=False)
     entries_root = root.joinpath("entries")
-    if not entries_root.is_dir() or entries_root.is_symlink():
+    if not entries_root.is_dir() or is_link_or_unreadable(entries_root):
         return 0, 0
     candidates: list[tuple[int, Path]] = []
     try:
         for entry in list(entries_root.iterdir()):
-            if not entry.is_dir() or entry.is_symlink():
+            if not entry.is_dir() or is_link_or_unreadable(entry):
                 continue
             if _is_cache_digest(entry.name):
                 # The old two-level layout (entries/<aot>/<native>): its paths
@@ -942,7 +969,7 @@ def prune_cache(
     for _, entry in candidates[max_entries:]:
         if _path_key(entry) in protected:
             continue
-        if entry.is_symlink():
+        if is_link_or_unreadable(entry):
             continue
         try:
             shutil.rmtree(entry)
@@ -963,7 +990,7 @@ def prune_aot_stages(
         raise PackageCacheError("AOT stage history limit must be a non-negative integer")
     cache_root = Path(cache_root_path).expanduser().resolve(strict=False)
     root = cache_root / "aot-stages"
-    if root.is_symlink() or not root.is_dir():
+    if is_link_or_unreadable(root) or not root.is_dir():
         return 0, 0
     protected = set()
     for value in protected_stage_keys:
@@ -976,7 +1003,7 @@ def prune_aot_stages(
     candidates: list[tuple[int, Path]] = []
     try:
         for entry in root.iterdir():
-            if entry.is_symlink() or not entry.is_dir() or not _is_cache_entry_key(entry.name):
+            if is_link_or_unreadable(entry) or not entry.is_dir() or not _is_cache_entry_key(entry.name):
                 continue
             try:
                 modified = entry.stat().st_mtime_ns
@@ -992,7 +1019,7 @@ def prune_aot_stages(
     keep_count = protected_count + max_previous
     removed = 0
     for _modified, entry in candidates[keep_count:]:
-        if entry.name in protected or entry.is_symlink():
+        if entry.name in protected or is_link_or_unreadable(entry):
             continue
         try:
             shutil.rmtree(entry)

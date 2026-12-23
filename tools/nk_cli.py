@@ -439,23 +439,6 @@ def _require_child(root: Path, child: Path, label: str) -> Path:
     return resolved
 
 
-# Windows' reparse tags for a symlink and a junction. The stat module names them only on Windows.
-_LINK_REPARSE_TAGS = frozenset({0xA000000C, 0xA0000003})
-
-
-def _is_link_entry(details: os.stat_result) -> bool:
-    """A symlink or a junction. Another reparse point, such as a cloud-synced folder, is not one."""
-    return (stat.S_ISLNK(details.st_mode)
-            or getattr(details, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS)
-
-
-def _is_link(path: Path) -> bool:
-    try:
-        return _is_link_entry(path.lstat())
-    except FileNotFoundError:
-        return False
-
-
 def _require_package_directory(root: Path, child: Path, label: str) -> Path:
     """Check each folder from the data root down to child before resolving it.
 
@@ -480,7 +463,7 @@ def _require_package_directory(root: Path, child: Path, label: str) -> Path:
                 f"Nakagawa could not open {directory.relative_to(root).as_posix()} in its data "
                 f"folder ({exc.strerror}). Check that your account can open it, then build again."
             ) from exc
-        if _is_link_entry(details):
+        if package_cache.is_link_entry(details):
             raise PackageBuildError(
                 f"{directory.relative_to(root).as_posix()} in the Nakagawa data folder is a link "
                 "to another folder. Replace it with a real folder, then build again."
@@ -2532,7 +2515,7 @@ def _installed_package_cache_references(
     case pruning is skipped instead of risking an entry the installed package
     still needs for repair.
     """
-    if cache_dir.is_symlink():
+    if package_cache.is_link_or_unreadable(cache_dir):
         return None
     cache_dir = cache_dir.resolve(strict=False)
     disc_id = cache_dir.name.upper()
@@ -2545,7 +2528,7 @@ def _installed_package_cache_references(
     package_dirs: list[Path] = []
     for packages_root in (user_root / "packages",
                           android_export_root(user_root, disc_id) / "packages"):
-        if packages_root.is_symlink():
+        if package_cache.is_link_or_unreadable(packages_root):
             return None
         if not packages_root.is_dir():
             continue
@@ -2562,12 +2545,12 @@ def _installed_package_cache_references(
             or package_dir.name.upper().startswith(disc_id + "-")
         ):
             continue
-        if package_dir.is_symlink():
+        if package_cache.is_link_or_unreadable(package_dir):
             return None
         if not package_dir.is_dir():
             continue
         package_path = package_dir / "package.json"
-        if package_path.is_symlink():
+        if package_cache.is_link_or_unreadable(package_path):
             return None
         if not package_path.is_file():
             continue
@@ -2588,7 +2571,7 @@ def _installed_package_cache_references(
         if cache_key is None:
             return None
         entry = package_cache.cache_entry_root(cache_dir, cache_key)
-        if entry.is_dir() and not entry.is_symlink():
+        if entry.is_dir() and not package_cache.is_link_or_unreadable(entry):
             protected_entries.add(entry)
         try:
             protected_stages.add(package_cache.aot_stage_cache_key(cache_key))
@@ -2605,7 +2588,7 @@ def _prune_package_cache(cache_dir: Path, protected_entry: Path | None = None) -
     protected_entries, protected_stages = references
     if protected_entry is not None:
         protected_entry = protected_entry.resolve(strict=False)
-        if protected_entry.is_dir() and not protected_entry.is_symlink():
+        if protected_entry.is_dir() and not package_cache.is_link_or_unreadable(protected_entry):
             protected_entries.add(protected_entry)
     previous_limit = package_cache.cache_entry_limit()
     removed, remaining = package_cache.prune_cache(
@@ -2801,7 +2784,7 @@ def _restore_interrupted_swap(target_dir: Path, cache_dir: Path) -> Path | None:
                 details = path.lstat()
             except OSError:
                 continue  # Gone, or unreadable: another backup may still be good.
-            if stat.S_ISDIR(details.st_mode) and not _is_link_entry(details):
+            if stat.S_ISDIR(details.st_mode) and not package_cache.is_link_entry(details):
                 backups.append(path)
     except OSError as exc:
         raise PackageBuildError(
@@ -2837,7 +2820,7 @@ def _swap_in_package_folder(staging: Path, target_dir: Path, cache_dir: Path) ->
     one is committed; if the staging folder cannot be moved, it is put back.
     Both renames ride out a transient Windows file lock.
     """
-    if _is_link(target_dir):
+    if package_cache.is_link(target_dir):
         raise PackageBuildError("Existing package destination is a symlink; refusing to replace it.")
     backup = (cache_dir / f"{_swap_backup_prefix(target_dir)}{time.time_ns()}"
               if target_dir.exists() else None)
@@ -4355,7 +4338,7 @@ def _package_codegen(st):
     entry_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     build_dir = entry_package
     if build_dir.exists():
-        if _is_link(build_dir):
+        if package_cache.is_link(build_dir):
             raise PackageBuildError("Package build staging directory is a symlink; refusing to replace it.")
         shutil.rmtree(build_dir)
     def planner_command(output_dir: Path) -> list[str]:
@@ -4696,7 +4679,7 @@ def _cache_aot_stage(
 
     required = _aot_required_outputs(game_name)
     stage_root = stage_dir.parent
-    if _is_link(stage_root) or _is_link(stage_dir):
+    if package_cache.is_link(stage_root) or package_cache.is_link(stage_dir):
         raise PackageBuildError("AOT stage cache entry is not a safe directory.")
     if stage_dir.exists():
         if planner_accepted and package_cache.evaluate_aot_stage(
