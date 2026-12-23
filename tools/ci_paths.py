@@ -1525,6 +1525,24 @@ def linux_runner(
     return json.dumps(hosted)
 
 
+def _pull_request_base(sha: str, head_sha: object) -> str | None:
+    """The commit of the base branch that GitHub's merge commit ``sha`` was made on, or None.
+
+    That is its first parent, once its second is the pull request's head. None for any other
+    commit, or when the history cannot be read.
+    """
+
+    if not isinstance(head_sha, str) or not head_sha:
+        return None
+    try:
+        result = subprocess.run(
+            ["git", "rev-list", "--parents", "-n", "1", sha], cwd=ROOT, check=True, capture_output=True, text=True)
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    commits = result.stdout.split()
+    return commits[1] if len(commits) == 3 and commits[2] == head_sha else None
+
+
 def _diff_endpoints(event_name: str, event: Mapping[str, object]) -> tuple[str, str] | None:
     """Return the ``(left, right)`` revisions this event's change spans, or None.
 
@@ -1532,6 +1550,10 @@ def _diff_endpoints(event_name: str, event: Mapping[str, object]) -> tuple[str, 
     scheduled run, or a push whose ``before`` is absent or all zeros (a new ref).
     A merge group names both ends of its range in the payload, so it never uses
     the push fallback.
+
+    A pull request is what its merge commit adds to the base it was made on, which can be
+    newer than the event's base: diffed against the older one, the merge commit also shows
+    what ``main`` changed since (#4888). The event's base is the fallback, and only widens.
     """
 
     if event_name in {"workflow_dispatch", "schedule"}:
@@ -1540,7 +1562,9 @@ def _diff_endpoints(event_name: str, event: Mapping[str, object]) -> tuple[str, 
     if event_name == "pull_request":
         pull_request = event.get("pull_request")
         base_sha = pull_request.get("base", {}).get("sha") if isinstance(pull_request, dict) else None
-        return str(base_sha or "HEAD^"), sha
+        head = pull_request.get("head") if isinstance(pull_request, dict) else None
+        merged_onto = _pull_request_base(sha, head.get("sha") if isinstance(head, dict) else None)
+        return str(merged_onto or base_sha or "HEAD^"), sha
     if event_name == "merge_group":
         group = event.get("merge_group")
         if not isinstance(group, dict):

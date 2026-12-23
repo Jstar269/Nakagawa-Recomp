@@ -393,7 +393,10 @@ a fork's pull request), labelled `ci-full-matrix`, or run while the repository v
 is not `on`. Every other pull-request run is `light`. On a pull request `allow_substantive` is true
 exactly when `tier` is `full`, and every substantive job gates on it. The path flags (`run_python`,
 `run_native`, `run_windows`, `run_installer`, `run_markdown`) do not depend on the tier, so a full run
-routes exactly the gates the quick run of the same change skipped. What a push to `main` runs is
+routes exactly the gates the quick run of the same change skipped. A pull request's changed paths are what
+its merge commit adds to the `main` commit it was made on, in both tiers. What `main` changed after the event's
+base was recorded is not the pull request's, and routes nothing. No gate relied on that wider set: it was empty whenever
+the recorded base was current, as it is for a head that is up to date with `main`, the only kind the ruleset lets land. What a push to `main` runs is
 unchanged: `allow_substantive` still narrows it there, and `CI required` still runs.
 
 A tool that generates a game's code or builds its package routes the native, Windows and Android jobs,
