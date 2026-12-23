@@ -157,13 +157,21 @@ size_t nk_lan_host_local_addresses(NkLanHostAddress *out, size_t cap);
 typedef uint32_t (*NkLanHostPeerAddrHook)(uint32_t real_addr, uint16_t real_port, void *ctx);
 void nk_lan_host_set_peer_addr_hook_for_test(NkLanHostPeerAddrHook fn, void *ctx);
 
+/* Tests only: fixes the system's send buffer for every connection accepted from now on at about
+ * `bytes`. A system may otherwise grow it late and take a whole queue the host holds for a peer
+ * that does not read. False when the system refuses. */
+bool nk_lan_host_fix_send_buffers_for_test(NkLanHost *host, int bytes);
+
 /* Tests only: the host's own work. rx_bytes_moved counts the bytes moved inside receive buffers
  * since start; frames_last_pump counts the PDP datagrams and PTP blocks the last pump took from
- * its budget. */
+ * its budget; data_tx_waiting counts the bytes queued to data connections that the system has not
+ * taken yet; data_bound counts the data connections that belong to a player. */
 typedef struct NkLanHostWorkForTest {
     uint64_t rx_bytes_moved;
     uint64_t ptp_bytes_queued; /* complete PTP wire bytes queued since start */
     uint32_t frames_last_pump;
+    size_t data_tx_waiting;
+    unsigned data_bound;
 } NkLanHostWorkForTest;
 void nk_lan_host_work_for_test(const NkLanHost *host, NkLanHostWorkForTest *out);
 bool nk_lan_host_stream_input_done_for_test(size_t buffered, size_t needed);
