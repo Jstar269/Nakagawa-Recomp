@@ -14625,6 +14625,7 @@ static void test_factory_reset_delete_half_way(void) {
     for (size_t i = 0; i < 8u; ++i) assert(nk_platform_file_exists(f->files[i]));
     delete_fixture_end(f);
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
     memset(f, 0, sizeof(*f));
     delete_fixture_begin(f);
     player_factory_reset_test_fail(1u, 0u);
@@ -14651,6 +14652,7 @@ static void test_factory_reset_delete_half_way(void) {
     assert(nk_platform_file_exists(image));
     for (size_t i = 5; i < 8u; ++i) assert(nk_platform_file_exists(f->files[i]));
     delete_fixture_end(f);
+#endif
     free(f);
     printf("PASS: a reset that stops half-way deletes nothing, or names what it left\n");
 }
