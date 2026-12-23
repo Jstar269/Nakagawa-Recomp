@@ -2993,10 +2993,12 @@ run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in
   GPU memory, so a card close to full can refuse a change that a relaunch at that scale would take.
 - **The run's other parts.** 32-bit depth, the twin, texture filtering, texture scaling and the rest go on as they
   were. Supersampling keeps the factor the launch line asked for where it fits. A run started below 3x with 4x runs at
-  2x while the scale is 3x or 4x, as the launcher would have started it (section 10.21), and at 4x again below that;
-  a scale at which not even 2x fits is refused. Sharp game text drops its rebuilt glyphs and builds them at the new
-  scale; at 1x it waits. A part the start could not give (sharp game text in a run started at 1x) stays off until the
-  next start.
+  2x while the scale is 3x or 4x, and at 4x again below that, whether the player chose 4x or 4x anyway: the launch
+  line has only the factor (section 10.21). So a run with 4x anyway drops to 2x there until the next start, which
+  draws 4x. A run started at 3x or 4x keeps the factor it started with (2x from a plain 4x) at every scale where it
+  fits; a scale at which not even 2x fits is refused. Sharp game text drops its rebuilt glyphs and builds them at the
+  new scale; at 1x it waits. A part the start could not give (sharp game text in a run started at 1x) stays off until
+  the next start.
 - **Kept for the game.** The runtime writes `BOOT_EVENT phase=render_scale scale=<n>` for each change that took. The
   player stores the scale as the title's own (`"render_scale"` in its `"title_play"` entry, section 10.9), which wins
   over the graphics preset's and the Resolution row's in that title's Enhanced and Ace launches. Picking the library's
@@ -3009,11 +3011,12 @@ run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in
   and back, and compares it with fixed-scale runs of their own process: the guest memory of both drawn buffers and
   every device pixel shown are equal in each frame. The scene keeps a texture target and a depth buffer it draws only
   once and a CPU write not yet applied. Each change must leave guest VRAM as it was, a read after a change must give
-  the pixels drawn before it, Fill's picture must keep its wings, and a change made to fail at each of its steps must
-  be refused with the old images in place. It runs on both destination-read paths, with supersampling, with the
-  full-colour twin and `depth=32`, and twice under the Vulkan validation layer. `gpu-glyph-selftest` checks the glyphs
-  after each change, `nk-ui-overlay-screens-selftest` the row, and the player's `test_play_mode_render_scale` what is
-  kept. No title has been run with it, and only lavapipe has run it.
+  the pixels drawn before it, a blend after a change must not read a snapshot taken before it, Fill's picture must
+  keep its wings, and a change made to fail at each of its steps must be refused with the old images in place. It runs
+  on both destination-read paths, with supersampling, with the full-colour twin and `depth=32`, and twice under the
+  Vulkan validation layer. `gpu-glyph-selftest` checks the glyphs after each change, `nk-ui-overlay-screens-selftest`
+  the row, `gui-present-selftest` the event a change that took writes and a refused one does not, and the player's
+  `test_play_mode_render_scale` what is kept. No title has been run with it, and only lavapipe has run it.
 
 ## 11. Guest-Visible Items
 

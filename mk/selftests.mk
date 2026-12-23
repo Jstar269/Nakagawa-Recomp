@@ -1479,7 +1479,8 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # whole suite with the key on, and host-depth once more with the native twin. live-scale (#3391)
 # changes the render scale while one run draws, against live-scale-ref's fixed runs at 1x to 4x: an
 # Authentic run's references for a plain Enhanced run on each destination-read path, supersampling's
-# (4x at 1x and 2x, lowered to 2x at 3x and 4x) and the full-colour twin's with depth=32; two of them
+# (4x at 1x and 2x, lowered to 2x at 3x and 4x; from starts at 1x and at 2x, which has no vertices of the
+# twin's own until it changes to 1x) and the full-colour twin's with depth=32; two of them
 # under the validation layer, which finds what a change leaks, and one with a supersampling budget
 # that 4x does not fit, where the change must be refused. soft-shadow (Ace's
 # shadow=soft) runs alone at scales 1 and 4, three times at each: without the key (`--soft-shadow
@@ -1717,6 +1718,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 3 --ssaa 2 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --scale 4 --ssaa 2 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --validation --ssaa 4 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale
+	$(GPU_COHERENCE_RUN) --scale 2 --ssaa 4 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale
 	$(GPU_COHERENCE_RUN) --ssaa 4 --ssaa-budget-mb 48 --case live-scale
 	$(GPU_COHERENCE_RUN) --scale 1 --depth 32 --twin 1 --live-scale-ref $(BUILD_DIR)/live_scale_ref_d32 --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --scale 2 --depth 32 --twin 1 --live-scale-ref $(BUILD_DIR)/live_scale_ref_d32 --case live-scale-ref

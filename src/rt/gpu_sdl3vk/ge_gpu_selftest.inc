@@ -17744,8 +17744,8 @@ static int coherence_run_host_depth(void) {
  * each is refused with a reason, keeps the old scale and its objects, and the next frame still
  * equals the fixed run's. The harness's object and validation checks find what a change leaks.
  * Pixels drawn at 4x and read by the game only after a change must be the fixed 4x run's (ls_carry), a
- * draw with unchanged GE state must not keep the old scale (ls_same_state), and
- * Widescreen Fill's picture, wings included, must hold the same guest pixels after each change
+ * draw with unchanged GE state must not keep the old scale (ls_same_state), a blend that could read the
+ * snapshot taken before a change must take a new one (ls_snapshot), and Widescreen Fill's picture, wings included, must hold the same guest pixels after each change
  * (ls_wings). With a forced supersampling budget (`--ssaa-budget-mb`) that no factor fits at 4x, the
  * run checks only that the change to 4x is refused and supersampling stays on (ls_ssaa_limit). */
 #define LS_FRAMES 8
@@ -17855,6 +17855,10 @@ static uint32_t ls_frame_list(int f, int first) {
     ls_flat(&l, a + 2, 3, 3u);
     ls_cmd(&l, 0x23, 0);
     ls_tex(&l, LS_T, 0u, 10.0f, 200.0f, 230.0f, 268.0f, 20.0f, 30.0f, 240.0f, 98.0f);
+    /* T enlarged, from a tenth of a texel outside one of its cells: a sample nearer the sprite's edge than its
+     * first pixel centre must not take the next cell's colour. Supersampled at 1x, only the twin's own
+     * vertices (s_tvcpu) keep it from that. */
+    ls_tex(&l, LS_T, 0u, 300.0f, 100.0f, 401.0f, 171.0f, 39.9f, 33.9f, 80.1f, 68.1f);
     ls_tex(&l, LS_B, 1u, 250.0f, 180.0f, 470.0f, 268.0f, 30.0f, 20.0f, 250.0f, 108.0f);
     ls_cmd(&l, 0x0F, 0);
     ls_cmd(&l, 0x0C, 0);
@@ -18033,6 +18037,44 @@ static int ls_same_state(void) {
     return 0;
 }
 
+/* A shader blend on the left of B takes the destination snapshot; after a change to 4x another on the right,
+ * where nothing was drawn since, would read that snapshot without a new copy. The images are new, so it must
+ * copy: the picture equals the one drawn with the snapshot forgotten. The interlock path takes none, and
+ * draws the same picture twice. */
+static int ls_snapshot(void) {
+    char err[160] = "";
+    uint64_t hash[2] = { 0, 0 };
+    int ok = 1;
+    for (int i = 0; ok && i < 2; i++) {
+        ok = gegpu_set_render_scale(1, err, sizeof err) && ge_run_list(ls_frame_list(0, 0), 0) == 0;
+        for (int right = 0; ok && right < 2; right++) {
+            const float x = right ? 300.0f : 20.0f;
+            const TwinCVtx v[2] = { { 0x80FF4020u, x, 40.0f, 0.0f }, { 0x80FF4020u, x + 100.0f, 200.0f, 0.0f } };
+            LsList l = { (uint32_t *)SR_HOST(LS_LIST), 0, LS_VTX };
+            ls_target(&l, LS_B, 1);
+            ls_cmd(&l, 0x20, 1);                                 /* dither: B is 5551, so the shader blends */
+            ls_cmd(&l, 0x21, 1); ls_cmd(&l, 0xDF, 2u | (3u << 4));
+            ls_flat(&l, v, 2, 6u);
+            ls_cmd(&l, 0x20, 0); ls_cmd(&l, 0x21, 0);
+            ls_cmd(&l, 0x0F, 0);
+            ls_cmd(&l, 0x0C, 0);
+            if (right) ok = gegpu_set_render_scale(4, err, sizeof err);
+            if (right && i) { s_snap_src = NULL; s_tsnap_src = NULL; }
+            ok = ok && ge_run_list(LS_LIST, 0) == 0 && submit_pending();
+        }
+        Target *t = ok ? target_find_by_fba(LS_B) : NULL;
+        uint32_t *px = t ? (uint32_t *)malloc((size_t)SCL_W * SCL_H * 4u) : NULL;
+        ok = px && coherence_read_device(t->img, VK_IMAGE_ASPECT_COLOR_BIT, &t->layout,
+                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 4u, px);
+        if (ok) hash[i] = twin_hash_visible(px, s_scale);
+        free(px);
+    }
+    if (ok && hash[0] == hash[1]) return 1;
+    fprintf(stderr, "gpu coherence selftest [live-scale]: a blend after a change to 4x %s (%s)\n",
+            ok ? "read the old scale's snapshot" : "did not run", err);
+    return 0;
+}
+
 /* Fill's picture of one frame (the wing canvases, their depth and the frame between them) read again
  * after each change of scale, with no draw in between; then a frame drawn into the changed canvases. */
 static int ls_wings(void) {
@@ -18144,7 +18186,7 @@ static int coherence_run_live_scale(void) {
                 t == ref[1].t ? "is equal" : "DIFFERS", z == ref[1].z ? "is equal" : "DIFFERS", changes);
         ok = 0;
     }
-    ok = ok && ls_carry(&ref[4]) && ls_same_state() && ls_wings();
+    ok = ok && ls_carry(&ref[4]) && ls_same_state() && ls_snapshot() && ls_wings();
     if (ok && (s_depth32 != depth_float || s_ssaa != want_ssaa || s_cnt_twin_reseed ||
                (s_ssaa > 1 && ace_effective()->ssaa != s_ssaa))) {
         fprintf(stderr, "gpu coherence selftest [%s]: the run's parts changed: depth32 %d, ssaa %d (was %d), %lu twin "

@@ -1261,7 +1261,9 @@ static int make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer *bu
                        VkDeviceMemory *mem, void **map) {
     VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
     bci.size = size; bci.usage = usage;
-    VKC(vkCreateBuffer(s_dev, &bci, NULL, buf));
+    VkBuffer made;   /* a failed vkCreateBuffer's output is undefined: *buf is set only after success */
+    VKC(vkCreateBuffer(s_dev, &bci, NULL, &made));
+    *buf = made;
     VkMemoryRequirements mr; vkGetBufferMemoryRequirements(s_dev, *buf, &mr);
     VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
     mai.allocationSize = mr.size;
@@ -11546,7 +11548,9 @@ static int rmw_zbuf_make(int scale, VkBuffer *buf, VkDeviceMemory *mem, VkDevice
     zbci.size = *size;
     zbci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                  VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    VKC(vkCreateBuffer(s_dev, &zbci, NULL, buf));
+    VkBuffer made;   /* set only after success, as in make_buffer */
+    VKC(vkCreateBuffer(s_dev, &zbci, NULL, &made));
+    *buf = made;
     VkMemoryRequirements zmr; vkGetBufferMemoryRequirements(s_dev, *buf, &zmr);
     VkMemoryAllocateInfo zmai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
     zmai.allocationSize = zmr.size;
@@ -11607,7 +11611,9 @@ static int scale_set_make(ScaleSet *n) {
         fbc.renderPass = s_rp; fbc.attachmentCount = 2; fbc.pAttachments = views;
         fbc.width = w; fbc.height = h; fbc.layers = 1;
         if (!rescale_step()) return 0;
-        VKC(vkCreateFramebuffer(s_dev, &fbc, NULL, &n->wing_fb[i]));
+        VkFramebuffer made;   /* set only after success: scale_set_free frees what the set names */
+        VKC(vkCreateFramebuffer(s_dev, &fbc, NULL, &made));
+        n->wing_fb[i] = made;
     }
     if (!scale_image_make(&n->snap, w, h, rgba, su, ca)) return 0;
     if (s_twin) {
@@ -11811,7 +11817,8 @@ int gegpu_set_render_scale(int scale, char *err, size_t err_cap) {
 #endif
     /* Supersampling keeps what the run asked for where it fits at the new scale, else the largest
      * factor that does. 4x at 3x and 4x is what the launcher itself lowers to 2x (its
-     * PLAYER_SSAA_GUARD_SCALE) unless the run was started that way. Where not even 2x fits, the
+     * PLAYER_SSAA_GUARD_SCALE) unless the player chose "4x anyway". The launch line has only the
+     * factor, so a run started below 3x is lowered with either choice. Where not even 2x fits, the
      * change is refused: it would turn a part of the run off for good. */
     char why[320] = "";
     int ssaa = 1;
