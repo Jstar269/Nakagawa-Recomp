@@ -2446,6 +2446,10 @@ def build_package(
         _ensure_untracked_output(build_workspace)
     else:
         build_workspace = output_dir
+    # Their own names, taken while they are new: a removal goes neither through a junction above
+    # them (plain_names) nor to where a link leads that took their place since.
+    own_workspace = os.path.realpath(build_workspace)
+    own_ace_stage = ""
 
     ace_stage_dir: Path | None = None
     staged_symbol_map: Path | None = None
@@ -2473,6 +2477,7 @@ def build_package(
             # become inputs to this build, and promotion must not copy these inputs.
             build_workspace.parent.mkdir(parents=True, exist_ok=True)
             ace_stage_dir = Path(tempfile.mkdtemp(prefix=".ace-", dir=build_workspace.parent))
+            own_ace_stage = os.path.realpath(ace_stage_dir)
             if explicit_symbol_map is not None:
                 staged_symbol_map = _stage_for_make(
                     explicit_symbol_map, ace_stage_dir, "explicit symbol map", snapshot=True,
@@ -3019,11 +3024,10 @@ def build_package(
             _promote_package(build_workspace, output_dir)
         return package
     finally:
-        # By their own names: a removal never goes through a junction (plain_names).
-        if ace_stage_dir is not None:
-            shutil.rmtree(os.path.realpath(ace_stage_dir), ignore_errors=True)
-        if build_workspace != output_dir and build_workspace.exists():
-            shutil.rmtree(os.path.realpath(build_workspace), ignore_errors=True)
+        if own_ace_stage:
+            shutil.rmtree(own_ace_stage, ignore_errors=True)
+        if build_workspace != output_dir:
+            shutil.rmtree(own_workspace, ignore_errors=True)
 
 
 def codegen_abi_version() -> int:

@@ -987,6 +987,34 @@ class TestProductionSmokePackage(unittest.TestCase):
         safe = self.fixture_dir / "guest.prx"
         self.assertEqual(title_codegen_plan._stage_for_make(safe, stage, "x"), safe)
 
+    @unittest.skipUnless(sys.platform == "win32", "SKIP: Windows only")
+    def test_cleanup_does_not_follow_a_link_in_place_of_the_workspace(self):
+        import _winapi
+
+        build_root, kept = self.root / "build-root", self.root / "kept"
+        build_root.mkdir()
+        kept.mkdir()
+        (kept / "save.bin").write_bytes(b"kept")
+
+        def swap(_path, stage, _label):
+            workspace = stage.parent
+            workspace.rename(self.root / "moved")
+            _winapi.CreateJunction(str(kept), str(workspace))
+            raise title_codegen_plan.PackageRouteError("PACKAGE_TEST", "stopped")
+
+        with mock.patch.dict(os.environ, {"NK_BUILD_ROOT": str(build_root)}), \
+                mock.patch.object(title_codegen_plan, "_stage_for_make", side_effect=swap), \
+                self.assertRaises(title_codegen_plan.PackageRouteError) as caught:
+            title_codegen_plan.build_package(
+                self.manifest,
+                manifest_path=self.manifest_path,
+                game_elf=self.fixture_dir / "guest.prx",
+                psp_header=self.fixture_dir / "guest.psp",
+                output_dir=self.root / "out dir",
+            )
+        self.assertEqual(caught.exception.code, "PACKAGE_TEST")
+        self.assertEqual((kept / "save.bin").read_bytes(), b"kept")
+
     def test_make_unsafe_output_directory_is_refused_with_remedy(self):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("NK_BUILD_ROOT", None)

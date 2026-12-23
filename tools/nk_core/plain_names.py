@@ -65,8 +65,8 @@ class PlainNames:
     ``Łukasz`` or ``O'Brien``, which it takes for a short one already, so that folder gets a
     junction in a new folder of ProgramData. mkdtemp gives that a random name, fails when it exists, and makes it
     with mode 0o700, which on Windows gives access to its owner, the system and administrators
-    only. The junctions go when the process ends. A process that was stopped leaves its folder,
-    and the next build removes it.
+    only. The junctions go when the process ends. A process that was stopped leaves its folder.
+    Each folder is noted in the user's temporary folder, and the next build removes the noted ones.
     """
 
     PREFIX = "nakagawa-build-"
@@ -74,6 +74,7 @@ class PlainNames:
     def __init__(self) -> None:
         self._names: dict[str, Path] = {}
         self._folder: Path | None = None
+        self._links = 0
 
     def name(self, path: Path) -> Path:
         """``path`` under a plain name, itself when it has one. PlainNameError when there is none."""
@@ -98,10 +99,16 @@ class PlainNames:
             if self._folder is None:
                 if needs_plain_name(parent.as_posix()):
                     raise OSError("that folder's own name is not plain")
-                self._remove_left_over(parent)
+                for folder in left_over():
+                    _remove(folder)
                 self._folder = Path(tempfile.mkdtemp(prefix=f"{self.PREFIX}{os.getpid()}-", dir=parent))
                 atexit.register(self.close)
-            link = self._folder / str(len(self._names))
+                note = _notes() / self._folder.name
+                note.parent.mkdir(exist_ok=True)
+                note.write_text(str(self._folder), encoding="utf-8")
+            # A new number each time: a link that failed may still be there.
+            link = self._folder / str(self._links)
+            self._links += 1
             _winapi.CreateJunction(os.path.abspath(path), str(link))
             # A network folder, say, is accepted as a target and can't be opened.
             if not os.path.samefile(link, path):
@@ -113,24 +120,9 @@ class PlainNames:
                 "letters for Nakagawa and its data (--user-data-root).") from exc
         return link
 
-    @staticmethod
-    def _remove(folder: Path) -> None:
-        # rmdir takes the junction and never what it points to.
-        try:
-            for link in folder.iterdir():
-                if link.is_junction():
-                    link.rmdir()
-            folder.rmdir()
-        except OSError:
-            pass
-
-    def _remove_left_over(self, parent: Path) -> None:
-        for folder in left_over(parent):
-            self._remove(folder)
-
     def close(self) -> None:
         if self._folder is not None:
-            self._remove(self._folder)
+            _remove(self._folder)
         self._folder = None
         self._names.clear()
 
@@ -138,14 +130,100 @@ class PlainNames:
 NAMES = PlainNames()
 
 
-def left_over(parent: Path) -> list[Path]:
-    """The folders in ``parent`` whose build has ended without removing them."""
+def _notes() -> Path:
+    # By its own name: the temporary folder can have one of ours, which goes first.
+    return Path(os.path.realpath(tempfile.gettempdir())) / "nakagawa-build-names"
+
+
+def left_over() -> list[Path]:
+    """The noted folders whose build has ended without removing them."""
     folders = []
-    for folder in parent.glob(f"{PlainNames.PREFIX}*-*"):
-        pid = folder.name.removeprefix(PlainNames.PREFIX).partition("-")[0]
-        if pid.isdigit() and not _process_runs(int(pid)):
+    try:
+        noted = sorted(_notes().iterdir())
+    except OSError:
+        return []
+    for note in noted:
+        match = re.fullmatch(rf"{PlainNames.PREFIX}([0-9]{{1,10}})-[a-z0-9_]+", note.name)
+        try:
+            folder = Path(note.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if match and folder.name == note.name and int(match[1]) < 1 << 32 and \
+                not _process_runs(int(match[1])):
             folders.append(folder)
     return folders
+
+
+def _remove(folder: Path) -> None:
+    """Remove one of our folders with its junctions, and its note once it is gone."""
+    note = _notes() / folder.name
+    try:
+        if _is_own_folder(folder):
+            for link in folder.iterdir():
+                # rmdir takes the junction and never what it points to.
+                if link.is_junction():
+                    link.rmdir()
+            folder.rmdir()
+        note.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _is_own_folder(folder: Path) -> bool:
+    """Whether ``folder`` is a real folder, not a link, that this user made.
+
+    Asked of the folder itself, opened without following a link.
+    """
+    if sys.platform != "win32":
+        return False
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                     wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.GetFileInformationByHandleEx.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    advapi32.GetSecurityInfo.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.DWORD,
+                                         ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_void_p,
+                                         ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    advapi32.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                             ctypes.POINTER(wintypes.DWORD)]
+    advapi32.EqualSid.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    # READ_CONTROL | FILE_READ_ATTRIBUTES; every share; OPEN_EXISTING; backup semantics, open the link itself.
+    handle = kernel32.CreateFileW(str(folder), 0x00020080, 7, None, 3, 0x02200000, None)
+    if handle == wintypes.HANDLE(-1).value:
+        return False
+    token, descriptor, owner = wintypes.HANDLE(), ctypes.c_void_p(), ctypes.c_void_p()
+    try:
+        tag = (wintypes.DWORD * 2)()  # FILE_ATTRIBUTE_TAG_INFO: the attributes, the kind of link
+        if not kernel32.GetFileInformationByHandleEx(handle, 9, tag, ctypes.sizeof(tag)):
+            return False
+        if tag[0] & 0x400 or not tag[0] & 0x10:  # REPARSE_POINT, DIRECTORY
+            return False
+        # SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION
+        if advapi32.GetSecurityInfo(handle, 1, 1, ctypes.byref(owner), None, None, None,
+                                    ctypes.byref(descriptor)) != 0:
+            return False
+        if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 8, ctypes.byref(token)):  # TOKEN_QUERY
+            return False
+        for kind in (1, 4):  # TokenUser, and TokenOwner, which new files get in an elevated process
+            buffer, length = ctypes.create_string_buffer(256), wintypes.DWORD()
+            if advapi32.GetTokenInformation(token, kind, buffer, len(buffer), ctypes.byref(length)) and \
+                    advapi32.EqualSid(ctypes.c_void_p.from_buffer(buffer), owner):
+                return True
+        return False
+    finally:
+        if token:
+            kernel32.CloseHandle(token)
+        if descriptor:
+            kernel32.LocalFree(descriptor)
+        kernel32.CloseHandle(handle)
 
 
 def _process_runs(pid: int) -> bool:

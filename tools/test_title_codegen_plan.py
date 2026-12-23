@@ -1959,6 +1959,12 @@ class TitleCodegenPlanTests(unittest.TestCase):
 
 
 @unittest.skipUnless(sys.platform == "win32", "SKIP: other systems need no other names")
+def _junction(target: Path, link: Path) -> None:
+    import _winapi
+
+    getattr(_winapi, "CreateJunction")(str(target), str(link))  # noqa: B009 - mypy runs for Linux
+
+
 class PlainNamesTests(unittest.TestCase):
     """#5618: a build calls every folder by a name GNU Make, cmd.exe and binutils can read."""
 
@@ -1990,7 +1996,6 @@ class PlainNamesTests(unittest.TestCase):
         make, compiler = shutil.which("mingw32-make"), shutil.which("gcc")
         if sys.platform != "win32" or make is None or compiler is None:
             self.skipTest("TOOLCHAIN_MISSING: mingw32-make and gcc are needed")
-        import _winapi
 
         for folder in self.folders:
             with self.subTest(folder=folder):
@@ -2001,7 +2006,7 @@ class PlainNamesTests(unittest.TestCase):
                 (source / "main.c").write_text("int main(void) { return 0; }\n", encoding="ascii")
                 (source / "Makefile").write_text("$(OUT)/x.exe: main.c\n\tgcc $< -o $@\n", encoding="ascii")
                 tools = Path(compiler).parent
-                _winapi.CreateJunction(str(tools.parent), str(base / "tools"))
+                _junction(tools.parent, base / "tools")
                 system = os.path.join(os.environ["SystemRoot"], "System32")
                 here = {"PATH": os.pathsep.join([str(base / "tools" / tools.name), system]),
                         "TMP": str(temporary), "TEMP": str(temporary)}
@@ -2106,24 +2111,93 @@ class PlainNamesTests(unittest.TestCase):
         for folder in ("Lukas", "Jane Doe", "Program Files (x86)", "a-b_c.d~1", "x+y=z@home!"):
             self.assertFalse(plain_names.needs_plain_name(f"home/{folder}/AppData"), folder)
 
+    def noted(self, name: str, *, make: bool = True) -> Path:
+        """A folder of names with one junction, noted as a build notes its own."""
+
+        folder = self.root / "Lukas" / name
+        if make:
+            folder.mkdir()
+            _junction(self.root, folder / "0")
+        notes = self.root / "nakagawa-build-names"
+        notes.mkdir(exist_ok=True)
+        (notes / name).write_text(str(folder), encoding="utf-8")
+        return folder
+
+    def ended(self) -> int:
+        process = subprocess.Popen([sys.executable, "-c", ""])
+        process.wait()
+        return process.pid
+
+    @unittest.skipUnless(sys.platform == "win32", "SKIP: Windows only")
     def test_a_stopped_build_leaves_nothing_for_long(self) -> None:
-        if sys.platform != "win32":
-            self.skipTest("SKIP: Windows only")
+        with mock.patch.object(tempfile, "gettempdir", return_value=str(self.root)), \
+                mock.patch.object(plain_names, "windows_short_path", return_value=None):
+            left = self.noted(f"{self.names.PREFIX}{self.ended()}-abc")
+            running = self.noted(f"{self.names.PREFIX}{os.getpid()}-abc")
+            gone = self.noted(f"{self.names.PREFIX}{self.ended()}-gone", make=False)
+            self.names.name(self.root / self.folders[0])
+            assert self.names._folder is not None
+            notes = {note.name for note in (self.root / "nakagawa-build-names").iterdir()}
+            self.assertFalse(left.exists())
+            self.assertTrue((running / "0").exists(), "a running build keeps its names")
+            self.assertEqual(notes, {running.name, self.names._folder.name})
+            self.assertNotIn(gone.name, notes)
+            self.names.close()
+            self.assertEqual([note.name for note in (self.root / "nakagawa-build-names").iterdir()],
+                             [running.name])
+        self.assertTrue((self.root / "Lukas" / "kept.txt").is_file())
+
+    @unittest.skipUnless(sys.platform == "win32", "SKIP: Windows only")
+    def test_only_the_builders_own_folders_are_cleaned_up(self) -> None:
+        """A folder it did not note stays, and so does one that is a link or somebody else's."""
+
+        kept = self.root / "kept"
+        kept.mkdir()
+        _junction(self.root / "Lukas", kept / "link")
+        with mock.patch.object(tempfile, "gettempdir", return_value=str(self.root)):
+            unnoted = self.noted(f"{self.names.PREFIX}{self.ended()}-unnoted")
+            (self.root / "nakagawa-build-names" / unnoted.name).unlink()
+            linked = self.noted(f"{self.names.PREFIX}{self.ended()}-linked", make=False)
+            _junction(kept, linked)
+            for name in ("99999999999999999999-x", "²-x", "4294967296-x", "x", "1-x/.."):
+                with self.subTest(name=name), mock.patch.object(Path, "iterdir", return_value=iter([
+                        self.root / f"{self.names.PREFIX}{name}"])):
+                    self.assertEqual(plain_names.left_over(), [])
+            for folder in plain_names.left_over():
+                plain_names._remove(folder)
+            self.assertTrue((unnoted / "0").exists())
+            self.assertTrue(linked.is_junction())
+            self.assertTrue((kept / "link").is_junction(), "a removal went through a link")
+        self.assertTrue(plain_names._is_own_folder(unnoted))
+        self.assertFalse(plain_names._is_own_folder(linked))
+        self.assertFalse(plain_names._is_own_folder(Path(os.environ["SystemRoot"])))
+        self.assertFalse(plain_names._is_own_folder(self.root / "missing"))
+
+    @unittest.skipUnless(sys.platform == "win32", "SKIP: Windows only")
+    def test_a_folder_that_cannot_be_named_does_not_stop_the_next(self) -> None:
+        """Windows makes a junction to a network folder and then can't open it."""
         import _winapi
 
-        ended = subprocess.Popen([sys.executable, "-c", ""])
-        ended.wait()
-        parent = self.root / "Lukas"
-        left = parent / f"{self.names.PREFIX}{ended.pid}-abc"
-        mine = parent / f"{self.names.PREFIX}{os.getpid()}-abc"
-        for folder in (left, mine):
-            folder.mkdir()
-            _winapi.CreateJunction(str(self.root), str(folder / "0"))
-        self.names._remove_left_over(parent)
-        self.assertFalse(left.exists())
-        self.assertTrue((mine / "0").exists(), "a running build keeps its names")
-        self.assertTrue((parent / "kept.txt").is_file())
-        self.names._remove(mine)
+        real = getattr(_winapi, "CreateJunction")  # noqa: B009 - mypy runs for Linux
+
+        def junction(target: str, link: str) -> None:
+            if self.folders[0] not in target:
+                real(target, link)
+                return
+            (self.root / "nowhere").mkdir()
+            real(str(self.root / "nowhere"), link)
+            (self.root / "nowhere").rmdir()
+
+        with mock.patch.object(plain_names, "windows_short_path", return_value=None), \
+                mock.patch.object(_winapi, "CreateJunction", junction):
+            with self.assertRaises(plain_names.PlainNameError):
+                self.names.name(self.root / self.folders[0])
+            named = self.names.name(self.root / self.folders[1])
+        assert named is not None and self.names._folder is not None
+        self.assertTrue(os.path.samefile(named, self.root / self.folders[1]))
+        folder = self.names._folder
+        self.names.close()
+        self.assertFalse(folder.exists())
 
 
 class CompileObjectReuseTests(unittest.TestCase):
