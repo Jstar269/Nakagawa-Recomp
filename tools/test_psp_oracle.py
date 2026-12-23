@@ -5186,7 +5186,7 @@ class PspDmacProbeTests(unittest.TestCase):
                 # The 2026-12-23 (UTC) hle-hprm-keys run of e8f96af26 (#5678, boot 358, XMB context).
                 "PSP-HLE-HPRM-002",
                 # The 2026-12-23 (UTC) ge-family run of 96b5208f0 (#2808, boot 360, XMB context) and the ge-family-edges
-                # run of c23ecf0e9 (boot 365) and ge-corner-grid run of c004b7cc8 (boot 367).
+                # run of c23ecf0e9 (boot 365) and ge-corner-grid run of a666efccc (boot 368).
                 "PSP-GE-FAMILY-001", "PSP-GE-FAMILY-002", "PSP-GE-FAMILY-003",
             },
         )
