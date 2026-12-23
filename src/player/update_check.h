@@ -131,7 +131,8 @@ typedef struct {
     char title[96];
     char message[512];
     /* The transport's own words for a request that got no answer (a TLS failure, a timeout),
-       or "": for the developer log, never for the page. */
+       the status of one GitHub refused ("HTTP 403"), or "": for the developer log, never for
+       the page. */
     char detail[160];
 } NkUpdateError;
 
@@ -227,7 +228,9 @@ bool nk_update_expected_sha256(const NkUpdateRelease *release, const NkUpdateSig
 /* Asks GitHub for the latest full release (NK_UPDATE_RELEASES_URL) and compares it, for
    target (NULL: nk_update_host_target()), with current_version. A NULL transport is the
    native one: where there is none the check is UPDATE_PLATFORM_UNSUPPORTED, and where the
-   host's HTTPS client is missing (Linux without libcurl) it is UPDATE_TRANSPORT_MISSING. */
+   host's HTTPS client is missing (Linux without libcurl) it is UPDATE_TRANSPORT_MISSING.
+   GitHub answering with an error is UPDATE_GITHUB_REFUSED, here and in nk_update_download;
+   UPDATE_OFFLINE is only for GitHub not reached. */
 bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
                      void *transport_context, const char *current_version,
                      NkUpdateCheckResult *result, NkUpdateError *error);

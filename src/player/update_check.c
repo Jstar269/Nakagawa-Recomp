@@ -831,9 +831,19 @@ static void offline_error(NkUpdateError *error) {
               NK_UI_STR(UPDATE_OFFLINE_BODY));
 }
 
+/* GitHub answered with a status that is not 200, such as 403 or 429 after too many requests
+   from one address, or a server error. The status goes to detail for the developer log. */
+static void github_refused_error(int status, NkUpdateError *error) {
+    set_error(error, "UPDATE_GITHUB_REFUSED", NK_UI_STR(UPDATE_GITHUB_REFUSED_TITLE),
+              NK_UI_STR(UPDATE_GITHUB_REFUSED_BODY));
+    if (error) snprintf(error->detail, sizeof(error->detail), "HTTP %d", status);
+}
+
+static bool answered_refusal(int status) { return status != 0 && status != 200; }
+
 /* A request the transport did not open: the host has no HTTPS client to send it with
-   (PACKAGE_HTTP_REFUSED_NO_CLIENT), or GitHub was not reached. The transport's own words, a
-   TLS failure's among them, go to detail for the developer log. */
+   (PACKAGE_HTTP_REFUSED_NO_CLIENT), GitHub refused it, or GitHub was not reached. The
+   transport's own words, a TLS failure's among them, go to detail for the developer log. */
 static void unopened_error(const PackageHttpResponse *response, NkUpdateError *error) {
     if (response->refused && strcmp(response->refused, PACKAGE_HTTP_REFUSED_LOCAL_CURL) == 0) {
         set_error(error, "UPDATE_TRANSPORT_MISSING", NK_UI_STR(UPDATE_TRANSPORT_LOCAL_CURL_TITLE),
@@ -843,6 +853,10 @@ static void unopened_error(const PackageHttpResponse *response, NkUpdateError *e
     if (response->refused && strcmp(response->refused, PACKAGE_HTTP_REFUSED_NO_CLIENT) == 0) {
         set_error(error, "UPDATE_TRANSPORT_MISSING", NK_UI_STR(UPDATE_TRANSPORT_MISSING_TITLE),
                   NK_UI_STR(UPDATE_TRANSPORT_MISSING_BODY));
+        return;
+    }
+    if (answered_refusal(response->http_status)) {
+        github_refused_error(response->http_status, error);
         return;
     }
     offline_error(error);
@@ -984,6 +998,22 @@ bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
     return ok;
 }
 
+/* The transport of the release file's download, which keeps the status of an answer that
+   failed: package_builder_download_verified reports that as a network error. */
+typedef struct {
+    PackageHttpOpen open;
+    void *context;
+    int failed_status;
+} StatusTransport;
+
+static bool status_transport_open(void *context, const char *url, const char *allowed_hosts,
+                                  PackageHttpResponse *response) {
+    StatusTransport *transport = (StatusTransport *)context;
+    if (transport->open(transport->context, url, allowed_hosts, response)) return true;
+    transport->failed_status = response->http_status;
+    return false;
+}
+
 /* The verified download's failure, in the update's words. */
 static void download_error(const char *code, const char *message, const char *folder,
                            NkUpdateError *error) {
@@ -1022,6 +1052,7 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
                         void *progress_context, char *out_zip_path, size_t out_zip_path_size,
                         NkUpdateArchiveIdentity *out_identity, NkUpdateError *error) {
     PackagePrerequisite item;
+    StatusTransport download;
     char *checksum = NULL;
     size_t checksum_length = 0;
     char *signature = NULL;
@@ -1095,10 +1126,17 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
     snprintf(item.url, sizeof(item.url), "%s", release->zip_url);
     snprintf(item.filename, sizeof(item.filename), "%s", release->zip_name);
     item.size_bytes = release->zip_size;
-    if (!package_builder_download_verified(&item, destination, transport, transport_context,
+    download.open = transport;
+    download.context = transport_context;
+    download.failed_status = 0;
+    if (!package_builder_download_verified(&item, destination, status_transport_open, &download,
                                            progress, progress_context, code, sizeof(code),
                                            message, sizeof(message))) {
-        download_error(code, message, downloads_dir, error);
+        if (answered_refusal(download.failed_status)) {
+            github_refused_error(download.failed_status, error);
+        } else {
+            download_error(code, message, downloads_dir, error);
+        }
         return false;
     }
     /* Antivirus software may remove a file as soon as it is written: on Windows the card

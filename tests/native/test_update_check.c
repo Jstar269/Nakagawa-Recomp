@@ -239,6 +239,7 @@ typedef struct {
     const unsigned char *body;
     size_t size;
     bool reachable;
+    int http_status;         /* with reachable false: the error GitHub answered with, or 0 */
     bool misdeclared;        /* Content-Length says declared_length, not size */
     size_t declared_length;
 } FakeAnswer;
@@ -278,7 +279,10 @@ static bool fake_open(void *context, const char *url, const char *allowed_hosts,
     for (size_t i = 0; i < net->answer_count; i++) {
         const FakeAnswer *answer = &net->answers[i];
         if (strcmp(answer->url, url) != 0) continue;
-        if (!answer->reachable) return false;
+        if (!answer->reachable) {
+            response->http_status = answer->http_status;
+            return false;
+        }
         net->open = answer;
         net->offset = 0;
         memset(response, 0, sizeof(*response));
@@ -1626,6 +1630,23 @@ static void test_download(void) {
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
                                zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_OFFLINE") == 0);
+    /* GitHub refuses one of the four files (#5568): never the offline card, nothing asked
+       after it and nothing kept. */
+    for (size_t refused = 0; refused < 4u; refused++) {
+        memset(&net, 0, sizeof(net));
+        add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
+        add_answer(&net, release.signature_url, good_sig, strlen(good_sig));
+        add_answer(&net, release.signature_pq_url, good_sig2, strlen(good_sig2));
+        add_answer(&net, release.zip_url, "hello", 5);
+        net.answers[refused].reachable = false;
+        net.answers[refused].http_status = 429;
+        assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL,
+                                   NULL, zip, sizeof(zip), NULL, &error));
+        assert(strcmp(error.code, "UPDATE_GITHUB_REFUSED") == 0);
+        assert(strcmp(error.detail, "HTTP 429") == 0);
+        assert(net.request_count == refused + 1u && zip[0] == '\0');
+        assert_nothing_left(expected_zip);
+    }
     /* The four failures after which the player offers no release page, and no other. */
     assert(nk_update_error_distrusts_release("UPDATE_SIGNATURE_INVALID"));
     assert(nk_update_error_distrusts_release("UPDATE_SIGNATURE_UNKNOWN_KEY"));
@@ -2702,7 +2723,7 @@ static void test_curl_check(const PackageCurlApi *api) {
     assert(nk_update_check(&k_linux, curl_transport_open, &transport, "0.0.1", &result, &error));
     assert_curl_idle();
     /* No full release yet: GitHub answers 404, which is "no releases", not a failure to
-       reach it. Any other refusal stays the offline card. */
+       reach it. Any other refusal says that GitHub refused (#5568). */
     fake_curl_reset();
     (void)fake_curl_answer("HTTP/1.1 404 Not Found\r\n\r\n", "{\"message\":\"Not Found\"}");
     assert(!nk_update_check(&k_linux, curl_transport_open, &transport, "0.0.1", &result,
@@ -2714,7 +2735,8 @@ static void test_curl_check(const PackageCurlApi *api) {
     (void)fake_curl_answer("HTTP/1.1 403 Forbidden\r\n\r\n", "{\"message\":\"rate limit\"}");
     assert(!nk_update_check(&k_linux, curl_transport_open, &transport, "0.0.1", &result,
                             &error));
-    assert(strcmp(error.code, "UPDATE_OFFLINE") == 0 && g_curl.requests == 1);
+    assert(strcmp(error.code, "UPDATE_GITHUB_REFUSED") == 0 && g_curl.requests == 1);
+    assert(strcmp(error.detail, "HTTP 403") == 0);
     assert_curl_idle();
     printf("[UPDATE_CHECK_TEST] check through libcurl: PASS\n");
 }
@@ -2758,17 +2780,21 @@ static void test_latest_release_choice(void) {
         }
     }
     /* On any host's one-request client: 404 is "no releases" (GitHub's answer while the
-       repository has no full release), every other refusal the offline card, each after
-       one request with its answer closed. */
+       repository has no full release), every other refusal the refused card (#5568), each
+       after one request with its answer closed. */
     {
-        static const int statuses[] = { 404, 403, 500, 304 };
+        static const int statuses[] = { 404, 403, 429, 500, 304 };
         for (size_t i = 0; i < sizeof(statuses) / sizeof(statuses[0]); i++) {
             memset(&script, 0, sizeof(script));
             script_hop(&script, statuses[i], NULL, "{\"message\":\"Not Found\"}");
             assert(!nk_update_check(&k_windows, following_open, &script, "0.0.1", &result,
                                     &error));
             assert(strcmp(error.code, statuses[i] == 404 ? "UPDATE_NO_RELEASES"
-                                                         : "UPDATE_OFFLINE") == 0);
+                                                         : "UPDATE_GITHUB_REFUSED") == 0);
+            if (statuses[i] != 404) {
+                assert(strstr(error.message, "GitHub answered") != NULL);
+                assert(strstr(error.message, "internet connection") == NULL);
+            }
             assert(script.requests == 1 && script.opened == 1 && script.closed == 1);
         }
     }
