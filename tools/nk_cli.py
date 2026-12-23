@@ -4808,7 +4808,7 @@ def _package_validate(st):
     backends_mode = "public"
     backend_limits = [
         "Fonts: import your own PSP fonts; the public PGF reader is available for supported inputs.",
-        "PGD-protected data: console-bound PGD is unsupported; PGD on your own disc image is read in memory automatically.",
+        "Console-bound PGD is unsupported.",
     ]
     try:
         package_json = package_cache.read_bounded_json(build_dir / "package.json")
