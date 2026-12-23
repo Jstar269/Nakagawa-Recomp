@@ -524,7 +524,8 @@ link set, and exception entry does not clear it (the handler's `eret` does).
 
 Forward progress. Interrupts are delivered and threads switched only from `sr_yield()` or from
 inside an HLE call, and `sr_yield()` is reached only from `SR_YIELD`, which the generated code
-places at function entry and on backward branches. An `ll .. sc` window that contains no call, no
+places at function entry and on backward branches, and from the same yield point in the dispatcher
+and at the interpreter's taken backward transfers. An `ll .. sc` window that contains no call, no
 backward branch and no syscall -- the shape of every retry loop `L: ll; ...; sc; beqz L` -- has
 no clearing point inside it, so its `sc` succeeds on the first pass after any earlier failure.
 The retry branch's own `SR_YIELD` runs after the failed `sc` and before the next `ll`, outside
@@ -698,6 +699,7 @@ generated chunk policy.
 the areas it names. Re-check live source before changing these; PR numbers are navigation, not evidence.
 
 - **PR #118:** the interpreter is a fail-closed floor: only analyzer-owned spans run, unsupported forms fail closed; not an all-Allegrex interpreter.
+- **Issue #5640:** a taken backward transfer in the interpreter is a yield point, after its delay slot, as a loop edge of generated code is; it adds no instruction form and names no resume point.
 - **PR #126:** a `jr`/`jalr` target is latched at transfer, before link writes and the delay slot.
 - **PR #127:** `dispatch_call` carries `target` and `resume_pc`; CALL and TAIL differ; live `$ra` is not a resume descriptor.
 - **PR #128:** cosimulation compares AOT/interpreter state, CALL/TAIL cells included; its negative corpus fails closed; a build-only mutant is not a valid semantic kill.
@@ -909,7 +911,8 @@ two tiers differ in state a save state and a replay checkpoint both hold:
   instruction, and a checkpoint hashes the whole `CpuState` (`nk_ckpt_add_cpu`).
 - yield points: every `SR_YIELD` counts down the slice and, under `SR_DETERMINISTIC_CLOCK=1`, each
   `sr_yield` charges guest time. Where they sit (a body's entry, a taken backward branch, the
-  dispatcher) is decided by `tools/codegen.py`; the interpreter has none.
+  dispatcher) is decided by `tools/codegen.py`; the interpreter's are its taken backward transfers
+  (#5640), a returning `jr $ra` among them, and it has none at a function's entry.
 - `$sp` at a return: a callable body ends with `s->r[29] = _sp_entry`, where an interpreted
   `jr $ra` leaves `$sp` as the instructions set it (the `spleak` cell).
 - coverage: the interpreter decodes only the forms a cosimulation cell executes. This one decides

@@ -126,7 +126,9 @@ uint32_t sr_hle_resolve_late_import(uint32_t target) {
     return 0u;
 }
 uint32_t sr_syscall(CpuState *s, uint32_t nid) { (void)s; (void)nid; return 0u; }
-void sr_yield(CpuState *s) { (void)s; }
+/* What a test's sr_yield does while the scheduler flag is up; NULL does nothing. */
+static void (*g_on_yield)(CpuState *s);
+void sr_yield(CpuState *s) { if (g_on_yield) g_on_yield(s); }
 int sr_vfpu_interp(CpuState *s, uint32_t op) { (void)s; (void)op; return 0; }
 uint64_t SDL_GetTicksNS(void) { return 0u; }
 
@@ -1496,6 +1498,98 @@ static void test_interpreter_tail_transfers_remain_untyped(void) {
           "(v0=0x%08x v1=0x%08x handoffs=%d)",
           s.r[2], s.r[3], g_call_outer_handoff_hits);
     sr_exec_span_reset();
+}
+
+/* A loop in the interpreter is preempted at its backward edge (#5640). The slice is spent by
+ * the loop alone, and the stand-in sr_yield does what another thread would: it writes the word
+ * the loop waits for. The loop also gives up after LOOP_LIMIT passes, so an interpreter with no
+ * yield point fails here instead of hanging.
+ *
+ * MUTANT: drop the SR_YIELD_UNPROFILED at the interpreter's transfer -- every loop runs to its
+ *   limit. MUTANT: yield on forward transfers too -- the straight run counts yield points. */
+#define INTERP_LOOP_EXEC_START 0x00641000u
+#define INTERP_LOOP_FLAG       0x00642000u
+enum { LOOP_SLICE = 50, LOOP_LIMIT = 4000 };
+static unsigned g_loop_yields;
+static uint32_t g_loop_yield_pc;
+static void loop_on_yield(CpuState *s) {
+    g_loop_yields++;
+    g_loop_yield_pc = s->pc;
+    MEM_W32(INTERP_LOOP_FLAG, 1u);
+    atomic_store_explicit(&sr_timeslice, 1000000, memory_order_relaxed);
+}
+
+/* Runs `program` as a linked call that returns at the word after it. */
+static CpuState run_yield_program(const uint32_t *program, size_t words, int32_t slice) {
+    const uint32_t end = INTERP_LOOP_EXEC_START + 4u * (uint32_t)words;
+    sr_exec_span_reset();
+    CHECK(sr_exec_span_register(INTERP_LOOP_EXEC_START, end),
+          "interpreted loop span registration failed");
+    for (size_t i = 0; i < words; i++)
+        MEM_W32(INTERP_LOOP_EXEC_START + 4u * (uint32_t)i, program[i]);
+    MEM_W32(INTERP_LOOP_FLAG, 0u);
+    CpuState s;
+    memset(&s, 0, sizeof s);
+    s.pc = PROBE_PC;
+    s.r[4] = INTERP_LOOP_FLAG;
+    s.r[8] = LOOP_LIMIT;
+    s.r[9] = INTERP_LOOP_EXEC_START;
+    s.r[29] = INTERP_CALL_STACK;
+    s.r[31] = end;
+    SrGuestInterpCallBoundary boundary;
+    memset(&boundary, 0, sizeof boundary);
+    boundary.resume_pc = end;
+    boundary.entry_sp = INTERP_CALL_STACK;
+    SrGuestInterpFault fault;
+    g_loop_yields = 0;
+    g_loop_yield_pc = 0u;
+    g_on_yield = loop_on_yield;
+    atomic_store_explicit(&sr_timeslice, slice, memory_order_relaxed);
+    sr_sched_on = 1;
+    const SrGuestInterpResult result =
+        sr_guest_interp_run_with_boundary(&s, INTERP_LOOP_EXEC_START, &boundary, &fault);
+    sr_sched_on = 0;
+    g_on_yield = NULL;
+    CHECK(result == SR_GUEST_INTERP_CALL_RETURN && s.pc == end,
+          "the interpreted program returned %s at pc=0x%08x",
+          sr_guest_interp_result_name(result), s.pc);
+    sr_exec_span_reset();
+    return s;
+}
+
+static void test_interpreter_loop_edges_are_yield_points(void) {
+    /* loop: lw v0, 0(a0); bne v0, zero, end; addiu t0, t0, -1; beq t0, zero, end; nop;
+     *       <back edge>; addiu v1, v1, 1
+     * end: */
+    static const struct { const char *name; uint32_t edge; } edges[] = {
+        { "bgtz", 0x1d00fffau },                                              /* bgtz t0, loop */
+        { "bnel", 0x5500fffau },                                        /* bnel t0, zero, loop */
+        { "j", 0x08000000u | (INTERP_LOOP_EXEC_START >> 2) },                        /* j loop */
+        { "jr", 0x01200008u },                                                        /* jr t1 */
+    };
+    for (size_t i = 0; i < sizeof edges / sizeof edges[0]; i++) {
+        const uint32_t program[] = {
+            0x8c820000u, 0x14400005u, 0x2508ffffu, 0x11000003u, 0u, edges[i].edge, 0x24630001u,
+        };
+        const CpuState s = run_yield_program(program, sizeof program / sizeof program[0],
+                                             LOOP_SLICE);
+        CHECK(g_loop_yields == 1u && g_loop_yield_pc == INTERP_LOOP_EXEC_START,
+              "%s loop: %u yields, the last at pc=0x%08x", edges[i].name, g_loop_yields,
+              g_loop_yield_pc);
+        CHECK(s.r[2] == 1u, "%s loop never saw the word another thread wrote", edges[i].name);
+        /* The delay slot ran on every pass, the yielding one included, and one more pass saw
+         * the word. */
+        CHECK(s.r[3] == LOOP_SLICE && s.r[8] == LOOP_LIMIT - LOOP_SLICE - 1u,
+              "%s loop passes: %u, count left %u", edges[i].name, s.r[3], s.r[8]);
+    }
+
+    /* A taken forward branch and a not-taken backward one are no yield points:
+     * b +2; nop; addiu v1, zero, 1; bgtz zero, back; nop. */
+    static const uint32_t straight[] = { 0x10000002u, 0u, 0x24030001u, 0x1c00fffcu, 0u };
+    (void)run_yield_program(straight, sizeof straight / sizeof straight[0], LOOP_SLICE);
+    const int32_t left = atomic_load_explicit(&sr_timeslice, memory_order_relaxed);
+    CHECK(g_loop_yields == 0u && left == LOOP_SLICE,
+          "a straight interpreted run counted %d yield points", LOOP_SLICE - left);
 }
 
 static CpuState reject_state(void) {
@@ -3306,6 +3400,7 @@ int main(int argc, char **argv) {
     test_interpreter_store_watch_hit_names_its_context();
     test_aot_call_returns_before_native_continuation();
     test_interpreter_tail_transfers_remain_untyped();
+    test_interpreter_loop_edges_are_yield_points();
     test_interpreter_rejects_unowned_and_invalid_fetches();
     test_nested_call_ra_zero_cannot_return_from_the_interpreter_floor();
     test_high_virtual_module_authority_is_fail_closed();

@@ -2238,9 +2238,16 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
                 set_fault(fault, pc, opcode, transfer.target, 1);
                 return SR_GUEST_INTERP_RETURN_TARGET_MISMATCH;
             }
+            /* A taken backward transfer is a yield point, as a loop edge of generated code is
+             * (#5640): every loop that stays in this run takes one, so none can hold the CPU
+             * from the other threads, the interrupts and the window. It comes after the delay
+             * slot, where nothing of the transfer is left to do, and the loop top then checks
+             * ownership, staleness and the poll afresh: another thread may have run. */
+            const int backward = transfer.taken && transfer.target <= pc;
             pc = transfer.taken ? transfer.target : pc + 8u;
             reached_by_computed = transfer.taken && transfer.computed;
             s->pc = pc;
+            if (backward) SR_YIELD_UNPROFILED(s, pc);
             continue;
         }
 

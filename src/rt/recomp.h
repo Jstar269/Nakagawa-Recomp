@@ -2953,7 +2953,8 @@ uint64_t sr_profile_test_lookup_drops(void);
 
 /* The preemption point alone, with no SR_PROFILE block count: for a site whose pc is not a
  * block entry, such as the dispatch core, where s->pc is the last return or yield point and
- * the entered body's own entry SR_YIELD counts the block. */
+ * the entered body's own entry SR_YIELD counts the block, and for the interpreter's loop edges,
+ * which run no generated block. */
 #define SR_YIELD_UNPROFILED(s, target_pc) do { \
     if (__builtin_expect(sr_sched_on, 1)) { \
         if (sr_slice_tick()) { \
