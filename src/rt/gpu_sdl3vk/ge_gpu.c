@@ -249,7 +249,7 @@ static const uint32_t k_tnl_vert_spv[] =
 ;
 /* psp_tnl.vert reads GeTnlParams as P_WORDS 32-bit words and GeTnlVtx as the vertex layout
  * pipe_create gives it. */
-_Static_assert(sizeof(GeTnlParams) == 247u * 4u, "psp_tnl.vert P_WORDS");
+_Static_assert(sizeof(GeTnlParams) == 272u * 4u, "psp_tnl.vert P_WORDS");
 _Static_assert(sizeof(GeTnlVtx) == 72u, "psp_tnl.vert vertex layout");
 _Static_assert(GEGPU_PRESENT_DISPLAY_BUSY == SDL3VK_PRESENT_DISPLAY_BUSY &&
                GEGPU_PRESENT_SHOWN == 1 && GEGPU_PRESENT_WINDOW_CLOSED == 0,
@@ -258,7 +258,7 @@ _Static_assert(GEGPU_PRESENT_DISPLAY_BUSY == SDL3VK_PRESENT_DISPLAY_BUSY &&
 /* ---- captured vertex (must match psp.vert input layout) ------------------------------ */
 /* box: the texture coordinates (u0, v0, u1, v1) a primitive's 1x pixel centres sample, for the
  * edge clamp above 1x (uv_edge_box); an axis whose low end exceeds its high end is free. */
-typedef struct { float x, y, z, rw, u, v, fog; uint32_t rgba; float box[4]; } GpuVert;
+typedef struct { float x, y, z, rw, u, v, fog; uint32_t rgba, highlight; float box[4]; } GpuVert;
 
 /* fragment push constants (must match psp.frag PC block; 128 bytes = the guaranteed
  * VK minimum maxPushConstantsSize) */
@@ -2517,12 +2517,13 @@ static VkPipeline pipe_create(const PipeKey *k, int rmw) {
     if (rmw) st[1].pSpecializationInfo = &rmw_spec;
 
     VkVertexInputBindingDescription bind = { 0, sizeof(GpuVert), VK_VERTEX_INPUT_RATE_VERTEX };
-    VkVertexInputAttributeDescription at[5] = {
+    VkVertexInputAttributeDescription at[6] = {
         { 0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0 },
         { 1, 0, VK_FORMAT_R32G32_SFLOAT,       16 },
         { 2, 0, VK_FORMAT_R32_SFLOAT,          24 },
         { 3, 0, VK_FORMAT_R8G8B8A8_UNORM,      28 },
         { 4, 0, VK_FORMAT_R32G32B32A32_SFLOAT, (uint32_t)offsetof(GpuVert, box) },
+        { 5, 0, VK_FORMAT_R8G8B8A8_UNORM,      (uint32_t)offsetof(GpuVert, highlight) },
     };
     /* GeTnlVtx for psp_tnl.vert */
     VkVertexInputBindingDescription tbind = { 0, sizeof(GeTnlVtx), VK_VERTEX_INPUT_RATE_VERTEX };
@@ -2538,7 +2539,7 @@ static VkPipeline pipe_create(const PipeKey *k, int rmw) {
     VkPipelineVertexInputStateCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
     vi.vertexBindingDescriptionCount = 1;
     vi.pVertexBindingDescriptions = k->tnl ? &tbind : &bind;
-    vi.vertexAttributeDescriptionCount = k->tnl ? 7u : 5u;
+    vi.vertexAttributeDescriptionCount = k->tnl ? 7u : 6u;
     vi.pVertexAttributeDescriptions = k->tnl ? tat : at;
 
     VkPipelineInputAssemblyStateCreateInfo ia = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
@@ -8219,7 +8220,7 @@ static void tri_uv_edge_box(const GeVtx *A, const GeVtx *B, const GeVtx *C) {
 }
 
 static void put_vert(float x, float y, float z, float rw, float u, float v, float fog,
-                     int r, int g, int b, int a) {
+                     int r, int g, int b, int a, uint32_t highlight) {
     GpuVert *o = &s_vcpu[s_nverts++];
     o->x = snap16(x); o->y = snap16(y); o->z = z; o->rw = rw;
     o->u = u; o->v = v; o->fog = fog;
@@ -8229,6 +8230,7 @@ static void put_vert(float x, float y, float z, float rw, float u, float v, floa
     uint32_t cb = (uint32_t)(b < 0 ? 0 : b > 255 ? 255 : b);
     uint32_t ca = (uint32_t)(a < 0 ? 0 : a > 255 ? 255 : a);
     o->rgba = cr | (cg << 8) | (cb << 16) | (ca << 24);
+    o->highlight = highlight;
     if (s_tvcpu) s_tvcpu[s_nverts - 1u] = *o;
 }
 
@@ -9525,7 +9527,8 @@ static int color_test_soft(int interp, int persp) {
  * Alpha counts too: an interpolated alpha would reach the blend rounded where ge.c truncates it. */
 static int tri_colours_vary(const GeVtx *A, const GeVtx *B, const GeVtx *C) {
     return A->r != C->r || B->r != C->r || A->g != C->g || B->g != C->g ||
-           A->b != C->b || B->b != C->b || A->a != C->a || B->a != C->a;
+           A->b != C->b || B->b != C->b || A->a != C->a || B->a != C->a ||
+           A->highlight != C->highlight || B->highlight != C->highlight;
 }
 
 /* Software primitives by reason, always counted (gegpu_fallback_counts, #2151), and the
@@ -9916,9 +9919,9 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
     const GeVtx *ca = flat ? C : A;
     const GeVtx *cb = flat ? C : B;
     if (uv_edge_applies(persp)) tri_uv_edge_box(A, B, C);
-    put_vert(A->x, A->y, A->z, A->rw, A->u, A->v, A->fog, ca->r, ca->g, ca->b, ca->a);
-    put_vert(B->x, B->y, B->z, B->rw, B->u, B->v, B->fog, cb->r, cb->g, cb->b, cb->a);
-    put_vert(C->x, C->y, C->z, C->rw, C->u, C->v, C->fog, C->r, C->g, C->b, C->a);
+    put_vert(A->x, A->y, A->z, A->rw, A->u, A->v, A->fog, ca->r, ca->g, ca->b, ca->a, ca->highlight);
+    put_vert(B->x, B->y, B->z, B->rw, B->u, B->v, B->fog, cb->r, cb->g, cb->b, cb->a, cb->highlight);
+    put_vert(C->x, C->y, C->z, C->rw, C->u, C->v, C->fog, C->r, C->g, C->b, C->a, C->highlight);
     memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
     if (s_tvcpu && uv_edge_applies_at(s_tscale, persp)) {   /* the twin's range, above 1x */
         tri_uv_edge_box(A, B, C);
@@ -10152,12 +10155,12 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
         uv_edge_axis(ya, yb, va, vb, &s_uv_box[1], &s_uv_box[3]);
     }
     if (frac) { ua = qu[0]; ub = qu[1]; va = qv[0]; vb = qv[1]; }
-    put_vert(sx0, sy0, z, 1.0f, ua, va, fog, r, g, bb_, a);
-    put_vert(sx1, sy0, z, 1.0f, ub, va, fog, r, g, bb_, a);
-    put_vert(sx0, sy1, z, 1.0f, ua, vb, fog, r, g, bb_, a);
-    put_vert(sx1, sy0, z, 1.0f, ub, va, fog, r, g, bb_, a);
-    put_vert(sx1, sy1, z, 1.0f, ub, vb, fog, r, g, bb_, a);
-    put_vert(sx0, sy1, z, 1.0f, ua, vb, fog, r, g, bb_, a);
+    put_vert(sx0, sy0, z, 1.0f, ua, va, fog, r, g, bb_, a, p1->highlight);
+    put_vert(sx1, sy0, z, 1.0f, ub, va, fog, r, g, bb_, a, p1->highlight);
+    put_vert(sx0, sy1, z, 1.0f, ua, vb, fog, r, g, bb_, a, p1->highlight);
+    put_vert(sx1, sy0, z, 1.0f, ub, va, fog, r, g, bb_, a, p1->highlight);
+    put_vert(sx1, sy1, z, 1.0f, ub, vb, fog, r, g, bb_, a, p1->highlight);
+    put_vert(sx0, sy1, z, 1.0f, ua, vb, fog, r, g, bb_, a, p1->highlight);
     memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
     if (s_tvcpu) {   /* the twin's vertices draw above 1x: the alignment and range above, for them */
         float tua = ul, tub = ur, tva = vt, tvb = vbm, box[4];
@@ -10230,23 +10233,23 @@ static void point_batch_note(const Batch *b);
 
 static float line_clamp01(float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; }
 
-typedef struct LinePx { int x, y, r, g, b, a; float z, fog, u, v; } LinePx;
+typedef struct LinePx { int x, y, r, g, b, a; uint32_t highlight; float z, fog, u, v; } LinePx;
 
 static void line_put_run(const LinePx *p, int xmajor, int len, int dir) {
     float x0 = (float)p->x, y0 = (float)p->y, x1 = x0 + 1.0f, y1 = y0 + 1.0f;
     if (xmajor) { if (dir < 0) x0 -= (float)(len - 1); else x1 += (float)(len - 1); }
     else        { if (dir < 0) y0 -= (float)(len - 1); else y1 += (float)(len - 1); }
-    put_vert(x0, y0, p->z, 1.0f, p->u, p->v, p->fog, p->r, p->g, p->b, p->a);
-    put_vert(x1, y0, p->z, 1.0f, p->u, p->v, p->fog, p->r, p->g, p->b, p->a);
-    put_vert(x1, y1, p->z, 1.0f, p->u, p->v, p->fog, p->r, p->g, p->b, p->a);
-    put_vert(x0, y0, p->z, 1.0f, p->u, p->v, p->fog, p->r, p->g, p->b, p->a);
-    put_vert(x1, y1, p->z, 1.0f, p->u, p->v, p->fog, p->r, p->g, p->b, p->a);
-    put_vert(x0, y1, p->z, 1.0f, p->u, p->v, p->fog, p->r, p->g, p->b, p->a);
+    put_vert(x0, y0, p->z, 1.0f, p->u, p->v, p->fog, p->r, p->g, p->b, p->a, p->highlight);
+    put_vert(x1, y0, p->z, 1.0f, p->u, p->v, p->fog, p->r, p->g, p->b, p->a, p->highlight);
+    put_vert(x1, y1, p->z, 1.0f, p->u, p->v, p->fog, p->r, p->g, p->b, p->a, p->highlight);
+    put_vert(x0, y0, p->z, 1.0f, p->u, p->v, p->fog, p->r, p->g, p->b, p->a, p->highlight);
+    put_vert(x1, y1, p->z, 1.0f, p->u, p->v, p->fog, p->r, p->g, p->b, p->a, p->highlight);
+    put_vert(x0, y1, p->z, 1.0f, p->u, p->v, p->fog, p->r, p->g, p->b, p->a, p->highlight);
 }
 
 static int line_same(const LinePx *a, const LinePx *b) {
     return a->r == b->r && a->g == b->g && a->b == b->b && a->a == b->a && a->z == b->z &&
-           a->fog == b->fog && a->u == b->u && a->v == b->v;
+           a->fog == b->fog && a->u == b->u && a->v == b->v && a->highlight == b->highlight;
 }
 
 /* ge.c draw_line_vtx's DDA for one line: the major axis, its first pixel and direction, and the
@@ -10436,6 +10439,7 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
         px->r = (int)(A->r + (B->r - A->r) * t); px->g = (int)(A->g + (B->g - A->g) * t);
         px->b = (int)(A->b + (B->b - A->b) * t); px->a = (int)(A->a + (B->a - A->a) * t);
         if (flat) { px->r = B->r; px->g = B->g; px->b = B->b; px->a = B->a; }
+        px->highlight = flat ? B->highlight : ge_highlight_lerp(A->highlight, B->highlight, t);
 #if SR_GPU_LINE_MUTANT == 3
         const float lz = A->z + (B->z - A->z) * (textured ? line_clamp01(t + 0.5f / d.len) : t);
 #else
@@ -10611,12 +10615,12 @@ static int hook_point(const GeVtx *A, int persp) {
     uint64_t vertex_started = cpu_profile_now();
     uint32_t first = s_nverts;
     memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
-    put_vert(x0,        y0,        z, 1.0f, u, v, fog, A->r, A->g, A->b, A->a);
-    put_vert(x0 + 1.0f, y0,        z, 1.0f, u, v, fog, A->r, A->g, A->b, A->a);
-    put_vert(x0,        y0 + 1.0f, z, 1.0f, u, v, fog, A->r, A->g, A->b, A->a);
-    put_vert(x0 + 1.0f, y0,        z, 1.0f, u, v, fog, A->r, A->g, A->b, A->a);
-    put_vert(x0 + 1.0f, y0 + 1.0f, z, 1.0f, u, v, fog, A->r, A->g, A->b, A->a);
-    put_vert(x0,        y0 + 1.0f, z, 1.0f, u, v, fog, A->r, A->g, A->b, A->a);
+    put_vert(x0,        y0,        z, 1.0f, u, v, fog, A->r, A->g, A->b, A->a, A->highlight);
+    put_vert(x0 + 1.0f, y0,        z, 1.0f, u, v, fog, A->r, A->g, A->b, A->a, A->highlight);
+    put_vert(x0,        y0 + 1.0f, z, 1.0f, u, v, fog, A->r, A->g, A->b, A->a, A->highlight);
+    put_vert(x0 + 1.0f, y0,        z, 1.0f, u, v, fog, A->r, A->g, A->b, A->a, A->highlight);
+    put_vert(x0 + 1.0f, y0 + 1.0f, z, 1.0f, u, v, fog, A->r, A->g, A->b, A->a, A->highlight);
+    put_vert(x0,        y0 + 1.0f, z, 1.0f, u, v, fog, A->r, A->g, A->b, A->a, A->highlight);
     cpu_profile_vertex_done(vertex_started, 6);
     append(&b, first, 6);
     point_batch_note(&b);

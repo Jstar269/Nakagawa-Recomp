@@ -236,7 +236,19 @@ static inline int ge_alpha_test_compare(uint32_t atest, int a) {
 /* A rasterized vertex: screen position, reciprocal clip-w (for persp-correct interp), UV,
  * colour, and per-vertex fog factor (1 = no fog). In transform mode u/v are stored
  * pre-multiplied by rw (texel coords over w). */
-typedef struct GeVtx { float x, y, z, rw; float u, v; float fog; int r, g, b, a; } GeVtx;
+/* `highlight` (0x00BBGGRR) is the light LIGHTMODE 1 adds after the texture function; 0 otherwise. */
+typedef struct GeVtx { float x, y, z, rw; float u, v; float fog; int r, g, b, a; uint32_t highlight; } GeVtx;
+
+/* The highlight t of the way from a to b, each channel truncated like a vertex colour's. */
+static inline uint32_t ge_highlight_lerp(uint32_t a, uint32_t b, float t) {
+    if (a == b) return a;
+    uint32_t out = 0u;
+    for (int sh = 0; sh < 24; sh += 8) {
+        const int ca = (int)((a >> sh) & 0xFFu), cb = (int)((b >> sh) & 0xFFu);
+        out |= (uint32_t)(ca + (int)((float)(cb - ca) * t)) << sh;
+    }
+    return out;
+}
 
 /* The one fail-closed rule for a vertex that is about to be rasterized, shared by the
  * software rasterizer (ge.c) and the Vulkan rasterizer (gpu_sdl3vk/ge_gpu.c) so the two
@@ -596,6 +608,9 @@ typedef struct GeTnlLight {
     float att[3];                      /* constant, linear and quadratic attenuation */
     uint32_t comp;                     /* light components: 0 diffuse, 1 + specular, 2 powered diffuse */
     float scol[3];                     /* specular colour, 0..1 */
+    uint32_t spot;                     /* 1: a spot light, with the values below */
+    float dir[3];                      /* its normalized direction */
+    float spot_exp, spot_cut;          /* its exponent and cutoff cosine (ge.c light_consts) */
 } GeTnlLight;
 
 /* Everything the vertex shader reads, as ge.c's T&L uses it. 32-bit words only (std430). */
@@ -615,6 +630,7 @@ typedef struct GeTnlParams {
     float mat_amb[3], mat_dif[3], emissive[3], amb[3];
     float mat_spe[3];                      /* material specular colour */
     float spec_exp;                        /* the specular power, as light_vertex uses it */
+    uint32_t separate;                     /* 1: the highlight is added after the texture */
     GeTnlLight light[GE_TNL_LIGHTS];
 } GeTnlParams;
 
@@ -854,7 +870,7 @@ typedef enum GeTnlReason {
     GE_TNL_WHY_VIEWPORT_RANGE,  /* a viewport scale or centre outside that range */
     GE_TNL_WHY_TEXCOORD_RANGE,  /* the texture scale or offset, or a vertex UV, outside it */
     GE_TNL_WHY_FOG_RANGE,       /* a finite fog end or slope outside it */
-    GE_TNL_WHY_LIGHT_RANGE,     /* a light position or attenuation outside that range */
+    GE_TNL_WHY_LIGHT_RANGE,     /* a light's position, attenuation or cone outside that range */
     GE_TNL_WHY_ALLOC,           /* the vertex or triangle buffer could not grow */
     GE_TNL_WHY_VERTEX_RANGE,    /* a position, normal or weight outside that range */
     GE_TNL_WHY_CLIP,            /* the clip-space bound: near plane, screen grid or depth range */

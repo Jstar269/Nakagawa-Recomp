@@ -8242,7 +8242,7 @@ enum {
     TNLC_MORPH2, TNLC_SKIN1, TNLC_SKIN2_U8, TNLC_SKIN4_U16, TNLC_SKIN8_F, TNLC_LIGHT_DIR,
     TNLC_LIGHT_POINT, TNLC_LIGHT4_MATUPD, TNLC_LIGHT_SKIN, TNLC_OFFSET_VIEWPORT,
     TNLC_NEAR_CROSS, TNLC_SPECULAR, TNLC_FLAT, TNLC_TEXGEN, TNLC_LIGHT_SUBNORMAL,
-    TNLC_SPECULAR_FRACTION, TNLC_LIGHT4_POW, TNLC_STENCIL_FAN,
+    TNLC_SPECULAR_FRACTION, TNLC_LIGHT4_POW, TNLC_LIGHT4_SPOT, TNLC_STENCIL_FAN,
 };
 
 typedef struct TnlCell {
@@ -8441,7 +8441,8 @@ static uint32_t tnlp_build(const TnlCell *c) {
     TNLP_W(&L, 0xC0, c->kind == TNLC_TEXGEN ? 1u : 0u);
 
     /* Texture for the textured cells. */
-    if (c->kind == TNLC_TEXTURED || c->kind == TNLC_TEXGEN || c->kind == TNLC_FIXED_FMT) {
+    if (c->kind == TNLC_TEXTURED || c->kind == TNLC_TEXGEN || c->kind == TNLC_FIXED_FMT ||
+        c->kind == TNLC_LIGHT4_SPOT) {
         uint32_t *tex = (uint32_t *)SR_HOST(TNLP_TEX);
         for (int v = 0; v < 8; v++)
             for (int u = 0; u < 8; u++)
@@ -8523,7 +8524,8 @@ static uint32_t tnlp_build(const TnlCell *c) {
     /* Lighting. */
     int lit = c->kind == TNLC_LIGHT_DIR || c->kind == TNLC_LIGHT_POINT ||
               c->kind == TNLC_LIGHT4_MATUPD || c->kind == TNLC_LIGHT_SKIN || c->kind == TNLC_SPECULAR ||
-              c->kind == TNLC_LIGHT_SUBNORMAL || c->kind == TNLC_SPECULAR_FRACTION || c->kind == TNLC_LIGHT4_POW;
+              c->kind == TNLC_LIGHT_SUBNORMAL || c->kind == TNLC_SPECULAR_FRACTION || c->kind == TNLC_LIGHT4_POW ||
+              c->kind == TNLC_LIGHT4_SPOT;
     if (lit) {
         TNLP_W(&L, 0x17, 1);
         TNLP_W(&L, 0x53, c->kind == TNLC_LIGHT4_MATUPD ? 3u : c->kind == TNLC_LIGHT4_POW ? 7u : 0u);
@@ -8534,20 +8536,28 @@ static uint32_t tnlp_build(const TnlCell *c) {
         TNLP_W(&L, 0x58, 0xb0);
         /* The matupdate cell's exponent of 0 gives its powered-diffuse light full strength. */
         TNLP_W(&L, 0x5B, tnlp_f24(c->kind == TNLC_SPECULAR ? 8.0f : c->kind == TNLC_SPECULAR_FRACTION ? 10.5f :
-                                  c->kind == TNLC_LIGHT4_POW ? 3.25f : 0.0f));
+                                  c->kind == TNLC_LIGHT4_POW || c->kind == TNLC_LIGHT4_SPOT ? 3.25f : 0.0f));
         TNLP_W(&L, 0x5C, 0x00303030u);
         TNLP_W(&L, 0x5D, 0xc0);
-        int four = c->kind == TNLC_LIGHT4_MATUPD || c->kind == TNLC_LIGHT4_POW;
+        if (c->kind == TNLC_LIGHT4_SPOT) TNLP_W(&L, 0x5E, 1);   /* textured: the highlight goes apart */
+        int four = c->kind == TNLC_LIGHT4_MATUPD || c->kind == TNLC_LIGHT4_POW || c->kind == TNLC_LIGHT4_SPOT;
         int nl = four ? 4 : 1;
         for (int i = 0; i < nl; i++) {
             int point = c->kind == TNLC_LIGHT_POINT || (four && (i & 1));
+            int spot = c->kind == TNLC_LIGHT4_SPOT && i < 3;
             /* The four-light power cell: specular, powered diffuse, specular, diffuse. */
             static const uint32_t pow_comps[4] = { 1u, 2u, 3u, 0u };
             uint32_t comp = c->kind == TNLC_SPECULAR || c->kind == TNLC_SPECULAR_FRACTION ? 1u :
-                            c->kind == TNLC_LIGHT4_POW ? pow_comps[i] :
+                            c->kind == TNLC_LIGHT4_POW || c->kind == TNLC_LIGHT4_SPOT ? pow_comps[i] :
                             (c->kind == TNLC_LIGHT4_MATUPD && i == 2 ? 2u : 0u);
             TNLP_W(&L, 0x18 + (uint32_t)i, 1);
-            TNLP_W(&L, 0x5F + (uint32_t)i, comp | ((uint32_t)(point ? 1 : 0) << 8));
+            TNLP_W(&L, 0x5F + (uint32_t)i, comp | ((uint32_t)(spot ? 2 : point ? 1 : 0) << 8));
+            if (spot) {
+                float dir[3] = { tnlp_rand(-0.4f, 0.4f), tnlp_rand(-0.4f, 0.4f), 1.0f };
+                for (int k = 0; k < 3; k++) TNLP_W(&L, 0x6F + (uint32_t)(3 * i + k), tnlp_f24(dir[k]));
+                TNLP_W(&L, 0x87 + (uint32_t)i, tnlp_f24(i ? 2.5f : 6.0f));
+                TNLP_W(&L, 0x8B + (uint32_t)i, tnlp_f24(i == 2 ? 0.9f : 0.5f));
+            }
             float pos[3] = { tnlp_rand(-3, 3), tnlp_rand(-3, 3), tnlp_rand(1, 4) };
             for (int k = 0; k < 3; k++) TNLP_W(&L, 0x63 + (uint32_t)(3 * i + k), tnlp_f24(pos[k]));
             float att[3] = { 0.6f, 0.15f, 0.02f };
@@ -8745,6 +8755,7 @@ static int coherence_run_tnl_parity(void) {
         { "light-subnormal-length", TNLC_LIGHT_SUBNORMAL, 1 },
         { "specular-fraction", TNLC_SPECULAR_FRACTION, 1 },
         { "light-4-power", TNLC_LIGHT4_POW, 1 },
+        { "light-4-spot-separate", TNLC_LIGHT4_SPOT, 1 },
         { "stencil-passes-fan", TNLC_STENCIL_FAN, 0 },
     };
     const size_t px = (size_t)TNLP_STRIDE * FB_H;
@@ -8840,7 +8851,7 @@ static int coherence_run_tnl_parity(void) {
 }
 
 /* Lighting against PSP recordings: each cell is one display list of project-written words that
- * draws a 16x16 pixel fan with one normal (and one vertex colour when `color` is set, one 8x8
+ * draws a 4x4 pixel fan with one normal (and one vertex colour when `color` is set, one 8x8
  * texture of one colour when `tex` is), and its middle pixel must be the PSP's, within `tol` per
  * channel, in the software GE, on the backend with ge.c's T&L, and with GPU T&L where the device
  * runs it. Colours are GE words, 0xBBGGRR. The CPU half, with every recorded cell, is
@@ -8913,11 +8924,11 @@ static uint32_t litc_build(const LitCell *c) {
     TNLP_W(&L, 0x8F, 0); TNLP_W(&L, 0x90, 0); TNLP_W(&L, 0x91, 0);
     for (int i = 0; i < LITC_WORDS; i++)
         if (c->w[i]) TNLP_W(&L, c->w[i] >> 24, c->w[i]);
-    static const float xy[4][2] = { { 0, 0 }, { 16, 0 }, { 16, 16 }, { 0, 16 } };
+    static const float xy[4][2] = { { -2, -2 }, { 2, -2 }, { 2, 2 }, { -2, 2 } };
     uint8_t *d = (uint8_t *)SR_HOST(LITC_VTX);
     for (int i = 0; i < 4; i++) {
         const float uv[2] = { 0.5f, 0.5f };
-        const float p[3] = { (xy[i][0] - 8.0f) / 240.0f, -(xy[i][1] - 8.0f) / 136.0f, 0.0f };
+        const float p[3] = { xy[i][0] / 240.0f, -xy[i][1] / 136.0f, 0.0f };
         memcpy(d, uv, 8); d += 8;
         if (c->color) { memcpy(d, &c->color, 4); d += 4; }
         memcpy(d, c->n, 12); d += 12;
@@ -8957,6 +8968,19 @@ static int coherence_run_lighting(void) {
           { 0.3050825f, 0, 0.95232594f }, 0, 0, 0x6E6E6Eu, 2, 30 },
         { "powered-diffuse-e4", { 0x56FFFFFFu, 0x18000001u, 0x5F000002u, 0x90FFFFFFu, 0x5B408000u, 0x633F3504u, 0x653F3504u },
           { 0.2080922f, 0, 0.97810924f }, 0, 0, 0x6E6E6Eu, 2, 0 },
+        /* Spot lights, from pspautotests gpu/commands/light: direction (1, 1, 1), the light one unit
+         * before or behind the quad, exponents 1 and 2, and a cutoff it does not reach. */
+        { "spot-front", { 0x55FFFFFFu, 0x56FFFFFFu, 0x18000001u, 0x5F000200u, 0x6F3F8000u, 0x703F8000u, 0x713F8000u, 0x8FFF0000u, 0x9000FF00u, 0x873F8000u }, { 0, 0, 1 }, 0, 0, 0x949400u, 1, 0 },
+        { "spot-front-e2", { 0x55FFFFFFu, 0x56FFFFFFu, 0x18000001u, 0x5F000200u, 0x6F3F8000u, 0x703F8000u, 0x713F8000u, 0x8FFF0000u, 0x9000FF00u, 0x87400000u }, { 0, 0, 1 }, 0, 0, 0x545400u, 1, 0 },
+        { "spot-behind", { 0x55FFFFFFu, 0x56FFFFFFu, 0x18000001u, 0x5F000200u, 0x6F3F8000u, 0x703F8000u, 0x713F8000u, 0x8FFF0000u, 0x9000FF00u, 0x873F8000u, 0x65BF8000u }, { 0, 0, 1 }, 0, 0, 0x000000u, 0, 0 },
+        { "spot-cutoff", { 0x55FFFFFFu, 0x56FFFFFFu, 0x18000001u, 0x5F000200u, 0x6F3F8000u, 0x703F8000u, 0x713F8000u, 0x8FFF0000u, 0x9000FF00u, 0x873F8000u, 0x8B3F6666u }, { 0, 0, 1 }, 0, 0, 0x000000u, 0, 0 },
+        /* Separate highlights, MEASURED on a PSP-3000 (#5671): light 404040, highlight 606060. The
+         * texel is 8040c0 (0xBBGGRR), and REPLACE clips where the sum passes ff. */
+        { "highlight-mixed", { 0x56FFFFFFu, 0x57FFFFFFu, 0x18000001u, 0x5F000001u, 0x90404040u, 0x91606060u }, { 0, 0, 1 }, 0, 0x8040C0u, 0x502878u, 1, 0 },
+        { "highlight-separate", { 0x5E000001u, 0x56FFFFFFu, 0x57FFFFFFu, 0x18000001u, 0x5F000001u, 0x90404040u, 0x91606060u }, { 0, 0, 1 }, 0, 0x8040C0u, 0x807090u, 1, 0 },
+        { "highlight-separate-replace", { 0x5E000001u, 0xC9000003u, 0x56FFFFFFu, 0x57FFFFFFu, 0x18000001u, 0x5F000001u, 0x90404040u, 0x91606060u }, { 0, 0, 1 }, 0, 0x8040C0u,
+          0xE0A0FFu, 0, 0 },
+        { "highlight-separate-untextured", { 0x5E000001u, 0x56FFFFFFu, 0x57FFFFFFu, 0x18000001u, 0x5F000001u, 0x90404040u, 0x91606060u }, { 0, 0, 1 }, 0, 0, 0xA0A0A0u, 0, 0 },
     };
     static const char *const route[3] = { "software", "backend", "GPU T&L" };
     const uint32_t fb = 0x04000000u | TNLP_FBA;

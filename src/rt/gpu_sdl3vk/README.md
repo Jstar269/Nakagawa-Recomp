@@ -198,6 +198,9 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   against ge.c's, and the `specular`, `specular-fraction` and `light-4-power` parity cells compare
   the routes on a device that runs the T&L stage. The `lighting` cells of `gpu-coherence-selftest`
   compare both renderers with recorded PSP colours.
+- With LIGHTMODE 1 a textured draw's highlight is a second colour per vertex (`GeVtx.highlight`),
+  which `psp.frag` adds after the texture function, as ge.c's `shade()` does. It is 0 for every other
+  draw. The motion tap (`motion_tap.h`) does not carry it.
 - Not done: render-to-texture chains (the hangar uses fbp swaps), depth readbacks if any game code
   reads zbuf, small-tri rasterization rules (top-left bias already documented in
   raster_tri) via conservative settings.

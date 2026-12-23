@@ -47,7 +47,7 @@ layout(location = 6) in uint  in_param;    /* record index, relative to gl_Insta
 
 /* GeTnlParams, as 32-bit words. Offsets (in words) follow the C struct. */
 layout(std430, set = 1, binding = 0) readonly buffer TnlParams { uint words[]; } tnl;
-#define P_WORDS    247
+#define P_WORDS    272
 #define P_WORLD    0
 #define P_VIEW     12
 #define P_PROJ     24
@@ -68,14 +68,16 @@ layout(std430, set = 1, binding = 0) readonly buffer TnlParams { uint words[]; }
 #define P_AMB      168
 #define P_MATSPE   171
 #define P_SPECEXP  174
-#define P_LIGHT    175
-#define L_WORDS    18     /* on, point, l[3], acol[3], dcol[3], att[3], comp, scol[3] */
+#define P_SEPARATE 175
+#define P_LIGHT    176
+#define L_WORDS    24     /* on, point, l[3], acol[3], dcol[3], att[3], comp, scol[3], spot, dir[3], exp, cut */
 
 layout(location = 0) noperspective out vec2  v_uv;
 layout(location = 1) noperspective out float v_rw;
 layout(location = 2) noperspective out float v_fog;
 layout(location = 3) noperspective out vec4  v_color;
 layout(location = 4) flat out vec4 v_uvbox;
+layout(location = 5) noperspective out vec3 v_highlight;
 
 precise gl_Position;
 
@@ -250,6 +252,7 @@ void main() {
     precise float tv = (in_uv.y * pf(P_TEX + 1) + pf(P_TEX + 3)) * pf(P_TEX + 5);
 
     int r = int(in_color.r), g = int(in_color.g), b = int(in_color.b), a = int(in_color.a);
+    int hr = 0, hg = 0, hb = 0;   /* GeVtx.highlight */
     if (pu(P_LIGHTING) != 0u) {
         /* the world-space normal, normalized */
         vec3 wn = mat33(P_WORLD, nrm);
@@ -274,6 +277,8 @@ void main() {
         precise float lr = pf(P_EMISSIVE + 0) + pf(P_AMB + 0) * mar;
         precise float lg = pf(P_EMISSIVE + 1) + pf(P_AMB + 1) * mag;
         precise float lb = pf(P_EMISSIVE + 2) + pf(P_AMB + 2) * mab;
+        bool separate = pu(P_SEPARATE) != 0u;
+        precise float hlr = 0.0, hlg = 0.0, hlb = 0.0;
         for (int i = 0; i < 4; i++) {
             int l = P_LIGHT + L_WORDS * i;
             if (pu(l + 0) == 0u) continue;
@@ -284,8 +289,13 @@ void main() {
                 precise float d2 = lx * lx + ly * ly + lz * lz;
                 float d = sqrt_rn(d2);
                 precise float den = pf(l + 11) + pf(l + 12) * d + pf(l + 13) * d2;
-                att = den > 0.0 ? clampf01(div_rn(1.0, den)) : 1.0;
+                att = den > 0.0 ? clampf01(div_rn(1.0, den)) : den < 0.0 ? 0.0 : 1.0;
                 if (d > 0.0) { lx = div_rn(lx, d); ly = div_rn(ly, d); lz = div_rn(lz, d); }
+                if (pu(l + 18) != 0u) {   /* the cone of a spot light */
+                    precise float c = lx * pf(l + 19) + ly * pf(l + 20) + lz * pf(l + 21);
+                    precise float cone = att * (c >= pf(l + 23) ? ge_light_pow(c, pf(l + 22)) : 0.0);
+                    att = cone;
+                }
             }
             uint comp = pu(l + 14);
             precise float ndl = wnx * lx + wny * ly + wnz * lz;
@@ -305,11 +315,14 @@ void main() {
                 precise float spr = att * pf(l + 15) * msr * sp;
                 precise float spg = att * pf(l + 16) * msg * sp;
                 precise float spb = att * pf(l + 17) * msb * sp;
-                lr = lr + spr; lg = lg + spg; lb = lb + spb;
+                if (separate) { hlr = hlr + spr; hlg = hlg + spg; hlb = hlb + spb; }
+                else { lr = lr + spr; lg = lg + spg; lb = lb + spb; }
             }
         }
         precise float sr = lr * 255.0 + 0.5, sg = lg * 255.0 + 0.5, sb = lb * 255.0 + 0.5;
         r = clamp8(int(sr)); g = clamp8(int(sg)); b = clamp8(int(sb)); a = clamp8(la);
+        precise float shr = hlr * 255.0 + 0.5, shg = hlg * 255.0 + 0.5, shb = hlb * 255.0 + 0.5;
+        hr = clamp8(int(shr)); hg = clamp8(int(shg)); hb = clamp8(int(shb));
     }
 
     /* project_cvtx */
@@ -332,5 +345,6 @@ void main() {
     v_fog   = fog;
     v_color = vec4(div_rn(float(clamp8(r)), 255.0), div_rn(float(clamp8(g)), 255.0),
                    div_rn(float(clamp8(b)), 255.0), div_rn(float(clamp8(a)), 255.0));
+    v_highlight = vec3(div_rn(float(hr), 255.0), div_rn(float(hg), 255.0), div_rn(float(hb), 255.0));
     v_uvbox = vec4(1.0, 1.0, 0.0, 0.0);   /* transform mode: no edge clamp (psp.vert) */
 }

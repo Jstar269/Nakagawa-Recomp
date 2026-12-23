@@ -692,7 +692,8 @@ native-core-tests: ge-specular-skip-mutants
 # SR_GE_SPECULAR_SKIP_MUTANT in ge.c: 2, 4 and 5 leave the green, blue or red channel untested, so
 # a material specular of that channel alone is dropped; 3 tests the specular colour register where
 # MATERIALUPDATE takes the vertex colour; 6 never skips, which only the skip count shows. Each builds
-# its own ge.c object and binary and must fail the one expected check.
+# its own ge.c object and binary and must fail the one expected specular_skip check (the PSP
+# recordings in the same selftest catch mutant 5 as well).
 ge-specular-skip-mutants: $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
 	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_DIR)/ge-specular-skip-mutants').mkdir(parents=True, exist_ok=True)"
@@ -712,7 +713,7 @@ ge-specular-skip-mutants: $(RT_GE_O)
 		$$bin > $$bin.log 2>&1; result=$$?; \
 		if test $$result -eq 0; then cat $$bin.log; echo "specular skip mutant $$m unexpectedly passed" >&2; exit 1; fi; \
 		if ! grep -Eq "$$kill" $$bin.log; then cat $$bin.log; echo "specular skip mutant $$m failed for another reason" >&2; exit 1; fi; \
-		if test $$(grep -c "^FAIL " $$bin.log) -ne 1; then cat $$bin.log; echo "specular skip mutant $$m failed an unexpected number of checks" >&2; exit 1; fi; \
+		if test $$(grep -c "^FAIL specular_skip" $$bin.log) -ne 1; then cat $$bin.log; echo "specular skip mutant $$m failed an unexpected number of checks" >&2; exit 1; fi; \
 		echo "ge-specular-skip-mutants: mutant $$m killed ($$kill)"; \
 	done
 

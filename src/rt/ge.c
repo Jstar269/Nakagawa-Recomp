@@ -3931,7 +3931,7 @@ typedef GeVtx Vtx;
 static void load_vtx(uint32_t addr, const VFmt *vf, Vtx *o) {
     vtx_linear_begin(addr, vf);
     float pz; read_pos(addr, vf, &o->x, &o->y, &pz);
-    o->z = pz; o->rw = 1.0f; o->fog = 1.0f;
+    o->z = pz; o->rw = 1.0f; o->fog = 1.0f; o->highlight = 0u;
     read_tc(addr, vf, &o->u, &o->v);
     read_color(addr, vf, &o->r, &o->g, &o->b, &o->a);
     vtx_linear_end();
@@ -3997,9 +3997,10 @@ static int color_test(int r, int g, int b) {
  * `rho2` is tex_footprint_rho2() of the texel coordinate (0 for a point), `auto16` the
  * automatic level of detail before the bias (tex_detail16), `q` the 1/w the level of detail
  * reads (1 in through mode).
+ * `highlight` (GeVtx::highlight, 0 for most draws) is added after the texture function, held at 255.
  * `fog` is fixed-point 0..256 (256 = no fog). Returns 0 if the alpha test rejects. */
 static int shade(float u, float fv, float rho2, int auto16, float q, int fog,
-                 int vr, int vg, int vb, int va, int *or_, int *og, int *ob, int *oa) {
+                 int vr, int vg, int vb, int va, uint32_t highlight, int *or_, int *og, int *ob, int *oa) {
     int r, g, b, a;
     int dbg_ta = -1;
     if (ge.tex_enable && !ge.clear && ge.tex_addr) {
@@ -4023,6 +4024,11 @@ static int shade(float u, float fv, float rho2, int auto16, float q, int fog,
         ge_tex_func_apply(ge.tex_func, ge.tex_env, vc, tc, fc);
         r = fc[0]; g = fc[1]; b = fc[2]; a = fc[3];
     } else { r=vr; g=vg; b=vb; a=va; }
+    if (highlight) {
+        r = clamp8(r + (int)(highlight & 0xFFu));
+        g = clamp8(g + (int)((highlight >> 8) & 0xFFu));
+        b = clamp8(b + (int)((highlight >> 16) & 0xFFu));
+    }
     if (!ge.clear) {
         if (!alpha_test(a)) {
             if (s_stat_on > 0 && s_in3d)
@@ -4506,6 +4512,7 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
 
     int textured = ge.tex_enable && !ge.clear && ge.tex_addr;
     int gouraud  = ge.shade_gouraud;
+    const int hl_varies = A->highlight != C->highlight || B->highlight != C->highlight;
     int use_z    = persp ? ge.ztest_enable : thru_ztest();
     int use_fog  = persp && ge.fog_enable && !ge.clear;
     s_in3d = persp;
@@ -4620,10 +4627,19 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
                 r=(int)ir; g=(int)ig; b=(int)ib; a=(int)ia;
             }
             else         { r=C->r; g=C->g; b=C->b; a=C->a; }
+            uint32_t hl = C->highlight;
+            if (gouraud && hl_varies) {
+                hl = 0u;
+                for (int sh = 0; sh < 24; sh += 8) {
+                    const float ha = (float)((VA->highlight >> sh) & 0xFFu), hb = (float)((VB->highlight >> sh) & 0xFFu);
+                    const float hc = (float)((VC->highlight >> sh) & 0xFFu);
+                    hl |= (uint32_t)clamp8((int)(hc + w0f*(ha - hc) + w1f*(hb - hc))) << sh;
+                }
+            }
             int fog = use_fog ? (int)(clampf01(ifog) * 256.0f) : 256;
 
             int sr,sg,sb,sa;
-            if (!shade(u,fv,rho2,auto16,lod_q,fog,r,g,b,a,&sr,&sg,&sb,&sa)) continue;
+            if (!shade(u,fv,rho2,auto16,lod_q,fog,r,g,b,a,hl,&sr,&sg,&sb,&sa)) continue;
 
             /* SR_PIXWHO=x,y: log every triangle that writes the chosen pixel — identifies
              * which draw owns a misrendered region without guessing from geometry. */
@@ -4867,6 +4883,7 @@ static void draw_line_vtx(const Vtx *A, const Vtx *B, int persp) {
         if (aa) a = line_aa_alpha(aa_dist);         /* before flat shading picks the alpha */
 #endif
         if (!ge.shade_gouraud) { r=B->r; g=B->g; b=B->b; a=B->a; }
+        const uint32_t hl = ge.shade_gouraud ? ge_highlight_lerp(A->highlight, B->highlight, t) : B->highlight;
 #if SR_GE_AA_LINE_MUTANT == 2
         if (aa) (void)line_aa_alpha(aa_dist);       /* the vertex alpha kept */
 #elif SR_GE_AA_LINE_MUTANT != 9 && SR_GE_AA_LINE_MUTANT != 13
@@ -4879,11 +4896,11 @@ static void draw_line_vtx(const Vtx *A, const Vtx *B, int persp) {
 #if SR_GE_AA_LINE_MUTANT == 5
         const uint32_t filter_kept = ge.tex_filter;
         if (aa) ge.tex_filter |= 0x101u;            /* bilinear forced */
-        const int shaded = shade(u,fv,rho2,ge_lod_log16(sqrtf(rho2)),lq,fog,r,g,b,a,&sr,&sg,&sb,&sa);
+        const int shaded = shade(u,fv,rho2,ge_lod_log16(sqrtf(rho2)),lq,fog,r,g,b,a,hl,&sr,&sg,&sb,&sa);
         ge.tex_filter = filter_kept;
         if (!shaded) continue;
 #else
-        if (!shade(u,fv,rho2,ge_lod_log16(sqrtf(rho2)),lq,fog,r,g,b,a,&sr,&sg,&sb,&sa)) continue;
+        if (!shade(u,fv,rho2,ge_lod_log16(sqrtf(rho2)),lq,fog,r,g,b,a,hl,&sr,&sg,&sb,&sa)) continue;
 #endif
 #if SR_GE_AA_LINE_MUTANT == 9
         if (aa) sa = line_aa_alpha(aa_dist);        /* coverage after the texture function */
@@ -4913,7 +4930,7 @@ static void draw_point_vtx(const Vtx *A, int persp) {
     int fog = (persp && ge.fog_enable && !ge.clear) ? (int)(clampf01(A->fog)*256.0f) : 256;
     s_in3d = persp;
     int sr,sg,sb,sa;
-    if (!shade(u,fv,0.0f,ge_lod_log16(0.0f),persp ? A->rw : 1.0f,fog,A->r,A->g,A->b,A->a,&sr,&sg,&sb,&sa)) return;
+    if (!shade(u,fv,0.0f,ge_lod_log16(0.0f),persp ? A->rw : 1.0f,fog,A->r,A->g,A->b,A->a,A->highlight,&sr,&sg,&sb,&sa)) return;
     int use_z = persp ? ge.ztest_enable : thru_ztest();
     put_px_rgba_tested((int)A->x,(int)A->y,clamp_z(A->z),use_z,sr,sg,sb,sa);
 }
@@ -4993,6 +5010,8 @@ typedef struct {
     int on, comp, type;
     float lx, ly, lz;            /* direction (normalized) for directional lights, else position */
     float acol[3], dcol[3], scol[3];
+    int spot;                    /* a spot light: the three values below apply */
+    float dir[3], spot_exp, spot_cut;   /* normalized direction, light_exponent, cutoff cosine */
 } LightConst;
 typedef struct {
     uint32_t serial;
@@ -5001,9 +5020,25 @@ typedef struct {
     uint32_t mat_update;         /* material_update_bits */
     float eye[3];                /* towards the camera: the view matrix's third column */
     float spec_exp;              /* light_exponent of the material's */
+    int separate;                /* separate_highlight */
     LightConst light[4];
 } LightConsts;
 static LightConsts s_light_consts;
+
+/* A spot light's direction and cutoff registers as the GE uses them: one that holds an infinity or
+ * a NaN acts as a very large number of its sign (MEASURED, gpu/commands/light "Spot NAN",
+ * "Spot 1.0 cutoff=NAN" and their neighbours). `big` stands for it. */
+static float light_finite(float v, float big) {
+    if (isfinite(v)) return v;
+    return signbit(v) ? -big : big;
+}
+
+/* LIGHTMODE 1 adds the highlight to the texture function's result instead of to the vertex colour.
+ * Without a texture both modes give the same colour (MEASURED on a PSP-3000, #5671), so only a
+ * textured draw carries the highlight apart. */
+static int separate_highlight(void) {
+    return ge.light_mode && ge.tex_enable && !ge.clear;
+}
 
 /* The MATERIALUPDATE bits the current draw uses: they take a material colour from the vertex, so
  * they do nothing for a vertex type without a colour (PSP-3000, #5669). */
@@ -5024,6 +5059,7 @@ static const LightConsts *light_consts(void) {
     lc->mat_update = material_update_bits();
     for (int k = 0; k < 3; k++) lc->eye[k] = ge.view[3 * k + 2];
     lc->spec_exp = light_exponent(ge.spec_coef);
+    lc->separate = separate_highlight();
     for (int i = 0; i < 4; i++) {
         LightConst *l = &lc->light[i];
         l->on = ge.light_on[i] != 0;
@@ -5035,6 +5071,18 @@ static const LightConsts *light_consts(void) {
             if (d > 0.0f) { lx/=d; ly/=d; lz/=d; }
         }
         l->lx = lx; l->ly = ly; l->lz = lz;
+        l->spot = l->type == 2;
+        float dd = 0.0f;
+        for (int k = 0; k < 3; k++) {
+            l->dir[k] = light_finite(ge.light_dir[i][k], 1e18f);
+            dd += l->dir[k]*l->dir[k];
+        }
+        dd = sqrtf(dd);
+        for (int k = 0; k < 3; k++) if (dd > 0.0f) l->dir[k] /= dd;
+        l->spot_exp = light_exponent(ge.light_spot_exp[i]);
+        /* Compared with a cosine, so everything past 2 acts alike. */
+        const float cut = light_finite(ge.light_spot_cut[i], 2.0f);
+        l->spot_cut = cut < -2.0f ? -2.0f : cut > 2.0f ? 2.0f : cut;
         for (int ch = 0; ch < 3; ch++) {
             l->acol[ch] = c8f(ge.light_acol[i], ch);
             l->dcol[ch] = c8f(ge.light_dcol[i], ch);
@@ -5089,13 +5137,15 @@ static int light_specular_black(const LightConst *l, float msr, float msg, float
 }
 
 /* Per-vertex lighting in world space: emissive + scene ambient, plus per-light
- * ambient/diffuse/specular for up to 4 directional/point lights (spot treated as point).
+ * ambient/diffuse/specular for up to 4 directional, point and spot lights.
  * Material colours come from the registers or the vertex colour per MATERIALUPDATE bits. */
+/* *highlight is the specular sum as 0x00BBGGRR where it is kept apart (separate_highlight), else 0. */
 /* Returns 0 when a lit channel is not finite. A NaN or infinite channel makes the
  * (int) conversion below host UB and the written pixel meaningless, so the caller fails the
  * primitive closed instead (CVtx::nf). Only a finite result is a defined pixel. */
 static int light_vertex(float wx, float wy, float wz, float nx, float ny, float nz,
-                        int vr, int vg, int vb, int va, int *lr, int *lg, int *lb, int *la) {
+                        int vr, int vg, int vb, int va, int *lr, int *lg, int *lb, int *la,
+                        uint32_t *highlight) {
     const LightConsts *lc = light_consts();
     float vrf = vr*(1.0f/255.0f), vgf = vg*(1.0f/255.0f), vbf = vb*(1.0f/255.0f);
     /* Lit alpha = material-ambient alpha * scene-ambient alpha; diffuse/specular/emissive never
@@ -5114,6 +5164,8 @@ static int light_vertex(float wx, float wy, float wz, float nx, float ny, float 
     float r = lc->emissive[0] + lc->amb[0]*mar;
     float g = lc->emissive[1] + lc->amb[1]*mag;
     float b = lc->emissive[2] + lc->amb[2]*mab;
+    float hlr = 0.0f, hlg = 0.0f, hlb = 0.0f;
+    float *sr = lc->separate ? &hlr : &r, *sg = lc->separate ? &hlg : &g, *sb = lc->separate ? &hlb : &b;
 
     for (int i = 0; i < 4; i++) {
         const LightConst *l = &lc->light[i];
@@ -5126,8 +5178,15 @@ static int light_vertex(float wx, float wy, float wz, float nx, float ny, float 
             float d2 = lx*lx + ly*ly + lz*lz;
             float d = sqrtf(d2);
             float den = ge.light_att[i][0] + ge.light_att[i][1]*d + ge.light_att[i][2]*d2;
-            att = den > 0.0f ? clampf01(1.0f/den) : 1.0f;
+            /* A negative sum gives no light (MEASURED, gpu/commands/light "Attenuation -1.0"). */
+            att = den > 0.0f ? clampf01(1.0f/den) : den < 0.0f ? 0.0f : 1.0f;
             if (d > 0.0f) { lx/=d; ly/=d; lz/=d; }
+            /* The cone of a spot light scales all of its light, the ambient part too (MEASURED,
+             * gpu/commands/light "Spot *"). That its exponent is cut like the material's is not. */
+            if (l->spot) {
+                const float c = lx*l->dir[0] + ly*l->dir[1] + lz*l->dir[2];
+                att *= c >= l->spot_cut ? ge_light_pow(c, l->spot_exp) : 0.0f;
+            }
         }
         float ndl = nx*lx + ny*ly + nz*lz;
         const int facing = ndl >= 0.0f;
@@ -5149,13 +5208,19 @@ static int light_vertex(float wx, float wy, float wz, float nx, float ny, float 
                 float hd = sqrtf(hx*hx + hy*hy + hz*hz);
                 float ndh = hd > 0.0f ? (nx*hx + ny*hy + nz*hz) / hd : 0.0f;
                 float s = ge_light_pow(ndh, lc->spec_exp);
-                r += att*l->scol[0]*msr*s;
-                g += att*l->scol[1]*msg*s;
-                b += att*l->scol[2]*msb*s;
+                *sr += att*l->scol[0]*msr*s;
+                *sg += att*l->scol[1]*msg*s;
+                *sb += att*l->scol[2]*msb*s;
             }
         }
     }
     int lit = isfinite(r) && isfinite(g) && isfinite(b);
+    *highlight = 0u;
+    if (lc->separate) {
+        lit = lit && isfinite(hlr) && isfinite(hlg) && isfinite(hlb);
+        *highlight = pack8888(clamp8((int)(hlr*255.0f + 0.5f)), clamp8((int)(hlg*255.0f + 0.5f)),
+                              clamp8((int)(hlb*255.0f + 0.5f)), 0);
+    }
     *lr = clamp8((int)(r*255.0f + 0.5f));
     *lg = clamp8((int)(g*255.0f + 0.5f));
     *lb = clamp8((int)(b*255.0f + 0.5f));
@@ -5243,6 +5308,7 @@ typedef struct {
      * an in-between vertex needs the argument, because two clamped factors cannot say where
      * between them fog begins. */
     float fog_arg;
+    uint32_t highlight;   /* GeVtx::highlight */
 } CVtx;
 
 /* The fog coefficients a vertex uses. Inf/NaN fog coefficients are VALID on the PSP: games
@@ -5369,6 +5435,7 @@ static void transform_model_vtx_clip(const ModelVtx *m, CVtx *o) {
     o->v = fv;
 
     o->r=m->r; o->g=m->g; o->b=m->b; o->a=m->a;
+    o->highlight = 0u;
 
     if (transform_started) {
         primitive_profile_end(GE_PRIM_PROFILE_TRANSFORM, transform_started);
@@ -5384,7 +5451,7 @@ static void transform_model_vtx_clip(const ModelVtx *m, CVtx *o) {
         float nl = sqrtf(wnx*wnx + wny*wny + wnz*wnz);
         if (nl > 0.0f) { wnx/=nl; wny/=nl; wnz/=nl; }
         if (!light_vertex(wx, wy, wz, wnx, wny, wnz, o->r, o->g, o->b, o->a,
-                          &o->r, &o->g, &o->b, &o->a))
+                          &o->r, &o->g, &o->b, &o->a, &o->highlight))
             o->nf = 1;
         if (lighting_started)
             primitive_profile_end(GE_PRIM_PROFILE_LIGHTING, lighting_started);
@@ -5603,6 +5670,7 @@ static void project_cvtx(const CVtx *c, Vtx *o) {
     o->v  = c->v * inv_w;
     o->fog = c->fog;
     o->r = c->r; o->g = c->g; o->b = c->b; o->a = c->a;
+    o->highlight = c->highlight;
 }
 
 /* ---- render-state motion tap (#2081): what the sites hand to the listener -----------------
@@ -5783,6 +5851,7 @@ static void clip_lerp_cvtx(const CVtx *a, const CVtx *b, float t, CVtx *o) {
     o->g = a->g + (int)((float)(b->g - a->g) * t);
     o->b = a->b + (int)((float)(b->b - a->b) * t);
     o->a = a->a + (int)((float)(b->a - a->a) * t);
+    o->highlight = ge_highlight_lerp(a->highlight, b->highlight, t);
     /* oor=2 marks a vertex CREATED by the near clip: PPSSPP's clip_interpolate re-projects
      * such vertices and re-checks the screen-grid range (clip_vtx_out_of_range below). */
     o->oor = 2; o->ozp = o->ozn = 0;
@@ -6124,7 +6193,7 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
         for (int x = xa; x < xb; x++) {
             float u = u_start + (float)(x - xa) * u_dir;
             int r, g, b, a;
-            if (!shade(u, fv, rho2, spr_auto16, sq, fog, p1->r, p1->g, p1->b, p1->a, &r, &g, &b, &a)) continue;
+            if (!shade(u, fv, rho2, spr_auto16, sq, fog, p1->r, p1->g, p1->b, p1->a, p1->highlight, &r, &g, &b, &a)) continue;
             put_px_rgba_tested(x, y, pz, use_z, r, g, b, a);
         }
     }
@@ -6564,7 +6633,7 @@ static int model_to_through(const ModelVtx *m,Vtx *v){
     if(!(isfinite(m->x)&&isfinite(m->y)&&isfinite(m->z))){
         s_stat.nonfinite++;return 0;
     }
-    v->x=m->x;v->y=m->y;v->z=m->z;v->rw=1;v->u=m->u;v->v=m->v;v->fog=1;
+    v->x=m->x;v->y=m->y;v->z=m->z;v->rw=1;v->u=m->u;v->v=m->v;v->fog=1;v->highlight=0u;
     v->r=m->r;v->g=m->g;v->b=m->b;v->a=m->a;
     return 1;
 }
@@ -6901,6 +6970,8 @@ static int tnl_state_why(int type, const VFmt *vf) {
             if (!ge.light_on[i]) continue;
             if (!tnl_nums_ok(ge.light_pos[i], 3) || !tnl_nums_ok(ge.light_att[i], 3))
                 return GE_TNL_WHY_LIGHT_RANGE;
+            const LightConst *l = &light_consts()->light[i];
+            if (l->spot && (!tnl_nums_ok(l->dir, 3) || !tnl_num_ok(l->spot_cut))) return GE_TNL_WHY_LIGHT_RANGE;
         }
     }
     return -1;
@@ -6999,6 +7070,7 @@ static void tnl_params(const VFmt *vf, GeTnlParams *p) {
             p->mat_spe[ch] = lc->mat_spe[ch];
         }
         p->spec_exp = lc->spec_exp;
+        p->separate = (uint32_t)lc->separate;
         for (int i = 0; i < GE_TNL_LIGHTS; i++) {
             const LightConst *l = &lc->light[i];
             GeTnlLight *o = &p->light[i];
@@ -7010,8 +7082,12 @@ static void tnl_params(const VFmt *vf, GeTnlParams *p) {
                 o->dcol[ch] = l->dcol[ch];
                 o->att[ch] = ge.light_att[i][ch];
                 o->scol[ch] = l->scol[ch];
+                o->dir[ch] = l->dir[ch];
             }
             o->comp = (uint32_t)l->comp;
+            o->spot = (uint32_t)l->spot;
+            o->spot_exp = l->spot_exp;
+            o->spot_cut = l->spot_cut;
         }
     }
 }
@@ -8354,6 +8430,7 @@ static int ge_imm_vertex(uint32_t data) {
     v.g = (int)((s_ge_command[GE_VCV] >> 8) & 0xFFu);
     v.b = (int)((s_ge_command[GE_VCV] >> 16) & 0xFFu);
     v.a = (int)(data & 0xFFu);
+    v.highlight = 0u;
     g_ge_list_through_vertices++;
 
     const unsigned n = s_imm_n++;

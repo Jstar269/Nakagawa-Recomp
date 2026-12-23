@@ -1548,6 +1548,7 @@ static int light_draw(const char *scenario, const uint32_t *words, int n, const 
     W(0x63, f24(0.0f)); W(0x64, f24(0.0f)); W(0x65, f24(1.0f));
     W(0x7B, f24(1.0f)); W(0x7C, 0); W(0x7D, 0);
     W(0x8F, 0); W(0x90, 0); W(0x91, 0);
+    W(0x1E, 0);
     for (int i = 0; i < n; i++)
         if (words[i]) W(words[i] >> 24, words[i] & 0xFFFFFFu);
     W(0x12, color ? VT_TRANSFORM : VT_TRANSFORM & ~(7u << 2));
@@ -1750,6 +1751,169 @@ static void test_ge_shade_map_recording(void) {
             fprintf(stderr, "%s: S %d T %d, a PSP gives S %d T %d\n", scenario, s, t, cells[i].s, cells[i].t);
             expect(0, scenario, "the texel is not the PSP's");
         }
+    }
+}
+
+/* One light of each type and component set as a PSP lights with it (#5671): the public recording
+ * pspautotests gpu/commands/light (same revision). Left out are "Attenuation large" and "Spot 1.0
+ * cutoff=1.0", whose values hang on where inside a two-pixel quad the PSP samples. `add` is the light's position from the vertex (its direction for a
+ * directional light); the spot and exponent registers are raw words, so that NaN and infinity are
+ * the recording's. Colours are GE words, 0xBBGGRR: ambient blue, diffuse green, specular red. A
+ * value may be one unit off: the PSP rounds its products in a way the recording does not explain. */
+static void test_ge_light_recording(void) {
+    enum { NONE = -1 };
+    static const struct {
+        const char *name; float add[3], att[3]; uint32_t dir[3], spot_exp, spot_cut, coef; int nz;
+        int want[9];        /* directional, point, spot: each diffuse, + specular, powered diffuse */
+    } cells[] = {
+        { "Diffuse 1.0", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { 0xFFFF00, 0xFFFFFF, 0xFFFF00, 0xFFFF00, 0xFFFFFF, 0xFFFF00, 0xFFFF00, 0xFFFFFF, 0xFFFF00 } },
+        { "Diffuse 0.0", { 0.5f, 0.5f, 0 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { 0xFF0000, 0xFF00B5, 0xFF0000, 0xFF0000, 0xFF00B5, 0xFF0000, 0x000000, 0x000000, 0x000000 } },
+        { "Diffuse 0.5", { 1, 1, 0.817f }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { 0xFF8000, 0xFF80DD, 0xFF8000, 0xFF7F00, 0xFF7FDD, 0xFF7F00, 0x7F3F00, 0x7F3F6E, 0x7F3F00 } },
+        { "Diffuse -0.5", { 1, 1, -0.817f }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { 0xFF0000, 0xFF0000, 0xFF0000, 0xFF0000, 0xFF0000, 0xFF0000, 0x000000, 0x000000, 0x000000 } },
+        { "Attenuation 0.5", { 0, 0, 2 }, { 0, 1, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { 0xFFFF00, 0xFFFFFF, 0xFFFF00, 0x808000, 0x808080, 0x808000, 0x808000, 0x808080, 0x808000 } },
+        { "Attenuation pow(0.5)", { 0, 0, 2 }, { 0, 0, 1 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { 0xFFFF00, 0xFFFFFF, 0xFFFF00, 0x3F3F00, 0x3F3F3F, 0x3F3F00, 0x3F3F00, 0x3F3F3F, 0x3F3F00 } },
+        { "Attenuation tiny", { 0, 0, 1000 }, { 0, 1, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { 0xFFFF00, 0xFFFFFF, 0xFFFF00, 0x000000, 0x000000, 0x000000, 0x000000, 0x000000, 0x000000 } },
+        { "Attenuation -1.0", { 0, 0, 1 }, { -1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { 0xFFFF00, 0xFFFFFF, 0xFFFF00, 0x000000, 0x000000, 0x000000, 0x000000, 0x000000, 0x000000 } },
+        { "Spot z=1", { 0, 0, 1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x949400, 0x949494, 0x949400 } },
+        { "Spot z=-1", { 0, 0, -1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Spot xyz=1", { 1, 1, 1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xFF9300, 0xFF93E3, 0xFF9300 } },
+        { "Spot z=0", { 1, 0, 0 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Spot zero vector", { 1, 1, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x000000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Spot NAN", { 1, 1, 1 }, { 1, 0, 0 }, { 0x7FC000u, 0x7FC000u, 0x7FC000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xFF9300, 0xFF93E3, 0xFF9300 } },
+        { "Spot -NAN", { 1, 1, 1 }, { 1, 0, 0 }, { 0xFFC000u, 0xFFC000u, 0xFFC000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Spot INFINITY", { 1, 1, 1 }, { 1, 0, 0 }, { 0x7F8000u, 0x7F8000u, 0x7F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xFF9300, 0xFF93E3, 0xFF9300 } },
+        { "Spot -INFINITY", { 1, 1, 1 }, { 1, 0, 0 }, { 0xFF8000u, 0xFF8000u, 0xFF8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Spot e=2", { 0, 0, 1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x400000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x545400, 0x545454, 0x545400 } },
+        { "Spot e=0.5", { 0, 0, 1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x3F0000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xCACA00, 0xCACACA, 0xCACA00 } },
+        { "Spot e=0.0", { 0, 0, 1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xFFFF00, 0xFFFFFF, 0xFFFF00 } },
+        { "Spot zero vector e=0.0", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x000000u },
+          0x000000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xFFFF00, 0xFFFFFF, 0xFFFF00 } },
+        { "Spot e=NAN", { 0, 0, 1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x7FC000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Spot e=-NAN", { 0, 0, 1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0xFFC000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xFFFF00, 0xFFFFFF, 0xFFFF00 } },
+        { "Spot e=INF", { 0, 0, 1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x7F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Spot e=-INF", { 0, 0, 1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0xFF8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xFFFF00, 0xFFFFFF, 0xFFFF00 } },
+        { "Spot negative cutoff + e=0.0", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0xBF8000u },
+          0x000000u, 0xC2C800u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xFFFF00, 0xFFFFFF, 0xFFFF00 } },
+        { "Spot negative cutoff + e=2.0", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0xBF8000u },
+          0x400000u, 0xC2C800u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Spot 1.0 cutoff=2.0", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x000000u, 0x400000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Spot 1.0 cutoff=-NAN", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x000000u, 0xFFC000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xFFFF00, 0xFFFFFF, 0xFFFF00 } },
+        { "Spot 1.0 cutoff=-INF", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x000000u, 0xFF8000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xFFFF00, 0xFFFFFF, 0xFFFF00 } },
+        { "Spot 1.0 cutoff=NAN", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x000000u, 0x7FC000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Spot 1.0 cutoff=INF", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x000000u, 0x7F8000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Diffuse 1.0 pow e=1.0", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, 0xFFFF00, NONE, NONE, 0xFFFF00, NONE, NONE, 0xFFFF00 } },
+        { "Diffuse 1.0 pow e=0.0", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x000000u, 1, { NONE, NONE, 0xFFFF00, NONE, NONE, 0xFFFF00, NONE, NONE, 0xFFFF00 } },
+        { "Diffuse -1.0 pow e=0.0", { 0, 0, -1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0xC2C800u, 0x000000u, 1, { NONE, NONE, 0xFFFF00, NONE, NONE, 0xFFFF00, NONE, NONE, 0xFFFF00 } },
+        { "Diffuse -1.0 pow e=2.0", { 0, 0, -1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0xC2C800u, 0x400000u, 1, { NONE, NONE, 0xFF0000, NONE, NONE, 0xFF0000, NONE, NONE, 0xFF0000 } },
+        { "Diffuse 0.5 pow e=2.0", { 1, 1, 0.817f }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x400000u, 1, { NONE, NONE, 0xFF4000, NONE, NONE, 0xFF3F00, NONE, NONE, 0x7F1F00 } },
+        { "Diffuse 0.5 pow e=0.5", { 1, 1, 0.817f }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F0000u, 1, { NONE, NONE, 0xFFC000, NONE, NONE, 0xFFBF00, NONE, NONE, 0x7F5F00 } },
+        { "Diffuse 0.5 pow e=-1.0", { 1, 1, 0.817f }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0xBF8000u, 1, { NONE, NONE, 0xFFFF00, NONE, NONE, 0xFFFF00, NONE, NONE, 0x7F7F00 } },
+        { "Diffuse 0.0 spec e=0.0", { 0.5f, 0.5f, 0 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0xC2C800u, 0x000000u, 1, { NONE, 0xFF00FF, NONE, NONE, 0xFF00FF, NONE, NONE, 0xFF00FF, NONE } },
+        { "Diffuse -0.5 spec e=0.0", { 1, 1, -0.817f }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0xC2C800u, 0x000000u, 1, { NONE, 0xFF0000, NONE, NONE, 0xFF0000, NONE, NONE, 0xFF0000, NONE } },
+        { "Diffuse 0.5 spec e=0.5", { 1, 1, 0.817f }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0xC2C800u, 0x3F0000u, 1, { NONE, 0xFF80EE, NONE, NONE, 0xFF7FEE, NONE, NONE, 0xFF7FEE, NONE } },
+        { "Diffuse 0.5 spec e=2.0", { 1, 1, 0.817f }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0xC2C800u, 0x400000u, 1, { NONE, 0xFF80BB, NONE, NONE, 0xFF7FBB, NONE, NONE, 0xFF7FBB, NONE } },
+        { "Diffuse 0.5 spec e=-2.0", { 1, 1, 0.817f }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0xC2C800u, 0xC00000u, 1, { NONE, 0xFF80FF, NONE, NONE, 0xFF7FFF, NONE, NONE, 0xFF7FFF, NONE } },
+        { "Diffuse 0.5 spec=-0.5 e=0.0", { 1, 1, -0.817f }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0xC2C800u, 0x000000u, -1, { NONE, 0xFF80FF, NONE, NONE, 0xFF7FFF, NONE, NONE, 0xFF7FFF, NONE } },
+        { "Diffuse 0.5 spec=-0.5 e=1.0", { 1, 1, -0.817f }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0xC2C800u, 0x3F8000u, -1, { NONE, 0xFF8000, NONE, NONE, 0xFF7F00, NONE, NONE, 0xFF7F00, NONE } },
+        { "Diffuse 0.5 spec=-0.5 e=2.0", { 1, 1, -0.817f }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0xC2C800u, 0x400000u, -1, { NONE, 0xFF8000, NONE, NONE, 0xFF7F00, NONE, NONE, 0xFF7F00, NONE } },
+    };
+    for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
+        for (uint32_t k = 0; k < 9u; k++) {
+            if (cells[i].want[k] == NONE) continue;
+            const uint32_t type = k / 3u, comp = k % 3u;
+            const float at[3] = { -1.0f, -1.0f, FRONT };      /* light_draw's first vertex */
+            const float normal[3] = { 0.0f, 0.0f, (float)cells[i].nz };
+            uint32_t w[24];
+            int n = 0;
+            w[n++] = 0x55FFFFFFu; w[n++] = 0x56FFFFFFu; w[n++] = 0x57FFFFFFu;
+            w[n++] = 0x5B000000u | cells[i].coef;
+            w[n++] = 0x18000001u;
+            w[n++] = 0x5F000000u | (type << 8) | comp;
+            for (uint32_t c = 0; c < 3u; c++) {
+                w[n++] = ((0x63u + c) << 24) | f24(cells[i].add[c] + (type ? at[c] : 0.0f));
+                w[n++] = ((0x6Fu + c) << 24) | cells[i].dir[c];
+                w[n++] = ((0x7Bu + c) << 24) | f24(cells[i].att[c]);
+            }
+            w[n++] = 0x87000000u | cells[i].spot_exp;
+            w[n++] = 0x8B000000u | cells[i].spot_cut;
+            w[n++] = 0x8FFF0000u; w[n++] = 0x9000FF00u; w[n++] = 0x910000FFu;
+            char scenario[96];
+            snprintf(scenario, sizeof scenario, "light_recording[%s/%u]", cells[i].name, (unsigned)k);
+            if (!light_draw(scenario, w, n, normal, NULL)) continue;
+            const GeVtx *v = &s_spec_vtx[0];
+            const int want = cells[i].want[k];
+            if (abs(v->r - (want & 0xFF)) > 1 || abs(v->g - ((want >> 8) & 0xFF)) > 1 ||
+                abs(v->b - (want >> 16)) > 1) {
+                fprintf(stderr, "%s: %02x%02x%02x, a PSP gives %06x\n", scenario, (unsigned)v->b, (unsigned)v->g,
+                        (unsigned)v->r, (unsigned)want);
+                expect(0, scenario, "the light is not the PSP's");
+            }
+        }
+    }
+}
+
+/* LIGHTMODE 1 keeps the highlight out of a textured draw's vertex colour and hands it over apart; an
+ * untextured draw lights as with LIGHTMODE 0. MEASURED on a PSP-3000 (#5671): grey light 404040 and a
+ * full highlight of 606060. The pixels are gpu-coherence-selftest's lighting case. */
+static void test_ge_separate_highlight(void) {
+    static const float front[3] = { 0.0f, 0.0f, 1.0f };
+    static const struct { uint32_t mode, tex; int rgb; uint32_t highlight; } cells[] = {
+        { 0u, 1u, 0xA0, 0u }, { 1u, 1u, 0x40, 0x606060u }, { 0u, 0u, 0xA0, 0u }, { 1u, 0u, 0xA0, 0u },
+    };
+    for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
+        const uint32_t w[] = { 0x5E000000u | cells[i].mode, 0x1E000000u | cells[i].tex, 0x56FFFFFFu, 0x57FFFFFFu,
+                               0x18000001u, 0x5F000001u, 0x90404040u, 0x91606060u };
+        char scenario[64];
+        snprintf(scenario, sizeof scenario, "separate_highlight[mode%u-tex%u]", (unsigned)cells[i].mode,
+                 (unsigned)cells[i].tex);
+        if (!light_draw(scenario, w, (int)(sizeof w / sizeof w[0]), front, NULL)) continue;
+        const GeVtx *v = &s_spec_vtx[0];
+        expect(v->r == cells[i].rgb && v->g == v->r && v->b == v->r && v->highlight == cells[i].highlight,
+               scenario, "the vertex colour and the highlight are not the PSP's");
     }
 }
 
@@ -6588,6 +6752,8 @@ int main(int argc, char **argv) {
     test_ge_material_colours();
     test_ge_specular_recording();
     test_ge_shade_map_recording();
+    test_ge_light_recording();
+    test_ge_separate_highlight();
 
     printf("ge_cpu_profile_validate_selftest: strip_cache=%s vertex_cache=%s scenarios=%u faults=%u "
            "failures=%d\n", strip_cache ? "on" : "off", vertex_cache ? "on" : "off", s_scenarios,
