@@ -2564,6 +2564,16 @@ bool nk_platform_file_write_time(FILE *file, NkFileWriteTime *out) {
     return true;
 }
 
+bool nk_platform_set_file_write_time(FILE *file, NkFileWriteTime when) {
+    if (!file || when.seconds < -INT64_C(11644473600) || fflush(file) != 0) return false;
+    const intptr_t raw = _get_osfhandle(_fileno(file));
+    if (raw == -1) return false;
+    const uint64_t ticks = (uint64_t)(when.seconds + INT64_C(11644473600)) * 10000000u +
+                           when.nanoseconds / 100u;
+    const FILETIME modified = {(DWORD)(ticks & 0xffffffffu), (DWORD)(ticks >> 32)};
+    return SetFileTime((HANDLE)raw, NULL, NULL, &modified) != 0;
+}
+
 FILE *nk_platform_open_read_deny_writes(const char *path, bool *opened_shared) {
     if (opened_shared) *opened_shared = false;
     if (!path || !*path) {

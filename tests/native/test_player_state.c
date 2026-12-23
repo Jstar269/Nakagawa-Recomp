@@ -15230,6 +15230,9 @@ static void test_saves_back_up_restore_and_add(void) {
     assert(nk_platform_mkdir_p(pick));
     removal_test_path(pick_file, sizeof(pick_file), pick, "PARAM.SFO", NULL, NULL);
     write_text_file(pick_file, "PSF added save");
+    const NkFileWriteTime made = {1600000000, 0u};
+    FILE *dated = nk_fopen_utf8(pick_file, "rb+");
+    assert(dated && nk_platform_set_file_write_time(dated, made) && fclose(dated) == 0);
     removal_test_path(pick_file, sizeof(pick_file), pick, "DATA.BIN", NULL, NULL);
     write_text_file(pick_file, "added bytes");
     assert(player_app_add_save(app, 0, pick, false, false, "20261104-100500", added, sizeof(added),
@@ -15243,6 +15246,13 @@ static void test_saves_back_up_restore_and_add(void) {
     assert(player_app_list_save_backups(app, 0, list, 8, &total) == 3u);
     assert(list[0].kind == PLAYER_SAVE_BACKUP_BEFORE_ADD);
     removal_test_path(savedata, sizeof(savedata), f.saves, "PSP", "SAVEDATA", NULL);
+    /* The added save keeps its date, which the game's list shows and sorts by (#5559). */
+    removal_test_path(pick_file, sizeof(pick_file), savedata, "SVB01883DATA00", "PARAM.SFO", NULL);
+    NkFileWriteTime added_time = {0};
+    dated = nk_platform_open_regular_file(pick_file);
+    assert(dated && nk_platform_file_write_time(dated, &added_time) && fclose(dated) == 0);
+    assert(added_time.seconds == made.seconds);
+    removal_test_path(pick_file, sizeof(pick_file), pick, "DATA.BIN", NULL, NULL);
     assert(saves_test_entries_named(savedata, ".") == 0u);
     /* A folder with no PARAM.SFO is not a save. */
     assert(remove(pick_file) == 0);

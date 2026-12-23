@@ -730,6 +730,9 @@ typedef struct {
 
 /* Last-write time of an open regular file, in Unix seconds and nanoseconds. */
 bool nk_platform_file_write_time(FILE *file, NkFileWriteTime *out);
+/* Gives an open file that last-write time. Call it after the last write to `file`, which would
+ * move the time again. False when the host or the file system does not take it. */
+bool nk_platform_set_file_write_time(FILE *file, NkFileWriteTime when);
 
 /* Open the file at `path` for reading in binary mode and, while the stream stays
  * open, keep other programs from changing it where the platform can. Windows:

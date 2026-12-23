@@ -1328,6 +1328,12 @@ bool nk_platform_file_write_time(FILE *file, NkFileWriteTime *out) {
     return true;
 }
 
+bool nk_platform_set_file_write_time(FILE *file, NkFileWriteTime when) {
+    const struct timespec times[2] = {
+        {0, UTIME_OMIT}, {(time_t)when.seconds, (long)when.nanoseconds}};
+    return file && fflush(file) == 0 && futimens(fileno(file), times) == 0;
+}
+
 FILE *nk_platform_open_read_deny_writes(const char *path, bool *opened_shared) {
     if (opened_shared) *opened_shared = false;
     if (!path || !*path) {
