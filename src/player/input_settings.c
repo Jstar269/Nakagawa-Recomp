@@ -987,6 +987,10 @@ bool input_settings_feed_capture_source(InputSettingsState *state, NkBindingSour
     return input_settings_assign_binding(state, c, source);
 }
 
+static bool source_is_guide(const NkBindingSource *source) {
+    return source->type == NK_BINDING_HOST_BUTTON && source->index == NK_HOST_BUTTON_GUIDE;
+}
+
 bool input_settings_assign_binding(InputSettingsState *state, int control_idx, NkBindingSource source) {
     char words[96];
     char left_with[96];
@@ -1007,7 +1011,7 @@ bool input_settings_assign_binding(InputSettingsState *state, int control_idx, N
         }
         /* The window takes Guide as the pause button and never hands it to the game
            (sdl3vk.c), so a PSP button bound to it would never fire. */
-        if (source.type == NK_BINDING_HOST_BUTTON && source.index == NK_HOST_BUTTON_GUIDE) {
+        if (source_is_guide(&source)) {
             snprintf(state->note, sizeof(state->note),
                      "That button opens the pause menu. Choose another one.");
             state->note_error = true;
@@ -1016,6 +1020,9 @@ bool input_settings_assign_binding(InputSettingsState *state, int control_idx, N
     }
     if (source.type != NK_BINDING_NONE && sources_equal(&bind->primary, &source)) return true;
     NkBindingSource previous = bind->primary;
+    /* A mapping saved before Guide was refused can hold it: it is dropped here, never
+       given to another button in a swap (#5417). */
+    if (source_is_guide(&previous)) previous = (NkBindingSource){ NK_BINDING_NONE, 0, 0 };
     if (source.type != NK_BINDING_NONE) {
         format_single_source(&source, state->pad_names, words, sizeof(words));
         for (int i = 0; i < INPUT_CONTROL_DIGITAL_COUNT; i++) {
