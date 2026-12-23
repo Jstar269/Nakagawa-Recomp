@@ -38772,6 +38772,12 @@ int main(int argc, char **argv) {
             assert(strcmp(s_app2->settings_result,
                           "Cover art cache cleared. Covers for every verified disc download "
                           "again now.") == 0);
+            /* #5663: where covers can't download, a refresh does not promise them. */
+            s_app2->cover_art_client = NK_COVER_ART_CLIENT_NONE;
+            player_app_refresh_cover_art_cache(s_app2);
+            assert(strcmp(s_app2->settings_result, "Cover art cache cleared.") == 0);
+            s_app2->cover_art_client = NK_COVER_ART_CLIENT_READY;
+            s_app2->cover_art_generation = 1u;
             /* #4313: a clear that fails part way asks for a new size, as the shared
                library cache's clear does, instead of keeping the old one on screen. */
             assert(nk_platform_mkdir_p(cover_dir));

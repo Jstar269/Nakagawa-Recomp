@@ -2376,6 +2376,7 @@ errors. Failures returned by the startup check worker go to the developer log.
 
 On Linux (Experimental until it has run on a real Linux desktop) the check and the download make the same
 requests to the same hosts through the system's libcurl, which the player loads when the first request is made
+or the Online and developer page opens, to tell whether covers can download
 (`libcurl.so.4`, or Debian's `libcurl-gnutls.so.4`). The player follows system library symlinks and
 loads the file only if it resolves to a standard system library directory. If either file is
 beside the executable, the player refuses the request before loading libcurl and asks you to remove the copy

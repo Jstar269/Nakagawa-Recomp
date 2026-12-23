@@ -9,6 +9,7 @@
 #include "../../ui/nk_ui_input.h"  /* NkUiPromptAction: the Controls page's binding glyphs */
 #include "../../core/nk_nickname.h" /* the nickname editor's default and cap (#2197) */
 #include "../../core/nk_platform.h" /* NkHostKind: the words a screen uses for the host */
+#include "../cover_art.h"
 #include "../package_builder.h"
 #include "../news.h"
 #include "ui_keyboard.h"             /* its on-screen keyboard */
@@ -1036,6 +1037,9 @@ typedef struct {
     /* Opt-in cover art (#2632): off by default, plus formatted cache size shown
        under Settings > Build tools and cache. */
     bool download_cover_art;
+    /* What stops covers from downloading here (#5663). With no HTTPS client in the build the row
+       shows only while stored On; a libcurl the player can fix is named in its sentence. */
+    NkCoverArtClient cover_art_client;
     const char *shared_cache_size;
     const char *tools_size;
     const char *cover_art_cache_size;

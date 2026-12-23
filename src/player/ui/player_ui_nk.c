@@ -1875,6 +1875,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         player_ui_local_play_fill(player, app, &model);
     }
     model.download_cover_art = app->settings.download_cover_art;
+    model.cover_art_client = app->cover_art_client;
     /* RetroAchievements (#1316) is on the Online and developer page. */
     model.achievements_enabled = app->settings.achievements_enabled;
     model.achievements_available = app->achievements_store_available;

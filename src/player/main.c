@@ -9981,6 +9981,10 @@ static void player_frame_requests(PlayerRun *run) {
     finish_disc_check_job(app, &run->disc_check_job);
     start_disc_check_job(app, &run->disc_check_job);
 
+    /* Both tell the player that covers download, so both need to know whether they can (#5663). */
+    if (app->active_view == VIEW_ONLINE_SETTINGS || app->request_cover_art_refresh) {
+        app->cover_art_client = nk_cover_art_client(player_ui_test_cover_art_transport());
+    }
     if (app->request_cover_art_refresh) {
         /* Refresh never waits on this thread: it cancels the running batch,
            hides cached covers, and deletes the cache on the first frame where

@@ -21,6 +21,20 @@ static PackageHttpOpen resolve_transport(PackageHttpOpen transport, void **conte
     return package_builder_native_transport();
 }
 
+NkCoverArtClient nk_cover_art_client_from(PackageHttpOpen transport, PackageHttpOpen native,
+                                          const char *refusal) {
+    if (transport) return NK_COVER_ART_CLIENT_READY;
+    if (!native) return NK_COVER_ART_CLIENT_NONE;
+    if (!refusal) return NK_COVER_ART_CLIENT_READY;
+    return strcmp(refusal, PACKAGE_HTTP_REFUSED_LOCAL_CURL) == 0
+               ? NK_COVER_ART_CLIENT_LOCAL_LIBCURL : NK_COVER_ART_CLIENT_NO_LIBCURL;
+}
+
+NkCoverArtClient nk_cover_art_client(PackageHttpOpen transport) {
+    return nk_cover_art_client_from(transport, package_builder_native_transport(),
+                                    transport ? NULL : package_http_native_refusal());
+}
+
 static bool is_libretro_replaced_char(char c) {
     return c == '&' || c == '*' || c == '/' || c == ':' || c == '<' ||
            c == '>' || c == '?' || c == '\\' || c == '|' || c == '"';

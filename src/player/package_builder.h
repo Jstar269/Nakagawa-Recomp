@@ -597,12 +597,17 @@ typedef struct {
 } PackageHttpOptions;
 
 /* The native HTTPS transport, redirects followed only within the allowed hosts: WinHTTP on
- * Windows, the system's libcurl on Linux (loaded at the first request, never at start; where
- * it is missing every request is refused with PACKAGE_HTTP_REFUSED_NO_CLIENT), NULL where
- * there is none (Android's is the player host's, built on package_http_open_following). Its
- * context is NULL or a PackageHttpOptions. A status other than 200 fails, and the response
- * then carries it in http_status. */
+ * Windows, the system's libcurl on Linux (loaded at the first request or the first
+ * package_http_native_refusal, never at start; where it is missing every request is refused
+ * with PACKAGE_HTTP_REFUSED_NO_CLIENT), NULL where there is none (Android's is the player
+ * host's, built on package_http_open_following). Its context is NULL or a PackageHttpOptions. A
+ * status other than 200 fails, and the response then carries it in http_status. */
 PackageHttpOpen package_builder_native_transport(void);
+
+/* Why the native transport can send nothing here: PACKAGE_HTTP_REFUSED_NO_CLIENT or
+ * PACKAGE_HTTP_REFUSED_LOCAL_CURL, or NULL when it can. A page asks before it offers a download.
+ * On Linux the first call loads libcurl as the first request would; that connects to nothing. */
+const char *package_http_native_refusal(void);
 
 /* One HTTPS request through the same native implementation used by the download
  * transport. The caller supplies an exact allowed-host set; redirects are refused, and

@@ -2155,6 +2155,17 @@ PackageHttpOpen package_builder_native_transport(void) {
     return k_native_open;
 }
 
+const char *package_http_native_refusal(void) {
+    if (!k_native_open) return PACKAGE_HTTP_REFUSED_NO_CLIENT;
+#if PACKAGE_HTTP_SYSTEM_CURL
+    bool sidecar;
+    if (!curl_system_api(&sidecar)) {
+        return sidecar ? PACKAGE_HTTP_REFUSED_LOCAL_CURL : PACKAGE_HTTP_REFUSED_NO_CLIENT;
+    }
+#endif
+    return NULL;
+}
+
 bool package_builder_native_transport_request(
     void *options, const char *url, const char *allowed_hosts,
     const char *method, const char *content_type,

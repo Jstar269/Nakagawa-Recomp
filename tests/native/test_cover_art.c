@@ -1167,6 +1167,38 @@ static void test_route_over_loopback(void) {
     printf("[COVER_ART_TEST] route_over_loopback: PASS\n");
 }
 
+static bool never_sent(void *context, const char *url, const char *allowed_hosts,
+                       PackageHttpResponse *response) {
+    (void)context; (void)url; (void)allowed_hosts; (void)response;
+    assert(!"asking whether covers can download sends nothing");
+    return false;
+}
+
+/* #5663: the page asks what a fetch would find before it promises covers. */
+static void test_client(void) {
+    const char *refusal = package_http_native_refusal();
+    NkCoverArtClient own = nk_cover_art_client(NULL);
+    assert(nk_cover_art_client_from(never_sent, NULL, PACKAGE_HTTP_REFUSED_NO_CLIENT) ==
+           NK_COVER_ART_CLIENT_READY);
+    assert(nk_cover_art_client_from(NULL, never_sent, NULL) == NK_COVER_ART_CLIENT_READY);
+    assert(nk_cover_art_client_from(NULL, NULL, PACKAGE_HTTP_REFUSED_NO_CLIENT) ==
+           NK_COVER_ART_CLIENT_NONE);
+    assert(nk_cover_art_client_from(NULL, never_sent, PACKAGE_HTTP_REFUSED_NO_CLIENT) ==
+           NK_COVER_ART_CLIENT_NO_LIBCURL);
+    assert(nk_cover_art_client_from(NULL, never_sent, PACKAGE_HTTP_REFUSED_LOCAL_CURL) ==
+           NK_COVER_ART_CLIENT_LOCAL_LIBCURL);
+    assert(nk_cover_art_client(never_sent) == NK_COVER_ART_CLIENT_READY);
+    if (package_builder_native_transport() == NULL) {
+        assert(refusal && own == NK_COVER_ART_CLIENT_NONE);
+    } else {
+        assert((refusal == NULL) == (own == NK_COVER_ART_CLIENT_READY));
+    }
+#if defined(__linux__) && !defined(__ANDROID__)
+    assert((refusal == NULL) == (package_http_curl_system() != NULL));
+#endif
+    printf("[COVER_ART_TEST] client: PASS\n");
+}
+
 /* Discs with no cover art this session are remembered by SHA-1 (any case). */
 static void test_session_misses(void) {
     NkCoverArtMisses *misses = (NkCoverArtMisses *)calloc(1u, sizeof(*misses));
@@ -1212,6 +1244,7 @@ int main(void) {
 
     test_sanitization_and_urls();
     test_png_validation_and_fetch();
+    test_client();
     test_redirect_refused();
     test_cache_lock_and_late_cancel();
     test_route_over_loopback();

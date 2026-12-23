@@ -53,6 +53,14 @@ typedef enum {
     NK_COVER_ART_REDIRECT_REFUSED   /* the response came from a host outside the allowlist */
 } NkCoverArtStatus;
 
+/* Whether this build and device can download covers at all, and what is missing when not. */
+typedef enum {
+    NK_COVER_ART_CLIENT_READY = 0,
+    NK_COVER_ART_CLIENT_NONE,           /* this build has no HTTPS client */
+    NK_COVER_ART_CLIENT_NO_LIBCURL,     /* Linux: the system's libcurl can't be used */
+    NK_COVER_ART_CLIENT_LOCAL_LIBCURL   /* Linux: a libcurl file is beside the executable */
+} NkCoverArtClient;
+
 typedef enum {
     NK_COVER_ART_SOURCE_NONE = 0,
     NK_COVER_ART_SOURCE_LIBRETRO,
@@ -157,6 +165,13 @@ NkCoverArtStatus nk_cover_art_fetch_for_disc(PackageHttpOpen transport, void *tr
                                              NkCoverArtSource *out_source);
 
 const char *nk_cover_art_status_name(NkCoverArtStatus status);
+
+/* What a fetch would find, sending nothing: `transport` as nk_cover_art_fetch_url takes it.
+   `native` and `refusal` are the player's own transport and why it can't send. */
+NkCoverArtClient nk_cover_art_client_from(PackageHttpOpen transport, PackageHttpOpen native,
+                                          const char *refusal);
+/* nk_cover_art_client_from with the player's native transport. */
+NkCoverArtClient nk_cover_art_client(PackageHttpOpen transport);
 
 #ifdef __cplusplus
 }

@@ -1592,6 +1592,9 @@ struct PlayerApp {
     /* Discs with no cover art found this session: a library sync resets
        cover_art_state, so these are not requested again until Refresh. */
     NkCoverArtMisses cover_art_misses;
+    /* What stops covers from downloading here, if anything (#5663). main.c looks it up while the
+       Online and developer page shows and before a Refresh. */
+    NkCoverArtClient cover_art_client;
     /* A request also invalidates an older result still on the worker. Empty
        labels mean the size is unknown, never zero. */
     bool measure_build_storage;

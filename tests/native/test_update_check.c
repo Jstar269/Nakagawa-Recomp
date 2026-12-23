@@ -4601,6 +4601,8 @@ int main(int argc, char **argv) {
         NkUpdateError error;
         /* Assert first so a regression that selects the real library cannot send a request. */
         assert(package_http_curl_system() == NULL);
+        assert(strcmp(package_http_native_refusal(),
+                      PACKAGE_HTTP_REFUSED_LOCAL_CURL) == 0);
         assert(!nk_update_check(NULL, NULL, NULL, "0.1.0", &result, &error));
         assert(strcmp(error.code, "UPDATE_TRANSPORT_MISSING") == 0);
         assert(strstr(error.title, "libcurl beside Nakagawa") != NULL);

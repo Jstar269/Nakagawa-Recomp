@@ -50,6 +50,17 @@ static const char *settings_online_play_name(const PlayerUiSettingsModel *model)
                                              : NK_UI_STR(SETTINGS_ONLINE_PLAY_DEVICE);
 }
 
+/* What Download cover art does, or why it can't here (#5663). */
+static const char *settings_cover_art_sentence(NkCoverArtClient client) {
+    switch (client) {
+    case NK_COVER_ART_CLIENT_NONE: return NK_UI_STR(SETTINGS_COVER_ART_STORED_ON);
+    case NK_COVER_ART_CLIENT_NO_LIBCURL: return NK_UI_STR(SETTINGS_COVER_ART_NO_LIBCURL);
+    case NK_COVER_ART_CLIENT_LOCAL_LIBCURL: return NK_UI_STR(SETTINGS_COVER_ART_LOCAL_LIBCURL);
+    case NK_COVER_ART_CLIENT_READY: break;
+    }
+    return NK_UI_STR(SETTINGS_COVER_ART_EXPLANATION);
+}
+
 /* Keep each size next to the action that changes it. An unfinished or
    incomplete measurement must never look like an empty folder. */
 /* A size line with its button at the right edge. `up` and `down` name where an up or a down move
@@ -3121,8 +3132,9 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             /* One button column for every row the page shows, so a sentence of any of them
                that would be cut makes them all stack. The Nickname button's value is clamped
                to half the column, so only its name counts for the column's width. */
-            static const char k_cover_art_sentence[] =
-                NK_UI_STR(SETTINGS_COVER_ART_EXPLANATION);
+            bool cover_art_row = model->cover_art_client != NK_COVER_ART_CLIENT_NONE ||
+                                 model->download_cover_art;
+            const char *cover_art_sentence = settings_cover_art_sentence(model->cover_art_client);
             /* Cheats (#2639): the user's own CWCheat file; the game marks a run that applies one. */
             static const char k_cheats_sentence[] =
                 NK_UI_STR(SETTINGS_CHEATS_EXPLANATION);
@@ -3145,9 +3157,11 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                             online_play_sentence};
             rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_LOCAL_PLAY),
                                             settings_on_off(model->local_play), local_play_sentence};
-            rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_DOWNLOAD_COVER_ART),
-                                            settings_on_off(model->download_cover_art),
-                                            k_cover_art_sentence};
+            if (cover_art_row) {
+                rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_DOWNLOAD_COVER_ART),
+                                                settings_on_off(model->download_cover_art),
+                                                cover_art_sentence};
+            }
             if (news_row) {
                 rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_SHOW_NEWS),
                                                 settings_on_off(model->online_news), ""};
@@ -3189,7 +3203,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_NICKNAME;
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY;
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE;
-            nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_COVER_ART;
+            if (cover_art_row) nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_COVER_ART;
             if (news_row) nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_NEWS;
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_CHEATS;
             if (model->achievements_available || model->achievements_enabled) {
@@ -3240,10 +3254,15 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_LOCAL_PLAY);
             }
             column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_COVER_ART);
-            if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_COVER_ART, SET_ID_TEXT + 0xB8u,
-                                  NK_UI_STR(SETTINGS_DOWNLOAD_COVER_ART), k_cover_art_sentence,
-                                  model->download_cover_art, inner - 32.0f, &column)) {
-                *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_COVER_ART);
+            if (cover_art_row) {
+                /* A reason with its fix is never cut: it gets the full row to wrap. */
+                WizardColumn covers = column;
+                if (model->cover_art_client != NK_COVER_ART_CLIENT_READY) covers.stacked = true;
+                if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_COVER_ART, SET_ID_TEXT + 0xB8u,
+                                      NK_UI_STR(SETTINGS_DOWNLOAD_COVER_ART), cover_art_sentence,
+                                      model->download_cover_art, inner - 32.0f, &covers)) {
+                    *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_COVER_ART);
+                }
             }
             column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_NEWS);
             if (news_row) {

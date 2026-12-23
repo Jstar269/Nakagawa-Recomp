@@ -524,6 +524,9 @@ static bool g_online_play_picker_off = false;
 /* Show news (#5061): a build with no news transport, and one where Show news is stored On. */
 static bool g_news_unavailable = false;
 static bool g_news_stored_on = false;
+/* Download cover art (#5663): what stops covers here, and the switch stored On. */
+static NkCoverArtClient g_cover_art_client = NK_COVER_ART_CLIENT_READY;
+static bool g_cover_art_stored_on = false;
 
 /* The check rows player_state.c gives a disc, in its words (#1302). */
 static const PlayerUiCheckRow k_disc_rows_ready[] = {
@@ -849,7 +852,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.discord_presence = which == FLOW_SETTINGS_ONLINE_DISCORD_ON;
     settings.news_available = !g_news_unavailable;
     settings.online_news = g_news_stored_on;
-    settings.download_cover_art = false;
+    settings.download_cover_art = g_cover_art_stored_on;
+    settings.cover_art_client = g_cover_art_client;
     settings.cheats = false;
     settings.shared_cache_size = g_storage_measuring ? NK_UI_STR(SETTINGS_MEASURING) : "42.5 MB";
     settings.tools_size = g_storage_measuring ? NK_UI_STR(SETTINGS_MEASURING) : "12.3 GB";
@@ -12313,6 +12317,77 @@ static void test_news_card(void) {
     }
 }
 
+/* #5663: Download cover art promises covers only where they can download. A build with no HTTPS
+   client (Android) does not offer it; stored On, the row stays so it can be turned off, and says
+   why it does nothing. On Linux a libcurl the player can put right keeps the row, with the reason
+   whole at the smallest window and the largest text. */
+static void test_cover_art_row_needs_a_client(void) {
+    static const struct {
+        NkCoverArtClient client;
+        const char *sentence;
+        const char *end;
+    } reasons[] = {
+        {NK_COVER_ART_CLIENT_NO_LIBCURL,
+         "Covers can't be downloaded: Nakagawa couldn't load this device's libcurl. Install it from "
+         "your system's packages, then restart Nakagawa.", "restart Nakagawa."},
+        {NK_COVER_ART_CLIENT_LOCAL_LIBCURL,
+         "Covers can't be downloaded: a libcurl file is beside the Nakagawa executable. Remove it, "
+         "then restart Nakagawa.", "restart Nakagawa."},
+        {NK_COVER_ART_CLIENT_NONE, "Covers can't be downloaded in this version.", "this version."},
+    };
+    static char dump[262144];
+    const int saved_text = g_flow_text_size_pct;
+    NkUi *ui = NULL;
+    g_cover_art_client = NK_COVER_ART_CLIENT_NONE;
+    CHECK(!flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 800, "DOWNLOAD COVER ART") &&
+              !flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 800, "thumbnails.libretro.com") &&
+              activate_flow_button(PLAYER_UI_ID_SETTINGS_COVER_ART, FLOW_SETTINGS_ONLINE).kind ==
+                  PLAYER_UI_ACTION_NONE &&
+              flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 800, "LOCAL PLAY: OFF"),
+          "a build with no HTTPS client hides the Download cover art row");
+    (void)flow_case_layout(FLOW_SETTINGS_ONLINE, 1280, 800, &ui);
+    CHECK(ui != NULL, "the Online page without the cover art row draws");
+    if (ui != NULL) {
+        for (int step = 0; step < 5; ++step) {
+            push_nav(ui, NK_UI_DIR_DOWN);
+            nk_ui_begin(ui, 0.0);
+            (void)draw_flow_case(ui, FLOW_SETTINGS_ONLINE);
+            (void)nk_ui_end(ui);
+        }
+        CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_SETTINGS_NEWS,
+              "Down from Local play goes to Show news when Download cover art is hidden");
+        nk_ui_destroy(ui);
+    }
+    g_cover_art_stored_on = true;
+    for (size_t i = 0u; i < sizeof(reasons) / sizeof(reasons[0]); ++i) {
+        g_cover_art_client = reasons[i].client;
+        ui = NULL;
+        CHECK(flow_case_layout(FLOW_SETTINGS_ONLINE, 1280, 800, &ui) != NULL && ui != NULL &&
+                  nk_ui_dump(ui, dump, sizeof(dump)) > 0u &&
+                  strstr(dump, "\"DOWNLOAD COVER ART: ON\"") != NULL &&
+                  dump_says(dump, reasons[i].sentence) &&
+                  strstr(dump, "thumbnails.libretro.com") == NULL,
+              "where covers can't download, the row says why and promises none");
+        if (ui != NULL) nk_ui_destroy(ui);
+        CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_SETTINGS_COVER_ART,
+                                                  FLOW_SETTINGS_ONLINE),
+                             PLAYER_UI_SETTINGS_TOGGLE_COVER_ART),
+              "that row can be turned off");
+        g_flow_text_size_pct = 150;
+        CHECK(flow_case_text_whole(FLOW_SETTINGS_ONLINE, 960, 540,
+                                   NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x000560u),
+                                   &reasons[i].end, 1u),
+              "at 960 x 540 with 150% text that reason is read to its end");
+        g_flow_text_size_pct = saved_text;
+    }
+    g_cover_art_stored_on = false;
+    g_cover_art_client = NK_COVER_ART_CLIENT_NO_LIBCURL;
+    CHECK(flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 800, "DOWNLOAD COVER ART: OFF") &&
+              flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 800, "libcurl"),
+          "with the switch Off, a libcurl to install still shows with its reason");
+    g_cover_art_client = NK_COVER_ART_CLIENT_READY;
+}
+
 /* #1139: in the Online play server picker and on the consent card nothing is cut, at the
    960 x 540 minimum and at 1280 x 720, at every text size: no run ends in an ellipsis, scrolled
    through to the end (flow_case_text_whole), and the picker shows every server's whole name and
@@ -22051,6 +22126,7 @@ int main(int argc, char **argv) {
     test_game_page_text_is_never_cut();
     test_online_play_text_is_never_cut();
     test_news_card();
+    test_cover_art_row_needs_a_client();
     test_build_cache_moved_tools_folder_is_whole();
     test_online_play_picker_rows();
     test_online_play_picker_cut_row_click();
