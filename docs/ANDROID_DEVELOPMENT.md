@@ -92,15 +92,28 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    If you use a custom `SR_MEMSTICK`, check that location instead.
    Android normally keeps the active saves under `saves/<DISC_ID>/PSP/SAVEDATA` inside the app's private data,
    not in `package-import`. **Back up saves** is a local backup inside the app, not a copy you can move to a PC.
-   There is no in-app save export, sync or **Open save folder** on Android. Do not clear app data or uninstall
-   to fix a package or update. Clearing app data erases the app’s saves and local backups; uninstalling can
-   erase them too. Keep the old installation if an update is refused. Android’s backup and device transfer
-   are configured to exclude these files.
+   To take a copy out, use **Copy to a folder** (next step). There is no sync or **Open save folder** on Android.
+   Do not clear app data or uninstall to fix a package or update. Clearing app data erases the app’s saves and
+   local backups; uninstalling can erase them too. If you must do either, copy each game's saves to a folder
+   first and check that the ZIP opens. Keep the old installation if an update is refused. Android’s backup and
+   device transfer are configured to exclude these files.
    - **The folder picker didn't open:** choose **Back** and try **Add a save** again. No save was added.
    - **Save not added:** choose **Back**, pick one accessible folder containing `PARAM.SFO`, and check
      that there is space to copy its files.
    - **The save was not added:** the folder was selected but the copy or validation failed. Read the message
      and keep the original. If it mentions a backup or a copy left aside, keep that too before trying again.
+8. **Copy a game's saves out.** Stop the game, open its **Saves** page, choose **Copy to a folder**, and pick
+   a place in Android's folder picker. Nakagawa makes one new folder there, named for the game, its disc ID, the
+   date and the time, and writes one ZIP file into it, the same ZIP **Back up saves** makes. It reads the file
+   back and compares it before it says that the copy is done. The saves in the app stay as they are.
+   - Trust the copy only when the page said **Copied and checked**. After **Stop**, an error, or if the app was
+     closed during the copy, the folder is not complete. Nakagawa deletes nothing outside the app, so delete
+     that folder yourself.
+   - Pick a place no other app writes to. If something else appears in the new folder, or a name changes,
+     Nakagawa stops and says so ([how](#copying-saves-out)).
+   - To use the copy, unpack the ZIP. It holds the save folders as they are on a Memory Stick, so on a PSP
+     its `PSP` folder goes to the top of the Memory Stick; keep a copy of any save there with the same name.
+     **Add a save**, on a PC or another Android device, takes one unpacked folder that contains `PARAM.SFO`.
 
 ## What runs where
 
@@ -1284,6 +1297,23 @@ already in progress, so closing the launcher detaches a worker still in such a c
 `DISC_IMPORT_FAILED` in the player log. If the provider returns, the worker rolls back its
 pending disc copy. If the process exits first, the next startup recovers it. A provider still
 holding the import lock can refuse another disc import until its call returns or the process exits.
+
+### Copying saves out
+
+**Saves > Copy to a folder** (#4495) writes the ZIP into the app's private cache first, with the refusals and
+the stick lock of **Back up saves** (`player_app_prepare_save_copy`), so a game that starts later cannot change
+it. `LauncherActivity.SaveCopy` then copies that file on a worker through the picked tree. It keeps no record,
+takes no lasting grant, and never deletes or replaces a document. The private ZIP is deleted when the copy ends,
+or by the next copy if the app was closed first.
+
+The storage framework has no way to create a document only if its name is free, or to keep other apps out
+(#4646), so the copy checks instead: the folder is new and lists empty; the provider returned exactly the names
+asked for; before writing and again at the end the folder lists that one document, by its ID, and nothing else;
+and its size and SHA-256 match what was written. Any difference ends the copy with a sentence on the page. What
+remains: an app that writes into the very document Nakagawa is writing can have its bytes overwritten, which
+the comparison reports, and nothing notices a change made after the last check.
+
+The checks run against documents in memory (`tools/test_android_build.py`). On a device this is `NOT_RUN`.
 
 ## Permissions (#5103)
 

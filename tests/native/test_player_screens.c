@@ -17406,13 +17406,24 @@ static void check_saves_folder(NkUi *ui, PlayerUiSavesModel saves) {
               "Saves describes local backups only when there are saves");
         CHECK((strstr(dump, "OPEN SAVE FOLDER") != NULL) == !android,
               "only desktop Saves cards show Open save folder");
+        /* A control that is new on the card takes a move from its second frame on. */
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_saves(ui, &saves);
+        (void)end_frame(ui);
         push_nav(ui, NK_UI_DIR_RIGHT);
         nk_ui_begin(ui, 0.0);
         (void)player_ui_screen_saves(ui, &saves);
         (void)end_frame(ui);
-        CHECK(nk_ui_focused(ui) == (android ? PLAYER_UI_ID_SAVES_BACK
-                                            : PLAYER_UI_ID_SAVES_OPEN_FOLDER),
-              "Right from Add goes straight to Back on Android and to the folder on desktop");
+        CHECK(nk_ui_focused(ui) == (!android          ? PLAYER_UI_ID_SAVES_OPEN_FOLDER
+                                    : saves.has_saves ? PLAYER_UI_ID_SAVES_COPY_OUT
+                                                      : PLAYER_UI_ID_SAVES_BACK),
+              "Right from Add goes to the folder on desktop and to Copy to a folder on Android, "
+              "past it when there is nothing to copy");
+        CHECK((strstr(dump, "COPY TO A FOLDER") != NULL) == android,
+              "only the Android Saves card offers Copy to a folder");
+        PlayerUiAction out = activate_saves_button(PLAYER_UI_ID_SAVES_COPY_OUT, &saves);
+        CHECK((saves_op(out) == PLAYER_UI_SAVES_COPY_OUT) == (android && saves.has_saves),
+              "Copy to a folder asks for a copy only when there are saves");
         PlayerUiAction open = activate_saves_button(PLAYER_UI_ID_SAVES_OPEN_FOLDER, &saves);
         CHECK((saves_op(open) == PLAYER_UI_SAVES_OPEN_FOLDER) == !android,
               "only desktop Saves cards can request a file manager");
@@ -17604,6 +17615,29 @@ static void test_saves_dialog(void) {
         saves.units_more = 0u;
         saves.units_note = NULL;
     }
+    /* #4495: a copy under way holds the card with only Stop, also when a game starts meanwhile. */
+    saves.ask = PLAYER_UI_SAVES_ASK_COPYING;
+    for (int running = 0; running < 2; ++running) {
+        saves.blocked = running ? "Stop the game first: it uses its save folder while it runs." : NULL;
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_saves(ui, &saves);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(dump_says(dump, NK_UI_EN_REMOVE_SAVES_COPYING) &&
+                  dump_says(dump, NK_UI_EN_REMOVE_SAVES_COPYING_NOTE) &&
+                  strstr(dump, "\"STOP\"") != NULL && strstr(dump, "\"REPLACE\"") == NULL &&
+                  strstr(dump, "BACK UP SAVES") == NULL,
+              "a copy under way shows what it does and one Stop button");
+        action = activate_saves_button(PLAYER_UI_ID_SAVES_CANCEL, &saves);
+        CHECK(saves_op(action) == PLAYER_UI_SAVES_CANCEL, "Stop ends the copy");
+        action = activate_saves_button(PLAYER_UI_ID_SAVES_CONFIRM, &saves);
+        CHECK(action.kind == PLAYER_UI_ACTION_NONE, "a copy under way has nothing to confirm");
+    }
+    saves.ask = PLAYER_UI_SAVES_ASK_NONE;
+    saves.host = NK_HOST_ANDROID;
+    action = activate_saves_button(PLAYER_UI_ID_SAVES_COPY_OUT, &saves);
+    CHECK(action.kind == PLAYER_UI_ACTION_NONE, "a running game keeps Copy to a folder off");
+    saves.host = NK_HOST_WINDOWS;
     saves.blocked = "Stop the game first: it uses its save folder while it runs.";
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_saves(ui, &saves);

@@ -14267,6 +14267,147 @@ static PlayerSavesResult player_saves_back_up_stick(PlayerApp *app, int game_ind
     return result;
 }
 
+/* "<title> <disc ID> 2026-12-23 14-05-09": only characters every provider and FAT keep, so the
+   provider has no reason to change the name (a change stops the copy). */
+static void player_save_copy_folder(const GameRecord *game, const char *stamp, char *out,
+                                    size_t out_size) {
+    char title[41];
+    size_t used = 0u;
+    for (const char *c = game->title_name; *c && used < sizeof(title) - 1u; ++c) {
+        bool keep = (*c >= '0' && *c <= '9') || (*c >= 'A' && *c <= 'Z') ||
+                    (*c >= 'a' && *c <= 'z') || *c == '-' || *c == '_';
+        if (keep) title[used++] = *c;
+        else if (used > 0u && title[used - 1u] != ' ') title[used++] = ' ';
+    }
+    while (used > 0u && title[used - 1u] == ' ') --used;
+    title[used] = '\0';
+    (void)snprintf(out, out_size, "%s%s%.16s %.4s-%.2s-%.2s %.2s-%.2s-%.2s", title,
+                   used > 0u ? " " : "", game->disc_id, stamp, stamp + 4, stamp + 6, stamp + 9,
+                   stamp + 11, stamp + 13);
+}
+
+PlayerSavesResult player_app_prepare_save_copy(PlayerApp *app, int game_index, const char *stamp,
+                                               PlayerSaveCopy *copy, char *error,
+                                               size_t error_size) {
+    static const char tail[] = "Nothing was copied.";
+    char cache[NK_MAX_PATH];
+    char folder[NK_MAX_PATH];
+    const char *code = NULL;
+    const char *blocker = player_app_saves_blocker(app, game_index);
+    const char **paths = NULL;
+    size_t count = 0u;
+    PlayerStick stick;
+    NkZipError zerr;
+    NkZipReader *check = NULL;
+    NkZipStatus status;
+    uint16_t dos_date = 0, dos_time = 0;
+    size_t entries = 0u;
+    uint64_t bytes = 0u;
+    if (error && error_size) error[0] = '\0';
+    memset(copy, 0, sizeof(*copy));
+    if (blocker) {
+        player_saves_error(error, error_size, "%s", blocker);
+        return PLAYER_SAVES_FAILED;
+    }
+    if (!player_saves_recover(error, error_size)) return PLAYER_SAVES_FAILED;
+    const GameRecord *game = &app->games[game_index];
+    int written = nk_platform_get_path(NK_PATH_CACHE, cache, sizeof(cache)) &&
+                          nk_platform_mkdir_p_private(cache)
+                      ? snprintf(copy->zip, sizeof(copy->zip), "%s%csave-copy.zip", cache,
+                                 nk_platform_path_separator())
+                      : -1;
+    if (!player_saves_stamp_ok(stamp) || written <= 0 || (size_t)written >= sizeof(copy->zip) ||
+        !player_app_save_folder(game, folder, sizeof(folder))) {
+        player_saves_error(error, error_size, "The copy could not be prepared. %s", tail);
+        return PLAYER_SAVES_FAILED;
+    }
+    player_save_copy_folder(game, stamp, copy->folder, sizeof(copy->folder));
+    (void)snprintf(copy->file, sizeof(copy->file), "%s-saves-%s.zip", game->disc_id, stamp);
+    player_saves_dos_time(stamp, &dos_date, &dos_time);
+    /* What a stopped run left there; a copy that still reads it keeps its open file. */
+    (void)nk_remove_utf8(copy->zip);
+    PlayerSavesPlace place = player_app_saves_place(&code);
+    if (place == PLAYER_SAVES_REFUSED) {
+        player_saves_place_refusal(place, code, tail, error, error_size);
+        return PLAYER_SAVES_FAILED;
+    }
+    if (place == PLAYER_SAVES_SHARED_STICK) {
+        if (!player_stick_open(app, app, game_index, true, &stick, tail, NULL, error, error_size)) {
+            return PLAYER_SAVES_FAILED;
+        }
+        count = stick.units.unit_count;
+        paths = count > 0u ? (const char **)calloc(count, sizeof(*paths)) : NULL;
+        for (size_t i = 0; paths && i < count; ++i) paths[i] = stick.units.units[i].path;
+        if (paths) {
+            status = nk_zip_write_paths(stick.paths.stick, paths, count, copy->zip, dos_date,
+                                        dos_time, &entries, &bytes, &zerr);
+        }
+        player_stick_close(&stick);
+        if (count == 0u) return PLAYER_SAVES_NOTHING;
+        if (!paths) {
+            player_saves_error(error, error_size, "There was not enough memory to copy the saves.");
+            return PLAYER_SAVES_FAILED;
+        }
+        free(paths);
+    } else {
+        if (!nk_platform_dir_exists(folder) || !player_saves_folder_has_entries(folder)) {
+            return PLAYER_SAVES_NOTHING;
+        }
+        status = nk_zip_write_folder(folder, copy->zip, dos_date, dos_time, &entries, &bytes, &zerr);
+    }
+    if (status == NK_ZIP_OK) status = nk_zip_reader_open_file(&check, copy->zip, &zerr);
+    if (status == NK_ZIP_OK) {
+        status = nk_zip_reader_verify(check, &zerr);
+        nk_zip_reader_close(check);
+    }
+    if (status != NK_ZIP_OK) {
+        (void)nk_remove_utf8(copy->zip);
+        player_saves_zip_error(error, error_size, "The saves could not be read.", &zerr);
+        return PLAYER_SAVES_FAILED;
+    }
+    copy->state = PLAYER_SAVE_COPY_ASKED;
+    return PLAYER_SAVES_DONE;
+}
+
+bool player_app_save_copy_text(const PlayerSaveCopyResult *result, char *out, size_t out_size) {
+    const char *folder = result->folder;
+    switch (result->end) {
+    case PLAYER_SAVE_COPY_DONE:
+        (void)snprintf(out, out_size, NK_UI_STR(ADAPTER_SAVES_COPY_DONE_FORMAT), folder);
+        return true;
+    case PLAYER_SAVE_COPY_CANCELLED:
+        out[0] = '\0';
+        break;
+    case PLAYER_SAVE_COPY_STOPPED:
+        (void)snprintf(out, out_size, NK_UI_STR(ADAPTER_SAVES_COPY_STOPPED_FORMAT), folder);
+        break;
+    case PLAYER_SAVE_COPY_BUSY:
+        (void)snprintf(out, out_size, "%s", NK_UI_STR(ADAPTER_SAVES_COPY_BUSY));
+        break;
+    case PLAYER_SAVE_COPY_NO_FOLDER:
+        (void)snprintf(out, out_size, "%s", NK_UI_STR(ADAPTER_SAVES_COPY_NO_FOLDER));
+        break;
+    case PLAYER_SAVE_COPY_RENAMED:
+        (void)snprintf(out, out_size, NK_UI_STR(ADAPTER_SAVES_COPY_RENAMED_FORMAT), folder);
+        break;
+    case PLAYER_SAVE_COPY_NOT_WRITTEN:
+        (void)snprintf(out, out_size, NK_UI_STR(ADAPTER_SAVES_COPY_NOT_WRITTEN_FORMAT), folder);
+        break;
+    case PLAYER_SAVE_COPY_NOT_CHECKED:
+        (void)snprintf(out, out_size, NK_UI_STR(ADAPTER_SAVES_COPY_NOT_CHECKED_FORMAT), folder);
+        break;
+    case PLAYER_SAVE_COPY_SHARED:
+        (void)snprintf(out, out_size, NK_UI_STR(ADAPTER_SAVES_COPY_SHARED_FORMAT), folder,
+                       result->other);
+        break;
+    case PLAYER_SAVE_COPY_UNAVAILABLE:
+    default:
+        (void)snprintf(out, out_size, "%s", NK_UI_STR(ADAPTER_SAVES_COPY_UNAVAILABLE));
+        break;
+    }
+    return false;
+}
+
 /* The automatic backup before Play on a READY stick (#3951): the title's units, as Back up on
    the Saves page takes them, read and archived under the stick lock, which is given back before
    the launch takes it for the game. Other games' saves on the stick are never in it, so only a

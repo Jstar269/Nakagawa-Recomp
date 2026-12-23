@@ -1173,6 +1173,28 @@ static void player_poll_save_tree(PlayerUiNk *ui, PlayerApp *app) {
     }
 }
 
+/* Copy to a folder (#4495): one step of the host's copy, which ends when its card goes away. */
+static void player_poll_save_copy(PlayerUiNk *ui, PlayerApp *app, bool running) {
+    PlayerSaveCopy *copy = &app->save_copy;
+    PlayerSaveCopyResult result;
+    char text[NK_MAX_PATH + 200];
+    if (copy->state == PLAYER_SAVE_COPY_IDLE) return;
+    const bool held = running && player_ui_nk_holds_save_copy(ui, app);
+    const PlayerSaveOperation operation =
+        !held || copy->state == PLAYER_SAVE_COPY_STOPPING ? PLAYER_SAVE_RELEASE
+        : copy->state == PLAYER_SAVE_COPY_ASKED           ? PLAYER_SAVE_OPEN
+                                                          : PLAYER_SAVE_POLL;
+    if (!player_host_save_copy(operation, copy, &result)) {
+        copy->state = PLAYER_SAVE_COPY_RUNNING;
+        return;
+    }
+    (void)nk_remove_utf8(copy->zip);
+    copy->state = PLAYER_SAVE_COPY_IDLE;
+    const bool done = player_app_save_copy_text(&result, text, sizeof(text));
+    if (text[0]) printf("[PLAYER] SAVE_COPY: %s\n", text);
+    if (held) player_ui_nk_save_copy_over(ui, text, done);
+}
+
 static void player_take_save_folder_pick(PlayerUiNk *ui, PlayerApp *app) {
     int state = SDL_GetAtomicInt(&s_save_pick.state);
     if (state == 0) return;
@@ -9907,6 +9929,7 @@ static void player_frame_requests(PlayerRun *run) {
         }
     }
     player_take_save_folder_pick(run->next_ui, app);
+    player_poll_save_copy(run->next_ui, app, run->running && !app->should_quit);
     if (app->android_export.request_apk_picker) {
         if (!player_ui_test_active(&run->ui_test)) {
             app->android_export.request_apk_picker = false;
@@ -10412,6 +10435,7 @@ static int player_shutdown(PlayerRun *run) {
     content_import_shutdown();
     android_file_shutdown();
     player_release_save_folder();
+    player_poll_save_copy(run->next_ui, app, false);
     player_app_finish_content_import(app, false);
     destroy_disc_check_job(&run->disc_check_job);
     if (run->storage.thread) {

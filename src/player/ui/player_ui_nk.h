@@ -282,6 +282,7 @@ typedef enum {
     PLAYER_UI_SAVES_OLDER,           /* the list's next, older backups */
     PLAYER_UI_SAVES_NEWER,           /* the list's newer backups */
     PLAYER_UI_SAVES_BRING_IN,        /* bring in the offered legacy save */
+    PLAYER_UI_SAVES_COPY_OUT,        /* Copy to a folder (Android) */
     PLAYER_UI_SAVES_RESTORE_BASE = 0x100 /* + the backup's row: Restore asks first */
 } PlayerUiSavesOp;
 
@@ -1556,6 +1557,7 @@ enum {
     PLAYER_UI_ID_SAVES_OLDER = 0x4427u,
     PLAYER_UI_ID_SAVES_NEWER = 0x4428u,
     PLAYER_UI_ID_SAVES_BRING_IN = 0x4429u,
+    PLAYER_UI_ID_SAVES_COPY_OUT = 0x442Au,
     PLAYER_UI_ID_SAVES_RESTORE_BASE = 0x4430u,      /* + the backup's row */
     PLAYER_UI_ID_STEAM_ADD = 0x4441u,
     PLAYER_UI_ID_STEAM_BACK = 0x4442u,
@@ -1945,7 +1947,8 @@ typedef enum {
     PLAYER_UI_SAVES_ASK_RESTORE,    /* Restore the backup in row ask_row? */
     PLAYER_UI_SAVES_ASK_REPLACE,    /* Replace the save named ask_name? */
     PLAYER_UI_SAVES_ASK_BRING_IN,   /* Bring in the older player's save? */
-    PLAYER_UI_SAVES_ASK_OTHER_NAME  /* Add the save ask_name, whose name is not this game's? */
+    PLAYER_UI_SAVES_ASK_OTHER_NAME, /* Add the save ask_name, whose name is not this game's? */
+    PLAYER_UI_SAVES_ASK_COPYING     /* Copy to a folder is under way: only Stop, which is CANCEL */
 } PlayerUiSavesAsk;
 
 /* On a READY shared stick the card lists the game's saves there, a few at a time. */
@@ -2252,6 +2255,10 @@ bool player_ui_nk_find_open(const PlayerUiNk *player);
 /* A pick belongs to the Saves card that opened it, through both Add questions. */
 bool player_ui_nk_holds_save_pick(const PlayerUiNk *player, const PlayerApp *app);
 void player_ui_nk_cancel_save_pick(PlayerUiNk *player, PlayerApp *app);
+/* A copy to a folder belongs to the Saves card that started it; save_copy_over gives that card
+   its result. */
+bool player_ui_nk_holds_save_copy(const PlayerUiNk *player, const PlayerApp *app);
+void player_ui_nk_save_copy_over(PlayerUiNk *player, const char *text, bool done);
 /* Where the player is in its screens, for a file picker's request to remember (0 with no
    launcher): it moves on every change of route. See player_app_pick_begin. */
 unsigned player_ui_nk_nav_serial(const PlayerUiNk *player);

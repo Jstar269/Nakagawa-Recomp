@@ -242,7 +242,8 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
     if (blocked) {
         nk_ui_text_role(ui, FLOW_ID_NOTICE, model->blocked, NK_UI_TYPE_BODY_S, theme->warning);
     }
-    if (model->ask != PLAYER_UI_SAVES_ASK_NONE && !blocked) {
+    const bool copying = model->ask == PLAYER_UI_SAVES_ASK_COPYING;
+    if (copying || (model->ask != PLAYER_UI_SAVES_ASK_NONE && !blocked)) {
         const char *confirm = NK_UI_STR(REMOVE_SAVES_REPLACE);
         const char *note = NK_UI_STR(REMOVE_SAVES_REPLACE_NOTE);
         uint32_t style = NK_UI_BUTTON_DANGER;
@@ -271,6 +272,9 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
             confirm = NK_UI_STR(REMOVE_SAVES_OTHER_NAME_ADD);
             note = NK_UI_STR(REMOVE_SAVES_OTHER_NAME_NOTE);
             style = NK_UI_BUTTON_PRIMARY;
+        } else if (copying) {
+            (void)snprintf(text, sizeof(text), "%s", NK_UI_STR(REMOVE_SAVES_COPYING));
+            note = NK_UI_STR(REMOVE_SAVES_COPYING_NOTE);
         } else {
             (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_REPLACE_FORMAT),
                            safe_text(model->ask_name, NK_UI_STR(REMOVE_SAVES_REPLACE_FALLBACK)));
@@ -279,11 +283,12 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
                         theme->paper);
         nk_ui_text_role(ui, FLOW_ID_DETAILS, note, NK_UI_TYPE_BODY_S, theme->muted);
         if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
-            if (nk_ui_button(ui, PLAYER_UI_ID_SAVES_CANCEL, NK_UI_STR(REMOVE_CANCEL), 0u)) {
+            if (nk_ui_button(ui, PLAYER_UI_ID_SAVES_CANCEL,
+                             copying ? NK_UI_STR(REMOVE_SAVES_COPY_STOP) : NK_UI_STR(REMOVE_CANCEL), 0u)) {
                 result = action(PLAYER_UI_ACTION_SAVES, model->title_index,
                                 (PlayerUiPrimaryAction)PLAYER_UI_SAVES_CANCEL);
             }
-            if (nk_ui_button(ui, PLAYER_UI_ID_SAVES_CONFIRM, confirm, style)) {
+            if (!copying && nk_ui_button(ui, PLAYER_UI_ID_SAVES_CONFIRM, confirm, style)) {
                 result = action(PLAYER_UI_ACTION_SAVES, model->title_index,
                                 (PlayerUiPrimaryAction)PLAYER_UI_SAVES_CONFIRM);
             }
@@ -324,8 +329,16 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
                 result = action(PLAYER_UI_ACTION_SAVES, model->title_index,
                                 (PlayerUiPrimaryAction)PLAYER_UI_SAVES_ADD);
             }
-            /* Android keeps saves in app-private storage. */
-            if (model->host != NK_HOST_ANDROID) {
+            /* Android keeps saves in app-private storage: a copy goes out instead (#4495). */
+            if (model->host == NK_HOST_ANDROID) {
+                const char *label = NK_UI_STR(REMOVE_SAVES_COPY_OUT);
+                uint32_t copy_out = model->has_saves && !blocked ? 0u : NK_UI_BUTTON_DISABLED;
+                nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, label, copy_out));
+                if (nk_ui_button(ui, PLAYER_UI_ID_SAVES_COPY_OUT, label, copy_out)) {
+                    result = action(PLAYER_UI_ACTION_SAVES, model->title_index,
+                                    (PlayerUiPrimaryAction)PLAYER_UI_SAVES_COPY_OUT);
+                }
+            } else {
                 const char *label = NK_UI_STR(REMOVE_SAVES_OPEN_FOLDER);
                 nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, label, 0u));
                 if (nk_ui_button(ui, PLAYER_UI_ID_SAVES_OPEN_FOLDER, label, 0u)) {

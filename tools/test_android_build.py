@@ -735,6 +735,192 @@ _SAVE_TREE_PROBE = r"""
 }
 """
 
+_SAVE_COPY_PROBE = r"""
+    /** Documents in memory, with opaque IDs and what can go wrong between two of the copy's calls. */
+    static final class Folder implements SaveCopy.Target {
+        final String mode;
+        final SaveCopy copy;
+        final java.util.Map<String, SaveTree.Entry> docs = new java.util.LinkedHashMap<>();
+        final java.util.Map<String, String> parents = new java.util.HashMap<>();
+        final java.util.Map<String, byte[]> bytes = new java.util.HashMap<>();
+        final java.util.concurrent.CountDownLatch writing = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch closed = new java.util.concurrent.CountDownLatch(1);
+        String made, zip;
+        int next, listings;
+
+        Folder(String mode, SaveCopy copy) {
+            this.mode = mode;
+            this.copy = copy;
+            put("root", "", "Backups", true, null);
+            put("photo", "root", "photo.jpg", false, new byte[]{7});
+            if (mode.equals("taken")) {
+                put("old", "root", "GAME one", true, null);
+                put("old2", "root", "game ONE-2", true, null);
+            }
+        }
+        void put(String id, String parent, String name, boolean directory, byte[] data) {
+            parents.put(id, parent);
+            docs.put(id, new SaveTree.Entry(id, name, directory, directory ? -1 : 0, 0));
+            if (data != null) bytes.put(id, data);
+        }
+        /** Another app writes into the new folder. */
+        void intrude(String name) { put("other", made, name, false, new byte[]{9, 9, 9}); }
+        SaveTree.Entry look(String id) throws IOException {
+            SaveTree.Entry e = docs.get(id);
+            if (e == null) throw new IOException("gone");
+            long size = e.directory || mode.equals("sizeless") ? -1 : bytes.get(id).length;
+            if (mode.equals("size") && id.equals(zip) && size > 0) size++;
+            return new SaveTree.Entry(id, e.name, e.directory, size, 0);
+        }
+        public SaveTree.Entry root() throws IOException {
+            if (mode.equals("noroot")) throw new SecurityException("grant is gone");
+            return look("root");
+        }
+        public void children(String id, SaveTree.Visitor visitor) throws IOException {
+            if (id.equals(made)) {
+                listings++;
+                if (mode.equals("before") && listings == 1) intrude("theirs.txt");
+                if (mode.equals("after") && listings == 3) intrude("theirs.txt");
+                if (mode.equals("nameless") && listings == 3) intrude(null);
+                if (mode.equals("swapped") && listings == 3) {
+                    docs.remove(zip);
+                    intrude("GAME.zip");
+                }
+                if (mode.equals("vanished") && listings == 3) docs.remove(zip);
+            }
+            for (String child : new java.util.ArrayList<>(docs.keySet())) {
+                if (parents.get(child).equals(id)) visitor.visit(look(child));
+            }
+        }
+        public SaveTree.Entry create(String parent, String name, boolean directory) throws IOException {
+            if (mode.equals("readonly")) throw new IOException("read-only");
+            String id = "opaque:" + ++next;
+            if (directory) {
+                made = id;
+                if (mode.equals("renamed")) name += " (1)";
+                if (mode.equals("stopfolder")) copy.stop();
+            } else {
+                zip = id;
+                if (mode.equals("nofile")) throw new IllegalArgumentException("bad name");
+                if (mode.equals("samename")) {  // the provider keeps the other file and renames ours
+                    intrude(name);
+                    name = "GAME (1).zip";
+                }
+                if (mode.equals("refused")) name = name.replace('.', '_');
+            }
+            put(id, parent, name, directory, directory ? null
+                    : mode.equals("existing") ? new byte[]{5, 5} : new byte[0]);
+            return look(id);
+        }
+        public OutputStream write(String id) throws IOException {
+            assert id.equals(zip) : "wrote to a document this run did not make";
+            return new java.io.ByteArrayOutputStream() {
+                public void write(byte[] b, int off, int n) {
+                    super.write(b, off, n);
+                    if (mode.equals("stopwrite")) copy.stop();
+                    if (mode.equals("block")) {
+                        writing.countDown();
+                        try {
+                            assert closed.await(5, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            throw new AssertionError(e);
+                        }
+                    }
+                }
+                public void close() throws IOException {
+                    if (mode.equals("block")) closed.countDown();
+                    byte[] all = toByteArray();
+                    if (mode.equals("full")) {
+                        bytes.put(id, java.util.Arrays.copyOf(all, all.length / 2));
+                        throw new IOException("ENOSPC");
+                    }
+                    if (mode.equals("cut")) all = java.util.Arrays.copyOf(all, all.length - 1);
+                    if (mode.equals("tail")) all = java.util.Arrays.copyOf(all, all.length + 1);
+                    if (mode.equals("mixed")) all[0] ^= 1;  // another writer in our document
+                    bytes.put(id, all);
+                }
+            };
+        }
+        public SaveTree.OpenFile open(String id) throws IOException {
+            if (mode.equals("removed")) throw new java.io.FileNotFoundException("card out");
+            return new SaveTree.OpenFile(new java.io.ByteArrayInputStream(bytes.get(id)), -1);
+        }
+    }
+
+    static String[] run(String mode, File source, byte[] original) throws Exception {
+        SaveCopy copy = new SaveCopy();
+        Folder folder = new Folder(mode, copy);
+        copy.run(folder, source, "GAME one", "GAME.zip");
+        assert java.util.Arrays.equals(Files.readAllBytes(source.toPath()), original) : mode;
+        assert folder.docs.containsKey("photo") && folder.bytes.get("photo")[0] == 7 : mode;
+        if (folder.docs.containsKey("other")) {
+            assert java.util.Arrays.equals(folder.bytes.get("other"), new byte[]{9, 9, 9}) : mode;
+        }
+        if (mode.equals("existing")) {
+            assert java.util.Arrays.equals(folder.bytes.get(folder.zip), new byte[]{5, 5});
+        }
+        String[] result = copy.poll();
+        assert result != null && copy.stop() == result : mode;  // the first result stays
+        if (result[0].equals("done")) {
+            assert java.util.Arrays.equals(folder.bytes.get(folder.zip), original) : mode;
+        }
+        if (mode.equals("stopfolder")) assert folder.zip == null : "made a file after Stop";
+        return result;
+    }
+
+    public static void main(String[] args) throws Exception {
+        File source = new File(args[0], "private.zip");
+        byte[] original = new byte[200000];
+        new java.util.Random(4495).nextBytes(original);
+        String one = "GAME one";
+        String[][] cases = {
+            {"ok", "done", one, null}, {"sizeless", "done", one, null},
+            {"taken", "done", one + "-3", null},
+            {"noroot", "folder", null, null}, {"readonly", "folder", one, null},
+            {"renamed", "name", one + " (1)", null}, {"refused", "name", one, null},
+            {"nofile", "write", one, null}, {"full", "write", one, null},
+            {"cut", "compare", one, null}, {"tail", "compare", one, null},
+            {"mixed", "compare", one, null}, {"size", "compare", one, null},
+            {"removed", "compare", one, null}, {"vanished", "compare", one, null},
+            {"before", "other", one, "theirs.txt"}, {"after", "other", one, "theirs.txt"},
+            {"samename", "other", one, "GAME.zip"}, {"swapped", "other", one, "GAME.zip"},
+            {"existing", "other", one, "GAME.zip"}, {"nameless", "other", one, null},
+            {"stopfolder", "stopped", one, null}, {"stopwrite", "stopped", one, null},
+        };
+        for (String[] c : cases) {
+            Files.write(source.toPath(), original);
+            String[] result = run(c[0], source, original);
+            assert java.util.Arrays.equals(result, java.util.Arrays.copyOfRange(c, 1, 4))
+                    : c[0] + ": " + java.util.Arrays.toString(result);
+        }
+        byte[] empty = new byte[0];
+        Files.write(source.toPath(), empty);
+        assert run("ok", source, empty)[0].equals("done");
+        // Stop before a folder was picked: nothing was made, and nothing is made later.
+        Files.write(source.toPath(), original);
+        SaveCopy early = new SaveCopy();
+        assert early.stop()[0].equals("cancelled");
+        Folder untouched = new Folder("ok", early);
+        early.run(untouched, source, one, "GAME.zip");
+        assert untouched.made == null && early.poll()[0].equals("cancelled");
+        // Stop answers at once while the provider's write blocks, and closing the stream frees it.
+        SaveCopy stuck = new SaveCopy();
+        Folder slow = new Folder("block", stuck);
+        Thread worker = new Thread(() -> stuck.run(slow, source, one, "GAME.zip"));
+        worker.start();
+        assert slow.writing.await(5, TimeUnit.SECONDS);
+        assert stuck.poll() == null;
+        String[] stopped = stuck.stop();
+        assert stopped[0].equals("stopped") && stopped[1].equals(one);
+        stuck.closeStream();
+        worker.join(5000);
+        assert !worker.isAlive() && stuck.poll() == stopped;
+        assert SaveCopy.shown(null).isEmpty() && SaveCopy.shown("a\nb\u0000").equals("a b ");
+        assert SaveCopy.shown("\uD83D\uDE00".repeat(100)).equals("\uD83D\uDE00".repeat(80));
+    }
+}
+"""
+
 
 class AndroidAppContractTests(unittest.TestCase):
     # SDL calls that enter Java on Android (SDL3's src/core/android/SDL_android.c): event pumping
@@ -1522,6 +1708,32 @@ class AndroidAppContractTests(unittest.TestCase):
             source.write_text(probe, encoding="utf-8")
             subprocess.run([javac, "-encoding", "UTF-8", str(source)], check=True, timeout=90)
             subprocess.run([java, "-ea", "-cp", directory, "SaveProbe", directory],
+                           check=True, timeout=60)
+
+    def test_save_copy_never_touches_what_it_did_not_make(self) -> None:
+        """#4495, #4646: run the launcher's own Copy to a folder worker against documents in memory,
+        with a second writer in the new folder, a full, slow or removed provider, and Stop."""
+        home = os.environ.get("JAVA_HOME", "")
+        javac = shutil.which("javac") or (shutil.which("javac", path=str(Path(home) / "bin")) if home else None)
+        if not javac:
+            self.skipTest("a JDK (javac) is required")
+        java = shutil.which("java", path=str(Path(javac).parent)) or shutil.which("java")
+        assert java
+        launcher = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
+                    ).read_text(encoding="utf-8")
+        imports = re.findall(r"^import java\..*?;", launcher, re.MULTILINE)
+        workers = ""
+        for name in ("SaveTree", "SaveCopy"):
+            start = launcher.index(f"    static final class {name} {{")
+            workers += launcher[start:launcher.index("\n    }", start) + 6] + "\n"
+        self.assertNotIn("deleteDocument", launcher)
+        self.assertNotIn('"wt"', launcher.replace('/** Not "wt":', ""))
+        probe = "\n".join(imports) + "\nclass CopyProbe {\n" + workers + _SAVE_COPY_PROBE
+        with tempfile.TemporaryDirectory(prefix="save-copy-") as directory:
+            source = Path(directory) / "CopyProbe.java"
+            source.write_text(probe, encoding="utf-8")
+            subprocess.run([javac, "-encoding", "UTF-8", str(source)], check=True, timeout=90)
+            subprocess.run([java, "-ea", "-cp", directory, "CopyProbe", directory],
                            check=True, timeout=60)
 
     def test_document_import_uses_the_provider_size_and_bounded_shutdown(self) -> None:

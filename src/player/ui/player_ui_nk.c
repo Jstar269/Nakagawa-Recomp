@@ -3690,6 +3690,39 @@ static void player_ui_saves_bring_in(PlayerUiNk *player, PlayerApp *app, int ind
             player->saves_status);
 }
 
+bool player_ui_nk_holds_save_copy(const PlayerUiNk *player, const PlayerApp *app) {
+    return player && nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_SAVES &&
+           player->saves_ask == PLAYER_UI_SAVES_ASK_COPYING &&
+           player_app_resolve_game(app, &player->title_game) >= 0;
+}
+
+void player_ui_nk_save_copy_over(PlayerUiNk *player, const char *text, bool done) {
+    player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
+    player->saves_focus = PLAYER_UI_ID_SAVES_COPY_OUT;
+    player_ui_saves_status(player, done ? PLAYER_UI_NOTE_DONE
+                                 : text[0] ? PLAYER_UI_NOTE_WARNING : PLAYER_UI_NOTE_NEUTRAL, text);
+}
+
+static void player_ui_saves_copy_out(PlayerUiNk *player, PlayerApp *app, int index) {
+    char stamp[24];
+    char error[NK_MAX_PATH + 160];
+    PlayerSavesResult result;
+    /* The copy before this one is over for this page, but main.c has not taken its end yet. */
+    if (app->save_copy.state != PLAYER_SAVE_COPY_IDLE) return;
+    player_app_save_stamp_now(stamp, sizeof(stamp));
+    result = player_app_prepare_save_copy(app, index, stamp, &app->save_copy, error, sizeof(error));
+    if (result == PLAYER_SAVES_DONE) {
+        player->saves_ask = PLAYER_UI_SAVES_ASK_COPYING;
+        player->saves_focus = PLAYER_UI_ID_SAVES_CANCEL;
+        player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
+    } else if (result == PLAYER_SAVES_NOTHING) {
+        player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, NK_UI_STR(ADAPTER_SAVES_NONE_TO_COPY));
+    } else {
+        player_ui_saves_status(player, PLAYER_UI_NOTE_WARNING,
+                               error[0] ? error : NK_UI_STR(ADAPTER_SAVES_COPY_ERROR));
+    }
+}
+
 static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, unsigned op,
                                PlayerUiAction *out_action) {
     char stamp[24];
@@ -3719,8 +3752,13 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
         player_ui_saves_reload(player, app, index);
         player->saves_focus = player->saves_first > 0u ? PLAYER_UI_ID_SAVES_NEWER
                                                        : PLAYER_UI_ID_SAVES_OLDER;
+    } else if (player->saves_ask == PLAYER_UI_SAVES_ASK_COPYING) {
+        /* Stop: main.c ends the copy and gives the card its result. */
+        app->save_copy.state = PLAYER_SAVE_COPY_STOPPING;
     } else if (blocked) {
         player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
+    } else if (op == PLAYER_UI_SAVES_COPY_OUT) {
+        player_ui_saves_copy_out(player, app, index);
     } else if (op == PLAYER_UI_SAVES_BACK_UP) {
         player_app_save_stamp_now(stamp, sizeof(stamp));
         result = player_app_back_up_saves(app, index, stamp, PLAYER_SAVE_BACKUP_MANUAL, path,
@@ -6786,7 +6824,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         } else {
             PlayerUiSavesModel model;
             const char *blocked = player_app_saves_blocker(app, index);
-            if (blocked != NULL) player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
+            /* A copy under way reads its own private ZIP, so a game that starts leaves it be. */
+            if (blocked != NULL && player->saves_ask != PLAYER_UI_SAVES_ASK_COPYING)
+                player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
             if (player->saves_focus != 0u) {
                 nk_ui_focus(player->ui, player->saves_focus);
                 player->saves_focus = 0u;

@@ -55,6 +55,40 @@ typedef struct {
 } PlayerOlderSave;
 
 
+/* Saves > Copy to a folder on Android (#4495): one private ZIP on its way into one new folder. */
+typedef enum {
+    PLAYER_SAVE_COPY_IDLE = 0,
+    PLAYER_SAVE_COPY_ASKED,     /* prepared; the host is to open its folder picker */
+    PLAYER_SAVE_COPY_RUNNING,
+    PLAYER_SAVE_COPY_STOPPING   /* the user chose Stop */
+} PlayerSaveCopyState;
+
+typedef struct {
+    PlayerSaveCopyState state;
+    char zip[NK_MAX_PATH];      /* the private ZIP, deleted when the copy ends */
+    char folder[96];            /* ASCII letters, digits, spaces, '-' and '_' only */
+    char file[NK_MAX_DISC_ID_LEN + 32]; /* the name Back up gives, so Restore can list it */
+} PlayerSaveCopy;
+
+typedef enum {
+    PLAYER_SAVE_COPY_DONE = 0,
+    PLAYER_SAVE_COPY_CANCELLED,     /* nothing was made */
+    PLAYER_SAVE_COPY_STOPPED,
+    PLAYER_SAVE_COPY_UNAVAILABLE,   /* the picker did not open */
+    PLAYER_SAVE_COPY_BUSY,          /* earlier copies still wait for their providers */
+    PLAYER_SAVE_COPY_NO_FOLDER,     /* no folder could be made */
+    PLAYER_SAVE_COPY_RENAMED,       /* the provider gave another name */
+    PLAYER_SAVE_COPY_NOT_WRITTEN,
+    PLAYER_SAVE_COPY_NOT_CHECKED,   /* the bytes did not read back, or read back differently */
+    PLAYER_SAVE_COPY_SHARED         /* `other`, not made by this copy, is in the folder (#4646) */
+} PlayerSaveCopyEnd;
+
+typedef struct {
+    PlayerSaveCopyEnd end;
+    char folder[324];           /* the new folder's name as the provider gave it, UTF-8 */
+    char other[324];
+} PlayerSaveCopyResult;
+
 #define MAX_LIBRARY_GAMES NK_MAX_GAMES
 #define MAX_TITLE_LEN NK_MAX_TITLE_LEN
 #define MAX_PATH_LEN NK_MAX_PATH
@@ -1487,6 +1521,8 @@ struct PlayerApp {
        main.c opens it, and the folder picked waits in saves_picked (saves_pick_ready) until
        the Saves dialog takes it. A cancelled dialog leaves nothing. */
     bool request_save_folder_picker;
+    /* Saves > Copy to a folder (#4495): the UI asks and stops, main.c drives the host's copy. */
+    PlayerSaveCopy save_copy;
     /* A title's Enhanced page asks for the host folder dialog to choose its texture pack
        (player_app_begin_texpack_pick); main.c opens it and hands the folder to
        player_app_take_texpack_pick. texpack_pick_disc is the game the dialog was opened for, so
@@ -2103,6 +2139,14 @@ PlayerSavesResult player_app_back_up_saves(PlayerApp *app, int game_index, const
                                            PlayerSaveBackupKind kind, char *out_path,
                                            size_t out_path_size, char *error,
                                            size_t error_size);
+/* Copy to a folder (#4495): puts the ZIP Back up saves would make, read and locked as Back up
+ * reads and locks the saves, into the private cache as copy->zip, and names the folder and the
+ * file the host is to make. The title's backups are not touched. NOTHING as for Back up. */
+PlayerSavesResult player_app_prepare_save_copy(PlayerApp *app, int game_index, const char *stamp,
+                                               PlayerSaveCopy *copy, char *error,
+                                               size_t error_size);
+/* The Saves page's sentence for the end of a copy; empty for CANCELLED. True for DONE. */
+bool player_app_save_copy_text(const PlayerSaveCopyResult *result, char *out, size_t out_size);
 /* The title's backups, newest first: up to `cap` in out, and the number found in *out_total.
  * Files in the folder that are not named as backups are not listed. */
 size_t player_app_list_save_backups(const PlayerApp *app, int game_index, PlayerSaveBackup *out,

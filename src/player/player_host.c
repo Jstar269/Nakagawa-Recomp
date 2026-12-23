@@ -398,6 +398,64 @@ static jmethodID player_host_launcher_method(JNIEnv *env, jint capacity, const c
 }
 #endif
 
+#if defined(__ANDROID__)
+static jbyteArray player_host_bytes(JNIEnv *env, const char *text) {
+    const jsize length = (jsize)strlen(text);
+    jbyteArray bytes = (*env)->NewByteArray(env, length);
+    if (bytes) (*env)->SetByteArrayRegion(env, bytes, 0, length, (const jbyte *)text);
+    return bytes;
+}
+#endif
+
+bool player_host_save_copy(PlayerSaveOperation operation, const PlayerSaveCopy *copy,
+                           PlayerSaveCopyResult *result) {
+    memset(result, 0, sizeof(*result));
+    result->end = PLAYER_SAVE_COPY_UNAVAILABLE;
+#if defined(__ANDROID__)
+    /* LauncherActivity.SaveCopy's words; "folder", "write" and "compare" are the step it failed in. */
+    static const struct { const char *word; PlayerSaveCopyEnd end; } ends[] = {
+        {"done", PLAYER_SAVE_COPY_DONE}, {"cancelled", PLAYER_SAVE_COPY_CANCELLED},
+        {"stopped", PLAYER_SAVE_COPY_STOPPED}, {"unavailable", PLAYER_SAVE_COPY_UNAVAILABLE},
+        {"busy", PLAYER_SAVE_COPY_BUSY}, {"folder", PLAYER_SAVE_COPY_NO_FOLDER},
+        {"name", PLAYER_SAVE_COPY_RENAMED}, {"write", PLAYER_SAVE_COPY_NOT_WRITTEN},
+        {"compare", PLAYER_SAVE_COPY_NOT_CHECKED}, {"other", PLAYER_SAVE_COPY_SHARED},
+    };
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject activity = NULL;
+    jmethodID method = player_host_launcher_method(env, 12, "copySave", "(I[B[B[B)[[B", &activity);
+    if (!method) return true;
+    jbyteArray zip = NULL, folder = NULL, file = NULL;
+    bool over = true;
+    if (operation == PLAYER_SAVE_OPEN) {
+        zip = player_host_bytes(env, copy->zip);
+        folder = zip ? player_host_bytes(env, copy->folder) : NULL;
+        file = folder ? player_host_bytes(env, copy->file) : NULL;
+    }
+    if (operation != PLAYER_SAVE_OPEN || file) {
+        jobjectArray answer = (jobjectArray)(*env)->CallObjectMethod(env, activity, method,
+                                                                    (jint)operation, zip, folder, file);
+        if (!(*env)->ExceptionCheck(env)) {
+            char *words[3] = {NULL, NULL, NULL};
+            over = answer != NULL;
+            for (jsize i = 0; answer && i < 3; ++i) words[i] = player_host_metadata_text(env, answer, i);
+            for (size_t i = 0; words[0] && i < sizeof(ends) / sizeof(ends[0]); ++i) {
+                if (strcmp(words[0], ends[i].word) == 0) result->end = ends[i].end;
+            }
+            if (words[1]) (void)snprintf(result->folder, sizeof(result->folder), "%s", words[1]);
+            if (words[2]) (void)snprintf(result->other, sizeof(result->other), "%s", words[2]);
+            for (size_t i = 0; i < 3u; ++i) free(words[i]);
+        }
+    }
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*env)->PopLocalFrame(env, NULL);
+    return over;
+#else
+    (void)operation;
+    (void)copy;
+    return true;
+#endif
+}
+
 void player_host_build_state(bool running, const char *title, int percent, int process_id) {
 #if defined(__ANDROID__)
     /* The title goes as UTF-8 bytes: a disc's title need not be valid modified UTF-8, which

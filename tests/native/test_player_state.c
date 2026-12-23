@@ -16068,6 +16068,119 @@ static void test_saves_on_a_ready_shared_stick(void) {
 
 /* #3511: another game's own save stays even when there are no shared or unclaimed
    saves to report. Use a separate title for each case so its backups start empty. */
+/* #4495: Copy to a folder prepares the ZIP Back up saves would make, outside the title's backups,
+   under the same refusals and lock, and changes no save. */
+static void test_saves_prepare_a_copy_out(void) {
+    RemovalFixture f;
+    StickFixture s;
+    PlayerApp *app;
+    PlayerSaveCopy copy;
+    PlayerSaveCopy next;
+    NkFileLock lock;
+    size_t total = 0u;
+    char error[NK_MAX_PATH * 2 + 512];
+    char backups[NK_MAX_PATH];
+    char data_bin[NK_MAX_PATH * 3];
+    char relative[96];
+    removal_fixture_make(&f, "SVC04495");
+    app = removal_test_app(&f, "SVC04495");
+    saves_test_make_save(f.saves, "copied bytes");
+    stick_test_file(f.saves, "PSP/SAVEDATA/SVB01883DATA00/EMPTY.BIN", "");
+    snprintf(app->games[0].title_name, sizeof(app->games[0].title_name), "%s",
+             "../Pok\xC3\xA9: \"Test\" / Two?");
+    assert(player_app_save_backup_folder(&app->games[0], backups, sizeof(backups)));
+    assert(player_app_prepare_save_copy(app, 0, "20261223-140509", &copy, error, sizeof(error)) ==
+           PLAYER_SAVES_DONE);
+    assert(copy.state == PLAYER_SAVE_COPY_ASKED && error[0] == '\0');
+    assert(strcmp(copy.folder, "Pok Test Two SVC04495 2026-12-23 14-05-09") == 0);
+    assert(strcmp(copy.file, "SVC04495-saves-20261223-140509.zip") == 0);
+    assert(native_test_path_within(copy.zip, native_test_get_root()));
+    assert(!native_test_path_within(copy.zip, backups) &&
+           !native_test_path_within(copy.zip, f.saves_root));
+    assert(saves_test_zip_names_under(copy.zip, f.saves) == 7u);
+    assert(stick_test_zip_text(copy.zip, "PSP/SAVEDATA/SVB01883DATA00/DATA.BIN", "copied bytes"));
+    /* Nothing of the app's own is new: no backup, no folder for one, and the save as it was. */
+    assert(player_app_list_save_backups(app, 0, NULL, 0u, &total) == 0u && total == 0u);
+    assert(nk_platform_path_missing(backups));
+    snprintf(relative, sizeof(relative), "PSP/SAVEDATA/SVB01883DATA00/DATA.BIN");
+    stick_test_path(data_bin, sizeof(data_bin), f.saves, relative);
+    assert(saves_test_has_text(data_bin, "copied bytes"));
+
+    /* A name with nothing a provider keeps, or a long one, still names the game by its disc ID. */
+    snprintf(app->games[0].title_name, sizeof(app->games[0].title_name), "%s", "\xE3\x81\xBF");
+    write_text_file(data_bin, "later bytes");
+    assert(player_app_prepare_save_copy(app, 0, "20261223-140510", &next, error, sizeof(error)) ==
+           PLAYER_SAVES_DONE);
+    assert(strcmp(next.folder, "SVC04495 2026-12-23 14-05-10") == 0);
+    assert(strcmp(next.zip, copy.zip) == 0); /* one private ZIP, whatever a stopped run left */
+    assert(stick_test_zip_text(next.zip, "PSP/SAVEDATA/SVB01883DATA00/DATA.BIN", "later bytes"));
+    memset(app->games[0].title_name, 'W', sizeof(app->games[0].title_name) - 1u);
+    app->games[0].title_name[sizeof(app->games[0].title_name) - 1u] = '\0';
+    assert(player_app_prepare_save_copy(app, 0, "20261223-140511", &next, error, sizeof(error)) ==
+           PLAYER_SAVES_DONE);
+    assert(strlen(next.folder) == 40u + strlen(" SVC04495 2026-12-23 14-05-11"));
+    assert(nk_remove_utf8(next.zip) == 0);
+
+    /* A game that runs: the page's own sentence, and no ZIP. */
+    app->is_game_running = true;
+    assert(player_app_prepare_save_copy(app, 0, "20261223-140512", &copy, error, sizeof(error)) ==
+           PLAYER_SAVES_FAILED);
+    assert(strcmp(error, player_app_saves_blocker(app, 0)) == 0);
+    assert(copy.state == PLAYER_SAVE_COPY_IDLE && nk_platform_path_missing(next.zip));
+    app->is_game_running = false;
+    assert(nk_platform_remove_tree(f.saves, NULL));
+    assert(player_app_prepare_save_copy(app, 0, "20261223-140513", &copy, error, sizeof(error)) ==
+           PLAYER_SAVES_NOTHING);
+    assert(copy.state == PLAYER_SAVE_COPY_IDLE && nk_platform_path_missing(next.zip));
+    remove(app->library.library_path);
+    free(app);
+
+    /* The shared stick: the title's units only, read under the stick lock. */
+    stick_fixture_make(&s, "SVD04495");
+    assert(nk_platform_file_lock_acquire(&lock, s.paths.lock, 0u));
+    assert(player_app_prepare_save_copy(s.app, 0, "20261223-140514", &copy, error, sizeof(error)) ==
+           PLAYER_SAVES_FAILED);
+    assert(strstr(error, "STICK_IN_USE") != NULL && strstr(error, "Nothing was copied.") != NULL);
+    assert(copy.state == PLAYER_SAVE_COPY_IDLE && nk_platform_path_missing(copy.zip));
+    nk_platform_file_lock_release(&lock);
+    assert(player_app_prepare_save_copy(s.app, 0, "20261223-140515", &copy, error, sizeof(error)) ==
+           PLAYER_SAVES_DONE);
+    snprintf(relative, sizeof(relative), "%s/DATA.BIN", s.own);
+    assert(stick_test_zip_text(copy.zip, relative, "own old"));
+    assert(stick_test_zip_text(copy.zip, "PSP/SAVEDATA/SHARED01/DATA.BIN", "shared"));
+    assert(stick_test_zip_count(copy.zip, "PSP/SAVEDATA/RMV01305") == 0u &&
+           stick_test_zip_count(copy.zip, "PSP/SAVEDATA/STRAY") == 0u);
+    assert(stick_test_has_text(s.paths.stick, relative, "own old"));
+    assert(player_app_list_save_backups(s.app, 0, NULL, 0u, &total) == 0u && total == 0u);
+    assert(nk_remove_utf8(copy.zip) == 0);
+    /* The lock was given back. */
+    assert(nk_platform_file_lock_acquire(&lock, s.paths.lock, 0u));
+    nk_platform_file_lock_release(&lock);
+    stick_fixture_free(&s);
+}
+
+/* Every end but a cancelled picker has a sentence; each that leaves a folder names it, and only
+   a checked copy counts as done. */
+static void test_save_copy_ends_name_the_folder(void) {
+    PlayerSaveCopyResult result;
+    char text[NK_MAX_PATH + 200];
+    memset(&result, 0, sizeof(result));
+    snprintf(result.folder, sizeof(result.folder), "GAME one");
+    snprintf(result.other, sizeof(result.other), "theirs.txt");
+    for (int end = PLAYER_SAVE_COPY_DONE; end <= PLAYER_SAVE_COPY_SHARED; ++end) {
+        result.end = (PlayerSaveCopyEnd)end;
+        assert(player_app_save_copy_text(&result, text, sizeof(text)) == (end == PLAYER_SAVE_COPY_DONE));
+        assert((text[0] == '\0') == (end == PLAYER_SAVE_COPY_CANCELLED));
+        bool none = end == PLAYER_SAVE_COPY_CANCELLED || end == PLAYER_SAVE_COPY_UNAVAILABLE ||
+                    end == PLAYER_SAVE_COPY_BUSY || end == PLAYER_SAVE_COPY_NO_FOLDER;
+        assert((strstr(text, "\"GAME one\"") == NULL) == none);
+        assert((strstr(text, "\"theirs.txt\"") != NULL) == (end == PLAYER_SAVE_COPY_SHARED));
+    }
+    result.end = PLAYER_SAVE_COPY_STOPPED;
+    (void)player_app_save_copy_text(&result, text, sizeof(text));
+    assert(strstr(text, "is not complete") != NULL);
+}
+
 static void test_remove_stick_notice(const char *disc, bool shared, bool unclaimed) {
     StickFixture s;
     PlayerSaveUnit units[2];
@@ -33310,6 +33423,8 @@ int main(int argc, char **argv) {
     test_saves_change_nothing_without_a_whole_backup();
 #endif
     test_saves_on_a_ready_shared_stick();
+    test_saves_prepare_a_copy_out();
+    test_save_copy_ends_name_the_folder();
     test_remove_stick_notice("SVS03511", true, false);
     test_remove_stick_notice("SVU03511", false, true);
     test_remove_stick_notice("SVZ03511", false, false);

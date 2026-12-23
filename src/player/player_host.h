@@ -11,6 +11,7 @@
 #ifndef PLAYER_HOST_H
 #define PLAYER_HOST_H
 
+#include "player_state.h"
 #include "setup_staging.h"
 
 #include <SDL3/SDL.h>
@@ -53,6 +54,12 @@ typedef enum {
 } PlayerSaveSelection;
 PlayerSaveSelection player_host_save_folder(uint64_t request, PlayerSaveOperation operation,
                                              char *path, size_t capacity);
+
+/* Copy to a folder (#4495). OPEN shows the system folder picker and then copies copy->zip into one
+ * new folder there; RELEASE ends the copy at once. False while it goes on; true once it is over,
+ * with what happened in *result, and the host then holds nothing. */
+bool player_host_save_copy(PlayerSaveOperation operation, const PlayerSaveCopy *copy,
+                           PlayerSaveCopyResult *result);
 
 /* Ask the host's file manager to show the folder at path. False when it could
  * not be asked; SDL_GetError() then says why, when it knows. Windows hands an
