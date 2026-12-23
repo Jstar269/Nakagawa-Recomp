@@ -3980,7 +3980,8 @@ const char *player_launch_achievements_block(const PlayerLaunchWork *work);
 bool player_app_achievements_unsupported(const PlayerApp *app, int game_index);
 
 /* Whether this game can have achievements on this PC, but only when it is started with Play: a
-   Steam shortcut's start signs in nowhere (#5660). False where Play has none either. */
+   Steam shortcut's start signs in nowhere (#5660). False where Play can never have them. Cheats and
+   60 FPS game logic are not looked at: the title page names those. */
 bool player_app_achievements_need_play(const PlayerApp *app, int game_index);
 /* What Discord shows now: the running game's title, play mode and start time. False when no
    game runs or nothing can be shown. It ignores the setting; player_app_discord_tick checks
