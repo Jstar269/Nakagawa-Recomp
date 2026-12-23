@@ -3332,6 +3332,15 @@ extern void sr_hle_release_thread_resources(uint32_t thread_uid);
 static TCB *tcb_by_uid(uint32_t uid);
 static uint32_t sched_create_thread_finish(TCB *t, uint32_t entry, int priority, uint32_t stack_size);
 
+/* The recorded service calls `t` is inside end now, because it ends or its frames are discarded:
+ * none of them returns (#5330). Those frames hold the outer calls, so this comes before the
+ * thread's coroutine is destroyed or unwound. */
+static void sched_end_service_calls(TCB *t) {
+    SrServiceCall *call = s_cur >= 0 && t == &s_tcb[s_cur] ? &sr_service_call : &t->service_call;
+    sr_flight_service_thread_end(call, sched_current_uid());
+    *call = (SrServiceCall){0u, 0u, 0u, NULL};
+}
+
 /* Thread-owned host resources have one owner and one release point.  Exit and
  * termination release the callback and wait state, while DeleteThread also
  * returns the guest stack range.  The flags live on the TCB so a repeated
@@ -3341,6 +3350,7 @@ static void sched_transfer_forget(uint32_t uid);
 static void sched_release_thread_resources(TCB *t) {
     unsigned stranded;
     if (!t || t->resources_released) return;
+    sched_end_service_calls(t);
     sr_callback_unregister_owner(t->uid);
     sched_wait_abandon_owner(t);
     sched_transfer_forget(t->uid);
@@ -3826,7 +3836,6 @@ uint32_t sched_start_thread(uint32_t uid, uint32_t arglen, uint32_t argp) {
     t->rot_head = 0;
     t->import_active = 0;
     t->import_nid = 0;
-    t->service_call = (SrServiceCall){0u, 0u, 0u};
     t->has_block_nid = 0;
     t->block_nid = 0;
     t->block_start_valid = 0;
@@ -6049,6 +6058,7 @@ void sched_unwind_current(void) {
     if (s_cur >= 0) {
         TCB *t = &s_tcb[s_cur];
         if (t->has_unwind_jmp) {
+            sched_end_service_calls(t);
             longjmp(t->unwind_jmp, 1);
         }
     }
@@ -7136,7 +7146,7 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
         t->service_call = sr_service_call;
         sr_import_active = 0;
         sr_import_nid = 0;
-        sr_service_call = (SrServiceCall){0u, 0u, 0u};
+        sr_service_call = (SrServiceCall){0u, 0u, 0u, NULL};
         g_hle_depth = 0;
         /* A coroutine cannot destroy itself from inside sched_exit_current;
          * reap it as soon as control is back on the scheduler coroutine. This

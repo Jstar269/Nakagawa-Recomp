@@ -1718,7 +1718,7 @@ def v8_bundle(events, *, calls, open_calls=0, dropped=0, service_filter=(), limi
 class ServiceRecordTests(unittest.TestCase):
     """Schema 8 (#5330): an import's entry, waits and return as separate records."""
 
-    ENTRY, WAIT, END, RETURN = 32, 33, 34, 35
+    ENTRY, WAIT, END, RETURN, THREAD_END = 32, 33, 34, 35, 36
 
     def _waited(self):
         """A wait with callbacks: a callback was due, then the semaphore was signalled."""
@@ -1748,6 +1748,28 @@ class ServiceRecordTests(unittest.TestCase):
         lines = flight_diff.service_history(bundle)
         self.assertIn("open: call=1 sceKernelWaitSemaCB uid=0x113: waiting on object 0x115 since event 5", lines)
         self.assertIn("open: call=2 sceKernelSignalSema uid=0x116: running since event 3", lines)
+
+    def test_a_call_whose_thread_ended_is_not_open(self):
+        # One thread exits, one is terminated in its wait. Neither call returns, and neither is
+        # the stalled one, which the list names alone.
+        events = [v8_service(1, self.ENTRY, nid=0xAA73C935, uid=0x111),
+                  v8_service(2, self.THREAD_END, nid=0xAA73C935, uid=0x111, value=0x111),
+                  v8_service(3, self.ENTRY, call=2), v8_service(4, self.WAIT, call=2, value=0x115),
+                  v8_service(5, self.THREAD_END, call=2, value=0x116),
+                  v8_service(6, self.ENTRY, call=3, uid=0x117),
+                  v8_service(7, self.WAIT, call=3, uid=0x117, value=0x115)]
+        bundle = v8_bundle(events, calls=3, open_calls=1)
+        flight_diff.validate_bundle(bundle)
+        lines = flight_diff.service_history(bundle)
+        self.assertIn("service-thread-end sceKernelExitThread nid=0xaa73c935 call=1 uid=0x111 ended_by=0x111",
+                      lines[1])
+        self.assertIn("call=2 uid=0x113 ended_by=0x116", lines[4])
+        self.assertEqual(lines[7:], [
+            "services: calls=3 open=1 dropped=0",
+            "open: call=3 sceKernelWaitSemaCB uid=0x117: waiting on object 0x115 since event 7"])
+        events[5].update(arg0=0x6D212BAC, arg1=0x113, arg2=2)   # an entry after the end
+        with self.assertRaisesRegex(flight_diff.FlightDiffError, "cannot follow service-thread-end"):
+            flight_diff.validate_bundle(bundle)
 
     def test_a_dropped_entry_is_a_gap_that_keeps_its_caller(self):
         bundle = v8_bundle(self._waited()[4:], calls=3, open_calls=1, dropped=4, limit=4)
@@ -1779,7 +1801,7 @@ class ServiceRecordTests(unittest.TestCase):
             "service-wait-end cannot follow service-return": after_return,
             "starts at its entry": headless,
             "a wait ends resumed": outcome,
-            "calls and open are the retained entries": lambda b: b["services"].update(calls=3),
+            "calls and open are the retained entries and ends": lambda b: b["services"].update(calls=3),
             "open calls are calls": lambda b: b["services"].update(open=9),
             "dropped service events": lambda b: b["services"].update(dropped=1),
             "leaves this NID out": lambda b: b["recorder"].update(service_filter=[0x3F53E640]),
@@ -1817,7 +1839,7 @@ class ServiceRecordTests(unittest.TestCase):
 
     def test_kinds_names_and_limits_are_the_recorders(self):
         header = (ROOT / "src" / "rt" / "flight_recorder.h").read_text(encoding="utf-8")
-        for name in ("ENTRY", "WAIT", "WAIT_END", "RETURN"):
+        for name in ("ENTRY", "WAIT", "WAIT_END", "RETURN", "THREAD_END"):
             value = int(re.search(rf"SR_FLIGHT_KIND_SERVICE_{name} = (\d+)u", header).group(1))
             self.assertEqual(value, getattr(flight_diff, f"SERVICE_{name}"))
             self.assertEqual(flight_diff._kind_class(value), "service")

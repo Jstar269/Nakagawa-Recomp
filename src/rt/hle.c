@@ -4833,6 +4833,8 @@ static void hle_service_open(HleServiceScope *scope, uint32_t nid, uint32_t pc) 
     scope->open = 1;
     scope->outer = sr_service_call;
     scope->call = sr_flight_service_enter(nid, sched_current_uid(), pc);
+    /* An unrecorded call keeps the one around it too: that one ends with the thread. */
+    scope->call.outer = scope->outer.id != 0u || scope->outer.outer ? &scope->outer : NULL;
     sr_service_call = scope->call;
 }
 

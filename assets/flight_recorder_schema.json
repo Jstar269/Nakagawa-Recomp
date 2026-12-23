@@ -89,7 +89,7 @@
               "additionalProperties": false,
               "required": ["kind", "occurrence", "after"],
               "properties": {
-                "kind": {"type": "integer", "minimum": 1, "maximum": 35},
+                "kind": {"type": "integer", "minimum": 1, "maximum": 36},
                 "occurrence": {"type": "integer", "minimum": 1, "maximum": 4294967295},
                 "after": {"type": "integer", "minimum": 0, "maximum": 4095}
               }
@@ -179,7 +179,7 @@
     },
     "services": {
       "type": "object",
-      "description": "Schema 8 only. The service class's own account of the run: calls is the entries recorded, open the calls among them with no return recorded yet (still inside the import, or their thread ended there), and dropped the service events the ring overwrote. A retained event whose call has no retained entry lost it to that overwriting.",
+      "description": "Schema 8 only. The service class's own account of the run: calls is the entries recorded, open the calls among them that have not ended yet (no return, and their thread did not end inside the import), and dropped the service events the ring overwrote. A retained event whose call has no retained entry lost it to that overwriting.",
       "additionalProperties": false,
       "required": ["calls", "open", "dropped"],
       "properties": {
@@ -199,7 +199,7 @@
           "schema_version": {"enum": [1, 2, 3, 4, 5, 6, 7, 8]},
           "sequence": {"type": "integer", "minimum": 1},
           "class": {"enum": ["hle", "unsupported", "sched", "prx", "fault", "fatal", "media", "ge", "present", "watch", "service"]},
-          "kind": {"type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Kind 19 is a refused media stream. Kinds 20-27 are GE list enqueue, dequeue, sync, draw sync, stall update, draw, list finish, and GE FINISH command. Kinds 28-29 are SetFrameBuf and successful present. Kind 30 is an SR_NAN_TRAP origin (fault class, never a trigger): arg0 is the guest pc, arg1 packs the domain (1 FPU, 2 VFPU) in bits 0-7, the result (1 NaN, 2 +Inf, 3 -Inf) in bits 8-15 and the destination register in bits 16-23, arg2 is the lane of the first non-finite result word, and arg3 is the VBLANK count. Kind 31 is a watch change (watch class, schema 7): arg0 is the storing pc, arg1 the store address, arg2 packs the store width (bits 0-7) and bit 8, set when every watched byte the store covers had a known earlier value, and arg3 is the stored value. Kinds 32-35 are the life of one import (service class, schema 8): entry, wait, wait end and return. arg0 is the NID, arg1 the calling thread, arg2 the call number, and arg3 the call site pc (entry), the object waited on (wait, 0 for a delay), the outcome in bits 30-31 (0 resumed for another reason such as a due callback, 1 signalled, 2 deadline) over the guest microseconds waited in bits 0-29 (wait end), or the returned value (return)."},
+          "kind": {"type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Kind 19 is a refused media stream. Kinds 20-27 are GE list enqueue, dequeue, sync, draw sync, stall update, draw, list finish, and GE FINISH command. Kinds 28-29 are SetFrameBuf and successful present. Kind 30 is an SR_NAN_TRAP origin (fault class, never a trigger): arg0 is the guest pc, arg1 packs the domain (1 FPU, 2 VFPU) in bits 0-7, the result (1 NaN, 2 +Inf, 3 -Inf) in bits 8-15 and the destination register in bits 16-23, arg2 is the lane of the first non-finite result word, and arg3 is the VBLANK count. Kind 31 is a watch change (watch class, schema 7): arg0 is the storing pc, arg1 the store address, arg2 packs the store width (bits 0-7) and bit 8, set when every watched byte the store covers had a known earlier value, and arg3 is the stored value. Kinds 32-36 are the life of one import (service class, schema 8): entry, wait, wait end, return, and the end of its thread inside it, after which it never returns. arg0 is the NID, arg1 the calling thread, arg2 the call number, and arg3 the call site pc (entry), the object waited on (wait, 0 for a delay), the outcome in bits 30-31 (0 resumed for another reason such as a due callback, 1 signalled, 2 deadline) over the guest microseconds waited in bits 0-29 (wait end), the returned value (return), or the thread that ended the caller (thread end: the caller itself when it exited, 0 for none)."},
           "arg0": {"type": "integer", "minimum": 0, "maximum": 4294967295, "description": "Event-specific scalar. GE draw: list address; GE list operations: list id; SetFrameBuf/present: framebuffer address."},
           "arg1": {"type": "integer", "minimum": 0, "maximum": 4294967295, "description": "Event-specific scalar. GE draw: command address; enqueue: stall address; SetFrameBuf/present: pixel format."},
           "arg2": {"type": "integer", "minimum": 0, "maximum": 4294967295, "description": "Event-specific scalar. GE draw: primitive type; SetFrameBuf/present: stride."},
@@ -226,7 +226,7 @@
             "then": {"properties": {"class": {"const": "watch"}}}
           },
           {
-            "if": {"properties": {"kind": {"enum": [32, 33, 34, 35]}}, "required": ["kind"]},
+            "if": {"properties": {"kind": {"enum": [32, 33, 34, 35, 36]}}, "required": ["kind"]},
             "then": {"properties": {"class": {"const": "service"}}}
           },
           {

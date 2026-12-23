@@ -2400,6 +2400,7 @@ runtime's `sr_syscall` serves.
 | 33 | `service-wait` | The object the calling thread now waits on. 0 for a delay. |
 | 34 | `service-wait-end` | Bits 30-31: 1 another thread or a handler ended the wait, 2 its time ran out, 0 neither (a callback was due, for example). Bits 0-29: the guest microseconds waited. |
 | 35 | `service-return` | The returned value. |
+| 36 | `service-thread-end` | The thread that ended the caller inside the call: the caller itself when it exited, another thread when that one terminated it, 0 for none. The call never returns. |
 
 In each, `arg0` is the NID, `arg1` the calling thread and `arg2` the call's number. The caller is taken
 once, at the entry. A callback that runs inside the call has calls of its own, and a thread that runs
@@ -2412,10 +2413,10 @@ collects it (`sceIoWaitAsync`) do.
 the list leaves out belongs to no call. A malformed list, or one without the `service` class,
 disables the recorder and says why.
 
-The `services` block counts `calls` (entries), `open` (calls with no return yet) and `dropped` (service
-events the ring overwrote). `recorder.service_filter` holds the list. A bundle with this class has
-schema version 8; every other bundle stays version 7 with the bytes it had. The events are numbers
-only: no argument register, no guest text and no path.
+The `services` block counts `calls` (entries), `open` (calls that neither returned nor ended with their
+thread) and `dropped` (service events the ring overwrote). `recorder.service_filter` holds the list. A
+bundle with this class has schema version 8; every other bundle stays version 7 with the bytes it had.
+The events are numbers only: no argument register, no guest text and no path.
 
 `--services` prints one bundle, then its open calls and its gaps (calls whose entry was dropped):
 

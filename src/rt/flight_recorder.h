@@ -44,7 +44,8 @@ enum {
  * The hle class keeps one record for an import and fills in its return value there, so it cannot
  * say what happened in between. The service class records the import's entry, each wait its
  * thread enters inside it, the end of each wait and the return as records of their own, in the
- * order they happened. A return with no wait before it is a call that answered at once.
+ * order they happened. A return with no wait before it is a call that answered at once. A call
+ * whose thread exits or is terminated inside it never returns: it ends with a record of that.
  *
  * Every record of one import carries the same call number, NID and caller: the thread that made
  * the call, taken once at the entry. A callback that runs inside the call, or another thread
@@ -53,10 +54,13 @@ enum {
  * call, not to the one around it.
  *
  * The records are numbers only: no argument register and nothing from guest memory. */
-typedef struct {
+typedef struct SrServiceCall {
     uint32_t id;     /* 1, 2, ... in call order; 0: no recorded import */
     uint32_t uid;    /* the calling thread */
     uint32_t nid;
+    /* The call around this one, set also when this one is not recorded; NULL outside any. It is
+     * in the frame of the import that made this call, so it is valid only inside that import. */
+    const struct SrServiceCall *outer;
 } SrServiceCall;
 /* How a wait inside an import ended (bits 30-31 of the wait-end record). */
 enum {
@@ -192,13 +196,15 @@ enum {
     SR_FLIGHT_KIND_WATCH_CHANGE = 31u,
     /* The service class (schema 8). In each, arg0 is the NID, arg1 the calling thread and arg2
      * the call number. arg3 is the call site's pc at the entry, the object waited on at a wait
-     * (0 for a delay), the outcome and the guest microseconds waited at its end, and the
-     * returned value at the return. */
+     * (0 for a delay), the outcome and the guest microseconds waited at its end, the returned
+     * value at the return, and the thread that ended the caller (the caller itself when it
+     * exited, 0 for none) when its thread ended inside the call. */
     SR_FLIGHT_KIND_SERVICE_ENTRY = 32u,
     SR_FLIGHT_KIND_SERVICE_WAIT = 33u,
     SR_FLIGHT_KIND_SERVICE_WAIT_END = 34u,
     SR_FLIGHT_KIND_SERVICE_RETURN = 35u,
-    SR_FLIGHT_KIND_LAST = SR_FLIGHT_KIND_SERVICE_RETURN
+    SR_FLIGHT_KIND_SERVICE_THREAD_END = 36u,
+    SR_FLIGHT_KIND_LAST = SR_FLIGHT_KIND_SERVICE_THREAD_END
 };
 
 enum { SR_FLIGHT_WATCH_KNOWN = 1u << 8 };
@@ -270,8 +276,8 @@ typedef struct {
     uint32_t trigger_mode;
     uint64_t trigger_match_sequence;
     uint32_t trigger_after_remaining;
-    /* Service class (schema 8): entries recorded, how many of those have no return yet, and the
-     * service records the ring has overwritten. */
+    /* Service class (schema 8): entries recorded, how many of those have not ended yet (no
+     * return, and their thread still exists), and the service records the ring has overwritten. */
     uint64_t service_calls;
     uint64_t service_open;
     uint64_t service_dropped;
@@ -418,6 +424,8 @@ SrServiceCall sr_flight_service_enter(uint32_t nid, uint32_t uid, uint32_t pc);
 void sr_flight_service_wait(const SrServiceCall *call, uint32_t object);
 void sr_flight_service_wait_end(const SrServiceCall *call, uint32_t outcome, uint64_t waited_us);
 void sr_flight_service_return(const SrServiceCall *call, uint32_t return_value);
+/* The calling thread ended: `call` and every recorded call around it end here, innermost first. */
+void sr_flight_service_thread_end(const SrServiceCall *call, uint32_t ended_by);
 void sr_flight_unsupported(uint32_t nid, uint32_t error, uint32_t uid, uint32_t pc);
 void sr_flight_unsupported_fatal(uint32_t nid, uint32_t uid, uint32_t pc);
 void sr_flight_prx_load(uint32_t base, uint32_t result, uint32_t entry, uint32_t imports,
@@ -552,7 +560,7 @@ static inline SrServiceCall sr_flight_service_enter(uint32_t nid, uint32_t uid, 
     (void)nid;
     (void)uid;
     (void)pc;
-    return (SrServiceCall){0u, 0u, 0u};
+    return (SrServiceCall){0u, 0u, 0u, NULL};
 }
 static inline void sr_flight_service_wait(const SrServiceCall *call, uint32_t object) {
     (void)call;
@@ -567,6 +575,10 @@ static inline void sr_flight_service_wait_end(const SrServiceCall *call, uint32_
 static inline void sr_flight_service_return(const SrServiceCall *call, uint32_t return_value) {
     (void)call;
     (void)return_value;
+}
+static inline void sr_flight_service_thread_end(const SrServiceCall *call, uint32_t ended_by) {
+    (void)call;
+    (void)ended_by;
 }
 static inline void sr_flight_unsupported(uint32_t nid, uint32_t error, uint32_t uid, uint32_t pc) {
     (void)nid;

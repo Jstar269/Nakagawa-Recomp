@@ -361,7 +361,7 @@ static int s_trig_window_open;
 static int s_trig_frozen;
 
 /* Service class (schema 8, #5330): the SR_FLIGHT_SERVICE list (0 entries: every NID), the calls
- * numbered so far, those with no recorded return yet, and the service records the ring lost. */
+ * numbered so far, those that have not ended yet, and the service records the ring lost. */
 static uint32_t s_service_nids[SR_FLIGHT_SERVICE_NIDS_MAX];
 static uint32_t s_service_nid_count;
 static uint64_t s_service_calls;
@@ -446,7 +446,8 @@ static uint32_t kind_class(uint32_t kind) {
     if (kind == SR_FLIGHT_KIND_PRESENT_SET_FRAMEBUF || kind == SR_FLIGHT_KIND_PRESENT_FRAME)
         return SR_FLIGHT_CLASS_PRESENT;
     if (kind == SR_FLIGHT_KIND_WATCH_CHANGE) return SR_FLIGHT_CLASS_WATCH;
-    if (kind >= SR_FLIGHT_KIND_SERVICE_ENTRY && kind <= SR_FLIGHT_KIND_SERVICE_RETURN) return SR_FLIGHT_CLASS_SERVICE;
+    if (kind >= SR_FLIGHT_KIND_SERVICE_ENTRY && kind <= SR_FLIGHT_KIND_SERVICE_THREAD_END)
+        return SR_FLIGHT_CLASS_SERVICE;
     return 0u;
 }
 
@@ -968,7 +969,8 @@ static uint64_t record_service(uint32_t kind, const SrServiceCall *call, uint32_
     if (kind == SR_FLIGHT_KIND_SERVICE_ENTRY) {
         s_service_calls++;
         s_service_open++;
-    } else if (kind == SR_FLIGHT_KIND_SERVICE_RETURN && s_service_open != 0u) {
+    } else if ((kind == SR_FLIGHT_KIND_SERVICE_RETURN || kind == SR_FLIGHT_KIND_SERVICE_THREAD_END) &&
+               s_service_open != 0u) {
         s_service_open--;
     }
     trigger_after_record(sequence, SR_FLIGHT_CLASS_SERVICE, kind, call->nid, call->uid, call->id, value);
@@ -976,12 +978,12 @@ static uint64_t record_service(uint32_t kind, const SrServiceCall *call, uint32_
 }
 
 SrServiceCall sr_flight_service_enter(uint32_t nid, uint32_t uid, uint32_t pc) {
-    const SrServiceCall none = {0u, 0u, 0u};
+    const SrServiceCall none = {0u, 0u, 0u, NULL};
     if (!(g_sr_flight_classes & SR_FLIGHT_CLASS_SERVICE) || s_service_calls >= UINT32_MAX) return none;
     uint32_t listed = 0u;
     while (listed < s_service_nid_count && s_service_nids[listed] != nid) listed++;
     if (s_service_nid_count != 0u && listed == s_service_nid_count) return none;
-    const SrServiceCall call = {(uint32_t)s_service_calls + 1u, uid, nid};
+    const SrServiceCall call = {(uint32_t)s_service_calls + 1u, uid, nid, NULL};
     return record_service(SR_FLIGHT_KIND_SERVICE_ENTRY, &call, pc) != 0u ? call : none;
 }
 
@@ -1003,6 +1005,12 @@ void sr_flight_service_wait_end(const SrServiceCall *call, uint32_t outcome, uin
 
 void sr_flight_service_return(const SrServiceCall *call, uint32_t return_value) {
     if (service_recorded(call)) (void)record_service(SR_FLIGHT_KIND_SERVICE_RETURN, call, return_value);
+}
+
+void sr_flight_service_thread_end(const SrServiceCall *call, uint32_t ended_by) {
+    for (; call; call = call->outer) {
+        if (service_recorded(call)) (void)record_service(SR_FLIGHT_KIND_SERVICE_THREAD_END, call, ended_by);
+    }
 }
 
 static void trigger(int reason, uint32_t kind, uint32_t arg) {

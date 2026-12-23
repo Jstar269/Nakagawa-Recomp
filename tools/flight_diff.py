@@ -56,6 +56,7 @@ EVENT_KIND_NAMES = {
     33: "service-wait",
     34: "service-wait-end",
     35: "service-return",
+    36: "service-thread-end",
 }
 
 # SR_FLIGHT_KIND_NAN_ORIGIN (issue #320): arg1 packs domain (bits 0-7), result class
@@ -279,11 +280,12 @@ WATCH_CHANGE_CLASS = "watch"
 WATCH_KNOWN_BIT = 1 << 8
 GE_DRAW_KIND = 25
 
-# Schema 8 service class (#5330): one import's entry, waits and return, all with its NID
-# (arg0), caller (arg1) and call number (arg2).
+# Schema 8 service class (#5330): one import's entry, waits and return, or the end of its
+# thread inside it, all with its NID (arg0), caller (arg1) and call number (arg2).
 SERVICE_CLASS = "service"
-SERVICE_ENTRY, SERVICE_WAIT, SERVICE_WAIT_END, SERVICE_RETURN = 32, 33, 34, 35
-SERVICE_KINDS = frozenset({SERVICE_ENTRY, SERVICE_WAIT, SERVICE_WAIT_END, SERVICE_RETURN})
+SERVICE_ENTRY, SERVICE_WAIT, SERVICE_WAIT_END, SERVICE_RETURN, SERVICE_THREAD_END = 32, 33, 34, 35, 36
+SERVICE_ENDS = frozenset({SERVICE_RETURN, SERVICE_THREAD_END})
+SERVICE_KINDS = frozenset({SERVICE_ENTRY, SERVICE_WAIT, SERVICE_WAIT_END}) | SERVICE_ENDS
 SERVICE_OUTCOMES = {0: "resumed", 1: "signalled", 2: "deadline"}
 SERVICE_WAITED_MASK = (1 << 30) - 1
 
@@ -357,7 +359,10 @@ def _service_calls(bundle: dict[str, Any]) -> dict[int, list[dict[str, Any]]]:
 
 
 def _validate_services(bundle: dict[str, Any]) -> None:
-    """Schema 8: each call reads entry, wait and end pairs, return, under one NID and caller."""
+    """Schema 8: each call reads entry, wait and end pairs, then its end, under one NID and caller.
+
+    It ends with its return, or with the end of its thread, which may come during a wait.
+    """
     recorder = bundle["recorder"]
     services = bundle["services"]
     if SERVICE_CLASS not in recorder["enabled_classes"]:
@@ -370,7 +375,7 @@ def _validate_services(bundle: dict[str, Any]) -> None:
     if any(event["class"] == SERVICE_CLASS and event["kind"] not in SERVICE_KINDS
            for event in bundle["events"]):
         _fail("$.events", "the service class holds service kinds only")
-    entries = returns = 0
+    entries = ended = 0
     for number, events in _service_calls(bundle).items():
         path = f"$.events call {number}"
         if not 1 <= number <= services["calls"]:
@@ -381,19 +386,19 @@ def _validate_services(bundle: dict[str, Any]) -> None:
             _fail(path, "the service filter leaves this NID out")
         kinds = [event["kind"] for event in events]
         entries += kinds.count(SERVICE_ENTRY)
-        returns += kinds.count(SERVICE_RETURN)
+        ended += sum(kind in SERVICE_ENDS for kind in kinds)
         if kinds[0] != SERVICE_ENTRY and services["dropped"] == 0:
             _fail(path, "a call with no dropped events starts at its entry")
         for before, after in zip(kinds, kinds[1:], strict=False):
-            allowed = {SERVICE_WAIT_END} if before == SERVICE_WAIT else (
-                set() if before == SERVICE_RETURN else {SERVICE_WAIT, SERVICE_RETURN})
+            allowed = {SERVICE_WAIT_END, SERVICE_THREAD_END} if before == SERVICE_WAIT else (
+                set() if before in SERVICE_ENDS else {SERVICE_WAIT} | SERVICE_ENDS)
             if after not in allowed:
                 _fail(path, f"{EVENT_KIND_NAMES[after]} cannot follow {EVENT_KIND_NAMES[before]}")
         if any(event["kind"] == SERVICE_WAIT_END and event["arg3"] >> 30 not in SERVICE_OUTCOMES
                for event in events):
             _fail(path, "a wait ends resumed (0), signalled (1) or at its deadline (2)")
-    if services["dropped"] == 0 and (entries, entries - returns) != (services["calls"], services["open"]):
-        _fail("$.services", "with nothing dropped, calls and open are the retained entries and returns")
+    if services["dropped"] == 0 and (entries, entries - ended) != (services["calls"], services["open"]):
+        _fail("$.services", "with nothing dropped, calls and open are the retained entries and ends")
 
 
 _TRIGGER_PARAMETERS = (("pc", "pc"), ("ge-draw", "ge_draw"), ("checkpoint", "checkpoint"))
@@ -579,6 +584,8 @@ def _service_detail(event: dict[str, Any]) -> str:
     elif event["kind"] == SERVICE_WAIT_END:
         detail = (f"outcome={SERVICE_OUTCOMES.get(value >> 30, 'unknown')} "
                   f"waited_us={value & SERVICE_WAITED_MASK}")
+    elif event["kind"] == SERVICE_THREAD_END:
+        detail = f"ended_by=0x{value:x}"
     else:
         detail = f"value=0x{value:08x}"
     return f" nid=0x{event['arg0']:08x} call={event['arg2']} uid=0x{event['arg1']:x} {detail}"
@@ -803,8 +810,8 @@ def _nid_names() -> dict[int, str]:
 def service_history(bundle: dict[str, Any]) -> list[str]:
     """One line for each service event of a schema 8 bundle, then its open calls and its gaps.
 
-    An open call has an entry and no return: its last line says whether its thread waits (and on
-    what) or runs. A call whose entry the ring dropped is a gap; its later lines keep their caller.
+    An open call has neither returned nor ended with its thread: its last line says whether its
+    thread waits (and on what) or runs. A call whose entry the ring dropped is a gap; its later lines keep their caller.
     """
     names = _nid_names()
     lines = []
@@ -823,9 +830,9 @@ def service_history(bundle: dict[str, Any]) -> list[str]:
             lines.append(f"gap: {label}: its entry was dropped")
         if last["kind"] == SERVICE_WAIT:
             lines.append(f"open: {label}: waiting on object 0x{last['arg3']:x} since event {last['sequence']}")
-        elif last["kind"] != SERVICE_RETURN:
+        elif last["kind"] not in SERVICE_ENDS:
             lines.append(f"open: {label}: running since event {last['sequence']}")
-    retained_open = sum(1 for events in calls.values() if events[-1]["kind"] != SERVICE_RETURN)
+    retained_open = sum(1 for events in calls.values() if events[-1]["kind"] not in SERVICE_ENDS)
     if services["open"] > retained_open:
         lines.append(f"gap: {services['open'] - retained_open} open calls have no retained event")
     return lines
