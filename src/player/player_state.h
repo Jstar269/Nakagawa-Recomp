@@ -1624,6 +1624,10 @@ struct PlayerApp {
      * on the defaults, and player_app_save_settings does not replace it, so a
      * passing failure never costs the user their settings (audit 2026-11-17). */
     bool settings_unreadable;
+    /* The last save of the settings failed, so what changed since is in memory only: every
+     * Settings page and the library say so until a save works (#5585). Not set for a file
+     * this session never saves over (the two flags above), which settings_notice names. */
+    bool settings_save_failed;
     /* This run keeps the first-launch nickname prompt down (#2197): a --screenshot, --view
        or scripted run shows the page it names. Memory only: nickname_asked and settings.json
        are left as they are. */
@@ -2206,15 +2210,16 @@ void player_app_drop_show_refusal(PlayerApp *app);
    a new disc image while a worker owns the current game's files). */
 void player_app_drop_discard(PlayerApp *app, const char *reason);
 /* The Library screen's one notice line into out: the content import notice, a failed automatic
-   save backup before the latest Play (save_backup_failed, #3405), the data folder notice, the
-   library file's notice, the drop summary, what the command line had that was ignored
-   (cli_notice), the first move's kept copies (#2744), the saves the last run's recovery
+   save backup before the latest Play (save_backup_failed, #3405), settings that could not be
+   saved (settings_save_failed, #5585), the data folder notice, the library file's notice, the
+   drop summary, what the command line had that was ignored (cli_notice), the first move's kept copies (#2744), the saves the last run's recovery
    refused (#4584), the last cancel (#4884) and the games an older Nakagawa saved after the move
    (#4585), in that order, each one that is set, joined by a space.
    Empty when none is set; a notice that does not fit whole is cut at the end of out, which
    PLAYER_LIBRARY_NOTICES_MAX bytes never does. */
 #define PLAYER_LIBRARY_NOTICES_MAX \
     (sizeof(NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED)) + \
+     sizeof(NK_UI_STR(ADAPTER_SETTINGS_NOT_SAVED)) + \
      sizeof(((PlayerApp *)0)->content_import_notice) + \
      sizeof(((PlayerApp *)0)->data_folder_notice) + sizeof(((PlayerApp *)0)->library_notice) + \
      sizeof(((PlayerApp *)0)->drop_notice) + sizeof(((PlayerApp *)0)->cli_notice) + \
@@ -2222,6 +2227,11 @@ void player_app_drop_discard(PlayerApp *app, const char *reason);
      sizeof(((PlayerApp *)0)->save_refused_notice) + sizeof(((PlayerApp *)0)->cancel_notice) + \
      sizeof(((PlayerApp *)0)->older_saves_notice))
 void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out_size);
+/* The notice every Settings page shows into out: settings_notice, then settings that could not
+   be saved (settings_save_failed), joined by a space. Empty when neither is set. */
+#define PLAYER_SETTINGS_NOTICES_MAX \
+    (sizeof(((PlayerApp *)0)->settings_notice) + sizeof(NK_UI_STR(ADAPTER_SETTINGS_NOT_SAVED)))
+void player_app_settings_notices_join(const PlayerApp *app, char *out, size_t out_size);
 /* Copies the first `length` bytes of text (to its NUL) into out[0..size) for a notice or a log
    line (#3781): a control character (C0, DEL, C1, a line or paragraph separator), a
    bidirectional control (U+061C, U+200E, U+200F, U+202A-U+202E, U+2066-U+2069), an invisible
@@ -2493,6 +2503,9 @@ uint64_t player_app_ui_test_validation_calls(void);
 void player_app_settings_init_default(PlayerSettings *settings);
 NkResult player_app_load_settings(PlayerApp *app, const char *file_path);
 NkResult player_app_save_settings(const PlayerApp *app, const char *file_path);
+/* player_app_save_settings to the file in use, for a change the person made: a failure is
+ * kept in settings_save_failed for the notices, and the next save that works clears it. */
+NkResult player_app_persist_settings(PlayerApp *app);
 
 /* The file pickers (Add disc, PSP fonts) open in the folder the user last
  * picked from (settings.picker_folder). With none kept, or when it is gone,

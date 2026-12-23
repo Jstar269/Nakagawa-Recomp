@@ -3968,6 +3968,58 @@ static void test_settings_file_that_could_not_be_read_is_kept(void) {
     printf("[PLAYER_STATE_TEST] a settings file that could not be read is kept PASS\n");
 }
 
+/* #5585: a settings change that could not be saved looked saved, and the old value was back at
+ * the next start. Every Settings page and the library say so until a save works. A folder in the
+ * place of the temporary file fails the save on every host.
+ *
+ * Failing before: both notice lines stayed empty. */
+static void test_settings_that_could_not_be_saved_say_so(void) {
+    char path[1024];
+    char blocker[1100];
+    static char shown[PLAYER_SETTINGS_NOTICES_MAX];
+    static char library[PLAYER_LIBRARY_NOTICES_MAX];
+    snprintf(path, sizeof(path), "%s%cunsaved-settings.json", native_test_get_root(),
+             nk_platform_path_separator());
+    snprintf(blocker, sizeof(blocker), "%s.tmp", path);
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    PlayerApp *next = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app && next);
+    player_app_settings_init_default(&app->settings);
+    snprintf(app->settings_path, sizeof(app->settings_path), "%s", path);
+    player_app_set_resolution_scale(app, 1);
+    player_app_settings_notices_join(app, shown, sizeof(shown));
+    assert(!app->settings_save_failed && shown[0] == '\0');
+
+    assert(nk_platform_mkdir_p(blocker));
+    player_app_set_resolution_scale(app, 4);
+    assert(player_app_load_settings(next, path) == NK_OK && next->settings.resolution_scale == 1);
+    player_app_settings_notices_join(app, shown, sizeof(shown));
+    assert(strcmp(shown, NK_UI_STR(ADAPTER_SETTINGS_NOT_SAVED)) == 0);
+    player_app_library_notices_join(app, library, sizeof(library));
+    assert(strcmp(library, NK_UI_STR(ADAPTER_SETTINGS_NOT_SAVED)) == 0);
+    /* A warning that already stands is kept, first. */
+    snprintf(app->settings_notice, sizeof(app->settings_notice), "An earlier warning.");
+    player_app_settings_notices_join(app, shown, sizeof(shown));
+    assert(strcmp(shown, "An earlier warning. " NK_UI_STR(ADAPTER_SETTINGS_NOT_SAVED)) == 0);
+    app->settings_notice[0] = '\0';
+
+    /* Settings' Done saves again: the change is in the file, and the notices go. */
+    assert(nk_platform_remove_tree(blocker, NULL));
+    assert(player_app_persist_settings(app) == NK_OK);
+    assert(player_app_load_settings(next, path) == NK_OK && next->settings.resolution_scale == 4);
+    player_app_settings_notices_join(app, shown, sizeof(shown));
+    player_app_library_notices_join(app, library, sizeof(library));
+    assert(shown[0] == '\0' && library[0] == '\0');
+
+    /* A file this session never saves over has its own warning, not this one too. */
+    app->settings_unreadable = true;
+    assert(player_app_persist_settings(app) != NK_OK && !app->settings_save_failed);
+    remove(path);
+    free(next);
+    free(app);
+    printf("[PLAYER_STATE_TEST] settings that could not be saved say so PASS\n");
+}
+
 /* Audit 2026-11-17: the settings save ignored a failed sync and close, and renamed the
  * temporary file over the good settings.json all the same.
  *
@@ -30802,6 +30854,7 @@ static void test_library_notices_all_fit(void) {
     FILL_NOTICE(older_saves_notice, 'i');
 #undef FILL_NOTICE
     app->save_backup_failed = true;
+    app->settings_save_failed = true;
     player_app_library_notices_join(app, joined, sizeof(joined));
     const char *last = strrchr(joined, ' ');
     assert(last && strcmp(last + 1, app->older_saves_notice) == 0);
@@ -33493,6 +33546,7 @@ int main(int argc, char **argv) {
     test_add_game_reports_an_unwritable_library();
     test_library_change_the_file_refused_is_undone();
     test_settings_file_that_could_not_be_read_is_kept();
+    test_settings_that_could_not_be_saved_say_so();
     test_settings_save_that_did_not_reach_the_disk_keeps_the_file();
     test_child_window_ready_after_long_output();
     test_local_play_hosting_follows_the_room();

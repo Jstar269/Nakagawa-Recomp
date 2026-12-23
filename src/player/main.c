@@ -1352,7 +1352,7 @@ static void player_apply_launcher_fullscreen(PlayerApp *app, SDL_Window *window,
         snprintf(app->settings_notice, sizeof(app->settings_notice),
                  "Could not change launcher fullscreen mode: %.72s",
                  SDL_GetError());
-        player_app_save_settings(app, NULL);
+        (void)player_app_persist_settings(app);
     }
 }
 
@@ -3282,7 +3282,7 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             player_app_set_view(app, VIEW_CONFIRM_REMOVE_TOOLS);
             break;
         case PLAYER_UI_SETTINGS_DONE:
-            player_app_save_settings(app, NULL);
+            (void)player_app_persist_settings(app);
             player_app_set_view(app, VIEW_LIBRARY);
             break;
         case PLAYER_UI_SETTINGS_BACK:
@@ -10368,7 +10368,11 @@ static int player_shutdown(PlayerRun *run) {
        config folder back. */
     if (run->interactive_window && !app->factory_reset_done) {
         player_capture_window_settings(app, run->window);
-        player_app_save_settings(app, NULL);
+        /* The window is going, so only the log can say it now. */
+        (void)player_app_persist_settings(app);
+        if (app->settings_save_failed) {
+            fprintf(stderr, "[PLAYER] The settings could not be saved at exit.\n");
+        }
     }
     /* By its handle, not only the flag: a new consent card clears the flag while a
        worker it no longer polls may still be running. */

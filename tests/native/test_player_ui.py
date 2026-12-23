@@ -2474,6 +2474,7 @@ class NativePlayerUiTests(unittest.TestCase):
         runtime_root_arg: str | None = None,
         library_unwritable: bool = False,
         library_damaged: bool = False,
+        settings_unwritable: bool = False,
         config_files: dict[str, str] | None = None,
         cheat_db_seed: bytes | None = None,
         shared_library_cache: bool = False,
@@ -2776,6 +2777,13 @@ class NativePlayerUiTests(unittest.TestCase):
                 config.mkdir(parents=True, exist_ok=True)
                 (config / "settings.json").write_text(
                     json.dumps({"schema_version": 2, **settings}), encoding="utf-8")
+            if settings_unwritable:
+                # settings.json is never written: as with library_unwritable, its temporary
+                # file's name is taken by a folder that is not empty.
+                blocker = (localappdata if os.name == "nt" else userprofile / "data")
+                blocker = blocker / "Nakagawa" / "config" / "settings.json.tmp"
+                blocker.mkdir(parents=True)
+                (blocker / "keep").write_text("x", encoding="utf-8")
             if config_files:
                 # Other files in the player's settings folder (the report tool lists every
                 # *.json there), written beside settings.json.
@@ -6359,6 +6367,21 @@ class NativePlayerUiTests(unittest.TestCase):
                 settings = run["settings"]
                 assert isinstance(settings, dict)
                 self.assertEqual(settings.get("save_backup_keep"), expected)
+
+    def test_next_ui_settings_say_when_they_could_not_be_saved(self) -> None:
+        """#5585: a change that could not be saved looked saved. Settings says so once the
+        change fails, and after Done the library does too."""
+        warning = ("Your settings could not be saved, so your changes will be lost when Nakagawa "
+                   "closes. Free some disk space and check that your user data folder can be "
+                   "written to. Then choose Done in Settings to save them.")
+        run = self.next_ui_run(
+            "settings",
+            ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100") + self.TO_SETTINGS_BUTTONS
+            + ("KEY_LEFT", "KEY_LEFT", "KEY_RETURN", "WAIT_VIEW=library,5000", "WAIT_MS=100"),
+            settings_unwritable=True,
+        )
+        self.assertIn(f"[PLAYER_UI_TEST] next_ui_settings_notice {warning}", str(run["stdout"]))
+        self.assertEqual(self.library_notices(run["stdout"]), [warning], run["stdout"])
 
     def test_next_ui_settings_changes_are_saved_and_done_returns(self) -> None:
         """#1302: Settings in the next UI runs the same handlers and saves each change."""

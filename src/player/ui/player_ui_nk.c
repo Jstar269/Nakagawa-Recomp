@@ -1942,14 +1942,17 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
                                      ? app->cover_art_cache_size_label
                                      : NK_UI_STR(SETTINGS_MEASURING);
     model.share_system_libraries = app->settings.share_system_libraries;
-    /* A warning about the settings file or the launcher window shows on every Settings page,
-       since none of them saves while it stands (#4763). What Clear, Remove or Refresh just did
-       comes first, on the page that has those buttons, and goes when the player leaves it. */
-    if (app->settings_notice[0] != '\0') model.notice = app->settings_notice;
+    /* A warning about the settings file or the launcher window shows on every Settings page
+       (#4763), and so do settings that could not be saved (#5585). What Clear, Remove or
+       Refresh just did comes first, on the page that has those buttons, and goes when the
+       player leaves it. */
+    static char warnings[PLAYER_SETTINGS_NOTICES_MAX];
+    player_app_settings_notices_join(app, warnings, sizeof(warnings));
+    if (warnings[0] != '\0') model.notice = warnings;
     if (model.page == PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE && app->settings_result[0] != '\0') {
-        static char shown[sizeof(app->settings_result) + sizeof(app->settings_notice) + 2];
+        static char shown[sizeof(app->settings_result) + sizeof(warnings) + 2];
         snprintf(shown, sizeof(shown), "%s%s%s", app->settings_result,
-                 app->settings_notice[0] != '\0' ? " " : "", app->settings_notice);
+                 warnings[0] != '\0' ? " " : "", warnings);
         model.notice = shown;
     }
     /* The graphics preset's note (#2150) says where it applies, on the page that has its row:
@@ -1989,7 +1992,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     }
     if (model.page == PLAYER_UI_SETTINGS_PAGE_MAIN) {
         /* The main page's notice (a settings-file warning, #4763), printed when it changes. */
-        static char reported[sizeof(app->settings_notice)];
+        static char reported[sizeof(warnings)];
         const char *line = model.notice != NULL ? model.notice : "";
         if (strcmp(reported, line) != 0) {
             snprintf(reported, sizeof(reported), "%s", line);
@@ -6162,11 +6165,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                      NK_UI_STR(ADAPTER_LIBRARY_UPDATE_NOTICE), app->update.check.newest.version);
             model.update_notice = player->update_notice;
         }
-        /* The content import notice first, then a failed automatic save backup (#3405), the
-           data folder notice (#324), the library file's notice, the one summary of files
-           dropped together (#2007), what the command line had that was ignored, the first move's
-           kept copies (#2744), the saves the last run's recovery refused (#4584) and the last
-           cancel (#4884), in that order (player_state.c). */
+        /* The content import notice first, then a failed automatic save backup (#3405), settings
+           that could not be saved (#5585), the data folder notice (#324), the library file's
+           notice, the one summary of files dropped together (#2007), what the command line had
+           that was ignored, the first move's kept copies (#2744), the saves the last run's
+           recovery refused (#4584) and the last cancel (#4884), in that order (player_state.c). */
         player_app_library_notices_join(app, player->library_notice, sizeof(player->library_notice));
         if (player->library_notice[0] != '\0') model.library_notice = player->library_notice;
         if (player_app_rebuild_banner_visible(app)) {

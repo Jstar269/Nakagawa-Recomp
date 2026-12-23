@@ -2285,6 +2285,7 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
     if (!app) return NK_ERROR_GENERIC;
     app->settings_newer_schema = false;
     app->settings_unreadable = false;
+    app->settings_save_failed = false;
     int packs_dropped = 0;   /* "texture_packs" members not kept (texture_packs_read) */
     int font_notes_dropped = 0; /* "font_note_hidden" members not kept (font_note_hidden_read) */
 
@@ -2880,7 +2881,7 @@ void player_app_remember_picker_folder(PlayerApp *app, const char *picked, bool 
     }
     if (strcmp(folder, app->settings.picker_folder) == 0) return;
     snprintf(app->settings.picker_folder, sizeof(app->settings.picker_folder), "%s", folder);
-    (void)player_app_save_settings(app, NULL);
+    (void)player_app_persist_settings(app);
 }
 
 NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
@@ -3030,10 +3031,19 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     return NK_OK;
 }
 
-static void maybe_persist_settings(PlayerApp *app) {
-    if (app && app->settings_path[0]) {
-        player_app_save_settings(app, app->settings_path);
+NkResult player_app_persist_settings(PlayerApp *app) {
+    if (!app) return NK_ERROR_GENERIC;
+    NkResult saved = player_app_save_settings(app, NULL);
+    bool failed = saved != NK_OK && !app->settings_unreadable && !app->settings_newer_schema;
+    if (failed && !app->settings_save_failed) {
+        player_dev_log_add(app, "settings", "the settings could not be saved (%d)", (int)saved);
     }
+    app->settings_save_failed = failed;
+    return saved;
+}
+
+static void maybe_persist_settings(PlayerApp *app) {
+    if (app && app->settings_path[0]) (void)player_app_persist_settings(app);
 }
 
 static void graphics_preset_row_edited(PlayerApp *app);
@@ -9102,6 +9112,7 @@ void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out
     if (!app) return;
     const char *notices[] = {app->content_import_notice,
                              app->save_backup_failed ? NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED) : "",
+                             app->settings_save_failed ? NK_UI_STR(ADAPTER_SETTINGS_NOT_SAVED) : "",
                              app->data_folder_notice, app->library_notice, app->drop_notice,
                              app->cli_notice, app->kept_copies_notice, app->save_refused_notice,
                              app->cancel_notice, app->older_saves_notice};
@@ -9110,6 +9121,15 @@ void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out
         size_t used = strlen(out);
         snprintf(out + used, out_size - used, "%s%s", used ? " " : "", notices[i]);
     }
+}
+
+void player_app_settings_notices_join(const PlayerApp *app, char *out, size_t out_size) {
+    if (!out || out_size == 0u) return;
+    out[0] = '\0';
+    if (!app) return;
+    snprintf(out, out_size, "%s%s%s", app->settings_notice,
+             app->settings_notice[0] && app->settings_save_failed ? " " : "",
+             app->settings_save_failed ? NK_UI_STR(ADAPTER_SETTINGS_NOT_SAVED) : "");
 }
 
 /* The first move's kept copies (#2744), named once on the library: at most three saves, then
@@ -19974,7 +19994,7 @@ static void player_rebuild_record_answer(PlayerApp *app, bool rebuild_all) {
     snprintf(app->settings.rebuild_prompt_version,
              sizeof(app->settings.rebuild_prompt_version), "%s",
              app->outdated.player_version);
-    if (player_app_save_settings(app, NULL) != NK_OK) {
+    if (player_app_persist_settings(app) != NK_OK) {
         player_dev_log_add(app, "rebuild", "the prompt's answer could not be saved");
     }
     player_dev_log_add(app, "rebuild", "prompt answered: %s",
