@@ -6359,10 +6359,13 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 } else {
                     model.achievements_status = NK_UI_STR(ADAPTER_ACHIEVEMENT_PLAY_TO_LOAD);
                 }
-                /* With cheats or the 60 FPS game-logic package nothing is earned, and the page
+                /* With cheats, the 60 FPS game-logic package or a game whose memory is not
+                   where a PSP has it nothing is earned, and the page
                    says why before the game starts (player_app_achievements_block), in the
                    notice shape. */
                 model.achievements_notice = player_app_achievements_block(app, index);
+                /* Neither signing in nor playing would load a set for such a game. */
+                if (player_app_achievements_unsupported(app, index)) model.achievements_status = NULL;
             }
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
             {
@@ -6385,11 +6388,12 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                     printf(" more_hex=");
                     for (const char *c = model.achievements_more; *c; c++)
                         printf("%02x", (unsigned)(unsigned char)*c);
-                    printf(" notice=%d rows=%zu unlocked=%u points=%u/%u\n",
+                    printf(" notice=%d rows=%zu unlocked=%u points=%u/%u line=%d\n",
                            model.achievements_notice ? 1 : 0, model.achievement_count,
                            (unsigned)model.achievements_unlocked,
                            (unsigned)model.achievements_points_unlocked,
-                           (unsigned)model.achievements_points_total);
+                           (unsigned)model.achievements_points_total,
+                           model.achievements_status ? 1 : 0);
                     for (size_t i = 0; i < model.achievement_count; i++) {
                         printf("[PLAYER_UI_TEST] next_ui_title_achievement disc=%s index=%zu "
                                "state=%s icon=%s points=%u title_hex=",
