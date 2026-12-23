@@ -6244,6 +6244,8 @@ static int hle_run(void)
 #define IO_LOG 12u
 #define IO_PASSES 3u
 #define IO_FRAME_US 16683u
+#define IO_SOURCES 5u
+#define IO_WORDS (6u + 3u * IO_LOG)
 enum { IO_VBL = 1, IO_ALARM_A, IO_ALARM_B, IO_VTIMER };
 
 struct io_entry {
@@ -6255,7 +6257,7 @@ static volatile uint32_t s_io_on;           /* the log takes entries */
 static volatile uint32_t s_io_step;         /* what the interrupted thread is doing */
 static volatile uint32_t s_io_vbl;          /* VBLANK handler entries, always counted */
 static volatile uint32_t s_io_vbl_at;       /* time of the last one */
-static volatile uint32_t s_io_hold[IO_VTIMER + 1];  /* microseconds the next call of a source holds */
+static volatile uint32_t s_io_hold[IO_SOURCES];  /* microseconds the next call of a source holds */
 static volatile uint32_t s_io_again;        /* reschedules left for alarm A */
 
 static void io_spin(uint32_t from, uint32_t us)
@@ -6367,9 +6369,9 @@ static SceUID io_alarm(uint32_t from, uint32_t due, SceKernelAlarmHandler handle
 static void io_pass(const struct io_cell *c, uint32_t pass)
 {
     static char name[48];
-    uint32_t w[6u + 3u * IO_LOG];
+    uint32_t w[IO_WORDS];
     uint32_t start = 0u, end = 0u, before = 0u, after = 0u, flags = 0u;
-    for (uint32_t i = 0; i < 6u + 3u * IO_LOG; i++) {
+    for (uint32_t i = 0; i < IO_WORDS; i++) {
         w[i] = 0xffffffffu;
     }
     snprintf(name, sizeof(name), "%s-p%u", c->name, (unsigned int)pass);
@@ -6378,13 +6380,16 @@ static void io_pass(const struct io_cell *c, uint32_t pass)
     s_io_count = 0u;
     s_io_step = 1u;
     s_io_again = c->again;
-    for (uint32_t i = 0; i <= IO_VTIMER; i++) {
+    for (uint32_t i = 0; i < IO_SOURCES; i++) {
         s_io_hold[i] = 0u;
     }
     const SceUID vt = c->vtimer != 0u ? sceKernelCreateVTimer("io_vt", NULL) : -1;
     /* Start right after a VBLANK entry (bounded: 100 ms). */
     const uint32_t seen = s_io_vbl;
-    for (uint32_t i = 0; i < 1000u && s_io_vbl == seen; i++) {
+    for (uint32_t i = 0; i < 1000u; i++) {
+        if (s_io_vbl != seen) {
+            break;
+        }
         sceKernelDelayThread(100);
     }
     const uint32_t t0 = s_io_vbl_at;
@@ -6431,19 +6436,20 @@ static void io_pass(const struct io_cell *c, uint32_t pass)
         (void)sceKernelStopVTimer(vt);
         (void)sceKernelDeleteVTimer(vt);
     }
-    const uint32_t n = s_io_count;
+    const uint32_t entries = s_io_count;
+    const uint32_t n = entries < IO_LOG ? entries : IO_LOG;
     w[0] = start - t0;
     w[1] = end - t0;
     w[2] = before;
     w[3] = after - t0;
     w[4] = flags;
     w[5] = (a >= 0 ? 1u : 0u) | (b >= 0 ? 2u : 0u) | (vt >= 0 ? 4u : 0u);
-    for (uint32_t i = 0; i < n && i < IO_LOG; i++) {
+    for (uint32_t i = 0; i < n; i++) {
         w[6u + 3u * i] = (s_io_log[i].source << 8) | s_io_log[i].step;
         w[7u + 3u * i] = s_io_log[i].in - t0;
         w[8u + 3u * i] = s_io_log[i].out - t0;
     }
-    hle_record(name, "PASS", n, w, 6u + 3u * IO_LOG);
+    hle_record(name, "PASS", entries, w, IO_WORDS);
 }
 
 static int hle_run(void)
@@ -6451,18 +6457,21 @@ static int hle_run(void)
     /* Slot 0 of VBLANK is taken in the XMB context: the first free slot, as in hle-intr-cells. */
     hle_step("vbl-register");
     int slot = -1, reg = -1;
-    for (int s = 0; s < 16 && slot < 0; s++) {
+    for (int s = 0; s < 16; s++) {
         reg = sceKernelRegisterSubIntrHandler(PSP_VBLANK_INT, s, (void *)io_vbl_handler, NULL);
         if (reg >= 0) {
             slot = s;
+            break;
         }
     }
     const int en = slot >= 0 ? sceKernelEnableSubIntr(PSP_VBLANK_INT, slot) : -1;
     const uint32_t w[2] = {(uint32_t)slot, (uint32_t)en};
     hle_record("vbl-register", slot >= 0 && en >= 0 ? "PASS" : "FAIL", (uint32_t)reg, w, 2);
-    for (uint32_t i = 0; i < IO_CELL_COUNT && slot >= 0 && en >= 0; i++) {
-        for (uint32_t pass = 0; pass < IO_PASSES; pass++) {
-            io_pass(&k_io_cells[i], pass);
+    if (slot >= 0 && en >= 0) {
+        for (uint32_t i = 0; i < IO_CELL_COUNT; i++) {
+            for (uint32_t pass = 0; pass < IO_PASSES; pass++) {
+                io_pass(&k_io_cells[i], pass);
+            }
         }
     }
     /* A registered handler is released on every path. */

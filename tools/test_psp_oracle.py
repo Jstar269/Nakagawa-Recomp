@@ -9739,6 +9739,7 @@ class HleIssuesProbeTests(unittest.TestCase):
             "(uint32_t)(sceKernelGetSystemTimeLow() - t0) < us",
             "(uint32_t)(sceKernelGetSystemTimeLow() - base) < us",
             "(uint32_t)(sceKernelGetSystemTimeLow() - start) < CE_COUNT_WINDOW_US",
+            "(uint32_t)(sceKernelGetSystemTimeLow() - from) < us",
         ]))
         for banned in ("for (;;)", "do {", "goto ", "malloc(", "sceKernelAllocPartitionMemory"):
             self.assertNotIn(banned, code)
@@ -9782,7 +9783,7 @@ class HleIssuesProbeTests(unittest.TestCase):
         helpers = {name for name, body in functions.items()
                    if self.MEASURED_CALL_RE.search(body) and "hle_step(" not in body
                    and name not in self.HANDLERS}
-        self.assertEqual(helpers, {"ic_vbl_align", "ca_snap", "ce_kernel"})
+        self.assertEqual(helpers, {"ic_vbl_align", "ca_snap", "ce_kernel", "io_alarm"})
         event_re = re.compile(r"\bhle_step\(|\bhle_record\(|" + self.MEASURED_CALL_RE.pattern
                               + r"|\b(?:" + "|".join(sorted(helpers)) + r")\(")
         checked = 0
