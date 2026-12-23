@@ -9436,6 +9436,40 @@ static void write_tree_file(const char *root, const char *relative, const char *
     write_text_file(path, text);
 }
 
+/* package_cache.ANALYZER_SOURCES: the files analyzer_sha256 covers. */
+static const char *const k_analyzer_sources[] = {
+    "tools/analyze.py",
+    "tools/analyze_cfg.py",
+    "tools/build_profile.py",
+    "tools/code_capture.py",
+    "tools/codegen_hst_stubs.py",
+    "tools/codegen_llvm.py",
+    "tools/compat_overrides.py",
+    "tools/elf_bounds.py",
+    "tools/enhancement_package.py",
+    "tools/entry_frame_balance.py",
+    "tools/gen_nidnames.py",
+    "tools/host_stubs.py",
+    "tools/imports.py",
+    "tools/llvm_ir.py",
+    "tools/lowering_plan.py",
+    "tools/makefile_text.py",
+    "tools/miss_seeds.py",
+    "tools/nid_name_proof.py",
+    "tools/prx_reloc_model.py",
+    "tools/prxload.py",
+    "tools/psp_import_table.py",
+    "src/rt/hle_evidence.h",
+};
+#define ANALYZER_SOURCE_COUNT (sizeof(k_analyzer_sources) / sizeof(k_analyzer_sources[0]))
+
+/* Each file holds its own path. */
+static void write_analyzer_sources(const char *root) {
+    for (size_t i = 0; i < ANALYZER_SOURCE_COUNT; i++) {
+        write_tree_file(root, k_analyzer_sources[i], k_analyzer_sources[i]);
+    }
+}
+
 /* The identity a build records about its Nakagawa is computed twice: by
  * tools/nk_core/package_cache.py when a package is built, and by the player
  * when it asks whether a package is outdated. They must agree byte for byte,
@@ -9466,20 +9500,19 @@ static void test_build_identity_matches_the_python_digest(void) {
         {"mk/readme.txt", "not a rule\n"},
         {"assets/vfpu/lut.dat", "lut\n"},
         {"assets/vfpu/sub/more.bin", "more\n"},
-        {"tools/analyze.py", "analyzer\n"},
-        {"tools/analyze_cfg.py", "analyzer cfg\n"},
         {"tools/codegen.py", "codegen\n"},
         {"tools/title_codegen_plan.py", "planner\n"},
     };
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
         write_tree_file(root, files[i][0], files[i][1]);
     }
+    write_analyzer_sources(root);
     NkPackageBuildIdentity identity;
     assert(nk_title_manifest_source_build_identity(root, &identity));
     assert(strcmp(identity.runtime_source_digest,
-                  "61aa969c1ec9460b856e36b5f4703a2f809bbd6d385d640f1ec930ade70da478") == 0);
+                  "29b6b2992524625b7a46c17cd4a61f522c3ea63f680dfc7c1cae32793b338bad") == 0);
     assert(strcmp(identity.analyzer_sha256,
-                  "26c67376bb3f60f0df716d10fc029e64949afe8adc5ed750b37267cfa588cb72") == 0);
+                  "7bc21f35b433335db7838f68f9ddd3e36719a09f2b5af656b8940659b0e021cf") == 0);
     assert(strcmp(identity.codegen_sha256,
                   "bd472cf656c14d9ac711ff39655f747c8d25f97d1f735905bd771a40d0054929") == 0);
     assert(strcmp(identity.planner_sha256,
@@ -9489,6 +9522,15 @@ static void test_build_identity_matches_the_python_digest(void) {
     NkPackageBuildIdentity changed;
     assert(nk_title_manifest_source_build_identity(root, &changed));
     assert(!nk_package_build_identity_equal(&identity, &changed));
+    assert(strcmp(identity.analyzer_sha256, changed.analyzer_sha256) == 0);
+    /* So is a change to any file the translator uses (#5696). */
+    for (size_t i = 0; i < ANALYZER_SOURCE_COUNT; i++) {
+        write_tree_file(root, k_analyzer_sources[i], "changed\n");
+        assert(nk_title_manifest_source_build_identity(root, &changed));
+        assert(strcmp(identity.analyzer_sha256, changed.analyzer_sha256) != 0);
+        write_tree_file(root, k_analyzer_sources[i], k_analyzer_sources[i]);
+    }
+    assert(nk_title_manifest_source_build_identity(root, &changed));
     assert(strcmp(identity.analyzer_sha256, changed.analyzer_sha256) == 0);
     /* Without the translator's files there is no build to compare with. */
     char missing[NATIVE_TEST_PATH_MAX + 128];
@@ -11988,8 +12030,7 @@ static void test_outdated_packages_rebuild(PlayerApp *app, const char *user_root
         assert(!player_source_root_from_cli("C:\\tree\\tools\\nk_cli.py", root, 3u));
     }
 
-    write_tree_file(install_root, "tools/analyze.py", "analyzer, this version\n");
-    write_tree_file(install_root, "tools/analyze_cfg.py", "analyzer cfg, this version\n");
+    write_analyzer_sources(install_root);
     write_tree_file(install_root, "tools/codegen.py", "codegen, this version\n");
     write_tree_file(install_root, "tools/title_codegen_plan.py", "planner, this version\n");
     write_tree_file(install_root, "src/rt/runtime.c", "int runtime_this_version;\n");

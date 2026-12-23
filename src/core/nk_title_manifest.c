@@ -7951,30 +7951,51 @@ static bool package_runtime_source_digest(const char *source_root, char out_hex[
     return true;
 }
 
-/* analyzer_sha256 covers analyze.py and the module split out of it, the way
- * package_cache.analyzer_sources_sha256 does: SHA-256 over each source's name, NUL, the
- * lowercase hex SHA-256 of its bytes, NUL, in the order of package_cache.ANALYZER_SOURCES. */
-static bool package_analyzer_sources_digest(const char *source_root,
-                                            const char analyze_hex[65],
-                                            char out_hex[65]) {
-    char absolute[NK_MAX_PATH * 2];
-    char cfg_hex[65];
+/* analyzer_sha256 covers every file that decides what the generated C looks like, except
+ * codegen.py, the way package_cache.analyzer_sources_sha256 does: SHA-256 over each source's
+ * path, NUL, the lowercase hex SHA-256 of its bytes, NUL. The list is
+ * package_cache.ANALYZER_SOURCES, in its order; tools/test_package_cache.py compares the two. */
+static bool package_analyzer_sources_digest(const char *source_root, char out_hex[65]) {
+    static const char * const analyzer_sources[] = {
+        "tools/analyze.py",
+        "tools/analyze_cfg.py",
+        "tools/build_profile.py",
+        "tools/code_capture.py",
+        "tools/codegen_hst_stubs.py",
+        "tools/codegen_llvm.py",
+        "tools/compat_overrides.py",
+        "tools/elf_bounds.py",
+        "tools/enhancement_package.py",
+        "tools/entry_frame_balance.py",
+        "tools/gen_nidnames.py",
+        "tools/host_stubs.py",
+        "tools/imports.py",
+        "tools/llvm_ir.py",
+        "tools/lowering_plan.py",
+        "tools/makefile_text.py",
+        "tools/miss_seeds.py",
+        "tools/nid_name_proof.py",
+        "tools/prx_reloc_model.py",
+        "tools/prxload.py",
+        "tools/psp_import_table.py",
+        "src/rt/hle_evidence.h",
+    };
     static const uint8_t nul = 0;
-    if (!package_source_absolute(source_root, "tools/analyze_cfg.py", absolute,
-                                 sizeof(absolute)) ||
-        !nk_platform_file_exists(absolute) || !package_hash_file(absolute, cfg_hex)) {
-        return false;
-    }
+    char absolute[NK_MAX_PATH * 2];
+    char hex[65];
     NkSha256 ctx;
     nk_sha256_init(&ctx);
-    nk_sha256_update(&ctx, (const uint8_t *)"analyze.py", 10u);
-    nk_sha256_update(&ctx, &nul, 1u);
-    nk_sha256_update(&ctx, (const uint8_t *)analyze_hex, 64u);
-    nk_sha256_update(&ctx, &nul, 1u);
-    nk_sha256_update(&ctx, (const uint8_t *)"analyze_cfg.py", 14u);
-    nk_sha256_update(&ctx, &nul, 1u);
-    nk_sha256_update(&ctx, (const uint8_t *)cfg_hex, 64u);
-    nk_sha256_update(&ctx, &nul, 1u);
+    for (size_t i = 0; i < sizeof(analyzer_sources) / sizeof(analyzer_sources[0]); i++) {
+        const char *name = analyzer_sources[i];
+        if (!package_source_absolute(source_root, name, absolute, sizeof(absolute)) ||
+            !nk_platform_file_exists(absolute) || !package_hash_file(absolute, hex)) {
+            return false;
+        }
+        nk_sha256_update(&ctx, (const uint8_t *)name, strlen(name));
+        nk_sha256_update(&ctx, &nul, 1u);
+        nk_sha256_update(&ctx, (const uint8_t *)hex, 64u);
+        nk_sha256_update(&ctx, &nul, 1u);
+    }
     package_identity_finish(&ctx, out_hex);
     return true;
 }
@@ -7982,14 +8003,14 @@ static bool package_analyzer_sources_digest(const char *source_root,
 bool nk_title_manifest_source_build_identity(const char *source_root,
                                              NkPackageBuildIdentity *out) {
     static const char * const tools[] = {
-        "tools/analyze.py", "tools/codegen.py", "tools/title_codegen_plan.py"
+        "tools/codegen.py", "tools/title_codegen_plan.py"
     };
     char absolute[NK_MAX_PATH * 2];
     if (!out) return false;
     memset(out, 0, sizeof(*out));
     if (!source_root || !*source_root || !nk_platform_dir_exists(source_root)) return false;
     char *const targets[] = {
-        out->analyzer_sha256, out->codegen_sha256, out->planner_sha256
+        out->codegen_sha256, out->planner_sha256
     };
     for (size_t i = 0; i < sizeof(tools) / sizeof(tools[0]); i++) {
         if (!package_source_absolute(source_root, tools[i], absolute, sizeof(absolute)) ||
@@ -7998,9 +8019,7 @@ bool nk_title_manifest_source_build_identity(const char *source_root,
             return false;
         }
     }
-    char analyze_hex[65];
-    memcpy(analyze_hex, out->analyzer_sha256, sizeof(analyze_hex));
-    if (!package_analyzer_sources_digest(source_root, analyze_hex, out->analyzer_sha256) ||
+    if (!package_analyzer_sources_digest(source_root, out->analyzer_sha256) ||
         !package_runtime_source_digest(source_root, out->runtime_source_digest)) {
         memset(out, 0, sizeof(*out));
         return false;

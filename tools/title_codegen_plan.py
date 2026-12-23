@@ -2237,7 +2237,7 @@ def _cache_key_for_build(
     )
     tool_digests = {
         "planner": package_cache.sha256_file(ROOT / "tools" / "title_codegen_plan.py"),
-        "analyzer": package_cache.analyzer_sources_sha256(ROOT / "tools"),
+        "analyzer": package_cache.analyzer_sources_sha256(ROOT),
         "codegen": package_cache.sha256_file(ROOT / "tools" / "codegen.py"),
     }
     options["planner_sha256"] = tool_digests["planner"]

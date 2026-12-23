@@ -3846,13 +3846,14 @@ class AnalyzerSourcesKeyTests(unittest.TestCase):
 
     def digest_after(self, edit_name: str | None) -> str:
         with tempfile.TemporaryDirectory() as tmp:
-            tools = Path(tmp)
+            root = Path(tmp)
             for name in package_cache.ANALYZER_SOURCES:
-                (tools / name).write_text("# " + name + "\n", encoding="utf-8")
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text("# " + name + "\n", encoding="utf-8")
             if edit_name is not None:
-                with (tools / edit_name).open("a", encoding="utf-8") as handle:
+                with (root / edit_name).open("a", encoding="utf-8") as handle:
                     handle.write("# edited\n")
-            return str(package_cache.analyzer_sources_sha256(tools))
+            return str(package_cache.analyzer_sources_sha256(root))
 
     def test_a_change_to_any_analyzer_source_changes_the_key(self) -> None:
         base = self.digest_after(None)
@@ -3861,10 +3862,50 @@ class AnalyzerSourcesKeyTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertNotEqual(base, self.digest_after(name))
 
-    def test_the_split_cfg_module_is_covered(self) -> None:
-        self.assertIn("analyze_cfg.py", package_cache.ANALYZER_SOURCES)
-        for name in package_cache.ANALYZER_SOURCES:
-            self.assertTrue((Path(__file__).resolve().parent / name).is_file(), name)
+    @staticmethod
+    def generator_modules() -> set[str]:
+        """codegen.py, analyze.py and every project module they import, at any depth and also
+        inside a function, as paths from the repository root."""
+        tools = ROOT / "tools"
+        found: set[str] = set()
+        waiting = [tools / "codegen.py", tools / "analyze.py"]
+        while waiting:
+            path = waiting.pop()
+            name = path.relative_to(ROOT).as_posix()
+            if name in found:
+                continue
+            found.add(name)
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=name)):
+                if isinstance(node, ast.Import):
+                    modules = [alias.name for alias in node.names]
+                    folder = tools
+                elif isinstance(node, ast.ImportFrom):
+                    base = node.module or ""
+                    modules = [base, *(f"{base}.{alias.name}".lstrip(".") for alias in node.names)]
+                    folder = path.parents[node.level - 1] if node.level else tools
+                else:
+                    continue
+                for module in modules:
+                    target = folder.joinpath(*module.removeprefix("tools.").split("."))
+                    waiting.extend(candidate for candidate in (target.with_suffix(".py"), target / "__init__.py")
+                                   if module and candidate.is_file())
+        return found
+
+    def test_every_file_the_generator_uses_is_covered(self) -> None:
+        """#5696: only four files were, so an update that changed another one kept the old code."""
+        import codegen
+
+        modules = self.generator_modules()
+        self.assertIn("tools/entry_frame_balance.py", modules)
+        used = modules | {Path(codegen.EVIDENCE_HEADER).resolve().relative_to(ROOT).as_posix()}
+        # codegen.py is the key's own codegen_sha256.
+        self.assertEqual(sorted(package_cache.ANALYZER_SOURCES), sorted(used - {"tools/codegen.py"}))
+
+    def test_the_player_covers_the_same_files_in_the_same_order(self) -> None:
+        source = (ROOT / "src" / "core" / "nk_title_manifest.c").read_text(encoding="utf-8")
+        listed = re.search(r"analyzer_sources\[\] = \{(.*?)\};", source, re.S)
+        assert listed is not None
+        self.assertEqual(tuple(re.findall(r'"([^"]+)"', listed.group(1))), package_cache.ANALYZER_SOURCES)
 
     def test_both_key_builders_use_the_analyzer_sources(self) -> None:
         for module in (nk_cli, title_codegen_plan):

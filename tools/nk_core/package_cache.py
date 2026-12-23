@@ -108,20 +108,46 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-# The analyzer is analyze.py plus the modules split out of it; the cache key covers all of them.
-ANALYZER_SOURCES = ("analyze.py", "analyze_cfg.py")
+# Every file that decides what the generated C looks like, except codegen.py, whose digest is a
+# key component of its own: analyze.py, each project module that it or codegen.py imports, and the
+# table codegen.py reads (EVIDENCE_HEADER). A module one of them newly imports is added here and to
+# the list in src/core/nk_title_manifest.c; tools/test_package_cache.py fails until it is.
+ANALYZER_SOURCES = (
+    "tools/analyze.py",
+    "tools/analyze_cfg.py",
+    "tools/build_profile.py",
+    "tools/code_capture.py",
+    "tools/codegen_hst_stubs.py",
+    "tools/codegen_llvm.py",
+    "tools/compat_overrides.py",
+    "tools/elf_bounds.py",
+    "tools/enhancement_package.py",
+    "tools/entry_frame_balance.py",
+    "tools/gen_nidnames.py",
+    "tools/host_stubs.py",
+    "tools/imports.py",
+    "tools/llvm_ir.py",
+    "tools/lowering_plan.py",
+    "tools/makefile_text.py",
+    "tools/miss_seeds.py",
+    "tools/nid_name_proof.py",
+    "tools/prx_reloc_model.py",
+    "tools/prxload.py",
+    "tools/psp_import_table.py",
+    "src/rt/hle_evidence.h",
+)
 
 
-def analyzer_sources_sha256(tools_dir: Path) -> str:
+def analyzer_sources_sha256(repository_root: Path) -> str:
     """One digest over every analyzer source file, so a change to any of them changes the cache key.
 
-    SHA-256 over each source's name, NUL, the hex SHA-256 of its bytes, NUL, in ANALYZER_SOURCES order.
+    SHA-256 over each source's path, NUL, the hex SHA-256 of its bytes, NUL, in ANALYZER_SOURCES order.
     ``package_analyzer_sources_digest`` in ``src/core/nk_title_manifest.c`` computes the same value for
     the player, which must agree or it calls every package outdated.
     """
     digest = hashlib.sha256()
     for name in ANALYZER_SOURCES:
-        digest.update(name.encode("ascii") + b"\0" + sha256_file(tools_dir / name).encode("ascii") + b"\0")
+        digest.update(name.encode("ascii") + b"\0" + sha256_file(repository_root / name).encode("ascii") + b"\0")
     return digest.hexdigest()
 
 
