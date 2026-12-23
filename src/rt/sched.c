@@ -664,6 +664,8 @@ static void vtime_refresh(void);
 static uint32_t s_pending_vblanks;
 /* Undelivered episodes in the batch detached by scheduler_service_pending. */
 static uint32_t s_vblank_batch_remaining;
+/* In a VBLANK episode: another one follows before any guest thread runs. */
+int sched_vblank_more_owed(void) { return s_vblank_batch_remaining != 0u; }
 #if defined(__3DS__) || defined(SR_HLE_THREAD_SELFTEST)
 /* The software scanout snapshot is repeated within a detached VBLANK batch.
  * Reuse its exact observation until a guest interrupt or a host writer can

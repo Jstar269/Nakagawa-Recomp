@@ -3118,6 +3118,9 @@ int      sr_thread_has_pending_callbacks(uint32_t thread_uid);
 int      sr_thread_dispatch_callbacks(void);
 int      sr_vblank_dispatch_registered(void);
 void     sr_vblank_tick(void);
+/* Asked inside sr_vblank_tick: whether another VBLANK of the same catch-up follows before any
+ * guest thread runs (#5637). */
+int      sched_vblank_more_owed(void);
 #if defined(__3DS__) || defined(SR_HLE_THREAD_SELFTEST)
 /* Exact software scanout observation within the current VBLANK service batch. */
 int      sched_scanout_batch_clean(void);

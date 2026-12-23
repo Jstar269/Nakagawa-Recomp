@@ -1747,6 +1747,10 @@ int ctrl_refresh_newest(uint32_t buttons, uint8_t lx, uint8_t ly, uint64_t poll_
  * it: the next VBLANK sample carries them, as it would carry the unconsumed pulses without the
  * part. 0 unless a refresh ran. */
 uint32_t ctrl_unread_refresh_taps(void);
+/* The window's presses no guest call has been handed (#5637, hle_input.c). */
+uint32_t ctrl_unread_taps(void);
+void ctrl_taps_drop(void);
+void ctrl_taps_latched(uint32_t taps, int more_owed);
 
 
 /* Success-result exceptions named in the end-of-run summary. sceKernelVolatileMemUnlock is absent:

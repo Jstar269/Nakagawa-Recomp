@@ -72887,6 +72887,96 @@ static void test_ctrl_late_refresh(void) {
     sr_hle_test_ctrl_ring_reset();
 }
 
+/* #5637: a press and release that arrive together at the end of a stutter. The VBLANKs the stutter
+ * missed are delivered through the production scheduler, one after another, before the guest
+ * reads; a read of one buffer takes only the newest sample, so every one of them has the tap.
+ *
+ * MUTANT: leave ctrl_unread_taps() out of the sample -- only the first of the 24 has CROSS, and
+ *   the first read below fails.
+ * MUTANT: age the taps in every episode of a catch-up -- the tap is gone after six of the 24, and
+ *   the same read fails.
+ * MUTANT: never age them -- the tap made while nothing read the pad acts seconds later. */
+static void tap_catch_up(uint32_t episodes) {
+    s_vtime_us += episodes * 16683u;
+    s_pending_vblanks = episodes;
+    s_pending_interrupts |= SCHED_INTR_VBLANK;
+    scheduler_service_pending();
+}
+
+static uint32_t tap_read_one(void) {
+    return ctrlc_call(NID_SCE_CTRL_READ_BUFFER_POSITIVE, CTRL_OK_BUF, 1u) == 1u
+               ? MEM_R32(CTRL_OK_BUF + 4u) : 0xffffffffu;
+}
+
+static void test_ctrl_tap_survives_a_stutter(void) {
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_ctrl_sampling_reset();
+    sr_hle_test_ctrl_ring_reset();
+    s_test_gui_on = 1;
+    s_test_gui_interactive = 1;
+    s_test_gui_buttons = 0u;
+    tap_catch_up(1u);
+    expect(tap_read_one() == 0u, "stutter tap: a pad at rest reads nothing");
+
+    /* 400 ms of missed VBLANKs, the tap taken by the first of them. */
+    s_test_gui_pulse = NK_PSP_BTN_CROSS_BIT;
+    tap_catch_up(24u);
+    expect(s_test_gui_pulse == 0u, "stutter tap: the first sample of the catch-up took the tap");
+    expect(tap_read_one() == NK_PSP_BTN_CROSS_BIT,
+           "stutter tap: a read of one buffer after the catch-up has the tap");
+    tap_catch_up(1u);
+    expect(tap_read_one() == 0u, "stutter tap: once read it is released, not pressed again");
+
+    /* The game may still draw for a frame or more before it reads. */
+    s_test_gui_pulse = NK_PSP_BTN_CROSS_BIT;
+    tap_catch_up(24u);
+    for (int i = 0; i < 5; i++) tap_catch_up(1u);
+    expect(tap_read_one() == NK_PSP_BTN_CROSS_BIT,
+           "stutter tap: it is still there five VBLANKs after the catch-up");
+    tap_catch_up(1u);
+    expect(tap_read_one() == 0u, "stutter tap: and released after that read");
+
+    /* A title that reads nothing for longer, as while it loads, does not get an old tap. */
+    s_test_gui_pulse = NK_PSP_BTN_CROSS_BIT;
+    for (int i = 0; i < 6; i++) tap_catch_up(1u);
+    s_test_gui_pulse = NK_PSP_BTN_CIRCLE_BIT;
+    tap_catch_up(1u);
+    expect(tap_read_one() == NK_PSP_BTN_CIRCLE_BIT,
+           "stutter tap: a tap made while nothing read the pad ends after six samples, and a newer "
+           "one does not keep it");
+
+    /* A latch read is handed the newest sample too, so it ends the tap as a buffer read does. */
+    tap_catch_up(1u);
+    (void)tap_read_one();
+    sr_hle_test_ctrl_latch_reset();
+    s_test_gui_pulse = NK_PSP_BTN_CROSS_BIT;
+    tap_catch_up(24u);
+    expect(ctrlc_call(CTRLC_NID_READ_LATCH, CTRL_LATCH_OUT, 0u) == 24u &&
+               MEM_R32(CTRL_LATCH_OUT) == NK_PSP_BTN_CROSS_BIT &&
+               MEM_R32(CTRL_LATCH_OUT + 4u) == 0u,
+           "stutter tap: the latch reports one press");
+    tap_catch_up(1u);
+    expect(ctrlc_call(CTRLC_NID_READ_LATCH, CTRL_LATCH_OUT, 0u) == 1u &&
+               MEM_R32(CTRL_LATCH_OUT) == 0u && MEM_R32(CTRL_LATCH_OUT + 4u) == NK_PSP_BTN_CROSS_BIT,
+           "stutter tap: then its release");
+
+    /* With a sampling cycle the VBLANK stores no sample itself: the next cycle sample has it. */
+    (void)tap_read_one();
+    expect(ctrlc_call(NID_SCE_CTRL_SET_SAMPLING_CYCLE, 5555u, 0u) == 0u, "stutter tap: cycle 5555");
+    s_test_gui_pulse = NK_PSP_BTN_CROSS_BIT;
+    tap_catch_up(24u);
+    s_vtime_us += 5555u;
+    expect(tap_read_one() == NK_PSP_BTN_CROSS_BIT,
+           "stutter tap: the cycle sample after the catch-up has the tap");
+
+    s_test_gui_on = 0;
+    s_test_gui_interactive = 0;
+    s_test_gui_pulse = 0u;
+    sr_hle_test_ctrl_sampling_reset();
+    sr_hle_test_ctrl_ring_reset();
+}
+
 /* Late pad sampling (ace.h, contract 11.3.9): sched_vblank_deadline_ns on a controlled host
  * clock, then sr_enhancement_update_begin on a guest thread with the paced scheduler: the plan
  * warms on ACE_PAD_WARM measured updates, the thread is held in a delay wait, the test runs as
@@ -84851,6 +84941,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_volatile_mem_lock_departures_and_type();
     test_ctrl_sampling_contract();
     test_ctrl_late_refresh();
+    test_ctrl_tap_survives_a_stutter();
     test_cheats_are_off_unless_switched_on();
     test_cheats_every_code_type_at_vblank();
     test_cheats_refuse_code_writes_and_bad_lines_by_name();
