@@ -8990,6 +8990,7 @@ typedef struct {
     int color_test_enable; uint32_t color_test, color_ref, color_test_mask;
     int stencil_enable; uint32_t stencil_test, stencil_op;
     int fog_enable; uint32_t fog_color;
+    uint32_t fbp;   /* build_state binds a texture inside the target it draws into as a snapshot (#5677) */
     uint32_t fbfmt;
     uint32_t fbw;   /* build_state bounds the scissor by the stride (#2193) */
     int dither_enable; int8_t dith[4][4];
@@ -9030,6 +9031,7 @@ static void snap_fill(StateSnap *o, int persp, int sprite) {
     o->stencil_enable = g->stencil_enable;
     o->stencil_test = g->stencil_test; o->stencil_op = g->stencil_op;
     o->fog_enable = g->fog_enable; o->fog_color = g->fog_color;
+    o->fbp = g->fbp;
     o->fbfmt = g->fbfmt;
     o->fbw = g->fbw;
     o->dither_enable = g->dither_enable;

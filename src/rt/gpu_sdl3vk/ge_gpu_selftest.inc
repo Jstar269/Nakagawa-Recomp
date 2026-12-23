@@ -3805,6 +3805,80 @@ static int coherence_run_texture_dirty_same_state(void) {
     return 1;
 }
 
+/* ---- the framebuffer address alone changes between two textured draws (#5677) -------------
+ *
+ * Whether a texture is another target's image, or the image being drawn into (then a snapshot
+ * copy of it), depends on the framebuffer address, so the cached state template must not outlive
+ * a change of it. Target A is blue with a green box and is the texture of every draw here.
+ *  - A to B: A's box is copied to A's corner, then only the address changes to B and that corner
+ *    is copied to B. Before, B got the snapshot from before the first copy: blue.
+ *  - B to A: A's corner is drawn to B, then only the address changes to A and the box is drawn to
+ *    another place in A. Before, that draw sampled the image it drew into, which Vulkan does not
+ *    allow (`--validation` reports it); it must read the snapshot. */
+static int fbs_sprite(int x, int y, int u, int v, uint32_t c) {
+    GeVtx p0, p1;
+    ge_state_note_external_write();   /* the case writes GE state directly, as a command would */
+    wrap_vtx(&p0, (float)x, (float)y, c); p0.u = (float)u; p0.v = (float)v;
+    wrap_vtx(&p1, (float)(x + 8), (float)(y + 8), c); p1.u = (float)(u + 8); p1.v = (float)(v + 8);
+    return hook_sprite(&p0, &p1, 0) == 1;
+}
+
+static int coherence_run_fb_address_switch(void) {
+    const char *name = "fb-address-switch";
+    const uint32_t base_a = 0x04000000u, base_b = 0x04100000u, stride = 512u, rgb = 0x00FFFFFFu;
+    const uint32_t blue = 0xFFFF0000u, green = 0xFF00FF00u;   /* ABGR */
+    int ok = 1;
+    for (int order = 0; order < 2; order++) {
+        coherence_reset_targets();
+        coherence_fill_raw((uint8_t *)SR_HOST(base_a), stride * FB_H, 4u, blue);
+        coherence_fill_raw((uint8_t *)SR_HOST(base_b), stride * FB_H, 4u, 0u);
+        sr_gpu_vram_dirty(base_a, stride * FB_H * 4u);
+        sr_gpu_vram_dirty(base_b, stride * FB_H * 4u);
+        wrap_state(base_a, stride);
+        ge_set_gpu_hooks(&k_hooks);
+        int drew = fbs_sprite(40, 40, 0, 0, green);   /* the box, untextured */
+        s_ge->tex_enable = 1;
+        s_ge->tex_addr = base_a;
+        s_ge->tex_bufw = stride;
+        s_ge->tex_fmt = 3;
+        s_ge->tex_w = 64;
+        s_ge->tex_h = 64;
+        s_ge->tex_func = 3;      /* REPLACE */
+        s_ge->tex_filter = 0;    /* NEAREST */
+        const uint32_t white = 0xFFFFFFFFu;
+        uint32_t want_b, got_b, got_a;
+        int snapshot = 1;
+        if (order == 0) {
+            drew = drew && fbs_sprite(0, 0, 40, 40, white);
+            s_ge->fbp = base_b;
+            drew = drew && fbs_sprite(100, 100, 0, 0, white);
+            want_b = green;
+        } else {
+            s_ge->fbp = base_b;
+            drew = drew && fbs_sprite(100, 100, 0, 0, white);
+            s_ge->fbp = base_a;
+            drew = drew && fbs_sprite(0, 0, 40, 40, white);
+            snapshot = s_nbatch && s_batch[s_nbatch - 1u].tsnap && !s_batch[s_nbatch - 1u].tsrc;
+            want_b = blue;
+        }
+        drew = drew && submit_pending();
+        got_a = MEM_R32(base_a + (4u * stride + 4u) * 4u) & rgb;
+        got_b = MEM_R32(base_b + (104u * stride + 104u) * 4u) & rgb;
+        if (!drew || got_a != (green & rgb) || got_b != (want_b & rgb) || !snapshot) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL %s: drawn=%d A's corner=%06x (want %06x) "
+                    "B=%06x (want %06x) snapshot=%d (want 1)%s\n", name, order ? "B to A" : "A to B", drew,
+                    got_a, green & rgb, got_b, want_b & rgb, snapshot,
+                    !snapshot ? " -- the draw samples the image it draws into" :
+                    got_b != (want_b & rgb) ? " -- the draw sampled the old target's stale snapshot" : "");
+            ok = 0;
+        }
+    }
+    coherence_reset_targets();
+    if (ok) printf("gpu coherence selftest: PASS %-22s a new framebuffer address alone rebuilds the draw state, "
+                   "both ways\n", name);
+    return ok;
+}
+
 /* The clean-page index of hook_vram_dirty (#282). A notified store into a page no cached texture
  * reads marks the page, so a second store there skips the texture scan; a texture created later
  * on that page must clear the mark, or the store that next changes its texels is skipped and the
@@ -21334,6 +21408,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "vertex-vram-quiet") == 0) return coherence_run_vertex_vram_quiet();
         if (strcmp(only, "through-float-z") == 0) return coherence_run_through_float_z();
         if (strcmp(only, "clut-stride-padding") == 0) return coherence_run_clut_stride_padding();
+        if (strcmp(only, "fb-address-switch") == 0) return coherence_run_fb_address_switch();
         if (strcmp(only, "texture-ram-linear-tail") == 0) return coherence_run_texture_ram_linear_tail();
         if (strcmp(only, "texture-ram-dcache-line") == 0) return coherence_run_texture_ram_dcache_line();
         if (strcmp(only, "depth-alias-no-zwrite") == 0) return coherence_run_depth_alias_no_zwrite();
@@ -21467,6 +21542,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_submit_batch()) ok = 0;
     if (!coherence_run_upload_sequence()) ok = 0;
     if (!coherence_run_texture_dirty_same_state()) ok = 0;
+    if (!coherence_run_fb_address_switch()) ok = 0;
     if (!coherence_run_texture_clean_page_index()) ok = 0;
     if (!coherence_run_texture_ram_unnotified_change()) ok = 0;
     if (!coherence_run_texture_ram_dcache_line()) ok = 0;

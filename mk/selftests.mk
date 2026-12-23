@@ -1679,6 +1679,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-vram-view
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-vram-view
 	$(GPU_COHERENCE_RUN) --validation --case rtt-vram-view
+	$(GPU_COHERENCE_RUN) --validation --case fb-address-switch
 	$(GPU_COHERENCE_RUN) --validation --case rtt-depth-alias
 	$(GPU_COHERENCE_RUN) --validation --scale 4 --case rtt-depth-alias
 	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --case rtt-palette
