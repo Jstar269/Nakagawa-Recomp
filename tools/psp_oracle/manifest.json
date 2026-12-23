@@ -9017,7 +9017,7 @@
       "status": "implemented",
       "hardware_evidence": "NOT_RUN",
       "evidence_note": "Built as case 216. No hardware run is cited.",
-      "group": "interrupt",
+      "group": "kernel",
       "source": "tests/fixtures/psp_oracle/probe_hle_issues.c",
       "prx": "hle_intr_order.prx",
       "apis": ["sceKernelRegisterSubIntrHandler", "sceKernelReleaseSubIntrHandler", "sceKernelEnableSubIntr", "sceKernelDisableSubIntr", "sceKernelCpuSuspendIntr", "sceKernelCpuResumeIntr", "sceKernelSetAlarm", "sceKernelCancelAlarm", "sceKernelCreateVTimer", "sceKernelSetVTimerHandler", "sceKernelStartVTimer", "sceKernelStopVTimer", "sceKernelDeleteVTimer", "sceKernelDelayThread", "sceKernelGetSystemTimeLow"],
