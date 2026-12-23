@@ -408,6 +408,10 @@ typedef enum {
                                   (follow the window), 1 = 16:9, 2 = 21:9, 3 = 32:9. Shown only when
                                   Widescreen is on; the line carries wideshape=<shape> after smart2d,
                                   before cull, only when Widescreen is on and a fixed shape is chosen */
+    PLAYER_PART_GLYPHS,        /* sharp game text (#2110, sections 10.13 and 11.3.5): 0 off, 1 on. The
+                                  GE rebuilds small 1:1 text sprites at the render scale. Guest-visible;
+                                  off in a fresh file and in every preset. Appended; the line carries
+                                  glyphs=on after peak, before texpack, in either tier, only when on */
     PLAYER_PART_COUNT
 } PlayerEnhancedPart;
 
@@ -2767,6 +2771,8 @@ void player_play_apply_logic_60(PlayerPlayResolved *play, bool logic_60);
  * factor, so plain 4x at a render scale of 3x or 4x writes ";ssaa=2" (player_ssaa_factor).
  * ";peak=limit" follows ssaa, before texpack, with the Unclipped sound part on, in either tier;
  * a missing peak is off.
+ * ";glyphs=on" follows peak, before texpack, with the Sharp game text part on, in either tier; a
+ * missing glyphs is off.
  * ";texpack=on" follows only with the Texture pack part on for a title that has a pack, in
  * either tier; a missing texpack is off.
  * ";pad=late" follows texpack, before cull, only for Ace with the Late pad sampling part on; a

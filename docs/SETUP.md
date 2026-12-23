@@ -129,13 +129,14 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   4x). The software renderer keeps 16-bit depth, and a device that cannot make the buffer keeps it too and says so
   in the log. The rules are in
   [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1020-higher-precision-host-depth-depth32).
-- **Sharp game text (Enhanced, not yet in the player).** It is the launch line's `glyphs=on` key and is not yet an
-  admitted Enhanced item, because it changes the frames the game can read back
-  ([section 11.3.5](ENHANCEMENT_CONTRACT.md#1135-sharp-game-text-glyphs-not-yet-admitted)). The player has no
-  setting for it and writes the launch line itself, so a player launch cannot turn it on; only a title's runtime
-  started directly, with `SR_ACE` set by hand to an Enhanced or Ace line that carries `;glyphs=on`, can. At a
-  render scale of 2 to 4, a small sprite that maps one texel to one pixel over a page of anti-aliased text is redrawn from a version of just
-  that rectangle rebuilt at the render scale, checked against the game's own bytes. A page with a rebuilt rectangle
+- **Sharp game text.** A part of Enhanced and Ace, off by default and in no graphics preset: Settings > Enhanced
+  offers **Sharp game text** (On or Off) on the Picture tab, for the library or for one game, and the launch line
+  carries it as `glyphs=on`. It changes the frames the game can read back, and a soft shape drawn like text can get
+  doubled edges, so it stays off by default
+  ([section 11.3.5](ENHANCEMENT_CONTRACT.md#1135-sharp-game-text-glyphs-not-yet-admitted)). It needs an internal
+  resolution of 2x to 4x; at 1x there is nothing to sharpen, and the log says so. There, a small sprite that maps one
+  texel to one pixel over a page of anti-aliased text is redrawn from a version of just that rectangle rebuilt at the
+  render scale, checked against the game's own bytes. A page with a rebuilt rectangle
   costs the page's GPU memory times the render scale squared (a 256x256 page at 4x is 4 MB), taken from the
   same budget as texture scaling (`SR_TEX_SCALE_BUDGET_MB`). At most 48 rectangles are checked or rebuilt per
   frame, on the game's thread. Text drawn as triangles, or from a page in VRAM, is drawn as the game made it. The

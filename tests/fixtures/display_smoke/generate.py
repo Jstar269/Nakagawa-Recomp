@@ -51,6 +51,8 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import ctypes
 import hashlib
 import json
@@ -1732,6 +1734,337 @@ def display_refusal(build_dir: Path) -> int:
     return 0
 
 
+# The GE scene title: the display-smoke title's own runtime objects, driver.c and its main included,
+# linked with this guest instead of the recompiled one, so a drawing feature is run as a game runs it:
+# guest calls through sr_syscall on a scheduled thread, the Vulkan GE, flips, VBLANK waits and the
+# guest clock. NK_GE_SCENE picks the scene. After every call the guest folds its whole CpuState into
+# one digest, and each frame it reads the guest clock and one framebuffer pixel nothing is drawn on
+# (a CPU read of a GE target, so the renderer has to commit it). What it prints is what a game could
+# tell about the run; the picture is hashed apart, because a feature may change that.
+#
+# The glyphs scene (#2110) draws text the way a game does: 1:1 sprites, with source-alpha blending, from
+# a page of anti-aliased coverage in main RAM, whose two glyphs change places halfway through.
+GE_SCENE_TITLE_STEM = "ge-scene-title"
+GE_SCENE_FRAMES = 24
+GE_SCENE_CHECKPOINT_EVERY = 8   # VBLANKs; each one hashes all of guest memory
+GE_SCENE_ACE_LINE = "v1;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=off"
+
+
+def ge_scene_title_source() -> str:
+    """The C guest of the GE scene title, registered at the display-smoke entry."""
+    return f"""// Written by tests/fixtures/display_smoke/generate.py (ge-scene-title); do not edit.
+#include "recomp.h"
+#include "ge_shared.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define FRAMES {GE_SCENE_FRAMES}u
+#define FB(n) (0x04000000u + ((n) & 1u) * 0x00088000u)   /* two 512 x 272 8888 framebuffers */
+#define LIST 0x08900000u
+#define VERTS 0x08910000u
+#define PAGE 0x08A00000u
+
+static uint64_t s_digest = 1469598103934665603ull;
+static uint32_t s_calls, s_list, s_vert;
+
+static void fold(const void *bytes, size_t n) {{
+    const uint8_t *b = bytes;
+    for (size_t i = 0; i < n; i++) s_digest = (s_digest ^ b[i]) * 1099511628211ull;
+}}
+
+/* One import call, as a generated stub makes it; the guest's whole CpuState joins the digest. */
+static uint32_t call(CpuState *s, uint32_t nid, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {{
+    s->r[4] = a0;
+    s->r[5] = a1;
+    s->r[6] = a2;
+    s->r[7] = a3;
+    (void)sr_syscall(s, nid);
+    s_calls++;
+    fold(s, sizeof *s);
+    return s->r[2];
+}}
+
+static void put32(uint32_t addr, uint32_t value) {{ memcpy(SR_HOST(addr), &value, sizeof value); }}
+
+static void cmd(uint32_t op, uint32_t arg) {{
+    put32(s_list, (op << 24) | (arg & 0xFFFFFFu));
+    s_list += 4u;
+}}
+
+/* A through-mode sprite over texels (u0, v0) to (u1, v1); every vertex carries a texture coordinate. */
+static void sprite(float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1,
+                   uint32_t rgba) {{
+    const float at[2][5] = {{{{u0, v0, x0, y0, 0.0f}}, {{u1, v1, x1, y1, 0.0f}}}};
+    cmd(0x10u, (s_vert >> 24) << 16);                       /* BASE */
+    cmd(0x01u, s_vert);                                     /* VADDR */
+    for (int i = 0; i < 2; i++) {{
+        memcpy(SR_HOST(s_vert), at[i], 8u);
+        put32(s_vert + 8u, rgba);
+        memcpy(SR_HOST(s_vert + 12u), at[i] + 2, 12u);
+        s_vert += 24u;
+    }}
+    cmd(0x04u, (6u << 16) | 2u);
+}}
+
+/* The state every list starts with: framebuffer `fb`, through-mode vertices, no tests, no blend. */
+static void frame_begin(uint32_t fb) {{
+    s_list = LIST;
+    s_vert = VERTS;
+    cmd(0x9Cu, fb & 0x00FFFFFFu);
+    cmd(0x9Du, 512u | (0x04u << 16));
+    cmd(0xD2u, 3u);
+    static const uint8_t off[] = {{0xD3u, 0x1Du, 0x1Eu, 0x1Fu, 0x20u, 0x21u, 0x22u, 0x23u, 0x24u, 0x25u,
+                                  0x27u, 0x28u, 0xE8u, 0xE9u, 0x15u, 0xD4u}};
+    for (size_t i = 0; i < sizeof off; i++) cmd(off[i], 0u);
+    cmd(0xE7u, 1u);
+    cmd(0x16u, (271u << 10) | 479u);
+    cmd(0xD5u, (271u << 10) | 479u);
+    cmd(0x12u, 3u | (7u << 2) | (3u << 7) | (1u << 23));    /* float UV, 8888, float position, through */
+}}
+
+/* Texture `addr`, 8888, `bufw` texels a row, 2^log2w x 2^log2h; replace, linear, clamped. */
+static void texture(uint32_t addr, uint32_t bufw, uint32_t log2w, uint32_t log2h) {{
+    cmd(0x1Eu, 1u);
+    cmd(0xA0u, addr);
+    cmd(0xA8u, bufw | ((addr >> 24) << 16));
+    cmd(0xB8u, log2w | (log2h << 8));
+    cmd(0xC2u, 0u);
+    cmd(0xC3u, 3u);
+    cmd(0xC6u, 1u | 0x100u);
+    cmd(0xC7u, 0x101u);
+    cmd(0xC9u, 3u | 0x100u);
+    cmd(0xCBu, 0u);
+}}
+
+/* Runs the list, reads the clock and pixel (2, 2), which no scene draws on, flips and waits. */
+static void frame_end(CpuState *s, uint32_t fb) {{
+    cmd(0x0Fu, 0u);
+    cmd(0x0Cu, 0u);
+    call(s, 0x79D1C3FAu, 0u, 0u, 0u, 0u);                   /* sceKernelDcacheWritebackAll */
+    call(s, 0xAB49E76Au, LIST, 0u, 0xFFFFFFFFu, 0u);        /* sceGeListEnQueue */
+    call(s, 0xB287BD61u, 0u, 0u, 0u, 0u);                   /* sceGeDrawSync */
+    const uint32_t corner = MEM_R32(fb + (2u * 512u + 2u) * 4u);
+    fold(&corner, sizeof corner);
+    call(s, 0x289D82FEu, fb, 512u, 3u, 1u);                 /* sceDisplaySetFrameBuf */
+    call(s, 0x984C27E7u, 0u, 0u, 0u, 0u);                   /* sceDisplayWaitVblankStart */
+    call(s, 0x369ED59Du, 0u, 0u, 0u, 0u);                   /* sceKernelGetSystemTimeLow: in v0 */
+}}
+
+/* Coverage of a texel by a ring (kind 0) or a slanted bar (kind 1), 4 x 4 samples. */
+static uint32_t coverage(int kind, int x, int y) {{
+    int n = 0;
+    for (int j = 0; j < 4; j++)
+        for (int i = 0; i < 4; i++) {{
+            const float px = (float)x + ((float)i + 0.5f) / 4.0f - 6.0f;
+            const float py = (float)y + ((float)j + 0.5f) / 4.0f - 7.0f;
+            const float r2 = px * px + py * py * 0.7225f;
+            n += kind == 0 ? r2 <= 27.0f && r2 >= 6.76f : fabsf(px + py * 0.55f) <= 1.4f;
+        }}
+    return (uint32_t)(n * 255 / 16);
+}}
+
+/* The 32 x 16 page: glyph `first` in the cell at texel 0, the other at texel 16. */
+static void glyph_page(int first) {{
+    for (int y = 0; y < 16; y++)
+        for (int x = 0; x < 32; x++) {{
+            const int cell = x / 16, in = x % 16;
+            const uint32_t a = in < 12 && y < 14 ? coverage(cell ? !first : first, in, y) : 0u;
+            put32(PAGE + (uint32_t)(y * 32 + x) * 4u, (a << 24) | 0x00FFFFFFu);
+        }}
+}}
+
+static void scene_glyphs(CpuState *s) {{
+    for (uint32_t frame = 0; frame < FRAMES; frame++) {{
+        const uint32_t fb = FB(frame);
+        if (frame == 0u) glyph_page(0);
+        if (frame == FRAMES / 2u) glyph_page(1);
+        frame_begin(fb);
+        sprite(0.0f, 0.0f, 480.0f, 272.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0xFF302010u);
+        texture(PAGE, 32u, 5u, 4u);
+        cmd(0x21u, 1u);
+        cmd(0xDFu, 2u | (3u << 4));                         /* source alpha, one minus source alpha */
+        for (uint32_t i = 0; i < 24u; i++) {{
+            const float x = 40.0f + (float)(i % 8u) * 13.0f, y = 40.0f + (float)(i / 8u) * 16.0f;
+            const float u = ((i + frame) & 1u) ? 16.0f : 0.0f;
+            sprite(x, y, x + 12.0f, y + 14.0f, u, 0.0f, u + 12.0f, 14.0f, 0xFFFFFFFFu);
+        }}
+        frame_end(s, fb);
+    }}
+}}
+
+static void ge_scene_entry(CpuState *s) {{
+    const char *scene = getenv("NK_GE_SCENE");
+    const uint32_t ra = s->r[31];
+    if (scene && strcmp(scene, "glyphs") == 0) scene_glyphs(s);
+    else fprintf(stderr, "GE_SCENE_TITLE: no scene named '%s'\\n", scene ? scene : "");
+    const uint32_t clock_us = s->r[2];
+    printf("GE_SCENE_TITLE scene=%s calls=%u clock_us=%u cpu=%016llx\\n", scene ? scene : "", s_calls,
+           clock_us, (unsigned long long)s_digest);
+    uint64_t picture = 1469598103934665603ull;
+    for (uint32_t i = 0; i < 512u * 272u * 2u; i++)
+        picture = (picture ^ MEM_R32(0x04000000u + i * 4u)) * 1099511628211ull;
+    printf("GE_SCENE_PICTURE %016llx\\n", (unsigned long long)picture);
+    fflush(stdout);
+    s->r[2] = 0;
+    s->pc = ra;
+}}
+
+void sr_register_all(void) {{
+    sr_exec_span_reset();
+    (void)sr_exec_span_register(0x{ENTRY:08x}u, 0x{ENTRY + 8:08x}u);
+    sr_register(0x{ENTRY:08x}u, ge_scene_entry);
+}}
+"""
+
+
+def ge_scene_title(out: Path) -> int:
+    """Write the GE scene title's C guest (mk/smoke_gates.mk compiles and links it)."""
+    write_if_changed(out, ge_scene_title_source().encode("ascii"))
+    return 0
+
+
+class _NoVulkanGe(RuntimeError):
+    """This host has no Vulkan device or window for the GPU GE: the route is NOT_RUN."""
+
+
+@dataclass(frozen=True)
+class _GeSceneRun:
+    """What one run of the GE scene title left."""
+
+    guest: str                    # calls, guest clock and CpuState digest
+    picture: str                  # the hash of both framebuffers
+    readbacks: int                # the renderer's readbacks (GEGPU stats)
+    checkpoints: list[dict[str, str]]
+    flight: dict
+    log: str
+
+
+def _ge_scene_run(build_dir: Path, scene: str, work: Path, env_set: dict[str, str]) -> _GeSceneRun:
+    """Run one scene at render scale 4 in a hidden window, with checkpoints and a flight bundle.
+
+    Every inherited SR_ variable is dropped first, so only `env_set` decides the run."""
+    executable = (build_dir / f"{GE_SCENE_TITLE_STEM}.exe").resolve()
+    if not executable.exists():
+        executable = (build_dir / GE_SCENE_TITLE_STEM).resolve()
+    work.mkdir(parents=True)
+    env = {key: value for key, value in os.environ.items() if not key.startswith("SR_")}
+    if os.name != "nt" and not any(env.get(key) for key in ("DISPLAY", "WAYLAND_DISPLAY", "SDL_VIDEODRIVER",
+                                                            "SDL_VIDEO_DRIVER")):
+        env["SDL_VIDEODRIVER"] = "offscreen"   # SDL's own no-display driver still gives a Vulkan surface
+    env.update({
+        "SDL_AUDIO_DRIVER": "dummy", "SDL_AUDIODRIVER": "dummy",
+        "NK_GE_SCENE": scene,
+        "SR_WINDOW_HIDDEN": _window_hidden(), "SR_GPU_GE": "1", "SR_RESOLUTION_SCALE": "4",
+        "SR_VSYNC": "0", "SR_FPS_CAP": "0", "SR_GPU_STATS": "1",
+        "SR_REPLAY_CHECKPOINTS": str(work / "run.ckpt"), "SR_REPLAY_CHECKPOINT_EVERY": str(GE_SCENE_CHECKPOINT_EVERY),
+        "SR_FLIGHT": "ge,hle,sched,present;4096", "SR_FLIGHT_OUTPUT": str(work / "flight.json"),
+        "SR_ACE_REPORT": str(work / "ace.json"),
+        **env_set,
+    })
+    done = subprocess.run(
+        [str(executable), "--image", str((build_dir / f"{ARTIFACT_STEM}_image.bin").resolve()),
+         f"0x{BASE:08x}", f"0x{ENTRY:08x}", "none", "none", "--sched", "--gui"],
+        cwd=work, env=env, capture_output=True, text=True, timeout=120, check=False)
+    log = done.stdout + done.stderr
+    write_if_changed(build_dir / f"{GE_SCENE_TITLE_STEM}.{work.name}.log", log.encode("utf-8"))
+    if done.returncode == 0 and ("gui_init: SDL3/Vulkan init failed" in log or
+                                 "phase=window_ready backend=gdi" in log):
+        raise _NoVulkanGe("no_vulkan_device_or_window")
+    guest = re.search(r"^GE_SCENE_TITLE (scene=\S+ calls=\d+ clock_us=\d+ cpu=[0-9a-f]{16})$", log, re.MULTILINE)
+    picture = re.search(r"^GE_SCENE_PICTURE ([0-9a-f]{16})$", log, re.MULTILINE)
+    stats = re.findall(r"^GEGPU stats: .* readback=(\d+) .* final=1$", log, re.MULTILINE)
+    failure = evidence_failure(log, ("BOOT_EVENT phase=render_path presenter=vulkan ge=gpu",),
+                               ("UNKNOWN NID", "NONPLT_MISS", "status=FAIL", "GE_SCENE_TITLE: no scene"))
+    if done.returncode != 0 or failure or not guest or not picture or len(stats) != 1:
+        sys.stderr.write(log)
+        raise RuntimeError(f"the {scene} scene ({work.name}) exited {done.returncode}: "
+                           f"{failure or 'its result lines are missing'}")
+    lines = [line.split() for line in (work / "run.ckpt").read_text(encoding="utf-8").splitlines()
+             if line.startswith("NKCKPT v=1 ")]
+    checkpoints = [dict(field.split("=", 1) for field in line[2:]) for line in lines]
+    if len(checkpoints) < GE_SCENE_FRAMES // GE_SCENE_CHECKPOINT_EVERY:
+        raise RuntimeError(f"the {scene} scene ({work.name}) wrote {len(checkpoints)} checkpoints")
+    flight = json.loads((work / "flight.json").read_text(encoding="utf-8"))
+    if flight["recorder"]["dropped"] != 0:
+        raise RuntimeError(f"the {scene} scene ({work.name}) dropped flight events")
+    return _GeSceneRun(guest.group(1), picture.group(1), int(stats[0]), checkpoints, flight, log)
+
+
+def _ge_scene_runs(build_dir: Path, scene: str, temp: Path, group: str,
+                   env_sets: dict[str, dict[str, str]]) -> dict[str, _GeSceneRun]:
+    """One run of the scene for each named environment, side by side: no run here follows the host's clock."""
+    with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+        jobs = {name: pool.submit(_ge_scene_run, build_dir, scene, temp / f"{scene}-{group}-{name}", env_set)
+                for name, env_set in env_sets.items()}
+        return {name: job.result() for name, job in jobs.items()}
+
+
+def _ge_scene_same_guest(what: str, base: _GeSceneRun, other: _GeSceneRun, picture_same: bool) -> None:
+    """`other` is `base` to the guest: its calls in order with their arguments and results, the clock,
+    every thread's registers, the scheduler and main RAM at every checkpoint, and the renderer's
+    readbacks. With picture_same, all of VRAM too; otherwise the picture must differ, or the
+    comparison could not have seen the feature."""
+    if other.guest != base.guest:
+        raise RuntimeError(f"{what} changed what the guest saw: {base.guest} against {other.guest}")
+    if other.readbacks != base.readbacks:
+        raise RuntimeError(f"{what} changed the renderer's readbacks: {base.readbacks} against {other.readbacks}")
+    if len(base.checkpoints) != len(other.checkpoints):
+        raise RuntimeError(f"{what} changed the VBLANK count: {len(base.checkpoints)} against "
+                           f"{len(other.checkpoints)} checkpoints")
+    for a, b in zip(base.checkpoints, other.checkpoints, strict=True):
+        split = [name for name in sorted(set(a) | set(b)) if a.get(name) != b.get(name)
+                 and (picture_same or not name.startswith("vram."))]
+        if split:
+            raise RuntimeError(f"{what} changed the guest at VBLANK {a.get('frame')}: {', '.join(split)}")
+    # The host's own output events and the run's stamp are not the guest's.
+    events = [[[event[key] for key in sorted(event) if key != "sequence"] for event in
+               _without_host_present_events(run.flight, keep_vblank_count=True)["events"]] for run in (base, other)]
+    if not events[0] or events[0] != events[1]:
+        raise RuntimeError(f"{what} changed the guest's flight events ({len(events[0])} against {len(events[1])})")
+    if (other.picture == base.picture) != picture_same:
+        raise RuntimeError(f"{what} {'changed' if picture_same else 'did not change'} the picture")
+
+
+def glyph_scene(build_dir: Path) -> int:
+    """Sharp game text (#2110) through the whole runtime: glyphs=on changes the picture and nothing else.
+
+    On the turbo clock (SR_NOVBPACE=1) and on the deterministic one, the glyphs scene runs Authentic,
+    in an Enhanced run without the glyphs key, with glyphs=off and with glyphs=on. The first three
+    must be the same run, VRAM included. The fourth must draw rebuilt glyphs, before and after the
+    page changes, and be the same run but for the picture (see _ge_scene_same_guest).
+    """
+    build_dir = build_dir.resolve()
+    lines = {"authentic": "off", "no-key": GE_SCENE_ACE_LINE, "key-off": f"{GE_SCENE_ACE_LINE};glyphs=off",
+             "key-on": f"{GE_SCENE_ACE_LINE};glyphs=on"}
+    results = []
+    with tempfile.TemporaryDirectory(prefix="display-smoke-glyphs-") as temp:
+        for clock, clock_env in (("turbo", {"SR_NOVBPACE": "1"}), ("deterministic", {"SR_DETERMINISTIC_CLOCK": "1"})):
+            try:
+                runs = _ge_scene_runs(build_dir, "glyphs", Path(temp), clock,
+                                      {name: {"SR_ACE": line, **clock_env} for name, line in lines.items()})
+            except _NoVulkanGe as reason:
+                print(f"DISPLAY_SMOKE_GLYPHS status=NOT_RUN reason={reason}")
+                return 0
+            base = runs["authentic"]
+            for name in ("no-key", "key-off"):
+                if "GLYPHS:" in runs[name].log:
+                    raise RuntimeError(f"the {name} run on the {clock} clock started sharp game text")
+                _ge_scene_same_guest(f"the {name} line on the {clock} clock", base, runs[name], True)
+            drawn = re.search(r"^GLYPHS: draws \(bound=(\d+), tiles_built=(\d+), ", runs["key-on"].log, re.MULTILINE)
+            # Two glyphs, and two more once the page changed; every sprite of every frame bound one.
+            if not drawn or int(drawn.group(1)) != 24 * GE_SCENE_FRAMES or int(drawn.group(2)) != 4:
+                raise RuntimeError(f"glyphs=on on the {clock} clock drew {drawn.group(0) if drawn else 'no glyph'}")
+            _ge_scene_same_guest(f"glyphs=on on the {clock} clock", base, runs["key-on"], False)
+            results.append(f"{clock}[{base.guest.split(' ', 1)[1]} checkpoints={len(base.checkpoints)} "
+                           f"readbacks={base.readbacks} bound={drawn.group(1)}]")
+    print(f"DISPLAY_SMOKE_GLYPHS status=PASS {' '.join(results)} authentic=no-key=key-off:IDENTICAL "
+          "key-on:PICTURE_ONLY")
+    return 0
+
+
 def run_quit(build_dir: Path, win32: bool | None = None) -> int:
     """Close the runtime's window while the fixture guest is still running (#1377).
 
@@ -3353,6 +3686,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="start the display-refusal title in a window whose surface format list never settles",
     )
     display_refusal_parser.add_argument("--build-dir", type=Path, required=True)
+    scene_title_parser = subparsers.add_parser(
+        "ge-scene-title", help="write the C guest the GE scene title links in place of the recompiled one",
+    )
+    scene_title_parser.add_argument("--out", type=Path, required=True)
+    glyph_scene_parser = subparsers.add_parser(
+        "glyph-scene",
+        help="run the GE scene title's text with glyphs=on and without: only the picture may change",
+    )
+    glyph_scene_parser.add_argument("--build-dir", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.command == "run" and args.offscreen and not args.gui:
         run_parser.error("--offscreen requires --gui")
@@ -3402,6 +3744,10 @@ def main(argv: list[str] | None = None) -> int:
             return display_refusal_title(args.out)
         if args.command == "display-refusal":
             return display_refusal(args.build_dir)
+        if args.command == "ge-scene-title":
+            return ge_scene_title(args.out)
+        if args.command == "glyph-scene":
+            return glyph_scene(args.build_dir)
         raise AssertionError(f"unhandled command {args.command}")
     except (OSError, RuntimeError, ValueError, KeyError, json.JSONDecodeError) as error:
         sys.stderr.write(f"DISPLAY_SMOKE_{args.command.upper()} status=FAIL: {error}\n")

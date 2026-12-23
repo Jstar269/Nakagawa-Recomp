@@ -987,10 +987,10 @@ launch with that part on, `;load=fast`, `;shadow=soft` and `;cull=on` only for a
 `;depth=32` for an Enhanced or Ace launch with the 32-bit depth part on,
 `;ssaa=2` or `;ssaa=4` for an Enhanced or Ace launch with supersampling on (the factor after section 10.21's 4x
 guard), `;peak=limit` for an Enhanced or Ace
-launch with the Unclipped sound part on, `;texpack=on` for an Enhanced or Ace
+launch with the Unclipped sound part on, `;glyphs=on` for an Enhanced or Ace launch with the Sharp game text part on
+(section 11.3.5), `;texpack=on` for an Enhanced or Ace
 launch with the Texture pack part on for a title that has a pack, and `;texscale=<factor>` and `;smart2d=on` for an
-Enhanced or Ace launch with the Texture scaling or the Smart 2D filter part on, and no launcher writes
-`glyphs` (section 11.3.5) yet: a line that carries it is written by hand. A line writes
+Enhanced or Ace launch with the Texture scaling or the Smart 2D filter part on. A line writes
 them only when on, in that order, `mips` right after `twin`, `shadow` after `texpack` (and after `pad`, below),
 `texscale` and then `smart2d` after `shadow`, and `cull` last, so a line with
 them off is the line without them, byte for byte. No environment variable switches a part the line carries:
@@ -1407,7 +1407,8 @@ that builds one clip-space matrix per camera and tests object bounds against it.
     "wide": "off", "smooth": "off", "sas": "off", "tess": "off", "cull": "off",
     "upscale": "off", "stick": "off", "load": "off", "twin": "off", "ssaa": "off",
     "mips": "off", "texpack": "off", "pad": "off", "shadow": "off", "peak": "off",
-    "texscale": "off", "smart2d": "off", "depth": "off"
+    "texscale": "off", "smart2d": "off", "depth": "off", "wideshape": "adaptive",
+    "glyphs": "off"
   },
   "title_play": {
     "ULUS10000": {"mode": "ace", "af": "8", "texpack": "on"},
@@ -1464,7 +1465,8 @@ checks smooth far textures (`"mips"`: `on` or `off`) and the `mips=on` it adds t
 `"smart2d"`: `on` or `off`), their place on the launch line, and that the runtime's parser reads the player's values
 back from the line a session is configured with; `test_play_mode_depth_settings` checks 32-bit depth (`"depth"`: `32`
 or `off`), the `depth=32` it adds to the launch line after `load` and before `ssaa`, and that the runtime's parser
-reads it back.
+reads it back; `test_play_mode_glyphs_settings` checks the same of sharp game text (`"glyphs"`: `on` or `off`) and the
+`glyphs=on` it adds after `peak` and before `texpack`.
 
 ### 10.10. Texture Scaling and the Smart 2D Filter
 
@@ -2163,7 +2165,9 @@ and not yet admitted under section 11.2: section 11.3.5 is its entry, and this s
   to 4)`, and the report names `glyphs` unavailable with that reason. A run on the software GE, which has no
   rebuild, names it unavailable at exit (`did not run: its renderer or presenter did not start`). It is not the
   launch line's `text` key, which only sets the on-screen keyboard to the window's resolution; neither reads or
-  implies the other. It has no library or per-title setting yet; section 11.3.5 says what admission needs. The
+  implies the other. In the player it is the part "Sharp game text" (`"glyphs"`: `on` or `off`) on the library's
+  Settings > Enhanced page and on each game's own page (section 10.9), off in a fresh settings file and set by no
+  graphics preset; the launch line carries `;glyphs=on` only for an Enhanced or Ace launch with the part on. The
   `SR_GLYPHS` environment variable that switched it before the key is retired: set to any value, the run refuses to
   start with one line that names `glyphs=on` and exits 1, as an invalid `SR_NOVBPACE` does, so a script that set it
   is told rather than silently losing the part.
@@ -2263,7 +2267,7 @@ and not yet admitted under section 11.2: section 11.3.5 is its entry, and this s
   dither, the common 4444 case, is clean), a glow with a 1.25-texel falloff (1.02 to 1.18) by 64 to 69, and a soft shape
   sharing a rectangle with text (an H and a glow, 1.02 to 1.12) by up to 100. A crisp anti-aliased box or disk at a
   sub-texel offset also runs back at its corners (19, 49, 81 and 159 of 255 for a box at factors 2, 3, 4 and 6), in
-  the edge rebuild and not only in soft art. The feature is on the launch line and not on the settings pages. It is off unless the
+  the edge rebuild and not only in soft art. It is off unless the
   line carries `glyphs=on`; turning it on by default or putting it in a preset needs the owner's decision, to which these costs apply.
 - **Tests.** `glyph-recon-selftest` checks the setting and its Ace gate, every named refusal, the classifier, and the
   rebuild at every factor for 4444, 8888, indexed 4-bit and indexed 8-bit pages (block means, colour, repeatability,
@@ -2294,6 +2298,13 @@ and not yet admitted under section 11.2: section 11.3.5 is its entry, and this s
   process stops with exit 1 and the line that names `glyphs=on`. `gpu-glyph-mutant` removes the content check of a bound tile, keys the tiles on the
   cache's sampled content hash instead of its generation, removes the per-present count, and the VRAM, hard-edge and
   colour guards, and builds a renderer that ignores the key, each of which must fail its own cell.
+  `display-smoke-glyphs` (part of `display-smoke-run`; NOT_RUN without a Vulkan device) runs the whole runtime: a
+  guest that draws text for 24 frames through the import calls a game makes, on the turbo clock (`SR_NOVBPACE=1`) and
+  on the deterministic one, at render scale 4. Authentic, a line with no `glyphs` key and `glyphs=off` must be one
+  run: every thread's registers, the scheduler, main RAM and VRAM at each checkpoint, the calls in order with their
+  arguments and results, the guest clock, the renderer's readback count and both framebuffers. `glyphs=on` must bind
+  a rebuilt glyph for all 576 sprites, build four tiles (two, and two more when the page's glyphs change places
+  halfway) and change the framebuffers and nothing else on that list.
 
 ### 10.14. Finer Bezier and Spline Patches
 
@@ -3632,14 +3643,16 @@ The feature of section 10.12 (#1880). Its presentation is described there; this 
 The feature of section 10.13 (#2110). Its presentation is described there; this entry is what the guest can observe.
 
 - **Status: guest-visible, not yet admitted under section 11.2.** Each present commits the frame it shows to guest
-  VRAM, so a frame drawn with a rebuilt glyph is the frame the guest keeps. Of what section 11.2 asks, the key exists
-  and the library and per-title switches and the private runs of item 4 do not (below); the admission is the owner's.
+  VRAM, so a frame drawn with a rebuilt glyph is the frame the guest keeps. Of what section 11.2 asks, the key, the
+  library and per-title settings and this entry exist (items 2, 3 and 6) and the private runs of item 4 do not
+  (below); the admission is the owner's.
 - **Key and off switch.** `glyphs=on` on the launch line (section 10.1), an optional key: a line without it, or with
   `glyphs=off`, is off and formats byte for byte as a line from before the key, and any other value refuses the line.
   It needs no `tier=ace`: it is an Enhanced part. Its off switch is the key off or missing, and an authentic run,
-  which has no valid line with Ace on. It has no library or per-title setting, and the player never writes it, so a
-  player launch cannot turn it on: only a title's runtime started directly, with `SR_ACE` set by hand to a line that
-  carries `;glyphs=on`, can. Admission under section 11.2 needs both switches. The `SR_GLYPHS` environment
+  which has no valid line with Ace on. The library and each title can turn it on or off alone (section 11.2, item 2):
+  the part "Sharp game text" (`"glyphs"`: `on` or `off`) on Settings > Enhanced and on each game's own page (section
+  10.9); a missing or unknown value in a settings file reads as off, no graphics preset sets it, and the acceptance
+  checkpoint runs Authentic (`test_play_mode_glyphs_settings`). The `SR_GLYPHS` environment
   variable it replaces is retired: set, the run refuses to start and names the key (section 10.13).
 - **How it relates to the `text` key.** Not at all. `text` (section 10.1) draws the on-screen keyboard at the window's
   resolution on the presented image and changes no guest frame; `glyphs` rebuilds the game's own text inside the
@@ -3654,8 +3667,8 @@ The feature of section 10.13 (#2110). Its presentation is described there; this 
   report's `glyphs` field, the feature words, the exit check that names a part no renderer started, and
   `ace-selftest`'s cells and worst-case line. A line with every part on is longer by `;glyphs=on` (10 characters);
   `ace-selftest` builds the worst-case report from that line and checks it fits `ACE_REPORT_MAX`, and checks that
-  the longest line the key table makes fits `ACE_SPEC_MAX`. Still to come for admission: the settings pages and per-title
-  precedence of sections 10.5 and 10.9.
+  the longest line the key table makes fits `ACE_SPEC_MAX`. In the player it cost one row in the part table, its place
+  in the launch line and one row on the Picture tab.
 - **Never silent.** A run with the feature on prints `ACE_MODE: glyphs on (...)` with the other Ace lines and,
   after its `GLYPHS: on` line, one line naming it as guest-visible, on through the launch line's `glyphs` key and not
   admitted under section 11.2. The `glyph-recon-selftest` settings cell pins it, and the report carries `glyphs`.
@@ -3666,13 +3679,17 @@ The feature of section 10.13 (#2110). Its presentation is described there; this 
   Texture readbacks and render-to-texture results are unchanged: a render target is never a page, and a page in VRAM
   is never read. The feature adds no renderer readback. With the key off or missing, and in an authentic run, every
   glyph branch sits behind one switch that stays 0, and `gpu-glyph-selftest` shows the picture of a scene is the same
-  byte for byte authentic, with no key and with `glyphs=off`, and differs with `glyphs=on`.
+  byte for byte authentic, with no key and with `glyphs=off`, and differs with `glyphs=on`. `display-smoke-glyphs`
+  shows the same of a whole run on the turbo and the deterministic clock, registers, memory, calls, guest clock and
+  readback count included (section 10.13).
 - **Timing:** differs. A rectangle is checked or rebuilt on the renderer thread, the thread the guest runs on, at
   most 48 per present (section 10.13), so a scene that first draws many new glyphs takes a little longer for its
-  first frames. Not measured on a title. The VBLANK schedule, the GE timing model and the media clocks are unchanged.
+  first frames. Not measured on a title. The VBLANK schedule, the GE timing model and the media clocks are unchanged,
+  and on the turbo and the deterministic clock, which the host's speed does not reach, so is every guest clock value
+  (`display-smoke-glyphs`).
 - **I/O speed:** unchanged.
-- **Tier:** Enhanced. **Default:** off: only a line with `glyphs=on` turns it on, and an authentic run has no valid
-  line with Ace on.
+- **Tier:** Enhanced. **Default:** off, and in no graphics preset: only a line with `glyphs=on` turns it on, and an
+  authentic run has no valid line with Ace on.
   Turning it on by default, or putting it in a preset, needs the owner's decision first, because of the trade-off in
   section 10.13 (some small, dense or filtered text is drawn smooth, and some soft art can still rib).
 - **Nothing worse (section 11.2, item 4):** not shown. The tests are synthetic. The private runs item 4 lists, before

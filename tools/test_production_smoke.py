@@ -2923,7 +2923,7 @@ class TestPresenterContract(unittest.TestCase):
         run_recipe = makefile.split("\ndisplay-smoke-run: display-smoke\n", 1)[1].split("\n\n", 1)[0]
         self.assertTrue(run_recipe.rstrip().endswith(
             "\t$(MAKE) display-smoke-cheats-base0\n\t$(MAKE) display-smoke-twin-refusal-run"
-            "\n\t$(MAKE) display-smoke-display-refusal-run"), run_recipe)
+            "\n\t$(MAKE) display-smoke-display-refusal-run\n\t$(MAKE) display-smoke-glyphs-run"), run_recipe)
         recipe = makefile.split("\ndisplay-smoke-cheats-base0:\n", 1)[1].split("\n\n", 1)[0]
         for part in (
             "generate --out-dir $(DISPLAY_SMOKE_BASE0_FIXTURE)",
@@ -3031,6 +3031,77 @@ class TestPresenterContract(unittest.TestCase):
         self.assertIn("VkResult VKAPI_CALL __wrap_vkGetPhysicalDeviceSurfaceFormatsKHR(", source)
         self.assertIn("formats[0].format = VK_FORMAT_B8G8R8A8_SRGB;", source)
         self.assertIn("return VK_INCOMPLETE;", source)
+
+    def test_glyph_scene_route_links_the_display_smoke_runtime_and_runs_both_clocks(self):
+        """#2110: the scene title is the display-smoke title's runtime, driver.o (its main) included, and
+        the route runs it on the turbo and the deterministic clock, Authentic, with no glyphs key,
+        with glyphs=off and with glyphs=on."""
+        makefile = read_makefile(ROOT)
+        run = makefile.split("\ndisplay-smoke-glyphs-run: display-smoke-scene-title\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("$(DISPLAY_SMOKE_GENERATOR) glyph-scene --build-dir $(DISPLAY_SMOKE_DIR)", run)
+        title = makefile.split("\ndisplay-smoke-scene-title:\n", 1)[1].split("\n\n", 1)[0]
+        for part in ("ge-scene-title --out $(DISPLAY_SMOKE_SCENE_TITLE).c",
+                     "$(MAKE) $(DISPLAY_SMOKE_TITLE_ARGS) display-smoke-scene-link"):
+            self.assertIn(part, title)
+        link = makefile.split("\ndisplay-smoke-scene-link:", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("$(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS)", link)
+        self.assertNotIn("filter-out", link)
+        self.assertNotIn("--wrap", link)
+        source = display_generator.ge_scene_title_source()
+        self.assertIn(f"sr_register(0x{display_generator.ENTRY:08x}u, ge_scene_entry);", source)
+        self.assertIn("fold(s, sizeof *s);", source)
+
+        groups: dict[str, dict[str, dict[str, str]]] = {}
+
+        def no_device(build_dir, scene, temp, group, env_sets):
+            groups[group] = env_sets
+            raise display_generator._NoVulkanGe("no_vulkan_device_or_window")
+
+        with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()) as out, \
+                mock.patch.object(display_generator, "_ge_scene_runs", no_device):
+            self.assertEqual(display_generator.glyph_scene(Path(temp)), 0)
+        self.assertEqual(out.getvalue(),
+                         "DISPLAY_SMOKE_GLYPHS status=NOT_RUN reason=no_vulkan_device_or_window\n")
+        line = display_generator.GE_SCENE_ACE_LINE
+        self.assertEqual(groups, {"turbo": {
+            name: {"SR_ACE": ace, "SR_NOVBPACE": "1"} for name, ace in (
+                ("authentic", "off"), ("no-key", line), ("key-off", f"{line};glyphs=off"),
+                ("key-on", f"{line};glyphs=on"))}})
+
+    def test_ge_scene_judgement_names_each_thing_a_feature_may_not_change(self):
+        """What the guest saw, the readbacks, a register or RAM digest, the VBLANK count, a flight event:
+        each difference fails by name. VRAM may differ only where the picture may, and there it must."""
+        def scene_run(**changes):
+            digests = {"frame": "8", "n": "4", "cpu.00000110": "a", "sched": "b", "ram.08800000": "c",
+                       "vram.04000000": "d", **changes.get("digests", {})}
+            events = [{"sequence": 1, "class": "hle", "kind": 1, "arg0": 7, "arg1": 0, "arg2": 0, "arg3": 0},
+                      {"sequence": 2, "class": "present", "kind": 28, "arg0": 1, "arg1": 3, "arg2": 512,
+                       "arg3": changes.get("vcount", 5)}]
+            return display_generator._GeSceneRun(
+                guest=changes.get("guest", "scene=glyphs calls=144 clock_us=5 cpu=0"),
+                picture=changes.get("picture", "11"), readbacks=changes.get("readbacks", 24),
+                checkpoints=[digests] * changes.get("vblanks", 1),
+                flight={"events": events, "recorder": {"recorded": 2, "dropped": 0}, "terminal": {"sequence": 2}},
+                log="")
+
+        judge = display_generator._ge_scene_same_guest
+        base = scene_run()
+        judge("same", base, scene_run(), True)
+        judge("picture", base, scene_run(picture="22", digests={"vram.04000000": "x"}), False)
+        for name, changes, picture_same, failure in (
+            ("clock", {"guest": "scene=glyphs calls=144 clock_us=6 cpu=0"}, True, "what the guest saw"),
+            ("readback", {"readbacks": 25}, True, "readbacks: 24 against 25"),
+            ("vblanks", {"vblanks": 2}, True, "the VBLANK count"),
+            ("register", {"digests": {"cpu.00000110": "x"}, "picture": "22"}, False, r"cpu\.00000110"),
+            ("memory", {"digests": {"ram.08800000": "x"}, "picture": "22"}, False, r"ram\.08800000"),
+            ("thread", {"digests": {"cpu.00000111": "x"}}, True, r"cpu\.00000111"),
+            ("vram", {"digests": {"vram.04000000": "x"}}, True, r"vram\.04000000"),
+            ("event", {"vcount": 6}, True, "flight events"),
+            ("picture changed", {"picture": "22"}, True, "changed the picture"),
+            ("picture the same", {}, False, "did not change the picture"),
+        ):
+            with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, failure):
+                judge(name, base, scene_run(**changes), picture_same)
 
     def test_display_refusal_judgement_needs_a_named_stop_before_the_game(self):
         """#4545: a window launch whose surface format list never settles passes only with status 2,

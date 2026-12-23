@@ -1617,6 +1617,13 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     {"wideshape", "Picture shape",
      "Sets how wide the extra view gets. Adaptive follows your window.",
      4, k_part_wideshape_values, k_part_wideshape_labels, k_part_wideshape_words, ACE_WIDE_SHAPE_ADAPTIVE, false},
+    /* A guest-visible item (contract 10.13 and 11.3.5): every present commits the frame, rebuilt glyphs
+       included, to guest VRAM. Off by default and in no preset until its "nothing worse" runs exist
+       (11.2 item 4), with its own off switch in the library and each title (item 2). The sentence says
+       what it needs (a render scale of 2x to 4x) and the soft art the rebuild can get wrong. */
+    {"glyphs", "Sharp game text",
+     "Sharper game text above 1x. Some soft shapes can get doubled edges. Save pictures show it too.",
+     2, k_part_switch_values, k_part_switch_labels, k_part_switch_words, 0, false},
 };
 
 const PlayerEnhancedPartInfo *player_enhanced_part(int part) {
@@ -3098,9 +3105,9 @@ void player_app_cycle_present_scaling(PlayerApp *app, int direction) {
    badge, Finer patches (which changes GE timing, section 11.3.7), Short loads (which changes
    guest timing, section 11.3.10), a texture pack (the title's own, 11.3.4), Soft shadows
    (the title's own declared shadows, 11.3.13), Texture scaling or the Smart 2D filter (both
-   reach the guest and stay off by default, 11.3.3) or 32-bit depth (it reaches the guest and
-   stays off by default, 11.3.12): those stay the library's and each game's own
-   (sound covers Clean pitched sound and Unclipped sound, 10.22).
+   reach the guest and stay off by default, 11.3.3), 32-bit depth (it reaches the guest and
+   stays off by default, 11.3.12) or Sharp game text (likewise, 11.3.5): those stay the
+   library's and each game's own (sound covers Clean pitched sound and Unclipped sound, 10.22).
    docs/PLAYER_UI_DESIGN.md lists the same values, and test_graphics_presets checks that every
    other part is -1, so a new part needs a choice. */
 #define PRESET_PART_LIST(X, text, upscale, twin)                                          \
@@ -3108,7 +3115,7 @@ void player_app_cycle_present_scaling(PlayerApp *app, int direction) {
     X(SAS, -1) X(TESS, -1) X(CULL, -1) X(UPSCALE, (upscale)) X(STICK, -1) X(LOAD, -1)    \
     X(TWIN, (twin)) X(SSAA, -1) X(MIPS, -1) X(TEXPACK, -1)                                \
     X(PAD, -1) X(SHADOW, -1) X(PEAK, -1) X(TEXSCALE, -1) X(SMART2D, -1) X(DEPTH, -1)      \
-    X(WIDE_SHAPE, -1)
+    X(WIDE_SHAPE, -1) X(GLYPHS, -1)
 #define PRESET_PART_SET(part, value) [PLAYER_PART_##part] = value,
 #define PRESET_PART_ONE(part, value) + 1
 #define PRESET_PARTS(text, upscale, twin) {PRESET_PART_LIST(PRESET_PART_SET, text, upscale, twin)}
@@ -4271,12 +4278,12 @@ bool player_play_launch_line(const PlayerPlayResolved *play, char *out, size_t c
     for (int p = 0; p < PLAYER_PART_COUNT; p++) {
         /* The upscaler travels as SR_PRESENT_UPSCALE (player_play_present_upscale), which the
            launcher exports for every session; the runtime's SR_ACE line has no such key. Stick,
-           load, depth, ssaa, peak, texpack, pad, shadow, texscale, smart2d and cull come last, in
-           the Ace line's own order (src/rt/ace.c), whatever the enum's. */
+           load, depth, ssaa, peak, glyphs, texpack, pad, shadow, texscale, smart2d and cull come
+           last, in the Ace line's own order (src/rt/ace.c), whatever the enum's. */
         if (p == PLAYER_PART_UPSCALE || p == PLAYER_PART_STICK || p == PLAYER_PART_LOAD ||
             p == PLAYER_PART_DEPTH || p == PLAYER_PART_SSAA || p == PLAYER_PART_TEXPACK ||
             p == PLAYER_PART_SHADOW || p == PLAYER_PART_TEXSCALE || p == PLAYER_PART_SMART2D ||
-            p == PLAYER_PART_WIDE_SHAPE || p == PLAYER_PART_CULL) continue;
+            p == PLAYER_PART_WIDE_SHAPE || p == PLAYER_PART_GLYPHS || p == PLAYER_PART_CULL) continue;
         /* Unclipped sound comes after ssaa, before texpack, below. */
         if (p == PLAYER_PART_PEAK) continue;
         /* A missing mips is off (contract 11.3.8): the key is written only when the part is on,
@@ -4322,6 +4329,12 @@ bool player_play_launch_line(const PlayerPlayResolved *play, char *out, size_t c
        writes it. */
     if (play->part[PLAYER_PART_PEAK] == 1) {
         if (!launch_line_append_on(out, cap, &used, PLAYER_PART_PEAK)) return false;
+    }
+    /* Sharp game text is an Enhanced part (contract 10.13, 11.3.5): a missing glyphs is off, so either
+       tier carries glyphs=on only when the part is on, after peak and before texpack, as ace_format
+       writes it. */
+    if (play->part[PLAYER_PART_GLYPHS] == 1) {
+        if (!launch_line_append_on(out, cap, &used, PLAYER_PART_GLYPHS)) return false;
     }
     /* The texture pack is an Enhanced part (contract 11.3.4): either tier carries texpack=on when
        it is on, after ssaa and before cull, as ace_format writes it. player_play_resolve leaves it
