@@ -1864,6 +1864,12 @@
     "name": "sceMpegInit",
     "status": "unreviewed"
   },
+  "0x68651cbc": {
+    "classification": "dedicated",
+    "handler": "h_Mp4Init",
+    "name": "sceMp4Init",
+    "status": "partial"
+  },
   "0x687660fa": {
     "classification": "dedicated",
     "handler": "h_CtrlGetIdleCancelThreshold",
@@ -2527,6 +2533,12 @@
     "classification": "dedicated",
     "handler": "h_CancelSema",
     "name": "sceKernelCancelSema",
+    "status": "partial"
+  },
+  "0x9042b257": {
+    "classification": "dedicated",
+    "handler": "h_Mp4Finish",
+    "name": "sceMp4Finish",
     "status": "partial"
   },
   "0x912354a7": {

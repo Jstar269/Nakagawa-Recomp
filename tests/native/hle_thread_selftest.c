@@ -81298,6 +81298,88 @@ static void test_mp3_low_level(void) {
     sr_hle_test_mp3_reset();
 }
 
+extern void sr_hle_test_mp4_reset(void);
+extern int sr_hle_test_mp4_is_inited(void);
+
+static void test_mp4_init_finish_lifecycle(void) {
+    CpuState cpu;
+    static char mp4_log[4096];
+    FILE *mp4_capture = NULL;
+    int mp4_saved_fd = -1;
+    int mp4_capturing;
+
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_mp4_reset();
+
+    expect(sr_hle_test_mp4_is_inited() == 0,
+           "sceMp4 starts uninitialized after reset");
+    expect(utility_module_call(&cpu, NID_SCE_UTILITY_LOAD_MODULE, 0x300u) == 0u,
+           "sceMp4 lifecycle: av_avcodec (0x300) loads");
+    expect(utility_module_call(&cpu, NID_SCE_UTILITY_LOAD_MODULE, 0x308u) == 0u,
+           "sceMp4 lifecycle: av_mp4 (0x308) loads after av_avcodec");
+
+    mp4_capturing = hle_data_stderr_capture_begin(&mp4_capture, &mp4_saved_fd);
+
+    memset(&cpu, 0, sizeof(cpu));
+    expect(sr_syscall(&cpu, 0x9042b257u) == 0u && sr_hle_test_mp4_is_inited() == 0,
+           "sceMp4Finish() succeeds when already uninitialized and stays uninitialized");
+
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = 1u;
+    cpu.r[5] = 1u;
+    expect(sr_syscall(&cpu, 0x68651cbcu) == 0u && sr_hle_test_mp4_is_inited() == 1,
+           "sceMp4Init(1, 1) succeeds and marks sceMp4 initialized");
+
+    memset(&cpu, 0, sizeof(cpu));
+    expect(sr_syscall(&cpu, 0x9042b257u) == 0u && sr_hle_test_mp4_is_inited() == 0,
+           "sceMp4Finish() succeeds and clears sceMp4 initialized state");
+
+    memset(&cpu, 0, sizeof(cpu));
+    expect(sr_syscall(&cpu, 0x68651cbcu) == 0u && sr_hle_test_mp4_is_inited() == 1,
+           "sceMp4Init(0, 0) re-initializes cleanly");
+    memset(&cpu, 0, sizeof(cpu));
+    expect(sr_syscall(&cpu, 0x68651cbcu) == 0u && sr_hle_test_mp4_is_inited() == 1,
+           "sceMp4Init(0, 0) is idempotent when already initialized");
+
+    memset(&cpu, 0, sizeof(cpu));
+    expect(sr_syscall(&cpu, 0x9042b257u) == 0u && sr_hle_test_mp4_is_inited() == 0,
+           "sceMp4Finish() clears sceMp4 initialized state before module unload");
+
+    expect(utility_module_call(&cpu, NID_SCE_UTILITY_UNLOAD_MODULE, 0x308u) == 0u,
+           "sceMp4 lifecycle: av_mp4 (0x308) unloads");
+    expect(utility_module_call(&cpu, NID_SCE_UTILITY_UNLOAD_MODULE, 0x300u) == 0u,
+           "sceMp4 lifecycle: av_avcodec (0x300) unloads");
+
+    memset(&cpu, 0, sizeof(cpu));
+    expect(sr_syscall(&cpu, 0x68651cbcu) == 0u && sr_hle_test_mp4_is_inited() == 1,
+           "sceMp4Init(0, 0) marks sceMp4 initialized before LoadExec reset");
+    sr_hle_loadexec_reset_guest_state();
+    expect(sr_hle_test_mp4_is_inited() == 0,
+           "sr_hle_loadexec_reset_guest_state resets sceMp4 initialized state");
+
+    memset(&cpu, 0, sizeof(cpu));
+    expect(sr_syscall(&cpu, 0x68651cbcu) == 0u && sr_hle_test_mp4_is_inited() == 1,
+           "sceMp4Init(0, 0) succeeds again after LoadExec reset");
+    memset(&cpu, 0, sizeof(cpu));
+    expect(sr_syscall(&cpu, 0x9042b257u) == 0u && sr_hle_test_mp4_is_inited() == 0,
+           "sceMp4Finish() succeeds again after LoadExec reset");
+
+    mp4_log[0] = '\0';
+    if (mp4_capturing)
+        hle_data_stderr_capture_end(mp4_capture, mp4_saved_fd, mp4_log, sizeof(mp4_log));
+    expect(mp4_capturing &&
+               count_occurrences(mp4_log,
+                                 "HLE: PPSSPP-derived, not PSP-measured: sceMp4Init") == 1,
+           "sceMp4Init logs its PPSSPP-derived notice exactly once per run");
+    expect(mp4_capturing &&
+               count_occurrences(mp4_log,
+                                 "HLE: PPSSPP-derived, not PSP-measured: sceMp4Finish") == 1,
+           "sceMp4Finish logs its PPSSPP-derived notice exactly once per run");
+
+    sr_hle_test_mp4_reset();
+}
+
 /* sceKernelGetThreadmanIdList(type, readbuf, readbufsize, idcount), issue #1288. The
  * signature and the list classes are the public PSPSDK ones (pspthreadman.h,
  * SceKernelIdListType); readbufsize counts SceUIDs. The error codes, the list order and
@@ -84695,6 +84777,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_mp3_loop_and_mono();
     test_mp3_error_paths();
     test_mp3_low_level();
+    test_mp4_init_finish_lifecycle();
     test_at3_synthetic_decode_bookkeeping();
     test_atrac_mono_track_decodes_stereo();
     test_at3_set_data_delay_2048_1096();
