@@ -612,6 +612,8 @@ static uint32_t h_DlgShutdown(CpuState *s) {
 /* The common-block result an aborted dialog finishes with (see utility_dialog_abort): UNMEASURED,
  * PPSSPP's value. */
 #define UTILITY_DIALOG_RESULT_ABORT 2u
+/* The first Update that finishes an aborted message dialog (see utility_dialog_abort). */
+#define MSG_DIALOG_ABORT_UPDATE 8u
 /* The common-block result of a dialog that ended without an answer (PSPSDK
  * PSP_UTILITY_DIALOG_RESULT_CANCEL). The OSK writes it for a parameter block it cannot use
  * (osk_collect); that a PSP answers such a block this way is UNMEASURED. */
@@ -637,9 +639,10 @@ static uint32_t utility_dialog_init(UtilityDialog *d, uint32_t param) {
     d->param = param;
     d->param_size = MEM_R32(param);      /* the version the caller's size check just proved */
     d->result = 0;
+    d->default_answer = 0;
     d->generation++;
     d->status = 1;
-    d->work_started = d->work_done = d->aborted = d->adhoc_pending = 0;
+    d->work_started = d->work_done = d->aborted = d->updates = d->adhoc_pending = 0;
     s_utility_step_vcount = sr_display_vcount();
     MEM_W32(param + 0x1c, 0);
     dialog_unlock();
@@ -920,6 +923,7 @@ static int netconf_adhoc_poll(int action, uint32_t group, int *phase, uint32_t *
 
 static uint32_t utility_dialog_update(UtilityDialog *d) {
     uint32_t param = 0, param_size = 0, generation = 0, result = 0, adhoc_group = 0;
+    uint32_t default_answer = 0;
     unsigned kind = 0;
     int msg_poll = 0;                      /* a message dialog waiting on the person */
     int msg_waiting = 0;                   /* this Update opened that dialog */
@@ -940,10 +944,15 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
         dialog_unlock();
         return SCE_ERROR_UTILITY_INVALID_STATUS;
     }
+    if (d->status == 2 && d->updates < MSG_DIALOG_ABORT_UPDATE) d->updates++;
     if (d->status == 2 && d->aborted) {
-        /* An aborted dialog finishes on the next Update (sceUtilityMsgDialogAbort). */
-        d->status = 3;
-        if (d->param) MEM_W32(d->param + 0x1c, UTILITY_DIALOG_RESULT_ABORT);
+        if (d->updates == MSG_DIALOG_ABORT_UPDATE) {
+            d->status = 3;
+            if (d->param) {
+                MEM_W32(d->param + 0x1c, UTILITY_DIALOG_RESULT_ABORT);
+                MEM_W32(d->param + 0x30, 0u);        /* the message dialog's own result word */
+            }
+        }
     } else if (d->status == 2 && !d->work_started) {
         d->work_started = 1;
         param = d->param;
@@ -967,6 +976,7 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
     } else if (d->status == 2 && d->work_done) {  /* the work completed: FINISHED */
         d->status = 3;
         if (d->param) MEM_W32(d->param + 0x1c, d->result);
+        if (d->param && d->default_answer) MEM_W32(d->param + 0x240, d->default_answer);
     } else if (d->status == 2 && d->adhoc_pending) {
         /* A netconf ad hoc action still running: this Update takes its next step, and another
          * Update meanwhile does not (adhoc_pending is set again below while it runs on). */
@@ -987,11 +997,14 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
         /* The gamedata notice has no answer to hand over: it finishes CANCELLED, nothing
          * installed, however it was closed. Its block has no buttonPressed. */
         const int notice = kind == UTILITY_GAMEDATA;
-        if (!notice && param_size >= 0x244u)
-            MEM_W32(param + 0x240, answer ? (uint32_t)answer : msg_dialog_unshown_answer(param, param_size));
+        if (!notice && param_size >= 0x244u) {
+            if (answer) MEM_W32(param + 0x240, (uint32_t)answer);
+            else default_answer = msg_dialog_unshown_answer(param, param_size);
+        }
         dialog_lock();
         if (generation == d->generation) {
             d->result = notice ? UTILITY_DIALOG_RESULT_CANCEL : 0u;
+            d->default_answer = default_answer;
             d->work_done = 1;
         }
         dialog_unlock();
@@ -1029,9 +1042,11 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
          * version is the size InitStart proved, never a re-read of the guest's size word. */
         else if (kind == UTILITY_MSG) {
             /* With a person at the window the dialog opens there and stays RUNNING: its answer
-             * lands on a later Update (above). Otherwise the fallback answers now. */
+             * lands on a later Update (above). Otherwise the fallback answers now, and the
+             * block gets that answer at FINISHED: an Abort before then leaves buttonPressed
+             * as the game set it (utility_dialog_abort). */
             if (msg_dialog_open_session(param, param_size)) msg_waiting = 1;
-            else if (param_size >= 0x244u) MEM_W32(param + 0x240, msg_dialog_unshown_answer(param, param_size));
+            else if (param_size >= 0x244u) default_answer = msg_dialog_unshown_answer(param, param_size);
         }
     }
     if (param || adhoc) {
@@ -1041,6 +1056,7 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
         if (!msg_waiting && generation == d->generation) {
             if (done) {
                 d->result = result;
+                d->default_answer = default_answer;
                 d->work_done = 1;
             } else {
                 d->adhoc_pending = 1;
@@ -1092,14 +1108,20 @@ static uint32_t utility_dialog_shutdown(UtilityDialog *d) {
 /* sceUtilityMsgDialogAbort(void). Measured on a PSP by pspautotests
  * tests/utility/msgdialog/abort.expected (rev 2ed7c9c5): before any InitStart it returns
  * 0x80110005; during INIT 0x80110001; while the dialog is visible 0, and again 0 a second time,
- * with GetStatus still 2; the next Update returns 0 and GetStatus then reads 3 (FINISHED); a third
+ * with GetStatus still 2; an Update returns 0 and GetStatus then reads 3 (FINISHED); a third
  * Abort, one during or after ShutdownStart, and one after the dialog is back to NONE all return
  * 0x80110001. Here the slot keeps its last type after a shutdown, so "never started" is the slot
  * held by no message dialog (WRONG_TYPE) and every other state but RUNNING is INVALID_STATUS.
- * The result an aborted dialog writes to the common block is not in the capture: it is
- * SCE_UTILITY_DIALOG_RESULT_ABORT (2) as PPSSPP Core/Dialog writes it (a behaviour reference, not
- * a PSP measurement). An answer this model already wrote at the dialog's first Update (the default
- * button, utility_dialog_update) stays; what buttonPressed holds after an abort is not measured.
+ * Which Update finishes it is in tests/utility/dialog/abort.expected (rev 5c8d925c), one Update
+ * per vblank: the dialog's 8th when Abort came after 0, 2 or 5 of them, whatever animSpeed is, and
+ * the next one when it came after 10. The dialog's own result word (+0x30) then reads 0, and
+ * buttonPressed (+0x240) is what the game put there.
+ * The model counts Updates at any pace. That is UNMEASURED for other paces, and known to differ
+ * for one Update every other vblank: abort.c notes 6 Updates there, with no recorded row and no
+ * rule that gives both numbers.
+ * The common result (+0x1c) is in neither capture: 2 is SCE_UTILITY_DIALOG_RESULT_ABORT in PPSSPP
+ * Core/Dialog (a behaviour reference, not a PSP measurement). An answer a person gave before the
+ * Abort stays in buttonPressed (UNMEASURED).
  * An abort while the window shows the dialog closes it there and writes no answer (#3389). */
 static uint32_t utility_dialog_abort(UtilityDialog *d) {
     dialog_lock();
@@ -1114,7 +1136,7 @@ static uint32_t utility_dialog_abort(UtilityDialog *d) {
     }
     d->aborted = 1;
     dialog_unlock();
-    /* The aborted dialog finishes on its next Update; the request a person was answering is
+    /* The aborted dialog finishes on a later Update; the request a person was answering is
      * closed now, so its answer is discarded. */
     if (d->kind == UTILITY_MSG) sr_msgdialog_overlay_abandon();
     return 0;
@@ -1204,7 +1226,7 @@ static void utility_dialog_settle(UtilityDialog *d) {
         d->status = 0;
         d->param = 0;
         d->param_size = 0;
-        d->work_started = d->work_done = d->aborted = d->adhoc_pending = 0;
+        d->work_started = d->work_done = d->aborted = d->updates = d->adhoc_pending = 0;
     }
 }
 void utility_slot_settle_locked(void) {

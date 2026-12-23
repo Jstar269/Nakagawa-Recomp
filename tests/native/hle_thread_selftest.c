@@ -19368,6 +19368,10 @@ static void test_msg_dialog_abort_sequence(void) {
     expect(utility_call(&cpu, NID_MSG_DIALOG_ABORT, 0u) == 0u, "Abort: 0");
     expect(utility_call(&cpu, NID_MSG_DIALOG_ABORT, 0u) == 0u, "Twice: 0");
     expect(utility_status(&cpu, NID_MSG_DIALOG_STATUS) == 2u, "GetStatus after Abort: 2");
+    for (int update = 2; update < 8; update++)
+        expect(utility_call(&cpu, NID_MSG_DIALOG_UPDATE, 1u) == 0u &&
+                   utility_status(&cpu, NID_MSG_DIALOG_STATUS) == 2u,
+               "an Update before the 8th leaves the aborted dialog RUNNING");
     expect(utility_call(&cpu, NID_MSG_DIALOG_UPDATE, 1u) == 0u, "Update after Abort: 0");
     expect(utility_status(&cpu, NID_MSG_DIALOG_STATUS) == 3u, "GetStatus after that Update: 3");
     expect(MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x1cu) == 2u,
@@ -19394,9 +19398,11 @@ static void test_msg_dialog_abort_without_update(void) {
     expect(utility_status(&cpu, NID_MSG_DIALOG_STATUS) == 1u, "abort test enters running");
     expect(utility_call(&cpu, NID_MSG_DIALOG_ABORT, 0) == 0u && utility_call(&cpu, NID_MSG_DIALOG_ABORT, 0) == 0u,
            "repeated abort accepted while running");
-    expect(utility_status(&cpu, NID_MSG_DIALOG_STATUS) == 2u &&
-           utility_call(&cpu, NID_MSG_DIALOG_UPDATE, 0) == 0u &&
-           utility_status(&cpu, NID_MSG_DIALOG_STATUS) == 3u, "update completes aborted dialog");
+    for (int update = 0; update < 8; update++)
+        expect(utility_status(&cpu, NID_MSG_DIALOG_STATUS) == 2u &&
+                   utility_call(&cpu, NID_MSG_DIALOG_UPDATE, 0) == 0u,
+               "the aborted dialog takes 8 Updates");
+    expect(utility_status(&cpu, NID_MSG_DIALOG_STATUS) == 3u, "the 8th Update completes the aborted dialog");
     expect(utility_call(&cpu, NID_MSG_DIALOG_ABORT, 0) == 0x80110001u, "abort after finish refused");
     expect(utility_call(&cpu, NID_MSG_DIALOG_SHUTDOWN, 0) == 0u &&
            utility_call(&cpu, NID_MSG_DIALOG_ABORT, 0) == 0x80110001u &&
@@ -19565,6 +19571,61 @@ static uint32_t msg_ui_frame(CpuState *cpu, uint32_t pad) {
 
 static uint32_t msg_ui_pressed(void) { return MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x240u); }
 
+/* #5775: the rows of pspautotests tests/utility/dialog/abort.expected (5c8d925c, recorded on a
+ * PSP), one Update per vblank. A person is at the window, so the dialog is still RUNNING when the
+ * Abort comes after 2, 5 or 10 Updates. */
+static void test_msg_dialog_abort_rows(void) {
+    static const struct { int before; uint32_t speed; int after; } rows[] = {
+        {0, 1u, 8}, {2, 1u, 6}, {5, 1u, 3}, {10, 1u, 1}, {0, 2u, 8},
+    };
+    CpuState cpu;
+    char what[160];
+    sr_hle_init();
+    s_osk_test_pulse = 0u;
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        sr_hle_test_osk_slot_reset();
+        s_test_dialog_host = 1;
+        msg_ui_block(0x2c4u, 0u, "Abort me.");
+        MEM_W32(UTILITY_MSG_PARAM_ADDR + 0x30u, 0x1337u);
+        int ok = utility_call(&cpu, NID_MSG_DIALOG_INIT, UTILITY_MSG_PARAM_ADDR) == 0u &&
+                 utility_status(&cpu, NID_MSG_DIALOG_STATUS) == 1u;
+        for (int n = 0; ok && n < rows[i].before; n++) {
+            ok = utility_call(&cpu, NID_MSG_DIALOG_UPDATE, rows[i].speed) == 0u;
+            utility_end_frame();
+        }
+        ok = ok && utility_call(&cpu, NID_MSG_DIALOG_ABORT, 0u) == 0u;
+        int after = 0;
+        while (ok && after < 20 && utility_call(&cpu, NID_MSG_DIALOG_STATUS, 0u) == 2u) {
+            (void)utility_call(&cpu, NID_MSG_DIALOG_UPDATE, rows[i].speed);
+            after++;
+            utility_end_frame();
+        }
+        snprintf(what, sizeof(what), "animSpeed %u, abort after %d Updates: FINISHED after %d more, "
+                 "not %d", (unsigned)rows[i].speed, rows[i].before, rows[i].after, after);
+        expect(ok && after == rows[i].after &&
+                   utility_call(&cpu, NID_MSG_DIALOG_STATUS, 0u) == 3u, what);
+        expect(MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x30u) == 0u,
+               "the aborted dialog's own result word (+0x30) is 0");
+        expect(msg_ui_pressed() == 0x5a5a5a5au, "buttonPressed keeps the game's value");
+    }
+
+    /* With nobody at the window the default answer is due at FINISHED, which an Abort after the
+     * first Update prevents. */
+    sr_hle_test_osk_slot_reset();
+    s_test_dialog_host = 0;
+    msg_ui_block(0x2c4u, 0x10u, "Abort me.");
+    expect(msg_ui_open(&cpu) == 2u && utility_call(&cpu, NID_MSG_DIALOG_ABORT, 0u) == 0u,
+           "with nobody at the window the dialog is aborted after its first Update");
+    int more = 0;
+    while (more < 20 && utility_call(&cpu, NID_MSG_DIALOG_STATUS, 0u) == 2u) {
+        (void)msg_ui_frame(&cpu, 0u);
+        more++;
+    }
+    expect(more == 7 && msg_ui_pressed() == 0x5a5a5a5au,
+           "it finishes at its 8th Update and buttonPressed keeps the game's value");
+    sr_hle_test_osk_slot_reset();
+}
+
 static void test_msg_dialog_in_window(void) {
     CpuState cpu;
     const MsgDialogOverlay *view = sr_msgdialog_overlay_view();
@@ -19695,7 +19756,9 @@ static void test_msg_dialog_in_window(void) {
     expect(msg_ui_open(&cpu) == 2u && sr_msgdialog_overlay_active() &&
                utility_call(&cpu, NID_MSG_DIALOG_ABORT, 0u) == 0u && !sr_msgdialog_overlay_active(),
            "Abort closes the dialog the window shows");
-    expect(msg_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 3u &&
+    int running = 0;                       /* Updates 2 to 7; the 8th finishes it */
+    while (running < 6 && msg_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u) running++;
+    expect(running == 6 && msg_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 3u &&
                MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x1cu) == 2u && msg_ui_pressed() == 0x5a5a5a5au,
            "the aborted dialog finishes with RESULT_ABORT and no answer, whatever is pressed after");
     sr_hle_test_osk_slot_reset();
@@ -19704,9 +19767,10 @@ static void test_msg_dialog_in_window(void) {
      * the first Update and nothing opens, so no test or route waits. */
     s_test_dialog_host = 0;
     msg_ui_block(0x2c4u, 0x110u, "Delete this data?");
-    expect(msg_ui_open(&cpu) == 2u && !sr_msgdialog_overlay_active() && msg_ui_pressed() == 2u,
-           "with nobody at the window the dialog is answered at its first Update with its default (No)");
-    expect(msg_ui_frame(&cpu, 0u) == 3u, "and it is FINISHED on the next Update");
+    expect(msg_ui_open(&cpu) == 2u && !sr_msgdialog_overlay_active(),
+           "with nobody at the window the dialog opens nothing");
+    expect(msg_ui_frame(&cpu, 0u) == 3u && msg_ui_pressed() == 2u,
+           "and it is FINISHED on the next Update with its default answer (No)");
     sr_hle_test_osk_slot_reset();
 
     /* 10. A second InitStart while the dialog is open is refused and leaves the request the
@@ -21625,10 +21689,11 @@ static void test_dialog_draw_failure_releases_pad_and_pause(void) {
     expect((osk_latched_buttons(&cpu) & NK_PSP_BTN_START_BIT) != 0u,
            "draw-fail: pad reaches the title again after message dialog draw failure");
     s_test_gui_buttons = 0u;
-    expect(msg_ui_frame(&cpu, 0u) == 2u && msg_ui_pressed() == 2u,
-           "draw-fail: next Update writes the default button (No = 2) to buttonPressed");
-    expect(msg_ui_frame(&cpu, 0u) == 3u && MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x1cu) == 0u,
-           "draw-fail: following Update finishes the message dialog with result 0");
+    expect(msg_ui_frame(&cpu, 0u) == 2u && msg_ui_pressed() == 0x5a5a5a5au,
+           "draw-fail: next Update leaves buttonPressed alone while the dialog is RUNNING");
+    expect(msg_ui_frame(&cpu, 0u) == 3u && MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x1cu) == 0u &&
+               msg_ui_pressed() == 2u,
+           "draw-fail: following Update finishes the message dialog with result 0 and No (2)");
     /* Slot ownership (#1386) stays intact until ShutdownStart -> NONE. */
     utility_savedata_block();
     expect(utility_call(&cpu, NID_SAVEDATA_DIALOG_INIT, UTILITY_SAVEDATA_PARAM_ADDR) == 0x80110001u,
@@ -21641,8 +21706,8 @@ static void test_dialog_draw_failure_releases_pad_and_pause(void) {
 
     /* Later message dialog in the same run answers at once even though host is still 1. */
     msg_ui_block(0x2c4u, 0x10u, "Second question?");
-    expect(msg_ui_open(&cpu) == 2u && !sr_dialog_ui_active() && msg_ui_pressed() == 2u &&
-               msg_ui_frame(&cpu, 0u) == 3u,
+    expect(msg_ui_open(&cpu) == 2u && !sr_dialog_ui_active() &&
+               msg_ui_frame(&cpu, 0u) == 3u && msg_ui_pressed() == 2u,
            "draw-fail: later cancellable question returns No even if Yes is its default");
     sr_hle_test_osk_slot_reset();
 
@@ -21833,8 +21898,9 @@ static int test_message_dialog_renderer(const char *which) {
         expect((osk_latched_buttons(&cpu) & NK_PSP_BTN_START_BIT) != 0u,
                "renderer message: unreadable question releases the pad");
     }
-    expect(msg_ui_frame(&cpu, 0u) == 2u && msg_ui_pressed() == (complete ? 1u : 2u) &&
-               msg_ui_frame(&cpu, 0u) == 3u && MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x1cu) == 0u,
+    expect(msg_ui_frame(&cpu, 0u) == 2u && msg_ui_frame(&cpu, 0u) == 3u &&
+               msg_ui_pressed() == (complete ? 1u : 2u) &&
+               MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x1cu) == 0u,
            complete ? "renderer message: a fresh Return after the full present answers Yes"
                     : "renderer message: the unreadable question returns No like Circle");
     sr_hle_test_osk_slot_reset();
@@ -84998,6 +85064,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_gamedata_install_notice_in_window();
     test_msg_dialog_abort_sequence();
     test_msg_dialog_abort_without_update();
+    test_msg_dialog_abort_rows();
     test_io_devctl_memory_stick();
     test_memstick_capacity_is_fixed_under_the_deterministic_clock();
     test_memstick_card_limits_writes();

@@ -3059,7 +3059,8 @@ void sr_hle_test_set_compiled_sdk_version(uint32_t version) {
  *  - RUNNING -> FINISHED needs Update: a savedata dialog polled for two seconds without one
  *    stays RUNNING. The first Update does the dialog's work, and the first Update after that
  *    work has completed moves to FINISHED, so FINISHED follows the work's completion rather
- *    than a count of Updates.
+ *    than a count of Updates. Only an aborted message dialog waits for a counted one
+ *    (utility_dialog_abort).
  *  - SHUTDOWN -> NONE is the shutdown's own completion. A message dialog shows SHUTDOWN to
  *    every caller priority measured; a savedata shutdown ends at priority 0x20, so a caller
  *    at 0x20 sees SHUTDOWN and a worse one sees NONE at once (h_DlgShutdown). When NONE
@@ -3114,9 +3115,10 @@ void utility_dialogs_reset_locked(void) {
         UtilityDialog *d = dialogs[i];
         d->param = 0u;
         d->result = 0u;
+        d->default_answer = 0u;
         d->generation++;
         d->status = 0;
-        d->work_started = d->work_done = d->aborted = d->adhoc_pending = 0u;
+        d->work_started = d->work_done = d->aborted = d->updates = d->adhoc_pending = 0u;
     }
     s_utility_slot = UTILITY_SLOT_NONE;
 }

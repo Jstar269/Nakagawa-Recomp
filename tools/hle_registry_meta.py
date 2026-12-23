@@ -490,9 +490,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "tests/native/hle_thread_selftest.c:test_msg_dialog_abort_sequence",
             "tests/native/hle_thread_selftest.c:test_msg_dialog_abort_without_update",
+            "tests/native/hle_thread_selftest.c:test_msg_dialog_abort_rows",
             "PSPAutotests tests/utility/msgdialog/abort.expected (2ed7c9c5, recorded on a PSP): the return codes and status sequence before init, during init, while visible, after the next Update and through shutdown",
+            "PSPAutotests tests/utility/dialog/abort.expected (5c8d925c, recorded on a PSP): with one Update per vblank, an Abort after 0, 2 or 5 Updates finishes at the dialog's 8th Update and one after 10 at the next; the dialog's own result word (+0x30) is 0 and buttonPressed keeps the game's value",
         ],
-        "limitation": "return codes and the RUNNING to FINISHED step are pspautotests-recorded; the result written (2, SCE_UTILITY_DIALOG_RESULT_ABORT) follows PPSSPP as a behaviour reference (derived, not PSP-measured; queued for the next PSP matrix run), and a button answer the model wrote at the first Update stays",
+        "limitation": "return codes, the Update that finishes at one Update per vblank, the dialog's own result word and an untouched buttonPressed are pspautotests-recorded; the model counts Updates at any pace, which is unmeasured for other paces and differs for one Update every other vblank, where the test's author notes 6 Updates and not 8; the common result written (2, SCE_UTILITY_DIALOG_RESULT_ABORT) follows PPSSPP as a behaviour reference (derived, not PSP-measured; queued for the next PSP matrix run); a person's answer given before the Abort stays in buttonPressed, which is unmeasured",
     },
     "h_FontGetFontList": {
         "status": "partial",
