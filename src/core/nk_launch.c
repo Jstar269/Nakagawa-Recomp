@@ -1662,6 +1662,7 @@ NkResult nk_launch_prepare_session_with_declarations(
     session->config.present_scaling = NK_PRESENT_SCALING_SHARP;
     session->config.present_upscale = NK_PRESENT_UPSCALE_OFF;
     session->config.low_latency = false;
+    session->config.hdr_nits = 0;
     session->config.fps_cap = -1;
     session->config.fullscreen = false;
     session->config.vsync = true;
@@ -2645,6 +2646,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     char env_scale[32];
     char env_present_scaling[48];
     char env_vsync[32];
+    char env_hdr[32];
     char env_dataroot[NK_MAX_PATH + 16];
     char env_loose_content_roots[NK_LAUNCH_LOOSE_ROOTS_ENV_CAPACITY + 32];
     char env_font[NK_MAX_PATH + 16];
@@ -2817,7 +2819,10 @@ static NkResult launch_start_child(NkLaunchSession *session) {
            whatever the environment says, and an enhanced or Ace Mode session keeps the
            inherited value. */
         if (authentic) envp[env_count++] = "SR_MOVIE_UPSCALE=off";
-        /* Low latency (#2299) is an Enhanced part too: the same rule. */
+        /* HDR output (#2298) and low latency (#2299) are Enhanced parts too: the same rule. */
+        if (authentic || session->config.hdr_nits <= 0) snprintf(env_hdr, sizeof(env_hdr), "SR_HDR=off");
+        else snprintf(env_hdr, sizeof(env_hdr), "SR_HDR=%d", session->config.hdr_nits);
+        envp[env_count++] = env_hdr;
         envp[env_count++] = !authentic && session->config.low_latency ? "SR_LOW_LATENCY=on"
                                                                      : "SR_LOW_LATENCY=off";
     }

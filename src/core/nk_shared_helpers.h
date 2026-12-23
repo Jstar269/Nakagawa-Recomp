@@ -249,6 +249,7 @@ NkTwinRefusal nk_twin_refusal_event_parse(const char *line);
  * and the player keeps the answer for the part's row until a later session gives another. */
 typedef enum NkDisplayOption {
     NK_DISPLAY_OPTION_LOW_LATENCY = 0,   /* SR_LOW_LATENCY (#2299) */
+    NK_DISPLAY_OPTION_HDR,               /* SR_HDR (#2298) */
     NK_DISPLAY_OPTION_COUNT
 } NkDisplayOption;
 const char *nk_display_option_event(NkDisplayOption option, bool available);

@@ -179,6 +179,7 @@ RT_SRCS    := src/rt/recomp.c \
               src/rt/gpu_sdl3vk/ace_smooth.c \
               src/rt/gpu_sdl3vk/ace_hud.c \
               src/rt/gpu_sdl3vk/fsr1_pass.c \
+              src/rt/gpu_sdl3vk/hdr_pass.c \
               src/rt/gpu_sdl3vk/anime4k_pass.c \
               src/core/nk_shared_helpers.c \
               src/core/nk_input_profile.c \
@@ -258,7 +259,7 @@ GEGPU_SRCS := src/rt/gpu_sdl3vk/ge_gpu.c $(GE_RENDERER_ADAPTER) src/rt/gpu_sdl3v
 # Ace Mode's run switch (src/rt/ace.c) decides whether the device asks for anisotropic filtering.
 # Its event pump runs through sr_coro_call_on_thread_stack (src/rt/sr_coro.c), which Android
 # needs for JNI; a selftest without coroutines calls straight through it.
-SDL3VK_SRCS := src/rt/gpu_sdl3vk/sdl3vk.c src/rt/gpu_sdl3vk/fsr1_pass.c src/rt/fbcap_policy.c src/rt/fbcap.c src/rt/videorec.c src/rt/sr_coro.c src/rt/ace.c \
+SDL3VK_SRCS := src/rt/gpu_sdl3vk/sdl3vk.c src/rt/gpu_sdl3vk/hdr_pass.c src/rt/gpu_sdl3vk/fsr1_pass.c src/rt/fbcap_policy.c src/rt/fbcap.c src/rt/videorec.c src/rt/sr_coro.c src/rt/ace.c \
                src/core/nk_shared_helpers.c src/core/nk_input_profile.c src/core/nk_json.c $(PLAYER_PLATFORM_SRC)
 
 $(BUILD_DIR)/atrac3p_%.o: src/rt/atrac3p/%.c src/rt/recomp.h $(RUNTIME_PROFILE_STAMP)

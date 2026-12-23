@@ -463,6 +463,9 @@ static void test_display_option_events(void) {
     CHECK(strcmp(nk_display_option_event(NK_DISPLAY_OPTION_LOW_LATENCY, false),
                  "BOOT_EVENT phase=display_option option=low_latency state=unavailable") == 0,
           "the low latency event's words are the contract's");
+    CHECK(strcmp(nk_display_option_event(NK_DISPLAY_OPTION_HDR, true),
+                 "BOOT_EVENT phase=display_option option=hdr state=on") == 0,
+          "the HDR event's words are the contract's");
     CHECK(nk_display_option_event(NK_DISPLAY_OPTION_COUNT, true) == NULL &&
           nk_display_option_event_parse(NULL, &none) == -1 &&
           nk_display_option_event_parse("BOOT_EVENT phase=display_option option=other state=on", &none) == -1 &&

@@ -1778,6 +1778,20 @@ once with `on`. The performance HUD (F3) shows the mean number of queued frames 
 `sdl3vk: low latency: <mean> frame(s) queued on average over <n> present(s), <n> skipped`. One queued frame is about
 17 ms ([contract](ENHANCEMENT_CONTRACT.md#1025-low-latency)).
 
+### HDR output (`SR_HDR`)
+
+In the player this is **HDR output** on Settings > Enhanced > Picture and on each game's page, off for a new library.
+It shows the game's normal picture on an HDR display with white at a fixed brightness: **200 nits**, **300 nits** or
+**400 nits**. Nothing in the picture is brighter than that, and the pause menu and the in-game UI have the same white.
+`SR_HDR` takes any whole number from 80 to 500, or `off`, the default, and acts only in an Enhanced or Ace run.
+
+It needs HDR turned on for the display in the system's settings and a graphics driver that offers HDR10. Without them
+the window is SDR as before, and the log and the setting's row say so.
+
+With it on, your graphics driver's own HDR effects, such as NVIDIA RTX HDR, are unnecessary: turn them off for the game.
+Such an effect guesses how bright an SDR picture should be, and on top of this one it would change the colours twice.
+Screenshots and recordings stay SDR ([contract](ENHANCEMENT_CONTRACT.md#1026-hdr-output)).
+
 Runtime logs are written under `logs/`. The developer-only `SR_DEBUG=0xFF` enables every category.
 See [targeted runtime logging](DEBUGGING.md) for individual categories.
 On Windows, runtime output redirected to a file or pipe is buffered: a line reaches the log within 50 ms,

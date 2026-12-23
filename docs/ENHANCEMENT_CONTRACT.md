@@ -1013,7 +1013,8 @@ Low and High off), else the library's. Crisp text (`text`) and full 32-bit colou
 resolved the same way: every preset turns crisp text on, and Ultra turns full 32-bit colour on while the other
 presets leave it to the library.
 Low latency (`"latency"`, section 10.25) travels the same way, as `SR_LOW_LATENCY`: `on` for an Enhanced or Ace run
-with the part on, `off` otherwise and always `off` for Authentic. No preset sets it.
+with the part on, `off` otherwise and always `off` for Authentic. So does HDR output (`"hdr"`, section 10.26), as
+`SR_HDR`, the brightness of white or `off`. No preset sets either.
 The launcher also exports `SR_MOVIE_UPSCALE=off` for an Authentic session; an Enhanced or Ace session
 keeps the inherited value, as the movie upscaler has no setting.
 
@@ -1409,7 +1410,8 @@ that builds one clip-space matrix per camera and tests object bounds against it.
     "wide": "off", "smooth": "off", "sas": "off", "tess": "off", "cull": "off",
     "upscale": "off", "stick": "off", "load": "off", "twin": "off", "ssaa": "off",
     "mips": "off", "texpack": "off", "pad": "off", "shadow": "off", "peak": "off",
-    "texscale": "off", "smart2d": "off", "depth": "off", "latency": "off"
+    "texscale": "off", "smart2d": "off", "depth": "off", "latency": "off",
+    "hdr": "off"
   },
   "title_play": {
     "ULUS10000": {"mode": "ace", "af": "8", "texpack": "on"},
@@ -2986,6 +2988,35 @@ frame for it.
 - **Tests.** `gpu-capture-selftest` checks the choice over fake extension lists, the skip rule against simulated
   displays, and the real present path with a stand-in for the driver's answer; `test_player_state` and
   `test_launch_resolution` check the setting, the row's sentence and the exported value.
+
+### 10.26. HDR Output
+
+The Enhanced part "HDR output" (`"hdr"`: `200`, `300`, `400` or `off`; off for a new library and left alone by every
+preset) shows the window on an HDR display through an HDR10 swapchain, with white at the chosen luminance in cd/m2
+([#2298](https://github.com/Jstar269/Nakagawa-Recomp/issues/2298)). It reaches the runtime as `SR_HDR`, a whole number
+from 80 to 500, which acts only in a run whose `SR_ACE` line is on, so an Authentic window is always SDR.
+
+- **The mapping.** The finished picture is the SDR one, sRGB-encoded with BT.709 colours. One compute pass
+  (`src/rt/gpu_sdl3vk/shaders/hdr10.comp`) decodes it with the sRGB curve (IEC 61966-2-1), multiplies it by the chosen
+  luminance, converts it to BT.2020 primaries (ITU-R BT.2087) and encodes it with the PQ curve (SMPTE ST 2084) to 10
+  bits. Black stays black, white is the chosen luminance and nothing is brighter: no highlight is invented, no colour is
+  made stronger and no tone mapping runs. `VK_EXT_hdr_metadata`, where the device has it, tells the display the same.
+- **One white for the window.** The game, the in-game UI, the performance HUD and the pause menu are drawn into one
+  8-bit picture before the pass, so they share that white. The launcher is an SDR window of its own, at the brightness
+  the system gives SDR windows.
+- **When it runs.** The surface must offer A2B10G10R10 or A2R10G10B10 in `HDR10_ST2084`, through
+  `VK_EXT_swapchain_colorspace` (`sdl3vk_pick_hdr10_pair`), and on Windows HDR must be on for the display. Every new
+  swapchain is judged again. Otherwise, and when the pass or the swapchain cannot be made, the window is SDR as without
+  the part, one log line says why, and `BOOT_EVENT phase=display_option option=hdr state=unavailable` makes the part's
+  row say that it has no effect here, until a later session reports `state=on`.
+- **What it never changes.** Guest memory, captures and recordings: they are read before the pass, and stay SDR.
+- **Limits.** scRGB swapchains are not used. A system HDR switch flipped while a game runs acts at the next swapchain,
+  such as a window resize. The pass runs once per present at the window's size, and its GPU cost has not been measured.
+  No HDR display has been tried: the evidence is the encoded texels, read back on a software Vulkan device.
+- **Tests.** `gpu-capture-selftest` checks the choice over fake surface lists, and presents a game frame, the UI pass
+  and both pause overlays through the production path with a stand-in HDR10 swapchain. It compares the encoded texels
+  with codes computed apart from the shader from the published formulas, and takes each way back to SDR.
+  `test_player_state` and `test_launch_resolution` check the setting, the row's sentence and the exported value.
 
 ## 11. Guest-Visible Items
 

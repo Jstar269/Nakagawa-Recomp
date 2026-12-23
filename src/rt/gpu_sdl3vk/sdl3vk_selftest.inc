@@ -5305,6 +5305,212 @@ static int sdl3vk_low_latency_selftest(void) {
     return ok;
 }
 
+/* ---- HDR10 output in every present path (#2298) ----------------------------------------------
+ * The test's surface list offers HDR10 and the real swapchain stands in for one (create_swapchain's
+ * s_test_hdr_stand_in), so each present runs the production path, encode included, and the test
+ * reads the encoded texels back. The wanted codes were computed apart from the shader, in double
+ * precision, from the published formulas (IEC 61966-2-1, ITU-R BT.2087, SMPTE ST 2084), and are
+ * allowed one code of 32-bit float rounding. */
+typedef struct { uint8_t rgb[3]; int code[2][3]; } HdrTestColour;   /* codes at 200 and 400 cd/m2 */
+static const HdrTestColour k_hdr_test_colours[] = {
+    { { 255, 255, 255 }, { { 592, 592, 592 }, { 668, 668, 668 } } },
+    { { 0, 0, 0 },       { { 0, 0, 0 },       { 0, 0, 0 } } },
+    { { 128, 128, 128 }, { { 436, 436, 436 }, { 505, 505, 505 } } },
+    { { 255, 0, 0 },     { { 543, 333, 224 }, { 617, 394, 274 } } },
+    { { 0, 255, 0 },     { { 478, 584, 354 }, { 548, 658, 417 } } },
+    { { 0, 0, 255 },     { { 295, 200, 581 }, { 353, 247, 656 } } },
+    { { 10, 20, 30 },    { { 151, 170, 205 }, { 190, 212, 252 } } },
+    { { 255, 0, 255 },   { { 550, 346, 583 }, { 624, 408, 657 } } },
+};
+enum { HDR_TEST_COLOURS = sizeof k_hdr_test_colours / sizeof k_hdr_test_colours[0] };
+
+/* The encoded image after the last present, w x h texels in c->map; 0 on failure. */
+static int hdr_test_read(CapBuffer *c) {
+    const VkImage img = hdr_encoded(s_hdr);
+    if (!img || !cap_ensure(c, s_swap_ext.width, s_swap_ext.height) ||
+        vkQueueWaitIdle(s_queue) != VK_SUCCESS) return 0;
+    vkResetCommandBuffer(s_cmd, 0);
+    VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(s_cmd, &bi) != VK_SUCCESS ||
+        !cap_record(s_cmd, c, img, (int)s_swap_ext.width, (int)s_swap_ext.height) ||
+        vkEndCommandBuffer(s_cmd) != VK_SUCCESS) return 0;
+    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &s_cmd;
+    return vkQueueSubmit(s_queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS &&
+           vkQueueWaitIdle(s_queue) == VK_SUCCESS && cap_invalidate_readback(c);
+}
+
+/* Whether the texel at x, y is this colour's code at 200 (level 0) or 400 cd/m2 (level 1). */
+static int hdr_test_texel(const CapBuffer *c, uint32_t x, uint32_t y, const HdrTestColour *want,
+                          int level, int red_high, const char *what) {
+    uint32_t v;
+    memcpy(&v, (const uint8_t *)c->map + ((size_t)y * s_swap_ext.width + x) * 4u, sizeof v);
+    const int high = (int)(v >> 20 & 1023u), low = (int)(v & 1023u);
+    const int got[3] = { red_high ? high : low, (int)(v >> 10 & 1023u), red_high ? low : high };
+    int ok = v >> 30 == 3u;
+    for (int i = 0; i < 3; i++)
+        if (abs(got[i] - want->code[level][i]) > 1) ok = 0;
+    if (!ok)
+        fprintf(stderr, "hdr: %s: colour %u,%u,%u at %u,%u is %d,%d,%d alpha %u (want %d,%d,%d alpha "
+                        "3)\n", what, want->rgb[0], want->rgb[1], want->rgb[2], (unsigned)x, (unsigned)y,
+                got[0], got[1], got[2], (unsigned)(v >> 30), want->code[level][0], want->code[level][1],
+                want->code[level][2]);
+    return ok;
+}
+
+static int sdl3vk_hdr_selftest(void) {
+    static uint32_t px[PSP_W * PSP_H];
+    static const VkSurfaceFormatKHR abgr[] = {
+        { VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+        { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT } };
+    static const VkSurfaceFormatKHR argb[] = {
+        { VK_FORMAT_A2R10G10B10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT } };
+    static const VkSurfaceFormatKHR sdr[] = {
+        { VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR } };
+    const VkFormat sdr_fmt = s_swap_fmt;
+    int win_w = 0, win_h = 0;
+    (void)SDL_GetWindowSize(s_win, &win_w, &win_h);
+    const Sdl3VkShowPass saved_show = s_show_pass;
+    int (*const saved_ui)(const Sdl3VkUiPass *) = s_ui_pass;
+    CapBuffer enc;
+    memset(&enc, 0, sizeof enc);
+    int ok = 1;
+    sdl3vk_set_show_pass(NULL);
+    sdl3vk_set_ui_pass(NULL);
+    for (int y = 0; y < PSP_H; y++)
+        for (int x = 0; x < PSP_W; x++) {
+            const uint8_t *c = k_hdr_test_colours[x * HDR_TEST_COLOURS / PSP_W].rgb;
+            px[y * PSP_W + x] = 0xFF000000u | (uint32_t)c[0] << 16 | (uint32_t)c[1] << 8 | c[2];
+        }
+    s_hdr_color_spaces = 1;
+    s_test_hdr_stand_in = 1;
+    s_test_surface_pairs = abgr;
+    s_test_surface_pair_n = 2;
+
+    /* A game frame, at both white levels and in both HDR10 formats: every bar is its colour's code,
+     * and a capture of the frame is the guest's own. */
+    static const struct { const VkSurfaceFormatKHR *list; uint32_t n; int nits, level, red_high; } frames[] = {
+        { abgr, 2, 200, 0, 0 }, { argb, 1, 400, 1, 1 }, { abgr, 2, 200, 0, 0 } };
+    for (size_t k = 0; k < sizeof frames / sizeof frames[0]; k++) {
+        s_test_surface_pairs = frames[k].list;
+        s_test_surface_pair_n = frames[k].n;
+        s_hdr_nits = frames[k].nits;
+        /* The last case has a window of another size, so the pass makes its images again. */
+        if (k == 2) {
+            (void)SDL_SetWindowSize(s_win, 720, 408);
+            (void)SDL_SyncWindow(s_win);
+        }
+        const int made = create_swapchain();
+        int shown = 0;
+        for (int i = 0; made && i < PRESENT_FRAMES + 1; i++) shown += sdl3vk_present_rgba(px) == 1;
+        if (!made || shown != PRESENT_FRAMES + 1 || sdl3vk_hdr_state() != SDL3VK_HDR_ON ||
+            s_swap_fmt != HDR_PICTURE_FORMAT || !hdr_test_read(&enc)) {
+            fprintf(stderr, "hdr: case %u: swapchain made %d, %d of %d presents shown, state %d\n",
+                    (unsigned)k, made, shown, PRESENT_FRAMES + 1, (int)sdl3vk_hdr_state());
+            ok = 0;
+            continue;
+        }
+        const Sdl3VkPresentPlan plan = sdl3vk_window_plan(PSP_W, PSP_H, (int)s_swap_ext.width,
+                                                          (int)s_swap_ext.height);
+        for (int c = 0; c < HDR_TEST_COLOURS; c++)
+            if (!hdr_test_texel(&enc, (uint32_t)(plan.x + plan.w * (2 * c + 1) / (2 * HDR_TEST_COLOURS)),
+                                (uint32_t)(plan.y + plan.h / 2), &k_hdr_test_colours[c], frames[k].level,
+                                frames[k].red_high, "game frame")) ok = 0;
+    }
+    cap_test_fill_cpu(px, PSP_W, PSP_H);
+    if (!sr_capture_arm("selftest_hdr.ppm") || sdl3vk_present_rgba(px) != 1 || sr_capture_result() != 1 ||
+        !cap_test_verify_ppm("selftest_hdr.ppm", PSP_W, PSP_H)) {
+        fprintf(stderr, "hdr: a capture is not the guest's frame\n");
+        ok = 0;
+    }
+    (void)remove("selftest_hdr.ppm");
+
+    /* The UI pass and the HUD draw into the same picture: magenta over the whole window, at the
+     * game's white, with the HUD's own copy made. */
+    sdl3vk_set_ui_pass(test_ui_pass);
+    if (sdl3vk_present_rgba(px) != 1 || !hdr_test_read(&enc) ||
+        !hdr_test_texel(&enc, 1, 1, &k_hdr_test_colours[7], 0, 0, "UI pass") ||
+        !hdr_test_texel(&enc, s_swap_ext.width - 1u, s_swap_ext.height - 1u, &k_hdr_test_colours[7], 0, 0,
+                        "UI pass")) ok = 0;
+    sdl3vk_set_ui_pass(NULL);
+    hud_set_mode(SDL3VK_HUD_PERF);
+    const unsigned copies = s_hud_last.copies;
+    const int hud = sdl3vk_present_rgba(px);
+    hud_set_mode(SDL3VK_HUD_OFF);
+    if (hud != 1 || s_hud_last.copies != copies + 1u) {
+        fprintf(stderr, "hdr: the HUD was not drawn\n");
+        ok = 0;
+    }
+
+    /* The pause overlay, whole and in layers, has the game's white too. */
+    int ow = 0, oh = 0, rgba = -1;
+    const size_t bytes = sdl3vk_overlay_extent(&ow, &oh, &rgba) == 1 ? (size_t)ow * (size_t)oh * 4u : 0u;
+    uint8_t *white = bytes ? (uint8_t *)malloc(bytes) : NULL;
+    uint8_t *clear = bytes ? (uint8_t *)calloc(1, bytes) : NULL;
+    if (white && clear) {
+        memset(white, 255, bytes);
+        if (rgba != 1 || sdl3vk_present_overlay(white, ow * 4) != 1 || !hdr_test_read(&enc) ||
+            !hdr_test_texel(&enc, 3, 3, &k_hdr_test_colours[0], 0, 0, "pause overlay")) {
+            fprintf(stderr, "hdr: pause overlay not shown in HDR (order %d)\n", rgba);
+            ok = 0;
+        }
+        const int half = sdl3vk_present_overlay_layers(white, ow * 4, clear, ow * 4, ow, oh);
+        if (half != 1 || !hdr_test_read(&enc) ||
+            !hdr_test_texel(&enc, 3, 3, &k_hdr_test_colours[0], 0, 0, "layered pause overlay")) {
+            fprintf(stderr, "hdr: the layered pause overlay returned %d\n", half);
+            ok = 0;
+        }
+    } else {
+        fprintf(stderr, "hdr: no pause overlay extent, or out of memory\n");
+        ok = 0;
+    }
+    free(white);
+    free(clear);
+    sdl3vk_overlay_release();
+
+    /* Each way HDR cannot be had shows SDR in the surface's own format, and says unavailable. The
+     * last is a driver that refuses the swapchain, which no later rebuild asks for again. */
+    static const char *const without[] = { "no colour-space extension", "an SDR surface",
+                                           "a refused swapchain", "a rebuild after the refusal" };
+    for (int k = 0; k < 4; k++) {
+        s_hdr_color_spaces = k != 0;
+        s_test_surface_pairs = k == 1 ? sdr : abgr;
+        s_test_surface_pair_n = k == 1 ? 1u : 2u;
+        s_test_hdr_stand_in = k == 2 ? 2 : 1;
+        const unsigned creates = s_test_swap_creates;
+        const int made = create_swapchain();
+        const unsigned asked = s_test_swap_creates - creates;
+        if (!made || sdl3vk_renderer_terminal() || sdl3vk_hdr_state() != SDL3VK_HDR_UNAVAILABLE ||
+            s_swap_fmt != VK_FORMAT_B8G8R8A8_UNORM || asked != (k == 2 ? 2u : 1u) ||
+            sdl3vk_present_rgba(px) != 1) {
+            fprintf(stderr, "hdr: %s: made %d, state %d, format %d after %u creation(s) (want 1, %d, %d, "
+                            "%d)\n", without[k], made, (int)sdl3vk_hdr_state(), (int)s_swap_fmt, asked,
+                    (int)SDL3VK_HDR_UNAVAILABLE, (int)VK_FORMAT_B8G8R8A8_UNORM, k == 2 ? 2 : 1);
+            ok = 0;
+        }
+    }
+
+    /* Off again: the surface's own swapchain. */
+    s_test_surface_pairs = NULL;
+    s_test_surface_pair_n = 0;
+    s_test_hdr_stand_in = 0;
+    s_hdr_nits = s_hdr_color_spaces = s_hdr_failed = 0;
+    (void)SDL_SetWindowSize(s_win, win_w, win_h);
+    (void)SDL_SyncWindow(s_win);
+    if (!create_swapchain() || s_swap_fmt != sdr_fmt || sdl3vk_hdr_state() != SDL3VK_HDR_NONE) {
+        fprintf(stderr, "hdr: the SDR swapchain did not come back\n");
+        ok = 0;
+    }
+    cap_free_buffer(&enc);
+    sdl3vk_set_show_pass(saved_show);
+    sdl3vk_set_ui_pass(saved_ui);
+    if (ok) puts("gpu capture selftest: HDR10 output of the game, the UI pass and both pause overlays, and "
+                 "each way back to SDR OK");
+    return ok;
+}
+
 /* ---- what a show pass learns of its present, and the finished-submission count ---------------
  * Each show pass is told once how its present ended and which submission carries its commands.
  * The count of finished submissions moves only when the presenter has seen a fence signalled: it
@@ -5470,6 +5676,29 @@ static int sdl3vk_unsupported_display_selftest(void) {
             ok = 0;
         }
         if (inited) sdl3vk_shutdown();
+    }
+
+    /* The two display options asked for by their variables, on this host's own driver: an Enhanced run
+     * gets an answer to each, whichever it is, and shows its window; any other run ignores both
+     * (docs/ENHANCEMENT_CONTRACT.md 10.25, 10.26). */
+    for (int ace = 0; ace < 2; ace++) {
+        const int saved_ace = g_ace_on;
+        g_ace_on = ace;
+        cap_test_setenv("SR_HDR", "200");
+        cap_test_setenv("SR_LOW_LATENCY", "on");
+        const int inited = sdl3vk_init("Nakagawa GPU display selftest");
+        const int hdr = (int)sdl3vk_hdr_state(), latency = (int)sdl3vk_latency_path();
+        cap_test_setenv("SR_HDR", "");
+        cap_test_setenv("SR_LOW_LATENCY", "");
+        g_ace_on = saved_ace;
+        if (inited) sdl3vk_shutdown();
+        if (!inited || (hdr != SDL3VK_HDR_NONE) != ace || (latency != SDL3VK_LATENCY_NONE) != ace ||
+            sdl3vk_hdr_state() != SDL3VK_HDR_NONE || sdl3vk_latency_path() != SDL3VK_LATENCY_NONE) {
+            fprintf(stderr, "display: SR_HDR and SR_LOW_LATENCY with Enhanced %s: init %d, HDR state %d, "
+                            "latency path %d (want 1, %s)\n", ace ? "on" : "off", inited, hdr, latency,
+                    ace ? "an answer for each" : "0, 0");
+            ok = 0;
+        }
     }
 
     if (keep) vkDestroyInstance(keep, NULL);
@@ -7815,6 +8044,7 @@ static int sdl3vk_capture_selftest_body(void) {
 
     if (!sdl3vk_present_pacing_selftest()) ok = 0;
     if (!sdl3vk_low_latency_selftest()) ok = 0;
+    if (!sdl3vk_hdr_selftest()) ok = 0;
     if (!sdl3vk_present_completed_selftest()) ok = 0;
 
     int errors = sdl3vk_validation_error_count();

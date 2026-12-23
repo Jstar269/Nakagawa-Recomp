@@ -703,6 +703,9 @@ const char *nk_display_option_event(NkDisplayOption option, bool available) {
         [NK_DISPLAY_OPTION_LOW_LATENCY] = {
             "BOOT_EVENT phase=display_option option=low_latency state=unavailable",
             "BOOT_EVENT phase=display_option option=low_latency state=on"},
+        [NK_DISPLAY_OPTION_HDR] = {
+            "BOOT_EVENT phase=display_option option=hdr state=unavailable",
+            "BOOT_EVENT phase=display_option option=hdr state=on"},
     };
     return (unsigned)option < NK_DISPLAY_OPTION_COUNT ? events[option][available ? 1 : 0] : NULL;
 }

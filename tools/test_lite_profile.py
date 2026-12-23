@@ -43,6 +43,7 @@ FIXED = {
     "SR_EXPERIMENTAL_60HZ": "0",
     "SR_PRESENT_UPSCALE": "off",
     "SR_MOVIE_UPSCALE": "off",
+    "SR_HDR": "off",
     "SR_LOW_LATENCY": "off",
     "SR_GPU_GE": "1",
     "SR_GPU_SCALE": "",
@@ -64,6 +65,7 @@ FIXED = {
 LAUNCHER_AUTHENTIC_EXPORTS = (
     "SR_PRESENT_UPSCALE=off",
     "SR_MOVIE_UPSCALE=off",
+    "SR_HDR=off",
     "SR_LOW_LATENCY=off",
     "SR_ACE_LOAD_AUTO=0",
     "SR_EXPERIMENTAL_60HZ=0",

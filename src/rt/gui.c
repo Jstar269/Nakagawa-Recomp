@@ -2306,6 +2306,9 @@ static void gui_upscale_init(void) {
 /* Tells the player which optional display parts this display and driver can do, so the part's row
  * can say when it has no effect (nk_shared_helpers.h). Nothing is said of a part not asked for. */
 static void gui_report_display_options(void) {
+    const Sdl3VkHdrState hdr = sdl3vk_hdr_state();
+    if (hdr != SDL3VK_HDR_NONE)
+        sr_gui_boot_event("%s", nk_display_option_event(NK_DISPLAY_OPTION_HDR, hdr == SDL3VK_HDR_ON));
     const Sdl3VkLatencyPath latency = sdl3vk_latency_path();
     if (latency != SDL3VK_LATENCY_NONE)
         sr_gui_boot_event("%s", nk_display_option_event(NK_DISPLAY_OPTION_LOW_LATENCY,

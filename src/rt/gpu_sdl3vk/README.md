@@ -240,6 +240,11 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   (block-matched motion) and the HUD mask and depth they read; shaders `shaders/ace_*.comp`,
   embedded as `ace_{match,compose,measure}_comp.inc`. In the player (`ace_hud.c` also in the GE
   renderer's sources). Selftest: `ace-smooth-selftest`.
+- `hdr_pass.h` / `hdr_pass.c` — the last step of an HDR10 present (`SR_HDR`, #2298). With HDR on, every
+  present path draws the window into the pass's 8-bit picture instead of the swapchain image
+  (`present_canvas`), and `present_canvas_finish` encodes it with `shaders/hdr10.comp`, embedded as
+  `hdr10_comp.inc`, into the texels of a 10-bit HDR10 image and copies them to the swapchain. `s_swap_fmt` is
+  then the picture's format, so nothing drawn into the window knows of HDR.
 - `fsr1_pass.h` / `fsr1_pass.c` — the presentation upscaler (#1273), AMD FSR 1 EASU then RCAS;
   shaders `shaders/fsr1_{easu,rcas}.comp` bind the algorithm of `third_party/fidelityfx_sdk`
   (MIT) and are embedded as `fsr1_{easu,rcas}_comp.inc`. In the player (`SR_PRESENT_UPSCALE`, and
@@ -458,7 +463,7 @@ go on decides the transition:
   why each one that cannot be taken was passed over; a pair the presenter could use, ranked below
   the one taken, is listed without a reason.
 - A display the presenter cannot use (no usable pair in the whole list, such as a surface that
-  offers only 10-bit, float or HDR pairs, or no `TRANSFER_DST` usage) gets no swapchain, and a
+  offers only 10-bit, float or HDR pairs while HDR output is off or cannot run, or no `TRANSFER_DST` usage) gets no swapchain, and a
   line names why. The game never runs without its pause menu. When the window opens
   (`sdl3vk_init` fails and `sdl3vk_display_unsupported` stays set after the unwind), `gui_init`
   takes no other window, neither the GDI one nor none; it prints `DISPLAY_UNSUPPORTED`, and the

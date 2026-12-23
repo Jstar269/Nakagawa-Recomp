@@ -62,6 +62,7 @@ static const EnhancedPartFixture k_enhanced_parts[] = {
      "it too."},
     {"Picture shape", "Adaptive", "Sets how wide the extra view gets. Adaptive follows your window."},
     {"Low latency", "Off", NK_UI_STR(ADAPTER_LATENCY_DESCRIPTION)},
+    {"HDR output", "Off", NK_UI_STR(ADAPTER_HDR_DESCRIPTION)},
 };
 typedef char player_enhanced_fixture_matches_parts[
     sizeof(k_enhanced_parts) / sizeof(k_enhanced_parts[0]) == PLAYER_PART_COUNT ? 1 : -1];

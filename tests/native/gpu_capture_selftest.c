@@ -109,6 +109,33 @@ static void test_latency_path(void) {
     assert(sdl3vk_parse_low_latency("1") == -1);
 }
 
+/* HDR10's swapchain pair (#2298), from fake surface lists: a 10-bit format in the ST 2084 colour
+ * space that can take a copy, blue-high first; nothing else is HDR10. And SR_HDR's words. */
+static void test_hdr_pick(void) {
+    enum { A2R10 = 58, A2B10 = 64, BGRA8 = 44, RGBA16F = 97 };
+    enum { SRGB = 0, SCRGB = 1000104002, HDR10 = 1000104008, HLG = 1000104010 };
+    enum { COPY = 0x8000 };   /* VK_FORMAT_FEATURE_TRANSFER_DST_BIT */
+    static const int formats[] = { BGRA8, A2R10, A2B10, A2B10, RGBA16F };
+    static const int both[] = { SRGB, HDR10, SRGB, HDR10, SCRGB };
+    static const int red_high[] = { SRGB, HDR10, SRGB, HLG, SCRGB };
+    static const int sdr[] = { SRGB, SRGB, SRGB, HLG, SCRGB };
+    static const int wrong_format[] = { HDR10, SRGB, SRGB, SRGB, HDR10 };
+    static const unsigned all[] = { COPY, COPY, COPY, COPY, COPY };
+    static const unsigned no_copy[] = { COPY, COPY, COPY, 0x80, COPY };
+    assert(sdl3vk_pick_hdr10_pair(5, formats, both, all) == 3);
+    assert(sdl3vk_pick_hdr10_pair(3, formats, both, all) == 1);   /* a list read in part */
+    assert(sdl3vk_pick_hdr10_pair(5, formats, both, no_copy) == 1);
+    assert(sdl3vk_pick_hdr10_pair(5, formats, red_high, all) == 1);
+    assert(sdl3vk_pick_hdr10_pair(5, formats, sdr, all) == -1);
+    assert(sdl3vk_pick_hdr10_pair(5, formats, wrong_format, all) == -1);
+    assert(sdl3vk_pick_hdr10_pair(0, formats, both, all) == -1);
+    assert(sdl3vk_pick_hdr10_pair(5, NULL, both, all) == -1);
+    assert(sdl3vk_parse_hdr(NULL) == 0 && sdl3vk_parse_hdr("") == 0 && sdl3vk_parse_hdr("off") == 0);
+    assert(sdl3vk_parse_hdr("200") == 200 && sdl3vk_parse_hdr("80") == 80 && sdl3vk_parse_hdr("500") == 500);
+    static const char *const bad[] = { "79", "501", "on", "200nits", "-200", " 200", "20000000200", "0" };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) assert(sdl3vk_parse_hdr(bad[i]) == -1);
+}
+
 /* A FIFO display for the skip rule: frames made every `period` ms, one shown at each display
  * vblank, and each known to be shown `path` ms after that vblank (the compositor's own delay). The
  * display stops for `hitch` ms after a second, which leaves frames queued. Returns the mean delay
@@ -181,6 +208,7 @@ int main(void) {
     test_missing_device_features();
     test_latency_path();
     test_queue_drain();
+    test_hdr_pick();
     /* Settings consumers that need no window: SR_VSYNC picks the swapchain
      * present mode, SR_RESOLUTION_SCALE/SR_GPU_SCALE pick the render scale. */
     /* Swapchain transform and extent (Android rotation): the presenter never pre-rotates its

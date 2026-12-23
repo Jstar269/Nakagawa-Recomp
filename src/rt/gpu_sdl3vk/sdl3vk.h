@@ -102,6 +102,23 @@ int sdl3vk_queue_drain_step(Sdl3VkQueueDrain *drain, unsigned waiting);
 /* Presents skipped by Low latency since sdl3vk_init. */
 uint64_t sdl3vk_latency_skipped(void);
 
+/* HDR10 output (SR_HDR, #2298): the finished SDR window, encoded for an HDR10 swapchain with white at
+ * a fixed luminance (hdr_pass.h). "off" (or NULL, or empty) is 0, a whole number of cd/m2 from
+ * SDL3VK_HDR_NITS_MIN to _MAX is itself, anything else -1. */
+#define SDL3VK_HDR_NITS_MIN 80
+#define SDL3VK_HDR_NITS_MAX 500
+int sdl3vk_parse_hdr(const char *value);
+/* The HDR10 pair among a surface's (format, colour space) pairs (pure, Vulkan values as plain ints
+ * like the picker below): A2B10G10R10, else A2R10G10B10, in HDR10_ST2084 with TRANSFER_DST, or -1. */
+int sdl3vk_pick_hdr10_pair(int count, const int *formats, const int *color_spaces,
+                           const unsigned *features);
+typedef enum Sdl3VkHdrState {
+    SDL3VK_HDR_NONE = 0,       /* not asked for */
+    SDL3VK_HDR_UNAVAILABLE,    /* asked for; the window shows SDR */
+    SDL3VK_HDR_ON
+} Sdl3VkHdrState;
+Sdl3VkHdrState sdl3vk_hdr_state(void);
+
 /* Swapchain pre-transform and extent for a surface (pure, Vulkan-free like the picker above).
  * `supported` and `current` are VkSurfaceTransformFlagsKHR bit masks as plain ints (1 =
  * identity, 2 = rotate 90, 8 = rotate 270, and the mirrored rotations 0x20 and 0x80), and

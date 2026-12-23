@@ -411,6 +411,9 @@ typedef enum {
     PLAYER_PART_LATENCY,       /* low latency (#2299, section 10.25): 0 off, 1 on. Host presentation only;
                                   off in a fresh file and in every preset. It reaches the runtime as
                                   SR_LOW_LATENCY (NkRuntimeConfig.low_latency), not in the SR_ACE line */
+    PLAYER_PART_HDR,           /* HDR output (#2298, section 10.26): 0 off, or the luminance of white in
+                                  cd/m2 (200, 300 or 400). Host presentation only; off in a fresh file and in
+                                  every preset. It reaches the runtime as SR_HDR (NkRuntimeConfig.hdr_nits) */
     PLAYER_PART_COUNT
 } PlayerEnhancedPart;
 

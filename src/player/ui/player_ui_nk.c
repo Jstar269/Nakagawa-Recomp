@@ -4580,8 +4580,12 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
             } else {
                 snprintf(part, sizeof(part), "%s", info->name);
             }
-            /* Lower case, but for a "2D": the Smart 2D filter reads "smart 2D filter". */
+            /* Lower case, but for a "2D" and "HDR": the Smart 2D filter reads "smart 2D filter". */
             for (char *c = part; *c; c++) {
+                if (strncmp(c, "HDR", 3u) == 0) {
+                    c += 2;
+                    continue;
+                }
                 if (*c == 'D' && c > part && c[-1] >= '0' && c[-1] <= '9') continue;
                 *c = (char)tolower((unsigned char)*c);
             }
