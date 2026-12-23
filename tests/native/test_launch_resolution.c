@@ -5222,9 +5222,10 @@ static void memstick_set_read_only(const char *path, bool on) {
 }
 
 /* #2744: a save can hold a read-only file, such as one copied from a disc or an old backup. It
-   moves like any other, the original stays as it was, and the game can write its own copy. */
+   moves like any other, the original stays as it was, and the game can write its own copy. The
+   saves of a run without a disc ID move in the same go. */
 static void test_memstick_moves_a_read_only_file(const char *base) {
-    puts("[LAUNCH_TEST] First move with a read-only file in an old save");
+    puts("[LAUNCH_TEST] First move with a read-only file and a save without a disc ID");
     char saves[NK_MAX_PATH], path[NK_MAX_PATH], source[NK_MAX_PATH], error[512];
     memstick_fixture_path(saves, base, "memstick-read-only");
     memstick_fixture_path(path, saves, "TEST02744/PSP/SAVEDATA/TEST02744A");
@@ -5232,6 +5233,12 @@ static void test_memstick_moves_a_read_only_file(const char *base) {
     memstick_fixture_path(source, path, "DATA.BIN");
     write_file_utf8(source, "read-only save");
     memstick_set_read_only(source, true);
+    /* A run without a disc ID kept its saves in a folder of this name. */
+    char nameless[NK_MAX_PATH];
+    memstick_fixture_path(path, saves, "unidentified/PSP/SAVEDATA/NODISC0001");
+    assert(nk_platform_mkdir_p(path));
+    memstick_fixture_path(nameless, path, "DATA.BIN");
+    write_file_utf8(nameless, "save without a disc ID");
 
     NkMemstickPaths paths;
     assert(nk_memstick_layout_paths(saves, &paths));
@@ -5259,6 +5266,9 @@ static void test_memstick_moves_a_read_only_file(const char *base) {
     file = nk_fopen_utf8(path, "r+b");
     assert(file && fputs("changed", file) >= 0 && fclose(file) == 0);
     assert_file_text(path, "changedly save");
+    memstick_fixture_path(path, paths.stick, "PSP/SAVEDATA/NODISC0001/DATA.BIN");
+    assert_file_text(path, "save without a disc ID");
+    assert_file_text(nameless, "save without a disc ID");
     memstick_set_read_only(source, false);
 }
 
