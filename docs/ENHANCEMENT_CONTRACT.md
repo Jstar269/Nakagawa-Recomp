@@ -1736,8 +1736,8 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
     the texture is drawn as the game made it. A `[hashes]` line for the same key and level replaces a file.
   - *Images.* An image is a PNG or a DDS, told apart by its bytes, not its name. A DDS (`src/rt/texrepl_dds.c`,
     written from Microsoft's published format description, #2580) is one 2D image, with its mip chain if it has one,
-    in DXT1, DXT3 or DXT5 (BC1 to BC3), or in 24 or 32-bit RGB whose channels are whole bytes (BGRA, BGRX, RGBA and
-    so on), named by the old header or by a DX10 one; an sRGB format is read as its plain one, since a PNG carries no
+    in DXT1, DXT3 or DXT5 (BC1 to BC3), BC7, or 24 or 32-bit RGB whose channels are whole bytes (BGRA, BGRX, RGBA and
+    so on), named by the old header or by a DX10 one (BC7 by the latter only); an sRGB format is read as its plain one, since a PNG carries no
     transfer curve to the renderer either. Everything else is skipped by name: another format, premultiplied alpha,
     a cube map, a volume, an array, a side of 0 or over 2048, more levels than the size has, or data that ends before
     the last level does. The sizes in the header are checked before any memory is allocated from them.
@@ -2051,8 +2051,8 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   refused, and 60,000 seeded mutations of those seeds must be refused by both or decoded alike. PNGs with their
   CRCs and Adler-32 right meet each of the decoder's own checks (a palette index past `PLTE`, filter type 5, a
   wrong Adler-32, a `PLTE` of 4 bytes or 257 entries, an RGB `tRNS` of 4 bytes, a second `PLTE`, a chunk between two `IDAT`s) and
-  are refused for that reason (DDS files have cells of their own: exact texels of each format worked out by hand, a
-  file cut at every length, each header field wrong in turn, 20,000 seeded header changes, and a pack whose DDS holds
+  are refused for that reason (DDS files have cells of their own: exact texels of each format worked out by hand, 1,024
+  seeded BC7 blocks in each of its eight modes against two other decoders' output, a file cut at every length, each header field wrong in turn, 20,000 seeded header changes, and a pack whose DDS holds
   its texture's chain), and a 4-bit palette image with 256 `PLTE` entries and a grey image with a `PLTE`
   decode as stb_image decodes them. A 1x1 PNG whose
   data unpacks to 64 MiB, listed under 81 wildcard keys, is skipped 81 times within the time bound, nothing cached,

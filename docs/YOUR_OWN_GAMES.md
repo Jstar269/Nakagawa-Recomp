@@ -352,8 +352,8 @@ preset-refusal note for that part.
 A texture pack replaces a game's textures with sharper images while the game plays in Enhanced or Ace. Nakagawa
 ships no pack and downloads none: a pack is a folder you made yourself or got from a community for your game, in
 the layout PSP emulators use (a `textures.ini` and PNG or DDS files named for the textures they replace). A folder
-that holds a `textures.zip` is read from that ZIP. DDS files are read in DXT1, DXT3, DXT5 and plain 24 or 32-bit
-colour.
+that holds a `textures.zip` is read from that ZIP. DDS files are read in DXT1, DXT3, DXT5, BC7 and plain 24 or
+32-bit colour.
 
 Texture replacement is **Experimental** and off until you choose a pack or turn it on. Performance and the
 absence of regressions with a real game and pack have not been measured.

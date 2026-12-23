@@ -24,7 +24,7 @@
  *   - the reader's own PNG decoder against stb_image on every pixel format, Adam7, tRNS, Huffman and
  *     several IDAT chunks, and image data that unpacks past the image (a 64 MiB bomb under 81 keys);
  *   - DDS images: exact texels of DXT1, DXT3, DXT5, BGRA, BGRX, RGB and DX10 files worked out by hand,
- *     a mip chain inside one file, every cut length and every bad header field refused by name;
+ *     BC7 in every mode and partition against two other decoders' output, a mip chain inside one file, every cut length and every bad header field refused by name;
  *   - the project sort on McIlroy's adversary, with packs in the order that costs qsort most;
  *   - [hashranges] indexed and capped; DEFLATE padding refused. With ignoreAddress (PPSSPP 2.0, #4137),
  *     a hash range at address 0 applies to every texture of that size with no range of its own; without
@@ -2709,6 +2709,39 @@ static void test_dds_formats(void) {
     dds_expect("BGR", &bgr, bytes, 12, w_bgr, 4);
 }
 
+/* BC7 against the output of two other decoders (Pillow 13.0.0 and texture2ddecoder, which agree): for
+ * each mode, 1,024 seeded random blocks, which reach every partition, rotation and index choice, as the
+ * XXH32 of their R, G, B, A bytes. Then the reserved mode, which is transparent black. */
+static void test_dds_bc7(void) {
+    static const uint32_t want[8] = { 0xbe9bd939u, 0x93fe34dbu, 0x995d77b3u, 0xe8c08f5au,
+                                      0xeb10645fu, 0x2ccdb8c0u, 0x3acb05dcu, 0x71f20ddcu };
+    const DdsSpec sp = { 128, 128, 1, "DX10", 0, { 0, 0, 0, 0 }, 98 };
+    uint8_t *data = (uint8_t *)malloc(1024u * 16u);
+    uint32_t *px = (uint32_t *)malloc(128u * 128u * 4u);
+    uint32_t seed = 7u;
+    for (uint32_t mode = 0; mode < 8u; mode++) {
+        for (size_t i = 0; i < 1024u * 16u; i++) {
+            data[i] = (uint8_t)t_rand(&seed);
+            if (i % 16u == 0) data[i] = (uint8_t)((data[i] & 0xFFu << (mode + 1u)) | 1u << mode);
+        }
+        size_t n = 0;
+        uint8_t *f = dds_build(&sp, data, 1024u * 16u, &n);
+        NkDdsInfo g;
+        char why[96] = "";
+        CHECK(nk_dds_check(f, n, NK_TEXREPL_MAX_DIM, &g, why, sizeof(why)), "BC7 refused: %s", why);
+        nk_dds_decode(f, &g, px);
+        const uint32_t got = nk_texrepl_xxh32(px, 128u * 128u * 4u, 0);
+        CHECK(got == want[mode], "BC7 mode %u: texels hash to %08x, not %08x", mode, got, want[mode]);
+        free(f);
+    }
+    free(px);
+    static const uint8_t reserved[16] = { 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255 };
+    static const uint32_t none[16] = { 0 };
+    const DdsSpec one = { 4, 4, 1, "DX10", 0, { 0, 0, 0, 0 }, 98 };
+    dds_expect("BC7 reserved mode", &one, reserved, 16, none, 16);
+    free(data);
+}
+
 static void dds_refused(const char *what, const uint8_t *f, size_t n, const char *reason) {
     NkDdsInfo g;
     char why[96] = "";
@@ -4246,6 +4279,7 @@ int main(int argc, char **argv) {
     test_png_plte_lenient();
     test_png_checks_pinned();
     test_dds_formats();
+    test_dds_bc7();
     test_dds_refusals();
     test_dds_pack();
     test_image_guards();

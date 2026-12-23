@@ -7,7 +7,7 @@
  * access and no allocation: the pack reader (texrepl.c) reads the file and owns the buffers.
  *
  * Read: one 2D image with its mip chain, as
- *   - DXT1, DXT3 and DXT5 (BC1, BC2 and BC3), named by FourCC or by a DX10 header;
+ *   - DXT1, DXT3 and DXT5 (BC1, BC2 and BC3), named by FourCC or by a DX10 header, and BC7, by DX10;
  *   - 24 and 32-bit RGB whose channel masks are whole bytes (BGRA, BGRX, RGBA, BGR and so on), or
  *     DX10's R8G8B8A8, B8G8R8A8 and B8G8R8X8.
  * An sRGB format is read as its plain one: a pack's PNG carries no transfer curve to the renderer
@@ -24,7 +24,7 @@
 extern "C" {
 #endif
 
-typedef enum { NK_DDS_BC1, NK_DDS_BC2, NK_DDS_BC3, NK_DDS_BYTES } NkDdsFormat;
+typedef enum { NK_DDS_BC1, NK_DDS_BC2, NK_DDS_BC3, NK_DDS_BC7, NK_DDS_BYTES } NkDdsFormat;
 
 typedef struct NkDdsInfo {
     int w, h;

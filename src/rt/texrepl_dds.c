@@ -75,6 +75,7 @@ static int format_dx10(NkDdsInfo *g, uint32_t dxgi, char *why, size_t why_cap) {
     case 71: case 72: g->format = NK_DDS_BC1; return 1;
     case 74: case 75: g->format = NK_DDS_BC2; return 1;
     case 77: case 78: g->format = NK_DDS_BC3; return 1;
+    case 98: case 99: g->format = NK_DDS_BC7; return 1;
     default: break;
     }
     snprintf(why, why_cap, "DDS DXGI format %lu is not read here", (unsigned long)dxgi);
@@ -216,6 +217,124 @@ static void block_alpha8(const unsigned char *b, uint32_t out[16]) {
     for (int i = 0; i < 16; i++) set_alpha(&out[i], pal[idx >> (3 * i) & 7u]);
 }
 
+/* BC7 (Direct3D 11's BC7 format description). A block is one of eight modes, by its lowest set bit:
+ * how many subsets of its texels have two end colours of their own, the partition that says which
+ * texel is in which, channel rotation, and the widths of the ends, their shared low bits and the
+ * indices. The tables are the format's own constants. */
+typedef struct {
+    uint8_t subsets, partition_bits, rotation_bits, index_select_bits, colour_bits, alpha_bits;
+    uint8_t end_low, subset_low;         /* a low bit for each end, or one for both ends of a subset */
+    uint8_t index_bits, index2_bits;
+} Bc7Mode;
+static const Bc7Mode kBc7Mode[8] = {
+    { 3, 4, 0, 0, 4, 0, 1, 0, 3, 0 }, { 2, 6, 0, 0, 6, 0, 0, 1, 3, 0 }, { 3, 6, 0, 0, 5, 0, 0, 0, 2, 0 },
+    { 2, 6, 0, 0, 7, 0, 1, 0, 2, 0 }, { 1, 0, 2, 1, 5, 6, 0, 0, 2, 3 }, { 1, 0, 2, 0, 7, 8, 0, 0, 2, 2 },
+    { 1, 0, 0, 0, 7, 7, 1, 0, 4, 0 }, { 2, 6, 0, 0, 5, 5, 1, 0, 2, 0 },
+};
+/* Each texel's subset, texel 0 lowest: one bit a texel with two subsets, two bits with three. */
+static const uint16_t kBc7Part2[64] = {
+    0xcccc, 0x8888, 0xeeee, 0xecc8, 0xc880, 0xfeec, 0xfec8, 0xec80, 0xc800, 0xffec, 0xfe80, 0xe800, 0xffe8,
+    0xff00, 0xfff0, 0xf000, 0xf710, 0x008e, 0x7100, 0x08ce, 0x008c, 0x7310, 0x3100, 0x8cce, 0x088c, 0x3110,
+    0x6666, 0x366c, 0x17e8, 0x0ff0, 0x718e, 0x399c, 0xaaaa, 0xf0f0, 0x5a5a, 0x33cc, 0x3c3c, 0x55aa, 0x9696,
+    0xa55a, 0x73ce, 0x13c8, 0x324c, 0x3bdc, 0x6996, 0xc33c, 0x9966, 0x0660, 0x0272, 0x04e4, 0x4e40, 0x2720,
+    0xc936, 0x936c, 0x39c6, 0x639c, 0x9336, 0x9cc6, 0x817e, 0xe718, 0xccf0, 0x0fcc, 0x7744, 0xee22,
+};
+static const uint32_t kBc7Part3[64] = {
+    0xaa685050u, 0x6a5a5040u, 0x5a5a4200u, 0x5450a0a8u, 0xa5a50000u, 0xa0a05050u, 0x5555a0a0u, 0x5a5a5050u,
+    0xaa550000u, 0xaa555500u, 0xaaaa5500u, 0x90909090u, 0x94949494u, 0xa4a4a4a4u, 0xa9a59450u, 0x2a0a4250u,
+    0xa5945040u, 0x0a425054u, 0xa5a5a500u, 0x55a0a0a0u, 0xa8a85454u, 0x6a6a4040u, 0xa4a45000u, 0x1a1a0500u,
+    0x0050a4a4u, 0xaaa59090u, 0x14696914u, 0x69691400u, 0xa08585a0u, 0xaa821414u, 0x50a4a450u, 0x6a5a0200u,
+    0xa9a58000u, 0x5090a0a8u, 0xa8a09050u, 0x24242424u, 0x00aa5500u, 0x24924924u, 0x24499224u, 0x50a50a50u,
+    0x500aa550u, 0xaaaa4444u, 0x66660000u, 0xa5a0a5a0u, 0x50a050a0u, 0x69286928u, 0x44aaaa44u, 0x66666600u,
+    0xaa444444u, 0x54a854a8u, 0x95809580u, 0x96969600u, 0xa85454a8u, 0x80959580u, 0xaa141414u, 0x96960000u,
+    0xaaaa1414u, 0xa05050a0u, 0xa0a5a5a0u, 0x96000000u, 0x40804080u, 0xa9a8a9a8u, 0xaaaaaa44u, 0x2a4a5254u,
+};
+/* The texel of each subset after the first whose index is stored a bit short (texel 0 is the first's). */
+static const uint8_t kBc7Anchor2[64] = {
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 2, 8, 2, 2, 8, 8, 15, 2, 8, 2, 2, 8, 8, 2, 2,
+    15, 15, 6, 8, 2, 8, 15, 15, 2, 8, 2, 2, 2, 15, 15, 6, 6, 2, 6, 8, 15, 15, 2, 2, 15, 15, 15, 15, 15, 2, 2, 15,
+};
+static const uint8_t kBc7Anchor3[2][64] = {
+    { 3, 3, 15, 15, 8, 3, 15, 15, 8, 8, 6, 6, 6, 5, 3, 3, 3, 3, 8, 15, 3, 3, 6, 10, 5, 8, 8, 6, 8, 5, 15, 15,
+      8, 15, 3, 5, 6, 10, 8, 15, 15, 3, 15, 5, 15, 15, 15, 15, 3, 15, 5, 5, 5, 8, 5, 10, 5, 10, 8, 13, 15, 12, 3, 3 },
+    { 15, 8, 8, 3, 15, 15, 3, 8, 15, 15, 15, 15, 15, 15, 15, 8, 15, 8, 15, 3, 15, 8, 15, 8, 3, 15, 6, 10, 15, 15, 10, 8,
+      15, 3, 15, 10, 10, 8, 9, 10, 6, 15, 8, 15, 3, 6, 6, 8, 15, 3, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 3, 15, 15, 8 },
+};
+/* The weight of the second end, in 64ths, for each index of 2, 3 and 4 bits. */
+static const uint8_t kBc7Weight[3][16] = {
+    { 0, 21, 43, 64 }, { 0, 9, 18, 27, 37, 46, 55, 64 },
+    { 0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64 },
+};
+
+/* A block's 128 bits, read from the lowest. No mode reads more than 128, and a read never passes
+ * them: past the end every bit is 0. */
+typedef struct { uint64_t lo, hi; } Bits;
+static uint32_t bits_take(Bits *b, uint32_t n) {
+    if (!n) return 0;
+    const uint32_t v = (uint32_t)(b->lo & ((1u << n) - 1u));
+    b->lo = b->lo >> n | b->hi << (64u - n);
+    b->hi >>= n;
+    return v;
+}
+
+static uint32_t bc7_mix(uint32_t a, uint32_t b, uint32_t w) { return ((64u - w) * a + w * b + 32u) >> 6; }
+
+static void block_bc7(const unsigned char *s, uint32_t out[16]) {
+    uint32_t mode = 0;
+    while (mode < 8u && !(s[0] >> mode & 1u)) mode++;
+    if (mode == 8u) {   /* reserved: the format says transparent black */
+        memset(out, 0, 16u * sizeof(uint32_t));
+        return;
+    }
+    const Bc7Mode *m = &kBc7Mode[mode];
+    Bits b = { le32(s) | (uint64_t)le32(s + 4) << 32, le32(s + 8) | (uint64_t)le32(s + 12) << 32 };
+    (void)bits_take(&b, mode + 1u);
+    const uint32_t part = bits_take(&b, m->partition_bits), rotation = bits_take(&b, m->rotation_bits);
+    const uint32_t select = bits_take(&b, m->index_select_bits), ends = 2u * m->subsets;
+    uint32_t end[6][4];
+    for (uint32_t c = 0; c < 3u; c++) for (uint32_t e = 0; e < ends; e++) end[e][c] = bits_take(&b, m->colour_bits);
+    for (uint32_t e = 0; e < ends; e++) end[e][3] = bits_take(&b, m->alpha_bits);
+    uint32_t cbits = m->colour_bits, abits = m->alpha_bits;
+    if (m->end_low || m->subset_low) {
+        uint32_t low = 0;
+        for (uint32_t e = 0; e < ends; e++) {
+            if (m->end_low || !(e & 1u)) low = bits_take(&b, 1);
+            for (uint32_t c = 0; c < 4u; c++) end[e][c] = end[e][c] << 1 | low;
+        }
+        cbits++;
+        if (abits) abits++;
+    }
+    for (uint32_t e = 0; e < ends; e++) {   /* to 8 bits, the high bits repeated below */
+        for (uint32_t c = 0; c < 3u; c++) end[e][c] = end[e][c] << (8u - cbits) | end[e][c] >> (2u * cbits - 8u);
+        end[e][3] = abits ? (end[e][3] << (8u - abits) | end[e][3] >> (2u * abits - 8u)) : 255u;
+    }
+    uint8_t subset[16], index[2][16];
+    uint32_t anchors = 1u;   /* a bit for each texel whose index is a bit short */
+    for (uint32_t i = 0; i < 16u; i++)
+        subset[i] = (uint8_t)(m->subsets == 2u ? kBc7Part2[part] >> i & 1u : m->subsets == 3u ? kBc7Part3[part] >> (2u * i) & 3u : 0u);
+    if (m->subsets == 2u) anchors |= 1u << kBc7Anchor2[part];
+    if (m->subsets == 3u) anchors |= 1u << kBc7Anchor3[0][part] | 1u << kBc7Anchor3[1][part];
+    for (uint32_t i = 0; i < 16u; i++) index[0][i] = (uint8_t)bits_take(&b, m->index_bits - (anchors >> i & 1u));
+    if (m->index2_bits)
+        for (uint32_t i = 0; i < 16u; i++) index[1][i] = (uint8_t)bits_take(&b, m->index2_bits - (i == 0u));
+    /* With a second set of indices, alpha takes it, or colour does when the select bit is set. */
+    const uint32_t ci = m->index2_bits ? select : 0u, ai = m->index2_bits ? 1u - select : 0u;
+    const uint8_t *const cw = kBc7Weight[(ci ? m->index2_bits : m->index_bits) - 2u];
+    const uint8_t *const aw = kBc7Weight[(ai ? m->index2_bits : m->index_bits) - 2u];
+    for (uint32_t i = 0; i < 16u; i++) {
+        const uint32_t *const e0 = end[2u * subset[i]], *const e1 = end[2u * subset[i] + 1u];
+        uint32_t t[4];
+        for (uint32_t c = 0; c < 3u; c++) t[c] = bc7_mix(e0[c], e1[c], cw[index[ci][i]]);
+        t[3] = bc7_mix(e0[3], e1[3], aw[index[ai][i]]);
+        if (rotation) {
+            const uint32_t a = t[3];
+            t[3] = t[rotation - 1u];
+            t[rotation - 1u] = a;
+        }
+        out[i] = pack_rgba(t[0], t[1], t[2], t[3]);
+    }
+}
+
 static void decode_blocks(const unsigned char *s, NkDdsFormat f, uint32_t w, uint32_t h, uint32_t *out) {
     uint32_t t[16];
     for (uint32_t y = 0; y < h; y += 4) {
@@ -223,6 +342,9 @@ static void decode_blocks(const unsigned char *s, NkDdsFormat f, uint32_t w, uin
             if (f == NK_DDS_BC1) {
                 block_colour(s, 1, t);
                 s += 8;
+            } else if (f == NK_DDS_BC7) {
+                block_bc7(s, t);
+                s += 16;
             } else {
                 block_colour(s + 8, 0, t);
                 if (f == NK_DDS_BC2) block_alpha4(s, t);
