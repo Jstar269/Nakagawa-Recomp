@@ -715,8 +715,9 @@ player and your own game.
    mingw32-make showcase-smoke      # the demos need WSL 2 and PSPDEV too
    ```
 
-   The demo build takes several minutes. `showcase-smoke` runs both demos headlessly and prints
-   `SHOWCASE_SMOKE: PASS` for each one.
+   The demo build takes several minutes. `showcase-smoke` runs both demos headlessly, builds the
+   player and starts Breakout from it to check that its save loads again, and prints `SHOWCASE_SMOKE: PASS` for
+   each demo.
 
 ## Linux headless showcase
 
