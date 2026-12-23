@@ -3488,9 +3488,7 @@ static void player_ui_controller_apply(PlayerApp *app, PlayerUiControllerOp op,
                                                                      : VIEW_LIBRARY);
             break;
         case PLAYER_UI_CONTROLLER_TOGGLE_SCOPE:
-            if (player_app_selected_disc_id(app) != NULL) {
-                (void)input_settings_toggle_scope(input, player_app_selected_disc_id(app));
-            }
+            player_app_toggle_controls_scope(app);
             break;
         case PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD:
             input_settings_toggle_touch_pad(input);

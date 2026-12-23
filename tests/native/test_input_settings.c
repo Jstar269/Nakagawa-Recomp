@@ -1277,6 +1277,40 @@ static void test_per_title_scope_and_atomic_save(void) {
     /* A disc ID that cannot name a file is refused and the scope is kept. */
     assert(!input_settings_set_scope(&state, "../escape"));
     assert(!input_settings_is_title_scope(&state));
+    assert(!input_settings_toggle_scope(&state, "../escape"));
+    assert(state.note_error && strcmp(state.note, "This game can't have its own mapping. "
+                                                  "It uses the global one.") == 0);
+
+    /* One game more than the document holds is refused with the reason (#5589): the button
+     * used to do nothing and say nothing. The reason goes once the page opens again. */
+    {
+        InputSettingsState full;
+        char id[NK_MAX_DISC_ID_LEN];
+        input_settings_init(&full);
+        for (int i = 0; i < NK_INPUT_MAX_PER_TITLE; i++) {
+            assert(!input_settings_title_mappings_full(&full));
+            snprintf(id, sizeof(id), "TEST9000%d", i);
+            assert(input_settings_toggle_scope(&full, id) && full.note[0] == '\0');
+        }
+        assert(input_settings_title_mappings_full(&full));
+        input_settings_open_for_disc(&full, "TEST80001");
+        full.dirty = false;
+        assert(!input_settings_toggle_scope(&full, "TEST80001"));
+        assert(!input_settings_is_title_scope(&full) && !full.dirty);
+        assert(full.file.title_count == NK_INPUT_MAX_PER_TITLE);
+        assert(full.note_error && full.note_control == -1);
+        assert(strcmp(full.note, "Only 8 games can have their own mapping. "
+                                 "Set one back to global.") == 0);
+        input_settings_open_for_disc(&full, "TEST80001");
+        assert(full.note[0] == '\0');
+        /* Dropping one makes room; the mapping being edited is not dropped. */
+        input_settings_open_for_disc(&full, "TEST90001");
+        assert(!input_settings_drop_title_mapping(&full, "TEST90001"));
+        assert(!input_settings_drop_title_mapping(&full, "TEST80001"));
+        assert(input_settings_drop_title_mapping(&full, "TEST90000") && full.dirty);
+        assert(input_settings_toggle_scope(&full, "TEST80001"));
+        assert(strcmp(full.editing_disc_id, "TEST80001") == 0 && full.note[0] == '\0');
+    }
 
     /* Saving writes both mappings: the global one the user edited before, and
      * the per-title one edited after. */

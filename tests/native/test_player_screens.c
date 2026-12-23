@@ -7587,7 +7587,10 @@ static void test_controller_touch_pad(void) {
             {FLOW_CONTROLLER_KEYS, "Press the key for Start. 5 s left; Esc stops."},
             /* The notes input_settings.c writes when another control's input is taken. */
             {FLOW_CONTROLLER_GAME, "PSP L trigger (L1) now uses RB (R1), not LB (L1)."},
-            {FLOW_CONTROLLER_GAME, "PSP Circle lost A (Cross) and has no button now: choose one."}
+            {FLOW_CONTROLLER_GAME, "PSP Circle lost A (Cross) and has no button now: choose one."},
+            /* And its refusal of one game's own mapping too many (#5589). */
+            {FLOW_CONTROLLER_GAME, "Only 8 games can have their own mapping. "
+                                   "Set one back to global."}
         };
         char message[240];
         for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {

@@ -34014,6 +34014,84 @@ int main(int argc, char **argv) {
         free(mapped);
     }
 
+    /* 9d. A removed game's own mapping gives way when a ninth game needs its place, and only
+     * then; a game still in the library, or in the library file only, keeps its own (#5589). */
+    printf("[PLAYER_STATE_TEST] Subtest 9d: removed games don't count against own mappings\n");
+    fflush(stdout);
+    {
+        PlayerApp *own = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+        NkLibrary *other = (NkLibrary *)calloc(1, sizeof(NkLibrary));
+        InputSettingsState *input;
+        char cache[512];
+        char path[1024];
+        char id[NK_MAX_DISC_ID_LEN];
+        assert(own != NULL && other != NULL);
+        input = &own->input_settings;
+        nk_library_init(&own->library);
+        input_settings_init(input);
+        assert(nk_platform_get_path(NK_PATH_CACHE, cache, sizeof(cache)));
+        snprintf(path, sizeof(path), "%s%cown_mappings.json", cache,
+                 nk_platform_path_separator());
+        assert(strlen(path) < sizeof(own->library.library_path));
+        strcpy(own->library.library_path, path);
+        remove(own->library.library_path);
+        /* Games 0 to 8; the first eight have their own mapping. */
+        for (int i = 0; i <= NK_INPUT_MAX_PER_TITLE; i++) {
+            snprintf(id, sizeof(id), "OWN0000%d", i);
+            seed_entry(&entry, id, "Own mapping");
+            assert(nk_library_add_or_update(&own->library, &entry) == NK_OK);
+            if (i < NK_INPUT_MAX_PER_TITLE) assert(input_settings_set_scope(input, id));
+        }
+        assert(nk_library_save(&own->library, NULL) == NK_OK);
+        player_app_sync_library(own);
+        own->selected_game_index = NK_INPUT_MAX_PER_TITLE;
+        input_settings_open_for_disc(input, "OWN00008");
+
+        /* Every one is in the library: refused, with the reason. */
+        player_app_toggle_controls_scope(own);
+        assert(!input_settings_is_title_scope(input) && input->note_error);
+        assert(strstr(input->note, "Only 8 games") == input->note);
+        assert(input->file.title_count == NK_INPUT_MAX_PER_TITLE);
+
+        /* This window doesn't list game 3, but the library file does: still refused. */
+        assert(nk_library_remove(&own->library, "OWN00003") == NK_OK);
+        player_app_sync_library(own);
+        own->selected_game_index = player_app_find_game_by_disc_id(own, "OWN00008");
+        player_app_toggle_controls_scope(own);
+        assert(!input_settings_is_title_scope(input));
+        assert(input_settings_has_title_mapping(input, "OWN00003"));
+
+        /* A library file that can't be read doesn't say game 3 was removed. */
+        FILE *damaged = nk_fopen_utf8(own->library.library_path, "wb");
+        assert(damaged != NULL && fputs("{", damaged) >= 0 && fclose(damaged) == 0);
+        player_app_toggle_controls_scope(own);
+        assert(!input_settings_is_title_scope(input));
+        assert(input_settings_has_title_mapping(input, "OWN00003"));
+
+        /* Removed from the file too: its place goes to game 8, and the others keep theirs. */
+        remove(own->library.library_path);
+        assert(nk_library_save(&own->library, NULL) == NK_OK);
+        assert(nk_library_load(other, own->library.library_path) == NK_OK);
+        assert(nk_library_find_by_disc_id(other, "OWN00003") == NULL);
+        player_app_toggle_controls_scope(own);
+        assert(strcmp(input->editing_disc_id, "OWN00008") == 0 && input->note[0] == '\0');
+        assert(input->dirty && input->file.title_count == NK_INPUT_MAX_PER_TITLE);
+        for (int i = 0; i <= NK_INPUT_MAX_PER_TITLE; i++) {
+            snprintf(id, sizeof(id), "OWN0000%d", i);
+            assert(input_settings_has_title_mapping(input, id) == (i != 3));
+        }
+        /* The same button goes back to the global mapping, and no game selected is a no-op. */
+        player_app_toggle_controls_scope(own);
+        assert(!input_settings_has_title_mapping(input, "OWN00008"));
+        own->selected_game_index = -1;
+        player_app_toggle_controls_scope(own);
+        player_app_toggle_controls_scope(NULL);
+        assert(input->file.title_count == NK_INPUT_MAX_PER_TITLE - 1);
+        remove(own->library.library_path);
+        free(other);
+        free(own);
+    }
+
     /* 11. Library removal touches only the entry, never the ISO file, and
      * invalid indices are refused before any save. */
     printf("[PLAYER_STATE_TEST] Subtest 11: library removal is entry-only\n");
