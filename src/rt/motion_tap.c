@@ -644,7 +644,9 @@ static int classify_tri(MotionBuild *b, const MotionTapPrim *pa, const MotionTap
         rb[c] = ref_at(b->fb, pb, tb->pos[c]);
         if (!ra[c] || !rb[c]) return why_unknown(b);
         moving = moving || !ref_same(ra[c], rb[c]);
-        finite = finite && ref_finite(ra[c]) && ref_finite(rb[c]);
+        /* A corner whose w changes sign has no position where the mixed w is 0. */
+        finite = finite && ref_finite(ra[c]) && ref_finite(rb[c]) &&
+                 (ra[c]->clip[3] > 0.0f) == (rb[c]->clip[3] > 0.0f);
     }
     if (!moving) {
         if (tb->decision == GE_MOTION_DROP) return CLS_NONE;

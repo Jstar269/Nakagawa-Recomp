@@ -1478,7 +1478,8 @@ uint32_t  ge_zbuf_stride(void) { return zbuf_stride(); }
 void ge_replay_restore(const GeState *state, const uint16_t *zbuf) {
     if (!state || !zbuf) return;
     ge = *state;
-    /* A capture holds the bound that was in force, not which of the two set it. */
+    /* A capture holds the bound that was in force, not which of the two set it: a list of the
+     * replay that sends a wider scissor draws past a region end the live run had. */
     ge_bound_drawing(((uint32_t)state->scis_y2 << 10) | (uint32_t)state->scis_x2, GE_REGION_END_NONE);
     s_ge_state_serial++;
     memcpy(s_zbuf, zbuf, sizeof(s_zbuf));
@@ -1866,7 +1867,7 @@ static void read_pos_one(uint32_t addr, const VFmt *v, float *x, float *y, float
         if (v->through) {
             /* Triangles with 8-bit through positions draw nothing on a PSP (cell vf-thr-p8 of
              * PSP-GE-FAMILY-001, #5717). Reading every position as 0 leaves them no area, nor a
-             * line or a sprite. Where a point goes is not measured. */
+             * line or a sprite; through_points_drawn drops the points. */
             *x = *y = *z = 0.0f;
         } else {
             *x = (float)(int8_t)vtx_r8(a)   * (1.0f / 128.0f);
@@ -3952,6 +3953,10 @@ static void put_px_rgba_tested(int x, int y, uint16_t pz, int use_z,
  * mode u/v are stored pre-multiplied by rw (texel coords over w). */
 typedef GeVtx Vtx;
 
+/* Whether points in the current through-mode vertex format are drawn: not with 8-bit positions,
+ * which draw nothing (read_pos_one). Only triangles were measured. */
+static int through_points_drawn(void) { return ((ge.vtype >> 7) & 3u) != 1u; }
+
 static void load_vtx(uint32_t addr, const VFmt *vf, Vtx *o) {
     vtx_linear_begin(addr, vf);
     float pz; read_pos(addr, vf, &o->x, &o->y, &pz);
@@ -5834,11 +5839,13 @@ static void transform_vtx_clip_cached(uint32_t vbase, uint32_t ibase, int idxfmt
 }
 
 /* A corner is projected when its clip-space w is above this. A PSP draws corners whose w is
- * 0.001 or less when they lie in front of the near plane (#5691, recorded by pspautotests
- * tests/gpu/clipping/homogeneous), so the bound is only the smallest w whose 1/w is finite. */
+ * positive and 0.001 or less when they lie in front of the near plane (#5691, recorded by
+ * pspautotests tests/gpu/clipping/homogeneous), so the bound is only the smallest w whose 1/w is
+ * finite. tri_projectable has the triangles with a negative w. */
 #define NEAR_W FLT_MIN
 
-/* Perspective divide + viewport: clip-space vertex (cw > 0 required) -> screen vertex. */
+/* Perspective divide + viewport: clip-space vertex (cw past NEAR_W, of either sign) -> screen
+ * vertex. */
 static void project_cvtx(const CVtx *c, Vtx *o) {
     float inv_w = 1.0f / c->cw;
     float ndcx = c->cx * inv_w, ndcy = c->cy * inv_w, ndcz = c->cz * inv_w;
@@ -6080,6 +6087,18 @@ static float clip_d_nearz(const CVtx *v) { return v->cz + v->cw; }
  * no positive w is not measured and keeps the plane test. */
 static int tri_unclipped(const CVtx cv[3]) {
     return !ge.depth_clip && cv[0].cw > NEAR_W && cv[1].cw > NEAR_W && cv[2].cw > NEAR_W;
+}
+
+/* Whether a triangle with no corner behind the near plane can be projected. A PSP also draws one
+ * whose corners mix positive and negative w, each corner where its own w puts it, and draws none
+ * whose three w are all negative (#5691, recorded by pspautotests tests/gpu/clipping/homogeneous);
+ * the callers drop the latter first. That tells which pixels are covered. 1/w passes through 0
+ * inside such a triangle, and which texel a PSP reads there is not known, so a textured one is
+ * still not drawn. */
+static int tri_projectable(const CVtx cv[3]) {
+    if (cv[0].cw > NEAR_W && cv[1].cw > NEAR_W && cv[2].cw > NEAR_W) return 1;
+    if (ge.tex_enable && !ge.clear) return 0;
+    return fabsf(cv[0].cw) > NEAR_W && fabsf(cv[1].cw) > NEAR_W && fabsf(cv[2].cw) > NEAR_W;
 }
 
 /* Sutherland–Hodgman against z >= -w. in[] has n vertices (a triangle);
@@ -6852,7 +6871,7 @@ static void submit_model_triangle(const ModelVtx *a,const ModelVtx *b,const Mode
     const int whole=tri_unclipped(cv);
     if((!ge.depth_clip&&!whole&&zp+zn>0)||zp>=3||zn>=3)return;
     if(whole||(clip_d_nearz(&cv[0])>=0&&clip_d_nearz(&cv[1])>=0&&clip_d_nearz(&cv[2])>=0)){
-        if(cv[0].cw<=NEAR_W||cv[1].cw<=NEAR_W||cv[2].cw<=NEAR_W)return;
+        if(!tri_projectable(cv))return;
         Vtx x,y,z;project_cvtx(&cv[0],&x);project_cvtx(&cv[1],&y);project_cvtx(&cv[2],&z);raster_tri_and_wings(&x,&y,&z,1);
     }else{
         int n=clip_poly_near(cv,3,cl);Vtx p[4];int bad[4]={1,1,1,1};
@@ -6875,7 +6894,7 @@ static void submit_model_line(const ModelVtx *a,const ModelVtx *b,int through){
 }
 
 static void submit_model_point(const ModelVtx *a,int through){
-    if(through){Vtx v;if(!model_to_through(a,&v))return;draw_point_vtx(&v,0);return;}
+    if(through){Vtx v;if(!through_points_drawn()||!model_to_through(a,&v))return;draw_point_vtx(&v,0);return;}
     CVtx c;transform_model_vtx_clip(a,&c);
     if(c.nf){s_stat.nonfinite++;return;}
     if(c.cw<=NEAR_W||c.oor||(!ge.depth_clip&&(c.ozp||c.ozn)))return;
@@ -7865,7 +7884,7 @@ static void draw_prim_through(const DrawPrimCtx *c) {
     if (type == 0) {           /* points */
         for (int i = 0; i < count; i++) {
             Vtx a; load_vtx(prim_vtx_addr(vbase,ibase,idxfmt,i,vf.stride),&vf,&a);
-            draw_point_vtx(&a, 0);
+            if (through_points_drawn()) draw_point_vtx(&a, 0);
         }
     } else if (type == 1 || type == 2) {   /* lines / line strip */
         for (int i = 1; i < count; i++) {
@@ -8241,7 +8260,7 @@ static void draw_prim_xform_triangles(const DrawPrimCtx *c, int rt) {
         }
         if (dec == D_DRAW && !whole) {
             if (clip_d_nearz(&cv[0]) >= 0.0f && clip_d_nearz(&cv[1]) >= 0.0f && clip_d_nearz(&cv[2]) >= 0.0f) {
-                if (!(cv[0].cw > NEAR_W && cv[1].cw > NEAR_W && cv[2].cw > NEAR_W)) dec = D_CWLOW;
+                if (!tri_projectable(cv)) dec = D_CWLOW;
             } else if (clip_d_nearz(&cv[0]) < 0.0f && clip_d_nearz(&cv[1]) < 0.0f && clip_d_nearz(&cv[2]) < 0.0f) {
                 dec = D_NEARALL;
             } else {
