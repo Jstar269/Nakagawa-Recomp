@@ -51,7 +51,7 @@
         "test_native_host_backends.NativeHostBackendTests.test_audio_host_backend"
       ],
       "reason": "SDL3 headers not available",
-      "why": "No job runs them yet (#5730)."
+      "runs_in": "native_tools: Build and run the SDL3 audio output selftest"
     },
     {
       "tests": [

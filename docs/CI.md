@@ -668,6 +668,13 @@ fails it (#5731). Seconds are from a four-core Linux container; no hosted run ha
   built from a stage's generated C, the Linux archive built and unpacked, and a disc staged by the
   built player (about 9 minutes).
 
+`routes` also runs `make CC=gcc audio-selftest`, the tests of every game's sound output
+(`src/rt/audio_sdl3.c`: volume, pause and resume, dropped and missing sound, no device, the recording) on SDL's
+dummy device, and `windows_runtime`'s `selftests` part runs the same target on Windows
+([#5730](https://github.com/Jstar269/nakagawa-recomp/issues/5730)). Each step fails unless the selftest prints its
+last line, `ALL AUDIO HOST TESTS PASSED`. It takes 13 seconds on a four-core Linux container and about 10 on a
+Windows PC. `c_coverage` measures it too.
+
 Until #3166 the job ran three parts. Over the 20 newest successful first-attempt full runs
 (2026-11-25 20:44 to 2026-11-26 18:05 UTC), `translation` was the longest `native_tools` part (median
 20.1 minutes, p90 25.8) and `player` took 16.1, so the GPU steps moved from `translation` to

@@ -1392,6 +1392,7 @@ _WINDOWS_SERIAL_GATES = {
     "Build and run dispatch isolation selftest matrix": "CC=gcc VULKAN_SDK=/ucrt64 dispatch-isolation-selftest",
     "Build and run portable FPU/VFPU conversion selftest": "CC=gcc VULKAN_SDK=/ucrt64 fp-convert-selftest",
     "Build and run strbuf checked-append formatting selftest": "CC=gcc VULKAN_SDK=/ucrt64 strbuf-selftest",
+    "Build and run the SDL3 audio output selftest on Windows": "CC=gcc VULKAN_SDK=/ucrt64 audio-selftest 2>&1",
     "Build and run HLE thread selftest": "CC=gcc VULKAN_SDK=/ucrt64 hle-thread-selftest",
     "Build and run flash0 font device selftest":
         'PYTHONPATH=tools "$py" -m ci_test_shards --run windows_runtime test_flash0_font',
@@ -1499,6 +1500,7 @@ _WINDOWS_PART_STEPS = {
         "Build and run dispatch isolation selftest matrix",
         "Build and run portable FPU/VFPU conversion selftest",
         "Build and run strbuf checked-append formatting selftest",
+        "Build and run the SDL3 audio output selftest on Windows",
         "Build and run HLE thread selftest",
         "Build and run flash0 font device selftest",
         "Build and run the Win32 Memory Stick containment selftest",
@@ -2004,6 +2006,9 @@ _GL_PRESENT_STEP = "Run the OpenGL presenter test on Mesa llvmpipe"
 #: (tools/ci_test_weights.json, allowed_skips) by its own name.
 _STRICT_COMPILE_STEP = "Compile every C source as contrib-check does"
 _SDL3_PYTHON_STEP = "Run the Python tests that need SDL3 or a cross compiler"
+#: The sound output selftest on Linux and on Windows (#5730).
+_AUDIO_STEP = "Build and run the SDL3 audio output selftest"
+_WINDOWS_AUDIO_STEP = "Build and run the SDL3 audio output selftest on Windows"
 _SHOWCASE_MOVED_STEP = "Run the built showcase demos from another folder"
 _SLOW_SDL3_PYTHON_STEP = "Run the slow Python tests that need SDL3 (nightly)"
 #: native_tools steps that run only on the nightly schedule.
@@ -2081,6 +2086,7 @@ _NATIVE_SERIAL_GATES = {
     "Smoke the CMake Linux player headlessly": '"$player_build/nakagawa_player" "--iso=$iso" --stage-only)',
     "Stage the installed Linux player and smoke the installed binary":
         'python tools/stage_install.py --dest "$install_dir"',
+    _AUDIO_STEP: 'TMPDIR="$RUNNER_TEMP" make CC=gcc audio-selftest 2>&1 | tee "$log"',
     **{name: _listed_tests_command("native_tools", name) for name in (
         _STRICT_COMPILE_STEP, _SDL3_PYTHON_STEP, _SHOWCASE_MOVED_STEP, _SLOW_SDL3_PYTHON_STEP)},
     "Run selftest (C++ interpreter unit tests under UBSan)": "./build/selftest",
@@ -2296,6 +2302,35 @@ class NativeToolsPartitionTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", step)
         self.assertIn("tail -n 1 \"$log\" | grep -qx 'OK'", step)
 
+    def test_the_audio_steps_fail_unless_every_audio_test_ran(self) -> None:
+        """#5730: the sound output selftest ran in no job. Each step runs with make replaced: a failure, and a
+        run that ends before the selftest's last line, stop it. The line is the one the selftest prints."""
+        source = (ROOT / "src" / "rt" / "audio_sdl3.c").read_text(encoding="utf-8")
+        self.assertIn('printf("ALL AUDIO HOST TESTS PASSED\\n");', source)
+        windows = _ci_job_blocks()["windows_runtime"]
+        steps = {_AUDIO_STEP: _required(self.steps.get(_AUDIO_STEP), "missing Linux audio step"),
+                 _WINDOWS_AUDIO_STEP: _required(_ci_step(windows, _WINDOWS_AUDIO_STEP), "missing Windows audio step")}
+        self.assertEqual(self.part_of(_AUDIO_STEP), "routes")
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        stub = ('nk_make() { printf "%b" "$NK_OUTPUT"; return "$NK_STATUS"; }\n'
+                'make() { nk_make; }\nmingw32-make() { nk_make; }\ncygpath() { printf "%s\\n" "${@: -1}"; }\n')
+        for name, step in steps.items():
+            script = textwrap.dedent("\n".join(_run_bodies(step)))
+            for label, output, status, passes in (
+                ("all passed", "test_a: PASS\\nALL AUDIO HOST TESTS PASSED\\n", 0, True),
+                ("Windows line ends", "test_a: PASS\\r\\nALL AUDIO HOST TESTS PASSED\\r\\n", 0,
+                 name == _WINDOWS_AUDIO_STEP),
+                ("stopped early", "test_a: PASS\\n", 0, False),
+                ("a test failed", "ALL AUDIO HOST TESTS PASSED\\n", 2, False),
+            ):
+                with self.subTest(step=name, case=label), tempfile.TemporaryDirectory() as tmp:
+                    env = {**os.environ, "RUNNER_TEMP": _bash_path(tmp), "NK_OUTPUT": output, "NK_STATUS": str(status)}
+                    done = subprocess.run([bash, "-e", "-c", stub + script], env=env, capture_output=True, text=True,
+                                          timeout=30, check=False)
+                    self.assertEqual(done.returncode == 0, passes, done.stdout + done.stderr)
+
     def test_gl_present_uses_the_pinned_sdl3_and_mesa_software_rendering(self) -> None:
         step = _uncommented("\n".join(_required(self.steps.get(_GL_PRESENT_STEP), "missing OpenGL step")))
         self.assertEqual(self.part_of(_GL_PRESENT_STEP), "gpu")
@@ -2388,6 +2423,7 @@ class NativeToolsPartitionTests(unittest.TestCase):
         routes = [
             "Run the pinned gu-cube player smoke",
             "Build and run the profile-zero production route on Linux",
+            _AUDIO_STEP,
             _SDL3_PYTHON_STEP,
             _SLOW_SDL3_PYTHON_STEP,
         ]
@@ -4188,6 +4224,7 @@ class CoverageWiringTests(unittest.TestCase):
         "Run Linux verify selftest": ("verify-selftest",),
         "Run Linux GPU snapshot sync selftest": ("gpu-snapsync-selftest",),
         "Run host present pacing selftest (links SDL3)": ("gui-present-selftest",),
+        _AUDIO_STEP: ("audio-selftest",),
         "Run native player UI regressions headlessly": ("player-ui-regressions",),
         "Run Linux native player UI tests headlessly": ("player-ui-tests",),
         "Verify lavapipe and run GPU capture selftest": ("gpu-capture-selftest",),

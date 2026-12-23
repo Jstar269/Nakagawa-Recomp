@@ -2464,6 +2464,18 @@ jobs:
           printf '%s\n' "$stage_output"
           grep -Fq "STAGING_RESULT status=PASS" <<<"$stage_output"
 
+      # The sound output of every game (src/rt/audio_sdl3.c) on SDL's dummy device: volume, pause and
+      # resume, dropped and missing sound, no device, the recording (#5730). It ran in no job. The tests
+      # record into the temporary folder under a fixed name, so the step names one of its own. The last
+      # line must be there, so a build that ran no test fails.
+      - name: Build and run the SDL3 audio output selftest
+        if: matrix.part == 'routes'
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/audio-selftest.log"
+          TMPDIR="$RUNNER_TEMP" make CC=gcc audio-selftest 2>&1 | tee "$log"
+          grep -qx 'ALL AUDIO HOST TESTS PASSED' "$log"
+
       # Python tests that skip on the shards for want of SDL3, PSPDEV or a cross compiler, which every
       # part of this job installs (#5731). allowed_skips in tools/ci_test_weights.json names them, and
       # only unittest's bare OK passes, so one that skips here too fails the step.
@@ -3322,6 +3334,7 @@ jobs:
         run: |
           set -euo pipefail
           make CC=gcc gui-present-selftest
+          make CC=gcc audio-selftest
           make CC=gcc player-ui-regressions
           SDL_VIDEODRIVER=dummy SDL_RENDER_DRIVER=software make CC=gcc player-ui-tests
 
@@ -4428,6 +4441,17 @@ jobs:
         run: >-
           mingw32-make GAME_NAME=ci BUILD_DIR=build/windows-runtime
           CC=gcc VULKAN_SDK=/ucrt64 strbuf-selftest
+
+      # The sound output on SDL's dummy device, as native_tools' routes part runs it on Linux (#5730).
+      - name: Build and run the SDL3 audio output selftest on Windows
+        if: contains(matrix.parts, 'selftests')
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          log="$(cygpath -u "$RUNNER_TEMP")/audio-selftest.log"
+          mingw32-make GAME_NAME=ci BUILD_DIR=build/windows-runtime \
+            CC=gcc VULKAN_SDK=/ucrt64 audio-selftest 2>&1 | tee "$log"
+          tr -d '\r' < "$log" | grep -qx 'ALL AUDIO HOST TESTS PASSED'
 
       # hle-thread-selftest compiles src/rt/hle.c directly, so it is the only
       # gate that catches a target drifting out of step with hle.c's own
