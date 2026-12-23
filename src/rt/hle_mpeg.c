@@ -845,7 +845,13 @@ static uint32_t psmf_set_psmf(CpuState *s) {
     if (!guest_cstr(A1, path, sizeof(path))) return PSMF_ERR_PARAM;
     uint32_t lba = 0, sz = 0;
     uint8_t h[2048];
-    if (iso_lookup(path, &lba, &sz) != 0 || sz < sizeof(h) ||
+    if (iso_lookup(path, &lba, &sz) != 0) {
+        /* pspautotests tests/video/psmfplayer/setpsmf: a file that does not exist. Only the disc is
+         * searched here, so a path on another device is not said to be missing. */
+        if (strchr(path, ':') && !io_path_is_disc_device(path)) return PSMF_ERR_PARAM;
+        return SCE_KERNEL_ERROR_ILLEGAL_ARGUMENT;
+    }
+    if (sz < sizeof(h) ||
         iso_read(lba, 0, h, sizeof(h)) != (int)sizeof(h) ||
         !psmf_parse_header(p, h, sizeof(h)))
         return PSMF_ERR_PARAM;
@@ -905,7 +911,8 @@ static uint32_t h_PsmfStart(CpuState *s) {
     if (vc && vc != PSMF_VIDEO_CODEC_AVC) return PSMF_ERR_STREAM;
     /* An audio codec of 1 is the other value the reference player accepts. */
     if (p->audioStreams && ac != 1 && ac != PSMF_AUDIO_CODEC_ATRAC3PLUS) return PSMF_ERR_STREAM;
-    if (!p->audioStreams && ac != 0) return PSMF_ERR_STREAM;
+    /* A movie without sound starts whatever sound format is named (pspautotests
+     * tests/video/psmfplayer/start). */
     if (p->playerVersion == PSMF_PLAYER_VERSION_BASIC && pts != 0) return PSMF_ERR_PARAM;
     p->videoCodec = vc;
     p->videoStreamNum = vs;

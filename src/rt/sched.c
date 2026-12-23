@@ -219,6 +219,7 @@ typedef struct {
                                   * would be blamed for the code that ran next */
     int      exec_tier;          /* execution-share tier (perf.h SrExecTier) when suspended */
     int      is_cb_wait;         /* 1 when thread is in callback-aware wait */
+    int      callback_depth;     /* callback bodies this thread is inside */
     int      guest_delay;        /* 1 while blocked in sceKernelDelayThread[CB]'s own delay
                                   * (sched_delay_thread_current); 0 for a runtime-internal delay */
     int      deleted;             /* kernel object has been removed; slot may be recycled */
@@ -2797,13 +2798,15 @@ static int vblank_event_producible(void) {
  *
  * Handlers run with s_cur == -1, so sched_is_intr_context() is true and every API that
  * refuses a blocking wait from interrupt context refuses it here too. */
-#define SCHED_ALARM_MAX 64u
+/* A PSP has no small alarm table: PSP-ALARM-001 (alarm-table-exhaustion) set 4289 and 4286 alarms
+ * before NO_MEMORY, and pspautotests tests/threads/alarm/set over 1000. The console's count follows
+ * its free kernel memory, which is not modelled; this is the smaller of the two. */
+#define SCHED_ALARM_MAX 4286u
 /* Unknown alarm id.  Measured on hardware (docs/HARDWARE_ORACLE.md, kernel-object table:
  * Alarm 0x8002019F) and named SCE_KERNEL_ERROR_UNKNOWN_ALMID in the public PSPSDK
  * pspkerror.h. */
 #define SCHED_ERROR_UNKNOWN_ALMID 0x8002019fu
-/* The alarm table is exhausted.  The project's shared out-of-resources code
- * (SCE_KERNEL_ERROR_NO_MEMORY); no alarm-specific limit is measured. */
+/* The alarm table is exhausted: SCE_KERNEL_ERROR_NO_MEMORY, measured (PSP-ALARM-001). */
 #define SCHED_ERROR_ALARM_NO_MEMORY 0x80020190u
 
 typedef struct {
@@ -2815,7 +2818,7 @@ typedef struct {
 } SchedAlarm;
 
 static SchedAlarm s_alarms[SCHED_ALARM_MAX];
-static unsigned s_alarm_live;     /* slots in use, so the service point's common case is O(1) */
+static unsigned s_alarm_live;     /* slots in use: a scan ends at the last live one, not at the table's end */
 static uint64_t s_alarm_seq;
 
 static void sched_alarm_reset(void) {
@@ -2858,8 +2861,11 @@ uint32_t sched_alarm_cancel(uint32_t uid) {
 static uint64_t sched_alarm_next_deadline(void) {
     uint64_t next = SCHED_WAIT_FOREVER;
     if (!s_alarm_live) return next;
-    for (unsigned i = 0; i < SCHED_ALARM_MAX; i++)
-        if (s_alarms[i].uid && s_alarms[i].deadline < next) next = s_alarms[i].deadline;
+    for (unsigned i = 0, left = s_alarm_live; left && i < SCHED_ALARM_MAX; i++) {
+        if (!s_alarms[i].uid) continue;
+        left--;
+        if (s_alarms[i].deadline < next) next = s_alarms[i].deadline;
+    }
     return next;
 }
 
@@ -2872,9 +2878,11 @@ static uint64_t sched_alarm_wake_deadline(void) {
 static int scheduler_alarm_due_slot(void) {
     if (!s_alarm_live) return -1;
     int best = -1;
-    for (unsigned i = 0; i < SCHED_ALARM_MAX; i++) {
+    for (unsigned i = 0, left = s_alarm_live; left && i < SCHED_ALARM_MAX; i++) {
         const SchedAlarm *a = &s_alarms[i];
-        if (!a->uid || a->deadline > s_vtime_us) continue;
+        if (!a->uid) continue;
+        left--;
+        if (a->deadline > s_vtime_us) continue;
         if (best < 0 || a->deadline < s_alarms[best].deadline ||
             (a->deadline == s_alarms[best].deadline && a->seq < s_alarms[best].seq))
             best = (int)i;
@@ -3744,6 +3752,7 @@ uint32_t sched_start_thread(uint32_t uid, uint32_t arglen, uint32_t argp) {
          * saved at the last switch-out (an exit from inside sr_hle_call keeps a depth of 1)
          * go back to their creation values, or sched_run would load them for the new body. */
         t->hle_depth = 0;
+        t->callback_depth = 0;   /* a thread that ended inside a callback never left it */
         t->rt_phase = SR_RT_PHASE_OTHER;
         t->exec_tier = SR_EXEC_TIER_NONE;
         memset(&t->saved, 0, sizeof(t->saved));
@@ -5621,6 +5630,18 @@ void sched_set_current_cb_wait(int cb_wait) {
     }
 }
 
+void sched_current_callback_enter(void) {
+    if (s_cur >= 0) s_tcb[s_cur].callback_depth++;
+}
+
+void sched_current_callback_leave(void) {
+    if (s_cur >= 0 && s_tcb[s_cur].callback_depth > 0) s_tcb[s_cur].callback_depth--;
+}
+
+int sched_current_in_callback(void) {
+    return s_cur >= 0 && s_tcb[s_cur].callback_depth > 0;
+}
+
 void sched_wake_callbacks(uint32_t thread_uid) {
     TCB *t = tcb_by_uid(thread_uid);
     if (t && (t->state == TH_WAIT_OBJ || t->state == TH_WAIT_DELAY) && t->is_cb_wait) {
@@ -6228,15 +6249,16 @@ uint32_t sched_suspend_thread(uint32_t uid) {
  * one whose wait completed meanwhile is runnable now.  The caller applies strict-priority
  * preemption (sched_preempt) after a successful resume.
  *
- * Errors: UNKNOWN_THID, DORMANT and NOT_SUSPEND (resume of a thread that is not
- * suspended; measured, docs/HARDWARE_ORACLE.md "Threads / Status codes").  UID 0 names
- * the calling thread, which is running and therefore not suspended (not separately
- * measured). */
+ * Errors: UNKNOWN_THID; ILLEGAL_THID for UID 0 (measured, PSP-THREAD-003
+ * thread-resume-idle) and for the calling thread; and NOT_SUSPEND for a thread that is not
+ * suspended (measured, docs/HARDWARE_ORACLE.md "Threads / Status codes"), one that never
+ * started or has ended included (PSP-THREAD-003 thread-suspend-idle out2 for an ended one).
+ * pspautotests tests/threads/threads/suspend records all of them. */
 uint32_t sched_resume_thread(uint32_t uid) {
-    uid = resolve_thread_uid(uid);
+    if (uid == 0) return SCE_KERNEL_ERROR_ILLEGAL_THID;
     TCB *t = tcb_by_uid(uid);
     if (!t) return SCE_KERNEL_ERROR_UNKNOWN_THID;
-    if (t->state == TH_DORMANT) return SCE_KERNEL_ERROR_DORMANT;
+    if (s_cur >= 0 && t == &s_tcb[s_cur]) return SCE_KERNEL_ERROR_ILLEGAL_THID;
     if (!t->suspended) return SCE_KERNEL_ERROR_NOT_SUSPEND;
     t->suspended = 0;
     return 0;

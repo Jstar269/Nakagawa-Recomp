@@ -35241,6 +35241,46 @@ static void test_sync_waits_refuse_unwritable_timeout(void) {
     s_cur = -1;
 }
 
+/* pspautotests tests/threads/events/wait (issue #5681): WaitEventFlag with a timeout of 0 on an
+ * unmet pattern times out and leaves the result bits alone, while an expired wait that had time
+ * writes the current pattern (PSP-B2-01). */
+static uint32_t s_zero_timeout_rc[2], s_zero_timeout_out[2], s_zero_timeout_left[2];
+
+static void zero_timeout_evf_entry(CpuState *cpu) {
+    const uint32_t evf = b1_call(NID_B1_CREATE_EVF, EVT_NAME, 0u, 0x0cu, 0u);
+    for (uint32_t i = 0; i < 2u; i++) {
+        CpuState sc;
+        memset(&sc, 0, sizeof sc);
+        MEM_W32(EVT_TMO, i ? 1000u : 0u);
+        MEM_W32(EVT_OUT, 0xdeadbeefu);
+        sc.r[4] = evf; sc.r[5] = 1u; sc.r[6] = 0u; sc.r[7] = EVT_OUT; sc.r[8] = EVT_TMO;
+        s_zero_timeout_rc[i] = sr_syscall(&sc, NID_CNW_WAIT_EVF);
+        s_zero_timeout_out[i] = MEM_R32(EVT_OUT);
+        s_zero_timeout_left[i] = MEM_R32(EVT_TMO);
+    }
+    (void)b1_call(NID_B1_DELETE_EVF, evf, 0u, 0u, 0u);
+    cpu->r[2] = 0u;
+}
+
+static void test_evf_zero_timeout_keeps_out_bits(void) {
+    const uint32_t entry = 0x08a14000u;
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    sr_test_register_guest_fn(entry, zero_timeout_evf_entry);
+    title_hle_write_cstr(EVT_NAME, "zero-timeout");
+    memset(s_zero_timeout_rc, 0, sizeof s_zero_timeout_rc);
+    sched_run(entry, 0u, 0u);
+    expect(s_zero_timeout_rc[0] == 0x800201a8u && s_zero_timeout_rc[1] == 0x800201a8u,
+           "WaitEventFlag on an unmet pattern times out with a timeout of 0 and of 1000 us");
+    expect(s_zero_timeout_out[0] == 0xdeadbeefu,
+           "WaitEventFlag with a timeout of 0 leaves the result bits alone");
+    expect(s_zero_timeout_out[1] == 0x0cu && s_zero_timeout_left[1] == 0u,
+           "an expired WaitEventFlag that had time writes the current pattern and no time left");
+    sr_test_guest_fn_reset();
+    s_cur = -1;
+}
+
 size_t hle_sync_slot_count(void); /* src/rt/hle.c: slots in the grown table */
 
 #define SYNC_GROW_TMID_EVF     0x94416130u   /* sceKernelGetThreadmanIdList */
@@ -35750,16 +35790,18 @@ static void test_b23_second_round(void) {
     }
 
     /* ---- Second waiter on a single-wait flag: 0x800201B0, no touch ------ */
-    {
+    for (uint32_t attr = 0u; attr <= 0x200u; attr += 0x200u) {
         reset_fixture();
         sr_hle_init();
         TCB *main_t = fixture_thread(0x1e1u, TH_RUNNING, 32);
         s_cur = (int)(main_t - s_tcb);
         main_t->started = 1;
         memset(&cpu, 0, sizeof cpu);
-        cpu.r[4] = WCR_NAMEBUF; cpu.r[5] = 0u; cpu.r[6] = 0u; cpu.r[7] = 0u;
+        cpu.r[4] = WCR_NAMEBUF; cpu.r[5] = attr; cpu.r[6] = 0u; cpu.r[7] = 0u;
         uint32_t evf = sr_syscall(&cpu, NID_B1_CREATE_EVF);
         expect((int32_t)evf > 0, "PSP-B2-01: single-wait flag created");
+        expect(b1_call(NID_B1_POLL_EVF, evf, 0x02u, 1u, 0u) == 0x800201afu,
+               "an unmet PollEventFlag with no waiter returns 0x800201AF");
         s_wcr_obj = evf; s_wcr_ret = 0xFFFFFFFFu; s_wcr_returned = 0;
         TCB *waiter = fixture_thread(0x1e2u, TH_READY, 16);
         waiter->started = 1;
@@ -35770,6 +35812,17 @@ static void test_b23_second_round(void) {
             sr_coro_switch(waiter->coro);
             expect(waiter->state == TH_WAIT_OBJ, "PSP-B2-01: first waiter blocked");
             s_cur = (int)(main_t - s_tcb);
+            /* pspautotests tests/threads/events/poll (issue #5681). */
+            expect(b1_call(NID_B1_POLL_EVF, evf, 0x02u, 1u, 0u) == (attr ? 0x800201afu : 0x800201b0u),
+                   "an unmet PollEventFlag with a waiter returns 0x800201B0 on a single-wait flag "
+                   "and 0x800201AF on a multi-wait one");
+            if (attr) {
+                sr_coro_destroy(waiter->coro); waiter->coro = NULL;
+                waiter->state = TH_DORMANT; waiter->wait_obj = 0u;
+                (void)b1_call(NID_B1_DELETE_EVF, evf, 0u, 0u, 0u);
+                s_cur = -1;
+                continue;
+            }
             MEM_W32(B23_EVF_TMO, 50000u);
             MEM_W32(B23_EVF_OUT, 0xdeadbeefu);
             memset(&cpu, 0, sizeof cpu);
@@ -37471,6 +37524,17 @@ static void test_create_thread_contract(void) {
     expect((int32_t)uid > 0, "CreateThread accepts a normal create");
     ctc_remove(uid);
 
+    /* pspautotests tests/threads/scheduling/dispatch (issue #5681): a create while thread switching
+     * is suspended turns it back on. A refused create is not in the record and leaves it off. */
+    expect(sched_suspend_dispatch() == 1u && ctc_create(0u, CTC_ENTRY, 0x20u, 0x10000u, 0u) == 0x80020001u &&
+               !sched_dispatch_enabled(),
+           "a refused CreateThread leaves suspended dispatch off");
+    uid = ctc_create(CTC_NAME, CTC_ENTRY, 0x20u, 0x10000u, 0u);
+    expect((int32_t)uid > 0 && sched_dispatch_enabled() && sched_wait_permitted(),
+           "CreateThread while dispatch is suspended turns dispatch back on");
+    ctc_remove(uid);
+    (void)sched_resume_dispatch(1u);
+
     /* "Names": NULL fails with 0x80020001; blank and 64-character names create. */
     expect(ctc_create(0u, CTC_ENTRY, 0x20u, 0x10000u, 0u) == 0x80020001u,
            "CreateThread NULL name returns 0x80020001");
@@ -38699,14 +38763,17 @@ static void test_suspend_resume_errors_and_ready_thread(void) {
     /* ---- every resume error path ------------------------------------------ */
     expect(srt_call(NID_SCE_KERNEL_RESUME_THREAD, 0x7fffffu) == SRT_UNKNOWN_THID,
            "ResumeThread of an unknown UID returns UNKNOWN_THID");
-    expect(srt_call(NID_SCE_KERNEL_RESUME_THREAD, stopped->uid) == SRT_DORMANT,
-           "ResumeThread of a dormant thread returns DORMANT");
+    /* pspautotests tests/threads/threads/suspend (issue #5681). PSP-THREAD-003 agrees: resume of
+     * UID 0 is 0x80020197 (thread-resume-idle), and resume of a thread that had returned from its
+     * entry is 0x800201A5 (thread-suspend-idle, thread-suspend-self out2). */
+    expect(srt_call(NID_SCE_KERNEL_RESUME_THREAD, stopped->uid) == SRT_NOT_SUSPEND,
+           "ResumeThread of a dormant thread returns NOT_SUSPEND");
     expect(srt_call(NID_SCE_KERNEL_RESUME_THREAD, ready->uid) == SRT_NOT_SUSPEND,
            "ResumeThread of a thread that is not suspended returns NOT_SUSPEND");
-    expect(srt_call(NID_SCE_KERNEL_RESUME_THREAD, self->uid) == SRT_NOT_SUSPEND,
-           "ResumeThread of the running caller returns NOT_SUSPEND");
-    expect(srt_call(NID_SCE_KERNEL_RESUME_THREAD, 0u) == SRT_NOT_SUSPEND,
-           "ResumeThread(0) names the running caller and returns NOT_SUSPEND");
+    expect(srt_call(NID_SCE_KERNEL_RESUME_THREAD, self->uid) == SRT_ILLEGAL_THID,
+           "ResumeThread of the running caller returns ILLEGAL_THID");
+    expect(srt_call(NID_SCE_KERNEL_RESUME_THREAD, 0u) == SRT_ILLEGAL_THID,
+           "ResumeThread(0) returns ILLEGAL_THID");
 
     /* ---- suspend a ready thread: it is never selected ---------------------- */
     expect(pick_next() == ready_idx, "control: the ready thread is selectable before suspension");
@@ -39384,17 +39451,29 @@ static void test_alarm_registration_and_error_codes(void) {
     scheduler_service_pending();
     expect(s_alm_calls == 1u && s_alm_commons[0] == 0x3u, "SetAlarm(0) fires at the next service point");
 
-    /* Exhausting the table is an out-of-resources error, and a cancel makes room. */
-    uint32_t uids[SCHED_ALARM_MAX];
+    /* Exhausting the table is an out-of-resources error, and a cancel makes room. A PSP holds
+     * over 1000 alarms at once (pspautotests tests/threads/alarm/set, issue #5681); PSP-ALARM-001
+     * counted 4289 and 4286 before the same code. */
+    static uint32_t uids[SCHED_ALARM_MAX];
+    expect(SCHED_ALARM_MAX == 4286u, "the alarm table holds the fewest alarms a PSP was seen to hold");
     sched_alarm_reset();
     for (unsigned i = 0; i < SCHED_ALARM_MAX; i++) {
         uids[i] = alm_set(100000u, ALM_HANDLER_ENTRY, i);
         if (uids[i] >= 0x80000000u) break;
     }
+    expect(uids[SCHED_ALARM_MAX - 1u] != 0u && uids[SCHED_ALARM_MAX - 1u] < 0x80000000u,
+           "every alarm up to the table's size is accepted");
     expect(alm_set(100000u, ALM_HANDLER_ENTRY, 0u) == ALM_NO_MEMORY,
            "SetAlarm on a full table returns the out-of-resources code");
     expect(alm_cancel(uids[0]) == 0u && alm_set(100000u, ALM_HANDLER_ENTRY, 0u) < 0x80000000u,
            "CancelAlarm frees a slot for the next SetAlarm");
+    /* The last slot is served too: with every other alarm cancelled, its handler still runs. */
+    s_alm_calls = 0u;
+    for (unsigned i = 1; i + 1u < SCHED_ALARM_MAX; i++) (void)alm_cancel(uids[i]);
+    s_vtime_us += 100000u;
+    scheduler_service_pending();
+    expect(s_alm_calls == 2u && s_alm_commons[0] == SCHED_ALARM_MAX - 1u && s_alm_commons[1] == 0u,
+           "the alarms left in the first and the last slot both run");
     s_cur = -1;
 }
 
@@ -40072,6 +40151,65 @@ static void test_callback_check_pump_services_pending_in_slot_order(void) {
     wakeup_delete_callback(first);
     wakeup_delete_callback(second);
     sr_test_guest_fn_reset();
+}
+
+/* pspautotests tests/threads/callbacks/nested (issue #5681): sceKernelCheckCallback inside a callback
+ * returns 0x80020064 and runs nothing; the callback it left pending runs after the outer one. */
+static uint32_t s_nested_check_rc, s_nested_check_log_len, s_nested_check_other_rc;
+static uint32_t s_nested_check_second;
+static int s_nested_check_other;
+
+static void nested_check_guest_fn(CpuState *cpu) {
+    CpuState sc;
+    wakeup_record(1u, cpu);
+    (void)wakeup_notify(s_nested_check_second, WAKEUP_SECOND_NOTIFY);
+    memset(&sc, 0, sizeof sc);
+    s_nested_check_rc = sr_syscall(&sc, hle_selftest_nid("sceKernelCheckCallback"));
+    s_nested_check_log_len = s_wakeup_log_len;
+    /* Another thread is not inside this callback. */
+    const int self = s_cur;
+    s_cur = s_nested_check_other;
+    memset(&sc, 0, sizeof sc);
+    s_nested_check_other_rc = sr_syscall(&sc, hle_selftest_nid("sceKernelCheckCallback"));
+    s_cur = self;
+    cpu->r[2] = 0u;
+}
+
+static void test_callback_check_inside_a_callback_is_refused(void) {
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    sr_test_register_guest_fn(WAKEUP_FIRST_ENTRY, nested_check_guest_fn);
+    sr_test_register_guest_fn(WAKEUP_SECOND_ENTRY, wakeup_second_guest_fn);
+    s_wakeup_log_len = 0u;
+    s_nested_check_rc = s_nested_check_other_rc = 0xffffffffu;
+    TCB *owner = fixture_thread(0x3412u, TH_RUNNING, 32);
+    TCB *other = fixture_thread(0x3413u, TH_READY, 32);
+    owner->started = 1;
+    s_cur = (int)(owner - s_tcb);
+    s_nested_check_other = (int)(other - s_tcb);
+    const uint32_t first = wakeup_create_callback(WAKEUP_FIRST_NAME, "nested-first",
+                                                  WAKEUP_FIRST_ENTRY, WAKEUP_FIRST_COMMON);
+    s_nested_check_second = wakeup_create_callback(WAKEUP_SECOND_NAME, "nested-second",
+                                                   WAKEUP_SECOND_ENTRY, WAKEUP_SECOND_COMMON);
+    expect(wakeup_notify(first, WAKEUP_FIRST_NOTIFY) == 0u, "nested check: the first callback is notified");
+    CpuState cpu;
+    memset(&cpu, 0, sizeof cpu);
+    expect(sr_syscall(&cpu, hle_selftest_nid("sceKernelCheckCallback")) == 1u,
+           "nested check: the outer sceKernelCheckCallback returns 1");
+    expect(s_nested_check_rc == 0x80020064u && s_nested_check_log_len == 1u,
+           "sceKernelCheckCallback inside a callback returns 0x80020064 and runs nothing");
+    expect(s_nested_check_other_rc == 0u,
+           "sceKernelCheckCallback of another thread is not refused while a callback runs");
+    expect(s_wakeup_log_len == 2u && s_wakeup_log[1].id == 2u,
+           "nested check: the callback left pending runs after the outer one returns");
+    memset(&cpu, 0, sizeof cpu);
+    expect(sr_syscall(&cpu, hle_selftest_nid("sceKernelCheckCallback")) == 0u,
+           "sceKernelCheckCallback works again once the callback returned");
+    wakeup_delete_callback(first);
+    wakeup_delete_callback(s_nested_check_second);
+    sr_test_guest_fn_reset();
+    s_cur = -1;
 }
 
 /* The callback table holds the live callbacks, not every callback ever created: a full table
@@ -47102,6 +47240,36 @@ static void test_umd_read_parks_its_thread_for_the_drives_time(void) {
  * for sync types other than 0 and 1. Every expected value is a PSP-GE-SYNC-001 cell
  * (PSP-3000, probe ge-sync-ids, captured by the runs of 96fe29f6 and f6da6125 on
  * 2026-10-31; tools/psp_oracle/manifest.json) unless the line says otherwise. */
+/* pspautotests tests/gpu/ge/intrsuspend (issue #5681): the waiting forms of sceGeListSync and
+ * sceGeDrawSync return 0x800201A7 while thread switching is suspended, even with everything drawn.
+ * The refused DrawSync frees no completed list. */
+static void test_ge_wait_refused_with_dispatch_suspended(void) {
+    const uint32_t dl = 0x08922000u;
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_ge_lists_reset();
+    TCB *self = fixture_thread(0x2c11u, TH_RUNNING, 32);
+    self->started = 1;
+    s_cur = (int)(self - s_tcb);
+    MEM_W32(dl, 0x0f000000u);       /* FINISH */
+    MEM_W32(dl + 4u, 0x0c000000u);  /* END */
+    const uint32_t done = gsw_call(NID_SCE_GE_LIST_ENQUEUE, dl, 0u, 0xffffffffu, 0u);
+    const uint32_t token = gsw_call(NID_SCE_KERNEL_SUSPEND_DISPATCH_THREAD, 0u, 0u, 0u, 0u);
+    expect(gsw_call(NID_SCE_GE_LIST_SYNC, done, 0u, 0u, 0u) == 0x800201a7u,
+           "sceGeListSync(0) on a drawn list with dispatch suspended is 0x800201A7");
+    expect(gsw_call(NID_SCE_GE_DRAW_SYNC, 0u, 0u, 0u, 0u) == 0x800201a7u,
+           "sceGeDrawSync(0) with everything drawn and dispatch suspended is 0x800201A7");
+    expect(gsw_call(NID_SCE_GE_LIST_SYNC, done, 1u, 0u, 0u) == 0u &&
+               gsw_call(NID_SCE_GE_DRAW_SYNC, 1u, 0u, 0u, 0u) == 0u,
+           "the peeks still answer with dispatch suspended, and the list is still completed");
+    (void)gsw_call(NID_SCE_KERNEL_RESUME_DISPATCH_THREAD, token, 0u, 0u, 0u);
+    expect(gsw_call(NID_SCE_GE_LIST_SYNC, done, 0u, 0u, 0u) == 0u &&
+               gsw_call(NID_SCE_GE_DRAW_SYNC, 0u, 0u, 0u, 0u) == 0u,
+           "with dispatch resumed both waits return 0");
+    sr_hle_test_ge_lists_reset();
+    s_cur = -1;
+}
+
 static void test_ge_sync_ids_match_psp(void) {
     const uint32_t dl = 0x08922000u, unknown = 0x0badf00du;
     reset_fixture();
@@ -56240,6 +56408,38 @@ static void test_sas_adsr_mode_psp_sas_002_table(void) {
            "ADSRmode table: __sceSasGetEnvelopeHeight reads 0 after KeyOn, before the first __sceSasCore "
            "(sas-adsr-mNN-calls out13)");
     expect(key_on && core, "ADSRmode table: KeyOn and every __sceSasCore return 0 (runtime precondition)");
+}
+
+/* pspautotests tests/audio/sascore/setadsr (issue #5681): an update mask of -1 means every phase.
+ * The curves it sets sound like the same curves under mask 0xf. Another mask above 0xf is not in the
+ * record and keeps its refusal. */
+static void test_sas_adsr_mode_mask_minus_one(void) {
+    CpuState cpu;
+    static SasAdsrReplay heights[2];
+    sas_adsr_cell_begin(&cpu);
+    for (uint32_t i = 0; i < 2u; i++) {
+        uint32_t setup[3];
+        memset(&heights[i], 0, sizeof heights[i]);
+        sas_adsr_voice(&cpu, 256u, setup);
+        expect(sas_adsr_set_mode(&cpu, SAS_ADSR_EVERYTHING, 0u, 1u, 1u, 1u) == 0u &&
+                   sas_adsr_set_rates(&cpu, SAS_ADSR_EVERYTHING, 0x00400000u, 0x00100000u, 0x00004000u,
+                                      0x00040000u) == 0u &&
+                   sas_adsr_set_level(&cpu, 0x20000000u) == 0u,
+               "ADSRmode mask -1: the baseline envelope is set");
+        expect(sas_adsr_set_mode(&cpu, i ? 0xffffffffu : SAS_ADSR_EVERYTHING, 4u, 3u, 2u, 3u) == 0u,
+               "__sceSasSetADSRmode with mask 0xf and with mask -1 returns 0");
+        expect(sas_adsr_key_on(&cpu) == 0u, "ADSRmode mask -1: the voice starts");
+        uint32_t off = 0u;
+        sas_adsr_grains(&cpu, SAS_ADSR_MODE_ON, SAS_ADSR_MODE_OFF, &heights[i], &off);
+    }
+    const uint32_t grains = SAS_ADSR_MODE_ON + SAS_ADSR_MODE_OFF;
+    expect(sas_adsr_same_heights(&heights[0], &heights[1], grains) &&
+               !sas_adsr_same_heights(&heights[1], &s_sas_adsr_baseline, grains),
+           "mask -1 sets all four curves: the heights are mask 0xf's and not the baseline's");
+    expect(sas_adsr_set_mode(&cpu, 0xffffffffu, 1u, 1u, 1u, 1u) == 0x80420013u,
+           "mask -1 checks every curve: an attack curve of 1 is refused");
+    expect(sas_adsr_set_mode(&cpu, 0x10u, 0u, 1u, 1u, 1u) == 0x80420013u,
+           "a mask of 0x10 is still refused");
 }
 
 /* The probe's explicit-curve runs (k_sas_adsr_runs). simple != 0 sets the envelope with SetSimpleADSR;
@@ -75269,6 +75469,7 @@ static void test_psmf_rejected_stream_names_the_boundary(void) {
 /* ---- scePsmfPlayerStart(player, data, initPts): initPts is the third argument ---------- */
 
 #define PSMF_ERR_PARAM                   0x80616008u
+#define NID_SCE_PSMF_PLAYER_SET_PSMF     0x3d6d25a9u
 
 /* initPts arrives in a2. t0 is the fifth EABI argument, which this three-argument call
  * never sets, so whatever a caller last left there must not reach the player. */
@@ -75372,6 +75573,53 @@ static void test_psmf_start_reads_init_pts_from_the_third_argument(void) {
     s_psmf_synthetic_enabled = 0;
 }
 
+/* pspautotests tests/video/psmfplayer/start and setpsmf (issue #5681): a movie without sound starts
+ * whatever sound format the data names, and a file that does not exist is 0x800200D2 from SetPsmf. */
+static void test_psmf_silent_movie_and_missing_file(void) {
+    static const uint32_t formats[] = {0u, 1u, 0xfu, 2u, 0xffffffffu};
+    CpuState cpu;
+
+    sr_hle_init();
+    psmf_synthetic_build();
+    s_psmf_synthetic_enabled = 1;
+    MEM_W32(PSMF_SELFTEST_CREATE + 0, PSMF_SELFTEST_BUFFER);
+    MEM_W32(PSMF_SELFTEST_CREATE + 4, FIXTURE_LOW_RAM(0x00285800u));
+    MEM_W32(PSMF_SELFTEST_CREATE + 8, 0x30u);
+    MEM_W32(PSMF_SELFTEST_CONFIG + 0, 0x0eu);           /* H.264 video */
+    for (uint32_t i = 4u; i < 24u; i += 4u) MEM_W32(PSMF_SELFTEST_CONFIG + i, 0u);
+    expect(psmf_call(&cpu, NID_SCE_PSMF_PLAYER_CREATE, PSMF_SELFTEST_PLAYER,
+                     PSMF_SELFTEST_CREATE) == 0u, "psmf silent: the player is created");
+
+    title_hle_write_cstr(PSMF_SELFTEST_PATH, "disc0:/PSP_GAME/USRDIR/NO_SUCH.PMF");
+    expect(psmf_call(&cpu, NID_SCE_PSMF_PLAYER_SET_PSMF, PSMF_SELFTEST_PLAYER,
+                     PSMF_SELFTEST_PATH) == 0x800200d2u &&
+               psmf_call(&cpu, NID_SCE_PSMF_PLAYER_SET_PSMF_CB, PSMF_SELFTEST_PLAYER,
+                         PSMF_SELFTEST_PATH) == 0x800200d2u,
+           "scePsmfPlayerSetPsmf of a file that does not exist is 0x800200D2");
+    /* This player reads the disc only, so it cannot say that a Memory Stick file does not exist. */
+    title_hle_write_cstr(PSMF_SELFTEST_PATH, "ms0:/NO_SUCH.PMF");
+    expect(psmf_call(&cpu, NID_SCE_PSMF_PLAYER_SET_PSMF, PSMF_SELFTEST_PLAYER,
+                     PSMF_SELFTEST_PATH) == PSMF_ERR_PARAM,
+           "scePsmfPlayerSetPsmf of a file on another device keeps the parameter error");
+
+    title_hle_write_cstr(PSMF_SELFTEST_PATH, s_psmf_synthetic_path);
+    expect(psmf_call(&cpu, NID_SCE_PSMF_PLAYER_SET_PSMF, PSMF_SELFTEST_PLAYER,
+                     PSMF_SELFTEST_PATH) == 0u, "psmf silent: the movie without sound is opened");
+    for (size_t i = 0; i < sizeof formats / sizeof formats[0]; i++) {
+        char msg[128];
+        MEM_W32(PSMF_SELFTEST_CONFIG + 8, formats[i]);
+        snprintf(msg, sizeof msg, "psmf silent: Start with sound format 0x%x plays", formats[i]);
+        expect(psmf_start_call(&cpu, 0u, 0u) == 0u &&
+                   psmf_call(&cpu, NID_SCE_PSMF_PLAYER_GET_STATUS, PSMF_SELFTEST_PLAYER, 0u) ==
+                       PSMF_STATUS_PLAYING, msg);
+        expect(psmf_call(&cpu, NID_SCE_PSMF_PLAYER_STOP, PSMF_SELFTEST_PLAYER, 0u) == 0u,
+               "psmf silent: the player stops");
+    }
+    expect(psmf_call(&cpu, NID_SCE_PSMF_PLAYER_DELETE, PSMF_SELFTEST_PLAYER, 0u) == 0u,
+           "psmf silent: the player is deleted");
+    s_psmf_synthetic_enabled = 0;
+}
+
 /* scePsmfPlayerSetPsmf (the variant without callbacks) opens a stream exactly as SetPsmfCB does, and
  * scePsmfPlayerChangePlayMode follows the reference player's checks (PPSSPP Core/HLE/scePsmf.cpp
  * 3f40ddc8): not playing yet is INVALID_STATUS, a mode outside 0..5 INVALID_CONFIG, and FORWARD on a
@@ -75380,7 +75628,6 @@ static void test_psmf_start_reads_init_pts_from_the_third_argument(void) {
  *
  * MUTANT: drop the 0x3d6d25a9 registration -- the first SetPsmf stops the selftest at the unsupported
  *   import.  MUTANT: drop the playing-status check in ChangePlayMode -- the standby cell fails. */
-#define NID_SCE_PSMF_PLAYER_SET_PSMF         0x3d6d25a9u
 #define NID_SCE_PSMF_PLAYER_CHANGE_PLAY_MODE 0xa3d81169u
 #define PSMF_STATUS_STANDBY                  0x00000002u
 #define PSMF_ERR_STATUS_SELFTEST             0x80616001u
@@ -79123,6 +79370,7 @@ static uint64_t s_vth_sched[8], s_vth_actual[8];
 static int s_vth_intr[8];
 static int s_vth_cancel_inside;
 static uint32_t s_vth_cancel_self_rc, s_vth_cancel_zero_rc;
+static uint32_t s_vth_delete_uid, s_vth_delete_rc;   /* a timer the handler deletes, when set */
 
 static uint32_t vth_call(uint32_t nid, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                          uint32_t t0, uint32_t t1) {
@@ -79157,6 +79405,7 @@ static void vth_handler_fn(CpuState *cpu) {
         s_vth_cancel_self_rc = vt_call(NID_VT_CANCEL_HANDLER, cpu->r[4], 0u);
         s_vth_cancel_zero_rc = vt_call(NID_VT_CANCEL_HANDLER, 0u, 0u);
     }
+    if (s_vth_delete_uid) s_vth_delete_rc = vt_call(NID_VT_DELETE, s_vth_delete_uid, 0u);
     cpu->r[2] = n < 8u ? s_vth_returns[n] : 0u;
 }
 
@@ -79171,6 +79420,7 @@ static TCB *vth_fixture(void) {
     s_vth_calls = 0;
     memset(s_vth_returns, 0, sizeof s_vth_returns);
     s_vth_cancel_inside = 0;
+    s_vth_delete_uid = 0u;
     s_vth_cancel_self_rc = s_vth_cancel_zero_rc = 0xffffffffu;
     s_vtime_us = 2000000u;
     TCB *main_t = fixture_thread(0x5f1u, TH_RUNNING, 32);
@@ -79287,6 +79537,28 @@ static void test_vtimer_handler_catches_up_and_refuses_cancel_inside(void) {
            "inside its handler, cancelling the timer returns 0x800201BF and uid 0 0x800201BE");
     vth_run_until(2011000u);
     expect(s_vth_calls == 3u, "the refused cancel left the handler in place");
+    s_cur = -1;
+    s_pace_on = saved_pace;
+}
+
+/* pspautotests tests/threads/vtimers/interrupt (issue #5681): sceKernelDeleteVTimer inside an
+ * interrupt handler returns 0x80020064 and the timer stays. */
+static void test_vtimer_delete_inside_a_handler_is_refused(void) {
+    int saved_pace = s_pace_on;
+    vth_fixture();
+    uint32_t vt = vt_create_named("vth-delete");
+    uint32_t other = vt_create_named("vth-other");
+    expect(vt_call(NID_VT_START, vt, 0u) == 0u, "the timer starts");
+    s_vth_delete_uid = other;
+    s_vth_delete_rc = 0xffffffffu;
+    expect(vth_set(vt, 400u, VTH_ENTRY, 0u) == 0u, "the deleting handler is set");
+    vth_run_until(2000400u);
+    expect(s_vth_calls == 1u && s_vth_delete_rc == 0x80020064u,
+           "DeleteVTimer inside an interrupt handler returns 0x80020064");
+    expect(vt_refer(other, VT_INFO_SIZE) == 0u, "the refused delete keeps the timer");
+    expect(vt_call(NID_VT_DELETE, other, 0u) == 0u && vt_call(NID_VT_DELETE, vt, 0u) == 0u,
+           "both timers delete from a thread");
+    s_vth_delete_uid = 0u;
     s_cur = -1;
     s_pace_on = saved_pace;
 }
@@ -84233,6 +84505,7 @@ static int hle_selftest_main(int argc, char **argv) {
         test_evf_ordered_set();
         test_evf_create_and_refer();
         test_sync_waits_refuse_unwritable_timeout();
+        test_evf_zero_timeout_keeps_out_bits();
         test_sync_objects_past_the_old_table();
         test_evf_typed_uids_and_delete();
         fprintf(stderr, "b1-kobj: %d checks, %d failures\n", s_checks, s_failures);
@@ -84267,6 +84540,7 @@ static int hle_selftest_main(int argc, char **argv) {
         test_vtimer_handler_registration_and_errors();
         test_vtimer_handler_runs_at_its_schedule_and_reschedules();
         test_vtimer_handler_catches_up_and_refuses_cancel_inside();
+        test_vtimer_delete_inside_a_handler_is_refused();
         test_vtimer_handler_return_below_100us_reschedules_100us_on();
         fprintf(stderr, "vtimer: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
@@ -84355,6 +84629,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_list_choice_parked_save_and_a_second_thread();
     test_umd_read_parks_its_thread_for_the_drives_time();
     test_ge_sync_ids_match_psp();
+    test_ge_wait_refused_with_dispatch_suspended();
     test_ge_enqueue_refuses_misaligned_addresses();
     test_ge_enqueue_busy_on_active_list();
     test_ge_enqueue_busy_uses_the_paused_resume_address();
@@ -84584,6 +84859,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_delay_thread_zero_loop_still_preempts_at_timeslice();
     test_delay_threadcb_zero_bounds_a_self_renotifying_callback();
     test_callback_check_pump_services_pending_in_slot_order();
+    test_callback_check_inside_a_callback_is_refused();
     test_callback_table_reuses_deleted_slots_in_creation_order();
     test_quit_request_notifies_registered_exit_callback();
     test_quit_stop_decision();
@@ -84642,6 +84918,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_vtimer_handler_registration_and_errors();
     test_vtimer_handler_runs_at_its_schedule_and_reschedules();
     test_vtimer_handler_catches_up_and_refuses_cancel_inside();
+    test_vtimer_delete_inside_a_handler_is_refused();
     test_vtimer_handler_return_below_100us_reschedules_100us_on();
     test_lwmutex_hardware_codes();
     test_trylock600_cells();
@@ -84677,6 +84954,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_evf_ordered_set();
     test_evf_create_and_refer();
     test_sync_waits_refuse_unwritable_timeout();
+    test_evf_zero_timeout_keeps_out_bits();
     test_sync_objects_past_the_old_table();
     test_evf_typed_uids_and_delete();
     test_wake_result_is_per_thread();
@@ -84744,6 +85022,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sas_envelope_curve_paths_and_refusals();
     test_sas_simple_adsr_psp_sas_002_pairs();
     test_sas_adsr_mode_psp_sas_002_table();
+    test_sas_adsr_mode_mask_minus_one();
     test_sas_adsr_psp_sas_002_curve_runs();
     test_sas_envelope_nonlinear_decay_keeps_ppsspp_rule();
     test_sas_mix_psp_sas_003_withmix_cells();
@@ -84885,6 +85164,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_psmf_rejected_stream_names_the_boundary();
     test_psmf_get_current_pts_after_stop_stops_by_name();
     test_psmf_start_reads_init_pts_from_the_third_argument();
+    test_psmf_silent_movie_and_missing_file();
     test_psmf_set_psmf_and_change_play_mode();
     test_flight_recorder_trace();
     test_flight_recorder_trigger_modes();

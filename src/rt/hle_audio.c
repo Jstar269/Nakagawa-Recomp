@@ -1738,6 +1738,8 @@ static uint32_t h_SasSetADSRmode(CpuState *s) {
     int32_t a = (int32_t)A3, d = (int32_t)stack_arg(s, 0);
     int32_t sustain = (int32_t)stack_arg(s, 1), r = (int32_t)stack_arg(s, 2);
     if (e) return e;
+    /* pspautotests tests/audio/sascore/setadsr: -1 means every phase. */
+    if (mask == 0xffffffffu) mask = SAS_ADSR_ALL;
     if (mask & ~SAS_ADSR_ALL) return SAS_ERROR_ADSR_MODE;
     /* The PSP ignores each value's top bit, then refuses a curve its phase cannot take
      * (sas_envelope.h); a refused call changes no curve. */

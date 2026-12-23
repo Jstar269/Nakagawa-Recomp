@@ -3315,8 +3315,10 @@ int sr_thread_dispatch_callback_uid(uint32_t thread_uid, CpuState *cpu,
     cb->notify_count = 0;
     cb->notify_arg = 0;
 
+    sched_current_callback_enter();
     uint32_t ret = sr_callback_dispatch_one(
         cpu, entry, (int)notify_count, notify_arg, common_arg, dispatch_from_host);
+    sched_current_callback_leave();
     ge_enqueue_trace_note_callback(cpu, uid, entry);
     /* Apply the auto-delete rule to the dispatched UID, not a slot: the body may have
      * deleted this callback and registered a replacement into the same slot. */

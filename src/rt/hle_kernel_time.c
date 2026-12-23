@@ -107,6 +107,8 @@ static uint32_t h_DeleteVTimer(CpuState *s) {
     /* a0=uid. The UID is never reissued (sr_alloc_uid), so a deleted UID stays unknown. */
     VTimer *t = vtimer_lookup(A0);
     if (!t) return VTIMER_BAD_ID;
+    /* pspautotests tests/threads/vtimers/interrupt: refused inside an interrupt handler. */
+    if (sched_servicing_interrupts()) return SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
     memset(t, 0, sizeof *t);
     return 0;
 }
