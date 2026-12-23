@@ -95,6 +95,9 @@ LEFT_ALONE = {
     # no window opens for a game the player started (#5083).
     "launcher-only routes": ("SR_DEBUG", "SR_GUEST_MEMORY_CHANNEL", "SR_HEADLESS_ACCEPT_PRESENTED_FRAMES",
                              "SR_VIDEO", "SR_WINDOW_REQUIRED"),
+    # One session a person asks to record (#4969), and the other recording modes it clears.
+    "session recording": ("SR_DETERMINISTIC_CLOCK", "SR_LOADSTATE", "SR_RECORD", "SR_RECORD_PLAYED",
+                          "SR_REPLAY", "SR_REPLAY_CHECKPOINT_EVERY", "SR_SAVESTATE_AT", "SR_SAVESTATE_DIR"),
 }
 
 # Fixed although the launcher never writes it: the runtime reads SR_GPU_SCALE before
