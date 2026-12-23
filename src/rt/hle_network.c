@@ -768,7 +768,7 @@ static struct {
     uint64_t request_due;    /* guest time its event is due */
     int scan_shown;          /* the thread has shown the scan's state 2 */
     uint8_t group[8];        /* the group asked for, then the group held */
-    int group_null;          /* that name was NULL */
+    int group_null;          /* that name was NULL or empty */
     uint8_t bssid[6];        /* resolved group BSSID */
     int online_active;       /* online transport attached for this Init session */
     int lobby_group;         /* the lobby was asked to put this console in a group and has not
@@ -1520,9 +1520,11 @@ static uint32_t h_NetAdhocctlGetState(CpuState *s) {
 
 /* A group name: at most 8 bytes, ended early by a NUL. NULL is accepted (adhocctl.expected:42);
  * upper-case letters and digits are (TESTGRP1, ABANDON, CTLINIT1 ...); '-', ' ' and '_' are
- * refused with INVALID_ARG (:43-45). Any other byte, and the empty name, are UNMEASURED. Returns
- * 0 when valid, 1 for INVALID_ARG, -1 for a stop. */
-static int adhocctl_check_group(const char *name, uint32_t addr, uint8_t out[8]) {
+ * refused with INVALID_ARG (:43-45). Offline, the empty name is accepted by Connect
+ * (PSP-HLE-ADHOCCTL-SWITCH-001 adhocsw-connect-empty, WLAN switch on: 0, then the CONNECT event,
+ * as for a name nobody hosts) and UNMEASURED for Create, as is any other byte. Returns 0 when
+ * valid, 1 for INVALID_ARG, -1 for a stop. */
+static int adhocctl_check_group(const char *name, uint32_t addr, int connect, uint8_t out[8]) {
     memset(out, 0, 8u);
     if (!addr) return 0;
     const int online = s_adhocctl.online_active || adhoc_online_mode();
@@ -1557,6 +1559,7 @@ static int adhocctl_check_group(const char *name, uint32_t addr, uint8_t out[8])
     }
     if (len == 0u) {
         if (online) return 1;
+        if (connect) return 0;
         hle_unmodelled_stop(name, "with an empty group name (UNMEASURED)");
         return -1;
     }
@@ -1586,7 +1589,7 @@ static uint32_t adhocctl_start(const char *name, int request, uint32_t group_add
     if (adhocctl_thread_lost(name, &lost)) return lost;
     uint8_t group[8];
     if (named) {
-        const int bad = adhocctl_check_group(name, group_addr, group);
+        const int bad = adhocctl_check_group(name, group_addr, request == ADHOCCTL_REQ_CONNECT, group);
         if (bad < 0) return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
         if (bad && s_adhocctl.request != ADHOCCTL_REQ_NONE)
             return hle_unmodelled_stop(name, "with an invalid group name while a request is in flight "
@@ -1605,7 +1608,7 @@ static uint32_t adhocctl_start(const char *name, int request, uint32_t group_add
     }
     if (named) {
         memcpy(s_adhocctl.group, group, sizeof(group));
-        s_adhocctl.group_null = group_addr == 0u;
+        s_adhocctl.group_null = group[0] == 0u;
     }
 #ifndef __3DS__
     if (s_adhocctl.online_active && s_adhoc_active_transport && s_adhoc_active_transport->ops) {
@@ -1746,7 +1749,7 @@ int hle_net_netconf_adhoc_step(int action, uint32_t group_addr, int *phase, uint
         return HLE_NETCONF_ADHOC_FAILED;
     }
     uint8_t group[8];
-    const int bad = adhocctl_check_group(name, group_addr, group);
+    const int bad = adhocctl_check_group(name, group_addr, action != HLE_NETCONF_ADHOC_CREATE, group);
     if (bad) {
         *error = bad < 0 ? HLE_KERNEL_ERROR_NOT_IMPLEMENTED : ADHOCCTL_ERROR_INVALID_ARG;
         return HLE_NETCONF_ADHOC_FAILED;
@@ -1816,7 +1819,7 @@ static uint32_t h_NetAdhocctlGetParameter(CpuState *s) {
     if (!adhocctl_query_settled("sceNetAdhocctlGetParameter")) return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
     if (s_adhocctl.state != 1) return ADHOCCTL_ERROR_DISCONNECTED;
     if (s_adhocctl.group_null)
-        return hle_unmodelled_stop("sceNetAdhocctlGetParameter", "in a group created with a NULL "
+        return hle_unmodelled_stop("sceNetAdhocctlGetParameter", "in a group with a NULL or empty "
                                    "name (UNMEASURED)");
     if (!A0 || !sr_guest_span_writable(A0, 146u))
         return hle_unmodelled_stop("sceNetAdhocctlGetParameter", "with output 0x%08x (UNMEASURED)", A0);

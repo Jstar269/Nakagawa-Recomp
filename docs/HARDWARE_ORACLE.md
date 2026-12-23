@@ -4544,7 +4544,7 @@ not expected PSP values.
 | `hle-utility-attended-netconf` | `PSP-HLE-UTILITY-DIALOG-003` | `NOT_RUN` | Built #1386 ATTENDED netconf run (case 189): the netconf dialog alone, dismissed by hand by a person at the console within a 90-second window, so the sequence can reach FINISHED and ShutdownStart is made there; no hardware result is claimed. Game context, WLAN switch on, one launch per boot; a dialog still up at the window's end needs a power cycle. |
 | `hle-utility-attended-sharing` | `PSP-HLE-UTILITY-DIALOG-004` | `NOT_RUN` | Built #1386 ATTENDED game sharing run (case 190), dismissed by hand as for case 189; no hardware result is claimed. Game context, WLAN switch on (the dialog starts the ad hoc radio on its own), one launch per boot. |
 | `hle-utility-attended-gamedata` | `PSP-HLE-UTILITY-DIALOG-005` | `NOT_RUN` | Built #1386 ATTENDED gamedata install run (case 191), after case 161's precheck and with its cleanup, dismissed by hand as for case 189; no hardware result is claimed. Game context, no UMD, one launch per boot. |
-| `hle-adhocctl-switch` | `PSP-HLE-ADHOCCTL-SWITCH-001` | `MEASURED` (WLAN OFF, `bfbfc20d63b1`) | #4084, case 204. See the [WLAN-off measurement](#psp-hle-adhocctl-switch-001-wlan-off-measurement) for the exact calls and return codes. Each switch position uses a separate boot. |
+| `hle-adhocctl-switch` | `PSP-HLE-ADHOCCTL-SWITCH-001` | `MEASURED` (WLAN off, `bfbfc20d63b1`; WLAN on, 2026-12-23, boot 354, `da2d039ac`) | #4084, case 204. See the [WLAN-off measurement](#psp-hle-adhocctl-switch-001-wlan-off-measurement) for the exact calls and return codes and the [WLAN-on measurement](#psp-hle-adhocctl-switch-001-wlan-on-measurement) for the events. Each switch position uses a separate boot. |
 | `hle-io-seek` | `PSP-HLE-IO-SEEK-001` | `MEASURED` (2026-11-08, PSP-3000, boot 156, `59520eb0`; 30 records) | #1380: flash0 seeks (64- and 32-bit), sceIoIoctl file commands, and writes on read-only descriptors. |
 | `hle-io-seek-edges` | `PSP-HLE-IO-SEEK-002` | `MEASURED` (2026-11-11, PSP-3000, boot 192, `1a5157e37`; 24 records) | #1380: flash0 SEEK_CUR and past-0x100000000 seeks, and Memory Stick open-flag and async-write cells on a probe-owned file. |
 | `hle-io-open-cells` | `PSP-HLE-IO-OPEN-001` | `MEASURED` (2026-12-22, PSP-3000, boots 335, 337 and 339, `f9cb9ff68` and `cd8d0a20f`; 83 records, three runs with the same results) | #2811: `ms0:` and `fatms0:` open flags, seeks past 4 GiB off `flash0:`, `sceIoIoctl` forms, async writes on read-only descriptors, and `flash0:` async seeks and other fonts. |
@@ -4619,6 +4619,29 @@ including calls that returned a PSP error.
 | `adhocsw-term` | DelHandler, AdhocctlTerm, AdhocTerm, NetTerm and both unloads returned `0`. |
 | `adhocsw-watchdog` | Both thread-end waits returned `0`. |
 | `hle-adhocctl-switch-done` | PASS. |
+
+### PSP-HLE-ADHOCCTL-SWITCH-001 WLAN-on measurement
+
+On 2026-12-23 (UTC), case 204 ran once on the same PSP-3000 (system software 6.61, boot 354, XMB context) with the
+WLAN switch on, built from `da2d039ac` (main), after the `transport-write` preflight. The run is acceptance-eligible:
+15 PASS rows, the done record and COMPLETE PASS, and the console was idle afterwards. Both switch reads and both
+power reads returned `1`. Nobody else was in range.
+
+Every call returned what the WLAN-off table above gives, the `0x80410B08` of the empty-name Connect before ad hoc
+Init included. What differs is the state and the events. Each request got one handler event, with error `0`:
+
+| Probe row | Event | Milliseconds after the call | GetState then |
+| --- | --- | --- | --- |
+| `adhocsw-create` | 1 (connected) | 1,076 | 1 |
+| `adhocsw-connect`, named | 1 (connected) | 3,568 | 1 |
+| `adhocsw-connect-empty` | 1 (connected) | 4,042 | 1 |
+| `adhocsw-create-leave`, `adhocsw-connect-leave`, `adhocsw-connect-empty-leave` | 2 (disconnected) | 104, 104 and 105 | 0 |
+| `adhocsw-scan` | 3 (scan done) | 982 | 0 |
+
+So a Connect with an empty name does what a Connect to a group nobody hosts does (#4084), and the runtime models it
+so. Not measured: a Create with an empty name, and what `sceNetAdhocctlGetParameter` answers in that group. With the
+WLAN switch off, an earlier capture (boot 315, `e8f144a2e`) shows event 0 (error) with `0x80410B03` at once after each
+Create, Connect and Scan, and the state staying 0; the runtime does not model that switch position.
 
 ### PSP-HLE-UTILITY-DIALOG-001 captures 2026-11-12
 

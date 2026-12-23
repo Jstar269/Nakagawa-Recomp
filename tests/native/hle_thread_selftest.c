@@ -12987,6 +12987,21 @@ static void adh_main_fn(CpuState *cpu) {
     adh_expect_request(cpu, "adhocctl Disconnect from TESTGRP3", ADH_NID_DISCONNECT, 0u,
                        ADH_DISCONNECT_US, 1u, 1u, 2, 0u);
 
+    /* Connect with an empty name does the same (#4084: PSP-HLE-ADHOCCTL-SWITCH-001
+     * adhocsw-connect-empty and -leave, WLAN switch on). What GetParameter answers in that group,
+     * and Create with an empty name, are UNMEASURED stops. */
+    adh_expect_request(cpu, "adhocctl Connect() with an empty name", ADH_NID_CONNECT, adh_name(4, ""),
+                       ADH_CONNECT_US, 0u, 0u, 1, 1u);
+    const uint32_t empty_stops = sr_hle_test_unmodelled_stops();
+    expect(adh(ADH_NID_GET_PARAM, ADH_PARAM, 0u, 0u) == ADH_STOPPED &&
+           sr_hle_test_unmodelled_stops() == empty_stops + 1u,
+           "adhocctl GetParameter in a group with an empty name is an UNMEASURED stop");
+    adh_expect_request(cpu, "adhocctl Disconnect after an empty name", ADH_NID_DISCONNECT, 0u,
+                       ADH_DISCONNECT_US, 1u, 1u, 2, 0u);
+    expect(adh(ADH_NID_CREATE, adh_name(4, ""), 0u, 0u) == ADH_STOPPED && adh_state() == 0u &&
+           sr_hle_test_unmodelled_stops() == empty_stops + 2u,
+           "adhocctl: a Create with an empty name is an UNMEASURED stop, and nothing starts");
+
     /* BUSY while a Create is in flight, and the Create still completes (ctlinit.expected:24, 29;
      * abandon.expected:6, 30). */
     n = s_adh_events;
