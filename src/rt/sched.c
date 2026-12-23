@@ -452,6 +452,7 @@ static int      s_servicing_interrupts;
 static SrCoro  *s_sched_coro = NULL;
 CpuState *s_cpu = NULL;
 static SrSchedThreadExitHook s_thread_exit_hook;
+static SrSchedWaitExpiredHook s_wait_expired_hook;
 /* Read by tools/mem_debug.py: a live debugger refuses CpuState access unless the
  * attached image reports the ABI it was compiled against. */
 const uint32_t sr_cpustate_abi_version __attribute__((used)) = SR_CPUSTATE_ABI_VERSION;
@@ -1046,6 +1047,10 @@ void sched_request_guest_reset(void) {
 
 void sched_set_thread_exit_hook(SrSchedThreadExitHook hook) {
     s_thread_exit_hook = hook;
+}
+
+void sched_set_wait_expired_hook(SrSchedWaitExpiredHook hook) {
+    s_wait_expired_hook = hook;
 }
 
 int sched_thread_set_gp(uint32_t uid, uint32_t gp) {
@@ -3968,27 +3973,39 @@ static void sched_transfer_window_step(void) {
  * step of thread selection: sched_preempt() has to see it too, or an expired thread with a
  * numerically stronger priority sits behind a running weaker one until that thread happens
  * to yield or block (#70 slice C). Idempotent, and deliberately state-only: it decides
- * nothing about who runs next, it only restores the truth about who is runnable. */
+ * nothing about who runs next, it only restores the truth about who is runnable.
+ *
+ * Several waits can have expired since the last look. Each ends at its own deadline, so they
+ * are taken in that order: when the first one's end lets a thread queued behind it have the
+ * object (s_wait_expired_hook), that thread is served even if its own deadline has passed too. */
 static void sched_promote_expired_waits(void) {
-    for (int i = 0; i < s_ntcb; i++) {
-        if (i == s_hold_expiry) continue;   /* until the next pick (sched_delay_current_dispatching) */
-        if ((s_tcb[i].state == TH_WAIT_DELAY || s_tcb[i].state == TH_WAIT_OBJ) &&
-            /* An infinite wait has no deadline and can only be released by a
-             * signal. Without this guard a virtual clock that reached the
-             * sentinel would "expire" every untimed wait at once -- a thread
-             * parked in a display wait could resume having been delivered no
-             * VBLANK at all. The clock must never satisfy a wait nothing
-             * signalled. */
-            s_tcb[i].wake != SCHED_WAIT_FOREVER &&
-            s_vtime_us >= s_tcb[i].wake) {
-            sched_wait_record_wake(&s_tcb[i], 0, 0u);
-            s_tcb[i].wake_cause = SCHED_WAKE_TIMEOUT;
-            s_tcb[i].state = TH_READY;   /* delay expired, or a timed wait timed out */
-            SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_SCHED, SR_FLIGHT_KIND_SCHED_WAKE, s_tcb[i].uid, s_tcb[i].uid, s_tcb[i].wait_obj, 1u);
-#ifdef SR_SCHED_LIVENESS_TEST
-            sched_liveness_record_wake(s_tcb[i].wait_obj, 1u);
-#endif
+    for (;;) {
+        int next = -1;
+        for (int i = 0; i < s_ntcb; i++) {
+            if (i == s_hold_expiry) continue;   /* until the next pick (sched_delay_current_dispatching) */
+            if ((s_tcb[i].state == TH_WAIT_DELAY || s_tcb[i].state == TH_WAIT_OBJ) &&
+                /* An infinite wait has no deadline and can only be released by a
+                 * signal. Without this guard a virtual clock that reached the
+                 * sentinel would "expire" every untimed wait at once -- a thread
+                 * parked in a display wait could resume having been delivered no
+                 * VBLANK at all. The clock must never satisfy a wait nothing
+                 * signalled. */
+                s_tcb[i].wake != SCHED_WAIT_FOREVER &&
+                s_vtime_us >= s_tcb[i].wake &&
+                (next < 0 || s_tcb[i].wake < s_tcb[next].wake))
+                next = i;
         }
+        if (next < 0) return;
+        TCB *t = &s_tcb[next];
+        const uint32_t object = t->state == TH_WAIT_OBJ ? t->wait_obj : 0u;
+        sched_wait_record_wake(t, 0, 0u);
+        t->wake_cause = SCHED_WAKE_TIMEOUT;
+        t->state = TH_READY;   /* delay expired, or a timed wait timed out */
+        SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_SCHED, SR_FLIGHT_KIND_SCHED_WAKE, t->uid, t->uid, t->wait_obj, 1u);
+#ifdef SR_SCHED_LIVENESS_TEST
+        sched_liveness_record_wake(t->wait_obj, 1u);
+#endif
+        if (object && s_wait_expired_hook) s_wait_expired_hook(object);
     }
 }
 

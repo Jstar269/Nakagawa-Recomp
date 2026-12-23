@@ -803,6 +803,8 @@ static uint32_t h_ReleaseWaitThread(CpuState *s) {
     uint32_t uid = A0;
     uint32_t self = sched_current_uid();
     if (uid == 0u || uid == self) return 0x80020197u;
+    SrThreadRunStatus released;
+    const int known = sched_thread_run_status(uid, &released) == 0;
     if (!sched_wake_one_object_waiter_with_result(uid, SCE_KERNEL_ERROR_WAIT_RELEASE)) {
         if (sched_release_thread_delay(uid, SCE_KERNEL_ERROR_WAIT_RELEASE)) {
             if (!s_release_delay_noted) {
@@ -833,6 +835,7 @@ static uint32_t h_ReleaseWaitThread(CpuState *s) {
                                    "of live thread 0x%x that is not waiting (status 0x%x) "
                                    "is not measured", uid, info.status);
     }
+    if (known) sr_hle_sema_waiter_left(released.waitId);   /* a thread queued behind it may fit */
     sched_preempt();
     return 0;
 }

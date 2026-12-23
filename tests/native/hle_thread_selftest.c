@@ -60013,6 +60013,119 @@ static void test_sema_signal_hands_count_in_service_order(void) {
     svc_sema_case(0x000u, 2, 1, 1, "FIFO semaphore, first need too large");
 }
 
+/* ---- A FIFO semaphore's queue: signal counts its waiters, arrivals wait their turn ---
+ * PSP-recorded (pspautotests at 49ed32c). tests/threads/semaphores/signal.expected: with count 0,
+ * maximum 1 and one waiter, "Same + 2" answers 0 and wakes it, where "Basic +2" and "Other + 1"
+ * without one are 0x800201AE. tests/threads/semaphores/fifo.expected: count 1, thread 1 waits for
+ * 5 and then thread 2 for 1; thread 2 gets its count when thread 1's 200 us wait times out.
+ * Thread 1's timeout, release and termination all let thread 2 go; only the timeout is recorded.
+ * MUTANT: drop the waiter count in h_SignalSema -- the signal of 2 is refused. MUTANT: drop
+ * sema_waiting_ahead in the wait loop -- thread 2 takes the count at once. MUTANT: drop the
+ * scheduler's expiry hook, or the release or termination call -- thread 2 stays blocked. */
+#define SFQ_TIMEOUT_1 FIXTURE_LOW_RAM(0x00244f10u)
+#define SFQ_TIMEOUT_2 FIXTURE_LOW_RAM(0x00244f14u)
+static void test_sema_signal_counts_waiting_threads(void) {
+    TCB *self = wsv_begin();
+    uint32_t sema = wsv_create(0, 1);
+    b1_expect(wsv_wait(NID_WSV_SIGNAL_SEMA, sema, 2u, 0u), 0x800201aeu, "sema signal: Basic +2");
+    RvCall c = { NID_CNW_WAIT_SEMA, { sema, 1u, 0u, 0u }, 0u, 0 };
+    TCB *w = rv_spawn(&c, 0x1f0u, 40);
+    b1_expect(wsv_wait(NID_WSV_SIGNAL_SEMA, sema, 3u, 0u), 0x800201aeu,
+              "sema signal: past the room one waiter makes");
+    expect(w->state == TH_WAIT_OBJ && wsv_count(sema) == 0,
+           "sema signal: a refused signal wakes nobody and leaves the count");
+    b1_expect(wsv_wait(NID_WSV_SIGNAL_SEMA, sema, 2u, 0u), 0u, "sema signal: Same + 2");
+    expect(w->state == TH_READY && wsv_count(sema) == 1,
+           "sema signal: the waiter is woken and the count stays at the maximum");
+    rv_resume(w);
+    expect(c.returned && c.ret == 0u, "sema signal: the woken waiter returns 0");
+    b1_expect(wsv_wait(NID_WSV_SIGNAL_SEMA, sema, 1u, 0u), 0x800201aeu, "sema signal: Other + 1");
+    rv_end(w);
+    wsv_delete(sema);
+    (void)self;
+    s_cur = -1;
+}
+static void test_sema_fifo_arrivals_wait_their_turn(void) {
+    /* How thread 1 leaves: its timeout, ReleaseWaitThread, TerminateThread, both waits past
+     * their deadlines at one scheduler look, or a signal that gives it its count. */
+    static const char *const how[] = { "timeout", "release", "termination", "late timeout", "signal" };
+    for (int cb = 0; cb <= 1; cb++) for (int leave = 0; leave < 5; leave++) {
+        char msg[200];
+        TCB *self = wsv_begin();
+        const uint32_t nid = cb ? NID_CNW_WAIT_SEMA_CB : NID_CNW_WAIT_SEMA;
+        const uint32_t sema = wsv_create(1, 10);
+        MEM_W32(SFQ_TIMEOUT_1, 200u);
+        MEM_W32(SFQ_TIMEOUT_2, 1000u);
+        RvCall c1 = { nid, { sema, 5u, SFQ_TIMEOUT_1, 0u }, 0u, 0 };
+        RvCall c2 = { nid, { sema, 1u, SFQ_TIMEOUT_2, 0u }, 0u, 0 };
+        TCB *t1 = rv_spawn(&c1, 0x1f1u, 33);
+        TCB *t2 = rv_spawn(&c2, 0x1f2u, 33);
+#define SFQ_SAY(what) (snprintf(msg, sizeof msg, "sema FIFO (%s, %s): %s", cb ? "CB" : "plain", how[leave], what), msg)
+        expect(t1->state == TH_WAIT_OBJ && !c2.returned && t2->state == TH_WAIT_OBJ &&
+                   wsv_count(sema) == 1, SFQ_SAY("the second thread queues behind the first"));
+        expect(wsv_wait(0x58b1f937u, sema, 1u, 0u) == 0x800201adu && wsv_count(sema) == 1,
+               SFQ_SAY("a poll does not pass the waiting threads (PPSSPP-derived)"));
+        if (leave == 0 || leave == 3) {
+            s_vtime_us += leave ? 1500u : 300u;
+            sched_promote_expired_waits();
+        } else if (leave == 1) {
+            b1_expect(b1_call(0x2c34e053u, t1->uid, 0u, 0u, 0u), 0u, "sema FIFO: ReleaseWaitThread");
+        } else if (leave == 2) {
+            b1_expect(b1_call(NID_SCE_KERNEL_TERMINATE_THREAD, t1->uid, 0u, 0u, 0u), 0u,
+                      "sema FIFO: TerminateThread");
+        } else {
+            b1_expect(wsv_wait(NID_WSV_SIGNAL_SEMA, sema, 5u, 0u), 0u, "sema FIFO: SignalSema");
+        }
+        expect(t2->state == TH_READY && wsv_count(sema) == 0,
+               SFQ_SAY("the second thread is served before the first one runs"));
+        if (leave != 2) {
+            rv_resume(t1);
+            expect(c1.returned && c1.ret == (leave == 4 ? 0u : leave == 1 ? 0x800201aau : 0x800201a8u),
+                   SFQ_SAY("the first thread's result"));
+        }
+        rv_resume(t2);
+        expect(c2.returned && c2.ret == 0u && wsv_count(sema) == 0,
+               SFQ_SAY("the second thread returns 0"));
+        b1_expect(wsv_wait(NID_WSV_SIGNAL_SEMA, sema, 1u, 0u), 0u, "sema FIFO: signal, nobody waits");
+        b1_expect(wsv_wait(0x58b1f937u, sema, 1u, 0u), 0u, "sema FIFO: poll, nobody waits");
+#undef SFQ_SAY
+        rv_end(t1); rv_end(t2);
+        wsv_delete(sema);
+        (void)self;
+        s_cur = -1;
+    }
+}
+/* A WaitSemaCB that wakes for its callbacks and waits again keeps its place in the queue.
+ * MUTANT: give a new place at every block -- the later thread is ahead and gets the count. */
+static void test_sema_fifo_callback_keeps_the_place(void) {
+    TCB *self = wsv_begin();
+    sr_test_register_guest_fn(RV_CB_ENTRY, rv_cb_count_fn);
+    s_rv_cb_calls = 0;
+    const uint32_t sema = wsv_create(0, 1);
+    RvCall c1 = { NID_CNW_WAIT_SEMA_CB, { sema, 1u, 0u, 0u }, 0u, 0 }, c2 = c1;
+    TCB *t1 = rv_spawn(&c1, 0x1f1u, 33);
+    TCB *t2 = rv_spawn(&c2, 0x1f2u, 33);
+    const uint32_t cb = rv_make_pending_callback(t1);
+    expect(t1->state == TH_READY, "sema FIFO: the callback readies its waiting thread");
+    rv_resume(t1);
+    expect(s_rv_cb_calls == 1u && !c1.returned && t1->state == TH_WAIT_OBJ,
+           "sema FIFO: the thread ran its callback and waits again");
+    b1_expect(wsv_wait(NID_WSV_SIGNAL_SEMA, sema, 1u, 0u), 0u, "sema FIFO: signal after a callback");
+    expect(t1->state == TH_READY && t2->state == TH_WAIT_OBJ,
+           "sema FIFO: the thread that waited first is served first after its callback");
+    rv_resume(t1);
+    b1_expect(wsv_wait(NID_WSV_SIGNAL_SEMA, sema, 1u, 0u), 0u, "sema FIFO: second signal");
+    rv_resume(t2);
+    expect(c1.returned && c1.ret == 0u && c2.returned && c2.ret == 0u,
+           "sema FIFO: both threads get their count");
+    (void)b1_call(NID_RV_DELETE_CALLBACK, cb, 0u, 0u, 0u);
+    rv_end(t1); rv_end(t2);
+    wsv_delete(sema);
+    sr_test_guest_fn_reset();
+    (void)self;
+    s_cur = -1;
+}
+
 static void test_hle_liveness_event_handoff(void) {
     reset_fixture();
     sr_hle_init();
@@ -84762,6 +84875,9 @@ static int hle_selftest_main(int argc, char **argv) {
     test_expired_timed_object_waits_enter_strict_priority();
     test_hle_liveness_sema_handoff();
     test_sema_signal_hands_count_in_service_order();
+    test_sema_signal_counts_waiting_threads();
+    test_sema_fifo_arrivals_wait_their_turn();
+    test_sema_fifo_callback_keeps_the_place();
     test_hle_liveness_event_handoff();
     test_hle_liveness_callback_reblock();
     test_hle_liveness_timeout_cancel_delete();

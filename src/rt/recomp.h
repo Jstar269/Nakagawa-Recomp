@@ -3048,6 +3048,10 @@ int      sched_thread_set_gp(uint32_t uid, uint32_t gp);
 int      sched_module_range_busy(uint32_t start, uint32_t end, uint32_t ignored_uid);
 typedef void (*SrSchedThreadExitHook)(uint32_t uid);
 void     sched_set_thread_exit_hook(SrSchedThreadExitHook hook);
+/* Called when a timed object wait expires, with the object's uid, before any thread runs: a
+ * thread queued behind the expired one may be served now. It readies threads, never switches. */
+typedef void (*SrSchedWaitExpiredHook)(uint32_t object);
+void     sched_set_wait_expired_hook(SrSchedWaitExpiredHook hook);
 /* Watchdog thread-dump detail: hle.c names the kernel object an object wait is on (returns
  * 0 when no object has the uid) and the NID of an import; sr_syscall reports each import's
  * return on the current thread. */

@@ -1321,6 +1321,10 @@ static uint32_t h_DeleteSema(CpuState *s) {
  * waiter runs sees the count already taken. Waiters are served in arrival order, or by
  * current priority (arrival order among equals) when the semaphore has attr 0x100; a
  * waiter whose need does not fit is passed over and the next one is tried.
+ * Between signals a FIFO semaphore's queue is strict (pspautotests
+ * tests/threads/semaphores/fifo.expected, PSP-recorded): a thread that arrives while
+ * others wait queues behind them even when its own need fits the count, and is served
+ * once those ahead of it have left (sema_waiting_ahead, sema_serve_head).
  * PPSSPP-derived, not PSP-measured: hrydgard/ppsspp 0697e8bd6f488b891a17e275b3eb5cd5815c96d7,
  * Core/HLE/sceKernelSemaphore.cpp, sceKernelSignalSema and __KernelUnlockSemaForThread.
  * A record is used only while its thread is still blocked on that semaphore
@@ -1345,12 +1349,15 @@ static void sema_waiter_end(void) {
     for (int i = 0; i < SEMA_WAITER_MAX; i++)
         if (s_sema_waiters[i].active && s_sema_waiters[i].thread == self) s_sema_waiters[i].active = 0;
 }
-static void sema_waiter_begin(uint32_t sema, int need) {
+/* *order is the call's place in the queue: 0 before its first block, which gives it one. A
+ * WaitSemaCB that blocks again after its callbacks keeps its place. */
+static void sema_waiter_begin(uint32_t sema, int need, uint64_t *order) {
     sema_waiter_end();
+    if (!*order) *order = ++s_sema_wait_order;
     for (int pass = 0; pass < 2; pass++) {
         for (int i = 0; i < SEMA_WAITER_MAX; i++)
             if (!s_sema_waiters[i].active) {
-                s_sema_waiters[i] = (SemaWaiter){sema, sched_current_uid(), need, ++s_sema_wait_order, 1};
+                s_sema_waiters[i] = (SemaWaiter){sema, sched_current_uid(), need, *order, 1};
                 return;
             }
         for (int i = 0; i < SEMA_WAITER_MAX; i++)
@@ -1359,8 +1366,26 @@ static void sema_waiter_begin(uint32_t sema, int need) {
     fprintf(stderr, "HLE: semaphore waiter table full; uid=0x%x thread=0x%x not recorded\n",
             sema, sched_current_uid());
 }
-/* Hand m's count to its live waiters in service order. Returns 1 when one was readied. */
-static int sema_hand_over(Sync *m) {
+static int sema_live_waiters(uint32_t sema) {
+    int n = 0;
+    for (int i = 0; i < SEMA_WAITER_MAX; i++)
+        n += s_sema_waiters[i].sema == sema && sema_waiter_live(&s_sema_waiters[i]);
+    return n;
+}
+/* Whether a thread waits on the FIFO semaphore m ahead of the call whose place is `order` (0:
+ * it has none yet, so everyone who waits is ahead). A priority semaphore (attr 0x100) is not
+ * recorded and keeps the count alone as its test. */
+static int sema_waiting_ahead(const Sync *m, uint64_t order) {
+    if (m->attr & PSP_SEMA_ATTR_PRIORITY) return 0;
+    for (int i = 0; i < SEMA_WAITER_MAX; i++) {
+        const SemaWaiter *w = &s_sema_waiters[i];
+        if (w->sema == m->uid && (!order || w->order < order) && sema_waiter_live(w)) return 1;
+    }
+    return 0;
+}
+/* Hand m's count to its live waiters in service order. A waiter whose need does not fit is
+ * passed over, or, with stop_at_first, ends the service. Returns 1 when one was readied. */
+static int sema_hand_over(Sync *m, int stop_at_first) {
     int order[SEMA_WAITER_MAX];
     uint32_t pri[SEMA_WAITER_MAX];
     int n = 0;
@@ -1388,7 +1413,10 @@ static int sema_hand_over(Sync *m) {
     int woke = 0;
     for (int k = 0; k < n && m->count > 0; k++) {
         SemaWaiter *w = &s_sema_waiters[order[k]];
-        if (w->need > m->count) continue;
+        if (w->need > m->count) {
+            if (stop_at_first) break;
+            continue;
+        }
         m->count -= w->need;
         w->active = 0;
         if (!s_sema_handoff_noted) {
@@ -1399,6 +1427,28 @@ static int sema_hand_over(Sync *m) {
         woke |= sched_wake_one_object_waiter_with_result(w->thread, 0u);
     }
     return woke;
+}
+/* A waiter has left semaphore `sema` without its count (timeout, release or termination), so a
+ * thread queued behind it may fit now: fifo.expected gives the second thread its count when the
+ * first one's wait times out. The queue is served up to the first thread that must still wait.
+ * Returns 1 when one was readied; never preempts, since the scheduler calls it too. */
+static int sema_serve_head(uint32_t sema) {
+    Sync *m = sync_find(sema, SYNC_KIND_SEMA);
+    if (!m || m->count <= 0 || (m->attr & PSP_SEMA_ATTR_PRIORITY)) return 0;
+    return sema_hand_over(m, 1);
+}
+void sr_hle_sema_waiter_left(uint32_t object) { (void)sema_serve_head(object); }
+void sr_hle_sema_release_thread(uint32_t thread_uid) {
+    for (int i = 0; i < SEMA_WAITER_MAX; i++) {
+        if (!s_sema_waiters[i].active || s_sema_waiters[i].thread != thread_uid) continue;
+        s_sema_waiters[i].active = 0;
+        (void)sema_serve_head(s_sema_waiters[i].sema);
+    }
+}
+/* The caller's own wait ended with an error: the same, from its call. */
+static uint32_t sema_wait_left(uint32_t sema, uint32_t result) {
+    if (sema_serve_head(sema)) sched_preempt();
+    return result;
 }
 
 /* Entry contract shared by sceKernelWaitSema and sceKernelWaitSemaCB.
@@ -1520,7 +1570,8 @@ static uint32_t h_WaitSema(CpuState *s) {
      * resumes after the deadline times out instead of starting a fresh full wait. */
     uint64_t wait_end = 0;
     int wait_end_set = 0;
-    while (m->count < need) {
+    uint64_t order = 0;
+    while (m->count < need || sema_waiting_ahead(m, order)) {
         /* Measured (PSP-B3-01): ReferThreadStatus reports sema waits as
          * waitType 3 with waitId = the semaphore UID. */
         sched_set_current_wait_kind(3);
@@ -1536,10 +1587,10 @@ static uint32_t h_WaitSema(CpuState *s) {
                 usec = now >= wait_end ? 0u : (uint32_t)(wait_end - now);
                 if (usec == 0u) {
                     MEM_W32(toptr, 0u);
-                    return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
+                    return sema_wait_left(uid, SCE_KERNEL_ERROR_WAIT_TIMEOUT);
                 }
             }
-            sema_waiter_begin(uid, need);
+            sema_waiter_begin(uid, need, &order);
             const int timed_out = sched_block_on_timeout(uid, usec);
             sema_waiter_end();
             if (timed_out) {
@@ -1547,10 +1598,10 @@ static uint32_t h_WaitSema(CpuState *s) {
                  * remaining time (0 at the deadline) to *timeout and answers
                  * WAIT_TIMEOUT. */
                 MEM_W32(toptr, 0u);
-                return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
+                return sema_wait_left(uid, SCE_KERNEL_ERROR_WAIT_TIMEOUT);
             }
         } else {
-            sema_waiter_begin(uid, need);
+            sema_waiter_begin(uid, need, &order);
             sched_block_on(uid);
             sema_waiter_end();
         }
@@ -1562,7 +1613,7 @@ static uint32_t h_WaitSema(CpuState *s) {
             uint32_t woken = 0;
             if (sched_take_wake_result(&woken)) {
                 if (woken == 0u) sema_write_timeout_left(toptr, wait_end_set, wait_end);
-                return woken;
+                return woken ? sema_wait_left(uid, woken) : 0u;
             }
         }
         /* Gone without a wake result: sema_wait_gone above (PPSSPP-derived). */
@@ -1587,6 +1638,7 @@ static uint32_t h_WaitSemaCB(CpuState *s) {
     uint64_t start = sched_vtime_us();
     uint64_t end = start + (toptr ? MEM_R32(toptr) : 0);
     int blocked = 0;
+    uint64_t order = 0;
 
     /* A pending callback runs first even when the count is there already: pspautotests
      * tests/threads/callbacks/afterwait.expected, "sceKernelWaitSemaCB (available)"
@@ -1594,10 +1646,11 @@ static uint32_t h_WaitSemaCB(CpuState *s) {
     if (sr_thread_has_pending_callbacks(sched_current_uid())) {
         sr_thread_dispatch_callbacks();
         m = sync_find(uid, SYNC_KIND_SEMA); if (!m) return sema_wait_gone(uid, "sceKernelWaitSemaCB");
-        if (m->count < need && !sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+        if ((m->count < need || sema_waiting_ahead(m, order)) && !sched_wait_permitted())
+            return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
         sched_vtime_refresh();
     }
-    while (m->count < need) {
+    while (m->count < need || sema_waiting_ahead(m, order)) {
         if (sr_thread_has_pending_callbacks(sched_current_uid())) {
             sr_thread_dispatch_callbacks();
             m = sync_find(uid, SYNC_KIND_SEMA); if (!m) return sema_wait_gone(uid, "sceKernelWaitSemaCB");
@@ -1610,14 +1663,14 @@ static uint32_t h_WaitSemaCB(CpuState *s) {
                 /* Measured (PSP-B2-01): the expired wait reports its
                  * remaining timeout (0), it does not leave the caller's word. */
                 MEM_W32(toptr, 0u);
-                return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
+                return sema_wait_left(uid, SCE_KERNEL_ERROR_WAIT_TIMEOUT);
             }
             uint32_t remaining = (uint32_t)(end - sched_vtime_us());
             MEM_W32(toptr, remaining);
             sched_set_current_cb_wait(1);
             /* Measured (PSP-B3-01): sema CB waits report waitType 3. */
             sched_set_current_wait_kind(3);
-            sema_waiter_begin(uid, need);
+            sema_waiter_begin(uid, need, &order);
             blocked = 1;
             int timed_out = sched_block_on_timeout(uid, remaining);
             sema_waiter_end();
@@ -1626,12 +1679,12 @@ static uint32_t h_WaitSemaCB(CpuState *s) {
                 /* Measured (PSP-B2-01): same remaining-0 contract after
                  * a real timed block. */
                 MEM_W32(toptr, 0u);
-                return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
+                return sema_wait_left(uid, SCE_KERNEL_ERROR_WAIT_TIMEOUT);
             }
         } else {
             sched_set_current_cb_wait(1);
             sched_set_current_wait_kind(3);
-            sema_waiter_begin(uid, need);
+            sema_waiter_begin(uid, need, &order);
             sched_block_on(uid);
             sema_waiter_end();
             sched_set_current_cb_wait(0);
@@ -1643,7 +1696,7 @@ static uint32_t h_WaitSemaCB(CpuState *s) {
             uint32_t woken = 0;
             if (sched_take_wake_result(&woken)) {
                 if (woken == 0u) sema_write_timeout_left(toptr, blocked, end);
-                return woken;
+                return woken ? sema_wait_left(uid, woken) : 0u;
             }
         }
         m = sync_find(uid, SYNC_KIND_SEMA); if (!m) return sema_wait_gone(uid, "sceKernelWaitSemaCB");
@@ -1660,16 +1713,22 @@ static uint32_t h_SignalSema(CpuState *s) {
     int signals = (int)A1;
     int64_t new_count = (int64_t)m->count + signals;
     /* Measured (PSP-B1-01): an overflow past maxCount rejects with
-     * 800201AE and leaves the count unchanged; it does not cap. */
-    if (new_count > m->maxc) return 0x800201aeu;
+     * 800201AE and leaves the count unchanged; it does not cap. Each waiting thread makes
+     * room for one more: pspautotests tests/threads/semaphores/signal.expected, "Same + 2"
+     * (PSP-recorded), signals 2 on count 0, maximum 1 with one thread waiting for 1, answers 0
+     * and wakes it; without a waiter "Other + 1" and "Basic +2" are refused. The count ends at
+     * or below the maximum: a waiter left waiting needs more than what remains, and no need is
+     * above the maximum; with none left, each has taken at least 1. */
+    if (new_count - sema_live_waiters(m->uid) > m->maxc) return 0x800201aeu;
     m->count = (int32_t)(uint32_t)new_count;
-    (void)sema_hand_over(m);
+    (void)sema_hand_over(m, 0);
     sched_preempt();    /* a woken higher-priority waiter runs immediately */
     return 0;
 }
 /* Unchanged behavior: the two literals below are now the same named constants the
  * blocking forms use, so the family cannot drift to two different spellings of
  * one error. sceKernelPollSema has no context gate because it never blocks. */
+static int s_poll_sema_queue_noted;
 static uint32_t h_PollSema(CpuState *s) {
     int need = (int)A1;
     /* pspautotests tests/threads/semaphores/poll.expected: "NULL" id with count 0 answers
@@ -1682,6 +1741,18 @@ static uint32_t h_PollSema(CpuState *s) {
      * satisfy. */
     if (need > m->maxc) return SCE_KERNEL_ERROR_ILLEGAL_COUNT;
     if (m->count < need) return 0x800201adu;   /* SCE_KERNEL_ERROR_SEMA_ZERO */
+    /* A poll does not pass the threads that wait on a FIFO semaphore, as WaitSema does not.
+     * PPSSPP-derived, not PSP-measured (poll.expected polls with a waiter only at count 0):
+     * hrydgard/ppsspp 3bc60270eae3069f13dfbfdb7292a7e1375de6f6,
+     * Core/HLE/sceKernelSemaphore.cpp, sceKernelPollSema; logged once per run. */
+    if (sema_waiting_ahead(m, 0)) {
+        if (!s_poll_sema_queue_noted) {
+            s_poll_sema_queue_noted = 1;
+            fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceKernelPollSema "
+                            "(NID 0x58b1f937) answers SEMA_ZERO while other threads wait\n");
+        }
+        return 0x800201adu;
+    }
     m->count -= need;
     return 0;
 }

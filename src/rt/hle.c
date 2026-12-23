@@ -3260,6 +3260,7 @@ void sr_hle_release_thread_resources(uint32_t thread_uid) {
         hle_io_release_thread(thread_uid);
         mbx_remove_thread_waiters(thread_uid);
         sr_hle_lwmutex_release_thread(thread_uid);
+        sr_hle_sema_release_thread(thread_uid);
 
         for (size_t i = 0, n = fpl_slot_count(); i < n; i++) {
             if (fpl_slot(i)->used) fpl_remove_waiter(fpl_slot(i), thread_uid);
@@ -4575,6 +4576,7 @@ void sr_hle_init(void) {
         return;
     }
     sched_set_thread_exit_hook(hle_module_thread_exit);
+    sched_set_wait_expired_hook(sr_hle_sema_waiter_left);
     sched_set_watchdog_describers(hle_describe_wait_object, hle_watchdog_nid_name);
 #ifdef SR_MPEG_MEDIA_SELFTEST
     hle_register_media_selftest_handlers();
