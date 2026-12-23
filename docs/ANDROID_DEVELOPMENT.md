@@ -1033,7 +1033,10 @@ needs route B.
   kept running unseen and did not draw again after returning. With that change (the Lifecycle
   row below) the picture comes back in the emulator, after Home and a return and after screen off
   and on. No physical device has run it yet. Report whether the picture comes back after each return.
-- The same rotate, fold and background steps on the launcher.
+- **Font and display size** while the demo runs: `adb shell wm density 400`, then
+  `adb shell wm density reset`, and `adb shell settings put system font_scale 1.3`, then `1.0`. The
+  demo keeps running at its place through each change (#5573). No device has run this yet.
+- The same rotate, fold, background, and font and display size steps on the launcher.
 - **Name entry.** In a game's text entry (the PSP's own keyboard, such as a new game's name), the
   system keyboard opens. Type a name, then press the system keyboard's Enter or Done: the entry
   should finish with that name, as OK does. A keyboard plugged in keeps Enter for typing the
