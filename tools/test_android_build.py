@@ -1260,9 +1260,11 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertIn("sci.preTransform     = (VkSurfaceTransformFlagBitsKHR)pre_xform;", source)
         self.assertNotIn("sci.preTransform     = caps.currentTransform;", source)
         self.assertIn("sdl3vk_swap_extent((int)caps.supportedTransforms", source)
-        events = re.search(r"#if defined\(__ANDROID__\)\n\s*case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:"
-                           r".*?case SDL_EVENT_DISPLAY_ORIENTATION:.*?#endif", source, re.S)
-        self.assertIsNotNone(events, "the presenter does not follow SDL's window size events on Android")
+        # The size event is every platform's (#5667), the turn of the display is Android's.
+        events = re.search(r"(?<!#if defined\(__ANDROID__\))\n\s*case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:\n[^\n]*"
+                           r"s_swapchain_resize_pending = 1;\n\s*break;\n#if defined\(__ANDROID__\)\n"
+                           r"\s*case SDL_EVENT_DISPLAY_ORIENTATION:.*?#endif", source, re.S)
+        self.assertIsNotNone(events, "the presenter does not follow SDL's window size events")
         # The call each present makes, in present_common itself (the overlay query has its own,
         # which must not stand in for it). The decisions are the pure functions the host selftest
         # drives (tests/native/gpu_capture_selftest.c and the lifecycle legs in sdl3vk_selftest.inc).
