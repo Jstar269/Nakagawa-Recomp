@@ -845,6 +845,12 @@ else:
                     "is_experimental": True, "selected_executable": "EBOOT.BIN", "iso_path": str(iso),
                 }],
             }), encoding="utf-8")
+            # Frame pacing off: with it on, the runtime drops a present that comes outside its
+            # host-time output slot, and the frame capture armed for it. On a slow machine that
+            # can take every capture after the resume (#5526).
+            (user / "config").mkdir(exist_ok=True)
+            (user / "config" / "settings.json").write_text(
+                json.dumps({"schema_version": 2, "fps_cap": 0}), encoding="utf-8")
             package = user / "packages" / disc_id
             self.assertFalse(package.exists())
             built = self.run_phase(
@@ -905,10 +911,13 @@ else:
             # presents alone prove no page. The menu's panel covers far more than a twentieth.
             self.assertGreater(menu_pixels, width * height // 20,
                                "the pause menu drew no page over the frozen frame")
+            self.assertNotRegex(boot, r"FBSNAP f=\d+ swapchain capture -> SKIPPED",
+                                "a present was dropped, and its frame capture with it")
             captures = re.findall(r"FBSNAP f=(\d+) swapchain capture -> frame_v\1\.ppm \(result=(-?\d+)\)", boot)
             self.assertTrue(captures and all(result == "1" for _, result in captures), captures)
             self.assertTrue(any(int(vcount) < int(entered[1]) for vcount, _ in captures), captures)
-            self.assertTrue(any(int(vcount) > int(resumed[1]) for vcount, _ in captures), captures)
+            self.assertTrue(any(int(vcount) > int(resumed[1]) for vcount, _ in captures),
+                            f"no frame was captured after the resume at VBlank {resumed[1]}: {captures}")
             frames = sorted(package.glob("frame_v*.ppm"))
             self.assertEqual({frame.name for frame in frames}, {f"frame_v{vcount}.ppm" for vcount, _ in captures})
             textured, motion, faces = check_cube_frames(frames)

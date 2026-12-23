@@ -4575,9 +4575,6 @@ _PACKAGE_PROFILE_FILES = frozenset({
     "codegen_profile.json", "runtime_profile.json", "recomp_profile.json",
 })
 _PACKAGE_COMPILER_SUFFIXES = frozenset({".c", ".o", ".d", ".map", ".rsp", ".mk", ".rc"})
-# Make's stamps that carry a value in their name (mk/pipeline.mk). They only decide whether
-# objects are rebuilt, and the cleanup removes those objects too.
-_PACKAGE_STAMP_PREFIXES = (".flight-identity-", ".recomp-trace-")
 
 
 def _package_build_output_paths(root: Path) -> frozenset[str]:
@@ -4601,7 +4598,12 @@ def _remove_package_build_outputs(
     game_name: str,
     build_outputs: frozenset[str],
 ) -> tuple[int, int]:
-    """Drop the build-only files among ``build_outputs``; nothing else is touched."""
+    """Drop the build-only files among ``build_outputs``; nothing else is touched.
+
+    Every build output whose name starts with a dot is one of Make's stamps or lists. They
+    only decide whether objects are rebuilt, the cleanup removes those objects too, and the
+    exported Android file takes no such name (#5428).
+    """
     removed = 0
     removed_bytes = 0
     for relative in sorted(build_outputs):
@@ -4612,13 +4614,10 @@ def _remove_package_build_outputs(
             continue
         name = path.name
         discard = (
-            path.suffix.lower() in _PACKAGE_COMPILER_SUFFIXES
-            or package_cache._PROFILE_STAMP_HASH_RE.search(name) is not None
-            or name.startswith(_PACKAGE_STAMP_PREFIXES)
+            name.startswith(".")
+            or path.suffix.lower() in _PACKAGE_COMPILER_SUFFIXES
             or name in _PACKAGE_PROFILE_FILES
             or name in {
-                ".game-inputs", ".codegen-profile-entries",
-                ".runtime-profile-entries", ".runtime-invalidate.lst",
                 f"{game_name}_recomp_coverage.json",
                 f"{game_name}_imports.toml",
                 f"{game_name}_recomp_funcs.h",
