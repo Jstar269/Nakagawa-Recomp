@@ -301,7 +301,7 @@ each address and access pair is unique. Range and alignment errors name the fiel
 The declaration schema is kept lean and focused on core metadata and capability requests:
 
 - **Required root properties:** `schema_version` (must be 1; 2 is the rescale format of section 9.11, which has its own fields), `id` (package identifier), `display_name`, `version` (semver), `category` (one of the 6 recognized categories), `target_title_id` (title ID or `*`), and `capabilities` (non-empty array of symbolic capability names).
-- **Optional root properties:** `experimental` (`true` or `false`; a package without it is experimental, section 9.10), `min_runtime_version` (semver), `hooks` (array of hook objects with `symbol` and `type` only), and—for declarative frame-rate rescale packages (category `timing_frame_presentation`, and the `game_version`, `executable_sha256` and `sites` of a `guest_memory_code_hook` package, section 11.3.6)—`game_version` (exact title version string), `executable_sha256` (64-char lowercase hex SHA-256 of the stock guest ELF), `rng_policy` (`mode` and `reason`), and `sites` (non-empty array of symbolic instruction-site transform descriptors).
+- **Optional root properties:** `experimental` (`true` or `false`; a package without it is experimental, section 9.10), `min_runtime_version` (semver), `hooks` (array of hook objects with `symbol` and `type` only), and—for declarative frame-rate rescale packages (category `timing_frame_presentation`, and the `game_version`, `executable_sha256` and `sites` of a `guest_memory_code_hook` package, section 11.3.6)—`game_version` (exact title version string), `executable_sha256` (64-char lowercase hex SHA-256 of the stock guest ELF), `rng_policy` (`mode` and `reason`), and `sites` (non-empty array of symbolic instruction-site transform descriptors). A timing package may later carry `hold_during_media` (`true` or `false`), the media hold of section 11.3.14; it is not admitted, and the validator refuses it until it is.
 - **Symbolic site descriptors (`sites`):** Each site entry declares `id` (site identifier), `function` (symbolic function name, never a raw hex address or `FUN_`/`sub_`/`loc_`/`func_` stem), `insn_offset` (non-negative 4-byte-aligned byte offset inside the function), `stock_digest` (64-char lowercase hex SHA-256 of the expected little-endian stock MIPS instruction word or words), optional `word_count` (the number of words `stock_digest` covers, either `1` (the default) or `2` for a `lui`/`ori` float pair supported by the transform), and `transform` (one of the site transforms of section 9.2). A `gate_30hz_alt` site also declares `alternates`, a list of 1 to 4 distinct function symbols; every other transform refuses that field. A `clip_x_widen` site (category `guest_memory_code_hook`, section 11.3.6) also declares `clip_register` (`v0` or `v1`) and `clip_offsets` (1 to 4 distinct 16-byte-aligned byte offsets from 0 to 65536); no other transform takes them, and a `guest_memory_code_hook` package takes no other transform and carries only `game_version`, `executable_sha256` and `sites` of the timing fields.
 - **Published packages (section 5.1):** a published package adds `published_package` (must be 1), `disc_id`, `disc_version`, `digest_scheme` (`hmac-sha256-executable-key-v1`) and `site_map` (each symbolic name the package uses and its `0x%08x` address, and no other: 4-byte aligned for a name a code site, alternate, ace part site, update boundary or hook uses, otherwise aligned to the largest element type of the data sites that use it), and requires `executable_sha256`. Its stock digests (`stock_digest`, `low_stock_digest`, a data site's `stock_digest`, a data file's `sha256`) are HMAC-SHA-256 under `published_digest_key()`, SHA-256 of a fixed tag and the whole executable. It may not declare `stock_values`: a store site declares `stock_value_digests` instead, the keyed digests (`keyed_stock_value_digest()`) of the tag `stock value`, the site id and each stock value's 32 bits. Codegen embeds the key in the user's own build, and the store-site check (`nk_enh_store`) digests each value the game stores, compares it, and scales the observed value as the builder scales a stock value; a mismatch, or a result outside the f32 or s32 range, stops the run with `ENHANCEMENT_DATA_MISMATCH`, naming the site. `python tools/enhancement_package.py --publish <package> --elf <selected.elf> --base <hex> --disc-id <ID> --disc-version <n.nn> --out <disc_id>-<kind>.json` writes one from a private package and its `.symbols.json`, after checking that it resolves back to the same declaration. Its names come only from that symbol map, and it refuses any name the executable's own symbol table holds. A function without a decompilation name may carry a project-assigned name ending in its own address (`hst_fn_0001ea64`); a name whose 8-hex suffix differs from its site-map address is refused. A published package's `version` has no build metadata and a pre-release tag of at most 16 characters, and its `rng_policy.reason` is at most 1024 characters. Codegen resolves a published package only through `resolve_published_package()`, which refuses `modified_executable` and `site_mismatch`; build-package refuses `other_disc`, `other_revision` and `modified_executable` first, from the disc's PARAM.SFO. `tools/publish_audit.py` (`check_enhancement_packages`) refuses any package outside `assets/enhancements/`, any `.symbols.json`, and any file there, whatever its extension, that is not a valid published package named `<disc id, lowercase>-<kind>.json`. It also refuses a package in which any string or key, outside the digest slots and the site map's addresses, holds an address literal, an 8-hex-digit token delimited by anything but a letter or digit (an instruction word, or an address; a site-map name's own-address suffix is the one exception), a run of more than 8 hex digits, a base64-like run of 32 or more characters, an escaped byte or a control character. A regular-expression gate cannot stop text encoded on purpose: shorter base64 runs, or hex in chunks of 7 digits or fewer, pass it. Bounded fields (`rng_policy.reason` at 1024 characters) limit that, and review covers the rest. The audit checks only a digest's shape: it cannot tell a keyed digest from 32 raw bytes without the executable, so the export command, which computes every digest from the executable, is what makes it a digest.
 - **No speculative payloads:** Unimplemented category payloads (`assets`, `presentation`, `timing`, `camera`, `save_data`) remain forbidden in the schema until their respective runtime loaders land.
@@ -482,7 +482,7 @@ A gated statement (a `gate_30hz`, `gate_30hz_hold` or `gate_30hz_store` site, an
 
 - The count is the run's, not the replay's. `nk_enhancement_updates` is a variable of the generated host code, not guest memory, and the attract loop, the menus and the loads before a replay advance it too. A plain gate (`gate_30hz`, `gate_30hz_hold`, `gate_30hz_store`, and the unit steps and countdowns whose rewrite is a gate) follows its parity: a replay that starts after an odd number of updates runs the gated statements on the other half of its updates than a recording that started after an even number, so the state they build from the same input differs, and the replay can drift from what was recorded. The site's evidence shows that the title's recordings and replays start on the same parity, or that the replayed logic does not depend on the phase of its gates; otherwise its sites are moved to a transform that phases itself.
 - A `gate_30hz_alt` site phases itself on re-entry: after at least one update in which it was not reached, it makes the stock call first, whatever the parity of the count. A `gate_30hz_phase` site counts its own state's time (section 9.2), so a state entered for the replay starts at an even phase.
-- `SR_RECORD` and `SR_REPLAY` replay a whole run from a fresh start, so the count starts at zero in both. A recording and its replay are made with the same package and the same `SR_EXPERIMENTAL_60HZ` value.
+- `SR_RECORD` and `SR_REPLAY` replay a whole run from a fresh start, so the count starts at zero in both. A recording and its replay are made with the same package and the same `SR_EXPERIMENTAL_60HZ` value. Once the media hold of section 11.3.14 is admitted, they are also made with the same `SR_ENHANCEMENT_MEDIA_HOLD` value; its switches happen inside guest calls and are counted in guest VBLANKs, so a replay reproduces them and nothing new is recorded.
 - `TestReplayAtOddUpdateCount` in `tools/test_enhancement_package.py` compiles the generated gate, boundary count and `gate_30hz_alt` statement and starts a replay after odd and even numbers of updates.
 
 **Checklist: logic rates above 60 Hz.** This section declares one rate: one logic update per VBLANK, twice the stock rate. A proposal for more updates per second (for a display above 60 Hz) is a new package format, not a new package (another stock rate is format version 2, section 9.11), and answers each of these first:
@@ -946,6 +946,14 @@ name, the disc ID in lowercase and the kind (`ucus12345-60hz`), before its endin
 either name, and the publication audit refuses one wherever it is in the tree, in any letter case. A file that only
 ends in `.evidence.json` or `.candidates.json` under another name is not a package's file, and neither check judges
 it.
+
+### 9.12. Media Hold (Not Yet Admitted)
+
+A movie that a title decodes once per logic update plays at the update rate, so under a timing package it plays
+twice as fast. The media hold lets a package keep its movies at their authored speed: while a movie is being decoded,
+the package's `vblank_wait_2_to_1` sites run their stock statement, and nothing else changes. It is a guest-visible
+item, so its contract is section 11.3.14. It is not implemented and not admitted: the validator refuses its field,
+and no package declares it.
 
 ## 10. Play Modes: Authentic, Enhanced and Ace
 
@@ -4251,3 +4259,97 @@ The feature of section 10.23 (#1732). How it draws is described there; this entr
   Real cast shadows are a separate, scene-level layer (section 10.23, "Next layer").
 - **Tier:** Ace (one title). **Default:** off, and in no graphics preset.
 - **Nothing worse (section 11.2, item 4):** not shown. The tests are synthetic.
+
+#### 11.3.14. Media Hold (`hold_during_media`, Not Yet Admitted)
+
+A declaration of a title's timing package (section 9). While a movie is being decoded, the package's
+`vblank_wait_2_to_1` sites run their stock statement, so the title makes one logic update every two VBLANKs and a
+movie it decodes once per update keeps its authored speed (#3396). The idea is from Lord of Apocalypse Recompiled
+(GPL-3.0-or-later); the predicate here is project-authored and imports none of its code.
+
+- **Status: guest-visible (timing), not implemented and not admitted under section 11.2.** This entry is the
+  contract the code is written to. Until the code lands, the validator refuses `hold_during_media` as an unknown
+  root property and no package declares it. Evidence owed: the items of "Evidence before a title ships" below.
+- **Field.** Root property `hold_during_media`, `true` or `false`; a package without it is `false`. The validator
+  refuses any other value; the field outside a `timing_frame_presentation` package; `true` in a package with no
+  `update_boundary` (section 9.5); `true` in a package with no `vblank_wait_2_to_1` site, since there is nothing to
+  hold; `true` without the capability `media_hold`; and the capability `media_hold` without `true`. A package with
+  data sites or data files (section 9.6) may declare it: no value site is held, so stock code never runs over
+  rescaled data. It is allowed in a published package (section 5.1), and it is in the declaration digest and the
+  AOT cache key like every other field.
+- **Mechanism.** At the `update_boundary`, while `SR_EXPERIMENTAL_60HZ=1`, the generated statement asks the runtime
+  once per logic update whether media is live and keeps the answer for that update. Each `vblank_wait_2_to_1` site
+  runs its stock statement while the answer is yes; the pacing wait that ends an update uses that update's answer,
+  and an answer that changes in mid-update does not change that update's wait. No other site reads it:
+  `nk_enhancement_updates` advances by one per update as always (section 9.5, item 3), gates follow its parity, and
+  every scaling, store, data, phase and launch site keeps its 60 Hz form.
+- **Media is live** when a video access unit was accepted by the host H.264 decoder, or a decoded picture was
+  written for the guest, within the last `SR_MEDIA_HOLD_VBLANKS` (16) VBLANKs of guest time. Both events are results
+  of guest calls and meet in `src/rt/h264_null.c` on every path: the HLE `sceMpeg` and `scePsmfPlayer`, and a
+  title's own modules through `sceVideocodecDecode`. A context that exists but is not fed is not live, and a call
+  that fails is not activity. Creating or deleting a context is not used, because when a title ships its own
+  `mpeg.prx` or `libpsmfplayer.prx` its imports link to that module's code and the host handlers never run. The
+  window is one value for every title and is provisional until it is measured on two titles.
+- **Key and off switch.** Those of section 11.3.2: the title's "60 FPS game logic" setting. With it off, or with any
+  `SR_EXPERIMENTAL_60HZ` other than `1`, every site runs its stock statement and the runtime is never asked. A
+  package leaves the hold out by not declaring it. For comparison runs only, `SR_ENHANCEMENT_MEDIA_HOLD=0` turns the
+  hold off in a build that declares it; unset or `1` follows the declaration; any other value reads as `0`.
+- **Never silent.** A run that declares it prints `ENHANCEMENT_MEDIA_HOLD: declared (window 16 vblanks)` at start;
+  one line for each of the first 16 switches (`on at update <n> vblank <v>`, `off ... after <k> updates`), then one
+  line saying later switches are not logged; a flight recorder event for every switch; and at the end of the
+  process, with the other reports, `ENHANCEMENT_MEDIA_HOLD_REPORT: episodes=<e> held_updates=<u> longest=<m>`.
+  Seconds that contain a held update are not judged by the slowdown check (section 9.5, item 4), so no
+  `ENHANCEMENT_LOGIC_SLOWED` line and no red SLOWED line appear for a hold; the F3 HUD shows
+  `60 FPS logic: held for a movie`.
+- **What it changes.** Only the length of the pacing wait, and only while media is live: two VBLANKs per logic
+  update. Everything the package rescales stays rescaled, so while the hold lasts that logic runs at half speed in
+  real time: the slowdown of section 9.5, item 4, chosen for the length of the movie. A held run is the same sequence
+  of guest states as the unheld 60 Hz run, at half the rate.
+- **Guest registers and memory:** at a held pacing site, the stock immediate (2) where the 60 Hz form gives 1.
+  Nothing else is written.
+- **VRAM bytes:** unchanged by the hold; the frames drawn follow the logic.
+- **Readbacks:** unchanged.
+- **Timing:** differs. Each held update spans two VBLANKs, so the VBLANK count, system time and RTC advance twice as
+  far per update as in the unheld 60 Hz run; this is what the guest measures when an update overruns a VBLANK. The
+  VBLANK schedule, the clocks themselves and the media clocks are unchanged. The hold starts at the first boundary
+  after the first access unit, so the first picture of a movie can be shown one VBLANK short, and it ends at the
+  first boundary after 16 VBLANKs without activity.
+- **I/O speed:** unchanged.
+- **Audio:** unchanged. The audio sample clock, `sceAudioOutput*Blocking` and the SAS grain run on guest time, which
+  the hold does not change. Sound that the title sequences per update through a value site plays at half tempo while
+  held.
+- **Late pad sampling (`pad=late`, section 11.3.9):** a held update is dropped from its plan, as an update that met a
+  pause is.
+- **Replays and save states.** Both events of the predicate happen inside guest calls and the window is counted in
+  guest VBLANKs, so `SR_REPLAY` from a fresh start reproduces every switch (section 9.5, "Checklist: replays"). A
+  save state rebuilt by replay rebuilds the latch and the last-activity VBLANK like `nk_enhancement_updates`; a later
+  direct save state exports them with the count.
+- **To the player.** The title page's 60 FPS game logic switch gains one line for a package that declares it:
+  "Movies play at the game's original speed; the game runs at 30 updates a second while one plays."
+- **Package obligations.** The mechanism cannot check these: (1) the title decodes its movies once per logic update in
+  the loop the pacing site paces (a movie paced by its own thread or its own wait needs no hold); (2) no site of the
+  package gates or rescales the movie path itself; (3) the package's section 9.10 entry names the rescaled logic that
+  runs during the title's movies and so runs at half speed there.
+- **Evidence before a title ships with it.** (1) The selftests below. (2) A private route through at least one movie
+  with 60 FPS logic on: the movie's length in VBLANKs within one stock frame of the authentic run's, one hold episode
+  per movie and none outside one, and the hold released within 18 VBLANKs of the last picture. (3) The same route with
+  `SR_ENHANCEMENT_MEDIA_HOLD=0`, which shows what the hold changes. (4) The largest gap between two decoder events
+  inside a playing movie, from `SR_MPEGLOG`, below the window. These are non-authentic evidence (section 3).
+- **Tests owed with the code** (synthetic fixtures only): the predicate (off with no activity; on at an accepted
+  access unit; still on at 15 VBLANKs and off at 16; a refused submit, a picture call that returns 0, and a context
+  created, started and deleted with no access unit never count; two decoders give the union); each validator refusal
+  above; byte identity of a package without the field and of a run with the toggle off; the transition (the pacing
+  immediate is 1 until the first boundary after the predicate turns on, 2 from there, 1 again after it turns off, and
+  the guest state after update `n` equals the unheld run's); and the slowdown check (held seconds at 30 updates raise
+  no `ENHANCEMENT_LOGIC_SLOWED`, unheld ones still do).
+- **Limits.** A movie that plays behind a menu holds the menu's logic at 30 updates a second for as long as it plays.
+  A title that reads `sceDisplayGetVcount` or the system time per update sees the two-VBLANK updates. A recording and
+  its replay are made with the same package and the same `SR_ENHANCEMENT_MEDIA_HOLD` value. It does not replace a
+  package's per-site movie holds: a package with no `vblank_wait_2_to_1` site, such as LittleBigPlanet's, cannot
+  declare it.
+- **Tier:** Ace, on only for a title whose package declares it and whose 60 FPS game logic is selected.
+  **Default:** off, as 60 FPS game logic is.
+- **Authentic stays byte-identical.** Without `--enhancement-package`, codegen output and the cache key are
+  unchanged. A package without the field, or with `false`, generates the code it generated before this entry, byte
+  for byte. With the field and the toggle off, every site runs its stock statement.
+- **Nothing worse (section 11.2, item 4):** not shown. Nothing is implemented yet.
