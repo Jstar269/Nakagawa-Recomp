@@ -131,8 +131,8 @@ typedef struct {
     char title[96];
     char message[512];
     /* The transport's own words for a request that got no answer (a TLS failure, a timeout),
-       the status of one GitHub refused ("HTTP 403"), or "": for the developer log, never for
-       the page. */
+       the status of one GitHub refused ("HTTP 403") or a proxy's sign-in stopped (HTTP 407), or
+       "": for the developer log, never for the page. */
     char detail[160];
 } NkUpdateError;
 
