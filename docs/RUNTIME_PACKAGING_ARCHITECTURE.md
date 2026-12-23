@@ -347,7 +347,11 @@ unresolved import as a warning. The prerequisite installer pins SDL3_ttf and its
 closure (`assets/prereq_manifest.json`), so this happens only on a host without
 them; that player's launcher cannot start, and it says why and exits with code 4. Licence texts for
 every staged DLL are copied beside them as `THIRD_PARTY_NOTICES/` by `tools/package_notices.py`, driven by
-`assets/third_party_components.json`. Because the closure sits beside the
+`assets/third_party_components.json`. A build on your own computer copies the
+libraries of its own MSYS2, so it also takes the licence text that came with
+them when that differs from the recorded one, or when a library has no record
+yet, and prints a note. The release staging has fixed library versions and
+refuses both. Because the closure sits beside the
 executable, launching from Explorer or a plain `cmd.exe` without MSYS2 on `PATH`
 uses the launcher's TTF fonts; there is no bitmap-font fallback, and the workspace doctor
 reports `RUNTIME_SDL3_TTF`/`RUNTIME_SDL3_TTF_CLOSURE`.

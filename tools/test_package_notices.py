@@ -550,6 +550,115 @@ class TestPackageNotices(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "PACKAGE_LICENSE_TEXT_MISSING")
         self.assertIn("LICENSE_TEXT_DRIFT", str(ctx.exception))
 
+    def _run_notices(self, toolchain_root: Path, *, local_build: bool) -> tuple[int, str, str]:
+        """The command copy_build_assets.ps1 runs, with or without what the Make targets set."""
+        stdout, stderr = StringIO(), StringIO()
+        with mock.patch.dict(os.environ), \
+                mock.patch.object(package_notices, "resolve_toolchain_root", return_value=toolchain_root), \
+                mock.patch.object(package_notices, "get_binary_imports", return_value=[]), \
+                mock.patch.object(sys, "stdout", stdout), mock.patch.object(sys, "stderr", stderr):
+            os.environ.pop(package_notices.LOCAL_BUILD_ENV, None)
+            if local_build:
+                os.environ[package_notices.LOCAL_BUILD_ENV] = "1"
+            status = package_notices.main([str(self.pkg_dir)])
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def test_a_local_build_carries_the_licence_text_of_its_own_sdl3(self) -> None:
+        """#5710: SDL3's licence names the year. A build with an MSYS2 from another year finishes
+        and carries that text; the release staging still refuses it."""
+        text = package_notices.load_component_inventory()["native"]["dlls"]["sdl3.dll"]["license_texts"][0]
+        recorded = (ROOT / text["file"]).read_text(encoding="utf-8")
+        older = re.sub(r"1997-\d{4}", "1997-2025", recorded)
+        self.assertNotEqual(older, recorded)
+        (self.pkg_dir / "SDL3.dll").write_bytes(b"MZ\0\0sdl")
+        with tempfile.TemporaryDirectory() as tmp:
+            toolchain_root = Path(tmp) / "ucrt64"
+            installed = toolchain_root / text["toolchain_license_rel"]
+            installed.parent.mkdir(parents=True)
+            installed.write_text(older, encoding="utf-8", newline="\n")
+
+            status, _stdout, stderr = self._run_notices(toolchain_root, local_build=False)
+            self.assertEqual(status, 2)
+            self.assertIn("LICENSE_TEXT_DRIFT", stderr)
+            self.assertFalse((self.pkg_dir / "THIRD_PARTY_NOTICES").exists())
+
+            status, stdout, stderr = self._run_notices(toolchain_root, local_build=True)
+            self.assertEqual((status, stderr), (0, ""))
+            self.assertIn("LICENSE_TEXT_LOCAL: SDL3", stdout)
+            notices = self.pkg_dir / "THIRD_PARTY_NOTICES"
+            self.assertEqual((notices / "SDL3.txt").read_text(encoding="utf-8").strip(), older.strip())
+            self.assertIn("1997-2025", (self.pkg_dir / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8"))
+            # The texts only the source tree has stay beside it.
+            self.assertTrue((notices / "SDL3-hidapi-LICENSE.txt").is_file())
+
+            # An empty file is no licence text.
+            installed.write_text("\n", encoding="utf-8")
+            status, _stdout, stderr = self._run_notices(toolchain_root, local_build=True)
+            self.assertEqual(status, 2)
+            self.assertIn("LICENSE_TEXT_DRIFT", stderr)
+
+    def test_a_local_build_takes_the_licence_of_a_library_msys2_added(self) -> None:
+        """#5710: an MSYS2 update can add a library to SDL3_ttf that has no record yet. Only a
+        local build, and only a file its own MSYS2 package installed, takes that package's texts."""
+        with tempfile.TemporaryDirectory() as tmp:
+            toolchain_root = Path(tmp) / "ucrt64"
+            (toolchain_root / "bin").mkdir(parents=True)
+            (toolchain_root / "bin" / "libnewshape-1.dll").write_bytes(b"MZ\0\0new")
+            licences = toolchain_root / "share" / "licenses" / "newshape"
+            licences.mkdir(parents=True)
+            (licences / "COPYING").write_text("Newshape licence", encoding="utf-8")
+            (licences / "AUTHORS").write_text("Newshape authors", encoding="utf-8")
+            (licences / "lib").mkdir()
+            (licences / "lib" / "AUTHORS").write_text("Newshape library authors", encoding="utf-8")
+            entry = Path(tmp) / "var/lib/pacman/local/mingw-w64-ucrt-x86_64-newshape-2.1-1"
+            entry.mkdir(parents=True)
+            (entry / "desc").write_text(
+                "%NAME%\nmingw-w64-ucrt-x86_64-newshape\n\n%VERSION%\n2.1-1\n\n"
+                "%URL%\nhttp://newshape.example/\n\n%LICENSE%\nspdx:LGPL-2.1-or-later\ncustom\n",
+                encoding="utf-8")
+            (entry / "files").write_text(
+                "%FILES%\nucrt64/\nucrt64/bin/\nucrt64/bin/libnewshape-1.dll\nucrt64/share/licenses/newshape/\n"
+                "ucrt64/share/licenses/newshape/COPYING\nucrt64/share/licenses/newshape/AUTHORS\n"
+                "ucrt64/share/licenses/newshape/lib/\nucrt64/share/licenses/newshape/lib/AUTHORS\n",
+                encoding="utf-8")
+            packaged = self.pkg_dir / "libnewshape-1.dll"
+            packaged.write_bytes(b"MZ\0\0new")
+
+            status, _stdout, stderr = self._run_notices(toolchain_root, local_build=False)
+            self.assertEqual(status, 2)
+            self.assertIn("lacks a license record", stderr)
+
+            status, stdout, stderr = self._run_notices(toolchain_root, local_build=True)
+            self.assertEqual((status, stderr), (0, ""))
+            self.assertIn("LICENSE_RECORD_LOCAL: libnewshape-1.dll", stdout)
+            index = json.loads((self.pkg_dir / "THIRD_PARTY_NOTICES" / "index.json").read_text(encoding="utf-8"))
+            component = next(c for c in index["components"] if c.get("binary") == "libnewshape-1.dll")
+            self.assertEqual(component["spdx_id"], "(LGPL-2.1-or-later) AND (LicenseRef-MSYS2-custom)")
+            self.assertEqual(component["msys2_package_version"], "2.1-1")
+            self.assertEqual(component["upstream_origin"],
+                             "https://packages.msys2.org/package/mingw-w64-ucrt-x86_64-newshape")
+            combined = (self.pkg_dir / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8")
+            self.assertIn("Newshape licence", combined)
+            self.assertIn("Newshape authors", combined)
+            self.assertIn("Newshape library authors", combined)
+
+            packaged.write_bytes(b"MZ\0\0another file of that name")
+            status, _stdout, stderr = self._run_notices(toolchain_root, local_build=True)
+            self.assertEqual(status, 2)
+            self.assertIn("lacks a license record", stderr)
+
+    def test_only_the_builds_for_this_computer_ask_for_local_licence_texts(self) -> None:
+        """#5710: the player, its UI test and the package compile set it; the release staging runs
+        its tools straight from the workflow, which must not."""
+        makefile = read_makefile(ROOT)
+        for target in ("player", "$(PLAYER_UI_TEST_EXE)", "compile"):
+            with self.subTest(target=target):
+                line = f"\n{target}: export {package_notices.LOCAL_BUILD_ENV} := 1\n"
+                self.assertTrue(line in makefile, f"missing from the Makefile: {line.strip()}")
+        for workflow in (ROOT / ".github" / "workflows").glob("*.yml"):
+            with self.subTest(workflow=workflow.name):
+                self.assertNotIn(package_notices.LOCAL_BUILD_ENV, workflow.read_text(encoding="utf-8"))
+
     def test_binary_import_scan_refuses_unparsable_pe_but_accepts_no_import_pe(self) -> None:
         invalid = {
             "non-PE bytes": b"synthetic non-PE executable",

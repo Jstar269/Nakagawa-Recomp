@@ -228,6 +228,10 @@ PROJECT_FONT_FILES := $(foreach stem,$(PROJECT_FONT_STEMS),$(stem).pgf $(stem).j
 # dependency order-only and preserve the link set below.
 compile: | project-fonts
 
+# The asset copy takes the licence texts of this computer's own MSYS2 libraries, as in the
+# player target (mk/pipeline.mk).
+compile: export NK_LOCAL_BUILD_NOTICES := 1
+
 # The generated headers a compile reads, built on their own first so
 # tools/title_codegen_plan.py can key every object before Make compiles it (#1306).
 compile-inputs: $(TITLE_CONFIG_HEADER)

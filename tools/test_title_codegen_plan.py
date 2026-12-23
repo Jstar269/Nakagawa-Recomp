@@ -1242,6 +1242,8 @@ class TitleCodegenPlanTests(unittest.TestCase):
             # #3957 hosted Android run: the notices treat the linked title library as the
             # project's output, which the real notice step then accepts without a third-party record.
             self.assertEqual(notices.call_args.kwargs["project_outputs"], ("libsynthetic.so",))
+            # #5710: a game is built with the user's own libraries, whose licence texts it takes.
+            self.assertIs(notices.call_args.kwargs["local_build"], True)
             import package_notices
             notice_kwargs = {key: value for key, value in notices.call_args.kwargs.items() if key != "repo_root"}
             result = package_notices.generate_package_notices(

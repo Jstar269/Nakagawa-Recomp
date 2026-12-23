@@ -3041,7 +3041,8 @@ def build_package(
         # identity is package metadata and remains in the user's data root.
         # The linked title (an executable, or Android's lib<title>.so) is the build's own
         # output, not a third-party library.
-        generate_package_notices(build_workspace, repo_root=ROOT, project_outputs=(executable_name,))
+        generate_package_notices(build_workspace, repo_root=ROOT, project_outputs=(executable_name,),
+                                 local_build=True)
         report_path = build_workspace / "build-report.json"
         package_path = build_workspace / "package.json"
         report_path.write_text(_build_report_text(report), encoding="utf-8", newline="\n")
