@@ -11,7 +11,7 @@
  * other backend, and only builds where that backend does.
  *
  * The children are this program itself in a child mode (--child-sleep, --child-exit,
- * --child-tree), so the same subtests run wherever the backend does. On Android the app may
+ * --child-tree, --child-fds), so the same subtests run wherever the backend does. On Android the app may
  * run only the programs its APK ships, from the folder its code was loaded from: there they
  * start through nk_platform_spawn_tool, which a test program run from its own folder
  * satisfies, and a program anywhere else must be refused (#360).
@@ -63,6 +63,10 @@ int main(void) {
 #include <unistd.h>
 
 static char s_self[NK_MAX_PATH];
+
+/* Subtest 18 looks at every descriptor below this one, and closes those above 2 first. */
+#define FD_TEST_LIMIT 1024
+#define FD_TEST_INPUT "synthetic input\n"
 
 static double elapsed_ms(const struct timespec *a, const struct timespec *b) {
     return (double)(b->tv_sec - a->tv_sec) * 1000.0
@@ -123,6 +127,22 @@ static int child_main(int argc, char **argv) {
         struct sigaction pipe_action;
         if (sigaction(SIGPIPE, NULL, &pipe_action) != 0) return 93;
         if (pipe_action.sa_handler == SIG_IGN) return 2;
+        return 0;
+    }
+    /* --child-fds checks what the program was given: exactly the standard descriptors named
+       ("012" or "12") and no other, a log on 1 and 2, and with "0" the input's own text. */
+    if (strcmp(argv[1], "--child-fds") == 0 && argc >= 4) {
+        for (int fd = 0; fd < FD_TEST_LIMIT; fd++) {
+            bool expected = fd <= 2 && strchr(argv[2], '0' + fd) != NULL;
+            if ((fcntl(fd, F_GETFD) != -1) != expected) return 80 + (fd < 9 ? fd : 9);
+        }
+        if (argv[3][0]) {
+            char text[sizeof(FD_TEST_INPUT) + 8];
+            ssize_t got = read(STDIN_FILENO, text, sizeof(text));
+            if (got != (ssize_t)strlen(argv[3]) || memcmp(text, argv[3], (size_t)got) != 0)
+                return 90;
+        }
+        if (write(STDOUT_FILENO, "out ", 4) != 4 || write(STDERR_FILENO, "err ", 4) != 4) return 91;
         return 0;
     }
     return 99;
@@ -601,6 +621,107 @@ static void exec_failure_subtest(void) {
     remove(plain);
     rmdir(root);
 }
+
+/* What one spawn of subtest 18 is given, and what it must do. */
+typedef enum {
+    FD_CASE_INPUT,          /* an input and a log: the child runs */
+    FD_CASE_EXEC_FAILURE,   /* the program is missing */
+    FD_CASE_LOG_FAILURE,    /* the log's folder is missing */
+    FD_CASE_NO_INPUT,       /* a log alone: the child runs */
+    FD_CASE_COUNT
+} FdCase;
+
+static void fd_set_read(bool open_fds[FD_TEST_LIMIT]) {
+    for (int fd = 0; fd < FD_TEST_LIMIT; fd++) open_fds[fd] = fcntl(fd, F_GETFD) != -1;
+}
+
+/* One spawn with the descriptors from first_closed to 2 closed (3: none), in a process of its
+ * own: 0, or the number of the check that failed. No assert here, since standard error may be
+ * one of the closed ones. */
+static int fd_case_run(int first_closed, FdCase which, const char *input_path,
+                       const char *log_path, const char *missing_path) {
+    static const char *const environment[] = { "PATH=/usr/bin:/bin", NULL };
+    const bool with_input = which != FD_CASE_NO_INPUT;
+    const char *program = which == FD_CASE_EXEC_FAILURE ? missing_path : s_self;
+    const char *log = which == FD_CASE_LOG_FAILURE ? missing_path : log_path;
+    /* Without an input the child has its parent's own standard input, or none. */
+    const char *argv[] = { program, "--child-fds", with_input || first_closed > 0 ? "012" : "12",
+                           with_input ? FD_TEST_INPUT : "", NULL };
+    bool before[FD_TEST_LIMIT], after[FD_TEST_LIMIT];
+    struct stat input_before, input_after;
+    NkProcessHandle child;
+    int input = -1;
+    for (int fd = first_closed; fd < FD_TEST_LIMIT; fd++) close(fd);
+    if (with_input) {
+        /* The lowest free descriptor: 0, 1 or 2 itself when that one is closed. */
+        input = open(input_path, O_RDONLY | O_CLOEXEC);
+        if (input != first_closed || fstat(input, &input_before) != 0) return 1;
+    }
+    fd_set_read(before);
+    memset(&child, 0, sizeof(child));
+    bool started = with_input
+        ? nk_platform_spawn_tool_with_input(program, argv, environment, input, log, &child)
+        : nk_platform_spawn_tool(program, argv, environment, NULL, log, &child);
+    if (which == FD_CASE_EXEC_FAILURE || which == FD_CASE_LOG_FAILURE) {
+        if (started) return 2;
+        if (child.spawn_error != ENOENT) return 3;
+        if (child.is_active || child.process_id != 0) return 4;
+    } else {
+        if (!started) return 5;
+        int code = nk_platform_wait_process(&child, 10000);
+        nk_platform_close_process(&child);
+        if (code != 0) return code > 0 ? code : 6;
+    }
+    /* The spawner leaves its caller's descriptors as they were, the input included. */
+    fd_set_read(after);
+    if (memcmp(before, after, sizeof(before)) != 0) return 7;
+    if (with_input && (fstat(input, &input_after) != 0 ||
+                       input_after.st_dev != input_before.st_dev ||
+                       input_after.st_ino != input_before.st_ino)) return 8;
+    return 0;
+}
+
+/* 18. A spawn keeps its descriptors apart whichever of 0, 1 and 2 the player was started
+ * without (#5384): the next files opened take those numbers, and the child's redirection must
+ * not land on one still in use, nor the spawner close one that is its caller's. */
+static void standard_descriptor_subtest(void) {
+    static const char *const names[FD_CASE_COUNT] = { "input", "exec failure", "log failure",
+                                                      "no input" };
+    printf("[POSIX_PROCESS_TEST] Subtest 18: spawns with standard descriptors closed\n");
+    fflush(stdout);
+    char root[NK_MAX_PATH];
+    char input[NK_MAX_PATH + 32], log[NK_MAX_PATH + 32], missing[NK_MAX_PATH + 48];
+    int failures = 0;
+    scratch_root(root, sizeof(root), "nk-spawn-fds");
+    snprintf(input, sizeof(input), "%s/input", root);
+    snprintf(log, sizeof(log), "%s/log", root);
+    snprintf(missing, sizeof(missing), "%s/missing/file", root);
+    write_text_file(input, FD_TEST_INPUT);
+    for (int first_closed = 0; first_closed <= 3; first_closed++) {
+        for (int which = 0; which < FD_CASE_COUNT; which++) {
+            char text[64] = "";
+            int status = 0;
+            remove(log);
+            fflush(NULL);
+            pid_t pid = fork();
+            assert(pid >= 0);
+            if (pid == 0) _exit(fd_case_run(first_closed, (FdCase)which, input, log, missing));
+            assert(waitpid(pid, &status, 0) == pid);
+            int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+            if (code == 0 && (which == FD_CASE_INPUT || which == FD_CASE_NO_INPUT) &&
+                strcmp(read_text_file(log, text, sizeof(text)), "out err ") != 0) code = 9;
+            if (code != 0) {
+                fprintf(stderr, "[POSIX_PROCESS_TEST] %s, closed from %d (3: none): check %d\n",
+                        names[which], first_closed, code);
+                failures++;
+            }
+        }
+    }
+    assert(failures == 0);
+    remove(input);
+    remove(log);
+    rmdir(root);
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -809,6 +930,7 @@ int main(int argc, char **argv) {
     log_rotation_subtest();
 #if !defined(__ANDROID__)
     exec_failure_subtest();
+    standard_descriptor_subtest();
 #endif
 
     printf("[POSIX_PROCESS_TEST] ALL POSIX PROCESS TESTS PASSED!\n");
