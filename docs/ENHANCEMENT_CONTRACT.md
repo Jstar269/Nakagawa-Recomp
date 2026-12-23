@@ -479,7 +479,7 @@ A gated statement (a `gate_30hz`, `gate_30hz_hold` or `gate_30hz_store` site, an
 1. **Required when anything gates.** The validator refuses a package with a `gate_30hz`, `gate_30hz_hold`, `gate_30hz_alt` or `gate_30hz_store` site and no `update_boundary`, and codegen refuses one whose planned rewrites include any gate without it.
 2. **Verified like a site.** The boundary's function resolves and its stock word is checked against `stock_digest` the same way, fail-closed. It may not be a control transfer or a rewritten site, and a package whose boundary is never emitted is refused like an unemitted site.
 3. **Correct under frame drops.** The count advances once per update however many display VBLANKs that update takes, so gated statements keep alternating when an update overruns a VBLANK or a stock two-VBLANK wait still runs. `tools/test_enhancement_package.py` compiles the generated gate and runs updates of one to three VBLANKs to check it.
-4. **Slowdown is reported.** When logic runs below 60 updates per second, each per-update step stays halved and the game plays slower than the original. For example, in Hot Shots Tennis a 17 ms update starting at a VBLANK crosses one edge. Waiting before testing the counter takes it to the second edge (about 33.4 ms). Package 16.0.0-pre1 tests first (`vblank_wait_test_first`, section 9.2). With waits permitted, it skips the wait if the title's counter already shows the edge. If delivery is pending and the counter is zero, the ordinary wait takes it to the second edge (section 11.3.2.8). The generated start-up hands `nk_enhancement_updates` to the runtime (`sr_enhancement_register_updates()`), which compares it once a second. Logic that runs but stays under 57 updates per second for three seconds in a row is logged as `ENHANCEMENT_LOGIC_SLOWED` and shown in the game window as a red `60 FPS logic: <n>/s - SLOWED` line, with or without the F3 HUD. A second with no update at all (a load or a pause) clears the count.
+4. **Slowdown is reported.** When logic runs below 60 updates per second, each per-update step stays halved and the game plays slower than the original. For example, in Hot Shots Tennis a 17 ms update starting at a VBLANK crosses one edge. Waiting before testing the counter takes it to the second edge (about 33.4 ms). Package 16.0.0-pre1 tests first (`vblank_wait_test_first`, section 9.2). With waits permitted, it skips the wait if the title's counter already shows the edge. If delivery is pending and the counter is zero, the ordinary wait takes it to the second edge (section 11.3.2.8). The generated start-up hands `nk_enhancement_updates` to the runtime (`sr_enhancement_register_updates()`), which counts the updates in each window of 60 guest VBLANKs: about one second at normal speed, less in fast forward. When a host stall credits several VBLANKs at once the window is longer, and its count is scaled to 60. Logic that runs but stays under 57 for three windows in a row is logged as `ENHANCEMENT_LOGIC_SLOWED` and shown in the game window as a red `60 FPS logic: <n>/60 - SLOWED` line, with or without the F3 HUD. A window with no update at all (a load or a pause) clears the count. `<n>` is updates per 60 guest VBLANKs, not per real second: do not quote it as a wall-clock rate.
 5. **Why it is declared, not inferred.** A `vblank_wait_2_to_1` site is the compare inside a title's wait loop, which can run several times in one update, so it does not mark where an update begins. The package names the boundary explicitly.
 
 **Checklist: replays.** A title's own replay (a race or a match re-run from recorded input) is checked before a package that gates its logic is released:
@@ -675,7 +675,7 @@ declares.
   against the authentic game on a private full-match route (title screen, menus and one full match): 57.2 logic
   updates per game second in the menus (with the boot), 59.9 on the title screen and 57.1 in a match. In that run
   77 % of the match's seconds after its entry load held 57 or more, with short dips (the lowest second 33), so the
-  `SLOWED` line of section 9.5, item 4 (three seconds in a row under 57) can appear in a match. No compared event
+  `SLOWED` line of section 9.5, item 4 (three windows in a row under 57) can appear in a match. No compared event
   differed from the authentic game: the point winner, the ball's side and the ball's owner match, and both players'
   random-number seeds advance 1.98 and 2.03 times as often, as `rescale_probability` (section 9.3) expects.
   Shot-type changes were too few to judge, and the tool's overall verdict reads `FAIL` only for reseeds it cannot
@@ -1082,8 +1082,9 @@ the device is created with no feature outside Ace.
 - **PC LIMITED and GPU LIMITED (#2623).** The warning says GPU LIMITED when measured scheduler
   waits on GPU fences cover the display-clock shortfall. Other qualified shortfalls say PC
   LIMITED. The GE renderer's submission-slot, drain and readback waits and the presenter's
-  fence wait feed that attribution. The report's `pc_limited_seconds` counts both verdicts.
-  `gpu_limited_seconds` counts the GPU subset. `ace-selftest` checks these rules and
+  fence wait feed that attribution. The report's `pc_limited_seconds` is the wall time of the windows
+  with either verdict, to the nearest second (a window is one second or longer).
+  `gpu_limited_seconds` is that of the GPU subset. `ace-selftest` checks these rules and
   `sched-selftest` exercises real VBLANK service, including an expired idle-pacer deadline after
   the scheduler already serviced its edges.
 - **Pixels:** texture filtering (anisotropic, for transformed draws with linear minification) changes framebuffer
@@ -1113,7 +1114,8 @@ the device is created with no feature outside Ace.
 
 ### 10.4. Stamps and Evidence
 
-An Enhanced or Ace run prints `ACE_MODE: on (tier=..., ...)` at start and `ACE_MODE: exit (...)` at an ordinary exit,
+An Enhanced or Ace run prints `ACE_MODE: on (tier=..., ...)` at start, with every key and value of its canonical line
+(the optional keys only when the line carries them), and `ACE_MODE: exit (...)` at an ordinary exit,
 and its flight recorder bundle carries `runtime.enhancements` (`assets/flight_recorder_schema.json`); an Authentic
 bundle's bytes are unchanged. `tools/flight_diff.py` refuses to compare any bundle that carries the block,
 `tools/boot_gate.py` refuses an Enhanced or Ace run's log, the acceptance checkpoint refuses both
@@ -3493,6 +3495,7 @@ A section 9 transform admitted under this section by its own entry, as section 1
   For example, starting at a VBLANK, 17 ms of work overruns one period and the ordinary wait takes the update to
   the second edge (about 33.4 ms). With 35 ms of work it takes the update to the third edge (about 50.1 ms).
   If dispatch or interrupts are disabled, the stock call returns `CAN_NOT_WAIT` without blocking.
+  An interrupt handler has no thread to delay, so there too the stock call runs.
 - **What does not change.** Never more than one update per VBLANK, and so never more than 59.94 updates a second: a
   skip needs the title's own VBLANK count to have reached 1 since the loop last cleared it, and a second visit in the
   same logic update always waits. Each update still advances the game by the 60 Hz step, so game time per update is
@@ -3928,7 +3931,8 @@ so the pad sample it reads is younger when its frame reaches the screen.
   latched. Its count of samples, its timestamp and its scripted-input id stay the same. An update whose work then ends
   after the deadline it was held for is late. Holding stops for 300 updates and the margin grows by 1 ms; the added part
   stops at 6 ms, so the margin reaches 8 ms at most. An update with a player pause or a change of speed (fast forward on
-  or off) between its boundary and its display wait is dropped instead: no cost, no verdict, counted as `interrupted`.
+  or off, or both in turn) between its boundary and its display wait is dropped instead: no cost, no verdict, counted
+  as `interrupted`.
 - **Key.** `pad=late` or `pad=off` on the launch line (section 10.1), an optional key: a line without it reads as off,
   any other value refuses the whole line (`ACE_MODE: refused (bad value)`, and the run is Authentic), and `pad=late` is
   refused unless the line carries `tier=ace` (`ACE_MODE: refused (pad needs tier=ace)`). The player has a library
@@ -3983,8 +3987,10 @@ so the pad sample it reads is younger when its frame reaches the screen.
   - These runs predate two corrections. The measure then also timed a frame the guest set with no pad read since the
     previous present, from the last read however old, which is the likely source of that 1,275 ms frame. It now
     times a present only when it shows a new frame set after a pad read, by any read path, that no earlier measured
-    frame was charged with, and counts every other present apart (`frames_without_read`): a repeated frame, or a new
-    frame with no such read. A read made after a frame was set is charged to the next new frame, which is the one it
+    frame was charged with, and counts every other present apart (`frames_without_read`): a repeated frame, a refresh
+    of the frame shown after the CPU changed its pixels, or a new frame with no such read. Only a present the presenter
+    took is in either count; a new frame it refused keeps its read until that frame, or the one that replaces it, is
+    shown. A read made after a frame was set is charged to the next new frame, which is the one it
     can reach. The latch reads did not yet count as reads, and a tap latched at a VBLANK could be dropped.
 - **Measured again, quiet host.** The same title-screen run with live input, one 3,600-VBLANK pair at the corrected
   measure, run alone on the machine:
@@ -4024,7 +4030,7 @@ The `load` Ace part of section 9.8, for a title that paces a loading screen with
   `sceDisplayWaitVblankStart` import stub, by symbolic function and offset with the stock word's digest (section 9.8).
   The site's delay slot runs as stock. Generated code then asks `nk_ace_load_skip_wait()` (`src/rt/hle_display.c`). It
   skips the call only where the stock call would block: waits are permitted (interrupts and thread dispatch are
-  enabled), the run's line carries `load=fast` (`nk_ace_load_fast()`, `src/rt/ace.c`, which counts the skip), and
+  enabled), a thread is running (an interrupt handler has none to delay, so the stock call runs there), the run's line carries `load=fast` (`nk_ace_load_fast()`, `src/rt/ace.c`, which counts the skip), and
   the pacing guard (below) has not fired. Then the call is not made. The thread instead blocks for 1 µs, the shortest delay wait the scheduler has (that of
   `sceKernelDelayThread(1)`); for that moment it is visibly in a delay wait, not a display wait. Ready threads of any
   priority, lower ones included, can then run as they would during the stock wait, and the waiter resumes at its
@@ -4179,7 +4185,8 @@ zone smaller than the game's, the first live host count reaches the edge of the 
   dead zone, so every other line is as it was. The runtime does not check the value against the title: a hand-written
   `SR_ACE` line with `stick=<counts>` applies that `G` to whatever title runs. The run names it (`ACE_MODE: stick remap <counts> (...)`, the
   report's `"stick": {"counts", "host_dead_zone", "samples_remapped"}`), and reports it unavailable when no live
-  sample off rest was remapped by the end of the run.
+  sample off rest was remapped by the end of the run. `samples_remapped` counts the live samples whose remapped stick
+  a guest sample took, each once; a live stick that a route or a replay replaced is not one.
 - **What it changes:** the left-stick bytes of every live host sample off rest that the guest latches in analog mode,
   and so how far the player moves for a given push, and which small pushes count in the title's menus. Because the
   remap scales both axes by one factor of the Chebyshev magnitude, it also changes two things a per-axis remap would

@@ -956,7 +956,7 @@ on: the page body scrolls, so the card grows instead of ending either one in an 
 Enhanced or Ace is in effect carries an `ENHANCED` or `ACE` badge at the art's top right. In game, the pause menu's
 caption names the mode and its parts and its Settings page has a live SPEED READOUT row; the launch notice (ENHANCED
 or ACE, top right, 3 s, a cut with Reduce motion) and the readout (top left) are chips on the 16 px safe area. When
-60 FPS logic falls behind with the HUD off, its red `60 FPS logic: <n>/s - SLOWED` warning is a chip under the readout,
+60 FPS logic falls behind with the HUD off, its red `60 FPS logic: <n>/60 - SLOWED` warning is a chip under the readout,
 never in the readout's corner. A second the host could not keep up with ends the readout in GPU LIMITED or PC LIMITED,
 in `warning` (the rule is docs/ENHANCEMENT_CONTRACT.md section 10.3). The notice and the caption list the parts that
 are on, joined by middle dots. A list too long for one line wraps between its parts, never inside one, and never ends

@@ -1735,6 +1735,7 @@ void nk_lite_poll_pad(void);
 extern uint64_t s_ctrl_live_poll_ns;
 extern uint32_t s_ctrl_live_taps;
 extern int s_ctrl_live_keyboard;
+extern int s_ctrl_live_remapped;
 extern uint32_t s_ctrl_dialog_held;   /* held from a system dialog until released (#5246) */
 uint64_t ctrl_last_read_poll_ns(void);
 /* How many guest calls, of every read path (buffer reads and peeks, latch reads and peeks),
@@ -1743,6 +1744,8 @@ uint64_t ctrl_last_read_poll_ns(void);
 uint64_t ctrl_read_seq(void);
 int ctrl_refresh_allowed(void);
 int ctrl_refresh_newest(uint32_t buttons, uint8_t lx, uint8_t ly, uint64_t poll_ns, uint32_t taps);
+/* That refresh wrote a stick through Ace's remap: counted unless the latch it replaced was. */
+void ctrl_refresh_note_remap(void);
 /* The button pulses a refresh consumed into the newest sample while no guest call has been handed
  * it: the next VBLANK sample carries them, as it would carry the unconsumed pulses without the
  * part. 0 unless a refresh ran. */

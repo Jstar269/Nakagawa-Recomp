@@ -482,7 +482,7 @@ static void (*s_exit_report[ACE_FEATURE_COUNT])(void);
 static uint64_t s_af_failures;
 static unsigned long s_cull_untracked;
 static AceSoftShadows s_soft;    /* the package's declaration; not part of SR_ACE, never reset by it */
-static unsigned long long s_stick_samples;   /* samples off rest the stick remap passed through */
+static unsigned long long s_stick_samples;   /* guest samples that took a remapped stick */
 static int s_stick_host;                     /* the host dead zone it used last, in centred counts */
 static unsigned long long s_load_skipped;
 static unsigned s_load_run;          /* consecutive logic updates with a skip, this one included */
@@ -527,8 +527,8 @@ static void win_reset(uint64_t now_ns) {
 static uint32_t s_last_flip_vcount, s_last_flip_fb;
 static int s_have_flip;
 static uint64_t s_rate_vblanks[ACE_RATE_COUNT];
-static uint64_t s_limited_windows;       /* PC LIMITED or GPU LIMITED */
-static uint64_t s_gpu_limited_windows;   /* of those, GPU LIMITED */
+static uint64_t s_limited_ns;       /* wall time of the windows judged PC LIMITED or GPU LIMITED */
+static uint64_t s_gpu_limited_ns;   /* of that, GPU LIMITED */
 static int s_ff_running;   /* ace_note_fast_forward: set by the scheduler, not by a run reset */
 static AcePace s_pace;
 static AcePaceStats s_pace_stats;
@@ -554,8 +554,8 @@ static void observation_reset(void) {
     s_shown_seq = 0;
     s_last_flip_vcount = s_last_flip_fb = 0; s_have_flip = 0;
     memset(s_rate_vblanks, 0, sizeof(s_rate_vblanks));
-    s_limited_windows = 0;
-    s_gpu_limited_windows = 0;
+    s_limited_ns = 0;
+    s_gpu_limited_ns = 0;
     ace_pace_reset(&s_pace);
     memset(&s_pace_stats, 0, sizeof(s_pace_stats));
     s_pace_vcount = 0;
@@ -612,11 +612,14 @@ static int ace_init_line(const char *spec, const char *report_path, int automati
         }
     }
     g_ace_on = 1;
-    fprintf(stderr, "ACE_MODE: on (tier=%s, af=%d, text=%s, readout=%s, notice=%s, wide=%s, "
-            "smooth=%s, sas=%s, tess=%s, twin=%s)\n", tier_word(s_req.tier), s_req.af, on_off(s_req.text),
-            on_off(s_req.readout), on_off(s_req.notice), wide_word(s_req.wide),
-            smooth_word(s_req.smooth), sas_word(s_req.sas), tess_word(s_req.tess),
-            on_off(s_req.twin));
+    /* The canonical line's keys and values, the optional ones included, so the stamp alone names
+       every part the run asked for. */
+    fputs("ACE_MODE: on (tier=", stderr);
+    for (const char *p = s_spec + strlen("v1;tier="); *p; p++) {
+        if (*p == ';') fputs(", ", stderr);
+        else fputc(*p, stderr);
+    }
+    fputs(")\n", stderr);
     if (s_req.stick)
         fprintf(stderr, "ACE_MODE: stick remap %d (the host stick starts past the game's square dead "
                         "zone of %d counts; the game reads changed stick values)\n",
@@ -771,6 +774,15 @@ int ace_lite_profile_apply(void) {
     return replaced;
 }
 
+#if defined(_WIN32)
+/* Whether the launch line turns Enhanced or Ace on. Says nothing: ace_init_line names a refusal. */
+static int ace_line_is_on(const char *spec) {
+    AceConfig c;
+    char why[64];
+    return spec && ace_parse_line(spec, &c, why, sizeof(why), NULL) && c.on;
+}
+#endif
+
 int ace_init_from_env(void) {
     char why[256];
     /* A variable that used to switch a part on refuses the run rather than doing nothing without a word,
@@ -790,9 +802,11 @@ int ace_init_from_env(void) {
 #if defined(_WIN32)
     /* The report's path is UTF-8 and may name a folder outside the ANSI code page (the player's
        user-data root under the user's profile): the wide environment carries it whole, where the
-       narrow getenv gives code-page bytes with '?' for the rest. */
+       narrow getenv gives code-page bytes with '?' for the rest. A run that writes no report (an
+       Authentic one, or a refused line) does not read it, so it has nothing to say about it. */
     char *report = NULL;
-    DWORD wn = GetEnvironmentVariableW(L"SR_ACE_REPORT", NULL, 0);
+    const char *spec = getenv("SR_ACE");
+    DWORD wn = ace_line_is_on(spec) ? GetEnvironmentVariableW(L"SR_ACE_REPORT", NULL, 0) : 0;
     if (wn > 0) {
         wchar_t *w = (wchar_t *)malloc((size_t)wn * sizeof(wchar_t));
         DWORD got = w ? GetEnvironmentVariableW(L"SR_ACE_REPORT", w, wn) : 0;
@@ -807,7 +821,7 @@ int ace_init_from_env(void) {
         if (!report && got > 0)
             fprintf(stderr, "ACE_MODE: SR_ACE_REPORT is not valid UTF-16: no report is written\n");
     }
-    int on = ace_init_line(getenv("SR_ACE"), report, automatic_load);
+    int on = ace_init_line(spec, report, automatic_load);
     free(report);
     return on;
 #else
@@ -939,13 +953,18 @@ void ace_stick_remap(uint8_t *lx, uint8_t *ly, int game_counts, int host_counts)
     *ly = stick_scale_axis(*ly, hy, target, m);
 }
 
-void ace_stick_sample(uint8_t *lx, uint8_t *ly, int host_counts) {
-    if (!g_ace_on || !s_eff.stick || !lx || !ly) return;
+int ace_stick_sample(uint8_t *lx, uint8_t *ly, int host_counts) {
+    if (!g_ace_on || !s_eff.stick || !lx || !ly) return 0;
     int d = host_counts;
     if (d < 0 || d >= 127) d = 0;
     s_stick_host = d;
-    if (*lx == 128u && *ly == 128u) return;
+    if (*lx == 128u && *ly == 128u) return 0;
     ace_stick_remap(lx, ly, s_eff.stick, d);
+    return 1;
+}
+
+void ace_note_stick_sample(void) {
+    if (!g_ace_on || !s_eff.stick) return;
     s_stick_samples++;
     s_confirmed[ACE_FEATURE_STICK] = 1;
 }
@@ -1384,8 +1403,8 @@ int ace_flip(uint32_t fb, uint32_t bytes, uint32_t vcount, uint64_t now_ns) {
         ace_readout_judge(&w, &s_view);
         s_have_view = 1;
         s_counters.windows++;
-        if (s_view.pc_limited) s_limited_windows++;
-        if (s_view.gpu_limited) s_gpu_limited_windows++;
+        if (s_view.pc_limited) s_limited_ns += w.wall_ns;
+        if (s_view.gpu_limited) s_gpu_limited_ns += w.wall_ns;
         win_reset(now_ns);
     }
     return new_frame;
@@ -1808,6 +1827,10 @@ void ace_note_frame_without_read(void) {
     if (ace_pad_requested()) s_latency.without_read++;
 }
 
+static unsigned long long whole_seconds(uint64_t ns) {
+    return (unsigned long long)(ns / 1000000000ull + (ns % 1000000000ull >= 500000000ull));
+}
+
 size_t ace_report_json(char *out, size_t cap) {
     size_t used = 0;
     int n;
@@ -1955,9 +1978,10 @@ size_t ace_report_json(char *out, size_t cap) {
             ACE_PUT("%s%llu", i ? ", " : "", (unsigned long long)ps->interval[i]);
         ACE_PUT("]},\n");
     }
-    /* pc_limited_seconds counts every second the readout marked, GPU LIMITED ones included. */
-    ACE_PUT("  \"gpu_limited_seconds\": %llu,\n", (unsigned long long)s_gpu_limited_windows);
-    ACE_PUT("  \"pc_limited_seconds\": %llu\n}\n", (unsigned long long)s_limited_windows);
+    /* The wall time of the windows the readout marked, to the nearest second; pc_limited_seconds
+       includes the GPU LIMITED ones. */
+    ACE_PUT("  \"gpu_limited_seconds\": %llu,\n", whole_seconds(s_gpu_limited_ns));
+    ACE_PUT("  \"pc_limited_seconds\": %llu\n}\n", whole_seconds(s_limited_ns));
 #undef ACE_PUT
     return used;
 }
@@ -2038,15 +2062,21 @@ void ace_finish(void) {
                 (unsigned long long)s_pad_plan.late_unheld, (unsigned long long)s_pad_plan.refreshed);
     if (s_req.smooth && s_have_aux_stats) {
         const AceSmoothAuxStats *a = &s_aux_stats;
-        fprintf(stderr, "ACE_MODE: smooth inputs (pairs %llu: HUD mask %llu, depth %llu; HUD boxes kept "
-                        "%llu, dropped %llu: %llu large, %llu sampling a target, %llu off screen, %llu past "
-                        "the limit; frames without a mask %llu, without depth %llu)\n",
+        /* Every count of the report's smooth_aux block; "dropped" is the sum of the four after it. */
+        fprintf(stderr, "ACE_MODE: smooth inputs (pairs %llu: HUD mask %llu, depth %llu; depth copies refused "
+                        "%llu; HUD boxes kept %llu, merged %llu, dropped %llu: %llu large, %llu sampling a "
+                        "target, %llu off screen, %llu past the limit; frames with a mask %llu, past the mask "
+                        "limit %llu, with depth %llu, with unwritten depth %llu, with no depth buffer %llu; "
+                        "inputs not shown %llu)\n",
                 (unsigned long long)a->pairs, (unsigned long long)a->pairs_mask,
-                (unsigned long long)a->pairs_depth, (unsigned long long)a->boxes_kept,
+                (unsigned long long)a->pairs_depth, (unsigned long long)a->depth_refused,
+                (unsigned long long)a->boxes_kept, (unsigned long long)a->boxes_merged,
                 (unsigned long long)aux_dropped(a), (unsigned long long)a->boxes_large,
                 (unsigned long long)a->boxes_target, (unsigned long long)a->boxes_outside,
-                (unsigned long long)a->boxes_full, (unsigned long long)a->frames_overflow,
-                (unsigned long long)(a->frames_depth_unwritten + a->frames_depth_none + a->depth_refused));
+                (unsigned long long)a->boxes_full, (unsigned long long)a->frames_mask,
+                (unsigned long long)a->frames_overflow, (unsigned long long)a->frames_depth,
+                (unsigned long long)a->frames_depth_unwritten, (unsigned long long)a->frames_depth_none,
+                (unsigned long long)a->published_unshown);
     }
     if (!s_report_path[0]) return;
     if (!len) {

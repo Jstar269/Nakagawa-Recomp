@@ -320,9 +320,13 @@ int ace_stick_host_counts(int deadzone_inner_x, int deadzone_inner_y);
  * zone either way. Pure: no state, no I/O. */
 void ace_stick_remap(uint8_t *lx, uint8_t *ly, int game_counts, int host_counts);
 /* The run's remap of one live host sample: does nothing unless Ace is on with stick=<counts>.
- * Counts the samples off rest it passed through the curve (the report's samples_remapped),
- * confirms the feature at the first one, and keeps host_counts for the report. */
-void ace_stick_sample(uint8_t *lx, uint8_t *ly, int host_counts);
+ * Returns 1 when the sample was off rest and went through the curve, and keeps host_counts for
+ * the report. */
+int ace_stick_sample(uint8_t *lx, uint8_t *ly, int host_counts);
+/* A guest sample took a stick ace_stick_sample returned 1 for. Counts it (the report's
+ * samples_remapped) and confirms the feature. A route or a replay that replaces the live stick
+ * leaves nothing to count, so such a run reports the remap unavailable. */
+void ace_note_stick_sample(void);
 
 /* A vblank_wait_skip site of the title's Ace load part (contract 9.8 and 11.3.10), asked by
  * nk_ace_load_skip_wait() (recomp.h, src/rt/hle_display.c) once that call would block: nonzero
@@ -846,9 +850,10 @@ AcePadPlan *ace_pad_plan(void);
 /* Input latency, the runtime's own measure: for each presented new guest frame the guest set
  * after a pad read (any read path, peeks and latches included) that no earlier measured frame was
  * charged with, the host time from the input poll behind the newest sample read to the runtime's
- * present of the frame. Every other present, a repeat of the frame already shown or a new frame
- * set with no such read, is counted in without_read and not measured: the age of an older read is
- * not the latency of that frame. Half-millisecond bins; the last bin holds everything above. */
+ * present of the frame. Every other present, a repeat of the frame already shown, pixels the CPU
+ * changed in it or a new frame set with no such read, is counted in without_read and not measured:
+ * the age of an older read is not the latency of that frame. A present the presenter refused is in
+ * neither. Half-millisecond bins; the last bin holds everything above. */
 #define ACE_LAT_BIN_NS 500000ull
 #define ACE_LAT_BINS 160u
 typedef struct {

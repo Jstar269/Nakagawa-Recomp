@@ -2784,8 +2784,8 @@ The Vulkan runtime (`src/rt/gpu_sdl3vk/`) includes an opt-in in-game performance
     measure updates per real second in a clip, subtract the first count from the second and divide by the difference
     in seconds. Use two samples from the same run without a counter reset between them. A load alone does not reset
     the displayed count.
-  - **60 FPS logic** (enhancement builds only): when a 60 Hz logic package runs below 57 updates per second for
-    three seconds, a red `60 FPS logic: <n>/s - SLOWED` line appears, also with the HUD off: then as a chip under
+  - **60 FPS logic** (enhancement builds only): when a 60 Hz logic package runs below 57 updates per 60 guest
+    VBLANKs for three such windows in a row, a red `60 FPS logic: <n>/60 - SLOWED` line appears, also with the HUD off: then as a chip under
     Ace Mode's speed readout when the in-game UI is up, or in a box of its own at the top left without it
     ([ENHANCEMENT_CONTRACT.md section 9.5](ENHANCEMENT_CONTRACT.md#95-update-boundary-gating-counts-logic-updates)).
 - **Timing and Performance Guarantees**:

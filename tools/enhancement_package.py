@@ -2705,11 +2705,10 @@ def elf_constant_reader(elf: Any) -> ReadFn:
     ``None``. That is data the title cannot change while it runs, which is what a site reference
     may pin (contract section 9.2): a value read here at build time is the value at run time."""
     def read_const(vaddr: int, count: int) -> bytes | None:
-        rebase = elf.reloc.lo if elf.reloc is not None else 0
         for sec in elf.sections:
             if sec["typ"] != 1 or not sec["flags"] & 2 or sec["flags"] & 5:
                 continue
-            lo = sec["addr"] + rebase
+            lo = sec["addr"]   # already the loaded address, as in elf_readers
             if lo <= vaddr and vaddr + count <= lo + sec["size"]:
                 raw = elf.read_at_vaddr(vaddr, count)
                 return None if raw is None else bytes(raw)
