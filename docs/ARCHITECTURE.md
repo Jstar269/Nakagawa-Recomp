@@ -283,7 +283,9 @@ These tools run on the development host before the native compiler.
   every withdrawn address a boundary), and withdraws it when that body holds a word
   `reserved_encoding` judges no instruction (a reserved opcode, SPECIAL function or REGIMM `rt`,
   or a `blez`/`bgtz` form with `rt` set). The emitter and the interpreter refuse every such word,
-  so codegen could not have translated that body: a withdrawal takes no translation away. The body
+  so codegen could not have translated that body: a withdrawal takes no translation away. The
+  padding after a return is judged by the code it pads, since an entry there ends the padding's own
+  body: it is withdrawn, and void, when that code is. The body
   judged is the split walk's (no edge enters another entry), which every form of the generated
   walk owns. A seed that a body which stays may own (the unsplit walk's reach of a kept entry or
   of a clean candidate, which follows a conditional edge into another entry) is never withdrawn,

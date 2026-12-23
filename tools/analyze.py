@@ -2778,6 +2778,21 @@ def _promote_tail_calls(d):
     return pending_tail_calls
 
 
+def _padded_instruction(d, gap):
+    """The address of the first word past the `nop` padding at ``gap``, the word after a return's
+    delay slot. ``None`` when no `jr $ra` stands before that slot, when ``gap`` is no `nop`, or
+    when the padding ends the image's code."""
+    def word_at(address):
+        raw = d.elf.read_at_vaddr(address, 4)
+        return None if raw is None or len(raw) < 4 else int.from_bytes(raw, "little")
+    if word_at(gap) != 0 or word_at(gap - 8) != 0x03E00008:
+        return None
+    entry = gap
+    while in_ranges(entry, d.ranges) and word_at(entry) == 0:
+        entry += 4
+    return entry if in_ranges(entry, d.ranges) and word_at(entry) is not None else None
+
+
 def _entry_after_padding(d, gap):
     """The first instruction after the `nop` padding a gap function begins with, or ``None``.
 
@@ -2788,16 +2803,9 @@ def _entry_after_padding(d, gap):
     another entry already has the word, when the padding ends the image's code, or when the word
     is a bare `jr $ra`: as beside known code (_fill_gaps), a thin return stub is an entry only
     when a pointer names it."""
-    def word_at(address):
-        raw = d.elf.read_at_vaddr(address, 4)
-        return None if raw is None or len(raw) < 4 else int.from_bytes(raw, "little")
-    if word_at(gap - 8) != 0x03E00008:
-        return None
-    entry = gap
-    while in_ranges(entry, d.ranges) and word_at(entry) == 0:
-        entry += 4
-    if (entry == gap or entry in d.functions or entry in d.covered or entry in d.non_code
-            or not in_ranges(entry, d.ranges) or word_at(entry) in (None, 0x03E00008)):
+    entry = _padded_instruction(d, gap)
+    if (entry is None or entry in d.functions or entry in d.covered or entry in d.non_code
+            or int.from_bytes(d.elf.read_at_vaddr(entry, 4), "little") == 0x03E00008):
         return None
     return entry
 
@@ -3550,6 +3558,8 @@ def _non_code_entries(d, structural, evidence_cache=None):
     - a candidate whose body holds a reserved word is withdrawn, unless a body that stays
       reaches it without a guest patch: code generation could not have translated its body,
       so the withdrawal takes no translation away;
+    - a candidate that is the padding after a return (_padded_instruction) is judged by the code
+      it pads: an entry there ends the candidate's own body before any reserved word;
     - an entry the structure names, and every candidate or entry whose body holds no reserved
       word, stays, and its possible reach, including guest patches, is owned.
 
@@ -3572,12 +3582,16 @@ def _non_code_entries(d, structural, evidence_cache=None):
     walks = {ranges: _BodyWalk(d.elf, ranges, boundaries, d.jumps) for ranges in groups}
     hits, reached, owned = {}, set(), set()
     for ranges, starts in groups.items():
-        found_here = walks[ranges].reserved(starts, evidence)
-        hits.update(found_here)
+        hits.update(walks[ranges].reserved(starts, evidence))
+    for gap in sorted(candidates - hits.keys()):
+        padded = _padded_instruction(d, gap)
+        if padded in hits and padded not in structural:
+            hits[gap] = hits[padded]
+    for ranges, starts in groups.items():
         # Every clean body stays, an entry's or not: a clean seed that a data body's trace ran
         # over first is not an entry yet, and becomes one once that body is withdrawn.
         clean = [a for a in starts
-                 if a not in d.non_code and (a in structural or a not in found_here)]
+                 if a not in d.non_code and (a in structural or a not in hits)]
         # A possible patch past a taken branch keeps those bytes executable, but is not
         # evidence that a reserved data seed on that path is itself a callable entry.
         reached |= walks[ranges].reach(clean, patched_fallthrough=False)
@@ -3593,6 +3607,11 @@ def _non_code_entries(d, structural, evidence_cache=None):
         shadow |= walks[ranges].reach(withdrawn)
         void |= walks[ranges].doomed(withdrawn, evidence)
         owned |= walks[ranges].reach([a for a in starts if a in d.functions and a not in found])
+    # Withdrawn padding only runs on into the code it pads, so it is void when that code is.
+    for gap in sorted(found.keys() | d.non_code):
+        padded = _padded_instruction(d, gap)
+        if padded in void:
+            void.update(range(gap, padded, 4))
     # A word a body that stays runs, or the delay slot of a transfer that stays, is not void.
     void = next(iter(walks.values())).without_live_slots(void - owned) if walks else set()
     return found, frozenset(void), frozenset(shadow - owned)
