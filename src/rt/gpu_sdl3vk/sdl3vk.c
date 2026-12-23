@@ -1986,7 +1986,7 @@ static int start_surface_returned(unsigned *seen) {
     if (away) fprintf(stderr, "sdl3vk: the app is not in front, so its window has no surface; the "
                               "start waits until it is back\n");
     while (away && !quit && (s_app_background || (s_win && window_surface_absent()))) {
-        (void)SDL_WaitEventTimeout(NULL, 50);
+        sdl3vk_wait_events(50u);
         if (s_start_surface_fn) s_start_surface_fn(1);
         poll_input(&quit);
     }

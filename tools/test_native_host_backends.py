@@ -804,7 +804,8 @@ class NativeHostExitSourceTests(unittest.TestCase):
         # gui_pump (SDL3, Win32), gui_present (GPU and software presenters), the pause overlay's
         # frame (poll, present) and leave (poll), its Quit to library (#1159), the pause's own
         # quit helper, and the named stop of a renderer that turned terminal (#3741), after
-        # either of its two stop lines (a lost device, or a display it cannot use, #4545).
+        # either of its two stop lines (a lost device, or a display it cannot use, #4545); and a
+        # start the player closed while it waited for the window's surface (#5500).
         sites = {"if (!sdl3vk_poll()) gui_quit_request();": 2,
                  "GUI_RENDERER_LOST_BOUNDARY);\n    }\n    gui_quit_request();\n}": 1,
                  "if (msg.message == WM_QUIT) { gui_quit_request(); continue; }": 1,
@@ -814,7 +815,8 @@ class NativeHostExitSourceTests(unittest.TestCase):
                  "if (!sdl3vk_poll()) return gui_pause_quit();": 1,
                  "if (presented == 0) return gui_pause_quit();": 1,
                  "gui_quit_request();\n        if (!gui_stop_requested()) s_pause_resume = 1;": 1,
-                 "    gui_quit_request();\n    return gui_stop_requested() ?": 1}
+                 "    gui_quit_request();\n    return gui_stop_requested() ?": 1,
+                 "gui_quit_request();\n                return;": 1}
         for site, count in sites.items():
             self.assertEqual(gui.count(site), count, f"quit site missing: {site}")
         self.assertEqual(gui.count("gui_quit_request();"),
