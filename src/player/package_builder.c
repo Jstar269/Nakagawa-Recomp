@@ -1671,8 +1671,35 @@ static bool curl_system_path_allowed(const char *resolved) {
     return false;
 }
 
+static void *curl_system_open(const char *path) {
+    return dlopen(path, RTLD_NOW | RTLD_LOCAL);
+}
+
 static void *curl_system_symbol(void *library, const char *symbol) {
     return dlsym(library, symbol);
+}
+
+bool package_http_curl_load(PackageCurlApi *api, const PackageCurlOpener *opener) {
+    memset(api, 0, sizeof(*api));
+    /* Resolve distro soname links first. Open only the approved absolute filename,
+       outside the loader's RUNPATH and LD_LIBRARY_PATH search for libcurl itself. */
+    for (size_t i = 0; i < sizeof(k_curl_names) / sizeof(k_curl_names[0]); i++) {
+        for (size_t j = 0; j < sizeof(k_system_dirs) / sizeof(k_system_dirs[0]); j++) {
+            char path[64];
+            char resolved[PATH_MAX];
+            void *library;
+            snprintf(path, sizeof(path), "%s/%s", k_system_dirs[j], k_curl_names[i]);
+            if (!opener->resolve(path, resolved, sizeof(resolved)) ||
+                !curl_system_path_allowed(resolved)) continue;
+            library = opener->open(resolved);
+            if (!library) continue;
+            if (package_http_curl_bind(api, opener->lookup, library) &&
+                api->global_init((long)NK_CURL_GLOBAL_DEFAULT) == 0) return true;
+            memset(api, 0, sizeof(*api));
+            (void)opener->close(library);
+        }
+    }
+    return false;
 }
 
 typedef enum {
@@ -1681,6 +1708,8 @@ typedef enum {
 } CurlSystemState;
 
 static CurlSystemState curl_system_load(PackageCurlApi *api) {
+    static const PackageCurlOpener opener = {nk_platform_real_path, curl_system_open,
+                                             curl_system_symbol, dlclose};
     char executable[PATH_MAX];
     char *basename;
 
@@ -1697,26 +1726,7 @@ static CurlSystemState curl_system_load(PackageCurlApi *api) {
         if (lstat(executable, &entry) == 0) return CURL_SYSTEM_SIDECAR;
         if (errno != ENOENT) return CURL_SYSTEM_MISSING;
     }
-
-    /* Resolve distro soname links first. Open only the approved absolute filename,
-       outside the loader's RUNPATH and LD_LIBRARY_PATH search for libcurl itself. */
-    for (size_t i = 0; i < sizeof(k_curl_names) / sizeof(k_curl_names[0]); i++) {
-        for (size_t j = 0; j < sizeof(k_system_dirs) / sizeof(k_system_dirs[0]); j++) {
-            char path[64];
-            char resolved[PATH_MAX];
-            void *library;
-            snprintf(path, sizeof(path), "%s/%s", k_system_dirs[j], k_curl_names[i]);
-            if (!nk_platform_real_path(path, resolved, sizeof(resolved)) ||
-                !curl_system_path_allowed(resolved)) continue;
-            library = dlopen(resolved, RTLD_NOW | RTLD_LOCAL);
-            if (!library) continue;
-            if (package_http_curl_bind(api, curl_system_symbol, library) &&
-                api->global_init((long)NK_CURL_GLOBAL_DEFAULT) == 0) return CURL_SYSTEM_BOUND;
-            memset(api, 0, sizeof(*api));
-            dlclose(library);
-        }
-    }
-    return CURL_SYSTEM_MISSING;
+    return package_http_curl_load(api, &opener) ? CURL_SYSTEM_BOUND : CURL_SYSTEM_MISSING;
 }
 
 static const PackageCurlApi *curl_system_api(bool *sidecar) {
@@ -1933,6 +1943,16 @@ static bool curl_read(void *context, unsigned char *buffer, size_t capacity,
                       size_t *bytes_read);
 static void curl_close(void *context);
 
+/* A request that ended without an answer: refused when a cancel came, as WinHTTP's transport
+   reports it (#5168), else failed in the given words. */
+static bool curl_request_unanswered(PackageCurlRequest *request, PackageHttpHop *hop,
+                                    const char *failure) {
+    if (http_cancel_requested(request->cancel)) hop->refused = k_request_cancelled;
+    else hop->failure = failure;
+    curl_request_free(request);
+    return false;
+}
+
 static bool curl_request_open(const PackageCurlClient *client, const char *url,
                               const char *user_agent, PackageHttpHop *hop) {
     const PackageCurlApi *api = client ? client->api : NULL;
@@ -1984,9 +2004,7 @@ static bool curl_request_open(const PackageCurlClient *client, const char *url,
             if (interim >= 200) break;
         }
         if (http_cancel_requested(request->cancel)) {
-            hop->failure = "the request was cancelled";
-            curl_request_free(request);
-            return false;
+            return curl_request_unanswered(request, hop, NULL);
         }
         curl_request_wait(request);
         if (request->done) break;
@@ -1994,15 +2012,12 @@ static bool curl_request_open(const PackageCurlClient *client, const char *url,
     if (request->done && request->result != 0) {
         /* No answer: no connection, a timeout, or a certificate libcurl did not accept. */
         const char *words = request->result > 0 ? api->easy_strerror(request->result) : NULL;
-        hop->failure = words && words[0] ? words : "libcurl ended the request without an answer";
-        curl_request_free(request);
-        return false;
+        return curl_request_unanswered(request, hop, words && words[0] ? words
+                                       : "libcurl ended the request without an answer");
     }
     if (api->easy_getinfo(request->easy, NK_CURLINFO_RESPONSE_CODE, &status) != 0 ||
         status < 200 || status > 599) {
-        hop->failure = "libcurl gave no HTTP status";
-        curl_request_free(request);
-        return false;
+        return curl_request_unanswered(request, hop, "libcurl gave no HTTP status");
     }
     if (api->easy_getinfo(request->easy, NK_CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &announced) != 0) {
         announced = -1;

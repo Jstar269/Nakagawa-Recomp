@@ -528,8 +528,9 @@ typedef struct {
                  size_t *bytes_read);
     void (*close)(void *context);
     int http_status;          /* 0 when no HTTP response arrived */
-    /* Set, with false returned, when the transport refused the request before sending it, and
-     * why: nothing was sent, so sending it again is refused the same way. NULL otherwise. */
+    /* Set, with false returned, when the transport refused the request before sending it, or a
+     * cancel ended it before its answer (PackageHttpCancel), and why: sending it again is refused
+     * the same way. NULL otherwise. */
     const char *refused;
     /* Set, with false returned, when the host's HTTPS client tried the request and got no
      * answer, in the client's own words (a TLS failure, a timeout): text for a log, never for
@@ -547,8 +548,8 @@ typedef bool (*PackageDownloadContinue)(void *context, uint64_t received,
  * player's shutdown waited for a RetroAchievements request still on its way, up to WinHTTP's
  * timeouts). package_http_cancel ends the request using it now: a WinHTTP call in progress on it
  * fails (its handle is closed), and no later call on it, a read of its response included, starts. A
- * request started after it is refused before anything is opened or sent
- * (PackageHttpResponse.refused). The libcurl transport checks a flag between library calls.
+ * request started after it is refused before anything is opened or sent, and one it ends before
+ * the answer is reported the same way (PackageHttpResponse.refused). The libcurl transport checks a flag between library calls.
  * A synchronous DNS lookup can delay that check until it returns. Destroy it only
  * once no request uses it. NULL from create when there is no memory. */
 typedef struct PackageHttpCancel PackageHttpCancel;
@@ -637,8 +638,8 @@ typedef struct {
     bool (*read)(void *context, unsigned char *buffer, size_t capacity,
                  size_t *bytes_read);
     void (*close)(void *context);
-    /* With false returned, and either may stay NULL: why nothing was sent
-       (PackageHttpResponse.refused), or the client's own words for a request that got no
+    /* With false returned, and either may stay NULL: why nothing was sent, or that a cancel
+       ended the request (PackageHttpResponse.refused), or the client's own words for a request that got no
        answer (PackageHttpResponse.failure). Both must outlive the call. */
     const char *refused;
     const char *failure;
@@ -652,7 +653,8 @@ typedef bool (*PackageHttpGetOnce)(void *context, const char *url, const char *u
                                    PackageHttpHop *hop);
 
 /* PackageHttpResponse.refused when a host's HTTPS client is not there to send anything
-   (Linux: the system's libcurl is missing, or lacks a function the transport needs). */
+   (Linux: the system's libcurl is missing, or lacks a function the transport needs, as one
+   before 7.66.0 lacks curl_multi_poll). */
 #define PACKAGE_HTTP_REFUSED_NO_CLIENT "refused: this device has no HTTPS client to use"
 #define PACKAGE_HTTP_REFUSED_LOCAL_CURL "refused: libcurl beside the Nakagawa executable"
 
@@ -707,6 +709,22 @@ typedef struct {
    libcurl. */
 bool package_http_curl_bind(PackageCurlApi *api,
                             void *(*lookup)(void *context, const char *symbol), void *context);
+
+/* How the Linux loader reaches a library: the system's functions in the player, a test's own in
+   a test. resolve is nk_platform_real_path's; open, lookup and close are dlopen's, dlsym's and
+   dlclose's. */
+typedef struct {
+    bool (*resolve)(const char *path, char *resolved, size_t capacity);
+    void *(*open)(const char *path);
+    void *(*lookup)(void *library, const char *symbol);
+    int (*close)(void *library);
+} PackageCurlOpener;
+
+/* The choice package_http_curl_system makes, on Linux only: "libcurl.so.4" in each system library
+   folder, then "libcurl-gnutls.so.4" in each. The first that opens, has every function and starts
+   (curl_global_init) stays open and fills api; one that opens and fails is closed and the next
+   is tried. False, with api cleared, when none is left. */
+bool package_http_curl_load(PackageCurlApi *api, const PackageCurlOpener *opener);
 
 /* The system's libcurl ("libcurl.so.4", else "libcurl-gnutls.so.4"), loaded and bound on the
    first call from any thread and kept for the life of the process. NULL when it is missing,

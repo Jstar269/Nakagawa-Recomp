@@ -227,7 +227,10 @@ bool nk_update_expected_sha256(const NkUpdateRelease *release, const NkUpdateSig
 /* Asks GitHub for the latest full release (NK_UPDATE_RELEASES_URL) and compares it, for
    target (NULL: nk_update_host_target()), with current_version. A NULL transport is the
    native one: where there is none the check is UPDATE_PLATFORM_UNSUPPORTED, and where the
-   host's HTTPS client is missing (Linux without libcurl) it is UPDATE_TRANSPORT_MISSING. */
+   host's HTTPS client is missing (Linux without libcurl 7.66 or newer) it is
+   UPDATE_TRANSPORT_MISSING. With the native transport, transport_context is NULL or a
+   PackageHttpOptions whose cancel ends its requests from another thread; the user agent is
+   always NK_UPDATE_USER_AGENT. */
 bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
                      void *transport_context, const char *current_version,
                      NkUpdateCheckResult *result, NkUpdateError *error);
@@ -242,7 +245,9 @@ typedef struct {
    with keys; NULL asks for nothing and fails with UPDATE_NO_SIGNING_KEY), then the file.
    On success out_zip_path names the verified file and out_identity, if supplied, receives
    the authenticated digest and checked size. On any failure nothing is left behind.
-   progress may cancel by returning false. */
+   progress may cancel by returning false. It is called after each part of the file, and once
+   more, with 0 received, when a request fails: false then says the user stopped it, and the
+   error is UPDATE_DOWNLOAD_CANCELLED. transport and transport_context are nk_update_check's. */
 bool nk_update_download(PackageHttpOpen transport, void *transport_context,
                         const NkUpdateRelease *release, const NkUpdateSigningKeys *keys,
                         const char *downloads_dir, PackageDownloadContinue progress,

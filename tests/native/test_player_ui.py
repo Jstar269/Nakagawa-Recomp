@@ -9711,6 +9711,22 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["view"], "updates")
 
+    def test_cancel_ends_an_update_download_that_waits_inside_a_read(self) -> None:
+        """#5211: the connection stalls inside one read of the release file, and Cancel ends that
+        read. Failing before: Cancel was looked at only between two reads, so the page waited out
+        the transport's own limit (60 s here, longer than this script waits) and then said that
+        GitHub could not be reached."""
+        run, steps, requests = self.update_run(
+            "updates",
+            self.UPDATE_TO_DOWNLOAD + (
+                f"WAIT_UPDATE=downloading,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=500", "KEY_RETURN",
+                "WAIT_UPDATE=failed,20000"),
+            {}, env_extra={"NK_UI_TEST_UPDATE_STALL": "1"})
+        self.assertIn("[PLAYER_UI_TEST] update_stalled", str(run["stdout"]))
+        self.assertEqual([step["update"] for step in steps], ["available", "failed"], steps)
+        self.assertEqual(steps[-1]["error"], "UPDATE_DOWNLOAD_CANCELLED")
+        self.assertTrue(requests[-1].endswith("/" + UPDATE_PLATFORM_FILE), requests)
+
     # After a refused download: a frame with its focus, then the control beside the focused one.
     UPDATE_NO_PAGE = ("WAIT_MS=200", "KEY_RIGHT", "KEY_RETURN", "WAIT_MS=200")
 

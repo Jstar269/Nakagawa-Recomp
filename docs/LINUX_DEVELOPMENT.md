@@ -232,8 +232,8 @@ rebuild with SDL3_ttf installed.
   (`libcurl.so.4`, or Debian's `libcurl-gnutls.so.4`), which the player loads when the first
   request is made. The player uses standard system library directories and refuses requests if
   a libcurl file with either name is beside its executable. Nothing links it and no build step
-  needs it. Without it the player starts as
-  usual, and the Updates page shows a "libcurl is missing" card (`UPDATE_TRANSPORT_MISSING`) with
+  needs it. Without libcurl 7.66 or newer the player starts as
+  usual, and the Updates page shows a "libcurl is missing or too old" card (`UPDATE_TRANSPORT_MISSING`) with
   the release page link. **Download** checks the release's `linux-x64.tar.gz` against its signed
   SHA-256 and keeps it in the data folder's `downloads` folder. Experimental until it has
   run on a real Linux desktop ([`SETUP.md`](SETUP.md#network-use) has the request and its limits).

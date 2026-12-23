@@ -12365,8 +12365,8 @@ static void test_online_play_text_is_never_cut(void) {
         static const char *const why_ends[] = {"Live list unavailable", "restart Nakagawa."};
         g_online_play_list_shipped = true;
         g_online_play_list_why =
-            "Live list unavailable: Nakagawa couldn't load this device's libcurl. Install it from "
-            "your system's packages, then restart Nakagawa."; /* pinned in test_adhoc_servers.c */
+            "Live list unavailable: Nakagawa couldn't load libcurl 7.66 or newer. Install or update it "
+            "from your system's packages, then restart Nakagawa."; /* pinned in test_adhoc_servers.c */
         g_flow_text_size_pct = 150;
         CHECK(flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_SERVERS, 960, 540,
                                    ONLINE_PLAY_TEST_LIST, why_ends,

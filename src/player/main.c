@@ -1998,7 +1998,7 @@ typedef struct {
     SDL_AtomicInt cancel;
     SDL_AtomicInt received_kib;
     PackageHttpOpen transport;   /* NULL: the native one */
-    void *transport_context;
+    PackageHttpOptions http;     /* its cancel ends a request that waits on the network */
     NkUpdateRelease release;
     NkUpdateSigningKeys signing_keys;
     bool has_signing_keys;       /* false: the download fails closed, asking nothing */
@@ -2039,11 +2039,11 @@ static int SDLCALL player_update_thread_main(void *userdata) {
     switch (job->kind) {
         case PLAYER_UPDATE_JOB_CHECK:
             /* NULL: this build's platform, on the Early Release channel. */
-            job->ok = nk_update_check(NULL, job->transport, job->transport_context,
+            job->ok = nk_update_check(NULL, job->transport, &job->http,
                                       NK_PLAYER_VERSION, &job->check, &job->error);
             break;
         case PLAYER_UPDATE_JOB_DOWNLOAD:
-            job->ok = nk_update_download(job->transport, job->transport_context, &job->release,
+            job->ok = nk_update_download(job->transport, &job->http, &job->release,
                                          job->has_signing_keys ? &job->signing_keys : NULL,
                                          job->downloads_dir, player_update_progress, job,
                                          job->zip_path, sizeof(job->zip_path),
@@ -2059,6 +2059,18 @@ static int SDLCALL player_update_thread_main(void *userdata) {
     return 0;
 }
 
+static void player_update_job_free(PlayerUpdateJob *job) {
+    if (!job) return;
+    package_http_cancel_destroy(job->http.cancel);
+    free(job);
+}
+
+/* Ends the job's request now, one waiting inside a read included (#5211). The flag comes first:
+   the job's thread asks player_update_progress why its request failed. */
+static void player_update_cancel(PlayerUpdateJob *job) {
+    SDL_SetAtomicInt(&job->cancel, 1);
+    package_http_cancel(job->http.cancel);
+}
 
 static void player_update_fail(PlayerApp *app, PlayerUpdatePhase step, const char *code,
                                const char *title, const char *message) {
@@ -2087,7 +2099,9 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
         }
     }
     job = (PlayerUpdateJob *)calloc(1, sizeof(*job));
-    if (!job) {
+    if (job) job->http.cancel = package_http_cancel_create();
+    if (!job || !job->http.cancel) {
+        player_update_job_free(job);
         player_update_fail(app, step, "UPDATE_START_FAILED", "Couldn't start",
                            "Nakagawa couldn't start this step. Restart it and try again.");
         return;
@@ -2101,7 +2115,7 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
     if (!nk_platform_get_path(NK_PATH_DATA, data_dir, sizeof(data_dir)) ||
         snprintf(job->downloads_dir, sizeof(job->downloads_dir), "%s%cdownloads", data_dir,
                  nk_platform_path_separator()) >= (int)sizeof(job->downloads_dir)) {
-        free(job);
+        player_update_job_free(job);
         player_update_fail(app, step, "DATA_DIR_UNAVAILABLE", "Couldn't start",
                            "Nakagawa's data folder isn't available, so the download can't be saved.");
         return;
@@ -2116,7 +2130,7 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
     if (kind == PLAYER_UPDATE_JOB_INSTALL && player_app_uses_portable_data(app) &&
         !nk_update_portable_install_folder(app->install_root, job->release.zip_name,
                                            job->install_dir, sizeof(job->install_dir))) {
-        free(job);
+        player_update_job_free(job);
         player_update_fail(app, step, "UPDATE_INSTALL_PATH", "Couldn't install",
                            nk_platform_host_kind() == NK_HOST_WINDOWS
                                ? "Nakagawa couldn't choose a folder beside this portable copy for "
@@ -2131,7 +2145,7 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
         !nk_update_install_folder(app->install_root, job->downloads_dir,
                                   job->release.zip_name, job->install_dir,
                                   sizeof(job->install_dir))) {
-        free(job);
+        player_update_job_free(job);
         player_update_fail(app, step, "UPDATE_INSTALL_PATH", "Couldn't install",
                            nk_platform_host_kind() == NK_HOST_WINDOWS
                                ? "The new version's folder path is too long. Unpack the "
@@ -2142,7 +2156,7 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
     }
     job->thread = SDL_CreateThread(player_update_thread_main, "nakagawa-update", job);
     if (!job->thread) {
-        free(job);
+        player_update_job_free(job);
         player_update_fail(app, step, "UPDATE_START_FAILED", "Couldn't start",
                            "Nakagawa couldn't start this step. Restart it and try again.");
         return;
@@ -2210,17 +2224,17 @@ static void player_update_poll(PlayerApp *app) {
         app->update.phase = PLAYER_UPDATE_INSTALLED;
     }
     app->update.from_start = false;
-    free(job);
+    player_update_job_free(job);
 }
 
 /* Closing the player never waits on GitHub: a running step is told to stop and
    left to end with the process. */
 static void player_update_shutdown(void) {
     if (!s_update_job) return;
-    SDL_SetAtomicInt(&s_update_job->cancel, 1);
+    player_update_cancel(s_update_job);
     if (SDL_GetAtomicInt(&s_update_job->done)) {
         SDL_WaitThread(s_update_job->thread, NULL);
-        free(s_update_job);
+        player_update_job_free(s_update_job);
     } else {
         SDL_DetachThread(s_update_job->thread);
     }
@@ -3166,7 +3180,7 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             break;
         case PLAYER_UI_SETTINGS_CANCEL_UPDATE:
             if (s_update_job && s_update_job->kind == PLAYER_UPDATE_JOB_DOWNLOAD) {
-                SDL_SetAtomicInt(&s_update_job->cancel, 1);
+                player_update_cancel(s_update_job);
             }
             break;
         case PLAYER_UI_SETTINGS_INSTALL_UPDATE:

@@ -851,10 +851,15 @@ static void unopened_error(const PackageHttpResponse *response, NkUpdateError *e
     }
 }
 
-static PackageHttpOpen resolve_transport(PackageHttpOpen transport, void **context) {
-    static const PackageHttpOptions options = { NK_UPDATE_USER_AGENT, NULL };
+/* The transport to use, with its context. For the native one that is native: the update's own
+   user agent, and the cancel of the PackageHttpOptions the caller gave, if any. */
+static PackageHttpOpen resolve_transport(PackageHttpOpen transport, void **context,
+                                         PackageHttpOptions *native) {
+    const PackageHttpOptions *given = (const PackageHttpOptions *)*context;
     if (transport) return transport;
-    *context = (void *)&options;
+    native->user_agent = NK_UPDATE_USER_AGENT;
+    native->cancel = given ? given->cancel : NULL;
+    *context = native;
     return package_builder_native_transport();
 }
 
@@ -954,6 +959,7 @@ done:
 bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
                      void *transport_context, const char *current_version,
                      NkUpdateCheckResult *result, NkUpdateError *error) {
+    PackageHttpOptions native;
     char *json = NULL;
     size_t length = 0;
     int status = 0;
@@ -966,7 +972,7 @@ bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
                   NK_UI_STR(UPDATE_VERSION_UNKNOWN_BODY));
         return false;
     }
-    transport = resolve_transport(transport, &transport_context);
+    transport = resolve_transport(transport, &transport_context, &native);
     if (!transport) return unsupported(error);
     if (!fetch_text(transport, transport_context, NK_UPDATE_RELEASES_URL, NK_UPDATE_API_HOSTS,
                     NK_UPDATE_MAX_RELEASES_BYTES, &json, &length, &status, error)) {
@@ -1016,11 +1022,12 @@ static void download_error(const char *code, const char *message, const char *fo
     }
 }
 
-bool nk_update_download(PackageHttpOpen transport, void *transport_context,
-                        const NkUpdateRelease *release, const NkUpdateSigningKeys *keys,
-                        const char *downloads_dir, PackageDownloadContinue progress,
-                        void *progress_context, char *out_zip_path, size_t out_zip_path_size,
-                        NkUpdateArchiveIdentity *out_identity, NkUpdateError *error) {
+static bool download_release(PackageHttpOpen transport, void *transport_context,
+                             const NkUpdateRelease *release, const NkUpdateSigningKeys *keys,
+                             const char *downloads_dir, PackageDownloadContinue progress,
+                             void *progress_context, char *out_zip_path, size_t out_zip_path_size,
+                             NkUpdateArchiveIdentity *out_identity, NkUpdateError *error) {
+    PackageHttpOptions native;
     PackagePrerequisite item;
     char *checksum = NULL;
     size_t checksum_length = 0;
@@ -1048,7 +1055,7 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
         return nk_update_expected_sha256(release, keys, NULL, 0, NULL, 0, NULL, 0, item.sha256,
                                          error);
     }
-    transport = resolve_transport(transport, &transport_context);
+    transport = resolve_transport(transport, &transport_context, &native);
     if (!transport) return unsupported(error);
     if (!fetch_text(transport, transport_context, release->checksum_url,
                     NK_UPDATE_DOWNLOAD_HOSTS, NK_UPDATE_MAX_CHECKSUM_BYTES, &checksum,
@@ -1116,6 +1123,28 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
         out_identity->size_bytes = item.size_bytes;
     }
     return true;
+}
+
+bool nk_update_download(PackageHttpOpen transport, void *transport_context,
+                        const NkUpdateRelease *release, const NkUpdateSigningKeys *keys,
+                        const char *downloads_dir, PackageDownloadContinue progress,
+                        void *progress_context, char *out_zip_path, size_t out_zip_path_size,
+                        NkUpdateArchiveIdentity *out_identity, NkUpdateError *error) {
+    NkUpdateError failure;
+    if (download_release(transport, transport_context, release, keys, downloads_dir, progress,
+                         progress_context, out_zip_path, out_zip_path_size, out_identity,
+                         &failure)) {
+        clear_error(error);
+        return true;
+    }
+    /* A request that a cancel ended reads as a lost connection. Only progress knows that the
+       user stopped it (#5211). */
+    if (strcmp(failure.code, "UPDATE_OFFLINE") == 0 && progress &&
+        !progress(progress_context, 0u, release->zip_size)) {
+        download_error("INSTALL_CANCELLED", NULL, downloads_dir, &failure);
+    }
+    if (error) *error = failure;
+    return false;
 }
 
 bool nk_update_error_distrusts_release(const char *code) {

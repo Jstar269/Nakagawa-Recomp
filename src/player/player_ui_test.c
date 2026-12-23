@@ -3269,11 +3269,39 @@ void player_ui_test_report_copied_details(bool copied, const char *report) {
 typedef struct {
     FILE *file;
     char final_url[512];
+    bool stalled;                /* NK_UI_TEST_UPDATE_STALL: no byte ever arrives */
+    PackageHttpCancel *cancel;   /* the job's, which ends a stalled read */
 } PlayerUpdateTestResponse;
+
+/* How long a stalled read waits before it fails, as a transport's own limit does. Longer than
+   the test waits for the page, so only the cancel ends the read in time. */
+#define PLAYER_UPDATE_TEST_STALL_MS 60000u
+
+static void player_update_test_stall_close(void *handle) {
+    (void)handle;   /* nothing to close: the call below sees the cancel by itself */
+}
+
+/* A read on a connection that sends nothing: it returns only when the cancel comes, as a
+   blocked call of the native transports does, or when the limit passes. */
+static void player_update_test_stall(PlayerUpdateTestResponse *response) {
+    PackageHttpCallSlot slot = {response, player_update_test_stall_close, false};
+    const Uint64 end = SDL_GetTicks() + PLAYER_UPDATE_TEST_STALL_MS;
+    printf("[PLAYER_UI_TEST] update_stalled\n");
+    fflush(stdout);
+    while (SDL_GetTicks() < end && package_http_call_begin(response->cancel, &slot)) {
+        SDL_Delay(5);
+        if (!package_http_call_end(response->cancel, &slot)) break;
+    }
+}
 
 static bool player_update_test_read(void *context, unsigned char *buffer, size_t capacity,
                                     size_t *bytes_read) {
     PlayerUpdateTestResponse *response = (PlayerUpdateTestResponse *)context;
+    if (response->stalled) {
+        *bytes_read = 0;
+        player_update_test_stall(response);
+        return false;
+    }
     *bytes_read = fread(buffer, 1, capacity, response->file);
     /* A slow link, so the progress and Cancel can be seen. */
     if (getenv("NK_UI_TEST_UPDATE_SLOW") != NULL) SDL_Delay(40);
@@ -3313,8 +3341,8 @@ static bool player_update_test_open(void *context, const char *url, const char *
                                     PackageHttpResponse *out) {
     const char *dir = getenv("NK_UI_TEST_UPDATE_DIR");
     const char *name = strrchr(url, '/');
+    const PackageHttpOptions *options = (const PackageHttpOptions *)context;
     char path[NK_MAX_PATH];
-    (void)context;
     (void)allowed_hosts;
     if (!dir || !name) return false;
     /* A busy machine: each download request (not the release list) answers only
@@ -3338,7 +3366,16 @@ static bool player_update_test_open(void *context, const char *url, const char *
     }
     printf("[PLAYER_UI_TEST] update_request=%s\n", url);
     fflush(stdout);
-    return player_ui_test_file_response(path, url, out);
+    if (!player_ui_test_file_response(path, url, out)) return false;
+    /* A connection that stalls once the release file itself is asked for: its checksum and
+       signature files, whose names go on after the file's, arrive. */
+    if (getenv("NK_UI_TEST_UPDATE_STALL") != NULL && strstr(name, ".sha256") == NULL &&
+        strcmp(name, "releases.json") != 0) {
+        PlayerUpdateTestResponse *response = (PlayerUpdateTestResponse *)out->context;
+        response->stalled = true;
+        response->cancel = options ? options->cancel : NULL;
+    }
+    return true;
 }
 
 PackageHttpOpen player_ui_test_update_transport(void) {

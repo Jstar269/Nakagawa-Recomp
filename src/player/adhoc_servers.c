@@ -53,8 +53,8 @@ const char *nk_adhoc_list_status_text(NkAdhocListStatus status) {
         return "Live list unavailable: this version has no secure web connection.";
     /* The transport looks for libcurl once per run, so both need a restart. */
     case NK_ADHOC_LIST_NO_CLIENT:
-        return "Live list unavailable: Nakagawa couldn't load this device's libcurl. Install it from "
-               "your system's packages, then restart Nakagawa.";
+        return "Live list unavailable: Nakagawa couldn't load libcurl 7.66 or newer. Install or update it "
+               "from your system's packages, then restart Nakagawa.";
     case NK_ADHOC_LIST_LOCAL_CURL:
         return "Live list unavailable: a libcurl file is beside the Nakagawa executable. Remove it, "
                "then restart Nakagawa.";

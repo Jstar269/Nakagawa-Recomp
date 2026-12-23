@@ -549,7 +549,8 @@ it, the checklist at the end of this section is what we would like to hear about
 separate one for developers ([Linux portable archive](#linux-portable-archive-experimental)).
 
 **What you need.** An x86-64 Linux with glibc 2.39 or newer (Ubuntu 24.04 is the tested system) and a Vulkan
-GPU driver. The archive carries the player, SDL3 and SDL3_ttf. Your system provides the rest, because a game is
+GPU driver. **Check for updates** and the other online downloads also need the system's libcurl, 7.66 or newer.
+The archive carries the player, SDL3 and SDL3_ttf. Your system provides the rest, because a game is
 compiled on your own PC from your own disc:
 
 | Needed for | Ubuntu 24.04 package |
@@ -2379,15 +2380,17 @@ requests to the same hosts through the system's libcurl, which the player loads 
 (`libcurl.so.4`, or Debian's `libcurl-gnutls.so.4`). The player follows system library symlinks and
 loads the file only if it resolves to a standard system library directory. If either file is
 beside the executable, the player refuses the request before loading libcurl and asks you to remove the copy
-and restart. If the system library is missing, the player starts as usual and the Updates page offers the
-release page. libcurl checks the server's certificate and host name against the system's trust store. The
-player allows HTTPS and follows redirects only to the listed hosts. It uses the same size caps as on
-Windows, and honors libcurl's usual proxy environment variables.
+and restart. The player needs libcurl 7.66 or newer (`curl_multi_poll`). If the system library is missing or
+older, the player starts as usual and the Updates page offers the release page. libcurl checks the server's
+certificate and host name against the system's trust store. The player allows HTTPS and follows redirects only
+to the listed hosts. It uses the same size caps as on Windows, and honors libcurl's usual proxy environment
+variables.
 
 Linux sets a 15-second connection timeout and asks libcurl to stop a transfer whose average speed stays
 below 1 byte per second for 30 seconds. The speed limit can also apply while waiting for the server's answer.
-With a synchronous DNS resolver, the lookup can exceed the connection timeout. The player checks for
-cancellation between libcurl calls, so a synchronous lookup can also delay cancellation until it returns.
+While a request waits, the player looks for a cancel about every 100 milliseconds, so **Cancel** also ends a
+download whose connection has stalled. With a synchronous DNS resolver, the lookup can exceed the connection
+timeout and delays a cancel until it returns.
 The same
 transport carries **Download cover art**, the Online play server list, **Download cheat database** and
 **Show news** on Linux, each under the control the table names; it sends no POST, so RetroAchievements stays on Windows.

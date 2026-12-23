@@ -2153,6 +2153,7 @@ typedef struct {
     int result;            /* the code the transfer ends with; 0: success */
     const char *trailer;   /* a header line that arrives after the body */
     bool stall;            /* no byte ever arrives */
+    size_t stall_after;    /* no body byte arrives after this many; 0: they all do */
 } FakeCurlAnswer;
 
 typedef struct {
@@ -2177,7 +2178,9 @@ static struct {
     int refuse_option;           /* an option this libcurl does not take ... */
     int refuse_code;             /* ... and what it answers */
     int cancel_at_poll;          /* the wait during which a cancel arrives; 0: none */
+    bool cancel_at_stall;        /* the cancel arrives once the answer stalls instead */
     PackageHttpCancel *cancel;
+    bool *pressed;               /* set just before the cancel, as the page's Cancel does */
     bool no_length_info;         /* a libcurl older than the Content-Length query */
     bool raise_sigpipe;          /* its TLS library writes to a connection already closed */
     /* What the client did. */
@@ -2194,7 +2197,7 @@ static struct {
     FakeCurlWrite on_header, on_body;
     void *header_data, *body_data;
     const FakeCurlAnswer *answer;
-    bool live, paused, done, reported, trailer_sent;
+    bool live, paused, done, reported, trailer_sent, stalled;
     size_t header_offset, body_offset;
     long code;
     int result;
@@ -2381,7 +2384,7 @@ static int fake_curl_multi_add_handle(void *multi, void *easy) {
                                                            : NULL;
     g_curl.requests++;
     g_curl.live = true;
-    g_curl.paused = g_curl.done = g_curl.reported = g_curl.trailer_sent = false;
+    g_curl.paused = g_curl.done = g_curl.reported = g_curl.trailer_sent = g_curl.stalled = false;
     g_curl.header_offset = g_curl.body_offset = 0u;
     g_curl.code = 0;
     g_curl.result = 0;
@@ -2417,7 +2420,10 @@ static int fake_curl_multi_perform(void *multi, int *running) {
         *running = 0;
         return 0;
     }
-    if (answer->stall) return 0;
+    if (answer->stall) {
+        g_curl.stalled = true;
+        return 0;
+    }
     if (answer->headers[g_curl.header_offset]) {
         /* One header block for each call: an interim answer's, then the answer's own. */
         for (;;) {
@@ -2438,6 +2444,10 @@ static int fake_curl_multi_perform(void *multi, int *running) {
         return 0;
     }
     while (!g_curl.done && !g_curl.paused && g_curl.body_offset < answer->body_size) {
+        if (answer->stall_after && g_curl.body_offset >= answer->stall_after) {
+            g_curl.stalled = true;
+            return 0;
+        }
         fake_curl_write_chunk();
     }
     if (g_curl.paused) return 0;
@@ -2461,7 +2471,9 @@ static int fake_curl_multi_poll(void *multi, void *extra_fds, unsigned int extra
     assert(timeout_ms > 0 && timeout_ms <= 250);
     g_curl.polls++;
     assert(g_curl.polls < 1000);   /* a request that never ends */
-    if (g_curl.cancel_at_poll && g_curl.polls == g_curl.cancel_at_poll) {
+    if ((g_curl.cancel_at_poll && g_curl.polls == g_curl.cancel_at_poll) ||
+        (g_curl.cancel_at_stall && g_curl.stalled)) {
+        if (g_curl.pressed) *g_curl.pressed = true;
         package_http_cancel(g_curl.cancel);
     }
     return 0;
@@ -2611,6 +2623,179 @@ static void test_curl_binding(void) {
     printf("[UPDATE_CHECK_TEST] libcurl binding: PASS\n");
 }
 
+#if defined(__linux__) && !defined(__ANDROID__)
+/* A library the loader can find: what a candidate name resolves to, and how it fails. */
+typedef struct {
+    const char *path;       /* the name looked for, in a folder every Linux build searches */
+    const char *resolved;   /* the file it names */
+    const char *lacks;      /* a function it does not have, or NULL */
+    int init_result;        /* what its curl_global_init answers */
+    bool will_not_open;     /* dlopen fails on it */
+} FakeLibrary;
+
+static struct {
+    const FakeLibrary *libraries;
+    size_t count;
+    const FakeLibrary *looked_up;
+    char asked[32][64];     /* each candidate, in the order it was looked for */
+    size_t asked_count;
+    char steps[512];        /* what was opened, started and closed, in order */
+} g_loader;
+
+static void fake_loader_step(const char *step, const char *resolved) {
+    size_t used = strlen(g_loader.steps);
+    int written = snprintf(g_loader.steps + used, sizeof(g_loader.steps) - used, "%s %s; ", step,
+                           strrchr(resolved, '/') + 1);
+    assert(written > 0 && (size_t)written < sizeof(g_loader.steps) - used);
+}
+
+static bool fake_loader_resolve(const char *path, char *resolved, size_t capacity) {
+    assert(g_loader.asked_count < sizeof(g_loader.asked) / sizeof(g_loader.asked[0]));
+    snprintf(g_loader.asked[g_loader.asked_count++], sizeof(g_loader.asked[0]), "%s", path);
+    for (size_t i = 0; i < g_loader.count; i++) {
+        if (strcmp(g_loader.libraries[i].path, path) == 0) {
+            snprintf(resolved, capacity, "%s", g_loader.libraries[i].resolved);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void *fake_loader_open(const char *path) {
+    for (size_t i = 0; i < g_loader.count; i++) {
+        if (strcmp(g_loader.libraries[i].resolved, path) != 0) continue;
+        fake_loader_step(g_loader.libraries[i].will_not_open ? "refuse" : "open", path);
+        return g_loader.libraries[i].will_not_open ? NULL : (void *)&g_loader.libraries[i];
+    }
+    assert(!"a file no candidate resolves to was opened");
+    return NULL;
+}
+
+static int fake_loader_global_init(long flags) {
+    assert(flags == 3);   /* CURL_GLOBAL_DEFAULT */
+    fake_loader_step("start", g_loader.looked_up->resolved);
+    return g_loader.looked_up->init_result;
+}
+
+static void *fake_loader_lookup(void *library, const char *symbol) {
+    g_loader.looked_up = (const FakeLibrary *)library;
+    if (strcmp(symbol, "curl_global_init") == 0) {
+        FakeCurlFunction function = (FakeCurlFunction)fake_loader_global_init;
+        void *address;
+        memcpy(&address, &function, sizeof(address));
+        return g_loader.looked_up->lacks && strcmp(g_loader.looked_up->lacks, symbol) == 0
+                   ? NULL : address;
+    }
+    return fake_curl_lookup((void *)g_loader.looked_up->lacks, symbol);
+}
+
+static int fake_loader_close(void *library) {
+    fake_loader_step("close", ((const FakeLibrary *)library)->resolved);
+    return 0;
+}
+
+/* Runs the loader over the given libraries: whether it kept one, with its steps in
+   g_loader.steps. One it kept is bound whole; otherwise nothing is left bound. */
+static bool fake_loader_run(const FakeLibrary *libraries, size_t count) {
+    static const PackageCurlOpener opener = { fake_loader_resolve, fake_loader_open,
+                                              fake_loader_lookup, fake_loader_close };
+    PackageCurlApi api;
+    PackageCurlApi none;
+    bool loaded;
+    memset(&none, 0, sizeof(none));
+    memset(&api, 0xa5, sizeof(api));
+    memset(&g_loader, 0, sizeof(g_loader));
+    g_loader.libraries = libraries;
+    g_loader.count = count;
+    loaded = package_http_curl_load(&api, &opener);
+    if (loaded) assert(api.global_init == fake_loader_global_init && api.multi_poll);
+    else assert(memcmp(&api, &none, sizeof(api)) == 0);
+    return loaded;
+}
+
+/* #5166: the loader's own choices, over libraries that fail one way each. */
+static void test_curl_loader(void) {
+    FakeLibrary both[2] = {
+        { "/usr/lib/libcurl.so.4", "/usr/lib/libcurl.so.4.8.0", NULL, 0, false },
+        { "/usr/lib/libcurl-gnutls.so.4", "/usr/lib/libcurl-gnutls.so.4.8.0", NULL, 0, false },
+    };
+    const FakeLibrary good = both[0];
+    /* The first name is enough: the second is not looked for, and nothing is closed. */
+    assert(fake_loader_run(both, 2));
+    assert(strcmp(g_loader.steps, "open libcurl.so.4.8.0; start libcurl.so.4.8.0; ") == 0);
+    for (size_t i = 0; i < g_loader.asked_count; i++) {
+        assert(strstr(g_loader.asked[i], "/libcurl.so.4") != NULL);
+    }
+    /* Debian's name is the fallback. */
+    assert(fake_loader_run(&both[1], 1));
+    assert(strcmp(g_loader.steps, "open libcurl-gnutls.so.4.8.0; "
+                                  "start libcurl-gnutls.so.4.8.0; ") == 0);
+    /* The name decides before the folder: libcurl.so.4 in the last folder searched is taken
+       over the other name in an earlier one. */
+    {
+        static const FakeLibrary spread[] = {
+            { "/usr/lib64/libcurl-gnutls.so.4", "/usr/lib64/libcurl-gnutls.so.4.8.0", NULL, 0,
+              false },
+            { "/lib/libcurl.so.4", "/lib/libcurl.so.4.8.0", NULL, 0, false },
+        };
+        assert(fake_loader_run(spread, 2));
+        assert(strcmp(g_loader.steps, "open libcurl.so.4.8.0; start libcurl.so.4.8.0; ") == 0);
+    }
+    /* One that lacks a needed function is closed, never started, and the next is tried. */
+    for (size_t i = 0; i < FAKE_CURL_FUNCTIONS; i++) {
+        both[0].lacks = k_fake_curl[i].name;
+        assert(fake_loader_run(both, 2));
+        assert(strcmp(g_loader.steps, "open libcurl.so.4.8.0; close libcurl.so.4.8.0; "
+                                      "open libcurl-gnutls.so.4.8.0; "
+                                      "start libcurl-gnutls.so.4.8.0; ") == 0);
+    }
+    /* So is one that does not start. */
+    both[0] = good;
+    both[0].init_result = 2;   /* CURLE_FAILED_INIT */
+    assert(fake_loader_run(both, 2));
+    assert(strcmp(g_loader.steps, "open libcurl.so.4.8.0; start libcurl.so.4.8.0; "
+                                  "close libcurl.so.4.8.0; open libcurl-gnutls.so.4.8.0; "
+                                  "start libcurl-gnutls.so.4.8.0; ") == 0);
+    /* One the system will not open leaves nothing to close. */
+    both[0] = good;
+    both[0].will_not_open = true;
+    assert(fake_loader_run(both, 2));
+    assert(strcmp(g_loader.steps, "refuse libcurl.so.4.8.0; open libcurl-gnutls.so.4.8.0; "
+                                  "start libcurl-gnutls.so.4.8.0; ") == 0);
+    /* One that resolves outside the system's folders is never opened. */
+    both[0] = good;
+    both[0].resolved = "/opt/other/libcurl.so.4.8.0";
+    assert(fake_loader_run(both, 2));
+    assert(strcmp(g_loader.steps, "open libcurl-gnutls.so.4.8.0; "
+                                  "start libcurl-gnutls.so.4.8.0; ") == 0);
+    /* The last one fails too: closed, and there is no libcurl. A libcurl before 7.66.0 is
+       this case, since it has no curl_multi_poll (#5167). */
+    both[0] = good;
+    both[0].lacks = both[1].lacks = "curl_multi_poll";
+    assert(!fake_loader_run(both, 2));
+    assert(strcmp(g_loader.steps, "open libcurl.so.4.8.0; close libcurl.so.4.8.0; "
+                                  "open libcurl-gnutls.so.4.8.0; "
+                                  "close libcurl-gnutls.so.4.8.0; ") == 0);
+    both[0] = both[1] = good;
+    both[0].init_result = both[1].init_result = 2;
+    assert(!fake_loader_run(both, 1));
+    assert(strcmp(g_loader.steps, "open libcurl.so.4.8.0; start libcurl.so.4.8.0; "
+                                  "close libcurl.so.4.8.0; ") == 0);
+    /* With none installed every folder is searched for the first name, then for the second. */
+    assert(!fake_loader_run(NULL, 0));
+    assert(g_loader.steps[0] == '\0' && g_loader.asked_count >= 8 && g_loader.asked_count % 2 == 0);
+    for (size_t i = 0; i < g_loader.asked_count; i++) {
+        size_t half = g_loader.asked_count / 2;
+        const char *first = g_loader.asked[i % half];
+        size_t folder = (size_t)(strrchr(first, '/') - first);
+        assert(strcmp(g_loader.asked[i] + folder,
+                      i < half ? "/libcurl.so.4" : "/libcurl-gnutls.so.4") == 0);
+        assert(strncmp(g_loader.asked[i], first, folder) == 0);
+    }
+    printf("[UPDATE_CHECK_TEST] libcurl loader: PASS\n");
+}
+#endif
+
 static void test_curl_missing(const NkUpdateSigningKeys *keys, const char *downloads) {
     CurlTransport transport = curl_transport(NULL, NULL);
     NkUpdateRelease release = synthetic_release();
@@ -2628,7 +2813,10 @@ static void test_curl_missing(const NkUpdateSigningKeys *keys, const char *downl
     assert(!nk_update_check(&k_linux, curl_transport_open, &transport, "0.0.1", &result,
                             &error));
     assert(strcmp(error.code, "UPDATE_TRANSPORT_MISSING") == 0);
-    assert(strcmp(error.title, "libcurl is missing") == 0);
+    assert(strcmp(error.title, "libcurl is missing or too old") == 0);
+    /* #5167: a libcurl is often installed and only too old, so the card says how new. */
+    assert(strstr(error.message, "libcurl, version 7.66 or newer") != NULL);
+    assert(strstr(error.message, "Install or update libcurl") != NULL);
     assert(strstr(error.message, "libcurl") && strstr(error.message, "release page"));
     /* libcurl is looked for once per run (curl_system_api), so only a restart finds a new copy. */
     assert(strstr(error.message, "restart Nakagawa") && !strstr(error.message, "try again"));
@@ -3043,6 +3231,9 @@ static void test_curl_cancel(const PackageCurlApi *api) {
     fake_curl_answer(OK_HEADERS, "hello")->stall = true;
     assert(!curl_transport_open(&transport, url, UPDATE_HOSTS, &response));
     assert(g_curl.requests == 1 && g_curl.polls == 3 && response.read == NULL);
+    /* Refused, as WinHTTP's transport reports it, not a failure of the network (#5168). */
+    assert(response.refused && strcmp(response.refused, "refused: the request was canceled") == 0);
+    assert(response.failure == NULL && response.http_status == 0);
     assert_curl_idle();
     /* Once cancelled, nothing more is sent. */
     fake_curl_reset();
@@ -3051,6 +3242,35 @@ static void test_curl_cancel(const PackageCurlApi *api) {
     assert(response.refused && strcmp(response.refused, "refused: the request was canceled") == 0);
     assert(g_curl.easy_inits == 0 && g_curl.requests == 0);
     package_http_cancel_destroy(cancel);
+    /* The same for the single request of the other features, and when the connection fails in
+       the moment the cancel arrives. A failure without a cancel keeps libcurl's words. */
+    for (int i = 0; i < 3; i++) {
+        PackageCurlClient client;
+        PackageHttpOptions options = { NK_UPDATE_USER_AGENT, NULL };
+        cancel = package_http_cancel_create();
+        assert(cancel != NULL);
+        client.api = api;
+        client.cancel = options.cancel = cancel;
+        fake_curl_reset();
+        g_curl.cancel = cancel;
+        g_curl.cancel_at_poll = i < 2 ? 1 : 0;
+        answer = fake_curl_answer(i == 0 ? OK_HEADERS : "HTTP/1.1 103 Early Hints\r\n\r\n", NULL);
+        answer->stall = i == 0;
+        answer->result = i == 0 ? 0 : T_CURLE_OPERATION_TIMEDOUT;
+        assert(!package_http_open_once(package_http_curl_get_once, &client, &options, url,
+                                       UPDATE_HOSTS, &response));
+        assert(g_curl.requests == 1 && response.read == NULL);
+        if (i < 2) {
+            assert(response.refused &&
+                   strcmp(response.refused, "refused: the request was canceled") == 0);
+            assert(response.failure == NULL);
+        } else {
+            assert(response.refused == NULL && response.failure &&
+                   strcmp(response.failure, "Timeout was reached") == 0);
+        }
+        assert_curl_idle();
+        package_http_cancel_destroy(cancel);
+    }
     /* A cancel while the body is read ends the read, and the close gives everything back. */
     cancel = package_http_cancel_create();
     assert(cancel != NULL);
@@ -3083,6 +3303,20 @@ static FakeCurlAnswer *curl_download_script(const char *signature, const char *s
     (void)fake_curl_answer(OK_HEADERS, signature);
     (void)fake_curl_answer(OK_HEADERS, signature_pq);
     return fake_curl_answer(OK_HEADERS, "hello");
+}
+
+/* The page's half of a download: whether Cancel was pressed, and how often the download asked. */
+typedef struct {
+    bool pressed;
+    int asked;
+} PageCancel;
+
+static bool page_progress(void *context, uint64_t received, uint64_t expected) {
+    PageCancel *page = (PageCancel *)context;
+    (void)received;
+    (void)expected;
+    page->asked++;
+    return !page->pressed;
 }
 
 static void test_curl_download(const PackageCurlApi *api) {
@@ -3205,12 +3439,53 @@ static void test_curl_download(const PackageCurlApi *api) {
     assert(strcmp(error.code, "UPDATE_DOWNLOAD_CANCELLED") == 0 && stops == 1);
     assert_nothing_left(expected_zip);
     assert_curl_idle();
+    /* #5211: the same while the connection stalls, before the first byte of any of the four
+       requests and in the middle of the file. The cancel ends the wait itself, within one short
+       wait of it, and the page says canceled, not that GitHub was not reached. */
+    for (size_t stalled = 0; stalled < 5; stalled++) {
+        PackageHttpCancel *cancel = package_http_cancel_create();
+        CurlTransport cancellable = curl_transport(api, cancel);
+        PageCancel page = { false, 0 };
+        assert(cancel != NULL);
+        file = curl_download_script(signature, signature_pq);
+        file->chunk = 1u;
+        if (stalled < 4) g_curl.answers[stalled].stall = true;
+        else file->stall_after = 2u;
+        g_curl.cancel = cancel;
+        g_curl.cancel_at_stall = true;
+        g_curl.pressed = &page.pressed;
+        assert(!nk_update_download(curl_transport_open, &cancellable, &release, &signer.keys,
+                                   downloads, page_progress, &page, zip, sizeof(zip), NULL,
+                                   &error));
+        assert(page.pressed && page.asked == (stalled < 4 ? 1 : 3));
+        assert(strcmp(error.code, "UPDATE_DOWNLOAD_CANCELLED") == 0);
+        assert(strcmp(error.title, "Download canceled") == 0);
+        assert(g_curl.requests == (stalled < 4 ? stalled + 1u : 4u) && zip[0] == '\0');
+        assert_nothing_left(expected_zip);
+        assert_curl_idle();
+        package_http_cancel_destroy(cancel);
+    }
+    /* A connection lost with no Cancel is still GitHub not reached. */
+    {
+        PageCancel page = { false, 0 };
+        file = curl_download_script(signature, signature_pq);
+        file->result = T_CURLE_OPERATION_TIMEDOUT;
+        assert(!nk_update_download(curl_transport_open, &transport, &release, &signer.keys,
+                                   downloads, page_progress, &page, zip, sizeof(zip), NULL,
+                                   &error));
+        assert(strcmp(error.code, "UPDATE_OFFLINE") == 0 && page.asked == 2);
+        assert_nothing_left(expected_zip);
+        assert_curl_idle();
+    }
     printf("[UPDATE_CHECK_TEST] download through libcurl: PASS\n");
 }
 
 static void test_linux_transport(void) {
     PackageCurlApi api;
     test_curl_binding();
+#if defined(__linux__) && !defined(__ANDROID__)
+    test_curl_loader();
+#endif
     assert(package_http_curl_bind(&api, fake_curl_lookup, NULL));
     test_latest_release_choice();
     test_curl_check(&api);
@@ -4522,6 +4797,30 @@ static void test_linux_install(void) {
 }
 #endif
 
+/* #5211: with the native transport the caller's cancel reaches the request. Run only where no
+   libcurl can be used, so nothing is sent whatever this finds: a canceled request is refused
+   as canceled, before the missing libcurl is, and only then does the page say canceled. */
+static void test_native_cancel_reaches_the_request(void) {
+    PackageHttpOptions options = { NULL, package_http_cancel_create() };
+    TestSigner signer = test_key(TEST_SIGNER_LABEL);
+    NkUpdateRelease release = synthetic_release();
+    PageCancel page = { true, 0 };
+    NkUpdateCheckResult result;
+    NkUpdateError error;
+    char zip[64];
+    assert(package_http_curl_system() == NULL);
+    assert(options.cancel != NULL);
+    assert(!nk_update_check(NULL, NULL, &options, "0.1.0", &result, &error));
+    assert(strcmp(error.code, "UPDATE_TRANSPORT_MISSING") == 0);
+    package_http_cancel(options.cancel);
+    assert(!nk_update_check(NULL, NULL, &options, "0.1.0", &result, &error));
+    assert(strcmp(error.code, "UPDATE_OFFLINE") == 0);
+    assert(!nk_update_download(NULL, &options, &release, &signer.keys, "unused", page_progress,
+                               &page, zip, sizeof(zip), NULL, &error));
+    assert(strcmp(error.code, "UPDATE_DOWNLOAD_CANCELLED") == 0 && page.asked == 1);
+    package_http_cancel_destroy(options.cancel);
+}
+
 #ifdef NK_TEST_CURL_ORIGIN
 static const char k_curl_candidate[] = "/lib/libcurl.so.4";
 static const char k_curl_system_target[] = "/usr/lib/libcurl.so.4.8.0";
@@ -4584,6 +4883,11 @@ static void test_curl_resolved_origin(const char *origin) {
         NkUpdateError error;
         assert(!nk_update_check(NULL, NULL, NULL, "0.1.0", &result, &error));
         assert(strcmp(error.code, "UPDATE_TRANSPORT_MISSING") == 0);
+        /* The one code has two cards. Nothing is beside the executable here, so the card must
+           not ask for a file there to be removed (#5380). */
+        assert(strcmp(error.title, "libcurl is missing or too old") == 0);
+        assert(strstr(error.message, "beside the executable") == NULL);
+        test_native_cancel_reaches_the_request();
     }
     printf("[UPDATE_CHECK_TEST] resolved libcurl origin (%s): PASS\n", origin);
 }
@@ -4604,6 +4908,7 @@ int main(int argc, char **argv) {
         assert(!nk_update_check(NULL, NULL, NULL, "0.1.0", &result, &error));
         assert(strcmp(error.code, "UPDATE_TRANSPORT_MISSING") == 0);
         assert(strstr(error.title, "libcurl beside Nakagawa") != NULL);
+        test_native_cancel_reaches_the_request();
         printf("[UPDATE_CHECK_TEST] local libcurl refused before loading: PASS\n");
         return 0;
     }
