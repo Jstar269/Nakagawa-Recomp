@@ -3105,7 +3105,7 @@ class AndroidPackageExportTests(unittest.TestCase):
             self.assertIsNotNone(line, name)
             assert line is not None
             self.assertIn(self.nk_cli.ANDROID_NDK_VERSION, line.group(1), name)
-        # The result card sends the export to the folder the app's launcher imports from.
+        # The app's launcher imports from this folder.
         launcher = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" /
                     "nakagawa" / "LauncherActivity.java").read_text(encoding="utf-8")
         self.assertIn('getExternalFilesDir("package-import")', launcher)
@@ -3113,7 +3113,9 @@ class AndroidPackageExportTests(unittest.TestCase):
         self.assertIn('applicationId = "io.github.jstar269.nakagawa"', gradle)
         steps = re.search(r"#define NK_UI_EN_REMOVE_ANDROID_STEPS (.*)", text)
         assert steps is not None
-        self.assertIn("Android/data/io.github.jstar269.nakagawa/files/package-import/", steps.group(1))
+        # Over USB only the one file: the app cannot read folders copied that way (#5535).
+        self.assertIn(".nkandroid", steps.group(1))
+        self.assertNotIn("folder", steps.group(1))
 
     def test_an_export_builds_only_the_stock_package(self) -> None:
         stock = mock.Mock(enhancement_package=None, experimental_60hz=False,

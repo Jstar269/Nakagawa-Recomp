@@ -17875,12 +17875,10 @@ static void test_build_for_android_dialog(void) {
           "the result card says the package is ready and where it is");
     CHECK(dump_says(dump, "Copy the .nkandroid file from here to your device"),
           "the PC tells the player to copy the one exported file to the device");
-    /* Wrapped text is dumped a line at a time, so the phone folder is read from
-       the card's runs, joined as the person reads it. */
-    CHECK(flow_case_text_holds(FLOW_PAGE_ANDROID_READY, 1280, 800, FLOW_ID_DETAILS + 3u,
-                               "Android/data/io.github.jstar269.nakagawa/files/package-import/") &&
-              dump_says(dump, "then Import and play."),
-          "the result card says where it goes on the phone and what to choose there");
+    /* Over USB only the one file: the app cannot read folders copied that way (#5535). */
+    CHECK(dump_says(dump, "use Choose exported file, then Import and play.") &&
+              !dump_says(dump, "package-import") && !dump_says(dump, "folders"),
+          "the result card says what to choose on the phone, and names no folder to copy");
     CHECK(strstr(dump, "BUILD AGAIN") != NULL, "a built game offers Build again");
     {
         /* Review of #3996: once built the result card leads, before the APK and the buttons. */
@@ -17945,7 +17943,7 @@ static void test_build_for_android_dialog(void) {
                   "Build for Android, its dialog and its results fit the 960 x 540 minimum window");
         }
         CHECK(flow_case_text_holds(FLOW_PAGE_ANDROID_READY, 960, 540, FLOW_ID_DETAILS + 3u,
-                                   "package-import") &&
+                                   "then Import and play.") &&
                   flow_case_shows(FLOW_PAGE_ANDROID_NDK, 960, 540, "CHECK AGAIN"),
               "at 960 x 540 the copy steps and Check again are on screen");
     }
@@ -17963,20 +17961,13 @@ static void test_build_for_android_dialog(void) {
                                "at %d x %d with %d%% text the result card's copy steps and Open "
                                "folder are on screen unscrolled",
                                sizes[z].w, sizes[z].h, pcts[p]);
-                CHECK(flow_case_shows(FLOW_PAGE_ANDROID_READY, sizes[z].w, sizes[z].h,
-                                      "package-import") &&
+                CHECK(flow_case_shows(FLOW_PAGE_ANDROID_READY, sizes[z].w, sizes[z].h, "play.") &&
                           flow_case_shows(FLOW_PAGE_ANDROID_READY, sizes[z].w, sizes[z].h,
                                           "OPEN FOLDER"),
                       message);
-                /* #4224: the phone folder, the export's folder and the APK name read in
-                   full, character for character, however the card breaks them. The
-                   export's folder and the APK name are compared exactly, from the runs
-                   joined as drawn with every space kept; the phone folder is a path
-                   inside a prose sentence, so it is found in the runs joined exactly. */
-                CHECK(flow_case_text_holds(
-                          FLOW_PAGE_ANDROID_READY, sizes[z].w, sizes[z].h, FLOW_ID_DETAILS + 3u,
-                          "Android/data/io.github.jstar269.nakagawa/files/package-import/"),
-                      "the result card shows the phone folder in full");
+                /* #4224: the export's folder and the APK name read in full, character for
+                   character, however the card breaks them: compared exactly, from the runs
+                   joined as drawn with every space kept. */
                 CHECK(flow_case_text_is(
                           FLOW_PAGE_ANDROID_READY, sizes[z].w, sizes[z].h, FLOW_ID_DETAILS + 2u,
                           "D:\\Games\\Nakagawa portable copy\\Nakagawa data\\exports\\android"
@@ -19554,9 +19545,9 @@ static void test_android_inbox_page(void) {
     static const struct { NkInboxCopy copy; const char *words; } cases[] = {
         {NK_INBOX_PENDING, NK_UI_EN_TITLE_PACKAGE_CHECKING},
         {NK_INBOX_EMPTY, "Build this game with Build for Android in Nakagawa on a computer, then choose its .nkandroid file here."},
-        {NK_INBOX_NESTED, "Move packages and title-input-identities up one folder."},
-        {NK_INBOX_MISSING_IDENTITY, "Copy the title-input-identities folder again."},
-        {NK_INBOX_MISSING_MANIFEST, "Copy the packages folder again to include the missing manifest."},
+        {NK_INBOX_NESTED, "The copied folders can't be used. Choose the game's .nkandroid file instead."},
+        {NK_INBOX_MISSING_IDENTITY, "The copied folders can't be used. Choose the game's .nkandroid file instead."},
+        {NK_INBOX_MISSING_MANIFEST, "The copied folders can't be used. Choose the game's .nkandroid file instead."},
         {NK_INBOX_UNAVAILABLE, "This app can't import packages on this device."},
         {NK_INBOX_READY, "Choose Import and play to check the copied package."},
     };
