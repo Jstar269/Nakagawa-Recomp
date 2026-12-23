@@ -455,6 +455,9 @@ typedef struct {
     int part[PLAYER_PART_COUNT];   /* -1 follows the library, else one of the part's values */
     /* Ace's own parts, each -1 (on, the default) or 0 (off for this title). */
     int logic_60;                  /* the title's 60 FPS game logic package */
+    int render_scale;              /* the scale its Enhanced and Ace sessions draw at, 1 to 4, set on
+                                      its page or kept from its pause menu (#3391); 0 follows the
+                                      library (player_settings_enhanced_render_scale) */
     PlayerAceOffer ace_offer;
 } PlayerTitlePlay;
 
@@ -488,8 +491,8 @@ typedef struct {
     bool logic_60;             /* Ace with its 60 FPS game logic on (the package may be gone) */
     int stick_counts;          /* the square stick dead zone the title's catalog entry declares
                                   (NkTitleEntry.analog_dead_zone_counts), 0 when none */
-    int render_scale;          /* the render scale the session runs at, when on
-                                  (player_settings_enhanced_render_scale) */
+    int render_scale;          /* the render scale the session runs at, when on: the title's own,
+                                  else player_settings_enhanced_render_scale */
     bool ssaa_lowered;         /* Supersampling 4x was chosen, without 4x anyway, at a render scale
                                   of 3x or 4x: part[PLAYER_PART_SSAA] is 2 (player_ssaa_factor) */
 } PlayerPlayResolved;
@@ -2779,6 +2782,12 @@ void player_play_resolve(const PlayerSettings *settings, const char *disc_id,
 /* The render scale an Enhanced or Ace session runs at: the graphics preset's where one is chosen,
  * else the Resolution row's (player_session_apply_graphics_preset). */
 int player_settings_enhanced_render_scale(const PlayerSettings *settings);
+/* The render scale a title's Enhanced and Ace sessions draw at: its own (PlayerTitlePlay), else the
+ * library's. `own`, when not NULL, is whether it has one. */
+int player_settings_title_render_scale(const PlayerSettings *settings, const char *disc_id, bool *own);
+/* The Render scale row of a title's Enhanced page: `step` above 0 goes on from Library through 1x to
+ * 4x and round, below 0 the other way. Does nothing on the library's page. */
+void player_app_enhanced_page_step_render_scale(PlayerApp *app, int step);
 /* The supersampling factor a launch uses for the part's value `value` at `render_scale`: 0, 2 or
  * 4. Plain 4x at a render scale of PLAYER_SSAA_GUARD_SCALE or more is 2 (about 16 times the
  * graphics work of the render scale alone; on an RTX 3080 at 4x it stuttered); PLAYER_SSAA_4_ANYWAY

@@ -25166,6 +25166,130 @@ static void test_play_mode_depth_settings(void) {
            "Enhanced and Ace launches carry depth=32 only when it is on\n");
 }
 
+/* A title's own render scale (#3391): none in a fresh file, so its Enhanced and Ace sessions draw at
+ * the library's (the graphics preset's, or the Resolution row's); its own wins over both, survives a
+ * save and a load, and lowers plain 4x supersampling by the scale it names; a value that is no render
+ * scale reads as none. The page's row steps Library, 1x to 4x and round. The scale picked in the
+ * running game's pause menu, which the runtime names in one event line, is kept for that game alone;
+ * the library's own scale is following the library again, and any other line changes nothing. */
+static void test_play_mode_render_scale(void) {
+    char line[NK_RENDER_SCALE_EVENT_LINE_MAX], path[800];
+    PlayerPlayResolved r;
+    bool own = true;
+    for (int s = 1; s <= NK_RENDER_SCALE_MAX; s++) {
+        assert(nk_render_scale_event_format(s, line, sizeof(line)) == strlen(line) && line[0]);
+        assert(nk_render_scale_event_parse(line) == s);
+    }
+    assert(strcmp(line, "BOOT_EVENT phase=render_scale scale=4") == 0);
+    assert(nk_render_scale_event_format(0, line, sizeof(line)) == 0 && !line[0]);
+    assert(nk_render_scale_event_format(5, line, sizeof(line)) == 0 && !line[0]);
+    assert(nk_render_scale_event_format(2, line, 10) == 0 && !line[0]);
+    assert(nk_render_scale_event_parse("BOOT_EVENT phase=render_scale scale=3 t_ns=12") == 3);
+    static const char *const k_other[] = {
+        "BOOT_EVENT phase=render_scale scale=0", "BOOT_EVENT phase=render_scale scale=5",
+        "BOOT_EVENT phase=render_scale scale=22", "BOOT_EVENT phase=render_scale scale=3x",
+        "BOOT_EVENT phase=render_scale scale=3 t_ns=", "BOOT_EVENT phase=render_scale scale=",
+        "[runtime] BOOT_EVENT phase=render_scale scale=3", "BOOT_EVENT phase=init public_safe=1", "",
+    };
+    for (size_t i = 0; i < sizeof(k_other) / sizeof(k_other[0]); i++)
+        assert(nk_render_scale_event_parse(k_other[i]) == 0);
+    assert(nk_render_scale_event_parse(NULL) == 0);
+
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    PlayerApp *back = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app && back);
+    snprintf(path, sizeof(path), "%s%crender-scale-settings.json", native_test_get_root(),
+             nk_platform_path_separator());
+    player_app_settings_init_default(&app->settings);
+    app->settings.enhanced.library = PLAYER_PLAY_ENHANCED;
+    app->settings.resolution_scale = 2;
+    assert(player_settings_title_render_scale(&app->settings, "TEST98101", &own) == 2 && !own);
+    player_play_resolve(&app->settings, "TEST98101", &r);
+    assert(r.on && r.render_scale == 2);
+
+    /* The row steps, on the game's page only. */
+    app->game_count = 2;
+    snprintf(app->games[0].disc_id, sizeof(app->games[0].disc_id), "TEST98101");
+    snprintf(app->games[1].disc_id, sizeof(app->games[1].disc_id), "TEST98102");
+    player_app_enhanced_page_step_render_scale(app, 1);          /* no page: nothing */
+    assert(app->settings.title_play_count == 0);
+    player_app_open_title_enhanced(app, 0);
+    static const int k_on[] = {1, 2, 3, 4, 0, 1};
+    for (size_t i = 0; i < sizeof(k_on) / sizeof(k_on[0]); i++) {
+        player_app_enhanced_page_step_render_scale(app, 1);
+        const PlayerTitlePlay *t = player_settings_title_play(&app->settings, "TEST98101");
+        assert((t ? t->render_scale : 0) == k_on[i]);
+    }
+    player_app_enhanced_page_step_render_scale(app, -1);         /* 1x -> Library */
+    assert(app->settings.title_play_count == 0);                 /* nothing of its own is left */
+    player_app_enhanced_page_step_render_scale(app, -1);         /* Library -> 4x */
+    player_app_enhanced_page_step_render_scale(app, -1);         /* 3x */
+    assert(player_settings_title_render_scale(&app->settings, "TEST98101", &own) == 3 && own);
+
+    /* Its own wins over the row and over a preset; another title follows the library; plain 4x
+       supersampling runs at 2x at 3x, not at the library's 2x. */
+    app->settings.enhanced.part[PLAYER_PART_SSAA] = 4;
+    player_play_resolve(&app->settings, "TEST98101", &r);
+    assert(r.render_scale == 3 && r.part[PLAYER_PART_SSAA] == 2 && r.ssaa_lowered);
+    player_play_resolve(&app->settings, "TEST98102", &r);
+    assert(r.render_scale == 2 && r.part[PLAYER_PART_SSAA] == 4 && !r.ssaa_lowered);
+    app->settings.graphics_preset = PLAYER_PRESET_LOW;
+    player_play_resolve(&app->settings, "TEST98101", &r);
+    assert(r.render_scale == 3);
+    player_play_resolve(&app->settings, "TEST98102", &r);
+    assert(r.render_scale == 1);
+    app->settings.graphics_preset = PLAYER_PRESET_CUSTOM;
+
+    /* Saved and loaded; a title without one writes no key. */
+    assert(player_app_save_settings(app, path) == NK_OK);
+    {
+        char *saved = read_text_file(path);
+        assert(saved && strstr(saved, "\"TEST98101\": {\"mode\": \"library\", \"render_scale\": 3}") != NULL);
+        assert(strstr(saved, "TEST98102") == NULL);
+        free(saved);
+    }
+    assert(player_app_load_settings(back, path) == NK_OK);
+    assert(player_settings_title_render_scale(&back->settings, "TEST98101", &own) == 3 && own);
+    write_text_file(path,
+        "{\"schema_version\": 2, \"resolution_scale\": 2, \"enhanced\": {\"default\": \"enhanced\"},"
+        " \"title_play\": {\"TEST98101\": {\"render_scale\": 5}, \"TEST98102\": {\"render_scale\": \"3\"},"
+        " \"TEST98103\": {\"render_scale\": 0}, \"TEST98104\": {\"mode\": \"authentic\", \"render_scale\": 4}}}");
+    memset(back, 0, sizeof(*back));
+    assert(player_app_load_settings(back, path) == NK_OK);
+    assert(player_settings_title_render_scale(&back->settings, "TEST98101", &own) == 2 && !own);
+    assert(player_settings_title_render_scale(&back->settings, "TEST98102", &own) == 2 && !own);
+    assert(player_settings_title_render_scale(&back->settings, "TEST98103", &own) == 2 && !own);
+    player_play_resolve(&back->settings, "TEST98104", &r);       /* kept, and unused by Authentic */
+    assert(!r.on && back->settings.title_play_count == 1 && back->settings.title_play[0].render_scale == 4);
+
+    /* The pause menu's: TEST98102 runs, and only its lines count. */
+    app->is_game_running = true;
+    snprintf(app->launch_session.disc_id, sizeof(app->launch_session.disc_id), "TEST98102");
+    snprintf(app->boot_event_file_path, sizeof(app->boot_event_file_path), "%s%crender-scale-events.txt",
+             native_test_get_root(), nk_platform_path_separator());
+    static const struct { const char *line; int own; } k_picks[] = {
+        {"BOOT_EVENT phase=init public_safe=1", 0}, {"BOOT_EVENT phase=render_scale scale=4", 4},
+        {"BOOT_EVENT phase=render_scale scale=9", 4}, {"BOOT_EVENT phase=render_scale scale=1 t_ns=7", 1},
+        {"BOOT_EVENT phase=render_scale scale=2", 0}, {"BOOT_EVENT phase=render_scale scale=3", 3},
+    };
+    for (size_t i = 0; i < sizeof(k_picks) / sizeof(k_picks[0]); i++) {
+        FILE *f = nk_fopen_utf8(app->boot_event_file_path, i ? "ab" : "wb");
+        assert(f && fprintf(f, "%s\n", k_picks[i].line) > 0 && fclose(f) == 0);
+        (void)player_app_child_window_ready(app);                /* reads the lines added since */
+        const PlayerTitlePlay *t = player_settings_title_play(&app->settings, "TEST98102");
+        if ((t ? t->render_scale : 0) != k_picks[i].own)
+            fprintf(stderr, "FAIL: after '%s' the title keeps %d\n", k_picks[i].line, t ? t->render_scale : 0);
+        assert((t ? t->render_scale : 0) == k_picks[i].own);
+    }
+    assert(player_settings_title_render_scale(&app->settings, "TEST98101", NULL) == 3);
+    assert(nk_remove_utf8(app->boot_event_file_path) == 0);
+    remove(path);
+    free(back);
+    free(app);
+    printf("PASS: a game's own render scale is set on its page and kept from its pause menu, wins over the "
+           "library's in Enhanced and Ace, and goes back to following it\n");
+}
+
 /* Late pad sampling (contract 11.3.9, 11.2 item 2): off in a fresh file and in every graphics
  * preset, read at both levels, the title's value wins, it survives a save and a load, only an Ace
  * launch carries the key (after texpack, before cull), and a file without it or with a word this
@@ -34371,6 +34495,7 @@ int main(int argc, char **argv) {
     test_texture_pack_path_rules();
     test_play_mode_texscale_settings();
     test_play_mode_depth_settings();
+    test_play_mode_render_scale();
     test_play_mode_title_page();
     /* Saves a library file under the cache root, so it runs only once that
      * root is the temporary one. */
@@ -41307,6 +41432,34 @@ int main(int argc, char **argv) {
                         assert(strstr(report.ace,
                                       p == PLAYER_PRESET_ULTRA ? ";twin=on" : ";twin=off") != NULL);
                     }
+                }
+            }
+            /* A title's own render scale (#3391) wins over the row and a preset in an Enhanced launch;
+               an Authentic one keeps the user's row. */
+            {
+                static const struct { PlayerPlayMode mode; int preset; const char *scale; } k_own[] = {
+                    {PLAYER_PLAY_ENHANCED, PLAYER_PRESET_CUSTOM, "SR_RESOLUTION_SCALE=3;"},
+                    {PLAYER_PLAY_ENHANCED, PLAYER_PRESET_LOW, "SR_RESOLUTION_SCALE=3;"},
+                    {PLAYER_PLAY_AUTHENTIC, PLAYER_PRESET_LOW, "SR_RESOLUTION_SCALE=2;"},
+                };
+                PlayerTitlePlay *own = &rep->settings.title_play[0];
+                rep->settings.title_play_count = 1;
+                memset(own, 0, sizeof(*own));
+                const size_t own_id = strlen(rep->games[0].disc_id);
+                assert(own_id < sizeof(own->key));
+                memcpy(own->key, rep->games[0].disc_id, own_id + 1u);
+                for (int p = 0; p < PLAYER_PART_COUNT; p++) own->part[p] = -1;
+                own->logic_60 = -1;
+                own->render_scale = 3;
+                for (size_t i = 0; i < sizeof(k_own) / sizeof(k_own[0]); i++) {
+                    rep->settings.enhanced.library = k_own[i].mode;
+                    rep->settings.graphics_preset = k_own[i].preset;
+                    repeat_launch_and_settle(rep, 0, 3000, 3500, memstick1);
+                    RepeatLaunchReport report = read_repeat_launch_report(report_path);
+                    if (strncmp(report.display, k_own[i].scale, strlen(k_own[i].scale)) != 0)
+                        fprintf(stderr, "a title's own render scale, case %d: launched %s, expected %s\n",
+                                (int)i, report.display, k_own[i].scale);
+                    assert(report.valid && strncmp(report.display, k_own[i].scale, strlen(k_own[i].scale)) == 0);
                 }
             }
             rep->settings = kept;

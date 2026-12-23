@@ -50,7 +50,8 @@ typedef enum {
     NK_OVERLAY_ACT_SET_FULLSCREEN, /* value: 1 makes the game window fullscreen, 0 windowed */
     NK_OVERLAY_ACT_SET_PACING,   /* value: the new frame pacing (NK_OVERLAY_PACING_*) */
     NK_OVERLAY_ACT_VRAM_VIEW,    /* the VRAM viewer's window moved: decode it again */
-    NK_OVERLAY_ACT_SET_TEXDUMP   /* value: 1 starts the texture dump, 0 stops it */
+    NK_OVERLAY_ACT_SET_TEXDUMP,  /* value: 1 starts the texture dump, 0 stops it */
+    NK_OVERLAY_ACT_SET_RENDER_SCALE /* value: the new render scale, 1 to NK_OVERLAY_RENDER_SCALE_MAX */
 } NkOverlayActionKind;
 
 typedef struct {
@@ -65,6 +66,9 @@ enum {
     NK_OVERLAY_PACING_UNCAPPED,
     NK_OVERLAY_PACING_COUNT
 };
+
+/* The render scales the row offers, 1x to this (ge_gpu.h, GEGPU_RENDER_SCALE_MAX). */
+#define NK_OVERLAY_RENDER_SCALE_MAX 4
 
 /* Game scaling, in the order of the runtime's SDL3VK_SCALING_* values. */
 enum {
@@ -236,6 +240,13 @@ typedef struct {
        the page never names a cap that is not in force. */
     int fullscreen;
     int pacing;                  /* 0: no row, else 1 + NK_OVERLAY_PACING_* in force */
+    /* The render scale (ge_gpu.h, gegpu_set_render_scale), in an Enhanced or Ace run on the Vulkan
+       renderer: 0 no row, else the scale in force. `render_scale_note`, when set, replaces the
+       row's description: what the player can do after a refused change. `render_scale_saved`: the
+       launcher keeps the choice for this game, and the description says so. */
+    int render_scale;
+    const char *render_scale_note;
+    bool render_scale_saved;
     /* The texture dump (ge_gpu.h), with the readout's convention: 0 no row (an authentic run, or
        not the Vulkan renderer), 1 off, 2 on. `texdump_note`, when set, replaces the row's
        description: why the last start was refused. While on, the description says how many
@@ -286,6 +297,8 @@ const char *nk_overlay_scaling_label(int scaling);
 #define NK_OVERLAY_ID_PACING NK_OVERLAY_ID(0x000218u)   /* + 1 + NK_OVERLAY_PACING_* per option */
 #define NK_OVERLAY_ID_PACING_SPAN 0x8u
 #define NK_OVERLAY_ID_SETTINGS_BACK NK_OVERLAY_ID(0x000220u)
+#define NK_OVERLAY_ID_RENDER_SCALE NK_OVERLAY_ID(0x000230u)   /* + the scale, 1 up, per option */
+#define NK_OVERLAY_ID_RENDER_SCALE_SPAN 0x8u
 #define NK_OVERLAY_ID_CONTROLS_BACK NK_OVERLAY_ID(0x000301u)
 #define NK_OVERLAY_ID_QUIT_STAY NK_OVERLAY_ID(0x000401u)
 #define NK_OVERLAY_ID_QUIT_CONFIRM NK_OVERLAY_ID(0x000402u)

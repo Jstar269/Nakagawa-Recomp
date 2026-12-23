@@ -752,6 +752,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         settings.enhanced_tab = g_enhanced_tab;
         settings.enhanced_tab_chosen = &g_enhanced_tab_chosen;
         settings.texpack_row = title;
+        settings.render_scale_value = title ? "Library (2x)" : NULL;
         settings.texpack_chosen = false;
         settings.texpack_value =
             g_enhanced_texpack_value != NULL ? g_enhanced_texpack_value : "None";
@@ -5206,6 +5207,8 @@ static void test_settings_pages(void) {
          "with the library Authentic the graphics preset row still steps the preset"},
         {FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_ACE_MODE,
          PLAYER_UI_SETTINGS_CYCLE_PLAY_MODE, "a game's Enhanced page steps its play mode"},
+        {FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE,
+         PLAYER_UI_SETTINGS_STEP_RENDER_SCALE, "a game's Render scale row steps its own scale"},
         {FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE,
          PLAYER_UI_SETTINGS_CHOOSE_TEXPACK, "Texture pack folder opens its picker"},
         {FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_BACK, PLAYER_UI_SETTINGS_BACK,
@@ -5739,6 +5742,20 @@ static void test_settings_pages(void) {
                              NK_UI_EV_NAV, NK_UI_DIR_RIGHT);
         CHECK(settings_op_is(step, PLAYER_UI_SETTINGS_SET_PLAY_MODE) && step.choice_index == 1,
               "Right on a game's Play mode (Library) sets Authentic, the mode after");
+        /* A game's own render scale (#3391), after the Picture tab's parts: either way steps it. */
+        step = enhanced_send(FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE,
+                             NK_UI_EV_NAV, NK_UI_DIR_RIGHT);
+        CHECK(settings_op_is(step, PLAYER_UI_SETTINGS_STEP_RENDER_SCALE) && step.choice_index == 1,
+              "Right on a game's Render scale steps it on");
+        step = enhanced_send(FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE,
+                             NK_UI_EV_NAV, NK_UI_DIR_LEFT);
+        CHECK(settings_op_is(step, PLAYER_UI_SETTINGS_STEP_RENDER_SCALE) && step.choice_index == -1,
+              "Left on a game's Render scale steps it back");
+        g_enhanced_focus_id = PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE;
+        CHECK(enhanced_panel_reads(FLOW_SETTINGS_ACE_TITLE, 1280, 720, "Render scale", "Library (2x)",
+                                   NK_UI_STR(SETTINGS_TITLE_RENDER_SCALE_EXPLANATION), NULL, true),
+              "focusing a game's Render scale shows its value and what it changes");
+        g_enhanced_focus_id = 0u;
         g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_MOTION;
         CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_SETTINGS_PACING,
                                                   FLOW_SETTINGS_ACE),
@@ -9436,6 +9453,8 @@ static void test_enhanced_walk_at_every_text_size(void) {
                 }
                 if (tab == PLAYER_UI_ENHANCED_GROUP_PICTURE &&
                     pages[g] == FLOW_SETTINGS_ACE_TITLE) {
+                    stops[count] = PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE;
+                    names[count++] = "Render scale";
                     stops[count] = PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE;
                     names[count++] = "Texture pack folder (Experimental)";
                 }

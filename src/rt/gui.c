@@ -50,6 +50,7 @@
 #include "gpu_sdl3vk/anime4k_pass.h" /* the movie upscaler (SR_MOVIE_UPSCALE) */
 #include "nk_platform.h"           /* the system's Reduce motion, and SR_UI_ROOT in UTF-8 */
 #include "nk_ui_image.h"           /* an achievement toast's badge picture (#1316) */
+#include "nk_ui_text.h"            /* the Render scale row's sentences (#3391) */
 #endif
 #if defined(SR_SDL3VK) && !defined(SR_GUI_PRESENT_SELFTEST)
 #include "nk_ui_theme.h"         /* the pause overlay's scrim token */
@@ -449,6 +450,28 @@ static int pause_display_act(NkOverlayAction action, int (*set_fullscreen)(int o
     default:
         return 0;
     }
+}
+#endif
+
+#ifdef SR_SDL3VK
+/* The Settings page's Render scale row (ge_gpu.h, gegpu_set_render_scale): the next frame is drawn at
+ * the scale picked. The launcher reads the event and keeps the scale for this game, so its next start
+ * uses it (nk_render_scale_event_parse). A refused change leaves the scale in force: the row says what
+ * the player can do, and the renderer has logged the exact reason. */
+_Static_assert(NK_OVERLAY_RENDER_SCALE_MAX == GEGPU_RENDER_SCALE_MAX, "the row offers every scale the renderer has");
+static const char *s_pause_render_scale_note;   /* NULL: the last change was taken */
+
+static void gui_pause_render_scale(int scale) {
+    char err[160], line[NK_RENDER_SCALE_EVENT_LINE_MAX];
+    s_pause_render_scale_note = NULL;
+    if (gegpu_set_render_scale(scale, err, sizeof err)) {
+        if (nk_render_scale_event_format(scale, line, sizeof line)) sr_gui_boot_event("%s", line);
+        return;
+    }
+    s_pause_render_scale_note =
+        strcmp(err, GEGPU_RESCALE_NOT_RUNNING) == 0 ? NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_NEEDS_VULKAN)
+        : strcmp(err, GEGPU_RESCALE_AUTHENTIC) == 0 ? NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_ORIGINAL)
+                                                    : NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_FAILED);
 }
 #endif
 
@@ -3670,6 +3693,17 @@ static void gui_pause_texdump(int on) {
     fprintf(stderr, "TEX_DUMP: refused (%s)\n", err);
 }
 
+/* Whether the launcher that started this run keeps the row's choice: the desktop one does, from the
+ * event file it names. The Android app does not read the event yet. */
+static bool gui_pause_render_scale_saved(void) {
+#ifdef __ANDROID__
+    return false;
+#else
+    const char *events = getenv("SR_BOOT_EVENT_FILE");
+    return events && events[0];
+#endif
+}
+
 /* SR_TEX_DUMP=1 starts the dump with the run, as the row does once the game is paused, so the
  * dump also holds what the game shows before the first pause and a script can take one unattended.
  * Any other value, or none, leaves it off. The row turns it off like a dump started there. */
@@ -3719,6 +3753,10 @@ static void gui_pause_act(NkOverlayAction action) {
         break;
     case NK_OVERLAY_ACT_SET_TEXDUMP:
         gui_pause_texdump(action.value != 0);
+        s_pause_dirty = 1;
+        break;
+    case NK_OVERLAY_ACT_SET_RENDER_SCALE:
+        gui_pause_render_scale(action.value);
         s_pause_dirty = 1;
         break;
     default:
@@ -3783,6 +3821,9 @@ static int gui_pause_compose(int w, int h, int rgba) {
          * Frame pacing choices. */
         model.fullscreen = pause_fullscreen_row(sdl3vk_fullscreen());
         model.pacing = pause_pacing_row(present_cap());
+        model.render_scale = gegpu_render_scale_row();
+        model.render_scale_note = s_pause_render_scale_note;
+        model.render_scale_saved = gui_pause_render_scale_saved();
         model.texdump = gegpu_texdump_row();
         model.texdump_note = s_pause_texdump_note;
         gegpu_texdump_status(&model.texdump_saved, &model.texdump_changing, &model.texdump_stopped);
@@ -3898,6 +3939,7 @@ void gui_pause_enter(void) {
     s_lx = 128;
     s_ly = 128;
     s_pause_have_frame = gui_pause_freeze();
+    s_pause_render_scale_note = NULL;   /* an earlier pause's refusal is over */
     /* A new pause starts the viewer afresh (nk_overlay_open): nothing decoded is kept. */
     s_pause_vram.image = NULL;
     s_pause_vram.note = NULL;
@@ -5808,6 +5850,13 @@ static GeGpuFallbackCounts s_stub_fallback;
 void gegpu_fallback_counts(GeGpuFallbackCounts *out) { *out = s_stub_fallback; }
 static int s_stub_memory_failed;
 int gegpu_target_memory_failed(void) { return s_stub_memory_failed; }
+static const char *s_stub_rescale_refusal;   /* why the renderer refuses the change; NULL: it takes it */
+static int s_stub_rescale_asked;
+int gegpu_set_render_scale(int scale, char *err, size_t err_cap) {
+    s_stub_rescale_asked = scale;
+    snprintf(err, err_cap, "%s", s_stub_rescale_refusal ? s_stub_rescale_refusal : "");
+    return s_stub_rescale_refusal == NULL;
+}
 static GeGpuColorTestCounts s_stub_ctest;
 void gegpu_color_test_counts(GeGpuColorTestCounts *out) { *out = s_stub_ctest; }
 
@@ -7090,6 +7139,47 @@ static void selftest_renderer_lost_is_a_named_stop(const char *self) {
     g_ace_on = 0;
 }
 
+/* #3391: the pause menu's Render scale row asks the renderer for the scale picked. A change it took is
+ * one event the launcher reads as that scale; a refused one writes none, so the launcher keeps the scale
+ * it had, and the row says what the player can do until the next change is taken. */
+static void selftest_render_scale_row_wiring(const char *self) {
+    char path[1024], line[256];
+    (void)snprintf(path, sizeof(path), "%s.scale.events", self);
+    (void)remove(path);
+    selftest_dialog_env("SR_BOOT_EVENT_FILE", path);
+
+    static const struct { const char *refusal, *note; } refusals[] = {
+        {"the Vulkan renderer is not running", "Needs the Vulkan renderer."},
+        {"only Enhanced and Ace runs can change it", "Only Enhanced and Ace can change this."},
+        {"this GPU cannot draw supersampling at that scale", "Couldn't change it. Try a lower scale."},
+        {"the GPU did not finish its work", "Couldn't change it. Try a lower scale."},
+        {"the GPU could not make the pictures for it", "Couldn't change it. Try a lower scale."},
+    };
+    for (size_t i = 0; i < sizeof refusals / sizeof refusals[0]; i++) {
+        s_stub_rescale_refusal = refusals[i].refusal;
+        s_stub_rescale_asked = 0;
+        gui_pause_render_scale(4);
+        assert(s_stub_rescale_asked == 4);
+        assert(s_pause_render_scale_note && strcmp(s_pause_render_scale_note, refusals[i].note) == 0);
+    }
+    FILE *f = fopen(path, "rb");
+    assert(!f || fgetc(f) == EOF);
+    if (f) fclose(f);
+
+    s_stub_rescale_refusal = NULL;
+    gui_pause_render_scale(3);
+    assert(s_stub_rescale_asked == 3 && !s_pause_render_scale_note);
+    f = fopen(path, "rb");
+    assert(f && fgets(line, sizeof(line), f));
+    line[strcspn(line, "\r\n")] = '\0';   /* the player parses a line without its end */
+    assert(nk_render_scale_event_parse(line) == 3);
+    assert(!fgets(line, sizeof(line), f));
+    fclose(f);
+
+    selftest_dialog_env("SR_BOOT_EVENT_FILE", NULL);
+    (void)remove(path);
+}
+
 /* #4545: a renderer that turned terminal because the display offers no swapchain the presenter
  * can draw the game, its pause menu and its HUD into is the same named stop, under the
  * display-unsupported boundary the player's "Display not supported" card is named by, never as a
@@ -7207,6 +7297,7 @@ int main(int argc, char **argv) {
     selftest_held_present_passes_a_tap_to_the_game();
     selftest_held_present_window_closed_requests_quit();
     selftest_renderer_lost_is_a_named_stop(argv[0]);
+    selftest_render_scale_row_wiring(argv[0]);
     selftest_display_unsupported_is_a_named_stop(argv[0]);
     selftest_stick_dead_zone_from_profile();
     selftest_busy_display_keeps_real_frames();

@@ -28,6 +28,9 @@ static inline int sr_parse_render_scale(const char *gpu_scale,
     return (int)parsed;
 }
 
+/* The largest render scale; the smallest is 1, the PSP's own 480x272. */
+#define GEGPU_RENDER_SCALE_MAX 4
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -363,6 +366,17 @@ int  gegpu_wide_read(uint32_t fb, uint32_t *rgba);
 /* Wing primitives recorded, and wing primitives dropped (a state this backend draws in
  * software, or no canvas). */
 void gegpu_wide_counts(unsigned long *drawn, unsigned long *dropped);
+/* The render scale, changed while the game runs (#3391; the pause menu's Settings > Render scale).
+ * gegpu_render_scale_row is the menu's row: 0 none (an authentic run, or the renderer is not
+ * running), else the scale in force, 1 to GEGPU_RENDER_SCALE_MAX. gegpu_set_render_scale makes
+ * every object of that size again and keeps the picture; call it on the guest's thread while the
+ * guest is stopped. Returns 1 (also when `scale` is already in force), or 0 with `err` filled (a
+ * phrase, also logged): the old scale is then in force and nothing of it changed. Guest memory never
+ * changes. The menu has a sentence of its own for the two named phrases (gui.c). */
+#define GEGPU_RESCALE_NOT_RUNNING "the Vulkan renderer is not running"
+#define GEGPU_RESCALE_AUTHENTIC "only Enhanced and Ace runs can change it"
+int gegpu_render_scale_row(void);
+int gegpu_set_render_scale(int scale, char *err, size_t err_cap);
 /* The texture dump (#1880; ge_gpu.c, "Texture dump"): the pause menu's Settings > Dump textures.
  * gegpu_texdump_start writes every texture drawn from then on, each level once, as a PNG named the
  * way a pack names it into `dir` (made when missing; a textures.ini is written when it has none),

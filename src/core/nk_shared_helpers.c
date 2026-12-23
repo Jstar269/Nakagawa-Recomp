@@ -679,15 +679,18 @@ static int savedata_event_hex(char c) {
     return -1;
 }
 
-static bool local_play_room_event_is(const char *line, const char *event) {
-    const size_t n = strlen(event);
-    if (strncmp(line, event, n) != 0) return false;
-    const char *rest = line + n;
+/* Whether `rest` ends an event line: nothing, or the time suffix alone. */
+static bool event_line_ends(const char *rest) {
     if (!*rest) return true;
     if (strncmp(rest, " t_ns=", 6u) != 0) return false;
     rest += 6u;
     const size_t digits = strspn(rest, "0123456789");
     return digits > 0u && !rest[digits];
+}
+
+static bool local_play_room_event_is(const char *line, const char *event) {
+    const size_t n = strlen(event);
+    return strncmp(line, event, n) == 0 && event_line_ends(line + n);
 }
 
 int nk_local_play_room_event_parse(const char *line) {
@@ -696,6 +699,26 @@ int nk_local_play_room_event_parse(const char *line) {
     if (local_play_room_event_is(line, NK_LOCAL_PLAY_ROOM_CLOSED_EVENT)) return 0;
     return -1;
 }
+
+#define NK_RENDER_SCALE_PREFIX "BOOT_EVENT phase=render_scale scale="
+size_t nk_render_scale_event_format(int scale, char *out, size_t out_size) {
+    if (!out || !out_size) return 0u;
+    out[0] = '\0';
+    if (scale < 1 || scale > NK_RENDER_SCALE_MAX) return 0u;
+    const int n = snprintf(out, out_size, NK_RENDER_SCALE_PREFIX "%d", scale);
+    if (n > 0 && (size_t)n < out_size) return (size_t)n;
+    out[0] = '\0';
+    return 0u;
+}
+
+int nk_render_scale_event_parse(const char *line) {
+    const size_t prefix = sizeof(NK_RENDER_SCALE_PREFIX) - 1u;
+    if (!line || strncmp(line, NK_RENDER_SCALE_PREFIX, prefix) != 0) return 0;
+    const char scale = line[prefix];
+    if (scale < '1' || scale > '0' + NK_RENDER_SCALE_MAX || !event_line_ends(line + prefix + 1u)) return 0;
+    return scale - '0';
+}
+#undef NK_RENDER_SCALE_PREFIX
 
 size_t nk_savedata_event_format(NkSavedataEvent kind, const char *name, unsigned long refused,
                                 char *out, size_t out_size) {

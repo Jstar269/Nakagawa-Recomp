@@ -285,6 +285,18 @@ NkSavedataEvent nk_savedata_event_parse(const char *line, char *name, size_t nam
 /* 1 for the open line, 0 for the closed line, -1 for any other line. */
 int nk_local_play_room_event_parse(const char *line);
 
+/* The render scale picked in the game's pause menu (#3391): the runtime writes this line once the
+ * renderer runs at it, and the player keeps the last one for the game (its title_play entry).
+ *   BOOT_EVENT phase=render_scale scale=<1..4>
+ * A line may carry the " t_ns=<digits>" suffix nk_shared_boot_event_vwrite adds. */
+#define NK_RENDER_SCALE_MAX 4
+#define NK_RENDER_SCALE_EVENT_LINE_MAX 64u
+/* The line for `scale`, without a newline, in out; its length, or 0 (out empty) for a scale outside
+ * 1 to NK_RENDER_SCALE_MAX or an out that is too small. */
+size_t nk_render_scale_event_format(int scale, char *out, size_t out_size);
+/* The scale of such a line, or 0 for any other line. */
+int nk_render_scale_event_parse(const char *line);
+
 /* What the GPU GE renderer, while it runs, hands to the software renderer instead of drawing it
  * (#2151), in the order of ge_gpu.h's GEGPU_FALLBACK_* reasons (ge_gpu.h checks that they
  * agree). When one of them costs enough for long enough (the rule below), the runtime reports

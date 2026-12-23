@@ -3377,6 +3377,9 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_CYCLE_BUILD_SPEED: player_app_cycle_build_speed(app); break;
         case PLAYER_UI_SETTINGS_CHOOSE_TEXPACK: player_app_begin_texpack_pick(app); break;
         case PLAYER_UI_SETTINGS_REMOVE_TEXPACK: player_app_clear_enhanced_page_pack(app); break;
+        case PLAYER_UI_SETTINGS_STEP_RENDER_SCALE:
+            player_app_enhanced_page_step_render_scale(app, choice_index);
+            break;
         case PLAYER_UI_SETTINGS_CLEAR_SHARED_LIBRARIES:
             player_app_clear_shared_library_cache(app);
             break;
@@ -9667,6 +9670,7 @@ static bool player_expose_action_current(const PlayerRun *run) {
         case PLAYER_UI_SETTINGS_CYCLE_PLAY_MODE:
         case PLAYER_UI_SETTINGS_SET_ENHANCED_PART:
         case PLAYER_UI_SETTINGS_CYCLE_ENHANCED_PART:
+        case PLAYER_UI_SETTINGS_STEP_RENDER_SCALE:
             return run->app.active_view == VIEW_ACE_SETTINGS &&
                    run->app.content_flow_serial == run->expose_flow_serial &&
                    strcmp(run->app.enhanced_page_disc, run->expose_enhanced_disc) == 0;

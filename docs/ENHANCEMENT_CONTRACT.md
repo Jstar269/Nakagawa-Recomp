@@ -1471,7 +1471,8 @@ its FONTS card, [`docs/SETUP.md`](SETUP.md#verification-and-player-status)), at 
 member that is not a disc ID is skipped.
 
 A title's `mode` is `library`, `authentic`, `enhanced` or `ace`; a part it does not name follows the library; its
-`"logic_60": "off"` turns Ace's 60 FPS game logic off. After the first successful play with an available Ace package,
+`"logic_60": "off"` turns Ace's 60 FPS game logic off, and its `"render_scale"` (1 to 4) is the scale its Enhanced and
+Ace sessions draw at in place of the library's (section 10.25; any other value follows the library). After the first successful play with an available Ace package,
 `"ace_offer": "pending"` keeps the offer until the game's page can show it. The value then changes to
 `"shown"`. A title that follows the library everywhere and has no offer record needs no entry.
 Reading never makes a choice more permissive: in an `"enhanced"` block, a part it does not name or a word this build
@@ -2601,7 +2602,7 @@ and far planes for the PSP's screen, so surfaces that lie less than one 16-bit s
 against each other (z-fighting), and the flicker is easier to see above 1x. This feature gives the Vulkan renderer a
 32-bit float depth buffer for every game, with no per-title data (#2051). It is guest-visible (section 11.1):
 section 11.3.12 is its entry and says what the guest can observe; this section says how it tests. The code is in
-`src/rt/gpu_sdl3vk/ge_gpu.c` (`s_depth_fmt`, `depth_unorm`, `depth_texel`, `PipeKey.zbias`).
+`src/rt/gpu_sdl3vk/ge_gpu.c` (`s_depth_fmt`, `depth_unorm`, `depth_texel`, `PipeKey.zbias`, `depth_lean`).
 
 - **Setting.** The `depth` key of the `SR_ACE` launch line (section 10.1): `depth=32`, or `depth=off`, the same as no
   key. It is an Enhanced part and needs no `tier=ace`. The renderer reads it once when it starts; there is no
@@ -2621,11 +2622,14 @@ section 11.3.12 is its entry and says what the guest can observe; this section s
     where the PSP's test sees two equal values (its strict tests fail them, its or-equal tests pass them). This is
     what removes z-fighting.
   - LEQUAL and GEQUAL with depth writes off (decals, shadows and many effect passes): the fragment's depth leans
-    toward passing by a depth bias of 64 units of the primitive's float exponent (`DEPTH32_TIE_BIAS`), at most a
-    quarter of a 16-bit step. A surface drawn on the plane it lies on, from other vertices, then passes as it does at
-    16 bits instead of failing on float rounding, and as the draw writes no depth, no stored value moves. The same
-    lean also passes such a draw where its surface lies less than the bias behind the stored one, across a step
-    boundary too, where the PSP fails it.
+    toward passing (`depth_lean`). A surface drawn on the plane it lies on, from other vertices, then passes as it does
+    at 16 bits, and as the draw writes no depth, no stored value moves. The lean covers the two ways the depths of
+    such a pair differ. The vertex transform rounds a vertex's depth to a few hundredths of a step, so the lean is
+    about a quarter of a 16-bit step (at most 0.29). And each vertex is snapped to the PSP's 1/16 pixel, which moves
+    a tilted plane's depth at a pixel by up to what it changes over an eighth of a guest pixel, so the lean adds that
+    (a slope bias): next to nothing on a far surface, and a step or more on a near, steep one, whose steps
+    are far smaller than a pixel. The same lean also passes such a draw where its surface lies less than the lean
+    behind the stored one, across a step boundary too, where the PSP fails it.
   - EQUAL and NOTEQUAL compare unrounded values. A pass drawn again from the same vertices (a second texture or a
     lighting pass) has the same depth and gets the PSP's answer. A different surface that rounds to the same step
     without lying exactly on the stored one fails EQUAL, where the PSP passes it.
@@ -2639,8 +2643,8 @@ section 11.3.12 is its entry and says what the guest can observe; this section s
     cut line can lie almost a whole step from the surface it was drawn on, so lines show this most.
 
   ALWAYS, NEVER and clear mode are unchanged, and so is the minz/maxz range test, which rounds the fragment's depth
-  to a step in `psp.frag`, except that on a draw with the lean a device may give the shader the leaned depth, which
-  can move a pixel within a quarter step of the range's edge to the other side.
+  to a step in `psp.frag`, except that a draw with the lean gives the shader the leaned depth, which can move a pixel
+  that lies within the lean of the range's edge to the other side.
 - **What the guest reads.** Depth crosses to and from guest memory at 16 bits. An upload of guest depth stores step /
   65535, the value a draw at that step stores (`depth_unorm`), so a draw at that step passes EQUAL against it. A
   readback rounds each value to the nearest step (`depth_texel`), as the 16-bit attachment's conversion does. The
@@ -2670,6 +2674,16 @@ section 11.3.12 is its entry and says what the guest can observe; this section s
     key on the near surface shows at every pixel;
   - decal: a quad drawn on its base's plane from other vertices with GEQUAL, and with LEQUAL, and depth writes off,
     covers every pixel it spans, with the key on and off;
+  - 3D: the same through a perspective camera, on planes 60 to 6000 units away and up to 63 degrees off facing it,
+    with the near plane at 65535 and at 0, transformed by `ge.c` and by the GPU: with the key on, a decal with its own
+    corners covers every pixel it spans, an EQUAL pass over the same vertices covers them all, and where the plane is
+    flat or far a surface 0.3 of a step behind that writes depth shows at no pixel (with the key off it z-fights).
+    A draw that writes no depth and lies past the lean, 0.6 of a step behind and on a near, tilted plane also what
+    its depth changes over half a guest pixel, shows at none;
+  - 3D decals: with the key on, 16 decals at pseudo-random places on each of 25 planes, 3 to 3000 units away and
+    tilted in one or both directions, for each of the same three ways: every pixel they span shows them;
+  - 3D depth: a tilted surface that writes depth after a decal stores the depth it stores without the decal, with
+    the key on and off;
   - depth-equal: the base's own vertices drawn again with EQUAL cover every pixel; one step nearer, none;
   - upload: every 16-bit value written by the CPU reads back from the device unchanged, and a quad at a written
     step passes EQUAL against it while one a step away fails, from 0 to 65535;
@@ -2990,6 +3004,61 @@ or off: it is a host-window fact, and it changes no guest byte, no capture and n
   scales, alone and beside Ace Mode's chips, and draws it on a Vulkan device, where every pixel outside the chip
   stays the frame's. `gpu-capture-selftest` presents through a UI pass that paints the whole swapchain image and
   checks that the capture is the guest's frame, byte for byte the capture of a present without the pass.
+
+### 10.25. Changing the Render Scale While a Game Runs
+
+The render scale is fixed when the Vulkan renderer starts (`SR_GPU_SCALE`, `SR_RESOLUTION_SCALE`). An Enhanced or Ace
+run can change it from the pause menu, **Settings > Render scale** (1x to 4x, #3391), without a relaunch. A run in
+which nobody touches the row is byte for byte the run it was: nothing is made, copied or printed for it. An Authentic
+run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in `src/rt/gpu_sdl3vk/ge_gpu.c`).
+
+- **What the guest sees.** What it sees in any run at the scale in force (section 10.3): above 1x a present commits
+  the top-left device pixel of each guest pixel. The change itself writes no guest memory. A surface the GPU drew and
+  the game has not read yet is carried across, and a read after the change gives the bytes a read before it would
+  have. Guest logic, the generated code, the package key and the guest timing model are unchanged; the game is paused
+  while it happens.
+- **How it is done.** Everything queued finishes first. Then every object whose size follows the scale is made new
+  beside the one in use: the render targets and depth buffers with their host twins, Fill's wing canvases, the
+  snapshot images, the staging and readback buffers and, on the interlock path, the shader-depth buffer. Each
+  surface's pixels are copied into its new image, and only then are the two sets exchanged and the old one freed.
+  Textures, pipelines and samplers do not depend on the scale and stay.
+- **The picture carried over.** A device pixel of the new image takes the pixel of the old one at the same place in its
+  guest pixel, rounded down, and the top-left one is always kept exactly. No pixels are mixed, so a 16-bit target's
+  colours stay on its lattice and its stencil stays a stencil. Going up, a surface a game drew once and keeps (a
+  reflection, a menu's background) stays as coarse as it was drawn until the game draws it again. A host twin starts
+  again from the authentic image, so full 32-bit colour also returns with the next draw.
+- **Refusals.** A change that cannot be made leaves the old scale in force with every object as it was. The row then
+  says `Needs the Vulkan renderer.` when that renderer does not run, `Only Enhanced and Ace can change this.` in an
+  Authentic run and `Couldn't change it. Try a lower scale.` for every other reason. The log has the exact reason:
+  `gegpu: render scale stays <n>x (<reason>)`. For a moment both sets are in GPU memory, so a card close to full can
+  refuse a change that a relaunch at that scale would take.
+- **The run's other parts.** 32-bit depth, the twin, texture filtering, texture scaling and the rest go on as they
+  were. Supersampling keeps the factor the launch line asked for where it fits. A run started below 3x with 4x runs at
+  2x while the scale is 3x or 4x, and at 4x again below that, whether the player chose 4x or 4x anyway: the launch
+  line has only the factor (section 10.21). So a run with 4x anyway drops to 2x there until the next start, which
+  draws 4x. A run started at 3x or 4x keeps the factor it started with (2x from a plain 4x) at every scale where it
+  fits; a scale at which not even 2x fits is refused. Sharp game text drops its rebuilt glyphs and builds them at the
+  new scale; at 1x it waits. A part the start could not give (sharp game text in a run started at 1x) stays off until
+  the next start.
+- **Kept for the game.** The runtime writes `BOOT_EVENT phase=render_scale scale=<n>` for each change that took. The
+  player stores the scale as the title's own (`"render_scale"` in its `"title_play"` entry, section 10.9), which wins
+  over the graphics preset's and the Resolution row's in that title's Enhanced and Ace launches. Picking the library's
+  own scale removes it, and the game follows the library again. The game's page shows and changes it: **Render scale**,
+  on its Enhanced options' Picture tab. The Android app does not read the event yet: there the choice lasts until the
+  game closes, and the row does not say it is saved.
+- **Stamps.** `gegpu: render scale <a>x -> <b>x (<w>x<h> internal) in <t> ms`, and `ACE_MODE: ssaa <f> (...)` when
+  supersampling's factor moves.
+- **Tests.** `gpu-coherence-selftest`'s `live-scale` changes the scale before each frame of one run, through 1x to 4x
+  and back, and compares it with fixed-scale runs of their own process: the guest memory of both drawn buffers and
+  every device pixel shown are equal in each frame. The scene keeps a texture target and a depth buffer it draws only
+  once and a CPU write not yet applied. Each change must leave guest VRAM as it was, a read after a change must give
+  the pixels drawn before it, a blend after a change must not read a snapshot taken before it, Fill's picture must
+  keep its wings, and a change made to fail at each of its steps must be refused with the old images in place. It runs
+  on both destination-read paths, with supersampling, with the full-colour twin and `depth=32`, and twice under the
+  Vulkan validation layer. `gpu-glyph-selftest` checks the glyphs after each change, `nk-ui-overlay-screens-selftest`
+  the row, `gui-present-selftest` the event a change that took writes and a refused one does not, with the
+  sentence for each refusal, and the player's `test_play_mode_render_scale` what is kept. No title has been run with
+  it, and only lavapipe has run it.
 
 ## 11. Guest-Visible Items
 
@@ -4260,8 +4329,8 @@ The feature of section 10.20 (#2051). How it tests is described there; this entr
   makes the buffer, or `ACE_MODE: depth unavailable (...)` when the device cannot.
 - **What it changes:** the colour of pixels where two surfaces lie within one 16-bit depth step of each other, in the
   ways section 10.20 lists for each depth test: z-fighting surfaces show the nearer one, a draw that writes no depth
-  with LEQUAL or GEQUAL can pass up to a quarter step behind, an EQUAL pass on a different surface can fail, and a
-  coplanar surface that writes depth can speckle.
+  with LEQUAL or GEQUAL can pass about a quarter step behind, and further on a steep surface, an EQUAL pass on a
+  different surface can fail, and a coplanar surface that writes depth can speckle.
 - **VRAM bytes:** the colour bytes of those pixels differ, in the frames a present commits. The depth bytes do not:
   the step stored at every pixel is the one the 16-bit buffer stores (section 10.20).
 - **Readbacks:** a colour readback, save picture or screenshot that covers those pixels differs the same way. A depth
