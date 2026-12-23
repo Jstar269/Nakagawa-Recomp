@@ -52433,17 +52433,19 @@ static void test_atrac_mono_track_decodes_stereo(void) {
 }
 
 extern void sr_hle_test_atrac_caps_reset(void);
-/* ---- where an ATRAC track starts, seeks and loops (#5685, #5634) ----
+/* ---- where an ATRAC track starts, seeks and loops (#5685, #5634, #5686) ----
  *
  * The ATRAC3+ rows are what hrydgard/pspautotests 49ed32cd5890d3817d18d253fa7ea95b7faa8279 recorded
- * on a PSP (tests/audio/atrac: headerfields, resetting, resetpos, stream, getremainframe). The track here has that test file's shape (123 frames of 376 bytes,
+ * on a PSP (tests/audio/atrac: headerfields, resetting, resetpos, stream, getremainframe and second/
+ * getinfo, needed, setbuffer). The track here has that test file's shape (123 frames of 376 bytes,
  * 247501 samples, the data at 0x60, or 0xa4 with a loop chunk) and silent synthetic frames; no game
  * data. The plain ATRAC3 legs compare the samples themselves on a synthetic tone that changes from
  * frame to frame. */
 enum { TK_FILE = 0x08100000u, TK_RING = 0x08180000u, TK_OUT = 0x08004200u, TK_PCM = 0x08190000u,
        TK_AT3P_FRAME = 376u, TK_AT3P_FRAMES = 123u, TK_AT3P_SAMPLES = 247501u,
        TK_ADD_STREAM = 0x7db31251u, TK_SET_LOOP = 0x868120b5u, TK_RESET = 0x644e5607u,
-       TK_RESET_INFO = 0x2dd3e298u, TK_HALFWAY = 0x0fae370eu, TK_REMAIN = 0x9ae849a7u };
+       TK_RESET_INFO = 0x2dd3e298u, TK_HALFWAY = 0x0fae370eu, TK_REMAIN = 0x9ae849a7u,
+       TK_SECOND_SET = 0x83bf7afdu, TK_SECOND_INFO = 0x83e85ea0u };
 static uint32_t tk_call(uint32_t nid, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
     return td24b_dispatch4(nid, a0, a1, a2, a3);
 }
@@ -52779,6 +52781,61 @@ static void test_at3_data_runs_out_5432(void) {
     tk_close(id);
 }
 
+extern int sr_hle_test_atrac_second_buffer(uint32_t id, uint32_t *addr, uint32_t *size);
+/* The second buffer (second/needed, getinfo and setbuffer): only a stream that goes on after its
+ * loop end needs one. */
+static void test_atrac_second_buffer_5686(void) {
+    enum { NEEDED = NID_SCE_ATRAC_IS_SECOND_BUFFER_NEEDED, SECOND = 0x081a0000u, NOT_NEEDED = 0x80630022u,
+           TOO_SMALL = ATRAC_ERROR_SIZE_TOO_SMALL, NO_TRACK = 0x80630010u };
+    static const struct { uint32_t start, end, whole, needed, pos, bytes, size, set; const char *what; } rows[] = {
+        {0u, 0u, 1u, 0u, 0u, 0u, 0u, TOO_SMALL, "#5686: a whole track needs no second buffer"},
+        {0u, 0u, 0u, 0u, 0u, 0u, 0x1000u, NOT_NEEDED, "#5686: nor a stream without a loop"},
+        {2048u, 249548u, 0u, 0u, 0u, 0u, 0x1000u, NOT_NEEDED, "#5686: nor one that loops at its end"},
+        {200000u, 249548u, 0u, 0u, 0u, 0u, 0x1000u, NOT_NEEDED, "#5686: nor one with a late loop to its end"},
+        {2048u, 200000u, 0u, 1u, 0x9094u, 0x24b8u, 0x1000u, 0u, "#5686: a loop in the middle needs it"},
+        {2048u, 200335u, 0u, 1u, 0x9094u, 0x24b8u, 0x467u, TOO_SMALL, "#5686: loop end 200335, a buffer one byte short of three frames"},
+        {2048u, 200336u, 0u, 1u, 0x920cu, 0x2340u, 0x468u, 0u, "#5686: loop end 200336, a buffer of three frames"},
+        {2048u, 247500u, 0u, 1u, 0xb3d4u, 0x178u, 0x177u, TOO_SMALL, "#5686: one frame after the loop, a buffer one byte short of it"},
+        {2048u, 247500u, 0u, 1u, 0xb3d4u, 0x178u, 0x178u, 0u, "#5686: one frame after the loop, a buffer of one frame"},
+        {2048u, 249540u, 0u, 1u, 0xb54cu, 0u, 0u, 0u, "#5686: no frame after the loop, an empty buffer"},
+    };
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    for (unsigned r = 0; r < sizeof(rows) / sizeof(rows[0]); r++) {
+        uint32_t size = tk_build_at3p(0x800u);
+        if (rows[r].end) size = tk_add_loop(size, 88u, rows[r].start, rows[r].end);
+        const uint32_t id = tk_open(rows[r].whole ? size : 0x5a84u);
+        MEM_W32(TK_OUT, 0xdeadbeefu);
+        MEM_W32(TK_OUT + 4u, 0xdeadbeefu);
+        const int ok = id < 8u && tk_call(NEEDED, id, 0u, 0u, 0u) == rows[r].needed &&
+                       tk_call(TK_SECOND_INFO, id, TK_OUT, TK_OUT + 4u, 0u) == (rows[r].needed ? 0u : NOT_NEEDED) &&
+                       MEM_R32(TK_OUT) == rows[r].pos && MEM_R32(TK_OUT + 4u) == rows[r].bytes &&
+                       tk_call(TK_SECOND_SET, id, SECOND, rows[r].size, 0u) == rows[r].set &&
+                       tk_call(NEEDED, id, 0u, 0u, 0u) == rows[r].needed;
+        expect(ok, rows[r].what);
+        tk_close(id);
+    }
+    /* An accepted buffer is retained and published in the guest context; a null one is accepted and
+     * leaves none. */
+    (void)tk_add_loop(tk_build_at3p(0x800u), 88u, 2048u, 200000u);
+    uint32_t id = tk_open(0x5a84u), at = 0u, bytes = 0u;
+    const uint32_t info = tk_call(0x231fc6b7u /* _sceAtracGetContextAddress */, id, 0u, 0u, 0u) + 0x80u;
+    expect(id < 8u && tk_call(TK_SECOND_SET, id, SECOND, 0x24b8u, 0u) == 0u &&
+               sr_hle_test_atrac_second_buffer(id, &at, &bytes) == 1 && at == SECOND && bytes == 0x24b8u &&
+               MEM_R32(info + 0x3cu) == SECOND && MEM_R32(info + 0x44u) == 0x24b8u &&
+               tk_call(TK_SECOND_SET, id, 0u, 0x24b8u, 0u) == 0u &&
+               MEM_R32(info + 0x3cu) == 0u && MEM_R32(info + 0x44u) == 0u,
+           "#5686: an accepted second buffer is written to the context, and a null one clears it");
+    tk_close(id);
+    id = tk_call(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3PLUS, 0u, 0u, 0u);
+    expect(id < 8u && tk_call(NEEDED, id, 0u, 0u, 0u) == NO_TRACK &&
+               tk_call(TK_SECOND_INFO, id, TK_OUT, TK_OUT + 4u, 0u) == NO_TRACK &&
+               tk_call(TK_SECOND_SET, id, SECOND, 0u, 0u) == NO_TRACK,
+           "#5686: the second-buffer calls answer 0x80630010 on an ID with no track");
+    tk_close(id);
+}
+
 static void test_at3_synthetic_decode_bookkeeping(void) {
     enum {
         TRACK = 0x08002000u,
@@ -53110,7 +53167,7 @@ static void test_td24c_atrac_info_batch(void) {
                "prefix fixture releases its ATRAC context");
     }
 
-    /* ---- 3. streamed prefix: second buffer needed until the file is fed ---- */
+    /* ---- 3. streamed prefix ---- */
     {
         atring_build_header();
         /* Pin the declared rate so the bitrate leg reads a known value. */
@@ -53130,16 +53187,15 @@ static void test_td24c_atrac_info_batch(void) {
         expect(td24b_dispatch4(NID_SCE_ATRAC_GET_BITRATE, id, TD24C_OUT, 0u, 0u) == 0u &&
                    MEM_R32(TD24C_OUT) == 128u,
                "sceAtracGetBitrate reports the streamed header rate");
-        expect(td24b_dispatch4(NID_SCE_ATRAC_IS_SECOND_BUFFER_NEEDED, id, 0u, 0u, 0u) == 1u,
-               "a streamed track with unfed file bytes needs its second buffer");
-        /* Feed the remainder of the synthetic file, then reconfigure with the
-         * whole file: nothing remains unfed, so the signal must clear. */
+        expect(td24b_dispatch4(NID_SCE_ATRAC_IS_SECOND_BUFFER_NEEDED, id, 0u, 0u, 0u) == 0u,
+               "a streamed track without a loop needs no second buffer while file bytes are unfed (#5686)");
+        /* Reconfigure with the whole file. */
         for (uint32_t f = AT_BUFSIZE; f < AT_FILESIZE; f++)
             g_mem[AT_RINGBASE - 0x08000000u + f] = atring_file_byte(f);
         expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, AT_RINGBASE, AT_FILESIZE, 0u) == 0u,
                "streamed fixture re-feeds the complete synthetic file");
         expect(td24b_dispatch4(NID_SCE_ATRAC_IS_SECOND_BUFFER_NEEDED, id, 0u, 0u, 0u) == 0u,
-               "a fully fed track clears the second-buffer signal");
+               "a fully fed track needs no second buffer");
         expect(td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u) == 0u,
                "streamed fixture releases its ATRAC context");
     }
@@ -53764,12 +53820,9 @@ static void test_atrac_guest_context_322(void) {
     MEM_W32(info + 0x28u, 0u);
 
     /* The second buffer. */
-    expect(td24b_dispatch4(NID_SCE_ATRAC_SET_SECOND_BUFFER, id, SECOND, 0x800u, 0u) == 0u &&
-               MEM_R32(info + 0x3cu) == SECOND && MEM_R32(info + 0x44u) == 0x800u,
-           "sceAtracSetSecondBuffer is written to secondBuffer and secondBufferByte");
-    expect(td24b_dispatch4(NID_SCE_ATRAC_SET_SECOND_BUFFER, id, 0u, 0u, 0u) == 0u &&
+    expect(td24b_dispatch4(NID_SCE_ATRAC_SET_SECOND_BUFFER, id, SECOND, 0x800u, 0u) == 0x80630022u &&
                MEM_R32(info + 0x3cu) == 0u && MEM_R32(info + 0x44u) == 0u,
-           "clearing the second buffer clears it in the context");
+           "a second buffer the stream does not need is refused and not written to the context (#5686)");
 
     /* DecodeData publishes too: a field that is not read back is the library's again, and a
      * context the game only wrote such fields into still decodes. */
@@ -54375,25 +54428,18 @@ static void test_td24d_hle_batch(void) {
     expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, atrac_id, TD24D_TRACK, TD24D_TRACK_SZ, 0u) == 0u,
            "sceAtracSetData feeds synthetic track");
 
-    /* SetSecondBuffer: null buffer with non-zero size rejected */
+    /* SetSecondBuffer: the size is checked first, then whether the track needs a second buffer
+     * (#5686). A track that takes one is in test_atrac_second_buffer_5686. */
     expect(td24b_dispatch4(NID_SCE_ATRAC_SET_SECOND_BUFFER, atrac_id, 0u, 0x100u, 0u) ==
                ATRAC_ERROR_SIZE_TOO_SMALL,
-           "sceAtracSetSecondBuffer rejects null buffer with nonzero size");
-
-    /* SetSecondBuffer: valid buffer retained */
-    expect(td24b_dispatch4(NID_SCE_ATRAC_SET_SECOND_BUFFER, atrac_id, TD24D_2ND_BUF, 0x200u, 0u) == 0u,
-           "sceAtracSetSecondBuffer accepts valid buffer");
-    uint32_t ret_buf = 0, ret_sz = 0;
-    expect(sr_hle_test_atrac_second_buffer(atrac_id, &ret_buf, &ret_sz) == 1 &&
-               ret_buf == TD24D_2ND_BUF && ret_sz == 0x200u,
-           "retained second buffer matches set arguments");
-
-    /* Clear second buffer with (0, 0) */
-    expect(td24b_dispatch4(NID_SCE_ATRAC_SET_SECOND_BUFFER, atrac_id, 0u, 0u, 0u) == 0u,
-           "sceAtracSetSecondBuffer clears with (0, 0)");
+           "sceAtracSetSecondBuffer rejects a size below three frames");
+    expect(td24b_dispatch4(NID_SCE_ATRAC_SET_SECOND_BUFFER, atrac_id, TD24D_2ND_BUF, 0x1000u, 0u) ==
+               0x80630022u,
+           "sceAtracSetSecondBuffer refuses a buffer a whole track does not need");
+    uint32_t ret_buf = 1u, ret_sz = 1u;
     expect(sr_hle_test_atrac_second_buffer(atrac_id, &ret_buf, &ret_sz) == 1 &&
                ret_buf == 0u && ret_sz == 0u,
-           "cleared second buffer retained as zero");
+           "a refused second buffer is not retained");
 
     /* GetSecondBufferInfo: non-streamed-loop context reports SECOND_BUFFER_NOT_NEEDED (0x80630022) */
     MEM_W32(TD24D_ATRAC_OUT, 0xdeadbeefu);
@@ -85049,6 +85095,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_atrac3plus_stream_loop_5634();
     test_at3_seek_and_loop_sound_5634();
     test_at3_data_runs_out_5432();
+    test_atrac_second_buffer_5686();
     test_at3_set_data_delay_2048_1096();
     test_atrac_set_entry_points_1379();
     test_atrac_aa3_and_reinit_1379();

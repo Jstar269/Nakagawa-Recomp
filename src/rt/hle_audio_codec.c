@@ -64,7 +64,7 @@ static int atrac_samples_per_frame(const Atrac *a) {
                                            : ATRAC_SAMPLES_PER_FRAME;
 }
 
-/* Where a track's sound starts (#5685, #5634).  A file begins with samples that only warm up
+/* Where a track's sound starts (#5685, #5634, #5686).  A file begins with samples that only warm up
  * the decoder: the fact chunk's sample offset (0 counts as one frame) and the decoder's own delay,
  * 69 samples for ATRAC3 and 368 for ATRAC3+.  The PSP library numbers samples in the decoded file
  * ("file samples") from that first real sample, and every row below follows from it.
@@ -1783,43 +1783,40 @@ static uint32_t h_AtracGetInternalErrorInfo(CpuState *s) {
     MEM_W32(A1, 0u);
     return 0;
 }
-/* sceAtracIsSecondBufferNeeded(id): 1 while a streamed track still has unfed
- * file bytes, else 0. Public behaviour reference: the PSPSDK ATRAC3+
- * interface and PPSSPP Core/HLE/sceAtrac.cpp. The second buffer exists only
- * for streamed (ring) playback, so ALL_DATA/HALFWAY contexts never need one;
- * within streamed mode the honest "needs more" signal is the decoder's own
- * size < fileSize bookkeeping -- the same condition AddStreamData enforces --
- * so a stream-feeding loop that waits for nonzero cannot hang while data
- * remains. The exact firmware window (loop-refill timing, ring-full gating)
- * is UNMEASURED here. Bad IDs reuse the neighbouring Atrac code. */
+/* The second buffer (#5686).  Streamed music that loops in the middle of its file needs one for what
+ * follows the loop; no other track does.  PSP-recorded: hrydgard/pspautotests
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279, tests/audio/atrac/second/needed.expected,
+ * getinfo.expected and setbuffer.expected (ATRAC3+; plain ATRAC3 follows, INFERRED).  An ID with no
+ * track answers 0x80630010 to all three calls. */
+#define ATRAC_ERROR_SECOND_BUFFER_NOT_NEEDED 0x80630022u
+/* sceAtracIsSecondBufferNeeded(id): 1 for such music, also once the buffer is set, else 0. */
 static uint32_t h_AtracIsSecondBufferNeeded(CpuState *s) {
     Atrac *a = atrac_of(A0); if (!a) return ATRAC_ERROR_BAD_ATRACID;
-    return (atrac_streamed_state(a) && a->size < a->fileSize) ? 1u : 0u;
+    if (a->bufferState == 0) return ATRAC_ERROR_NO_DATA;
+    return a->bufferState == ATRAC_STATE_STREAMED_LOOP_TRAILER ? 1u : 0u;
 }
-/* sceAtracSetSecondBuffer(id, secondBuffer, secondBufferSize): retain the
- * overflow/second buffer for a streamed track. Public behaviour reference:
- * the PSPSDK ATRAC3+ interface and PPSSPP Core/HLE/sceAtrac.cpp, where the
- * Set call stores the buffer reference the second-buffer query path reports.
- * The stored address is never dereferenced by this runtime (loop-refill from
- * the second buffer is UNMEASURED here), so retention is the complete honest
- * behaviour: a nonzero buffer must still be a readable guest span (fail
- * closed like h_AtracSetData), while (0, 0) clears the reference. Whether
- * firmware gates this on streamed state, and the exact error for a null
- * buffer with a nonzero size, are UNMEASURED: the inconsistent pair is
- * refused with the neighbouring SIZE_TOO_SMALL code. Errors reuse the
- * neighbouring Atrac codes. */
+/* sceAtracSetSecondBuffer(id, secondBuffer, secondBufferSize).  The size is checked first: three
+ * frames, or what is left after the loop end when that is less, else 0x80630011.  Then a track that
+ * needs no second buffer is refused with 0x80630022.  A null buffer of a sufficient size is
+ * accepted; it sets no buffer here.  The stored buffer is not played from: the runtime reads what
+ * follows the loop through the ring.  A buffer the guest cannot read is refused with 0x80630011,
+ * UNMEASURED. */
 static uint32_t atrac_set_second_buffer(CpuState *s) {
     Atrac *a = atrac_of(A0); if (!a) return ATRAC_ERROR_BAD_ATRACID;
     uint32_t buf = A1, size = A2;
-    if (!buf) {
-        if (size != 0u) return ATRAC_ERROR_SIZE_TOO_SMALL;
-        a->secondBuf = 0u;
-        a->secondBufSize = 0u;
-        return 0;
+    if (a->bufferState == 0) return ATRAC_ERROR_NO_DATA;
+    const int needed = a->bufferState == ATRAC_STATE_STREAMED_LOOP_TRAILER;
+    uint64_t least = 3u * (uint64_t)a->bytesPerFrame;
+    if (needed) {
+        const uint32_t from = atrac_loop_end_offset(a);
+        const uint32_t left = a->fileSize > from ? a->fileSize - from : 0u;
+        if (left < least) least = left;
     }
-    if (!sr_guest_span_readable(buf, size)) return ATRAC_ERROR_SIZE_TOO_SMALL;
+    if (size < least) return ATRAC_ERROR_SIZE_TOO_SMALL;
+    if (!needed) return ATRAC_ERROR_SECOND_BUFFER_NOT_NEEDED;
+    if (buf && !sr_guest_span_readable(buf, size)) return ATRAC_ERROR_SIZE_TOO_SMALL;
     a->secondBuf = buf;
-    a->secondBufSize = size;
+    a->secondBufSize = buf ? size : 0u;
     return 0;
 }
 static uint32_t h_AtracSetSecondBuffer(CpuState *s) {
@@ -2073,20 +2070,20 @@ static uint32_t h_AtracResetPlayPosition(CpuState *s) {
  * pspatrac3.h and PPSSPP Core/HLE/sceAtrac.cpp (AtracCtx::GetSecondBufferInfo).
  * Only streamed contexts with a loop trailer need a second buffer; otherwise
  * zero is reported with ATRAC_ERROR_SECOND_BUFFER_NOT_NEEDED (0x80630022).
- * When needed, reports the file offset corresponding to the loop end sample
- * and the remaining track bytes to the end of the file. */
+ * When needed, reports the file offset after the frame that holds the loop end
+ * (atrac_loop_end_offset, PSP-recorded) and the bytes from there to the end of
+ * the file. */
 static uint32_t h_AtracGetSecondBufferInfo(CpuState *s) {
     Atrac *a = atrac_of(A0); if (!a) return ATRAC_ERROR_BAD_ATRACID;
     if (!A1 || !sr_guest_span_writable(A1, 4u) || !A2 || !sr_guest_span_writable(A2, 4u))
         return 0x80000103u; /* ILLEGAL_ADDR */
+    if (a->bufferState == 0) return ATRAC_ERROR_NO_DATA;
     if (a->bufferState != ATRAC_STATE_STREAMED_LOOP_TRAILER) {
         MEM_W32(A1, 0u);
         MEM_W32(A2, 0u);
-        return 0x80630022u; /* SECOND_BUFFER_NOT_NEEDED */
+        return ATRAC_ERROR_SECOND_BUFFER_NOT_NEEDED;
     }
-    uint32_t fileOffset = (a->loopEndSample > 0 && a->bytesPerFrame > 0)
-        ? (a->dataByteOffset + (uint32_t)a->loopEndSample / (uint32_t)atrac_samples_per_frame(a) * a->bytesPerFrame)
-        : 0u;
+    uint32_t fileOffset = a->bytesPerFrame > 0 ? atrac_loop_end_offset(a) : 0u;
     uint32_t desiredSize = (a->fileSize > fileOffset) ? (a->fileSize - fileOffset) : 0u;
     MEM_W32(A1, fileOffset);
     MEM_W32(A2, desiredSize);
