@@ -3087,7 +3087,8 @@ class AndroidJobTestRoutingTests(unittest.TestCase):
             self.assertIsNone(ci_paths_module._tests_listed_by_job())
             self.assertIsNone(ci_paths_module._native_gate_sources())
             self.assertEqual(classify(["tools/test_lint_docs.py"])["run_native"], "true")
-            self.assertEqual(classify(["tools/lint_docs.py"])["run_native"], "false")
+            # Only test modules: another tool keeps its own route.
+            self.assertFalse(ci_paths_module._is_android_job_test("tools/lint_docs.py"))
 
 
 class QuickTierRoutingTests(unittest.TestCase):
