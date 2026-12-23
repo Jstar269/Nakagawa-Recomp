@@ -118,11 +118,15 @@ per-platform contract in ``docs/PREVIEW_RELEASE.md`` (#1876).
 from __future__ import annotations
 
 import argparse
+from array import array
 from datetime import datetime, timezone
 import gzip
 import io
+import itertools
 import json
 import contextlib
+import functools
+import math
 import mmap
 import os
 from pathlib import Path, PurePosixPath
@@ -1170,10 +1174,78 @@ _ORIGINAL_BLOCK = ORIGINAL_RUN_BYTES // 2
 #: an original is compared with that index in one step.
 _ORIGINAL_BATCH_BYTES = 256 << 20
 _ORIGINAL_STEP_BYTES = 1 << 20
+#: How many shared blocks of the package are compared byte by byte at a time (4 MB of it, about 1 GB
+#: of memory). The scan stops after a group that holds original bytes, so a package full of them
+#: is refused without the memory or the time to list them all.
+_ORIGINAL_GROUP_BLOCKS = 1 << 17
 #: A compressed disc image shares no run with what it holds, so scanning one would prove nothing.
 _COMPRESSED_DISC_MAGIC = (b"CISO", b"ZISO", b"JISO", b"DAX\0", b"MComprHD")
 _COMPRESSED_FILE_MAGIC = (b"PK\x03\x04", b"7z\xbc\xaf\x27\x1c", b"Rar!", b"\x1f\x8b", b"\xfd7zXZ", b"\x28\xb5\x2f\xfd")
-_ORIGINAL_HITS_SHOWN = 20
+_ENCRYPTED_MODULE_MAGIC = b"~PSP"
+_ELF_MAGIC = b"\x7fELF"
+
+
+def _scaled_pi(bits: int) -> int:
+    """pi * 2**bits, rounded down, by Machin's formula."""
+    def arctan_inverse(value: int) -> int:
+        term = total = (1 << (bits + 32)) // value
+        for divisor in itertools.count(3, 2):
+            term //= -value * value
+            if term in (0, -1):
+                return total
+            total += term // divisor
+        raise AssertionError("unreachable")
+    return 4 * (4 * arctan_inverse(5) - arctan_inverse(239)) >> 32
+
+
+def _public_tables() -> dict[str, bytes]:
+    """The reviewed exceptions of the original bytes scan, by their public source.
+
+    C runtimes and common libraries carry these tables, so a game and this package can both hold one.
+    Each is computed from its definition or written as numbers, never copied from a game. Add one only
+    when a public source defines every byte of it.
+    """
+    crc = list(range(256))
+    for _bit in range(8):
+        crc = [value >> 1 ^ (0xEDB88320 if value & 1 else 0) for value in crc]
+    two_over_pi = (2 << 3200) // _scaled_pi(1600)  # 2/pi * 2**1600
+    half_pi = _scaled_pi(1599)  # pi/2 * 2**1600
+    multiples = [n * math.pi / 2 for n in range(1, 33)]
+    floats = struct.unpack("<32I", struct.pack("<32f", *multiples))
+    doubles = struct.unpack("<64I", struct.pack("<32d", *multiples))
+    sections = ("sceStub.text", "lib.ent.top", "lib.ent", "rel.lib.ent", "lib.ent.btm", "lib.stub.top", "lib.stub",
+                "rel.lib.stub", "lib.stub.btm", "rodata.sceModuleInfo", "rel.rodata.sceModuleInfo",
+                "rodata.sceResident", "rel.rodata.sceResident", "rodata.sceNid", "rodata")
+    return {
+        "powers of ten, 1e0 to 1e22 (David M. Gay's dtoa.c, tens)":
+            struct.pack("<23d", *(float(10 ** power) for power in range(23))),
+        "the three constants of dtoa's first estimate, after 1.5 (David M. Gay's dtoa.c)":
+            struct.pack("<4d", 1.5, 0.289529654602168, 0.1760912590558, 0.301029995663981),
+        "CRC-32, reflected polynomial 0xEDB88320 (ISO 3309, RFC 1952 section 8)": struct.pack("<256I", *crc),
+        "MD5 T[1] to T[64] (RFC 1321 section 3.4)":
+            struct.pack("<64I", *(int(abs(math.sin(n)) * 2 ** 32) for n in range(1, 65))),
+        "2/pi in 24-bit digits (Sun fdlibm e_rem_pio2.c, two_over_pi)":
+            struct.pack("<66I", *(two_over_pi >> (1600 - 24 * n) & 0xFFFFFF for n in range(1, 67))),
+        "multiples of pi/2 as rounded floats (fdlibm's float port ef_rem_pio2.c, npio2_hw)":
+            struct.pack("<32I", *(bits & 0xFFFFFF00 for bits in floats)),
+        "multiples of pi/2, the high words of doubles (Sun fdlibm e_rem_pio2.c, npio2_hw)":
+            struct.pack("<32I", *doubles[1::2]),
+        "pi/2 in 24-bit pieces (Sun fdlibm k_rem_pio2.c, PIo2)":
+            struct.pack("<8d", *(math.ldexp(half_pi >> (1577 - 24 * n) & 0xFFFFFF, -23 - 24 * n) for n in range(8))),
+        "pio2_1, pio2_1t, pio2_2, pio2_2t, invpio2, half, pio2_3 and pio2_3t (Sun fdlibm e_rem_pio2.c)":
+            struct.pack("<8Q", 0x3FF921FB54400000, 0x3DD0B4611A626331, 0x3DD0B4611A600000, 0x3BA3198A2E037073,
+                        0x3FE45F306DC9C883, 0x3FE0000000000000, 0x3BA3198A2E000000, 0x397B839A252049C1),
+        "ivln2, two53, L6 and L5 (Sun fdlibm e_pow.c)":
+            struct.pack("<4Q", 0x3FF71547652B82FE, 0x4340000000000000, 0x3FCA7E284A454EEF, 0x3FCD864A93C9DB65),
+        "section names of a PSP module (PSPSDK's linkfile.prx)":
+            b"".join(b"." + name.encode("ascii") + b"\0" for name in sections),
+    }
+
+
+@functools.cache
+def _public_blocks() -> frozenset[bytes]:
+    return frozenset(table[at:at + _ORIGINAL_BLOCK] for table in _public_tables().values()
+                     for at in range(len(table) - _ORIGINAL_BLOCK + 1))
 
 
 def _is_filler(block: bytes) -> bool:
@@ -1187,11 +1259,48 @@ def _is_filler(block: bytes) -> bool:
     return different == len(block) and len({(b - a) & 0xFF for a, b in zip(block, block[1:], strict=False)}) == 1
 
 
+def _is_common(block: bytes) -> bool:
+    """Whether 32 bytes of a shared run say nothing about where it came from: filler, 24 or more zero
+    bytes, whole 16-, 32- or 64-bit numbers with one constant step, or a piece of a public table."""
+    if _is_filler(block) or block.count(0) >= 24 or block in _public_blocks():
+        return True
+    for order in "<>":
+        for code, bits in (("16H", 16), ("8I", 32), ("4Q", 64)):
+            numbers = struct.unpack(order + code, block)
+            step = numbers[1] - numbers[0]
+            if all((b - a - step) % (1 << bits) == 0 for a, b in itertools.pairwise(numbers)):
+                return True
+    return False
+
+
+def _holds_original_run(run: bytes) -> bool:
+    """Whether ``ORIGINAL_RUN_BYTES`` in a row are left in ``run`` outside its common stretches."""
+    start = 0
+    for at in range(len(run) - _ORIGINAL_BLOCK + 1):
+        if at - start >= ORIGINAL_RUN_BYTES:
+            return True  # no later stretch reaches back to the bytes before ``at``
+        if _is_common(run[at:at + _ORIGINAL_BLOCK]):
+            start = at + _ORIGINAL_BLOCK
+    return len(run) - start >= ORIGINAL_RUN_BYTES
+
+
+def _is_project_record(path: Path) -> bool:
+    """Whether a file is one of this project's JSON records, which a title's folder keeps beside its modules."""
+    if path.suffix.lower() != ".json":
+        return False
+    try:
+        record = json.loads(path.read_bytes())
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(record, dict) and type(record.get("schema_version")) is int
+
+
 def original_input_files(inputs: Sequence[Path]) -> list[tuple[int, Path]]:
     """Every file of the original inputs with the number of the input it belongs to.
 
-    An input is an uncompressed disc image, a decrypted module or a folder of them. The inputs are
-    private, so a refusal names one by its place on the command line, never by its path.
+    An input is an uncompressed disc image, a decrypted module or a folder of them, in which this
+    project's own JSON records are left out: they are not the game's. The inputs are private, so a
+    refusal names one by its place on the command line, never by its path.
     """
     found: list[tuple[int, Path]] = []
     for number, given in enumerate(inputs, 1):
@@ -1207,14 +1316,23 @@ def original_input_files(inputs: Sequence[Path]) -> list[tuple[int, Path]]:
                         raise InstallError(f"ORIGINAL_BYTES_INPUT_LINK: original input {number} holds a link to a "
                                            "folder, which would be left out; give that folder itself")
                     files += [Path(folder) / name for name in names]
+                files = [path for path in files if not _is_project_record(path)]
             else:
                 files = [Path(given)]
                 refused += _COMPRESSED_FILE_MAGIC
+            encrypted = decrypted = False
             for path in files:
                 with path.open("rb") as stream:
-                    if stream.read(8).startswith(refused):
-                        raise InstallError(f"ORIGINAL_BYTES_INPUT_COMPRESSED: original input {number} is or holds a "
-                                           "compressed image; give the plain disc image")
+                    magic = stream.read(8)
+                if magic.startswith(refused):
+                    raise InstallError(f"ORIGINAL_BYTES_INPUT_COMPRESSED: original input {number} is or holds a "
+                                       "compressed image; give the plain disc image")
+                encrypted = encrypted or magic.startswith(_ENCRYPTED_MODULE_MAGIC)
+                decrypted = decrypted or magic.startswith(_ELF_MAGIC)
+            # A title's folder may keep the encrypted file beside the decrypted one.
+            if encrypted and not decrypted:
+                raise InstallError(f"ORIGINAL_BYTES_INPUT_ENCRYPTED: original input {number} holds an encrypted "
+                                   "module and no decrypted one; give the decrypted modules")
             files = [path for path in sorted(files) if path.stat().st_size >= ORIGINAL_RUN_BYTES]
         except OSError as exc:
             raise InstallError(f"ORIGINAL_BYTES_INPUT_UNREADABLE: original input {number} "
@@ -1247,17 +1365,25 @@ def _package_files(package: Path) -> Iterator[tuple[str, bytes]]:
                 yield member.name, stream.read()
 
 
-def _original_run_hits(batch: list[tuple[str, bytes]], originals: list[tuple[int, Path]]) -> list[str]:
-    """The files of ``batch`` that share a run with an original: name, offset in the file and input number."""
+class _OriginalRun(NamedTuple):
+    name: str
+    offset: int
+    length: int
+    number: int
+
+
+def _original_runs(batch: list[tuple[str, bytes]],
+                   originals: list[tuple[int, Path]]) -> tuple[list[_OriginalRun], bool]:
+    """Every run of ``batch`` that holds original bytes, and whether that is all of them."""
     blocks: set[bytes] = set()
     for _name, data in batch:
         blocks.update(struct.unpack_from(f"{_ORIGINAL_BLOCK}s" * (len(data) // _ORIGINAL_BLOCK), data))
     blocks = {block for block in blocks if not _is_filler(block)}
-    # Each shared block with what lies around it in the originals: it is half a run, and the bytes on
-    # either side decide whether the run is long enough.
-    around: dict[bytes, dict[tuple[bytes, bytes], int]] = {}
+    shared: set[bytes] = set()
+    places: list[tuple[int, Path, array[int]]] = []  # where each original holds a shared block
     layouts: dict[int, struct.Struct] = {}
     for number, path in originals:
+        found = array("Q")
         with path.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as original:
             for step in range(0, len(original), _ORIGINAL_STEP_BYTES):
                 for start in range(step, step + _ORIGINAL_BLOCK):
@@ -1267,65 +1393,101 @@ def _original_run_hits(batch: list[tuple[str, bytes]], originals: list[tuple[int
                     if count not in layouts:
                         layouts[count] = struct.Struct(f"{_ORIGINAL_BLOCK}s" * count)
                     window = layouts[count].unpack_from(original, start)
-                    if blocks.isdisjoint(window):
-                        continue
-                    for index, block in enumerate(window):
-                        if block in blocks:
-                            at = start + index * _ORIGINAL_BLOCK
-                            sides = (original[max(0, at - _ORIGINAL_BLOCK):at],
-                                     original[at + _ORIGINAL_BLOCK:at + 2 * _ORIGINAL_BLOCK])
-                            around.setdefault(block, {}).setdefault(sides, number)
-    hits: list[str] = []
-    if around:
-        for name, data in batch:
-            hit = _first_original_run(data, around)
-            if hit is not None:
-                hits.append(f"{name!r} at offset {hit[0]} (original input {hit[1]})")
-    return hits
+                    if not blocks.isdisjoint(window):
+                        shared.update(blocks.intersection(window))
+                        found.extend(itertools.compress(itertools.count(start, _ORIGINAL_BLOCK),
+                                                        map(blocks.__contains__, window)))
+        if found:
+            places.append((number, path, found))
+    del blocks
+    spots = ((name, data, at) for name, data in batch
+             for at in range(0, len(data) - _ORIGINAL_BLOCK + 1, _ORIGINAL_BLOCK)
+             if data[at:at + _ORIGINAL_BLOCK] in shared)
+    group = list(itertools.islice(spots, _ORIGINAL_GROUP_BLOCKS))
+    while group:
+        runs = _group_runs(group, places)
+        group = list(itertools.islice(spots, _ORIGINAL_GROUP_BLOCKS))
+        if runs:
+            return runs, not group
+    return [], True
 
 
-def _shared_prefix(one: bytes, two: bytes) -> int:
-    """How many bytes ``one`` and ``two`` have in common from their start."""
-    length = 0
-    for a, b in zip(one, two, strict=False):
-        if a != b:
-            break
-        length += 1
-    return length
+def _group_runs(group: list[tuple[str, bytes, int]],
+                places: list[tuple[int, Path, array[int]]]) -> list[_OriginalRun]:
+    """The runs around one group of shared blocks.
 
+    Every ``ORIGINAL_RUN_BYTES`` window around those blocks is looked up once from each side. The cost
+    grows with the two sides added, not multiplied, however often one block repeats in both.
+    """
+    def starts(data: bytes, at: int) -> range:
+        return range(max(0, at - _ORIGINAL_BLOCK), min(at, len(data) - ORIGINAL_RUN_BYTES) + 1)
 
-def _first_original_run(data: bytes, around: dict[bytes, dict[tuple[bytes, bytes], int]]) -> tuple[int, int] | None:
-    for at in range(0, len(data) - _ORIGINAL_BLOCK + 1, _ORIGINAL_BLOCK):
-        for (left, right), number in around.get(data[at:at + _ORIGINAL_BLOCK], {}).items():
-            before = _shared_prefix(data[max(0, at - _ORIGINAL_BLOCK):at][::-1], left[::-1])
-            after = _shared_prefix(data[at + _ORIGINAL_BLOCK:at + 2 * _ORIGINAL_BLOCK], right)
-            if before + _ORIGINAL_BLOCK + after >= ORIGINAL_RUN_BYTES:
-                return at - before, number
-    return None
+    blocks = {data[at:at + _ORIGINAL_BLOCK] for _name, data, at in group}
+    windows = {data[start:start + ORIGINAL_RUN_BYTES]: 0 for _name, data, at in group for start in starts(data, at)}
+    for number, path, found in places:
+        with path.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as original:
+            for at in found:
+                around = original[max(0, at - _ORIGINAL_BLOCK):at + ORIGINAL_RUN_BYTES]
+                middle = min(at, _ORIGINAL_BLOCK)
+                if around[middle:middle + _ORIGINAL_BLOCK] not in blocks:
+                    continue
+                for start in range(len(around) - ORIGINAL_RUN_BYTES + 1):
+                    window = around[start:start + ORIGINAL_RUN_BYTES]
+                    if windows.get(window) == 0:
+                        windows[window] = number
+    runs: list[_OriginalRun] = []
+    for _file, spots in itertools.groupby(group, key=lambda spot: id(spot[1])):
+        found_here: list[_OriginalRun] = []
+        for name, data, at in spots:
+            for start in starts(data, at):
+                number = windows[data[start:start + ORIGINAL_RUN_BYTES]]
+                if not number:
+                    continue
+                # Windows that touch or overlap are listed as one run, wherever each lies in the originals.
+                last = found_here[-1] if found_here else None
+                if last is not None and start <= last.offset + last.length:
+                    found_here[-1] = last._replace(length=start + ORIGINAL_RUN_BYTES - last.offset)
+                else:
+                    found_here.append(_OriginalRun(name, start, ORIGINAL_RUN_BYTES, number))
+        runs += [run for run in found_here if _holds_original_run(data[run.offset:run.offset + run.length])]
+    return runs
 
 
 def scan_original_bytes(package: Path, originals: list[tuple[int, Path]]) -> int:
     """Refuse ``package`` when a file in it holds a run of an original's bytes; return the files scanned.
 
     ``originals`` comes from ``original_input_files``. Every shared run of ``ORIGINAL_RUN_BYTES`` or more
-    is found wherever it starts, unless a 32-byte stretch of it is filler (``_is_filler``). A file is
-    compared as the package stores it: what a compressed or encrypted file inside the package holds is
-    not seen. Public code or tables that a game also carries (zlib's, for example) are a hit like any other. The refusal gives the package's own file names and offsets, and nothing of an original.
+    is found wherever it starts; it counts when that many bytes in a row are left outside its common
+    stretches (``_is_common``: filler, constant steps and the public tables of ``_public_tables``). A
+    file is compared as the package stores it: what a compressed or encrypted file inside the package
+    holds is not seen. Other public code or data that a game also carries is a hit like any other. The
+    refusal lists each run by the package's own file name, offset and length, and nothing of an original.
     """
     if not originals:
         raise InstallError("ORIGINAL_BYTES_INPUT_EMPTY: no original input was given")
-    hits: list[str] = []
+    runs: list[_OriginalRun] = []
+    complete = True
     batch: list[tuple[str, bytes]] = []
     files = pending = 0
+
+    def compare() -> None:
+        nonlocal complete
+        found, all_found = _original_runs(batch, originals)
+        runs.extend(found)
+        complete = complete and all_found
+
     try:
         for name, data in _package_files(package):
             files += 1
             if batch and pending + len(data) > _ORIGINAL_BATCH_BYTES:
-                hits += _original_run_hits(batch, originals)
+                compare()
                 batch, pending = [], 0
+                if not complete:
+                    break
             batch.append((name, data))
             pending += len(data)
-        hits += _original_run_hits(batch, originals)
+        if complete:
+            compare()
     except (OSError, EOFError, RuntimeError, ValueError, zipfile.BadZipFile, tarfile.TarError, zlib.error) as exc:
         if isinstance(exc, InstallError):
             raise
@@ -1333,10 +1495,13 @@ def scan_original_bytes(package: Path, originals: list[tuple[int, Path]]) -> int
                            f"({type(exc).__name__})") from exc
     if not files:
         raise InstallError("ORIGINAL_BYTES_PACKAGE_EMPTY: the package holds no file")
-    if hits:
-        more = f" and {len(hits) - _ORIGINAL_HITS_SHOWN} more" if len(hits) > _ORIGINAL_HITS_SHOWN else ""
-        raise InstallError(f"ORIGINAL_BYTES_FOUND: {len(hits)} package file(s) hold a run of {ORIGINAL_RUN_BYTES} or "
-                           f"more original bytes: {', '.join(hits[:_ORIGINAL_HITS_SHOWN])}{more}")
+    if runs:
+        listed = "".join(f"\n  {run.name!r} at offset {run.offset}, {run.length} bytes (original input {run.number})"
+                         for run in runs)
+        more = "" if complete else ("\n  The list ends here: the package shares too much with the originals to "
+                                    "compare the rest.")
+        raise InstallError(f"ORIGINAL_BYTES_FOUND: {len({run.name for run in runs})} package file(s) hold a run of "
+                           f"{ORIGINAL_RUN_BYTES} or more original bytes:{listed}{more}")
     return files
 
 

@@ -23,6 +23,7 @@ import tempfile
 from unittest import mock
 import unittest
 import zipfile
+import zlib
 
 TOOLS = Path(__file__).resolve().parent
 if str(TOOLS) not in sys.path:
@@ -2378,22 +2379,24 @@ class OriginalBytesTests(unittest.TestCase):
             with self.subTest(label):
                 message = self._assert_found(self._package(self.own[:777] + run + self.own[777:2000]),
                                              self.disc, self.modules)
-                self.assertIn(f"'docs/notes.dat' at offset 777 (original input {number})", message)
+                self.assertIn(f"'docs/notes.dat' at offset 777, 64 bytes (original input {number})", message)
                 # Public-safe: no path or name of an input, and no bytes.
                 for private in ("private", "disc.iso", "module.prx", run.hex()[:16]):
                     self.assertNotIn(private, message)
 
     def test_a_run_of_64_is_found_at_every_alignment_and_one_of_63_is_not(self):
+        # The run's place in the original minus its place in the package takes every value modulo 32.
+        self.assertEqual(len({(1000 + 8 * shift - 200 - shift) % 32 for shift in range(33)}), 32)
         for shift in range(33):
-            start = 1000 + 7 * shift
+            start = 1000 + 8 * shift
             before, after = self.own[:200 + shift], self.own[1000:1300]
             # The bytes beside the run must differ, or the run would be longer than planted.
             self.assertNotEqual(before[-1], self.disc_bytes[start - 1])
             self.assertNotEqual(after[0], self.disc_bytes[start + 64])
             with self.subTest(shift):
                 run = self.disc_bytes[start:start + 64]
-                self.assertIn(f"at offset {200 + shift} ", self._assert_found(self._package(before + run + after),
-                                                                              self.disc))
+                self.assertIn(f"at offset {200 + shift}, 64 bytes ",
+                              self._assert_found(self._package(before + run + after), self.disc))
                 short = run[:63] + bytes([run[63] ^ 1])
                 self.assertEqual(self._scan(self._package(before + short + after), self.disc), 2)
 
@@ -2415,7 +2418,85 @@ class OriginalBytesTests(unittest.TestCase):
     def test_a_block_shared_first_without_a_run_does_not_hide_the_run_after_it(self):
         block = self.disc_bytes[320:352]
         content = self.own[:32] + block + self.own[64:128] + self.disc_bytes[288:352] + self.own[200:240]
-        self.assertIn("at offset 128 ", self._assert_found(self._package(content), self.disc))
+        self.assertIn("at offset 128, ", self._assert_found(self._package(content), self.disc))
+
+    def test_a_block_the_original_holds_twice_is_followed_at_both_places(self):
+        block = self.disc_bytes[320:352]
+        self.disc.write_bytes(self.module_bytes[:100] + block + self.disc_bytes)
+        # At offset 108 the run holds one whole block at a multiple of 32: ``block``.
+        self._assert_found(self._package(self.own[:108] + self.disc_bytes[300:364] + self.own[108:200]), self.disc)
+
+    def test_a_hit_in_any_batch_or_group_is_kept_and_a_long_list_ends_with_a_note(self):
+        runs = [self.disc_bytes[at:at + 64] for at in (100, 1100, 2100)]
+        package = self._package(b"")
+        for number, run in enumerate(runs):
+            (package / "docs" / f"leak{number}.bin").write_bytes(run + self.own[:64])
+        (package / "docs" / "zz.bin").write_bytes(self.own)  # the last batch holds no run
+        with mock.patch.object(stage_install, "_ORIGINAL_BATCH_BYTES", 100), \
+                self.assertRaisesRegex(stage_install.InstallError, r"ORIGINAL_BYTES_FOUND: 3 ") as caught:
+            self._scan(package, self.disc)
+        self.assertNotIn("The list ends here", str(caught.exception))
+        with mock.patch.object(stage_install, "_ORIGINAL_GROUP_BLOCKS", 2), \
+                self.assertRaisesRegex(stage_install.InstallError, r"leak0\.bin'(?s:.*)The list ends here"):
+            self._scan(package, self.disc)
+
+    def test_every_run_of_a_file_is_listed_with_its_length(self):
+        content = (self.own[:100] + self.disc_bytes[500:600] + self.own[100:200] + self.module_bytes[900:1201]
+                   + self.own[200:300])
+        with self.assertRaisesRegex(stage_install.InstallError, "ORIGINAL_BYTES_FOUND: 1 ") as caught:
+            self._scan(self._package(content), self.disc, self.modules)
+        self.assertEqual(str(caught.exception).splitlines()[1:], [
+            "  'docs/notes.dat' at offset 100, 100 bytes (original input 1)",
+            "  'docs/notes.dat' at offset 300, 301 bytes (original input 2)",
+        ])
+
+    def test_a_run_among_many_copies_of_one_block_is_found(self):
+        # Every copy has other bytes beside it. Comparing each copy with each took two minutes at this size.
+        block, rng = self.disc_bytes[:32], random.Random(5)
+        original, content = (b"".join(block + rng.randbytes(32 + odd) for _ in range(count))
+                             for odd, count in ((1, 20000), (0, 3000)))
+        self.disc.write_bytes(original + self.disc_bytes)
+        self.assertEqual(self._scan(self._package(content), self.disc), 2)
+        self.assertIn(f"at offset {len(content)}, 64 bytes ",
+                      self._assert_found(self._package(content + self.disc_bytes[:64]), self.disc))
+
+    def test_public_tables_and_constant_steps_are_not_a_games_own_bytes(self):
+        common = {
+            "16-bit ramp": struct.pack("<400H", *range(400)),
+            "big-endian 32-bit steps": struct.pack(">64I", *(0x01020304 + 0x10203 * at for at in range(64))),
+            "64-bit steps": struct.pack("<32Q", *(0x0102030405060708 + 0x1122334455 * at for at in range(32))),
+            "mostly zeros": b"".join(bytes(24) + self.own[at:at + 8] for at in range(0, 80, 8)),
+            **stage_install._public_tables(),
+        }
+        for label, table in common.items():
+            for lead in (0, 3):
+                with self.subTest(label, lead=lead):
+                    self.disc.write_bytes(self.disc_bytes[:501] + table + self.disc_bytes[501:])
+                    self.assertEqual(self._scan(self._package(self.own[:300 + lead] + table + self.own[303:]),
+                                                self.disc), 2)
+                    # The game's own bytes beside the table are still found (a stretch of mostly zeros or of
+                    # one step may take up to 8 of them).
+                    for own in (table + self.disc_bytes[501:573], self.disc_bytes[429:501] + table):
+                        self._assert_found(self._package(self.own[:300 + lead] + own), self.disc)
+
+    def test_the_public_tables_match_their_sources(self):
+        # First and last words as the named sources print them.
+        words = {
+            "dtoa.c, tens": ("<d", 1.0, 1e22),
+            "MD5": ("<I", 0xD76AA478, 0xEB86D391),
+            "two_over_pi": ("<I", 0xA2F983, 0xC08C6B),
+            "ef_rem_pio2.c": ("<I", 0x3FC90F00, 0x42490F00),
+            "e_rem_pio2.c, npio2_hw": ("<I", 0x3FF921FB, 0x404921FB),
+            "PIo2": ("<d", 1.57079625129699707031e+00, 2.16741683877804819444e-51),
+        }
+        tables = stage_install._public_tables()
+        for label, (word, first, last) in words.items():
+            with self.subTest(label):
+                table, = (table for name, table in tables.items() if label in name)
+                self.assertEqual((table[:struct.calcsize(word)], table[-struct.calcsize(word):]),
+                                 (struct.pack(word, first), struct.pack(word, last)))
+        crc = [zlib.crc32(bytes([value]), 0xFFFFFFFF) ^ 0xFFFFFFFF for value in range(256)]
+        self.assertIn(struct.pack("<256I", *crc), tables.values())
 
     def test_filler_both_sides_share_is_not_a_run(self):
         fillers = {
@@ -2441,7 +2522,17 @@ class OriginalBytesTests(unittest.TestCase):
         compressed.write_bytes(b"CISO" + self.disc_bytes)
         zipped = self.root / "game.zip"
         zipped.write_bytes(b"PK\x03\x04" + self.disc_bytes)
+        encrypted = self.root / "module.prx"
+        encrypted.write_bytes(b"~PSP" + self.module_bytes)
+        only_encrypted, only_records = self.root / "encrypted", self.root / "records"
+        only_encrypted.mkdir()
+        shutil.copy(encrypted, only_encrypted)
+        only_records.mkdir()
+        (only_records / "manifest.json").write_text(json.dumps({"schema_version": 1, "id": "x" * 64}), encoding="utf-8")
         cases = {
+            "encrypted module": (encrypted, "ORIGINAL_BYTES_INPUT_ENCRYPTED: original input 2"),
+            "folder of encrypted modules": (only_encrypted, "ORIGINAL_BYTES_INPUT_ENCRYPTED: original input 2"),
+            "folder of the project's records": (only_records, "ORIGINAL_BYTES_INPUT_EMPTY: original input 2"),
             "missing": (self.root / "missing.iso", "ORIGINAL_BYTES_INPUT_UNREADABLE: original input 2"),
             "empty folder": (empty, "ORIGINAL_BYTES_INPUT_EMPTY: original input 2"),
             "compressed disc": (compressed, "ORIGINAL_BYTES_INPUT_COMPRESSED: original input 2"),
@@ -2456,6 +2547,29 @@ class OriginalBytesTests(unittest.TestCase):
             stage_install.original_input_files([self.modules])
         with self.assertRaisesRegex(stage_install.InstallError, "ORIGINAL_BYTES_INPUT_EMPTY"):
             stage_install.scan_original_bytes(self._package(b""), [])
+
+    def test_a_folder_that_cannot_be_listed_is_refused_not_left_out(self):
+        (self.modules / "more").mkdir()
+        real = os.scandir
+
+        def scandir(path):
+            if Path(path).name == "more":
+                raise PermissionError(13, "denied", str(path))
+            return real(path)
+        with mock.patch.object(os, "scandir", scandir), \
+                self.assertRaisesRegex(stage_install.InstallError,
+                                       r"ORIGINAL_BYTES_INPUT_UNREADABLE: original input 1 \(PermissionError\)$"):
+            stage_install.original_input_files([self.modules])
+
+    def test_a_titles_folder_may_keep_the_encrypted_module_and_the_projects_records(self):
+        record = json.dumps({"schema_version": 1, "modules": [self.own[:40].hex()]})
+        (self.modules / "manifest.json").write_text(record, encoding="utf-8")
+        (self.modules / "data.json").write_text(json.dumps([self.own[40:80].hex()]), encoding="utf-8")
+        (self.modules / "encrypted.prx").write_bytes(b"~PSP" + self.disc_bytes[:500])
+        (self.modules / "module.prx").write_bytes(b"\x7fELF" + self.module_bytes)
+        self.assertEqual(self._scan(self._package(record.encode()), self.modules), 2)
+        for content in (self.own[40:80].hex().encode(), self.disc_bytes[100:200], self.module_bytes[:64]):
+            self._assert_found(self._package(content), self.modules)
 
     def test_a_linked_folder_in_an_input_is_refused_not_left_out(self):
         try:
@@ -2486,13 +2600,32 @@ class OriginalBytesTests(unittest.TestCase):
                     writer = stage_install.write_portable_tar if kind == "tar" else stage_install.write_portable_zip
                     if leak:
                         with self.assertRaisesRegex(stage_install.InstallError,
-                                                    r"ORIGINAL_BYTES_FOUND: 1 .*docs/notes\.dat' at offset 777 "):
+                                                    r"ORIGINAL_BYTES_FOUND: 1 (?s:.*)docs/notes\.dat' at offset 777, "):
                             writer(stage, out, **options)
                         self.assertEqual(list(out.parent.iterdir()), [])
                     else:
                         writer(stage, out, **options)
                         self.assertTrue(out.is_file())
                         self.assertGreater(self._scan(out, self.disc, self.modules), 2)
+
+    def test_both_release_recipes_stop_without_an_original_input_unless_the_skip_is_set(self):
+        recipe = (stage_install.ROOT / "docs" / "PREVIEW_RELEASE.md").read_text(encoding="utf-8")
+        for writer, given, steps in (
+            ("--portable-zip $Zip", "@OriginalInputs",
+             ("$OriginalInputs = @()\n", "$SkipOriginalBytesScan = $false\n",
+              "if ($OriginalInputs.Count -eq 0 -and -not $SkipOriginalBytesScan) {\n    throw ")),
+            ('--portable-tar "$OUT', '"${ORIGINAL_INPUTS[@]}"',
+             ("ORIGINAL_INPUTS=()\n", "SKIP_ORIGINAL_BYTES_SCAN=0\n",
+              'if [ "${#ORIGINAL_INPUTS[@]}" -eq 0 ] && [ "$SKIP_ORIGINAL_BYTES_SCAN" != 1 ]; then\n', "\nelse\n")),
+        ):
+            with self.subTest(writer):
+                block, = (part for part in recipe.split("\n```") if f"python tools/stage_install.py {writer}" in part
+                          or f"python3 tools/stage_install.py {writer}" in part)
+                before, command = block.split(writer)
+                places = [before.find(step) for step in steps]
+                self.assertNotIn(-1, places)
+                self.assertEqual(places, sorted(places))
+                self.assertIn(given, command)
 
     def _main(self, *arguments: str) -> tuple[int, str]:
         output = io.StringIO()
