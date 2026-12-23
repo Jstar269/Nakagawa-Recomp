@@ -38680,6 +38680,10 @@ int main(int argc, char **argv) {
             assert(player_app_achievements_unsupported(s_app2, 0));
             assert(!player_app_achievements_unsupported(s_app2, 1));
             assert(!player_app_achievements_unsupported(s_app2, -1));
+            assert(player_ach_unsupported_wait_ms(0u) == 30000u);
+            assert(player_ach_unsupported_wait_ms(30000u) == 60000u);
+            assert(player_ach_unsupported_wait_ms(480000u) == 600000u);
+            assert(player_ach_unsupported_wait_ms(600000u) == 600000u);
             s_app2->game_count = 0;
             s_app2->cheats_session = true;
             assert(player_app_achievements_block(s_app2, -1) != NULL);

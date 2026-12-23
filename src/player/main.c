@@ -6753,6 +6753,7 @@ struct PlayerRun {
     /* When player_achievements_drop_unsupported looks again (SDL_GetTicks; 0: at once), and the
        disc image it hashed last, with that hash. */
     uint64_t achievements_unsupported_check_ms;
+    uint32_t achievements_unsupported_wait_ms;
     char achievements_unsupported_iso[NK_MAX_PATH];
     char achievements_unsupported_hash[33];
     /* What the saved queue's load had to say, shown again once the sign-in has settled. */
@@ -7489,16 +7490,15 @@ static void player_achievements_report_dropped_events(PlayerRun *run) {
              player_utf8_fit(status, room), status, status[0] ? " " : "", note);
 }
 
-/* How long until the library is looked through again while saved unlocks still wait. */
-#define PLAYER_ACH_UNSUPPORTED_CHECK_MS 30000u
-
 /* v0.0.4 read the wrong memory in a game that achievements don't work in (#5659), so an unlock it
    saved for one was not earned: it leaves the queue unsent (#5693). A game whose disc image cannot
    be read now has no hash to find its unlocks by; it is tried again while any unlock waits. */
 static void player_achievements_drop_unsupported(PlayerRun *run, uint64_t now_ms) {
     if (now_ms < run->achievements_unsupported_check_ms ||
         nk_ach_pending_unlock_count(run->achievements) == 0u) return;
-    run->achievements_unsupported_check_ms = now_ms + PLAYER_ACH_UNSUPPORTED_CHECK_MS;
+    run->achievements_unsupported_wait_ms =
+        player_ach_unsupported_wait_ms(run->achievements_unsupported_wait_ms);
+    run->achievements_unsupported_check_ms = now_ms + run->achievements_unsupported_wait_ms;
     for (int i = 0; i < run->app.game_count; i++) {
         if (!player_app_achievements_unsupported(&run->app, i)) continue;
         const GameRecord *game = &run->app.games[i];
@@ -7606,6 +7606,7 @@ static void player_achievements_collect_events(PlayerRun *run) {
                                  ? "Signed in. Restart this game to start tracking."
                                  : "Signed in.");
                     run->achievements_unsupported_check_ms = 0u;
+                    run->achievements_unsupported_wait_ms = 0u;
                     player_achievements_replay_saved(run);
                 }
                 nk_secure_zero(username, sizeof username);
