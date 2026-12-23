@@ -1890,8 +1890,10 @@ bool player_app_logs_dir(char *out, size_t out_size);
  * Every folder is checked again just before it goes. On failure the library
  * entry stays and error says what was left; the rest may already be deleted.
  * The saves go together or not at all (#4947): they move aside first, to a
- * ".<name>-remove-<stamp>" folder on the same disk, and one that cannot move
- * sends the others back and stops the removal before anything is deleted.
+ * ".<name>-remove-<stamp>" folder on the same disk and outside every folder
+ * a removal deletes, and one that cannot move sends the others back and stops
+ * the removal before anything is deleted. So does a backup that no longer
+ * finds the saves the removal saw (#4946).
  * Then error names any save that could not go back, or could not be deleted.
  * With the saves on a READY shared stick (PlayerSavesPlace), the game's units are backed up
  * first and only its own are deleted, under the stick lock; the old per-game folder stays.

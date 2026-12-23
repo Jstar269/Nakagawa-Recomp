@@ -6239,6 +6239,9 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
 static void player_saves_remove_stick_close(struct PlayerStick *stick);
 static void player_saves_place_refusal(PlayerSavesPlace place, const char *code,
                                        const char *tail, char *error, size_t error_size);
+static bool player_saves_folder_has_entries(const char *folder);
+static void player_saves_no_backup(PlayerSavesResult result, const char *done, const char *reason,
+                                   char *error, size_t error_size);
 
 bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned also,
                                      char *error, size_t error_size) {
@@ -6339,18 +6342,18 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
     }
     /* Saves that go are backed up first (#1883), into the title's backup folder, which a
        removal leaves alone: adding the game again lists them under Saves. Without a backup
-       nothing is deleted. */
+       nothing is deleted; only a folder that is empty when it is looked at needs none. */
     if (delete_saves && plan.path_count > 0) {
         char reason[PLAYER_ERROR_DETAILS_MAX];
         for (size_t i = 0; i < plan.path_count; ++i) {
             if (!plan.paths[i].saves) continue;
-            if (player_saves_zip(app, &app->games[game_index], plan.paths[i].path, stamp,
+            bool full = player_saves_folder_has_entries(plan.paths[i].path);
+            PlayerSavesResult backed_up =
+                player_saves_zip(app, &app->games[game_index], plan.paths[i].path, stamp,
                                  PLAYER_SAVE_BACKUP_BEFORE_REMOVE, 1u, NULL, 0, reason,
-                                 sizeof(reason)) == PLAYER_SAVES_FAILED) {
-                if (error && error_size) {
-                    snprintf(error, error_size, "Your saves could not be backed up first, so "
-                             "nothing was removed. %s", reason);
-                }
+                                 sizeof(reason));
+            if (backed_up == PLAYER_SAVES_FAILED || (full && backed_up != PLAYER_SAVES_DONE)) {
+                player_saves_no_backup(backed_up, "removed", reason, error, error_size);
                 player_saves_remove_stick_close(stick);
                 if (locked) nk_platform_file_lock_release(&lock);
                 return false;
@@ -13112,18 +13115,19 @@ PlayerSavesResult player_app_back_up_saves(PlayerApp *app, int game_index, const
                             out_path_size, error, error_size);
 }
 
-/* Why a restore stops when the saves it would replace have no backup. The caller saw saves
-   there, so NOTHING means they went between that look and the backup (#4946). */
-static void player_saves_restore_no_backup(PlayerSavesResult result, const char *reason,
-                                           char *error, size_t error_size) {
+/* Why a restore or a removal stops when the saves it would replace or delete have no backup;
+   `done` is "restored" or "removed". The caller saw saves there, so NOTHING means they went
+   between that look and the backup (#4946). */
+static void player_saves_no_backup(PlayerSavesResult result, const char *done, const char *reason,
+                                   char *error, size_t error_size) {
     if (result == PLAYER_SAVES_NOTHING) {
         player_saves_error(error, error_size,
                            "Your saves changed while they were being backed up, so nothing was "
-                           "restored. Try again.");
+                           "%s. Try again.", done);
         return;
     }
     player_saves_error(error, error_size,
-                       "Your saves could not be backed up first, so nothing was restored. %s",
+                       "Your saves could not be backed up first, so nothing was %s. %s", done,
                        reason);
 }
 
@@ -13213,7 +13217,7 @@ static PlayerSavesResult player_saves_restore_held(PlayerApp *app, int game_inde
                              0, sub, sizeof(sub));
         if (backed_up != PLAYER_SAVES_DONE) {
             nk_zip_reader_close(reader);
-            player_saves_restore_no_backup(backed_up, sub, error, error_size);
+            player_saves_no_backup(backed_up, "restored", sub, error, error_size);
             return PLAYER_SAVES_FAILED;
         }
     }
@@ -13315,7 +13319,8 @@ static bool player_saves_folder_name_ok(const char *name) {
 typedef enum {
     PLAYER_SAVE_SFO_PLAIN = 0,
     PLAYER_SAVE_SFO_ENCRYPTED,
-    PLAYER_SAVE_SFO_UNREADABLE
+    PLAYER_SAVE_SFO_UNREADABLE,    /* its bytes do not parse */
+    PLAYER_SAVE_SFO_NOT_READ       /* this host could not read them, which says nothing of the save */
 } PlayerSaveSfo;
 
 #define PLAYER_SAVE_SFO_MAX (1024u * 1024u)
@@ -13334,7 +13339,10 @@ static PlayerSaveSfo player_saves_read_sfo(const char *path, uint8_t *mode) {
     *mode = 0u;
     if (sfo) {
         size = fread(sfo, 1, PLAYER_SAVE_SFO_MAX + 1u, file);
+        if (ferror(file)) state = PLAYER_SAVE_SFO_NOT_READ;
         if (ferror(file) || size > PLAYER_SAVE_SFO_MAX) size = 0u;
+    } else {
+        state = PLAYER_SAVE_SFO_NOT_READ;
     }
     if (file) fclose(file);
     if (size > 20u && memcmp(sfo, "\0PSF", 4) == 0) {
@@ -14366,14 +14374,17 @@ static struct PlayerStick *player_saves_remove_stick_open(PlayerApp *app, int ga
         free(stick);
         return NULL;
     }
-    if (player_saves_zip_stick(app, &app->games[game_index], stick, stamp,
-                               PLAYER_SAVE_BACKUP_BEFORE_REMOVE, NULL, 0u, sub, sizeof(sub)) ==
-        PLAYER_SAVES_FAILED) {
-        player_saves_error(error, error_size, "Your saves could not be backed up first, so "
-                           "nothing was removed. %s", sub);
-        player_stick_close(stick);
-        free(stick);
-        return NULL;
+    /* A title with no units on the stick has nothing to back up. */
+    if (stick->units.unit_count > 0u) {
+        PlayerSavesResult backed_up =
+            player_saves_zip_stick(app, &app->games[game_index], stick, stamp,
+                                   PLAYER_SAVE_BACKUP_BEFORE_REMOVE, NULL, 0u, sub, sizeof(sub));
+        if (backed_up != PLAYER_SAVES_DONE) {
+            player_saves_no_backup(backed_up, "removed", sub, error, error_size);
+            player_stick_close(stick);
+            free(stick);
+            return NULL;
+        }
     }
     return stick;
 }
@@ -14439,15 +14450,33 @@ static PlayerSavesAsideResult player_saves_set_aside(PlayerSavesAside *items, si
     return result;
 }
 
-/* A save folder's place aside: hidden, beside it, so the move is a rename on one disk. */
-static bool player_saves_folder_aside(const char *live, const char *stamp, char *out,
-                                      size_t out_size) {
+/* A save folder's place aside: hidden, beside it, so the move is a rename on one disk. One that
+   lies in a folder every removal deletes (games/<DISC>/memstick) goes beside that folder, as
+   games/.<DISC>-memstick-remove-<stamp>: left inside, a later removal that keeps the saves
+   would delete it. */
+static bool player_saves_folder_aside(const PlayerRemovalPlan *plan, const char *live,
+                                      const char *stamp, char *out, size_t out_size) {
     char parent[NK_MAX_PATH];
+    char name[NK_MAX_PATH];
     char base[NK_MAX_PATH * 2];
-    const char *leaf = strrchr(live, nk_platform_path_separator());
+    const char sep = nk_platform_path_separator();
+    const char *leaf = strrchr(live, sep);
     if (!leaf || !player_path_parent_folder(live, parent, sizeof(parent))) return false;
-    int n = snprintf(base, sizeof(base), "%s%c.%s-remove-%s", parent,
-                     nk_platform_path_separator(), leaf + 1, stamp);
+    snprintf(name, sizeof(name), "%s", leaf + 1);
+    for (size_t i = 0; i < plan->path_count; ++i) {
+        const PlayerRemovalPath *entry = &plan->paths[i];
+        const size_t length = strlen(entry->path);
+        const char *outer = strrchr(entry->path, sep);
+        if (entry->saves || !outer || strncmp(live, entry->path, length) != 0 ||
+            live[length] != sep) {
+            continue;
+        }
+        if (!player_path_parent_folder(entry->path, parent, sizeof(parent))) return false;
+        int used = snprintf(name, sizeof(name), "%s-%s", outer + 1, leaf + 1);
+        if (used <= 0 || (size_t)used >= sizeof(name)) return false;
+        break;
+    }
+    int n = snprintf(base, sizeof(base), "%s%c.%s-remove-%s", parent, sep, name, stamp);
     return n > 0 && (size_t)n < sizeof(base) &&
            player_saves_free_path(out, out_size, base, "", 1u, 99u);
 }
@@ -14507,7 +14536,8 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
         PlayerSavesAside *item = &items[count];
         if (!plan->paths[i].saves) continue;
         snprintf(item->live, sizeof(item->live), "%s", plan->paths[i].path);
-        if (!player_saves_folder_aside(item->live, stamp, item->aside, sizeof(item->aside))) {
+        if (!player_saves_folder_aside(plan, item->live, stamp, item->aside,
+                                       sizeof(item->aside))) {
             player_saves_error(error, error_size, "No free name to move %s aside. Nothing was "
                                "removed.", item->live);
             goto done;
@@ -14912,7 +14942,7 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
             player_saves_zip_stick(app, game, &stick, stamp, PLAYER_SAVE_BACKUP_BEFORE_RESTORE,
                                    NULL, 0u, sub, sizeof(sub));
         if (backed_up != PLAYER_SAVES_DONE) {
-            player_saves_restore_no_backup(backed_up, sub, error, error_size);
+            player_saves_no_backup(backed_up, "restored", sub, error, error_size);
             goto done;
         }
     }
@@ -15257,11 +15287,16 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
                                sfo == PLAYER_SAVE_SFO_ENCRYPTED
                                    ? "\"%s\" is a PSP save Nakagawa can't read yet, because it is "
                                      "encrypted. No save was added."
+                               : sfo == PLAYER_SAVE_SFO_NOT_READ
+                                   ? "The PARAM.SFO in \"%s\" could not be opened or read, so the "
+                                     "save could not be checked. No save was added."
                                    : "\"%s\" has a PARAM.SFO that can't be read, so the save may be "
                                      "damaged. No save was added.", name);
             player_dev_log_add(app, "saves", "add of %s refused: PARAM.SFO %s (mode 0x%02x)", name,
-                               sfo == PLAYER_SAVE_SFO_ENCRYPTED ? "marks it encrypted"
-                                                                : "does not parse", (unsigned)mode);
+                               sfo == PLAYER_SAVE_SFO_ENCRYPTED  ? "marks it encrypted"
+                               : sfo == PLAYER_SAVE_SFO_NOT_READ ? "could not be read"
+                                                                 : "does not parse",
+                               (unsigned)mode);
             return PLAYER_SAVES_FAILED;
         }
     }
