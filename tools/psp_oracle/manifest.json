@@ -8977,6 +8977,25 @@
       "reset": "one PRX launch; a Nakagawa Link restart before the next launch"
     },
     {
+      "id": "PSP-HLE-IO-NAMES-001",
+      "status": "implemented",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+      "evidence_cases": ["io-rename-*", "io-openasync-*", "io-path-*", "io-stat-*", "io-list-*", "io-chstat-*", "io-readonly-use"],
+      "uncited_cases": ["io-names-setup", "io-chdir-*", "io-names-cleanup"],
+      "measurement_note": "Measured by one 2026-12-23 (UTC) PSP-3000 launch (system software 6.61, pspver recorded as 6.6.0; custom firmware ARK-5 5.2.0, operator-declared; PSPLink v3.2.1; boot 357, XMB context, after the transport-write preflight) of commit 1ee181287, case hle-io-names: 67 records and the done record, all PASS, acceptance-eligible with 0 blockers. The io-chdir rows are recorded and not cited: a missing folder returned 0, unlike the PSPAutotests recording.",
+      "group": "io",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c",
+      "prx": "hle_io_names.prx",
+      "apis": ["sceIoChdir", "sceIoChstat", "sceIoClose", "sceIoDclose", "sceIoDopen", "sceIoDread", "sceIoGetstat", "sceIoMkdir", "sceIoOpen", "sceIoOpenAsync", "sceIoPollAsync", "sceIoRead", "sceIoRemove", "sceIoRename", "sceIoRmdir", "sceIoWaitAsync", "sceIoWrite", "sceKernelDelayThread"],
+      "diagnostic_case_ids": ["hle-io-names"],
+      "case_ids": ["io-names-setup", "io-rename-*", "io-openasync-*", "io-path-*", "io-chdir-*", "io-stat-*", "io-list-*", "io-chstat-*", "io-readonly-use", "io-names-cleanup"],
+      "invariant": "Fixed-shape records of return codes, sizes, modes and dates in a folder the probe makes and removes; every wait is bounded and no bad pointer is passed.",
+      "issues": [5619, 5620, 5621, 5622],
+      "risk": "low; writes only the probe's own folder on the Memory Stick",
+      "reset": "one PRX launch; a Nakagawa Link restart before the next launch"
+    },
+    {
       "id": "PSP-CPU-EDGES-001",
       "status": "implemented",
       "hardware_evidence": "MEASURED",
