@@ -2638,8 +2638,13 @@ section 11.3.12 is its entry and says what the guest can observe; this section s
   - 3D: the same through a perspective camera, on planes 60 to 6000 units away and up to 63 degrees off facing it,
     with the near plane at 65535 and at 0, transformed by `ge.c` and by the GPU: with the key on, a decal with its own
     corners covers every pixel it spans, an EQUAL pass over the same vertices covers them all, and where the plane is
-    flat or far a surface 0.3 of a step behind that writes depth shows at no pixel (with the key off it z-fights),
-    nor does a draw 0.6 of a step behind that writes none;
+    flat or far a surface 0.3 of a step behind that writes depth shows at no pixel (with the key off it z-fights).
+    A draw that writes no depth and lies past the lean, 0.6 of a step behind and on a near, tilted plane also what
+    its depth changes over half a guest pixel, shows at none;
+  - 3D decals: with the key on, 16 decals at pseudo-random places on each of 25 planes, 3 to 3000 units away and
+    tilted in one or both directions, for each of the same three ways: every pixel they span shows them;
+  - 3D depth: a tilted surface that writes depth after a decal stores the depth it stores without the decal, with
+    the key on and off;
   - depth-equal: the base's own vertices drawn again with EQUAL cover every pixel; one step nearer, none;
   - upload: every 16-bit value written by the CPU reads back from the device unchanged, and a quad at a written
     step passes EQUAL against it while one a step away fails, from 0 to 65535;
