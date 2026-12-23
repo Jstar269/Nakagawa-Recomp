@@ -550,7 +550,7 @@ typedef bool (*PackageDownloadContinue)(void *context, uint64_t received,
  * fails (its handle is closed), and no later call on it, a read of its response included, starts. A
  * request started after it is refused before anything is opened or sent, and one it ends before
  * the answer is reported the same way (PackageHttpResponse.refused). The libcurl transport checks
- * a flag between library calls. A synchronous DNS lookup can delay that check until it returns.
+ * a flag between library calls. A DNS lookup in progress can delay that check until it ends.
  * Destroy it only once no request uses it. NULL from create when there is no memory. */
 typedef struct PackageHttpCancel PackageHttpCancel;
 PackageHttpCancel *package_http_cancel_create(void);

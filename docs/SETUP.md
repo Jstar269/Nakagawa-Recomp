@@ -2389,9 +2389,8 @@ variables.
 Linux sets a 15-second connection timeout and asks libcurl to stop a transfer whose average speed stays
 below 1 byte per second for 30 seconds. The speed limit can also apply while waiting for the server's answer.
 While a request waits, the player looks for a cancel about every 100 milliseconds, so **Cancel** also ends a
-download whose connection has stalled. With a synchronous DNS resolver, the lookup can exceed the connection
-timeout and delays a cancel until it returns.
-The same
+download whose connection has stalled. A DNS lookup in progress can delay a cancel until it ends, and
+with a synchronous DNS resolver it can also exceed the connection timeout. The same
 transport carries **Download cover art**, the Online play server list, **Download cheat database** and
 **Show news** on Linux, each under the control the table names; it sends no POST, so RetroAchievements stays on Windows.
 
