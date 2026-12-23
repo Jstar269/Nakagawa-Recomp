@@ -21880,10 +21880,11 @@ static void test_play_mode_settings(void) {
         assert(info->ace_only == (strncmp(info->sentence, "Ace only", 8) == 0));
         /* #5067 (owner decision): an Experimental part says so by the tag beside its row's name
            (player_enhanced_part_experimental), not in its name or at the start of its sentence.
-           Loading speed and the library's Texture pack switch are the Experimental parts; the
-           screen test's fixture tags the same two. */
+           Loading speed, the library's Texture pack switch, Sharp game text and Sharper movies are
+           the Experimental parts; the screen test's fixture tags the same four. */
         assert(player_enhanced_part_experimental(p) ==
-               (p == PLAYER_PART_LOAD || p == PLAYER_PART_TEXPACK));
+               (p == PLAYER_PART_LOAD || p == PLAYER_PART_TEXPACK || p == PLAYER_PART_GLYPHS ||
+                p == PLAYER_PART_MOVIE));
         assert(strstr(info->name, "Experimental") == NULL &&
                strncmp(info->sentence, "Experimental", 12) != 0);
     }
@@ -24279,14 +24280,14 @@ static void test_play_mode_glyphs_settings(void) {
     NkRuntimeConfig *config = (NkRuntimeConfig *)calloc(1, sizeof(NkRuntimeConfig));
     assert(app && back && config);
 
-    /* Fresh: off, named, its need, its risk and what a game keeps in its sentence; no preset sets it. */
+    /* Fresh: off, named, the owner's sentence (its need and its risk); no preset sets it. */
     player_app_settings_init_default(&app->settings);
     const PlayerEnhancedPartInfo *glyphs = player_enhanced_part(PLAYER_PART_GLYPHS);
     assert(glyphs && app->settings.enhanced.part[PLAYER_PART_GLYPHS] == 0);
     assert(glyphs->fresh == 0 && glyphs->value_count == 2 && strcmp(glyphs->key, "glyphs") == 0 &&
            strcmp(glyphs->name, "Sharp game text") == 0 && !glyphs->ace_only);
-    assert(strstr(glyphs->sentence, "above 1x") != NULL && strstr(glyphs->sentence, "doubled edges") != NULL &&
-           strstr(glyphs->sentence, "Save pictures show it too.") != NULL);
+    assert(strcmp(glyphs->sentence,
+                  "Sharper text when the render scale is above 1x. Some soft shapes may get double edges.") == 0);
     assert(strlen(glyphs->sentence) <= strlen(player_enhanced_part(PLAYER_PART_DEPTH)->sentence));
     assert(strcmp(player_enhanced_part_label(PLAYER_PART_GLYPHS, 1), "On") == 0 &&
            strcmp(player_enhanced_part_label(PLAYER_PART_GLYPHS, 0), "Off") == 0);
@@ -25885,7 +25886,7 @@ static void test_play_mode_movie_settings(void) {
     assert(strcmp(player_enhanced_part_label(PLAYER_PART_MOVIE, NK_MOVIE_UPSCALE_ANIME4K), "Anime4K") == 0 &&
            strcmp(player_enhanced_part_label(PLAYER_PART_MOVIE, NK_MOVIE_UPSCALE_FSR1), "FSR 1") == 0 &&
            strcmp(player_enhanced_part_label(PLAYER_PART_MOVIE, NK_MOVIE_UPSCALE_OFF), "Off") == 0);
-    assert(strstr(info->sentence, "Screenshots and save pictures don't change") != NULL);
+    assert(strcmp(info->sentence, "Uses Anime4K or FSR 1 to make movies sharper.") == 0);
     assert(nk_platform_get_path(NK_PATH_CACHE, cache_root, sizeof(cache_root)));
     snprintf(root, sizeof(root), "%s%cplay_mode_movie_probe", cache_root, sep);
     assert(nk_platform_mkdir_p(root));

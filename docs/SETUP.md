@@ -129,10 +129,10 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   4x). The software renderer keeps 16-bit depth, and a device that cannot make the buffer keeps it too and says so
   in the log. The rules are in
   [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1020-higher-precision-host-depth-depth32).
-- **Sharp game text.** A part of Enhanced and Ace, off by default and in no graphics preset: Settings > Enhanced
+- **Sharp game text (Experimental).** A part of Enhanced and Ace, off by default and in no graphics preset: Settings > Enhanced
   offers **Sharp game text** (On or Off) on the Picture tab, for the library or for one game, and the launch line
-  carries it as `glyphs=on`. It changes the frames the game can read back, and a soft shape drawn like text can get
-  doubled edges, so it stays off by default
+  carries it as `glyphs=on`. It changes the frames the game can read back, so save pictures show the sharp text too,
+  and a soft shape drawn like text can get double edges, so it stays off by default
   ([section 11.3.5](ENHANCEMENT_CONTRACT.md#1135-sharp-game-text-glyphs-not-yet-admitted)). It needs an internal
   resolution of 2x to 4x; at 1x there is nothing to sharpen, and the log says so. There, a small sprite that maps one
   texel to one pixel over a page of anti-aliased text is redrawn from a version of just that rectangle rebuilt at the
@@ -1742,8 +1742,8 @@ gate and the library sweep set it `off` for their own runs.
 
 ### Movie upscaler (`SR_MOVIE_UPSCALE`)
 
-In the player this is **Sharper movies** on Settings > Enhanced and on each game's page (Anime4K, FSR 1 or
-Off), off for a new library and set by no graphics preset. The launcher sets `SR_MOVIE_UPSCALE` from it for an
+**Experimental.** In the player this is **Sharper movies** on Settings > Enhanced and on each game's page (Anime4K,
+FSR 1 or Off), off for a new library and set by no graphics preset. The launcher sets `SR_MOVIE_UPSCALE` from it for an
 Enhanced or Ace run, and to `off` for an Authentic one, whatever the environment says.
 
 `SR_MOVIE_UPSCALE` gives movie frames their own upscaler: frames the CPU presents, which are decoded
@@ -1763,8 +1763,8 @@ converts to another format or scales on its way to the screen stays a GE frame a
 It helps most at a low internal resolution: above 1x the GE has already stretched the movie, and on a
 1080p screen a game at 4x has nothing left to enlarge.
 Like `SR_PRESENT_UPSCALE` it is presentation only: the decoded movie, the guest's frame, guest VRAM and
-captures are unchanged (`display-smoke-anime4k` for CPU-presented frames and `display-smoke-movie` for
-the GE's, both of which need a Vulkan device). A run with it on is stamped as enhanced (`ACE_MODE:
+captures are unchanged, so screenshots and save pictures keep movies as they are
+(`display-smoke-anime4k` for CPU-presented frames and `display-smoke-movie` for the GE's, both of which need a Vulkan device). A run with it on is stamped as enhanced (`ACE_MODE:
 present upscale movie-anime4k`, a `phase=present_upscale` boot event and `runtime.enhancements` in the
 flight bundle), so boot and flight evidence never takes it as authentic; an Authentic session from the
 launcher, the picture gate and the library sweep run with it `off`. A 480x272 movie frame costs 0.31 ms

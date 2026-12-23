@@ -777,7 +777,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
                 part == PLAYER_PART_SHADOW ? "Ace only" : NULL;
             /* As player_enhanced_part_experimental names them (test_player_state.c pins it). */
             settings.enhanced_rows[i].experimental =
-                part == PLAYER_PART_LOAD || part == PLAYER_PART_TEXPACK;
+                part == PLAYER_PART_LOAD || part == PLAYER_PART_TEXPACK ||
+                part == PLAYER_PART_GLYPHS || part == PLAYER_PART_MOVIE;
             CHECK(k_enhanced_words[part].count > 0,
                   "every Settings > Enhanced part has its words in this test");
             settings.enhanced_rows[i].labels = k_enhanced_words[part].labels;
@@ -5821,7 +5822,9 @@ static void test_settings_pages(void) {
         static const int text_sizes[] = {100, 125, 150};
         static const struct { int part; PlayerUiEnhancedGroup tab; } parts[] = {
             {PLAYER_PART_LOAD, PLAYER_UI_ENHANCED_GROUP_ADVANCED},
-            {PLAYER_PART_TEXPACK, PLAYER_UI_ENHANCED_GROUP_PICTURE}};
+            {PLAYER_PART_TEXPACK, PLAYER_UI_ENHANCED_GROUP_PICTURE},
+            {PLAYER_PART_GLYPHS, PLAYER_UI_ENHANCED_GROUP_PICTURE},
+            {PLAYER_PART_MOVIE, PLAYER_UI_ENHANCED_GROUP_PICTURE}};
         static const FlowCase pages[] = {FLOW_SETTINGS_ACE, FLOW_SETTINGS_ACE_TITLE};
         const int saved = g_flow_text_size_pct;
         bool whole = true;
@@ -5848,8 +5851,9 @@ static void test_settings_pages(void) {
             }
         }
         g_flow_text_size_pct = saved;
-        CHECK(whole, "Loading speed and Texture pack show the EXPERIMENTAL tag whole beside "
-                     "their names at every window and text size, and the panel tags them too");
+        CHECK(whole, "Loading speed, Texture pack, Sharp game text and Sharper movies show the "
+                     "EXPERIMENTAL tag whole beside their names at every window and text size, "
+                     "and the panel tags them too");
         /* Texture pack's values fit beside its name and tag at every size, so Loading speed is
            the row whose stepper form is checked. */
         CHECK(load_stepper && load_stepper_at_150,

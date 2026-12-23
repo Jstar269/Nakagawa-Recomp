@@ -908,8 +908,8 @@ Automatic works in Enhanced or Ace without an Ace package. Older game packages n
 Short waits requires Ace and a package with declared loading waits. On a game's page TEXTURE PACK FOLDER (EXPERIMENTAL) and, with a folder chosen,
 REMOVE TEXTURE PACK are the last rows of Picture.
 Each option has one focus stop and its name on the left, with an ACE ONLY tag where it applies. An Experimental
-option (LOADING SPEED and TEXTURE PACK, #5067) carries an EXPERIMENTAL tag the same way, and the panel repeats it. A library
-row with just On and Off uses the shared switch. A game also offers Library, so it keeps the value boxes.
+option (LOADING SPEED and TEXTURE PACK, #5067; SHARP GAME TEXT and SHARPER MOVIES) carries an EXPERIMENTAL tag the same
+way, and the panel repeats it. A library row with just On and Off uses the shared switch. A game also offers Library, so it keeps the value boxes.
 Other choices, including FSR 1 and Off, keep their 34 px boxes. The current choice uses the accent with
 `ink` text when on or chosen (16X, ON, FSR 1).
 A current OFF is never filled with the accent: it is marked by the raised box (`surface_high`) with a
@@ -1302,7 +1302,8 @@ on its button; say what is sent and what is not; describe what the build does, n
 or in the sound and what it costs, in the words a player would use, not how it works inside. An Enhanced part
 that changes the frame the game itself keeps
 ([guest-visible](ENHANCEMENT_CONTRACT.md#111-what-makes-an-item-guest-visible)) says so with the effect a player
-can see ("Save pictures show it too."). One thing has one name on every screen: build tools, never prerequisites;
+can see ("Save pictures show it too."). SHARP GAME TEXT is the exception: its approved text leaves that to
+[`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md) and [`SETUP.md`](SETUP.md). One thing has one name on every screen: build tools, never prerequisites;
 copying a game's files, never staging or extracting assets. A rule against blaming the user, and a check on
 wording, do not exist yet.
 

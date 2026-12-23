@@ -311,11 +311,15 @@ movies), **Motion** (Smooth motion and Frame pacing), **Sound** (Clean pitched s
 culling, Loading speed, Late pad sampling and Soft shadows). Each option is one row: move between rows with Up and
 Down, change the focused row's value with Left and Right, or click the value you want. A panel on the right gives the
 focused option's value, description and caveats. On a game's page, inherited values are shown as `Library (value)` in
-muted text and an override is highlighted. Ace-only options carry a tag; options that cannot apply as the page stands
-stay visible but dimmed, with the reason in the panel. A game's **Texture pack folder** and **Remove texture pack**
-rows are the last rows of Picture.
+muted text and an override is highlighted. Ace-only and Experimental options carry a tag; options that cannot apply as
+the page stands stay visible but dimmed, with the reason in the panel. A game's **Texture pack folder** and **Remove
+texture pack** rows are the last rows of Picture.
 
-**Sharper movies** enlarges a game's movies. If the graphics card can't run the GPU renderer and the game is drawn in
+**Sharp game text** (Experimental) makes a game's text sharper when the render scale is above 1x. Some soft shapes may
+get double edges. Save pictures show the sharp text too.
+
+**Sharper movies** (Experimental) uses Anime4K or FSR 1 to make a game's movies sharper. Screenshots and save pictures
+keep movies as they are. If the graphics card can't run the GPU renderer and the game is drawn in
 software, it enlarges the whole game's picture instead.
 
 **Widescreen** shows more of a game's 3D scene on a screen wider than 16:9. Objects a game skips off screen can pop

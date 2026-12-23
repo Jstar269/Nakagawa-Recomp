@@ -1626,11 +1626,11 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
        (11.2 item 4), with its own off switch in the library and each title (item 2). The sentence says
        what it needs (a render scale of 2x to 4x) and the soft art the rebuild can get wrong. */
     {"glyphs", "Sharp game text",
-     "Sharper game text above 1x. Some soft shapes can get doubled edges. Save pictures show it too.",
+     "Sharper text when the render scale is above 1x. Some soft shapes may get double edges.",
      2, k_part_switch_values, k_part_switch_labels, k_part_switch_words, 0, false},
     /* Presentation only (contract section 2.2): the window and its recording, never the guest. */
     {"movie", "Sharper movies",
-     "Enlarges movies with Anime4K or FSR 1. Screenshots and save pictures don't change.",
+     "Uses Anime4K or FSR 1 to make movies sharper.",
      3, k_part_movie_values, k_part_movie_labels, k_part_movie_words, NK_MOVIE_UPSCALE_OFF, false},
 };
 
@@ -1641,7 +1641,8 @@ const PlayerEnhancedPartInfo *player_enhanced_part(int part) {
 /* The Experimental parts (#5067): their rows carry the "Experimental" tag beside the name. A new
    Experimental part is added here, not named in its row's name or sentence. */
 bool player_enhanced_part_experimental(int part) {
-    return part == PLAYER_PART_LOAD || part == PLAYER_PART_TEXPACK;
+    return part == PLAYER_PART_LOAD || part == PLAYER_PART_TEXPACK ||
+           part == PLAYER_PART_GLYPHS || part == PLAYER_PART_MOVIE;
 }
 
 /* The index of `value` in the part's list, or -1. */

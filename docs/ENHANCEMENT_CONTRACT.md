@@ -98,8 +98,9 @@ Presentation enhancements operate strictly after or alongside the host graphics 
   - the GE state the renderer already holds: the texture address, stride and format, the descriptor
     set a draw binds, and the presented target's address, stride, format and write order.
 
-  *Pending: not covered by the 2026-11-13 decision until the owner confirms it.* The settled forms
-  below also use three things that the list above, which the owner admitted, does not name:
+  *Three more reads.* The settled forms below also use three things that the list above does not name.
+  The owner confirmed all three on 2026-12-23, for this part only and on the same terms: exactly these
+  spans are read, only read and never written, and only while the option is on:
   - the same noted rows are compared once with the picture's first pixel, to know a picture of one
     colour;
   - a picture written through one of the two VRAM views that reorder bytes (0x042, 0x046) is noted,
