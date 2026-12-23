@@ -34,6 +34,9 @@ caller:
   pickers and their filters, showing a folder in the file manager, the window icon, and every
   message box, which `SR_WINDOW_HIDDEN` sends to standard error instead of the desktop
   (`tools/test_platform_seam.py` refuses a message box opened anywhere else).
+- `src/player/ui/player_ui_access.c` gives the launcher to the host's screen reader
+  ([#2748](https://github.com/Jstar269/nakagawa-recomp/issues/2748)): Windows' UI Automation. On every other host
+  `player_ui_access_create` returns NULL and the launcher runs without it.
 - Feature capabilities are asked, not inferred from the host: `package_builder_toolchain_download_available()`
   and `nk_update_install_supported()`.
 - User-facing text that names a host's own tools or folders takes an `NkHostKind`
