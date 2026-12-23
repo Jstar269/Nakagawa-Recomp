@@ -134,7 +134,8 @@ class CiPathClassificationTests(unittest.TestCase):
                     self.assertEqual(result["run_native"], "true")
                     self.assertEqual(result["run_windows"], "true")
                     self.assertEqual(result["run_installer"], "true")
-                    self.assertEqual(result["run_python"], "false")
+                    # tools/test_lint_docs.py reads this document too, so its edits run the Python shards.
+                    self.assertEqual(result["run_python"], "true")
         self.assertFalse(ci_paths_module._is_native_test_read_doc("docs/unnamed-by-any-tool.md"))
 
     def test_an_unreadable_native_test_tree_routes_every_document_to_native_and_windows(self) -> None:
@@ -227,6 +228,8 @@ class CiPathClassificationTests(unittest.TestCase):
                     self.assertEqual(after["run_windows"], "true")
                     self.assertEqual(after["run_installer"], "true")
                     self.assertEqual(after["docs_only"], "true")
+                    # No tools module names it, so it does not start the Python shards.
+                    self.assertEqual(after["run_python"], "false")
             finally:
                 clear_caches()
 

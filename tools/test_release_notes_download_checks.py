@@ -19,7 +19,12 @@ is not one statement can then print ``PASSED`` before its checks have run.
 Windows PowerShell 5.1 and PowerShell 7 each have their own three tests, so a shell that is not installed shows as
 three skipped tests, never as a pass. Finding a shell and running a block both start it without an inherited
 ``PSModulePath`` and, on Linux and macOS, with ``HOME`` and the XDG folders pointed inside a temporary folder. Nothing
-changes where PowerShell keeps its caches on Windows.
+changes where PowerShell keeps its caches on Windows. Each shell gets a copy of the environment, and after each run the
+test checks that its own environment is unchanged (#4721).
+
+Two more tests need no shell: they pin the SmartScreen advice in ``docs/FIRST_GAME.md``, to go on only past an
+unrecognized-app warning and to stop on a malware warning, a reported threat or an antivirus detection (#4826), and the
+notes' own stop rule and link to that advice (#4828).
 """
 
 from __future__ import annotations
@@ -46,7 +51,9 @@ sys.path.insert(0, str(TOOLS))
 import stage_install  # noqa: E402
 
 NOTES = ROOT / "docs" / "RELEASE_NOTES_v0.1.0.md"
+GUIDE = ROOT / "docs" / "FIRST_GAME.md"
 SECTION = "## Checking your download"
+GUIDE_SECTION = "## 3. Extract and start"
 ZIP_NAME = "nakagawa-recomp-0.1.0-windows-x64.zip"
 COMMIT_PLACEHOLDER = "<the full 40-character commit>"
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
@@ -204,6 +211,8 @@ class DownloadChecksTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.temp = Path(temp.name)
+        # Each shell gets its own copy of the environment: nothing a test does reaches this process's own.
+        self.environment = dict(os.environ)
 
     def use_shell(self, shell: tuple[str, str]) -> None:
         """Run the blocks in ``shell``, or skip this test, visibly, when it is not installed."""
@@ -250,6 +259,10 @@ class DownloadChecksTest(unittest.TestCase):
         if prompt:
             # Keep only what the block printed, so its echoed source cannot count as its result.
             done.stdout = printed_by_prompt_input(done.stdout)
+        # Names only: a value can be a path or a secret, and the failure message would print it.
+        changed = sorted(key for key in {*os.environ, *self.environment}
+                         if os.environ.get(key) != self.environment.get(key))
+        self.assertEqual(changed, [], "the test changed its own environment")
         return done
 
     def assert_result(self, done: subprocess.CompletedProcess, verdict: str, *fragments: str) -> None:
@@ -482,6 +495,39 @@ class DownloadChecksTest(unittest.TestCase):
             stage = make_package(folder)
             env, _ = self.gh_env(folder, set(digests.values()), with_gh=False)
             self.assert_result(self.run_block(filled, stage, env), "FAILED", "the GitHub CLI (gh) is not installed")
+
+
+class SmartScreenWordingTest(unittest.TestCase):
+    """The SmartScreen advice keeps its safety rules (#4826) and is written out once (#4828); needs no shell.
+
+    The first-game guide holds the advice. The notes keep the stop rule and link to the guide.
+    If the release-day comment's rewrite changes these sentences, change them here on purpose.
+    """
+
+    def test_the_guide_says_go_on_only_past_an_unrecognized_app_warning_and_stop_on_a_threat(self) -> None:
+        text = GUIDE.read_text(encoding="utf-8")
+        start = text.index(GUIDE_SECTION)
+        advice = " ".join(text[start:text.index("\n## ", start + 1)].split())
+        for sentence in ("Go on only if SmartScreen says the app is unrecognized.",
+                         "If Windows or your antivirus says the file might be malicious, reports a threat, or "
+                         "quarantines a file, stop and don't run it, even if the checks pass.",
+                         "Choose **More info** and then **Run anyway** only when every check passed, any signature "
+                         "check you ran succeeded, and no antivirus flagged the file.",
+                         "don't turn SmartScreen or your antivirus off."):
+            with self.subTest(sentence=sentence):
+                self.assertIn(sentence, advice)
+
+    def test_the_notes_keep_the_stop_rule_and_link_to_the_guide(self) -> None:
+        text = NOTES.read_text(encoding="utf-8")
+        start = text.index(SECTION)
+        advice = " ".join(text[start:text.index("```powershell", start)].split())
+        for sentence in ("Do the checks below first.",
+                         "(FIRST_GAME.md#3-extract-and-start) says when it is safe to go on past the warning.",
+                         "If Windows or your antivirus reports a threat, stop and don't run the file, even if the "
+                         "checks below pass."):
+            with self.subTest(sentence=sentence):
+                self.assertIn(sentence, advice)
+        self.assertNotIn("Run anyway", advice, "the way past the warning is written out in the guide only")
 
 
 class PromptInputOutputTest(unittest.TestCase):

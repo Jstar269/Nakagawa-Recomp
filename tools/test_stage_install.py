@@ -1433,24 +1433,75 @@ class LinuxInstallTests(unittest.TestCase):
         self.assertEqual(victim.read_bytes(), b"another program's file")
         self.assertTrue(link.is_symlink())
 
+    @unittest.skipUnless(stage_install.ENTRY_FOLDER_HANDLES,
+                         "this host opens no folder relative to another, so the write goes by path")
+    def test_a_folder_swapped_for_a_link_after_the_check_gets_nothing(self):
+        """#4348: the link check and the write were separate steps on paths.
+
+        The seam runs the real check, then swaps a folder on the way for a link to a folder outside
+        the data folder, as another process of the same user could between the two steps.
+        """
+        outside = self.root / "outside"
+        outside.mkdir()
+        real_check = stage_install._refuse_entry_links
+        cases = {
+            # The folder exists at the check and is renamed away, a link taking its name.
+            "existing applications folder": (lambda: self._entry().parent.mkdir(parents=True),
+                                             lambda: self._entry().parent.rename(self.root / "moved")),
+            # The folder is missing at the check and a link appears before it is made.
+            "missing applications folder": (lambda: Path(self.data).mkdir(parents=True), lambda: None),
+            "icon size folder": (lambda: self._icon().parent.mkdir(parents=True),
+                                 lambda: shutil.rmtree(self._icon().parent.parent)),
+        }
+        for name, (prepare, clear) in cases.items():
+            with self.subTest(folder=name):
+                self.data = self.root / f"xdg {name}"
+                target = self._icon() if name.startswith("icon") else self._entry()
+                swapped = target.parent.parent if name.startswith("icon") else target.parent
+                prepare()
+
+                def check_then_swap(base: Path, path: Path, clear=clear, swapped=swapped) -> None:
+                    real_check(base, path)
+                    clear()
+                    self._link(swapped, outside, folder=True)
+
+                with mock.patch.object(stage_install, "_refuse_entry_links", side_effect=check_then_swap), \
+                        self.assertRaisesRegex(stage_install.InstallError, "INSTALL_DESKTOP_ENTRY_LINK"):
+                    stage_install._write_entry_file(Path(self.data), target, b"[Desktop Entry]\n")
+                self.assertEqual(self._tree(outside), {})
+                self.assertTrue(swapped.is_symlink())
+                swapped.unlink()
+
     def test_the_entry_is_replaced_whole_and_leaves_no_temporary_file(self):
         dest = self._unpacked_archive()
         self.assertEqual(self._run_main("--dest", str(dest), "--add-desktop-entry")[0], 0)
         first = self._entry().read_bytes()
         real_replace = os.replace
-        seen: list[tuple[str, str]] = []
+        seen: list[tuple[int, str]] = []
 
-        def replace(source, target):
+        def replace(source, target, *, src_dir_fd=None, dst_dir_fd=None):
             # The new bytes are complete in the same folder before the name changes hands.
-            seen.append((Path(source).parent.as_posix(), Path(target).name))
-            self.assertEqual(Path(target).read_bytes() if Path(target).name.endswith(".desktop") else first, first)
-            return real_replace(source, target)
+            self.assertEqual(src_dir_fd, dst_dir_fd)
+            if dst_dir_fd is None:
+                self.assertEqual(Path(source).parent, Path(target).parent)
+                seen.append((Path(target).parent.stat().st_ino, Path(target).name))
+                old = Path(target).read_bytes() if Path(target).name.endswith(".desktop") else first
+            else:
+                self.assertEqual(Path(target).name, target)
+                seen.append((os.fstat(dst_dir_fd).st_ino, target))
+                if target.endswith(".desktop"):
+                    with os.fdopen(os.open(target, os.O_RDONLY, dir_fd=dst_dir_fd), "rb") as stream:
+                        old = stream.read()
+                else:
+                    old = first
+            self.assertEqual(old, first)
+            return real_replace(source, target, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
         with mock.patch.object(stage_install.os, "replace", side_effect=replace):
             self.assertEqual(self._run_main("--dest", str(dest), "--add-desktop-entry",
                                             "--arguments=--fullscreen")[0], 0)
-        self.assertEqual(seen, [(self._icon().parent.as_posix(), self._icon().name),
-                                (self._entry().parent.as_posix(), self._entry().name)])
+        self.assertEqual(seen, [(self._icon().parent.stat().st_ino, self._icon().name),
+                                (self._entry().parent.stat().st_ino, self._entry().name)])
         self.assertNotEqual(self._entry().read_bytes(), first)
         for folder in (self._entry().parent, self._icon().parent):
             self.assertEqual([path.name for path in folder.iterdir() if path.name.endswith(".tmp")], [])
@@ -1523,9 +1574,24 @@ class LinuxInstallTests(unittest.TestCase):
         self.assertEqual(desktop_exec_words(section["Exec"]), [str(player)])
         self.assertEqual(desktop_string(section["TryExec"]), str(player))
         self.assertEqual(desktop_string(section["Path"]), str(dest / "bin"))
-        # The layers, spelled out for one backslash: the quoting doubles it, the string rule doubles each.
-        self.assertIn('back\\\\\\\\slash and \\\\"quote\\\\" \\\\$HOME \\\\`tick\\\\`', section["Exec"])
-        self.assertIn("back\\\\slash and \"quote\" $HOME `tick`", section["TryExec"])
+        # The entry writes each value through the two escaping layers below, whatever the host's
+        # path separator: Exec is the string rule over the quoted command line, TryExec the
+        # string rule alone.
+        self.assertEqual(section["Exec"], stage_install._entry_string(stage_install._exec_quote(str(player))))
+        self.assertEqual(section["TryExec"], stage_install._entry_string(str(player)))
+        # The layers, spelled out for one backslash, on a literal path every interpreter keeps
+        # as written (#5348): on Windows the path above holds a separator where the backslash
+        # was, and MSYS2's Python writes that separator as "/". The quoting doubles the
+        # backslash, the string rule doubles each.
+        literal = '/opt/back\\slash and "quote" $HOME `tick`/bin/nakagawa_player'
+        self.assertEqual(stage_install._entry_string(stage_install._exec_quote(literal)),
+                         '"/opt/back\\\\\\\\slash and \\\\"quote\\\\" \\\\$HOME \\\\`tick\\\\`'
+                         '/bin/nakagawa_player"')
+        self.assertEqual(stage_install._entry_string(literal),
+                         "/opt/back\\\\slash and \"quote\" $HOME `tick`/bin/nakagawa_player")
+        self.assertEqual(desktop_exec_words(stage_install._entry_string(stage_install._exec_quote(literal))),
+                         [literal])
+        self.assertEqual(desktop_string(stage_install._entry_string(literal)), literal)
 
     def test_arguments_follow_the_player_and_spaces_at_the_ends_survive(self):
         dest = self.root / "install "

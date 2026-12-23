@@ -180,6 +180,17 @@ typedef enum {
     PACKAGE_TOOLS_OK, PACKAGE_TOOLS_INCOMPLETE, PACKAGE_TOOLS_BLOCKED, PACKAGE_TOOLS_UNCHECKED
 } PackageToolsStatus;
 
+/* What the player can do about the finding, where its likely cause is known (#4562), so
+ * the card leads with that: LINK_TARGET_MISSING is a BLOCKED tools folder that is a link
+ * or junction to a folder that cannot be found, most likely on a drive that is not
+ * connected. RECORD_UNCHECKABLE is an UNCHECKED record past what the player can check
+ * (too many files, a GCC version it cannot read): checking again finds the same, and only
+ * removing the tools puts it right. NONE for every other finding. */
+typedef enum {
+    PACKAGE_TOOLS_CAUSE_NONE, PACKAGE_TOOLS_CAUSE_LINK_TARGET_MISSING,
+    PACKAGE_TOOLS_CAUSE_RECORD_UNCHECKABLE
+} PackageToolsCause;
+
 #define PACKAGE_TOOLS_PROBLEM_MAX (NK_MAX_PATH + 128)
 
 typedef struct {
@@ -190,6 +201,8 @@ typedef struct {
     /* The first finding at that status, a path below the tools folder and what is wrong
      * with it ("msys64/ucrt64/bin/x.dll is empty"); empty when the status is OK. */
     char problem[PACKAGE_TOOLS_PROBLEM_MAX];
+    /* The likely cause of that finding. */
+    PackageToolsCause cause;
 } PackagePrerequisiteList;
 
 #define PACKAGE_BUILD_MAX_OUTPUT_LINES 8
@@ -421,16 +434,18 @@ void package_builder_describe_cli_not_found(
 /* Locate a host build tool ("gcc", "mingw32-make") on PATH only: the spawned
  * build child sees exactly this PATH, so no hidden fallback location counts. */
 bool package_builder_find_tool(const char *name, char *out_path, size_t out_size);
-/* The per-user download root counts only on Windows, the one platform with a
- * pinned prerequisite download (<root>/prerequisites/msys64/ucrt64/bin, which the
- * build child gets on PATH). Elsewhere the build uses the system's tools, so the
- * lookup is PATH only. */
+/* Where the build looks (#4714). On Windows, the one platform with a pinned prerequisite
+ * download: the toolchain bin folder the build puts first on PATH (package_builder_start),
+ * which is the download (<root>/prerequisites/msys64/ucrt64/bin) or else a system MSYS2
+ * UCRT64 install (a UCRT64 bin on PATH, then MSYS_PATH, then the default install), and
+ * then PATH. Elsewhere the build uses the system's tools, so the lookup is PATH only. */
 bool package_builder_find_tool_in_root(const char *name, const char *data_root,
                                        char *out_path, size_t out_size);
-/* Whether the per-user download has a gcc under data_root but its bin folder contains
- * the PATH list separator (';'), so the resolver rejects it as not one PATH entry and
- * the child cannot run it (#4205). Windows only; false elsewhere. */
-bool package_builder_downloaded_tools_in_separator_path(const char *data_root);
+/* Whether the per-user download's bin folder under data_root contains the PATH list
+ * separator (';'), so the resolver rejects a download there as not one PATH entry and the
+ * child cannot run it (#4205), whether or not the tools are downloaded yet (#4713).
+ * Windows only; false elsewhere. */
+bool package_builder_download_path_not_one_entry(const char *data_root);
 
 /* Read the pinned prerequisites from assets/prereq_manifest.json adjacent to
  * the source tree containing cli_path. Only ready artifacts with an HTTPS URL,
@@ -445,15 +460,21 @@ void package_builder_mark_prerequisites_installed(PackagePrerequisiteList *list,
 void package_builder_mark_prerequisites_installed_at(PackagePrerequisiteList *list,
                                                       const char *prerequisites_root);
 /* No per-user install means the system tools may be used. problem (may be NULL) gets
- * the list's problem line. */
+ * the list's problem line, and cause (may be NULL) its likely cause. */
 PackageToolsStatus package_builder_per_user_tools_status(const char *cli_path, const char *data_root,
-                                                         char *problem, size_t problem_size);
+                                                         char *problem, size_t problem_size,
+                                                         PackageToolsCause *cause);
 /* The folder GCC keeps cc1 and collect2 in is named for the GCC version alone: "16.2.0"
  * for the pinned package version "16.2.0-6", or for "1~16.2.0-6" with an MSYS2 epoch
  * (which pacman writes "1:"). False for a version it cannot read. */
 bool package_builder_gcc_version_folder(const char *package_version, char *out, size_t out_size);
 #ifdef NK_PLAYER_STATE_TEST_SEAMS
 extern NkEntryKind (*package_builder_inspect_entry)(const char *, uint64_t *);
+/* A test on a host without the tools download runs the checks a Windows build makes first. */
+extern bool package_builder_test_download_available;
+/* The default MSYS2 UCRT64 install the build and its preflight look in after MSYS_PATH
+ * ("C:/msys64/ucrt64"); a test points it at a folder of its own, or at none (NULL). */
+extern const char *package_builder_msys_default_prefix;
 #endif
 
 /* Bundled build prerequisites (#1285). A release zip carries the pinned tree in
@@ -591,6 +612,14 @@ bool package_builder_native_transport_request(
     void *options, const char *url, const char *allowed_hosts,
     const char *method, const char *content_type,
     const void *body, size_t body_size, PackageHttpResponse *response);
+/* The same GET, except that a redirect to a full https:// URL in allowed_hosts is followed, at
+ * most five times, each hop checked against allowed_hosts. Any other redirect is not followed: its
+ * Location comes back as response->final_url for the caller's check to refuse. That includes a
+ * relative Location, which is used as it is written. A sixth redirect, or one without a Location,
+ * returns false. Other non-200 answers come back for the caller to read, as with the request
+ * above (#5244). */
+bool package_builder_native_transport_get_following(
+    void *options, const char *url, const char *allowed_hosts, PackageHttpResponse *response);
 /* Whether `url` is an https:// URL whose host (no user info, no port) is one of the
  * ';'-separated `allowed_hosts`, compared without case: the check every caller makes
  * on PackageHttpResponse.final_url after a transport followed redirects. */
@@ -765,7 +794,11 @@ void package_builder_request_prerequisite_cancel(
 /* Deletes the per-user download folder, <data_root>/prerequisites. Returns false, with
  * error_code and error_message set, when data_root is missing, the path is too long, or
  * some files could not be removed. On success error_message is empty unless only
- * a link was removed, in which case it tells the player where the tools remain. */
+ * a link was removed: it then tells the player where the tools remain or, for a link
+ * whose folder cannot be found (a dangling link: its drive not connected, or the folder
+ * gone), that Nakagawa could not find the build tools folder. With no download folder
+ * there is nothing to remove: it returns true with error_code TOOLS_NOT_DOWNLOADED and
+ * no message (#4798). */
 bool package_builder_remove_downloaded_tools(const char *data_root,
                                             char *error_code, size_t error_code_size,
                                             char *error_message, size_t error_message_size);

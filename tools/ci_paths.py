@@ -1818,17 +1818,12 @@ def run_tier(event_name: str, event: Mapping[str, object]) -> tuple[str, str]:
 
 
 #: Python shards for the full suite and for a change whose only build-system edit is a
-#: recipe-only Makefile edit. Each count is the fewest shards whose slowest shard plans
-#: within 5 % of the heaviest unit, test_production_smoke.TestSanitizedBringup (824.16 s by
-#: the weights in tools/ci_test_weights.json; the planner schedules that module class by
-#: class), which no shard count can plan below. Over the full suite five shards plan to
-#: 866.17-866.18 s each, 5.1 % above that class, and six plan it alone and 701.34 s for each
-#: of the others, so the full suite runs on six. The Makefile-coupled subset
+#: recipe-only Makefile edit. By the weights in tools/ci_test_weights.json the full suite's
+#: six shards plan to about 622 s each. The Makefile-coupled subset
 #: (tools/ci_test_shards.py --select makefile) is nearly the whole suite by measured weight,
-#: because most heavy modules run make; five shards plan it to 862.05-862.06 s each, 4.6 %
-#: above that class, so it runs on five. More shards than these would leave the slowest
-#: shard unchanged. tools/test_ci_test_shards.py holds both counts to that rule. The full
-#: suite's six add two jobs to a whole CI run (docs/CI.md, "Jobs per run").
+#: because most heavy modules run make, and its five plan to about 741 s each.
+#: tools/test_ci_test_shards.py holds both plans to an even spread and a longest shard of
+#: 15 minutes. The full suite's six add two jobs to a whole CI run (docs/CI.md, "Jobs per run").
 PYTHON_SHARDS_FULL = 6
 PYTHON_SHARDS_MAKEFILE = 5
 

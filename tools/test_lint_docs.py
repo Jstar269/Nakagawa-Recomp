@@ -29,6 +29,7 @@ from tools.lint_docs import (
     lint_doc_links_and_topology,
     lint_doc_truth,
     lint_docs_index_completeness,
+    lint_font_updater_limit,
     lint_hle_census_counts,
     lint_pages_url_case,
     lint_readme,
@@ -390,6 +391,51 @@ class TestPagesUrlCase(unittest.TestCase):
             errors = lint_pages_url_case(root)
             self.assertEqual(len(errors), 1)
             self.assertIn("bad.md:1:", errors[0])
+
+
+class TestPlayerGuideReview(unittest.TestCase):
+    root = pathlib.Path(__file__).resolve().parents[1]
+
+    def test_first_game_names_the_settings_button(self) -> None:
+        guide = (self.root / "docs/FIRST_GAME.md").read_text(encoding="utf-8")
+        text = (self.root / "src/ui/nk_ui_text.h").read_text(encoding="utf-8")
+        label = re.search(r'^#define NK_UI_EN_SETTINGS_ONLINE_AND_DEVELOPER "([^"]+)"', text, re.M)
+        assert label is not None
+        self.assertIn(f"**{label[1]}**, and choose **Nickname**", guide)
+
+    def test_first_game_distinguishes_release_and_main_cancellation(self) -> None:
+        guide = (self.root / "docs/FIRST_GAME.md").read_text(encoding="utf-8")
+        cancel = next(p for p in guide.split("\n\n") if p.startswith("While a build runs"))
+        self.assertRegex(" ".join(cancel.split()), r"In the v0\.0\.4 ZIP, .*cancels immediately")
+        self.assertRegex(" ".join(cancel.split()), r"On main, .*\*\*Cancel the build\?\*\*.*\*\*Keep building\*\*")
+
+    def test_first_game_retries_only_a_failed_update_check(self) -> None:
+        guide = (self.root / "docs/FIRST_GAME.md").read_text(encoding="utf-8")
+        updates = " ".join(guide.split("Wait for the result.", 1)[1].split("The steps in full:", 1)[0].split())
+        self.assertIn("If the check failed, choose **Check again** to retry.", updates)
+        self.assertIn("the card says **You have the newest version.**, stop here", updates)
+
+    def test_design_names_the_menu_sounds_setting(self) -> None:
+        guide = (self.root / "docs/PLAYER_UI_DESIGN.md").read_text(encoding="utf-8")
+        text = (self.root / "src/ui/nk_ui_text.h").read_text(encoding="utf-8")
+        label = re.search(r'^#define NK_UI_EN_SETTINGS_MENU_SOUNDS "([^"]+)"', text, re.M)
+        assert label is not None
+        self.assertIn(f"**{label[1]}** (`ui_sounds`) and **Launcher music**", guide)
+
+    def test_design_documents_minimum_and_resume_sizes(self) -> None:
+        guide = " ".join((self.root / "docs/PLAYER_UI_DESIGN.md").read_text(encoding="utf-8").split())
+        self.assertIn("main actions are at least 44 px", guide)
+        self.assertIn("RESUME is 52 px in the full menu and 44 px in the compact menu", guide)
+
+
+class TestDiscordSetupGuide(unittest.TestCase):
+    root = pathlib.Path(__file__).resolve().parents[1]
+
+    def test_setup_documents_discord_switch_with_stored_on(self) -> None:
+        guide = (self.root / "docs/SETUP.md").read_text(encoding="utf-8")
+        discord = next(p for p in guide.split("\n\n") if "Discord application ID" in p)
+        paragraph = " ".join(discord.split())
+        self.assertRegex(paragraph, r"Linux and macOS .*stored setting is On.*turned off")
 
 
 class TestDocTruthInvariants(unittest.TestCase):
@@ -2040,6 +2086,45 @@ class RecompListingMetadataTests(unittest.TestCase):
         self.assertIn("no game data", notes)
 
 
+class TestFontUpdaterLimit(unittest.TestCase):
+    """#5340: the newest updater the font reader takes is stated where a player looks."""
+
+    HEADER = "src/core/nk_psp_psar_fonts.h"
+    DOCS = ("docs/SETUP.md", "docs/FAILURE_CODES.md")
+
+    def lint_with(self, changed: str, old: str, new: str) -> list[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            for rel in (self.HEADER, *self.DOCS):
+                text = (ROOT / rel).read_text(encoding="utf-8")
+                if rel == changed:
+                    self.assertIn(old, text)
+                    text = text.replace(old, new)
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_text(text, encoding="utf-8")
+            return lint_font_updater_limit(root)
+
+    def test_the_repository_states_the_limit(self) -> None:
+        self.assertEqual(lint_font_updater_limit(ROOT), [])
+
+    def test_a_changed_limit_or_doc_is_reported(self) -> None:
+        moved = self.lint_with(self.HEADER, '"3.52"', '"3.80"')
+        self.assertEqual([error.split(":", 1)[0] for error in moved], list(self.DOCS))
+        for rel in self.DOCS:
+            with self.subTest(doc=rel):
+                errors = self.lint_with(rel, "updaters up to version 3.52", "updaters")
+                self.assertEqual([error.split(":", 1)[0] for error in errors], [rel])
+        # Said elsewhere in the guide, it no longer covers the section that needs it.
+        moved = self.lint_with("docs/SETUP.md", "\n### Your own firmware\n",
+                               "\n### Your own firmware\n\n### Another section\n")
+        self.assertEqual([error.split(":", 1)[0] for error in moved], ["docs/SETUP.md"])
+        self.assertEqual(len(self.lint_with(self.HEADER, "NK_PSAR_FONT_LAST_VERSION", "RENAMED")), 1)
+
+    def test_the_full_lint_runs_the_check(self) -> None:
+        with patch.object(lint_docs, "lint_font_updater_limit", return_value=["font limit"]):
+            self.assertIn("font limit", run_all_doc_lints(ROOT))
+
+
 class TestPlayerExitCodeGuide(unittest.TestCase):
     def test_the_setup_guide_lists_the_exit_code_table_in_main_c(self) -> None:
         """src/player/main.c's k_player_exit_codes is the one table (--help prints it; the
@@ -2084,16 +2169,42 @@ class TestAccessibilityInputGuide(unittest.TestCase):
             self.guide_input,
         )
 
-    def test_arrow_and_dpad_restore_focus_after_touch(self) -> None:
+    def test_any_key_pad_button_or_click_restores_focus_after_touch(self) -> None:
         for direction in ("UP", "DOWN", "LEFT", "RIGHT"):
             for key in (f"SDLK_{direction}", f"SDL_GAMEPAD_BUTTON_DPAD_{direction}"):
                 self.assertIn(f"case {key}: button = NK_UI_BTN_{direction};", self.sdl_input)
         state = (ROOT / "src/ui/nk_ui_input.c").read_text(encoding="utf-8")
         note_device = state.split("static size_t nk_ui_input_note_device", 1)[1].split("\n}", 1)[0]
         self.assertIn("input->touch = false;", note_device)
+        host_press = state.split("size_t nk_ui_input_host_press(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("return nk_ui_input_note_device(", host_press)
+
+        # Every key but the system's Back, and every pad button: no list of keys or buttons (#4629).
+        sdl_press = self.sdl_input.rsplit("size_t nk_ui_sdl_input_host_press(", 1)[1].split("\n}", 1)[0]
+        self.assertRegex(sdl_press,
+                         r"if \(event->type == SDL_EVENT_KEY_DOWN && !event->key\.repeat &&\s+"
+                         r"event->key\.key != SDLK_AC_BACK && event->key\.scancode != SDL_SCANCODE_AC_BACK\) \{"
+                         r"\s+return nk_ui_input_host_press\(")
+        self.assertRegex(sdl_press,
+                         r"if \(event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN\) \{"
+                         r"\s+return nk_ui_input_host_press\(")
+
+        # The launcher notes the press before it answers any event itself, except in the two text editors.
+        dispatch = self.launcher.split("static bool player_dispatch_ui_event(", 1)[1].split("\n}", 1)[0]
+        self.assertRegex(dispatch.split("switch (event->type)", 1)[0].split("player_ui_nk_take_secret(", 1)[0],
+                         r"if \(use_next_ui && !player_ui_nk_find_open\(next_ui\) && "
+                         r"!player_ui_nk_nickname_open\(next_ui\)\) \{"
+                         r"\s+player_ui_nk_note_host_press\(next_ui, event\);")
+
+        # A click ends touch; a tap starts it.
+        for source, touch in (("pointer", "false"), ("touch", "true")):
+            body = state.split(f"size_t nk_ui_input_{source}(", 1)[1].split("\n}", 1)[0]
+            self.assertIn(f"nk_ui_input_pointer_from(input, x, y, down, {touch}, out, cap)", body)
+
         self.assertIn("After a tap, the launcher hides the focus ring", self.guide_input)
-        self.assertIn("Press an arrow key on its own or a direction on the D-pad to show the ring again.",
-                      self.guide_input)
+        self.assertIn("The next key or controller press, or a click, shows the ring again.", self.guide_input)
+        self.assertIn("Letters typed into the find box or the nickname editor keep the touch prompts, as does the "
+                      "system Back action, such as Android's Back button.", self.guide_input)
 
     def test_controller_developer_log_shortcut(self) -> None:
         self.assertRegex(self.launcher,

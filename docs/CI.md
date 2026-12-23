@@ -93,7 +93,7 @@ The jobs:
 | `c_coverage` ("C coverage (informational)") | not present | 1 job, added later, on the nightly schedule and a manual run only (not required, a hosted runner; [Coverage](#coverage)) |
 | `coverage_upload` ("Upload coverage to Codecov (informational)") | not present | 1 job, added later, about a minute after `python_tools` (and `c_coverage`) end: the only job with `id-token: write`, it runs no candidate byte (not required, a hosted runner; [Coverage](#coverage)) |
 | `native_tools` | 3 parts, 7.9-9.2 min | 5 parts since #3166 ([Native gates in parallel parts](#native-gates-in-parallel-parts)): `core`, `translation`, `gpu`, `player`, `routes`, medians 7.0-15.1 min over 12 successful full runs (measured 2026-11-27 to 2026-11-28: core 15.1, translation 9.1, gpu 12.9, player 12.3, routes 7.0), against 6.4-12.9 expected from the step medians |
-| `python_tools` | 6 shards, 4.2-18.2 min | 6 shards since #3166, `test_production_smoke` planned class by class: its `TestSanitizedBringup` class alone, 824.16 s (about 13.7 min), and five planned to 701.34 s (about 11.7 min) each (expected; no hosted run has measured this layout yet). Before #3166, 4 shards of whole modules: `test_production_smoke` alone, planned at about 16 min, and three planned at about 14 min; medians 16.4-19.7 min a shard over 50 successful full runs (measured 2026-11-26 to 2026-11-28: the `test_production_smoke` shard 18.5, the others 16.4, 19.7 and 18.4) |
+| `python_tools` | 6 shards, 4.2-18.2 min | 6 shards since #3166, `test_production_smoke` planned class by class. With the weights of 2026-12-21 each plans to 622 s (about 10.4 min; expected, no hosted run has measured this plan yet). With the weights before those, shard 0 took 0.7-0.9 min and the slowest shard 11.5-19.8 min in three full runs. Before #3166, 4 shards of whole modules: `test_production_smoke` alone, planned at about 16 min, and three planned at about 14 min; medians 16.4-19.7 min a shard over 50 successful full runs (measured 2026-11-26 to 2026-11-28: the `test_production_smoke` shard 18.5, the others 16.4, 19.7 and 18.4) |
 | `windows_runtime` | 6 parts, 4.2-9.7 min (4.5-12.0 in run 42258417250) | 6 groups of parts since #3166, medians 8.9-13.3 min over 21 completed full runs (measured 2026-11-27 to 2026-11-28: smoke-ladder-fuzz 10.9, player 10.0, homebrew 10.2, routes 13.3, cosim 8.9, selftests 11.3), against 9.3-13.6 expected (smoke-ladder-fuzz 13.1, player 10.1, homebrew 10.5, cosim 9.3, selftests 12.4, each the sum of its steps' medians, about half a minute under a whole job; routes at its measured 13.6). Before #3166, 4 groups, 8.1-13.9 min in run 43055225113 (smoke 8.1, routes 13.9, selftests 9.3, ladder-fuzz 9.7), medians 7.3-25.0 min over the 20 full runs of 2026-11-25 to 2026-11-26 (smoke 25.0, selftests 20.1, routes 13.6, ladder-fuzz 7.3) |
 | `windows_installer` | — | 1 `windows-2025` job on installer and Windows-runtime routes; reuses the Windows player package artifact |
 | `android_build` ("Android launcher build") | not present | 1 job, added later |
@@ -134,8 +134,7 @@ The jobs:
   for the two homebrew programs, 3 seconds locally in WSL).
 - **Python.** Six shards over the full suite, and five over the Makefile-coupled subset
   (see [Python test sharding](#python-test-sharding)). `test_production_smoke` is planned class
-  by class; its `TestSanitizedBringup` class alone takes about 14 minutes (824.16 s) and has a
-  shard to itself, so a seventh shard would not shorten the job. Before #3166 the units were
+  by class. Before #3166 the units were
   whole modules on four shards, and over 50 successful full runs (2026-11-26 to 2026-11-28) the
   `test_production_smoke` shard's median was 18.5 minutes and another shard's 19.7: the planned
   weights no longer balanced the shards.
@@ -197,10 +196,9 @@ The jobs:
   own command (`python -m tools.nk_core.prereq_fetcher --bundle-dest`, as in
   [`PREVIEW_RELEASE.md`](PREVIEW_RELEASE.md)), from an Actions cache of the downloaded archives
   keyed by `assets/prereq_manifest.json`; staging checks each archive's pinned size and SHA-256
-  before use. A cache miss downloads about 290 MB: the binaries from `repo.msys2.org` and
-  `www.python.org`, and the sources whose licence files the bundle copies from `repo.msys2.org`,
-  `github.com` (whose downloads redirect to `release-assets.githubusercontent.com` or
-  `codeload.github.com`), `sourceware.org` and `www.bytereef.org`. It then runs
+  before use. A cache miss downloads about 330 MB: the binaries from `repo.msys2.org` and
+  `www.python.org`, and the sources whose licence files the bundle copies from `www.python.org`,
+  `repo.msys2.org` and `github.com` (whose downloads redirect to `codeload.github.com`). It then runs
   `TestPlayerPackageRoute.test_release_zip_builds_a_title_with_only_its_own_prereqs`
   (`tools/test_player_package_route.py`) with `NK_RELEASE_PREREQS_REQUIRED=1`: `bin/`, `source/` and
   that `prereqs/` side by side, checked first by `release_layout_problems`, and the player's BUILD
@@ -513,6 +511,13 @@ Clang/libFuzzer build is defined by `.clusterfuzzlite/Dockerfile` and
 at 60 seconds with a 4 KiB maximum input. The target does not use title files,
 retail inputs, or hardware.
 
+A hang fails the check in minutes: `Build fuzzers` (normally about one minute) stops at 6
+minutes, the fuzzing step (a little over five minutes on the nightly run) at 8, and the whole job
+at 16. The build sets the action's `keep-unaffected-fuzz-targets` input. Without it, a pull request
+run searches the repository's artifacts for a coverage report to decide which fuzz targets to
+drop, and that search hung for up to 19 minutes (#5444). The project uploads no coverage report
+and has one target, so the search had nothing to decide.
+
 ### Project website (GitHub Pages)
 
 `.github/workflows/pages.yml` publishes the project website,
@@ -617,8 +622,8 @@ gate runs in exactly one part with the command it had in the serial job:
   six passing pixel cases per API and a bare unittest `OK`. A missing context, a different
   renderer or any unittest skip fails this part and therefore `CI required`.
   It reproduces the embedded
-  SPIR-V byte for byte with the pinned compilers: the FSR 3 sets with the DXC release and the
-  GPU backend's and player UI's GLSL sets with the Vulkan SDK 1.4.363.0 glslc
+  SPIR-V byte for byte with the pinned compilers: the FSR 3 sets with DXC v1.10.2611 and the
+  GPU backend's and player UI's GLSL sets with the Vulkan SDK 1.4.370.0 glslc
   (`tools/shader_embed.py`, `DXC_RELEASE` and `GLSLC_RELEASE`). Each archive is checked against
   the SHA-256 written in the workflow before it is unpacked, and a SKIP (any other compiler)
   fails the step. The nightly schedule also
@@ -636,7 +641,8 @@ gate runs in exactly one part with the command it had in the serial job:
 
 The `routes` part builds the pinned PSPSDK `gu-cube` sample offline and runs it through a fresh
 native player profile under Xvfb and lavapipe. It checks the refused filename, package validation,
-120 accepted presents and changing cube pixels. The environment requires the test to run.
+120 accepted presents, changing cube pixels, and a scripted pause: the guest's clock stops, the
+pause menu is drawn, and the guest's frames continue after it. The environment requires the test to run.
 [Homebrew corpus](COMPATIBILITY.md#homebrew-corpus) gives the local command.
 The same part runs the profile-zero production route (`make profile-zero-e2e` with
 `NK_PROFILE_ZERO_REQUIRED=1`). Both build their own player and guest under a scratch build root,
@@ -766,6 +772,19 @@ until the runner is discarded: each pool runner is a container that takes one jo
 never reach the pool's image or the next job, and every job repeats the fetch until the
 image carries the package.
 
+The four jobs with the native package list (`quick_c_compile`, `quick_player_ui`, `native_tools`
+and `c_coverage`) restore the downloaded `.deb` files from the Actions cache, so a slow mirror
+matters less. "Key the native apt packages" holds the list and hashes it into the key. Only a run
+of `main` on `main` saves an entry (`save_compiler_cache`, the decision the
+[Windows compiler cache](#cost-and-caching-rules) uses), in `native_tools`' `core` part: GitHub lets
+every pull request read the entries of `main`, but no pull request read another's. It saves only on a
+GitHub-hosted runner, as the nightly run's always is: the image of the
+[self-hosted pool](#self-hosted-linux-runners) already has the packages, so a run there downloads few
+or none and would save a smaller set. The save first
+removes the archives of packages that are not installed at that version, and its key adds a hash of
+the file names left, so an updated package makes a new entry and an unchanged set saves nothing.
+`NativeCacheKeyTests` in `tools/test_public_ci_wiring.py` pins these rules and the SDL3 and SDL3_ttf keys.
+
 `tools/test_public_ci_wiring.py` (`AptInstallHelperTests`) runs the helper against stubs. It
 fails if a step of any workflow or action runs `apt-get` (or `apt install` or `apt update`) itself, if
 a workflow's copy of the helper or the mirror list is not `ci.yml`'s byte for byte, if a failing source
@@ -778,7 +797,7 @@ as a flag or setting, a `trusted` source option with any value, or an `AllowInse
 ### Android launcher build
 
 The `android_build` job (#360) runs whenever the native gates do (`run_native`), beside
-them, and `CI required` reads its result (`ANDROID_RESULT`). On `ubuntu-24.04` it installs
+them, and `CI required` reads its result (`ANDROID_RESULT`). On `ubuntu-26.04` it installs
 the SDK platform, build-tools, NDK and CMake versions that `android/app/build.gradle.kts`
 names, downloads the Gradle distribution named in
 `android/gradle/wrapper/gradle-wrapper.properties` and checks it against that file's
@@ -878,7 +897,7 @@ self-tests, registered NIDs and the reviewed allowlist in that file (one entry p
 with its reason). A fix for one game goes in its title config, not the core. Markdown linting is separate from the native and Windows jobs. Those jobs remain
 synthetic/public-input gates; no private game input is put in Actions.
 
-The shared pre-commit hooks include `mypy-tools`, which requires mypy 2.4.1 and checks the clean
+The shared pre-commit hooks include `mypy-tools`, which requires mypy 2.5.0 and checks the clean
 issue #1391 scope. Hygiene skips that local hook because the `python_tools` job installs
 the same version from a hash-locked requirements file, runs the clean-scope check, then runs the
 full `tools/` per-module ratchet, in its first shard only (the baseline reads the whole tree). This keeps the developer hook and hosted checks on one pin
@@ -958,18 +977,23 @@ plants a symbolic link in its place).
 The Linux job also runs `hle-title-selftest`, the same harness built under the generic and both
 fixture title configurations.
 
-By their hosted image, seven Linux jobs run on Ubuntu 26.04 (`classify`, `hygiene`, `public_export`,
-`guest_fixtures`, `linux_gcc16`, `ci_quick` and `ci_required`) and seven on Ubuntu 24.04 (`quick_checks`,
-`python_tools`, `native_tools`, `c_coverage`, `coverage_upload` and `android_build`, and `linux_arm64` on
-`ubuntu-24.04-arm`). The `native_tools` job stays on Ubuntu 24.04 because its
-translation gate installs `gcc-mipsel-linux-gnu`, which is absent from the Ubuntu 26.04 package
-archive ([Ubuntu 24.04 package](https://packages.ubuntu.com/noble/gcc-mipsel-linux-gnu)). It builds
+Hosted Linux jobs use Ubuntu 26.04, with an Ubuntu 24.04 cohort for the translation gate and
+its companion checks. The `native_tools` translation gate installs `gcc-mipsel-linux-gnu`, which is
+absent from the Ubuntu 26.04 package archive
+([Ubuntu 24.04 package](https://packages.ubuntu.com/noble/gcc-mipsel-linux-gnu)).
+`quick_c_compile`, `quick_player_ui` and `c_coverage` share its setup, apt archives and SDL caches.
+`quick_checks` uses the same compiler for its 32-bit format check as the full gate. The Linux
+release bundle build and startup check in the provenance workflow use Ubuntu 24.04 for the glibc
+2.39 baseline. The `native_tools` job builds
 SDL3 from its pinned 3.4.22 release commit with X11, Vulkan, offscreen, desktop OpenGL and OpenGL ES enabled,
 and SDL3_ttf 3.2.2 from upstream commit
 `a1ce3670aec736ecbf0936c43f2f0cc53aa61e5b`, with vendored FreeType and HarfBuzz enabled.
 The SDL3 and SDL3_ttf staged installs are cached under keys naming their pinned source versions
-and commits, the SDL3 pin where applicable, the gcc and cmake versions, and the workflow file
-hash. A cache hit skips the build while the pkg-config and runtime feature checks still run. The
+and commits, the SDL3 pin where applicable, the gcc and cmake versions, and a hash of the whole build
+recipe, so an edit elsewhere in the workflow keeps them. Each key step writes the recipe as a script
+and hashes it, and the build step only runs that script. The SDL3 hash also covers the names of the
+Ubuntu packages the job asks for, not their versions: raise the `v2` in its key to rebuild for a newer
+`-dev` package. The SDL3_ttf hash covers the whole SDL3 key, so it changes with it. A cache hit skips the build while the pkg-config and runtime feature checks still run. The
 SDL3_ttf build asserts that CMake selected vendored FreeType and HarfBuzz; a runtime probe prints
 their versions and fails if either backend is unavailable. The job installs Mesa's Vulkan drivers, Vulkan tools,
 the Khronos validation layer, Xvfb, and the X11/XTest development libraries needed by the pinned
@@ -1202,7 +1226,7 @@ the names are the ones in the ruleset snapshot `tools/test_public_ci_wiring.py` 
 The `linux_arm64` job ("Linux arm64 canary") runs the native core suite (`native-core-tests`),
 the FPU conversion selftest (`fp-convert-selftest`), the vendored FFmpeg H.264 media selftest
 (`psmf-media-selftest` with `H264_FFMPEG=1`, plain C on every host as the Android app carries it)
-and the headless display smoke (`display-smoke-run`) on a hosted `ubuntu-24.04-arm` runner,
+and the headless display smoke (`display-smoke-run`) on a hosted `ubuntu-26.04-arm` runner,
 under the same condition as
 `native_tools` (`run_native`). It is stage 2 of
 [#3444](https://github.com/Jstar269/nakagawa-recomp/issues/3444): the AArch64 host paths, the
@@ -1216,7 +1240,7 @@ CI.
   image, and the same pinned packages, which Fedora 45's GA repository carries for aarch64 at
   the same versions. Its `--init`, `SR_SOURCE_COMMIT` and `safe.directory` steps are there for
   the reasons [GCC 16 canary](#gcc-16-canary) gives.
-- **The machine is checked.** The `runs-on: ubuntu-24.04-arm` label is what selects a native
+- **The machine is checked.** The `runs-on: ubuntu-26.04-arm` label is what selects a native
   arm64 runner. The install step first requires `uname -m` inside the container to be
   `aarch64`, so a run whose container sees x86-64 fails instead of passing for the wrong
   architecture. The check does not prove the run is native: an AArch64 process under QEMU's
@@ -1540,27 +1564,25 @@ weights when the suite's cost moves materially, or when the shards' step times d
 apart. The shard step runs `unittest -v`, and every hosted log line carries a
 timestamp, so each test's time on the hosted runner, under coverage, is the gap between
 its status line and the previous test's status line; the gaps are summed per module (per
-class for a split module). The current weights are the medians of those sums over the seven
-newest pull-request runs whose four shards all passed over the whole suite, as of 2026-11-30
-13:00 UTC (runs 46417458281, 46408568450, 46394831660, 46388791762, 46387649616, 46369792520
-and 46348225576), because one hosted runner can be half again as slow as another:
-`test_production_smoke` took 1052 to 1326 seconds across them (median 1061.5), and its
-`TestSanitizedBringup` class has a median of 824.16 seconds, the other twelve classes 237
-seconds together. A module measured below 0.01 seconds is recorded as 0.01. Those runs used
-four shards of whole modules planned from the previous weights (five landing-batch runs on
-2026-11-10), which summed to 3456 seconds while the unit medians now sum to 4331 seconds (72.2
-minutes); the plan said 971, 829, 829 and 829 seconds, and the four unit-test steps took 1060,
-999, 1147 and 1089 seconds (medians over the same seven runs). With whole modules as units, no
-shard count could plan the job below `test_production_smoke`'s own 1061.5 seconds.
+class for a split module). The current weights are the medians of those sums over three
+green landing-batch runs of the whole suite (runs 50946835550, 50837092295 and 50708886478,
+2026-12-21 01:40 to 2026-12-22 03:08 UTC), because one hosted runner can be half again as slow as
+another: the suite's units took 3093, 3765 and 4265 seconds in them. A module measured below
+0.01 seconds is recorded as 0.01. The unit medians sum to 3734 seconds (62.2 minutes).
 
-The suite now runs on six shards, and the Makefile-coupled subset on five. `--plan` gives the
-full suite `test_production_smoke.TestSanitizedBringup` alone at 824.16 seconds and five shards
-of 702.94 seconds; five shards would plan to 867.77 to 867.78 seconds each, 5.3 % above that
-class. The Makefile-coupled subset plans to 863.55 seconds on five shards, 4.8 % above
-it, and to that class alone and five shards of 698.71 to 698.72 seconds on six. These are expected times:
-no hosted run has measured this layout yet. Each count is the fewest shards whose slowest shard
-plans within 5 % of the heaviest unit, the rule `tools/test_ci_test_shards.py` holds both counts
-to; see [Jobs per run](#jobs-per-run).
+The weights before those, from 2026-11-30, gave `test_production_smoke.TestSanitizedBringup`
+824.16 seconds and so a shard of its own. The class had come down to 39 to 53 seconds, so
+shard 0 ended in about a minute while the slowest shard's tests took 690, 1044 and 1190 seconds
+in the same three runs.
+
+The suite runs on six shards, and the Makefile-coupled subset on five. `--plan` gives six shards of
+622 seconds for the full suite, and `--plan --select makefile --num-shards 5` five of 741 seconds.
+Five shards would plan the full suite to 747 seconds each. `tools/test_ci_test_shards.py` holds both
+plans to two bounds: the slowest shard plans within 5 % of the fastest, and none plans over 15
+minutes. The first fails when one unit outweighs a whole shard, as that class did: refresh the
+weights, and if the weight is right, split the module or drop a shard. The second fails when the
+suite outgrows its shards. Neither can see a weight that is wrong while the plan stays even; only
+the shards' own step times show that, so compare them when a full run's shards end far apart.
 The job limit stays at 60 minutes: on the busy self-hosted pool a step that planned to
 about 7 minutes took 17-20 minutes on 2026-11-01.
 `python tools/ci_test_shards.py --check` rejects weights for modules that no longer
@@ -1763,7 +1785,7 @@ it the coverage build. Without that build it took 6 min 15 s in run 43089041907 
 in run 43094169097. `c_coverage` took 24 min 35 s in run 43094169097:
 
 - 2 min 30 s of setup, 2 min 3 s of it rebuilding SDL3 and SDL3_ttf, because a changed
-  workflow file misses their cache;
+  workflow file missed their cache until #5445;
 - 21 min 32 s measuring (native core suite 6 min 36 s, GPU self-tests 7 min 3 s);
 - 16 s for gcov collection and 14 s for the upload.
 
@@ -1774,7 +1796,7 @@ Both reports are uploaded by `coverage_upload`, a short job of its own, with
 authenticated with that job's OIDC identity (`use_oidc: true`). `coverage_upload` is the only job
 that declares `id-token: write` beside `contents: read`, and no byte of the candidate may run in
 it. Its steps are the pinned checkout, artifact download and Codecov actions, with no `run` step,
-on a hosted `ubuntu-24.04` runner:
+on a hosted `ubuntu-26.04` runner:
 
 - The checkout goes into `commit-files/` only so the uploader can list the commit's files for
   Codecov's path fixing (`root_dir`). The Codecov steps run in the workspace root, which holds
@@ -1909,6 +1931,7 @@ and guest fixture jobs (the second builds the fixtures it downloads), cancels su
 `main` never cancel each other: each push, schedule, manual run and merge group is its own
 concurrency group), and avoids repeating the full matrix on
 ordinary main pushes. Besides dependency and tool caches (pip, the SDL3 installs, the
+[native apt archives](#ubuntu-packages-and-mirror-outages) and the
 [Android job's Gradle dependency store](#android-launcher-build), which is saved under the same
 main-only rule, and the release prerequisites route's pinned archives, keyed by
 `assets/prereq_manifest.json` and each checked against its pinned size and SHA-256 before use),
@@ -2746,11 +2769,11 @@ hosted images, exactly as before.
 
 **What runs there.** The classifier's `linux_runner` and `linux_runner_2604` outputs
 (`tools/ci_paths.py`) name the runner for these Linux jobs of CI: the native and translation gates and
-the Python shards (hosted fallback `ubuntu-24.04`), and hygiene with its Markdown and main smoke steps,
-the export audit, the guest fixture builds, and `CI required` (hosted fallback
-`ubuntu-26.04`; the
-pool's image is Ubuntu 24.04 for all of them). `classify`, which decides, runs before there is an
-output to read, so it takes the pool by a narrower rule of its own, for a landing batch only
+the Python shards, hygiene with its Markdown and main smoke steps, the export audit, the guest
+fixture builds, and `CI required`. The native and translation gates use the `ubuntu-24.04` hosted
+fallback. The other pool-routed jobs use `ubuntu-26.04` when hosted. The pool's image is Ubuntu
+24.04 for all of them. `classify`, which decides, runs before there is an output to read, so it takes
+the pool by a narrower rule of its own, for a landing batch only
 ([below](#the-first-job-of-a-landing-batch)), and `ubuntu-26.04` on every other run. The other
 Linux jobs never read the outputs and stay on
 their fixed hosted images: the quick checks (`quick_checks`, `quick_c_compile`, `quick_python`,
