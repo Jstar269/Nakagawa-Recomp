@@ -8888,6 +8888,7 @@ static int coherence_run_tnl_parity(void) {
                     s_batch[s_nbatch - 1u].ordered ? "requires" : "does not require");
             ok = 0;
         }
+        batches_reset();   /* never submitted: it names T&L vertices nothing staged */
     }
     *s_ge = saved;
     coherence_reset_targets();
