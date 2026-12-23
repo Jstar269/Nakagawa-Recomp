@@ -50,6 +50,9 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SHARED_KEYBOARD_PASTE_NOTHING "Nothing was pasted: the clipboard holds no text this box can take."
 #define NK_UI_EN_SHARED_KEYBOARD_CANCEL "Cancel"
 #define NK_UI_EN_SHARED_KEYBOARD_DONE "Done"
+/* What a screen reader says for the - and + buttons, after the setting and its value. */
+#define NK_UI_EN_SHARED_ACCESS_DECREASE "Decrease"
+#define NK_UI_EN_SHARED_ACCESS_INCREASE "Increase"
 #define NK_UI_EN_SHARED_ABOUT_BUILD_DATE "%02lld-%02lld-%04lld"
 #define NK_UI_EN_SHARED_ABOUT_VERSION_DATE "v%s (%s)"
 #define NK_UI_EN_SHARED_ABOUT_VERSION_DEV "v%s (dev build)"

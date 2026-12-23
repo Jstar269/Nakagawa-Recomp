@@ -66,6 +66,7 @@ NK_UI_PLAYER_TITLE_SRCS := \
 
 NK_UI_PLAYER_C5_SRCS := \
 	src/player/ui/player_ui_nk.c \
+	src/player/ui/player_ui_access.c \
 	src/player/ui/ui_router.c \
 	src/player/ui/scr_library.c \
 	$(NK_UI_PLAYER_TITLE_SRCS)

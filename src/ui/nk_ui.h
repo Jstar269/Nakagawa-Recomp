@@ -661,6 +661,49 @@ bool nk_ui_scroll_settled(const NkUi *ui);
 void nk_ui_focus(NkUi *ui, NkUiId id);
 size_t nk_ui_dump(const NkUi *ui, char *out, size_t cap);
 
+/* ---- What a screen reader is told (#2748) -------------------------------------
+   The launcher's last frame as a list, in the order it was drawn: every control that takes
+   focus, and the text around them. A host gives it to the system's screen reader (the
+   player's is src/player/ui/player_ui_access.c); a test reads it without one. The words come
+   from the calls that draw the page. An overlay host keeps no list. */
+typedef enum {
+    NK_UI_ACCESS_TEXT = 0,  /* text outside any control: never focused */
+    NK_UI_ACCESS_BUTTON,
+    NK_UI_ACCESS_SWITCH,
+    NK_UI_ACCESS_TAB
+} NkUiAccessRole;
+
+typedef struct {
+    NkUiId id;
+    NkUiAccessRole role;
+    bool enabled;
+    bool on;        /* a switch that is on, or the tab whose page shows */
+    NkUiRect rect;  /* the part its scroll container shows, in logical px (a text's is the box
+                       it stands in); 0 wide and high when none of it shows */
+} NkUiAccessItem;
+
+/* A control is read with the text drawn in it, part by part. Where that is not enough (its
+   name stands beside it, is cut to fit, or is a mark such as "-"), the screen gives the words
+   after drawing it: set replaces them all, add puts one more part after them. Words for a
+   control this frame did not register, and empty ones, are ignored. */
+void nk_ui_access_set(NkUi *ui, NkUiId id, const char *words);
+void nk_ui_access_add(NkUi *ui, NkUiId id, const char *words);
+/* Control `id` is a switch, or a tab, in this state. nk_ui_toggle_content and
+   nk_ui_section_tabs say so themselves. */
+void nk_ui_access_switch(NkUi *ui, NkUiId id, bool on);
+void nk_ui_access_tab(NkUi *ui, NkUiId id, bool shown);
+
+/* The list, read between frames (while a frame is open it is empty). nk_ui_access_item is
+   false past its end. nk_ui_access_words writes an item's parts joined by ", ", a line break
+   in them as a space, cut before a whole character when cap is too small; it returns the
+   length the whole text has. */
+size_t nk_ui_access_count(const NkUi *ui);
+bool nk_ui_access_item(const NkUi *ui, size_t index, NkUiAccessItem *out);
+size_t nk_ui_access_words(const NkUi *ui, size_t index, char *out, size_t cap);
+/* Focuses control `id` for a screen reader and, with `press`, activates it in the next frame,
+   as its key would. False, and nothing is done, for a control that is gone or disabled. */
+bool nk_ui_access_focus(NkUi *ui, NkUiId id, bool press);
+
 #ifdef __cplusplus
 }
 #endif

@@ -105,6 +105,26 @@ typedef struct NkUiTextBlock {
     char bytes[];
 } NkUiTextBlock;
 
+/* One item of the list for a screen reader, and one part of an item's words: `next` is the
+   next part's index plus 1, 0 after the last. */
+typedef struct {
+    NkUiId id;
+    NkUiAccessRole role;
+    bool enabled;
+    bool on;
+    bool part;          /* a pointer target inside a control: not in the list */
+    bool named;         /* the screen gave the words: drawn text adds none */
+    NkUiId box;         /* the element whose place is the item's */
+    NkUiId scroller;    /* the scroll container that cuts it, or 0 */
+    size_t first;
+    size_t last;
+} NkUiAccessEntry;
+
+typedef struct {
+    const char *text;
+    size_t next;
+} NkUiAccessWords;
+
 /* nk_ui's own errors, reported through NkUiConfig.report_error beside Clay's
    (nk_ui_clay_report_own takes bits 20 to 28: bit 29 is the layout's
    text-style table, 30 and 31 its draw errors). */
@@ -242,6 +262,16 @@ struct NkUi {
     bool tapped_back;
     void *screen_cache;
     void (*screen_cache_destroy)(void *cache);
+    /* What the frame's list for a screen reader holds (nk_ui_access_item). The words are in
+       the frame's text storage, so the list lives as long as the draw list does. */
+    NkUiAccessEntry *access;
+    size_t access_count;
+    size_t access_cap;
+    NkUiAccessWords *access_words;
+    size_t access_words_count;
+    size_t access_words_cap;
+    size_t access_stack[64];    /* per open container: the control it is in or is, plus 1 */
+    bool access_quiet;          /* the text drawn now only repeats a control's state */
 };
 
 void *nk_ui_clay_create(size_t arena_bytes, float width, float height,
@@ -611,6 +641,8 @@ void nk_ui_destroy(NkUi *ui) {
     nk_ui_clay_destroy(ui->clay);
     nk_ui_focus_graph_destroy(ui->focus_graph);
     nk_ui_draw_buffer_destroy(&ui->draw);
+    free(ui->access);
+    free(ui->access_words);
     while (ui->text_blocks != NULL) {
         NkUiTextBlock *next = ui->text_blocks->next;
         free(ui->text_blocks);
@@ -875,6 +907,9 @@ void nk_ui_begin(NkUi *ui, double now_s) {
     ui->modal_declared = false;
     ui->overlays_lost = false;
     ui->overlay_count = 0u;
+    ui->access_count = 0u;
+    ui->access_words_count = 0u;
+    ui->access_quiet = false;
     {
         NkUiTextBlock *block;
         for (block = ui->text_blocks; block != NULL; block = block->next) {
@@ -886,6 +921,90 @@ void nk_ui_begin(NkUi *ui, double now_s) {
     if (!ui->frame_open) {
         ui->frame_ok = false;
     }
+}
+
+/* The index plus 1 of control `id` in the frame's list for a screen reader, 0 for none. The
+   last one registered is nearly always the one asked for. */
+static size_t nk_ui_access_find(const NkUi *ui, NkUiId id) {
+    size_t i = ui->access_count;
+    while (i > 0u && (ui->access[i - 1u].role == NK_UI_ACCESS_TEXT || ui->access[i - 1u].id != id)) {
+        --i;
+    }
+    return i;
+}
+
+/* A new item at the end of the list, or NULL: an overlay host keeps none, and a frame with
+   no memory left for it fails as one with none left for its text does. */
+static NkUiAccessEntry *nk_ui_access_new(NkUi *ui, NkUiId id, NkUiAccessRole role) {
+    NkUiAccessEntry *entry;
+    if (ui->host != NK_UI_HOST_LAUNCHER || !ui->frame_open) {
+        return NULL;
+    }
+    if (ui->access_count == ui->access_cap) {
+        size_t cap = ui->access_cap != 0u ? ui->access_cap * 2u : 64u;
+        NkUiAccessEntry *grown = (NkUiAccessEntry *)realloc(ui->access, cap * sizeof(*grown));
+        if (grown == NULL) {
+            nk_ui_fail(ui, NK_UI_ERROR_FRAME_TEXT, "FRAME_TEXT_FULL",
+                       "No memory was left for the frame's text.");
+            return NULL;
+        }
+        ui->access = grown;
+        ui->access_cap = cap;
+    }
+    entry = &ui->access[ui->access_count++];
+    memset(entry, 0, sizeof(*entry));
+    entry->id = id;
+    entry->role = role;
+    entry->box = id;
+    entry->scroller = ui->open_scroller;
+    return entry;
+}
+
+/* Adds one part, already in the frame's text storage, to an item's words. */
+static void nk_ui_access_append(NkUi *ui, NkUiAccessEntry *entry, const char *stored) {
+    if (stored[0] == '\0') {
+        return;
+    }
+    if (ui->access_words_count == ui->access_words_cap) {
+        size_t cap = ui->access_words_cap != 0u ? ui->access_words_cap * 2u : 128u;
+        NkUiAccessWords *grown =
+            (NkUiAccessWords *)realloc(ui->access_words, cap * sizeof(*grown));
+        if (grown == NULL) {
+            nk_ui_fail(ui, NK_UI_ERROR_FRAME_TEXT, "FRAME_TEXT_FULL",
+                       "No memory was left for the frame's text.");
+            return;
+        }
+        ui->access_words = grown;
+        ui->access_words_cap = cap;
+    }
+    ui->access_words[ui->access_words_count].text = stored;
+    ui->access_words[ui->access_words_count].next = 0u;
+    ++ui->access_words_count;
+    if (entry->last != 0u) {
+        ui->access_words[entry->last - 1u].next = ui->access_words_count;
+    } else {
+        entry->first = ui->access_words_count;
+    }
+    entry->last = ui->access_words_count;
+}
+
+/* Text the page draws: the open control's words, or an item of its own. */
+static void nk_ui_access_drawn(NkUi *ui, NkUiId id, const char *stored) {
+    size_t control = ui->container_depth > 0u ? ui->access_stack[ui->container_depth - 1u] : 0u;
+    NkUiAccessEntry *entry;
+    if (ui->access_quiet || stored[0] == '\0') {
+        return;
+    }
+    if (control != 0u) {
+        entry = &ui->access[control - 1u];
+        if (entry->named) return;
+    } else {
+        entry = nk_ui_access_new(ui, id, NK_UI_ACCESS_TEXT);
+        if (entry == NULL) return;
+        entry->enabled = true;
+        entry->box = ui->container_depth > 0u ? ui->container_ids[ui->container_depth - 1u] : 0u;
+    }
+    nk_ui_access_append(ui, entry, stored);
 }
 
 /* A scroll container joins the focus graph, so focus moving to a control
@@ -925,6 +1044,12 @@ static bool nk_ui_open(NkUi *ui, NkUiId id, const NkUiLayout *layout, const NkUi
     }
     ui->scroller_stack[ui->container_depth] = ui->open_scroller;
     ui->container_ids[ui->container_depth] = id;
+    {
+        size_t control = nk_ui_access_find(ui, id);
+        ui->access_stack[ui->container_depth] =
+            control != 0u || ui->container_depth == 0u
+                ? control : ui->access_stack[ui->container_depth - 1u];
+    }
     if (layout->scroll) {
         if (ui->scroll_count == NK_UI_SCROLL_MAX) {
             nk_ui_fail(ui, NK_UI_ERROR_SCROLL_MAX, "SCROLL_CONTAINERS_EXCEEDED",
@@ -1107,6 +1232,7 @@ void nk_ui_label(NkUi *ui, NkUiId id, const char *text, int font, int size_px) {
     if (!nk_ui_clay_text(ui->clay, id, text, length, font, size_px, ui->text_color)) {
         ui->frame_ok = false;
     }
+    nk_ui_access_drawn(ui, id, text);
 }
 
 /* Whether text lies in this frame's text storage (and so has had the display
@@ -1738,6 +1864,7 @@ void nk_ui_text(NkUi *ui, NkUiId id, const char *text, const NkUiTextStyle *styl
     if (!nk_ui_clay_text_styled(ui->clay, id, stored, strlen(stored), &resolved)) {
         ui->frame_ok = false;
     }
+    nk_ui_access_drawn(ui, id, stored);
 }
 
 void nk_ui_spacer(NkUi *ui, NkUiId id, NkUiSizing width, NkUiSizing height) {
@@ -2040,11 +2167,16 @@ void nk_ui_toggle_content(NkUi *ui, NkUiId id, const char *label, bool on, bool 
     group.gap = NK_UI_SPACE_2;
     track.width = (NkUiSizing){NK_UI_SIZE_FIXED, NK_UI_TOGGLE_WIDTH, 0.0f, 0.0f};
     track.height = (NkUiSizing){NK_UI_SIZE_FIXED, NK_UI_TOGGLE_HEIGHT, 0.0f, 0.0f};
+    nk_ui_access_switch(ui, id, on);
+    if (label != NULL) nk_ui_access_set(ui, id, label);
     if (!nk_ui_begin_container(ui, nk_ui_child_id(id, 6u), &group, NULL)) return;
+    /* ON or OFF alone is the switch's state, which a screen reader is told as such. */
+    ui->access_quiet = label == NULL;
     nk_ui_text_role(ui, id, label ? nk_ui_caps(ui, label)
                                   : on ? NK_UI_STR(OVERLAY_SETTINGS_TOGGLE_ON)
                                        : NK_UI_STR(OVERLAY_SETTINGS_TOGGLE_OFF),
                     NK_UI_TYPE_LABEL_S, disabled ? theme->dim : on ? theme->paper : theme->muted);
+    ui->access_quiet = false;
     if (nk_ui_clay_open_element(ui->clay, nk_ui_child_id(id, 4u), &track, NULL, slot)) {
         nk_ui_clay_close_container(ui->clay);
     } else {
@@ -2720,7 +2852,13 @@ void nk_ui_register_button_between(NkUi *ui, NkUiId id, uint32_t flags, NkUiId u
     entry.down = down;
     entry.left = 0u;
     entry.right = 0u;
-    (void)nk_ui_focus_register(ui->focus_graph, &entry);
+    if (nk_ui_focus_register(ui->focus_graph, &entry)) {
+        NkUiAccessEntry *access = nk_ui_access_new(ui, id, NK_UI_ACCESS_BUTTON);
+        if (access != NULL) {
+            access->enabled = (flags & NK_UI_BUTTON_DISABLED) == 0u;
+            access->part = (flags & NK_UI_BUTTON_POINTER_ONLY) != 0u;
+        }
+    }
     /* Controls that may not take default focus, disabled ones included, do
        not use up the default. */
     if ((entry.flags & NK_UI_FOCUS_DEFAULT) != 0u) {
@@ -2790,6 +2928,138 @@ bool nk_ui_hovered(const NkUi *ui, NkUiId id) {
 
 bool nk_ui_pressed(const NkUi *ui, NkUiId id) {
     return nk_ui_hovered(ui, id) && ui->pointer_down && ui->pointer_press_id == id;
+}
+
+void nk_ui_access_add(NkUi *ui, NkUiId id, const char *words) {
+    size_t control = ui != NULL && ui->frame_open && words != NULL ? nk_ui_access_find(ui, id) : 0u;
+    if (control != 0u) {
+        const char *stored = nk_ui_frame_text(ui, words);
+        ui->access[control - 1u].named = true;
+        nk_ui_access_append(ui, &ui->access[control - 1u], stored);
+    }
+}
+
+void nk_ui_access_set(NkUi *ui, NkUiId id, const char *words) {
+    size_t control = ui != NULL && ui->frame_open && words != NULL && words[0] != '\0'
+                         ? nk_ui_access_find(ui, id) : 0u;
+    if (control != 0u) {
+        ui->access[control - 1u].first = 0u;
+        ui->access[control - 1u].last = 0u;
+        nk_ui_access_add(ui, id, words);
+    }
+}
+
+static void nk_ui_access_state(NkUi *ui, NkUiId id, NkUiAccessRole role, bool on) {
+    size_t control = ui != NULL && ui->frame_open ? nk_ui_access_find(ui, id) : 0u;
+    if (control != 0u) {
+        ui->access[control - 1u].role = role;
+        ui->access[control - 1u].on = on;
+    }
+}
+
+void nk_ui_access_switch(NkUi *ui, NkUiId id, bool on) {
+    nk_ui_access_state(ui, id, NK_UI_ACCESS_SWITCH, on);
+}
+
+void nk_ui_access_tab(NkUi *ui, NkUiId id, bool shown) {
+    nk_ui_access_state(ui, id, NK_UI_ACCESS_TAB, shown);
+}
+
+/* Item `index` as a host counts them: the parts of other controls are passed over. */
+static const NkUiAccessEntry *nk_ui_access_at(const NkUi *ui, size_t index) {
+    size_t i;
+    if (ui == NULL || ui->frame_open) {
+        return NULL;
+    }
+    for (i = 0u; i < ui->access_count; ++i) {
+        if (!ui->access[i].part && index-- == 0u) return &ui->access[i];
+    }
+    return NULL;
+}
+
+size_t nk_ui_access_count(const NkUi *ui) {
+    size_t count = 0u;
+    size_t i;
+    for (i = 0u; ui != NULL && !ui->frame_open && i < ui->access_count; ++i) {
+        if (!ui->access[i].part) ++count;
+    }
+    return count;
+}
+
+bool nk_ui_access_item(const NkUi *ui, size_t index, NkUiAccessItem *out) {
+    const NkUiAccessEntry *entry = nk_ui_access_at(ui, index);
+    NkUiRect rect = {0.0f, 0.0f, 0.0f, 0.0f};
+    NkUiRect cut = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (entry == NULL || out == NULL) {
+        return false;
+    }
+    cut.w = ui->scale.logical_w;
+    cut.h = ui->scale.logical_h;
+    if (entry->scroller != 0u) {
+        (void)nk_ui_clay_element_rect(ui->clay, entry->scroller, &cut);
+    }
+    if (nk_ui_clay_element_rect(ui->clay, entry->box, &rect)) {
+        const float right = fminf(rect.x + rect.w, cut.x + cut.w);
+        const float bottom = fminf(rect.y + rect.h, cut.y + cut.h);
+        rect.x = fmaxf(rect.x, cut.x);
+        rect.y = fmaxf(rect.y, cut.y);
+        rect.w = right - rect.x;
+        rect.h = bottom - rect.y;
+        if (!(rect.w > 0.0f && rect.h > 0.0f)) memset(&rect, 0, sizeof(rect));
+    }
+    out->id = entry->id;
+    out->role = entry->role;
+    out->enabled = entry->enabled;
+    out->on = entry->on;
+    out->rect = rect;
+    return true;
+}
+
+size_t nk_ui_access_words(const NkUi *ui, size_t index, char *out, size_t cap) {
+    const NkUiAccessEntry *entry = nk_ui_access_at(ui, index);
+    size_t used = 0u;
+    size_t at;
+    if (out != NULL && cap > 0u) out[0] = '\0';
+    for (at = entry != NULL ? entry->first : 0u; at != 0u; at = ui->access_words[at - 1u].next) {
+        const char *parts[2] = {used > 0u ? ", " : "", ui->access_words[at - 1u].text};
+        size_t p;
+        for (p = 0u; p < 2u; ++p) {
+            const char *c;
+            for (c = parts[p]; *c != '\0'; ++c, ++used) {
+                if (out != NULL && used + 1u < cap) out[used] = *c == '\n' ? ' ' : *c;
+            }
+        }
+    }
+    if (out != NULL && cap > 0u) {
+        size_t end = used < cap ? used : cap - 1u;
+        out[end] = '\0';
+        if (used >= cap) {
+            /* The cut may have split a character: drop its first bytes too. */
+            size_t lead = end;
+            while (lead > 0u && ((unsigned char)out[lead - 1u] & 0xC0u) == 0x80u) --lead;
+            if (lead > 0u && (unsigned char)out[lead - 1u] >= 0xC0u) {
+                const unsigned char first = (unsigned char)out[lead - 1u];
+                const size_t whole = first >= 0xF0u ? 4u : first >= 0xE0u ? 3u : 2u;
+                if (end - (lead - 1u) < whole) out[lead - 1u] = '\0';
+            }
+        }
+    }
+    return used;
+}
+
+bool nk_ui_access_focus(NkUi *ui, NkUiId id, bool press) {
+    NkUiEvent event;
+    if (ui == NULL || ui->frame_open || !nk_ui_focus_set(ui->focus_graph, id)) {
+        return false;
+    }
+    nk_ui_focus(ui, id);
+    if (press) {
+        memset(&event, 0, sizeof(event));
+        event.type = NK_UI_EV_ACTIVATE;
+        event.down = true;
+        nk_ui_push_event(ui, &event);
+    }
+    return true;
 }
 
 size_t nk_ui_dump(const NkUi *ui, char *out, size_t cap) {

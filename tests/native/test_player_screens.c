@@ -21,6 +21,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define COBJMACROS
+#define INITGUID
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <ole2.h>
+#include <uiautomation.h>
+#endif
 
 #if defined(NK_UI_SCREEN_CAPTURE)
 #include <SDL3/SDL.h>
@@ -19612,6 +19622,296 @@ static void test_binding_labels_fit(void) {
     k_pad_bindings_override = NULL;
 }
 
+/* The words a screen reader gets for control `id` on a page, with ", on" or ", off" after a
+   switch's and ", shown" after the tab whose page it is. "" when the page has no such control. */
+static const char *access_says(FlowCase which, NkUiId id) {
+    static char words[512];
+    NkUi *ui = NULL;
+    NkUiAccessItem item;
+    words[0] = '\0';
+    if (flow_case_layout(which, 1280, 800, &ui) != NULL) {
+        for (size_t i = 0u; nk_ui_access_item(ui, i, &item); ++i) {
+            if (item.role == NK_UI_ACCESS_TEXT || item.id != id) continue;
+            size_t used = nk_ui_access_words(ui, i, words, sizeof(words));
+            if (used >= sizeof(words)) break;
+            (void)snprintf(words + used, sizeof(words) - used, "%s",
+                           item.role == NK_UI_ACCESS_SWITCH ? (item.on ? ", on" : ", off")
+                           : item.role == NK_UI_ACCESS_TAB && item.on ? ", shown" : "");
+        }
+    }
+    if (ui != NULL) nk_ui_destroy(ui);
+    return words;
+}
+
+/* The words themselves on the pages #2748 names. A value button is read with its row's name, a
+   - or + with the setting and its value, and a switch with its state. */
+static void test_screen_reader_words(void) {
+    static const struct {
+        FlowCase which;
+        NkUiId id;
+        const char *words;
+    } cases[] = {
+        {FLOW_PAGE_LIBRARY, PLAYER_UI_ID_LIBRARY_ADD, "Add a disc image you own, Choose a disc image"},
+        {FLOW_PAGE_LIBRARY, PLAYER_UI_ID_LIBRARY_ITEM(6u), "Synthetic Profile, Ready, TEST00001"},
+        {FLOW_WIZ_WELCOME, PLAYER_UI_ID_WIZARD_PRIMARY, "Get started"},
+        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_RESOLUTION, "Resolution, 2x (960x544)"},
+        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_VSYNC, "VSync, on"},
+        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_VOLUME_DOWN, "Game volume, 80%, Decrease"},
+        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_VOLUME_UP, "Game volume, 80%, Increase"},
+        {FLOW_CONTROLLER_KEYS, PLAYER_UI_ID_CONTROLLER_BUTTON(9u), "Circle, Z"},
+        {FLOW_PAGE_ABOUT, PLAYER_UI_ID_TAB_ABOUT, "About, shown"},
+        {FLOW_ERROR_REASON_591, PLAYER_UI_ID_ERROR_RETRY, "Try again"},
+    };
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const char *says = access_says(cases[i].which, cases[i].id);
+        if (strcmp(says, cases[i].words) != 0) {
+            fprintf(stderr, "wanted \"%s\", got \"%s\"\n", cases[i].words, says);
+        }
+        CHECK(strcmp(says, cases[i].words) == 0, "a control's words for a screen reader");
+    }
+}
+
+/* #2748: what a screen reader is told on every page, read here without one. Each control has
+   words of its own (a letter or a digit, so never "-" alone), no two controls of a page say
+   the same, and the focused control is in the list. */
+static void test_every_control_has_words_for_a_screen_reader(void) {
+    static char words[96][512];
+    for (int which = FLOW_BUILD; which < FLOW_COUNT; ++which) {
+        /* The on-screen keyboard's keys are single characters, some of them signs. */
+        const bool keyboard = which == FLOW_NICKNAME_FIRST || which == FLOW_NICKNAME_FULL ||
+                              which == FLOW_NICKNAME_REFUSED || which == FLOW_RA_PASSWORD ||
+                              which == FLOW_PAGE_LIBRARY_FIND;
+        NkUi *ui = NULL;
+        NkUiAccessItem item;
+        size_t controls = 0u;
+        bool focused = false;
+        if (flow_case_layout((FlowCase)which, 1280, 800, &ui) == NULL) {
+            CHECK(false, "a page for a screen reader is laid out");
+            if (ui != NULL) nk_ui_destroy(ui);
+            continue;
+        }
+        for (size_t i = 0u; nk_ui_access_item(ui, i, &item); ++i) {
+            bool said = false;
+            if (item.role == NK_UI_ACCESS_TEXT) continue;
+            if (controls == sizeof(words) / sizeof(words[0])) {
+                CHECK(false, "a page has more controls than this test holds");
+                break;
+            }
+            (void)nk_ui_access_words(ui, i, words[controls], sizeof(words[0]));
+            for (const char *c = words[controls]; *c != '\0'; ++c) {
+                if (isalnum((unsigned char)*c)) said = true;
+            }
+            if (keyboard && words[controls][0] != '\0') said = true;
+            for (size_t k = 0u; said && k < controls; ++k) {
+                if (strcmp(words[k], words[controls]) == 0) said = false;
+            }
+            if (!said) {
+                fprintf(stderr, "page %d, control %08X: \"%s\"\n", which, (unsigned)item.id,
+                        words[controls]);
+            }
+            CHECK(said, "a control has words of its own for a screen reader");
+            if (item.id == nk_ui_focused(ui)) focused = true;
+            ++controls;
+        }
+        CHECK(focused || nk_ui_focused(ui) == 0u, "the focused control is in the list");
+        nk_ui_destroy(ui);
+    }
+}
+
+#ifdef _WIN32
+/* One property of an element: a string's UTF-8 in `words` (NULL: not wanted), else its number,
+   -1 where the element says it is gone. */
+static int access_property(IRawElementProviderFragment *element, PROPERTYID id, char *words,
+                           size_t cap) {
+    HMODULE ole = LoadLibraryW(L"oleaut32.dll");
+    void (WINAPI *free_string)(BSTR) = NULL;
+    FARPROC symbol = ole != NULL ? GetProcAddress(ole, "SysFreeString") : NULL;
+    IRawElementProviderSimple *simple = NULL;
+    VARIANT value;
+    int number = 0;
+    memcpy(&free_string, &symbol, sizeof(symbol));
+    if (words != NULL) words[0] = '\0';
+    if (FAILED(IRawElementProviderFragment_QueryInterface(element, &IID_IRawElementProviderSimple,
+                                                          (void **)&simple))) {
+        return -1;
+    }
+    if (IRawElementProviderSimple_GetPropertyValue(simple, id, &value) ==
+        (HRESULT)UIA_E_ELEMENTNOTAVAILABLE) {
+        number = -1;
+    } else if (value.vt == VT_BSTR) {
+        if (words != NULL) {
+            (void)WideCharToMultiByte(CP_UTF8, 0, value.bstrVal, -1, words, (int)cap, NULL, NULL);
+        }
+        if (free_string != NULL) free_string(value.bstrVal);
+    } else if (value.vt == VT_BOOL) {
+        number = value.boolVal != VARIANT_FALSE;
+    } else if (value.vt == VT_I4) {
+        number = value.lVal;
+    }
+    (void)IRawElementProviderSimple_Release(simple);
+    if (ole != NULL) (void)FreeLibrary(ole);
+    return number;
+}
+
+/* The element's interface for a pattern, or NULL when its role has none. */
+static void *access_pattern(IRawElementProviderFragment *element, PATTERNID id) {
+    IRawElementProviderSimple *simple = NULL;
+    IUnknown *pattern = NULL;
+    if (SUCCEEDED(IRawElementProviderFragment_QueryInterface(
+            element, &IID_IRawElementProviderSimple, (void **)&simple))) {
+        (void)IRawElementProviderSimple_GetPatternProvider(simple, id, &pattern);
+        (void)IRawElementProviderSimple_Release(simple);
+    }
+    return pattern;
+}
+
+/* The control under `root` a screen reader calls `name` (not the text beside it), or NULL;
+   *count says how many children there are. */
+static IRawElementProviderFragment *access_child(IRawElementProviderFragment *root,
+                                                 const char *name, size_t *count) {
+    IRawElementProviderFragment *child = NULL;
+    IRawElementProviderFragment *found = NULL;
+    char words[512];
+    *count = 0u;
+    (void)IRawElementProviderFragment_Navigate(root, NavigateDirection_FirstChild, &child);
+    while (child != NULL) {
+        IRawElementProviderFragment *next = NULL;
+        ++*count;
+        (void)access_property(child, UIA_NamePropertyId, words, sizeof(words));
+        (void)IRawElementProviderFragment_Navigate(child, NavigateDirection_NextSibling, &next);
+        if (found == NULL && strcmp(words, name) == 0 &&
+            access_property(child, UIA_ControlTypePropertyId, NULL, 0u) != UIA_TextControlTypeId) {
+            found = child;
+        } else {
+            (void)IRawElementProviderFragment_Release(child);
+        }
+        child = next;
+    }
+    return found;
+}
+
+/* What UI Automation reads of the launcher's window (player_ui_access.c), through the element
+   the window answers with: the list, a switch's state and press, the focus, and where a
+   control is. No screen reader runs, and the window stays hidden. */
+static void test_window_answers_ui_automation(void) {
+    WNDCLASSW kind;
+    HWND window;
+    NkUi *ui = NULL;
+    PlayerUiAccess *access;
+    IRawElementProviderFragment *root = NULL;
+    IRawElementProviderFragmentRoot *tree = NULL;
+    IRawElementProviderFragment *vsync;
+    IRawElementProviderFragment *other = NULL;
+    IToggleProvider *toggle;
+    ISelectionItemProvider *tab;
+    enum ToggleState state = ToggleState_Indeterminate;
+    struct UiaRect place = {0.0, 0.0, 0.0, 0.0};
+    POINT origin = {0, 0};
+    NkUiRect drawn;
+    BOOL selected = FALSE;
+    MSG message;
+    PlayerUiAction result;
+    char words[512];
+    size_t count = 0u;
+    memset(&kind, 0, sizeof(kind));
+    kind.lpfnWndProc = DefWindowProcW;
+    kind.hInstance = GetModuleHandleW(NULL);
+    kind.lpszClassName = L"NakagawaAccessTest";
+    CHECK(RegisterClassW(&kind) != 0, "register the test window's class");
+    window = CreateWindowExW(0, kind.lpszClassName, L"", WS_POPUP, 40, 30, 1380, 850, NULL, NULL,
+                             kind.hInstance, NULL);
+    CHECK(window != NULL && flow_case_layout(FLOW_SETTINGS, 1280, 800, &ui) != NULL,
+          "a window with a launcher page");
+    access = player_ui_access_create(window, ui);
+    CHECK(access != NULL, "the window is served");
+    if (window == NULL || ui == NULL || access == NULL) return;
+    player_ui_access_frame(access, 100.0f, 50.0f);
+    (void)SendMessageW(window, WM_GETOBJECT, 0, UiaRootObjectId);
+    (void)IRawElementProviderSimple_QueryInterface(
+        (IRawElementProviderSimple *)access, &IID_IRawElementProviderFragment, (void **)&root);
+    (void)IRawElementProviderSimple_QueryInterface(
+        (IRawElementProviderSimple *)access, &IID_IRawElementProviderFragmentRoot, (void **)&tree);
+    CHECK(root != NULL && tree != NULL, "the window's element is the tree's root");
+    if (root == NULL || tree == NULL) return;
+
+    vsync = access_child(root, "VSync", &count);
+    CHECK(count == nk_ui_access_count(ui) && count > 0u, "every item of the page is an element");
+    CHECK(vsync != NULL, "a control is found by its words");
+    if (vsync == NULL) return;
+    CHECK(access_property(vsync, UIA_ControlTypePropertyId, NULL, 0u) == UIA_ButtonControlTypeId &&
+          access_property(vsync, UIA_IsEnabledPropertyId, NULL, 0u) == 1 &&
+          access_property(vsync, UIA_IsKeyboardFocusablePropertyId, NULL, 0u) == 1 &&
+          access_property(vsync, UIA_IsOffscreenPropertyId, NULL, 0u) == 0,
+          "a switch is a button that takes focus and shows");
+    CHECK(access_pattern(vsync, UIA_InvokePatternId) == NULL, "a switch is toggled, not invoked");
+    (void)IRawElementProviderFragment_Navigate(vsync, NavigateDirection_Parent, &other);
+    CHECK(other == root, "an element's parent is the window");
+    if (other != NULL) (void)IRawElementProviderFragment_Release(other);
+
+    /* Where it is: the page's place in the window, 100 and 50 pixels in. */
+    (void)ClientToScreen(window, &origin);
+    CHECK(nk_ui_element_rect(ui, PLAYER_UI_ID_SETTINGS_VSYNC, &drawn) &&
+          SUCCEEDED(IRawElementProviderFragment_get_BoundingRectangle(vsync, &place)) &&
+          fabs(place.left - (origin.x + 100.0 + (double)drawn.x)) < 0.01 &&
+          fabs(place.top - (origin.y + 50.0 + (double)drawn.y)) < 0.01 &&
+          fabs(place.width - (double)drawn.w) < 0.01, "an element is where the control is drawn");
+    other = NULL;
+    (void)IRawElementProviderFragmentRoot_ElementProviderFromPoint(
+        tree, place.left + place.width / 2.0, place.top + place.height / 2.0, &other);
+    CHECK(other != NULL, "an element is found under a point");
+    if (other != NULL) {
+        (void)access_property(other, UIA_NamePropertyId, words, sizeof(words));
+        CHECK(strcmp(words, "VSync") == 0, "the control before the box around it");
+        (void)IRawElementProviderFragment_Release(other);
+    }
+
+    /* The press comes back to the drawing thread, and the next frame acts on it. */
+    toggle = (IToggleProvider *)access_pattern(vsync, UIA_TogglePatternId);
+    CHECK(toggle != NULL && SUCCEEDED(IToggleProvider_get_ToggleState(toggle, &state)) &&
+          state == ToggleState_On, "a switch tells its state");
+    if (toggle != NULL) {
+        CHECK(SUCCEEDED(IToggleProvider_Toggle(toggle)), "a switch is pressed");
+        (void)IToggleProvider_Release(toggle);
+    }
+    while (PeekMessageW(&message, window, 0u, 0u, PM_REMOVE)) (void)DispatchMessageW(&message);
+    nk_ui_begin(ui, 0.0);
+    result = draw_flow_case(ui, FLOW_SETTINGS);
+    (void)end_frame(ui);
+    CHECK(settings_op_is(result, PLAYER_UI_SETTINGS_TOGGLE_VSYNC), "the press reaches the page");
+    (void)SendMessageW(window, WM_SETFOCUS, 0, 0);
+    player_ui_access_frame(access, 100.0f, 50.0f);
+    other = NULL;
+    (void)IRawElementProviderFragmentRoot_GetFocus(tree, &other);
+    CHECK(other != NULL, "the page has a focused element");
+    if (other != NULL) {
+        (void)access_property(other, UIA_NamePropertyId, words, sizeof(words));
+        CHECK(strcmp(words, "VSync") == 0 &&
+              access_property(other, UIA_HasKeyboardFocusPropertyId, NULL, 0u) == 1,
+              "the pressed control has the focus");
+        (void)IRawElementProviderFragment_Release(other);
+    }
+
+    other = access_child(root, "Settings", &count);
+    tab = other != NULL ? (ISelectionItemProvider *)access_pattern(other, UIA_SelectionItemPatternId)
+                        : NULL;
+    CHECK(tab != NULL && SUCCEEDED(ISelectionItemProvider_get_IsSelected(tab, &selected)) &&
+          selected, "the shown tab is the selected one");
+    if (tab != NULL) (void)ISelectionItemProvider_Release(tab);
+    if (other != NULL) (void)IRawElementProviderFragment_Release(other);
+
+    /* A program may hold an element after the launcher let go of the window. */
+    player_ui_access_destroy(access);
+    nk_ui_destroy(ui);
+    CHECK(access_property(vsync, UIA_NamePropertyId, NULL, 0u) == -1,
+          "an element of a closed launcher says it is gone");
+    (void)DestroyWindow(window);
+    CHECK(access_property(vsync, UIA_NamePropertyId, NULL, 0u) == -1, "and after its window went");
+    (void)IRawElementProviderFragment_Release(vsync);
+    (void)IRawElementProviderFragmentRoot_Release(tree);
+    (void)IRawElementProviderFragment_Release(root);
+}
+#endif
+
 /* The walkthrough: the top bar's chip read "Controller · Letters, A south".
    It names the pad as a player would. */
 static void test_input_chip_words(void) {
@@ -22122,6 +22422,11 @@ int main(int argc, char **argv) {
     test_build_queue_screens();
     test_disc_verify_line_badge_and_note();
     test_binding_labels_fit();
+    test_screen_reader_words();
+    test_every_control_has_words_for_a_screen_reader();
+#ifdef _WIN32
+    test_window_answers_ui_automation();
+#endif
     test_input_chip_words();
     test_shared_device_words();
     test_android_inbox_page();

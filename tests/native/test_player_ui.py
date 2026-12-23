@@ -15823,6 +15823,8 @@ class PlayerUiStringSourceTests(unittest.TestCase):
         # The overlay host's errors are stderr diagnostics for gui.c, never drawn on a page.
         "src/rt/overlay/overlay_host.c",
         "src/player/ui/love_all_credits.c",
+        # Names of Windows' functions and a stderr diagnostic: a screen reader's words are nk_ui's.
+        "src/player/ui/player_ui_access.c",
         "src/player/ui/player_ui_art.c",
         "src/player/ui/player_ui_at3.c",
         # The mixer reports errors and state tokens to the adapter, which owns screen copy.
@@ -15839,7 +15841,7 @@ class PlayerUiStringSourceTests(unittest.TestCase):
         "src/ui/nk_ui_ttf.c",
     })
     TEXT_SINKS = frozenset({
-        "nk_ui_badge", "nk_ui_button", "nk_ui_button_between", "nk_ui_button_width",
+        "nk_ui_access_add", "nk_ui_access_set", "nk_ui_badge", "nk_ui_button", "nk_ui_button_between", "nk_ui_button_width",
         "nk_ui_caps", "nk_ui_draw_add_text", "nk_ui_draw_add_text_centered",
         "nk_ui_draw_add_text_spaced", "nk_ui_eyebrow", "nk_ui_frame_text",
         "nk_ui_hero", "nk_ui_label", "nk_ui_prompt_bar", "nk_ui_status_pill",

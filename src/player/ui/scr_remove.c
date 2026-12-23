@@ -437,6 +437,9 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
                                         (PlayerUiPrimaryAction)(PLAYER_UI_SAVES_RESTORE_BASE +
                                                                 (int)i));
                     }
+                    access_row(ui, (NkUiId)(PLAYER_UI_ID_SAVES_RESTORE_BASE + (NkUiId)i),
+                               safe_text(model->rows[i].when, NK_UI_STR(REMOVE_SAVES_BACKUP_ROW_FALLBACK)),
+                               model->rows[i].detail, NK_UI_STR(REMOVE_SAVES_RESTORE));
                     nk_ui_end_container(ui);
                 }
             }
@@ -1021,6 +1024,8 @@ PlayerUiAction player_ui_screen_cheats(NkUi *ui, const PlayerUiCheatsModel *mode
                         result = action(PLAYER_UI_ACTION_CHEATS, model->title_index,
                                         (PlayerUiPrimaryAction)(PLAYER_UI_CHEATS_ROW_BASE + (int)i));
                     }
+                    access_row(ui, (NkUiId)(PLAYER_UI_ID_CHEATS_ROW_BASE + (NkUiId)i), cheat->name,
+                               cannot_run ? cheat->state : NULL, NULL);
                     nk_ui_end_container(ui);
                 }
                 if (cannot_run) {
