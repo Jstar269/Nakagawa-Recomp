@@ -927,6 +927,26 @@ class CiPathAdversarialTests(unittest.TestCase):
         self.assertEqual(result["run_python"], "true")
         self.assertEqual(result["run_native"], "true")
 
+    def test_gl_tests_import_only_modules_that_start_the_job_they_run_in(self) -> None:
+        """The native gpu job runs tools/test_gl_*.py and allows no skip, but an edit to another test
+        module does not start it: a helper imported from one could break on a pull request whose
+        own checks stay green."""
+        modules = sorted((ROOT / "tools").glob("test_gl_*.py"))
+        self.assertTrue(modules)
+        for module in modules:
+            for node in ast.walk(ast.parse(module.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Import):
+                    names = [alias.name for alias in node.names]
+                elif isinstance(node, ast.ImportFrom):
+                    names = [node.module or "", *(alias.name for alias in node.names)]
+                else:
+                    continue
+                for name in {name.rpartition(".")[2] for name in names}:
+                    helper = f"tools/{name}.py"
+                    if (ROOT / helper).is_file():
+                        with self.subTest(module=module.name, helper=helper):
+                            self.assertEqual(classify([helper])["run_native"], "true")
+
     def test_tests_only_change_skips_native_and_windows(self) -> None:
         """A change made only of tests no native or Windows gate runs skips both jobs."""
 

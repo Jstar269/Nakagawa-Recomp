@@ -109,8 +109,9 @@ def compile_shader(
 #  - clip-space depth runs from -1 to 1, and `precise` goes: neither language has it, and the
 #    vertex route it keeps in step with (psp_tnl.vert) is the Vulkan renderer's;
 #  - dFdxFine and dFdyFine become dFdx and dFdy, whose precision the driver chooses.
-# Each rewrite must apply exactly as often as it says, so an edit to a shader that needs another
-# rewrite is refused here by name, not by a driver.
+# Each rewrite must apply exactly as often as it says, so an edit that adds or removes a match is
+# refused here by name, not by a driver. A construct no pattern matches (a sampler2DArray binding,
+# fwidthFine) passes here; tools/test_shader_embed.py checks the checked-in shaders for those.
 GL_PREAMBLES = {
     "gl-3.3": "#version 330 core\n",
     "gles-3.0": "#version 300 es\nprecision highp float;\nprecision highp int;\n"

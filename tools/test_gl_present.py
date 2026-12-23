@@ -37,6 +37,7 @@ and OpenGL support. The native GPU job sets `NK_GL_PRESENT_LOG=1` to print the h
 requires both APIs on llvmpipe with no skips.
 """
 
+from collections.abc import Mapping
 import os
 from pathlib import Path
 import re
@@ -50,7 +51,6 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import shader_embed  # noqa: E402
-from test_ge_nonfinite_vertex import GE_HARNESS_PRELUDE_C  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 PRESENT_C = ROOT / "src" / "rt" / "gpu_gl" / "gl_present.c"
@@ -351,11 +351,69 @@ int main(void) {
 '''
 
 
-# The GE's shader on GL (GeShaderOnGlTests). It follows the prelude that links the production ge.c.
+# What the production ge.c needs to link without the rest of the runtime. This file has its own copy:
+# hosted CI runs it in the native gpu job, which an edit to another test module does not start
+# (tools/test_ci_paths.py holds that). SDL_GetTicksNS is SDL3's own here.
+GE_SHADER_PRELUDE = r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "recomp.h"
+#include "debug.h"
+#include "ge_shared.h"
+
+uint8_t *g_mem;
+CpuState *s_cpu = NULL;
+int g_sr_heap_watch_storage = 0;
+int g_sr_metadata_watch = 0;
+int g_hle_depth = 0;
+int g_sr_last_writer_enabled_storage = 0;
+SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
+int g_sr_mem_watch_count_storage = 0;
+atomic_uint_least32_t g_sr_store_armed;
+uint32_t g_sr_mem_watch_context_pc = 0;
+unsigned g_sr_mem_watch_context_limit = 0;
+unsigned g_sr_mem_watch_context_count = 0;
+int g_sr_mem_watch_context_fpr = -1;
+uint32_t g_sr_mem_watch_context_fpr_value = 0;
+uint32_t g_sr_store_context_pc_storage = 0;
+unsigned g_sr_store_context_limit = 0;
+unsigned g_sr_store_context_count = 0;
+int g_sr_store_context_mem_gpr = -1;
+uint32_t g_sr_store_context_mem_offset = 0;
+unsigned g_sr_store_context_mem_words = 0;
+
+void sr_oor(uint32_t a, uint32_t v, int store) { (void)a; (void)v; (void)store; }
+void sr_heap_note_write(uint32_t a, uint32_t w, uint32_t v, uint32_t pc) {
+    (void)a; (void)w; (void)v; (void)pc;
+}
+void sr_heap_note_bulk_write(uint32_t a, uint32_t w, uint32_t pc) {
+    (void)a; (void)w; (void)pc;
+}
+void sr_add_mem_watch(uint32_t s, uint32_t e, const char *l) {
+    (void)s; (void)e; (void)l;
+}
+void sr_note_mem_write(uint32_t a, uint32_t w, uint32_t v, uint32_t pc) {
+    (void)a; (void)w; (void)v; (void)pc;
+}
+int sr_find_last_writer(uint32_t a, uint32_t w, uint32_t *pa, uint32_t *pw,
+                        uint32_t *pv, uint32_t *pp) {
+    (void)a; (void)w; (void)pa; (void)pw; (void)pv; (void)pp;
+    return 0;
+}
+uint32_t sched_current_uid(void) { return 0; }
+uint32_t sr_get_ge_status(void) { return 0; }
+
+extern void ge_set_frame(uint32_t frame);
+extern uint32_t ge_run_list(uint32_t addr, int resume);
+'''
+
+# The GE's shader on GL (GeShaderOnGlTests).
 GE_SHADER_HARNESS = r'''/* ---- the GL side: the GE's own shader on a 512 x 272 RGBA8 and D16 pair ---- */
 #include <SDL3/SDL_init.h>
 #include <SDL3/SDL_video.h>
-#include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_error.h>
 #if defined(_WIN32) && !defined(_WIN64)
 #define HOST_APIENTRY __stdcall
@@ -970,7 +1028,6 @@ int main(int argc, char **argv) {
     uint8_t *arena = (uint8_t *)calloc(0x0c000000u, 1);
     if (!arena) return 2;
     g_mem = arena + 0x08000000u;
-    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
     if (!SDL_Init(SDL_INIT_VIDEO)) { printf("NOCONTEXT sdl: %s\n", SDL_GetError()); return 77; }
     int ran = 0;
     for (int a = 1; a + 4 < argc; a += 5) {
@@ -1124,6 +1181,27 @@ GE_CELLS = frozenset(
     + list(GE_CELL_BOUNDS))
 
 
+def ge_harness_env(environ: Mapping[str, str], windows: bool) -> dict[str, str]:
+    """The environment the GE harness runs in, from the caller's.
+
+    ge.c reads SR_* settings that change what it draws, so none of the caller's reach it. SDL's
+    offscreen driver needs EGL device support and gave no OpenGL context on Windows: there the harness
+    opens its hidden window through SDL's normal driver. The caller's own choice wins.
+    """
+    env = {key: value for key, value in environ.items() if not key.startswith("SR_")}
+    if not windows:
+        env.setdefault("SDL_VIDEO_DRIVER", "offscreen")
+    return env
+
+
+class GeHarnessEnvTests(unittest.TestCase):
+    def test_windows_keeps_sdls_normal_video_driver(self) -> None:
+        caller = {"PATH": "p", "SR_PIXWHO": "1,1"}
+        self.assertEqual(ge_harness_env(caller, windows=True), {"PATH": "p"})
+        self.assertEqual(ge_harness_env(caller, windows=False), {"PATH": "p", "SDL_VIDEO_DRIVER": "offscreen"})
+        self.assertEqual(ge_harness_env({"SDL_VIDEO_DRIVER": "x11"}, windows=False), {"SDL_VIDEO_DRIVER": "x11"})
+
+
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: no C compiler on PATH")
 class GeShaderOnGlTests(unittest.TestCase):
     """The Vulkan renderer's own GE shader draws ge.c's pixels on OpenGL (#3493).
@@ -1132,9 +1210,9 @@ class GeShaderOnGlTests(unittest.TestCase):
     software rasterizer, and through the renderer hooks (GeGpuHooks) into OpenGL with psp.vert and
     psp.frag as tools/shader_embed.py rewrites them. A primitive that reads its destination reads a
     snapshot taken just before it. The colour and depth images are then compared pixel by pixel.
-    It is a proof of the route for one software driver, not a renderer: the harness covers level-0
-    textures from RAM, whole-channel write masks, one target and render scale 1, and always blends
-    in the shader. No GPU's driver has run it.
+    It is a proof of the route, not a renderer: the harness covers level-0 textures from RAM,
+    whole-channel write masks, one target and render scale 1, and always blends in the shader.
+    Hosted CI runs it on llvmpipe; docs/PLATFORM_PORTABILITY.md names the graphics card that ran it.
     """
 
     output = ""
@@ -1148,7 +1226,7 @@ class GeShaderOnGlTests(unittest.TestCase):
         rt = ROOT / "src" / "rt"
         with tempfile.TemporaryDirectory(prefix="nk-ge-on-gl-") as tmp:
             harness = Path(tmp) / "ge_on_gl_harness.c"
-            harness.write_text(GE_HARNESS_PRELUDE_C + GE_SHADER_HARNESS, encoding="utf-8")
+            harness.write_text(GE_SHADER_PRELUDE + GE_SHADER_HARNESS, encoding="utf-8")
             exe = Path(tmp) / "ge_on_gl_harness.exe"
             build = subprocess.run(
                 [CC, "-std=c11", "-O1", f"-I{rt}", "-DSR_SDL3VK", "-o", str(exe), str(harness),
@@ -1167,9 +1245,8 @@ class GeShaderOnGlTests(unittest.TestCase):
                     path = Path(tmp) / f"{api}.{index}.glsl"
                     path.write_text(source, encoding="utf-8")
                     argv.append(str(path))
-            # ge.c reads SR_* settings that change what it draws: none of the caller's reach it.
-            env = {key: value for key, value in os.environ.items() if not key.startswith("SR_")}
-            run = subprocess.run(argv, capture_output=True, text=True, timeout=600, env=env, cwd=tmp)
+            run = subprocess.run(argv, capture_output=True, text=True, timeout=600, cwd=tmp,
+                                 env=ge_harness_env(os.environ, windows=os.name == "nt"))
         cls.output = run.stdout + run.stderr
         if os.environ.get("NK_GL_PRESENT_LOG") == "1":
             print(cls.output, end="", flush=True)
