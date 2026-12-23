@@ -109,6 +109,18 @@ int nk_rename_utf8(const char *from, const char *to) {
     return rename(from, to);
 }
 
+/* rename() lets a folder take the place of an empty folder only, never of a file or of a folder
+ * with something in it, so for a folder it keeps the promise of nk_rename_noreplace_utf8 even
+ * when an entry appears between the check and the move. */
+static int rename_folder_noreplace(const char *from, const char *to) {
+    struct stat st;
+    if (lstat(from, &st) != 0 || !S_ISDIR(st.st_mode)) return -1;
+    if (lstat(to, &st) == 0) return 1;
+    if (errno != ENOENT) return -1;
+    if (rename(from, to) == 0) return 0;
+    return errno == EEXIST || errno == ENOTEMPTY || errno == ENOTDIR ? 1 : -1;
+}
+
 int nk_rename_noreplace_utf8(const char *from, const char *to) {
     if (!from || !*from || !to || !*to) return -1;
     if (link(from, to) == 0) {
@@ -121,8 +133,11 @@ int nk_rename_noreplace_utf8(const char *from, const char *to) {
     /* A file system without hard links (FAT, some network shares): the kernel's no-replace rename. */
     if (syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, NK_RENAME_NOREPLACE) == 0) return 0;
     if (errno == EEXIST) return 1;
+    /* A kernel or file system without the flag answers with one of these (NFS, 9p, some FUSE file
+       systems and some of Android's storage); any other refusal is about the names (#5565). */
+    if (errno != EINVAL && errno != ENOSYS && errno != EOPNOTSUPP) return -1;
 #endif
-    return -1;
+    return rename_folder_noreplace(from, to);
 }
 
 bool nk_platform_file_exists(const char *path) {
