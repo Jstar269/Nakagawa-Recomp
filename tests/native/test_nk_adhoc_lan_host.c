@@ -993,6 +993,7 @@ static void test_slow_lobby_reader(void) {
     memset(&lim, 0, sizeof lim);
     lim.lobby_packets_per_s = 1000000u;
     lim.slow_ms = 1000u; /* four pumps' worth of host clock, so a loaded machine does not trip it */
+    lim.idle_ms = 60000u; /* the group makers stay silent: 400 slow rounds must not log them out */
     Rig r;
     if (!rig_start(&r, &lim)) return;
     Raw makers[6];
