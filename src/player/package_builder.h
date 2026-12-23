@@ -672,8 +672,8 @@ bool package_http_open_following(PackageHttpGetOnce get_once, void *get_context,
                                  const PackageHttpOptions *options, const char *url,
                                  const char *allowed_hosts, PackageHttpResponse *response);
 
-/* The same rule for package_builder_native_transport_get_following: an answer that is neither
-   a redirect nor 200 comes back too, with true, for the caller to read. */
+/* The same rule for the following GET above: an answer that is neither a redirect nor 200 comes
+   back too, with true, for the caller to read. */
 bool package_http_open_following_any(PackageHttpGetOnce get_once, void *get_context,
                                      const PackageHttpOptions *options, const char *url,
                                      const char *allowed_hosts, PackageHttpResponse *response);
