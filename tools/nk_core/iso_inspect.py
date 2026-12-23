@@ -57,6 +57,8 @@ EXPERIMENTAL_PROFILE_SCHEMA_VERSION = 1
 _EXPERIMENTAL_PROFILE_WRITE_LOCK = threading.Lock()
 PSP_DEFAULT_MAIN_LOAD_ADDRESS = 0x08804000
 PSP_CONVENTIONAL_USER_MEMORY_TOP = 0x0A000000
+#: sceKernelLoadExec, the call that replaces the running program with another one.
+LOAD_EXEC_NID = 0xBD2F1094
 SFO_FMT_UTF8_SPECIAL = 0x0004
 SFO_FMT_UTF8 = 0x0204
 SFO_FMT_UINT32 = 0x0404
@@ -410,8 +412,7 @@ def plan_guest_module_layout(
     Returns (declared modules, deferred items). A deferred item is named and carries its
     reason; it is not declared and not placed at boot: a byte-identical copy of the main
     executable is recorded as a duplicate, and a fixed-address ET_EXEC image that lies on
-    the main image is a separate executable, not pre-placed beside main (whether the
-    title loads it later is not established).
+    the main image is a separate executable that a title without sceKernelLoadExec cannot start.
 
     The PSP kernel's loader takes a module's memory from the user partition when the
     game loads it, so the build reserves nothing: modules need not fit together, and a
@@ -437,10 +438,12 @@ def plan_guest_module_layout(
     * every other module is declared. A relocatable module (ELF type 0xFFA0 or 3)
       goes wherever the allocator puts it. A fixed-address module (ELF type 2) can
       load only at its link address, so that range must lie inside user memory
-      without overlapping the main image (GUEST_MODULE_LOAD_BINDING_REQUIRED
-      otherwise). Two fixed-address modules may share addresses: only modules loaded
-      at the same time compete for memory, and the allocator decides that when the
-      game loads them.
+      (GUEST_MODULE_LOAD_BINDING_REQUIRED otherwise). One that lies on the main image is
+      a program of its own, which can only take the main program's place: it is declared
+      when the main executable imports sceKernelLoadExec, the call that starts it (#3519),
+      and deferred by name otherwise. Two fixed-address modules may share addresses: only
+      modules loaded at the same time compete for memory, and the allocator decides that
+      when the game loads them.
     * a code overlay (an MWo3 or ELF type 0xFFA8 file the game reads into memory
       itself) is declared the same way and translated at its own load address; the
       runtime binds it when the game invalidates the instruction cache over it, not at sceKernelLoadModule.
@@ -469,6 +472,7 @@ def plan_guest_module_layout(
     kernel_modules: list[tuple[str, GuestModuleInterface]] = []
     placed_exports: set[int] = set()
     folded_names: set[str] = set()
+    starts_programs: bool | None = None
     try:
         main_bytes = Path(main_elf).read_bytes()
     except OSError as exc:
@@ -526,29 +530,36 @@ def plan_guest_module_layout(
             continue
         module_type, module_low, module_high = _elf32_load_span(module_path)
         if module_type == 2 and module_low < main_end and main_start < module_high:
-            # An executable on the main image's base is a separate program, not a
-            # module the title places beside main at boot: deferred, not declared.
-            deferred.append({
-                "name": name,
-                "reason": "separate executable on the main image base, not pre-placed",
-            })
-            continue
-        placed_exports.update(interface.callable_nids)
-        if module_type == 2:
-            if (
-                module_low < title_manifest.GUEST_MODULE_RAM_LO
-                or module_high > PSP_CONVENTIONAL_USER_MEMORY_TOP
-            ):
+            # An executable on the main image's base is a separate program, not a module
+            # the title places beside main. Only sceKernelLoadExec can run it, in main's
+            # place, so it is translated for a title that calls it and deferred otherwise.
+            # Its exports provide nothing to main, which is gone when it runs.
+            if starts_programs is None:
+                starts_programs = LOAD_EXEC_NID in _main_executable_imported_nids(main_elf)
+            if not starts_programs or module_low < title_manifest.GUEST_MODULE_RAM_LO or \
+                    module_high > PSP_CONVENTIONAL_USER_MEMORY_TOP:
+                deferred.append({
+                    "name": name,
+                    "reason": "separate executable on the main image base, not pre-placed",
+                })
+                continue
+        else:
+            placed_exports.update(interface.callable_nids)
+            if module_type == 2:
+                if (
+                    module_low < title_manifest.GUEST_MODULE_RAM_LO
+                    or module_high > PSP_CONVENTIONAL_USER_MEMORY_TOP
+                ):
+                    raise IsoInspectionError(
+                        f"guest module has fixed load address 0x{module_low:08x} that collides "
+                        f"with layout: {name}",
+                        boundary_code="GUEST_MODULE_LOAD_BINDING_REQUIRED",
+                    )
+            elif module_type not in (3, 0xFFA0):
                 raise IsoInspectionError(
-                    f"guest module has fixed load address 0x{module_low:08x} that collides "
-                    f"with layout: {name}",
-                    boundary_code="GUEST_MODULE_LOAD_BINDING_REQUIRED",
+                    f"guest module is not a supported ELF/PRX: {name}",
+                    boundary_code="GUEST_MODULE_FORMAT_UNSUPPORTED",
                 )
-        elif module_type not in (3, 0xFFA0):
-            raise IsoInspectionError(
-                f"guest module is not a supported ELF/PRX: {name}",
-                boundary_code="GUEST_MODULE_FORMAT_UNSUPPORTED",
-            )
         modules.append({
             "name": name,
             "required": True,
