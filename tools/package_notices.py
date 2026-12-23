@@ -35,6 +35,7 @@ if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
 from makefile_text import read_makefile  # noqa: E402
+from nk_core import plain_names  # noqa: E402
 from nk_core.prereq_fetcher import PrerequisiteFetchError, default_data_root  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -690,11 +691,14 @@ def get_binary_imports(binary_path: Path, toolchain_root: Path | None = None) ->
             objdump = str(candidate)
 
     if objdump:
+        # objdump, as the rest of binutils, can't read every folder name on Windows (#5618).
         try:
+            folder = plain_names.NAMES.name(binary_path.parent)
             res = subprocess.run(
-                [objdump, "-p", str(binary_path)],
+                [objdump, "-p", str(folder / binary_path.name)],
                 capture_output=True,
                 text=True,
+                errors="replace",
                 check=True,
             )
             dlls: list[str] = []
@@ -706,7 +710,7 @@ def get_binary_imports(binary_path: Path, toolchain_root: Path | None = None) ->
                         dlls.append(dll_name)
             if dlls:
                 return sorted(set(dlls))
-        except (subprocess.SubprocessError, OSError):
+        except (subprocess.SubprocessError, OSError, plain_names.PlainNameError):
             pass
 
     return sorted(set(parse_pe_imports(binary_path)))
@@ -790,7 +794,7 @@ def _git_text(repo_root: Path, *args: str) -> str | None:
     try:
         completed = subprocess.run(
             ["git", "-C", str(repo_root), *args],
-            capture_output=True, text=True, timeout=30, check=False,
+            capture_output=True, text=True, errors="replace", timeout=30, check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None

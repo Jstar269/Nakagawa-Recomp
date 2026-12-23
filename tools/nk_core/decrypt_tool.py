@@ -21,6 +21,8 @@ import subprocess
 import tempfile
 from typing import Callable, Optional, Union
 
+from . import plain_names
+
 SOURCES = (
     "src/core/nk_shared_helpers.c",
     "src/core/nk_json.c",
@@ -60,7 +62,9 @@ def _compiler() -> Optional[str]:
 
 def find_or_build_tool(root: Union[Path, str]) -> Path:
     """Return the built ``nk_decrypt`` binary, building or refreshing it when sources change."""
-    root = Path(root)
+    # The assembler and the linker it calls can't read every folder name on Windows (#5618).
+    plain_names.use_for_tools()
+    root = plain_names.NAMES.name(Path(root))
     cc = _compiler()
     if not cc:
         raise RuntimeError("no C compiler found (set CC or put gcc on PATH)")
@@ -69,7 +73,7 @@ def find_or_build_tool(root: Union[Path, str]) -> Path:
     stamp = root / "build" / f"nk_decrypt{suffix}.stamp"
 
     digest = hashlib.sha256()
-    digest.update(cc.encode("utf-8"))
+    digest.update(plain_names.real_names(cc).encode("utf-8"))
     digest.update(repr(HOST_LIBS).encode("utf-8"))
     for rel in CLI_SOURCES:
         source = root / rel
@@ -91,7 +95,7 @@ def find_or_build_tool(root: Union[Path, str]) -> Path:
     cmd.extend(str(root / rel) for rel in CLI_SOURCES)
     cmd.extend(HOST_LIBS)
     cmd.extend(["-o", str(out)])
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
     if proc.returncode != 0:
         raise RuntimeError(
             "failed to build nk_decrypt (built-in decryption boundary):\n" + proc.stdout + proc.stderr
@@ -139,7 +143,7 @@ def _run_tool_member(tool: Path, iso: Path, member: str, destination: Path) -> t
     proc = subprocess.run(
         [str(tool), "disc-member", "--iso", str(iso), "--member", member,
          "--out", str(destination)],
-        capture_output=True, text=True,
+        capture_output=True, text=True, errors="replace",
     )
     lines = (proc.stdout + proc.stderr).strip().splitlines()
     return proc.returncode, lines[-1][-300:] if lines else ""

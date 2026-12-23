@@ -1166,7 +1166,7 @@ def discover_sdl3_provider(
             res = subprocess.run(
                 [pkg_config, "--cflags", "--libs", "sdl3"],
                 capture_output=True,
-                text=True,
+                text=True, errors="replace",
                 check=False,
                 timeout=5,
             )
@@ -1174,28 +1174,28 @@ def discover_sdl3_provider(
                 mod_ver = subprocess.run(
                     [pkg_config, "--modversion", "sdl3"],
                     capture_output=True,
-                    text=True,
+                    text=True, errors="replace",
                     check=False,
                     timeout=5,
                 ).stdout.strip()
                 prefix = subprocess.run(
                     [pkg_config, "--variable=prefix", "sdl3"],
                     capture_output=True,
-                    text=True,
+                    text=True, errors="replace",
                     check=False,
                     timeout=5,
                 ).stdout.strip()
                 inc_dir = subprocess.run(
                     [pkg_config, "--variable=includedir", "sdl3"],
                     capture_output=True,
-                    text=True,
+                    text=True, errors="replace",
                     check=False,
                     timeout=5,
                 ).stdout.strip()
                 lib_dir = subprocess.run(
                     [pkg_config, "--variable=libdir", "sdl3"],
                     capture_output=True,
-                    text=True,
+                    text=True, errors="replace",
                     check=False,
                     timeout=5,
                 ).stdout.strip()
@@ -1354,7 +1354,8 @@ def linux_vulkan_gaps(environ: Mapping[str, str], *,
                 [make, "--no-print-directory", f"BUILD_ROOT={Path(build_root).as_posix()}",
                  *(argument for text in _VULKAN_PROBE_EVALS for argument in ("--eval", text)),
                  _VULKAN_PROBE_GOAL],
-                cwd=root, env=dict(environ), capture_output=True, text=True, check=False,
+                cwd=root, env=dict(environ), capture_output=True, text=True, errors="replace",
+                check=False,
                 timeout=120,
             )
             link_output = Path(build_root) / _VULKAN_PROBE_LINK_OUTPUT
@@ -1451,6 +1452,16 @@ def _make_escape(value: str) -> str:
     return value.replace("$", "$$").replace("#", "\\#").replace("\n", " ")
 
 
+def _folder_for_make(path: Path) -> str:
+    """The found path as Make can read it: on Windows a build may have another name for it (#5682)."""
+    if sys.platform != "win32":
+        return path.as_posix()
+    # Here, not above: Make imports this module at every parse.
+    from nk_core import plain_names
+
+    return plain_names.name_in_use(path).as_posix()
+
+
 def _pkg_config_flags(flag: str) -> str:
     pkg_config = shutil.which("pkg-config")
     if not pkg_config:
@@ -1485,10 +1496,10 @@ def sdl3_make_fragment(
     except Sdl3ProviderError as exc:
         values["SDL3_ERROR"] = str(exc)
     else:
-        values["SDL3_DIR"] = p.root_dir.as_posix()
+        values["SDL3_DIR"] = _folder_for_make(p.root_dir)
         values["SDL3_PROVIDER"] = p.provider
         values["SDL3_VERSION"] = p.version
-        values["SDL3_DLL"] = p.runtime_dll.as_posix() if p.runtime_dll else ""
+        values["SDL3_DLL"] = _folder_for_make(p.runtime_dll) if p.runtime_dll else ""
         mismatch = _compiler_toolchain_mismatch(p, compiler)
         if mismatch:
             # Adding this provider's -I/-L to a different MinGW links its C runtime
@@ -1499,8 +1510,8 @@ def sdl3_make_fragment(
             values["SDL3_LDFLAGS"] = " ".join(
                 f for f in _pkg_config_flags("--libs-only-L").split())
         else:
-            inc = p.include_dir.as_posix()
-            lib = p.import_lib.parent.as_posix()
+            inc = _folder_for_make(p.include_dir)
+            lib = _folder_for_make(p.import_lib.parent)
             if inc not in _DEFAULT_SYSTEM_INCLUDE_DIRS:
                 values["SDL3_INC_FLAGS"] = f'-I"{inc}"'
             if not lib.startswith(("/usr/lib", "/lib")):
@@ -1555,7 +1566,7 @@ def build_discovery_make_fragment(
         vulkan_sdk = vulkan_sdk.replace("\\", "/")
     elif discover_vulkan:
         try:
-            vulkan_sdk = discover_vulkan_sdk().as_posix()
+            vulkan_sdk = _folder_for_make(discover_vulkan_sdk())
         except VulkanSdkError:
             # Match Make's existing behavior: missing Vulkan discovery leaves
             # the variable empty; the player target reports the actionable error.
