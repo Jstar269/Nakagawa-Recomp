@@ -204,9 +204,24 @@ def _is_windows_host() -> bool:
     return platform.system() == "Windows" or os.name == "nt"
 
 
+def _is_macos_host() -> bool:
+    return platform.system() == "Darwin"
+
+
 def check_platform(report: Report) -> None:
     is_windows = _is_windows_host()
     if not is_windows and report.scope == "build":
+        if _is_macos_host():
+            report.info(
+                "HOST_PLATFORM",
+                "macOS (Darwin) host: --scope build checks the macOS build tools "
+                "(clang/gcc, gmake/make 4+, python, SDL3, Vulkan)",
+                detail=platform.platform(),
+                metadata={"system": platform.system(), "machine": platform.machine()},
+            )
+            _check_host_arch_macos(report)
+            _check_python_version(report)
+            return
         # Linux (native or WSL 2) is a supported development route for the build scope
         # (docs/LINUX_DEVELOPMENT.md); games still run on Windows only, so the run and all
         # scopes keep the Windows host checks below.
@@ -258,6 +273,19 @@ def check_platform(report: Report) -> None:
     _check_host_x64(report)
     _check_python_version(report)
     check_powershell(report)
+
+
+def _check_host_arch_macos(report: Report) -> None:
+    machine = platform.machine().lower()
+    if machine in {"arm64", "aarch64", "amd64", "x86_64"}:
+        report.pass_("HOST_X64", f"Supported macOS architecture detected ({machine})", detail=platform.machine())
+    else:
+        report.fail(
+            "HOST_X64",
+            "Host architecture is not arm64 or x86-64",
+            detail=platform.machine(),
+            remediation="Use an Apple Silicon (arm64) or Intel (x86-64) Mac.",
+        )
 
 
 def _check_host_x64(report: Report) -> None:
@@ -337,6 +365,166 @@ def check_linux_build_tools(report: Report) -> None:
         report.pass_(code, f"`{name}` is on PATH and runs", path=executable, detail=version)
 
 
+_GNU_MAKE_VERSION_LINE = re.compile(r"GNU Make\s+(\d+)\.(\d+)")
+
+
+def _parse_gnu_make_version(version_text: str) -> tuple[int, int] | None:
+    match = _GNU_MAKE_VERSION_LINE.search(version_text)
+    if not match:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def check_macos_build_tools(
+    report: Report,
+    vulkan_sdk: Path | None = None,
+    *,
+    sdl3_path: Path | None = None,
+) -> None:
+    """On macOS (Darwin): check clang/gcc, GNU Make 4+ (gmake), Python 3.14/3.15, SDL3, Vulkan."""
+    cc_env = os.environ.get("CC")
+    cc_candidates = (cc_env,) if cc_env else ("clang", "gcc")
+    cc_found = next((path for name in cc_candidates if name and (path := shutil.which(name))), None)
+    if not cc_found:
+        report.fail(
+            "TOOL_GCC",
+            "Required C compiler (`clang` or `gcc`) was not found on PATH",
+            remediation="Install Xcode Command Line Tools: xcode-select --install",
+        )
+    else:
+        rc, version = _run_version([cc_found, "--version"])
+        if rc != 0:
+            report.fail(
+                "TOOL_GCC",
+                f"`{Path(cc_found).name}` was found but did not run (exited {rc})",
+                path=Path(cc_found),
+                detail=version,
+                remediation="Install Xcode Command Line Tools: xcode-select --install",
+            )
+        else:
+            report.pass_("TOOL_GCC", f"`{Path(cc_found).name}` is on PATH and runs",
+                         path=Path(cc_found), detail=version)
+
+    make_fix = "Install Homebrew GNU Make 4+: brew install make (provides `gmake`)."
+    make_candidates = ("gmake", "make")
+    best_make_path: str | None = None
+    best_make_version_text = ""
+    best_make_tuple: tuple[int, int] | None = None
+    for name in make_candidates:
+        found = shutil.which(name)
+        if not found:
+            continue
+        rc, version = _run_version([found, "--version"])
+        if rc != 0:
+            continue
+        parsed = _parse_gnu_make_version(version)
+        if best_make_path is None:
+            best_make_path = found
+            best_make_version_text = version
+            best_make_tuple = parsed
+        if parsed is not None and parsed[0] >= 4:
+            best_make_path = found
+            best_make_version_text = version
+            best_make_tuple = parsed
+            break
+    if best_make_path is None:
+        report.fail("TOOL_MAKE", "Required GNU Make 4.0+ (`gmake`) was not found on PATH",
+                    remediation=make_fix)
+    elif best_make_tuple is None or best_make_tuple[0] < 4:
+        ver_label = f"{best_make_tuple[0]}.{best_make_tuple[1]}" if best_make_tuple else (best_make_version_text or "unknown")
+        report.fail(
+            "TOOL_MAKE",
+            f"GNU Make 4.0 or newer is required (found {ver_label} at `{Path(best_make_path).name}`)",
+            path=Path(best_make_path),
+            detail=best_make_version_text,
+            remediation=make_fix,
+        )
+    else:
+        report.pass_("TOOL_MAKE", f"`{Path(best_make_path).name}` (GNU Make 4+) is on PATH and runs",
+                     path=Path(best_make_path), detail=best_make_version_text)
+
+    py_fix = (
+        "Install CPython 3.15 (brew install python@3.15) and ensure it is on PATH "
+        "(or set PYTHON=/opt/homebrew/bin/python3.15)."
+    )
+    py_env = os.environ.get("PYTHON")
+    py_candidates = (py_env,) if py_env else ("python3.15", "python3.14", "python3", "python")
+    py_selected: tuple[str, str] | None = None
+    py_fallback: tuple[str, str] | None = None
+    for name in py_candidates:
+        if not name:
+            continue
+        found = shutil.which(name)
+        if not found:
+            continue
+        rc, version = _run_version([found, "--version"])
+        if rc != 0:
+            if py_fallback is None:
+                py_fallback = (found, version or f"exit {rc}")
+            continue
+        match = _PYTHON_VERSION_LINE.match(version.strip())
+        if match is not None and _supported_python((int(match.group(1)), int(match.group(2)))):
+            py_selected = (found, version)
+            break
+        if py_fallback is None:
+            py_fallback = (found, version)
+    if py_selected is not None:
+        py_path, py_ver = py_selected
+        report.pass_("TOOL_PYTHON", f"`{Path(py_path).name}` is on PATH and runs",
+                     path=Path(py_path), detail=py_ver)
+        if not py_env and shutil.which("python") is None:
+            report.info(
+                "TOOL_PYTHON_ALIAS",
+                "`python` is not on PATH; pass PYTHON to gmake when invoking Makefile directly",
+                detail=f"Example: gmake PYTHON={py_path} ...",
+            )
+    elif py_fallback is not None:
+        py_path, py_ver = py_fallback
+        report.fail(
+            "TOOL_PYTHON",
+            f"`{Path(py_path).name}` is {py_ver.strip() or 'an unknown version'}; Python 3.14.x or 3.15.x is required",
+            path=Path(py_path),
+            detail=py_ver,
+            remediation=py_fix,
+        )
+    else:
+        report.fail("TOOL_PYTHON", "No supported Python 3.14.x or 3.15.x interpreter was found on PATH",
+                    remediation=py_fix)
+
+    try:
+        sdl3 = discover_sdl3_provider(explicit=sdl3_path)
+    except Sdl3ProviderError as exc:
+        report.warn(
+            "DEP_SDL3",
+            "SDL3 development files were not found",
+            detail=str(exc),
+            remediation="Install SDL3 via Homebrew: brew install sdl3",
+        )
+    else:
+        report.pass_(
+            "DEP_SDL3",
+            f"SDL3 {sdl3.version} found ({sdl3.provider})",
+            path=sdl3.root_dir,
+            detail=f"include={sdl3.include_dir} lib={sdl3.import_lib}",
+        )
+
+    try:
+        vk_path = discover_vulkan_sdk(explicit=vulkan_sdk)
+    except VulkanSdkError as exc:
+        report.warn(
+            "DEP_VULKAN",
+            "Vulkan headers and loader were not found",
+            detail=str(exc),
+            remediation="Install Vulkan via Homebrew: brew install vulkan-headers vulkan-loader (or install the LunarG Vulkan SDK and set VULKAN_SDK).",
+        )
+    else:
+        report.pass_(
+            "DEP_VULKAN",
+            "Vulkan headers and loader found",
+            path=vk_path,
+        )
+
+
 def check_build_toolchain(
     report: Report,
     msys_path: Path,
@@ -344,9 +532,11 @@ def check_build_toolchain(
     root: Path | None = None,
     sdl3_path: Path | None = None,
 ) -> None:
-    """The build scope's toolchain checks: MSYS2 UCRT64 on Windows, the Linux build tools elsewhere."""
+    """The build scope's toolchain checks: MSYS2 UCRT64 on Windows, Homebrew/Xcode on macOS, Linux tools elsewhere."""
     if _is_windows_host():
         check_toolchain(report, msys_path, vulkan_sdk, root, sdl3_path=sdl3_path)
+    elif _is_macos_host():
+        check_macos_build_tools(report, vulkan_sdk, sdl3_path=sdl3_path)
     else:
         check_linux_build_tools(report)
 
@@ -1013,7 +1203,7 @@ def discover_sdl3_provider(
             )
 
         lib_dirs = [cand / "lib", cand / "Lib", cand / "lib" / "x64", cand / "Lib" / "x64", cand]
-        lib_names = ("libSDL3.dll.a", "libSDL3.a", "SDL3.lib", "libSDL3.so")
+        lib_names = ("libSDL3.dll.a", "libSDL3.a", "SDL3.lib", "libSDL3.so", "libSDL3.dylib")
         found_lib = None
         for ldir in lib_dirs:
             for lname in lib_names:
@@ -1201,7 +1391,12 @@ def discover_sdl3_provider(
                 ).stdout.strip()
                 root_path = Path(prefix) if prefix else Path("/usr")
                 include_path = Path(inc_dir) if inc_dir else root_path / "include"
-                import_lib = Path(lib_dir) / "libSDL3.so" if lib_dir else root_path / "lib" / "libSDL3.so"
+                lib_base = Path(lib_dir) if lib_dir else root_path / "lib"
+                lib_order = ("libSDL3.dylib", "libSDL3.so") if sys.platform == "darwin" else ("libSDL3.so", "libSDL3.dylib")
+                import_lib = next(
+                    (lib_base / name for name in lib_order if (lib_base / name).is_file()),
+                    lib_base / lib_order[0],
+                )
                 return Sdl3Provider(
                     provider="pkg_config",
                     root_dir=root_path,
@@ -1215,13 +1410,25 @@ def discover_sdl3_provider(
         except (OSError, subprocess.TimeoutExpired):
             pass
 
-    sys_includes = (Path("/usr/include"), Path("/usr/local/include"))
+    sys_includes = (
+        (Path("/opt/homebrew/include"), Path("/usr/local/include"), Path("/usr/include"))
+        if sys.platform == "darwin"
+        else (Path("/usr/include"), Path("/usr/local/include"))
+    )
     found_sys_inc = next((p for p in sys_includes if (p / "SDL3" / "SDL.h").is_file()), None)
     sys_libs = (
-        Path("/usr/lib/x86_64-linux-gnu/libSDL3.so"),
-        Path("/usr/lib64/libSDL3.so"),
-        Path("/usr/lib/libSDL3.so"),
-        Path("/usr/local/lib/libSDL3.so"),
+        (
+            Path("/opt/homebrew/lib/libSDL3.dylib"),
+            Path("/usr/local/lib/libSDL3.dylib"),
+            Path("/usr/lib/libSDL3.dylib"),
+        )
+        if sys.platform == "darwin"
+        else (
+            Path("/usr/lib/x86_64-linux-gnu/libSDL3.so"),
+            Path("/usr/lib64/libSDL3.so"),
+            Path("/usr/lib/libSDL3.so"),
+            Path("/usr/local/lib/libSDL3.so"),
+        )
     )
     found_sys_lib = next((p for p in sys_libs if p.is_file()), None)
     if found_sys_inc and found_sys_lib:
@@ -1237,9 +1444,12 @@ def discover_sdl3_provider(
             is_supported=True,
         )
 
-    raise Sdl3ProviderError(
-        "SDL3 dependency is missing. Install with: sudo apt install libsdl3-dev (or distribution equivalent)."
+    hint = (
+        "brew install sdl3"
+        if sys.platform == "darwin"
+        else "sudo apt install libsdl3-dev (or distribution equivalent)"
     )
+    raise Sdl3ProviderError(f"SDL3 dependency is missing. Install with: {hint}.")
 
 
 def linux_sdl3_gap() -> str | None:

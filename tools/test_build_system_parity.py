@@ -28,6 +28,20 @@ from makefile_text import read_makefile  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 
+
+def _find_gnu_make() -> str | None:
+    if sys.platform == "darwin":
+        return shutil.which("mingw32-make") or shutil.which("gmake") or shutil.which("make")
+    return shutil.which("mingw32-make") or shutil.which("make")
+
+
+def _darwin_wrap_choice(makefile_text: str) -> re.Match[str] | None:
+    """The Makefile's Darwin link-option conditional that selects LD_GC_SECTIONS and the
+    --wrap variables (there may be other posix-Darwin blocks, such as LINK_MAP_VALUE)."""
+    pattern = r"^ifeq \(\$\(NK_TARGET_OS\)-\$\(HOST_KIND\),posix-Darwin\)\n(.*?)^else\n(.*?)^endif"
+    return next((match for match in re.finditer(pattern, makefile_text, re.MULTILINE | re.DOTALL)
+                 if "LD_GC_SECTIONS" in match.group(1)), None)
+
 # The player's own target and the libraries whose PUBLIC include directories it inherits.
 CMAKE_PLAYER_TARGET = "nakagawa_player"
 # The TEST-ONLY minisign 2 (SLH-DSA-SHA2-128s) public key line of
@@ -274,7 +288,8 @@ def make_effective_ui_commands(make: str, assignments: list[str], build_root: st
     """Each player UI object's compile command as Make would run it with every object rebuilt
     (a dry run), keyed by the source it compiles. The command is what Make expands from the
     effective options, not the text of the Makefile."""
-    common = ["--no-print-directory", "NK_INFO_ONLY=1", "GAME_NAME=probe"]
+    common = ["--no-print-directory", "NK_INFO_ONLY=1", "GAME_NAME=probe",
+              f"PYTHON={Path(sys.executable).as_posix()}"]
     listing = subprocess.run(
         [make, "-s", *common, f"BUILD_ROOT={build_root}", *assignments,
          "--eval=nkprint:;@echo $(PLAYER_UI_OBJS) $(PLAYER_UI_TEST_OBJS)", "nkprint"],
@@ -388,7 +403,7 @@ class BuildSystemParityTests(unittest.TestCase):
         dry-run command for every UI object of the player and its UI test, and CMake's compile
         database for every target that compiles those sources, all end with one level and with
         contraction off, so an override of a single unit (the waves, the costliest) is seen."""
-        make = shutil.which("mingw32-make") or shutil.which("make")
+        make = _find_gnu_make()
         cmake = shutil.which("cmake")
         if not make or not cmake:
             self.skipTest("GNU Make and CMake are required")
@@ -448,7 +463,7 @@ class BuildSystemParityTests(unittest.TestCase):
     )
 
     def _ui_make_tool(self) -> str:
-        make = shutil.which("mingw32-make") or shutil.which("make")
+        make = _find_gnu_make()
         if make is None:
             self.skipTest("GNU Make is required")
         if not (shutil.which("gcc") or shutil.which("cc")):
@@ -470,7 +485,8 @@ class BuildSystemParityTests(unittest.TestCase):
             targets = [f"{build_root}/{name}{exe_ext}" for name, _, _ in programs]
             dry = subprocess.run(
                 [make, "--no-print-directory", "-n", "-o", "player-vulkan-check", "-o", "sdl3-check",
-                 "NK_INFO_ONLY=1", "GAME_NAME=probe", f"BUILD_ROOT={build_root}", *targets],
+                 "NK_INFO_ONLY=1", "GAME_NAME=probe", f"BUILD_ROOT={build_root}",
+                 f"PYTHON={Path(sys.executable).as_posix()}", *targets],
                 cwd=ROOT, capture_output=True, text=True, timeout=120)
             self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
             commands = dry.stdout.splitlines()
@@ -496,7 +512,8 @@ class BuildSystemParityTests(unittest.TestCase):
             title_dir = root / "title"
             prepared = subprocess.run(
                 [make, "--no-print-directory", "GAME_NAME=probe", f"BUILD_ROOT={build_root}",
-                 f"BUILD_DIR={title_dir.as_posix()}", "compile-inputs"],
+                 f"BUILD_DIR={title_dir.as_posix()}", f"PYTHON={Path(sys.executable).as_posix()}",
+                 "compile-inputs"],
                 cwd=ROOT, capture_output=True, text=True, timeout=120)
             self.assertEqual(prepared.returncode, 0, prepared.stdout + prepared.stderr)
             self.assertTrue((title_dir / "sr_title_config.h").is_file())
@@ -515,7 +532,7 @@ class BuildSystemParityTests(unittest.TestCase):
                 waves = root / "player-objects/ui/src/ui/nk_ui_waves.o"
                 command = [make, "--no-print-directory", "-o", "player-vulkan-check", "-o", "sdl3-check",
                            "-o", "display-smoke-run", "GAME_NAME=probe", f"BUILD_ROOT={build_root}",
-                           f"BUILD_DIR={title_dir.as_posix()}"]
+                           f"BUILD_DIR={title_dir.as_posix()}", f"PYTHON={Path(sys.executable).as_posix()}"]
                 built = subprocess.run([*command, "NK_UI_OPT=-O2", waves.as_posix()], cwd=ROOT,
                                        capture_output=True, text=True, timeout=120)
                 self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
@@ -547,6 +564,7 @@ class BuildSystemParityTests(unittest.TestCase):
         command = [make, "--no-print-directory", "-o", "player-vulkan-check", "-o", "sdl3-check",
                    "SR_SOURCE_COMMIT=0123456789abcdef0123456789abcdef01234567", "SOURCE_DATE_EPOCH=1700000000",
                    "GAME_NAME=probe", f"BUILD_ROOT={build_root}", f"BUILD_DIR={build_root}/title",
+                   f"PYTHON={Path(sys.executable).as_posix()}",
                    *(["-n"] if dry else []), *(["-B"] if force else []),
                    *[item.replace("@ROOT@", build_root) for item in assignments], *goals]
         return subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=600)
@@ -676,8 +694,7 @@ class BuildSystemParityTests(unittest.TestCase):
             self.assertIn("$(DISC_EXPAND_WRAP_MALLOC)", line)
             self.assertNotIn("--wrap", line)
             self.assertNotIn("NK_TEST_WRAP_MALLOC", line)
-        choice = re.search(r"^ifeq \(\$\(NK_TARGET_OS\)-\$\(HOST_KIND\),posix-Darwin\)\n(.*?)^else\n(.*?)^endif",
-                           self.makefile_text, re.MULTILINE | re.DOTALL)
+        choice = _darwin_wrap_choice(self.makefile_text)
         self.assertIsNotNone(choice, "the Makefile's Darwin link-option choice is missing")
         assert choice is not None
         self.assertRegex(choice.group(1), r"(?m)^DISC_EXPAND_WRAP_MALLOC :=\s*$")
@@ -710,8 +727,7 @@ class BuildSystemParityTests(unittest.TestCase):
         self.assertEqual(len(recipe), 1, "expected one recipe line linking test_nk_zip.c")
         self.assertIn("$(NK_ZIP_WRAP_FREAD)", recipe[0])
         self.assertNotIn("--wrap", recipe[0])
-        choice = re.search(r"^ifeq \(\$\(NK_TARGET_OS\)-\$\(HOST_KIND\),posix-Darwin\)\n(.*?)^else\n(.*?)^endif",
-                           self.makefile_text, re.MULTILINE | re.DOTALL)
+        choice = _darwin_wrap_choice(self.makefile_text)
         self.assertIsNotNone(choice, "the Makefile's Darwin link-option choice is missing")
         assert choice is not None
         self.assertRegex(choice.group(1), r"(?m)^NK_ZIP_WRAP_FREAD :=\s*$")
@@ -735,8 +751,7 @@ class BuildSystemParityTests(unittest.TestCase):
         assert recipe is not None
         self.assertIn("$(PACKAGE_BUILDER_WRAP_KILL)", recipe.group(1))
         self.assertNotIn("--wrap", recipe.group(1))
-        choice = re.search(r"^ifeq \(\$\(NK_TARGET_OS\)-\$\(HOST_KIND\),posix-Darwin\)\n(.*?)^else\n(.*?)^endif",
-                           self.makefile_text, re.MULTILINE | re.DOTALL)
+        choice = _darwin_wrap_choice(self.makefile_text)
         self.assertIsNotNone(choice, "the Makefile's Darwin link-option choice is missing")
         assert choice is not None
         self.assertRegex(choice.group(1), r"(?m)^PACKAGE_BUILDER_WRAP_KILL :=\s*$")
@@ -838,8 +853,7 @@ class BuildSystemParityTests(unittest.TestCase):
         self.assertIn("$(GE_PATCH_TESS_WRAP_MALLOC)", recipe)
         self.assertNotIn("--wrap", recipe)
         self.assertNotIn("NK_TEST_WRAP_MALLOC", recipe)
-        choice = re.search(r"^ifeq \(\$\(NK_TARGET_OS\)-\$\(HOST_KIND\),posix-Darwin\)\n(.*?)^else\n(.*?)^endif",
-                           self.makefile_text, re.MULTILINE | re.DOTALL)
+        choice = _darwin_wrap_choice(self.makefile_text)
         self.assertIsNotNone(choice, "the Makefile's Darwin link-option choice is missing")
         assert choice is not None
         self.assertRegex(choice.group(1), r"(?m)^GE_PATCH_TESS_WRAP_MALLOC :=\s*$")
@@ -1015,9 +1029,7 @@ class BuildSystemParityTests(unittest.TestCase):
                 self.makefile_text,
                 rf'"\$\(PYTHON\)" -c "\$\(NK_UPDATE_KEY_READER\)" "\$\({name}\)" {kind}\)',
             )
-        python = shutil.which("python") or shutil.which("python3")
-        if not python:
-            self.skipTest("Python is required for the behavioural check")
+        python = sys.executable
         line, comment = TEST_ONLY_MINISIGN_PUBLIC_KEY, TEST_ONLY_KEY_COMMENT
         pq_line = TEST_ONLY_MINISIGN2_PUBLIC_KEY
         with tempfile.TemporaryDirectory() as tmp:
@@ -1036,12 +1048,13 @@ class BuildSystemParityTests(unittest.TestCase):
             self.assertEqual(proc.stdout.strip(), "", proc.stderr)
             # A malformed committed key stops the build at parse time, even for help.
             path.write_bytes(f"{comment}\nnot a key\n".encode("ascii"))
-            make = shutil.which("mingw32-make") or shutil.which("make")
+            make = _find_gnu_make()
             if not make:
                 self.skipTest("GNU Make is required for the build-stop check")
+            python_arg = f"PYTHON={Path(python).as_posix()}"
             proc = subprocess.run(
                 [make, "--no-print-directory", "help", f"NK_UPDATE_KEY_FILE={path.as_posix()}",
-                 f"BUILD_DIR={(Path(tmp) / 'help-build').as_posix()}"],
+                 python_arg, f"BUILD_DIR={(Path(tmp) / 'help-build').as_posix()}"],
                 cwd=ROOT, capture_output=True, text=True, timeout=120,
             )
             self.assertNotEqual(proc.returncode, 0, proc.stdout)
@@ -1051,7 +1064,7 @@ class BuildSystemParityTests(unittest.TestCase):
             missing = Path(tmp) / "absent_pq.pub"
             proc = subprocess.run(
                 [make, "--no-print-directory", "help", f"NK_UPDATE_KEY_FILE={path.as_posix()}",
-                 f"NK_UPDATE_KEY_PQ_FILE={missing.as_posix()}",
+                 f"NK_UPDATE_KEY_PQ_FILE={missing.as_posix()}", python_arg,
                  f"BUILD_DIR={(Path(tmp) / 'help-build').as_posix()}"],
                 cwd=ROOT, capture_output=True, text=True, timeout=120,
             )
@@ -1062,7 +1075,7 @@ class BuildSystemParityTests(unittest.TestCase):
             pq_path.write_bytes(f"{comment}\n{pq_line}\n".encode("ascii"))
             proc = subprocess.run(
                 [make, "--no-print-directory", "help", f"NK_UPDATE_KEY_FILE={path.as_posix()}",
-                 f"NK_UPDATE_KEY_PQ_FILE={pq_path.as_posix()}",
+                 f"NK_UPDATE_KEY_PQ_FILE={pq_path.as_posix()}", python_arg,
                  f"BUILD_DIR={(Path(tmp) / 'help-build').as_posix()}"],
                 cwd=ROOT, capture_output=True, text=True, timeout=120,
             )
@@ -1251,7 +1264,7 @@ class BuildSystemParityTests(unittest.TestCase):
         self.assertIn("PROVENANCE_REFRESH_APPLY_POLICY", self.makefile_text)
 
     def _readiness_dry_run(self, *assignments: str) -> list[str]:
-        make = shutil.which("mingw32-make") or shutil.which("make")
+        make = _find_gnu_make()
         if not make or not shutil.which("git"):
             self.skipTest("GNU Make and git are required for the readiness dry run")
         # Parsing writes beneath BUILD_ROOT (the SDL3 discovery fragment), so it is a scratch tree.
@@ -1259,7 +1272,8 @@ class BuildSystemParityTests(unittest.TestCase):
         self.addCleanup(build_root.cleanup)
         proc = subprocess.run(
             [make, "-n", "--no-print-directory", "readiness", "NK_TRUSTED_LEDGER=unused",
-             f"BUILD_ROOT={Path(build_root.name).as_posix()}", *assignments],
+             f"BUILD_ROOT={Path(build_root.name).as_posix()}",
+             f"PYTHON={Path(sys.executable).as_posix()}", *assignments],
             cwd=ROOT, capture_output=True, text=True, timeout=120,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -1395,7 +1409,7 @@ class BuildSystemParityTests(unittest.TestCase):
     def test_run_starts_the_title_the_compile_goal_links(self) -> None:
         """run executes TITLE_OUTPUT (no .exe on POSIX), with ./ only for a relative path, and
         refuses an Android build, whose output is a shared library, by name."""
-        make = shutil.which("mingw32-make") or shutil.which("make")
+        make = _find_gnu_make()
         if not make:
             self.skipTest("GNU Make is required")
         ext = ".exe" if sys.platform == "win32" else ""
@@ -1405,7 +1419,8 @@ class BuildSystemParityTests(unittest.TestCase):
             def dry_run(*assignments: str) -> subprocess.CompletedProcess:
                 return subprocess.run(
                     [make, "-n", "-o", "all", "--no-print-directory", "run", "NK_INFO_ONLY=1",
-                     "GAME_NAME=probe", f"BUILD_ROOT={build_root}", *assignments],
+                     "GAME_NAME=probe", f"BUILD_ROOT={build_root}",
+                     f"PYTHON={Path(sys.executable).as_posix()}", *assignments],
                     cwd=ROOT, capture_output=True, text=True, timeout=120,
                 )
 
@@ -1447,15 +1462,15 @@ class BuildSystemParityTests(unittest.TestCase):
             "ifeq ($(strip $(filter clean distclean,$(MAKECMDGOALS))$(NK_INFO_ONLY)),)",
             self.makefile_text,
         )
-        make = shutil.which("mingw32-make") or shutil.which("make")
-        python = shutil.which("python") or shutil.which("python3")
-        if not make or not python:
-            self.skipTest("GNU Make and Python are required for the behavioural check")
+        make = _find_gnu_make()
+        if not make:
+            self.skipTest("GNU Make is required for the behavioural check")
         with tempfile.TemporaryDirectory() as tmp:
             build_root = Path(tmp) / "help-build"
             build_dir = build_root / "probe"
             command = [make, "--no-print-directory", f"BUILD_ROOT={build_root.as_posix()}",
-                       f"BUILD_DIR={build_dir.as_posix()}"]
+                       f"BUILD_DIR={build_dir.as_posix()}",
+                       f"PYTHON={Path(sys.executable).as_posix()}"]
             proc = subprocess.run(
                 [*command, "help"],
                 cwd=ROOT, capture_output=True, text=True, timeout=120,
@@ -1691,11 +1706,12 @@ class GpuCoherenceMutantWiringTests(unittest.TestCase):
 
     def test_make_help_reports_both_ge_line_and_specular_mutant_counts(self) -> None:
         """The public help must retain the line and specular counts when their table rows merge."""
-        make = shutil.which("mingw32-make") or shutil.which("make")
+        make = _find_gnu_make()
         if not make:
             self.skipTest("GNU Make is required to read public help")
         proc = subprocess.run(
-            [make, "--no-print-directory", "help"], cwd=ROOT, capture_output=True, text=True, timeout=120,
+            [make, "--no-print-directory", "help", f"PYTHON={Path(sys.executable).as_posix()}"],
+            cwd=ROOT, capture_output=True, text=True, timeout=120,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         recipes = (ROOT / "mk/selftests.mk").read_text(encoding="utf-8")
@@ -1767,7 +1783,7 @@ class GpuMutantSharedObjectTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.make = shutil.which("mingw32-make") or shutil.which("make")
+        cls.make = _find_gnu_make()
         cls.shell = shutil.which("sh")
 
     def setUp(self) -> None:
@@ -1783,7 +1799,7 @@ class GpuMutantSharedObjectTests(unittest.TestCase):
         assert self.make is not None
         done = subprocess.run(
             [self.make, "-n", "-B", "--no-print-directory", "CC=gcc", f"BUILD_ROOT={self.build_root}",
-             f"BUILD_DIR={self.build_dir}", *goals],
+             f"BUILD_DIR={self.build_dir}", f"PYTHON={Path(sys.executable).as_posix()}", *goals],
             cwd=ROOT, capture_output=True, text=True, timeout=300,
         )
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)

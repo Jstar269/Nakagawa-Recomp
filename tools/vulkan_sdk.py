@@ -9,7 +9,9 @@ from __future__ import annotations
 from collections.abc import Iterable
 from pathlib import Path
 import os
+import platform
 import re
+import sys
 
 
 class VulkanSdkError(RuntimeError):
@@ -42,6 +44,26 @@ def _resolve(path: Path) -> Path:
         return path.expanduser()
 
 
+def _macos_sdk_root(path: Path) -> Path | None:
+    """Return the usable macOS Vulkan root (either *path* or *path*/macOS), or None.
+
+    Kept separate from HEADER_CANDIDATES/LIBRARY_CANDIDATES so Windows PowerShell
+    parity with tools/vulkan_sdk.ps1 stays exact.
+    """
+
+    root = _resolve(path)
+    if (root / "include" / "vulkan" / "vulkan.h").is_file() and any(
+        (root / "lib" / lib).is_file() for lib in ("libvulkan.dylib", "libvulkan.1.dylib")
+    ):
+        return root
+    macos_sub = root / "macOS"
+    if (macos_sub / "include" / "vulkan" / "vulkan.h").is_file() and any(
+        (macos_sub / "lib" / lib).is_file() for lib in ("libvulkan.dylib", "libvulkan.1.dylib")
+    ):
+        return _resolve(macos_sub)
+    return None
+
+
 def is_usable_vulkan_sdk(path: Path) -> bool:
     """Return whether *path* contains the header and import library the build needs."""
 
@@ -50,7 +72,11 @@ def is_usable_vulkan_sdk(path: Path) -> bool:
     def present(candidates: tuple[tuple[str, ...], ...]) -> bool:
         return any(root.joinpath(*candidate).is_file() for candidate in candidates)
 
-    return present(HEADER_CANDIDATES) and present(LIBRARY_CANDIDATES)
+    if present(HEADER_CANDIDATES) and present(LIBRARY_CANDIDATES):
+        return True
+    if sys.platform == "darwin":
+        return _macos_sdk_root(root) is not None
+    return False
 
 
 def _version_key(name: str) -> tuple[int, ...] | None:
@@ -64,8 +90,19 @@ SOURCE_EXPLICIT = "explicit path"
 SOURCE_ENVIRONMENT = "VULKAN_SDK"
 SOURCE_INSTALL_ROOT = "Vulkan SDK install folder"
 SOURCE_UCRT64 = "MSYS2 UCRT64 packages"
+SOURCE_HOMEBREW = "Homebrew Vulkan packages"
 
 _DEFAULT_UCRT64_PREFIX = r"C:\msys64\ucrt64"
+
+
+def default_macos_prefixes() -> list[Path]:
+    """The Homebrew prefixes to inspect on macOS, native architecture first."""
+
+    if sys.platform != "darwin":
+        return []
+    if platform.machine().lower() in {"arm64", "aarch64"}:
+        return [Path("/opt/homebrew"), Path("/usr/local")]
+    return [Path("/usr/local"), Path("/opt/homebrew")]
 
 
 def default_ucrt64_prefixes() -> list[Path]:
@@ -123,6 +160,10 @@ def discover_vulkan_sdk_source(
     explicit_value = str(explicit) if explicit is not None else ""
     if explicit_value.strip():
         candidate = _resolve(Path(explicit_value))
+        if sys.platform == "darwin":
+            macos_root = _macos_sdk_root(candidate)
+            if macos_root is not None:
+                return macos_root, SOURCE_EXPLICIT
         if is_usable_vulkan_sdk(candidate):
             return candidate, SOURCE_EXPLICIT
         raise VulkanSdkError(
@@ -133,6 +174,10 @@ def discover_vulkan_sdk_source(
     environment_value = os.environ.get("VULKAN_SDK") if environment is None else environment
     if environment_value and environment_value.strip():
         candidate = _resolve(Path(environment_value))
+        if sys.platform == "darwin":
+            macos_root = _macos_sdk_root(candidate)
+            if macos_root is not None:
+                return macos_root, SOURCE_ENVIRONMENT
         if is_usable_vulkan_sdk(candidate):
             return candidate, SOURCE_ENVIRONMENT
         raise VulkanSdkError(
@@ -152,6 +197,10 @@ def discover_vulkan_sdk_source(
             candidates.append((version, directory))
 
     for _version, candidate in sorted(candidates, key=lambda item: item[0], reverse=True):
+        if sys.platform == "darwin":
+            macos_root = _macos_sdk_root(candidate)
+            if macos_root is not None:
+                return macos_root, SOURCE_INSTALL_ROOT
         if is_usable_vulkan_sdk(candidate):
             return _resolve(candidate), SOURCE_INSTALL_ROOT
 
@@ -162,10 +211,19 @@ def discover_vulkan_sdk_source(
         if is_usable_vulkan_sdk(Path(prefix)):
             return _resolve(Path(prefix)), SOURCE_UCRT64
 
+    # On macOS (when callers did not explicitly pass ucrt64_prefixes=()), fall back to
+    # Homebrew vulkan-headers + vulkan-loader prefixes (/opt/homebrew or /usr/local).
+    if sys.platform == "darwin" and ucrt64_prefixes is None:
+        for prefix in default_macos_prefixes():
+            macos_root = _macos_sdk_root(prefix)
+            if macos_root is not None:
+                return macos_root, SOURCE_HOMEBREW
+
     raise VulkanSdkError(
         "No usable Vulkan SDK found. Pass --vulkan-sdk <path>, set VULKAN_SDK to a current "
-        "SDK containing Include/vulkan/vulkan.h and Lib/vulkan-1.lib, or install the MSYS2 "
-        "UCRT64 vulkan-headers and vulkan-loader packages."
+        "SDK containing Include/vulkan/vulkan.h and Lib/vulkan-1.lib, install the MSYS2 "
+        "UCRT64 vulkan-headers and vulkan-loader packages, or on macOS run: "
+        "brew install vulkan-headers vulkan-loader."
     )
 
 

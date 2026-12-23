@@ -17,7 +17,7 @@
 # Prefer tools/nk_manager.ps1 (sets the correct values automatically).
 # The title link writes its object list with $(file ...), which needs GNU Make 4.0 or newer.
 ifeq ($(filter 4.% 5.% 6.% 7.% 8.% 9.%,$(MAKE_VERSION)),)
-$(error GNU Make 4.0 or newer is required (found $(MAKE_VERSION)); install a current GNU Make such as MSYS2 UCRT64 mingw32-make)
+$(error GNU Make 4.0 or newer is required (found $(MAKE_VERSION)); install a current GNU Make such as MSYS2 UCRT64 mingw32-make or Homebrew GNU Make ('brew install make', invoked as gmake))
 endif
 
 GAME_NAME  ?= mygame
@@ -163,6 +163,19 @@ else ifeq ($(NK_TARGET),android)
 NK_TARGET_OS := android
 else
 $(error NK_TARGET '$(NK_TARGET)' is not a target this Makefile builds; leave it empty to build for this host, or set NK_TARGET=android)
+endif
+# HOST_KIND names the build host's operating system for the few link options whose spelling
+# depends on the linker rather than the compiler: Windows_NT on Windows, otherwise what
+# `uname -s` prints (Linux, Darwin). A value from the command line or the environment wins,
+# so `make -n OS= HOST_KIND=Darwin <target>` shows a Mac's link lines (on Windows, OS= is
+# needed too, or the target stays Windows).
+# Defined here so POSIX_RUNTIME_LIBS, PLAYER_EXTRA_LIBS and runpath choices all see it.
+ifndef HOST_KIND
+ifeq ($(OS),Windows_NT)
+HOST_KIND := Windows_NT
+else
+HOST_KIND := $(shell uname -s 2>/dev/null)
+endif
 endif
 # Quote the executable in recipes so explicit Windows paths with spaces work.
 PYTHON     ?= python
@@ -389,7 +402,11 @@ LDFLAGS ?= $(SDL3_LDFLAGS) $(if $(VULKAN_SDK),-L"$(VULKAN_SDK)/Lib" -L"$(VULKAN_
 # Optional per-package linker map. Kept separate from LDFLAGS so package builds
 # can request it without replacing the SDK/library search paths.
 LINK_MAP ?=
+ifeq ($(NK_TARGET_OS)-$(HOST_KIND),posix-Darwin)
+LINK_MAP_VALUE = -Wl,-map,$(LINK_MAP)
+else
 LINK_MAP_VALUE = -Wl,-Map,$(LINK_MAP)
+endif
 LINK_MAP_ARG = $(if $(strip $(LINK_MAP)),$(LINK_MAP_VALUE),)
 # DirectInput (-ldinput8 -ldxguid) removed: gui.c controller input is now handled entirely by
 # the SDL3 gamepad subsystem (src/rt/gpu_sdl3vk). -lole32 stays (Media Foundation, h264_mf.c);
@@ -468,23 +485,11 @@ TITLE_LINK_FLAGS :=
 TITLE_ANDROID_OBJ :=
 endif
 
-# HOST_KIND names the build host's operating system for the few link options whose spelling
-# depends on the linker rather than the compiler: Windows_NT on Windows, otherwise what
-# `uname -s` prints (Linux, Darwin). A value from the command line or the environment wins,
-# so `make -n OS= HOST_KIND=Darwin <target>` shows a Mac's link lines (on Windows, OS= is
-# needed too, or the target stays Windows).
-ifndef HOST_KIND
-ifeq ($(OS),Windows_NT)
-HOST_KIND := Windows_NT
-else
-HOST_KIND := $(shell uname -s 2>/dev/null)
-endif
-endif
-# Run paths of a Linux link (#306). The loader finds a shared library through a run path
+# Run paths of a Linux or macOS link (#306). The loader finds a shared library through a run path
 # recorded in the executable, and a run path that names a folder of the machine that linked it
 # (SDL3's pkg-config file would write /usr/local/lib) is wrong on every other machine. Both
-# variables list folders relative to the executable, as `$ORIGIN`-relative entries, so an
-# install keeps working wherever it is moved to; no entry is ever absolute.
+# variables list folders relative to the executable (`$ORIGIN` on Linux, `@loader_path` on macOS),
+# so an install keeps working wherever it is moved to; no entry is ever absolute.
 #   PLAYER_RUNPATH_ORIGIN   the player looks beside itself: the install's bin/ folder holds
 #                           the SDL3 libraries the way it holds the DLLs on Windows. An
 #                           ordinary build finds SDL3 in the system folders as before.
@@ -496,6 +501,10 @@ PLAYER_RUNPATH_ORIGIN ?= .
 RUNTIME_RUNPATH_ORIGIN ?=
 ifeq ($(NK_TARGET_OS)-$(HOST_KIND),posix-Linux)
 NK_RUNPATH_FLAGS = $(foreach d,$(1),-Wl,-rpath,'$$ORIGIN$(if $(filter-out .,$(d)),/$(d))')
+PLAYER_RUNPATH_FLAGS = $(call NK_RUNPATH_FLAGS,$(PLAYER_RUNPATH_ORIGIN))
+RUNTIME_RUNPATH_FLAGS = $(call NK_RUNPATH_FLAGS,$(RUNTIME_RUNPATH_ORIGIN))
+else ifeq ($(NK_TARGET_OS)-$(HOST_KIND),posix-Darwin)
+NK_RUNPATH_FLAGS = $(foreach d,$(1),-Wl,-rpath,'@loader_path$(if $(filter-out .,$(d)),/$(d))')
 PLAYER_RUNPATH_FLAGS = $(call NK_RUNPATH_FLAGS,$(PLAYER_RUNPATH_ORIGIN))
 RUNTIME_RUNPATH_FLAGS = $(call NK_RUNPATH_FLAGS,$(RUNTIME_RUNPATH_ORIGIN))
 else
@@ -520,6 +529,7 @@ endif
 # (SHARED_HELPERS_WRAP_MALLOC; CMakeLists.txt makes the same choice for test_shared_helpers).
 ifeq ($(NK_TARGET_OS)-$(HOST_KIND),posix-Darwin)
 LD_GC_SECTIONS := -Wl,-dead_strip
+override CFLAGS += -D_DARWIN_C_SOURCE
 DISC_EXPAND_WRAP_MALLOC :=
 GE_PATCH_TESS_WRAP_MALLOC :=
 SHARED_HELPERS_WRAP_MALLOC :=
