@@ -742,8 +742,9 @@ declares.
     held button, `press_flag_offset`. It is changed on the evidence of its code. No private run has shown the panel.
 - **Measured, 17.0.0-pre1** (recorded in the pull request of #5600). Private runs on the fixed clock
   (`SR_DETERMINISTIC_CLOCK=1`), the same presses in each. From the confirmed name
-  to the Single Player menu, with CROSS held for 16 VBLANKs every 240: 2,172 VBLANKs in the authentic game, 3,592 with
-  16.0.0-pre1 and 2,152 with 17.0.0-pre1. With an item window put into the greeting by a
+  to the Single Player menu, with CROSS held for 4, 8 or 16 VBLANKs and repeated every 181, 240 or 241 (one run per
+  cell): 1,932 to 1,952 (181), 2,172 (240) and 2,172 to 2,192 VBLANKs (241) in the authentic game, 2,652 to 3,612 with
+  16.0.0-pre1, and 1,932, 2,152 to 2,172 and 2,172 with 17.0.0-pre1. With an item window put into the greeting by a
   changed word in memory, the window opens in 46 VBLANKs and closes in 39 (the authentic game: 46 and 38), where
   16.0.0-pre1 never opened it in 3,700. No such window was reached by playing.
 - **Not run.** A run on a fully idle host, a measurement of whether 15.0.0-pre1 costs more per update
