@@ -52781,6 +52781,318 @@ static void test_at3_data_runs_out_5432(void) {
     tk_close(id);
 }
 
+/* A game that changes the loop count while refills for the old count wait in its ring: the next
+ * samples are those of the new count, in every case below (UNMEASURED: a PSP plays what follows the
+ * loop from the second buffer). `by_context` writes the count into the ID's guest context. */
+static void test_at3_loop_count_change_5634(void) {
+    enum { RING = TD1096_HEADER + 68u + 8u * TD_MONO_FRAME + 10u };
+    static const struct { uint32_t start, end; int before, after; uint32_t call, by_context; const char *what; } rows[] = {
+        {5300u, 12000u, -1, 0, 8u, 0u, "#5634: a loop count of 0 in the first pass plays on past the loop end"},
+        {5300u, 12000u, -1, 0, 16u, 0u, "#5634: a loop count of 0 in the second pass plays on past the loop end"},
+        {5300u, 12000u, -1, 0, 8u, 1u, "#5634: a loop count of 0 written to the context does too"},
+        {1500u, 4000u, -1, 0, 1u, 0u, "#5634: a loop count of 0 drops every refill waiting in the ring"},
+        {1500u, 4000u, -1, 1, 1u, 0u, "#5634: a lower loop count keeps the refills it still needs"},
+        {1500u, 4000u, 1, 3, 1u, 0u, "#5634: a higher loop count loops again before what follows the loop"},
+    };
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    for (unsigned r = 0; r < sizeof(rows) / sizeof(rows[0]); r++) {
+        (void)tk_add_loop(tk_build_at3(TK_AT3_OFFSET, TK_AT3_SAMPLES), 68u, rows[r].start, rows[r].end);
+        const uint32_t id = tk_open(RING);
+        const uint32_t info = tk_call(0x231fc6b7u /* _sceAtracGetContextAddress */, id, 0u, 0u, 0u) + 0x80u;
+        int loops = rows[r].before;
+        uint32_t end = 0u, pos = 0u;
+        int ok = id < 8u && tk_call(TK_SET_LOOP, id, (uint32_t)loops, 0u, 0u) == 0u;
+        for (unsigned c = 0; ok && !end && c < 90u; c++) {
+            ok = tk_feed(id);
+            if (c == rows[r].call) {
+                loops = rows[r].after;
+                if (rows[r].by_context) MEM_W32(info + 0x28u, (uint32_t)loops);
+                else ok = ok && tk_call(TK_SET_LOOP, id, (uint32_t)loops, 0u, 0u) == 0u;
+                ok = ok && tk_feed(id);
+            }
+            const uint32_t room = 1024u - (pos + 1093u) % 1024u;
+            ok = ok && tk_decode(id, &end) == (int)room && tk_same_sound(pos, room);
+            pos += room;
+            if (loops != 0 && pos > rows[r].end - TK_AT3_OFFSET) {
+                pos = rows[r].start - TK_AT3_OFFSET;
+                if (loops > 0) loops--;
+            }
+        }
+        expect(ok && end == 1u && loops == 0 && pos == TK_AT3_SAMPLES, rows[r].what);
+        tk_close(id);
+    }
+    /* A count set with the bytes after the loop end already in a full ring asks for the loop at once,
+     * so the game has time to read it. */
+    (void)tk_add_loop(tk_build_at3(TK_AT3_OFFSET, TK_AT3_SAMPLES), 68u, 1500u, 4000u);
+    const uint32_t id = tk_open(RING);
+    int ok = id < 8u && tk_feed(id) && tk_call(TK_SET_LOOP, id, 0xffffffffu, 0u, 0u) == 0u &&
+             tk_call(NID_SCE_ATRAC_GET_STREAM_DATA_INFO, id, TK_OUT + 12u, TK_OUT + 16u, TK_OUT + 20u) == 0u;
+    expect(ok && MEM_R32(TK_OUT + 16u) >= TD_MONO_FRAME &&
+               MEM_R32(TK_OUT + 20u) == TD1096_HEADER + 68u,
+           "#5634: a loop count set with a full ring asks for the loop refill before the loop end");
+    tk_close(id);
+    /* Loops turned on past the loop end, two refills queued, then off again: at once, or after the
+     * one call that goes back to the loop. */
+    for (unsigned looped = 0; looped < 2u; looped++) {
+        const uint32_t ring = tk_open(RING);
+        uint32_t end = 0u, pos = 0u;
+        ok = ring < 8u;
+        for (unsigned c = 0; ok && !end && c < 60u; c++) {
+            if (c == 6u) ok = tk_call(TK_SET_LOOP, ring, 3u, 0u, 0u) == 0u && tk_feed(ring) && tk_feed(ring);
+            if (c == 6u + looped) ok = ok && tk_call(TK_SET_LOOP, ring, 0u, 0u, 0u) == 0u;
+            if (c >= 6u + looped) ok = ok && tk_feed(ring);
+            const uint32_t room = 1024u - (pos + 1093u) % 1024u;
+            /* Not tk_decode: sceAtracGetNextSample announces the last call short until #3776. */
+            ok = ok && td1096_decode(ring, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == 0u &&
+                 MEM_R32(TK_OUT) == room && tk_same_sound(pos, room);
+            end = MEM_R32(TK_OUT + 4u);
+            pos = looped && c == 6u ? 1500u - TK_AT3_OFFSET : pos + room;
+        }
+        expect(ok && end == 1u && pos == TK_AT3_SAMPLES,
+               looped ? "#5634: loops turned on past the loop end and off after one loop play on"
+                      : "#5634: loops turned on past the loop end and off at once play on");
+        tk_close(ring);
+    }
+}
+
+/* A loop at the end of a stream whose file goes on: a game that feeds only when a decode asks for
+ * data hears the loop, not the rest of the ring. */
+static void test_at3_loop_fed_late_5634(void) {
+    enum { RING = TD1096_HEADER + 68u + 8u * TD_MONO_FRAME + 10u, SAMPLES = 15000u, START = 6000u };
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    (void)tk_add_loop(tk_build_at3(TK_AT3_OFFSET, SAMPLES), 68u, START, TK_AT3_OFFSET + SAMPLES - 1u);
+    const uint32_t id = tk_open(RING);
+    uint32_t pos = 0u, rewinds = 0u;
+    int ok = id < 8u && tk_call(TK_SET_LOOP, id, 0xffffffffu, 0u, 0u) == 0u;
+    for (unsigned c = 0; ok && rewinds < 3u && c < 90u; c++) {
+        uint32_t ret = td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u);
+        if (ret == ATRAC_ERROR_BUFFER_IS_EMPTY)
+            ret = tk_feed(id) ? td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) : 1u;
+        uint32_t room = 1024u - (pos + 1093u) % 1024u;
+        if (room > SAMPLES - pos) room = SAMPLES - pos;
+        ok = ret == 0u && MEM_R32(TK_OUT) == room && tk_same_sound(pos, room);
+        pos += room;
+        if (pos == SAMPLES) {
+            pos = START - TK_AT3_OFFSET;
+            rewinds++;
+        }
+    }
+    expect(ok && rewinds == 3u, "#5634: a loop fed only on request does not play what follows the last sample");
+    tk_close(id);
+}
+
+/* A loop count set after the end flag (UNMEASURED): the next call starts with the loop. */
+static void test_atrac3plus_loop_after_end_5685(void) {
+    enum { FULL = TK_AT3P_FRAMES * 2048u - 2416u };   /* the samples fill the data exactly */
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    for (unsigned r = 0; r < 3u; r++) {
+        const int streamed = r == 2u;
+        const uint32_t size = tk_build_at3p(0x800u);
+        if (r == 1u) MEM_W32(TK_FILE + 80u, FULL);
+        const uint32_t id = tk_open(streamed ? 0x4500u : size);
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        uint32_t end = 0u;
+        int ok = id < 8u;
+        for (unsigned c = 0; ok && !end && c < 130u; c++) {
+            ok = tk_decode(id, &end) > 0;
+            if (streamed && !end) ok = ok && tk_feed(id);
+        }
+        ok = ok && end == 1u && tk_call(TK_SET_LOOP, id, 0xffffffffu, 0u, 0u) == 0u;
+        if (streamed)
+            ok = ok && td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) ==
+                           ATRAC_ERROR_BUFFER_IS_EMPTY && tk_feed(id);
+        ok = ok && tk_decode(id, &end) == 1680 && end == 0u &&
+             tk_word(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, id) == 1680u && tk_decode(id, &end) == 2048;
+        expect(ok && sr_hle_test_unmodelled_stops() == stops,
+               r == 0u ? "#5685: a loop count set after the end plays the track again at once"
+               : r == 1u ? "#5685: the same where the samples fill the data exactly"
+                         : "#5685: the same for a stream, once it is fed");
+        tk_close(id);
+    }
+    /* A loop start past the last sample names no sample: the loop goes back to the track's start. */
+    const uint32_t id = tk_open(tk_add_loop(tk_build_at3p(0x800u), 88u, 300000u, 4095u));
+    uint32_t end = 0u;
+    expect(id < 8u && tk_call(TK_SET_LOOP, id, 0xffffffffu, 0u, 0u) == 0u && tk_decode(id, &end) == 1680 &&
+               tk_decode(id, &end) == 2048 && tk_word(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, id) == 0u &&
+               tk_decode(id, &end) == 1680,
+           "#5634: a loop start past the last sample loops from the start");
+    tk_close(id);
+}
+
+/* ATRAC3+ whose data chunk claims frames the file does not hold: 0x80630023 and no end flag, as
+ * c0mono.expected recorded for ATRAC3 (INFERRED for ATRAC3+). */
+static void test_atrac3plus_data_overrun_5432(void) {
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    for (unsigned r = 0; r < 4u; r++) {
+        const uint32_t missing = 1u + r / 2u, streamed = r & 1u;
+        const uint32_t size = tk_build_at3p(0x800u) - missing * TK_AT3P_FRAME;
+        MEM_W32(TK_FILE + 4u, size - 8u);
+        const uint32_t id = tk_open(streamed ? 0x4500u : size);
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        uint32_t end = 0u, calls = 0u;
+        int ok = id < 8u;
+        while (ok && calls < TK_AT3P_FRAMES - 1u - missing) {
+            ok = tk_decode(id, &end) == (calls ? 2048 : 1680) && end == 0u;
+            if (streamed) ok = ok && tk_feed(id);
+            calls++;
+        }
+        for (unsigned again = 0; again < 2u; again++)
+            ok = ok && td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) ==
+                           ATRAC_ERROR_BUFFER_IS_EMPTY &&
+                 MEM_R32(TK_OUT) == 0u && MEM_R32(TK_OUT + 4u) == 0u;
+        expect(ok && sr_hle_test_unmodelled_stops() == stops,
+               streamed ? "#5432: an ATRAC3+ stream with a data chunk past the file's end asks for data"
+                        : "#5432: a whole ATRAC3+ track with a data chunk past the file's end asks for data");
+        tk_close(id);
+    }
+}
+
+/* The largest sample count a header can claim: the track still ends with its last frame (#5432). */
+static void test_at3_largest_sample_count_5432(void) {
+    enum { SIZE = TD1096_HEADER + 5u * TD1096_FRAME };
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    for (int streamed = 0; streamed <= 1; streamed++) {
+        td1096_build_at3_frames(TK_FILE, 0x0270u, 5u, 0x7fffffffu, 1024u);
+        const uint32_t id = tk_open(streamed ? SIZE - TD1096_FRAME : SIZE);
+        const unsigned calls = streamed ? 4u : 5u;
+        uint32_t end = 0u;
+        int ok = id < 8u;
+        for (unsigned c = 0; ok && c < calls; c++) {
+            ok = tk_decode(id, &end) == (c ? 1024 : 955) && end == (c + 1u == calls ? 1u : 0u);
+            if (streamed && c == 0u) ok = ok && tk_feed(id);
+        }
+        for (unsigned again = 0; again < 2u; again++)
+            ok = ok && td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) ==
+                           ATRAC_ERROR_DECODE_DATA_AFTER_END;
+        /* A seek to a sample the data does not reach is past the end too. */
+        if (!streamed)
+            ok = ok && tk_call(TK_RESET, id, 100000u, 0u, 0u) == 0u &&
+                 td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) ==
+                     ATRAC_ERROR_DECODE_DATA_AFTER_END;
+        expect(ok, streamed ? "#5432: a stream that claims 0x7fffffff samples ends with its last frame"
+                            : "#5432: a whole track that claims 0x7fffffff samples ends with its last frame");
+        tk_close(id);
+    }
+}
+
+/* Where the sound starts: a 12-byte fact chunk, a start in frame 2 or later, and an ATRAC3+ stream's
+ * first frame, which is decoded after frame 0. */
+static void test_atrac_start_rules_5685(void) {
+    enum { RING = TD1096_HEADER + 8u * TD_MONO_FRAME + 10u, AT3P_UNIT = 9u, AT3P_UNITS = 8u, AT3P_DATA = 0x60u };
+    /* atrac3p_selftest.c's synthetic mono unit, which is not silent. */
+    static const uint8_t unit[AT3P_UNIT] = { 0x10, 0x5b, 0x7f, 0xcf, 0xf6, 0x7f, 0x67, 0xcb, 0x40 };
+    static int16_t first[1680];
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    uint32_t end = 0u;
+    /* sas.expected: offsets 1024 and 1024 start at sample 1093. Two different ones are not measured
+     * and keep the whole first frame. */
+    for (unsigned r = 0; r < 2u; r++) {
+        uint32_t size = tk_build_at3(TK_AT3_OFFSET, TK_AT3_SAMPLES);
+        uint8_t *f = &g_mem[TK_FILE - 0x08000000u];
+        memmove(f + 72u, f + 68u, size - 68u);
+        size += 4u;
+        fixture_wr32(f + 4u, size - 8u);
+        fixture_wr32(f + 56u, 12u);
+        fixture_wr32(f + 68u, r ? 2048u : 1024u);
+        const uint32_t id = tk_open(size);
+        expect(id < 8u && tk_decode(id, &end) == (r ? 1024 : 955) && (r || tk_same_sound(0u, 955u)),
+               r ? "#5685: a 12-byte fact chunk with two different offsets keeps the whole first frame"
+                 : "#5685: a 12-byte fact chunk with equal offsets starts at its first real sample");
+        tk_close(id);
+    }
+    static const uint32_t offsets[] = {1978u, 1979u, 2100u, 3072u};
+    int ok = 1;
+    for (unsigned r = 0; r < 8u; r++) {
+        const uint32_t offset = offsets[r / 2u], skip = (offset + 69u) % 1024u;
+        const uint32_t size = tk_build_at3(offset, 12000u), id = tk_open(r & 1u ? RING : size);
+        uint32_t pos = 0u;
+        ok = ok && id < 8u;
+        for (unsigned c = 0; ok && c < 10u; c++) {
+            const uint32_t want = c ? 1024u : 1024u - skip;
+            ok = tk_decode(id, &end) == (int)want && tk_same_sound(pos + offset - TK_AT3_OFFSET, want);
+            pos += want;
+            if (r & 1u) ok = ok && tk_feed(id);
+        }
+        tk_close(id);
+    }
+    expect(ok, "#5685: ATRAC3 offsets 1978 to 3072 start at their own sample, whole and streamed");
+
+    /* The same first call from a whole track and from a stream whose ring is refilled first. */
+    for (unsigned streamed = 0; streamed < 2u; streamed++) {
+        const uint32_t size = AT3P_DATA + AT3P_UNITS * AT3P_UNIT, ring = AT3P_DATA + 4u * AT3P_UNIT;
+        (void)tk_build_at3p(0x800u);
+        uint8_t *f = &g_mem[TK_FILE - 0x08000000u];
+        fixture_wr32(f + 4u, size - 8u);
+        fixture_wr16(f + 22u, 1u);
+        fixture_wr16(f + 32u, AT3P_UNIT);
+        fixture_wr32(f + 80u, 6u * 2048u);
+        fixture_wr32(f + 92u, AT3P_UNITS * AT3P_UNIT);
+        for (uint32_t i = 0; i < AT3P_UNITS; i++) memcpy(f + AT3P_DATA + i * AT3P_UNIT, unit, AT3P_UNIT);
+        const uint32_t id = tk_open(streamed ? ring : size);
+        ok = id < 8u && (!streamed || tk_feed(id)) && tk_decode(id, &end) == 1680;
+        int loud = 0, same = 1;
+        for (uint32_t i = 0; i < 1680u; i++) {
+            const int16_t v = (int16_t)MEM_R16(TK_PCM + i * 4u);
+            if (v > 200) loud = 1;
+            if (streamed && v != first[i]) same = 0;
+            first[i] = v;
+        }
+        expect(ok && loud && same,
+               streamed ? "#5685: an ATRAC3+ stream decodes frame 0 before its first call, as a whole track does"
+                        : "#5685: the synthetic ATRAC3+ track is not silent");
+        tk_close(id);
+    }
+}
+
+/* getremainframe.expected, a halfway buffer: the frames from the next one to be returned on. And
+ * getsoundsample.expected: loop points count from the first real sample, below 0 included. */
+static void test_atrac3plus_queries_5685(void) {
+    static const struct { uint32_t fed, frames; } half[] = {
+        {472u, 0u}, {473u, 0u}, {847u, 0u}, {848u, 1u}, {1975u, 3u}, {1976u, 4u},
+    };
+    static const struct { uint32_t start, end, want_start, want_end; } loops[] = {
+        {0u, 0x800u, 0xfffff800u, 0u}, {0x800u, 0x2000u, 0u, 0x1800u},
+    };
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    uint32_t size = tk_build_at3p(0x800u);
+    int ok = 1;
+    for (unsigned r = 0; r < sizeof(half) / sizeof(half[0]); r++) {
+        memcpy(&g_mem[TK_RING - 0x08000000u], &g_mem[TK_FILE - 0x08000000u], size);
+        const uint32_t id = tk_call(TK_HALFWAY, TK_RING, half[r].fed, size, 0u);
+        ok = ok && id < 8u && tk_word(TK_REMAIN, id) == half[r].frames;
+        tk_close(id);
+    }
+    expect(ok, "#5685: a halfway buffer counts the recorded frames");
+    ok = 1;
+    for (unsigned r = 0; r < sizeof(loops) / sizeof(loops[0]); r++) {
+        size = tk_add_loop(tk_build_at3p(0x800u), 88u, loops[r].start, loops[r].end);
+        const uint32_t id = tk_open(size);
+        ok = ok && id < 8u &&
+             tk_call(NID_SCE_ATRAC_GET_SOUND_SAMPLE, id, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == 0u &&
+             MEM_R32(TK_OUT + 4u) == loops[r].want_start && MEM_R32(TK_OUT + 8u) == loops[r].want_end;
+        tk_close(id);
+    }
+    const uint32_t id = tk_open(tk_build_at3p(0x800u));
+    ok = ok && id < 8u && tk_call(NID_SCE_ATRAC_GET_SOUND_SAMPLE, id, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == 0u &&
+         MEM_R32(TK_OUT + 4u) == 0xffffffffu && MEM_R32(TK_OUT + 8u) == 0xffffffffu;
+    expect(ok, "#5686: sceAtracGetSoundSample gives the recorded loop points, -1 only without a loop");
+    tk_close(id);
+}
+
 extern int sr_hle_test_atrac_second_buffer(uint32_t id, uint32_t *addr, uint32_t *size);
 /* The second buffer (second/needed, getinfo and setbuffer): only a stream that goes on after its
  * loop end needs one. */
@@ -85095,6 +85407,13 @@ static int hle_selftest_main(int argc, char **argv) {
     test_atrac3plus_stream_loop_5634();
     test_at3_seek_and_loop_sound_5634();
     test_at3_data_runs_out_5432();
+    test_at3_loop_count_change_5634();
+    test_at3_loop_fed_late_5634();
+    test_atrac3plus_loop_after_end_5685();
+    test_atrac3plus_data_overrun_5432();
+    test_at3_largest_sample_count_5432();
+    test_atrac_start_rules_5685();
+    test_atrac3plus_queries_5685();
     test_atrac_second_buffer_5686();
     test_at3_set_data_delay_2048_1096();
     test_atrac_set_entry_points_1379();
