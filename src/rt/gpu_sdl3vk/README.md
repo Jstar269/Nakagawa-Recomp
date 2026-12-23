@@ -799,7 +799,8 @@ presents and compare with the rule.
   whether the file was loaded, absent or discarded and why; one exit line says whether it was
   saved and how long pipeline creation took, in all and at the longest. The guest waits for a
   pipeline the cache does not hold, so in play one creation longer than a display period (16.7 ms) prints
-  its own line when it happens, with the pipeline's key (#4076).
+  its own line when it happens, with the pipeline's key (#4076). After 32 such lines the rest are only
+  counted in the exit line.
 - `SR_VIDEO=gdi` — Phase-0 fallback to the classic GDI window.
 - `SR_VULKAN_VALIDATION=1` — enable the `VK_LAYER_KHRONOS_validation` messenger (fail-closed
   if the layer is requested but missing). `gpu-coherence-selftest` fails a leg in which the layer

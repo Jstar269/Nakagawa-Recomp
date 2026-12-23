@@ -20297,36 +20297,61 @@ static int tif_slots_empty(void) {
     return 1;
 }
 
+/* One real pipeline creation reported as taking `ns`; 1 when it was made. */
+static int pcs_create(uint64_t ns) {
+    const PipeKey key = { .cmask = 0xfu };
+    s_selftest_pipeline_create_ns = ns;
+    VkPipeline p = pipe_create(&key, 0);
+    if (p) vkDestroyPipeline(s_dev, p, NULL);
+    return p != VK_NULL_HANDLE;
+}
+
 /* pipeline-create-slow (#4076): a pipeline creation longer than a display period is said by name, once,
- * and counted for the exit line; one of exactly a display period is not. The time is injected, the
- * creation is real. Failing before: neither was said. */
+ * and counted for the exit line; one of exactly a display period is not, nor one gegpu_init makes. After
+ * PIPE_SLOW_LINES lines the rest are only counted, and the last line says so. The time is injected, the
+ * creation is real. Failing before: none was said. */
 static int coherence_run_pipeline_create_slow(void) {
     const char *name = "pipeline-create-slow";
     static char log[4096];
-    const PipeKey key = { .cmask = 0xfu };
-    const uint64_t period = (uint64_t)SR_DISPLAY_PERIOD_US * 1000u;
+    const uint64_t period = (uint64_t)SR_DISPLAY_PERIOD_US * 1000u, slow_ns = 416000000u;
     const unsigned long slow0 = s_pcache_slow;
+    const uint64_t slowest0 = s_pcache_slowest_ns;
     TifCapture cap;
-    const int capturing = tif_capture_begin(&cap);
-    s_selftest_pipeline_create_ns = period;
-    VkPipeline p = pipe_create(&key, 0);
-    const int in_time = p != VK_NULL_HANDLE && s_pcache_slow == slow0;
-    if (p) vkDestroyPipeline(s_dev, p, NULL);
-    s_selftest_pipeline_create_ns = 416000000u;
-    p = pipe_create(&key, 0);
-    const int slow = p != VK_NULL_HANDLE && s_pcache_slow == slow0 + 1u && s_pcache_slowest_ns >= 416000000u;
-    if (p) vkDestroyPipeline(s_dev, p, NULL);
+    s_pcache_slow = 0;
+    int capturing = tif_capture_begin(&cap);
+    int made = pcs_create(period);
+    const unsigned long in_time = s_pcache_slow;
+    s_ready = 0;   /* as during gegpu_init */
+    made = pcs_create(slow_ns) && made;
+    s_ready = 1;
+    const unsigned long at_init = s_pcache_slow;
+    made = pcs_create(slow_ns) && made;
+    const unsigned long in_play = s_pcache_slow;
+    const int longest = s_pcache_slowest_ns >= slow_ns;
     tif_capture_end(&cap, log, sizeof log);
     const unsigned said = tif_count(log, "gegpu: creating a pipeline took ");
     const unsigned named = tif_count(log, "took 416.0 ms, longer than a display period (16.7 ms)");
-    if (!capturing || !in_time || !slow || said != 1u || named != 1u) {
-        fprintf(stderr, "gpu coherence selftest [%s]: FAIL log captured=%d, one period counted slow=%d, 416 ms "
-                "counted slow=%d, lines %u, naming the time %u (want 1, 0, 1, 1, 1)\n", name, capturing, !in_time,
-                slow, said, named);
+    s_pcache_slow = PIPE_SLOW_LINES - 1u;
+    capturing = tif_capture_begin(&cap) && capturing;
+    made = pcs_create(slow_ns) && made;
+    made = pcs_create(slow_ns) && made;
+    tif_capture_end(&cap, log, sizeof log);
+    const unsigned long counted = s_pcache_slow;
+    const unsigned last = tif_count(log, "gegpu: creating a pipeline took ");
+    const unsigned ends = tif_count(log, "; later ones are only counted");
+    s_pcache_slow = slow0;
+    s_pcache_slowest_ns = slowest0;
+    if (!capturing || !made || in_time || at_init || in_play != 1u || !longest || said != 1u || named != 1u ||
+        counted != PIPE_SLOW_LINES + 1u || last != 1u || ends != 1u) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL log captured=%d, made=%d, counted slow: one period %lu, "
+                "during init %lu, then 416 ms in play %lu (want 0, 0, 1), longest kept=%d, lines %u, naming the time "
+                "%u (want 1, 1); at the limit of %u: counted %lu, lines %u, saying so %u (want %u, 1, 1)\n", name,
+                capturing, made, in_time, at_init, in_play, longest, said, named, PIPE_SLOW_LINES, counted, last, ends,
+                PIPE_SLOW_LINES + 1u);
         return 0;
     }
-    printf("gpu coherence selftest: PASS %s a creation longer than a display period was said once and counted\n",
-           name);
+    printf("gpu coherence selftest: PASS %s a creation in play longer than a display period was said once and "
+           "counted, and past %u lines only counted\n", name, PIPE_SLOW_LINES);
     return 1;
 }
 

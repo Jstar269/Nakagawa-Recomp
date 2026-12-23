@@ -2495,17 +2495,20 @@ static PipeKey pipe_clear_key(uint32_t clear_mode, uint32_t rgb_bits, int write_
 
 /* One vkCreateGraphicsPipelines call took `ns`. The guest's thread waits for it, so one longer than
  * a display period is a late frame, and it is said by name (#4076): a run's log then shows the cause
- * of the stall without SR_PERF_FRAMES. Each pipeline is created once, so the lines are few. One
+ * of the stall without SR_PERF_FRAMES. Each pipeline is created once, but a cold cache on a slow driver
+ * can still be slow for many: the first PIPE_SLOW_LINES are said, and the exit line counts them all. One
  * gegpu_init makes is waited for before the game starts, and is no late frame. */
+#define PIPE_SLOW_LINES 32u
 static void pipe_note_create(const PipeKey *k, int rmw, uint64_t ns) {
     s_pcache_create_ns += ns;
     if (ns > s_pcache_slowest_ns) s_pcache_slowest_ns = ns;
     if (!s_ready || ns <= (uint64_t)SR_DISPLAY_PERIOD_US * 1000u) return;
-    s_pcache_slow++;
+    if (++s_pcache_slow > PIPE_SLOW_LINES) return;
     char key[2u * sizeof(*k) + 1u];
     for (size_t i = 0; i < sizeof(*k); i++) snprintf(key + 2u * i, 3u, "%02x", ((const uint8_t *)k)[i]);
     fprintf(stderr, "gegpu: creating a pipeline took %.1f ms, longer than a display period (%.1f ms): the game "
-            "waited for it (key %s, interlock %d)\n", (double)ns / 1e6, (double)SR_DISPLAY_PERIOD_US / 1e3, key, rmw);
+            "waited for it (key %s, interlock %d)%s\n", (double)ns / 1e6, (double)SR_DISPLAY_PERIOD_US / 1e3, key, rmw,
+            s_pcache_slow == PIPE_SLOW_LINES ? "; later ones are only counted" : "");
 }
 
 /* `rmw`: the RMW variant (#2109): psp_frag_rmw with the write mask as its specialization
