@@ -799,7 +799,8 @@ bool nk_platform_tree_size(const char *path, const char *skip_child, uint64_t *o
 }
 
 bool nk_platform_sync_file(FILE *f) {
-    if (!f || fflush(f) != 0) return false;
+    /* A flush that failed before this one emptied the buffer, so only ferror still knows of it. */
+    if (!f || fflush(f) != 0 || ferror(f)) return false;
     intptr_t os = _get_osfhandle(_fileno(f));
     if (os == -1) return false;
     return FlushFileBuffers((HANDLE)os) != 0;
@@ -2562,6 +2563,16 @@ bool nk_platform_file_write_time(FILE *file, NkFileWriteTime *out) {
     out->seconds = (int64_t)(ticks / 10000000u) - INT64_C(11644473600);
     out->nanoseconds = (uint32_t)(ticks % 10000000u) * 100u;
     return true;
+}
+
+bool nk_platform_set_file_write_time(FILE *file, NkFileWriteTime when) {
+    if (!file || when.seconds < -INT64_C(11644473600) || fflush(file) != 0) return false;
+    const intptr_t raw = _get_osfhandle(_fileno(file));
+    if (raw == -1) return false;
+    const uint64_t ticks = (uint64_t)(when.seconds + INT64_C(11644473600)) * 10000000u +
+                           when.nanoseconds / 100u;
+    const FILETIME modified = {(DWORD)(ticks & 0xffffffffu), (DWORD)(ticks >> 32)};
+    return SetFileTime((HANDLE)raw, NULL, NULL, &modified) != 0;
 }
 
 FILE *nk_platform_open_read_deny_writes(const char *path, bool *opened_shared) {
