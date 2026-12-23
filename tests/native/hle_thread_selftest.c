@@ -45168,6 +45168,174 @@ static void test_ge_depth_bounds_and_through_z_match_psp(void) {
            "a NaN z that stores 0 fails exactly the znan cell");
 }
 
+/* GE shape cells: one PRIM on an empty 64x32 8888 target with every fragment unit off, and how many
+ * pixels it lights. The viewport has x scale 32 and y scale 16 around drawing position 2048, which
+ * is the target's middle, so clip x and y of -1..1 cover the target when w is 1. */
+#define GPC_FB 0x04100000u
+#define GPC_VTX 0x08904000u
+#define GPC_IDX 0x08905000u
+#define GPC_TEX 0x08906000u
+#define GPC_VC 0x19cu               /* 8888 colour, float position */
+#define GPC_THROUGH 0x00800000u
+#define GPC_TRI3 0x04030003u
+#define GPC_SPRITE 0x04060002u
+#define GPC_FULL (63u | (31u << 10))
+
+static uint32_t gpc_f24(uint32_t cmd, float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    return (cmd << 24) | (u >> 8);
+}
+
+static void gpc_vertex(uint32_t k, uint32_t colour, float x, float y, float z) {
+    const float pos[3] = {x, y, z};
+    MEM_W32(GPC_VTX + k * 16u, colour);
+    memcpy(SR_HOST(GPC_VTX + k * 16u + 4u), pos, sizeof pos);
+}
+
+/* Enqueues the list; 0 when it completed. */
+static uint32_t gpc_run_list(uint32_t list) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof cpu);
+    cpu.r[4] = list;
+    const uint32_t id = sr_syscall(&cpu, NID_SCE_GE_LIST_ENQUEUE);
+    memset(&cpu, 0, sizeof cpu);
+    cpu.r[4] = id;
+    return sr_syscall(&cpu, NID_SCE_GE_LIST_SYNC);
+}
+
+/* Runs the base state, the `count` words of `extra` and then `prim`. */
+static uint32_t gpc_draw(const uint32_t *extra, uint32_t count, uint32_t prim) {
+    static const uint8_t off_units[] = {0x17, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23,
+                                        0x24, 0x25, 0x26, 0x27, 0x28, 0x50, 0x9b, 0xd3, 0xe8, 0xe9};
+    uint32_t *w = (uint32_t *)SR_HOST(0x08900000u);
+    uint32_t n = 0;
+    memset(SR_HOST(GPC_FB), 0, 64u * 32u * 4u);
+    for (uint32_t i = 0; i < sizeof off_units; i++) w[n++] = (uint32_t)off_units[i] << 24;
+    w[n++] = 0x13000000u;
+    w[n++] = 0x9c000000u | (GPC_FB & 0x00ffffffu);
+    w[n++] = 0x9d040040u;
+    w[n++] = 0xd2000003u;
+    w[n++] = 0x15000000u;
+    w[n++] = 0x16000000u | GPC_FULL;
+    w[n++] = 0xd4000000u;
+    w[n++] = 0xd5000000u | GPC_FULL;
+    w[n++] = 0xd6000000u;
+    w[n++] = 0xd700ffffu;
+    w[n++] = 0xe7000001u;           /* depth writes off */
+    for (uint32_t m = 0; m < 3u; m++) {     /* identity world, view and projection */
+        const uint32_t columns = m == 2u ? 4u : 3u;
+        w[n++] = (0x3au + 2u * m) << 24;
+        for (uint32_t i = 0; i < 4u * columns; i++)
+            w[n++] = gpc_f24(0x3bu + 2u * m, i % columns == i / columns ? 1.0f : 0.0f);
+    }
+    w[n++] = gpc_f24(0x42u, 32.0f);
+    w[n++] = gpc_f24(0x43u, 16.0f);
+    w[n++] = gpc_f24(0x44u, 32767.5f);
+    w[n++] = gpc_f24(0x45u, 2048.0f);
+    w[n++] = gpc_f24(0x46u, 2048.0f);
+    w[n++] = gpc_f24(0x47u, 32767.5f);
+    w[n++] = 0x4c000000u | (2048u - 32u) << 4;
+    w[n++] = 0x4d000000u | (2048u - 16u) << 4;
+    w[n++] = 0x10080000u;
+    w[n++] = 0x01000000u | (GPC_VTX & 0x00ffffffu);
+    w[n++] = 0x12000000u | GPC_VC;
+    for (uint32_t i = 0; i < count; i++) w[n++] = extra[i];
+    w[n++] = prim;
+    w[n++] = 0x0f000000u;
+    w[n++] = 0x0c000000u;
+    expect(gpc_run_list(0x08900000u) == 0u, "a shape cell's list reaches its END");
+    uint32_t lit = 0;
+    for (uint32_t i = 0; i < 64u * 32u; i++) lit += (MEM_R32(GPC_FB + i * 4u) & 0x00ffffffu) != 0u;
+    return lit;
+}
+#define GPC_DRAW(words, prim) gpc_draw(words, (uint32_t)(sizeof(words) / sizeof((words)[0])), prim)
+
+/* The four differences of #5717 that PSP-GE-FAMILY-001 settles (PSP-3000, docs/HARDWARE_ORACLE.md):
+ * the drawing region's end, 8-bit through positions, and a corner past the near or far plane. */
+static void test_ge_region_end_and_planes_match_psp(void) {
+    char msg[192];
+    reset_fixture();
+    sr_hle_init();
+
+    /* rg-end: REGION2 at (27, 10) under a sprite over x 16..31, y 8..11. */
+    static const struct { const char *what; uint32_t words[4]; uint32_t lit; } region[] = {
+        {"the region's end bounds a sprite", {0x1600281bu, 0, 0, 0}, 12u * 3u},
+        {"a wider scissor sent after it does not lift the bound", {0x1600281bu, 0xd5000000u | GPC_FULL, 0, 0},
+         12u * 3u},
+        {"a nearer scissor still bounds", {0x1600281bu, 0xd5007c14u, 0, 0}, 5u * 3u},
+        {"the scissor bounds alone once the region is wide again",
+         {0x1600281bu, 0xd5007c14u, 0x16000000u | GPC_FULL, 0}, 5u * 4u},
+    };
+    gpc_vertex(0, 0xff00ff00u, 16.0f, 8.0f, 0.0f);
+    gpc_vertex(1, 0xff00ff00u, 32.0f, 12.0f, 0.0f);
+    for (size_t i = 0; i < sizeof region / sizeof region[0]; i++) {
+        uint32_t words[5];
+        words[0] = 0x12000000u | GPC_THROUGH | GPC_VC;
+        memcpy(words + 1, region[i].words, sizeof region[i].words);
+        const uint32_t lit = GPC_DRAW(words, GPC_SPRITE);
+        snprintf(msg, sizeof msg, "%s: %u pixels, want %u", region[i].what, (unsigned)lit,
+                 (unsigned)region[i].lit);
+        expect(lit == region[i].lit, msg);
+    }
+
+    /* vf-thr-p8, beside the same corners as 16-bit positions. */
+    static const uint8_t corner[3][2] = {{16, 8}, {32, 8}, {16, 24}};
+    for (uint32_t k = 0; k < 3u; k++) {
+        MEM_W32(GPC_VTX + k * 8u, 0xff00ff00u);
+        MEM_W32(GPC_VTX + k * 8u + 4u, corner[k][0] | (uint32_t)corner[k][1] << 8);
+        MEM_W32(GPC_VTX + 0x100u + k * 12u, 0xff00ff00u);
+        MEM_W32(GPC_VTX + 0x104u + k * 12u, corner[k][0] | (uint32_t)corner[k][1] << 16);
+        MEM_W32(GPC_VTX + 0x108u + k * 12u, 0u);
+    }
+    const uint32_t p8[] = {0x12000000u | GPC_THROUGH | 0x9cu};
+    const uint32_t p16[] = {0x12000000u | GPC_THROUGH | 0x11cu, 0x01000000u | ((GPC_VTX + 0x100u) & 0x00ffffffu)};
+    expect(GPC_DRAW(p8, GPC_TRI3) == 0u, "a through triangle with 8-bit positions draws nothing");
+    expect(GPC_DRAW(p16, GPC_TRI3) > 100u, "the same triangle with 16-bit positions is drawn");
+
+    /* nf-*: `past` corners of the triangle have clip z -2 or 2 (w is 1), the others 0. */
+    static const struct { const char *cell; int past; float z; int map; uint32_t clip; int drawn; } plane[] = {
+        {"nf-near1", 1, -2.0f, 0, 0u, 1}, {"nf-far1", 1, 2.0f, 0, 0u, 1},
+        {"nf-near3", 3, -2.0f, 0, 0u, 0}, {"nf-far3", 3, 2.0f, 0, 0u, 0},
+        {"nf-near1-z", 1, -2.0f, 1, 0u, 0}, {"nf-far1-z", 1, 2.0f, 1, 0u, 0},
+        {"nf-far1-c", 1, 2.0f, 0, 1u, 1}, {"nf-near3-c", 3, -2.0f, 0, 1u, 0},
+    };
+    for (size_t i = 0; i < sizeof plane / sizeof plane[0]; i++) {
+        const float all = plane[i].past == 3 ? plane[i].z : 0.0f;
+        gpc_vertex(0, 0xff0000ffu, -0.75f, -7.25f, all);
+        gpc_vertex(1, 0xff00ff00u, 1.0f, -7.25f, plane[i].z);
+        gpc_vertex(2, 0xffff0000u, -0.75f, 61.5f, all);
+        const uint32_t words[] = {plane[i].map ? 0x1c000000u | plane[i].clip : gpc_f24(0x44u, 0.0f),
+                                  0x1c000000u | plane[i].clip};
+        const uint32_t lit = GPC_DRAW(words, GPC_TRI3);
+        /* 1604: the cells' 64 window pixels and the 1540 the PSP counted beside them. */
+        snprintf(msg, sizeof msg, "%s lights %u pixels, want %u", plane[i].cell, (unsigned)lit,
+                 plane[i].drawn ? 1604u : 0u);
+        expect(lit == (plane[i].drawn ? 1604u : 0u), msg);
+    }
+
+    /* A patch's triangles follow the same rule: one corner of a flat 4x4 Bezier past the near plane. */
+    const uint32_t patch[] = {gpc_f24(0x44u, 0.0f), 0x36000101u, 0x37000000u};
+    uint32_t lit[2];
+    for (int past = 0; past < 2; past++) {
+        for (uint32_t k = 0; k < 16u; k++)
+            gpc_vertex(k, 0xff00ff00u, -0.5f + (float)(k % 4u) / 3.0f, -0.5f + (float)(k / 4u) / 3.0f,
+                       past && k == 15u ? -2.0f : 0.0f);
+        lit[past] = GPC_DRAW(patch, 0x05000404u);
+    }
+    expect(lit[0] > 200u && lit[1] == lit[0], "a patch with a corner past the near plane is drawn whole");
+
+    /* A corner behind the eye (w < 0) is not measured with clipping off: the triangle stays dropped. */
+    gpc_vertex(0, 0xff0000ffu, -0.75f, -7.25f, 0.0f);
+    gpc_vertex(1, 0xff00ff00u, 1.0f, -7.25f, -2.0f);
+    gpc_vertex(2, 0xffff0000u, -0.75f, 61.5f, 0.0f);
+    uint32_t eye[2 + 16] = {gpc_f24(0x44u, 0.0f), 0x3e000000u};
+    for (uint32_t i = 0; i < 16u; i++)      /* w = z + 1 */
+        eye[2u + i] = gpc_f24(0x3fu, i % 5u == 0u || i == 11u ? 1.0f : 0.0f);
+    expect(GPC_DRAW(eye, GPC_TRI3) == 0u,
+           "with clipping off, a triangle with a corner behind the eye is still not drawn");
+}
+
 /* sceGeUnsetCallback refuses an id outside its 16-entry table with 0x80000100, negative ids
  * included, before it touches the table, and clears an id inside it, registered or not, with
  * 0 (uofw f7b06231 src/kd/ge/ge.c sceGeUnsetCallback, UNMEASURED; PPSSPP's sceGeUnsetCallback
@@ -84543,6 +84711,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_weight_cells_match_psp();
     test_ge_alpha_only_clear_keeps_colour_under_dither();
     test_ge_depth_bounds_and_through_z_match_psp();
+    test_ge_region_end_and_planes_match_psp();
     test_ge_mip_cells_software_contract();
     test_ge_mip_cells_match_psp();
     test_ge_clut_mip_cells_match_psp();

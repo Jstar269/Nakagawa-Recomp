@@ -1109,10 +1109,27 @@ static float decode_float24(uint32_t data) {
     float r; memcpy(&r, &f, 4); return r;
 }
 
+/* The drawing region's end (REGION2) bounds what is drawn as the scissor's does: cell rg-end of
+ * PSP-GE-FAMILY-001 (#5717, PSP-3000). ge.scis_x2 and scis_y2 hold the nearer of the two ends, so
+ * both renderers stop there; the ends as the list wrote them are kept here. Until a list writes
+ * REGION2 only the scissor bounds. A region start other than 0 changes the picture in a way that
+ * is not known, and is still ignored. */
+#define GE_REGION_END_NONE 0xFFFFFu
+static uint32_t s_scissor_end, s_region_end = GE_REGION_END_NONE;
+
+static void ge_bound_drawing(uint32_t scissor_end, uint32_t region_end) {
+    s_scissor_end = scissor_end;
+    s_region_end = region_end;
+    const uint32_t sx = scissor_end & 0x3FFu, sy = (scissor_end >> 10) & 0x3FFu;
+    const uint32_t rx = region_end & 0x3FFu, ry = (region_end >> 10) & 0x3FFu;
+    ge.scis_x2 = (int)(sx < rx ? sx : rx);
+    ge.scis_y2 = (int)(sy < ry ? sy : ry);
+}
+
 static void ge_state_init(void) {
     s_ge_state_serial++;
     memset(s_ge_command, 0, sizeof(s_ge_command));
-    ge.scis_x2 = 479; ge.scis_y2 = 271;
+    ge_bound_drawing((271u << 10) | 479u, GE_REGION_END_NONE);
     ge.maxz = 0xFFFF;
     ge.tex_scale_u = ge.tex_scale_v = 1.0f;
     ge.shade_gouraud = 1;
@@ -1460,6 +1477,8 @@ uint32_t  ge_zbuf_stride(void) { return zbuf_stride(); }
 void ge_replay_restore(const GeState *state, const uint16_t *zbuf) {
     if (!state || !zbuf) return;
     ge = *state;
+    /* A capture holds the bound that was in force, not which of the two set it. */
+    ge_bound_drawing(((uint32_t)state->scis_y2 << 10) | (uint32_t)state->scis_x2, GE_REGION_END_NONE);
     s_ge_state_serial++;
     memcpy(s_zbuf, zbuf, sizeof(s_zbuf));
     s_zbuf_guest_base = state->zbp ? SR_PHYS(state->zbp) : SR_VRAM_CPU_BASE;
@@ -1844,9 +1863,10 @@ static void read_pos_one(uint32_t addr, const VFmt *v, float *x, float *y, float
         }
     } else {
         if (v->through) {
-            *x = (float)(int8_t)vtx_r8(a);
-            *y = (float)(int8_t)vtx_r8(a+1);
-            *z = (float)(uint8_t)vtx_r8(a+2);
+            /* Triangles with 8-bit through positions draw nothing on a PSP (cell vf-thr-p8 of
+             * PSP-GE-FAMILY-001, #5717). Reading every position as 0 leaves them no area, nor a
+             * line or a sprite. Where a point goes is not measured. */
+            *x = *y = *z = 0.0f;
         } else {
             *x = (float)(int8_t)vtx_r8(a)   * (1.0f / 128.0f);
             *y = (float)(int8_t)vtx_r8(a+1) * (1.0f / 128.0f);
@@ -5976,11 +5996,11 @@ static int ge_bounding_box_visible(uint32_t count) {
     float vp_xs = decode_float24(ge.viewport_raw[0]), vp_ys = decode_float24(ge.viewport_raw[1]);
     float vp_xc = decode_float24(ge.viewport_raw[3]), vp_yc = decode_float24(ge.viewport_raw[4]);
     float off_x = (float)(ge.offsetx & 0xFFFF) / 16.0f, off_y = (float)(ge.offsety & 0xFFFF) / 16.0f;
-    /* Pixel (x, y) is written when scis_x1 <= x <= scis_x2 and scis_y1 <= y <= scis_y2. */
+    /* Pixel (x, y) is inside when scis_x1 <= x <= x2 and scis_y1 <= y <= y2, the scissor's own end. */
     float left = (float)ge.scis_x1 - GE_BBOX_GUARD_PX;
-    float right = (float)ge.scis_x2 + 1.0f + GE_BBOX_GUARD_PX;
+    float right = (float)(s_scissor_end & 0x3FFu) + 1.0f + GE_BBOX_GUARD_PX;
     float top = (float)ge.scis_y1 - GE_BBOX_GUARD_PX;
-    float bottom = (float)ge.scis_y2 + 1.0f + GE_BBOX_GUARD_PX;
+    float bottom = (float)((s_scissor_end >> 10) & 0x3FFu) + 1.0f + GE_BBOX_GUARD_PX;
     unsigned beyond_all = 0xFu;   /* edges every vertex so far lies beyond */
     for (uint32_t i = 0; i < count && beyond_all; i++) {
         uint32_t vi = idxfmt ? index_value(ge.iaddr, idxfmt, (int)i) : i;
@@ -6051,6 +6071,15 @@ static int clip_vtx_out_of_range(CVtx *v) {
 /* Signed distance to the PSP's only clip plane: z >= -w (ndc z = -1). The PSP clips against
  * negative Z only, regardless of viewport (PPSSPP Clipper CLIP_POLY(CLIP_NEG_Z_BIT,0,0,1,1)). */
 static float clip_d_nearz(const CVtx *v) { return v->cz + v->cw; }
+
+/* Whether a triangle is drawn whole by its mapped depth alone. With clipping off (0x1C) nothing is
+ * cut, and a corner past the near or far plane drops the triangle only when its mapped depth
+ * leaves 0..65535 (CVtx::oor) or when all three lie past the same plane: cells nf-near1, nf-far1,
+ * nf-near3, nf-far3 and their -z forms of PSP-GE-FAMILY-001 (#5717). They have w = 1. A corner with
+ * no positive w is not measured and keeps the plane test. */
+static int tri_unclipped(const CVtx cv[3]) {
+    return !ge.depth_clip && cv[0].cw > NEAR_W && cv[1].cw > NEAR_W && cv[2].cw > NEAR_W;
+}
 
 /* Sutherland–Hodgman against z >= -w. in[] has n vertices (a triangle);
  * out[] receives up to n+1. Returns the clipped vertex count (0 if fully behind). */
@@ -6819,8 +6848,9 @@ static void submit_model_triangle(const ModelVtx *a,const ModelVtx *b,const Mode
     if(cv[0].nf||cv[1].nf||cv[2].nf){s_stat.nonfinite++;return;}
     if(cv[0].oor||cv[1].oor||cv[2].oor||(cv[0].cw<0&&cv[1].cw<0&&cv[2].cw<0))return;
     int zp=cv[0].ozp+cv[1].ozp+cv[2].ozp,zn=cv[0].ozn+cv[1].ozn+cv[2].ozn;
-    if((!ge.depth_clip&&zp+zn>0)||zp>=3||zn>=3)return;
-    if(clip_d_nearz(&cv[0])>=0&&clip_d_nearz(&cv[1])>=0&&clip_d_nearz(&cv[2])>=0){
+    const int whole=tri_unclipped(cv);
+    if((!ge.depth_clip&&!whole&&zp+zn>0)||zp>=3||zn>=3)return;
+    if(whole||(clip_d_nearz(&cv[0])>=0&&clip_d_nearz(&cv[1])>=0&&clip_d_nearz(&cv[2])>=0)){
         if(cv[0].cw<=NEAR_W||cv[1].cw<=NEAR_W||cv[2].cw<=NEAR_W)return;
         Vtx x,y,z;project_cvtx(&cv[0],&x);project_cvtx(&cv[1],&y);project_cvtx(&cv[2],&z);raster_tri_and_wings(&x,&y,&z,1);
     }else{
@@ -8194,6 +8224,7 @@ static void draw_prim_xform_triangles(const DrawPrimCtx *c, int rt) {
          * z range; games rely on it (effect passes, behind-camera geometry). Drawing them
          * (the old behaviour) scattered runaway triangles across the scene. */
         int dec = D_DRAW;
+        const int whole = tri_unclipped(cv);
         /* Fail closed on a non-finite clip/screen position FIRST: the out-of-range and
          * z tests below all compare false against NaN, so a NaN vertex would otherwise be
          * accepted and rasterized with NaN edge functions (unbounded, garbage coverage).
@@ -8205,10 +8236,10 @@ static void draw_prim_xform_triangles(const DrawPrimCtx *c, int rt) {
         else {
             int zp = cv[0].ozp + cv[1].ozp + cv[2].ozp;
             int zn = cv[0].ozn + cv[1].ozn + cv[2].ozn;
-            if (!ge.depth_clip && zp + zn > 0) dec = D_ZOUT;
+            if (!ge.depth_clip && !whole && zp + zn > 0) dec = D_ZOUT;
             else if (zp >= 3 || zn >= 3) dec = D_ZSAME;
         }
-        if (dec == D_DRAW) {
+        if (dec == D_DRAW && !whole) {
             if (clip_d_nearz(&cv[0]) >= 0.0f && clip_d_nearz(&cv[1]) >= 0.0f && clip_d_nearz(&cv[2]) >= 0.0f) {
                 if (!(cv[0].cw > NEAR_W && cv[1].cw > NEAR_W && cv[2].cw > NEAR_W)) dec = D_CWLOW;
             } else if (clip_d_nearz(&cv[0]) < 0.0f && clip_d_nearz(&cv[1]) < 0.0f && clip_d_nearz(&cv[2]) < 0.0f) {
@@ -9016,11 +9047,11 @@ static int ge_cmd_pipeline_state(uint32_t cmd, uint32_t data, uint32_t addr) {
         case GE_ZBUFPTR:   ge.zbp=ge_normalize_vram_target((ge.zbp&0xFF000000)|data); break;
         case GE_ZBUFWIDTH: ge.zbw=data&0xFFFF; ge.zbp=ge_normalize_vram_target((ge.zbp&0x00FFFFFF)|((data&0xFF0000)<<8)); break;
 
-        /* Drawing region: the scissor (which the game also sets) bounds all writes. */
-        case GE_REGION1: case GE_REGION2: break;
+        case GE_REGION1: break;   /* see ge_bound_drawing */
+        case GE_REGION2:  ge_bound_drawing(s_scissor_end, data); break;
 
         case GE_SCISSOR1: ge.scis_x1=data&0x3FF; ge.scis_y1=(data>>10)&0x3FF; break;
-        case GE_SCISSOR2: ge.scis_x2=data&0x3FF; ge.scis_y2=(data>>10)&0x3FF; break;
+        case GE_SCISSOR2: ge_bound_drawing(data, s_region_end); break;
 
         /* ---- Depth / cull state ---- */
         case GE_ZTESTENABLE:   ge.ztest_enable  = data & 1; break;
