@@ -2043,16 +2043,18 @@ static uint8_t *sfo_build(const char *title, const char *saveTitle, const char *
  *    the file, so either would make a listing depend on the host and on earlier reads;
  *  - the time is shown in the console's time zone and daylight-saving setting, the ones the
  *    RTC's local time uses, never the host process's zone; whole seconds.
- * And a SAVE stamps what it writes with the guest's own clock (sr_savedata_guest_rtc_tick), so
- * the time a game reads back agrees with sceRtc even when guest time runs apart from host time.
+ * And a SAVE stamps what it writes with the PC's date (sr_savedata_stamp_tick), so FOCUS_LATEST
+ * and the dates in the list stay right across runs. The game's own calendar (sceRtc) runs ahead of
+ * it in fast forward and falls behind in a pause (#5638). On the deterministic clock the stamp is
+ * that calendar's, so two runs write the same dates.
  * UNMEASURED on a PSP: which times its LIST reports, and its FAT order. */
-uint64_t sr_savedata_guest_rtc_tick(void);          /* src/rt/hle.c: microseconds since 0001 */
+uint64_t sr_savedata_stamp_tick(void);              /* src/rt/hle.c: microseconds since 0001 */
 int32_t sr_savedata_console_offset_minutes(void);   /* src/rt/hle.c: zone + daylight saving */
 #define SAVEDATA_RTC_UNIX_EPOCH_TICK 62135596800000000ull   /* 1970-01-01 as an RTC tick */
 
-/* The guest wall clock in whole seconds since 1970-01-01 UTC (0 before it). */
-static int64_t savedata_guest_unix_seconds(void) {
-    uint64_t tick = sr_savedata_guest_rtc_tick();
+/* The date to stamp a save with, in whole seconds since 1970-01-01 UTC (0 before it). */
+static int64_t savedata_stamp_unix_seconds(void) {
+    uint64_t tick = sr_savedata_stamp_tick();
     return tick > SAVEDATA_RTC_UNIX_EPOCH_TICK
         ? (int64_t)((tick - SAVEDATA_RTC_UNIX_EPOCH_TICK) / 1000000u) : 0;
 }
@@ -2519,7 +2521,7 @@ static uint32_t do_save(uint32_t param, const char *game, const char *save, int 
     memset(&rec, 0, sizeof(rec));
     rec.n = n;
     rec.flags = keep_previous ? SD_RECORD_FLAG_KEEP_PREVIOUS : 0u;
-    const int64_t when = savedata_guest_unix_seconds();
+    const int64_t when = savedata_stamp_unix_seconds();
     int nospace = 0, committed = 0, ok = 1;
     char sn[40], pn[40];
     /* 2. Stage every member. */

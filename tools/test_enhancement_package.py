@@ -10180,6 +10180,7 @@ uint64_t sched_vblank_period_ns(void) { return PERIOD_NS; }
 static int pad_refresh_possible(void) { return 1; }
 static int pad_refresh_live(void) { return 1; }
 static void vtime_refresh(void) {}
+static void sched_vblank_wait_ended(void) {}  /* only the multi-period wait reads its record */
 static uint64_t s_vblank_episodes_served;
 int sr_perf_enabled;
 void sr_perf_vblank_wait(uint32_t owed_episodes) { (void)owed_episodes; }

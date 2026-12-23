@@ -2537,6 +2537,7 @@ static void cell_fast_forward_owed(void) {
     CHECK(ace_rate_stable() == ACE_RATE_K2 && st0.busy == 1u && ace_smooth_vblank(vc),
           "a frame is held and due when fast forward starts, after one busy VBLANK (busy %llu)",
           (unsigned long long)st0.busy);
+    CHECK(ace_smooth_holds_newest(), "the held frame is the newest one flipped");
     ace_note_fast_forward(1);
     for (uint32_t end = vc + 900; vc < end; vc++) {
         ns += 16683333u / 3u;
@@ -2549,6 +2550,7 @@ static void cell_fast_forward_owed(void) {
         }
         ace_note_target_draw(0x0u);
         (void)ace_flip(0x0u, 0x22000u, vc, ns);
+        CHECK(!ace_smooth_holds_newest(), "a newer frame no present took yet is not the held one (vblank %u)", vc);
         AceShow show = ace_smooth_take();
         if (show == ACE_SHOW_OWED) {
             owed++;

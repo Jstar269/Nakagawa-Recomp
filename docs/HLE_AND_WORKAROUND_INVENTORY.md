@@ -344,12 +344,18 @@ Semantic handler census: **659** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/display/vblankmulti.expected (the StartCB block: 0 after the next VBLANK start)
   - Evidence: tests/native/hle_thread_selftest.c:test_wc_display_getmode_and_start_cb
 - **`h_DisplayWaitVblankStartMulti`** (`sceDisplay`): `sceDisplayWaitVblankStartMulti` (0x40f1469c)
-  - Limitation: waits the requested positive count of scheduler VBLANK periods; a count of 0 or below as a signed int answers 0x800001FE, a rule taken from the waits matrix and not from a recorded cell; hardware timing is not measured (#341)
+  - Limitation: waits the requested positive count of scheduler VBLANK periods, counted from the end of the thread's last VBLANK wait, and at least one; a count of 0 or below as a signed int answers 0x800001FE, a rule taken from the waits matrix and not from a recorded cell; hardware timing is not measured (#341)
   - Evidence: PSPAutotests tests/display/vblankmulti.expected (the Multi block: a count of 3 waits three VBLANK starts)
+  - Evidence: PSPAutotests tests/display/multiphase.expected (recorded on a PSP: the count starts at the end of the thread's last VBLANK wait, and at least one VBLANK is waited for)
   - Evidence: tests/native/hle_thread_selftest.c:test_wc_display_multi_count_signed
+  - Evidence: tests/native/hle_thread_selftest.c:test_display_multi_wait_counts_from_the_last_wait
+  - Evidence: tests/native/sched_selftest.c:test_multi_vblank_wait_counts_from_the_last_wait
 - **`h_DisplayWaitVblankStartMultiCB`** (`sceDisplay`): `sceDisplayWaitVblankStartMultiCB` (0x77ed8b3a)
-  - Limitation: the requested positive count of scheduler VBLANK periods, servicing the caller's callbacks in each; the zero-count and wait-context refusals follow the non-CB form; hardware timing is not measured
+  - Limitation: the requested positive count of scheduler VBLANK periods, counted as the non-CB form does, servicing the caller's callbacks in each; the zero-count and wait-context refusals follow the non-CB form; hardware timing is not measured
+  - Evidence: PSPAutotests tests/display/multiphase.expected (the MultiCB block, as the Multi block)
   - Evidence: tests/native/hle_thread_selftest.c:test_display_multi_cb_wait
+  - Evidence: tests/native/hle_thread_selftest.c:test_display_multi_wait_counts_from_the_last_wait
+  - Evidence: tests/native/sched_selftest.c:test_multi_vblank_wait_counts_from_the_last_wait
 - **`h_DmacMemcpy`** (`sceDmac`): `sceDmacMemcpy` (0x617f3fe6)
   - Limitation: active-transfer guest-time duration unmeasured (ordering-only window) and invalid truncated-tail validation precedence unmodeled (#303, #341)
 - **`h_DmacTryMemcpy`** (`sceDmac`): `sceDmacTryMemcpy` (0xd97f94d8)

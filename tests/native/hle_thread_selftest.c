@@ -20903,7 +20903,7 @@ static void test_savedata_getsize_free_space(void) {
 extern void sr_savedata_test_fault(int mode, int at);
 extern int sr_savedata_test_fault_ops(void);
 extern void sr_savedata_test_mtime(const char *name, int64_t when);
-extern uint64_t sr_savedata_guest_rtc_tick(void);
+extern uint64_t rtc_now_tick(void);
 uint32_t sr_savedata_execute_sized(uint32_t param, uint32_t size);
 enum { SDT_FAULT_OFF = 0, SDT_FAULT_ONCE = 1, SDT_FAULT_FROM = 2, SDT_FAULT_EFFECT = 3 };
 enum {
@@ -22108,23 +22108,31 @@ static void test_savedata_listing_times(void) {
                sdt_date_is(SDT_FILES + 48u, 2001, 9, 9, 10, 46, 40),
            "a FILES entry's three times are the file's modification time in the console's zone");
 
-    /* A SAVE stamps its files with the guest clock: here ten days ahead of the host's. */
-    {
+    /* A SAVE stamps its files with the PC's date, not the guest's calendar, which fast forward has
+     * run ahead: here ten days (#5638). A deterministic run stamps its fixed calendar, which is
+     * the same on every PC.
+     *
+     * MUTANT: return rtc_now_tick() from sr_savedata_stamp_tick -- the first save is dated ten
+     *   days ahead. MUTANT: drop its sched_clock_deterministic() branch -- the second one
+     *   carries the PC's date. */
+    for (int det = 0; det < 2; det++) {
         const uint64_t saved_vtime = s_vtime_us;
+        s_det_clock = det;
         sr_hle_test_reset_rtc_epoch();
-        (void)sr_savedata_guest_rtc_tick();
+        (void)rtc_now_tick();
         s_vtime_us += 10ull * 86400ull * 1000000ull;
-        sdt_param(3u /* SAVE */, "NKCLOCK", "SLOT", "DATA.BIN");
+        sdt_param(3u /* SAVE */, "NKCLOCK", det ? "DET" : "SLOT", "DATA.BIN");
         fd_guest_copy(SDT_BUF, "CLOCK", 5u);
         MEM_W32(SDT_PARAM + 0x7cu, 5u);
-        const time_t host_now = time(NULL);
+        const time_t now = det ? (time_t)(1325376000 + 10 * 86400) /* 2012-01-11 */ : time(NULL);
         uint32_t r = sr_savedata_execute(SDT_PARAM);
         struct stat st;
-        snprintf(path, sizeof(path), "%s/PSP/SAVEDATA/NKCLOCKSLOT/PARAM.SFO", root);
-        const int stamped = r == 0u && stat(path, &st) == 0 &&
-                            st.st_mtime >= host_now + 10 * 86400 - 300 &&
-                            st.st_mtime <= host_now + 10 * 86400 + 300;
-        expect(stamped, "a SAVE stamps PARAM.SFO with the guest clock, not the host's");
+        snprintf(path, sizeof(path), "%s/PSP/SAVEDATA/NKCLOCK%s/PARAM.SFO", root, det ? "DET" : "SLOT");
+        const int stamped = r == 0u && stat(path, &st) == 0 && st.st_mtime >= now - 300 &&
+                            st.st_mtime <= now + 300;
+        expect(stamped, det ? "a SAVE of a deterministic run is stamped with its fixed calendar"
+                            : "a SAVE is stamped with the PC's date after the guest's calendar ran ahead");
+        s_det_clock = 0;
         s_vtime_us = saved_vtime;
         sr_hle_test_reset_rtc_epoch();
     }
@@ -51552,6 +51560,85 @@ static void test_display_static_scanout(void) {
     s_test_gui_on = 0;
 }
 
+/* A flip the display did not take is presented again at a VBLANK until the display takes it or
+ * the guest sets another buffer (#5631): a guest that draws one picture and then waits must not
+ * leave the window on the picture before it.
+ *
+ * MUTANT: drop display_refused_present_due() from sr_vblank_tick -- the last picture is never
+ *   presented. MUTANT: let_pass always 0 -- the guest that flips every period shows an older
+ *   picture at the VBLANK. */
+static void refused_flip_vblank(void) {
+    sr_display_advance_vcount(1u);
+    sr_vblank_tick();
+}
+
+static void test_display_refused_flip_is_presented_again(void) {
+    const uint32_t first = 0x04000000u, last = 0x04088000u;
+    reset_fixture();
+    sr_hle_init();
+    s_test_gui_on = 1;
+    s_pace_on = 1;   /* a run paced to real time: the display can be too busy for a frame */
+
+    for (uint32_t sync = 0u; sync < 2u; sync++) {
+        expect(display_set(first, 512, 3, 1) == 0u, "refused flip: the guest latches a picture");
+        refused_flip_vblank();
+        refused_flip_vblank();
+        expect(s_test_gui_last_addr == first, "refused flip: the display takes the picture");
+        unsigned long presents = s_test_gui_present_calls;
+
+        s_test_gui_refuse_once = 1;
+        expect(display_set(last, 512, 3, sync) == 0u, "refused flip: the guest shows its last picture");
+        if (sync) refused_flip_vblank();
+        expect(s_test_gui_present_calls == presents + 1u && !s_test_gui_refuse_once,
+               "refused flip: the display is too busy for it");
+        s_test_gui_refuse_once = 1;
+        refused_flip_vblank();
+        expect(s_test_gui_present_calls == presents + 2u && !s_test_gui_refuse_once,
+               "refused flip: the next VBLANK tries it again, and the display is still busy");
+        refused_flip_vblank();
+        expect(s_test_gui_present_calls == presents + 3u && s_test_gui_last_addr == last,
+               "refused flip: the first VBLANK with a free display shows the last picture");
+        refused_flip_vblank();
+        expect(s_test_gui_present_calls == presents + 3u,
+               "refused flip: a picture the display took is not presented again");
+    }
+
+    /* A sync=0 flip in every period: the next flip replaces a refused one, so no VBLANK
+     * presents the older picture in between. When the flips stop, the last one is shown. */
+    const uint32_t flips = (uint32_t)s_test_gpu_guest_flips;
+    for (uint32_t i = 0u; i < 4u; i++) {
+        const unsigned long presents = s_test_gui_present_calls;
+        const uint32_t addr = i & 1u ? last : first;
+        s_test_gui_refuse_once = i == 1u || i == 3u;
+        expect(display_set(addr, 512, 3, 0) == 0u, "refused flip: a flip in every VBLANK period");
+        refused_flip_vblank();
+        expect(s_test_gui_present_calls == presents + 1u,
+               "refused flip: the VBLANK does not present a picture the next flip replaces");
+    }
+    const unsigned long presents = s_test_gui_present_calls;
+    refused_flip_vblank();
+    expect(s_test_gui_present_calls == presents + 1u && s_test_gui_last_addr == last &&
+               s_test_gpu_guest_flips == flips + 4u,
+           "refused flip: a whole period without a new picture shows the last one, no guest flip counted");
+
+    /* The buffer the display refused is gone once the guest turns the display off. */
+    s_test_gui_refuse_once = 1;
+    expect(display_set(first, 512, 3, 0) == 0u, "refused flip: one more refused picture");
+    expect(display_set(0u, 0, 0, 1) == 0u, "refused flip: the guest queues display-off");
+    const unsigned long off = s_test_gui_present_calls;
+    for (int i = 0; i < 3; i++) refused_flip_vblank();
+    expect(s_test_gui_present_calls == off, "refused flip: nothing is presented after display-off");
+
+    /* A run no real time paces keeps its presents as they were. */
+    s_pace_on = 0;
+    s_test_gui_refuse_once = 1;
+    expect(display_set(last, 512, 3, 1) == 0u, "refused flip: a flip on a virtual clock");
+    for (int i = 0; i < 3; i++) refused_flip_vblank();
+    expect(s_test_gui_present_calls == off + 1u, "refused flip: a virtual clock does not present it again");
+    s_test_gui_refuse_once = 0;
+    s_test_gui_on = 0;
+}
+
 /* An interrupt handler can change a single-buffered image and restore it at
  * the next owed VBLANK. Both guest handler executions and both host pictures
  * must survive even when the scheduler services the edges back to back. */
@@ -76477,6 +76564,8 @@ static void test_kernel_import_sweep_display_multi(void) {
     memset(&wait, 0, sizeof(wait));
     wait.nid = NID_SCE_DISPLAY_WAIT_VBLANK_START_MULTI;
     wait.arg0 = 2u;
+    waiter->vblank_waited = 1;   /* its last VBLANK wait ended at this VCOUNT */
+    waiter->vblank_wait_vcount = sr_display_vcount();
     waiter->coro = sr_coro_create(selftest_vblank_waiter_fiber_body, &wait,
                                   (size_t)4 << 20);
     expect(waiter->coro != NULL, "sceDisplayWaitVblankStartMulti waiter coroutine is created");
@@ -76508,6 +76597,60 @@ static void test_kernel_import_sweep_display_multi(void) {
         sr_coro_destroy(waiter->coro);
         waiter->coro = NULL;
     }
+}
+
+/* sceDisplayWaitVblankStartMulti[CB](n) counts from the end of the thread's last VBLANK wait
+ * (#5654), through the production calls on a running scheduler: a thread that has not waited yet
+ * returns at the next VBLANK whatever n is, and its next call waits the full n. pspautotests
+ * tests/display/multiphase.expected ("On a new thread", and the cells that call at +0), recorded
+ * on a PSP. sched_selftest.c has the cells that work for part of a period first. */
+enum { MULTI_WAIT_ENTRY = 0x089903c0u };
+static uint32_t s_multi_wait_nid;
+static uint32_t s_multi_wait_ret, s_multi_wait_first, s_multi_wait_second;
+
+static void multi_wait_guest_fn(CpuState *cpu) {
+    uint32_t base = sr_display_vcount();
+    cpu->r[4] = 3u;
+    s_multi_wait_ret = sr_syscall(cpu, s_multi_wait_nid);
+    s_multi_wait_first = sr_display_vcount() - base;
+    base = sr_display_vcount();
+    cpu->r[4] = 3u;
+    s_multi_wait_ret |= sr_syscall(cpu, s_multi_wait_nid);
+    s_multi_wait_second = sr_display_vcount() - base;
+    cpu->r[2] = 0u;
+}
+
+static void test_display_multi_wait_counts_from_the_last_wait(void) {
+    const uint32_t dispatches = s_dispatches_since_time;
+    const uint64_t slice = s_det_slice_us;
+    for (int cb = 0; cb < 2; cb++) {
+        reset_fixture();
+        sr_hle_init();
+        sr_test_guest_fn_reset();
+        s_multi_wait_nid = cb ? NID_SCE_DISPLAY_WAIT_VBLANK_START_MULTI_CB
+                              : NID_SCE_DISPLAY_WAIT_VBLANK_START_MULTI;
+        s_multi_wait_ret = UINT32_MAX;
+        s_multi_wait_first = s_multi_wait_second = 0u;
+        s_vtime_us = 1000u;
+        s_vbl_next_us = s_vtime_us + 10000u;
+        s_det_clock = 1;       /* a boundary costs 1 us, not turbo's 10 ms */
+        s_det_slice_us = 1u;
+        s_dispatches_since_time = 0u;
+        sr_test_register_guest_fn(MULTI_WAIT_ENTRY, multi_wait_guest_fn);
+        g_worker_uid = SR_ROLE_UID_NONE;
+        memset(s_cpu, 0, sizeof(*s_cpu));
+        sched_run(MULTI_WAIT_ENTRY, 0u, 0u);
+        expect(s_multi_wait_ret == 0u && s_multi_wait_first == 1u,
+               cb ? "MultiCB(3), the first VBLANK wait of a thread, returns 0 at the next VBLANK"
+                  : "Multi(3), the first VBLANK wait of a thread, returns 0 at the next VBLANK");
+        expect(s_multi_wait_second == 3u,
+               cb ? "MultiCB(3) right after a VBLANK wait returns three VBLANKs later"
+                  : "Multi(3) right after a VBLANK wait returns three VBLANKs later");
+        s_det_clock = 0;
+    }
+    s_det_slice_us = slice;
+    s_dispatches_since_time = dispatches;
+    sr_test_guest_fn_reset();
 }
 
 static void test_issue339_callback_wait_dispatch(void) {
@@ -76638,6 +76781,8 @@ static void test_display_multi_cb_wait(void) {
     memset(&wait, 0, sizeof(wait));
     wait.nid = NID_SCE_DISPLAY_WAIT_VBLANK_START_MULTI_CB;
     wait.arg0 = 2u;
+    waiter->vblank_waited = 1;   /* its last VBLANK wait ended at this VCOUNT */
+    waiter->vblank_wait_vcount = sr_display_vcount();
     waiter->coro = sr_coro_create(selftest_vblank_waiter_fiber_body, &wait, (size_t)4 << 20);
     s_cur = (int)(waiter - s_tcb);
     uint32_t callback_uid = issue339_create_pending_callback();
@@ -83965,6 +84110,7 @@ static int hle_selftest_main(int argc, char **argv) {
 
     if (argc > 1 && strcmp(argv[1], "--display-static-scanout") == 0) {
         test_display_static_scanout();
+        test_display_refused_flip_is_presented_again();
         test_display_static_scanout_clean_batch();
         test_display_static_scanout_host_hook();
         test_display_static_scanout_transient_interrupt();
@@ -84433,6 +84579,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_issue339_wait_nids_production_dispatch();
     test_hle_syscall_return_clears_link();
     test_kernel_import_sweep_display_multi();
+    test_display_multi_wait_counts_from_the_last_wait();
     test_start_thread_error_semantics();
     test_create_thread_contract();
     test_start_thread_contract();
@@ -84550,6 +84697,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_dmac_fifo_whatever_the_inherited_clock_phase();
     test_display_framebuf_latch();
     test_display_static_scanout();
+    test_display_refused_flip_is_presented_again();
     test_display_static_scanout_clean_batch();
     test_display_static_scanout_host_hook();
     test_display_static_scanout_transient_interrupt();

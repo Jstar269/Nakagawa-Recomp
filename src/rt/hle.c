@@ -3087,7 +3087,13 @@ int s_utility_slot = UTILITY_SLOT_NONE;
  * zone plus daylight saving, never the host process time zone. */
 uint64_t rtc_now_tick(void);
 int64_t psp_profile_local_offset_minutes(int32_t *zone_out, uint32_t *daylight_out);
-uint64_t sr_savedata_guest_rtc_tick(void) { return rtc_now_tick(); }
+/* The date a save is stamped with (savedata.c), as an RTC tick: the PC's, read at each save. The
+ * guest's RTC reads the PC's date once and then follows guest time, which runs ahead of it in fast
+ * forward and falls behind in a pause (#5638). A deterministic run keeps its fixed calendar. */
+uint64_t sr_savedata_stamp_tick(void) {
+    return sched_clock_deterministic() ? rtc_now_tick()
+                                       : RTC_FILETIME_EPOCH_TICK + sr_host_filetime_ticks() / 10u;
+}
 int32_t sr_savedata_console_offset_minutes(void) {
     return (int32_t)psp_profile_local_offset_minutes(NULL, NULL);
 }
