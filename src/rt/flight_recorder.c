@@ -295,7 +295,7 @@ void sr_trace_window_record(uint32_t pc, const char *text) {
 }
 
 static SrFlightEvent s_flight_events[SR_FLIGHT_MAX_EVENTS];
-static uint32_t s_flight_classes;
+uint32_t g_sr_flight_classes;  /* read by the sr_flight_armed() guard (flight_recorder.h) */
 static uint32_t s_flight_limit = 256u;
 static uint64_t s_flight_recorded;
 static uint64_t s_flight_last_sequence;
@@ -555,10 +555,10 @@ static void flight_exit(void);
 static void mode_freeze(void);
 
 static void register_exit(void) {
-    if (s_flight_exit_registered || s_flight_classes == 0u) return;
+    if (s_flight_exit_registered || g_sr_flight_classes == 0u) return;
     if (atexit(flight_exit) != 0) {
         fprintf(stderr, "SR_FLIGHT: could not register exit bundle; recorder disabled\n");
-        s_flight_classes = 0u;
+        g_sr_flight_classes = 0u;
         return;
     }
     s_flight_exit_registered = 1;
@@ -622,7 +622,7 @@ void sr_flight_init(void) {
                    !trigger_configure(getenv("SR_FLIGHT_TRIGGER"), classes, limit)) {
             trigger_clear();
         } else {
-            s_flight_classes = classes;
+            g_sr_flight_classes = classes;
             s_flight_limit = limit;
             register_exit();
         }
@@ -631,12 +631,12 @@ void sr_flight_init(void) {
 }
 
 int sr_flight_class_enabled(uint32_t event_class) {
-    return (s_flight_classes & event_class) != 0u;
+    return (g_sr_flight_classes & event_class) != 0u;
 }
 
 static uint64_t record_locked(uint32_t event_class, uint32_t kind, uint32_t arg0, uint32_t arg1,
                               uint32_t arg2, uint32_t arg3) {
-    if (s_flight_classes == 0u || s_flight_limit == 0u || s_flight_trigger_count != 0u) return 0u;
+    if (g_sr_flight_classes == 0u || s_flight_limit == 0u || s_flight_trigger_count != 0u) return 0u;
     if (s_flight_recorded == UINT64_MAX) return 0u;
     uint64_t sequence = s_flight_recorded + 1u;
     uint32_t slot = (uint32_t)((sequence - 1u) % s_flight_limit);
@@ -777,11 +777,11 @@ void sr_flight_record(uint32_t event_class, uint32_t kind, uint32_t arg0, uint32
 
 int sr_flight_mark(SrFlightMark *out) {
     if (s_flight_init_state != 2) sr_flight_init();
-    if (s_flight_classes == 0u || s_flight_trigger_count != 0u || s_flight_recorded == 0u) return 0;
+    if (g_sr_flight_classes == 0u || s_flight_trigger_count != 0u || s_flight_recorded == 0u) return 0;
     const uint32_t kind = s_flight_last_kind;
     if (kind == 0u || kind > SR_FLIGHT_KIND_WATCH_CHANGE) return 0;
     const uint32_t event_class = kind_class(kind);
-    if (event_class == 0u || event_class == SR_FLIGHT_CLASS_FATAL || !(s_flight_classes & event_class)) return 0;
+    if (event_class == 0u || event_class == SR_FLIGHT_CLASS_FATAL || !(g_sr_flight_classes & event_class)) return 0;
     const uint64_t occurrence = s_flight_kind_recorded[kind];
     if (occurrence == 0u || occurrence > UINT32_MAX) return 0;
     if (out) {
@@ -795,7 +795,7 @@ int sr_flight_mark(SrFlightMark *out) {
 
 int sr_flight_replay_divergence(SrFlightMark *at) {
     if (s_flight_init_state != 2) sr_flight_init();
-    if (s_flight_classes == 0u) return SR_FLIGHT_DIVERGENCE_OFF;
+    if (g_sr_flight_classes == 0u) return SR_FLIGHT_DIVERGENCE_OFF;
     if (s_trig_mode != SR_FLIGHT_TRIGGER_NONE) return SR_FLIGHT_DIVERGENCE_MODE;
     SrFlightMark mark;
     if (!sr_flight_mark(&mark)) return SR_FLIGHT_DIVERGENCE_NONE;
@@ -803,7 +803,7 @@ int sr_flight_replay_divergence(SrFlightMark *at) {
      * SR_FLIGHT_TRIGGER accepts. The mark only names an enabled, non-fatal kind, so it holds. */
     char spec[64];
     snprintf(spec, sizeof spec, "checkpoint:%" PRIu32 ":%" PRIu32 ":0", mark.kind, mark.occurrence);
-    if (!trigger_configure(spec, s_flight_classes, s_flight_limit)) {
+    if (!trigger_configure(spec, g_sr_flight_classes, s_flight_limit)) {
         trigger_clear();
         return SR_FLIGHT_DIVERGENCE_NONE;
     }
@@ -819,7 +819,7 @@ int sr_flight_replay_divergence(SrFlightMark *at) {
  * it changes a byte the shadow knows, or covers a byte it has not seen yet. Bytes past the
  * 32-bit value of a wider store are unknown, so they count as changed. */
 static void watch_flight_note(uint32_t pc, uint32_t addr, uint32_t value, uint32_t width) {
-    if (!(s_flight_classes & SR_FLIGHT_CLASS_WATCH)) return;
+    if (!(g_sr_flight_classes & SR_FLIGHT_CLASS_WATCH)) return;
     if (s_watch_end - s_watch_start > SR_FLIGHT_WATCH_SHADOW_MAX) return;
     int changed = 0;
     int known = 1;
@@ -848,9 +848,17 @@ static void watch_flight_note(uint32_t pc, uint32_t addr, uint32_t value, uint32
                          (width & 0xffu) | (known ? SR_FLIGHT_WATCH_KNOWN : 0u), value);
 }
 
+#ifdef SR_HLE_THREAD_SELFTEST
+static uint64_t s_flight_test_import_calls;
+uint64_t sr_flight_test_import_calls(void) { return s_flight_test_import_calls; }
+#endif
+
 uint64_t sr_flight_hle_import(uint32_t nid, uint32_t uid, uint32_t object_uid, uint32_t pc,
                               uint32_t ra) {
-    uint32_t classes = s_flight_classes;
+#ifdef SR_HLE_THREAD_SELFTEST
+    s_flight_test_import_calls++;
+#endif
+    uint32_t classes = g_sr_flight_classes;
     uint64_t sequence = 0u;
     if (classes & SR_FLIGHT_CLASS_HLE) {
         sequence = record_checked(SR_FLIGHT_CLASS_HLE, SR_FLIGHT_KIND_HLE_IMPORT, nid, uid, pc, ra);
@@ -889,7 +897,7 @@ static SrFlightEvent *event_for_sequence(uint64_t sequence) {
 
 void sr_flight_hle_arguments(uint64_t sequence, uint32_t arg0, uint32_t arg1, uint32_t arg2,
                              uint32_t arg3) {
-    if (!(s_flight_classes & SR_FLIGHT_CLASS_HLE)) return;
+    if (!(g_sr_flight_classes & SR_FLIGHT_CLASS_HLE)) return;
     SrFlightEvent *event = event_for_sequence(sequence);
     if (!event) return;
     event->arguments[0] = arg0;
@@ -899,7 +907,7 @@ void sr_flight_hle_arguments(uint64_t sequence, uint32_t arg0, uint32_t arg1, ui
 }
 
 void sr_flight_hle_return(uint64_t sequence, uint32_t return_value) {
-    if (!(s_flight_classes & SR_FLIGHT_CLASS_HLE)) return;
+    if (!(g_sr_flight_classes & SR_FLIGHT_CLASS_HLE)) return;
     SrFlightEvent *event = event_for_sequence(sequence);
     if (!event) return;
     event->has_return = 1u;
@@ -964,8 +972,8 @@ static void publish_refusal(void) {
 
 void sr_flight_unsupported(uint32_t nid, uint32_t error, uint32_t uid, uint32_t pc) {
     uint64_t sequence = 0u;
-    if (s_flight_classes == 0u) return;
-    if (s_flight_classes & SR_FLIGHT_CLASS_UNSUPPORTED) {
+    if (g_sr_flight_classes == 0u) return;
+    if (g_sr_flight_classes & SR_FLIGHT_CLASS_UNSUPPORTED) {
         sequence = record_locked(SR_FLIGHT_CLASS_UNSUPPORTED, SR_FLIGHT_KIND_UNSUPPORTED_NID,
                                  nid, error, uid, pc);
     }
@@ -978,7 +986,7 @@ void sr_flight_unsupported(uint32_t nid, uint32_t error, uint32_t uid, uint32_t 
 }
 
 void sr_flight_unsupported_fatal(uint32_t nid, uint32_t uid, uint32_t pc) {
-    uint32_t classes = s_flight_classes;
+    uint32_t classes = g_sr_flight_classes;
     if (classes == 0u) return;
     if (classes & SR_FLIGHT_CLASS_UNSUPPORTED) {
         record_locked(SR_FLIGHT_CLASS_UNSUPPORTED, SR_FLIGHT_KIND_UNSUPPORTED_NID, nid, 0u, uid, pc);
@@ -999,15 +1007,15 @@ void sr_flight_prx_load(uint32_t base, uint32_t result, uint32_t entry, uint32_t
 }
 
 void sr_flight_fatal(uint32_t kind, uint32_t pc, uint32_t detail, uint32_t aux) {
-    if (s_flight_classes == 0u) return;
-    if (s_flight_classes & SR_FLIGHT_CLASS_FATAL) {
+    if (g_sr_flight_classes == 0u) return;
+    if (g_sr_flight_classes & SR_FLIGHT_CLASS_FATAL) {
         record_locked(SR_FLIGHT_CLASS_FATAL, kind, pc, detail, aux, 0u);
     }
     trigger(SR_FLIGHT_TERMINAL_FATAL, kind, detail);
 }
 
 void sr_flight_exit(uint32_t status) {
-    if (s_flight_classes == 0u || s_flight_dumped) return;
+    if (g_sr_flight_classes == 0u || s_flight_dumped) return;
     if (mode_end_of_run() || s_flight_trigger_count != 0u) return;
     s_flight_terminal_reason = SR_FLIGHT_TERMINAL_EXIT;
     s_flight_terminal_kind = 0u;
@@ -1019,7 +1027,7 @@ void sr_flight_exit(uint32_t status) {
 /* The vblank budget (SR_EXIT_AT_VBLANK) is a deliberate, successful stop. It is not a trigger:
  * the record ends as budget and the process exits 0. */
 void sr_flight_budget(uint32_t vblank) {
-    if (s_flight_classes == 0u || s_flight_dumped) return;
+    if (g_sr_flight_classes == 0u || s_flight_dumped) return;
     if (mode_end_of_run() || s_flight_trigger_count != 0u) return;
     s_flight_terminal_reason = SR_FLIGHT_TERMINAL_BUDGET;
     s_flight_terminal_kind = 0u;
@@ -1031,8 +1039,8 @@ void sr_flight_budget(uint32_t vblank) {
 /* The no-frame watchdog aborts the run. Its fatal event is kept, and the terminal names the
  * hang with the vblanks that passed without a new frame. */
 void sr_flight_hang(uint32_t vblanks_without_frame, uint32_t limit) {
-    if (s_flight_classes == 0u) return;
-    if (s_flight_classes & SR_FLIGHT_CLASS_FATAL) {
+    if (g_sr_flight_classes == 0u) return;
+    if (g_sr_flight_classes & SR_FLIGHT_CLASS_FATAL) {
         record_locked(SR_FLIGHT_CLASS_FATAL, SR_FLIGHT_KIND_FATAL_HOST, 0u,
                       vblanks_without_frame, limit, 0u);
     }
@@ -1040,8 +1048,8 @@ void sr_flight_hang(uint32_t vblanks_without_frame, uint32_t limit) {
 }
 
 void sr_flight_fault(uint32_t kind, uint32_t pc, uint32_t detail, uint32_t aux) {
-    if (s_flight_classes == 0u) return;
-    if (s_flight_classes & SR_FLIGHT_CLASS_FAULT) {
+    if (g_sr_flight_classes == 0u) return;
+    if (g_sr_flight_classes & SR_FLIGHT_CLASS_FAULT) {
         record_locked(SR_FLIGHT_CLASS_FAULT, kind, pc, detail, aux, 0u);
     }
     /* First-exception trigger: the retained prefix ends at the first fault and
@@ -1076,7 +1084,7 @@ void sr_flight_snapshot(SrFlightSnapshot *out) {
     if (s_flight_init_state != 2) sr_flight_init();
     uint32_t retained = retained_count();
     *out = (SrFlightSnapshot){
-        s_flight_classes,
+        g_sr_flight_classes,
         s_flight_limit,
         retained,
         s_flight_recorded,
@@ -1188,7 +1196,7 @@ static int write_recorder_policy(FILE *file) {
     char pc[16];
     char ge_draw[16];
     char checkpoint[96];
-    if (s_flight_classes & SR_FLIGHT_CLASS_WATCH) {
+    if (g_sr_flight_classes & SR_FLIGHT_CLASS_WATCH) {
         if (fprintf(file, "\"watch_range\": {\"address\": %" PRIu32 ", \"length\": %llu}, ",
                     (uint32_t)s_watch_start,
                     (unsigned long long)(s_watch_end - s_watch_start)) < 0) {
@@ -1308,7 +1316,7 @@ static int write_threads(FILE *file) {
 }
 
 static int write_bundle(int reason) {
-    if (s_flight_dumped || s_flight_classes == 0u) return 0;
+    if (s_flight_dumped || g_sr_flight_classes == 0u) return 0;
     const char *output = getenv("SR_FLIGHT_OUTPUT");
     if (!output || !*output) output = "flight-recorder.json";
     char temporary[512];
@@ -1376,7 +1384,7 @@ static int write_bundle(int reason) {
                        SR_FLIGHT_COMPILER, epoch_json, build_id_json,
                        (unsigned)(sizeof(void *) * 8u)) >= 0;
     ok = ok && fputs("  \"recorder\": {\"enabled_classes\": ", file) != EOF;
-    ok = ok && write_enabled_classes(file, s_flight_classes);
+    ok = ok && write_enabled_classes(file, g_sr_flight_classes);
     ok = ok && fprintf(file,
                        ", \"limit\": %" PRIu32 ", \"recorded\": %llu, \"dropped\": %llu, ",
                        s_flight_limit, (unsigned long long)s_flight_recorded,
@@ -1451,7 +1459,7 @@ static int write_bundle(int reason) {
 }
 
 static void flight_exit(void) {
-    if (s_flight_classes == 0u || s_flight_dumped) return;
+    if (g_sr_flight_classes == 0u || s_flight_dumped) return;
     if (mode_end_of_run()) return;
     if (s_flight_trigger_count == 0u) {
         s_flight_terminal_reason = SR_FLIGHT_TERMINAL_EXIT;
@@ -1464,7 +1472,7 @@ static void flight_exit(void) {
 
 #if defined(SR_HLE_THREAD_SELFTEST) || defined(SR_SCHED_LIVENESS_TEST)
 void sr_flight_test_reset(uint32_t enabled_classes, uint32_t limit) {
-    s_flight_classes = enabled_classes & SR_FLIGHT_CLASS_ALL;
+    g_sr_flight_classes = enabled_classes & SR_FLIGHT_CLASS_ALL;
     s_flight_limit = limit == 0u ? 1u : (limit > SR_FLIGHT_MAX_EVENTS ? SR_FLIGHT_MAX_EVENTS : limit);
     memset(s_flight_events, 0, sizeof(s_flight_events));
     s_flight_recorded = 0u;
@@ -1494,14 +1502,14 @@ void sr_flight_test_reset(uint32_t enabled_classes, uint32_t limit) {
 }
 
 int sr_flight_test_trigger(const char *spec) {
-    if (trigger_configure(spec, s_flight_classes, s_flight_limit)) return 1;
+    if (trigger_configure(spec, g_sr_flight_classes, s_flight_limit)) return 1;
     trigger_clear();
-    s_flight_classes = 0u;
+    g_sr_flight_classes = 0u;
     return 0;
 }
 
 void sr_flight_test_disable(void) {
-    s_flight_classes = 0u;
+    g_sr_flight_classes = 0u;
     s_flight_init_state = 2;
 }
 #endif

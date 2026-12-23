@@ -4853,10 +4853,14 @@ uint32_t sr_syscall(CpuState *s, uint32_t nid) {
     /* One store per import, and only while a route is waiting on one: this is what lets a
      * route gate on a guest-visible event instead of on a screen signature. */
     if (s_route_watch_nid) route_note_nid(nid);
-    uint64_t flight_sequence = sr_flight_hle_import(
-        nid, sched_current_uid(), s ? s->r[4] : 0u, s ? s->pc : 0u, s ? s->r[31] : 0u);
-    if (flight_sequence != 0u && s) {
-        sr_flight_hle_arguments(flight_sequence, s->r[4], s->r[5], s->r[6], s->r[7]);
+    /* Guarded here, not only inside the recorder: every import pays for this line (#5331). */
+    uint64_t flight_sequence = 0u;
+    if (sr_flight_armed()) {
+        flight_sequence = sr_flight_hle_import(
+            nid, sched_current_uid(), s ? s->r[4] : 0u, s ? s->pc : 0u, s ? s->r[31] : 0u);
+        if (flight_sequence != 0u && s) {
+            sr_flight_hle_arguments(flight_sequence, s->r[4], s->r[5], s->r[6], s->r[7]);
+        }
     }
     sr_last_nid = nid;
     if (hle_nidlog_on()) hle_nidlog_note(nid);

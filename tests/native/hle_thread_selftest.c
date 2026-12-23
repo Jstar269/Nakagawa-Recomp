@@ -75597,6 +75597,68 @@ static void test_flight_recorder_trace(void) {
     hle_test_setenv("SR_FLIGHT_OUTPUT", NULL);
 }
 
+/* #5331: an import on a disarmed recorder never enters it, and a class armed or disarmed inside
+ * a handler counts from the next import on: the running import keeps the state it was entered
+ * with, so records stay in call order and no return is attached to a call that has no record. */
+#define NID_TEST_FLIGHT_ARM    0x7e575331u
+#define NID_TEST_FLIGHT_DISARM 0x7e575332u
+static uint32_t flight_arm_handler(CpuState *s) {
+    (void)s;
+    sr_flight_test_reset(SR_FLIGHT_CLASS_HLE, 8u);
+    return 0x5331u;
+}
+static uint32_t flight_disarm_handler(CpuState *s) {
+    (void)s;
+    sr_flight_test_disable();
+    return 0x5332u;
+}
+
+static void test_flight_recorder_import_guard(void) {
+    SrFlightSnapshot snapshot;
+    SrFlightEvent event;
+    CpuState cpu;
+
+    hle_test_setenv("SR_FLIGHT_OUTPUT", "flight_recorder_guard_selftest.json");
+    reset_fixture();
+    sr_hle_init();
+    s_cur = (int)(fixture_thread(0x310u, TH_RUNNING, 20) - s_tcb);
+    sr_hle_register(NID_TEST_FLIGHT_ARM, "sceTestFlightArm", flight_arm_handler);
+    sr_hle_register(NID_TEST_FLIGHT_DISARM, "sceTestFlightDisarm", flight_disarm_handler);
+
+    sr_flight_test_disable();
+    uint64_t entered = sr_flight_test_import_calls();
+    memset(&cpu, 0, sizeof(cpu));
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_GET_THREAD_ID) == 0x310u && cpu.r[2] == 0x310u,
+           "import guard: a disarmed recorder leaves the import's result alone");
+    expect(sr_flight_test_import_calls() == entered,
+           "import guard: an import does not enter a disarmed recorder");
+
+    expect(sr_syscall(&cpu, NID_TEST_FLIGHT_ARM) == 0x5331u, "import guard: a handler arms the recorder");
+    sr_flight_snapshot(&snapshot);
+    expect(snapshot.recorded == 0u, "import guard: the import that armed it has no record of its own");
+    cpu.r[4] = 0x11u;
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_GET_THREAD_ID) == 0x310u, "import guard: the next import returns");
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_GET_THREAD_ID) == 0x310u, "import guard: and the one after it");
+    sr_flight_snapshot(&snapshot);
+    expect(snapshot.recorded == 2u && snapshot.dropped == 0u && sr_flight_test_import_calls() == entered + 2u,
+           "import guard: imports are recorded from the next one on, once each");
+    expect(sr_flight_event_at(0u, &event) != 0 && event.sequence == 1u && event.arg0 == NID_SCE_KERNEL_GET_THREAD_ID &&
+               event.arguments[0] == 0x11u && event.has_return != 0u && event.return_value == 0x310u,
+           "import guard: the first record has its arguments and its return");
+
+    expect(sr_syscall(&cpu, NID_TEST_FLIGHT_DISARM) == 0x5332u && cpu.r[2] == 0x5332u,
+           "import guard: a handler disarms the recorder");
+    sr_flight_snapshot(&snapshot);
+    expect(snapshot.recorded == 3u && sr_flight_event_at(2u, &event) != 0 &&
+               event.arg0 == NID_TEST_FLIGHT_DISARM && event.has_return == 0u,
+           "import guard: the import that disarmed it keeps its entry, in order, with no return");
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_GET_THREAD_ID) == 0x310u &&
+               sr_flight_test_import_calls() == entered + 3u,
+           "import guard: the next import does not enter the disarmed recorder");
+    remove("flight_recorder_guard_selftest.json");
+    hle_test_setenv("SR_FLIGHT_OUTPUT", NULL);
+}
+
 /* Schema 7 trigger modes (#320, folded from #1433) on production producers: the pc mode
  * stops at an HLE import dispatched through sr_syscall, and a checkpoint stops after its
  * window of scheduler picks. Each freeze writes the bundle and the run keeps going. */
@@ -84887,6 +84949,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_psmf_start_reads_init_pts_from_the_third_argument();
     test_psmf_set_psmf_and_change_play_mode();
     test_flight_recorder_trace();
+    test_flight_recorder_import_guard();
     test_flight_recorder_trigger_modes();
     test_flight_recorder_fault_trigger();
     test_flight_recorder_host_fault();

@@ -351,6 +351,12 @@ void sr_flight_set_timing_package(const char *package_id);
  * on too), and tools/flight_diff.py refuses to compare it. NULL or "" clears it. */
 void sr_flight_set_present_upscale(const char *mode);
 int sr_flight_class_enabled(uint32_t event_class);
+/* The armed classes, 0 while the recorder is disarmed. Only flight_recorder.c writes it. */
+extern uint32_t g_sr_flight_classes;
+/* The guard of a call site too hot for a call that a disarmed recorder would only refuse
+ * (#5331): one load and one test. It is read where the call stands, so a class armed or
+ * disarmed inside a handler counts from the next call on, as the recorder's own test does. */
+static inline int sr_flight_armed(void) { return __builtin_expect(g_sr_flight_classes != 0u, 0); }
 void sr_flight_record(uint32_t event_class, uint32_t kind, uint32_t arg0, uint32_t arg1,
                       uint32_t arg2, uint32_t arg3);
 uint64_t sr_flight_hle_import(uint32_t nid, uint32_t uid, uint32_t object_uid, uint32_t pc,
@@ -409,6 +415,10 @@ void sr_flight_test_disable(void);
  * when it is accepted. A refused spec disables the recorder, as it does at startup. */
 int sr_flight_test_trigger(const char *spec);
 #endif
+#ifdef SR_HLE_THREAD_SELFTEST
+/* How often sr_flight_hle_import was entered, armed or not. */
+uint64_t sr_flight_test_import_calls(void);
+#endif
 
 #define SR_FLIGHT_RECORD_CLASS(event_class, kind, arg0, arg1, arg2, arg3)                         \
     do {                                                                                          \
@@ -451,6 +461,7 @@ static inline int sr_flight_class_enabled(uint32_t event_class) {
     (void)event_class;
     return 0;
 }
+static inline int sr_flight_armed(void) { return 0; }
 static inline void sr_flight_record(uint32_t event_class, uint32_t kind, uint32_t arg0, uint32_t arg1,
                                     uint32_t arg2, uint32_t arg3) {
     (void)event_class;
@@ -567,6 +578,9 @@ static inline int sr_flight_test_trigger(const char *spec) {
     (void)spec;
     return 0;
 }
+#endif
+#ifdef SR_HLE_THREAD_SELFTEST
+static inline uint64_t sr_flight_test_import_calls(void) { return 0u; }
 #endif
 #define SR_FLIGHT_RECORD_CLASS(event_class, kind, arg0, arg1, arg2, arg3) ((void)0)
 

@@ -2473,6 +2473,31 @@ under 4 ns a draw. The measurement bounds the cost on the draw path; it does not
 backend, which has no recorder site. Timings from a shared desktop host move between runs, so repeat
 the target rather than reading one run as a figure.
 
+#### The import boundary and generated code (#5331)
+
+Release generated code makes no call for a diagnostic that is off. The per-instruction trace hooks
+compile to nothing, a yield point tests the profiler's flag in place, and a store tests one armed
+word in place. The C and LLVM backends expand the same macros.
+
+`sr_syscall` did make such calls. For every import it called the recorder, and the thread query for
+its arguments, only for the recorder to find itself disarmed. It now tests `sr_flight_armed()` first,
+one load of the armed classes. The test stands where the call stood, so a class that is armed or
+disarmed inside a handler counts from the next import on.
+
+Measured on Linux with gcc 13 at `-O2`: `sceKernelGetThreadId` 6 million times through `sr_syscall`,
+recorder disarmed. The instruction counts (callgrind) repeat exactly:
+
+| `sr_syscall` | Instructions for each import |
+| --- | --- |
+| Recorder called unguarded | 826 |
+| Guarded by `sr_flight_armed()` | 779 |
+| No recorder call at all | 771 |
+
+In time this is about 3 ns of a 65 to 75 ns import (20 interleaved runs, hot functions aligned to 64
+bytes), less than the spread between runs. With the compiler's own alignment the guarded build even
+timed slower, so a wall-clock reading alone shows only code layout here. No visible change in a game
+is expected or claimed.
+
 ## Fatal host-invariant stops (`abort()`)
 
 A few diagnostics stop the run with `abort()`, on purpose. Each one detects a broken host invariant, not
