@@ -2178,11 +2178,15 @@ bool player_stage_import_stream_verified(PlayerStageReadFn read_fn, void *read_c
             failure = "Import canceled.";
         } else {
             consumed = options->consume(options->callback_ctx, final, filename, error, error_size);
+            /* The consumer's result stands: what it added stays added when only the copy it
+             * read cannot be cleared (#5575). The next import into this folder sweeps it. */
             bool removed = nk_remove_utf8(final) == 0;
             bool synced = nk_platform_sync_dir(dest_dir);
             if (!removed || !synced) {
-                stage_import_refuse(error, error_size, "Nakagawa could not clear the temporary font copy.");
-                consumed = false;
+                fprintf(stderr, "[STAGE_IMPORT_LEFTOVER] The temporary copy of %s %s; the "
+                                "next import tries again.\n", filename,
+                        removed ? "was removed, but its folder could not be synced"
+                                : "could not be removed");
             }
         }
     }

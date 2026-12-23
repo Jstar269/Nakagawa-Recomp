@@ -29480,6 +29480,7 @@ typedef struct {
     char path[NK_MAX_PATH];
     bool copy_existed;          /* the checked copy was there while the unpacker ran */
     bool refuse;                /* the fake unpacker refuses */
+    bool copy_sticks;           /* the unpacker leaves a copy that cannot be removed */
     const char *refusal;        /* with this sentence (NULL: none) */
     unsigned copy_calls;
     bool options_as_wanted;     /* the job handed the copy the options the contract asks for */
@@ -29547,6 +29548,12 @@ static bool test_android_file_unpack(const char *file_path, const char *disc_id,
     snprintf(t->path, sizeof(t->path), "%s", file_path);
     t->copy_existed = nk_platform_file_exists(file_path);
     assert(strcmp(inbox, g_test_android_inbox) == 0);
+    if (t->copy_sticks) {
+        /* A folder with a file in it under the copy's name: no host removes it as a file. */
+        assert(nk_remove_utf8(file_path) == 0 && nk_platform_mkdir_p(file_path));
+        test_content_uri_path(file, file_path, "held");
+        write_text_file(file, "held");
+    }
     if (t->refuse) {
         if (t->refusal) snprintf(error, error_size, "%s", t->refusal);
         return false;
@@ -29698,6 +29705,26 @@ static void test_android_file_job(void) {
     t.refuse = true;
     assert(!player_android_file_run(&job, error, sizeof(error)));
     assert(error[0] != '\0' && test_android_file_left_over(dest) == 0u);
+
+    /* #5575: a copy that cannot be removed afterwards changes neither result. Failing before:
+       the unpacked file was refused with "could not clear the temporary font copy", and a refused
+       one lost its own sentence to it. */
+    for (int refused = 0; refused < 2; ++refused) {
+        char held[NK_MAX_PATH];
+        job.disc_id = refused ? "STICKS0002" : "STICKS0001";
+        memset(&t, 0, sizeof(t));
+        t.claim_bytes = -1;
+        t.copy_sticks = true;
+        t.refuse = refused != 0;
+        t.refusal = "That file is for another game.";
+        assert(player_android_file_run(&job, error, sizeof(error)) == !refused);
+        assert(strcmp(error, refused ? t.refusal : "") == 0);
+        assert(test_android_file_inbox_has(job.disc_id) == !refused);
+        assert(test_android_file_left_over(dest) == 1u);
+        test_content_uri_path(held, t.path, "held");
+        assert(nk_remove_utf8(held) == 0 && nk_platform_remove_empty_dir(t.path));
+    }
+    job.disc_id = "TEST12345";
 
     /* A file over the size cap is refused before the unpacker is called. */
     memset(&t, 0, sizeof(t));

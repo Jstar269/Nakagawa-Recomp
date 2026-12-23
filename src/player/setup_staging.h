@@ -176,8 +176,9 @@ typedef struct {
     const char *library_path;
     bool (*cancelled)(void *ctx);
     void (*progress)(void *ctx, uint64_t copied, int64_t expected);
-    /* For the dedicated font inbox: process exactly this file under the
-     * import lock, then remove the temporary copy. */
+    /* For a dedicated inbox (fonts, an exported game file): process exactly
+     * this file under the import lock, then remove the temporary copy. Its
+     * result is the import's; a copy that stays behind only goes to the log. */
     bool (*consume)(void *ctx, const char *path, const char *name, char *error, size_t error_size);
     void *callback_ctx;
 } PlayerStageImportOptions;
