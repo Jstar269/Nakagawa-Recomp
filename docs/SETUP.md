@@ -1634,11 +1634,11 @@ output directory contains spaces, the route builds in a Make-safe workspace—re
 the finished package to the destination. If neither fallback is available, or if the path contains
 characters that Make recipes cannot quote, the route stops with the named `PACKAGE_UNSUPPORTED_PATH`
 boundary.
-An enhancement data root is read in place rather than copied. When its path has a space or another
-character Make cannot take, the route uses its 8.3 short form on Windows, and stops with
-`PACKAGE_UNSUPPORTED_PATH` naming the data root when no short form exists (a volume with 8.3 names
-turned off, or any other platform). `NK_BUILD_ROOT` does not help there; move the data root to a
-location without such characters.
+An enhancement data root is read in place rather than copied. When its path has a space, the route uses
+its 8.3 short form on Windows. A letter or another character Make cannot take gives it a plain name there,
+as for the other folders. The route stops with `PACKAGE_UNSUPPORTED_PATH` naming the data root when a spaced
+path has no short form (a volume with 8.3 names turned off), and on any other platform. `NK_BUILD_ROOT` does
+not help there; move the data root to a location without such characters.
 
 `assets/titles/hst-ucus98701.json` is the HST title manifest, part of the repository since 2026-10-27: it carries HST's guest-address runtime bindings, and a `GAME_NAME=hst` build refuses to compile without it rather than silently producing a runtime with every title binding disabled. See [`assets/titles/README.md`](../assets/titles/README.md).
 
