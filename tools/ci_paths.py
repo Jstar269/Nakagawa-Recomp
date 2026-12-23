@@ -877,6 +877,52 @@ def _is_native_test_read_doc(path: str) -> bool:
     return _names_file(sources, PurePosixPath(_normalise(path)).name)
 
 
+#: The suffixes of the C and C++ sources the CMake build compiles or includes (``.inc`` files are
+#: included by C sources). A change to one runs the quick tier's Linux C compile.
+QUICK_C_SUFFIXES = (".c", ".h", ".inc", ".cpp", ".hpp")
+
+
+def _is_quick_c(path: str) -> bool:
+    """True for a path the quick tier's Linux C compile checks (docs/CI.md, "Quick and full checks"):
+    a C or C++ source or header anywhere, or a CMake input. That job builds every CMake target in
+    the full tier's two configurations, so the build files route it as the sources do."""
+
+    path = _normalise(path)
+    name = PurePosixPath(path).name
+    return path.endswith(QUICK_C_SUFFIXES) or name == "CMakeLists.txt" or name.endswith(".cmake")
+
+
+#: The player UI tests' own files outside ``src/player/`` and ``src/ui/``: the regression driver and
+#: the C selftests ``make player-ui-tests`` builds (mk/native_ui_tests.mk). tools/test_ci_paths.py
+#: checks the list against those recipes.
+QUICK_PLAYER_UI_TEST_FILES = frozenset({
+    "tests/native/test_player_ui.py",
+    "tests/native/osk_overlay_paint_selftest.c",
+    "tests/native/test_launcher_secret.c",
+    "tests/native/test_overlay_host.c",
+    "tests/native/test_overlay_screens.c",
+    "tests/native/test_player_screens.c",
+    "tests/native/test_player_ui_art.c",
+    "tests/native/test_player_ui_music.c",
+    "tests/native/test_player_ui_snd0.c",
+    "tests/native/test_ui_clip.c",
+    "tests/native/test_ui_font_assets.c",
+})
+
+
+def _is_quick_player_ui(path: str) -> bool:
+    """True for a path the quick tier's player UI job runs for: the player and the UI toolkit
+    (``src/player/``, ``src/ui/``), the UI tests' own files, and a document a native-side Python
+    test asserts against (``_is_native_test_read_doc``, such as docs/PLAYER_UI_DESIGN.md)."""
+
+    path = _normalise(path)
+    return (
+        path.startswith(("src/player/", "src/ui/"))
+        or path in QUICK_PLAYER_UI_TEST_FILES
+        or (_is_docs(path) and _is_native_test_read_doc(path))
+    )
+
+
 #: Files whose text decides which Python test modules the native and Windows gates run.
 #: Those gates normally run make targets and fixed ``unittest`` module names. The
 #: OpenGL tests use discovery with a dedicated pattern. The classifier recognises
@@ -991,11 +1037,14 @@ def _gate_executed_tests(sources: str) -> frozenset[str]:
     return frozenset(executed)
 
 
-#: Languages Trusted CodeQL analyses (.github/workflows/codeql.yml). ``c-cpp`` and
-#: ``python`` build nothing (``build-mode: none``), so only their own source files and the
-#: workflow definitions the ``actions`` language reads can change a result.
+#: Languages Trusted CodeQL analyses (.github/workflows/codeql.yml). ``c-cpp``,
+#: ``java-kotlin`` and ``python`` build nothing (``build-mode: none``), so only their own
+#: source files and the workflow definitions the ``actions`` language reads can change a
+#: result. The Java leg reads Java sources and Android manifests and nothing else: the
+#: workflow removes every other file from its copy, build definitions and Kotlin included.
 _CODEQL_SOURCE_SUFFIXES = frozenset(
     {".c", ".cc", ".cpp", ".cxx", ".c++", ".h", ".hh", ".hpp", ".hxx", ".h++", ".inc", ".inl", ".tcc",
+     ".java",
      ".py", ".pyi", ".pyw"}
 )
 
@@ -1006,14 +1055,14 @@ def _is_codeql_relevant(path: str) -> bool:
     return (
         PurePosixPath(normalised).suffix.lower() in _CODEQL_SOURCE_SUFFIXES
         or normalised.startswith((".github/workflows/", ".github/actions/", ".github/codeql/"))
-        or name in {"action.yml", "action.yaml"}
+        or name in {"action.yml", "action.yaml", "AndroidManifest.xml"}
     )
 
 
 def codeql_scan_needed(paths: Iterable[str]) -> bool:
     """Whether a pull request's changed paths can change a Trusted CodeQL result.
 
-    Fails closed: no paths, an unreadable history, any C/C++, Python or workflow path
+    Fails closed: no paths, an unreadable history, any C/C++, Java, Python or workflow path
     (a deleted or renamed one included), or a path this function cannot classify with
     confidence (a quoted, escaped or control-character name, or one with leading or
     trailing whitespace) means a full analysis. Only a change made wholly of plainly named
@@ -1715,17 +1764,12 @@ def run_tier(event_name: str, event: Mapping[str, object]) -> tuple[str, str]:
 
 
 #: Python shards for the full suite and for a change whose only build-system edit is a
-#: recipe-only Makefile edit. Each count is the fewest shards whose slowest shard plans
-#: within 5 % of the heaviest unit, test_production_smoke.TestSanitizedBringup (824.16 s by
-#: the weights in tools/ci_test_weights.json; the planner schedules that module class by
-#: class), which no shard count can plan below. Over the full suite five shards plan to
-#: 866.17-866.18 s each, 5.1 % above that class, and six plan it alone and 701.34 s for each
-#: of the others, so the full suite runs on six. The Makefile-coupled subset
+#: recipe-only Makefile edit. By the weights in tools/ci_test_weights.json the full suite's
+#: six shards plan to about 622 s each. The Makefile-coupled subset
 #: (tools/ci_test_shards.py --select makefile) is nearly the whole suite by measured weight,
-#: because most heavy modules run make; five shards plan it to 862.05-862.06 s each, 4.6 %
-#: above that class, so it runs on five. More shards than these would leave the slowest
-#: shard unchanged. tools/test_ci_test_shards.py holds both counts to that rule. The full
-#: suite's six add two jobs to a whole CI run (docs/CI.md, "Jobs per run").
+#: because most heavy modules run make, and its five plan to about 741 s each.
+#: tools/test_ci_test_shards.py holds both plans to an even spread and a longest shard of
+#: 15 minutes. The full suite's six add two jobs to a whole CI run (docs/CI.md, "Jobs per run").
 PYTHON_SHARDS_FULL = 6
 PYTHON_SHARDS_MAKEFILE = 5
 
@@ -1947,6 +1991,13 @@ def classify(
     save_compiler_cache = (
         event_name in COMPILER_CACHE_WRITE_EVENTS and os.environ.get("GITHUB_REF") == "refs/heads/main"
     )
+    # The routed jobs of the quick tier (docs/CI.md, "Quick and full checks"): on a light run each
+    # runs the cheap part of a full-tier gate for the files it checks, so a pull request learns of a
+    # break before a landing batch does. The selected Python tests follow ``run_python``. Like the
+    # other flags these describe the paths on every event; only a light run starts the jobs, and a
+    # change the classifier cannot read (``force_full``) routes them all.
+    quick_c = force_full or any(_is_quick_c(path) for path in files)
+    quick_player_ui = force_full or any(_is_quick_player_ui(path) for path in files)
 
     return {
         "docs_only": str(docs_only).lower(),
@@ -1970,6 +2021,8 @@ def classify(
         "run_installer": str(run_installer).lower(),
         "run_release_prereqs": str(event_name in RELEASE_PREREQS_EVENTS).lower(),
         "run_markdown": str(markdown).lower(),
+        "run_quick_c": str(quick_c).lower(),
+        "run_quick_player_ui": str(quick_player_ui).lower(),
         "run_main_smoke": str(run_main_smoke).lower(),
         "save_compiler_cache": str(save_compiler_cache).lower(),
         "allow_substantive": str(allow_substantive).lower(),

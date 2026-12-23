@@ -36,9 +36,9 @@ does not make this file stale. `--details` prints them to stdout.
 
 ## Summary
 
-- helpers: **573** (declared in `recomp.h`: 488)
-- reach class: emitter-reached 95, production-runtime-only 436, selftest-only 0, address-only 7, none 35
-- provenance class of the home definition: declared-only 1, project_authored_attested 82, upstream_derived 490
+- helpers: **580** (declared in `recomp.h`: 495)
+- reach class: emitter-reached 96, production-runtime-only 441, selftest-only 0, address-only 8, none 35
+- provenance class of the home definition: declared-only 1, project_authored_attested 85, upstream_derived 494
 
 ## Helpers
 
@@ -97,6 +97,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `gui_buttons` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
 | `gui_consume_button_pulses` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
 | `gui_dialog_host` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_display_refused` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
 | `gui_guest_memory_channel_install` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
 | `gui_headless_acceptance_complete` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
 | `gui_headless_acceptance_presented_frames` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
@@ -119,6 +120,8 @@ does not make this file stale. `--details` prints them to stdout.
 | `gui_shutdown` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
 | `gui_stick_dead_zone` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
 | `gui_stop_requested` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_toast` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_window_refused` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
 | `nk_ace_load_skip_wait` | `rt/hle_display.c` | yes | emitter-reached (direct) | `rt/hle_display.c`: upstream_derived |
 | `nk_ace_load_update` | `rt/ace.c` | yes | emitter-reached (direct) | `rt/ace.c`: project_authored_attested |
 | `prof_find` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
@@ -171,6 +174,9 @@ does not make this file stale. `--details` prints them to stdout.
 | `sched_guest_stack_overlaps` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_guest_thread_running` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_host_now_ns` | `rt/gui.c`, `rt/sched.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived; `rt/sched.c`: upstream_derived |
+| `sched_host_pump_enter` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
+| `sched_host_pump_held` | `rt/sched.c` | yes | address-only | `rt/sched.c`: upstream_derived |
+| `sched_host_pump_leave` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_host_work_abandon` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_host_work_done` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_host_work_finish` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
@@ -335,6 +341,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_enhancement_register_updates` | `rt/hle_route.c` | yes | emitter-reached (direct) | `rt/hle_route.c`: upstream_derived |
 | `sr_enhancement_update_begin` | `rt/hle_route.c` | yes | emitter-reached (direct) | `rt/hle_route.c`: upstream_derived |
 | `sr_enhancement_update_waits` | `rt/hle_route.c` | yes | production-runtime-only | `rt/hle_route.c`: upstream_derived |
+| `sr_enhancement_wait_skip` | `rt/hle_display.c` | yes | emitter-reached (direct) | `rt/hle_display.c`: upstream_derived |
 | `sr_enhancement_widen_clip_x` | `rt/ge.c` | yes | emitter-reached (direct) | `rt/ge.c`: upstream_derived |
 | `sr_exec_span_overlaps` | `rt/guest_interp.c` | yes | production-runtime-only | `rt/guest_interp.c`: project_authored_attested |
 | `sr_exec_span_owns_fetch` | `rt/guest_interp.c` | yes | production-runtime-only | `rt/guest_interp.c`: project_authored_attested |

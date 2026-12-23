@@ -173,6 +173,28 @@ def _loader_drift(module: str, units: Sequence[str], folder: Path) -> list[str]:
     return problems
 
 
+#: The slowest planned shard over the fastest. The suite has hundreds of small units, so a plan
+#: from current weights is even to well under 1 %; it is uneven only when one unit outweighs a shard.
+MAX_PLANNED_SPREAD = 1.05
+#: The longest shard the job may plan, in seconds of a hosted runner.
+MAX_PLANNED_SHARD_SECONDS = 900.0
+
+
+def _plan_problems(units: Sequence[str], data: ci_test_shards.WeightData, num_shards: int) -> list[str]:
+    """Why ``num_shards`` shards of ``units`` would leave runners idle or take too long."""
+    loads = ci_test_shards.plan_shards(units, data, num_shards).loads
+    problems = []
+    if max(loads) > min(loads) * MAX_PLANNED_SPREAD:
+        heaviest = max(units, key=lambda unit: data.weights.get(unit, data.default_seconds))
+        problems.append(f"{num_shards} shards plan from {min(loads):.0f} to {max(loads):.0f} s; the heaviest unit is "
+                        f"{heaviest}: refresh tools/ci_test_weights.json (docs/CI.md, 'Python test sharding'), "
+                        "and split that module or drop a shard if its weight is right")
+    if max(loads) > MAX_PLANNED_SHARD_SECONDS:
+        problems.append(f"{num_shards} shards plan up to {max(loads):.0f} s, over {MAX_PLANNED_SHARD_SECONDS:.0f} s: "
+                        "refresh tools/ci_test_weights.json, and add a shard if the weights are right")
+    return problems
+
+
 class LiveRepositoryPlanTests(unittest.TestCase):
     """The committed data and the tracked test modules, exactly as CI consumes them."""
 
@@ -256,27 +278,15 @@ class LiveRepositoryPlanTests(unittest.TestCase):
         bound = sum(plan.loads) / self.num_shards + max(cost(name) for name in self.units)
         self.assertLessEqual(max(plan.loads), bound + 1e-6)
 
-    def test_each_shard_count_is_the_fewest_at_which_the_heaviest_unit_sets_the_job(self) -> None:
-        """A shard cannot finish before its heaviest unit (a module, or a class of a split
-        module), so the classifier's counts are the fewest shards whose slowest shard is
-        within 5% of that unit's weight: one shard fewer must leave a slower shard, and
-        more would only add runners."""
+    def _live_plans(self) -> Iterator[tuple[str, list[str], int]]:
+        yield "all", self.units, ci_paths.PYTHON_SHARDS_FULL
+        coupled = ci_test_shards.makefile_coupled_modules(self.modules)
+        yield "makefile", ci_test_shards.expand_units(coupled, self.data), ci_paths.PYTHON_SHARDS_MAKEFILE
 
-        def slowest(units: list[str], num_shards: int) -> float:
-            loads: tuple[float, ...] = ci_test_shards.plan_shards(units, self.data, num_shards).loads
-            return max(loads)
-
-        for select, modules, count in (
-            ("all", self.modules, ci_paths.PYTHON_SHARDS_FULL),
-            ("makefile", ci_test_shards.makefile_coupled_modules(self.modules), ci_paths.PYTHON_SHARDS_MAKEFILE),
-        ):
+    def test_the_planned_shards_are_even_and_short(self) -> None:
+        for select, units, count in self._live_plans():
             with self.subTest(select=select):
-                units = ci_test_shards.expand_units(modules, self.data)
-                floor = max(cast(float, self.data.weights.get(name, self.data.default_seconds)) for name in units)
-                self.assertLessEqual(slowest(units, count), floor * 1.05,
-                                     f"{count} shards leave the slowest shard well above its heaviest unit")
-                self.assertGreater(slowest(units, count - 1), floor * 1.05,
-                                   f"{count - 1} shards already reach the heaviest unit; {count} wastes a runner")
+                self.assertEqual(_plan_problems(units, self.data, count), [])
         self.assertEqual(ci_test_shards.DEFAULT_NUM_SHARDS, ci_paths.PYTHON_SHARDS_FULL)
 
     def test_split_modules_run_exactly_the_tests_unittests_loader_finds(self) -> None:
@@ -414,6 +424,36 @@ class LiveRepositoryPlanTests(unittest.TestCase):
                 self.assertIn(result["python_scope"], ci_test_shards.SELECTIONS)
                 self.assertEqual(json.loads(result["python_shards"]),
                                  list(range(int(result["python_num_shards"]))))
+
+
+class PlanRuleTests(unittest.TestCase):
+    """``_plan_problems`` on data of its own, so a refresh of the committed weights cannot break these."""
+
+    SHARDS = 6
+    HEAVY = "test_heavy"
+
+    def problems(self, heavy: float, small: float = 6.0) -> list[str]:
+        """The rule on one heavy unit beside 600 small ones: 3600 s of small units by default."""
+        weights = {self.HEAVY: heavy} | {f"test_small{index:03d}": small for index in range(600)}
+        return _plan_problems(sorted(weights), _data(weights), self.SHARDS)
+
+    def test_a_weight_that_fits_in_a_shard_is_accepted(self) -> None:
+        for heavy in (40.0, 250.0, 500.0):
+            with self.subTest(heavy=heavy):
+                self.assertEqual(self.problems(heavy), [])
+
+    def test_a_weight_that_outgrows_a_shard_is_named_as_stale(self) -> None:
+        """The weights of 2026-11-30 gave test_production_smoke.TestSanitizedBringup 824 s, and so a
+        shard of its own, long after it had come down to about 40 s: that runner idled while three
+        others took the job's time. The other five shards plan to 720 s here."""
+        problems = self.problems(824.0)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn(f"plan from 720 to 824 s; the heaviest unit is {self.HEAVY}: refresh", problems[0])
+
+    def test_a_suite_that_outgrows_its_shards_is_named(self) -> None:
+        problems = self.problems(40.0, small=12.0)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("add a shard", problems[0])
 
 
 class PlannerTests(unittest.TestCase):
@@ -1308,6 +1348,89 @@ class PosixShEnvTests(unittest.TestCase):
     def test_no_sh_on_path_or_in_any_git_install_is_none(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             self.assertIsNone(_posix_sh_env({"PATH": tmp}, roots=[Path(tmp) / "Git"]))
+
+
+class QuickSelectionTests(unittest.TestCase):
+    """``--quick``: the quick tier's selected tests (docs/CI.md, "Quick and full checks")."""
+
+    LIMIT = ci_test_shards.QUICK_UNIT_LIMIT_SECONDS
+    BUDGET = ci_test_shards.QUICK_LANE_BUDGET_SECONDS
+
+    def select(self, entries: list[str]):
+        return lambda _paths: list(entries)
+
+    def test_every_selected_unit_runs_once_with_the_tools_prefix_dropped(self) -> None:
+        data = _data({"test_a": 10.0, "test_b": 20.0, "test_c.Only": 5.0})
+        quick = ci_test_shards.quick_selection(
+            ["tools/a.py"], data, TOOLS, select=self.select(["tools.test_a", "tools.test_b", "tools.test_c.Only"]))
+        planned = sorted(unit for lane in quick.plan.shards for unit in lane)
+        self.assertEqual(planned, ["test_a", "test_b", "test_c.Only"])
+        self.assertEqual(len(quick.plan.shards), ci_test_shards.QUICK_LANES)
+        self.assertEqual(quick.left, ())
+
+    def test_a_unit_over_the_limit_is_left_to_the_full_tier(self) -> None:
+        data = _data({"test_slow": self.LIMIT + 1, "test_fast": 3.0})
+        quick = ci_test_shards.quick_selection(
+            [], data, TOOLS, select=self.select(["tools.test_slow", "tools.test_fast"]))
+        self.assertEqual(quick.left, ("test_slow",))
+        self.assertEqual([unit for lane in quick.plan.shards for unit in lane], ["test_fast"])
+
+    def test_the_heaviest_units_beyond_the_lane_budget_are_left_out(self) -> None:
+        # Twelve units at the limit: four lanes can take only BUDGET // LIMIT each.
+        weights = {f"test_m{index:02d}": self.LIMIT for index in range(12)}
+        weights["test_small"] = 1.0
+        quick = ci_test_shards.quick_selection(
+            [], _data(weights), TOOLS, select=self.select([f"tools.{name}" for name in weights]))
+        self.assertLessEqual(max(quick.plan.loads), self.BUDGET)
+        planned = {unit for lane in quick.plan.shards for unit in lane}
+        self.assertIn("test_small", planned)
+        self.assertEqual(planned | set(quick.left), set(weights))
+        self.assertFalse(planned & set(quick.left))
+        # Deterministic: the same input leaves the same units out.
+        again = ci_test_shards.quick_selection(
+            [], _data(weights), TOOLS, select=self.select([f"tools.{name}" for name in weights]))
+        self.assertEqual(again, quick)
+
+    def test_a_split_module_is_planned_by_class(self) -> None:
+        data = _data({"test_production_smoke.TestSanitizedBringup": self.LIMIT + 1}, split=["test_production_smoke"])
+        quick = ci_test_shards.quick_selection(
+            [], data, TOOLS, select=self.select(["tools.test_production_smoke"]))
+        units = {unit for lane in quick.plan.shards for unit in lane} | set(quick.left)
+        self.assertNotIn("test_production_smoke", units)
+        self.assertIn("test_production_smoke.TestSanitizedBringup", quick.left)
+        self.assertTrue(all(unit.startswith("test_production_smoke.") for unit in units))
+
+    def test_the_live_selection_reaches_the_gate_driver_tests(self) -> None:
+        """Through contrib_check: a change to the gate's C stub selects the modules that link it (#4071)."""
+        quick = ci_test_shards.quick_selection(["tools/gate_stub.c"], ci_test_shards.load_weight_data())
+        units = {unit for lane in quick.plan.shards for unit in lane} | set(quick.left)
+        self.assertIn("test_native_gate_stub_link", units)
+
+    def test_the_cli_prints_lanes_and_names_what_it_leaves_out(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            changed = Path(scratch) / "changed.txt"
+            changed.write_text("tools/test_production_smoke.py\n", encoding="utf-8")
+            weights = Path(scratch) / "weights.json"
+            weights.write_text(json.dumps({
+                "default_seconds": 0.5, "separate": [], "split": ["test_production_smoke"],
+                "weights": {"test_production_smoke.TestSanitizedBringup": self.LIMIT + 1},
+            }), encoding="utf-8")
+            done = _run_cli("--quick", str(changed), "--weights", str(weights))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            lines = done.stdout.splitlines()
+            self.assertTrue(lines)
+            for line in lines:
+                lane, unit = line.split("\t")
+                self.assertIn(int(lane), range(ci_test_shards.QUICK_LANES))
+                self.assertTrue(unit.startswith("test_"), unit)
+            self.assertIn("left to the full tier", done.stderr)
+            self.assertIn("test_production_smoke.TestSanitizedBringup", done.stderr)
+            empty = Path(scratch) / "empty.txt"
+            empty.write_text("docs/UNROUTED_DOCUMENT" + ".md\n", encoding="utf-8")
+            done = _run_cli("--quick", str(empty))
+            self.assertEqual((done.returncode, done.stdout), (0, ""), done.stderr)
+            missing = _run_cli("--quick", str(Path(scratch) / "absent.txt"))
+            self.assertEqual((missing.returncode, missing.stdout), (2, ""))
 
 
 if __name__ == "__main__":

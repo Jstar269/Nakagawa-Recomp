@@ -2895,14 +2895,18 @@ int sr_aot_return_boundary_end(CpuState *s) {
         /* The live frame a longjmp returned into (sr_aot_return_boundary_resume_live_frame).
          * Its native body was abandoned mid-way, so the rest of the frame runs as this call's
          * continuation, from the target with the $sp the guest restored, until it returns to
-         * this call's resume PC. The interpreter floor runs it: a callable native body at the
-         * target would restore an entry $sp the frame never had; the native calls it makes
-         * run natively as usual. */
+         * this call's resume PC. The interpreter floor runs it; the native calls it makes
+         * run natively as usual. A callable native body at the target (a landing pad that
+         * discovery registered, #3576) is handed the frame at once and restores the $sp it
+         * was entered at, the frame's, over the one the frame's epilogue released, so the
+         * continuation owes this call's $sp, as the callee's structural return would. */
         /* `boundary` was popped: the continuation's own calls reuse (and may move) its slot,
          * so everything it needs is read now. */
         const uint32_t target = (uint32_t)boundary->observed_target;
         const uint32_t resume_pc = boundary->resume_pc;
-        const SrGuestInterpCallBoundary call = { .resume_pc = resume_pc };
+        const SrGuestInterpCallBoundary call = { .resume_pc = resume_pc,
+                                                 .entry_sp = boundary->call_sp,
+                                                 .owes_entry_sp = 1u };
         /* A host wrapper of an abandoned body (the stack census) may have restored its own
          * entry $sp on the way out; the frame runs on the $sp the guest restored. */
         s->r[29] = boundary->resume_sp;

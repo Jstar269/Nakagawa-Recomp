@@ -191,12 +191,49 @@ int sr_aot_return_boundary_scope_end(CpuState *s,
 static int g_test_gui_on;
 static unsigned g_test_pumps;
 static uint64_t g_test_pump_last_ns, g_test_pump_max_gap_ns;
+/* #4515: a pump that blocks while the app is away, as SDL's pump does on Android, then
+ * returns with both lifecycle edges. The presenter reports the time away (S17). */
+static uint64_t g_test_pump_away_ns;
+/* The away periods the presenter has reported and the scheduler has not taken yet. */
+static SrAwayPeriod g_test_away_q[32];
+static unsigned g_test_away_n;
+static void test_report_away(uint64_t start_ns, uint64_t end_ns) {
+    if (g_test_away_n < sizeof(g_test_away_q) / sizeof(g_test_away_q[0])) {
+        g_test_away_q[g_test_away_n].start_ns = start_ns;
+        g_test_away_q[g_test_away_n].end_ns = end_ns;
+        g_test_away_n++;
+    }
+}
+/* The held-pump seam (#4335): the next pump "blocks" for g_test_pump_block_ns of host time, as
+ * Windows' move/size loop holds the pumping thread, once. With g_test_pump_block_held the window
+ * system also reports the hold from inside the pump, as SDL's live-resize expose does. */
+static uint64_t g_test_pump_block_ns;
+static int g_test_pump_block_held;
+static void (*g_test_pump_after_fn)(void);
+/* How far into the held pump SDL's first report comes (about 11 ms on Windows); 0: at entry. */
+static uint64_t g_test_pump_marker_after_ns;
 int gui_on(void) { return g_test_gui_on; }
 void gui_pump(void) {
     uint64_t gap = g_test_host_ns - g_test_pump_last_ns;
     if (gap > g_test_pump_max_gap_ns) g_test_pump_max_gap_ns = gap;
+    if (g_test_pump_block_ns) {
+        const uint64_t before_marker = g_test_pump_marker_after_ns < g_test_pump_block_ns
+            ? g_test_pump_marker_after_ns : 0u;
+        g_test_host_ns += before_marker;
+        if (g_test_pump_block_held) sched_host_pump_held();
+        g_test_host_ns += g_test_pump_block_ns - before_marker;
+        g_test_pump_block_ns = 0;
+        /* What runs after the poll inside the same gui_pump (sync_sdl_input). */
+        if (g_test_pump_after_fn) g_test_pump_after_fn();
+    }
     g_test_pump_last_ns = g_test_host_ns;
     g_test_pumps++;
+    if (g_test_pump_away_ns) {
+        const uint64_t away_from = g_test_host_ns;
+        g_test_host_ns += g_test_pump_away_ns;
+        test_report_away(away_from, g_test_host_ns);
+        g_test_pump_away_ns = 0;
+    }
 }
 int gui_headless_acceptance_complete(void) { return 0; }
 static uint32_t g_test_vblank_handler;
@@ -299,6 +336,7 @@ void sr_perf_vblank_latch(uint64_t gap_us, uint32_t periods, int masked) { (void
 void sr_perf_vblank_collapse(uint32_t owed, uint32_t periods) { (void)owed; (void)periods; }
 void sr_perf_vblank_coalesced(void) {}
 void sr_perf_vblank_service(uint32_t delivered) { (void)delivered; }
+void sr_perf_vblank_wait(uint32_t owed_episodes) { (void)owed_episodes; }
 void sr_perf_phase_report(int force) { (void)force; }
 int sr_rt_phase;
 uint32_t sr_rt_nid;
@@ -540,6 +578,36 @@ static void pause_test_audio_leave(void) {
     g_test_host_ns += g_pause_test_audio_leave_ns;
 }
 
+/* A synthetic audio device for held pumps (#4335): its play position is the host time it spent
+ * running, and audio_hold/audio_release stop and restart it. */
+static unsigned g_hold_test_audio_holds, g_hold_test_audio_releases;
+static uint64_t g_hold_test_audio_stopped_at, g_hold_test_audio_stopped_ns;
+static int g_hold_test_audio_stopped;
+
+/* A stop or restart SDL refuses: g_hold_test_audio_hold_fails refuses every stop,
+ * g_hold_test_audio_release_fails the next that many restarts. */
+static int g_hold_test_audio_hold_fails;
+static unsigned g_hold_test_audio_release_fails;
+
+static int hold_test_audio_hold(void) {
+    g_hold_test_audio_holds++;
+    if (g_hold_test_audio_hold_fails) return 0;
+    if (!g_hold_test_audio_stopped) g_hold_test_audio_stopped_at = g_test_host_ns;
+    g_hold_test_audio_stopped = 1;
+    return 1;
+}
+
+static int hold_test_audio_release(void) {
+    g_hold_test_audio_releases++;
+    if (g_hold_test_audio_release_fails) {
+        g_hold_test_audio_release_fails--;
+        return 0;
+    }
+    if (g_hold_test_audio_stopped) g_hold_test_audio_stopped_ns += g_test_host_ns - g_hold_test_audio_stopped_at;
+    g_hold_test_audio_stopped = 0;
+    return 1;
+}
+
 static int pause_test_busy_reason(void) { return g_pause_test_busy_reason; }
 
 static void pause_test_enter(void) { g_pause_test_enters++; }
@@ -567,6 +635,8 @@ static const SrPauseHost s_pause_test_host = {
     .enter = pause_test_enter,
     .frame = pause_test_frame,
     .leave = pause_test_leave,
+    .audio_hold = hold_test_audio_hold,
+    .audio_release = hold_test_audio_release,
 };
 
 static const SrPauseHost s_pause_test_forbidden_time_host = {
@@ -577,6 +647,8 @@ static int pause_test_stop_requested(void) { return g_pause_test_stop; }
 
 static void pause_test_reset(int paced, uint64_t host_us_now) {
     reset_sched();
+    s_away_floor_ns = 0u;
+    s_pump_away_n = 0u;
     begin_clock_fixture(paced, host_us_now);
     sr_sched_pause_host = &s_pause_test_host;
     sr_sched_stop_requested = NULL;
@@ -3289,6 +3361,8 @@ static struct {
                             * is dispatching callbacks -- state is not TH_WAIT_OBJ yet, so
                             * the wakeup banks into t->wakeups instead of taking the fast
                             * path). Exercises the banked-wakeup re-check in sleep_cb. */
+    int vblank_once;      /* if set, a VBLANK is delivered the first time it runs (a callback
+                            * that blocked across an edge before it returned) */
 } s_test_callbacks[2];
 
 int sr_thread_has_pending_callbacks(uint32_t thread_uid) {
@@ -3331,6 +3405,10 @@ static void capture_dispatch_fn(CpuState *s, uint32_t target) {
         if (s_test_callbacks[s_dispatching_index].wake_owner_once) {
             s_test_callbacks[s_dispatching_index].wake_owner_once = 0;
             sched_thread_wakeup(s_test_callbacks[s_dispatching_index].owner);
+        }
+        if (s_test_callbacks[s_dispatching_index].vblank_once) {
+            s_test_callbacks[s_dispatching_index].vblank_once = 0;
+            s_vbl_count++;
         }
     }
 }
@@ -5363,11 +5441,18 @@ static void test_display_wait_nid_split(void) {
 
     TCB *t = &s_tcb[mk(0x300u, TH_RUNNING, 32)];
     s_cur = (int)(t - s_tcb);
+    g_test_update_waits = 0u;
+    g_test_update_waits_uid = 0u;
     expect(sched_wait_vblank() == 1,
            "sceDisplayWaitVblank returns 1 without blocking inside the interval");
     expect(t->state == TH_RUNNING,
            "the in-vblank fast return does not park the caller");
     expect(t->wait_obj == 0u, "the in-vblank fast return touches no wait object");
+    /* The caller reached its display wait: late pad sampling's hook ends its update there, as at
+     * a wait that blocks (ace.h), or the next boundary would drop the update unmeasured.
+     * MUTANT: drop the hook from the fast return. */
+    expect(g_test_update_waits == 1u && g_test_update_waits_uid == 0x300u,
+           "the in-vblank fast return reached the update-waits hook once, from its caller");
 
     /* The same interval, the other NID: hardware waited a FULL period here
      * (PSP-DISPLAY-002 `invblank-waitvblankstart`, 48/48 blocked). The fast
@@ -5395,6 +5480,33 @@ static void test_display_wait_nid_split(void) {
            "sceDisplayWaitVblank blocks and returns 0 outside the interval");
     expect(o->state == TH_WAIT_OBJ && o->wait_obj == VBLANK_WAIT_OBJ,
            "the blocked sceDisplayWaitVblank parked on the VBLANK object");
+}
+
+/* A CB display wait whose caller's pending callback ran across a VBLANK returns 0 without
+ * blocking (the condition was met). Its caller reached its display wait all the same, so late
+ * pad sampling's hook ends the update there, once, as sched_vblank_block does for a CB wait that
+ * blocks (test_threads_that_never_idle_still_reach_the_next_vblank pins that path).
+ *
+ * MUTANT: drop the hook from the early return -- the first half counts 0. */
+static void test_display_cb_wait_met_by_a_callback_ends_the_update(void) {
+    reset_sched();
+    memset(s_test_callbacks, 0, sizeof(s_test_callbacks));
+    s_vbl_count = 1;
+    s_vbl_next_us = UINT64_MAX;
+    TCB *t = &s_tcb[mk(0x310u, TH_RUNNING, 32)];
+    s_cur = (int)(t - s_tcb);
+    s_test_callbacks[0].entry = 0x8888u;
+    s_test_callbacks[0].owner = 0x310u;
+    s_test_callbacks[0].used = 1;
+    s_test_callbacks[0].pending = 1;
+    s_test_callbacks[0].vblank_once = 1;
+    g_test_update_waits = 0u;
+    g_test_update_waits_uid = 0u;
+    expect(sched_wait_vblank_cb(1) == 0, "CB wait met by its callback: returns 0");
+    expect(s_test_callbacks[0].executed == 1 && t->state == TH_RUNNING && t->wait_obj == 0u,
+           "CB wait met by its callback: the callback ran and the caller never blocked");
+    expect(g_test_update_waits == 1u && g_test_update_waits_uid == 0x310u,
+           "CB wait met by its callback: the update-waits hook ran once, from its caller");
 }
 
 /* C) READY-thread independence -- the assertion that kills the rejected design.
@@ -6659,6 +6771,379 @@ static void test_pause_s6_entry_and_exit_work_are_excluded(void) {
            "S6 the 40 milliseconds spent in audio entry and exit work are excluded");
 }
 
+/* ---- a pump the window system held (#4335) ------------------------------------------------
+ * The held-pump seam (gui_pump above) stands in for Windows' move/size loop: the scheduler's own
+ * pump call, sched_pump_host_window, returns only after the hold. */
+static void hold_test_reset(void) {
+    g_test_pump_marker_after_ns = 0u;
+    g_hold_test_audio_hold_fails = 0;
+    g_hold_test_audio_release_fails = 0u;
+    s_ff_speed = 1u;
+    s_ff_host_anchor_ns = 0u;
+    s_ff_pace_anchor_ns = 0u;
+    g_test_pump_after_fn = NULL;
+    pause_test_reset(1, 2000u);
+    s_clock_epoch_ns = 1000000u;
+    s_vbl_next_ns = 18000000u;
+    s_vbl_latch_ns = 2000000u;
+    s_vtime_us = 1000u;
+    s_vbl_next_us = s_vtime_us + 16683u;
+    s_vbl_event_period_rem = 0;
+    s_vblank_q_us = 0x7fffffff;
+    s_host_pump_depth = 0u;
+    s_host_pump_audio_held = 0;
+    s_host_block_count = 0u;
+    s_host_pump_valid = 0;
+    g_test_gui_on = 1;
+    g_test_pump_block_ns = 0u;
+    g_test_pump_block_held = 0;
+    g_hold_test_audio_holds = g_hold_test_audio_releases = 0u;
+    g_hold_test_audio_stopped_at = g_hold_test_audio_stopped_ns = 0u;
+    g_hold_test_audio_stopped = 0;
+}
+
+static void hold_test_done(void) {
+    s_ff_speed = 1u;
+    s_ff_host_anchor_ns = 0u;
+    s_ff_pace_anchor_ns = 0u;
+    g_test_pump_after_fn = NULL;
+    g_test_gui_on = 0;
+    g_test_pump_block_ns = 0u;
+    g_test_pump_block_held = 0;
+    s_cur = -1;
+}
+
+static void test_hold_h1_time_display_waits_and_timers(void) {
+    hold_test_reset();
+    const uint64_t pauses0 = sched_pause_count();
+    int waiter = mk(0x1181u, TH_WAIT_OBJ, 20);
+    s_tcb[waiter].wait_obj = VBLANK_WAIT_OBJ;
+    s_tcb[waiter].wake = SCHED_WAIT_FOREVER;
+    int sleeper = mk(0x1182u, TH_WAIT_DELAY, 20);
+    s_tcb[sleeper].wake = s_vtime_us + 5000u;
+    s_alarms[0].uid = 0x78u;
+    s_alarms[0].handler = 0x6600u;
+    s_alarms[0].deadline = s_vtime_us + 8000u;
+    s_alarms[0].seq = 1u;
+    s_alarm_live = 1;
+    s_alarm_seq = 1u;
+    g_test_body = pause_test_alarm_body;
+    g_test_pump_block_ns = 2000000000ull;
+    g_test_pump_block_held = 1;
+    sched_pump_host_window();
+    vtime_refresh();
+    sched_promote_expired_waits();
+    scheduler_service_pending();
+    expect(s_vtime_us == 1000u && host_us() == 1000u,
+           "H1 guest time stands where it stood before a two-second hold of the pump");
+    expect(g_test_vblank_delivered == 0 && s_vbl_count == 0 && g_test_vcount == 0 &&
+               s_pending_vblanks == 0 && s_tcb[waiter].state == TH_WAIT_OBJ,
+           "H1 no display period and no VBLANK episode is owed for the hold");
+    expect(s_tcb[sleeper].state == TH_WAIT_DELAY && g_pause_test_alarm_calls == 0,
+           "H1 neither a delay nor an alarm expires across the hold");
+    expect(s_host_block_count == 1u, "H1 the hold is counted once");
+    expect(sched_pause_count() == pauses0 + 1u,
+           "H1 the hold counts as a pause for what plans around pauses (Ace pad=late)");
+    g_test_host_ns += 5000000u;
+    vtime_refresh();
+    sched_promote_expired_waits();
+    scheduler_service_pending();
+    expect(s_tcb[sleeper].state == TH_READY && g_pause_test_alarm_calls == 0,
+           "H1 the sleeper wakes after exactly its five millisecond remainder");
+    g_test_host_ns += 3000000u;
+    vtime_refresh();
+    scheduler_service_pending();
+    expect(g_pause_test_alarm_calls == 1,
+           "H1 the alarm runs once at its original eight millisecond remainder");
+    g_test_host_ns += 8700000u;
+    scheduler_progress_time();
+    scheduler_service_pending();
+    expect(g_test_vblank_delivered == 1 && s_vbl_count == 1 && g_test_vcount == 1 &&
+               s_tcb[waiter].state == TH_READY,
+           "H1 the first display period after the hold gives exactly one edge and wakes its waiter");
+    sched_alarm_reset();
+    hold_test_done();
+}
+
+static void test_hold_h2_audio_stops_with_the_guest(void) {
+    hold_test_reset();
+    const uint64_t host0 = g_test_host_ns;
+    const uint64_t vtime0 = s_vtime_us;
+    g_test_pump_block_ns = 2000000000ull;
+    g_test_pump_block_held = 1;
+    sched_host_pump_enter();   /* a present's pump around the scheduler's: measured once */
+    sched_pump_host_window();
+    sched_host_pump_leave();
+    g_test_host_ns += 10000000u;
+    vtime_refresh();
+    expect(g_hold_test_audio_holds == 1u && g_hold_test_audio_releases == 1u &&
+               !g_hold_test_audio_stopped,
+           "H2 the audio device stops once inside the held pump and restarts once after it");
+    const uint64_t played_us = (g_test_host_ns - host0 - g_hold_test_audio_stopped_ns) / 1000u;
+    expect(g_hold_test_audio_stopped_ns == 2000000000ull && played_us == s_vtime_us - vtime0,
+           "H2 the device stands still for the whole hold and plays exactly the guest time that "
+           "passed: no drain and no drift");
+    expect(s_host_block_count == 1u, "H2 a pump nested in another is measured once");
+    hold_test_done();
+}
+
+static void test_hold_h3_repeated_holds_accumulate_nothing(void) {
+    hold_test_reset();
+    const uint64_t total0 = s_pause_total_ns;
+    for (int i = 0; i < 5; i++) {
+        g_test_pump_block_ns = 1000000000ull;
+        g_test_pump_block_held = 1;
+        sched_pump_host_window();
+        g_test_host_ns += 1000000u;
+        vtime_refresh();
+        sched_promote_expired_waits();
+        scheduler_service_pending();
+    }
+    expect(s_vtime_us == 6000u,
+           "H3 five one-second holds leave only the five milliseconds played between them");
+    expect(g_test_vblank_delivered == 0 && g_test_vcount == 0 && s_pending_vblanks == 0,
+           "H3 no display period is owed for any of them");
+    expect(s_host_block_count == 5u && s_pause_total_ns - total0 == 5000000000ull,
+           "H3 each hold is counted and accounted as paused time once");
+    hold_test_done();
+}
+
+static void test_hold_h4_ordinary_pump_is_ordinary_time(void) {
+    hold_test_reset();
+    g_test_pump_block_ns = 10000000u;   /* a slow pump, not a hold */
+    sched_pump_host_window();
+    vtime_refresh();
+    expect(s_vtime_us == 11000u && s_host_block_count == 0u,
+           "H4 a ten millisecond pump stays guest time, as before");
+    /* A slow pump the window system did not report (a 60 ms driver stall, a fullscreen sync)
+     * is guest time too, as on main: no pause, no audio stop. */
+    const uint64_t total0 = s_pause_total_ns;
+    const uint64_t pauses0 = sched_pause_count();
+    g_test_pump_block_ns = 60000000u;
+    s_host_pump_valid = 0;
+    sched_pump_host_window();
+    vtime_refresh();
+    expect(s_vtime_us == 71000u && s_host_block_count == 0u && s_pause_total_ns == total0 &&
+               sched_pause_count() == pauses0 && g_hold_test_audio_holds == 0u,
+           "H4 a 60 ms pump with no reported hold stays guest time and stops no audio");
+    /* A reported hold shorter than that is a pause, and the audio stands still for exactly the
+     * interval the guest does. */
+    const uint64_t host0 = g_test_host_ns;
+    g_test_pump_block_ns = 10000000u;
+    g_test_pump_block_held = 1;
+    s_host_pump_valid = 0;
+    sched_pump_host_window();
+    vtime_refresh();
+    expect(s_vtime_us == 71000u && s_host_block_count == 1u &&
+               s_pause_total_ns - total0 == 10000000u && sched_pause_count() == pauses0 + 1u,
+           "H4 a reported 10 ms hold is a pause counted once, however short");
+    expect(g_hold_test_audio_holds == 1u && g_hold_test_audio_releases == 1u &&
+               g_hold_test_audio_stopped_ns == g_test_host_ns - host0,
+           "H4 the audio stands still for exactly the interval taken out of guest time");
+    hold_test_done();
+}
+
+/* Auto-load fast forward ends on input read as the held pump returns (sync_sdl_input inside
+ * gui_pump), before the scheduler's own leave: the hold ran on the paced clock at the old speed
+ * and is taken out at that speed. */
+static void hold_test_end_fast_forward(void) { pace_set_speed(1u); }
+
+static void test_hold_h9_speed_change_as_the_hold_ends(void) {
+    hold_test_reset();
+    s_vbl_next_us = s_vtime_us + 16683u;
+    int sleeper = mk(0x1189u, TH_WAIT_DELAY, 20);
+    s_tcb[sleeper].wake = s_vtime_us + 5000u;
+    pace_set_speed(4u);
+    g_test_pump_block_ns = 3000000000ull;
+    g_test_pump_block_held = 1;
+    g_test_pump_after_fn = hold_test_end_fast_forward;
+    sched_pump_host_window();
+    g_test_pump_after_fn = NULL;
+    vtime_refresh();
+    sched_promote_expired_waits();
+    scheduler_service_pending();
+    expect(s_ff_speed == 1u, "H9 the input as the hold ended turned fast forward off");
+    expect(s_vtime_us == 1000u && host_us() == 1000u,
+           "H9 a three-second hold at speed 4 leaves guest time where it stood");
+    expect(g_test_vblank_delivered == 0 && g_test_vcount == 0 && s_tcb[sleeper].state == TH_WAIT_DELAY,
+           "H9 no display period and no deadline comes due for the hold");
+    hold_test_done();
+}
+
+static void test_hold_h5_inflight_save_completes_once(void) {
+    hold_test_reset();
+    s_vbl_next_us = UINT64_MAX;
+    /* A synthetic save in flight: its writer sleeps the 30 ms of guest time the write has left. */
+    int saver = mk(0x1185u, TH_WAIT_DELAY, 20);
+    s_tcb[saver].wake = s_vtime_us + 30000u;
+    g_test_pump_block_ns = 2000000000ull;
+    g_test_pump_block_held = 1;
+    sched_pump_host_window();
+    vtime_refresh();
+    sched_promote_expired_waits();
+    expect(s_tcb[saver].state == TH_WAIT_DELAY, "H5 the in-flight save does not complete inside the hold");
+    g_test_host_ns += 29000000u;
+    vtime_refresh();
+    sched_promote_expired_waits();
+    expect(s_tcb[saver].state == TH_WAIT_DELAY, "H5 nor before its own remaining time");
+    g_test_host_ns += 1000000u;
+    vtime_refresh();
+    sched_promote_expired_waits();
+    expect(s_tcb[saver].state == TH_READY, "H5 it completes at its remaining 30 ms");
+    s_tcb[saver].state = TH_RUNNING;   /* it ran and finished; nothing wakes it a second time */
+    g_test_host_ns += 20000000u;
+    vtime_refresh();
+    sched_promote_expired_waits();
+    expect(s_tcb[saver].state == TH_RUNNING, "H5 the save completes exactly once");
+    hold_test_done();
+}
+
+static void test_hold_h6_open_pause_is_not_counted_twice(void) {
+    hold_test_reset();
+    const uint64_t epoch0 = s_clock_epoch_ns;
+    s_pause_active = 1;   /* the pause's own frame pumps; the pause accounts for its time */
+    g_test_pump_block_ns = 1000000000ull;
+    g_test_pump_block_held = 1;
+    sched_pump_host_window();
+    s_pause_active = 0;
+    expect(s_clock_epoch_ns == epoch0 && s_host_block_count == 0u,
+           "H6 a hold inside an open pause is the pause's time, not shifted twice");
+    hold_test_done();
+}
+
+/* SDL's first report comes some milliseconds into the held pump (about 11 ms on Windows). The pump
+ * was held from its entry, so the hold counts from there: a delay with 3 ms left when the pump is
+ * entered is not due when the guest resumes. */
+static void test_hold_h10_hold_counts_from_the_pump_entry(void) {
+    hold_test_reset();
+    s_vbl_next_us = UINT64_MAX;
+    int sleeper = mk(0x118au, TH_WAIT_DELAY, 20);
+    s_tcb[sleeper].wake = s_vtime_us + 3000u;
+    const uint64_t total0 = s_pause_total_ns;
+    g_test_pump_marker_after_ns = 11000000u;
+    g_test_pump_block_ns = 2000000000ull;
+    g_test_pump_block_held = 1;
+    sched_pump_host_window();
+    vtime_refresh();
+    sched_promote_expired_waits();
+    expect(s_vtime_us == 1000u && s_tcb[sleeper].state == TH_WAIT_DELAY,
+           "H10 a delay with 3 ms left at the held pump's entry is not due at resume");
+    expect(s_pause_total_ns - total0 == 2000000000ull,
+           "H10 the whole held pump, from its entry, is paused time");
+    g_test_host_ns += 3000000u;
+    vtime_refresh();
+    sched_promote_expired_waits();
+    expect(s_tcb[sleeper].state == TH_READY, "H10 the delay comes due after its own 3 ms");
+    hold_test_done();
+}
+
+/* The log's audio= says what the device did; a refused restart is tried once more at the next
+ * pump, and a second refusal is the last try. */
+static void test_hold_h11_audio_summary_and_restart(void) {
+    hold_test_reset();
+    g_hold_test_audio_hold_fails = 1;
+    g_test_pump_block_ns = 1000000000ull;
+    g_test_pump_block_held = 1;
+    sched_pump_host_window();
+    expect(!s_host_pump_audio_stopped && g_hold_test_audio_holds == 1u && g_hold_test_audio_releases == 0u,
+           "H11 a stop SDL refused is reported as not stopped, and nothing is restarted");
+    hold_test_done();
+
+    hold_test_reset();
+    g_hold_test_audio_release_fails = 1u;
+    g_test_pump_block_ns = 1000000000ull;
+    g_test_pump_block_held = 1;
+    sched_pump_host_window();
+    expect(s_host_pump_audio_stopped && g_hold_test_audio_releases == 1u && g_hold_test_audio_stopped &&
+               s_host_audio_restart_owed,
+           "H11 a refused restart leaves the device stopped and owes one more try");
+    g_test_host_ns += 20000000u;
+    sched_pump_host_window();   /* an ordinary pump: the second try */
+    expect(g_hold_test_audio_releases == 2u && !g_hold_test_audio_stopped && !s_host_audio_restart_owed,
+           "H11 the next pump restarts the device");
+    hold_test_done();
+
+    hold_test_reset();
+    g_hold_test_audio_release_fails = 2u;
+    g_test_pump_block_ns = 1000000000ull;
+    g_test_pump_block_held = 1;
+    sched_pump_host_window();
+    g_test_host_ns += 20000000u;
+    sched_pump_host_window();
+    g_test_host_ns += 20000000u;
+    sched_pump_host_window();
+    expect(g_hold_test_audio_releases == 2u && !s_host_audio_restart_owed,
+           "H11 a second refusal is the last try, reported, and not retried at every pump");
+    hold_test_done();
+}
+/* The two SrPauseHost members are optional: an initializer that names neither leaves both NULL,
+ * and a held pump with them NULL, or with no pause host at all, still pauses the guest. */
+static void test_hold_h7_audio_members_are_optional(void) {
+    static const SrPauseHost frame_only = { .frame = pause_test_frame };
+    expect(s_pause_test_forbidden_time_host.audio_hold == NULL &&
+               s_pause_test_forbidden_time_host.audio_release == NULL &&
+               frame_only.audio_hold == NULL && frame_only.audio_release == NULL,
+           "H7 an initializer that does not name the audio hold members leaves them NULL");
+    const SrPauseHost *hosts[2] = { &frame_only, NULL };
+    for (int i = 0; i < 2; i++) {
+        hold_test_reset();
+        sr_sched_pause_host = hosts[i];
+        g_test_pump_block_ns = 2000000000ull;
+        g_test_pump_block_held = 1;
+        sched_pump_host_window();
+        vtime_refresh();
+        expect(s_vtime_us == 1000u && s_host_block_count == 1u && !s_host_pump_audio_held &&
+                   g_hold_test_audio_holds == 0u && g_hold_test_audio_releases == 0u,
+               i == 0 ? "H7 NULL audio members are skipped and the hold still pauses the guest"
+                      : "H7 with no pause host the hold still pauses the guest");
+        hold_test_done();
+    }
+    /* One audio hook without the other: neither runs, so the device is never left stopped. */
+    static const SrPauseHost hold_only = { .frame = pause_test_frame, .audio_hold = hold_test_audio_hold };
+    hold_test_reset();
+    sr_sched_pause_host = &hold_only;
+    g_test_pump_block_ns = 2000000000ull;
+    g_test_pump_block_held = 1;
+    sched_pump_host_window();
+    vtime_refresh();
+    expect(g_hold_test_audio_holds == 0u && !g_hold_test_audio_stopped && s_vtime_us == 1000u,
+           "H7 audio_hold without audio_release is not called, and the hold still pauses the guest");
+    hold_test_done();
+    sr_sched_pause_host = &s_pause_test_host;
+}
+
+/* The pause overlay's own pump is held while the pause is open: the pause accounts for that time
+ * once, and the hold adds nothing. */
+static SrPauseFrame hold_test_held_pause_frame(void) {
+    sched_host_pump_enter();
+    sched_host_pump_held();
+    g_test_host_ns += 1000000000ull;
+    sched_host_pump_leave();
+    return SR_PAUSE_FRAME_RESUME;
+}
+
+static void test_hold_h8_hold_inside_open_pause_counts_once(void) {
+    static const SrPauseHost held_pause_host = {
+        .frame = hold_test_held_pause_frame,
+        .audio_hold = hold_test_audio_hold,
+        .audio_release = hold_test_audio_release,
+    };
+    hold_test_reset();
+    sr_sched_pause_host = &held_pause_host;
+    const uint64_t epoch0 = s_clock_epoch_ns;
+    const uint64_t total0 = s_pause_total_ns;
+    const uint64_t count0 = s_pause_count;
+    expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_ACCEPTED,
+           "H8 the scripted pause is accepted");
+    expect(sched_pause_run() == SR_PAUSE_EXIT_RESUME, "H8 the pause resumes");
+    expect(s_pause_total_ns - total0 == 1000000000ull && s_clock_epoch_ns - epoch0 == 1000000000ull &&
+               s_pause_count - count0 == 1u && s_host_block_count == 0u,
+           "H8 a hold inside an open pause is counted once, as the pause's own time");
+    expect(s_vtime_us == 1000u && host_us() == 1000u, "H8 guest time resumes where it stood");
+    sr_sched_pause_host = &s_pause_test_host;
+    hold_test_done();
+}
+
 static void pause_force_switch_body(CpuState *s) {
     s->r[16] = 0x11770016u;
     (void)sched_pause_request(SR_PAUSE_SRC_SCRIPT);
@@ -6898,7 +7383,7 @@ static void test_pause_s13_repeated_pauses_accumulate(void) {
  * request and, on a slow host, past the next VBLANK too (the TEST00008
  * showcase-smoke pause, PR #1259).
  *
- * MUTANT: drop the `s_pause_requested` check before the switch-in in sched_run
+ * MUTANT: drop the `sched_pause_pending()` check before the switch-in in sched_run
  *   -- the woken waiter resumes with s_pause_count == 0, and this fails. */
 static uint64_t g_pause_idle_count_at_resume;
 static uint64_t g_pause_idle_vcount_at_resume;
@@ -6976,6 +7461,683 @@ static void test_pause_s15_scripted_length_with_presenter_frame(void) {
     expect(sched_pause_total_ns() == 5000000u && !s_pause_script_timed,
            "S15 exactly the scripted length is excluded from guest time");
     sr_sched_stop_requested = NULL;
+}
+
+/* #4515: Home can arrive during a game dialog, in a menu frame, or in the
+ * last poll after Resume. Only the host callbacks move the app and clock. */
+static int g_app_away, g_home_on_drain;
+static unsigned g_away_polls;
+
+static int pause_test_backgrounded(void) { return g_app_away; }
+
+static void pause_test_drain(void) {
+    if (!g_app_away) {
+        if (g_home_on_drain) g_app_away = 1;
+        return;
+    }
+    expect(sched_pause_active() && g_pause_test_audio_enters == 1 &&
+           g_pause_test_audio_leaves == 0 && g_pause_test_leaves == 0,
+           "S16 audio and input ownership remain held before foreground");
+    expect(s_vtime_us == 1000u && !s_vbl_count && !g_pause_test_alarm_calls,
+           "S16 the clock, VBLANK and alarm stay frozen while away");
+    g_test_host_ns += 1000000000ull;
+    if (++g_away_polls == 2) g_app_away = 0;
+}
+
+static SrPauseFrame pause_test_home_in_menu(void) {
+    expect(!g_app_away, "S16 no menu input is processed in the background");
+    if (++g_pause_test_frame_calls == 1 && !g_home_on_drain) {
+        g_app_away = 1;
+        return SR_PAUSE_FRAME_CONTINUE;
+    }
+    return SR_PAUSE_FRAME_RESUME;
+}
+
+static void pause_test_home_in_play(CpuState *s) {
+    g_test_body = pause_test_alarm_body;   /* the next guest call is the alarm */
+    g_app_away = 1;   /* No request edge. The level alone must stop the lone runner. */
+    sr_yield(s);
+    expect(!g_app_away && g_away_polls == 2, "S16 the guest gets no slice before foreground");
+    g_pause_test_stop = 1;
+}
+
+static void test_pause_s16_background_ownership(void) {
+    enum { KEYBOARD, DIALOG, PLAYING, MENU, RESUMING };
+    for (int mode = KEYBOARD; mode <= RESUMING; mode++) {
+        pause_test_reset(1, 2000u);
+        SrPauseHost host = s_pause_test_host;
+        host.backgrounded = pause_test_backgrounded;
+        host.drain = pause_test_drain;
+        host.frame = pause_test_home_in_menu;
+        sr_sched_pause_host = &host;
+        g_test_gui_on = 1;
+        g_away_polls = 0;
+        g_app_away = mode == KEYBOARD || mode == DIALOG;
+        g_home_on_drain = mode == RESUMING;
+        s_clock_epoch_ns = 1000000u;
+        s_vtime_us = 1000u;
+        s_vbl_next_ns = 18000000u;
+        s_vbl_latch_ns = 2000000u;
+        s_vbl_next_us = s_vtime_us + 16683u;
+        s_alarms[0].uid = 0x77u;
+        s_alarms[0].handler = 0x6600u;
+        s_alarms[0].deadline = s_vtime_us + 8000u;
+        s_alarms[0].seq = 1u;
+        s_alarm_seq = 1u;
+        s_alarm_live = 1;
+        g_test_body = pause_test_alarm_body;
+        if (mode == KEYBOARD || mode == DIALOG) {
+            g_pause_test_busy_reason = mode == KEYBOARD ? SR_PAUSE_REFUSED_KEYBOARD
+                                                       : SR_PAUSE_REFUSED_DIALOG;
+            expect(sched_pause_request(SR_PAUSE_SRC_BACKGROUND) == SR_PAUSE_ACCEPTED,
+                   "S16 a busy screen cannot refuse the background hold");
+        } else if (mode >= MENU) {
+            expect(sched_pause_request(SR_PAUSE_SRC_USER) == SR_PAUSE_ACCEPTED,
+                   "S16 the player opens the menu");
+        }
+        if (mode == PLAYING) {
+            g_test_body = pause_test_home_in_play;
+            sr_sched_stop_requested = pause_test_stop_requested;
+            expect(sched_run(QP_ENTRY, 0u, 0u) == 0 && g_pause_test_stop,
+                   "S16 the lone runner finishes after the hold");
+            sr_sched_stop_requested = NULL;
+        } else {
+            expect(sched_pause_source() == (mode >= MENU ? SR_PAUSE_SRC_USER : SR_PAUSE_SRC_BACKGROUND),
+                   "S16 the pause source identifies the input owner");
+            expect(sched_pause_pending() && sched_pause_run() == SR_PAUSE_EXIT_RESUME,
+                   "S16 a pending hold runs at the scheduler boundary");
+        }
+        expect(!g_app_away && g_away_polls == 2 && !sched_pause_pending(),
+               mode == RESUMING ? "S16 Resume waits for foreground after the last drain"
+                                : "S16 only foreground releases the background hold");
+        expect(g_pause_test_enters == (unsigned)(mode >= MENU) &&
+               g_pause_test_leaves == g_pause_test_enters &&
+               g_pause_test_frame_calls == (mode == MENU ? 2u : mode == RESUMING ? 1u : 0u),
+               "S16 the original menu stays open until Resume and no other menu opens");
+        expect(g_pause_test_audio_enters == 1 && g_pause_test_audio_leaves == 1 &&
+               sched_pause_total_ns() == 2000000000ull && sched_pause_count() == 1,
+               "S16 one audio hold excludes exactly two host seconds");
+        scheduler_progress_time();
+        scheduler_service_pending();
+        expect(s_vtime_us == 1000u && !g_test_vblank_delivered && !s_vbl_count &&
+               !g_test_vcount && !s_pending_vblanks && !g_pause_test_alarm_calls,
+               "S16 no time, VBLANK or alarm catches up after foreground");
+        g_test_host_ns += 8000000u;
+        scheduler_progress_time();
+        scheduler_service_pending();
+        expect(g_pause_test_alarm_calls == 1 && !s_vbl_count,
+               "S16 the alarm still fires at its original remainder");
+        sr_sched_pause_host = NULL;
+        g_test_gui_on = 0;
+    }
+}
+
+/* #4515 W1: on Android SDL blocks in its event pump while the app is paused, so the
+ * background and foreground edges arrive in one poll and the background state never shows.
+ * The presenter reports the time away instead. Whether that poll is a present's (in the guest's
+ * slice), the scheduler's own pump, or a pause-menu frame, the time away is one hold: no guest
+ * time, VBLANK or alarm across it, one audio hold, and never counted twice.
+ *
+ * MUTANT: drop the s_away_pending_ns subtraction in host_now_ns -- the guest clock read
+ *   before the boundary takes the two seconds, and this fails.
+ * MUTANT: drop the sched_away_pending() term in sched_pause_pending -- no hold runs, and
+ *   this fails. */
+static unsigned pause_test_take_away(SrAwayPeriod *out, unsigned cap) {
+    unsigned n = 0;
+    for (; n < g_test_away_n && n < cap; n++) out[n] = g_test_away_q[n];
+    g_test_away_n = 0;
+    return n;
+}
+
+static void pause_test_away_in_present(CpuState *s) {
+    g_test_body = pause_test_alarm_body;   /* the next guest call is the alarm */
+    g_test_pump_away_ns = 2000000000ull;
+    gui_pump();   /* a present's poll inside the slice returns two seconds later */
+    vtime_refresh();   /* the guest reads the clock before any scheduler boundary */
+    expect(s_vtime_us == 1000u && !s_vbl_count && !g_pause_test_alarm_calls &&
+           sched_pause_count() == 0,
+           "S17 a clock read in the same slice leaves the time away out");
+    sr_yield(s);
+    expect(sched_pause_count() == 1, "S17 the slice ends in the hold");
+    g_pause_test_stop = 1;
+}
+
+static void pause_test_away_in_sched_pump(CpuState *s) {
+    g_test_body = pause_test_alarm_body;
+    g_test_pump_away_ns = 2000000000ull;
+    s_host_pump_valid = 0;   /* sr_yield's own pump is due */
+    sr_yield(s);
+    expect(sched_pause_count() == 1 && !g_test_pump_away_ns,
+           "S17 the scheduler's pump returned with the time away and the guest got no slice "
+           "before the hold");
+    g_pause_test_stop = 1;
+}
+
+static SrPauseFrame pause_test_away_in_menu_frame(void) {
+    g_pause_test_frame_calls++;
+    const uint64_t away_from = g_test_host_ns;
+    g_test_host_ns += 2000000000ull;   /* the menu frame's poll blocked while away */
+    test_report_away(away_from, g_test_host_ns);
+    return SR_PAUSE_FRAME_RESUME;
+}
+
+static void test_pause_s17_both_edges_in_one_poll(void) {
+    enum { IN_PRESENT, IN_SCHED_PUMP, IN_MENU };
+    for (int mode = IN_PRESENT; mode <= IN_MENU; mode++) {
+        pause_test_reset(1, 2000u);
+        SrPauseHost host = s_pause_test_host;
+        host.take_away_periods = pause_test_take_away;   /* backgrounded() never reports it */
+        if (mode == IN_MENU) host.frame = pause_test_away_in_menu_frame;
+        sr_sched_pause_host = &host;
+        g_test_gui_on = 1;
+        g_test_pump_away_ns = 0;
+        g_test_away_n = 0;
+        s_clock_epoch_ns = 1000000u;
+        s_vtime_us = 1000u;
+        s_vbl_next_ns = 18000000u;
+        s_vbl_latch_ns = 2000000u;
+        s_vbl_next_us = s_vtime_us + 16683u;
+        s_alarms[0].uid = 0x77u;
+        s_alarms[0].handler = 0x6600u;
+        s_alarms[0].deadline = s_vtime_us + 8000u;
+        s_alarms[0].seq = 1u;
+        s_alarm_seq = 1u;
+        s_alarm_live = 1;
+        g_test_body = pause_test_alarm_body;
+        if (mode == IN_MENU) {
+            expect(sched_pause_request(SR_PAUSE_SRC_USER) == SR_PAUSE_ACCEPTED,
+                   "S17 the player opens the menu");
+            expect(sched_pause_run() == SR_PAUSE_EXIT_RESUME, "S17 the menu hold ends on Resume");
+        } else {
+            g_test_body = mode == IN_PRESENT ? pause_test_away_in_present
+                                             : pause_test_away_in_sched_pump;
+            sr_sched_stop_requested = pause_test_stop_requested;
+            expect(sched_run(QP_ENTRY, 0u, 0u) == 0 && g_pause_test_stop,
+                   "S17 the lone runner finishes after the hold");
+            sr_sched_stop_requested = NULL;
+        }
+        expect(!sched_pause_pending() && !g_test_away_n,
+               "S17 the reported time away was taken and no hold is left pending");
+        expect(g_pause_test_audio_enters == 1 && g_pause_test_audio_leaves == 1 &&
+               sched_pause_total_ns() == 2000000000ull && sched_pause_count() == 1,
+               mode == IN_MENU ? "S17 the menu hold already covers the time away; not counted twice"
+                               : "S17 one audio hold excludes exactly the two seconds away");
+        expect(g_pause_test_enters == (unsigned)(mode == IN_MENU) &&
+               g_pause_test_leaves == g_pause_test_enters,
+               "S17 only the player's own menu opens");
+        scheduler_progress_time();
+        scheduler_service_pending();
+        expect(s_vtime_us == 1000u && !g_test_vblank_delivered && !s_vbl_count &&
+               !g_test_vcount && !s_pending_vblanks && !g_pause_test_alarm_calls,
+               "S17 no time, VBLANK or alarm catches up after the return");
+        g_test_host_ns += 8000000u;
+        scheduler_progress_time();
+        scheduler_service_pending();
+        expect(g_pause_test_alarm_calls == 1 && !s_vbl_count,
+               "S17 the alarm still fires at its original remainder");
+        sr_sched_pause_host = NULL;
+        g_test_gui_on = 0;
+    }
+}
+
+/* S18 (#4515 with #4335): the app was away and the window system held the event pump. Each is
+ * an interval of host time taken out of the guest's timeline, so what is taken out is the
+ * measure of their union: the pump's [entry, exit) and every reported away period, cut so no
+ * instant counts twice and nothing outside either is taken. The presenter reports each period
+ * as two timestamps on the host clock the scheduler reads, so where a poll began inside the
+ * pump does not matter. The expectation here is worked out independently, by marking each
+ * millisecond of host time that either interval covers; the assertions are the guest's: its
+ * clock after the boundary is the host time outside the union, and the next 7 ms advance it
+ * 7 ms.
+ *
+ * MUTANT: add the whole time away after a held pump -- the coincident case excludes it twice.
+ * MUTANT: a held pump adds none of it (the hold alone) -- the straddling case excludes 10 ms
+ *   instead of 12.
+ * MUTANT: measure the prefix from the poll's start instead of the pump's entry (the duration
+ *   before the inner poll began is added on top of the whole hold) -- s18_inner_poll_case and
+ *   s18_boundary_samples exclude more than their 12 ms.
+ * Where the poll that reads the edges begins inside the pump is varied on its own, with the
+ * period's timestamps fixed, by s18_inner_poll_case (#5007). */
+typedef struct { unsigned from_ms, to_ms; } S18Span;
+static const S18Span *g_s18_away;
+static unsigned g_s18_away_n;
+static uint64_t g_s18_t0;
+/* What the poll inside the pump does once it has read the edges: report every period. */
+static void s18_report_away(void) {
+    for (unsigned i = 0u; i < g_s18_away_n; i++) {
+        if (g_test_away_n == 32u) sched_away_take();  /* another drain in the same pump */
+        test_report_away(g_s18_t0 + g_s18_away[i].from_ms * 1000000ull,
+                         g_s18_t0 + g_s18_away[i].to_ms * 1000000ull);
+    }
+}
+
+static void s18_case(const char *name, unsigned pre_ms, unsigned pump_ms, int held, int nested,
+                     const S18Span *away, unsigned away_n) {
+    const uint64_t MS = 1000000ull;
+    hold_test_reset();
+    SrPauseHost host = s_pause_test_host;
+    host.take_away_periods = pause_test_take_away;
+    sr_sched_pause_host = &host;
+    g_test_away_n = 0u;
+    s_pump_away_n = 0u;
+    s_away_floor_ns = 0u;
+    disable_vblank_sources();
+    g_test_host_ns += 3000u * MS;   /* room before the epoch for any backwards sample */
+    vtime_refresh();
+    const uint64_t start_us = s_vtime_us;
+    const uint64_t epoch0 = s_clock_epoch_ns;
+    const uint64_t t0 = g_test_host_ns;   /* the previous poll ended here */
+    /* The expectation: which milliseconds of [t0, t0 + pre + pump) the union covers. */
+    unsigned excluded_ms = 0u;
+    for (unsigned ms = 0u; ms < pre_ms + pump_ms; ms++) {
+        int covered = held && ms >= pre_ms;
+        for (unsigned i = 0u; i < away_n; i++)
+            if (ms >= away[i].from_ms && ms < away[i].to_ms) covered = 1;
+        excluded_ms += (unsigned)covered;
+    }
+    const uint64_t want_us = start_us + (uint64_t)(pre_ms + pump_ms - excluded_ms) * 1000u;
+    char message[200];
+    g_test_host_ns += pre_ms * MS;   /* the game ran, then the pump began */
+    g_test_pump_block_ns = pump_ms * MS;
+    g_test_pump_marker_after_ns = 1u * MS;
+    g_test_pump_block_held = held;
+    /* The poll inside the pump reads the edges and reports every period at its end. */
+    g_s18_away = away;
+    g_s18_away_n = away_n;
+    g_s18_t0 = t0;
+    g_test_pump_after_fn = s18_report_away;
+    if (nested) sched_host_pump_enter();
+    sched_pump_host_window();
+    if (nested) sched_host_pump_leave();
+    vtime_refresh();
+    (void)snprintf(message, sizeof(message), "S18 %s: the clock before the boundary excludes the union (%u ms)", name, excluded_ms);
+    expect(host_us() == want_us && s_vtime_us == want_us, message);
+    if (sched_pause_pending()) expect(sched_pause_run() == SR_PAUSE_EXIT_RESUME, "S18 the hold ends");
+    vtime_refresh();
+    (void)snprintf(message, sizeof(message), "S18 %s: the guest advanced by the host time outside the union", name);
+    expect(g_test_host_ns - t0 == (uint64_t)(pre_ms + pump_ms) * MS &&
+           s_vtime_us == want_us && host_us() == want_us &&
+           s_clock_epoch_ns - epoch0 == (uint64_t)excluded_ms * MS, message);
+    (void)snprintf(message, sizeof(message), "S18 %s: the reports were consumed", name);
+    expect(!sched_pause_pending() && !g_test_away_n && !s_pump_away_n && !s_away_pending_ns, message);
+    g_test_host_ns += 7u * MS;
+    vtime_refresh();
+    (void)snprintf(message, sizeof(message), "S18 %s: the next 7 ms advance exactly 7 ms", name);
+    expect(s_vtime_us == want_us + 7000u && host_us() == want_us + 7000u, message);
+    hold_test_done();
+    sr_sched_pause_host = NULL;
+}
+
+/* Two held pumps in a row: the second pump's away period began inside the first one's tail, which
+ * the first hold already took out, so the floor keeps it from counting again. */
+static void s18_second_pump_case(void) {
+    const uint64_t MS = 1000000ull;
+    hold_test_reset();
+    SrPauseHost host = s_pause_test_host;
+    host.take_away_periods = pause_test_take_away;
+    sr_sched_pause_host = &host;
+    g_test_away_n = 0u;
+    s_pump_away_n = 0u;
+    s_away_floor_ns = 0u;
+    disable_vblank_sources();
+    g_test_host_ns += 3000u * MS;
+    vtime_refresh();
+    const uint64_t start_us = s_vtime_us, t0 = g_test_host_ns, epoch0 = s_clock_epoch_ns;
+    g_test_pump_block_ns = 10u * MS;   /* first held pump [0, 10) */
+    g_test_pump_marker_after_ns = 1u * MS;
+    g_test_pump_block_held = 1;
+    sched_pump_host_window();
+    /* #5007: each pump's own exclusion, not only the guest time at the end. */
+    expect(s_clock_epoch_ns - epoch0 == 10u * MS && !s_away_pending_ns,
+           "S18 the first hold moves the epoch by its 10 ms and owes nothing");
+    g_test_host_ns += 4u * MS;         /* the game ran [10, 14) */
+    g_test_pump_block_ns = 10u * MS;   /* second held pump [14, 24) */
+    g_test_pump_block_held = 1;
+    static const S18Span began_inside[] = { {8, 18} };   /* began inside the first hold */
+    g_s18_away = began_inside;
+    g_s18_away_n = 1u;
+    g_s18_t0 = t0;
+    g_test_pump_after_fn = s18_report_away;
+    s_host_pump_valid = 0;
+    sched_pump_host_window();
+    vtime_refresh();
+    /* Host time is 24 ms on. The first hold took out [0,10); the second pump [14,24); the period
+     * [8,18) reaches back into the first hold, which is cut off at its end (10), so it adds
+     * [10,14) and nothing else: the union is all 24 ms and the guest has not moved. */
+    expect(s_vtime_us == start_us && host_us() == start_us,
+           "S18 a period that began inside an earlier hold excludes nothing twice");
+    expect(s_clock_epoch_ns - epoch0 == 20u * MS && s_away_pending_ns == 4u * MS,
+           "S18 the second hold moves the epoch by its own 10 ms; [10,14) is owed to the next boundary");
+    if (sched_pause_pending()) (void)sched_pause_run();
+    expect(s_clock_epoch_ns - epoch0 == 24u * MS && !s_away_pending_ns,
+           "S18 the boundary takes out the 4 ms owed: 24 ms in all");
+    g_test_host_ns += 7u * MS;
+    vtime_refresh();
+    expect(s_vtime_us == start_us + 7000u, "S18 after two holds the next 7 ms advance exactly 7 ms");
+    hold_test_done();
+    sr_sched_pause_host = NULL;
+}
+
+/* Simulate preemption immediately after the boundary sample. A second clock read
+ * would see the later time, even though the held duration uses the first one. */
+static uint64_t g_s18_step_ns;
+static uint64_t s18_step_clock(void) {
+    const uint64_t now = g_test_host_ns;
+    g_test_host_ns += g_s18_step_ns;
+    g_s18_step_ns = 0u;
+    return now;
+}
+
+static void s18_boundary_samples(unsigned step_ms) {
+    const uint64_t ms = 1000000ull;
+    hold_test_reset();
+    SrPauseHost host = s_pause_test_host;
+    host.take_away_periods = pause_test_take_away;
+    sr_sched_pause_host = &host;
+    disable_vblank_sources();
+    g_test_host_ns += 3000u * ms;
+    vtime_refresh();
+    const uint64_t t0 = g_test_host_ns, epoch = s_clock_epoch_ns, start_us = host_us();
+    g_test_host_ns = t0 + 5u * ms;
+    s_host_ns_fn = s18_step_clock;
+    g_s18_step_ns = step_ms * ms;
+    sched_host_pump_enter();
+    expect(g_test_host_ns == t0 + (5u + step_ms) * ms, "S18 entry clock stepped");
+    g_test_host_ns = t0 + 9u * ms;
+    sched_host_pump_enter();
+    sched_host_pump_held();
+    test_report_away(t0 + 3u * ms, t0 + 10u * ms);
+    g_test_host_ns = t0 + 15u * ms;
+    sched_host_pump_leave();
+    g_s18_step_ns = 2u * ms;
+    sched_host_pump_leave();
+    s_host_ns_fn = test_host_ns;
+    expect(s_away_floor_ns == t0 + 15u * ms, "S18 the floor uses the held pump's exit sample");
+    const uint64_t excluded = s_clock_epoch_ns - epoch + s_away_pending_ns;
+    const int64_t advance = (int64_t)host_us() - (int64_t)start_us - 2000;  /* remove post-exit step */
+    if (excluded != 12u * ms || advance != 3000)
+        fprintf(stderr, "S18 entry 5 -> %u ms: excluded %llu ns, guest %+lld us at exit\n",
+                5u + step_ms, (unsigned long long)excluded, (long long)advance);
+    expect(excluded == 12u * ms && advance == 3000, "S18 [3,10) and [5,15) exclude exactly 12 ms");
+    expect(sched_pause_run() == SR_PAUSE_EXIT_RESUME, "S18 settle the time before entry");
+    vtime_refresh();
+    expect(s_clock_epoch_ns - epoch == 12u * ms && s_vtime_us == start_us + 5000u,
+           "S18 guest keeps the 3 ms before background and 2 ms after exit");
+    hold_test_done();
+    sr_sched_pause_host = NULL;
+}
+
+/* #5007: where the poll that reads the edges begins inside a held pump changes nothing taken out.
+ * The away period's timestamps are fixed, [3,10), and the pump runs [5,15); the poll (a nested
+ * pump, as SDL's poll inside a window sync is) begins at `inner_ms`, from the pump's entry to after
+ * the foreground event. The union is 12 ms every time, and the guest keeps the 3 ms before the
+ * background.
+ * MUTANT: take the hold's entry clocks at every pump entry, not only the outermost one's -- a poll
+ *   that begins after the foreground event (12, 14) excludes 10 or 8 ms instead of 12. */
+static void s18_inner_poll_case(unsigned inner_ms) {
+    const uint64_t ms = 1000000ull;
+    hold_test_reset();
+    SrPauseHost host = s_pause_test_host;
+    host.take_away_periods = pause_test_take_away;
+    sr_sched_pause_host = &host;
+    g_test_away_n = 0u;
+    s_pump_away_n = 0u;
+    s_away_floor_ns = 0u;
+    disable_vblank_sources();
+    g_test_host_ns += 3000u * ms;
+    vtime_refresh();
+    const uint64_t t0 = g_test_host_ns, epoch = s_clock_epoch_ns, start_us = host_us();
+    g_test_host_ns = t0 + 5u * ms;
+    sched_host_pump_enter();                  /* the pump */
+    g_test_host_ns = t0 + inner_ms * ms;
+    sched_host_pump_enter();                  /* the poll that reads both edges */
+    sched_host_pump_held();
+    test_report_away(t0 + 3u * ms, t0 + 10u * ms);
+    sched_host_pump_leave();
+    g_test_host_ns = t0 + 15u * ms;
+    sched_host_pump_leave();
+    char message[160];
+    const uint64_t excluded = s_clock_epoch_ns - epoch + s_away_pending_ns;
+    (void)snprintf(message, sizeof(message),
+                   "S18 a poll that begins %u ms in: [3,10) and the pump [5,15) exclude 12 ms (got %llu us)",
+                   inner_ms, (unsigned long long)(excluded / 1000u));
+    expect(excluded == 12u * ms, message);
+    if (sched_pause_pending()) expect(sched_pause_run() == SR_PAUSE_EXIT_RESUME, "S18 the hold ends");
+    vtime_refresh();
+    (void)snprintf(message, sizeof(message),
+                   "S18 a poll that begins %u ms in: the guest keeps the 3 ms before the background", inner_ms);
+    expect(s_clock_epoch_ns - epoch == 12u * ms && s_vtime_us == start_us + 3000u &&
+           host_us() == start_us + 3000u && !s_away_pending_ns, message);
+    hold_test_done();
+    sr_sched_pause_host = NULL;
+}
+
+static void test_pause_s18_away_and_held_pump_overlap(void) {
+    /* Times are ms after the previous poll ended; the pump begins at `pre` and runs `pump`. */
+    static const S18Span straddle[] = { {3, 10} };
+    s18_case("straddle, away [3,10) in pump [5,15)", 5, 10, 1, 0, straddle, 1);
+    static const S18Span late_poll1[] = { {5, 10} };
+    s18_case("away begins at pump entry", 5, 10, 1, 0, late_poll1, 1);
+    static const S18Span late_poll2[] = { {6, 10} };
+    s18_case("away begins 1 ms into the pump", 5, 10, 1, 0, late_poll2, 1);
+    static const S18Span late_poll3[] = { {7, 10} };
+    s18_case("away begins 2 ms into the pump", 5, 10, 1, 0, late_poll3, 1);
+    static const S18Span late_poll4[] = { {9, 10} };
+    s18_case("away begins 4 ms into the pump", 5, 10, 1, 0, late_poll4, 1);
+    static const S18Span before[] = { {1, 4} };
+    s18_case("away wholly before the pump", 5, 10, 1, 0, before, 1);
+    static const S18Span ends_at_exit[] = { {3, 15} };
+    s18_case("away ends where the pump ends", 5, 10, 1, 0, ends_at_exit, 1);
+    static const S18Span same[] = { {0, 2000} };
+    s18_case("coincident", 0, 2000, 1, 0, same, 1);
+    static const S18Span contained[] = { {5, 2000} };
+    s18_case("away contained in the pump", 0, 2010, 1, 0, contained, 1);
+    static const S18Span two[] = { {1, 3}, {8, 12} };
+    s18_case("two periods, one before and one inside", 5, 10, 1, 0, two, 2);
+    static const S18Span two_in[] = { {6, 8}, {9, 12} };
+    s18_case("two periods inside the pump", 5, 10, 1, 0, two_in, 2);
+    static const S18Span overlap2[] = { {2, 9}, {6, 12} };
+    s18_case("two overlapping periods", 5, 10, 1, 0, overlap2, 2);
+    s18_case("nested pump, away straddles", 5, 10, 1, 1, straddle, 1);
+    s18_case("nested pump, away begins 2 ms into the pump", 5, 10, 1, 1, late_poll3, 1);
+    s18_case("no hold: the away period alone", 5, 10, 0, 0, straddle, 1);
+    s18_case("no hold, two periods", 5, 10, 0, 0, two, 2);
+    s18_case("held pump, no away period", 0, 10, 1, 0, NULL, 0);
+    s18_second_pump_case();
+    s18_boundary_samples(0);
+    s18_boundary_samples(2);
+    s18_boundary_samples(4);
+    static const unsigned inner_poll_ms[] = { 5, 6, 7, 9, 10, 12, 14 };
+    for (unsigned i = 0; i < sizeof inner_poll_ms / sizeof inner_poll_ms[0]; i++)
+        s18_inner_poll_case(inner_poll_ms[i]);
+    S18Span pairs[33];
+    for (unsigned i = 0; i < 33; i++) pairs[i] = (S18Span){2u*i + 1u, 2u*i + 2u};
+    s18_case("16 separate pairs", 0, 35, 0, 0, pairs, 16);
+    s18_case("17 separate pairs", 0, 35, 0, 0, pairs, 17);
+    s18_case("32 separate pairs", 0, 67, 0, 0, pairs, 32);
+    s18_case("33 separate pairs", 0, 67, 0, 0, pairs, 33);
+    s18_case("33 pairs across a hold", 34, 33, 1, 0, pairs, 33);
+}
+
+/* S20 (#4719): the presenter starts an away period at the background event, and the game runs on
+ * from there until the poll that reports it. A clock read in between is guest time the game saw,
+ * so the report never takes it back: the next read is the same time, the hold takes out only the
+ * host time after the read, and an alarm the guest set at the read fires its 8 ms later, not
+ * 8 ms plus the time the game ran.
+ * MUTANT: drop the floor update in vtime_take_host_sample -- the read after the report is 5 ms
+ *   earlier, the hold takes out 2006 ms, and the alarm is 5 ms late. */
+static void test_pause_s20_away_never_takes_back_a_read_clock(void) {
+    const uint64_t MS = 1000000ull;
+    pause_test_reset(1, 2000u);
+    SrPauseHost host = s_pause_test_host;
+    host.take_away_periods = pause_test_take_away;
+    sr_sched_pause_host = &host;
+    g_test_gui_on = 0;
+    g_test_away_n = 0;
+    s_clock_epoch_ns = 1000000u;
+    s_vtime_us = 1000u;
+    s_vbl_next_ns = 18000000u;
+    s_vbl_latch_ns = 2000000u;
+    s_vbl_next_us = s_vtime_us + 16683u;
+    const uint64_t background_ns = g_test_host_ns;   /* the background event's time */
+    g_test_host_ns += 5u * MS;                       /* the game ran on and read the clock */
+    vtime_refresh();
+    const uint64_t seen_us = s_vtime_us;
+    expect(seen_us == 6000u && host_us() == seen_us, "S20 the game read 5 ms past the background event");
+    s_alarms[0].uid = 0x77u;
+    s_alarms[0].handler = 0x6600u;
+    s_alarms[0].deadline = seen_us + 8000u;
+    s_alarms[0].seq = 1u;
+    s_alarm_seq = 1u;
+    s_alarm_live = 1;
+    g_test_body = pause_test_alarm_body;
+    g_test_host_ns += 1u * MS;                       /* then its poll began, and blocked */
+    g_test_host_ns += 2000u * MS;                    /* until the app came back */
+    test_report_away(background_ns, g_test_host_ns);
+    vtime_refresh();
+    expect(host_us() == seen_us && s_vtime_us == seen_us,
+           "S20 the read after the report is the read before it, not earlier");
+    expect(sched_pause_pending() && sched_pause_run() == SR_PAUSE_EXIT_RESUME, "S20 the time away is one hold");
+    vtime_refresh();
+    expect(host_us() == seen_us && s_vtime_us == seen_us && sched_pause_total_ns() == 2001u * MS,
+           "S20 the hold takes out the host time after the read: 2001 ms, not 2006");
+    scheduler_progress_time();
+    scheduler_service_pending();
+    expect(!g_pause_test_alarm_calls, "S20 no alarm catches up after the return");
+    g_test_host_ns += 7999000u;
+    scheduler_progress_time();
+    scheduler_service_pending();
+    expect(!g_pause_test_alarm_calls, "S20 the alarm has not fired 7.999 ms after the return");
+    g_test_host_ns += 1000u;
+    scheduler_progress_time();
+    scheduler_service_pending();
+    expect(g_pause_test_alarm_calls == 1, "S20 the alarm fires 8 ms after the return, its remainder at the read");
+    sr_sched_pause_host = NULL;
+}
+
+/* S20 (#4719): which clock reads cut a later period, and where. Times are ms after a guest read.
+ * MUTANT: drop !s_host_pump_depth in vtime_take_host_sample -- the sample inside the pump cuts the
+ *   period there, and 10 ms are taken out instead of 13.
+ * MUTANT: raise the floor to the adjusted host time, or only while nothing is owed -- the second
+ *   period is cut at 6 ms, not at the read at 10, and the clock comes back a millisecond early.
+ * MUTANT: clear s_away_floor_ns in sched_reset_for_loadexec -- the read after the report is 5 ms
+ *   earlier than the last one of the program before. */
+static uint64_t s20_begin(SrPauseHost *host) {
+    hold_test_reset();
+    *host = s_pause_test_host;
+    host->take_away_periods = pause_test_take_away;
+    sr_sched_pause_host = host;
+    g_test_away_n = 0u;
+    disable_vblank_sources();
+    g_test_host_ns += 3000000000ull;
+    vtime_refresh();
+    return g_test_host_ns;
+}
+
+/* Takes out what the case still owes, so the next one starts with nothing owed. */
+static void s20_end(void) {
+    if (sched_pause_pending()) expect(sched_pause_run() == SR_PAUSE_EXIT_RESUME, "S20 the hold ends");
+    hold_test_done();
+    sr_sched_pause_host = NULL;
+}
+
+static void test_pause_s20_reads_that_move_the_floor(void) {
+    const uint64_t MS = 1000000ull;
+    SrPauseHost host;
+
+    /* Away [2,12), and a pump held [5,15) in which something samples the clock at 9. */
+    uint64_t t0 = s20_begin(&host);
+    const uint64_t epoch = s_clock_epoch_ns;
+    g_test_host_ns = t0 + 5u * MS;
+    sched_host_pump_enter();
+    g_test_host_ns = t0 + 9u * MS;
+    vtime_take_host_sample();
+    expect(s_away_floor_ns == t0, "S20 a sample inside a pump leaves the floor at the guest's last read");
+    sched_host_pump_held();
+    test_report_away(t0 + 2u * MS, t0 + 12u * MS);
+    g_test_host_ns = t0 + 15u * MS;
+    sched_host_pump_leave();
+    expect(s_clock_epoch_ns - epoch + s_away_pending_ns == 13u * MS,
+           "S20 a sample inside a pump cuts no period: [2,12) and the pump [5,15) exclude 13 ms");
+    s20_end();
+
+    t0 = s20_begin(&host);
+    g_test_host_ns = t0 + 4u * MS;
+    s_pause_active = 1;
+    vtime_take_host_sample();
+    s_pause_active = 0;
+    expect(s_away_floor_ns == t0, "S20 a sample inside the pause leaves the floor at the guest's last read");
+    s20_end();
+
+    /* Away [2,6), a read at 10 while its 4 ms are still owed, then away [8,14). */
+    t0 = s20_begin(&host);
+    uint64_t start_us = s_vtime_us;
+    g_test_host_ns = t0 + 10u * MS;
+    test_report_away(t0 + 2u * MS, t0 + 6u * MS);
+    vtime_refresh();
+    expect(host_us() == start_us + 6000u && s_vtime_us == start_us + 6000u && s_away_pending_ns == 4u * MS,
+           "S20 the read at 10 leaves out the 4 ms owed");
+    g_test_host_ns = t0 + 15u * MS;
+    test_report_away(t0 + 8u * MS, t0 + 14u * MS);
+    vtime_refresh();
+    expect(host_us() == start_us + 7000u && s_vtime_us == start_us + 7000u && s_away_pending_ns == 8u * MS,
+           "S20 a second period is cut at the host time of that read: [10,14) of [8,14)");
+    s20_end();
+
+    /* The background event, a read 5 ms later, LoadExec, and the next program's first poll. */
+    t0 = s20_begin(&host);
+    g_test_host_ns = t0 + 5u * MS;
+    vtime_refresh();
+    const uint64_t seen_us = s_vtime_us;
+    expect(sched_reset_for_loadexec(), "S20 LoadExec resets the scheduler");
+    g_test_host_ns = t0 + 2005u * MS;
+    test_report_away(t0, g_test_host_ns);
+    vtime_refresh();
+    expect(host_us() == seen_us && s_vtime_us == seen_us,
+           "S20 after LoadExec the read after the report is the last program's last read, not earlier");
+    g_test_host_ns += 4u * MS;
+    vtime_refresh();
+    expect(host_us() == seen_us + 4000u && s_vtime_us == seen_us + 4000u,
+           "S20 after LoadExec the next 4 ms advance exactly 4 ms");
+    s20_end();
+}
+
+/* #5007: a presenter that reports fewer periods than the scheduler's buffer holds. The scheduler
+ * reads only the periods the callback says it wrote; the rest of the buffer, which this callback
+ * fills with periods it does not report, takes nothing out.
+ * MUTANT: copy the whole batch in sched_away_take instead of the n reported -- the unreported
+ *   periods, [5,9) ms, take out 4 ms more. */
+static uint64_t g_undersized_t0;
+static int g_undersized_given;
+static unsigned undersized_take_away(SrAwayPeriod *out, unsigned cap) {
+    if (g_undersized_given) return 0u;
+    g_undersized_given = 1;
+    for (unsigned i = 0u; i < cap; i++)
+        out[i] = (SrAwayPeriod){ g_undersized_t0 + 5000000ull, g_undersized_t0 + 9000000ull };
+    out[0] = (SrAwayPeriod){ g_undersized_t0 + 1000000ull, g_undersized_t0 + 4000000ull };
+    return 1u;
+}
+
+static void test_pause_away_reads_only_the_reported_periods(void) {
+    const uint64_t MS = 1000000ull;
+    pause_test_reset(1, 2000u);
+    SrPauseHost host = s_pause_test_host;
+    host.take_away_periods = undersized_take_away;
+    sr_sched_pause_host = &host;
+    g_test_gui_on = 0;
+    disable_vblank_sources();
+    g_undersized_given = 1;                          /* nothing to report while the clock is set */
+    vtime_refresh();
+    const uint64_t start_us = host_us();
+    g_undersized_t0 = g_test_host_ns;
+    g_test_host_ns += 10u * MS;
+    g_undersized_given = 0;
+    vtime_refresh();
+    expect(g_undersized_given && host_us() == start_us + 7000u && s_away_pending_ns == 3u * MS,
+           "away periods: one period reported in a 32-period buffer takes out its 3 ms and nothing else");
+    if (sched_pause_pending()) expect(sched_pause_run() == SR_PAUSE_EXIT_RESUME, "away periods: the hold ends");
+    expect(sched_pause_total_ns() == 3u * MS, "away periods: the hold is the reported 3 ms");
+    sr_sched_pause_host = NULL;
 }
 
 #define LOAD_EXEC_RESET_PARENT_ENTRY 0x08ffde00u
@@ -7255,6 +8417,56 @@ static void test_fast_forward_paces_the_guest_clock(void) {
     expect(!sched_fast_forward_on(), "fast forward: the turbo clock ignores the hold");
 
     ff_reset();
+    s_host_ns_fn = NULL;
+    g_ace_on = ace_was;
+}
+
+/* S19 (#4657): the away hold of #4515 with fast forward on. Both lifecycle edges come in one poll
+ * while guest time runs SCHED_FAST_FORWARD_SPEED times the host clock. The guest clock stands where
+ * the game left it, not the time away times the speed on: the read before the boundary leaves the
+ * time away out, and the hold, which runs at the host rate, takes out exactly the two seconds. Fast
+ * forward is still on, so the first VBLANK after the hold runs guest time at that speed again,
+ * continuous from where it stood.
+ * MUTANT: drop pace_set_speed(1u) from sched_pause_begin -- the hold runs at the fast-forward speed
+ *   and the guest comes back four seconds on. */
+static void test_pause_s19_away_hold_at_fast_forward_speed(void) {
+    const uint64_t MS = 1000000ull;
+    const int ace_was = g_ace_on;
+    pause_test_reset(1, 2000u);
+    ff_reset();
+    disable_vblank_sources();
+    s_det_clock = 0;
+    SrPauseHost host = s_pause_test_host;
+    host.take_away_periods = pause_test_take_away;
+    sr_sched_pause_host = &host;
+    g_test_gui_on = 0;
+    g_test_away_n = 0;
+    g_ace_on = 1;
+    ace_ff_toggle();
+    vblank_pace();
+    expect(sched_fast_forward_speed() == SCHED_FAST_FORWARD_SPEED, "S19 fast forward is on when the app leaves");
+    vtime_refresh();
+    const uint64_t left_us = host_us();
+    const uint64_t left_ns = g_test_host_ns;
+    g_test_host_ns += 2000u * MS;                    /* the poll blocked while the app was away */
+    test_report_away(left_ns, g_test_host_ns);
+    vtime_refresh();
+    expect(host_us() == left_us && s_vtime_us == left_us,
+           "S19 the read before the boundary leaves the time away out at the fast-forward speed");
+    expect(sched_pause_pending() && sched_pause_run() == SR_PAUSE_EXIT_RESUME, "S19 the time away is one hold");
+    vtime_refresh();
+    expect(host_us() == left_us && s_vtime_us == left_us && sched_pause_total_ns() == 2000u * MS &&
+           sched_pause_count() == 1, "S19 the game stays held: the hold takes out the two seconds at the host rate");
+    expect(!sched_fast_forward_on(), "S19 the hold leaves guest time at the host rate until the next VBLANK");
+    vblank_pace();
+    expect(sched_fast_forward_speed() == SCHED_FAST_FORWARD_SPEED,
+           "S19 fast forward is still on: the first VBLANK after the hold applies it again");
+    const uint64_t resume_us = host_us();
+    g_test_host_ns += 3u * MS;
+    expect(host_us() - resume_us == 3000u * SCHED_FAST_FORWARD_SPEED,
+           "S19 after the hold, 3 ms of host time are SCHED_FAST_FORWARD_SPEED times that of guest time");
+    ff_reset();
+    sr_sched_pause_host = NULL;
     s_host_ns_fn = NULL;
     g_ace_on = ace_was;
 }
@@ -7622,6 +8834,123 @@ static void test_ace_readout_auto_load_detached_backlog(void) {
     reset_sched();
 }
 
+/* The report's pc_limited_seconds: the count of judged windows the readout warned about. */
+static unsigned long long hold_test_pc_limited_seconds(void) {
+    static char report[16384];
+    if (!ace_report_json(report, sizeof(report))) return ~0ull;
+    const char *at = strstr(report, "\"pc_limited_seconds\": ");
+    return at ? strtoull(at + strlen("\"pc_limited_seconds\": "), NULL, 10) : ~0ull;
+}
+
+/* A window hold is a pause for the speed readout too (docs/ENHANCEMENT_CONTRACT.md, "A pause
+ * resets the readout window"): the readout window open when the hold began is discarded, and the
+ * first flip after it starts a fresh one. Judged across the hold, the window would set three
+ * seconds of wall time against half a second of display periods and warn PC LIMITED. */
+static void test_hold_h12_hold_resets_the_readout_window(void) {
+    static const char line[] =
+        "v1;tier=enhanced;af=16;text=on;readout=on;notice=on;wide=off;"
+        "smooth=off;sas=off;tess=off;twin=off";
+    AceReadoutView view = {0};
+    AceCounters before = {0}, after = {0};
+    hold_test_reset();
+    begin_clock_fixture(1, 0u);
+    (void)ace_init_spec(line, NULL);
+    g_test_vblank_handler = 0x00001234u;
+    g_test_vblank_no = 0u;
+    uint64_t edge_ns = 0u;
+    for (unsigned edge = 0; edge <= 30u; ++edge) {
+        edge_ns = (uint64_t)edge * 1001000000ull / 60u;
+        g_test_host_ns = edge_ns;
+        scheduler_progress_time();
+        scheduler_service_pending();
+        vblank_pace();
+        ace_note_target_draw(0u);
+        (void)ace_flip(0u, 0x22000u, g_test_vcount, host_now_ns());
+    }
+    expect(!ace_readout_view(&view), "H12 half a second of display periods judges no window yet");
+    ace_counters(&before);
+    const unsigned long long limited0 = hold_test_pc_limited_seconds();
+    g_test_pump_block_ns = 3000000000ull;
+    g_test_pump_block_held = 1;
+    s_host_pump_valid = 0;
+    sched_pump_host_window();
+    expect(s_host_block_count == 1u, "H12 the three-second hold is counted");
+    const uint64_t resume_ns = g_test_host_ns;
+    g_test_host_ns = resume_ns + 1001000000ull / 60u;
+    scheduler_progress_time();
+    scheduler_service_pending();
+    vblank_pace();
+    ace_note_target_draw(0u);
+    (void)ace_flip(0u, 0x22000u, g_test_vcount, host_now_ns());
+    ace_counters(&after);
+    const int judged = ace_readout_view(&view);
+    fprintf(stderr, "H12 the first flip after the hold: %s\n", judged ? view.text : "no window judged");
+    expect(!judged && after.windows == before.windows,
+           "H12 the first flip after a hold starts a fresh readout window and judges nothing");
+    expect(!(judged && view.pc_limited) && hold_test_pc_limited_seconds() == limited0,
+           "H12 a window hold gives no PC LIMITED warning and adds no limited second to the report");
+    for (unsigned edge = 2u; edge <= 62u; ++edge) {
+        g_test_host_ns = resume_ns + (uint64_t)edge * 1001000000ull / 60u;
+        scheduler_progress_time();
+        scheduler_service_pending();
+        vblank_pace();
+        ace_note_target_draw(0u);
+        (void)ace_flip(0u, 0x22000u, g_test_vcount, host_now_ns());
+    }
+    expect(ace_readout_view(&view) && !view.pc_limited && hold_test_pc_limited_seconds() == limited0,
+           "H12 the first full window after the hold is judged at full speed");
+    (void)ace_init_spec("off", NULL);
+    g_test_vblank_handler = 0u;
+    hold_test_done();
+}
+
+/* Automatic fast forward ended by live input inside the held pump (sync_sdl_input, before the
+ * outermost leave). The readout's previous-speed cutoff is a guest time on the clock the hold is
+ * then taken out of; the next normal-speed VBLANK is a 1x edge and qualifies for the readout. */
+static void hold_test_live_input(void) { sched_auto_load_host_input(0u, 190u, 128u); }
+
+static void test_hold_h13_auto_load_ended_inside_a_hold(void) {
+    static const char line[] =
+        "v1;tier=enhanced;af=0;text=off;readout=on;notice=off;wide=off;"
+        "smooth=off;sas=off;tess=off;twin=off;load=auto";
+    hold_test_reset();
+    auto_load_clock_fixture(1, 0);
+    s_vbl_next_us = 0u;
+    g_auto_load_silent = 1;
+    (void)ace_init_spec(line, NULL);
+    sched_auto_load_disc_read();
+    scheduler_progress_time();
+    scheduler_service_pending();
+    expect(sched_auto_load_active() && sched_fast_forward_speed() == SCHED_AUTO_LOAD_SPEED &&
+               s_pending_vblanks == 0u && s_readout_old_vblanks == 0u,
+           "H13 automatic load runs at its speed with nothing owed");
+    const uint64_t vtime_entry = host_us();
+    g_test_gui_on = 1;
+    g_test_pump_block_ns = 3000000000ull;
+    g_test_pump_block_held = 1;
+    g_test_pump_after_fn = hold_test_live_input;
+    s_host_pump_valid = 0;
+    sched_pump_host_window();
+    g_test_pump_after_fn = NULL;
+    expect(!sched_auto_load_active() && sched_fast_forward_speed() == 1u &&
+               s_host_block_count == 1u && host_us() == vtime_entry,
+           "H13 input inside the hold ended automatic load and the hold left guest time standing");
+    expect(s_readout_old_clock_us <= vtime_entry,
+           "H13 the previous-speed cutoff is not ahead of the resumed guest clock");
+    g_test_host_ns += 1001000000ull / 60u;
+    scheduler_progress_time();
+    expect(s_pending_vblanks == 1u && s_readout_old_vblanks == 0u,
+           "H13 the next normal latch is a 1x edge, not one of the old speed");
+    scheduler_service_pending();
+    expect(s_readout_old_vblanks == 0u && s_readout_old_clock_us < s_vbl_next_us,
+           "H13 no previous-speed debt remains, and no later edge falls under the cutoff");
+    sched_auto_load_reset();
+    sched_auto_load_audio_hooks(NULL, NULL);
+    (void)ace_init_spec("off", NULL);
+    ff_reset();
+    hold_test_done();
+}
+
 static void test_compact_display_math(void) {
     const uint64_t boundary[] = {
         0, 1, 16682, 16683, 16684, 50049, 50050, 50051,
@@ -7791,6 +9120,7 @@ int main(int argc, char **argv) {
     test_module_start_thread_is_deleted_on_return();
     test_paced_vtime_is_host_anchored();
     test_fast_forward_paces_the_guest_clock();
+    test_pause_s19_away_hold_at_fast_forward_speed();
     test_auto_load_clock_gates_and_stops();
     test_preempt_timer_deadline_is_a_host_time_after_fast_forward();
     test_idle_wait_runs_a_wait_that_came_due();
@@ -7820,6 +9150,7 @@ int main(int argc, char **argv) {
     /* PSP display-wait semantics (hardware-pinned; see the block above these). */
     test_waitvblankstart_always_blocks();
     test_display_wait_nid_split();
+    test_display_cb_wait_met_by_a_callback_ends_the_update();
     test_display_wait_late_owes_no_edges();
     test_display_vcount_observation_latches_due_edge();
     test_ace_readout_display_service(READOUT_STALE_IDLE);
@@ -7859,6 +9190,19 @@ int main(int argc, char **argv) {
     test_pause_s4_turbo_quantum_is_shifted();
     test_pause_s5_waits_and_alarms_keep_remaining_time();
     test_pause_s6_entry_and_exit_work_are_excluded();
+    test_hold_h1_time_display_waits_and_timers();
+    test_hold_h2_audio_stops_with_the_guest();
+    test_hold_h3_repeated_holds_accumulate_nothing();
+    test_hold_h4_ordinary_pump_is_ordinary_time();
+    test_hold_h5_inflight_save_completes_once();
+    test_hold_h6_open_pause_is_not_counted_twice();
+    test_hold_h7_audio_members_are_optional();
+    test_hold_h8_hold_inside_open_pause_counts_once();
+    test_hold_h9_speed_change_as_the_hold_ends();
+    test_hold_h10_hold_counts_from_the_pump_entry();
+    test_hold_h11_audio_summary_and_restart();
+    test_hold_h12_hold_resets_the_readout_window();
+    test_hold_h13_auto_load_ended_inside_a_hold();
     test_pause_s7_forces_lone_busy_thread_switch();
     test_pause_s8_defers_illegal_switch_windows();
     test_pause_s9_loop_does_no_guest_work();
@@ -7868,6 +9212,12 @@ int main(int argc, char **argv) {
     test_pause_s13_repeated_pauses_accumulate();
     test_pause_s14_idle_vblank_request_enters_before_guest_resumes();
     test_pause_s15_scripted_length_with_presenter_frame();
+    test_pause_s16_background_ownership();
+    test_pause_s17_both_edges_in_one_poll();
+    test_pause_s18_away_and_held_pump_overlap();
+    test_pause_s20_away_never_takes_back_a_read_clock();
+    test_pause_s20_reads_that_move_the_floor();
+    test_pause_away_reads_only_the_reported_periods();
     test_loadexec_retires_scheduler_world();
     test_mmcss_games_task_policy();
     test_paced_host_threads_ask_for_high_priority();   /* last: leaves a parked timer thread */

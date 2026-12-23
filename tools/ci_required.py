@@ -68,6 +68,16 @@ _SUPPRESSION_EVENT = "push"
 #: The jobs the quick aggregate requires, as (name, result variable).
 _QUICK_AGGREGATE_JOBS = _QUICK_JOBS + (("quick-checks", "QUICK_CHECKS_RESULT"),)
 
+#: The quick tier's routed jobs, as (name, result variable, run flag): each runs on a light run
+#: only when its classifier flag says the change touches what it checks (docs/CI.md, "Quick and
+#: full checks"). A routed job must succeed; one its flag does not route must be skipped, so a
+#: job that ran against its flag, or a flag that is missing or not a boolean, fails the aggregate.
+_QUICK_ROUTED_JOBS = (
+    ("quick-c-compile", "QUICK_C_RESULT", "RUN_QUICK_C"),
+    ("quick-python", "QUICK_PYTHON_RESULT", "RUN_PYTHON"),
+    ("quick-player-ui", "QUICK_PLAYER_UI_RESULT", "RUN_QUICK_PLAYER_UI"),
+)
+
 
 def _parse_boolean(value: str | None) -> bool | None:
     """Parse the exact boolean contract emitted through GitHub job outputs."""
@@ -192,6 +202,9 @@ def light_run(environment: Mapping[str, str]) -> bool:
 def quick_checks_pass(environment: Mapping[str, str]) -> bool:
     """Whether a light run's quick jobs all succeeded (the ``CI quick checks`` aggregate).
 
+    The fixed quick jobs must succeed. Each routed quick job (``_QUICK_ROUTED_JOBS``) must succeed
+    when its run flag is true and be skipped when it is false.
+
     Only a light run has this aggregate: on any other tier, or with the tier unstated, it
     fails, so it can never be read as a second way to pass a full run. Passing says the
     quick checks are green and nothing more: ``CI required`` does not run on a light run,
@@ -202,11 +215,30 @@ def quick_checks_pass(environment: Mapping[str, str]) -> bool:
         return False
     if _parse_boolean(environment.get("DRAFT")) is None:
         return False
-    return all(environment.get(key) == "success" for _name, key in _QUICK_AGGREGATE_JOBS)
+    if not all(environment.get(key) == "success" for _name, key in _QUICK_AGGREGATE_JOBS):
+        return False
+    for _name, result_key, run_key in _QUICK_ROUTED_JOBS:
+        routed = _parse_boolean(environment.get(run_key))
+        if routed is None:
+            return False
+        if environment.get(result_key) != ("success" if routed else "skipped"):
+            return False
+    return True
+
+
+def _quick_results(environment: Mapping[str, str]) -> str:
+    """Each quick job's result, the routed ones with their run flag, for the aggregate's message."""
+
+    fixed = [f"{name} {environment.get(key) or 'missing'}" for name, key in _QUICK_AGGREGATE_JOBS]
+    routed = [
+        f"{name} {environment.get(key) or 'missing'} ({run_key.lower()}={environment.get(run_key) or 'missing'})"
+        for name, key, run_key in _QUICK_ROUTED_JOBS
+    ]
+    return ", ".join(fixed + routed)
 
 
 def quick_main() -> int:
-    results = ", ".join(f"{name} {os.environ.get(key) or 'missing'}" for name, key in _QUICK_AGGREGATE_JOBS)
+    results = _quick_results(os.environ)
     if not quick_checks_pass(os.environ):
         print(
             f"A quick check failed, was cancelled or did not run, or this is not a light run ({results}; "

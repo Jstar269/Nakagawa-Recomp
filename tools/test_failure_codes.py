@@ -125,8 +125,21 @@ def _module_dict(tree: ast.Module, name: str) -> ast.Dict:
 
 
 def _c_function(relative: str, name: str) -> str:
-    text = (ROOT / relative).read_text(encoding="utf-8")
-    start = re.search(rf"^[^\n;]*\b{re.escape(name)}\s*\([^;{{]*\)\s*\{{", text, re.M)
+    return _c_body((ROOT / relative).read_text(encoding="utf-8"), name, relative)
+
+
+def _c_block(text: str, start: int) -> str:
+    """The braced block that opens at or after ``start``."""
+    depth = 0
+    for index in range(text.index("{", start), len(text)):
+        depth += {"{": 1, "}": -1}.get(text[index], 0)
+        if depth == 0:
+            return text[start:index + 1]
+    raise AssertionError("unbalanced block")
+
+
+def _c_body(text: str, name: str, relative: str) -> str:
+    start = re.search(rf"^[A-Za-z_][\w \t*]*\b{re.escape(name)}\s*\([^;{{]*\)\s*\{{", text, re.M)
     assert start, f"{name} not found in {relative}"
     depth, index = 0, start.end() - 1
     for index in range(start.end() - 1, len(text)):
@@ -169,7 +182,12 @@ PLAYER_NOT_CODES = {
     "MOUSE_DOWN", "MOUSE_UP", "MOUSE_X1", "MOUSE_X1_DOWN", "MOUSE_X1_UP", "OPEN_FOLDER",
     "AC_BACK", "TOUCH_DOWN", "TOUCH_UP",
     "ASSERT_GAME_RUNNING", "DROP_BEGIN", "DROP_COMPLETE", "FOCUS_GAINED", "FOCUS_LOST",
-    "INVALIDATE_PACKAGE_CACHE", "RENDER_DEVICE_RESET", "WINDOW_EXPOSED", "DISPLAY_SCALE_CHANGED",
+    "INVALIDATE_PACKAGE_CACHE", "RENDER_DEVICE_RESET", "WINDOW_EXPOSED", "WINDOW_MINIMIZED",
+    "WINDOW_RESTORED", "MODAL_EXPOSE", "FAIL_JOB_WITH_RETURN", "FINISH_JOB_WITH_RETURN",
+    "QUEUE_BEHIND_BUILD_CHECK", "SYNC_DURING_BUILD_CHECK",
+    "DISPLAY_SCALE_CHANGED", "KEY_RETURN", "MODAL_EXPOSE_AFTER_RETURN", "KEY_RIGHT",
+    "MODAL_EXPOSE_AFTER_RIGHT", "KEY_CTRL_F", "KEY_CTRL_V", "START_OTHER_PACKAGE_BUILD",
+    "END_OTHER_PACKAGE_BUILD",
     # an environment variable the package builder reads to find the MSYS2 UCRT64 bin, and the
     # one it removes from a release-bundle build's environment (#4199)
     "MSYS_PATH", "VK_SDK_PATH",
@@ -177,12 +195,17 @@ PLAYER_NOT_CODES = {
     # error code, which the Refresh notice replaces with its own text; neither reaches the problem report
     "COVER_ART_CLEAR_FAILED", "INVALID_PNG", "IO_ERROR", "NOT_FOUND", "NO_MATCH", "REDIRECT_REFUSED",
     "TOO_LARGE",
+    # Remove build tools with no download folder: a success the Settings notice words itself
+    # (#4798); it never reaches the problem report
+    "TOOLS_NOT_DOWNLOADED",
+    # the bundled licence document the licence viewer opens (player_state.c); a file name, not a code
+    "LICENSE",
     # single words. Keyboard keys, gamepad buttons and labels, and the UI test harness's tokens
     "ALT", "BACK", "BACKSPACE", "BKSP", "CLOSE", "CREATE", "CTRL", "DEL", "DOWN", "EAST", "END",
-    "ESCAPE", "EXTRA", "F1", "F12", "GUIDE", "HOME", "INS", "L2", "L3", "LEFT", "LS", "LT", "NONE",
-    "NORTH", "P1", "P2", "P3", "P4", "PAGEDOWN", "PAGEUP", "QUIT", "R2", "R3", "RETURN", "RIGHT",
-    "RS", "RT", "SHIFT", "SLASH", "SOUTH", "SPACE", "START", "TAB", "TOUCH", "UP", "VIEW", "WEST",
-    "ZL", "ZR",
+    "ESCAPE", "EXTRA", "F1", "F11", "F12", "GUIDE", "HOME", "INS", "L1", "L2", "L3", "LB", "LEFT",
+    "LS", "LT", "NONE", "NORTH", "P1", "P2", "P3", "P4", "PAGEDOWN", "PAGEUP", "QUIT", "R1", "R2",
+    "R3", "RB", "RETURN", "RIGHT", "RS", "RT", "SHIFT", "SLASH", "SOUTH", "SPACE", "START", "TAB",
+    "TOUCH", "UP", "VIEW", "WEST", "ZL", "ZR",
     # preflight check names
     "EXECUTABLE", "EXPERIMENTAL",
     # runtime-package and cover-art status words, a disc check's result and the package
@@ -192,7 +215,7 @@ PLAYER_NOT_CODES = {
     # Discord RPC event names and the HTTP methods (RetroAchievements' requests are POSTs)
     "READY", "ERROR", "GET", "POST",
     # environment variables without a project prefix
-    "APPDATA", "PATH", "PYTHON", "USER", "USERNAME", "USERPROFILE",
+    "APPDATA", "COMPUTERNAME", "HOSTNAME", "PATH", "PYTHON", "USER", "USERNAME", "USERPROFILE",
     # the second half of an environment variable's name: nk_launch.c writes SR_CHEATS_FILE and
     # SR_CHEATS_CHOICES as two adjacent literals, the markers it looks for in a package's
     # executable
@@ -205,6 +228,11 @@ PLAYER_NOT_CODES = {
     # nk_memstick_layout.c: folder names, single letters, Windows device names, success codes
     "A", "COM", "GAME", "LPT", "PSP", "SAVEDATA", "Z",
     "BRING_IN_OK", "SAVES_CLAIMS_OK", "SAVES_LAYOUT_OK", "SAVES_OWNERSHIP_OK",
+    # nk_iso.c: the disc reader's named refusals (printed as notes by the runtime reader, never a
+    # problem-report code) and the two-letter Rock Ridge / SUSP entry signatures it parses
+    "ISO_CE_CYCLE", "ISO_CE_RANGE", "ISO_CE_READ", "ISO_DESCRIPTOR_READ", "ISO_JOLIET_ROOT",
+    "ISO_MALFORMED_DESCRIPTOR", "ISO_MALFORMED_SUSP", "ISO_NO_MEMORY", "ISO_RR_NAME",
+    "ISO_SUSP_CHAIN_TOO_LONG", "CE", "ER", "NM", "SL", "SP", "ST",
 }
 #: Environment variable names.
 PLAYER_NOT_CODE_PREFIXES = ("NK_", "SR_", "XDG_", "NAKAGAWA_", "PLAYER_UI_TEST_")
@@ -408,7 +436,624 @@ class DiscTests(unittest.TestCase):
         self.assertEqual(sorted(found - codes_in("disc")), [])
 
 
+# Tokenize comments separately so a description (or a commented-out call) is not an emitter.
+_C_PART = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[A-Za-z_]\w*|[^\s]')
+_C_DETAIL = re.compile(r'^"(?:Guest modules: %u of %u ready; )?([A-Z][A-Z0-9_]+):\s')
+_C_SPLICE = re.compile(r"\\(?:\r\n|\n|\r)")
+# The old, broad scans are retained for older registry entries. These reviewed
+# entries must be proven by the dedicated player routes, even if another string
+# happens to contain the same literal.
+_PLAYER_ROUTE_REQUIRED = {
+    "ARCHIVE_INVALID",
+    "ARCHIVE_LINK_REJECTED",
+    "ARCHIVE_LINK_UNRESOLVED",
+    "ARCHIVE_PATH_REJECTED",
+    "ARCHIVE_SPECIAL_FILE_REJECTED",
+    "ARCHIVE_UNSUPPORTED",
+    "DISC_MODULE_CANDIDATE_LIMIT",
+    "DISC_MODULE_DIRECTORY_LIMIT",
+    "DISC_MODULE_EMBEDDED_OVERLAP",
+    "DISC_MODULE_PATH_LIMIT",
+    "DISC_MODULE_SCAN_ALLOCATION_FAILED",
+    "DISC_MODULE_TREE_INVALID",
+    "DISC_MODULE_TREE_OPEN_FAILED",
+    "DUPLICATE_DISC_MODULE_BASENAME",
+    "ENCRYPTED_EXECUTABLE",
+    "ENCRYPTED_MODULE",
+    "INSTALL_PATH_CONFLICT",
+    "INSTALL_ROOT_REJECTED",
+    "INSTALL_WRITE_FAILED",
+    "LINUX_BUNDLED_SDL3_UNUSABLE",
+    "PACKAGE_FOLDER_LOCKED",
+    "PACKAGE_METADATA_MISMATCH",
+    "PACKAGE_RESTORE_UNREADABLE",
+    "PREREQUISITE_MANIFEST_NOT_FOUND",
+    "REMOVE_PLAN_FAILED",
+    "SELECTED_EXECUTABLE_CHANGED",
+    "SOURCE_ISO_IDENTITY_MISMATCH",
+    "SOURCE_ISO_MISSING",
+    "SOURCE_ISO_SFO_MISSING",
+    "SOURCE_ISO_UNREADABLE",
+    "TITLE_PROFILE_DATA_ROOT_UNAVAILABLE",
+    "TITLE_PROFILE_IDENTITY_MISMATCH",
+    "TITLE_PROFILE_IDENTITY_MISSING",
+}
+# Deliberate non-player-facing candidates: defensive scanner statuses without
+# a reachable check, an unexposed wizard detail, and an impossible ISO selection.
+_PLAYER_ROUTE_NOT_VISIBLE = {
+    "DISC_MODULE_SCAN_CALLBACK_STOPPED",
+    "DISC_MODULE_SCAN_FAILED",
+    "DISC_MODULE_SCAN_INVALID_ARGUMENT",
+    "DISC_MODULE_SCAN_STATUS_UNKNOWN",
+    "SELECTED_EXECUTABLE_MISSING",
+    "SOURCE_ISO_CHANGED",
+}
+
+
+# This is a source scan, not proof of runtime reachability. It handles comments
+# (including spliced lines), literal-zero C if arms (blocks, simple statements and
+# nested unbraced if/else, for, while, do and switch statements), literal #if 0 /
+# #elif 0 arms, macro definition bodies, and nested or uncalled Python functions
+# outside the supported routes. It does not expand macros or evaluate other
+# conditions: an emitter written as another call's argument, where a macro could
+# discard it, stops the census by name (_c_call_sites).
+_C_DIRECTIVE = re.compile(r"[ \t]*#[ \t]*(\w+)([^\r\n]*)")
+_C_COMMENT_OR_LITERAL = re.compile(
+    r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\''
+)
+
+
+def _c_evidence_source(text: str) -> str:
+    """Splice lines, replace comments, and remove directives and literal #if 0 arms."""
+    def uncomment(match: re.Match[str]) -> str:
+        token = match[0]
+        if token.startswith(("//", "/*")):
+            return "".join("\n" if ch == "\n" else " " for ch in token)
+        return token
+
+    text = _C_COMMENT_OR_LITERAL.sub(uncomment, _C_SPLICE.sub("", text))
+    dead: list[bool] = []
+    lines: list[str] = []
+    for line in text.splitlines(keepends=True):
+        directive = _C_DIRECTIVE.match(line)
+        if directive:
+            kind, value = directive.groups()
+            if kind in {"if", "ifdef", "ifndef"}:
+                dead.append(kind == "if" and value.strip() == "0")
+            elif kind in {"else", "elif"} and dead:
+                dead[-1] = kind == "elif" and value.strip() == "0"
+            elif kind == "endif" and dead:
+                dead.pop()
+            # No directive body is a direct C call; this also excludes continued #defines.
+        elif not any(dead):
+            lines.append(line)
+    return "".join(lines)
+
+
+def _c_group_end(tokens: list[str], start: int) -> int | None:
+    """The position after the ")" that closes the "(" at start, or None."""
+    if tokens[start:start + 1] != ["("]:
+        return None
+    depth = 0
+    for pos in range(start, len(tokens)):
+        depth += {"(": 1, ")": -1}.get(tokens[pos], 0)
+        if depth == 0:
+            return pos + 1
+    return None
+
+
+def _c_statement_end(tokens: list[str], start: int) -> int | None:
+    """The position after the one C statement at start, or None when it cannot be told.
+
+    A block ends at its closing brace, a simple statement at its first top-level semicolon,
+    and an if (with the else that binds to it), for, while, switch or do statement after its
+    body. Give up at a scope or arm boundary rather than skip unrelated text.
+    """
+    head = tokens[start] if start < len(tokens) else None
+    if head == "{":
+        depth = 0
+        for pos in range(start, len(tokens)):
+            depth += {"{": 1, "}": -1}.get(tokens[pos], 0)
+            if depth == 0:
+                return pos + 1
+        return None
+    if head in {"if", "for", "while", "switch"}:
+        body = _c_group_end(tokens, start + 1)
+        end = None if body is None else _c_statement_end(tokens, body)
+        if head == "if" and end is not None and tokens[end:end + 1] == ["else"]:
+            return _c_statement_end(tokens, end + 1)
+        return end
+    if head == "do":
+        body = _c_statement_end(tokens, start + 1)
+        if body is None or tokens[body:body + 1] != ["while"]:
+            return None
+        condition = _c_group_end(tokens, body + 1)
+        if condition is None or tokens[condition:condition + 1] != [";"]:
+            return None
+        return condition + 1
+    depth = 0
+    for pos in range(start, len(tokens)):
+        part = tokens[pos]
+        if depth == 0:
+            if part == ";":
+                return pos + 1
+            if part in {"{", "}", "else"}:
+                return None
+        if part in {"(", "[", "{"}:
+            depth += 1
+        elif part in {")", "]", "}"}:
+            depth -= 1
+        if depth < 0:
+            return None
+    return None
+
+
+def _c_tokens(text: str) -> list[str]:
+    tokens = _C_PART.findall(_c_evidence_source(text))
+    visible: list[str] = []
+    i = 0
+    while i < len(tokens):
+        if tokens[i:i + 4] == ["if", "(", "0", ")"]:
+            end = _c_statement_end(tokens, i + 4)
+            if end is not None:
+                # Keep a separator for formatter-to-sink matching. A following else stays visible.
+                visible.append(";")
+                i = end
+                continue
+        visible.append(tokens[i])
+        i += 1
+    return visible
+
+
+# The parenthesized heads that are not calls: an emitter in one of these still runs.
+_C_NOT_CALLS = frozenset({"if", "for", "while", "switch", "return"})
+
+
+def _c_initializer_brace(tokens: list[str], brace: int) -> bool:
+    """Distinguish an initializer list from the start of a statement block."""
+    if brace == 0:
+        return False
+    before = tokens[brace - 1]
+    if before in {"=", ",", "{"}:
+        return True
+    if before != ")":
+        return False
+    # A compound literal's type is parenthesized, but a function or control
+    # statement followed by a body has a name or keyword before its parentheses.
+    depth = 1
+    for pos in range(brace - 2, -1, -1):
+        depth += {")": 1, "(": -1}.get(tokens[pos], 0)
+        if depth == 0:
+            return (pos == 0 or tokens[pos - 1] == "return" or
+                    re.fullmatch(r"[A-Za-z_]\w*", tokens[pos - 1]) is None)
+    return False
+
+
+def _c_enclosing_call(tokens: list[str], start: int) -> str | None:
+    """The name of the call or macro whose argument list holds the token at start, if any."""
+    depth = 0
+    for pos in range(start - 1, -1, -1):
+        part = tokens[pos]
+        if part in {")", "]", "}"}:
+            depth += 1
+        elif part in {"(", "[", "{"}:
+            if depth:
+                depth -= 1
+                continue
+            if part == "[" or (part == "{" and _c_initializer_brace(tokens, pos)):
+                continue
+            if part != "(" or pos == 0:
+                return None
+            name = tokens[pos - 1]
+            if re.fullmatch(r"[A-Za-z_]\w*", name) and name not in _C_NOT_CALLS:
+                return name
+        elif part == ";" and depth == 0:
+            return None
+    return None
+
+
+def _c_call_sites(tokens: list[str], name: str):
+    """Split calls into top-level arguments and keep their token positions.
+
+    An emitter that is another call's argument stops the scan: the census does not expand
+    macros, so it cannot tell whether a macro such as `#define DISCARD(x) ((void)0)` keeps it.
+    """
+    for start, token in enumerate(tokens[:-1]):
+        if token != name or tokens[start + 1] != "(":
+            continue
+        caller = _c_enclosing_call(tokens, start)
+        assert caller is None, (
+            f"{name}(...) is an argument of {caller}(...): the census cannot tell whether "
+            f"{caller} keeps it; call {name} as its own statement")
+        args: list[list[str]] = [[]]
+        depth = 0
+        for end in range(start + 2, len(tokens)):
+            part = tokens[end]
+            if part == ")" and depth == 0:
+                yield start, end + 1, args
+                break
+            if part in ("(", "[", "{"):
+                depth += 1
+            if part in (")", "]", "}"):
+                depth -= 1
+            if part == "," and depth == 0:
+                args.append([])
+            else:
+                args[-1].append(part)
+
+
+def _c_calls(tokens: list[str], name: str):
+    for _, _, args in _c_call_sites(tokens, name):
+        yield args
+
+
+def _c_details(text: str, function: str) -> set[str]:
+    """Follow each supported native format to its actual forwarded argument."""
+    tokens = _c_tokens(text)
+    found: set[str] = set()
+
+    def add(token: str) -> None:
+        if match := _C_DETAIL.match(token):
+            found.add(match[1])
+
+    sinks = {"player_preflight_add": 3, "player_package_preflight_set_blocker": 2}
+    forwarding: dict[int, list[str]] = {}
+    for sink, index in sinks.items():
+        for start, _, args in _c_call_sites(tokens, sink):
+            if len(args) > index and args[index]:
+                value = args[index]
+                forwarding[start] = value
+                add(value[0])
+
+    output_buffers = {
+        "player_scan_module_entry": ("context->boundary_message", "context->boundary_message_size"),
+        "player_scan_disc_modules": ("boundary_message", "boundary_message_size"),
+        "player_assign_module_host_names": ("boundary_message", "boundary_message_size"),
+        "package_builder_load_prerequisites": ("error", "error_size"),
+    }
+    for _, end, args in _c_call_sites(tokens, "snprintf"):
+        if len(args) < 3 or not args[2]:
+            continue
+        target, capacity = ("".join(arg) for arg in args[:2])
+        if output_buffers.get(function) == (target, capacity):
+            name = target.split("->")[0]
+            body = tokens[tokens.index("{") + 1:] if "{" in tokens else tokens
+            # The callback's context is the userdata alias, not an arbitrary
+            # local with the same name. The other sinks take output parameters.
+            if name == "context":
+                binding = ["PlayerModuleScanContext", "*", "context", "=", "(",
+                           "PlayerModuleScanContext", "*", ")", "userdata", ";"]
+                if body[:len(binding)] != binding:
+                    continue
+                body = body[len(binding):]
+            types = {"char", "PlayerModuleScanContext"}
+            shadowed = any(part == name and i > 0 and i + 1 < len(body)
+                           and body[i + 1] in {"[", "=", ";"}
+                           and (body[i - 1] in types or (
+                               i > 1 and body[i - 1] == "*" and body[i - 2] in types))
+                           for i, part in enumerate(body))
+            if not shadowed:
+                add(args[2][0])
+        if (target == "message" and tokens[end:end + 1] == [";"]
+                and forwarding.get(end + 1) == ["message"]):
+            add(args[2][0])
+        if (function == "player_assign_module_host_names" and target == "diagnostic"
+                and args[2] == ["format"] and tokens[end:end + 2] == [";", "nk_shared_text_copy"]):
+            forwards = any(i == end + 1 and a[:3] == [
+                ["boundary_message"], ["boundary_message_size"], ["diagnostic"]
+            ] for i, _, a in _c_call_sites(tokens, "nk_shared_text_copy"))
+            if forwards:
+                for i in range(len(tokens) - 7):
+                    if tokens[i:i + 7] == ["static", "const", "char", "format", "[", "]", "="]:
+                        add(tokens[i + 7])
+    return found - _PLAYER_ROUTE_NOT_VISIBLE
+
+
+def _ui_error_codes(text: str) -> set[str]:
+    """Count only the code argument of a nested UI error-card call."""
+    return {args[1][0][1:-1] for name in ("player_app_set_error", "player_app_set_error_with_details")
+            for args in _c_calls(_c_tokens(text), name)
+            if len(args) > 1 and len(args[1]) == 1 and C_CODE.fullmatch(args[1][0])}
+
+
+def _message_prefix(node: ast.AST) -> str | None:
+    if isinstance(node, ast.JoinedStr) and node.values:
+        node = node.values[0]
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        prefix, sep, rest = node.value.partition(":")
+        if sep and rest.startswith(" ") and CODE.fullmatch(prefix):
+            return prefix
+    return None
+
+
+def _scope_nodes(node: ast.AST):
+    """Walk one executable scope, not bodies of nested definitions."""
+    pending = list(ast.iter_child_nodes(node))
+    while pending:
+        child = pending.pop()
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        yield child
+        if isinstance(child, ast.If) and isinstance(child.test, ast.Constant):
+            pending.extend(child.body if child.test.value else child.orelse)
+        else:
+            pending.extend(ast.iter_child_nodes(child))
+
+
+def _functions(tree: ast.Module) -> dict[str, ast.FunctionDef]:
+    return {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+
+
+def _reachable_scopes(functions: dict[str, ast.FunctionDef], start: str):
+    """Follow direct calls between top-level functions, starting at a real route."""
+    pending = [start]
+    seen: set[str] = set()
+    while pending:
+        name = pending.pop()
+        if name in seen or name not in functions:
+            continue
+        seen.add(name)
+        scope = functions[name]
+        yield scope
+        pending.extend(n.func.id for n in _scope_nodes(scope) if isinstance(n, ast.Call)
+                       and isinstance(n.func, ast.Name))
+
+
+def _raised_codes(functions: dict[str, ast.FunctionDef], start: str, exception: str) -> set[str]:
+    """Count raised exception prefixes, including a factory only at an actual raise call."""
+    def code_in(call: ast.AST | None) -> str | None:
+        if (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                and call.func.id == exception and call.args):
+            return _message_prefix(call.args[0])
+        return None
+
+    found: set[str] = set()
+    for scope in _reachable_scopes(functions, start):
+        for node in _scope_nodes(scope):
+            if not isinstance(node, ast.Raise):
+                continue
+            if code := code_in(node.exc):
+                found.add(code)
+            elif (isinstance(node.exc, ast.Call) and isinstance(node.exc.func, ast.Name)
+                  and node.exc.func.id in functions):
+                factory = functions[node.exc.func.id]
+                found |= {code for n in _scope_nodes(factory) if isinstance(n, ast.Return)
+                          and (code := code_in(n.value))}
+    return found
+
+
+def _build_failure_codes(tree: ast.Module) -> set[str]:
+    return _raised_codes(_functions(tree), "cmd_build_package", "PackageBuildError")
+
+
+def _install_failure_codes(tree: ast.Module) -> set[str]:
+    """Read the actual install-failed JSON code; follow the exception-prefix arm into install helpers."""
+    functions = _functions(tree)
+    main = functions.get("main")
+    if main is None:
+        return set()
+    found: set[str] = set()
+    for handler in (n for n in _scope_nodes(main) if isinstance(n, ast.ExceptHandler)):
+        writes = (n.args[0] for n in _scope_nodes(handler)
+                  if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                  and n.func.attr == "write" and isinstance(n.func.value, ast.Name)
+                  and n.func.value.id == "progress_stream" and n.args)
+        for expr in writes:
+            call = expr.left if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add) else expr
+            if (not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute)
+                    or call.func.attr != "dumps" or not isinstance(call.func.value, ast.Name)
+                    or call.func.value.id != "json" or not call.args
+                    or not isinstance(call.args[0], ast.Dict)):
+                continue
+            data = {k.value: v for k, v in zip(call.args[0].keys, call.args[0].values, strict=True)
+                    if isinstance(k, ast.Constant)}
+            event, value = data.get("event"), data.get("code")
+            if not isinstance(event, ast.Constant) or event.value != "install-failed":
+                continue
+            found |= _values(value)
+            if not isinstance(value, ast.Name):
+                continue
+            for assignment in _scope_nodes(handler):
+                if isinstance(assignment, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == value.id for t in assignment.targets
+                ):
+                    found |= _values(assignment.value)
+            if (not isinstance(handler.type, ast.Name) or handler.type.id != "PrerequisiteFetchError"
+                    or not any(isinstance(n, ast.Assign) and any(
+                        isinstance(t, ast.Name) and t.id == value.id for t in n.targets
+                    ) and isinstance(n.value, ast.Subscript)
+                        and ast.unparse(n.value) == f"str({handler.name}).partition(':')[0]"
+                        for n in _scope_nodes(handler))):
+                continue
+            # Bundle/source-archive commands also construct these exceptions, but
+            # they do not run as part of install and do not emit install-failed.
+            if any(n.func.id == "install_items" for n in _scope_nodes(main)
+                   if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)):
+                found |= _raised_codes(functions, "install_items", "PrerequisiteFetchError")
+    return found
+
+
+def _additional_player_codes() -> set[str]:
+    codes = set()
+    relative = "src/player/player_state.c"
+    source = _c_evidence_source((ROOT / relative).read_text(encoding="utf-8"))
+    for function in (
+        "player_scan_module_entry", "player_assign_module_host_names",
+        "player_scan_disc_modules", "player_check_guest_modules",
+        "player_build_compatibility_preflight_for_game", "player_app_build_package_preflight",
+    ):
+        codes |= _c_details(_c_body(source, function, relative), function)
+    loader = "package_builder_load_prerequisites"
+    builder_file = "src/player/package_builder.c"
+    builder_source = (ROOT / builder_file).read_text(encoding="utf-8")
+    codes |= _c_details(_c_body(_c_evidence_source(builder_source), loader, builder_file), loader)
+    for path in (ROOT / "src/player/ui").rglob("*.c"):
+        codes |= _ui_error_codes(path.read_text(encoding="utf-8"))
+    builder = (ROOT / "src/player/package_builder.c").read_text(encoding="utf-8")
+    main = (ROOT / "src/player/main.c").read_text(encoding="utf-8")
+    assert 'strcmp(event_name, "install-failed")' in builder
+    assert 'safe_str_copy(out_event->error_code, sizeof(out_event->error_code), code);' in builder
+    assert 'player_app_prereq_fail(app,' in main and 'app->build_session.failure_code[0]' in main
+    codes |= _install_failure_codes(_tree("tools/nk_core/prereq_fetcher.py"))
+    # These build errors are printed for the player by nk_cli's build route.
+    codes |= _build_failure_codes(_tree("tools/nk_cli.py"))
+    return codes
+
+
+def _player_route_evidence(legacy: set[str], dedicated: set[str]) -> set[str]:
+    return (legacy - _PLAYER_ROUTE_REQUIRED) | dedicated
+
+
 class PlayerTests(unittest.TestCase):
+    def test_discarded_c_buffer_is_not_a_diagnostic(self) -> None:
+        self.assertEqual(_c_details(
+            '{ char message[16]; snprintf(message, sizeof(message), "FAKE_NO_ROUTE: discard"); }',
+            "player_scan_disc_modules"), set())
+        self.assertEqual(_c_details(
+            '{ char boundary_message[16]; '
+            'snprintf(boundary_message, boundary_message_size, "FAKE_NO_ROUTE: shadow"); }',
+            "player_scan_disc_modules"), set())
+        self.assertEqual(_c_details(
+            'snprintf(boundary_message, boundary_message_size, "SYNTHETIC_DETAIL_CODE: summary");',
+            "player_scan_disc_modules"), {"SYNTHETIC_DETAIL_CODE"})
+
+    def test_c_spliced_comment_does_not_forward_a_diagnostic(self) -> None:
+        body = "// comment " + "\\" + "\n" + (
+            'snprintf(boundary_message, boundary_message_size, "FAKE_NO_ROUTE: comment");')
+        self.assertEqual(_c_details(body, "player_scan_disc_modules"), set())
+
+    def test_c_spliced_comment_does_not_open_a_card(self) -> None:
+        ui = "// comment " + "\\" + "\r\n" + (
+            'player_app_set_error(app, "FAKE_NO_ROUTE", title);')
+        self.assertEqual(_ui_error_codes(ui), set())
+        self.assertEqual(_ui_error_codes(
+            'player_app_set_error(app, "SYNTHETIC_CARD_CODE", "FAKE_NO_ROUTE");'),
+            {"SYNTHETIC_CARD_CODE"})
+
+    def test_literal_dead_c_block_is_not_a_diagnostic(self) -> None:
+        def detail(code: str) -> str:
+            return f'snprintf(boundary_message, boundary_message_size, "{code}: example");'
+        text = ("if ( /* literal */ 0 ) { if (1) {" + detail("FAKE_NO_ROUTE") + "} } else {"
+                + detail("SYNTHETIC_DETAIL_CODE") + "}")
+        self.assertEqual(_c_details(text, "player_scan_disc_modules"), {"SYNTHETIC_DETAIL_CODE"})
+
+    def test_literal_dead_unbraced_c_statement_is_not_a_diagnostic(self) -> None:
+        dead = 'snprintf(boundary_message, boundary_message_size, "FAKE_NO_ROUTE: dead; code")'
+        for statement in (dead + ";", "(sizeof(struct { int member; }), " + dead + ");"):
+            with self.subTest(statement=statement):
+                self.assertEqual(_c_details("if (0) " + statement, "player_scan_disc_modules"), set())
+
+    def test_literal_dead_nested_unbraced_c_statement_is_not_a_diagnostic(self) -> None:
+        # Under if (0) a whole unbraced control statement is dead, an else that binds to the
+        # inner if included. The outer if's own else stays live.
+        dead = 'snprintf(boundary_message, boundary_message_size, "FAKE_NO_ROUTE: nested");'
+        live = 'snprintf(boundary_message, boundary_message_size, "SYNTHETIC_DETAIL_CODE: live");'
+        for statement in ("if (ready) " + dead, "if (ready) count++; else " + dead,
+                          "if (ready) if (other) count++; else " + dead,
+                          "for (i = 0; i < 2; i++) " + dead, "while (ready) " + dead,
+                          "do { " + dead + " } while (ready);", "switch (kind) { case 1: " + dead + " }"):
+            with self.subTest(statement=statement):
+                self.assertEqual(_c_details("if (0) " + statement + " " + live, "player_scan_disc_modules"),
+                                 {"SYNTHETIC_DETAIL_CODE"})
+        other = 'snprintf(boundary_message, boundary_message_size, "SYNTHETIC_OTHER_CODE: live");'
+        self.assertEqual(_c_details("if (0) if (ready) count++; else count--; else " + other + " " + live,
+                                    "player_scan_disc_modules"), {"SYNTHETIC_DETAIL_CODE", "SYNTHETIC_OTHER_CODE"})
+
+    def test_an_emitter_in_another_calls_arguments_stops_the_census(self) -> None:
+        # The census does not expand macros, so it cannot tell whether `#define DISCARD(x)
+        # ((void)0)` keeps its argument; sizeof never evaluates its own. An emitter written as
+        # another call's argument stops the census by name instead of counting as live.
+        detail = 'snprintf(boundary_message, boundary_message_size, "FAKE_NO_ROUTE: argument")'
+        for text, caller in (("#define DISCARD(x) ((void)0)\nDISCARD(" + detail + ");", "DISCARD"),
+                             ("(void)sizeof(" + detail + ");", "sizeof"),
+                             ("LOG(app, (" + detail + "));", "LOG")):
+            with self.subTest(text=text):
+                with self.assertRaisesRegex(AssertionError, rf"snprintf\(\.\.\.\) is an argument of {caller}\("):
+                    _c_details(text, "player_scan_disc_modules")
+        with self.assertRaisesRegex(AssertionError, r"player_app_set_error\(\.\.\.\) is an argument of IGNORE\("):
+            _ui_error_codes('IGNORE(player_app_set_error(app, "FAKE_NO_ROUTE", title));')
+        # A condition, a cast, a grouping and a return are not calls: those emitters still count.
+        live = 'snprintf(boundary_message, boundary_message_size, "SYNTHETIC_DETAIL_CODE: live")'
+        for text in ("if (!ready || " + live + " < 0) { return; }", "(void)" + live + ";",
+                     "((" + live + "));", "while (" + live + " < 0) { }", "return (" + live + ");"):
+            with self.subTest(text=text):
+                self.assertEqual(_c_details(text, "player_scan_disc_modules"), {"SYNTHETIC_DETAIL_CODE"})
+
+    def test_literal_zero_unbraced_c_else_is_a_diagnostic(self) -> None:
+        text = ('if (0) snprintf(boundary_message, boundary_message_size, "FAKE_NO_ROUTE: dead"); '
+                'else snprintf(boundary_message, boundary_message_size, "SYNTHETIC_DETAIL_CODE: live");')
+        self.assertEqual(_c_details(text, "player_scan_disc_modules"), {"SYNTHETIC_DETAIL_CODE"})
+
+    def test_subscripts_and_compound_literals_do_not_hide_an_enclosing_macro(self) -> None:
+        detail = 'snprintf(boundary_message, boundary_message_size, "SYNTHETIC_DETAIL_CODE: text")'
+        for expr in (f"values[{detail}]", f"(int[]){{{detail}}}",
+                     f"(int[][1]){{{{{detail}}}}}"):
+            with self.subTest(expr=expr):
+                with self.assertRaisesRegex(AssertionError, r"snprintf\(\.\.\.\) is an argument of DISCARD\("):
+                    _c_details(f"#define DISCARD(x) ((void)0)\nDISCARD({expr});", "player_scan_disc_modules")
+                for live in (f"return {expr};", f"if (ready) {{ (void){expr}; }}"):
+                    self.assertEqual(_c_details(live, "player_scan_disc_modules"), {"SYNTHETIC_DETAIL_CODE"})
+
+    def test_literal_dead_preprocessor_arm_is_not_an_emitter(self) -> None:
+        text = """
+#if 0
+# if OTHER_SETTING
+player_app_set_error(app, "FAKE_NESTED_ROUTE", title);
+# endif
+#elif 0
+player_app_set_error(app, "FAKE_OTHER_ROUTE", title);
+#else
+player_app_set_error(app, "SYNTHETIC_CARD_CODE", title);
+#endif
+"""
+        self.assertEqual(_ui_error_codes(text), {"SYNTHETIC_CARD_CODE"})
+
+    def test_unused_macro_replacement_is_not_a_card(self) -> None:
+        ui = ('#define UNUSED(app) player_app_set_error(app, "FAKE_NO_ROUTE", title)\n'
+              '#define UNUSED_MULTILINE(app) ' + "\\" + '\n'
+              'player_app_set_error(app, "FAKE_OTHER_ROUTE", title);\n'
+              'player_app_set_error(app, "SYNTHETIC_CARD_CODE", title);')
+        self.assertEqual(_ui_error_codes(ui), {"SYNTHETIC_CARD_CODE"})
+
+    def test_nested_installer_factory_is_not_executed(self) -> None:
+        tree = ast.parse("""
+def factory():
+    return PrerequisiteFetchError("SYNTHETIC_INSTALL_CODE: real factory")
+
+def install_items():
+    def never_called():
+        return PrerequisiteFetchError("FAKE_NO_ROUTE: nested")
+    unused = PrerequisiteFetchError("FAKE_NO_ROUTE: not raised")
+    raise factory()
+
+def main():
+    try:
+        install_items()
+    except PrerequisiteFetchError as exc:
+        code = str(exc).partition(":")[0]
+        progress_stream.write(json.dumps({"event": "install-failed", "code": code}))
+        progress_stream.write(json.dumps({"event": "install-complete", "code": "FAKE_NO_ROUTE"}))
+""")
+        self.assertEqual(_install_failure_codes(tree), {"SYNTHETIC_INSTALL_CODE"})
+
+    def test_unreferenced_cli_factory_is_not_a_build_diagnostic(self) -> None:
+        tree = ast.parse("""
+def never_called():
+    return PackageBuildError("FAKE_NO_ROUTE: uncalled")
+
+def build():
+    raise PackageBuildError("SYNTHETIC_BUILD_CODE: actual build")
+
+def cmd_build_package():
+    build()
+""")
+        self.assertEqual(_build_failure_codes(tree), {"SYNTHETIC_BUILD_CODE"})
+
+    def test_reviewed_route_cannot_fall_back_to_arbitrary_literal(self) -> None:
+        self.assertIn("REMOVE_PLAN_FAILED", _PLAYER_ROUTE_REQUIRED)
+        self.assertEqual(_player_route_evidence({"REMOVE_PLAN_FAILED", "LEGACY_CODE"}, set()),
+                         {"LEGACY_CODE"})
+
     def test_a_single_word_literal_is_a_census_candidate(self) -> None:
         # The registry allows a code with no underscore (CANCELLED is one), so the census must
         # see one in both directions.
@@ -424,11 +1069,66 @@ class PlayerTests(unittest.TestCase):
                       if literal not in PLAYER_NOT_CODES
                       and not literal.startswith(PLAYER_NOT_CODE_PREFIXES)
                       and not PLAYER_NOT_CODE_PATTERN.match(literal)}
+        additional = _additional_player_codes()
+        literals = _player_route_evidence(literals, additional)
+        candidates |= additional - PLAYER_NOT_CODES
         shown = codes_in("player", "disc", "decrypt")
         self.assertEqual(sorted(candidates - shown), [],
                          "a new uppercase literal is a registered code or a listed non-code")
         self.assertEqual(sorted(codes_in("player") - literals), [],
                          "registered but no longer in the player")
+
+
+def _c_block_at(text: str, start: int) -> str:
+    """The braced block that opens at or after ``start``, braces included."""
+    open_brace = text.index("{", start)
+    depth = 0
+    for index in range(open_brace, len(text)):
+        depth += {"{": 1, "}": -1}.get(text[index], 0)
+        if depth == 0:
+            return text[open_brace:index + 1]
+    raise AssertionError("unbalanced block")
+
+
+def _registered_literals(text: str) -> set[str]:
+    return set(C_CODE.findall(text)) & set(REGISTRY["codes"])
+
+
+class EstablishedCauseTests(unittest.TestCase):
+    """#5217: a player card's code names what its branch established, and nothing more."""
+
+    def test_a_logs_folder_that_was_not_made_is_not_reported_as_a_full_disk(self) -> None:
+        # player_app_logs_dir fails when the folder's path or the folder itself cannot be made;
+        # nothing there measures free space, so DISK_FULL would name an unestablished cause.
+        sites = 0
+        for path in sorted((ROOT / "src" / "player").glob("*.c")):
+            text = path.read_text(encoding="utf-8")
+            for match in re.finditer(r"if \(!player_app_logs_dir\(", text):
+                sites += 1
+                with self.subTest(path=path.name, offset=match.start()):
+                    self.assertEqual(_registered_literals(_c_block_at(text, match.end())),
+                                     {"DATA_DIR_UNAVAILABLE"})
+        self.assertGreaterEqual(sites, 2, "the build and the build-tools download both check it")
+
+    def test_a_full_title_settings_table_has_its_own_code(self) -> None:
+        body = _c_function("src/player/player_state.c", "player_app_title_play_store")
+        self.assertEqual(_registered_literals(body), {"TITLE_SETTINGS_FULL"})
+
+    def test_a_title_missing_after_its_add_is_not_a_library_write_failure(self) -> None:
+        # Every branch of main.c that finds no title after its add either stops without a card
+        # or raises the lookup's own card; none raises a code of its own.
+        main = (ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        carded = 0
+        for match in re.finditer(
+                r"(\w+) = player_app_find_added_game\([^;]*\);\s*if \(\1 < 0\) \{", main):
+            branch = _c_block_at(main, match.end() - 1)
+            with self.subTest(offset=match.start()):
+                self.assertEqual(_registered_literals(branch), set())
+            carded += "player_app_set_added_title_missing_error(app);" in branch
+        self.assertEqual(carded, 1, "PLAY NOW after adding a disc raises the lookup's card")
+        helper = _c_function("src/player/player_state.c",
+                             "player_app_set_added_title_missing_error")
+        self.assertEqual(_registered_literals(helper), {"LIBRARY_TITLE_NOT_FOUND"})
 
 
 class LibraryTests(unittest.TestCase):
@@ -473,12 +1173,48 @@ class StopBoundaryTests(unittest.TestCase):
         lost = re.findall(r'#define GUI_RENDERER_LOST_BOUNDARY\s+"([a-z0-9-]+)"', gui)
         self.assertEqual(len(lost), 1)
         names |= set(lost)
+        # And a display the window cannot show the game, its pause menu and its HUD in (#4545).
+        display = re.findall(r'#define GUI_DISPLAY_UNSUPPORTED_BOUNDARY\s+"([a-z0-9-]+)"', gui)
+        self.assertEqual(len(display), 1)
+        names |= set(display)
+        # And no presenter able to open the window a launch needs (#5083).
+        window = re.findall(r'#define GUI_WINDOW_UNAVAILABLE_BOUNDARY\s+"([a-z0-9-]+)"', gui)
+        self.assertEqual(len(window), 1)
+        names |= set(window)
         prefixes = set(re.findall(r'"(unsupported-import-)"', hle))
         boundaries = REGISTRY["stop_boundaries"]
         self.assertEqual(names, set(boundaries["names"]))
         for name, issue in recorded.items():
             self.assertEqual(boundaries["names"][name]["issue"], int(issue), name)
         self.assertEqual(prefixes, set(boundaries["prefixes"]))
+
+
+class BuildToolsStorageTests(unittest.TestCase):
+    """#5411: the build tools download calls the disk full only when the system said so."""
+
+    SOURCE = "src/player/package_builder.c"
+
+    def test_disk_full_is_raised_only_from_the_systems_own_error(self) -> None:
+        text = (ROOT / self.SOURCE).read_text(encoding="utf-8")
+        helper = _c_function(self.SOURCE, "prereq_storage_failure")
+        self.assertRegex(helper, r'if \(nk_platform_os_error_is_disk_full\(os_error\)\) \{\s*'
+                                 r'if \(code && code_size\) snprintf\(code, code_size, "DISK_FULL"\);')
+        self.assertEqual(helper.count('"DISK_FULL"'), 1)
+        self.assertEqual(text.count('"DISK_FULL"'), 1,
+                         "every other branch hands its OS error to prereq_storage_failure")
+
+    def test_every_save_and_folder_failure_hands_over_its_os_error(self) -> None:
+        # The close failure and the Windows Python folders are not reached by the Linux tests.
+        download = _c_function(self.SOURCE, "package_builder_download_verified")
+        for call in ('nk_fopen_utf8(partial_path, "wb");', "if (fwrite(",
+                     "if (fflush(partial_file) != 0)", "if (fclose(partial_file) != 0)"):
+            with self.subTest(call=call):
+                self.assertRegex(download, r"nk_platform_clear_stream_error\(\);\s*(?:partial_file = )?"
+                                           + re.escape(call))
+        self.assertEqual(download.count("nk_platform_last_stream_error()"), 4)
+        text = (ROOT / self.SOURCE).read_text(encoding="utf-8")
+        start = text.index("static DWORD WINAPI bootstrap_python_thread(")
+        self.assertEqual(_c_block(text, start).count("prereq_make_folder("), 3)
 
 
 class LiveCodeTests(unittest.TestCase):
@@ -495,9 +1231,79 @@ class LiveCodeTests(unittest.TestCase):
             if path.name.startswith("test_") or "selftest" in path.name:
                 continue
             quoted |= _emitted_literals(path, path.read_text(encoding="utf-8", errors="replace"))
+        quoted = _player_route_evidence(quoted, _additional_player_codes())
         self.assertEqual(sorted(set(REGISTRY["codes"]) - quoted), [],
                          "move a code no emitter uses to \"retired\"")
 
+
+class DestinationConflictStepsTests(unittest.TestCase):
+    """The MIGRATION_DESTINATION_CONFLICT card points at its row, and the row's by-hand steps are
+    the ones the refusal-cards case in ``tests/native/test_player_state.c`` follows: the record
+    check, the new folder's name and the folders moved, in the row's order."""
+
+    TEST = (ROOT / "tests" / "native" / "test_player_state.c").read_text(encoding="utf-8")
+    CARD = (ROOT / "src" / "ui" / "nk_ui_text.h").read_text(encoding="utf-8")
+
+    @classmethod
+    def _row(cls) -> str:
+        rows = [line for line in DOC.splitlines()
+                if line.startswith("| `MIGRATION_DESTINATION_CONFLICT` |")]
+        assert len(rows) == 1, rows
+        return rows[0]
+
+    @classmethod
+    def _steps(cls) -> dict[int, str]:
+        parts = re.split(r"\((\d)\) ", cls._row())
+        return {int(number): text for number, text in zip(parts[1::2], parts[2::2], strict=True)}
+
+    def _c_string(self, name: str) -> str:
+        match = re.search(r'#define %s ("(?:[^"\\]|\\.)*")' % name, self.TEST)
+        self.assertIsNotNone(match, name)
+        assert match is not None
+        value = ast.literal_eval(match.group(1))
+        self.assertIsInstance(value, str, name)
+        assert isinstance(value, str)
+        return value
+
+    def test_the_card_names_the_row_and_keeps_only_the_old_folders(self) -> None:
+        match = re.search(r'#define NK_UI_EN_ERROR_SAVES_CONFLICT_MESSAGE ((?:"[^"]*"\s*)+)',
+                          self.CARD)
+        self.assertIsNotNone(match)
+        assert match is not None
+        card = "".join(re.findall(r'"([^"]*)"', match.group(1)))
+        self.assertIn("Leave your original save folders where they are", card)
+        self.assertIn("Copy details has the steps", card)
+        self.assertNotIn("docs/", card)
+        self.assertNotIn("already copied", card)
+        steps = re.search(r'#define NK_UI_EN_ERROR_SAVES_CONFLICT_STEPS ("[^"]*")', self.CARD)
+        self.assertIsNotNone(steps)
+        assert steps is not None
+        self.assertEqual('"docs/FAILURE_CODES.md, MIGRATION_DESTINATION_CONFLICT"', steps.group(1))
+        self.assertLess(len(card.encode("utf-8")), 512)  # ErrorState.message
+
+    def test_the_row_moves_exactly_what_the_native_test_moves(self) -> None:
+        steps = self._steps()
+        self.assertEqual(sorted(steps), [1, 2, 3, 4, 5, 6])
+        listed = re.search(r"memstick_by_hand_moves\[\] = \{(.*?)\};", self.TEST, re.S)
+        self.assertIsNotNone(listed)
+        assert listed is not None
+        moves = re.findall(r'"([^"]*)"', listed.group(1))
+        self.assertEqual(re.findall(r"`saves/([^`]+)`", steps[5]), moves)
+        self.assertIn("`%s`" % self._c_string("MEMSTICK_BY_HAND_STATE"), steps[3])
+        self.assertIn("`%s`" % self._c_string("MEMSTICK_BY_HAND_FOLDER"), steps[4])
+
+    def test_no_step_moves_without_a_copy_or_merges_two_folders(self) -> None:
+        steps = self._steps()
+        self.assertEqual(sorted(steps), [1, 2, 3, 4, 5, 6])
+        self.assertIn("Copy the whole `saves` folder into a new, empty folder", steps[2])
+        self.assertIn("keep that copy until your saves load", steps[2])
+        self.assertTrue(steps[5].startswith("With the copy from step 2 kept, move"))
+        self.assertIn("never use a folder that already exists", steps[4])
+        for number, text in steps.items():
+            if number != 5:
+                self.assertNotRegex(text, r"\b[Mm]ove (each|the|it|them)\b", number)
+        self.assertIn("delete nothing", self._row())
+        self.assertNotIn("any files already copied in place", self._row())
 
 if __name__ == "__main__":
     unittest.main()

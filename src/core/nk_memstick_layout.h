@@ -17,7 +17,7 @@
  *     .nakagawa-stick.owner       the title of the game that holds the lock, for STICK_IN_USE
  *     .nakagawa-claims/           which stick paths each game used
  *     <DISC_ID>/, <title ID>/, X???#####/, unidentified/
- *                                 the per-game sticks of v0.0.1 to v0.0.3, left in place
+ *                                 the per-game sticks of v0.0.1 to v0.0.4, left in place
  *
  * nk_memstick_layout_paths names every one of these, so the move, the launcher and the player
  * all build them here; nk_memstick_layout_is_reserved_name tells the move which entries of
@@ -42,7 +42,8 @@
  *   stick; "record" names the per-source record under .nakagawa-migration/), "pending" (not moved
  *   yet; "reason" is the named code), "left-by-choice" (the user chose to start without it),
  *   "changed-after-move" (an older player wrote to it after the move; "record" names the record
- *   of the move) or "not-a-slot" (not a game's save folder, left as it is). Slot names are unique
+ *   of the move; nk_memstick_mark_changed_after_move sets it, and sets "moved" back once no such
+ *   save is left to bring in) or "not-a-slot" (not a game's save folder, left as it is). Slot names are unique
  *   without ASCII case ("ulus99999" and "ULUS99999" are one folder on NTFS and APFS), and each is
  *   a name every platform can make: none of < > : " / \ | ? * or a control byte, no trailing dot
  *   or space, and no Windows device name (CON, PRN, AUX, NUL, COM1-9, LPT1-9, with or without an
@@ -277,7 +278,10 @@ void nk_memstick_save_plan_free(NkMemstickSavePlan *plan);
 /* Apply the group starting with first_unit. The caller holds the stick lock and
  * supplies its original plan. Validate its source fingerprints before copying.
  * The existing moving-record and no-active-stick guards still apply. Refuse
- * plans with unreadable sources until the controller resolves those sources. */
+ * plans with unreadable sources until the controller resolves those sources.
+ * PATH_TOO_LONG: a folder or file some version of the group would create, in its scratch
+ * copy or at Memory Stick.moving/<parent>/<name>/... or Kept copies/<slot>/<parent>/<name>/...,
+ * would pass the platform limit; no version of the group is written. */
 NkMemstickCollisionResult nk_memstick_replay_savedata(const char *saves_root,
                                                       const NkMemstickSavePlan *plan,
                                                       size_t first_unit);
@@ -293,7 +297,11 @@ NkMemstickCollisionResult nk_memstick_replay_savedata(const char *saves_root,
  * max_groups limits new work per call (0 means all remaining groups).
  * The caller holds the stick lock for both operations. COPIED means success.
  * Only a successful resume sets *complete, which covers this plan's scope.
- * The outer layout remains MOVING. Neither operation promotes the stick. */
+ * The outer layout remains MOVING. Neither operation promotes the stick.
+ * PATH_TOO_LONG from begin: a journal file, a source record or a folder or file of some
+ * unit's copy (as for nk_memstick_replay_savedata) would pass the platform limit; the
+ * journal is not written. nk_memstick_prepare_shared and nk_memstick_open_shared name it
+ * SAVES_NOT_MOVED: MIGRATION_PATH_TOO_LONG before writing the first layout record. */
 NkMemstickCollisionResult nk_memstick_savedata_move_begin(const char *saves_root,
                                                           const NkMemstickSavePlan *plan);
 NkMemstickCollisionResult nk_memstick_savedata_move_resume(const char *saves_root,
@@ -316,11 +324,53 @@ NkMemstickCollisionResult nk_memstick_savedata_bring_in_offer(const char *saves_
  * version. A retry verifies any output before completing a confirmed intent.
  * PATH_TOO_LONG (BRING_IN_PATH_TOO_LONG): a journal or output path of this unit,
  * such as Kept copies/<slot>/Bring In/<generation>/PSP/SAVEDATA/<save>/<file>, would
- * pass the platform limit; nothing is written. */
+ * pass the platform limit; nothing is written. The offer above reports the same code
+ * when the journal folder, the intent or the receipt path itself cannot be named (with a
+ * nine-character slot such as TEST00003, a saves folder of NK_MAX_PATH - 109 or longer where
+ * the host limit is NK_MAX_PATH; a longer slot, which the journal folder carries, moves the
+ * threshold in by its extra characters). */
 NkMemstickCollisionResult nk_memstick_savedata_bring_in(const char *saves_root,
                                                        const char *slot,
                                                        const NkMemstickPlanUnit *offer);
 const char *nk_memstick_bring_in_result_code(NkMemstickCollisionResult result);
+
+/* When the offered save and the shared stick's save of the same name were last written, in
+ * Unix seconds, so the Bring In question can say which is the later one (#4585). *stick_at is 0
+ * when the stick has no save of that name. Reads only. */
+NkMemstickCollisionResult nk_memstick_bring_in_times(const char *saves_root,
+                                                     const NkMemstickPlanUnit *offer,
+                                                     int64_t *offered_at, int64_t *stick_at);
+
+/* An old per-game folder that an older Nakagawa (v0.0.1 to v0.0.4, which still save there)
+ * wrote to after the first move (#4585). */
+typedef struct {
+    char slot[NK_MAX_PATH];
+    char name[NK_MAX_PATH]; /* the latest such save, PSP/SAVEDATA/<name> */
+    int64_t saved_at;       /* when it was last written, in Unix seconds */
+    size_t count;           /* how many such saves the folder holds */
+} NkMemstickChangedSource;
+
+/* Every folder of a READY layout whose status is "moved" or "changed-after-move" and that holds
+ * a save written after the move: a PSP/SAVEDATA folder the move did not copy (its bytes are in
+ * no unit of the frozen plan) and Bring In has not taken (no receipt), whose latest file is
+ * newer than the record of the move (the file the source's "record" names, which the move
+ * writes once). Other bytes with an older time, or a newer time on bytes the move copied, are
+ * not such a save. Reads only. COPIED with *out (free it) and *count set, possibly to none;
+ * LAYOUT_BLOCKED when there is no READY stick; any other result names what could not be read,
+ * with *out empty. *record_current, when given, says whether the record's statuses already
+ * match: false means nk_memstick_mark_changed_after_move would change it. */
+NkMemstickCollisionResult nk_memstick_find_changed_after_move(const char *saves_root,
+                                                              NkMemstickChangedSource **out,
+                                                              size_t *count,
+                                                              bool *record_current);
+/* Write the finding into the layout record, with the caller holding the stick lock: each
+ * "moved" or "changed-after-move" source is "changed-after-move" when `changed` lists its slot
+ * and "moved" otherwise, with its record kept. Nothing is written when no status changes, and
+ * no save is moved or deleted. NK_MEMSTICK_LAYOUT_INVALID when the stick is not READY. */
+NkMemstickLayoutResult nk_memstick_mark_changed_after_move(const char *saves_root,
+                                                           const NkMemstickChangedSource *changed,
+                                                           size_t count, char *err,
+                                                           size_t err_size);
 
 /* Open, finish or recover the full first migration with the stick lock held.
  * A missing immutable plan needs a complete legacy plan from the caller.

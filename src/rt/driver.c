@@ -24,6 +24,9 @@
 
 #define _CRT_SECURE_NO_WARNINGS
 #include "recomp.h"
+#ifdef SR_SDL3VK
+#include "gpu_sdl3vk/sdl3vk.h"
+#endif
 #include "../core/nk_shared_helpers.h"
 #include "debug.h"
 #include "title_config.h"
@@ -51,6 +54,8 @@ void sr_register_all(void);
 extern void sr_audio_pause_enter(void);
 extern void sr_audio_pause_leave(void);
 extern int sr_audio_pause_script_ready(void);
+extern int sr_audio_host_hold(void);
+extern int sr_audio_host_release(void);
 extern int sr_audio_init(void);
 /* Ace Mode's peak=limit (#2137): the host audio backend's true-peak limiter (audio_sdl3.c). */
 extern int sr_audio_set_true_peak_limiter(int on);
@@ -73,6 +78,8 @@ static SrPauseHost s_driver_pause_host = {
     .audio_leave = sr_audio_pause_leave,
     .script_ready = sr_audio_pause_script_ready,
     .busy_reason = gui_pause_busy_reason,
+    .audio_hold = sr_audio_host_hold,
+    .audio_release = sr_audio_host_release,
 };
 
 /* A scheduler run that ends without the guest ending it stops at the scheduler's next
@@ -974,6 +981,19 @@ have_image:;
         driver_run_teardown();
         return SR_HEADLESS_ACCEPTANCE_EXIT_PRESENTER_UNAVAILABLE;
     }
+    /* The display offers no picture mode the game window can show the game, its pause menu and
+     * its HUD in (#4545): gui_init named the stop, and no other window is taken in its place, so
+     * the run ends here, before the game's first instruction, with a failure status. */
+    if (gui_requested && gui_display_refused()) {
+        driver_run_teardown();
+        return driver_run_end(2, "the display offers no picture mode the game window can use");
+    }
+    /* No presenter could open the game window and the launch needs one (SR_WINDOW_REQUIRED,
+     * #5083): gui_init named the stop, so the run ends here too, before the game starts. */
+    if (gui_requested && gui_window_refused()) {
+        driver_run_teardown();
+        return driver_run_end(2, "no presenter could open the game window");
+    }
     /* An acceptance launch ends the scheduler once its requested frames were presented; a
      * quit or a finished GE capture ends it the same way, at a scheduler boundary. */
     if (use_sched) {
@@ -984,6 +1004,11 @@ have_image:;
         s_driver_pause_host.enter = gui_pause_enter;
         s_driver_pause_host.frame = gui_pause_frame;
         s_driver_pause_host.leave = gui_pause_leave;
+#ifdef SR_SDL3VK
+        s_driver_pause_host.backgrounded = sdl3vk_app_backgrounded;
+        s_driver_pause_host.drain = gui_pump;
+        s_driver_pause_host.take_away_periods = sdl3vk_take_away_periods;
+#endif
     }
     sr_sched_pause_host = &s_driver_pause_host;
 

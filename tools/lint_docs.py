@@ -426,6 +426,36 @@ def lint_readme(readme_path: pathlib.Path) -> list[str]:
     return errors
 
 
+# The packaged README also uses linked badges and a plain HTML image.
+_BADGE_LINK_RE = re.compile(r"(?<=\)\])\(\s*(<[^>]+>|[^)\s]+)")
+_HTML_LINK_RE = re.compile(r"""(?i)<[^>]*?\b(?:src|href)\s*=\s*["']([^"']+)["']""")
+
+
+def relocate_doc_links(text: str, prefix: str, *, keep_local: pathlib.Path | None = None) -> str:
+    """Point relative links into the bundled source, keeping any targets also staged beside the page."""
+    def link(match: re.Match[str]) -> str:
+        raw = match[1].strip("<>")
+        if raw.startswith("#") or raw.lower().startswith(EXTERNAL_LINK_PREFIXES):
+            return match[0]
+        target = unquote(raw.partition("#")[0])
+        if keep_local is not None and (keep_local / target).exists():
+            return match[0]
+        start = match.start(1) - match.start() + int(match[1].startswith("<"))
+        return match[0][:start] + prefix + "/" + match[0][start:]
+
+    lines = text.splitlines(keepends=True)
+    in_fence = False
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith(("```", "~~~")):
+            in_fence = not in_fence
+        elif not in_fence:
+            line = MARKDOWN_LINK_RE.sub(link, line)
+            line = MARKDOWN_REF_DEF_RE.sub(link, line)
+            line = _BADGE_LINK_RE.sub(link, line)
+            lines[i] = _HTML_LINK_RE.sub(link, line)
+    return "".join(lines)
+
+
 def lint_doc_links_and_topology(
     doc_path: pathlib.Path, repo_root: pathlib.Path = ROOT
 ) -> list[str]:
@@ -462,7 +492,8 @@ def lint_doc_links_and_topology(
                 )
         if in_fence:
             continue
-        destinations = [match.group(1) for match in MARKDOWN_LINK_RE.finditer(line)]
+        destinations = [match.group(1) for pattern in (MARKDOWN_LINK_RE, _BADGE_LINK_RE, _HTML_LINK_RE)
+                        for match in pattern.finditer(line)]
         ref_def = MARKDOWN_REF_DEF_RE.match(line)
         if ref_def:
             destinations.append(ref_def.group(1))
@@ -798,6 +829,27 @@ def lint_toolchain_baseline_marker(repo_root: pathlib.Path = ROOT) -> list[str]:
     return errors
 
 
+def lint_font_updater_limit(repo_root: pathlib.Path = ROOT) -> list[str]:
+    """The guide and the failure codes must state the newest updater the font reader takes (#5340)."""
+    header = repo_root / "src/core/nk_psp_psar_fonts.h"
+    if not header.is_file():
+        return []
+    limit = re.search(r'^#define NK_PSAR_FONT_LAST_VERSION "(\d\.\d\d)"$',
+                      header.read_text(encoding="utf-8"), re.M)
+    if limit is None:
+        return ["src/core/nk_psp_psar_fonts.h: NK_PSAR_FONT_LAST_VERSION is missing or malformed"]
+    want = f"updaters up to version {limit.group(1)}"
+    errors: list[str] = []
+    for rel, start, end in (("docs/SETUP.md", "\n### Your own firmware\n", "\n### "),
+                            ("docs/FAILURE_CODES.md", "\n| `PSAR_FONT_VERSION` |", "\n")):
+        doc = repo_root / rel
+        text = doc.read_text(encoding="utf-8") if doc.is_file() else ""
+        part = text.partition(start)[2].partition(end)[0]
+        if want not in " ".join(part.split()):
+            errors.append(f"{rel}: {start.strip()!r} must say '{want}', the font reader's limit")
+    return errors
+
+
 def _marked_capability_section(
     doc_text: str, doc_label: str
 ) -> tuple[list[str], int, list[str]]:
@@ -1042,6 +1094,7 @@ def run_all_doc_lints(repo_root: pathlib.Path = ROOT, skips: list[str] | None = 
         errors.extend(lint_hle_census_counts(md_file, repo_root, index_statuses))
     errors.extend(lint_titles_readme(repo_root))
     errors.extend(lint_toolchain_baseline_marker(repo_root))
+    errors.extend(lint_font_updater_limit(repo_root))
     errors.extend(lint_capability_disposition_table(repo_root))
     errors.extend(lint_docs_index_completeness(repo_root))
     errors.extend(lint_pages_url_case(repo_root, skips))

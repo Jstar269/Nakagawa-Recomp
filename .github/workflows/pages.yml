@@ -17,6 +17,7 @@ on:
       - docs/images/brand/og-card-2.png
       - docs/media/launcher-*
       - docs/media/hst-rally.mp4
+      - docs/media/hst-rally-poster.png
       - tools/test_site_mobile.py
       - .github/workflows/pages.yml
   pull_request:
@@ -25,6 +26,7 @@ on:
       - docs/images/brand/og-card-2.png
       - docs/media/launcher-*
       - docs/media/hst-rally.mp4
+      - docs/media/hst-rally-poster.png
       - tools/test_site_mobile.py
       - .github/workflows/pages.yml
   workflow_dispatch:
@@ -63,12 +65,12 @@ jobs:
           mkdir -p _site/images/brand _site/media
           cp docs/index.html _site/index.html
           cp docs/images/brand/og-card-2.png _site/images/brand/
-          cp docs/media/launcher-library.png docs/media/launcher-building.png docs/media/hst-rally.mp4 _site/media/
+          cp docs/media/launcher-library.png docs/media/launcher-building.png docs/media/hst-rally.mp4 docs/media/hst-rally-poster.png _site/media/
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
 
       - name: Check that every local reference resolves
         # Fail on a src, srcset or href (or an absolute link to the site itself) that names a local
@@ -83,15 +85,13 @@ jobs:
           python -m unittest -v tools.test_site_mobile.SiteStaticTests.test_every_local_reference_is_published
 
       - name: Install Playwright and its headless Chromium
-        # Exact CPython 3.15.2 / Ubuntu 26.04 x86_64 closure, hash-pinned. Playwright 1.64.1 lists
+        # Exact CPython 3.15 / Ubuntu 26.04 x86_64 closure, hash-pinned. Playwright 1.66.1 lists
         # ubuntu26.04-x64 as a supported host, so --with-deps installs the browser's system libraries.
         run: |
           set -euo pipefail
           cat > "$RUNNER_TEMP/site-test-requirements.txt" <<'LOCK'
-          playwright==1.64.1               --hash=sha256:577b8d88778c245cfbd145ae17cf53044f084b1b46c55c69081d4069d56057e2
+          playwright==1.66.1               --hash=sha256:e7914239af3b60589b8f6c19ee6fb04a9d65ee094d1be30e7e839f5e71440aa7
           greenlet==3.5.6               --hash=sha256:ccadce0130fd813ec86ebfe969a6c58b42acc1d0fe55a47525375b740e07b605
-          pyee==14.0.0               --hash=sha256:3ac2d3229a9677f7de2c33d7f52fe25b638a46b19c413fea2edc8c6d0a644e4d
-          typing_extensions==4.16.0               --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
           LOCK
           python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all:             -r "$RUNNER_TEMP/site-test-requirements.txt"
           python -m playwright install --with-deps --only-shell chromium
@@ -105,7 +105,7 @@ jobs:
         run: python -m unittest -v tools.test_site_mobile
 
       - name: Upload the Pages artifact
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: _site
 

@@ -254,10 +254,9 @@ def _normalize_asset_path(p: str) -> str:
     """Normalize a path for cross-folder comparison: lowercase, forward-slashed,
     and with the leading `disc0:`, `PSP_GAME/USRDIR` (and drive) prefixes stripped."""
     norm = p.lower().replace("\\", "/")
-    for prefix in ("disc0:/", "disc0:", "psp_game/usrdir/", "psp_game/usrdir"):
-        if norm.startswith(prefix):
-            norm = norm[len(prefix):]
-    return norm.lstrip("/")
+    # The SGD string scan splits at the colon, leaving a rooted path.
+    norm = norm.removeprefix("disc0:").lstrip("/")
+    return norm.removeprefix("psp_game/usrdir/").lstrip("/")
 
 
 def check_sgd_stream_links(sgd_path: str, local_files_lower: set, local_full_lower: set) -> tuple[bool, str]:
@@ -288,7 +287,7 @@ def check_sgd_stream_links(sgd_path: str, local_files_lower: set, local_full_low
                 norm = _normalize_asset_path(s_str)
                 if norm in local_full_lower:
                     continue
-                fn = os.path.basename(s_str)
+                fn = posixpath.basename(norm)
                 if fn in local_files_lower:
                     ambiguous.append(s_str)
                 else:

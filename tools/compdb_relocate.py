@@ -51,7 +51,7 @@ def _checked_root(root: str) -> str:
 def _rel(value: str, old_root: str) -> str:
     """Return ``value`` with a leading ``old_root`` made root-relative."""
     norm = _norm(value)
-    if norm == old_root:
+    if norm.rstrip("/") == old_root:
         return "."
     prefix = old_root + "/"
     if norm.startswith(prefix):

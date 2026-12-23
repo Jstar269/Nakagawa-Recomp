@@ -13,11 +13,16 @@
  *     keyvault rows the recipes below and the amctrl subset use;
  *   - ext/libkirk/amctrl.c (amctrl.prx reverse engineering by tpu, shipped
  *     in PPSSPP without its own notice): the loc_1CD4, loc_1CE4 and loc_1CF4
- *     constants the DRM BB MAC and cipher use for PSN UMD images (NPUMDIMG).
+ *     constants for PSN UMD images and PGD, and dnas_key1A90 for PGD flag 2.
+ * Added 2026-12-20 (#5126) from PPSSPP v2.0
+ * (30ac244e064748164c2ea4a135a597761aa1ab63), ext/libkirk/kirk_engine.c: kirk16_key
+ * and keyvault row 0x3A, which console-bound DRM BB (MAC and cipher type 2) needs with
+ * the user's own Fuse ID. No console value is in this file.
  * Modified for this project: written as C data in one table, recipes that
  * share a tag merged into one entry, and these entries left out (each named
  * in src/core/PROVENANCE.md):
- *   - every firmware container tag (updater, DATA.PSAR, Media Engine image,
+ *   - from the game tables, every firmware container tag (updater,
+ *     DATA.PSAR, Media Engine image,
  *     system menu index.dat): listed in nk_psp_firmware_tags only, so the
  *     boundary refuses them by name before any key lookup;
  *   - every flash0 firmware-module tag (the kernel families 0x4C94xxF0,
@@ -35,10 +40,10 @@
  *     from any other source are refused before any key lookup;
  *   - the type-3 DRM BB patch tag, the SPRX decrypt-mode pad and the KIRK
  *     command-2 results, which need the installing console's context;
- *   - every KIRK value no game recipe or the amctrl subset uses (curve 2,
- *     the signing key, the remaining keyvault rows), and amctrl's fixed-key
- *     tables (key_357C, key_363C, dnas_key1A90, dnas_key1AA0), which only
- *     PGD data needs (a later phase).
+ *   - from the game tables, every KIRK value no game recipe or the
+ *     amctrl subset uses (curve 2, the remaining keyvault rows), and amctrl's fixed-key
+ *     tables for sceNpDrmGetFixedKey (key_357C, key_363C) and PGD flag 1
+ *     (dnas_key1AA0), which the disc reader never selects.
  */
 
 #include "nk_psp_builtin_keys.h"
@@ -222,6 +227,11 @@ static const u32 g_key_GAMESHARE2xx[] = {
 static const u8 kirk1_key[] = {
     0x98, 0xC9, 0x40, 0x97, 0x5C, 0x1D, 0x10, 0xE8, 0x7F, 0xE6, 0x0E, 0xA3, 0xFD, 0x03, 0xA8, 0xBA,
 };
+/* KIRK's per-console key seed (kirk16_key, PPSSPP v2.0's kirk_engine.c): with the
+ * user's own Fuse ID it gives the key of KIRK commands 5 and 8 (#5126). */
+static const u8 kirk16_key[] = {
+    0x47, 0x5E, 0x09, 0xF4, 0xA2, 0x37, 0xDA, 0x9B, 0xEF, 0xFF, 0x3B, 0xC0, 0x77, 0x14, 0x3D, 0x8A,
+};
 static const u8 ec_p[] = {
     0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xFF,
     0xFF, 0xFF, 0xFF, 0xFF,
@@ -259,6 +269,10 @@ static const u8 keyvault_38[] = {
 };
 static const u8 keyvault_39[] = {
     0xC4, 0x3B, 0xB6, 0xD6, 0x53, 0xEE, 0x67, 0x49, 0x3E, 0xA9, 0x5F, 0xBC, 0x0C, 0xED, 0x6F, 0x8A,
+};
+/* Row 0x3A: the DRM BB MAC of type 2 (#5126, PPSSPP v2.0's kirk_engine.c). */
+static const u8 keyvault_3A[] = {
+    0x2C, 0xC3, 0xCF, 0x8C, 0x28, 0x78, 0xA5, 0xA6, 0x63, 0xE2, 0xAF, 0x2D, 0x71, 0x5E, 0x86, 0xBA,
 };
 static const u8 keyvault_40[] = {
     0x28, 0x24, 0xF9, 0x10, 0x1B, 0x8D, 0x0F, 0x7B, 0x6E, 0xB2, 0x63, 0xB5, 0xB5, 0x5B, 0x2E, 0xBB,
@@ -325,6 +339,10 @@ static const u8 keyvault_6A[] = {
 };
 
 /* DRM BB MAC and cipher constants (amctrl.c). */
+static const uint8_t dnas_key1A90[16] = {
+    0xed, 0xe2, 0x5d, 0x2d, 0xbb, 0xf8, 0x12, 0xe5,
+    0x3c, 0x5c, 0x59, 0x32, 0xfa, 0xe3, 0xe2, 0x43
+};
 static const u8 loc_1CD4[] = {
     0xE3, 0x50, 0xED, 0x1D, 0x91, 0x0A, 0x1F, 0xD0, 0x29, 0xBB, 0x1C, 0x3E, 0xF3, 0x40, 0x77, 0xFB,
 };
@@ -420,6 +438,7 @@ const size_t nk_psp_disc_library_tag_count =
 
 const NkPspBuiltinValue nk_psp_builtin_values[] = {
     {"kirk.cmd1.key", kirk1_key, sizeof(kirk1_key)},
+    {"kirk.cmd16.key", kirk16_key, sizeof(kirk16_key)},
     {"kirk.ecdsa.p", ec_p, sizeof(ec_p)},
     {"kirk.ecdsa.a", ec_a, sizeof(ec_a)},
     {"kirk.ecdsa.b1", ec_b1, sizeof(ec_b1)},
@@ -430,6 +449,7 @@ const NkPspBuiltinValue nk_psp_builtin_values[] = {
     {"kirk.ecdsa.py1", Py1, sizeof(Py1)},
     {"kirk.keyvault.56", keyvault_38, sizeof(keyvault_38)},
     {"kirk.keyvault.57", keyvault_39, sizeof(keyvault_39)},
+    {"kirk.keyvault.58", keyvault_3A, sizeof(keyvault_3A)},
     {"kirk.keyvault.64", keyvault_40, sizeof(keyvault_40)},
     {"kirk.keyvault.66", keyvault_42, sizeof(keyvault_42)},
     {"kirk.keyvault.67", keyvault_43, sizeof(keyvault_43)},
@@ -451,6 +471,7 @@ const NkPspBuiltinValue nk_psp_builtin_values[] = {
     {"kirk.keyvault.99", keyvault_63, sizeof(keyvault_63)},
     {"kirk.keyvault.103", keyvault_67, sizeof(keyvault_67)},
     {"kirk.keyvault.106", keyvault_6A, sizeof(keyvault_6A)},
+    {NK_PSP_PGD_DNAS_KEY, dnas_key1A90, sizeof(dnas_key1A90)},
     {"amctrl.loc_1CD4", loc_1CD4, sizeof(loc_1CD4)},
     {"amctrl.loc_1CE4", loc_1CE4, sizeof(loc_1CE4)},
     {"amctrl.loc_1CF4", loc_1CF4, sizeof(loc_1CF4)},
@@ -563,3 +584,28 @@ const NkPspFirmwareTag nk_psp_firmware_tags[] = {
 };
 const size_t nk_psp_firmware_tag_count =
     sizeof(nk_psp_firmware_tags) / sizeof(nk_psp_firmware_tags[0]);
+
+/* Experimental updater fonts only. PPSSPP 22ceb12c0afa96a801a48feb4f9f69bcbb986d19,
+ * Core/ELF/PrxDecrypter.cpp (raw PSAR words serialized little-endian) and
+ * ext/libkirk/kirk_engine.c (demangle row). Neither is a game KeyStore entry. */
+static const u8 psar_updater_key[] = {
+    0xDE, 0x57, 0xB7, 0x77, 0x17, 0xDD, 0x62, 0xEE, 0x7B, 0x78, 0x03, 0x5D,
+    0x44, 0x86, 0xCA, 0x59, 0x20, 0x8D, 0xF6, 0x93, 0x28, 0x93, 0x81, 0x21,
+    0x71, 0x4E, 0xA7, 0x86, 0xCA, 0x82, 0x24, 0x1B, 0x58, 0xAE, 0x74, 0x5F,
+    0x6C, 0x01, 0x8D, 0x56, 0x32, 0x88, 0x4D, 0x9A, 0x72, 0x43, 0xA2, 0x2E,
+    0x84, 0xF4, 0x0C, 0x82, 0xB9, 0x06, 0xFC, 0xFC, 0x6A, 0xFB, 0x5B, 0x8A,
+    0xD7, 0x9C, 0x9F, 0xBF, 0x01, 0x0D, 0x85, 0x15, 0xBA, 0x5F, 0xED, 0x39,
+    0x93, 0x83, 0xC3, 0x4C, 0xAF, 0xDE, 0x3A, 0xED, 0xBF, 0x68, 0xA7, 0x1A,
+    0x77, 0x8A, 0xBD, 0x89, 0x65, 0x41, 0x56, 0x46, 0xD9, 0xDB, 0x33, 0x73,
+    0x81, 0x6C, 0xE8, 0x62, 0x96, 0x9B, 0x29, 0x03, 0x5A, 0xAE, 0xAF, 0x73,
+    0x20, 0x53, 0xA0, 0x40, 0xE8, 0x4B, 0x66, 0x10, 0x99, 0x6A, 0xB7, 0xE5,
+    0x70, 0xDD, 0xE0, 0x29, 0x28, 0x24, 0x60, 0xEA, 0x30, 0xAE, 0x42, 0x20,
+    0x32, 0x8D, 0x6F, 0x94, 0x71, 0x5F, 0x9E, 0xA2, 0xD5, 0x7F, 0x0C, 0x7C,
+};
+static const u8 psar_demangle_key[] = {
+    0xE1, 0xC6, 0x5B, 0x22, 0x6B, 0xE1, 0xDA, 0x02, 0xBA, 0x18, 0xFA, 0x21,
+    0x34, 0x9E, 0xF9, 0x6D,
+};
+
+const uint8_t *nk_psar_updater_key(void) { return psar_updater_key; }
+const uint8_t *nk_psar_demangle_key(void) { return psar_demangle_key; }

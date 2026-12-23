@@ -33,8 +33,8 @@ every process it started is stopped when it ends, and it passes only with
 unittest's ``OK``.  A module past its limit is stopped and named, with the last
 test it started, and no further module starts; an interrupt or ``SIGTERM`` stops
 the running modules the same way.
-With ``CONTRIB_TEST_JOBS`` above 1 the modules run in that many parallel lanes
-planned from the measured weights (``plan_unit_batches``).  A module on the reviewed
+The modules run in up to ``CONTRIB_TEST_JOBS`` parallel lanes (``DEFAULT_UNIT_JOBS``
+when unset) planned from the measured weights (``plan_unit_batches``).  A module on the reviewed
 ``NARROWABLE_MODULES`` list, selected only for naming a changed ``src/`` or
 ``tests/native/`` file, leaves out the classes its review lets it drop that do not
 name it (``python_test_selection``; ``CONTRIB_WHOLE_MODULES=1`` runs it whole),
@@ -164,7 +164,7 @@ class StrictUnit:
 #: reports implicit declarations that the real build never sees.
 STRICT_C_UNITS: dict[str, StrictUnit] = {
     "tests/native/hle_thread_selftest.c": StrictUnit(
-        recipes=("hle-thread-selftest-build", "$(PSP_ORACLE_SMOKE_EXE)"),
+        recipes=("$(HLE_THREAD_SELFTEST_BIN)", "$(PSP_ORACLE_SMOKE_EXE)"),
         # SR_SDL3VK comes from $(CFLAGS): the harness includes sched.c, whose SDL3 host
         # services exist only in an SDL3 build (#3734), and it is one by design.
         defines=("SR_HLE_THREAD_SELFTEST", "SR_CORO_LIFECYCLE_TEST", "SR_SCHED_LIVENESS_TEST",
@@ -190,6 +190,12 @@ STRICT_C_UNITS: dict[str, StrictUnit] = {
     # player links it.
     "src/player/player_ui_test.c": StrictUnit(
         recipes=("$(PLAYER_UI_TEST_EXE)",),
+        defines=("NK_PLAYER_UI_REGRESSION_TEST",),
+    ),
+    # The package builder's test reaches a test-only hook that the header declares
+    # under the same define its build sets.
+    "tests/native/test_package_builder.c": StrictUnit(
+        recipes=("package-builder-test-bin",),
         defines=("NK_PLAYER_UI_REGRESSION_TEST",),
     ),
     # The RA bridge uses pinned player-only rcheevos headers. Those include roots come from
@@ -1000,12 +1006,15 @@ class NarrowableModule:
 
     ``document_drop`` is the same review for a change to prose documents only
     (``is_prose_document``): each class that may be left out of one, when its code names no
-    changed document, with its run-time reads and why none of them can see a prose document.
-    Every class it does not list runs for a document change, and a module with none runs whole."""
+    changed document, with its run-time reads and why they cannot see the reviewed pages.
+    Every class it does not list runs for a document change, and a module with none runs whole.
+    If the review covers just one page, set ``sole_document``. The review then applies only
+    when that page is the entire change, including files the module never names."""
 
     keep: dict[str, str]
     drop: dict[str, tuple[tuple[str, ...], str]]
     document_drop: Mapping[str, tuple[tuple[str, ...], str]] | None = None
+    sole_document: str | None = None
 
 
 #: The ``src/`` files a parse of the Makefile reads: ``CPU_STATE_ABI_HEADER``, whose bytes the
@@ -1024,9 +1033,9 @@ PROSE_ROOT_DOCUMENTS = frozenset({"AGENTS.md", "CONTRIBUTING.md", "README.md"})
 
 
 def is_prose_document(path: str) -> bool:
-    """True for a prose document (``PROSE_ROOT_DOCUMENTS`` or ``docs/*.md``): a page people read
-    that no build step, package step or Makefile parse reads.  ``TestNarrowableModuleReviews``
-    checks that the Makefile names none of them outside an error message, and that no package
+    """True for a prose document (``PROSE_ROOT_DOCUMENTS`` or ``docs/*.md``). The class reviews
+    account for indirect reads by tools such as the HLE manifest builder.
+    ``TestNarrowableModuleReviews`` checks that no Makefile input names one and that no package
     notice and no third-party file ``assets/third_party_components.json`` lists is one.  A
     ``document_drop`` class can be left out only of a change to these."""
     path = _normalise_repo_path(path)
@@ -1074,11 +1083,107 @@ _BUILD_TRUTH_DROP: dict[str, tuple[tuple[str, ...], str]] = {
         "a -n probe of the H.264 wrapper's compile commands; " + _MAKE_PROBES),
 }
 
+# A real package or bring-up run builds an HLE manifest, which reads the hardware
+# evidence page. These reviews cover only the setup guide, never that page.
+_SMOKE_PACKAGE_READS = (
+    ("enumerate", "imported:analyze", "imported:enhancement_package", "imported:test_build_truth",
+     "imported:test_import_name_safety", "imported:test_iso_parity", "imported:title_codegen_plan",
+     "parse", "process"),
+    "builds synthetic packages from the runtime, notices and HLE metadata; the setup guide "
+    "is mentioned in a docstring only, and Git status contributes only a dirty flag")
+_SMOKE_BRINGUP_READS = (
+    ("enumerate", "imported:hle_sources", "imported:import_fixtures", "imported:nk_cli",
+     "imported:test_import_name_safety", "imported:test_iso_parity", "imported:title_codegen_plan", "parse"),
+    "runs the analyzer and planner on synthetic discs and lists scratch outputs; the planner "
+    "reads HLE evidence, not setup instructions")
+_MANIFEST_READS = (
+    ("imported:hle_manifest", "imported:hle_registry_meta"),
+    "builds the live manifest from runtime sources, handler metadata and hardware evidence")
+_MANIFEST_PROOF_READS = (
+    ("imported:hle_manifest", "imported:hle_registry_meta", "imported:nid_name_proof", "parse"),
+    "checks the live registrations, NID corpus and hardware evidence against the runtime; "
+    "the reference to the agent rules is a comment")
+
+
 #: The only test modules whose classes are narrowed; every other module runs whole when
 #: selected.  Listing a module is a review of every class in it (``NarrowableModule``);
 #: ``TestNarrowableModuleReviews`` fails when a listed module gains a class or a dropped
 #: class gains a run-time read the review did not cover.
 NARROWABLE_MODULES: dict[str, NarrowableModule] = {
+    # Only the two comment-only edits reviewed in #4174. Keep every class for source changes.
+    "tools.test_production_smoke": NarrowableModule(
+        keep=dict.fromkeys((
+            "TestProductionSmoke", "TestExecutableName", "TestStagedRunFailClosed",
+            "TestProductionSmokePackage", "TestCodegenStageReuse", "TestSharedObjectCache", "TestFlightSmokeProjection",
+            "TestPresenterContract", "TestSanitizedBringup", "TestBringupCaptureRounds",
+            "TestBringupReportOpcodeNames", "TestProductStatusCopy", "DisplaySmokeFirstFrameSidecarTests",
+            "DisplaySmokeRecordingTests", "DisplaySmokeVramdumpCaptureTests",
+        ), "source changes run the complete production smoke module"),
+        drop={},
+        sole_document="docs/SETUP.md",
+        document_drop={
+            "TestProductionSmoke": (
+                ("enumerate", "imported:analyze", "imported:imports", "imported:makefile_text",
+                 "imported:prxload", "imported:test_import_name_safety", "parse", "process"),
+                "generates synthetic binaries, lists scratch chunks and checks Make and workflow files"),
+            "TestExecutableName": ((), "generates the synthetic fixture into scratch folders and mocks the spawn"),
+            "TestStagedRunFailClosed": (("process",), "stages synthetic executables and adjacent libraries"),
+            "TestProductionSmokePackage": _SMOKE_PACKAGE_READS,
+            "TestCodegenStageReuse": _SMOKE_PACKAGE_READS,
+            "TestSharedObjectCache": (
+                ("imported:title_codegen_plan", "process"), "preprocesses scratch C and header files"),
+            "TestFlightSmokeProjection": ((), "checks synthetic events, pixels and display generator code"),
+            "TestPresenterContract": (
+                ("enumerate", "imported:enhancement_package", "imported:makefile_text",
+                 "imported:test_flight_diff", "parse"),
+                "reads renderer sources, Make fragments, temporary logs and timing fixtures"),
+            "TestSanitizedBringup": _SMOKE_BRINGUP_READS,
+            "TestBringupCaptureRounds": _SMOKE_BRINGUP_READS,
+            "TestBringupReportOpcodeNames": (
+                ("imported:analyze", "imported:nk_cli", "parse"), "uses synthetic opcode and report data"),
+            "DisplaySmokeFirstFrameSidecarTests": (("parse",), "reads synthetic image sidecars"),
+            "DisplaySmokeRecordingTests": (("parse",), "uses temporary frames and a fake encoder"),
+            "DisplaySmokeVramdumpCaptureTests": (("parse",), "checks a mock capture and the runtime header"),
+        },
+    ),
+    "tools.test_hle_manifest": NarrowableModule(
+        keep=dict.fromkeys((
+            "LiveMemo", "LiveMemoTests", "ExtractionTests", "RegisteredNidTests", "SubsystemOwnershipTests",
+            "PowerRegistrationOwnershipTests", "RegistrationOwnerFileTests", "RegistrationSubsystemTests",
+            "LiveManifestTests", "FindingRuleTests", "MechanicalStubTests", "ControlledRefusalDiagnosticTests",
+            "MpegDirtyNotificationContractTests", "RegistrationScopeTests", "ConformanceJoinTests",
+            "EvidenceTierTests", "LiveEvidenceChainTests", "ProfileZeroImportGateTests", "ModuleBucketTests",
+            "TriageTests", "LiveTriageTests", "CensusTests", "_AnchorScanGuard", "EvidenceAnchorScanTests",
+        ), "source changes run the complete HLE manifest module"),
+        drop={},
+        sole_document="AGENTS.md",
+        # Keep all classes that resolve arbitrary evidence citations from the oracle manifest.
+        document_drop={
+            "LiveMemoTests": (
+                ("imported:hle_manifest", "imported:hle_registry_meta", "imported:hle_sources", "parse"),
+                "keys the memo on runtime C, hardware evidence, oracle JSON and module globals"),
+            "ExtractionTests": (("imported:hle_manifest",), "extracts registrations from supplied text"),
+            "RegisteredNidTests": (("imported:hle_manifest",), "extracts NIDs from the fixed C source list"),
+            "SubsystemOwnershipTests": _MANIFEST_READS,
+            "PowerRegistrationOwnershipTests": (("imported:hle_manifest",), "checks power handlers in C"),
+            "RegistrationOwnerFileTests": (
+                ("imported:hle_manifest", "process"), "checks C ownership and temporary Git fixtures"),
+            "RegistrationSubsystemTests": _MANIFEST_READS,
+            "LiveManifestTests": _MANIFEST_PROOF_READS,
+            "FindingRuleTests": _MANIFEST_READS,
+            "MechanicalStubTests": _MANIFEST_PROOF_READS,
+            "ControlledRefusalDiagnosticTests": (("imported:hle_manifest",), "checks joined runtime C"),
+            "MpegDirtyNotificationContractTests": ((), "reads the decoder sources and runtime header"),
+            "RegistrationScopeTests": (("imported:hle_manifest",), "resolves synthetic registration strings"),
+            "ConformanceJoinTests": (("imported:hle_manifest",), "joins synthetic text and HLE selftest C"),
+            "ModuleBucketTests": (("imported:hle_manifest",), "groups literal module names"),
+            "TriageTests": (("imported:hle_manifest",), "scores synthetic entries without resolving citations"),
+            "CensusTests": (
+                ("imported:hle_manifest", "imported:hle_registry_meta", "parse"),
+                "compares generated census data with the HLE inventory page and temporary outputs"),
+            "EvidenceAnchorScanTests": (("imported:hle_manifest",), "scans only scratch Python and Make files"),
+        },
+    ),
     # Reviewed against the per-class times of one local run of the whole module (1114 s): the
     # eight dropped classes took 769 s of it.
     "tools.test_build_truth": NarrowableModule(
@@ -1132,6 +1237,7 @@ NARROWABLE_MODULES: dict[str, NarrowableModule] = {
             "TestSourceMediaIdentity": "calls nk_cli (not reviewed; seconds)",
             "TestPackageDiskSpace": "calls nk_cli (not reviewed; seconds)",
             "TestBuildFailureDiagnosis": "fakes a failed build (not reviewed; seconds)",
+            "TestShownWindowEvidence": "reads synthetic present events and frame files (not reviewed; seconds)",
             "TestRuntimeDllStaging": "stages runtime DLLs (not reviewed; seconds)",
             "TestRuntimeManifest": "parses runtime manifests (not reviewed; seconds)",
             "TestPackageBuilderPythonProbe": "compiles the package builder's Python probe (not reviewed; "
@@ -1695,6 +1801,194 @@ def _source_tests_for_paths(paths: list[str], root: Path | None = None) -> set[s
     return set(_source_test_classes(paths, root))
 
 
+#: An import statement at the start of a line, in any block: ``import a.b as c, d`` or
+#: ``from .a import b, c`` (a parenthesised name list may span lines).  A line of a string that
+#: reads like an import can only add a module, never hide one.
+_IMPORT_STATEMENT = re.compile(
+    r"^[ \t]*(?:from[ \t]+(\.*[\w.]*)[ \t]+import[ \t]+(\([^)]*\)|[^\n#;]+)|import[ \t]+([^\n#;]+))", re.M)
+
+
+def _imported_names(text: str) -> list[tuple[str, list[str]]]:
+    """``(module, names)`` for each import in *text*: ``("", ["a.b", "d"])`` for ``import a.b as c, d``
+    and ``(".a", ["b", "c"])`` for ``from .a import b, c``."""
+
+    def names(listing: str) -> list[str]:
+        cleaned = listing.replace("(", " ").replace(")", " ").replace("\\", " ")
+        return [item.split()[0] for item in cleaned.split(",") if item.split()]
+
+    found: list[tuple[str, list[str]]] = []
+    for match in _IMPORT_STATEMENT.finditer(text):
+        source, listing, plain = match.groups()
+        found.append((source, names(listing)) if plain is None else ("", names(plain)))
+    return found
+
+
+def _import_targets(tools_dir: Path, module_path: Path, text: str) -> set[str]:
+    """The ``tools/`` Python files *module_path* imports, as strings: ``import x``, ``import pkg.mod``,
+    ``from x import y``, ``from pkg import mod`` (a submodule), ``from tools import x`` and the
+    relative imports of a package module.  A name that is not a file under *tools_dir* is left out."""
+
+    def candidates(parts: list[str], base: Path) -> list[Path]:
+        if parts and parts[0] == "tools" and base == tools_dir:
+            parts = parts[1:]
+        if not parts or not all(part.isidentifier() for part in parts):
+            return []
+        stem = base.joinpath(*parts)
+        return [stem.with_name(stem.name + ".py"), stem / "__init__.py"]
+
+    found: set[Path] = set()
+    for source, listed in _imported_names(text):
+        if not source:
+            for name in listed:
+                found.update(candidates(name.split("."), tools_dir))
+            continue
+        level = len(source) - len(source.lstrip("."))
+        base = tools_dir
+        if level:
+            base = module_path.parent
+            for _ in range(level - 1):
+                base = base.parent
+        parts = [part for part in source[level:].split(".") if part]
+        found.update(candidates(parts, base))
+        for name in listed:
+            found.update(candidates([*parts, name], base))
+    own = str(module_path)
+    return {str(path) for path in found if str(path) != own and path.is_file()}
+
+
+@lru_cache(maxsize=4096)
+def _helper_text(path: str) -> str:
+    try:
+        return Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+@lru_cache(maxsize=4)
+def _imported_helpers(root: Path) -> dict[str, frozenset[str]]:
+    """For each ``tools/test_*.py`` module, the ``tools/`` Python files it imports, directly or
+    through another such file (#4071): ``test_native_gate_stub_link`` links the driver through
+    ``codegen_gate``, and ``test_insn_trace`` reaches it through ``psp_oracle.insn_trace``, so the
+    sources ``codegen_gate`` compiles are read by both though neither names them."""
+
+    tools_dir = root / "tools"
+    edges: dict[str, set[str]] = {}
+
+    def imports_of(path: str) -> set[str]:
+        if path not in edges:
+            edges[path] = _import_targets(tools_dir, Path(path), _helper_text(path))
+        return edges[path]
+
+    closures: dict[str, frozenset[str]] = {}
+    for module_name, module_path, _text in _test_module_texts(root):
+        own = str(module_path)
+        seen: set[str] = set()
+        pending = list(imports_of(own))
+        while pending:
+            helper = pending.pop()
+            if helper in seen or helper == own:
+                continue
+            seen.add(helper)
+            pending.extend(imports_of(helper))
+        closures[module_name] = frozenset(seen)
+    return closures
+
+
+def _helper_source_tests(targets: set[str], root: Path) -> set[str]:
+    """The test modules whose imported ``tools/`` helpers (``_imported_helpers``) reference a
+    changed ``src/`` or ``tests/native/`` file in *targets*, read as ``_module_source_paths``
+    reads a test module.  A helper can serve any class, so such a module runs whole."""
+
+    helpers_by_module = _imported_helpers(root)
+    names = {PurePosixPath(target).name for target in targets}
+    # Each helper is read once per call, not once per module that imports it, and parsed only
+    # when it names a changed file's name.
+    matching = {
+        helper for helper in _all_helpers(root)
+        if any(name in _helper_text(helper) for name in names) and _helper_source_paths(root, helper) & targets
+    }
+    return {
+        module_name for module_name, helpers in helpers_by_module.items()
+        if module_name not in SOURCE_TEST_EXCLUSIONS and helpers & matching
+    }
+
+
+@lru_cache(maxsize=4)
+def _all_helpers(root: Path) -> tuple[str, ...]:
+    """Every ``tools/`` file some test module imports (``_imported_helpers``), in a stable order."""
+
+    return tuple(sorted(set().union(*_imported_helpers(root).values())))
+
+
+@lru_cache(maxsize=4096)
+def _helper_source_paths(root: Path, helper: str) -> frozenset[str]:
+    """The ``src/`` and ``tests/native/`` files *helper* references, read as
+    ``_module_source_paths`` reads a test module."""
+
+    try:
+        return _module_source_paths(root, Path(helper), _helper_text(helper))
+    except (SyntaxError, ValueError):
+        return frozenset()
+
+
+#: The C sources and headers under ``tools/`` (``tools/gate_stub.c``) that tools compile.
+_TOOLS_C_SUFFIXES = (".c", ".h", ".inc")
+
+
+def _tools_source_tests_for_paths(paths: list[str], root: Path | None = None) -> set[str]:
+    """Select the test modules that compile a changed C file under ``tools/`` (#4071).
+
+    ``tools/gate_stub.c`` is linked into the gate's driver by ``codegen_gate``
+    (``os.path.join(ROOT, "tools", "gate_stub.c")``), so a change to it must run the modules that
+    link that driver.  A module is selected when a quoted string in it, or in a ``tools/`` file it
+    imports (``_imported_helpers``), is the changed file's name or ends with ``/`` and that name.
+    The source exclusions hold here too."""
+
+    active_root = ROOT if root is None else root
+    names = {
+        PurePosixPath(path).name for path in (_normalise_repo_path(raw) for raw in paths)
+        if path.startswith("tools/") and path.endswith(_TOOLS_C_SUFFIXES)
+    }
+    if not names:
+        return set()
+    quoted = re.compile(r"[\"'](?:[^\"'\n]*[/\\])?(?:" + "|".join(sorted(map(re.escape, names))) + r")[\"']")
+    helpers = _imported_helpers(active_root)
+    selected: set[str] = set()
+    for module_name, _module_path, text in _test_module_texts(active_root):
+        if module_name in SOURCE_TEST_EXCLUSIONS:
+            continue
+        if quoted.search(text) or any(quoted.search(_helper_text(path))
+                                      for path in sorted(helpers.get(module_name, ()))):
+            selected.add(module_name)
+    return selected
+
+
+#: The module that checks this file's registries of test modules (``NARROWABLE_MODULES``,
+#: ``TREE_READER_TESTS``, ``TREE_READER_HOSTED_ONLY``, ``SOURCE_TEST_EXCLUSIONS`` and the
+#: rest) against the test modules they name.
+REGISTRY_TEST = "tools.test_contrib_check"
+
+
+def _registry_tests_for_paths(paths: list[str], root: Path | None = None) -> set[str]:
+    """Select ``REGISTRY_TEST`` when a changed ``tools/test_*.py`` module is one this file names
+    (#4443): a class added to a module ``NARROWABLE_MODULES`` reviews fails the check that every
+    class of a listed module is reviewed, which only ``REGISTRY_TEST`` runs."""
+
+    active_root = ROOT if root is None else root
+    try:
+        registry = (active_root / "tools" / "contrib_check.py").read_text(encoding="utf-8")
+    except OSError:
+        return set()
+    for raw in paths:
+        path = _normalise_repo_path(raw)
+        name = PurePosixPath(path).name
+        if not (path == f"tools/{name}" and name.startswith("test_") and name.endswith(".py")):
+            continue
+        if re.search(r"[\"']tools\." + re.escape(name[:-3]) + r"[\"'.]", registry):
+            return {REGISTRY_TEST}
+    return set()
+
+
 def _source_test_classes(paths: list[str], root: Path | None = None) -> dict[str, tuple[str, ...] | None]:
     """The modules ``_source_tests_for_paths`` selects, each with the classes that must run
     (``_narrowed_classes``), or ``None`` for the whole module."""
@@ -1708,8 +2002,13 @@ def _source_test_classes(paths: list[str], root: Path | None = None) -> dict[str
         return {}
     basenames = {PurePosixPath(path).name for path in targets}
     modules: dict[str, tuple[str, ...] | None] = {}
+    # A module whose imported helpers read a changed source runs whole (#4071).
+    through_helpers = _helper_source_tests(targets, active_root)
     for module_name, module_path, text in _test_module_texts(active_root):
         if module_name in SOURCE_TEST_EXCLUSIONS:
+            continue
+        if module_name in through_helpers:
+            modules[module_name] = None
             continue
         if not any(name in text for name in basenames):
             continue
@@ -1843,6 +2142,7 @@ def _document_test_classes(paths: list[str], root: Path | None = None) -> dict[s
     (``is_prose_document``) and its review lists classes under ``document_drop``
     (``_narrowed_classes`` over the names its code spells, ``_module_document_scopes``).  The
     selection of modules itself is unchanged: the file name anywhere in the module's text.
+    A ``sole_document`` review also requires that no other file changed.
 
     A page never widens what a source change may leave out: when the change also touches a file
     under ``SOURCE_TEST_ROOTS``, a ``document_drop`` class is left out only if the source review
@@ -1868,6 +2168,13 @@ def _document_test_classes(paths: list[str], root: Path | None = None) -> dict[s
         if not named:
             continue
         if not all(is_prose_document(path) for path in documents if PurePosixPath(path).name in named):
+            modules[module_name] = None
+            continue
+        # An imported helper can open a second file never named here. Compare the entire
+        # change, not just the pages found in this module (#4174).
+        review = NARROWABLE_MODULES.get(module_name)
+        if review and review.sole_document is not None and any(
+                _normalise_repo_path(path) != review.sole_document for path in paths):
             modules[module_name] = None
             continue
         droppable = _document_droppable_classes(module_name, module_path, text)
@@ -1972,6 +2279,8 @@ def _python_test_modules_without_sources(paths: list[str], *, documents: bool = 
             modules.add(f"tools.test_{name[:-3]}")
     modules.update(_tree_reader_tests_for_paths(paths))
     modules.update(_tools_data_tests_for_paths(paths, ROOT))
+    modules.update(_tools_source_tests_for_paths(paths, ROOT))
+    modules.update(_registry_tests_for_paths(paths, ROOT))
     if documents:
         modules.update(_doc_reader_tests_for_paths(paths, ROOT))
     return sorted(modules)
@@ -1985,7 +2294,7 @@ def hosted_tree_readers(paths: list[str], modules: list[str]) -> list[str]:
     return sorted(set(TREE_READER_HOSTED_ONLY) - set(modules))
 
 
-def _run(label: str, command: list[str], *, timeout: int) -> Gate:
+def _run(label: str, command: list[str], *, timeout: int, expected_banner: str = "") -> Gate:
     try:
         result = subprocess.run(
             command, cwd=ROOT, capture_output=True, text=True, timeout=timeout,
@@ -1995,6 +2304,9 @@ def _run(label: str, command: list[str], *, timeout: int) -> Gate:
     except subprocess.TimeoutExpired:
         return Gate(label, FAIL, f"timed out after {timeout}s: {' '.join(command)}")
     if result.returncode == 0:
+        if expected_banner and not result.stdout.startswith(expected_banner + " "):
+            first = result.stdout.partition("\n")[0] or "no version reported"
+            return Gate(label, FAIL, f"expected {expected_banner}, got {first}")
         return Gate(label, PASS)
     text = (result.stdout + result.stderr).strip()
     output = text.splitlines()
@@ -2039,6 +2351,14 @@ def _unittest_failure_notes(stderr: str) -> list[str]:
 #: The time limit of one test module's process never falls below this.  It counts from that module's
 #: own start, never from the start of the step, so the modules before it do not spend it.
 UNIT_MIN_TIMEOUT = 1800
+#: A module whose local work is far larger than its hosted weight gets its own floor, which replaces
+#: ``UNIT_MIN_TIMEOUT`` for it (never lowers a limit).  The weights are hosted measurements, and the
+#: hosted Linux shards skip most of ``tools.test_player_package_route`` (no toolchain), so its weight
+#: is 2.2 s; on a Windows workstation the module builds the native player and launches real titles.
+#: Measured there, through the build lock under load: 2449 s (#3610, 82 tests) before the class
+#: seeded its builds (#4093), and 1475 s inside ``contrib-check`` and 1935 s on its own after it (#4093,
+#: 109 tests).  3600 s is about 1.9 times the slowest of those and still names a hang (#3610).
+UNIT_MODULE_MIN_TIMEOUT: dict[str, int] = {"tools.test_player_package_route": 3600}
 #: Local seconds allowed per measured hosted second (``tools/ci_test_weights.json``).  Those weights
 #: were taken under coverage on hosted runners.  A Windows workstation ran 31 selected modules in one
 #: process in 2.7 times their weight; in four parallel processes, on a machine other sessions were
@@ -2046,10 +2366,11 @@ UNIT_MIN_TIMEOUT = 1800
 UNIT_TIMEOUT_PER_MEASURED_SECOND = 6
 #: Measured seconds of work that justify one more parallel lane of test processes.
 UNIT_SECONDS_PER_PROCESS = 300
-#: Environment variable that sets the parallel lanes.  The default is one: the modules
-#: share one checkout and the workstation's RAM lock grants one slot, and two parallel runs of the
-#: #2981 selection each failed a different test that passes alone.
+#: Environment variable that sets the parallel lanes.
 UNIT_JOBS_ENV = "CONTRIB_TEST_JOBS"
+#: The parallel lanes when ``CONTRIB_TEST_JOBS`` is unset (the maintainer's choice in #3928).  The
+#: lanes share one checkout, so the modules that edit tracked files still run alone afterwards.
+DEFAULT_UNIT_JOBS = 2
 #: Seconds a stopped test process gets to exit before the gate reports it as still running.
 UNIT_STOP_SECONDS = 30
 
@@ -2074,8 +2395,9 @@ class ModuleRun:
     gate: Gate
 
 
-def _unit_timeout(planned_seconds: float) -> int:
-    return max(UNIT_MIN_TIMEOUT, math.ceil(UNIT_TIMEOUT_PER_MEASURED_SECOND * planned_seconds))
+def _unit_timeout(planned_seconds: float, module: str = "") -> int:
+    floor = max(UNIT_MIN_TIMEOUT, UNIT_MODULE_MIN_TIMEOUT.get(module, 0))
+    return max(floor, math.ceil(UNIT_TIMEOUT_PER_MEASURED_SECOND * planned_seconds))
 
 
 def _unit_jobs() -> int:
@@ -2088,7 +2410,7 @@ def _unit_jobs() -> int:
         if jobs < 1:
             raise ValueError(f"{UNIT_JOBS_ENV} must be a positive integer, got {raw!r}")
         return jobs
-    return 1
+    return DEFAULT_UNIT_JOBS
 
 
 def _module_weight(module: str, data: ci_test_shards.WeightData) -> float:
@@ -2115,7 +2437,7 @@ def plan_unit_batches(modules: list[str], data: ci_test_shards.WeightData, jobs:
     Every module runs in a process of its own, with a time limit scaled to its own measured work.
     """
     def batch(group: list[str]) -> UnitBatch:
-        return UnitBatch(tuple(group), tuple(_unit_timeout(_module_weight(module, data)) for module in group))
+        return UnitBatch(tuple(group), tuple(_unit_timeout(_module_weight(module, data), module) for module in group))
 
     exclusive_names = frozenset().union(*data.separate) if data.separate else frozenset()
     exclusive = [module for module in modules if module.rsplit(".", 1)[-1] in exclusive_names]
@@ -2566,11 +2888,23 @@ def markdown_gate(paths: list[str]) -> Gate:
     npx = find_tool("npx")
     if npx is None:
         return Gate("markdownlint", SKIP, "npx is not installed")
-    return _run(
+    # Share the hosted pin without running workflow text or fetching a missing package.
+    try:
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        return Gate("markdownlint", FAIL, f"cannot read ci.yml: {exc}")
+    pins = re.findall(r"^[ \t]+run: npx --yes (markdownlint-cli2@[0-9]+\.[0-9]+\.[0-9]+)[ \t]*$",
+                      workflow, re.MULTILINE)
+    if len(pins) != 1:
+        return Gate("markdownlint", FAIL, "expected one exact markdownlint-cli2 pin in ci.yml")
+    gate = _run(
         "markdownlint",
-        [npx, "--no-install", "markdownlint-cli2", "--no-globs", *markdown],
-        timeout=600,
+        [npx, "--offline", "--no-install", pins[0], "--no-globs", *markdown],
+        timeout=600, expected_banner=pins[0].replace("@", " v"),
     )
+    if gate.status == FAIL and "ENOTCACHED" in gate.output:
+        gate.detail = f"run npx --yes {pins[0]} once to populate the offline cache. {gate.detail}"
+    return gate
 
 
 def build_locations() -> dict[str, str]:
@@ -2855,11 +3189,12 @@ DEFAULT_HEAVY_JOBS = 3
 
 
 def _unit_lanes(modules: list[str]) -> int:
-    """The most test-module processes the Python step runs at once (``CONTRIB_TEST_JOBS``)."""
+    """Reserve only the lanes the weighted planner will run concurrently."""
     try:
-        return max(1, min(_unit_jobs(), len(modules)))
-    except ValueError:
-        return 1  # the Python step reports the bad value itself
+        parallel, alone = plan_unit_batches(modules, ci_test_shards.load_weight_data(), _unit_jobs())
+        return max(len(parallel), len(alone))
+    except (ci_test_shards.ShardDataError, ValueError):
+        return 1  # unit_gate reports the planning error
 
 
 def _gate_jobs(busy: int) -> int:

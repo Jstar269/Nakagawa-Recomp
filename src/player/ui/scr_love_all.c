@@ -105,6 +105,7 @@ PlayerUiAction player_ui_screen_love_all(NkUi *ui, const PlayerUiLoveAllModel *m
     layout.padding_top = NK_UI_SPACE_6;
     layout.padding_left = layout.padding_right = NK_UI_GUTTER;
     layout.scroll = SCR_PAGE_BODY_SCROLLS;
+    layout.scroll_bar = SCR_PAGE_BODY_SCROLLS;
     if (nk_ui_begin_container(ui, LOVE_ID_LIST, &layout, NULL)) {
         float column = width - 2.0f * NK_UI_GUTTER;
         if (column > 760.0f) column = 760.0f;
@@ -133,8 +134,9 @@ PlayerUiAction player_ui_screen_love_all(NkUi *ui, const PlayerUiLoveAllModel *m
             nk_ui_text_role(ui, LOVE_ID_THANKS,
                             NK_UI_STR(LOVE_ALL_THANKS),
                             NK_UI_TYPE_BODY, theme->muted);
+            /* Paper, not muted: it keeps its margin over the brightest wave in every theme. */
             nk_ui_text_role(ui, LOVE_ID_TAIL, NK_UI_STR(LOVE_ALL_CREDITS_FILES),
-                            NK_UI_TYPE_FOOTNOTE, theme->dim);
+                            NK_UI_TYPE_FOOTNOTE, theme->paper);
             {
                 NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), 0.0f);
                 row.padding_top = NK_UI_SPACE_4;

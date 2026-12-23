@@ -192,6 +192,22 @@ class ShippedTableTest(unittest.TestCase):
 
 
 class HeaderParsingTest(unittest.TestCase):
+    def test_parse_header_skips_commented_rows_and_keeps_live_neighbors(self) -> None:
+        header = r"""
+            {0x00000001u, "First"}, // {0x00000002u, "LineComment"},
+            /* Disabled rows:
+               {0x00000003u, "BlockComment"},
+            */ {0x00000004u, /* label */ "Second"},
+            // Continued comment \
+            {0x00000005u, "StillCommented"},
+            {0x0000/**/0006u, "SplitToken"},
+        """
+        self.assertEqual(proof.parse_header(header), [(1, "First"), (4, "Second")])
+
+    def test_parse_header_keeps_comment_markers_in_strings(self) -> None:
+        pairs = [(1, "Name//Suffix"), (2, "Name/*Suffix*/")]
+        self.assertEqual(proof.parse_header(make_header(pairs)), pairs)
+
     def test_parse_header_preserves_valid_rows_in_source_order(self) -> None:
         """Callers get table order even when hex case and C whitespace vary."""
         header = '    { 0x000000ABu,\t"SyntheticFirst" },\n{0x000000cdu , "SyntheticSecond"},\n'

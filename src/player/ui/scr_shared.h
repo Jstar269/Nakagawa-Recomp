@@ -66,6 +66,8 @@ static inline const char *safe_text(const char *text, const char *fallback) {
    that fits leaves nothing to scroll, so the page looks and behaves as before. */
 #define SCR_PAGE_BODY_SCROLLS true
 
+PlayerUiAction player_ui_news_card(NkUi *ui, const PlayerUiAboutModel *model, float width);
+
 /* An outcome line's colour: only a warning is amber, and only a failure red. */
 static inline uint32_t note_rgba(const NkUiTheme *theme, PlayerUiNoteKind kind) {
     switch (kind) {
@@ -85,6 +87,7 @@ static inline uint32_t note_rgba(const NkUiTheme *theme, PlayerUiNoteKind kind) 
 #define FLOW_ID_EYEBROW FLOW_ID(0x000022u)
 #define FLOW_ID_TITLE FLOW_ID(0x000023u)
 #define FLOW_ID_LEAD FLOW_ID(0x000024u)
+#define FLOW_ID_BUILD_CONTENT FLOW_ID(0x000025u)
 #define FLOW_ID_STAGES FLOW_ID(0x000030u)
 #define FLOW_ID_STAGES_SPAN 0x10u
 #define FLOW_ID_STAGE_LABELS FLOW_ID(0x000130u)
@@ -97,6 +100,7 @@ static inline uint32_t note_rgba(const NkUiTheme *theme, PlayerUiNoteKind kind) 
 #define FLOW_ID_NOTICE FLOW_ID(0x000044u)
 #define FLOW_ID_SPEED FLOW_ID(0x000045u)          /* the build card's Build speed line */
 #define FLOW_ID_QUEUE_LINE FLOW_ID(0x000046u)  /* the build card's build queue line */
+#define FLOW_ID_COMPILED FLOW_ID(0x000047u)    /* a built card's line in place of the log */
 #define FLOW_ID_LOG FLOW_ID(0x000050u)
 #define FLOW_ID_LOG_SPAN 0x10u
 #define FLOW_ID_ROWS FLOW_ID(0x000060u)
@@ -143,17 +147,16 @@ typedef struct {
 typedef struct {
     float cell;
     bool stacked;
+    NkUiId down; /* 0, or the control a down move from the row's button lands on, for a page
+                    whose rows scroll in a box: the nearest control down the screen can be a
+                    button under the box, past rows the box has clipped away */
 } WizardColumn;
 
-/* The online options are not built yet, so the wizard and Settings say so in one
-   line where the Online mode switch and its News and Reports buttons were (#2007).
-   The stored online_mode setting is unchanged; docs/ONLINE_FEATURES.md has the plan. */
-#define SCR_ONLINE_NOT_BUILT_LINE NK_UI_STR(SHARED_ONLINE_NOT_BUILT)
+/* The wizard and Settings show this one line, telling the user to turn on online features in
+   Settings (#2007). There is no Online mode switch (#4834); each feature has its own. */
+#define SCR_ONLINE_OFF_UNTIL_ON_LINE NK_UI_STR(SHARED_ONLINE_OFF_UNTIL_ON)
 /* The Nickname row in Settings (#2197): its button opens the nickname editor. */
 #define SCR_NICKNAME_SENTENCE NK_UI_STR(SHARED_NICKNAME_DESCRIPTION)
-/* A user whose stored online_mode is On still gets the switch, with what it does now, so
-   they can turn it off. Nobody else sees it (#2007). */
-#define SCR_ONLINE_STORED_ON_SENTENCE NK_UI_STR(SHARED_ONLINE_STORED_ON)
 /* Discord status (#2259) on Settings > Online and developer. */
 #define SCR_DISCORD_SENTENCE NK_UI_STR(SHARED_DISCORD_DESCRIPTION)
 /* RetroAchievements (#1316) on Settings > Online and developer: the switch, the reason it is
@@ -186,6 +189,7 @@ typedef struct {
 #define SCR_ONLINE_PLAY_RELAY_ONLY_CAPTION NK_UI_STR(SHARED_ONLINE_PLAY_RELAY_ONLY)
 
 /* Frame and box helpers (scr_flow.c). */
+PlayerUiAction scr_cancel_job(NkUi *ui, float width, float height, bool download);
 float scr_flow_begin(NkUi *ui, float width, float height, float card_width);
 void scr_flow_end(NkUi *ui, const char *hint, const NkUiPromptItem *prompts, size_t count);
 void scr_flow_eyebrow(NkUi *ui, const char *marker, const char *text, uint32_t rgba);
@@ -208,6 +212,6 @@ bool scr_wizard_value_state(NkUi *ui, NkUiId id, NkUiId text_id, const char *nam
                             float width, const WizardColumn *column);
 bool scr_wizard_switch(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
                        const char *sentence, bool on, float width, const WizardColumn *column);
-WizardColumn scr_online_developer_column(NkUi *ui, bool online_on, bool developer, float width);
+WizardColumn scr_online_developer_column(NkUi *ui, bool developer, float width);
 
 #endif /* NK_PLAYER_UI_SCR_SHARED_H */

@@ -26,7 +26,7 @@ struct NkUiTheme {
     uint32_t accent_pressed; /* #4F86DC pressed primary button */
     uint32_t ready;          /* #2DD4BF Ready; never the accent */
     uint32_t warning;        /* #DBB024 needs setup */
-    uint32_t info;           /* #C29AF4 experimental, untested (violet, apart from the accent) */
+    uint32_t info;           /* #C29AF4 experimental (violet, apart from the accent) */
     uint32_t error;          /* #FF7B72 unsupported, failed, remove */
     uint32_t muted;          /* #9AA4B2 secondary text (7.6:1 on the page) */
     uint32_t focus;          /* #6B9FF0 focus ring */
@@ -43,7 +43,8 @@ struct NkUiTheme {
     uint32_t accent_hover;   /* #8FB8F2 primary button under the pointer (the site's --mark) */
     uint32_t selected_neutral_edge; /* #6B7684 edge of a current value marked without the
                                        accent: a selected Off, the library's value (4.2:1 on
-                                       the page, 3.5:1 on its own box) */
+                                       the page, 3.5:1 on its own box); a page's scroll bar
+                                       thumb (3.4:1 on its line track) */
     uint32_t selected_neutral_edge_dimmed; /* #576270 that edge on a dimmed row, a step
                                               weaker so the row reads as dimmed (3.1:1 on
                                               the page) */

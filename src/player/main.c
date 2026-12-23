@@ -28,6 +28,7 @@
 #include "iso_reader.h"
 #include "ui/player_ui_nk.h"
 #include "ui/launcher_secret.h" /* Settings' launcher theme row (player_ui_cycle_launcher_theme) */
+#include "nk_input_profile.h"
 #include "nk_title_manifest.h"
 #include "nk_ui_widgets.h"
 #include "nk_disc_chd.h"
@@ -37,6 +38,8 @@
 #include <ctype.h>
 #include <limits.h>
 #include <math.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -64,8 +67,26 @@ static void player_achievements_end_frames(PlayerRun *run);
 static void player_achievements_release_channel(PlayerRun *run);
 static void player_cheat_db_close(PlayerApp *app);
 
-static const char k_invalid_disc_message[] = "This file isn't a PSP disc image.";
+static const char k_invalid_disc_message[] = NK_UI_STR(ERROR_NOT_A_PSP_DISC);
 static const char k_ach_credential_target[] = NK_APP_COMPACT_ID "/RetroAchievements";
+/* The token's store: Windows Credential Manager, or in a UI regression build the run's own
+   memory (player_ui_test_credential_*, #4760), so no test reads or writes the PC's store. */
+static bool player_ach_credential_read(char *username, size_t username_size, char *token,
+                                       size_t token_size) {
+    return PLAYER_UI_TEST_BUILD
+               ? player_ui_test_credential_read(username, username_size, token, token_size)
+               : nk_platform_credential_read(k_ach_credential_target, username, username_size,
+                                             token, token_size);
+}
+static bool player_ach_credential_write(const char *username, const char *token) {
+    return PLAYER_UI_TEST_BUILD
+               ? player_ui_test_credential_write(username, token)
+               : nk_platform_credential_write(k_ach_credential_target, username, token);
+}
+static bool player_ach_credential_delete(void) {
+    return PLAYER_UI_TEST_BUILD ? player_ui_test_credential_delete()
+                                : nk_platform_credential_delete(k_ach_credential_target);
+}
 #define PLAYER_ACH_HTTP_BODY_MAX (4u * 1024u * 1024u)
 /* Badge pictures (nk_ach_request_badge): the decoded ones this run keeps
    (PLAYER_ACH_BADGE_SLOTS, player_state.h), and their files in <data>/achievements-badges, at
@@ -156,12 +177,9 @@ static bool player_populate_inspected_game(PlayerApp *app, const char *iso_path,
 static void player_show_picked_refusal(PlayerApp *app, const char *code, const char *title,
                                        const char *message) {
     if (app->active_view == VIEW_SETUP_WIZARD) {
-        player_app_wizard_reset_extraction(app);
-        app->wizard.iso_selected = false;
-        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
-                 "%.48s: %.200s", code, message);
+        player_app_wizard_refuse(app, code, message);
     } else {
-        player_app_set_error(app, code, title, message, "Choose another disc", VIEW_LIBRARY);
+        player_app_set_pick_again_error(app, code, title, message, VIEW_LIBRARY);
     }
 }
 
@@ -217,7 +235,7 @@ static void player_take_picked_disc_from(PlayerApp *app, const char *selected_pa
         const bool named_boundary = res.boundary_code[0] != '\0';
         const char *message = res.error_message[0]
             ? res.error_message
-            : "The selected file is not a valid ISO9660 disc image.";
+            : "The selected file isn't a valid disc image.";
         if (app->active_view == VIEW_SETUP_WIZARD && !named_boundary) {
             player_app_wizard_reset_extraction(app);
             app->wizard.iso_selected = false;
@@ -227,8 +245,8 @@ static void player_take_picked_disc_from(PlayerApp *app, const char *selected_pa
             player_show_picked_refusal(app, res.boundary_code,
                                        player_disc_refusal_title(res.boundary_code), message);
         } else {
-            player_app_set_error(app, "ISO_CORRUPT", "Not a PSP disc image",
-                                 k_invalid_disc_message, "Choose another disc", VIEW_LIBRARY);
+            player_app_set_pick_again_error(app, "ISO_CORRUPT", "Not a PSP disc image",
+                                            k_invalid_disc_message, VIEW_LIBRARY);
         }
     }
 }
@@ -503,6 +521,7 @@ static void content_import_shutdown(void) {
 static void player_inspect_picked_file(PlayerApp *app, const char *selected_path) {
     player_ui_test_report_pick_taken("disc");
     printf("[PLAYER] ISO Selected: %s\n", selected_path);
+    if (player_app_refuse_missing_file(app, selected_path)) return;
     player_app_remember_picker_folder(app, selected_path, false);
     if (player_path_is_pbp_package(selected_path)) {
         player_take_picked_package(app, selected_path);
@@ -568,41 +587,89 @@ static void *s_disc_pick;
 static void *s_font_pick;
 static char s_pick_allocation_failed;
 
-static void player_queue_picked_path(void **slot, const char *path) {
+/* The disc picker's reply with the number of the request it answers (player_app_pick_begin),
+   which the dialog's callback gets as its userdata. The lock makes the check of the newest
+   request's number and the hand-over of the reply one step, so a callback of an older request,
+   however late, never takes the slot of a newer request's reply. */
+typedef struct {
+    unsigned serial;
+    bool failed;   /* the picker could not open (#5055): path holds SDL's reason */
+    char path[1];
+} PlayerPickedDisc;
+static SDL_SpinLock s_disc_pick_lock;
+static unsigned s_disc_pick_latest;
+static unsigned s_disc_pick_failed_serial;
+
+static void player_queue_picked_disc(unsigned serial, const char *path, bool failed) {
     size_t size = strlen(path) + 1u;
-    char *copy = (char *)malloc(size);
-    if (copy) memcpy(copy, path, size);
-    char *old = (char *)SDL_SetAtomicPointer(slot, copy ? copy : &s_pick_allocation_failed);
-    if (old != &s_pick_allocation_failed) free(old);
+    PlayerPickedDisc *copy = (PlayerPickedDisc *)malloc(offsetof(PlayerPickedDisc, path) + size);
+    if (copy) {
+        copy->serial = serial;
+        copy->failed = failed;
+        memcpy(copy->path, path, size);
+    }
+    SDL_LockSpinlock(&s_disc_pick_lock);
+    const bool current = serial == s_disc_pick_latest;
+    void *old = NULL;
+    if (current) {
+        if (!copy) s_disc_pick_failed_serial = serial;
+        old = SDL_SetAtomicPointer(&s_disc_pick, copy ? (void *)copy
+                                                      : (void *)&s_pick_allocation_failed);
+    }
+    SDL_UnlockSpinlock(&s_disc_pick_lock);
+    if (!current) {
+        free(copy);
+        fprintf(stderr, "[PLAYER] PICK_DROPPED: a late disc picker reply was not used (a newer "
+                        "request replaced it).\n");
+    } else if (old != &s_pick_allocation_failed) {
+        free(old);
+    }
 }
 
 static void SDLCALL on_file_dialog_callback(void *userdata, const char * const *filelist, int filter) {
-    (void)userdata;
     (void)filter;
     if (!filelist) {
-        fprintf(stderr, "[PLAYER] The file picker could not open: %s\n", SDL_GetError());
+        const char *reason = SDL_GetError();
+        player_queue_picked_disc((unsigned)(uintptr_t)userdata, reason ? reason : "", true);
     } else if (filelist[0]) {
-        player_queue_picked_path(&s_disc_pick, filelist[0]);
+        player_queue_picked_disc((unsigned)(uintptr_t)userdata, filelist[0], false);
     }
 }
 
-static void player_take_disc_pick(PlayerApp *app) {
+static void player_take_disc_pick(PlayerApp *app, unsigned nav_serial) {
     if (s_content_import) return;
-    char *path = (char *)SDL_SetAtomicPointer(&s_disc_pick, NULL);
-    if (!path) return;
-    if (path == &s_pick_allocation_failed) {
+    SDL_LockSpinlock(&s_disc_pick_lock);
+    void *taken = SDL_SetAtomicPointer(&s_disc_pick, NULL);
+    const unsigned failed_serial = s_disc_pick_failed_serial;
+    SDL_UnlockSpinlock(&s_disc_pick_lock);
+    if (!taken) return;
+    const bool failed = taken == &s_pick_allocation_failed;
+    PlayerPickedDisc *picked = failed ? NULL : (PlayerPickedDisc *)taken;
+    /* Only the answer to the latest request, while the screen that asked is showing. */
+    if (!player_app_pick_accept(app, PLAYER_PICK_DISC, failed ? failed_serial : picked->serial,
+                                nav_serial)) {
+        free(picked);
+        return;
+    }
+    if (failed) {
         content_import_refused(app, false, "Out of memory retaining the picked file.");
         return;
     }
+    if (picked->failed) {
+        player_app_disc_picker_failed(app, picked->path);
+        free(picked);
+        return;
+    }
+    char *path = picked->path;
     if (player_stage_is_content_uri(path) || strlen(path) < NK_MAX_PATH) {
         player_take_picked_file(app, path);
     } else if (!app->wizard.is_extracting && !app->psn_conversion_active) {
         player_show_picked_refusal(
             app, "DISC_PATH_TOO_LONG", "Disc not added",
-            "The file you picked is too deep in other folders for Nakagawa to read, so it "
-            "wasn't added. Move it somewhere shorter and choose it from there.");
+            "The file is in a folder too deep for Nakagawa to read, so it wasn't added. Move it to "
+            "a shorter path and choose it again.");
     }
-    free(path);
+    free(picked);
 }
 
 /* Opens the next dropped disc image the way the picker's choice opens, when the player
@@ -617,13 +684,16 @@ static void player_open_next_dropped_disc(PlayerApp *app) {
 
 /* The end of a drop, whether SDL bracketed it with begin and complete or sent a lone file: a
    worker that owns the current game's files ignores it, as a dropped file always was then
-   (nothing waits to open later); otherwise the first disc image opens now. */
+   (nothing waits to open later). During build tools setup even the first image
+   or a long-path refusal waits for the library. */
 static void player_finish_drop(PlayerApp *app) {
     player_app_drop_finish(app);
+    if (app->active_view == VIEW_PREREQ_CONSENT || app->active_view == VIEW_PREREQ_PROGRESS) return;
     if (app->wizard.is_extracting || app->psn_conversion_active) {
         player_app_drop_discard(app, "a game is being set up");
         return;
     }
+    player_app_drop_show_refusal(app);
     player_open_next_dropped_disc(app);
 }
 
@@ -637,9 +707,23 @@ static const char *player_picker_start(const PlayerApp *app) {
         ? s_picker_start : NULL;
 }
 
-static void trigger_file_picker(SDL_Window *window, PlayerApp *app) {
+/* The request's number goes to the dialog as its userdata and comes back with the reply. */
+static unsigned player_begin_disc_pick(PlayerApp *app, const PlayerUiNk *ui) {
+    unsigned serial = player_app_pick_begin(app, PLAYER_PICK_DISC, player_ui_nk_nav_serial(ui));
+    SDL_LockSpinlock(&s_disc_pick_lock);
+    s_disc_pick_latest = serial;
+    void *older = SDL_SetAtomicPointer(&s_disc_pick, NULL);   /* an older request's reply */
+    SDL_UnlockSpinlock(&s_disc_pick_lock);
+    if (older) {
+        if (older != &s_pick_allocation_failed) free(older);
+        player_app_pick_dropped(app, PLAYER_PICK_DISC, "a newer request replaced it");
+    }
+    return serial;
+}
+
+static void trigger_file_picker(SDL_Window *window, PlayerApp *app, unsigned serial) {
     player_host_show_picker(PLAYER_HOST_PICK_DISC, window, player_picker_start(app),
-                            on_file_dialog_callback, app);
+                            on_file_dialog_callback, (void *)(uintptr_t)serial);
 }
 
 /* On a desktop a picked PGF identifies the folder; a provider pick is a set
@@ -698,6 +782,11 @@ typedef struct {
 
 /* Saves > Add a save (#1883), handed to the Saves dialog. */
 static PlayerFolderPick s_save_pick;
+/* Only the player thread owns the request. A document provider may finish
+   after Back or after the same title's Saves card has been reopened. */
+static uint64_t s_save_sequence;
+static uint64_t s_save_request;
+static bool s_save_prepared;
 /* A title's Enhanced page > Texture pack folder. */
 static PlayerFolderPick s_texpack_pick;
 
@@ -751,48 +840,345 @@ static void player_take_texpack_folder_pick(PlayerApp *app) {
     } else if (state == 4) {
         player_app_set_error(
             app, "TEXTURE_PACK_PICKER_FAILED", "Texture pack not used",
-            "The folder you picked is too deep in other folders for Nakagawa to read, so no "
-            "texture pack was chosen. Move it somewhere shorter and choose it from there.",
+            "The folder is too deep for Nakagawa to read, so no texture pack was chosen. Move it "
+            "to a shorter path and choose it again.",
             "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY : app->active_view);
     }
 }
 
-/* Build for Android > Choose APK (#3956): one file, through the same hand-off. */
-static PlayerFolderPick s_apk_pick;
+/* Build for Android > Choose APK (#3956): one file. The request's number (player_app_pick_begin)
+   is the dialog's userdata and comes back with the reply (player_pick_reply_put). */
+static PlayerPickReply s_apk_reply;
+static SDL_SpinLock s_apk_reply_lock;
 
-static void trigger_apk_picker(SDL_Window *window, PlayerApp *app) {
-    trigger_folder_picker(PLAYER_HOST_PICK_APK, &s_apk_pick, window, app);
+static void SDLCALL on_apk_dialog_callback(void *userdata, const char *const *filelist,
+                                           int filter) {
+    const unsigned serial = (unsigned)(uintptr_t)userdata;
+    PlayerPickReplyState state = PLAYER_PICK_REPLY_PICKED;
+    const char *text = NULL;
+    (void)filter;
+    if (!filelist) {
+        state = PLAYER_PICK_REPLY_FAILED;
+        text = SDL_GetError();
+    } else if (!filelist[0]) {
+        state = PLAYER_PICK_REPLY_CANCELLED;
+    } else if (strlen(filelist[0]) >= sizeof(s_apk_reply.path)) {
+        state = PLAYER_PICK_REPLY_TOO_LONG;
+    } else {
+        text = filelist[0];
+    }
+    SDL_LockSpinlock(&s_apk_reply_lock);
+    const bool kept = player_pick_reply_put(&s_apk_reply, serial, state, text);
+    SDL_UnlockSpinlock(&s_apk_reply_lock);
+    if (!kept) {
+        fprintf(stderr, "[PLAYER] PICK_DROPPED: a late APK file picker reply was not used (a newer "
+                        "request replaced it).\n");
+    }
 }
 
-static void player_take_apk_pick(PlayerApp *app) {
-    int state = SDL_GetAtomicInt(&s_apk_pick.state);
-    if (state == 0) return;
-    SDL_SetAtomicInt(&s_apk_pick.state, 0);
-    if (state == 1) {
+static unsigned player_begin_apk_pick(PlayerApp *app, const PlayerUiNk *ui) {
+    unsigned serial = player_app_pick_begin(app, PLAYER_PICK_APK, player_ui_nk_nav_serial(ui));
+    SDL_LockSpinlock(&s_apk_reply_lock);
+    const bool older = player_pick_reply_begin(&s_apk_reply, serial);
+    SDL_UnlockSpinlock(&s_apk_reply_lock);
+    if (older) player_app_pick_dropped(app, PLAYER_PICK_APK, "a newer request replaced it");
+    return serial;
+}
+
+static void trigger_apk_picker(SDL_Window *window, PlayerApp *app, unsigned serial) {
+    player_host_show_picker(PLAYER_HOST_PICK_APK, window, player_picker_start(app),
+                            on_apk_dialog_callback, (void *)(uintptr_t)serial);
+}
+
+static void player_take_apk_pick(PlayerApp *app, unsigned nav_serial) {
+    char text[NK_MAX_PATH];
+    unsigned serial = 0u;
+    SDL_LockSpinlock(&s_apk_reply_lock);
+    const PlayerPickReplyState state = player_pick_reply_take(&s_apk_reply, &serial, text,
+                                                              sizeof(text));
+    SDL_UnlockSpinlock(&s_apk_reply_lock);
+    if (state == PLAYER_PICK_REPLY_NONE) return;
+    /* A reply (or its picker error) counts only for the latest Choose APK, in the dialog that
+       asked. */
+    if (!player_app_pick_accept(app, PLAYER_PICK_APK, serial, nav_serial)) return;
+    if (state == PLAYER_PICK_REPLY_PICKED) {
         (void)snprintf(app->android_export.apk_path, sizeof(app->android_export.apk_path), "%s",
-                       s_apk_pick.path);
+                       text);
         app->android_export.apk_pick_ready = true;
-    } else if (state == 3) {
-        fprintf(stderr, "[PLAYER] The file picker could not open: %s\n", s_apk_pick.error);
+    } else if (state == PLAYER_PICK_REPLY_FAILED) {
+        fprintf(stderr, "[PLAYER] The file picker could not open: %s\n", text);
         player_app_set_error_with_details(
             app, "ANDROID_APK_PICKER_FAILED", "The file picker didn't open",
             "Nakagawa couldn't show a file picker, so no APK was chosen. Try again; if it "
             "keeps happening, copy the details and report it.",
-            s_apk_pick.error, "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY
-                                                                    : app->active_view);
-    } else if (state == 4) {
+            text, "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY : app->active_view);
+    } else if (state == PLAYER_PICK_REPLY_TOO_LONG) {
         player_app_set_error(
             app, "ANDROID_APK_PICKER_FAILED", "APK not chosen",
-            "The APK you picked is too deep in other folders for Nakagawa to read. Move it "
-            "somewhere shorter, such as your Desktop, and choose it from there.",
+            "The APK's folder is too deep for Nakagawa to read. Move it to a shorter path, such as "
+            "your Desktop, and choose it again.",
             "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY : app->active_view);
     }
 }
 
-static void player_take_save_folder_pick(PlayerApp *app) {
+/* An Android game's page > Choose exported file (#4212): Android's file picker, then a worker that
+   copies the picked document and unpacks it into the package inbox for that game. The request's
+   number (player_app_pick_begin) is the dialog's userdata and comes back with the reply, as with
+   Choose APK, so a late or replaced reply is dropped. */
+static PlayerPickReply s_android_file_reply;
+static SDL_SpinLock s_android_file_reply_lock;
+
+static void SDLCALL on_android_file_dialog_callback(void *userdata, const char *const *filelist,
+                                                    int filter) {
+    const unsigned serial = (unsigned)(uintptr_t)userdata;
+    PlayerPickReplyState state = PLAYER_PICK_REPLY_PICKED;
+    const char *text = NULL;
+    (void)filter;
+    if (!filelist) {
+        state = PLAYER_PICK_REPLY_FAILED;
+        text = SDL_GetError();
+    } else if (!filelist[0]) {
+        state = PLAYER_PICK_REPLY_CANCELLED;
+    } else if (strlen(filelist[0]) >= sizeof(s_android_file_reply.path)) {
+        state = PLAYER_PICK_REPLY_TOO_LONG;
+    } else {
+        text = filelist[0];
+    }
+    SDL_LockSpinlock(&s_android_file_reply_lock);
+    const bool kept = player_pick_reply_put(&s_android_file_reply, serial, state, text);
+    SDL_UnlockSpinlock(&s_android_file_reply_lock);
+    if (!kept) {
+        fprintf(stderr, "[PLAYER] PICK_DROPPED: a late exported file picker reply was not used (a "
+                        "newer request replaced it).\n");
+    }
+}
+
+static unsigned player_begin_android_file_pick(PlayerApp *app, const PlayerUiNk *ui) {
+    unsigned serial = player_app_pick_begin(app, PLAYER_PICK_ANDROID_FILE,
+                                            player_ui_nk_nav_serial(ui));
+    SDL_LockSpinlock(&s_android_file_reply_lock);
+    const bool older = player_pick_reply_begin(&s_android_file_reply, serial);
+    SDL_UnlockSpinlock(&s_android_file_reply_lock);
+    if (older) player_app_pick_dropped(app, PLAYER_PICK_ANDROID_FILE, "a newer request replaced it");
+    return serial;
+}
+
+static void trigger_android_file_picker(SDL_Window *window, PlayerApp *app, unsigned serial) {
+    player_host_show_picker(PLAYER_HOST_PICK_ANDROID_FILE, window, player_picker_start(app),
+                            on_android_file_dialog_callback, (void *)(uintptr_t)serial);
+}
+
+typedef struct {
+    SDL_Thread *thread;
+    SDL_AtomicInt state;      /* PlayerContentImportState, as the disc import's */
+    SDL_AtomicInt cancelled;
+    SDL_AtomicInt percent;
+    bool ok;
+    unsigned nav_serial;      /* the page the file was picked on */
+    PlayerView origin;
+    char uri[NK_MAX_PATH];
+    char disc_id[NK_MAX_DISC_ID_LEN];
+    char inbox[NK_MAX_PATH];
+    char dir[NK_MAX_PATH];
+    char error[256];
+} PlayerAndroidFileWork;
+
+/* Only the main thread owns the pointer; the worker owns the rest until it publishes DONE. */
+static PlayerAndroidFileWork *s_android_file;
+
+static bool android_file_work_cancelled(void *ctx) {
+    return SDL_GetAtomicInt(&((PlayerAndroidFileWork *)ctx)->cancelled) != 0;
+}
+
+static void android_file_work_progress(void *ctx, uint64_t copied, int64_t expected) {
+    PlayerAndroidFileWork *work = (PlayerAndroidFileWork *)ctx;
+    if (expected > 0) {
+        SDL_SetAtomicInt(&work->percent, copied >= (uint64_t)expected
+                                             ? 100 : (int)(copied * 100u / (uint64_t)expected));
+    }
+}
+
+/* The copy: the host's reader of a content:// document (or, for the UI test, a file path). */
+static bool android_file_copy(const char *source, const char *dest_dir,
+                              const PlayerStageImportOptions *options, char *error,
+                              size_t error_size) {
+    return player_host_import_content_uri(source, dest_dir, false, *options, NULL, 0u, NULL, NULL,
+                                          0u, error, error_size);
+}
+
+static int SDLCALL android_file_worker(void *ctx) {
+    PlayerAndroidFileWork *work = (PlayerAndroidFileWork *)ctx;
+    PlayerAndroidFileJob job = {
+        .source = work->uri,
+        .disc_id = work->disc_id,
+        .inbox = work->inbox,
+        .dest_dir = work->dir,
+        .copy = android_file_copy,
+        .unpack = nk_title_manifest_unpack_android_file,
+        .cancelled = android_file_work_cancelled,
+        .progress = android_file_work_progress,
+        .ctx = work,
+    };
+    work->ok = player_android_file_run(&job, work->error, sizeof(work->error));
+    if (!SDL_CompareAndSwapAtomicInt(&work->state, CONTENT_IMPORT_RUNNING, CONTENT_IMPORT_DONE)) {
+        free(work);
+    }
+    return 0;
+}
+
+static void android_file_refused(PlayerApp *app, const char *sentence) {
+    char message[512];
+    (void)snprintf(message, sizeof(message), "%s %s", sentence,
+                   NK_UI_STR(ANDROID_FILE_NOTHING_ADDED));
+    fprintf(stderr, "[PLAYER] ANDROID_FILE_FAILED: %s\n", sentence);
+    player_app_set_error(app, "ANDROID_FILE_FAILED", NK_UI_STR(ANDROID_FILE_REFUSED_TITLE),
+                         message, "Back",
+                         app->active_view == VIEW_ERROR ? VIEW_LIBRARY : app->active_view);
+}
+
+/* The picked document, for the game the page asked for (app->android_file.disc_id). */
+static void android_file_start(PlayerApp *app, const char *uri, unsigned nav_serial) {
+    char root[NK_MAX_PATH];
+    const char sep = nk_platform_path_separator();
+    const char *inbox = nk_platform_android_package_inbox();
+    if (s_android_file || app->android_file.busy) return;
+    if (!inbox || !inbox[0]) {
+        android_file_refused(app, NK_UI_STR(ANDROID_FILE_NO_INBOX));
+        return;
+    }
+    PlayerAndroidFileWork *work = (PlayerAndroidFileWork *)calloc(1, sizeof(*work));
+    if (!work) {
+        android_file_refused(app, "Out of memory while starting.");
+        return;
+    }
+    int n = nk_platform_get_app_data_dir(root, sizeof(root))
+        ? snprintf(work->dir, sizeof(work->dir), "%s%cimports%candroid-file", root, sep, sep) : -1;
+    if (n <= 0 || (size_t)n >= sizeof(work->dir) ||
+        strlen(inbox) >= sizeof(work->inbox) || strlen(uri) >= sizeof(work->uri)) {
+        free(work);
+        android_file_refused(app, "Nakagawa could not locate its imports folder.");
+        return;
+    }
+    memcpy(work->uri, uri, strlen(uri) + 1u);
+    memcpy(work->inbox, inbox, strlen(inbox) + 1u);
+    (void)snprintf(work->disc_id, sizeof(work->disc_id), "%s", app->android_file.disc_id);
+    work->nav_serial = nav_serial;
+    work->origin = app->active_view;
+    SDL_SetAtomicInt(&work->percent, -1);
+    work->thread = SDL_CreateThread(android_file_worker, "android-file", work);
+    if (!work->thread) {
+        free(work);
+        android_file_refused(app, "Nakagawa could not start the worker.");
+        return;
+    }
+    s_android_file = work;
+    player_app_android_file_begin(app);
+}
+
+static void android_file_poll(PlayerApp *app, unsigned nav_serial) {
+    PlayerAndroidFileWork *work = s_android_file;
+    if (!work) return;
+    if (SDL_GetAtomicInt(&work->state) != CONTENT_IMPORT_DONE) {
+        player_app_android_file_progress(app, SDL_GetAtomicInt(&work->percent));
+        return;
+    }
+    SDL_WaitThread(work->thread, NULL);
+    s_android_file = NULL;
+    const bool cancelled = SDL_GetAtomicInt(&work->cancelled) != 0;
+    player_app_android_file_end(app, work->ok && !cancelled);
+    if (work->ok) {
+        printf("[PLAYER] Exported file unpacked into the package inbox.\n");
+    } else if (!cancelled && work->nav_serial == nav_serial && work->origin == app->active_view) {
+        android_file_refused(app, work->error[0] ? work->error : NK_UI_STR(ANDROID_FILE_UNREADABLE));
+    } else {
+        fprintf(stderr, "[PLAYER] ANDROID_FILE_FAILED: %s\n", work->error);
+    }
+    free(work);
+}
+
+static void android_file_shutdown(void) {
+    PlayerAndroidFileWork *work = s_android_file;
+    if (!work) return;
+    SDL_Thread *thread = work->thread;
+    SDL_SetAtomicInt(&work->cancelled, 1);
+    s_android_file = NULL;
+    /* A provider's read cannot be interrupted: leave a running worker to free itself. */
+    if (SDL_CompareAndSwapAtomicInt(&work->state, CONTENT_IMPORT_RUNNING, CONTENT_IMPORT_ABANDONED)) {
+        SDL_DetachThread(thread);
+        return;
+    }
+    SDL_WaitThread(thread, NULL);
+    free(work);
+}
+
+static void player_take_android_file_pick(PlayerApp *app, unsigned nav_serial) {
+    char text[NK_MAX_PATH];
+    unsigned serial = 0u;
+    SDL_LockSpinlock(&s_android_file_reply_lock);
+    const PlayerPickReplyState state = player_pick_reply_take(&s_android_file_reply, &serial, text,
+                                                              sizeof(text));
+    SDL_UnlockSpinlock(&s_android_file_reply_lock);
+    if (state == PLAYER_PICK_REPLY_NONE) return;
+    if (!player_app_pick_accept(app, PLAYER_PICK_ANDROID_FILE, serial, nav_serial)) return;
+    if (state == PLAYER_PICK_REPLY_PICKED) {
+        android_file_start(app, text, nav_serial);
+    } else if (state == PLAYER_PICK_REPLY_FAILED) {
+        fprintf(stderr, "[PLAYER] The file picker could not open: %s\n", text);
+        player_app_set_error_with_details(
+            app, "ANDROID_FILE_FAILED", NK_UI_STR(ANDROID_FILE_PICKER_TITLE),
+            NK_UI_STR(ANDROID_FILE_PICKER_BODY), text, "Back",
+            app->active_view == VIEW_ERROR ? VIEW_LIBRARY : app->active_view);
+    } else if (state == PLAYER_PICK_REPLY_TOO_LONG) {
+        player_app_set_error(
+            app, "ANDROID_FILE_FAILED", NK_UI_STR(ANDROID_FILE_REFUSED_TITLE),
+            NK_UI_STR(ANDROID_FILE_TOO_LONG_BODY), "Back",
+            app->active_view == VIEW_ERROR ? VIEW_LIBRARY : app->active_view);
+    }
+}
+
+static void player_release_save_folder(void) {
+    if (!s_save_request) return;
+    (void)player_host_save_folder(s_save_request, PLAYER_SAVE_RELEASE, NULL, 0);
+    s_save_request = 0;
+    s_save_prepared = false;
+}
+
+static void player_poll_save_tree(PlayerUiNk *ui, PlayerApp *app) {
+    PlayerSaveOperation operation = PLAYER_SAVE_POLL;
+    if (s_save_prepared) return;
+    if (!s_save_request) {
+        app->request_save_folder_picker = false;
+        s_save_request = ++s_save_sequence;
+        operation = PLAYER_SAVE_OPEN;
+    }
+    PlayerSaveSelection result = player_host_save_folder(
+        s_save_request, operation, app->saves_picked, sizeof(app->saves_picked));
+    if (result == PLAYER_SAVE_PENDING) return;
+    if (result == PLAYER_SAVE_PREPARED) {
+        app->saves_pick_ready = true;
+        s_save_prepared = true;
+        return;
+    }
+    player_release_save_folder();
+    player_ui_nk_cancel_save_pick(ui, app);
+    if (result == PLAYER_SAVE_UNAVAILABLE) {
+        player_app_set_error(app, "SAVES_PICKER_FAILED", "The folder picker didn't open",
+                             "Android couldn't open the folder picker. Choose Back and try "
+                             "Add a save again. No save was added.", "Back", app->active_view);
+    } else if (result == PLAYER_SAVE_UNREADABLE) {
+        player_app_set_error(app, "SAVES_ADD_FAILED", "Save not added",
+                             "Nakagawa couldn't read the whole save. Choose Back and pick one "
+                             "save folder that contains PARAM.SFO. Check that its files are "
+                             "available and that there's room to copy them.", "Back", app->active_view);
+    }
+}
+
+static void player_take_save_folder_pick(PlayerUiNk *ui, PlayerApp *app) {
     int state = SDL_GetAtomicInt(&s_save_pick.state);
     if (state == 0) return;
     SDL_SetAtomicInt(&s_save_pick.state, 0);
+    if (!player_ui_nk_holds_save_pick(ui, app)) return;
+    if (state != 1) player_ui_nk_cancel_save_pick(ui, app);
     if (state == 1) {
         (void)snprintf(app->saves_picked, sizeof(app->saves_picked), "%s", s_save_pick.path);
         app->saves_pick_ready = true;
@@ -800,15 +1186,18 @@ static void player_take_save_folder_pick(PlayerApp *app) {
         fprintf(stderr, "[PLAYER] The folder picker could not open: %s\n", s_save_pick.error);
         player_app_set_error_with_details(
             app, "SAVES_PICKER_FAILED", "The folder picker didn't open",
-            "Nakagawa couldn't show a folder picker, so no save was added. Copy the save's "
-            "folder into PSP/SAVEDATA in the save folder yourself: Open save folder shows it.",
+            nk_platform_host_kind() == NK_HOST_ANDROID
+                ? "No save was added. Choose Back to return to your saves. If you report "
+                  "this, use Copy details to include the picker error."
+                : "Nakagawa couldn't show a folder picker, so no save was added. Copy the save's "
+                  "folder into PSP/SAVEDATA in the save folder yourself. Open save folder shows where.",
             s_save_pick.error, "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY
                                                                      : app->active_view);
     } else if (state == 4) {
         player_app_set_error(
             app, "SAVES_ADD_FAILED", "Save not added",
-            "The folder you picked is too deep in other folders for Nakagawa to read, so no "
-            "save was added. Copy it somewhere shorter, such as your Desktop, and add it from "
+            "The folder is too deep for Nakagawa to read, so no save was added. Copy it to a "
+            "shorter path, such as your Desktop, and add it from "
             "there.",
             "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY : app->active_view);
     }
@@ -1033,7 +1422,7 @@ static bool s_pad_select_held;
 /* Back, from Escape or the controller's East button: one ladder of views, so a
    view added later goes back the same way from both. Only Escape cancels a
    control's capture (a controller press during it is the binding) and asks to
-   quit at the library; East does nothing at the library. */
+   quit at the library, where the next UI asks instead (PLAYER_UI_ROUTE_LEAVE). */
 static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
                            bool from_keyboard) {
     if (app->active_view == VIEW_SETUP_WIZARD) {
@@ -1050,8 +1439,9 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
             player_app_set_view(app, VIEW_SETTINGS);
         }
     } else if (app->active_view == VIEW_PREREQ_CONSENT ||
-               app->active_view == VIEW_PREREQ_PROGRESS) {
-        player_app_prereq_cancel(app);
+               app->active_view == VIEW_PREREQ_PROGRESS ||
+               app->active_view == VIEW_BUILDING_PACKAGE) {
+        player_app_back_from_build(app);
     } else if (app->active_view == VIEW_CONFIRM_REMOVE_TOOLS) {
         player_app_set_view(app, VIEW_BUILD_CACHE);
     } else if (app->active_view == VIEW_CHEAT_DB || app->active_view == VIEW_CHEAT_DB_BUSY ||
@@ -1067,6 +1457,8 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
         player_app_achievements_card_not_now(app);
     } else if (app->active_view == VIEW_ACHIEVEMENTS_SIGN_IN) {
         player_app_close_achievements_sign_in(app);
+    } else if (app->active_view == VIEW_PREREQ_ABOUT && app->license_doc.open) {
+        player_app_close_license_document(app);
     } else if (app->active_view == VIEW_PREREQ_ABOUT ||
                app->active_view == VIEW_BUILD_CACHE ||
                app->active_view == VIEW_UPDATES ||
@@ -1081,9 +1473,6 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
         player_app_close_enhanced_page(app);
     } else if (app->active_view == VIEW_DEVELOPER_LOG) {
         player_app_close_developer_log(app);
-    } else if (app->active_view == VIEW_BUILDING_PACKAGE) {
-        player_app_cancel_package_build(app);
-        player_app_set_view(app, VIEW_LIBRARY);
     } else if (!player_view_is_library(app->active_view)) {
         player_app_set_view(app, VIEW_LIBRARY);
     } else if (from_keyboard) {
@@ -1132,6 +1521,12 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
     bool use_next_ui = player_ui_nk_view_active(next_ui, app);
     if (!app || !running || !event) return false;
     event = player_back_as_escape(app, next_ui, event, &escape);
+    /* Every key and pad press ends touch input, the ones answered below before the UI sees
+       them included, so the focus ring shows again (#4629). Keys typed into the find box or
+       the nickname editor stay theirs. */
+    if (use_next_ui && !player_ui_nk_find_open(next_ui) && !player_ui_nk_nickname_open(next_ui)) {
+        player_ui_nk_note_host_press(next_ui, event);
+    }
     /* The classic cheat code sees each press first, so its B and A are not also a Back, a
        Quit or a Select (launcher_secret.h); a control waiting for its binding keeps them. */
     if (use_next_ui && !(app->active_view == VIEW_CONTROLLER_SETTINGS &&
@@ -1221,17 +1616,14 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
                letters are typed, and Esc closes them instead of asking to quit. */
             return player_ui_nk_handle_event(next_ui, event);
         } else if (use_next_ui && !event->key.repeat && event->key.key == SDLK_O &&
-                   !app->wizard.is_extracting) {
+                   !app->wizard.is_extracting && player_view_is_library(app->active_view) &&
+                   player_ui_nk_at_library_root(next_ui)) {
             /* The library's shortcuts work the same in the next UI: O adds a
-               disc image, S opens Settings, Esc at the library asks to quit. */
+               disc image, S opens Settings. */
             app->request_file_picker = true;
         } else if (use_next_ui && !event->key.repeat && event->key.key == SDLK_S &&
                    player_view_is_library(app->active_view)) {
             player_app_set_view(app, VIEW_SETTINGS);
-        } else if (use_next_ui && !event->key.repeat && event->key.key == SDLK_ESCAPE &&
-                   player_view_is_library(app->active_view) &&
-                   player_ui_nk_at_library_root(next_ui)) {
-            if (player_confirm_quit(window, app)) *running = false;
         } else if (use_next_ui && !(event->key.key == SDLK_ESCAPE &&
                                     !player_view_is_library(app->active_view))) {
             return player_ui_nk_handle_event(next_ui, event);
@@ -1263,6 +1655,11 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
             src.type = NK_BINDING_HOST_TRIGGER;
             src.index = event->gaxis.axis;
             input_settings_feed_capture_source(&app->input_settings, src);
+        }
+        /* The right stick is no binding here. The UI still hears it let go, or the page would
+           scroll on after the capture. */
+        if (use_next_ui && event->gaxis.axis == SDL_GAMEPAD_AXIS_RIGHTY) {
+            return player_ui_nk_handle_event(next_ui, event);
         }
         return true;
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
@@ -1459,9 +1856,6 @@ static void player_ui_wizard_apply(PlayerApp *app, PlayerUiWizardOp op) {
             (void)player_ui_wizard_save_title(app);
             if (app->active_view != VIEW_ERROR) player_app_wizard_cancel(app);
             break;
-        case PLAYER_UI_WIZARD_TOGGLE_ONLINE:
-            player_app_set_online_mode(app, !app->settings.online_mode);
-            break;
         case PLAYER_UI_WIZARD_TOGGLE_DEVELOPER:
             player_app_set_developer_mode(app, !app->settings.developer_mode);
             break;
@@ -1610,6 +2004,7 @@ typedef struct {
     bool has_signing_keys;       /* false: the download fails closed, asking nothing */
     char downloads_dir[NK_MAX_PATH];
     char zip_path[NK_MAX_PATH];
+    NkUpdateArchiveIdentity archive_identity;
     char install_dir[NK_MAX_PATH];
     char log_path[NK_MAX_PATH];
     bool ok;
@@ -1643,18 +2038,21 @@ static int SDLCALL player_update_thread_main(void *userdata) {
     PlayerUpdateJob *job = (PlayerUpdateJob *)userdata;
     switch (job->kind) {
         case PLAYER_UPDATE_JOB_CHECK:
-            job->ok = nk_update_check(job->transport, job->transport_context, NK_PLAYER_VERSION,
-                                      &job->check, &job->error);
+            /* NULL: this build's platform, on the Early Release channel. */
+            job->ok = nk_update_check(NULL, job->transport, job->transport_context,
+                                      NK_PLAYER_VERSION, &job->check, &job->error);
             break;
         case PLAYER_UPDATE_JOB_DOWNLOAD:
             job->ok = nk_update_download(job->transport, job->transport_context, &job->release,
                                          job->has_signing_keys ? &job->signing_keys : NULL,
                                          job->downloads_dir, player_update_progress, job,
-                                         job->zip_path, sizeof(job->zip_path), &job->error);
+                                         job->zip_path, sizeof(job->zip_path),
+                                         &job->archive_identity, &job->error);
             break;
         case PLAYER_UPDATE_JOB_INSTALL:
             job->ok = nk_update_install(job->zip_path, job->install_dir,
-                                        job->log_path[0] ? job->log_path : NULL, &job->error);
+                                        job->log_path[0] ? job->log_path : NULL,
+                                        &job->archive_identity, &job->error);
             break;
     }
     SDL_SetAtomicInt(&job->done, 1);
@@ -1699,13 +2097,13 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
     job->release = app->update.check.newest;
     job->has_signing_keys = player_update_signing_keys(&job->signing_keys);
     snprintf(job->zip_path, sizeof(job->zip_path), "%s", app->update.zip_path);
+    job->archive_identity = app->update.archive_identity;
     if (!nk_platform_get_path(NK_PATH_DATA, data_dir, sizeof(data_dir)) ||
         snprintf(job->downloads_dir, sizeof(job->downloads_dir), "%s%cdownloads", data_dir,
                  nk_platform_path_separator()) >= (int)sizeof(job->downloads_dir)) {
         free(job);
         player_update_fail(app, step, "DATA_DIR_UNAVAILABLE", "Couldn't start",
-                           "Nakagawa's data folder is not available, so there is nowhere to "
-                           "save the download.");
+                           "Nakagawa's data folder isn't available, so the download can't be saved.");
         return;
     }
     if (!nk_platform_get_path(NK_PATH_LOGS, log_dir, sizeof(log_dir)) ||
@@ -1713,14 +2111,33 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
                  nk_platform_path_separator()) >= (int)sizeof(job->log_path)) {
         job->log_path[0] = '\0';   /* the unpacker's output then goes nowhere */
     }
-    if (kind == PLAYER_UPDATE_JOB_INSTALL &&
+    /* A portable copy's downloads folder is inside the data the player copies into the
+       new version, so that version goes beside this copy instead (#4583). */
+    if (kind == PLAYER_UPDATE_JOB_INSTALL && player_app_uses_portable_data(app) &&
+        !nk_update_portable_install_folder(app->install_root, job->release.zip_name,
+                                           job->install_dir, sizeof(job->install_dir))) {
+        free(job);
+        player_update_fail(app, step, "UPDATE_INSTALL_PATH", "Couldn't install",
+                           nk_platform_host_kind() == NK_HOST_WINDOWS
+                               ? "Nakagawa couldn't choose a folder beside this portable copy for "
+                                 "the new version. Unpack the ZIP yourself, outside this copy's "
+                                 "data folder."
+                               : "Nakagawa couldn't choose a folder beside this portable copy for "
+                                 "the new version. Unpack the archive yourself, outside this "
+                                 "copy's data folder.");
+        return;
+    }
+    if (kind == PLAYER_UPDATE_JOB_INSTALL && !player_app_uses_portable_data(app) &&
         !nk_update_install_folder(app->install_root, job->downloads_dir,
                                   job->release.zip_name, job->install_dir,
                                   sizeof(job->install_dir))) {
         free(job);
         player_update_fail(app, step, "UPDATE_INSTALL_PATH", "Couldn't install",
-                           "The folder for the new version has too long a path. Unpack the "
-                           "ZIP yourself.");
+                           nk_platform_host_kind() == NK_HOST_WINDOWS
+                               ? "The new version's folder path is too long. Unpack the "
+                                 "ZIP yourself."
+                               : "The new version's folder path is too long. Unpack the "
+                                 "archive yourself.");
         return;
     }
     job->thread = SDL_CreateThread(player_update_thread_main, "nakagawa-update", job);
@@ -1738,6 +2155,7 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
         memset(&app->update.check, 0, sizeof(app->update.check));
         app->update.can_verify = job->has_signing_keys;
         app->update.zip_path[0] = '\0';
+        memset(&app->update.archive_identity, 0, sizeof(app->update.archive_identity));
         app->update.install_dir[0] = '\0';
     }
     player_dev_log_add(app, "update", "%s started",
@@ -1756,12 +2174,19 @@ static void player_update_poll(PlayerApp *app) {
     SDL_WaitThread(job->thread, NULL);
     s_update_job = NULL;
     if (!job->ok) {
-        player_dev_log_add(app, "update", "%s: %s", job->error.code, job->error.message);
+        player_dev_log_add(app, "update", "%s: %s%s%s", job->error.code, job->error.message,
+                           job->error.detail[0] ? " Transport: " : "", job->error.detail);
         if (job->kind == PLAYER_UPDATE_JOB_CHECK && app->update.from_start) {
             /* The check at start never shows a failure; Check for updates does. */
             app->update.phase = PLAYER_UPDATE_IDLE;
         } else {
             app->update.error = job->error;
+            /* A download that changed, is gone or could not be checked is not one to unpack by
+               hand: the page then has no folder to open. */
+            if (job->kind == PLAYER_UPDATE_JOB_INSTALL &&
+                !nk_update_error_leaves_checked_download(job->error.code)) {
+                app->update.zip_path[0] = '\0';
+            }
             app->update.failed_step = job->kind == PLAYER_UPDATE_JOB_CHECK
                 ? PLAYER_UPDATE_CHECKING
                 : job->kind == PLAYER_UPDATE_JOB_DOWNLOAD ? PLAYER_UPDATE_DOWNLOADING
@@ -1776,6 +2201,7 @@ static void player_update_poll(PlayerApp *app) {
                            job->check.newest.tag, NK_PLAYER_VERSION);
     } else if (job->kind == PLAYER_UPDATE_JOB_DOWNLOAD) {
         snprintf(app->update.zip_path, sizeof(app->update.zip_path), "%s", job->zip_path);
+        app->update.archive_identity = job->archive_identity;
         app->update.received_bytes = job->release.zip_size;
         app->update.phase = PLAYER_UPDATE_DOWNLOADED;
     } else {
@@ -1801,6 +2227,112 @@ static void player_update_shutdown(void) {
     s_update_job = NULL;
 }
 
+/* About news (#4897). The worker owns its response and never touches the app.
+ * A detached worker and the UI each release one reference, so even shutdown
+ * during DNS or a blocked read needs no join. */
+typedef struct PlayerNewsJob {
+    SDL_AtomicInt refs;
+    SDL_AtomicInt done;
+    PackageHttpCancel *cancel;
+    PackageHttpOpen transport;
+    NkNewsFeed feed;
+    NkNewsStatus status;
+} PlayerNewsJob;
+
+static void player_news_release(PlayerNewsJob *job) {
+    if (SDL_AtomicDecRef(&job->refs)) {
+        package_http_cancel_destroy(job->cancel);
+        free(job);
+    }
+}
+
+/* Make exactly one anonymous GET. Do not follow a redirect, even within the
+ * allowed host. */
+static bool player_news_native_get(void *options, const char *url, const char *allowed_host,
+                                   PackageHttpResponse *response) {
+    return allowed_host && strcmp(allowed_host, NK_NEWS_HOST) == 0 &&
+           package_builder_native_transport_request(options, url, NK_NEWS_HOST,
+                                                    "GET", NULL, NULL, 0u, response);
+}
+
+static int SDLCALL player_news_thread(void *context) {
+    PlayerNewsJob *job = context;
+    PackageHttpOptions options = {NK_NEWS_USER_AGENT, job->cancel};
+    job->status = nk_news_fetch(job->transport, &options, &job->feed, NULL, 0);
+    SDL_SetAtomicInt(&job->done, 1);
+    player_news_release(job);
+    return 0;
+}
+
+static void player_news_failed(PlayerApp *app, NkNewsStatus status) {
+    /* A failed Refresh shows no older headlines under its error line (#5061). */
+    memset(&app->news_feed, 0, sizeof(app->news_feed));
+    app->news_state = NK_NEWS_FAILED;
+    SDL_strlcpy(app->news_error, NK_UI_STR(ABOUT_NEWS_FAILED), sizeof(app->news_error));
+    player_dev_log_add(app, "news", "%s", nk_news_status_name(status));
+}
+
+static void player_news_start(PlayerApp *app) {
+    /* A build with no transport makes no request and logs no unreachable network (#5061). */
+    if (!app->news_available || !app->settings.online_news || app->news_state != NK_NEWS_IDLE ||
+        app->news_job) {
+        return;
+    }
+    PlayerNewsJob *job = calloc(1, sizeof(*job));
+    SDL_Thread *thread = NULL;
+    if (job) {
+        job->transport = player_ui_test_news_transport();
+        if (!job->transport) {
+            job->cancel = package_http_cancel_create();
+            if (job->cancel) job->transport = player_news_native_get;
+        }
+        if (job->transport) {
+            SDL_SetAtomicInt(&job->refs, 2);
+            thread = SDL_CreateThread(player_news_thread, "nakagawa-news", job);
+        }
+    }
+    if (!thread) {
+        if (job) package_http_cancel_destroy(job->cancel);
+        free(job);
+        player_news_failed(app, NK_NEWS_NOT_REACHED);
+        return;
+    }
+    SDL_DetachThread(thread);
+    app->news_job = job;
+    app->news_error[0] = '\0';
+    app->news_state = NK_NEWS_LOADING;
+}
+
+static void player_news_clear(PlayerApp *app) {
+    if (app->news_job) package_http_cancel(app->news_job->cancel);
+    memset(&app->news_feed, 0, sizeof(app->news_feed));
+    app->news_error[0] = '\0';
+    app->news_state = NK_NEWS_IDLE;
+}
+
+static void player_news_poll(PlayerApp *app) {
+    PlayerNewsJob *job = app->news_job;
+    if (!job || !SDL_GetAtomicInt(&job->done)) return;
+    /* Off leaves a cancelled job in the slot until it finishes. Even a quick
+     * off/on cannot publish its result or start a second concurrent request. */
+    if (app->news_state == NK_NEWS_LOADING && app->settings.online_news) {
+        if (job->status == NK_NEWS_OK) {
+            app->news_feed = job->feed;
+            app->news_state = NK_NEWS_READY;
+        } else {
+            player_news_failed(app, job->status);
+        }
+    }
+    app->news_job = NULL;
+    player_news_release(job);
+}
+
+static void player_news_shutdown(PlayerApp *app) {
+    player_news_clear(app);
+    if (app->news_job) player_news_release(app->news_job);
+    app->news_job = NULL;
+}
+
 /* Cheat database (#2639). Opening the page performs no HTTP. Each button owns
    one job; the first job can only prepare the confirmation for the second. */
 typedef enum {
@@ -1822,6 +2354,7 @@ typedef struct {
     char destination[NK_MAX_PATH];
     char error[256];
     bool replace;
+    NkCheatDbCounts counts;
     NkCheatDbStatus result;
 } PlayerCheatDbJob;
 
@@ -1831,10 +2364,12 @@ static SDL_AtomicInt s_cheat_db_pick_result;
 
 static bool player_cheat_db_native_get(void *options, const char *url, const char *allowed_host,
                                       PackageHttpResponse *response) {
-    /* One anonymous GET per click. The single-request transport does not follow redirects. */
+    /* One anonymous download per click. A redirect to a full https:// address on
+       raw.githubusercontent.com is followed, so a moved list or database still arrives; any
+       other comes back unfollowed, and cheat_db.c refuses it by name (#5244). */
     return allowed_host && strcmp(allowed_host, NK_CHEAT_DB_HOST) == 0 &&
-           package_builder_native_transport_request(options, url, NK_CHEAT_DB_HOST,
-                                                    "GET", NULL, NULL, 0u, response);
+           package_builder_native_transport_get_following(options, url, NK_CHEAT_DB_HOST,
+                                                          response);
 }
 
 static bool player_cheat_db_cancelled(void *context) {
@@ -1854,20 +2389,52 @@ static int SDLCALL player_cheat_db_thread(void *context) {
             job->result = nk_cheat_db_download(job->transport, &options, &job->source,
                                               job->destination, job->replace,
                                               player_cheat_db_cancelled, job,
-                                              NULL, job->error, sizeof(job->error));
+                                              &job->counts, job->error, sizeof(job->error));
             break;
         case PLAYER_CHEAT_DB_IMPORT:
             job->result = nk_cheat_db_import_file(job->import_path, job->destination,
-                                                 job->replace, NULL, job->error, sizeof(job->error));
+                                                 job->replace, &job->counts, job->error,
+                                                 sizeof(job->error));
             break;
     }
     SDL_SetAtomicInt(&job->done, 1);
     return 0;
 }
 
+/* The page's first line: whether a database is installed, and from when. */
+static void player_cheat_db_refresh_installed(PlayerApp *app) {
+    char root[NK_MAX_PATH];
+    char path[NK_MAX_PATH];
+    app->cheat_db.installed[0] = '\0';
+    if (nk_platform_get_app_data_dir(root, sizeof(root)) &&
+        nk_cheat_db_path(root, path, sizeof(path))) {
+        (void)nk_cheat_db_installed_on(path, app->cheat_db.installed,
+                                       sizeof(app->cheat_db.installed));
+    }
+}
+
+/* The result line, in plain words; the status's name and reason stay a detail beside it. */
+static void player_cheat_db_say(PlayerApp *app, NkCheatDbStatus status,
+                                const NkCheatDbCounts *counts, const char *detail) {
+    nk_cheat_db_result_text(status, counts, app->cheat_db.status, sizeof(app->cheat_db.status));
+    snprintf(app->cheat_db.detail, sizeof(app->cheat_db.detail), "%s",
+             status == NK_CHEAT_DB_OK || !detail ? "" : detail);
+    app->cheat_db.status_ok = status == NK_CHEAT_DB_OK;
+}
+
 static void player_cheat_db_open(PlayerApp *app) {
     app->cheat_db.download_available = player_ui_test_cheat_db_transport() != NULL ||
                                        package_builder_native_transport() != NULL;
+    /* A result already shown is not repeated on a later visit. One that arrived while the page
+       was closed (a download left running with Back) is shown once; a job still running keeps
+       its own line. */
+    if (!app->cheat_db.busy && app->cheat_db.status_seen) {
+        app->cheat_db.status[0] = '\0';
+        app->cheat_db.detail[0] = '\0';
+        app->cheat_db.status_ok = false;
+    }
+    app->cheat_db.status_seen = true;
+    player_cheat_db_refresh_installed(app);
     player_app_set_view(app, VIEW_CHEAT_DB);
 }
 
@@ -1917,14 +2484,16 @@ static void player_cheat_db_start(PlayerApp *app, PlayerCheatDbJobKind kind) {
     if (!job || !job->thread) {
         if (job) package_http_cancel_destroy(job->http_cancel);
         free(job);
-        snprintf(app->cheat_db.status, sizeof(app->cheat_db.status),
-                 "CHEAT_DB_IO_ERROR: the database worker could not start.");
+        player_cheat_db_say(app, NK_CHEAT_DB_IO_ERROR, NULL,
+                            "CHEAT_DB_IO_ERROR: the database worker could not start.");
         player_app_set_view(app, VIEW_CHEAT_DB);
         return;
     }
     s_cheat_db_job = job;
     app->cheat_db.busy = true;
     app->cheat_db.fetching_sources = kind == PLAYER_CHEAT_DB_LIST;
+    app->cheat_db.detail[0] = '\0';
+    app->cheat_db.status_ok = false;
     snprintf(app->cheat_db.status, sizeof(app->cheat_db.status), "%s",
              kind == PLAYER_CHEAT_DB_LIST ? NK_UI_STR(SETTINGS_CHEAT_DB_LIST_BUSY) :
              kind == PLAYER_CHEAT_DB_DOWNLOAD ? NK_UI_STR(SETTINGS_CHEAT_DB_FILE_BUSY) :
@@ -1936,8 +2505,8 @@ static bool player_cheat_db_prepare_confirmation(PlayerApp *app) {
     char root[NK_MAX_PATH];
     if (!nk_platform_get_app_data_dir(root, sizeof(root)) ||
         !nk_cheat_db_path(root, app->cheat_db.destination, sizeof(app->cheat_db.destination))) {
-        snprintf(app->cheat_db.status, sizeof(app->cheat_db.status),
-                 "CHEAT_DB_IO_ERROR: the destination could not be resolved.");
+        player_cheat_db_say(app, NK_CHEAT_DB_IO_ERROR, NULL,
+                            "CHEAT_DB_IO_ERROR: the destination could not be resolved.");
         return false;
     }
     app->cheat_db.replace = nk_platform_file_exists(app->cheat_db.destination);
@@ -1958,7 +2527,7 @@ static void player_cheat_db_poll(PlayerApp *app) {
         app->cheat_db.status[0] = '\0';
         if (showing && !player_cheat_db_cancelled(job)) {
             if (job->result != NK_CHEAT_DB_OK) {
-                snprintf(app->cheat_db.status, sizeof(app->cheat_db.status), "%s", job->error);
+                player_cheat_db_say(app, job->result, NULL, job->error);
             } else {
                 /* The source list is ordered. Confirm the first source before using its URL. */
                 app->cheat_db.source = job->sources.sources[0];
@@ -1966,11 +2535,12 @@ static void player_cheat_db_poll(PlayerApp *app) {
                 (void)player_cheat_db_prepare_confirmation(app);
             }
         }
-    } else if (job->result != NK_CHEAT_DB_OK) {
-        snprintf(app->cheat_db.status, sizeof(app->cheat_db.status), "%s", job->error);
     } else {
-        snprintf(app->cheat_db.status, sizeof(app->cheat_db.status), "%s",
-                 NK_UI_STR(SETTINGS_CHEAT_DB_INSTALLED));
+        player_cheat_db_say(app, job->result, &job->counts, job->error);
+        app->cheat_db.status_seen = app->active_view == VIEW_CHEAT_DB ||
+                                    app->active_view == VIEW_CHEAT_DB_BUSY ||
+                                    app->active_view == VIEW_CHEAT_DB_CONFIRM;
+        player_cheat_db_refresh_installed(app);
     }
     package_http_cancel_destroy(job->http_cancel);
     free(job);
@@ -2012,8 +2582,8 @@ static void player_cheat_db_poll_picker(PlayerApp *app) {
         memcpy(app->cheat_db.import_path, s_cheat_db_pick, sizeof(app->cheat_db.import_path));
         (void)player_cheat_db_prepare_confirmation(app);
     } else if (result == 3) {
-        snprintf(app->cheat_db.status, sizeof(app->cheat_db.status),
-                 "CHEAT_DB_IO_ERROR: the file picker could not read the selected path.");
+        player_cheat_db_say(app, NK_CHEAT_DB_IO_ERROR, NULL,
+                            "CHEAT_DB_IO_ERROR: the file picker could not read the selected path.");
     }
 }
 
@@ -2090,6 +2660,11 @@ static void player_online_play_list_start(PlayerApp *app, bool refresh) {
                                              "current list.");
         return;
     }
+    if (!app->online_play_list_downloadable) {
+        /* No transport: no thread, and no "Downloading" line for a download that cannot start. */
+        player_online_play_load_shipped(app, nk_adhoc_list_status_text(NK_ADHOC_LIST_UNSUPPORTED));
+        return;
+    }
     if (s_adhoc_list_job != NULL || (app->online_play_list_live && !refresh)) return;
     if (app->online_play_list.count == 0u) {
         player_online_play_load_shipped(app, "");
@@ -2101,8 +2676,7 @@ static void player_online_play_list_start(PlayerApp *app, bool refresh) {
     }
     if (!job || !job->thread) {
         free(job);
-        player_online_play_load_shipped(app, "The list could not be downloaded: Nakagawa "
-                                             "could not start the download.");
+        player_online_play_load_shipped(app, "Couldn't start the download.");
         return;
     }
     s_adhoc_list_job = job;
@@ -2238,6 +2812,10 @@ static void player_online_play_open_servers(PlayerApp *app) {
 
 static void player_update_open_release_page(PlayerApp *app) {
     const char *url = app->update.check.newest.page_url;
+    if (app->update.phase == PLAYER_UPDATE_FAILED &&
+        nk_update_error_distrusts_release(app->update.error.code)) {
+        return;   /* the page offers no such button then */
+    }
     /* Only this repository's release pages, as the check verified. */
     if (!nk_update_is_release_page(url)) {
         return;
@@ -2385,6 +2963,11 @@ static int SDLCALL player_report_thread_main(void *userdata) {
     argv[argc++] = "--json";
     if (!job->create) argv[argc++] = "--preview";
     if (!job->create || job->skip_doctor) argv[argc++] = "--no-doctor";
+    /* The commit the About page shows: an installed copy has no git folder for the report to ask (#4316). */
+    if (NK_PLAYER_BUILD_COMMIT[0] != '\0') {
+        argv[argc++] = "--build-commit";
+        argv[argc++] = NK_PLAYER_BUILD_COMMIT;
+    }
     if (job->title_id[0] != '\0') {
         argv[argc++] = "--title";
         argv[argc++] = job->title_id;
@@ -2662,7 +3245,10 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_OPEN_CONTROLLER:
             player_app_set_view(app, VIEW_CONTROLLER_SETTINGS);
             break;
-        case PLAYER_UI_SETTINGS_OPEN_ONLINE: player_app_set_view(app, VIEW_ONLINE_SETTINGS); break;
+        case PLAYER_UI_SETTINGS_OPEN_ONLINE:
+            app->local_play_notice[0] = '\0';
+            player_app_set_view(app, VIEW_ONLINE_SETTINGS);
+            break;
         case PLAYER_UI_SETTINGS_OPEN_NOTICES: (void)player_app_open_prerequisite_about(app); break;
         case PLAYER_UI_SETTINGS_OPEN_REMOVE_TOOLS:
             player_app_set_view(app, VIEW_CONFIRM_REMOVE_TOOLS);
@@ -2686,6 +3272,8 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
                 player_app_achievements_card_not_now(app);
             } else if (app->active_view == VIEW_ACHIEVEMENTS_SIGN_IN) {
                 player_app_close_achievements_sign_in(app);
+            } else if (app->active_view == VIEW_PREREQ_ABOUT && app->license_doc.open) {
+                player_app_close_license_document(app);
             } else player_app_set_view(app, VIEW_SETTINGS);
             break;
         case PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY: player_online_play_open_page(app); break;
@@ -2705,13 +3293,32 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_REFRESH_ONLINE_PLAY_SERVERS:
             player_online_play_list_start(app, true);
             break;
-        case PLAYER_UI_SETTINGS_ONLINE_PLAY_TURN_ON: (void)player_app_online_play_turn_on(app); break;
+        case PLAYER_UI_SETTINGS_ONLINE_PLAY_TURN_ON:
+            /* The card page shows one card: Local play's while local_play_card is set. */
+            if (app->local_play_card) (void)player_app_local_play_turn_on(app);
+            else (void)player_app_online_play_turn_on(app);
+            break;
+        case PLAYER_UI_SETTINGS_TOGGLE_LOCAL_PLAY:
+            /* Off: the card. On: off at once (#4085). */
+            player_app_set_local_play(app, !app->settings.local_play);
+            break;
+        case PLAYER_UI_SETTINGS_LOCAL_PLAY_HOST_HERE: (void)player_app_local_play_card_host(app); break;
         case PLAYER_UI_SETTINGS_ONLINE_PLAY_NOT_NOW: player_app_online_play_not_now(app); break;
         case PLAYER_UI_SETTINGS_NEW_CONSOLE_ID: player_online_play_new_console_id(app); break;
-        case PLAYER_UI_SETTINGS_TOGGLE_ONLINE:
-            player_app_set_online_mode(app, !app->settings.online_mode);
+        case PLAYER_UI_SETTINGS_TOGGLE_NEWS:
+            player_app_toggle_online_feature(app, 0);
+            if (!app->settings.online_news) player_news_clear(app);
             break;
-        case PLAYER_UI_SETTINGS_TOGGLE_NEWS: player_app_toggle_online_feature(app, 0); break;
+        case PLAYER_UI_SETTINGS_REFRESH_NEWS:
+            if (app->settings.online_news && !app->news_job) app->news_state = NK_NEWS_IDLE;
+            break;
+        case PLAYER_UI_SETTINGS_OPEN_NEWS_LINK:
+            if (app->settings.online_news && choice_index >= 0 &&
+                (size_t)choice_index < app->news_feed.count) {
+                const char *url = app->news_feed.items[choice_index].link;
+                if (nk_news_link_allowed(url)) player_open_link(app, NK_UI_STR(ABOUT_NEWS), url);
+            }
+            break;
         case PLAYER_UI_SETTINGS_TOGGLE_REPORTS: player_app_toggle_online_feature(app, 1); break;
         case PLAYER_UI_SETTINGS_TOGGLE_DEVELOPER:
             player_app_set_developer_mode(app, !app->settings.developer_mode);
@@ -2719,6 +3326,15 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_OPEN_DEVELOPER_LOG: (void)player_app_open_developer_log(app); break;
         case PLAYER_UI_SETTINGS_OPEN_LICENSE_TEXTS:
             (void)player_app_request_license_folder(app);
+            break;
+        case PLAYER_UI_SETTINGS_OPEN_DOC_LICENSE:
+            (void)player_app_open_license_document(app, PLAYER_LICENSE_DOC_LICENSE);
+            break;
+        case PLAYER_UI_SETTINGS_OPEN_DOC_NOTICE:
+            (void)player_app_open_license_document(app, PLAYER_LICENSE_DOC_NOTICE);
+            break;
+        case PLAYER_UI_SETTINGS_OPEN_DOC_CREDITS:
+            (void)player_app_open_license_document(app, PLAYER_LICENSE_DOC_CREDITS);
             break;
         case PLAYER_UI_SETTINGS_REMOVE_TOOLS: player_app_remove_prerequisites(app); break;
         case PLAYER_UI_SETTINGS_OPEN_FACTORY_RESET:
@@ -2742,6 +3358,16 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             player_app_set_view(app, VIEW_PSP_FONTS);
             break;
         case PLAYER_UI_SETTINGS_IMPORT_FONTS: app->request_font_folder_picker = true; break;
+        case PLAYER_UI_SETTINGS_IMPORT_DISC_FONTS:
+            if (s_content_import && s_content_import->font) {
+                content_import_refused(app, true, "Wait for the current font import to finish.");
+            } else {
+                (void)player_app_fonts_import_from_disc(app);
+            }
+            break;
+        case PLAYER_UI_SETTINGS_TOGGLE_FONT_DETAILS:
+            if (app->active_view == VIEW_PSP_FONTS) app->fonts_page_details = !app->fonts_page_details;
+            break;
         case PLAYER_UI_SETTINGS_REMOVE_FONTS: player_app_fonts_remove_imports(app); break;
         case PLAYER_UI_SETTINGS_PSP_FONTS: (void)player_app_fonts_import_from_psp(app); break;
         case PLAYER_UI_SETTINGS_NONE:
@@ -2838,6 +3464,9 @@ static void player_ui_controller_apply(PlayerApp *app, PlayerUiControllerOp op,
                 (void)input_settings_toggle_scope(input, player_app_selected_disc_id(app));
             }
             break;
+        case PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD:
+            input_settings_toggle_touch_pad(input);
+            break;
         case PLAYER_UI_CONTROLLER_CALIBRATION_FINISH:
             (void)input_settings_finish_calibration_extremes(input);
             break;
@@ -2880,12 +3509,47 @@ static void player_ui_developer_log_apply(PlayerApp *app, PlayerUiDeveloperLogOp
     }
 }
 
+/* Whether the action's title_index is a position in the library list (#4555): the actions
+   the library, title page, Remove, Stop and queue controls raise for one game. Every other
+   action's title_index is unused or means something else (a settings part, a controller slot),
+   and the error card's report actions find their game from the error itself. */
+static bool player_ui_action_names_game(const PlayerUiAction *action) {
+    switch (action->kind) {
+        case PLAYER_UI_ACTION_PRIMARY:
+        case PLAYER_UI_ACTION_OPEN_SAVE_FOLDER:
+        case PLAYER_UI_ACTION_REMOVE_CONFIRM:
+        case PLAYER_UI_ACTION_REPORT_PROBLEM:
+        case PLAYER_UI_ACTION_CHECK_INPUT_AGAIN:
+        case PLAYER_UI_ACTION_OPEN_BUILD_INPUT_FOLDER:
+        case PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE:
+        case PLAYER_UI_ACTION_REPLACE_ANDROID_PACKAGE:
+        case PLAYER_UI_ACTION_HIDE_FONT_NOTE:
+            return true;
+        case PLAYER_UI_ACTION_QUEUE:
+            return (PlayerUiQueueOp)action->primary != PLAYER_UI_QUEUE_RESUME &&
+                   (PlayerUiQueueOp)action->primary != PLAYER_UI_QUEUE_PAUSE;
+        case PLAYER_UI_ACTION_REBUILD:
+            return (PlayerUiRebuildOp)action->primary == PLAYER_UI_REBUILD_TITLE;
+        default:
+            return false;
+    }
+}
+
 static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
                                      const PlayerUiAction *action) {
     int index;
     /* Most frames carry no action, and its title_index is 0: selecting that
        index here made every open title page show the first game (#1301). */
     if (app == NULL || action == NULL || action->kind == PLAYER_UI_ACTION_NONE) return;
+    if (action->kind == PLAYER_UI_ACTION_QUIT) {
+        /* The question the player answered already said what a running game loses. */
+        if (player_app_close_decision(app, true) == PLAYER_CLOSE_QUIT) app->should_quit = true;
+        return;
+    }
+    if (action->kind == PLAYER_UI_ACTION_LEAVE_FULL_SCREEN) {
+        if (app->settings.launcher_fullscreen) player_app_toggle_launcher_fullscreen(app);
+        return;
+    }
     if (action->kind == PLAYER_UI_ACTION_WIZARD) {
         player_ui_wizard_apply(app, (PlayerUiWizardOp)action->primary);
         return;
@@ -2938,7 +3602,15 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         } else if (action->title_index < (size_t)app->game_count) {
             int index = (int)action->title_index;
             const char *disc_id = app->games[index].disc_id;
-            if (op == PLAYER_UI_QUEUE_ADD) {
+            if (action->choice_index >= 0 && (op == PLAYER_UI_QUEUE_REMOVE ||
+                op == PLAYER_UI_QUEUE_EARLIER || op == PLAYER_UI_QUEUE_LATER)) {
+                int at = action->choice_index;
+                if (at < app->rebuild_queue.count &&
+                    strcmp(app->rebuild_queue.entries[at].disc_id, disc_id) == 0) {
+                    (void)player_app_build_queue_edit(app, at, op == PLAYER_UI_QUEUE_REMOVE ? 0
+                        : op == PLAYER_UI_QUEUE_EARLIER ? -1 : 1);
+                }
+            } else if (op == PLAYER_UI_QUEUE_ADD) {
                 (void)player_app_build_queue_add(app, index);
             } else if (op == PLAYER_UI_QUEUE_REMOVE) {
                 (void)player_app_build_queue_remove(app, disc_id);
@@ -2952,7 +3624,18 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     if (action->kind == PLAYER_UI_ACTION_REBUILD) {
         /* Games an older Nakagawa built: the prompt, the library banner, the
            launch reminder and the title page's Rebuild. */
-        switch ((PlayerUiRebuildOp)action->primary) {
+        PlayerUiRebuildOp op = (PlayerUiRebuildOp)action->primary;
+        if (action->choice_index == 1) {
+            if (op == PLAYER_UI_REBUILD_ALL) {
+                (void)player_app_rebuild_packages(app, NULL);
+            } else if (op == PLAYER_UI_REBUILD_NOW && player_app_rebuild_reminder_visible(app)) {
+                (void)player_app_rebuild_packages(app, app->outdated.reminder_game.disc_id);
+            } else if (op == PLAYER_UI_REBUILD_TITLE && action->title_index < (size_t)app->game_count) {
+                (void)player_app_rebuild_packages(app, app->games[action->title_index].disc_id);
+            }
+            return;
+        }
+        switch (op) {
             case PLAYER_UI_REBUILD_ALL:
                 if (player_app_rebuild_prompt_visible(app)) {
                     player_app_rebuild_prompt_answer(app, true);
@@ -3024,6 +3707,21 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         }
         return;
     }
+    if (action->kind == PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE) {
+        /* The title page's Choose exported file (#4212): the picker opens in the next frame. */
+        (void)player_app_android_file_ask(app, (int)action->title_index);
+        return;
+    }
+    if (action->kind == PLAYER_UI_ACTION_REPLACE_ANDROID_PACKAGE) {
+        /* The inbox notice's Replace and play (#4498): it asks first; then the launch replaces
+           the installed package only once the inbox's passes Import's check, and starts the game. */
+        (void)player_app_request_replace_and_play(app, (int)action->title_index);
+        return;
+    }
+    if (action->kind == PLAYER_UI_ACTION_ADD_BUILD) {
+        player_app_add_build_answer(app, action->choice_index == 1);
+        return;
+    }
     if (action->kind == PLAYER_UI_ACTION_OPEN_BUILD_INPUT_FOLDER) {
         const char *path = app->package_build_preflight.action_folder;
         if (action->title_index < (size_t)app->game_count && path[0]) {
@@ -3045,40 +3743,35 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         return;
     }
     /* The build, build tool download and error screens. */
-    if (action->kind == PLAYER_UI_ACTION_CANCEL_BUILD) {
-        player_app_cancel_package_build(app);
-        player_app_set_view(app, VIEW_LIBRARY);
+    if (action->kind == PLAYER_UI_ACTION_CANCEL_BUILD ||
+        action->kind == PLAYER_UI_ACTION_PREREQ_CANCEL) {
+        player_app_back_from_build(app);
+        return;
+    }
+    if (action->kind == PLAYER_UI_ACTION_KEEP_JOB ||
+        action->kind == PLAYER_UI_ACTION_CONFIRM_CANCEL_JOB) {
+        player_app_answer_cancel_job(app, action->kind == PLAYER_UI_ACTION_CONFIRM_CANCEL_JOB);
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_LEAVE_BUILD) {
         player_app_set_view(app, VIEW_LIBRARY);
         return;
     }
+    if (action->kind == PLAYER_UI_ACTION_BUILD_DETAILS) {
+        uint64_t build = app->build_session.session_generation;
+        app->build_details_generation = app->build_details_generation == build ? 0u : build;
+        return;
+    }
     if (action->kind == PLAYER_UI_ACTION_PREREQ_ACCEPT) {
         player_app_prereq_accept(app, app->prerequisites.bootstrap_python);
         return;
     }
-    if (action->kind == PLAYER_UI_ACTION_PREREQ_CANCEL) {
-        player_app_prereq_cancel(app);
-        return;
-    }
     if (action->kind == PLAYER_UI_ACTION_ERROR_RECOVER) {
-        if (app->last_error.return_view == VIEW_PREREQ_CONSENT &&
-            app->prerequisites.phase == PLAYER_PREREQ_FAILED) {
-            player_app_prereq_retry(app);
-        } else {
-            player_app_set_view(app, app->last_error.return_view);
-            if (strcmp(app->last_error.error_code, "ISO_CORRUPT") == 0 ||
-                strcmp(app->last_error.error_code, "SOURCE_NOT_FOUND") == 0 ||
-                strncmp(app->last_error.error_code, "PBP_", 4) == 0 ||
-                strncmp(app->last_error.error_code, "DISC_IMAGE_", 11) == 0 ||
-                strcmp(app->last_error.error_code, "DISC_NOT_PSP") == 0) {
-                app->request_file_picker = true;
-            }
-        }
+        player_app_error_recover(app);
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_CANCEL_SAVES_MOVE) {
+        player_app_discard_launch_request(app);
         /* The launch worker stops after the save it copies and goes back to the library. */
         if (app->launch_pending && app->stick_move_active) app->stick_move_cancel_requested = true;
         return;
@@ -3112,11 +3805,14 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     }
     if (action->kind == PLAYER_UI_ACTION_OPEN_NOTICES) {
         /* The third-party notices are the existing licences screen. */
+        player_app_close_license_document(app);
         player_app_set_view(app, VIEW_PREREQ_ABOUT);
         return;
     }
     if (action->title_index >= (size_t)app->game_count) return;
     index = (int)action->title_index;
+    if (app->request_launch && app->request_launch_index != index)
+        player_app_discard_launch_request(app);
     app->selected_game_index = index;
     if (action->kind == PLAYER_UI_ACTION_OPEN_SAVE_FOLDER) {
         player_ui_open_save_folder(app, action->title_index);
@@ -3159,10 +3855,12 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
 
 /* nk_ui draws the frame at the window's real size, from the output's pixels. */
 static bool player_run_sign_in_pending(const PlayerRun *run);
+static bool player_run_window_seen(const PlayerRun *run);
 
 static void player_render_active_ui(PlayerRun *run, PlayerUiNk *next_ui, PlayerApp *app,
                                     SDL_Renderer *renderer, SDL_Window *window) {
     PlayerUiAction action = {PLAYER_UI_ACTION_NONE, PLAYER_UI_PRIMARY_NONE, 0u, -1};
+    player_ui_nk_set_window_seen(next_ui, player_run_window_seen(run));
     /* The sign-in form's SIGN IN waits while a sign-in is on its way (#1316). */
     app->achievements_sign_in_pending = player_run_sign_in_pending(run);
     bool drawn = player_ui_nk_view_active(next_ui, app) &&
@@ -3172,6 +3870,10 @@ static void player_render_active_ui(PlayerRun *run, PlayerUiNk *next_ui, PlayerA
     if (drawn || action.kind != PLAYER_UI_ACTION_NONE) {
         player_ui_nk_apply_action(run, app, &action);
     }
+    /* Settings can cover About without popping its route. Require an About
+     * frame that is still visible after applying the action. */
+    if (drawn && player_view_is_library(app->active_view) && player_ui_nk_about_open(next_ui))
+        player_news_start(app);
     if (!drawn) {
         /* The launcher draws every view (player_ui_nk_draws_view); a frame it
            could not draw is cleared. */
@@ -3283,6 +3985,7 @@ static PlayerOutdatedScanJob *player_outdated_scan_poll(PlayerApp *app,
 static int SDLCALL player_package_status_thread_main(void *userdata) {
     PlayerPackageStatusJob *job = (PlayerPackageStatusJob *)userdata;
     if (!job) return 1;
+    player_ui_test_package_gate_wait(&job->game);
     player_ui_test_delay_package_status_worker(player_closing);
     char default_root[NK_MAX_PATH];
     const char *root = NULL;
@@ -3362,30 +4065,8 @@ static void player_package_status_queue_game(PlayerApp *app, int game_index,
                                              bool force,
                                              bool requested[MAX_LIBRARY_GAMES],
                                              bool force_requested[MAX_LIBRARY_GAMES]) {
-    if (!app || game_index < 0 || game_index >= app->game_count) return;
-    const PlayerRuntimePackageCacheEntry *cached =
-        &app->runtime_package_cache[game_index];
-    const GameRecord *game = &app->games[game_index];
-    bool same_game = player_runtime_package_cache_entry_is_for(cached, game);
-    /* Worker creation failures recover on a bounded title-keyed backoff.
-       Explicit retries bypass the deadline; ordinary selection and periodic
-       scans can re-arm only after it expires. */
-    bool worker_start_failed =
-        player_app_runtime_package_worker_start_failed(app, game);
-    bool retry_due = player_app_runtime_package_worker_start_failed_retry_due(
-        app, game, SDL_GetTicks());
-    if (!force && worker_start_failed && !retry_due) return;
-    if (!force && same_game && cached->validation_failed &&
-        !worker_start_failed) return;
-    requested[game_index] = true;
-    if (force) force_requested[game_index] = true;
-    /* A queued-but-not-yet-started title has no status of its own. Claiming it
-       as checking keeps the card from offering a build for a package that may
-       already be prepared; a title that already has a status keeps it, so the
-       BUILD/REBUILD actions do not blink away on every rescan. */
-    if (!same_game || !cached->status_valid) {
-        player_app_runtime_package_cache_mark_pending(app, game_index);
-    }
+    player_app_package_status_queue_game(app, game_index, force, SDL_GetTicks(), requested,
+                                         force_requested);
 }
 
 static void player_package_status_queue_all(PlayerApp *app,
@@ -3398,34 +4079,18 @@ static void player_package_status_queue_all(PlayerApp *app,
     }
 }
 
-/* Picks the next queued title to check: the selected one, then the titles the
-   launcher shows, then one a build or staging asked for. A title off screen
-   waits until it is shown: a full check hashes the disc's executable and
-   modules, and checking every title of a large library at every start read
-   every disc. While no launcher view is drawn, any queued title goes, in
-   library order. */
+/* Picks the next queued title to check (player_app_package_status_pick) from the titles the
+   launcher shows; while no launcher view is drawn, any queued title goes. */
 static int player_package_status_pick(const PlayerApp *app, const PlayerUiNk *next_ui,
                                       const bool requested[MAX_LIBRARY_GAMES],
                                       const bool force_requested[MAX_LIBRARY_GAMES]) {
-    int selected = app->selected_game_index;
+    int shown[PLAYER_UI_SHOWN_TITLES_MAX] = {0};
     bool shown_only = player_ui_nk_view_active(next_ui, app);
-    if (selected >= 0 && selected < app->game_count && requested[selected]) {
-        return selected;
-    }
-    if (shown_only) {
-        int shown[PLAYER_UI_SHOWN_TITLES_MAX];
-        size_t shown_count = player_ui_nk_shown_titles(next_ui, shown,
-                                                       PLAYER_UI_SHOWN_TITLES_MAX);
-        for (size_t i = 0; i < shown_count; i++) {
-            if (shown[i] >= 0 && shown[i] < app->game_count && requested[shown[i]]) {
-                return shown[i];
-            }
-        }
-    }
-    for (int i = 0; i < app->game_count; i++) {
-        if (requested[i] && (!shown_only || force_requested[i])) return i;
-    }
-    return -1;
+    size_t shown_count = shown_only ? player_ui_nk_shown_titles(next_ui, shown,
+                                                                PLAYER_UI_SHOWN_TITLES_MAX)
+                                    : 0u;
+    return player_app_package_status_pick(app, shown_only, shown, shown_count, requested,
+                                          force_requested);
 }
 
 static bool player_package_status_start_next(
@@ -3455,7 +4120,8 @@ static bool player_package_status_start_next(
         strcmp(build_check_disc_id, job->game.disc_id) == 0 &&
         build_check_session_generation != 0 &&
         app->build_session.session_generation == build_check_session_generation) {
-        job->build_session_generation = build_check_session_generation;
+        /* Only the card the build was made for, not another image of its disc ID. */
+        job->build_session_generation = player_app_build_check_generation(app, index);
     }
     player_ui_test_catalog_begin(&job->catalog_test);
     snprintf(job->runtime_root, sizeof(job->runtime_root), "%s",
@@ -3465,6 +4131,14 @@ static bool player_package_status_start_next(
     PlayerRuntimePackageCacheEntry *cached =
         &app->runtime_package_cache[index];
     cached->explicit_retry_pending = false;
+    if (job->build_session_generation && player_app_rebuild_queue_owns_build(app)) {
+        if (!player_app_rebuild_check_target(app, index, &job->game)) {
+            /* Another image of this disc is being checked. */
+            job->build_session_generation = 0;
+        } else if (job->game.enhancement_package_id[0]) {
+            player_app_enhancement_sources(app, &job->enhancement_sources);
+        }
+    }
     bool same_game = player_runtime_package_cache_entry_is_for(cached, &job->game);
     if (same_game) {
         job->prior_status_valid = cached->status_valid;
@@ -3507,6 +4181,9 @@ static bool player_package_status_start_next(
         return false;
     }
     *job_slot = job;
+    if (job->build_session_generation) {
+        player_ui_test_report_build_check_start(app, next_ui, index, job->force);
+    }
     return true;
 }
 
@@ -3536,6 +4213,21 @@ static void player_package_status_finish(PlayerApp *app,
        permanent failure badge that outranks that later result. */
     if (current_index >= 0) {
         player_app_runtime_package_worker_start_failed_clear(app, &job->game);
+    }
+    /* The build may be for a different package than PLAY. Settle that
+       exact session without publishing its result to the selected card. A build whose
+       game has gone is the queue step's to retire (#4485). */
+    int build_card = player_app_build_check_card(app);
+    if (build_card >= 0 && build_card != current_index &&
+        build_check_pending && *build_check_pending &&
+        build_check_cache_generation && job->build_session_generation &&
+        job->build_session_generation == app->rebuild_queue.build_generation &&
+        player_app_rebuild_queue_owns_build(app)) {
+        *build_check_pending = false;
+        *build_check_cache_generation = 0;
+        player_app_rebuild_queue_build_checked(app, job->status == NK_RUNTIME_PACKAGE_OK &&
+                                                    job->runtime_available);
+        player_package_status_queue_game(app, build_card, true, requested, force_requested);
     }
     if (current_index >= 0 && cache_generation_matches) {
         if (job->status == NK_RUNTIME_PACKAGE_OK && job->runtime_available) {
@@ -3573,7 +4265,8 @@ static void player_package_status_finish(PlayerApp *app,
 
     /* The finished job owns the build's outcome only when it is still the same
        disc: a library edit between the build and its check can move the entry,
-       and the index it had then is not an identity. */
+       and the index it had then is not an identity. Nor is the package: another
+       image of the disc can name the same one (#4485). */
     bool handles_build = build_check_pending && *build_check_pending &&
                          current_index >= 0 && build_check_disc_id &&
                          strcmp(build_check_disc_id, job->game.disc_id) == 0 &&
@@ -3581,8 +4274,17 @@ static void player_package_status_finish(PlayerApp *app,
                          *build_check_session_generation != 0 &&
                          job->build_session_generation ==
                              *build_check_session_generation &&
-                         app->build_session.session_generation ==
+                         player_app_build_check_generation(app, current_index) ==
                              *build_check_session_generation;
+    /* The ordinary cache update above still describes the package on disk.
+       Only a successful build may take the result as its own. */
+    if (handles_build) {
+        *build_check_pending = false;
+        *build_check_cache_generation = 0;
+        /* The build queue goes on only now (#4558). */
+        player_app_build_check_reported(app);
+        handles_build = player_app_build_ready_for_check(app);
+    }
     if (handles_build) {
         player_ui_test_report_post_build_validation(
             (int)job->status, job->reason, job->build_session_generation,
@@ -3592,8 +4294,6 @@ static void player_package_status_finish(PlayerApp *app,
         /* A Rebuild all build ends in the queue: the user stays where they
            are, and a failed check leaves the old package, which still plays. */
         bool queued_build = player_app_rebuild_queue_owns_build(app);
-        *build_check_pending = false;
-        *build_check_cache_generation = 0;
         /* Keep the completed session identity as a one-shot latch. The build
            state remains complete after its view changes, and the main loop
            must not queue the same post-build validation again. */
@@ -3865,7 +4565,7 @@ static void finish_staging_job(PlayerApp *app, PlayerStagingJob *job) {
         (result == NK_ERROR_CANCELLED || player_app_wizard_cancel_requested(app))) {
         player_app_finish_content_import(app, false);
         app->wizard.step = WIZARD_STEP_SELECT_GAME;
-        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message), "Import cancelled.");
+        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message), "Import canceled.");
         job->completion_handled = true;
         return;
     }
@@ -4002,9 +4702,9 @@ static void start_psn_job(PlayerApp *app, PlayerPsnJob **job_slot) {
         player_app_psn_conversion_finish(app);
         player_app_finish_content_import(app, false);
         player_show_picked_refusal(app, "INTERNAL_ERROR",
-                                   disc_image ? "Disc image not expanded" : "Package not converted",
+                                   disc_image ? "Disc image not expanded" : "Couldn't convert the PSN file",
                                    disc_image ? "Nakagawa could not start expanding the disc image. Try again."
-                                              : "Nakagawa could not start converting the package. Try again.");
+                                              : "Nakagawa couldn't start converting the PSN file. Try again.");
         return;
     }
     *job_slot = job;
@@ -4032,7 +4732,7 @@ static void finish_psn_job(PlayerApp *app, PlayerPsnJob *job) {
     if (cancelled_import) {
         player_app_finish_content_import(app, false);
         app->wizard.step = WIZARD_STEP_SELECT_GAME;
-        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message), "Import cancelled.");
+        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message), "Import canceled.");
         return;
     }
     if (job->ok && job->package.disc_format != NK_DISC_FORMAT_NONE) {
@@ -4047,17 +4747,14 @@ static void finish_psn_job(PlayerApp *app, PlayerPsnJob *job) {
             player_app_content_import_matches(app, source) ||
             player_stage_path_is_imported_disc(source) ? source : NULL);
     } else if (strcmp(job->code, "CANCELLED") == 0) {
-        if (app->active_view == VIEW_SETUP_WIZARD) {
-            snprintf(app->wizard.status_message, sizeof(app->wizard.status_message), "%.200s",
-                     job->message);
-        }
+        player_app_psn_conversion_canceled(app, job->message);
     } else if (strcmp(job->code, "HOMEBREW_ALREADY_ADDED") == 0) {
         player_app_refuse_homebrew_elsewhere(app, &job->package, NULL, 0u);
     } else if (job->package.disc_format != NK_DISC_FORMAT_NONE) {
         player_show_picked_refusal(app, job->code, player_disc_refusal_title(job->code),
                                    job->message);
     } else {
-        player_show_picked_refusal(app, job->code, "Package not converted", job->message);
+        player_show_picked_refusal(app, job->code, "Couldn't convert the PSN file", job->message);
     }
     player_app_content_import_inspected(app);
 }
@@ -4226,6 +4923,204 @@ static void destroy_disc_check_job(PlayerDiscCheckJob **job_slot) {
     if (job->mutex) SDL_DestroyMutex(job->mutex);
     free(job);
     *job_slot = NULL;
+}
+
+/* Size labels are snapshots, never work for a draw or an expose. Each tree
+   gets its own budget so a large tools folder cannot hide the other sizes. */
+typedef struct {
+    SDL_Thread *thread;
+    SDL_AtomicInt done;
+    SDL_AtomicInt cancel;
+    char runtime_root[NK_MAX_PATH];
+    bool build, covers;
+    char shared_size[32], tools_size[32], cover_size[32];
+} PlayerStorageJob;
+
+typedef struct {
+    uint64_t volume, high, low;
+} PlayerStorageFileId;
+
+typedef struct {
+    char path[NK_MAX_PATH];
+    uint64_t bytes, deadline;
+    unsigned depth, remaining;
+    bool incomplete;
+    SDL_AtomicInt *cancel;
+    /* Every file seen so far, by identity, so a file with several hard links
+       counts once. Open addressing: an all-zero slot is empty. */
+    PlayerStorageFileId *seen;
+    size_t seen_count, seen_slots;
+} PlayerStorageWalk;
+
+static bool player_storage_skipped(const char *name, void *context) {
+    PlayerStorageWalk *walk = context;
+    (void)name;
+    walk->incomplete = true;
+    return false;
+}
+
+static bool player_storage_id_empty(const PlayerStorageFileId *id) {
+    return !(id->volume | id->high | id->low);
+}
+
+static size_t player_storage_id_slot(const PlayerStorageFileId *id, size_t slots) {
+    uint64_t hash = id->low ^ (id->high * 0x9E3779B97F4A7C15ull) ^ (id->volume * 0xC2B2AE3D27D4EB4Full);
+    hash ^= hash >> 31;
+    hash *= 0xBF58476D1CE4E5B9ull;
+    hash ^= hash >> 29;
+    return (size_t)hash & (slots - 1u);
+}
+
+/* True for the first name of a file. A file system that gives no identity has
+   no hard links to tell apart, so such a file always counts. */
+static bool player_storage_first_name(PlayerStorageWalk *walk, const NkDirSizedEntry *entry) {
+    PlayerStorageFileId id = {entry->volume, entry->id_high, entry->id_low};
+    if (player_storage_id_empty(&id)) return true;
+    if ((walk->seen_count + 1u) * 2u > walk->seen_slots) {
+        size_t slots = walk->seen_slots ? walk->seen_slots * 2u : 1024u;
+        PlayerStorageFileId *grown = calloc(slots, sizeof(*grown));
+        if (!grown) {
+            walk->incomplete = true;
+            return false;
+        }
+        for (size_t i = 0; i < walk->seen_slots; ++i) {
+            if (player_storage_id_empty(&walk->seen[i])) continue;
+            size_t slot = player_storage_id_slot(&walk->seen[i], slots);
+            while (!player_storage_id_empty(&grown[slot])) slot = (slot + 1u) & (slots - 1u);
+            grown[slot] = walk->seen[i];
+        }
+        free(walk->seen);
+        walk->seen = grown;
+        walk->seen_slots = slots;
+    }
+    for (size_t slot = player_storage_id_slot(&id, walk->seen_slots);;
+         slot = (slot + 1u) & (walk->seen_slots - 1u)) {
+        PlayerStorageFileId *seen = &walk->seen[slot];
+        if (player_storage_id_empty(seen)) {
+            *seen = id;
+            walk->seen_count++;
+            return true;
+        }
+        if (seen->volume == id.volume && seen->high == id.high && seen->low == id.low) return false;
+    }
+}
+
+/* Sizes come from the listing itself: no call per file. */
+static bool player_storage_entry(const NkDirSizedEntry *entry, void *context) {
+    PlayerStorageWalk *walk = context;
+    if (!walk->remaining || SDL_GetAtomicInt(walk->cancel) || SDL_GetTicks() >= walk->deadline) {
+        walk->incomplete = true;
+        return false;
+    }
+    walk->remaining--;
+    if (entry->kind == NK_DIR_ENTRY_DIR) {
+        size_t len = strlen(walk->path);
+        int n = snprintf(walk->path + len, sizeof(walk->path) - len, "%c%s",
+                         nk_platform_path_separator(), entry->name);
+        if (n < 0 || (size_t)n >= sizeof(walk->path) - len) {
+            walk->incomplete = true;
+        } else {
+            walk->depth++;
+            if (walk->depth > 32 ||
+                !nk_platform_list_dir_sized(walk->path, player_storage_entry,
+                                            player_storage_skipped, walk))
+                walk->incomplete = true;
+            walk->depth--;
+        }
+        walk->path[len] = '\0';
+    } else if (entry->kind == NK_DIR_ENTRY_LINK || player_storage_first_name(walk, entry)) {
+        /* A link counts as itself and is never followed, so nothing it leads to
+           is counted through it, inside the folder or outside it. */
+        if (entry->bytes > UINT64_MAX - walk->bytes) walk->incomplete = true;
+        else walk->bytes += entry->bytes;
+    }
+    return !walk->incomplete;
+}
+
+/* An absent cache is empty. A redirected root or an incomplete listing has
+   no reliable total. */
+static void player_storage_measure(PlayerStorageJob *job, const char *root, const char *folder,
+                                   char label[32]) {
+    PlayerStorageWalk walk = {0};
+    char resolved[NK_MAX_PATH];
+    bool complete;
+    if (!root[0] || SDL_GetAtomicInt(&job->cancel)) return;
+    int n = snprintf(walk.path, sizeof(walk.path), "%s%c%s", root,
+                     nk_platform_path_separator(), folder);
+    if (n < 0 || (size_t)n >= sizeof(walk.path)) return;
+    if (!nk_platform_path_missing(walk.path)) {
+        if (!nk_platform_dir_exists(walk.path) ||
+            !nk_platform_real_path(walk.path, resolved, sizeof(resolved)) ||
+            strlen(resolved) != (size_t)n) return;
+        for (int i = 0; i < n; ++i)
+            if (!nk_platform_path_chars_equal(walk.path[i], resolved[i])) return;
+        /* Stop on the first exhausted budget and discard the subtotal. The
+           deadline is checked at each entry, not inside a filesystem call. */
+        walk.remaining = 100000;
+        walk.deadline = SDL_GetTicks() + 5000;
+        walk.cancel = &job->cancel;
+        complete = nk_platform_list_dir_sized(walk.path, player_storage_entry,
+                                              player_storage_skipped, &walk) &&
+                   !walk.incomplete;
+        free(walk.seen);
+        if (!complete) return;
+    }
+    nk_cover_art_format_size(walk.bytes, label, 32);
+}
+
+static int SDLCALL player_storage_worker(void *context) {
+    PlayerStorageJob *job = context;
+    char data[NK_MAX_PATH], root[NK_MAX_PATH];
+    bool have_data = nk_platform_resolve_app_data_dir(data, sizeof(data)) &&
+                     nk_platform_real_path(data, root, sizeof(root));
+    if (job->covers && have_data)
+        player_storage_measure(job, root, "cache/cover-art", job->cover_size);
+    /* Clear and remove honour the runtime root. Covers always use the data folder. */
+    if (job->build && job->runtime_root[0])
+        have_data = nk_platform_real_path(job->runtime_root, root, sizeof(root));
+    if (job->build && have_data) {
+        player_storage_measure(job, root, "cache/shared-libraries", job->shared_size);
+        player_storage_measure(job, root, "prerequisites", job->tools_size);
+    }
+    SDL_SetAtomicInt(&job->done, 1);
+    return 0;
+}
+
+/* One worker, with requests coalesced separately for cover downloads and
+   builds. A new request invalidates that part of an in-flight measurement. */
+static void player_storage_tick(PlayerApp *app, PlayerStorageJob *job) {
+    if (job->thread) {
+        if (!SDL_GetAtomicInt(&job->done)) return;
+        SDL_WaitThread(job->thread, NULL);
+        job->thread = NULL;
+        if (job->build && !app->measure_build_storage) {
+            memcpy(app->shared_cache_size_label, job->shared_size, sizeof(job->shared_size));
+            memcpy(app->tools_size_label, job->tools_size, sizeof(job->tools_size));
+            app->build_storage_measuring = false;
+        }
+        if (job->covers && !app->measure_cover_storage) {
+            memcpy(app->cover_art_cache_size_label, job->cover_size, sizeof(job->cover_size));
+            app->cover_storage_measuring = false;
+        }
+    }
+    if (app->active_view != VIEW_BUILD_CACHE ||
+        (!app->measure_build_storage && !app->measure_cover_storage)) return;
+    memset(job, 0, sizeof(*job));
+    job->build = app->measure_build_storage;
+    job->covers = app->measure_cover_storage;
+    app->measure_build_storage = app->measure_cover_storage = false;
+    memcpy(job->runtime_root, app->runtime_root, sizeof(job->runtime_root));
+    job->thread = SDL_CreateThread(player_storage_worker, "nakagawa-storage", job);
+    if (!job->thread) {
+        if (job->build) {
+            app->shared_cache_size_label[0] = app->tools_size_label[0] = '\0';
+            app->build_storage_measuring = false;
+        }
+        if (job->covers) {
+            app->cover_art_cache_size_label[0] = '\0';
+            app->cover_storage_measuring = false;
+        }
+    }
 }
 
 /* ---- Opt-in cover art worker (cover_art.h, #2632) --------------------------
@@ -4427,10 +5322,7 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
                     }
                 }
             }
-            if (downloaded_any &&
-                (app->active_view == VIEW_BUILD_CACHE || app->cover_art_cache_size_known)) {
-                player_app_refresh_cover_art_cache_size(app);
-            }
+            if (downloaded_any) player_app_request_storage_sizes(app, false, true);
         }
         free(job);
         cover_art->job = NULL;
@@ -4737,23 +5629,6 @@ static float player_prepare_build_fraction(const PackageBuildSession *session) {
    nothing for a long time). */
 #define PLAYER_PREPARE_HEARTBEAT_MS 30000u
 
-/* The same package age check as the launcher's "built by an older Nakagawa" prompt, run
-   here once for this game, so a new release builds its game again. Nothing is shown or saved. */
-static bool player_prepare_package_outdated(PlayerApp *app, const GameRecord *game) {
-    PlayerOutdatedScan *scan = (PlayerOutdatedScan *)calloc(1, sizeof(*scan));
-    if (!scan) return false;
-    bool outdated = false;
-    if (player_app_outdated_scan_begin(app, scan)) {
-        player_outdated_scan_run(scan);
-        for (int i = 0; i < scan->count; i++) {
-            if (scan->outdated[i] && strcmp(scan->disc_ids[i], game->disc_id) == 0) outdated = true;
-        }
-        app->outdated.scan_running = false;
-    }
-    free(scan);
-    return outdated;
-}
-
 /* One package of --prepare: the one app->games[index] selects now (its authentic package, or
  * the Ace build its enhancement_package_id names), built through the same session as BUILD
  * PACKAGE while this thread waits for its child, and counted only once it validates. A package
@@ -4862,11 +5737,12 @@ static int player_prepare_build(PlayerApp *app) {
     char selected[sizeof(game->enhancement_package_id)];
     snprintf(selected, sizeof(selected), "%s", game->enhancement_package_id);
     const bool selected_hook_only = game->enhancement_hook_only;
-    const bool outdated = player_prepare_package_outdated(app, game);
     const float authentic_span = selected[0] ? 0.40f : 0.80f;
 
     game->enhancement_package_id[0] = '\0';
     game->enhancement_hook_only = false;
+    /* Each of the two packages is kept or built again on its own age (#4325). */
+    bool outdated = player_app_selected_package_outdated(app, game);
     int code = player_prepare_build_package(app, index, outdated, 0.20f, authentic_span,
                                             "the game", "Already built: the game");
     if (code == 0 && selected[0]) {
@@ -4874,6 +5750,7 @@ static int player_prepare_build(PlayerApp *app) {
         snprintf(game->enhancement_package_id, sizeof(game->enhancement_package_id), "%s",
                  selected);
         game->enhancement_hook_only = selected_hook_only;
+        outdated = player_app_selected_package_outdated(app, game);
         code = player_prepare_build_package(app, index, outdated, 0.20f + authentic_span, 0.40f,
                                             "its Ace build", "Already built: its Ace build");
     }
@@ -4985,10 +5862,6 @@ static void player_launch_job_spawn(PlayerLaunchJob *job, bool launcher_audio_cl
    device. */
 static PlayerLaunchJob *player_launch_job_start(PlayerApp *app, int game_index,
                                                 bool launcher_audio_closed, PlayerRun *run) {
-    if (!app || app->launch_pending || app->is_game_running ||
-        game_index < 0 || game_index >= app->game_count) {
-        return NULL;
-    }
     PlayerLaunchJob *job = (PlayerLaunchJob *)calloc(1, sizeof(*job));
     if (!job) {
         (void)player_app_launch_game(app, game_index);
@@ -5066,12 +5939,54 @@ static void player_report_acceptance_runtime_unavailable(const PlayerApp *app) {
     }
 }
 
+/* A command-line run whose child ended on its own keeps its output as
+ * logs/game-<disc>-last.txt, as the launcher's stop paths do (#1303, #4201).
+ * Called once, after the wait has reaped the child; a stopped child goes through
+ * player_app_stop_game, which keeps it there. The cache file goes only once the
+ * log is kept: when it cannot be, it stays as the run's only output. Returns
+ * false when the log was not kept; a run with no output file to keep is true. */
+static bool player_keep_command_line_run_log(PlayerApp *app) {
+    if (!app->boot_event_file_path[0]) return true;
+    char kept_log[NK_MAX_PATH];
+    if (nk_launch_keep_run_log(app->boot_event_file_path, app->launch_session.disc_id,
+                               kept_log, sizeof(kept_log))) {
+        printf("[PLAYER] Game output kept in %s\n", kept_log);
+        (void)nk_remove_utf8(app->boot_event_file_path);
+        return true;
+    }
+    if (nk_platform_file_exists(app->boot_event_file_path)) {
+        fprintf(stderr, "[PLAYER] Game output could not be kept in the logs folder; "
+                        "it stays in %s\n", app->boot_event_file_path);
+    } else {
+        fprintf(stderr, "[PLAYER] Game output could not be kept: the run left no output file.\n");
+    }
+    return false;
+}
+
+/* Stop owns the one rotation. Cache cleanup is best-effort and cannot tell
+ * the caller whether keeping the log succeeded. */
+static void player_stop_command_line_game(PlayerApp *app) {
+    char kept_log[NK_MAX_PATH];
+    player_app_stop_game_with_log(app, kept_log, sizeof(kept_log));
+    if (kept_log[0]) {
+        printf("[PLAYER] Game output kept in %s\n", kept_log);
+    } else if (app->boot_event_file_path[0] && nk_platform_file_exists(app->boot_event_file_path)) {
+        fprintf(stderr, "[PLAYER] Game output could not be kept in the logs folder; "
+                        "it stays in %s\n", app->boot_event_file_path);
+    } else {
+        fprintf(stderr, "[PLAYER] No output file was found for the stopped game.\n");
+    }
+}
+
 /* PLAY for one library entry from the command line, shared by --launch-index
  * and `--launch-now --headless-launch`: the launcher's own player_app_launch_game,
- * then a wait for the child. A headless run is bounded by the timeout above. */
+ * then a wait for the child. A headless run is bounded by the timeout above.
+ * *log_not_kept reports a windowed run whose output stayed out of the logs folder. */
 static int player_run_command_line_launch(PlayerApp *app, int game_index,
-                                          const char *route, bool *started) {
+                                          const char *route, bool *started,
+                                          bool *log_not_kept) {
     if (started) *started = false;
+    if (log_not_kept) *log_not_kept = false;
     if (!player_app_launch_game(app, game_index)) {
         const char *reason = app->launch_session.last_error[0]
             ? app->launch_session.last_error
@@ -5107,10 +6022,11 @@ static int player_run_command_line_launch(PlayerApp *app, int game_index,
             fprintf(stderr,
                     "[PLAYER] HEADLESS_ACCEPTANCE status=FAIL reason=timeout timeout_ms=%u\n",
                     timeout_ms);
-            player_app_stop_game(app);
+            player_stop_command_line_game(app);
             return 7;
         }
         app->is_game_running = false;
+        player_keep_command_line_run_log(app);
         if (child_code == NK_LAUNCH_EXIT_ACCEPTANCE_REACHED) {
             printf("[PLAYER] HEADLESS_ACCEPTANCE status=PASS presented_frames=%u child_exit=%d\n",
                    app->headless_accept_presented_frames, child_code);
@@ -5140,15 +6056,18 @@ static int player_run_command_line_launch(PlayerApp *app, int game_index,
             fprintf(stderr,
                     "[PLAYER] Headless launch did not finish within %d ms; stopping the child.\n",
                     NK_HEADLESS_LAUNCH_TIMEOUT_MS);
-            player_app_stop_game(app);
+            player_stop_command_line_game(app);
             return 7;
         }
         app->is_game_running = false;
+        player_keep_command_line_run_log(app);
         printf("[PLAYER] Headless launch child exited with code %d.\n", headless_code);
         return headless_code;
     }
     int child_code = nk_launch_wait(&app->launch_session, -1);
     app->is_game_running = false;
+    bool kept = player_keep_command_line_run_log(app);
+    if (log_not_kept) *log_not_kept = !kept;
     printf("[PLAYER] %s child exited with code %d.\n", route, child_code);
     return child_code < 0 ? 6 : child_code;
 }
@@ -5188,7 +6107,8 @@ static const PlayerCliOption k_player_cli_options[] = {
      false},
     {"--stage-only", NULL, "Stage the --iso image and exit.", false, true},
     {"--prepare", NULL,
-     "Stage the --iso image, build it for this PC without a window, print progress, then exit.",
+     "Stage the --iso image, build it for this device without a window, print progress, then "
+     "exit.",
      false, true},
     {"--expect-disc", "<disc ID>", "With --prepare: refuse any disc but this one.", false, true},
     {"--launch-now", NULL, "Start the --iso game without opening the launcher window.", false,
@@ -5266,8 +6186,12 @@ static const char *player_cli_file_name(const char *arg) {
     return name;
 }
 
-/* Notes one ignored argument (its first `length` bytes) in cli->ignored. */
+/* Notes one ignored argument (its first `length` bytes) in cli->ignored, each control or
+   bidirectional character in it shown as '?' (player_visible_text, #3781). */
 static void player_cli_ignore(PlayerCli *cli, const char *text, size_t length, bool bare) {
+    char shown[sizeof(cli->ignored)];
+    length = player_visible_text(text, length, shown, sizeof(shown));
+    text = shown;
     const size_t room = sizeof(cli->ignored) - 4u; /* "..." and its NUL always fit after */
     const size_t used = strlen(cli->ignored);
     const char *gap = cli->ignored_count > 0u ? ", " : "";
@@ -5299,9 +6223,11 @@ static bool player_cli_normalize(PlayerCli *cli, int argc, char *argv[]) {
         const char *arg = argv[i];
         if (strncmp(arg, "--", 2) != 0 || arg[2] == '\0') {
             if (!cli->refusal[0]) {
+                char shown[256]; /* the refusal's words and this always fit */
+                (void)player_visible_text(arg, strlen(arg), shown, sizeof(shown));
                 snprintf(cli->refusal, sizeof(cli->refusal),
                          "Unexpected argument '%s': every option starts with -- (a game is given "
-                         "as --iso <path> or --launch-title <disc ID>).", arg);
+                         "as --iso <path> or --launch-title <disc ID>).", shown);
             }
             const char *name = player_cli_file_name(arg);
             player_cli_ignore(cli, name, strlen(name), true);
@@ -5310,13 +6236,25 @@ static bool player_cli_normalize(PlayerCli *cli, int argc, char *argv[]) {
         const char *equals = strchr(arg, '=');
         const size_t name_length = equals ? (size_t)(equals - arg) : strlen(arg);
         const PlayerCliOption *option = player_cli_find(arg, name_length);
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+        /* A misspelt harness option would leave a UI test testing nothing (#3781). */
+        if (!option && name_length >= 10u && strncmp(arg, "--ui-test-", 10u) == 0) {
+            char shown[256];
+            (void)player_visible_text(arg, name_length, shown, sizeof(shown));
+            snprintf(cli->error, sizeof(cli->error), "Unknown option: %s.", shown);
+            return false;
+        }
+#endif
         if (!option) {
             if (!cli->refusal[0]) {
-                snprintf(cli->refusal, sizeof(cli->refusal), "Unknown option: %.*s.",
-                         (int)name_length, arg);
+                char shown[256]; /* the refusal's words and this always fit */
+                (void)player_visible_text(arg, name_length, shown, sizeof(shown));
+                snprintf(cli->refusal, sizeof(cli->refusal), "Unknown option: %s.", shown);
             }
             player_cli_ignore(cli, arg, name_length, false);
-            /* `--name value`: the next argument is its value, ignored with it, never shown. */
+            /* `--name value`: the next argument is its value, ignored with it, never shown. A
+               value that starts with -- can't be told from an option, so it is named as one:
+               hiding it would hide a mistyped option too (#3781). */
             if (!equals && i + 1 < argc && strncmp(argv[i + 1], "--", 2) != 0) i++;
             continue;
         }
@@ -5558,24 +6496,11 @@ static void player_start_prerequisite_operation(PlayerApp *app) {
     /* The build tools' log goes to the one logs folder (#2003). */
     char log_dir[NK_MAX_PATH];
     if (!player_app_logs_dir(log_dir, sizeof(log_dir))) {
-        player_app_prereq_fail(app, "DISK_FULL",
+        player_app_prereq_fail(app, "DATA_DIR_UNAVAILABLE",
             "The app-data log folder could not be created. Free disk space or check permissions, then retry.");
         return;
     }
-    app->prerequisite_session_generation = app->build_session.session_generation;
-    NkResult result = package_builder_start_prerequisite_fetch(
-        &app->build_session, python_path, cli_path, data_root, log_dir,
-        app->prerequisite_bootstrap_ready);
-    if (result != NK_OK) {
-        player_app_prereq_fail(app,
-            app->build_session.failure_code[0] ? app->build_session.failure_code : "PREREQUISITE_FETCH_START_FAILED",
-            app->build_session.failure_boundary[0] ? app->build_session.failure_boundary :
-                "The build tool download could not start. Check that Nakagawa's data folder can be "
-                "written to, then try again.");
-        return;
-    }
-    app->prerequisite_fetcher_started = true;
-    app->prerequisites.current_item[0] = '\0';
+    (void)player_app_prereq_start_fetch(app, python_path, cli_path, data_root, log_dir);
 }
 
 static void player_update_prerequisite_operation(PlayerApp *app) {
@@ -5637,7 +6562,7 @@ static void player_update_prerequisite_operation(PlayerApp *app) {
                 app->build_session.cancel_file_path);
             app->prerequisite_cancel_sent = true;
         }
-        package_builder_poll(&app->build_session, SDL_GetTicks());
+        player_app_poll_package_build(app, SDL_GetTicks());
         player_app_prereq_update_progress(app,
             player_prerequisite_display_name(app, app->build_session.current_item_id),
             app->build_session.item_received_bytes, app->build_session.item_total_bytes,
@@ -5744,6 +6669,16 @@ struct PlayerRun {
     /* A compressed disc image or a PSN package given as --iso in an interactive run: taken
        once the window is open, as a picked file, so it is read and converted on the worker. */
     char deferred_pick_path[NK_MAX_PATH];
+    /* A UI action a redraw from the expose watch produced (#4308); the frame loop applies it,
+       since the watch runs inside SDL's event dispatch. */
+    PlayerUiAction expose_action;
+    unsigned expose_flow_serial;
+    char expose_enhanced_disc[PLAYER_DISC_ID_KEY_LEN];
+    /* The game a held action names (#4555), by disc ID and image: the list can change
+       before the frame loop applies the action. Empty when the action names no game. */
+    char expose_action_disc[NK_MAX_DISC_ID_LEN];
+    char expose_action_image[NK_MAX_PATH];
+    bool expose_action_pending;
     /* Entries at or after this index were not loaded from library.json: they are
        the bundled demo samples (or prepared showcase demos). */
     int user_library_count;
@@ -5810,6 +6745,7 @@ struct PlayerRun {
     PlayerPsnJob *psn_job;
     PlayerDiscCheckJob *disc_check_job;
     PlayerCoverArt cover_art;
+    PlayerStorageJob storage;
     PlayerPackageStatusJob *package_status_job;
     PlayerOutdatedScanJob *outdated_scan_job;
     bool package_status_requested[MAX_LIBRARY_GAMES];
@@ -5821,6 +6757,10 @@ struct PlayerRun {
     uint64_t build_check_session_generation;
     uint64_t build_check_cache_generation;
     bool build_check_pending;
+    /* What the host was last told about the package build, and when it was last asked
+       whether Local play may reach the home network (#5103). */
+    PackageBuildHostState build_host_state;
+    uint64_t local_network_checked_ms;
     bool running;
     uint64_t last_tick;
     /* This frame's clock step (player_frame_begin): the one clock the Controls page's
@@ -5971,6 +6911,9 @@ static int SDLCALL player_ach_http_thread_main(void *userdata) {
     const char *method = job->post_data ? "POST" : "GET";
     size_t capacity = 0u;
     bool body_ok = true;
+    /* A UI regression build answers from its own files and sends nothing (#4760). */
+    PlayerUiTestHttpRequest send = player_ui_test_achievements_transport();
+    if (!send) send = package_builder_native_transport_request;
     if (!job->user_agent[0]) {
         /* No user agent in RetroAchievements' form: nothing is sent (nk_ach_user_agent). */
         job->response_status = NK_ACH_HTTP_CLIENT_ERROR;
@@ -5978,10 +6921,9 @@ static int SDLCALL player_ach_http_thread_main(void *userdata) {
     }
     /* A badge this PC already keeps is not asked for again. */
     if (job->badge && player_ach_job_cache_read(job, &capacity)) goto finished;
-    if (!package_builder_native_transport_request(
-            &options, job->url, job->badge ? NK_ACH_BADGE_HOST : NK_ACH_HOST, method,
-            job->content_type[0] ? job->content_type : NULL,
-            job->post_data, job->post_data_size, &response)) {
+    if (!send(&options, job->url, job->badge ? NK_ACH_BADGE_HOST : NK_ACH_HOST, method,
+              job->content_type[0] ? job->content_type : NULL,
+              job->post_data, job->post_data_size, &response)) {
         /* A request the transport refused before sending is refused again the same way, so
            rc_client is told to give up, with the reason as its error text. */
         job->response_status = NK_ACH_HTTP_RETRY;
@@ -6529,7 +7471,7 @@ static void player_achievements_collect_events(PlayerRun *run) {
             run->achievements_login_abandoned = true;
             nk_ach_logout(run->achievements);
             snprintf(app->achievements_status, sizeof app->achievements_status,
-                     "Sign-in cancelled.");
+                     "Sign-in canceled.");
         }
     }
     NkAchEvent events[NK_ACH_EVENT_QUEUE];
@@ -6548,13 +7490,12 @@ static void player_achievements_collect_events(PlayerRun *run) {
                     app->achievements_signed_in = false;
                     app->achievements_account[0] = '\0';
                     snprintf(app->achievements_status, sizeof app->achievements_status,
-                             "Sign-in cancelled.");
+                             "Sign-in canceled.");
                     break;
                 }
                 if (run->achievements_signout_pending) {
                     /* Tried again: an account whose token is still stored keeps its records. */
-                    player_achievements_end_account(
-                        run, nk_platform_credential_delete(k_ach_credential_target));
+                    player_achievements_end_account(run, player_ach_credential_delete());
                     run->achievements_signout_pending = false;
                     app->achievements_signed_in = false;
                     app->achievements_account[0] = '\0';
@@ -6575,7 +7516,7 @@ static void player_achievements_collect_events(PlayerRun *run) {
                 const bool have_token = nk_ach_copy_user_token(run->achievements, token,
                                                                 sizeof token);
                 const bool stored = have_user && have_token &&
-                    nk_platform_credential_write(k_ach_credential_target, username, token);
+                    player_ach_credential_write(username, token);
                 nk_secure_zero(token, sizeof token);
                 if (!stored) {
                     nk_ach_logout(run->achievements);
@@ -6603,12 +7544,11 @@ static void player_achievements_collect_events(PlayerRun *run) {
             case NK_ACH_EVENT_LOGIN_UNREACHABLE:
                 run->achievements_login_pending = false;
                 if (run->achievements_login_abandoned) {
-                    /* Its own nk_ach_logout ended it: "Sign-in cancelled." stays. */
+                    /* Its own nk_ach_logout ended it: "Sign-in canceled." stays. */
                     run->achievements_login_abandoned = false;
                 } else if (run->achievements_signout_pending) {
                     run->achievements_signout_pending = false;
-                    player_achievements_end_account(
-                        run, nk_platform_credential_delete(k_ach_credential_target));
+                    player_achievements_end_account(run, player_ach_credential_delete());
                 } else if (!app->settings.achievements_enabled) {
                     /* The switch was turned off while this sign-in was on its way (its
                        nk_ach_logout aborted it): "RetroAchievements is off." stays, and the
@@ -6744,8 +7684,7 @@ static void player_achievements_sign_in_stored(PlayerRun *run) {
     PlayerApp *app = &run->app;
     char username[256] = "";
     char token[1024] = "";
-    if (!nk_platform_credential_read(k_ach_credential_target, username, sizeof username,
-                                     token, sizeof token)) {
+    if (!player_ach_credential_read(username, sizeof username, token, sizeof token)) {
         app->achievements_signed_in = false;
         player_achievements_rest_status(run, "Sign in to connect.");
         return;
@@ -6769,7 +7708,7 @@ static void player_achievements_start(PlayerRun *run) {
     if (!app->settings.achievements_enabled) return;
     if (!app->achievements_store_available) {
         snprintf(app->achievements_status, sizeof app->achievements_status,
-                 "Sign-in needs Windows Credential Manager, which this platform does not provide.");
+                 "Sign-in needs Windows Credential Manager, which this device doesn't have.");
         return;
     }
     if (!player_achievements_create(run)) {
@@ -7003,7 +7942,7 @@ static void player_achievements_prepare_launch(PlayerRun *run, PlayerLaunchWork 
 
 static void player_achievements_sign_out(PlayerRun *run) {
     if (!run) return;
-    bool removed = nk_platform_credential_delete(k_ach_credential_target);
+    bool removed = player_ach_credential_delete();
     player_achievements_release_channel(run);
     player_achievements_clear_list(run);
     run->app.achievements_signed_in = false;
@@ -7041,10 +7980,11 @@ static void player_achievements_settings_action(PlayerRun *run, PlayerUiSettings
         (void)player_app_open_achievements_card(app);
         return;
     }
-    if (player_ui_test_active(&run->ui_test)) {
+    if (player_ui_test_active(&run->ui_test) && !player_ui_test_achievements_from_files()) {
         /* A native UI regression run stays offline and reads no credential: the card's AGREE,
            SIGN IN, the switch's Off and Sign out are refused, and say so. The form's password
-           is wiped all the same. */
+           is wiped all the same. A run that names NK_UI_TEST_ACH_DIR (#4760) lets them work:
+           its requests are answered from that folder's files and its token stays in memory. */
         if (op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_SUBMIT) {
             char username[PLAYER_UI_RA_USERNAME_MAX + 1u];
             char password[PLAYER_UI_RA_PASSWORD_MAX + 1u];
@@ -7075,7 +8015,7 @@ static void player_achievements_settings_action(PlayerRun *run, PlayerUiSettings
                    dropped, so no sign-in is pending any more; when it is still stored, the
                    records stay and the aborted sign-in answers as LOGIN_FAILED. */
                 run->achievements_signout_pending = false;
-                const bool removed = nk_platform_credential_delete(k_ach_credential_target);
+                const bool removed = player_ach_credential_delete();
                 player_achievements_end_account(run, removed);
                 if (removed) run->achievements_login_pending = false;
             } else if (run->achievements) {
@@ -7122,6 +8062,8 @@ static void player_note_data_layout(PlayerApp *app) {
 static void player_run_init(PlayerRun *run) {
     memset(run, 0, sizeof(*run));
     player_app_init(&run->app);
+    run->app.news_available = player_ui_test_news_transport() != NULL ||
+                              package_builder_native_transport() != NULL;
     snprintf(run->app.player_version, sizeof(run->app.player_version), "%s", NK_PLAYER_VERSION);
     player_note_data_layout(&run->app);
     const char *executable_directory = SDL_GetBasePath();
@@ -7129,6 +8071,11 @@ static void player_run_init(PlayerRun *run) {
         player_app_discover_showcase(&run->app, executable_directory);
     }
     player_ui_test_init(&run->ui_test);
+    /* The transports the fetch would use (nk_adhoc_list_fetch). A build with neither uses the
+       shipped list, and the card and the picker say so (#4954). */
+    run->app.online_play_list_downloadable =
+        !player_ui_test_adhoc_list_no_transport() &&
+        nk_adhoc_list_downloadable(player_ui_test_adhoc_list_transport());
     run->launch_index = -1;
     run->override_w = 1280;
     run->override_h = 720;
@@ -7307,7 +8254,28 @@ static void player_launch_title_refused(const PlayerRun *run, const char *messag
                                         NULL);
 }
 
-static int player_claim_single_instance(PlayerRun *run) {
+/* A windowed --launch-title run whose output could not be kept in the logs folder (#4201).
+   Without a console, stderr is that folder's player-output.txt, which may be just as
+   unusable, so the warning is also shown in a box, under the same rules as a refusal. */
+static void player_launch_title_log_not_kept(const PlayerRun *run) {
+    if (run->app.launch_headless || player_ui_test_active(&run->ui_test)) return;
+    const char *cache_path = run->app.boot_event_file_path;
+    char message[NK_MAX_PATH + 128];
+    if (cache_path[0] && nk_platform_file_exists(cache_path)) {
+        (void)snprintf(message, sizeof(message),
+                       "The game's output could not be saved in the logs folder. It is still "
+                       "in %s", cache_path);
+    } else {
+        (void)snprintf(message, sizeof(message),
+                       "The game's output could not be saved in the logs folder, and the run "
+                       "left no other copy.");
+    }
+    player_host_show_simple_message_box(SDL_MESSAGEBOX_WARNING,
+                                        "Nakagawa Recomp could not keep the game's log", message,
+                                        NULL);
+}
+
+static int player_claim_single_instance(PlayerRun *run, const PlayerCli *cli) {
     char data_root[NK_MAX_PATH];
     if (run->screenshot_path || run->test_view || run->stage_only || run->app.launch_headless ||
         player_ui_test_active(&run->ui_test)) {
@@ -7339,14 +8307,30 @@ static int player_claim_single_instance(PlayerRun *run) {
     } else {
         fprintf(stderr, "[PLAYER] Nakagawa Recomp is already open; showing that window.\n");
     }
+    bool shown = false;
     if (run->instance.owner_pid > 0) {
         NkProcessHandle first;
         memset(&first, 0, sizeof(first));
         first.process_id = run->instance.owner_pid;
         first.is_active = true;
-        if (!nk_platform_bring_process_window_to_front(&first)) {
+        shown = nk_platform_bring_process_window_to_front(&first);
+        if (!shown) {
             fprintf(stderr, "[PLAYER] The open window could not be brought to the front.\n");
         }
+    }
+    /* A start from a file association, "Open with" or a shortcut has no console: what it did
+       not do is said in a box too, as a --launch-title start's is (#3781). */
+    const PlayerSecondStart second = {
+        .start_game = run->launch_now || run->launch_index_requested,
+        .disc_path = run->initial_iso_path,
+        .ignored = cli->ignored,
+        .ignored_bare = cli->ignored_bare,
+        .window_shown = shown,
+    };
+    char message[NK_MAX_PATH + 512];
+    if (!run->launch_title && player_second_start_message(&second, message, sizeof(message))) {
+        player_host_show_simple_message_box(SDL_MESSAGEBOX_WARNING, NK_UI_STR(SECOND_START_TITLE),
+                                            message, NULL);
     }
     return 0;
 }
@@ -7417,6 +8401,13 @@ static int player_load_library(PlayerRun *run) {
         }
     }
 
+    if (run->initial_iso_path && !run->stage_only && !app->launch_headless &&
+        player_app_refuse_missing_file(app, run->initial_iso_path)) {
+        fprintf(stderr, "[PLAYER] SOURCE_NOT_FOUND: the file given as --iso is not there.\n");
+        run->initial_iso_path = NULL;
+        run->populate_sample = false;
+    }
+
     /* In an interactive run, a compressed disc image or a PSN package given as --iso is
        taken once the window is open, exactly as a picked one: read whole for its identity
        and converted on the worker, with the wizard's progress and Cancel, never as a
@@ -7475,8 +8466,8 @@ static int player_load_library(PlayerRun *run) {
             fprintf(stderr, "[PLAYER] %s: %s\n", code, message);
             if (run->stage_only || app->launch_headless) return 1;
             run->populate_sample = false;
-            player_app_set_error(app, code, "Package not supported", message,
-                                 "Choose another disc", VIEW_LIBRARY);
+            player_app_set_pick_again_error(app, code, "Package not supported", message,
+                                            VIEW_LIBRARY);
             run->initial_iso_path = NULL;
         } else {
             snprintf(run->converted_iso_path, sizeof(run->converted_iso_path), "%s", package.iso_path);
@@ -7518,8 +8509,8 @@ static int player_load_library(PlayerRun *run) {
             fprintf(stderr, "[PLAYER] %s: %s\n", code, message);
             if (run->stage_only || app->launch_headless) return 1;
             run->populate_sample = false;
-            player_app_set_error(app, code, player_disc_refusal_title(code), message,
-                                 "Choose another disc", VIEW_LIBRARY);
+            player_app_set_pick_again_error(app, code, player_disc_refusal_title(code),
+                                            message, VIEW_LIBRARY);
             run->initial_iso_path = NULL;
         } else {
             snprintf(run->expanded_iso_path, sizeof(run->expanded_iso_path), "%s", package.iso_path);
@@ -7608,6 +8599,8 @@ static int player_load_library(PlayerRun *run) {
                     "from its ISO isn't supported yet. This game was not added; review its "
                     "compatibility checks before adding it to the library.";
                 fprintf(stderr, "[PLAYER] EXPERIMENTAL_LAUNCH_UNAVAILABLE: %s\n", message);
+                /* A headless run has no launcher to show the card in (#4901). */
+                if (app->launch_headless) return 3;
                 player_app_set_error(app, "EXPERIMENTAL_LAUNCH_UNAVAILABLE",
                                      "Experimental game can't launch yet", message,
                                      "Review compatibility", VIEW_EXPERIMENTAL_TITLE);
@@ -7640,16 +8633,16 @@ static int player_load_library(PlayerRun *run) {
                         fprintf(stderr, "[PLAYER] Disc %s is not in the library after adding it.\n",
                                 app->inspecting_game.disc_id);
                         if (app->launch_headless) return 4;
-                        player_app_set_error(app, "LIBRARY_WRITE_FAILED", "Could not save to library",
-                                             "The title could not be found in the library after "
-                                             "adding it. Add the disc again from the library.",
-                                             "Back to library", VIEW_LIBRARY);
+                        player_app_set_added_title_missing_error(app);
                     } else if (app->launch_headless) {
                         /* --launch-now stands in for pressing PLAY NOW: the
                            same launch function and the same bounded wait as
                            --launch-index. */
                         return player_run_command_line_launch(app, game_idx, "--launch-now",
-                                                              NULL);
+                                                              NULL, NULL);
+                    } else if (player_app_add_build_ask_first(app, game_idx)) {
+                        /* Its build waits in the inbox: the library asks before it is added. */
+                        player_app_set_view(app, VIEW_LIBRARY);
                     } else if (player_app_launch_game(app, game_idx)) {
                         app->launch_time_ms = SDL_GetTicks();
                         /* The disc is in the library now, so the card's
@@ -7674,14 +8667,13 @@ static int player_load_library(PlayerRun *run) {
             const bool named_boundary = res.boundary_code[0] != '\0';
             const char *message = res.error_message[0]
                 ? res.error_message
-                : "The selected file is not a valid ISO9660 disc image.";
-            player_app_set_error(
+                : "The selected file isn't a valid disc image.";
+            player_app_set_pick_again_error(
                 app,
                 named_boundary ? res.boundary_code : "ISO_CORRUPT",
                 named_boundary ? player_disc_refusal_title(res.boundary_code)
                                : "Not a PSP disc image",
-                named_boundary ? message : k_invalid_disc_message,
-                "Choose another disc", VIEW_LIBRARY);
+                named_boundary ? message : k_invalid_disc_message, VIEW_LIBRARY);
         }
     }
 
@@ -7865,6 +8857,7 @@ static void player_apply_test_view(PlayerApp *app, const char *test_view) {
             player_app_set_error(app, "SOURCE_NOT_FOUND", "Game file not found",
                                  "Nakagawa could not locate the source ISO file on disk.",
                                  "Locate game ISO", VIEW_LIBRARY);
+            app->last_error.pick_again = true;
         } else if (strcmp(test_view, "wizard") == 0 || strcmp(test_view, "wizard1") == 0) {
             player_app_start_setup_wizard(app);
         } else if (strcmp(test_view, "wizard2") == 0) {
@@ -7975,9 +8968,25 @@ static void player_apply_test_view(PlayerApp *app, const char *test_view) {
             snprintf(app->build_session.current_message, sizeof(app->build_session.current_message),
                      "Compiling the translated code");
             app->build_session.elapsed_ms = 1420;
-            package_builder_add_output_line(&app->build_session, "[preflight] PASS: The game and its title file are in order");
-            package_builder_add_output_line(&app->build_session, "[extract] PASS: The game's program files are ready");
-            package_builder_add_output_line(&app->build_session, "[compile] START: Compiling the translated code");
+            {
+                /* The log's lines as nk_cli writes them, through the parser, so the card
+                   marks them as it marks a real build's. */
+                static const char *const steps[] = {
+                    "{\"stage\":\"preflight\",\"status\":\"PASS\","
+                    "\"message\":\"The game and its title file are in order\"}",
+                    "{\"stage\":\"extract\",\"status\":\"PASS\","
+                    "\"message\":\"The game's program files are ready\"}",
+                    "{\"stage\":\"compile\",\"status\":\"START\","
+                    "\"message\":\"Compiling the translated code\"}",
+                };
+                for (size_t step = 0; step < sizeof(steps) / sizeof(steps[0]); ++step) {
+                    PackageProgressEvent step_event;
+                    if (package_builder_parse_progress_line(steps[step], strlen(steps[step]),
+                                                            &step_event)) {
+                        package_builder_apply_event(&app->build_session, &step_event);
+                    }
+                }
+            }
             if (strcmp(test_view, "building-parts") == 0) {
                 /* The compile stage's part count, through the same parser and state
                    machine as a line nk_cli writes. */
@@ -8072,7 +9081,10 @@ static int player_command_line_launch(PlayerRun *run) {
                    app->games[run->launch_index].title_name);
         }
         bool started = false;
-        int code = player_run_command_line_launch(app, run->launch_index, route, &started);
+        bool log_not_kept = false;
+        int code = player_run_command_line_launch(app, run->launch_index, route, &started,
+                                                  &log_not_kept);
+        if (run->launch_title && log_not_kept) player_launch_title_log_not_kept(run);
         if (run->launch_title && !started) {
             /* The game did not start: say why where the user looks. Once it started, its
                own exit code is the result, not a launcher failure. */
@@ -8091,13 +9103,23 @@ static int player_command_line_launch(PlayerRun *run) {
     return PLAYER_RUN_CONTINUE;
 }
 
+/* SDL allows a parentless box even before video starts. Keep the original
+   error on stderr too: without a video target the box itself can fail. */
+static void player_show_start_failure(const PlayerRun *run, const char *message) {
+    if (!run->interactive_window || run->app.launch_headless) return;
+    if (run->window) SDL_HideWindow(run->window);
+    player_host_show_simple_message_box(SDL_MESSAGEBOX_ERROR,
+                                        "Nakagawa Recomp can't start", message, NULL);
+}
+
 /* Opens the SDL window and renderer and creates the launcher UI. */
 static int player_open_window(PlayerRun *run) {
     PlayerApp *app = &run->app;
+    run->interactive_window = run->screenshot_path == NULL && !player_ui_test_active(&run->ui_test);
     nk_title_manifest_set_cancel_check(player_closing, NULL);
 
     /* Android: the system's Back reaches the launcher only as SDLK_AC_BACK, which goes back
-       one view as Esc does (player_back_as_escape) and, on the library, quits as Esc does.
+       one view as Esc does (player_back_as_escape) and, on the library, asks as Esc does.
        Untrapped, the system also ended the launcher on every Back, whatever page was open.
        The hint does nothing on other hosts. */
     (void)SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
@@ -8105,6 +9127,7 @@ static int player_open_window(PlayerRun *run) {
     /* Initialize SDL3 */
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+        player_show_start_failure(run, NK_UI_STR(ADAPTER_START_SDL_FAILED));
         return 1;
     }
     /* SDL keeps the display awake from video start. The launcher is a menu that can stay open
@@ -8113,9 +9136,6 @@ static int player_open_window(PlayerRun *run) {
     if (!SDL_EnableScreenSaver())
         fprintf(stderr, "The display's sleep setting could not be restored: %s\n", SDL_GetError());
 
-    run->interactive_window = run->screenshot_path == NULL
-        && !player_ui_test_active(&run->ui_test)
-        ;
     SDL_DisplayID startup_display = 0;
     memset(&run->usable_bounds, 0, sizeof(run->usable_bounds));
     run->have_usable_bounds = false;
@@ -8174,16 +9194,16 @@ static int player_open_window(PlayerRun *run) {
     }
 
     Uint32 win_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
-    if (run->screenshot_path != NULL
-        || player_ui_test_active(&run->ui_test)
-    ) {
+    if (!run->interactive_window) {
         win_flags |= SDL_WINDOW_HIDDEN;
     }
 
-    run->window = SDL_CreateWindow(NK_APP_NAME, run->startup_window.width,
-                                          run->startup_window.height, win_flags);
+    run->window = player_ui_test_window_fails() ? NULL :
+        SDL_CreateWindow(NK_APP_NAME, run->startup_window.width,
+                         run->startup_window.height, win_flags);
     if (!run->window) {
         fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
+        player_show_start_failure(run, NK_UI_STR(ADAPTER_START_WINDOW_FAILED));
         SDL_Quit();
         return 1;
     }
@@ -8224,6 +9244,7 @@ static int player_open_window(PlayerRun *run) {
     run->renderer = SDL_CreateRenderer(run->window, NULL);
     if (!run->renderer) {
         fprintf(stderr, "SDL_CreateRenderer failed: %s\n", SDL_GetError());
+        player_show_start_failure(run, NK_UI_STR(ADAPTER_START_RENDERER_FAILED));
         SDL_DestroyWindow(run->window);
         SDL_Quit();
         return 1;
@@ -8245,11 +9266,7 @@ static int player_open_window(PlayerRun *run) {
                                             !player_ui_nk_built_with_launcher(),
                                             message, sizeof(message));
         fprintf(stderr, "[PLAYER] LAUNCHER_UNAVAILABLE: %s\n", message);
-        if (run->interactive_window) {
-            SDL_HideWindow(run->window);
-            player_host_show_simple_message_box(SDL_MESSAGEBOX_ERROR,
-                                                "Nakagawa Recomp can't start", message, NULL);
-        }
+        player_show_start_failure(run, message);
         SDL_DestroyRenderer(run->renderer);
         SDL_DestroyWindow(run->window);
         SDL_Quit();
@@ -8296,6 +9313,13 @@ static int player_capture_screenshot(PlayerRun *run) {
             fprintf(stderr, "[PLAYER] Failed creating the %dx%d screenshot target: %s\n",
                     run->capture_pixel_width, run->capture_pixel_height, SDL_GetError());
         } else {
+            /* A library capture exits before player_loop_start. Queue the same
+               checks for its first frame, without starting a worker that could
+               finish between draws and change the captured badges. */
+            if (app->active_view == VIEW_LIBRARY) {
+                player_package_status_queue_all(app, run->package_status_requested,
+                                                run->package_status_force_requested);
+            }
             player_ui_test_delay_screenshot();
             player_render_active_ui(run, run->next_ui, app, run->renderer, run->window);
             saved = player_host_save_screenshot(run->renderer, run->screenshot_path);
@@ -8334,33 +9358,101 @@ static int player_capture_screenshot(PlayerRun *run) {
     return PLAYER_RUN_CONTINUE;
 }
 
-/* Opens the first controller, starts the background jobs and draws the first frame. */
+static NkPadCandidate player_pad_candidate(SDL_Gamepad *pad) {
+    SDL_Joystick *joy = pad ? SDL_GetGamepadJoystick(pad) : NULL;
+    return (NkPadCandidate){pad ? SDL_GetGamepadID(pad) : 0,
+                            joy ? SDL_GetNumJoystickAxes(joy) : 0,
+                            joy ? SDL_GetNumJoystickHats(joy) : 0};
+}
+
+/* A failed open must leave both the working device and its Settings label intact.
+ * Only publish the final selection after a scan, so prompts never show a transient pad. */
+static void player_pad_consider(PlayerRun *run, SDL_JoystickID id) {
+    const NkPadCandidate current = player_pad_candidate(run->gamepad);
+    if (!id || current.id == id || nk_pad_is_controller(current)) return;
+    SDL_Gamepad *next = SDL_OpenGamepad(id);
+    if (!next) return;
+    if (!nk_pad_should_select(current, player_pad_candidate(next))) {
+        SDL_CloseGamepad(next);
+        return;
+    }
+    if (run->gamepad) SDL_CloseGamepad(run->gamepad);
+    run->gamepad = next;
+}
+
+static void player_controller_connected(PlayerSettings *settings, SDL_Gamepad *gamepad) {
+    const char *name = input_settings_controller_name(SDL_GetGamepadName(gamepad),
+                                                      SDL_GetGamepadVendor(gamepad),
+                                                      SDL_GetGamepadProduct(gamepad));
+    snprintf(settings->controller_name, sizeof(settings->controller_name), "%s", name);
+    settings->controller_connected = true;
+}
+
+/* The final selection's recognised name (#4481) labels Settings; no pad clears it. */
+static void player_pad_publish(PlayerRun *run) {
+    PlayerSettings *settings = &run->app.settings;
+    if (!run->gamepad) {
+        settings->controller_connected = false;
+        settings->controller_name[0] = '\0';
+        return;
+    }
+    player_controller_connected(settings, run->gamepad);
+    player_ui_nk_note_gamepad(run->next_ui, SDL_GetGamepadID(run->gamepad), true);
+}
+
+static void player_pad_rescan(PlayerRun *run, SDL_JoystickID removed) {
+    int count = 0;
+    SDL_JoystickID *ids = SDL_GetGamepads(&count);
+    for (int i = 0; ids && i < count; i++) {
+        if (ids[i] != removed) player_pad_consider(run, ids[i]);
+        if (nk_pad_is_controller(player_pad_candidate(run->gamepad))) break;
+    }
+    SDL_free(ids);
+    player_pad_publish(run);
+}
+
+static void player_pad_event(PlayerRun *run, const SDL_Event *event) {
+    const SDL_JoystickID id = event->gdevice.which;
+    if (event->type == SDL_EVENT_GAMEPAD_ADDED) {
+        const SDL_JoystickID previous = run->gamepad ? SDL_GetGamepadID(run->gamepad) : 0;
+        if (previous == id) return;
+        player_pad_consider(run, id);
+        if (run->gamepad && SDL_GetGamepadID(run->gamepad) == id) {
+            /* Closing a remote need not deliver button-up events. Retire its
+             * repeats and Select chord before handing prompts to the new pad. */
+            if (previous) {
+                player_ui_nk_note_gamepad(run->next_ui, previous, false);
+                s_pad_select_held = false;
+            }
+            player_pad_publish(run);
+            printf("[PLAYER] Gamepad connected%s%s\n",
+                   run->app.settings.controller_name[0] ? ": " : "",
+                   run->app.settings.controller_name);
+        }
+    } else if (event->type == SDL_EVENT_GAMEPAD_REMOVED) {
+        player_ui_nk_note_gamepad(run->next_ui, id, false);
+        if (run->gamepad && SDL_GetGamepadID(run->gamepad) == id) {
+            s_pad_select_held = false;
+            SDL_CloseGamepad(run->gamepad);
+            run->gamepad = NULL;
+            printf("[PLAYER] Gamepad disconnected\n");
+            player_pad_rescan(run, id);
+        }
+    }
+}
+
+/* Whether a pad button event comes from a device that is not the selected one. */
+static bool player_pad_button_is_stale(const PlayerRun *run, const SDL_Event *event) {
+    if (event->type != SDL_EVENT_GAMEPAD_BUTTON_DOWN && event->type != SDL_EVENT_GAMEPAD_BUTTON_UP)
+        return false;
+    return nk_pad_event_is_stale(run->gamepad ? SDL_GetGamepadID(run->gamepad) : 0,
+                                 event->gbutton.which);
+}
+
+/* Select a controller, start the background jobs and draw the first frame. */
 static void player_loop_start(PlayerRun *run) {
     PlayerApp *app = &run->app;
-    /* Interactive Event Loop */
-    /* SDL_INIT_GAMEPAD was requested and the UI has always had a controller
-       badge and a Controller settings tab, but nothing ever opened a pad or
-       set settings.controller_connected -- the badge could only ever say
-       KEYBOARD READY, and the "gamepad input" the progress document claimed
-       did not exist. Open the first pad that appears, report its real name,
-       and map the d-pad and shoulders onto the same library selection the
-       arrow keys drive. */
-    if (SDL_HasGamepad()) {
-        int npads = 0;
-        SDL_JoystickID *ids = SDL_GetGamepads(&npads);
-        if (ids && npads > 0) {
-            run->gamepad = SDL_OpenGamepad(ids[0]);
-            if (run->gamepad) {
-                const char *pad_name = SDL_GetGamepadName(run->gamepad);
-                snprintf(app->settings.controller_name, sizeof(app->settings.controller_name),
-                         "%s", pad_name ? pad_name : "Controller");
-                app->settings.controller_connected = true;
-                /* A pad present at start switches the prompt glyphs to it. */
-                player_ui_nk_note_gamepad(run->next_ui, ids[0], true);
-            }
-        }
-        SDL_free(ids);
-    }
+    player_pad_rescan(run, 0);
     player_package_status_queue_all(app, run->package_status_requested,
                                    run->package_status_force_requested);
     run->last_package_cache_generation =
@@ -8442,6 +9534,7 @@ static void player_frame_begin(PlayerRun *run) {
         }
     }
     player_update_poll(app);
+    player_news_poll(app);
     player_online_play_list_poll(app);
     player_cheat_db_poll(app);
     player_report_poll(app);
@@ -8456,7 +9549,7 @@ static void player_frame_begin(PlayerRun *run) {
         &run->build_check_cache_generation,
         &run->build_check_pending);
     if (player_ui_test_active(&run->ui_test)) {
-        player_ui_test_step_script(&run->ui_test, app, &run->running,
+        player_ui_test_step_script(&run->ui_test, app, run->window, &run->running,
                                    run->package_status_job != NULL || s_cheat_db_job != NULL);
     }
     uint64_t now_tick = SDL_GetTicks();
@@ -8471,14 +9564,125 @@ static void player_frame_begin(PlayerRun *run) {
     (void)input_settings_save_if_dirty(&app->input_settings);
 }
 
+/* Whether the player can see the launcher's window now: minimised, hidden or covered is not
+   seen. A run with no interactive window (a screenshot, a UI test) has a window no one looks
+   at, kept hidden: it counts as seen unless its script minimised it (WINDOW_MINIMIZED). */
+static bool player_run_window_seen(const PlayerRun *run) {
+    SDL_WindowFlags flags = run->interactive_window
+        ? (run->window ? SDL_GetWindowFlags(run->window) : 0)
+        : player_ui_test_window_flags(&run->ui_test);
+    return (flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN | SDL_WINDOW_OCCLUDED)) == 0;
+}
+
 /* This pass's pace (player_launcher_pace, #3740), from the window's state now: minimised,
    hidden or covered is not seen; input focus is focused. */
 static PlayerLauncherPace player_run_pace(PlayerRun *run, uint32_t ui_wait_ms) {
     SDL_WindowFlags flags = run->window ? SDL_GetWindowFlags(run->window) : 0;
-    bool seen = (flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN | SDL_WINDOW_OCCLUDED)) == 0;
     bool focused = (flags & SDL_WINDOW_INPUT_FOCUS) != 0;
-    return player_launcher_pace(run->interactive_window, seen, focused,
+    return player_launcher_pace(run->interactive_window, player_run_window_seen(run), focused,
                                 run->app.is_game_running, ui_wait_ms);
+}
+
+/* Windows runs its own loop while the window is dragged or resized (#4308): the frame loop
+   below does not run, so nothing is drawn or advanced until the button is let go. SDL sends
+   SDL_EVENT_WINDOW_EXPOSED from that loop on the main thread, and SDL_events.h allows an event
+   watch to redraw the window from it. The watch redraws what the frame loop would draw from
+   the state now; input and worker events still wait for the frame loop. */
+static void player_redraw_from_expose(PlayerRun *run) {
+    static bool redrawing = false;
+    if (redrawing || run->expose_action_pending) return;
+    redrawing = true;
+    PlayerApp *app = &run->app;
+    /* The progress the frame loop copies from its worker jobs, copied here too. */
+    if (run->staging_job && !run->staging_job->completion_handled) {
+        sync_staging_progress(app, run->staging_job);
+    }
+    if (run->psn_job) sync_psn_progress(app, run->psn_job);
+    if (run->disc_check_job) sync_disc_check_progress(app, run->disc_check_job);
+    /* An expose says the window should be redrawn: the frame is presented even when its draw
+       list is the same (as the frame loop does for any event). The watch runs inside SDL's
+       event dispatch, so a UI action the draw produces (a dialog, a launch) is not applied
+       here: it waits for the frame loop (player_frame_render). */
+    PlayerUiAction action = {PLAYER_UI_ACTION_NONE, PLAYER_UI_PRIMARY_NONE, 0u, -1};
+    /* Mode and part indices refer to the page that produced them. A redraw can
+       itself change the view, so remember that page before rendering. */
+    run->expose_flow_serial = app->content_flow_serial;
+    memcpy(run->expose_enhanced_disc, app->enhanced_page_disc, sizeof(run->expose_enhanced_disc));
+    player_ui_nk_request_present(run->next_ui);
+    if (player_ui_nk_view_active(run->next_ui, app)) {
+        player_ui_nk_set_window_seen(run->next_ui, player_run_window_seen(run));
+        (void)player_ui_nk_render(run->next_ui, app, run->renderer, run->window, &action);
+    }
+    /* Rendering can fail after the UI commits its action. */
+    if (action.kind != PLAYER_UI_ACTION_NONE) {
+        run->expose_action = action;
+        run->expose_action_pending = true;
+        run->expose_action_disc[0] = '\0';
+        run->expose_action_image[0] = '\0';
+        if (player_ui_action_names_game(&action) && action.title_index < (size_t)app->game_count) {
+            const GameRecord *game = &app->games[action.title_index];
+            snprintf(run->expose_action_disc, sizeof(run->expose_action_disc), "%s", game->disc_id);
+            snprintf(run->expose_action_image, sizeof(run->expose_action_image), "%s",
+                     game->iso_path);
+        }
+    }
+    redrawing = false;
+}
+
+/* Leaving and reopening even the same page starts a new flow. Switching games
+   within Enhanced options can instead change only the disc (#4478). */
+static bool player_expose_action_current(const PlayerRun *run) {
+    if (run->expose_action.kind != PLAYER_UI_ACTION_SETTINGS) return true;
+    switch ((PlayerUiSettingsOp)run->expose_action.primary) {
+        case PLAYER_UI_SETTINGS_SET_PLAY_MODE:
+        case PLAYER_UI_SETTINGS_CYCLE_PLAY_MODE:
+        case PLAYER_UI_SETTINGS_SET_ENHANCED_PART:
+        case PLAYER_UI_SETTINGS_CYCLE_ENHANCED_PART:
+            return run->app.active_view == VIEW_ACE_SETTINGS &&
+                   run->app.content_flow_serial == run->expose_flow_serial &&
+                   strcmp(run->app.enhanced_page_disc, run->expose_enhanced_disc) == 0;
+        default:
+            return true;
+    }
+}
+
+/* The library can change between the redraw and the frame that applies its action, so a
+   position the redraw drew is no longer the game it named (#4555). The game is found again
+   by its disc ID and image; false when it is gone. */
+static bool player_expose_action_find_game(PlayerRun *run) {
+    if (!player_ui_action_names_game(&run->expose_action)) return true;
+    int index = run->expose_action_disc[0]
+        ? player_app_find_game_by_image(&run->app, run->expose_action_disc,
+                                        run->expose_action_image)
+        : -1;
+    if (index < 0) return false;
+    run->expose_action.title_index = (size_t)index;
+    return true;
+}
+
+/* Applies the action the expose redraw held, unless what it was drawn for is gone. */
+static void player_apply_expose_action(PlayerRun *run) {
+    if (!player_expose_action_current(run)) {
+        player_dev_log_add(&run->app, "ui",
+                           "dropped a held Enhanced options choice: its page is gone");
+        player_ui_test_report_held_action_dropped(&run->app, run->expose_enhanced_disc);
+    } else if (!player_expose_action_find_game(run)) {
+        player_dev_log_add(&run->app, "ui", "dropped a held action: its game %s left the library",
+                           run->expose_action_disc[0] ? run->expose_action_disc : "(unknown)");
+        player_ui_test_report_held_action_dropped(&run->app, run->expose_action_disc);
+    } else {
+        player_ui_nk_apply_action(run, &run->app, &run->expose_action);
+    }
+}
+
+static bool player_window_expose_watch(void *userdata, SDL_Event *event) {
+    PlayerRun *run = (PlayerRun *)userdata;
+    if (event->type == SDL_EVENT_WINDOW_EXPOSED && run && run->window && run->renderer &&
+        run->next_ui) {
+        player_redraw_from_expose(run);
+    }
+    /* A watch's return value is ignored; the event stays in the queue. */
+    return true;
 }
 
 /* Waits for and dispatches the frame's input and worker events. */
@@ -8504,31 +9708,12 @@ static void player_frame_events(PlayerRun *run) {
                launcher also takes these events for its prompts, and a consumed
                event left Settings and the wizard saying "keyboard and mouse"
                with a controller attached. */
-            if (event.type == SDL_EVENT_GAMEPAD_ADDED) {
-                if (!run->gamepad) {
-                    run->gamepad = SDL_OpenGamepad(event.gdevice.which);
-                    if (run->gamepad) {
-                        const char *pad_name = SDL_GetGamepadName(run->gamepad);
-                        snprintf(app->settings.controller_name, sizeof(app->settings.controller_name),
-                                 "%s", pad_name ? pad_name : "Controller");
-                        app->settings.controller_connected = true;
-                        printf("[PLAYER] Gamepad connected: %s\n", app->settings.controller_name);
-                    }
-                }
-                if (run->gamepad && event.gdevice.which == SDL_GetGamepadID(run->gamepad)) {
-                    player_ui_nk_note_gamepad(run->next_ui, event.gdevice.which, true);
-                }
-            } else if (event.type == SDL_EVENT_GAMEPAD_REMOVED) {
-                player_ui_nk_note_gamepad(run->next_ui, event.gdevice.which, false);
-                if (run->gamepad && event.gdevice.which == SDL_GetGamepadID(run->gamepad)) {
-                    SDL_CloseGamepad(run->gamepad);
-                    run->gamepad = NULL;
-                    app->settings.controller_name[0] = '\0';
-                    app->settings.controller_connected = false;
-                    printf("[PLAYER] Gamepad disconnected\n");
-                }
-            }
-            if (!player_dispatch_ui_event(app, run->next_ui, run->window, &run->running,
+            if (event.type == SDL_EVENT_GAMEPAD_ADDED || event.type == SDL_EVENT_GAMEPAD_REMOVED)
+                player_pad_event(run, &event);
+            /* A press or release queued by a device that lost the selection (a remote the
+               controller just replaced) is dropped: it is no one's input now (#4517). */
+            if (!player_pad_button_is_stale(run, &event) &&
+                !player_dispatch_ui_event(app, run->next_ui, run->window, &run->running,
                                           &close_request_handled_in_batch,
                                           &event)) {
                 switch (event.type) {
@@ -8586,6 +9771,41 @@ static void player_frame_events(PlayerRun *run) {
     }
 }
 
+/* Tell the host when the package build starts, moves or ends (#5103): Android keeps it going in
+   a foreground service with its progress. Only a change is sent. */
+static void player_build_host_tick(PlayerRun *run) {
+    PackageBuildHostState now;
+    package_builder_host_state(&run->app.build_session, &now);
+    if (!package_builder_host_state_changed(&run->build_host_state, &now)) return;
+    player_host_build_state(now.running, now.title, now.percent, now.process_id);
+    run->build_host_state = now;
+}
+
+/* While Local play is on, ask the host at most once a second whether its sockets may reach the
+   home network (#5103), so Local play's row says so when Android refuses. The answer changes
+   only in Android's own prompt or settings. */
+#define PLAYER_LOCAL_NETWORK_CHECK_MS 1000u
+
+static void player_local_network_tick(PlayerRun *run) {
+    PlayerApp *app = &run->app;
+    if (player_app_take_local_network_ask(app)) {
+        player_host_ask_local_network();
+        run->local_network_checked_ms = 0;
+    }
+    if (!player_app_local_play_consented(&app->settings)) {
+        app->local_network_refused = false;
+        run->local_network_checked_ms = 0;
+        return;
+    }
+    const uint64_t now = SDL_GetTicks();
+    if (run->local_network_checked_ms != 0 &&
+        now - run->local_network_checked_ms < PLAYER_LOCAL_NETWORK_CHECK_MS) {
+        return;
+    }
+    run->local_network_checked_ms = now ? now : 1u;
+    app->local_network_refused = !player_host_local_network_allowed();
+}
+
 /* Services what the UI asked for and the background jobs: dialogs, staging, disc
    checks, package status and builds. */
 static void player_frame_requests(PlayerRun *run) {
@@ -8596,9 +9816,17 @@ static void player_frame_requests(PlayerRun *run) {
     if (app->request_file_picker) {
         if (!player_ui_test_active(&run->ui_test)) {
             app->request_file_picker = false;
-            trigger_file_picker(run->window, app);
-        } else if (player_ui_test_answer_picker(on_file_dialog_callback, app)) {
-            app->request_file_picker = false;
+            trigger_file_picker(run->window, app, player_begin_disc_pick(app, run->next_ui));
+        } else {
+            /* The UI test's picker stays open until its script answers it, as a dialog does:
+               the request is numbered when first seen and the answer carries the number. */
+            static unsigned s_test_disc_serial;
+            if (!s_test_disc_serial) s_test_disc_serial = player_begin_disc_pick(app, run->next_ui);
+            if (player_ui_test_answer_picker(on_file_dialog_callback,
+                                             (void *)(uintptr_t)s_test_disc_serial)) {
+                app->request_file_picker = false;
+                s_test_disc_serial = 0u;
+            }
         }
     }
     if (!app->wizard.is_extracting && !app->psn_conversion_active &&
@@ -8607,9 +9835,11 @@ static void player_frame_requests(PlayerRun *run) {
         player_app_finish_content_import(app, false);
     }
     content_import_poll(app);
-    player_take_disc_pick(app);
-    /* The rest of a drop, one disc image whenever the library is showing again. */
-    if (app->active_view == VIEW_LIBRARY && app->drop_next < app->drop_count) {
+    player_take_disc_pick(app, player_ui_nk_nav_serial(run->next_ui));
+    /* A held drop, or the rest of a batch, when the library is showing again. */
+    if (player_view_is_library(app->active_view) && !app->drop_active &&
+        (app->drop_long_pending || app->drop_next < app->drop_count)) {
+        player_app_drop_show_refusal(app);
         player_open_next_dropped_disc(app);
     }
     if (app->request_font_folder_picker) {
@@ -8631,23 +9861,59 @@ static void player_frame_requests(PlayerRun *run) {
         }
     }
     player_cheat_db_poll_picker(app);
-    if (app->request_save_folder_picker) {
+    if (!run->running || app->should_quit ||
+        ((app->request_save_folder_picker || s_save_request) &&
+         !player_ui_nk_holds_save_pick(run->next_ui, app))) {
+        player_release_save_folder();
+        player_ui_nk_cancel_save_pick(run->next_ui, app);
+    } else if (s_save_request || (app->request_save_folder_picker &&
+               nk_platform_host_kind() == NK_HOST_ANDROID && !player_ui_test_active(&run->ui_test))) {
+        player_poll_save_tree(run->next_ui, app);
+    } else if (app->request_save_folder_picker) {
         if (!player_ui_test_active(&run->ui_test)) {
             app->request_save_folder_picker = false;
             trigger_save_folder_picker(run->window, app);
+        } else if (player_ui_test_answer_picker(on_folder_pick_dialog_callback, &s_save_pick)) {
+            app->request_save_folder_picker = false;
         }
     }
-    player_take_save_folder_pick(app);
+    player_take_save_folder_pick(run->next_ui, app);
     if (app->android_export.request_apk_picker) {
         if (!player_ui_test_active(&run->ui_test)) {
             app->android_export.request_apk_picker = false;
-            trigger_apk_picker(run->window, app);
-        } else if (player_ui_test_answer_picker(on_folder_pick_dialog_callback, &s_apk_pick)) {
+            trigger_apk_picker(run->window, app, player_begin_apk_pick(app, run->next_ui));
+        } else {
             /* The UI test's PICK_FILE answers it, through the same hand-off. */
-            app->android_export.request_apk_picker = false;
+            static unsigned s_test_apk_serial;
+            if (!s_test_apk_serial) s_test_apk_serial = player_begin_apk_pick(app, run->next_ui);
+            if (player_ui_test_answer_picker(on_apk_dialog_callback,
+                                             (void *)(uintptr_t)s_test_apk_serial)) {
+                app->android_export.request_apk_picker = false;
+                s_test_apk_serial = 0u;
+            }
         }
     }
-    player_take_apk_pick(app);
+    player_take_apk_pick(app, player_ui_nk_nav_serial(run->next_ui));
+    if (app->android_file.request_picker) {
+        if (!player_ui_test_active(&run->ui_test)) {
+            app->android_file.request_picker = false;
+            trigger_android_file_picker(run->window, app,
+                                        player_begin_android_file_pick(app, run->next_ui));
+        } else {
+            /* The UI test's PICK_FILE answers it, through the same hand-off. */
+            static unsigned s_test_android_file_serial;
+            if (!s_test_android_file_serial) {
+                s_test_android_file_serial = player_begin_android_file_pick(app, run->next_ui);
+            }
+            if (player_ui_test_answer_picker(on_android_file_dialog_callback,
+                                             (void *)(uintptr_t)s_test_android_file_serial)) {
+                app->android_file.request_picker = false;
+                s_test_android_file_serial = 0u;
+            }
+        }
+    }
+    player_take_android_file_pick(app, player_ui_nk_nav_serial(run->next_ui));
+    android_file_poll(app, player_ui_nk_nav_serial(run->next_ui));
     if (app->request_texpack_folder_picker) {
         if (!player_ui_test_active(&run->ui_test)) {
             app->request_texpack_folder_picker = false;
@@ -8655,6 +9921,7 @@ static void player_frame_requests(PlayerRun *run) {
         }
     }
     player_take_texpack_folder_pick(app);
+    player_local_network_tick(run);
     if (app->request_open_folder) {
         app->request_open_folder = false;
         if (app->requested_open_path[0] &&
@@ -8743,14 +10010,11 @@ static void player_frame_requests(PlayerRun *run) {
     }
     if (app->runtime_package_cache_generation !=
         run->last_package_cache_generation) {
-        memset(run->package_status_requested, 0,
-               sizeof(run->package_status_requested));
-        memset(run->package_status_force_requested, 0,
-               sizeof(run->package_status_force_requested));
-        if (!player_ui_test_take_cache_rescan_deferral())
-            player_package_status_queue_all(
-                app, run->package_status_requested,
-                run->package_status_force_requested);
+        player_app_package_status_requests_rebuild(
+            app, !player_ui_test_take_cache_rescan_deferral(),
+            run->package_status_job ? run->package_status_job->build_session_generation : 0,
+            SDL_GetTicks(), run->package_status_requested,
+            run->package_status_force_requested);
         run->last_package_cache_generation =
             app->runtime_package_cache_generation;
     }
@@ -8789,17 +10053,13 @@ static void player_frame_requests(PlayerRun *run) {
         run->build_check_session_generation = 0;
         run->build_check_cache_generation = 0;
     }
-    bool build_check_session_already_handled =
-        run->build_check_session_generation != 0 &&
-        run->build_check_session_generation ==
-            app->build_session.session_generation &&
-        run->build_check_disc_id[0] && app->build_session.disc_id[0] &&
-        strcmp(run->build_check_disc_id, app->build_session.disc_id) == 0;
-
     /* Poll every loop so the child keeps progressing when another view is
        visible. Completion is keyed to the build session's disc, not the
        current library selection. */
     player_app_poll_package_build(app, SDL_GetTicks());
+    player_build_host_tick(run);
+    player_storage_tick(app, &run->storage);
+    int build_game_index;
     /* nk_cli.py reports the package PASS before it has finished writing, so the
        build counts as done only once its child has exited cleanly. A finished
        tools download leaves the session complete too; that is the prerequisite
@@ -8808,21 +10068,11 @@ static void player_frame_requests(PlayerRun *run) {
         /* A build for Android (#3956): its package is the export, never this PC's, so there
            is no package check and no Play; the dialog shows where it is, once per session. */
         (void)player_app_apply_android_export_outcome(app);
-    } else if (app->build_session.is_complete && !app->build_session.is_building &&
-        !app->build_session.is_failed && !run->build_check_pending &&
-        !build_check_session_already_handled &&
-        !player_app_build_session_is_prerequisite_fetch(app)) {
-        /* The card of the image built, not another image with its disc ID. */
-        int build_game_index = player_app_find_built_game(
-            app, app->build_session.disc_id, app->build_session.iso_path);
+    } else if (!run->build_check_pending &&
+               player_app_take_build_check(app, run->build_check_disc_id,
+                                           &run->build_check_session_generation,
+                                           &build_game_index)) {
         if (build_game_index >= 0 && build_game_index < app->game_count) {
-            /* The build may have bound the executable this entry was
-               saved without; the check validates against that one. */
-            (void)player_app_adopt_profile_executable(app, build_game_index);
-            snprintf(run->build_check_disc_id, sizeof(run->build_check_disc_id),
-                     "%s", app->build_session.disc_id);
-            run->build_check_session_generation =
-                app->build_session.session_generation;
             run->build_check_cache_generation =
                 app->runtime_package_cache_generation;
             run->build_check_pending = true;
@@ -8831,15 +10081,9 @@ static void player_frame_requests(PlayerRun *run) {
                 run->package_status_requested,
                 run->package_status_force_requested);
         } else {
-            snprintf(run->build_check_disc_id, sizeof(run->build_check_disc_id),
-                     "%s", app->build_session.disc_id);
-            run->build_check_session_generation =
-                app->build_session.session_generation;
             run->build_check_cache_generation = 0;
-            if (player_app_rebuild_queue_owns_build(app)) {
-                /* Its title left the library during the rebuild. */
-                player_app_rebuild_queue_build_checked(app, false);
-            } else {
+            /* The queue's own build: the queue step below retires it (#4485). */
+            if (!player_app_rebuild_queue_owns_build(app)) {
                 player_app_set_build_error(
                     app, "package",
                     "Package completed without its library title.",
@@ -8875,6 +10119,7 @@ static void player_frame_game_session(PlayerRun *run) {
     /* The launcher music follows the launch: a starting game fades it out, and
        the worker below waits until it has let go of the audio device (#2207). */
     player_ui_nk_update_music(run->next_ui, app);
+    player_ui_nk_update_inbox(run->next_ui, app);
     /* A launch the worker finished becomes the running game, or its card. */
     run->launch_job = player_launch_job_poll(app, run->launch_job, false,
                                              player_ui_nk_launcher_audio_closed(run->next_ui),
@@ -8979,7 +10224,11 @@ static void player_frame_game_session(PlayerRun *run) {
    after a pass that drew nothing is. */
 static void player_frame_render(PlayerRun *run) {
     PlayerApp *app = &run->app;
-    player_ui_test_begin_frame(&run->ui_test);
+    player_ui_test_begin_frame(&run->ui_test, run->window, app);
+    if (run->expose_action_pending) {
+        run->expose_action_pending = false;
+        player_apply_expose_action(run);
+    }
     if (player_run_pace(run, 0u).draw)
         player_render_active_ui(run, run->next_ui, app, run->renderer, run->window);
     else
@@ -8987,18 +10236,13 @@ static void player_frame_render(PlayerRun *run) {
     /* Consume renderer requests in the same frame that created them. A
        later event batch may change the selected title before the next
        loop iteration, which must not redirect this retry. */
-    if (app->request_launch) {
-        app->request_launch = false;
-        if (!run->launch_job) {
-            player_note_launcher_display(app, run->window);
-            run->launch_job = player_launch_job_start(
-                app, app->request_launch_index,
-                player_ui_nk_launcher_audio_closed(run->next_ui), run);
-        }
-        /* A request dropped here (a launch already running, or one refused before
-           player_app_launch_begin) must not leave its "Play without the pack" for a later launch;
-           a launch that began has already taken it. */
-        app->launch_without_pack[0] = '\0';
+    int launch_index = player_app_take_launch_request(app, run->launch_job != NULL);
+    if (launch_index >= 0) {
+        player_note_launcher_display(app, run->window);
+        run->launch_job = player_launch_job_start(
+            app, launch_index, player_ui_nk_launcher_audio_closed(run->next_ui), run);
+        /* The inline fallback can fail before launch_begin takes the choices. */
+        player_app_discard_launch_request(app);
     }
     if (app->request_factory_reset) {
         app->request_factory_reset = false;
@@ -9026,7 +10270,16 @@ static void player_frame_render(PlayerRun *run) {
             if (!local || strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", local) == 0) {
                 snprintf(stamp, sizeof(stamp), "%lld", (long long)now);
             }
-            (void)player_app_factory_reset(app, stamp);
+            if (player_app_factory_reset(app, stamp) &&
+                nk_platform_credential_store_available() && !player_ach_credential_delete()) {
+                const char *message = "Your RetroAchievements sign-in token could not be removed.";
+                fprintf(stderr, "[PLAYER] Factory reset: %s\n", message);
+                if (run->interactive_window && !app->launch_headless &&
+                    !player_ui_test_active(&run->ui_test)) {
+                    player_host_show_simple_message_box(SDL_MESSAGEBOX_WARNING,
+                                                        "Factory reset", message, run->window);
+                }
+            }
         }
     }
     if (app->request_package_status_retry) {
@@ -9047,6 +10300,8 @@ static void player_frame_render(PlayerRun *run) {
 /* Stops the jobs and the game, saves, and tears the window down; the exit code. */
 static int player_shutdown(PlayerRun *run) {
     PlayerApp *app = &run->app;
+    player_app_discard_launch_request(app);
+    SDL_RemoveEventWatch(player_window_expose_watch, run);
     /* A binding made in the same moment as the quit is written before closing; a
        write that fails now has nowhere left to be shown, so it goes to the log. */
     if (input_settings_flush(&app->input_settings) != NK_OK) {
@@ -9057,6 +10312,7 @@ static int player_shutdown(PlayerRun *run) {
     /* Closing: a package check still hashing stops at its next read, so the
        window does not hang until every startup check is done. */
     SDL_SetAtomicInt(&s_player_closing, 1);
+    player_ui_test_package_gate_release();
     run->outdated_scan_job = player_outdated_scan_poll(app, run->outdated_scan_job, true);
 
     /* A launch still on its worker finishes first, so its game is stopped. */
@@ -9101,17 +10357,27 @@ static int player_shutdown(PlayerRun *run) {
         player_app_cancel_package_build(app);
         fprintf(stderr, "[PLAYER] Closing: the package build was stopped.\n");
     }
+    /* The host's service ends with the build (#5103). */
+    player_build_host_tick(run);
 
     player_update_shutdown();
+    player_news_shutdown(app);
     player_online_play_list_shutdown();
     player_cheat_db_shutdown();
     player_report_shutdown();
+    player_app_close_license_document(app);
     player_app_discord_shutdown(app);
     destroy_staging_job(&run->staging_job);
     destroy_psn_job(&run->psn_job);
     content_import_shutdown();
+    android_file_shutdown();
+    player_release_save_folder();
     player_app_finish_content_import(app, false);
     destroy_disc_check_job(&run->disc_check_job);
+    if (run->storage.thread) {
+        SDL_SetAtomicInt(&run->storage.cancel, 1);
+        SDL_WaitThread(run->storage.thread, NULL);
+    }
     player_cover_art_shutdown(&run->cover_art);
     if (run->package_status_job) {
         if (run->package_status_job->thread) {
@@ -9122,6 +10388,7 @@ static int player_shutdown(PlayerRun *run) {
         free(run->package_status_job);
         run->package_status_job = NULL;
     }
+    player_ui_test_package_gate_destroy();
 
     if (run->gamepad) {
         SDL_CloseGamepad(run->gamepad);
@@ -9203,7 +10470,7 @@ int main(int argc, char *argv[]) {
     player_run_init(&run);
 
     int code = player_parse_command_line(&run, argc, argv);
-    if (code == PLAYER_RUN_CONTINUE) code = player_claim_single_instance(&run);
+    if (code == PLAYER_RUN_CONTINUE) code = player_claim_single_instance(&run, &cli);
     if (code == PLAYER_RUN_CONTINUE) code = player_load_library(&run);
     if (code == PLAYER_RUN_CONTINUE) {
         player_apply_test_view(&run.app, run.test_view);
@@ -9237,6 +10504,8 @@ int main(int argc, char *argv[]) {
     }
 
     player_loop_start(&run);
+    /* Removed in player_shutdown, before the window and its UI are destroyed. */
+    SDL_AddEventWatch(player_window_expose_watch, &run);
     if (run.deferred_pick_path[0]) {
         if (player_path_is_pbp_package(run.deferred_pick_path)) {
             player_take_picked_package(&run.app, run.deferred_pick_path);

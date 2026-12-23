@@ -119,6 +119,8 @@ import os
 from pathlib import Path, PurePosixPath
 import shutil
 import re
+import secrets
+import stat
 import subprocess
 import sys
 import tempfile
@@ -133,6 +135,7 @@ if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
 import build_profile  # noqa: E402
+import lint_docs  # noqa: E402
 import make_app_icon  # noqa: E402
 from nk_core.package_cache import sha256_file  # noqa: E402
 from nk_powershell import powershell_env, powershell_exe  # noqa: E402
@@ -587,25 +590,84 @@ def _refuse_entry_links(base: Path, target: Path) -> None:
         current = current.parent
 
 
+#: Whether this host can open a folder relative to another one, never through a link, and make,
+#: replace and remove names relative to it (POSIX). Without it the entry is written by path.
+#: ``os.supports_dir_fd`` lists ``os.rename`` for the call ``os.replace`` makes too.
+ENTRY_FOLDER_HANDLES = (hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
+                        and {os.open, os.mkdir, os.rename, os.unlink, os.stat} <= os.supports_dir_fd)
+
+
+def _open_entry_folder(base: Path, folder: Path) -> int:
+    """Open ``folder`` under ``base`` one name at a time, making the folders that are missing.
+
+    Each name is opened relative to the folder opened before it and never through a link, so a
+    folder swapped for a link after ``_refuse_entry_links`` looked at it is refused, not
+    followed (#4348). ``base`` itself is opened as it is, a link included, as the check allows.
+    """
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    base.mkdir(parents=True, exist_ok=True)
+    handle = os.open(base, os.O_RDONLY | os.O_DIRECTORY | cloexec)
+    try:
+        for name in folder.relative_to(base).parts:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(name, dir_fd=handle)
+            try:
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | cloexec, dir_fd=handle)
+            except OSError:
+                if stat.S_ISLNK(os.stat(name, dir_fd=handle, follow_symlinks=False).st_mode):
+                    raise InstallError(
+                        f"INSTALL_DESKTOP_ENTRY_LINK: a folder on the way to {folder} became a "
+                        f"symbolic link ({name}) while the entry was being written; nothing was "
+                        "written. Remove the link and try again"
+                    ) from None
+                raise
+            os.close(handle)
+            handle = child
+    except BaseException:
+        os.close(handle)
+        raise
+    return handle
+
+
 def _write_entry_file(base: Path, target: Path, data: bytes) -> None:
     """Write ``target`` whole or not at all, never through a link.
 
     The bytes go to a new file in the same folder, which then takes the target's name:
     a reader sees the old file or the new one, and a link that appears at the name in
-    between is replaced as a name, not followed.
+    between is replaced as a name, not followed. Where the host allows it, the folder is
+    opened once and the file is made and renamed in that open folder, so the folder that was
+    checked is the folder that is written (#4348); elsewhere the steps go by path.
     """
     _refuse_entry_links(base, target)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    handle, name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    if not ENTRY_FOLDER_HANDLES:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        handle, name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+        try:
+            with os.fdopen(handle, "wb") as stream:
+                stream.write(data)
+            os.chmod(name, 0o644)
+            os.replace(name, target)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(name)
+            raise
+        return
+    folder = _open_entry_folder(base, target.parent)
     try:
-        with os.fdopen(handle, "wb") as stream:
-            stream.write(data)
-        os.chmod(name, 0o644)
-        os.replace(name, target)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(name)
-        raise
+        temporary = f".{target.name}.{secrets.token_hex(8)}.tmp"
+        handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                         | getattr(os, "O_CLOEXEC", 0), 0o600, dir_fd=folder)
+        try:
+            with os.fdopen(handle, "wb") as stream:
+                stream.write(data)
+                os.fchmod(stream.fileno(), 0o644)
+            os.replace(temporary, target.name, src_dir_fd=folder, dst_dir_fd=folder)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(temporary, dir_fd=folder)
+            raise
+    finally:
+        os.close(folder)
 
 
 def write_desktop_entry(dest: Path, arguments: str = DEFAULT_ARGUMENTS,
@@ -1415,6 +1477,7 @@ def _check_record_path(record: Path, zip_path: Path, stage: Path, *verification_
 _VERSION = r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?"
 _PLAYER_ZIP = re.compile(rf"nakagawa-recomp-({_VERSION})-(windows-x64)\.zip")
 _PLAYER_TAR = re.compile(rf"nakagawa-recomp-({_VERSION})-(linux-x64)\.tar\.gz")
+_PLAYER_APK = re.compile(rf"nakagawa-recomp-({_VERSION})-(android-arm64)\.apk")
 _SOURCE_ZIP = re.compile(rf"nakagawa-recomp-({_VERSION})-prerequisite-sources\.zip")
 # The Windows installer (#2208): a second file for the platform that sits beside the ZIP, never in place of it.
 _SETUP_EXE = re.compile(rf"nakagawa-recomp-({_VERSION})-(windows-x64)-setup\.exe")
@@ -1424,6 +1487,47 @@ _AUXILIARY_TOKENS = ("sha256", "checksum", ".minisig", ".sig", ".asc", "source",
                      ".pdb", "sbom")
 _ARCHIVE_SUFFIXES = (".zip", ".7z", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.zst", ".exe", ".msi", ".dmg",
                      ".appimage", ".deb", ".rpm")
+
+
+#: The pages the Windows ZIP carries in its own ``docs/`` folder, beside the release notes. Player
+#: text (``src/ui/nk_ui_text.h``) that names ``docs/<page>`` sends the reader here, so each page it
+#: names is listed; every other page is only under ``source/docs/``.
+RELEASE_DOCS = ("PREVIEW_RELEASE.md", "SETUP.md", "SMOKE_TEST.md", "FAILURE_CODES.md", "COMPATIBILITY.md")
+
+
+def stage_release_docs(layout: Path, version: str) -> None:
+    """Stage the Windows ZIP's reader pages and check their links before either layout is sealed."""
+    if not re.fullmatch(_VERSION, version):
+        raise InstallError(f"Invalid release version: {version}")
+    layout = layout.resolve()
+    _stage_tree(layout)  # Refuse links, junctions and leftover export metadata before writing.
+    source = layout / "source"
+    docs = layout / "docs"
+    docs.mkdir(exist_ok=True)
+    notes = f"RELEASE_NOTES_v{version}.md"
+    for name in (*RELEASE_DOCS, notes):
+        shutil.copyfile(source / "docs" / name, docs / name)
+    copies = [*layout.glob("*.md"), *docs.rglob("*.md")]
+    for page in copies:
+        prefix = Path(os.path.relpath(source / page.parent.relative_to(layout), page.parent)).as_posix()
+        text = page.read_text(encoding="utf-8")
+        linked = lint_docs.relocate_doc_links(text, prefix, keep_local=page.parent)
+        if linked != text:
+            page.write_text(linked, encoding="utf-8", newline="\n")
+    # The approved bundle's notices are already attested. Never edit them here.
+    for page in (*copies, *(layout / "bin").glob("*.md"), *source.rglob("*.md")):
+        root = source if page.is_relative_to(source) else layout
+        problems = lint_docs.lint_doc_links_and_topology(page, root)
+        if problems:
+            raise InstallError("\n".join(problems))
+    (layout / "START HERE.txt").write_text(
+        f"Nakagawa Recomp {version}\n\n"
+        f"To check your download, open docs\\{notes}.\n"
+        "Extract the whole ZIP into a new folder. This can take a few minutes.\n"
+        "Open the bin folder and run nakagawa_player.exe.\n"
+        "To play a PSP game, you need your own copy.\n",
+        encoding="utf-8", newline="\r\n",
+    )
 
 
 def is_auxiliary_asset(name: str) -> bool:
@@ -1436,7 +1540,8 @@ def check_release_assets(names) -> list[str]:
     """Return the problems with a release's file names; empty when the contract holds (#1876).
 
     One ``nakagawa-recomp-<version>-windows-x64.zip`` and optionally one
-    ``nakagawa-recomp-<version>-linux-x64.tar.gz``, each with its ``.sha256`` (and optionally that
+    ``nakagawa-recomp-<version>-linux-x64.tar.gz`` and one ``nakagawa-recomp-<version>-android-arm64.apk``,
+    each with its ``.sha256`` (and optionally that
     file's ``.minisig`` and post-quantum ``.minisig2``); the prerequisite source archive with its
     ``.sha256``; optionally the platform's installer ``nakagawa-recomp-<version>-windows-x64-setup.exe``
     with its ``.sha256`` (and optionally ``.minisig``), only beside that platform's ZIP; one version
@@ -1446,13 +1551,22 @@ def check_release_assets(names) -> list[str]:
     puts a ZIP ahead of an ``.exe`` (Quiver Launcher's ``FORMATS``: ``.zip`` first, ``.exe`` near the
     end), so the ZIP stays the one candidate and the installer is for people on the release page.
     """
-    names = sorted(set(names))
+    # Two explicit paths can supply different APKs with the same basename.
+    # Keep each APK for the platform count, preserving desktop name deduplication.
+    apks: list[str] = []
+    others: set[str] = set()
+    for name in names:
+        if _PLAYER_APK.fullmatch(name):
+            apks.append(name)
+        else:
+            others.add(name)
+    names = sorted([*others, *apks])
     problems: list[str] = []
     players: dict[str, list[str]] = {}
     setups: list[re.Match[str]] = []
     versions: set[str] = set()
     for name in names:
-        player = _PLAYER_ZIP.fullmatch(name) or _PLAYER_TAR.fullmatch(name)
+        player = _PLAYER_ZIP.fullmatch(name) or _PLAYER_TAR.fullmatch(name) or _PLAYER_APK.fullmatch(name)
         source = _SOURCE_ZIP.fullmatch(name)
         setup = _SETUP_EXE.fullmatch(name)
         if player:
@@ -1463,9 +1577,9 @@ def check_release_assets(names) -> list[str]:
         if matched:
             versions.add(matched[1])
             continue
-        checked = re.fullmatch(r"(nakagawa-recomp-.+\.(?:zip|exe|tar\.gz))\.sha256(\.minisig2?)?", name)
+        checked = re.fullmatch(r"(nakagawa-recomp-.+\.(?:zip|exe|tar\.gz|apk))\.sha256(\.minisig2?)?", name)
         if checked and any(pattern.fullmatch(checked[1]) for pattern in
-                           (_PLAYER_ZIP, _PLAYER_TAR, _SOURCE_ZIP, _SETUP_EXE)):
+                           (_PLAYER_ZIP, _PLAYER_TAR, _PLAYER_APK, _SOURCE_ZIP, _SETUP_EXE)):
             # A signature signs the checksum file, so it needs the checksum and the archive both.
             needed = [checked[1]] + ([f"{checked[1]}.sha256"] if checked[2] else [])
             problems += [f"ASSET_ORPHAN: {name} has no {other}" for other in needed if other not in names]
@@ -1502,7 +1616,9 @@ def check_release_assets(names) -> list[str]:
         problems.append(f"ASSET_VERSION_MIXED: {', '.join(sorted(versions))}")
     kept = [name for name in names if not is_auxiliary_asset(name) and name.lower().endswith(_ARCHIVE_SUFFIXES)
             and not _SETUP_EXE.fullmatch(name)]
-    if sorted(kept) != sorted(n for found in players.values() for n in found):
+    # The desktop catalogue ranks archives. Obtainium selects the APK separately.
+    desktop = [n for platform, found in players.items() if platform != "android-arm64" for n in found]
+    if sorted(kept) != sorted(desktop):
         problems.append("ASSET_FILTER_MISMATCH: a name filter that drops checksum, signature, source and debug "
                         f"files would leave {kept}, not the player archives")
     return problems
@@ -1715,6 +1831,8 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
     parser.add_argument("--dest", type=Path,
                         help="install folder outside the source tree")
+    parser.add_argument("--stage-release-docs", nargs=2, metavar=("LAYOUT", "VERSION"),
+                        help="stage the Windows release notes and check the packaged pages offline")
     parser.add_argument("--portable-zip", type=Path,
                         help="instead of installing, write this reproducible portable ZIP from "
                              "--zip-stage")
@@ -1774,6 +1892,16 @@ def main(argv=None) -> int:
     parser.add_argument("--dry-run", action="store_true",
                         help="with --uninstall, list what would be removed and remove nothing")
     args = parser.parse_args(argv)
+    if args.stage_release_docs is not None:
+        if len(sys.argv[1:] if argv is None else argv) != 3:
+            parser.error("--stage-release-docs takes only the layout and release version")
+        layout, version = args.stage_release_docs
+        try:
+            stage_release_docs(Path(layout), version)
+        except (InstallError, OSError, UnicodeError) as exc:
+            print(f"stage_install: FAIL: {exc}", file=sys.stderr)
+            return 1
+        return 0
     if args.portable_zip is not None and args.portable_tar is not None:
         parser.error("--portable-zip and --portable-tar write one archive each; run the tool once per archive")
     archive = args.portable_zip if args.portable_zip is not None else args.portable_tar

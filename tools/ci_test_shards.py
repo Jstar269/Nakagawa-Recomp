@@ -57,7 +57,7 @@ import os
 from pathlib import Path
 import re
 import sys
-from typing import Iterable, Mapping, Sequence
+from typing import Callable, Iterable, Mapping, Sequence
 import unittest
 
 
@@ -965,6 +965,83 @@ def windows_only_tests(modules: Iterable[str], tools_dir: Path = TOOLS_DIR) -> l
     return selected
 
 
+# ---- The quick tier's selected tests --------------------------------------------------
+#
+# A light pull-request run (docs/CI.md, "Quick and full checks") runs the test modules that
+# tools/contrib_check.py selects for the changed paths, the selection a contributor's
+# contrib-check runs, plus the tree readers contrib-check leaves to hosted CI. Every module runs
+# whole, as on the full tier's shards. A unit whose measured weight is over
+# QUICK_UNIT_LIMIT_SECONDS, and the heaviest units beyond what QUICK_LANES lanes finish in
+# QUICK_LANE_BUDGET_SECONDS each, are left to the full tier and named, so the quick verdict
+# arrives within minutes. The full tier's shards run every module whatever this selects.
+
+#: Parallel lanes of the quick Python job (a hosted Linux runner has four cores).
+QUICK_LANES = 4
+#: A unit measured above this is left to the full tier: the heaviest units
+#: (test_codegen_profile_isolation, test_public_export, test_dispatch_call_boundary).
+QUICK_UNIT_LIMIT_SECONDS = 120.0
+#: The most measured seconds one lane plans; the heaviest units beyond it are left out. The
+#: weights are measured one process to a runner; four lanes on one four-core runner took 1.5 to
+#: 2.8 times their planned seconds in #4865's own runs, so 180 planned seconds is about six
+#: minutes of step time.
+QUICK_LANE_BUDGET_SECONDS = 180.0
+
+
+@dataclass(frozen=True)
+class QuickSelection:
+    """The quick tier's planned lanes and the units it leaves to the full tier."""
+
+    plan: ShardPlan
+    left: tuple[str, ...]
+
+
+def _unit_name(entry: str) -> str:
+    """contrib_check names a module ``tools.test_x`` (or one class, ``tools.test_x.Class``);
+    the shards run them from tools/ as ``test_x``."""
+
+    return entry.removeprefix("tools.")
+
+
+def contrib_check_selection(paths: Sequence[str]) -> list[str]:
+    """``contrib_check.python_test_modules`` for *paths* and the ``contrib_check.hosted_tree_readers``
+    that selection leaves to hosted CI, as contrib_check names them (``tools.test_x``)."""
+
+    try:
+        import contrib_check  # noqa: PLC0415 -- contrib_check imports this module
+    except ModuleNotFoundError:  # Imported as tools.ci_test_shards.
+        from tools import contrib_check  # noqa: PLC0415
+    selected: list[str] = list(contrib_check.python_test_modules(list(paths)))
+    readers: list[str] = list(contrib_check.hosted_tree_readers(list(paths), selected))
+    return selected + readers
+
+
+def quick_selection(paths: Sequence[str], data: WeightData, tools_dir: Path = TOOLS_DIR,
+                    lanes: int = QUICK_LANES,
+                    select: Callable[[Sequence[str]], list[str]] = contrib_check_selection) -> QuickSelection:
+    """Plan the quick tier's test lanes for the changed ``paths``.
+
+    The modules are *select*'s (``contrib_check_selection``). A split module contributes its
+    class units, as on the shards. Units over ``QUICK_UNIT_LIMIT_SECONDS`` are left out, then the
+    heaviest remaining ones until no lane plans more than ``QUICK_LANE_BUDGET_SECONDS``.
+    """
+
+    names = sorted({_unit_name(entry) for entry in select(paths)})
+    modules = [name for name in names if "." not in name]
+    classes = [name for name in names if "." in name and unit_module(name) not in modules]
+    units = sorted(set(expand_units(modules, data, tools_dir)) | set(classes))
+
+    def weight(unit: str) -> float:
+        return data.weights.get(unit, data.default_seconds)
+
+    left = [unit for unit in units if weight(unit) > QUICK_UNIT_LIMIT_SECONDS]
+    kept = sorted((unit for unit in units if unit not in left), key=lambda unit: (-weight(unit), unit))
+    plan = plan_shards(kept, data, lanes)
+    while kept and max(plan.loads) > QUICK_LANE_BUDGET_SECONDS:
+        left.append(kept.pop(0))
+        plan = plan_shards(kept, data, lanes)
+    return QuickSelection(plan, tuple(sorted(left)))
+
+
 def _plan_summary(plan: ShardPlan) -> dict[str, object]:
     return {
         "num_shards": len(plan.shards),
@@ -986,6 +1063,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--windows-only",
         action="store_true",
         help="print the Windows-only tests no other hosted Windows step runs, one unittest name per line",
+    )
+    mode.add_argument(
+        "--quick",
+        type=Path,
+        metavar="PATHS_FILE",
+        help="print the quick tier's lanes for the changed paths listed in PATHS_FILE (one per line), "
+             "as LANE<TAB>UNIT lines; the units left to the full tier go to stderr",
     )
     parser.add_argument("--num-shards", type=int, default=DEFAULT_NUM_SHARDS)
     parser.add_argument(
@@ -1011,6 +1095,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"ci_test_shards: {len(tests)} Windows-only tests", file=sys.stderr)
         for test in tests:
             print(test)
+        return 0
+
+    if args.quick is not None:
+        try:
+            paths = [line.strip() for line in args.quick.read_text(encoding="utf-8").splitlines() if line.strip()]
+            quick = quick_selection(paths, load_weight_data(args.weights), args.tools_dir, QUICK_LANES)
+        except (OSError, ShardDataError) as exc:
+            print(f"ci_test_shards: {exc}", file=sys.stderr)
+            return 2
+        print(
+            f"ci_test_shards: quick selection for {len(paths)} changed path(s): "
+            f"{sum(len(lane) for lane in quick.plan.shards)} units in {QUICK_LANES} lanes, estimated "
+            f"{', '.join(f'{load:.1f}s' for load in quick.plan.loads)}",
+            file=sys.stderr,
+        )
+        if quick.left:
+            print("ci_test_shards: left to the full tier (measured over the quick budget): "
+                  + ", ".join(quick.left), file=sys.stderr)
+        for index, lane in enumerate(quick.plan.shards):
+            for unit in lane:
+                print(f"{index}\t{unit}")
         return 0
 
     try:

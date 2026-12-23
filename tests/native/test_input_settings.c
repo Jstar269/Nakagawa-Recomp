@@ -53,6 +53,44 @@ static void test_setenv(const char *name, const char *val) {
     native_test_set_env(name, val);
 }
 
+static void test_controller_name(void) {
+    static const struct {
+        const char *reported;
+        uint16_t vendor, product;
+        const char *expected;
+    } cases[] = {
+        {"Xbox One Controller", 0x045e, 0x0b00, "Xbox Elite Series 2"},
+        {"Xbox One Controller", 0x045e, 0x0b05, "Xbox Elite Series 2"},
+        {"Xbox One Controller", 0x045e, 0x0b22, "Xbox Elite Series 2"},
+        {"Xbox Elite Wireless Controller", 0x045e, 0x0b05, "Xbox Elite Series 2"},
+        {NULL, 0x045e, 0x0b00, "Xbox Elite Series 2"},
+        {"", 0x045e, 0x0b00, "Xbox Elite Series 2"},
+        /* Keep a specific SDL name even for a recognized pair. */
+        {"Xbox One Elite 2 Controller", 0x045e, 0x0b00, "Xbox One Elite 2 Controller"},
+        {"Xbox One Controller Custom", 0x045e, 0x0b00, "Xbox One Controller Custom"},
+        {"Xbox Elite Wireless Controller Series 2", 0x045e, 0x0b05,
+         "Xbox Elite Wireless Controller Series 2"},
+        /* The original Elite, another vendor and missing IDs do not identify a Series 2. */
+        {"Xbox One Controller", 0x045e, 0x02e3, "Xbox One Controller"},
+        {"Xbox One Controller", 0x1234, 0x0b00, "Xbox One Controller"},
+        {"Xbox One Controller", 0, 0x0b00, "Xbox One Controller"},
+        {"Xbox One Controller", 0x045e, 0, "Xbox One Controller"},
+        {"Xbox Elite Wireless Controller", 0x045e, 0x02e3, "Xbox Elite Wireless Controller"},
+        {"Xbox Elite Wireless Controller", 0x1234, 0x0b05, "Xbox Elite Wireless Controller"},
+        {"Xbox Elite Wireless Controller", 0, 0, "Xbox Elite Wireless Controller"},
+        {"Studio Pad", 0, 0, "Studio Pad"},
+        {"Xbox One Controller", 0x045e, 0x02ff, "Xbox One Controller"},
+        /* Unnamed pads use the localized fallback in each UI context. */
+        {NULL, 0, 0, ""},
+        {"", 0, 0, ""},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const char *name = input_settings_controller_name(cases[i].reported, cases[i].vendor,
+                                                          cases[i].product);
+        assert(strcmp(name, cases[i].expected) == 0);
+    }
+}
+
 /* -----------------------------------------------------------------------------
  * 1. Default Load
  * -------------------------------------------------------------------------- */
@@ -129,22 +167,33 @@ static void test_binding_words_fit(void) {
     NkDigitalBinding *select = &state.profile.psp_buttons[INPUT_CONTROL_BTN_SELECT];
     memset(&select->secondary, 0, sizeof(select->secondary));
     select->secondary.type = NK_BINDING_NONE;
-    for (int button = 0; button < NK_HOST_BUTTON_COUNT; button++) {
-        select->primary.type = NK_BINDING_HOST_BUTTON;
-        select->primary.index = button;
-        input_settings_format_binding(&state, INPUT_CONTROL_BTN_SELECT, words, sizeof(words));
-        check_binding_words("a host button", words);
-    }
-    for (int axis = 0; axis < NK_HOST_AXIS_COUNT; axis++) {
-        static const NkBindingSourceType kinds[] = {NK_BINDING_HOST_TRIGGER, NK_BINDING_HOST_AXIS_POS,
-                                                    NK_BINDING_HOST_AXIS_NEG};
-        for (size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]); k++) {
-            select->primary.type = kinds[k];
-            select->primary.index = axis;
+    /* Every pad family's words (#4987), and the default L and R's two inputs in them. */
+    for (int names = 0; names < INPUT_PAD_NAMES_COUNT; names++) {
+        input_settings_set_pad_names(&state, (InputPadNames)names);
+        input_settings_format_binding(&state, INPUT_CONTROL_BTN_LTRIGGER, words, sizeof(words));
+        check_binding_words("the default L", words);
+        input_settings_format_binding(&state, INPUT_CONTROL_BTN_RTRIGGER, words, sizeof(words));
+        check_binding_words("the default R", words);
+        for (int button = 0; button < NK_HOST_BUTTON_COUNT; button++) {
+            select->primary.type = NK_BINDING_HOST_BUTTON;
+            select->primary.index = button;
             input_settings_format_binding(&state, INPUT_CONTROL_BTN_SELECT, words, sizeof(words));
-            check_binding_words("a host axis", words);
+            check_binding_words("a host button", words);
+        }
+        for (int axis = 0; axis < NK_HOST_AXIS_COUNT; axis++) {
+            static const NkBindingSourceType kinds[] = {NK_BINDING_HOST_TRIGGER,
+                                                        NK_BINDING_HOST_AXIS_POS,
+                                                        NK_BINDING_HOST_AXIS_NEG};
+            for (size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]); k++) {
+                select->primary.type = kinds[k];
+                select->primary.index = axis;
+                input_settings_format_binding(&state, INPUT_CONTROL_BTN_SELECT, words,
+                                              sizeof(words));
+                check_binding_words("a host axis", words);
+            }
         }
     }
+    input_settings_set_pad_names(&state, INPUT_PAD_NAMES_NEUTRAL);
     /* A mouse button (#1791) alone, and beside Space, either way round. Like two long key
      * names, a click beside a long key ("Middle Click / Page Down") may end in "...". */
     for (int key = NK_HOST_KEY_MOUSE_FIRST; key < NK_HOST_KEY_LIMIT; key++) {
@@ -161,6 +210,160 @@ static void test_binding_words_fit(void) {
         check_binding_words("a key and a mouse button", words);
     }
     printf("[INPUT_SETTINGS_TEST] Subtest 1b PASSED!\n");
+}
+
+/* #4987: the binding words name a pad's inputs the way that pad's family does, the
+ * names the pause menu's Controls table gives them (src/rt/overlay/overlay_controls.c),
+ * and a pad of no known family keeps the label with its other name in brackets.
+ * Failing before: every pad read in Xbox words ("A (Cross)", "Back (Select)"). */
+static void test_binding_words_follow_the_pad(void) {
+    printf("[INPUT_SETTINGS_TEST] Subtest 1c: Binding words follow the pad's family...\n");
+    static const struct {
+        NkBindingSource source;
+        const char *words[INPUT_PAD_NAMES_COUNT]; /* neutral, A south, A east, shapes */
+    } cases[] = {
+#define PAD_BUTTON(id) {NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_##id, 0}
+#define PAD_TRIGGER(id) {NK_BINDING_HOST_TRIGGER, NK_HOST_AXIS_##id##_TRIGGER, 0}
+#define EVERY_PAD(name) {name, name, name, name}
+        {PAD_BUTTON(SOUTH), {"A (Cross)", "A", "B", "Cross"}},
+        {PAD_BUTTON(EAST), {"B (Circle)", "B", "A", "Circle"}},
+        {PAD_BUTTON(WEST), {"X (Square)", "X", "Y", "Square"}},
+        {PAD_BUTTON(NORTH), {"Y (Triangle)", "Y", "X", "Triangle"}},
+        {PAD_BUTTON(BACK), {"Back (Select)", "View", "Minus", "Create"}},
+        {PAD_BUTTON(GUIDE), {"Guide (Home)", "Guide", "Home", "PS button"}},
+        {PAD_BUTTON(START), {"Start", "Menu", "Plus", "Options"}},
+        {PAD_BUTTON(LEFT_STICK), {"Left stick click", "LS", "Left stick click", "L3"}},
+        {PAD_BUTTON(RIGHT_STICK), {"Right stick click", "RS", "Right stick click", "R3"}},
+        {PAD_BUTTON(LEFT_SHOULDER), {"LB (L1)", "LB", "L", "L1"}},
+        {PAD_BUTTON(RIGHT_SHOULDER), {"RB (R1)", "RB", "R", "R1"}},
+        {PAD_BUTTON(DPAD_UP), EVERY_PAD("D-pad up")},
+        {PAD_BUTTON(DPAD_DOWN), EVERY_PAD("D-pad down")},
+        {PAD_BUTTON(DPAD_LEFT), EVERY_PAD("D-pad left")},
+        {PAD_BUTTON(DPAD_RIGHT), EVERY_PAD("D-pad right")},
+        {PAD_BUTTON(MISC1), {"Misc button", "Share", "Capture", "Mic"}},
+        {PAD_BUTTON(RIGHT_PADDLE1), EVERY_PAD("Right paddle 1")},
+        {PAD_BUTTON(LEFT_PADDLE1), EVERY_PAD("Left paddle 1")},
+        {PAD_BUTTON(RIGHT_PADDLE2), EVERY_PAD("Right paddle 2")},
+        {PAD_BUTTON(LEFT_PADDLE2), EVERY_PAD("Left paddle 2")},
+        {PAD_BUTTON(TOUCHPAD), EVERY_PAD("Touchpad")},
+        {PAD_TRIGGER(LEFT), {"LT (L2)", "LT", "ZL", "L2"}},
+        {PAD_TRIGGER(RIGHT), {"RT (R2)", "RT", "ZR", "R2"}}
+#undef PAD_BUTTON
+#undef PAD_TRIGGER
+#undef EVERY_PAD
+    };
+    _Static_assert(sizeof(cases) / sizeof(cases[0]) == NK_HOST_BUTTON_COUNT + 2,
+                   "every pad button and both triggers have a row");
+    InputSettingsState state;
+    char words[128];
+    input_settings_init(&state);
+    assert(state.pad_names == INPUT_PAD_NAMES_NEUTRAL);
+    NkDigitalBinding *bind = &state.profile.psp_buttons[INPUT_CONTROL_BTN_SELECT];
+    bind->secondary.type = NK_BINDING_NONE;
+    bind->secondary.index = 0;
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        bind->primary = cases[c].source;
+        for (int names = 0; names < INPUT_PAD_NAMES_COUNT; names++) {
+            input_settings_set_pad_names(&state, (InputPadNames)names);
+            input_settings_format_binding(&state, INPUT_CONTROL_BTN_SELECT, words, sizeof(words));
+            if (strcmp(words, cases[c].words[names]) != 0) {
+                printf("[INPUT_SETTINGS_TEST] pad names %d: \"%s\", expected \"%s\"\n", names,
+                       words, cases[c].words[names]);
+            }
+            assert(strcmp(words, cases[c].words[names]) == 0);
+        }
+    }
+    /* A stick direction on a control, and the stick itself. */
+    static const char *const axes[] = {"Left stick X +", "Left stick Y +", "Right stick X +",
+                                       "Right stick Y +"};
+    for (int axis = NK_HOST_AXIS_LEFTX; axis <= NK_HOST_AXIS_RIGHTY; axis++) {
+        bind->primary = (NkBindingSource){NK_BINDING_HOST_AXIS_POS, axis, 0};
+        input_settings_format_binding(&state, INPUT_CONTROL_BTN_SELECT, words, sizeof(words));
+        assert(strcmp(words, axes[axis - NK_HOST_AXIS_LEFTX]) == 0);
+    }
+    input_settings_format_binding(&state, INPUT_CONTROL_ANALOG_STICK, words, sizeof(words));
+    assert(strncmp(words, "Left stick (DZ: ", 16) == 0);
+    /* The default L and R, two inputs each, in the pad's words. */
+    input_settings_init(&state);
+    input_settings_set_pad_names(&state, INPUT_PAD_NAMES_SHAPES);
+    input_settings_format_binding(&state, INPUT_CONTROL_BTN_LTRIGGER, words, sizeof(words));
+    assert(strcmp(words, "L1 / L2") == 0);
+    input_settings_set_pad_names(&state, INPUT_PAD_NAMES_A_EAST);
+    input_settings_format_binding(&state, INPUT_CONTROL_BTN_RTRIGGER, words, sizeof(words));
+    assert(strcmp(words, "R / ZR") == 0);
+    /* A value past the families is an unknown pad. */
+    input_settings_set_pad_names(&state, INPUT_PAD_NAMES_COUNT);
+    assert(state.pad_names == INPUT_PAD_NAMES_NEUTRAL);
+    /* The note after a binding names the inputs the same way. */
+    input_settings_set_pad_names(&state, INPUT_PAD_NAMES_SHAPES);
+    NkBindingSource east = { NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_EAST, 0 };
+    assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_TRIANGLE, east));
+    assert(strcmp(state.note, "PSP Circle now uses Triangle, not Circle.") == 0);
+    /* So does the note for a control left with its other input. */
+    input_settings_init(&state);
+    input_settings_set_pad_names(&state, INPUT_PAD_NAMES_SHAPES);
+    state.profile.psp_buttons[INPUT_CONTROL_BTN_SELECT].primary.type = NK_BINDING_NONE;
+    NkBindingSource l1 = { NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_LEFT_SHOULDER, 0 };
+    assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_SELECT, l1));
+    assert(strcmp(state.note, "PSP L trigger (L1) keeps L2, not L1.") == 0);
+    /* A conflict found before the page named the pad, as a saved mapping's is when it is
+     * loaded, is described in the pad's words too, and again when the pad changes. */
+    input_settings_init(&state);
+    state.profile.psp_buttons[INPUT_CONTROL_BTN_SQUARE].primary =
+        state.profile.psp_buttons[INPUT_CONTROL_BTN_CROSS].primary;
+    input_settings_refresh_conflicts(&state);
+    assert(strcmp(input_settings_get_conflict_summary(&state),
+                  "Conflict: PSP Cross and Square both use A (Cross)") == 0);
+    input_settings_set_pad_names(&state, INPUT_PAD_NAMES_SHAPES);
+    assert(input_settings_get_conflict_count(&state) == 1);
+    assert(strcmp(input_settings_get_conflict_summary(&state),
+                  "Conflict: PSP Cross and Square both use Cross") == 0);
+    input_settings_set_pad_names(&state, INPUT_PAD_NAMES_A_EAST);
+    assert(strcmp(input_settings_get_conflict_summary(&state),
+                  "Conflict: PSP Cross and Square both use B") == 0);
+    printf("[INPUT_SETTINGS_TEST] Subtest 1c PASSED!\n");
+}
+
+/* #5091: Live input names a held button the way the pad prints it, never by its profile
+ * name ("south", "left_shoulder"), and so do the binding rows for the paddles. Failing
+ * before: the paddles read "right_paddle1" and so on in every family, on the rows and in
+ * Live input, which printed every button by its profile name. */
+static void test_pad_button_names_are_plain(void) {
+    printf("[INPUT_SETTINGS_TEST] Subtest 1d: Every pad button has a plain name...\n");
+    InputSettingsState state;
+    char words[128];
+    input_settings_init(&state);
+    for (int names = 0; names < INPUT_PAD_NAMES_COUNT; names++) {
+        input_settings_set_pad_names(&state, (InputPadNames)names);
+        for (int button = 0; button < NK_HOST_BUTTON_COUNT; button++) {
+            const char *name = input_settings_pad_button_name(&state, button);
+            if (strcmp(name, nk_host_button_name((NkHostGamepadButton)button)) == 0) {
+                printf("[INPUT_SETTINGS_TEST] pad names %d: button %d is \"%s\"\n", names, button,
+                       name);
+            }
+            assert(name[0] != '\0');
+            assert(strcmp(name, nk_host_button_name((NkHostGamepadButton)button)) != 0);
+            assert(strlen(name) <= INPUT_SETTINGS_BINDING_TEXT_MAX);
+        }
+    }
+    input_settings_set_pad_names(&state, INPUT_PAD_NAMES_SHAPES);
+    assert(strcmp(input_settings_pad_button_name(&state, NK_HOST_BUTTON_SOUTH), "Cross") == 0);
+    assert(strcmp(input_settings_pad_button_name(&state, NK_HOST_BUTTON_RIGHT_SHOULDER), "R1") == 0);
+    input_settings_set_pad_names(&state, INPUT_PAD_NAMES_A_SOUTH);
+    assert(strcmp(input_settings_pad_button_name(&state, NK_HOST_BUTTON_SOUTH), "A") == 0);
+    assert(strcmp(input_settings_pad_button_name(&state, NK_HOST_BUTTON_LEFT_SHOULDER), "LB") == 0);
+    assert(strcmp(input_settings_pad_button_name(&state, NK_HOST_BUTTON_RIGHT_PADDLE1),
+                  "Right paddle 1") == 0);
+    assert(strcmp(input_settings_pad_button_name(&state, NK_HOST_BUTTON_LEFT_PADDLE2),
+                  "Left paddle 2") == 0);
+    /* A paddle on a binding row. */
+    NkBindingSource paddle = { NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_RIGHT_PADDLE2, 0 };
+    assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_HOLD, paddle));
+    input_settings_format_binding(&state, INPUT_CONTROL_BTN_HOLD, words, sizeof(words));
+    assert(strcmp(words, "Right paddle 2") == 0);
+    /* No state names an unknown pad's buttons. */
+    assert(strcmp(input_settings_pad_button_name(NULL, NK_HOST_BUTTON_SOUTH), "A (Cross)") == 0);
+    printf("[INPUT_SETTINGS_TEST] Subtest 1d PASSED!\n");
 }
 
 /* -----------------------------------------------------------------------------
@@ -280,6 +483,54 @@ static void test_capture_refuses_a_button_outside_the_profile(void) {
     assert(!state.note_error);
 }
 
+/* #4984: a game never receives the Guide button (the PS button, the Xbox button): the
+ * window takes it as the pause button. Failing before: a captured Guide became the
+ * control's binding, a PSP button that did nothing and opened the pause menu. Now the
+ * press is refused with a note naming why, and the control keeps what it had. */
+static void test_capture_refuses_guide(void) {
+    printf("[INPUT_SETTINGS_TEST] Subtest: a captured Guide button is refused\n");
+    InputSettingsState state;
+    input_settings_init(&state);
+    const NkInputProfile profile_before = state.profile;
+    NkBindingSource guide = { NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_GUIDE, 0 };
+
+    assert(input_settings_start_capture(&state, INPUT_CONTROL_BTN_CROSS));
+    assert(!input_settings_feed_capture_source(&state, guide));
+    assert(!input_settings_is_capturing(&state));
+    assert(memcmp(&state.profile, &profile_before, sizeof(profile_before)) == 0);
+    assert(!state.dirty);
+    assert(state.note_error);
+    assert(strcmp(state.note, "That button opens the pause menu. Choose another one.") == 0);
+
+    /* Binding it to HOME, which the default leaves unbound, is refused the same way. */
+    assert(!input_settings_assign_binding(&state, INPUT_CONTROL_BTN_HOME, guide));
+    assert(memcmp(&state.profile, &profile_before, sizeof(profile_before)) == 0);
+
+    /* The next button the user presses still binds, and clears the note. */
+    NkBindingSource touchpad = { NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_TOUCHPAD, 0 };
+    assert(input_settings_start_capture(&state, INPUT_CONTROL_BTN_HOME));
+    assert(input_settings_feed_capture_source(&state, touchpad));
+    assert(state.profile.psp_buttons[INPUT_CONTROL_BTN_HOME].primary.index ==
+           NK_HOST_BUTTON_TOUCHPAD);
+    assert(!state.note_error && state.note[0] == '\0');
+
+    /* Guide's number is also the right trigger's: only the button is refused. */
+    const NkBindingSource same_number[] = {
+        { NK_BINDING_HOST_TRIGGER, NK_HOST_AXIS_RIGHT_TRIGGER, 0 },
+        { NK_BINDING_HOST_AXIS_POS, NK_HOST_AXIS_RIGHT_TRIGGER, 0 },
+    };
+    assert((int)NK_HOST_AXIS_RIGHT_TRIGGER == (int)NK_HOST_BUTTON_GUIDE);
+    for (size_t i = 0; i < sizeof(same_number) / sizeof(same_number[0]); ++i) {
+        input_settings_init(&state);
+        assert(input_settings_start_capture(&state, INPUT_CONTROL_BTN_HOME));
+        assert(input_settings_feed_capture_source(&state, same_number[i]));
+        assert(state.profile.psp_buttons[INPUT_CONTROL_BTN_HOME].primary.type == same_number[i].type);
+        assert(state.profile.psp_buttons[INPUT_CONTROL_BTN_HOME].primary.index ==
+               NK_HOST_AXIS_RIGHT_TRIGGER);
+        assert(!state.note_error);
+    }
+}
+
 /* -----------------------------------------------------------------------------
  * 4. A taken input swaps, and the note names the other control (#1299)
  * -------------------------------------------------------------------------- */
@@ -298,7 +549,7 @@ static void test_conflict_detection(void) {
     assert(state.profile.psp_buttons[INPUT_CONTROL_BTN_CROSS].primary.index == NK_HOST_BUTTON_EAST);
     assert(!input_settings_has_conflicts(&state));
     assert(state.note_control == INPUT_CONTROL_BTN_CROSS && !state.note_error);
-    assert(strcmp(state.note, "A (Cross) was Cross's. Cross now uses B (Circle).") == 0);
+    assert(strcmp(state.note, "PSP Cross now uses B (Circle), not A (Cross).") == 0);
     assert(state.dirty);
     assert(nk_input_profile_validate(&state.profile, diag, sizeof(diag)) == NK_OK);
     const char *tmp_save = SR_SELFTEST_BUILD_ROOT "/test_conflict_save.json";
@@ -311,7 +562,7 @@ static void test_conflict_detection(void) {
     assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_HOME, src_south));
     assert(state.profile.psp_buttons[INPUT_CONTROL_BTN_CIRCLE].primary.type == NK_BINDING_NONE);
     assert(state.note_control == INPUT_CONTROL_BTN_CIRCLE && state.note_error);
-    assert(strcmp(state.note, "A (Cross) was Circle's. Circle has no button now: choose one.") == 0);
+    assert(strcmp(state.note, "PSP Circle lost A (Cross) and has no button now: choose one.") == 0);
     assert(nk_input_profile_validate(&state.profile, diag, sizeof(diag)) == NK_OK);
 
     /* A button's own second input swaps with its first. */
@@ -401,7 +652,9 @@ static void test_mouse_aim_settings(void) {
     InputSettingsState state;
     input_settings_init(&state);
     char path[512];
-    snprintf(path, sizeof(path), "%s/mouse_aim_profile.json", SR_SELFTEST_BUILD_ROOT);
+    const int written = snprintf(path, sizeof(path), "%s/mouse_aim_profile.json", native_test_get_root());
+    assert(written > 0 && (size_t)written < sizeof(path));
+    assert(native_test_path_within(path, native_test_get_root()));
 
     assert(!state.profile.aim.mouse && state.profile.aim.sensitivity == NK_AIM_SENSITIVITY_DEFAULT);
     assert(input_settings_set_aim_mouse(&state, true) && state.profile.aim.mouse && state.dirty);
@@ -535,8 +788,13 @@ static void test_mouse_aim_page(void) {
     assert(input_settings_set_aim_mouse(&state, true));
     assert(input_settings_toggle_aim_invert(&state, NK_PSP_AXIS_ANALOG_X));
     assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_START, left_stick));
+    /* The Android touch pad (#4239) is no device's mapping: neither reset turns it back on. */
+    input_settings_toggle_touch_pad(&state);
+    assert(state.profile.touch_pad_off);
     input_settings_set_device(&state, INPUT_DEVICE_CONTROLLER);
     input_settings_reset_device_to_defaults(&state);
+    assert(state.profile.touch_pad_off && state.file.global.touch_pad_off &&
+           "resetting the controller turned the touch pad back on");
     assert(state.profile.psp_buttons[INPUT_CONTROL_BTN_START].primary.index == NK_HOST_BUTTON_START);
     assert(state.profile.aim.mouse && state.profile.aim.sensitivity == 150 &&
            state.profile.aim.smoothing == 40 && state.profile.aim.invert_x &&
@@ -546,6 +804,8 @@ static void test_mouse_aim_page(void) {
     input_settings_reset_device_to_defaults(&state);
     assert(!state.profile.aim.mouse && state.profile.aim.sensitivity == NK_AIM_SENSITIVITY_DEFAULT &&
            state.profile.aim.smoothing == 0 && !state.profile.aim.invert_x);
+    assert(state.profile.touch_pad_off && "resetting the keyboard turned the touch pad back on");
+    input_settings_toggle_touch_pad(&state);
     assert(state.profile.psp_buttons[INPUT_CONTROL_BTN_START].primary.index ==
            NK_HOST_BUTTON_LEFT_STICK);
 
@@ -657,6 +917,8 @@ static void test_save_load_roundtrip(void) {
     input_settings_assign_binding(&state, INPUT_CONTROL_BTN_TRIANGLE, src_south);
     input_settings_set_deadzone(&state, -1, 14000);
     input_settings_set_trigger_threshold(&state, 10000);
+    assert(!state.profile.touch_pad_off);
+    input_settings_toggle_touch_pad(&state);
 
     NkResult save_res = input_settings_save(&state, tmp_file);
     assert(save_res == NK_OK);
@@ -676,13 +938,16 @@ static void test_save_load_roundtrip(void) {
     assert(loaded.profile.axes[NK_PSP_AXIS_ANALOG_X].deadzone_inner == 14000);
     assert(loaded.profile.axes[NK_PSP_AXIS_ANALOG_Y].deadzone_inner == 14000);
     assert(loaded.profile.trigger_threshold == 10000);
+    assert(loaded.profile.touch_pad_off && "global touch pad Off did not round-trip");
 
     /* A second save must replace the existing file, not fail on it. */
     input_settings_set_trigger_threshold(&loaded, 12000);
+    input_settings_toggle_touch_pad(&loaded);
     assert(input_settings_save(&loaded, tmp_file) == NK_OK);
     InputSettingsState reloaded;
     assert(input_settings_load(&reloaded, tmp_file) == NK_OK);
     assert(reloaded.profile.trigger_threshold == 12000);
+    assert(!reloaded.profile.touch_pad_off);
 
     remove(tmp_file);
     printf("[INPUT_SETTINGS_TEST] Subtest 7 PASSED!\n");
@@ -914,6 +1179,7 @@ static void test_guided_calibration_and_resting_extremes(void) {
 
     InputSettingsState legacy_loaded;
     assert(input_settings_load(&legacy_loaded, legacy_file) == NK_OK);
+    assert(!legacy_loaded.profile.touch_pad_off && "an older mapping must default to On");
     /* Should have defaulted cleanly */
     assert(legacy_loaded.profile.axes[NK_PSP_AXIS_ANALOG_X].rest == 0);
     assert(legacy_loaded.profile.axes[NK_PSP_AXIS_ANALOG_X].min_val == -32768);
@@ -943,10 +1209,10 @@ static void test_per_title_scope_and_atomic_save(void) {
     assert(!input_settings_has_title_mapping(&state, "UCUS98701"));
 
     /* A distinctive global binding to prove the per-title edit cannot touch it. */
-    NkBindingSource guide;
-    guide.type = NK_BINDING_HOST_BUTTON;
-    guide.index = NK_HOST_BUTTON_GUIDE;
-    assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_CROSS, guide));
+    NkBindingSource touchpad;
+    touchpad.type = NK_BINDING_HOST_BUTTON;
+    touchpad.index = NK_HOST_BUTTON_TOUCHPAD;
+    assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_CROSS, touchpad));
     assert(input_settings_save(&state, file_path) == NK_OK);
 
     /* Choosing a disc's own mapping seeds it from the global mapping, so the
@@ -956,8 +1222,8 @@ static void test_per_title_scope_and_atomic_save(void) {
     assert(strcmp(input_settings_scope_label(&state), "UCUS98701") == 0);
     assert(input_settings_has_title_mapping(&state, "UCUS98701"));
     assert(state.file.title_count == 1);
-    assert(state.profile.psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_GUIDE);
-    assert(state.file.global.psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_GUIDE);
+    assert(state.profile.psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_TOUCHPAD);
+    assert(state.file.global.psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_TOUCHPAD);
 
     /* Editing in the per-title scope changes only that disc. */
     NkBindingSource left_stick;
@@ -966,13 +1232,13 @@ static void test_per_title_scope_and_atomic_save(void) {
     assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_CROSS, left_stick));
     input_settings_set_deadzone(&state, NK_PSP_AXIS_ANALOG_X, 5000);
     assert(state.profile.psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_LEFT_STICK);
-    assert(state.file.global.psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_GUIDE);
+    assert(state.file.global.psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_TOUCHPAD);
     assert(state.file.global.axes[NK_PSP_AXIS_ANALOG_X].deadzone_inner == NK_INPUT_DEFAULT_DEADZONE_INNER);
 
     /* The global scope still shows the global mapping, unchanged. */
     assert(input_settings_set_scope(&state, NULL));
     assert(!input_settings_is_title_scope(&state));
-    assert(state.profile.psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_GUIDE);
+    assert(state.profile.psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_TOUCHPAD);
     assert(state.profile.axes[NK_PSP_AXIS_ANALOG_X].deadzone_inner == NK_INPUT_DEFAULT_DEADZONE_INNER);
 
     /* Toggling flips between the two, which is what the library card and
@@ -999,13 +1265,14 @@ static void test_per_title_scope_and_atomic_save(void) {
     rebind.index = NK_HOST_BUTTON_LEFT_STICK;
     assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_CROSS, rebind));
     input_settings_set_deadzone(&state, NK_PSP_AXIS_ANALOG_X, 5000);
+    input_settings_toggle_touch_pad(&state);
     assert(input_settings_save(&state, file_path) == NK_OK);
     assert(input_settings_save(&state, file_path) == NK_OK); /* atomic overwrite */
 
     InputSettingsState reloaded;
     assert(input_settings_load(&reloaded, file_path) == NK_OK);
     assert(reloaded.file.title_count == 1);
-    assert(reloaded.file.global.psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_GUIDE);
+    assert(reloaded.file.global.psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_TOUCHPAD);
     assert(reloaded.file.global.axes[NK_PSP_AXIS_ANALOG_X].deadzone_inner == NK_INPUT_DEFAULT_DEADZONE_INNER);
     char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN];
     const NkInputProfile *resolved =
@@ -1013,8 +1280,10 @@ static void test_per_title_scope_and_atomic_save(void) {
     assert(resolved != NULL);
     assert(resolved->psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_LEFT_STICK);
     assert(resolved->axes[NK_PSP_AXIS_ANALOG_X].deadzone_inner == 5000);
+    assert(resolved->touch_pad_off && "this game's touch pad Off did not round-trip");
     resolved = input_settings_resolve_for_disc(&reloaded, "TEST80001", diag, sizeof(diag));
     assert(resolved == &reloaded.file.global);
+    assert(!resolved->touch_pad_off && "another game must keep the global On");
 
     /* An interrupted write leaves the previous file intact: the temporary file
      * cannot be opened, so the rename never happens and the saved document on
@@ -1060,6 +1329,7 @@ static void test_per_title_scope_and_atomic_save(void) {
     assert(nk_input_profile_load(&handed, path, diag, sizeof(diag)) == NK_OK);
     assert(handed.psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_LEFT_STICK);
     assert(handed.axes[NK_PSP_AXIS_ANALOG_X].deadzone_inner == 1234);
+    assert(handed.touch_pad_off && "the file handed to the runtime must carry this game's Off");
 
     /* An unsafe disc ID never produces a path at all. */
     char bad_path[NK_MAX_PATH];
@@ -1431,7 +1701,7 @@ static void test_keyboard_keys(void) {
     assert(!input_settings_is_capturing(&state));
     assert(state.profile.psp_keys[NK_PSP_BTN_START].primary == key_x);
     assert(state.profile.psp_keys[NK_PSP_BTN_CROSS].primary == key_c);
-    assert(strcmp(state.note, "X was Cross's. Cross now uses C.") == 0);
+    assert(strcmp(state.note, "PSP Cross now uses C, not X.") == 0);
     assert(state.note_control == INPUT_CONTROL_BTN_CROSS && !state.note_error);
     assert(input_settings_assign_key(&state, INPUT_CONTROL_BTN_START, key_c));
     assert(state.profile.psp_keys[NK_PSP_BTN_CROSS].primary == key_x);
@@ -1439,7 +1709,7 @@ static void test_keyboard_keys(void) {
     assert(input_settings_assign_key(&state, INPUT_CONTROL_BTN_CIRCLE,
                                      nk_host_key_from_name("rshift")));
     assert(state.profile.psp_keys[NK_PSP_BTN_SELECT].secondary == nk_host_key_from_name("z"));
-    assert(strcmp(state.note, "Right Shift was Select's. Select now uses Z.") == 0);
+    assert(strcmp(state.note, "PSP Select now uses Z, not Right Shift.") == 0);
     assert(input_settings_assign_key(&state, INPUT_CONTROL_BTN_CIRCLE, nk_host_key_from_name("z")));
     assert(state.profile.psp_keys[NK_PSP_BTN_SELECT].secondary == nk_host_key_from_name("rshift"));
     /* Escape, F1 and codes past the key table cannot be bound at all. */
@@ -1518,7 +1788,18 @@ static void test_stick_keys_and_saving(void) {
     }
     assert(!input_settings_control_has_keys(INPUT_CONTROL_ANALOG_STICK));
     assert(!input_settings_start_capture(&state, INPUT_CONTROL_STICK_UP));
-    assert(strcmp(input_settings_control_name(INPUT_CONTROL_STICK_RIGHT), "Stick Right") == 0);
+    {
+        /* Every control's name, in the pause menu's sentence case. */
+        static const char *const names[] = {
+            "Select", "Start", "D-pad up", "D-pad right", "D-pad down", "D-pad left",
+            "L trigger (L1)", "R trigger (R1)", "Triangle", "Circle", "Cross", "Square",
+            "Home", "Hold", "Analog stick", "Stick up", "Stick down", "Stick left", "Stick right"
+        };
+        assert(sizeof(names) / sizeof(names[0]) == INPUT_CONTROL_TOTAL_COUNT);
+        for (int i = 0; i < INPUT_CONTROL_TOTAL_COUNT; ++i) {
+            assert(strcmp(input_settings_control_name(i), names[i]) == 0);
+        }
+    }
 
     /* On the keyboard a stick key is captured like a button's, and a key a button uses
      * swaps with it. Nothing is written while the wait runs; the change is written
@@ -1529,7 +1810,7 @@ static void test_stick_keys_and_saving(void) {
     assert(input_settings_feed_capture_key(&state, nk_host_key_from_name("w")));
     assert(state.profile.stick_keys[NK_PSP_STICK_UP].primary == nk_host_key_from_name("w"));
     assert(state.profile.psp_keys[NK_PSP_BTN_RTRIGGER].primary == nk_host_key_from_name("i"));
-    assert(strcmp(state.note, "W was R Trigger (R1)'s. R Trigger (R1) now uses I.") == 0);
+    assert(strcmp(state.note, "PSP R trigger (R1) now uses I, not W.") == 0);
     assert(nk_input_profile_validate(&state.profile, diag, sizeof(diag)) == NK_OK);
     assert(state.dirty);
     assert(input_settings_save_if_dirty(&state) == NK_OK);
@@ -1938,6 +2219,166 @@ static void test_touch_controls(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 14 PASSED!\n");
 }
 
+/* One finger put down alone at pixel (px, py) of a ww x wh window whose pad lies in `area`, as
+ * the presenter routes it (nk_touch_area_point), and what it gives. */
+static void touch_probe(const NkTouchArea *area, float ww, float wh, float px, float py,
+                        uint32_t *buttons, uint8_t *lx, uint8_t *ly) {
+    NkTouchControls tc;
+    float x = 0.0f, y = 0.0f, aspect = 0.0f;
+    nk_touch_controls_init(&tc);
+    nk_touch_area_point(area, ww, wh, px / ww, py / wh, &x, &y, &aspect);
+    nk_touch_controls_finger_down(&tc, 1, x, y, aspect);
+    nk_touch_controls_sample(&tc, buttons, lx, ly);
+}
+
+static void touch_probe_expect(const NkTouchArea *area, float ww, float wh, float px, float py,
+                               uint32_t want, uint32_t mask, const char *what, int zone) {
+    uint32_t b = 0;
+    uint8_t lx = 0, ly = 0;
+    if (px < 0.0f || py < 0.0f || px > ww || py > wh) return;   /* off the window: no finger */
+    touch_probe(area, ww, wh, px, py, &b, &lx, &ly);
+    if ((b & mask) != want) {
+        printf("[INPUT_SETTINGS_TEST] touch zones: %.0fx%.0f area %.1f,%.1f %.1fx%.1f zone %d %s "
+               "at %.2f,%.2f: got 0x%x, expected 0x%x of 0x%x\n", ww, wh, area->x, area->y,
+               area->w, area->h, zone, what, px, py, (unsigned)b, (unsigned)want, (unsigned)mask);
+    }
+    assert((b & mask) == want);
+}
+
+/* Two zone tables field by field (a struct's padding is not compared). */
+static bool touch_zones_equal(const NkTouchZone *a, const NkTouchZone *b) {
+    for (int i = 0; i < NK_TOUCH_ZONE_COUNT; i++) {
+        if (a[i].round != b[i].round || a[i].buttons != b[i].buttons || a[i].x != b[i].x ||
+            a[i].y != b[i].y || a[i].w != b[i].w || a[i].h != b[i].h || a[i].cx != b[i].cx ||
+            a[i].cy != b[i].cy || a[i].r != b[i].r || a[i].dead_r != b[i].dead_r)
+            return false;
+    }
+    return true;
+}
+
+/* Subtest 15 (#4211): every zone nk_touch_zones gives a painter, in a window's pixels, is pressed
+ * exactly where it is drawn. For phones, a 16:9 screen, the PSP's shape and a 16:10 one, each
+ * with no insets and with a display cutout or the system's gesture strips along its edges, a
+ * finger half a pixel inside each edge of a zone presses it and one half a pixel outside does
+ * not; the D-pad's sectors and dead middle, the stick and a finger in a strip outside the area
+ * are checked the same way. */
+static void test_touch_zones(void) {
+    printf("[INPUT_SETTINGS_TEST] Subtest 15: touch zones are pressed where they are drawn (#4211)\n");
+    static const struct {
+        float w, h, left, top, right, bottom;
+    } screens[] = {
+        {2400.0f, 1080.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+        {2400.0f, 1080.0f, 110.0f, 0.0f, 0.0f, 0.0f},     /* a cutout on the left */
+        {2340.0f, 1080.0f, 0.0f, 0.0f, 96.0f, 63.0f},     /* a cutout right, gestures below */
+        {1920.0f, 1080.0f, 48.0f, 24.0f, 48.0f, 72.0f},   /* gesture strips on every side */
+        {1920.0f, 1080.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+        {480.0f, 272.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+        {1280.0f, 800.0f, 0.0f, 40.0f, 0.0f, 0.0f},
+    };
+    const uint32_t dpad = NK_PSP_BTN_UP_BIT | NK_PSP_BTN_DOWN_BIT | NK_PSP_BTN_LEFT_BIT |
+                          NK_PSP_BTN_RIGHT_BIT;
+    for (size_t s = 0; s < sizeof(screens) / sizeof(screens[0]); s++) {
+        const float ww = screens[s].w, wh = screens[s].h;
+        const NkTouchArea area = {screens[s].left, screens[s].top,
+                                  ww - screens[s].left - screens[s].right,
+                                  wh - screens[s].top - screens[s].bottom};
+        NkTouchZone z[NK_TOUCH_ZONE_COUNT];
+        nk_touch_zones(&area, z);
+        for (int i = 0; i < NK_TOUCH_ZONE_COUNT; i++) {
+            const NkTouchZone *q = &z[i];
+            /* Every zone lies in the area. */
+            assert(q->x >= area.x - 0.01f && q->y >= area.y - 0.01f &&
+                   q->x + q->w <= area.x + area.w + 0.01f && q->y + q->h <= area.y + area.h + 0.01f);
+            if (i == NK_TOUCH_ZONE_STICK || i == NK_TOUCH_ZONE_DPAD) continue;
+            const uint32_t m = q->buttons;
+            if (q->round) {
+                const float in = q->r - 0.5f, out = q->r + 0.5f;
+                touch_probe_expect(&area, ww, wh, q->cx, q->cy, m, m, "middle", i);
+                touch_probe_expect(&area, ww, wh, q->cx - in, q->cy, m, m, "inside left", i);
+                touch_probe_expect(&area, ww, wh, q->cx + in, q->cy, m, m, "inside right", i);
+                touch_probe_expect(&area, ww, wh, q->cx, q->cy - in, m, m, "inside top", i);
+                touch_probe_expect(&area, ww, wh, q->cx, q->cy + in, m, m, "inside bottom", i);
+                touch_probe_expect(&area, ww, wh, q->cx - out, q->cy, 0u, m, "outside left", i);
+                touch_probe_expect(&area, ww, wh, q->cx + out, q->cy, 0u, m, "outside right", i);
+                touch_probe_expect(&area, ww, wh, q->cx, q->cy - out, 0u, m, "outside top", i);
+                touch_probe_expect(&area, ww, wh, q->cx, q->cy + out, 0u, m, "outside bottom", i);
+            } else {
+                touch_probe_expect(&area, ww, wh, q->cx, q->cy, m, m, "middle", i);
+                touch_probe_expect(&area, ww, wh, q->x + 0.5f, q->cy, m, m, "inside left", i);
+                touch_probe_expect(&area, ww, wh, q->x + q->w - 0.5f, q->cy, m, m, "inside right", i);
+                touch_probe_expect(&area, ww, wh, q->cx, q->y + 0.5f, m, m, "inside top", i);
+                touch_probe_expect(&area, ww, wh, q->cx, q->y + q->h - 0.5f, m, m, "inside bottom", i);
+                touch_probe_expect(&area, ww, wh, q->x - 0.5f, q->cy, 0u, m, "outside left", i);
+                touch_probe_expect(&area, ww, wh, q->x + q->w + 0.5f, q->cy, 0u, m, "outside right", i);
+                touch_probe_expect(&area, ww, wh, q->cx, q->y - 0.5f, 0u, m, "outside top", i);
+                touch_probe_expect(&area, ww, wh, q->cx, q->y + q->h + 0.5f, 0u, m, "outside bottom", i);
+            }
+        }
+        /* The D-pad: its dead middle, a direction near each edge, a diagonal, and nothing past
+         * its rim. */
+        {
+            const NkTouchZone *q = &z[NK_TOUCH_ZONE_DPAD];
+            const float in = q->r - 0.5f, out = q->r + 0.5f;
+            assert(q->dead_r > 0.0f && q->dead_r < q->r);
+            touch_probe_expect(&area, ww, wh, q->cx, q->cy, 0u, dpad, "dead middle", NK_TOUCH_ZONE_DPAD);
+            touch_probe_expect(&area, ww, wh, q->cx, q->cy - in, NK_PSP_BTN_UP_BIT, dpad, "up", NK_TOUCH_ZONE_DPAD);
+            touch_probe_expect(&area, ww, wh, q->cx, q->cy + in, NK_PSP_BTN_DOWN_BIT, dpad, "down", NK_TOUCH_ZONE_DPAD);
+            touch_probe_expect(&area, ww, wh, q->cx - in, q->cy, NK_PSP_BTN_LEFT_BIT, dpad, "left", NK_TOUCH_ZONE_DPAD);
+            touch_probe_expect(&area, ww, wh, q->cx + in, q->cy, NK_PSP_BTN_RIGHT_BIT, dpad, "right", NK_TOUCH_ZONE_DPAD);
+            touch_probe_expect(&area, ww, wh, q->cx + 0.5f * q->r, q->cy + 0.5f * q->r,
+                               NK_PSP_BTN_RIGHT_BIT | NK_PSP_BTN_DOWN_BIT, dpad, "down right", NK_TOUCH_ZONE_DPAD);
+            touch_probe_expect(&area, ww, wh, q->cx, q->cy - out, 0u, dpad, "past the top", NK_TOUCH_ZONE_DPAD);
+            touch_probe_expect(&area, ww, wh, q->cx - out, q->cy, 0u, dpad, "past the left", NK_TOUCH_ZONE_DPAD);
+            touch_probe_expect(&area, ww, wh, q->cx + out, q->cy, 0u, dpad, "past the right", NK_TOUCH_ZONE_DPAD);
+        }
+        /* The stick: a finger half a pixel inside its rim takes it and deflects it towards the
+         * rim; one half a pixel outside is not the stick. */
+        {
+            const NkTouchZone *q = &z[NK_TOUCH_ZONE_STICK];
+            uint32_t b = 0;
+            uint8_t lx = 0, ly = 0;
+            touch_probe(&area, ww, wh, q->cx + q->r - 0.5f, q->cy, &b, &lx, &ly);
+            assert(b == 0u && lx > 240 && ly == 128);
+            touch_probe(&area, ww, wh, q->cx, q->cy - q->r + 0.5f, &b, &lx, &ly);
+            assert(b == 0u && lx == 128 && ly < 16);
+            touch_probe(&area, ww, wh, q->cx + q->r + 0.5f, q->cy, &b, &lx, &ly);
+            assert(lx == 128 && ly == 128);
+            touch_probe(&area, ww, wh, q->cx - q->r - 0.5f, q->cy, &b, &lx, &ly);
+            assert(lx == 128 && ly == 128);
+        }
+        /* A finger in a strip outside the area, beside a zone at that edge, presses nothing. */
+        if (area.x > 1.0f) {
+            uint32_t b = 1u;
+            uint8_t lx = 0, ly = 0;
+            touch_probe(&area, ww, wh, area.x * 0.5f, z[NK_TOUCH_ZONE_L].cy, &b, &lx, &ly);
+            assert(b == 0u && lx == 128 && ly == 128);
+        }
+        if (area.y + area.h < wh - 1.0f) {
+            uint32_t b = 1u;
+            uint8_t lx = 0, ly = 0;
+            touch_probe(&area, ww, wh, z[NK_TOUCH_ZONE_START].cx, (area.y + area.h + wh) * 0.5f,
+                        &b, &lx, &ly);
+            assert(b == 0u);
+        }
+    }
+    /* With no area, or an empty one, the pad is the whole window: the zones the window-height
+     * layout gives, as before areas. */
+    {
+        NkTouchZone whole[NK_TOUCH_ZONE_COUNT], none[NK_TOUCH_ZONE_COUNT];
+        const NkTouchArea psp = {0.0f, 0.0f, NK_TOUCH_DEFAULT_ASPECT, 1.0f};
+        const NkTouchArea empty = {5.0f, 5.0f, 0.0f, 10.0f};
+        float x = 0.0f, y = 0.0f, aspect = 0.0f;
+        nk_touch_zones(&psp, whole);
+        nk_touch_zones(NULL, none);
+        assert(touch_zones_equal(whole, none));
+        nk_touch_zones(&empty, none);
+        assert(touch_zones_equal(whole, none));
+        nk_touch_area_point(NULL, 1920.0f, 1080.0f, 0.25f, 0.75f, &x, &y, &aspect);
+        assert(x == 0.25f && y == 0.75f && aspect == 1920.0f / 1080.0f);
+    }
+    printf("[INPUT_SETTINGS_TEST] Subtest 15 PASSED!\n");
+}
+
 int main(void) {
     /* Unbuffered: a failing case names itself on stdout, and the harness reads
      * that line even when the run aborts on the assert that follows. */
@@ -1953,11 +2394,15 @@ int main(void) {
     printf("Starting Nakagawa Native Player Input Settings Test Suite\n");
     printf("=================================================================\n");
 
+    test_controller_name();
     test_default_load();
     test_binding_words_fit();
+    test_binding_words_follow_the_pad();
+    test_pad_button_names_are_plain();
     test_corrupt_file_load_diagnostic();
     test_bind_rebind_and_capture();
     test_capture_refuses_a_button_outside_the_profile();
+    test_capture_refuses_guide();
     test_conflict_detection();
     test_deadzone_and_trigger_bounds();
     test_reset_to_defaults();
@@ -1975,6 +2420,7 @@ int main(void) {
     test_per_title_rebind_persists();
     test_binding_glyphs();
     test_touch_controls();
+    test_touch_zones();
 
     native_test_assert_real_config_untouched();
 

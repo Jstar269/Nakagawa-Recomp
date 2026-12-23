@@ -1433,24 +1433,75 @@ class LinuxInstallTests(unittest.TestCase):
         self.assertEqual(victim.read_bytes(), b"another program's file")
         self.assertTrue(link.is_symlink())
 
+    @unittest.skipUnless(stage_install.ENTRY_FOLDER_HANDLES,
+                         "this host opens no folder relative to another, so the write goes by path")
+    def test_a_folder_swapped_for_a_link_after_the_check_gets_nothing(self):
+        """#4348: the link check and the write were separate steps on paths.
+
+        The seam runs the real check, then swaps a folder on the way for a link to a folder outside
+        the data folder, as another process of the same user could between the two steps.
+        """
+        outside = self.root / "outside"
+        outside.mkdir()
+        real_check = stage_install._refuse_entry_links
+        cases = {
+            # The folder exists at the check and is renamed away, a link taking its name.
+            "existing applications folder": (lambda: self._entry().parent.mkdir(parents=True),
+                                             lambda: self._entry().parent.rename(self.root / "moved")),
+            # The folder is missing at the check and a link appears before it is made.
+            "missing applications folder": (lambda: Path(self.data).mkdir(parents=True), lambda: None),
+            "icon size folder": (lambda: self._icon().parent.mkdir(parents=True),
+                                 lambda: shutil.rmtree(self._icon().parent.parent)),
+        }
+        for name, (prepare, clear) in cases.items():
+            with self.subTest(folder=name):
+                self.data = self.root / f"xdg {name}"
+                target = self._icon() if name.startswith("icon") else self._entry()
+                swapped = target.parent.parent if name.startswith("icon") else target.parent
+                prepare()
+
+                def check_then_swap(base: Path, path: Path, clear=clear, swapped=swapped) -> None:
+                    real_check(base, path)
+                    clear()
+                    self._link(swapped, outside, folder=True)
+
+                with mock.patch.object(stage_install, "_refuse_entry_links", side_effect=check_then_swap), \
+                        self.assertRaisesRegex(stage_install.InstallError, "INSTALL_DESKTOP_ENTRY_LINK"):
+                    stage_install._write_entry_file(Path(self.data), target, b"[Desktop Entry]\n")
+                self.assertEqual(self._tree(outside), {})
+                self.assertTrue(swapped.is_symlink())
+                swapped.unlink()
+
     def test_the_entry_is_replaced_whole_and_leaves_no_temporary_file(self):
         dest = self._unpacked_archive()
         self.assertEqual(self._run_main("--dest", str(dest), "--add-desktop-entry")[0], 0)
         first = self._entry().read_bytes()
         real_replace = os.replace
-        seen: list[tuple[str, str]] = []
+        seen: list[tuple[int, str]] = []
 
-        def replace(source, target):
+        def replace(source, target, *, src_dir_fd=None, dst_dir_fd=None):
             # The new bytes are complete in the same folder before the name changes hands.
-            seen.append((Path(source).parent.as_posix(), Path(target).name))
-            self.assertEqual(Path(target).read_bytes() if Path(target).name.endswith(".desktop") else first, first)
-            return real_replace(source, target)
+            self.assertEqual(src_dir_fd, dst_dir_fd)
+            if dst_dir_fd is None:
+                self.assertEqual(Path(source).parent, Path(target).parent)
+                seen.append((Path(target).parent.stat().st_ino, Path(target).name))
+                old = Path(target).read_bytes() if Path(target).name.endswith(".desktop") else first
+            else:
+                self.assertEqual(Path(target).name, target)
+                seen.append((os.fstat(dst_dir_fd).st_ino, target))
+                if target.endswith(".desktop"):
+                    with os.fdopen(os.open(target, os.O_RDONLY, dir_fd=dst_dir_fd), "rb") as stream:
+                        old = stream.read()
+                else:
+                    old = first
+            self.assertEqual(old, first)
+            return real_replace(source, target, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
         with mock.patch.object(stage_install.os, "replace", side_effect=replace):
             self.assertEqual(self._run_main("--dest", str(dest), "--add-desktop-entry",
                                             "--arguments=--fullscreen")[0], 0)
-        self.assertEqual(seen, [(self._icon().parent.as_posix(), self._icon().name),
-                                (self._entry().parent.as_posix(), self._entry().name)])
+        self.assertEqual(seen, [(self._icon().parent.stat().st_ino, self._icon().name),
+                                (self._entry().parent.stat().st_ino, self._entry().name)])
         self.assertNotEqual(self._entry().read_bytes(), first)
         for folder in (self._entry().parent, self._icon().parent):
             self.assertEqual([path.name for path in folder.iterdir() if path.name.endswith(".tmp")], [])
@@ -1523,9 +1574,24 @@ class LinuxInstallTests(unittest.TestCase):
         self.assertEqual(desktop_exec_words(section["Exec"]), [str(player)])
         self.assertEqual(desktop_string(section["TryExec"]), str(player))
         self.assertEqual(desktop_string(section["Path"]), str(dest / "bin"))
-        # The layers, spelled out for one backslash: the quoting doubles it, the string rule doubles each.
-        self.assertIn('back\\\\\\\\slash and \\\\"quote\\\\" \\\\$HOME \\\\`tick\\\\`', section["Exec"])
-        self.assertIn("back\\\\slash and \"quote\" $HOME `tick`", section["TryExec"])
+        # The entry writes each value through the two escaping layers below, whatever the host's
+        # path separator: Exec is the string rule over the quoted command line, TryExec the
+        # string rule alone.
+        self.assertEqual(section["Exec"], stage_install._entry_string(stage_install._exec_quote(str(player))))
+        self.assertEqual(section["TryExec"], stage_install._entry_string(str(player)))
+        # The layers, spelled out for one backslash, on a literal path every interpreter keeps
+        # as written (#5348): on Windows the path above holds a separator where the backslash
+        # was, and MSYS2's Python writes that separator as "/". The quoting doubles the
+        # backslash, the string rule doubles each.
+        literal = '/opt/back\\slash and "quote" $HOME `tick`/bin/nakagawa_player'
+        self.assertEqual(stage_install._entry_string(stage_install._exec_quote(literal)),
+                         '"/opt/back\\\\\\\\slash and \\\\"quote\\\\" \\\\$HOME \\\\`tick\\\\`'
+                         '/bin/nakagawa_player"')
+        self.assertEqual(stage_install._entry_string(literal),
+                         "/opt/back\\\\slash and \"quote\" $HOME `tick`/bin/nakagawa_player")
+        self.assertEqual(desktop_exec_words(stage_install._entry_string(stage_install._exec_quote(literal))),
+                         [literal])
+        self.assertEqual(desktop_string(stage_install._entry_string(literal)), literal)
 
     def test_arguments_follow_the_player_and_spaces_at_the_ends_survive(self):
         dest = self.root / "install "
@@ -2955,6 +3021,121 @@ class UninstallTests(unittest.TestCase):
             stage_install.main(["--dry-run", "--dest", str(self.dest)])
 
 
+class ReleaseDocsTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.layout = Path(temp.name)
+        self.source = self.layout / "source"
+        docs = self.source / "docs"
+        docs.mkdir(parents=True)
+        for name in ("PREVIEW_RELEASE", "SETUP", "SMOKE_TEST", "FAILURE_CODES", "COMPATIBILITY"):
+            (docs / f"{name}.md").write_text("[help](HELP.md)\n", encoding="utf-8")
+        (docs / "HELP.md").write_text("# Help\n", encoding="utf-8")
+        (self.layout / "README.md").write_text(
+            '[help](docs/HELP.md)\n[![badge](https://example.org)](docs/HELP.md)\n'
+            '<a href="docs/HELP.md">Help</a>\n', encoding="utf-8",
+        )
+        self.notes = docs / "RELEASE_NOTES_v2.3.4.md"
+        self.notes.write_text(
+            '[help](HELP.md#help "details") [setup](SETUP.md) [site](https://example.org)\n'
+            "[guide]: HELP.md\n```\n[example](missing.md)\n```\n", encoding="utf-8",
+        )
+
+    def stage(self, version="2.3.4"):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = stage_install.main(["--stage-release-docs", str(self.layout), version])
+        return code, err.getvalue()
+
+    def test_recipe_stops_on_a_failed_document_check_before_archiving(self):
+        recipe = (TOOLS.parent / "docs/PREVIEW_RELEASE.md").read_text(encoding="utf-8")
+        self.assertRegex(recipe, r"(?m)^\$Version = .*assets/release_manifest\.json.*\.version$")
+        layout = recipe.split("function New-WindowsReleaseLayout", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("python tools/stage_install.py --stage-release-docs $Layout $Version\n"
+                      "    if ($LASTEXITCODE -ne 0) { throw", layout)
+        self.assertNotIn("RELEASE_NOTES_v", layout)
+
+    def test_notes_pointer_and_offline_links_follow_the_version(self):
+        original = self.notes.read_bytes()
+        self.assertEqual(self.stage(), (0, ""))
+        self.assertIn(r"docs\RELEASE_NOTES_v2.3.4.md", (self.layout / "START HERE.txt").read_text(encoding="utf-8"))
+        staged = (self.layout / "docs" / self.notes.name).read_text(encoding="utf-8")
+        self.assertIn('[help](../source/docs/HELP.md#help "details")', staged)
+        self.assertIn("[guide]: ../source/docs/HELP.md", staged)
+        self.assertIn("[setup](SETUP.md) [site](https://example.org)", staged)
+        self.assertIn("[example](missing.md)", staged)
+        readme = (self.layout / "README.md").read_text(encoding="utf-8")
+        self.assertIn("[help](source/docs/HELP.md)", readme)
+        self.assertIn("[![badge](https://example.org)](source/docs/HELP.md)", readme)
+        self.assertIn('href="source/docs/HELP.md"', readme)
+        self.assertEqual(self.notes.read_bytes(), original)
+
+    def test_every_page_the_players_text_names_is_in_the_package_docs(self):
+        # A card such as "docs/FAILURE_CODES.md, MIGRATION_PATH_TOO_LONG, has the steps" sends the
+        # player to the ZIP's own docs folder, so each page it names is there, not only in source/.
+        header = (TOOLS.parent / "src/ui/nk_ui_text.h").read_text(encoding="utf-8")
+        literals = [token[1:-1] for token in re.findall(r'"(?:[^"\\\n]|\\.)*"|//[^\n]*|/\*.*?\*/', header, re.S)
+                    if token.startswith('"')]
+        named = sorted({name for text in literals for name in re.findall(r"\bdocs/([A-Za-z0-9_]+\.md)\b", text)})
+        self.assertIn("FAILURE_CODES.md", named)
+        for name in named:
+            page = self.source / "docs" / name
+            if not page.exists():
+                page.write_text(f"# {name}\n", encoding="utf-8")
+        self.assertEqual(self.stage(), (0, ""))
+        missing = [name for name in named if not (self.layout / "docs" / name).is_file()]
+        self.assertEqual(missing, [], "the player's text names these pages, but the ZIP's docs folder lacks them")
+
+    def test_no_fallback_to_another_versions_notes(self):
+        code, error = self.stage("2.3.5")
+        self.assertEqual(code, 1)
+        self.assertIn("RELEASE_NOTES_v2.3.5.md", error)
+
+    def test_bin_notices_are_linked_before_attestation_and_only_read_afterwards(self):
+        folder = self.layout / "bin"
+        folder.mkdir()
+        (self.source / "NOTICE.md").write_text("[help](docs/HELP.md)\n", encoding="utf-8")
+        (self.source / "CREDITS.md").write_text("[notice](NOTICE.md)\n", encoding="utf-8")
+        _add_notice_sources(self.source)
+        (folder / "player.exe").write_bytes(b"MZ synthetic")
+        with mock.patch.object(package_notices, "get_binary_imports", return_value=[]):
+            stage_runtime_dlls.stage_runtime_dlls(
+                folder, roots=[], search_dirs=[], runtime_manifest=True, imports_of=lambda _: [], repo_root=self.source,
+            )
+        for name in package_notices.PROJECT_NOTICE_FILES:
+            self.assertIn("](../source/", (folder / name).read_text(encoding="utf-8"))
+        notice = folder / "NOTICE.md"
+        credits = folder / "CREDITS.md"
+        originals = [p.read_bytes() for p in (notice, credits)]
+        (self.source / "NOTICE.md").unlink()
+        code, error = self.stage()
+        self.assertEqual(code, 1)
+        self.assertIn("NOTICE.md", error)
+        (self.source / "NOTICE.md").write_text("# Notice\n", encoding="utf-8")
+        self.assertEqual(self.stage(), (0, ""))
+        self.assertEqual([p.read_bytes() for p in (notice, credits)], originals)
+
+    def test_existing_file_outside_the_package_is_not_a_link_target(self):
+        with tempfile.TemporaryDirectory(dir=self.layout) as nested:
+            layout = Path(nested)
+            shutil.copytree(self.source, layout / "source")
+            (layout / "README.md").write_text("[parent](../README.md)", encoding="utf-8")
+            with self.assertRaisesRegex(stage_install.InstallError, "escapes the tree"):
+                stage_install.stage_release_docs(layout, "2.3.4")
+
+    def test_missing_link_in_each_part_of_the_package_stops_staging(self):
+        for page in (self.notes, self.layout / "README.md", self.source / "docs/HELP.md"):
+            with self.subTest(page=page):
+                original = page.read_bytes()
+                page.write_bytes(original + b"[bad](GONE.md)\n")
+                code, error = self.stage()
+                self.assertEqual(code, 1)
+                self.assertIn("GONE.md", error)
+                self.assertIn(page.name, error)
+                page.write_bytes(original)
+
+
 class ReleaseAssetContractTests(unittest.TestCase):
     """One player archive per platform, with the installer as a ranked exception (#1876)."""
 
@@ -2999,6 +3180,39 @@ class ReleaseAssetContractTests(unittest.TestCase):
                 archive = f"nakagawa-recomp-{_V}-{suffix}"
                 self.assertEqual(self._codes(_GOOD_ASSETS + [archive, f"{archive}.sha256"]),
                                  ["ASSET_FILTER_MISMATCH", "ASSET_NAME_UNKNOWN", "ASSET_SECOND_ARCHIVE"])
+
+    def test_android_apk_alongside_desktop_downloads_before_and_after_signing(self):
+        apk = f"nakagawa-recomp-{_V}-android-arm64.apk"
+        linux = f"nakagawa-recomp-{_V}-linux-x64.tar.gz"
+        names = [n for n in _GOOD_ASSETS if "minisig" not in n] + _SETUP_ASSETS
+        names += [linux, f"{linux}.sha256", apk, f"{apk}.sha256"]
+        self.assertEqual(stage_install.main(["--check-assets", *names]), 0)
+        names += [f"{asset}.sha256.{sig}" for asset in (_PLAYER, apk) for sig in ("minisig", "minisig2")]
+        self.assertEqual(stage_install.main(["--check-assets", *names]), 0)
+
+    def test_two_apk_paths_with_the_same_release_name_fail(self):
+        apk = f"nakagawa-recomp-{_V}-android-arm64.apk"
+        paths = [f"one/{apk}", f"two/{apk}", f"{apk}.sha256"]
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(stage_install.main(["--check-assets", *_GOOD_ASSETS, *paths]), 1)
+        self.assertIn("ASSET_PLATFORM_DUPLICATE: android-arm64", errors.getvalue())
+
+    def test_android_apk_requires_its_own_checksum_and_matching_version(self):
+        apk = f"nakagawa-recomp-{_V}-android-arm64.apk"
+        pair = [apk, f"{apk}.sha256"]
+        self.assertEqual(self._codes(_GOOD_ASSETS + [apk]), ["ASSET_CHECKSUM_MISSING"])
+        self.assertEqual(self._codes(_GOOD_ASSETS + [pair[1]]), ["ASSET_ORPHAN"])
+        self.assertEqual(self._codes(_GOOD_ASSETS + [apk, f"{apk}.sha256.minisig2"]),
+                         ["ASSET_CHECKSUM_MISSING", "ASSET_ORPHAN"])
+        self.assertEqual(self._codes(_GOOD_ASSETS[3:] + pair), ["ASSET_PLAYER_MISSING"])
+        self.assertEqual(self._codes(_GOOD_ASSETS[:3] + pair), ["ASSET_SOURCE_MISSING"])
+        other = "nakagawa-recomp-0.0.1-android-arm64.apk"
+        self.assertEqual(self._codes(_GOOD_ASSETS + [other, f"{other}.sha256"]), ["ASSET_VERSION_MIXED"])
+        self.assertEqual(self._codes(_GOOD_ASSETS + pair + [other, f"{other}.sha256"]),
+                         ["ASSET_PLATFORM_DUPLICATE", "ASSET_VERSION_MIXED"])
+        for extra in ("app-debug.apk", f"nakagawa-recomp-{_V}-android-x86.apk", f"{apk}.sha256.minisig3"):
+            with self.subTest(extra=extra):
+                self.assertEqual(self._codes(_GOOD_ASSETS + pair + [extra]), ["ASSET_NAME_UNKNOWN"])
 
     def test_the_recipe_names_what_the_contract_accepts(self):
         recipe = (TOOLS.parent / "docs" / "PREVIEW_RELEASE.md").read_text(encoding="utf-8")

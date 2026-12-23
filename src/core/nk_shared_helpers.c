@@ -633,7 +633,12 @@ NkFsr1Refusal nk_fsr1_refusal_event_parse(const char *line) {
     if (event_value_is(reason, length, "startup_failed")) return NK_FSR1_REFUSAL_STARTUP;
     if (event_value_is(reason, length, "image_limit")) return NK_FSR1_REFUSAL_IMAGE_LIMIT;
     if (event_value_is(reason, length, "image_allocation")) return NK_FSR1_REFUSAL_IMAGE_ALLOCATION;
-    return NK_FSR1_REFUSAL_NONE;
+    if (!length) return NK_FSR1_REFUSAL_NONE;
+    for (size_t i = 0; i < length; ++i) {
+        if ((unsigned char)reason[i] <= ' ' || reason[i] == '=' || reason[i] == '\x7f')
+            return NK_FSR1_REFUSAL_NONE;
+    }
+    return NK_FSR1_REFUSAL_UNKNOWN;
 }
 #undef NK_FSR1_REFUSAL_PREFIX
 
@@ -658,6 +663,142 @@ NkTwinRefusal nk_twin_refusal_event_parse(const char *line) {
     return NK_TWIN_REFUSAL_UNKNOWN;
 }
 #undef NK_TWIN_REFUSAL_PREFIX
+
+#define NK_SAVEDATA_REFUSED_PREFIX "BOOT_EVENT phase=savedata_recovery_refused save="
+#define NK_SAVEDATA_RECOVERED_PREFIX "BOOT_EVENT phase=savedata_recovered save="
+#define NK_SAVEDATA_COUNT_KEY " refused="
+/* A byte a save name carries in an event as it is: printable ASCII, not a space, not the escape
+ * '%' and not a separator. Every other byte is written %XX. */
+static bool savedata_event_name_byte(unsigned char c) {
+    return c > ' ' && c < 0x7fu && c != '%' && c != '=' && c != '/' && c != '\\';
+}
+
+static int savedata_event_hex(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool local_play_room_event_is(const char *line, const char *event) {
+    const size_t n = strlen(event);
+    if (strncmp(line, event, n) != 0) return false;
+    const char *rest = line + n;
+    if (!*rest) return true;
+    if (strncmp(rest, " t_ns=", 6u) != 0) return false;
+    rest += 6u;
+    const size_t digits = strspn(rest, "0123456789");
+    return digits > 0u && !rest[digits];
+}
+
+int nk_local_play_room_event_parse(const char *line) {
+    if (!line) return -1;
+    if (local_play_room_event_is(line, NK_LOCAL_PLAY_ROOM_OPEN_EVENT)) return 1;
+    if (local_play_room_event_is(line, NK_LOCAL_PLAY_ROOM_CLOSED_EVENT)) return 0;
+    return -1;
+}
+
+size_t nk_savedata_event_format(NkSavedataEvent kind, const char *name, unsigned long refused,
+                                char *out, size_t out_size) {
+    static const char hex[] = "0123456789ABCDEF";
+    if (!out || out_size == 0u) return 0u;
+    out[0] = '\0';
+    const char *prefix = kind == NK_SAVEDATA_EVENT_REFUSED ? NK_SAVEDATA_REFUSED_PREFIX
+                       : kind == NK_SAVEDATA_EVENT_RECOVERED ? NK_SAVEDATA_RECOVERED_PREFIX : NULL;
+    if (!prefix || !name || !name[0] || strlen(name) >= NK_SAVEDATA_EVENT_NAME_MAX) return 0u;
+    size_t used = strlen(prefix);
+    if (used >= out_size) return 0u;
+    memcpy(out, prefix, used);
+    for (const unsigned char *p = (const unsigned char *)name; *p; ++p) {
+        const size_t need = savedata_event_name_byte(*p) ? 1u : 3u;
+        if (used + need >= out_size) {
+            out[0] = '\0';
+            return 0u;
+        }
+        if (need == 1u) {
+            out[used++] = (char)*p;
+        } else {
+            out[used++] = '%';
+            out[used++] = hex[*p >> 4];
+            out[used++] = hex[*p & 0x0fu];
+        }
+    }
+    const int n = snprintf(out + used, out_size - used, NK_SAVEDATA_COUNT_KEY "%lu", refused);
+    if (n < 0 || (size_t)n >= out_size - used) {
+        out[0] = '\0';
+        return 0u;
+    }
+    return used + (size_t)n;
+}
+
+NkSavedataEvent nk_savedata_event_parse(const char *line, char *name, size_t name_size,
+                                        unsigned long *refused) {
+    if (name && name_size) name[0] = '\0';
+    if (refused) *refused = 0ul;
+    if (!line || !name || name_size == 0u || !refused) return NK_SAVEDATA_EVENT_NONE;
+    NkSavedataEvent kind = NK_SAVEDATA_EVENT_NONE;
+    size_t prefix = 0u;
+    if (strncmp(line, NK_SAVEDATA_REFUSED_PREFIX, sizeof(NK_SAVEDATA_REFUSED_PREFIX) - 1u) == 0) {
+        kind = NK_SAVEDATA_EVENT_REFUSED;
+        prefix = sizeof(NK_SAVEDATA_REFUSED_PREFIX) - 1u;
+    } else if (strncmp(line, NK_SAVEDATA_RECOVERED_PREFIX,
+                       sizeof(NK_SAVEDATA_RECOVERED_PREFIX) - 1u) == 0) {
+        kind = NK_SAVEDATA_EVENT_RECOVERED;
+        prefix = sizeof(NK_SAVEDATA_RECOVERED_PREFIX) - 1u;
+    } else {
+        return NK_SAVEDATA_EVENT_NONE;
+    }
+    const char *at = line + prefix;
+    size_t length = 0u;
+    bool bad = false;
+    while (*at && *at != ' ' && *at != '\r' && *at != '\n') {
+        unsigned char c = (unsigned char)*at;
+        size_t step = 1u;
+        if (c == '%') {
+            const int hi = savedata_event_hex(at[1]);
+            const int lo = hi < 0 ? -1 : savedata_event_hex(at[2]);
+            if (lo < 0) {
+                bad = true;
+                break;
+            }
+            c = (unsigned char)((hi << 4) | lo);
+            step = 3u;
+        } else if (!savedata_event_name_byte(c)) {
+            bad = true;
+            break;
+        }
+        if (c == '\0' || length + 1u >= name_size || length + 1u >= NK_SAVEDATA_EVENT_NAME_MAX) {
+            bad = true;
+            break;
+        }
+        name[length++] = (char)c;
+        at += step;
+    }
+    unsigned long count = 0ul;
+    bool digits = false;
+    if (!bad && length > 0u &&
+        strncmp(at, NK_SAVEDATA_COUNT_KEY, sizeof(NK_SAVEDATA_COUNT_KEY) - 1u) == 0) {
+        at += sizeof(NK_SAVEDATA_COUNT_KEY) - 1u;
+        for (; *at >= '0' && *at <= '9'; ++at) {
+            const unsigned long digit = (unsigned long)(*at - '0');
+            if (count > (ULONG_MAX - digit) / 10ul) {
+                digits = false;
+                break;
+            }
+            count = count * 10ul + digit;
+            digits = true;
+        }
+    }
+    if (!digits || (*at && *at != ' ' && *at != '\r' && *at != '\n')) {
+        name[0] = '\0';
+        return NK_SAVEDATA_EVENT_NONE;
+    }
+    name[length] = '\0';
+    *refused = count;
+    return kind;
+}
+#undef NK_SAVEDATA_REFUSED_PREFIX
+#undef NK_SAVEDATA_RECOVERED_PREFIX
+#undef NK_SAVEDATA_COUNT_KEY
 
 static const char *const k_render_effect_names[NK_RENDER_EFFECT_COUNT] = {
     "stencil", "color_test", "logic_op", "write_mask", "ram_fb", "wide_stride", "mips", "line",
