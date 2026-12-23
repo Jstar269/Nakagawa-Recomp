@@ -105,6 +105,10 @@ a retail game works.
 
 ## 5. Add your Hot Shots Tennis disc
 
+The library looks like this on a first start:
+
+![The empty library: the card Add your first game with the buttons Start setup wizard and Choose a disc image, and the two demos below it](media/launcher-first-start.png)
+
 On an empty library, use the setup wizard:
 
 1. Choose **Start setup wizard**.
@@ -135,6 +139,13 @@ ZIP checksum in section 2.
 2. Choose **Build game** or **Rebuild game**, whichever the game's page offers. If it already offers **Play**,
    skip the build.
 3. If you started a build, wait for it to finish. Choose **Play** when available.
+
+Once the game is built, its page shows **Ready** and **Play**:
+
+![The page of Hot Shots Tennis: Get a Grip, marked Ready, with the Play button, the play mode, Saves and Cheats](media/launcher-game-page.png)
+
+Hot Shots Tennis belongs to its publisher. The picture is here to show the page. This repository contains no game
+data, and you need your own copy of the game.
 
 The v0.1.0 Windows ZIP includes the build tools. If **Download the build tools this game needs?** appears on a
 copy without bundled tools, review the download and choose **Download** to proceed, or **Cancel** to stop.
@@ -192,6 +203,11 @@ If the game stays on a black screen, return to the player window and open the ru
 **Stop game** only if you are ready to lose progress since the last save. The black-screen notice's **Stop game**
 button stops the game immediately. If the player opens a confirmation instead, choose **Stop game** again to
 confirm.
+
+![The pause menu over a dimmed Hot Shots Tennis match, with Resume, Settings, Controls and Quit to library](media/pause-menu.png)
+
+The match in the picture belongs to the game's publisher. This repository contains no game data, and you need your
+own copy of the game.
 
 The game plays its sound on the Windows default output device. If the sound comes from a controller or the wrong
 speakers, choose another output device in the Windows sound settings.

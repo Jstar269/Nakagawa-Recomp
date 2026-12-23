@@ -37,6 +37,34 @@ static inline bool nk_pad_event_is_stale(uint32_t selected_id, uint32_t which) {
     return which != 0 && which != selected_id;
 }
 
+/* A pad button that acts only once it has been held: B on the launcher's Controls page. */
+#define NK_PAD_HOLD_MS 1000u
+
+typedef struct NkPadHold {
+    bool down;
+    uint32_t pad;
+    uint64_t since_ms;
+} NkPadHold;
+
+static inline void nk_pad_hold_press(NkPadHold *hold, uint32_t pad, uint64_t now_ms) {
+    hold->down = true;
+    hold->pad = pad;
+    hold->since_ms = now_ms;
+}
+
+/* True once, when the button has been down for NK_PAD_HOLD_MS. The hold ends with the pad: no
+ * release comes from one that is no longer the selected pad. */
+static inline bool nk_pad_hold_due(NkPadHold *hold, uint32_t selected_id, uint64_t now_ms) {
+    if (!hold->down) return false;
+    if (nk_pad_event_is_stale(selected_id, hold->pad)) {
+        hold->down = false;
+        return false;
+    }
+    if (now_ms - hold->since_ms < NK_PAD_HOLD_MS) return false;
+    hold->down = false;
+    return true;
+}
+
 /* Schema 1 was the single global mapping written to <config>/input_profile.json.
  * Schema 2 adds the optional per_title map keyed by disc ID, so one session can
  * give two discs different host mappings without editing a global file (#520).

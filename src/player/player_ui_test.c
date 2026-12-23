@@ -90,6 +90,8 @@ static bool player_ui_test_parse_package_status(
 }
 
 /* The name each update phase has in the "update=" lines and WAIT_UPDATE steps. */
+static bool s_ui_test_update_failed;   /* an update step failed (NK_UI_TEST_UPDATE_NEXT_DIR) */
+
 static const char *player_update_phase_name(PlayerUpdatePhase phase) {
     switch (phase) {
         case PLAYER_UPDATE_CHECKING: return "checking";
@@ -796,6 +798,15 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->gaxis.value = (Sint16)(percent * 32767 / 100);
         return 1;
     }
+    if (strcmp(token, "PAD_LEFT_TRIGGER=100") == 0 || strcmp(token, "PAD_LEFT_TRIGGER=0") == 0 ||
+        strcmp(token, "PAD_RIGHT_TRIGGER=100") == 0 || strcmp(token, "PAD_RIGHT_TRIGGER=0") == 0) {
+        /* A trigger pressed all the way, or let go. */
+        event->type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+        event->gaxis.axis = token[4] == 'L' ? SDL_GAMEPAD_AXIS_LEFT_TRIGGER
+                                            : SDL_GAMEPAD_AXIS_RIGHT_TRIGGER;
+        event->gaxis.value = strstr(token, "=100") != NULL ? 32767 : 0;
+        return 1;
+    }
     if (strncmp(token, "TEXT=", 5) == 0) {
         /* Typed text, as SDL reports it while text input is on. */
         static char text[64];
@@ -896,6 +907,7 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
             { "DPAD_UP", SDL_GAMEPAD_BUTTON_DPAD_UP },
             { "DPAD_DOWN", SDL_GAMEPAD_BUTTON_DPAD_DOWN },
             { "START", SDL_GAMEPAD_BUTTON_START },
+            { "BACK", SDL_GAMEPAD_BUTTON_BACK },
             { "LEFT_SHOULDER", SDL_GAMEPAD_BUTTON_LEFT_SHOULDER },
             { "RIGHT_SHOULDER", SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER }
         };
@@ -2006,6 +2018,8 @@ void player_ui_test_report_update_phase(const PlayerUiTest *t, const PlayerApp *
     }
     if (t->mode && app->update.phase != reported) {
         reported = app->update.phase;
+        /* No update job runs while a failure is shown, so its thread never races this. */
+        if (reported == PLAYER_UPDATE_FAILED) s_ui_test_update_failed = true;
         printf("[PLAYER_UI_TEST] update=%s error=%s notice=%d newest=%s zip=%s "
                "install=%s\n",
                player_update_phase_name(app->update.phase),
@@ -2053,7 +2067,8 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                                 bool background_pending) {
     if (!t->mode) return;
     if (t->fake_game_running && app->is_game_running && !app->boot_event_file_path[0] &&
-        player_ui_nk_test_route(g_ui_test_next_ui) == PLAYER_UI_ROUTE_TITLE) {
+        (player_ui_nk_test_route(g_ui_test_next_ui) == PLAYER_UI_ROUTE_TITLE ||
+         getenv("NK_UI_TEST_GAME_EVENTS_IN_LIBRARY"))) {
         const char *events = getenv("NK_UI_TEST_GAME_EVENTS");
         if (events && strlen(events) < sizeof(app->boot_event_file_path) &&
             strlen(events) < sizeof(app->launch_session.boot_event_file_path)) {
@@ -3312,10 +3327,13 @@ static bool player_ui_test_file_response(const char *path, const char *url,
 static bool player_update_test_open(void *context, const char *url, const char *allowed_hosts,
                                     PackageHttpResponse *out) {
     const char *dir = getenv("NK_UI_TEST_UPDATE_DIR");
+    /* NK_UI_TEST_UPDATE_NEXT_DIR: the answers from the first failed step on. */
+    const char *next = s_ui_test_update_failed ? getenv("NK_UI_TEST_UPDATE_NEXT_DIR") : NULL;
     const char *name = strrchr(url, '/');
     char path[NK_MAX_PATH];
     (void)context;
     (void)allowed_hosts;
+    if (next) dir = next;
     if (!dir || !name) return false;
     /* A busy machine: each download request (not the release list) answers only
        after NK_UI_TEST_UPDATE_REQUEST_DELAY_MS, so a script that waits a fixed

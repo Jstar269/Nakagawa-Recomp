@@ -646,8 +646,15 @@ typedef struct {
     char zip_path[NK_MAX_PATH];
     NkUpdateArchiveIdentity archive_identity;
     char install_dir[NK_MAX_PATH];
+    /* The release whose files were refused (nk_update_error_distrusts_release), by its tag,
+       until a download of it passes the check or the player closes. Never saved. */
+    char refused_tag[sizeof(((NkUpdateRelease *)0)->tag)];
     NkUpdateError error;
 } PlayerUpdateState;
+
+/* Whether the release the Updates page shows is the refused one: the page then offers no
+   release page and no address, while Download and Check again stay. */
+bool player_update_release_refused(const PlayerUpdateState *update);
 
 /* Settings > Problem report (#1849): `python tools/nk_cli.py report` writes a redacted
    bundle on this PC. The page lists what it would contain, then writes it on a click.
@@ -3952,12 +3959,15 @@ void player_app_close_achievements_sign_in(PlayerApp *app);
  * decision 2026-11-20): an unlock is earned only in the game as released. Cheats on (the stored
  * switch or this session's --cheats) or a launch with the title's 60 FPS game-logic package,
  * which changes the game's speed, turn it off for that launch: no achievement set is loaded and
- * no frame is evaluated. The text says so in the UI. Presentation-only parts (filtering,
+ * no frame is evaluated. So does a title file that loads the game below PSP user memory, where an
+ * achievement's PSP addresses are not the game's (#5659). The text says so in the UI. Presentation-only parts (filtering,
  * upscaling, widescreen, smooth motion, frame pacing) change nothing the game computes and do
  * not. player_app_achievements_block answers for the title the library shows,
  * player_launch_achievements_block for the launch about to start. */
 const char *player_app_achievements_block(const PlayerApp *app, int game_index);
 const char *player_launch_achievements_block(const PlayerLaunchWork *work);
+/* Whether the reason is the game itself (#5659), so nothing the user does would load a set. */
+bool player_app_achievements_unsupported(const PlayerApp *app, int game_index);
 /* What Discord shows now: the running game's title, play mode and start time. False when no
    game runs or nothing can be shown. It ignores the setting; player_app_discord_tick checks
    that. */

@@ -956,7 +956,6 @@ typedef struct {
     size_t served;                   /* connections the server accepted */
     char requests[4][512];           /* the request text the server read, per connection */
     char location[512];              /* the Location header of the answer being read */
-    char final_url[512];             /* lb_open_once: the URL the answer is reported from */
     LbSock client;
     LbSock conn;
     unsigned char *out;
@@ -1217,10 +1216,9 @@ static bool lb_get_once(void *context, const char *url, const char *user_agent,
 }
 
 /* The stand-in for the page's transport, refused before sending for any host but
-   NK_CHEAT_DB_HOST, as player_cheat_db_native_get does: the native sender's redirect rule
-   (package_http_open_following) over lb_get_once, with the client name the page's job gives its
-   transport. Unlike the native sender, that function fails on any status but 200 or a redirect;
-   lb_open_once below stands in for those. */
+   NK_CHEAT_DB_HOST, as player_cheat_db_native_get does: the native sender's rule
+   (package_http_open_following_any) over lb_get_once, with the client name the page's job gives
+   its transport. */
 static bool lb_open(void *context, const char *url, const char *allowed_host,
                     PackageHttpResponse *response) {
     const PackageHttpOptions options = {NK_CHEAT_DB_USER_AGENT, NULL};
@@ -1228,30 +1226,8 @@ static bool lb_open(void *context, const char *url, const char *allowed_host,
         memset(response, 0, sizeof(*response));
         return false;
     }
-    return package_http_open_following(lb_get_once, context, &options, url, allowed_host, response);
-}
-
-/* The same for an answer that is not a redirect, handed back whatever its status. */
-static bool lb_open_once(void *context, const char *url, const char *allowed_host,
-                         PackageHttpResponse *response) {
-    LbServer *srv = (LbServer *)context;
-    PackageHttpHop hop;
-    memset(response, 0, sizeof(*response));
-    if (!allowed_host || strcmp(allowed_host, NK_CHEAT_DB_HOST) != 0 ||
-        !package_builder_url_allowed(url, allowed_host) ||
-        !lb_get_once(context, url, NK_CHEAT_DB_USER_AGENT, &hop)) {
-        return false;
-    }
-    assert(hop.location == NULL);
-    snprintf(srv->final_url, sizeof(srv->final_url), "%s", url);
-    response->final_url = srv->final_url;
-    response->http_status = hop.status;
-    response->has_content_length = hop.has_content_length;
-    response->content_length = hop.content_length;
-    response->context = hop.context;
-    response->read = hop.read;
-    response->close = hop.close;
-    return true;
+    return package_http_open_following_any(lb_get_once, context, &options, url, allowed_host,
+                                           response);
 }
 
 /* The route the Cheat database page's two buttons take, end to end on loopback (#4757): the list
@@ -1607,7 +1583,7 @@ static void test_route_over_loopback(const char *root) {
             NkCheatDbStatus status;
             lb_start(&srv, cases[i].replies, cases[i].count);
             if (!cases[i].listening) lb_stop_listening(&srv);
-            status = nk_cheat_db_download(cases[i].replies == gone ? lb_open_once : lb_open, &srv,
+            status = nk_cheat_db_download(lb_open, &srv,
                                           cases[i].source, dest, true, NULL, NULL, &counts, error,
                                           sizeof(error));
             nk_cheat_db_result_text(status, &counts, said, sizeof(said));
@@ -1663,6 +1639,26 @@ static void test_route_over_loopback(const char *root) {
     printf("[CHEAT_DB_TEST] route over loopback: PASS\n");
 }
 
+#if defined(__linux__) && !defined(__ANDROID__)
+/* #5557: the Linux sender turned the page's kind of request (a redirect followed, any other answer
+   handed back) away before anything was sent, so the download never worked there. A request that
+   was cancelled first names the cancel only when the sender takes it, and sends nothing. */
+static void test_native_sender_takes_the_page_request(void) {
+    PackageHttpCancel *cancel = package_http_cancel_create();
+    PackageHttpOptions options = {NK_CHEAT_DB_USER_AGENT, cancel};
+    PackageHttpResponse response;
+    assert(cancel != NULL);
+    package_http_cancel(cancel);
+    assert(!package_builder_native_transport_get_following(&options, NK_CHEAT_DB_SOURCES_URL,
+                                                           NK_CHEAT_DB_HOST, &response));
+    assert(response.refused &&
+           strcmp(response.refused, "refused: the request was canceled") == 0);
+    assert(!response.context && !response.read && !response.close && response.http_status == 0);
+    package_http_cancel_destroy(cancel);
+    printf("native sender takes the page's request: ok\n");
+}
+#endif
+
 int main(void) {
     char root[NK_MAX_PATH];
     native_test_create_root("test_cheat_db");
@@ -1685,6 +1681,9 @@ int main(void) {
     test_state_character_is_never_a_reason(root);
     test_panel(root);
     test_route_over_loopback(root);
+#if defined(__linux__) && !defined(__ANDROID__)
+    test_native_sender_takes_the_page_request();
+#endif
     printf("test_cheat_db: all passed\n");
     return 0;
 }
