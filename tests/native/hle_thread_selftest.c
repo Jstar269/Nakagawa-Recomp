@@ -73128,7 +73128,9 @@ static void test_host_skipped_start_stop_unload_reload(void) {
     sr_hle_init();
     sr_test_guest_fn_reset();
     sr_hle_test_module_reset();
-    hle_test_setenv("SR_REAL_MODULE_START", NULL);
+    /* The kill switch skips the start. Unset, this module's own module_start runs, as
+     * test_fixed_library_modules checks. */
+    hle_test_setenv("SR_REAL_MODULE_START", "0");
     s_lifecycle_start_calls = 0;
     s_lifecycle_stop_calls = 0;
     expect(write_lifecycle_prx(path, 0x4444dddd),
@@ -73148,7 +73150,7 @@ static void test_host_skipped_start_stop_unload_reload(void) {
     expect(s_lifecycle_start_calls == 0u,
            "host-skip: policy-skipped module_start does not run");
 
-    /* Keep the policy unset through stop and unload: both operations must honor the
+    /* Keep that policy through stop and unload: both operations must honor the
      * tracked host-skipped lifecycle without turning the guest entries on. */
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid;
