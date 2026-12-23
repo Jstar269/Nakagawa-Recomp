@@ -25,9 +25,9 @@ that an HLE NID routed to a generic success handler is always `unverified`.
 | Class | HLE NIDs | VFPU forms |
 | --- | ---: | ---: |
 | `hardware-measured` | 64 | 77 |
-| `ppsspp-derived` | 203 | 88 |
+| `ppsspp-derived` | 204 | 88 |
 | `game-route` | 0 | 0 |
-| `synthetic` | 434 | 187 |
+| `synthetic` | 433 | 187 |
 | `unverified` | 29 | 22 |
 | total | 730 | 374 |
 
@@ -364,7 +364,7 @@ a title that translates none has generated code unchanged.
 | `0x57641a81` | `sceRegCreateKey` | system | `synthetic` | HLE selftest dispatch |
 | `0x57726bc1` | `sceRtcGetDayOfWeek` | rtc | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x57fcb733` | `sceFontOpenUserFile` | font | `synthetic` | HLE selftest dispatch |
-| `0x58b1f937` | `sceKernelPollSema` | kernel_sync | `synthetic` | HLE selftest dispatch; unlinked hardware note |
+| `0x58b1f937` | `sceKernelPollSema` | kernel_sync | `ppsspp-derived` | handler comment names PPSSPP; unlinked hardware note |
 | `0x58b83577` | `scePsmfPlayerSetPsmfCB` | mpeg | `synthetic` | HLE selftest dispatch |
 | `0x591a4aa2` | `sceMpegUnRegistStream` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
 | `0x5963991b` | `sceNetApctlDelHandler` | network | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |

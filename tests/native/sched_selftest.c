@@ -14,7 +14,7 @@
  * The assertions encode the PSP scheduling MODEL, not the current implementation:
  *   - strict priority: a READY thread never wins while a READY thread with a numerically
  *     lower priority value exists (no anti-starvation override -- hardware has none);
- *   - equal-priority peers make deterministic round-robin progress;
+ *   - ready threads of equal priority run first in, first out;
  *   - DORMANT, sleeping, and object/delay-blocked threads are never selected;
  *   - identical scheduler state produces identical decisions;
  *   - a thread entry that RETURNS is terminated through the PSP implicit-return path:
@@ -41,7 +41,7 @@ static bool sched_selftest_set_priority(SDL_ThreadPriority priority);
 #define SDL_DelayPrecise sched_selftest_delay_precise
 #define SDL_SetCurrentThreadPriority sched_selftest_set_priority
 #define SR_SCHED_TEST_DISPLAY_MATH
-#include "sched.c"   /* white-box: statics (s_tcb, s_ntcb, s_last_pick, ...) visible */
+#include "sched.c"   /* white-box: statics (s_tcb, s_ntcb, s_ready_back, ...) visible */
 #undef SDL_DelayPrecise
 #undef SDL_SetCurrentThreadPriority
 
@@ -408,7 +408,8 @@ static void reset_sched(void) {
     memset(s_tcb, 0, sizeof(s_tcb));
     s_ntcb = 0;
     s_cur = -1;
-    s_last_pick = -1;
+    s_ready_back = s_ready_front = 0;
+    s_wait_order = 0;
     s_root_seen = 0;
     g_root_uid = SR_ROLE_UID_NONE;
     g_worker_uid = SR_ROLE_UID_NONE;
@@ -745,6 +746,13 @@ static void liveness_callback_body(CpuState *s) {
 
 /* ---- pick_next() decision tests ---------------------------------------------------- */
 
+/* The chosen thread runs and goes behind its equals, as at the end of a slice or a rotation. */
+static int pick_and_requeue(void) {
+    const int idx = pick_next();
+    if (idx >= 0) sched_ready_at_back(&s_tcb[idx]);
+    return idx;
+}
+
 static void test_single_ready(void) {
     reset_sched();
     int a = mk(0x200, TH_READY, 32);
@@ -765,15 +773,44 @@ static void test_priority_wins_and_never_inverts(void) {
                "lower-priority READY thread never preempts a higher-priority READY thread");
 }
 
+/* PSP-recorded, pspautotests tests/threads/scheduling/readyqueue.expected: ready threads of one
+ * priority run in the order they became ready, whatever their slots, and one that a better
+ * thread interrupted goes on first ("FIFO, mixed (0x18, 0x30, 0x20): AMCB").
+ * MUTANT: ready the interrupted thread at the back -- C runs before it. MUTANT: wake in slot
+ * order -- the waits below that began last run first. */
+static void test_ready_queue_is_first_in_first_out(void) {
+    reset_sched();
+    int main_i = mk(0x200, TH_RUNNING, 32);
+    int c = mk(0x201, TH_WAIT_OBJ, 32), b = mk(0x202, TH_WAIT_OBJ, 32), a = mk(0x203, TH_WAIT_OBJ, 32);
+    int better = mk(0x204, TH_WAIT_OBJ, 24);
+    TCB *const waits[] = { &s_tcb[a], &s_tcb[b], &s_tcb[better], &s_tcb[c] };
+    for (int i = 0; i < 4; i++) {
+        waits[i]->wait_obj = 0x7777u;
+        sched_note_block(waits[i]);
+    }
+    s_cur = main_i;
+    sched_wake(0x7777u);
+    sched_preempt();
+    expect(s_tcb[main_i].state == TH_READY && pick_next() == better, "the better thread interrupts");
+    s_tcb[better].state = TH_DORMANT;
+    expect(pick_next() == main_i && pick_next() == main_i,
+           "the interrupted thread goes on before its ready equals, however often it is asked");
+    s_tcb[main_i].state = TH_WAIT_OBJ;
+    expect(pick_and_requeue() == a && pick_and_requeue() == b && pick_and_requeue() == c &&
+               pick_and_requeue() == a,
+           "equals run in the order their waits began, not in slot order");
+    s_cur = -1;
+}
+
 static void test_equal_priority_round_robin(void) {
     reset_sched();
     int a = mk(0x200, TH_READY, 30);
     int b = mk(0x201, TH_READY, 30);
-    int first = pick_next();
-    int second = pick_next();
-    int third = pick_next();
-    int fourth = pick_next();
-    expect(first != second, "equal-priority peers alternate");
+    int first = pick_and_requeue();
+    int second = pick_and_requeue();
+    int third = pick_and_requeue();
+    int fourth = pick_and_requeue();
+    expect(first != second, "equal-priority peers that requeue alternate");
     expect(first == third && second == fourth, "two-peer rotation has period 2");
     expect((first == a && second == b) || (first == b && second == a),
            "both equal-priority peers are selected");
@@ -787,7 +824,7 @@ static void test_three_equal_priority_rotation(void) {
     int seen[3] = {0, 0, 0};
     int seq[6];
     for (int i = 0; i < 6; i++) {
-        seq[i] = pick_next();
+        seq[i] = pick_and_requeue();
         if (seq[i] == a) seen[0]++;
         if (seq[i] == b) seen[1]++;
         if (seq[i] == c) seen[2]++;
@@ -815,7 +852,7 @@ static void test_suspended_thread_is_never_selected(void) {
            "suspension is a flag on the ready thread, not a new scheduling state");
     int picked_a = 0, picked_b = 0, picked_c = 0;
     for (int i = 0; i < 12; i++) {
-        int got = pick_next();
+        int got = pick_and_requeue();
         if (got == a) picked_a++;
         if (got == b) picked_b++;
         if (got == c) picked_c++;
@@ -949,28 +986,24 @@ static void test_rotate_ready_queue_moves_head_behind_peers(void) {
     int c = mk(0x343, TH_READY, 40);
     s_cur = runner;
 
-    /* Control: slot order. */
-    expect(pick_next() == a && pick_next() == b && pick_next() == c,
-           "control: peers are selected in slot order");
+    expect(pick_and_requeue() == a && pick_and_requeue() == b && pick_and_requeue() == c,
+           "control: peers are selected in turn");
 
-    s_last_pick = -1;
     expect(sched_rotate_thread_ready_queue(40) == 0u, "rotate priority 40 succeeds");
     expect(s_tcb[runner].state == TH_RUNNING, "rotating a weaker queue does not preempt the runner");
-    expect(pick_next() == b && pick_next() == c && pick_next() == a,
+    expect(pick_and_requeue() == b && pick_and_requeue() == c && pick_and_requeue() == a,
            "the head of the rotated queue is selected last");
 
-    /* Rotating again moves the NEW head (B in a queue [B,C,A]) behind its peers. */
-    s_last_pick = -1;
+    /* Two rotations of the queue [B,C,A] leave [A,B,C]. */
     expect(sched_rotate_thread_ready_queue(40) == 0u, "first rotation");
     expect(sched_rotate_thread_ready_queue(40) == 0u, "second rotation");
-    expect(pick_next() == c && pick_next() == a && pick_next() == b,
+    expect(pick_and_requeue() == a && pick_and_requeue() == b && pick_and_requeue() == c,
            "two rotations move two threads behind their peers");
 
     /* Priority 0 is the caller's priority (10): the priority-40 queue is untouched. */
-    s_last_pick = -1;
     expect(sched_rotate_thread_ready_queue(0) == 0u, "rotate priority 0 succeeds");
     expect(s_tcb[runner].state == TH_RUNNING, "a caller alone at its priority keeps the CPU");
-    expect(pick_next() == a && pick_next() == b && pick_next() == c,
+    expect(pick_and_requeue() == a && pick_and_requeue() == b && pick_and_requeue() == c,
            "priority 0 rotated the caller's own queue and left priority 40 alone");
 
     /* A queue with no ready thread, and no caller at all, are successful no-ops. */
@@ -1238,10 +1271,10 @@ static void test_determinism(void) {
     mk(0x202, TH_READY, 45);
     mk(0x203, TH_WAIT_OBJ, 10);
     int seq1[8], seq2[8];
-    s_last_pick = -1;
-    for (int i = 0; i < 8; i++) seq1[i] = pick_next();
-    s_last_pick = -1;                       /* identical state: cursor reset, TCBs untouched */
-    for (int i = 0; i < 8; i++) seq2[i] = pick_next();
+    for (int i = 0; i < 8; i++) seq1[i] = pick_and_requeue();
+    for (int i = 0; i < 3; i++) s_tcb[i].ready_place = 0;   /* the same state again */
+    s_ready_back = s_ready_front = 0;
+    for (int i = 0; i < 8; i++) seq2[i] = pick_and_requeue();
     int same = 1;
     for (int i = 0; i < 8; i++) same &= (seq1[i] == seq2[i]);
     expect(same, "identical scheduler state produces identical decision sequences");
@@ -2483,7 +2516,6 @@ static void test_terminate_thread_excluded_after(void) {
     expect(pick_next() == idx, "started thread wins on priority");
     sched_terminate_thread(uid);
     expect(s_tcb[idx].state == TH_DORMANT, "terminated thread is DORMANT");
-    s_last_pick = -1;
     expect(pick_next() == other, "terminated thread is never selected again");
     expect((uint32_t)s_tcb[idx].exit_status == 0x800201acu,
            "terminated thread reports SCE_KERNEL_ERROR_THREAD_TERMINATED");
@@ -4710,7 +4742,7 @@ static void test_liveness_equal_priority_rotation_trace(void) {
     int b = mk(0x368u, TH_READY, 30);
     uint32_t trace[6];
     for (unsigned i = 0; i < 6; i++) {
-        int selected = pick_next();
+        int selected = pick_and_requeue();
         trace[i] = s_tcb[selected].uid;
         s_cur = selected;
     }
@@ -5104,7 +5136,7 @@ static void flight_eq_run(FlightEqTrace *out) {
     }
     SrSchedLivenessSnapshot snap;
     sched_liveness_snapshot(&snap);
-    out->words[w++] = (uint32_t)s_last_pick;
+    out->words[w++] = (uint32_t)s_ready_back;
     out->words[w++] = (uint32_t)s_tick;
     out->words[w++] = (uint32_t)s_vtime_us;
     out->words[w++] = (uint32_t)snap.picks;
@@ -8962,6 +8994,7 @@ int main(int argc, char **argv) {
 
     test_single_ready();
     test_priority_wins_and_never_inverts();
+    test_ready_queue_is_first_in_first_out();
     test_equal_priority_round_robin();
     test_three_equal_priority_rotation();
     test_suspended_thread_is_never_selected();

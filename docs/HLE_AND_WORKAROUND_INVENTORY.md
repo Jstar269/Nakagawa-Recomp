@@ -1010,7 +1010,8 @@ Semantic handler census: **659** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_suspend_resume_errors_and_ready_thread
   - Evidence: tests/native/sched_selftest.c:test_suspend_resume_error_codes
 - **`h_RotateThreadReadyQueue`** (`sceKernel`): `sceKernelRotateThreadReadyQueue` (0x912354a7)
-  - Limitation: rotates the cyclic slot-order ready queue of one priority (0 selects the caller's priority) and yields when the caller leads that queue; no range-error code is returned for an out-of-range priority because none is sourced, and ordering relative to threads that become ready after the rotation is not hardware measured
+  - Limitation: moves the head of one priority's first-in, first-out ready queue to its back (0 selects the caller's priority) and yields when the caller leads that queue; the three recorded pspautotests readyqueue.expected cells are reproduced, and a rotation made while dispatch or interrupts are suspended, which puts the caller at the back when it is next interrupted, is not measured
+  - Evidence: tests/native/hle_thread_selftest.c:test_ready_queue_recorded_orders
   - Evidence: tests/native/hle_thread_selftest.c:test_rotate_ready_queue_selection_order
   - Evidence: tests/native/hle_thread_selftest.c:test_rotate_equal_priority_yields_to_peers
   - Evidence: tests/native/sched_selftest.c:test_rotate_ready_queue_moves_head_behind_peers

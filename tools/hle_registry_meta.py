@@ -140,8 +140,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     },
     "h_RotateThreadReadyQueue": {
         "status": "partial",
-        "limitation": "rotates the cyclic slot-order ready queue of one priority (0 selects the caller's priority) and yields when the caller leads that queue; no range-error code is returned for an out-of-range priority because none is sourced, and ordering relative to threads that become ready after the rotation is not hardware measured",
+        "limitation": "moves the head of one priority's first-in, first-out ready queue to its back (0 selects the caller's priority) and yields when the caller leads that queue; the three recorded pspautotests readyqueue.expected cells are reproduced, and a rotation made while dispatch or interrupts are suspended, which puts the caller at the back when it is next interrupted, is not measured",
         "evidence": [
+            "tests/native/hle_thread_selftest.c:test_ready_queue_recorded_orders",
             "tests/native/hle_thread_selftest.c:test_rotate_ready_queue_selection_order",
             "tests/native/hle_thread_selftest.c:test_rotate_equal_priority_yields_to_peers",
             "tests/native/sched_selftest.c:test_rotate_ready_queue_moves_head_behind_peers",

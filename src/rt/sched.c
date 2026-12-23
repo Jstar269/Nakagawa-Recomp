@@ -15,7 +15,8 @@
  * thread is running. SR_YIELD (emitted by codegen at function entry and loop back-edges) burns
  * the timeslice and switches when it reaches zero, giving preemption without a real timer.
  *
- * This is a simplified model: highest-priority ready thread runs; equal priority round-robins;
+ * The highest-priority ready thread runs; ready threads of one priority run in the order they
+ * became ready (pick_next), and one whose slice ends goes behind the others;
  * sceKernelDelayThread blocks until enough yields have elapsed. It is enough to interleave the
  * boot threads the way the game's startup expects, not a cycle-accurate kernel.
  */
@@ -230,9 +231,12 @@ typedef struct {
                                    * (callback wake or other), _TIMEOUT (deadline promotion) or
                                    * _SIGNAL (signal, cancel, delete, release).  Recorded at the
                                    * moment of release so a delayed resume cannot change it. */
-    int      rot_head;            /* sceKernelRotateThreadReadyQueue moved this thread to the back of
-                                   * its priority's queue: the next selection at that priority
-                                   * starts scanning after it.  One-shot, cleared by that selection. */
+    int64_t  ready_place;         /* place among the ready threads of its priority, lowest first
+                                   * (sched_ready_at_back, sched_ready_at_front) */
+    uint64_t wait_order;          /* when its current wait began, among all waits */
+    int      to_back;             /* the running thread went behind its equals (a rotation or a
+                                   * change of its priority) while it could not be switched out:
+                                   * it queues there, not at the front, at its next interruption */
     SrWaitHandle active_wait;    /* only the currently attached semantic block */
     int      resources_released;  /* libc/reent/callback ownership released exactly once */
     int      stack_released;      /* guest stack reservation returned exactly once */
@@ -428,7 +432,12 @@ static void sched_wait_record_wake(TCB *owner, int terminal, uint32_t result);
 
 static int      s_ntcb = 0;
 static int      s_cur = -1;      /* index of running thread, -1 = scheduler */
-static int      s_last_pick = -1;/* rotation cursor (file-scope so the selftest can reset it) */
+/* The ready queue. PSP-recorded, pspautotests at 49ed32c, tests/threads/scheduling/
+ * readyqueue.expected and vblankwake.expected: ready threads of one priority run first in, first
+ * out. A thread that becomes ready (woken, started, resumed after a suspension, or given a
+ * priority) goes to the back; one that a better thread interrupted goes on first afterwards. */
+static int64_t  s_ready_back, s_ready_front;   /* last places given at either end */
+static uint64_t s_wait_order;
 /* The thread whose delay wait may not expire in the next scheduling decision
  * (sched_delay_current_dispatching); -1 when none. pick_next clears it once it has promoted. */
 static int      s_hold_expiry = -1;
@@ -695,6 +704,30 @@ static void sched_alarm_reset(void);
 static void scheduler_add_time(uint64_t delta);
 static uint64_t scheduler_deadline_after(uint64_t delta);
 
+static void sched_ready_at_back(TCB *t) {
+    t->state = TH_READY;
+    t->ready_place = ++s_ready_back;
+    t->to_back = 0;
+}
+static void sched_ready_at_front(TCB *t) {
+    if (t->to_back) { sched_ready_at_back(t); return; }
+    t->state = TH_READY;
+    t->ready_place = --s_ready_front;
+}
+/* The thread blocked on obj whose wait began next after `after`'s (NULL: the first). A wake of
+ * all of them readies them in this order. Waits that began together go by slot. */
+static TCB *sched_next_waiter(uint32_t obj, const TCB *after) {
+    TCB *next = NULL;
+    for (int i = 0; i < s_ntcb; i++) {
+        TCB *t = &s_tcb[i];
+        if (t->deleted || t->state != TH_WAIT_OBJ || t->wait_obj != obj) continue;
+        if (after && (t->wait_order < after->wait_order ||
+                      (t->wait_order == after->wait_order && t <= after))) continue;
+        if (!next || t->wait_order < next->wait_order) next = t;
+    }
+    return next;
+}
+
 static TCB *tcb_by_uid(uint32_t uid) {
     for (int i = 0; i < s_ntcb; i++)
         if (!s_tcb[i].deleted && s_tcb[i].uid == uid) return &s_tcb[i];
@@ -955,7 +988,7 @@ void sched_partition_release_high(uint32_t base, uint32_t size) { stack_range_re
  * is NOT compiled into the production binary.
  *
  * What sched_init resets: TCB array, scheduling
- *   counters (s_ntcb, s_cur, s_last_pick, s_tick), s_root_seen, interrupt
+ *   counters (s_ntcb, s_cur, the ready and wait order, s_tick), s_root_seen, interrupt
  *   state, and the sr_timeslice.
  * What sched_init intentionally does NOT reset (they must persist after init
  *   or are owned by the caller):
@@ -995,7 +1028,8 @@ void sched_init(CpuState *cpu) {
     memset(s_tcb, 0, sizeof(s_tcb));
     s_ntcb = 0;
     s_cur = -1;
-    s_last_pick = -1;
+    s_ready_back = s_ready_front = 0;
+    s_wait_order = 0;
     s_hold_expiry = -1;
     s_watchdog_spin_observations = 0;
     s_root_seen = 0;
@@ -3826,14 +3860,13 @@ uint32_t sched_start_thread(uint32_t uid, uint32_t arglen, uint32_t argp) {
     t->join_target = 0;
     t->join_result = 0;
     t->suspended = 0;
-    t->rot_head = 0;
     t->import_active = 0;
     t->import_nid = 0;
     t->has_block_nid = 0;
     t->block_nid = 0;
     t->block_start_valid = 0;
     t->block_start_us = 0;
-    t->state = TH_READY;
+    sched_ready_at_back(t);
     return 0;
 }
 
@@ -3992,7 +4025,8 @@ static void sched_promote_expired_waits(void) {
                  * signalled. */
                 s_tcb[i].wake != SCHED_WAIT_FOREVER &&
                 s_vtime_us >= s_tcb[i].wake &&
-                (next < 0 || s_tcb[i].wake < s_tcb[next].wake))
+                (next < 0 || s_tcb[i].wake < s_tcb[next].wake ||
+                 (s_tcb[i].wake == s_tcb[next].wake && s_tcb[i].wait_order < s_tcb[next].wait_order)))
                 next = i;
         }
         if (next < 0) return;
@@ -4000,7 +4034,7 @@ static void sched_promote_expired_waits(void) {
         const uint32_t object = t->state == TH_WAIT_OBJ ? t->wait_obj : 0u;
         sched_wait_record_wake(t, 0, 0u);
         t->wake_cause = SCHED_WAKE_TIMEOUT;
-        t->state = TH_READY;   /* delay expired, or a timed wait timed out */
+        sched_ready_at_back(t);   /* delay expired, or a timed wait timed out */
         SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_SCHED, SR_FLIGHT_KIND_SCHED_WAKE, t->uid, t->uid, t->wait_obj, 1u);
 #ifdef SR_SCHED_LIVENESS_TEST
         sched_liveness_record_wake(t->wait_obj, 1u);
@@ -4085,23 +4119,19 @@ static void sched_idle_wait(void) {
     }
 }
 
-/* Where the equal-priority scan at `priority` begins.  Normally one slot after the previous
- * winner; a thread that sceKernelRotateThreadReadyQueue moved to the back of this priority's
- * queue (rot_head) takes precedence, so the scan starts after it and it is reached last. */
-static int sched_rotation_scan_start(int priority) {
-    if (s_ntcb <= 0) return 0;
-    for (int i = 0; i < s_ntcb; i++)
-        if (s_tcb[i].rot_head && !s_tcb[i].deleted && s_tcb[i].priority == priority)
-            return (i + 1) % s_ntcb;
-    return (s_last_pick >= 0) ? (s_last_pick + 1) % s_ntcb : 0;
-}
-
-/* Record `head` as the thread rotated to the back of its priority's queue, replacing any
- * earlier record at the same priority. */
-static void sched_rotation_mark(int head) {
-    for (int i = 0; i < s_ntcb; i++)
-        if (s_tcb[i].priority == s_tcb[head].priority) s_tcb[i].rot_head = 0;
-    s_tcb[head].rot_head = 1;
+/* The next ready thread to run at `priority`, or at the best priority when it is negative; -1
+ * when there is none. A suspended thread is not in the queue. Equal places (never given out by
+ * the two functions above) go by slot. */
+static int sched_ready_head(int priority) {
+    int head = -1;
+    for (int i = 0; i < s_ntcb; i++) {
+        const TCB *t = &s_tcb[i];
+        if (t->state != TH_READY || t->suspended || (priority >= 0 && t->priority != priority)) continue;
+        if (head < 0 || t->priority < s_tcb[head].priority ||
+            (t->priority == s_tcb[head].priority && t->ready_place < s_tcb[head].ready_place))
+            head = i;
+    }
+    return head;
 }
 
 /* Pick the highest-priority runnable thread (lowest PSP priority number). Wakes delayed
@@ -4119,10 +4149,9 @@ static void sched_rotation_mark(int head) {
  * A timed wait whose deadline has passed is a RUNNABLE thread, so promoting it is part
  * of every scheduling decision -- not just this one. See sched_promote_expired_waits().
  *
- * Equal-priority peers round-robin deterministically: the scan starts one slot after the
- * previous winner, so among READY threads at the best priority the next one in cyclic slot
- * order wins. Selection depends only on TCB states and the rotation cursor -- identical
- * state yields an identical decision. Returns an index or -1 if nothing is runnable. */
+ * Equal-priority threads go by their place in the ready queue (sched_ready_head).  Selection
+ * depends only on TCB states -- identical state yields an identical decision, and asking again
+ * gives the same answer.  Returns an index or -1 if nothing is runnable. */
 static int pick_next(void) {
     sched_promote_expired_waits();
     /* A held delay (sched_delay_current_dispatching) sits out exactly this decision's promotion.
@@ -4130,40 +4159,12 @@ static int pick_next(void) {
      * due, and the next pick promotes it: a lone thread resumes one decision later. */
     s_hold_expiry = -1;
     sched_transfer_window_step();
-    int best_pri = 0;
-    int have_ready = 0;
-    for (int i = 0; i < s_ntcb; i++) {
-        if (s_tcb[i].state != TH_READY || s_tcb[i].suspended) continue;
-        if (!have_ready || s_tcb[i].priority < best_pri) best_pri = s_tcb[i].priority;
-        have_ready = 1;
-    }
-    if (!have_ready) {
-#ifdef SR_SCHED_LIVENESS_TEST
-        SCHED_LIVENESS_NOTE(SR_SCHED_LIVENESS_PICK, -1, 0u);
-#endif
-        SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_SCHED, SR_FLIGHT_KIND_SCHED_PICK,
-                                s_cur >= 0 && s_cur < s_ntcb ? s_tcb[s_cur].uid : 0u, 0u, 0u, 0u);
-        return -1;
-    }
-    int start = sched_rotation_scan_start(best_pri);
-    for (int step = 0; step < s_ntcb; step++) {
-        int i = (start + step) % s_ntcb;
-        if (s_tcb[i].state == TH_READY && !s_tcb[i].suspended && s_tcb[i].priority == best_pri) {
-            s_last_pick = i;
-            /* A rotation at this priority is consumed by this selection. */
-            for (int j = 0; j < s_ntcb; j++)
-                if (s_tcb[j].priority == best_pri) s_tcb[j].rot_head = 0;
-            SCHED_LIVENESS_NOTE(SR_SCHED_LIVENESS_PICK, i, 0u);
-            SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_SCHED, SR_FLIGHT_KIND_SCHED_PICK,
-                                    s_cur >= 0 && s_cur < s_ntcb ? s_tcb[s_cur].uid : 0u,
-                                    s_tcb[i].uid, 0u, 0u);
-            return i;
-        }
-    }
-#ifdef SR_SCHED_LIVENESS_TEST
-    SCHED_LIVENESS_NOTE(SR_SCHED_LIVENESS_PICK, -1, 0u);
-#endif
-    return -1;   /* unreachable: have_ready guarantees a match above */
+    const int head = sched_ready_head(-1);
+    SCHED_LIVENESS_NOTE(SR_SCHED_LIVENESS_PICK, head, 0u);
+    SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_SCHED, SR_FLIGHT_KIND_SCHED_PICK,
+                            s_cur >= 0 && s_cur < s_ntcb ? s_tcb[s_cur].uid : 0u,
+                            head >= 0 ? s_tcb[head].uid : 0u, 0u, 0u);
+    return head;
 }
 
 static SrPerfSchedState sched_perf_state(void) {
@@ -4865,7 +4866,8 @@ void sr_yield(CpuState *s) {
      * closed. */
     if (!s_dispatch_enabled && !stopping) { sched_preempt_timer_arm(); return; }
     memcpy(&t->saved, s, sizeof(CpuState));
-    if (t->state == TH_RUNNING) t->state = TH_READY;
+    /* The slice is over: behind the ready threads of this priority. */
+    if (t->state == TH_RUNNING) sched_ready_at_back(t);
     s_pause_switch_from_yield = 1;
     t->yield_switched = 1;
     switch_to_scheduler();
@@ -4938,7 +4940,7 @@ void sched_preempt(void) {
         SCHED_LIVENESS_NOTE(SR_SCHED_LIVENESS_PREEMPT, best, 0u);
 #endif
         memcpy(&cur->saved, s_cpu, sizeof(CpuState));
-        cur->state = TH_READY;
+        sched_ready_at_front(cur);
         switch_to_scheduler();
     }
 #ifdef SR_SCHED_LIVENESS_TEST
@@ -4998,6 +5000,8 @@ static int sched_blocklog_on(void) {
  * the flight recorder's thread snapshot: the import the thread is inside (none when it
  * blocks outside any import, never a stale NID) and the virtual time its wait began. */
 static void sched_note_block(TCB *t) {
+    t->wait_order = ++s_wait_order;
+    t->to_back = 0;
     t->has_block_nid = sr_import_active != 0;
     t->block_nid = sr_import_active ? sr_import_nid : 0u;
     t->block_start_us = s_vtime_us;
@@ -5070,7 +5074,7 @@ int sched_release_thread_delay(uint32_t thread_uid, uint32_t result) {
     t->wake_result = result;
     t->wake_result_valid = 1;
     t->wake_cause = SCHED_WAKE_SIGNAL;
-    t->state = TH_READY;
+    sched_ready_at_back(t);
     SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_SCHED, SR_FLIGHT_KIND_SCHED_WAKE,
                            s_cur >= 0 && s_cur < s_ntcb ? s_tcb[s_cur].uid : 0u, t->uid, 0u, 1u);
     return 1;
@@ -5292,7 +5296,8 @@ int sched_reset_for_loadexec(void) {
     memset(s_tcb, 0, sizeof(s_tcb));
     s_ntcb = 0;
     s_cur = -1;
-    s_last_pick = -1;
+    s_ready_back = s_ready_front = 0;
+    s_wait_order = 0;
     s_hold_expiry = -1;
     s_watchdog_spin_observations = 0;
     s_root_seen = 0;
@@ -5365,9 +5370,11 @@ void sched_wait_cancel_object(uint32_t object, uint32_t result) {
         if (w->object != object) continue;
         if (!w->result_valid) { w->result = result; w->result_valid = 1; }
         w->state = SR_WAIT_TERMINAL;
-        /* A callback-parked parent cannot wake its unrelated inner wait. */
-        if (w->owner->active_wait == w->handle)
-            (void)sched_wake_one_object_waiter(w->object, w->owner_uid);
+    }
+    /* A callback-parked parent cannot wake its unrelated inner wait. */
+    for (TCB *t = NULL; (t = sched_next_waiter(object, t)) != NULL; ) {
+        const WaitInvocation *w = sched_wait_find(t->active_wait);
+        if (w && w->object == object) (void)sched_wake_one_object_waiter(object, t->uid);
     }
 }
 
@@ -5403,8 +5410,14 @@ int sched_take_current_join_result(uint32_t uid, uint32_t *result_out) {
 }
 
 static void sched_wake_thread_joiners(uint32_t uid, uint32_t result) {
-    for (WaitInvocation *w = s_wait_invocations; w; w = w->next) {
-        if (!w->thread_join || w->object != uid) continue;
+    /* In the order the joins began; a handle is never reused, and grows. */
+    for (SrWaitHandle after = 0u;;) {
+        WaitInvocation *w = NULL;
+        for (WaitInvocation *k = s_wait_invocations; k; k = k->next)
+            if (k->thread_join && k->object == uid && k->handle > after &&
+                (!w || k->handle < w->handle)) w = k;
+        if (!w) break;
+        after = w->handle;
         if (sched_wait_complete(w->handle, result) &&
             w->owner->active_wait == w->handle) {
             TCB *waiter = w->owner;
@@ -5425,7 +5438,7 @@ static void sched_wake_thread_joiners(uint32_t uid, uint32_t result) {
         waiter->join_result_valid = 1;
         waiter->join_waiting = 0;
         waiter->wake_cause = SCHED_WAKE_SIGNAL;
-        waiter->state = TH_READY;
+        sched_ready_at_back(waiter);
 #ifdef SR_SCHED_LIVENESS_TEST
         sched_liveness_record_wake(uid, 1u);
 #endif
@@ -5442,18 +5455,17 @@ void sched_wake(uint32_t obj) {
 #ifdef SR_SCHED_LIVENESS_TEST
     int readied = 0;
 #endif
-    for (int i = 0; i < s_ntcb; i++)
-        if (!s_tcb[i].deleted && s_tcb[i].state == TH_WAIT_OBJ && s_tcb[i].wait_obj == obj) {
-            sched_wait_record_wake(&s_tcb[i], 0, 0u);
-            s_tcb[i].wake_cause = SCHED_WAKE_SIGNAL;
-            s_tcb[i].state = TH_READY;
-            SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_SCHED, SR_FLIGHT_KIND_SCHED_WAKE,
-                                    s_cur >= 0 && s_cur < s_ntcb ? s_tcb[s_cur].uid : 0u,
-                                    s_tcb[i].uid, obj, 1u);
+    for (TCB *t = NULL; (t = sched_next_waiter(obj, t)) != NULL; ) {
+        sched_wait_record_wake(t, 0, 0u);
+        t->wake_cause = SCHED_WAKE_SIGNAL;
+        sched_ready_at_back(t);
+        SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_SCHED, SR_FLIGHT_KIND_SCHED_WAKE,
+                                s_cur >= 0 && s_cur < s_ntcb ? s_tcb[s_cur].uid : 0u,
+                                t->uid, obj, 1u);
 #ifdef SR_SCHED_LIVENESS_TEST
-            readied++;
+        readied++;
 #endif
-        }
+    }
 #ifdef SR_SCHED_LIVENESS_TEST
     sched_liveness_record_wake(obj, (uint64_t)readied);
 #endif
@@ -5472,18 +5484,15 @@ void sched_wake_with_result(uint32_t obj, uint32_t result) {
 #ifdef SR_SCHED_LIVENESS_TEST
     int readied = 0;
 #endif
-    for (int i = 0; i < s_ntcb; i++) {
-        TCB *w = &s_tcb[i];
-        if (!w->deleted && w->state == TH_WAIT_OBJ && w->wait_obj == obj) {
-            sched_wait_record_wake(w, 1, result);
-            w->wake_result = result;
-            w->wake_result_valid = 1;
-            w->wake_cause = SCHED_WAKE_SIGNAL;
-            w->state = TH_READY;
+    for (TCB *w = NULL; (w = sched_next_waiter(obj, w)) != NULL; ) {
+        sched_wait_record_wake(w, 1, result);
+        w->wake_result = result;
+        w->wake_result_valid = 1;
+        w->wake_cause = SCHED_WAKE_SIGNAL;
+        sched_ready_at_back(w);
 #ifdef SR_SCHED_LIVENESS_TEST
-            readied++;
+        readied++;
 #endif
-        }
     }
 #ifdef SR_SCHED_LIVENESS_TEST
     sched_liveness_record_wake(obj, (uint64_t)readied);
@@ -5509,7 +5518,7 @@ int sched_wake_one_object_waiter(uint32_t obj, uint32_t thread_uid) {
     if (t && !t->deleted && t->state == TH_WAIT_OBJ && t->wait_obj == obj) {
         sched_wait_record_wake(t, 0, 0u);
         t->wake_cause = SCHED_WAKE_SIGNAL;
-        t->state = TH_READY;
+        sched_ready_at_back(t);
 #ifdef SR_SCHED_LIVENESS_TEST
         sched_liveness_record_wake(obj, 1u);
 #endif
@@ -5542,7 +5551,7 @@ int sched_wake_one_object_waiter_with_result(uint32_t thread_uid, uint32_t resul
         t->wake_result_valid = 1;
         t->wake_cause = SCHED_WAKE_SIGNAL;
         if (t->sleeping && t->wait_obj == t->uid) t->sleeping = 0;
-        t->state = TH_READY;
+        sched_ready_at_back(t);
 #ifdef SR_SCHED_LIVENESS_TEST
         sched_liveness_record_wake(t->wait_obj, 1u);
 #endif
@@ -5642,7 +5651,7 @@ void sched_wake_callbacks(uint32_t thread_uid) {
     TCB *t = tcb_by_uid(thread_uid);
     if (t && (t->state == TH_WAIT_OBJ || t->state == TH_WAIT_DELAY) && t->is_cb_wait) {
         sched_wait_record_wake(t, 0, 0u);
-        t->state = TH_READY;
+        sched_ready_at_back(t);
         t->wake = s_vtime_us;
 #ifdef SR_SCHED_LIVENESS_TEST
         sched_liveness_record_wake(t->wait_obj, 1u);
@@ -5748,7 +5757,7 @@ uint32_t sched_thread_wakeup(uint32_t uid) {
 #endif
         if (t->sleeping && t->state == TH_WAIT_OBJ && t->wait_obj == uid) {
             t->sleeping = 0;
-            t->state = TH_READY;
+            sched_ready_at_back(t);
             t->wait_obj = 0;
             t->wake = 0;
 #ifdef SR_SCHED_LIVENESS_TEST
@@ -6008,7 +6017,7 @@ static void sched_exit_current_impl(int32_t status, int delete_object) {
      * finished thread would keep its 64 MB stack reservation for the whole session. */
     t->state = TH_DORMANT;
     t->suspended = 0;
-    t->rot_head = 0;
+    t->to_back = 0;
     t->sleeping = 0;
     t->wait_obj = 0;
     t->wake = 0;
@@ -6082,8 +6091,9 @@ int sched_current_priority(void) { return s_cur >= 0 ? s_tcb[s_cur].priority : 3
  *     line comes before "Current");
  *   - otherwise a ready thread now strictly stronger than the caller takes the CPU
  *     (the 0x08, 0x09 and 0x17 cells); an equal one does not ("Ready", the 0x00 cell).
- *     Where another target lands in its new priority's queue is not measured: its
- *     rotation marker, which belongs to the old priority, is cleared as before.
+ *     A ready target goes to the back of the queue, even when the value is unchanged
+ *     (readyqueue.expected, "A, B ready, A changed to its own priority: MBA" and "A 0x30,
+ *     B 0x28, A raised to 0x28: MBA").
  * Either switch is deferred, like every other one, while interrupts or dispatch are
  * disabled. */
 #define SCHED_USER_PRIORITY_MIN 0x08
@@ -6103,11 +6113,10 @@ uint32_t sched_set_priority(uint32_t uid, int priority) {
     t->priority = priority;
     if (s_cur >= 0 && t == &s_tcb[s_cur]) {
         sched_promote_expired_waits();
-        sched_rotation_mark(s_cur);
         sched_yield_current_behind_peers();
         sched_preempt_timer_arm();   /* which waiters are stronger than it has changed */
     } else {
-        t->rot_head = 0;
+        if (t->state == TH_READY) sched_ready_at_back(t);
         sched_preempt();
         sched_preempt_timer_arm();   /* a waiter may now be stronger than the running thread */
     }
@@ -6171,7 +6180,7 @@ uint32_t sched_terminate_thread(uint32_t uid) {
      * the dormant object until the corresponding DeleteThread operation. */
     sched_destroy_thread_coro(t);
     t->state = TH_DORMANT;
-    t->suspended = 0; t->rot_head = 0;   /* termination ends a suspension */
+    t->suspended = 0; t->to_back = 0;   /* termination ends a suspension */
     t->exit_status = (int32_t)SCE_KERNEL_ERROR_THREAD_TERMINATED;
     t->sleeping = 0; t->wait_obj = 0; t->wake = 0;
     t->wait_kind = 0; t->pending_wait_kind = 0;
@@ -6206,7 +6215,7 @@ uint32_t sched_delete_thread(uint32_t uid) {
     t->argp = 0;
     t->exit_status = (int32_t)SCE_KERNEL_ERROR_DORMANT;
     t->suspended = 0;
-    t->rot_head = 0;
+    t->to_back = 0;
     t->sleeping = 0;
     t->wait_obj = 0;
     t->wake = 0;
@@ -6265,19 +6274,21 @@ uint32_t sched_resume_thread(uint32_t uid) {
     if (t->state == TH_DORMANT) return SCE_KERNEL_ERROR_DORMANT;
     if (!t->suspended) return SCE_KERNEL_ERROR_NOT_SUSPEND;
     t->suspended = 0;
+    /* It enters the ready queue now: readyqueue.expected, "A, B ready, A suspended and
+     * resumed: MBA". */
+    if (t->state == TH_READY) sched_ready_at_back(t);
     return 0;
 }
 
 /* sceKernelRotateThreadReadyQueue(priority); priority 0 means the calling thread's
  * priority (the public PSPSDK convention for this call).
  *
- * The ready queue of a priority is the cyclic slot order that pick_next scans, starting
- * after the previous winner.  Rotating moves the head of that queue to the back:
+ * Rotating moves the head of that priority's ready queue (sched_ready_head) to the back:
  *   - if the caller runs at that priority it IS the head (the running thread leads its
  *     priority's queue), so it goes behind its ready peers and yields to the first of
  *     them;
- *   - otherwise the head is the first ready, non-suspended thread of that priority; it is
- *     recorded as rotated so the next selection at that priority starts after it.
+ *   - otherwise the head is the first ready, non-suspended thread of that priority.
+ * PSP-recorded: readyqueue.expected, "sceKernelRotateThreadReadyQueue" (ABM, ABM, MBA).
  * Suspended threads are not in the ready queue and are never rotated.  The yield is
  * deferred, like every other switch, while interrupts or dispatch are disabled; the
  * rotation itself still takes effect.  A priority with no ready thread is a successful
@@ -6292,44 +6303,29 @@ uint32_t sched_rotate_thread_ready_queue(int priority) {
         return SCE_KERNEL_ERROR_ILLEGAL_PRIORITY;
     }
     sched_promote_expired_waits();
-    int head = -1;
     if (s_cur >= 0 && s_tcb[s_cur].priority == priority) {
-        head = s_cur;
-    } else {
-        int start = sched_rotation_scan_start(priority);
-        for (int step = 0; step < s_ntcb; step++) {
-            int i = (start + step) % s_ntcb;
-            if (s_tcb[i].state == TH_READY && !s_tcb[i].suspended && s_tcb[i].priority == priority) {
-                head = i;
-                break;
-            }
-        }
-    }
-    if (head < 0) return 0;
-    sched_rotation_mark(head);
-    if (head != s_cur) {
-        sched_preempt();   /* a rotated stronger queue may now owe the CPU */
+        sched_yield_current_behind_peers();
         return 0;
     }
-    sched_yield_current_behind_peers();
+    const int head = sched_ready_head(priority);
+    if (head >= 0) sched_ready_at_back(&s_tcb[head]);
+    sched_preempt();   /* a wait that just ended may owe a stronger thread the CPU */
     return 0;
 }
 
-/* The running caller, already marked as the back of its priority's queue, gives the CPU
- * to the scheduler when a ready, non-suspended peer of that priority or a stronger one
- * exists; with no such peer the queue is just the caller and it keeps running.  Deferred,
- * like every other switch, while interrupts or dispatch are disabled. */
+/* The running caller goes to the back of its priority's queue: it gives the CPU to the scheduler
+ * when a ready, non-suspended peer of that priority or a stronger one exists; with no such peer
+ * the queue is just the caller and it keeps running.  The switch is deferred, like every other
+ * one, while interrupts or dispatch are disabled; the caller then goes to the back when it is
+ * next interrupted. */
 static void sched_yield_current_behind_peers(void) {
-    if (s_cur < 0 || !s_interrupts_enabled || !s_dispatch_enabled) return;
-    const int priority = s_tcb[s_cur].priority;
-    int peer_ready = 0;
-    for (int i = 0; i < s_ntcb; i++)
-        if (i != s_cur && s_tcb[i].state == TH_READY && !s_tcb[i].suspended &&
-            s_tcb[i].priority <= priority) { peer_ready = 1; break; }
-    if (!peer_ready) return;
+    if (s_cur < 0) return;
     TCB *cur = &s_tcb[s_cur];
+    const int head = sched_ready_head(-1);
+    if (head < 0 || s_tcb[head].priority > cur->priority) return;
+    if (!s_interrupts_enabled || !s_dispatch_enabled) { cur->to_back = 1; return; }
     memcpy(&cur->saved, s_cpu, sizeof(CpuState));
-    cur->state = TH_READY;
+    sched_ready_at_back(cur);
     switch_to_scheduler();
 }
 

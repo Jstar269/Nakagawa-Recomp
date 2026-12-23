@@ -24002,7 +24002,8 @@ static void reset_fixture(void) {
     memset(&s_cpu_store, 0, sizeof(s_cpu_store));
     s_ntcb = 0;
     s_cur = -1;
-    s_last_pick = -1;
+    s_ready_back = s_ready_front = 0;
+    s_wait_order = 0;
     sr_aot_return_boundaries_reset();
 #ifdef SR_SCHED_LIVENESS_TEST
     sched_liveness_reset();
@@ -38803,7 +38804,6 @@ static void test_suspend_resume_errors_and_ready_thread(void) {
 
     /* ---- suspend a ready thread: it is never selected ---------------------- */
     expect(pick_next() == ready_idx, "control: the ready thread is selectable before suspension");
-    s_last_pick = -1;
     expect(srt_call(NID_SCE_KERNEL_SUSPEND_THREAD, ready->uid) == 0u,
            "SuspendThread of a ready thread succeeds");
     expect(ready->suspended && ready->state == TH_READY,
@@ -38952,13 +38952,12 @@ static void test_change_thread_priority_contract(void) {
     self->state = TH_RUNNING;
 
     /* ---- the caller goes behind its equal-priority ready peers -------------- */
-    /* The caller holds slot 0 and the cursor is reset, so without the move to the back
-     * of the queue the next selection at 0x20 would be the caller again. */
+    /* Without the move to the back of the queue the next selection at 0x20 would be the
+     * caller again, as after any interruption. */
     const int self_idx = (int)(self - s_tcb);
     const int ready_idx = (int)(ready - s_tcb);
     self->priority = 0x20;
     ready->priority = 0x20;
-    s_last_pick = -1;
     expect(srt_change_priority(0u, 0x20u) == 0u && self->priority == 0x20 &&
            self->state == TH_READY,
            "ChangeThreadPriority(0) to the caller's own priority yields to an equal ready peer");
@@ -38966,7 +38965,6 @@ static void test_change_thread_priority_contract(void) {
     ready->state = TH_READY;
     self->state = TH_RUNNING;
     s_cur = self_idx;
-    s_last_pick = -1;
     expect(srt_change_priority(self->uid, 0x20u) == 0u && self->state == TH_READY,
            "ChangeThreadPriority of the caller's own UID yields to an equal ready peer");
     expect(pick_next() == ready_idx, "the peer runs first after the caller's own UID");
@@ -39028,6 +39026,7 @@ static void srt_pick_order(int n, int *out) {
     for (int k = 0; k < n; k++) {
         int idx = pick_next();
         out[k] = idx;
+        if (idx >= 0) sched_ready_at_back(&s_tcb[idx]);
     }
 }
 
@@ -39043,14 +39042,12 @@ static void test_rotate_ready_queue_selection_order(void) {
     s_cur = (int)(runner - s_tcb);
     const int ia = (int)(a - s_tcb), ib = (int)(b - s_tcb), ic = (int)(c - s_tcb);
 
-    /* Control: with no rotation the peers are chosen in slot order. */
-    s_last_pick = -1;
+    /* Control: with no rotation the peers are chosen in their order. */
     srt_pick_order(3, order);
     expect(order[0] == ia && order[1] == ib && order[2] == ic,
-           "control: three equal-priority peers are selected in slot order");
+           "control: three equal-priority peers are selected in their order");
 
     /* Rotating priority 20 moves its head (A) behind B and C. */
-    s_last_pick = -1;
     expect(srt_call(NID_SCE_KERNEL_ROTATE_THREAD_READY_QUEUE, 20u) == 0u,
            "RotateThreadReadyQueue(20) succeeds");
     expect(runner->state == TH_RUNNING,
@@ -39059,24 +39056,25 @@ static void test_rotate_ready_queue_selection_order(void) {
     expect(order[0] == ib && order[1] == ic && order[2] == ia,
            "rotation moved the head thread behind its equal-priority peers");
 
-    /* The rotation is consumed once: the next lap starts where the cursor is. */
+    /* The queue keeps that order: the rotation happened once. */
     srt_pick_order(3, order);
     expect(order[0] == ib && order[1] == ic && order[2] == ia,
-           "after the rotation was consumed selection continues round-robin");
+           "the next lap keeps the rotated order");
 
     /* Priority 0 means the CALLER's priority (10), not 20: the priority-20 queue
      * is untouched, and with no peer at priority 10 the caller keeps the CPU. */
-    s_last_pick = -1;
     expect(srt_call(NID_SCE_KERNEL_ROTATE_THREAD_READY_QUEUE, 0u) == 0u,
            "RotateThreadReadyQueue(0) succeeds");
     expect(runner->state == TH_RUNNING,
            "rotating a queue with no peers does not yield");
     srt_pick_order(3, order);
-    expect(order[0] == ia && order[1] == ib && order[2] == ic,
+    expect(order[0] == ib && order[1] == ic && order[2] == ia,
            "priority 0 rotated the caller's queue, leaving the priority-20 queue alone");
 
     /* A suspended head is not in the ready queue: the first READY thread is rotated. */
-    s_last_pick = -1;
+    expect(srt_call(NID_SCE_KERNEL_ROTATE_THREAD_READY_QUEUE, 20u) == 0u &&
+               srt_call(NID_SCE_KERNEL_ROTATE_THREAD_READY_QUEUE, 20u) == 0u && pick_next() == ia,
+           "two rotations bring A to the head again");
     expect(srt_call(NID_SCE_KERNEL_SUSPEND_THREAD, a->uid) == 0u, "suspend the queue head");
     expect(srt_call(NID_SCE_KERNEL_ROTATE_THREAD_READY_QUEUE, 20u) == 0u,
            "rotate a queue whose first slot is suspended");
@@ -39121,6 +39119,161 @@ static void srt_peer_body(void *arg) {
     selftest_park_on_scheduler();
 }
 
+/* ---- The recorded ready-queue orders, by running the recorded programs' steps ---------
+ * PSP-recorded: pspautotests at 49ed32c, tests/threads/scheduling/readyqueue.expected and
+ * vblankwake.expected. Every order below is a line of those files. The program runs through
+ * sched_run and the production handlers: M is the main thread (0x20), each other thread logs its
+ * letter when it gets on, and "drain" is main's 5000 us delay.
+ * MUTANT: wake in table order (sched_wake) -- "Equal to main" is not MABC. MUTANT: ready the
+ * interrupted thread at the back -- "FIFO, mixed" is ACMB. MUTANT: keep a resumed or
+ * re-prioritised thread's place -- the last cells are MAB. */
+enum { RQ_MAIN = 0x08990300u, RQ_THREAD = 0x08990340u };
+static char s_rq_log[16];
+static int s_rq_n, s_rq_kind;   /* what a started thread does first: 0 nothing, 1 sema, 2 flag, 3 sleep, 4 vblank */
+static uint32_t s_rq_uid[4], s_rq_obj;
+static void rq_mark(char c) {
+    if (s_rq_n < (int)sizeof s_rq_log - 1) { s_rq_log[s_rq_n++] = c; s_rq_log[s_rq_n] = '\0'; }
+}
+static uint32_t rq_call(CpuState *cpu, uint32_t nid, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    cpu->r[4] = a0; cpu->r[5] = a1; cpu->r[6] = a2; cpu->r[7] = a3; cpu->r[8] = 0u;
+    return sr_syscall(cpu, nid);
+}
+static void rq_thread_fn(CpuState *cpu) {
+    int me = 0;
+    const int kind = s_rq_kind;
+    while (me < 3 && s_rq_uid[me] != sched_current_uid()) me++;
+    if (kind == 1) (void)rq_call(cpu, NID_CNW_WAIT_SEMA, s_rq_obj, 1u, 0u, 0u);
+    if (kind == 2) (void)rq_call(cpu, NID_CNW_WAIT_EVF, s_rq_obj, 1u, 1u, 0u);
+    if (kind == 3) (void)rq_call(cpu, 0x9ace131eu, 0u, 0u, 0u, 0u);
+    if (kind == 4) (void)rq_call(cpu, NID_CNW_WAIT_VBLANK_START, 0u, 0u, 0u, 0u);
+    rq_mark((char)('A' + me));
+    cpu->r[2] = 0u;
+}
+static void rq_start(CpuState *cpu, int i, int kind, int priority) {
+    s_rq_kind = kind;
+    s_rq_uid[i] = sched_create_thread(RQ_THREAD, priority, 0x2000u);
+    expect(rq_call(cpu, NID_SCE_KERNEL_START_THREAD, s_rq_uid[i], 0u, 0u, 0u) == 0u, "ready queue: thread starts");
+}
+static void rq_drain(CpuState *cpu) { (void)rq_call(cpu, NID_CNW_DELAY_THREAD, 5000u, 0u, 0u, 0u); }
+static void rq_check(CpuState *cpu, const char *cell, const char *want) {
+    char msg[160];
+    rq_drain(cpu);
+    snprintf(msg, sizeof msg, "ready queue: %s: %s, as recorded (got %s)", cell, want, s_rq_log);
+    expect(strcmp(s_rq_log, want) == 0, msg);
+    for (int i = 0; i < 4; i++)
+        if (s_rq_uid[i]) (void)rq_call(cpu, NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, s_rq_uid[i], 0u, 0u, 0u);
+    memset(s_rq_uid, 0, sizeof s_rq_uid);
+    s_rq_n = 0; s_rq_log[0] = '\0';
+}
+static void rq_main_fn(CpuState *cpu) {
+    static const int worse[] = { 0x30, 0x28, 0x30 }, equal[] = { 0x20, 0x20, 0x20 },
+                     better[] = { 0x18, 0x10, 0x18 }, mixed[] = { 0x18, 0x30, 0x20 },
+                     vmixed[] = { 0x30, 0x10, 0x18 };
+    static const struct { const char *cell; int kind; uint32_t attr, count; const int *prio; const char *want; } waits[] = {
+        { "sema FIFO, worse", 1, 0u, 3u, worse, "MBAC" },
+        { "sema FIFO, equal", 1, 0u, 3u, equal, "MABC" },
+        { "sema FIFO, better", 1, 0u, 3u, better, "BACM" },
+        { "sema FIFO, mixed", 1, 0u, 3u, mixed, "AMCB" },
+        { "sema priority, worse", 1, 0x100u, 3u, worse, "MBAC" },
+        { "sema priority, better", 1, 0x100u, 3u, better, "BACM" },
+        { "sema FIFO, one, better", 1, 0u, 1u, better, "AM" },
+        { "sema priority, one, better", 1, 0x100u, 1u, better, "BM" },
+        { "event flag, worse", 2, 0x200u, 1u, worse, "MBAC" },
+        { "event flag, equal", 2, 0x200u, 1u, equal, "MABC" },
+        { "event flag, better", 2, 0x200u, 1u, better, "BACM" },
+        { "VBLANK, mixed", 4, 0u, 0u, vmixed, "BCMA" },
+        { "VBLANK, equal to main", 4, 0u, 0u, equal, "MABC" },
+        { "VBLANK, better than main", 4, 0u, 0u, better, "BACM" },
+    };
+    (void)rq_call(cpu, NID_SCE_KERNEL_CHANGE_THREAD_PRIORITY, 0u, 0x20u, 0u, 0u);
+    for (size_t i = 0; i < sizeof waits / sizeof waits[0]; i++) {
+        const int kind = waits[i].kind;
+        if (kind == 1) s_rq_obj = rq_call(cpu, NID_CNW_CREATE_SEMA, WSV_NAMEBUF, waits[i].attr, 0u, 8u);
+        if (kind == 2) s_rq_obj = rq_call(cpu, NID_B1_CREATE_EVF, WSV_NAMEBUF, waits[i].attr, 0u, 0u);
+        if (kind == 4) (void)rq_call(cpu, NID_CNW_WAIT_VBLANK_START, 0u, 0u, 0u, 0u);
+        for (int k = 0; k < 3; k++) rq_start(cpu, k, kind, waits[i].prio[k]);
+        if (kind != 4) rq_drain(cpu);
+        s_rq_n = 0; s_rq_log[0] = '\0';
+        if (kind == 1) (void)rq_call(cpu, NID_WSV_SIGNAL_SEMA, s_rq_obj, waits[i].count, 0u, 0u);
+        if (kind == 2) (void)rq_call(cpu, NID_B1_SET_EVF, s_rq_obj, 1u, 0u, 0u);
+        if (kind == 4) (void)rq_call(cpu, NID_CNW_WAIT_VBLANK_START, 0u, 0u, 0u, 0u);
+        rq_mark('M');
+        rq_check(cpu, waits[i].cell, waits[i].want);
+        if (kind == 1) (void)rq_call(cpu, NID_WSV_DELETE_SEMA, s_rq_obj, 0u, 0u, 0u);
+        if (kind == 2) (void)rq_call(cpu, NID_B1_DELETE_EVF, s_rq_obj, 0u, 0u, 0u);
+    }
+    /* A sleeping thread (A) woken after or before another one (B) is started. */
+    for (int woken_first = 0; woken_first <= 1; woken_first++) {
+        rq_start(cpu, 0, 3, 0x20);
+        rq_drain(cpu);
+        if (woken_first) (void)rq_call(cpu, NID_SCE_KERNEL_WAKEUP_THREAD, s_rq_uid[0], 0u, 0u, 0u);
+        rq_start(cpu, 1, 0, 0x20);
+        if (!woken_first) (void)rq_call(cpu, NID_SCE_KERNEL_WAKEUP_THREAD, s_rq_uid[0], 0u, 0u, 0u);
+        rq_mark('M');
+        rq_check(cpu, woken_first ? "W woken, then R started" : "R started, then W woken",
+                 woken_first ? "MAB" : "MBA");
+    }
+    static const struct { const char *cell; int a, b, step; const char *want; } steps[] = {
+        { "A, B started", 0x20, 0x20, 0, "MAB" },
+        { "main rotates (0)", 0x20, 0x20, 1, "ABM" },
+        { "main rotates (0x20)", 0x20, 0x20, 2, "ABM" },
+        { "A, B at 0x30, main rotates (0x30)", 0x30, 0x30, 3, "MBA" },
+        { "A changed to its own priority", 0x20, 0x20, 4, "MBA" },
+        { "main changed to its own priority", 0x20, 0x20, 5, "ABM" },
+        { "A 0x30, B 0x28, A raised to 0x28", 0x30, 0x28, 6, "MBA" },
+        { "A suspended and resumed", 0x20, 0x20, 7, "MBA" },
+    };
+    for (size_t i = 0; i < sizeof steps / sizeof steps[0]; i++) {
+        rq_start(cpu, 0, 0, steps[i].a);
+        rq_start(cpu, 1, 0, steps[i].b);
+        switch (steps[i].step) {
+        case 1: (void)rq_call(cpu, NID_SCE_KERNEL_ROTATE_THREAD_READY_QUEUE, 0u, 0u, 0u, 0u); break;
+        case 2: (void)rq_call(cpu, NID_SCE_KERNEL_ROTATE_THREAD_READY_QUEUE, 0x20u, 0u, 0u, 0u); break;
+        case 3: (void)rq_call(cpu, NID_SCE_KERNEL_ROTATE_THREAD_READY_QUEUE, 0x30u, 0u, 0u, 0u); break;
+        case 4: (void)rq_call(cpu, NID_SCE_KERNEL_CHANGE_THREAD_PRIORITY, s_rq_uid[0], 0x20u, 0u, 0u); break;
+        case 5: (void)rq_call(cpu, NID_SCE_KERNEL_CHANGE_THREAD_PRIORITY, 0u, 0x20u, 0u, 0u); break;
+        case 6: (void)rq_call(cpu, NID_SCE_KERNEL_CHANGE_THREAD_PRIORITY, s_rq_uid[0], 0x28u, 0u, 0u); break;
+        case 7:
+            (void)rq_call(cpu, NID_SCE_KERNEL_SUSPEND_THREAD, s_rq_uid[0], 0u, 0u, 0u);
+            (void)rq_call(cpu, NID_SCE_KERNEL_RESUME_THREAD, s_rq_uid[0], 0u, 0u, 0u);
+            break;
+        default: break;
+        }
+        rq_mark('M');
+        rq_check(cpu, steps[i].cell, steps[i].want);
+    }
+    rq_start(cpu, 0, 0, 0x20);
+    (void)rq_call(cpu, NID_SCE_KERNEL_CHANGE_THREAD_PRIORITY, 0u, 0x21u, 0u, 0u);
+    rq_mark('M');
+    (void)rq_call(cpu, NID_SCE_KERNEL_CHANGE_THREAD_PRIORITY, 0u, 0x20u, 0u, 0u);
+    rq_check(cpu, "main lowers itself to 0x21 and back", "AM");
+    rq_start(cpu, 0, 3, 0x30);   /* W, asleep; released after R was started */
+    rq_drain(cpu);
+    rq_start(cpu, 1, 0, 0x20);
+    (void)rq_call(cpu, NID_SCE_KERNEL_CHANGE_THREAD_PRIORITY, s_rq_uid[0], 0x20u, 0u, 0u);
+    (void)rq_call(cpu, 0x2c34e053u, s_rq_uid[0], 0u, 0u, 0u);
+    rq_mark('M');
+    rq_check(cpu, "R started, then W released", "MBA");
+    s_rq_kind = 99;   /* the program ran to its end */
+    cpu->r[2] = 0u;
+}
+static void test_ready_queue_recorded_orders(void) {
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    sr_test_register_guest_fn(RQ_MAIN, rq_main_fn);
+    sr_test_register_guest_fn(RQ_THREAD, rq_thread_fn);
+    g_worker_uid = SR_ROLE_UID_NONE;
+    memset(s_cpu, 0, sizeof(*s_cpu));
+    memset(s_rq_uid, 0, sizeof s_rq_uid);
+    s_rq_n = 0; s_rq_log[0] = '\0';
+    s_vbl_next_us = 16683u;
+    sched_run(RQ_MAIN, 0u, 0u);
+    expect(s_rq_kind == 99, "ready queue: the recorded program ran to its end");
+    sr_test_guest_fn_reset();
+    s_cur = -1;
+}
+
 static void test_rotate_equal_priority_yields_to_peers(void) {
     reset_fixture();
     sr_hle_init();
@@ -39133,7 +39286,6 @@ static void test_rotate_equal_priority_yields_to_peers(void) {
         if (!peer[i]->coro) { s_cur = -1; return; }
     }
     s_srt_log_n = 0;
-    s_last_pick = -1;
     for (int guard = 0; guard < 32; guard++) {
         int idx = pick_next();
         if (idx < 0) break;
@@ -84812,6 +84964,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_change_thread_priority_contract();
     test_get_thread_current_priority();
     test_rotate_ready_queue_selection_order();
+    test_ready_queue_recorded_orders();
     test_rotate_equal_priority_yields_to_peers();
     test_suspended_waiter_keeps_wait_semantics();
     test_released_timed_wait_reports_release_not_clock();

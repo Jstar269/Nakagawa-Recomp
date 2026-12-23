@@ -192,8 +192,11 @@ of its own for a thread.
 
 ### 3.2 Priority selection and preemption
 
-Strict priority wins; equal priority rotates fairly; a sleeping, blocked,
-or dormant thread never wins over a ready one; a running thread that
+Strict priority wins; ready threads of equal priority run first in, first
+out: a thread that becomes ready goes behind them, one that a stronger
+thread interrupted goes on first (PSP-recorded, pspautotests
+`tests/threads/scheduling/readyqueue.expected` and `vblankwake.expected`,
+#5644); a sleeping, blocked, or dormant thread never wins over a ready one; a running thread that
 becomes non-runnable loses the CPU at the next boundary [C5], [C7]. An
 expired timed wait promotes its thread into strict-priority contention
 rather than granting the CPU directly [C5]. Retail firmware's allocator
