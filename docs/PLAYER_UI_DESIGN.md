@@ -628,7 +628,9 @@ per-user save folder. They get their own box, unticked every time the dialog ope
 `muted`, or in `error` once the box is ticked, "Your saves for this game will be deleted too. A backup of them is
 kept first: Saves can restore it if you add the game again." REMOVE backs those folders up before it deletes
 anything, into the backup folder [Saves](#saves-built) lists, which a removal leaves alone; when a backup can't be
-written, nothing is removed and the error card says why. A game with nothing
+written, nothing is removed and the error card says why. The saves go together or not at all (#4947): they move aside
+first, and when one can't, because a program has a file in it open, the others go back and nothing is removed. If a
+save can't go back, or can't be deleted once it is aside, the error card names the folder it is in. A game with nothing
 built and no saves says so. A second box, also unticked every time, reads "Also delete the decrypted files and disc
 copy (*size*)" (#2003): the decrypted files the disc check wrote (`titles/<DISC_ID>/decrypted`, the folder where a
 user may also put their own) and the disc image Nakagawa expanded or converted (`<user data>/discs/<DISC_ID>`).

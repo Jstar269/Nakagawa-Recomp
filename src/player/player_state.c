@@ -6224,16 +6224,18 @@ static PlayerSavesResult player_saves_zip(PlayerApp *app, const GameRecord *game
                                           PlayerSaveBackupKind kind, unsigned first_sequence,
                                           char *out_path, size_t out_size, char *error, size_t error_size);
 /* Remove with saves on a READY shared stick (#2744), defined with the saves code below: open
-   the stick under its lock and back up the title's units, then delete its own units, then
-   close. */
+   the stick under its lock and back up the title's units, then delete its own units with
+   the other saves, then close. */
 struct PlayerStick;
 static struct PlayerStick *player_saves_remove_stick_open(PlayerApp *app, int game_index,
                                                           const char *stamp, char *error,
                                                           size_t error_size);
-static bool player_saves_remove_stick_delete(PlayerApp *app, struct PlayerStick *stick,
-                                             size_t *deleted, size_t *stayed_shared,
-                                             size_t *stayed_unclaimed, char *error,
-                                             size_t error_size);
+/* Deletes the title's own units on `stick` (NULL without one) and the plan's save folders, all
+   of them or none (#4947). */
+static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *stick,
+                                    const PlayerRemovalPlan *plan, const char *stamp,
+                                    size_t *deleted, size_t *stayed_shared,
+                                    size_t *stayed_unclaimed, char *error, size_t error_size);
 static void player_saves_remove_stick_close(struct PlayerStick *stick);
 static void player_saves_place_refusal(PlayerSavesPlace place, const char *code,
                                        const char *tail, char *error, size_t error_size);
@@ -6358,9 +6360,9 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
     /* Saves first when they go, so a kept Memory Stick folder never holds up
        the extracted files around it. On the shared stick only the game's own units go. */
     size_t deleted = 0;
-    if (stick) {
-        bool gone = player_saves_remove_stick_delete(app, stick, &deleted, &stayed_shared,
-                                                     &stayed_unclaimed, error, error_size);
+    if (delete_saves) {
+        bool gone = player_saves_remove_all(app, stick, &plan, stamp, &deleted, &stayed_shared,
+                                            &stayed_unclaimed, error, error_size);
         player_saves_remove_stick_close(stick);
         stick = NULL;
         if (!gone) {
@@ -6368,23 +6370,20 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
             return false;
         }
     }
-    for (int pass = 0; pass < 2; ++pass) {
-        for (size_t i = 0; i < plan.path_count; ++i) {
-            const PlayerRemovalPath *entry = &plan.paths[i];
-            if (entry->saves != (pass == 0)) continue;
-            if (entry->saves && !delete_saves) continue;
-            if (entry->disc_copy && !delete_disc_copy) continue;
-            const char *keep = entry->keep_child[0] && !delete_saves ? entry->keep_child : NULL;
-            if (!nk_platform_remove_tree(entry->path, keep)) {
-                if (error && error_size) {
-                    snprintf(error, error_size, "%s could not be deleted. Close any program "
-                             "using it and try again.", entry->path);
-                }
-                if (locked) nk_platform_file_lock_release(&lock);
-                return false;
+    for (size_t i = 0; i < plan.path_count; ++i) {
+        const PlayerRemovalPath *entry = &plan.paths[i];
+        if (entry->saves) continue;
+        if (entry->disc_copy && !delete_disc_copy) continue;
+        const char *keep = entry->keep_child[0] && !delete_saves ? entry->keep_child : NULL;
+        if (!nk_platform_remove_tree(entry->path, keep)) {
+            if (error && error_size) {
+                snprintf(error, error_size, "%s could not be deleted. Close any program "
+                         "using it and try again.", entry->path);
             }
-            ++deleted;
+            if (locked) nk_platform_file_lock_release(&lock);
+            return false;
         }
+        ++deleted;
     }
     if (locked) nk_platform_file_lock_release(&lock);
     /* A card the library file then does not let go of (read-only, locked or a
@@ -12436,7 +12435,23 @@ static bool player_saves_sync_dir(const char *path) {
     }
     return nk_platform_sync_dir(path);
 }
+
+static unsigned s_saves_remove_calls;
+static unsigned s_saves_remove_fail_at;
+
+void player_saves_test_fail_remove(unsigned nth) {
+    s_saves_remove_fail_at = nth;
+    s_saves_remove_calls = 0;
+}
+
+static bool player_saves_remove_tree(const char *path) {
+    if (s_saves_remove_fail_at != 0u && ++s_saves_remove_calls == s_saves_remove_fail_at) {
+        return false;
+    }
+    return nk_platform_remove_tree(path, NULL);
+}
 #else
+#define player_saves_remove_tree(path) nk_platform_remove_tree((path), NULL)
 #define player_saves_rename nk_rename_noreplace_utf8
 #define player_saves_publish nk_rename_utf8
 #define player_saves_sync_dir nk_platform_sync_dir
@@ -14312,32 +14327,189 @@ static struct PlayerStick *player_saves_remove_stick_open(PlayerApp *app, int ga
     return stick;
 }
 
-/* Only the title's own units go; its shared ones and the unclaimed ones stay. */
-static bool player_saves_remove_stick_delete(PlayerApp *app, struct PlayerStick *stick,
-                                             size_t *deleted, size_t *stayed_shared,
-                                             size_t *stayed_unclaimed, char *error,
-                                             size_t error_size) {
+/* "A, B and 3 more" into a bounded note. */
+static void player_saves_name_note(char *note, size_t note_size, size_t *named, const char *name) {
+    size_t used = strlen(note);
+    if (*named < 6u) {
+        (void)snprintf(note + used, note_size - used, "%s%s", *named ? ", " : "", name);
+    }
+    ++*named;
+}
+
+static void player_saves_name_note_end(char *note, size_t note_size, size_t named) {
+    size_t used = strlen(note);
+    if (named > 6u) {
+        (void)snprintf(note + used, note_size - used, " and %lu more", (unsigned long)(named - 6u));
+    }
+}
+
+/* One save a removal deletes: a unit on the shared stick, or a whole save folder. */
+typedef struct {
+    char live[NK_MAX_PATH * 2];
+    char aside[NK_MAX_PATH * 2];
+    const char *unit;              /* the unit's path on the stick, or NULL */
+    bool moved;
+} PlayerSavesAside;
+
+typedef enum {
+    PLAYER_SAVES_ASIDE_ALL = 0,
+    PLAYER_SAVES_ASIDE_PUT_BACK,   /* one could not move: every save is where it was */
+    PLAYER_SAVES_ASIDE_LEFT        /* the same, but a save could not go back (its moved is set) */
+} PlayerSavesAsideResult;
+
+/* A removal deletes a title's saves together or not at all (#4947). A save a program has open
+   cannot move, so all of them move aside before the first is deleted, and one that cannot
+   (*refused) sends the others back. The caller has backed them up. */
+static PlayerSavesAsideResult player_saves_set_aside(PlayerSavesAside *items, size_t count,
+                                                     size_t *refused) {
+    size_t i;
+    PlayerSavesAsideResult result = PLAYER_SAVES_ASIDE_PUT_BACK;
+    for (i = 0; i < count; ++i) {
+        char parent[NK_MAX_PATH * 2];
+        if (nk_platform_path_missing(items[i].live)) continue;
+        if (!player_path_parent_folder(items[i].aside, parent, sizeof(parent)) ||
+            !nk_platform_mkdir_p(parent) || !nk_platform_path_missing(items[i].aside) ||
+            player_saves_publish(items[i].live, items[i].aside) != 0) {
+            break;
+        }
+        items[i].moved = true;
+    }
+    if (i == count) return PLAYER_SAVES_ASIDE_ALL;
+    *refused = i;
+    while (i-- > 0u) {
+        if (!items[i].moved) continue;
+        if (nk_platform_path_missing(items[i].live) &&
+            player_saves_publish(items[i].aside, items[i].live) == 0) {
+            items[i].moved = false;
+        } else {
+            result = PLAYER_SAVES_ASIDE_LEFT;
+        }
+    }
+    return result;
+}
+
+/* A save folder's place aside: hidden, beside it, so the move is a rename on one disk. */
+static bool player_saves_folder_aside(const char *live, const char *stamp, char *out,
+                                      size_t out_size) {
+    char parent[NK_MAX_PATH];
+    char base[NK_MAX_PATH * 2];
+    const char *leaf = strrchr(live, nk_platform_path_separator());
+    if (!leaf || !player_path_parent_folder(live, parent, sizeof(parent))) return false;
+    int n = snprintf(base, sizeof(base), "%s%c.%s-remove-%s", parent,
+                     nk_platform_path_separator(), leaf + 1, stamp);
+    return n > 0 && (size_t)n < sizeof(base) &&
+           player_saves_free_path(out, out_size, base, "", 1u, 99u);
+}
+
+/* The title's shared units and the unclaimed ones stay. Its own ones move aside outside the
+   stick, where no game lists them, into one folder. */
+static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *stick,
+                                    const PlayerRemovalPlan *plan, const char *stamp,
+                                    size_t *deleted, size_t *stayed_shared,
+                                    size_t *stayed_unclaimed, char *error, size_t error_size) {
+    const size_t unit_count = stick ? stick->units.unit_count : 0u;
+    PlayerSavesAside *items =
+        (PlayerSavesAside *)calloc(unit_count + PLAYER_REMOVAL_PATH_CAP, sizeof(*items));
+    char base[NK_MAX_PATH + 96];
+    char units_aside[NK_MAX_PATH + 128] = "";
+    char left[NK_MAX_PATH * 6] = "";
+    size_t on_stick;
+    size_t count = 0u;
+    size_t refused = 0u;
+    size_t named = 0u;
+    bool units_left = false;
+    bool ok = false;
+    PlayerSavesAsideResult moved;
     *stayed_shared = 0u;
-    *stayed_unclaimed = stick->units.unclaimed_count;
-    for (size_t i = 0; i < stick->units.unit_count; ++i) {
+    *stayed_unclaimed = stick ? stick->units.unclaimed_count : 0u;
+    if (!items) {
+        player_saves_error(error, error_size, "There was not enough memory to remove the game.");
+        return false;
+    }
+    if (stick) {
+        snprintf(base, sizeof(base), "%s%c.%s-remove-%s", stick->paths.saves,
+                 nk_platform_path_separator(), plan->disc_id, stamp);
+        if (!player_saves_free_path(units_aside, sizeof(units_aside), base, "", 1u, 99u)) {
+            player_saves_error(error, error_size, "No free name to move the saves aside in %s. "
+                               "Nothing was removed.", stick->paths.saves);
+            goto done;
+        }
+    }
+    for (size_t i = 0; i < unit_count; ++i) {
         const NkMemstickOwnedUnit *unit = &stick->units.units[i];
-        char host[NK_MAX_PATH * 2];
+        PlayerSavesAside *item = &items[count];
         if (unit->owner != NK_MEMSTICK_OWNER_OWN) {
             ++*stayed_shared;
             continue;
         }
-        if (!player_stick_join(stick->paths.stick, unit->path, host, sizeof(host)) ||
-            !nk_platform_remove_tree(host, NULL)) {
-            player_saves_error(error, error_size, "%s on the shared Memory Stick could not be "
-                               "deleted. Close any program using it and try again.", unit->path);
-            return false;
+        item->unit = unit->path;
+        if (!player_stick_join(stick->paths.stick, unit->path, item->live, sizeof(item->live)) ||
+            !player_stick_join(units_aside, unit->path, item->aside, sizeof(item->aside))) {
+            player_saves_error(error, error_size, "No free name to move %s aside. Nothing was "
+                               "removed.", unit->path);
+            goto done;
         }
-        ++*deleted;
+        ++count;
     }
-    player_dev_log_add(app, "saves", "removed the game's own units from the shared stick; %lu "
-                       "shared and %lu unclaimed stayed", (unsigned long)*stayed_shared,
-                       (unsigned long)*stayed_unclaimed);
-    return true;
+    on_stick = count;
+    for (size_t i = 0; i < plan->path_count; ++i) {
+        PlayerSavesAside *item = &items[count];
+        if (!plan->paths[i].saves) continue;
+        snprintf(item->live, sizeof(item->live), "%s", plan->paths[i].path);
+        if (!player_saves_folder_aside(item->live, stamp, item->aside, sizeof(item->aside))) {
+            player_saves_error(error, error_size, "No free name to move %s aside. Nothing was "
+                               "removed.", item->live);
+            goto done;
+        }
+        ++count;
+    }
+    moved = player_saves_set_aside(items, count, &refused);
+    if (moved != PLAYER_SAVES_ASIDE_ALL) {
+        const char *what = items[refused].unit ? items[refused].unit : items[refused].live;
+        const char *where = items[refused].unit ? " on the shared Memory Stick" : "";
+        for (size_t i = 0; i < on_stick; ++i) units_left = units_left || items[i].moved;
+        if (units_left) player_saves_name_note(left, sizeof(left), &named, units_aside);
+        else if (on_stick > 0u) (void)nk_platform_remove_tree(units_aside, NULL);
+        for (size_t i = on_stick; i < count; ++i) {
+            if (items[i].moved) player_saves_name_note(left, sizeof(left), &named, items[i].aside);
+        }
+        if (moved == PLAYER_SAVES_ASIDE_LEFT) {
+            player_saves_error(error, error_size, "%s%s could not be deleted, so the removal "
+                               "stopped. Saves that could not be moved back are in %s. The "
+                               "backups made first hold all of this game's saves.", what, where,
+                               left);
+        } else {
+            player_saves_error(error, error_size, "%s%s could not be deleted, so nothing was "
+                               "removed. Close any program using it and try again.", what, where);
+        }
+        player_dev_log_add(app, "saves", "removal stopped at %s%s%s", items[refused].live,
+                           left[0] ? "; not moved back: " : "", left);
+        goto done;
+    }
+    if (on_stick > 0u && !player_saves_remove_tree(units_aside))
+        player_saves_name_note(left, sizeof(left), &named, units_aside);
+    for (size_t i = on_stick; i < count; ++i) {
+        if (items[i].moved && !player_saves_remove_tree(items[i].aside))
+            player_saves_name_note(left, sizeof(left), &named, items[i].aside);
+    }
+    if (named > 0u) {
+        player_saves_error(error, error_size, "This game's saves were removed, but %s could not be "
+                           "deleted. Close any program using it and delete it yourself, then "
+                           "remove the game again. The backups made first hold all of this game's "
+                           "saves.", left);
+        player_dev_log_add(app, "saves", "removed saves not deleted: %s", left);
+        goto done;
+    }
+    *deleted += count;
+    ok = true;
+    if (stick) {
+        player_dev_log_add(app, "saves", "removed the game's own units from the shared stick; %lu "
+                           "shared and %lu unclaimed stayed", (unsigned long)*stayed_shared,
+                           (unsigned long)*stayed_unclaimed);
+    }
+done:
+    free(items);
+    return ok;
 }
 
 static void player_saves_remove_stick_close(struct PlayerStick *stick) {
@@ -14566,22 +14738,6 @@ typedef struct {
     bool write;                    /* false: another game's or a shared unit, not written */
     bool replace;                  /* the stick has it: it moves to Kept copies first */
 } PlayerRestoreUnit;
-
-/* "A, B and 3 more" into a bounded note. */
-static void player_saves_name_note(char *note, size_t note_size, size_t *named, const char *name) {
-    size_t used = strlen(note);
-    if (*named < 6u) {
-        (void)snprintf(note + used, note_size - used, "%s%s", *named ? ", " : "", name);
-    }
-    ++*named;
-}
-
-static void player_saves_name_note_end(char *note, size_t note_size, size_t named) {
-    size_t used = strlen(note);
-    if (named > 6u) {
-        (void)snprintf(note + used, note_size - used, " and %lu more", (unsigned long)(named - 6u));
-    }
-}
 
 /* Restore on a READY stick (player_state.h). Takes the verified reader and closes it. */
 static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_index,
