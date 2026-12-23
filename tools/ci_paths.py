@@ -614,7 +614,7 @@ def _is_native_tool(path: str) -> bool:
     )
     if name.startswith(prefixes) or name.endswith("_c.py"):
         return True
-    closure = _codegen_import_closure()
+    closure = _native_tool_import_closure()
     if closure is None:
         return True
     return logical_path in closure or any(
@@ -622,9 +622,10 @@ def _is_native_tool(path: str) -> bool:
     )
 
 
-#: The code generator and the analyzer: every tools module they import, directly or not,
-#: shapes the generated C, so editing it must run the native and Windows gates.
-_CODEGEN_ROOTS = ("codegen", "analyze", "imports")
+#: The code generator and the analyzer, whose modules shape the generated C, and the command
+#: (``nk_cli.py``) that builds a game's package in the native, Windows and Android jobs: editing
+#: one of them, or a tools module one imports, directly or not, must run those gates.
+_NATIVE_TOOL_ROOTS = ("codegen", "analyze", "imports", "nk_cli")
 
 
 def _tools_module_path(name: str) -> str | None:
@@ -638,26 +639,26 @@ def _tools_module_path(name: str) -> str | None:
 
 
 @lru_cache(maxsize=1)
-def _codegen_import_closure() -> frozenset[str] | None:
-    """The tools modules the code generator and the analyzer load, or None when unreadable.
+def _native_tool_import_closure() -> frozenset[str] | None:
+    """The tools modules ``_NATIVE_TOOL_ROOTS`` load, or None when unreadable.
 
     Read from the imports themselves, so a new helper module (``entry_frame_balance``,
     ``elf_bounds``) routes the native gates without a name prefix being added here. A
-    package is named by its folder (``tools/<name>/``). None makes every tools module a
-    native tool.
+    package is named by its folder (``tools/<name>/``) and counts whole, with what each of
+    its modules imports. None makes every tools module a native tool.
     """
 
     found: set[str] = set()
-    pending = [path for path in (_tools_module_path(name) for name in _CODEGEN_ROOTS) if path]
+    pending = [path for path in (_tools_module_path(name) for name in _NATIVE_TOOL_ROOTS) if path]
     try:
         while pending:
             path = pending.pop()
             if path in found:
                 continue
             found.add(path)
-            source = ROOT / (path + "__init__.py" if path.endswith("/") else path)
-            tree = ast.parse(source.read_text(encoding="utf-8"), filename=path)
-            for node in ast.walk(tree):
+            sources = sorted((ROOT / path).rglob("*.py")) if path.endswith("/") else [ROOT / path]
+            trees = [ast.parse(source.read_text(encoding="utf-8"), filename=str(source)) for source in sources]
+            for node in (node for tree in trees for node in ast.walk(tree)):
                 if isinstance(node, ast.Import):
                     names = [alias.name for alias in node.names]
                 elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:

@@ -1066,19 +1066,53 @@ class CiPathAdversarialTests(unittest.TestCase):
                 result = classify([path])
                 self.assertEqual(result["run_native"], "true")
                 self.assertEqual(result["run_windows"], "true")
-        # A tool outside the code generator's imports keeps the Python-only route.
-        result = classify(["tools/lint_docs.py"])
+        # A tool outside those imports keeps the Python-only route.
+        result = classify(["tools/tree_lint.py"])
         self.assertEqual(result["run_native"], "false")
 
+    def test_the_package_command_and_what_it_imports_route_the_jobs_that_build_a_package(self) -> None:
+        """Failing-before (#5579): tools/nk_cli.py and most modules it uses ran the Python gate
+        alone, so no job that builds a game's package saw the change before the nightly run."""
+
+        for path in (
+            "tools/nk_cli.py",
+            "tools/json_schema_subset.py",       # imported by nk_cli.py itself
+            "tools/stage_runtime_dlls.py",       # imported inside one of its functions
+            "tools/nk_core/package_cache.py",    # a module of a package it imports
+            "tools/nk_core/git_isolation.py",    # the package counts whole
+            "tools/publication_policy.py",       # imported by nk_core/title_registry.py
+        ):
+            with self.subTest(path=path):
+                result = classify([path], event_name="pull_request", tier="full")
+                for gate in ("allow_substantive", "run_native", "run_windows", "run_installer"):
+                    self.assertEqual(result[gate], "true", gate)
+
+    def test_a_package_brings_in_what_each_of_its_modules_imports(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            tools = Path(scratch) / "tools"
+            (tools / "pack").mkdir(parents=True)
+            (tools / "nk_cli.py").write_text("from pack import part\n", encoding="utf-8")
+            (tools / "pack" / "__init__.py").write_text("", encoding="utf-8")
+            (tools / "pack" / "part.py").write_text("def load():\n    import helper\n", encoding="utf-8")
+            (tools / "helper.py").write_text("", encoding="utf-8")
+            (tools / "alone.py").write_text("", encoding="utf-8")
+            ci_paths_module._native_tool_import_closure.cache_clear()
+            try:
+                with patch.object(ci_paths_module, "ROOT", Path(scratch)):
+                    closure = ci_paths_module._native_tool_import_closure()
+            finally:
+                ci_paths_module._native_tool_import_closure.cache_clear()
+        self.assertEqual(closure, frozenset({"tools/nk_cli.py", "tools/pack/", "tools/helper.py"}))
+
     def test_an_unreadable_code_generator_makes_every_tool_native(self) -> None:
-        ci_paths_module._codegen_import_closure.cache_clear()
+        ci_paths_module._native_tool_import_closure.cache_clear()
         try:
             with patch.object(ci_paths_module, "ROOT", Path(tempfile.gettempdir()) / "ci-paths-no-tree"), \
                     patch.object(ci_paths_module, "_tools_module_path", return_value="tools/codegen.py"):
-                self.assertIsNone(ci_paths_module._codegen_import_closure())
-                self.assertTrue(ci_paths_module._is_native_tool("tools/lint_docs.py"))
+                self.assertIsNone(ci_paths_module._native_tool_import_closure())
+                self.assertTrue(ci_paths_module._is_native_tool("tools/tree_lint.py"))
         finally:
-            ci_paths_module._codegen_import_closure.cache_clear()
+            ci_paths_module._native_tool_import_closure.cache_clear()
 
     def test_all_test_tools_follow_logical_subject_predicates(self) -> None:
         tools_root = Path(__file__).resolve().parent

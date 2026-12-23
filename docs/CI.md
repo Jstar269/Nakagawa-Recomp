@@ -396,6 +396,11 @@ exactly when `tier` is `full`, and every substantive job gates on it. The path f
 routes exactly the gates the quick run of the same change skipped. What a push to `main` runs is
 unchanged: `allow_substantive` still narrows it there, and `CI required` still runs.
 
+A tool that generates a game's code or builds its package routes the native, Windows and Android jobs,
+not the Python ones alone. `tools/ci_paths.py` reads the list from the imports of the code generator, the
+analyzer and `tools/nk_cli.py` (`_native_tool_import_closure`), so a module one of them starts to use is
+routed without a second list.
+
 `Generated files and repository lints` runs only on a quick run. It holds checks that a quick run
 would otherwise leave to the landing batch, each of which the full tier runs inside a longer job
 (a change to a file `tools/regen_all.py` regenerates routes the Python tooling job, so a full run
