@@ -157,7 +157,7 @@ set, so a new subpackage cannot ship undiscoverable either:
 | `codegen_hst_stubs.py` | The hand-written C bodies the generator emits for specific HST guest addresses (`--profile=hst`), as data keyed by address. |
 | `compat_overrides.py` | Semantic-debt manifest of every game-address-specific override in the runtime. |
 | `entry_frame_balance.py` | Stack-symbolic entry classification: callable boundary versus resume PC. |
-| `miss_seeds.py` | Merge the dispatch-miss files a run writes (`SR_MISS_SEEDS`) into a per-title seed list that `analyze.py` and `codegen.py` take as `--miss-seeds` (#1848). |
+| `miss_seeds.py` | Merge the dispatch-miss files a run writes (`SR_MISS_SEEDS`) into a per-title seed list that `analyze.py` and `codegen.py` take as `--miss-seeds` (#1848); `symbols` adds an executable's checked function symbols to such a list (#3912). |
 | `code_capture.py` | Read the captures a run writes (`SR_CODE_CAPTURE`) of code the game installed at run time, and make each an overlay `codegen.py --code-capture` translates and the runtime binds by its code (#1933). |
 | `elf_bounds.py` | Shared, fail-closed ELF32 envelope checks for the offline PSP tools. |
 | `hle_manifest.py` | Generate the authoritative HLE registration manifest from the runtime HLE table, audit a title's imports (`python tools/hle_manifest.py --imports <manifest or PSP module>`), and emit the semantic-status census artifact (`--census-json` / `--census-markdown`). |
@@ -385,6 +385,7 @@ in issue #317. The measured result snapshot is in
 | `test_codegen_madd_msub.py` | Regression tests for Allegrex madd/maddu/msub/msubu decoding and emission. |
 | `test_codegen_nan_trap.py` | Tests for the NaN/Inf origin diagnostic. |
 | `test_codegen_no_shadow_stubs.py` | Guard the removal of two code-shadowing custom stubs. |
+| `test_codegen_pairs.py` | Execution pairs: every branch kind, slot and offset, and three C routines, translated and interpreted, with planted faults. |
 | `test_codegen_profile_isolation.py` | A profile-free run must inherit no title-specific behavior. |
 | `test_codegen_llvm.py` | The LLVM backend: lowering order, recorded fallbacks, default output unchanged, runtime ABI and layout. |
 | `test_llvm_ir.py` | The structured LLVM IR builder: type checks, linking, renames and LLVM's verifier. |
@@ -406,7 +407,7 @@ in issue #317. The measured result snapshot is in
 | `test_dispatch_fatal_policy.py` | Tests for fail-closed dispatch and unknown NID handling. |
 | `test_direct_j_omission_mutation.py` | Compiled mutation proof for omitted direct-j execution boundaries. |
 | `test_entry_frame_balance.py` | Structural entry-role classification regressions. |
-| `test_miss_seeds.py` | Dispatch-miss seeds: the seed file, the analysis entries, and the run-to-rebuild loop on a synthetic module. |
+| `test_miss_seeds.py` | Dispatch-miss seeds: the seed file, the analysis entries, the checked symbol and DWARF evidence, and the run-to-rebuild loop on a synthetic module. |
 | `test_fp_scalar_mutations.py` | Committed mutation regressions for the scalar FPU control-register slice. |
 | `test_guest_span_routing.py` | Source-shape gates for the native bulk and parser slice. |
 | `test_guest_printf.py` | Behavioral regression checks for the guest formatted-output bridge. |

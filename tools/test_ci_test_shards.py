@@ -778,6 +778,24 @@ def gcc_skip_problems(source: str, filename: str) -> list[str]:
     return [problem for _line, problem in sorted(problems)]
 
 
+def misnamed_toolchain_skips(source: str, filename: str) -> list[str]:
+    """Every skip whose literal ``TOOLCHAIN_MISSING:`` reason names no host C compiler and no make.
+
+    A hosted runner has gcc and make, so the prefix fails the shard. A tool the runner does not
+    install (a cross compiler, a Python package) takes another reason.
+    """
+    host_tool = re.compile(r"(?i)(?<![\w-])(?:gcc|clang|make)\b|\bcompiler\b")
+    problems = []
+    for node in ast.walk(ast.parse(source, filename)):
+        if not isinstance(node, ast.Call) or _call_name(node) not in ("skipIf", "skipUnless", "skipTest", "SkipTest"):
+            continue
+        for reason in node.args[-1:]:
+            text = _reason_text(reason, [])
+            if text and text.startswith("TOOLCHAIN_MISSING:") and not host_tool.search(ast.unparse(reason)):
+                problems.append(f"{filename}:{node.lineno}: {text}")
+    return problems
+
+
 class ToolchainMissingSkipTests(unittest.TestCase):
     """A test that skips because gcc is missing says so with TOOLCHAIN_MISSING: (F-6a8c715a, F-a65c02d8)."""
 
@@ -791,6 +809,17 @@ class ToolchainMissingSkipTests(unittest.TestCase):
         problems = [problem for path in sorted((ROOT / "tools").glob("test_*.py"))
                     for problem in gcc_skip_problems(path.read_text(encoding="utf-8"), path.name)]
         self.assertEqual(problems, [], "\n".join(problems))
+
+    def test_the_prefix_is_kept_for_the_tools_a_hosted_runner_has(self) -> None:
+        problems = [problem for path in sorted((ROOT / "tools").glob("test_*.py"))
+                    for problem in misnamed_toolchain_skips(path.read_text(encoding="utf-8"), path.name)]
+        self.assertEqual(problems, [], "\n".join(problems))
+        source = ('@unittest.skipUnless(X, "TOOLCHAIN_MISSING: mipsel-linux-gnu-gcc is required")\n'
+                  'class A: pass\n'
+                  'self.skipTest("TOOLCHAIN_MISSING: the unicorn package")\n'
+                  'self.skipTest("TOOLCHAIN_MISSING: gcc required")\n')
+        self.assertEqual([problem.split(": ")[0] for problem in misnamed_toolchain_skips(source, "t.py")],
+                         ["t.py:1", "t.py:3"])
 
     def test_the_check_finds_each_skip_form(self) -> None:
         source = textwrap.dedent("""\

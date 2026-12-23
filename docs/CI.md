@@ -1631,6 +1631,8 @@ gates remain in their normal PR jobs and tests. `python_tools` includes a
 one-line summary of skips by `NIGHTLY_TIER`, `WINDOWS_ONLY`, `PRIVATE_INPUT` and
 `TOOLCHAIN_MISSING`. Every python_tools runner has gcc, so a test that skipped with
 `TOOLCHAIN_MISSING:` (no C compiler found) fails the shard: it is a native gate that did not run.
+A test that needs a tool the runners do not install, such as the `unicorn` package or a MIPS cross
+compiler, says `NOT_RUN:` instead, and hosted CI does not run it.
 
 The nightly `schedule`, manual `workflow_dispatch` and a merge-queue group all force the full CI
 matrix and set `NK_TEST_TIER=full`, so every nightly case runs. The normal local

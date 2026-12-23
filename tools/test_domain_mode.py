@@ -26,6 +26,8 @@ from makefile_text import read_makefile  # noqa: E402
 # The link-surface audits are shared with test_cpu_lle.py (same drift class).
 from test_cpu_lle import _names_source, makefile_link_recipes, python_link_harnesses  # noqa: E402
 
+GCC = shutil.which("gcc")
+SELFTEST = ROOT / "tests" / "native" / "domain_mode_selftest.c"
 
 DOMAIN_H = ROOT / "src" / "rt" / "domain_mode.h"
 DOMAIN_C = ROOT / "src" / "rt" / "domain_mode.c"
@@ -237,6 +239,96 @@ class DomainSourcesTests(unittest.TestCase):
     def test_recomp_header_shares_the_seam_declaration(self):
         text = (ROOT / "src" / "rt" / "recomp.h").read_text(encoding="utf-8")
         self.assertIn('#include "domain_mode.h"', text)
+
+
+def uncontrolled_matches(text: str) -> list[str]:
+    """The functions of a C file that accept a COSIM MATCH without the wrong-result controls.
+
+    Only ``cosim_expect_match`` may accept one, and only while it also requires a wrong return
+    value and a wrong store to be reported and prints that they were (#3911). A function accepts one
+    when it names the MATCH outcome or the empty difference kind, tests for "not a DIFF", or reads a
+    counter other than to require no match or a stated number of differences.
+    """
+    accepts = re.compile(r"\bSR_COSIM_OUTCOME_MATCH\b|\bSR_COSIM_DIFF_NONE\b"
+                         r"|!=\s*SR_COSIM_OUTCOME_DIFF\b|\bSR_COSIM_OUTCOME_DIFF\s*!="
+                         r"|\bsr_domain_cosim_match_count\(\)\s*(?!==\s*0u?\b)\S"
+                         r"|\bsr_domain_cosim_diff_count\(\)\s*(?!==\s*[1-9])\S")
+    controls = ("SR_COSIM_DIFF_V0", "SR_COSIM_DIFF_MEMORY", "cosim control %s: wrong return value caught")
+    found = []
+    for function in re.finditer(r"(?ms)^\w[\w \t*]*?\b(\w+)\([^;{}]*\)\s*\{\n(.*?)^\}", text):
+        name, body = function.groups()
+        if accepts.search(body) and not (
+                name == "cosim_expect_match" and all(control in body for control in controls)):
+            found.append(name)
+    return found
+
+
+class CosimControlTests(unittest.TestCase):
+    """Every HLE-against-guest comparison proves that it can fail (#3911)."""
+
+    def test_every_accepted_match_runs_the_wrong_result_controls(self):
+        users = []
+        for folder in ("src", "tests"):
+            for path in sorted((ROOT / folder).rglob("*")):
+                if path.suffix not in (".c", ".h", ".inc", ".cpp") or path in (DOMAIN_C, DOMAIN_H):
+                    continue
+                text = path.read_text(encoding="utf-8", errors="replace")
+                if re.search(r"\bSR_COSIM_(?:OUTCOME|DIFF)_|\bSrCosimResult\b|\bsr_domain_cosim_", text):
+                    users.append(path)
+                    self.assertEqual(uncontrolled_matches(text), [], path.name)
+        self.assertEqual(users, [SELFTEST])
+
+    def test_the_lint_refuses_a_match_without_controls(self):
+        text = SELFTEST.read_text(encoding="utf-8")
+        anchor = "    sr_domain_cosim_release();\n}\n"
+        self.assertEqual(text.count(anchor), 1)
+        for condition in ("r.outcome == SR_COSIM_OUTCOME_MATCH", "SR_COSIM_OUTCOME_MATCH == r.outcome",
+                          "r.outcome != SR_COSIM_OUTCOME_DIFF", "SR_COSIM_OUTCOME_DIFF != r.outcome",
+                          "r.first_kind == SR_COSIM_DIFF_NONE && r.diff_bytes == 0u",
+                          "sr_domain_cosim_match_count() == 1u", "1u == sr_domain_cosim_match_count()",
+                          "sr_domain_cosim_diff_count() == 0u", "!sr_domain_cosim_diff_count()"):
+            with self.subTest(condition=condition):
+                added = f"    CHECK({condition}, \"new case\");\n"
+                self.assertEqual(uncontrolled_matches(text.replace(anchor, added + anchor)), ["test_cosim_dual_run"])
+        self.assertEqual(uncontrolled_matches(text.replace("SR_COSIM_DIFF_MEMORY", "SR_COSIM_DIFF_V0")),
+                         ["cosim_expect_match"])
+
+    @unittest.skipUnless(GCC, "TOOLCHAIN_MISSING: gcc is required to run the comparator's mutants")
+    def test_a_comparator_that_misses_a_difference_fails_the_controls(self):
+        assert GCC is not None
+        source = DOMAIN_C.read_text(encoding="utf-8")
+        mutants = {
+            "return value": ("if (guest.r[2] != ret) {", "if (0) {", "a wrong return value is not reported"),
+            "store": ("    sr_cosim_compare_memory(SR_PHYS(input.r[29]));\n", "", "a wrong store is not reported"),
+        }
+        units = [ROOT / "src" / "rt" / f"{name}.c" for name in (
+            "sr_coro", "flight_recorder", "guest_interp", "stale_code", "vfpu_tables", "title_config", "perf")]
+        with tempfile.TemporaryDirectory(prefix="cosim_controls_") as tmp:
+            work = Path(tmp)
+            subprocess.run([sys.executable, str(ROOT / "tools" / "title_runtime_config.py"),
+                            "--output", str(work / "sr_title_config.h")], check=True, capture_output=True)
+
+            def run(name: str, text: str) -> subprocess.CompletedProcess[str]:
+                folder = work / name.replace(" ", "_")
+                folder.mkdir()
+                (folder / "domain_mode.c").write_text(text, encoding="utf-8")
+                exe = folder / "selftest.exe"
+                built = subprocess.run(
+                    [GCC, "-std=gnu11", "-w", "-I", str(folder), "-I", str(work), "-I", str(ROOT / "src" / "rt"),
+                     "-o", str(exe), str(SELFTEST), *map(str, units), "-lm"], capture_output=True, text=True)
+                self.assertEqual(built.returncode, 0, built.stderr)
+                return subprocess.run([str(exe)], capture_output=True, text=True, cwd=folder)
+
+            clean = run("unchanged", source)
+            self.assertEqual(clean.returncode, 0, clean.stderr)
+            cases = SELFTEST.read_text(encoding="utf-8").count("= cosim_expect_match(")
+            self.assertEqual(clean.stdout.count("wrong return value caught, wrong store caught"), cases)
+            for name, (old, new, reported) in mutants.items():
+                with self.subTest(mutant=name):
+                    self.assertEqual(source.count(old), 1)
+                    broken = run(name, source.replace(old, new))
+                    self.assertEqual(broken.returncode, 1, broken.stderr)
+                    self.assertEqual(broken.stderr.count(reported), cases, broken.stderr)
 
 
 class MakefileWiringTests(unittest.TestCase):
