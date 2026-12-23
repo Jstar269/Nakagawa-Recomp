@@ -478,7 +478,7 @@ Showing files on the Saves page is not enough.
   `python tools/stage_install.py --uninstall --dest "<folder>"` (add `--dry-run` to see the list first). It removes
   managed entries such as `bin\`, `source\` and eligible shortcuts and desktop entries from the install
   record. Move files you added inside managed directories before uninstalling. In a regular `bin` directory
-  with a portable marker, the uninstaller keeps `data` and `portable.txt`. It also keeps entries with those
+  the uninstaller keeps `data` and `portable.txt`, each also without the other. It also keeps entries with those
   names in a regular `bin.old` directory left by an interrupted update. On Windows the names are matched
   without regard to letter case. On Linux the names must match exactly. The install marker stays when any
   portable entries are kept.
