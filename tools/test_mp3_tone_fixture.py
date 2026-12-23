@@ -264,7 +264,8 @@ def stereo_frame(left: list[int], right: list[int], *, mode: int | None = None, 
                 side.put(3, 5)
             side.put(0, 4 + 3 + 3)  # region sizes, no preemphasis, scale step, unused last region
     header = bytes([0xFF, 0xFB, 0xE0, 0x00 if mode is None else 0x40 | mode << 4])
-    return header + side.tobytes(32) + main.tobytes(JOINT_FRAME_BYTES - 36)
+    frame: bytes = header + side.tobytes(32) + main.tobytes(JOINT_FRAME_BYTES - 36)
+    return frame
 
 
 def joint_stereo_clip(count: int) -> tuple[list[bytes], list[int]]:
