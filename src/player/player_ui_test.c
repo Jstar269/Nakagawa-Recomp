@@ -1733,6 +1733,17 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
     if (t->fake_game_running || (t->mode && bind_test_eboot && strcmp(bind_test_eboot, "1") == 0)) {
         player_app_refresh_title_enhancements(app);
     }
+    /* NK_UI_TEST_RECORDING=<disc ID>: that game's last recorded session was cut short (#4969), so
+       its page shows the result, the file and what the file holds. The path is made up and as
+       long as a real one; no file is read. */
+    const char *recording = t->mode ? getenv("NK_UI_TEST_RECORDING") : NULL;
+    if (recording && recording[0]) {
+        snprintf(app->recording_disc, sizeof(app->recording_disc), "%s", recording);
+        snprintf(app->recording_path, sizeof(app->recording_path),
+                 "D:/Games/Nakagawa/data/logs/recordings/%s-20261223-120000.nkrec", recording);
+        app->recording_state = PLAYER_RECORDING_CUT_SHORT;
+        app->recording_bytes = 12u * 1024u * 1024u;
+    }
     /* RetroAchievements' signed-in states for the pictures of its rows and its title card
        (#1316). A UI regression run reaches no server, so the state is set here: "signed-in"
        is an account with no set loaded; "list:<disc ID>" adds a Casual Mode set of eight

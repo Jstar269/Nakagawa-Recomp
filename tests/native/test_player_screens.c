@@ -14063,6 +14063,92 @@ static void test_title_play_then_fonts(void) {
     }
 }
 
+/* #4969: with the result of a cut-short recording on it, a game's page is much taller than the
+   smallest window at a large text size. From either button of its last line, Up reaches the
+   page's main button (PLAY or BUILD PACKAGE) and never the tab strip first, whichever cards the
+   page has: Fonts, achievements, the 60 FPS switch, Play mode in its card or beside PLAY. */
+static void test_title_up_from_the_foot_reaches_the_main_button(void) {
+    enum { BUILD = 1, FONTS = 2, ACHIEVEMENTS = 4, SWITCH_60 = 8, MODE_BY_PLAY = 16, CASES = 32 };
+    static const int sizes[] = {125, 150};
+    PlayerUiAchievementRow rows[12];
+    char line[256];
+    memset(rows, 0, sizeof(rows));
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i) {
+        rows[i].title = "Straight Sets";
+        rows[i].description = "Win a match without dropping a set.";
+    }
+    snprintf(line, sizeof(line), NK_UI_STR(TITLE_RECORD_CUT_SHORT_FORMAT), "1.2 MB");
+    for (int run = 0; run < CASES * 2 * 2; ++run) {
+        const int shown = run % CASES;
+        const int pct = sizes[run / CASES % 2];
+        const int right = run / CASES / 2; /* Up starts on Report a problem, or on Remove beside it */
+        NkUiViewport vp = launcher_viewport(960, 540, 1.0f);
+        NkUiScale scale = nk_ui_scale_for_viewport(&vp);
+        NkUiTextBackend text = screen_test_text_backend();
+        NkUiConfig config = {0};
+        PlayerUiTitle title = k_titles[shown & BUILD ? 1 : 0];
+        PlayerUiTitleModel model = {0};
+        char trail[256] = "";
+        size_t used = 0u;
+        bool started = false, switch_seen = false, reached = false;
+        config.host = NK_UI_HOST_LAUNCHER;
+        config.text = &text;
+        NkUi *ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create the game's page to walk up");
+        if (!ui) return;
+        vp.text_size_pct = pct;
+        nk_ui_set_viewport(ui, &vp);
+        title.ace_shown = title.ace_enabled = true;
+        title.ace_label = "Play mode: Library default";
+        title.options_shown = title.options_enabled = true;
+        title.enhancement_shown = title.enhancement_enabled = (shown & SWITCH_60) != 0;
+        title.can_remove = title.can_add_to_steam = true;
+        model.title = &title;
+        model.logical_width = scale.logical_w;
+        model.logical_height = scale.logical_h;
+        model.mode_by_play = (shown & MODE_BY_PLAY) != 0;
+        if (shown & FONTS) model.font_note_text = PLAYER_FONT_NOTE_TEXT;
+        if (shown & ACHIEVEMENTS) {
+            model.achievements_status = "12 achievements available.";
+            model.achievement_rows = rows;
+            model.achievement_count = model.achievement_total = sizeof(rows) / sizeof(rows[0]);
+        }
+        model.record_shown = model.record_enabled = true;
+        model.record_line = line;
+        model.record_path = "D:/Games/Nakagawa/data/logs/recordings/TEST00007-20261223-120000.nkrec";
+        for (int step = 0; step < 32 && !reached; ++step) {
+            if (step) push_nav(ui, step < 16 ? NK_UI_DIR_DOWN : step < 16 + right ? NK_UI_DIR_RIGHT
+                                                                                  : NK_UI_DIR_UP);
+            for (int frame = 0; frame < 3; ++frame) {
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_title(ui, &model);
+                (void)end_frame(ui);
+            }
+            if (step < 15 + right) continue;
+            const NkUiId focus = nk_ui_focused(ui);
+            if (step == 15 + right) {
+                started = focus == (right ? PLAYER_UI_ID_TITLE_REMOVE : PLAYER_UI_ID_TITLE_REPORT);
+            }
+            NkUiRect at, body;
+            if (used < sizeof(trail)) {
+                used += (size_t)snprintf(trail + used, sizeof(trail) - used, " %X", (unsigned)focus);
+            }
+            if (focus == PLAYER_UI_ID_TITLE_RECORD) switch_seen = true;
+            reached = focus == PLAYER_UI_ID_TITLE_PRIMARY;
+            /* The strip is above the page's body, whatever the body shows. */
+            if (!nk_ui_element_rect(ui, focus, &at) ||
+                !nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x20u), &body) ||
+                at.y + at.h <= body.y) break;
+        }
+        if (!started || !reached || !switch_seen) {
+            fprintf(stderr, "FAIL: Up from the foot of a game's page at 960x540, %d%% text, cards 0x%X, "
+                    "never went by the recording switch to its main button:%s\n", pct, (unsigned)shown, trail);
+            ++failures;
+        }
+        nk_ui_destroy(ui);
+    }
+}
+
 /* #4530 review: after a walk down to the page buttons, which scrolls the page where it is
    longer than the window, and back up to Resolution, Right and Left keep to the first row
    (Game volume - and back) and Confirm changes the resolution; focus never leaves the cards
@@ -22197,6 +22283,7 @@ int main(int argc, char **argv) {
     test_settings_and_untested_tones();
     test_settings_main_page_keeps_its_shape();
     test_title_play_then_fonts();
+    test_title_up_from_the_foot_reaches_the_main_button();
     test_design_system_layout();
     test_title_unknown_game_has_no_expect_card();
     test_title_with_a_running_game();

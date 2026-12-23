@@ -5031,19 +5031,44 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertTrue(back, f"Up never came back to the first control: {states}")
         self.assertEqual(back[-1], (0, True, first))
 
+    def assert_up_from_the_foot_reaches(self, first: str, disc: str, view_options: dict[str, object],
+                                        achievements: bool = False) -> None:
+        """#4969: at 960 x 540 and large text, down a game's page that shows the result of a
+        cut-short recording, then up: the first control comes back before the tab strip does."""
+        env = {"NK_UI_TEST_RECORDING": disc}
+        settings: dict[str, object] = {"fps_cap": -1}
+        if achievements:
+            env["NK_UI_TEST_ACHIEVEMENTS"] = f"list:{disc}"
+            settings["achievements_enabled"] = True
+        for text_size in (150, 125):
+            with self.subTest(text_size=text_size):
+                run = self.next_ui_run(
+                    "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=800") +
+                    ("KEY_DOWN", "WAIT_MS=100") * 9 + ("KEY_UP", "WAIT_MS=100") * 10,
+                    width=960, height=540, wait_background=True, env_extra=env,
+                    settings={**settings, "text_size": text_size}, **view_options)
+                states = self.title_scroll_states(run)
+                foot = max(range(len(states)), key=lambda i: states[i][0])
+                trail = [focus for _, _, focus in states[foot:]]
+                self.assertIn(self.TITLE_RECORD, trail, f"Up passed the recording switch by: {states}")
+                strip = next((i for i, focus in enumerate(trail)
+                              if int(focus) in self.TAB_STRIP), len(trail))
+                self.assertIn((0, True, first), states[foot:foot + strip],
+                              f"Up took the tab strip first: {states}")
+
     def test_next_ui_up_from_the_foot_of_a_large_text_page_reaches_play(self) -> None:
-        """#4969: the SESSION RECORDING card makes the page taller, so at 150 % text in the
-        smallest window Up from Play mode found the tab strip nearer than the Fonts card
-        above it, and passed PLAY by."""
-        run = self.next_ui_run(
-            "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=800") +
-            ("KEY_DOWN", "WAIT_MS=100") * 9 + ("KEY_UP", "WAIT_MS=100") * 10,
-            width=960, height=540, post_build_ready=True, wait_background=True,
-            settings={"fps_cap": -1, "text_size": 150})
-        states = self.title_scroll_states(run)
-        foot = max(range(len(states)), key=lambda i: states[i][0])
-        self.assertIn(str(0x2026), [focus for _, _, focus in states], "the recording switch is there")
-        self.assertIn((0, True, self.TITLE_PRIMARY), states[foot:], f"Up passed PLAY by: {states}")
+        self.assert_up_from_the_foot_reaches(self.TITLE_PRIMARY, "TEST00006",
+                                             {"post_build_ready": True})
+
+    def test_next_ui_up_from_the_foot_of_a_page_with_achievements_reaches_play(self) -> None:
+        self.assert_up_from_the_foot_reaches(self.TITLE_PRIMARY, "TEST00006",
+                                             {"post_build_ready": True}, achievements=True)
+
+    def test_next_ui_up_from_the_foot_of_a_build_package_page_reaches_saves(self) -> None:
+        """BUILD PACKAGE is off here, so the page's first control is Saves; with it on,
+        test_title_up_from_the_foot_reaches_the_main_button (test_player_screens.c)."""
+        self.assert_up_from_the_foot_reaches(str(0x2003), "TEST00009",
+                                             {"experimental_build_ready": True})
 
     def test_next_ui_right_stick_scrolls_a_games_page_to_its_title(self) -> None:
         """#5337: the right stick alone scrolls a game's page to its top over several frames and
@@ -11857,6 +11882,8 @@ class NativePlayerUiTests(unittest.TestCase):
     # Enter presses it.
     PLAY_READY_TITLE = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300")
     TITLE_PRIMARY = str(0x2002)
+    TITLE_RECORD = str(0x2026)
+    TAB_STRIP = range(0xF00, 0xF10)
 
     def test_play_keeps_drawing_through_a_slow_start(self) -> None:
         """#1298: PLAY answers at once and the launcher keeps drawing while the game starts.
