@@ -6616,14 +6616,18 @@ static void assert_android_inbox_notice(const GameRecord *game, const NkAndroidI
         if (report->inbox_imported && report->installed_plays) {
             assert(shown && strcmp(notice.state, NK_UI_EN_TITLE_INBOX_IMPORTED) == 0);
             assert(!notice.plays && !notice.reason && !notice.replace);
+            assert(report->inbox_bytes != 0u && strstr(notice.space, "You can delete it"));
             continue;
         }
         if (result == NK_ANDROID_INBOX_SAME || result == NK_ANDROID_INBOX_NONE ||
             result == NK_ANDROID_INBOX_CANCELLED) {
-            assert(!shown && !notice.state);
+            /* The installed build's own copy: only the space it takes, and that it can go. */
+            const bool twice = result == NK_ANDROID_INBOX_SAME && report->installed_plays;
+            assert(shown == twice && !notice.state && !notice.replace);
+            assert((report->inbox_bytes != 0u) == twice && (notice.space[0] != '\0') == twice);
             continue;
         }
-        assert(shown && notice.state);
+        assert(shown && notice.state && !notice.space[0] && report->inbox_bytes == 0u);
         assert((notice.plays != NULL) == report->installed_plays);
         bool kept = shared || report->library_shared; /* another entry uses the package */
         bool offer = result == NK_ANDROID_INBOX_DIFFERENT && !kept;
@@ -7315,6 +7319,110 @@ static uint8_t *bundle_test_pack(const char *source, const char *disc, size_t *o
     return buf;
 }
 
+/* Another game's folder in the same inbox, which no import of this game may touch. */
+static void android_inbox_neighbour(const char *inbox, char out[NK_MAX_PATH * 2]) {
+    int n = snprintf(out, NK_MAX_PATH * 2, "%s/packages/TEST00043", inbox);
+    assert(n > 0 && n < NK_MAX_PATH * 2 && nk_platform_mkdir_p_private(out));
+    n = snprintf(out, NK_MAX_PATH * 2, "%s/packages/TEST00043/other.bin", inbox);
+    assert(n > 0 && n < NK_MAX_PATH * 2);
+    write_text_file(out, "another game");
+}
+
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+static const char *g_inbox_moved_disc;
+static void android_inbox_add_after_move(const char *stage) {
+    char added[NK_MAX_PATH * 2];
+    int n = snprintf(added, sizeof(added), "%s/packages/%s/mine.txt", stage, g_inbox_moved_disc);
+    assert(n > 0 && (size_t)n < sizeof(added));
+    write_text_file(added, "added meanwhile");
+}
+#endif
+
+/* #4577: after an import that verified, the inbox copy this app unpacked itself goes, and only
+   that game's two folders with their record. A copy a person put there stays, and so does a whole
+   copy with anything in it that is not on the package's own list, a link included.
+   Failing before: every copy stayed. `file` is the exported file of the copy in `by_hand`. */
+static void android_inbox_copy_after_import(const char *by_hand, const char *inbox,
+                                            const char *destination, const char *file,
+                                            const char *disc, const char *title_id, const char *iso) {
+    enum { OWN, BY_HAND, OTHER_RECORD, EXTRA_FILE, EXTRA_FOLDER, EXTRA_IDENTITY, LINK, ADDED_LATE, CASES };
+    static const char *const kinds[2] = {"packages", "title-input-identities"};
+    char folders[2][NK_MAX_PATH * 2], record[NK_MAX_PATH * 2], unpack[NK_MAX_PATH * 2];
+    char extra[NK_MAX_PATH * 2], neighbour[NK_MAX_PATH * 2], outside[NK_MAX_PATH * 2];
+    char before[65], after[65], error[256], reason[512];
+    for (size_t i = 0; i < 2; i++)
+        assert(snprintf(folders[i], sizeof(folders[i]), "%s/%s/%s", inbox, kinds[i], disc) > 0);
+    assert(snprintf(record, sizeof(record), "%s/unpacked-packages/%s.json", inbox, disc) > 0);
+    assert(snprintf(unpack, sizeof(unpack), "%s/.unpack", inbox) > 0);
+    assert(snprintf(outside, sizeof(outside), "%s.outside", inbox) > 0);
+    for (int c = 0; c < CASES; c++) {
+        assert(nk_platform_remove_tree(inbox, NULL) && nk_platform_remove_tree(destination, NULL));
+        assert(nk_platform_mkdir_p_private(destination));
+        /* The unpacker's record is there for all but a copy made by hand. */
+        assert(nk_title_manifest_unpack_android_file(file, disc, inbox, error, sizeof(error)));
+        assert(nk_platform_file_exists(record));
+        android_inbox_neighbour(inbox, neighbour);
+        bool stays = c != OWN;
+        if (c == BY_HAND) {
+            char copy[NK_MAX_PATH * 2];
+            assert(nk_remove_utf8(record) == 0);
+            assert(snprintf(copy, sizeof(copy), "%s/packages/%s", by_hand, disc) > 0);
+            bundle_test_tree_digest(copy, before);
+            bundle_test_tree_digest(folders[0], after);
+            assert(strcmp(before, after) == 0);
+        } else if (c == OTHER_RECORD) {
+            /* The app's copy went, and a person put another build there: the old record does not name it. */
+            snprintf(extra, sizeof(extra), "{\"schema_version\":1,\"completion_sha256\":\"%064d\"}\n", 0);
+            write_text_file(record, extra);
+        } else if (c == EXTRA_FILE) {
+            assert(snprintf(extra, sizeof(extra), "%s/modules/mine.txt", folders[0]) > 0);
+            write_text_file(extra, "a person's file");
+        } else if (c == EXTRA_FOLDER) {
+            assert(snprintf(extra, sizeof(extra), "%s/mine", folders[0]) > 0);
+            assert(nk_platform_mkdir_p_private(extra));
+        } else if (c == EXTRA_IDENTITY) {
+            assert(snprintf(extra, sizeof(extra), "%s/mine.txt", folders[1]) > 0);
+            write_text_file(extra, "a person's file");
+        } else if (c == LINK) {
+#if defined(_WIN32) || defined(_WIN64)
+            continue;
+#else
+            write_text_file(outside, "outside the inbox");
+            assert(snprintf(extra, sizeof(extra), "%s/linked", folders[0]) > 0);
+            assert(symlink(outside, extra) == 0);
+#endif
+        }
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+        g_inbox_moved_disc = disc;
+        nk_title_manifest_test_inbox_copy_moved = c == ADDED_LATE ? android_inbox_add_after_move : NULL;
+#else
+        if (c == ADDED_LATE) continue;
+#endif
+        bundle_test_tree_digest(inbox, before);
+        bool imported = nk_title_manifest_import_android_package(inbox, destination, disc, title_id,
+            false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason));
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+        nk_title_manifest_test_inbox_copy_moved = NULL;
+#endif
+        if (!imported) fprintf(stderr, "inbox copy case %d: %s\n", c, reason);
+        assert(imported);
+        if (nk_platform_path_missing(folders[0]) != !stays || nk_platform_path_missing(folders[1]) != !stays)
+            fprintf(stderr, "inbox copy case %d: the copy %s\n", c, stays ? "went" : "stayed");
+        for (size_t i = 0; i < 2; i++) assert(nk_platform_path_missing(folders[i]) == !stays);
+        assert(nk_platform_path_missing(unpack) && nk_platform_file_exists(neighbour));
+        if (!stays) {
+            assert(nk_platform_path_missing(record));
+        } else if (c == ADDED_LATE) {
+            assert(snprintf(extra, sizeof(extra), "%s/mine.txt", folders[0]) > 0);
+            assert(nk_platform_file_exists(extra) && nk_remove_utf8(extra) == 0);
+        }
+        bundle_test_tree_digest(inbox, after);
+        if (stays) assert(strcmp(before, after) == 0);
+        if (c == LINK) assert(nk_platform_file_exists(outside) && nk_remove_utf8(outside) == 0);
+    }
+    puts("[PLAYER_STATE_TEST] Android import removes only the inbox copy the app unpacked PASS");
+}
+
 static void test_android_package_import_validates_before_publish(void) {
     const NkTitleEntry *title = NULL;
     for (int i = 0; i < nk_title_catalog_count && !title; i++) {
@@ -7461,14 +7569,21 @@ static void test_android_package_import_validates_before_publish(void) {
         write_binary_file(file, packed, packed_size);
         free(packed);
         assert(nk_title_manifest_unpack_android_file(file, disc, inbox_two, error, sizeof(error)));
-        bundle_test_tree_digest(inbox, left);
-        bundle_test_tree_digest(inbox_two, right);
-        assert(strcmp(left, right) == 0);
+        static const char *const kinds[2] = {"packages", "title-input-identities"};
+        for (size_t i = 0; i < 2; i++) {
+            char one[NK_MAX_PATH + 80], two[NK_MAX_PATH + 80];
+            snprintf(one, sizeof(one), "%s/%s", inbox, kinds[i]);
+            snprintf(two, sizeof(two), "%s/%s", inbox_two, kinds[i]);
+            bundle_test_tree_digest(one, left);
+            bundle_test_tree_digest(two, right);
+            assert(strcmp(left, right) == 0);
+        }
         assert(nk_title_manifest_import_android_package(inbox_two, destination_two, disc, title->id,
             false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
         bundle_test_tree_digest(destination, left);
         bundle_test_tree_digest(destination_two, right);
         assert(strcmp(left, right) == 0);
+        android_inbox_copy_after_import(inbox, inbox_two, destination_two, file, disc, title->id, iso);
         assert(nk_platform_remove_tree(inbox_two, NULL) && nk_platform_remove_tree(destination_two, NULL));
         assert(nk_remove_utf8(file) == 0);
         puts("[PLAYER_STATE_TEST] Android exported file imports like the copied folders PASS");
@@ -7513,6 +7628,7 @@ static void test_android_package_import_validates_before_publish(void) {
     /* Nothing changed since the last finished check: it is reused, nothing is hashed. */
     NkAndroidInboxReport marked = same;
     marked.result = NK_ANDROID_INBOX_UNUSABLE;
+    marked.inbox_bytes = 0u; /* as a check gives it with that result */
     (void)assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &marked,
                                           NK_ANDROID_INBOX_UNUSABLE);
 
@@ -8876,7 +8992,8 @@ static void test_android_exported_file_replaces_an_installed_build(void) {
     write_text_file(save, "synthetic saved game");
     fixture_sha_file(save, save_before);
     bundle_test_tree_digest(installed, first);
-    (void)assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_SAME);
+    /* The app unpacked that inbox copy itself: Import removed it, and nothing is left to compare (#4577). */
+    (void)assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_NONE);
 
     /* The page of the installed game still asks for a file, but not while the game or another
        one runs or starts, nor while it is being built; a demo has no file to choose. */
@@ -8930,10 +9047,17 @@ static void test_android_exported_file_replaces_an_installed_build(void) {
     fixture_sha_file(save, save_after);
     assert(strcmp(save_before, save_after) == 0);
 
-    /* The installed build's own file chosen once more: nothing to replace, no notice. */
+    (void)assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_NONE);
+
+    /* The installed build's own file chosen once more: nothing to replace, only the space it takes. */
     android_exported_file_put(pc, disc, file, inbox);
     report = assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_SAME);
-    assert(!player_android_inbox_notice(&game, &game, &report, false, &notice));
+    assert(player_android_inbox_notice(&game, &game, &report, false, &notice));
+    assert(!notice.state && !notice.plays && !notice.reason && !notice.replace && notice.space[0]);
+    /* A check that found a change drops that line until it finishes. */
+    NkAndroidInboxReport changing = report;
+    assert(player_android_inbox_pending(&changing) && !player_android_inbox_pending(&changing));
+    assert(!player_android_inbox_notice(&game, &game, &changing, false, &notice));
     puts("[PLAYER_STATE_TEST] A newer exported file replaces the installed build PASS");
     assert(nk_platform_remove_tree(pc, NULL));
     assert(nk_platform_remove_tree(inbox, NULL));

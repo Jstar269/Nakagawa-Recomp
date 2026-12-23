@@ -1417,6 +1417,8 @@ typedef struct {
     const char *android_inbox_reason;
     /* What Replace and play does (#4498); the page draws that button under it. */
     const char *android_inbox_replace;
+    /* The space an inbox copy that nothing needs takes, and that it can be deleted (#4577). */
+    const char *android_inbox_space;
     /* The exported file (#4212): the page offers Choose exported file, for a game with no
        package and for one whose package a newer file replaces (#5524). While a copy runs,
        android_file_working is its one line ("... 42%") and the button is not drawn. */

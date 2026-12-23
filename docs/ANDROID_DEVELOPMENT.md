@@ -573,6 +573,13 @@ the real file size with overflow-safe arithmetic before it reserves memory or wr
 records are there, and only then moves the two folders into place (a folder already there for that disc is
 replaced, and put back if anything fails). A file that fails any check adds nothing and leaves nothing behind.
 
+A copy the app unpacked this way is its own: `unpacked-packages/<DISC_ID>.json` in the inbox holds the SHA-256 of
+its completion record. When **Import and play** or **Replace and play** has checked that build and put it in place,
+the app removes the game's two folders from the inbox, so the game is not stored twice
+([#4577](https://github.com/Jstar269/nakagawa-recomp/issues/4577)). It removes nothing when the record is missing or
+names another build, as for folders copied there by `adb` or a file manager, or when a folder holds a link or
+anything that is not on the package's own list; the whole copy then stays.
+
 #### Build the package on the PC (Experimental)
 
 A disc already in the PC player's library builds for the app with:
@@ -709,6 +716,9 @@ not confirm" notice, which offers nothing.
   ([#4942](https://github.com/Jstar269/nakagawa-recomp/issues/4942)). The page says the same of a recorded copy
   that this version of the app refuses, for example after an app update, while the installed build passes its
   checks ([#5423](https://github.com/Jstar269/nakagawa-recomp/issues/5423)).
+- **The space a copy takes.** For an older build as above, and for a copy of the installed build itself, the page
+  says how much space the copy takes and that it can be deleted. The app does not delete it: a person put it there,
+  or it came from a file chosen again after it was installed.
 - **A build is waiting, but it cannot replace the installed one from here.** Either its record of your disc
   does not match the one the app keeps, even only in formatting (Import keeps the record already in the app),
   or another library entry uses the same disc ID, in this app's library or in the library file the check
@@ -741,7 +751,8 @@ play** installs the new build. If the device does not confirm the finished swap,
 build is in place, and the game is not started. The button is not shown while a game runs or starts. If the
 app is killed between the two moves, the game has no installed build, the old one stays in the private staging
 folder, and the page offers **Import and play** again. Saves, the library entry, an experimental game's profile
-and the disc's identity record are untouched, and the inbox keeps its copy.
+and the disc's identity record are untouched. The inbox keeps its copy unless the app unpacked it from an exported
+file ([above](#the-exported-file)).
 
 A build on the device also needs a C compiler, GNU Make and CPython in the APK. Android lets an
 app run only the programs it ships in its native library folder, so those would ship there as

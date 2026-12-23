@@ -6921,20 +6921,28 @@ static bool android_inbox_result_final(const NkAndroidInboxReport *report) {
  * build it has not seen. It only names a build: no check or launch reads it, and a record
  * that is missing or cannot be read names none. Remove from library deletes it with the
  * package (player_app_plan_game_removal). */
-static bool android_import_record_path(const char *root, const char *disc, const char *suffix,
-                                       char *out, size_t size) {
+#define ANDROID_IMPORT_RECORDS "imported-packages"
+/* The unpack record (#4577), in the same form: unpacked-packages/<DISC>.json in the inbox names
+ * the copy this app unpacked there from an exported file (nk_title_manifest_unpack_android_file).
+ * Import removes only such a copy; one a person put there has no record, or one that names
+ * another build, and stays. */
+#define ANDROID_UNPACK_RECORDS "unpacked-packages"
+
+static bool android_record_path(const char *root, const char *folder, const char *disc,
+                                const char *suffix, char *out, size_t size) {
     char relative[64];
-    int written = snprintf(relative, sizeof(relative), "imported-packages/%s.json%s", disc, suffix);
+    int written = snprintf(relative, sizeof(relative), "%s/%s.json%s", folder, disc, suffix);
     return written > 0 && (size_t)written < sizeof(relative) &&
            package_join_path(out, size, root, relative);
 }
 
-static bool android_import_record_write(const char *root, const char *disc, const char *digest) {
+static bool android_record_write(const char *root, const char *records, const char *disc,
+                                 const char *digest) {
     char folder[NK_MAX_PATH * 2], path[NK_MAX_PATH * 2], temporary[NK_MAX_PATH * 2];
-    if (!package_join_path(folder, sizeof(folder), root, "imported-packages") ||
+    if (!package_join_path(folder, sizeof(folder), root, records) ||
         !nk_platform_mkdir_p_private(folder) || !package_path_is_within(root, folder) ||
-        !android_import_record_path(root, disc, "", path, sizeof(path)) ||
-        !android_import_record_path(root, disc, ".tmp", temporary, sizeof(temporary)))
+        !android_record_path(root, records, disc, "", path, sizeof(path)) ||
+        !android_record_path(root, records, disc, ".tmp", temporary, sizeof(temporary)))
         return false;
     FILE *out = nk_platform_fopen_private(temporary, "wb");
     if (!out) return false;
@@ -6946,12 +6954,13 @@ static bool android_import_record_write(const char *root, const char *disc, cons
     return ok;
 }
 
-static bool android_import_record_names(const char *root, const char *disc, const char *digest) {
+static bool android_record_names(const char *root, const char *records, const char *disc,
+                                 const char *digest) {
     char path[NK_MAX_PATH * 2], error[128];
     char *text = NULL;
     size_t length = 0;
     const char *recorded = NULL;
-    if (!android_import_record_path(root, disc, "", path, sizeof(path)) ||
+    if (!android_record_path(root, records, disc, "", path, sizeof(path)) ||
         nk_platform_path_missing(path) ||
         !package_read_json(path, 4096u, NULL, &text, &length, error, sizeof(error))) return false;
     JsonNode *record = json_parse(text, length, error, sizeof(error));
@@ -6961,6 +6970,21 @@ static bool android_import_record_names(const char *root, const char *disc, cons
                  strcmp(recorded, digest) == 0;
     if (record) json_free(record);
     return names;
+}
+
+/* The space the disc's two folders take in the inbox; 0 when it could not be read. */
+static uint64_t android_inbox_copy_bytes(const char *inbox, const char *disc) {
+    static const char *const kinds[2] = {"packages", "title-input-identities"};
+    uint64_t total = 0u;
+    for (size_t i = 0u; i < 2u; i++) {
+        char relative[48], folder[NK_MAX_PATH * 2];
+        uint64_t bytes = 0u;
+        snprintf(relative, sizeof(relative), "%s/%s", kinds[i], disc);
+        if (!package_join_path(folder, sizeof(folder), inbox, relative) ||
+            !nk_platform_tree_size(folder, NULL, &bytes)) return 0u;
+        total += bytes;
+    }
+    return total;
 }
 
 NkAndroidInboxComparison nk_title_manifest_compare_android_package(
@@ -7074,7 +7098,9 @@ NkAndroidInboxComparison nk_title_manifest_compare_android_package(
        (#5423). Its files may really be damaged under an intact completion record: it is still a
        copy this app imported once and no longer needs, so it is not reported as a problem. */
     out->inbox_imported = out->installed_plays && inbox_completion[0] &&
-                          android_import_record_names(root, disc, inbox_completion);
+                          android_record_names(root, ANDROID_IMPORT_RECORDS, disc, inbox_completion);
+    if (out->installed_plays && (result == NK_ANDROID_INBOX_SAME || out->inbox_imported))
+        out->inbox_bytes = android_inbox_copy_bytes(inbox, disc);
     goto done;
 cancelled:
 done:
@@ -7207,6 +7233,7 @@ void nk_title_manifest_test_fail_android_file_step(unsigned step) {
     s_bundle_fail_step = step;
     s_bundle_step = 0u;
 }
+void (*nk_title_manifest_test_inbox_copy_moved)(const char *stage);
 static bool bundle_step_fails(void) { return s_bundle_fail_step != 0u && ++s_bundle_step == s_bundle_fail_step; }
 bool (*nk_title_manifest_test_folder_usable)(const char *path);
 static bool bundle_folder_usable(const char *path) {
@@ -7515,6 +7542,162 @@ static bool bundle_publish(const char *inbox, const char *stage, const char *dis
     return true;
 }
 
+/* A fresh name for a folder under .unpack. */
+static bool bundle_stage_name(char out[24]) {
+    uint8_t nonce[8];
+    if (!nk_platform_random_bytes(nonce, sizeof(nonce))) return false;
+    snprintf(out, 24u, "%02x%02x%02x%02x%02x%02x%02x%02x",
+             (unsigned)nonce[0], (unsigned)nonce[1], (unsigned)nonce[2], (unsigned)nonce[3],
+             (unsigned)nonce[4], (unsigned)nonce[5], (unsigned)nonce[6], (unsigned)nonce[7]);
+    return true;
+}
+
+static bool android_unpack_record_write(const char *inbox, const char *disc) {
+    char relative[64], path[NK_MAX_PATH * 2], digest[65];
+    snprintf(relative, sizeof(relative), "packages/%s/%s", disc, NK_AOT_COMPLETION_MANIFEST);
+    return package_direct_file(inbox, relative, path, sizeof(path)) &&
+           package_hash_file(path, digest) &&
+           android_record_write(inbox, ANDROID_UNPACK_RECORDS, disc, digest);
+}
+
+/* One folder of a game's inbox copy, entry by entry: `ok` ends false at the first one that is not
+ * on the package's own list (`artifacts`, with the completion record itself; NULL for the
+ * identity folder, which holds its one record), at a link and at anything else that is neither
+ * a file nor a folder. */
+typedef struct {
+    const char *folder;
+    const char *relative;
+    const JsonNode *artifacts;
+    bool ok;
+} AndroidCopyWalk;
+
+static bool android_copy_walk(AndroidCopyWalk *walk);
+
+static bool android_copy_skipped(const char *name, void *ctx) {
+    (void)name;
+    ((AndroidCopyWalk *)ctx)->ok = false;
+    return false;
+}
+
+static bool android_copy_entry(const char *name, bool is_dir, void *ctx) {
+    AndroidCopyWalk *walk = ctx;
+    char relative[NK_MAX_PATH];
+    int n = snprintf(relative, sizeof(relative), "%s%s%s", walk->relative,
+                     walk->relative[0] ? "/" : "", name);
+    walk->ok = n > 0 && (size_t)n < sizeof(relative);
+    if (walk->ok && is_dir) {
+        /* A folder is on the list when a listed file is under it. */
+        bool listed = false;
+        for (size_t i = 0u; walk->artifacts && !listed && i < walk->artifacts->u.arr.count; i++) {
+            const char *path = NULL;
+            listed = package_string(obj_get(walk->artifacts->u.arr.items[i], "path"), &path) &&
+                     strncmp(path, relative, (size_t)n) == 0 && path[n] == '/';
+        }
+        AndroidCopyWalk below = {walk->folder, relative, walk->artifacts, true};
+        walk->ok = listed && android_copy_walk(&below);
+    } else if (walk->ok) {
+        walk->ok = walk->artifacts ? strcmp(relative, NK_AOT_COMPLETION_MANIFEST) == 0 ||
+                                         package_completion_has_path(walk->artifacts, relative)
+                                   : strcmp(relative, "title-input-identity.json") == 0;
+    }
+    return walk->ok;
+}
+
+static bool android_copy_walk(AndroidCopyWalk *walk) {
+    char path[NK_MAX_PATH * 2];
+    if (walk->relative[0] ? !package_join_path(path, sizeof(path), walk->folder, walk->relative)
+                          : snprintf(path, sizeof(path), "%s", walk->folder) >= (int)sizeof(path))
+        return false;
+    return nk_platform_list_dir_report_skipped(path, android_copy_entry, android_copy_skipped, walk) &&
+           walk->ok;
+}
+
+static const char *const s_android_copy_kinds[2] = {"packages", "title-input-identities"};
+
+/* True when `base` holds the disc's two folders, reached through no link, with the build whose
+ * completion record has `digest` in them and nothing besides its own files. */
+static bool android_copy_is_whole(const char *base, const char *disc, const char *digest) {
+    char folders[2][NK_MAX_PATH * 2], path[NK_MAX_PATH * 2], error[128], actual[65];
+    char *text = NULL;
+    size_t length = 0u;
+    for (size_t i = 0u; i < 2u; i++) {
+        char parent[NK_MAX_PATH * 2];
+        if (!package_join_path(parent, sizeof(parent), base, s_android_copy_kinds[i]) ||
+            !package_join_path(folders[i], sizeof(folders[i]), parent, disc) ||
+            package_path_is_symlink(parent) || package_path_is_symlink(folders[i]) ||
+            !nk_platform_dir_exists(folders[i]) || !package_path_is_within(base, folders[i]))
+            return false;
+    }
+    if (!package_direct_file(folders[0], NK_AOT_COMPLETION_MANIFEST, path, sizeof(path)) ||
+        !package_read_json(path, 1024u * 1024u, NULL, &text, &length, error, sizeof(error)))
+        return false;
+    package_hash_bytes(text, length, actual);
+    JsonNode *completion = json_parse(text, length, error, sizeof(error));
+    free(text);
+    const JsonNode *artifacts = completion ? obj_get(completion, "artifacts") : NULL;
+    bool ok = artifacts && artifacts->type == JSON_ARRAY && strcmp(actual, digest) == 0;
+    for (size_t i = 0u; ok && i < 2u; i++) {
+        AndroidCopyWalk walk = {folders[i], "", i == 0u ? artifacts : NULL, true};
+        ok = android_copy_walk(&walk);
+    }
+    if (completion) json_free(completion);
+    return ok;
+}
+
+/* The disc's two folders from one base to another, both or neither. */
+static bool android_copy_move(const char *from, const char *to, const char *disc) {
+    char source[2][NK_MAX_PATH * 2], target[2][NK_MAX_PATH * 2];
+    for (size_t i = 0u; i < 2u; i++) {
+        char relative[48], parent[NK_MAX_PATH * 2];
+        snprintf(relative, sizeof(relative), "%s/%s", s_android_copy_kinds[i], disc);
+        if (!package_join_path(source[i], sizeof(source[i]), from, relative) ||
+            !package_join_path(target[i], sizeof(target[i]), to, relative) ||
+            !package_join_path(parent, sizeof(parent), to, s_android_copy_kinds[i]) ||
+            !nk_platform_mkdir_p_private(parent)) return false;
+    }
+    if (nk_rename_noreplace_utf8(source[0], target[0]) != 0) return false;
+    if (nk_rename_noreplace_utf8(source[1], target[1]) == 0) return true;
+    (void)nk_rename_noreplace_utf8(target[0], source[0]);
+    return false;
+}
+
+/* After an import that verified the build `digest` names and put it in place: the inbox's copy of
+ * it goes, so the game is not stored twice (#4577), but only one this app unpacked itself (its
+ * unpack record) that holds nothing except the package's own files. Any other copy stays whole,
+ * and the title page says how much space it takes. The two folders leave the inbox before
+ * anything in them is deleted: a killed run never leaves half a copy there, and what it leaves in
+ * .unpack is cleared like an interrupted unpack's. They are checked again after the move, so a
+ * file added meanwhile goes back with the rest. */
+static void android_inbox_copy_remove(const char *inbox, const char *disc, const char *digest) {
+    char unpack[NK_MAX_PATH * 2], stage[NK_MAX_PATH * 2], record[NK_MAX_PATH * 2], leaf[24];
+    if (!android_record_names(inbox, ANDROID_UNPACK_RECORDS, disc, digest)) return;
+    if (!android_copy_is_whole(inbox, disc, digest)) {
+        printf("[PLAYER] %s: the inbox copy holds other files too, so it stays.\n", disc);
+        return;
+    }
+    if (!package_join_path(unpack, sizeof(unpack), inbox, ".unpack") || !bundle_stage_name(leaf) ||
+        !package_join_path(stage, sizeof(stage), unpack, leaf) ||
+        !nk_platform_mkdir_p_private(stage)) return;
+    bool keep = false;
+    if (android_copy_move(inbox, stage, disc)) {
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+        if (nk_title_manifest_test_inbox_copy_moved) nk_title_manifest_test_inbox_copy_moved(stage);
+#endif
+        if (android_copy_is_whole(stage, disc, digest)) {
+            if (android_record_path(inbox, ANDROID_UNPACK_RECORDS, disc, "", record, sizeof(record)))
+                (void)nk_remove_utf8(record);
+            printf("[PLAYER] %s: the inbox copy was imported and is removed.\n", disc);
+        } else {
+            keep = !android_copy_move(stage, inbox, disc);
+        }
+    }
+    if (keep)
+        fprintf(stderr, "[PLAYER] %s: the inbox copy could not be put back; it is in %s\n", disc, stage);
+    else if (!nk_platform_remove_tree(stage, NULL))
+        fprintf(stderr, "[PLAYER] %s: the inbox copy could not be removed.\n", disc);
+    (void)nk_platform_remove_empty_dir(unpack);
+}
+
 bool nk_title_manifest_unpack_android_file(const char *file_path, const char *disc_id,
                                            const char *inbox, char *error, size_t error_size) {
     char disc[10], unpack[NK_MAX_PATH * 2] = "", stage[NK_MAX_PATH * 2];
@@ -7533,14 +7716,9 @@ bool nk_title_manifest_unpack_android_file(const char *file_path, const char *di
     result = bundle_read_table(in, (uint64_t)size, disc, &entries, &count, &data_bytes);
     if (result != BUNDLE_OK) goto done;
     result = BUNDLE_WRITE_FAILED;
-    uint8_t nonce[8];
     char leaf[24];
-    if (!package_join_path(unpack, sizeof(unpack), inbox, ".unpack") ||
-        !nk_platform_random_bytes(nonce, sizeof(nonce))) goto done;
-    int n = snprintf(leaf, sizeof(leaf), "%02x%02x%02x%02x%02x%02x%02x%02x",
-                     (unsigned)nonce[0], (unsigned)nonce[1], (unsigned)nonce[2], (unsigned)nonce[3],
-                     (unsigned)nonce[4], (unsigned)nonce[5], (unsigned)nonce[6], (unsigned)nonce[7]);
-    if (n <= 0 || (size_t)n >= sizeof(leaf) || !package_join_path(stage, sizeof(stage), unpack, leaf)) goto done;
+    if (!package_join_path(unpack, sizeof(unpack), inbox, ".unpack") || !bundle_stage_name(leaf) ||
+        !package_join_path(stage, sizeof(stage), unpack, leaf)) goto done;
     if (!bundle_set_unusable_aside(inbox, leaf)) {
         result = BUNDLE_BLOCKED;
         goto done;
@@ -7559,6 +7737,10 @@ bool nk_title_manifest_unpack_android_file(const char *file_path, const char *di
     }
     result = !bundle_clear_way(inbox, disc, leaf) ? BUNDLE_BLOCKED
              : bundle_publish(inbox, stage, disc) ? BUNDLE_OK : BUNDLE_WRITE_FAILED;
+    /* The copy is this app's own from here (#4577). Without the record it only stays in the inbox
+       after Import; a record left from an earlier file names that file's build, not this one. */
+    if (result == BUNDLE_OK && !android_unpack_record_write(inbox, disc))
+        fprintf(stderr, "[PLAYER] The exported file's unpack record could not be written.\n");
 done:
     if (in) fclose(in);
     free(entries);
@@ -7689,8 +7871,9 @@ static bool android_package_install(
     }
     /* The package is in place: a record that cannot be written only leaves the title page
        without it, which reads as before (#4942). */
-    if (!android_import_record_write(user_data_root, disc, info.completion_digest))
+    if (!android_record_write(user_data_root, ANDROID_IMPORT_RECORDS, disc, info.completion_digest))
         fprintf(stderr, "[PLAYER] The Android package import record could not be written.\n");
+    android_inbox_copy_remove(inbox, disc, info.completion_digest);
     if (reason && reason_size) reason[0] = '\0';
     if (!nk_platform_remove_tree(staging, NULL))
         fprintf(stderr, "[PLAYER] Android package import staging could not be removed.\n");

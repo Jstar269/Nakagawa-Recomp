@@ -469,13 +469,14 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                /* #4212: an Android game's page with Choose exported file, or its working line. */
                FLOW_PAGE_TITLE_ANDROID_FILE } FlowCase;
 
-/* Which notice state FLOW_PAGE_TITLE_INBOX draws (0: the steps; 1 to 7: the others). */
+/* Which notice state FLOW_PAGE_TITLE_INBOX draws (0: the steps; 1 to 8: the others). */
 static int g_inbox_case = 0;
 /* FLOW_PAGE_TITLE_ANDROID_FILE: the page while an exported file is being added. */
 static bool g_android_file_working = false;
-#define INBOX_CASES 8
-/* The older copy this app already imported (TITLE_INBOX_IMPORTED): the last case. */
-#define INBOX_CASE_IMPORTED (INBOX_CASES - 1)
+#define INBOX_CASES 9
+/* The older copy this app already imported (TITLE_INBOX_IMPORTED), and a copy of the installed build. */
+#define INBOX_CASE_IMPORTED (INBOX_CASES - 2)
+#define INBOX_CASE_STORED_TWICE (INBOX_CASES - 1)
 /* FLOW_PAGE_TITLE_ANDROID_FILE with Developer mode on: the page draws the import folder's path. */
 static bool g_android_folder_shown = false;
 
@@ -1488,11 +1489,15 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
                 {NK_UI_STR(TITLE_INBOX_UNKNOWN), NK_UI_STR(TITLE_INBOX_UNKNOWN_READ), false},
                 {NK_UI_STR(TITLE_INBOX_UNKNOWN), NK_UI_STR(TITLE_INBOX_UNKNOWN_INSTALLED), false},
                 {NK_UI_STR(TITLE_INBOX_IMPORTED), NULL, false},
+                {NULL, NULL, false}, /* the installed build's own copy: its space alone (#4577) */
             };
+            static char space[160];
+            (void)snprintf(space, sizeof(space), NK_UI_STR(TITLE_INBOX_SPACE), "812.50 MB");
             title.android_inbox_state = cases[g_inbox_case].state;
             /* The older-copy line stands alone: it says itself what Play starts (#4942). */
             title.android_inbox_plays =
-                g_inbox_case == INBOX_CASE_IMPORTED ? NULL : NK_UI_STR(TITLE_INBOX_PLAYS);
+                g_inbox_case >= INBOX_CASE_IMPORTED ? NULL : NK_UI_STR(TITLE_INBOX_PLAYS);
+            title.android_inbox_space = g_inbox_case >= INBOX_CASE_IMPORTED ? space : NULL;
             title.android_inbox_reason = cases[g_inbox_case].reason;
             title.android_inbox_replace = cases[g_inbox_case].steps ? NK_UI_STR(TITLE_INBOX_REPLACE) : NULL;
         } else if (which == FLOW_PAGE_TITLE_FONT_NOTE) {
@@ -11712,10 +11717,12 @@ static bool title_play_whole(const NkUiDrawList *draw, int width, int height) {
 static void test_title_android_inbox_notice(void) {
     /* Last words of each line: a wrapped line is drawn as several runs. The notice's first
        line ends "is unchanged."; the offer adds what Replace and play does (#4498).
-       The older-copy notice is one line, which ends "your installed build." (#4942) */
+       The older-copy notice is one line, which ends "your installed build." (#4942), and then
+       the space the copy takes, the only line for the installed build's own copy (#4577). */
     static const char *const steps_ends[] = {"changed.", "build.", "kept."};
     static const char *const state_ends[] = {"changed.", "build."};
-    static const char *const imported_ends[] = {"build."};
+    static const char *const imported_ends[] = {"build.", "space."};
+    static const char *const space_ends[] = {"space."};
     static const struct { int w, h, pct; } sizes[] = {
         {1280, 720, 100}, {640, 480, 100}, {640, 480, 150}, {960, 540, 150}};
     const NkUiId body = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000020u);
@@ -11742,9 +11749,10 @@ static void test_title_android_inbox_notice(void) {
             ui = NULL;
             /* The notice and what Replace and play does are reached by scrolling, uncut. */
             const char *const *ends = c == 0 ? steps_ends
-                                      : c == INBOX_CASE_IMPORTED ? imported_ends : state_ends;
+                                      : c == INBOX_CASE_IMPORTED ? imported_ends
+                                      : c == INBOX_CASE_STORED_TWICE ? space_ends : state_ends;
             CHECK(flow_case_text_whole(FLOW_PAGE_TITLE_INBOX, sizes[s].w, sizes[s].h, body, ends,
-                                       c == 0 ? 3u : c == INBOX_CASE_IMPORTED ? 1u : 2u),
+                                       c == 0 ? 3u : c == INBOX_CASE_STORED_TWICE ? 1u : 2u),
                   "the whole inbox notice can be read without truncation");
         }
     }

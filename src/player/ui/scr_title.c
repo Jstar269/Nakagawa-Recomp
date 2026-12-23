@@ -35,6 +35,7 @@
 #define TITLE_ID_INBOX_REASON TITLE_ID(0x0000D5u)
 #define TITLE_ID_INBOX_FOLDER TITLE_ID(0x0000D6u)
 #define TITLE_ID_INBOX_WORKING TITLE_ID(0x0000D7u)
+#define TITLE_ID_INBOX_SPACE TITLE_ID(0x0000D8u)
 #define TITLE_ID_NOTE TITLE_ID(0x00000Bu)
 #define TITLE_ID_NOTE_TEXT TITLE_ID(0x00000Cu)
 #define TITLE_ID_CRUMB TITLE_ID(0x000002u)
@@ -1073,12 +1074,13 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
             }
             /* The Android inbox notice (#4498) sits under the action row, so PLAY stays on
                screen at rest whatever the notice says; the notice scrolls with the page. */
-            if (model->android_inbox_state != NULL) {
+            if (model->android_inbox_state != NULL || model->android_inbox_space != NULL) {
                 const struct { NkUiId id; const char *text; uint32_t rgba; } lines[] = {
                     {TITLE_ID_INBOX_NOTICE, model->android_inbox_state, theme->paper},
                     {TITLE_ID_INBOX_PLAYS, model->android_inbox_plays, theme->muted},
                     {TITLE_ID_INBOX_REASON, model->android_inbox_reason, theme->muted},
                     {TITLE_ID_INBOX_REPLACE, model->android_inbox_replace, theme->paper},
+                    {TITLE_ID_INBOX_SPACE, model->android_inbox_space, theme->muted},
                 };
                 for (size_t i = 0u; i < sizeof(lines) / sizeof(lines[0]); ++i) {
                     if (lines[i].text != NULL) {

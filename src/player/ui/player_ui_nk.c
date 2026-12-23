@@ -6321,7 +6321,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                     }
                 }
             }
-            PlayerAndroidInboxNotice inbox_notice;
+            static PlayerAndroidInboxNotice inbox_notice; /* the model points at its space line */
             if (player->inbox_check.checked_this_visit &&
                 player_android_inbox_notice(
                     &player->inbox_check.game, game, &player->inbox_check.report,
@@ -6330,6 +6330,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 model.android_inbox_state = inbox_notice.state;
                 model.android_inbox_plays = inbox_notice.plays;
                 model.android_inbox_reason = inbox_notice.reason;
+                model.android_inbox_space = inbox_notice.space[0] ? inbox_notice.space : NULL;
                 /* Not while a game runs or starts: the launch would be dropped. Not while a file
                    is being added for this game: it takes the place of the build shown here. */
                 if (player_app_can_replace_and_play(app, index) && model.android_file_working == NULL)
