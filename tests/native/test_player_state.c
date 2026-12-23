@@ -16208,56 +16208,6 @@ static void test_saves_beside_a_big_install(void) {
     printf("PASS: saves: a game with a big install is backed up, restored and removed\n");
 }
 
-/* #5716: the Saves page tells how full the shared stick is, by the runtime's count, and with
-   little room left which folders are the largest. */
-static void test_saves_shared_stick_room(void) {
-    StickFixture s;
-    PlayerStickUsage usage;
-    const uint64_t cluster = NK_MEMSTICK_CLUSTER_BYTES, plenty = 1ull << 40;
-    stick_fixture_make(&s, "SVR05716");
-    /* From the fixture: the own save's two files, SHARED01, the other game's and the stray one. */
-    player_saves_test_stick_room(1ull << 31, plenty);
-    assert(player_app_stick_usage(&usage) && usage.readable);
-    assert(usage.used == 5u * cluster && usage.size == 1ull << 31 && !usage.low);
-    assert(usage.free_bytes == usage.size - usage.used && !usage.drive_limits);
-
-    /* A file one byte past a cluster takes two; a loose file counts and is no folder. */
-    char big[2 * NK_MEMSTICK_CLUSTER_BYTES + 2];
-    memset(big, 'x', sizeof(big) - 1u);
-    big[sizeof(big) - 1u] = '\0';
-    stick_test_file(s.paths.stick, "PSP/GAME/INSTALL/A/B/DATA.BIN", big);
-    stick_test_file(s.paths.stick, "MUSIC/A.BIN", "a");
-    stick_test_file(s.paths.stick, "MUSIC/SUB/B.BIN", "b");
-    stick_test_file(s.paths.stick, "LOOSE.BIN", big);
-    assert(player_app_stick_usage(&usage) && usage.used == (5u + 3u + 2u + 3u) * cluster);
-    assert(usage.largest_count == 3u);
-    assert(!strcmp(usage.largest[0].path, "PSP/GAME/INSTALL") &&
-           usage.largest[0].bytes == 3u * cluster);
-    for (size_t i = 1u; i < 3u; ++i) {
-        assert(usage.largest[i].bytes == 2u * cluster);
-        assert(!strcmp(usage.largest[i].path, "MUSIC") || !strcmp(usage.largest[i].path, s.own));
-    }
-
-    /* Little room: one byte less than the limit, by the stick and by its drive; then full. */
-    player_saves_test_stick_room(usage.used + PLAYER_STICK_LOW_BYTES, plenty);
-    assert(player_app_stick_usage(&usage) && !usage.low);
-    player_saves_test_stick_room(usage.used + PLAYER_STICK_LOW_BYTES - 1u, plenty);
-    assert(player_app_stick_usage(&usage) && usage.low && !usage.drive_limits);
-    player_saves_test_stick_room(1ull << 31, PLAYER_STICK_LOW_BYTES - 1u);
-    assert(player_app_stick_usage(&usage) && usage.low && usage.drive_limits &&
-           usage.free_bytes == PLAYER_STICK_LOW_BYTES - 1u);
-    player_saves_test_stick_room(cluster, plenty);
-    assert(player_app_stick_usage(&usage) && usage.low && usage.free_bytes == 0u);
-
-    /* The real size is the one the runtime refuses a write past. */
-    player_saves_test_stick_room(0u, 0u);
-    assert(player_app_stick_usage(&usage) &&
-           usage.size == (uint64_t)NK_MEMSTICK_CLUSTERS * NK_MEMSTICK_CLUSTER_BYTES);
-    stick_fixture_free(&s);
-    assert(!player_app_stick_usage(&usage));
-    printf("PASS: saves: how full the shared stick is, and its largest folders\n");
-}
-
 /* #3511: another game's own save stays even when there are no shared or unclaimed
    saves to report. Use a separate title for each case so its backups start empty. */
 static void test_remove_stick_notice(const char *disc, bool shared, bool unclaimed) {
@@ -16647,6 +16597,57 @@ static void test_saves_ready_stick_restore_stops_part_way(void) {
     printf("PASS: saves: a restore onto the shared stick that stops part way leaves each unit "
            "whole on the stick, or in Kept copies and the newest backup\n");
 }
+
+/* #5716: the Saves page tells how full the shared stick is, by the runtime's count, and with
+   little room left which folders are the largest. */
+static void test_saves_shared_stick_room(void) {
+    StickFixture s;
+    PlayerStickUsage usage;
+    const uint64_t cluster = NK_MEMSTICK_CLUSTER_BYTES, plenty = 1ull << 40;
+    stick_fixture_make(&s, "SVR05716");
+    /* From the fixture: the own save's two files, SHARED01, the other game's and the stray one. */
+    player_saves_test_stick_room(1ull << 31, plenty);
+    assert(player_app_stick_usage(&usage) && usage.readable);
+    assert(usage.used == 5u * cluster && usage.size == 1ull << 31 && !usage.low);
+    assert(usage.free_bytes == usage.size - usage.used && !usage.drive_limits);
+
+    /* A file one byte past a cluster takes two; a loose file counts and is no folder. */
+    char big[2 * NK_MEMSTICK_CLUSTER_BYTES + 2];
+    memset(big, 'x', sizeof(big) - 1u);
+    big[sizeof(big) - 1u] = '\0';
+    stick_test_file(s.paths.stick, "PSP/GAME/INSTALL/A/B/DATA.BIN", big);
+    stick_test_file(s.paths.stick, "MUSIC/A.BIN", "a");
+    stick_test_file(s.paths.stick, "MUSIC/SUB/B.BIN", "b");
+    stick_test_file(s.paths.stick, "LOOSE.BIN", big);
+    assert(player_app_stick_usage(&usage) && usage.used == (5u + 3u + 2u + 3u) * cluster);
+    assert(usage.largest_count == 3u);
+    assert(!strcmp(usage.largest[0].path, "PSP/GAME/INSTALL") &&
+           usage.largest[0].bytes == 3u * cluster);
+    for (size_t i = 1u; i < 3u; ++i) {
+        assert(usage.largest[i].bytes == 2u * cluster);
+        assert(!strcmp(usage.largest[i].path, "MUSIC") || !strcmp(usage.largest[i].path, s.own));
+    }
+
+    /* Little room: one byte less than the limit, by the stick and by its drive; then full. */
+    player_saves_test_stick_room(usage.used + PLAYER_STICK_LOW_BYTES, plenty);
+    assert(player_app_stick_usage(&usage) && !usage.low);
+    player_saves_test_stick_room(usage.used + PLAYER_STICK_LOW_BYTES - 1u, plenty);
+    assert(player_app_stick_usage(&usage) && usage.low && !usage.drive_limits);
+    player_saves_test_stick_room(1ull << 31, PLAYER_STICK_LOW_BYTES - 1u);
+    assert(player_app_stick_usage(&usage) && usage.low && usage.drive_limits &&
+           usage.free_bytes == PLAYER_STICK_LOW_BYTES - 1u);
+    player_saves_test_stick_room(cluster, plenty);
+    assert(player_app_stick_usage(&usage) && usage.low && usage.free_bytes == 0u);
+
+    /* The real size is the one the runtime refuses a write past. */
+    player_saves_test_stick_room(0u, 0u);
+    assert(player_app_stick_usage(&usage) &&
+           usage.size == (uint64_t)NK_MEMSTICK_CLUSTERS * NK_MEMSTICK_CLUSTER_BYTES);
+    stick_fixture_free(&s);
+    assert(!player_app_stick_usage(&usage));
+    printf("PASS: saves: how full the shared stick is, and its largest folders\n");
+}
+
 #endif /* NK_SAVES_TEST_SEAMS */
 
 /* Audit 2026-11-17: Remove game and data listed one enhanced build, the timing
@@ -33516,7 +33517,6 @@ int main(int argc, char **argv) {
     test_saves_on_a_ready_shared_stick();
     test_saves_restore_keeps_each_date();
     test_saves_beside_a_big_install();
-    test_saves_shared_stick_room();
     test_remove_stick_notice("SVS03511", true, false);
     test_remove_stick_notice("SVU03511", false, true);
     test_remove_stick_notice("SVZ03511", false, false);
@@ -33525,6 +33525,7 @@ int main(int argc, char **argv) {
 #if defined(NK_SAVES_TEST_SEAMS)
     test_saves_interrupted_swaps();
     test_saves_ready_stick_restore_stops_part_way();
+    test_saves_shared_stick_room();
 #endif
     test_older_saves_after_move();
     test_older_saves_more_text();
