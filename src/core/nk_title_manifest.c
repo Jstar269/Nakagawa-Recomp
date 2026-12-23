@@ -7561,10 +7561,14 @@ done:
 
 /* Import, or Replace (#4498): the inbox package is staged and checked exactly as Import checks
  * it, and the library changes only after that check passes. Replace swaps it for the installed
- * package: the old folder is moved into the staging folder, the new one into its place, and the
- * old one back if that second move fails; the staging folder, with the old build, goes last.
- * When the old build cannot be put back, staging is its only copy: it is kept, and the reason
- * names the folder. Saves and everything else in the library stay as they are. */
+ * package: the old folder is moved into the staging folder (replaced), the new one into its place, and the old one back if that second move fails; the staging folder, with the old build,
+ * goes last. When the old build cannot be put back, staging is its only copy: it is kept, and the
+ * reason names the folder. A staging folder a killed run left is settled at the next start
+ * (nk_title_manifest_settle_android_imports). Saves and everything else in the library stay as
+ * they are. */
+#define ANDROID_IMPORT_PREFIX ".android-import-"
+#define ANDROID_IMPORT_REPLACED "replaced"
+
 static bool android_package_install(
     const char *inbox, const char *user_data_root, const char *disc_id,
     const char *title_id, bool is_experimental, const char *selected_executable,
@@ -7598,7 +7602,7 @@ static bool android_package_install(
                  : !nk_platform_path_missing(target))) goto done;
     failure = "Could not create private staging for the Android package.";
     if (!nk_platform_random_bytes(nonce, sizeof(nonce))) goto done;
-    snprintf(leaf, sizeof(leaf), ".android-import-%02x%02x%02x%02x%02x%02x%02x%02x",
+    snprintf(leaf, sizeof(leaf), ANDROID_IMPORT_PREFIX "%02x%02x%02x%02x%02x%02x%02x%02x",
              (unsigned)nonce[0], (unsigned)nonce[1], (unsigned)nonce[2], (unsigned)nonce[3],
              (unsigned)nonce[4], (unsigned)nonce[5], (unsigned)nonce[6], (unsigned)nonce[7]);
     failure = NK_UI_STR(ADAPTER_IMPORT_STAGING);
@@ -7641,7 +7645,7 @@ static bool android_package_install(
         !nk_platform_sync_dir(user_data_root)) goto done;
     if (replace) {
         char replaced[NK_MAX_PATH * 2];
-        if (!package_join_path(replaced, sizeof(replaced), staging, "replaced") ||
+        if (!package_join_path(replaced, sizeof(replaced), staging, ANDROID_IMPORT_REPLACED) ||
             android_replace_step_fails(ANDROID_REPLACE_ASIDE) ||
             nk_rename_noreplace_utf8(target, replaced) != 0)
             goto done;
@@ -7691,6 +7695,72 @@ done:
         fprintf(stderr, "[PLAYER] Android package import staging could not be removed.\n");
     if (failure && reason && reason_size) snprintf(reason, reason_size, "%s", failure);
     return false;
+}
+
+typedef struct {
+    char (*names)[40];
+    size_t count, capacity;
+} AndroidSettle;
+
+static bool android_settle_name(const char *name, bool is_dir, void *ctx) {
+    AndroidSettle *settle = ctx;
+    static const char hex[] = "0123456789abcdef";
+    const size_t prefix = sizeof(ANDROID_IMPORT_PREFIX) - 1u;
+    if (!is_dir || strlen(name) != prefix + 16u || strncmp(name, ANDROID_IMPORT_PREFIX, prefix) != 0 ||
+        strspn(name + prefix, hex) != 16u) return true;
+    if (settle->count == settle->capacity) {
+        const size_t capacity = settle->capacity ? settle->capacity * 2u : 4u;
+        void *grown = realloc(settle->names, capacity * sizeof(*settle->names));
+        if (!grown) return false;
+        settle->names = grown;
+        settle->capacity = capacity;
+    }
+    snprintf(settle->names[settle->count++], sizeof(*settle->names), "%s", name);
+    return true;
+}
+
+/* The game of a leftover: the one folder in its title-input-identities, which every import makes
+ * before it moves anything. */
+static bool android_settle_disc(const char *name, bool is_dir, void *ctx) {
+    char *disc = ctx, normalized[10];
+    if (is_dir && nk_manifest_normalize_disc_id(name, normalized) && strcmp(name, normalized) == 0)
+        snprintf(disc, sizeof(normalized), "%s", normalized);
+    return disc[0] == '\0';
+}
+
+/* The build a replace had set aside in `staging` goes back when its game has none installed.
+ * False when it is the only copy left and could not be put back. */
+static bool android_settle_replaced(const char *user_data_root, const char *staging) {
+    char disc[10] = "", identities[NK_MAX_PATH * 2], replaced[NK_MAX_PATH * 2];
+    char packages[NK_MAX_PATH * 2], target[NK_MAX_PATH * 2];
+    if (!package_join_path(replaced, sizeof(replaced), staging, ANDROID_IMPORT_REPLACED)) return false;
+    if (nk_platform_path_missing(replaced)) return true;
+    if (!package_join_path(identities, sizeof(identities), staging, "title-input-identities") ||
+        !nk_platform_list_dir(identities, android_settle_disc, disc) || !disc[0] ||
+        !package_join_path(packages, sizeof(packages), user_data_root, "packages") ||
+        !package_join_path(target, sizeof(target), packages, disc)) return false;
+    if (nk_platform_dir_exists(target)) return true;   /* a build is in: the old one goes */
+    if (!nk_platform_path_missing(target) || !nk_platform_mkdir_p_private(packages) ||
+        nk_rename_noreplace_utf8(replaced, target) != 0) return false;
+    (void)nk_platform_sync_dir(packages);
+    fprintf(stderr, "[PLAYER] %s: the build an interrupted replace had set aside is back.\n", disc);
+    return true;
+}
+
+void nk_title_manifest_settle_android_imports(const char *user_data_root) {
+    AndroidSettle settle = {NULL, 0u, 0u};
+    if (!user_data_root || !*user_data_root) return;
+    (void)nk_platform_list_dir(user_data_root, android_settle_name, &settle);
+    for (size_t i = 0u; i < settle.count; ++i) {
+        char staging[NK_MAX_PATH];
+        if (!package_join_path(staging, sizeof(staging), user_data_root, settle.names[i])) continue;
+        if (!android_settle_replaced(user_data_root, staging))
+            fprintf(stderr, "[PLAYER] Android package import: the old build in %s could not be put "
+                            "back; it is kept there.\n", staging);
+        else if (!nk_platform_remove_tree(staging, NULL))
+            fprintf(stderr, "[PLAYER] An interrupted import's folder could not be removed.\n");
+    }
+    free(settle.names);
 }
 
 bool nk_title_manifest_import_android_package(

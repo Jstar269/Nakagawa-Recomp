@@ -734,11 +734,11 @@ first does what Import does: it copies the inbox build's listed files into priva
 in full against the disc image and the library's records. Only once that check passes does it move the
 installed package aside, move the new one into its place and remove the old one. If either move fails, the
 old build goes back where it was and the game is not started. If the old build cannot be put back either,
-it is never deleted: it stays in the private staging folder, the message gives its path, and **Import and
-play** installs the new build. If the device does not confirm the finished swap, the message says the new
+it stays in the private staging folder, the message gives its path, and **Import and play** installs the new
+build. If the device does not confirm the finished swap, the message says the new
 build is in place, and the game is not started. The button is not shown while a game runs or starts. If the
-app is killed between the two moves, the game has no installed build, the old one stays in the private staging
-folder, and the page offers **Import and play** again. Saves, the library entry, an experimental game's profile
+app is killed between the two moves, the old build stays in the private staging folder. The next start of the app
+moves an old build back when its game has no installed one, and removes the staging folders that killed imports left. Saves, the library entry, an experimental game's profile
 and the disc's identity record are untouched, and the inbox keeps its copy.
 
 A build on the device also needs a C compiler, GNU Make and CPython in the APK. Android lets an

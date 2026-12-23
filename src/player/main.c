@@ -8284,6 +8284,9 @@ static int player_claim_single_instance(PlayerRun *run, const PlayerCli *cli) {
     if (!nk_platform_get_app_data_dir(data_root, sizeof(data_root))) return PLAYER_RUN_CONTINUE;
     switch (nk_platform_single_instance_acquire(&run->instance, data_root)) {
     case NK_INSTANCE_ACQUIRED:
+        /* No other launcher uses this folder and this one has started nothing yet, so a staging
+           folder in it is an interrupted import's (#5414). */
+        nk_title_manifest_settle_android_imports(data_root);
         return PLAYER_RUN_CONTINUE;
     case NK_INSTANCE_UNAVAILABLE:
         fprintf(stderr, "[PLAYER] Could not check for another open Nakagawa Recomp; "

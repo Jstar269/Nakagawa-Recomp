@@ -8652,11 +8652,45 @@ static void test_android_inbox_replace_and_play(void) {
         written = snprintf(staged_copy, sizeof(staged_copy), "%s/packages/%s", kept_folder, disc);
         assert(written > 0 && (size_t)written < sizeof(staged_copy));
         assert(nk_platform_dir_exists(kept_folder) && nk_platform_path_missing(staged_copy));
-        /* The old build is put back by hand for the rest of the test. */
-        assert(nk_rename_utf8(leftover, installed) == 0);
-        assert(nk_platform_remove_tree(kept_folder, NULL));
+        /* The next start puts it back (#5414), and leaves nothing behind. */
+        nk_title_manifest_settle_android_imports(destination);
         bundle_test_tree_digest(installed, now);
         assert(strcmp(now, old_build) == 0);
+        assert(android_staging_left(destination) == 0);
+        /* A run killed during the copy, and one killed after both moves: the folder goes and the
+           installed build stays. An old build whose game cannot be told, and a folder that only
+           looks like one of ours, are not touched. */
+        static const struct { const char *file; bool named; } killed[] = {
+            {".android-import-0123456789abcdef/packages/ULUS99998/half.bin", false},
+            {".android-import-00112233aabbccdd/replaced/old.bin", false},
+            {".android-import-00112233aabbccdd/title-input-identities/%s/identity.json", true},
+            {".android-import-ffeeddccbbaa9988/replaced/only-copy.bin", false},
+            {".android-import-notes/mine.txt", false},
+        };
+        for (size_t i = 0u; i < sizeof(killed) / sizeof(killed[0]); ++i) {
+            char relative[128], made[NK_MAX_PATH * 2], folder[NK_MAX_PATH * 2];
+            const char *slot = killed[i].named ? strstr(killed[i].file, "%s") : NULL;
+            if (slot) snprintf(relative, sizeof(relative), "%.*s%s%s", (int)(slot - killed[i].file),
+                               killed[i].file, disc, slot + 2);
+            else snprintf(relative, sizeof(relative), "%s", killed[i].file);
+            written = snprintf(made, sizeof(made), "%s/%s", destination, relative);
+            assert(written > 0 && (size_t)written < sizeof(made));
+            snprintf(folder, sizeof(folder), "%s", made);
+            *strrchr(folder, '/') = '\0';
+            assert(nk_platform_mkdir_p(folder));
+            write_text_file(made, "synthetic leftover");
+        }
+        assert(android_staging_left(destination) == 4);
+        nk_title_manifest_settle_android_imports(destination);
+        assert(android_staging_left(destination) == 2);
+        bundle_test_tree_digest(installed, now);
+        assert(strcmp(now, old_build) == 0);
+        static const char *const stay[] = {".android-import-notes", ".android-import-ffeeddccbbaa9988"};
+        for (size_t i = 0u; i < 2u; ++i) {
+            written = snprintf(kept_folder, sizeof(kept_folder), "%s/%s", destination, stay[i]);
+            assert(written > 0 && (size_t)written < sizeof(kept_folder));
+            assert(nk_platform_dir_exists(kept_folder) && nk_platform_remove_tree(kept_folder, NULL));
+        }
     }
 #endif
     fixture_sha_file(save, after);
