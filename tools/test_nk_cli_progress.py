@@ -1986,11 +1986,15 @@ class NkCliVramTests(unittest.TestCase):
         call = source.index('"depth_buffer", "depth",')
         self.assertIn("ge.zbp, 480u, 272u,", source[call:call + 120])
 
-    def test_vram_capture_is_gated_on_a_presentable_frame(self) -> None:
+    def test_vram_capture_is_gated_on_a_presented_frame(self) -> None:
+        # #3650: the presenter can decline a frame after every check the display makes, so a
+        # capture is written only on its answer. hle-thread-selftest --vramdump-present runs it.
         source = hle_sources.text()
-        start = source.index("static void vramdump_try_present(")
+        start = source.index("static void vramdump_after_present(")
         body = source[start:source.index("\n}\n", start)]
-        self.assertIn("!gui_on() || !fb->addr || !display_host_span_valid(fb)", body)
+        self.assertIn("if (!s_vramdump_count || !fb || !presented) return;", body)
+        self.assertEqual(source.count("vramdump_after_present(s_vcount, &s_display_active, "
+                                      "display_present_active(1));"), 2)
 
     def test_posix_feature_macro_is_scoped_to_the_decoder_build(self) -> None:
         source = (ROOT / "src" / "rt" / "ge.c").read_text(encoding="utf-8")
