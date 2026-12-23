@@ -45336,6 +45336,93 @@ static void test_ge_region_end_and_planes_match_psp(void) {
            "with clipping off, a triangle with a corner behind the eye is still not drawn");
 }
 
+/* Four rows of #5691, each recorded on a PSP by the pspautotests recording it names. */
+static void test_ge_shape_inputs_match_psp_recordings(void) {
+    char msg[192];
+    reset_fixture();
+    sr_hle_init();
+
+    /* primitives/indices32: the low 16 bits of a 32-bit index count. */
+    gpc_vertex(0, 0xff00ff00u, 16.0f, 8.0f, 0.0f);
+    gpc_vertex(1, 0xff00ff00u, 32.0f, 8.0f, 0.0f);
+    gpc_vertex(2, 0xff00ff00u, 16.0f, 24.0f, 0.0f);
+    const uint32_t direct[] = {0x12000000u | GPC_THROUGH | GPC_VC};
+    const uint32_t indexed[] = {0x12000000u | GPC_THROUGH | GPC_VC | 0x1800u,
+                                0x02000000u | (GPC_IDX & 0x00ffffffu)};
+    const uint32_t want = GPC_DRAW(direct, GPC_TRI3);
+    for (uint32_t k = 0; k < 3u; k++) MEM_W32(GPC_IDX + k * 4u, (k + 1u) << 16 | k);
+    const uint32_t got = GPC_DRAW(indexed, GPC_TRI3);
+    snprintf(msg, sizeof msg, "32-bit indices use their low 16 bits: %u pixels, want %u", (unsigned)got,
+             (unsigned)want);
+    expect(want > 100u && got == want, msg);
+
+    /* vertices/texcoords: 8-bit texture coordinates of a 2D draw count in 1/128 of a texel. 16
+     * pixels over 0..255 show texels 0 and 1; as 16-bit whole texels, 0..16 shows all sixteen. */
+    for (uint32_t i = 0; i < 16u * 8u; i++) MEM_W32(GPC_TEX + i * 4u, 0xff000001u + i % 16u);
+    for (uint32_t bytes = 1; bytes <= 2u; bytes++) {
+        const uint32_t end = bytes == 1u ? 255u : 16u;
+        for (uint32_t k = 0; k < 2u; k++) {
+            const float pos[3] = {k ? 32.0f : 16.0f, k ? 12.0f : 8.0f, 0.0f};
+            MEM_W32(GPC_VTX + k * 20u, k ? end : 0u);
+            MEM_W32(GPC_VTX + k * 20u + 4u, 0xffffffffu);
+            memcpy(SR_HOST(GPC_VTX + k * 20u + 8u), pos, sizeof pos);
+        }
+        const uint32_t words[] = {
+            0x12000000u | GPC_THROUGH | GPC_VC | bytes, 0x1e000001u, 0xc0000000u, 0xc2000000u, 0xc3000003u,
+            0xa0000000u | (GPC_TEX & 0x00ffffffu), 0xa8080010u, 0xb8000304u, 0xc6000000u, 0xc7000101u,
+            0xc8000000u, 0xc9000103u, 0xcb000000u,
+        };
+        (void)GPC_DRAW(words, GPC_SPRITE);
+        uint32_t wrong = 0;
+        for (uint32_t x = 0; x < 16u; x++)
+            wrong += (MEM_R32(GPC_FB + (9u * 64u + 16u + x) * 4u) & 0x00ffffffu) != 1u + (bytes == 1u ? x / 8u : x);
+        snprintf(msg, sizeof msg, "%u-bit texture coordinates of a 2D sprite: %u of 16 pixels show another texel",
+                 (unsigned)bytes * 8u, (unsigned)wrong);
+        expect(wrong == 0u, msg);
+    }
+
+    /* clipping/guardband: with clipping on, a corner exactly on the near plane (z = -w) drops the
+     * triangle when it lies outside the 4096-pixel grid, as one in front of the plane does. */
+    static const struct { const char *what; float x, z; int drawn; } band[] = {
+        {"on the near plane, inside the grid", 1.0f, -1.0f, 1},
+        {"on the near plane, outside the grid", 64.5f, -1.0f, 0},
+        {"in front of the near plane, outside the grid", 64.5f, -0.5f, 0},
+    };
+    for (size_t i = 0; i < sizeof band / sizeof band[0]; i++) {
+        gpc_vertex(0, 0xff00ff00u, -0.5f, -0.5f, 0.0f);
+        gpc_vertex(1, 0xff00ff00u, band[i].x, -0.5f, band[i].z);
+        gpc_vertex(2, 0xff00ff00u, -0.5f, 0.5f, 0.0f);
+        const uint32_t words[] = {0x1c000001u};
+        const uint32_t lit = GPC_DRAW(words, GPC_TRI3);
+        snprintf(msg, sizeof msg, "a corner %s: %u pixels", band[i].what, (unsigned)lit);
+        expect((lit != 0u) == band[i].drawn, msg);
+    }
+
+    /* clipping/homogeneous: a corner with a w of 0.001 or less, in front of the near plane, is
+     * drawn where its projection lies. The model z becomes w here and clip z is 0. */
+    static const struct { const char *what; uint32_t prim; } shape[] = {
+        {"a triangle", GPC_TRI3}, {"a sprite", GPC_SPRITE}, {"a line", 0x04010002u}, {"a point", 0x04000001u},
+    };
+    static const float small[] = {0.001f, 0.0001f, 1e-6f};
+    uint32_t words[2 + 16] = {0x1c000001u, 0x3e000000u};
+    for (uint32_t i = 0; i < 16u; i++)
+        words[2u + i] = gpc_f24(0x3fu, i == 0u || i == 5u || i == 11u ? 1.0f : 0.0f);
+    for (size_t s = 0; s < sizeof shape / sizeof shape[0]; s++) {
+        uint32_t base = 0;
+        for (size_t i = 0; i <= sizeof small / sizeof small[0]; i++) {
+            const float w = i == 0 ? 1.0f : small[i - 1];
+            gpc_vertex(0, 0xff00ff00u, -0.5f * w, -0.5f * w, w);
+            gpc_vertex(1, 0xff00ff00u, 0.5f, 0.25f, 1.0f);
+            gpc_vertex(2, 0xff00ff00u, -0.5f, 0.5f, 1.0f);
+            const uint32_t lit = GPC_DRAW(words, shape[s].prim);
+            if (i == 0) base = lit;
+            snprintf(msg, sizeof msg, "%s with a corner of w %g lights %u pixels, with w 1 %u", shape[s].what,
+                     (double)w, (unsigned)lit, (unsigned)base);
+            expect(base != 0u && lit == base, msg);
+        }
+    }
+}
+
 /* sceGeUnsetCallback refuses an id outside its 16-entry table with 0x80000100, negative ids
  * included, before it touches the table, and clears an id inside it, registered or not, with
  * 0 (uofw f7b06231 src/kd/ge/ge.c sceGeUnsetCallback, UNMEASURED; PPSSPP's sceGeUnsetCallback
@@ -84712,6 +84799,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_alpha_only_clear_keeps_colour_under_dither();
     test_ge_depth_bounds_and_through_z_match_psp();
     test_ge_region_end_and_planes_match_psp();
+    test_ge_shape_inputs_match_psp_recordings();
     test_ge_mip_cells_software_contract();
     test_ge_mip_cells_match_psp();
     test_ge_clut_mip_cells_match_psp();

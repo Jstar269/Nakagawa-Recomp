@@ -59,6 +59,7 @@
 #include "ace.h"            /* the host twin's switch (#2050): Ace Mode and its launch line */
 
 #include <stdint.h>
+#include <float.h>
 #include <inttypes.h>
 #include <string.h>
 #include <limits.h>
@@ -1886,7 +1887,9 @@ static void read_pos(uint32_t addr, const VFmt *v, float *x, float *y, float *z)
     *x=ax; *y=ay; *z=az;
 }
 
-/* Read texcoords. Through-mode: absolute texel coordinates. Transform-mode: UNSIGNED u8
+/* Read texcoords. Through-mode: absolute texel coordinates, except that 8-bit ones count in
+ * 1/128 of a texel (#5691, recorded on a PSP by pspautotests tests/gpu/vertices/texcoords).
+ * Transform-mode: UNSIGNED u8
  * scaled by 1/128 and UNSIGNED u16 by 1/32768 (PPSSPP Step_TcU8ToFloat/Step_TcU16ToFloat).
  * Reading these as signed flips UVs >= half range (used for texture tiling: 1.0..2.0)
  * to small negatives, which sample the wrong texels. */
@@ -1905,13 +1908,8 @@ static void read_tc_one(uint32_t addr, const VFmt *v, float *u, float *tv) {
             *tv = (float)(uint16_t)vtx_r16(a+2) * (1.0f / 32768.0f);
         }
     } else {
-        if (v->through) {
-            *u  = (float)vtx_r8(a);
-            *tv = (float)vtx_r8(a+1);
-        } else {
-            *u  = (float)vtx_r8(a)  * (1.0f / 128.0f);
-            *tv = (float)vtx_r8(a+1) * (1.0f / 128.0f);
-        }
+        *u  = (float)vtx_r8(a)  * (1.0f / 128.0f);
+        *tv = (float)vtx_r8(a+1) * (1.0f / 128.0f);
     }
 }
 
@@ -3972,7 +3970,7 @@ static uint32_t index_value(uint32_t ibase, int idxfmt, int i) {
     switch (idxfmt) {
         case 1: return MEM_R8(ibase+(uint32_t)i);
         case 2: return MEM_R16(ibase+(uint32_t)i*2);
-        case 3: return MEM_R32(ibase+(uint32_t)i*4);
+        case 3: return MEM_R32(ibase+(uint32_t)i*4) & 0xFFFFu;   /* the low half counts (#5691) */
         default: return (uint32_t)i;
     }
 }
@@ -5664,7 +5662,8 @@ static void transform_model_vtx_clip(const ModelVtx *m, CVtx *o) {
         if (!(isfinite(sx) && isfinite(sy) && isfinite(sz))) o->nf = 1;
         const float SB = 4095.0f + 15.5f / 16.0f;
         if (ge.depth_clip) {
-            if (o->cz > -o->cw && (sx >= SB || sy >= SB || sx < 0.0f || sy < 0.0f)) o->oor = 1;
+            /* A corner exactly on the near plane counts as in front of it (#5691). */
+            if (o->cz >= -o->cw && (sx >= SB || sy >= SB || sx < 0.0f || sy < 0.0f)) o->oor = 1;
         } else {
             if (sx > SB || sy >= SB || sx < 0.0f || sy < 0.0f || sz < 0.0f || sz >= 65536.0f) o->oor = 1;
         }
@@ -5834,8 +5833,10 @@ static void transform_vtx_clip_cached(uint32_t vbase, uint32_t ibase, int idxfmt
     e->v = *o;
 }
 
-/* Smallest clip-space w kept by the near clipper. */
-#define NEAR_W 1e-3f
+/* A corner is projected when its clip-space w is above this. A PSP draws corners whose w is
+ * 0.001 or less when they lie in front of the near plane (#5691, recorded by pspautotests
+ * tests/gpu/clipping/homogeneous), so the bound is only the smallest w whose 1/w is finite. */
+#define NEAR_W FLT_MIN
 
 /* Perspective divide + viewport: clip-space vertex (cw > 0 required) -> screen vertex. */
 static void project_cvtx(const CVtx *c, Vtx *o) {
@@ -7477,8 +7478,7 @@ static void ge_scene_emit(int type, int count, const VFmt *vf, int idxfmt, uint3
         if (sr_inrange_n(ibase, rec.index_bytes)) {
             for (int i = 0; i < count; i++) {
                 uint32_t v = index_value(ibase, idxfmt, i);
-                /* Index 0xFFFFFFFF would need a span of 2^32; it saturates (ge_scene.h). */
-                if (v >= span) span = v == UINT32_MAX ? UINT32_MAX : v + 1u;
+                if (v >= span) span = v + 1u;
             }
         }
         rec.vertex_span = span;
