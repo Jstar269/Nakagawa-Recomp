@@ -22,6 +22,9 @@
 #if defined(_WIN32)
 #include <wchar.h>
 #include <windows.h>   /* the report path cells open UTF-8 paths as UTF-16 */
+#include <io.h>
+#else
+#include <unistd.h>    /* dup, dup2: capture_stderr */
 #endif
 
 static int s_fail;
@@ -35,6 +38,43 @@ static const char *const k_good =
     "v1;tier=enhanced;af=16;text=on;readout=off;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off";
 /* Forty characters, to build lines longer than ACE_SPEC_MAX. */
 #define ACE_TEST_X40 "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+
+/* What `run` prints to stderr, at most cap - 1 bytes of it; -1 when stderr could not be captured. */
+#if defined(_WIN32)
+#define dup _dup
+#define dup2 _dup2
+#define close _close
+#define fileno _fileno
+#endif
+static int capture_stderr(void (*run)(void), char *out, size_t cap) {
+    FILE *file = tmpfile();
+    out[0] = '\0';
+    if (!file) return -1;
+    fflush(stderr);
+    const int saved = dup(fileno(stderr));
+    const int moved = saved >= 0 && dup2(fileno(file), fileno(stderr)) >= 0;
+    if (moved) {
+        run();
+        fflush(stderr);
+        (void)dup2(saved, fileno(stderr));
+    }
+    if (saved >= 0) (void)close(saved);
+    rewind(file);
+    const size_t got = moved ? fread(out, 1, cap - 1u, file) : 0u;
+    out[got] = '\0';
+    (void)fclose(file);
+    return moved ? (int)got : -1;
+}
+
+/* The line of `text` that starts with `head`, copied to `line` without its end; 0 when none does. */
+static int find_line(const char *text, const char *head, char *line, size_t cap) {
+    for (const char *at = text; at && *at; at = strchr(at, '\n') ? strchr(at, '\n') + 1 : NULL) {
+        if (strncmp(at, head, strlen(head)) != 0) continue;
+        snprintf(line, cap, "%.*s", (int)strcspn(at, "\r\n"), at);
+        return 1;
+    }
+    return 0;
+}
 
 /* ---- C1: the launch line ------------------------------------------------------------------- */
 
@@ -876,6 +916,28 @@ static void test_finish_hook(void) {
     ace_feature_unavailable(ACE_FEATURE_CULL, "partial: finish");
 }
 
+/* The "ACE_MODE: on (...)" line alone names every part the run asked for, the optional keys with the
+ * values of the canonical line (#3667); a line without them reads as it always did. */
+static const char *s_stamp_spec;
+static void stamp_run(void) { (void)ace_init_spec(s_stamp_spec, NULL); }
+
+static void cell_primary_stamp_names_optional_keys(void) {
+    static char out[8192], line[1024];
+    s_stamp_spec = k_good;
+    CHECK(capture_stderr(stamp_run, out, sizeof(out)) > 0 && find_line(out, "ACE_MODE: on (", line, sizeof(line)) &&
+              strcmp(line, "ACE_MODE: on (tier=enhanced, af=16, text=on, readout=off, notice=on, wide=off, "
+                           "smooth=off, sas=off, tess=off, twin=off)") == 0,
+          "stamp: a line without optional keys keeps its words:\n%s", out);
+    s_stamp_spec = "v1;tier=ace;af=16;text=on;readout=off;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off;"
+                   "pad=late;stick=64;mips=on";
+    CHECK(capture_stderr(stamp_run, out, sizeof(out)) > 0 && find_line(out, "ACE_MODE: on (", line, sizeof(line)) &&
+              strcmp(line, "ACE_MODE: on (tier=ace, af=16, text=on, readout=off, notice=on, wide=off, smooth=off, "
+                           "sas=off, tess=off, twin=off, mips=on, stick=64, pad=late)") == 0,
+          "stamp: the optional keys are on the line:\n%s", out);
+    CHECK(strstr(out, "ACE_MODE: stick remap 64 (") && strstr(out, "ACE_MODE: pad late (") &&
+              strstr(out, "ACE_MODE: mips on ("), "stamp: each part still has its own line:\n%s", out);
+}
+
 static void cell_switch(void) {
     AceCounters n;
     CHECK(ace_init_spec(NULL, NULL) == 0 && g_ace_on == 0, "unset is off");
@@ -1689,15 +1751,20 @@ static void cell_stick_round_host(void) {
     }
 }
 
+/* A live sample the guest takes: the runtime counts it when the pad ring does (hle_input.c). */
+static void stick_sample(uint8_t *lx, uint8_t *ly, int host_counts) {
+    if (ace_stick_sample(lx, ly, host_counts)) ace_note_stick_sample();
+}
+
 /* The run's remap: off unless the line asked for it; it counts, confirms and reports. */
 static void cell_stick_run(void) {
     char json[ACE_REPORT_MAX];
     uint8_t lx = 160u, ly = 128u;
     CHECK(ace_init_spec("off", NULL) == 0, "an authentic run");
-    ace_stick_sample(&lx, &ly, 30);
+    stick_sample(&lx, &ly, 30);
     CHECK(lx == 160u && ly == 128u, "an authentic run leaves the stick as it is");
     CHECK(ace_init_spec(k_good, NULL) == 1 && ace_effective()->stick == 0, "an Enhanced run has no stick");
-    ace_stick_sample(&lx, &ly, 30);
+    stick_sample(&lx, &ly, 30);
     CHECK(lx == 160u && ly == 128u, "a run without stick leaves the stick as it is");
     CHECK(ace_report_json(json, sizeof(json)) > 0 && strstr(json, "\"stick\"") == NULL,
           "a run without stick reports none:\n%s", json);
@@ -1706,16 +1773,19 @@ static void cell_stick_run(void) {
                         "stick=64", NULL) == 1 && ace_effective()->stick == 64, "stick=64 turns the remap on");
     CHECK(strstr(ace_spec_text(), ";stick=64") != NULL, "the run's line carries the key (%s)", ace_spec_text());
     lx = 128u; ly = 128u;
-    ace_stick_sample(&lx, &ly, 30);
+    stick_sample(&lx, &ly, 30);
     CHECK(lx == 128u && ly == 128u, "rest is not remapped");
     CHECK(ace_report_json(json, sizeof(json)) > 0 &&
           strstr(json, "\"stick\": {\"counts\": 64, \"host_dead_zone\": 30, \"samples_remapped\": 0}") != NULL,
           "the report names the remap before any sample:\n%s", json);
     lx = (uint8_t)(128 + 31);
-    ace_stick_sample(&lx, &ly, 30);
+    CHECK(ace_stick_sample(&lx, &ly, 30) == 1 && ace_report_json(json, sizeof(json)) > 0 &&
+          strstr(json, "\"samples_remapped\": 0") != NULL, "a remapped sample no guest took is not counted:\n%s", json);
+    lx = (uint8_t)(128 + 31);
+    stick_sample(&lx, &ly, 30);
     CHECK(game_x(lx) == 64 && ly == 128u, "a live push just past the host's dead zone is the game's 64 (%u)", lx);
     lx = 255u;
-    ace_stick_sample(&lx, &ly, 30);
+    stick_sample(&lx, &ly, 30);
     CHECK(lx == 255u, "full throw stays full throw");
     CHECK(ace_report_json(json, sizeof(json)) > 0 && strstr(json, "\"samples_remapped\": 2") != NULL,
           "the report counts remapped samples:\n%s", json);
@@ -1728,7 +1798,7 @@ static void cell_stick_run(void) {
     CHECK(ace_init_spec("v1;tier=ace;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=off;"
                         "stick=64", NULL) == 1, "stick=64 again");
     lx = 128u; ly = 128u;
-    ace_stick_sample(&lx, &ly, 30);
+    stick_sample(&lx, &ly, 30);
     ace_finish();
     CHECK(ace_effective()->stick == 0 && ace_requested()->stick == 64 && ace_report_json(json, sizeof(json)) > 0 &&
           strstr(json, "\"stick\": \"did not run") != NULL, "an unused remap is unavailable:\n%s", json);
@@ -2386,6 +2456,36 @@ static void cell_readout_gpu_feed(void) {
     CHECK(c.gpu_wait_ns == 0, "with Enhanced off the wait is not counted: %llu", (unsigned long long)c.gpu_wait_ns);
 }
 
+/* A window the readout marks can be longer than a second when flips are late; the report gives the
+ * time it covered, not one second a window (#3667), to the nearest second. */
+static void cell_limited_seconds_cover_long_windows(void) {
+    static const struct { uint64_t window_ns, gpu_wait_ns; long long gpu, pc; const char *what; } want[] = {
+        { 3000000000ull, 3000000000ull, 3, 3, "one GPU LIMITED window of three seconds" },
+        { 3000000000ull, 0ull, 3, 6, "then one PC LIMITED window of three seconds" },
+        { 1400000000ull, 0ull, 3, 7, "then one of 1.4 seconds (7.4 in all)" },
+        { 1200000000ull, 1200000000ull, 4, 9, "then a GPU LIMITED one of 1.2 seconds (4.2 and 8.6)" },
+    };
+    char json[ACE_REPORT_MAX];
+    (void)ace_init_spec(k_good, NULL);
+    uint64_t ns = 1000000000ull;
+    uint32_t vc = 1u;
+    ace_note_display_vblank(1, 1);
+    ace_note_target_draw(0x0u);
+    (void)ace_flip(0x0u, 0x22000u, vc, ns);
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        for (int v = 0; v < 30; v++) ace_note_display_vblank(1, 1);   /* half a second of the display clock */
+        if (want[i].gpu_wait_ns) ace_note_gpu_wait(want[i].gpu_wait_ns);
+        ace_note_target_draw(0x0u);
+        ns += want[i].window_ns;
+        vc += 30u;
+        (void)ace_flip(0x0u, 0x22000u, vc, ns);
+        CHECK(ace_report_json(json, sizeof(json)) > 0 && report_count(json, "gpu_limited_seconds") == want[i].gpu &&
+                  report_count(json, "pc_limited_seconds") == want[i].pc,
+              "limited-seconds: %s: want %lld and %lld:\n%s", want[i].what, want[i].gpu, want[i].pc, json);
+    }
+    (void)ace_init_spec("off", NULL);
+}
+
 /* ---- the per-run report --------------------------------------------------------------------- */
 
 /* Fast forward (ENHANCEMENT_CONTRACT.md section 10.15) hides the readout
@@ -2656,6 +2756,21 @@ static void cell_report(const char *dir) {
           strstr(json, "\"frames\": {\"mask\": 41, \"overflow\": 2, \"depth\": 30, \"depth_unwritten\": 9, "
                        "\"depth_none\": 4, \"unshown\": 5}}"),
           "the report lacks smooth motion's input counts:\n%s", json);
+    /* The exit line alone carries every one of those counts (#3667), told apart by distinct values. */
+    static char out[8192], line[1024];
+    st.pairs = 101; st.pairs_mask = 102; st.pairs_depth = 103; st.depth_refused = 104;
+    st.boxes_kept = 105; st.boxes_merged = 106; st.boxes_large = 107; st.boxes_target = 108;
+    st.boxes_outside = 109; st.boxes_full = 110;
+    st.frames_mask = 111; st.frames_overflow = 112; st.frames_depth = 113; st.frames_depth_unwritten = 114;
+    st.frames_depth_none = 115; st.published_unshown = 116;
+    ace_smooth_aux_report(&st);
+    CHECK(capture_stderr(ace_finish, out, sizeof(out)) > 0 &&
+              find_line(out, "ACE_MODE: smooth inputs (", line, sizeof(line)), "no smooth inputs line:\n%s", out);
+    CHECK(strcmp(line, "ACE_MODE: smooth inputs (pairs 101: HUD mask 102, depth 103; depth copies refused 104; "
+                       "HUD boxes kept 105, merged 106, dropped 434: 107 large, 108 sampling a target, 109 off "
+                       "screen, 110 past the limit; frames with a mask 111, past the mask limit 112, with depth "
+                       "113, with unwritten depth 114, with no depth buffer 115; inputs not shown 116)") == 0,
+          "the exit line lacks one of smooth motion's counts: %s", line);
     /* A run without smooth motion reports none, whatever the renderer said. */
     (void)ace_init_spec(k_good, NULL);
     ace_smooth_aux_report(&st);
@@ -2722,6 +2837,31 @@ static size_t report_run_read(const char *path, char *back, size_t cap) {
     return got;
 }
 
+#if defined(_WIN32)
+/* SR_ACE_REPORT with an unpaired surrogate is no path. An Enhanced run, which would write there, says
+ * so; an Authentic one and a refused line write no report and say nothing about it (#3667). */
+static void init_from_env(void) { (void)ace_init_from_env(); }
+
+static void cell_authentic_ignores_invalid_report_path(void) {
+    static const wchar_t bad[] = { L'x', 0xD800, L'y', 0 };
+    static const struct { const wchar_t *spec; int said; } runs[] = {
+        { L"v1;af=16;text=on;readout=off;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off", 1 },
+        { L"off", 0 }, { L"", 0 }, { L"v1;nonsense=1", 0 },
+    };
+    static char out[8192];
+    for (size_t i = 0; i < sizeof(runs) / sizeof(runs[0]); i++) {
+        CHECK(_wputenv_s(L"SR_ACE", runs[i].spec) == 0 && SetEnvironmentVariableW(L"SR_ACE_REPORT", bad),
+              "invalid-report: the environment could not be set");
+        CHECK(capture_stderr(init_from_env, out, sizeof(out)) >= 0 &&
+                  (strstr(out, "SR_ACE_REPORT is not valid UTF-16") != NULL) == runs[i].said,
+              "invalid-report: run %u:\n%s", (unsigned)i, out);
+    }
+    (void)SetEnvironmentVariableW(L"SR_ACE_REPORT", NULL);
+    (void)_wputenv_s(L"SR_ACE", L"");
+    (void)ace_init_spec("off", NULL);
+}
+#endif
+
 /* The report's path: a user-data root under a profile whose name is outside the
  * ANSI code page is written whole, given directly or through SR_ACE_REPORT; a path longer than
  * the run keeps is refused, never cut short into another file's name. */
@@ -2750,6 +2890,7 @@ static void cell_report_paths(const char *dir) {
         remove_utf8(path);
         (void)_wputenv(L"SR_ACE_REPORT=");
         (void)_wputenv(L"SR_ACE=");
+        cell_authentic_ignores_invalid_report_path();
     } else {
         CHECK(0, "report-utf8: the environment could not be set");
     }
@@ -3422,6 +3563,7 @@ int main(int argc, char **argv) {
     cell_pad_plan();
     cell_pace();
     cell_switch();
+    cell_primary_stamp_names_optional_keys();
     cell_detector();
     cell_display_rate();
     cell_feed();
@@ -3429,6 +3571,7 @@ int main(int argc, char **argv) {
     cell_readout_clock_boundaries();
     cell_readout_gpu_limited();
     cell_readout_gpu_feed();
+    cell_limited_seconds_cover_long_windows();
     cell_readout_smooth();
     cell_motion();
     cell_fast_forward();

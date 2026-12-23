@@ -70180,6 +70180,13 @@ static void test_route_stick_reaches_the_guest_through_the_controller_sample(voi
  * guest's sceCtrlReadBufferPositive reads the remapped bytes. Without the key the guest reads the
  * window's bytes, and a route's stick and a digital-mode sample are never remapped. Driven
  * through the real vblank episode service and the real dispatch, as the route stick test is. */
+static long long ace_stick_remapped_count(void) {
+    static char json[16384];
+    long long n = -1;
+    const char *at = ace_report_json(json, sizeof(json)) ? strstr(json, "\"samples_remapped\": ") : NULL;
+    return at && sscanf(at, "\"samples_remapped\": %lld", &n) == 1 ? n : -1;
+}
+
 static void test_ace_stick_remap_reaches_the_guest_only_from_the_live_stick(void) {
     extern int s_ctrl_test_stick;
     extern int ace_init_spec(const char *spec, const char *report_path);
@@ -70224,6 +70231,7 @@ static void test_ace_stick_remap_reaches_the_guest_only_from_the_live_stick(void
     starve_batch(1u);
     r = route_stick_read(&cpu);
     expect(route_stick_is(r, 0u, 255u, 0u), "full throw is latched unchanged");
+    expect(ace_stick_remapped_count() == 3, "the three live samples off rest are counted as remapped");
 
     /* A route step that holds the stick hands the guest its own bytes, remap on or off. */
     s_test_gui_lx = (uint8_t)(128u + 31u);
@@ -70233,6 +70241,7 @@ static void test_ace_stick_remap_reaches_the_guest_only_from_the_live_stick(void
     starve_batch(1u);
     r = route_stick_read(&cpu);
     expect(route_stick_is(r, 0u, 159u, 128u), "a route's stick reaches the guest unremapped");
+    expect(ace_stick_remapped_count() == 3, "the live stick a route replaced is not counted as remapped");
     remove(RT_PATH);
     sr_route_reset();
 
@@ -70249,6 +70258,62 @@ static void test_ace_stick_remap_reaches_the_guest_only_from_the_live_stick(void
     s_test_gui_stick_dead_zone = 0;
     s_test_gui_lx = 128u;
     s_test_gui_ly = 128u;
+    s_ctrl_test_stick = test_stick;
+}
+
+/* A replay hands the guest its recorded bytes whatever the live stick does, so the report counts no
+ * remap and names the part as not run (#3667). A live stick is counted once per host sample, however
+ * many guest samples a sampling cycle makes of it. */
+static uint32_t ctrlc_call(uint32_t nid, uint32_t a0, uint32_t a1);
+static void test_ace_stick_telemetry_with_recorded_input(void) {
+    extern int s_ctrl_test_stick;
+    static const char stick_line[] =
+        "v1;tier=ace;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=off;stick=64";
+    static const uint8_t recorded[2] = {10u, 200u};
+    static char json[16384];
+    CpuState cpu;
+    const int test_stick = s_ctrl_test_stick;
+
+    reset_fixture();
+    sr_hle_init();
+    sr_route_reset();
+    ctrl_env("1", "", "", "");
+    sr_ctrl_test_reset_live_input();
+    sr_hle_test_ctrl_sampling_reset();
+    starve_reset();
+    route_stick_mode(&cpu, 1u);
+    ctrl_drain(&cpu);
+    s_ctrl_test_stick = 0;
+    s_test_gui_on = 1;
+    s_test_gui_stick_dead_zone = 30;
+    s_test_gui_lx = (uint8_t)(128u + 90u);
+    s_test_gui_ly = 128u;
+
+    expect(ace_init_spec(stick_line, NULL) == 1, "recorded stick: an Ace line with stick=64");
+    sr_replay_test_serve_pad(recorded);
+    sr_ctrl_sample();
+    expect(route_stick_is(route_stick_read(&cpu), 0u, 10u, 200u), "recorded stick: the guest reads the recorded bytes");
+    sr_replay_test_serve_pad(NULL);
+    expect(ace_stick_remapped_count() == 0, "recorded stick: the live stick it replaced is not counted as remapped");
+    ace_finish();
+    expect(ace_report_json(json, sizeof(json)) > 0 && strstr(json, "\"unavailable\": {\"stick\": \"did not run") != NULL,
+           "recorded stick: the report says the remap did not run");
+
+    expect(ace_init_spec(stick_line, NULL) == 1, "live stick under a sampling cycle: a new run");
+    expect(ctrlc_call(NID_SCE_CTRL_SET_SAMPLING_CYCLE, 5555u, 0u) == 0u, "live stick: a sampling cycle is set");
+    s_vtime_us += 100u;
+    sr_ctrl_sample();
+    expect(ace_stick_remapped_count() == 0, "live stick: a host sample no guest sample took yet is not counted");
+    s_vtime_us += 11110u;
+    expect(ctrlc_call(NID_SCE_CTRL_READ_BUFFER_POSITIVE, CTRL_OK_BUF, 64u) >= 2u && ace_stick_remapped_count() == 1,
+           "live stick: one host sample in two cycle samples is counted once");
+
+    (void)ace_init_spec("off", NULL);
+    sr_hle_test_ctrl_sampling_reset();
+    sr_hle_test_ctrl_ring_reset();
+    s_test_gui_on = 0;
+    s_test_gui_stick_dead_zone = 0;
+    s_test_gui_lx = 128u;
     s_ctrl_test_stick = test_stick;
 }
 
@@ -73050,6 +73115,12 @@ static void pad_setfb(uint32_t addr, uint32_t sync) {
     expect(sr_syscall(&cpu, 0x289d82feu) == 0u, "latency: SetFrameBuf accepts the frame");
 }
 
+/* A VBLANK sample whose host input was polled now. */
+static void pad_sample_now(void) {
+    s_test_gui_poll_ns = s_pad_host_ns;
+    sr_ctrl_sample();
+}
+
 static void test_pad_latency_charges_reads_to_new_frames(void) {
     static const uint32_t VRAM_A = 0x04000000u;
     static const uint32_t VRAM_B = 0x04044000u;
@@ -73060,6 +73131,7 @@ static void test_pad_latency_charges_reads_to_new_frames(void) {
     sr_ctrl_test_reset_live_input();
     expect(ace_init_spec(PAD_LATE_LINE, NULL) == 1, "latency: Ace is on");
     s_host_ns_fn = pad_host_clock;
+    s_test_gui_on = 1;                           /* a presenter that takes every frame */
     unsigned long long f0, w0, f, w;
     double mean0, mean;
 
@@ -73070,7 +73142,7 @@ static void test_pad_latency_charges_reads_to_new_frames(void) {
     /* An update reads one sample, then the frame shown is presented again, then the update's
      * new frame: only the new frame is measured, from that sample's poll. */
     s_pad_host_ns = 200u * PAD_MS;
-    sr_ctrl_sample();
+    pad_sample_now();
     s_pad_host_ns = 205u * PAD_MS;
     (void)ctrlc_call(NID_SCE_CTRL_READ_BUFFER_POSITIVE, CTRL_OK_BUF, 1u);
     s_pad_host_ns = 210u * PAD_MS;
@@ -73089,7 +73161,7 @@ static void test_pad_latency_charges_reads_to_new_frames(void) {
     s_pad_host_ns = 230u * PAD_MS;
     pad_setfb(VRAM_A, 1u);
     s_pad_host_ns = 232u * PAD_MS;
-    sr_ctrl_sample();
+    pad_sample_now();
     s_pad_host_ns = 235u * PAD_MS;
     (void)ctrlc_call(NID_CTRL_PEEK_LATCH, CTRL_OK_BUF, 0u);
     s_pad_host_ns = 240u * PAD_MS;
@@ -73107,6 +73179,75 @@ static void test_pad_latency_charges_reads_to_new_frames(void) {
     pad_setfb(VRAM_A, 0u);
     expect(pad_latency_counts(&f, &w, &mean) && f == f0 + 2u && w == w0 + 3u,
            "latency: a new frame with no read since the last measured one is not measured");
+    pad_late_teardown();
+}
+
+/* Only a present the presenter took is counted (#3667): one it refused is in neither count and keeps
+ * its read, for the present that first shows that frame or for the new frame that replaces it. A
+ * refresh of the frame shown, after the CPU changed its pixels, is a present with no read. */
+static void test_pad_latency_counts_only_accepted_presents(void) {
+    static const uint32_t VRAM_A = 0x04000000u;
+    static const uint32_t VRAM_B = 0x04088000u;
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_ctrl_sampling_reset();
+    sr_hle_test_ctrl_ring_reset();
+    sr_ctrl_test_reset_live_input();
+    expect(ace_init_spec(PAD_LATE_LINE, NULL) == 1, "latency (accepted): Ace is on");
+    s_host_ns_fn = pad_host_clock;
+    s_test_gui_on = 1;
+    unsigned long long f0, w0, f, w;
+    double mean0, mean;
+
+    s_pad_host_ns = 100u * PAD_MS;
+    pad_setfb(VRAM_A, 0u);
+    expect(pad_latency_counts(&f0, &w0, &mean0), "latency (accepted): the first present is in the report");
+
+    MEM_W32(VRAM_A, MEM_R32(VRAM_A) ^ 0x00ffffffu);
+    unsigned long presents = s_test_gui_present_calls;
+    sr_display_advance_vcount(1u);
+    sr_vblank_tick();
+    expect(s_test_gui_present_calls == presents + 1u && pad_latency_counts(&f, &w, &mean) && f == f0 && w == w0 + 1u,
+           "latency (accepted): a refresh of the changed frame is counted as a present with no read");
+    MEM_W32(VRAM_A, MEM_R32(VRAM_A) ^ 0x00ffffffu);
+    s_test_gui_refuse_once = 1;
+    sr_display_advance_vcount(1u);
+    sr_vblank_tick();
+    expect(s_test_gui_present_calls == presents + 2u && pad_latency_counts(&f, &w, &mean) && f == f0 && w == w0 + 1u,
+           "latency (accepted): a refused refresh is not counted");
+    sr_display_advance_vcount(1u);
+    sr_vblank_tick();   /* the refresh again, taken */
+    expect(pad_latency_counts(&f, &w, &mean) && f == f0 && w == w0 + 2u,
+           "latency (accepted): the refresh is counted once the presenter takes it");
+
+    /* A refused new frame, shown by a flip of the same buffer 10 ms on: measured then, from its own
+     * read and not from the read made in between. */
+    s_pad_host_ns = 200u * PAD_MS;
+    pad_sample_now();
+    (void)ctrlc_call(NID_SCE_CTRL_READ_BUFFER_POSITIVE, CTRL_OK_BUF, 1u);
+    s_pad_host_ns = 210u * PAD_MS;
+    s_test_gui_refuse_once = 1;
+    pad_setfb(VRAM_B, 0u);
+    expect(!s_test_gui_refuse_once && pad_latency_counts(&f, &w, &mean) && f == f0 && w == w0 + 2u,
+           "latency (accepted): a refused flip is neither measured nor counted");
+    s_pad_host_ns = 215u * PAD_MS;
+    pad_sample_now();
+    (void)ctrlc_call(NID_SCE_CTRL_READ_BUFFER_POSITIVE, CTRL_OK_BUF, 1u);
+    s_pad_host_ns = 220u * PAD_MS;
+    pad_setfb(VRAM_B, 0u);
+    expect(pad_latency_counts(&f, &w, &mean) && f == f0 + 1u && w == w0 + 2u &&
+               mean * (double)f - mean0 * (double)f0 > 19.95 && mean * (double)f - mean0 * (double)f0 < 20.05,
+           "latency (accepted): the refused frame is measured from its read when it is first shown");
+
+    /* A refused frame a newer one replaced: its read goes to the frame that is shown. */
+    s_pad_host_ns = 230u * PAD_MS;
+    s_test_gui_refuse_once = 1;
+    pad_setfb(VRAM_A, 0u);
+    s_pad_host_ns = 240u * PAD_MS;
+    pad_setfb(VRAM_B, 0u);
+    expect(pad_latency_counts(&f, &w, &mean) && f == f0 + 2u && w == w0 + 2u &&
+               mean * (double)f - mean0 * (double)f0 > 44.95 && mean * (double)f - mean0 * (double)f0 < 45.05,
+           "latency (accepted): a read outlives the refused frame and times the next one (20 + 25 ms)");
     pad_late_teardown();
 }
 
@@ -73596,7 +73737,7 @@ static void test_pad_late_through_the_boundary(void) {
      * no miss: the update is dropped (interrupted), and the plan's costs, back-off and margin stay
      * as they were. Fails if the wait is judged against the old deadline (late_held, a back-off of
      * ACE_PAD_BACKOFF_UPDATES and a larger margin) or its time is stored as a cost. */
-    for (int speed = 0; speed < 2; speed++) {
+    for (int speed = 0; speed < 3; speed++) {
         pad_late_fixture();
         const uint64_t t = s_pad_vblank_ns;
         TCB *u = pad_update_start();
@@ -73606,8 +73747,9 @@ static void test_pad_late_through_the_boundary(void) {
         memcpy(costs, p->cost, sizeof costs);
         const uint32_t ncost = p->ncost, next = p->next;
         const uint64_t margin = p->extra_margin_ns, measured = p->measured;
-        if (speed) s_ff_speed = SCHED_FAST_FORWARD_SPEED;   /* fast forward after the boundary */
+        if (speed) pace_set_speed(SCHED_FAST_FORWARD_SPEED);   /* fast forward after the boundary */
         else s_pause_count++;                               /* a pause opened and closed in the hold */
+        if (speed == 2) pace_set_speed(1u);                 /* and off again before the wait (#3667) */
         s_pad_host_ns = t + 12u * PAD_MS;
         vm_run(u);                                          /* the hold ends */
         s_cur = (int)(u - s_tcb);
@@ -73615,10 +73757,12 @@ static void test_pad_late_through_the_boundary(void) {
         sr_enhancement_update_waits();
         liveness_finish_waiter(u);
         s_ff_speed = 1u;
+        s_ff_host_anchor_ns = s_ff_pace_anchor_ns = 0u;
         expect(!p->open && p->interrupted == 1u && p->measured == measured && p->late_held == 0u &&
                    p->late_unheld == 0u && p->backoff == 0u && p->extra_margin_ns == margin &&
                    p->ncost == ncost && p->next == next && memcmp(costs, p->cost, sizeof costs) == 0,
-               speed ? "pad: an update whose wait follows a change of speed is dropped, not judged late"
+               speed == 2 ? "pad: an update with fast forward on and off again is dropped, not judged late"
+               : speed ? "pad: an update whose wait follows a change of speed is dropped, not judged late"
                      : "pad: an update whose wait follows a pause is dropped, not judged late");
         pad_late_teardown();
     }
@@ -73720,6 +73864,8 @@ static void test_pad_late_through_the_boundary(void) {
         const uint32_t m = ctrlc_call(NID_SCE_CTRL_READ_BUFFER_POSITIVE, CTRL_OK_BUF, 64u);
         expect(m == 1u && MEM_R8(CTRL_OK_BUF + 8u) == want_x && MEM_R8(CTRL_OK_BUF + 9u) == want_y,
                "pad: the VBLANK latch of that input holds the same stick bytes");
+        if (remap)
+            expect(ace_stick_remapped_count() == 2, "pad: the refreshed sample and the next latch are counted once each");
         s_test_gui_stick_dead_zone = 0;
         s_test_gui_lx = 128u;
         s_test_gui_ly = 128u;
@@ -74957,6 +75103,40 @@ static void test_ace_load_skip_wait_only_where_the_stock_call_blocks(void) {
     s_interrupts_enabled = 1;
     s_dispatch_enabled = 1;
     (void)ace_init_spec("off", NULL);
+    s_cur = -1;
+}
+
+/* An alarm handler runs with no current thread, so nothing can take the skip's 1 us delay: both
+ * skips step aside, and the stock call runs, with $v0 and the skip count as they were (#3667). */
+static int s_ace_alarm_skips[2];
+static uint32_t s_ace_alarm_v0;
+static void ace_skip_alarm_handler(CpuState *cpu) {
+    cpu->r[2] = 0x5au;
+    s_ace_alarm_skips[0] = nk_ace_load_skip_wait(cpu, "T", 0x08800000u);
+    s_ace_alarm_skips[1] = sr_enhancement_wait_skip(cpu, "T", 0x08800000u);
+    s_ace_alarm_v0 = cpu->r[2];
+    s_alm_calls++;
+    cpu->r[2] = 0u;   /* one shot */
+}
+
+static void test_ace_load_skip_declines_in_alarm(void) {
+    (void)alm_fixture();
+    sr_test_guest_fn_reset();
+    sr_test_register_guest_fn(ALM_HANDLER_ENTRY, ace_skip_alarm_handler);
+    expect(ace_init_spec("v1;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=off;"
+                         "tier=ace;load=fast", NULL) == 1, "ace load skip (alarm): load=fast is on");
+    s_ace_alarm_skips[0] = s_ace_alarm_skips[1] = -1;
+    s_ace_alarm_v0 = 0u;
+    s_vtime_us = 0u;
+    (void)alm_set(100u, ALM_HANDLER_ENTRY, 1u);
+    s_vtime_us = 100u;
+    scheduler_service_pending();
+    expect(s_alm_calls == 1u && s_ace_alarm_skips[0] == 0 && s_ace_alarm_skips[1] == 0,
+           "ace load skip (alarm): with no thread to delay, neither skip is taken");
+    expect(s_ace_alarm_v0 == 0x5au && ace_load_waits_skipped() == 0u,
+           "ace load skip (alarm): $v0 is left alone and nothing is counted");
+    (void)ace_init_spec("off", NULL);
+    sr_test_guest_fn_reset();
     s_cur = -1;
 }
 
@@ -84868,6 +85048,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_pad_vblank_deadline();
     test_pad_late_through_the_boundary();
     test_pad_latency_charges_reads_to_new_frames();
+    test_pad_latency_counts_only_accepted_presents();
     test_volatile_partition_allocator();
     test_late_prx_unload_keeps_module_owned_objects();
     test_guest_player_unload_leaves_no_threads_or_queues();
@@ -84880,6 +85061,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_wc_display_multi_count_signed();
     test_wc_display_getmode_and_start_cb();
     test_ace_load_skip_wait_only_where_the_stock_call_blocks();
+    test_ace_load_skip_declines_in_alarm();
     test_ace_load_skip_wait_lets_a_lower_priority_thread_run();
     test_ace_load_skip_wait_stops_once_it_paces_updates();
     test_psmf_rejected_stream_names_the_boundary();
@@ -84923,6 +85105,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_route_read_widths_hold_for_their_reads_on_a_starved_host();
     test_route_stick_reaches_the_guest_through_the_controller_sample();
     test_ace_stick_remap_reaches_the_guest_only_from_the_live_stick();
+    test_ace_stick_telemetry_with_recorded_input();
     test_route_recording_carries_the_stick_from_log_to_replay();
 
     check_coroutine_lifecycle();

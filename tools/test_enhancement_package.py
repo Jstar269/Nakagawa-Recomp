@@ -10048,6 +10048,7 @@ class TestVblankWaitTestFirst(_AcePartsFixture):
                 "}\n"
                 f"static void {callee.group(1)}(CpuState *s) {{ s->r[2] = 7u; waits++; advance(next_vblank); }}\n"
                 "int sched_wait_permitted(void) { return wait_permitted; }\n"
+                "int sched_is_intr_context(void) { return 0; }\n"
                 "/* Late pad sampling's wait hook; this harness runs no pad plan. */\n"
                 "void sr_enhancement_update_waits(void) {}\n"
                 "void sched_delay_current_dispatching(uint64_t usec) {\n"
@@ -10194,7 +10195,7 @@ SrGuestLaneHold sr_guest_lane_hold;
 SrTailTransfer sr_tail_transfer;
 int nk_enhancement_on(void) { return 1; }
 uint32_t nk_enhancement_updates;
-static uint32_t s_pad_update_uid, s_pad_update_speed, counter, s_vcount;
+static uint32_t s_pad_update_uid, s_pad_update_speed, s_pad_update_epoch, counter, s_vcount;
 static uint64_t s_pad_update_pauses, now, next_vblank = PERIOD_NS, last_hold;
 static unsigned calls, blocks, skips;
 static int s_dispatch_enabled = 1, s_interrupts_enabled = 1;
@@ -10207,6 +10208,7 @@ int sched_pause_pending(void) { return 0; }
 uint64_t sched_pause_count(void) { return 0; }
 int sched_fast_forward_on(void) { return 0; }
 uint32_t sched_fast_forward_speed(void) { return 1; }
+uint32_t sched_fast_forward_epoch(void) { return 0; }
 uint64_t sched_host_now_ns(void) { return now; }
 uint64_t sched_vblank_deadline_ns(void) { return next_vblank; }
 uint64_t sched_vblank_period_ns(void) { return PERIOD_NS; }
