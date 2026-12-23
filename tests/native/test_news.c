@@ -107,6 +107,20 @@ static void test_parse(void) {
         {"deep JSON", NEWS_FEED(NEWS_PREFIX ",\"extra\":[[[[[[[[[[[[[[[[[[[[0]]]]]]]]]]]]]]]]]]]]}"), NK_NEWS_INVALID},
         {"duplicate key", NEWS_FEED(NEWS_PREFIX ",\"title\":\"Other\"}"), NK_NEWS_INVALID},
         {"bad sixth item", NEWS_FEED(NEWS_ITEM "," NEWS_ITEM "," NEWS_ITEM "," NEWS_ITEM "," NEWS_ITEM ",{}"), NK_NEWS_INVALID},
+        /* #5061: a version past 64 bits is invalid, not a newer version. */
+        {"schema overflow", "{\"format\":\"nakagawa-news\",\"schema_version\":99999999999999999999,\"items\":[]}", NK_NEWS_INVALID},
+        {"schema negative overflow", "{\"format\":\"nakagawa-news\",\"schema_version\":-99999999999999999999,\"items\":[]}", NK_NEWS_INVALID},
+        /* #5061: invisible format characters, escaped and as raw UTF-8. */
+        {"escaped right-to-left override", NEWS_FEED("{\"date\":\"2026-12-18\",\"title\":\"Hello\\u202e\",\"text\":\"S\"}"), NK_NEWS_INVALID},
+        {"escaped left-to-right embedding", NEWS_FEED("{\"date\":\"2026-12-18\",\"title\":\"T\",\"text\":\"\\u202aS\"}"), NK_NEWS_INVALID},
+        {"escaped isolate", NEWS_FEED("{\"date\":\"2026-12-18\",\"title\":\"T\",\"text\":\"S\\u2066\"}"), NK_NEWS_INVALID},
+        {"escaped pop isolate", NEWS_FEED("{\"date\":\"2026-12-18\",\"title\":\"T\",\"text\":\"S\\u2069\"}"), NK_NEWS_INVALID},
+        {"escaped zero-width space", NEWS_FEED("{\"date\":\"2026-12-18\",\"title\":\"He\\u200bllo\",\"text\":\"S\"}"), NK_NEWS_INVALID},
+        {"escaped byte-order mark", NEWS_FEED("{\"date\":\"2026-12-18\",\"title\":\"\\ufeffHello\",\"text\":\"S\"}"), NK_NEWS_INVALID},
+        {"raw right-to-left override", NEWS_FEED("{\"date\":\"2026-12-18\",\"title\":\"Hello\xe2\x80\xae\",\"text\":\"S\"}"), NK_NEWS_INVALID},
+        {"raw first isolate", NEWS_FEED("{\"date\":\"2026-12-18\",\"title\":\"T\",\"text\":\"\xe2\x81\xa8S\"}"), NK_NEWS_INVALID},
+        {"raw zero-width space", NEWS_FEED("{\"date\":\"2026-12-18\",\"title\":\"He\xe2\x80\x8bllo\",\"text\":\"S\"}"), NK_NEWS_INVALID},
+        {"raw byte-order mark", NEWS_FEED("{\"date\":\"2026-12-18\",\"title\":\"T\",\"text\":\"\xef\xbb\xbfS\"}"), NK_NEWS_INVALID},
     };
     char padded[BODY_LIMIT + 1u];
     char error[128] = "";
@@ -123,6 +137,16 @@ static void test_parse(void) {
     const char embedded_nul[] = NEWS_FEED(NEWS_PREFIX ",\"extra\":\"before\0after\"}");
 
     REQUIRE(nk_news_parse(valid_feed, sizeof(valid_feed) - 1u, &out, error, sizeof(error)) == NK_NEWS_OK);
+    {
+        /* The neighbours of the refused characters stay: a hyphen (U+2010), an en dash (U+2013)
+           and superscript zero (U+2070), raw and escaped (#5061). */
+        static const char neighbours[] = NEWS_FEED(
+            "{\"date\":\"2026-12-18\",\"title\":\"A\xe2\x80\x90" "B\xe2\x80\x93" "C\",\"text\":\"x\xe2\x81\xb0 \\u2013 \\u2070\"}");
+        NkNewsFeed kept;
+        REQUIRE(nk_news_parse(neighbours, sizeof(neighbours) - 1u, &kept, error, sizeof(error)) ==
+                NK_NEWS_OK);
+        REQUIRE(kept.count == 1u);
+    }
     REQUIRE(out.count == 1u && strcmp(out.items[0].date, "2024-02-29") == 0);
     REQUIRE(strcmp(out.items[0].title, "Hello") == 0);
     REQUIRE(strcmp(out.items[0].text, "Project news.") == 0 && out.items[0].link[0] == '\0');

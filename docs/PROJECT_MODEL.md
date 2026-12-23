@@ -183,7 +183,11 @@ The project's operational rules are:
 - use game/platform names only to identify compatibility;
 - do not state that a root open-source license grants rights to third-party content;
 - require qualified review before public distribution of uncertain PGF, PGD/amctrl, generated, or
-  history-derived material;
+  history-derived material. The retired private PGD/amctrl backend stays excluded under this rule
+  ([`PUBLIC_SOURCE_PROFILE.md`](PUBLIC_SOURCE_PROFILE.md)). The disc PGD reader `src/rt/pgd.c` is not
+  such material: it is adapted from PPSSPP's GPL source with its origin recorded in
+  [`src/core/PROVENANCE.md`](../src/core/PROVENANCE.md), the maintainer admitted it as a public path on
+  2026-12-17, and every build includes it;
 - provide a private rights-holder reporting path and act promptly on substantiated concerns.
 
 See `NOTICE.md`, `SECURITY.md`, `docs/PUBLIC_SOURCE_PROFILE.md`, and

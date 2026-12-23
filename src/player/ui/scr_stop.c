@@ -2,7 +2,9 @@
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 
 /* Stop game: the same question quitting with a game running asks, in a flow
-   card. KEEP PLAYING holds focus first; STOP GAME is the danger button. */
+   card. KEEP PLAYING holds focus first; STOP GAME is the danger button. Below it,
+   the question Back asks at the library: leave full screen, quit or CANCEL; and
+   the question before a build from the Android inbox is added. */
 
 #include "player_ui_nk.h"
 #include "nk_ui_text.h"
@@ -52,4 +54,105 @@ PlayerUiAction player_ui_screen_stop(NkUi *ui, const PlayerUiStopModel *model) {
     }
     scr_flow_end(ui, "", prompts, 3u);
     return result;
+}
+
+PlayerUiAction player_ui_screen_leave(NkUi *ui, const PlayerUiLeaveModel *model) {
+    static const NkUiPromptItem prompts[] = {
+        {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(STOP_PROMPT_MOVE)},
+        {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(STOP_PROMPT_SELECT)},
+        {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(LEAVE_CANCEL)}
+    };
+    const NkUiTheme *theme;
+    PlayerUiAction result = action(PLAYER_UI_ACTION_NONE, 0u, PLAYER_UI_PRIMARY_NONE);
+    float inner;
+    if (ui == NULL || model == NULL) return result;
+    theme = nk_ui_theme(ui);
+    inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
+                       model->logical_height > 80.0f ? model->logical_height : 800.0f, 640.0f);
+    if (inner <= 0.0f) return result;
+    nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(LEAVE_QUESTION), NK_UI_TYPE_TITLE,
+                    theme->paper);
+    if (model->running_game != NULL) {
+        nk_ui_text_role(ui, FLOW_ID_LEAD, model->running_game, NK_UI_TYPE_BODY_S, theme->warning);
+    }
+    {
+        /* A larger text size can wrap the row onto a second one. */
+        const struct { NkUiId id; const char *label; uint32_t flags; PlayerUiActionKind kind; }
+        buttons[] = {
+            {PLAYER_UI_ID_LEAVE_CANCEL, NK_UI_STR(LEAVE_CANCEL), 0u, PLAYER_UI_ACTION_BACK},
+            {PLAYER_UI_ID_LEAVE_FULL_SCREEN, NK_UI_STR(LEAVE_FULL_SCREEN), 0u,
+             PLAYER_UI_ACTION_LEAVE_FULL_SCREEN},
+            {PLAYER_UI_ID_LEAVE_QUIT, NK_UI_STR(LEAVE_QUIT), NK_UI_BUTTON_DANGER,
+             PLAYER_UI_ACTION_QUIT}
+        };
+        NkUiFlowRow flow;
+        NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
+                                     NK_UI_SPACE_3);
+        row.padding_top = NK_UI_SPACE_1;
+        if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
+            for (size_t i = 0u; i < sizeof(buttons) / sizeof(buttons[0]); ++i) {
+                if (buttons[i].kind == PLAYER_UI_ACTION_LEAVE_FULL_SCREEN && !model->full_screen) {
+                    continue;
+                }
+                nk_ui_flow_item(ui, &flow,
+                                nk_ui_button_width(ui, buttons[i].label, buttons[i].flags));
+                if (nk_ui_button(ui, buttons[i].id, buttons[i].label, buttons[i].flags)) {
+                    result = action(buttons[i].kind, 0u, PLAYER_UI_PRIMARY_NONE);
+                }
+            }
+            nk_ui_flow_end(ui, &flow);
+        }
+    }
+    scr_flow_end(ui, "", prompts, 3u);
+    return result;
+}
+
+PlayerUiAction player_ui_screen_add_build(NkUi *ui, const PlayerUiAddBuildModel *model) {
+    static const NkUiPromptItem prompts[] = {
+        {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(STOP_PROMPT_MOVE)},
+        {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(STOP_PROMPT_SELECT)},
+        {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(ADD_BUILD_CANCEL)}
+    };
+    PlayerUiAction result = action(PLAYER_UI_ACTION_NONE, 0u, PLAYER_UI_PRIMARY_NONE);
+    float inner;
+    if (ui == NULL || model == NULL) return result;
+    inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
+                       model->logical_height > 80.0f ? model->logical_height : 800.0f, 640.0f);
+    if (inner <= 0.0f) return result;
+    nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(ADD_BUILD_QUESTION), NK_UI_TYPE_TITLE,
+                    nk_ui_theme(ui)->paper);
+    nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(ADD_BUILD_BODY), NK_UI_TYPE_BODY_S,
+                    nk_ui_theme(ui)->paper);
+    {
+        NkUiFlowRow flow;
+        NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
+                                     NK_UI_SPACE_3);
+        row.padding_top = NK_UI_SPACE_1;
+        if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
+            nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(ADD_BUILD_CANCEL), 0u));
+            if (nk_ui_button(ui, PLAYER_UI_ID_ADD_BUILD_CANCEL, NK_UI_STR(ADD_BUILD_CANCEL), 0u)) {
+                result = action(PLAYER_UI_ACTION_ADD_BUILD, 0u, PLAYER_UI_PRIMARY_NONE);
+                result.choice_index = 0;
+            }
+            nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(ADD_BUILD_ADD),
+                                                          NK_UI_BUTTON_NOT_DEFAULT));
+            if (nk_ui_button(ui, PLAYER_UI_ID_ADD_BUILD_ADD, NK_UI_STR(ADD_BUILD_ADD),
+                             NK_UI_BUTTON_NOT_DEFAULT)) {
+                result = action(PLAYER_UI_ACTION_ADD_BUILD, 0u, PLAYER_UI_PRIMARY_NONE);
+                result.choice_index = 1;
+            }
+            nk_ui_flow_end(ui, &flow);
+        }
+    }
+    scr_flow_end(ui, "", prompts, 3u);
+    return result;
+}
+
+/* Between the bars and not on the card: the bottom bar's prompts are buttons on a touch screen. */
+bool player_ui_beside_flow_card(const NkUi *ui, float x, float y) {
+    NkUiRect body, card;
+    if (ui == NULL || !nk_ui_element_rect(ui, FLOW_ID_BODY, &body) ||
+        !nk_ui_element_rect(ui, FLOW_ID_CARD, &card)) return false;
+    return x >= body.x && x < body.x + body.w && y >= body.y && y < body.y + body.h &&
+           !(x >= card.x && x < card.x + card.w && y >= card.y && y < card.y + card.h);
 }

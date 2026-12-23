@@ -41,9 +41,11 @@ bool nk_overlay_host_is_open(const NkOverlayHost *host);
 /* One input or window event (the presenter's input claim). Returns true when the
    image must be drawn again. The pad's Guide button is the presenter's, never the
    pages': it is not passed here. SDL_EVENT_RENDER_DEVICE_RESET is taken while the
-   pages are closed too: it drops the backend's textures (nk_ui_sdlr_reset). pad_in_use
-   is the game's pad in use once the presenter has seen the event (sdl3vk_pad_in_use), 0
-   for none: a pad that arrives open beside it does not take the prompts (#4981). */
+   pages are closed too: it drops the backend's textures (nk_ui_sdlr_reset). The game's
+   input takes a pad's arrival or loss first, so a pad counts as connected here when that
+   input has it open (#4981). pad_in_use is the game's pad in use by then
+   (sdl3vk_pad_in_use), 0 for none: a pad that arrives open beside it does not take the
+   prompts, and with none pressed since, its buttons are the ones named (#4982). */
 bool nk_overlay_host_event(NkOverlayHost *host, const union SDL_Event *event,
                            uint32_t pad_in_use);
 /* True when time alone needs a new frame: a held direction repeating, the frame
@@ -84,7 +86,9 @@ NkOverlayCanvas nk_overlay_canvas_for(int window_w, int window_h, float display_
    image nk_overlay_canvas_for picked for the window (canvas that image): the pages then choose
    their layout by the window's logical size, not by the image's, whose sides are rounded to
    whole pixels, so a page picks the layout it would in the window, on either side of a
-   breakpoint (#4621). The model's logical size is filled in here. Returns false when the
+   breakpoint (#4621). The renderer's target belongs to the host, which clears it on the first
+   frame, keeps it, and draws again only where a page changed (#5041): nothing else may draw on
+   it while it is bound. The model's logical size is filled in here. Returns false when the
    frame could not be drawn; *action is the person's choice this frame. */
 bool nk_overlay_host_draw(NkOverlayHost *host, struct SDL_Renderer *renderer,
                           float display_scale, float pixels_per_point,
@@ -114,7 +118,8 @@ void nk_overlay_fonts_destroy(NkOverlayFonts *fonts);
    and the memory count. */
 unsigned nk_overlay_font_sets_open(void);
 
-/* The controller family the controls page names buttons for. */
+/* The family of the pad the controls page names buttons for: the one the game has open,
+   which it selects by the launcher's rule, so both Controls pages name one pad (#5091). */
 NkUiPadFamily nk_overlay_host_pad_family(const NkOverlayHost *host);
 
 /* The page that is up (NK_OVERLAY_SCREEN_MENU while closed) and the VRAM viewer's window,

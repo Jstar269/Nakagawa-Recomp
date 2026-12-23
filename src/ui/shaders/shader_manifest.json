@@ -5,7 +5,7 @@
       "--target-env=vulkan1.1"
     ],
     "target_environment": "vulkan1.1",
-    "version": "shaderc v2026.4 v2026.4\nspirv-tools v2026.4 v2022.4-1347-gef96ed76\nglslang 11.1.0-1566-ge1b562a8\n\nTarget: SPIR-V 1.0"
+    "version": "shaderc v2026.5-rc1 v2026.4-24-ga990be0\nspirv-tools v2026.5 v2022.4-1469-gbae21b0e\nglslang 11.1.0-1690-gd1af4663\n\nTarget: SPIR-V 1.0"
   },
   "schema_version": 1,
   "shaders": [

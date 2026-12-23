@@ -2767,28 +2767,26 @@ int io_restore_truncated_gap(Fd *f) {
  * a full "disc0:/PSP_GAME/USRDIR/..." path. Returns the fd (>=1) on success or
  * -1 if the path is not in the extracted set (caller should fall through to the
  * real opener). The returned entry is owned by the immutable cache. */
-/* sceIoOpen with PSP_O_CREAT and without write access on the Memory Stick, where no hardware
- * cell says what the PSP answers (#1380): an existing file on fatms0:, PSP_O_APPEND, any other
- * extra flag, and on either device PSP_O_TRUNC on a missing file or PSP_O_EXCL on an existing
- * file or under a missing directory (on fatms0: PSP_O_TRUNC and PSP_O_EXCL always). Nothing is
- * opened, created or cut. */
+/* sceIoOpen with PSP_O_CREAT and without write access on the Memory Stick, in a combination no
+ * hardware cell measures (#2811): PSP_O_APPEND or PSP_O_TRUNC under a missing directory, or two of
+ * PSP_O_APPEND, PSP_O_TRUNC and PSP_O_EXCL together. Nothing is opened, created or cut. */
 static uint32_t io_open_read_only_create_boundary(const char *path) {
     static atomic_flag reported = ATOMIC_FLAG_INIT;
     if (!atomic_flag_test_and_set_explicit(&reported, memory_order_acq_rel))
         nk_guest_log(
                 "SEMANTIC_BOUNDARY: IO_OPEN_READ_ONLY_CREATE: sceIoOpen(%s) with PSP_O_CREAT and "
-                "without write access, in a case no PSP cell measures (an existing fatms0: file, "
-                "PSP_O_APPEND, PSP_O_TRUNC on a missing file, PSP_O_EXCL on an existing file or "
-                "under a missing directory), is not supported yet (0x80010086)\n", path);
+                "without write access, in a case no PSP cell measures (PSP_O_APPEND or "
+                "PSP_O_TRUNC under a missing directory, or two of PSP_O_APPEND, PSP_O_TRUNC and "
+                "PSP_O_EXCL together), is not supported yet (0x80010086)\n", path);
     return 0x80010086u;
 }
 
-/* sceIoOpen with PSP_O_TRUNC on a Memory Stick file, without write access (no PSP_O_CREAT)
- * or together with PSP_O_APPEND. No PSP cell measures either: #1892 measured PSP_O_TRUNC with
- * write access and without PSP_O_APPEND (the kept-bytes rule in io_truncate_keeping_bytes),
- * and the read-only PSP_O_CREAT | PSP_O_TRUNC cell (PSP-HLE-IO-SEEK-002) answers 0x80010016
- * without truncating. A plain host truncation would empty the file on disk, so nothing is
- * opened or cut. */
+/* sceIoOpen with PSP_O_TRUNC on a Memory Stick file, without write access (no PSP_O_CREAT) or
+ * together with PSP_O_APPEND, in a case no PSP cell measures. #1892 measured PSP_O_TRUNC with
+ * write access and without PSP_O_APPEND (the kept-bytes rule in io_truncate_keeping_bytes);
+ * PSP-HLE-IO-OPEN-001 measured PSP_O_RDONLY | PSP_O_TRUNC, and on ms0: PSP_O_RDWR | PSP_O_TRUNC |
+ * PSP_O_APPEND, on an existing file. A plain host truncation would empty the file on disk, so
+ * nothing is opened or cut. */
 static uint32_t io_open_trunc_boundary(const char *path) {
     static atomic_flag reported = ATOMIC_FLAG_INIT;
     if (!atomic_flag_test_and_set_explicit(&reported, memory_order_acq_rel))
@@ -2871,36 +2869,33 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
     int writing = (flags & 0x0002) != 0;        /* WRONLY or RDWR */
     int creating = (flags & 0x0200) != 0;
     int exclusive = creating && (flags & 0x0800) != 0;  /* CREAT | EXCL */
-    /* PSP_O_CREAT without write access on the Memory Stick (ms0: or fatms0:). Measured on ms0:
-     * only: PSP_O_RDONLY | PSP_O_CREAT on a missing file answers 0x80010016 and creates nothing
-     * (PSP-HLE-IO-SEEK-001; fatms0: follows it, unmeasured); the same flags open an existing
-     * file, PSP_O_TRUNC on an existing file answers 0x80010016 without truncating, and
-     * PSP_O_EXCL on a missing name in an existing directory answers 0x80010016 without creating
-     * it (PSP-HLE-IO-SEEK-002). Every other read-only create (the fatms0: variants,
-     * PSP_O_APPEND, PSP_O_TRUNC on a missing file, PSP_O_EXCL on an existing file or under a
-     * missing directory) stops at the named boundary. */
-    const int read_only_create = creating && !writing && strchr(path, ':') &&
-                                 sr_ms0_classify(path, NULL) == SR_MS0_OWNED;
-    const int read_only_create_ms0 = read_only_create &&
-                                     sr_vfs_strnicmp(path, "ms0:", 4u) == 0;
-    const int read_only_create_plain_ms0 = read_only_create_ms0 && flags == 0x0201u;
-    const int read_only_create_trunc_ms0 = read_only_create_ms0 && flags == 0x0601u;
-    const int read_only_create_exclusive_ms0 = read_only_create_ms0 && flags == 0x0a01u;
-    if (read_only_create) {
-        if (read_only_create_plain_ms0) {
-            creating = exclusive = 0;
-        } else if (read_only_create_trunc_ms0) {
-            /* Open read-only to inspect existence; never pass TRUNC to the host open. */
-            flags &= ~0x0400u;
-            creating = exclusive = 0;
-        } else if (read_only_create_exclusive_ms0) {
-            /* Open read-only to inspect existence; never pass EXCL/CREAT to the host open. */
-            flags &= ~0x0800u;
-            creating = exclusive = 0;
-        } else {
-            if (flags & 0x0D00u) return io_open_read_only_create_boundary(path);
-            creating = exclusive = 0;
-        }
+    /* Memory Stick opens (ms0: or fatms0:) a PSP answers without opening, creating or cutting
+     * anything, for these exact flags:
+     *  - PSP_O_RDONLY | PSP_O_CREAT with PSP_O_APPEND or PSP_O_TRUNC, on an existing or a missing
+     *    file, PSP_O_RDONLY | PSP_O_TRUNC on an existing file, and on ms0: PSP_O_RDWR |
+     *    PSP_O_TRUNC | PSP_O_APPEND on an existing file: 0x80010016;
+     *  - PSP_O_RDONLY | PSP_O_CREAT | PSP_O_EXCL: 0x80010011 on an existing file, 0x80010016 on a
+     *    missing name in an existing directory, 0x80010002 under a missing directory.
+     * Measured by PSP-HLE-IO-SEEK-002 and PSP-HLE-IO-OPEN-001. PSP_O_RDONLY | PSP_O_CREAT alone
+     * opens an existing file read-only and answers 0x80010016 for a missing one (both devices).
+     * Every other read-only create stops at the named boundary. */
+    const int memstick_device = sr_ms0_device_path(path);
+    const int read_only_create = creating && !writing && memstick_device;
+    enum { ANSWER_NONE, ANSWER_REFUSE, ANSWER_EXCLUSIVE } answer = ANSWER_NONE;
+    if (memstick_device) {
+        if (flags == 0x0301u || flags == 0x0601u || flags == 0x0401u ||
+            (flags == 0x0503u && sr_vfs_strnicmp(path, "ms0:", 4u) == 0))
+            answer = ANSWER_REFUSE;
+        else if (flags == 0x0a01u)
+            answer = ANSWER_EXCLUSIVE;
+    }
+    if (answer != ANSWER_NONE) {
+        /* Open read-only to inspect existence; no create, append or truncate reaches the host. */
+        flags = 0x0001u;
+        writing = creating = exclusive = 0;
+    } else if (read_only_create) {
+        if (flags & 0x0D00u) return io_open_read_only_create_boundary(path);
+        creating = exclusive = 0;
     }
 #ifndef _WIN32
     sr_cd_status open_status = SR_CD_NOT_FOUND;
@@ -2908,10 +2903,9 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
     uint32_t lba, size;
     /* The ISO lookup answers only names on a disc device (disc0:, umd0:, umd1:, umd:) or on
      * none, so an ms0: or fatms0: name is never a disc file. A Memory Stick open never consults
-     * the disc either: the read-only PSP_O_TRUNC and PSP_O_EXCL creates answer from the Memory
-     * Stick file alone (PSP-HLE-IO-SEEK-002), and a plain read never gets a same-named disc file
-     * in place of the Memory Stick file, or of the not-found answer for a missing one. */
-    const int memstick_device = strchr(path, ':') && sr_ms0_classify(path, NULL) == SR_MS0_OWNED;
+     * the disc either: the answers above come from the Memory Stick file alone, and a plain read
+     * never gets a same-named disc file in place of the Memory Stick file, or of the not-found
+     * answer for a missing one. */
     /* Only the Memory Stick reaches a host file. PSP_O_TRUNC that would cut an existing file
      * outside the measured kept-bytes rule stops before any host open. */
     if (memstick_device && (flags & 0x0400u) && !exclusive &&
@@ -2946,7 +2940,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
             exclusive_found = existing != NULL;
             if (existing) fclose(existing);
         }
-        if (!fp && !writing && !creating && !read_only_create && hp &&
+        if (!fp && !writing && !creating && !read_only_create && answer == ANSWER_NONE && hp &&
             ms0_try_legacy_flat_import(path, hp))
             fp = ms0_fopen_existence_utf8(hp, mode, existence);
 #else
@@ -2957,39 +2951,33 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
             fp = ms0_fopen_guest_utf8(path, L"w+b", MS0_OPEN_BY_MODE, &open_status);
         exclusive_found = !fp && exclusive && open_status == SR_CD_ALREADY_EXISTS;
 #ifndef SR_CD_BACKEND_3DS
-        if (!fp && !writing && !creating && !read_only_create &&
+        if (!fp && !writing && !creating && !read_only_create && answer == ANSWER_NONE &&
             open_status == SR_CD_NOT_FOUND && hp && ms0_try_legacy_flat_import(path, hp))
             fp = ms0_fopen_guest_utf8(path, mode, existence, &open_status);
 #endif
 #endif
-        /* io-edge-ms-rdonly-creat-excl measured a missing name in an existing directory only; a
-         * missing parent directory is not that cell and keeps the named boundary. */
-        int read_only_create_exclusive_missing = 0;
-        if (!fp && read_only_create_exclusive_ms0) {
+        if (answer != ANSWER_NONE) {
+            const int found = fp != NULL;
+            if (fp) fclose(fp);
 #ifdef _WIN32
-            read_only_create_exclusive_missing = hp && nk_platform_path_missing(hp) &&
-                                                 io_host_parent_dir_exists(hp);
+            const int missing = !found && hp && nk_platform_path_missing(hp);
 #else
-            read_only_create_exclusive_missing = open_status == SR_CD_NOT_FOUND && hp &&
-                                                 io_host_parent_dir_exists(hp);
+            const int missing = !found && hp && open_status == SR_CD_NOT_FOUND;
 #endif
+            const int parent_exists = missing && io_host_parent_dir_exists(hp);
+            free(hp);
+            memset(&s_fds[slot], 0, sizeof(s_fds[slot]));
+            if (answer == ANSWER_EXCLUSIVE) {
+                if (found) return io_open_exclusive_existing(path);
+                if (missing) return parent_exists ? 0x80010016u : 0x80010002u;
+                return io_open_read_only_create_boundary(path);
+            }
+            if (found || (read_only_create && parent_exists)) return 0x80010016u;
+            return read_only_create ? io_open_read_only_create_boundary(path)
+                                    : io_open_trunc_boundary(path);
         }
         free(hp);
         if (exclusive_found) return io_open_exclusive_existing(path);
-        if (fp && read_only_create_trunc_ms0) {
-            fclose(fp);
-            memset(&s_fds[slot], 0, sizeof(s_fds[slot]));
-            return 0x80010016u;
-        }
-        if (fp && read_only_create_exclusive_ms0) {
-            fclose(fp);
-            memset(&s_fds[slot], 0, sizeof(s_fds[slot]));
-            return io_open_read_only_create_boundary(path);
-        }
-        if (fp && read_only_create && !read_only_create_plain_ms0) {
-            fclose(fp);
-            return io_open_read_only_create_boundary(path);
-        }
         /* For ordinary writable files, count accepted bytes at fwrite. Keep
          * append and read-only streams on their existing policy. */
         const int write_counted = fp && (writing || creating) && !(flags & 0x0100u);
@@ -2999,12 +2987,6 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
             return 0x80010005u;
         }
         if (!fp) {
-            if (read_only_create_exclusive_ms0) {
-                if (read_only_create_exclusive_missing) return 0x80010016u;
-                return io_open_read_only_create_boundary(path);
-            }
-            if (read_only_create_trunc_ms0)
-                return io_open_read_only_create_boundary(path);
 #ifndef _WIN32
             if (sr_ms0_classify(path, NULL) == SR_MS0_OWNED &&
                 open_status != SR_CD_NOT_FOUND) {
@@ -3301,32 +3283,33 @@ int io_host_seek(FILE *host, uint32_t offset) {
     return fseeko(host, (off_t)offset, SEEK_SET);
 #endif
 }
+/* A host file opened through either Memory Stick name. fatms0: refuses a seek as ms0: does
+ * (PSP-HLE-IO-OPEN-001 io-seek-fat-*). Measured with a slash after the colon; a path without one
+ * names the same file and takes the same answer, which is inferred. */
+static int io_fd_on_memory_stick(const Fd *f) {
+    return f->host && sr_ms0_device_path(f->guest_path);
+}
 uint32_t io_seek_destination(const Fd *f, int64_t offset, uint32_t whence,
                                     const char *api, uint32_t *position, uint32_t *error_high) {
     static atomic_flag reported = ATOMIC_FLAG_INIT;
     int64_t base = whence == 1u ? (int64_t)f->off : whence == 2u ? (int64_t)f->size : 0;
     if (error_high) *error_high = 0xffffffffu;
-    if (f->flash0 && whence != 1u) {
-        /* A flash0: file (read-only) refuses a destination before the start or past the end
-         * with 0x80010016, position unchanged (PSP-HLE-IO-SEEK-001, on ltn0.pgf: SEEK_SET -1,
-         * size + 16, 0xFFFFFFFF and 0x100000000 and SEEK_END +16 and -(size + 1) through
-         * sceIoLseek; SEEK_SET -1 and size + 16 and both SEEK_END cells through sceIoLseek32).
-         * sceIoLseek's high word is 0xFFFFFFFF at -1 and size + 16, and 0 at 0xFFFFFFFF and
-         * 0x100000000 from SEEK_SET. The synchronous SEEK_CUR, high-word threshold and
-         * destinations beyond 0x100000000 on this file are measured by the separate sync rule in
-         * hle_io.c (PSP-HLE-IO-SEEK-002). This shared helper still serves the unmeasured async
-         * calls; async SEEK_CUR, the SEEK_END high-word band, and other flash0 files remain
-         * unmeasured. */
+    if (f->flash0) {
+        /* A flash0: file (read-only) refuses a destination before the start or past the end with
+         * 0x80010016 and keeps its position, from any whence and through sceIoLseek, sceIoLseek32
+         * and both asynchronous calls. The high word of the 64-bit answer is 0 exactly when the
+         * refused destination is 0x80000000 or more. Measured on ltn0.pgf (PSP-HLE-IO-SEEK-001
+         * and -002, asynchronous calls PSP-HLE-IO-OPEN-001); PSP-HLE-IO-OPEN-001 measured the
+         * same low words and position on ltn8.pgf, jpn0.pgf and kr0.pgf through sceIoLseek, and did
+         * not record their high words. Inferred, not measured: those three fonts' high words and
+         * other calls, and every other flash0: file. */
         if (offset < -base) return 0x80010016u;
         if (offset <= (int64_t)f->size - base) {
             *position = (uint32_t)(base + offset);
             return 0u;
         }
-        if (offset < (int64_t)UINT32_MAX - base) return 0x80010016u;
-        if (offset <= (int64_t)UINT32_MAX + 1 - base) {
-            if (error_high) *error_high = 0u;
-            return 0x80010016u;
-        }
+        if (error_high && offset >= (int64_t)0x80000000u - base) *error_high = 0u;
+        return 0x80010016u;
     }
     if (sr_vfs_strnicmp(f->guest_path, "disc0:", 6) == 0) {
         /* A UMD file's position stays inside [0, size]: a destination before the start or past
@@ -3337,12 +3320,12 @@ uint32_t io_seek_destination(const Fd *f, int64_t offset, uint32_t whence,
         return 0u;
     }
     if (offset < -base)   /* before the start: EINVAL on the Memory Stick (measured) */
-        return f->host && loadexec_ms0_path(f->guest_path) ? 0x80010016u : 0xffffffffu;
+        return io_fd_on_memory_stick(f) ? 0x80010016u : 0xffffffffu;
     if (offset <= (int64_t)UINT32_MAX - base) {
         *position = (uint32_t)(base + offset);
         return 0u;
     }
-    if (f->host && loadexec_ms0_path(f->guest_path)) return 0x80010016u;   /* EINVAL */
+    if (io_fd_on_memory_stick(f)) return 0x80010016u;   /* EINVAL */
     if (!atomic_flag_test_and_set_explicit(&reported, memory_order_acq_rel))
         fprintf(stderr,
                 "SEMANTIC_BOUNDARY: IO_LSEEK_OUT_OF_RANGE: %s to a destination beyond the "
@@ -3350,56 +3333,24 @@ uint32_t io_seek_destination(const Fd *f, int64_t offset, uint32_t whence,
     return 0x80010086u;
 }
 
-/* sceIoIoctl file commands on a regular ms0: Memory Stick file (PSP-HLE-IO-SEEK-001
- * io-seek-ms-ioctl-*): the PSP answered 0x80020325 and changed nothing for the seek 0x01010005
- * (SEEK_SET to before the start, inside, at the size and past the end alike) and for the queries
- * 0x01020003, 0x01020004, 0x01020006, 0x01020007 and 0x01030008, so the device refuses the
- * command whatever the offset or buffer size. That rule covers each command's measured call
- * form: the seek with its 16-byte input, a zero reserved word and SEEK_SET; a query with no input
- * and an output that holds the answer. Other forms of these commands (another whence, a short
- * buffer, an input for a query), none measured, stop at a named boundary; other commands keep
- * the plain-file switch. sceIoIoctlAsync hands the same command to the same driver, so its
- * completion takes the same rule; no asynchronous cell is measured, and the refusal is the only
- * answer the evidence supports. */
-enum { IO_MS_IOCTL_OTHER, IO_MS_IOCTL_REFUSED, IO_MS_IOCTL_BOUNDARY };
-static int io_ms0_file_ioctl_rule(const Fd *f, uint32_t cmd, uint32_t in, uint32_t inlen,
-                                  uint32_t out, uint32_t outlen) {
-    if (!f || !f->host || sr_vfs_strnicmp(f->guest_path, "ms0:", 4u) != 0)
-        return IO_MS_IOCTL_OTHER;
-    uint32_t answer = 0u;
+/* The UMD file driver's sceIoIoctl commands on a regular ms0: Memory Stick file: the PSP answered
+ * 0x80020325 and changed nothing for every one of these commands (PSP-HLE-IO-SEEK-001
+ * io-seek-ms-ioctl-*, PSP-HLE-IO-OPEN-001 io-ioctl-ms-*). 0x01010005, 0x01020004, 0x01020007 and
+ * 0x01030008 were measured in several forms, the others in one form each. Refusing every other form
+ * (whence, reserved word, buffers, an unreadable pointer) is inferred, not measured. sceIoIoctlAsync
+ * hands the same command to the same driver, so its completion takes the same rule, also inferred. The PGD commands (0x0410xxxx) answered the same on a file that is
+ * not a PGD, opened without the protected-file flag; they keep the switch below, because no cell
+ * measures them on a file opened with it. */
+static int io_ms0_file_ioctl_refused(const Fd *f, uint32_t cmd) {
+    if (!f || !f->host || sr_vfs_strnicmp(f->guest_path, "ms0:", 4u) != 0) return 0;
     switch (cmd) {
-    case 0x01010005:  /* seek: { u64 offset; u32 reserved; u32 whence } */
-        if (!in || inlen != 16u || out != 0u || outlen != 0u ||
-            !sr_guest_span_readable(in, 16u))
-            return IO_MS_IOCTL_BOUNDARY;
-        return MEM_R32(in + 8u) == 0u && MEM_R32(in + 12u) == 0u ? IO_MS_IOCTL_REFUSED
-                                                                   : IO_MS_IOCTL_BOUNDARY;
-    case 0x01020003:  /* sector size */
-    case 0x01020004:  /* current position */
-    case 0x01020006:  /* start sector */
-    case 0x01030008:  /* read four bytes, no input buffer */
-        answer = 4u;
-        break;
-    case 0x01020007:  /* file size, 64-bit */
-        answer = 8u;
-        break;
+    case 0x01010005: case 0x01020001: case 0x01020002: case 0x01020003: case 0x01020004:
+    case 0x01020006: case 0x01020007: case 0x01030008: case 0x01d20001: case 0x01f100a6:
+    case 0x01f30003:
+        return 1;
     default:
-        return IO_MS_IOCTL_OTHER;
+        return 0;
     }
-    if (in != 0u || inlen != 0u || out == 0u || outlen < answer ||
-        !sr_guest_span_writable(out, answer))
-        return IO_MS_IOCTL_BOUNDARY;
-    return IO_MS_IOCTL_REFUSED;
-}
-
-static uint32_t io_ms0_file_ioctl_boundary(uint32_t cmd, int asynchronous) {
-    static atomic_flag reported = ATOMIC_FLAG_INIT;
-    if (!atomic_flag_test_and_set_explicit(&reported, memory_order_acq_rel))
-        fprintf(stderr,
-                "SEMANTIC_BOUNDARY: IO_MS_FILE_IOCTL: %s(0x%08x) on a Memory Stick file, in a "
-                "form no PSP cell measures, is not supported yet (0x80010086)\n",
-                asynchronous ? "sceIoIoctlAsync" : "sceIoIoctl", cmd);
-    return 0x80010086u;
 }
 
 static uint32_t io_ioctl_args_mode(uint32_t fd, uint32_t cmd, uint32_t in, uint32_t inlen,
@@ -3411,7 +3362,8 @@ static uint32_t io_ioctl_args_mode(uint32_t fd, uint32_t cmd, uint32_t in, uint3
 static uint32_t pgd_setup_error(SrPgdError cause, int asynchronous) {
     static const char *const names[SR_PGD_ERROR_COUNT] = {
         "PGD_HEADER_INVALID", "PGD_MAC_MISMATCH", "PGD_KEY_WRONG", "PGD_TRUNCATED",
-        "PGD_CONTEXT_REQUIRED", "PGD_SETUP_UNAVAILABLE", "PGD_DISC_REQUIRED", "PGD_KEY_INVALID"
+        "PGD_CONTEXT_REQUIRED", "PGD_SETUP_UNAVAILABLE", "PGD_DISC_REQUIRED", "PGD_KEY_INVALID",
+        "EDATA_NOT_DATA", "EDATA_SOURCE_UNSUPPORTED"
     };
     static atomic_uint reported;
     const uint32_t error = 0x80510204u;
@@ -3419,6 +3371,31 @@ static uint32_t pgd_setup_error(SrPgdError cause, int asynchronous) {
     if (!(atomic_fetch_or_explicit(&reported, bit, memory_order_relaxed) & bit))
         fprintf(stderr, "SEMANTIC_BOUNDARY: %s: %s command 0x04100001 (0x%08x)\n",
                 names[cause], asynchronous ? "sceIoIoctlAsync" : "sceIoIoctl", error);
+    return error;
+}
+
+/* A setup that fails on a descriptor that already has a PGD view first drops that view, as
+ * PPSSPP's __IoIoctl frees the earlier one before it opens the new one (PPSSPP-derived, not
+ * PSP-measured): the member then reads as its plain bytes from offset 0, and the game gets the
+ * invalid-header error (SCE_ERROR_PGD_INVALID_HEADER, PPSSPP Core/HLE/ErrorCodes.h). A first
+ * setup that fails changes nothing. The dropped view is said once per run, by name in the log
+ * and on screen (#4939). */
+static uint32_t pgd_setup_failed(Fd *f, SrPgdError cause, int asynchronous) {
+    const uint32_t error = pgd_setup_error(cause, asynchronous);
+    if (!f->pgd) return error;
+    f->size = sr_pgd_member_size(f->pgd);
+    sr_pgd_free(f->pgd);
+    f->pgd = NULL;
+    f->off = 0;
+    static atomic_flag dropped = ATOMIC_FLAG_INIT;
+    if (!atomic_flag_test_and_set_explicit(&dropped, memory_order_relaxed)) {
+        fprintf(stderr, "SEMANTIC_BOUNDARY: PGD_RESETUP_FAILED: %s command 0x04100001 failed on a "
+                "file that was already open as protected; its earlier view is dropped and it "
+                "reads as plain bytes from offset 0 (0x%08x)\n",
+                asynchronous ? "sceIoIoctlAsync" : "sceIoIoctl", error);
+        gui_toast("Disc read error", "The game couldn't open a protected file on the disc. "
+                  "Details are in the log.");
+    }
     return error;
 }
 
@@ -3462,9 +3439,7 @@ static uint32_t io_ioctl_args_mode(uint32_t fd, uint32_t cmd, uint32_t in, uint3
     if (!hle_fd_is_file(fd)) return SCE_ERROR_KERNEL_BAD_FILE_DESCRIPTOR;
     Fd *f = &s_fds[fd];
     if (f->async.state == IO_ASYNC_PENDING) return SCE_ERROR_KERNEL_ASYNC_BUSY;
-    int ms_rule = io_ms0_file_ioctl_rule(f, cmd, in, inlen, out, outlen);
-    if (ms_rule == IO_MS_IOCTL_REFUSED) return 0x80020325u;
-    if (ms_rule == IO_MS_IOCTL_BOUNDARY) return io_ms0_file_ioctl_boundary(cmd, asynchronous);
+    if (io_ms0_file_ioctl_refused(f, cmd)) return 0x80020325u;
     if (data_io_log_on())
         fprintf(stderr, "Ioctl fd=%u cmd=0x%08x in=0x%08x/%u out=0x%08x/%u\n",
                 fd, cmd, in, inlen, out, outlen);
@@ -3538,23 +3513,23 @@ static uint32_t io_ioctl_args_mode(uint32_t fd, uint32_t cmd, uint32_t in, uint3
         return 0;
     case 0x04100001: { /* PGD protected-file setup */
         if (!in || inlen != 16u || !sr_guest_span_readable(in, 16u))
-            return pgd_setup_error(SR_PGD_KEY_INVALID, asynchronous);
+            return pgd_setup_failed(f, SR_PGD_KEY_INVALID, asynchronous);
         if (!sr_pgd_keys_available())
-            return pgd_setup_error(SR_PGD_SETUP_UNAVAILABLE, asynchronous);
+            return pgd_setup_failed(f, SR_PGD_SETUP_UNAVAILABLE, asynchronous);
         /* on_umd includes host replacements and archives for drive timing.
          * Only an actual ISO member can supply PGD ciphertext. */
         if (!f->on_umd || f->host || f->archive_vfs || f->enhancement_data ||
             f->flash0 || f->raw_umd || f->kind != FD_KIND_FILE)
-            return pgd_setup_error(SR_PGD_DISC_REQUIRED, asynchronous);
+            return pgd_setup_failed(f, SR_PGD_DISC_REQUIRED, asynchronous);
         uint8_t header[0x90], vkey[16];
         uint32_t size = f->pgd ? sr_pgd_member_size(f->pgd) : f->size;
         if (size < sizeof(header) || iso_read(f->lba, 0, header, sizeof(header)) != sizeof(header))
-            return pgd_setup_error(SR_PGD_TRUNCATED, asynchronous);
+            return pgd_setup_failed(f, SR_PGD_TRUNCATED, asynchronous);
         for (uint32_t i = 0; i < sizeof(vkey); i++) vkey[i] = (uint8_t)MEM_R8(in + i);
         SrPgdError error;
         SrPgd *p = sr_pgd_open(header, vkey, size, &error);
         nk_secure_zero(vkey, sizeof(vkey));
-        if (!p) return pgd_setup_error(error, asynchronous);
+        if (!p) return pgd_setup_failed(f, error, asynchronous);
         sr_pgd_free(f->pgd);
         f->pgd = p;
         f->size = sr_pgd_data_size(p);
@@ -3583,6 +3558,83 @@ static uint32_t io_ioctl_args_mode(uint32_t fd, uint32_t cmd, uint32_t in, uint3
         return 0x80010086;  /* SCE_KERNEL_ERROR_ERRNO_FUNCTION_NOT_SUPPORTED */
     }
     }
+}
+
+/* sceNpDrmEdataSetupKey's failures (#5124). Like a PGD setup failure, each reaches the guest as
+ * the invalid-header error, which PPSSPP's sceNpDrmEdataSetupKey passes on from the PGD ioctl
+ * (PPSSPP-derived, not PSP-measured), and is named once per cause. */
+static uint32_t edata_setup_error(SrPgdError cause) {
+    static const char *const names[SR_PGD_ERROR_COUNT] = {
+        "EDATA_HEADER_INVALID", "EDATA_MAC_MISMATCH", "EDATA_KEY_WRONG", "EDATA_TRUNCATED",
+        "EDATA_CONTEXT_REQUIRED", "EDATA_SETUP_UNAVAILABLE", "EDATA_DISC_REQUIRED",
+        "EDATA_KEY_INVALID", "EDATA_NOT_DATA", "EDATA_SOURCE_UNSUPPORTED"
+    };
+    static atomic_uint reported;
+    const uint32_t error = 0x80510204u;
+    unsigned bit = 1u << cause;
+    if (!(atomic_fetch_or_explicit(&reported, bit, memory_order_relaxed) & bit))
+        fprintf(stderr, "SEMANTIC_BOUNDARY: %s: sceNpDrmEdataSetupKey (0x%08x)\n",
+                names[cause], error);
+    return error;
+}
+
+/* sceNpDrmEdataSetupKey(fd) (#5124): a PSP-EDAT file the game opened is decrypted in memory, the
+ * way a disc PGD file is, and nothing decrypted is written. The file is a 0x90-byte "\0PSPEDAT"
+ * header and then a PGD whose version key comes from its own MAC_70, as PPSSPP's
+ * sceNpDrmEdataSetupKey opens it (the 0x04100002/0x04100001 ioctl pair with no key):
+ * PPSSPP-derived, not PSP-measured. From PPSSPP too: a file without the magic is left as it is
+ * and the call returns 0, and an EDAT needs the game to have set its licensee key first
+ * (0x80550901). Unlike PPSSPP, an EDAT that wraps no PGD stops by name instead of being read
+ * as plain bytes. The ciphertext comes only from the game's own disc member or a Memory Stick
+ * file opened read-only; console-bound PGD stops as EDATA_CONTEXT_REQUIRED. */
+uint32_t hle_io_edata_setup(uint32_t fd, int licensee_key_set) {
+    uint32_t raw_error = hle_io_raw_fd_boundary(fd, IO_RAW_BOUNDARY_IOCTL, "sceNpDrmEdataSetupKey");
+    if (raw_error != 0u) return raw_error;
+    if (!hle_fd_is_file(fd)) return SCE_ERROR_KERNEL_BAD_FILE_DESCRIPTOR;
+    Fd *f = &s_fds[fd];
+    if (f->kind != FD_KIND_FILE) return SCE_ERROR_KERNEL_BAD_FILE_DESCRIPTOR;
+    if (f->async.state == IO_ASYNC_PENDING) return SCE_ERROR_KERNEL_ASYNC_BUSY;
+    const int stored_bytes = !f->archive_vfs && !f->enhancement_data && !f->flash0 && !f->raw_umd;
+    const int disc_member = stored_bytes && f->on_umd && !f->host;
+    const int host_file = stored_bytes && f->host;
+    const int memory_stick = host_file && !f->on_umd && sr_ms0_device_path(f->guest_path);
+    /* Only a file stored as it is, on the disc or on the host, can be looked at; anything else
+     * (an archive member, rewritten enhancement data, the font device) is named rather than
+     * guessed to be plain. A host file served in place of a disc member is read for its magic,
+     * but it is not decrypted below. */
+    if (!disc_member && !host_file) return edata_setup_error(SR_PGD_EDATA_SOURCE);
+    /* The stored size, also when an earlier setup left the decrypted view on the descriptor. */
+    const uint32_t stored = f->pgd ? sr_pgd_member_size(f->pgd) : f->size;
+    uint8_t head[SR_EDATA_PROBE_BYTES];
+    if (stored < 8u) return 0u;
+    if (hle_io_pgd_read_at(f, 0u, head, 8u) != 8) return edata_setup_error(SR_PGD_TRUNCATED);
+    if (!sr_pgd_is_edata(head, 8u)) return 0u;
+    if (!licensee_key_set) {
+        static atomic_flag noted = ATOMIC_FLAG_INIT;
+        if (!atomic_flag_test_and_set_explicit(&noted, memory_order_relaxed))
+            fprintf(stderr, "SEMANTIC_BOUNDARY: EDATA_LICENSEE_KEY_UNSET: sceNpDrmEdataSetupKey "
+                            "before sceNpDrmSetLicenseeKey (0x80550901)\n");
+        return 0x80550901u;
+    }
+    if (!disc_member && (!memory_stick || f->writable))
+        return edata_setup_error(SR_PGD_EDATA_SOURCE);
+    if (!sr_pgd_keys_available()) return edata_setup_error(SR_PGD_SETUP_UNAVAILABLE);
+    if (stored < sizeof(head) ||
+        hle_io_pgd_read_at(f, 0u, head, (uint32_t)sizeof(head)) != (int)sizeof(head))
+        return edata_setup_error(SR_PGD_TRUNCATED);
+    SrPgdError error;
+    SrPgd *p = sr_pgd_open_edata(head, stored, NULL, &error);
+    nk_secure_zero(head, sizeof(head));
+    if (!p) return edata_setup_error(error);
+    sr_pgd_free(f->pgd);
+    f->pgd = p;
+    f->size = sr_pgd_data_size(p);
+    f->off = 0;
+    static atomic_flag announced = ATOMIC_FLAG_INIT;
+    if (!atomic_flag_test_and_set_explicit(&announced, memory_order_relaxed))
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: PSP-EDAT setup "
+                        "(sceNpDrmEdataSetupKey)\n");
+    return 0u;
 }
 
 #ifdef SR_HLE_THREAD_SELFTEST

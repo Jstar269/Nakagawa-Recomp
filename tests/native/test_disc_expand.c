@@ -1590,6 +1590,71 @@ static void test_chd_unknown_codec(void) {
     free(image.data);
 }
 
+/* #4886: a CHD refusal and a failed create end with what the player can do. Failing
+   before: they said what Nakagawa can't read, or that the file could not be made, and
+   stopped. */
+static void expect_refused_step(const char *label, const uint8_t *data, size_t len,
+                                const char *code, const char *step) {
+    char src[NATIVE_TEST_PATH_MAX];
+    char dst[NATIVE_TEST_PATH_MAX];
+    char name[64];
+    NkDiscExpandStatus status;
+    uint64_t bytes = 0;
+    snprintf(name, sizeof(name), "step-%s.img", label);
+    path_in(src, sizeof(src), name);
+    snprintf(name, sizeof(name), "step-%s.iso", label);
+    path_in(dst, sizeof(dst), name);
+    write_bytes(src, data, len);
+    CHECK(!nk_disc_expand_file(src, dst, NULL, &bytes, &status));
+    if (strcmp(status.code, code) != 0 || strstr(status.message, step) == NULL) {
+        fprintf(stderr, "%s: expected %s naming \"%s\", got %s: %s\n", label, code, step,
+                status.code, status.message);
+        CHECK(false);
+    }
+    printf("PASS refuse %s -> %s with a step\n", label, code);
+}
+
+static void test_refusals_name_a_step(void) {
+    Buf image = { NULL, 0, 0 };
+    char src[NATIVE_TEST_PATH_MAX];
+    char dst[NATIVE_TEST_PATH_MAX];
+    NkDiscExpandStatus status;
+    uint64_t bytes = 0;
+    /* A parent-linked image: a parent SHA-1 in the v5 header. */
+    build_chd(&image, g_iso, ISO_BYTES, CHD_MAP_UNCOMPRESSED, CHD_TAG('D', 'V', 'D', ' '));
+    memset(image.data + 104, 0x5A, 20u);
+    expect_refused_step("chd-parent", image.data, image.len, NK_DISC_CHD_UNSUPPORTED,
+                        "Add a complete CHD image or the game's .iso instead.");
+    /* A codec this libchdr lacks. */
+    build_chd(&image, g_iso, ISO_BYTES, CHD_MAP_COMPRESSED, CHD_TAG('D', 'V', 'D', ' '));
+    put_be32(image.data + 16, CHD_TAG('n', 'k', 'x', 'x'));
+    expect_refused_step("chd-codec", image.data, image.len, NK_DISC_CHD_UNSUPPORTED,
+                        "Add the game's .iso instead.");
+    /* A header version after the ones libchdr knows. */
+    build_chd(&image, g_iso, ISO_BYTES, CHD_MAP_UNCOMPRESSED, CHD_TAG('D', 'V', 'D', ' '));
+    put_be32(image.data + 12, 6u);
+    expect_refused_step("chd-version", image.data, image.len, NK_DISC_CHD_UNSUPPORTED,
+                        "format version Nakagawa can't read. Add the game's .iso instead.");
+    /* The expanded image can't be made: a folder stands where its partial file goes. */
+    build_chd(&image, g_iso, ISO_BYTES, CHD_MAP_UNCOMPRESSED, CHD_TAG('D', 'V', 'D', ' '));
+    path_in(src, sizeof(src), "step-create.chd");
+    path_in(dst, sizeof(dst), "step-create.iso.part");
+    write_bytes(src, image.data, image.len);
+    CHECK(nk_platform_mkdir_p(dst));
+    path_in(dst, sizeof(dst), "step-create.iso");
+    CHECK(!nk_disc_expand_file(src, dst, NULL, &bytes, &status));
+    if (strcmp(status.code, NK_DISC_WRITE_FAILED) != 0 ||
+        strstr(status.message, "Check that the drive has enough free space") == NULL) {
+        fprintf(stderr, "step-create: got %s: %s\n", status.code, status.message);
+        CHECK(false);
+    }
+    CHECK(nk_platform_path_missing(dst));
+    path_in(dst, sizeof(dst), "step-create.iso.part");
+    CHECK(nk_platform_remove_tree(dst, NULL));
+    free(image.data);
+    printf("PASS a failed create names a step\n");
+}
+
 /* Two different images of one disc ID (say a retail dump and a fan
    translation) keep two expansions: neither import replaces the other. The
    two files here have one write time, so what keeps them apart is their
@@ -1850,7 +1915,9 @@ typedef enum {
     MEDDLE_GROW,    /* append a byte */
     MEDDLE_REWRITE, /* write `bytes` (the same size) and give it the fixed write time again */
     MEDDLE_TOUCH,   /* write the same bytes again: only the write time changes */
-    MEDDLE_CANCEL   /* ask for a cancel from here on */
+    MEDDLE_CANCEL,  /* ask for a cancel from here on */
+    MEDDLE_SWAP,    /* rename the file `other` over `path` */
+    MEDDLE_RELINK   /* point the folder link `path` at the folder `other` instead */
 } MeddleKind;
 
 typedef struct {
@@ -1860,6 +1927,7 @@ typedef struct {
     uint64_t keep;
     const uint8_t *bytes;
     size_t len;
+    const char *other;
     bool acted;
     bool refused; /* Windows: the change could not be made, the import holds the file */
     bool cancel_when_refused;
@@ -1877,6 +1945,9 @@ static FILE *meddle_open(Meddle *m, const char *mode) {
     }
     return f;
 }
+
+static bool make_folder_link(const char *link_path, const char *target);
+static void remove_folder_link(const char *link_path);
 
 static void meddle_now(Meddle *m) {
     FILE *f;
@@ -1910,6 +1981,25 @@ static void meddle_now(Meddle *m) {
         break;
     case MEDDLE_CANCEL:
         m->cancel = true;
+        break;
+    case MEDDLE_SWAP:
+#if defined(_WIN32) || defined(_WIN64)
+        /* The import holds the file with deletes denied, so the replace fails. */
+        if (!MoveFileExA(m->other, m->path, MOVEFILE_REPLACE_EXISTING)) {
+            DWORD why = GetLastError();
+            assert(why == ERROR_ACCESS_DENIED || why == ERROR_SHARING_VIOLATION);
+            m->refused = true;
+            if (m->cancel_when_refused) m->cancel = true;
+        }
+#else
+        assert(rename(m->other, m->path) == 0);
+#endif
+        break;
+    case MEDDLE_RELINK:
+        /* The import holds the file the link led to, not the link: no host
+           refuses this. */
+        remove_folder_link(m->path);
+        assert(make_folder_link(m->path, m->other));
         break;
     }
 }
@@ -3334,6 +3424,14 @@ static bool make_folder_link(const char *link_path, const char *target) {
 #endif
 }
 
+static void remove_folder_link(const char *link_path) {
+#if defined(_WIN32) || defined(_WIN64)
+    assert(RemoveDirectoryA(link_path) != 0);
+#else
+    assert(unlink(link_path) == 0);
+#endif
+}
+
 static int g_link_legs_not_run;
 
 /* Review S1 of PR #2855: a link to a folder is not the folder. remove_empty_dir refuses it
@@ -3372,6 +3470,113 @@ static void test_remove_empty_dir_refuses_a_link(void) {
     printf("PASS a link to a folder is not removed as an empty folder\n");
 }
 
+/* #3909: a link on the input path is followed, as the file system opens it, and
+   the stamp is taken through it, so the file it leads to must stay the file
+   that is read. A stable folder link to an image adds that image. A link
+   pointed elsewhere while the image is read, at a copy with the same bytes and
+   write time, is refused by name and keeps nothing: only the stamp's volume,
+   file ID and change time tell the copy apart. A copy renamed over the path is
+   refused the same way where the rename can happen; on Windows the import's
+   hold refuses the rename itself. */
+static void test_import_through_a_link_or_a_swap(void) {
+    char dir_a[NATIVE_TEST_PATH_MAX];
+    char dir_b[NATIVE_TEST_PATH_MAX];
+    char image_a[NATIVE_TEST_PATH_MAX + 16];
+    char image_b[NATIVE_TEST_PATH_MAX + 16];
+    char link[NATIVE_TEST_PATH_MAX];
+    char source[NATIVE_TEST_PATH_MAX + 16];
+    char swapped[NATIVE_TEST_PATH_MAX];
+    char spare[NATIVE_TEST_PATH_MAX];
+    char root[NATIVE_TEST_PATH_MAX];
+    char identity[NK_DISC_IDENTITY_CHARS + 1];
+    char sep = nk_platform_path_separator();
+    Buf image = { NULL, 0, 0 };
+    NkDiscImport result;
+    NkDiscExpandStatus status;
+    Meddle meddle;
+    NkDiscExpandCallbacks meddling = { on_progress_meddle, on_cancel_meddle, &meddle };
+    bool ok;
+    int leg;
+    build_ciso(&image, "CISO", 1, 0, g_iso, ISO_BYTES, stored_kind);
+    path_in(dir_a, sizeof(dir_a), "linked-a");
+    path_in(dir_b, sizeof(dir_b), "linked-b");
+    CHECK(nk_platform_mkdir_p(dir_a) && nk_platform_mkdir_p(dir_b));
+    CHECK(snprintf(image_a, sizeof(image_a), "%s%cgame.cso", dir_a, sep) > 0);
+    CHECK(snprintf(image_b, sizeof(image_b), "%s%cgame.cso", dir_b, sep) > 0);
+    write_bytes(image_a, image.data, image.len);
+    write_bytes(image_b, image.data, image.len);
+    stamp_write_time(image_a);
+    stamp_write_time(image_b);
+    CHECK(nk_disc_file_identity(image_a, NULL, identity, NULL, &status));
+
+    path_in(link, sizeof(link), "linked");
+    if (!make_folder_link(link, dir_a)) {
+        printf("NOT_RUN: an import through a folder link: this host cannot make a folder link\n");
+        g_link_legs_not_run++;
+    } else {
+        CHECK(snprintf(source, sizeof(source), "%s%cgame.cso", link, sep) > 0);
+        /* A stable link: followed, and the image it leads to is added. */
+        path_in(root, sizeof(root), "linked-stable-root");
+        CHECK(nk_platform_mkdir_p(root));
+        CHECK(nk_disc_import(source, root, NULL, &result, &status));
+        CHECK(strcmp(result.identity, identity) == 0 && !result.reused);
+        CHECK(file_equals(result.iso_path, g_iso, ISO_BYTES));
+
+        /* Pointed at the copy while the identity is read (leg 0) and while the
+           image is expanded (leg 1). */
+        for (leg = 0; leg < 2; leg++) {
+            path_in(root, sizeof(root), leg ? "linked-expand-root" : "linked-identity-root");
+            CHECK(nk_platform_mkdir_p(root));
+            memset(&meddle, 0, sizeof(meddle));
+            meddle.path = link;
+            meddle.kind = MEDDLE_RELINK;
+            meddle.other = dir_b;
+            meddle.after = leg ? (uint64_t)image.len : 0u;
+            ok = nk_disc_import(source, root, &meddling, &result, &status);
+            if (!meddle.acted || ok || strcmp(status.code, NK_DISC_READ_FAILED) != 0 ||
+                strstr(status.message, "changed while Nakagawa was adding it") == NULL) {
+                fprintf(stderr, "link pointed elsewhere (leg %d): acted=%d ok=%d %s: %s\n", leg,
+                        (int)meddle.acted, (int)ok, status.code, status.message);
+                CHECK(false);
+            }
+            CHECK(nothing_recorded(root, identity));
+            remove_folder_link(link);
+            CHECK(make_folder_link(link, dir_a));
+        }
+        remove_folder_link(link);
+        printf("PASS a folder link on the input path is followed; one pointed elsewhere during "
+               "the read is refused\n");
+    }
+
+    /* A copy renamed over the path while the image is expanded. */
+    path_in(swapped, sizeof(swapped), "swapped.cso");
+    path_in(spare, sizeof(spare), "swapped-spare.cso");
+    write_bytes(swapped, image.data, image.len);
+    write_bytes(spare, image.data, image.len);
+    stamp_write_time(swapped);
+    stamp_write_time(spare);
+    path_in(root, sizeof(root), "swapped-root");
+    CHECK(nk_platform_mkdir_p(root));
+    memset(&meddle, 0, sizeof(meddle));
+    meddle.path = swapped;
+    meddle.kind = MEDDLE_SWAP;
+    meddle.other = spare;
+    meddle.after = (uint64_t)image.len;
+    meddle.cancel_when_refused = true;
+    ok = nk_disc_import(swapped, root, &meddling, &result, &status);
+    expect_meddle_refused("renamed over during the expansion", &meddle, ok, &status,
+                          NK_DISC_READ_FAILED);
+    CHECK(nothing_recorded(root, identity));
+    if (host_denies_writers()) {
+        CHECK(!nk_platform_path_missing(spare));
+    } else {
+        CHECK(strstr(status.message, "changed while Nakagawa was adding it") != NULL);
+        CHECK(nk_platform_path_missing(spare));
+    }
+    free(image.data);
+    printf("PASS a file renamed over the input during the read is refused\n");
+}
+
 int main(void) {
     char name[64];
     native_test_create_root("disc-expand");
@@ -3402,6 +3607,7 @@ int main(void) {
     test_chd_raw_sha1();
     test_chd_header_caps();
     test_chd_unknown_codec();
+    test_refusals_name_a_step();
     test_import_same_disc_id();
     test_import_full_content_identity();
     test_import_upgrades_sampled_record();
@@ -3429,6 +3635,7 @@ int main(void) {
 #endif
     test_remove_empty_dir();
     test_remove_empty_dir_refuses_a_link();
+    test_import_through_a_link_or_a_swap();
     if (g_link_legs_not_run > 0) {
         printf("SKIP test_disc_expand (exit 77): %d link leg(s) NOT_RUN because this host cannot "
                "make a folder link; every other check passed\n", g_link_legs_not_run);

@@ -400,9 +400,12 @@ class TestDivDivuEmission(unittest.TestCase):
         ("divu", 0x1B, 0xFFFFFF9C, 0x00000007, 0x24924916, 0x00000002),
     )
 
-    # Boundary derived from the interpreter's inclusive 0xffff rule. The PSP
-    # rows above independently anchor the two outcomes on either side.
+    # Both sides of divu's zero-divisor boundary, and div's signs around it, measured on a
+    # PSP-3000 (PSP-CPU-EDGES-001, #3915).
     THRESHOLD = (
+        ("div", 0x1A, 0x00000007, 0, 0xFFFFFFFF, 0x00000007),
+        ("div", 0x1A, 0xFFFFFFF9, 0, 0x00000001, 0xFFFFFFF9),
+        ("divu", 0x1B, 0x00000000, 0, 0x0000FFFF, 0x00000000),
         ("divu", 0x1B, 0x0000FFFF, 0, 0x0000FFFF, 0x0000FFFF),
         ("divu", 0x1B, 0x00010000, 0, 0xFFFFFFFF, 0x00010000),
     )

@@ -26,11 +26,11 @@ SHA-256 in `sysroot-inputs.json` (which also records each file's git blob ID).
 
 | Source | Revision | Used | Licence |
 | --- | --- | --- | --- |
-| [AOSP bionic](https://android.googlesource.com/platform/bionic) | `android-16.0.0_r4`, `f22516cbc67e81c13cf943ce02f01b8929a98726` | `libc/include`, `libc/kernel/uapi` (arm64 and generic), `libc/kernel/android/uapi`, the crt sources in `libc/arch-common/bionic`, and the libc, libm and libdl symbol files | BSD-style and Apache-2.0 (`libc/NOTICE`); the kernel uapi headers are GPL-2.0-only WITH Linux-syscall-note |
-| [AOSP system/logging](https://android.googlesource.com/platform/system/logging) | `android-16.0.0_r4`, `58dac317ea08b8f275ebd01ce864acab2de30b93` | `liblog/include/android/log.h`, `liblog/liblog.map.txt` | Apache-2.0 |
-| [AOSP frameworks/base](https://android.googlesource.com/platform/frameworks/base) | `android-16.0.0_r4`, `45034f0663f960d9ee5fb0a101a4732b71f6e2f4` | `native/android/libandroid.map.txt` | Apache-2.0 |
-| [AOSP frameworks/native](https://android.googlesource.com/platform/frameworks/native) | `android-16.0.0_r4`, `fcbde2bcff56ca1d7bec9cabf8bdca5e288bf103` | `vulkan/libvulkan/libvulkan.map.txt` | Apache-2.0 |
-| [Khronos Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) | `v1.4.363`, `6802bb4733b63ed5efd3adb308a6c885ef180ea1` | `include/vulkan/*.h`, `include/vk_video/*.h` | Apache-2.0 OR MIT |
+| [AOSP bionic](https://android.googlesource.com/platform/bionic) | `android-17.0.0_r2`, `1e1721d77f0129d8c097bc7a745c65cece499ae1` | `libc/include`, `libc/kernel/uapi` (arm64 and generic), `libc/kernel/android/uapi`, the crt sources in `libc/arch-common/bionic`, and the libc, libm and libdl symbol files | BSD-style and Apache-2.0 (`libc/NOTICE`); the kernel uapi headers are GPL-2.0-only WITH Linux-syscall-note |
+| [AOSP system/logging](https://android.googlesource.com/platform/system/logging) | `android-17.0.0_r2`, `c9c510f8657ae7a57295409d3c24301122c4105b` | `liblog/include/android/log.h`, `liblog/liblog.map.txt` | Apache-2.0 |
+| [AOSP frameworks/base](https://android.googlesource.com/platform/frameworks/base) | `android-17.0.0_r2`, `008444ab4b0b846a884dcbe6de97d8d5cd4e7451` | `native/android/libandroid.map.txt` | Apache-2.0 |
+| [AOSP frameworks/native](https://android.googlesource.com/platform/frameworks/native) | `android-17.0.0_r2`, `593e3052380a5890d9c5fcefcda1e7275f6a2c01` | `vulkan/libvulkan/libvulkan.map.txt` | Apache-2.0 |
+| [Khronos Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) | `v1.4.372`, `b32b336a4e540ca06c830c48deee337b6f5bca20` | `include/vulkan/*.h`, `include/vk_video/*.h` | Apache-2.0 OR MIT |
 | [SPDX license-list-data](https://github.com/spdx/license-list-data) | `v3.29.0`, `31ba1a50e5397e00a304dbadc76531740e89ee48` | `text/GPL-2.0-only.txt`, `text/Linux-syscall-note.txt` | the licence texts themselves |
 
 What the archive holds:
@@ -45,14 +45,16 @@ What the archive holds:
 - `NOTICES/`: bionic's `libc/NOTICE`, `libm/NOTICE` and `libdl/NOTICE`, each AOSP project's `NOTICE`, Vulkan-Headers'
   `LICENSE.md` and `LICENSES/`, and the GPL-2.0-only and Linux-syscall-note texts for the kernel headers.
 
-The stubs were checked against the NDK r30 stubs as an oracle, not copied from them: for arm64 they match in every
-exported name, symbol type and binding at each API level from 21 (libvulkan from 24) to 36.
+The project's package build targets API 29. The standalone sysroot builder requires API 23 or newer because the
+pinned Bionic drops availability annotations and CRT guards for APIs 21 and 22. The six generated API 29 arm64 stubs
+match NDK r30 in every exported symbol name, version, type and binding. The previous sysroot at `android-16.0.0_r4`
+matched the NDK r30 arm64 stubs in every exported name, type and binding from API 21 (libvulkan from 24) through API 36.
 
 ## Compiler, linker and runtimes
 
 | Source | Revision | Built | Licence |
 | --- | --- | --- | --- |
-| [LLVM](https://github.com/llvm/llvm-project) | `llvmorg-21.1.8`, release tarball `llvm-project-21.1.8.src.tar.xz`, SHA-256 `4633a23617fa31a3ea51242586ea7fb1da7140e426bd62fc164261fe036aa142` | clang and lld (AArch64 target only); compiler-rt builtins, libunwind, libc++abi and libc++, all static | Apache-2.0 WITH LLVM-exception |
+| [LLVM](https://github.com/llvm/llvm-project) | `llvmorg-23.1.8`, release tarball `llvm-project-23.1.8.src.tar.xz`, SHA-256 `3c29e3e3f31b01df916fabbbf3590bb1901e6e88f96daa1891f9722a33916433` | clang and lld (AArch64 target only); compiler-rt builtins, libunwind, libc++abi and libc++, all static | Apache-2.0 WITH LLVM-exception |
 
 `tools/android_toolchain.py` checks the tarball's SHA-256 and builds the same source three times. First it builds a
 host clang and lld with the build machine's C++ compiler (MSYS2 GCC on Windows). That host clang then builds the
@@ -102,12 +104,12 @@ settings. make is the toolchain's only GPL program. The APK itself carries `NOTI
 
 | Source | Revision | Used | Licence |
 | --- | --- | --- | --- |
-| [CPython](https://www.python.org/downloads/android/) | 3.15.2, the official release `python-3.15.2-aarch64-linux-android.tar.gz` from `https://www.python.org/ftp/python/3.15.2/`, SHA-256 `cfd4f0fdaff465ba62ebf3c3df2c8c410d0802fef3f98897082460df704cfef6` | `prefix/lib/libpython3.15.so` and the `lib*_python.so` libraries it bundles (OpenSSL 3.5.9 and SQLite 3.53.4), unchanged; the standard library `prefix/lib/python3.15` without `__pycache__`; the headers, to compile the launcher | PSF-2.0; OpenSSL Apache-2.0; SQLite public domain |
-| [CPython](https://github.com/python/cpython) | `v3.15.2`, `5e58eaad7c58df58dfa8ea549c87996e01dd1077` | `Doc/license.rst`, SHA-256 `0d4c04850f7320219853c3c9d20cf9d2c6916524030e147f220f2b96b5ae8aeb`: the licences of the software incorporated into CPython (expat, libffi, libmpdec, mimalloc, zlib and the rest) | the licence texts themselves |
-| [OpenSSL](https://github.com/openssl/openssl) | `openssl-3.5.9`, `45e844fa2a14ec92d146bd8f5778ac130b6625fb` | `LICENSE.txt`, SHA-256 `7d5450cb2d142651b8afa315b5f238efc805dad827d91ba367d8516bc9d49e7a` | Apache-2.0 |
+| [CPython](https://www.python.org/downloads/android/) | 3.15.3, the official release `python-3.15.3-aarch64-linux-android.tar.gz` from `https://www.python.org/ftp/python/3.15.3/`, SHA-256 `d15c5fd798d5e159754a75ac7a20af3915a6204f2afa49fbc82b49eb367dbdeb` | `prefix/lib/libpython3.15.so` and the `lib*_python.so` libraries it bundles (OpenSSL 3.5.10 and SQLite 3.53.4), unchanged; the standard library `prefix/lib/python3.15` without `__pycache__`; the headers, to compile the launcher | PSF-2.0; OpenSSL Apache-2.0; SQLite public domain |
+| [CPython](https://github.com/python/cpython) | `v3.15.3`, `3c3c05ec04b647b404a16fc93ec6ab8bd2e1e2d3` | `Doc/license.rst`, SHA-256 `0d4c04850f7320219853c3c9d20cf9d2c6916524030e147f220f2b96b5ae8aeb`: the licences of the software incorporated into CPython (expat, libffi, libmpdec, mimalloc, zlib and the rest) | the licence texts themselves |
+| [OpenSSL](https://github.com/openssl/openssl) | `openssl-3.5.10`, `938b2b47eb2a7c2d12fd0f23aa14b560249883ca` | `LICENSE.txt`, SHA-256 `7d5450cb2d142651b8afa315b5f238efc805dad827d91ba367d8516bc9d49e7a` | Apache-2.0 |
 | [bzip2](https://sourceware.org/git/bzip2.git) | `bzip2-1.0.8`, `6a8690fc8d26c815e798c588f796eabe9d684cf0` | `LICENSE`, SHA-256 `c6dbbf828498be844a89eaa3b84adbab3199e342eb5cb2ed2f0d4ba7ec0f38a3` (the `_bz2` module) | bzip2-1.0.6 |
 | [XZ Utils](https://github.com/tukaani-project/xz) | `v5.4.6`, `6e8732c5a317a349986a4078718f1d95b67072c5` | `COPYING`, SHA-256 `29a1e305b2e34eefe5d4602d00cde1d528b71c5d9f2eec5106972cf6ddb6f73f` (the `_lzma` module) | public domain (liblzma) |
-| [Zstandard](https://github.com/facebook/zstd) | `v1.5.7`, `f8745da6ff1ad1e7bab384bd1f9d742439278e99` | `LICENSE`, SHA-256 `7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8` (the `_zstd` module) | BSD-3-Clause |
+| [Zstandard](https://github.com/facebook/zstd) | `v1.6.0`, `916e8e70b33317d469a41ee837e47317807815c8` | `LICENSE`, SHA-256 `7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8` (the `_zstd` module) | BSD-3-Clause |
 
 The library versions are the ones the release's binaries report. `tools/android_toolchain.py` checks every SHA-256
 above, reads the release tarball without extracting it, and refuses one whose files are not where the release puts

@@ -57,6 +57,8 @@ def is_unmeasured(value: str) -> bool:
     return not any(ch.isalnum() for ch in key) or key in UNMEASURED_TOKENS
 EXPECTED_SOURCE = {"psp": "psp", "nakagawa": "nakagawa"}
 DMAC_SIZE_MATRIX_SIZES = (0xBFFF, 0xC000, 0xC001, 0xD000, 0xF000, 0xFFFF, 0x10000, 0x100000)
+# Single-size launches only (#303's 1 to 8 MiB safety plan); the full matrix keeps the sizes above.
+DMAC_SIZE_CELL_LARGE_SIZES = (0x200000, 0x400000, 0x800000)
 DMAC_SIZE_MATRIX_TRIALS = 3
 DMAC_SIZE_MATRIX_ALIGNMENT = 0x1000
 DMAC_SIZE_MATRIX_REDZONE = 0x1000
@@ -756,7 +758,7 @@ def validate_dmac_size_matrix_size(
 ) -> ParsedOutput:
     """Validate both API cells for one isolated matrix-size session."""
 
-    if requested_size not in DMAC_SIZE_MATRIX_SIZES:
+    if requested_size not in DMAC_SIZE_MATRIX_SIZES + DMAC_SIZE_CELL_LARGE_SIZES:
         raise ProtocolError(f"unsupported DMAC matrix size {requested_size:#x}")
     return _validate_dmac_size_matrix_sizes(text, (requested_size,), trials=trials)
 

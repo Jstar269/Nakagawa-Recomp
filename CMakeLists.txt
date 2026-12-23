@@ -361,7 +361,7 @@ add_executable(test_player_state
     # manifest failure) are compiled into this test's own copies of the five core files that
     # hold them, as the Makefile's PLAYER_STATE_TEST_BIN_CMD does. Their symbols resolve here
     # first, so the static nakagawa_core never contributes its seam-free copies of these five
-    # objects.
+    # objects. The platform file is added the same way below.
     src/core/nk_title_manifest.c
     src/core/nk_zip.c
     src/core/nk_launch.c
@@ -383,6 +383,17 @@ target_compile_definitions(test_player_state PRIVATE
 target_link_libraries(test_player_state PRIVATE nakagawa_core)
 if(WIN32)
     target_link_libraries(test_player_state PRIVATE winhttp bcrypt ws2_32)
+else()
+    # package_builder.c looks for the system's libcurl at run time (dlopen).
+    target_link_libraries(test_player_state PRIVATE ${CMAKE_DL_LIBS})
+endif()
+# The placeholder-program spawn guard (#4854) is a seam in the platform file, so this test
+# builds its own copy of that file too, as PLAYER_STATE_TEST_BIN_CMD does with
+# $(PLAYER_PLAT_SOURCES); the static nakagawa_core's seam-free copy is then never pulled in.
+if(WIN32)
+    target_sources(test_player_state PRIVATE src/core/nk_platform_win32.c)
+else()
+    target_sources(test_player_state PRIVATE src/core/nk_platform_posix.c)
 endif()
 add_test(NAME player_state_test COMMAND test_player_state)
 # The sample player state uses a source-relative fixture path, so this CTest
@@ -708,6 +719,15 @@ target_compile_definitions(test_package_builder PRIVATE
 )
 if(WIN32)
     target_link_libraries(test_package_builder PRIVATE winhttp bcrypt)
+else()
+    # package_builder.c looks for the system's libcurl at run time (dlopen).
+    target_link_libraries(test_package_builder PRIVATE ${CMAKE_DL_LIBS})
+endif()
+# The refused-stop case wraps kill (#4613), as the Makefile's PACKAGE_BUILDER_WRAP_KILL does;
+# MSVC's and Apple's linkers have no --wrap, so there the test prints a SKIP for that case.
+if(NOT MSVC AND NOT APPLE)
+    target_compile_definitions(test_package_builder PRIVATE NK_TEST_WRAP_KILL)
+    target_link_options(test_package_builder PRIVATE "-Wl,--wrap=kill")
 endif()
 # The test resolves the CLI relative to the working directory, so it must run
 # from the repository root (where tools/nk_cli.py lives), not from the build dir.
@@ -814,25 +834,66 @@ if(NK_UPDATE_KEY_DEFINITIONS)
 endif()
 if(WIN32)
     target_link_libraries(test_update_check PRIVATE winhttp bcrypt)
+else()
+    # package_builder.c looks for the system's libcurl at run time (dlopen).
+    target_link_libraries(test_update_check PRIVATE ${CMAKE_DL_LIBS})
 endif()
 add_test(NAME update_check_test COMMAND test_update_check)
 set_tests_properties(update_check_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(test_update_check PRIVATE NK_TEST_CURL_ORIGIN)
+    target_link_options(test_update_check PRIVATE
+        -Wl,--wrap=nk_platform_real_path -Wl,--wrap=dlopen)
+    foreach(origin IN ITEMS outside system)
+        add_test(NAME update_check_test_curl_origin_${origin}
+            COMMAND test_update_check --curl-origin ${origin})
+    endforeach()
+    # Match the release player's RUNPATH. A constructor makes any load of the
+    # synthetic sidecar fail immediately, before a request can leave the process.
+    set_target_properties(test_update_check PROPERTIES BUILD_RPATH "$ORIGIN")
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/update_check_curl_sidecar.c" [=[
+#include <stdio.h>
+#include <stdlib.h>
+__attribute__((constructor)) static void unexpected_curl_load(void) {
+    fputs("UPDATE_CHECK_TEST: executable-adjacent libcurl was loaded\n", stderr);
+    _Exit(86);
+}
+]=])
+    add_library(update_check_curl_sidecar MODULE "${CMAKE_CURRENT_BINARY_DIR}/update_check_curl_sidecar.c")
+    add_dependencies(test_update_check update_check_curl_sidecar)
+    foreach(curl_name IN ITEMS libcurl.so.4 libcurl-gnutls.so.4)
+        set(sidecar_dir "${CMAKE_CURRENT_BINARY_DIR}/update-check-sidecar/${curl_name}")
+        add_custom_command(TARGET test_update_check POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${sidecar_dir}"
+            COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:test_update_check>" "${sidecar_dir}/"
+            COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:update_check_curl_sidecar>" "${sidecar_dir}/${curl_name}"
+            VERBATIM)
+        add_test(NAME update_check_test_sidecar_${curl_name}
+            COMMAND "${sidecar_dir}/$<TARGET_FILE_NAME:test_update_check>" --refuse-local-curl)
+    endforeach()
+endif()
 
 # Opt-in cover art (#2632) on a fake transport and synthetic DAT/PNG inputs;
-# it never touches the internet.
+# it never touches the internet. Its route test decodes the installed cover with
+# the library page's own PNG decoder (src/ui/nk_ui_image.c).
 add_executable(test_cover_art
     tests/native/test_cover_art.c
     tests/native/native_test_isolation.c
     src/player/package_builder.c
     src/player/cover_art.c
+    src/ui/nk_ui_image.c
 )
 target_include_directories(test_cover_art PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/core
     ${CMAKE_CURRENT_SOURCE_DIR}/src/player
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/ui
 )
 target_link_libraries(test_cover_art PRIVATE nakagawa_core)
 if(WIN32)
     target_link_libraries(test_cover_art PRIVATE winhttp bcrypt ws2_32)
+else()
+    # package_builder.c looks for the system's libcurl at run time (dlopen).
+    target_link_libraries(test_cover_art PRIVATE ${CMAKE_DL_LIBS})
 endif()
 add_test(NAME cover_art_test COMMAND test_cover_art)
 set_tests_properties(cover_art_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
@@ -851,6 +912,8 @@ target_include_directories(test_news PRIVATE
 target_link_libraries(test_news PRIVATE nakagawa_core)
 if(WIN32)
     target_link_libraries(test_news PRIVATE winhttp bcrypt ws2_32)
+else()
+    target_link_libraries(test_news PRIVATE ${CMAKE_DL_LIBS})
 endif()
 add_test(NAME news_test COMMAND test_news)
 set_tests_properties(news_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
@@ -869,10 +932,14 @@ target_include_directories(test_adhoc_servers PRIVATE
 target_link_libraries(test_adhoc_servers PRIVATE nakagawa_core)
 if(WIN32)
     target_link_libraries(test_adhoc_servers PRIVATE winhttp bcrypt ws2_32)
+else()
+    # package_builder.c looks for the system's libcurl at run time (dlopen).
+    target_link_libraries(test_adhoc_servers PRIVATE ${CMAKE_DL_LIBS})
 endif()
 add_test(NAME adhoc_servers_test COMMAND test_adhoc_servers)
 
-# Download and local import use synthetic files and a fake transport.
+# Download and local import use synthetic files and a fake transport; the route test
+# (#4757) talks to a server of its own on 127.0.0.1 and never touches the internet.
 add_executable(test_cheat_db
     tests/native/test_cheat_db.c
     tests/native/native_test_isolation.c
@@ -885,7 +952,10 @@ target_include_directories(test_cheat_db PRIVATE
 )
 target_link_libraries(test_cheat_db PRIVATE nakagawa_core)
 if(WIN32)
-    target_link_libraries(test_cheat_db PRIVATE winhttp bcrypt)
+    target_link_libraries(test_cheat_db PRIVATE winhttp bcrypt ws2_32)
+else()
+    # package_builder.c looks for the system's libcurl at run time (dlopen).
+    target_link_libraries(test_cheat_db PRIVATE ${CMAKE_DL_LIBS})
 endif()
 add_test(NAME cheat_db_test COMMAND test_cheat_db)
 set_tests_properties(cheat_db_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
@@ -1167,7 +1237,8 @@ if(BUILD_PLAYER)
     if(WIN32)
         target_link_libraries(nakagawa_player PRIVATE winhttp bcrypt ws2_32)
     else()
-        target_link_libraries(nakagawa_player PRIVATE m)
+        # dl: package_builder.c looks for the system's libcurl at run time (dlopen).
+        target_link_libraries(nakagawa_player PRIVATE m ${CMAKE_DL_LIBS})
     endif()
 
     if(TARGET SDL3::SDL3)

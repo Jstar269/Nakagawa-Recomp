@@ -264,7 +264,6 @@ final class ToolchainArchive {
      * Returns the names it deleted.
      */
     static List<String> removeUnbundled(File app, String[] bundled) throws IOException {
-        // Arrays.asList, not List.of: List.of needs API 30 and the app runs from API 29.
         List<String> carried = Arrays.asList(bundled != null ? bundled : new String[0]);
         List<String> removed = new ArrayList<>();
         for (String folder : APK_ONLY_FOLDERS) {
