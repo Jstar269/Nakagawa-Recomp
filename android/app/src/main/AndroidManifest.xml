@@ -53,8 +53,8 @@
          user's saves, settings and imported discs.
          configChanges: Android restarts an activity for a change it does not list here, and a
          restart ends the game in it without a save (#5573): the font size, bold text, and the
-         display size or a display of another density (fontScale, fontWeightAdjustment, density)
-         are listed with SDL's own. -->
+         display size or a display of another density, touch screen or color mode (fontScale,
+         fontWeightAdjustment, density, touchscreen, colorMode) are listed with SDL's own. -->
     <application
         android:icon="@mipmap/ic_launcher"
         android:dataExtractionRules="@xml/data_extraction_rules"
@@ -80,7 +80,7 @@
             android:label="@string/launcher_label"
             android:exported="true"
             android:launchMode="singleTop"
-            android:configChanges="layoutDirection|locale|density|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
+            android:configChanges="layoutDirection|locale|density|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|touchscreen|colorMode"
             android:preferMinimalPostProcessing="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -98,7 +98,7 @@
             android:exported="false"
             android:launchMode="singleTask"
             android:screenOrientation="sensorLandscape"
-            android:configChanges="layoutDirection|locale|density|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
+            android:configChanges="layoutDirection|locale|density|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|touchscreen|colorMode"
             android:preferMinimalPostProcessing="true" />
 
         <!-- Keeps a package build going while the screen is off (BuildService, #5103). In the

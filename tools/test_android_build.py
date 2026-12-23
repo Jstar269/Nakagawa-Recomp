@@ -1256,7 +1256,7 @@ class AndroidAppContractTests(unittest.TestCase):
     def test_no_font_or_display_setting_restarts_an_activity(self) -> None:
         """#5573: Android restarts an activity for a configuration change its manifest entry does
         not list. A font size, bold text or display size change, or a display of another density,
-        did so, and the running game was told to quit. No source set may take one away."""
+        touch screen or color mode, did so, and the running game was told to quit. No source set may take one away."""
         found = 0
         for manifest in sorted(ANDROID.glob("app/src/*/AndroidManifest.xml")):
             for activity in ET.parse(manifest).getroot().iter("activity"):
@@ -1266,7 +1266,8 @@ class AndroidAppContractTests(unittest.TestCase):
                 found += 1
                 with self.subTest(manifest=manifest.parent.name, activity=activity.get(ANDROID_NS + "name")):
                     self.assertLessEqual({"density", "fontScale", "fontWeightAdjustment", "orientation",
-                                          "screenLayout", "screenSize", "smallestScreenSize"},
+                                          "screenLayout", "screenSize", "smallestScreenSize", "touchscreen",
+                                          "colorMode"},
                                          set((handled or "").split("|")))
         self.assertEqual(found, 2, "the launcher's activity and the title's")
 

@@ -1036,7 +1036,10 @@ needs route B.
 - **Font and display size** while the demo runs: `adb shell wm density 400`, then
   `adb shell wm density reset`, and `adb shell settings put system font_scale 1.3`, then `1.0`. The
   demo keeps running at its place through each change (#5573). No device has run this yet.
-- The same rotate, fold, background, and font and display size steps on the launcher.
+- **External display**, on a device that can show an app on one: move the running demo to it and
+  back. The demo keeps running at its place. No device has run this yet.
+- The same rotate, fold, background, and font and display size steps on the launcher. After each
+  size change its text and buttons take the new size.
 - **Name entry.** In a game's text entry (the PSP's own keyboard, such as a new game's name), the
   system keyboard opens. Type a name, then press the system keyboard's Enter or Done: the entry
   should finish with that name, as OK does. A keyboard plugged in keeps Enter for typing the
