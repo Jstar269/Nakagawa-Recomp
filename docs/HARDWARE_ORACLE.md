@@ -1827,6 +1827,29 @@ One console is one data point; see §11. Nothing here closes issue #70
     pixel, counted from the viewport's centre and cut off towards it. At the centre of each pixel along the line the
     row is the one that the line's value lies in. That gives every pixel of all 33 lines, 58 to 3760 pixels long;
     rounding the ends to the nearest or to the lower sixteenth does not. The viewport centres were 2048 and 3832.
+- **PSP-3000 run of `ge-corner-grid` (2026-12-23 UTC)**: the same PSP-3000 and setup as the two entries around this one,
+  XMB context, case 217 in `tests/fixtures/psp_oracle/probe_ge_sample.c`, one launch on boot 367 at `c004b7cc8`
+  (`ge_corner_grid.prx` sha256 `8ebb2c2c382a0227e770c16febc3b4351319f3bc70a09b14f067bbc3535d4c09`): 145 records and
+  the done record, all PASS, acceptance-eligible with 0 blockers.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-23) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-FAMILY-003` | all 24 cells (`sn-*`) | `vram-restore`; right and bottom edges; sprites with a negative scale or another centre; w other than 1 | MEASURED: 145 records and the done record, all PASS |
+
+  Each cell draws 16 rectangles whose left or top edge passes a pixel's centre in steps of 1/64 pixel. What it
+  establishes:
+  - *Triangles in through mode.* A corner is rounded down to a sixteenth of a pixel.
+  - *Triangles in transform mode.* The position times the viewport's scale is first cut off, towards the viewport's
+    centre, at the last of the 16 significant bits of the larger operand of the addition; the sum is then rounded down
+    to a sixteenth. With the centre at 2048 or 3000 that last bit is a sixteenth, so a corner left of or above the
+    centre moves towards it. With the centre at 1000 it is 1/64, and only the rounding down shows. A negative scale
+    changes nothing.
+  - *Sprites.* The top edge follows the same rules. The left edge lights its first pixel until it is two sixteenths
+    past that pixel's centre, in both modes: one sixteenth further than a triangle's.
+
+  Runtime comparison: the renderers round to `floor(16 x + 0.375)`, taken from PPSSPP, for every corner. That is none of
+  these rules. `e-tri3` of PSP-GE-RASTER-001 only tells it from `floor(16 x + 0.5)`. No change is made with this record.
+
 - **PSP-3000 runs of `ge-family` (2026-12-23 UTC)**: one PSP-3000, XMB context, system software 6.61
   (operator-declared; PSPLink `pspver` reports 6.6.0), PSPLink v3.2.1, custom firmware ARK-5 5.2.0
   (operator-declared), case 210 in `tests/fixtures/psp_oracle/probe_ge_sample.c`, each launch on a fresh boot after a
@@ -4634,7 +4657,7 @@ not expected PSP values.
 | `hle-io-seek-edges` | `PSP-HLE-IO-SEEK-002` | `MEASURED` (2026-11-11, PSP-3000, boot 192, `1a5157e37`; 24 records) | #1380: flash0 SEEK_CUR and past-0x100000000 seeks, and Memory Stick open-flag and async-write cells on a probe-owned file. |
 | `hle-io-open-cells` | `PSP-HLE-IO-OPEN-001` | `MEASURED` (2026-12-22, PSP-3000, boots 335, 337 and 339, `f9cb9ff68` and `cd8d0a20f`; 83 records, three runs with the same results) | #2811: `ms0:` and `fatms0:` open flags, seeks past 4 GiB off `flash0:`, `sceIoIoctl` forms, async writes on read-only descriptors, and `flash0:` async seeks and other fonts. |
 | `hle-hprm-keys` | `PSP-HLE-HPRM-002` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 358, `e8f96af26`; 27 records) | #5678: `sceHprmPeekCurrentKey` and the two `sceHprm` latches with no remote plugged in, `scePowerTick`, the Mt19937 pair and `sceGeGetMtx`. |
-| `ge-corner-grid` | `PSP-GE-FAMILY-003` | `NOT_RUN` | Built cells for the rounding of triangle and sprite corners; no hardware result is claimed. |
+| `ge-corner-grid` | `PSP-GE-FAMILY-003` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 367, `c004b7cc8`; 146 records) | #2808: how the corners of triangles and sprites are rounded to sixteenths of a pixel. |
 | `ge-family-edges` | `PSP-GE-FAMILY-002` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 365, `c23ecf0e9`; 470 records; boot 364 agrees) | #2808: long sloped lines (#5777), the drawing region's start and flat triangles cut by the near plane (#5717), and PRIM type 7 after a state change (#5776). |
 | `ge-family` | `PSP-GE-FAMILY-001` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 360, `96b5208f0`; 477 records) | #2808: 95 GE cells: culling, scissor and region, index buffers, vertex formats, swizzled, wide-index and DXT textures, the drawing area's edge, the near and far planes, material order, separate highlights, a depth buffer at the end of video memory and long lines. |
 | `cpu-edges` | `PSP-CPU-EDGES-001` | `MEASURED` (2026-12-22, PSP-3000, boots 336, 338 and 340, `f9cb9ff68` and `cd8d0a20f`; 38 records, three runs) | #3915: `div`/`divu` edges, `sc` after a store, a syscall or a thread switch, `mtic` against Status.IE, the COP0 Count rate at 222 and 333 MHz, and `sceRegCloseRegistry` on closed and forged handles. |

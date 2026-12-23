@@ -5186,8 +5186,8 @@ class PspDmacProbeTests(unittest.TestCase):
                 # The 2026-12-23 (UTC) hle-hprm-keys run of e8f96af26 (#5678, boot 358, XMB context).
                 "PSP-HLE-HPRM-002",
                 # The 2026-12-23 (UTC) ge-family run of 96b5208f0 (#2808, boot 360, XMB context) and the ge-family-edges
-                # run of c23ecf0e9 (boot 365).
-                "PSP-GE-FAMILY-001", "PSP-GE-FAMILY-002",
+                # run of c23ecf0e9 (boot 365) and ge-corner-grid run of c004b7cc8 (boot 367).
+                "PSP-GE-FAMILY-001", "PSP-GE-FAMILY-002", "PSP-GE-FAMILY-003",
             },
         )
         self.assertEqual(
@@ -23628,7 +23628,7 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-hprm-keys", "PSP-HLE-HPRM-002", "MEASURED"),
             ("ge-family", "PSP-GE-FAMILY-001", "MEASURED"),
             ("ge-family-edges", "PSP-GE-FAMILY-002", "MEASURED"),
-            ("ge-corner-grid", "PSP-GE-FAMILY-003", "NOT_RUN"),
+            ("ge-corner-grid", "PSP-GE-FAMILY-003", "MEASURED"),
             ("ge-raster-bounds", "PSP-GE-RASTER-002", "MEASURED"),
             ("ge-depth-round", "PSP-GE-RASTER-003", "MEASURED"),
             ("ge-depth-bounds", "PSP-GE-RASTER-004", "MEASURED"),
