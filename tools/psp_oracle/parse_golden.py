@@ -2890,6 +2890,18 @@ _register_campaign_probe(
     "insn-trace-exception", "PSP-TRACE-EXCEPTION-001", {"exception-armed": 1}, terminal_case="exception-armed",
 )
 
+# hle-intr-order (216, probe_hle_issues.c): #325, two interrupt sources at once. Per cell of the
+# k_io_cells table, in order, three passes of 42 words; the VBLANK handler's register and release
+# around them.
+HLE_INTR_ORDER_CELLS = ("free-alarms", "mask-vbl-alarm", "mask-alarm-vbl", "mask-alarms-ab", "mask-alarms-ba",
+                        "mask-alarms-late-first", "mask-vtimer-alarm", "mask-alarm-vtimer", "mask-alarm-again",
+                        "hold-vbl-alarm", "hold-alarm-vbl", "hold-alarm-alarm")
+_register_campaign_probe(
+    "hle-intr-order", "PSP-HLE-INTR-002",
+    (("vbl-register", 2), *((f"{cell}-p{i}", 42) for cell in HLE_INTR_ORDER_CELLS for i in range(3)),
+     ("vbl-release", 2)),
+)
+
 # cpu-edges (209, probe_hle_issues.c): #3915. div/divu edges, sc after a store, a syscall or a
 # thread switch, mtic against Status.IE, the Count rate, sceRegCloseRegistry on bad handles.
 CPU_EDGES_ROWS = (
@@ -4267,7 +4279,7 @@ VFPU_RAW_WORD_CASES = frozenset({"vfpu-transcendental-corpus"})
 HLE_OBSERVATION_CASES = frozenset({"hle-issues-batch", "vfpu-forms", "intr-cause", "vfpu-forms2",
                                    "vfpu-funnel", "vfpu-sort", "vfpu-unmodeled", "vfpu-quad-wb", "vfpu-convert", "vfpu-cc-cmov", "vfpu-vus2i", "vfpu-basic-arith",
                                    "hle-io-seek", "hle-io-seek-edges", "hle-nickname-limit", "hle-self-stop-unload",
-                                   "hle-io-open-cells", "cpu-edges",
+                                   "hle-io-open-cells", "cpu-edges", "hle-intr-order",
                                    "hle-module-nostart", "vfpu-wide-dot-matrix",
                                    "vfpu-mfv-mtv", "vfpu-constants", "vfpu-round-sep",
                                    "vfpu-prefix-state",

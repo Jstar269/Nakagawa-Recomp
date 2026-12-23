@@ -9013,6 +9013,22 @@
       "reset": "one PRX launch; a Nakagawa Link restart before the next launch"
     },
     {
+      "id": "PSP-HLE-INTR-002",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Built as case 216. No hardware run is cited.",
+      "group": "interrupt",
+      "source": "tests/fixtures/psp_oracle/probe_hle_issues.c",
+      "prx": "hle_intr_order.prx",
+      "apis": ["sceKernelRegisterSubIntrHandler", "sceKernelReleaseSubIntrHandler", "sceKernelEnableSubIntr", "sceKernelDisableSubIntr", "sceKernelCpuSuspendIntr", "sceKernelCpuResumeIntr", "sceKernelSetAlarm", "sceKernelCancelAlarm", "sceKernelCreateVTimer", "sceKernelSetVTimerHandler", "sceKernelStartVTimer", "sceKernelStopVTimer", "sceKernelDeleteVTimer", "sceKernelDelayThread", "sceKernelGetSystemTimeLow"],
+      "diagnostic_case_ids": ["hle-intr-order"],
+      "case_ids": ["vbl-register", "free-*", "mask-*", "hold-*", "vbl-release"],
+      "invariant": "Every handler entry of a VBLANK, two alarms and a VTimer is logged with its times and with what the interrupted thread was doing; no order is asserted on the console.",
+      "issues": [325],
+      "risk": "low; user mode; interrupts are suspended for at most 20 ms and a handler holds for at most 3 ms, inside what PSP-HLE-INTR-001 measured; every handler, alarm and timer is removed",
+      "reset": "one PRX launch; a Nakagawa Link restart before the next launch"
+    },
+    {
       "id": "PSP-HLE-NICKNAME-001",
       "status": "implemented",
       "hardware_evidence": "MEASURED",

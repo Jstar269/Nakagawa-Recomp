@@ -4060,7 +4060,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201, 202, 203}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
-                         | {204, 206, 207, 208, 209, 213},
+                         | {204, 206, 207, 208, 209, 213, 216},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -9548,7 +9548,7 @@ class HleIssuesProbeTests(unittest.TestCase):
             "HLE_CASE_NULL_CODE_REGISTRATION", "HLE_CASE_NULL_THREAD_INVOCATION",
             "HLE_CASE_NULL_CALLBACK_INVOCATION",
         ]
-        for macro in ["HLE_CASE_VFPU_FORMS", "HLE_CASE_INTR_CAUSE", "HLE_CASE_CPU_EDGES",
+        for macro in ["HLE_CASE_VFPU_FORMS", "HLE_CASE_INTR_CAUSE", "HLE_CASE_CPU_EDGES", "HLE_CASE_INTR_ORDER",
                       *new_macros, *reversed(macros)]:
             start = text.rindex(f"#if PSP_ORACLE_CASE == {macro}\n")
             end = text.index(f"#endif /* {macro} */", start) + len(f"#endif /* {macro} */")
@@ -18040,6 +18040,68 @@ class CpuEdgesProbeTests(unittest.TestCase):
                          [row for row in rows if row.startswith("llsc-")])
 
 
+class HleIntrOrderProbeTests(unittest.TestCase):
+    """CASE=hle-intr-order (216, PSP-HLE-INTR-002) in probe_hle_issues.c (#325): two interrupt sources
+    at once. User mode only, windows and held handlers inside what hle-intr-cells measured, and
+    everything a pass installs removed in that pass."""
+
+    makefile: ClassVar[str]
+    probe: ClassVar[str]
+    section: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+        cls.probe = probe_source(fixture / "probe_hle_issues.c")
+        start = cls.probe.rindex("#if PSP_ORACLE_CASE == HLE_CASE_INTR_ORDER\n")
+        cls.section = _c_code(cls.probe[start:cls.probe.index("#endif /* HLE_CASE_INTR_ORDER */", start)])
+
+    def test_route_registration_and_log(self) -> None:
+        self.assertIn("else ifeq ($(CASE),hle-intr-order)\nCASE_ID = 216\n", self.makefile)
+        self.assertIn("#define HLE_CASE_INTR_ORDER 216\n", self.probe)
+        log = _campaign_host0_log_path(Path("/scratch"), "hle-intr-order").name
+        self.assertIn('#define HLE_CAMPAIGN_ID "hle-intr-order"\n#define HLE_TEST_ID "PSP-HLE-INTR-002"\n'
+                      f'#define HLE_LOG "host0:/{log}"', self.probe)
+        self.assertIn("hle-intr-order", parse_golden.HLE_OBSERVATION_CASES)
+        self.assertEqual(_campaign_completeness_contract("hle-intr-order"), "strict-golden-sequence")
+
+    def test_link_gate_pins_the_imports_exactly(self) -> None:
+        start = _matched(re.search(r"^ifeq \(\$\(CASE\),hle-intr-order\)\n", self.makefile, re.MULTILINE)).start()
+        block = self.makefile[start:self.makefile.index("\nendif\n", start)]
+        self.assertEqual(dict(re.findall(r"--exact-library (\w+)=([0-9A-Fx,]+)", block)), {
+            "InterruptManager": "0xCA04A2B9,0xD61E6961,0xFB8E22EC,0x8A389411",
+            "Kernel_Library": "0x092968F4,0x5F10D406,0xBEA46419,0x15B6446B",
+        })
+        self.assertIn("--forbid-library KUBridge --forbid-library SystemCtrlForUser", block)
+        self.assertNotRegex(self.section, r"kuKernelCall|__asm__|asm\s*\(")
+
+    def test_rows_are_the_cell_table_and_every_window_is_short(self) -> None:
+        cells = re.findall(r'\{"([a-z-]+)", ([^}]*)\}', self.section)
+        self.assertEqual(tuple(name for name, _ in cells), parse_golden.HLE_INTR_ORDER_CELLS)
+        spec, counts = CAMPAIGN_PROBE_CASES["hle-intr-order"]
+        self.assertEqual(spec.ordered_cases[:3], ("vbl-register", "free-alarms-p0", "free-alarms-p1"))
+        self.assertEqual(spec.ordered_cases[-2:], ("vbl-release", "hle-intr-order-done"))
+        self.assertEqual(counts["hold-alarm-alarm-p2"], 42)
+        self.assertIn("#define IO_LOG 12u\n#define IO_PASSES 3u\n", self.section)
+        for name, fields in cells:
+            window = int(fields.split(",")[4].strip().rstrip("u"))
+            self.assertLessEqual(window, 20000, name)
+        self.assertEqual(re.findall(r"= 3000u;", self.section), ["= 3000u;"])  # the only hold
+
+    def test_a_pass_removes_what_it_installs(self) -> None:
+        bodies = _c_function_bodies(self.section)
+        body = bodies["io_pass"]
+        self.assertNotIn("return", body)
+        self.assertLess(body.index("sceKernelCpuSuspendIntr("), body.index("sceKernelCpuResumeIntr(flags)"))
+        for name in ("sceKernelCancelAlarm(a)", "sceKernelCancelAlarm(b)", "sceKernelStopVTimer(vt)",
+                     "sceKernelDeleteVTimer(vt)"):
+            self.assertLess(body.index("sceKernelCpuResumeIntr(flags)"), body.index(name))
+        run = bodies["hle_run"]
+        self.assertLess(run.index("sceKernelRegisterSubIntrHandler("), run.index("sceKernelReleaseSubIntrHandler("))
+        self.assertIn("if (slot >= 0) {", run[:run.index("sceKernelDisableSubIntr(")][-120:])
+
+
 class HleUtilityNoneProbeTests(unittest.TestCase):
     """CASE=hle-utility-none (140, PSP-HLE-UTILITY-NONE-001) in probe_hle_measure.c: #1386's
     utility dialog calls at NONE. The build imports no InitStart, so no dialog can open."""
@@ -23482,6 +23544,7 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-io-seek-edges", "PSP-HLE-IO-SEEK-002", "MEASURED"),
             ("hle-io-open-cells", "PSP-HLE-IO-OPEN-001", "MEASURED"),
             ("cpu-edges", "PSP-CPU-EDGES-001", "MEASURED"),
+            ("hle-intr-order", "PSP-HLE-INTR-002", "NOT_RUN"),
             ("hle-hprm-keys", "PSP-HLE-HPRM-002", "MEASURED"),
             ("ge-raster-bounds", "PSP-GE-RASTER-002", "MEASURED"),
             ("ge-depth-round", "PSP-GE-RASTER-003", "MEASURED"),

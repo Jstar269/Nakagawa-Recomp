@@ -116,6 +116,7 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_VFPU_RESERVED_WIDTHS 184
 #define HLE_CASE_INTR_CAUSE 120
 #define HLE_CASE_CPU_EDGES 209
+#define HLE_CASE_INTR_ORDER 216
 #define HLE_CASE_NULL_CODE_REGISTRATION 128
 #define HLE_CASE_NULL_THREAD_INVOCATION 129
 #define HLE_CASE_NULL_CALLBACK_INVOCATION 130
@@ -200,6 +201,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "intr-cause"
 #define HLE_TEST_ID "PSP-INTR-CAUSE-001"
 #define HLE_LOG "host0:/intr_cause_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_INTR_ORDER
+#define HLE_CAMPAIGN_ID "hle-intr-order"
+#define HLE_TEST_ID "PSP-HLE-INTR-002"
+#define HLE_LOG "host0:/hle_intr_order_log.txt"
 #elif PSP_ORACLE_CASE == HLE_CASE_CPU_EDGES
 #define HLE_CAMPAIGN_ID "cpu-edges"
 #define HLE_TEST_ID "PSP-CPU-EDGES-001"
@@ -6219,6 +6224,259 @@ static int hle_run(void)
 }
 
 #endif /* HLE_CASE_CPU_EDGES */
+
+#if PSP_ORACLE_CASE == HLE_CASE_INTR_ORDER
+
+/* #325 interrupt order and nesting (PSP-HLE-INTR-002), one launch, user mode. hle-intr-cells
+   measured one source at a time; here two sources meet:
+   - what a resume delivers when a VBLANK and an alarm, two alarms, or an alarm and a VTimer all
+     came due inside a sceKernelCpuSuspendIntr window, in which order, and whether the first handler
+     runs before the statement after the resume;
+   - how many calls a rescheduling alarm that fell behind inside a window makes, and when;
+   - whether an interrupt that comes due while another handler runs waits for it to return.
+   Every handler appends one entry (which source, the interrupted code's step, entry and exit time) to
+   one log. A cell sets its alarms relative to a VBLANK entry, waits with bounded waits, cancels its
+   alarms and writes one record per pass. A window is 12 or 20 ms and a held handler 3 ms, inside the
+   50 ms and 25 ms hle-intr-cells measured; no COP0 or timer register is touched. */
+
+#include <pspintrman.h>
+
+#define IO_LOG 12u
+#define IO_PASSES 3u
+#define IO_FRAME_US 16683u
+enum { IO_VBL = 1, IO_ALARM_A, IO_ALARM_B, IO_VTIMER };
+
+struct io_entry {
+    volatile uint32_t source, step, in, out;
+};
+static struct io_entry s_io_log[IO_LOG];
+static volatile uint32_t s_io_count;        /* handler entries */
+static volatile uint32_t s_io_on;           /* the log takes entries */
+static volatile uint32_t s_io_step;         /* what the interrupted thread is doing */
+static volatile uint32_t s_io_vbl;          /* VBLANK handler entries, always counted */
+static volatile uint32_t s_io_vbl_at;       /* time of the last one */
+static volatile uint32_t s_io_hold[IO_VTIMER + 1];  /* microseconds the next call of a source holds */
+static volatile uint32_t s_io_again;        /* reschedules left for alarm A */
+
+static void io_spin(uint32_t from, uint32_t us)
+{
+    while ((uint32_t)(sceKernelGetSystemTimeLow() - from) < us) {
+    }
+}
+
+static void io_enter(uint32_t source)
+{
+    const uint32_t t = sceKernelGetSystemTimeLow();
+    const uint32_t n = s_io_count;
+    const uint32_t hold = s_io_hold[source];
+    if (source == IO_VBL) {
+        s_io_vbl_at = t;
+        s_io_vbl++;
+    }
+    if (s_io_on == 0u) {
+        return;
+    }
+    s_io_count = n + 1u;
+    if (n < IO_LOG) {
+        s_io_log[n].source = source;
+        s_io_log[n].step = s_io_step;
+        s_io_log[n].in = t;
+    }
+    if (hold != 0u) {
+        s_io_hold[source] = 0u;
+        io_spin(t, hold);
+    }
+    if (n < IO_LOG) {
+        s_io_log[n].out = sceKernelGetSystemTimeLow();
+    }
+}
+
+static int io_vbl_handler(int sub, void *arg)
+{
+    (void)sub;
+    (void)arg;
+    io_enter(IO_VBL);
+    return -1;
+}
+
+static SceUInt io_alarm_a(void *common)
+{
+    (void)common;
+    io_enter(IO_ALARM_A);
+    if (s_io_again != 0u) {
+        s_io_again--;
+        return 2000u;
+    }
+    return 0u;
+}
+
+static SceUInt io_alarm_b(void *common)
+{
+    (void)common;
+    io_enter(IO_ALARM_B);
+    return 0u;
+}
+
+static SceUInt io_vtimer(SceUID uid, SceKernelSysClock *sched, SceKernelSysClock *actual, void *common)
+{
+    (void)uid;
+    (void)sched;
+    (void)actual;
+    (void)common;
+    io_enter(IO_VTIMER);
+    return 0u;
+}
+
+/* Delays relative to the VBLANK entry the pass starts at; 0: not used. again: how often alarm A
+   reschedules itself by 2 ms. window: the suspension, from that entry on. hold: which source holds
+   its call for 3 ms. first_b: alarm B is set before alarm A. */
+struct io_cell {
+    const char *name;
+    uint32_t alarm_a, alarm_b, vtimer, again, window, hold, first_b;
+};
+static const struct io_cell k_io_cells[] = {
+    {"free-alarms", 4000u, 8000u, 0u, 0u, 0u, 0u, 0u},                /* the control: nothing is masked */
+    {"mask-vbl-alarm", 4000u, 0u, 0u, 0u, 20000u, 0u, 0u},            /* the alarm is due first */
+    {"mask-alarm-vbl", 18000u, 0u, 0u, 0u, 20000u, 0u, 0u},           /* the VBLANK is due first */
+    {"mask-alarms-ab", 4000u, 8000u, 0u, 0u, 12000u, 0u, 0u},
+    {"mask-alarms-ba", 8000u, 4000u, 0u, 0u, 12000u, 0u, 0u},
+    {"mask-alarms-late-first", 8000u, 4000u, 0u, 0u, 12000u, 0u, 1u},
+    {"mask-vtimer-alarm", 8000u, 0u, 4000u, 0u, 12000u, 0u, 0u},
+    {"mask-alarm-vtimer", 4000u, 0u, 8000u, 0u, 12000u, 0u, 0u},
+    {"mask-alarm-again", 3000u, 0u, 0u, 5u, 12000u, 0u, 0u},          /* due at 3, 5, 7, 9, 11, 13 ms */
+    {"hold-vbl-alarm", IO_FRAME_US + 1000u, 0u, 0u, 0u, 0u, IO_VBL, 0u},
+    {"hold-alarm-vbl", IO_FRAME_US - 1000u, 0u, 0u, 0u, 0u, IO_ALARM_A, 0u},
+    {"hold-alarm-alarm", 4000u, 5000u, 0u, 0u, 0u, IO_ALARM_A, 0u},
+};
+#define IO_CELL_COUNT (sizeof(k_io_cells) / sizeof(k_io_cells[0]))
+
+/* An alarm `due` microseconds after `from`, or -1 when the cell has none. */
+static SceUID io_alarm(uint32_t from, uint32_t due, SceKernelAlarmHandler handler)
+{
+    if (due == 0u) {
+        return -1;
+    }
+    return sceKernelSetAlarm(due - (sceKernelGetSystemTimeLow() - from), handler, NULL);
+}
+
+/* Record <name>-p<pass>: result = the handler entries; out0..5 = the suspension's start and end after
+   the pass's VBLANK entry, the entries seen before the resume, the time right after it, the
+   suspend word and the two alarms' answers (bit 0 A, bit 1 B: a UID); out6..47 = up to IO_LOG entries
+   of source << 8 | step, entry and exit time, from the same VBLANK entry. Steps: 1 the wait or the
+   window, 2 the statement after the resume, 3 the time after that was read. */
+static void io_pass(const struct io_cell *c, uint32_t pass)
+{
+    static char name[48];
+    uint32_t w[6u + 3u * IO_LOG];
+    uint32_t start = 0u, end = 0u, before = 0u, after = 0u, flags = 0u;
+    for (uint32_t i = 0; i < 6u + 3u * IO_LOG; i++) {
+        w[i] = 0xffffffffu;
+    }
+    snprintf(name, sizeof(name), "%s-p%u", c->name, (unsigned int)pass);
+    hle_step(name);
+    s_io_on = 0u;
+    s_io_count = 0u;
+    s_io_step = 1u;
+    s_io_again = c->again;
+    for (uint32_t i = 0; i <= IO_VTIMER; i++) {
+        s_io_hold[i] = 0u;
+    }
+    const SceUID vt = c->vtimer != 0u ? sceKernelCreateVTimer("io_vt", NULL) : -1;
+    /* Start right after a VBLANK entry (bounded: 100 ms). */
+    const uint32_t seen = s_io_vbl;
+    for (uint32_t i = 0; i < 1000u && s_io_vbl == seen; i++) {
+        sceKernelDelayThread(100);
+    }
+    const uint32_t t0 = s_io_vbl_at;
+    if (vt >= 0) {
+        SceKernelSysClock due;
+        due.low = c->vtimer - (sceKernelGetSystemTimeLow() - t0);
+        due.hi = 0u;
+        (void)sceKernelSetVTimerHandler(vt, &due, io_vtimer, NULL);
+        (void)sceKernelStartVTimer(vt);
+    }
+    SceUID b = c->first_b != 0u ? io_alarm(t0, c->alarm_b, io_alarm_b) : -1;
+    const SceUID a = io_alarm(t0, c->alarm_a, io_alarm_a);
+    if (c->first_b == 0u) {
+        b = io_alarm(t0, c->alarm_b, io_alarm_b);
+    }
+    if (c->hold != 0u) {
+        s_io_hold[c->hold] = 3000u;
+    }
+    s_io_on = 1u;
+    if (c->window != 0u) {
+        flags = sceKernelCpuSuspendIntr();
+        start = sceKernelGetSystemTimeLow();
+        io_spin(t0, c->window);
+        before = s_io_count;
+        end = sceKernelGetSystemTimeLow();
+        sceKernelCpuResumeIntr(flags);
+        s_io_step = 2u;
+        after = sceKernelGetSystemTimeLow();
+        s_io_step = 3u;
+    } else {
+        start = sceKernelGetSystemTimeLow();
+        end = start;
+        after = start;
+    }
+    sceKernelDelayThread(30000);
+    s_io_on = 0u;
+    if (a >= 0) {
+        (void)sceKernelCancelAlarm(a);
+    }
+    if (b >= 0) {
+        (void)sceKernelCancelAlarm(b);
+    }
+    if (vt >= 0) {
+        (void)sceKernelStopVTimer(vt);
+        (void)sceKernelDeleteVTimer(vt);
+    }
+    const uint32_t n = s_io_count;
+    w[0] = start - t0;
+    w[1] = end - t0;
+    w[2] = before;
+    w[3] = after - t0;
+    w[4] = flags;
+    w[5] = (a >= 0 ? 1u : 0u) | (b >= 0 ? 2u : 0u) | (vt >= 0 ? 4u : 0u);
+    for (uint32_t i = 0; i < n && i < IO_LOG; i++) {
+        w[6u + 3u * i] = (s_io_log[i].source << 8) | s_io_log[i].step;
+        w[7u + 3u * i] = s_io_log[i].in - t0;
+        w[8u + 3u * i] = s_io_log[i].out - t0;
+    }
+    hle_record(name, "PASS", n, w, 6u + 3u * IO_LOG);
+}
+
+static int hle_run(void)
+{
+    /* Slot 0 of VBLANK is taken in the XMB context: the first free slot, as in hle-intr-cells. */
+    hle_step("vbl-register");
+    int slot = -1, reg = -1;
+    for (int s = 0; s < 16 && slot < 0; s++) {
+        reg = sceKernelRegisterSubIntrHandler(PSP_VBLANK_INT, s, (void *)io_vbl_handler, NULL);
+        if (reg >= 0) {
+            slot = s;
+        }
+    }
+    const int en = slot >= 0 ? sceKernelEnableSubIntr(PSP_VBLANK_INT, slot) : -1;
+    const uint32_t w[2] = {(uint32_t)slot, (uint32_t)en};
+    hle_record("vbl-register", slot >= 0 && en >= 0 ? "PASS" : "FAIL", (uint32_t)reg, w, 2);
+    for (uint32_t i = 0; i < IO_CELL_COUNT && slot >= 0 && en >= 0; i++) {
+        for (uint32_t pass = 0; pass < IO_PASSES; pass++) {
+            io_pass(&k_io_cells[i], pass);
+        }
+    }
+    /* A registered handler is released on every path. */
+    if (slot >= 0) {
+        hle_step("vbl-release");
+        const int dis = sceKernelDisableSubIntr(PSP_VBLANK_INT, slot);
+        const int rel = sceKernelReleaseSubIntrHandler(PSP_VBLANK_INT, slot);
+        const uint32_t r[2] = {(uint32_t)dis, (uint32_t)rel};
+        hle_record("vbl-release", "PASS", (uint32_t)rel, r, 2);
+    }
+    return slot >= 0 && en >= 0;
+}
+
+#endif /* HLE_CASE_INTR_ORDER */
 
 /* ------------------------------------------------------------------------- */
 
