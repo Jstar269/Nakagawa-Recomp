@@ -13525,7 +13525,8 @@ static int coherence_run_dst_read_one(const char *name) {
  *  - depth legs: the draw-once state under the depth test, over a depth wall that hides the first
  *    sprite in part of the overlap. With depth writes off, or the depth test ALWAYS and depth writes
  *    on, it merges, and colour and depth equal ge.c. Under GEQUAL with depth writes on it must
- *    split: drawn last to first, the second sprite's depth would hide the first. With the
+ *    split on the snapshot path: drawn last to first, the second sprite's depth would hide the first.
+ *    On the interlock path it merges in interlock order. With the
  *    depth-fail op REPLACE as well (a depth-blind state, two batches), the hidden part of the
  *    first sprite still writes the stencil that rejects the second there: it must split too;
  *  - kill legs: the alpha test rejects the first sprite of the pair, then the second: the pair
@@ -13955,11 +13956,12 @@ static int coherence_run_stencil_once(void) {
          * stencil-fail KEEP can run: rmw_shader_depth), which depth=32 keeps on the snapshot path. */
         const int leg_ordered = ordered && !(s_depth32 && leg->zwrite);
         const unsigned want = son_want_splits(leg->once, leg->zfail != 0u, leg_ordered);
-        if (differing || zdiff || run.fallbacks || run.splits != want) {
+        const unsigned want_ordered = leg->once || want ? 0u : 1u;
+        if (differing || zdiff || run.fallbacks || run.splits != want || run.ordered != want_ordered) {
             fprintf(stderr, "gpu coherence selftest [stencil-once]: depth leg '%s' fmt=%u: colour differs "
-                            "from ge.c in %u pixels, depth in %u; %llu splits (want %u), %llu fallback "
-                            "primitives\n", leg->name, fmt, differing, zdiff, run.splits,
-                    want, run.fallbacks);
+                            "from ge.c in %u pixels, depth in %u; %llu splits (want %u), %llu merged in "
+                            "interlock order (want %u), %llu fallback primitives\n", leg->name, fmt, differing,
+                    zdiff, run.splits, want, run.ordered, want_ordered, run.fallbacks);
             if (differing)
                 fprintf(stderr, "gpu coherence selftest [stencil-once]: the first at x=%u y=%u gpu=%0*x "
                                 "ge_c=%0*x\n", at & 0xFFFFu, at >> 16, fmt == 3u ? 8 : 4, g, fmt == 3u ? 8 : 4, w);
@@ -14026,7 +14028,11 @@ static int coherence_run_stencil_once(void) {
  *  - mixed (8888): the GEQUAL list's sprites, dro_feedback_emit's pair (a state that textures from
  *    its own target, which rmw_refuses keeps on the snapshot path), then the sprites again, all in
  *    one list. On the interlock path submit_list records the runs apart: the sprites in interlock
- *    ops, the pair on the snapshot path, where it splits once. */
+ *    ops, the pair on the snapshot path, where it splits once;
+ *  - ordered, then depth (8888): the GEQUAL list's sprites without the depth test, then the same state
+ *    with depth writes and the alpha test, in one list. With depth=32 the interlock refuses the second
+ *    (its depth is the shader's: rmw_shader_depth), so submit_list must record the first apart, in an
+ *    interlock op, with the refused run after it. */
 #define SOR_SPRITES 96u
 #define SOR_VERTS 0x08070000u
 #define SOR_MESH_TRIS 160u
@@ -14034,8 +14040,10 @@ static int coherence_run_stencil_once(void) {
 typedef struct SorList {
     const char *name;
     uint32_t fmt, func, ref, smask, ops, amask;
-    int blend, dither, depth, atest, mixed;
+    int blend, dither, depth, atest;
+    int mixed;                             /* SOR_FEEDBACK or SOR_DEPTH_AFTER: more than one state */
 } SorList;
+enum { SOR_FEEDBACK = 1, SOR_DEPTH_AFTER = 2 };
 
 static const SorList k_sor_lists[] = {
     { "5551 ALWAYS KEEP, blended, dithered, GEQUAL with depth writes, alpha test",
@@ -14045,7 +14053,9 @@ static const SorList k_sor_lists[] = {
     { "8888 EQUAL 0x50 mask 0xF0, INVERT, alpha mask 0x0F", 3u, 2u, 0x50u, 0xF0u, 3u | (3u << 16), 0x0Fu,
       0, 0, 0, 0, 0 },
     { "mixed 8888: GEQUAL 0x80 INCR, the feedback pair, GEQUAL again", 3u, 7u, 0x80u, 0xFFu, 4u << 16, 0x00u,
-      1, 0, 0, 0, 1 },
+      1, 0, 0, 0, SOR_FEEDBACK },
+    { "ordered, then depth, 8888: GEQUAL 0x80 INCR, then with depth writes and the alpha test",
+      3u, 7u, 0x80u, 0xFFu, 4u << 16, 0x00u, 1, 0, 1, 1, SOR_DEPTH_AFTER },
 };
 
 /* SOR_SPRITES hashed sprites at whole pixels inside x 96-336, y 16-176, 8 to 47 pixels a side, so
@@ -14111,13 +14121,16 @@ static uint32_t sor_list(const SorList *s, int mesh) {
         stp_emit(&l, 0xDB, 6u | (0xFFu << 16));             /* GREATER 0 */
     }
     stp_emit(&l, 0x50, 0);                                  /* flat shading */
-    for (int part = 0; part < (s->mixed ? 3 : 1); part++) {
-        if (part == 1) { dro_feedback_emit(&l); continue; }
+    for (int part = 0; part < (s->mixed == SOR_FEEDBACK ? 3 : s->mixed ? 2 : 1); part++) {
+        if (s->mixed == SOR_FEEDBACK && part == 1) { dro_feedback_emit(&l); continue; }
+        const int depth_part = s->depth && (s->mixed != SOR_DEPTH_AFTER || part == 1);
+        if (s->mixed == SOR_DEPTH_AFTER) { stp_emit(&l, 0x23, (uint32_t)part); stp_emit(&l, 0x22, (uint32_t)part); }
         stp_emit(&l, 0xDC, s->func | (s->ref << 8) | (s->smask << 16));
         stp_emit(&l, 0xDD, s->ops);
         stp_emit(&l, 0xE9, s->amask);
         stp_emit(&l, 0x21, s->blend ? 1u : 0u);
-        sor_sprites(&l, &vaddr, 0x50A0u + (uint32_t)part * 977u + s->fmt * 131u, s->depth, s->atest);
+        sor_sprites(&l, &vaddr, 0x50A0u + (uint32_t)part * 977u + s->fmt * 131u, depth_part,
+                    s->atest);
     }
     if (mesh) sor_mesh(&l, &vaddr, 0x50B0u);
     stp_emit(&l, 0x22, 0);
@@ -14143,7 +14156,7 @@ static int coherence_run_stencil_order(void) {
     unsigned lists = 0;
     for (unsigned i = 0; i < sizeof k_sor_lists / sizeof k_sor_lists[0]; i++) {
         const SorList *s = &k_sor_lists[i];
-        for (int mesh = 0; mesh < (s->depth && s_scale == 1 ? 2 : 1); mesh++) {
+        for (int mesh = 0; mesh < (s->depth && !s->mixed && s_scale == 1 ? 2 : 1); mesh++) {
             SonRun run = {0};
             uint32_t at = 0, g = 0, w = 0;
             const char *name = mesh ? "5551 Ace Combat state, with the triangle mesh" : s->name;
@@ -14176,9 +14189,13 @@ static int coherence_run_stencil_order(void) {
             /* The mixed list's feedback pair splits on either path. With depth=32 the depth list's
              * shader-owned depth keeps it on the snapshot path (rmw_refuses), so it splits there. */
             const int list_ordered = ordered && !(s_depth32 && s->depth);
-            const unsigned long long want_splits_max = s->mixed ? 1u : 0u;
+            const unsigned long long want_splits_max = s->mixed == SOR_FEEDBACK ? 1u : 0u;
+            /* The list whose second state alone depth=32 keeps off the interlock does both: its first
+             * state's sprites merge, its second's split. */
+            const int half_ordered = ordered && !list_ordered && s->mixed == SOR_DEPTH_AFTER;
             const int counts_ok = list_ordered ? run.splits == want_splits_max && run.ordered > 0u &&
-                                                     run.rmw_ops >= (s->mixed ? 2u : 1u)
+                                                     run.rmw_ops >= (s->mixed == SOR_FEEDBACK ? 2u : 1u)
+                                : half_ordered ? run.splits > 0u && run.ordered > 0u && run.rmw_ops >= 1u
                                                : run.splits > want_splits_max && run.ordered == 0u;
             if (differing || zdiff || run.fallbacks || drawn < 4096u || !counts_ok) {
                 fprintf(stderr, "gpu coherence selftest [stencil-order]: %s: colour differs from ge.c in %u "
@@ -14186,9 +14203,10 @@ static int coherence_run_stencil_order(void) {
                                 "least 4096); %llu stencil splits, %llu sprites merged in interlock order, %llu "
                                 "interlock ops (want %s)\n", name, differing, zdiff, run.fallbacks, drawn,
                         run.splits, run.ordered, run.rmw_ops,
-                        list_ordered ? (s->mixed ? "1 split, some merged, at least 2 interlock ops"
-                                                 : "no split, some merged, an interlock op")
-                                : "splits, none merged");
+                        half_ordered ? "splits, some merged, an interlock op"
+                        : !list_ordered ? "splits, none merged"
+                        : s->mixed == SOR_FEEDBACK ? "1 split, some merged, at least 2 interlock ops"
+                                                   : "no split, some merged, an interlock op");
                 if (differing)
                     fprintf(stderr, "gpu coherence selftest [stencil-order]: the first at x=%u y=%u gpu=%0*x "
                                     "ge_c=%0*x\n", at & 0xFFFFu, at >> 16, s->fmt == 3u ? 8 : 4, g,

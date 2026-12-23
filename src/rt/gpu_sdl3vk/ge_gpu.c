@@ -3093,12 +3093,17 @@ static void rmw_target_fallback(const char *what) {
     fprintf(stderr, "gegpu: a target could not make %s; its ops keep the destination snapshot\n", what);
 }
 
+/* Can an op into `t` take the interlock at all? The device must have it, and the target its RMW
+ * objects (a target in s_tgts; a wing canvas has none). The one test op_rmw, which routes an op, and
+ * interlock_orders, which predicts it when a batch is built, share. */
+static int target_has_rmw(const Target *t) { return s_dst_interlock && t && t->rmw_set && t->fb_rmw; }
+
 /* Does the op [0, n) of `arr` into `t` take the interlock? It must read the destination, no batch
- * that does may be one rmw_refuses names, and the target must have its RMW objects (a target in
- * s_tgts; a wing canvas has none). The host twin does not enter the decision: the image is drawn
+ * that does may be one rmw_refuses names, and the target must have its RMW objects
+ * (target_has_rmw). The host twin does not enter the decision: the image is drawn
  * as in a twin-off run, and the twin's pass follows the op (submit_range). */
 static int op_rmw(const Target *t, const Batch *arr, uint32_t n) {
-    if (!s_dst_interlock || !t->rmw_set || !t->fb_rmw) return 0;
+    if (!target_has_rmw(t)) return 0;
 #if SR_GPU_DSTREAD_MUTANT == 8
     if (s_twin) return 0;
 #endif
@@ -3779,6 +3784,14 @@ static int submit_list_ops(Target *t, const Batch *arr, uint32_t n) {
         }
         if (ok) s_cnt_rmw_ops++;
         return ok;
+    }
+    for (uint32_t j = 0; j < n; j++) {
+        /* interlock_orders promised this batch an interlock op, and submit_list keeps the promise. */
+        static int said;
+        if (!arr[j].ordered || said) continue;
+        said = 1;
+        fprintf(stderr, "gegpu: a batch built for the interlock is drawn from the destination snapshot; its "
+                "overlapping primitives miss each other's pixels\n");
     }
     int ok = 1;
     uint32_t i = 0;
@@ -9364,7 +9377,7 @@ static void append_depth_blind(const Batch *b, uint32_t first, uint32_t count, i
  * order, or in the shader inside the interlock (rmw_shader_depth), so a primitive reads the
  * colour, stencil and depth that the primitives before it in the batch left, as in ge.c. */
 static int interlock_orders(const Batch *b) {
-    return s_dst_interlock && s_cur && s_cur->rmw_set && s_cur->fb_rmw && !rmw_refuses(b);
+    return target_has_rmw(s_cur) && !rmw_refuses(b);
 }
 
 /* Set when ge.c is handed a primitive (software_fallback_handover), cleared when the GPU queues
