@@ -14037,6 +14037,39 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertGreaterEqual(int(toggled["titles_pending"]) + int(toggled["titles_unclaimed"]),
                                 1, f"the culling build's result counted as checked: {toggled}")
 
+    def test_next_ui_title_page_names_an_unused_package_file(self) -> None:
+        """#4965: a package file the player cannot use is named on its game's page while the game
+        still opens and is not blocked; the game beside it, with a good package, has no line."""
+        run = self.next_ui_run(
+            "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_PAST_FONTS,
+                      "KEY_RETURN", "WAIT_MS=200"),
+            post_build_ready=True, wait_background=True,
+            enhancement_packages={"TEST00006": "another-title"})
+        lines = re.findall(r"next_ui_package_notice disc=(\S+) line=(.+?)\r?$",
+                           str(run["stdout"]), re.M)
+        self.assertEqual(lines[-1:], [("TEST00006", "Its enhancement package is for another game. "
+                                       "The game plays without it.")], run["stdout"])
+        self.assertEqual(self.enhancement_tags(run, "TEST00006")[-1:], ["none"], run["stdout"])
+
+    def test_next_ui_enhanced_page_says_which_switches_the_game_lacks(self) -> None:
+        """#4964: a game in Ace whose own package has no culling and no soft shadows keeps both
+        rows on its Enhanced options page, each with the reason in place of its description."""
+        run = self.next_ui_run(
+            "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_PAST_FONTS,
+                      *(("KEY_RETURN", "WAIT_MS=200") * 2),   # Authentic -> Enhanced -> Ace
+                      "KEY_DOWN", "WAIT_MS=80", "KEY_LEFT", "WAIT_MS=80", "KEY_RETURN", "WAIT_MS=300"),
+            post_build_ready=True, wait_background=True,
+            settings={"title_play": {"TEST00006": {"mode": "authentic"}}},
+            enhancement_packages={"TEST00006": "display-smoke-v1"})
+        pages = self.enhanced_pages(run)
+        self.assertTrue(pages, run["stdout"])
+        page = pages[-1]
+        self.assertEqual((page["title"], page["mode"]), ("TEST00006", "Ace"))
+        self.assertIn("cull", page)
+        self.assertIn("shadow", page)
+        self.assertEqual(page["cull_missing"], catalog_text("ADAPTER_PART_CULL_NOT_IN_GAME"))
+        self.assertEqual(page["shadow_missing"], catalog_text("ADAPTER_PART_SHADOW_NOT_IN_GAME"))
+
     def test_next_ui_play_line_names_an_unusable_culling_package(self) -> None:
         """Contract 11.3.6 (#2302): with Wider culling on in an Ace launch, a culling package the
         player cannot use leaves the title's other build in place, and the title page's play

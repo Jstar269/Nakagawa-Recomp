@@ -244,6 +244,13 @@ It holds no game bytes: no instruction words, data, tables, strings or values co
 
 **How a player gets one.** The source tree, which every release carries beside the player, ships these files, so a published package needs no copying. The player and `build-package --experimental-60hz` look for `<user data>/enhancements/<disc_id>-60hz.json` first and, only when that file does not exist, for the same name in `assets/enhancements/` (section 9.4). A file in the user's data folder always comes first, even one that cannot be used, so a package author can try a new declaration; build-package refuses a shipped file that is not in the published form.
 
+**Files that are not used.** A package that cannot be used never stops the menu or another game. The title's page says
+why in its ENHANCEMENTS card (`player_app_title_package_notice`), in any play mode, and the game plays without it unless
+its saved Ace asks for it (section 10.5, item 3). A `.json` file in the user's `enhancements` folder whose name starts
+with `<disc_id>-` but is not one of the two names the player reads (`-60hz.json`, `-cull.json`) is named there too, and
+never opened. A private package's `.symbols.json` is not reported. A file whose name starts with no disc ID of a game in
+the library belongs to no page, so nothing reports it.
+
 ### 5.2. Experimental Packages
 
 On 2026-12-01 the maintainer decided that improvements outside the normal rules can start as Experimental
@@ -583,6 +590,11 @@ that a player turns on or off apart from the 60 FPS game logic. The field is an 
   private declaration, and again by site-map address in a published package (section 5.1), whose site map may give
   one address two names; the publish gate runs the same check. Codegen compares the resolved addresses, whatever
   the names: it refuses a part site whose word is a 60 Hz site's word or the boundary's.
+- **Offered where declared.** The part names are also the title's named switches (#4964): the player keeps each
+  value per disc, off by default, and it takes effect at the next start. A game in Ace whose own package declares no
+  `soft_shadows` part keeps that row on its options page, and the row says it is not available for this game. The Short
+  waits choice of Loading speed is offered only where the package declares `load`. Wider culling (section 9.9) follows the
+  title's culling package in the same way. The saved value stays and can still be changed.
 - **Their own transforms.** The parts' transforms are a set of their own, disjoint from the transforms of section
   9.2: a 60 Hz transform in `ace_parts`, or a part transform in `sites`, is an unknown transform and refuses the
   package. Each part transform is valid in one place only: `vblank_wait_skip` in `load.sites` and
@@ -631,6 +643,11 @@ each keeps its own category, digest and checks.
   `gate_30hz_alt` site of the enhancement package lists as an alternate (on an alternate update that site calls the
   alternate itself, so the hook would act only on the other updates); and a code-hook package with no sites. Codegen
   refuses `--code-hook-package` without `--enhancement-package`.
+- **Before the build.** The player finds two of these refusals in the two declarations alone: a site id both packages
+  use, and a code-hook site at an instruction that a 60 Hz site, an Ace part site or the `update_boundary` names. It
+  compares addresses where both packages have a site map, else function names and offsets. It then selects the timing
+  package alone while both are on, and the title's page says why; each package still works without the other. The rest
+  needs the game's own instructions, so `build-package` checks it.
 - **The build.** The code-hook sites join the site table and are emitted as they would be in a build of that
   package alone; the generated code gains one header line naming the code-hook package's id, version, site count
   and digest; the package's cache key gains its id, its digest and, when it has one, its symbols sidecar's digest.
@@ -3759,9 +3776,10 @@ The Layer 2 mechanism of section 10.8, for a title that skips objects outside it
   the title's own data (section 5): `build-package --ace-cull` adds the title's culling package, beside the timing
   package when the build has one (`--experimental-60hz` or `--enhancement-package`) and as the build's one package
   otherwise (section 9.9). The player reads the title's `<disc id>-cull.json` beside its `-60hz.json`, from the
-  user's `enhancements` folder, else the shipped one, and reads only its `id`, `target_title_id` and `category`: it
+  user's `enhancements` folder, else the shipped one, and checks its `id`, `target_title_id` and `category`: it
   is usable when its category is `guest_memory_code_hook`, its target is the title, and beside a usable timing
-  package its id differs from that package's and `<timing id>+<hook id>` has at most 64 characters. The player
+  package its id differs from that package's and `<timing id>+<hook id>` has at most 64 characters. It also reads the
+  `sites` of both packages, to find a pair that cannot be built together (section 9.9). The player
   selects the culling build exactly when the launch line carries `cull=on`: an Ace launch with the part on,
   including a title on Enhanced that the session's `--experimental-60hz` runs as Ace. It then builds and launches
   `<timing id>+<hook id>` when the 60 FPS game logic is on, else the culling package alone, which exports

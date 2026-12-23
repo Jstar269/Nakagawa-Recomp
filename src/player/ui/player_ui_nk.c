@@ -257,6 +257,7 @@ struct PlayerUiNk {
        package's problem (PlayerTitleEnhancement.cull_problem, 160, after a 41-character
        sentence): the line is never cut. */
     char ace_line[PLAYER_PART_COUNT * 64 + 192 + 256];
+    char package_notice[PLAYER_PACKAGE_NOTICE_CAP]; /* the open title's unused package files */
     char enhanced_smooth_sentence[160];  /* the Smooth motion row's words under 60 FPS logic */
     char ace_last_session[200];
     char ace_last_disc[NK_MAX_DISC_ID_LEN];
@@ -489,6 +490,7 @@ struct PlayerUiNk {
     char enhanced_reported[PLAYER_PART_COUNT * 64 + 256];
     char enhanced_layout_reported[1024];
     char enhanced_panel_reported[1024]; /* the detail panel's text as last printed */
+    char package_notice_reported[PLAYER_PACKAGE_NOTICE_CAP]; /* package_notice as last printed */
     char ace_line_reported[PLAYER_PART_COUNT * 64 + 192 + 256]; /* ace_line as last printed */
     char enhancement_tag_reported[PLAYER_UI_TITLE_CAP][16]; /* the ENHANCEMENTS tag printed */
     /* the global preset's page note: "value=<label>|note=" and the whole note */
@@ -1469,6 +1471,13 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
                     row->sentence = NK_UI_STR(ADAPTER_LOADING_ACE_REQUIRED);
                 }
             }
+            /* A switch the game's own package does not have stays on the page and says so.
+               The saved choice can still be changed, as Short waits' can. */
+            const char *missing = player_app_title_part_missing(app, title, p);
+            if (missing[0]) {
+                row->on = false;
+                row->sentence = missing;
+            }
             /* The launch line carries smooth=off while the game runs its 60 FPS game logic:
                this build interpolates only a 30 Hz source (docs/ENHANCEMENT_CONTRACT.md 10.5).
                The row says so, and keeps the choice it holds for when that logic is off. */
@@ -1543,6 +1552,15 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
                 used += snprintf(line + used, sizeof(line) - (size_t)used,
                                  "|ssaa_sentence=%s", model->enhanced_rows[p].sentence);
                 break;
+            }
+        }
+        /* Each switch this game's own package does not have, with the reason its row shows. */
+        for (int p = 0; title >= 0 && p < (int)model->enhanced_row_count; p++) {
+            const PlayerUiEnhancedRow *row = &model->enhanced_rows[p];
+            if (used > 0 && (size_t)used < sizeof(line) &&
+                player_app_title_part_missing(app, title, row->part)[0]) {
+                used += snprintf(line + used, sizeof(line) - (size_t)used, "|%s_missing=%s",
+                                 player_enhanced_part(row->part)->key, row->sentence);
             }
         }
         if (strcmp(line, player->enhanced_reported) != 0) {
@@ -4572,6 +4590,7 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
     out->options_enabled = out->ace_enabled;
     out->ace_line = "";
     out->ace_last_session = "";
+    out->package_notice = "";
     /* The 60 FPS switch is Ace's own part: it shows while Ace is in effect (the session flag
        makes a title on Enhanced with a usable package run as Ace). Authentic is the game as
        released, with no 60 FPS game logic. */
@@ -4583,6 +4602,17 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
         out->enhancement_shown = false;
     }
     if (index != app->selected_game_index || !out->ace_shown) return;
+    player_app_title_package_notice(app, index, player->package_notice,
+                                    sizeof(player->package_notice));
+    out->package_notice = player->package_notice;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    if (strcmp(player->package_notice_reported, out->package_notice) != 0) {
+        snprintf(player->package_notice_reported, sizeof(player->package_notice_reported), "%s",
+                 out->package_notice);
+        printf("[PLAYER_UI_TEST] next_ui_package_notice disc=%s line=%s\n", game->disc_id,
+               out->package_notice);
+    }
+#endif
     if (play.mode == PLAYER_PLAY_AUTHENTIC) {
         out->ace_line = NK_UI_STR(ADAPTER_TITLE_AUTHENTIC_DESCRIPTION);
     } else {

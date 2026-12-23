@@ -23426,6 +23426,176 @@ static void test_play_mode_load_settings(void) {
            "launches them\n");
 }
 
+/* What a game's page says about the packages added for it (#4964, #4965; contract 9.8, 9.9 and
+ * 10.5): a switch works only in a game whose own package declares it, two packages that change
+ * the same instruction are never built together, and a file that is not used is named. */
+static void write_title_package(const char *folder, const char *leaf, const char *id,
+                                const char *fields) {
+    char path[900], text[1024];
+    snprintf(path, sizeof(path), "%s%c%s", folder, nk_platform_path_separator(), leaf);
+    assert(snprintf(text, sizeof(text), "{\"id\": \"%s\", \"target_title_id\": \"fixture-title\"%s}",
+                    id, fields) < (int)sizeof(text));
+    write_text_file(path, text);
+}
+
+static void remove_title_package(const char *folder, const char *leaf) {
+    char path[900];
+    snprintf(path, sizeof(path), "%s%c%s", folder, nk_platform_path_separator(), leaf);
+    assert(remove(path) == 0);
+}
+
+static void test_title_package_switches_and_notices(void) {
+    char sep = nk_platform_path_separator();
+    char cache_root[512], root[700], folder[760], settings[800];
+    char notice[PLAYER_PACKAGE_NOTICE_CAP];
+    assert(nk_platform_get_path(NK_PATH_CACHE, cache_root, sizeof(cache_root)));
+    snprintf(root, sizeof(root), "%s%ctitle_packages_probe", cache_root, sep);
+    snprintf(folder, sizeof(folder), "%s%cenhancements", root, sep);
+    snprintf(settings, sizeof(settings), "%s%csettings.json", root, sep);
+    assert(nk_platform_mkdir_p(folder));
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    PlayerApp *back = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app && back);
+    player_app_settings_init_default(&app->settings);
+    assert(strlen(root) < sizeof(app->runtime_root) && strlen(settings) < sizeof(app->settings_path));
+    memcpy(app->runtime_root, root, strlen(root) + 1u);
+    memcpy(app->settings_path, settings, strlen(settings) + 1u);
+    /* Two games with a package each: only the first one's declares Ace parts. */
+    app->game_count = 3;
+    for (int i = 0; i < 3; i++) {
+        snprintf(app->games[i].disc_id, sizeof(app->games[i].disc_id), "TEST9600%d", i + 1);
+        snprintf(app->games[i].title_id, sizeof(app->games[i].title_id), "fixture-title");
+    }
+    write_title_package(folder, "test96001-60hz.json", "one-60hz",
+                        ", \"ace_parts\": {\"load\": {\"sites\": []},"
+                        " \"soft_shadows\": {\"textures\": []}}");
+    write_title_package(folder, "test96002-60hz.json", "two-60hz", "");
+    player_app_refresh_title_enhancements(app);
+    /* Outside Ace the page already says "Available only in Ace". */
+    assert(!player_app_title_part_missing(app, 1, PLAYER_PART_SHADOW)[0]);
+    for (int i = 0; i < 2; i++) {
+        for (int step = 0; step < 3; step++) player_app_cycle_title_play_mode(app, i);
+        assert(player_app_title_play_mode(app, i) == PLAYER_PLAY_ACE);
+    }
+    assert(!player_app_title_part_missing(app, 0, PLAYER_PART_SHADOW)[0]);
+    assert(strstr(player_app_title_part_missing(app, 1, PLAYER_PART_SHADOW), "no soft shadows"));
+    assert(strstr(player_app_title_part_missing(app, 0, PLAYER_PART_CULL), "no culling package"));
+    assert(!player_app_title_part_missing(app, 1, PLAYER_PART_FILTERING)[0]);
+    assert(player_app_title_can_choose_short_waits(app, 0));
+    assert(!player_app_title_can_choose_short_waits(app, 1));
+    /* The same switch in two games keeps one value for each, also after a restart. */
+    player_app_cycle_title_part(app, 0, PLAYER_PART_SHADOW);
+    assert(player_app_title_part(app, 0, PLAYER_PART_SHADOW) == 1 &&
+           player_app_title_part(app, 1, PLAYER_PART_SHADOW) == -1);
+    assert(player_app_save_settings(app, settings) == NK_OK &&
+           player_app_load_settings(back, settings) == NK_OK);
+    const PlayerTitlePlay *one = player_settings_title_play(&back->settings, "TEST96001");
+    const PlayerTitlePlay *two = player_settings_title_play(&back->settings, "TEST96002");
+    assert(one && one->part[PLAYER_PART_SHADOW] == 1 && two && two->part[PLAYER_PART_SHADOW] == -1);
+
+    /* The culling package beside the timing package: usable together, or not together when they
+       name one site id or one instruction. */
+    static const char k_timing[] =
+        ", \"sites\": [{\"id\": \"T1\", \"function\": \"fixture_step\", \"insn_offset\": 8}],"
+        " \"ace_parts\": {\"load\": {\"sites\": [{\"id\": \"L1\", \"function\": \"fixture_load\","
+        " \"insn_offset\": 4}]}},"
+        " \"update_boundary\": {\"function\": \"fixture_frame\", \"insn_offset\": 0}%s";
+    static const char k_cull[] =
+        ", \"category\": \"guest_memory_code_hook\","
+        " \"sites\": [{\"id\": \"%s\", \"function\": \"%s\", \"insn_offset\": %d}]%s";
+    static const char k_map_a[] = ", \"site_map\": {\"fixture_step\": \"0x00001000\"}";
+    static const struct {
+        const char *id, *function;
+        int offset;
+        const char *timing_map, *cull_map;
+        bool clash;
+    } cases[] = {
+        {"C1", "fixture_camera", 8, "", "", false},
+        {"C1", "fixture_step", 12, "", "", false},
+        {"T1", "fixture_camera", 8, "", "", true},
+        {"C1", "fixture_step", 8, "", "", true},
+        {"C1", "fixture_load", 4, "", "", true},
+        {"C1", "fixture_frame", 0, "", "", true},
+        /* Published packages: one address under two names, and one name at two addresses. */
+        {"C1", "fixture_camera", 4, k_map_a,
+         ", \"site_map\": {\"fixture_camera\": \"0x00001004\"}", true},
+        {"C1", "fixture_step", 8, k_map_a,
+         ", \"site_map\": {\"fixture_step\": \"0x00002000\"}", false},
+    };
+    player_app_cycle_title_part(app, 0, PLAYER_PART_CULL);
+    assert(player_app_title_part(app, 0, PLAYER_PART_CULL) == 1);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char fields[700];
+        snprintf(fields, sizeof(fields), k_timing, cases[i].timing_map);
+        write_title_package(folder, "test96001-60hz.json", "one-60hz", fields);
+        snprintf(fields, sizeof(fields), k_cull, cases[i].id, cases[i].function, cases[i].offset,
+                 cases[i].cull_map);
+        write_title_package(folder, "test96001-cull.json", "one-cull", fields);
+        player_app_refresh_title_enhancements(app);
+        if (app->title_enhancements[0].cull_conflict != cases[i].clash) {
+            fprintf(stderr, "FAIL: package clash case %zu\n", i);
+        }
+        assert(app->title_enhancements[0].cull_conflict == cases[i].clash);
+        /* Failing before: the clashing pair was selected, and its build could only fail. */
+        assert(strcmp(app->games[0].enhancement_package_id,
+                      cases[i].clash ? "one-60hz" : "one-60hz+one-cull") == 0);
+        assert((player_app_title_cull_problem(app, 0)[0] != '\0') == cases[i].clash);
+        assert((player_app_title_part_missing(app, 0, PLAYER_PART_CULL)[0] != '\0') ==
+               cases[i].clash);
+        /* Each package still works without the other. */
+        player_app_set_title_60hz(app, 0, false);
+        assert(strcmp(app->games[0].enhancement_package_id, "one-cull") == 0 &&
+               !player_app_title_cull_problem(app, 0)[0]);
+        player_app_set_title_60hz(app, 0, true);
+        player_app_title_package_notice(app, 0, notice, sizeof(notice));
+        assert(notice[0] == '\0');
+    }
+
+    /* A broken package beside a good one: the good game is untouched, the other says why and
+       still plays without it. Failing before: only a game already in Ace said so. */
+    write_title_package(folder, "test96003-60hz.json", "three-60hz", ", \"oops\"");
+    player_app_refresh_title_enhancements(app);
+    assert(app->title_enhancements[0].available && !app->title_enhancements[2].available);
+    assert(!app->games[2].enhancement_package_id[0] && !player_app_title_60hz_blocked(app, 2));
+    player_app_title_package_notice(app, 2, notice, sizeof(notice));
+    assert(strcmp(notice, "Its enhancement package is not valid JSON. "
+                          "The game plays without it.") == 0);
+
+    /* Files Nakagawa does not read: named for their own game only. A symbol map beside a private
+       package, another kind of file and another game's file are not named. */
+    write_title_package(folder, "test96002-tweak.json", "tweak", "");
+    write_title_package(folder, "TEST96002-camera.JSON", "camera", "");
+    write_title_package(folder, "test96002-60hz.symbols.json", "symbols", "");
+    write_title_package(folder, "test96002-notes.txt", "notes", "");
+    write_title_package(folder, "test96009-tweak.json", "other", "");
+    player_app_refresh_title_enhancements(app);
+    player_app_title_package_notice(app, 1, notice, sizeof(notice));
+    assert(strcmp(notice, "TEST96002-camera.JSON in the enhancements folder is not used. For this "
+                          "game, Nakagawa reads only test96002-60hz.json and test96002-cull.json. "
+                          "1 more file for this game is not used either.") == 0);
+    player_app_title_package_notice(app, 0, notice, sizeof(notice));
+    assert(notice[0] == '\0');
+    /* A change on the page reads the folder again. */
+    remove_title_package(folder, "TEST96002-camera.JSON");
+    player_app_set_title_60hz(app, 1, false);
+    player_app_title_package_notice(app, 1, notice, sizeof(notice));
+    assert(strncmp(notice, "test96002-tweak.json ", 21) == 0 && !strstr(notice, "more file"));
+
+    static const char *const files[] = {
+        "test96001-60hz.json", "test96001-cull.json", "test96002-60hz.json", "test96003-60hz.json",
+        "test96002-tweak.json", "test96002-60hz.symbols.json", "test96002-notes.txt",
+        "test96009-tweak.json"
+    };
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) remove_title_package(folder, files[i]);
+    remove(settings);
+    (void)test_rmdir(folder);
+    (void)test_rmdir(root);
+    free(back);
+    free(app);
+    puts("PASS: a game's switches follow its own package, clashing packages are never built "
+         "together, and unused package files are named");
+}
+
 static void test_auto_load_player_path(void) {
     const char sep = nk_platform_path_separator();
     char cache_root[512], root[700], path[800];
@@ -33461,6 +33631,7 @@ int main(int argc, char **argv) {
     test_play_mode_stick_settings();
     test_play_mode_load_settings();
     test_auto_load_player_path();
+    test_title_package_switches_and_notices();
     test_play_mode_ssaa_settings();
     test_ssaa_guard();
     test_play_mode_mips_settings();
