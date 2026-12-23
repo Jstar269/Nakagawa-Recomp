@@ -1340,13 +1340,22 @@ static int sas_next_sample(SasVoice *v, int *sample) {
             else return 0;
         }
         *sample = (int16_t)MEM_R16(v->pcm + v->pcm_pos * 2u);
-        v->pcm_pos++;
         return 1;
     }
     if (v->type != SAS_VOICE_VAG) return 0;
     if (v->bufi >= v->bufn && !sas_vag_block(v)) return 0;
     *sample = v->buf[v->bufi];
     return 1;
+}
+
+/* How far a voice moves through its source per output sample, 0x1000 = one source sample. A PCM
+ * voice follows a pitch below 0x1000 and plays at 0x1000 above it. PSP-SAS-003 (PSP-3000, system
+ * software 6.61; docs/HARDWARE_ORACLE.md) measures both sides: a PCM ramp of 8 per sample rises 4
+ * per output sample on average at pitch 0x0800 and 8 at 0x2000. The other pitches below 0x1000
+ * follow the same scale, which that record also shows for VAG voices; none is measured for PCM. */
+static uint32_t sas_voice_step(const SasVoice *v) {
+    uint32_t step = (uint32_t)(v->pitch > 0 ? v->pitch : 0x1000);
+    return v->type == SAS_VOICE_PCM && step > 0x1000u ? 0x1000u : step;
 }
 
 /* Live end bits: bit N is set when voice N is off. PSPSDK (pspsascore.h) says the end flags
@@ -1365,10 +1374,11 @@ static uint32_t sas_live_end_flags(void) {
  * a 12-bit fraction advances by the pitch (0x1000 = one source sample per output sample) and every
  * whole step moves to the next decoded sample. A pitch above 0x1000 skips samples with no low-pass
  * filter (aliasing), and one below repeats them (images of the source band). A step that runs past
- * the end of a 28-sample VAG block lands on the next block's first sample, and PCM and noise
- * voices ignore the pitch. This rule has been in the mixer since the initial public export
- * (2026-08-11), inherited with this file; no physical-PSP measurement of the SAS core's own
- * interpolation backs it.
+ * the end of a 28-sample VAG block lands on the next block's first sample. A PCM voice steps the
+ * same way but no faster than 0x1000 (sas_voice_step), and a noise voice ignores the pitch. Holding
+ * a sample is not what a PSP does: PSP-SAS-003 has a VAG voice at pitch 0x1800 play -1663 between
+ * -1791 and -1535. The published values do not say enough to replace the hold (#5653): which
+ * position the first output sample has, and what plays at other fractions and in a PCM voice.
  *
  * With sas=sinc (#2054, docs/ENHANCEMENT_CONTRACT.md section 10.7) a VAG voice runs the same loop:
  * its decode position, fraction, envelope, end of sample and end flags are the authentic ones. The
@@ -1527,10 +1537,11 @@ static void sas_mix_stateful(uint32_t out, int add, int32_t in_gain_l, int32_t i
                 mixsl[i] += (s_env * v->effect_l) >> 12;
                 mixsr[i] += (s_env * v->effect_r) >> 12;
             }
-            v->frac += (uint32_t)(v->pitch > 0 ? v->pitch : 0x1000);
+            v->frac += sas_voice_step(v);
             while (v->frac >= 0x1000) {
                 v->frac -= 0x1000;
                 if (v->type == SAS_VOICE_VAG) v->bufi++;
+                else if (v->type == SAS_VOICE_PCM) v->pcm_pos++;
             }
         }
         if (rs) sas_mix_band_limited(v, &pre, &grain, mixl, mixr, mixsl, mixsr);

@@ -56431,7 +56431,7 @@ static void test_sas_envelope_nonlinear_decay_keeps_ppsspp_rule(void) {
  *   volume (0x800, so 0x037f on every plane); a second __sceSasInit after SetVolume 0x800 restores 0x06fe.
  * - Pitch: every __sceSasCore returns 0, the envelope height is 0x3ff00000 and __sceSasGetEndFlag returns
  *   0xfffffffe; the stepped VAG gives 28 output samples per block at pitch 0x1000 and 10 or 11 at 0x2a00, and
- *   the PCM ramp rises 8 per output sample at 0x2000.
+ *   the PCM ramp rises 8 per output sample at 0x2000 and 4 on average at 0x0800.
  *
  * Published values this runtime does not reproduce. The cells print each as a named KNOWN DEVIATION line and
  * do not assert it; all of them belong to the mixer (__sceSasCore), which is not reviewed here:
@@ -56440,9 +56440,7 @@ static void test_sas_envelope_nonlinear_decay_keeps_ppsspp_rule(void) {
  *   what the floor of -1790.25 gives.
  * - The PSP's output starts with 33 zero samples after KeyOn; this runtime has no key-on delay (#1296).
  * - At pitch 0x1800 the PSP plays an in-between sample at some block ends (-1663 between -1791 and -1535);
- *   this mixer holds each sample (zero-order hold) and never plays one.
- * - The PCM ramp rises 4 per output sample on average at pitch 0x0800 on the PSP; this mixer plays a PCM voice
- *   at one sample per output sample whatever its pitch, so it rises 8. */
+ *   this mixer holds each sample (zero-order hold) and never plays one. */
 #define NID_SAS_MIX_CORE_WITH_MIX 0x50a14dfcu
 #define NID_SAS_MIX_SET_VOLUME    0x440ca7d8u
 #define NID_SAS_MIX_SET_VOICE     0x99944089u
@@ -57020,11 +57018,51 @@ static void test_sas_mix_psp_sas_003_pitch_cells(void) {
             if (k_sas_mix_pitch_cells[i].pitch == 0x2000) {
                 expect(per_sample == 8, "sas-mix-p-pcm-2000-g*: the PCM ramp 8 * i rises 8 per output sample at "
                        "pitch 0x2000");
-            } else if (per_sample != 4) {
-                printf("sas-mix: KNOWN DEVIATION %s rises %d per output sample, the PSP 4 on average "
-                       "(PSP-SAS-003 sas-mix-p-%s-g*; this mixer plays a PCM voice at one sample per output "
-                       "sample)\n", name, per_sample, name);
+            } else {
+                expect(per_sample == 4, "sas-mix-p-pcm-0800-g*: the PCM ramp 8 * i rises 4 per output sample on "
+                       "average at pitch 0x0800");
             }
+        }
+    }
+}
+
+/* A PCM voice below pitch 0x1000 (#5633): its position follows the pitch, so at 0x0800 (measured, PSP-SAS-003)
+ * 50 samples last 100 output samples and a loop returns to its start after them. 0x0400 is the same scale at a
+ * pitch no record measures, and at 0x2000 and 0x1000 the 50 samples last 50. Which source sample plays between
+ * two whole positions is this mixer's hold, not a PSP value (#5653), so the cells read whole positions only. */
+static void test_sas_pcm_voice_follows_a_low_pitch(void) {
+    static const struct { int32_t pitch; uint32_t outputs_per_sample; } cells[] = {
+        {0x0400, 4u}, {0x0800, 2u}, {0x1000, 1u}, {0x2000, 1u},
+    };
+    enum { SAMPLES = 50, LOOP_START = 20 };
+    CpuState cpu;
+    char what[160];
+    for (size_t i = 0; i < sizeof(cells) / sizeof(cells[0]); i++) {
+        const uint32_t per = cells[i].outputs_per_sample;
+        for (int loop = 0; loop < 2; loop++) {
+            sas_mix_cell_begin(&cpu);
+            for (uint32_t s = 0; s < SAMPLES; s++) MEM_W16(SAS_MIX_PCM + s * 2u, (uint16_t)(0x1000u + 0x100u * s));
+            int setup = sas_mix_init(&cpu, 0u) == 0u;
+            cpu.r[4] = SAS_MIX_CORE; cpu.r[5] = 0u; cpu.r[6] = SAS_MIX_PCM; cpu.r[7] = SAMPLES;
+            cpu.r[8] = loop ? (uint32_t)LOOP_START : 0xffffffffu;
+            setup = setup && sr_syscall(&cpu, NID_SAS_MIX_SET_VOICE_PCM) == 0u &&
+                    sas_mix_set_pitch(&cpu, cells[i].pitch) == 0u && sas_mix_envelope(&cpu) == 0u &&
+                    sas_adsr_key_on(&cpu) == 0u && sas_mix_core(&cpu) == 0u;
+            int plays = setup;
+            for (uint32_t s = 0; s * per < SAS_MIX_GRAIN; s++) {
+                const uint32_t at = s < SAMPLES ? s : LOOP_START + (s - SAMPLES) % (SAMPLES - LOOP_START);
+                const int32_t source = loop || s < SAMPLES ? (int32_t)(0x1000u + 0x100u * at) : 0;
+                const int32_t got = sas_mix_short(2u * s * per);
+                /* The envelope steps to the full height once, then holds 0x3ff00000 of 0x40000000. */
+                const int64_t height = s ? SAS_MIX_TOP_HEIGHT : 0x40000000;
+                if (got != (int32_t)((source * height) >> 30)) plays = 0;
+            }
+            snprintf(what, sizeof(what), "a %s PCM voice at pitch 0x%04x plays each source sample for %u output samples",
+                     loop ? "looping" : "one-shot", (unsigned)cells[i].pitch, (unsigned)per);
+            expect(plays, what);
+            snprintf(what, sizeof(what), "a %s PCM voice at pitch 0x%04x: the end flag after 256 output samples",
+                     loop ? "looping" : "one-shot", (unsigned)cells[i].pitch);
+            expect(sas_mix_end_flag(&cpu) == (loop ? 0xfffffffeu : 0xffffffffu), what);
         }
     }
 }
@@ -84751,6 +84789,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sas_core_with_mix_capture_20261126_voice_advance();
     test_sas_mix_psp_sas_003_volume_cells();
     test_sas_mix_psp_sas_003_pitch_cells();
+    test_sas_pcm_voice_follows_a_low_pitch();
     test_msgpipe_rendezvous();
     test_msgpipe_safety();
     test_msgpipe_blocking();
