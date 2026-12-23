@@ -44,7 +44,7 @@ LittleBigPlanet has an Experimental Ace package.
 level, and nothing past the start of that level has been checked. Its Ace package is off by default, and the version
 that ships hasn't been measured at 60 updates a second ([what is known](#title-compatibility)).
 
-**Linux** x64 is Experimental. No published release has carried a Linux player yet; a release may carry an
+**Linux** x64 is Experimental. No release up to v0.0.4 has a Linux player; a later one may carry an
 Experimental archive ([install and what to check](SETUP.md#linux-x64-archive-experimental)), and the player also
 builds from source. Hosted CI builds the runtime and the player on Linux and smoke-tests them without a display; a
 window, sound and controllers on a real Linux desktop are unreported
@@ -275,7 +275,8 @@ between its guarded start and end. Include the start and exclude the end. Use on
 between successive flips with both endpoints inside the window. Report the range of per-run FPS
 and each run's median and 95th-percentile interval in milliseconds. For the median, average the
 middle pair when the count is even. For p95, sort the intervals and use rank
-`ceil(0.95 × count)`, starting at one.
+`ceil(0.95 × count)`, starting at one. The
+[release baseline command](DEBUGGING.md#the-release-baseline-in-one-command-2750) prints the finished rows.
 
 ## Whole library
 

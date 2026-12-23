@@ -643,6 +643,11 @@ public class LauncherActivity extends SDLActivity {
         File packageInbox = getExternalFilesDir("package-import");
         NakagawaHost.setenv("NK_ANDROID_PACKAGE_INBOX",
                 packageInbox == null ? "" : packageInbox.getAbsolutePath());
+        // SDL's onCreate reports the path of the start's data as a dropped file, and the player would
+        // open it. A file comes in through the launcher's own pickers only (onActivityResult), so the
+        // data is dropped first. SDL reads it nowhere else.
+        Intent start = getIntent();
+        if (start != null) start.setData(null);
         super.onCreate(savedInstanceState);
         String unpackFailure = NakagawaHost.bundledFilesError();
         if (unpackFailure != null && !mBrokenLibraries) showBundledFilesFailure(unpackFailure);

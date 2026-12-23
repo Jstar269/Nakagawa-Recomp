@@ -93,7 +93,7 @@ The **Where** column of each table names the places a code can appear:
 | `PBP_OFFSETS_INVALID` | report, route, disc, player | The PBP's section offsets are out of order or outside the file. |
 | `PBP_PACKAGE_UNSUPPORTED` | report, route, disc, player | The PBP is neither a PSN release of a UMD game nor homebrew, the only kinds Nakagawa converts. A package whose program is encrypted and whose `DATA.PSAR` holds data that is not a disc image is refused this way before any key is read ([Encrypted executables](SETUP.md#encrypted-executables)). |
 | `PBP_SFO_INVALID` | report, route, disc, player | The PBP's title information (`PARAM.SFO`) cannot be read. |
-| `SOURCE_NOT_FOUND` | player | The game's source file is no longer where the library recorded it. |
+| `SOURCE_NOT_FOUND` | player | The file chosen to add is not there: it may have been moved or deleted. |
 
 ## decrypt
 
@@ -429,8 +429,8 @@ Do not rename, remove or rewrite modules in the original image.
 | `DISC_IMPORT_FAILED` | player | The launcher could not copy the picked Android document into its library. The message names the cause. |
 | `DISC_PATH_TOO_LONG` | player | The disc image picked in the file picker, or dropped alone on the window, is in a folder too deep to read, so it was not added. |
 | `DISC_PICKER_FAILED` | player | The file picker for a disc image could not open, whichever button or key opened it (such as **Choose a disc image** or **Choose an .iso file**). The card's details give the system's reason. Nothing was added. |
-| `DISK_FULL` | player | The disk is full. |
-| `DISK_WRITE_FAILED` | player | The Python runtime's staging folder could not be prepared, or its files could not be moved into app data. |
+| `DISK_FULL` | player | The system reported that the disk is full while a file or folder was being saved. |
+| `DISK_WRITE_FAILED` | player | A folder or file for the build tools could not be made or written, or the Python runtime could not be prepared or moved into app data. When the system gave a reason, the message includes it. |
 | `ERROR_UNKNOWN` | player | The player raised an error without a code. This is a defect in the player. |
 | `FACTORY_RESET_BUSY` | player | Factory reset has to wait for a running operation. |
 | `FACTORY_RESET_FAILED` | player | Factory reset did not finish. |
@@ -490,10 +490,10 @@ Do not rename, remove or rewrite modules in the original image.
 | `UPDATE_CHECKSUM_WRONG_FILE` | player | The release's checksum file is for another file than this system's download. |
 | `UPDATE_DOWNLOAD_CANCELLED` | player | The update download was cancelled. |
 | `UPDATE_DOWNLOAD_REMOVED` | player | The checked download is no longer in its folder. |
-| `UPDATE_HASH_MISMATCH` | player | The download did not match the release's SHA-256. |
+| `UPDATE_HASH_MISMATCH` | player | The download did not match the release's SHA-256, when it arrived or when it was checked again at Install. Nakagawa deletes it; when it cannot, the message does not say so. Nothing is installed. |
 | `UPDATE_INCOMPLETE_DOWNLOAD` | player | The download is not the size the release lists. |
 | `UPDATE_INSTALLED_BY_SETUP` | player | This copy was installed with Setup, so it updates by running the new release's Setup. |
-| `UPDATE_INSTALL_ARCHIVE_UNVERIFIED` | player | Linux could not verify a sealed copy of the downloaded archive against the signed checksum. Download the new version again. |
+| `UPDATE_INSTALL_ARCHIVE_UNVERIFIED` | player | The downloaded file could not be read again before unpacking, for example because another program was writing it, or on Linux no sealed copy of it could be made. Nothing is installed. Download the new version again. |
 | `UPDATE_INSTALL_EXISTS` | player | The new version is already unpacked. |
 | `UPDATE_INSTALL_INCOMPLETE` | player | What was unpacked is not a whole release, so Nakagawa removed it: a file the release's `SHA256SUMS.txt` lists, or the player itself, is missing, or there is no `SHA256SUMS.txt`. On Linux also a link, a special file or an entry outside the archive's one folder, or a player that is not marked as a program. The download was checked before, so on Windows a missing file means unpacking lost it, often to Windows Security. |
 | `UPDATE_INSTALL_LEFTOVER` | player | A folder Nakagawa did not make is where the new version unpacks. (Nakagawa's own unpack left by an interrupted install is removed on the next try.) |

@@ -517,7 +517,8 @@ silent run never shows):
    five data folders (`config`, `data`, `cache`, `logs` and `saves`) are gone. Anything else in
    `%LOCALAPPDATA%\Nakagawa` stays, such as a factory-reset backup (`<folder>-backup-<time>`), and so does that folder
    while it holds anything. One of the five that is a junction or symbolic link stays too: nothing is deleted through
-   a link.
+   a link. Data outside that folder stays as well; [the setup guide](SETUP.md#install-update-and-uninstall-windows)
+   lists where it can be.
 5. Uninstall while the player runs: Retry/Cancel appears and nothing is removed until the player is closed.
 6. The SmartScreen text on first run matches the release notes.
 
@@ -731,6 +732,18 @@ recording's executable and uses the unpaced deterministic clock. For frame-deliv
 repeat the qualified inputs from the same starting state with normal real-time pacing. Verify
 both landmarks each time, in Authentic and in Ace where the title has a timing package. Use the
 [guarded benchmark runs from #2574, stage 4](https://github.com/Jstar269/Nakagawa-Recomp/issues/2574).
+
+One command does the paced runs. Prepare its
+[private plan](DEBUGGING.md#the-release-baseline-in-one-command-2750) before release day, and check it
+against the candidate without `--baseline-out`. Then leave the PC idle and start:
+
+```powershell
+python tools/perf_attribution.py --release-baseline <private plan.json> --candidate <full candidate commit> `
+    --baseline-out <private folder>
+```
+
+It refuses an invalid run by name, repeats it where that can help, and prints the table rows for the compatibility
+document and the lines for the release notes. Each row says how many runs were refused. The replay check of both landmarks above stays a separate step.
 
 For each title and mode, match the flip observations and wall-clock intervals from the same
 paced run to both guarded edges. Preserve the order of events that share a VBlank. The ordered
