@@ -47749,15 +47749,75 @@ static void test_ge_signal_handler_dispatch(void) {
     sr_test_guest_fn_reset();
 }
 
-/* The list's own CALL and RET, and a run that does not reach its END. A CALL past the call
- * stack's 32 levels and a RET with an empty stack have no modelled result, so each stops the
- * run by name at that command, as a refused SIGNAL does. Before, both were skipped and the
- * list ran on into the words after them. A list that runs 2^20 commands in one run used to
+/* The hardware call stack holds two callers (#5688, recorded on a PSP by pspautotests
+ * tests/gpu/callstack/depth): a CALL made with two open is skipped and the list goes on after it.
+ * A SIGNAL CALL starts the count again and its SIGNAL RET brings the old count back. Every
+ * function writes a register of its own, so a skipped call and a lost return both show. */
+static void gcd_put(uint32_t at, const uint32_t *words, uint32_t count) {
+    for (uint32_t i = 0; i < count; i++) MEM_W32(at + i * 4u, words[i]);
+}
+
+static void test_ge_list_call_depth(void) {
+    enum { TOP = 0x946000, F1 = 0x946100, F2 = 0x946200, F3 = 0x946300, S0 = 0x946400,
+           S1 = 0x946500, S2 = 0x946600, CLEAR = 0x946700 };
+    const uint32_t seg = 0x08000000u, call = 0x0a000000u, ret = 0x0b000000u;
+    const uint32_t clear[] = {0xcd000000u, 0xce000000u, 0xcf000000u, 0x54000000u, 0x58000000u,
+                              0x5b000000u, 0x0c000000u};
+    const uint32_t top[] = {0x13000000u, 0x10080000u, call | F1, 0x5b000005u, 0x0f000000u, 0x0c000000u};
+    const uint32_t f1[] = {call | F2, 0xcd000001u, ret};
+    const uint32_t f2[] = {call | F3, 0xce000002u, ret};
+    const uint32_t f3[] = {0xcf000003u, ret};
+    /* The second function, with two CALLs open, makes a SIGNAL CALL and then the CALL again. The
+     * signal's code calls two deep and tries a third. */
+    const uint32_t f2_signal[] = {0x0e110000u | ((seg | S0) >> 16), 0x0c000000u | (S0 & 0xffff),
+                                  call | F3, 0xce000002u, ret};
+    const uint32_t s0[] = {call | S1, 0x0e120000u, 0x0c000000u};
+    const uint32_t s1[] = {call | S2, 0x58000004u, ret};
+    const uint32_t s2[] = {call | F3, 0x54000006u, ret};
+#define GCD_PUT(at, words) gcd_put(seg | (at), words, (uint32_t)(sizeof(words) / sizeof((words)[0])))
+#define GCD_REG(cmd) gsw_call(NID_SCE_GE_GET_CMD, cmd, 0u, 0u, 0u)
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_ge_lists_reset();
+    GCD_PUT(CLEAR, clear);
+    GCD_PUT(TOP, top);
+    GCD_PUT(F1, f1);
+    GCD_PUT(F2, f2);
+    GCD_PUT(F3, f3);
+    GCD_PUT(S0, s0);
+    GCD_PUT(S1, s1);
+    GCD_PUT(S2, s2);
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    (void)ge_run_list(seg | CLEAR, 0);
+    uint32_t id = gsw_call(NID_SCE_GE_LIST_ENQUEUE, seg | TOP, 0u, 0xffffffffu, 0u);
+    expect(GCD_REG(0xcfu) == 0u, "a CALL with two CALLs open is skipped");
+    expect(gsw_call(NID_SCE_GE_LIST_SYNC, id, 1u, 0u, 0u) == 0u && GCD_REG(0xceu) == 2u &&
+               GCD_REG(0xcdu) == 1u && GCD_REG(0x5bu) == 5u,
+           "the list goes on after the skipped CALL, returns from both CALLs and reaches its END");
+
+    GCD_PUT(F2, f2_signal);
+    (void)ge_run_list(seg | CLEAR, 0);
+    id = gsw_call(NID_SCE_GE_LIST_ENQUEUE, seg | TOP, 0u, 0xffffffffu, 0u);
+    expect(GCD_REG(0x58u) == 4u && GCD_REG(0x54u) == 6u,
+           "a SIGNAL CALL starts the count again: two more CALLs run");
+    expect(GCD_REG(0xcfu) == 0u,
+           "the third CALL below the SIGNAL CALL is skipped, and so is one after its SIGNAL RET");
+    expect(gsw_call(NID_SCE_GE_LIST_SYNC, id, 1u, 0u, 0u) == 0u && GCD_REG(0xceu) == 2u &&
+               GCD_REG(0xcdu) == 1u && GCD_REG(0x5bu) == 5u && sr_hle_test_unmodelled_stops() == stops,
+           "the list returns through the SIGNAL CALL and both CALLs to its END, with no stop");
+    sr_hle_test_ge_lists_reset();
+#undef GCD_REG
+#undef GCD_PUT
+}
+
+/* A RET with no modelled result, and a run that does not reach its END. A RET with an empty
+ * stack stops the run by name at that command, as a refused SIGNAL does. Before, it was skipped
+ * and the list ran on into the words after it. A list that runs 2^20 commands in one run used to
  * end that run as a stall nobody asked for, with nothing reported: a list without a stall
  * address never reached its END. Now the run stops and resumes there, as at a preemption,
  * and a run that cannot resume stops by name. */
 static void test_ge_list_call_ret_faults_and_long_runs(void) {
-    const uint32_t cl = 0x08946000u, rl = 0x08946100u, fog = 0x08946200u;
+    const uint32_t rl = 0x08946100u, fog = 0x08946200u;
     const uint32_t ll = 0x09000000u, long_nops = (1u << 20) + 8u;
     char fault[160];
     reset_fixture();
@@ -47768,34 +47828,14 @@ static void test_ge_list_call_ret_faults_and_long_runs(void) {
     MEM_W32(fog, 0xcd000000u);                  /* FOG1 0 */
     MEM_W32(fog + 4u, 0x0c000000u);
 
-    /* A CALL to itself: the 33rd CALL finds the stack full. */
-    MEM_W32(cl, 0x13000000u);                   /* OFFSETADDR 0 */
-    MEM_W32(cl + 4u, 0x10080000u);              /* BASE 0x08 */
-    MEM_W32(cl + 8u, 0x0a000000u | ((cl + 8u) & 0x00ffffffu));   /* CALL itself */
-    MEM_W32(cl + 12u, 0xcd0000bbu);             /* FOG1: reached only if the CALL runs on */
-    MEM_W32(cl + 16u, 0x0f000000u);             /* FINISH */
-    MEM_W32(cl + 20u, 0x0c000000u);             /* END */
-    (void)ge_run_list(fog, 0);
-    uint32_t stops = sr_hle_test_unmodelled_stops();
-    uint32_t id = gsw_call(NID_SCE_GE_LIST_ENQUEUE, cl, 0u, 0xffffffffu, 0u);
-    expect(sr_hle_test_unmodelled_stops() == stops + 1u &&
-               gsw_call(NID_SCE_GE_LIST_SYNC, id, 1u, 0u, 0u) != 0u &&
-               gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0u,
-           "a CALL with the GE call stack full stops the run by name, and the list does not run on");
-    sr_hle_test_ge_lists_reset();
-    (void)ge_take_signal_fault(NULL, 0);
-    expect(ge_run_list(cl, 0) == cl + 8u && ge_take_signal_fault(fault, sizeof fault) &&
-               strstr(fault, "CALL with the call stack full") != NULL,
-           "the full-stack CALL is named at its own address");
-
     /* A RET with nothing called. */
     MEM_W32(rl, 0x0b000000u);                   /* RET */
     MEM_W32(rl + 4u, 0xcd0000bbu);              /* FOG1: reached only if the RET runs on */
     MEM_W32(rl + 8u, 0x0f000000u);
     MEM_W32(rl + 12u, 0x0c000000u);
     (void)ge_run_list(fog, 0);
-    stops = sr_hle_test_unmodelled_stops();
-    id = gsw_call(NID_SCE_GE_LIST_ENQUEUE, rl, 0u, 0xffffffffu, 0u);
+    uint32_t stops = sr_hle_test_unmodelled_stops();
+    uint32_t id = gsw_call(NID_SCE_GE_LIST_ENQUEUE, rl, 0u, 0xffffffffu, 0u);
     expect(sr_hle_test_unmodelled_stops() == stops + 1u &&
                gsw_call(NID_SCE_GE_LIST_SYNC, id, 1u, 0u, 0u) != 0u &&
                gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0u,
@@ -84360,6 +84400,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_enqueue_busy_uses_the_paused_resume_address();
     test_ge_signal_jump_call_ret();
     test_ge_signal_handler_dispatch();
+    test_ge_list_call_depth();
     test_ge_list_call_ret_faults_and_long_runs();
     test_ge_block_transfer_unmeasured_stride_is_named();
     test_ge_stopped_run_keeps_the_list_totals();

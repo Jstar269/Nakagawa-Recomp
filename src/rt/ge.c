@@ -758,8 +758,6 @@ uint32_t ge_cpu_profile_validate(const GeCpuProfileStats *s, char *detail, size_
 }
 
 uint32_t g_ge_stall_addr = 0;
-static uint32_t s_stack_pc[32], s_stack_offset[32];
-static int s_sp = 0;
 /* SIGNAL list control. A SIGNAL whose behaviour is JUMP, CALL or RET (0x10..0x16) and the END
  * after it are a jump, call or return the GE driver makes in software: its interrupt handler
  * saves the caller on the list's own stack, which holds as many entries as the numStacks the
@@ -768,6 +766,14 @@ static int s_sp = 0;
  * s_hw_floor is the depth its RET cannot pop below; a SIGNAL RET restores the caller's list
  * address, offset, base and hardware CALL depth. */
 #define GE_SIGNAL_STACK_CAPACITY 256u   /* sceGeListEnQueue refuses numStacks >= 256 */
+/* The hardware CALL stack holds two callers. A CALL with both in use does nothing: the list goes
+ * on at the word after it, and the next RET returns from the second CALL (#5688, recorded on a
+ * PSP by pspautotests tests/gpu/callstack/depth). Every SIGNAL CALL frame starts with an empty
+ * stack of its own, so the storage holds one for the list and one for each frame. */
+#define GE_CALL_DEPTH 2
+#define GE_CALL_STACK_CAPACITY (GE_CALL_DEPTH * (GE_SIGNAL_STACK_CAPACITY + 1u))
+static uint32_t s_stack_pc[GE_CALL_STACK_CAPACITY], s_stack_offset[GE_CALL_STACK_CAPACITY];
+static int s_sp = 0;
 typedef struct {
     uint32_t pc, offset, base;
     int hw_sp, hw_floor;
@@ -9597,7 +9603,7 @@ static void ge_run_close(unsigned long sig, unsigned long prims) {
     s_list_prims += prims;
 }
 
-/* A fault in the list's own flow (a CALL past the stack, a RET below it, a run that cannot
+/* A fault in the list's own flow (a RET with an empty call stack, a run that cannot
  * stop to resume): the same named stop as a SIGNAL the driver refuses (ge_signal_fail),
  * which hle_ge.c reports through ge_take_signal_fault; the list stays at `pc`. */
 static void ge_list_fail(uint32_t list_addr, uint32_t pc, const char *why) {
@@ -9842,18 +9848,14 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
                 ge_list_window_drop(&lw);
 #endif
                 break;
-            /* A CALL past the stack's depth, or a RET with nothing to return to (an empty
-             * stack, or the floor a SIGNAL CALL set), has no modelled result: the list stops
-             * there by name instead of running on into the words after it. */
             case GE_CALL:
-                if (s_sp>=(int)(sizeof(s_stack_pc)/sizeof(s_stack_pc[0]))) {
-                    ge_run_close(sig, prims);
-                    ge_list_fail(list_addr, addr - 4u, "CALL with the call stack full (32 levels)");
-                    return addr - 4u;
-                }
+                if (s_sp - s_hw_floor >= GE_CALL_DEPTH) break;   /* the PSP skips it */
                 s_stack_pc[s_sp]=addr; s_stack_offset[s_sp]=ge.offset; s_sp++;
                 addr=ge_rel_addr(data&0x00FFFFFCu);
                 break;
+            /* A RET with nothing to return to (an empty stack, or the floor a SIGNAL CALL set) has
+             * no modelled result: the list stops there by name instead of running on into the
+             * words after it. */
             case GE_RET:
                 if (s_sp<=s_hw_floor) {
                     ge_run_close(sig, prims);
