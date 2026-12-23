@@ -464,12 +464,16 @@ affect admission for each draw.
 ### OpenGL and fixed-function stages
 
 Use one project-authored desktop GL 3.3 core and ES 3.0 implementation, with version-specific
-shader preambles and runtime-loaded GL declarations. The first local route is Windows core
-GL, then Linux with Mesa software GL and a separately requested ES context. Require explicit
+shader preambles and runtime-loaded GL declarations. Windows and Linux desktops are the
+first targets together: a stage is finished when its cells pass on both, on Windows in a core GL
+context and on Linux in a core GL and a separately requested ES context. Require explicit
 renderer selection until parity is measured. No bundled ANGLE or PPSSPP imports are needed
 for these stages. Android and applicable boards need their own EGL/device results. Switch
-and web need separate host work. Vita is outside this GLES route. The New 3DS fixed-function
-renderer follows separately, after the neutral seam. Its software SDL presentation and
+and web need separate host work. PS Vita stays a candidate for this route, and nobody has checked it:
+the GE shader needs 32-bit integers, `texelFetch`, `textureGrad`, screen derivatives, flat varyings
+and a uniform block, and the renderer an RGBA8 target with 16-bit depth. Until a Vita graphics library
+is shown to offer those, or another plan for its missing parts exists, the Vita port starts on the
+software GE. The New 3DS fixed-function renderer follows separately, after the neutral seam. Its software SDL presentation and
 emulated software cube exercise a different rendering path.
 
 | Order | Scope and gating dependency |
