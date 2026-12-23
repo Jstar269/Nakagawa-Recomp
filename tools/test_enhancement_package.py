@@ -7650,11 +7650,12 @@ class TestTwoUpdateTransforms(unittest.TestCase):
     CAPABILITIES = ("two_update_motion", "launch_velocity_write")
 
     def _world(self) -> list[int]:
-        return [_lui(V0, 0), _lvs(self.G_VREG, self.DATA, V0), _lui(V0, 0), _lwc1(self.F0, self.DATA + 4, V0),
+        hi = self.DATA >> 16
+        return [_lui(V0, hi), _lvs(self.G_VREG, self.DATA, V0), _lui(V0, hi), _lwc1(self.F0, self.DATA + 4, V0),
                 JR_RA, NOP]
 
     def _integrate(self) -> list[int]:
-        return [_lui(V0, 0), _lwc1(self.F13, self.DATA + 0xC, V0), _lvq(self.GRAVITY_VREG, 0x40, A0),
+        return [_lui(V0, self.DATA >> 16), _lwc1(self.F13, self.DATA + 0xC, V0), _lvq(self.GRAVITY_VREG, 0x40, A0),
                 _lwc1(self.F2, 0x50, A0), _lwc1(self.F4, self.DATA + 8, V0), _fpu_s(0x02, self.F2, self.F2, self.F4),
                 _lwc1(self.F0, self.DATA + 0x10, V0), _fpu_s(0x01, self.F3, self.F0, self.F2), JR_RA, NOP]
 
@@ -8444,6 +8445,38 @@ class TestTwoUpdateTransforms(unittest.TestCase):
                     self.assertIn("enhancement package refused (fail-closed)", output)
                     self.assertIn(why, output)
                     self.assertEqual(text, "")
+
+    def test_a_reference_resolves_in_a_program_loaded_at_the_usual_address(self) -> None:
+        """analyze.Elf moves the sections of a relocatable program to its load address, so the constant
+        reader takes them as they are (#5704): the same references resolve at 0 and at 0x08804000."""
+        from analyze import Elf
+
+        expected = {name: self._resolve()[name] for name in ("GRAVITY", "LAUNCH", "BOOST")}
+        for base in (0, 0x08804000):
+            with self.subTest(base=hex(base)), tempfile.TemporaryDirectory() as tmp_dir:
+                loaded = type(self)()   # the same guest, its words as the loader leaves them at base
+                for name in ("ENTRY", "WORLD", "INTEGRATE", "STATE", "IMPULSE", "LAUNCH", "TUNE", "SURGE",
+                             "END", "DATA"):
+                    setattr(loaded, name, getattr(self, name) + base)
+                words = loaded._words()
+                image = {addr - base: word for addr, word in words.items()}
+                image.update({self.DATA + 4 * i: w for i, w in enumerate(struct.unpack("<5I", self._data()))})
+                elf_bytes = _write_synthetic_mips_elf(
+                    Path(tmp_dir) / "loaded.prx", image, self.ENTRY,
+                    sections=((".text", self.ENTRY, self.END - self.ENTRY, 6), (".rodata", self.DATA, 20, 2)),
+                    elf_type=0xFFA0)
+                elf = Elf(elf_bytes, base=base)
+                read_const = enhancement_package.elf_constant_reader(elf)
+                self.assertEqual(read_const(loaded.DATA, 20), self._data())
+                self.assertIsNone(read_const(loaded.DATA + 20, 4))       # past the section
+                self.assertIsNone(read_const(loaded.ENTRY, 4))           # code is no constant
+                sha256 = hashlib.sha256(elf_bytes).hexdigest()
+                resolved = verify_and_resolve_sites(
+                    loaded._package(words, sha256), executable_sha256=sha256, symbol_to_addr=loaded._symbols(),
+                    read_words_fn=enhancement_package.elf_readers(elf)[0], read_const_fn=read_const,
+                    known_functions=loaded._known())
+                rewrites = {entry["id"]: entry["rewrite"] for entry in resolved.values()}
+                self.assertEqual({name: rewrites[name] for name in expected}, expected)
 
     def test_phase_follows_the_states_float32_time_for_hours(self) -> None:
         """The phase is the parity of the number of updates since the state's time was zero, read
