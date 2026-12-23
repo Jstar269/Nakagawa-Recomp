@@ -202,6 +202,7 @@ extern uint32_t sr_hle_test_unload_module(CpuState *s);
 extern uint32_t sr_hle_test_register_module(const char *path, uint32_t module_start, uint32_t module_stop);
 extern int sr_hle_test_set_module_image(uint32_t uid, uint32_t base, uint32_t end, uint32_t gp);
 extern void sr_hle_test_module_reset(void);
+extern int partition_block_record_free(void);
 /* Test-build-only: drop the virtual system registry and its handles, as a new process starts. */
 extern void sr_hle_test_sysreg_reset(void);
 extern uint32_t sr_hle_test_started_export(uint32_t nid);
@@ -2211,7 +2212,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
         MEM_W32(SYNTH_LIBFONT_READY_WORD, 0x5Au);
         memset(&cpu, 0, sizeof(cpu));
         cpu.r[4] = uid;
-        expect(sr_hle_test_unload_module(&cpu) == 0u &&
+        expect(sr_hle_test_unload_module(&cpu) == uid &&
                    sr_hle_resolve_late_import(SYNTH_LIBFONT_EXPORT_NID) == 0u &&
                    sr_hle_test_started_export(SYNTH_LIBFONT_EXPORT_NID) == 0u,
                "libfont UnloadModule unlinks its export, so a stale import no longer resolves");
@@ -2261,7 +2262,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
                "the reloaded libfont stops through its translated module_stop");
         memset(&cpu, 0, sizeof(cpu));
         cpu.r[4] = reloaded;
-        expect(sr_hle_test_unload_module(&cpu) == 0u &&
+        expect(sr_hle_test_unload_module(&cpu) == reloaded &&
                    sr_hle_test_image_count() == 0u && sr_hle_test_module_count() == 0u,
                "the reloaded libfont unloads and releases its image before the no-stop load");
     }
@@ -2291,7 +2292,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
            "libfont no-stop PRX stops without a guest call or status write");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = without_stop;
-    expect(sr_hle_test_unload_module(&cpu) == 0u,
+    expect(sr_hle_test_unload_module(&cpu) == without_stop,
            "libfont no-stop PRX can be unloaded after StopModule");
 
     /* Phase 3: SR_REAL_MODULE_START=1 keeps translated startup for every module. */
@@ -2960,7 +2961,7 @@ static void test_runtime_placed_hle_shadow(const char *alpha_guest, const char *
                rt_shadow_import() == RT_HLE_SHADOW_HOST,
            "runtime placement: by default a host-served module's start leaves the host handler");
     expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
-               rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u &&
+               rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid &&
                sr_hle_resolve_late_import(RT_HLE_SHADOW_NID) == SR_HLE_LATE_BUILTIN,
            "runtime placement: unloading the unstarted module restores the builtin");
 
@@ -2981,7 +2982,7 @@ static void test_runtime_placed_hle_shadow(const char *alpha_guest, const char *
            "runtime placement: after module start the shadowed import runs the guest body");
     expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
                s_rt_stop_calls == 1u &&
-               rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u &&
+               rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid &&
                !sr_module_code_is_bound(&s_rt_alpha_code, NULL) &&
                sr_hle_resolve_late_import(RT_HLE_SHADOW_NID) == SR_HLE_LATE_BUILTIN &&
                sr_hle_test_started_export(RT_HLE_SHADOW_NID) == 0u,
@@ -3091,7 +3092,7 @@ static void test_runtime_placed_start_thread_parameter(const char *alpha_guest,
            "start thread: module_start runs at the declared priority, stack size and "
            "attribute, user mode, with the module's $gp");
     expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
-               rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
+               rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid,
            "start thread: the declared-thread module stops and unloads");
 
     uid = rt_load(alpha_guest, 0u);
@@ -3103,7 +3104,7 @@ static void test_runtime_placed_start_thread_parameter(const char *alpha_guest,
            "start thread: a start option's priority and stack size win over the declared "
            "ones, and its attribute bits add to the declared attribute");
     expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
-               rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
+               rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid,
            "start thread: the option-started module stops and unloads");
 
     expect(write_runtime_module_prx_full(alpha_path, 1u, 1, RT_EXPORT_NID, "rtplaced", 0u,
@@ -3190,7 +3191,7 @@ static void test_runtime_placed_guest_owned_library(void) {
         }
         expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
                    s_rt_stop_calls == stops + (kill_switch ? 0u : 1u) &&
-                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u &&
+                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid &&
                    sr_hle_resolve_late_import(RT_HLE_SHADOW_NID) == SR_HLE_LATE_BUILTIN &&
                    rt_shadow_import() == RT_HLE_SHADOW_HOST,
                "guest-owned library: unload hands the NID back to host HLE");
@@ -3267,7 +3268,7 @@ static void test_runtime_placed_guest_owned_mpeg(void) {
         }
         expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
                    s_rt_stop_calls == stops + (kill_switch ? 0u : 1u) &&
-                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u &&
+                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid &&
                    sr_hle_resolve_late_import(RT_OWNED_MPEG_NID) == SR_HLE_LATE_BUILTIN &&
                    rt_owned_mpeg_import() == RT_OWNED_MPEG_HOST,
                "guest-owned sceMpeg: unload hands the NID back to host HLE");
@@ -3342,7 +3343,7 @@ static void test_runtime_placed_upper_case_libfont(void) {
            "the host handler");
     expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
                s_rt_stop_calls == stops + 1u &&
-               rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u &&
+               rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid &&
                sr_hle_resolve_late_import(RT_LIBFONT_NID) == SR_HLE_LATE_BUILTIN &&
                rt_libfont_import() == RT_LIBFONT_HOST,
            "upper-case libfont: unload hands the NID back to host HLE");
@@ -3556,7 +3557,7 @@ static void test_runtime_placed_modules(void) {
     rt_capture_begin();
     uint32_t unloaded = rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u);
     out = rt_capture_end();
-    expect(unloaded == 0u && strstr(out, "GUEST_MODULE_UNLOADED: rt-alpha.prx uid=0x") != NULL,
+    expect(unloaded == uid && strstr(out, "GUEST_MODULE_UNLOADED: rt-alpha.prx uid=0x") != NULL,
            "runtime placement: UnloadModule names the retired image");
     expect(!sr_module_code_is_bound(&s_rt_alpha_code, NULL) &&
                sr_lookup(base + RT_QUERY) != rt_alpha_query,
@@ -3577,7 +3578,7 @@ static void test_runtime_placed_modules(void) {
     expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == uid &&
                s_rt_start_calls == 2u &&
                rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
-               rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
+               rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid,
            "runtime placement: the reloaded module runs a full lifecycle");
 
     /* The load option: user partition, Low placement; anything else is named. */
@@ -3614,7 +3615,7 @@ static void test_runtime_placed_modules(void) {
     MEM_W32(RT_OPTION_ADDR + 0u, 16u);   /* `position` lies past the declared size */
     uid = rt_load(alpha_guest, RT_OPTION_ADDR);
     expect(uid != 0u && (uid & 0x80000000u) == 0u &&
-               rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
+               rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid,
            "runtime placement: option fields past the declared size take their defaults");
     uid = rt_load(alpha_guest, 0xFFFFFF00u);
     expect(uid == SCE_KERNEL_ERROR_ILLEGAL_ADDR && !sr_module_code_is_bound(&s_rt_alpha_code, NULL),
@@ -3631,7 +3632,7 @@ static void test_runtime_placed_modules(void) {
            "runtime placement: an absent optional module loads as host-served");
     expect(rt_lifecycle(sr_hle_test_start_module, beta, 0u, 0u, 0u) == beta &&
                rt_lifecycle(sr_hle_test_stop_module, beta, 0u, 0u, 0u) == 0u &&
-               rt_lifecycle(sr_hle_test_unload_module, beta, 0u, 0u, 0u) == 0u &&
+               rt_lifecycle(sr_hle_test_unload_module, beta, 0u, 0u, 0u) == beta &&
                sr_hle_test_module_count() == 0u,
            "runtime placement: a host-served module's lifecycle runs no guest code");
 
@@ -3692,7 +3693,7 @@ static void test_runtime_placed_modules(void) {
         expect(uid != 0u && (uid & 0x80000000u) == 0u &&
                    sr_module_code_is_bound(&s_rt_alpha_code, &base) && base == predicted,
                "runtime placement: LoadModuleByID places the module its descriptor names");
-        expect(rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
+        expect(rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid,
                "runtime placement: the module LoadModuleByID placed unloads");
         memset(&cpu, 0, sizeof(cpu));
         cpu.r[4] = fd;
@@ -3723,7 +3724,7 @@ static void test_runtime_placed_modules(void) {
                "runtime placement: LoadModuleByID of an undeclared path records the module");
         expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == uid &&
                    rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
-                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u &&
+                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid &&
                    sr_hle_test_module_count() == 0u,
                "runtime placement: an undeclared module loaded by descriptor starts host-served");
         memset(&cpu, 0, sizeof(cpu));
@@ -3738,7 +3739,7 @@ static void test_runtime_placed_modules(void) {
          * from its disc. */
         uid = rt_load(undeclared_guest, 0u);
         expect(uid != 0u && (uid & 0x80000000u) == 0u && sr_hle_test_module_count() == 1u &&
-                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
+                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid,
                "runtime placement: LoadModule of an undeclared path that opens records the module");
         hle_test_setenv("SR_BOOT_PATH", "disc0:/PSP_GAME/SYSDIR/EBOOT.BIN");
         uid = rt_load(undeclared_guest, 0u);
@@ -3904,10 +3905,10 @@ static void test_runtime_placed_modules(void) {
 #endif
             uid = rt_load(undeclared_guest, 0u);
             expect(booted && exec_entry != 0u && uid != 0u && (uid & 0x80000000u) == 0u &&
-                       rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
+                       rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid,
                    "runtime placement: after a LoadExec to an ms0: program, LoadModule from ms0: records the module");
             expect(rt_lifecycle(sr_hle_test_stop_module, exec_uid, 0u, 0u, 0u) == 0u &&
-                       rt_lifecycle(sr_hle_test_unload_module, exec_uid, 0u, 0u, 0u) == 0u,
+                       rt_lifecycle(sr_hle_test_unload_module, exec_uid, 0u, 0u, 0u) == exec_uid,
                    "runtime placement: the LoadExec program unloads");
             sr_hle_test_loadexec_program_reset();
             uid = rt_load(undeclared_guest, 0u);
@@ -3917,7 +3918,7 @@ static void test_runtime_placed_modules(void) {
         hle_test_setenv("SR_BOOT_PATH", "ms0:/PSP/GAME/NKRT/EBOOT.PBP");
         uid = rt_load(undeclared_guest, 0u);
         expect(uid != 0u && (uid & 0x80000000u) == 0u &&
-                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
+                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid,
                "runtime placement: a Memory Stick title's LoadModule from ms0: records the module");
         hle_test_setenv("SR_BOOT_PATH", "disc0:/PSP_GAME/SYSDIR/EBOOT.BIN");
         remove(host);
@@ -3930,7 +3931,7 @@ static void test_runtime_placed_modules(void) {
                "runtime placement: LoadModule of a missing file returns sceIoOpen's error");
         uid = rt_load("flash0:/kd/nk_absent.prx", 0u);
         expect(uid != 0u && (uid & 0x80000000u) == 0u &&
-                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
+                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid,
                "runtime placement: a flash0: module path keeps its host-served record");
         hle_test_setenv("SR_BOOT_PATH", NULL);
 
@@ -3957,7 +3958,7 @@ static void test_runtime_placed_modules(void) {
                    s_rt_start_calls == 1u,
                "runtime placement: the cwd-relative module runs its translated module_start");
         expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
-                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u &&
+                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid &&
                    !sr_module_code_is_bound(&s_rt_alpha_code, NULL),
                "runtime placement: the cwd-relative module stops and unloads");
         s_rt_start_calls = 0;
@@ -4049,7 +4050,7 @@ static void test_runtime_placed_modules(void) {
                "runtime placement: a started start-less module is not removable and stays loaded");
         expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
                    s_rt_stop_calls == stops + 1u &&
-                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
+                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid,
                "runtime placement: a start-less module still runs its module_stop");
         remove(nostart_path);
     }
@@ -4149,7 +4150,7 @@ static void test_runtime_placed_modules(void) {
                        sr_module_code_is_bound(&s_rt_nostart_code, &placed),
                    "psmfplayer build: the module fixture loads");
             expect(sr_hle_test_psmfplayer_lib_version() == cases[i].recorded, cases[i].what);
-            expect(rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
+            expect(rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid,
                    "psmfplayer build: the module fixture unloads");
         }
         remove(nostart_path);
@@ -4206,7 +4207,7 @@ static void test_runtime_placed_modules(void) {
         expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == uid &&
                    s_rt_fixed_start_calls == 1u &&
                    rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
-                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u &&
+                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid &&
                    !sr_module_code_is_bound(&s_rt_fixed_code, NULL),
                "runtime placement: a fixed-address module runs its lifecycle and unbinds");
         uint32_t reclaimed = sr_alloc_block_at(link, RT_MEM_SPAN, "reclaimed");
@@ -4217,6 +4218,42 @@ static void test_runtime_placed_modules(void) {
             memset(&cpu, 0, sizeof(cpu));
             cpu.r[4] = reclaimed;
             (void)sr_syscall(&cpu, 0xb6d61d02u);           /* sceKernelFreePartitionMemory */
+        }
+
+        /* With every partition block record live, the loader stops the run by name for either
+         * kind of module, and places nothing (#4729). */
+        static uint32_t fill[4096];
+        int nfill = 0;
+        CpuState cpu;
+        while (nfill < (int)(sizeof(fill) / sizeof(fill[0])) && partition_block_record_free()) {
+            memset(&cpu, 0, sizeof(cpu));
+            cpu.r[4] = 2u; cpu.r[6] = 1u; cpu.r[7] = 0x100u;   /* High: clear of the link range */
+            const uint32_t block = sr_syscall(&cpu, 0x237dbd4fu);   /* sceKernelAllocPartitionMemory */
+            if (block >= 0x80000000u) break;
+            fill[nfill++] = block;
+        }
+        expect(!partition_block_record_free(), "runtime placement: the partition block table is full");
+        const char *const full_guest[] = {alpha_guest, fixed_guest};
+        const SrModuleCode *const full_code[] = {&s_rt_alpha_code, &s_rt_fixed_code};
+        for (int i = 0; i < 2; i++) {
+            const uint32_t stops = sr_hle_test_unmodelled_stops();
+            title_hle_write_cstr(RT_PATH_ADDR, full_guest[i]);
+            memset(&cpu, 0, sizeof(cpu));
+            cpu.r[4] = RT_PATH_ADDR;
+            rt_capture_begin();
+            refused = sr_syscall(&cpu, 0x977de386u);               /* sceKernelLoadModule */
+            out = rt_capture_end();
+            expect(refused >= 0x80000000u && sr_hle_test_unmodelled_stops() == stops + 1u &&
+                       strstr(out, "UNSUPPORTED_IMPORT: sceKernelLoadModule with 4096 partition "
+                                   "blocks live") != NULL &&
+                       !sr_module_code_is_bound(full_code[i], NULL) && sr_hle_test_module_count() == 0u,
+                   i ? "runtime placement: past the block table a fixed-address load stops by name"
+                     : "runtime placement: past the block table a relocatable load stops by name");
+        }
+        for (int i = 0; i < nfill; i++) {
+            memset(&cpu, 0, sizeof(cpu));
+            cpu.r[4] = fill[i];
+            (void)sr_syscall(&cpu, 0xb6d61d02u);                   /* sceKernelFreePartitionMemory */
         }
         remove(fixed_path);
     }
@@ -62528,8 +62565,11 @@ static void test_kernel_import_sweep_memory_blocks_and_sdk_alias(void) {
  *   #4614 the memory-block table refused it with 0x80020190 here, the partition table in the game).
  * MUTANT: memory_block_records_full_stop returns HLE_KERNEL_ERROR_MEMBLOCK_ALLOC_FAILED -- no stop
  *   is counted past the table. */
+static uint32_t selftest_tlspl_create(uint32_t name, uint32_t partition, uint32_t attr,
+                                      uint32_t block_size, uint32_t num_blocks, uint32_t options);
 static void test_memory_blocks_past_256_live(void) {
     extern void sr_hle_test_partition_reset(void);
+    extern int sr_hle_test_net_inited(void);
     extern uint32_t sr_hle_test_partition_bump_top(void);
     enum { NLIVE = 600, BLOCK = 0x500 };
     static uint32_t uids[NLIVE], addrs[NLIVE];
@@ -62572,10 +62612,8 @@ static void test_memory_blocks_past_256_live(void) {
         if (uids[i] && memblock_free(uids[i]) != 0u) freed = 0;
     expect(freed && sr_hle_test_partition_bump_top() == top_before,
            "freeing the 600 blocks gives the partition back");
-    /* The accounting tail follows the table's high-water mark, as it always did, but is never
-     * more than the 64 KiB it could reach while the table held 256 blocks. */
-    expect(sr_syscall(&free_cpu, NID_TOTAL_FREE) >= total_before - 0x10000u,
-           "freeing the 600 blocks leaves sceKernelTotalFreeMemSize within 64 KiB of its start");
+    expect(sr_syscall(&free_cpu, NID_TOTAL_FREE) == total_before,
+           "freeing the 600 blocks gives sceKernelTotalFreeMemSize its first value back");
 
     /* Fill the host table with 0x100-byte High blocks, then ask for one more. */
     static uint32_t fill[8192];
@@ -62607,13 +62645,29 @@ static void test_memory_blocks_past_256_live(void) {
     expect(sr_syscall(&cpu, NID_VPL_CREATE) >= 0x80000000u &&
                sr_hle_test_unmodelled_stops() == stops_full + 2u,
            "past the table sceKernelCreateVpl stops by name, not with a PSP out-of-memory code");
+    /* A thread-local pool from either end of the partition, and the network library's pool (#4729). */
+    expect(selftest_tlspl_create(name, 2u, 0u, 0x100u, 1u, 0u) >= 0x80000000u &&
+               sr_hle_test_unmodelled_stops() == stops_full + 3u,
+           "past the table sceKernelCreateTlspl stops by name, not with a PSP out-of-memory code");
+    expect(selftest_tlspl_create(name, 2u, 0x4000u, 0x100u, 1u, 0u) >= 0x80000000u &&
+               sr_hle_test_unmodelled_stops() == stops_full + 4u,
+           "past the table sceKernelCreateTlspl with attribute 0x4000 stops by name too");
+    rt_capture_begin();
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = 0x20000u; cpu.r[5] = 0x20u; cpu.r[6] = 0x1000u; cpu.r[7] = 0x20u; cpu.r[8] = 0x1000u;
+    const uint32_t net_full = sr_syscall(&cpu, 0x39af39a6u);
+    const char *net_out = rt_capture_end();
+    expect(net_full >= 0x80000000u && sr_hle_test_unmodelled_stops() == stops_full + 5u &&
+               !sr_hle_test_net_inited() &&
+               strstr(net_out, "UNSUPPORTED_IMPORT: sceNetInit with 4096 partition blocks live") != NULL,
+           "past the table sceNetInit stops by name and leaves the network library down");
     freed = 1;
     for (int i = 0; i < nfill; i++)
         if (memblock_free(fill[i]) != 0u) freed = 0;
     expect(freed && sr_hle_test_partition_bump_top() == top_before,
            "freeing the full table gives the partition back");
-    expect(sr_syscall(&free_cpu, NID_TOTAL_FREE) >= total_before - 0x10000u,
-           "freeing the 4096 blocks leaves sceKernelTotalFreeMemSize within 64 KiB of its start");
+    expect(sr_syscall(&free_cpu, NID_TOTAL_FREE) == total_before,
+           "freeing the 4096 blocks gives sceKernelTotalFreeMemSize its first value back");
 
     /* The partition table filling first, through sceKernelAllocPartitionMemory, stops the next
      * memory block by name as well: the two tables fill separately. */
@@ -62640,6 +62694,171 @@ static void test_memory_blocks_past_256_live(void) {
     }
     expect(freed && sr_hle_test_partition_bump_top() == top_before,
            "freeing the partition blocks gives the partition back");
+    s_fixture_loaded_end = FIXTURE_LOW_RAM(0x00400000u);
+    sr_hle_test_partition_reset();
+}
+
+static uint32_t partition_alloc_call(uint32_t type, uint32_t size, uint32_t addr) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = 2u; cpu.r[6] = type; cpu.r[7] = size; cpu.r[8] = addr;
+    return sr_syscall(&cpu, 0x237dbd4fu);   /* sceKernelAllocPartitionMemory */
+}
+
+static uint32_t partition_free_call(uint32_t uid) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = uid;
+    return sr_syscall(&cpu, 0xb6d61d02u);   /* sceKernelFreePartitionMemory */
+}
+
+/* The free-range table full (#4638): a free or a placement that needs one more range stops the run
+ * by name. Before, the freed range was dropped for the rest of the run, a fixed or High request
+ * was refused with 0x800200D9 although memory was free, and a Low request skipped the range a PSP
+ * gives it. Free ranges are separated by live blocks or thread stacks, so more ranges than blocks
+ * need stacks between them. From the bottom: three packed blocks, a range that starts 0x80 into its
+ * slot, 4089 one-slot gaps, then a fixed block at the top of user RAM, whose skipped gap goes back as
+ * the pieces around five live stacks: 4095 blocks and 4096 ranges, the last ending 0x80 into a slot.
+ *
+ * MUTANT: free_list_insert_sorted only logs -- the free of the packed middle block counts no stop. */
+static void test_partition_free_range_table_full(void) {
+    extern void sr_hle_test_partition_reset(void);
+    extern uint32_t sr_hle_test_partition_heap_ptr(void);
+    extern int sr_hle_test_partition_free_block_count(void);
+    enum { NGAPS = 4089, NSTACKS = 10, STACK = 0x8000 };
+    uint32_t stacks[NSTACKS], packed[3], gap_uid = 0u;
+    reset_fixture();
+    s_fixture_loaded_end = 0x08a00000u;   /* a main image in user RAM, as a game's is */
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    uint32_t at = sr_hle_test_partition_heap_ptr();
+
+    /* Ten stacks down from the top; every other one goes away, the topmost first. */
+    int ok = 1;
+    for (int i = 0; i < NSTACKS; i++) {
+        stacks[i] = sched_create_thread(0x2000u, 32, STACK);
+        if (!stacks[i]) ok = 0;
+    }
+    CpuState cpu;
+    for (int i = 0; i < NSTACKS; i += 2) {
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = stacks[i];
+        if (sr_syscall(&cpu, NID_SCE_KERNEL_DELETE_THREAD) != 0u) ok = 0;
+    }
+    for (int i = 0; i < 3; i++, at += 0x100u) {
+        packed[i] = partition_alloc_call(0u, 0x100u, 0u);
+        if (packed[i] >= 0x80000000u) ok = 0;
+    }
+    if (partition_alloc_call(2u, 0x100u, at + 0x400u) >= 0x80000000u ||
+        partition_alloc_call(2u, 0x80u, at) >= 0x80000000u)
+        ok = 0;
+    at += 0x500u;
+    for (int i = 0; i < NGAPS; i++, at += 0x200u) {
+        const uint32_t uid = partition_alloc_call(2u, 0x100u, at + 0x100u);
+        if (uid >= 0x80000000u) ok = 0;
+        if (i == NGAPS / 2) gap_uid = uid;
+    }
+    const uint32_t top_hole = SR_STACK_ARENA_CEIL - STACK;
+    if (partition_alloc_call(2u, STACK - 0x1080u, top_hole + 0x1080u) >= 0x80000000u) ok = 0;
+    expect(ok && sr_hle_test_partition_free_block_count() == 4096 && partition_block_record_free(),
+           "free ranges: 4096 free ranges are live with a block record to spare");
+
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    (void)partition_alloc_call(2u, 0x100u, SR_STACK_ARENA_CEIL - 3u * STACK + 0x1000u);
+    expect(sr_hle_test_unmodelled_stops() == stops + 1u,
+           "free ranges: a fixed block inside a free range stops by name when the table is full");
+    (void)partition_alloc_call(1u, 0x100u, 0u);
+    expect(sr_hle_test_unmodelled_stops() == stops + 2u,
+           "free ranges: a High block that splits a free range stops by name when the table is full");
+    (void)partition_alloc_call(0u, 0x200u, 0u);
+    expect(sr_hle_test_unmodelled_stops() == stops + 3u,
+           "free ranges: a Low block that splits a free range stops by name when the table is full");
+    rt_capture_begin();
+    (void)partition_free_call(packed[1]);
+    const char *out = rt_capture_end();
+    expect(sr_hle_test_unmodelled_stops() == stops + 4u &&
+               strstr(out, "UNSUPPORTED_IMPORT: sceKernelFreePartitionMemory with 4096 free ranges in "
+                           "the user partition") != NULL,
+           "free ranges: a free that needs one more range stops by name instead of losing the memory");
+
+    /* A free that joins its neighbours needs no new range, and the one it gives back is usable. */
+    expect(partition_free_call(gap_uid) == 0u && sr_hle_test_partition_free_block_count() == 4095 &&
+               partition_alloc_call(0u, 0x200u, 0u) < 0x80000000u &&
+               sr_hle_test_partition_free_block_count() == 4096 &&
+               sr_hle_test_unmodelled_stops() == stops + 4u,
+           "free ranges: with one range to spare the same Low block is placed and nothing stops");
+
+    for (int i = 1; i < NSTACKS; i += 2) {
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = stacks[i];
+        (void)sr_syscall(&cpu, NID_SCE_KERNEL_DELETE_THREAD);
+    }
+    s_fixture_loaded_end = FIXTURE_LOW_RAM(0x00400000u);
+    sr_hle_test_partition_reset();
+}
+
+/* The free sizes count live blocks only (#4728): pspautotests tests/sysmem/freesize.expected at
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP, line by line. Eight 0x8000-byte Low
+ * blocks lower both sizes by 262144; freeing the sixth raises the total by its 0x8000 and leaves the
+ * largest range alone; freeing the rest restores both; and a block of exactly the largest size
+ * allocates while one 0x100 larger is 0x800200D9. The last cell is tls/create.expected line 39: four
+ * 1-byte thread-local blocks cost the partition 256 bytes, a whole slot.
+ *
+ * MUTANT: h_TotalFreeMemSize subtracts 0x100 per block table entry, as before -- the total is 0x800
+ *   too low with the blocks live and after they are freed. */
+static void test_free_sizes_follow_live_blocks(void) {
+    extern void sr_hle_test_partition_reset(void);
+    enum { NBLOCKS = 8, BLOCK = 0x8000 };
+    const uint32_t name = FIXTURE_LOW_RAM(0x00280010u);
+    uint32_t uids[NBLOCKS];
+    CpuState cpu;
+    reset_fixture();
+    s_fixture_loaded_end = 0x08a00000u;   /* a main image in user RAM, as a game's is */
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    title_hle_write_cstr(name, "test");
+#define FREE_SIZE(nid) (memset(&cpu, 0, sizeof(cpu)), sr_syscall(&cpu, (nid)))
+    const uint32_t TOTAL = 0xf919f628u, MAX = 0xa291f107u;
+    const uint32_t total = FREE_SIZE(TOTAL), max = FREE_SIZE(MAX);
+    int ok = 1;
+    for (int i = 0; i < NBLOCKS; i++) {
+        uids[i] = memblock_alloc(name, 0u, BLOCK, 0u);
+        if (uids[i] >= 0x80000000u) ok = 0;
+    }
+    expect(ok && max - FREE_SIZE(MAX) == 262144u && total - FREE_SIZE(TOTAL) == 262144u,
+           "free sizes: eight 0x8000-byte blocks lower the total and the largest by exactly 262144");
+    expect(memblock_free(uids[5]) == 0u && max - FREE_SIZE(MAX) == 262144u &&
+               total - FREE_SIZE(TOTAL) == 229376u,
+           "free sizes: freeing the sixth block raises the total by its own size only");
+    for (int i = 0; i < NBLOCKS; i++)
+        if (i != 5 && memblock_free(uids[i]) != 0u) ok = 0;
+    expect(ok && FREE_SIZE(MAX) == max && FREE_SIZE(TOTAL) == total,
+           "free sizes: freeing every block restores both sizes");
+
+    /* A block that ends inside its slot costs the whole slot, and the largest size it leaves is one
+     * that allocates. */
+    const uint32_t part = memblock_alloc(name, 0u, 0x101u, 0u);
+    const uint32_t left = FREE_SIZE(MAX);
+    expect(part < 0x80000000u && total - FREE_SIZE(TOTAL) == 0x200u && max - left == 0x200u,
+           "free sizes: a 0x101-byte block costs its two 0x100-byte slots");
+    expect(memblock_alloc(name, 0u, left + 0x100u, 0u) == 0x800200d9u,
+           "free sizes: a block 0x100 larger than the largest free size is refused");
+    const uint32_t whole = memblock_alloc(name, 0u, left, 0u);
+    expect(whole < 0x80000000u && FREE_SIZE(MAX) == 0u && FREE_SIZE(TOTAL) == 0u &&
+               memblock_free(whole) == 0u && memblock_free(part) == 0u && FREE_SIZE(TOTAL) == total,
+           "free sizes: a block of the largest free size allocates and takes all of it");
+
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = name; cpu.r[5] = 2u; cpu.r[7] = 1u; cpu.r[8] = 4u;
+    const uint32_t pool = sr_syscall(&cpu, NID_TLSPL_CREATE);
+    const uint32_t taken = total - FREE_SIZE(TOTAL);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = pool;
+    const uint32_t deleted = sr_syscall(&cpu, NID_TLSPL_DELETE);
+    expect(pool != 0u && pool < 0x80000000u && taken == 256u && deleted == 0u &&
+               FREE_SIZE(TOTAL) == total,
+           "free sizes: a thread-local pool of four 1-byte blocks takes 256 bytes");
+#undef FREE_SIZE
     s_fixture_loaded_end = FIXTURE_LOW_RAM(0x00400000u);
     sr_hle_test_partition_reset();
 }
@@ -63294,7 +63513,7 @@ static void test_module_id_queries_resolve_owning_module(void) {
            "sceKernelGetModuleId from code no module owns is refused");
 
     memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = uid_b;
-    expect(sr_hle_test_unload_module(&cpu) == 0u, "the second late module is unloaded");
+    expect(sr_hle_test_unload_module(&cpu) == uid_b, "the second late module is unloaded");
     memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = B_BASE + 0x40u;
     expect(sr_syscall(&cpu, NID_GET_ID_BY_ADDR) == UNKNOWN_MODULE,
            "an unloaded module's range resolves to no module, not the main module");
@@ -63383,7 +63602,7 @@ static void test_imports_20261102_measured_contracts(void) {
     expect(sr_syscall(&cpu, NID_ID_LIST) == 0x800200d3u && MEM_R32(CNT) == 0xffffffffu,
            "a NULL buffer with size 0 is 0x800200d3 and leaves count untouched");
     memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = uid_b;
-    expect(sr_hle_test_unload_module(&cpu) == 0u, "the second late module is unloaded");
+    expect(sr_hle_test_unload_module(&cpu) == uid_b, "the second late module is unloaded");
     memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = BUF; cpu.r[5] = 32u; cpu.r[6] = CNT;
     (void)sr_syscall(&cpu, NID_ID_LIST);
     expect(MEM_R32(CNT) == 2u, "an unloaded module leaves the list");
@@ -63778,7 +63997,7 @@ static void test_alloc_block_at_fixed_address(void) {
            "bump pointer skips over the reserved range");
     memset(&cpu, 0, sizeof(cpu));
     uint32_t f1 = sr_syscall(&cpu, NID_TOTAL_FREE);
-    expect(f0 - f1 == RSZ + 0x100u, "reservation counts against free size (+one block tail)");
+    expect(f0 - f1 == RSZ, "reservation counts against free size, with nothing added per block");
     memset(&cpu, 0, sizeof(cpu));
     uint32_t m1 = sr_syscall(&cpu, NID_MAX_FREE);
     expect(m0 - m1 == 0x11000u, "max-free shrinks by reservation plus skipped gap");
@@ -63786,8 +64005,7 @@ static void test_alloc_block_at_fixed_address(void) {
     expect(sr_syscall(&cpu, NID_FREE_PART) == 0u,
            "fixed reservation frees via the existing free path");
     memset(&cpu, 0, sizeof(cpu));
-    expect(sr_syscall(&cpu, NID_TOTAL_FREE) == f0 - 0x100u,
-           "freeing restores free size up to the block tail");
+    expect(sr_syscall(&cpu, NID_TOTAL_FREE) == f0, "freeing restores the whole free size");
 
     /* Phase B: Low allocations skip reservations; interior carve; overlap fails. */
     reset_fixture();
@@ -64301,10 +64519,6 @@ static void test_tlspl_lifecycle_and_thread_isolation(void) {
                "TLSPL second thread slot is readable and writable");
     }
 
-    s_cur = (int)(thread_c - s_tcb);
-    expect(selftest_tlspl_get_addr(pool) == 0u,
-           "TLSPL exhausted pool returns null while blocking allocation is unimplemented");
-
     s_cur = (int)(thread_a - s_tcb);
     expect(selftest_tlspl_get_addr(pool) == addr_a && MEM_R32(addr_a) == 0x3391a11au,
            "TLSPL GetTlsAddr returns the current thread's stable slot");
@@ -64788,13 +65002,11 @@ static void test_wb_tlspl_vpl_cells(void) {
                MEM_R32(TLSPL_INFO + 52u) == 0x10u && MEM_R32(TLSPL_INFO + 56u) == 0u,
            "wb tlspl: refer writes the 60-byte record with index at +40");
 
-    /* free.expected: block cleared on free, Twice is OK; delete.expected: held block is 0x800201D2 */
+    /* free.expected: block cleared on free, Twice is OK */
     uint32_t a = selftest_tlspl_get_addr(pool);
     expect(a != 0u, "wb tlspl: get address");
     if (a) {
         MEM_W32(a, 0xccccccccu);
-        expect(selftest_tlspl_simple(pool, NID_TLSPL_DELETE) == 0x800201d2u,
-               "wb tlspl: delete with a held block is 0x800201D2");
         expect(selftest_tlspl_simple(pool, NID_TLSPL_FREE) == 0u, "wb tlspl: free is OK");
         expect(MEM_R32(a) == 0u, "wb tlspl: free clears the block");
         expect(selftest_tlspl_simple(pool, NID_TLSPL_FREE) == 0u, "wb tlspl: free twice is OK");
@@ -64856,11 +65068,9 @@ static void test_wb_tlspl_vpl_cells(void) {
  * partition is still PPSSPP-derived, not PSP-measured (h_CreateTlspl), and the handler says so once
  * per run.
  *
- * The free total carries a 0x100 tail for every partition block slot ever used
- * (h_TotalFreeMemSize), so the slots the case uses are opened first; the recorded cell also runs
- * after other pools came and went. In the low-based layout the free total measures the bump
- * region, which ends below the runtime stacks and so below these pools: there only the leak is
- * checked. */
+ * The recorded cell also runs after other pools came and went. In the low-based layout the free
+ * total measures the bump region, which ends below the runtime stacks and so below these pools:
+ * there only the leak is checked. */
 static uint32_t tlspl_total_free(void) {
     CpuState cpu;
     memset(&cpu, 0, sizeof cpu);
@@ -67164,6 +67374,228 @@ static void test_pool_priority_attribute_orders_waiters(void) {
             }
         }
     }
+}
+
+/* #5657: a pool gives its blocks out in turn, so a freed block is not the next one handed out.
+ * pspautotests at 49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP:
+ * tests/threads/fpl/tryallocate.expected "Allocation order" (blocks 1 and 2 of 8, free 1, block 3,
+ * free 3, block 4) and tests/threads/tls/get.expected "Allocation order" (one thread that gets and
+ * frees a block of a 3-block pool four times: +0, +0x10, +0x20, +0). The fixed pool then runs on
+ * past its end, where each freed block comes back after the ones freed before it.
+ *
+ * MUTANT: fpl_try_allocate_internal takes the newest freed block first -- block 3 is block 1.
+ * MUTANT: tlspl_take_block starts every search at block 0 -- every address is +0. */
+static void test_pool_blocks_are_given_out_in_turn(void) {
+    extern void sr_hle_test_partition_reset(void);
+    reset_fixture();
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    TCB *cur = fixture_thread(0x101u, TH_RUNNING, 32);
+    s_cur = (int)(cur - s_tcb);
+    cur->started = 1;
+    const uint32_t out = FIXTURE_LOW_RAM(0x00271520u);
+
+    const uint32_t fpl = selftest_fpl_create(0x10u, 8u);
+    uint32_t got[4] = {0};
+    int ok = 1;
+#define FPL_TAKE(i) do { if (selftest_fpl_try_allocate(fpl, out) != 0u) ok = 0; got[i] = MEM_R32(out); } while (0)
+    FPL_TAKE(0);
+    FPL_TAKE(1);
+    if (selftest_fpl_free(fpl, got[0]) != 0u) ok = 0;
+    FPL_TAKE(2);
+    if (selftest_fpl_free(fpl, got[2]) != 0u) ok = 0;
+    FPL_TAKE(3);
+    expect(ok && got[1] == got[0] + 0x10u && got[2] == got[0] + 0x20u && got[3] == got[0] + 0x30u,
+           "pool order: a fixed pool hands out blocks 1, 2, 3 and 4 although 1 and 3 were freed");
+    /* Blocks 2 and 4 are held, 5 to 8 were never used, and 1 and 3 were freed in that order. */
+    static const uint32_t next[] = {4u, 5u, 6u, 7u, 0u, 2u, 4u, 5u, 6u, 7u, 0u, 2u};
+    for (size_t i = 0; i < sizeof next / sizeof next[0]; i++) {
+        FPL_TAKE(0);
+        if (i == 0) got[1] = got[1] - 0x10u;   /* the pool's first block */
+        if (got[0] != got[1] + next[i] * 0x10u || selftest_fpl_free(fpl, got[0]) != 0u) ok = 0;
+    }
+#undef FPL_TAKE
+    expect(ok, "pool order: past its end a fixed pool goes round the free blocks, oldest first");
+    expect(selftest_fpl_delete(fpl) == 0u, "pool order: the fixed pool deletes");
+
+    const uint32_t tls = selftest_tlspl_create(FPL_NAMEBUF, 2u, 0u, 0x10u, 3u, 0u);
+    for (int i = 0; i < 4; i++) {
+        got[i] = selftest_tlspl_get_addr(tls);
+        if (!got[i] || selftest_tlspl_get_addr(tls) != got[i] ||
+            selftest_tlspl_simple(tls, NID_TLSPL_FREE) != 0u)
+            ok = 0;
+    }
+    expect(ok && got[1] == got[0] + 0x10u && got[2] == got[0] + 0x20u && got[3] == got[0],
+           "pool order: a thread-local pool of 3 hands one thread blocks 1, 2, 3 and 1");
+    expect(selftest_tlspl_simple(tls, NID_TLSPL_DELETE) == 0u, "pool order: the thread-local pool deletes");
+}
+
+static void kernel_nested_resume(TCB *thread);
+typedef struct {
+    TCB *tcb;
+    uint32_t pool, ret, first_word;
+    int returned;
+} TlsWaiterCtx;
+
+static void tls_waiter_body(void *arg) {
+    TlsWaiterCtx *w = (TlsWaiterCtx *)arg;
+    w->ret = selftest_tlspl_get_addr(w->pool);
+    w->first_word = w->ret ? MEM_R32(w->ret) : 0xffffffffu;
+    w->returned = 1;
+    s_pool_parks++;
+    selftest_park_on_scheduler();
+}
+
+/* Starts n threads that ask the full pool for a block, and leaves the owner running. */
+static int tls_waiters_start(TlsWaiterCtx *w, int n, uint32_t first_uid, const int *priority,
+                             uint32_t pool, TCB *owner) {
+    int parked = 1;
+    for (int i = 0; i < n; i++) {
+        memset(&w[i], 0, sizeof w[i]);
+        w[i].pool = pool;
+        w[i].tcb = fixture_thread(first_uid + (uint32_t)i, TH_READY, priority[i]);
+        w[i].tcb->started = 1;
+        w[i].tcb->coro = sr_coro_create(tls_waiter_body, &w[i], (size_t)4 << 20);
+        kernel_nested_resume(w[i].tcb);
+        if (w[i].returned || w[i].tcb->state != TH_WAIT_OBJ || w[i].tcb->wait_obj != pool) parked = 0;
+    }
+    s_cur = (int)(owner - s_tcb);
+    return parked;
+}
+
+static void tls_waiters_end(TlsWaiterCtx *w, int n) {
+    for (int i = 0; i < n; i++) {
+        sched_release_thread_resources(w[i].tcb);
+        if (w[i].tcb->coro) sr_coro_destroy(w[i].tcb->coro);
+        w[i].tcb->coro = NULL;
+    }
+}
+
+/* The status words of a one-block pool: free blocks and waiting threads. */
+static int tls_status_is(uint32_t pool, uint32_t free_blocks, uint32_t waiting) {
+    MEM_W32(TLSPL_INFO, 60u);
+    return selftest_tlspl_refer(pool, TLSPL_INFO) == 0u && MEM_R32(TLSPL_INFO + 52u) == free_blocks &&
+           MEM_R32(TLSPL_INFO + 56u) == waiting;
+}
+
+/* #5657: sceKernelGetTlsAddr on a full pool waits for a block instead of returning NULL, which a
+ * game then wrote to. pspautotests at 49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP:
+ * tests/threads/tls/priority.expected (three waiters of priority 0x30, 0x34 and 0x31 are served in
+ * that order, and as 0x30, 0x31, 0x34 with attribute 0x100; the status right after the free reads no
+ * free block and two waiters), free.expected "Auto free" (a thread's end frees its block),
+ * allocate.expected "Waiting", "Release" and "Dispatch", and delete.expected "Waits (1 slot)" (the
+ * caller holds the only block: the delete returns 0 and both waiters get NULL).
+ *
+ * MUTANT: tlspl_release_thread does not hand the block over -- the first waiter stays parked.
+ * MUTANT: h_DeleteTlspl refuses while its caller holds a block -- the delete is 0x800201D2. */
+static void test_tlspl_full_pool_waits(void) {
+    extern void sr_hle_test_partition_reset(void);
+    static const int priority[3] = {0x30, 0x34, 0x31};
+    TlsWaiterCtx w[3];
+    char msg[192];
+    for (int by_priority = 0; by_priority < 2; by_priority++) {
+        const int order[3] = {0, by_priority ? 2 : 1, by_priority ? 1 : 2};
+        const char *k = by_priority ? "attr 0x100" : "attr 0";
+        reset_fixture();
+        sr_hle_test_partition_reset();
+        sr_hle_init();
+        TCB *owner = fixture_thread(0x101u, TH_RUNNING, 8);   /* never preempted by a waiter */
+        s_cur = (int)(owner - s_tcb);
+        owner->started = 1;
+        const uint32_t pool = selftest_tlspl_create(FPL_NAMEBUF, 2u, by_priority ? 0x100u : 0u, 0x100u, 1u, 0u);
+        const uint32_t block = selftest_tlspl_get_addr(pool);
+        snprintf(msg, sizeof msg, "tls wait %s: three threads wait for the pool's only block", k);
+        expect(block != 0u && tls_waiters_start(w, 3, 0x180u, priority, pool, owner) &&
+                   tls_status_is(pool, 0u, 3u), msg);
+        if (block) MEM_W32(block, 0xccccccccu);
+        uint32_t freed = selftest_tlspl_simple(pool, NID_TLSPL_FREE);
+        snprintf(msg, sizeof msg, "tls wait %s: the freed block is the first waiter's at once", k);
+        expect(freed == 0u && tls_status_is(pool, 0u, 2u) && w[order[0]].tcb->state == TH_READY, msg);
+        for (int i = 0; i < 3; i++) {
+            TlsWaiterCtx *next = &w[order[i]];
+            const int ready = next->tcb->state == TH_READY;
+            if (ready) kernel_nested_resume(next->tcb);
+            snprintf(msg, sizeof msg, "tls wait %s: waiter %d is served as number %d, with a cleared block",
+                     k, order[i] + 1, i + 1);
+            expect(ready && next->returned && next->ret == block && next->first_word == 0u, msg);
+            /* The first gives its block back itself; the others end holding it. */
+            s_cur = (int)(next->tcb - s_tcb);
+            if (i == 0) {
+                freed = selftest_tlspl_simple(pool, NID_TLSPL_FREE);
+            } else {
+                s_cur = (int)(owner - s_tcb);
+                freed = sched_terminate_thread(next->tcb->uid);
+            }
+            s_cur = (int)(owner - s_tcb);
+            snprintf(msg, sizeof msg, "tls wait %s: %s passes the block on", k,
+                     i == 0 ? "a waiter's own free" : "the end of the thread that holds it");
+            expect(freed == 0u && tls_status_is(pool, i == 2 ? 1u : 0u, i == 0 ? 1u : 0u), msg);
+        }
+        tls_waiters_end(w, 3);
+        s_cur = (int)(owner - s_tcb);
+        expect(selftest_tlspl_simple(pool, NID_TLSPL_DELETE) == 0u, "tls wait: the pool deletes");
+    }
+
+    /* A released waiter gets NULL and leaves the queue; one that ends before it could run passes
+     * its block on. */
+    CpuState cpu;
+    TCB *owner = &s_tcb[s_cur];
+    uint32_t pool = selftest_tlspl_create(FPL_NAMEBUF, 2u, 0u, 0x100u, 1u, 0u);
+    const uint32_t block = selftest_tlspl_get_addr(pool);
+    expect(block != 0u && tls_waiters_start(w, 3, 0x190u, priority, pool, owner),
+           "tls wait: three threads wait for the next pool's block");
+    memset(&cpu, 0, sizeof cpu);
+    cpu.r[4] = w[0].tcb->uid;
+    expect(sr_syscall(&cpu, NID_WCR_RELEASE_WAIT) == 0u, "tls wait: ReleaseWaitThread ends one wait");
+    kernel_nested_resume(w[0].tcb);
+    s_cur = (int)(owner - s_tcb);
+    expect(w[0].returned && w[0].ret == 0u && tls_status_is(pool, 0u, 2u),
+           "tls wait: the released call returns NULL and leaves the queue");
+    expect(selftest_tlspl_simple(pool, NID_TLSPL_FREE) == 0u && w[1].tcb->state == TH_READY &&
+               sched_terminate_thread(w[1].tcb->uid) == 0u && !w[1].returned &&
+               w[2].tcb->state == TH_READY && tls_status_is(pool, 0u, 0u),
+           "tls wait: a waiter that ends before it runs passes its block to the next");
+    if (w[2].tcb->state == TH_READY) kernel_nested_resume(w[2].tcb);
+    s_cur = (int)(owner - s_tcb);
+    expect(w[2].returned && w[2].ret == block, "tls wait: that waiter receives the block");
+    expect(selftest_tlspl_simple(pool, NID_TLSPL_DELETE) == 0x800201d2u,
+           "tls wait: a pool whose block another thread holds is not deleted");
+    tls_waiters_end(w, 3);
+    s_cur = (int)(owner - s_tcb);
+    expect(selftest_tlspl_simple(pool, NID_TLSPL_DELETE) == 0u, "tls wait: with that thread gone it is");
+
+    /* A delete by the thread that holds the only block. */
+    pool = selftest_tlspl_create(FPL_NAMEBUF, 2u, 0u, 1u, 1u, 0u);
+    expect(selftest_tlspl_get_addr(pool) != 0u && tls_waiters_start(w, 2, 0x1a0u, priority, pool, owner) &&
+               selftest_tlspl_simple(pool, NID_TLSPL_DELETE) == 0u,
+           "tls wait: the caller's own block does not keep the pool");
+    for (int i = 0; i < 2; i++)
+        if (w[i].tcb->state == TH_READY) kernel_nested_resume(w[i].tcb);
+    s_cur = (int)(owner - s_tcb);
+    expect(w[0].returned && w[0].ret == 0u && w[1].returned && w[1].ret == 0u &&
+               selftest_tlspl_simple(pool, NID_TLSPL_DELETE) == 0x800201d0u,
+           "tls wait: the deleted pool's waiters return NULL");
+    tls_waiters_end(w, 2);
+    s_cur = (int)(owner - s_tcb);
+
+    /* Dispatch disabled: no block, even a free one, but a held address still answers. */
+    pool = selftest_tlspl_create(FPL_NAMEBUF, 2u, 0u, 0x10u, 4u, 0u);
+    memset(&cpu, 0, sizeof cpu);
+    uint32_t token = sr_syscall(&cpu, NID_SCE_KERNEL_SUSPEND_DISPATCH_THREAD);
+    const uint32_t refused = selftest_tlspl_get_addr(pool);
+    cpu.r[4] = token;
+    (void)sr_syscall(&cpu, NID_SCE_KERNEL_RESUME_DISPATCH_THREAD);
+    expect(refused == 0u && tls_status_is(pool, 4u, 0u),
+           "tls wait: with dispatch disabled a thread without a block gets NULL");
+    const uint32_t mine = selftest_tlspl_get_addr(pool);
+    memset(&cpu, 0, sizeof cpu);
+    token = sr_syscall(&cpu, NID_SCE_KERNEL_SUSPEND_DISPATCH_THREAD);
+    const uint32_t again = selftest_tlspl_get_addr(pool);
+    cpu.r[4] = token;
+    (void)sr_syscall(&cpu, NID_SCE_KERNEL_RESUME_DISPATCH_THREAD);
+    expect(mine != 0u && again == mine, "tls wait: a thread that has its block gets the address there too");
+    expect(selftest_tlspl_simple(pool, NID_TLSPL_DELETE) == 0u, "tls wait: the last pool deletes");
+    s_cur = -1;
 }
 
 /* Audit 2026-11-17 (F-9d16eaf3): the FPL create and allocate paths print only under
@@ -73062,7 +73494,7 @@ static void test_real_module_start_lifecycle(void) {
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_off;
     ret = sr_syscall(&cpu, 0x2e0911aau); /* sceKernelUnloadModule */
-    expect(ret == 0, "gate off: sceKernelUnloadModule returns 0");
+    expect(ret == uid_off, "gate off: sceKernelUnloadModule returns the module UID");
 
     /* -------------------------------------------------------------------------
      * Phase 2: Gate ON (real module_start / stop / unload lifecycle)
@@ -73181,7 +73613,7 @@ static void test_real_module_start_lifecycle(void) {
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_on;
     ret = sr_syscall(&cpu, 0x2e0911aau);
-    expect(ret == 0, "gate on: sceKernelUnloadModule returns 0 after module is stopped");
+    expect(ret == uid_on, "gate on: sceKernelUnloadModule returns the module UID after the stop");
 
     /* Unload again -> bad id */
     expect(sr_syscall(&cpu, 0x2e0911aau) == SCE_ERROR_MODULE_BAD_ID,
@@ -73309,7 +73741,7 @@ static void test_prx_stop_entry_boundaries(void) {
            "no-stop: a stop with no module_stop entry writes no status");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_without_stop;
-    expect(sr_syscall(&cpu, 0x2e0911aau) == 0,
+    expect(sr_syscall(&cpu, 0x2e0911aau) == uid_without_stop,
            "no-stop: successfully stopped module unloads");
 
     uint32_t uid_untranslated_stop = sr_hle_test_register_module(
@@ -73970,7 +74402,7 @@ static void test_late_prx_unload_reload_lifecycle(void) {
     /* Retire the duplicate handle so the counts below describe A and B only. */
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_a_again;
-    expect(sr_syscall(&cpu, 0x2e0911aau) == 0,
+    expect(sr_syscall(&cpu, 0x2e0911aau) == uid_a_again,
            "lifecycle: the duplicate handle unloads without disturbing the first");
     expect(sr_hle_test_started_export(LIFECYCLE_EXPORT_A) == LIFECYCLE_MOD_A_BASE + LIFECYCLE_PATCH_OFF_A_1,
            "lifecycle: unloading the duplicate handle leaves the running module's export linked");
@@ -74076,7 +74508,7 @@ static void test_late_prx_unload_reload_lifecycle(void) {
     unsigned images_before = sr_hle_test_image_count();
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_a;
-    expect(sr_syscall(&cpu, 0x2e0911aau) == 0, "lifecycle: unload module A returns 0");
+    expect(sr_syscall(&cpu, 0x2e0911aau) == uid_a, "lifecycle: unload module A returns its UID");
 
     /* Stale-export result: the old export is no longer authorized, and the registry no
      * longer resolves it at all. These are the two conditions link_started_export()
@@ -74130,7 +74562,7 @@ static void test_late_prx_unload_reload_lifecycle(void) {
     /* Unload B too, so the same-base reload below is the only resident state. */
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_b;
-    expect(sr_syscall(&cpu, 0x2e0911aau) == 0, "lifecycle: unload module B returns 0");
+    expect(sr_syscall(&cpu, 0x2e0911aau) == uid_b, "lifecycle: unload module B returns its UID");
     expect(sr_hle_test_image_count() == 0u, "lifecycle: both image records are reclaimed");
     expect(sr_hle_test_module_count() == 0u, "lifecycle: both module records are reclaimed");
     expect(sr_hle_test_started_image_count() == 0,
@@ -74177,7 +74609,7 @@ static void test_late_prx_unload_reload_lifecycle(void) {
     expect(sr_syscall(&cpu, 0xd1ff982au) == 0, "lifecycle: the reloaded module stops");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_a2;
-    expect(sr_syscall(&cpu, 0x2e0911aau) == 0, "lifecycle: the reloaded module unloads");
+    expect(sr_syscall(&cpu, 0x2e0911aau) == uid_a2, "lifecycle: the reloaded module unloads");
     expect(sr_hle_test_started_export(LIFECYCLE_EXPORT_A) == 0,
            "lifecycle: unloading the reloaded module retires its new export too");
     expect(sr_hle_test_image_count() == 0u, "lifecycle: no image is left resident");
@@ -74210,7 +74642,7 @@ static void test_late_prx_unload_reload_lifecycle(void) {
         if (sr_syscall(&ccpu, 0xd1ff982au) != 0) { cycles_ok = 0; break; }
         memset(&ccpu, 0, sizeof(ccpu));
         ccpu.r[4] = cmod;
-        if (sr_syscall(&ccpu, 0x2e0911aau) != 0) { cycles_ok = 0; break; }
+        if (sr_syscall(&ccpu, 0x2e0911aau) != cmod) { cycles_ok = 0; break; }
         if (sr_hle_test_started_export(LIFECYCLE_EXPORT_A) != 0) { cycles_ok = 0; break; }
         if (sr_hle_test_module_count() != 0u || sr_hle_test_image_count() != 0u) { cycles_ok = 0; break; }
     }
@@ -74416,7 +74848,7 @@ static void test_host_skipped_start_stop_unload_reload(void) {
            "host-skip: StopModule does not run module_stop");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid;
-    expect(sr_syscall(&cpu, 0x2e0911aau) == 0,
+    expect(sr_syscall(&cpu, 0x2e0911aau) == uid,
            "host-skip: stopped module unloads");
     expect(sr_hle_test_module_count() == 0u && sr_hle_test_image_count() == 0u,
            "host-skip: unload retires the stopped module and image");
@@ -74439,7 +74871,7 @@ static void test_host_skipped_start_stop_unload_reload(void) {
            "host-skip: module_stop runs only for the reloaded started module");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid;
-    expect(sr_syscall(&cpu, 0x2e0911aau) == 0,
+    expect(sr_syscall(&cpu, 0x2e0911aau) == uid,
            "host-skip: reloaded module unloads");
 
     remove(path);
@@ -74492,8 +74924,8 @@ static void test_late_prx_duplicate_base_last_reference(void) {
     /* Unload the image OWNER first: the survivor still references that image. */
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = owner;
-    expect(sr_syscall(&cpu, 0x2e0911aau) == 0,
-           "duplicate-base: unloading the image owner returns 0");
+    expect(sr_syscall(&cpu, 0x2e0911aau) == owner,
+           "duplicate-base: unloading the image owner returns its UID");
     expect(sr_hle_test_image_count() == 1u,
            "duplicate-base: the image survives while another handle still references it");
     expect(sr_hle_test_started_export(LIFECYCLE_EXPORT_A) != 0,
@@ -74508,8 +74940,8 @@ static void test_late_prx_duplicate_base_last_reference(void) {
     expect(sr_syscall(&cpu, 0xd1ff982au) == 0, "duplicate-base: the survivor stops");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = survivor;
-    expect(sr_syscall(&cpu, 0x2e0911aau) == 0,
-           "duplicate-base: unloading the last handle returns 0");
+    expect(sr_syscall(&cpu, 0x2e0911aau) == survivor,
+           "duplicate-base: unloading the last handle returns its UID");
     expect(sr_hle_test_image_count() == 0u,
            "duplicate-base: the image is retired with its last reference");
     expect(sr_hle_test_started_export(LIFECYCLE_EXPORT_A) == 0,
@@ -76217,8 +76649,8 @@ static void late_obj_guest_runner(CpuState *s) {
     s_late_obj_unload_rc = late_obj_guest_call(s, LATE_OBJ_UNLOAD_NID,
                                                 s_late_obj_module_uid, 0u, 0u,
                                                 0u, 0u, 0u);
-    expect(s_late_obj_unload_rc == 0u,
-           "late-objects: unloading the stopped module returns 0");
+    expect(s_late_obj_unload_rc == s_late_obj_module_uid,
+           "late-objects: unloading the stopped module returns its UID");
 
     MEM_W32(LATE_OBJ_INFO_THREAD, (uint32_t)sizeof(SrThreadInfo));
     expect(late_obj_guest_call(s, LATE_OBJ_REFER_THREAD, s_late_obj_waiter_uid,
@@ -76284,7 +76716,7 @@ static void test_late_prx_unload_keeps_module_owned_objects(void) {
     /* The production handlers run inside the scheduler so the stop entry owns a
      * real guest thread while the measured waiter remains blocked. */
     sched_run(LATE_OBJ_RUNNER_ENTRY, 0u, 0u);
-    expect(s_late_obj_stop_rc == 0u && s_late_obj_unload_rc == 0u,
+    expect(s_late_obj_stop_rc == 0u && s_late_obj_unload_rc == s_late_obj_module_uid,
            "late-objects: StopModule and UnloadModule both succeed");
     expect(s_late_obj_waiter_uid != 0u, "late-objects: the worker thread was created");
     waiter = tcb_by_uid(s_late_obj_waiter_uid);
@@ -76522,7 +76954,7 @@ static void gplayer_runner(CpuState *s) {
                "guest player: after Delete its message box does not resolve");
 
         expect(late_obj_guest_call(s, GPLAYER_STOP_NID, uid, 0u, 0u, 0u, 0u, 0u) == 0u &&
-                   late_obj_guest_call(s, GPLAYER_UNLOAD_NID, uid, 0u, 0u, 0u, 0u, 0u) == 0u,
+                   late_obj_guest_call(s, GPLAYER_UNLOAD_NID, uid, 0u, 0u, 0u, 0u, 0u) == uid,
                "guest player: the module stops and unloads (no ready or running thread in it refuses it)");
         expect(sr_hle_resolve_late_import(GPLAYER_CREATE_NID) == SR_HLE_LATE_BUILTIN &&
                    sr_hle_resolve_late_import(GPLAYER_DELETE_NID) == SR_HLE_LATE_BUILTIN &&
@@ -86983,6 +87415,8 @@ static int hle_selftest_main(int argc, char **argv) {
         test_vpl_abandoned_reservation_serves_next_waiter();
         test_pool_delete_tears_down_before_waking();
         test_pool_priority_attribute_orders_waiters();
+        test_pool_blocks_are_given_out_in_turn();
+        test_tlspl_full_pool_waits();
         fprintf(stderr, "pool-waiters: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
         return s_failures ? 1 : 0;
@@ -87592,6 +88026,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_td23_guest_pointer_validation();
     test_kernel_import_sweep_memory_blocks_and_sdk_alias();
     test_memory_blocks_past_256_live();
+    test_partition_free_range_table_full();
+    test_free_sizes_follow_live_blocks();
     test_memory_block_high_in_low_based_partition();
     test_td28_partition_free_reuse();
     test_alloc_block_at_fixed_address();
@@ -87635,6 +88071,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_fpl_create_alignment_option();
     test_pool_delete_tears_down_before_waking();
     test_pool_priority_attribute_orders_waiters();
+    test_pool_blocks_are_given_out_in_turn();
+    test_tlspl_full_pool_waits();
     test_fpl_calls_are_quiet_without_trace();
     test_guest_log_framing();
     test_std_handles_measured();

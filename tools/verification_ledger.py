@@ -85,7 +85,6 @@ CLASS_SOURCES = {
 #: Handlers whose own comment names PPSSPP, but not as the source of what the handler does.
 #: Each entry must match the comment rule; otherwise it is stale and the run fails.
 PPSSPP_MENTIONS_NOT_A_SOURCE = {
-    "h_TotalFreeMemSize": "the comment quotes a figure PPSSPP reports, for comparison; the accounting is the runtime's own",
     "h_ExitGame": "PPSSPP is cited for the NID's argument signature only, not for what the handler does",
 }
 

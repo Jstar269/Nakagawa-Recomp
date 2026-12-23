@@ -498,6 +498,15 @@ static int sr_user_partition_overlaps(uint32_t base, uint32_t end) {
 FreeBlock s_free_blocks[HLE_MAX_FREE_BLOCKS];
 int s_nfree_blocks = 0;
 
+/* Every path that needs one more free range than the host table holds stops the run by name here.
+ * Dropping a freed range would lose its memory for the rest of the run, and refusing an allocation
+ * that a free range holds would report this runtime's limit to the guest as a PSP result (#4638). */
+static void partition_free_ranges_exhausted(void) {
+    (void)hle_unmodelled_stop(hle_import_name(sr_last_nid),
+                              "with %d free ranges in the user partition, the most this runtime "
+                              "records", HLE_MAX_FREE_BLOCKS);
+}
+
 static void free_list_insert_sorted(uint32_t addr, uint32_t size) {
     /* Insert [addr, addr+size) into s_free_blocks sorted by addr and coalesce
      * with touching neighbours. No bump-pointer rollback: the caller owns the
@@ -531,7 +540,7 @@ static void free_list_insert_sorted(uint32_t addr, uint32_t size) {
             s_free_blocks[idx].size = size;
             s_nfree_blocks++;
         } else {
-            fprintf(stderr, "partition_free_block: free block table exhausted\n");
+            partition_free_ranges_exhausted();
         }
     }
 }
@@ -695,8 +704,10 @@ uint32_t alloc_block(uint32_t size) {
         const uint32_t lead = a - f_addr;
         if (f_size < lead || f_size - lead < needed_slot) continue;
         /* Keeping both the head and the tail free needs one more free-list entry. */
-        if (lead != 0u && f_size - lead != needed_slot && s_nfree_blocks >= HLE_MAX_FREE_BLOCKS)
-            continue;
+        if (lead != 0u && f_size - lead != needed_slot && s_nfree_blocks >= HLE_MAX_FREE_BLOCKS) {
+            partition_free_ranges_exhausted();
+            return 0xFFFFFFFFu;
+        }
         found_fb = i;
         addr = a;
         break;
@@ -843,8 +854,7 @@ static int partition_hole_alloc_high_aligned(uint32_t size, uint32_t align, uint
         const int head = base > f_addr, tail = end < f_end;
         if (head && tail) {
             if (s_nfree_blocks >= HLE_MAX_FREE_BLOCKS) {
-                fprintf(stderr, "partition: High request [0x%08x,0x%08x) would split a freed block "
-                        "and the free-block table is full -- refused\n", base, end);
+                partition_free_ranges_exhausted();
                 return 0;
             }
             for (int j = s_nfree_blocks; j > i + 1; j--) s_free_blocks[j] = s_free_blocks[j - 1];
@@ -1055,7 +1065,10 @@ uint32_t sr_alloc_block_at(uint32_t addr, uint32_t size, const char *name) {
     static uint32_t gap_pieces[HLE_MAX_FREE_BLOCKS][2];   /* off the guest coroutine's stack */
     int ngap = have_gap ? skipped_gap_pieces(gap_start, addr, gap_pieces, HLE_MAX_FREE_BLOCKS) : 0;
     need_slots += ngap;
-    if (s_nfree_blocks + need_slots > HLE_MAX_FREE_BLOCKS) return 0xFFFFFFFFu;
+    if (s_nfree_blocks + need_slots > HLE_MAX_FREE_BLOCKS) {
+        partition_free_ranges_exhausted();
+        return 0xFFFFFFFFu;
+    }
 
     int slot = -1;
     for (int i = 0; i < s_nblocks; i++) {
@@ -3294,7 +3307,7 @@ void sr_hle_release_thread_resources(uint32_t thread_uid) {
             if (fpl_slot(i)->used) fpl_remove_waiter(fpl_slot(i), thread_uid);
         }
         for (int i = 0; i < TLSPL_MAX; i++) {
-            if (s_tlspls[i].used) tlspl_release_thread(&s_tlspls[i], thread_uid);
+            if (s_tlspls[i].used) (void)tlspl_release_thread(&s_tlspls[i], thread_uid);
         }
     }
 }
@@ -4582,6 +4595,13 @@ static int hle_describe_wait_object(uint32_t thread_uid, uint32_t obj, char *out
     }
     if (vpl_lookup(obj)) {
         snprintf(out, cap, "variable pool 0x%x", obj);
+        return 1;
+    }
+    for (int i = 0; i < TLSPL_MAX; i++) {
+        const TlsplPool *tls = &s_tlspls[i];
+        if (!tls->used || tls->uid != obj) continue;
+        snprintf(out, cap, "thread-local pool 0x%x '%s' free=%u/%u", obj, tls->name,
+                 tls->free_blocks, tls->num_blocks);
         return 1;
     }
     return 0;
