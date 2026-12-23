@@ -414,8 +414,9 @@ default 10000).
   Android builds cannot download the live list. Check the server on the card before you choose **TURN ON**.
   The next time you start a game, it can connect to that server when it uses ad hoc play. The connection is
   unencrypted. With Online play off, neither the picker nor the game opens a socket for Online play.
-  The app cannot host a server. On Android 17 and later it also lacks permission to reach a relay on your
-  local network. Online play on an Android device remains unverified.
+  The app cannot host a server. For a server on your home network, Android 17 and later ask you to allow Nearby
+  devices when you choose **TURN ON**; if you refuse, Online play stays on and Settings says what is missing
+  ([Permissions](ANDROID_DEVELOPMENT.md#permissions-5103)). Online play on an Android device remains unverified.
 - **Ad hoc multiplayer through a relay.** Nakagawa uses the
   [aemu_postoffice](https://github.com/Kethen/aemu_postoffice) protocol at `02abf18f`, the revision pinned by
   PPSSPP at `3bc60270`. PPSSPP 2.0 pins `5605688f` and offers an optional UDP relay mode via ENet.

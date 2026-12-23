@@ -1098,6 +1098,7 @@ typedef struct {
     const char *online_play_server;       /* current host[:port] */
     const char *online_play_server_label; /* the picker's name for it, or NULL: no list names it */
     const char *online_play_status;       /* what is in effect, or the last change's notice */
+    const char *online_play_blocked;      /* what the host refuses it (#5103), or NULL */
     const char *online_play_console_id;   /* "a4:a1:b2:c3:d4:e5", or why there is none */
     bool online_play_console_id_shown;    /* the line above is an ID */
     bool online_play_console_id_locked;   /* a game runs: New console ID waits */

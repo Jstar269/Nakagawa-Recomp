@@ -606,7 +606,8 @@ public class LauncherActivity extends SDLActivity {
         });
     }
 
-    /** Called by player_host_ask_local_network on SDL's thread when Local play is turned on. */
+    /** Called by player_host_ask_local_network on SDL's thread when Local play, or Online play
+     *  with a server on the home network, is turned on. */
     private void askLocalNetwork() {
         runOnUiThread(() -> ask(LOCAL_NETWORK));
     }

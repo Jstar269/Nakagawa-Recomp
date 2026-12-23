@@ -11978,6 +11978,56 @@ static void test_online_play_device_row_measures_its_own_name(void) {
           "on a device the same host leaves the button, which reads On beside its longer name");
 }
 
+static const NkUiDrawCmd *find_command(const NkUiDrawList *draw, NkUiId id, int kind,
+                                       uint32_t color);
+
+/* #5103: while Android refuses the home network a relay is on, Online play's row and its page say
+   what is missing, on the button's row and with a host that moved into the sentence; the page's
+   line is in the needs-setup colour. Failing before: the row described the feature and the page
+   read as connected, in the Ready colour. */
+static void test_online_play_says_the_network_is_refused(void) {
+    static const char *const servers[] = {
+        "10.0.0.5", "the-longest-name-a-home-relay-has.on-this-network.local"};
+    static const char k_blocked[] = NK_UI_STR(SETTINGS_ONLINE_PLAY_NETWORK_REFUSED);
+    const NkUiId status_line = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x001000u + 0x60Cu);
+    static char dump[262144];
+    for (int refused = 0; refused < 2; ++refused) {
+        for (size_t s = 0u; s < sizeof(servers) / sizeof(servers[0]); ++s) {
+            PlayerUiSettingsModel model;
+            char value[128];
+            NkUi *ui = NULL;
+            const NkUiDrawList *draw;
+            memset(&model, 0, sizeof(model));
+            model.page = PLAYER_UI_SETTINGS_PAGE_ONLINE;
+            model.host = NK_HOST_ANDROID;
+            model.nickname = "Player";
+            model.online_play = true;
+            model.online_play_server = servers[s];
+            (void)snprintf(value, sizeof value, "On (%s)", servers[s]);
+            model.online_play_row_value = value;
+            model.online_play_blocked = refused ? k_blocked : NULL;
+            model.online_play_status = refused ? k_blocked : "Online play is on.";
+            model.logical_width = 1280.0f;
+            model.logical_height = 720.0f;
+            draw = settings_model_layout(&model, &ui);
+            CHECK(draw != NULL && nk_ui_dump(ui, dump, sizeof(dump)) > 0u &&
+                      dump_says(dump, k_blocked) == (refused != 0),
+                  "Online play's row says whole that the network is refused, only while it is");
+            if (ui != NULL) nk_ui_destroy(ui);
+            ui = NULL;
+            model.page = PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY;
+            draw = settings_model_layout(&model, &ui);
+            /* A wrap drops the space it breaks at, so the page's line is found by a part. */
+            CHECK(draw_text_holds(draw, status_line,
+                                  refused ? "until you allow Nearby devices" : "Online play is on.") &&
+                      find_command(draw, status_line, NK_UI_DRAW_TEXT,
+                                   refused ? nk_ui_theme(ui)->warning : nk_ui_theme(ui)->ready),
+                  "the Online play page's line says it in the needs-setup colour");
+            if (ui != NULL) nk_ui_destroy(ui);
+        }
+    }
+}
+
 static void test_online_play_list_heading_gaps(void) {
     static const struct { int w; int h; } sizes[] = {{960, 540}, {1280, 720}};
     static const int text_sizes[] = {100, 125, 150};
@@ -22069,6 +22119,7 @@ int main(int argc, char **argv) {
     test_settings_notice_on_every_page();
     test_cheat_db_page_draws_its_status();
     test_online_play_device_row_measures_its_own_name();
+    test_online_play_says_the_network_is_refused();
     test_display_settings_reach_the_design_system();
     test_accessibility_settings_reach_the_design_system();
     test_controller_and_developer_log_pages();

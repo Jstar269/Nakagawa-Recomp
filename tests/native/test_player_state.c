@@ -4068,6 +4068,67 @@ static void test_local_play_asks_for_the_network(void) {
     printf("[PLAYER_STATE_TEST] Local play asks for the home network at TURN ON only PASS\n");
 }
 
+/* #5103: Android 17 blocks Online play's TCP to a relay on the home network as it blocks Local
+ * play's. TURN ON for such a server asks the host, and while the host refuses, Online play says
+ * what is missing and stays on. A server on the internet asks nothing.
+ *
+ * Failing before: only Local play asked, so Online play read "on" while every connection to a
+ * home-network relay timed out. */
+static void test_online_play_asks_for_the_home_network(void) {
+    static const struct { const char *server; bool home; } servers[] = {
+        {"192.168.1.20", true}, {"192.168.1.20:40000,40001", true}, {"10.0.0.5", true},
+        {"172.16.0.1", true}, {"172.31.255.254", true}, {"169.254.3.4", true},
+        {"100.64.0.1", true}, {"100.127.255.254", true},
+        {"relay-box.local", true}, {"Relay-Box.LOCAL:27312", true}, {"relay-box", true},
+        {"172.15.0.1", false}, {"172.32.0.1", false}, {"192.169.1.1", false}, {"11.0.0.1", false},
+        {"100.63.255.255", false}, {"100.128.0.1", false}, {"8.8.8.8", false},
+        {"127.0.0.1", false}, {"localhost", false}, {"local.example.org", false},
+        {"relay.notlocal", false}, {"socom.cc", false},
+    };
+    printf("[PLAYER_STATE_TEST] Subtest: Online play asks for the home network its server is on\n");
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    player_app_init(app);
+    app->settings_path[0] = '\0';
+    assert(!player_app_uses_local_network(NULL));
+    assert(!player_app_uses_local_network(&app->settings));
+    for (size_t i = 0u; i < sizeof(servers) / sizeof(servers[0]); ++i) {
+        const bool home = servers[i].home;
+        printf("[PLAYER_STATE_TEST]   %s\n", servers[i].server);
+        /* The card and NOT NOW ask nothing; TURN ON asks once, for a home-network server only. */
+        assert(player_app_open_online_play_card(app, servers[i].server));
+        player_app_online_play_not_now(app);
+        assert(!player_app_take_local_network_ask(app));
+        assert(player_app_open_online_play_card(app, servers[i].server));
+        assert(player_app_online_play_turn_on(app));
+        assert(player_app_uses_local_network(&app->settings) == home);
+        assert(player_app_take_local_network_ask(app) == home);
+        assert(!player_app_take_local_network_ask(app));
+        /* Allowed, nothing is said; refused, the sentence, and Online play stays on. */
+        assert(player_app_online_play_blocked_text(app) == NULL);
+        app->local_network_refused = true;
+        const char *blocked = player_app_online_play_blocked_text(app);
+        assert((blocked != NULL) == home);
+        assert(blocked == NULL ||
+               strcmp(blocked, NK_UI_STR(SETTINGS_ONLINE_PLAY_NETWORK_REFUSED)) == 0);
+        assert(player_app_local_play_blocked_text(app) == NULL);
+        assert(player_app_online_play_consented(&app->settings));
+        /* Off: nothing is said and nothing is asked. */
+        player_app_set_online_play(app, false);
+        assert(player_app_online_play_blocked_text(app) == NULL);
+        assert(!player_app_uses_local_network(&app->settings));
+        assert(!player_app_take_local_network_ask(app));
+        app->local_network_refused = false;
+    }
+    /* Local play is always on the home network. */
+    assert(player_app_local_play_card_join(app, "192.168.1.20"));
+    assert(player_app_local_play_turn_on(app));
+    assert(player_app_uses_local_network(&app->settings));
+    assert(player_app_online_play_blocked_text(NULL) == NULL);
+    free(app);
+    printf("[PLAYER_STATE_TEST] Online play asks for the home network its server is on PASS\n");
+}
+
 static void test_child_window_ready_after_long_output(void) {
     printf("[PLAYER_STATE_TEST] Subtest: window_ready is seen after long runtime output\n");
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
@@ -33395,6 +33456,7 @@ int main(int argc, char **argv) {
     test_play_mode_mips_settings();
     test_play_mode_pad_settings();
     test_local_play_asks_for_the_network();
+    test_online_play_asks_for_the_home_network();
     test_play_mode_tess_settings();
     test_play_mode_twin_settings();
     test_player_nickname();

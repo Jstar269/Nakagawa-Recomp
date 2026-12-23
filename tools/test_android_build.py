@@ -6616,7 +6616,8 @@ class AndroidPermissionTests(unittest.TestCase):
         self.assertIn("requestPermissions(", ask)
         self.assertIn(".setPositiveButton(R.string.ask_continue", ask)
         self.assertLess(ask.index(".setMessage("), ask.index("requestPermissions("))
-        # Notifications when a build starts; the home network when Local play is turned on.
+        # Notifications when a build starts; the home network when Local play, or Online play
+        # with a server there, is turned on.
         self.assertEqual(launcher.count("ask(NOTIFICATIONS)"), 1)
         build_state = _java_method(launcher, "    private void buildState(")
         self.assertIn("if (starts && sCurrent == this) ask(NOTIFICATIONS);", build_state)
@@ -6633,17 +6634,21 @@ class AndroidPermissionTests(unittest.TestCase):
         for other in ("NakagawaHost.java", "TitleActivity.java", "TitleLibrary.java",
                       "ToolchainArchive.java", "BuildService.java"):
             self.assertNotIn("requestPermissions(", self._java(other), other)
-        # The native side: TURN ON is the one place that asks for the network, and the build's
-        # state goes to the host from the frame loop only when it changed.
+        # The native side: the two TURN ONs are the only places that ask for the network, and the
+        # build's state goes to the host from the frame loop only when it changed.
         state = (ROOT / "src/player/player_state.c").read_text(encoding="utf-8")
-        self.assertEqual(state.count("app->local_network_ask = true;"), 1)
-        self.assertIn("app->local_network_ask = true;",
-                      state.split("bool player_app_local_play_turn_on(PlayerApp *app) {", 1)[1]
-                      .split("\n}\n", 1)[0])
+        self.assertEqual(state.count("app->local_network_ask = true;"), 2)
+        for turn_on, asks in (
+                ("bool player_app_local_play_turn_on(PlayerApp *app) {", "    app->local_network_ask = true;"),
+                # Online play asks only for a server on the home network.
+                ("bool player_app_online_play_turn_on(PlayerApp *app) {",
+                 "    if (player_app_uses_local_network(&app->settings)) app->local_network_ask = true;")):
+            self.assertIn(asks, state.split(turn_on, 1)[1].split("\n}\n", 1)[0].splitlines())
         main = (ROOT / "src/player/main.c").read_text(encoding="utf-8")
         self.assertEqual(main.count("player_host_ask_local_network();"), 1)
         tick = main.split("static void player_local_network_tick(PlayerRun *run) {", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("if (player_app_take_local_network_ask(app)) {\n        player_host_ask_local_network();", tick)
+        self.assertIn("if (!player_app_uses_local_network(&app->settings)) {", tick)
         self.assertEqual(main.count("player_host_build_state("), 1)
         build = main.split("static void player_build_host_tick(PlayerRun *run) {", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("if (!package_builder_host_state_changed(&run->build_host_state, &now)) return;", build)
@@ -6679,6 +6684,14 @@ class AndroidPermissionTests(unittest.TestCase):
         self.assertIn("player_app_local_play_blocked_text(app)", fill)
         text = (ROOT / "src/ui/nk_ui_text.h").read_text(encoding="utf-8")
         self.assertIn("NK_UI_EN_SETTINGS_LOCAL_PLAY_NETWORK_REFUSED", text)
+        # So does Online play with a server on the home network, on its row and its page.
+        settings = ui.split("static PlayerUiAction player_ui_render_settings(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("model.online_play_blocked = player_app_online_play_blocked_text(app);", settings)
+        self.assertIn("NK_UI_EN_SETTINGS_ONLINE_PLAY_NETWORK_REFUSED", text)
+        # A game that hosts a room doesn't invite the others while they can't reach it.
+        hosting = ui.split("NK_UI_STR(TITLE_LOCAL_PLAY_HOSTING_FORMAT), shown);", 1)[1]
+        self.assertIn("if (player_app_local_play_blocked_text(app) != NULL) {",
+                      hosting.split("model.local_play_line =", 1)[0])
 
     def test_the_native_and_java_names_agree(self) -> None:
         host = (ROOT / "src/player/player_host.c").read_text(encoding="utf-8")

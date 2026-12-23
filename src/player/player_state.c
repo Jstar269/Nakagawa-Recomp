@@ -5298,6 +5298,8 @@ bool player_app_online_play_turn_on(PlayerApp *app) {
                                   : "Online play is on with %s. It connects when a game uses "
                                     "ad hoc play.",
              app->settings.online_play_server);
+    /* A server on the home network is behind the same permission as Local play (#5103). */
+    if (player_app_uses_local_network(&app->settings)) app->local_network_ask = true;
     player_dev_log_add(app, "settings", "online play on: TURN ON for %s",
                        app->settings.online_play_server);
     maybe_persist_settings(app);
@@ -5373,6 +5375,30 @@ bool player_app_local_play_consented(const PlayerSettings *settings) {
            player_local_play_address_problem(settings->local_play_address, NULL) == NULL;
 }
 
+/* Whether `server` (host[:lobby[,data]]) is on the home network, as Android counts it for
+   ACCESS_LOCAL_NETWORK, as far as the text tells. Loopback is this device, never blocked. */
+static bool player_online_play_server_at_home(const char *server) {
+    static const char suffix[] = ".local";   /* mDNS names, RFC 6762 */
+    char host[NK_ADHOC_SERVER_MAX_LEN + 1u];
+    uint32_t ip = 0u;
+    size_t len;
+    if (!nk_adhoc_relay_parse_server(server, host, sizeof(host), NULL, NULL)) return false;
+    if (nk_relay_parse_ipv4(host, &ip)) {
+        if ((ip >> 24) == 127u) return false;
+        return nk_relay_lan_join_ok(ip) || (ip >> 22) == (0x64400000u >> 22);   /* 100.64.0.0/10 */
+    }
+    len = strlen(host);
+    for (size_t i = 0u; i < len; ++i) host[i] = (char)tolower((unsigned char)host[i]);
+    if (strchr(host, '.') == NULL) return strcmp(host, "localhost") != 0;
+    return len >= sizeof(suffix) && strcmp(host + len - (sizeof(suffix) - 1u), suffix) == 0;
+}
+
+bool player_app_uses_local_network(const PlayerSettings *settings) {
+    return player_app_local_play_consented(settings) ||
+           (player_app_online_play_consented(settings) &&
+            player_online_play_server_at_home(settings->online_play_server));
+}
+
 bool player_app_take_local_network_ask(PlayerApp *app) {
     if (!app || !app->local_network_ask) return false;
     app->local_network_ask = false;
@@ -5385,6 +5411,15 @@ const char *player_app_local_play_blocked_text(const PlayerApp *app) {
         return NULL;
     }
     return NK_UI_STR(SETTINGS_LOCAL_PLAY_NETWORK_REFUSED);
+}
+
+const char *player_app_online_play_blocked_text(const PlayerApp *app) {
+    if (!app || !app->local_network_refused ||
+        !player_app_online_play_consented(&app->settings) ||
+        !player_online_play_server_at_home(app->settings.online_play_server)) {
+        return NULL;
+    }
+    return NK_UI_STR(SETTINGS_ONLINE_PLAY_NETWORK_REFUSED);
 }
 
 static void player_local_play_open_card(PlayerApp *app, const char *address) {

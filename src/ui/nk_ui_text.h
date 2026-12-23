@@ -971,6 +971,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_ONLINE_PLAY "Online play"
 #define NK_UI_EN_SETTINGS_ONLINE_PLAY_DEVICE "Online play (Experimental)"
 #define NK_UI_EN_SETTINGS_ONLINE_PLAY_CONSOLE_ID_FORMAT "Console ID: %s. Nakagawa made it at random for your games. It isn't your " "device's hardware address."
+#define NK_UI_EN_SETTINGS_ONLINE_PLAY_NETWORK_REFUSED "Online play can't reach a server on your home network until you allow Nearby devices for Nakagawa in Android's settings."
 #define NK_UI_EN_SETTINGS_ONLINE_PLAY_NO_CONSOLE_ID "Console ID: none yet. Nakagawa makes a random one when a game first asks. It " "isn't your device's hardware address."
 #define NK_UI_EN_SETTINGS_ONLINE_PLAY_OFF_STATUS "Online play is off. Nothing connects."
 #define NK_UI_EN_SETTINGS_ONLINE_PLAY_ON_WITH_HOST_FORMAT "On with %s. %s"
