@@ -335,6 +335,7 @@ static uint64_t s_away_floor_ns;
 /* A host event pump the window system held (#4335, sched_host_pump_leave): how deep the pump
  * calls are nested, and the holds counted so far. */
 static unsigned s_host_pump_depth;
+static int s_host_pump_held;         /* the window system reported a hold in the outermost pump */
 static int s_host_pump_audio_held;   /* audio_hold ran during the outermost pump */
 static uint64_t s_host_block_count;
 static int s_pause_exit_reason;
@@ -1859,10 +1860,13 @@ static uint64_t host_adjusted_ns(uint64_t now) {
  * goes on where it stood, after one hold. Every read outside a pump and the pause looks for it
  * first, so no anchor ever moves with the jump. A run stopped for as long in any other way (a
  * debugger, a host thread that got no CPU) looks the same and is treated the same. A shorter gap
- * stays guest time and is caught up, as always: ten seconds are 600 VBLANKs, soon delivered. */
+ * stays guest time and is caught up, as always: ten seconds are 600 VBLANKs, soon delivered.
+ * Only the paced clock has anything to take out: the turbo and the deterministic clock never read
+ * the host's, so a sleep adds nothing to them, and nothing moves the floor while they play. */
 #define SCHED_HOST_SLEEP_NS 10000000000u
 
 static void sched_host_sleep_take(uint64_t raw) {
+    if (s_pace_on <= 0) return;
     if (!s_away_floor_ns || raw <= s_away_floor_ns) return;   /* no guest read yet, or none since */
     const uint64_t gap_ns = raw - s_away_floor_ns;
     if (gap_ns < SCHED_HOST_SLEEP_NS) return;
@@ -1907,6 +1911,10 @@ static uint64_t pace_to_host_ns(uint64_t pace_interval_ns) {
 
 static void pace_set_speed(uint32_t speed) {
     if (speed == s_ff_speed) return;
+    /* Input read by an event pump can change the speed before the pump returns. A sleep inside
+     * that pump is taken out here, or the anchor below would keep it as guest time. A held pump
+     * takes its whole interval out itself. */
+    if (s_host_pump_depth && !s_host_pump_held && !s_pause_active) sched_host_sleep_take(host_raw_ns());
     const uint64_t host = host_now_ns();
     s_ff_pace_anchor_ns = pace_ns_at(host);
     s_ff_host_anchor_ns = host;
@@ -6726,7 +6734,8 @@ static void sched_pause_end(uint64_t t0, int reason) {
  * the button is down, and the pump returns only on release. The game's guest threads are fibers
  * of that thread, so nothing ran for the hold. Only a hold the window system reports from inside
  * the pump counts (sched_host_pump_held); a pump that is merely slow (a driver stall, a fullscreen
- * sync) and reports nothing stays guest time, as it always was.
+ * sync) and reports nothing stays guest time, as it always was, unless the paced clock finds ten
+ * seconds or more gone: that is a sleep of the PC (sched_host_sleep_take).
  * A pump that reports a hold was held from its entry: the system's loop took the thread inside
  * that call, and a report from a live-resize expose can arrive after the loop has started. So
  * the clocks are read when the outermost pump is entered and again when it returns, and the
@@ -6740,7 +6749,6 @@ static void sched_pause_end(uint64_t t0, int reason) {
  * inside another is the outermost's. Inside an open pause the pause already accounts for the
  * time. Runs on whatever fiber called the pump: it moves clock anchors only, runs no guest code,
  * and logs one line per hold. */
-static int s_host_pump_held;
 static uint64_t s_host_pump_entry_host_ns;
 static uint64_t s_host_pump_entry_pace_ns;
 static uint64_t s_host_pump_entry_raw_ns;   /* the pump's entry on the raw host clock */

@@ -406,6 +406,15 @@ static void expect(int cond, const char *what) {
 
 static CpuState g_cpu_store;
 
+/* The host time already accounted for belongs to the clock that was read. A test that installs
+ * another clock, or goes back to the real one, starts with none: a reading left by the test before
+ * looks like a sleep of the PC (#5658) as soon as the new clock is ten seconds past it. */
+static void forget_host_clock_readings(void) {
+    s_away_floor_ns = 0u;
+    s_away_pending_ns = 0u;
+    s_pump_away_n = 0u;
+}
+
 /* Full state reset so every test starts from an identical scheduler world. */
 static void reset_sched(void) {
     memset(g_mem_base, 0, 0x0c000000u);
@@ -470,6 +479,7 @@ static void reset_sched(void) {
     s_cpu = &g_cpu_store;
     s_pace_on = 0;   /* turbo: no host-clock sleeps if a vblank path ever fires */
     s_host_ns_fn = NULL;
+    forget_host_clock_readings();
     sr_sched_stop_requested = NULL;
     sr_sched_pause_host = NULL;
     s_pause_requested = 0;
@@ -520,6 +530,7 @@ static void set_host_us(uint64_t us) { g_test_host_ns = us * 1000ull; }
  * turbo (SR_NOVBPACE=1, virtual clock advanced explicitly). */
 static void begin_clock_fixture(int paced, uint64_t host_us_now) {
     s_host_ns_fn = test_host_ns;
+    forget_host_clock_readings();
     set_host_us(host_us_now);
     s_pace_on = paced ? 1 : 0;
     s_clock_epoch_ns = 0;
@@ -627,8 +638,6 @@ static int pause_test_stop_requested(void) { return g_pause_test_stop; }
 
 static void pause_test_reset(int paced, uint64_t host_us_now) {
     reset_sched();
-    s_away_floor_ns = 0u;
-    s_pump_away_n = 0u;
     begin_clock_fixture(paced, host_us_now);
     sr_sched_pause_host = &s_pause_test_host;
     sr_sched_stop_requested = NULL;
@@ -8151,6 +8160,121 @@ static void test_pause_s21_pc_sleep_is_a_pause(void) {
     sr_sched_pause_host = NULL;
 }
 
+/* S22 (#5658): the turbo and the deterministic clock do not follow the host's, so there is no
+ * sleep to take out of them: a minute of play after a pause or a held pump brings no further hold.
+ *
+ * MUTANT: drop the s_pace_on check in sched_host_sleep_take -- nothing moves the floor after the
+ *   pause, so every ten seconds of play are a hold and stop the sound. */
+static void test_pause_s22_no_sleep_without_the_paced_clock(void) {
+    const uint64_t MS = 1000000ull;
+    const int saved_det = s_det_clock;
+    char message[160];
+    for (int c = 0; c < 4; c++) {
+        const int det = c & 1, by_pump = c >> 1;
+        hold_test_reset();
+        sr_sched_pause_host = &s_pause_test_host;
+        s_pace_on = 0;
+        s_det_clock = det;
+        disable_vblank_sources();
+        if (by_pump) {
+            g_test_pump_block_ns = 2000u * MS;
+            g_test_pump_block_held = 1;
+            sched_pump_host_window();
+        } else {
+            g_pause_test_frame_advance_ns = 2000u * MS;
+            g_pause_test_resume_after = 1u;
+            expect(sched_pause_request(SR_PAUSE_SRC_USER) == SR_PAUSE_ACCEPTED &&
+                   sched_pause_run() == SR_PAUSE_EXIT_RESUME, "S22 the pause runs");
+        }
+        const uint64_t count = sched_pause_count(), total = s_pause_total_ns;
+        const uint64_t audio = g_pause_test_audio_enters;
+        unsigned pending = 0u;
+        for (int i = 0; i < 3600; i++) {
+            g_test_host_ns += 16683333u;
+            s_host_pump_valid = 0;
+            sched_pump_host_window();
+            vtime_refresh();
+            if (sched_pause_pending()) {
+                pending++;
+                (void)sched_pause_run();
+            }
+        }
+        (void)snprintf(message, sizeof message, "S22 a minute of play on the %s clock after a %s is no sleep",
+                       det ? "deterministic" : "turbo", by_pump ? "held pump" : "pause");
+        expect(count == 1u && !pending && sched_pause_count() == count && s_pause_total_ns == total &&
+               g_pause_test_audio_enters == audio, message);
+        hold_test_done();
+        s_det_clock = saved_det;
+        sr_sched_pause_host = NULL;
+    }
+}
+
+/* S23 (#5658): the PC sleeps inside an event pump, and the input the pump then reads changes the
+ * speed before it returns (automatic fast forward ends, or the player's starts). The new speed
+ * begins at the guest time the sleep began.
+ *
+ * MUTANT: drop the sleep check in pace_set_speed -- the anchor keeps the night, and the guest
+ *   clock moves by it.
+ * MUTANT: drop its s_host_pump_held condition -- a long window hold is a second pause. */
+static uint32_t s_s23_speed;
+static void s23_set_speed(void) { pace_set_speed(s_s23_speed); }
+
+static void test_pause_s23_speed_change_in_the_pump_that_slept(void) {
+    const uint64_t MS = 1000000ull, NIGHT = 8ull * 3600ull * 1000ull * MS;
+    char message[160];
+    for (int c = 0; c < 4; c++) {
+        const uint32_t from = (c & 1) ? 4u : 1u;
+        const int held = c >> 1;
+        s_s23_speed = 5u - from;
+        hold_test_reset();
+        sr_sched_pause_host = &s_pause_test_host;
+        disable_vblank_sources();
+        vtime_refresh();
+        pace_set_speed(from);
+        g_test_host_ns += 5u * MS;
+        vtime_refresh();
+        const uint64_t before_us = s_vtime_us, count = sched_pause_count();
+        s_host_pump_valid = 0;
+        g_test_pump_block_ns = NIGHT;
+        g_test_pump_block_held = held;
+        g_test_pump_after_fn = s23_set_speed;
+        sched_pump_host_window();
+        g_test_pump_after_fn = NULL;
+        expect(s_ff_speed == s_s23_speed, "S23 the pump changed the speed");
+        vtime_refresh();
+        const char *const what = held ? "a held pump" : "a pump the PC slept in";
+        (void)snprintf(message, sizeof message, "S23 %s that goes from speed %u to %u moves no guest time",
+                       what, (unsigned)from, (unsigned)s_s23_speed);
+        expect(s_vtime_us == before_us, message);
+        g_test_host_ns += 5u * MS;
+        vtime_refresh();
+        (void)snprintf(message, sizeof message, "S23 after %s the clock runs on at speed %u", what,
+                       (unsigned)s_s23_speed);
+        expect(s_vtime_us == before_us + 5000u * s_s23_speed, message);
+        if (sched_pause_pending()) (void)sched_pause_run();
+        (void)snprintf(message, sizeof message, "S23 %s to speed %u is one pause", what, (unsigned)s_s23_speed);
+        expect(sched_pause_count() == count + 1u && !sched_pause_pending(), message);
+        hold_test_done();
+        sr_sched_pause_host = NULL;
+    }
+}
+
+/* A fixture starts without the last one's clock: its reading, an hour or a second old, is no sleep
+ * of the clock installed next (forget_host_clock_readings). */
+static void test_fixture_forgets_the_last_host_clock(void) {
+    for (int by_reset = 0; by_reset < 2; by_reset++) {
+        reset_sched();
+        s_away_floor_ns = 1u;
+        s_away_pending_ns = 3600000000000ull;
+        if (by_reset) reset_sched();
+        else begin_clock_fixture(1, 20000000u);
+        expect(!s_away_floor_ns && !s_away_pending_ns, by_reset
+            ? "reset_sched forgets the last host clock's readings"
+            : "begin_clock_fixture forgets the last host clock's readings");
+    }
+    reset_sched();
+}
+
 /* #5007: a presenter that reports fewer periods than the scheduler's buffer holds. The scheduler
  * reads only the periods the callback says it wrote; the rest of the buffer, which this callback
  * fills with periods it does not report, takes nothing out.
@@ -9267,6 +9391,9 @@ int main(int argc, char **argv) {
     test_pause_s20_away_never_takes_back_a_read_clock();
     test_pause_s20_reads_that_move_the_floor();
     test_pause_s21_pc_sleep_is_a_pause();
+    test_pause_s22_no_sleep_without_the_paced_clock();
+    test_pause_s23_speed_change_in_the_pump_that_slept();
+    test_fixture_forgets_the_last_host_clock();
     test_pause_away_reads_only_the_reported_periods();
     test_loadexec_retires_scheduler_world();
     test_paced_host_threads_ask_for_high_priority();   /* last: leaves a parked timer thread */
