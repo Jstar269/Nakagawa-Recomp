@@ -15,6 +15,7 @@
 #include "replay_checkpoint.h" /* sr_savestate_user_write (#2146) */
 #include "ge_scene.h"
 #include "nk_memstick_layout.h"   /* the saves claims record (#2744) */
+#include "../ui/nk_ui_text.h"
 
 /* The SR_IOLOG and SR_FONTLOG switches, read once (hle_env_switch): sceIoOpen and sceIoIoctl
  * test them on every call. */
@@ -3393,8 +3394,7 @@ static uint32_t pgd_setup_failed(Fd *f, SrPgdError cause, int asynchronous) {
                 "file that was already open as protected; its earlier view is dropped and it "
                 "reads as plain bytes from offset 0 (0x%08x)\n",
                 asynchronous ? "sceIoIoctlAsync" : "sceIoIoctl", error);
-        gui_toast("Disc read error", "The game couldn't open a protected file on the disc. "
-                  "Details are in the log.");
+        gui_toast(NK_UI_STR(RUNTIME_TOAST_DISC_READ), NK_UI_STR(RUNTIME_TOAST_DISC_OPEN_TEXT));
     }
     return error;
 }

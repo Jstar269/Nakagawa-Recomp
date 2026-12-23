@@ -11,6 +11,7 @@
 
 #include "ace.h"
 #include "../core/nk_input_profile.h"   /* nk_input_profile_axis_byte: the host's stick byte map */
+#include "../ui/nk_ui_text.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -818,7 +819,9 @@ int ace_init_from_env(void) {
 const AceConfig *ace_requested(void) { return &s_req; }
 const AceConfig *ace_effective(void) { return &s_eff; }
 const char *ace_spec_text(void) { return s_spec; }
-const char *ace_tier_name(void) { return s_req.tier == ACE_TIER_ACE ? "Ace" : "Enhanced"; }
+const char *ace_tier_name(void) {
+    return s_req.tier == ACE_TIER_ACE ? NK_UI_STR(RUNTIME_TIER_ACE) : NK_UI_STR(RUNTIME_TIER_ENHANCED);
+}
 
 void ace_feature_unavailable(AceFeature feature, const char *reason) {
     if (!g_ace_on || (unsigned)feature >= ACE_FEATURE_COUNT) return;
@@ -1036,39 +1039,40 @@ size_t ace_feature_words(char *out, size_t cap) {
     out[0] = '\0';
     if (!g_ace_on) return 0;
     if (s_eff.af) {
-        snprintf(af, sizeof(af), "%dx filtering", s_eff.af);
+        snprintf(af, sizeof(af), NK_UI_STR(RUNTIME_PART_FILTERING), s_eff.af);
         used = words_add(out, cap, used, af);
     }
-    if (s_eff.text) used = words_add(out, cap, used, "crisp keyboard");
-    if (s_eff.wide) used = words_add(out, cap, used, "ultrawide");
-    if (s_eff.stick) used = words_add(out, cap, used, "stick remap");
-    if (s_eff.load == ACE_LOAD_FAST) used = words_add(out, cap, used, "short loads");
-    if (s_eff.load == ACE_LOAD_AUTO) used = words_add(out, cap, used, "automatic load fast-forward");
-    if (s_eff.mips) used = words_add(out, cap, used, "smooth far textures");
-    if (s_eff.pad) used = words_add(out, cap, used, "late pad sampling");
-    if (s_eff.cull) used = words_add(out, cap, used, "wider culling");
-    if (s_eff.texpack) used = words_add(out, cap, used, "texture pack");
+    if (s_eff.text) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_KEYBOARD));
+    if (s_eff.wide) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_ULTRAWIDE));
+    if (s_eff.stick) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_STICK));
+    if (s_eff.load == ACE_LOAD_FAST) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_LOADS_SHORT));
+    if (s_eff.load == ACE_LOAD_AUTO) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_LOADS_AUTO));
+    if (s_eff.mips) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_MIPS));
+    if (s_eff.pad) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_PAD));
+    if (s_eff.cull) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_CULLING));
+    if (s_eff.texpack) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_TEXTURE_PACK));
     if (s_eff.texscale) {
         char xs[32];
-        snprintf(xs, sizeof(xs), "%dx texture scaling", s_eff.texscale);
+        snprintf(xs, sizeof(xs), NK_UI_STR(RUNTIME_PART_TEXTURE_SCALING), s_eff.texscale);
         used = words_add(out, cap, used, xs);
     }
-    if (s_eff.smart2d) used = words_add(out, cap, used, "smart 2D filter");
-    if (s_eff.shadow) used = words_add(out, cap, used, "soft shadows");
-    if (s_eff.depth) used = words_add(out, cap, used, "32-bit depth");
-    if (s_eff.ssaa) used = words_add(out, cap, used, s_eff.ssaa == 4 ? "4x supersampling" : "2x supersampling");
-    if (s_eff.smooth) used = words_add(out, cap, used, "smooth motion");
-    if (s_eff.sas) used = words_add(out, cap, used, "clean pitched sound");
-    if (s_eff.peak) used = words_add(out, cap, used, "unclipped sound");
+    if (s_eff.smart2d) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_SMART_2D));
+    if (s_eff.shadow) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_SHADOWS));
+    if (s_eff.depth) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_DEPTH));
+    if (s_eff.ssaa) used = words_add(out, cap, used, s_eff.ssaa == 4 ? NK_UI_STR(RUNTIME_PART_SUPERSAMPLING_4X)
+                                                                     : NK_UI_STR(RUNTIME_PART_SUPERSAMPLING_2X));
+    if (s_eff.smooth) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_SMOOTH));
+    if (s_eff.sas) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_PITCHED_SOUND));
+    if (s_eff.peak) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_UNCLIPPED_SOUND));
     if (s_eff.tess) {
         char tess[32];
-        snprintf(tess, sizeof(tess), "%dx patches", s_eff.tess);
+        snprintf(tess, sizeof(tess), NK_UI_STR(RUNTIME_PART_PATCHES), s_eff.tess);
         used = words_add(out, cap, used, tess);
     }
-    if (s_eff.twin) used = words_add(out, cap, used, "full 32-bit color");
-    if (s_eff.readout) used = words_add(out, cap, used, "speed readout");
+    if (s_eff.twin) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_COLOR));
+    if (s_eff.readout) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_READOUT));
     /* Last: a caption too short for every word drops this one, not a word that was there before it (#2110). */
-    if (s_eff.glyphs) used = words_add(out, cap, used, "sharp game text");
+    if (s_eff.glyphs) used = words_add(out, cap, used, NK_UI_STR(RUNTIME_PART_GLYPHS));
     return used;
 }
 
@@ -1219,7 +1223,7 @@ void ace_readout_judge(const AceWindow *w, AceReadoutView *out) {
     v.fps = (double)w->new_frames / secs;
     int fps_shown = (int)(v.fps + 0.5);
     if (!w->display_clock_valid || !w->wall_ns) {
-        snprintf(v.text, sizeof(v.text), "\xE2\x80\x94 %d FPS", fps_shown);
+        snprintf(v.text, sizeof(v.text), NK_UI_STR(RUNTIME_READOUT_NO_SPEED), fps_shown);
     } else {
         uint64_t behind = ace_readout_behind_ns(w);
         /* The flips at the two ends need not fall exactly on source edges. */
@@ -1228,12 +1232,13 @@ void ace_readout_judge(const AceWindow *w, AceReadoutView *out) {
         v.gpu_limited = v.pc_limited && w->gpu_wait_ns >= behind;
         if (v.pc_limited) {
             v.speed_pct = (int)(100.0 * (double)(w->wall_ns - behind) / (double)w->wall_ns);
-            const char *limit = v.gpu_limited ? "GPU LIMITED" : "PC LIMITED";
-            snprintf(v.text, sizeof(v.text), "\xE2\x96\xB2 %d%%  %d FPS  %s",
+            const char *limit = v.gpu_limited ? NK_UI_STR(RUNTIME_READOUT_GPU_LIMITED)
+                                              : NK_UI_STR(RUNTIME_READOUT_PC_LIMITED);
+            snprintf(v.text, sizeof(v.text), NK_UI_STR(RUNTIME_READOUT_LIMITED),
                      v.speed_pct, fps_shown, limit);
         } else {
             v.speed_pct = 100;
-            snprintf(v.text, sizeof(v.text), "100%%  %d FPS", fps_shown);
+            snprintf(v.text, sizeof(v.text), NK_UI_STR(RUNTIME_READOUT_FULL), fps_shown);
         }
     }
     if (w->smooth) {
@@ -1248,9 +1253,10 @@ void ace_readout_judge(const AceWindow *w, AceReadoutView *out) {
         v.motion_fps = ((double)real + (double)motion_milli / 1000.0) / secs;
         size_t len = strlen(v.text);
         if (w->betweens)
-            snprintf(v.text + len, sizeof(v.text) - len, "  SMOOTH %d", (int)(v.motion_fps + 0.5));
+            snprintf(v.text + len, sizeof(v.text) - len, NK_UI_STR(RUNTIME_READOUT_SMOOTH),
+                     (int)(v.motion_fps + 0.5));
         else
-            snprintf(v.text + len, sizeof(v.text) - len, "  SMOOTH OFF");
+            snprintf(v.text + len, sizeof(v.text) - len, NK_UI_STR(RUNTIME_READOUT_SMOOTH_OFF));
     }
     *out = v;
 }

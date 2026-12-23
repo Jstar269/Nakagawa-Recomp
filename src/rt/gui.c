@@ -39,6 +39,7 @@
 #include "ace.h"             /* Ace Mode: crisp keyboard; refused by the acceptance checkpoint */
 #include "cheats.h"          /* the user's cheats: read at start, their marker drawn (#2639) */
 #include "replay_checkpoint.h" /* save states: F2, and who paces the run (#2146) */
+#include "../ui/nk_ui_text.h"  /* the words drawn over the game (#2953) */
 #include "ge_shared.h"       /* the software renderer's twin rows (#2050) and the VRAM viewer's
                                 decoders (#314) */
 #ifdef SR_SDL3VK
@@ -570,10 +571,9 @@ typedef struct {
 static MemoryNotice s_memory_notice;
 
 static void memory_notice_words(const char **head, const char **text, const char **hint) {
-    *head = "Out of graphics memory";
-    *text = "The graphics card ran out of memory, so some of the game is drawn in software and may "
-            "run slower. A lower render scale may help.";
-    *hint = "Esc or Guide opens the menu and hides this";
+    *head = NK_UI_STR(RUNTIME_MEMORY_NOTICE_HEAD);
+    *text = NK_UI_STR(RUNTIME_MEMORY_NOTICE_TEXT);
+    *hint = NK_UI_STR(RUNTIME_NOTICE_HINT_MENU);
 }
 
 /* Whether the memory notice may be drawn now: there is one, this run can draw it, the person has
@@ -884,22 +884,19 @@ static int render_notice_words(NkRenderFallback fallback, const char **head, con
                                const char **hint) {
     switch (fallback) {
     case NK_RENDER_FALLBACK_GDI_PRESENTER:
-        *head = "Drawn in software";
-        *text = "Vulkan did not start on this PC, so the game is drawn in software and may run "
-                "slower. Updating the graphics driver may help.";
-        *hint = "F1 hides this";
+        *head = NK_UI_STR(RUNTIME_RENDER_NOTICE_HEAD);
+        *text = NK_UI_STR(RUNTIME_RENDER_NOTICE_NO_VULKAN);
+        *hint = NK_UI_STR(RUNTIME_NOTICE_HINT_F1);
         return 1;
     case NK_RENDER_FALLBACK_SOFTWARE_GE:
-        *head = "Drawn in software";
-        *text = "The GPU renderer did not start, so the game is drawn in software and "
-                "may run slower. Updating the graphics driver may help.";
-        *hint = "Esc or Guide opens the menu and hides this";
+        *head = NK_UI_STR(RUNTIME_RENDER_NOTICE_HEAD);
+        *text = NK_UI_STR(RUNTIME_RENDER_NOTICE_NO_GPU);
+        *hint = NK_UI_STR(RUNTIME_NOTICE_HINT_MENU);
         return 1;
     case NK_RENDER_FALLBACK_VULKAN_CPU:
-        *head = "Drawn in software";
-        *text = "Vulkan is running on the CPU. The game may run slower. Selecting a graphics card "
-                "or updating its driver may help.";
-        *hint = "Esc or Guide opens the menu and hides this";
+        *head = NK_UI_STR(RUNTIME_RENDER_NOTICE_HEAD);
+        *text = NK_UI_STR(RUNTIME_RENDER_NOTICE_CPU);
+        *hint = NK_UI_STR(RUNTIME_NOTICE_HINT_MENU);
         return 1;
     case NK_RENDER_FALLBACK_NONE:
     case NK_RENDER_FALLBACK_COUNT:
@@ -994,8 +991,8 @@ typedef struct {
     unsigned char dim[PAUSE_NOTICE_LINES_MAX];   /* the hint: drawn in a quieter grey */
 } PauseNotice;
 
-static const char *const k_pause_notice_head = "The game is paused, but the menu can't open.";
-static const char *const k_pause_notice_hint = "Esc, F1 or Guide resumes the game.";
+static const char *const k_pause_notice_head = NK_UI_STR(RUNTIME_PAUSE_NO_MENU);
+static const char *const k_pause_notice_hint = NK_UI_STR(RUNTIME_PAUSE_NO_MENU_HINT);
 
 /* The host's reason as a sentence the debug font can draw: a capital first letter and a full stop,
  * each character outside printable ASCII shown as the '?' the font would draw for it (one for a
@@ -1666,22 +1663,24 @@ static void gui_host_toast_begin(void) {
     s_host_toast_detail[0] = '\0';
     gui_host_toast_badge_drop();
     if (s_host_toast_is_completed)
-        snprintf(s_host_toast_detail, sizeof s_host_toast_detail, "Every achievement unlocked");
+        snprintf(s_host_toast_detail, sizeof s_host_toast_detail,
+                 NK_UI_STR(RUNTIME_TOAST_COMPLETED_DETAIL));
     if (s_host_toast_is_loaded) {
         snprintf(s_host_toast_game_title, sizeof s_host_toast_game_title, "%s", loaded.title);
         s_host_toast_loaded_empty = loaded.total == 0u;
         if (loaded.total == 0u)
             snprintf(s_host_toast_detail, sizeof s_host_toast_detail,
-                     "This game has no achievements");
+                     NK_UI_STR(RUNTIME_TOAST_LOADED_NONE));
         else
-            snprintf(s_host_toast_detail, sizeof s_host_toast_detail, "%u of %u unlocked",
+            snprintf(s_host_toast_detail, sizeof s_host_toast_detail, NK_UI_STR(RUNTIME_TOAST_LOADED_COUNT),
                      (unsigned)loaded.unlocked, (unsigned)loaded.total);
     }
     if (!s_host_toast_is_unlock) return;
     if (s_host_toast_unlock.has_points)
         snprintf(s_host_toast_detail, sizeof s_host_toast_detail, "%u %s",
                  (unsigned)s_host_toast_unlock.points,
-                 s_host_toast_unlock.points == 1u ? "point" : "points");
+                 s_host_toast_unlock.points == 1u ? NK_UI_STR(RUNTIME_TOAST_POINT)
+                                                  : NK_UI_STR(RUNTIME_TOAST_POINTS));
     (void)gui_host_toast_badge_start(s_host_toast_unlock.badge);
 }
 
@@ -1826,7 +1825,7 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
         double left = (double)(ACE_NOTICE_NS - (now - s_ace_first_frame_ns)) / 1e9;
         double shown = (double)(now - s_ace_first_frame_ns) / 1e9;
         f.notice_head = ace_tier_name();
-        f.notice = s_ace_words[0] ? s_ace_words : "On";
+        f.notice = s_ace_words[0] ? s_ace_words : NK_UI_STR(RUNTIME_ENHANCED_ON);
         /* It eases in and out over NK_UI_MOTION_BASE, or cuts with Reduce motion. */
         f.notice_alpha = 1.0f;
         if (!f.reduce_motion) {
@@ -1860,20 +1859,20 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
          * of its achievements are unlocked, with the drawn trophy. Anything else: "Host
          * notification" over the message as it came. */
         if (s_host_toast_is_unlock) {
-            f.host_toast_head = "Achievement unlocked";
+            f.host_toast_head = NK_UI_STR(RUNTIME_TOAST_UNLOCKED);
             f.host_toast = s_host_toast_unlock.title;
             f.host_toast_detail = s_host_toast_detail;
             f.host_toast_badge = s_host_toast_has_badge ? &s_host_toast_badge : NULL;
             f.host_toast_unlock = 1;
         } else if (s_host_toast_is_completed) {
-            f.host_toast_head = "Set completed";
+            f.host_toast_head = NK_UI_STR(RUNTIME_TOAST_COMPLETED);
             f.host_toast = s_host_toast_game_title;
             f.host_toast_detail = s_host_toast_detail;
             f.host_toast_unlock = 1;
         } else if (s_host_toast_is_loaded) {
             /* A set with no achievements activates none: its caption only names the service. */
-            f.host_toast_head = s_host_toast_loaded_empty ? "RetroAchievements"
-                                                          : "Achievements active";
+            f.host_toast_head = s_host_toast_loaded_empty ? NK_UI_STR(RUNTIME_TOAST_SERVICE)
+                                                          : NK_UI_STR(RUNTIME_TOAST_LOADED);
             f.host_toast = s_host_toast_game_title;
             f.host_toast_detail = s_host_toast_detail;
             f.host_toast_unlock = 1;
@@ -3579,7 +3578,7 @@ static void gui_pause_decode_vram(void) {
     if (!view || !view->chosen) return;
     if (!s_pause_vram_px) s_pause_vram_px = (uint32_t *)malloc(capacity * sizeof(uint32_t));
     if (!s_pause_vram_px) {
-        s_pause_vram.note = "Out of memory for the decoded window.";
+        s_pause_vram.note = NK_UI_STR(RUNTIME_VRAM_NO_MEMORY);
         return;
     }
     window.addr = view->view.addr;
@@ -3596,22 +3595,20 @@ static void gui_pause_decode_vram(void) {
         result = ge_vram_view_decode(view->source == NK_OVERLAY_VRAM_TEXTURE, &window,
                                      s_pause_vram_px, capacity, &width, &height);
     if (result == GE_VRAM_VIEW_TEXTURE_REFUSED) {
-        s_pause_vram.note = "The bound texture cannot be read now: it is outside guest memory, "
-                            "larger than 512 pixels, or a GE capture is running.";
+        s_pause_vram.note = NK_UI_STR(RUNTIME_VRAM_TEXTURE_REFUSED);
         return;
     }
     if (result == GE_VRAM_VIEW_CAPTURE_TEXTURE) {
-        s_pause_vram.note = "This texture is swizzled, uses a palette or is compressed: decode it "
-                            "from the capture's files with nk_cli vram.";
+        s_pause_vram.note = NK_UI_STR(RUNTIME_VRAM_CAPTURE_TEXTURE);
         return;
     }
     if (result == GE_VRAM_VIEW_CAPTURE_LOST) {
-        s_pause_vram.note = "This capture's image file is missing, or changed since it was written.";
+        s_pause_vram.note = NK_UI_STR(RUNTIME_VRAM_CAPTURE_LOST);
         return;
     }
     if (result != GE_VRAM_VIEW_SHOWN) {
-        s_pause_vram.note = view->capture > 0 ? "This window cannot be shown from the capture."
-                                              : "This window cannot be read now.";
+        s_pause_vram.note = view->capture > 0 ? NK_UI_STR(RUNTIME_VRAM_CAPTURE_WINDOW)
+                                              : NK_UI_STR(RUNTIME_VRAM_WINDOW);
         return;
     }
     s_pause_vram_image.width = width;
@@ -3643,7 +3640,8 @@ static void gui_pause_describe_profile(void) {
         if (!sr_perf_top_transitions(direction, &top, 1)) continue;
         snprintf(s_pause_profile_top[direction], sizeof(s_pause_profile_top[direction]),
                  "0x%08X x%llu %s", (unsigned)top.pc, (unsigned long long)top.count, top.reason);
-        p->rows[p->row_count].label = direction ? "Back to AOT" : "To interpreter";
+        p->rows[p->row_count].label = direction ? NK_UI_STR(RUNTIME_PROFILE_TO_AOT)
+                                                : NK_UI_STR(RUNTIME_PROFILE_TO_INTERPRETER);
         p->rows[p->row_count].value = s_pause_profile_top[direction];
         p->row_count++;
     }
@@ -3658,10 +3656,9 @@ static void gui_pause_describe_profile(void) {
         p->bars[p->bar_count][NK_OVERLAY_PROFILE_IDLE] = (float)((double)iv->idle_ns / wall);
         p->bar_count++;
     }
-    p->note = rows ? "The last closed second; the transition PCs cover the whole run. In "
-                     "developer mode F3 shows these rows live."
-          : was_on ? "Resume for a second: the counters close an interval each second."
-                   : "The counters start now. Resume the game, then pause again.";
+    p->note = rows ? NK_UI_STR(RUNTIME_PROFILE_NOTE)
+          : was_on ? NK_UI_STR(RUNTIME_PROFILE_NOTE_WAIT)
+                   : NK_UI_STR(RUNTIME_PROFILE_NOTE_START);
 }
 
 /* The Settings page's Dump textures row (ge_gpu.h, gegpu_texdump_start): on writes the textures
@@ -3686,7 +3683,7 @@ static void gui_pause_texdump(int on) {
     } else if (gegpu_texdump_start(dir, err, sizeof err)) {
         return;
     }
-    snprintf(s_pause_texdump_note, sizeof s_pause_texdump_note, "Not started: %s.", err);
+    snprintf(s_pause_texdump_note, sizeof s_pause_texdump_note, NK_UI_STR(RUNTIME_TEXDUMP_REFUSED), err);
     fprintf(stderr, "TEX_DUMP: refused (%s)\n", err);
 }
 

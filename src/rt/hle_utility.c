@@ -11,6 +11,7 @@
  * (#307). */
 
 #include "hle_internal.h"
+#include "../ui/nk_ui_text.h"
 
 static uint32_t h_GetSystemParamInt(CpuState *s) {
     uint32_t id = A0, out = A1;
@@ -776,8 +777,7 @@ static int msg_dialog_open_session(uint32_t param, uint32_t param_size) {
  * (Hot Shots Tennis plays on; one that needs the data may not). Returns 1 when the notice is
  * open in the window. */
 static const char k_gamedata_notice[] =
-    "This game asked to install data to the Memory Stick. Installing game data is not supported "
-    "yet. The game was told the install was cancelled.";
+    NK_UI_STR(RUNTIME_DIALOG_INSTALL);
 static int gamedata_install_decline(void) {
     static int s_derived_logged;
     if (!s_derived_logged) {
@@ -1371,8 +1371,7 @@ static int osk_read_utf16(uint32_t addr, wchar_t *out, int max) {
 enum { OSK_NOTICE_NONE = 0, OSK_NOTICE_DUE, OSK_NOTICE_OPEN, OSK_NOTICE_DONE };
 static int s_osk_notice = OSK_NOTICE_NONE;  /* this keyboard's notice; scheduler thread */
 static const char k_osk_notice[] =
-    "This game asked for text from the on-screen keyboard, which cannot be shown on this "
-    "system. The game was told the entry was cancelled.";
+    NK_UI_STR(RUNTIME_DIALOG_NO_KEYBOARD);
 
 static void osk_decline_field(int field, int count) {
     fprintf(stderr, "OSK_HOST_UNAVAILABLE: sceUtilityOskGetStatus could not open a live on-screen "

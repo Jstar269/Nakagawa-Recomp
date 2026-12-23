@@ -3105,7 +3105,10 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                       gui)
         self.assertIn("f.host_toast_head = nk_guest_memory_notification_caption(s_host_toast_text);",
                       gui)
-        self.assertEqual(re.findall(r'f\.host_toast_head = "([^"]*)"', gui),
+        words = dict(re.findall(r'^#define NK_UI_EN_RUNTIME_(TOAST_\w+) "(.*)"$', (
+            REPO_ROOT / "src" / "ui" / "nk_ui_text.h").read_text(encoding="utf-8"), re.M))
+        self.assertEqual([words[name] for name in re.findall(
+                              r"f\.host_toast_head = NK_UI_STR\(RUNTIME_(\w+)\)", gui)],
                          ["Achievement unlocked", "Set completed"])
         player = (REPO_ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
         self.assertIn('NK_GUEST_MEMORY_NOTIFICATION_UNLOCKED "%.*s\\n%u\\n%s"', player)
@@ -3125,16 +3128,21 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                       game_loaded)
         self.assertIn("nk_guest_memory_notification_set_loaded(s_host_toast_text, &loaded)", gui)
         self.assertRegex(gui, r'f\.host_toast_head = s_host_toast_loaded_empty \? '
-                              r'"RetroAchievements"\s*: "Achievements active";')
+                              r'NK_UI_STR\(RUNTIME_TOAST_SERVICE\)\s*: NK_UI_STR\(RUNTIME_TOAST_LOADED\);')
+        self.assertEqual((words["TOAST_SERVICE"], words["TOAST_LOADED"]),
+                         ("RetroAchievements", "Achievements active"))
         # The notice's last line: "N points" ("1 point"), or "Every achievement unlocked" for a
         # completed set. The mode (Casual) is said once, on the game's page heading and in
         # Settings, not on every notice.
         begin = gui[gui.index("static void gui_host_toast_begin(void) {"):]
         begin = begin[:begin.index("\n}\n")]
         self.assertIn('"%u %s"', begin)
-        self.assertIn('== 1u ? "point" : "points"', begin)
-        self.assertIn('"Every achievement unlocked"', begin)
-        self.assertIn('"%u of %u unlocked"', begin)
+        self.assertRegex(begin, r"== 1u \? NK_UI_STR\(RUNTIME_TOAST_POINT\)\s*: NK_UI_STR\(RUNTIME_TOAST_POINTS\)")
+        self.assertEqual((words["TOAST_POINT"], words["TOAST_POINTS"]), ("point", "points"))
+        for name, text in (("TOAST_COMPLETED_DETAIL", "Every achievement unlocked"),
+                           ("TOAST_LOADED_COUNT", "%u of %u unlocked")):
+            self.assertIn(f"NK_UI_STR(RUNTIME_{name})", begin)
+            self.assertEqual(words[name], text)
         self.assertNotIn("Softcore", begin)
         self.assertNotIn("Casual", begin)
         # RetroAchievements now calls the mode Casual (rcheevos 13.0 Upgrade Guide, "Rebranding":

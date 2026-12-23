@@ -25,7 +25,7 @@ import tempfile
 import threading
 import time
 import unittest
-from typing import Callable, Iterator, Sequence
+from typing import Callable, ClassVar, Iterator, Sequence
 from urllib.parse import parse_qs, quote, urlsplit
 import zipfile
 import zlib
@@ -15817,6 +15817,26 @@ class PlayerUiStringSourceTests(unittest.TestCase):
     OVERLAY_SOURCES = ("src/rt/overlay",)
     # The update check's and installer's errors (#2953) reach the launcher's error page.
     UPDATE_CHECK_SOURCE = "src/player/update_check.c"
+    # The words the runtime draws itself (#2953), over the game and on the pause menu. The first
+    # three files write little but such words, so the whole file is swept.
+    RUNTIME_SWEPT = ("src/rt/gpu_sdl3vk/ace_ui.c", "src/rt/dialog_ui.c", "src/rt/osk_overlay_paint.c")
+    # The others are runtime code that also draws: only what they hand to the window is checked.
+    # Each file names the text buffers it draws from.
+    RUNTIME_BUFFERS: ClassVar[dict[str, str]] = {
+        "src/rt/gui.c": r"s_host_toast_detail|s_pause_texdump_note",
+        "src/rt/ace.c": r"v\.text(?:\s*\+\s*len)?|af|xs|tess",
+        "src/rt/perf.c": r"row->\w+",
+        "src/rt/cheats.c": r"words",
+        "src/rt/savedata.c": r"text",
+        "src/rt/hle_data.c": r"text",
+        "src/rt/hle_io.c": r"text",
+        "src/rt/hle_utility.c": r"text",
+        "src/rt/gpu_sdl3vk/sdl3vk.c": r"line|notice",
+    }
+    RUNTIME_SINKS = frozenset({"SDL_RenderDebugText", "gui_toast", "live_row", "words_add"})
+    RUNTIME_TARGET = re.compile(
+        r"(?:(?:\.|->)(?:note|label|host_toast_head|host_toast|notice|notice_head)|\*\s*(?:head|text|hint|limit)"
+        r"|\bk_\w*notice\w*(?:\s*\[\])?)\s*=(?!=)|\bace_tier_name\s*\(|\bdefine\s+\w+_TOAST_HEAD\b")
     # These files provide data or backend diagnostics rather than composing screen text.
     # Still check their text-sink calls. New files get the full check by default.
     SINK_ONLY = frozenset({
@@ -16025,6 +16045,11 @@ class PlayerUiStringSourceTests(unittest.TestCase):
             # The system's tar by its fixed paths on Linux and its options (#5102) are data as well.
             return token in {'"https://"', '"-xf"', '"-C"', '"/usr/bin/tar"', '"/bin/tar"',
                              '"--no-same-owner"', '"--no-same-permissions"'} and call == ""
+        if path in cls.RUNTIME_SWEPT:
+            # Reasons for the log and the names of Vulkan functions, never drawn.
+            return (call in {"set_error", "SDL_SetError", "paint_fail_closed", "sr_dialog_ui_abandon", "gdpa"}
+                    or token == '"vkGetDeviceProcAddr"'
+                    or re.search(r"\bconst char \*next\s*=\s*$", before) is not None)
         if path == "src/rt/overlay/overlay_dev.c":
             # The GE's texture format mnemonics and a hexadecimal guest address, shown verbatim.
             return ((token in cls.OVERLAY_GE_FORMATS and re.fullmatch(r'\s*(?:"\w+",\s*)*', before) is not None)
@@ -16108,6 +16133,85 @@ class PlayerUiStringSourceTests(unittest.TestCase):
         path = ROOT / self.UPDATE_CHECK_SOURCE
         problems = self.problems(self.UPDATE_CHECK_SOURCE, path.read_text(encoding="utf-8"))
         self.assertEqual(problems, [], "\n".join(problems))
+
+    @classmethod
+    def runtime_problems(cls, path: str, source: str) -> list[str]:
+        """Literal words that runtime code hands to the window: an argument of a drawing call, a
+        value of a drawn field, or the format of a buffer it draws. A function's first statement
+        counts with its name, which is how ace_tier_name's words are found."""
+        buffers = re.compile(rf"\bsnprintf\(\s*(?:{cls.RUNTIME_BUFFERS[path]})\s*,")
+        calls: list[str] = []
+        previous = ""
+        statement = 0
+        problems = []
+        for m in cls.C_TOKEN.finditer(source):
+            if m.lastgroup == "comment":
+                continue
+            token = m.group()
+            if token == "(":
+                calls.append(previous)
+            elif token == ")" and calls:
+                calls.pop()
+            elif token in {";", "}"}:
+                statement = m.end()
+                calls.clear()
+            elif m.lastgroup == "string":
+                text = source[statement:m.start()]
+                drawn = (any(call in cls.RUNTIME_SINKS for call in calls)
+                         or cls.RUNTIME_TARGET.search(text) or buffers.search(text))
+                # An address and a count, shown as they are.
+                if drawn and cls.has_words(token) and token != '"%-11s 0x%08X x%llu %s"':
+                    problems.append(f"{path}:{source.count(chr(10), 0, m.start()) + 1}: "
+                                    f"use NK_UI_STR for {token}")
+            previous = token
+        return problems
+
+    def test_runtime_words_come_from_the_catalog(self) -> None:
+        """#2953: what the runtime draws itself, over the game and on the pause menu, comes from the
+        catalog too."""
+        problems = []
+        for path in self.RUNTIME_SWEPT:
+            problems.extend(self.problems(path, (ROOT / path).read_text(encoding="utf-8")))
+        for path in self.RUNTIME_BUFFERS:
+            source = (ROOT / path).read_text(encoding="utf-8")
+            # gui.c's selftest hands its own words to the toast it tests.
+            source = source.split("#elif defined(SR_GUI_PRESENT_SELFTEST)")[0]
+            if "NK_UI_STR(RUNTIME_" not in source:
+                problems.append(f"{path}: draws no catalog text any more; is it still a drawing file?")
+            problems.extend(self.runtime_problems(path, source))
+        self.assertEqual(problems, [], "\n".join(problems))
+
+    def test_guard_finds_runtime_words_and_keeps_its_diagnostics(self) -> None:
+        source = (
+            's_pause_vram.note = "This window cannot be read now.";\n'
+            'f.host_toast_head = loaded ? NK_UI_STR(RUNTIME_TOAST_LOADED) : "Set completed";\n'
+            'gui_toast(NK_UI_STR(RUNTIME_TOAST_DISC_READ), "Details are in the log.");\n'
+            'snprintf(s_pause_texdump_note, sizeof s_pause_texdump_note, "Not started: %s.", err);\n'
+            '*head = "Drawn in software";\n'
+            'static const char *const k_pause_notice_hint = "Esc resumes the game.";\n'
+            'snprintf(err, sizeof err, "this run has no user data folder or disc ID");\n'
+            'fprintf(stderr, "SR_PAUSE: quit to library\\n");\n'
+            'if (strcmp(value, "off") == 0) return;\n'
+            'snprintf(s_host_toast_detail, sizeof s_host_toast_detail, "%u %s", points, word);\n'
+        )
+        problems = self.runtime_problems("src/rt/gui.c", source)
+        self.assertEqual([p.split(":")[1] for p in problems], ["1", "2", "3", "4", "5", "6"])
+        source = (
+            'const char *ace_tier_name(void) { return ace ? "Ace" : NK_UI_STR(RUNTIME_TIER_ENHANCED); }\n'
+            'used = words_add(out, cap, used, "ultrawide");\n'
+            'snprintf(v.text + len, sizeof(v.text) - len, "  SMOOTH OFF");\n'
+            'why_set(why, why_cap, "unknown key");\n'
+        )
+        problems = self.runtime_problems("src/rt/ace.c", source)
+        self.assertEqual([p.split(":")[1] for p in problems], ["1", "2", "3"])
+        source = (
+            'case OSK_CELL_SPACE: label = "SPACE"; break;\n'
+            'SDL_SetError("test seam: surface creation refused");\n'
+            'const char *next = "the live keyboard is unavailable";\n'
+            'fprintf(stderr, "osk: %s", next);\n'
+        )
+        problems = self.problems("src/rt/osk_overlay_paint.c", source)
+        self.assertEqual([p.split(":")[1] for p in problems], ["1"])
 
     def test_guard_finds_update_check_copy_and_keeps_its_data(self) -> None:
         source = (

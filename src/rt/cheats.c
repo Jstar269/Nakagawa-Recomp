@@ -11,6 +11,7 @@
 #include "../core/nk_cheats.h"
 #include "../core/nk_platform.h"
 #include "../core/nk_shared_helpers.h"
+#include "../ui/nk_ui_text.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -87,10 +88,10 @@ static void cheats_update(void) {
         return;
     }
     if (s_status.refused > 0u) {
-        snprintf(words, sizeof(words), "Cheats on: %lu (%lu refused)", (unsigned long)s_status.on,
+        snprintf(words, sizeof(words), NK_UI_STR(RUNTIME_CHEATS_ON_REFUSED), (unsigned long)s_status.on,
                  (unsigned long)s_status.refused);
     } else {
-        snprintf(words, sizeof(words), "Cheats on: %lu", (unsigned long)s_status.on);
+        snprintf(words, sizeof(words), NK_UI_STR(RUNTIME_CHEATS_ON), (unsigned long)s_status.on);
     }
     if (strcmp(words, s_marker) != 0) {
         atomic_store_explicit(&s_marker_shown, NULL, memory_order_release);

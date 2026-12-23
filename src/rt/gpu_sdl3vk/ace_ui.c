@@ -9,6 +9,7 @@
 #include "ace_ui.h"
 
 #include "nk_ui_draw.h"
+#include "nk_ui_text.h"
 #include "nk_ui_theme.h"
 #include "nk_ui_widgets.h"
 #include "backend/nk_ui_vk.h"
@@ -183,11 +184,11 @@ static size_t utf8_of(const uint16_t *units, int count, char *out, size_t cap) {
 static const char *cell_label(const OskCell *c, char ch[2]) {
     switch (c->kind) {
     case OSK_CELL_CHAR: ch[0] = c->ch; ch[1] = '\0'; return ch;
-    case OSK_CELL_SPACE: return "SPACE";
-    case OSK_CELL_BKSP: return "BKSP";
-    case OSK_CELL_CASE: return "CASE";
-    case OSK_CELL_CANCEL: return "CANCEL";
-    case OSK_CELL_OK: return "OK";
+    case OSK_CELL_SPACE: return NK_UI_STR(RUNTIME_KEYBOARD_SPACE);
+    case OSK_CELL_BKSP: return NK_UI_STR(RUNTIME_KEYBOARD_BKSP);
+    case OSK_CELL_CASE: return NK_UI_STR(RUNTIME_KEYBOARD_CASE);
+    case OSK_CELL_CANCEL: return NK_UI_STR(RUNTIME_KEYBOARD_CANCEL);
+    case OSK_CELL_OK: return NK_UI_STR(RUNTIME_KEYBOARD_OK);
     default: return "";
     }
 }
@@ -311,8 +312,7 @@ static void keyboard_layout(NkUi *ui, const NkUiTheme *theme, const OskOverlay *
     NkUiTextStyle hint = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
     hint.wrap = false;
     nk_ui_text(ui, ACE_UI_ID_KEYBOARD_HINT,
-               one_line(ui, nk_ui_text_clamp(ui, "Cross types \xC2\xB7 Circle cancels \xC2\xB7 "
-                                                 "Start is OK \xC2\xB7 L and R change case",
+               one_line(ui, nk_ui_text_clamp(ui, NK_UI_STR(RUNTIME_KEYBOARD_HINT),
                                              &hint, inner, 1)),
                &hint);
     nk_ui_end_container(ui);
@@ -590,7 +590,7 @@ static int dialog_layout(NkUi *ui, const NkUiTheme *theme, const MsgDialogOverla
                    one_line(ui, nk_ui_text_clamp(ui, head, &head_style, inner, 1)), &head_style);
     }
     char text[MSGDIALOG_TEXT_MAX * 3 + 4];
-    if (d->error_mode) snprintf(text, sizeof(text), "Game error 0x%08X", (unsigned)d->error_code);
+    if (d->error_mode) snprintf(text, sizeof(text), NK_UI_STR(RUNTIME_DIALOG_ERROR), (unsigned)d->error_code);
     else (void)utf8_of(d->text, d->len, text, sizeof(text));
     NkUiTextStyle words = nk_ui_type(NK_UI_TYPE_BODY, theme->paper);
     words.wrap = false;
@@ -604,7 +604,7 @@ static int dialog_layout(NkUi *ui, const NkUiTheme *theme, const MsgDialogOverla
     buttons.align_x = NK_UI_ALIGN_CENTER;
     buttons.padding_top = NK_UI_SPACE_2;
     if (nk_ui_begin_container(ui, ACE_UI_ID_DIALOG_BUTTONS, &buttons, NULL)) {
-        static const char *const yes_no[] = { "Yes", "No" };
+        static const char *const yes_no[] = { NK_UI_STR(RUNTIME_DIALOG_YES), NK_UI_STR(RUNTIME_DIALOG_NO) };
         const int count = d->yesno ? 2 : 1;
         for (int i = 0; i < count; i++) {
             NkUiLayout cap = layout(NK_UI_LAYOUT_ROW, sizing(NK_UI_SIZE_FIXED, 120.0f),
@@ -630,7 +630,8 @@ static int dialog_layout(NkUi *ui, const NkUiTheme *theme, const MsgDialogOverla
                 continue;
             NkUiTextStyle label = nk_ui_type(NK_UI_TYPE_LABEL, label_rgba);
             label.wrap = false;
-            nk_ui_text(ui, ACE_UI_ID_DIALOG_BUTTON + (NkUiId)(2 * i + 1), d->yesno ? yes_no[i] : "OK",
+            nk_ui_text(ui, ACE_UI_ID_DIALOG_BUTTON + (NkUiId)(2 * i + 1),
+                       d->yesno ? yes_no[i] : NK_UI_STR(RUNTIME_DIALOG_OK),
                        &label);
             nk_ui_end_container(ui);
         }
@@ -639,8 +640,8 @@ static int dialog_layout(NkUi *ui, const NkUiTheme *theme, const MsgDialogOverla
     NkUiTextStyle hint = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
     hint.wrap = false;
     nk_ui_text(ui, ACE_UI_ID_DIALOG_HINT,
-               one_line(ui, nk_ui_text_clamp(ui, d->yesno ? "Left and Right choose \xC2\xB7 Cross confirms"
-                                                          : "Cross confirms",
+               one_line(ui, nk_ui_text_clamp(ui, d->yesno ? NK_UI_STR(RUNTIME_DIALOG_HINT_CHOOSE)
+                                                          : NK_UI_STR(RUNTIME_DIALOG_HINT),
                                              &hint, inner, 1)),
                &hint);
     nk_ui_end_container(ui);
@@ -678,15 +679,16 @@ static const char *fit_line(NkUi *ui, const char *text, const NkUiTextStyle *sty
 /* The row's words: the save's own title, else its saveName (a save named by the game name
  * alone has neither); a row with no save says so. */
 static const char *save_list_title(const SaveListEntry *e) {
-    if (!e->exists) return "Empty";
-    return e->title[0] ? e->title : e->name[0] ? e->name : "Save data";
+    if (!e->exists) return NK_UI_STR(RUNTIME_SAVES_EMPTY);
+    return e->title[0] ? e->title : e->name[0] ? e->name : NK_UI_STR(RUNTIME_SAVES_SAVE);
 }
 
 /* The save list: what choosing a row does, where the cursor is among the rows, the rows around
  * the cursor (ACE_UI_SAVE_LIST_ROWS at most; the window follows the cursor) and the controls. */
 static void save_list_layout(NkUi *ui, const NkUiTheme *theme, const SaveListOverlay *l,
                              float logical_w, int high_contrast) {
-    static const char *const heads[] = { "Load save data", "Save data", "Delete save data" };
+    static const char *const heads[] = { NK_UI_STR(RUNTIME_SAVES_LOAD), NK_UI_STR(RUNTIME_SAVES_SAVE),
+                                         NK_UI_STR(RUNTIME_SAVES_DELETE) };
     const float panel_w = dialog_panel_width(logical_w);
     const float inner = panel_w - 2.0f * NK_UI_SPACE_5;
     if (!dialog_panel_begin(ui, theme, ACE_UI_ID_SAVE_LIST, panel_w, high_contrast)) return;
@@ -696,7 +698,7 @@ static void save_list_layout(NkUi *ui, const NkUiTheme *theme, const SaveListOve
     nk_ui_text(ui, ACE_UI_ID_SAVE_LIST_HEAD,
                one_line(ui, heads[l->mode <= SAVELIST_MODE_DELETE ? l->mode : SAVELIST_MODE_LOAD]), &head);
     char count[32];
-    snprintf(count, sizeof(count), "%d of %d", l->cursor + 1, l->count);
+    snprintf(count, sizeof(count), NK_UI_STR(RUNTIME_SAVES_POSITION), l->cursor + 1, l->count);
     NkUiTextStyle count_style = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
     count_style.wrap = false;
     nk_ui_text(ui, ACE_UI_ID_SAVE_LIST_COUNT, one_line(ui, count), &count_style);
@@ -749,8 +751,7 @@ static void save_list_layout(NkUi *ui, const NkUiTheme *theme, const SaveListOve
     NkUiTextStyle hint = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
     hint.wrap = false;
     nk_ui_text(ui, ACE_UI_ID_SAVE_LIST_HINT,
-               one_line(ui, nk_ui_text_clamp(ui, "Up and Down choose \xC2\xB7 Cross confirms \xC2\xB7 "
-                                                 "Circle cancels",
+               one_line(ui, nk_ui_text_clamp(ui, NK_UI_STR(RUNTIME_SAVES_HINT),
                                              &hint, inner, 1)),
                &hint);
     nk_ui_end_container(ui);
@@ -1015,10 +1016,10 @@ static void touch_pad_layout(NkUi *ui, const AceUiFrame *f, const NkUiScale *sca
         int zone;
         const char *words;
     } labels[] = {
-        {NK_TOUCH_ZONE_L, "L"},
-        {NK_TOUCH_ZONE_R, "R"},
-        {NK_TOUCH_ZONE_SELECT, "SELECT"},
-        {NK_TOUCH_ZONE_START, "START"},
+        {NK_TOUCH_ZONE_L, NK_UI_STR(RUNTIME_TOUCH_L)},
+        {NK_TOUCH_ZONE_R, NK_UI_STR(RUNTIME_TOUCH_R)},
+        {NK_TOUCH_ZONE_SELECT, NK_UI_STR(RUNTIME_TOUCH_SELECT)},
+        {NK_TOUCH_ZONE_START, NK_UI_STR(RUNTIME_TOUCH_START)},
     };
     for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); i++) {
         const NkTouchZone *q = &z[labels[i].zone];
@@ -1127,7 +1128,7 @@ static int ace_ui_layout_frame(NkUi *ui, const AceUiFrame *f) {
                 head.wrap = false;
                 words.wrap = false;
                 nk_ui_text(ui, ACE_UI_ID_NOTICE_HEAD,
-                           one_line(ui, f->notice_head ? f->notice_head : "Enhanced"), &head);
+                           one_line(ui, f->notice_head ? f->notice_head : NK_UI_STR(RUNTIME_TIER_ENHANCED)), &head);
                 /* The words are a list: it wraps between its items onto as many lines as it
                  * needs, and past the lines the chip may take it counts the rest ("and N more")
                  * instead of cutting them. The keyboard leaves the chips one line's room. */

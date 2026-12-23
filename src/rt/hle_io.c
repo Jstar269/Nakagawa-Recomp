@@ -13,6 +13,7 @@
 #include "hle_internal.h"
 #include "replay_checkpoint.h" /* sr_savestate_user_write (#2146) */
 #include "../core/nk_shared_helpers.h"
+#include "../ui/nk_ui_text.h"
 #include <stddef.h> /* offsetof (FILE_RENAME_INFO, #3743) */
 
 typedef struct HleDevctlRefusal {
@@ -591,8 +592,7 @@ static uint32_t io_read_payload(CpuState *s) {
                 if (!atomic_flag_test_and_set_explicit(&noted, memory_order_relaxed)) {
                     fprintf(stderr, "SEMANTIC_BOUNDARY: PGD_BLOCK_READ_FAILED: sceIoRead "
                             "(0x80010005)\n");
-                    gui_toast("Disc read error", "The game couldn't read a protected file on the "
-                              "disc. Details are in the log.");
+                    gui_toast(NK_UI_STR(RUNTIME_TOAST_DISC_READ), NK_UI_STR(RUNTIME_TOAST_DISC_READ_TEXT));
                 }
                 return 0x80010005u;
             }
