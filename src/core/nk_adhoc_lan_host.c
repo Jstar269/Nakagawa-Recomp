@@ -149,9 +149,16 @@ typedef int HostSock;
 #  else
 #    define HOST_SEND_FLAGS 0
 #  endif
+/* With the time the device was suspended where the system has such a clock (Linux and Android), as
+ * GetTickCount64 has it on Windows: a suspend is a pause of the host like any other. */
+#  ifdef CLOCK_BOOTTIME
+#    define HOST_CLOCK CLOCK_BOOTTIME
+#  else
+#    define HOST_CLOCK CLOCK_MONOTONIC
+#  endif
 static uint64_t host_now_ms(void) {
     struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
+    if (clock_gettime(HOST_CLOCK, &ts) != 0) return 0u;
     return (uint64_t)ts.tv_sec * UINT64_C(1000) + (uint64_t)(ts.tv_nsec / 1000000L);
 }
 static int host_sock_err(void) { return errno; }
@@ -202,6 +209,7 @@ static bool host_list_ipv4(void (*fn)(uint32_t address, uint32_t mask, void *ctx
 #define LAN_HOST_DATA_RX (64u * 1024u)         /* holds the largest frame, 4 + 51200 bytes */
 #define LAN_HOST_ACCEPTS_PER_PUMP 16u
 #define LAN_HOST_CLOCK_STEP_MS UINT64_C(250)   /* the most one pump advances the host's clock */
+#define LAN_HOST_EXCUSE_MS UINT64_C(30000)     /* what a pause excuses lapses this long after it */
 #define LAN_HOST_CHAT_C2S_SIZE 65u             /* opcode, message 64 */
 #define LAN_HOST_LOG_PER_REASON 4u
 
@@ -246,6 +254,7 @@ typedef struct Link {
     uint64_t win_bytes;
     uint64_t late_frames; /* over the limits, but excused: what fits in the host's pauses (#5664) */
     uint64_t late_bytes;
+    uint64_t late_ms;     /* when they were last added to */
     int eof;
     int closing;   /* 0, or 1 + a WHY_ reason */
     int drain;     /* 0, or 1 + a WHY_ reason: closes once what is queued to it is sent */
@@ -313,6 +322,8 @@ struct NkLanHost {
     int net_ref;
     uint64_t last_real_ms;
     uint64_t clock_ms;
+    uint64_t lobby_late_ms; /* the pause the connections waiting on each listener are excused for */
+    uint64_t data_late_ms;
     uint32_t next_id;
     uint32_t next_serial;
     uint64_t groups_made;
@@ -601,8 +612,13 @@ static void link_flush(Link *l, uint64_t now) {
 }
 
 /* The host did not read for missed_ms: what the peer sent then arrives at once, so the limits for
- * that time are excused. A connection never passes more than its limits times the real time. */
-static void link_excuse(Link *l, uint64_t missed_ms, uint32_t frames_limit, uint64_t bytes_limit) {
+ * that time are excused. A connection never passes more than its limits times the real time. What it
+ * has not used after LAN_HOST_EXCUSE_MS on the host's clock lapses: reading what piled up can take
+ * several seconds (the pump's budget, a slow network), but not that long. */
+static void link_excuse(Link *l, uint64_t now, uint64_t missed_ms, uint32_t frames_limit,
+                        uint64_t bytes_limit) {
+    if (missed_ms == 0u) return;
+    l->late_ms = now;
     l->late_frames += missed_ms * frames_limit / 1000u;
     l->late_bytes += missed_ms * bytes_limit / 1000u;
 }
@@ -616,6 +632,7 @@ static bool link_rate_ok(Link *l, uint64_t now, uint32_t frames_limit, uint64_t 
         l->win_frames = 0u;
         l->win_bytes = 0u;
     }
+    if (now - l->late_ms >= LAN_HOST_EXCUSE_MS) l->late_frames = l->late_bytes = 0u;
     l->win_frames++;
     l->win_bytes += bytes;
     if (l->win_frames > frames_limit && l->late_frames > 0u) {
@@ -1284,7 +1301,10 @@ static void accept_lobby(NkLanHost *h, uint64_t now) {
         bool again = false;
         HostSock fd = accept_one(h, h->lobby_fd, "lobby connection", &addr, &port, &again);
         if (fd == HOST_BAD_SOCK) {
-            if (!again) return;
+            if (!again) {
+                if (host_would_block(host_sock_err())) h->lobby_late_ms = 0u;
+                return;
+            }
             continue;
         }
         int slot = -1;
@@ -1298,6 +1318,8 @@ static void accept_lobby(NkLanHost *h, uint64_t now) {
         Player *p = &h->players[slot];
         memset(p, 0, sizeof *p);
         link_init(&p->link, fd, addr, port, now, p->rx_store, sizeof p->rx_store, NK_LAN_HOST_LOBBY_TX_CAP);
+        /* The lobby has no limit in bytes. */
+        link_excuse(&p->link, now, h->lobby_late_ms, h->lim.lobby_packets_per_s, 0u);
         p->state = LOBBY_WAIT_LOGIN;
         p->group = -1;
     }
@@ -1310,7 +1332,10 @@ static void accept_data(NkLanHost *h, uint64_t now) {
         bool again = false;
         HostSock fd = accept_one(h, h->data_fd, "data connection", &addr, &port, &again);
         if (fd == HOST_BAD_SOCK) {
-            if (!again) return;
+            if (!again) {
+                if (host_would_block(host_sock_err())) h->data_late_ms = 0u;
+                return;
+            }
             continue;
         }
         int slot = -1;
@@ -1327,6 +1352,7 @@ static void accept_data(NkLanHost *h, uint64_t now) {
         DataConn *d = &h->data[slot];
         memset(d, 0, sizeof *d);
         link_init(&d->link, fd, addr, port, now, rx, LAN_HOST_DATA_RX, NK_LAN_HOST_DATA_TX_CAP);
+        link_excuse(&d->link, now, h->data_late_ms, h->lim.data_frames_per_s, h->lim.data_bytes_per_s);
         d->state = DATA_WAIT_INIT;
         d->serial = ++h->next_serial;
         d->state_ms = now;
@@ -1573,18 +1599,21 @@ void nk_lan_host_pump(NkLanHost *h) {
     h->budget_out_at = -1;
     const unsigned first = h->data_first;
 
-    accept_lobby(h, now);
-    accept_data(h, now);
     if (missed > 0u) {
-        /* The connections just accepted too: they may have waited, and sent, since the pause began.
-         * The lobby has no limit in bytes. */
         for (unsigned i = 0u; i < NK_LAN_HOST_MAX_LOBBY; i++)
             if (h->players[i].state != LOBBY_FREE)
-                link_excuse(&h->players[i].link, missed, h->lim.lobby_packets_per_s, 0u);
+                link_excuse(&h->players[i].link, now, missed, h->lim.lobby_packets_per_s, 0u);
         for (unsigned i = 0u; i < NK_LAN_HOST_MAX_DATA; i++)
             if (h->data[i].state != DATA_FREE)
-                link_excuse(&h->data[i].link, missed, h->lim.data_frames_per_s, h->lim.data_bytes_per_s);
+                link_excuse(&h->data[i].link, now, missed, h->lim.data_frames_per_s,
+                            h->lim.data_bytes_per_s);
+        /* The connections not accepted yet too: they may have waited, and sent, since the pause
+         * began. One pump may not accept them all, so this holds until none waits. */
+        h->lobby_late_ms += missed;
+        h->data_late_ms += missed;
     }
+    accept_lobby(h, now);
+    accept_data(h, now);
     for (unsigned i = 0u; i < NK_LAN_HOST_MAX_LOBBY; i++) {
         Player *p = &h->players[i];
         if (p->state == LOBBY_FREE) continue;
