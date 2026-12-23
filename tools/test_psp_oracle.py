@@ -5183,6 +5183,8 @@ class PspDmacProbeTests(unittest.TestCase):
                 # The 2026-12-22 (UTC) hle-io-open-cells (#2811) and cpu-edges (#3915) runs of
                 # f9cb9ff68 and cd8d0a20f, XMB context, three launches each on a boot of its own.
                 "PSP-HLE-IO-OPEN-001", "PSP-CPU-EDGES-001",
+                # The 2026-12-23 (UTC) ge-family run of 96b5208f0 (#2808, boot 360, XMB context).
+                "PSP-GE-FAMILY-001",
             },
         )
         self.assertEqual(
@@ -23513,6 +23515,7 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-io-seek-edges", "PSP-HLE-IO-SEEK-002", "MEASURED"),
             ("hle-io-open-cells", "PSP-HLE-IO-OPEN-001", "MEASURED"),
             ("cpu-edges", "PSP-CPU-EDGES-001", "MEASURED"),
+            ("ge-family", "PSP-GE-FAMILY-001", "MEASURED"),
             ("ge-raster-bounds", "PSP-GE-RASTER-002", "MEASURED"),
             ("ge-depth-round", "PSP-GE-RASTER-003", "MEASURED"),
             ("ge-depth-bounds", "PSP-GE-RASTER-004", "MEASURED"),

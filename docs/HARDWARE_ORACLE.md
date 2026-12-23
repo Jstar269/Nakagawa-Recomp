@@ -1773,6 +1773,37 @@ One console is one data point; see §11. Nothing here closes issue #70
   The 2026-12-08 attempts of earlier commits took an exception in the enqueue of their first transfer list:
   those lists wrote the texture registers `0xa0`, `0xa8`, `0xa1` and `0xa9` where the transfer registers
   `0xb2` to `0xb5` belong.
+- **PSP-3000 runs of `ge-family` (2026-12-23 UTC)**: one PSP-3000, XMB context, system software 6.61
+  (operator-declared; PSPLink `pspver` reports 6.6.0), PSPLink v3.2.1, custom firmware ARK-5 5.2.0
+  (operator-declared), case 210 in `tests/fixtures/psp_oracle/probe_ge_sample.c`, each launch on a fresh boot after a
+  Nakagawa Link restart and the `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited). The cited launch is
+  boot 360 at `96b5208f0` (`ge_family.prx` sha256 `a99356c7dcd22cf076bd53b324fefbbf8cecb0272d111ee177b75fe4f5998b1b`):
+  476 records and the done record, all PASS, acceptance-eligible with 0 blockers. Boot 359 at `1038ca062` gave the same
+  window in all 95 cells and is not eligible, only because the system menu drew a frame during its last check of the
+  restored video memory. Boots 355 and 356 at `c85e8631b` gave the same windows in the first 75 cells. The raw
+  envelopes and host0 logs stay in the private run directories.
+
+  The menu owns the frame buffer that the cells draw in (video memory 0x100000 to 0x1027ff, saved and put back). Each
+  cell draws again when a guard row shows that the menu drew in between. Pixels of the menu can still be counted outside
+  the window, in one cell of a launch: `ix-16-odd` on boot 356 (199), `tx-sw-c32` on boot 359 (378) and `al-dxt1` on
+  boot 360 (199). The same cells counted 0 in the other launches, and every window is the same in all of them.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-23) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-FAMILY-001` | all 95 cells (`cu-*`, `sc-*`, `rg-*`, `ix-*`, `vf-*`, `tx-*`, `al-*`, `gb-*`, `nf-*`, `ma-*`, `sp-*`, `zb-*`, `ln-*`, `eq-*`) and `ge-family-done` | the time a list took, the pixels counted outside the window | MEASURED |
+
+  The native selftest compares every cell with the software renderer and names each difference. What the last twenty
+  cells establish:
+  - *Material colours (#5669).* The ambient and the diffuse colour are separate, in whichever order they are set, with
+    and without lighting. MATERIALUPDATE does nothing for vertices without a colour.
+  - *Separate highlights (#5671).* With LIGHTMODE 1 the highlight is added after the texture, in MODULATE and in
+    REPLACE. Without a texture both modes give the same colour.
+  - *Depth buffer at the end of video memory (#5670).* A 256-wide depth buffer at 0x1E0000, whose 256 rows end with
+    video memory, draws like one at 0x1C0000.
+  - *Long lines (#5674).* A line more than 3,700 pixels long is drawn to its end, from either end and on a slope.
+  - *DXT (#5608).* A block with two equal colours has three colours and black in DXT1, DXT3 and DXT5. The alpha of
+    DXT1's black texel is 0.
+
 - **PSP-3000 runs of `hle-io-open-cells` and `cpu-edges` (2026-12-22 UTC)**: one PSP-3000, XMB context, three
   launches of each case, one launch per boot after the `transport-write` preflight (PSP-TRANSPORT-001 is not
   re-cited): `hle-io-open-cells` on boots 335, 337 and 339, `cpu-edges` on boots 336, 338 and 340. Boot 335 was found idle;
@@ -4548,6 +4579,7 @@ not expected PSP values.
 | `hle-io-seek` | `PSP-HLE-IO-SEEK-001` | `MEASURED` (2026-11-08, PSP-3000, boot 156, `59520eb0`; 30 records) | #1380: flash0 seeks (64- and 32-bit), sceIoIoctl file commands, and writes on read-only descriptors. |
 | `hle-io-seek-edges` | `PSP-HLE-IO-SEEK-002` | `MEASURED` (2026-11-11, PSP-3000, boot 192, `1a5157e37`; 24 records) | #1380: flash0 SEEK_CUR and past-0x100000000 seeks, and Memory Stick open-flag and async-write cells on a probe-owned file. |
 | `hle-io-open-cells` | `PSP-HLE-IO-OPEN-001` | `MEASURED` (2026-12-22, PSP-3000, boots 335, 337 and 339, `f9cb9ff68` and `cd8d0a20f`; 83 records, three runs with the same results) | #2811: `ms0:` and `fatms0:` open flags, seeks past 4 GiB off `flash0:`, `sceIoIoctl` forms, async writes on read-only descriptors, and `flash0:` async seeks and other fonts. |
+| `ge-family` | `PSP-GE-FAMILY-001` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 360, `96b5208f0`; 477 records) | #2808: 95 GE cells: culling, scissor and region, index buffers, vertex formats, swizzled, wide-index and DXT textures, the drawing area's edge, the near and far planes, material order, separate highlights, a depth buffer at the end of video memory and long lines. |
 | `cpu-edges` | `PSP-CPU-EDGES-001` | `MEASURED` (2026-12-22, PSP-3000, boots 336, 338 and 340, `f9cb9ff68` and `cd8d0a20f`; 38 records, three runs) | #3915: `div`/`divu` edges, `sc` after a store, a syscall or a thread switch, `mtic` against Status.IE, the COP0 Count rate at 222 and 333 MHz, and `sceRegCloseRegistry` on closed and forged handles. |
 | `hle-nickname-limit` | `PSP-HLE-NICKNAME-001` | `MEASURED` (2026-11-08, PSP-3000, boot 155, `07e58170`; 16 records) | W-NET-1 (#2197): the owner_name key type and the nickname string call at eight buffer lengths; no value bytes. |
 | `vfpu-unmodeled` | `PSP-VFPU-UNMODELED-001` | `MEASURED` (2026-11-08, PSP-3000, boot 157, `d1d8558a`; 115 records; the PSP needed its watchdog afterwards) | #326: VFPU forms the runtime refuses (vcrs, vcmov imm3 7, control 255, VFPU9 widths). POWER RISK. |

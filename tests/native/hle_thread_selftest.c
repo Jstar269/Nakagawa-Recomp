@@ -44828,6 +44828,26 @@ static const struct {
     {"nf-far1-z", 0xd80ac658736bb725ull, 0u},
     {"nf-near1-zc", 0xb54bbb2158d6b1a5ull, 832u},
     {"nf-far1-zc", 0xae8e95531856e125ull, 1540u},
+    {"ma-ad-lit", 0xd0fafcf7e3bc9125ull, 0u},
+    {"ma-da-lit", 0xd0fafcf7e3bc9125ull, 0u},
+    {"ma-ad-unlit", 0xd0fafcf7e3bc9125ull, 0u},
+    {"ma-da-unlit", 0xd0fafcf7e3bc9125ull, 0u},
+    {"ma-upd-none", 0x7e78b13d3a947d25ull, 0u},
+    {"ma-upd-col", 0x7c80483fd2f2b725ull, 0u},
+    {"sp-one", 0x7a16345aeb006bdbull, 0u},
+    {"sp-two", 0xff06ae672abd2742ull, 0u},
+    {"sp-two-replace", 0x934a6b32f39cc0fbull, 0u},
+    {"sp-one-notex", 0xe36380afcc2bb725ull, 0u},
+    {"sp-two-notex", 0xe36380afcc2bb725ull, 0u},
+    {"zb-end", 0x32ab38d2dcc388fdull, 0u},
+    {"zb-room", 0x32ab38d2dcc388fdull, 0u},
+    {"ln-long", 0xf04f0a773c0cb725ull, 44u},
+    {"ln-long-back", 0xf04f0a773c0cb725ull, 44u},
+    {"ln-long-slope", 0x37bc77ae0c3f3725ull, 44u},
+    {"eq-dxt1", 0x5c00ecd55ad87585ull, 0u},
+    {"eq-dxt3", 0x5c00ecd55ad87585ull, 0u},
+    {"eq-dxt5", 0x5c00ecd55ad87585ull, 0u},
+    {"al-eq-dxt1", 0x1126f4459278f125ull, 0u},
 };
 
 /* The software GE's window digest for every PSP-GE-FAMILY-001 cell, through production dispatch
@@ -44853,6 +44873,7 @@ static unsigned gf_run_cells(unsigned *names_ok, unsigned *synced, unsigned char
         (void)gf_vertices(c, (uint8_t *)SR_HOST(vtx));
         if (c->kind == GF_K_INDEX) gf_indices(c, (uint8_t *)SR_HOST(idx));
         gf_bytes(c->seed, (uint8_t *)SR_HOST(tex), GF_TEX_BYTES);
+        if ((c->flags & GF_BLK) != 0u) gf_blocks(c->tfmt, (uint8_t *)SR_HOST(tex));
         (void)gf_list(c, vtx, idx, tex, clut, (uint32_t *)SR_HOST(list));
         memset(&cpu, 0, sizeof(cpu));
         cpu.r[4] = list;
@@ -44883,7 +44904,8 @@ static unsigned gf_run_cells(unsigned *names_ok, unsigned *synced, unsigned char
     return count;
 }
 
-/* The PSP-GE-FAMILY-001 cells the software GE is known to draw differently, each with its reason. */
+/* The PSP-GE-FAMILY-001 cells the software GE is known to draw differently, each with its reason. The
+ * first seven are #5717. */
 static const char *const s_gf_known[] = {
     "rg-end",      /* the drawing region's end also bounds the pixels; ge.c uses the scissor alone */
     "rg-start",    /* a region start that is not 0 moves or thins the drawing; its rule is unknown */
@@ -44891,6 +44913,11 @@ static const char *const s_gf_known[] = {
     "nf-near1", "nf-far1",  /* with clipping off the PSP tests the mapped depth, which a zero z scale
                                keeps in range, and draws; ge.c tests clip z and drops the triangle */
     "nf-near1-c", "nf-near1-zc",  /* the flat colour of a triangle the near plane cuts */
+    "ma-ad-lit", "ma-ad-unlit",   /* #5669: the diffuse colour, set last, replaces the ambient one */
+    "ma-upd-none",                /* #5669: MATERIALUPDATE used for vertices without a colour */
+    "sp-two", "sp-two-replace",   /* #5671: the separate highlight is mixed in before the texture */
+    "zb-end",                     /* #5670: a depth buffer at the end of video memory drops the draw */
+    "ln-long", "ln-long-slope",   /* #5674: a line stops 2048 pixels from its first point */
 };
 
 /* Every PSP-GE-FAMILY-001 cell matches the PSP's window, and the count of pixels outside it, but for
