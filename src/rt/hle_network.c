@@ -2552,8 +2552,8 @@ static uint32_t h_NetAdhocPdpCreate(CpuState *s) {
         return SCE_NET_ADHOC_ERROR_INVALID_ADDR;
     if (port == 0xffff) return SCE_NET_ADHOC_ERROR_INVALID_PORT;
     if (port != 0 && adhoc_pdp_port_in_use((uint16_t)port)) return SCE_NET_ADHOC_ERROR_PORT_IN_USE;
-    /* Any buffer size makes a socket (pspautotests 70e72391 net/adhoc/pdp.expected, "Bufsize 0" and
-     * "Bufsize -1"). One of 0 or less then receives nothing: PPSSPP-derived, not PSP-measured here
+    /* A PSP makes the socket for any buffer size: pspautotests 70e72391 net/adhoc/pdp.expected,
+     * "Bufsize 0" and "Bufsize -1". One of 0 or less then receives nothing: PPSSPP-derived, not PSP-measured here
      * (rev 3bc60270, Core/HLE/sceNetAdhoc.cpp NetAdhocPdpCreate, queueSize). */
     const int id = adhoc_pdp_open_internal((uint16_t)port, bufsize > 0 ? (uint32_t)bufsize : 0u);
     if (id < 0) return SCE_NET_ADHOC_ERROR_SOCKET_ID_NOT_AVAIL;
