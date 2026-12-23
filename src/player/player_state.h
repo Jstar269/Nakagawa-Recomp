@@ -2801,7 +2801,8 @@ bool player_texture_pack_inspect(const char *path, const char *disc_id,
                                  PlayerTexturePackInfo *out);
 /* A title's texture pack (its Enhanced page). Choosing takes the pack in `path`, or the one in the
  * places nk_texrepl_find_pack looks below it (a memory stick's PSP/TEXTURES/<disc ID>, a folder it was
- * unpacked in), kept where it is, and reads it first: one that fails is refused with a TEXTURE_PACK_REFUSED message and nothing changes; one that reads is stored and
+ * unpacked in), kept where it is, and reads it first: one that fails is refused with a
+ * TEXTURE_PACK_REFUSED message and nothing changes; one that reads is stored and
  * the title's Texture pack part is set On. Returns whether it was stored. Removing forgets the
  * folder (the folder itself is untouched) and returns the part to the library's. */
 bool player_app_set_title_pack(PlayerApp *app, int game_index, const char *path);

@@ -2494,7 +2494,7 @@ static int image_load(NkTexRepl *p, Image *im, int decode, int want_w, int want_
     PngInfo g;
     NkDdsInfo dds;
     char bad[96];
-    /* The bytes say which of the two it is, as in PPSSPP: a pack may name a DDS file .png. */
+    /* The bytes say which of the two it is: a pack may name a DDS file .png. */
     const int is_dds = nk_dds_signature(file, size);
     const char *const kind = is_dds || ends_with_ci(im->file, ".dds") ? "DDS image" : "PNG";
     if (!(is_dds ? nk_dds_check(file, size, NK_TEXREPL_MAX_DIM, &dds, bad, sizeof(bad))
@@ -2591,8 +2591,8 @@ static int load_level(NkTexRepl *p, Alias *a, uint32_t level, int decode) {
 }
 
 /* The mip levels a texture's level 0 file itself holds: above 1, a DDS chain, which is then the
- * texture's whole chain, as in PPSSPP (files listed for its other levels are not read). 0 when the
- * file cannot be used. */
+ * texture's whole chain (files listed for its other levels are not read). 0 when the file cannot be
+ * used. */
 static int own_levels(NkTexRepl *p, Alias *a) {
     Level *v = &a->levels[0];
     if (v->state == 0) load_level(p, a, 0, 0);

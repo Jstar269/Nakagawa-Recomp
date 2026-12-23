@@ -7462,7 +7462,9 @@ static int tex_xs_store(TexEnt *e, const NkTexScaleResult *r) {
     const uint32_t sw = (uint32_t)r->image_w, sh = (uint32_t)r->image_h, levels = (uint32_t)r->levels;
     const uint64_t bytes = nk_tex_scale_image_bytes(r->image_w, r->image_h, r->levels);
     if (e->xs.factor && (e->xs.factor != r->factor || e->xs.bytes != bytes)) return 0;
-    if (e->xs.repl_factor && (e->xs.repl.w != r->image_w || e->xs.repl.h != r->image_h || e->xs.repl.levels != r->levels)) return 0;
+    if (e->xs.repl_factor &&
+        (e->xs.repl.w != r->image_w || e->xs.repl.h != r->image_h || e->xs.repl.levels != r->levels))
+        return 0;
     if (!e->xs.factor) {
         /* Other copies may have taken the budget since the offer: free idle ones, or wait. */
         if (!tex_xs_reclaim(e, bytes) || !nk_tex_scale_budget_take(bytes)) {

@@ -1654,7 +1654,8 @@ packs do. It is guest-visible (section 11.1) and admitted under section 11.2, of
 its entry, and this section says how it draws. It remains **Experimental**: performance and the absence of
 regressions with a real title and pack have not been measured (section 11.3.4). The code is `src/rt/texrepl.c` (the pack reader and the hashes: no GPU, no guest
 memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and its inflater
-`src/core/nk_psp_inflate.c`, DDS images through `src/rt/texrepl_dds.c`) and its hook in `ge_gpu.c`'s scaled-copy path (`tex_xs_offer`, section 10.10).
+`src/core/nk_psp_inflate.c`, DDS images through `src/rt/texrepl_dds.c`) and its hook in `ge_gpu.c`'s scaled-copy path
+(`tex_xs_offer`, section 10.10).
 
 - **Settings.** A game's Enhanced page (section 10.5) has a **Texture pack folder** row: the player picks the pack's
   folder (one that holds a `textures.zip` is read from that ZIP, below), and the row shows the folder's name, how
@@ -1665,7 +1666,8 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   case and a `-` or `_` in the ID ignored. Failing that it goes into the folder's only subfolder, twice at most, never
   into one named for another game, and looks the same way there. The folder found is the one stored, and the pack
   stays where it is: nothing is copied. With nothing found, the folder picked is read as it is. The missing images are
-  counted when the page opens or the pack changes, by one look-up for each image, not at each launch. The part **Texture pack** (`"texpack"`, on or off) turns it on and
+  counted when the page opens or the pack changes, by one look-up for each image, not at each launch. The part
+  **Texture pack** (`"texpack"`, on or off) turns it on and
   off for the library and for each title; choosing a pack turns it on for that title. The launch line then carries
   `texpack=on` and the launcher exports the folder as `SR_TEX_REPLACE` (section 10.1), which the runtime also takes
   as a ZIP file's path. `SR_TEX_REPLACE_BUDGET_MB` (1 to 8192, default 256, inherited) bounds the host memory its
@@ -1744,7 +1746,8 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   - *Images.* An image is a PNG or a DDS, told apart by its bytes, not its name. A DDS (`src/rt/texrepl_dds.c`,
     written from Microsoft's published format description, #2580) is one 2D image, with its mip chain if it has one,
     in DXT1, DXT3 or DXT5 (BC1 to BC3), BC7, or 24 or 32-bit RGB whose channels are whole bytes (BGRA, BGRX, RGBA and
-    so on), named by the old header or by a DX10 one (BC7 by the latter only); an sRGB format is read as its plain one, since a PNG carries no
+    so on), named by the old header or by a DX10 one (BC7 by the latter only); an sRGB format is read as its plain
+    one, since a PNG carries no
     transfer curve to the renderer either. Everything else is skipped by name: another format, premultiplied alpha,
     a cube map, a volume, an array, a side of 0 or over 2048, more levels than the size has, or data that ends before
     the last level does. The sizes in the header are checked before any memory is allocated from them.
@@ -1754,7 +1757,8 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
     name ends the chain; at most 12 levels. A key whose entries do not start at level 0 (a negative level sorts
     first), or whose level 0 is blank, has no chain: the texture is left alone. When level 0's file is a DDS with
     levels of its own, those are the whole chain and the files listed for other levels are not read, with a note.
-    Otherwise a level counts only when every level below it is a readable image and level *n* is level 0's size halved *n* times (at least 1), as PPSSPP
+    Otherwise a level counts only when every level below it is a readable image and level *n* is level 0's size halved
+    *n* times (at least 1), as PPSSPP
     loads a chain. `nk_texrepl_lookup_chain` gives the renderer the levels it can use.
   - *Reported, not applied:* `[filtering]` (the game's own filtering is kept), `[games]`' per-game ini
     overrides (its list of disc IDs is read, as **Settings** says), `saveIndexed`, and any key or section this reader does not know, one `TEX_REPLACE: note:` line
@@ -1779,10 +1783,7 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
     from it (`maxSeenV`) when no `[hashranges]` line covers it; the renderer does not track that row and passes 0,
     so such a texture is hashed whole and its pack name does not match unless a `[hashranges]` line gives the
     height.
-  - *Image size.* PPSSPP 2.0 draws an image of up to 8192 texels a side; here one over 2048 is skipped by name.
-  - *Mip levels.* PPSSPP draws a replaced texture with the image's own levels alone, whatever levels the game's
-    texture has. Here a texture the game mip-maps keeps the game's choice of level, and the levels its image does not
-    bring are made (see **How it draws**).
+  - *Image size.* PPSSPP 2.0 refuses an image with a side over 8192 texels; here one over 2048 is skipped by name.
   - *Image formats.* KTX2 and ZIM files, and DDS formats not named above, match but are not decoded, so their
     textures are drawn as the game made them; PPSSPP uploads them.
   - *`[indexed]` and `[filtering]`.* An indexed texture is not replaced (above); a `[filtering]` line's filter
@@ -1855,7 +1856,8 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   pack leaves alone. A draw that maps one texel to one pixel keeps the replacement: the rule that binds the
   unscaled texture for xBRZ copies never applies to a pack's image, which the pack's author drew.
 - **Never stale.** The copy records the cache entry's upload and the content hash it was made from, as scaled copies
-  do; the hash covers every level the game samples, so new bytes in any of them retire the copy. A texture the guest rewrites is looked up again: its new content is replaced by the image the pack lists for
+  do; the hash covers every level the game samples, so new bytes in any of them retire the copy. A texture the guest
+  rewrites is looked up again: its new content is replaced by the image the pack lists for
   it, or scaled or drawn as made, and the old image is never drawn. Replaced content that returns is replaced again.
 - **Budget.** Decoded images stay in host memory up to `SR_TEX_REPLACE_BUDGET_MB`, the least recently used dropped
   first (taken from the tail of a list, so making room never scans the images) and decoded again when next
@@ -2069,7 +2071,8 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   CRCs and Adler-32 right meet each of the decoder's own checks (a palette index past `PLTE`, filter type 5, a
   wrong Adler-32, a `PLTE` of 4 bytes or 257 entries, an RGB `tRNS` of 4 bytes, a second `PLTE`, a chunk between two `IDAT`s) and
   are refused for that reason (DDS files have cells of their own: exact texels of each format worked out by hand, 1,024
-  seeded BC7 blocks in each of its eight modes against two other decoders' output, a file cut at every length, each header field wrong in turn, 20,000 seeded header changes, and a pack whose DDS holds
+  seeded BC7 blocks in each of its eight modes against two other decoders' output, a file cut at every length, each
+  header field wrong in turn, 20,000 seeded header changes, and a pack whose DDS holds
   its texture's chain), and a 4-bit palette image with 256 `PLTE` entries and a grey image with a `PLTE`
   decode as stb_image decodes them. A 1x1 PNG whose
   data unpacks to 64 MiB, listed under 81 wildcard keys, is skipped 81 times within the time bound, nothing cached,
@@ -2114,7 +2117,8 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   a ZIP (open, lookup and first-use times, index size and process memory). `gpu-texscale-selftest`'s `replace` cell runs the production path on a Vulkan device: a
   listed texture drawn from the pack's image from the draw that finds it, even with the 1:1 rule on, with
   `SR_TEX_REPLACE` alone and with xBRZ also on; a rewrite to unlisted
-  content never drawn from the old image; the content returning replaced again; and neither an authentic start nor an Enhanced start without `texpack=on` reading a pack. Its
+  content never drawn from the old image; the content returning replaced again; and neither an authentic start nor an
+  Enhanced start without `texpack=on` reading a pack. Its
   `replace-only` run, whose line carries `texpack=on`, refuses a stored pack that no longer reads (its folder gone,
   its `textures.ini` naming no hash type or one the reader does not know), a budget out of range and a start that
   names no folder, the renderer going on without the pack. Its `replace-size` cell draws images 2.5 and 10 times the
@@ -2124,9 +2128,11 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   level 0 alone, and checks that new bytes in level 2 retire the copy. The same cells run under the host twin, pixel
   for pixel. `tex-mips-selftest` checks how a missing level is made, and `tex-scale-selftest` that a worker makes it.
   `texrepl-selftest` also finds the pack below a chosen folder in each of those places, never another game's, and
-  counts the images a folder and a ZIP name and do not hold. `ace-selftest` checks the key (optional, off when missing, on or off only, written after `peak` and before
+  counts the images a folder and a ZIP name and do not hold. `ace-selftest` checks the key (optional, off when
+  missing, on or off only, written after `peak` and before
   `cull`); `test_player_state`'s `test_play_mode_texpack_settings` checks the settings round trip, a pack
-  chosen by its memory stick's root and the page's count of missing images, the refusals, the line and the folder a launch gets. Its `test_texture_pack_path_rules` checks device refusal through
+  chosen by its memory stick's root and the page's count of missing images, the refusals, the line and the folder a
+  launch gets. Its `test_texture_pack_path_rules` checks device refusal through
   inspect, choosing and settings load on Windows, retained extended-length filesystem choices, and real POSIX
   packs whose folder names resemble devices; `test_launch_resolution` checks that only a `texpack=on`
   line exports the folder. `gpu-texscale-selftest`'s `dump` cell checks the dump in a folder whose name holds
@@ -3636,7 +3642,8 @@ The feature of section 10.12 (#1880). Its presentation is described there; this 
 - **Timing:** differs. The first use of an image reads it (from a ZIP, unpacking it) and decodes it on the
   renderer thread, the thread the guest runs on, and storing the image is an upload there (section 10.10, "Never waited on", bounds it to 8 MiB per present
   for scaled copies; a replacement is normally stored in the draw that finds it, so a pack of large images can
-  lengthen the frames that first draw them). The mip levels an image does not bring are made on worker threads. Not measured on a title. The VBLANK schedule, the GE timing model and the media
+  lengthen the frames that first draw them). The mip levels an image does not bring are made on worker threads. Not
+  measured on a title. The VBLANK schedule, the GE timing model and the media
   clocks are unchanged.
 - **I/O speed:** unchanged for the guest. The host reads the pack's files from its own disk, inside the
   pack's folder or ZIP only.
