@@ -9029,7 +9029,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIs(self.saved_profile(escaped)["aim"]["mouse"], True)  # type: ignore[index]
 
         # A controller alone: the d-pad moves, A opens and switches, minus slows the aim, B
-        # returns to the keys, and B again leaves Controls.
+        # returns to the keys, and B held then leaves Controls, where a short B stays (#5551).
         pad_to_button = ("WAIT_MS=100", "PAD_DPAD_UP", "PAD_SOUTH", "WAIT_MS=100",
                          "PAD_DPAD_DOWN", "PAD_DPAD_RIGHT", "PAD_DPAD_RIGHT", "PAD_DPAD_DOWN",
                          "PAD_DPAD_DOWN", "PAD_DPAD_DOWN", "PAD_DPAD_DOWN", "PAD_DPAD_RIGHT",
@@ -9038,13 +9038,21 @@ class NativePlayerUiTests(unittest.TestCase):
             "controller",
             pad_to_button + ("PAD_SOUTH", "WAIT_MS=100", "PAD_SOUTH", "PAD_DPAD_DOWN",
                              "PAD_DPAD_LEFT", "PAD_SOUTH", "WAIT_MS=100", "PAD_EAST",
-                             "WAIT_MS=100", "PAD_EAST", "WAIT_MS=100"),
+                             "WAIT_MS=100", "PAD_EAST_HOLD", "WAIT_MS=1400", "PAD_EAST_UP",
+                             "WAIT_MS=100"),
         )
         self.assertEqual(self.aim_trail(pad),
                          [("controller", "0", "0"), ("controller", "1", "0"),
                           ("controller", "1", "1"), ("controller", "0", "1"),
                           ("settings", "0", "1")],
-                         "B closes the settings first, then leaves Controls")
+                         "B closes the settings first, then leaves Controls when it is held")
+        # The B that closes the settings does not count as held on the keys behind them.
+        once = self.next_ui_run(
+            "controller", pad_to_button + ("PAD_SOUTH", "WAIT_MS=100", "PAD_EAST_HOLD",
+                                           "WAIT_MS=1400", "PAD_EAST_UP", "WAIT_MS=100"))
+        self.assertEqual(self.aim_trail(once),
+                         [("controller", "0", "0"), ("controller", "1", "0"),
+                          ("controller", "0", "0")])
         trail = self.focus_trail(pad)
         self.assertIn(aim["speed_down"], trail, "Left reaches the speed's minus")
         self.assertEqual(self.saved_profile(pad)["aim"],
