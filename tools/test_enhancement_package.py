@@ -12378,26 +12378,30 @@ class TestPackageRefusalStatus(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
 
-    def _refusal(self, output: str) -> Any:
-        """Run the package compile step with a planner that refused at status 2."""
+    def _compile(self, output: str, stream: str = "stdout") -> tuple[Any, Any]:
+        """Run the package compile step with a planner that ended with status 2."""
         from types import SimpleNamespace
 
+        reporter = mock.Mock(log_file=None)
         st = SimpleNamespace(
             aot_stage_dir=None,
             args=SimpleNamespace(no_shared_libraries=True, target="windows"),
             build_environment={},
             command=["planner"],
             log_command=lambda _command: None,
-            reporter=self.nk_cli._BuildProgressReporter(None),
+            reporter=reporter,
             reuse_source=None,
             reuse_cache_stage=False,
             stage_observer=None,
             user_root=Path(self._tmp.name),
         )
-        completed = subprocess.CompletedProcess(["planner"], 2, stdout=output, stderr="")
+        completed = subprocess.CompletedProcess(["planner"], 2, **{"stdout": "", "stderr": "", stream: output})
         with mock.patch.object(self.nk_cli.subprocess, "run", return_value=completed):
-            with self.assertRaises(self.nk_cli.PackageBuildError) as caught:
-                self.nk_cli._package_compile(st)
+            return self.nk_cli._package_compile(st), reporter
+
+    def _refusal(self, output: str) -> Any:
+        with self.assertRaises(self.nk_cli.PackageBuildError) as caught:
+            self._compile(output)
         return caught.exception
 
     def test_a_refused_path_keeps_the_planners_status(self) -> None:
@@ -12407,6 +12411,26 @@ class TestPackageRefusalStatus(unittest.TestCase):
     def test_a_missing_private_backend_keeps_the_planners_status(self) -> None:
         exc = self._refusal("PUBLIC_SAFE=0 requires the private PGF and PGD backends\n")
         self.assertEqual(getattr(exc, "status", None), 2)
+
+    def test_output_that_quotes_a_refusal_is_an_ordinary_build_failure(self) -> None:
+        """#4571: only a line that starts with the marker is that refusal."""
+        for marker in ("PACKAGE_UNSUPPORTED_PATH: C:/a b",
+                       "PUBLIC_SAFE=0 requires the private PGF and PGD backends"):
+            for stream in ("stdout", "stderr"):
+                with self.subTest(marker=marker, stream=stream):
+                    status, reporter = self._compile(
+                        f'part0.c:12:5: error: unknown name in "{marker}"\n   12 | "{marker}"\n', stream)
+                    self.assertEqual(status, 2)
+                    stage, state, message = reporter.report.call_args.args
+                    self.assertEqual((stage, state), ("compile", "FAIL"))
+                    self.assertRegex(message, r"^PACKAGE_BUILD_FAILED: part0\.c:12:5: error: ")
+
+    def test_a_refusal_after_other_output_keeps_its_own_reason(self) -> None:
+        for stream in ("stdout", "stderr"):
+            with self.subTest(stream=stream), self.assertRaisesRegex(
+                    self.nk_cli.PackageBuildError, r"^output-dir 'C:/a b' is not usable$"):
+                self._compile("note: planning\nPACKAGE_UNSUPPORTED_PATH: output-dir 'C:/a b' is not usable\n",
+                              stream)
 
     def test_the_build_wrapper_returns_the_refusal_status(self) -> None:
         from types import SimpleNamespace
