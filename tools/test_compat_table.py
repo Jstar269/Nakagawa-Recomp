@@ -188,6 +188,9 @@ class TierRuleTests(unittest.TestCase):
             "same-ID build), and 1 copy of a disc already counted.",
             block,
         )
+        # A store copy lands in the unlisted column too, so its heading claims no change (#5549).
+        self.assertIn("| Tier | Verified retail | Unlisted copy | Unknown | Not checked | All |", block)
+        self.assertNotIn("**Modified**", block)
         # The list in SAMPLE records no serials, so the summary says Unknown is not Modified.
         self.assertIn("A lone fan translation counts as **Unknown**", block)
         with_serials = json.loads(json.dumps(SAMPLE))

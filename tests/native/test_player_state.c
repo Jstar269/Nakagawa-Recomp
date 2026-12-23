@@ -4347,10 +4347,14 @@ static void test_disc_check_after_add(void) {
     assert(player_disc_tier_note(NK_DISC_TIER_UNKNOWN) != NULL &&
            player_disc_tier_badge(NK_DISC_TIER_NOT_CHECKED) == NULL &&
            player_disc_tier_note(NK_DISC_TIER_NOT_CHECKED) == NULL);
-    /* A hash mismatch names no cause: a damaged dump and a changed copy look
-       alike, and the note says how to tell (#1731 review S2). */
-    assert(strstr(player_disc_tier_note(NK_DISC_TIER_MODIFIED), "A damaged dump does that as well "
-                                                                "as a changed copy") != NULL &&
+    /* A hash mismatch names no cause: a damaged dump, a changed copy and an untouched
+       PlayStation Store copy look alike. Neither the badge nor the note calls the image
+       modified, and only a UMD's owner is told to dump the disc again (#1731, #5549). */
+    assert(strcmp(player_disc_tier_badge(NK_DISC_TIER_MODIFIED), "Unlisted copy") == 0);
+    assert(strstr(player_disc_tier_note(NK_DISC_TIER_MODIFIED),
+                  "The list covers UMDs, not PlayStation Store copies. If you dumped this from a "
+                  "UMD, the dump may be damaged or changed; ") != NULL &&
+           strstr(player_disc_tier_note(NK_DISC_TIER_MODIFIED), "odified") == NULL &&
            strstr(player_disc_tier_note(NK_DISC_TIER_MODIFIED), "dump the disc again") != NULL &&
            strstr(player_disc_tier_note(NK_DISC_TIER_MODIFIED), "fan translation") == NULL);
 

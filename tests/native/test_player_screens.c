@@ -1436,9 +1436,10 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         fixture.compatibility_known_issues = k_compatibility_cases[1].known_issues;
         fixture.compatibility_category = "Playable";
         fixture.disc_check_note = "Disc check: its disc ID is a retail disc's, but its "
-                                  "contents match no dump of it in the disc list. A damaged "
-                                  "dump does that as well as a changed copy; dump the disc "
-                                  "again and check it to tell which.";
+                                  "contents match no dump of it in the disc list. The list "
+                                  "covers UMDs, not PlayStation Store copies. If you dumped "
+                                  "this from a UMD, the dump may be damaged or changed; dump "
+                                  "the disc again and check it.";
         fixture.ace_shown = true;
         fixture.ace_label = enhanced ? "Play mode: Enhanced" : "Play mode: Authentic";
         fixture.ace_in_effect = enhanced;

@@ -19,9 +19,14 @@
  *   MODIFIED         no match, but the disc ID is a known retail disc ID: one
  *                    the list names in a <serial>, or one a verified image in
  *                    the same library carries. The image's hashes differ from
- *                    every listed dump of its disc: a damaged dump does that
- *                    as well as a changed copy (a fan translation, a patch, a
- *                    trimmed image), and the check can't tell which;
+ *                    every listed dump of its disc: a damaged dump and a
+ *                    changed copy (a fan translation, a patch, a trimmed
+ *                    image) do that, and so does an untouched PlayStation
+ *                    Store copy, which was mastered separately and which the
+ *                    list does not cover. The check can't tell which, so the
+ *                    player calls it "Unlisted copy"; MODIFIED is only the
+ *                    name library.json stores, kept so that saved libraries
+ *                    still read;
  *   UNKNOWN          neither: not in the list, which means "not shown to be
  *                    retail", never "bad";
  *   NOT_CHECKED      no list found, or the image was never hashed.

@@ -23,9 +23,11 @@ Each image gets one tier:
 - ``MODIFIED``: no match, but its disc ID is a known retail disc ID: one the list names (a
   datafile with ``<serial>`` entries), or the disc ID of a verified image in the same
   library. So the image's hashes differ from every listed dump of its disc: a damaged or
-  incomplete dump does that as well as a changed copy (a fan translation, a patch, a trimmed
-  image), and the check can't tell which. Dumping the disc again and checking that is how a
-  user tells.
+  incomplete dump and a changed copy (a fan translation, a patch, a trimmed image) do that, and
+  so does an untouched PlayStation Store copy, which was mastered separately and which the list
+  does not cover. The check can't tell which, so people read "Unlisted copy"; ``MODIFIED`` is
+  only the stored name, kept so that saved libraries still read. For a UMD dump, dumping the
+  disc again and checking that is how a user tells.
 - ``UNKNOWN``: neither. The image is not in the list, which means "not shown to be retail",
   never "bad".
 - ``NOT_CHECKED``: no list was found, or the image was not hashed.

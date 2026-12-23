@@ -33,7 +33,7 @@
 #define LIBRARY_ID_ROW_BASE_SPAN 0x20u
 /* Disc verification on the library: an added image's check, its progress and
    Cancel, or a check that could not finish and Hide, in the heading row. A
-   card's Verified retail, Modified disc or Unknown dump is its badge. */
+   card's Verified retail, Unlisted copy or Unknown dump is its badge. */
 #define LIBRARY_ID_VERIFY LIBRARY_ID(0x000400u)
 #define LIBRARY_ID_VERIFY_SPAN 0x100u
 #define LIBRARY_ID_VERIFY_TEXT ((NkUiId)(LIBRARY_ID_VERIFY + 1u))

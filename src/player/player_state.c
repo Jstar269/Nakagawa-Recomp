@@ -1434,7 +1434,7 @@ bool player_app_disc_check_line(const PlayerApp *app, char *out, size_t out_size
 const char *player_disc_tier_badge(uint32_t tier) {
     switch ((NkDiscTier)tier) {
         case NK_DISC_TIER_VERIFIED_RETAIL: return "Verified retail";
-        case NK_DISC_TIER_MODIFIED: return "Modified disc";
+        case NK_DISC_TIER_MODIFIED: return "Unlisted copy";
         case NK_DISC_TIER_UNKNOWN: return "Unknown dump";
         case NK_DISC_TIER_NOT_CHECKED:
         default: return NULL;
@@ -1447,8 +1447,9 @@ const char *player_disc_tier_note(uint32_t tier) {
             return "Disc check: this image matches a retail disc in Redump's disc list.";
         case NK_DISC_TIER_MODIFIED:
             return "Disc check: its disc ID is a retail disc's, but its contents match no "
-                   "dump of it in the disc list. A damaged dump does that as well as a changed "
-                   "copy; dump the disc again and check it to tell which.";
+                   "dump of it in the disc list. The list covers UMDs, not PlayStation Store "
+                   "copies. If you dumped this from a UMD, the dump may be damaged or changed; "
+                   "dump the disc again and check it.";
         case NK_DISC_TIER_UNKNOWN:
             return "Disc check: not in the disc list. That doesn't mean it's bad: it is "
                    "only not shown to be retail, and its disc ID isn't one the list names.";

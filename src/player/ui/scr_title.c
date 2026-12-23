@@ -831,8 +831,8 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                                       ? NK_UI_STR(TITLE_SHOWCASE_BADGE) : NK_UI_STR(TITLE_YOUR_DISC)));
                 nk_ui_end_container(ui);
             }
-            /* Disc verification: what the badge's Verified retail, Modified
-               disc or Unknown dump means for this image. */
+            /* Disc verification: what the badge's Verified retail, Unlisted
+               copy or Unknown dump means for this image. */
             if (title->disc_check_note != NULL && title->disc_check_note[0] != '\0') {
                 nk_ui_text_role(ui, PLAYER_UI_ID_DISC_VERIFY_TITLE_NOTE, title->disc_check_note,
                                 NK_UI_TYPE_BODY_S, theme->muted);

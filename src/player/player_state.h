@@ -1802,7 +1802,7 @@ void player_app_disc_check_hide_note(PlayerApp *app);
  * there is nothing to show; *offers_cancel says its button is Cancel, not Hide. */
 bool player_app_disc_check_line(const PlayerApp *app, char *out, size_t out_size,
                                 bool *offers_cancel);
-/* A checked image's card badge ("Verified retail", "Modified disc", "Unknown
+/* A checked image's card badge ("Verified retail", "Unlisted copy", "Unknown
  * dump") and the title page's sentence about it; NULL when it is not checked. */
 const char *player_disc_tier_badge(uint32_t tier);
 const char *player_disc_tier_note(uint32_t tier);

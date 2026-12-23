@@ -1063,6 +1063,44 @@ static void test_dat_import(void) {
 
 /* ---- the one call an add worker makes --------------------------------- */
 
+/* A store copy, a changed UMD image and the disc itself, all with the disc ID the list
+   names (#5549). The store copy is made as one is: a size of its own, and a stretch of
+   zeros where the UMD has a program. Nothing in it says for certain that it is no changed
+   UMD image, so both get one answer, which calls neither modified. */
+static void test_store_copy_is_not_called_modified(void) {
+    static uint8_t store[IMAGE_BYTES + 2048u];
+    char root[NATIVE_TEST_PATH_MAX], path[NATIVE_TEST_PATH_MAX], source[NATIVE_TEST_PATH_MAX];
+    char changed_reason[sizeof(((NkDiscVerification *)0)->reason)];
+    NkDiscVerification check;
+    NkDiscExpandStatus status;
+    path_in(root, sizeof(root), "store-data");
+    path_in(source, sizeof(source), "store.dat");
+    path_in(path, sizeof(path), "store.iso");
+    char *text = build_dat(true);
+    write_bytes(source, text, strlen(text));
+    free(text);
+    CHECK(nk_disc_dat_import(source, root, NULL, &status));
+
+    write_bytes(path, g_retail, IMAGE_BYTES);
+    CHECK(nk_disc_verify_image(path, root, NULL, "TEST70001", false, NULL, &check));
+    CHECK(check.tier == NK_DISC_TIER_VERIFIED_RETAIL);
+
+    write_bytes(path, g_modified, IMAGE_BYTES);
+    CHECK(nk_disc_verify_image(path, root, NULL, "TEST70001", false, NULL, &check));
+    CHECK(check.tier == NK_DISC_TIER_MODIFIED);
+    snprintf(changed_reason, sizeof(changed_reason), "%s", check.reason);
+
+    memcpy(store, g_retail, IMAGE_BYTES);
+    memset(store + 2048u, 0, 2048u);
+    write_bytes(path, store, sizeof(store));
+    CHECK(nk_disc_verify_image(path, root, NULL, "TEST70001", false, NULL, &check));
+    CHECK(check.tier == NK_DISC_TIER_MODIFIED && strcmp(check.reason, changed_reason) == 0);
+    CHECK(strstr(check.reason, "odified") == NULL);
+    CHECK(strstr(check.reason, "The list covers UMDs, not PlayStation Store copies. If this was "
+                               "dumped from a UMD, ") != NULL);
+    printf("PASS a store copy and a changed image get one neutral answer\n");
+}
+
 static void test_verify_image_for_an_add_worker(void) {
     char root[NATIVE_TEST_PATH_MAX], retail[NATIVE_TEST_PATH_MAX], modified[NATIVE_TEST_PATH_MAX];
     char other[NATIVE_TEST_PATH_MAX], source[NATIVE_TEST_PATH_MAX], imported[NATIVE_TEST_PATH_MAX];
@@ -1097,7 +1135,7 @@ static void test_verify_image_for_an_add_worker(void) {
     CHECK(nk_disc_verify_image(modified, root, NULL, "TEST70001", false, NULL, &check));
     CHECK(check.tier == NK_DISC_TIER_UNKNOWN && strncmp(check.reason, "Unknown", 7) == 0);
     CHECK(nk_disc_verify_image(modified, root, NULL, "TEST70001", true, NULL, &check));
-    CHECK(check.tier == NK_DISC_TIER_MODIFIED && strncmp(check.reason, "Modified", 8) == 0);
+    CHECK(check.tier == NK_DISC_TIER_MODIFIED && strncmp(check.reason, "Unlisted copy", 13) == 0);
     CHECK(nk_disc_verify_image(other, root, NULL, "TEST70009", false, NULL, &check));
     CHECK(check.tier == NK_DISC_TIER_UNKNOWN);
 
@@ -1372,13 +1410,12 @@ static void test_bundled_list(void) {
     /* A damaged bundled list: not checked, with its code; none at all: says so. */
     char other_root[NATIVE_TEST_PATH_MAX], damaged[NATIVE_TEST_PATH_MAX];
     path_in(other_root, sizeof(other_root), "bundled-none");
-    /* A listed disc ID whose hashes match no dump of it: Modified, worded for
-       what is known, a damaged dump or a changed copy, and what to do
-       (#1731 review S2). */
+    /* A listed disc ID whose hashes match no dump of it: worded for what is
+       known, and what to do with a UMD dump (#1731 review S2, #5549). */
     CHECK(nk_disc_verify_image(retail, other_root, bundled, "ULJM06340", false, NULL, &check));
     CHECK(check.tier == NK_DISC_TIER_MODIFIED && check.list == NK_DISC_LIST_BUNDLED);
     CHECK(strstr(check.reason, "its hashes differ from every dump of it in the Redump list bundled") != NULL);
-    CHECK(strstr(check.reason, "A damaged dump does that as well as a changed copy") != NULL &&
+    CHECK(strstr(check.reason, "If this was dumped from a UMD, the dump may be damaged or changed") != NULL &&
           strstr(check.reason, "dump the disc again") != NULL);
     path_in(damaged, sizeof(damaged), "damaged-bundled.zip");
     write_bytes(damaged, "PK\x03\x04 not a zip", 15);
@@ -2148,6 +2185,7 @@ int main(void) {
     test_hash_file();
     test_dat_reader_and_tiers();
     test_dat_import();
+    test_store_copy_is_not_called_modified();
     test_verify_image_for_an_add_worker();
     test_dat_zip_and_entity_refusals();
     test_bundled_list();

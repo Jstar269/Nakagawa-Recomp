@@ -84,7 +84,7 @@ VERIFICATION_COLUMNS = (disc_verify.VERIFIED_RETAIL, disc_verify.MODIFIED, disc_
                         disc_verify.NOT_CHECKED)
 VERIFICATION_LABELS = {
     disc_verify.VERIFIED_RETAIL: "Verified retail",
-    disc_verify.MODIFIED: "Modified",
+    disc_verify.MODIFIED: "Unlisted copy",
     disc_verify.UNKNOWN: "Unknown",
     disc_verify.NOT_CHECKED: "Not checked",
 }
@@ -290,8 +290,8 @@ def render_markdown(summary: dict[str, Any], date: str) -> str:
         ]
         if not datafile.get("serials"):
             lines += [
-                "That list names no disc IDs, so an image counts as **Modified** only when its retail "
-                "disc is verified in the same library. A lone fan translation counts as **Unknown**: "
+                "That list names no disc IDs, so an image counts as **Unlisted copy** only when its "
+                "retail disc is verified in the same library. A lone fan translation counts as **Unknown**: "
                 "unknown means not shown to be retail, not modified.",
             ]
         lines += [""]
@@ -299,7 +299,7 @@ def render_markdown(summary: dict[str, Any], date: str) -> str:
         lines += ["No Redump list was found for this run (neither the bundled list nor an import), "
                   "so every disc is **Not checked**.", ""]
     header = "| Tier | " + " | ".join(VERIFICATION_LABELS[column] for column in VERIFICATION_COLUMNS)
-    lines += ["The **Verified retail** column is the library's compatibility; modified and unknown "
+    lines += ["The **Verified retail** column is the library's compatibility; unlisted and unknown "
               "images are counted beside it, apart.", ""]
     lines += [header + " | All |", "| :--- |" + " ---: |" * (len(VERIFICATION_COLUMNS) + 1)]
     for tier in TIERS:
