@@ -411,7 +411,7 @@ Each `sites` entry names a symbolic `function`, a 4-byte-aligned `insn_offset`, 
 
 **Alternates over a function that holds gates (`follows_gate`).** A `gate_30hz_alt` site keeps a phase of its own, so its stock call can fall on the updates every other gate skips. If the gated function then reaches a gated statement (a `gate_30hz`, `gate_30hz_hold` or `gate_30hz_store` site, or a unit step or countdown whose rewrite is a gate), that statement never runs: a count under it stands still, and whatever waits for the count waits for good. A site whose gated function can reach one, through virtual calls too, declares `"follows_gate": true`. It then makes the stock call on every update a `gate_30hz` runs on, and also in the first update after one in which it was not reached; it makes its alternates in the other updates. A scene that begins on an odd update so begins with two stock calls in a row, one 30 Hz step early. Such a site follows the parity of the run's count, as a plain gate does, so section 9.5's replay checklist applies to it. The resolver follows direct calls only and cannot see a gate below a virtual call: the site's evidence shows which gates the function reaches.
 
-**Gated calls that act on a button press (`runs_on_press`).** A title that computes its button edges once per logic update shows a press in that one update and as a held button after it. A gated function that acts on the edge therefore loses every press whose update its gate skips: about half of them, and all of them while presses come an even number of updates apart. A `gate_30hz` site on a `jal`, or a `gate_30hz_alt` site, whose gated function acts on a press declares `"runs_on_press": true`. The call is then also made on an update the gate would skip when that update handed the title a new button press: a button down in a sample a controller read, peek or latch call returned that was up in the sample handed over before it (for a latch, a press it reports). Such a call is an extra one: the gate keeps its phase, so the next update runs the call as it would have, and at a `gate_30hz_alt` site the alternates are not called in the update of the press. Each press can so move the gated function's own counts on by one 30 Hz step. With `press_flag_offset`, the call is also made while the byte at that offset from the call's `$a0` is not zero; it is for a flag the title itself sets for one update when a held button repeats, computed outside the gate. The site's evidence shows that the title reads the controller after the update boundary and before the site, that the gated function acts on a press at most once per press, and which flag, if any, it reads. Sticks are not covered: a stick pushed past a title's threshold is not a press here.
+**Gated calls that act on a button press (`runs_on_press`).** A title that computes its button edges once per logic update shows a press in that one update and as a held button after it. A gated function that acts on the edge therefore loses every press whose update its gate skips: about half of them, and all of them while presses come an even number of updates apart. A `gate_30hz` site on a `jal`, or a `gate_30hz_alt` site, whose gated function acts on a press declares `"runs_on_press": true`. The call is then also made on an update the gate would skip when that update handed the title a new button press: a button down in a sample a controller read, peek or latch call returned that was up in the sample handed over before it (for a latch, a press it reports). Of a peek only the newest sample is compared, and a latch that is only peeked reports the same press again until it is read, so in a title that never reads the latch the call would be made in every update until then; the site's evidence shows which of these calls the title uses. Such a call is an extra one: the gate keeps its phase, so the next update runs the call as it would have, and at a `gate_30hz_alt` site the alternates are not called in the update of the press. Each press can so move the gated function's own counts on by one 30 Hz step. With `press_flag_offset`, the call is also made while the byte at that offset from the call's `$a0` is not zero; it is for a flag the title itself sets for one update when a held button repeats, computed outside the gate. The extra call opens this site only: when the plain gates skip that update, every plain gate inside the gated function stays shut, so a press that is handled below one of them is still lost, and such an inner call needs `runs_on_press` of its own. The site's evidence shows that the title reads the controller after the update boundary and before the site, that the gated function acts on a press at most once per press, and which flag, if any, it reads. Sticks are not covered: a stick pushed past a title's threshold is not a press here.
 
 **Damped motion: the two-update image.** A stock update that runs $v \leftarrow (v + g h + I)\,m$, then $x \leftarrow x + v h$, with retention $m = 1 - cL$, has an exact image in two updates of half a step, $w \leftarrow (w + a + I')\,\mu$, then $x \leftarrow x + w h/2$. Writing $v^* = g h m / (1 - m)$ for stock's terminal velocity, the two reach the same $x$ at the end of every pair exactly when $\mu = \sqrt{m}$, $a = \kappa\, g\, h/2$ and $w - v^* = \kappa\,(v - v^*)$, with $\kappa = 2\mu / (1 + \mu)$. Each rule follows. `retention_m_to_sqrt(m)` gives $\mu$. `velocity_source_x_kappa` on the gravity the integrator loads gives $a$, with the step site halved as usual. An impulse in flight scales by $\kappa$ and goes wholly into the first update of its pair, which is what `velocity_source_x_kappa` on its size and `gate_30hz_phase` on its call, or on the load of its size, declare. A velocity that is set from rest, where the map does not hold, becomes $\kappa V + q g$ with $q = h \mu^2 / (1 + \mu)^2$, which is `launch_from_rest_60hz`. The parts go together: without any one of them the pair ends differ by far more than rounding. At the end of a pair the velocity is the image $w$, not stock's $v$, so code that reads the body's velocity in flight sees that.
 
@@ -669,7 +669,8 @@ declares.
 - **Status.** Released from package 14.0.0-pre1 by the owner's decision of 2026-11-12 (#1732), with the known
   limits below. The release carries to package 15.0.0-pre1 (#2547), which adds four sites to 14.0.0-pre1 and
   changes no other; the coordinator recorded this on 2026-11-13. It carries to package 16.0.0-pre1 (#4274), which
-  adds one site to 15.0.0-pre1 and changes no other. It is short of the goal #1732 sets, true 60 logic updates a
+  adds one site to 15.0.0-pre1 and changes no other, and to package 17.0.0-pre1 (#5600, #5612), which adds no site
+  and changes two. It is short of the goal #1732 sets, true 60 logic updates a
   second in menus, the title screen and matches.
 - **Measured, 14.0.0-pre1** (the side-by-side check of section 9.7, recorded in #2362). Package 14.0.0-pre1
   against the authentic game on a private full-match route (title screen, menus and one full match): 57.2 logic
@@ -731,8 +732,23 @@ declares.
   the next one (`sched_vblank_block`, PSP-DISPLAY-002), as before the site. The runs do not
   separate those updates from updates whose own guest and GE work overran the period; putting the rest down to
   either needs a measurement that counts each case.
+- **Package 17.0.0-pre1** (#5600, #5612) adds no site to 16.0.0-pre1 and gives options to two gated calls.
+  - S1084, the guide who talks to the player outside a match (`gate_30hz_alt`), declares `runs_on_press` and
+    `follows_gate`. Before, a CROSS that fell on an update the gate skips was lost, so the greeting after New Game took
+    longer than in the authentic game, and with presses at an even interval it could stay up for good. Where the guide
+    hands over an item, the window's own count and fades are gated too, and in a scene that began on an odd update they
+    never ran: the window stayed frozen and took no press.
+  - S0568, the typing of a speech panel (`gate_30hz`), declares `runs_on_press` and, for the panel's own repeat of a
+    held button, `press_flag_offset`. It is changed on the evidence of its code. No private run has shown the panel.
+- **Measured, 17.0.0-pre1** (recorded in the pull request of #5600). Private runs on the fixed clock
+  (`SR_DETERMINISTIC_CLOCK=1`), the same presses in each. From the confirmed name
+  to the Single Player menu, with CROSS held for 4, 8 or 16 VBLANKs and repeated every 181, 240 or 241 (one run per
+  cell): 1,932 to 1,952 (181), 2,172 (240) and 2,172 to 2,192 VBLANKs (241) in the authentic game, 2,652 to 3,612 with
+  16.0.0-pre1, and 1,932, 2,152 to 2,172 and 2,172 with 17.0.0-pre1. With an item window put into the greeting by a
+  changed word in memory, the window opens in 46 VBLANKs and closes in 39 (the authentic game: 46 and 38), where
+  16.0.0-pre1 never opened it in 3,700. No such window was reached by playing.
 - **Not run.** A run on a fully idle host, a measurement of whether 15.0.0-pre1 costs more per update
-  than 13.0.0-pre1, and the side-by-side check of section 9.7 on 16.0.0-pre1.
+  than 13.0.0-pre1, and the side-by-side check of section 9.7 on 16.0.0-pre1 and 17.0.0-pre1.
 
 [hst-pre1-comparison]: https://github.com/Jstar269/Nakagawa-Recomp/issues/1732#issuecomment-6883247775
 
@@ -3235,7 +3251,8 @@ The third section 9 transform admitted under this section, by its own entry as s
   `$ra` set to the site + 8. The site keeps its own phase (section 9.5), so the gated function runs first whenever the
   site is reached again. With `follows_gate` (#5612) it makes the stock call on the updates a `gate_30hz` runs on, and
   still first whenever it is reached again, so gates inside the gated function run with it.
-  `test_follows_gate_runs_the_gates_inside_the_gated_function` pins this.
+  `test_follows_gate_runs_the_gates_inside_the_gated_function` pins this with the option of the shipped
+  *Hot Shots Tennis* site.
 - **What the guest can observe.**
   - Guest registers and memory: on an alternate update the gated function's work outside its alternates does not
     happen, and the alternates' does, twice as often as stock. After the site, `$v0`, `$v1`, `f0`-`f3`, HI and LO hold
@@ -3551,12 +3568,12 @@ section 11.3.2 asks (#5600).
 - **Authentic stays byte-identical.** As section 11.3.2: without `--enhancement-package` codegen output is unchanged,
   and with the package built in and the toggle off the site makes its call in every update. The runtime notes a press
   in host memory only, and only while a 60 FPS package's update counter is registered.
-  `test_a_press_reaches_a_gated_call_in_every_update` in `tools/test_enhancement_package.py` runs the emitted
-  statement of both kinds of site, and
+  `test_a_press_reaches_the_shipped_gated_message_calls_in_every_update` in `tools/test_enhancement_package.py` runs
+  the emitted statement with the options of the shipped *Hot Shots Tennis* sites, and
   `test_ctrl_new_press_marks_its_logic_update` in `tests/native/hle_thread_selftest.c` drives the controller calls.
 - **Sampled checking.** A skipped call starts no check; a made call is checked as the stock call.
-- **"Nothing worse".** The option replaces a plain gate only where that gate loses presses. No shipped package uses it
-  yet; the runs with and without it come with the first package that does.
+- **"Nothing worse".** The option replaces a plain gate only where that gate loses presses. The runs with and without
+  it for the first title are in section 9.10.1.
 
 #### 11.3.3. Texture Scaling and the Smart 2D Filter (`texscale`, `smart2d`)
 
