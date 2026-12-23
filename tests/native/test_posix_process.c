@@ -40,6 +40,9 @@ int main(void) {
    mkdtemp need the XSI level. */
 #define _XOPEN_SOURCE 700
 #define _POSIX_C_SOURCE 200809L
+#if defined(__linux__)
+#define _GNU_SOURCE   /* RTLD_NEXT and syscall() */
+#endif
 
 #include "nk_launch.h"
 #include "nk_platform.h"
@@ -49,14 +52,22 @@ int main(void) {
 #undef NDEBUG
 #endif
 #include <assert.h>
+#if defined(__linux__)
+#include <dlfcn.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -603,9 +614,93 @@ static void exec_failure_subtest(void) {
 }
 #endif
 
+static bool s_refuse_noreplace;
+
+#if defined(__linux__) && defined(SYS_renameat2)
+/* The platform code's link() and syscall(): this program's own definitions come before libc's, so
+ * a file system without hard links that refuses renameat2's flags can be played on any other. */
+int link(const char *from, const char *to) {
+    static int (*next)(const char *, const char *);
+    if (s_refuse_noreplace) {
+        errno = EPERM;
+        return -1;
+    }
+    if (!next) *(void **)&next = dlsym(RTLD_NEXT, "link");
+    assert(next);
+    return next(from, to);
+}
+
+/* No call in this program or the platform code passes more than five arguments. */
+long syscall(long number, ...) {
+    static long (*next)(long, ...);
+    long a[5];
+    va_list args;
+    va_start(args, number);
+    for (int i = 0; i < 5; i++) a[i] = va_arg(args, long);
+    va_end(args);
+    if (s_refuse_noreplace && number == SYS_renameat2) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (!next) *(void **)&next = dlsym(RTLD_NEXT, "syscall");
+    assert(next);
+    return next(number, a[0], a[1], a[2], a[3], a[4]);
+}
+#endif
+
+static void folder_move_file(const char *path) {
+    FILE *file = fopen(path, "wb");
+    assert(file && fclose(file) == 0);
+}
+
+/* #5565: a finished folder is moved into place without replacing anything, also where the file
+ * system knows neither hard links nor renameat2's no-replace flag. A file is refused there: a
+ * plain rename could replace another one. */
+static void folder_move_subtest(void) {
+    printf("[POSIX_PROCESS_TEST] Subtest: a folder moves into place and replaces nothing\n");
+    char root[NK_MAX_PATH], from[NK_MAX_PATH + 16], to[NK_MAX_PATH + 16];
+    char staged[NK_MAX_PATH + 32], entry[NK_MAX_PATH + 32];
+    scratch_root(root, sizeof(root), "nk-folder-move");
+    snprintf(from, sizeof(from), "%s/new", root);
+    snprintf(to, sizeof(to), "%s/place", root);
+    snprintf(staged, sizeof(staged), "%s/save.bin", from);
+    snprintf(entry, sizeof(entry), "%s/save.bin", to);
+    for (int refuse = 0; refuse < 2; refuse++) {
+        s_refuse_noreplace = refuse != 0;
+        assert(mkdir(from, 0700) == 0);
+        folder_move_file(staged);
+        assert(nk_rename_noreplace_utf8(from, to) == 0);
+        assert(!nk_platform_path_missing(entry) && nk_platform_path_missing(from));
+        /* Taken by a folder with a file in it, an empty folder, a link to nowhere and a file. */
+        assert(mkdir(from, 0700) == 0);
+        assert(nk_rename_noreplace_utf8(from, to) == 1 && !nk_platform_path_missing(entry));
+        assert(unlink(entry) == 0);
+        assert(nk_rename_noreplace_utf8(from, to) == 1 && !nk_platform_path_missing(from));
+        assert(rmdir(to) == 0 && symlink("nowhere", to) == 0);
+        assert(nk_rename_noreplace_utf8(from, to) == 1 && unlink(to) == 0);
+        folder_move_file(to);
+        assert(nk_rename_noreplace_utf8(from, to) == 1 && unlink(to) == 0);
+        assert(rmdir(from) == 0);
+        assert(nk_rename_noreplace_utf8(from, to) == -1);   /* nothing to move */
+        /* A part of the new path is a file: a failure, not a taken name. */
+        assert(mkdir(from, 0700) == 0);
+        folder_move_file(to);
+        assert(nk_rename_noreplace_utf8(from, entry) == -1);
+        assert(unlink(to) == 0 && rmdir(from) == 0);
+    }
+#if defined(__linux__) && defined(SYS_renameat2)
+    folder_move_file(from);
+    assert(nk_rename_noreplace_utf8(from, to) == -1);
+    assert(!nk_platform_path_missing(from) && nk_platform_path_missing(to) && unlink(from) == 0);
+#endif
+    s_refuse_noreplace = false;
+    assert(rmdir(root) == 0);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && strncmp(argv[1], "--child-", 8) == 0) return child_main(argc, argv);
     assert(nk_platform_get_executable_path(s_self, sizeof(s_self)));
+    folder_move_subtest();
 
     struct timespec t0, t1;
 
