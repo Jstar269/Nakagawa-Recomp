@@ -543,6 +543,79 @@ class RuntimeModuleTranslation(unittest.TestCase):
         finally:
             codegen.BODY_FALLBACK_BYTES = saved
 
+    def test_a_unit_holds_only_constructs_the_writer_knows(self):
+        # #4967: what a unit is cut between must be known, or a cut could separate a body
+        # from what it needs.
+        body = "void f_00001000(CpuState *s) {\n    s->r[2] = 1u;\n}"
+        verify = ("void m0_00001000(CpuState *s) {  /* import: x */\n#ifdef SR_VERIFY\n"
+                  "    s->pc = 0u;\n#endif\n}")
+        census = ("static void _sr_stack_census_body_00001000(CpuState *s) {\n    (void)s;\n}\n\n" + body)
+        for text, symbols in ((body, ["f_00001000"]), (verify, ["m0_00001000"]),
+                              (census, ["f_00001000"]), (body + "\n\n" + verify, ["f_00001000", "m0_00001000"])):
+            with self.subTest(text=text):
+                self.assertEqual(codegen.unit_body_symbols("g_recomp_0", text), symbols)
+        for text, named in (
+                ("static uint32_t table[2];\n" + body, "static uint32_t table[2];"),
+                ("#define X 1\n" + body, "#define X 1"),
+                (body + "\n  int later;", "  int later;"),
+                (body.replace("void f", "int f"), "int f_00001000(CpuState *s) {"),
+                (body.replace("    s->r", "#pragma x\n    s->r"), "#pragma x"),
+                # Only an LLVM body may leave a declaration in its unit.
+                ("void f_00001000(CpuState *s);  /* body in LLVM IR (#330) */", "void f_00001000"),
+                (body[:-2], "    s->r[2] = 1u;"),
+                (verify.replace("#endif\n", ""), "}")):
+            with self.subTest(text=text):
+                with self.assertRaises(codegen._Refusal) as raised:
+                    codegen.unit_body_symbols("g_recomp_0", text)
+                self.assertIn("GENERATED_UNIT_UNKNOWN_CONSTRUCT: g_recomp_0: ", raised.exception.message)
+                self.assertIn(named, raised.exception.message)
+
+    def test_a_refused_unit_replaces_no_generated_file(self):
+        # #4967: each fault between translation and writing is named, and the run before it stays.
+        out = Path(self.tmp.name) / "refused_unit" / "g_recomp.c"
+        out.parent.mkdir()
+        arguments = [str(self.main), str(out), "--base=0x08940000", "--funcs-per-chunk=3",
+                     *[f"--extra-elf={path}@runtime" for _spec, path in self.overlays]]
+        status, _out, err = run_codegen(arguments)
+        self.assertEqual(status, 0, err)
+        before = {path.name: path.read_bytes() for path in out.parent.iterdir()}
+        real_partition, real_emit = codegen.partition_units, codegen.emit_function
+
+        def drop(texts, *args):
+            return real_partition(texts, *args)[1:]
+
+        def repeat(texts, *args):
+            units = real_partition(texts, *args)
+            return [*units, units[0][:1]]
+
+        def table(*args, **kwargs):
+            return ["static uint32_t s_table[4];", *real_emit(*args, **kwargs)]
+
+        for name, target, fault in (("GENERATED_UNIT_BODY_MISSING", "partition_units", drop),
+                                    ("GENERATED_UNIT_BODY_REPEATED", "partition_units", repeat),
+                                    ("GENERATED_UNIT_UNKNOWN_CONSTRUCT", "emit_function", table)):
+            with self.subTest(fault=name), unittest.mock.patch.object(codegen, target, side_effect=fault):
+                status, _out, err = run_codegen(arguments)
+                self.assertEqual(status, 1)
+                self.assertIn(f"codegen: {name}: ", err)
+                self.assertEqual({path.name: path.read_bytes() for path in out.parent.iterdir()}, before)
+
+    def test_chunks_of_an_earlier_run_go_past_a_gap(self):
+        # The build links every <game>_recomp_<n>.c it finds, so one left behind a missing
+        # number would join it (#4967).
+        out = Path(self.tmp.name) / "stale_gap" / "g_recomp.c"
+        out.parent.mkdir()
+        stale = [out.parent / name for name in
+                 ("g_recomp_900.c", "g_recomp_900.o", "g_recomp_902.ll", "g_recomp_902_ll.o", "g_recomp_902_ll.bc")]
+        kept = [out.parent / name for name in ("other_g_recomp_900.c", "g_recomp_900.txt")]
+        for path in (*stale, *kept):
+            path.write_text("/* earlier run */\n", encoding="ascii")
+        status, _out, err = run_codegen([str(self.main), str(out), "--base=0x08940000"])
+        self.assertEqual(status, 0, err)
+        self.assertEqual([path.name for path in stale if path.exists()], [])
+        self.assertTrue(all(path.exists() for path in kept))
+        self.assertTrue((out.parent / "g_recomp_0.c").exists())
+
     def test_a_module_carried_twice_keeps_indexed_names_in_the_game_chunks(self):
         root = Path(self.tmp.name) / "twice"
         root.mkdir()

@@ -6725,6 +6725,91 @@ def partition_units(texts, target_bytes, max_funcs):
     return units
 
 
+#: The definition line of a generated body, as every emitter writes it: a guest function
+#: (``f_``/``r_``, or a runtime module's ``m<k>_``/``l<hash>_``), or a stack-census body.
+_UNIT_DEFINITION_RE = re.compile(
+    r"(?:void (\w+)|static void _sr_stack_census_body_\w+)\(CpuState \*s\) \{(?:  /\*.*\*/)?")
+#: What an LLVM body leaves in its C unit: the declaration of the symbol its .ll defines.
+_UNIT_LLVM_DECLARATION_RE = re.compile(
+    r"void (\w+)\(CpuState \*s\);  /\* body in LLVM IR \(#330\) \*/")
+#: The lines of a body that start in column 0; every other line of a body is indented.
+_UNIT_COLUMN_0_RE = re.compile(r"(?m)^[^ \n].*$")
+
+
+def unit_body_symbols(stem, text):
+    """The symbols ``text``, one emitted body text, defines at the top level of unit ``stem``.
+
+    A unit is cut between body texts, so what stands outside a body must be known: a body
+    definition, its closing brace, an LLVM body's declaration and blank lines. Inside a body
+    only its closing brace and an ``#ifdef SR_VERIFY`` pair start in column 0. Anything else is
+    refused by name (#4967): a new kind of construct is added here on purpose, with a thought
+    for where a unit may be cut, never passed through.
+    """
+    def refuse(at):
+        line = text[text.rfind("\n", 0, at) + 1:].split("\n", 1)[0]
+        raise _Refusal(1, f"codegen: GENERATED_UNIT_UNKNOWN_CONSTRUCT: {stem}: a top-level "
+                          f"construct the unit writer does not know: {ascii(line[:120])}\n")
+
+    symbols = []
+    in_body = in_directive = False
+    end = 0  # the end of the last top-level construct
+    for match in _UNIT_COLUMN_0_RE.finditer(text):
+        line = match.group(0)
+        if in_body:
+            if line == "}" and not in_directive:
+                in_body, end = False, match.end()
+            elif line == ("#endif" if in_directive else "#ifdef SR_VERIFY"):
+                in_directive = not in_directive
+            else:
+                refuse(match.start())
+            continue
+        between = text[end:match.start()]
+        if between.strip():
+            refuse(end + len(between) - len(between.lstrip()))
+        definition = _UNIT_DEFINITION_RE.fullmatch(line)
+        if definition is not None:
+            in_body = True
+        elif isinstance(text, codegen_llvm.LLVMBody):
+            definition = _UNIT_LLVM_DECLARATION_RE.fullmatch(line)
+        if definition is None:
+            refuse(match.start())
+        end = match.end()
+        symbol = definition.group(1)
+        # A census body is reached only through its wrapper, which has the entry's symbol.
+        if symbol is not None and not symbol.startswith("_sr_stack_census_body_"):
+            symbols.append(symbol)
+    rest = text[end:]
+    if in_body or rest.strip():
+        refuse(len(text) - 1 if in_body else end + len(rest) - len(rest.lstrip()))
+    return symbols
+
+
+def check_unit_bodies(named_units, expected):
+    """Refuse units that do not hold each body of ``expected`` exactly once (#4967).
+
+    ``named_units`` is ``(stem, body texts)`` for each unit about to be written; ``expected``
+    names the bodies the translation emitted, from its own list of entries rather than from
+    the text, so a body lost or repeated between the two is named here and not by the linker.
+    Returns the number of bodies.
+    """
+    unit_of = {}
+    for stem, texts in named_units:
+        for text in texts:
+            for symbol in unit_body_symbols(stem, text):
+                if symbol in unit_of:
+                    raise _Refusal(1, f"codegen: GENERATED_UNIT_BODY_REPEATED: {symbol} is in "
+                                      f"{unit_of[symbol]} and in {stem}\n")
+                unit_of[symbol] = stem
+    expected = set(expected)
+    for name, symbols in (("GENERATED_UNIT_BODY_MISSING: in no unit", expected - set(unit_of)),
+                          ("GENERATED_UNIT_BODY_UNKNOWN: in a unit but never emitted",
+                           set(unit_of) - expected)):
+        if symbols:
+            shown = ", ".join(sorted(symbols)[:8])
+            raise _Refusal(1, f"codegen: {name}: {len(symbols)} ({shown})\n")
+    return len(unit_of)
+
+
 def fallback_unit_row(stem, unit, renames=None):
     """``(object stem, body symbol, bytes)`` when ``unit`` compiles at BODY_FALLBACK_OPT.
 
@@ -7983,16 +8068,32 @@ def _write_unit_fallbacks(base_name, boundaries, renames, module_translations, o
 
 
 def _remove_stale_chunks(base_name, num_files):
-    """Delete the chunk files of an earlier, longer run."""
-    j = num_files
-    while True:
-        stale = [f"{base_name}_{j}{suffix}" for suffix in (".c", ".o", ".ll", "_ll.o", "_ll.bc")]
-        present = [path for path in stale if os.path.exists(path)]
-        if not present:
-            break
-        for path in present:
-            os.remove(path)
-        j += 1
+    """Delete the chunk files of an earlier, longer run.
+
+    The build compiles and links every ``<game>_recomp_<n>.c`` it finds (mk/pipeline.mk
+    CHUNK_OBJS), so every number from ``num_files`` on goes, past a gap in them too (#4967).
+    """
+    directory, stem = os.path.split(base_name)
+    chunk_file = re.compile(re.escape(stem) + r"_([0-9]+)(?:\.c|\.o|\.ll|_ll\.o|_ll\.bc)")
+    for entry in os.listdir(directory or "."):
+        match = chunk_file.fullmatch(entry)
+        if match and int(match.group(1)) >= num_files:
+            os.remove(os.path.join(directory, entry))
+
+
+def _check_generated_units(base_name, boundaries, emitted, resume_owners, module_translations,
+                           options=None):
+    """check_unit_bodies over every unit of this run, before the first one is written."""
+    game = os.path.basename(base_name)
+    symbols = [entry_symbol(a, resume_owners) for a in emitted]
+    named_units = [(f"{game}_{i}", chunk) for i, chunk in enumerate(boundaries)]
+    for module in module_translations:
+        module_symbols = [f"{module.prefix}_{a:08x}" for a, _nwords in module.functions]
+        if module.shared:
+            check_unit_bodies(shared_library_units(module, options=options), module_symbols)
+        else:
+            symbols.extend(module_symbols)
+    check_unit_bodies(named_units, symbols)
 
 
 def _print_summary(out_c, base_name, num_files, funcs_per_chunk, chunk_target_bytes, emitted, resume_owners,
@@ -8499,6 +8600,8 @@ def _translate(argv):
     base_name = os.path.splitext(out_c)[0]
 
     _refuse_unemitted_enhancement_sites()
+    _check_generated_units(base_name, boundaries, emitted, resume_owners, module_translations,
+                           options=options)
 
     renames, symbol_table = _symbol_names(symbol_map_path, name_imports, symbols, import_nids,
                                           emitted, resume_owners, func_texts)
