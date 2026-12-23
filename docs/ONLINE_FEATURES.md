@@ -47,7 +47,7 @@ what is sent." When **Achievements** is on, the page shows the account row and s
 
 | Switch or setting | Default | What it does |
 | --- | --- | --- |
-| Developer mode (`developer_mode`) | Off | Shows a local developer log. |
+| Developer mode (`developer_mode`) | Off | Shows a local developer log, and on Android the import folder's path on the page of a game with no package. |
 | Show news (`online_news`) | Off | "Get the latest information on Nakagawa Recomp!", with the details line "Reads the news from raw.githubusercontent.com." |
 | `online_reports` | Off | Reserved for in-player reports. |
 | `news_area_version` | Written as `1` | Records the version of the news consent in this file. |
@@ -88,12 +88,14 @@ already are.
   Windows ZIP, or the Linux archive) is
   fetched only after that, and kept only if its SHA-256 matches the signed checksum file and GitHub's own
   digest of the asset; Install unpacks it into a new folder and tells the user how to start it. Nothing is
-  replaced and nothing runs on its own.
+  replaced and nothing runs on its own. Install hashes the file again first; on Windows it holds the ZIP open
+  so that nothing can change it until it is unpacked.
 - **INSTALL on Linux** (x86-64, Experimental until it has run on a real Linux desktop,
   [#5102](https://github.com/Jstar269/Nakagawa-Recomp/issues/5102)) unpacks the checked `linux-x64.tar.gz`
   with the system's tar, `/usr/bin/tar` or else `/bin/tar`. Install takes a sealed snapshot of the
   download and checks its SHA-256 against the checksum authenticated at Download before tar can read
-  it. If that check fails, the player asks for a fresh download. tar reads only the snapshot and runs
+  it. A download that changed is deleted and refused, and the player says not to download it by hand; one
+  that cannot be read asks for a fresh download. tar reads only the snapshot and runs
   with `PATH=/usr/bin:/bin` as its entire environment, into the marked staging folder
   (`<new folder>.partial`). Its `--no-same-owner` and `--no-same-permissions` flags avoid keeping the
   archive's owner or a setuid, setgid or sticky bit, even when Nakagawa runs as root. GNU tar skips a member whose name holds `..` and stops with an error, strips a
@@ -111,7 +113,9 @@ already are.
   without them can't verify, and so can't install, an update. Committing them is an owner step, tracked in
   [#2743](https://github.com/Jstar269/nakagawa-recomp/issues/2743).
 - A build without the keys, a release without a signature, and a signature that does not verify all fail
-  closed: no download, a plain card, and the release page link. The signed checksum names the ZIP, whose name
+  closed: no download and a plain card. The card links to the release page, except when the signature is
+  wrong or made with an unknown key, or the file does not match its SHA-256: it then says not to download
+  the release by hand. The signed checksum names the ZIP, whose name
   carries the version, so an older signed checksum served for a newer release is refused. The ZIP itself carries no
   build-provenance attestation; the files in it do.
 

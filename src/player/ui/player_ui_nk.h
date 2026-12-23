@@ -50,7 +50,8 @@ typedef enum {
     PLAYER_UI_ROUTE_LOVE_ALL = 11, /* the hidden credits (launcher_secret.h) */
     PLAYER_UI_ROUTE_CHEATS = 12,   /* a title's cheats: each one on or off (#2639) */
     PLAYER_UI_ROUTE_ANDROID = 13,  /* a title's Build for Android (#3956, Experimental) */
-    PLAYER_UI_ROUTE_LEAVE = 14     /* Back at the library: leave full screen or quit (#5343) */
+    PLAYER_UI_ROUTE_LEAVE = 14,    /* Back at the library: leave full screen or quit (#5343) */
+    PLAYER_UI_ROUTE_ADD_BUILD = 15 /* "Add this game build?" before a build from the inbox */
 } PlayerUiRoute;
 
 /* The player's version: the one place it is written. The About page shows
@@ -185,6 +186,8 @@ typedef enum {
     PLAYER_UI_ACTION_OPEN_LOVE_ALL,     /* About's Love All: the hidden credits */
     PLAYER_UI_ACTION_LEAVE_FULL_SCREEN, /* the library's Back question (#5343): */
     PLAYER_UI_ACTION_QUIT,              /* the launcher to a window, or closed */
+    PLAYER_UI_ACTION_ADD_BUILD,         /* the answer to "Add this game build?": .choice_index is
+                                           1 for Add, 0 for Cancel */
     PLAYER_UI_ACTION_CANCEL_SAVES_MOVE, /* the start card's Cancel while the saves move (#2744) */
     PLAYER_UI_ACTION_BUILD_FOR_ANDROID, /* the title page's Build for Android (#3956) */
     PLAYER_UI_ACTION_ANDROID,           /* a Build for Android dialog control; .primary carries
@@ -1073,6 +1076,7 @@ typedef struct {
     bool update_data_portable;      /* update_data_folder is this copy's portable data folder */
     const char *update_error_title;
     const char *update_error_message;
+    bool update_distrusted;   /* the failure says not to download the release by hand: no release page */
     /* Problem report (VIEW_PROBLEM_REPORT): the files it would hold, then where it went */
     PlayerUiReportStep report_step;
     const char *report_lines[PLAYER_UI_REPORT_LINES];   /* "name  (size)" */
@@ -1406,15 +1410,17 @@ typedef struct {
 typedef struct {
     const PlayerUiTitle *title;
     const char *inbox_folder; /* The destination for a missing package. */
+    bool inbox_folder_shown;  /* Developer mode: the page draws that path (#5509). */
     /* The Android inbox notice (#4498), in drawing order; NULL lines are not drawn. */
     const char *android_inbox_state;
     const char *android_inbox_plays;
     const char *android_inbox_reason;
     /* What Replace and play does (#4498); the page draws that button under it. */
     const char *android_inbox_replace;
-    /* The exported file (#4212): the page offers Choose exported file beside the inbox folder
-       line. While a copy runs, android_file_working is its one line ("... 42%") and the button
-       is not drawn. */
+    /* The exported file (#4212): the page offers Choose exported file, for a game with no
+       package and for one whose package a newer file replaces (#5524). While a copy runs,
+       android_file_working is its one line ("... 42%") and the button is not drawn. */
+    bool android_file_offered;
     const char *android_file_working;
     size_t title_index;
     const char *achievements_status; /* the signed-in game's achievement status, or NULL */
@@ -1539,6 +1545,8 @@ enum {
     PLAYER_UI_ID_LEAVE_CANCEL = 0x4413u,
     PLAYER_UI_ID_LEAVE_FULL_SCREEN = 0x4414u,
     PLAYER_UI_ID_LEAVE_QUIT = 0x4415u,
+    PLAYER_UI_ID_ADD_BUILD_CANCEL = 0x4416u,
+    PLAYER_UI_ID_ADD_BUILD_ADD = 0x4417u,
     PLAYER_UI_ID_SAVES_BACK_UP = 0x4421u,
     PLAYER_UI_ID_SAVES_ADD = 0x4422u,
     PLAYER_UI_ID_SAVES_OPEN_FOLDER = 0x4423u,
@@ -1911,6 +1919,17 @@ typedef struct {
 } PlayerUiLeaveModel;
 
 PlayerUiAction player_ui_screen_leave(NkUi *ui, const PlayerUiLeaveModel *model);
+
+/* "Add this game build?", before a build from the Android inbox is installed. CANCEL holds focus
+   first and is Back; a press and release beside the card is Cancel too
+   (player_ui_beside_flow_card, on the last frame's layout). */
+typedef struct {
+    float logical_width;
+    float logical_height;
+} PlayerUiAddBuildModel;
+
+PlayerUiAction player_ui_screen_add_build(NkUi *ui, const PlayerUiAddBuildModel *model);
+bool player_ui_beside_flow_card(const NkUi *ui, float x, float y);
 
 /* Saves (#1883, #2744): back up, restore and add saves, open the save folder,
    or confirm bringing in an older player's save on a READY shared stick.

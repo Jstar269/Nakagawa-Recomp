@@ -608,6 +608,15 @@ card is the only question; closing the window still asks in the host's box. Back
 where it was. The find box and the nickname editor take Back first: it closes them and asks nothing. On Android
 QUIT ends the launcher as its Back did before. Prompt bar: MOVE, SELECT, CANCEL.
 
+### Add this game build? (built)
+
+On Android, Import and play and Replace and play ask first, once for each build they add, because it contains a
+program. The Stop game card's shape again: the title "Add this game build?", one `BODY_S` line in `paper` ("It contains
+a program that will run on this device. Only add files you exported from your own computer."), then CANCEL (the first
+focus) and ADD, neither of them a danger or primary button. Back is CANCEL, and so is a press that begins and ends
+beside the card, between the two bars. The question goes when its game leaves the library or another card opens. PLAY of
+an installed build never asks, and no setting turns the question off. Prompt bar: MOVE, SELECT, CANCEL.
+
 ### Remove from library (built)
 
 A flow card, 640 px wide, opened over the title page. Cancel has the first focus, and Back closes it, as Cancel
@@ -753,8 +762,7 @@ or joins the build queue; a build tools download it needs comes first, and the b
 When it is written, a card leads the dialog, right under the game's name and in place of the line about what the
 build makes, so its steps are on screen at 150 % text in the minimum window: ANDROID BUILD READY in `LABEL_S`
 `ready`, the export's folder in `DATA`, how to put it on the device (copy its `.nkandroid` file there and choose
-Choose exported file on the game's page, then Import and play; or copy its `packages` and `title-input-identities`
-folders into `Android/data/io.github.jstar269.nakagawa/files/package-import/`), and a small OPEN FOLDER button, which then has the focus. The APK box and the buttons follow it. A refusal is one `warning` line with what the build said, then
+Choose exported file on the game's page, then Import and play), and a small OPEN FOLDER button, which then has the focus. The APK box and the buttons follow it. A refusal is one `warning` line with what the build said, then
 where its log is (`logs/build_<DISC_ID>_android.log`), with BUILD focused to try again.
 
 Without the Android NDK (`ANDROID_NDK_MISSING`, or `ANDROID_NDK_UNUSABLE` for one that doesn't run) the card is one
@@ -1154,11 +1162,11 @@ developer mode ends. The screens keep their width, so the panel covers their rig
 
 ### First run (C7)
 
-Built now: the setup wizard's four steps (Welcome, Options, Game, Verify) on the existing wizard state, in the
+Built now: the setup wizard's four steps (Welcome, Developer, Game, Verify) on the existing wizard state, in the
 dialog card the build and error screens use. Copying the disc's files at Verify ends on the library card, where the
 game is built and played, and the PSP fonts are imported in Settings > PSP fonts, so the step chips name only those
 four steps. The older Fonts and Ready step states remain only for state-only callers.
-Options (titled "Developer mode", the one thing it sets; [`ONLINE_FEATURES.md`](ONLINE_FEATURES.md)) comes right after Welcome because it needs no game: one line saying "Turn on online features in Settings.", one switch row (Developer mode, with its sentence beside it), then CONTINUE (the default focus, so Enter never flips a switch), SKIP and BACK. A strip of step chips sits at the top (current: accent fill; done:
+Developer (titled "Developer mode", the one thing it sets; [`ONLINE_FEATURES.md`](ONLINE_FEATURES.md)) comes right after Welcome because it needs no game: one line saying "Turn on online features in Settings.", one switch row (Developer mode, with its sentence beside it), then CONTINUE (the default focus, so Enter never flips a switch), SKIP and BACK. A strip of step chips sits at the top (current: accent fill; done:
 `ready` edge and a check); each step has one primary action first, then Back and Cancel. Every control returns
 `PLAYER_UI_ACTION_WIZARD` with an op that `main.c` runs through the handlers the existing wizard calls. The Welcome
 step says the privacy promise once. The left rail below is a design that is not built:

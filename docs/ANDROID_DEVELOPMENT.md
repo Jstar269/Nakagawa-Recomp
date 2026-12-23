@@ -46,27 +46,23 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
 4. **Copy the exported file.** From the export folder (`exports/android/<DISC_ID>/` in the PC's Nakagawa
    data folder), copy `<DISC_ID>.nkandroid` to the handheld, for example by USB. On the game's page in the app,
    choose **Choose exported file** and pick that file. The app adds the package to its inbox itself; the page
-   then shows **IMPORT AND PLAY** as below. The folder copy in this step still works instead:
-   copy `packages` and `title-input-identities`, with their contents and names intact, into
-   `Android/data/io.github.jstar269.nakagawa/files/package-import/` on the handheld's primary Android profile.
-   For example, the result should contain `package-import/packages/<DISC_ID>/completion-manifest.json` and
-   `package-import/title-input-identities/<DISC_ID>/title-input-identity.json`. Don't copy the whole
-   `<DISC_ID>` export folder as another layer, and don't substitute files from the PC's normal package folder.
-   If your transfer method cannot write there, see the [PC transfer example](#build-the-package-on-the-pc-experimental).
+   then shows **IMPORT AND PLAY** as below.
+   Over USB, copy only this file: the app cannot read folders copied that way.
 5. **Start the game.** Open the matching disc's page. Wait if it says **CHECKING BUILD**. Choose
-   **IMPORT AND PLAY** if it appears; if the installed package is ready, choose **PLAY**. Import does not
+   **IMPORT AND PLAY** if it appears; if the installed package is ready, choose **PLAY**. Before a build is
+   added, the app asks **Add this game build?**, because it contains a program: choose **Add** for a file you
+   exported from your own computer. **Cancel** changes nothing. Import does not
    replace a package already installed. If neither launch button is available, finish or retry the package
-   check if the page offers that action, then check the two inbox paths and the disc image. An existing but
+   check if the page offers that action, then check the disc image and choose the exported file again. An existing but
    unusable package can also block import; Import does not replace it, but a different build in the inbox
    gets **Replace and play** (below). If **Game not ready**
    appears, use **Copy details** for the package check's reason.
    **Game data missing** means the title still needs its own data files. Don't remove the app or its saves to
    make a different package install.
 
-   **If a package is already installed:** copy the newer `packages` and `title-input-identities` folders to
-   the inbox as in step 4 (**Choose exported file** shows only while no package is installed). If the game is
-   running, save in the game, wait for the save to finish, then quit to the library. Open the game's page.
-   Once the new build passes the checks, the page offers **Replace and play**, which checks it again, swaps
+   **If a package is already installed:** if the game is running, save in the game, wait for the save to finish,
+   then quit to the library. Open the game's page, choose **Choose exported file** and pick the newer
+   `<DISC_ID>.nkandroid`. Once the new build passes the checks, the page offers **Replace and play**, which checks it again, swaps
    it in and starts the game. If that check fails, the installed build stays as it was. Saves are never
    touched. If the library has two entries for the same disc ID, they share the package and the page offers
    no replacement ([below](#import-a-pc-package-for-a-disc-in-the-library)).
@@ -520,8 +516,14 @@ id> --target android` (the default when nk_cli itself runs on Android). The pack
 
 Build the stock arm64 package on your PC using your own disc, as the next section describes.
 The build writes an export folder, `exports/android/<disc-id>/` in the PC's Nakagawa data
-folder. Transfer the two folders inside it to the app's external
-`files/package-import/` folder, preserving the directory names. Do not copy the PC's own
+folder. Copy `<DISC_ID>.nkandroid` to the device, over USB for example, and choose it on the game's page
+([the exported file](#the-exported-file)). For development, `adb push` can put the two folders inside the export into
+the app's external `files/package-import/` folder instead, with their names intact ([example](#build-the-package-on-the-pc-experimental)).
+The page of a game with no package shows that folder's path only while **Developer mode** is on (**Settings > Online
+and developer options**); the import works either way.
+A copy over USB (MTP) cannot: Android gives such folders to another user, and the app may not read them. When they are
+in the way of an exported file, the app renames them to `<name>-unusable-<tag>` in the same place; delete those from
+the PC. Do not copy the PC's own
 `packages/<disc-id>/` folder: that package is built for the PC, not for the app.
 
 - `packages/<disc-id>/`, including the completion manifest and the modules it lists.
@@ -580,7 +582,7 @@ python tools/nk_cli.py build-package <disc-id> --target android --android-apk <N
 ```
 
 The package goes to `exports/android/<disc-id>/` in the PC's Nakagawa data folder, which holds
-the two folders above and nothing else: copy both into `files/package-import/`. The PC's own
+the two folders above and the exported file. The PC's own
 package for the disc (`packages/<disc-id>/`) is left as it is, and a build for the PC later keeps
 the export's cache entry, so building again for either is not a full rebuild.
 
@@ -659,7 +661,8 @@ python -m unittest -v tools.test_android_build.AndroidPackageExportRouteTests
 Without the APK or the NDK it reports `NOT_RUN` as a skip. Hosted CI's Android launcher build runs it on the APK
 it builds, with `NK_ANDROID_EXPORT_REQUIRED=1`, which makes a missing APK or NDK a failure.
 
-For the default app ID on the primary Android user, a PC with USB debugging can run:
+For the default app ID on the primary Android user, a PC with USB debugging can run this, as long as no
+exported file was ever chosen in the app: after that, only the app can write in its inbox:
 
 ```bash
 inbox=/sdcard/Android/data/io.github.jstar269.nakagawa/files/package-import
@@ -721,6 +724,10 @@ not confirm" notice, which offers nothing.
     play, it takes the offer away until the new check finishes;
   - the installed build's completion record is missing or is not a valid list of files, so the two builds
     cannot be compared.
+
+**Import and play** and **Replace and play** both ask **Add this game build?** first, with **Cancel** in focus. Only
+the launch that follows **Add** installs a build from the inbox (`player_app_add_build_answer`); any other launch
+leaves the inbox alone, and **PLAY** of an installed build does not ask.
 
 **Replace and play** ([#4498](https://github.com/Jstar269/nakagawa-recomp/issues/4498)) starts a launch that
 first does what Import does: it copies the inbox build's listed files into private staging and checks them

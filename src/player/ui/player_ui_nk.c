@@ -417,6 +417,12 @@ struct PlayerUiNk {
     /* STOP GAME asks first: the title page the question was asked from. */
     bool stop_focus_pending;
     bool leave_focus_pending;   /* the library's Back question (PLAYER_UI_ROUTE_LEAVE) */
+    /* "Add this game build?" (PLAYER_UI_ROUTE_ADD_BUILD) is open; Back closing it is Cancel, as
+       is a press that began and ended beside its card. */
+    bool add_build_pushed;
+    bool add_build_focus_pending;
+    bool pointer_down;
+    bool add_build_press_beside;
     /* The older-build prompt or launch reminder (PLAYER_UI_ROUTE_REBUILD) is
        open; Back closing it answers with the second choice. */
     bool rebuild_pushed;
@@ -2073,6 +2079,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         }
         model.update_error_title = update->error.title;
         model.update_error_message = update->error.message;
+        model.update_distrusted = nk_update_error_distrusts_release(update->error.code);
     }
     if (model.page == PLAYER_UI_SETTINGS_PAGE_PROBLEM_REPORT) {
         const PlayerReportState *report = &app->report;
@@ -4125,6 +4132,25 @@ bool player_ui_nk_take_secret(PlayerUiNk *player, const SDL_Event *event) {
     }
 }
 
+/* A tap or click beside the card of "Add this game build?" closes it, as Back does. The press
+   that opened the question began before it, so it never counts. */
+static void player_ui_add_build_pointer(PlayerUiNk *player, const NkUiEvent *event) {
+    const bool pressed = event->down && !player->pointer_down;
+    const bool released = !event->down && player->pointer_down;
+    player->pointer_down = event->down;
+    if (nk_ui_router_current(player->router) != PLAYER_UI_ROUTE_ADD_BUILD) {
+        player->add_build_press_beside = false;
+        return;
+    }
+    if (pressed) {
+        player->add_build_press_beside = player_ui_beside_flow_card(player->ui, event->x, event->y);
+    } else if (released && player->add_build_press_beside) {
+        player->add_build_press_beside = false;
+        if (player_ui_beside_flow_card(player->ui, event->x, event->y))
+            (void)nk_ui_router_pop(player->router);
+    }
+}
+
 bool player_ui_nk_handle_event(PlayerUiNk *player, const SDL_Event *event) {
     NkUiEvent translated[8];
     size_t count;
@@ -4201,6 +4227,7 @@ bool player_ui_nk_handle_event(PlayerUiNk *player, const SDL_Event *event) {
                 (void)nk_ui_router_handle_event(player->router, &translated[i]);
             }
         } else {
+            if (translated[i].type == NK_UI_EV_POINTER) player_ui_add_build_pointer(player, &translated[i]);
             nk_ui_push_event(player->ui, &translated[i]);
         }
     }
@@ -4227,6 +4254,8 @@ static void player_ui_push_system_back(const PlayerUiNk *player) {
 void player_ui_nk_note_window_focus(PlayerUiNk *player, bool focused) {
     if (player == NULL) return;
     player->window_unfocused = !focused;
+    /* Someone who comes back to "Add this game build?" starts at Cancel again. */
+    if (!focused && player->add_build_pushed) player->add_build_focus_pending = true;
 }
 
 /* Sounds follow the setting, and stay closed while a game starts or runs so its own
@@ -4703,6 +4732,10 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
 static NkInboxCopy player_ui_inbox_copy(const PlayerUiNk *player, const GameRecord *game,
                                         bool import_ready) {
     if (import_ready) return NK_INBOX_READY;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    /* The regression run's Android page: its stand-in import folder is empty. */
+    if (getenv("NK_UI_TEST_ANDROID_TITLE")) return NK_INBOX_EMPTY;
+#endif
     if (!nk_platform_android_package_inbox()) return NK_INBOX_UNAVAILABLE;
     if (!player->inbox_check.checked_this_visit ||
         !player_android_inbox_same_game(&player->inbox_check.game, game))
@@ -5775,6 +5808,38 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player->rebuild_pushed = false;
             route = nk_ui_router_current(player->router);
         }
+        /* The question about a build from the inbox follows player_state the same way; closing it
+           without a button is Cancel. */
+        const bool add_build = player_app_add_build_asked(app);
+        if (player->add_build_pushed && route != PLAYER_UI_ROUTE_ADD_BUILD) {
+            player->add_build_pushed = false;
+            if (add_build) {
+                rebuild_answer.kind = PLAYER_UI_ACTION_ADD_BUILD;
+                rebuild_answer.choice_index = 0;
+            }
+        } else if (add_build && (route == PLAYER_UI_ROUTE_LIBRARY || route == PLAYER_UI_ROUTE_TITLE)) {
+            nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
+            if (nk_ui_router_push(player->router, PLAYER_UI_ROUTE_ADD_BUILD)) {
+                player->add_build_pushed = true;
+                player->add_build_focus_pending = true;
+                player->add_build_press_beside = false;
+                route = PLAYER_UI_ROUTE_ADD_BUILD;
+            }
+        } else if (!add_build && route == PLAYER_UI_ROUTE_ADD_BUILD) {
+            (void)nk_ui_router_pop(player->router);
+            player->add_build_pushed = false;
+            route = nk_ui_router_current(player->router);
+        }
+    } else if (player->add_build_pushed) {
+        /* A card or another view over the question is Cancel, however it got there: the question
+           does not come back with it, nor with the focus it had. */
+        if (route == PLAYER_UI_ROUTE_ADD_BUILD) (void)nk_ui_router_pop(player->router);
+        player->add_build_pushed = false;
+        if (app->add_build_ask.visible) {
+            rebuild_answer.kind = PLAYER_UI_ACTION_ADD_BUILD;
+            rebuild_answer.choice_index = 0;
+        }
+        route = nk_ui_router_current(player->router);
     }
     if (route != PLAYER_UI_ROUTE_TITLE || player_ui_nk_flow_view(app->active_view)) {
         player->ace_offer_disc[0] = '\0';
@@ -6168,6 +6233,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             const GameRecord *game = &app->games[index];
             memset(&model, 0, sizeof(model));
             model.host = nk_platform_host_kind();
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+            if (getenv("NK_UI_TEST_ANDROID_TITLE")) model.host = NK_HOST_ANDROID;
+#endif
             const bool can_build = title_page_can_build_here(model.host);
             model.build_unavailable = !can_build;
             /* The page plays this game's own startup clip (player_ui_snd0.h). */
@@ -6191,9 +6259,6 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player->titles[index].can_build_for_android =
                 player_app_can_build_for_android(app, index);
             player_ui_title_art(player, app, (size_t)index, true);
-#ifdef NK_PLAYER_UI_REGRESSION_TEST
-            if (getenv("NK_UI_TEST_ANDROID_TITLE")) model.host = NK_HOST_ANDROID;
-#endif
             model.title = &player->titles[index];
             {
                 const PlayerUiCompatibilityRecord *record = player_ui_compatibility_record(game);
@@ -6206,11 +6271,26 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 model.inbox_folder = nk_platform_android_package_inbox();
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
             /* A PC has no inbox: the regression run's Android page gets a stand-in path, so the
-               page's inbox line and its Choose exported file can be looked at. */
+               page's inbox folder and its Choose exported file can be looked at. */
             if (model.host == NK_HOST_ANDROID && !model.inbox_folder &&
+                player_app_cached_runtime_package_status(app, game) == NK_RUNTIME_PACKAGE_MISSING &&
                 model.title->package_state == PLAYER_UI_PACKAGE_MISSING)
                 model.inbox_folder = "Android/data/test/files/package-import";
 #endif
+            model.inbox_folder_shown = app->settings.developer_mode;
+            /* A game with a package keeps the button, or a newer build could never come in
+               (#5524): the file goes to the inbox, whose notice then offers Replace and play. */
+            {
+                const char *inbox = nk_platform_android_package_inbox();
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+                if (model.host == NK_HOST_ANDROID && !inbox) inbox = "Android/data/test/files/package-import";
+#endif
+                model.android_file_offered =
+                    model.inbox_folder != NULL ||
+                    (inbox != NULL &&
+                     model.title->package_state != PLAYER_UI_PACKAGE_CHECKING &&
+                     player_app_android_file_can_replace(app, index));
+            }
             {
                 /* The exported file being added for this game: one line with its percent. */
                 static char working[96];
@@ -6234,8 +6314,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 model.android_inbox_state = inbox_notice.state;
                 model.android_inbox_plays = inbox_notice.plays;
                 model.android_inbox_reason = inbox_notice.reason;
-                /* Not while a game runs or starts: the launch would be dropped. */
-                if (player_app_can_replace_and_play(app, index))
+                /* Not while a game runs or starts: the launch would be dropped. Not while a file
+                   is being added for this game: it takes the place of the build shown here. */
+                if (player_app_can_replace_and_play(app, index) && model.android_file_working == NULL)
                     model.android_inbox_replace = inbox_notice.replace;
             }
             model.title_index = (size_t)index;
@@ -6600,6 +6681,22 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         if (action.kind != PLAYER_UI_ACTION_NONE) {
             if (action.kind != PLAYER_UI_ACTION_BACK && out_action != NULL) *out_action = action;
             (void)nk_ui_router_pop(player->router);
+            action.kind = PLAYER_UI_ACTION_NONE;
+        }
+    } else if (route == PLAYER_UI_ROUTE_ADD_BUILD) {
+        PlayerUiAddBuildModel model;
+        if (player->add_build_focus_pending) {
+            nk_ui_focus(player->ui, PLAYER_UI_ID_ADD_BUILD_CANCEL);
+            player->add_build_focus_pending = false;
+        }
+        memset(&model, 0, sizeof(model));
+        model.logical_width = scale.logical_w;
+        model.logical_height = scale.logical_h;
+        action = player_ui_screen_add_build(player->ui, &model);
+        if (action.kind == PLAYER_UI_ACTION_ADD_BUILD) {
+            if (out_action != NULL) *out_action = action;
+            (void)nk_ui_router_pop(player->router);
+            player->add_build_pushed = false;
             action.kind = PLAYER_UI_ACTION_NONE;
         }
     } else if (route == PLAYER_UI_ROUTE_REMOVE) {

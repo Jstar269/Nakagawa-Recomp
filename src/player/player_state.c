@@ -788,6 +788,8 @@ void player_app_sync_library(PlayerApp *app) {
     }
     if (app->outdated.reminder_visible && !player_app_rebuild_reminder_visible(app))
         app->outdated.reminder_visible = false;
+    if (app->add_build_ask.visible && player_app_resolve_game(app, &app->add_build_ask.game) < 0)
+        app->add_build_ask.visible = false;
     /* Each title's package variant follows its enhancement setting before any
        check or launch reads the entries. */
     player_app_refresh_title_enhancements(app);
@@ -6417,10 +6419,18 @@ static void player_app_note_cancel(PlayerApp *app, const char *text) {
     app->cancel_notice_visible = app->cancel_notice[0] && app->active_view == VIEW_LIBRARY;
 }
 
+/* The library, also right after a disc was added; a game's page is one of its routes. */
+static bool player_view_shows_library(PlayerView view) {
+    return view == VIEW_LIBRARY || view == PLAYER_VIEW_READY_LIBRARY;
+}
+
 void player_app_set_view(PlayerApp *app, PlayerView view) {
     if (!app) return;
     if (app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY && app->request_launch)
         player_app_discard_launch_request(app);
+    /* The question belongs to the library and a game's page; a card over them ends it. */
+    if (player_view_shows_library(app->active_view) && !player_view_shows_library(view))
+        app->add_build_ask.visible = false;
     if (app->active_view != view) {
         app->content_flow_serial++;
         app->asking_cancel = false;
@@ -6714,6 +6724,7 @@ void player_app_set_error(PlayerApp *app, const char *code, const char *title, c
     app->last_error.launch_package[0] = '\0';
     app->last_error.launch_runtime_source[0] = '\0';
     app->last_error.leave_out_saves[0] = '\0';
+    app->add_build_ask.visible = false; /* a card over the question ends it */
     app->active_view = VIEW_ERROR;
     player_dev_log_add(app, "error", "%s: %s", app->last_error.error_code,
                        app->last_error.title);
@@ -8402,8 +8413,10 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
     const bool have_key = player_disc_id_key(game->disc_id, game_key);
     const bool without_pack = have_key && app->launch_without_pack[0] &&
                               strcmp(app->launch_without_pack, game_key) == 0;
-    /* "Replace and play" (#4498) also covers this launch only. */
-    work->replace_android_package = have_key && app->launch_replace_package[0] &&
+    /* So does Add in the question about the inbox's build; "Replace and play" (#4498) needs it. */
+    work->add_android_package = have_key && app->launch_add_build[0] &&
+                                strcmp(app->launch_add_build, game_key) == 0;
+    work->replace_android_package = work->add_android_package && app->launch_replace_package[0] &&
                                     strcmp(app->launch_replace_package, game_key) == 0;
     /* "Start without these saves" also covers this launch only. */
     if (have_key && app->launch_leave_out_key[0] &&
@@ -8568,6 +8581,8 @@ static const char *player_android_package_inbox(const char *root, const GameReco
     return nk_title_manifest_inbox_ready(inbox, disc) ? inbox : NULL;
 }
 
+static void player_app_queue_launch(PlayerApp *app, int game_index);
+
 bool player_app_android_package_available(const PlayerApp *app, const GameRecord *game) {
     char root[NK_MAX_PATH];
     return nk_platform_android_package_inbox() && app && !app->build_session.is_building &&
@@ -8575,20 +8590,78 @@ bool player_app_android_package_available(const PlayerApp *app, const GameRecord
            player_android_package_inbox(root, game) != NULL;
 }
 
-bool player_app_can_replace_and_play(const PlayerApp *app, int index) {
-    return app && index >= 0 && index < app->game_count && player_android_inbox_folder() &&
+static bool player_app_android_package_idle(const PlayerApp *app, int index) {
+    return app && index >= 0 && index < app->game_count &&
            !app->is_game_running && !app->launch_pending &&
            !player_app_game_build_running(app, &app->games[index]);
+}
+
+bool player_app_can_replace_and_play(const PlayerApp *app, int index) {
+    return player_app_android_package_idle(app, index) && player_android_inbox_folder();
+}
+
+/* A game whose package the user copies over: not a demo or an enhancement's entry, and its
+   disc image is a file. */
+static bool player_game_takes_android_package(const GameRecord *game) {
+    return game && !game->is_sample && !player_game_is_showcase(game) &&
+           !game->is_showcase_package && game->iso_path[0] && !game->enhancement_package_id[0] &&
+           !nk_platform_path_is_device(game->iso_path);
+}
+
+bool player_app_android_file_can_replace(const PlayerApp *app, int index) {
+    return player_app_android_package_idle(app, index) && !app->android_file.busy &&
+           player_game_takes_android_package(&app->games[index]);
 }
 
 bool player_app_request_replace_and_play(PlayerApp *app, int index) {
     char key[PLAYER_DISC_ID_KEY_LEN];
     if (!player_app_can_replace_and_play(app, index) ||
         !player_disc_id_key(app->games[index].disc_id, key)) return false;
-    /* Armed after the request, which clears what an earlier one armed. */
-    player_app_request_launch(app, index);
-    memcpy(app->launch_replace_package, key, sizeof(app->launch_replace_package));
+    player_app_ask_add_build(app, index, true);
     return true;
+}
+
+void player_app_ask_add_build(PlayerApp *app, int index, bool replace) {
+    if (!app || index < 0 || index >= app->game_count) return;
+    player_app_discard_launch_request(app);
+    app->add_build_ask.game = player_game_identity(&app->games[index]);
+    app->add_build_ask.replace = replace;
+    app->add_build_ask.visible = true;
+}
+
+bool player_app_add_build_ask_first(PlayerApp *app, int index) {
+    char default_root[NK_MAX_PATH];
+    if (!app || index < 0 || index >= app->game_count) return false;
+    const GameRecord *game = &app->games[index];
+    /* The root the launch itself reads (player_launch_work_run). */
+    const char *root = player_package_root(app, game);
+    if (!root && nk_platform_get_app_data_dir(default_root, sizeof(default_root))) root = default_root;
+    if (!player_android_package_inbox(root, game)) return false;
+    player_app_ask_add_build(app, index, false);
+    return true;
+}
+
+bool player_app_add_build_asked(const PlayerApp *app) {
+    return app && app->add_build_ask.visible && player_view_shows_library(app->active_view) &&
+           player_app_resolve_game(app, &app->add_build_ask.game) >= 0;
+}
+
+void player_app_add_build_answer(PlayerApp *app, bool add) {
+    char key[PLAYER_DISC_ID_KEY_LEN];
+    if (!app || !app->add_build_ask.visible) return;
+    const bool replace = app->add_build_ask.replace;
+    const int index = player_app_resolve_game(app, &app->add_build_ask.game);
+    app->add_build_ask.visible = false;
+    if (!add || index < 0 || !player_disc_id_key(app->games[index].disc_id, key)) return;
+    if (!replace || player_app_can_replace_and_play(app, index)) player_app_queue_launch(app, index);
+    if (!app->request_launch) {
+        player_dev_log_add(app, "launch", "%s: its build was not added: a game or a build runs",
+                           app->games[index].disc_id);
+        return;
+    }
+    /* Armed after the request, which clears what an earlier one armed. */
+    memcpy(app->launch_add_build, key, sizeof(app->launch_add_build));
+    if (replace) memcpy(app->launch_replace_package, key, sizeof(app->launch_replace_package));
 }
 
 /* THE RULE for the inbox notice (#4498). The page offers Replace and play only when every
@@ -8607,9 +8680,7 @@ NkAndroidInboxComparison player_android_package_recheck(
     bool (*cancel)(void *user), void (*rechecking)(void *user), void *cancel_user,
     const NkAndroidInboxReport *previous, NkAndroidInboxReport *out) {
     memset(out, 0, sizeof(*out));
-    if (!inbox || !root || !game || game->is_sample || player_game_is_showcase(game) ||
-        game->is_showcase_package || !game->iso_path[0] || game->enhancement_package_id[0] ||
-        nk_platform_path_is_device(game->iso_path)) return NK_ANDROID_INBOX_NONE;
+    if (!inbox || !root || !player_game_takes_android_package(game)) return NK_ANDROID_INBOX_NONE;
     NkAndroidInboxComparison result = nk_title_manifest_compare_android_package(
         inbox, root, game->disc_id, game->title_id, game->is_experimental,
         game->selected_executable, game->disc_version, game->iso_path, SR_CPUSTATE_ABI_VERSION,
@@ -8728,7 +8799,9 @@ void player_launch_work_run(PlayerLaunchWork *work) {
                                                  sizeof(work->package_error));
         }
     }
-    const char *inbox = player_android_package_inbox(package_root, game);
+    /* Only a launch the user said Add to takes a build from the inbox. */
+    const char *inbox = work->add_android_package
+        ? player_android_package_inbox(package_root, game) : NULL;
     if (inbox) {
         if (!nk_launch_import_android_package(
                 inbox, package_root, game, work->package_error, sizeof(work->package_error))) {
@@ -9390,6 +9463,7 @@ void player_app_discard_launch_request(PlayerApp *app) {
     app->request_launch = false;
     app->launch_without_pack[0] = '\0';
     app->launch_replace_package[0] = '\0';
+    app->launch_add_build[0] = '\0';
     app->launch_leave_out_key[0] = '\0';
     app->launch_leave_out_saves[0] = '\0';
     app->launch_leave_out_unreadable = false;
@@ -9410,7 +9484,16 @@ int player_app_take_launch_request(PlayerApp *app, bool launch_job_outstanding) 
 
 void player_app_request_launch(PlayerApp *app, int game_index) {
     if (!app) return;
-    /* Only a refusal card arms choices, after it has queued its own retry. */
+    player_app_discard_launch_request(app);
+    app->add_build_ask.visible = false;
+    if (game_index < 0 || game_index >= app->game_count) return;
+    if (!player_app_game_build_running(app, &app->games[game_index]) &&
+        player_app_add_build_ask_first(app, game_index)) return;
+    player_app_queue_launch(app, game_index);
+}
+
+static void player_app_queue_launch(PlayerApp *app, int game_index) {
+    /* Only a refusal card and the question about a build arm choices, after this request. */
     player_app_discard_launch_request(app);
     if (game_index < 0 || game_index >= app->game_count) return;
     /* A package that is being rebuilt is about to be replaced: its game waits
@@ -15583,7 +15666,11 @@ void player_app_android_file_progress(PlayerApp *app, int percent) {
 void player_app_android_file_end(PlayerApp *app, bool unpacked) {
     app->android_file.busy = false;
     app->android_file.percent = -1;
-    if (unpacked) ++app->android_file.finished_serial;
+    if (unpacked) {
+        ++app->android_file.finished_serial;
+        /* The question was about the build this file replaced in the inbox. */
+        app->add_build_ask.visible = false;
+    }
 }
 
 /* The copy's callbacks get this, which forwards to the job's. */
@@ -15787,6 +15874,22 @@ void player_app_wizard_refuse(PlayerApp *app, const char *code, const char *mess
     /* The code alone: the sentence can name the file's folder. */
     player_dev_log_add(app, "setup", "%s: the Setup wizard refused the picked file",
                        code && code[0] ? code : "ERROR_UNKNOWN");
+}
+
+bool player_app_refuse_missing_file(PlayerApp *app, const char *path) {
+    char name[64];
+    char message[sizeof(app->wizard.status_message)];
+    if (!app || !nk_platform_path_missing(path)) return false;
+    player_shorten_file_name(player_path_base_name(path), name, sizeof(name));
+    if (!name[0]) return false; /* a path that ends in a separator names no file */
+    snprintf(message, sizeof(message), "%s may have been moved or deleted.", name);
+    if (app->active_view == VIEW_SETUP_WIZARD) {
+        player_app_wizard_refuse(app, "SOURCE_NOT_FOUND", message);
+    } else {
+        player_app_set_pick_again_error(app, "SOURCE_NOT_FOUND", "File not found", message,
+                                        VIEW_LIBRARY);
+    }
+    return true;
 }
 
 void player_app_wizard_reset_extraction(PlayerApp *app) {
@@ -20812,6 +20915,7 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
                 return;
             }
             app->last_error = queue->deferred_start_error;
+            app->add_build_ask.visible = false;
             app->active_view = VIEW_ERROR;
         }
         queue->deferred_start_error.error_code[0] = '\0';

@@ -130,6 +130,10 @@ bool nk_platform_dir_exists(const char *path) {
     return (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
+bool nk_platform_dir_usable(const char *path) {
+    return nk_platform_dir_exists(path);
+}
+
 bool nk_platform_path_missing(const char *path) {
     if (!path || !*path) return false;
     WCHAR wpath[32768];
@@ -902,20 +906,32 @@ bool nk_platform_mkdir_p(const char *dir_path) {
     WCHAR wpath[32768];
     if (!utf8_to_wide(dir_path, wpath, sizeof(wpath) / sizeof(WCHAR))) return false;
 
+    /* The first missing folder that could not be made is why the rest could not. A prefix
+       that is no folder, such as the server of a network path, fails too: a folder found or
+       made below it shows that it was not the cause. */
+    DWORD cause = ERROR_SUCCESS;
     for (WCHAR *p = wpath + 1; *p; p++) {
         if (*p == L'/' || *p == L'\\') {
             WCHAR orig = *p;
             *p = L'\0';
             size_t sublen = wcslen(wpath);
             if (sublen > 2 && wpath[sublen - 1] != L':') {
-                CreateDirectoryW(wpath, NULL);
+                DWORD failed = CreateDirectoryW(wpath, NULL) ? ERROR_SUCCESS : GetLastError();
+                if (failed == ERROR_SUCCESS || failed == ERROR_ALREADY_EXISTS ||
+                    GetFileAttributesW(wpath) != INVALID_FILE_ATTRIBUTES) {
+                    cause = ERROR_SUCCESS;
+                } else if (cause == ERROR_SUCCESS) {
+                    cause = failed;
+                }
             }
             *p = orig;
         }
     }
-    CreateDirectoryW(wpath, NULL);
+    if (!CreateDirectoryW(wpath, NULL) && cause == ERROR_SUCCESS) cause = GetLastError();
     DWORD attrs = GetFileAttributesW(wpath);
-    return (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY));
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) return true;
+    if (cause != ERROR_SUCCESS) SetLastError(cause);
+    return false;
 }
 
 /* RtlAreLongPathsEnabled (Windows 10 1607 and later) is true only when both the
@@ -2868,6 +2884,27 @@ void nk_platform_local_pipe_close(NkLocalPipe *pipe) {
 
 int nk_platform_last_os_error(void) {
     return (int)GetLastError();
+}
+
+void nk_platform_clear_stream_error(void) {
+    errno = 0;
+    (void)_set_doserrno(0);
+}
+
+int nk_platform_last_stream_error(void) {
+    /* The CRT sets only errno for a write that stored nothing. */
+    if (errno == ENOSPC) return ERROR_DISK_FULL;
+    unsigned long os_error = 0;
+    (void)_get_doserrno(&os_error);
+    return (int)os_error;
+}
+
+bool nk_platform_os_error_is_disk_full(int os_error) {
+    return os_error == ERROR_DISK_FULL || os_error == ERROR_HANDLE_DISK_FULL;
+}
+
+bool nk_platform_os_error_is_path_too_long(int os_error) {
+    return os_error == ERROR_FILENAME_EXCED_RANGE;
 }
 
 static bool system_font_file_exists(const char *path) {

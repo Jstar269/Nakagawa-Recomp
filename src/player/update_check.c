@@ -19,6 +19,7 @@
 #include "nk_platform.h"
 #include "nk_shared_helpers.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1004,7 +1005,7 @@ static void download_error(const char *code, const char *message, const char *fo
     } else if (strcmp(code, "PLATFORM_UNSUPPORTED") == 0) {
         (void)unsupported(error);
     } else if (strcmp(code, "DISK_FULL") == 0 || strcmp(code, "DESTINATION_WRITE_FAILED") == 0 ||
-               strcmp(code, "PATH_TOO_LONG") == 0) {
+               strcmp(code, "DISK_WRITE_FAILED") == 0 || strcmp(code, "PATH_TOO_LONG") == 0) {
         snprintf(text, sizeof(text),
                  NK_UI_STR(UPDATE_SAVE_FAILED_BODY), folder);
         set_error(error, "UPDATE_SAVE_FAILED", NK_UI_STR(UPDATE_SAVE_FAILED_TITLE), text);
@@ -1115,6 +1116,18 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
         out_identity->size_bytes = item.size_bytes;
     }
     return true;
+}
+
+bool nk_update_error_distrusts_release(const char *code) {
+    return code && (strcmp(code, "UPDATE_SIGNATURE_INVALID") == 0 ||
+                    strcmp(code, "UPDATE_SIGNATURE_UNKNOWN_KEY") == 0 ||
+                    strcmp(code, "UPDATE_HASH_MISMATCH") == 0);
+}
+
+bool nk_update_error_leaves_checked_download(const char *code) {
+    return code && !nk_update_error_distrusts_release(code) &&
+           strcmp(code, "UPDATE_DOWNLOAD_REMOVED") != 0 &&
+           strcmp(code, "UPDATE_INSTALL_ARCHIVE_UNVERIFIED") != 0;
 }
 
 /* ---- Install -------------------------------------------------------------------- */
@@ -1619,10 +1632,75 @@ bool nk_update_unpack_argv(const char *tar_path, const char *archive, const char
     return written >= 0 && written < (int)archive_arg_size;
 }
 
+#if defined(UPDATE_INSTALL_WINDOWS) || defined(UPDATE_INSTALL_LINUX)
+/* Why the downloaded file was not unpacked. */
+typedef enum {
+    ARCHIVE_UNREADABLE,   /* it could not be read, or there is nothing to compare it with */
+    ARCHIVE_MISSING,
+    ARCHIVE_CHANGED       /* not the file the download was verified as */
+} ArchiveProblem;
+
+static void refuse_archive(const char *path, ArchiveProblem problem, NkUpdateError *error) {
+    if (problem == ARCHIVE_CHANGED) {
+        set_error(error, "UPDATE_HASH_MISMATCH", NK_UI_STR(UPDATE_HASH_MISMATCH_TITLE),
+                  nk_remove_utf8(path) == 0 ? NK_UI_STR(UPDATE_HASH_MISMATCH_BODY)
+                                            : NK_UI_STR(UPDATE_SIGNATURE_INVALID_BODY));
+    } else if (problem == ARCHIVE_MISSING) {
+        set_error(error, "UPDATE_DOWNLOAD_REMOVED", NK_UI_STR(UPDATE_DOWNLOAD_REMOVED_TITLE),
+                  UPDATE_INSTALL_TEXT(UPDATE_DOWNLOAD_REMOVED_BODY,
+                                      UPDATE_DOWNLOAD_REMOVED_ELSEWHERE_BODY));
+    } else {
+        set_error(error, "UPDATE_INSTALL_ARCHIVE_UNVERIFIED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED),
+                  UPDATE_INSTALL_TEXT(UPDATE_DOWNLOAD_FAILED_BODY,
+                                      UPDATE_INSTALL_ARCHIVE_UNVERIFIED_BODY));
+    }
+}
+#endif
+
+#if defined(UPDATE_INSTALL_WINDOWS)
+/* The downloaded ZIP, opened so that no other program can change or replace it while it is
+   open, when it is still the file the download was verified as; else NULL and why. */
+static FILE *open_verified_archive(const char *path, const NkUpdateArchiveIdentity *identity,
+                                   ArchiveProblem *problem) {
+    NkSha256 hash;
+    unsigned char buffer[16 * 1024];
+    unsigned char digest[32];
+    char hex[65];
+    size_t count;
+    bool shared = false;
+    FILE *zip;
+
+    *problem = ARCHIVE_UNREADABLE;
+    if (!identity || identity->sha256[64] != '\0' || !hex_span(identity->sha256, 64)) return NULL;
+    zip = nk_platform_open_read_deny_writes(path, &shared);
+    if (!zip) {
+        if (errno == ENOENT) *problem = ARCHIVE_MISSING;
+        return NULL;
+    }
+    if (!shared) {
+        nk_sha256_init(&hash);
+        while ((count = fread(buffer, 1, sizeof(buffer), zip)) > 0) {
+            nk_sha256_update(&hash, buffer, count);
+        }
+        nk_sha256_finish(&hash, digest);
+        for (size_t i = 0; i < sizeof(digest); i++) {
+            snprintf(hex + i * 2, 3, "%02x", (unsigned)digest[i]);
+        }
+        if (!ferror(zip)) {
+            if (strcmp(hex, identity->sha256) == 0) return zip;
+            *problem = ARCHIVE_CHANGED;
+        }
+    }
+    fclose(zip);
+    return NULL;
+}
+#endif
+
 #if defined(UPDATE_INSTALL_LINUX)
 /* Check the immutable snapshot, then pass that same file to tar. Keeping the original
    download open alone would still allow writes to its inode after verification. */
-static FILE *verified_archive_snapshot(const char *path, const NkUpdateArchiveIdentity *identity) {
+static FILE *open_verified_archive(const char *path, const NkUpdateArchiveIdentity *identity,
+                                   ArchiveProblem *problem) {
     FILE *source = NULL;
     FILE *snapshot = NULL;
     unsigned char buffer[65536];
@@ -1635,13 +1713,17 @@ static FILE *verified_archive_snapshot(const char *path, const NkUpdateArchiveId
     int fd;
     bool verified = false;
 
+    *problem = ARCHIVE_UNREADABLE;
     if (!identity || !identity->size_bytes || identity->sha256[64] != '\0' ||
         !hex_span(identity->sha256, 64)) return NULL;
     fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) return NULL;
-    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0 &&
-        (uint64_t)st.st_size == identity->size_bytes) {
-        source = fdopen(fd, "rb");
+    if (fd < 0) {
+        if (errno == ENOENT) *problem = ARCHIVE_MISSING;
+        return NULL;
+    }
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0) {
+        if ((uint64_t)st.st_size == identity->size_bytes) source = fdopen(fd, "rb");
+        else *problem = ARCHIVE_CHANGED;
     }
     if (!source) {
         close(fd);
@@ -1657,10 +1739,17 @@ static FILE *verified_archive_snapshot(const char *path, const NkUpdateArchiveId
     /* The checked transfer size bounds the copy, even if the source grows while open. */
     for (remaining = identity->size_bytes; remaining > 0; remaining -= count) {
         count = remaining < sizeof(buffer) ? (size_t)remaining : sizeof(buffer);
-        if (fread(buffer, 1, count, source) != count ||
-            fwrite(buffer, 1, count, snapshot) != count) goto done;
+        if (fread(buffer, 1, count, source) != count) {
+            if (feof(source)) *problem = ARCHIVE_CHANGED;   /* shorter than it was */
+            goto done;
+        }
+        if (fwrite(buffer, 1, count, snapshot) != count) goto done;
     }
-    if (fgetc(source) != EOF || ferror(source) || fflush(snapshot) != 0 ||
+    if (fgetc(source) != EOF) {
+        *problem = ARCHIVE_CHANGED;   /* longer than it was */
+        goto done;
+    }
+    if (ferror(source) || fflush(snapshot) != 0 ||
         fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK) != 0 ||
         fseek(snapshot, 0, SEEK_SET) != 0) goto done;
 
@@ -1674,6 +1763,7 @@ static FILE *verified_archive_snapshot(const char *path, const NkUpdateArchiveId
         snprintf(hex + i * 2, 3, "%02x", (unsigned)digest[i]);
     }
     verified = strcmp(hex, identity->sha256) == 0;
+    if (!verified) *problem = ARCHIVE_CHANGED;
 
 done:
     fclose(source);
@@ -1685,9 +1775,6 @@ done:
 bool nk_update_install(const char *zip_path, const char *target_dir, const char *log_path,
                        const NkUpdateArchiveIdentity *identity, NkUpdateError *error) {
     clear_error(error);
-#if !defined(UPDATE_INSTALL_LINUX)
-    (void)identity;
-#endif
 #if defined(UPDATE_INSTALL_WINDOWS) || defined(UPDATE_INSTALL_LINUX)
     char staging[NK_MAX_PATH];
     char staging_mark[NK_MAX_PATH];
@@ -1707,9 +1794,10 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
     bool too_long = false;
     bool listed;
     int exit_code;
+    FILE *verified;
+    ArchiveProblem problem;
 #if defined(UPDATE_INSTALL_LINUX)
     static const char *const unpack_environment[] = { "PATH=/usr/bin:/bin", NULL };
-    FILE *snapshot;
     char top[NK_MAX_PATH];
     size_t target_end = target_dir ? trimmed_length(target_dir) : 0u;
     size_t top_start = target_dir ? last_component(target_dir, target_end) : 0u;
@@ -1749,18 +1837,17 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
                                       UPDATE_UNPACK_UNAVAILABLE_BODY_LINUX));
         return false;
     }
-    memset(&process, 0, sizeof(process));
-#if defined(UPDATE_INSTALL_LINUX)
-    snapshot = verified_archive_snapshot(zip_path, identity);
-    if (!snapshot) {
+    verified = open_verified_archive(zip_path, identity, &problem);
+    if (!verified) {
         (void)remove_staging(staging);
-        set_error(error, "UPDATE_INSTALL_ARCHIVE_UNVERIFIED", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED),
-                  NK_UI_STR(UPDATE_INSTALL_ARCHIVE_UNVERIFIED_BODY));
+        refuse_archive(zip_path, problem, error);
         return false;
     }
+    memset(&process, 0, sizeof(process));
+#if defined(UPDATE_INSTALL_LINUX)
     spawned = nk_platform_spawn_tool_with_input(tar_exe, unpack_argv, unpack_environment,
-                                               fileno(snapshot), log_path, &process);
-    fclose(snapshot);
+                                               fileno(verified), log_path, &process);
+    fclose(verified);
 #else
     spawned = nk_platform_spawn_tool(tar_exe, unpack_argv, NULL, NULL, log_path, &process);
 #endif
@@ -1768,6 +1855,7 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
         (void)remove_staging(staging);
 #if defined(UPDATE_INSTALL_WINDOWS)
         NkSpawnBlockReport block;
+        fclose(verified);
         if (nk_launch_describe_spawn_block(process.spawn_error,
                                            NK_UI_STR(UPDATE_ARCHIVE_TOOL_NAME),
                                            NK_UI_STR(UPDATE_ARCHIVE_TOOL_SHORT_NAME), tar_exe, &block)) {
@@ -1782,6 +1870,9 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
     }
     exit_code = nk_platform_wait_process(&process, -1);
     nk_platform_close_process(&process);
+#if defined(UPDATE_INSTALL_WINDOWS)
+    fclose(verified);   /* held until tar.exe has read it */
+#endif
     if (exit_code != 0) {
         (void)remove_staging(staging);
         /* The tool's output went to log_path only when there was one (#5216): with no log
@@ -1896,6 +1987,7 @@ bool nk_update_install(const char *zip_path, const char *target_dir, const char 
     (void)zip_path;
     (void)target_dir;
     (void)log_path;
+    (void)identity;
     set_error(error, "UPDATE_PLATFORM_UNSUPPORTED", NK_UI_STR(UPDATE_TITLE_NOT_AVAILABLE),
               NK_UI_STR(UPDATE_INSTALL_UNSUPPORTED_BODY));
     return false;

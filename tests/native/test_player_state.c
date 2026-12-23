@@ -4928,6 +4928,19 @@ static void test_platform_seam_answers_for_this_host(void) {
                  nk_platform_process_id());
         assert(nk_rename_utf8(missing, SR_SELFTEST_BUILD_ROOT "/platform-seam-target") != 0);
         assert(nk_platform_last_os_error() != 0);
+
+        /* So does a failed C stream call, and neither is a full disk or a long path. */
+        char reason[160];
+        nk_platform_clear_stream_error();
+        assert(nk_platform_last_stream_error() == 0);
+        assert(nk_fopen_utf8(missing, "rb") == NULL);
+        int stream_error = nk_platform_last_stream_error();
+        assert(stream_error != 0);
+        assert(nk_platform_describe_os_error(stream_error, reason, sizeof(reason)));
+        assert(!nk_platform_os_error_is_disk_full(stream_error));
+        assert(!nk_platform_os_error_is_path_too_long(stream_error));
+        assert(!nk_platform_os_error_is_disk_full(0));
+        assert(!nk_platform_os_error_is_path_too_long(0));
     }
 
     /* A system font, when the backend finds one, is a file that opens. */
@@ -5211,7 +5224,7 @@ static void test_launch_failure_cards_lead_with_a_sentence(void) {
     assert(app != NULL && work != NULL);
     nk_library_init(&app->library);
     assert(strcmp(player_package_not_ready_text(NK_HOST_ANDROID),
-                  "Check that the exported file or both folders copied over, then try importing again.") == 0);
+                  "Choose the game's .nkandroid file again, then try importing.") == 0);
     assert(strcmp(player_package_not_ready_text(NK_HOST_WINDOWS),
                   "This game isn't ready to start yet. Build or repair its game files, then try again.") == 0);
     work->game_index = -1;
@@ -8354,6 +8367,138 @@ static int android_staging_left(const char *destination) {
     return count;
 }
 
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+/* A folder is unusable while it holds this file, which stands for one another user owns. */
+static bool android_folder_usable(const char *path) {
+    char mark[NK_MAX_PATH * 3];
+    assert(snprintf(mark, sizeof(mark), "%s/not-ours.txt", path) < (int)sizeof(mark));
+    return !nk_platform_file_exists(mark);
+}
+
+typedef struct { const char *prefix; int found; char name[128]; } AndroidAside;
+static bool android_aside_entry(const char *name, bool is_dir, void *ctx) {
+    AndroidAside *aside = ctx;
+    if (is_dir && strncmp(name, aside->prefix, strlen(aside->prefix)) == 0) {
+        aside->found++;
+        snprintf(aside->name, sizeof(aside->name), "%s", name);
+    }
+    return true;
+}
+
+/* #5535: folders copied over USB belong to another Android user. An exported file gets past them:
+   the inbox, its two folders, or this disc's folder in one of them, whichever the app may not use,
+   keeps its content under another name in the same place. A folder the app can use stays, with
+   the build of another game that waits in it. When the rename fails, the message says what to
+   delete, not that the space ran out, and nothing is added.
+   Failing before: the file was refused with "Check its free space." until the folders were gone. */
+static void test_android_exported_file_gets_past_unusable_folders(void) {
+    char root[NK_MAX_PATH], parent[NK_MAX_PATH], inbox[NK_MAX_PATH], file[NK_MAX_PATH], error[256];
+    char path[NK_MAX_PATH * 3], other[NK_MAX_PATH * 2], before[65], after[65];
+    size_t size;
+    assert(nk_platform_get_path(NK_PATH_CACHE, root, sizeof(root)));
+    assert(snprintf(parent, sizeof(parent), "%s/usb-files", root) < (int)sizeof(parent));
+    assert(snprintf(inbox, sizeof(inbox), "%s/package-import", parent) < (int)sizeof(inbox));
+    assert(snprintf(file, sizeof(file), "%s/usb.nkandroid", root) < (int)sizeof(file));
+    uint8_t *buf = bundle_test_build(bundle_test_good, sizeof(bundle_test_good) / sizeof(bundle_test_good[0]),
+                                     "TEST00042", &size);
+    write_binary_file(file, buf, size);
+    free(buf);
+    static const struct { const char *folder, *where, *prefix; } cases[] = {
+        {"", "", "package-import-unusable-"},
+        {"packages", "package-import", "packages-unusable-"},
+        {"title-input-identities", "package-import", "title-input-identities-unusable-"},
+        {"packages/TEST00042", "package-import/packages", "TEST00042-unusable-"},
+        {"title-input-identities/TEST00042", "package-import/title-input-identities", "TEST00042-unusable-"},
+    };
+    nk_title_manifest_test_folder_usable = android_folder_usable;
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        for (int blocked = 0; blocked < 2; ++blocked) {
+            assert(nk_platform_remove_tree(parent, NULL));
+            /* Another game's build waits in the inbox where the app can use the folder. */
+            snprintf(other, sizeof(other), "%s/packages/TEST00077", inbox);
+            assert(nk_platform_mkdir_p_private(other));
+            snprintf(path, sizeof(path), "%s/completion-manifest.json", other);
+            write_text_file(path, "{\"other\":1}");
+            snprintf(path, sizeof(path), "%s/%s", inbox, cases[i].folder);
+            assert(nk_platform_mkdir_p_private(path));
+            snprintf(path, sizeof(path), "%s/%s/not-ours.txt", inbox, cases[i].folder);
+            write_text_file(path, "copied over USB");
+            bundle_test_tree_digest(parent, before);
+            nk_title_manifest_test_fail_android_file_step(0);
+            if (blocked) {
+                /* Every step fails from the first on that a run with nothing to rename never has. */
+                bool refused = false;
+                for (unsigned step = 1u; step < 64u && !refused; ++step) {
+                    nk_title_manifest_test_fail_android_file_step(step);
+                    bool ok = nk_title_manifest_unpack_android_file(file, "TEST00042", inbox, error, sizeof(error));
+                    refused = !ok && strcmp(error, NK_UI_EN_ANDROID_FILE_BLOCKED) == 0;
+                    bundle_test_tree_digest(parent, after);
+                    assert(ok || strcmp(before, after) == 0);
+                    if (ok) break;
+                }
+                nk_title_manifest_test_fail_android_file_step(0);
+                if (!refused) fprintf(stderr, "never blocked: %s\n", cases[i].folder);
+                assert(refused && !strstr(error, "space"));
+                continue;
+            }
+            bool ok = nk_title_manifest_unpack_android_file(file, "TEST00042", inbox, error, sizeof(error));
+            if (!ok) fprintf(stderr, "unusable '%s': %s\n", cases[i].folder, error);
+            assert(ok && nk_title_manifest_inbox_ready(inbox, "TEST00042"));
+            AndroidAside aside = {.prefix = cases[i].prefix};
+            snprintf(path, sizeof(path), "%s/%s", parent, cases[i].where);
+            assert(nk_platform_list_dir(path, android_aside_entry, &aside) && aside.found == 1);
+            char kept[NK_MAX_PATH * 4];
+            assert(snprintf(kept, sizeof(kept), "%s/%s/not-ours.txt", path, aside.name) < (int)sizeof(kept));
+            assert(nk_platform_file_exists(kept));
+            /* The other game's build stays, unless its own folder is what the app may not use. */
+            assert(nk_platform_dir_exists(other) == (i >= 2u));
+        }
+    }
+    /* Nothing is renamed when every folder can be used, or when the file is refused. */
+    assert(nk_platform_remove_tree(parent, NULL));
+    assert(nk_title_manifest_unpack_android_file(file, "TEST00042", inbox, error, sizeof(error)));
+    AndroidAside none = {.prefix = "packages-unusable-"};
+    assert(nk_platform_list_dir(inbox, android_aside_entry, &none) && none.found == 0);
+    snprintf(path, sizeof(path), "%s/packages/not-ours.txt", inbox);
+    write_text_file(path, "copied over USB");
+    bundle_test_tree_digest(parent, before);
+    assert(!nk_title_manifest_unpack_android_file(file, "TEST00043", inbox, error, sizeof(error)));
+    bundle_test_tree_digest(parent, after);
+    assert(strcmp(before, after) == 0 && strcmp(error, NK_UI_EN_ANDROID_FILE_OTHER_GAME) == 0);
+    nk_title_manifest_test_folder_usable = NULL;
+#if !defined(_WIN32)
+    /* The real thing: a folder without any permission. Root may use every folder. */
+    if (geteuid() != 0) {
+        assert(nk_platform_remove_tree(parent, NULL));
+        snprintf(path, sizeof(path), "%s/packages", inbox);
+        assert(nk_platform_mkdir_p_private(path) && nk_platform_dir_usable(path) && chmod(path, 0) == 0);
+        assert(!nk_platform_dir_usable(path));
+        assert(nk_title_manifest_unpack_android_file(file, "TEST00042", inbox, error, sizeof(error)));
+        assert(nk_title_manifest_inbox_ready(inbox, "TEST00042"));
+        AndroidAside real = {.prefix = "packages-unusable-"};
+        assert(nk_platform_list_dir(inbox, android_aside_entry, &real) && real.found == 1);
+        snprintf(path, sizeof(path), "%s/%s", inbox, real.name);
+        assert(chmod(path, 0700) == 0);
+        /* A staging folder left behind that cannot be deleted goes aside as well. */
+        snprintf(path, sizeof(path), "%s/.unpack/left/behind", inbox);
+        assert(nk_platform_mkdir_p_private(path));
+        snprintf(path, sizeof(path), "%s/.unpack/left", inbox);
+        assert(chmod(path, 0) == 0);
+        assert(nk_title_manifest_unpack_android_file(file, "TEST00042", inbox, error, sizeof(error)));
+        AndroidAside left = {.prefix = ".unpack-unusable-"};
+        assert(nk_platform_list_dir(inbox, android_aside_entry, &left) && left.found == 1);
+        snprintf(path, sizeof(path), "%s/%s/left", inbox, left.name);
+        assert(chmod(path, 0700) == 0);
+    } else {
+        puts("[PLAYER_STATE_TEST] SKIP: a folder without permissions, because root may use every folder");
+    }
+#endif
+    puts("[PLAYER_STATE_TEST] An exported file gets past folders the app may not use PASS");
+    assert(nk_platform_remove_tree(parent, NULL));
+    assert(nk_remove_utf8(file) == 0);
+}
+#endif
+
 /* #4498: with a build installed, a newer one copied to the inbox is offered as Replace and
    play. Its launch checks the new build first and swaps it in only once that passes; a
    refused build, or a swap that fails, leaves the installed build as it was, and saves are
@@ -8563,6 +8708,7 @@ static void test_android_inbox_replace_and_play(void) {
     /* Armed for this game: a launch of another one replaces nothing. */
     memset(work, 0, sizeof(*work));
     assert(player_app_request_replace_and_play(app, 0));
+    player_app_add_build_answer(app, true);
     assert(player_app_launch_begin(app, 1, work) && !work->replace_android_package);
     player_launch_work_release(work);
     /* A refused replace starts nothing, and its card never says to import again. */
@@ -8573,6 +8719,7 @@ static void test_android_inbox_replace_and_play(void) {
         write_text_file(image, "damaged in the copy");
         memset(work, 0, sizeof(*work));
         assert(player_app_request_replace_and_play(app, 0));
+        player_app_add_build_answer(app, true);
         assert(player_app_launch_begin(app, 0, work));
         player_launch_work_run(work);
         assert(work->failed_step == PLAYER_LAUNCH_STEP_PACKAGE && work->replace_refused &&
@@ -8591,7 +8738,9 @@ static void test_android_inbox_replace_and_play(void) {
         assert(strcmp(now, new_build) == 0);
     }
     memset(work, 0, sizeof(*work));
-    assert(player_app_request_replace_and_play(app, 0) && app->launch_replace_package[0]);
+    assert(player_app_request_replace_and_play(app, 0));
+    player_app_add_build_answer(app, true);
+    assert(app->launch_replace_package[0]);
     assert(player_app_launch_begin(app, 0, work) && work->replace_android_package);
     assert(!app->launch_replace_package[0]); /* this launch only */
     player_launch_work_run(work);
@@ -8654,6 +8803,141 @@ static void assert_android_inbox_build(const char *package, char expected[2][65]
     char now[2][65];
     android_inbox_build(package, now);
     assert(strcmp(now[0], expected[0]) == 0 && strcmp(now[1], expected[1]) == 0);
+}
+
+/* #5524: a build that came in as an exported file is replaced by a newer exported file. The
+   page still offers Choose exported file, the second file takes the first one's place in the
+   inbox, Replace and play is offered and installs it, and the save is untouched.
+   Failing before: the page asked for a file only while no package was installed. */
+static void android_exported_file_put(const char *pc, const char *disc, const char *file,
+                                      const char *inbox) {
+    char error[256];
+    size_t size;
+    uint8_t *buf = bundle_test_pack(pc, disc, &size);
+    write_binary_file(file, buf, size);
+    free(buf);
+    bool unpacked = nk_title_manifest_unpack_android_file(file, disc, inbox, error, sizeof(error));
+    if (!unpacked) fprintf(stderr, "exported file: %s\n", error);
+    assert(unpacked);
+}
+
+static void test_android_exported_file_replaces_an_installed_build(void) {
+    const char *disc = "ULUS99996", *title = "experimental-ulus99996";
+    char root[NK_MAX_PATH], pc[NK_MAX_PATH], inbox[NK_MAX_PATH], destination[NK_MAX_PATH];
+    char iso[NK_MAX_PATH], seed[NK_MAX_PATH], file[NK_MAX_PATH], built[NK_MAX_PATH * 2];
+    char installed[NK_MAX_PATH * 2], save[NK_MAX_PATH * 2], hash[65], media[256], reason[1024];
+    char first[65], second[65], now[65], save_before[65], save_after[65];
+    assert(nk_platform_get_path(NK_PATH_CACHE, root, sizeof(root)));
+    assert(snprintf(pc, sizeof(pc), "%s/exported-pc", root) < (int)sizeof(pc));
+    assert(snprintf(inbox, sizeof(inbox), "%s/exported-inbox", root) < (int)sizeof(inbox));
+    assert(snprintf(destination, sizeof(destination), "%s/exported-library", root) < (int)sizeof(destination));
+    assert(snprintf(iso, sizeof(iso), "%s/exported.iso", root) < (int)sizeof(iso));
+    assert(snprintf(seed, sizeof(seed), "%s/exported.seed", root) < (int)sizeof(seed));
+    assert(snprintf(file, sizeof(file), "%s/exported.nkandroid", root) < (int)sizeof(file));
+    android_inbox_library(root, "exported");
+    assert(nk_platform_remove_tree(inbox, NULL));
+    unsigned char arm64_elf[64] = {0x7f, 'E', 'L', 'F', 2, 1, 1};
+    arm64_elf[16] = 3;
+    arm64_elf[18] = 183;
+    write_binary_file(seed, arm64_elf, sizeof(arm64_elf));
+    write_player_package_preflight_iso(iso, disc, "Generic import fixture", true);
+    unsigned char eboot[0x100] = {0};
+    memcpy(eboot, "~PSP", 4);
+    eboot[0x27] = 1;
+    eboot[0x55] = 0x10;
+    fixture_sha_bytes(eboot, sizeof(eboot), hash);
+    snprintf(media, sizeof(media),
+        "{\"executable\":{\"path\":\"PSP_GAME/SYSDIR/EBOOT.BIN\",\"sha256\":\"%s\"},\"modules\":[]}", hash);
+    NkGameEntry entry = {0};
+    snprintf(entry.disc_id, sizeof(entry.disc_id), "%s", disc);
+    snprintf(entry.title_id, sizeof(entry.title_id), "%s", title);
+    snprintf(entry.iso_path, sizeof(entry.iso_path), "%s", iso);
+    snprintf(entry.selected_executable, sizeof(entry.selected_executable), "EBOOT.BIN");
+    entry.is_experimental = true;
+    GameRecord game = {0};
+    snprintf(game.disc_id, sizeof(game.disc_id), "%s", disc);
+    snprintf(game.title_id, sizeof(game.title_id), "%s", title);
+    snprintf(game.iso_path, sizeof(game.iso_path), "%s", iso);
+    snprintf(game.selected_executable, sizeof(game.selected_executable), "EBOOT.BIN");
+    game.is_experimental = true;
+    snprintf(built, sizeof(built), "%s/packages/%s", pc, disc);
+    snprintf(installed, sizeof(installed), "%s/packages/%s", destination, disc);
+    snprintf(save, sizeof(save), "%s/save.bin", destination);
+
+    /* The first build: made on the PC, exported, chosen, imported. The fixture imports its own
+       copy, which goes, so what is installed came through the file. */
+    android_staged_fixture(pc, destination, iso, seed, media, hash, &entry);
+    assert(nk_platform_remove_tree(installed, NULL));
+    android_exported_file_put(pc, disc, file, inbox);
+    bool imported = nk_launch_import_android_package(inbox, destination, &entry, reason, sizeof(reason));
+    if (!imported) fprintf(stderr, "exported file import: %s\n", reason);
+    assert(imported);
+    write_text_file(save, "synthetic saved game");
+    fixture_sha_file(save, save_before);
+    bundle_test_tree_digest(installed, first);
+    (void)assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_SAME);
+
+    /* The page of the installed game still asks for a file, but not while the game or another
+       one runs or starts, nor while it is being built; a demo has no file to choose. */
+    PlayerApp *app = calloc(1u, sizeof(*app));
+    assert(app);
+    app->game_count = 1;
+    app->games[0] = game;
+    assert(player_app_android_file_can_replace(app, 0));
+    assert(!player_app_android_file_can_replace(app, 1) && !player_app_android_file_can_replace(app, -1));
+    assert(!player_app_android_file_can_replace(NULL, 0));
+    for (int busy = 0; busy < 3; ++busy) {
+        app->is_game_running = busy == 0;
+        app->launch_pending = busy == 1;
+        app->build_session.is_building = busy == 2;
+        snprintf(app->build_session.disc_id, sizeof(app->build_session.disc_id), "%s", disc);
+        assert(!player_app_android_file_can_replace(app, 0));
+    }
+    app->build_session.is_building = false;
+    player_app_android_file_begin(app); /* another file is being added */
+    assert(!player_app_android_file_can_replace(app, 0));
+    player_app_android_file_end(app, false);
+    assert(player_app_android_file_can_replace(app, 0));
+    app->games[0].is_sample = true;
+    assert(!player_app_android_file_can_replace(app, 0));
+    app->games[0] = game;
+    snprintf(app->games[0].enhancement_package_id, sizeof(app->games[0].enhancement_package_id), "x");
+    assert(!player_app_android_file_can_replace(app, 0));
+    app->games[0] = game;
+    app->games[0].iso_path[0] = '\0';
+    assert(!player_app_android_file_can_replace(app, 0));
+    app->games[0] = game;
+    assert(player_app_android_file_ask(app, 0) && app->android_file.request_picker);
+    free(app);
+
+    /* The second build takes the first one's place in the inbox, and the page offers it. */
+    android_inbox_rebuild_image(built, 1u);
+    bundle_test_tree_digest(built, second);
+    assert(strcmp(first, second) != 0);
+    android_exported_file_put(pc, disc, file, inbox);
+    bundle_test_tree_digest(installed, now);
+    assert(strcmp(now, first) == 0); /* choosing a file installs nothing yet */
+    NkAndroidInboxReport report = assert_android_inbox_probe(inbox, destination, &game, save,
+                                                             NK_ANDROID_INBOX_DIFFERENT);
+    PlayerAndroidInboxNotice notice;
+    assert(player_android_inbox_notice(&game, &game, &report, false, &notice) && notice.replace);
+    bool replaced = nk_launch_replace_android_package(inbox, destination, &entry, reason, sizeof(reason));
+    if (!replaced) fprintf(stderr, "exported file replace: %s\n", reason);
+    assert(replaced);
+    bundle_test_tree_digest(installed, now);
+    assert(strcmp(now, second) == 0);
+    fixture_sha_file(save, save_after);
+    assert(strcmp(save_before, save_after) == 0);
+
+    /* The installed build's own file chosen once more: nothing to replace, no notice. */
+    android_exported_file_put(pc, disc, file, inbox);
+    report = assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_SAME);
+    assert(!player_android_inbox_notice(&game, &game, &report, false, &notice));
+    puts("[PLAYER_STATE_TEST] A newer exported file replaces the installed build PASS");
+    assert(nk_platform_remove_tree(pc, NULL));
+    assert(nk_platform_remove_tree(inbox, NULL));
+    assert(nk_platform_remove_tree(destination, NULL));
+    assert(nk_remove_utf8(file) == 0 && nk_remove_utf8(iso) == 0 && nk_remove_utf8(seed) == 0);
 }
 
 /* #4942: a package built on the PC is imported and stays in the inbox; the game is then
@@ -8799,6 +9083,208 @@ static void test_android_inbox_imported_copy_is_older(void) {
     assert(nk_platform_remove_tree(destination, NULL));
     assert(nk_remove_utf8(iso) == 0 && nk_remove_utf8(seed) == 0);
 }
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* The exported file of `disc` in `pc`, written to `file` and unpacked into the inbox. */
+static void android_ask_put_file(const char *pc, const char *disc, const char *file, const char *inbox) {
+    char error[256];
+    size_t size;
+    uint8_t *buf = bundle_test_pack(pc, disc, &size);
+    write_binary_file(file, buf, size);
+    free(buf);
+    bool unpacked = nk_title_manifest_unpack_android_file(file, disc, inbox, error, sizeof(error));
+    if (!unpacked) fprintf(stderr, "exported file: %s\n", error);
+    assert(unpacked);
+}
+
+/* The launch the event loop would run for what is requested now, or no launch at all. */
+static bool android_ask_launch(PlayerApp *app, int index, bool requested) {
+    PlayerLaunchWork *work = calloc(1u, sizeof(*work));
+    assert(work);
+    if (requested) assert(player_app_take_launch_request(app, false) == index);
+    assert(player_app_launch_begin(app, index, work));
+    assert(!app->launch_add_build[0] && !app->launch_replace_package[0]); /* this launch only */
+    /* An installed fixture build gets as far as its program, which is a placeholder. */
+    g_placeholder_spawns_expected = g_placeholder_spawns_refused + 1;
+    player_launch_work_run(work);
+    g_placeholder_spawns_expected = g_placeholder_spawns_refused;
+    if (work->failed_step == PLAYER_LAUNCH_STEP_PACKAGE && requested)
+        fprintf(stderr, "asked launch: %s\n", work->package_error);
+    const bool installed = work->installed_android_package;
+    player_launch_work_release(work);
+    free(work);
+    return installed;
+}
+
+/* A build from the inbox is installed only by the launch that follows Add in "Add this game
+   build?": for the two folders copied over and for an exported file, for Import and for Replace.
+   Cancel, a launch that never asked and one of another game change nothing, and an installed
+   build starts without the question.
+   Failing before: no question was asked. */
+static void test_android_build_is_added_only_after_a_yes(void) {
+    const char *disc = "ULUS99995", *title = "experimental-ulus99995";
+    char root[NK_MAX_PATH], pc[NK_MAX_PATH], inbox[NK_MAX_PATH], destination[NK_MAX_PATH];
+    char iso[NK_MAX_PATH], seed[NK_MAX_PATH], file[NK_MAX_PATH], built[NK_MAX_PATH * 2];
+    char installed[NK_MAX_PATH * 2], hash[65], media[256];
+    char first[65], second[65], waiting[65], now[65];
+    assert(nk_platform_get_path(NK_PATH_CACHE, root, sizeof(root)));
+    assert(snprintf(pc, sizeof(pc), "%s/ask-pc", root) < (int)sizeof(pc));
+    assert(snprintf(inbox, sizeof(inbox), "%s/ask-inbox", root) < (int)sizeof(inbox));
+    assert(snprintf(destination, sizeof(destination), "%s/ask-library", root) < (int)sizeof(destination));
+    assert(snprintf(iso, sizeof(iso), "%s/ask.iso", root) < (int)sizeof(iso));
+    assert(snprintf(seed, sizeof(seed), "%s/ask.seed", root) < (int)sizeof(seed));
+    assert(snprintf(file, sizeof(file), "%s/ask.nkandroid", root) < (int)sizeof(file));
+    unsigned char arm64_elf[64] = {0x7f, 'E', 'L', 'F', 2, 1, 1};
+    arm64_elf[16] = 3;
+    arm64_elf[18] = 183;
+    write_binary_file(seed, arm64_elf, sizeof(arm64_elf));
+    write_player_package_preflight_iso(iso, disc, "Generic import fixture", true);
+    unsigned char eboot[0x100] = {0};
+    memcpy(eboot, "~PSP", 4);
+    eboot[0x27] = 1;
+    eboot[0x55] = 0x10;
+    fixture_sha_bytes(eboot, sizeof(eboot), hash);
+    snprintf(media, sizeof(media),
+        "{\"executable\":{\"path\":\"PSP_GAME/SYSDIR/EBOOT.BIN\",\"sha256\":\"%s\"},\"modules\":[]}", hash);
+    NkGameEntry entry = {0};
+    snprintf(entry.disc_id, sizeof(entry.disc_id), "%s", disc);
+    snprintf(entry.title_id, sizeof(entry.title_id), "%s", title);
+    snprintf(entry.iso_path, sizeof(entry.iso_path), "%s", iso);
+    snprintf(entry.selected_executable, sizeof(entry.selected_executable), "EBOOT.BIN");
+    entry.is_experimental = true;
+    snprintf(built, sizeof(built), "%s/packages/%s", pc, disc);
+    snprintf(installed, sizeof(installed), "%s/packages/%s", destination, disc);
+    for (int exported = 0; exported < 2; ++exported) {
+        const char *in = exported ? inbox : pc; /* the folders as copied, or a file unpacked */
+        char waiting_folder[NK_MAX_PATH * 2];
+        assert(nk_platform_remove_tree(inbox, NULL));
+        android_staged_fixture(pc, destination, iso, seed, media, hash, &entry);
+        assert(nk_platform_remove_tree(installed, NULL));
+        if (exported) android_ask_put_file(pc, disc, file, inbox);
+        snprintf(waiting_folder, sizeof(waiting_folder), "%s/packages/%s", in, disc);
+        bundle_test_tree_digest(waiting_folder, waiting);
+
+        PlayerApp *app = calloc(1u, sizeof(*app));
+        assert(app);
+        nk_library_init(&app->library);
+        assert(nk_library_add_or_update(&app->library, &entry) == NK_OK);
+        NkGameEntry other = entry;
+        snprintf(other.disc_id, sizeof(other.disc_id), "%s", "ULUS99994");
+        snprintf(other.iso_path, sizeof(other.iso_path), "%s", "another-game.iso");
+        assert(nk_library_add_or_update(&app->library, &other) == NK_OK);
+        player_app_sync_library(app);
+        assert(app->game_count == 2 && strcmp(app->games[0].disc_id, disc) == 0);
+        player_app_set_runtime_root(app, destination);
+        snprintf(app->player_version, sizeof(app->player_version), "test-player");
+        app->active_view = VIEW_LIBRARY;
+        g_player_state_test_android_inbox = in;
+
+        /* Import and play asks and requests nothing; Cancel leaves both sides as they are. */
+        player_app_request_launch(app, 0);
+        assert(player_app_add_build_asked(app) && !app->add_build_ask.replace && !app->request_launch);
+        assert(player_app_take_launch_request(app, false) == -1);
+        player_app_add_build_answer(app, false);
+        assert(!player_app_add_build_asked(app) && !app->request_launch && !app->launch_add_build[0]);
+        player_app_add_build_answer(app, true); /* an answer to no question */
+        assert(!app->request_launch && !app->launch_add_build[0]);
+        /* A launch that never asked installs nothing, whatever started it. */
+        assert(!android_ask_launch(app, 0, false));
+        assert(!player_app_launch_game(app, 0));
+        assert(nk_platform_path_missing(installed));
+        bundle_test_tree_digest(waiting_folder, now);
+        assert(strcmp(now, waiting) == 0);
+        /* The question ends with its game's place on screen, and with the game. */
+        app->active_view = VIEW_LIBRARY;
+        player_app_request_launch(app, 0);
+        assert(player_app_add_build_asked(app));
+        player_app_set_view(app, VIEW_SETTINGS);
+        assert(!player_app_add_build_asked(app));
+        /* So does an error card, from the library and from the one right after a disc was added,
+           and a file that has just replaced the build the question was about. */
+        for (int end = 0; end < 4; ++end) {
+            app->active_view = end == 1 || end == 2 ? PLAYER_VIEW_READY_LIBRARY : VIEW_LIBRARY;
+            player_app_request_launch(app, 0);
+            assert(player_app_add_build_asked(app));
+            if (end < 2) player_app_set_error(app, "SYNTHETIC", "Synthetic", "Synthetic", "Back", VIEW_LIBRARY);
+            else if (end == 2) player_app_set_view(app, VIEW_SETTINGS);
+            else player_app_android_file_end(app, true);
+            assert(!app->add_build_ask.visible);
+            player_app_set_view(app, VIEW_LIBRARY);
+            assert(!player_app_add_build_asked(app) && !app->request_launch);
+        }
+        assert(player_app_add_build_ask_first(app, 0) && !player_app_add_build_ask_first(app, 1));
+        PlayerGameIdentity asked = app->add_build_ask.game;
+        snprintf(app->add_build_ask.game.disc_id, sizeof(app->add_build_ask.game.disc_id), "%s", "ULUS99993");
+        assert(!player_app_add_build_asked(app));
+        app->add_build_ask.game = asked;
+        /* Add covers one launch of this game: not another game's. */
+        player_app_add_build_answer(app, true);
+        assert(app->request_launch && app->launch_add_build[0] && !app->launch_replace_package[0]);
+        PlayerLaunchWork *elsewhere = calloc(1u, sizeof(*elsewhere));
+        assert(elsewhere && player_app_launch_begin(app, 1, elsewhere));
+        assert(!elsewhere->add_android_package && !app->launch_add_build[0]);
+        player_launch_work_release(elsewhere);
+        free(elsewhere);
+        assert(nk_platform_path_missing(installed));
+        /* Add, and the launch imports. */
+        player_app_request_launch(app, 0);
+        player_app_add_build_answer(app, true);
+        assert(android_ask_launch(app, 0, true));
+        bundle_test_tree_digest(installed, first);
+        assert(strcmp(first, waiting) == 0);
+
+        /* Play of the installed build never asks. */
+        app->active_view = VIEW_LIBRARY;
+        player_app_request_launch(app, 0);
+        assert(!player_app_add_build_asked(app) && app->request_launch);
+        assert(!player_app_add_build_ask_first(app, 0));
+        player_app_discard_launch_request(app);
+
+        /* A newer build: Replace and play asks; Cancel and a plain Play keep the old one. */
+        android_inbox_rebuild_image(built, 1u);
+        bundle_test_tree_digest(built, second);
+        if (exported) android_ask_put_file(pc, disc, file, inbox);
+        assert(strcmp(first, second) != 0);
+        for (int answer = 0; answer < 2; ++answer) {
+            assert(player_app_request_replace_and_play(app, 0));
+            assert(player_app_add_build_asked(app) && app->add_build_ask.replace && !app->request_launch);
+            if (answer == 0) player_app_add_build_answer(app, false);
+            else player_app_request_launch(app, 0); /* PLAY pressed instead drops the offer */
+            assert(!app->launch_replace_package[0] && !app->launch_add_build[0]);
+            assert(!android_ask_launch(app, 0, answer == 1));
+            bundle_test_tree_digest(installed, now);
+            assert(strcmp(now, first) == 0);
+            bundle_test_tree_digest(waiting_folder, now);
+            assert(strcmp(now, second) == 0);
+            player_app_add_build_answer(app, false);
+            app->active_view = VIEW_LIBRARY;
+        }
+        /* The arming of a replacement alone, without the yes, replaces nothing. */
+        snprintf(app->launch_replace_package, sizeof(app->launch_replace_package), "%s", disc);
+        assert(!android_ask_launch(app, 0, false));
+        bundle_test_tree_digest(installed, now);
+        assert(strcmp(now, first) == 0);
+        assert(player_app_request_replace_and_play(app, 0));
+        app->is_game_running = true; /* a game that started meanwhile: Add asks for nothing */
+        player_app_add_build_answer(app, true);
+        assert(!app->request_launch && !app->launch_add_build[0]);
+        app->is_game_running = false;
+        assert(player_app_request_replace_and_play(app, 0));
+        player_app_add_build_answer(app, true);
+        assert(app->launch_add_build[0] && app->launch_replace_package[0]);
+        assert(android_ask_launch(app, 0, true));
+        bundle_test_tree_digest(installed, now);
+        assert(strcmp(now, second) == 0);
+        g_player_state_test_android_inbox = NULL;
+        free(app);
+    }
+    puts("[PLAYER_STATE_TEST] A game build from the inbox is added only after a yes PASS");
+    assert(nk_platform_remove_tree(pc, NULL));
+    assert(nk_platform_remove_tree(inbox, NULL));
+    assert(nk_platform_remove_tree(destination, NULL));
+    assert(nk_remove_utf8(file) == 0 && nk_remove_utf8(iso) == 0 && nk_remove_utf8(seed) == 0);
+}
+#endif
 
 static bool android_demo_listed(const PlayerApp *app, const char *disc) {
     for (int i = 0; i < app->showcase_count; i++) {
@@ -12366,7 +12852,11 @@ static void test_download_cancel_question(void) {
     assert(package_builder_bootstrap_python_start(worker, &python, blocker));
     app->prerequisite_job_started = true;
     assert(WaitForSingleObject(worker->thread_handle, 30000) == WAIT_OBJECT_0);
-    assert(worker->done && !worker->succeeded && !strcmp(worker->error_code, "DISK_FULL"));
+    assert(worker->done && !worker->succeeded && !strcmp(worker->error_code, "DISK_WRITE_FAILED"));
+    /* #5411: the system's own reason, and no guess at a full disk. */
+    assert(!strncmp(worker->error_message,
+                    "Nakagawa couldn't make a folder for the build tools: ", 53));
+    assert(!strstr(worker->error_message, "disk space"));
     player_app_answer_cancel_job(app, true);
     assert(!app->asking_cancel && !app->prerequisites.cancel_requested);
     assert(app->prerequisites.phase == PLAYER_PREREQ_BOOTSTRAP && app->prerequisite_job_started);
@@ -12374,7 +12864,8 @@ static void test_download_cancel_question(void) {
     app->prerequisite_job_started = false;
     player_app_prereq_fail(app, worker->error_code, worker->error_message);
     assert(app->prerequisites.phase == PLAYER_PREREQ_FAILED && app->active_view == VIEW_ERROR);
-    assert(!strcmp(app->last_error.error_code, "DISK_FULL"));
+    assert(!strcmp(app->last_error.error_code, "DISK_WRITE_FAILED"));
+    assert(!strcmp(player_error_badge(&app->last_error), "Install failed"));
     assert(!strcmp(app->last_error.recovery_action_label, "Retry download"));
 
     /* A published success must also survive to start the remaining downloads. */
@@ -28916,6 +29407,66 @@ static void test_replaced_pick_again_card_opens_no_picker(void) {
     free(app);
 }
 
+/* #5363: a file to add that is not there gets its own card, with its name and Choose another
+ * disc; one that is there, whatever it holds, is left for the disc check. */
+static void test_missing_file_to_add_says_so(void) {
+    static const char whole[] = "moved game.iso may have been moved or deleted.";
+    char kept[128];
+    const char *message;
+    FILE *file;
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    printf("[PLAYER_STATE_TEST] Subtest: a missing file to add says so\n");
+    fflush(stdout);
+    assert(app != NULL);
+    app->active_view = VIEW_LIBRARY;
+    message = app->last_error.message;
+    assert(player_app_refuse_missing_file(app, "no-such-folder/moved game.iso"));
+    assert(app->active_view == VIEW_ERROR);
+    assert(strcmp(app->last_error.error_code, "SOURCE_NOT_FOUND") == 0);
+    assert(strcmp(app->last_error.title, "File not found") == 0);
+    assert(strcmp(message, whole) == 0);
+    assert(strcmp(app->last_error.recovery_action_label, "Choose another disc") == 0);
+    player_app_error_recover(app);
+    assert(app->active_view == VIEW_LIBRARY && app->request_file_picker);
+
+    /* Either separator; a long name keeps its start and its end; a path to no name is left alone. */
+    app->active_view = VIEW_LIBRARY;
+    assert(player_app_refuse_missing_file(app, "no-such-folder\\moved game.iso") &&
+           strcmp(message, whole) == 0);
+    app->active_view = VIEW_LIBRARY;
+    assert(player_app_refuse_missing_file(
+        app, "no-such-folder/Synthetic-Showcase-Scene-With-A-Longer-Than-Long-File-Name-In-Full.iso"));
+    assert(strcmp(message, "Synthetic-Showcase-Scene-With-A-L...ng-File-Name-In-Full.iso may have "
+                           "been moved or deleted.") == 0);
+    app->active_view = VIEW_LIBRARY;
+    assert(!player_app_refuse_missing_file(app, "no-such-folder/no-such-folder/"));
+    assert(app->active_view == VIEW_LIBRARY);
+
+    /* The wizard keeps its step and says it on the status line. */
+    player_app_start_setup_wizard(app);
+    app->wizard.step = WIZARD_STEP_SELECT_GAME;
+    app->wizard.iso_selected = true;
+    assert(player_app_refuse_missing_file(app, "no-such-folder/moved game.iso"));
+    assert(app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_SELECT_GAME);
+    assert(!app->wizard.iso_selected);
+    assert(strcmp(app->wizard.status_message, whole) == 0);
+
+    /* A file that is there, a folder and no path at all are not missing. */
+    (void)snprintf(kept, sizeof(kept), "%s", "player_state_missing_file_kept.iso");
+    file = fopen(kept, "wb");
+    assert(file != NULL);
+    assert(fclose(file) == 0);
+    app->active_view = VIEW_LIBRARY;
+    app->wizard.status_message[0] = '\0';
+    assert(!player_app_refuse_missing_file(app, kept));
+    assert(!player_app_refuse_missing_file(app, "."));
+    assert(!player_app_refuse_missing_file(app, ""));
+    assert(!player_app_refuse_missing_file(app, NULL));
+    assert(app->active_view == VIEW_LIBRARY && app->wizard.status_message[0] == '\0');
+    assert(remove(kept) == 0);
+    free(app);
+}
+
 /* The single exported file (#4212): the job that copies a picked file and unpacks it for the
  * game the page was opened for. The copy and the unpacker are the two function pointers
  * production fills with the host's reader and nk_title_manifest_unpack_android_file; here the
@@ -32627,12 +33178,19 @@ int main(int argc, char **argv) {
         native_test_isolate_user_data_roots();
         test_android_generic_package_uses_its_build_manifest();
         test_android_inbox_copy();
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+        test_android_exported_file_gets_past_unusable_folders();
+#endif
         test_android_exported_file_unpacks_and_refuses();
         test_android_package_import_validates_before_publish();
         test_android_inbox_reads_the_staged_package();
         test_android_inbox_results_hold_only_while_read();
         test_android_inbox_replace_and_play();
+        test_android_exported_file_replaces_an_installed_build();
         test_android_inbox_imported_copy_is_older();
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+        test_android_build_is_added_only_after_a_yes();
+#endif
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--remove-moved-tools") == 0) {
@@ -32786,13 +33344,20 @@ int main(int argc, char **argv) {
     test_skipped_showcase_logs_its_reason();
     test_android_demo_packages_use_the_desktop_discovery();
     test_android_inbox_copy();
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    test_android_exported_file_gets_past_unusable_folders();
+#endif
     test_android_exported_file_unpacks_and_refuses();
     test_android_package_import_validates_before_publish();
     test_android_generic_package_uses_its_build_manifest();
     test_android_inbox_reads_the_staged_package();
     test_android_inbox_results_hold_only_while_read();
     test_android_inbox_replace_and_play();
+    test_android_exported_file_replaces_an_installed_build();
     test_android_inbox_imported_copy_is_older();
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    test_android_build_is_added_only_after_a_yes();
+#endif
     test_cancel_after_package_pass();
     test_download_cancel_question();
     test_queue_removed_during_check(self_executable);
@@ -38346,7 +38911,7 @@ int main(int argc, char **argv) {
         dev->settings.developer_mode = true;
         dev->active_view = VIEW_ONLINE_SETTINGS;
 
-        /* The wizard step: Welcome -> Options -> Select game, and skipping
+        /* The wizard step: Welcome -> Developer -> Select game, and skipping
            turns developer mode off. Every first run passes through it: it needs no game. */
         dev->active_view = VIEW_SETUP_WIZARD;
         dev->wizard.step = WIZARD_STEP_WELCOME;
@@ -41549,6 +42114,36 @@ int main(int argc, char **argv) {
             printf("[PLAYER_STATE_TEST] a build tools download that cannot start names the install PASS\n");
         }
 
+        /* #5411: the build tools folder cannot be made because a file stands in its place, or
+           because its path is too long. Neither card may say the disk is full. Failing before:
+           both had the badge "Disk full". */
+        {
+            char cli[NK_MAX_PATH];
+            char data_root[NK_MAX_PATH];
+            assert(package_builder_find_cli(capp->install_root, cli, sizeof(cli)));
+            snprintf(data_root, sizeof(data_root), "%s%cprereq-folder-blocked-5411",
+                     native_test_get_root(), nk_platform_path_separator());
+            write_text_file(data_root, "fixture");
+            assert(player_app_prereq_begin(capp, 0, false, true));
+            player_app_prereq_accept(capp, false);
+            assert(!player_app_prereq_start_fetch(capp, "no-such-python", cli, data_root, ""));
+            assert(capp->active_view == VIEW_ERROR);
+            assert(strcmp(capp->last_error.error_code, "DISK_WRITE_FAILED") == 0);
+            assert(strcmp(player_error_badge(&capp->last_error), "Install failed") == 0);
+            assert(strstr(capp->last_error.message, "disk space") == NULL);
+            assert(strcmp(capp->last_error.recovery_action_label, "Retry download") == 0);
+            assert(remove(data_root) == 0);
+
+            memset(data_root, 'x', sizeof(data_root) - 1u);
+            data_root[sizeof(data_root) - 1u] = '\0';
+            player_app_prereq_retry(capp);
+            player_app_prereq_accept(capp, false);
+            assert(!player_app_prereq_start_fetch(capp, "no-such-python", cli, data_root, ""));
+            assert(strcmp(capp->last_error.error_code, "PATH_TOO_LONG") == 0);
+            assert(strcmp(player_error_badge(&capp->last_error), "Path too long") == 0);
+            assert(strstr(capp->last_error.message, "disk space") == NULL);
+        }
+
         /* Restore the process environment before any later probe. */
         if (prior_path[0]) nk_ps_set_env("PATH", prior_path);
         else nk_ps_set_env("PATH", "");
@@ -42345,6 +42940,7 @@ int main(int argc, char **argv) {
     test_prerequisite_resume_follows_the_title();
     test_picker_reply_must_match_its_request();
     test_replaced_pick_again_card_opens_no_picker();
+    test_missing_file_to_add_says_so();
     test_android_file_job();
     test_android_file_job_refuses_a_disc();
     assert(test_content_uri_import_verified(NULL));
