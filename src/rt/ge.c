@@ -4994,8 +4994,9 @@ float ge_light_pow_for_test(float x, float e) { return ge_light_pow(x, e); }
 /* A lighting exponent register as the GE uses it: the top 4 bits of the mantissa, so 5.1 acts as
  * 5 and 0.3 as 0.296875. The cut is stated by the source of the recording pspautotests
  * gpu/lighting/specular for the material's exponent; it is not MEASURED, because the recorded
- * values fit a cut and an uncut exponent alike. For a spot light's it is assumed. A register holding an infinity or a NaN acts as a very large number of
- * its sign (MEASURED for a spot light's, gpu/commands/light). */
+ * values fit a cut and an uncut exponent alike. For a spot light's it is assumed. A register
+ * holding an infinity or a NaN acts as a very large number of its sign (MEASURED for a spot
+ * light's, gpu/commands/light). */
 static float light_exponent(float e) {
     int bits = floatBitsToInt(e) & ~0x7FFFF;
     if ((bits & 0x7F800000) == 0x7F800000) return bits < 0 ? -0x1p64f : 0x1p64f;
