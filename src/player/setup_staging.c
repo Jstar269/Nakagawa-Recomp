@@ -181,7 +181,7 @@ static const char *stage_default_error(NkResult result) {
    name before it is looked up or opened (#3337). */
 static const char k_stage_device_path_message[] =
     "[DISC_PATH_IS_DEVICE] This game's disc image path names a Windows device, not a file, "
-    "so its files were not set up. Add the disc again from its .iso file.";
+    "so its files were not set up. Add the disc again from its disc image.";
 
 static bool stage_cancelled(PlayerStageContext *context) {
     if (!context || !context->callbacks.is_cancelled) return false;

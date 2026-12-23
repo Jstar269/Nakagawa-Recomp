@@ -25,6 +25,7 @@
 #else
 #include <dirent.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -3208,6 +3209,112 @@ static bool stage_stderr_end(int saved, const char *path, const char *needle) {
  * replace them or be replaced by them, so the stager refuses a top-level member stored as
  * EXTRACTED (any case, trailing dots or spaces), and a content root named so, before anything
  * is written. Below the top level the name is an ordinary member. */
+/* An image whose USRDIR holds `below` nested folders "D" ending in the file "F.BIN". */
+static void build_nested_stage_iso_test(const char *path, unsigned below) {
+    const size_t sector_size = 2048;
+    const uint32_t dir = (uint32_t)sector_size;
+    const uint8_t dot[] = { 0 }, dotdot[] = { 1 };
+    const uint32_t file_lba = 22u + below;
+    const size_t image_size = (file_lba + 1u) * sector_size;
+    uint8_t *image = (uint8_t *)calloc(image_size, 1);
+    assert(image != NULL);
+    uint8_t *pvd = image + 16u * sector_size;
+    pvd[0] = 1;
+    memcpy(pvd + 1, "CD001", 5);
+    pvd[6] = 1;
+    write_both_endian_test(pvd + 158, 17);
+    write_both_endian_test(pvd + 166, dir);
+    pvd[181] = 0x02;
+    append_iso_record_test(image + 17u * sector_size, 0, (const uint8_t *)"PSP_GAME", 8, 18, dir, true);
+    size_t used = append_iso_record_test(image + 18u * sector_size, 0, (const uint8_t *)"SYSDIR", 6,
+                                         19, dir, true);
+    append_iso_record_test(image + 18u * sector_size, used, (const uint8_t *)"USRDIR", 6, 21, dir, true);
+    append_iso_record_test(image + 19u * sector_size, 0, (const uint8_t *)"EBOOT.BIN;1", 11, 20, 5, false);
+    memcpy(image + 20u * sector_size, "EBOOT", 5);
+    for (uint32_t level = 0; level <= below; level++) {
+        uint8_t *folder = image + (21u + level) * sector_size;
+        used = append_iso_record_test(folder, 0, dot, 1, 21u + level, dir, true);
+        used = append_iso_record_test(folder, used, dotdot, 1, level ? 20u + level : 18u, dir, true);
+        if (level < below)
+            append_iso_record_test(folder, used, (const uint8_t *)"D", 1, 22u + level, dir, true);
+        else
+            append_iso_record_test(folder, used, (const uint8_t *)"F.BIN;1", 7, file_lba, 4, false);
+    }
+    memcpy(image + file_lba * sector_size, "deep", 4);
+    write_test_file(path, image, image_size);
+    free(image);
+}
+
+typedef struct {
+    const char *iso_path;
+    const char *host_root;
+    NkResult result;
+} NestedStageRun;
+
+static void nested_stage_run(NestedStageRun *run) {
+    static const char *const roots[] = { "." };
+    run->result = nk_iso_extract_game(run->iso_path, run->host_root, roots, 1, NULL, NULL);
+}
+
+#if defined(_WIN32) || defined(_WIN64)
+static DWORD WINAPI nested_stage_thread(LPVOID data) {
+    nested_stage_run((NestedStageRun *)data);
+    return 0;
+}
+#else
+static void *nested_stage_thread(void *data) {
+    nested_stage_run((NestedStageRun *)data);
+    return NULL;
+}
+#endif
+
+/* The whole-disc copy runs on a worker thread, whose stack is about 1 MB on some hosts. A disc
+ * nested to the walk's limit (16 folders, the root included) stages on half of that; each level
+ * once needed about 80 KB, more than twice this stack in all. One folder more is refused. */
+static void test_iso_stage_deepest_folders_fit_a_small_stack(const char *test_dir) {
+    enum { STACK_BYTES = 512 * 1024 };
+    const char sep = nk_platform_path_separator();
+    char iso_path[700], host_root[700], probe[900];
+    printf("[HOSTILE_TEST] Testing staging of the deepest folders on a small stack...\n");
+    fflush(stdout);
+    for (unsigned below = 15u; below <= 16u; below++) {
+        snprintf(iso_path, sizeof(iso_path), "%s%cstage_nested_%u.iso", test_dir, sep, below);
+        snprintf(host_root, sizeof(host_root), "%s%cstage_nested_%u", test_dir, sep, below);
+        build_nested_stage_iso_test(iso_path, below);
+        NestedStageRun run = { iso_path, host_root, NK_ERROR_GENERIC };
+#if defined(_WIN32) || defined(_WIN64)
+        HANDLE worker = CreateThread(NULL, STACK_BYTES, nested_stage_thread, &run,
+                                     STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        assert(worker != NULL);
+        assert(WaitForSingleObject(worker, INFINITE) == WAIT_OBJECT_0);
+        CloseHandle(worker);
+#else
+        pthread_attr_t attributes;
+        pthread_t worker;
+        assert(pthread_attr_init(&attributes) == 0);
+        assert(pthread_attr_setstacksize(&attributes, STACK_BYTES) == 0);
+        assert(pthread_create(&worker, &attributes, nested_stage_thread, &run) == 0);
+        assert(pthread_join(worker, NULL) == 0);
+        assert(pthread_attr_destroy(&attributes) == 0);
+#endif
+        remove(iso_path);
+        if (below == 16u) {
+            assert(run.result == NK_ERROR_INVALID_ISO);
+            assert(!nk_platform_dir_exists(host_root));
+            break;
+        }
+        assert(run.result == NK_OK);
+        char below_root[2u * 15u + 1u];
+        for (unsigned level = 0; level < below; level++) {
+            below_root[2u * level] = sep;
+            below_root[2u * level + 1u] = 'D';
+        }
+        below_root[2u * below] = '\0';
+        snprintf(probe, sizeof(probe), "%s%s%cF.BIN", host_root, below_root, sep);
+        assert(host_file_holds(probe, "deep"));
+    }
+}
+
 static void test_iso_stage_refuses_the_extracted_folder(const char *test_dir) {
     printf("[HOSTILE_TEST] ISO staging keeps EXTRACTED for setup's own files (#3621)...\n");
     fflush(stdout);
@@ -4544,6 +4651,7 @@ int main(void) {
     test_iso_stage_refuses_dot_space_names(hostile_dir);
     test_iso_stage_keeps_semicolon_names(hostile_dir);
     test_iso_stage_refuses_the_extracted_folder(hostile_dir);
+    test_iso_stage_deepest_folders_fit_a_small_stack(hostile_dir);
     test_iso_stage_collisions_by_content(hostile_dir);
     test_iso_stage_refuses_non_ascii_names(hostile_dir);
     test_iso_stage_refuses_xb_folder_names(hostile_dir);

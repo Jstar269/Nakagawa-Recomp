@@ -301,7 +301,7 @@ static void check_key_clipping(void) {
     CHECK(memcmp(&hits, &expected, sizeof(hits)) == 0, "key clips, framebuffer or unrelated draws");
     AceUiFrame f = frame_full(30, 30, 1.0f);
     f.keyboard_hits = &hits;
-    CHECK(!ace_ui_record(NULL, NULL, &f, NULL) && osk_hit_cell(&hits, 12, 12) == -1,
+    CHECK(!ace_ui_record(NULL, NULL, &f, NULL, NULL) && osk_hit_cell(&hits, 12, 12) == -1,
           "a failed recording left a stale key");
 }
 
@@ -1555,7 +1555,7 @@ static int present(AceUi *ui, const AceUiFrame *f, int w, int h, uint32_t slot) 
     t.image_count = 1;
     t.image_index = 0;
     t.swapchain_gen = 1;
-    int drew = ace_ui_record(ui, &t, f, &s_dialog_drawn);
+    int drew = ace_ui_record(ui, &t, f, &s_dialog_drawn, NULL);
     barrier(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT);

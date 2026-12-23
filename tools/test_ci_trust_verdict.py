@@ -145,7 +145,8 @@ class Scenario:
         return run
 
     def job(self, run_id: int, name: str) -> dict:
-        return next(job for job in self.raw["jobs"][str(run_id)] if job["name"] == name)
+        found: dict = next(job for job in self.raw["jobs"][str(run_id)] if job["name"] == name)
+        return found
 
     def drop_runs(self, path: str) -> None:
         """Remove every run of one workflow, with its check runs: the workflow never ran at this head."""
