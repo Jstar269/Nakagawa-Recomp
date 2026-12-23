@@ -2124,12 +2124,12 @@ static void adhoc_pdp_note_drop(AdhocSockSlot *sk, uint32_t len, int slots_full)
     if (dropped != step) return;
     fprintf(stderr,
             "HLE: PDP socket port %u has dropped %u datagram(s) of %u so far; the latest was %u "
-            "bytes and %s (queued=%u bytes in %u datagram(s), bufsize=%u, the size the game "
-            "asked for); a PSP drops what does not fit, the total is logged when the socket "
-            "closes\n",
+            "bytes and %s (queued=%u bytes in %u datagram(s), bufsize=%u); a PSP drops what does "
+            "not fit the buffer and what comes after %u waiting datagrams, the total is logged "
+            "when the socket closes\n",
             (unsigned)sk->lport, dropped, sk->rx_arrived, len,
-            slots_full ? "all queue slots were in use" : "did not fit the buffer",
-            sk->queued_bytes, sk->rx_count, sk->bufsize);
+            slots_full ? "found all queue slots in use" : "did not fit the buffer",
+            sk->queued_bytes, sk->rx_count, sk->bufsize, (unsigned)ADHOC_PDP_QUEUE_SLOTS);
 }
 
 /* One line when the socket has dropped anything: how many of the datagrams that reached it, and
@@ -2149,7 +2149,8 @@ static void adhoc_pdp_queue_datagram(AdhocSockSlot *sk, const uint8_t mac[6], ui
                                      const void *data, uint32_t len) {
     /* PPSSPP pdpQueueDatagram (Core/HLE/sceNetAdhoc.cpp:951-961): drop datagrams that do not
      * fit in the socket's receive buffer rather than stalling the queue or transport. The
-     * buffer is the size the game passed to sceNetAdhocPdpCreate, in bytes, as in PPSSPP. */
+     * buffer is the size the game passed to sceNetAdhocPdpCreate, in bytes, as in PPSSPP; one of 0
+     * holds no data at all. */
     if (!sk || sk->type != ADHOC_SOCK_PDP) return;
     sk->rx_arrived++;
     const int too_big = (uint64_t)sk->queued_bytes + (uint64_t)len > (uint64_t)sk->bufsize;
@@ -2340,7 +2341,7 @@ static int adhoc_pdp_open_internal(uint16_t port, uint32_t bufsize) {
     sk->gen = ++s_adhoc.next_sock_gen;
     sk->type = ADHOC_SOCK_PDP;
     sk->transport_handle = th;
-    sk->bufsize = bufsize ? bufsize : PSP_ADHOC_PDP_MFS;
+    sk->bufsize = bufsize;
     memcpy(sk->laddr, self_mac, 6u);
     sk->lport = port;
     return free_idx + 1;
@@ -2479,8 +2480,10 @@ static uint32_t h_NetAdhocPdpCreate(CpuState *s) {
         return SCE_NET_ADHOC_ERROR_INVALID_ADDR;
     if (port == 0xffff) return SCE_NET_ADHOC_ERROR_INVALID_PORT;
     if (port != 0 && adhoc_pdp_port_in_use((uint16_t)port)) return SCE_NET_ADHOC_ERROR_PORT_IN_USE;
-    uint32_t effective_buf = bufsize > 0 ? (uint32_t)bufsize : PSP_ADHOC_PDP_MFS;
-    const int id = adhoc_pdp_open_internal((uint16_t)port, effective_buf);
+    /* Any buffer size makes a socket (pspautotests 70e72391 net/adhoc/pdp.expected, "Bufsize 0" and
+     * "Bufsize -1"). One of 0 or less then receives nothing: PPSSPP-derived, not PSP-measured here
+     * (rev 3bc60270, Core/HLE/sceNetAdhoc.cpp NetAdhocPdpCreate, queueSize). */
+    const int id = adhoc_pdp_open_internal((uint16_t)port, bufsize > 0 ? (uint32_t)bufsize : 0u);
     if (id < 0) return SCE_NET_ADHOC_ERROR_SOCKET_ID_NOT_AVAIL;
     s_adhoc.slots[id - 1].is_client = (port == 0);
     return (uint32_t)id;

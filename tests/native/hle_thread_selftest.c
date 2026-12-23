@@ -13963,6 +13963,102 @@ static void test_adhoc_online_loopnet_e2e(void) {
     s_adh_p2_net = NULL;
 }
 
+/* #4765: what a PDP socket drops, and what the log says of it, for a buffer of 0 or less, for full
+ * queue slots, for several sockets at once, at the hundredth drop, and when sceNetAdhocTerm closes
+ * the sockets. The console sends to its own address, so no peer is needed. */
+extern int sr_hle_test_adhoc_pdp_counts(int id, uint32_t *arrived, uint32_t *drop_full,
+                                        uint32_t *drop_slots);
+static int s_pdp_limits_done;
+static char s_pdp_limits_log[8192];
+
+/* Sends n datagrams of 4 bytes to the console's own port; returns how many sends returned 0. */
+static unsigned pdp_limits_send_self(CpuState *cpu, int32_t from, uint32_t port, unsigned n) {
+    unsigned ok = 0u;
+    for (unsigned k = 0u; k < n; k++)
+        if (adh_call_full(0xabed3790u /* PdpSend */, cpu->r[29], (uint32_t)from, ADH_P2_SELF_MAC, port,
+                          ADH_P2_BUF, 4u, 0u, 1u, 0u) == 0u)
+            ok++;
+    return ok;
+}
+
+static void pdp_limits_expect(int32_t id, const char *what, uint32_t arrived, uint32_t full, uint32_t slots) {
+    char msg[192];
+    uint32_t a = 0u, f = 0u, s = 0u;
+    const int ok = sr_hle_test_adhoc_pdp_counts(id, &a, &f, &s);
+    snprintf(msg, sizeof(msg), "adhoc PDP limits: %s (id %d: arrived %u, %u did not fit, %u found no slot)",
+             what, id, a, f, s);
+    expect(ok && a == arrived && f == full && s == slots, msg);
+}
+
+static void pdp_limits_main_fn(CpuState *cpu) {
+    expect(adh_startup() && adh(0x0c622081u /* sceWlanGetEtherAddr */, ADH_P2_SELF_MAC, 0u, 0u) == 0u &&
+               adh(0xe1d621d7u /* AdhocInit */, 0x20000u, 0u, 0u) == 0u,
+           "adhoc PDP limits: Net, Adhocctl and Adhoc init");
+    const int32_t zero = (int32_t)adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, 0x3011u, 0u);
+    const int32_t negative = (int32_t)adh(0x6f92741bu, ADH_P2_SELF_MAC, 0x3012u, 0xffffffffu);
+    const int32_t small = (int32_t)adh(0x6f92741bu, ADH_P2_SELF_MAC, 0x3013u, 1024u);
+    const int32_t quiet = (int32_t)adh(0x6f92741bu, ADH_P2_SELF_MAC, 0x3014u, 1024u);
+    expect(zero > 0 && negative > 0 && small > 0 && quiet > 0,
+           "adhoc PDP limits: a buffer of 0, of -1 and of 1024 bytes each make a socket");
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    const unsigned sent = pdp_limits_send_self(cpu, quiet, 0x3011u, 120u) +
+                          pdp_limits_send_self(cpu, quiet, 0x3012u, 3u) +
+                          pdp_limits_send_self(cpu, quiet, 0x3013u, 80u) +
+                          pdp_limits_send_self(cpu, quiet, 0x3014u, 5u);
+    expect(sent == 208u, "adhoc PDP limits: every send returns 0");
+    pdp_limits_expect(zero, "a buffer of 0 bytes holds nothing", 120u, 120u, 0u);
+    pdp_limits_expect(negative, "a buffer of -1 bytes holds nothing", 3u, 3u, 0u);
+    pdp_limits_expect(small, "80 small datagrams fill 50 slots", 80u, 0u, 30u);
+    pdp_limits_expect(quiet, "a socket beside them keeps its own count", 5u, 0u, 0u);
+    expect(adh(0xa62c6f57u /* AdhocTerm */, 0u, 0u, 0u) == 0u, "adhoc PDP limits: AdhocTerm");
+    s_pdp_limits_log[0] = '\0';
+    expect(capturing, "adhoc PDP limits: stderr capture");
+    if (capturing) {
+        hle_data_stderr_capture_end(capture, saved_fd, s_pdp_limits_log, sizeof(s_pdp_limits_log));
+        fprintf(stderr, "%s", s_pdp_limits_log);
+    }
+    expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u && net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u,
+           "adhoc PDP limits: AdhocctlTerm + NetTerm");
+    s_pdp_limits_done = 1;
+}
+
+static void test_adhoc_pdp_limits(void) {
+    extern void sr_hle_test_set_adhoc_transport(NkAdhocTransport *t);
+    s_adh_p2_net = nk_loopnet_create();
+    expect(s_adh_p2_net != NULL, "adhoc PDP limits: create NkAdhocLoopNet");
+    if (!s_adh_p2_net) return;
+    s_pdp_limits_done = 0;
+    const uint32_t loaded_end = adh_fixture_begin();
+    sr_hle_test_set_adhoc_transport(nk_loopnet_console(s_adh_p2_net, 1));
+    adh_run(ADH_P2_MAIN, pdp_limits_main_fn);
+    expect(s_pdp_limits_done == 1, "adhoc PDP limits: flow completed");
+    const char *log = s_pdp_limits_log;
+    expect(count_occurrences(log, "HLE: PDP socket port 12305 has dropped") == 3 &&
+               strstr(log, "port 12305 has dropped 1 datagram(s) of 1 so far") != NULL &&
+               strstr(log, "port 12305 has dropped 10 datagram(s) of 10 so far") != NULL &&
+               strstr(log, "port 12305 has dropped 100 datagram(s) of 100 so far") != NULL,
+           "adhoc PDP limits: the log names drops 1, 10 and 100 of 120");
+    expect(strstr(log, "did not fit the buffer (queued=0 bytes in 0 datagram(s), bufsize=0)") != NULL &&
+               strstr(log, "found all queue slots in use (queued=200 bytes in 50 datagram(s), bufsize=1024)") !=
+                   NULL &&
+               strstr(log, "the size the game asked for") == NULL,
+           "adhoc PDP limits: the log says which limit a datagram met");
+    expect(count_occurrences(log, " closed: ") == 3 &&
+               strstr(log, "port 12305 closed: 120 of 120 received datagram(s) dropped (120 did not fit its "
+                           "0-byte buffer, 0 found all 50 queue slots in use)") != NULL &&
+               strstr(log, "port 12306 closed: 3 of 3 received") != NULL &&
+               strstr(log, "port 12307 closed: 30 of 80 received datagram(s) dropped (0 did not fit its "
+                           "1024-byte buffer, 30 found all 50 queue slots in use)") != NULL,
+           "adhoc PDP limits: sceNetAdhocTerm logs the total of each socket that dropped anything");
+    hle_net_reset();
+    sr_hle_test_set_adhoc_transport(NULL);
+    adh_fixture_end(loaded_end);
+    nk_loopnet_destroy(s_adh_p2_net);
+    s_adh_p2_net = NULL;
+}
+
 /* ---- Audit 2026-11-17 regressions over a shim transport ------------------------------------
  * The shim forwards every call to a loopnet console and can add lobby events a hostile server
  * could send, answer pdp_recv with NK_NET_DEAD (a relay PDP stream that closed), or answer
@@ -17148,6 +17244,58 @@ static void test_adhoc_turned_off_ends_data_streams(void) {
 #ifdef _WIN32
     WSACleanup();
 #endif
+}
+
+/* #4765: a run that ends with a PDP socket still open logs what the socket dropped. The child leaves
+ * the socket to the exit handler the relay client installs. */
+static void pdp_exit_child_fn(CpuState *cpu) {
+    int32_t id = 0;
+    if (adh_startup() && adh(ADH_NID_WLAN_ETHER, ADH_P2_SELF_MAC, 0u, 0u) == 0u &&
+        adh(0xe1d621d7u /* AdhocInit */, 0x20000u, 0u, 0u) == 0u)
+        id = (int32_t)adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, 0x3021u, 8u);
+    exit(id > 0 && pdp_limits_send_self(cpu, id, 0x3021u, 7u) == 7u ? 0 : 97);
+}
+
+static int run_adhoc_pdp_exit_child(void) {
+    char log[MAX_PATH];
+    static AdhP2MiniRelay srv; /* its thread runs until the process ends */
+    if (!adh_fault_log(log, sizeof(log), getenv("SR_FLIGHT_OUTPUT")) || !freopen(log, "w", stderr)) return 96;
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 95;
+#endif
+    if (!mr_start(&srv)) return 94;
+    char srv_spec[64];
+    snprintf(srv_spec, sizeof(srv_spec), "127.0.0.1:%u,%u", (unsigned)srv.lobby_port, (unsigned)srv.data_port);
+    (void)adh_fixture_begin();
+    hle_test_setenv("SR_ADHOC_ENABLED", "1");
+    hle_test_setenv("SR_ADHOC_SERVER", srv_spec);
+    hle_test_setenv("SR_ADHOC_PORT_OFFSET", "0");
+    hle_net_reset();
+    adh_run(ADH_P2_MAIN, pdp_exit_child_fn);
+    return 98; /* the run never comes back here */
+}
+
+static void test_adhoc_pdp_drops_logged_at_exit(const char *self) {
+    char log[MAX_PATH], bundle[MAX_PATH];
+    if (!self || !adh_fault_paths(log, bundle, sizeof(log))) {
+        expect(0, "adhoc PDP exit: the selftest knows its own path and its scratch root");
+        return;
+    }
+    remove(log);
+    hle_test_setenv("SR_FLIGHT_OUTPUT", bundle);
+    const int status = aot_spawn_self(self, "--adhoc-pdp-exit-child");
+    hle_test_setenv("SR_FLIGHT_OUTPUT", NULL);
+    static char text[16384];
+    char msg[160];
+    (void)adh_read_file(log, text, sizeof(text));
+    snprintf(msg, sizeof(msg), "adhoc PDP exit: a run that ends with the socket open logs its total (status %d)",
+             status);
+    expect(status == 0 &&
+               strstr(text, "HLE: PDP socket port 12321 closed: 5 of 7 received datagram(s) dropped (5 did not "
+                            "fit its 8-byte buffer, 0 found all 50 queue slots in use)") != NULL, msg);
+    remove(log);
+    remove(bundle);
 }
 
 static void test_adhoc_d3_dead_and_silent_lobby(void) {
@@ -84068,6 +84216,8 @@ static int hle_selftest_main(int argc, char **argv) {
 
     if (argc > 1 && strcmp(argv[1], "--adhocctl-handler-fault-child") == 0)
         return run_adhocctl_handler_fault_child();
+    if (argc > 1 && strcmp(argv[1], "--adhoc-pdp-exit-child") == 0)
+        return run_adhoc_pdp_exit_child();
     if (argc > 1 && strcmp(argv[1], "--adhoc-two-process-host") == 0)
         return run_adhoc_two_process_child(ADH2P_ROLE_HOST, false);
     if (argc > 1 && strcmp(argv[1], "--adhoc-two-process-join") == 0)
@@ -84128,6 +84278,8 @@ static int hle_selftest_main(int argc, char **argv) {
         test_adhoc_online_play_init_contract();
         test_adhoc_offline_refusal_stays_closed();
         test_adhoc_online_loopnet_e2e();
+        test_adhoc_pdp_limits();
+        test_adhoc_pdp_drops_logged_at_exit(argv[0]);
         test_netconf_adhoc_dialog();
         test_adhoc_audit_20261117_shim();
         test_adhoc_audit_20261117_u02();
@@ -84376,6 +84528,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_adhoc_online_play_init_contract();
     test_adhoc_offline_refusal_stays_closed();
     test_adhoc_online_loopnet_e2e();
+    test_adhoc_pdp_limits();
+    test_adhoc_pdp_drops_logged_at_exit(argc > 0 ? argv[0] : NULL);
     test_netconf_adhoc_dialog();
     test_adhoc_audit_20261117_shim();
     test_adhoc_audit_20261117_u02();
