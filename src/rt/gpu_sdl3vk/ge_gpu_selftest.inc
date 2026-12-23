@@ -14383,14 +14383,16 @@ static int coherence_run_stencil_own_texture(void) {
  * drawing two overlapping sprites onto a hashed background. Every mask of k_wmk_masks has a partial
  * channel on each format, but for WMK_8888_ONLY, whose bits a 16-bit pixel does not store: only the 8888
  * list draws it. Each draws under WMK_STATES states: plain; alpha-blended (fixed function on an 8888
- * target without the mask); dithered; the logic operation NOR; blended under a stencil test that fails on part of the
- * background; the state #3294 reports (blended, stencil ALWAYS through reference and mask 0x80 with KEEP,
- * depth GEQUAL without depth writes); that state with INCR and DECR as the stencil-fail and
- * depth-fail ops of a NOTEQUAL test, drawn as stencil passes; and the write-once stencil state. Four
- * clears a mask follow, whose alpha mask is partial too on 8888 and 4444. No primitive may take the
- * software fallback. `plain` leaves the masks out, to show that each one changes ge.c's picture. */
+ * target without the mask); dithered; the logic operation NOR; blended under a stencil test that
+ * fails on part of the background; the state #3294 reports (blended, stencil ALWAYS through reference
+ * and mask 0x80 with KEEP, depth GEQUAL without depth writes); the reported state with INCR and DECR
+ * as the stencil-fail and depth-fail ops of a NOTEQUAL test, drawn as stencil passes; the write-once
+ * stencil state; and the reported state with INCR as both the depth-fail and the depth-pass op, drawn
+ * as a depth-blind pair. Four clears a mask follow, whose alpha mask is partial too on 8888 and
+ * 4444. No primitive may take the software fallback. `plain` leaves the masks out, to show that each
+ * one changes ge.c's picture. */
 #define WMK_MASKS 8u
-#define WMK_STATES 8u
+#define WMK_STATES 9u
 #define WMK_CLEARS 4u
 #define WMK_CELLS (WMK_MASKS * (WMK_STATES + WMK_CLEARS))
 #define WMK_8888_ONLY 6u
@@ -14409,7 +14411,7 @@ static uint32_t wmk_list(uint32_t fmt, int plain) {
     stp_emit(&l, 0xD3, 1u | 0x400u);                            /* depth alone, in stripes */
     for (uint32_t x = 0; x < STP_CELLS_X * STP_PITCH; x += 2u)
         stp_sprite(&l, &vaddr, 0u, (float)(STP_ORIGIN + x), (float)STP_ORIGIN, (float)(STP_ORIGIN + x + 2u),
-                   (float)(STP_ORIGIN + 4u * STP_PITCH), (x & 2u) ? 49152.0f : 16384.0f);
+                   (float)(STP_ORIGIN + 5u * STP_PITCH), (x & 2u) ? 49152.0f : 16384.0f);
     stp_emit(&l, 0xD3, 0);
     for (uint32_t cell = 0; cell < WMK_CELLS; cell++) {
         const uint32_t m = cell % WMK_MASKS, st = cell / WMK_MASKS;
@@ -14420,7 +14422,7 @@ static uint32_t wmk_list(uint32_t fmt, int plain) {
         stp_emit(&l, 0x20, st == 2u ? 1u : 0u);
         stp_emit(&l, 0x28, st == 3u ? 1u : 0u);
         stp_emit(&l, 0x24, st >= 4u && st < WMK_STATES ? 1u : 0u);
-        stp_emit(&l, 0x23, st == 5u || st == 6u ? 1u : 0u);
+        stp_emit(&l, 0x23, st == 5u || st == 6u || st == 8u ? 1u : 0u);
         stp_emit(&l, 0xDE, 7u);                                 /* GEQUAL */
         stp_emit(&l, 0xE7, 1u);                                 /* no depth writes */
         if (st == 4u) {                                         /* GEQUAL 0x80; ZERO, REPLACE */
@@ -14432,6 +14434,8 @@ static uint32_t wmk_list(uint32_t fmt, int plain) {
         } else if (st == 7u) {                                  /* NOTEQUAL bit 7; REPLACE */
             stp_emit(&l, 0xDC, 3u | (0x80u << 8) | (0x80u << 16)); stp_emit(&l, 0xDD, 2u << 16);
             stp_emit(&l, 0xE9, 0u);
+        } else if (st == 8u) {                                  /* ALWAYS; KEEP, INCR, INCR */
+            stp_emit(&l, 0xDC, 1u | (0x80u << 8) | (0x80u << 16)); stp_emit(&l, 0xDD, (4u << 8) | (4u << 16));
         }
         static const uint32_t mode[WMK_CLEARS] = { 0x101u, 0x201u, 0x301u, 0x701u };
         stp_emit(&l, 0xD3, st >= WMK_STATES ? mode[st - WMK_STATES] : 0u);
