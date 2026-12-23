@@ -44830,6 +44830,84 @@ static void test_dxt_blocks_match_psp(void) {
     }
 }
 
+/* PSP-GE-FAMILY-002 (#5777), 14 of its 33 lines: sloped lines in transform mode through a 64x32 buffer. The
+ * list is the probe's (tests/fixtures/psp_oracle/probe_ge_sample.c, case ge-family-edges); the digest over the
+ * whole buffer and the pixel count are what it left on a PSP-3000. The lines longer than 2048 pixels wait for
+ * #5674. */
+static void test_ge_sloped_lines_match_psp(void) {
+    static const uint32_t words[] = {
+        0x13000000u, 0x9c100000u, 0x9d000040u, 0xd2000003u, 0x9e110000u, 0x9f000040u, 0x15000000u, 0x16007c3fu,
+        0xd4000000u, 0xd5007c3fu, 0xd6000000u, 0xd700ffffu, 0x17000000u, 0x1c000000u, 0x1d000000u, 0x1f000000u,
+        0x20000000u, 0x21000000u, 0x22000000u, 0x23000000u, 0x24000000u, 0x25000000u, 0x26000000u, 0x27000000u,
+        0x28000000u, 0x9b000000u, 0x50000000u, 0xd3000000u, 0xe7000001u, 0xe8000000u, 0xe9000000u, 0xdbff0001u,
+        0xd8000001u, 0xdcff0001u, 0xdd000000u, 0xde000001u, 0xe0000000u, 0xe1000000u, 0xe6000003u, 0x1e000000u,
+        0x3a000000u, 0x3b3f8000u, 0x3b000000u, 0x3b000000u, 0x3b000000u, 0x3b3f8000u, 0x3b000000u, 0x3b000000u,
+        0x3b000000u, 0x3b3f8000u, 0x3b000000u, 0x3b000000u, 0x3b000000u, 0x3c000000u, 0x3d3f8000u, 0x3d000000u,
+        0x3d000000u, 0x3d000000u, 0x3d3f8000u, 0x3d000000u, 0x3d000000u, 0x3d000000u, 0x3d3f8000u, 0x3d000000u,
+        0x3d000000u, 0x3d000000u, 0x3e000000u, 0x3f3f8000u, 0x3f000000u, 0x3f000000u, 0x3f000000u, 0x3f000000u,
+        0x3f3f8000u, 0x3f000000u, 0x3f000000u, 0x3f000000u, 0x3f000000u, 0x3f3f8000u, 0x3f000000u, 0x3f000000u,
+        0x3f000000u, 0x3f000000u, 0x3f3f8000u, 0x42420000u, 0x43418000u, 0x44000000u, 0x45450000u, 0x46450000u,
+        0x47470000u, 0x4c007e00u, 0x4d007f00u, 0x45456f80u, 0x4c00ed80u, 0x10080000u, 0x01904000u, 0x1200019cu,
+        0x04010002u, 0x0f000000u, 0x0c000000u,
+    };
+    static const struct {
+        const char *name;
+        uint32_t xy[4];                      /* x and y of both ends before the viewport */
+        uint64_t psp;
+        uint32_t lit;
+    } cells[] = {
+        {"ls-1860-up", {0xc2650000u, 0xc0a10000u, 0x3f600000u, 0x3e899998u}, 0xbeb335cd2db1c425ull, 60u},
+        {"ls-1860-up-b", {0x3f600000u, 0x3e899998u, 0xc2650000u, 0xc0a10000u}, 0xbeb335cd2db1c425ull, 60u},
+        {"ls-960-up", {0xc1e90000u, 0xc060cccdu, 0x3f600000u, 0x3f166666u}, 0x7f1611bf1b3dc425ull, 60u},
+        {"ls-360-up", {0xc1260000u, 0xc0126666u, 0x3f600000u, 0x3f31999au}, 0xfb3357988c15c425ull, 60u},
+        {"ls-360-up-b", {0x3f600000u, 0x3f31999au, 0xc1260000u, 0xc0126666u}, 0xfb3357988c15c425ull, 60u},
+        {"ls-120-up", {0xc0380000u, 0xbf6b3333u, 0x3f600000u, 0x3f5cccccu}, 0x71c79988e2f3c425ull, 60u},
+        {"ls-120-up-b", {0x3f600000u, 0x3f5cccccu, 0xc0380000u, 0xbf6b3333u}, 0x71c79988e2f3c425ull, 60u},
+        {"ls-58-up", {0xbf700000u, 0xbf4b3333u, 0x3f600000u, 0x3f49999au}, 0x48b55474d6a54b25ull, 58u},
+        {"ls-58-up-b", {0x3f600000u, 0x3f49999au, 0xbf700000u, 0xbf4b3333u}, 0x48b55474d6a54b25ull, 58u},
+        {"ls-steep", {0xbf2d999au, 0xc0e80000u, 0x3f173334u, 0x3f600000u}, 0xb9b7d759e65b9925ull, 30u},
+        {"ls-steep-long", {0xc038cccdu, 0xc2ef8000u, 0x3e833334u, 0x3f600000u}, 0xa0ce80f4564e6825ull, 30u},
+        {"lg-64", {0xbf900000u, 0xbf300000u, 0x3f600000u, 0x3f000000u}, 0xc5d76e3fc31dc425ull, 60u},
+        {"lg-500", {0xc16c0000u, 0xc1090000u, 0x3f600000u, 0x3f000000u}, 0x0b1ff96687d5c425ull, 60u},
+        {"lg-2000", {0xc2768000u, 0xc20f4000u, 0x3f600000u, 0x3f000000u}, 0x0b1ff96687d5c425ull, 60u},
+    };
+    const uint32_t list = 0x08900000u, vtx = 0x08904000u, fb = 0x04100000u;
+    CpuState cpu;
+    reset_fixture();
+    sr_hle_init();
+    for (size_t k = 0; k < sizeof(cells) / sizeof(cells[0]); k++) {
+        memset(SR_HOST(fb), 0, 64u * 32u * 4u);
+        for (uint32_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) MEM_W32(list + 4u * i, words[i]);
+        for (uint32_t v = 0; v < 2u; v++) {
+            MEM_W32(vtx + 16u * v, 0xff4080c0u);
+            MEM_W32(vtx + 16u * v + 4u, cells[k].xy[2u * v]);
+            MEM_W32(vtx + 16u * v + 8u, cells[k].xy[2u * v + 1u]);
+            MEM_W32(vtx + 16u * v + 12u, 0u);
+        }
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = list;
+        const uint32_t qid = sr_syscall(&cpu, NID_SCE_GE_LIST_ENQUEUE);
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = qid;
+        expect((qid & 0xFF000000u) == 0x35000000u && sr_syscall(&cpu, NID_SCE_GE_LIST_SYNC) == 0u,
+               "the sloped line's list is accepted and completes");
+        uint64_t digest = 0xcbf29ce484222325ull;
+        uint32_t lit = 0;
+        for (uint32_t i = 0; i < 64u * 32u; i++) {
+            const uint32_t px = MEM_R32(fb + 4u * i);
+            lit += px != 0u;
+            for (uint32_t b = 0; b < 4u; b++) {
+                digest ^= (px >> (8u * b)) & 0xffu;
+                digest *= 0x100000001b3ull;
+            }
+        }
+        if (digest != cells[k].psp || lit != cells[k].lit)
+            fprintf(stderr, "GE line %s: software 0x%016llx (%u pixels), PSP 0x%016llx (%u)\n", cells[k].name,
+                    (unsigned long long)digest, (unsigned)lit, (unsigned long long)cells[k].psp, (unsigned)cells[k].lit);
+        expect(digest == cells[k].psp && lit == cells[k].lit, cells[k].name);
+    }
+}
+
 /* ==== GE weight cells (PSP-GE-WEIGHT-001, #343) ====
  * The lists of probe_ge_sample.c's CASE=ge-weight, through production dispatch and the software
  * GE, checked against the raw windows a PSP-3000 recorded (docs/HARDWARE_ORACLE.md;
@@ -85106,6 +85184,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_stall_alias_linear_from_uncached_list();
     test_ge_linear_filter_stays_inside_region();
     test_ge_raster_cells_match_psp();
+    test_ge_sloped_lines_match_psp();
     test_dxt_blocks_match_psp();
     test_ge_weight_cells_match_psp();
     test_ge_alpha_only_clear_keeps_colour_under_dither();
