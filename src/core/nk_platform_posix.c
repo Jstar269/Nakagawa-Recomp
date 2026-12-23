@@ -2005,6 +2005,8 @@ void nk_platform_close_process(NkProcessHandle *process) {
  * NK_ANDROID_PID_FILE when it starts and its exit status in NK_ANDROID_EXIT_FILE when it ends;
  * both are per-launch files in the cache folder. A title process that dies without recording a
  * status (killed, or a crash) reads as exit -1, as a signalled POSIX child does.
+ * Android may then give its number to another process, so the launcher takes a process for the
+ * title, and stops it, only by the name the manifest gives the title's process (#5574).
  *
  * The app's own tool programs are the exception (nk_platform_spawn_tool). The APK ships them as
  * lib*.so files in its native library folder, the one place an app may execute from (measured on
@@ -2351,6 +2353,46 @@ static bool android_read_int(const char *path, int *out) {
     return ok;
 }
 
+/* What TitleActivity's android:process adds to the app's own process name. */
+#define ANDROID_TITLE_PROCESS ":title"
+
+/* The name Android gave a process (/proc/<who>/cmdline); "" for one that has ended and waits to
+   be reaped. False, with errno, when it cannot be read. */
+static bool android_process_name(const char *who, char *out, size_t out_size) {
+    char path[64];
+    (void)snprintf(path, sizeof(path), "/proc/%s/cmdline", who);
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+    size_t length = fread(out, 1, out_size - 1u, f);
+    int read_error = ferror(f) ? errno : 0;
+    fclose(f);
+    out[length] = '\0';
+    errno = read_error;
+    return read_error == 0;
+}
+
+typedef enum {
+    ANDROID_TITLE_ENDED,     /* no such process, or its number is another process's now */
+    ANDROID_TITLE_RUNNING,
+    ANDROID_TITLE_UNKNOWN    /* a process of this app, whose name cannot be read */
+} AndroidTitleState;
+
+/* Android reuses a process number, so one that answers is the title only by its name (#5574).
+   The title has this app's user ID: a process that may not be signalled (EPERM) is another
+   app's. */
+static AndroidTitleState android_title_state(int pid) {
+    char own[256], name[256], who[16];
+    if (kill((pid_t)pid, 0) != 0) return ANDROID_TITLE_ENDED;
+    (void)snprintf(who, sizeof(who), "%d", pid);
+    if (!android_process_name(who, name, sizeof(name))) {
+        return errno == ENOENT || errno == ESRCH ? ANDROID_TITLE_ENDED : ANDROID_TITLE_UNKNOWN;
+    }
+    if (!android_process_name("self", own, sizeof(own)) || !own[0]) return ANDROID_TITLE_UNKNOWN;
+    size_t length = strlen(own);
+    return strncmp(name, own, length) == 0 && strcmp(name + length, ANDROID_TITLE_PROCESS) == 0
+        ? ANDROID_TITLE_RUNNING : ANDROID_TITLE_ENDED;
+}
+
 bool nk_platform_process_priority(const NkProcessHandle *process, NkProcessPriority *out) {
     if (android_tool_child(process)) return posix_child_priority(process, out);
     return false;
@@ -2376,7 +2418,7 @@ bool nk_platform_is_process_running(NkProcessHandle *process) {
             return true;   /* the title process has not started yet */
         }
     }
-    if (kill((pid_t)process->process_id, 0) == 0 || errno == EPERM) return true;
+    if (android_title_state(process->process_id) != ANDROID_TITLE_ENDED) return true;
     /* Gone. It may have recorded its status between the first check and now. */
     if (android_launch_file(serial, "exit", path, sizeof(path)) && android_read_int(path, &value)) {
         process->cached_exit_code = value;
@@ -2420,8 +2462,17 @@ void nk_platform_terminate_process(NkProcessHandle *process) {
         return;
     }
     if (!process || !process->is_active) return;
-    if (process->process_id <= 0) (void)nk_platform_is_process_running(process);
-    if (process->process_id > 0) (void)kill((pid_t)process->process_id, SIGKILL);
+    if (!nk_platform_is_process_running(process)) return;
+    if (process->process_id > 0) {
+        AndroidTitleState state = android_title_state(process->process_id);
+        if (state == ANDROID_TITLE_RUNNING) {
+            (void)kill((pid_t)process->process_id, SIGKILL);
+        } else if (state == ANDROID_TITLE_UNKNOWN) {
+            __android_log_print(ANDROID_LOG_ERROR, "nakagawa",
+                                "TITLE_STOP_REFUSED pid=%d: could not check that this process is "
+                                "the game, so it was not stopped", process->process_id);
+        }
+    }
     (void)nk_platform_wait_process(process, 1000);
 }
 

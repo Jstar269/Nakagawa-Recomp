@@ -31,6 +31,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import tempfile
@@ -1834,6 +1835,70 @@ class AndroidAppContractTests(unittest.TestCase):
             self.assertEqual(pid_file.read_text(encoding="ascii"), f"{process.pid}\n")
             self.assertEqual(exit_file.read_text(encoding="ascii"), "3\n")
             self.assertFalse(pid_file.is_symlink() or exit_file.is_symlink())
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+    def test_a_reused_process_number_is_not_the_title(self) -> None:
+        """#5574: a title that ended without its exit file, whose process number Android then gave
+        to another process, read as still running, and Stop did nothing or ended that process.
+        The launcher's own functions, cut from nk_platform_posix.c, run here against real
+        processes named as Android names them; only another app's EPERM and an unreadable name
+        are staged. Failing before: every reused number read as running."""
+        app = "io.example.app"
+        manifest = ET.parse(ANDROID / "app" / "src" / "main" / "AndroidManifest.xml").getroot()
+        processes = {node.get(ANDROID_NS + "name"): node.get(ANDROID_NS + "process")
+                     for node in manifest.iter("activity")}
+        self.assertEqual(processes, {".LauncherActivity": None, ".TitleActivity": ":title"})
+        posix = (ROOT / "src" / "core" / "nk_platform_posix.c").read_text(encoding="utf-8")
+        android = posix[posix.index("static bool android_read_int(const char *path, int *out) {"):]
+        android = android[:android.index("\nvoid nk_platform_close_process(")]
+        with tempfile.TemporaryDirectory(prefix="nk-title-process-") as tmp:
+            work = Path(tmp)
+            (work / "launcher.c").write_text(_TITLE_PROCESS_HARNESS + android + _TITLE_PROCESS_MAIN,
+                                             encoding="utf-8")
+            program = work / "launcher"
+            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "src" / "core"),
+                            str(work / "launcher.c"), "-o", str(program)], check=True)
+
+            def launcher(action: str, staged: str = "") -> str:
+                ran = subprocess.run([app, action, str(work), staged], executable=program, check=True,
+                                     timeout=60, stdout=subprocess.PIPE, text=True)
+                return ran.stdout.strip()
+
+            ended, running = "running=0 exit=-1", "running=1 exit=0"
+            cases = {
+                # name of the process that has the number, staged failure, what is said, who is stopped
+                "the title": (f"{app}:title", "", running, True),
+                "the launcher's tool": (f"{app}:tool", "", ended, False),
+                "a process named as the app": (app, "", ended, False),
+                "a longer name": (f"{app}:title2", "", ended, False),
+                "a title of another app": ("io.example.other:title", "", ended, False),
+                "another app's process": (f"{app}:title", "foreign", ended, False),
+                "a name that cannot be read": (f"{app}:title", "unreadable", running, False),
+            }
+            for case, (name, staged, said, stopped) in cases.items():
+                with self.subTest(case=case):
+                    process = subprocess.Popen([name, "sleep"], executable=program)
+                    try:
+                        (work / "title.pid").write_text(f"{process.pid}\n", encoding="ascii")
+                        self.assertEqual(launcher("query", staged), said)
+                        after = launcher("stop", staged)
+                        if stopped:
+                            self.assertEqual(after, ended)
+                            self.assertEqual(process.wait(timeout=60), -signal.SIGKILL)
+                        else:
+                            self.assertEqual(after.splitlines()[-1], said)
+                            self.assertEqual("TITLE_STOP_REFUSED" in after, staged == "unreadable", after)
+                            self.assertIsNone(process.poll(), "Stop ended a process that is not the title")
+                    finally:
+                        process.kill()
+                        process.wait(timeout=60)
+            # The number is free again, a status was recorded, and the title has not started yet.
+            self.assertEqual(launcher("query"), ended)
+            (work / "title.exit").write_text("5\n", encoding="ascii")
+            self.assertEqual(launcher("query"), "running=0 exit=5")
+            (work / "title.exit").unlink()
+            (work / "title.pid").unlink()
+            self.assertEqual(launcher("query"), running)
 
     @staticmethod
     def _build_title_shim(work: Path) -> Path:
@@ -4849,6 +4914,68 @@ class AndroidPinnedDependencyTests(unittest.TestCase):
         self.assertIn("SDL_ttf", fetches[0])
         status, fetches = self._configure(submodules_fail=False)
         self.assertEqual((status, fetches), (0, []), "a completed checkout is reused with no fetch")
+
+
+# The launcher's side of a title's process, on Linux: what the functions cut from
+# nk_platform_posix.c call. Another app's process (EPERM) and a name that cannot be read are staged
+# by the third argument, for the process in title.pid.
+_TITLE_PROCESS_HARNESS = r"""
+#include "nk_platform.h"
+#include "nk_types.h"
+#include <errno.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#define ANDROID_LOG_ERROR 6
+#define __android_log_print(priority, tag, ...) ((void)(priority), (void)(tag), printf(__VA_ARGS__), puts(""))
+
+static const char *s_dir, *s_staged = "";
+
+static bool android_tool_child(const NkProcessHandle *process) { return process && process->tool_child; }
+static bool posix_child_priority(const NkProcessHandle *p, NkProcessPriority *out) { (void)p; (void)out; abort(); }
+static bool posix_child_is_running(NkProcessHandle *p) { (void)p; abort(); }
+static int posix_child_wait(NkProcessHandle *p, int timeout_ms) { (void)p; (void)timeout_ms; abort(); }
+static void posix_child_terminate(NkProcessHandle *p) { (void)p; abort(); }
+
+static bool android_launch_file(unsigned serial, const char *suffix, char *out, size_t out_size) {
+    (void)serial;
+    int written = snprintf(out, out_size, "%s/title.%s", s_dir, suffix);
+    return written > 0 && (size_t)written < out_size;
+}
+
+static int staged_kill(pid_t pid, int sig) {
+    if (strcmp(s_staged, "foreign") == 0) { errno = EPERM; return -1; }
+    return kill(pid, sig);
+}
+
+static FILE *staged_fopen(const char *path, const char *mode) {
+    if (strcmp(s_staged, "unreadable") == 0 && strncmp(path, "/proc/", 6) == 0 &&
+        strncmp(path, "/proc/self/", 11) != 0) { errno = EACCES; return NULL; }
+    return fopen(path, mode);
+}
+#define kill staged_kill
+#define fopen staged_fopen
+
+"""
+_TITLE_PROCESS_MAIN = r"""
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "sleep") == 0) { for (;;) pause(); }
+    if (argc != 4) return 2;
+    s_dir = argv[2];
+    s_staged = argv[3];
+    NkProcessHandle title = {0};
+    title.native_handle = (void *)1;
+    title.is_active = true;
+    if (strcmp(argv[1], "stop") == 0) nk_platform_terminate_process(&title);
+    bool running = nk_platform_is_process_running(&title);
+    printf("running=%d exit=%d\n", running, title.cached_exit_code);
+    return 0;
+}
+"""
 
 
 #: A stub runtime for the title shim (nk_android_title.c), built on Linux by
