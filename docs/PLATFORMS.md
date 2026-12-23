@@ -8,7 +8,8 @@ documents the current renderer and codec decisions.
 ## Support tiers
 
 A tier says how far the port has come, not who can play on it. **Exists** means the project builds and tests
-it; the Scope column says what that covers. Only Windows 11 x64 has a player release to download and play on.
+it; the Scope column says what that covers. v0.1.0 has downloads for Windows 11 x64, and
+Experimental ones for Linux x64 and Android arm64.
 
 | Tier | Target | Scope |
 | --- | --- | --- |

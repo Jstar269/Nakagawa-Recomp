@@ -14,16 +14,16 @@ the two demos under **Test this PC**.
 
 ## What's new since v0.0.4
 
-**Saves**
+### Saves
 
 - Your desktop games now share one Memory Stick, as they do on a PSP. Nakagawa copies your old saves there and keeps
-  the originals ([more](#your-saves-on-desktop)).
+  the originals ([how that works](#your-saves-on-desktop)).
 - Before you play, Nakagawa backs up that game's saves if they changed. It keeps five versions. Change the number or
   turn it off in **Settings > Game > Auto save backups**.
 - If you close Nakagawa while a game is running, it warns you first. Close it again to quit, and you lose what the game
   hasn't saved.
 
-**Games**
+### Games
 
 - More games can read their protected data files, and signed homebrew can be added.
 - After a game with an Ace package first plays, its page offers **Try Ace**.
@@ -32,14 +32,14 @@ the two demos under **Test this PC**.
 - **Settings > PSP fonts > Get fonts from a game disc** (Experimental) takes the PSP's own fonts from a game disc that
   has them, so you don't need a PSP to copy them.
 
-**The player**
+### The player
 
 - Button names match what is printed on your controller.
 - The player rests while its window is out of sight, and your screen can sleep.
 - Two new switches in **Settings > Online and developer**, both off by default: **Discord status** shows the game you
   play in Discord on Windows, and **Show news** loads project news.
 
-**More platforms**
+### More platforms
 
 - [Android](#android-arm64-experimental) and [Linux](#linux-x64-archive-experimental) are Experimental.
 
@@ -84,9 +84,8 @@ If the v0.1.0 binaries are Authenticode-signed, the build attestations no longer
 section 3, and step 3 below, before publishing.
 Delete this comment before the notes are packaged or published. -->
 
-The project has no Windows code-signing certificate today
-([#1284](https://github.com/Jstar269/Nakagawa-Recomp/issues/1284)), so unless that changes before the release,
-`nakagawa_player.exe` has no publisher signature, and Windows may warn you the first time you run it. Do the checks
+Windows code signing is planned for v0.2.0 ([#1284](https://github.com/Jstar269/Nakagawa-Recomp/issues/1284)). Until
+then `nakagawa_player.exe` has no publisher signature, and Windows may warn you the first time you run it. Do the checks
 below first. [Your first game](FIRST_GAME.md#3-extract-and-start) says when it is safe to go on past the warning. If
 Windows or your antivirus reports a threat, stop and don't run the file, even if the checks below pass.
 
@@ -229,8 +228,8 @@ and Vulkan 1.1. To try a PSP game you own, build it on a PC with the Android Nat
 The app asks **Add this game build?** each time before it adds a build. Choose **Add** for a file you exported
 yourself; **Cancel** changes nothing.
 
-In a test on one device (a Pixel 11 Pro Fold), four games started and reached their first screens. Nobody has played
-them further, and games may be slow: the one title screen measured ran at about 12 frames per second
+In a test on one device (a Pixel 11 Pro Fold), four games started and reached their first screens. The test went no
+further. Games may be slow: the one title screen measured ran at about 12 frames per second
 ([#4578](https://github.com/Jstar269/Nakagawa-Recomp/issues/4578)).
 
 Games show a touch pad on the screen, with a Pause button that opens the pause menu. The pad hides while a controller is

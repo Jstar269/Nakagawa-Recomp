@@ -520,7 +520,7 @@ silent run never shows):
    a link. Data outside that folder stays as well; [the setup guide](SETUP.md#install-update-and-uninstall-windows)
    lists where it can be.
 5. Uninstall while the player runs: Retry/Cancel appears and nothing is removed until the player is closed.
-6. The SmartScreen text on first run matches the release notes.
+6. The SmartScreen text on first run matches [the first-game guide](FIRST_GAME.md#3-extract-and-start).
 
 The installer is not Authenticode-signed, so Windows SmartScreen may warn on first run; say so in the release
 notes. Attach the installer and its `.sha256`; signing the `.sha256` is optional, because the player never
