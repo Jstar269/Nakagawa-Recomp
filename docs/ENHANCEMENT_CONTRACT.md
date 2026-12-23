@@ -3113,12 +3113,14 @@ default until item 4 is met.
   source sample per output sample). Above 0x1000 the voice skips samples with no low-pass filter, so it aliases.
   Below 0x1000 it repeats them, so it carries images of its source band. A step that runs past the end of a 28-sample
   VAG block lands on the next block's first sample, dropping the overshoot. This rule has been in the mixer since the
-  initial public export. It is not a physical-PSP measurement of the SAS core.
+  initial public export. It is not what a PSP does: PSP-SAS-003 shows one in-between value at pitch 0x1800
+  ([#5653](https://github.com/Jstar269/nakagawa-recomp/issues/5653)).
 - **What changes.** A VAG voice's output samples are a Kaiser-windowed sinc (24 zero crossings, beta 7) evaluated at
   the voice's exact position, with a DC gain of exactly 1. Above a pitch of 0x1000 the cutoff drops by the pitch
   ratio, so the source is low-passed below the output's Nyquist frequency before it is decimated. The code is in
-  `src/rt/hle_audio.c`, next to the authentic mixer, and `src/rt/sas_resample.h`. PCM and noise voices, which ignore
-  the pitch today, are mixed as before.
+  `src/rt/hle_audio.c`, next to the authentic mixer, and `src/rt/sas_resample.h`. PCM and noise voices are mixed as
+  they are without the item: a PCM voice follows a pitch up to 0x1000 and holds each sample, and a noise voice ignores
+  the pitch.
 - **Guest memory.** VRAM bytes are unchanged. The sample values the SAS core writes into the guest's output buffer
   change: by the measurements below, the energy aliased above the output's Nyquist frequency falls by 25 to 30 dB,
   and the images above the source's Nyquist frequency by 78 to 81 dB. A title that reads that buffer back (a level

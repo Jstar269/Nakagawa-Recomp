@@ -1447,9 +1447,9 @@ class LiveManifestTests(unittest.TestCase):
                 self.assertIn(note, source)
         self.assertRegex(source, r"(?m)^    test_sas_core_with_mix_reports_each_refusal_once\(\);$")
         # The record also names these handlers, or the probe calls them. They stay unreviewed: the mixer's
-        # values differ from the record (no key-on delay, no in-between sample, the PCM pitch, the rounding
-        # of a negative volume) and the document publishes no SetVoice, SetVoicePCM or SetPitch answer. The
-        # selftest prints each difference as a named deviation.
+        # values differ from the record (no key-on delay, no in-between sample, the rounding of a negative
+        # volume) and the document publishes no SetVoice, SetVoicePCM or SetPitch answer. The selftest
+        # prints each difference as a named deviation.
         for nid, name, handler in (
             (0x99944089, "__sceSasSetVoice", "h_SasSetVoice"),
             (0xAD84D37F, "__sceSasSetPitch", "h_SasSetPitch"),
@@ -1463,9 +1463,11 @@ class LiveManifestTests(unittest.TestCase):
                 self.assertEqual(self.regs[nid]["status"], "unreviewed")
         for deviation in (
             "KNOWN DEVIATION -0x1000 volume", "KNOWN DEVIATION %s starts with %u zero samples",
-            "KNOWN DEVIATION %s plays no in-between sample", "KNOWN DEVIATION %s rises %d per output sample",
+            "KNOWN DEVIATION %s plays no in-between sample",
         ):
             self.assertIn(deviation, source)
+        # A PCM voice's pitch below 0x1000 is no deviation since #5633: the selftest asserts the cell.
+        self.assertIn('expect(per_sample == 4, "sas-mix-p-pcm-0800-g*', source)
         self.assertRegex(source, r"(?m)^#define SAS_MIX_INVERTED[ \t]+0xf901u")
 
     def test_iofilemgr_sweep_imports_have_named_production_handlers(self) -> None:
