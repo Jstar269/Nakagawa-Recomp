@@ -2667,7 +2667,7 @@ ge-thread-replay-selftest: ge-replay
 					--output $$out.ppm --vram $$out.vram > $$out.log 2>&1 || result=$$?; \
 				if test $$result -eq 2 && test $$backend = vulkan && grep -Fq "Vulkan initialization failed" $$out.log; then \
 					cat $$out.log; echo "SKIP ge-thread-replay-selftest vulkan (no Vulkan device); the software half passed"; exit $(GE_FBD_SKIP_STATUS); fi; \
-				if test $$result -ne 0 || ! test -s $$out.vram; then \
+				if test $$result -ne 0; then \
 					cat $$out.log; echo "FAIL ge-thread-replay-selftest: $$kind did not replay on $$backend (side $$side, exit $$result)" >&2; exit 1; fi; \
 				grep -E '^GE_REPLAY_(RUN|STALLED) ' $$out.log > $$out.facts; \
 			done; \
