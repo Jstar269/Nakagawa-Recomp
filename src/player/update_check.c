@@ -1249,8 +1249,9 @@ static bool has_dots_component(const char *name) {
 /* Every file the release's SHA256SUMS.txt lists is present under root. The
    archive itself was verified, so a missing file means unpacking lost it (an
    antivirus removal, a full disk). Writes the first missing file to missing;
-   *too_long says instead that a listed file's path does not fit under root. The
-   list names files with "/" on every host. */
+   *too_long says instead that a listed file's path does not fit under root, or is
+   longer than the player can open: Windows' tar.exe writes such a file, and the
+   player then does not find it. The list names files with "/" on every host. */
 static bool listed_files_present(const char *root, char *missing, size_t missing_size,
                                  bool *sums_found, bool *too_long) {
     char sums_path[NK_MAX_PATH];
@@ -1307,6 +1308,7 @@ static bool listed_files_present(const char *root, char *missing, size_t missing
         if (!nk_platform_file_exists(path)) {
             fclose(sums);
             snprintf(missing, missing_size, "%.200s", name);
+            *too_long = nk_platform_path_exceeds_limit(path, false);
             return false;
         }
         count++;
@@ -1377,7 +1379,9 @@ bool nk_update_claim_staging(const char *staging, NkUpdateError *error) {
     char mark[NK_MAX_PATH];
     char text[512];
     clear_error(error);
-    if (!staging || !staging[0] || !staging_mark_path(staging, mark, sizeof(mark))) {
+    if (!staging || !staging[0] || !staging_mark_path(staging, mark, sizeof(mark)) ||
+        nk_platform_path_exceeds_limit(staging, true) ||
+        nk_platform_path_exceeds_limit(mark, false)) {
         set_error(error, "UPDATE_INSTALL_PATH", NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED),
                   UPDATE_INSTALL_TEXT(UPDATE_INSTALL_PATH_TOO_LONG_BODY,
                                       UPDATE_INSTALL_PATH_TOO_LONG_BODY_LINUX));
