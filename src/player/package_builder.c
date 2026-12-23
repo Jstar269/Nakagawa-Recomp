@@ -3620,6 +3620,23 @@ void package_builder_apply_event(
     }
 }
 
+/* The most bytes an environment value takes as UTF-8: Windows allows 32767 UTF-16 units. */
+#define BUILDER_ENV_UTF8_MAX (32767u * 3u + 1u)
+
+/* Environment variable `name` as UTF-8, for the caller to free; NULL when it is unset, empty or
+ * not text. The narrow getenv gives code-page bytes on Windows, which every file and process
+ * function here refuses, so a PATH folder named after an account called José stopped every
+ * build (#5558). */
+static char *builder_env(const char *name) {
+    char *value = (char *)malloc(BUILDER_ENV_UTF8_MAX);
+    if (!value) return NULL;
+    if (nk_platform_env_utf8(name, value, BUILDER_ENV_UTF8_MAX) != 1 || !value[0]) {
+        free(value);
+        return NULL;
+    }
+    return value;
+}
+
 /* Called with each "<PATH entry>/<name>" candidate; true ends the walk. */
 typedef bool (*PathCandidateFn)(const char *candidate, void *context);
 
@@ -3631,31 +3648,27 @@ typedef bool (*PathCandidateFn)(const char *candidate, void *context);
  * working directory is never searched for tools/nk_cli.py either. */
 static bool walk_path_candidates(const char *const *names, size_t name_count,
                                  PathCandidateFn accept, void *context) {
-    const char *path_env = getenv("PATH");
-    if (!path_env || !path_env[0]) return false;
-
-    char path_copy[32768];
-    safe_str_copy(path_copy, sizeof(path_copy), path_env);
+    char *path_env = builder_env("PATH");
     const char sep = nk_platform_path_list_separator();
-    char *dir = path_copy;
-    while (dir) {
+    char *dir = path_env;
+    bool accepted = false;
+    while (dir && !accepted) {
         char *next = strchr(dir, sep);
         if (next) *next++ = '\0';
         if (nk_platform_path_is_absolute(dir) && strlen(dir) < NK_MAX_PATH) {
-            for (size_t i = 0; i < name_count; i++) {
+            for (size_t i = 0; i < name_count && !accepted; i++) {
                 char candidate[NK_MAX_PATH * 2];
                 int written = snprintf(candidate, sizeof(candidate), "%.*s%c%s",
                                        NK_MAX_PATH - 1, dir,
                                        nk_platform_path_separator(), names[i]);
-                if (written > 0 && (size_t)written < sizeof(candidate) &&
-                    accept(candidate, context)) {
-                    return true;
-                }
+                accepted = written > 0 && (size_t)written < sizeof(candidate) &&
+                           accept(candidate, context);
             }
         }
         dir = next;
     }
-    return false;
+    free(path_env);
+    return accepted;
 }
 
 typedef struct {
@@ -3794,9 +3807,10 @@ static bool find_python_pass(bool only_315, char *out_path, size_t out_size) {
 
     /* 1. Check PYTHON environment variable. An explicit choice wins over the
      * 3.15-first search, so it accepts 3.14 as well. */
-    const char *env_py = ignore_external_python ? NULL : getenv("PYTHON");
-    if (env_py && env_py[0] &&
-        accept_python_env_value(env_py, out_path, out_size)) return true;
+    char *env_py = ignore_external_python ? NULL : builder_env("PYTHON");
+    const bool env_py_accepted = env_py && accept_python_env_value(env_py, out_path, out_size);
+    free(env_py);
+    if (env_py_accepted) return true;
 
 #if defined(_WIN32) || defined(_WIN64)
     /* 2. Check standard MSYS2 UCRT64 toolchain locations */
@@ -3874,14 +3888,14 @@ bool package_builder_find_python(char *out_path, size_t out_size) {
     return find_python_pass(false, out_path, out_size);
 }
 
-/* Append "<root>/<rel>" unless root is empty or the slots are full. */
+/* Append "<root>/<rel>" unless root is empty, the slots are full or the path does not fit. */
 static void cli_add_rooted(char out[][NK_MAX_PATH], int *count, int max_out,
                            const char *root, const char *rel) {
     if (!root || !root[0] || *count >= max_out) return;
     size_t len = strlen(root);
     bool has_sep = root[len - 1] == '/' || root[len - 1] == '\\';
-    snprintf(out[*count], NK_MAX_PATH, "%s%s%s", root, has_sep ? "" : "/", rel);
-    (*count)++;
+    int written = snprintf(out[*count], NK_MAX_PATH, "%s%s%s", root, has_sep ? "" : "/", rel);
+    if (written > 0 && written < NK_MAX_PATH) (*count)++;
 }
 
 int package_builder_cli_candidate_paths(
@@ -3914,10 +3928,11 @@ bool package_builder_find_cli(const char *install_root, char *out_path, size_t o
     if (!out_path || out_size == 0) return false;
     out_path[0] = '\0';
 
-    const char *override_root = getenv("NK_INSTALL_ROOT");
+    char *override_root = builder_env("NK_INSTALL_ROOT");
     char candidates[PACKAGE_BUILDER_CLI_MAX_CANDIDATES][NK_MAX_PATH];
     int count = package_builder_cli_candidate_paths(
         install_root, override_root, candidates, PACKAGE_BUILDER_CLI_MAX_CANDIDATES);
+    free(override_root);
     for (int i = 0; i < count; i++) {
         if (nk_platform_file_exists(candidates[i])) {
             if (nk_platform_absolute_path(candidates[i], out_path, out_size)) return true;
@@ -4013,9 +4028,14 @@ bool package_builder_find_tool_in_root(const char *name, const char *data_root,
         char bin[NK_MAX_PATH];
         char executable[NK_MAX_PATH];
         bool downloaded = false;
-        if (builder_resolve_toolchain_bin(NULL, data_root, getenv("PATH"), getenv("MSYS_PATH"),
-                                          package_builder_msys_default_prefix, bin, sizeof(bin),
-                                          &downloaded, NULL) && !downloaded) {
+        char *path_env = builder_env("PATH");
+        char *msys_hint = builder_env("MSYS_PATH");
+        const bool resolved = builder_resolve_toolchain_bin(
+            NULL, data_root, path_env, msys_hint, package_builder_msys_default_prefix, bin,
+            sizeof(bin), &downloaded, NULL);
+        free(path_env);
+        free(msys_hint);
+        if (resolved && !downloaded) {
             int n = snprintf(executable, sizeof(executable), "%s%c%s.exe", bin,
                              nk_platform_path_separator(), name);
             if (n > 0 && (size_t)n < sizeof(executable) && nk_platform_file_exists(executable)) {
@@ -4573,8 +4593,7 @@ NkResult package_builder_start(
     }
     argv[argc] = NULL;
 
-    char path_override[32768];
-    char path_environment[32784];
+    char *path_environment = NULL; /* "PATH=" and the child's PATH */
     /* "VULKAN_SDK=" + the bundle root (shorter than NK_MAX_PATH) + the UCRT64 prefix. */
     char vulkan_environment[NK_MAX_PATH + 64];
     /* PATH, two Vulkan entries, and with a renamed build (#3395) its two
@@ -4583,16 +4602,16 @@ NkResult package_builder_start(
     const char *envp[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
     int envc = 0;
     char toolchain_bin[NK_MAX_PATH];
-    const char *msys_hint = NULL;
+    char *msys_hint = NULL;
     const char *msys_default = NULL;
 #if defined(_WIN32) || defined(_WIN64)
     /* The system MSYS2 UCRT64 candidates, in the order the resolver tries them:
        a UCRT64 bin already on PATH, then an explicit MSYS_PATH, then the default
        install (docs/SETUP.md, "PATH order"). */
-    msys_hint = getenv("MSYS_PATH");
+    msys_hint = builder_env("MSYS_PATH");
     msys_default = package_builder_msys_default_prefix;
 #endif
-    const char *old_path = getenv("PATH");
+    char *old_path = builder_env("PATH");
     bool downloaded;
     bool download_path_not_one_entry = false;
     bool toolchain_selected = false;
@@ -4600,12 +4619,16 @@ NkResult package_builder_start(
     if (builder_resolve_toolchain_bin(session->prerequisites_root, user_data_root,
                                       old_path, msys_hint, msys_default,
                                       toolchain_bin, sizeof(toolchain_bin), &downloaded,
-                                      &download_path_not_one_entry) &&
-        package_builder_compose_build_path(toolchain_bin, old_path, path_override,
-                                           sizeof(path_override))) {
-        int written = snprintf(path_environment, sizeof(path_environment), "PATH=%s",
-                               path_override);
-        if (written > 0 && (size_t)written < sizeof(path_environment)) {
+                                      &download_path_not_one_entry)) {
+        static const char prefix[] = "PATH=";
+        const size_t skip = sizeof(prefix) - 1u;
+        /* The prefix, the separator between the two and the terminator. */
+        const size_t size = skip + strlen(toolchain_bin) + (old_path ? strlen(old_path) : 0u) + 2u;
+        path_environment = (char *)malloc(size);
+        if (path_environment) memcpy(path_environment, prefix, skip);
+        if (path_environment &&
+            package_builder_compose_build_path(toolchain_bin, old_path, path_environment + skip,
+                                               size - skip)) {
             envp[envc++] = path_environment;
             toolchain_selected = true;
             if (downloaded && package_builder_toolchain_download_available()) {
@@ -4614,6 +4637,8 @@ NkResult package_builder_start(
             }
         }
     }
+    free(old_path);
+    free(msys_hint);
     /* The fallback note only when another toolchain was selected: with nothing to fall
        back on there is no developer toolchain in use, and the note must not say so.
        It also says how to make the downloaded tools usable again (#4205). */
@@ -4636,6 +4661,7 @@ NkResult package_builder_start(
             : snprintf(vulkan_environment, sizeof(vulkan_environment),
                        "VULKAN_SDK=%s%cmsys64%cucrt64", session->prerequisites_root, sep, sep);
         if (written <= 0 || (size_t)written >= sizeof(vulkan_environment)) {
+            free(path_environment);
             session->is_failed = true;
             session->current_stage = PACKAGE_BUILD_STAGE_FAILED;
             safe_str_copy(session->failure_boundary, sizeof(session->failure_boundary),
@@ -4663,6 +4689,7 @@ NkResult package_builder_start(
         package_build_speed_priority(session->build_speed),
         &session->process
     );
+    free(path_environment);
 
     if (!spawned) {
         session->is_building = false;
