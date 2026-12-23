@@ -3258,6 +3258,7 @@ void sr_hle_release_thread_resources(uint32_t thread_uid) {
         if (abandoned) savedata_dialog_work_abandoned(abandoned);
         io_cwd_release_thread(thread_uid);
         hle_io_release_thread(thread_uid);
+        hle_audio_release_thread(thread_uid);
         mbx_remove_thread_waiters(thread_uid);
         sr_hle_lwmutex_release_thread(thread_uid);
 

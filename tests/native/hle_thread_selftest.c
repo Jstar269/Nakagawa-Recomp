@@ -24947,6 +24947,175 @@ static void test_audio_reserve_auto_channel_order(void) {
     sr_hle_test_audio_reset();
 }
 
+/* One thread waits on an output at a time (#5649). PSPAutotests tests/audio/blocking/contend.expected
+ * at 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a PSP; corroborative here): while one
+ * thread waits in a blocking output, a second blocking or non-blocking output on that channel
+ * returns 0x80260002 at once, and so do a release, a new length and a new format; the waiting call
+ * then returns its length and the channel releases. The refused output is recorded for Output2 too.
+ * SRC and Vaudio share Output2's slot and take the same rule by inference. The second caller runs
+ * inside the first one's wait, where the scheduler would run it.
+ *
+ * MUTANT: drop the audio_waiting check in audio_output_mode -- the second output is pushed too.
+ * MUTANT: drop it in audio_src_output -- the 48000 Hz cell pushes twice.
+ * MUTANT: leave the record set after the wait -- the output after it is refused. */
+enum { AUDIO_CONTEND_BUF = 0x08a00000u, AUDIO_CONTEND_BUSY = 0x80260002u };
+static uint32_t s_contend_nid, s_contend_a0, s_contend_a1, s_contend_a2;
+static unsigned s_contend_waits;
+static uint32_t s_contend_got[7];
+
+static void audio_contend_second_thread(uint32_t us) {
+    enum { NID_SCE_AUDIO_OUTPUT_PANNED = 0xe2d56b2du };
+    CpuState cpu;
+    (void)us;
+    if (s_contend_waits++) return;
+    s_contend_got[0] = audio_dispatch(&cpu, s_contend_nid, s_contend_a0, s_contend_a1, s_contend_a2);
+    if (s_contend_nid == NID_SCE_AUDIO_OUTPUT_BLOCKING) {
+        s_audio_queue_seq_len = 0;   /* no queue to see: only the waiting thread makes it busy */
+        s_audio_queue_result = 0;
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[5] = cpu.r[6] = 0x8000u; cpu.r[7] = AUDIO_CONTEND_BUF;
+        s_contend_got[1] = sr_syscall(&cpu, NID_SCE_AUDIO_OUTPUT_PANNED);
+        s_contend_got[2] = audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RELEASE, 0u, 0u, 0u);
+        s_contend_got[3] = audio_dispatch(&cpu, NID_SCE_AUDIO_SET_DATA_LEN, 0u, 1024u, 0u);
+        s_contend_got[4] = audio_dispatch(&cpu, NID_SCE_AUDIO_CHANGE_CHANNEL_CONFIG, 0u, 0x10u, 0u);
+        s_contend_got[5] = audio_dispatch(&cpu, NID_SCE_AUDIO_CHANGE_VOLUME, 0u, 0x4000u, 0x4000u);
+        s_contend_got[6] = audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 1u, 64u, 0u);
+    } else {
+        s_contend_got[1] = audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RELEASE, 0u, 0u, 0u);
+        s_contend_got[2] = audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RELEASE, 0u, 0u, 0u);
+    }
+}
+
+/* One output that waits once (the queue starts three periods deep), with the second caller in it. */
+static uint32_t audio_contend_run(uint32_t nid, uint32_t a0, uint32_t a1, uint32_t a2, int frames) {
+    CpuState cpu;
+    s_contend_nid = nid; s_contend_a0 = a0; s_contend_a1 = a1; s_contend_a2 = a2;
+    s_contend_waits = 0u;
+    memset(s_contend_got, 0, sizeof(s_contend_got));
+    s_audio_push_calls = 0u;
+    s_audio_queue_calls = 0u;
+    s_audio_queue_seq[0] = 3 * frames;
+    s_audio_queue_seq[1] = 0;
+    s_audio_queue_seq_len = 2;
+    sr_hle_test_audio_wait_hook(audio_contend_second_thread);
+    const uint32_t first = audio_dispatch(&cpu, nid, a0, a1, a2);
+    sr_hle_test_audio_wait_hook(NULL);
+    s_audio_queue_seq_len = 0;
+    return first;
+}
+
+static void test_audio_second_thread_on_one_output_is_refused(void) {
+    CpuState cpu;
+    int reserved = 0, format = -1;
+    uint32_t frames = 0u;
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_audio_reset();
+    audio_fixture_reset();
+
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 2048u, 0u) == 0u,
+           "contend: a 2048-frame channel is reserved");
+    expect(audio_contend_run(NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x7fffu, AUDIO_CONTEND_BUF, 2048) == 2048u &&
+               s_contend_waits == 1u,
+           "contend: the thread that waits gets its length");
+    expect(s_contend_got[0] == AUDIO_CONTEND_BUSY,
+           "contend: a second blocking output is refused as busy, without a wait of its own");
+    expect(s_contend_got[1] == AUDIO_CONTEND_BUSY, "contend: a non-blocking output is refused as busy");
+    expect(s_audio_push_calls == 1u, "contend: only the waiting thread's buffer is played");
+    expect(s_contend_got[2] == AUDIO_CONTEND_BUSY && s_contend_got[3] == AUDIO_CONTEND_BUSY &&
+               s_contend_got[4] == AUDIO_CONTEND_BUSY,
+           "contend: a release, a new length and a new format are refused as busy");
+    expect(s_contend_got[5] == 0u, "contend: a new volume is taken");
+    expect(s_contend_got[6] == 1u, "contend: another channel is not affected");
+    expect(sr_hle_test_audio_state(0u, &reserved, &frames, &format) && reserved == 1 && frames == 2048u &&
+               format == 0, "contend: the refused calls change nothing");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x7fffu, AUDIO_CONTEND_BUF) == 2048u &&
+               audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RELEASE, 0u, 0u, 0u) == 0u,
+           "contend: after the wait the channel plays and releases again");
+
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RESERVE, 2048u, 0u, 0u) == 0u,
+           "contend: Output2 is reserved");
+    (void)audio_contend_run(NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0x7fffu, AUDIO_CONTEND_BUF, 0u, 2048);
+    expect(s_contend_got[0] == AUDIO_CONTEND_BUSY && s_audio_push_calls == 1u,
+           "contend: a second Output2 output is refused as busy and plays nothing");
+    expect(s_contend_got[1] == 0x80268002u, "contend: Output2 is not released under a waiting thread");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RELEASE, 0u, 0u, 0u) == 0u,
+           "contend: Output2 releases after the wait");
+
+    static const uint32_t rates[] = {44100u, 48000u};
+    for (unsigned i = 0; i < 2u; i++) {
+        expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RESERVE, 1024u, rates[i], 2u) == 0u,
+               "contend: SRC is reserved");
+        expect(audio_contend_run(NID_SCE_AUDIO_SRC_OUTPUT_BLOCKING, 0x7fffu, AUDIO_CONTEND_BUF, 0u, 1024) ==
+                       1024u &&
+                   s_contend_got[0] == AUDIO_CONTEND_BUSY && s_audio_push_calls == 1u,
+               "contend: a second SRC output is refused as busy and plays nothing");
+        expect(s_contend_got[2] == 0x80268002u, "contend: SRC is not released under a waiting thread");
+        expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RELEASE, 0u, 0u, 0u) == 0u,
+               "contend: SRC releases after the wait");
+    }
+    sr_hle_test_audio_reset();
+    audio_fixture_reset();
+    reset_fixture();
+}
+
+/* A thread terminated while it waits in an output gives the channel back (#5649): its call never
+ * returns, so without that the channel would answer busy for the rest of the run. Real threads on
+ * the real scheduler. What a PSP does here is unmeasured.
+ *
+ * MUTANT: drop the hle_audio_release_thread call in sr_hle_release_thread_resources -- the output
+ *   after the termination is refused as busy. */
+enum { AUDIO_GONE_MAIN = 0x08990400u, AUDIO_GONE_HELPER = 0x08990440u };
+static uint32_t s_audio_gone_while, s_audio_gone_after;
+static int s_audio_gone_parked, s_audio_gone_returned;
+
+static void audio_gone_helper_fn(CpuState *cpu) {
+    CpuState call;
+    (void)audio_dispatch(&call, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x7fffu, AUDIO_CONTEND_BUF);
+    s_audio_gone_returned = 1;
+    cpu->r[2] = 0u;
+}
+
+static void audio_gone_main_fn(CpuState *cpu) {
+    CpuState call;
+    const uint32_t helper = sched_create_thread(AUDIO_GONE_HELPER, sched_current_priority() - 1, 0x2000u);
+    expect(helper != 0u && sched_start_thread(helper, 0u, 0u) == 0u, "audio thread end: the helper starts");
+    sched_delay_current(1000u);
+    const TCB *t = tcb_by_uid(helper);
+    s_audio_gone_parked = t && t->state == TH_WAIT_DELAY;
+    s_audio_queue_result = 0;   /* no queue to wait for: only the helper makes the channel busy */
+    s_audio_gone_while = audio_dispatch(&call, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x7fffu, AUDIO_CONTEND_BUF);
+    expect(sched_terminate_thread(helper) == 0u, "audio thread end: the waiting helper is terminated");
+    s_audio_gone_after = audio_dispatch(&call, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x7fffu, AUDIO_CONTEND_BUF);
+    cpu->r[2] = 0u;
+}
+
+static void test_audio_output_is_free_after_its_waiting_thread_ends(void) {
+    CpuState cpu;
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    sr_hle_test_audio_reset();
+    audio_fixture_reset();
+    s_audio_gone_while = s_audio_gone_after = 0u;
+    s_audio_gone_parked = s_audio_gone_returned = 0;
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 1024u, 0u) == 0u,
+           "audio thread end: a channel is reserved");
+    s_audio_queue_result = 44100;   /* about a second of sound ahead: the helper waits */
+    sr_test_register_guest_fn(AUDIO_GONE_MAIN, audio_gone_main_fn);
+    sr_test_register_guest_fn(AUDIO_GONE_HELPER, audio_gone_helper_fn);
+    g_worker_uid = SR_ROLE_UID_NONE;
+    memset(s_cpu, 0, sizeof(*s_cpu));
+    sched_run(AUDIO_GONE_MAIN, 0u, 0u);
+    expect(s_audio_gone_parked && !s_audio_gone_returned, "audio thread end: the helper waited in its output");
+    expect(s_audio_gone_while == AUDIO_CONTEND_BUSY, "audio thread end: the channel is busy while it waits");
+    expect(s_audio_gone_after == 1024u, "audio thread end: the channel plays again after the termination");
+    sr_test_guest_fn_reset();
+    sr_hle_test_audio_reset();
+    audio_fixture_reset();
+    reset_fixture();
+}
+
 /* Regular output and release refuse a channel that is out of range or not reserved, and
  * sceAudioOutputPanned is the non-blocking form (audit 2026-11-17). The refusal codes and the
  * busy rule are PPSSPP-derived, not PSP-measured (hrydgard/ppsspp
@@ -84445,6 +84614,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_wait_thread_end_cb_execution();
     test_audio_regular_contract_safety();
     test_audio_reserve_auto_channel_order();
+    test_audio_second_thread_on_one_output_is_refused();
+    test_audio_output_is_free_after_its_waiting_thread_ends();
     test_audio_regular_output_refuses_bad_channels();
     test_audio_regular_output_refuses_bad_volumes();
     test_audio_output_panned_blocking_unreserved_channel();
