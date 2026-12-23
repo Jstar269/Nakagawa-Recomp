@@ -2302,6 +2302,33 @@ static uint32_t ms0_rename_nt_status(LONG status) {
             status == MS0_NT_STATUS_OBJECT_PATH_NOT_FOUND) ? 0x80010002u : 0x80010005u;
 }
 
+/* Renames given up on because their end could not be awaited; each one's name buffer and status
+ * block stay allocated (ms0_rename_nt). At the bound no further rename is started, so a guest that
+ * repeats one keeps a few hundred KiB at most (#4487). */
+#define MS0_RENAMES_KEPT_MAX 4u
+static unsigned s_ms0_renames_kept;
+
+#ifdef SR_HLE_THREAD_SELFTEST
+/* Test-only faults (#4487): the native call stays pending and its wait fails; the 1-based
+ * final-path check whose name grows between its two queries (1 the source, 2 the destination's
+ * folder; 0 none); and the leaf check's scratch buffer cannot be allocated. */
+static int s_test_rename_wait_fails;
+static int s_test_rename_grow_check;
+static int s_test_rename_checks;
+static int s_test_rename_leaf_alloc_fails;
+void sr_hle_test_rename_faults(int wait_fails, int grow_check, int leaf_alloc_fails) {
+    s_test_rename_wait_fails = wait_fails;
+    s_test_rename_grow_check = grow_check;
+    s_test_rename_checks = 0;
+    s_test_rename_leaf_alloc_fails = leaf_alloc_fails;
+}
+unsigned sr_hle_test_renames_kept(int reset) {
+    unsigned kept = s_ms0_renames_kept;
+    if (reset) s_ms0_renames_kept = 0;
+    return kept;
+}
+#endif
+
 /* The leaf handed to the native call must be one plain component under the same policy every
  * guest path component already passes (sr_vfs_is_safe_component: not empty, "." or "..", no
  * separator, colon, wildcard, redirect or control character, no trailing dot or space, no
@@ -2313,7 +2340,11 @@ static int ms0_rename_leaf_ok(const wchar_t *leaf) {
     if (!leaf || !leaf[0]) return 0;
     int need = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, leaf, -1, NULL, 0, NULL, NULL);
     if (need <= 1) return 0;
-    char *utf8 = (char *)malloc((size_t)need);
+    char *utf8 = NULL;
+#ifdef SR_HLE_THREAD_SELFTEST
+    if (!s_test_rename_leaf_alloc_fails)
+#endif
+        utf8 = (char *)malloc((size_t)need);
     if (!utf8) return -1;
     int ok = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, leaf, -1, utf8, need, NULL, NULL) == need &&
              sr_vfs_is_safe_component(utf8, (size_t)need - 1u);
@@ -2345,7 +2376,10 @@ static int ms0_rename_handle_where(HANDLE h, const wchar_t *canonical_root) {
     if (need <= 1u || need > MS0_RENAME_FINAL_PATH_MAX) return -1;
     wchar_t *final_path = (wchar_t *)malloc((size_t)need * sizeof(wchar_t));
     if (!final_path) return -1;
-    const DWORD len = GetFinalPathNameByHandleW(h, final_path, need, flags);
+    DWORD len = GetFinalPathNameByHandleW(h, final_path, need, flags);
+#ifdef SR_HLE_THREAD_SELFTEST
+    if (++s_test_rename_checks == s_test_rename_grow_check) len = need + 8u;
+#endif
     int where;
     if (len == 0 || len >= need)
         where = -1; /* failed, or the name grew between the two queries */
@@ -2374,6 +2408,11 @@ static uint32_t ms0_rename_nt(HANDLE src, HANDLE dir, const wchar_t *leaf) {
                         "refused (0x80010005), never done by path\n");
         return 0x80010005u;
     }
+    if (s_ms0_renames_kept >= MS0_RENAMES_KEPT_MAX) {
+        fprintf(stderr, "sceIoRename: RENAME_WAIT_FAILED: the end of %u earlier renames could not be "
+                        "awaited; no further rename is started (0x80010005)\n", s_ms0_renames_kept);
+        return 0x80010005u;
+    }
     const size_t name_chars = wcslen(leaf);
     const size_t head = offsetof(Ms0NtRenameInformation, FileName);
     if (name_chars == 0 || name_chars > ((size_t)ULONG_MAX - head) / sizeof(WCHAR) - 1u)
@@ -2392,16 +2431,31 @@ static uint32_t ms0_rename_nt(HANDLE src, HANDLE dir, const wchar_t *leaf) {
         free(ri);
         return 0x80010005u;
     }
-    LONG status = set_info(src, iosb, ri, (ULONG)total, MS0_NT_FILE_RENAME_INFORMATION);
+    LONG status = MS0_NT_STATUS_PENDING;
+#ifdef SR_HLE_THREAD_SELFTEST
+    if (!s_test_rename_wait_fails)
+#endif
+        status = set_info(src, iosb, ri, (ULONG)total, MS0_NT_FILE_RENAME_INFORMATION);
     if (status == MS0_NT_STATUS_PENDING) {
-        /* The source handle is synchronous, so this is not expected; if the call still pends,
-         * it has not finished: wait on the handle and take the status block's result. */
-        status = WaitForSingleObject(src, INFINITE) == WAIT_OBJECT_0 ? iosb->u.Status
-                                                                     : MS0_NT_STATUS_PENDING;
-        /* A wait that failed leaves the kernel possibly still holding the buffer and the
-         * status block, so neither is released or trusted (both stay allocated): the rename
-         * reports a host error. */
-        if (status == MS0_NT_STATUS_PENDING) return 0x80010005u;
+        /* Neither half is expected: the source was opened without FILE_FLAG_OVERLAPPED, so the
+         * kernel ends the call before it returns, and an endless wait on a handle opened with
+         * SYNCHRONIZE fails only when the handle itself is broken. If the call pends all the
+         * same, wait on the handle and take the status block's result. */
+        DWORD waited = WAIT_FAILED;
+#ifdef SR_HLE_THREAD_SELFTEST
+        if (!s_test_rename_wait_fails)
+#endif
+            waited = WaitForSingleObject(src, INFINITE);
+        status = waited == WAIT_OBJECT_0 ? iosb->u.Status : MS0_NT_STATUS_PENDING;
+        if (status == MS0_NT_STATUS_PENDING) {
+            /* The kernel may still hold the buffer and the status block, and nothing will tell
+             * when it lets go: they are not freed or trusted, but counted. */
+            s_ms0_renames_kept++;
+            fprintf(stderr, "sceIoRename: RENAME_WAIT_FAILED: the rename's end could not be awaited "
+                            "(wait=%lu); 0x80010005, its buffers stay allocated (%u of %u)\n",
+                    waited, s_ms0_renames_kept, MS0_RENAMES_KEPT_MAX);
+            return 0x80010005u;
+        }
     }
     free(iosb);
     free(ri);

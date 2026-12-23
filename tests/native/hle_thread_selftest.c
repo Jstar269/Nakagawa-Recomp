@@ -9707,6 +9707,8 @@ static void test_ms0_unified_namespace(void) {
  * A host that cannot make a junction reports the link cases as a named SKIP. */
 extern void sr_hle_test_set_rename_after_check(void (*hook)(void *), void *ctx);
 extern int sr_hle_test_rename_leaf_ok(const wchar_t *leaf);
+extern void sr_hle_test_rename_faults(int wait_fails, int grow_check, int leaf_alloc_fails);
+extern unsigned sr_hle_test_renames_kept(int reset);
 
 typedef struct {
     char real[512], moved[512], outside[512];
@@ -10147,6 +10149,56 @@ static void test_ms0_rename_long_source(void) {
         *sep = L'\0';
     }
     RemoveDirectoryW(root);
+    hle_test_setenv("SR_MEMSTICK", save_ms);
+    free(save_ms);
+}
+
+/* #4487: host faults inside the rename. Each is refused with 0x80010005 and leaves both files as
+ * they were: a final path (the source's, then the destination folder's) that grows between its two
+ * queries, and a leaf check without its scratch buffer. A rename whose end cannot be awaited keeps
+ * its buffers, counted; after four no further rename is started, so the kept memory is bounded. */
+static void test_ms0_rename_host_faults(void) {
+    static const char ms_root[] = HLE_BUILD_ROOT "/hle_ms0_rename_faults";
+    static const struct { int grow_check, leaf_alloc_fails; const char *what; } faults[] = {
+        { 1, 0, "#4487 a source path that grows between its queries is refused, both files intact" },
+        { 2, 0, "#4487 a folder path that grows between its queries is refused, both files intact" },
+        { 0, 1, "#4487 a leaf check without memory is refused, both files intact" },
+    };
+    const char *old_ms = getenv("SR_MEMSTICK");
+    char *save_ms = old_ms ? (char *)malloc(strlen(old_ms) + 1u) : NULL;
+    if (save_ms) memcpy(save_ms, old_ms, strlen(old_ms) + 1u);
+    ms0rn_rmtree(ms_root);
+    nk_platform_mkdir_p(ms_root);
+    hle_test_setenv("SR_MEMSTICK", ms_root);
+    sr_hle_init();
+    ms0rn_put_guest("ms0:/FROM.BIN", "from");
+    ms0rn_put_guest("ms0:/TO.BIN", "to");
+    for (size_t i = 0; i < sizeof(faults) / sizeof(faults[0]); i++) {
+        sr_hle_test_rename_faults(0, faults[i].grow_check, faults[i].leaf_alloc_fails);
+        uint32_t rc = ms0rn_rename("ms0:/FROM.BIN", "ms0:/TO.BIN");
+        sr_hle_test_rename_faults(0, 0, 0);
+        expect(rc == 0x80010005u && ms0rn_has_guest("ms0:/FROM.BIN", "from") &&
+                   ms0rn_has_guest("ms0:/TO.BIN", "to"), faults[i].what);
+    }
+    expect(sr_hle_test_renames_kept(1) == 0u, "#4487 a rename that ends keeps no buffer");
+    for (unsigned i = 1; i <= 6u; i++) {
+        sr_hle_test_rename_faults(1, 0, 0);
+        uint32_t rc = ms0rn_rename("ms0:/FROM.BIN", "ms0:/TO.BIN");
+        sr_hle_test_rename_faults(0, 0, 0);
+        expect(rc == 0x80010005u && ms0rn_has_guest("ms0:/FROM.BIN", "from") &&
+                   ms0rn_has_guest("ms0:/TO.BIN", "to"),
+               "#4487 a rename whose end cannot be awaited is a host error, both files intact");
+        expect(sr_hle_test_renames_kept(0) == (i < 4u ? i : 4u),
+               "#4487 the kept buffers are counted and stop at the bound");
+    }
+    expect(ms0rn_rename("ms0:/FROM.BIN", "ms0:/TO.BIN") == 0x80010005u &&
+               ms0rn_has_guest("ms0:/FROM.BIN", "from"),
+           "#4487 at the bound no further rename is started");
+    (void)sr_hle_test_renames_kept(1);
+    expect(ms0rn_rename("ms0:/FROM.BIN", "ms0:/TO.BIN") == 0u && ms0rn_gone_guest("ms0:/FROM.BIN") &&
+               ms0rn_has_guest("ms0:/TO.BIN", "from"),
+           "#4487 the same rename succeeds without a fault");
+    ms0rn_rmtree(ms_root);
     hle_test_setenv("SR_MEMSTICK", save_ms);
     free(save_ms);
 }
@@ -84430,6 +84482,7 @@ static int hle_selftest_main(int argc, char **argv) {
 #ifdef _WIN32
     test_ms0_rename_open_handle();
     test_ms0_rename_long_source();
+    test_ms0_rename_host_faults();
 #endif
 #ifndef _WIN32
     test_posix_host_path_components();
