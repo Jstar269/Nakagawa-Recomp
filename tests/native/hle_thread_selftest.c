@@ -39158,7 +39158,7 @@ static void rq_drain(CpuState *cpu) { (void)rq_call(cpu, NID_CNW_DELAY_THREAD, 5
 static void rq_check(CpuState *cpu, const char *cell, const char *want) {
     char msg[160];
     rq_drain(cpu);
-    snprintf(msg, sizeof msg, "ready queue: %s: %s, as recorded (got %s)", cell, want, s_rq_log);
+    snprintf(msg, sizeof msg, "ready queue: %s: %s (got %s)", cell, want, s_rq_log);
     expect(strcmp(s_rq_log, want) == 0, msg);
     for (int i = 0; i < 4; i++)
         if (s_rq_uid[i]) (void)rq_call(cpu, NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, s_rq_uid[i], 0u, 0u, 0u);
@@ -60343,6 +60343,40 @@ static void test_sema_fifo_callback_keeps_the_place(void) {
     expect(c1.returned && c1.ret == 0u && c2.returned && c2.ret == 0u,
            "sema FIFO: both threads get their count");
     (void)b1_call(NID_RV_DELETE_CALLBACK, cb, 0u, 0u, 0u);
+    rv_end(t1); rv_end(t2);
+    wsv_delete(sema);
+    sr_test_guest_fn_reset();
+    (void)self;
+    s_cur = -1;
+}
+
+/* The first thread of the queue is terminated while a callback of its WaitSemaCB waits: the thread
+ * queued behind it is served. MUTANT: drop the record around the dispatch -- it stays blocked. */
+static void sfq_waiting_callback_fn(CpuState *cpu) {
+    s_rv_cb_calls++;
+    (void)b1_call(NID_CNW_DELAY_THREAD, 100000u, 0u, 0u, 0u);
+    cpu->r[2] = 0u;
+}
+static void test_sema_fifo_termination_in_a_callback(void) {
+    TCB *self = wsv_begin();
+    sr_test_register_guest_fn(RV_CB_ENTRY, sfq_waiting_callback_fn);
+    s_rv_cb_calls = 0;
+    const uint32_t sema = wsv_create(1, 10);
+    RvCall c1 = { NID_CNW_WAIT_SEMA_CB, { sema, 5u, 0u, 0u }, 0u, 0 };
+    RvCall c2 = { NID_CNW_WAIT_SEMA, { sema, 1u, 0u, 0u }, 0u, 0 };
+    TCB *t1 = rv_spawn(&c1, 0x1f1u, 33);
+    TCB *t2 = rv_spawn(&c2, 0x1f2u, 33);
+    (void)rv_make_pending_callback(t1);
+    rv_resume(t1);
+    expect(s_rv_cb_calls == 1u && t1->state == TH_WAIT_DELAY && t2->state == TH_WAIT_OBJ,
+           "sema FIFO: the first thread's callback waits, the second thread stays queued");
+    b1_expect(b1_call(NID_SCE_KERNEL_TERMINATE_THREAD, t1->uid, 0u, 0u, 0u), 0u,
+              "sema FIFO: TerminateThread in a callback");
+    expect(t2->state == TH_READY && wsv_count(sema) == 0,
+           "sema FIFO: the second thread is served when the first one ends in a callback");
+    if (t2->state != TH_READY) (void)wsv_wait(NID_WSV_SIGNAL_SEMA, sema, 1u, 0u);
+    rv_resume(t2);
+    expect(c2.returned && c2.ret == 0u, "sema FIFO: the second thread returns 0");
     rv_end(t1); rv_end(t2);
     wsv_delete(sema);
     sr_test_guest_fn_reset();
@@ -85103,6 +85137,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sema_signal_counts_waiting_threads();
     test_sema_fifo_arrivals_wait_their_turn();
     test_sema_fifo_callback_keeps_the_place();
+    test_sema_fifo_termination_in_a_callback();
     test_hle_liveness_event_handoff();
     test_hle_liveness_callback_reblock();
     test_hle_liveness_timeout_cancel_delete();

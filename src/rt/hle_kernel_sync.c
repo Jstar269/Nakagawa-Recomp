@@ -1322,16 +1322,16 @@ static int sema_waiter_live(const SemaWaiter *w) {
     return w->active && sched_thread_run_status(w->thread, &rs) == 0 &&
            rs.waitType == 3u && rs.waitId == w->sema;
 }
-static void sema_waiter_end(void) {
-    uint32_t self = sched_current_uid();
+/* End one call's record. A thread can have several: a callback of its WaitSemaCB may wait too. */
+static void sema_waiter_end(uint64_t order) {
     for (int i = 0; i < SEMA_WAITER_MAX; i++)
-        if (s_sema_waiters[i].active && s_sema_waiters[i].thread == self) s_sema_waiters[i].active = 0;
+        if (s_sema_waiters[i].active && s_sema_waiters[i].order == order) s_sema_waiters[i].active = 0;
 }
 /* *order is the call's place in the queue: 0 before its first block, which gives it one. A
  * WaitSemaCB that blocks again after its callbacks keeps its place. */
 static void sema_waiter_begin(uint32_t sema, int need, uint64_t *order) {
-    sema_waiter_end();
-    if (!*order) *order = ++s_sema_wait_order;
+    if (*order) sema_waiter_end(*order);
+    else *order = ++s_sema_wait_order;
     for (int pass = 0; pass < 2; pass++) {
         for (int i = 0; i < SEMA_WAITER_MAX; i++)
             if (!s_sema_waiters[i].active) {
@@ -1417,6 +1417,7 @@ static int sema_serve_head(uint32_t sema) {
 }
 static void sema_waiter_left(uint32_t object) { (void)sema_serve_head(object); }
 void sr_hle_sema_release_thread(uint32_t thread_uid) {
+    /* The thread may still read as blocked here; its record is gone, so it holds nobody back. */
     for (int i = 0; i < SEMA_WAITER_MAX; i++) {
         if (!s_sema_waiters[i].active || s_sema_waiters[i].thread != thread_uid) continue;
         s_sema_waiters[i].active = 0;
@@ -1570,7 +1571,7 @@ static uint32_t h_WaitSema(CpuState *s) {
             }
             sema_waiter_begin(uid, need, &order);
             const int timed_out = sched_block_on_timeout(uid, usec);
-            sema_waiter_end();
+            sema_waiter_end(order);
             if (timed_out) {
                 /* Measured (PSP-B2-01): an expired timed wait writes the
                  * remaining time (0 at the deadline) to *timeout and answers
@@ -1581,7 +1582,7 @@ static uint32_t h_WaitSema(CpuState *s) {
         } else {
             sema_waiter_begin(uid, need, &order);
             sched_block_on(uid);
-            sema_waiter_end();
+            sema_waiter_end(order);
         }
         /* Measured (PSP-B2-01): a cancelled/deleted/released wait answers
          * its wake result instead of resuming into a satisfied count. A
@@ -1630,7 +1631,11 @@ static uint32_t h_WaitSemaCB(CpuState *s) {
     }
     while (m->count < need || sema_waiting_ahead(m, order)) {
         if (sr_thread_has_pending_callbacks(sched_current_uid())) {
+            /* A record that is not live: if the thread ends in a callback, the threads queued
+             * behind this call are served (sr_hle_sema_release_thread). */
+            if (order) sema_waiter_begin(uid, need, &order);
             sr_thread_dispatch_callbacks();
+            if (order) sema_waiter_end(order);
             m = sync_find(uid, SYNC_KIND_SEMA); if (!m) return sema_wait_gone(uid, "sceKernelWaitSemaCB");
             sched_vtime_refresh();
             continue;
@@ -1651,7 +1656,7 @@ static uint32_t h_WaitSemaCB(CpuState *s) {
             sema_waiter_begin(uid, need, &order);
             blocked = 1;
             int timed_out = sched_block_on_timeout(uid, remaining);
-            sema_waiter_end();
+            sema_waiter_end(order);
             sched_set_current_cb_wait(0);
             if (timed_out) {
                 /* Measured (PSP-B2-01): same remaining-0 contract after
@@ -1664,7 +1669,7 @@ static uint32_t h_WaitSemaCB(CpuState *s) {
             sched_set_current_wait_kind(3);
             sema_waiter_begin(uid, need, &order);
             sched_block_on(uid);
-            sema_waiter_end();
+            sema_waiter_end(order);
             sched_set_current_cb_wait(0);
         }
         /* Measured (PSP-B2-01): a cancelled/deleted/released wait answers
