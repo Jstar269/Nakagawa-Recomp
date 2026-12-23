@@ -5387,6 +5387,37 @@ const char *player_app_local_play_blocked_text(const PlayerApp *app) {
     return NK_UI_STR(SETTINGS_LOCAL_PLAY_NETWORK_REFUSED);
 }
 
+void player_app_check_local_play_address(PlayerApp *app) {
+    uint32_t ip = 0u;
+    unsigned prefix = 0u;
+    if (!app) return;
+    /* A joining address has no prefix: it is another device's. */
+    app->local_play_address_gone =
+        player_app_local_play_consented(&app->settings) &&
+        nk_relay_parse_ipv4_prefix(app->settings.local_play_address, &ip, &prefix) &&
+        nk_lan_host_address_missing(ip);
+}
+
+bool player_app_local_play_address_gone_text(const PlayerApp *app, bool settings_row, char *out,
+                                             size_t out_size) {
+    char shown[PLAYER_LOCAL_PLAY_ADDRESS_MAX];
+    if (!out || out_size == 0u) return false;
+    out[0] = '\0';
+    if (!app || !app->local_play_address_gone ||
+        !player_app_local_play_consented(&app->settings)) {
+        return false;
+    }
+    if (settings_row) {
+        /* The row shows two lines, so its sentence is short and leaves the old address out. */
+        snprintf(out, out_size, "%s", NK_UI_STR(SETTINGS_LOCAL_PLAY_ADDRESS_GONE));
+        return true;
+    }
+    snprintf(shown, sizeof(shown), "%.*s", (int)strcspn(app->settings.local_play_address, "/"),
+             app->settings.local_play_address);
+    snprintf(out, out_size, NK_UI_STR(TITLE_LOCAL_PLAY_ADDRESS_GONE_FORMAT), shown);
+    return true;
+}
+
 static void player_local_play_open_card(PlayerApp *app, const char *address) {
     app->local_play_card = true;
     app->online_play_card_server[0] = '\0';
@@ -5506,6 +5537,7 @@ bool player_app_local_play_turn_on(PlayerApp *app) {
     snprintf(app->settings.local_play_consent, sizeof(app->settings.local_play_consent), "%s",
              app->local_play_card_address);
     app->settings.local_play = true;
+    player_app_check_local_play_address(app);
     app->local_play_card = false;
     app->local_play_card_address[0] = '\0';
     snprintf(shown, sizeof(shown), "%s", app->settings.local_play_address);

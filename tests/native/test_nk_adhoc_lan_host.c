@@ -462,6 +462,8 @@ static void test_address_rules(void) {
                   a == mine[i].address && pl == mine[i].prefix_len,
               "local address %s may host and reads back", mine[i].text);
     }
+    for (size_t i = 0u; i < n; i++)
+        CHECK(!nk_lan_host_address_missing(mine[i].address), "local address %s is not missing", mine[i].text);
     CHECK(nk_lan_host_local_addresses(mine, 0u) == 0u && nk_lan_host_local_addresses(NULL, 4u) == 0u,
           "no room, no addresses");
     printf("test_nk_adhoc_lan_host: this machine offers %u home-network address(es)\n", (unsigned)n);
@@ -495,6 +497,48 @@ static void test_refused_start_opens_nothing(void) {
     CHECK(nk_lan_host_start(NULL, NULL, 0u) == NULL, "no configuration is refused");
     CHECK(nk_lan_host_listeners_opened() == before, "a refused start opened no socket (%u -> %u)",
           before, nk_lan_host_listeners_opened());
+}
+
+/* Why the host could not listen: a port another program has, or an address this device does not have
+ * (the router gave it another one). Only the first is blamed on another program (#5662). */
+static void test_refused_listen_names_the_reason(void) {
+    NkLanHostConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.prefix_len = 24u;
+    cfg.address = "127.0.0.1";
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(LOOPBACK_IP);
+    socklen_t len = (socklen_t)sizeof sa;
+    TSock other = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(other != T_INV && bind(other, (struct sockaddr *)&sa, (socklen_t)sizeof sa) == 0 &&
+              listen(other, 1) == 0 && getsockname(other, (struct sockaddr *)&sa, &len) == 0,
+          "another listener holds a port");
+    cfg.lobby_port = ntohs(sa.sin_port);
+    cfg.data_port = (uint16_t)(cfg.lobby_port == 27313u ? 27314u : 27313u);
+    char err[192] = "";
+    NkLanHost *h = nk_lan_host_start(&cfg, err, sizeof err);
+    CHECK(h == NULL && strstr(err, "another program may be using it") != NULL,
+          "a port in use is named as one (%s)", err);
+    nk_lan_host_stop(h);
+    t_close(other);
+
+    /* An address no interface of this machine has. */
+    static const char *const nowhere[] = {"10.254.253.77", "172.31.253.77", "192.168.253.77"};
+    const char *absent = NULL;
+    for (size_t i = 0u; i < sizeof nowhere / sizeof nowhere[0] && !absent; i++) {
+        uint32_t a = 0u;
+        if (nk_relay_parse_ipv4(nowhere[i], &a) && nk_lan_host_address_missing(a)) absent = nowhere[i];
+    }
+    CHECK(absent != NULL, "this machine lacks one of the test's addresses");
+    if (!absent) return;
+    cfg.address = absent;
+    err[0] = '\0';
+    h = nk_lan_host_start(&cfg, err, sizeof err);
+    CHECK(h == NULL && strstr(err, "does not have that address") != NULL && strstr(err, "another program") == NULL,
+          "an address this device does not have is named as one (%s)", err);
+    nk_lan_host_stop(h);
 }
 
 /* ---- the real client as two players -------------------------------------------------------- */
@@ -2249,6 +2293,7 @@ int main(void) {
 #endif
     test_address_rules();
     test_refused_start_opens_nothing();
+    test_refused_listen_names_the_reason();
     test_two_real_clients();
     test_ptp_send_then_close();
     test_four_real_clients();

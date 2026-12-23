@@ -150,6 +150,10 @@ typedef struct NkLanHostAddress {
  * nothing listens. */
 size_t nk_lan_host_local_addresses(NkLanHostAddress *out, size_t cap);
 
+/* True when no interface of this device that is up has `address` (host order), so nothing can be
+ * hosted there now. False when one has it, and when the interface list cannot be read. */
+bool nk_lan_host_address_missing(uint32_t address);
+
 #ifdef NK_LAN_HOST_TEST_HOOKS
 /* Tests only (built with -DNK_LAN_HOST_TEST_HOOKS; absent from the runtime and the player):
  * replaces the source address the host sees for each accepted connection (host-order IPv4 in,

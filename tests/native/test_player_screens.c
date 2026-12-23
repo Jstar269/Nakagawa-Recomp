@@ -511,6 +511,8 @@ static const char *g_online_play_list_why = NULL;
 static bool g_ra_form_empty = false;
 /* The Online play card's page shows Local play's card (#4085), with this line, or none. */
 static const char *g_local_play_card_line = NULL;
+/* The Local play row's sentence, with Local play on; NULL leaves it off. */
+static const char *g_local_play_sentence = NULL;
 static void test_achievements_card_and_sign_in(void);
 static unsigned g_online_play_card_ports[2] = {0u, 0u};
 /* The server editor with a refused Done, and why (FLOW_NICKNAME_REFUSED). */
@@ -885,6 +887,10 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         settings.online_play_card_data_port = g_online_play_card_ports[1];
     }
     if (g_online_play_note != NULL) settings.online_play_console_note = g_online_play_note;
+    if (g_local_play_sentence != NULL) {
+        settings.local_play = true;
+        settings.local_play_sentence = g_local_play_sentence;
+    }
     if (g_local_play_card_line != NULL) {
         settings.local_play_card = true;
         settings.local_play_card_line = g_local_play_card_line;
@@ -5990,6 +5996,14 @@ static void test_settings_pages(void) {
               strstr(dump, "\"LOCAL PLAY: OFF\"") != NULL &&
               dump_says(dump, "Off: nothing listens or connects."),
           "Online and developer offers Local play (#4085), off by default");
+    {
+        /* #5662: whole in the two lines the row has in the smallest window. */
+        g_local_play_sentence = NK_UI_STR(SETTINGS_LOCAL_PLAY_ADDRESS_GONE);
+        CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE, 960, 540, dump, sizeof(dump)) &&
+                  strstr(dump, "\"LOCAL PLAY: ON\"") != NULL && dump_says(dump, g_local_play_sentence),
+              "the Local play row says that this device's address changed, and what to do");
+        g_local_play_sentence = NULL;
+    }
     {
         /* Focus reaches every active row in order, including Cheat database. */
         static const NkUiId expected_order[] = {
@@ -16489,6 +16503,44 @@ static void test_stalled_game_offers_stop_once(void) {
     nk_ui_destroy(ui);
 }
 
+/* #5662: a game's page says, before the game starts, that this device no longer has the address
+   Local play hosts at. It is a warning; the room's own line is a fact in the brand blue. */
+static void test_title_local_play_address_gone(void) {
+    static char dump[CASE_DUMP_CAP];
+    const NkUiId line = NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x75u);
+    NkUiConfig config = {0};
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiTitleModel model = {0};
+    char gone[256];
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    NkUi *ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create the Local play title UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    snprintf(gone, sizeof(gone), NK_UI_STR(TITLE_LOCAL_PLAY_ADDRESS_GONE_FORMAT), "192.168.100.200");
+    model.title = &k_titles[0];
+    model.logical_width = 1280.0f;
+    model.logical_height = 800.0f;
+    model.local_play_line = gone;
+    for (int warning = 0; warning < 2; ++warning) {
+        const NkUiDrawList *draw = NULL;
+        model.local_play_warning = warning != 0;
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_title(ui, &model);
+            draw = end_frame(ui);
+        }
+        CHECK(find_command(draw, line, NK_UI_DRAW_TEXT,
+                           warning ? nk_ui_theme(ui)->warning : nk_ui_theme(ui)->accent_dark) != NULL,
+              warning ? "a lost Local play address is a warning" : "a Local play room is a fact");
+    }
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(dump_says(dump, gone) && strstr(dump, "\"PLAY\"") != NULL,
+          "the page says that this device's address changed, beside PLAY");
+    nk_ui_destroy(ui);
+}
+
 /* The ENHANCEMENTS card (docs/ENHANCEMENT_CONTRACT.md section 9): only for a
    title with an enhancement package, never the default focus, reached from PLAY
    by the pad, and its switch reports the toggle only while it may change. */
@@ -22089,6 +22141,7 @@ int main(int argc, char **argv) {
     test_title_unknown_game_has_no_expect_card();
     test_title_with_a_running_game();
     test_title_wont_boot_warning();
+    test_title_local_play_address_gone();
     test_title_enhancement_card();
     test_stalled_game_offers_stop_once();
     test_default_focus_lands_on_the_main_action();

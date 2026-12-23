@@ -77,6 +77,8 @@ static int host_sock_err(void) { return WSAGetLastError(); }
 static bool host_would_block(int err) {
     return err == WSAEWOULDBLOCK || err == WSAEINPROGRESS || err == WSAEALREADY;
 }
+#  define HOST_ERR_ADDR_NOT_HERE WSAEADDRNOTAVAIL
+#  define HOST_ERR_ADDR_IN_USE WSAEADDRINUSE
 static void host_close_sock(HostSock fd) {
     if (fd != HOST_BAD_SOCK) closesocket(fd);
 }
@@ -105,15 +107,18 @@ static long host_recv(HostSock fd, uint8_t *p, size_t n) {
     const int want = n > 0x7fffffffu ? 0x7fffffff : (int)n;
     return (long)recv(fd, (char *)p, want, 0);
 }
-/* Each IPv4 interface that is up and not loopback, with its netmask (host order). */
-static void host_list_ipv4(void (*fn)(uint32_t address, uint32_t mask, void *ctx), void *ctx) {
-    if (!host_net_ref()) return;
+/* Each IPv4 interface that is up and not loopback, with its netmask (host order). False when the
+ * system does not give the list. */
+static bool host_list_ipv4(void (*fn)(uint32_t address, uint32_t mask, void *ctx), void *ctx) {
+    if (!host_net_ref()) return false;
+    bool listed = false;
     const SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s != INVALID_SOCKET) {
         INTERFACE_INFO list[32];
         DWORD bytes = 0u;
         if (WSAIoctl(s, SIO_GET_INTERFACE_LIST, NULL, 0u, list, (DWORD)sizeof list, &bytes, NULL,
                      NULL) == 0) {
+            listed = true;
             const DWORD count = bytes / (DWORD)sizeof list[0];
             for (DWORD i = 0u; i < count && i < 32u; i++) {
                 if (!(list[i].iiFlags & IFF_UP) || (list[i].iiFlags & IFF_LOOPBACK)) continue;
@@ -124,6 +129,7 @@ static void host_list_ipv4(void (*fn)(uint32_t address, uint32_t mask, void *ctx
         closesocket(s);
     }
     host_net_unref();
+    return listed;
 }
 #else
 #  include <errno.h>
@@ -153,6 +159,8 @@ static bool host_would_block(int err) {
     return err == EAGAIN || err == EWOULDBLOCK || err == EINPROGRESS || err == EALREADY ||
            err == EINTR;
 }
+#  define HOST_ERR_ADDR_NOT_HERE EADDRNOTAVAIL
+#  define HOST_ERR_ADDR_IN_USE EADDRINUSE
 static void host_close_sock(HostSock fd) {
     if (fd != HOST_BAD_SOCK) (void)close(fd);
 }
@@ -174,9 +182,9 @@ static long host_send(HostSock fd, const uint8_t *p, size_t n) {
     return (long)send(fd, p, n, HOST_SEND_FLAGS);
 }
 static long host_recv(HostSock fd, uint8_t *p, size_t n) { return (long)recv(fd, p, n, 0); }
-static void host_list_ipv4(void (*fn)(uint32_t address, uint32_t mask, void *ctx), void *ctx) {
+static bool host_list_ipv4(void (*fn)(uint32_t address, uint32_t mask, void *ctx), void *ctx) {
     struct ifaddrs *all = NULL;
-    if (getifaddrs(&all) != 0) return;
+    if (getifaddrs(&all) != 0) return false;
     for (const struct ifaddrs *i = all; i; i = i->ifa_next) {
         if (!i->ifa_addr || !i->ifa_netmask || i->ifa_addr->sa_family != AF_INET) continue;
         if (!(i->ifa_flags & IFF_UP) || (i->ifa_flags & IFF_LOOPBACK)) continue;
@@ -186,6 +194,7 @@ static void host_list_ipv4(void (*fn)(uint32_t address, uint32_t mask, void *ctx
         fn((uint32_t)ntohl(a.sin_addr.s_addr), (uint32_t)ntohl(m.sin_addr.s_addr), ctx);
     }
     freeifaddrs(all);
+    return true;
 }
 #endif
 
@@ -377,8 +386,24 @@ static void addr_collect(uint32_t address, uint32_t mask, void *ctx) {
 size_t nk_lan_host_local_addresses(NkLanHostAddress *out, size_t cap) {
     if (!out || cap == 0u) return 0u;
     AddrList list = {out, cap, 0u};
-    host_list_ipv4(addr_collect, &list);
+    (void)host_list_ipv4(addr_collect, &list);
     return list.n;
+}
+
+typedef struct AddrFind {
+    uint32_t address;
+    bool found;
+} AddrFind;
+
+static void addr_find(uint32_t address, uint32_t mask, void *ctx) {
+    AddrFind *find = (AddrFind *)ctx;
+    (void)mask;
+    if (address == find->address) find->found = true;
+}
+
+bool nk_lan_host_address_missing(uint32_t address) {
+    AddrFind find = {address, false};
+    return host_list_ipv4(addr_find, &find) && !find.found;
 }
 
 /* ---- logging and counting ------------------------------------------------------------------ */
@@ -1389,9 +1414,13 @@ static void sweep(NkLanHost *h, uint64_t now) {
 
 /* ---- the host ------------------------------------------------------------------------------ */
 
-static HostSock open_listener(uint32_t addr, uint16_t port) {
+/* On failure the system's error is in *sys_err. */
+static HostSock open_listener(uint32_t addr, uint16_t port, int *sys_err) {
     HostSock fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (fd == HOST_BAD_SOCK) return HOST_BAD_SOCK;
+    if (fd == HOST_BAD_SOCK) {
+        *sys_err = host_sock_err();
+        return HOST_BAD_SOCK;
+    }
     s_listeners_opened++;
     host_listen_opts(fd);
     struct sockaddr_in sa;
@@ -1403,6 +1432,7 @@ static HostSock open_listener(uint32_t addr, uint16_t port) {
      * is busy); the bounds above decide what stays. */
     if (bind(fd, (struct sockaddr *)&sa, (socklen_t)sizeof sa) != 0 || listen(fd, 128) != 0 ||
         !host_sock_setup(fd)) {
+        *sys_err = host_sock_err();
         host_close_sock(fd);
         return HOST_BAD_SOCK;
     }
@@ -1481,12 +1511,21 @@ NkLanHost *nk_lan_host_start(const NkLanHostConfig *cfg, char *err, size_t err_c
         return NULL;
     }
     h->net_ref = 1;
-    h->lobby_fd = open_listener(addr, cfg->any_port_for_test ? 0u : lobby_port);
+    int sys_err = 0;
+    h->lobby_fd = open_listener(addr, cfg->any_port_for_test ? 0u : lobby_port, &sys_err);
     if (h->lobby_fd != HOST_BAD_SOCK)
-        h->data_fd = open_listener(addr, cfg->any_port_for_test ? 0u : data_port);
+        h->data_fd = open_listener(addr, cfg->any_port_for_test ? 0u : data_port, &sys_err);
     if (h->lobby_fd == HOST_BAD_SOCK || h->data_fd == HOST_BAD_SOCK) {
-        set_err(err, err_cap, "cannot listen on %s port %u: another program may be using it",
-                cfg->address, (unsigned)(h->lobby_fd == HOST_BAD_SOCK ? lobby_port : data_port));
+        const unsigned port = h->lobby_fd == HOST_BAD_SOCK ? lobby_port : data_port;
+        if (sys_err == HOST_ERR_ADDR_NOT_HERE)
+            set_err(err, err_cap, "cannot listen on %s: this device does not have that address now",
+                    cfg->address);
+        else if (sys_err == HOST_ERR_ADDR_IN_USE)
+            set_err(err, err_cap, "cannot listen on %s port %u: another program may be using it",
+                    cfg->address, port);
+        else
+            set_err(err, err_cap, "cannot listen on %s port %u: the system refused it (error %d)",
+                    cfg->address, port, sys_err);
         nk_lan_host_stop(h);
         return NULL;
     }
