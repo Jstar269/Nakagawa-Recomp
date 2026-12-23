@@ -516,19 +516,27 @@ into GLSL 3.30 core and GLSL ES 3.00; no line of the GE's arithmetic changes. `G
 `tools/test_gl_present.py` runs 55 display-list cells on each API, through the software GE and
 through `GeGpuHooks` into OpenGL, and compares every colour and depth pixel. On Mesa llvmpipe:
 
-- 46 cells match exactly: coverage on the 1/16 grid with its edge ties, culling, all 968 factor and
+- 46 cells match exactly: coverage on the 1/16 grid, culling, all 968 factor and
   equation states, ordered overlap, the sixteen logic operations, the stencil tests and operations,
-  dither, alpha and color test, nearest textures and clear mode, in all four pixel formats, and the
-  depth test and fog in 8888.
-- Interpolated colours and depths differ by one code, a modulate, decal or blend texture function by up
-  to two, and a perspective-correct nearest texture takes the neighbouring texel at 12 of 41,169 pixels.
+  dither, alpha test, nearest textures and clear mode, in all four pixel formats. In 8888 only: a
+  cell of exact edge ties, the color test, the depth test, fog, and the replace and add texture functions.
+- The other 9 cells are 8888 too. Interpolated colours and depths and linearly filtered textures differ
+  by up to one code, a modulate, decal or blend texture function by up to two, and a perspective-correct
+  nearest texture takes the neighbouring texel at 12 of 41,169 pixels.
 - All 65,536 depth values pass OpenGL's -1 to 1 clip space into a D16 image and back, and OpenGL ES 3.0
   reads them through a pass that packs them into RGBA8. `EXT_clip_control` is not needed for them.
 
 A triangle that leaves the target may be clipped by the driver, and the moved edge can then miss or
 take a pixel centre that lies exactly on it. The cells leave that case out. They also leave out
 fixed-function blending, mip levels, render targets as textures, partial write masks, lines, points
-and render scales above 1, and no graphics card's driver has run them.
+and render scales above 1.
+
+One graphics card has run them: on Windows, an NVIDIA RTX 3080 with driver 621.47 passes the 55 cells
+within the same bounds and all 65,536 depths on each API, with the perspective texture off at 11 pixels.
+No AMD, Intel or mobile driver has. No hosted job runs OpenGL on Windows, so that half is a run on a
+Windows PC: `python -m unittest tools.test_gl_present.GeShaderOnGlTests`, with a C compiler and a
+`pkg-config` that finds SDL3. It opens a hidden window through SDL's normal video driver there. The
+presenter's own test still asks for SDL's offscreen driver and skips on Windows; a skip is not a pass.
 
 ### Collision and admission boundaries
 
