@@ -1537,7 +1537,9 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # nothing more. Last, init-fail runs gegpu_init with depth=32 and a failure injected after every
 # part is set up: the Ace report must find no part confirmed by the failed init.
 # Selected legs run under the Khronos validation layer with synchronization validation on
-# (`--validation`, #3479), where an error the layer reports fails the leg: rtt-vram-view (a target
+# (`--validation`, #3479), where an error the layer reports fails the leg: tile-chain-evict-depths and
+# target-evict-source with the native twin (#3752: a target's slot is reused, and its framebuffers
+# replaced, while earlier work may still use them), rtt-vram-view (a target
 # read back while draws that bind its image are queued), and the dst-read and logic-op cells on
 # the snapshot path with the native twin (the selftest reads the twin's depth there), sampling a
 # finished target in rtt-depth-alias (scales 1 and 4) and snapshot rtt-palette (the colour pass's
@@ -1641,6 +1643,8 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 2 --case target-rekey
 	$(GPU_COHERENCE_RUN) --scale 4 --case target-rekey
 	$(GPU_COHERENCE_RUN) --twin native --scale 2 --case target-rekey
+	$(GPU_COHERENCE_RUN) --validation --twin native --scale 2 --case tile-chain-evict-depths
+	$(GPU_COHERENCE_RUN) --validation --twin native --scale 2 --case target-evict-source
 	$(GPU_COHERENCE_RUN) --scale 2 --case mip-lod
 	$(GPU_COHERENCE_RUN) --scale 4 --case mip-lod
 	$(GPU_COHERENCE_RUN) --scale 4 --case mip-clut

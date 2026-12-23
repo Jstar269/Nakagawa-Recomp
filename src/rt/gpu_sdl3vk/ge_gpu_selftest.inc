@@ -19113,7 +19113,7 @@ static int coherence_run_batch_state_elision(void) {
  * Failing before: tex_get filled s_tex[MAX_TEX], past the array, and counted MAX_TEX + 1.
  *
  * target-evict-pending: queued batches that sample a render target directly (its image and
- * descriptor set) are recorded before that target is freed: when it is the LRU target taken for a
+ * descriptor set) are recorded before that target's slot is replaced: when it is the LRU target taken for a
  * new framebuffer (target_slot_acquire, as a present of a buffer the renderer does not hold), and
  * when it is re-made at another stride (target_color_acquire). Failing before: the batches stayed
  * queued naming the freed set, to be recorded with it later.
@@ -20784,6 +20784,8 @@ static int coherence_run_near_end_texture_rows(void) {
  * 0x198000-0x198600 (near the end of VRAM: 208 rows), each tile textured from the one before.
  * Every target shares one depth surface (0x110000, as the title's). */
 #define TCH_ZBP 0x04110000u
+#define TCH_ZBP2 0x04154000u
+static uint32_t s_tch_zbp = TCH_ZBP;
 
 /* A clear-mode box at (x, y)-(x + 8, y + 8) of colour `raw` (8888) into the 512-stride target at
  * VRAM offset `fba`, scissored to (1, 1)-(x2, y2); then, when `tex_fba` is not ~0, a sprite at
@@ -20795,7 +20797,7 @@ static int tch_draw(uint32_t fba, int x2, int y2, int x, int y, uint32_t raw, ui
     s_ge->fbp = 0x04000000u | fba;
     s_ge->fbw = 512u;
     s_ge->fbfmt = 3u;
-    s_ge->zbp = TCH_ZBP;
+    s_ge->zbp = s_tch_zbp;
     s_ge->zbw = 512u;
     s_ge->scis_x1 = 1;
     s_ge->scis_y1 = 1;
@@ -20918,26 +20920,35 @@ static int coherence_run_tile_chain_cached(void) {
  * three frames. Every switch then evicts one: slower, but each evicted target's pixels reach guest
  * VRAM first and the next use seeds from them, so every frame's boxes stay, and a guest read sees
  * each target's last box. Targets 0x10000 apart (32 rows of a 512-pixel 8888 stride) overlap as
- * LittleBigPlanet's do, and their boxes do not. */
-static int coherence_run_tile_chain_evict(void) {
-    const char *name = "tile-chain-evict";
+ * LittleBigPlanet's do, and their boxes do not. An eviction reuses the slot (#3752): no target is made
+ * once the cache is full, none waits for the GPU to retire an object, and no more targets are written
+ * back than were drawn. With `two_depths` neighbouring targets draw with different depth surfaces, so
+ * each eviction also moves its slot to the other one and makes its framebuffer again. Failing before:
+ * each eviction drained the GPU and made a target, image and all. */
+static int coherence_run_tile_chain_evict(int two_depths) {
+    const char *name = two_depths ? "tile-chain-evict-depths" : "tile-chain-evict";
     const uint32_t n = (uint32_t)MAX_TGT + 1u, frames = 3u;
     coherence_reset_targets();
     coherence_reset_depths();
     memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
     GeState saved = *s_ge;
-    const unsigned long made0 = s_cnt_target_made, rb0 = s_cnt_readback;
+    const unsigned long made0 = s_cnt_target_made, rb0 = s_cnt_readback, evicted0 = s_cnt_target_evicted;
+    const uint64_t waits0 = s_replay_stats.boundary[GEGPU_BOUNDARY_LIFETIME].waits;
     int ok = 1;
     uint32_t bad_k = 0, bad_f = 0, got = 0, want = 0, at = 0;
     for (uint32_t f = 0; ok && f < frames; f++) {
         /* each frame draws its box beside the earlier frames' (x = 10 + 12 f), so a lost one shows */
         for (uint32_t k = 0; ok && k < n; k++) {
+            s_tch_zbp = two_depths && (k & 1u) ? TCH_ZBP2 : TCH_ZBP;
             ok = tch_draw(k * 0x10000u, 479, 271, 10 + 12 * (int)f, 10, tch_colour(k, f), ~0u);
             if (!ok) { bad_k = k; bad_f = f; }
         }
         ok = ok && submit_pending();
     }
     const unsigned long made = s_cnt_target_made - made0, readbacks = s_cnt_readback - rb0;
+    const unsigned long evicted = s_cnt_target_evicted - evicted0, want_evicted = n * frames - (uint32_t)MAX_TGT;
+    const uint64_t waits = s_replay_stats.boundary[GEGPU_BOUNDARY_LIFETIME].waits - waits0;
+    s_tch_zbp = TCH_ZBP;
     for (uint32_t k = 0; ok && k < n; k++) {
         for (uint32_t f = 0; ok && f < frames; f++) {
             at = 0x04000000u | (k * 0x10000u + (14u * 512u + 14u + 12u * f) * 4u);
@@ -20949,7 +20960,8 @@ static int coherence_run_tile_chain_evict(void) {
     *s_ge = saved;
     coherence_reset_targets();
     coherence_reset_depths();
-    if (!ok || made <= n || !readbacks) {
+    if (!ok || made != (unsigned long)MAX_TGT || evicted != want_evicted || waits || !readbacks ||
+        readbacks > n * frames) {
         if (!ok && bad_f < frames)
             fprintf(stderr, "gpu coherence selftest [%s]: FAIL frame %u target %u: the GPU did not draw it\n",
                     name, bad_f, bad_k);
@@ -20958,12 +20970,61 @@ static int coherence_run_tile_chain_evict(void) {
                     "0x%08x, want 0x%08x -- an evicted target's pixels were lost\n", name, bad_k,
                     bad_f - frames, at, got, want);
         else
-            fprintf(stderr, "gpu coherence selftest [%s]: FAIL %u targets over %u frames: made %lu, write-backs "
-                    "%lu (want more than %u, and some: the cache must evict)\n", name, n, frames, made, readbacks, n);
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL %u targets over %u frames: made %lu, evicted in "
+                    "place %lu, waits to retire objects %llu, write-backs %lu (want %d, %lu, 0, 1 to %u)%s\n", name,
+                    n, frames, made, evicted, (unsigned long long)waits, readbacks, MAX_TGT, want_evicted, n * frames,
+                    made > (unsigned long)MAX_TGT ? " -- an eviction frees its target and makes another" : "");
         return 0;
     }
-    printf("gpu coherence selftest: PASS %s %u targets over %u frames evicted (made %lu, write-backs %lu) and "
-           "every frame's box reached guest VRAM\n", name, n, frames, made, readbacks);
+    printf("gpu coherence selftest: PASS %s %u targets over %u frames took %lu slots in place (made %lu, "
+           "write-backs %lu, no wait to retire an object) and every frame's box reached guest VRAM\n", name, n,
+           frames, evicted, made, readbacks);
+    return 1;
+}
+
+/* target-evict-source (#3752): the draw that evicts a target may sample it. The cache is full, X its
+ * least recently used target, and the last draw sampled X's image into another target. The same draw
+ * state, sent to a framebuffer the renderer does not hold, takes X's slot: X's pixels must come from
+ * guest VRAM, where the eviction wrote them, and not from the slot's image, which is now the draw's
+ * own destination. Failing before: the state template did not hold the framebuffer address, so the
+ * draw kept the binding to X's image. */
+static int coherence_run_target_evict_source(void) {
+    const char *name = "target-evict-source";
+    const uint32_t x_raw = tch_colour(1, 1), last = (uint32_t)MAX_TGT - 1u, fresh = (uint32_t)MAX_TGT * 0x10000u;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+    GeState saved = *s_ge;
+    int ok = 1;
+    for (uint32_t k = 0; ok && k <= last; k++)
+        ok = tch_draw(k * 0x10000u, 126, 126, 10, 10, k ? tch_colour(k, 0) : x_raw, k == last ? 0u : ~0u);
+    const Target *x = target_find_by_fba(0u);
+    int bound = 0;
+    for (uint32_t i = 0; ok && i < s_nbatch; i++) if (s_batch[i].tsrc && s_batch[i].tsrc == x) bound = 1;
+    /* the state is still the textured sprite's: send it to a new framebuffer */
+    s_ge->fbp = 0x04000000u | fresh;
+    ge_state_note_external_write();
+    GeVtx t0 = { 40.0f, 40.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 255, 255, 255, 255 };
+    GeVtx t1 = t0;
+    t1.x = 56.0f; t1.y = 56.0f; t1.u = 16.0f; t1.v = 16.0f;
+    ok = ok && bound && hook_sprite(&t0, &t1, 0) == 1;
+    const Target *evicted = target_find_by_fba(0u);
+    int self = 0;
+    for (uint32_t i = 0; ok && i < s_nbatch; i++) if (s_batch[i].tsrc && s_batch[i].tsrc == s_cur) self = 1;
+    if (self) batches_reset();   /* never record a pass that samples its own attachment */
+    /* X's box is at 10..17, drawn by the sprite's texel (12, 12) at pixel (52, 52); RGB only */
+    const uint32_t got = ok && !self ? MEM_R32(0x04000000u | (fresh + (52u * 512u + 52u) * 4u)) & 0x00FFFFFFu : 0u;
+    *s_ge = saved;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (!ok || evicted || self || got != (x_raw & 0x00FFFFFFu)) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL drawn=%d, X bound before=%d, X evicted=%d, pixel 0x%06x "
+                "(want 0x%06x)%s\n", name, ok, bound, !evicted, got, x_raw & 0x00FFFFFFu,
+                self ? " -- the draw samples the slot it draws into" : "");
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %s the draw that took its texture's slot read the texture from guest "
+           "VRAM\n", name);
     return 1;
 }
 
@@ -21418,7 +21479,9 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "near-end-containment") == 0) return coherence_run_near_end_containment();
         if (strcmp(only, "near-end-texture-rows") == 0) return coherence_run_near_end_texture_rows();
         if (strcmp(only, "tile-chain-cached") == 0) return coherence_run_tile_chain_cached();
-        if (strcmp(only, "tile-chain-evict") == 0) return coherence_run_tile_chain_evict();
+        if (strcmp(only, "tile-chain-evict") == 0) return coherence_run_tile_chain_evict(0);
+        if (strcmp(only, "tile-chain-evict-depths") == 0) return coherence_run_tile_chain_evict(1);
+        if (strcmp(only, "target-evict-source") == 0) return coherence_run_target_evict_source();
         if (strcmp(only, "tile-box-margin") == 0) return coherence_run_tile_box_margin();
         if (strcmp(only, "tile-present-commit") == 0) return coherence_run_tile_present_commit();
         if (strcmp(only, "depth-view-dirty") == 0) return coherence_run_depth_view_dirty();
@@ -21504,7 +21567,9 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_near_end_containment()) ok = 0;
     if (!coherence_run_near_end_texture_rows()) ok = 0;
     if (!coherence_run_tile_chain_cached()) ok = 0;
-    if (!coherence_run_tile_chain_evict()) ok = 0;
+    if (!coherence_run_tile_chain_evict(0)) ok = 0;
+    if (!coherence_run_tile_chain_evict(1)) ok = 0;
+    if (!coherence_run_target_evict_source()) ok = 0;
     if (!coherence_run_tile_box_margin()) ok = 0;
     if (!coherence_run_tile_present_commit()) ok = 0;
     if (!coherence_run_depth_view_dirty()) ok = 0;

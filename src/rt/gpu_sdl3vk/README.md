@@ -85,6 +85,13 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   Freeing it and making another drained the device and made those objects again each time. The
   `target-rekey` cell of `gpu-coherence-selftest` checks guest VRAM and every device pixel on both
   sides of each change, at render scales 1, 2 and 4 and with the twin, and that no target is made.
+- The renderer holds 16 targets (`MAX_TGT`). A title that draws to more evicts the least recently used
+  one the same way (#3752): it is written back when its pixels are newer than guest VRAM, and its slot,
+  with its image and Vulkan objects, takes the new address and is seeded from guest VRAM. Nothing drains
+  the GPU, because the seed is recorded on the queue after all earlier work that uses the image. The
+  write-back itself still waits for its copy. A framebuffer a target gives up for another depth surface
+  is destroyed once the GPU has finished with it. The `tile-chain-evict`, `tile-chain-evict-depths` and
+  `target-evict-source` cells check the pixels, and that no target is made and no wait retires an object.
 - Ordered dithering is reproduced: `psp.frag` adds the GE's 4x4 matrix (the `dith` push
   constant, enabled by flag bit 512) at the guest pixel position, after the shader blend and
   before the 16-bit store quantization, as `ge.c` does. Fixed-function
