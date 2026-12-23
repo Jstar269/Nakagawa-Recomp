@@ -34012,6 +34012,7 @@ int main(int argc, char **argv) {
         snprintf(global_profile, sizeof(global_profile),
                  "%s/test_launch_global_profile.json", scratch_dir);
         assert(nk_platform_mkdir_p(scratch_dir));
+        remove(global_profile); /* what a run that stopped part way left */
         snprintf(mapped->input_settings.profile_path,
                  sizeof(mapped->input_settings.profile_path),
                  "%s", global_profile);
