@@ -426,6 +426,7 @@ scheduled game run. Missing behavior should fail visibly so the HLE gap remains 
 | File | Purpose |
 | --- | --- |
 | `ge.c` | Software GE rasterizer with PPSSPP-derived behavior; dedicated `-O2` build rule |
+| `ge_thread.c` | The host thread that runs display lists beside the guest behind `SR_GE_THREAD=1`, off by default ([The GE thread](#the-ge-thread)) |
 | `ge_shared.h` | Constants/data shared by renderer paths |
 | `gpu_sdl3vk/sdl3vk.c` / `.h` | SDL3/Vulkan initialization, host window/input/presentation |
 | `gpu_sdl3vk/ge_gpu.c` / `.h` | Vulkan GE command processing |
@@ -1346,13 +1347,39 @@ cannot observe it ([#1159](https://github.com/Jstar269/nakagawa-recomp/issues/11
 | Window-hold watch (`src/rt/gpu_sdl3vk/sdl3vk.c` `pump_hold_watch`, [#4335](https://github.com/Jstar269/nakagawa-recomp/issues/4335)) | SDL calls it on whichever thread pushes an event; it acts only on the thread that pumps the window's events, the runtime thread, recorded before the watch is added | Inside a pump, where no guest thread runs, it takes this window's live-resize expose as a report that the window system holds the pump (moving or resizing the window): it marks the pump held and stops the audio device. It reads no guest memory. The scheduler takes the hold out of the guest timeline when the pump returns, on the same thread, so the guest resumes where it stood. An event another thread pushes changes nothing (the held-pump watch check of `gpu-capture-selftest`). |
 | Asynchronous file I/O (`sceIoReadAsync` and related calls) | The runtime thread | A request completes in `io_async_dispatch_tick`, which runs at guest syscall entry and counts syscalls, not host time. A paused guest makes no syscalls. |
 | Media decode (ATRAC3+, H.264, MP3) | The runtime thread, inside the guest's decode call | Nothing runs between calls. |
+| GE thread (`src/rt/ge_thread.c`, [#4276](https://github.com/Jstar269/nakagawa-recomp/issues/4276)) | A native thread, only with the developer switch `SR_GE_THREAD=1` in a paced run, started at the first display list | It runs a list's commands: it reads guest memory the list names, writes the pictures and transfers the list makes, and records and submits the renderer's Vulkan work. The runtime thread waits for it before it reads or writes VRAM, presents, delivers a VBLANK's host work or answers a sceGe call that could tell, so the GE has one owner at a time ([The GE thread](#the-ge-thread)). A pause waits for it before the overlay's first frame, and no list starts while paused; a completion that is ready then is delivered after the resume. |
 | GE rendering and readback (`src/rt/gpu_sdl3vk/ge_gpu.c`) | The host GPU | Results reach guest memory only through the read barrier the runtime thread takes before a guest read or a present. Its timing changes when bytes are copied, never what the guest reads. |
 
 Two source guards in `tools/test_sched_invariants.py` keep this table complete. One fails when a
-native thread creator appears outside the ad hoc relay DNS resolver, keyboard, diagnostic-stream, Android output-pump, texture-scaling, archive-discovery and scheduler files, or a third one in the scheduler's (it has the preemption timer and the host worker). The other fails when a host callback
+native thread creator appears outside the ad hoc relay DNS resolver, keyboard, diagnostic-stream, Android output-pump, texture-scaling, archive-discovery, GE-thread and scheduler files, or a third one in the scheduler's (it has the preemption timer and the host worker). The other fails when a host callback
 entry appears that is not listed above: SDL audio, timer, event-watch and dialog callbacks, OS
 thread pools, waits, timers, completion routines, and Media Foundation work queues. Before new
 host work is added, its row must say how a paused guest is kept from observing it.
+
+### The GE thread
+
+With `SR_GE_THREAD=1` (a developer switch, off by default) a display list's commands run on a host
+thread of their own (`src/rt/ge_thread.c`) while the guest goes on. The list table, the callbacks
+and every value a sceGe call returns stay on the runtime thread (`src/rt/hle_ge.c`).
+
+- **One owner.** `ge.c`, the renderer behind it and the memory a list touches belong to one thread
+  at a time. `ge_thread_gate` (`src/rt/ge_shared.h`) stands at each place where the runtime thread
+  reads or changes them, and returns once the GE thread has stopped. While it owns the GE,
+  `g_sr_vram_read_pending` stays set, so every CPU access to VRAM takes the checked path, where the
+  gates are.
+- **Order.** One list is in flight at a time. A sync call, a new enqueue, break, continue, dequeue,
+  unset callback and `sceGeGetCmd` first wait for it and do everything the synchronous path does
+  after a run (`ge_async_collect`). A list no call asks about is collected by the scheduler as a GE
+  interrupt, the source the `SR_GE_TIMING` model's completions already use. So signal and finish
+  callbacks run in list order. A stall address for the list in flight joins a queue instead: the
+  thread runs to each address in turn, as the synchronous calls would.
+- **What differs.** A finish callback runs after the call that enqueued its list, not inside it. Main
+  RAM has no gate: a guest that rewrites a list's vertices, texels or commands, or reads what a
+  transfer writes to RAM, without a sync races the GE, as it does on a PSP. A list held at a SIGNAL
+  for its handler has drawn only up to there when a VRAM access's wait ends.
+- **Where it stays off.** The turbo and deterministic clocks, so replays and recordings keep the
+  synchronous path, and the diagnostics [DEBUGGING.md](DEBUGGING.md) names. A build without SDL3 has no
+  host thread and says so.
 
 ## Environment Variables
 

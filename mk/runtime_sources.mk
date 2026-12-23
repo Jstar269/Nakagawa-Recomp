@@ -139,6 +139,7 @@ RT_SRCS    := src/rt/recomp.c \
               src/rt/cheats.c \
               src/core/nk_cheats.c \
               src/rt/ge_capture.c \
+              src/rt/ge_thread.c \
               src/rt/vfpu_interp.c \
               $(HLE_SRCS) src/rt/audio_resample.c src/rt/flash0_font.c \
               src/rt/mp3_bridge.c \
@@ -309,6 +310,7 @@ PORTABLE_CORE_SRCS := src/rt/recomp.c \
                       $(PGF_BACKEND_SRC) \
                       src/rt/savedata.c \
                       src/rt/ge.c \
+                      src/rt/ge_thread.c \
                       src/rt/h264_null.c \
                       src/rt/sr_coro.c \
                       src/rt/sched.c

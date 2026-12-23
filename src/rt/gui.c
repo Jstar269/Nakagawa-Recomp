@@ -3871,6 +3871,10 @@ int gui_pause_presenter(void) {
 void gui_pause_enter(void) {
 #ifdef SR_SDL3VK
     if (!s_sdl3 || s_pause_open) return;
+#ifndef SR_GUI_PRESENT_SELFTEST
+    /* The overlay presents on the GE's queue and reads its state; no list starts while paused. */
+    ge_thread_gate(GE_THREAD_WAIT_PRESENT);
+#endif
     s_pause_open = 1;
     sdl3vk_set_play_paused(1);   /* the display may sleep while paused (#3750) */
     gui_render_notice_dismiss();   /* any pause hides the render notice (#2151) */

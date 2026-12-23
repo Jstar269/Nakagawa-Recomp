@@ -247,6 +247,7 @@ void hle_exit_close_audio_dump(void) {
  * PSMF_AV_PRESENT_FINAL and MPEG_PICTURES lines. reason is the sentence the recording's
  * run_end="..." field quotes. */
 _Noreturn void sr_run_end(int status, const char *label, const char *reason) {
+    ge_thread_gate(GE_THREAD_WAIT_END);
 #if defined(__3DS__) && defined(SR_LITE_COMPACT_MEMORY)
     nk_lite_exit_reason(label, status != 0);
 #endif
@@ -2690,7 +2691,12 @@ static void ge_finish_callback_now(CpuState *s, uint32_t cbid, uint32_t finish_i
  * completion that would be delivered then. */
 int ge_signal_handler_running(void) { return s_ge_signal_depth != 0; }
 
+static int s_ge_signal_from_ge_interrupt;
+void ge_signal_from_ge_interrupt(void) { s_ge_signal_from_ge_interrupt = 1; }
+
 int ge_signal_callback_run(CpuState *s, uint32_t cbid, uint32_t behaviour, uint32_t id, uint32_t a2) {
+    const int ge_interrupt = s_ge_signal_from_ge_interrupt;
+    s_ge_signal_from_ge_interrupt = 0;
     const char *name = behaviour == 0x01u ? "GE SIGNAL HANDLER_SUSPEND" : "GE SIGNAL HANDLER_CONTINUE";
     const size_t cb_max = sizeof(s_ge_cb) / sizeof(s_ge_cb[0]);
     const uint32_t owner = sched_current_uid();
@@ -2701,7 +2707,7 @@ int ge_signal_callback_run(CpuState *s, uint32_t cbid, uint32_t behaviour, uint3
         why = "while another GE signal handler runs";
     else if (!sched_interrupts_enabled())
         why = "while the CPU's interrupts are suspended";
-    else if (sched_servicing_interrupts())
+    else if (sched_servicing_interrupts() && !ge_interrupt)
         why = "inside an interrupt handler";
     else if (ge_finish_run_of(owner) || s_ge_finish_masked_count)
         why = "inside a GE finish callback or with finish completions waiting";

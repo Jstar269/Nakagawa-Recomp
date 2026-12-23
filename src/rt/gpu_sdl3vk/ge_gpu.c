@@ -5954,6 +5954,7 @@ static int tex_hm_objects(TexEnt *e);
 static uint64_t s_hm_flips;
 
 void gegpu_note_guest_flip(void) {
+    ge_thread_gate(GE_THREAD_WAIT_PRESENT);
     s_hm_flips++;
 }
 
@@ -6825,6 +6826,7 @@ int gegpu_texdump_start(const char *dir, char *err, size_t err_cap) {
     char ebuf[200];
     if (!err || !err_cap) { err = ebuf; err_cap = sizeof(ebuf); }
     err[0] = '\0';
+    ge_thread_gate(GE_THREAD_WAIT_STATE);
     if (s_dump.on) return 1;
     const char *unavailable = gegpu_texdump_unavailable();
     if (unavailable) {
@@ -6918,6 +6920,7 @@ int gegpu_texdump_start(const char *dir, char *err, size_t err_cap) {
 }
 
 void gegpu_texdump_stop(void) {
+    ge_thread_gate(GE_THREAD_WAIT_STATE);
     tex_dump_collect();   /* what is finished is counted in the line; the rest still lands, counted later */
     if (!s_dump.on) return;
     s_dump.on = 0;
@@ -6943,6 +6946,7 @@ static unsigned long long tex_dump_churn_live(void) {
 }
 
 void gegpu_texdump_status(unsigned long long *saved, unsigned long long *changing, const char **stopped) {
+    ge_thread_gate(GE_THREAD_WAIT_STATE);
     tex_dump_collect();
     if (saved) *saved = s_dump.written;
     if (changing) *changing = s_dump.on ? tex_dump_churn_live() : 0u;
@@ -7020,7 +7024,9 @@ static int tex_dump_churning(uint32_t addr) {
  * write each of its `levels` levels that the folder does not hold yet. */
 static void tex_dump_note(TexEnt *e, uint32_t levels) {
     if (!s_dump.on) return;
-    s_dump.owner = SDL_GetCurrentThreadID();
+    /* The GE thread draws only while the runtime thread keeps off the GE, and it has stopped by
+     * the time the end of the run gets here (sr_texdump_exit_finish), so it names no owner. */
+    s_dump.owner = ge_thread_is_current() ? 0 : SDL_GetCurrentThreadID();
     tex_dump_collect();
     const int relook = e->dump_serial == s_dump.serial && e->dump_hash == e->hash;   /* counted once already */
     if (relook) {
@@ -10873,6 +10879,7 @@ static int hook_xfer(uint32_t startdata) {
 }
 
 int gegpu_capture_materialize(void) {
+    ge_thread_gate(GE_THREAD_WAIT_PRESENT);
     if (!s_ready) return 1;
     if (!submit_pending()) return 0;
     if (!cmd_drain(GEGPU_BOUNDARY_READBACK)) return 0;
@@ -10884,6 +10891,7 @@ int gegpu_capture_materialize(void) {
 }
 
 int gegpu_replay_reset(void) {
+    ge_thread_gate(GE_THREAD_WAIT_STATE);
     if (!s_ready) return 1;
     if (!submit_pending()) return 0;
     if (!cmd_drain(GEGPU_BOUNDARY_LIFETIME)) return 0;
@@ -10918,6 +10926,7 @@ void gegpu_replay_stats_get(GeGpuReplayStats *out) {
 
 void gegpu_fallback_counts(GeGpuFallbackCounts *out) {
     if (!out) return;
+    ge_thread_gate(GE_THREAD_WAIT_PRESENT);
     memset(out, 0, sizeof(*out));
     if (!s_ready) return;
     out->ready = 1;
@@ -11167,6 +11176,7 @@ static int gegpu_wide_present_read(uint32_t fbaddr, int fmt, uint32_t stride, ui
 #endif
 
 int gegpu_present(uint32_t fbaddr, int fmt, uint32_t stride) {
+    ge_thread_gate(GE_THREAD_WAIT_PRESENT);
     {
         static int dbg = -1;
         if (dbg < 0) dbg = getenv("SR_GPU_PRESENT_DBG") ? 1 : 0;
@@ -11236,6 +11246,7 @@ int gegpu_present(uint32_t fbaddr, int fmt, uint32_t stride) {
  * are about to publish a guest-VRAM dump use this target-scoped operation to settle only
  * the framebuffer described by the display controller. */
 int gegpu_sync_guest_fb(const GeGpuFbDescriptor *desc) {
+    ge_thread_gate(GE_THREAD_WAIT_PRESENT);
     GeGpuFbSpan span;
     const char *why = NULL;
     if (!gegpu_validate_guest_fb_descriptor(desc, &span, &why)) {
@@ -12067,6 +12078,7 @@ int gegpu_init(void) {
 }
 
 void gegpu_shutdown(void) {
+    ge_thread_gate(GE_THREAD_WAIT_END);
     if (!s_ready) return;
     submit_pending();
     (void)cmd_drain(GEGPU_BOUNDARY_LIFETIME);

@@ -52,13 +52,14 @@ SCHEMA = 1
 CORE_FILES = {
     *(Path(path).name for path in hle_sources.RUNTIME_HLE_SOURCES), "recomp.c", "sched.c", "sr_coro.c", "mpeg.c", "savedata.c",
     "debug.c", "watchpoints_file.c", "guest_printf.c", "perf.c", "ge.c",
+    "ge_thread.c",
     "vfpu_tables.c", "vfpu_interp.c", "vfpu_fuzz.c", "vfpu_oracle_host.c",
     "ge_replay.c",
 }
 CORE_HEADERS = {
     "recomp.h", "sr_coro.h", "dispatch_table.h", "nid_names.h", "vfs_path.h",
     "asset_index.h", "evf.h", "intr_conformance.h", "fp_convert.h",
-    "ge_shared.h", "sdkver.h", "sr_h264.h",
+    "ge_shared.h", "ge_thread.h", "sdkver.h", "sr_h264.h",
     "fbcap_policy.h", "watchpoints_file.h", "debug.h", "perf.h",
     # The runtime HLE's private headers are HLE core like the sources that include them;
     # otherwise the src/rt fallback below would file their Win32 use as backend.
