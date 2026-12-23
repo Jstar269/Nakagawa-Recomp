@@ -1079,6 +1079,8 @@ class RealProbeTests(unittest.TestCase):
         (base / "data" / "library" / "deep" / "save.bin").write_bytes(b"save")
         (base / "other").mkdir()
         (base / "other" / "untouched.txt").write_text("not a data folder", encoding="utf-8")
+        (base / "saves-backup-20261222-101112").mkdir()  # what a factory reset leaves beside the folder it moved
+        (base / "saves-backup-20261222-101112" / "save.bin").write_bytes(b"backup")
         return base
 
     def test_the_data_delete_removes_junctions_as_links_and_read_only_files(self):
@@ -1092,6 +1094,9 @@ class RealProbeTests(unittest.TestCase):
         read_only = base / "saves" / "slot.bin"
         read_only.write_bytes(b"slot")
         os.chmod(read_only, 0o444)
+        portable = self.root / "local" / "Nakagawa portable" / "bin" / "data" / "saves" / "save.bin"
+        portable.parent.mkdir(parents=True)  # a data root of its own, beside the default one
+        portable.write_bytes(b"portable")
         self.run_probe("userdata", ROOT=base)
         for name in ("config", "data", "logs", "saves"):
             with self.subTest(name):
@@ -1100,6 +1105,8 @@ class RealProbeTests(unittest.TestCase):
         self.assertEqual(cache_kept.read_text(encoding="utf-8"), "keep me")
         self.assertEqual(kept.read_text(encoding="utf-8"), "keep me")
         self.assertEqual((base / "other" / "untouched.txt").read_text(encoding="utf-8"), "not a data folder")
+        self.assertEqual((base / "saves-backup-20261222-101112" / "save.bin").read_bytes(), b"backup")
+        self.assertEqual(portable.read_bytes(), b"portable")
 
     def test_the_data_delete_removes_symbolic_links_as_links(self):
         base = self._data_root()
