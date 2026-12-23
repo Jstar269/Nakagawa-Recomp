@@ -275,7 +275,7 @@ def build_homebrew_eboot(out_dir: Path, source_dir: Path = HOMEBREW_FIXTURE) -> 
     without PSPDEV takes the checked program NK_HOMEBREW_EBOOT_DIR names; with neither,
     the caller's test is skipped, or failed when NK_HOMEBREW_E2E_REQUIRED=1.
     """
-    from test_profile_zero_e2e import _pspdev_backend, _wsl_path  # noqa: E402
+    from test_profile_zero_e2e import _pspdev_backend, _pspdev_host_environment, _wsl_path  # noqa: E402
 
     prebuilt = prebuilt_homebrew_eboot(source_dir, out_dir)
     if prebuilt is not None:
@@ -312,9 +312,7 @@ def build_homebrew_eboot(out_dir: Path, source_dir: Path = HOMEBREW_FIXTURE) -> 
             make, "--no-print-directory", "-B", "-f", str(makefile), "-C", str(out_dir),
             f"VPATH={source_dir}", "EBOOT.PBP",
         ]
-        environment = os.environ.copy()
-        for key in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES"):
-            environment.pop(key, None)
+        environment = _pspdev_host_environment(backend[1])
     completed = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True,
                                text=True, timeout=300, check=False)
     if completed.returncode:
