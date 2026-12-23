@@ -700,6 +700,13 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.code = PLAYER_UI_TEST_ACTION_PICK_FILE;
         return 1;
     }
+    /* SETTINGS_WRITABLE: the folder a test put in the place of settings.json's temporary file
+       goes at this step, so the next save of the settings works (#5585). */
+    if (strcmp(token, "SETTINGS_WRITABLE") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_SETTINGS_WRITABLE;
+        return 1;
+    }
     /* ENHANCEMENT_ARRIVES=<disc ID>: the title's own Ace declaration appears in the user's
        enhancements folder at this step, as one copied in while the player runs. The player
        reads it at its next library synchronization, not here. */
@@ -2573,6 +2580,18 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_WINDOW_MINIMIZED) {
             t->window_minimized = scripted_event.user.windowID != 0u;
             printf("[PLAYER_UI_TEST] window minimized=%d\n", t->window_minimized ? 1 : 0);
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_SETTINGS_WRITABLE) {
+            char blocker[NK_MAX_PATH + 8];
+            snprintf(blocker, sizeof(blocker), "%s.tmp", app->settings_path);
+            bool cleared = nk_platform_dir_exists(blocker) &&
+                           nk_platform_remove_tree(blocker, NULL);
+            printf("[PLAYER_UI_TEST] settings_writable result=%s\n", cleared ? "PASS" : "FAIL");
+            if (!cleared) {
+                t->failed = true;
+                t->quit_queued = true;
+                *running = false;
+            }
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_ENHANCEMENT_ARRIVES) {
             bool wrote = player_ui_test_write_enhancement(app, s_ui_test_arrival_disc);

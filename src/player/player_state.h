@@ -1188,6 +1188,10 @@ typedef struct {
        would add 2 MB to a queue of NK_MAX_GAMES entries. 0, for Rebuild all and old
        entries without an image, is the first card with the disc ID. */
     uint64_t image;
+    /* This session's library.json did not load, and the game is not in the one that took its
+       place: it waits here until it is added again, or until the next start, instead of being
+       dropped as gone (#5584). Memory only. */
+    bool awaits_game;
 } PlayerRebuildEntry;
 
 /* The build queue: one queue for Add to queue and Rebuild all, one build at a
@@ -1615,18 +1619,20 @@ struct PlayerApp {
        last read them: what an AUTO accessibility choice follows. */
     bool system_reduced_motion;
     bool system_high_contrast;
-    /* settings.json was written by a newer player: it is kept as it is, this
-     * session runs on the defaults, and settings_notice says so on every
-     * Settings page (player_app_load_settings). */
+    /* settings.json was written by a newer player: it is kept as it is, and
+     * settings_notice says so on every Settings page. Found at start, this session
+     * runs on the defaults (player_app_load_settings); found by a later save, it
+     * keeps the settings it has (player_app_persist_settings). */
     bool settings_newer_schema;
     /* settings.json is there but could not be opened or read in full (another
      * program holding it, an I/O error): it is kept as it is, this session runs
      * on the defaults, and player_app_save_settings does not replace it, so a
      * passing failure never costs the user their settings (audit 2026-11-17). */
     bool settings_unreadable;
-    /* The last save of the settings failed, so what changed since is in memory only: every
-     * Settings page and the library say so until a save works (#5585). Not set for a file
-     * this session never saves over (the two flags above), which settings_notice names. */
+    /* The last save of the settings failed, or no settings file could be named at start, so
+     * what changed since is in memory only: every Settings page and the library say so until
+     * a save works (#5585). Not set for a file this session never saves over (the two flags
+     * above), which settings_notice names. */
     bool settings_save_failed;
     /* This run keeps the first-launch nickname prompt down (#2197): a --screenshot, --view
        or scripted run shows the page it names. Memory only: nickname_asked and settings.json
@@ -1638,7 +1644,8 @@ struct PlayerApp {
     char library_notice[192];
     /* library.json did not load at start, so the games it holds are unknown: the build
      * queue waits instead of dropping them as gone (#5584). A saved add ends it, since
-     * that reads the file again. */
+     * that reads the file again; a waiting game still not in it then keeps its place
+     * (PlayerRebuildEntry.awaits_game). */
     bool library_not_loaded;
     bool save_backup_failed;   /* one library notice for the latest launch */
     /* The earlier data folders of a Linux or macOS install are in use and the new one exists too
@@ -2504,7 +2511,8 @@ void player_app_settings_init_default(PlayerSettings *settings);
 NkResult player_app_load_settings(PlayerApp *app, const char *file_path);
 NkResult player_app_save_settings(const PlayerApp *app, const char *file_path);
 /* player_app_save_settings to the file in use, for a change the person made: a failure is
- * kept in settings_save_failed for the notices, and the next save that works clears it. */
+ * kept in settings_save_failed for the notices, and the next save that works clears it. A
+ * file a newer player wrote since the start is noted as one found at start is. */
 NkResult player_app_persist_settings(PlayerApp *app);
 
 /* The file pickers (Add disc, PSP fonts) open in the folder the user last
@@ -3602,7 +3610,8 @@ void player_app_rebuild_prompt_answer(PlayerApp *app, bool rebuild_all);
    hidden this session, or while the queue runs ("Rebuilding 2 of 5": the
    second game of the five this run builds; a game the queue dropped because
    it needed no build is in neither number). A queue that waits for a library that
-   did not load reads as paused. Its text, and whether it offers Rebuild all (not
+   did not load reads as paused, and one whose waiting games must all be added again
+   says so. Its text, and whether it offers Rebuild all (not
    while the queue runs). */
 bool player_app_rebuild_banner_visible(const PlayerApp *app);
 size_t player_app_rebuild_banner_text(const PlayerApp *app, char *out, size_t out_size,
@@ -3677,10 +3686,14 @@ bool player_app_rebuild_queue_paused_path(const PlayerApp *app, char *out, size_
 int player_app_build_queue_place(const PlayerApp *app, const char *disc_id, int *out_total);
 /* The library's queue line has something to show: games wait or build. */
 bool player_app_build_queue_has_waiting(const PlayerApp *app);
+/* The library's queue line offers Queue: games wait or build, and the queue screen has one
+   to list. It has none while the library is not loaded, or while only games to be added
+   again wait. */
+bool player_app_build_queue_offers_screen(const PlayerApp *app);
 /* The library index of the game of queue entry `entry` while the queue still builds it: the
    one building or one that waits, whose game is in the library; else -1. The queue screen
    lists these games and no others (a waiting game that left the library is dropped at the
-   queue's next step). */
+   queue's next step, unless it is one to add again: awaits_game). */
 int player_app_build_queue_entry_game(const PlayerApp *app, int entry);
 /* The queue screen offers Pause: it lists a game, and the queue is neither paused nor held
    (scr_build.c draws Pause then, and Resume when paused or held). */

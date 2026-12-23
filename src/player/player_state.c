@@ -211,6 +211,7 @@ void player_app_note_library_load(PlayerApp *app, NkResult load_result) {
 }
 
 static bool player_saves_recover(char *error, size_t error_size);
+static void player_rebuild_queue_await_games(PlayerApp *app);
 
 void player_app_init(PlayerApp *app) {
     if (!app) return;
@@ -1079,7 +1080,10 @@ bool player_app_add_game(PlayerApp *app, const GameRecord *game) {
        get their tiers and a copy of the same image is found to be one. */
     if (save_res == NK_OK) {
         /* The commit read the file again, so the library is what it holds now. */
-        if (app->library_not_loaded) player_app_note_library_load(app, NK_OK);
+        if (app->library_not_loaded) {
+            player_app_note_library_load(app, NK_OK);
+            player_rebuild_queue_await_games(app);
+        }
         if (player_app_content_import_matches(app, game->iso_path) ||
             player_app_content_import_matches(app, game->source_image_path)) {
             player_app_finish_content_import(app, true);
@@ -2281,6 +2285,14 @@ static const char *player_settings_target(const PlayerApp *app, const char *file
     return resolved;
 }
 
+/* A newer player wrote settings.json: it is kept, and settings_notice says so. */
+static void player_settings_note_newer(PlayerApp *app, int64_t version) {
+    app->settings_newer_schema = true;
+    snprintf(app->settings_notice, sizeof(app->settings_notice),
+             "Settings are from a newer Nakagawa (format %d); they are kept as they are, "
+             "and changes here are not saved.", (int)(version > 999 ? 999 : version));
+}
+
 NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
     if (!app) return NK_ERROR_GENERIC;
     app->settings_newer_schema = false;
@@ -2293,6 +2305,8 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
     const char *target = player_settings_target(app, file_path, resolved_path,
                                                 sizeof(resolved_path));
     if (!target) {
+        /* No file to save to either: maybe_persist_settings has no path to try. */
+        app->settings_save_failed = true;
         player_app_settings_init_default(&app->settings);
         return NK_ERROR_IO;
     }
@@ -2380,10 +2394,7 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
            replace the file (nk_user_data_schema.h). */
         nk_json_free(root);
         player_app_settings_init_default(&app->settings);
-        app->settings_newer_schema = true;
-        snprintf(app->settings_notice, sizeof(app->settings_notice),
-                 "Settings are from a newer Nakagawa (format %d); they are kept as they are, "
-                 "and changes here are not saved.", (int)(sv > 999 ? 999 : sv));
+        player_settings_note_newer(app, sv);
         return NK_ERROR_NEWER_SCHEMA;
     }
     if (!sv_node || !nk_json_get_int64(sv_node, &sv) || sv < 1) {
@@ -3034,6 +3045,14 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
 NkResult player_app_persist_settings(PlayerApp *app) {
     if (!app) return NK_ERROR_GENERIC;
     NkResult saved = player_app_save_settings(app, NULL);
+    if (saved == NK_ERROR_NEWER_SCHEMA && !app->settings_newer_schema) {
+        /* A newer player wrote the file since this session read it: no free space and no
+           Done saves over it, so the notice is the one a start gives. */
+        char resolved[MAX_PATH_LEN];
+        const char *target = player_settings_target(app, NULL, resolved, sizeof(resolved));
+        player_settings_note_newer(
+            app, target ? nk_user_data_file_version(target, PLAYER_SETTINGS_MAX_BYTES) : 0);
+    }
     bool failed = saved != NK_OK && !app->settings_unreadable && !app->settings_newer_schema;
     if (failed && !app->settings_save_failed) {
         player_dev_log_add(app, "settings", "the settings could not be saved (%d)", (int)saved);
@@ -20053,11 +20072,36 @@ static int player_rebuild_active_index(const PlayerRebuildQueue *queue) {
     return -1;
 }
 
+/* library.json did not load at start, and an add has now started or read it: a waiting
+   game that is not in it is one the person was told to add again, not one they removed. */
+static void player_rebuild_queue_await_games(PlayerApp *app) {
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    for (int i = 0; i < queue->count; i++) {
+        PlayerRebuildEntry *entry = &queue->entries[i];
+        entry->awaits_game = entry->state == PLAYER_REBUILD_PENDING &&
+                             player_rebuild_entry_game(app, entry) < 0;
+    }
+}
+
+/* Every game that waits is one to add again (awaits_game): there is nothing to build. */
+static bool player_rebuild_queue_awaits_all(const PlayerApp *app) {
+    bool awaits = false;
+    for (int i = 0; i < app->rebuild_queue.count; i++) {
+        const PlayerRebuildEntry *entry = &app->rebuild_queue.entries[i];
+        if (entry->state != PLAYER_REBUILD_PENDING) continue;
+        if (!entry->awaits_game || player_rebuild_entry_game(app, entry) >= 0) return false;
+        awaits = true;
+    }
+    return awaits;
+}
+
 /* The queue goes on, or a paused one still finishes the build that runs. One that waits
-   for a library that did not load goes on no more than a paused one. */
+   for a library that did not load, or only for games to be added again, goes on no more
+   than a paused one. */
 static bool player_rebuild_queue_running(const PlayerApp *app) {
     return app && app->rebuild_queue.active && !app->rebuild_queue.paused &&
-           ((!app->rebuild_queue.held && !app->library_not_loaded) ||
+           ((!app->rebuild_queue.held && !app->library_not_loaded &&
+             !player_rebuild_queue_awaits_all(app)) ||
             player_rebuild_active_index(&app->rebuild_queue) >= 0);
 }
 
@@ -20118,12 +20162,17 @@ size_t player_app_rebuild_banner_text(const PlayerApp *app, char *out, size_t ou
     } else if (player_app_build_queue_has_waiting(app) &&
                (app->outdated.count == 0 || app->outdated.banner_dismissed)) {
         /* Paused (the person's Pause, or a build could not start): nothing
-           builds until Resume. */
+           builds until Resume. Resume does nothing for games to be added again. */
         int total = 0;
         (void)player_app_build_queue_place(app, "", &total);
-        written = total == 1
-            ? snprintf(out, out_size, "The build queue is paused. 1 game is waiting.")
-            : snprintf(out, out_size, "The build queue is paused. %d games are waiting.", total);
+        if (!app->library_not_loaded && player_rebuild_queue_awaits_all(app)) {
+            written = snprintf(out, out_size, "%s", NK_UI_STR(ADAPTER_BUILD_QUEUE_AWAITS_GAMES));
+        } else if (total == 1) {
+            written = snprintf(out, out_size, "The build queue is paused. 1 game is waiting.");
+        } else {
+            written = snprintf(out, out_size, "The build queue is paused. %d games are waiting.",
+                               total);
+        }
     } else {
         int count = app->outdated.count;
         written = count == 1
@@ -20476,6 +20525,7 @@ bool player_app_rebuild_queue_load(PlayerApp *app) {
         queue->entries[count].kind = kind;
         queue->entries[count].pinned = target != NULL;
         queue->entries[count].image = image;
+        queue->entries[count].awaits_game = false;
         snprintf(queue->entries[count].variant, sizeof(queue->entries[count].variant), "%s",
                  variant ? variant : "");
         count++;
@@ -20540,6 +20590,7 @@ static bool player_rebuild_queue_add(PlayerApp *app, const char *disc_id, const 
     snprintf(queue->entries[queue->count].variant, sizeof(queue->entries[queue->count].variant),
              "%s", siblings ? variant : "");
     queue->entries[queue->count].image = iso_path ? player_rebuild_image_key(iso_path) : 0u;
+    queue->entries[queue->count].awaits_game = false;
     queue->count++;
     return true;
 }
@@ -20600,6 +20651,12 @@ bool player_app_build_queue_has_waiting(const PlayerApp *app) {
         if (player_rebuild_waiting(&app->rebuild_queue.entries[i])) return true;
     }
     return false;
+}
+
+bool player_app_build_queue_offers_screen(const PlayerApp *app) {
+    return player_app_build_queue_has_waiting(app) && !app->library_not_loaded &&
+           (player_rebuild_active_index(&app->rebuild_queue) >= 0 ||
+            !player_rebuild_queue_awaits_all(app));
 }
 
 int player_app_build_queue_entry_game(const PlayerApp *app, int entry) {
@@ -20998,21 +21055,26 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
        once package_builder_poll has reaped it. A finished build whose package check
        has not reported keeps its session, whoever started it: the next build would
        drop that check (#4558). A library that did not load can't say which games
-       are gone, so none is dropped below (#5584). */
+       are gone, so none is dropped below (#5584); nor is there anything to do while
+       only games to be added again wait. */
     if (queue->paused || queue->held || app->library_not_loaded ||
+        player_rebuild_queue_awaits_all(app) ||
         app->build_session.is_building ||
         app->build_session.stop_pending ||
         player_app_build_check_outstanding(app) ||
         app->launch_pending || player_prerequisite_flow_active(app)) return;
     /* First, every waiting game the queue has nothing to build for leaves the
-       run, wherever it stands: gone from the library, or built some other way
-       since (Rebuild all can take a game whose own rebuild still runs or is
-       still being checked: it is outdated until that ends). Neither the
-       header's numbers nor the cards' count such a game (#4311). */
+       run, wherever it stands: gone from the library (unless it is one to add
+       again, awaits_game), or built some other way since (Rebuild all can take
+       a game whose own rebuild still runs or is still being checked: it is
+       outdated until that ends). Neither the header's numbers nor the cards'
+       count such a game (#4311). */
     for (int i = queue->count - 1; i >= 0; i--) {
-        const PlayerRebuildEntry *entry = &queue->entries[i];
+        PlayerRebuildEntry *entry = &queue->entries[i];
         if (entry->state != PLAYER_REBUILD_PENDING) continue;
         int index = player_rebuild_entry_game(app, entry);
+        if (index >= 0) entry->awaits_game = false;
+        else if (entry->awaits_game) continue;
         bool rebuilt_since = !entry->pinned && entry->kind == PLAYER_QUEUE_REBUILD &&
             app->outdated.scanned && app->outdated.identity_known &&
             index >= 0 && !player_app_game_is_outdated(app, &app->games[index]) &&
@@ -21029,7 +21091,7 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         PlayerRebuildEntry *entry = &queue->entries[i];
         if (entry->state != PLAYER_REBUILD_PENDING) continue;
         int index = player_rebuild_entry_game(app, entry);
-        if (index < 0) continue;                  /* dropped above */
+        if (index < 0) continue;                  /* dropped above, or to be added again */
         const GameRecord *game = &app->games[index];
         if ((app->is_game_running &&
              strcmp(app->launch_session.disc_id, game->disc_id) == 0)) {

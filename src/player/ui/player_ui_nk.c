@@ -6177,7 +6177,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                                                  sizeof(player->rebuild_notice),
                                                  &model.rebuild_notice_offers_all);
             model.rebuild_notice = player->rebuild_notice;
-            model.rebuild_notice_offers_queue = player_app_build_queue_has_waiting(app);
+            model.rebuild_notice_offers_queue = player_app_build_queue_offers_screen(app);
         }
         if (player_app_disc_check_line(app, player->verify_notice, sizeof(player->verify_notice),
                                        &model.verify_offers_cancel)) {

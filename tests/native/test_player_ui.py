@@ -4186,6 +4186,25 @@ class NativePlayerUiTests(unittest.TestCase):
             run["stdout"])
         self.assertEqual(run["library"], {"games": []})
 
+    def test_library_that_could_not_be_read_offers_no_queue_screen(self) -> None:
+        """#5584: the queue screen lists only games in the library, so while library.json is not
+        read it would say that nothing waits. The library's line then has no Queue button."""
+        queue = json.dumps({
+            "format": "nakagawa-rebuild-queue", "schema_version": 3,
+            "titles": [{"disc_id": disc_id, "kind": "build", "state": "pending"}
+                       for disc_id in ("SCAL00000", "SCAL00001")]})
+        # More steps than the page has controls. 0x4A01 is PLAYER_UI_ID_LIBRARY_QUEUE.
+        events = ("WAIT_LAID_OUT=5000",) + ("KEY_TAB", "WAIT_MS=40") * 30
+        run = self.next_ui_run("library", events, library_damaged=True,
+                               config_files={"rebuild-queue.json": queue})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual((frames[-1]["rebuild_queue"], frames[-1]["rebuild_queue_active"],
+                          frames[-1]["rebuild_banner"]), ("2", "1", "1"), run["stdout"])
+        trail = self.focus_trail(run)
+        self.assertLess(len(set(trail)), len(trail), "Tab went around the whole page")
+        self.assertNotIn(str(0x4A01), trail)
+
     def test_interactive_start_ignores_an_unknown_option(self) -> None:
         """An old or wrong option in a shortcut, in a start that opens the launcher: named in
         the library's notice line by its name only (never its value) and in the log, then
@@ -6382,6 +6401,20 @@ class NativePlayerUiTests(unittest.TestCase):
         )
         self.assertIn(f"[PLAYER_UI_TEST] next_ui_settings_notice {warning}", str(run["stdout"]))
         self.assertEqual(self.library_notices(run["stdout"]), [warning], run["stdout"])
+
+    def test_next_ui_settings_done_saves_what_could_not_be_saved(self) -> None:
+        """#5585: the notice says to choose Done once the settings can be saved. Done saves them,
+        and the library it goes to has no notice left."""
+        run = self.next_ui_run(
+            "settings",
+            ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", "SETTINGS_WRITABLE")
+            + self.TO_SETTINGS_BUTTONS
+            + ("KEY_LEFT", "KEY_LEFT", "KEY_RETURN", "WAIT_VIEW=library,5000", "WAIT_MS=100"),
+            settings_unwritable=True,
+        )
+        self.assertIn("[PLAYER_UI_TEST] next_ui_settings_notice Your settings could not be saved",
+                      str(run["stdout"]))
+        self.assertEqual(self.library_notices(run["stdout"]), [], run["stdout"])
 
     def test_next_ui_settings_changes_are_saved_and_done_returns(self) -> None:
         """#1302: Settings in the next UI runs the same handlers and saves each change."""

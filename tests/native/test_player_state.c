@@ -3974,8 +3974,8 @@ static void test_settings_file_that_could_not_be_read_is_kept(void) {
  *
  * Failing before: both notice lines stayed empty. */
 static void test_settings_that_could_not_be_saved_say_so(void) {
-    char path[1024];
-    char blocker[1100];
+    char path[MAX_PATH_LEN];
+    char blocker[MAX_PATH_LEN + 8];
     static char shown[PLAYER_SETTINGS_NOTICES_MAX];
     static char library[PLAYER_LIBRARY_NOTICES_MAX];
     snprintf(path, sizeof(path), "%s%cunsaved-settings.json", native_test_get_root(),
@@ -4014,7 +4014,35 @@ static void test_settings_that_could_not_be_saved_say_so(void) {
     /* A file this session never saves over has its own warning, not this one too. */
     app->settings_unreadable = true;
     assert(player_app_persist_settings(app) != NK_OK && !app->settings_save_failed);
+    app->settings_unreadable = false;
+
+    /* A newer Nakagawa writes the file during the session: free space and Done can't help, so
+       the notice is the one a start gives, and the file stays. */
+    static const char newer[] = "{\"schema_version\": 77}\n";
+    write_text_file(path, newer);
+    player_app_set_resolution_scale(app, 2);
+    assert(app->settings_newer_schema && !app->settings_save_failed);
+    player_app_settings_notices_join(app, shown, sizeof(shown));
+    assert(strcmp(shown, "Settings are from a newer Nakagawa (format 77); they are kept as they "
+                         "are, and changes here are not saved.") == 0);
+    char *kept = read_text_file(path);
+    assert(kept != NULL && strcmp(kept, newer) == 0);
+    free(kept);
     remove(path);
+
+    /* With no settings folder at start there is no file to try, so the notice stands from the
+       start. A data root this long leaves no room for its config folder's name. */
+    char too_long[NK_MAX_PATH];
+    memset(too_long, 'x', sizeof(too_long) - 1u);
+    too_long[sizeof(too_long) - 1u] = '\0';
+    memset(next, 0, sizeof(*next));
+    assert(nk_platform_set_app_data_dir_override(too_long));
+    NkResult loaded = player_app_load_settings(next, NULL);
+    player_app_set_resolution_scale(next, 4);
+    assert(nk_platform_set_app_data_dir_override(NULL));
+    assert(loaded == NK_ERROR_IO && !next->settings_path[0]);
+    player_app_settings_notices_join(next, shown, sizeof(shown));
+    assert(strcmp(shown, NK_UI_STR(ADAPTER_SETTINGS_NOT_SAVED)) == 0);
     free(next);
     free(app);
     printf("[PLAYER_STATE_TEST] settings that could not be saved say so PASS\n");
@@ -18856,6 +18884,77 @@ static void test_unreadable_library_says_so_and_keeps_the_queue(PlayerApp *app) 
     printf("[PLAYER_STATE_TEST] an unreadable library says so and keeps the build queue PASS\n");
 }
 
+/* #5584: library.json and its backup are both damaged, so the first game added again starts a
+ * new library. The games that wait and are not in it yet keep their places, and the line says
+ * what they wait for. A newer Nakagawa's library keeps the queue too.
+ *
+ * Failing before: the step after the add dropped the second game and its place in the file. */
+static void test_waiting_games_outlive_a_damaged_library(PlayerApp *app) {
+    static const char queued[] =
+        "{\"format\":\"nakagawa-rebuild-queue\",\"schema_version\":3,\"titles\":["
+        "{\"disc_id\":\"TEST55841\",\"kind\":\"build\",\"state\":\"pending\"},"
+        "{\"disc_id\":\"TEST55842\",\"kind\":\"build\",\"state\":\"pending\"}]}\n";
+    char path[NATIVE_TEST_PATH_MAX + 64];
+    char bak[NATIVE_TEST_PATH_MAX + 64];
+    char queue_path[MAX_PATH_LEN];
+    char text[96];   /* player_ui_nk.c's rebuild_notice */
+    bool offers = true;
+    NkGameEntry entry;
+    const PlayerRebuildQueue *queue = &app->rebuild_queue;
+    versioned_path(path, sizeof(path), "library.json");
+    versioned_path(bak, sizeof(bak), "library.json.bak");
+    for (int newer = 1; newer >= 0; newer--) {
+        memset(app, 0, sizeof(*app));
+        player_app_settings_init_default(&app->settings);
+        versioned_path(app->settings_path, sizeof(app->settings_path), "settings.json");
+        assert(player_app_rebuild_queue_path(app, queue_path, sizeof(queue_path)));
+        write_text_file(path, newer ? "{\"schema_version\": 99, \"games\": []}\n"
+                                    : "{\"games\": []}\n");
+        write_text_file(bak, "{\"games\": []}\n");
+        NkResult loaded = nk_library_load(&app->library, path);
+        assert((loaded == NK_ERROR_NEWER_SCHEMA) == (newer != 0) && loaded != NK_OK);
+        player_app_note_library_load(app, loaded);
+        write_text_file(queue_path, queued);
+        assert(player_app_rebuild_queue_load(app));
+        player_app_rebuild_queue_step(app);
+        assert(queue->active && queue->count == 2);
+        assert(player_app_build_queue_has_waiting(app) &&
+               !player_app_build_queue_offers_screen(app));
+    }
+
+    /* The first game is back; its disc is missing, so the step passes it without a build. */
+    seed_entry(&entry, "TEST55841", "Synthetic First");
+    assert(player_app_add_game(app, &entry));
+    assert(app->game_count == 1 && !app->library_not_loaded);
+    assert(player_app_build_queue_offers_screen(app));
+    player_app_rebuild_queue_step(app);
+    assert(queue->active && queue->count == 2 &&
+           queue->entries[0].state == PLAYER_REBUILD_NO_DISC &&
+           queue->entries[1].state == PLAYER_REBUILD_PENDING);
+    assert(queue_file_has(queue_path, "TEST55842"));
+    (void)player_app_rebuild_banner_text(app, text, sizeof(text), &offers);
+    assert(strcmp(text, NK_UI_STR(ADAPTER_BUILD_QUEUE_AWAITS_GAMES)) == 0 && !offers);
+    assert(!player_app_build_queue_offers_screen(app));
+    /* Nothing to do until then: the queue's file is not written on every step. */
+    versioned_remove(queue_path);
+    player_app_rebuild_queue_step(app);
+    assert(queue->active && !nk_platform_file_exists(queue_path));
+
+    /* The second game is back too, and the queue goes on with it. */
+    seed_entry(&entry, "TEST55842", "Synthetic Second");
+    assert(player_app_add_game(app, &entry));
+    assert(player_app_build_queue_offers_screen(app));
+    player_app_rebuild_queue_step(app);
+    assert(!queue->active && queue->count == 2 &&
+           queue->entries[1].state == PLAYER_REBUILD_NO_DISC);
+
+    versioned_remove(queue_path);
+    versioned_remove(path);
+    versioned_remove(bak);
+    memset(app, 0, sizeof(*app));
+    printf("[PLAYER_STATE_TEST] waiting games outlive a damaged library PASS\n");
+}
+
 static void test_versioned_user_data(void) {
     assert(nk_platform_file_exists("tests/fixtures/user_data/v0.0.1/library.json") &&
            "run from the repository root");
@@ -18877,6 +18976,7 @@ static void test_versioned_user_data(void) {
     test_preview_settings(app, "v0.0.3", true);
     test_versioned_library(app);
     test_unreadable_library_says_so_and_keeps_the_queue(app);
+    test_waiting_games_outlive_a_damaged_library(app);
     free(app);
     test_news_consent();
 }

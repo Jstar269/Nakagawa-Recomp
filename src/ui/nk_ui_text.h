@@ -1426,6 +1426,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ADAPTER_SAVES_BACKUP_BEFORE_LAUNCH "Before play"
 #define NK_UI_EN_ADAPTER_SAVE_BACKUP_FAILED "Automatic save backup failed. See the developer log."
 #define NK_UI_EN_ADAPTER_LIBRARY_NOT_READ "Your library could not be read, so your games are not shown. Start Nakagawa again. If this message comes back, the library file may be damaged: add your games again."
+#define NK_UI_EN_ADAPTER_BUILD_QUEUE_AWAITS_GAMES "The build queue waits for games that are not in your library yet."
 #define NK_UI_EN_ADAPTER_SETTINGS_NOT_SAVED "Your settings could not be saved, so your changes will be lost when Nakagawa closes. Free some disk space and check that your user data folder can be written to. Then choose Done in Settings to save them."
 #define NK_UI_EN_ADAPTER_SAVES_BACKUP_DETAIL "%s \xC2\xB7 %s"
 #define NK_UI_EN_ADAPTER_STEAM_ACCOUNT_FALLBACK "Account %s"
