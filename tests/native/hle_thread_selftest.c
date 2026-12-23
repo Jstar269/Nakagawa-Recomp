@@ -51705,6 +51705,34 @@ static void test_display_gpu_scanout_cpu_writes(void) {
     expect(s_test_gui_present_calls == presents && s_test_gpu_guest_flips == 1u,
            "accepted refresh consumes the CPU update and preserves the guest flip count");
 
+    /* #5709: a program that keeps one buffer draws into the shown picture and never flips. */
+    const uint32_t list = 0x08902000u, vertices = 0x08903000u;
+    static const uint32_t targets[3] = {0x04100000u, 0x04000000u + 480u * 4u, 0x04000000u};
+    static const char *const names[3] = {
+        "a draw into another buffer does not refresh the scanout",
+        "a draw into the scanout's row padding does not refresh it",
+        "a draw into the shown buffer is presented at the next VBLANK without a guest flip",
+    };
+    static const uint16_t corners[6] = {0u, 0u, 0u, 16u, 16u, 0u};
+    for (uint32_t i = 0; i < 6u; i++) MEM_W16(vertices + i * 2u, corners[i]);
+    for (uint32_t k = 0; k < 3u; k++) {
+        const uint32_t words[] = {
+            0x10080000u, 0x01000000u | (vertices & 0xffffffu),   /* BASE, VADDR */
+            0x9c000000u | (targets[k] & 0xffffffu), 0x9d040200u, /* FBP, FBW (512) */
+            0xd2000003u, 0x12800100u, 0x04060002u,               /* 8888, through u16, one sprite */
+            0x0f000000u, 0x0c000000u,
+        };
+        for (uint32_t i = 0; i < sizeof words / sizeof words[0]; i++) MEM_W32(list + i * 4u, words[i]);
+        const unsigned long before = s_test_gui_present_calls;
+        (void)ge_run_list(list, 0);
+        sr_display_advance_vcount(1u);
+        sr_vblank_tick();
+        expect(s_test_gui_present_calls == before + (k == 2u) && s_test_gpu_guest_flips == 1u, names[k]);
+        sr_display_advance_vcount(1u);
+        sr_vblank_tick();
+        expect(s_test_gui_present_calls == before + (k == 2u), "nothing new was drawn: no second present");
+    }
+
     s_test_gui_refuse_once = 0;
     s_test_gui_gpu_source = 0;
     expect(display_set(0, 0, 0, 1) == 0u, "the guest queues display-off after GPU scanout");

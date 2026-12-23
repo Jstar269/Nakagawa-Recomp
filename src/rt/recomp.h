@@ -459,7 +459,7 @@ void sr_ge_vram_write_commit(uint32_t physical_addr, uint32_t width);
  * first/end are canonical VRAM addresses, end exclusive. Zero disables it.
  * Rearming after an accepted present clears the previous write indication. */
 void ge_watch_cpu_scanout(uint32_t first, uint32_t end, uint32_t pitch, uint32_t visible_row);
-int ge_scanout_cpu_written(void);
+int ge_scanout_written(void);
 static inline void sr_guest_vram_read_prepare_bytes(uint32_t addr, uint32_t width);
 
 /* --- Guest-memory span validation (issue #15) --------------------------------

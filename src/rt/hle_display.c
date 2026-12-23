@@ -323,7 +323,7 @@ static int display_static_scanout_changed(void) {
     if (!s_display_configured || !fb->addr || !display_scanout_matches() || !gui_on())
         return 0;
     if (s_shown_scanout.gpu)
-        return ge_scanout_cpu_written();
+        return ge_scanout_written();
 #if defined(__3DS__) || defined(SR_HLE_THREAD_SELFTEST)
     if (sched_scanout_batch_clean()) return 0;
 #endif

@@ -1393,8 +1393,8 @@ void sr_ge_vram_write_prepare(uint32_t physical_addr, uint32_t width) {
                                   "the Vulkan depth surface could not be preserved before a CPU store yet.");
 }
 
-/* Once the host shows a GPU-resident scanout, a later CPU store can change
- * that image without another SetFrameBuf. Keep this signal independent of
+/* Once the host shows a GPU-resident scanout, a later CPU store or GE draw can
+ * change that image without another SetFrameBuf. Keep this signal independent of
  * the renderer's pending ranges, which it can consume before VBLANK. */
 static struct {
     uint32_t first, end, pitch, visible_row;
@@ -1409,7 +1409,7 @@ void ge_watch_cpu_scanout(uint32_t first, uint32_t end, uint32_t pitch, uint32_t
     s_scanout_cpu_watch.written = 0;
 }
 
-int ge_scanout_cpu_written(void) {
+int ge_scanout_written(void) {
     return s_scanout_cpu_watch.written;
 }
 
@@ -1428,6 +1428,12 @@ static void ge_note_scanout_cpu_write(uint32_t addr, uint32_t bytes) {
     if (row_offset < s_scanout_cpu_watch.visible_row ||
         bytes > s_scanout_cpu_watch.pitch - row_offset)
         s_scanout_cpu_watch.written = 1;
+}
+
+/* A draw whose target starts inside the shown picture changes it too: a program that keeps one
+ * buffer never calls SetFrameBuf again (SDL 1.2's software surface, #5709). */
+static void ge_note_scanout_draw(void) {
+    ge_note_scanout_cpu_write(SR_PHYS(ge.fbp), 1u);
 }
 
 void sr_ge_vram_write_commit(uint32_t physical_addr, uint32_t width) {
@@ -6943,6 +6949,7 @@ static void draw_patch(uint32_t op,int spline){
     if(idxfmt)ge.iaddr+=(uint32_t)(count<<(idxfmt-1));else ge.vaddr+=(uint32_t)(count*vf.stride);
     if(nu<4||nv<4)return;
     ge_note_mip_draw();
+    ge_note_scanout_draw();
     if (sr_perf_enabled) sr_perf_note_render(ge.fbp, 1u);
     ModelVtx *all=(ModelVtx*)malloc((size_t)count*sizeof(*all));
     if(!all){
@@ -8443,6 +8450,7 @@ static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr,
     texdump_maybe();
     ge_note_mip_draw();
 
+    ge_note_scanout_draw();
     if (sr_perf_enabled) sr_perf_note_render(ge.fbp, 1u);   /* the picture a present of fbp shows */
     DrawPrimCtx c = { type, count, idxfmt, vf, vbase, ibase, prim_index, watch_now };
     /* ---- THROUGH-MODE (2D, screen coords) ---- */
@@ -8522,6 +8530,7 @@ static void ge_imm_draw(int type, const Vtx *a, const Vtx *b, const Vtx *c, int 
     ge.dither_enable = (flags & GE_IMM_DITHER) != 0u;
     ge.shade_gouraud = (flags & GE_IMM_SHADING) != 0u;
     ge_note_mip_draw();
+    ge_note_scanout_draw();
     if (sr_perf_enabled) sr_perf_note_render(ge.fbp, 1u);
 
     if (type == 0) {
@@ -8955,6 +8964,7 @@ static void ge_block_transfer(uint32_t startdata) {
                 w, h, bpp);
         return;
     }
+    ge_note_scanout_cpu_write(dst.first, dst.total_bytes);
     if (sr_perf_enabled) sr_perf_note_render(dst.first, dst.total_bytes);
     if (s_ge_timing_model) ge_time_transfer(srcBase, (uint64_t)w * h * bpp);
     /* The GPU-side blit addresses its images by the offset within the 2 MiB of VRAM, which is not
