@@ -2203,7 +2203,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
         MEM_W32(SYNTH_LIBFONT_READY_WORD, 0x5Au);
         memset(&cpu, 0, sizeof(cpu));
         cpu.r[4] = uid;
-        expect(sr_hle_test_unload_module(&cpu) == 0u &&
+        expect(sr_hle_test_unload_module(&cpu) == uid &&
                    sr_hle_resolve_late_import(SYNTH_LIBFONT_EXPORT_NID) == 0u &&
                    sr_hle_test_started_export(SYNTH_LIBFONT_EXPORT_NID) == 0u,
                "libfont UnloadModule unlinks its export, so a stale import no longer resolves");
@@ -2253,7 +2253,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
                "the reloaded libfont stops through its translated module_stop");
         memset(&cpu, 0, sizeof(cpu));
         cpu.r[4] = reloaded;
-        expect(sr_hle_test_unload_module(&cpu) == 0u &&
+        expect(sr_hle_test_unload_module(&cpu) == reloaded &&
                    sr_hle_test_image_count() == 0u && sr_hle_test_module_count() == 0u,
                "the reloaded libfont unloads and releases its image before the no-stop load");
     }
@@ -2283,7 +2283,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
            "libfont no-stop PRX stops without a guest call or status write");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = without_stop;
-    expect(sr_hle_test_unload_module(&cpu) == 0u,
+    expect(sr_hle_test_unload_module(&cpu) == without_stop,
            "libfont no-stop PRX can be unloaded after StopModule");
 
     /* Phase 3: SR_REAL_MODULE_START=1 keeps translated startup for every module. */
@@ -2952,7 +2952,7 @@ static void test_runtime_placed_hle_shadow(const char *alpha_guest, const char *
                rt_shadow_import() == RT_HLE_SHADOW_HOST,
            "runtime placement: by default a host-served module's start leaves the host handler");
     expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
-               rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u &&
+               rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid &&
                sr_hle_resolve_late_import(RT_HLE_SHADOW_NID) == SR_HLE_LATE_BUILTIN,
            "runtime placement: unloading the unstarted module restores the builtin");
 
@@ -2973,7 +2973,7 @@ static void test_runtime_placed_hle_shadow(const char *alpha_guest, const char *
            "runtime placement: after module start the shadowed import runs the guest body");
     expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
                s_rt_stop_calls == 1u &&
-               rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u &&
+               rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid &&
                !sr_module_code_is_bound(&s_rt_alpha_code, NULL) &&
                sr_hle_resolve_late_import(RT_HLE_SHADOW_NID) == SR_HLE_LATE_BUILTIN &&
                sr_hle_test_started_export(RT_HLE_SHADOW_NID) == 0u,
@@ -3083,7 +3083,7 @@ static void test_runtime_placed_start_thread_parameter(const char *alpha_guest,
            "start thread: module_start runs at the declared priority, stack size and "
            "attribute, user mode, with the module's $gp");
     expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
-               rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
+               rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid,
            "start thread: the declared-thread module stops and unloads");
 
     uid = rt_load(alpha_guest, 0u);
@@ -3095,7 +3095,7 @@ static void test_runtime_placed_start_thread_parameter(const char *alpha_guest,
            "start thread: a start option's priority and stack size win over the declared "
            "ones, and its attribute bits add to the declared attribute");
     expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
-               rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
+               rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid,
            "start thread: the option-started module stops and unloads");
 
     expect(write_runtime_module_prx_full(alpha_path, 1u, 1, RT_EXPORT_NID, "rtplaced", 0u,
@@ -3182,7 +3182,7 @@ static void test_runtime_placed_guest_owned_library(void) {
         }
         expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
                    s_rt_stop_calls == stops + (kill_switch ? 0u : 1u) &&
-                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u &&
+                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid &&
                    sr_hle_resolve_late_import(RT_HLE_SHADOW_NID) == SR_HLE_LATE_BUILTIN &&
                    rt_shadow_import() == RT_HLE_SHADOW_HOST,
                "guest-owned library: unload hands the NID back to host HLE");
@@ -3259,7 +3259,7 @@ static void test_runtime_placed_guest_owned_mpeg(void) {
         }
         expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
                    s_rt_stop_calls == stops + (kill_switch ? 0u : 1u) &&
-                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u &&
+                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid &&
                    sr_hle_resolve_late_import(RT_OWNED_MPEG_NID) == SR_HLE_LATE_BUILTIN &&
                    rt_owned_mpeg_import() == RT_OWNED_MPEG_HOST,
                "guest-owned sceMpeg: unload hands the NID back to host HLE");
@@ -3334,7 +3334,7 @@ static void test_runtime_placed_upper_case_libfont(void) {
            "the host handler");
     expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
                s_rt_stop_calls == stops + 1u &&
-               rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u &&
+               rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid &&
                sr_hle_resolve_late_import(RT_LIBFONT_NID) == SR_HLE_LATE_BUILTIN &&
                rt_libfont_import() == RT_LIBFONT_HOST,
            "upper-case libfont: unload hands the NID back to host HLE");
@@ -3548,7 +3548,7 @@ static void test_runtime_placed_modules(void) {
     rt_capture_begin();
     uint32_t unloaded = rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u);
     out = rt_capture_end();
-    expect(unloaded == 0u && strstr(out, "GUEST_MODULE_UNLOADED: rt-alpha.prx uid=0x") != NULL,
+    expect(unloaded == uid && strstr(out, "GUEST_MODULE_UNLOADED: rt-alpha.prx uid=0x") != NULL,
            "runtime placement: UnloadModule names the retired image");
     expect(!sr_module_code_is_bound(&s_rt_alpha_code, NULL) &&
                sr_lookup(base + RT_QUERY) != rt_alpha_query,
@@ -3569,7 +3569,7 @@ static void test_runtime_placed_modules(void) {
     expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == uid &&
                s_rt_start_calls == 2u &&
                rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
-               rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
+               rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid,
            "runtime placement: the reloaded module runs a full lifecycle");
 
     /* The load option: user partition, Low placement; anything else is named. */
@@ -3606,7 +3606,7 @@ static void test_runtime_placed_modules(void) {
     MEM_W32(RT_OPTION_ADDR + 0u, 16u);   /* `position` lies past the declared size */
     uid = rt_load(alpha_guest, RT_OPTION_ADDR);
     expect(uid != 0u && (uid & 0x80000000u) == 0u &&
-               rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
+               rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid,
            "runtime placement: option fields past the declared size take their defaults");
     uid = rt_load(alpha_guest, 0xFFFFFF00u);
     expect(uid == SCE_KERNEL_ERROR_ILLEGAL_ADDR && !sr_module_code_is_bound(&s_rt_alpha_code, NULL),
@@ -3623,7 +3623,7 @@ static void test_runtime_placed_modules(void) {
            "runtime placement: an absent optional module loads as host-served");
     expect(rt_lifecycle(sr_hle_test_start_module, beta, 0u, 0u, 0u) == beta &&
                rt_lifecycle(sr_hle_test_stop_module, beta, 0u, 0u, 0u) == 0u &&
-               rt_lifecycle(sr_hle_test_unload_module, beta, 0u, 0u, 0u) == 0u &&
+               rt_lifecycle(sr_hle_test_unload_module, beta, 0u, 0u, 0u) == beta &&
                sr_hle_test_module_count() == 0u,
            "runtime placement: a host-served module's lifecycle runs no guest code");
 
@@ -3684,7 +3684,7 @@ static void test_runtime_placed_modules(void) {
         expect(uid != 0u && (uid & 0x80000000u) == 0u &&
                    sr_module_code_is_bound(&s_rt_alpha_code, &base) && base == predicted,
                "runtime placement: LoadModuleByID places the module its descriptor names");
-        expect(rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
+        expect(rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid,
                "runtime placement: the module LoadModuleByID placed unloads");
         memset(&cpu, 0, sizeof(cpu));
         cpu.r[4] = fd;
@@ -3715,7 +3715,7 @@ static void test_runtime_placed_modules(void) {
                "runtime placement: LoadModuleByID of an undeclared path records the module");
         expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == uid &&
                    rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
-                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u &&
+                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid &&
                    sr_hle_test_module_count() == 0u,
                "runtime placement: an undeclared module loaded by descriptor starts host-served");
         memset(&cpu, 0, sizeof(cpu));
@@ -3730,7 +3730,7 @@ static void test_runtime_placed_modules(void) {
          * from its disc. */
         uid = rt_load(undeclared_guest, 0u);
         expect(uid != 0u && (uid & 0x80000000u) == 0u && sr_hle_test_module_count() == 1u &&
-                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
+                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid,
                "runtime placement: LoadModule of an undeclared path that opens records the module");
         hle_test_setenv("SR_BOOT_PATH", "disc0:/PSP_GAME/SYSDIR/EBOOT.BIN");
         uid = rt_load(undeclared_guest, 0u);
@@ -3896,10 +3896,10 @@ static void test_runtime_placed_modules(void) {
 #endif
             uid = rt_load(undeclared_guest, 0u);
             expect(booted && exec_entry != 0u && uid != 0u && (uid & 0x80000000u) == 0u &&
-                       rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
+                       rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid,
                    "runtime placement: after a LoadExec to an ms0: program, LoadModule from ms0: records the module");
             expect(rt_lifecycle(sr_hle_test_stop_module, exec_uid, 0u, 0u, 0u) == 0u &&
-                       rt_lifecycle(sr_hle_test_unload_module, exec_uid, 0u, 0u, 0u) == 0u,
+                       rt_lifecycle(sr_hle_test_unload_module, exec_uid, 0u, 0u, 0u) == exec_uid,
                    "runtime placement: the LoadExec program unloads");
             sr_hle_test_loadexec_program_reset();
             uid = rt_load(undeclared_guest, 0u);
@@ -3909,7 +3909,7 @@ static void test_runtime_placed_modules(void) {
         hle_test_setenv("SR_BOOT_PATH", "ms0:/PSP/GAME/NKRT/EBOOT.PBP");
         uid = rt_load(undeclared_guest, 0u);
         expect(uid != 0u && (uid & 0x80000000u) == 0u &&
-                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
+                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid,
                "runtime placement: a Memory Stick title's LoadModule from ms0: records the module");
         hle_test_setenv("SR_BOOT_PATH", "disc0:/PSP_GAME/SYSDIR/EBOOT.BIN");
         remove(host);
@@ -3922,7 +3922,7 @@ static void test_runtime_placed_modules(void) {
                "runtime placement: LoadModule of a missing file returns sceIoOpen's error");
         uid = rt_load("flash0:/kd/nk_absent.prx", 0u);
         expect(uid != 0u && (uid & 0x80000000u) == 0u &&
-                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
+                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid,
                "runtime placement: a flash0: module path keeps its host-served record");
         hle_test_setenv("SR_BOOT_PATH", NULL);
 
@@ -3949,7 +3949,7 @@ static void test_runtime_placed_modules(void) {
                    s_rt_start_calls == 1u,
                "runtime placement: the cwd-relative module runs its translated module_start");
         expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
-                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u &&
+                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid &&
                    !sr_module_code_is_bound(&s_rt_alpha_code, NULL),
                "runtime placement: the cwd-relative module stops and unloads");
         s_rt_start_calls = 0;
@@ -4041,7 +4041,7 @@ static void test_runtime_placed_modules(void) {
                "runtime placement: a started start-less module is not removable and stays loaded");
         expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
                    s_rt_stop_calls == stops + 1u &&
-                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
+                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid,
                "runtime placement: a start-less module still runs its module_stop");
         remove(nostart_path);
     }
@@ -4082,7 +4082,7 @@ static void test_runtime_placed_modules(void) {
                        sr_module_code_is_bound(&s_rt_nostart_code, &placed),
                    "psmfplayer build: the module fixture loads");
             expect(sr_hle_test_psmfplayer_lib_version() == cases[i].recorded, cases[i].what);
-            expect(rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
+            expect(rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid,
                    "psmfplayer build: the module fixture unloads");
         }
         remove(nostart_path);
@@ -4139,7 +4139,7 @@ static void test_runtime_placed_modules(void) {
         expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == uid &&
                    s_rt_fixed_start_calls == 1u &&
                    rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
-                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u &&
+                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid &&
                    !sr_module_code_is_bound(&s_rt_fixed_code, NULL),
                "runtime placement: a fixed-address module runs its lifecycle and unbinds");
         uint32_t reclaimed = sr_alloc_block_at(link, RT_MEM_SPAN, "reclaimed");
@@ -61192,7 +61192,7 @@ static void test_module_id_queries_resolve_owning_module(void) {
            "sceKernelGetModuleId from code no module owns is refused");
 
     memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = uid_b;
-    expect(sr_hle_test_unload_module(&cpu) == 0u, "the second late module is unloaded");
+    expect(sr_hle_test_unload_module(&cpu) == uid_b, "the second late module is unloaded");
     memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = B_BASE + 0x40u;
     expect(sr_syscall(&cpu, NID_GET_ID_BY_ADDR) == UNKNOWN_MODULE,
            "an unloaded module's range resolves to no module, not the main module");
@@ -61281,7 +61281,7 @@ static void test_imports_20261102_measured_contracts(void) {
     expect(sr_syscall(&cpu, NID_ID_LIST) == 0x800200d3u && MEM_R32(CNT) == 0xffffffffu,
            "a NULL buffer with size 0 is 0x800200d3 and leaves count untouched");
     memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = uid_b;
-    expect(sr_hle_test_unload_module(&cpu) == 0u, "the second late module is unloaded");
+    expect(sr_hle_test_unload_module(&cpu) == uid_b, "the second late module is unloaded");
     memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = BUF; cpu.r[5] = 32u; cpu.r[6] = CNT;
     (void)sr_syscall(&cpu, NID_ID_LIST);
     expect(MEM_R32(CNT) == 2u, "an unloaded module leaves the list");
@@ -70938,7 +70938,7 @@ static void test_real_module_start_lifecycle(void) {
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_off;
     ret = sr_syscall(&cpu, 0x2e0911aau); /* sceKernelUnloadModule */
-    expect(ret == 0, "gate off: sceKernelUnloadModule returns 0");
+    expect(ret == uid_off, "gate off: sceKernelUnloadModule returns the module UID");
 
     /* -------------------------------------------------------------------------
      * Phase 2: Gate ON (real module_start / stop / unload lifecycle)
@@ -71057,7 +71057,7 @@ static void test_real_module_start_lifecycle(void) {
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_on;
     ret = sr_syscall(&cpu, 0x2e0911aau);
-    expect(ret == 0, "gate on: sceKernelUnloadModule returns 0 after module is stopped");
+    expect(ret == uid_on, "gate on: sceKernelUnloadModule returns the module UID after the stop");
 
     /* Unload again -> bad id */
     expect(sr_syscall(&cpu, 0x2e0911aau) == SCE_ERROR_MODULE_BAD_ID,
@@ -71185,7 +71185,7 @@ static void test_prx_stop_entry_boundaries(void) {
            "no-stop: a stop with no module_stop entry writes no status");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_without_stop;
-    expect(sr_syscall(&cpu, 0x2e0911aau) == 0,
+    expect(sr_syscall(&cpu, 0x2e0911aau) == uid_without_stop,
            "no-stop: successfully stopped module unloads");
 
     uint32_t uid_untranslated_stop = sr_hle_test_register_module(
@@ -71846,7 +71846,7 @@ static void test_late_prx_unload_reload_lifecycle(void) {
     /* Retire the duplicate handle so the counts below describe A and B only. */
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_a_again;
-    expect(sr_syscall(&cpu, 0x2e0911aau) == 0,
+    expect(sr_syscall(&cpu, 0x2e0911aau) == uid_a_again,
            "lifecycle: the duplicate handle unloads without disturbing the first");
     expect(sr_hle_test_started_export(LIFECYCLE_EXPORT_A) == LIFECYCLE_MOD_A_BASE + LIFECYCLE_PATCH_OFF_A_1,
            "lifecycle: unloading the duplicate handle leaves the running module's export linked");
@@ -71952,7 +71952,7 @@ static void test_late_prx_unload_reload_lifecycle(void) {
     unsigned images_before = sr_hle_test_image_count();
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_a;
-    expect(sr_syscall(&cpu, 0x2e0911aau) == 0, "lifecycle: unload module A returns 0");
+    expect(sr_syscall(&cpu, 0x2e0911aau) == uid_a, "lifecycle: unload module A returns its UID");
 
     /* Stale-export result: the old export is no longer authorized, and the registry no
      * longer resolves it at all. These are the two conditions link_started_export()
@@ -72006,7 +72006,7 @@ static void test_late_prx_unload_reload_lifecycle(void) {
     /* Unload B too, so the same-base reload below is the only resident state. */
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_b;
-    expect(sr_syscall(&cpu, 0x2e0911aau) == 0, "lifecycle: unload module B returns 0");
+    expect(sr_syscall(&cpu, 0x2e0911aau) == uid_b, "lifecycle: unload module B returns its UID");
     expect(sr_hle_test_image_count() == 0u, "lifecycle: both image records are reclaimed");
     expect(sr_hle_test_module_count() == 0u, "lifecycle: both module records are reclaimed");
     expect(sr_hle_test_started_image_count() == 0,
@@ -72053,7 +72053,7 @@ static void test_late_prx_unload_reload_lifecycle(void) {
     expect(sr_syscall(&cpu, 0xd1ff982au) == 0, "lifecycle: the reloaded module stops");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_a2;
-    expect(sr_syscall(&cpu, 0x2e0911aau) == 0, "lifecycle: the reloaded module unloads");
+    expect(sr_syscall(&cpu, 0x2e0911aau) == uid_a2, "lifecycle: the reloaded module unloads");
     expect(sr_hle_test_started_export(LIFECYCLE_EXPORT_A) == 0,
            "lifecycle: unloading the reloaded module retires its new export too");
     expect(sr_hle_test_image_count() == 0u, "lifecycle: no image is left resident");
@@ -72086,7 +72086,7 @@ static void test_late_prx_unload_reload_lifecycle(void) {
         if (sr_syscall(&ccpu, 0xd1ff982au) != 0) { cycles_ok = 0; break; }
         memset(&ccpu, 0, sizeof(ccpu));
         ccpu.r[4] = cmod;
-        if (sr_syscall(&ccpu, 0x2e0911aau) != 0) { cycles_ok = 0; break; }
+        if (sr_syscall(&ccpu, 0x2e0911aau) != cmod) { cycles_ok = 0; break; }
         if (sr_hle_test_started_export(LIFECYCLE_EXPORT_A) != 0) { cycles_ok = 0; break; }
         if (sr_hle_test_module_count() != 0u || sr_hle_test_image_count() != 0u) { cycles_ok = 0; break; }
     }
@@ -72292,7 +72292,7 @@ static void test_host_skipped_start_stop_unload_reload(void) {
            "host-skip: StopModule does not run module_stop");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid;
-    expect(sr_syscall(&cpu, 0x2e0911aau) == 0,
+    expect(sr_syscall(&cpu, 0x2e0911aau) == uid,
            "host-skip: stopped module unloads");
     expect(sr_hle_test_module_count() == 0u && sr_hle_test_image_count() == 0u,
            "host-skip: unload retires the stopped module and image");
@@ -72315,7 +72315,7 @@ static void test_host_skipped_start_stop_unload_reload(void) {
            "host-skip: module_stop runs only for the reloaded started module");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid;
-    expect(sr_syscall(&cpu, 0x2e0911aau) == 0,
+    expect(sr_syscall(&cpu, 0x2e0911aau) == uid,
            "host-skip: reloaded module unloads");
 
     remove(path);
@@ -72368,8 +72368,8 @@ static void test_late_prx_duplicate_base_last_reference(void) {
     /* Unload the image OWNER first: the survivor still references that image. */
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = owner;
-    expect(sr_syscall(&cpu, 0x2e0911aau) == 0,
-           "duplicate-base: unloading the image owner returns 0");
+    expect(sr_syscall(&cpu, 0x2e0911aau) == owner,
+           "duplicate-base: unloading the image owner returns its UID");
     expect(sr_hle_test_image_count() == 1u,
            "duplicate-base: the image survives while another handle still references it");
     expect(sr_hle_test_started_export(LIFECYCLE_EXPORT_A) != 0,
@@ -72384,8 +72384,8 @@ static void test_late_prx_duplicate_base_last_reference(void) {
     expect(sr_syscall(&cpu, 0xd1ff982au) == 0, "duplicate-base: the survivor stops");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = survivor;
-    expect(sr_syscall(&cpu, 0x2e0911aau) == 0,
-           "duplicate-base: unloading the last handle returns 0");
+    expect(sr_syscall(&cpu, 0x2e0911aau) == survivor,
+           "duplicate-base: unloading the last handle returns its UID");
     expect(sr_hle_test_image_count() == 0u,
            "duplicate-base: the image is retired with its last reference");
     expect(sr_hle_test_started_export(LIFECYCLE_EXPORT_A) == 0,
@@ -74093,8 +74093,8 @@ static void late_obj_guest_runner(CpuState *s) {
     s_late_obj_unload_rc = late_obj_guest_call(s, LATE_OBJ_UNLOAD_NID,
                                                 s_late_obj_module_uid, 0u, 0u,
                                                 0u, 0u, 0u);
-    expect(s_late_obj_unload_rc == 0u,
-           "late-objects: unloading the stopped module returns 0");
+    expect(s_late_obj_unload_rc == s_late_obj_module_uid,
+           "late-objects: unloading the stopped module returns its UID");
 
     MEM_W32(LATE_OBJ_INFO_THREAD, (uint32_t)sizeof(SrThreadInfo));
     expect(late_obj_guest_call(s, LATE_OBJ_REFER_THREAD, s_late_obj_waiter_uid,
@@ -74160,7 +74160,7 @@ static void test_late_prx_unload_keeps_module_owned_objects(void) {
     /* The production handlers run inside the scheduler so the stop entry owns a
      * real guest thread while the measured waiter remains blocked. */
     sched_run(LATE_OBJ_RUNNER_ENTRY, 0u, 0u);
-    expect(s_late_obj_stop_rc == 0u && s_late_obj_unload_rc == 0u,
+    expect(s_late_obj_stop_rc == 0u && s_late_obj_unload_rc == s_late_obj_module_uid,
            "late-objects: StopModule and UnloadModule both succeed");
     expect(s_late_obj_waiter_uid != 0u, "late-objects: the worker thread was created");
     waiter = tcb_by_uid(s_late_obj_waiter_uid);
@@ -74398,7 +74398,7 @@ static void gplayer_runner(CpuState *s) {
                "guest player: after Delete its message box does not resolve");
 
         expect(late_obj_guest_call(s, GPLAYER_STOP_NID, uid, 0u, 0u, 0u, 0u, 0u) == 0u &&
-                   late_obj_guest_call(s, GPLAYER_UNLOAD_NID, uid, 0u, 0u, 0u, 0u, 0u) == 0u,
+                   late_obj_guest_call(s, GPLAYER_UNLOAD_NID, uid, 0u, 0u, 0u, 0u, 0u) == uid,
                "guest player: the module stops and unloads (no ready or running thread in it refuses it)");
         expect(sr_hle_resolve_late_import(GPLAYER_CREATE_NID) == SR_HLE_LATE_BUILTIN &&
                    sr_hle_resolve_late_import(GPLAYER_DELETE_NID) == SR_HLE_LATE_BUILTIN &&
