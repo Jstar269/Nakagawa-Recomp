@@ -2031,12 +2031,14 @@ void hle_state_sample_close(void) {
 }
 
 /* 60 FPS logic speed (docs/ENHANCEMENT_CONTRACT.md section 9.5). An enhancement build with
- * the toggle on registers its logic-update counter. Once a second the runtime compares it with
- * the previous second: logic that runs but stays under 57 updates for three seconds in a row
- * plays slower than the original game (its per-update steps were halved), so it is reported
- * on stderr and through sr_enhancement_logic_slowed() for the presenter to show. A second with
- * no update at all (a load, a pause) is not a slowdown and clears the state. */
-enum { HLE_ENH_SLOW_BELOW = 57, HLE_ENH_SLOW_SECONDS = 3 };
+ * the toggle on registers its logic-update counter. Every 60 guest VBLANKs (about a second at normal
+ * speed, a third of one in fast forward) the runtime counts the updates of that window: logic that
+ * runs but stays under 57 for three windows in a row plays slower than the original game (its
+ * per-update steps were halved), so it is reported on stderr and through
+ * sr_enhancement_logic_slowed() for the presenter to show. The game falls behind its own VBLANKs,
+ * not the host's clock, so this is no rate per real second (#4293). A window with no update at all
+ * (a load, a pause) is not a slowdown and clears the state. */
+enum { HLE_ENH_WINDOW = 60, HLE_ENH_SLOW_BELOW = 57, HLE_ENH_SLOW_WINDOWS = 3 };
 static const volatile uint32_t *s_enh_updates;
 #ifdef SR_SDL3VK
 /* Guest thread only. Data-only timing packages register a counter too, but never begin
@@ -2050,8 +2052,8 @@ static uint32_t s_enh_hud_last;
 #endif
 static uint32_t s_enh_updates_last;
 static uint32_t s_enh_vblank_mark;
-static uint32_t s_enh_slow_seconds;
-static atomic_uint s_enh_slow_rate;   /* updates in the last second while slowed, else 0 */
+static uint32_t s_enh_slow_windows;
+static atomic_uint s_enh_slow_rate;   /* updates per 60 VBLANKs while slowed, else 0 */
 
 /* Late pad sampling (docs/ENHANCEMENT_CONTRACT.md section 11.3.9, ace.h). The generated update
  * boundary calls sr_enhancement_update_begin() once per logic update while 60 FPS game logic is
@@ -2200,7 +2202,7 @@ void sr_enhancement_register_updates(const volatile uint32_t *counter) {
     sr_perf_hud_publish_updates(s_enh_boundary_seen, s_enh_boundary_seen ? s_enh_hud_total : 0u);
 #endif
     s_enh_vblank_mark = s_vcount;
-    s_enh_slow_seconds = 0u;
+    s_enh_slow_windows = 0u;
     atomic_store(&s_enh_slow_rate, 0u);
 }
 
@@ -2228,23 +2230,28 @@ int sr_enhancement_logic_slowed(unsigned *rate) {
 }
 
 void hle_enhancement_speed_vblank(uint32_t vcount) {
-    if (!s_enh_updates || vcount - s_enh_vblank_mark < 60u) return;
+    const uint32_t vblanks = vcount - s_enh_vblank_mark;
+    if (!s_enh_updates || vblanks < HLE_ENH_WINDOW) return;
     s_enh_vblank_mark = vcount;
     uint32_t now = *s_enh_updates;
-    uint32_t delta = now - s_enh_updates_last;
+    const uint32_t delta = now - s_enh_updates_last;
     s_enh_updates_last = now;
+    /* A tick after a stall credits several VBLANKs at once, so the window can be longer than 60:
+     * its count is scaled to 60, and stays above 0 when there was an update at all. */
+    unsigned rate = (unsigned)(((uint64_t)delta * HLE_ENH_WINDOW + vblanks / 2u) / vblanks);
+    if (delta && !rate) rate = 1u;
     unsigned was = atomic_load(&s_enh_slow_rate);
-    if (delta > 0u && delta < HLE_ENH_SLOW_BELOW) {
-        if (++s_enh_slow_seconds >= HLE_ENH_SLOW_SECONDS) {
+    if (rate > 0u && rate < HLE_ENH_SLOW_BELOW) {
+        if (++s_enh_slow_windows >= HLE_ENH_SLOW_WINDOWS) {
             if (!was)
-                fprintf(stderr, "ENHANCEMENT_LOGIC_SLOWED: 60 FPS logic is running at %u updates/s; "
-                                "the game plays slower than the original\n", (unsigned)delta);
-            atomic_store(&s_enh_slow_rate, (unsigned)delta);
+                fprintf(stderr, "ENHANCEMENT_LOGIC_SLOWED: 60 FPS logic is running at %u updates per 60 VBLANKs; "
+                                "the game plays slower than the original\n", rate);
+            atomic_store(&s_enh_slow_rate, rate);
         }
         return;
     }
-    if (was) fprintf(stderr, "ENHANCEMENT_LOGIC_SLOWED: cleared (%u updates/s)\n", (unsigned)delta);
-    s_enh_slow_seconds = 0u;
+    if (was) fprintf(stderr, "ENHANCEMENT_LOGIC_SLOWED: cleared (%u updates per 60 VBLANKs)\n", rate);
+    s_enh_slow_windows = 0u;
     atomic_store(&s_enh_slow_rate, 0u);
 }
 

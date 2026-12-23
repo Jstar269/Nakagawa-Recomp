@@ -6298,7 +6298,7 @@ static int sdl3vk_capture_selftest_body(void) {
                 }
             }
         }
-        if (strcmp(sdl3vk_logic_notice_text(words, sizeof(words), 52u), "60 FPS logic: 52/s - SLOWED") != 0) {
+        if (strcmp(sdl3vk_logic_notice_text(words, sizeof(words), 52u), "60 FPS logic: 52/60 - SLOWED") != 0) {
             fprintf(stderr, "logic notice: the words read \"%s\"\n", words);
             ok = 0;
         }

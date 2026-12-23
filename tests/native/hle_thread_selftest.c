@@ -4810,8 +4810,8 @@ static void test_state_sampler_rows(void) {
     remove(out_path);
 }
 
-/* 60 FPS logic under 57 updates/s for three seconds in a row is reported as slowed; a fast
- * second clears it, and a second with no update (a load or a pause) never counts. */
+/* 60 FPS logic under 57 updates per 60 VBLANKs for three windows in a row is reported as slowed; a
+ * full-rate window clears it, and one with no update (a load or a pause) never counts. */
 static void test_enhancement_logic_speed(void) {
     extern void sr_hle_test_enhancement_speed_vblank(uint32_t vcount);
     static volatile uint32_t updates;
@@ -4830,7 +4830,7 @@ static void test_enhancement_logic_speed(void) {
     v += 60u;
     sr_hle_test_enhancement_speed_vblank(v);
     expect(sr_enhancement_logic_slowed(&rate) && rate == 30u,
-           "logic speed: three seconds at 30 updates/s are reported with their rate");
+           "logic speed: three windows at 30 updates per 60 VBLANKs are reported with their rate");
     updates += 60u;
     v += 60u;
     sr_hle_test_enhancement_speed_vblank(v);
@@ -4847,6 +4847,51 @@ static void test_enhancement_logic_speed(void) {
     sr_hle_test_enhancement_speed_vblank(v);
     expect(!sr_enhancement_logic_slowed(NULL),
            "logic speed: a second without updates restarts the count instead of adding to it");
+    sr_enhancement_register_updates(NULL);
+}
+
+/* The count is in guest VBLANKs, whatever the host's clock did meanwhile (#4293). In fast forward 60
+ * of them pass in a third of a second and the notice counts the same 60. A host that stalls has
+ * several VBLANKs credited at one tick, so a window can be longer: its count is scaled to 60. The
+ * log says what it counts and claims no rate per second. */
+static void test_enhancement_logic_speed_counts_vblanks(void) {
+    extern void sr_hle_test_enhancement_speed_vblank(uint32_t vcount);
+    static volatile uint32_t updates;
+    static const struct { uint32_t vblanks, updates; unsigned rate; const char *what; } runs[] = {
+        { 60u, 40u, 40u, "logic speed (fast forward): 40 updates in 60 VBLANKs read 40" },
+        { 120u, 60u, 30u, "logic speed (stalled host): 60 updates in 120 VBLANKs read 30" },
+        { 90u, 90u, 0u, "logic speed (stalled host): 90 updates in 90 VBLANKs are full speed" },
+        { 600u, 1u, 1u, "logic speed (stalled host): a few updates in a long window still count as slow" },
+    };
+    const uint32_t speed = s_ff_speed;
+    for (size_t i = 0; i < sizeof runs / sizeof runs[0]; i++) {
+        FILE *capture = NULL;
+        int saved_fd = -1;
+        char log[1024] = "", want[160];
+        unsigned rate = 99u;
+        s_ff_speed = i == 0u ? SCHED_FAST_FORWARD_SPEED : 1u;
+        updates = 0u;
+        sr_enhancement_register_updates(&updates);
+        uint32_t v = sr_display_vcount();
+        const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+        for (int window = 0; window < 3; window++) {
+            updates += runs[i].updates;
+            v += runs[i].vblanks;
+            sr_hle_test_enhancement_speed_vblank(v);
+        }
+        const int slowed = sr_enhancement_logic_slowed(&rate);
+        updates += 60u;
+        sr_hle_test_enhancement_speed_vblank(v + 60u);
+        if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+        expect(slowed == (runs[i].rate != 0u) && rate == runs[i].rate, runs[i].what);
+        snprintf(want, sizeof want, "ENHANCEMENT_LOGIC_SLOWED: 60 FPS logic is running at %u updates per 60 VBLANKs; ",
+                 runs[i].rate);
+        expect(capturing && (strstr(log, want) != NULL) == slowed &&
+                   (strstr(log, "ENHANCEMENT_LOGIC_SLOWED: cleared (60 updates per 60 VBLANKs)") != NULL) == slowed &&
+                   strstr(log, "updates/s") == NULL,
+               "logic speed: the log counts updates per 60 VBLANKs and claims no rate per second");
+    }
+    s_ff_speed = speed;
     sr_enhancement_register_updates(NULL);
 }
 
@@ -7886,6 +7931,7 @@ static void test_fd_namespace(void) {
     test_data_guest_key_keeps_sjis_pairs();
     test_state_sampler_rows();
     test_enhancement_logic_speed();
+    test_enhancement_logic_speed_counts_vblanks();
     test_timing_package_activation();
 
     /* Fill every ordinary slot to cover the upper bound and prove std slots can

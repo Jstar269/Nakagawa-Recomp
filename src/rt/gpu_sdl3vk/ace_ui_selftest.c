@@ -514,7 +514,7 @@ static void cell_layout(void) {
 
 /* ---- the slowed-logic warning under the readout ------------------------------------------------ */
 
-static const char k_logic[] = "60 FPS logic: 52/s - SLOWED";
+static const char k_logic[] = "60 FPS logic: 52/60 - SLOWED";
 
 static int rects_meet(const int a[4], const int b[4]) {
     return a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
