@@ -6856,6 +6856,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.chosen = player->steam_chosen;
             model.command = player->steam_command;
             model.portable = player->steam_plan.portable;
+            model.achievements = app->achievements_store_available ||
+                                 app->settings.achievements_enabled;
             model.blocked = player->steam_plan.ready ? NULL : player->steam_blocked;
             model.status = player->steam_status;
             model.status_kind = player->steam_status_kind;

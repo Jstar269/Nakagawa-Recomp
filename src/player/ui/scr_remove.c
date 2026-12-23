@@ -565,6 +565,10 @@ PlayerUiAction player_ui_screen_steam(NkUi *ui, const PlayerUiSteamModel *model)
                         ? NK_UI_STR(REMOVE_STEAM_PORTABLE_NOTE)
                         : NK_UI_STR(REMOVE_STEAM_EXIT_NOTE),
                     NK_UI_TYPE_BODY_S, theme->muted);
+    if (model->achievements) {
+        nk_ui_text_role(ui, FLOW_ID_NOTICE, NK_UI_STR(REMOVE_STEAM_ACHIEVEMENTS_NOTE),
+                        NK_UI_TYPE_BODY_S, theme->warning);
+    }
     {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                      NK_UI_SPACE_3);

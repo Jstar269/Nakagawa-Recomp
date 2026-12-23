@@ -721,6 +721,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_REMOVE_SAVES_STICK_STAYED "Removed. On the shared Memory Stick, %lu saves shared with another game and %lu saves that belong to no game stayed."
 #define NK_UI_EN_REMOVE_STEAM_ADD "Add to Steam"
 #define NK_UI_EN_REMOVE_STEAM_ADD_NOTE "Adds a Steam shortcut that starts this game directly, for Steam Input and Big Picture. Nakagawa saves a copy, then changes only Steam's list of non-Steam games and shortcut artwork on this device. It " "downloads nothing."
+#define NK_UI_EN_REMOVE_STEAM_ACHIEVEMENTS_NOTE "A game started from Steam has no achievements yet. To earn them, start it with Play in Nakagawa."
 #define NK_UI_EN_REMOVE_STEAM_STARTS "Starts"
 #define NK_UI_EN_REMOVE_STEAM_ACCOUNT "Steam account"
 #define NK_UI_EN_REMOVE_STEAM_CHOOSE_ACCOUNT "Which Steam account?"

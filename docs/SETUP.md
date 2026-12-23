@@ -427,7 +427,9 @@ again. The shortcut starts the player executable with `--launch-title=<disc ID>`
 starts that game without opening the player's window and waits for it to end, so Steam shows it as running. When two images in your
 library share a disc ID (a retail disc and its translation), the value also names the image, `<disc ID>:<SHA-1>`; a
 player started with `--user-data-root` passes that folder on too. Start Steam afterwards to find the game in your
-library; no restart is needed.
+library; no restart is needed. A game started from its shortcut, or with `--launch-title` from another launcher, has no
+[achievements](ONLINE_FEATURES.md#retroachievements) and sets no Discord status yet: start it with **Play** in the
+player for those ([#5660](https://github.com/Jstar269/nakagawa-recomp/issues/5660)).
 
 This works on your system only and makes no network call or download. On Windows, Steam's folder comes from the
 current user's registry setting. On Linux, it checks `$HOME/.local/share/Steam` and `$HOME/.steam/steam`; it does not

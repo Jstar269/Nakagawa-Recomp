@@ -1817,6 +1817,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
             steam.accounts = one;
             steam.account_count = 1u;
             steam.portable = true;
+            steam.achievements = true;
             steam.status = "Updated Synthetic Untested Fixture in Steam: its shortcut now starts "
                            "this Nakagawa folder. Its play time and collections stay. Start "
                            "Steam to use it; no restart is needed. Steam's list from before is "
@@ -17729,6 +17730,16 @@ static void test_add_to_steam_dialog(void) {
           "it says what changes, the backup, no download, and that Steam must be closed");
     CHECK(strstr(dump, "WHICH STEAM ACCOUNT?") == NULL && strstr(dump, "portable copy") == NULL,
           "one account asks no question; an installed copy has no portable note");
+    CHECK(!dump_says(dump, NK_UI_EN_REMOVE_STEAM_ACHIEVEMENTS_NOTE),
+          "a PC that can't have achievements is told nothing about them");
+    steam.achievements = true;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_steam(ui, &steam);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(dump_says(dump, "A game started from Steam has no achievements yet. To earn them, start it "
+                          "with Play in Nakagawa."),
+          "the dialog says that achievements need Play (#5660)");
     action = activate_steam_button(PLAYER_UI_ID_STEAM_ADD, &steam);
     CHECK(steam_op(action) == PLAYER_UI_STEAM_ADD && action.title_index == 3u,
           "Add to Steam asks for the shortcut for this title");

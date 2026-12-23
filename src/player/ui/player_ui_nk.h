@@ -2009,6 +2009,7 @@ typedef struct {
     size_t chosen;              /* the account Add to Steam writes to */
     const char *command;        /* what the shortcut starts: "nakagawa_player.exe --launch-title=..." */
     bool portable;              /* the shortcut breaks if this folder moves */
+    bool achievements;          /* this PC can have achievements, which need Play (#5660) */
     const char *blocked;        /* why nothing can be added, or NULL */
     const char *status;         /* what the last Add to Steam did, or NULL */
     PlayerUiNoteKind status_kind;

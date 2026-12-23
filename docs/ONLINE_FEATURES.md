@@ -146,7 +146,8 @@ Windows build shows the switch.
 - **What you see.** With the switch on and Discord running, your Discord profile shows
   "Playing" under the project's Discord application name, the game's title on the first line, the
   play mode (Authentic, Enhanced or Ace) on the second and the time since the game started. Turning
-  the switch off, ending the game or closing the player clears it.
+  the switch off, ending the game or closing the player clears it. A game started from its Steam
+  shortcut or with `--launch-title` sets no status yet (#5660).
 - **Application ID.** The project's Discord application ID is one constant,
   `NK_DISCORD_APPLICATION_ID` in `src/player/discord_presence.h`. It is public, not a secret. An
   empty or malformed value fails closed: the build cannot show Discord status, and the player never
@@ -170,6 +171,10 @@ RetroAchievements permits recompilations and decompilations to use existing sets
 without prior approval. Its policy for Hardcore support is still under development and has no announced
 release date. [RetroAchievements announcement, December 6, 2026](https://retroachievements.org/forums/topic/38675?comment=453458).
 
+- **Not from Steam yet.** A game has achievements only when you start it with **Play** in the player. One started
+  from its Steam shortcut, or with `--launch-title` from another launcher, loads no set and unlocks nothing; the
+  **Add to Steam** page says so, and so does the log of each such start
+  ([#5660](https://github.com/Jstar269/nakagawa-recomp/issues/5660)).
 - **Settings > Online and developer** has an **Achievements** switch, off by default. Turning it on shows a consent
   screen that names `retroachievements.org` and `media.retroachievements.org` and lists what is sent:
   the user name and its token, the password once at sign-in, the game hash, the unlocks, the Rich Presence text
