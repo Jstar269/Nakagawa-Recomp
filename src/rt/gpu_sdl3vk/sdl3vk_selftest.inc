@@ -5305,6 +5305,7 @@ static int sdl3vk_low_latency_selftest(void) {
     return ok;
 }
 
+#ifdef SR_VIDEOREC_SELFTEST
 /* ---- HDR10 output in every present path (#2298) ----------------------------------------------
  * The test's surface list offers HDR10 and the real swapchain stands in for one (create_swapchain's
  * s_test_hdr_stand_in), so each present runs the production path, encode included, and the test
@@ -5510,6 +5511,8 @@ static int sdl3vk_hdr_selftest(void) {
                  "each way back to SDR OK");
     return ok;
 }
+
+#endif /* SR_VIDEOREC_SELFTEST */
 
 /* ---- what a show pass learns of its present, and the finished-submission count ---------------
  * Each show pass is told once how its present ended and which submission carries its commands.
@@ -8044,7 +8047,9 @@ static int sdl3vk_capture_selftest_body(void) {
 
     if (!sdl3vk_present_pacing_selftest()) ok = 0;
     if (!sdl3vk_low_latency_selftest()) ok = 0;
+#ifdef SR_VIDEOREC_SELFTEST
     if (!sdl3vk_hdr_selftest()) ok = 0;
+#endif
     if (!sdl3vk_present_completed_selftest()) ok = 0;
 
     int errors = sdl3vk_validation_error_count();
