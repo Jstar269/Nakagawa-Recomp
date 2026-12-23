@@ -6688,6 +6688,7 @@ class NativePlayerUiTests(unittest.TestCase):
     # The page's notice heading says "No achievements this session"; the reason does not repeat it.
     ACHIEVEMENTS_CHEATS_REASON = "Cheats are on, and a changed game earns nothing."
     ACHIEVEMENTS_TIMING_REASON = "60 FPS game logic changes the game's speed, so it earns nothing."
+    ACHIEVEMENTS_MOVED_REASON = "Achievements don't work in this game yet."
     # Settings > Online and developer. Tab goes by the order the hub declares its controls in,
     # whatever the window and text size (the arrows go by position, which Larger text moves):
     # nineteen stops from Resolution to Online and developer.
@@ -6745,6 +6746,27 @@ class NativePlayerUiTests(unittest.TestCase):
                                   settings={"achievements_enabled": True, "cheats": True})
         said = self.achievements_lines(online, "settings")
         self.assertTrue(said and said[-1] == self.ACHIEVEMENTS_CHEATS_REASON, said)
+
+    def test_next_ui_achievements_say_they_do_not_work_in_hot_shots_tennis_yet(self) -> None:
+        """#5659: its title file loads the game at address 0, where a RetroAchievements condition
+        does not find the game's memory. The page says so before the game starts, also with
+        cheats on, since turning them off would change nothing. Failing before: the page asked for
+        a sign-in and then showed the set as if it could be earned."""
+        if os.name != "nt":
+            self.skipTest("the Achievements switch needs Windows Credential Manager")
+        for cheats in (False, True):
+            with self.subTest(cheats=cheats):
+                run = self.next_ui_run(
+                    "library", self.OPEN_TITLE, wait_background=True, library_titles=1,
+                    library_first_disc_id="UCUS98701",
+                    settings={"achievements_enabled": True, "cheats": cheats})
+                title = self.achievements_lines(run, "title")
+                self.assertTrue(title, run["stdout"])
+                self.assertEqual(title[-1], f"UCUS98701 {self.ACHIEVEMENTS_MOVED_REASON}")
+                # No line below it: signing in or playing would load no set for this game.
+                lines = re.findall(r"next_ui_title_achievements disc=UCUS98701 .* line=(\d)",
+                                   str(run["stdout"]))
+                self.assertEqual(set(lines), {"0"}, run["stdout"])
 
     # The smallest window at the largest text size, and the common window at design size.
     ACHIEVEMENTS_WHOLE_WINDOWS = ((960, 540, 150), (1280, 720, 100))
