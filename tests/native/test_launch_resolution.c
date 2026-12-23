@@ -5488,6 +5488,34 @@ static void memstick_bring_in_skip_leg(const char *leg, const char *root, const 
            (unsigned long)deepest);
 }
 
+/* Setting a copy's time flushes it, and a flush that fails (a full disk) empties the buffer: the
+   sync after it succeeded, and a cut-off save would have counted as copied. */
+static void test_sync_reports_a_write_lost_before(const char *base) {
+    puts("[LAUNCH_TEST] A write lost while the time was set fails the sync");
+    const NkFileWriteTime when = {1600000000, 0u};
+    FILE *lost = NULL;
+#if defined(_WIN32) || defined(_WIN64)
+    char path[NK_MAX_PATH];
+    memstick_fixture_path(path, base, "lost-write.bin");
+    write_file_utf8(path, "kept");
+    FILE *reader = nk_fopen_utf8(path, "rb");
+    assert(reader);
+    lost = _fdopen(_dup(_fileno(reader)), "wb");   /* no write gets through this descriptor */
+    fclose(reader);
+#elif defined(__linux__)
+    (void)base;
+    lost = fopen("/dev/full", "wb");               /* every write finds the disk full */
+#else
+    (void)base;
+    puts("[LAUNCH_TEST]   SKIP: this host has no file whose writes always fail");
+    return;
+#endif
+    assert(lost && fputc('x', lost) == 'x');
+    assert(!nk_platform_set_file_write_time(lost, when));
+    assert(!nk_platform_sync_file(lost));
+    (void)fclose(lost);
+}
+
 static int64_t memstick_save_seconds(const char *stick, const char *save) {
     char relative[NK_MAX_PATH], path[NK_MAX_PATH];
     NkFileWriteTime when = {0};
@@ -8771,6 +8799,7 @@ int main(int argc, char **argv) {
 #endif
     test_memstick_save_planner(base);
     test_memstick_journal_restart(base);
+    test_sync_reports_a_write_lost_before(base);
     test_memstick_copies_keep_the_date(base);
     test_memstick_bring_in(base);
     test_memstick_bring_in_supersedes_unpublished(base);

@@ -799,7 +799,8 @@ bool nk_platform_tree_size(const char *path, const char *skip_child, uint64_t *o
 }
 
 bool nk_platform_sync_file(FILE *f) {
-    if (!f || fflush(f) != 0) return false;
+    /* A flush that failed before this one emptied the buffer, so only ferror still knows of it. */
+    if (!f || fflush(f) != 0 || ferror(f)) return false;
     intptr_t os = _get_osfhandle(_fileno(f));
     if (os == -1) return false;
     return FlushFileBuffers((HANDLE)os) != 0;
