@@ -17,11 +17,22 @@
 #include "ge_scene.h"
 #include "cheats.h"            /* the cheats' end-of-run counts at sceKernelExitGame (#2639) */
 
-/* Register or replace an export discovered while loading a PRX. The target is a guest address,
- * never a host function pointer. This makes module loading repeatable and keeps host ASLR out of
- * guest-visible state. Returns 1 on success and 0 for an invalid/full registration. */
+/* The base of the resident image that holds `addr`, or 0. */
+static uint32_t resident_image_base(uint32_t addr) {
+    for (unsigned i = 0; i < s_prx_image_count; i++)
+        if (addr >= s_prx_images[i].base && addr < s_prx_images[i].end) return s_prx_images[i].base;
+    return 0u;
+}
+
+/* Register an export discovered while loading a PRX. The target is a guest address, never a
+ * host function pointer. This makes module loading repeatable and keeps host ASLR out of
+ * guest-visible state. Two resident images may export the same NID: each keeps its own entry,
+ * the later one after the earlier, so a module that comes and goes never takes the other's
+ * export with it (#5333). Any other entry for the NID is replaced. Returns 1 on success and 0
+ * for an invalid/full registration. */
 int sr_hle_register_late_import(uint32_t nid, uint32_t target) {
     if (!nid || !target || target == SR_HLE_LATE_BUILTIN) return 0;
+    const uint32_t image = resident_image_base(target);
     hle_lock();
     unsigned lo = 0, hi = s_late_import_n;
     while (lo < hi) {
@@ -29,10 +40,16 @@ int sr_hle_register_late_import(uint32_t nid, uint32_t target) {
         if (s_late_imports[mid].nid < nid) lo = mid + 1;
         else hi = mid;
     }
-    if (lo < s_late_import_n && s_late_imports[lo].nid == nid) {
-            s_late_imports[lo].target = target;
-            hle_unlock();
-            return 1;
+    /* Keep the entries other resident images own; drop the rest of this NID's. */
+    unsigned end = lo, kept = lo;
+    for (; end < s_late_import_n && s_late_imports[end].nid == nid; end++) {
+        const uint32_t owner = resident_image_base(s_late_imports[end].target);
+        if (owner && owner != image) s_late_imports[kept++] = s_late_imports[end];
+    }
+    if (kept != end) {
+        memmove(&s_late_imports[kept], &s_late_imports[end],
+                (s_late_import_n - end) * sizeof(s_late_imports[0]));
+        s_late_import_n -= end - kept;
     }
     if (s_late_import_n == s_late_import_cap) {
         unsigned cap = s_late_import_cap ? s_late_import_cap * 2u : 256u;
@@ -43,9 +60,9 @@ int sr_hle_register_late_import(uint32_t nid, uint32_t target) {
         s_late_imports = grown;
         s_late_import_cap = cap;
     }
-    memmove(&s_late_imports[lo + 1], &s_late_imports[lo],
-            (s_late_import_n - lo) * sizeof(s_late_imports[0]));
-    s_late_imports[lo] = (LateImportEntry){nid, target};
+    memmove(&s_late_imports[kept + 1], &s_late_imports[kept],
+            (s_late_import_n - kept) * sizeof(s_late_imports[0]));
+    s_late_imports[kept] = (LateImportEntry){nid, target};
     s_late_import_n++;
     hle_unlock();
     return 1;
