@@ -469,9 +469,9 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
          * 16-20 = vf2i/vi2f conversions. */
         int sub21 = (w >> 21) & 0x1F;
         /* PSP-VFPU-FORMS-001 (PSP-3000, 2026-10-28, issue #326): vh2f.s/.p, vuc2i.s,
-         * vsocp.s/.p, vwbn.s and vrndf1.s/vrndf2.s, measured under identity prefixes
-         * only. A pending S, T or D prefix, and every other width, fails closed with no
-         * state change; the one other width taken is vuc2i with .q size bits, which
+         * vsocp.s/.p, vwbn.s and vrndf1.s/vrndf2.s. A form refuses, with no state
+         * change, each prefix that no record covers (its own comment names those it takes) and
+         * every other width; the one other width taken is vuc2i with .q size bits, which
          * pspautotests e37443a6 recorded on a PSP (see byte_unpack_q below). The rules
          * are the recomp.h helpers the generated code also
          * calls; none of these forms writes VFPU_CC. */
