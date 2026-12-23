@@ -104,7 +104,7 @@ The project intends to:
 - deliver one-click play from a PSP ISO the user owns, without the developer toolchain
   ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)), within the lawful-input and fail-closed rules;
 - move more of the runtime from high-level emulation to low-level emulation, measured against a physical PSP;
-- take the Linux and Android player builds, which exist as development builds, to full support ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306),
+- take the Linux and Android player builds, which are Experimental in v0.1.0, to full support ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306),
   [#360](https://github.com/Jstar269/nakagawa-recomp/issues/360); see [LINUX_DEVELOPMENT.md](LINUX_DEVELOPMENT.md) and
   [ANDROID_DEVELOPMENT.md](ANDROID_DEVELOPMENT.md)) and bring the player to macOS
   ([#329](https://github.com/Jstar269/nakagawa-recomp/issues/329)).

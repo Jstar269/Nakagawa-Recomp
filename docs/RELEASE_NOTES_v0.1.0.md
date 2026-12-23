@@ -27,10 +27,11 @@ the two demos under **Test this PC**.
 
 - More games can read their protected data files, and signed homebrew can be added.
 - After a game with an Ace package first plays, its page offers **Try Ace**.
-- **Widescreen** has a shape setting: **Adaptive** follows your window, or choose 16:9, 21:9 or 32:9.
+- With **Widescreen** on (in Enhanced and Ace), **Picture shape** follows your window (**Adaptive**) or stays at 16:9,
+  21:9 or 32:9.
 - Moving or resizing the game window on Windows pauses the game. It goes on where it stopped.
 - **Settings > PSP fonts > Get fonts from a game disc** (Experimental) takes the PSP's own fonts from a game disc that
-  has them, so you don't need a PSP to copy them.
+  has them, so you don't need a PSP to copy them. Select the disc in your library first.
 
 ### The player
 
@@ -235,7 +236,7 @@ and Vulkan 1.1. To try a PSP game you own, build it on a PC with the Android Nat
 The app asks **Add this game build?** each time before it adds a build. Choose **Add** for a file you exported
 yourself; **Cancel** changes nothing.
 
-In a test on one device (a Pixel 11 Pro Fold), four games started and reached their first screens. The test went no
+In a test of a development build on one device (a Pixel 11 Pro Fold), four games started and reached their first screens. The test went no
 further. Games may be slow: the one title screen measured ran at about 12 frames per second
 ([#4578](https://github.com/Jstar269/Nakagawa-Recomp/issues/4578)).
 
@@ -361,7 +362,8 @@ folder. A portable copy has its own data folder; follow the [portable update ste
 - **On Android, the keyboard can cover a game's text:** the name you are typing
   ([#5527](https://github.com/Jstar269/Nakagawa-Recomp/issues/5527)), or a message where there is nothing to type
   ([#5513](https://github.com/Jstar269/Nakagawa-Recomp/issues/5513)). Closing the keyboard should show it.
-- **On Android, an import that is cut off can leave a large copy behind** that uses storage
+- **On Android, an import that is cut off can leave a large copy behind** that uses storage. If the app is
+  closed in the middle of **Replace and play**, the game may have no build until you import one again
   ([#5414](https://github.com/Jstar269/Nakagawa-Recomp/issues/5414)).
 
 ## Player stability policy

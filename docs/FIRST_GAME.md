@@ -334,7 +334,8 @@ is missing, close the player, restore the old folder's name and keep both copies
 
 ## Other platforms
 
-These steps use the published Windows ZIP. On Linux, start with the [Linux development guide](LINUX_DEVELOPMENT.md);
+These steps use the published Windows ZIP. On Linux, see the
+[v0.1.0 release notes](RELEASE_NOTES_v0.1.0.md#linux-x64-archive-experimental);
 the ZIP, Windows build-tools download and Windows paths above do not apply there. For the Android Experimental
 route, see the [v0.1.0 release notes](RELEASE_NOTES_v0.1.0.md#android-arm64-experimental). The launcher APK does not
 include the demos or a compiler. The Android route builds on a PC first. It is not a verified retail play guide for a
