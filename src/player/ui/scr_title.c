@@ -682,7 +682,7 @@ bool player_ui_title_offer_seen(const NkUi *ui, const NkUiDrawList *list, bool w
 }
 
 static bool title_mode_button(NkUi *ui, NkUiFlowRow *flow, const PlayerUiTitle *title,
-                              uint32_t size) {
+                              uint32_t size, NkUiId up) {
     const char *label = safe_text(title->ace_label, NK_UI_STR(TITLE_PLAY_MODE));
     uint32_t flags = size | NK_UI_BUTTON_NOT_DEFAULT |
         (title->ace_in_effect ? NK_UI_BUTTON_PRIMARY : 0u) |
@@ -691,7 +691,7 @@ static bool title_mode_button(NkUi *ui, NkUiFlowRow *flow, const PlayerUiTitle *
     if (flow->used >= 0.0f) room -= flow->used + flow->layout.gap;
     if (nk_ui_button_width(ui, label, flags) > room) label = NK_UI_STR(TITLE_PLAY_MODE);
     nk_ui_flow_item(ui, flow, nk_ui_button_width(ui, label, flags));
-    return nk_ui_button(ui, PLAYER_UI_ID_TITLE_ACE, label, flags);
+    return nk_ui_button_between(ui, PLAYER_UI_ID_TITLE_ACE, label, flags, up, 0u);
 }
 
 PlayerUiAction player_ui_screen_title(NkUi *ui,
@@ -989,7 +989,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                         }
                     }
                     if (title->ace_shown && model->mode_by_play &&
-                        title_mode_button(ui, &flow, title, NK_UI_BUTTON_LARGE)) {
+                        title_mode_button(ui, &flow, title, NK_UI_BUTTON_LARGE, 0u)) {
                         result = action(PLAYER_UI_ACTION_CYCLE_PLAY_MODE, model->title_index,
                                         PLAYER_UI_PRIMARY_NONE);
                     }
@@ -1131,9 +1131,12 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 nk_ui_text_role(ui, TITLE_ID_BUILD_PREFLIGHT,
                                 title->build_preflight_message,
                                 NK_UI_TYPE_BODY_S, theme->error);
+                /* BUILD PACKAGE is off here, so what Up reaches is Saves, which is not in this
+                   button's column: it is named, or on a scrolled page Up takes the tab strip. */
                 if (title->build_preflight_folder != NULL &&
                     title->build_preflight_folder[0] != '\0' &&
-                    nk_ui_button(ui, TITLE_ID_BUILD_FOLDER, NK_UI_STR(TITLE_OPEN_FOLDER), 0u)) {
+                    nk_ui_button_between(ui, TITLE_ID_BUILD_FOLDER, NK_UI_STR(TITLE_OPEN_FOLDER), 0u,
+                                         PLAYER_UI_ID_TITLE_SAVES, 0u)) {
                     result = action(PLAYER_UI_ACTION_OPEN_BUILD_INPUT_FOLDER,
                                     model->title_index, PLAYER_UI_PRIMARY_NONE);
                 }
@@ -1319,9 +1322,15 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     (void)snprintf(label, sizeof(label), NK_UI_STR(TITLE_ENHANCEMENT_60HZ_FORMAT),
                                    title->enhancement_on ? NK_UI_STR(TITLE_ON) : NK_UI_STR(TITLE_OFF));
                     row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+                    /* Up goes to the Fonts card over this one, when it is there: with a page
+                       scrolled down to its last cards the tab strip can be nearer. */
+                    const NkUiId above = model->achievements_status == NULL &&
+                                                 model->achievements_notice == NULL &&
+                                                 player_ui_host_is_pc(model->host)
+                                             ? PLAYER_UI_ID_TITLE_FONT_NOTE_GET : 0u;
                     if (nk_ui_flow_begin(ui, &buttons, TITLE_ID_ACE_ROW, &row, inner)) {
                         if (title->ace_shown && !model->mode_by_play &&
-                            title_mode_button(ui, &buttons, title, 0u)) {
+                            title_mode_button(ui, &buttons, title, 0u, above)) {
                             result = action(PLAYER_UI_ACTION_CYCLE_PLAY_MODE, model->title_index,
                                             PLAYER_UI_PRIMARY_NONE);
                         }
