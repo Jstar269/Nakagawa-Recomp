@@ -1629,8 +1629,13 @@ struct PlayerApp {
        are left as they are. */
     bool nickname_prompt_held;
     /* Why the library shows no saved games although library.json exists (a newer
-     * player wrote it), or an empty string. Shown on the Library screen. */
+     * player wrote it, or it could not be read), or an empty string. Shown on the
+     * Library screen. */
     char library_notice[192];
+    /* library.json did not load at start, so the games it holds are unknown: the build
+     * queue waits instead of dropping them as gone (#5584). A saved add ends it, since
+     * that reads the file again. */
+    bool library_not_loaded;
     bool save_backup_failed;   /* one library notice for the latest launch */
     /* The earlier data folders of a Linux or macOS install are in use and the new one exists too
      * (#324, nk_data_layout_notice): both named, for the whole run, or an empty string. Shown on
@@ -1775,8 +1780,9 @@ struct PlayerApp {
 
 /* State management API */
 void player_app_init(PlayerApp *app);
-/* Sets library_notice from what nk_library_load returned into app->library:
- * a newer player's library.json is named and kept, never read as empty. */
+/* Sets library_notice and library_not_loaded from what nk_library_load returned into
+ * app->library: a newer player's library.json is named and kept, and one that could not
+ * be read is said, never read as empty. */
 void player_app_note_library_load(PlayerApp *app, NkResult load_result);
 bool player_app_add_game(PlayerApp *app, const GameRecord *game);
 /* Re-adding a disc that is already in the library re-inspects it, which yields a
@@ -3582,8 +3588,9 @@ void player_app_rebuild_prompt_answer(PlayerApp *app, bool rebuild_all);
 /* The library banner: after Later, while outdated games remain and it was not
    hidden this session, or while the queue runs ("Rebuilding 2 of 5": the
    second game of the five this run builds; a game the queue dropped because
-   it needed no build is in neither number). Its text, and whether it offers
-   Rebuild all (not while the queue runs). */
+   it needed no build is in neither number). A queue that waits for a library that
+   did not load reads as paused. Its text, and whether it offers Rebuild all (not
+   while the queue runs). */
 bool player_app_rebuild_banner_visible(const PlayerApp *app);
 size_t player_app_rebuild_banner_text(const PlayerApp *app, char *out, size_t out_size,
                                       bool *offers_rebuild_all);

@@ -18740,6 +18740,70 @@ static void test_versioned_library(PlayerApp *app) {
     test_preview_library(&library, &reloaded, "v0.0.3", 125000000u);
 }
 
+/* #5584: a library.json that could not be read, held by another program or damaged, says so,
+ * and the saved build queue waits for its games. Adding a game reads the file again: the held
+ * file's games are back and the queue goes on.
+ *
+ * Failing before: no notice, and the queue's first step dropped every game and its file. */
+static void test_unreadable_library_says_so_and_keeps_the_queue(PlayerApp *app) {
+    static const char queued[] =
+        "{\"format\":\"nakagawa-rebuild-queue\",\"schema_version\":3,\"titles\":["
+        "{\"disc_id\":\"TEST55841\",\"kind\":\"build\",\"state\":\"pending\"},"
+        "{\"disc_id\":\"TEST55842\",\"kind\":\"build\",\"state\":\"pending\"}]}\n";
+    char path[NATIVE_TEST_PATH_MAX + 64];
+    char bak[NATIVE_TEST_PATH_MAX + 64];
+    char queue_path[MAX_PATH_LEN];
+    char text[256];
+    bool offers = true;
+    NkLibrary *saved = (NkLibrary *)calloc(1, sizeof(*saved));
+    assert(saved != NULL);
+    memset(app, 0, sizeof(*app));
+    player_app_settings_init_default(&app->settings);
+    versioned_path(app->settings_path, sizeof(app->settings_path), "settings.json");
+    versioned_path(path, sizeof(path), "library.json");
+    versioned_path(bak, sizeof(bak), "library.json.bak");
+    assert(player_app_rebuild_queue_path(app, queue_path, sizeof(queue_path)));
+
+    write_text_file(path, "{\"games\": []}\n");
+    NkResult loaded = nk_library_load(&app->library, path);
+    assert(loaded != NK_OK && app->library.count == 0);
+    player_app_note_library_load(app, loaded);
+    assert(strcmp(app->library_notice, NK_UI_STR(ADAPTER_LIBRARY_NOT_READ)) == 0);
+
+    write_text_file(queue_path, queued);
+    assert(player_app_rebuild_queue_load(app));
+    player_app_rebuild_queue_step(app);
+    assert(app->rebuild_queue.active && app->rebuild_queue.count == 2);
+    char *kept = read_text_file(queue_path);
+    assert(kept != NULL && strcmp(kept, queued) == 0);
+    free(kept);
+    (void)player_app_rebuild_banner_text(app, text, sizeof(text), &offers);
+    assert(strcmp(text, "The build queue is paused. 2 games are waiting.") == 0 && !offers);
+
+    /* The program that held the file let go of it: its games were there all along. */
+    NkGameEntry entry;
+    seed_entry(&entry, "TEST55841", "Synthetic First");
+    assert(nk_library_add_or_update(saved, &entry) == NK_OK);
+    seed_entry(&entry, "TEST55842", "Synthetic Second");
+    assert(nk_library_add_or_update(saved, &entry) == NK_OK);
+    versioned_remove(path);
+    assert(nk_library_save(saved, path) == NK_OK);
+    seed_entry(&entry, "TEST55843", "Synthetic Third");
+    assert(player_app_add_game(app, &entry));
+    assert(app->library_notice[0] == '\0' && !app->library_not_loaded);
+    assert(player_app_find_game_by_disc_id(app, "TEST55841") >= 0 &&
+           player_app_find_game_by_disc_id(app, "TEST55842") >= 0);
+    (void)player_app_rebuild_banner_text(app, text, sizeof(text), &offers);
+    assert(strcmp(text, "Building 1 of 2") == 0);
+
+    versioned_remove(queue_path);
+    versioned_remove(path);
+    versioned_remove(bak);
+    free(saved);
+    memset(app, 0, sizeof(*app));
+    printf("[PLAYER_STATE_TEST] an unreadable library says so and keeps the build queue PASS\n");
+}
+
 static void test_versioned_user_data(void) {
     assert(nk_platform_file_exists("tests/fixtures/user_data/v0.0.1/library.json") &&
            "run from the repository root");
@@ -18760,6 +18824,7 @@ static void test_versioned_user_data(void) {
     test_preview_settings(app, "v0.0.2", false);
     test_preview_settings(app, "v0.0.3", true);
     test_versioned_library(app);
+    test_unreadable_library_says_so_and_keeps_the_queue(app);
     free(app);
     test_news_consent();
 }

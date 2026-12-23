@@ -195,12 +195,18 @@ static bool player_join_path(char *out, size_t out_size, const char *root,
 void player_app_note_library_load(PlayerApp *app, NkResult load_result) {
     if (!app) return;
     app->library_notice[0] = '\0';
-    if (load_result != NK_ERROR_NEWER_SCHEMA) return;
-    long version = app->library.newer_schema_version;
-    snprintf(app->library_notice, sizeof(app->library_notice),
-             "Your library was saved by a newer Nakagawa (format %ld; this one reads %d). "
-             "It is kept as it is: update Nakagawa to see your games.",
-             version > 999 ? 999L : version, NK_LIBRARY_SCHEMA_VERSION);
+    app->library_not_loaded = load_result != NK_OK;
+    if (!app->library_not_loaded) return;
+    if (load_result == NK_ERROR_NEWER_SCHEMA) {
+        long version = app->library.newer_schema_version;
+        snprintf(app->library_notice, sizeof(app->library_notice),
+                 "Your library was saved by a newer Nakagawa (format %ld; this one reads %d). "
+                 "It is kept as it is: update Nakagawa to see your games.",
+                 version > 999 ? 999L : version, NK_LIBRARY_SCHEMA_VERSION);
+    } else {
+        snprintf(app->library_notice, sizeof(app->library_notice), "%s",
+                 NK_UI_STR(ADAPTER_LIBRARY_NOT_READ));
+    }
     printf("[PLAYER] %s\n", app->library_notice);
 }
 
@@ -1072,6 +1078,8 @@ bool player_app_add_game(PlayerApp *app, const GameRecord *game) {
        not hashed yet (one added before this check existed), so the two cards
        get their tiers and a copy of the same image is found to be one. */
     if (save_res == NK_OK) {
+        /* The commit read the file again, so the library is what it holds now. */
+        if (app->library_not_loaded) player_app_note_library_load(app, NK_OK);
         if (player_app_content_import_matches(app, game->iso_path) ||
             player_app_content_import_matches(app, game->source_image_path)) {
             player_app_finish_content_import(app, true);
@@ -20025,10 +20033,12 @@ static int player_rebuild_active_index(const PlayerRebuildQueue *queue) {
     return -1;
 }
 
-/* The queue goes on, or a paused one still finishes the build that runs. */
+/* The queue goes on, or a paused one still finishes the build that runs. One that waits
+   for a library that did not load goes on no more than a paused one. */
 static bool player_rebuild_queue_running(const PlayerApp *app) {
     return app && app->rebuild_queue.active && !app->rebuild_queue.paused &&
-           (!app->rebuild_queue.held || player_rebuild_active_index(&app->rebuild_queue) >= 0);
+           ((!app->rebuild_queue.held && !app->library_not_loaded) ||
+            player_rebuild_active_index(&app->rebuild_queue) >= 0);
 }
 
 /* The games this run of the queue has finished with: built, failed, or skipped
@@ -20967,8 +20977,10 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
        would be refused and pause the queue: wait, and the next game starts by itself
        once package_builder_poll has reaped it. A finished build whose package check
        has not reported keeps its session, whoever started it: the next build would
-       drop that check (#4558). */
-    if (queue->paused || queue->held || app->build_session.is_building ||
+       drop that check (#4558). A library that did not load can't say which games
+       are gone, so none is dropped below (#5584). */
+    if (queue->paused || queue->held || app->library_not_loaded ||
+        app->build_session.is_building ||
         app->build_session.stop_pending ||
         player_app_build_check_outstanding(app) ||
         app->launch_pending || player_prerequisite_flow_active(app)) return;
