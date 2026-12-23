@@ -4627,7 +4627,7 @@ static void test_data_guest_key_keeps_sjis_pairs(void) {
  * the span check ends at that error; a wrapped clamp or a missing span check shows up as
  * 0x80010016 or a division fault instead. No guest byte changes on any of these refusals. */
 static void test_io_pgd_read_checks(void) {
-    extern int sr_hle_test_io_pgd_view(uint32_t guest_fd, int attach, uint32_t size, uint32_t off);
+    extern int sr_hle_test_io_pgd_view(uint32_t guest_fd, uint32_t size, uint32_t off);
     enum { PATH_ADDR = 0x09018000u, BUF_ADDR = 0x09018800u, PGD_SIZE = UINT32_MAX, PGD_OFF = UINT32_MAX - 0xf0u };
     static const char guest[] = "ms0:/NKPGD/VIEW.BIN";
     char host[256];
@@ -4641,7 +4641,7 @@ static void test_io_pgd_read_checks(void) {
     uint32_t fd = sr_hle_test_io_open(&cpu);
     expect(fd >= 3u && fd < 64u, "PGD read checks: the fixture file opens");
     if (fd >= 64u) return;
-    int attached = sr_hle_test_io_pgd_view(fd, 1, PGD_SIZE, PGD_OFF);
+    int attached = sr_hle_test_io_pgd_view(fd, PGD_SIZE, PGD_OFF);
     expect(attached == 1, "PGD read checks: the backend takes a zero-size test view");
     if (attached == 1) {
         for (uint32_t i = 0; i < PGD_SIZE - PGD_OFF; i++) MEM_W8(BUF_ADDR + i, 0xA5u);
@@ -4667,11 +4667,11 @@ static void test_io_pgd_read_checks(void) {
         int untouched = 1;
         for (uint32_t i = 0; untouched && i < PGD_SIZE - PGD_OFF; i++) untouched = MEM_R8(BUF_ADDR + i) == 0xA5u;
         expect(untouched, "PGD read checks: no refused read wrote guest memory");
-        (void)sr_hle_test_io_pgd_view(fd, 0, 0u, 0u);
     }
+    /* The close frees the view the descriptor still holds (#4939). */
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = fd;
-    (void)sr_hle_test_io_close(&cpu);
+    expect(sr_hle_test_io_close(&cpu) == 0u, "PGD read checks: the descriptor closes with its view attached");
     nk_remove_utf8(host);
 }
 

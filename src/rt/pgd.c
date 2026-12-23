@@ -227,7 +227,6 @@ int sr_pgd_selftest(void) {
 
 #ifdef SR_HLE_THREAD_SELFTEST
 SrPgd *sr_pgd_test_zero_view(void) {
-    static SrPgd zero;
-    return &zero;
+    return calloc(1, sizeof(SrPgd));
 }
 #endif
