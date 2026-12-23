@@ -385,6 +385,7 @@ in issue #317. The measured result snapshot is in
 | `test_codegen_madd_msub.py` | Regression tests for Allegrex madd/maddu/msub/msubu decoding and emission. |
 | `test_codegen_nan_trap.py` | Tests for the NaN/Inf origin diagnostic. |
 | `test_codegen_no_shadow_stubs.py` | Guard the removal of two code-shadowing custom stubs. |
+| `test_codegen_pairs.py` | Execution pairs: every branch kind, slot and offset, and three C routines, translated and interpreted, with planted faults. |
 | `test_codegen_profile_isolation.py` | A profile-free run must inherit no title-specific behavior. |
 | `test_codegen_llvm.py` | The LLVM backend: lowering order, recorded fallbacks, default output unchanged, runtime ABI and layout. |
 | `test_llvm_ir.py` | The structured LLVM IR builder: type checks, linking, renames and LLVM's verifier. |
