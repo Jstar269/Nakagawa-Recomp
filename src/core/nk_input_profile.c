@@ -2241,6 +2241,15 @@ static void write_mapping_body(FILE *f, const NkInputProfile *profile, int inden
     fprintf(f, "%s}\n", pad);
 }
 
+int nk_input_profile_file_needs_schema(const NkInputProfileFile *doc) {
+    bool pad_off = doc && doc->global.touch_pad_off;
+    for (int i = 0; doc && i < doc->title_count; i++) {
+        if (doc->title[i].touch_pad_off) pad_off = true;
+    }
+    return pad_off ? NK_INPUT_PROFILE_TOUCH_PAD_SCHEMA_VERSION
+                   : NK_INPUT_PROFILE_MOUSE_BUTTONS_SCHEMA_VERSION;
+}
+
 /**
  * Write `doc` to disk atomically: a temporary file beside the target is fully
  * written and flushed, then renamed over it. An interrupted write therefore
@@ -2272,9 +2281,13 @@ static NkResult profile_document_write(
     }
 
     /* A profile a newer player saved is never replaced, and an older one is kept
-       as <file>.v<n>.bak before this one replaces it (nk_user_data_schema.h). */
-    long found_version = NK_USER_DATA_VERSION_ABSENT;
-    NkResult guard = nk_user_data_prepare_replace(file_path, NK_INPUT_PROFILE_SCHEMA_VERSION,
+       as <file>.v<n>.bak before this one replaces it (nk_user_data_schema.h). A file of a
+       schema this build reads is not a newer player's, also when this document needs less. */
+    const int schema = nk_input_profile_file_needs_schema(doc);
+    long found_version = nk_user_data_file_version(file_path, NK_INPUT_PROFILE_MAX_FILE_BYTES);
+    const long replaces = found_version > schema &&
+                          found_version <= NK_INPUT_PROFILE_SCHEMA_VERSION ? found_version : schema;
+    NkResult guard = nk_user_data_prepare_replace(file_path, replaces,
                                                   NK_INPUT_PROFILE_MAX_FILE_BYTES,
                                                   &found_version);
     if (guard == NK_ERROR_NEWER_SCHEMA) {
@@ -2313,7 +2326,7 @@ static NkResult profile_document_write(
     }
 
     fprintf(f, "{\n");
-    fprintf(f, "  \"schema_version\": %d,\n", NK_INPUT_PROFILE_SCHEMA_VERSION);
+    fprintf(f, "  \"schema_version\": %d,\n", schema);
     write_mapping_body(f, &doc->global, 2);
     fprintf(f, ",\n");
     fprintf(f, "  \"per_title\": [\n");
