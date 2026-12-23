@@ -412,6 +412,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_SETTINGS_FONTS_DEVICE,
                FLOW_SETTINGS_UPDATES, FLOW_SETTINGS_UPDATE_FAILED,
                FLOW_SETTINGS_UPDATE_NO_KEY, FLOW_SETTINGS_UPDATE_REFUSED,
+               FLOW_SETTINGS_UPDATE_DISTRUSTED,
                FLOW_SETTINGS_ACCESSIBILITY, FLOW_SETTINGS_ACE, FLOW_SETTINGS_ACE_OFF,
                FLOW_SETTINGS_ACE_TITLE,
                FLOW_SETTINGS_REPORT, FLOW_SETTINGS_REPORT_NO_PYTHON, FLOW_SETTINGS_REFRESH,
@@ -638,6 +639,24 @@ static bool g_fonts_disc_added;
 static bool g_fonts_details;
 /* A failed import's message on the PSP fonts page, in place of the done one, when set. */
 static const char *g_fonts_failure;
+/* The three refused updates whose page never leads to the release page: the title, and the
+   text the owner approved, word for word. FLOW_SETTINGS_UPDATE_DISTRUSTED shows
+   g_update_distrusted, or the first. */
+typedef struct {
+    const char *title;
+    const char *message;
+} DistrustedUpdate;
+static const DistrustedUpdate k_distrusted[] = {
+    {"Signature didn't match",
+     "This update may have been tampered with, so Nakagawa didn't install it. Don't download it by "
+     "hand. Try again later."},
+    {"Download didn't match",
+     "The download didn't match the release, so Nakagawa deleted it. Nothing was installed. Don't "
+     "download it by hand. Try again later."},
+    {"Signed with another key",
+     "This update is signed with a key Nakagawa doesn't know, so it wasn't downloaded. Wait for news "
+     "from the project before you install it."}};
+static const DistrustedUpdate *g_update_distrusted;
 static const char k_no_fonts_summary[] =
     "None of the 18 PSP fonts is your PSP's original yet, so games show a stand-in that looks different.";
 
@@ -687,7 +706,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         : which == FLOW_SETTINGS_REPORT || which == FLOW_SETTINGS_REPORT_NO_PYTHON
             ? PLAYER_UI_SETTINGS_PAGE_PROBLEM_REPORT
         : which == FLOW_SETTINGS_UPDATES || which == FLOW_SETTINGS_UPDATE_FAILED ||
-          which == FLOW_SETTINGS_UPDATE_NO_KEY || which == FLOW_SETTINGS_UPDATE_REFUSED
+          which == FLOW_SETTINGS_UPDATE_NO_KEY || which == FLOW_SETTINGS_UPDATE_REFUSED ||
+          which == FLOW_SETTINGS_UPDATE_DISTRUSTED
             ? PLAYER_UI_SETTINGS_PAGE_UPDATES
         : PLAYER_UI_SETTINGS_PAGE_MAIN;
     settings.resolution = "2x (960x544)";
@@ -914,7 +934,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     }
     settings.current_version = "0.0.4";
     if (which == FLOW_SETTINGS_UPDATES || which == FLOW_SETTINGS_UPDATE_NO_KEY ||
-        which == FLOW_SETTINGS_UPDATE_REFUSED) {
+        which == FLOW_SETTINGS_UPDATE_REFUSED || which == FLOW_SETTINGS_UPDATE_DISTRUSTED) {
         /* A newer pre-release with its Windows ZIP, as the check found it. */
         settings.update_step = PLAYER_UI_UPDATE_AVAILABLE;
         settings.update_version = "0.1.0";
@@ -945,14 +965,20 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         settings.update_unverifiable = true;
     }
     if (which == FLOW_SETTINGS_UPDATE_REFUSED) {
-        /* The download stopped at the signature; nothing was fetched after it. */
+        /* The download stopped at the checksum file; nothing was fetched after it. */
         settings.update_step = PLAYER_UI_UPDATE_FAILED;
         settings.update_failed_step = PLAYER_UI_UPDATE_DOWNLOADING;
-        settings.update_error_title = "Signature didn't match";
-        settings.update_error_message =
-            "The release's signature doesn't match its checksum file, so Nakagawa did not "
-            "download the update. Nothing was installed. Try again later, or download it from "
-            "the release page.";
+        settings.update_error_title = NK_UI_STR(UPDATE_CHECKSUM_INVALID_TITLE);
+        settings.update_error_message = NK_UI_STR(UPDATE_CHECKSUM_INVALID_BODY);
+    }
+    if (which == FLOW_SETTINGS_UPDATE_DISTRUSTED) {
+        /* The release may not be the project's: the text says not to download it by hand. */
+        const DistrustedUpdate *state = g_update_distrusted ? g_update_distrusted : &k_distrusted[0];
+        settings.update_step = PLAYER_UI_UPDATE_FAILED;
+        settings.update_failed_step = PLAYER_UI_UPDATE_DOWNLOADING;
+        settings.update_error_title = state->title;
+        settings.update_error_message = state->message;
+        settings.update_distrusted = true;
     }
     if (which == FLOW_SETTINGS_UPDATE_FAILED) {
         settings.update_step = PLAYER_UI_UPDATE_FAILED;
@@ -3751,6 +3777,23 @@ static bool flow_case_fits(FlowCase which, int width, int height, char *dump, si
     return inside;
 }
 
+/* Whether the words of text stand in the dump in order: a wrapped sentence is one entry per line. */
+static bool dump_holds_words(const char *dump, const char *text) {
+    while (*text != '\0') {
+        char word[64];
+        size_t length = strcspn(text, " ");
+        if (length == 0u || length >= sizeof(word)) return false;
+        memcpy(word, text, length);
+        word[length] = '\0';
+        dump = strstr(dump, word);
+        if (dump == NULL) return false;
+        dump += length;
+        text += length;
+        text += strspn(text, " ");
+    }
+    return true;
+}
+
 #ifdef NK_UI_PSEUDO_LAYOUT_TEST
 typedef struct {
     unsigned frames;
@@ -5175,6 +5218,9 @@ static void test_settings_pages(void) {
         {FLOW_SETTINGS_UPDATE_REFUSED, PLAYER_UI_ID_UPDATE_PAGE,
          PLAYER_UI_SETTINGS_OPEN_RELEASE_PAGE,
          "a refused download still offers its release page"},
+        {FLOW_SETTINGS_UPDATE_DISTRUSTED, PLAYER_UI_ID_UPDATE_CHECK,
+         PLAYER_UI_SETTINGS_CHECK_UPDATES,
+         "an update that may not be the project's offers Check again"},
         {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_PROBLEM_REPORT,
          PLAYER_UI_SETTINGS_OPEN_PROBLEM_REPORT, "Problem report opens its page"},
         {FLOW_SETTINGS_REPORT, PLAYER_UI_ID_REPORT_CREATE, PLAYER_UI_SETTINGS_CREATE_REPORT,
@@ -5270,6 +5316,7 @@ static void test_settings_pages(void) {
                                      FLOW_SETTINGS_REMOVE, FLOW_SETTINGS_BUILD_CACHE,
                                      FLOW_SETTINGS_UPDATES, FLOW_SETTINGS_UPDATE_FAILED,
                                      FLOW_SETTINGS_UPDATE_NO_KEY, FLOW_SETTINGS_UPDATE_REFUSED,
+                                     FLOW_SETTINGS_UPDATE_DISTRUSTED,
                                      FLOW_SETTINGS_ACCESSIBILITY, FLOW_SETTINGS_ACE,
                                      FLOW_SETTINGS_ACE_OFF, FLOW_SETTINGS_ACE_TITLE,
                                      FLOW_SETTINGS_REPORT, FLOW_SETTINGS_REPORT_NO_PYTHON};
@@ -6939,10 +6986,29 @@ static void test_settings_pages(void) {
               strstr(dump, "\"OPEN RELEASE PAGE\"") != NULL && strstr(dump, "\"DOWNLOAD\"") == NULL,
           "a build without a signing key says so and offers only the release page");
     CHECK(flow_case_fits(FLOW_SETTINGS_UPDATE_REFUSED, 960, 540, dump, sizeof(dump)) &&
-              strstr(dump, "Signature didn't match") != NULL &&
+              strstr(dump, "Checksum file not readable") != NULL &&
               strstr(dump, "\"OPEN RELEASE PAGE\"") != NULL &&
               strstr(dump, "\"CHECK AGAIN\"") != NULL && strstr(dump, "\"INSTALL\"") == NULL,
-          "a download refused at its signature offers the release page and Check again");
+          "a download refused for its checksum file offers the release page and Check again");
+    for (size_t i = 0u; i < sizeof(k_distrusted) / sizeof(k_distrusted[0]); ++i) {
+        static const int sizes[][2] = {{960, 540}, {1280, 720}};
+        g_update_distrusted = &k_distrusted[i];
+        for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+            CHECK(flow_case_fits(FLOW_SETTINGS_UPDATE_DISTRUSTED, sizes[s][0], sizes[s][1], dump,
+                                 sizeof(dump)) &&
+                      strstr(dump, k_distrusted[i].title) != NULL &&
+                      strstr(dump, "RELEASE PAGE") == NULL && strstr(dump, "releases/tag") == NULL &&
+                      strstr(dump, "\"CHECK AGAIN\"") != NULL && strstr(dump, "\"BACK\"") != NULL,
+                  "an update that may not be the project's offers Check again and no release page");
+            CHECK(strcmp(k_distrusted[i].message,
+                         i == 0u ? NK_UI_STR(UPDATE_SIGNATURE_INVALID_BODY)
+                                 : i == 1u ? NK_UI_STR(UPDATE_HASH_MISMATCH_BODY)
+                                           : NK_UI_STR(UPDATE_SIGNATURE_UNKNOWN_KEY_BODY)) == 0 &&
+                      dump_holds_words(dump, k_distrusted[i].message),
+                  "an update that may not be the project's shows its approved text whole");
+        }
+    }
+    g_update_distrusted = NULL;
 }
 
 /* Settings > PSP fonts requires a selected disc and an explicit action.
@@ -16095,6 +16161,7 @@ static int capture_screens(const char *directory) {
             {FLOW_SETTINGS_UPDATE_FAILED, "settings-update-offline", PLAYER_UI_ID_UPDATE_CHECK},
             {FLOW_SETTINGS_UPDATE_NO_KEY, "settings-update-no-key", PLAYER_UI_ID_UPDATE_PAGE},
             {FLOW_SETTINGS_UPDATE_REFUSED, "settings-update-refused", PLAYER_UI_ID_UPDATE_CHECK},
+            {FLOW_SETTINGS_UPDATE_DISTRUSTED, "settings-update-distrusted", PLAYER_UI_ID_UPDATE_CHECK},
             {FLOW_SETTINGS_ACCESSIBILITY, "settings-accessibility",
              PLAYER_UI_ID_SETTINGS_INTERFACE_SIZE},
             {FLOW_CONTROLLER, "controller", PLAYER_UI_ID_CONTROLLER_BUTTON(0u)},

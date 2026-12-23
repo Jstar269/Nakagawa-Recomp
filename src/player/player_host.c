@@ -81,13 +81,31 @@ bool player_host_open_folder(const char *path) {
 #if defined(_WIN32) || defined(_WIN64)
     /* The path is UTF-8: the ANSI ShellExecuteA would misread a non-ASCII one.
        A folder the shell cannot open is reported, so the player can say so
-       (audit 2026-11-17). */
-    WCHAR wide[NK_MAX_PATH];
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide,
-                            (int)(sizeof(wide) / sizeof(wide[0]))) <= 0) {
+       (audit 2026-11-17). Only an existing folder is passed on, with a separator at
+       its end to mark the path as a folder's; a missing one or a file is reported
+       the same way. */
+    WCHAR wide[NK_MAX_PATH + 1u];
+    int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, NK_MAX_PATH);
+    if (length <= 0) {
         return SDL_SetError("The folder path is not valid UTF-8 or is too long.");
     }
-    INT_PTR shell = (INT_PTR)ShellExecuteW(NULL, L"open", wide, NULL, NULL, SW_SHOWNORMAL);
+    if (length >= 2 && wide[length - 2] != L'\\' && wide[length - 2] != L'/') {
+        wide[length - 1] = L'\\';
+        wide[length] = L'\0';
+    }
+    INT_PTR shell = SE_ERR_PNF;
+    if (nk_platform_dir_exists(path)) {
+        if (player_host_dialogs_hidden()) {
+            /* A test or agent run: no window opens on the owner's desktop. */
+            char shown[NK_MAX_PATH * 3u];
+            if (WideCharToMultiByte(CP_UTF8, 0, wide, -1, shown, (int)sizeof(shown), NULL,
+                                    NULL) <= 0) shown[0] = '\0';
+            fprintf(stderr, "[PLAYER] FOLDER_HIDDEN (SR_WINDOW_HIDDEN is set, so no window "
+                            "opened): %s\n", shown);
+            return true;
+        }
+        shell = (INT_PTR)ShellExecuteW(NULL, L"open", wide, NULL, NULL, SW_SHOWNORMAL);
+    }
     if (shell <= 32) {
         return SDL_SetError("Windows could not open the folder (shell error %d).", (int)shell);
     }
