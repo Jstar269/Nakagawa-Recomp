@@ -9526,9 +9526,10 @@ static int gpu_state_unsupported_reason(void) {
      * carries the alpha write mask. */
     if (s_ge->clear && (s_ge->clear_mode & 0x200) && !native_alpha_mask_exact())
         return GEGPU_FALLBACK_WRITE_MASK;
-    /* Framebuffer placements the persistent-target model cannot represent: a color
-     * buffer whose rows leave main RAM or that lies in no memory, a stride above the largest a target takes, and a stride wider than the
-     * target images that is the depth buffer's too (zbw 0): no depth surface is that wide. */
+    /* Framebuffer placements the persistent-target model cannot represent: a color buffer whose
+     * rows leave main RAM or that lies in no memory, a stride above the largest a target takes, and
+     * a stride wider than the target images that is the depth buffer's too (zbw 0): no depth
+     * surface is that wide. */
     if (!target_place_supported(s_ge->fbp, s_ge->fbw, s_ge->fbfmt & 3u)) return GEGPU_FALLBACK_RAM_FB;
     if (s_ge->fbw > GEGPU_FB_MAX_STRIDE || (s_ge->fbw > FB_W && !s_ge->zbw)) return GEGPU_FALLBACK_WIDE_STRIDE;
     /* Mip levels one Vulkan mip chain cannot hold (#1373). */

@@ -22502,7 +22502,7 @@ int gegpu_snapshot_sync_selftest(void) {
      * VRAM for them. Only a GPU-valid target that fails to prepare or present reports
      * GEGPU_PRESENT_TARGET_FAILED (issue #827). */
     if (gegpu_present(0x08010000u, (int)fmt, stride) != GEGPU_PRESENT_NOT_RESIDENT ||
-        gegpu_present(base, (int)fmt, FB_W + 64u) != GEGPU_PRESENT_NOT_RESIDENT) {
+        gegpu_present(base, (int)fmt, GEGPU_FB_MAX_STRIDE + 64u) != GEGPU_PRESENT_NOT_RESIDENT) {
         fprintf(stderr, "gpu snapshot sync selftest: a present decline without a GPU target was not -1\n");
         coherence_reset_targets();
         return 0;
