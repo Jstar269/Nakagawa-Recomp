@@ -36,7 +36,6 @@ from nk_doctor_core import (
     _validate_iso,
     _validate_pe_x64,
 )
-from nk_core import plain_names
 from vulkan_sdk import VulkanSdkError, discover_vulkan_sdk
 
 
@@ -1453,6 +1452,16 @@ def _make_escape(value: str) -> str:
     return value.replace("$", "$$").replace("#", "\\#").replace("\n", " ")
 
 
+def _folder_for_make(path: Path) -> str:
+    """The found path as Make can read it: on Windows a build may have another name for it (#5682)."""
+    if sys.platform != "win32":
+        return path.as_posix()
+    # Here, not above: Make imports this module at every parse.
+    from nk_core import plain_names
+
+    return plain_names.name_in_use(path).as_posix()
+
+
 def _pkg_config_flags(flag: str) -> str:
     pkg_config = shutil.which("pkg-config")
     if not pkg_config:
@@ -1487,11 +1496,10 @@ def sdl3_make_fragment(
     except Sdl3ProviderError as exc:
         values["SDL3_ERROR"] = str(exc)
     else:
-        values["SDL3_DIR"] = plain_names.name_in_use(p.root_dir).as_posix()
+        values["SDL3_DIR"] = _folder_for_make(p.root_dir)
         values["SDL3_PROVIDER"] = p.provider
         values["SDL3_VERSION"] = p.version
-        values["SDL3_DLL"] = (plain_names.name_in_use(p.runtime_dll).as_posix()
-                              if p.runtime_dll else "")
+        values["SDL3_DLL"] = _folder_for_make(p.runtime_dll) if p.runtime_dll else ""
         mismatch = _compiler_toolchain_mismatch(p, compiler)
         if mismatch:
             # Adding this provider's -I/-L to a different MinGW links its C runtime
@@ -1502,8 +1510,8 @@ def sdl3_make_fragment(
             values["SDL3_LDFLAGS"] = " ".join(
                 f for f in _pkg_config_flags("--libs-only-L").split())
         else:
-            inc = plain_names.name_in_use(p.include_dir).as_posix()
-            lib = plain_names.name_in_use(p.import_lib.parent).as_posix()
+            inc = _folder_for_make(p.include_dir)
+            lib = _folder_for_make(p.import_lib.parent)
             if inc not in _DEFAULT_SYSTEM_INCLUDE_DIRS:
                 values["SDL3_INC_FLAGS"] = f'-I"{inc}"'
             if not lib.startswith(("/usr/lib", "/lib")):
@@ -1558,7 +1566,7 @@ def build_discovery_make_fragment(
         vulkan_sdk = vulkan_sdk.replace("\\", "/")
     elif discover_vulkan:
         try:
-            vulkan_sdk = plain_names.name_in_use(discover_vulkan_sdk()).as_posix()
+            vulkan_sdk = _folder_for_make(discover_vulkan_sdk())
         except VulkanSdkError:
             # Match Make's existing behavior: missing Vulkan discovery leaves
             # the variable empty; the player target reports the actionable error.
