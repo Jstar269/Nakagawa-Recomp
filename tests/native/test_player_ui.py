@@ -377,7 +377,7 @@ def write_large_library(scratch: Path, data: Path, count: int,
         })
     if first_fields:
         games[0].update(first_fields)
-    data.mkdir(parents=True)
+    data.mkdir(parents=True, exist_ok=True)
     (data / "library.json").write_text(
         json.dumps({"schema_version": 1, "games": games}), encoding="utf-8")
 
@@ -8224,6 +8224,66 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotIn("=unknown", stdout)
         self.assertIn("next_ui_build_cache shared=0 KB|tools=1 KB|covers=0 KB", stdout)
 
+    @staticmethod
+    def verified_cover_disc(scratch: Path) -> tuple[bytes, str, bytes, Path, str]:
+        """A synthetic disc image with an ICON0.PNG, its SHA-1, a 2x2 cover PNG, the folder that
+        stands for the cover server and holds that cover, and a disc list that names the disc."""
+        iso_path = scratch / "verified-art.iso"
+        create_test_iso_with_executables(
+            iso_path, build_plain_mips_elf(), disc_id="TEST00043",
+            title="Synthetic Cover Disc",
+        )
+        icon = png_pixel(50, 190, 120)
+        sector_size = 2048
+        iso_bytes = bytearray(iso_path.read_bytes())
+
+        def _both32(val: int) -> bytes:
+            return struct.pack("<I", val) + struct.pack(">I", val)
+
+        def _iso_rec(name: bytes, lba: int, size: int, is_dir: bool) -> bytes:
+            rec = bytearray(33 + len(name) + ((33 + len(name)) & 1))
+            rec[0] = len(rec)
+            rec[2:10] = _both32(lba)
+            rec[10:18] = _both32(size)
+            rec[25] = 2 if is_dir else 0
+            rec[28] = 1
+            rec[31] = 1
+            rec[32] = len(name)
+            rec[33 : 33 + len(name)] = name
+            return bytes(rec)
+
+        # Append ICON0.PNG to PSP_GAME directory (LBA 34) using free sector 40.
+        game_off = 34 * sector_size
+        used = 0
+        while used < sector_size and iso_bytes[game_off + used] != 0:
+            used += iso_bytes[game_off + used]
+        icon_rec = _iso_rec(b"ICON0.PNG;1", 40, len(icon), False)
+        iso_bytes[game_off + used : game_off + used + len(icon_rec)] = icon_rec
+        iso_bytes[40 * sector_size : 40 * sector_size + len(icon)] = icon
+        iso = bytes(iso_bytes)
+
+        sha1 = hashlib.sha1(iso).hexdigest()
+        crc = f"{zlib.crc32(iso):08x}"
+        cover_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 6, 0, 0, 0))
+            + png_chunk(b"IDAT", zlib.compress((b"\x00" + bytes((12, 34, 56, 255)) * 2) * 2))
+            + png_chunk(b"IEND", b"")
+        )
+        cover_dir = scratch / "libretro-server"
+        cover_dir.mkdir()
+        (cover_dir / "Synthetic _ Cover_ _ Title_ (USA).png").write_bytes(cover_png)
+
+        disc_list = (
+            "<?xml version=\"1.0\"?>\n<datafile>\n"
+            "<header><name>Synthetic</name><version>1</version></header>\n"
+            "<game name=\"Synthetic &amp; Cover: / Title? (USA)\">\n"
+            "<serial>TEST-00043</serial>\n"
+            f"<rom name=\"verified.iso\" size=\"{len(iso)}\" crc=\"{crc}\" sha1=\"{sha1}\"/>\n"
+            "</game>\n</datafile>\n"
+        )
+        return iso, sha1, cover_png, cover_dir, disc_list
+
     def test_next_ui_cover_art_opt_in_and_refresh(self) -> None:
         """#2632: cover art download is off by default, opt-in via Settings > Online and
         developer (naming thumbnails.libretro.com), matched by exact Redump name with
@@ -8231,60 +8291,7 @@ class NativePlayerUiTests(unittest.TestCase):
         under Build tools and cache."""
         with tempfile.TemporaryDirectory(prefix=".cover-art-", dir=ROOT) as tmp:
             scratch = Path(tmp)
-            iso_path = scratch / "verified-art.iso"
-            create_test_iso_with_executables(
-                iso_path, build_plain_mips_elf(), disc_id="TEST00043",
-                title="Synthetic Cover Disc",
-            )
-            icon = png_pixel(50, 190, 120)
-            sector_size = 2048
-            iso_bytes = bytearray(iso_path.read_bytes())
-
-            def _both32(val: int) -> bytes:
-                return struct.pack("<I", val) + struct.pack(">I", val)
-
-            def _iso_rec(name: bytes, lba: int, size: int, is_dir: bool) -> bytes:
-                rec = bytearray(33 + len(name) + ((33 + len(name)) & 1))
-                rec[0] = len(rec)
-                rec[2:10] = _both32(lba)
-                rec[10:18] = _both32(size)
-                rec[25] = 2 if is_dir else 0
-                rec[28] = 1
-                rec[31] = 1
-                rec[32] = len(name)
-                rec[33 : 33 + len(name)] = name
-                return bytes(rec)
-
-            # Append ICON0.PNG to PSP_GAME directory (LBA 34) using free sector 40.
-            game_off = 34 * sector_size
-            used = 0
-            while used < sector_size and iso_bytes[game_off + used] != 0:
-                used += iso_bytes[game_off + used]
-            icon_rec = _iso_rec(b"ICON0.PNG;1", 40, len(icon), False)
-            iso_bytes[game_off + used : game_off + used + len(icon_rec)] = icon_rec
-            iso_bytes[40 * sector_size : 40 * sector_size + len(icon)] = icon
-            iso = bytes(iso_bytes)
-
-            sha1 = hashlib.sha1(iso).hexdigest()
-            crc = f"{zlib.crc32(iso):08x}"
-            cover_png = (
-                b"\x89PNG\r\n\x1a\n"
-                + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 6, 0, 0, 0))
-                + png_chunk(b"IDAT", zlib.compress((b"\x00" + bytes((12, 34, 56, 255)) * 2) * 2))
-                + png_chunk(b"IEND", b"")
-            )
-            cover_dir = scratch / "libretro-server"
-            cover_dir.mkdir()
-            (cover_dir / "Synthetic _ Cover_ _ Title_ (USA).png").write_bytes(cover_png)
-
-            disc_list = (
-                "<?xml version=\"1.0\"?>\n<datafile>\n"
-                "<header><name>Synthetic</name><version>1</version></header>\n"
-                "<game name=\"Synthetic &amp; Cover: / Title? (USA)\">\n"
-                "<serial>TEST-00043</serial>\n"
-                f"<rom name=\"verified.iso\" size=\"{len(iso)}\" crc=\"{crc}\" sha1=\"{sha1}\"/>\n"
-                "</game>\n</datafile>\n"
-            )
+            iso, sha1, cover_png, cover_dir, disc_list = self.verified_cover_disc(scratch)
 
             # 1. Off by default: toggling nothing keeps download_cover_art == False and fetches nothing.
             add_events = ("WAIT_VIEW=experimental|unsupported|supported|error,15000",
@@ -8395,6 +8402,47 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertNotIn("cover_art_request=", unmatched_out)
             self.assertNotIn("next_ui_cover_art ", unmatched_out)
             self.assertIn("next_ui_disc_icon index=2 width=1 height=1", unmatched_out)
+
+    def test_next_ui_cover_art_failed_download_keeps_what_the_page_shows(self) -> None:
+        """#4757: a cover download that fails (no connection, an answer cut short, a web page in
+        the picture's place, an answer over the limit, bytes from another host) says nothing on
+        the page: the game keeps its disc's own picture, no error card opens, the cover is asked
+        for once, and the cover another game already has stays, on the disk and on its page."""
+        with tempfile.TemporaryDirectory(prefix=".cover-art-", dir=ROOT) as tmp:
+            iso, sha1, cover_png, cover_dir, disc_list = self.verified_cover_disc(Path(tmp))
+            kept_sha1 = "ab" * 20
+            for failure in ("", "unreachable", "cut", "wrong-content", "too-large", "other-host"):
+                with self.subTest(failure=failure or "none"):
+                    run = self.next_ui_run(
+                        "library",
+                        ("WAIT_VIEW=experimental|unsupported|supported|error,15000",
+                         "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=1500", "KEY_RETURN", "WAIT_MS=500"),
+                        library_titles=1,
+                        library_first_fields={"content_sha1": kept_sha1,
+                                              "content_crc32": "00000000",
+                                              "disc_verification": "VERIFIED_RETAIL"},
+                        drop_bytes=("source-owned.iso", iso), disc_list=disc_list,
+                        settings={"download_cover_art": True},
+                        cover_cache={f"{kept_sha1}.png": cover_png},
+                        env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir),
+                                   "NK_UI_TEST_HTTP_FAILURE": failure},
+                    )
+                    stdout = str(run["stdout"])
+                    self.assertEqual(stdout.count("[PLAYER_UI_TEST] cover_art_request="), 1,
+                                     stdout)
+                    files = run["data_folder_files"]
+                    self.assertIn(f"cache/cover-art/{kept_sha1}.png", files)
+                    self.assertEqual(f"cache/cover-art/{sha1}.png" in files, not failure, files)
+                    self.assertFalse([name for name in files if name.endswith(".tmp")], files)
+                    covers = re.findall(r"next_ui_cover_art index=(\d+)", stdout)
+                    icons = re.findall(r"next_ui_disc_icon index=(\d+)", stdout)
+                    self.assertIn("0", covers, "the cover already there is still drawn")
+                    self.assertEqual("1" in covers, not failure)
+                    self.assertIn("1", icons, "the game keeps its disc's own picture")
+                    frames = run["frames"]
+                    assert isinstance(frames, list)
+                    self.assertEqual(frames[-1]["next_route"], "2", "the game's page is open")
+                    self.assertEqual({frame["error"] for frame in frames}, {"NONE"})
 
     def test_next_ui_cheats_switch_is_off_until_turned_on(self) -> None:
         """The Cheats switch (#2639) on Settings > Online and developer options: a run that

@@ -3303,9 +3303,29 @@ static void player_update_test_close(void *context) {
 
 /* A response that streams the file at path as the answer to url (the update and
    cover-art transports both answer from files); false, nothing open, when the
-   file cannot be read. */
+   file cannot be read. NK_UI_TEST_HTTP_FAILURE makes every one of these answers fail one way,
+   as a native transport reports it: "unreachable" (no answer), "cut" (the body ends a byte
+   before its declared length), "wrong-content" (a web page in the file's place), "too-large"
+   (1 GiB announced) and "other-host" (the bytes come from another address); "stall" answers
+   only after 30 seconds. An unknown name is an unreachable host, and is reported. */
 static bool player_ui_test_file_response(const char *path, const char *url,
                                          PackageHttpResponse *out) {
+    const char *failure = getenv("NK_UI_TEST_HTTP_FAILURE");
+    if (failure && !failure[0]) failure = NULL;
+    const bool cut = failure && strcmp(failure, "cut") == 0;
+    const bool wrong = failure && strcmp(failure, "wrong-content") == 0;
+    const bool large = failure && strcmp(failure, "too-large") == 0;
+    const bool other = failure && strcmp(failure, "other-host") == 0;
+    if (failure && strcmp(failure, "stall") == 0) {
+        SDL_Delay(30000u);
+        return false;
+    }
+    if (failure && !cut && !wrong && !large && !other) {
+        if (strcmp(failure, "unreachable") != 0) {
+            fprintf(stderr, "[PLAYER_UI_TEST] unknown NK_UI_TEST_HTTP_FAILURE=%s\n", failure);
+        }
+        return false;
+    }
     int64_t size = nk_platform_get_file_size(path);
     PlayerUpdateTestResponse *response =
         (PlayerUpdateTestResponse *)calloc(1u, sizeof(*response));
@@ -3313,11 +3333,25 @@ static bool player_ui_test_file_response(const char *path, const char *url,
         free(response);
         return false;
     }
-    snprintf(response->final_url, sizeof(response->final_url), "%s", url);
+    if (wrong) {
+        static const char k_page[] = "<!DOCTYPE html><title>Sign in to this network</title>";
+        fclose(response->file);
+        response->file = tmpfile();
+        if (!response->file || fwrite(k_page, 1, sizeof(k_page) - 1u, response->file) !=
+                                   sizeof(k_page) - 1u) {
+            if (response->file) fclose(response->file);
+            free(response);
+            return false;
+        }
+        rewind(response->file);
+        size = (int64_t)(sizeof(k_page) - 1u);
+    }
+    snprintf(response->final_url, sizeof(response->final_url), "%s",
+             other ? "https://elsewhere.example/answer" : url);
     memset(out, 0, sizeof(*out));
     out->final_url = response->final_url;
     out->has_content_length = true;
-    out->content_length = (uint64_t)size;
+    out->content_length = large ? UINT64_C(1) << 30 : (uint64_t)size + (cut ? 1u : 0u);
     out->context = response;
     out->read = player_update_test_read;
     out->close = player_update_test_close;
