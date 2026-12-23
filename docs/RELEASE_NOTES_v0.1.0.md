@@ -345,7 +345,8 @@ folder. A portable copy has its own data folder; follow the [portable update ste
 
 - A game built with v0.0.4 or earlier doesn't read the choices from the **Cheats** panel. With cheats on and choices
   saved for that game, it won't start until you rebuild its package or turn cheats off.
-- A game built with v0.0.4 doesn't read your own button settings after the update. Rebuild it to use them.
+- A game built with v0.0.4 keeps your own buttons and Enhanced options after the update. A fixed **Picture shape** works
+  once you rebuild it.
 - After you unpack a new ZIP into a new folder, a Steam shortcut still starts the old copy. Close Steam, then
   choose **Add to Steam** once on the game's page in the new copy: it updates the shortcut instead of adding a
   second one.
