@@ -868,6 +868,8 @@ void ge_clut_load_extent(uint32_t *last_bytes, uint32_t *max_bytes) {
 }
 uint32_t ge_state_serial(void) { return s_ge_state_serial; }
 void ge_state_note_external_write(void) { s_ge_state_serial++; }
+static uint32_t s_ge_run_serial;
+uint32_t ge_run_serial(void) { return s_ge_run_serial; }
 void sr_gpu_vram_dirty(uint32_t addr, uint32_t bytes) {
     if (s_gpu && s_gpu->vram_dirty) s_gpu->vram_dirty(addr, bytes);
 }
@@ -8739,6 +8741,7 @@ uint32_t ge_run_list_until(uint32_t addr, int resume, atomic_int_least32_t *stop
 }
 
 uint32_t ge_run_list(uint32_t addr, int resume) {
+    s_ge_run_serial++;
     uint64_t perf_started = sr_perf_now_ns();
     if (!resume) s_ge_finish_id = 0u;   /* a new list has run no FINISH yet */
     ge_cpu_profile_configure();

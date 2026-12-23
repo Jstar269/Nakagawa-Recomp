@@ -4075,6 +4075,105 @@ static int coherence_run_texture_ram_unnotified_change(void) {
     return 1;
 }
 
+/* A guest rewrites a RAM texture through its uncached address (0x4.......), which on a PSP needs no
+ * cache call, so nothing tells the renderer (#5676). The 16 texels lie between tex_hash's samples:
+ * a 64x64 RGBA8888 texture is hashed 16 bytes in every 256, the first four texels of each row.
+ * Each draw is a list of its own, as a guest that writes between two draws has to send; the lists
+ * hold a TEXFLUSH and the draw alone, so the GE state between them is the same. Every rewrite is
+ * drawn by the next list, with the kept copy of the source and with only its hash (`shadow` 0);
+ * a list after no rewrite decodes nothing. Once a frame has spent its bytes of repeated checks
+ * (TEX_RECHECK_FRAME_BYTES), a rewrite may show the old texels until the next frame, no longer. */
+static int coherence_texture_ram_uncached_cell(int shadow) {
+    enum { SIDE = 64, U = 16, V = 5, RUN = 16, DRAWS = 5 };
+    const uint32_t base = 0x04140000u, stride = 512u, rgb = 0x00FFFFFFu;
+    const uint32_t tex_base = shadow ? 0x08538000u : 0x08548000u, list = 0x08560000u, verts = 0x08561000u;
+    const uint32_t red = 0xFF0000FFu;   /* ABGR */
+    /* What the 16 texels hold at each draw; draw 1 follows no rewrite. */
+    const uint32_t texel[DRAWS] = { red, red, 0xFF00FF00u, 0xFFFF0000u, 0xFFFF0000u };
+    const uint32_t want[DRAWS] = { red, red, 0xFF00FF00u, 0xFF00FF00u, 0xFFFF0000u };
+    uint32_t *guest = (uint32_t *)SR_HOST(base);
+    const int shadow_enabled = s_tex_shadow_enabled;
+
+    coherence_reset_targets();
+    memset(guest, 0, stride * FB_H * 4u);
+    sr_gpu_vram_dirty(base, stride * FB_H * 4u);
+    coherence_fill_raw((uint8_t *)SR_HOST(tex_base), SIDE * SIDE, 4u, red);
+    wrap_state(base, stride);
+    s_ge->base = 0;
+    s_ge->tex_enable = 1;
+    s_ge->tex_addr = tex_base;
+    s_ge->tex_bufw = SIDE;
+    s_ge->tex_fmt = 3;
+    s_ge->tex_w = SIDE;
+    s_ge->tex_h = SIDE;
+    s_ge->tex_func = 3;      /* REPLACE: the framebuffer shows the texel */
+    s_ge->tex_filter = 0;    /* NEAREST */
+    ge_set_gpu_hooks(&k_hooks);
+    s_tex_shadow_enabled = shadow;
+    s_cnt_present_cpu++;     /* a new frame: its budget of repeated checks is unspent */
+
+    int ok = 1;
+    uint64_t uploads[DRAWS];
+    for (uint32_t d = 0; d < DRAWS; d++) {
+        for (uint32_t i = 0; d && texel[d] != texel[d - 1u] && i < RUN; i++)
+            MEM_W32((tex_base | 0x40000000u) + ((uint32_t)V * SIDE + U + i) * 4u, texel[d]);
+        if (d == 3u) s_tex_recheck_bytes = TEX_RECHECK_FRAME_BYTES;
+        if (d == 4u) s_cnt_present_cpu++;
+        /* through mode, 16-bit texture and position: a sprite of the texture's own size */
+        const int16_t x = (int16_t)(d * 80u);
+        const int16_t v[2][6] = { { 0, 0, x, 10, 0, 0 },
+                                  { SIDE, SIDE, (int16_t)(x + SIDE), 10 + SIDE, 0, 0 } };
+        for (uint32_t k = 0; k < 2u; k++) {
+            memcpy(SR_HOST(verts + d * 32u + k * 10u), v[k], 10u);
+        }
+        const uint32_t words[] = {
+            0xCB000000u,                                    /* TEXFLUSH */
+            0x12000000u | (1u << 23) | (2u << 7) | 2u,      /* VTYPE */
+            0x10000000u | ((verts >> 24) << 16),            /* BASE */
+            0x01000000u | ((verts + d * 32u) & 0x00FFFFFFu),
+            0x04000000u | (6u << 16) | 2u,                  /* PRIM: a sprite */
+            0x0F000000u, 0x0C000000u,
+        };
+        memcpy(SR_HOST(list), words, sizeof words);
+        const uint64_t before = s_cnt_texup;
+        const unsigned long sprites = s_cnt_spr;
+        ge_run_list(list, 0);
+        ok = ok && s_cnt_spr == sprites + 1u;
+        uploads[d] = s_cnt_texup - before;
+    }
+    ok = ok && s_cur && target_readback(s_cur);
+    s_tex_shadow_enabled = shadow_enabled;
+    int bad = !ok || uploads[0] != 1u || uploads[1] != 0u || uploads[2] != 1u || uploads[3] != 0u ||
+              uploads[4] != 1u;
+    uint32_t got[DRAWS], beside[DRAWS];
+    for (uint32_t d = 0; d < DRAWS; d++) {
+        const uint32_t at = (10u + V) * stride + d * 80u + U;
+        got[d] = guest[at + 3u] & rgb;
+        beside[d] = guest[at - 1u] & rgb;
+        if (got[d] != (want[d] & rgb) || beside[d] != (red & rgb)) bad = 1;
+    }
+    coherence_reset_targets();
+    if (bad) {
+        fprintf(stderr, "gpu coherence selftest [texture-ram-uncached]: FAIL shadow=%d drawn=%d texels=%06x %06x "
+                "%06x %06x %06x (want %06x %06x %06x %06x %06x) beside=%06x %06x %06x %06x %06x (want %06x) "
+                "uploads=%u %u %u %u %u (want 1 0 1 0 1)%s\n", shadow, ok, got[0], got[1], got[2], got[3], got[4],
+                want[0] & rgb, want[1] & rgb, want[2] & rgb, want[3] & rgb, want[4] & rgb,
+                beside[0], beside[1], beside[2], beside[3], beside[4], red & rgb,
+                (unsigned)uploads[0], (unsigned)uploads[1], (unsigned)uploads[2], (unsigned)uploads[3],
+                (unsigned)uploads[4],
+                got[2] == (red & rgb) ? " -- a list after the rewrite drew the old texels" : "");
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %-22s shadow=%d rewrites drawn by the next list, none decoded without one\n",
+           "texture-ram-uncached", shadow);
+    return 1;
+}
+
+static int coherence_run_texture_ram_uncached(void) {
+    const int shadow = coherence_texture_ram_uncached_cell(1), hashed = coherence_texture_ram_uncached_cell(0);
+    return shadow && hashed;
+}
+
 /* The renderer's half of an inline data-cache `cache` instruction (#3754). A guest that writes a
  * texel into a RAM texture and writes its line back with `cache 0x1A` (or invalidates it, 0x19 or
  * 0x1B) now tells the renderer through sr_dcache_line_notify_gpu, which reports the 64-byte line
@@ -21410,6 +21509,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "clut-stride-padding") == 0) return coherence_run_clut_stride_padding();
         if (strcmp(only, "fb-address-switch") == 0) return coherence_run_fb_address_switch();
         if (strcmp(only, "texture-ram-linear-tail") == 0) return coherence_run_texture_ram_linear_tail();
+        if (strcmp(only, "texture-ram-uncached") == 0) return coherence_run_texture_ram_uncached();
         if (strcmp(only, "texture-ram-dcache-line") == 0) return coherence_run_texture_ram_dcache_line();
         if (strcmp(only, "depth-alias-no-zwrite") == 0) return coherence_run_depth_alias_no_zwrite();
         if (strcmp(only, "wide-fill") == 0) return coherence_run_wide_fill();
@@ -21545,6 +21645,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_fb_address_switch()) ok = 0;
     if (!coherence_run_texture_clean_page_index()) ok = 0;
     if (!coherence_run_texture_ram_unnotified_change()) ok = 0;
+    if (!coherence_run_texture_ram_uncached()) ok = 0;
     if (!coherence_run_texture_ram_dcache_line()) ok = 0;
     if (!coherence_run_texture_ram_linear_tail()) ok = 0;
     if (!coherence_run_clut_format_same_palette()) ok = 0;

@@ -222,6 +222,8 @@ _Static_assert(MAX_TGT <= ACE_HUD_SLOTS, "every target slot has its Ace HUD list
 #define SUBMIT_BATCH_MAX 128
 #define XFER_RING_DEFAULT_BYTES (8u << 20)
 #define TEX_SHADOW_MAX_BYTES (64u << 20)
+/* Source bytes a frame may compare again for textures it has already compared once (#5676). */
+#define TEX_RECHECK_FRAME_BYTES (4u << 20)
 /* A slot can retain more than one recorded render before submission. Each render gets
  * a disjoint range; exhaustion submits early rather than overwriting vertices that an
  * earlier vkCmdDraw in the same command buffer still references. */
@@ -363,6 +365,12 @@ typedef struct {
     uint8_t shadow_clut[2048];
     uint32_t shadow_clut_fmt;
     int shadow_clut_valid;
+    /* The whole source's hash, for an entry whose bytes no shadow holds, and when the source was
+     * last compared with what the image shows (tex_source_rewritten). */
+    uint64_t full_hash;
+    int full_hash_valid;
+    uint32_t checked_run;                  /* ge_run_serial() */
+    uint64_t checked_frame;                /* xs_now() */
     uint64_t lru;
     /* Texture scaling (tex_scale.h): a scaled copy of this entry's content beside the guest-
      * resolution image, never instead of it. `serial` names the content now in `img`; the
@@ -5308,6 +5316,26 @@ static const uint8_t *tex_source_ptr(uint32_t addr, uint32_t bytes) {
     return (const uint8_t *)SR_HOST(addr);
 }
 
+static uint64_t fnv64(uint64_t h, const void *data, size_t n) {
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; }
+    return h;
+}
+
+/* The FNV-1a step taken a 64-bit word at a time over `n` bytes, a multiple of 8: an eighth
+ * of fnv64's dependent multiplies. Each step is a bijection of the running hash and, for a
+ * given hash, of the word, so a change confined to any one word always changes the result. */
+static uint64_t fnv64_words(uint64_t h, const void *data, size_t n) {
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i + 8u <= n; i += 8u) {
+        uint64_t w;
+        memcpy(&w, p + i, 8u);
+        h ^= w;
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
 static uint32_t tex_level_bytes(const TexEnt *e, uint32_t l) {
     return l ? e->mip_bytes[l - 1u] : e->bytes;
 }
@@ -5324,6 +5352,31 @@ static uint32_t tex_shadow_sources(const TexEnt *e, const uint8_t **src) {
         total += tex_level_bytes(e, l);
     }
     return total;
+}
+
+static uint64_t xs_now(void);
+
+/* The hash of every source byte of an entry (tex_hash samples them). */
+static uint64_t tex_full_hash(const TexEnt *e, const uint8_t *const *src) {
+    uint64_t h = 1469598103934665603ull;
+    for (uint32_t l = 0; l <= e->mip.max_level; l++) {
+        const size_t n = tex_level_bytes(e, l), words = n & ~(size_t)7u;
+        h = fnv64_words(h, src[l], words);
+        h = fnv64(h, src[l] + words, n - words);
+    }
+    return h;
+}
+
+/* Whether every source byte of an entry lies in VRAM, where each guest store is notified. */
+static int tex_ent_in_vram(const TexEnt *e) {
+    for (int i = 0; i < e->range_n; i++)
+        if (!is_vram((uint32_t)e->range_lo[i])) return 0;
+    return 1;
+}
+
+static void tex_note_checked(TexEnt *e) {
+    e->checked_run = ge_run_serial();
+    e->checked_frame = xs_now();
 }
 
 static int tex_shadow_matches(TexEnt *e) {
@@ -5353,6 +5406,36 @@ static int tex_shadow_matches(TexEnt *e) {
     return match;
 }
 
+static uint32_t s_tex_recheck_bytes;       /* repeated comparisons in frame s_tex_recheck_frame */
+static uint64_t s_tex_recheck_frame;
+
+/* Whether the guest rewrote the source of a valid entry in main RAM with no notice (#5676): a store
+ * through the uncached address needs no cache call on a PSP, and tex_hash sees only the bytes it
+ * samples. The whole source is compared at the entry's first use in a frame, and again in each
+ * later run of the GE, before which the guest may have written it, until the frame has spent
+ * TEX_RECHECK_FRAME_BYTES on such repeats: a title that feeds one list through hundreds of stall
+ * updates would otherwise compare its textures at each. Past that a rewrite shows at the next
+ * frame. A source with no host pointer has nothing to compare and is left as it is. */
+static int tex_source_rewritten(TexEnt *e) {
+    if (e->checked_run == ge_run_serial() || tex_ent_in_vram(e)) return 0;
+    const int shadowed = s_tex_shadow_enabled && e->shadow && e->shadow_gen == e->gen;
+    const uint8_t *src[8];
+    const uint32_t bytes = shadowed || e->full_hash_valid ? tex_shadow_sources(e, src) : 0u;
+    if (!bytes) return 0;
+    const uint64_t now = xs_now();
+    if (e->checked_frame == now) {
+        if (s_tex_recheck_frame != now) { s_tex_recheck_frame = now; s_tex_recheck_bytes = 0u; }
+        if (s_tex_recheck_bytes >= TEX_RECHECK_FRAME_BYTES) return 0;
+        s_tex_recheck_bytes += bytes;
+    }
+    tex_note_checked(e);
+    if (shadowed) return !tex_shadow_matches(e);
+    const uint64_t started = cpu_profile_now();
+    const int same = tex_full_hash(e, src) == e->full_hash;
+    cpu_profile_add(GEGPU_CPU_TEXTURE_SHADOW, started);
+    return !same;
+}
+
 static void tex_shadow_release(TexEnt *e) {
     if (!e->shadow) return;
     uint64_t heap_started = cpu_profile_now();
@@ -5364,25 +5447,37 @@ static void tex_shadow_release(TexEnt *e) {
     e->shadow_clut_valid = 0;
 }
 
+/* The entry's bytes were just decoded: keep a copy of them, or, with no copy (shadows off, the
+ * bound reached, no memory), their hash. */
 static void tex_shadow_store(TexEnt *e) {
     const uint8_t *src[8];
-    if (!s_tex_shadow_enabled || !e->bytes) return;
+    e->full_hash_valid = 0;
+    tex_note_checked(e);
+    if (!e->bytes) return;
     uint32_t total = tex_shadow_sources(e, src);
     if (!total) {
         tex_shadow_release(e);          /* it holds an older content's bytes */
         return;
     }
-    if (!e->shadow || e->shadow_bytes != total) {
+    int keep = s_tex_shadow_enabled;
+    if (keep && (!e->shadow || e->shadow_bytes != total)) {
         size_t retained = s_tex_shadow_bytes - e->shadow_bytes;
-        if (retained + total > TEX_SHADOW_MAX_BYTES) return;
-        uint64_t heap_started = cpu_profile_now();
-        uint8_t *replacement = (uint8_t *)malloc(total);
-        if (s_cpu_profile) cpu_profile_add(GEGPU_CPU_HEAP, heap_started);
-        if (!replacement) return;
-        free(e->shadow);
-        s_tex_shadow_bytes = retained + total;
-        e->shadow = replacement;
-        e->shadow_bytes = total;
+        uint8_t *replacement = NULL;
+        if (retained + total <= TEX_SHADOW_MAX_BYTES) {
+            uint64_t heap_started = cpu_profile_now();
+            replacement = (uint8_t *)malloc(total);
+            if (s_cpu_profile) cpu_profile_add(GEGPU_CPU_HEAP, heap_started);
+        }
+        if (replacement) {
+            free(e->shadow);
+            s_tex_shadow_bytes = retained + total;
+            e->shadow = replacement;
+            e->shadow_bytes = total;
+        } else keep = 0;
+    }
+    if (!keep) {
+        if (!tex_ent_in_vram(e)) { e->full_hash = tex_full_hash(e, src); e->full_hash_valid = 1; }
+        return;
     }
     uint64_t memcpy_started = cpu_profile_now();
     for (uint32_t l = 0, off = 0; l <= e->mip.max_level; off += tex_level_bytes(e, l++))
@@ -5402,26 +5497,6 @@ static void tex_shadow_store(TexEnt *e) {
         s_cpu_profile_stats.memcpy_bytes += total +
             (e->shadow_clut_valid ? sizeof(e->shadow_clut) : 0u);
     }
-}
-
-static uint64_t fnv64(uint64_t h, const void *data, size_t n) {
-    const uint8_t *p = (const uint8_t *)data;
-    for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; }
-    return h;
-}
-
-/* The FNV-1a step taken a 64-bit word at a time over `n` bytes, a multiple of 8: an eighth
- * of fnv64's dependent multiplies. Each step is a bijection of the running hash and, for a
- * given hash, of the word, so a change confined to any one word always changes the result. */
-static uint64_t fnv64_words(uint64_t h, const void *data, size_t n) {
-    const uint8_t *p = (const uint8_t *)data;
-    for (size_t i = 0; i + 8u <= n; i += 8u) {
-        uint64_t w;
-        memcpy(&w, p + i, 8u);
-        h ^= w;
-        h *= 1099511628211ull;
-    }
-    return h;
 }
 
 static uint64_t tex_hash(void) {
@@ -8050,7 +8125,8 @@ static VkDescriptorSet tex_get(void) {
         cpu_profile_add(GEGPU_CPU_OBJECT_LOOKUP, lookup_started);
         if (s_cpu_profile) s_cpu_profile_stats.texture_hits++;
         e->lru = s_texlru++;
-        if (e->content_valid && e->hash == hash) {
+        const int rewritten = e->content_valid && e->hash == hash && tex_source_rewritten(e);
+        if (e->content_valid && e->hash == hash && !rewritten) {
             if (sr_perf_enabled) sr_perf_texture_cache(1);
             e->pending = 1;
             if (xs_enabled()) tex_xs_retry(e, levels);
@@ -8986,6 +9062,7 @@ typedef struct {
     uint32_t tex_max_level, tex_level_mode, tex_multi_clut; float tex_lod_bias, tex_lod_slope;
     uint32_t tex_mip_addr[7], tex_mip_bufw[7]; uint8_t tex_mip_wlog2[7], tex_mip_hlog2[7];
     uint32_t clut_fmt, clut_gen;
+    uint32_t tex_run;   /* textured: ge_run_serial(), as the guest may rewrite the texels between runs (#5676) */
     int atest_enable; uint32_t atest;
     int color_test_enable; uint32_t color_test, color_ref, color_test_mask;
     int stencil_enable; uint32_t stencil_test, stencil_op;
@@ -9025,6 +9102,7 @@ static void snap_fill(StateSnap *o, int persp, int sprite) {
     memcpy(o->tex_mip_wlog2, g->tex_mip_wlog2, sizeof(o->tex_mip_wlog2));
     memcpy(o->tex_mip_hlog2, g->tex_mip_hlog2, sizeof(o->tex_mip_hlog2));
     o->clut_fmt = g->clut_fmt; o->clut_gen = g->clut_gen;
+    o->tex_run = g->tex_enable ? ge_run_serial() : 0u;
     o->atest_enable = g->atest_enable; o->atest = g->atest;
     o->color_test_enable = g->color_test_enable; o->color_test = g->color_test;
     o->color_ref = g->color_ref; o->color_test_mask = g->color_test_mask;

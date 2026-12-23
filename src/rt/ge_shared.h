@@ -982,6 +982,9 @@ uint32_t  ge_state_serial(void);
  * the writer calls this before the next draw, or the consumers keep values derived from the
  * old state (ge.c's lighting inputs, the Vulkan backend's per-draw state template). */
 void      ge_state_note_external_write(void);
+/* Changes at each ge_run_list call, a resumed list's included. Guest code runs only between two
+ * calls, so main RAM a consumer has read in this run has not been rewritten by the guest since. */
+uint32_t  ge_run_serial(void);
 uint16_t *ge_zbuf_ptr(void);        /* 272*512 entries, row stride = ge_zbuf_stride() */
 uint32_t  ge_zbuf_stride(void);
 /* Colour-target pixel accesses the GE made in place and through the guest accessors. */

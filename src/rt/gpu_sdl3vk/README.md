@@ -162,6 +162,11 @@ Enabled with `SR_GPU_GE=1`. Implementation:
 - Invalidation is the content hash ("hash on use", PPSSPP-style). Render-to-texture
   works because texturing from VRAM forces a flush+writeback first, then the hash
   sees the new pixels.
+- The hash samples 65 places. A guest may rewrite a main-RAM texture between them through the
+  uncached address, with no cache call (#5676), so `tex_source_rewritten` compares the whole
+  source with the kept copy (or its full hash when there is no copy): at a texture's first use in
+  a frame, and again in each later run of the GE until the frame has compared
+  `TEX_RECHECK_FRAME_BYTES` again. Past that, such a rewrite shows at the next frame.
 
 ### Phase 3 — full GE on GPU / cleanup
 
