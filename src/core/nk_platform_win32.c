@@ -3038,13 +3038,16 @@ static void attach_standard_streams(const char *fallback_log_name) {
        without standard handles has stdout and stderr bound to no descriptor
        (_fileno returns -2), so pointing descriptors 1 and 2 at the file with
        _dup2 left both streams writing nowhere and the file empty. Each run
-       starts the file afresh; both streams then append, so their lines
-       interleave in order instead of overwriting each other. */
+       starts the file afresh, unless another process still writes to it: opening
+       it without sharing writes then fails before anything is erased, and this
+       run's lines go after the other's (#5590). Both streams append, so their
+       lines interleave in order instead of overwriting each other. */
     WCHAR wpath[NK_MAX_PATH];
     if (!utf8_to_wide(path, wpath, sizeof(wpath) / sizeof(wpath[0]))) return;
-    FILE *fresh = _wfopen(wpath, L"wb");
-    if (!fresh) return;
-    fclose(fresh);
+    HANDLE fresh = CreateFileW(wpath, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (fresh != INVALID_HANDLE_VALUE) CloseHandle(fresh);
+    else if (GetLastError() != ERROR_SHARING_VIOLATION) return;
     if (!_wfreopen(wpath, L"ab", stdout)) return;
     if (!_wfreopen(wpath, L"ab", stderr)) return;
     /* Code that writes to the process's standard handles rather than the CRT
