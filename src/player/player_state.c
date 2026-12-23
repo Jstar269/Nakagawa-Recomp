@@ -5008,6 +5008,20 @@ const char *player_launch_achievements_block(const PlayerLaunchWork *work) {
                                      player_game_has_timing_package(&work->game));
 }
 
+void player_app_achievements_block_launch(PlayerApp *app, const char *reason) {
+    if (!app || !reason) return;
+    app->achievements_launch_block = reason;
+    snprintf(app->achievements_status, sizeof(app->achievements_status), "%s", reason);
+}
+
+void player_app_achievements_game_over(PlayerApp *app) {
+    if (!app || !app->achievements_launch_block) return;
+    if (strcmp(app->achievements_status, app->achievements_launch_block) == 0) {
+        snprintf(app->achievements_status, sizeof(app->achievements_status), "%s", "Signed in.");
+    }
+    app->achievements_launch_block = NULL;
+}
+
 /* ---- RetroAchievements badge pictures (#1316) ------------------------------------------- */
 
 size_t player_ach_badge_find(const PlayerAchBadgeSlot *slots, size_t slot_count,

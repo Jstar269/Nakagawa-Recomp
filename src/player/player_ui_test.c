@@ -1735,8 +1735,9 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
     }
     /* RetroAchievements' signed-in states for the pictures of its rows and its title card
        (#1316). A UI regression run reaches no server, so the state is set here: "signed-in"
-       is an account with no set loaded; "list:<disc ID>" adds a Casual Mode set of eight
-       synthetic achievements for that title, as the player lists one. */
+       is an account with no set loaded; "blocked:<disc ID>" is that account with that title's
+       launch earning nothing, as the player's launch says it; "list:<disc ID>" adds a Casual
+       Mode set of eight synthetic achievements for that title, as the player lists one. */
     const char *achievements = t->mode ? getenv("NK_UI_TEST_ACHIEVEMENTS") : NULL;
     if (achievements && achievements[0]) {
         app->achievements_store_available = true;
@@ -1745,7 +1746,10 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
                  "SampleAccount");
         snprintf(app->achievements_status, sizeof(app->achievements_status), "%s",
                  "Signed in.");
-        if (strncmp(achievements, "list:", 5) == 0) {
+        if (strncmp(achievements, "blocked:", 8) == 0) {
+            player_app_achievements_block_launch(app, player_app_achievements_block(
+                app, player_app_find_game_by_disc_id(app, achievements + 8)));
+        } else if (strncmp(achievements, "list:", 5) == 0) {
             /* Twelve, three unlocked, listed as the player lists a set: the unlocked first.
                The longest title is 60 characters. */
             static const struct {

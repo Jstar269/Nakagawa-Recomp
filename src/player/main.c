@@ -7912,8 +7912,7 @@ static void player_achievements_prepare_launch(PlayerRun *run, PlayerLaunchWork 
        no set, evaluates no frame and sends nothing, and the status line says why. */
     const char *blocked = player_launch_achievements_block(work);
     if (blocked) {
-        snprintf(run->app.achievements_status, sizeof run->app.achievements_status, "%s",
-                 blocked);
+        player_app_achievements_block_launch(&run->app, blocked);
         fprintf(stderr, "[PLAYER] RetroAchievements is off for this game: %s\n", blocked);
         return;
     }
@@ -10169,9 +10168,11 @@ static void player_frame_game_session(PlayerRun *run) {
             child_exited = player_app_monitor_game_session(app, SDL_GetTicks());
     }
     (void)child_exited;
-    if (!app->is_game_running && !app->launch_pending &&
-        (run->guest_memory_channel_active || run->guest_memory_channel.view)) {
-        player_achievements_stop_channel(run);
+    if (!app->is_game_running && !app->launch_pending) {
+        if (run->guest_memory_channel_active || run->guest_memory_channel.view) {
+            player_achievements_stop_channel(run);
+        }
+        player_app_achievements_game_over(app);
     }
     /* Discord status (#2259), when the user turned it on: shows the running game and
        clears it once the game has exited. Never waits; quiet when Discord is not running. */

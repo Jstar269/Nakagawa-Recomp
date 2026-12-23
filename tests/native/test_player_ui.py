@@ -6768,6 +6768,20 @@ class NativePlayerUiTests(unittest.TestCase):
                                    str(run["stdout"]))
                 self.assertEqual(set(lines), {"0"}, run["stdout"])
 
+    def test_next_ui_settings_drop_a_games_achievements_reason_when_it_ends(self) -> None:
+        """#5729: the RetroAchievements row in Settings says why the running game earns nothing,
+        and says it no longer once that game has ended. Failing before: the sentence stayed on
+        the row until the next game or sign-in."""
+        run = self.next_ui_run(
+            "settings", self.TO_ONLINE_PAGE + ("WAIT_MS=900", "GAME_EXIT=0", "WAIT_MS=300"),
+            wait_background=True, library_titles=1, library_first_disc_id="UCUS98701",
+            settings={"achievements_enabled": True},
+            env_extra={"NK_UI_TEST_ACHIEVEMENTS": "blocked:UCUS98701",
+                       "NK_UI_TEST_GAME_RUNNING": "UCUS98701"})
+        self.assertIn("game_exit code=0 result=PASS", str(run["stdout"]))
+        self.assertEqual(self.achievements_lines(run, "settings"),
+                         [self.ACHIEVEMENTS_MOVED_REASON, "Signed in."])
+
     # The smallest window at the largest text size, and the common window at design size.
     ACHIEVEMENTS_WHOLE_WINDOWS = ((960, 540, 150), (1280, 720, 100))
     # The UI-test player's sample set (player_ui_test.c, NK_UI_TEST_ACHIEVEMENTS=list:<disc>):

@@ -38688,6 +38688,18 @@ int main(int argc, char **argv) {
             assert(player_app_achievements_block(s_app2, -1) != NULL);
             s_app2->settings.cheats = false;
 
+            /* #5729: the reason leaves the status line with its game; a status that came
+               meanwhile stays. */
+            player_app_achievements_block_launch(s_app2, "Achievements don't work in this game yet.");
+            assert(strcmp(s_app2->achievements_status,
+                          "Achievements don't work in this game yet.") == 0);
+            player_app_achievements_game_over(s_app2);
+            assert(strcmp(s_app2->achievements_status, "Signed in.") == 0);
+            player_app_achievements_block_launch(s_app2, "Achievements don't work in this game yet.");
+            snprintf(s_app2->achievements_status, sizeof(s_app2->achievements_status), "Signed out.");
+            player_app_achievements_game_over(s_app2);
+            assert(strcmp(s_app2->achievements_status, "Signed out.") == 0);
+
             /* The User-Agent's system part: this host's name and version, printable ASCII
                with no parentheses, and refused, empty, when it does not fit. */
             char os_text[96];

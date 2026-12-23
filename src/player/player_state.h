@@ -1366,6 +1366,9 @@ struct PlayerApp {
     bool achievements_preview;
     char achievements_account[64];
     char achievements_status[192];
+    /* Why the current launch earns nothing, while achievements_status says it (one of
+       player_launch_achievements_block's static texts), or NULL. */
+    const char *achievements_launch_block;
     /* A bounded, memory-only preview for the currently identified game's page: the unlocked
        first, then the locked (nk_ach_copy_achievement_list), and the set's progress. */
     bool achievements_list_loaded;
@@ -3966,6 +3969,11 @@ void player_app_close_achievements_sign_in(PlayerApp *app);
  * player_launch_achievements_block for the launch about to start. */
 const char *player_app_achievements_block(const PlayerApp *app, int game_index);
 const char *player_launch_achievements_block(const PlayerLaunchWork *work);
+/* The status line says `reason`, which player_launch_achievements_block gave for the signed-in
+ * user's launch, until that game is over: Settings shows the same line with no game in sight
+ * (#5729). player_app_achievements_game_over takes it back, and leaves any later status alone. */
+void player_app_achievements_block_launch(PlayerApp *app, const char *reason);
+void player_app_achievements_game_over(PlayerApp *app);
 /* Whether the reason is the game itself (#5659), so nothing the user does would load a set. */
 bool player_app_achievements_unsupported(const PlayerApp *app, int game_index);
 /* What Discord shows now: the running game's title, play mode and start time. False when no
