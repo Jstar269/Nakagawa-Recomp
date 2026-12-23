@@ -5974,6 +5974,7 @@ static void player_removal_file(uint64_t bytes, uint32_t walks, bool every_name,
     /* Another name keeps the file (the user's own disc image, another game's
        build): deleting these folders frees nothing of it. */
     if (!every_name) return;
+    if (walks == 1u << PLAYER_REMOVAL_IMPORT_WALK) plan->imported_bytes += bytes;
     for (size_t i = 0; i < plan->path_count; ++i) {
         if ((walks & (1u << i)) &&
             (!owner || player_removal_rank(&plan->paths[i]) > player_removal_rank(owner)))
@@ -5982,12 +5983,42 @@ static void player_removal_file(uint64_t bytes, uint32_t walks, bool every_name,
     if (owner) owner->bytes += bytes;
 }
 
-_Static_assert(PLAYER_REMOVAL_PATH_CAP <= 32, "a tally walk is one bit of a 32-bit mask");
+_Static_assert(PLAYER_REMOVAL_PATH_CAP <= PLAYER_REMOVAL_IMPORT_WALK,
+               "the imported disc copies have a tally walk of their own");
+
+/* Adds one imported disc copy to the tally from the listing of its folder: a walk of the file
+   alone has no identity, so its hard links would each count as a file. */
+typedef struct {
+    NkTreeTally *tally;
+    const char *name;
+} PlayerRemovalImport;
+
+static bool player_removal_import_entry(const NkDirSizedEntry *entry, void *ctx) {
+    PlayerRemovalImport *import = (PlayerRemovalImport *)ctx;
+    NkTreeTally *tally = import->tally;
+    if (entry->kind != NK_DIR_ENTRY_FILE ||
+        nk_platform_compare_file_names(entry->name, import->name) != 0) return true;
+    NkTreeName *names = (NkTreeName *)realloc(tally->names, (tally->count + 1u) * sizeof(*names));
+    if (!names) return false;
+    tally->names = names;
+    tally->capacity = tally->count + 1u;
+    names[tally->count++] = (NkTreeName){entry->volume, entry->id_high, entry->id_low, entry->bytes,
+                                         entry->links, PLAYER_REMOVAL_IMPORT_WALK};
+    return false;
+}
+
+static bool player_removal_import_skipped(const char *name, void *ctx) {
+    (void)name;
+    (void)ctx;
+    return true;
+}
 
 /* What deleting each folder frees (#4557). The build shares a package's files with
    its cache entry by hard link, and the copied disc files hold the disc image as a
    hard link of the user's own, so each file counts once, and only when every name
-   it has is in the plan. A folder that cannot be read counts nothing. */
+   it has is in the plan. A folder that cannot be read counts nothing. An imported
+   disc copy always goes, so it has its own size unless a folder of the plan holds
+   the same file. */
 static void player_removal_measure(PlayerRemovalPlan *plan) {
     NkTreeTally tally;
     memset(&tally, 0, sizeof(tally));
@@ -5997,6 +6028,17 @@ static void player_removal_measure(PlayerRemovalPlan *plan) {
         (void)nk_platform_tree_tally(&tally, entry->path,
                                      entry->keep_child[0] ? entry->keep_child : NULL,
                                      (uint32_t)i);
+    }
+    for (size_t i = 0; i < sizeof(plan->imported_discs) / sizeof(plan->imported_discs[0]); ++i) {
+        char folder[NK_MAX_PATH];
+        const char *path = plan->imported_discs[i];
+        const char *name = path + strlen(path);
+        while (name > path && name[-1] != '/' && name[-1] != '\\') name--;
+        PlayerRemovalImport import = {&tally, name};
+        if (*name && player_path_parent_folder(path, folder, sizeof(folder))) {
+            (void)nk_platform_list_dir_sized(folder, player_removal_import_entry,
+                                             player_removal_import_skipped, &import);
+        }
     }
     nk_platform_tree_tally_files(&tally, player_removal_file, plan);
     nk_platform_tree_tally_free(&tally);
@@ -6054,6 +6096,7 @@ bool player_app_plan_game_removal(const PlayerApp *app, int game_index,
     for (int i = 0; i < app->game_count; i++) {
         if (i != game_index && strcmp(app->games[i].disc_id, disc) == 0) {
             plan->files_shared = true;
+            player_removal_measure(plan);
             return true;
         }
     }
@@ -6971,6 +7014,7 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"SAVES_BACKUP_FAILED", "Not backed up"},
     {"SAVES_PICKER_FAILED", "Picker not shown"},
     {"DISC_PICKER_FAILED", "Picker not shown"},
+    {"FONT_PICKER_FAILED", "Picker not shown"},
     {"SAVES_RESTORE_FAILED", "Not restored"},
     {"TEXTURE_PACK_PICKER_FAILED", "Picker not shown"},
     {"ANDROID_APK_PICKER_FAILED", "Picker not shown"},
@@ -15591,7 +15635,8 @@ bool player_app_pick_accept(PlayerApp *app, PlayerPickKind kind, unsigned serial
 
 void player_app_pick_dropped(PlayerApp *app, PlayerPickKind kind, const char *why) {
     const char *name = kind == PLAYER_PICK_APK ? "APK file"
-                       : kind == PLAYER_PICK_ANDROID_FILE ? "exported file" : "disc";
+                       : kind == PLAYER_PICK_ANDROID_FILE ? "exported file"
+                       : kind == PLAYER_PICK_FONTS ? "font" : "disc";
     fprintf(stderr, "[PLAYER] PICK_DROPPED: a late %s picker reply was not used (%s).\n", name,
             why);
     if (app) player_dev_log_add(app, "picker", "a late %s picker reply was not used (%s)", name, why);
@@ -15603,6 +15648,16 @@ void player_app_disc_picker_failed(PlayerApp *app, const char *reason) {
     fprintf(stderr, "[PLAYER] DISC_PICKER_FAILED: the file picker could not open: %s\n", why);
     player_app_set_error_with_details(app, "DISC_PICKER_FAILED", NK_UI_STR(DISC_PICKER_FAILED_TITLE),
                                       NK_UI_STR(DISC_PICKER_FAILED_BODY), why, "Back",
+                                      app->active_view == VIEW_ERROR ? VIEW_LIBRARY
+                                                                     : app->active_view);
+}
+
+void player_app_font_picker_failed(PlayerApp *app, const char *reason) {
+    if (!app) return;
+    const char *why = reason && reason[0] ? reason : "The system gave no reason.";
+    fprintf(stderr, "[PLAYER] FONT_PICKER_FAILED: the file picker could not open: %s\n", why);
+    player_app_set_error_with_details(app, "FONT_PICKER_FAILED", NK_UI_STR(FONT_PICKER_FAILED_TITLE),
+                                      NK_UI_STR(FONT_PICKER_FAILED_BODY), why, "Back",
                                       app->active_view == VIEW_ERROR ? VIEW_LIBRARY
                                                                      : app->active_view);
 }

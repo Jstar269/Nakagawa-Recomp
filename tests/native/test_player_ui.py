@@ -4419,6 +4419,66 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("DISC_PICKER_FAILED: the file picker could not open: No portal is available",
                       str(run["stderr"]))
 
+    CHOOSE_FONT_FILES = ("WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100")
+
+    def test_a_font_picker_that_cannot_open_shows_a_card(self) -> None:
+        """#5398: a font picker that cannot open shows a card, as the disc picker's does, with
+        SDL's reason in the log and the details. Its Back returns to the PSP fonts page, and the
+        next choice is taken. Failing before: the reason went to the console only and the page
+        stayed as it was, so Choose font files seemed to do nothing."""
+        documents = "content://com.example/document/primary%3AFonts%2Fltn0.pgf"
+        run = self.run_player(
+            "psp-fonts", (*self.CHOOSE_FONT_FILES, "PICK_FAIL=No portal is available",
+                          "WAIT_VIEW=error,5000", "WAIT_MS=100", "KEY_RETURN",
+                          "WAIT_VIEW=psp_fonts,5000", *self.CHOOSE_FONT_FILES,
+                          f"PICK_FILES={documents}", "WAIT_MS=1000"))
+        stdout, stderr = str(run["stdout"]), str(run["stderr"])
+        self.assertEqual([view for view, _ in self.screens(run)],
+                         ["psp_fonts", "error", "psp_fonts"], stdout)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertIn("FONT_PICKER_FAILED", [frame["error"] for frame in frames], stdout)
+        self.assertIn("FONT_PICKER_FAILED: the file picker could not open: No portal is available",
+                      stderr)
+        self.assertIn("FONT_NOT_IMPORTED: ltn0.pgf", stderr, "the second choice was taken")
+        self.assertNotIn("PICK_DROPPED", stderr)
+
+    def test_a_late_font_picker_reply_is_dropped_after_the_player_moved_on(self) -> None:
+        """#5398: a font picker's reply that comes once its page was left opens no card and
+        imports nothing; the log names it. Failing before: the reply carried no request, so a
+        choice made for a page that was gone was still imported."""
+        for reply in ("PICK_FAIL=No portal is available",
+                      "PICK_FILES=content://com.example/document/primary%3AFonts%2Fltn0.pgf"):
+            with self.subTest(reply=reply.split("=")[0]):
+                run = self.run_player(
+                    "psp-fonts", (*self.CHOOSE_FONT_FILES, "KEY_ESCAPE",
+                                  "WAIT_VIEW=settings,5000", reply, "WAIT_MS=500"))
+                stdout, stderr = str(run["stdout"]), str(run["stderr"])
+                self.assertIn("[PLAYER_UI_TEST] pick_file answered", stdout)
+                self.assertEqual(self.screens(run)[-1][0], "settings", stdout)
+                self.assertIn("PICK_DROPPED: a late font picker reply was not used", stderr)
+                self.assertNotIn("FONT_PICKER_FAILED", stderr)
+                self.assertNotIn("FONT_NOT_IMPORTED", stderr)
+
+    def test_android_font_note_picker_answers_on_the_page_it_opens(self) -> None:
+        """#5398: a game page's Choose font files (a device that is not a PC) opens the PSP fonts
+        page and its picker in one step, so the request belongs to that page: a failure shows
+        there, and Back returns to it."""
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            session = Path(tmp) / "session.txt"
+            session.write_bytes(b"")
+            run = self.run_player(
+                "ready", ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=500", "WAIT_LAID_OUT=5000",
+                          "KEY_DOWN", "WAIT_MS=200", "KEY_DOWN", "WAIT_MS=200", "KEY_RETURN",
+                          "WAIT_VIEW=psp_fonts,5000",
+                          "WAIT_MS=200", "PICK_FAIL=No portal is available",
+                          "WAIT_VIEW=error,5000", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"),
+                wait_background=True, timeout=120.0, post_build_ready=True,
+                env_extra={"NK_UI_TEST_ANDROID_TITLE": "1", "NK_UI_TEST_GAME_EVENTS": str(session)})
+        self.assertIn("FONT_PICKER_FAILED: the file picker could not open", str(run["stderr"]))
+        self.assertEqual([view for view, _ in self.screens(run)][-3:],
+                         ["psp_fonts", "error", "psp_fonts"], run["stdout"])
+
     def test_a_font_pick_of_several_documents_reaches_the_import_whole(self) -> None:
         """#4031: Android's picker answers Choose font files with several content://
         documents, and the launcher imported only the first. The regression build answers

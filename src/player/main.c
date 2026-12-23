@@ -584,7 +584,6 @@ static void content_import_poll(PlayerApp *app) {
 /* SDL dialogs may call back off the main thread. Transfer a whole picked
  * path, including encoded URIs longer than any local pathname. */
 static void *s_disc_pick;
-static void *s_font_pick;
 static char s_pick_allocation_failed;
 
 /* The disc picker's reply with the number of the request it answers (player_app_pick_begin),
@@ -728,29 +727,78 @@ static void trigger_file_picker(SDL_Window *window, PlayerApp *app, unsigned ser
 
 /* On a desktop a picked PGF identifies the folder; a provider pick is a set
  * of documents, every one of which is imported (#4031). The whole list is
- * queued, as one PlayerFontPick. */
+ * queued, as one PlayerFontPick, beside the reply that says which request it
+ * answers (NULL when memory ran out for it). */
+static PlayerPickReply s_font_reply;
+static PlayerFontPick *s_font_pick;
+static SDL_SpinLock s_font_reply_lock;
+
 static void on_font_files_dialog_callback(void *userdata, const char *const *filelist, int filter) {
-    (void)userdata;
+    const unsigned serial = (unsigned)(uintptr_t)userdata;
+    PlayerPickReplyState state = PLAYER_PICK_REPLY_PICKED;
+    const char *reason = NULL;
+    PlayerFontPick *pick = NULL;
     (void)filter;
     if (!filelist) {
-        fprintf(stderr, "[PLAYER] The font picker could not open: %s\n", SDL_GetError());
-    } else if (filelist[0]) {
-        PlayerFontPick *pick = player_font_pick_from_list(filelist);
-        void *old = SDL_SetAtomicPointer(&s_font_pick, pick ? (void *)pick
-                                                            : (void *)&s_pick_allocation_failed);
-        if (old != &s_pick_allocation_failed) player_font_pick_free((PlayerFontPick *)old);
+        state = PLAYER_PICK_REPLY_FAILED;
+        reason = SDL_GetError();
+    } else if (!filelist[0]) {
+        state = PLAYER_PICK_REPLY_CANCELLED;
+    } else {
+        pick = player_font_pick_from_list(filelist);
+    }
+    SDL_LockSpinlock(&s_font_reply_lock);
+    const bool kept = player_pick_reply_put(&s_font_reply, serial, state, reason);
+    if (kept) {
+        PlayerFontPick *old = s_font_pick;
+        s_font_pick = pick;
+        pick = old;
+    }
+    SDL_UnlockSpinlock(&s_font_reply_lock);
+    player_font_pick_free(pick);
+    if (!kept) {
+        fprintf(stderr, "[PLAYER] PICK_DROPPED: a late font picker reply was not used (a newer "
+                        "request replaced it).\n");
     }
 }
 
-static void player_take_font_pick(PlayerApp *app) {
+static unsigned player_begin_font_pick(PlayerApp *app, const PlayerUiNk *ui) {
+    unsigned serial = player_app_pick_begin(app, PLAYER_PICK_FONTS, player_ui_nk_nav_serial(ui));
+    SDL_LockSpinlock(&s_font_reply_lock);
+    const bool older = player_pick_reply_begin(&s_font_reply, serial);
+    PlayerFontPick *pick = s_font_pick;
+    s_font_pick = NULL;
+    SDL_UnlockSpinlock(&s_font_reply_lock);
+    player_font_pick_free(pick);
+    if (older) player_app_pick_dropped(app, PLAYER_PICK_FONTS, "a newer request replaced it");
+    return serial;
+}
+
+static void player_take_font_pick(PlayerApp *app, unsigned nav_serial) {
     if (s_content_import) return;
-    void *taken = SDL_SetAtomicPointer(&s_font_pick, NULL);
-    if (!taken) return;
-    if (taken == &s_pick_allocation_failed) {
+    char reason[sizeof(s_font_reply.error)];
+    unsigned serial = 0u;
+    SDL_LockSpinlock(&s_font_reply_lock);
+    const PlayerPickReplyState state = player_pick_reply_take(&s_font_reply, &serial, reason,
+                                                              sizeof(reason));
+    PlayerFontPick *pick = s_font_pick;
+    s_font_pick = NULL;
+    SDL_UnlockSpinlock(&s_font_reply_lock);
+    if (state == PLAYER_PICK_REPLY_NONE) return;
+    /* Only the answer to the latest request, while the screen that asked is showing. */
+    if (!player_app_pick_accept(app, PLAYER_PICK_FONTS, serial, nav_serial)) {
+        player_font_pick_free(pick);
+        return;
+    }
+    if (state == PLAYER_PICK_REPLY_FAILED) {
+        player_app_font_picker_failed(app, reason);
+        return;
+    }
+    if (state != PLAYER_PICK_REPLY_PICKED) return;
+    if (!pick) {
         content_import_refused(app, true, "Out of memory retaining the picked fonts.");
         return;
     }
-    PlayerFontPick *pick = (PlayerFontPick *)taken;
     char folder[NK_MAX_PATH];
     if (player_stage_is_content_uri(pick->paths[0])) {
         content_import_start(app, NULL, pick);
@@ -765,9 +813,9 @@ static void player_take_font_pick(PlayerApp *app) {
     player_font_pick_free(pick);
 }
 
-static void trigger_font_folder_picker(SDL_Window *window, PlayerApp *app) {
+static void trigger_font_folder_picker(SDL_Window *window, PlayerApp *app, unsigned serial) {
     player_host_show_picker(PLAYER_HOST_PICK_FONTS, window, player_picker_start(app),
-                            on_font_files_dialog_callback, app);
+                            on_font_files_dialog_callback, (void *)(uintptr_t)serial);
 }
 
 /* A folder picker's answer: SDL may call the picker's callback on another thread, so
@@ -9845,12 +9893,19 @@ static void player_frame_requests(PlayerRun *run) {
     if (app->request_font_folder_picker) {
         if (!player_ui_test_active(&run->ui_test)) {
             app->request_font_folder_picker = false;
-            trigger_font_folder_picker(run->window, app);
-        } else if (player_ui_test_answer_picker(on_font_files_dialog_callback, app)) {
-            app->request_font_folder_picker = false;
+            trigger_font_folder_picker(run->window, app, player_begin_font_pick(app, run->next_ui));
+        } else {
+            /* As the disc picker's, above. */
+            static unsigned s_test_font_serial;
+            if (!s_test_font_serial) s_test_font_serial = player_begin_font_pick(app, run->next_ui);
+            if (player_ui_test_answer_picker(on_font_files_dialog_callback,
+                                             (void *)(uintptr_t)s_test_font_serial)) {
+                app->request_font_folder_picker = false;
+                s_test_font_serial = 0u;
+            }
         }
     }
-    player_take_font_pick(app);
+    player_take_font_pick(app, player_ui_nk_nav_serial(run->next_ui));
     if (app->request_cheat_db_picker) {
         if (!player_ui_test_active(&run->ui_test)) {
             app->request_cheat_db_picker = false;

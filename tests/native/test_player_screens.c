@@ -12814,6 +12814,52 @@ static void test_error_details_fit_the_minimum_window(void) {
     nk_ui_destroy(ui);
 }
 
+/* #5525: the bar's Back says Back on every error card. Esc and B go back from a card that
+   returns to the library and from one raised on a game's page, whose button says Back; the
+   button keeps the card's own words. Failing before: the bar always said Back to library, and
+   from a game's page it opened that page. */
+static void test_error_bar_says_back(void) {
+    static char dump[CASE_DUMP_CAP];
+    /* How often the card's button and bar together draw each text. */
+    static const struct { const char *recovery; int back, back_to_library; } cards[] = {
+        {"Back to library", 1, 1},      /* returns to the library */
+        {"Back", 2, 0},                 /* returns to the game's page */
+        {"Choose another disc", 1, 0}
+    };
+    NkUiConfig config;
+    NkUiTextBackend text = screen_test_text_backend();
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    for (size_t i = 0u; i < sizeof(cards) / sizeof(cards[0]); ++i) {
+        NkUi *ui = screen_ui_create(&config);
+        PlayerUiErrorModel error;
+        CHECK(ui != NULL, "create a UI for an error card's prompt bar");
+        if (ui == NULL) return;
+        set_test_viewport(ui, 1280, 800);
+        memset(&error, 0, sizeof(error));
+        error.badge = "File not added";
+        error.title = "Exported file not added";
+        error.message = "This is not a synthetic exported file.";
+        error.recovery_label = cards[i].recovery;
+        error.logical_width = 1280.0f;
+        error.logical_height = 800.0f;
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_error(ui, &error);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        int back = 0, back_to_library = 0;
+        for (const char *at = dump; (at = strstr(at, "\"BACK\"")) != NULL; ++at) ++back;
+        for (const char *at = dump; (at = strstr(at, "\"BACK TO LIBRARY\"")) != NULL; ++at) {
+            ++back_to_library;
+        }
+        CHECK(back == cards[i].back, "the bar says Back");
+        CHECK(back_to_library == cards[i].back_to_library,
+              "only the button of a card that returns to the library names it");
+        nk_ui_destroy(ui);
+    }
+}
+
 /* Whether a text run holding `needle` is drawn whole in the window: unclipped, inside it. */
 static bool draw_shows_in_full(const NkUiDrawList *draw, const char *needle, int width,
                                int height) {
@@ -16605,7 +16651,7 @@ static void test_title_wont_boot_warning(void) {
         {PLAYER_UI_TIER_WONT_BOOT, true, PLAYER_UI_PACKAGE_MISSING, NK_RUNTIME_PACKAGE_INCOMPATIBLE,
          false, true, true, "a Won't boot game offered for a rebuild has the warning"},
         {PLAYER_UI_TIER_WONT_BOOT, true, PLAYER_UI_PACKAGE_MISSING, NK_RUNTIME_PACKAGE_MISSING, true,
-         true, true, "a Won't boot game whose build waits for files has the warning"},
+         true, false, "a Won't boot game whose build button is disabled has no build warning (#5511)"},
         {PLAYER_UI_TIER_WONT_BOOT, true, PLAYER_UI_PACKAGE_MISSING, NK_RUNTIME_PACKAGE_MISSING, false,
          false, false, "a device that cannot build has no build warning"},
         {PLAYER_UI_TIER_WONT_BOOT, true, PLAYER_UI_PACKAGE_BUILDING, NK_RUNTIME_PACKAGE_MISSING, true,
@@ -16668,7 +16714,7 @@ static void test_title_wont_boot_warning(void) {
             }
             if (cases[i].warned) {
                 CHECK(button != NULL && first != NULL &&
-                          (cases[i].blocked || first->bounds[0] == button->bounds[0]) &&
+                          first->bounds[0] == button->bounds[0] &&
                           last->bounds[3] <= button->bounds[1] &&
                           button->bounds[1] - last->bounds[3] <= 32,
                       "the warning sits right above the build button, on its left edge");
@@ -17168,6 +17214,7 @@ static void test_remove_from_library(void) {
           "a game with nothing listed says so and keeps the disc-image warning");
     remove.imported_discs[0] = "first.iso";
     remove.imported_discs[1] = "second.iso";
+    remove.imported_bytes = 700u * 1024u * 1024u;
     remove.item_count = sizeof(items) / sizeof(items[0]);
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_remove(ui, &remove);
@@ -17177,6 +17224,8 @@ static void test_remove_from_library(void) {
               strstr(dump, "Imported disc copy to delete: second.iso") != NULL &&
               dump_says(dump, disc_warning),
           "each imported disc copy Remove deletes is named, beside the disc-image warning");
+    /* #5412. Failing before: the total stayed the built files' alone. */
+    CHECK(strstr(dump, "FREES 743.5 MB") != NULL, "the total counts the imported disc copies");
     CHECK(strstr(dump, "Built package") != NULL && strstr(dump, "3.0 MB") != NULL &&
               strstr(dump, "Build cache") != NULL && strstr(dump, "512.0 KB") != NULL,
           "the built files and their sizes still show beside the imported disc copies");
@@ -22019,6 +22068,7 @@ int main(int argc, char **argv) {
     test_screen_actions();
     test_refresh_advice_classifier();
     test_error_details_fit_the_minimum_window();
+    test_error_bar_says_back();
     test_error_card_keeps_a_long_reason();
     test_error_card_sentence_keeps_a_long_path();
     test_error_card_details_take_the_room();

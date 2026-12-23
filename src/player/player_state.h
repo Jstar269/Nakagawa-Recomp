@@ -775,6 +775,7 @@ typedef enum {
     PLAYER_PICK_DISC = 0,      /* Add disc, Choose another disc, the wizard's Choose */
     PLAYER_PICK_APK,           /* Build for Android > Choose APK */
     PLAYER_PICK_ANDROID_FILE,  /* an Android game's page > Choose exported file (#4212) */
+    PLAYER_PICK_FONTS,         /* Choose font files (#5398) */
     PLAYER_PICK_KIND_COUNT
 } PlayerPickKind;
 
@@ -1836,8 +1837,10 @@ typedef enum {
 } PlayerRemovalKind;
 
 /* The fixed paths (eleven folders and the import record, twelve at most) and the
-   title's enhanced builds, one folder per variant left in packages/. */
-#define PLAYER_REMOVAL_PATH_CAP 32
+   title's enhanced builds, one folder per variant left in packages/. Each is one
+   walk of the size tally, which has 32; the last is the imported disc copies'. */
+#define PLAYER_REMOVAL_PATH_CAP 31
+#define PLAYER_REMOVAL_IMPORT_WALK 31u
 
 typedef struct {
     char path[NK_MAX_PATH];
@@ -1861,6 +1864,9 @@ typedef struct {
     bool has_disc_copy;
     uint64_t disc_copy_bytes;
     char imported_discs[2][NK_MAX_PATH];
+    /* What deleting them frees beside the folders above: a copy that is a hard link of a
+       file in one of those counts there. */
+    uint64_t imported_bytes;
     /* Another image in the library has this disc ID (a retail disc beside its
        fan translation) and uses the same folders and saves, so only the
        record goes and paths stays empty. */
@@ -3350,6 +3356,8 @@ void player_app_pick_dropped(PlayerApp *app, PlayerPickKind kind, const char *wh
 /* The disc picker could not open (#5055): a card says so, with `reason` (SDL's error, or empty)
    in its details, and returns to the screen that asked. */
 void player_app_disc_picker_failed(PlayerApp *app, const char *reason);
+/* The same for the font picker (#5398). */
+void player_app_font_picker_failed(PlayerApp *app, const char *reason);
 /* A request began: whatever an older one left is dropped, and only `serial` may answer. True when
    a held reply was dropped by it (the caller reports that with player_app_pick_dropped). */
 bool player_pick_reply_begin(PlayerPickReply *reply, unsigned serial);

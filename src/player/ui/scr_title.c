@@ -944,8 +944,9 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                 theme->accent_dark);
             }
             /* Rated as not starting (#5355): building stays possible, so the page says right
-               above the build button that the game may not start up yet. */
-            if (model->recorded_no_start &&
+               above the build button that the game may not start up yet. Not while that button
+               is disabled: the game cannot be built then (#5511). */
+            if (model->recorded_no_start && title->primary_action_enabled &&
                 title->package_state == PLAYER_UI_PACKAGE_MISSING && !model->build_unavailable) {
                 nk_ui_text_role(ui, TITLE_ID_WONT_BOOT_BUILD, NK_UI_STR(TITLE_WONT_BOOT_BUILD),
                                 NK_UI_TYPE_BODY_S, theme->warning);

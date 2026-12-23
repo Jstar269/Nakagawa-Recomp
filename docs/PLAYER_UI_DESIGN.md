@@ -559,7 +559,8 @@ refused to present does not use it up.
 
 A game whose recorded rating is WON'T BOOT that can be built on this device has one sentence in `BODY_S` `warning`
 right above the action row: "You can build this game, but it may not start up yet." A game nobody has rated, an
-untested one included, has no such line. Building stays possible (#5355).
+untested one included, has no such line, and neither has a page whose build button is disabled (#5511). Building
+stays possible (#5355).
 
 One action row on the column's left edge has 52 px buttons (the primary action, PLAY when
 the package is ready, STARTING… while the launch starts, STOP GAME while a game runs, PLAY MODE beside it
@@ -622,7 +623,8 @@ an installed build never asks, and no setting turns the question off. Prompt bar
 A flow card, 640 px wide, opened over the title page. Cancel has the first focus, and Back closes it, as Cancel
 does. The eyebrow is REMOVE FROM LIBRARY with a `warning` triangle, then "Remove *title*?" in `TITLE`. A box lists
 what Nakagawa built for the game, each item with its size: the built package, the build cache (packages and
-bring-up), and the disc files Nakagawa copied. A `warning` FREES line gives the total. A `ready` line says the disc
+bring-up), and the disc files Nakagawa copied. A `warning` FREES line gives the total, an imported disc copy that
+goes with the game included (#5412). A `ready` line says the disc
 image on the user's PC is not touched. The game's saves are the copied disc's Memory Stick folder and its
 per-user save folder. They get their own box, unticked every time the dialog opens; under it, "Your saves stay." in
 `muted`, or in `error` once the box is ticked, "Your saves for this game will be deleted too. A backup of them is
@@ -1283,7 +1285,7 @@ Drawn by the runtime over the frozen game frame under the `scrim` while the game
    (`nk_ui_text_break`), as in Details.
 5. Details (`DATA`, `muted`, wrapped in a ground-filled box): paths, the boundary, the log file.
 6. Buttons: the recovery action first and primary (default "Back to library"), then a retry when the failure can
-   be retried, then COPY DETAILS.
+   be retried, then COPY DETAILS. The prompt bar says SELECT and BACK.
 7. A reportable game-stop error with a disc ID adds REPORT THIS GAME and SEE EXISTING REPORTS. When the stop maps
    to a known issue, the row also says "This is a known issue (#N)." and offers VIEW ISSUE #N ON GITHUB.
    COPY DETAILS writes text to the clipboard; review it before sharing because it can still show local paths
