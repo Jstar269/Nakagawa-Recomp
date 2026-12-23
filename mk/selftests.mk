@@ -1953,7 +1953,10 @@ gpu-coherence-twin-mutants: $(GPU_COHERENCE_BIN)
 # fail with "movie frame not found". A second build, NK_MOVIE_MUTANT_COPY_HASH in ge.c, judges a copy of a
 # picture by the word-wise FNV fold instead of comparing bytes: movie-texture's alpha-bit cell (two pixels
 # that differ only in their top bit) must then fail with "a copy that differs from the picture was found
-# (two alpha bits)". Exit 77 (no Vulkan device) prints a SKIP line and fails the target with status 77.
+# (two alpha bits)". Two more builds of ge.c must fail movie-forms: NK_MOVIE_MUTANT_NO_STRIPS, where every
+# strip is a picture of its own (seventeen strips evict their first), and NK_MOVIE_MUTANT_ONE_COLOUR, where a
+# black picture is found in any black texture. Exit 77 (no Vulkan device) prints a SKIP line and fails the
+# target with status 77.
 gpu-coherence-selftest-movie-mutant: shader-verify $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
 	@bin=$(BUILD_DIR)/gpu_coherence_movie_mutant.exe; kill="FAIL movie frame not found"; \
@@ -1968,18 +1971,22 @@ gpu-coherence-selftest-movie-mutant: shader-verify $(RT_GE_O)
 		if ! grep -Fq "$$kill" $$bin.$$c.log; then cat $$bin.$$c.log; echo "movie mutant ($$c) failed for another reason" >&2; exit 1; fi; \
 		echo "gpu-coherence-selftest-movie-mutant: $$c killed ($$kill)"; \
 	done; \
-	bin=$(BUILD_DIR)/gpu_coherence_movie_copy_mutant.exe; kill="a copy that differs from the picture was found (two alpha bits)"; \
-	geobj=$(BUILD_DIR)/ge_movie_copy_mutant.o; \
-	$(CC) $(GE_CFLAGS) -DNK_MOVIE_MUTANT_COPY_HASH -c src/rt/ge.c -o $$geobj || exit 1; \
+	for m in "COPY_HASH movie-texture a copy that differs from the picture was found (two alpha bits)" \
+		"NO_STRIPS movie-forms seventeen strips, drawn whole: present" \
+		"ONE_COLOUR movie-forms a black background beside a black picture: present"; do \
+	macro=$${m%% *}; rest=$${m#* }; c=$${rest%% *}; kill=$${rest#* }; \
+	bin=$(BUILD_DIR)/gpu_coherence_movie_$$macro.exe; geobj=$(BUILD_DIR)/ge_movie_$$macro.o; \
+	$(CC) $(GE_CFLAGS) -DNK_MOVIE_MUTANT_$$macro -c src/rt/ge.c -o $$geobj || exit 1; \
 	$(CC) $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -ffunction-sections -fdata-sections \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(LDFLAGS) $(LD_GC_SECTIONS) -o $$bin \
 		tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c $$geobj src/rt/flight_recorder.c src/rt/perf.c \
 		$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS) || exit 1; \
-	$$bin --case movie-texture > $$bin.log 2>&1; result=$$?; \
-	if test $$result -eq 77; then echo "movie copy mutant: SKIP (no Vulkan device)"; exit 77; fi; \
-	if test $$result -eq 0; then cat $$bin.log; echo "movie copy mutant unexpectedly passed" >&2; exit 1; fi; \
-	if ! grep -Fq "$$kill" $$bin.log; then cat $$bin.log; echo "movie copy mutant failed for another reason" >&2; exit 1; fi; \
-	echo "gpu-coherence-selftest-movie-mutant: copy-by-hash killed ($$kill)"
+	$$bin --case $$c > $$bin.log 2>&1; result=$$?; \
+	if test $$result -eq 77; then echo "movie mutant $$macro: SKIP (no Vulkan device)"; exit 77; fi; \
+	if test $$result -eq 0; then cat $$bin.log; echo "movie mutant $$macro unexpectedly passed" >&2; exit 1; fi; \
+	if ! grep -Fq "$$kill" $$bin.log; then cat $$bin.log; echo "movie mutant $$macro failed for another reason" >&2; exit 1; fi; \
+	echo "gpu-coherence-selftest-movie-mutant: $$macro killed ($$kill)"; \
+	done
 
 # vram-view-identity-selftest — the sources and decode the pause menu's VRAM viewer runs
 # (ge_vram_view_sources, ge_vram_view_decode, with gui.c's arguments) name the expected surfaces and

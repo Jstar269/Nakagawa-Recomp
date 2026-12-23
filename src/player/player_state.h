@@ -412,6 +412,10 @@ typedef enum {
                                   GE rebuilds small 1:1 text sprites at the render scale. Guest-visible;
                                   off in a fresh file and in every preset. Appended; the line carries
                                   glyphs=on after peak, before texpack, in either tier, only when on */
+    PLAYER_PART_MOVIE,         /* the movie upscaler (#2111, section 2.2): 0 off, 1 FSR 1, 2 Anime4K. Host
+                                  presentation only; off in a fresh file and in every preset. It reaches
+                                  the runtime as SR_MOVIE_UPSCALE (NkRuntimeConfig.movie_upscale), not in
+                                  the SR_ACE line */
     PLAYER_PART_COUNT
 } PlayerEnhancedPart;
 
@@ -2788,9 +2792,13 @@ bool player_play_launch_line(const PlayerPlayResolved *play, char *out, size_t c
  * SR_PRESENT_UPSCALE): NK_PRESENT_UPSCALE_FSR1 for Enhanced or Ace with the part on, else
  * NK_PRESENT_UPSCALE_OFF. The launcher still exports off for an authentic session (#2122). */
 int player_play_present_upscale(const PlayerPlayResolved *play);
+/* The movie upscaler a resolution asks for (NkRuntimeConfig.movie_upscale, exported as
+ * SR_MOVIE_UPSCALE): the Sharper movies part's NK_MOVIE_UPSCALE_* for Enhanced or Ace, else
+ * NK_MOVIE_UPSCALE_OFF. The launcher still exports off for an authentic session (#2111). */
+int player_play_movie_upscale(const PlayerPlayResolved *play);
 /* A launch's play mode into its runtime configuration: the title's resolution (with Ace's 60 FPS
  * logic when its package is the build, and off for the acceptance checkpoint), its SR_ACE line in
- * ace_spec ("off" when it does not fit) and its present_upscale. *out, when not NULL, receives
+ * ace_spec ("off" when it does not fit), its present_upscale and its movie_upscale. *out, when not NULL, receives
  * the resolution the launch runs with. */
 void player_play_config_session(const PlayerSettings *settings, const char *disc_id,
                                 bool logic_60_package, bool acceptance, NkRuntimeConfig *config,

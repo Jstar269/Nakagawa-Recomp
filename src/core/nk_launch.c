@@ -1661,6 +1661,7 @@ NkResult nk_launch_prepare_session_with_declarations(
     session->config.resolution_scale = 1;
     session->config.present_scaling = NK_PRESENT_SCALING_SHARP;
     session->config.present_upscale = NK_PRESENT_UPSCALE_OFF;
+    session->config.movie_upscale = NK_MOVIE_UPSCALE_OFF;
     session->config.fps_cap = -1;
     session->config.fullscreen = false;
     session->config.vsync = true;
@@ -2804,18 +2805,18 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     envp[env_count++] = env_ge;
     envp[env_count++] = env_scale;
     envp[env_count++] = env_present_scaling;
-    /* The presentation upscaler is set from the chosen mode, never inherited: an authentic session
-       (no enhanced build, Ace Mode off) always runs it off (docs/ENHANCEMENT_CONTRACT.md section
-       10.1); an enhanced or Ace Mode session follows the setting. */
+    /* The presentation and the movie upscaler are set from the chosen mode, never inherited: an
+       authentic session (no enhanced build, Ace Mode off) always runs them off
+       (docs/ENHANCEMENT_CONTRACT.md section 10.1); an enhanced or Ace Mode session follows the settings. */
     {
         const char *ace_line = session->config.ace_spec[0] ? session->config.ace_spec : "off";
         bool authentic = !session->enhancement_package_id[0] && strcmp(ace_line, "off") == 0;
         envp[env_count++] = !authentic && session->config.present_upscale == NK_PRESENT_UPSCALE_FSR1
                                 ? "SR_PRESENT_UPSCALE=fsr1" : "SR_PRESENT_UPSCALE=off";
-        /* The movie upscaler (SR_MOVIE_UPSCALE) has no setting: an authentic session runs it off
-           whatever the environment says, and an enhanced or Ace Mode session keeps the
-           inherited value. */
-        if (authentic) envp[env_count++] = "SR_MOVIE_UPSCALE=off";
+        const int movie = authentic ? NK_MOVIE_UPSCALE_OFF : session->config.movie_upscale;
+        envp[env_count++] = movie == NK_MOVIE_UPSCALE_ANIME4K ? "SR_MOVIE_UPSCALE=anime4k"
+                          : movie == NK_MOVIE_UPSCALE_FSR1    ? "SR_MOVIE_UPSCALE=fsr1"
+                                                              : "SR_MOVIE_UPSCALE=off";
     }
     envp[env_count++] = env_vsync;
     envp[env_count++] = env_fs;

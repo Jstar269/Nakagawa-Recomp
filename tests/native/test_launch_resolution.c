@@ -648,7 +648,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     bool had_upscale;
     char *old_upscale = capture_environment_value("SR_PRESENT_UPSCALE", &had_upscale);
     set_environment_value("SR_PRESENT_UPSCALE", "fsr1");
-    /* Nor an inherited movie upscaler: authentic runs it off, an enhanced session keeps it. */
+    /* Nor an inherited movie upscaler: authentic runs it off, an enhanced session follows the setting. */
     bool had_movie;
     char *old_movie = capture_environment_value("SR_MOVIE_UPSCALE", &had_movie);
     set_environment_value("SR_MOVIE_UPSCALE", "anime4k");
@@ -774,6 +774,8 @@ static void test_no_iso_child_environment(const char *test_executable,
     session.config.resolution_scale = 2;
     session.config.present_scaling = NK_PRESENT_SCALING_INTEGER;
     session.config.present_upscale = NK_PRESENT_UPSCALE_FSR1;  /* the setting; authentic still exports off */
+    assert(session.config.movie_upscale == NK_MOVIE_UPSCALE_OFF);
+    session.config.movie_upscale = NK_MOVIE_UPSCALE_FSR1;      /* likewise */
     session.config.fps_cap = 30;
     session.config.vsync = false;
     session.config.fullscreen = true;
@@ -1169,9 +1171,9 @@ static void test_no_iso_child_environment(const char *test_executable,
     assert(strstr(observed, "SR_ACE=v1;af=8;text=on;readout=off;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off\n") != NULL);
     assert(strstr(observed, "SR_TEX_REPLACE=\n") != NULL);
     assert(strstr(observed, "fixture-pack-folder") == NULL);
-    /* An enhanced session follows the setting, and keeps the inherited movie upscaler. */
+    /* An enhanced session follows the settings, not the parent's anime4k. */
     assert(strstr(observed, "SR_PRESENT_UPSCALE=fsr1\n") != NULL);
-    assert(strstr(observed, "SR_MOVIE_UPSCALE=anime4k\n") != NULL);
+    assert(strstr(observed, "SR_MOVIE_UPSCALE=fsr1\n") != NULL);
     {
         char expected_report[1200];
         snprintf(expected_report, sizeof(expected_report), "SR_ACE_REPORT=%s\n",
@@ -1242,8 +1244,9 @@ static void test_no_iso_child_environment(const char *test_executable,
        are on; with them off it names nothing. */
     snprintf(session.config.cheats_file, sizeof(session.config.cheats_file), "named-cheats.ini");
 
-    /* Either an enhanced build or Ace Mode alone is enough to follow the upscale setting
+    /* Either an enhanced build or Ace Mode alone is enough to follow the upscale settings
        (an enhancement package or Ace, not both): one launch with each. */
+    session.config.movie_upscale = NK_MOVIE_UPSCALE_ANIME4K;
     for (int only = 0; only < 2; only++) {
         if (only == 0) {
             snprintf(session.enhancement_package_id, sizeof(session.enhancement_package_id),
@@ -1265,6 +1268,7 @@ static void test_no_iso_child_environment(const char *test_executable,
         assert(strstr(observed, only == 0 ? "SR_ACE=off\n"
                                           : "SR_ACE=v1;af=8;text=on;readout=off;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off\n") != NULL);
         assert(strstr(observed, "SR_PRESENT_UPSCALE=fsr1\n") != NULL);
+        assert(strstr(observed, "SR_MOVIE_UPSCALE=anime4k\n") != NULL);
         assert(strstr(observed, only == 0 ? "SR_CHEATS=1\n" : "SR_CHEATS=0\n") != NULL);
         assert(strstr(observed, only == 0 ? "SR_CHEATS_FILE=named-cheats.ini\n" : "SR_CHEATS_FILE=\n") != NULL);
         assert(strstr(observed, "poisoned-parent-cheats") == NULL);

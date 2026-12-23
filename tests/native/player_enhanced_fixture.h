@@ -63,6 +63,8 @@ static const EnhancedPartFixture k_enhanced_parts[] = {
     {"Picture shape", "Adaptive", "Sets how wide the extra view gets. Adaptive follows your window."},
     {"Sharp game text", "Off",
      "Sharper game text above 1x. Some soft shapes can get doubled edges. Save pictures show it too."},
+    {"Sharper movies", "Off",
+     "Enlarges movies with Anime4K or FSR 1. Screenshots and save pictures don't change."},
 };
 typedef char player_enhanced_fixture_matches_parts[
     sizeof(k_enhanced_parts) / sizeof(k_enhanced_parts[0]) == PLAYER_PART_COUNT ? 1 : -1];

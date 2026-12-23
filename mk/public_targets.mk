@@ -51,6 +51,7 @@ PUBLIC_TARGETS := \
 	display-smoke-twin-refusal \
 	display-smoke-display-refusal \
 	display-smoke-glyphs \
+	display-smoke-movie \
 	display-smoke-picture-gate \
 	display-smoke-gui \
 	display-smoke-fsr1 \
@@ -254,7 +255,7 @@ PUBLIC_TARGETS := \
 
 PROJECT_LATIN_STYLE_TARGETS := $(foreach i,1 2 3 4 5 6 7 9 10 11 12 13 14 15,project-latin-$(i)-font)
 PROJECT_FONT_SLOT_TARGETS := project-japanese-font project-latin-font project-latin-small-font project-korean-font $(PROJECT_LATIN_STYLE_TARGETS)
-INTERNAL_TARGETS := FORCE compile-inputs project-japanese-font project-latin-font project-latin-small-font project-korean-font project-latin-1-font project-latin-2-font project-latin-3-font project-latin-4-font project-latin-5-font project-latin-6-font project-latin-7-font project-latin-9-font project-latin-10-font project-latin-11-font project-latin-12-font project-latin-13-font project-latin-14-font project-latin-15-font project-fonts player-vulkan-check player-state-test-bin input-settings-test-bin package-builder-test-bin sdl3-check ui-font-selftest vfpu_fuzz_validate_synthetic provenance-record-gap-check native-core-objects-core native-core-objects-player portable-core-sdl3-audit display-smoke-twin-refusal-run display-smoke-twin-refusal-link display-smoke-display-refusal-run display-smoke-display-refusal-link display-smoke-glyphs-run display-smoke-scene-title display-smoke-scene-link
+INTERNAL_TARGETS := FORCE compile-inputs project-japanese-font project-latin-font project-latin-small-font project-korean-font project-latin-1-font project-latin-2-font project-latin-3-font project-latin-4-font project-latin-5-font project-latin-6-font project-latin-7-font project-latin-9-font project-latin-10-font project-latin-11-font project-latin-12-font project-latin-13-font project-latin-14-font project-latin-15-font project-fonts player-vulkan-check player-state-test-bin input-settings-test-bin package-builder-test-bin sdl3-check ui-font-selftest vfpu_fuzz_validate_synthetic provenance-record-gap-check native-core-objects-core native-core-objects-player portable-core-sdl3-audit display-smoke-twin-refusal-run display-smoke-twin-refusal-link display-smoke-display-refusal-run display-smoke-display-refusal-link display-smoke-glyphs-run display-smoke-scene-title display-smoke-scene-link display-smoke-scene-mutant-link
 .PHONY: $(PUBLIC_TARGETS) $(INTERNAL_TARGETS)
 
 HELP_DESCRIPTION_help := list every public Make target and its purpose
@@ -296,6 +297,7 @@ HELP_DESCRIPTION_display-smoke-timing-package := run the display smoke built wit
 HELP_DESCRIPTION_display-smoke-twin-refusal := run the display smoke's runtime with the twin asked for and its allocation refused (part of display-smoke-run)
 HELP_DESCRIPTION_display-smoke-display-refusal := start the display smoke's runtime in a window whose format list never settles: a named stop before the game (part of display-smoke-run)
 HELP_DESCRIPTION_display-smoke-glyphs := run a guest that draws text on the full runtime with sharp game text off and on: only the picture may change (part of display-smoke-run)
+HELP_DESCRIPTION_display-smoke-movie := run a guest that shows movies through the GE on the full runtime with the movie upscaler off and on, and a mutant without the match (needs a Vulkan device)
 HELP_DESCRIPTION_display-smoke-picture-gate := compare display smoke frames with an accepted reference (SKIP, PASS, FAIL)
 HELP_DESCRIPTION_display-smoke-gui := run the display smoke with its GUI
 HELP_DESCRIPTION_display-smoke-anime4k := compare the display smoke with the Anime4K movie upscaler off and on (needs a Vulkan device)

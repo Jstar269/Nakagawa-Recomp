@@ -7790,7 +7790,7 @@ static uint64_t tex_movie_match(uint32_t levels) {
     return 0;
 #else
     SrMoviePicture pic;
-    const uint32_t at = tex_canonical(s_ge->tex_addr);
+    const uint32_t at = sr_movie_address(s_ge->tex_addr);
     if (!sr_movie_find_pixel(at, s_ge->tex_bufw, s_ge->tex_fmt, &pic, NULL, NULL) &&
         !sr_movie_find_copy(at, s_ge->tex_bufw, s_ge->tex_fmt, (uint32_t)s_ge->tex_w, (uint32_t)s_ge->tex_h,
                             &pic))

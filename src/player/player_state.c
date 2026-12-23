@@ -1495,6 +1495,10 @@ static const char *const k_part_shadow_words[] = {"soft", "off"};
 static const char *const k_part_peak_words[] = {"limit", "off"};
 static const char *const k_part_upscale_labels[] = {"FSR 1", "Off"};
 static const char *const k_part_upscale_words[] = {"fsr1", "off"};
+static const int k_part_movie_values[] = {NK_MOVIE_UPSCALE_ANIME4K, NK_MOVIE_UPSCALE_FSR1,
+                                          NK_MOVIE_UPSCALE_OFF};
+static const char *const k_part_movie_labels[] = {"Anime4K", "FSR 1", "Off"};
+static const char *const k_part_movie_words[] = {"anime4k", "fsr1", "off"};
 static const int k_part_texscale_values[] = {2, 3, 4, 5, 6, 0};
 static const char *const k_part_texscale_labels[] = {"2x", "3x", "4x", "5x", "6x", "Off"};
 static const char *const k_part_texscale_words[] = {"2", "3", "4", "5", "6", "off"};
@@ -1624,6 +1628,10 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     {"glyphs", "Sharp game text",
      "Sharper game text above 1x. Some soft shapes can get doubled edges. Save pictures show it too.",
      2, k_part_switch_values, k_part_switch_labels, k_part_switch_words, 0, false},
+    /* Presentation only (contract section 2.2): the window and its recording, never the guest. */
+    {"movie", "Sharper movies",
+     "Enlarges movies with Anime4K or FSR 1. Screenshots and save pictures don't change.",
+     3, k_part_movie_values, k_part_movie_labels, k_part_movie_words, NK_MOVIE_UPSCALE_OFF, false},
 };
 
 const PlayerEnhancedPartInfo *player_enhanced_part(int part) {
@@ -3106,8 +3114,8 @@ void player_app_cycle_present_scaling(PlayerApp *app, int direction) {
    guest timing, section 11.3.10), a texture pack (the title's own, 11.3.4), Soft shadows
    (the title's own declared shadows, 11.3.13), Texture scaling or the Smart 2D filter (both
    reach the guest and stay off by default, 11.3.3), 32-bit depth (it reaches the guest and
-   stays off by default, 11.3.12) or Sharp game text (likewise, 11.3.5): those stay the
-   library's and each game's own (sound covers Clean pitched sound and Unclipped sound, 10.22).
+   stays off by default, 11.3.12), Sharp game text (likewise, 11.3.5) or Sharper movies (its
+   look in games is not yet judged, 2.2): those stay the library's and each game's own (sound covers Clean pitched sound and Unclipped sound, 10.22).
    docs/PLAYER_UI_DESIGN.md lists the same values, and test_graphics_presets checks that every
    other part is -1, so a new part needs a choice. */
 #define PRESET_PART_LIST(X, text, upscale, twin)                                          \
@@ -3115,7 +3123,7 @@ void player_app_cycle_present_scaling(PlayerApp *app, int direction) {
     X(SAS, -1) X(TESS, -1) X(CULL, -1) X(UPSCALE, (upscale)) X(STICK, -1) X(LOAD, -1)    \
     X(TWIN, (twin)) X(SSAA, -1) X(MIPS, -1) X(TEXPACK, -1)                                \
     X(PAD, -1) X(SHADOW, -1) X(PEAK, -1) X(TEXSCALE, -1) X(SMART2D, -1) X(DEPTH, -1)      \
-    X(WIDE_SHAPE, -1) X(GLYPHS, -1)
+    X(WIDE_SHAPE, -1) X(GLYPHS, -1) X(MOVIE, -1)
 #define PRESET_PART_SET(part, value) [PLAYER_PART_##part] = value,
 #define PRESET_PART_ONE(part, value) + 1
 #define PRESET_PARTS(text, upscale, twin) {PRESET_PART_LIST(PRESET_PART_SET, text, upscale, twin)}
@@ -4276,11 +4284,12 @@ bool player_play_launch_line(const PlayerPlayResolved *play, char *out, size_t c
         return false;
     }
     for (int p = 0; p < PLAYER_PART_COUNT; p++) {
-        /* The upscaler travels as SR_PRESENT_UPSCALE (player_play_present_upscale), which the
-           launcher exports for every session; the runtime's SR_ACE line has no such key. Stick,
+        /* The upscalers travel as SR_PRESENT_UPSCALE and SR_MOVIE_UPSCALE (player_play_present_upscale,
+           player_play_movie_upscale), which the launcher exports for every session; the runtime's
+           SR_ACE line has no such key. Stick,
            load, depth, ssaa, peak, glyphs, texpack, pad, shadow, texscale, smart2d and cull come
            last, in the Ace line's own order (src/rt/ace.c), whatever the enum's. */
-        if (p == PLAYER_PART_UPSCALE || p == PLAYER_PART_STICK || p == PLAYER_PART_LOAD ||
+        if (p == PLAYER_PART_UPSCALE || p == PLAYER_PART_MOVIE || p == PLAYER_PART_STICK || p == PLAYER_PART_LOAD ||
             p == PLAYER_PART_DEPTH || p == PLAYER_PART_SSAA || p == PLAYER_PART_TEXPACK ||
             p == PLAYER_PART_SHADOW || p == PLAYER_PART_TEXSCALE || p == PLAYER_PART_SMART2D ||
             p == PLAYER_PART_WIDE_SHAPE || p == PLAYER_PART_GLYPHS || p == PLAYER_PART_CULL) continue;
@@ -4388,6 +4397,10 @@ int player_play_present_upscale(const PlayerPlayResolved *play) {
                                                                      : NK_PRESENT_UPSCALE_OFF;
 }
 
+int player_play_movie_upscale(const PlayerPlayResolved *play) {
+    return play && play->on ? play->part[PLAYER_PART_MOVIE] : NK_MOVIE_UPSCALE_OFF;
+}
+
 /* The launcher's copy of the line holds every line the runtime accepts and no more: one size,
    ACE_SPEC_MAX, checked here in the C99 form because the core cannot include src/rt/ace.h. */
 typedef char player_ace_spec_is_ace_spec_max_check
@@ -4408,6 +4421,8 @@ void player_play_config_session(const PlayerSettings *settings, const char *disc
     }
     /* Sharper enlarging (#2122): nk_launch exports it as SR_PRESENT_UPSCALE. */
     config->present_upscale = player_play_present_upscale(&play);
+    /* Sharper movies (#2111): SR_MOVIE_UPSCALE, by the same rule. */
+    config->movie_upscale = player_play_movie_upscale(&play);
     /* The texture pack (11.3.4): its folder, which nk_launch exports as SR_TEX_REPLACE only while
        the line carries texpack=on. */
     {

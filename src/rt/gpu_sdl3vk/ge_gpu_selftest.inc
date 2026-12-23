@@ -18168,13 +18168,39 @@ static int mvc_notes_rules(void) {
                 SR_MOVIE_NOTES);
         ok = 0;
     }
-    /* A picture behind a swizzled VRAM view is never noted; one behind the linear 0x044 view is, at
-     * its canonical address. */
+    /* A picture behind one of the two reordering VRAM views is noted at its address in that view and
+     * read through it: a byte that is not the picture's leaves it (the first row past its width), one
+     * of its own ends it, wherever the view keeps it. A span that leaves its view is no picture. */
+    static const uint32_t views[2] = { 0x04240000u, 0x04640000u };
+    for (int v = 0; v < 2; v++) {
+        const uint32_t at = views[v];
+        sr_movie_note_picture(MVC_OWNER, at, 512u, 3u, 48u, 16u);
+        const uint64_t noted = sr_movie_clock();
+        MEM_W8(at + 48u * 4u, MEM_R8(at + 48u * 4u) ^ 1u);
+        if (!sr_movie_find_pixel(at + 2048u + 4u, 512u, 3u, &pic, &x, &y) || pic.addr != at || pic.seq != noted ||
+            x != 1u || y != 1u || sr_movie_find_pixel(0x04040000u, 512u, 3u, NULL, NULL, NULL)) {
+            fprintf(stderr, "gpu coherence selftest [%s]: the 0x%08x view's picture is not found at its address there, "
+                            "or is found at another view's\n", cell, at);
+            ok = 0;
+        }
+        MEM_W8(at + 47u * 4u, MEM_R8(at + 47u * 4u) ^ 1u);
+        if (sr_movie_find_pixel(at, 512u, 3u, NULL, NULL, NULL)) {
+            fprintf(stderr, "gpu coherence selftest [%s]: a write through the 0x%08x view kept its picture\n", cell, at);
+            ok = 0;
+        }
+        /* Written over through the linear view: the picture's blocks are the same VRAM. */
+        sr_movie_note_picture(MVC_OWNER, at, 512u, 3u, 48u, 16u);
+        const uint64_t covered = sr_movie_clock();
+        sr_movie_note_picture(MVC_OWNER, 0x04040000u, 512u, 3u, 48u, 16u);
+        if (sr_movie_alive(covered)) {
+            fprintf(stderr, "gpu coherence selftest [%s]: a picture decoded over the 0x%08x view's kept it\n", cell, at);
+            ok = 0;
+        }
+    }
     const uint64_t before = sr_movie_clock();
-    sr_movie_note_picture(MVC_OWNER, 0x04240000u, 512u, 3u, 16u, 16u);
-    sr_movie_note_picture(MVC_OWNER, 0x04640000u, 512u, 3u, 16u, 16u);
+    sr_movie_note_picture(MVC_OWNER, 0x043FFFC0u, 512u, 3u, 16u, 16u);
     if (sr_movie_clock() != before) {
-        fprintf(stderr, "gpu coherence selftest [%s]: a picture behind a swizzled view was noted\n", cell);
+        fprintf(stderr, "gpu coherence selftest [%s]: a picture that leaves its view was noted\n", cell);
         ok = 0;
     }
     sr_movie_note_picture(MVC_OWNER, 0x04440000u, 512u, 3u, 16u, 16u);
@@ -18681,6 +18707,116 @@ static int coherence_run_movie_texture(void) {
     coherence_reset_targets();
     if (ok) printf("gpu coherence selftest: PASS %-22s drawn picture found; 9 ways it is not; guest VRAM unchanged\n",
                    cell);
+    return ok;
+}
+
+/* A decoded picture converted in 17 strips of 16 rows, top to bottom, as sceMpegAvcCsc's range lets a
+ * title do: strips `first` to `end` - 1, each written, then noted. */
+static void mvc_write_strips(uint32_t addr, uint32_t frame, unsigned int first, unsigned int end) {
+    for (unsigned int i = first; i < end; i++) {
+        uint32_t *p = (uint32_t *)SR_HOST(addr + i * 16u * 2048u);
+        for (uint32_t y = 0; y < 16u; y++)
+            for (uint32_t x = 0; x < DRAW_W; x++) p[y * 512u + x] = mvc_pixel(x, i * 16u + y, frame);
+        if (sr_vram_cpu_aperture(addr)) sr_gpu_vram_dirty(addr + i * 16u * 2048u, 16u * 2048u);
+        sr_movie_note_strip(MVC_OWNER, addr + i * 16u * 2048u, 512u, 3u, DRAW_W, 16u, i * 16u);
+    }
+}
+
+/* The forms a decoded picture reaches the GE in, each settled one way (docs/ENHANCEMENT_CONTRACT.md
+ * 2.2): strips of one picture are one picture, however many; a picture written and drawn through a
+ * reordering VRAM view is that picture; a picture of one colour is not found in another texture;
+ * a GE-swizzled read and a copy without the last row are GE frames. */
+static int coherence_run_movie_forms(void) {
+    const char *cell = "movie-forms";
+    enum { MVC_VIEW = 0x04310000u, MVC_SECOND = MVC_PIC + 272u * 2048u };
+    static uint32_t on[512u * FB_H], off[512u * FB_H];
+    static uint32_t rows[512u * FB_H];
+    int ok = 1;
+    s_mvc_pass_runs = 0;
+    sdl3vk_set_upscale_pass(mvc_upscale_pass);
+    for (int tracking = 1; ok && tracking >= 0; tracking--) {
+        const int movie = tracking ? SDL3VK_FRAME_MOVIE : SDL3VK_FRAME_GE;
+        coherence_reset_targets();
+        sr_movie_set_tracking(0);
+        sr_movie_set_tracking(tracking);
+        memset(SR_HOST(MVC_BASE), 0, 512u * FB_H * 4u);
+        sr_gpu_vram_dirty(MVC_BASE, 512u * FB_H * 4u);
+        mvc_state();
+        /* Two buffers one after the other in memory, each decoded in 17 strips: more than the notes held. */
+        mvc_write_strips(MVC_PIC, 1u, 0u, 17u);
+        const uint64_t one = sr_movie_clock();
+        mvc_write_strips(MVC_SECOND, 2u, 0u, 17u);
+        ok = mvc_tex_frame(480.0f, 272.0f, 0, 0) && mvc_present(cell, "seventeen strips, drawn whole", movie);
+        if (ok && tracking && (!sr_movie_alive(one) || !sr_movie_alive(sr_movie_clock()))) {
+            fprintf(stderr, "gpu coherence selftest [%s]: the second buffer's strips joined the first's picture\n", cell);
+            ok = 0;
+        }
+        s_ge->tex_addr = MVC_SECOND;
+        ok = ok && mvc_tex_frame(480.0f, 272.0f, 1, 0) && mvc_present(cell, "the second buffer", movie);
+        ok = ok && mvc_guest_frame(tracking ? on : off);
+        /* A byte of an early strip changed: the whole picture ends. */
+        ((uint8_t *)SR_HOST(MVC_SECOND + 40u * 2048u))[8] ^= 1u;
+        sr_gpu_vram_dirty(MVC_SECOND + 40u * 2048u, 16u);
+        ok = ok && mvc_tex_frame(480.0f, 272.0f, 0, 0) && mvc_present(cell, "an early strip overwritten", SDL3VK_FRAME_GE);
+        /* The picture read as a GE-swizzled texture is other texels. */
+        s_ge->tex_addr = MVC_PIC;
+        s_ge->tex_swizzle = 1;
+        ok = ok && mvc_tex_frame(480.0f, 272.0f, 0, 0) && mvc_present(cell, "read as swizzled", SDL3VK_FRAME_GE);
+        s_ge->tex_swizzle = 0;
+        /* A copy without the picture's last row, whose texture ends there. */
+        memcpy(SR_HOST(MVC_COPY), SR_HOST(MVC_PIC), 271u * 2048u);
+        memset(SR_HOST(MVC_COPY + 271u * 2048u), 0x55, 2048u);
+        sr_gpu_vram_dirty(MVC_COPY, FB_H * 2048u);
+        s_ge->tex_addr = MVC_COPY;
+        ok = ok && mvc_tex_frame(480.0f, 272.0f, 0, 0) && mvc_present(cell, "a copy without the last row", SDL3VK_FRAME_GE);
+        /* Hot Shots Tennis's buffer: written through the 0x042 view and drawn through it. Its bytes read
+         * through the linear view are another picture. */
+        for (uint32_t y = 0; y < FB_H; y++)
+            for (uint32_t x = 0; x < DRAW_W; x++) rows[y * 512u + x] = mvc_pixel(x, y, 3u);
+        (void)sr_guest_copy_out(MVC_VIEW, rows, sizeof(rows));
+        sr_movie_note_picture(MVC_OWNER, MVC_VIEW, 512u, 3u, DRAW_W, FB_H);
+        s_ge->tex_addr = MVC_VIEW;
+        ok = ok && mvc_tex_frame(480.0f, 272.0f, 0, 0) && mvc_present(cell, "through the 0x042 view", movie);
+        if (ok && mvc_guest_frame(rows) &&
+            (rows[70u * 512u + 33u] & 0xFFFFFFu) != (mvc_pixel(33u, 70u, 3u) & 0xFFFFFFu)) {
+            fprintf(stderr, "gpu coherence selftest [%s]: the view's picture is not what the frame shows\n", cell);
+            ok = 0;
+        }
+        s_ge->tex_addr = MVC_VIEW - 0x00200000u;
+        ok = ok && mvc_tex_frame(480.0f, 272.0f, 0, 0) &&
+             mvc_present(cell, "its bytes through the linear view", SDL3VK_FRAME_GE);
+        /* A fade to black: the picture itself is a movie picture, a black texture elsewhere is not. */
+        for (uint32_t i = 0; i < 512u * FB_H; i++) {
+            ((uint32_t *)SR_HOST(MVC_PIC))[i] = 0xFF000000u;
+            ((uint32_t *)SR_HOST(MVC_COPY))[i] = 0xFF000000u;
+        }
+        sr_gpu_vram_dirty(MVC_PIC, FB_H * 2048u);
+        sr_gpu_vram_dirty(MVC_COPY, FB_H * 2048u);
+        sr_movie_note_picture(MVC_OWNER, MVC_PIC, 512u, 3u, DRAW_W, FB_H);
+        s_ge->tex_addr = MVC_PIC;
+        ok = ok && mvc_tex_frame(480.0f, 272.0f, 0, 0) && mvc_present(cell, "a black picture", movie);
+        s_ge->tex_addr = MVC_COPY;
+        ok = ok && mvc_tex_frame(480.0f, 272.0f, 0, 0) &&
+             mvc_present(cell, "a black background beside a black picture", SDL3VK_FRAME_GE);
+        /* Strips decoded into the displayed target; then again with a GE draw between two of them. */
+        mvc_write_strips(MVC_BASE, 4u, 0u, 17u);
+        ok = ok && mvc_present(cell, "seventeen strips into the target", movie);
+        mvc_write_strips(MVC_BASE, 5u, 0u, 9u);
+        ok = ok && mvc_sprite(8.0f, 8.0f, 24.0f, 24.0f, 0, 0xFFFFFFFFu);
+        ok = ok && (s_nbatch == 0 || submit_pending());
+        mvc_write_strips(MVC_BASE, 5u, 9u, 17u);
+        ok = ok && mvc_present(cell, "a GE draw between two strips", SDL3VK_FRAME_GE);
+    }
+    if (ok && memcmp(on, off, sizeof(on)) != 0) {
+        fprintf(stderr, "gpu coherence selftest [%s]: guest VRAM differs with tracking on and off\n", cell);
+        ok = 0;
+    }
+    ok = ok && mvc_pass_ran(cell);
+    sr_movie_set_tracking(0);
+    sdl3vk_set_upscale_pass(NULL);
+    coherence_reset_targets();
+    if (ok) printf("gpu coherence selftest: PASS %-22s strips, a reordering view and a black picture settled; "
+                   "guest VRAM unchanged\n", cell);
     return ok;
 }
 
@@ -21391,6 +21527,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "movie-texture") == 0) return coherence_run_movie_texture();
         if (strcmp(only, "movie-target") == 0) return coherence_run_movie_target();
         if (strcmp(only, "movie-strip-coverage") == 0) return coherence_run_movie_strip_coverage();
+        if (strcmp(only, "movie-forms") == 0) return coherence_run_movie_forms();
         if (strcmp(only, "psp-raster") == 0) return coherence_run_psp_raster();
         if (strcmp(only, "clear-masks") == 0) return coherence_run_clear_masks();
         if (strcmp(only, "soft-shadow") == 0) return coherence_run_soft_shadow();
@@ -21461,6 +21598,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_movie_texture()) ok = 0;   /* #2111 */
     if (!coherence_run_movie_target()) ok = 0;
     if (!coherence_run_movie_strip_coverage()) ok = 0;
+    if (!coherence_run_movie_forms()) ok = 0;
     if (!coherence_run_linear_sprite()) ok = 0;
     if (!coherence_run_tflt_filters()) ok = 0;
     if (!coherence_run_ring_wrap()) ok = 0;

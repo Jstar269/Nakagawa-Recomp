@@ -2398,11 +2398,12 @@ uint32_t mpeg_avc_csc(uint32_t mpegAddr, uint32_t buf, uint32_t rangeAddr, uint3
 #endif
     }
     free(out);
-    /* Movie provenance (#2111, ge_shared.h): an 8888 conversion writes one w x h picture at dest;
+    /* Movie provenance (#2111, ge_shared.h): an 8888 conversion writes w x h pixels of the picture at
+     * dest, from its row y: a title that converts a picture in strips makes one note of them;
      * the 16-bit modes write 32-pixel blocks 64 pixels apart, which is no picture a texture or a
      * framebuffer shows whole, so they are not noted. */
     if (ctx->pixelMode == 3 && !mode2)
-        sr_movie_note_picture(ctx->guestAddr, span.first, frameWidth, 3u, (uint32_t)w, (uint32_t)h);
+        sr_movie_note_strip(ctx->guestAddr, span.first, frameWidth, 3u, (uint32_t)w, (uint32_t)h, (uint32_t)y);
     if (mpeg_log_on()) {
         static int n = 0;
         if (n++ < 32 || (n & 0xFF) == 0)

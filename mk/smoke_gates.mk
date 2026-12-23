@@ -189,6 +189,26 @@ display-smoke-scene-title:
 	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) ge-scene-title --out $(DISPLAY_SMOKE_SCENE_TITLE).c
 	$(MAKE) $(DISPLAY_SMOKE_TITLE_ARGS) display-smoke-scene-link
 
+# display-smoke-movie (#2111) runs the same guest's movies: a picture a frame, converted by its own
+# sceMpegAvcCsc calls and shown as a GE texture, then converted into a framebuffer the GE has drawn. Each
+# runs on the deterministic clock and is recorded with SR_MOVIE_UPSCALE off, fsr1 and anime4k: the guest is
+# the same run with each, VRAM included, and every recorded movie picture is another one. Then a renderer
+# built with NK_MOVIE_MUTANT_NO_MATCH, which never matches a decoded picture, must fail each scene. It needs
+# a Vulkan device (NOT_RUN without one) and about a minute on lavapipe, so like display-smoke-anime4k it is
+# part of no aggregate gate; hosted CI checks the match itself with gpu-coherence-selftest.
+display-smoke-movie: display-smoke
+	$(MAKE) display-smoke-scene-title
+	$(MAKE) $(DISPLAY_SMOKE_TITLE_ARGS) display-smoke-scene-mutant-link
+	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) movie-scene --build-dir $(DISPLAY_SMOKE_DIR)
+	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) movie-scene-mutant --build-dir $(DISPLAY_SMOKE_DIR)
+
+# Only display-smoke-movie calls it, after display-smoke-scene-title wrote the guest.
+display-smoke-scene-mutant-link: $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o
+	$(CC) $(CFLAGS) -DNK_MOVIE_MUTANT_NO_MATCH -c src/rt/gpu_sdl3vk/ge_gpu.c -o $(BUILD_DIR)/ge_gpu_no_movie_match.o
+	$(CC) $(CFLAGS) $(LDFLAGS) $(RUNTIME_RUNPATH_FLAGS) -o $(BUILD_DIR)/ge-scene-title-no-movie-match$(EXE_EXT) \
+		$(BUILD_DIR)/ge-scene-title.c $(BUILD_DIR)/ge_gpu_no_movie_match.o $(RT_GE_O) \
+		$(filter-out $(BUILD_DIR)/ge_gpu.o,$(RT_OBJS)) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o $(LIBS)
+
 # Only display-smoke-scene-title calls it, with the display-smoke title's arguments.
 display-smoke-scene-link: $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o
 	$(CC) $(CFLAGS) $(LDFLAGS) $(RUNTIME_RUNPATH_FLAGS) -o $(BUILD_DIR)/ge-scene-title$(EXE_EXT) \

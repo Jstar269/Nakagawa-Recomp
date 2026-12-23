@@ -1744,9 +1744,16 @@ def display_refusal(build_dir: Path) -> int:
 #
 # The glyphs scene (#2110) draws text the way a game does: 1:1 sprites, with source-alpha blending, from
 # a page of anti-aliased coverage in main RAM, whose two glyphs change places halfway through.
+#
+# The movie scenes (#2111) show a 480 x 272 picture a frame, converted by the title's own
+# sceMpegAvcCsc calls in seventeen strips of 16 rows. movie-texture converts into main RAM and draws
+# the buffer as a textured sprite with a subtitle over it; movie-target draws a GE frame and converts
+# into that framebuffer after it. The guest fills the YCbCr planes itself, in the layout a decode
+# leaves (src/rt/mpeg.c), so no H.264 stream or decoder is needed.
 GE_SCENE_TITLE_STEM = "ge-scene-title"
 GE_SCENE_FRAMES = 24
-GE_SCENE_CHECKPOINT_EVERY = 8   # VBLANKs; each one hashes all of guest memory
+GE_SCENE_VIDEO_SIZE = (960, 544)   # twice the guest's picture: one of Anime4K's stages, exactly
+GE_SCENE_CHECKPOINT_EVERY = 12   # VBLANKs; each one hashes all of guest memory
 GE_SCENE_ACE_LINE = "v1;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=off"
 
 
@@ -1766,6 +1773,10 @@ def ge_scene_title_source() -> str:
 #define LIST 0x08900000u
 #define VERTS 0x08910000u
 #define PAGE 0x08A00000u
+
+#define PICTURE 0x08B00000u     /* movie-texture's decoded buffer, 512 pixels a row */
+#define YCBCR 0x08C00000u
+#define MPEG 0x08D00000u         /* the sceMpeg handle word, then its context and two argument blocks */
 
 static uint64_t s_digest = 1469598103934665603ull;
 static uint32_t s_calls, s_list, s_vert;
@@ -1839,8 +1850,8 @@ static void texture(uint32_t addr, uint32_t bufw, uint32_t log2w, uint32_t log2h
     cmd(0xCBu, 0u);
 }}
 
-/* Runs the list, reads the clock and pixel (2, 2), which no scene draws on, flips and waits. */
-static void frame_end(CpuState *s, uint32_t fb) {{
+/* Runs the list and reads pixel (2, 2): in every scene the same whatever the feature does. */
+static void frame_draw(CpuState *s, uint32_t fb) {{
     cmd(0x0Fu, 0u);
     cmd(0x0Cu, 0u);
     call(s, 0x79D1C3FAu, 0u, 0u, 0u, 0u);                   /* sceKernelDcacheWritebackAll */
@@ -1848,6 +1859,10 @@ static void frame_end(CpuState *s, uint32_t fb) {{
     call(s, 0xB287BD61u, 0u, 0u, 0u, 0u);                   /* sceGeDrawSync */
     const uint32_t corner = MEM_R32(fb + (2u * 512u + 2u) * 4u);
     fold(&corner, sizeof corner);
+}}
+
+/* Flips, waits for the VBLANK and reads the clock. */
+static void frame_show(CpuState *s, uint32_t fb) {{
     call(s, 0x289D82FEu, fb, 512u, 3u, 1u);                 /* sceDisplaySetFrameBuf */
     call(s, 0x984C27E7u, 0u, 0u, 0u, 0u);                   /* sceDisplayWaitVblankStart */
     call(s, 0x369ED59Du, 0u, 0u, 0u, 0u);                   /* sceKernelGetSystemTimeLow: in v0 */
@@ -1891,7 +1906,68 @@ static void scene_glyphs(CpuState *s) {{
             const float u = ((i + frame) & 1u) ? 16.0f : 0.0f;
             sprite(x, y, x + 12.0f, y + 14.0f, u, 0.0f, u + 12.0f, 14.0f, 0xFFFFFFFFu);
         }}
-        frame_end(s, fb);
+        frame_draw(s, fb);
+        frame_show(s, fb);
+    }}
+}}
+
+/* A picture of hard-edged blocks and slanted lines that move each frame, as grey YCbCr planes. */
+static void movie_planes(uint32_t frame) {{
+    uint32_t plane[8];
+    memcpy(plane, SR_HOST(YCBCR + 16u), sizeof plane);
+    put32(YCBCR, 272u / 16u);                               /* what a decode writes: height, width / 16 */
+    put32(YCBCR + 4u, 480u / 16u);
+    for (uint32_t y = 0; y < 272u; y++)
+        for (uint32_t x = 0; x < 480u; x++) {{
+            const uint32_t strip = x >> 4, at = (strip >> 1) * 8u * 272u + (y >> 1) * 16u + (x & 15u);
+            const int block = (((x + frame * 3u) / 20u) ^ (y / 20u)) & 1u, line = (x + 2u * y + frame) % 37u < 2u;
+            *(uint8_t *)SR_HOST(plane[(strip & 1u) + 2u * (y & 1u)] + at) = line ? 235u : block ? 170u : 40u;
+        }}
+    for (int i = 4; i < 8; i++) memset(SR_HOST(plane[i]), 128, 480u * 272u / 8u);
+}}
+
+static void movie_open(CpuState *s) {{
+    call(s, 0x682A619Bu, 0u, 0u, 0u, 0u);                   /* sceMpegInit */
+    s->r[8] = 512u;
+    s->r[9] = s->r[10] = 0u;
+    call(s, 0xD8C5F121u, MPEG, MPEG + 0x100u, 0x10000u, 0u);   /* sceMpegCreate, no ring */
+    s->r[8] = YCBCR;
+    call(s, 0x67179B1Bu, MPEG, 1u, 480u, 272u);             /* sceMpegAvcInitYCbCr */
+    put32(MPEG + 0x20000u, 0u);
+    put32(MPEG + 0x20004u, 3u);
+    call(s, 0xA11C7026u, MPEG, MPEG + 0x20000u, 0u, 0u);    /* sceMpegAvcDecodeMode: 8888 */
+}}
+
+/* The picture into `dest`, seventeen sceMpegAvcCsc calls of 16 rows. */
+static void movie_convert(CpuState *s, uint32_t dest) {{
+    for (uint32_t y = 0; y < 272u; y += 16u) {{
+        put32(MPEG + 0x20010u, 0u);
+        put32(MPEG + 0x20014u, y);
+        put32(MPEG + 0x20018u, 480u);
+        put32(MPEG + 0x2001Cu, 16u);
+        s->r[8] = dest + y * 2048u;
+        if (call(s, 0x31BD0272u, MPEG, YCBCR, MPEG + 0x20010u, 512u) != 0u)
+            fprintf(stderr, "GE_SCENE_TITLE: a conversion status=FAIL v0=0x%08x\\n", s->r[2]);
+    }}
+}}
+
+static void scene_movie(CpuState *s, int into_target) {{
+    movie_open(s);
+    for (uint32_t frame = 0; frame < FRAMES; frame++) {{
+        const uint32_t fb = FB(frame);
+        movie_planes(frame);
+        if (!into_target) movie_convert(s, PICTURE);
+        frame_begin(fb);
+        sprite(0.0f, 0.0f, 480.0f, 272.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0xFF302010u);
+        if (!into_target) {{
+            texture(PICTURE, 512u, 9u, 9u);
+            sprite(0.0f, 0.0f, 480.0f, 272.0f, 0.0f, 0.0f, 480.0f, 272.0f, 0xFFFFFFFFu);
+            cmd(0x1Eu, 0u);
+            sprite(120.0f, 240.0f, 360.0f, 256.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0xFFF0F0F0u);
+        }}
+        frame_draw(s, fb);
+        if (into_target) movie_convert(s, fb);
+        frame_show(s, fb);
     }}
 }}
 
@@ -1899,6 +1975,8 @@ static void ge_scene_entry(CpuState *s) {{
     const char *scene = getenv("NK_GE_SCENE");
     const uint32_t ra = s->r[31];
     if (scene && strcmp(scene, "glyphs") == 0) scene_glyphs(s);
+    else if (scene && strcmp(scene, "movie-texture") == 0) scene_movie(s, 0);
+    else if (scene && strcmp(scene, "movie-target") == 0) scene_movie(s, 1);
     else fprintf(stderr, "GE_SCENE_TITLE: no scene named '%s'\\n", scene ? scene : "");
     const uint32_t clock_us = s->r[2];
     printf("GE_SCENE_TITLE scene=%s calls=%u clock_us=%u cpu=%016llx\\n", scene ? scene : "", s_calls,
@@ -1936,19 +2014,23 @@ class _GeSceneRun:
 
     guest: str                    # calls, guest clock and CpuState digest
     picture: str                  # the hash of both framebuffers
-    readbacks: int                # the renderer's readbacks (GEGPU stats)
+    readbacks: int                # the renderer's readbacks (GEGPU stats); 0 on the software GE
     checkpoints: list[dict[str, str]]
     flight: dict
     log: str
+    video: tuple[bytes, ...] = ()   # each recorded picture's digest, when the run recorded
 
 
-def _ge_scene_run(build_dir: Path, scene: str, work: Path, env_set: dict[str, str]) -> _GeSceneRun:
+def _ge_scene_run(build_dir: Path, scene: str, work: Path, env_set: dict[str, str], title: str = "") -> _GeSceneRun:
     """Run one scene at render scale 4 in a hidden window, with checkpoints and a flight bundle.
 
-    Every inherited SR_ variable is dropped first, so only `env_set` decides the run."""
-    executable = (build_dir / f"{GE_SCENE_TITLE_STEM}.exe").resolve()
+    Every inherited SR_ variable is dropped first, so only `env_set` decides the run. An env_set with
+    SR_VIDEOREC_DIR records the run as raw pictures; one with SR_GPU_GE=0 runs the software GE, whose
+    frames the CPU presents. `title` is a mutant's suffix."""
+    stem = GE_SCENE_TITLE_STEM + title
+    executable = (build_dir / f"{stem}.exe").resolve()
     if not executable.exists():
-        executable = (build_dir / GE_SCENE_TITLE_STEM).resolve()
+        executable = (build_dir / stem).resolve()
     work.mkdir(parents=True)
     env = {key: value for key, value in os.environ.items() if not key.startswith("SR_")}
     if os.name != "nt" and not any(env.get(key) for key in ("DISPLAY", "WAYLAND_DISPLAY", "SDL_VIDEODRIVER",
@@ -1975,8 +2057,9 @@ def _ge_scene_run(build_dir: Path, scene: str, work: Path, env_set: dict[str, st
         raise _NoVulkanGe("no_vulkan_device_or_window")
     guest = re.search(r"^GE_SCENE_TITLE (scene=\S+ calls=\d+ clock_us=\d+ cpu=[0-9a-f]{16})$", log, re.MULTILINE)
     picture = re.search(r"^GE_SCENE_PICTURE ([0-9a-f]{16})$", log, re.MULTILINE)
-    stats = re.findall(r"^GEGPU stats: .* readback=(\d+) .* final=1$", log, re.MULTILINE)
-    failure = evidence_failure(log, ("BOOT_EVENT phase=render_path presenter=vulkan ge=gpu",),
+    software = env["SR_GPU_GE"] == "0"
+    stats = ["0"] if software else re.findall(r"^GEGPU stats: .* readback=(\d+) .* final=1$", log, re.MULTILINE)
+    failure = evidence_failure(log, (f"BOOT_EVENT phase=render_path presenter=vulkan ge={'software' if software else 'gpu'}",),
                                ("UNKNOWN NID", "NONPLT_MISS", "status=FAIL", "GE_SCENE_TITLE: no scene"))
     if done.returncode != 0 or failure or not guest or not picture or len(stats) != 1:
         sys.stderr.write(log)
@@ -1990,14 +2073,26 @@ def _ge_scene_run(build_dir: Path, scene: str, work: Path, env_set: dict[str, st
     flight = json.loads((work / "flight.json").read_text(encoding="utf-8"))
     if flight["recorder"]["dropped"] != 0:
         raise RuntimeError(f"the {scene} scene ({work.name}) dropped flight events")
-    return _GeSceneRun(guest.group(1), picture.group(1), int(stats[0]), checkpoints, flight, log)
+    video: list[bytes] = []
+    if "SR_VIDEOREC_DIR" in env:
+        record = json.loads((Path(env["SR_VIDEOREC_DIR"]) / "record.json").read_text(encoding="utf-8"))
+        size = int(record["width"]) * int(record["height"]) * 4
+        if record["status"] != "PASS" or (record["width"], record["height"]) != GE_SCENE_VIDEO_SIZE:
+            raise RuntimeError(f"the {scene} scene ({work.name}) recorded {record['status']} "
+                               f"{record['width']}x{record['height']}: {record['reason']}")
+        with (Path(env["SR_VIDEOREC_DIR"]) / "video.bgr0").open("rb") as raw:
+            while picture_bytes := raw.read(size):
+                video.append(hashlib.sha256(picture_bytes).digest())
+        if len(video) != int(record["frames"]):
+            raise RuntimeError(f"the {scene} scene ({work.name}) recorded {len(video)} pictures, not {record['frames']}")
+    return _GeSceneRun(guest.group(1), picture.group(1), int(stats[0]), checkpoints, flight, log, tuple(video))
 
 
-def _ge_scene_runs(build_dir: Path, scene: str, temp: Path, group: str,
-                   env_sets: dict[str, dict[str, str]]) -> dict[str, _GeSceneRun]:
+def _ge_scene_runs(build_dir: Path, scene: str, temp: Path, group: str, env_sets: dict[str, dict[str, str]],
+                   title: str = "") -> dict[str, _GeSceneRun]:
     """One run of the scene for each named environment, side by side: no run here follows the host's clock."""
     with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
-        jobs = {name: pool.submit(_ge_scene_run, build_dir, scene, temp / f"{scene}-{group}-{name}", env_set)
+        jobs = {name: pool.submit(_ge_scene_run, build_dir, scene, temp / f"{scene}-{group}-{name}", env_set, title)
                 for name, env_set in env_sets.items()}
         return {name: job.result() for name, job in jobs.items()}
 
@@ -2062,6 +2157,102 @@ def glyph_scene(build_dir: Path) -> int:
                            f"readbacks={base.readbacks} bound={drawn.group(1)}]")
     print(f"DISPLAY_SMOKE_GLYPHS status=PASS {' '.join(results)} authentic=no-key=key-off:IDENTICAL "
           "key-on:PICTURE_ONLY")
+    return 0
+
+
+_MOVIE_PRESENTS_RE = re.compile(r"^sdl3vk: the movie upscaler made (\d+) (recorded )?presents, (\d+) through "
+                                r"Anime4K, (\d+) of them GE movie frames$", re.MULTILINE)
+
+
+MOVIE_SCENES = ("movie-texture", "movie-target")
+MOVIE_MUTANT_SUFFIX = "-no-movie-match"   # ge_gpu.c built with NK_MOVIE_MUTANT_NO_MATCH (mk/smoke_gates.mk)
+
+
+def movie_scene(build_dir: Path, title: str = "", scenes: tuple[str, ...] = MOVIE_SCENES) -> int:
+    """The movie upscaler on movies the GE presents (#2111), through the whole runtime.
+
+    Each movie scene runs on the deterministic clock and is recorded with the upscaler off, set to
+    FSR 1 and set to Anime4K. The three runs must be one to the guest, VRAM included
+    (_ge_scene_same_guest), while every picture of the movie in the recording is another picture with
+    each upscaler, and the window's and the recording's upscaler both count GE movie frames. What
+    Anime4K makes of movie-target's pictures must be what it makes of the same pictures when the
+    software GE runs and the CPU presents them. The glyphs scene, which holds no movie, must record
+    the same pictures with the upscaler on and off.
+    """
+    build_dir = build_dir.resolve()
+    results = []
+    with tempfile.TemporaryDirectory(prefix="display-smoke-movie-") as temp_name:
+        temp = Path(temp_name)
+
+        def env_for(scene: str, name: str, movie: str, **more: str) -> dict[str, str]:
+            return {"SR_DETERMINISTIC_CLOCK": "1", "SR_RESOLUTION_SCALE": "1", "SR_MOVIE_UPSCALE": movie,
+                    "SR_VIDEOREC_DIR": str(temp / f"video-{scene}-{name}"), "SR_VIDEOREC_CODEC": "raw",
+                    "SR_VIDEOREC_SIZE": f"{GE_SCENE_VIDEO_SIZE[0]}x{GE_SCENE_VIDEO_SIZE[1]}", **more}
+
+        for scene in scenes:
+            env_sets = {name: env_for(scene, name, name) for name in ("off", "fsr1", "anime4k")}
+            if scene == "movie-target":
+                env_sets["cpu"] = env_for(scene, "cpu", "anime4k", SR_GPU_GE="0")
+            try:
+                runs = _ge_scene_runs(build_dir, scene, temp, "det", env_sets, title)
+            except _NoVulkanGe as reason:
+                if title:
+                    raise
+                print(f"DISPLAY_SMOKE_MOVIE status=NOT_RUN reason={reason}")
+                return 0
+            base = runs["off"]
+            if _MOVIE_PRESENTS_RE.search(base.log):
+                raise RuntimeError(f"the {scene} scene used the movie upscaler with it off")
+            for name in ("fsr1", "anime4k"):
+                run = runs[name]
+                _ge_scene_same_guest(f"{scene} with SR_MOVIE_UPSCALE={name}", base, run, True)
+                counted = {bool(match[2]): (int(match[3]), int(match[4]))
+                           for match in _MOVIE_PRESENTS_RE.finditer(run.log)}
+                for recorded, where in ((False, "window"), (True, "recording")):
+                    through, movies = counted.get(recorded, (0, 0))
+                    if movies < GE_SCENE_FRAMES - 1:
+                        raise RuntimeError(f"no GE movie frame: the {where}'s {name} upscaler took {movies} of "
+                                           f"{scene}'s {GE_SCENE_FRAMES} pictures")
+                    if (through == movies) != (name == "anime4k"):
+                        raise RuntimeError(f"{through} of {scene}'s {movies} pictures in the {where} went through Anime4K")
+                if len(run.video) != len(base.video):
+                    raise RuntimeError(f"{scene} recorded {len(run.video)} pictures with {name} and {len(base.video)} off")
+                changed = {a for a, b in zip(base.video, run.video, strict=True) if a != b}
+                if len(changed) < GE_SCENE_FRAMES - 1:
+                    raise RuntimeError(f"{name} changed {len(changed)} of {scene}'s pictures in the recording")
+            if set(runs["fsr1"].video) & set(runs["anime4k"].video) - set(base.video):
+                raise RuntimeError(f"FSR 1 and Anime4K made the same picture of {scene}'s movie")
+            if "cpu" in runs:
+                made = set(runs["anime4k"].video) - set(base.video)
+                missing = made - set(runs["cpu"].video)
+                if missing:
+                    raise RuntimeError(f"{len(missing)} of {scene}'s {len(made)} pictures are not what the movie "
+                                       "upscaler makes of the same pictures when the CPU presents them")
+            results.append(f"{scene}[{base.guest.split(' ', 1)[1]} pictures={len(base.video)} changed={len(changed)}]")
+        plain = _ge_scene_runs(build_dir, "glyphs", temp, "movie", {
+            name: env_for("glyphs", name, name) for name in ("off", "anime4k")}, title)
+        _ge_scene_same_guest("a scene with no movie and SR_MOVIE_UPSCALE=anime4k", plain["off"], plain["anime4k"], True)
+        if plain["off"].video != plain["anime4k"].video or _MOVIE_PRESENTS_RE.search(plain["anime4k"].log):
+            raise RuntimeError("the movie upscaler took a scene that holds no movie")
+    print(f"DISPLAY_SMOKE_MOVIE status=PASS {' '.join(results)} guest=IDENTICAL cpu_presented=SAME_PICTURES "
+          "no_movie=UNCHANGED")
+    return 0
+
+
+def movie_scene_mutant(build_dir: Path) -> int:
+    """A renderer that never matches a decoded picture leaves each scene's movie to the GE: each must fail."""
+    for scene in MOVIE_SCENES:
+        try:
+            movie_scene(build_dir, MOVIE_MUTANT_SUFFIX, (scene,))
+        except _NoVulkanGe as reason:
+            print(f"DISPLAY_SMOKE_MOVIE_MUTANT status=NOT_RUN reason={reason}")
+            return 0
+        except RuntimeError as failure:
+            if "no GE movie frame" not in str(failure):
+                raise
+            print(f"DISPLAY_SMOKE_MOVIE_MUTANT status=PASS scene={scene} killed=\"{failure}\"")
+        else:
+            raise RuntimeError(f"the {scene} scene passed without the provenance match")
     return 0
 
 
@@ -3695,6 +3886,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="run the GE scene title's text with glyphs=on and without: only the picture may change",
     )
     glyph_scene_parser.add_argument("--build-dir", type=Path, required=True)
+    movie_scene_parser = subparsers.add_parser(
+        "movie-scene",
+        help="run the GE scene title's movies with the movie upscaler off and on: only the shown picture may change",
+    )
+    movie_scene_parser.add_argument("--build-dir", type=Path, required=True)
+    movie_mutant_parser = subparsers.add_parser(
+        "movie-scene-mutant", help="run the movie scenes on a renderer that never matches a decoded picture: each must fail",
+    )
+    movie_mutant_parser.add_argument("--build-dir", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.command == "run" and args.offscreen and not args.gui:
         run_parser.error("--offscreen requires --gui")
@@ -3748,6 +3948,10 @@ def main(argv: list[str] | None = None) -> int:
             return ge_scene_title(args.out)
         if args.command == "glyph-scene":
             return glyph_scene(args.build_dir)
+        if args.command == "movie-scene":
+            return movie_scene(args.build_dir)
+        if args.command == "movie-scene-mutant":
+            return movie_scene_mutant(args.build_dir)
         raise AssertionError(f"unhandled command {args.command}")
     except (OSError, RuntimeError, ValueError, KeyError, json.JSONDecodeError) as error:
         sys.stderr.write(f"DISPLAY_SMOKE_{args.command.upper()} status=FAIL: {error}\n")

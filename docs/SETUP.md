@@ -1742,6 +1742,10 @@ gate and the library sweep set it `off` for their own runs.
 
 ### Movie upscaler (`SR_MOVIE_UPSCALE`)
 
+In the player this is **Sharper movies** on Settings > Enhanced and on each game's page (Anime4K, FSR 1 or
+Off), off for a new library and set by no graphics preset. The launcher sets `SR_MOVIE_UPSCALE` from it for an
+Enhanced or Ace run, and to `off` for an Authentic one, whatever the environment says.
+
 `SR_MOVIE_UPSCALE` gives movie frames their own upscaler: frames the CPU presents, which are decoded
 movies (and every frame when the software GE draws), and on the Vulkan GE renderer the GE frames that
 show a decoded movie (#2111): `fsr1` scales them with FSR 1, and `anime4k` first doubles
@@ -1755,15 +1759,16 @@ the GE presents is found by its provenance: the movie decoder notes where each p
 GE frame is a movie frame when pictures drawn as a texture (Hot Shots Tennis draws a byte-exact copy
 of each picture), or decoded into the displayed target with no GE drawing after them, cover at least
 half of it ([ENHANCEMENT_CONTRACT.md](ENHANCEMENT_CONTRACT.md), section 2.2). A movie the game
-converts or scales on its way to the screen, or decodes behind a swizzled VRAM view, stays a GE
-frame and is not upscaled.
-Like `SR_PRESENT_UPSCALE` it is presentation only: the decoded movie, the guest's frame, guest VRAM
-and captures are unchanged (`display-smoke-anime4k`, which needs a Vulkan device and a display). A
-run with it on is stamped as enhanced (`ACE_MODE: present upscale movie-anime4k`, a
-`phase=present_upscale` boot event and `runtime.enhancements` in the flight bundle), so boot and
-flight evidence never takes it as authentic; an Authentic session from the launcher, the picture
-gate and the library sweep run with it `off`. A 480x272 movie frame costs 0.31 ms through two
-Anime4K stages and 0.75 ms with FSR 1 to 3811x2160 on an RTX 3080 (`anime4k-selftest`).
+converts to another format or scales on its way to the screen stays a GE frame and is not upscaled.
+It helps most at a low internal resolution: above 1x the GE has already stretched the movie, and on a
+1080p screen a game at 4x has nothing left to enlarge.
+Like `SR_PRESENT_UPSCALE` it is presentation only: the decoded movie, the guest's frame, guest VRAM and
+captures are unchanged (`display-smoke-anime4k` for CPU-presented frames and `display-smoke-movie` for
+the GE's, both of which need a Vulkan device). A run with it on is stamped as enhanced (`ACE_MODE:
+present upscale movie-anime4k`, a `phase=present_upscale` boot event and `runtime.enhancements` in the
+flight bundle), so boot and flight evidence never takes it as authentic; an Authentic session from the
+launcher, the picture gate and the library sweep run with it `off`. A 480x272 movie frame costs 0.31 ms
+through two Anime4K stages and 0.75 ms with FSR 1 to 3811x2160 on an RTX 3080 (`anime4k-selftest`).
 
 Runtime logs are written under `logs/`. The developer-only `SR_DEBUG=0xFF` enables every category.
 See [targeted runtime logging](DEBUGGING.md) for individual categories.

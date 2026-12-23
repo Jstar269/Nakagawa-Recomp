@@ -880,19 +880,46 @@ static SrMoviePicture s_movie_notes[SR_MOVIE_NOTES];   /* seq 0: an empty slot *
 
 static uint32_t movie_bpp(uint32_t fmt) { return fmt == 3u ? 4u : 2u; }
 
-/* The picture's canonical first byte and its span's length (first pixel to last), or 0 when it is
- * not one plain guest span: out of range, through a swizzled VRAM view, or not a GE picture. */
+/* Whether a movie address (sr_movie_address) is one of the two VRAM views that reorder bytes. */
+static int movie_reordered(uint32_t at) { return sr_vram_cpu_aperture(at) && (at & 0x00200000u) != 0u; }
+
+uint32_t sr_movie_address(uint32_t addr) {
+    const uint32_t phys = SR_PHYS(addr);
+    return movie_reordered(phys) ? phys : sr_vram_cpu_address(addr);
+}
+
+/* The picture's movie address and its span's length (first pixel to last), or 0 when it is not one
+ * readable guest span: out of range, leaving the VRAM view it starts in, or not a GE picture. */
 static int movie_span(uint32_t addr, uint32_t stride, uint32_t fmt, uint32_t width, uint32_t height,
                       uint32_t *canon, uint32_t *bytes) {
     if (fmt > 3u || !width || !height || width > stride || stride > 1024u || height > 1024u) return 0;
     const uint64_t bpp = movie_bpp(fmt), pitch = (uint64_t)stride * bpp;
     const uint64_t total = (uint64_t)(height - 1u) * pitch + (uint64_t)width * bpp;
-    if (total > UINT32_MAX || !sr_inrange_n(addr, (uint32_t)total) ||
-        sr_guest_span_hits_swizzled_vram_mirror(addr, (uint32_t)total))
+    if (total > UINT32_MAX || !sr_inrange_n(addr, (uint32_t)total)) return 0;
+    const uint32_t at = sr_movie_address(addr), last = SR_PHYS(addr) + (uint32_t)total - 1u;
+    if (movie_reordered(at)) {
+        if ((at ^ last) & ~0x001FFFFFu) return 0;
+    } else if (sr_guest_span_hits_swizzled_vram_mirror(addr, (uint32_t)total) ||
+               !sr_guest_span_readable(at, (uint32_t)total)) {
         return 0;
-    *canon = sr_vram_cpu_address(addr);
+    }
+    *canon = at;
     *bytes = (uint32_t)total;
     return 1;
+}
+
+/* `bytes` (one row, at most 4096) of guest memory at a movie address, as a guest load there reads
+ * them: the host's own bytes, or `row` filled piece by piece through a reordering view. Not
+ * prepared: preparing would pull GE writes held only in the GPU's image back into guest VRAM, which
+ * the guest can see. */
+static const uint8_t *movie_row(uint32_t at, uint32_t bytes, uint8_t row[4096]) {
+    if (!movie_reordered(at)) return (const uint8_t *)SR_HOST(at);
+    for (uint32_t i = 0; i < bytes;) {
+        const uint32_t run = sr_guest_host_run(at + i, bytes - i);
+        memcpy(row + i, SR_HOST(at + i), run);
+        i += run;
+    }
+    return row;
 }
 
 static uint32_t movie_note_bytes(const SrMoviePicture *n) {
@@ -900,25 +927,26 @@ static uint32_t movie_note_bytes(const SrMoviePicture *n) {
     return (n->height - 1u) * n->stride * bpp + n->width * bpp;
 }
 
-/* A change detector over the picture's rows, seeded with its shape: FNV-1a's prime a 64-bit word at
- * a time, each multiply followed by a fold of the high half into the low (so a difference in any bit,
+/* A change detector over the picture's rows, seeded with its stride, format and width: FNV-1a's
+ * prime a 64-bit word at a time, each multiply followed by a fold of the high half into the low (so a difference in any bit,
  * bit 63 included, reaches every later step and two differences do not cancel), then the tail bytes.
  * Every byte of every row counts; the bytes between rows (stride past width) do not. It is
  * probabilistic: equal hashes say the bytes are very likely unchanged, never that two pictures are
- * equal (sr_movie_find_copy compares bytes). The span is checked, not prepared: preparing would pull
- * GE writes held only in the GPU's image back into guest VRAM, which the guest can see. */
-uint64_t sr_movie_rows_hash(uint32_t addr, uint32_t stride, uint32_t fmt, uint32_t width,
-                            uint32_t height) {
-    uint32_t canon, bytes;
-    if (!movie_span(addr, stride, fmt, width, height, &canon, &bytes)) return 0;
-    if (!sr_guest_span_readable(canon, bytes)) return 0;
+ * equal (sr_movie_find_copy compares bytes). The height is left out of the seed, so the hash of a
+ * picture's first rows, passed as `h`, continues over the rows below them (a picture noted in
+ * strips); h 0 starts a new one. */
+static uint64_t movie_hash_rows(uint32_t canon, uint32_t stride, uint32_t fmt, uint32_t width,
+                                uint32_t height, uint64_t h) {
     const uint64_t prime = 1099511628211ull;
     const uint32_t bpp = movie_bpp(fmt), row = width * bpp, pitch = stride * bpp;
-    uint64_t h = 1469598103934665603ull;
-    h ^= ((uint64_t)stride << 40) | ((uint64_t)fmt << 32) | ((uint64_t)width << 16) | height;
-    h *= prime;
+    uint8_t scratch[4096];
+    if (!h) {
+        h = 1469598103934665603ull;
+        h ^= ((uint64_t)stride << 40) | ((uint64_t)fmt << 32) | ((uint64_t)width << 16);
+        h *= prime;
+    }
     for (uint32_t y = 0; y < height; y++) {
-        const uint8_t *p = (const uint8_t *)SR_HOST(canon + y * pitch);
+        const uint8_t *p = movie_row(canon + y * pitch, row, scratch);
         uint32_t i = 0;
         for (; i + 8u <= row; i += 8u) {
             uint64_t w;
@@ -933,6 +961,39 @@ uint64_t sr_movie_rows_hash(uint32_t addr, uint32_t stride, uint32_t fmt, uint32
         }
     }
     return h ? h : 1u;   /* 0 means "no picture" */
+}
+
+/* Whether every pixel of the picture is the pixel at `like`. A picture of more than one colour is
+ * told apart within the first row that shows a second one. */
+static int movie_one_colour(uint32_t canon, uint32_t stride, uint32_t fmt, uint32_t width,
+                            uint32_t height, uint32_t like) {
+    const uint32_t bpp = movie_bpp(fmt), row = width * bpp;
+    uint8_t scratch[4096], pixel[4], first[4096];
+    memcpy(pixel, movie_row(like, bpp, first), bpp);
+    for (uint32_t x = 0; x < width; x++) memcpy(first + x * bpp, pixel, bpp);
+    for (uint32_t y = 0; y < height; y++)
+        if (memcmp(movie_row(canon + y * stride * bpp, row, scratch), first, row) != 0) return 0;
+    return 1;
+}
+
+/* Whether two pictures share a guest byte. Two spans in one view compare as they are; a reordering
+ * view keeps every byte inside its aligned 16 KiB block (offset bits 5 to 9 and 13 move), so against
+ * another view the picture is taken as those blocks. */
+static int movie_overlaps(const SrMoviePicture *n, uint32_t at, uint32_t bytes) {
+    const uint32_t have = movie_note_bytes(n);
+    const int moved_n = movie_reordered(n->addr), moved = movie_reordered(at);
+    uint64_t lo_n = n->addr, hi_n = lo_n + have, lo = at, hi = lo + bytes;
+    if ((moved_n || moved) && ((n->addr ^ at) & ~0x001FFFFFu)) {
+        if (moved_n) {
+            lo_n = SR_VRAM_CPU_BASE + (n->addr & 0x001FC000u);
+            hi_n = SR_VRAM_CPU_BASE + (((uint64_t)(n->addr & 0x001FFFFFu) + have + 0x3FFFu) & ~UINT64_C(0x3FFF));
+        }
+        if (moved) {
+            lo = SR_VRAM_CPU_BASE + (at & 0x001FC000u);
+            hi = SR_VRAM_CPU_BASE + (((uint64_t)(at & 0x001FFFFFu) + bytes + 0x3FFFu) & ~UINT64_C(0x3FFF));
+        }
+    }
+    return lo_n < hi && lo < hi_n;
 }
 
 static uint64_t s_movie_dropped;   /* notes dropped because every slot was held (stats line) */
@@ -955,15 +1016,41 @@ uint64_t sr_movie_clock(void) { return s_movie_clock; }
 
 void sr_movie_note_picture(uint32_t owner, uint32_t addr, uint32_t stride, uint32_t fmt,
                            uint32_t width, uint32_t height) {
+    sr_movie_note_strip(owner, addr, stride, fmt, width, height, 0u);
+}
+
+void sr_movie_note_strip(uint32_t owner, uint32_t addr, uint32_t stride, uint32_t fmt,
+                         uint32_t width, uint32_t height, uint32_t row) {
     if (!s_movie_tracking) return;
     uint32_t canon, bytes;
     if (!movie_span(addr, stride, fmt, width, height, &canon, &bytes)) return;
     SrMoviePicture *slot = NULL;
+#ifndef NK_MOVIE_MUTANT_NO_STRIPS   /* the selftest's mutant: every strip is a picture of its own */
+    /* The rows right below a held note's, in the decoded picture and in guest memory alike: the
+     * note grows by them. A lower strip of another picture, or one put elsewhere, is a new note. */
+    for (int i = 0; row && i < SR_MOVIE_NOTES && !slot; i++) {
+        SrMoviePicture *n = &s_movie_notes[i];
+        uint32_t grown_at, grown;
+        if (n->seq && n->owner == owner && n->stride == stride && n->fmt == fmt && n->width == width &&
+            n->row + n->height == row && n->addr + n->height * stride * movie_bpp(fmt) == canon &&
+            movie_span(n->addr, stride, fmt, width, n->height + height, &grown_at, &grown))
+            slot = n;
+    }
+#endif
+    if (slot) {
+        for (int i = 0; i < SR_MOVIE_NOTES; i++)
+            if (s_movie_notes[i].seq && &s_movie_notes[i] != slot && movie_overlaps(&s_movie_notes[i], canon, bytes))
+                s_movie_notes[i].seq = 0;
+        slot->one_colour = slot->one_colour && movie_one_colour(canon, stride, fmt, width, height, slot->addr);
+        slot->hash = movie_hash_rows(canon, stride, fmt, width, height, slot->hash);
+        slot->height += height;
+        slot->seq = ++s_movie_clock;
+        return;
+    }
     for (int i = 0; i < SR_MOVIE_NOTES; i++) {
         SrMoviePicture *n = &s_movie_notes[i];
         /* A picture written over any byte of an older one replaces it. */
-        if (n->seq && n->addr < canon + (uint64_t)bytes && canon < n->addr + (uint64_t)movie_note_bytes(n))
-            n->seq = 0;
+        if (n->seq && movie_overlaps(n, canon, bytes)) n->seq = 0;
         if (!n->seq) { if (!slot || slot->seq) slot = n; }
         else if (!slot || (slot->seq && n->seq < slot->seq)) slot = n;
     }
@@ -974,8 +1061,10 @@ void sr_movie_note_picture(uint32_t owner, uint32_t addr, uint32_t stride, uint3
     slot->width = width;
     slot->height = height;
     slot->owner = owner;
-    slot->hash = sr_movie_rows_hash(canon, stride, fmt, width, height);
-    slot->seq = ++s_movie_clock;
+    slot->row = row;
+    slot->one_colour = movie_one_colour(canon, stride, fmt, width, height, canon);
+    slot->hash = movie_hash_rows(canon, stride, fmt, width, height, 0u);
+    slot->seq = slot->first = ++s_movie_clock;
 }
 
 void sr_movie_forget_owner(uint32_t owner) {
@@ -993,7 +1082,7 @@ int sr_movie_alive(uint64_t seq) {
 /* Whether note `n` still holds the bytes it was noted with. One whose bytes changed is dropped:
  * whatever is there now is not the picture the decoder wrote. */
 static int movie_note_unchanged(SrMoviePicture *n) {
-    if (sr_movie_rows_hash(n->addr, n->stride, n->fmt, n->width, n->height) == n->hash) return 1;
+    if (movie_hash_rows(n->addr, n->stride, n->fmt, n->width, n->height, 0u) == n->hash) return 1;
     n->seq = 0;
     return 0;
 }
@@ -1051,23 +1140,25 @@ int sr_movie_find_copy(uint32_t addr, uint32_t stride, uint32_t fmt, uint32_t ma
         SrMoviePicture *n = &s_movie_notes[i];
         if (!n->seq || n->stride != stride || n->fmt != fmt || n->width > max_w || n->height > max_h)
             continue;
+#ifndef NK_MOVIE_MUTANT_ONE_COLOUR   /* the selftest's mutant: a black picture is found in any black texture */
+        if (n->one_colour) continue;
+#endif
         if (best && best->seq > n->seq) continue;
         uint32_t canon, bytes;
         if (!movie_span(addr, stride, fmt, n->width, n->height, &canon, &bytes) || canon == n->addr) continue;
-        /* Both spans checked (not prepared, as sr_movie_rows_hash), then the rows compared byte for
+        /* Both spans are checked (not prepared, as movie_row says), then the rows compared byte for
          * byte: a texture that is not the picture differs within its first bytes, so a rejection
          * costs next to nothing; a copy costs one pass, then one hash of the note. */
-        if (!sr_guest_span_readable(canon, bytes) || !sr_guest_span_readable(n->addr, movie_note_bytes(n)))
-            continue;
 #ifdef NK_MOVIE_MUTANT_COPY_HASH
         if (movie_mutant_fold(canon, stride, fmt, n->width, n->height) !=
             movie_mutant_fold(n->addr, stride, fmt, n->width, n->height))
             continue;
 #else
         const uint32_t row = n->width * movie_bpp(fmt), pitch = stride * movie_bpp(fmt);
+        uint8_t scratch[2][4096];
         uint32_t y = 0;
-        while (y < n->height &&
-               memcmp(SR_HOST(canon + y * pitch), SR_HOST(n->addr + y * pitch), row) == 0)
+        while (y < n->height && memcmp(movie_row(canon + y * pitch, row, scratch[0]),
+                                       movie_row(n->addr + y * pitch, row, scratch[1]), row) == 0)
             y++;
         if (y != n->height) continue;
 #endif
@@ -1085,7 +1176,9 @@ int sr_movie_find_in(uint32_t lo, uint32_t hi, uint32_t stride, uint32_t fmt, ui
     SrMoviePicture *best = NULL;
     for (int i = 0; i < SR_MOVIE_NOTES; i++) {
         SrMoviePicture *n = &s_movie_notes[i];
-        if (!n->seq || n->seq <= after || n->stride != stride || n->fmt != fmt) continue;
+        /* From its first strip on, `after` excepted: a GE write between two strips is over the first.
+         * A picture behind a reordering view has another address, so it is never in [lo, hi). */
+        if (!n->seq || n->first <= after || n->stride != stride || n->fmt != fmt) continue;
         if (n->addr < lo || (uint64_t)n->addr + movie_note_bytes(n) > hi) continue;
         if (best && best->seq > n->seq) continue;
         if (!movie_note_unchanged(n)) continue;

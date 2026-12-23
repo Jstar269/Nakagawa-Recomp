@@ -70,8 +70,11 @@ Presentation enhancements operate strictly after or alongside the host graphics 
   off (`display-smoke-anime4k`, which needs a Vulkan device and a display, so it is a local gate).
   A run with it on is stamped as `SR_PRESENT_UPSCALE` is (`ACE_MODE: present upscale
   movie-anime4k`, the `phase=present_upscale` boot event and `runtime.enhancements`), so neither
-  `flight_diff.py` nor `boot_gate.py` takes it as authentic evidence. An Authentic launcher session,
-  the picture gate and the library sweep run with it `off`, whatever the environment says.
+  `flight_diff.py` nor `boot_gate.py` takes it as authentic evidence. In the player it is the
+  Enhanced part "Sharper movies" (`"movie"`: `anime4k`, `fsr1` or `off`, off for a new library) on
+  Settings > Enhanced and each title's page, and no graphics preset sets it. The launcher exports the
+  part's value for an Enhanced or Ace session and `off` for an Authentic one, never an inherited
+  value; the picture gate and the library sweep run with it `off`.
   GPU cost at 4K: 0.75 ms per present for a 480x272 frame to 3811x2160 on an RTX 3080
   (`anime4k-selftest`).
 - **Movie frames the GE presents (#2111).** With the movie upscaler on, the Vulkan GE renderer also
@@ -86,25 +89,28 @@ Presentation enhancements operate strictly after or alongside the host graphics 
   under the software GE or with the upscaler off):
   - the media HLE's own arguments when it writes a decoded picture (`sceMpegAvcDecode`, an 8888
     `sceMpegAvcCsc`, the PSMF player's video output): the picture's guest address, stride, format,
-    size and decoder handle, kept as a host-side note (`src/rt/ge_shared.h`), at most eight at a
-    time;
+    size, first row and decoder handle, kept as a host-side note (`src/rt/ge_shared.h`), at most
+    eight at a time;
   - the bytes of each noted picture's rows (width x height pixels at its stride, the bytes between
-    rows excluded), hashed when it is noted and again each time a match below relies on it;
+    rows excluded), hashed when it is noted and again each time a match below relies on it, and
+    compared once with its first pixel, to know a picture of one colour;
   - the bytes of a texture the renderer uploads (single-level, direct-colour, unswizzled, the note's
     stride and format), compared with a note's rows byte for byte until the first difference;
   - the GE state the renderer already holds: the texture address, stride and format, the descriptor
     set a draw binds, and the presented target's address, stride, format and write order.
 
   Every read is read-only, through checked guest spans and never through the read path that prepares
-  VRAM, so it pulls no GPU-held write back into guest memory. Nothing is written to guest memory,
-  guest VRAM, a guest register, a GE command or a readback, and no guest call waits on it. It adds
-  host work on the emulation thread: one hash of each picture when it is noted; for each qualifying
-  upload, a comparison with each held note of its stride and format, up to the first differing byte;
-  and a re-hash of a note when such a comparison matches, when an upload's first texel lies in the
-  picture, when a cached texture is checked again after a newer note, and when a GE present looks for
-  a picture written into its target. All of it is host work, so by design no guest-visible timing
-  depends on it under `SR_DETERMINISTIC_CLOCK=1`; that has not been measured. Under the wall clock it
-  takes host time as any host work does. It chooses only which upscaler enlarges the shown picture.
+  VRAM, so it pulls no GPU-held write back into guest memory. A picture written through one of the
+  two VRAM views that reorder bytes is read at its address in that view, as a CPU load there reads
+  it. Nothing is written to guest memory, guest VRAM, a guest register, a GE command or a readback,
+  and no guest call waits on it. It adds host work on the emulation thread: one hash of each picture
+  when it is noted; for each qualifying upload, a comparison with each held note of its stride and
+  format, up to the first differing byte; and a re-hash of a note when such a comparison matches,
+  when an upload's first texel lies in the picture, when a cached texture is checked again after a
+  newer note, and when a GE present looks for a picture written into its target. All of it is host
+  work, so no guest-visible timing depends on it under `SR_DETERMINISTIC_CLOCK=1`
+  (`display-smoke-movie`, below). Under the wall clock it takes host time as any host work does. It
+  chooses only which upscaler enlarges the shown picture.
 
   *When a frame is a movie frame.* The movie covers at least half of the shown 480 x 272 under
   the rule for its route into the GE:
@@ -124,34 +130,61 @@ Presentation enhancements operate strictly after or alongside the host graphics 
     block transfer after it, even one pixel of UI, leaves the frame to the GE (a CPU copy into VRAM
     outside the picture does not).
 
+  A title may convert a picture in strips (`sceMpegAvcCsc` takes any range of rows). A strip right
+  below a held note's rows, in the decoded picture and in guest memory alike, extends that note, so a
+  picture is one note however many strips it took. Under the target rule a GE write between two of its
+  strips counts as one after the first, and leaves the frame to the GE.
+
   A note stops matching when its rows' hash changes (a probabilistic change detector: a CPU, DMA or
   software-GE write over the picture, or the buffer reused, ends it; a GE write held only in the
   GPU's image is not seen, which the target rule covers with its write order and the texture rule by
   never matching a texture served from a target), when a later picture is written over it, when its
   decoder is deleted or released, when eight newer pictures were noted (counted as dropped), and
-  when the upscaler is off. A picture behind a swizzled VRAM view, a copy that is converted, scaled,
-  partial or copied into a GE target, a 16-bit `sceMpegAvcCsc`, and a picture sampled from a render
-  target do not match. The renderer holds eight notes. When a picture is written in more than
-  eight strips, a texture starting in an evicted strip loses that address match, but surviving
-  strips can still match when drawn separately. Two distant strips whose rectangles together cover
-  less than half the frame stay GE. Known limit: a picture of one solid colour (a fade to black)
-  is matched by any texture of its stride and format that starts with the same bytes, so while that
-  note is held, a frame that draws such a texture (a plain black background) over half the screen
-  goes to the movie upscaler, UI drawn over it included. Only the presented picture changes.
+  when the upscaler is off.
+
+  *Settled forms.* Each form a picture can reach the screen in is decided one way. When a form cannot
+  be told from ordinary graphics by what is read above, it stays a GE frame: a miss leaves today's
+  picture, a wrong match would put a menu through a movie upscaler.
+  - Movie frames: a picture in strips (above); one decoded through the 0x042 or 0x046 view of VRAM and
+    drawn through the same view; a byte-exact copy; a letterboxed one; one with UI over part of it.
+  - GE frames: a copy that is converted (a palette format included), scaled, GE-swizzled or partial; a
+    16-bit `sceMpegAvcCsc`, which writes 32-pixel blocks 64 pixels apart, not a picture; a picture
+    copied into a render target or sampled from one; a picture read through another VRAM view than it
+    was written through; strips whose drawn rectangles cover less than half the frame together (two
+    distant strips, the maintainer's rule on #2111).
+  - A picture of one colour (a fade to black) is found at its own address and never as a copy: any
+    plain texture of its stride and format would match it.
+  - Strips of a picture written out of order are separate notes of the eight held. A picture written in
+    columns keeps only its last column's note, so it stays a GE frame.
+
+  Known limit: the upscaler enlarges the frame the GE drew. Above render scale 1 the GE has already
+  stretched the movie with the game's own filter, and there is less left to enlarge: at 4x a movie on a
+  1080p screen is not enlarged at all, so the upscaler does nothing there. Anime4K runs only while its
+  doubled picture fits the picture's place.
 
   Evidence: `gpu-coherence-selftest`'s `movie-texture` and `movie-target` cases present each way
   through the production path, check every way a note stops matching, and compare one frame's guest
   VRAM with tracking on and off; `movie-strip-coverage` checks sparse, overlapping and contiguous
   strips, the half-screen threshold, overlays and framebuffer equality with tracking on and off;
-  `gpu-mips-selftest`'s `movie` cell draws a transformed, linearly
-  filtered movie quad with the mip chain bound and without it; `gpu-coherence-selftest-movie-mutant`
-  builds the renderer without the match (both cases must fail) and with the copy judged by a
-  word-wise hash (the alpha-bit cell must fail); `psmf-media-selftest` checks the notes each HLE
-  writer makes. A run's `GEGPU stats` line (`SR_GPU_STATS`) and its shutdown line (`gegpu: movie
-  frames (#2111)`) count movie frames, presents that stayed GE frames while a picture was held, and
-  dropped notes. Not measured: the guest flight events with it on and off (no flight recording has
-  been compared), guest timing with it on and off under `SR_DETERMINISTIC_CLOCK=1`, and the upscaled
-  picture itself.
+  `movie-forms` checks seventeen strips into a texture and into the target, a reordering view, a
+  black picture, a swizzled read and a partial copy; `gpu-mips-selftest`'s `movie` cell draws a
+  transformed, linearly filtered movie quad with the mip chain bound and without it;
+  `gpu-coherence-selftest-movie-mutant` builds the renderer without the match (both cases must
+  fail), with the copy judged by a word-wise hash (the alpha-bit cell must fail), with every strip a
+  picture of its own, and with a one-colour picture matched as a copy (`movie-forms` must fail);
+  `psmf-media-selftest` checks the notes each HLE writer makes. `display-smoke-movie` (a local gate
+  that needs a Vulkan device; NOT_RUN without one) runs the whole runtime: a guest that converts a
+  picture a frame with its own `sceMpegAvcCsc` calls and shows it each way, on the deterministic
+  clock, recorded at 960x544 with the upscaler off, `fsr1` and `anime4k`. The three runs are one to
+  the guest (registers, scheduler, main RAM, VRAM, calls and results, guest clock, flight events,
+  readbacks), the window's and the recording's upscaler each take every movie frame, every recorded
+  movie picture changes, Anime4K makes of them what it makes of the same pictures when the CPU
+  presents them, and a scene with no movie records the same pictures. The same guest on a renderer
+  without the match fails for both ways. A run's `GEGPU stats` line (`SR_GPU_STATS`) and its
+  shutdown line (`gegpu: movie frames (#2111)`) count movie frames, presents that stayed GE frames
+  while a picture was held, and dropped notes. Not measured: a title's own movies (the
+  *LittleBigPlanet* and *Hot Shots Tennis* intros #2111 asks for), how the upscaled picture looks on
+  them, and the cost of a movie frame at 4K with the window and a recording both upscaling.
 - **Forbidden:** Mutating GE display list commands, intercepting guest draw calls to alter gameplay geometry, or feeding host input back into the guest controller state.
 
 ### 2.3. Guest Memory and Code Hooks (`guest_memory_code_hook`)
@@ -1012,8 +1045,8 @@ part's value is the title's own, else the graphics preset's where it sets the pa
 Low and High off), else the library's. Crisp text (`text`) and full 32-bit colour (`twin`, section 10.11) are
 resolved the same way: every preset turns crisp text on, and Ultra turns full 32-bit colour on while the other
 presets leave it to the library.
-The launcher also exports `SR_MOVIE_UPSCALE=off` for an Authentic session; an Enhanced or Ace session
-keeps the inherited value, as the movie upscaler has no setting.
+Sharper movies (`"movie"`, #2111) travels the same way, as `SR_MOVIE_UPSCALE`: `anime4k` or `fsr1` for an
+Enhanced or Ace run with the part on, `off` otherwise and always for Authentic. No preset sets it.
 
 A Nakagawa Lite build (#3492; `make LITE_PROFILE=1`, which defines `SR_LITE_PROFILE`) is one game with its settings
 fixed when it is built, and no launcher starts it. Before the runtime reads any setting, `ace_lite_profile_apply`
@@ -1408,7 +1441,7 @@ that builds one clip-space matrix per camera and tests object bounds against it.
     "upscale": "off", "stick": "off", "load": "off", "twin": "off", "ssaa": "off",
     "mips": "off", "texpack": "off", "pad": "off", "shadow": "off", "peak": "off",
     "texscale": "off", "smart2d": "off", "depth": "off", "wideshape": "adaptive",
-    "glyphs": "off"
+    "glyphs": "off", "movie": "off"
   },
   "title_play": {
     "ULUS10000": {"mode": "ace", "af": "8", "texpack": "on"},
@@ -1458,7 +1491,8 @@ choice), and writes the new keys from then on:
 
 `tests/native/test_player_state.c` (`test_play_mode_settings`, `test_play_mode_settings_mapping`) checks the names,
 the precedence, the off switches at both levels and this mapping; `test_play_mode_upscale_settings` checks sharper
-enlarging (`"upscale"`: `fsr1` or `off`) and the upscaler it sets for the launch; `test_play_mode_ssaa_settings`
+enlarging (`"upscale"`: `fsr1` or `off`) and the upscaler it sets for the launch, and
+`test_play_mode_movie_settings` sharper movies (`"movie"`: `anime4k`, `fsr1` or `off`); `test_play_mode_ssaa_settings`
 checks supersampling (`"ssaa"`: `2`, `4` or `off`) and its place on the launch line; `test_play_mode_mips_settings`
 checks smooth far textures (`"mips"`: `on` or `off`) and the `mips=on` it adds to the launch line;
 `test_play_mode_texscale_settings` checks texture scaling and the smart 2D filter (`"texscale"`: `2` to `6` or `off`;

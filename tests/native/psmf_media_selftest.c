@@ -4379,7 +4379,7 @@ static void test_player_config_and_break_while_playing(void) {
 /* Movie provenance (#2111, ge_shared.h) on the PSMF player's video output: with tracking on (the
  * movie upscaler's switch), each picture scePsmfPlayerGetVideoData writes is noted where it landed,
  * with its stride, format, size and the player's handle; a buffer behind a swizzled VRAM view is
- * not; deleting the player forgets its pictures; with tracking off nothing is noted. Noting writes
+ * noted at its address in that view, and not found at the plain one; deleting the player forgets its pictures; with tracking off nothing is noted. Noting writes
  * nothing: the picture changes exactly the display buffer's bytes either way. */
 static void test_movie_provenance_psmf_player(void) {
     if (!sr_h264_backend_available()) {
@@ -4409,15 +4409,17 @@ static void test_movie_provenance_psmf_player(void) {
                   "movie-provenance: the picture changes exactly the display buffer's bytes");
             SrMoviePicture pic;
             uint32_t x = 99u, y = 99u;
-            const uint32_t canon = sr_vram_cpu_address(k_vram_dests[d].base);
+            const uint32_t canon = sr_movie_address(k_vram_dests[d].base);
             const int found = sr_movie_find_pixel(canon, 64u, 3u, &pic, &x, &y);
-            const int want = tracking && !k_vram_dests[d].swizzled;
+            const int want = tracking;
             if (found != want)
                 fprintf(stderr, "  movie provenance %s (tracking %d): found=%d want=%d\n",
                         k_vram_dests[d].name, tracking, found, want);
             CHECK(found == want, want ? "movie-provenance: the picture is noted where it landed"
-                                      : tracking ? "movie-provenance: a picture behind a swizzled view is not noted"
-                                                 : "movie-provenance: nothing is noted with tracking off");
+                                      : "movie-provenance: nothing is noted with tracking off");
+            CHECK(!k_vram_dests[d].swizzled ||
+                      !sr_movie_find_pixel(sr_vram_cpu_address(k_vram_dests[d].base), 64u, 3u, NULL, NULL, NULL),
+                  "movie-provenance: a picture behind a swizzled view is not found at the plain address");
             if (found) {
                 CHECK(x == 0u && y == 0u && pic.addr == canon && pic.stride == 64u && pic.fmt == 3u &&
                           pic.width == 64u && pic.height == 64u && pic.owner == AV_PLAYER && pic.seq > clock,
@@ -4442,7 +4444,8 @@ static void test_movie_provenance_psmf_player(void) {
 }
 
 /* Movie provenance (#2111) on sceMpegAvcCsc: an 8888 conversion notes the w x h picture at the
- * destination, with the context's handle; a 16-bit conversion, whose 32-pixel blocks lie 64 pixels
+ * destination, with the context's handle; four conversions of 16 rows, each below the last, make one
+ * note; the same rows put elsewhere, or a lower strip alone, are notes of their own; a 16-bit conversion, whose 32-pixel blocks lie 64 pixels
  * apart, notes nothing; overwriting one pixel of the picture ends its note; sceMpegDelete forgets
  * the context's pictures. */
 static void test_movie_provenance_mpeg_csc(void) {
@@ -4501,6 +4504,22 @@ static void test_movie_provenance_mpeg_csc(void) {
     CHECK(guest_mpeg_import(0x31bd0272u, MC_DESC, MC_YCBCR, MC_RANGE, 128u, MC_DEST) == 0 &&
               sr_movie_find_pixel(MC_DEST, 128u, 3u, NULL, NULL, NULL),
           "movie-csc: converting again notes the picture again");
+    /* The picture in strips: one note that grows, unless a strip lands somewhere else. */
+    const uint64_t strips = sr_movie_clock();
+    for (uint32_t row = 0; row < height; row += 16u) {
+        MEM_W32(MC_RANGE + 4u, row); MEM_W32(MC_RANGE + 12u, 16u);
+        CHECK(guest_mpeg_import(0x31bd0272u, MC_DESC, MC_YCBCR, MC_RANGE, 128u, MC_DEST + row * 512u) == 0,
+              "movie-csc: a strip converts");
+    }
+    CHECK(sr_movie_find_pixel(MC_DEST, 128u, 3u, &pic, NULL, NULL) && pic.addr == MC_DEST && pic.row == 0u &&
+              pic.height == height && pic.first == strips + 1u && pic.seq == strips + 4u,
+          "movie-csc: four strips of a picture are one note");
+    MEM_W32(MC_RANGE + 4u, 16u);
+    CHECK(guest_mpeg_import(0x31bd0272u, MC_DESC, MC_YCBCR, MC_RANGE, 128u, MC_DEST + height * 512u) == 0 &&
+              sr_movie_find_pixel(MC_DEST + height * 512u, 128u, 3u, &pic, NULL, NULL) && pic.row == 16u &&
+              pic.height == 16u && sr_movie_find_pixel(MC_DEST, 128u, 3u, &pic, NULL, NULL) && pic.height == height,
+          "movie-csc: rows of the picture that do not follow the note's are a note of their own");
+    MEM_W32(MC_RANGE + 4u, 0u); MEM_W32(MC_RANGE + 12u, height);
     /* 16-bit: a 64-pixel range, the measured shape (#302). */
     MEM_W32(MC_MODE + 4u, 0u);
     CHECK(guest_mpeg_import(0xa11c7026u, MC_DESC, MC_MODE, 0u, 0u, 0u) == 0, "movie-csc: 5650 output");

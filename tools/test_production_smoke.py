@@ -3068,6 +3068,47 @@ class TestPresenterContract(unittest.TestCase):
                 ("authentic", "off"), ("no-key", line), ("key-off", f"{line};glyphs=off"),
                 ("key-on", f"{line};glyphs=on"))}})
 
+    def test_movie_scene_route_builds_the_guest_and_a_renderer_without_the_match(self):
+        """#2111: the movie route runs the scene title, then the same objects with ge_gpu.c built without the
+        provenance match, which must fail each way a movie reaches the GE."""
+        makefile = read_makefile(ROOT)
+        recipe = makefile.split("\ndisplay-smoke-movie: display-smoke\n", 1)[1].split("\n\n", 1)[0]
+        for part in ("$(MAKE) display-smoke-scene-title",
+                     "$(MAKE) $(DISPLAY_SMOKE_TITLE_ARGS) display-smoke-scene-mutant-link",
+                     "movie-scene --build-dir $(DISPLAY_SMOKE_DIR)",
+                     "movie-scene-mutant --build-dir $(DISPLAY_SMOKE_DIR)"):
+            self.assertIn(part, recipe)
+        link = makefile.split("\ndisplay-smoke-scene-mutant-link:", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("-DNK_MOVIE_MUTANT_NO_MATCH -c src/rt/gpu_sdl3vk/ge_gpu.c", link)
+        self.assertIn(f"/{display_generator.GE_SCENE_TITLE_STEM}{display_generator.MOVIE_MUTANT_SUFFIX}$(EXE_EXT)", link)
+        self.assertIn("$(filter-out $(BUILD_DIR)/ge_gpu.o,$(RT_OBJS))", link)
+
+        def scene(result, calls):
+            def run(build_dir, title, scenes):
+                calls.append((title, scenes))
+                if result is not None:
+                    raise result
+                return 0
+            return run
+
+        with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()) as out:
+            build = Path(temp)
+            calls: list[tuple[str, tuple[str, ...]]] = []
+            killed = RuntimeError("no GE movie frame: the window's fsr1 upscaler took 0")
+            with mock.patch.object(display_generator, "movie_scene", scene(killed, calls)):
+                self.assertEqual(display_generator.movie_scene_mutant(build), 0)
+            self.assertEqual(calls, [("-no-movie-match", ("movie-texture",)), ("-no-movie-match", ("movie-target",))])
+            self.assertEqual(out.getvalue().count("DISPLAY_SMOKE_MOVIE_MUTANT status=PASS"), 2)
+            for result, failure in ((None, "passed without the provenance match"),
+                                    (RuntimeError("the runtime exited 1"), "the runtime exited 1")):
+                with self.subTest(failure=failure), self.assertRaisesRegex(RuntimeError, failure), \
+                        mock.patch.object(display_generator, "movie_scene", scene(result, calls)):
+                    display_generator.movie_scene_mutant(build)
+            missing = display_generator._NoVulkanGe("no_vulkan_device_or_window")
+            with mock.patch.object(display_generator, "movie_scene", scene(missing, calls)):
+                self.assertEqual(display_generator.movie_scene_mutant(build), 0)
+            self.assertIn("DISPLAY_SMOKE_MOVIE_MUTANT status=NOT_RUN", out.getvalue())
+
     def test_ge_scene_judgement_names_each_thing_a_feature_may_not_change(self):
         """What the guest saw, the readbacks, a register or RAM digest, the VBLANK count, a flight event:
         each difference fails by name. VRAM may differ only where the picture may, and there it must."""
