@@ -1719,8 +1719,9 @@ class GenericLauncherHostileTests(unittest.TestCase):
 
     def test_an_empty_value_of_the_wrong_type_is_refused(self) -> None:
         _write_title_runtime(self.temp_dir, self.TITLE2_GAME, exe_ext=".exe")
+        wrong: tuple[object, ...] = ([], {}, 0, False)
         for field in ("iso_path", "boot_executable", "selected_executable"):
-            for value in ([], {}, 0, False):
+            for value in wrong:
                 with self.subTest(field=field, value=value):
                     message = self._error(self._title2_manifest(**{field: value}))
                     self.assertIn(f"'{field}' must be a string", message)
