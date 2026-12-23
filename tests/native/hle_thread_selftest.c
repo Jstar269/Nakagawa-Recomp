@@ -79389,7 +79389,7 @@ enum {
     ADH2P_ROLE_HOST = 1,
     ADH2P_ROLE_JOIN = 2,
     ADH2P_ROLE_OFFLINE = 3,
-    ADH2P_ROLE_REFUSED = 4,   /* joins Local play's room with another build, then another play mode */
+    ADH2P_ROLE_REFUSED = 4,   /* joins Local play's room with another build, then another 60 FPS setting */
     ADH2P_WAIT_MS = 20000,    /* host time either child waits for the other at each meeting point */
     ADH2P_CHILD_MS = 90000,   /* host time the parent gives each child before stopping it */
     ADH2P_PORTS_TAKEN = 75,   /* a hosting child's exit status: another program bound a port it was given */

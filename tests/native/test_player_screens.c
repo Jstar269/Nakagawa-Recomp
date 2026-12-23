@@ -5945,7 +5945,8 @@ static void test_settings_pages(void) {
               "the Local play card names the host's subnet and offers its four buttons at 960 x 540");
         CHECK(flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, FLOW_ID_CARD,
                                    (const char *const[]){"can't join."}, 1u),
-              "the Local play card says to its end that another play mode or build can't join (#4952)");
+              "the Local play card says to its end that another 60 FPS game logic setting or build "
+              "can't join (#4952)");
         /* At Larger text it scrolls, as Online play's card does; nothing runs off the window. */
         g_flow_text_size_pct = 150;
         CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, NULL, 0u),
