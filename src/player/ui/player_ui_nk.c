@@ -1386,8 +1386,12 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
                      info->name, info->textures,
                      info->textures == 1u ? NK_UI_STR(ADAPTER_TEXPACK_TEXTURE)
                                           : NK_UI_STR(ADAPTER_TEXPACK_TEXTURES));
-            snprintf(player->texpack_sentence, sizeof(player->texpack_sentence),
-                     NK_UI_STR(ADAPTER_TEXPACK_IN_USE));
+            if (info->missing > 1u)
+                snprintf(player->texpack_sentence, sizeof(player->texpack_sentence),
+                         NK_UI_STR(ADAPTER_TEXPACK_MISSING), info->missing);
+            else
+                snprintf(player->texpack_sentence, sizeof(player->texpack_sentence), "%s",
+                         info->missing ? NK_UI_STR(ADAPTER_TEXPACK_MISSING_ONE) : NK_UI_STR(ADAPTER_TEXPACK_IN_USE));
         } else {
             snprintf(player->texpack_value, sizeof(player->texpack_value), "%s",
                      NK_UI_STR(ADAPTER_TEXPACK_REFUSED));

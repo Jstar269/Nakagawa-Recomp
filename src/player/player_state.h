@@ -463,6 +463,7 @@ typedef struct {
     char name[128];        /* the folder's own name */
     size_t textures;       /* the textures it lists, replacements and "leave alone" lines alike */
     size_t notes;          /* what it holds that this build reads and does not apply */
+    size_t missing;        /* the images it names that are not in it; counted for a title's page only */
     char error[256];       /* why it was refused, when !ok */
     char other_game[16];   /* refused as made for another game: the first disc ID its [games] lists */
 } PlayerTexturePackInfo;
@@ -2798,8 +2799,9 @@ const char *player_settings_title_pack(const PlayerSettings *settings, const cha
  * image: an image that is missing or does not decode is skipped when the game draws it. */
 bool player_texture_pack_inspect(const char *path, const char *disc_id,
                                  PlayerTexturePackInfo *out);
-/* A title's texture pack (its Enhanced page). Choosing reads the pack first: one that fails is
- * refused with a TEXTURE_PACK_REFUSED message and nothing changes; one that reads is stored and
+/* A title's texture pack (its Enhanced page). Choosing takes the pack in `path`, or the one in the
+ * places nk_texrepl_find_pack looks below it (a memory stick's PSP/TEXTURES/<disc ID>, a folder it was
+ * unpacked in), kept where it is, and reads it first: one that fails is refused with a TEXTURE_PACK_REFUSED message and nothing changes; one that reads is stored and
  * the title's Texture pack part is set On. Returns whether it was stored. Removing forgets the
  * folder (the folder itself is untouched) and returns the part to the library's. */
 bool player_app_set_title_pack(PlayerApp *app, int game_index, const char *path);

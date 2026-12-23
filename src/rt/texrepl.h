@@ -110,11 +110,25 @@ typedef struct NkTexRepl NkTexRepl;
 NkTexRepl *nk_texrepl_open(const char *path, uint64_t budget_bytes, char *err, size_t err_cap);
 void nk_texrepl_close(NkTexRepl *pack);
 
+/* The pack in a folder a person chose, which may be the pack itself or a folder it lies in (#2580):
+ *   1. the folder, when it holds a textures.ini, a textures.zip or an image named for a texture;
+ *   2. the game's own folder where PSP emulators keep packs: PSP/TEXTURES/<disc ID> under a memory
+ *      stick's root (or under a memstick folder in it), TEXTURES/<disc ID>, or <disc ID>, the letters'
+ *      case and the ID's '-' or '_' ignored;
+ *   3. the folder's only subfolder, as when a pack was unpacked with its own folder, looked at the same
+ *      way, twice at most, and never one named for another game.
+ * Writes the pack's folder to `out` and returns 1; or, when nothing in those places is a pack, `folder`
+ * as given and 0. `disc_id` may be NULL. It lists folders and reads no file; links are not followed. */
+int nk_texrepl_find_pack(const char *folder, const char *disc_id, char *out, size_t cap);
+
 /* 1 when the pack is read from a ZIP (a .zip path, or a folder's textures.zip). */
 int nk_texrepl_is_zip(const NkTexRepl *pack);
 NkTexReplHash nk_texrepl_hash_kind(const NkTexRepl *pack);
 /* How many textures the pack lists (replacements and "leave alone" lines alike). */
 size_t nk_texrepl_entry_count(const NkTexRepl *pack);
+/* How many of the images the pack names are not in it. Each counts once, however many textures name it;
+ * the game draws those textures itself. One look-up an image, and no image is read. */
+size_t nk_texrepl_missing_count(const NkTexRepl *pack);
 /* What was read but not applied, one line each; the last line says how many more were dropped. */
 size_t nk_texrepl_diag_count(const NkTexRepl *pack);
 const char *nk_texrepl_diag(const NkTexRepl *pack, size_t index);

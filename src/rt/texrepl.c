@@ -1485,17 +1485,21 @@ static int ends_with_ci(const char *s, const char *suffix) {
 /* Whether a file of this name is one this module decodes. */
 static int image_name_decoded(const char *name) { return ends_with_ci(name, ".png") || ends_with_ci(name, ".dds"); }
 
-/* A file in the pack's root named for a texture, as PPSSPP's ScanForHashNamedFiles takes one: a
- * name of 24 characters, or 26 to 27 with '_' at the 25th, before a .png, .dds, .ktx2 or .zim
- * extension, and not starting with '.'. Each is listed; only PNG and DDS are decoded. */
+/* A name PPSSPP's ScanForHashNamedFiles takes as an image for a texture: 24 characters, or 26 to 27 with
+ * '_' at the 25th, before a .png, .dds, .ktx2 or .zim extension, and not starting with '.'. Returns the
+ * length before the extension, or 0. */
+static size_t hash_name_stem(const char *name) {
+    const char *dot = name[0] == '.' ? NULL : strrchr(name, '.');
+    if (!dot) return 0;
+    const size_t stem = (size_t)(dot - name);
+    if (!(stem == 24 || (stem >= 26 && stem <= 27 && name[24] == '_'))) return 0;
+    return image_name_decoded(name) || ends_with_ci(name, ".ktx2") || ends_with_ci(name, ".zim") ? stem : 0;
+}
+
+/* Lists a file in the pack's root that is named for a texture; only PNG and DDS are decoded. */
 static int scan_name(NkTexRepl *p, const char *name) {
-    if (!name || !*name || name[0] == '.') return 1;
-    const char *dot = strrchr(name, '.');
-    if (!dot) return 1;
-    size_t stem = (size_t)(dot - name);
-    if (!(stem == 24 || (stem >= 26 && stem <= 27 && name[24] == '_'))) return 1;
-    const int decoded = image_name_decoded(name);
-    if (!decoded && !ends_with_ci(name, ".ktx2") && !ends_with_ci(name, ".zim")) return 1;
+    const size_t stem = name ? hash_name_stem(name) : 0;
+    if (!stem) return 1;
     char base[40];
     memcpy(base, name, stem);
     base[stem] = '\0';
@@ -1503,7 +1507,7 @@ static int scan_name(NkTexRepl *p, const char *name) {
     uint32_t h;
     int level;
     if (!parse_hash_name(base, &ck, &h, &level)) return 1;
-    if (!decoded) p->undecoded_listed++;
+    if (!image_name_decoded(name)) p->undecoded_listed++;
     return record_push(p, ck, h, level, name);
 }
 
@@ -1621,6 +1625,115 @@ static const char *read_reason(PackRead why) {
     case PACK_READ_OUTSIDE: return "it resolves outside the pack folder (a link or junction)";
     default: return "it is missing or cannot be opened";
     }
+}
+
+/* ----------------------------------------------------------------------------- finding a pack */
+
+/* What one listing of a folder looks for. */
+typedef struct {
+    int pack;                        /* it holds a textures.ini, a textures.zip or a hash-named image */
+    const char *want;                /* the subfolder wanted: this name in any case, or (want_id) this disc ID */
+    int want_id;
+    char match[256];                 /* that subfolder, as the listing names it */
+    char only[256];                  /* a subfolder, hidden ones and __MACOSX not counted */
+    size_t folders;
+} FolderLook;
+
+static bool folder_look_entry(const char *name, bool is_dir, void *ctx) {
+    FolderLook *k = (FolderLook *)ctx;
+    const size_t n = strlen(name);
+    if (!is_dir) {
+        uint64_t key;
+        uint32_t hash;
+        int level;
+        if (ci_equal(name, "textures.ini") || ci_equal(name, "textures.zip") ||
+            (hash_name_stem(name) && parse_hash_name(name, &key, &hash, &level))) k->pack = 1;
+        return true;
+    }
+    if (n >= sizeof(k->only) || name_is_dot_or_mac(name, n)) return true;
+    k->folders++;
+    memcpy(k->only, name, n + 1u);
+    if (k->want && !k->match[0]) {
+        char id[NK_TEXREPL_GAME_ID_MAX];
+        if (k->want_id ? game_id_normal(name, id) != 0 && strcmp(id, k->want) == 0 : ci_equal(name, k->want))
+            memcpy(k->match, name, n + 1u);
+    }
+    return true;
+}
+
+static int folder_look(const char *dir, const char *want, int want_id, FolderLook *k) {
+    memset(k, 0, sizeof(*k));
+    k->want = want;
+    k->want_id = want_id;
+    return nk_platform_list_dir(dir, folder_look_entry, k);
+}
+
+/* Goes from `at` into the subfolder named `want`; 0, with `at` unchanged, when it has none or no room. */
+static int folder_enter(char *at, size_t cap, const char *want, int want_id) {
+    FolderLook k;
+    const size_t n = strlen(at);
+    if (!folder_look(at, want, want_id, &k) || !k.match[0]) return 0;
+    const char *sep = n && (at[n - 1u] == '/' || at[n - 1u] == '\\') ? "" : "/";
+    if ((size_t)snprintf(at + n, cap - n, "%s%s", sep, k.match) < cap - n) return 1;
+    at[n] = '\0';
+    return 0;
+}
+
+/* A disc ID's shape in its normal form: four letters and five digits. */
+static int looks_like_disc_id(const char *id) {
+    for (int i = 0; i < 9; i++)
+        if (i < 4 ? !isalpha((unsigned char)id[i]) : !isdigit((unsigned char)id[i])) return 0;
+    return id[9] == '\0';
+}
+
+int nk_texrepl_find_pack(const char *folder, const char *disc_id, char *out, size_t cap) {
+    static const char *const kPlaces[][3] = {   /* the folders above the one named for the game */
+        { "PSP", "TEXTURES", NULL }, { "memstick", "PSP", "TEXTURES" }, { "TEXTURES", NULL, NULL }, { NULL, NULL, NULL },
+    };
+    char at[1024], tried[1024], id[NK_TEXREPL_GAME_ID_MAX] = "", other[NK_TEXREPL_GAME_ID_MAX];
+    if (!folder || !out || !cap) return 0;
+    snprintf(out, cap, "%s", folder);
+    if (strlen(folder) >= sizeof(at)) return 0;
+    snprintf(at, sizeof(at), "%s", folder);
+    if (!disc_id || !game_id_normal(disc_id, id)) id[0] = '\0';
+    for (int down = 0;; down++) {
+        FolderLook k;
+        if (!folder_look(at, NULL, 0, &k)) return 0;
+        if (k.pack) break;
+        int found = 0;
+        for (size_t i = 0; id[0] && !found && i < sizeof(kPlaces) / sizeof(kPlaces[0]); i++) {
+            int in = 1;
+            FolderLook g;
+            memcpy(tried, at, sizeof(tried));
+            for (int j = 0; j < 3 && in && kPlaces[i][j]; j++) in = folder_enter(tried, sizeof(tried), kPlaces[i][j], 0);
+            found = in && folder_enter(tried, sizeof(tried), id, 1) && folder_look(tried, NULL, 0, &g) && g.pack;
+        }
+        if (found) {
+            memcpy(at, tried, sizeof(at));
+            break;
+        }
+        if (down == 2 || k.folders != 1 ||
+            (game_id_normal(k.only, other) && looks_like_disc_id(other) && strcmp(other, id) != 0) ||
+            !folder_enter(at, sizeof(at), k.only, 0)) return 0;
+    }
+    if (strlen(at) >= cap) return 0;
+    snprintf(out, cap, "%s", at);
+    return 1;
+}
+
+size_t nk_texrepl_missing_count(const NkTexRepl *p) {
+    size_t missing = 0;
+    char path[1400];
+    for (size_t i = 0; p && i < p->image_n; i++) {
+        const char *file = p->images[i].file;
+        if (p->zip) {
+            missing += zip_find(p, file) == NULL;
+            continue;
+        }
+        missing += !path_inside_pack(file) || snprintf(path, sizeof(path), "%s/%s", p->dir, file) >= (int)sizeof(path) ||
+                   !nk_platform_file_exists(path);
+    }
+    return missing;
 }
 
 static NkTexRepl *open_fail(NkTexRepl *p) {

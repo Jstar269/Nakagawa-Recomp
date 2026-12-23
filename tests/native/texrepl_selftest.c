@@ -27,6 +27,8 @@
  *     BC7 in every mode and partition against two other decoders' output, a mip chain inside one file, every cut length and every bad header field refused by name;
  *   - a chain with every level pinned, the part of the texture a [hashranges] line gives its image, and the
  *     steps a texel is sampled in for an image of any size;
+ *   - the pack found below a chosen folder (a memory stick's root, a folder it was unpacked in), another
+ *     game's never taken, and the count of images a pack names and does not hold;
  *   - the project sort on McIlroy's adversary, with packs in the order that costs qsort most;
  *   - [hashranges] indexed and capped; DEFLATE padding refused. With ignoreAddress (PPSSPP 2.0, #4137),
  *     a hash range at address 0 applies to every texture of that size with no range of its own; without
@@ -2991,6 +2993,86 @@ static void test_chain_lookup(void) {
     nk_texrepl_close(p);
 }
 
+static void find_file(const char *rel) {
+    char dir[600];
+    snprintf(dir, sizeof(dir), "%s/texrepl_find/%s", s_root, rel);
+    char *slash = strrchr(dir, '/');
+    *slash = '\0';
+    nk_platform_mkdir_p(dir);
+    *slash = '/';
+    write_text(dir, "[options]\nhash = quick\n");
+}
+
+/* Where nk_texrepl_find_pack looks below a chosen folder, and what it never takes. */
+static void test_find_pack(void) {
+    static const char *const kFiles[] = {
+        "itself/textures.ini", "itself/PSP/TEXTURES/ULUS10515/textures.ini",
+        "zipped/textures.zip", "named/0880c00000000303aaaa0001_1.dds",
+        "stick/PSP/TEXTURES/ULUS10515/textures.ini", "stick/PSP/TEXTURES/ULES00001/textures.ini",
+        "portable/memstick/PSP/TEXTURES/ULUS10515/textures.ini", "portable/assets/x.txt",
+        "case/psp/Textures/ulus-10515/textures.ini", "psp folder/TEXTURES/ULUS10515/textures.ini",
+        "textures folder/ULUS10515/textures.ini", "textures folder/ULES00001/textures.ini",
+        "unpacked/Great pack/textures.ini", "unpacked/__MACOSX/x.txt", "unpacked/read me.txt",
+        "twice/a/b/textures.ini", "too deep/a/b/c/textures.ini", "two/a/textures.ini", "two/b/textures.ini",
+        "other game/ULES00001/textures.ini", "other stick/PSP/TEXTURES/ULES00001/textures.ini",
+        "empty id/PSP/TEXTURES/ULUS10515/x.txt", "empty id/more/x.txt",
+    };
+    static const struct { const char *folder, *found; } kFind[] = {
+        { "itself", "" }, { "zipped", "" }, { "named", "" }, { "stick", "/PSP/TEXTURES/ULUS10515" },
+        { "stick/PSP", "/TEXTURES/ULUS10515" }, { "stick/PSP/TEXTURES", "/ULUS10515" },
+        { "portable", "/memstick/PSP/TEXTURES/ULUS10515" }, { "case", "/psp/Textures/ulus-10515" },
+        { "psp folder", "/TEXTURES/ULUS10515" }, { "textures folder", "/ULUS10515" }, { "unpacked", "/Great pack" },
+        { "twice", "/a/b" }, { "too deep", NULL }, { "two", NULL }, { "other game", NULL }, { "other stick", NULL },
+        { "empty id", NULL }, { "not there", NULL },
+    };
+    char folder[600], want[700], got[1024];
+    for (size_t i = 0; i < sizeof(kFiles) / sizeof(kFiles[0]); i++) find_file(kFiles[i]);
+    for (size_t i = 0; i < sizeof(kFind) / sizeof(kFind[0]); i++) {
+        snprintf(folder, sizeof(folder), "%s/texrepl_find/%s", s_root, kFind[i].folder);
+        snprintf(want, sizeof(want), "%s%s", folder, kFind[i].found ? kFind[i].found : "");
+        const int found = nk_texrepl_find_pack(folder, "ULUS-10515", got, sizeof(got));
+        CHECK(found == (kFind[i].found != NULL) && !strcmp(got, want), "the pack in \"%s\": %d, \"%s\"", kFind[i].folder,
+              found, got + strlen(s_root));
+    }
+    /* With no disc ID only the folder itself and a lone subfolder count, and a short buffer takes nothing. */
+    snprintf(folder, sizeof(folder), "%s/texrepl_find/stick", s_root);
+    CHECK(!nk_texrepl_find_pack(folder, NULL, got, sizeof(got)) && !strcmp(got, folder), "a stick with no disc ID: \"%s\"", got);
+    CHECK(!nk_texrepl_find_pack(folder, "ULUS10515", got, strlen(folder) + 10u) && !strcmp(got, folder),
+          "a found folder longer than the buffer: \"%s\"", got);
+    snprintf(folder, sizeof(folder), "%s/texrepl_find/unpacked/", s_root);
+    snprintf(want, sizeof(want), "%sGreat pack", folder);
+    CHECK(nk_texrepl_find_pack(folder, NULL, got, sizeof(got)) && !strcmp(got, want), "a folder ending in '/': \"%s\"", got);
+}
+
+/* The images a pack names and does not hold, in a folder and in a ZIP: each once, whatever names it. */
+static void test_missing_count(void) {
+    static const char ini[] = "[options]\nhash = quick\n[hashes]\n0880a10000000101000000a1 = here.png\n"
+                              "0880a10000000101000000a2 = sub/here too.png|gone.png\n"
+                              "0880a10000000101000000a3 = gone.png\n0880a10000000101000000a4 = sub/gone.dds\n"
+                              "0880a10000000101000000a5 =\n";
+    char dir[512], path[600], err[256] = "";
+    make_pack(dir, sizeof(dir), "texrepl_missing/sub");
+    make_pack(dir, sizeof(dir), "texrepl_missing");
+    save_png_spec("texrepl_missing", "here.png", 1, 1, 0x501u);
+    save_png_spec("texrepl_missing", "sub/here too.png", 1, 1, 0x502u);
+    save_png_spec("texrepl_missing", "0880a10000000101000000a6.png", 1, 1, 0x503u);
+    pack_path(path, sizeof(path), "texrepl_missing", "textures.ini");
+    write_text(path, ini);
+    NkTexRepl *p = nk_texrepl_open(dir, 0, err, sizeof(err));
+    CHECK(p && nk_texrepl_missing_count(p) == 2, "a folder with two missing names: %zu (%s)", nk_texrepl_missing_count(p), err);
+    nk_texrepl_close(p);
+    Zw z;
+    memset(&z, 0, sizeof(z));
+    zw_add_text(&z, "textures.ini", ini, 0);
+    zw_add_text(&z, "HERE.png", "x", 0);
+    zw_add_text(&z, "sub/here too.png", "x", 0);
+    zw_finish(&z, rooted("texrepl_missing.zip"), 0);
+    p = nk_texrepl_open(rooted("texrepl_missing.zip"), 0, err, sizeof(err));
+    CHECK(p && nk_texrepl_missing_count(p) == 2, "a ZIP with two missing names: %zu (%s)", nk_texrepl_missing_count(p), err);
+    nk_texrepl_close(p);
+    CHECK(nk_texrepl_missing_count(NULL) == 0, "no pack");
+}
+
 /* The shared images' guards. A full budget: an image the budget cannot hold now is not read again
  * on each lookup while the held ones stay pinned. A mip level whose image is the wrong size is not
  * decoded, nor read again once its size is known. A chain whose level 0 image proved unusable
@@ -4347,6 +4429,8 @@ int main(int argc, char **argv) {
     test_dds_bc7();
     test_dds_refusals();
     test_dds_pack();
+    test_find_pack();
+    test_missing_count();
     test_lattice();
     test_chain_lookup();
     test_image_guards();

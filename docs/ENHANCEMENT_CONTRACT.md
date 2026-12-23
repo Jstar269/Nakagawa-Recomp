@@ -1657,8 +1657,15 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
 `src/core/nk_psp_inflate.c`, DDS images through `src/rt/texrepl_dds.c`) and its hook in `ge_gpu.c`'s scaled-copy path (`tex_xs_offer`, section 10.10).
 
 - **Settings.** A game's Enhanced page (section 10.5) has a **Texture pack folder** row: the player picks the pack's
-  folder (one that holds a `textures.zip` is read from that ZIP, below), and the row shows the folder's name and how
-  many textures it lists, or why it was refused. The part **Texture pack** (`"texpack"`, on or off) turns it on and
+  folder (one that holds a `textures.zip` is read from that ZIP, below), and the row shows the folder's name, how
+  many textures it lists and how many of the images it names are missing, or why it was refused. The folder picked may
+  also be one the pack lies in (`nk_texrepl_find_pack`, #2580). When it holds no `textures.ini`, `textures.zip` or
+  hash-named image itself, the player looks for the game's own pack folder, where PSP emulators keep it:
+  `PSP/TEXTURES/<disc ID>`, `memstick/PSP/TEXTURES/<disc ID>`, `TEXTURES/<disc ID>` or `<disc ID>` below it, letter
+  case and a `-` or `_` in the ID ignored. Failing that it goes into the folder's only subfolder, twice at most, never
+  into one named for another game, and looks the same way there. The folder found is the one stored, and the pack
+  stays where it is: nothing is copied. With nothing found, the folder picked is read as it is. The missing images are
+  counted when the page opens or the pack changes, by one look-up for each image, not at each launch. The part **Texture pack** (`"texpack"`, on or off) turns it on and
   off for the library and for each title; choosing a pack turns it on for that title. The launch line then carries
   `texpack=on` and the launcher exports the folder as `SR_TEX_REPLACE` (section 10.1), which the runtime also takes
   as a ZIP file's path. `SR_TEX_REPLACE_BUDGET_MB` (1 to 8192, default 256, inherited) bounds the host memory its
@@ -2116,9 +2123,10 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   texture at each constant level and at each automatic one, with a pack that brings every level and one that brings
   level 0 alone, and checks that new bytes in level 2 retire the copy. The same cells run under the host twin, pixel
   for pixel. `tex-mips-selftest` checks how a missing level is made, and `tex-scale-selftest` that a worker makes it.
-  `ace-selftest` checks the key (optional, off when missing, on or off only, written after `peak` and before
-  `cull`); `test_player_state`'s `test_play_mode_texpack_settings` checks the settings round trip, the
-  refusals, the line and the folder a launch gets. Its `test_texture_pack_path_rules` checks device refusal through
+  `texrepl-selftest` also finds the pack below a chosen folder in each of those places, never another game's, and
+  counts the images a folder and a ZIP name and do not hold. `ace-selftest` checks the key (optional, off when missing, on or off only, written after `peak` and before
+  `cull`); `test_player_state`'s `test_play_mode_texpack_settings` checks the settings round trip, a pack
+  chosen by its memory stick's root and the page's count of missing images, the refusals, the line and the folder a launch gets. Its `test_texture_pack_path_rules` checks device refusal through
   inspect, choosing and settings load on Windows, retained extended-length filesystem choices, and real POSIX
   packs whose folder names resemble devices; `test_launch_resolution` checks that only a `texpack=on`
   line exports the folder. `gpu-texscale-selftest`'s `dump` cell checks the dump in a folder whose name holds

@@ -360,8 +360,10 @@ absence of regressions with a real game and pack have not been measured.
 
 1. Put the pack's folder anywhere on your PC.
 2. On the game's page, open **Enhanced options** and choose **Texture pack folder**. Pick the folder that holds the
-   `textures.ini`, the image files or the `textures.zip`. The row then shows the folder's name and how many textures
-   it lists, and **Texture pack** turns on for that game.
+   `textures.ini`, the image files or the `textures.zip`. You can also pick a memory stick folder that has the pack in
+   `PSP/TEXTURES/<disc ID>`, or the folder the pack was unpacked into: Nakagawa finds the pack there and uses it in
+   place. The row then shows the folder's name and how many textures it lists, and **Texture pack** turns on for that
+   game. If the pack names images it doesn't hold, the row says how many.
 3. Play the game in Enhanced or Ace. In Authentic, the pack is not used.
 
 Choose an ordinary filesystem folder. On Windows, device-namespace paths and paths with a reserved name such as

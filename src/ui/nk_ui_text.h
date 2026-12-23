@@ -1338,11 +1338,13 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ADAPTER_LOADING_ACE_REQUIRED "Short waits works only in Ace, with a build that names the game's loading waits. Automatic also works in Enhanced."
 #define NK_UI_EN_ADAPTER_MODE_ACE_DESCRIPTION "Ace is Enhanced plus this game's own 60 FPS game logic."
 #define NK_UI_EN_ADAPTER_TEXPACK_NONE "None"
-#define NK_UI_EN_ADAPTER_TEXPACK_CHOOSE "Choose the folder of a texture pack you made or downloaded for this game. " "Nakagawa ships none."
+#define NK_UI_EN_ADAPTER_TEXPACK_CHOOSE "Choose the folder of a texture pack you made or downloaded for this game, or a memory stick folder with one in PSP/TEXTURES. " "Nakagawa ships none."
 #define NK_UI_EN_ADAPTER_TEXPACK_COUNT "%s \xC2\xB7 %zu %s"
 #define NK_UI_EN_ADAPTER_TEXPACK_TEXTURE "texture"
 #define NK_UI_EN_ADAPTER_TEXPACK_TEXTURES "textures"
 #define NK_UI_EN_ADAPTER_TEXPACK_IN_USE "Used while Texture pack is on and the game runs Enhanced or Ace."
+#define NK_UI_EN_ADAPTER_TEXPACK_MISSING_ONE "1 image this pack names is missing, so its texture stays as the game draws it. " NK_UI_EN_ADAPTER_TEXPACK_IN_USE
+#define NK_UI_EN_ADAPTER_TEXPACK_MISSING "%zu images this pack names are missing, so their textures stay as the game draws them. " NK_UI_EN_ADAPTER_TEXPACK_IN_USE
 #define NK_UI_EN_ADAPTER_TEXPACK_REFUSED "Refused"
 #define NK_UI_EN_ADAPTER_TEXPACK_REFUSAL_DETAILS "This pack can't be used: %s. Fix it in place; it is read again when you open this page or start the game."
 #define NK_UI_EN_ADAPTER_TEXPACK_UNREAD "it was not read"

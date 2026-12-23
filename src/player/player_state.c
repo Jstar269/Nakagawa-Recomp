@@ -4413,8 +4413,9 @@ const char *player_settings_title_pack(const PlayerSettings *settings, const cha
                                                               : NULL;
 }
 
-bool player_texture_pack_inspect(const char *path, const char *disc_id,
-                                 PlayerTexturePackInfo *out) {
+/* player_texture_pack_inspect, and with `count_missing` a look-up for every image the pack names. */
+static bool texture_pack_read(const char *path, const char *disc_id, bool count_missing,
+                              PlayerTexturePackInfo *out) {
     if (!out) return false;
     memset(out, 0, sizeof(*out));
     if (!path || !path[0]) {
@@ -4458,9 +4459,15 @@ bool player_texture_pack_inspect(const char *path, const char *disc_id,
     }
     out->textures = nk_texrepl_entry_count(pack);
     out->notes = nk_texrepl_diag_count(pack);
+    if (count_missing) out->missing = nk_texrepl_missing_count(pack);
     nk_texrepl_close(pack);
     out->ok = true;
     return true;
+}
+
+bool player_texture_pack_inspect(const char *path, const char *disc_id,
+                                 PlayerTexturePackInfo *out) {
+    return texture_pack_read(path, disc_id, false, out);
 }
 
 /* Reads the pack of the title `key` into the page's cache. */
@@ -4474,7 +4481,7 @@ static void player_app_refresh_pack_page(PlayerApp *app, const char *key) {
     }
     snprintf(app->texpack_page_path, sizeof(app->texpack_page_path), "%s",
              app->settings.title_packs[index].path);
-    (void)player_texture_pack_inspect(app->texpack_page_path, key, &app->texpack_page_info);
+    (void)texture_pack_read(app->texpack_page_path, key, true, &app->texpack_page_info);
 }
 
 /* After a title's pack changes: refreshes the page's cache when it holds that title or none, and
@@ -4501,12 +4508,15 @@ bool player_app_set_title_pack(PlayerApp *app, int game_index, const char *path)
     PlayerTitlePlay entry;
     if (!title_play_entry(app, game_index, &entry)) return false;
     PlayerTexturePackInfo info;
-    char message[512];
+    char message[512], found[NK_MAX_PATH];
+    /* A path the player could not keep is refused as it is, before any folder is listed. */
+    if (!texpack_path_problem(path) && nk_texrepl_find_pack(path, entry.key, found, sizeof(found)))
+        path = found;
     if (!player_texture_pack_inspect(path, entry.key, &info)) {
         snprintf(message, sizeof(message),
                  "Nakagawa read the folder you chose as a texture pack and refused it: %s. Nothing "
                  "was changed. Choose the folder that holds the pack's textures.ini or its PNG "
-                 "files.", info.error);
+                 "or DDS files.", info.error);
         player_app_set_error(app, "TEXTURE_PACK_REFUSED", "Texture pack not used", message,
                              "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY
                                                                     : app->active_view);
