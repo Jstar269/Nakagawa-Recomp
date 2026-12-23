@@ -600,6 +600,31 @@ class RuntimeModuleTranslation(unittest.TestCase):
                 self.assertIn(f"codegen: {name}: ", err)
                 self.assertEqual({path.name: path.read_bytes() for path in out.parent.iterdir()}, before)
 
+    def test_a_fault_in_a_shared_unit_alone_is_refused(self):
+        # The game's own units stay whole here, so only the check of the shared ones can refuse.
+        out = Path(self.tmp.name) / "refused_shared" / "g_recomp.c"
+        out.parent.mkdir()
+        arguments = [str(self.main), str(out), "--base=0x08940000",
+                     *[f"--extra-elf={path}@runtime" for _spec, path in self.overlays]]
+        real_units = codegen.shared_library_units
+
+        def drop(module, options=None):
+            (name, bodies), *rest = real_units(module, options=options)
+            return [(name, bodies[1:]), *rest]
+
+        def repeat(module, options=None):
+            (name, bodies), *rest = real_units(module, options=options)
+            return [(name, [*bodies, bodies[0]]), *rest]
+
+        for name, fault in (("GENERATED_UNIT_BODY_MISSING", drop), ("GENERATED_UNIT_BODY_REPEATED", repeat)):
+            with self.subTest(fault=name), \
+                    unittest.mock.patch.object(codegen, "shared_library_units", side_effect=fault) as units:
+                status, _out, err = run_codegen(arguments)
+                units.assert_called()
+                self.assertEqual(status, 1)
+                self.assertIn(f"codegen: {name}: ", err)
+                self.assertEqual(list(out.parent.iterdir()), [])
+
     def test_chunks_of_an_earlier_run_go_past_a_gap(self):
         # The build links every <game>_recomp_<n>.c it finds, so one left behind a missing
         # number would join it (#4967).
