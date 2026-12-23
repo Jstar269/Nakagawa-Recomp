@@ -14933,23 +14933,38 @@ static void test_adhoc_online_real_tcp_loopback_e2e(void) {
 /* ---- #4085 Local play: a game hosts the room only when the launcher says so ---------------- */
 static int s_lp_wait_connected;
 static int s_lp_connected;
-static int s_lp_freed_at_term;
-static uint16_t s_lp_ports[2];
+static int s_lp_closed_at_term;
+extern void sr_hle_test_lan_host_any_port(bool on);
+extern void sr_hle_test_lan_host_ports(uint16_t *lobby_port, uint16_t *data_port);
 
-/* Whether nothing has 127.0.0.1:port bound: a bind of it succeeds. */
-static bool lp_port_free(uint16_t port) {
+/* A connection to 127.0.0.1:port. */
+static adh_p2_sock_t lp_connect(uint16_t port) {
     adh_p2_sock_t s = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in sa;
-    if (s == ADH_P2_BAD_SOCK) return false;
+    if (s == ADH_P2_BAD_SOCK) return s;
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
     sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     sa.sin_port = htons(port);
-    const bool ok = bind(s, (struct sockaddr *)&sa, sizeof(sa)) == 0;
-    adh_p2_close_sock(s);
-    return ok;
+    if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        adh_p2_close_sock(s);
+        return ADH_P2_BAD_SOCK;
+    }
+    return s;
 }
 
+/* Whether the other end closes or resets the connection; closes this end. */
+static bool lp_ended(adh_p2_sock_t s) {
+    fd_set set;
+    struct timeval tv = {5, 0};
+    char byte;
+    if (s == ADH_P2_BAD_SOCK) return false;
+    FD_ZERO(&set);
+    FD_SET(s, &set);
+    const bool ended = select((int)s + 1, &set, NULL, NULL, &tv) > 0 && recv(s, &byte, 1, 0) <= 0;
+    adh_p2_close_sock(s);
+    return ended;
+}
 
 /* The game's ad hoc session as a game opens it: Net, Adhocctl, a handler and Create; with
  * s_lp_wait_connected, the wait for CONNECTED; then Term, which ends the session. */
@@ -14967,9 +14982,16 @@ static void lp_main_fn(CpuState *cpu) {
     if (started && s_lp_wait_connected) adh_p2_wait_state(cpu, 1u, 1u);
     s_lp_connected = started && adh_state() == 1u && s_adh_events >= 1u &&
                      ADH_AT(0).event == 1 && ADH_AT(0).error == 0u;
+    /* Term ends the session, and the room with it: a connection to each listener ends. The port
+     * numbers prove nothing then, since another program may take one as soon as it is free (#5409). */
+    uint16_t lobby_port = 0u, data_port = 0u;
+    sr_hle_test_lan_host_ports(&lobby_port, &data_port);
+    const bool room = lobby_port && data_port;
+    const adh_p2_sock_t to_lobby = room ? lp_connect(lobby_port) : ADH_P2_BAD_SOCK;
+    const adh_p2_sock_t to_data = room ? lp_connect(data_port) : ADH_P2_BAD_SOCK;
     (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
-    /* Term ends the session, and the room with it. */
-    s_lp_freed_at_term = lp_port_free(s_lp_ports[0]) && lp_port_free(s_lp_ports[1]);
+    const bool lobby_ended = lp_ended(to_lobby), data_ended = lp_ended(to_data);
+    s_lp_closed_at_term = lobby_ended && data_ended;
     (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
 }
 
@@ -15069,22 +15091,17 @@ static void test_local_play_host_lifecycle(void) {
     adh_p2_close_listener(watch);
     adh_p2_close_listener(spare);
 
-    /* On: the game hosts on the server's address and its own client joins there. */
-    uint16_t lp = 0u, dp = 0u;
-    adh_p2_sock_t a = lp_listen(&lp);
-    adh_p2_sock_t b = lp_listen(&dp);
-    expect(a != ADH_P2_BAD_SOCK && b != ADH_P2_BAD_SOCK, "local play: two free ports found");
-    if (a != ADH_P2_BAD_SOCK) adh_p2_close_listener(a);
-    if (b != ADH_P2_BAD_SOCK) adh_p2_close_listener(b);
-    snprintf(spec, sizeof(spec), "127.0.0.1:%u,%u", (unsigned)lp, (unsigned)dp);
-    s_lp_ports[0] = lp;
-    s_lp_ports[1] = dp;
-    s_lp_freed_at_term = 0;
+    /* On: the game hosts on the server's address and its own client joins there. The host takes
+     * ports the system picks, never ports found free before it binds them (#5409); the two-process
+     * test below has it bind the ports SR_ADHOC_SERVER names. */
+    s_lp_closed_at_term = 0;
+    sr_hle_test_lan_host_any_port(true);
     /* The runtime tells the player when its room opens and closes (#4747). */
     const char *room_events = HLE_BUILD_ROOT "/local_play_room_events.txt";
     remove(room_events);
     hle_test_setenv("SR_BOOT_EVENT_FILE", room_events);
     lp_run("1", spec, "127.0.0.1/8", 1);
+    sr_hle_test_lan_host_any_port(false);
     hle_test_setenv("SR_BOOT_EVENT_FILE", NULL);
     {
         char text[512] = "";
@@ -15103,8 +15120,8 @@ static void test_local_play_host_lifecycle(void) {
            "local play: SR_LOCAL_PLAY_HOST naming the server's address opens the two listeners");
     expect(s_lp_connected,
            "local play: the game's own client creates its group on its own host (CONNECTED)");
-    expect(s_lp_freed_at_term,
-           "local play: sceNetAdhocctlTerm stops the host and frees both ports");
+    expect(s_lp_closed_at_term,
+           "local play: sceNetAdhocctlTerm stops the host and closes both listeners");
 #ifdef _WIN32
     WSACleanup();
 #endif

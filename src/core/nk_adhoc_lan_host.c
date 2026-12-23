@@ -1558,6 +1558,17 @@ void nk_lan_host_work_for_test(const NkLanHost *h, NkLanHostWorkForTest *out) {
     out->rx_bytes_moved = h->rx_moved;
     out->ptp_bytes_queued = h->ptp_bytes_queued;
     out->frames_last_pump = h->frames_last_pump;
+    for (unsigned i = 0u; i < NK_LAN_HOST_MAX_DATA; i++) {
+        out->data_tx_waiting += h->data[i].link.tx_len;
+        if (data_bound(&h->data[i])) out->data_bound++;
+    }
+}
+
+/* An accepted connection takes the listener's buffer size, and one set by hand no longer grows. */
+bool nk_lan_host_fix_send_buffers_for_test(NkLanHost *h, int bytes) {
+    return h &&
+           setsockopt(h->lobby_fd, SOL_SOCKET, SO_SNDBUF, (const char *)&bytes, sizeof bytes) == 0 &&
+           setsockopt(h->data_fd, SOL_SOCKET, SO_SNDBUF, (const char *)&bytes, sizeof bytes) == 0;
 }
 
 bool nk_lan_host_stream_input_done_for_test(size_t buffered, size_t needed) {
