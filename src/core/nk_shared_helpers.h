@@ -56,6 +56,19 @@ enum {
  * 0x80, NUL included, is a character of length 1. It reads no byte at or past s + len. */
 size_t nk_utf8_char_len(const unsigned char *s, size_t len, unsigned int flags);
 
+/* The NUL-terminated UTF-8 `text` as UTF-16 units, without a terminator; *count says how many. A
+ * character past U+FFFF becomes a surrogate pair. False, with *count 0, when the text is not
+ * well-formed (nk_utf8_char_len) or needs more than `capacity` units; strlen(text) units always
+ * hold it. With surrogate_pairs a character past U+FFFF may also stand as two surrogates of three
+ * bytes each, as Java's Modified UTF-8 writes it (#5130); one surrogate alone stays ill-formed. */
+bool nk_utf8_to_utf16(const char *text, bool surrogate_pairs, uint16_t *out, size_t capacity,
+                      size_t *count);
+
+/* `count` UTF-16 units as NUL-terminated UTF-8. False, with out empty, for a surrogate without its
+ * other half, for a NUL among the units, which would cut the text short, or when it does not fit
+ * `capacity` bytes; three bytes for each unit and one more always hold it. */
+bool nk_utf16_to_utf8(const uint16_t *units, size_t count, char *out, size_t capacity);
+
 typedef enum NkSharedPathJoinMode {
     NK_SHARED_PATH_JOIN_ALWAYS,
     NK_SHARED_PATH_JOIN_IF_LEFT_NEEDS_SEPARATOR,

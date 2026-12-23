@@ -1886,6 +1886,106 @@ class AndroidAppContractTests(unittest.TestCase):
             self.assertEqual(exit_file.read_text(encoding="utf-8"), "7\n")
 
     @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+    def test_a_failed_import_is_named_and_the_game_goes_on(self) -> None:
+        """#5130: the title ignored the import's result. On a device whose C library Os.setenv
+        reaches, everything is set all the same, so the game goes on, and the log names it."""
+        with tempfile.TemporaryDirectory(prefix="nk-title-shim-") as tmp:
+            work = Path(tmp)
+            program = self._build_title_shim(work)
+            env = {**os.environ, "NK_TEST_TRACE": str(work / "trace"), "NK_TEST_IMPORTED_ENV": "A=B",
+                   "NK_TEST_IMPORT_FAILS": "1", "NK_ANDROID_EXIT_FILE": str(work / "title.exit")}
+            env.pop("NK_ANDROID_PID_FILE", None)
+            env.pop("NK_ANDROID_APP_DIR", None)
+            ran = subprocess.run([str(program), "import"], env=env, timeout=60, stderr=subprocess.PIPE, text=True)
+            self.assertEqual(ran.returncode, 7)
+            self.assertIn("import(failed) startup-app=(unset)", (work / "trace").read_text(encoding="utf-8"))
+            self.assertIn("TITLE_ENV_INCOMPLETE", ran.stderr)
+            self.assertIn("(pid file missing, exit file known)", ran.stderr)
+            env.pop("NK_TEST_IMPORT_FAILS")
+            ran = subprocess.run([str(program), "import"], env=env, timeout=60, stderr=subprocess.PIPE, text=True)
+            self.assertNotIn("TITLE_ENV_INCOMPLETE", ran.stderr)
+
+    def test_no_outside_text_reaches_java_unchecked(self) -> None:
+        """#5130: JNI's NewStringUTF and GetStringUTFChars speak Modified UTF-8, and a debug build
+        stops on text that is not. Every value goes through nk_platform_android_new_string; what is
+        left is a fixed ASCII class name, and an answer that is ASCII by its contract."""
+        left = []
+        for path in sorted([*(ROOT / "src").rglob("*.[ch]"), *ANDROID.glob("app/src/**/*.[ch]")]):
+            text = re.sub(r"/\*.*?\*/", "", path.read_text(encoding="utf-8", errors="replace"), flags=re.S)
+            for call in re.findall(r"->((?:NewStringUTF|GetStringUTFChars)\([^;]*);", text):
+                left.append((path.relative_to(ROOT).as_posix(), call))
+        self.assertEqual(sorted(left), [
+            ("src/player/player_host.c", "GetStringUTFChars(env, answer, NULL)"),
+            ("src/rt/gpu_sdl3vk/sdl3vk.c",
+             'NewStringUTF(env, "io.github.jstar269.nakagawa.NakagawaHost$Surface")')])
+        host = (ROOT / "src" / "player" / "player_host.c").read_text(encoding="utf-8")
+        self.assertIn('nk_platform_android_new_string(env, uri, "the document address", true)', host)
+        # SDL_IOFromFile gives the same address to Java, so a refused one ends the import before it.
+        self.assertLess(host.index("if (refused) {"), host.index('SDL_IOFromFile(uri, "rb")'))
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+    def test_a_launch_reaches_java_whole_or_not_at_all(self) -> None:
+        """#5130: the launcher's own functions, cut from nk_platform_posix.c, against a stand-in JNI
+        that stops on a call made while an exception is pending. A character past U+FFFF arrives in a
+        launch argument; text that is not UTF-8 starts nothing and is named without its content; and
+        so does every single failure Java can report."""
+        posix = (ROOT / "src" / "core" / "nk_platform_posix.c").read_text(encoding="utf-8")
+
+        def cut(start: str, end: str) -> str:
+            begin = posix.index(start)
+            return posix[begin:posix.index(end, begin)]
+
+        code = (cut("void *nk_platform_android_new_string(", "/* The player's libmain.so is loaded")
+                + cut("static bool android_import_environment(", "bool nk_platform_android_import_environment(")
+                + cut("/* One element of android_string_array", "bool nk_platform_spawn_process("))
+        with tempfile.TemporaryDirectory(prefix="nk-java-text-") as tmp:
+            work = Path(tmp)
+            (work / "text.c").write_text(_JAVA_TEXT_HARNESS + code + _JAVA_TEXT_MAIN, encoding="utf-8")
+            program = work / "text"
+            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "src" / "core"),
+                            str(work / "text.c"), str(ROOT / "src" / "core" / "nk_shared_helpers.c"),
+                            "-o", str(program)], check=True)
+
+            def run(*args: str | bytes) -> list[str]:
+                ran = subprocess.run([str(program), *args], stdout=subprocess.PIPE, timeout=60, check=True)
+                return ran.stdout.decode("utf-8").splitlines()
+
+            game = "/games/\U0001F3AE/\u3042"
+            whole = [f"library={game}/lib.so", f"arg={game}/image.bin", "arg=--gui", "env=A=1",
+                     f"env=B={game}", "env=P=pid", "env=E=exit", f"cwd={game}", f"log={game}/log", "started=1"]
+            values = [f"{game}/lib.so", f"{game}/image.bin", "--gui", "A=1", f"B={game}", game, f"{game}/log"]
+            self.assertEqual(run("start", "0", *values), whole)
+            self.assertEqual(run("start", "0", *values[:5], "", ""), [*whole[:7], "cwd=(null)", "log=(null)",
+                                                                      "started=1"])
+            names = ["the library path", "argument 1", "argument 2", "environment entry 0 (A)",
+                     "environment entry 1 (B)", "the package folder", "the log path"]
+            for index, name in enumerate(names):
+                for bad in (b"\xff", b"\xed\xa0\xbc\xed\xbe\xae", b"\xf0\x9f\x8e"):
+                    given: list[str | bytes] = list(values)
+                    given[index] = (b"" if index not in (3, 4) else b"A=" if index == 3 else b"B=") + b"secret" + bad
+                    with self.subTest(value=name, bad=bad):
+                        self.assertEqual(run("start", "0", *given),
+                                         [f"NK_JAVA_TEXT_REFUSED {name}: not valid UTF-8", "started=0"])
+            # The local frame, the class and array of each list (4) and the nine strings.
+            for call in range(1, 15):
+                with self.subTest(failed_call=call):
+                    said = run("start", str(call), *values)
+                    self.assertEqual(said[-1], "started=0")
+                    self.assertNotIn("library=", "".join(said))
+            self.assertEqual(run("start", "15", *values), whole)
+
+            # The other way: the activity's variables, as Java's UTF-16.
+            self.assertEqual(run("import", f"A={game}", "EMPTY=", "X" * 300 + "=1"),
+                             [f"A={game}", "EMPTY=", "X" * 300 + "=1", "applied=1"])
+            self.assertEqual(run("import", "secret", "=secret", "A=1", "LONE=secret\\u", "\\u=secret", "(null)"),
+                             ["NK_ENV_IMPORT_FAILED entry=0: no name before '='",
+                              "NK_ENV_IMPORT_FAILED entry=1: no name before '='",
+                              "NK_ENV_IMPORT_FAILED entry=3 name=LONE: its value is not valid text",
+                              "NK_ENV_IMPORT_FAILED entry=4: its name is not valid text",
+                              "NK_ENV_IMPORT_FAILED entry=5: no name before '='",
+                              "A=1", "applied=0"])
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
     def test_a_direct_launch_gets_the_gpu_ge_unless_it_names_one(self) -> None:
         """In-app Play sets SR_GPU_GE to NK_PLAY_GPU_GE, 1 (nk_launch_start); a title started
         straight through TitleActivity had none, so the runtime took its software default. The
@@ -2078,7 +2178,8 @@ class AndroidAppContractTests(unittest.TestCase):
         body = shim[shim.index("int nk_android_title_main(int argc, char **argv) {"):]
         body = re.sub(r"/\*.*?\*/", "", body, flags=re.S)
         statements = [line.strip() for line in body.splitlines()[1:] if line.strip()]
-        self.assertEqual(statements[0], "(void)nk_platform_android_import_environment(SDL_GetAndroidJNIEnv());")
+        self.assertEqual(statements[0],
+                         "const bool imported = nk_platform_android_import_environment(SDL_GetAndroidJNIEnv());")
         self.assertEqual(statements[1], 'write_number_file("NK_ANDROID_PID_FILE", (long)getpid());')
         # A direct launch (start-title.py, adb am start) gets the GE in-app Play asks for: one
         # constant for both paths, filled in only when the process and the import set none.
@@ -2092,9 +2193,10 @@ class AndroidAppContractTests(unittest.TestCase):
         # The project fonts the APK unpacks to <files>/font, for a direct launch (#4012).
         self.assertEqual(statements[3], "set_project_font_default();")
         self.assertEqual(statements[4], '(void)nk_platform_host_startup("nakagawa-title");')
+        self.assertEqual(statements[5], "if (!imported) report_failed_import();")
         # The perf-counters file (#5088), read once the log is open so the run log says why.
-        self.assertEqual(statements[5], "set_perf_counters_default();")
-        self.assertEqual(statements[6], "__wrap_exit(main(argc, argv));")
+        self.assertEqual(statements[6], "set_perf_counters_default();")
+        self.assertEqual(statements[7], "__wrap_exit(main(argc, argv));")
         self.assertIn("#include <SDL3/SDL_system.h>", shim)
         header = (ROOT / "src" / "core" / "nk_platform.h").read_text(encoding="utf-8")
         self.assertIn("bool nk_platform_android_import_environment(void *jni_env);", header)
@@ -4293,6 +4395,9 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         logged = source.index('NakagawaHost.setenv("NK_ANDROID_LOG_FILE", log);')
         self.assertLess(source.index("TitleLibrary.bootEventsFile(log, cache) == null"), logged)
         self.assertIn('String cache = new File(NakagawaHost.dataDir(this), "cache").getPath();', source)
+        # An entry without a name is skipped with its index in the log, and nothing of its text (#5130).
+        self.assertRegex(source, r'if \(eq <= 0\) \{\s+Log\.e\(NakagawaHost\.TAG, "TITLE_ACTIVITY skipped env '
+                                 r'entry " \+ i\s+\+ ": no name before \'=\'"\);\s+continue;')
         # The exit status is written only through TitleLibrary.writeStatus.
         self.assertIn("TitleLibrary.writeStatus(mExitFile, status)", source)
         self.assertNotIn("renameTo(", source)
@@ -4860,6 +4965,166 @@ class AndroidPinnedDependencyTests(unittest.TestCase):
         self.assertEqual((status, fetches), (0, []), "a completed checkout is reused with no fetch")
 
 
+#: A stand-in JNI for the functions test_a_launch_reaches_java_whole_or_not_at_all cuts from
+#: nk_platform_posix.c: strings are UTF-16 units, the call numbered s_fail_at fails as Java does,
+#: with an exception pending, and any call but the ones JNI allows then ends the program.
+_JAVA_TEXT_HARNESS = r"""
+#include "nk_platform.h"
+#include "nk_shared_helpers.h"
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define ANDROID_LOG_ERROR 6
+#define __android_log_print(priority, tag, ...) ((void)(priority), (void)(tag), printf(__VA_ARGS__), puts(""))
+
+typedef uint16_t jchar;
+typedef int32_t jsize;
+typedef unsigned char jboolean;
+#define JNI_TRUE 1
+typedef struct Object { size_t count; jchar units[1024]; struct Object *items[16]; } Object;
+typedef Object *jobject, *jstring, *jclass, *jobjectArray, *jmethodID;
+typedef const struct Jni *JNIEnv;
+
+static int s_calls, s_fail_at, s_pending, s_frames;
+static Object s_class, s_method, *s_activity_environment;
+static jclass s_android_launcher_class = &s_class;
+static jmethodID s_android_start_title = &s_method;
+
+static void clean(void) { if (s_pending) { puts("JNI call with an exception pending"); exit(3); } }
+static int fails(void) { clean(); if (++s_calls != s_fail_at) return 0; s_pending = 1; return 1; }
+
+static jclass FindClass(JNIEnv *e, const char *name) { (void)e; (void)name; return fails() ? NULL : &s_class; }
+static jmethodID GetStaticMethodID(JNIEnv *e, jclass c, const char *n, const char *s) {
+    (void)e; (void)c; (void)n; (void)s; clean(); return &s_method;
+}
+static jobject CallStaticObjectMethod(JNIEnv *e, jclass c, jmethodID m, ...) {
+    (void)e; (void)c; (void)m; clean(); return s_activity_environment;
+}
+static jstring NewString(JNIEnv *e, const jchar *units, jsize count) {
+    (void)e;
+    if (fails()) return NULL;
+    Object *s = calloc(1, sizeof *s);
+    s->count = (size_t)count;
+    memcpy(s->units, units, (size_t)count * sizeof *units);
+    return s;
+}
+static jobjectArray NewObjectArray(JNIEnv *e, jsize count, jclass c, jobject o) {
+    (void)e; (void)c; (void)o;
+    if (fails()) return NULL;
+    Object *a = calloc(1, sizeof *a);
+    a->count = (size_t)count;
+    return a;
+}
+static void SetObjectArrayElement(JNIEnv *e, jobjectArray a, jsize at, jobject o) {
+    (void)e; clean();
+    if ((size_t)at >= a->count) { puts("array index out of bounds"); exit(3); }
+    a->items[at] = o;
+}
+static jobject GetObjectArrayElement(JNIEnv *e, jobjectArray a, jsize at) { (void)e; clean(); return a->items[at]; }
+static jsize GetArrayLength(JNIEnv *e, jobjectArray a) { (void)e; clean(); return (jsize)a->count; }
+static jsize GetStringLength(JNIEnv *e, jstring s) { (void)e; clean(); return (jsize)s->count; }
+static void GetStringRegion(JNIEnv *e, jstring s, jsize first, jsize count, jchar *out) {
+    (void)e; clean(); memcpy(out, s->units + first, (size_t)count * sizeof *out);
+}
+static jboolean ExceptionCheck(JNIEnv *e) { (void)e; return s_pending != 0; }
+static void ExceptionClear(JNIEnv *e) { (void)e; s_pending = 0; }
+static void DeleteLocalRef(JNIEnv *e, jobject o) { (void)e; (void)o; }
+static int PushLocalFrame(JNIEnv *e, int n) { (void)e; (void)n; if (fails()) return -1; s_frames++; return 0; }
+static jobject PopLocalFrame(JNIEnv *e, jobject o) { (void)e; s_frames--; return o; }
+
+static void show(const char *name, const Object *s) {
+    char text[4096] = "(null)";
+    if (s && !nk_utf16_to_utf8(s->units, s->count, text, sizeof text)) strcpy(text, "(not valid)");
+    printf("%s=%s\n", name, text);
+}
+static jboolean CallStaticBooleanMethod(JNIEnv *e, jclass c, jmethodID m, ...) {
+    (void)e; (void)c; clean();
+    va_list ap;
+    va_start(ap, m);
+    show("library", va_arg(ap, Object *));
+    const Object *args = va_arg(ap, Object *), *env = va_arg(ap, Object *);
+    for (size_t i = 0; i < args->count; i++) show("arg", args->items[i]);
+    for (size_t i = 0; i < env->count; i++) show("env", env->items[i]);
+    show("cwd", va_arg(ap, Object *));
+    show("log", va_arg(ap, Object *));
+    va_end(ap);
+    return JNI_TRUE;
+}
+
+struct Jni {
+    __typeof__(&FindClass) FindClass;
+    __typeof__(&GetStaticMethodID) GetStaticMethodID;
+    __typeof__(&CallStaticObjectMethod) CallStaticObjectMethod;
+    __typeof__(&NewString) NewString;
+    __typeof__(&NewObjectArray) NewObjectArray;
+    __typeof__(&SetObjectArrayElement) SetObjectArrayElement;
+    __typeof__(&GetObjectArrayElement) GetObjectArrayElement;
+    __typeof__(&GetArrayLength) GetArrayLength;
+    __typeof__(&GetStringLength) GetStringLength;
+    __typeof__(&GetStringRegion) GetStringRegion;
+    __typeof__(&ExceptionCheck) ExceptionCheck;
+    __typeof__(&ExceptionClear) ExceptionClear;
+    __typeof__(&DeleteLocalRef) DeleteLocalRef;
+    __typeof__(&PushLocalFrame) PushLocalFrame;
+    __typeof__(&PopLocalFrame) PopLocalFrame;
+    __typeof__(&CallStaticBooleanMethod) CallStaticBooleanMethod;
+};
+static const struct Jni s_table = {
+    FindClass, GetStaticMethodID, CallStaticObjectMethod, NewString, NewObjectArray, SetObjectArrayElement,
+    GetObjectArrayElement, GetArrayLength, GetStringLength, GetStringRegion, ExceptionCheck, ExceptionClear,
+    DeleteLocalRef, PushLocalFrame, PopLocalFrame, CallStaticBooleanMethod
+};
+
+"""
+_JAVA_TEXT_MAIN = r"""
+/* "\\u" in an argument stands for a surrogate without its other half, which UTF-8 cannot say. */
+static Object *java_string(const char *text) {
+    if (strcmp(text, "(null)") == 0) return NULL;
+    Object *s = calloc(1, sizeof *s);
+    const char *lone = strstr(text, "\\u");
+    char head[1024];
+    (void)snprintf(head, sizeof head, "%.*s", lone ? (int)(lone - text) : (int)strlen(text), text);
+    if (!nk_utf8_to_utf16(head, false, s->units, 1024u, &s->count)) exit(4);
+    if (lone) {
+        size_t rest = 0;
+        s->units[s->count++] = 0xD83Cu;
+        if (!nk_utf8_to_utf16(lone + 2, false, s->units + s->count, 512u, &rest)) exit(4);
+        s->count += rest;
+    }
+    return s;
+}
+
+int main(int argc, char **argv) {
+    JNIEnv env = &s_table;
+    if (strcmp(argv[1], "import") == 0) {
+        Object list = { .count = (size_t)(argc - 2) };
+        for (int i = 2; i < argc; i++) list.items[i - 2] = java_string(argv[i]);
+        s_activity_environment = &list;
+        const bool applied = android_import_environment(&env);
+        for (int i = 2; i < argc; i++) {
+            char name[512];
+            const char *eq = strchr(argv[i], '=');
+            (void)snprintf(name, sizeof name, "%.*s", eq ? (int)(eq - argv[i]) : 0, argv[i]);
+            const char *value = name[0] && !strstr(name, "\\u") ? getenv(name) : NULL;
+            if (value) printf("%s=%s\n", name, value);
+        }
+        printf("applied=%d\n", applied);
+        return 0;
+    }
+    s_fail_at = atoi(argv[2]);
+    const char *const args[] = { "/program", argv[4], argv[5], NULL };
+    const char *const vars[] = { argv[6], argv[7], NULL };
+    const bool started = android_start_title(&env, argv[3], args, vars, argv[8], argv[9], "P=pid", "E=exit");
+    if (s_pending || s_frames) { puts("left an exception or a local frame"); return 3; }
+    printf("started=%d\n", started);
+    return 0;
+}
+"""
+
+
 #: A stub runtime for the title shim (nk_android_title.c), built on Linux by
 #: test_the_title_shim_ends_the_process_as_exit_would. The shim's main() is renamed to
 #: nk_shim_runtime_main; each mode registers handlers and ends the process one way.
@@ -4894,6 +5159,7 @@ bool nk_platform_android_import_environment(void *jni_env) {
     const char *list = getenv("NK_TEST_IMPORTED_ENV");
     if (!list) return true;
     if (jni_env != &s_fake_jni_env) { say("import(wrong-env) "); return false; }
+    if (getenv("NK_TEST_IMPORT_FAILS")) { say("import(failed) "); return false; }
     char copy[4096];
     strncpy(copy, list, sizeof(copy) - 1);
     copy[sizeof(copy) - 1] = '\0';

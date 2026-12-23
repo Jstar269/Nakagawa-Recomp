@@ -1125,6 +1125,101 @@ static void test_utf8_char_len(void) {
     CHECK(mismatches == 0, "UTF-8 length agrees with the decoding reference on every sequence");
 }
 
+/* #5130: UTF-8 to UTF-16 and back. Every code point goes through both ways; the rest is what must
+ * be refused. */
+static void test_utf16_text(void) {
+    uint16_t units[8];
+    char text[16];
+    size_t count = 0;
+    unsigned long wrong = 0;
+    for (uint32_t cp = 1u; cp <= 0x10FFFFu; cp++) {
+        char want[8] = { 0 };
+        const bool surrogate = cp >= 0xD800u && cp <= 0xDFFFu;
+        if (cp < 0x80u) {
+            want[0] = (char)cp;
+        } else if (cp < 0x800u) {
+            want[0] = (char)(0xC0u | (cp >> 6));
+            want[1] = (char)(0x80u | (cp & 0x3Fu));
+        } else if (cp < 0x10000u) {
+            want[0] = (char)(0xE0u | (cp >> 12));
+            want[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            want[2] = (char)(0x80u | (cp & 0x3Fu));
+        } else {
+            want[0] = (char)(0xF0u | (cp >> 18));
+            want[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+            want[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            want[3] = (char)(0x80u | (cp & 0x3Fu));
+        }
+        const bool there = nk_utf8_to_utf16(want, false, units, 8u, &count);
+        if (surrogate) {
+            const uint16_t lone = (uint16_t)cp;
+            wrong += there || count != 0u || nk_utf8_to_utf16(want, true, units, 8u, &count) ||
+                     nk_utf16_to_utf8(&lone, 1u, text, sizeof text) || text[0] != '\0';
+            continue;
+        }
+        const uint32_t back = count == 2u ? 0x10000u + ((units[0] - 0xD800u) << 10) + (units[1] - 0xDC00u)
+                                          : units[0];
+        wrong += !there || count != (cp > 0xFFFFu ? 2u : 1u) || back != cp ||
+                 !nk_utf16_to_utf8(units, count, text, sizeof text) || strcmp(text, want) != 0;
+    }
+    CHECK(wrong == 0, "every code point goes to UTF-16 and back, and no surrogate alone does");
+
+    static const struct { const char *name, *text; bool strict, pairs; } cases[] = {
+        { "empty text", "", true, true },
+        { "a path with a character past U+FFFF", "/a/\xF0\x9F\x8E\xAE/b", true, true },
+        { "that character as Java's pair", "/a/\xED\xA0\xBC\xED\xBE\xAE/b", false, true },
+        { "a pair the wrong way round", "\xED\xBE\xAE\xED\xA0\xBC", false, false },
+        { "a pair cut in its second half", "\xED\xA0\xBC\xED\xBE", false, false },
+        { "a high surrogate, then a letter", "\xED\xA0\xBC""abc", false, false },
+        { "a stray byte", "a\xFF", false, false },
+        { "a stray continuation byte", "a\x80""b", false, false },
+        { "an overlong slash", "\xC0\xAF", false, false },
+        { "Java's two-byte NUL", "a\xC0\x80""b", false, false },
+        { "an overlong three-byte form", "\xE0\x80\xAF", false, false },
+        { "an overlong four-byte form", "\xF0\x80\x80\xAF", false, false },
+        { "past U+10FFFF", "\xF4\x90\x80\x80", false, false },
+        { "four bytes cut to three", "a\xF0\x9F\x8E", false, false },
+        { "two bytes cut to one", "\xC3", false, false },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        uint16_t out[32];
+        size_t n = 99u;
+        const bool strict = nk_utf8_to_utf16(cases[i].text, false, out, 32u, &n);
+        const bool strict_count = strict || n == 0u;
+        const bool pairs = nk_utf8_to_utf16(cases[i].text, true, out, 32u, &n);
+        if (strict != cases[i].strict || pairs != cases[i].pairs || !strict_count || (!pairs && n != 0u)) {
+            fprintf(stderr, "FAIL: UTF-16 of %s: strict %d (want %d), pairs %d (want %d)\n",
+                    cases[i].name, strict, cases[i].strict, pairs, cases[i].pairs);
+            failures++;
+        }
+    }
+    CHECK(nk_utf8_to_utf16("\xED\xA0\xBC\xED\xBE\xAE", true, units, 2u, &count) && count == 2u &&
+          units[0] == 0xD83Cu && units[1] == 0xDFAEu, "Java's pair is the one character U+1F3AE");
+
+    /* The limit: exactly full is taken, one unit or byte less is refused and nothing is written
+     * past it. */
+    units[2] = 0x5555u;
+    CHECK(nk_utf8_to_utf16("ab", false, units, 2u, &count) && count == 2u && units[2] == 0x5555u,
+          "text that fills the units exactly is taken");
+    CHECK(!nk_utf8_to_utf16("abc", false, units, 2u, &count) && count == 0u && units[2] == 0x5555u,
+          "one unit too many is refused");
+    CHECK(!nk_utf8_to_utf16("a\xF0\x9F\x8E\xAE", false, units, 2u, &count) && units[2] == 0x5555u,
+          "a pair is not split at the limit");
+    const uint16_t pad[3] = { 'a', 0xD83Cu, 0xDFAEu };
+    memset(text, 'x', sizeof text);
+    CHECK(nk_utf16_to_utf8(pad, 3u, text, 6u) && strcmp(text, "a\xF0\x9F\x8E\xAE") == 0 && text[6] == 'x',
+          "UTF-8 that fills the bytes exactly is taken");
+    CHECK(!nk_utf16_to_utf8(pad, 3u, text, 5u) && text[0] == '\0' && text[5] == '\0',
+          "UTF-8 with no room for its end is refused");
+    CHECK(!nk_utf16_to_utf8(pad, 2u, text, sizeof text), "a pair cut by the count is refused");
+    const uint16_t nul[3] = { 'a', 0u, 'b' };
+    CHECK(!nk_utf16_to_utf8(nul, 3u, text, sizeof text) && text[0] == '\0',
+          "a NUL inside the text is refused, not cut there");
+    CHECK(nk_utf16_to_utf8(NULL, 0u, text, 1u) && text[0] == '\0', "no units are the empty text");
+    CHECK(!nk_utf8_to_utf16(NULL, false, units, 2u, &count) && !nk_utf16_to_utf8(NULL, 1u, text, 4u) &&
+          !nk_utf16_to_utf8(pad, 1u, text, 0u), "no text and no room are refused");
+}
+
 static bool write_test_bytes(const char *path, const unsigned char *bytes, size_t size) {
     FILE *file = nk_fopen_utf8(path, "wb");
     bool ok;
@@ -1325,6 +1420,7 @@ int main(void) {
     test_text_copy();
     test_utf8_open();
     test_utf8_char_len();
+    test_utf16_text();
     test_read_file_bounded();
     test_size_format();
     test_boot_events();

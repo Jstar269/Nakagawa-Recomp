@@ -400,6 +400,70 @@ size_t nk_utf8_char_len(const unsigned char *s, size_t len, unsigned int flags) 
     return extra + 1u;
 }
 
+/* The surrogate a three-byte sequence at s stands for (ED A0 80 to ED BF BF), or 0. */
+static uint32_t utf8_surrogate(const unsigned char *s, size_t len) {
+    if (len < 3u || s[0] != 0xEDu || (s[1] & 0xE0u) != 0xA0u || (s[2] & 0xC0u) != 0x80u) return 0u;
+    return 0xD000u | ((uint32_t)(s[1] & 0x3Fu) << 6) | (s[2] & 0x3Fu);
+}
+
+bool nk_utf8_to_utf16(const char *text, bool surrogate_pairs, uint16_t *out, size_t capacity,
+                      size_t *count) {
+    const unsigned char *s = (const unsigned char *)text;
+    size_t used = 0u;
+    if (count) *count = 0u;
+    if (!text || !out || !count) return false;
+    for (size_t left = strlen(text); left > 0u;) {
+        size_t length = nk_utf8_char_len(s, left, 0u);
+        uint32_t code = s[0];
+        if (length > 1u) {
+            code &= 0x7Fu >> length;
+            for (size_t k = 1u; k < length; k++) code = (code << 6) | (s[k] & 0x3Fu);
+        } else if (length == 0u) {
+            const uint32_t high = surrogate_pairs ? utf8_surrogate(s, left) : 0u;
+            const uint32_t low = high ? utf8_surrogate(s + 3, left - 3u) : 0u;
+            if (high < 0xD800u || high > 0xDBFFu || low < 0xDC00u) return false;
+            code = 0x10000u + ((high - 0xD800u) << 10) + (low - 0xDC00u);
+            length = 6u;
+        }
+        if (capacity - used < (code > 0xFFFFu ? 2u : 1u)) return false;
+        if (code > 0xFFFFu) {
+            code -= 0x10000u;
+            out[used++] = (uint16_t)(0xD800u | (code >> 10));
+            code = 0xDC00u | (code & 0x3FFu);
+        }
+        out[used++] = (uint16_t)code;
+        s += length;
+        left -= length;
+    }
+    *count = used;
+    return true;
+}
+
+bool nk_utf16_to_utf8(const uint16_t *units, size_t count, char *out, size_t capacity) {
+    size_t used = 0u;
+    if (!out || capacity == 0u) return false;
+    out[0] = '\0';
+    if (!units && count > 0u) return false;
+    for (size_t i = 0u; i < count; i++) {
+        uint32_t code = units[i];
+        if (code >= 0xD800u && code <= 0xDFFFu) {
+            if (code > 0xDBFFu || i + 1u == count || (units[i + 1u] & 0xFC00u) != 0xDC00u) code = 0u;
+            else code = 0x10000u + ((code - 0xD800u) << 10) + (units[++i] - 0xDC00u);
+        }
+        const size_t length = code < 0x80u ? 1u : code < 0x800u ? 2u : code < 0x10000u ? 3u : 4u;
+        if (code == 0u || capacity - used <= length) {
+            out[0] = '\0';
+            return false;
+        }
+        static const unsigned char leads[] = { 0x00u, 0xC0u, 0xE0u, 0xF0u };
+        for (size_t k = length; k-- > 1u; code >>= 6) out[used + k] = (char)(0x80u | (code & 0x3Fu));
+        out[used] = (char)(leads[length - 1u] | code);
+        used += length;
+    }
+    out[used] = '\0';
+    return true;
+}
+
 void nk_shared_format_size(char *out, size_t out_capacity, uint64_t bytes) {
     if (bytes >= 1024ULL * 1024ULL * 1024ULL) {
         snprintf(out, out_capacity, "%.2f GB",

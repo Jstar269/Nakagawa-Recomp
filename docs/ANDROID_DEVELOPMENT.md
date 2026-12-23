@@ -776,7 +776,8 @@ run.
 `TitleActivity` takes only what the launcher sends:
 
 - **`env`:** the launcher's own variables, plus `SR_GESTAT`, `SR_EXIT_AT_VBLANK` and `SR_PERF` with
-  digits only. Any other variable is dropped, and the log says `TITLE_ACTIVITY ignored <name>`. The
+  digits only. Any other variable is dropped, and the log says `TITLE_ACTIVITY ignored <name>`. An
+  entry with no name before `=` is skipped with `TITLE_ACTIVITY skipped env entry <index>`. The
   launcher's status files and boot-event file (also the `log` extra) count only under their own names
   in `<app files>/Nakagawa/cache`.
 - **`args`:** the list the launcher builds. That is `--image`, an image file in `<app files>`, the base

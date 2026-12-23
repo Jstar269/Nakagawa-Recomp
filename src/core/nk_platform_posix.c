@@ -22,6 +22,7 @@
 #include "nk_launch.h"
 #endif
 #include "nk_data_migrate.h"
+#include "nk_shared_helpers.h"
 #include "nk_types.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -2101,6 +2102,62 @@ static jclass s_android_animator_class;
 static jmethodID s_android_animators_enabled;
 static unsigned s_android_launch_serial;
 
+void *nk_platform_android_new_string(void *jni_env, const char *text, const char *what,
+                                     bool from_java) {
+    JNIEnv *env = (JNIEnv *)jni_env;
+    const size_t length = strlen(text);
+    size_t count = 0;
+    jchar *units = length <= INT32_MAX ? (jchar *)malloc((length + 1u) * sizeof(*units)) : NULL;
+    const bool valid = units && nk_utf8_to_utf16(text, from_java, units, length, &count);
+    jstring made = valid ? (*env)->NewString(env, units, (jsize)count) : NULL;
+    if (!made) {
+        const bool refused = units && !valid;
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        __android_log_print(ANDROID_LOG_ERROR, "nakagawa", "NK_JAVA_TEXT_REFUSED %s: %s", what,
+                            refused ? "not valid UTF-8" : "no memory for the Java string");
+    }
+    free(units);
+    return made;
+}
+
+/* `count` units of a Java string as UTF-8 the caller frees; NULL when they are not valid text or
+   there is no memory. JNI's GetStringUTFChars gives Modified UTF-8, which may write a character
+   past U+FFFF as two surrogates: a path would then name another file (#5130). */
+static char *android_utf8(const jchar *units, size_t count) {
+    const size_t capacity = count * 3u + 1u;   /* a jsize of units: no overflow on 64-bit Android */
+    char *text = (char *)malloc(capacity);
+    if (text && !nk_utf16_to_utf8(units, count, text, capacity)) {
+        free(text);
+        text = NULL;
+    }
+    return text;
+}
+
+/* Sets one NAME=VALUE of the activity's environment. False after a line naming the entry by its
+   index and, when it has one, its name; never its value. */
+static bool android_import_entry(JNIEnv *env, jstring entry, int index) {
+    const size_t count = entry ? (size_t)(*env)->GetStringLength(env, entry) : 0u;
+    jchar *units = (jchar *)malloc((count + 1u) * sizeof(*units));
+    size_t eq = 0;
+    if (units && count) (*env)->GetStringRegion(env, entry, 0, (jsize)count, units);
+    while (units && eq < count && units[eq] != '=') eq++;
+    const bool named = units && eq > 0u && eq < count;
+    char *name = named ? android_utf8(units, eq) : NULL;
+    char *value = name ? android_utf8(units + eq + 1u, count - eq - 1u) : NULL;
+    const bool applied = value && setenv(name, value, 1) == 0;
+    if (!applied) {
+        __android_log_print(ANDROID_LOG_ERROR, "nakagawa", "NK_ENV_IMPORT_FAILED entry=%d%s%s: %s",
+                            index, name ? " name=" : "", name ? name : "",
+                            !units ? "no memory" : !named ? "no name before '='"
+                            : !name ? "its name is not valid text"
+                            : !value ? "its value is not valid text" : "it could not be set");
+    }
+    free(value);
+    free(name);
+    free(units);
+    return applied;
+}
+
 /* The player's libmain.so is loaded by System.loadLibrary from app code, so FindClass here sees
    the app's classes; a native thread later would not. A library loaded in a process without the
    launcher class (a title's runtime library) simply has no starter. */
@@ -2138,25 +2195,7 @@ static bool android_import_environment(JNIEnv *env) {
             applied = false;
             continue;
         }
-        const char *text = entry ? (*env)->GetStringUTFChars(env, entry, NULL) : NULL;
-        if (entry && !text) {   /* GetStringUTFChars threw OutOfMemoryError */
-            (*env)->ExceptionClear(env);
-            __android_log_print(ANDROID_LOG_ERROR, "nakagawa", "NK_ENV_IMPORT_FAILED entry=%d", (int)i);
-            (*env)->DeleteLocalRef(env, entry);
-            applied = false;
-            continue;
-        }
-        const char *eq = text ? strchr(text, '=') : NULL;
-        if (eq && eq != text && (size_t)(eq - text) < 256u) {
-            char name[256];
-            memcpy(name, text, (size_t)(eq - text));
-            name[eq - text] = '\0';
-            if (setenv(name, eq + 1, 1) != 0) {
-                __android_log_print(ANDROID_LOG_ERROR, "nakagawa", "NK_ENV_IMPORT_FAILED entry=%d", (int)i);
-                applied = false;
-            }
-        }
-        if (text) (*env)->ReleaseStringUTFChars(env, entry, text);
+        if (!android_import_entry(env, entry, (int)i)) applied = false;
         if (entry) (*env)->DeleteLocalRef(env, entry);
     }
     (*env)->DeleteLocalRef(env, entries);
@@ -2231,32 +2270,87 @@ static bool android_launch_file(unsigned serial, const char *suffix, char *out, 
     return written > 0 && (size_t)written < out_size;
 }
 
+/* One element of android_string_array: item `index` of the list called `kind`. A variable is named
+   too, never with its value. */
+static bool android_array_put(JNIEnv *env, jobjectArray array, jsize at, const char *text,
+                              const char *kind, size_t index) {
+    char what[96];
+    const size_t name = strspn(text, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_");
+    const bool variable = name > 0u && name < 64u && text[name] == '=';
+    (void)snprintf(what, sizeof(what), "%s %zu%s%.*s%s", kind, index, variable ? " (" : "",
+                   variable ? (int)name : 0, text, variable ? ")" : "");
+    jstring s = (jstring)nk_platform_android_new_string(env, text, what, false);
+    if (!s) return false;
+    (*env)->SetObjectArrayElement(env, array, at, s);
+    (*env)->DeleteLocalRef(env, s);
+    return true;
+}
+
+/* The items from `skip` on, then the extras given, as a Java String[]. NULL, with no exception
+   pending and nothing for the caller to use, when any of them cannot be a Java string. */
 static jobjectArray android_string_array(JNIEnv *env, const char * const *items, size_t skip,
-                                         const char *extra1, const char *extra2) {
+                                         const char *kind, const char *extra1, const char *extra2) {
+    const char *extras[2] = { extra1, extra2 };
     size_t count = 0;
     while (items && items[count]) count++;
     size_t total = (count > skip ? count - skip : 0) + (extra1 ? 1u : 0u) + (extra2 ? 1u : 0u);
     jclass string_class = (*env)->FindClass(env, "java/lang/String");
-    if (!string_class) return NULL;
-    jobjectArray array = (*env)->NewObjectArray(env, (jsize)total, string_class, NULL);
-    (*env)->DeleteLocalRef(env, string_class);
-    if (!array) return NULL;
+    jobjectArray array = string_class
+        ? (*env)->NewObjectArray(env, (jsize)total, string_class, NULL) : NULL;
+    if (string_class) (*env)->DeleteLocalRef(env, string_class);
+    if (!array) {
+        (*env)->ExceptionClear(env);
+        return NULL;
+    }
     jsize at = 0;
-    for (size_t i = skip; i < count; i++) {
-        jstring s = (*env)->NewStringUTF(env, items[i]);
-        if (!s) return NULL;
-        (*env)->SetObjectArrayElement(env, array, at++, s);
-        (*env)->DeleteLocalRef(env, s);
+    bool ok = true;
+    for (size_t i = skip; ok && i < count; i++) {
+        ok = android_array_put(env, array, at++, items[i], kind, i);
     }
-    const char *extras[2] = { extra1, extra2 };
-    for (size_t i = 0; i < 2u; i++) {
-        if (!extras[i]) continue;
-        jstring s = (*env)->NewStringUTF(env, extras[i]);
-        if (!s) return NULL;
-        (*env)->SetObjectArrayElement(env, array, at++, s);
-        (*env)->DeleteLocalRef(env, s);
+    for (size_t i = 0; ok && i < 2u; i++) {
+        if (extras[i]) ok = android_array_put(env, array, at++, extras[i], kind, count + i);
     }
-    return array;
+    if (ok) return array;
+    (*env)->DeleteLocalRef(env, array);
+    return NULL;
+}
+
+/* LauncherActivity.startTitle with the launch as Java strings. A value that cannot be one stops
+   here, named in the log, before anything reaches Java. */
+static bool android_start_title(JNIEnv *env, const char *executable_path, const char * const *argv,
+                                const char * const *envp, const char *working_directory,
+                                const char *output_log_path, const char *pid_env,
+                                const char *exit_env) {
+    const bool has_cwd = working_directory && working_directory[0];
+    const bool has_log = output_log_path && output_log_path[0];
+    if ((*env)->PushLocalFrame(env, 64) != 0) {
+        (*env)->ExceptionClear(env);
+        return false;
+    }
+    bool ok = false;
+    jstring cwd = NULL, log = NULL;
+    jobjectArray args = NULL, environment = NULL;
+    jstring library = (jstring)nk_platform_android_new_string(env, executable_path,
+                                                              "the library path", false);
+    /* argv[0] is the program path on the desktop; SDL supplies its own argv[0]. */
+    if (library) args = android_string_array(env, argv, argv && argv[0] ? 1u : 0u, "argument", NULL, NULL);
+    if (args) environment = android_string_array(env, envp, 0u, "environment entry", pid_env, exit_env);
+    if (environment && has_cwd) {
+        cwd = (jstring)nk_platform_android_new_string(env, working_directory, "the package folder", false);
+    }
+    if (environment && has_log && (cwd || !has_cwd)) {
+        log = (jstring)nk_platform_android_new_string(env, output_log_path, "the log path", false);
+    }
+    if (environment && (cwd || !has_cwd) && (log || !has_log)) {
+        ok = (*env)->CallStaticBooleanMethod(env, s_android_launcher_class, s_android_start_title,
+                                             library, args, environment, cwd, log) == JNI_TRUE;
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+            ok = false;
+        }
+    }
+    (*env)->PopLocalFrame(env, NULL);
+    return ok;
 }
 
 bool nk_platform_spawn_process(
@@ -2336,25 +2430,8 @@ bool nk_platform_spawn_process_at_priority(
         }
         attached = true;
     }
-    bool ok = false;
-    (*env)->PushLocalFrame(env, 64);
-    jstring library = (*env)->NewStringUTF(env, executable_path);
-    /* argv[0] is the program path on the desktop; SDL supplies its own argv[0]. */
-    jobjectArray args = android_string_array(env, argv, argv && argv[0] ? 1u : 0u, NULL, NULL);
-    jobjectArray environment = android_string_array(env, envp, 0u, pid_env, exit_env);
-    jstring cwd = working_directory && working_directory[0]
-        ? (*env)->NewStringUTF(env, working_directory) : NULL;
-    jstring log = output_log_path && output_log_path[0]
-        ? (*env)->NewStringUTF(env, output_log_path) : NULL;
-    if (library && args && environment) {
-        ok = (*env)->CallStaticBooleanMethod(env, s_android_launcher_class, s_android_start_title,
-                                             library, args, environment, cwd, log) == JNI_TRUE;
-    }
-    if ((*env)->ExceptionCheck(env)) {
-        (*env)->ExceptionClear(env);
-        ok = false;
-    }
-    (*env)->PopLocalFrame(env, NULL);
+    const bool ok = android_start_title(env, executable_path, argv, envp, working_directory,
+                                        output_log_path, pid_env, exit_env);
     if (attached) (*s_android_vm)->DetachCurrentThread(s_android_vm);
     if (!ok) {
         out_process->spawn_error = ECHILD;

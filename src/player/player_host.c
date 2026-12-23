@@ -291,7 +291,9 @@ static char *player_host_metadata_text(JNIEnv *env, jobjectArray metadata, jsize
     return text;
 }
 
-static char *player_host_document_metadata(const char *uri, int64_t *size) {
+/* The name and size the document's provider gives, NULL and *size unchanged when it gives none.
+ * *refused: the address cannot be a Java string, so nothing may pass it on to Java (#5130). */
+static char *player_host_document_metadata(const char *uri, int64_t *size, bool *refused) {
     JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
     if (!env || (*env)->PushLocalFrame(env, 8) != JNI_OK) {
         if (env) (*env)->ExceptionClear(env);
@@ -301,7 +303,10 @@ static char *player_host_document_metadata(const char *uri, int64_t *size) {
     jclass cls = activity ? (*env)->GetObjectClass(env, activity) : NULL;
     jmethodID query = cls ? (*env)->GetMethodID(env, cls, "queryImportMetadata", "(Ljava/lang/String;)[[B")
                           : NULL;
-    jstring document = query ? (*env)->NewStringUTF(env, uri) : NULL;
+    /* SDL gave the address, as Java gave it to SDL. */
+    jstring document = query ? (jstring)nk_platform_android_new_string(env, uri, "the document address", true)
+                             : NULL;
+    *refused = query && !document;
     jobjectArray metadata = document
         ? (jobjectArray)(*env)->CallObjectMethod(env, activity, query, document) : NULL;
     char *name = NULL;
@@ -348,7 +353,14 @@ bool player_host_import_content_uri(const char *uri, const char *dest_dir, bool 
     char *name = NULL;
     int64_t size = -1;
 #if defined(__ANDROID__)
-    name = player_host_document_metadata(uri, &size);
+    bool refused = false;
+    name = player_host_document_metadata(uri, &size, &refused);
+    if (refused) {   /* SDL_IOFromFile would hand the same text to Java */
+        if (error && error_size) {
+            snprintf(error, error_size, "Nakagawa could not open the picked file (its address is not valid text).");
+        }
+        return false;
+    }
 #endif
     bool named = player_stage_prepare_document(uri, name, size, font, &options,
                                                 filename, sizeof(filename), error, error_size);

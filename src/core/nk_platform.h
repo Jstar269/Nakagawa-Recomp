@@ -1207,6 +1207,16 @@ bool nk_platform_rotate_log_files(const char *path, unsigned keep);
    applied. Everywhere else it does nothing and returns true. */
 bool nk_platform_android_import_environment(void *jni_env);
 
+/* Android only, and defined only there: the Java string (a jstring local reference) for UTF-8
+   `text`, through jni_env, the calling thread's JNIEnv. JNI's NewStringUTF wants Modified UTF-8 and
+   does not check it, so text from native code goes through here instead (#5130). NULL when the text
+   is not well-formed or Java has no memory for it, after an NK_JAVA_TEXT_REFUSED line in the system
+   log that names the value by `what` ("argument 3"), never by its content; no Java exception is
+   left pending. from_java also takes text Java gave through JNI's GetStringUTFChars, as SDL's
+   strings are: Modified UTF-8 may write a character past U+FFFF as two surrogates. */
+void *nk_platform_android_new_string(void *jni_env, const char *text, const char *what,
+                                     bool from_java);
+
 /* The SR_GPU_GE value a title gets when its launch names none: what in-app Play sets
    (nk_launch_start), and what a title started straight through Android's TitleActivity gets as its
    default (nk_android_title.c), so the two launch paths pick the same GE. */
