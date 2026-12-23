@@ -1472,7 +1472,8 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # inside a colour target's span) at 4, and rtt-1x-reads (#2279: the render-target reads that
 # decode guest VRAM at 1x at every scale) and rtt-vram-view (a target read through each view of
 # VRAM) at 2 and 4 (the whole-suite run covers 1x). wide-stride (#3287: a target whose rows are wider than its
-# image) runs alone at 4, and at 1 with the native twin under the validation layer, which finds a copy past the image. points (#3239: points drawn on the GPU,
+# image) runs alone at 4, and at 1 with the native twin under the validation layer, which finds a copy past the image, and so
+# does ram-target (#3286: a framebuffer in main RAM, held only inside a GE run). points (#3239: points drawn on the GPU,
 # no readback, equal to ge.c) runs alone at 2 and 4, with the native twin at 4, and on each
 # destination-read path at 1 and 4. The 32-bit host depth buffer (#2051) runs
 # host-depth with the key off and then on (`--depth 32`) at scales 1 and 4, the key-off run
@@ -1640,6 +1641,8 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 2 --case scaled-upload
 	$(GPU_COHERENCE_RUN) --scale 4 --case scaled-upload
 	$(GPU_COHERENCE_RUN) --scale 4 --case wide-stride
+	$(GPU_COHERENCE_RUN) --scale 4 --case ram-target
+	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --twin native --case ram-target
 	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --twin native --case wide-stride
 	$(GPU_COHERENCE_RUN) --scale 2 --case target-rekey
 	$(GPU_COHERENCE_RUN) --scale 4 --case target-rekey

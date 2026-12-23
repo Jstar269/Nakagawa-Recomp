@@ -90,6 +90,14 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   them is not measured), and the rest of the row stays in guest VRAM alone, where another buffer of the
   same stride may stand beside it. A wider stride, or one the depth buffer shares (`zbw` 0), stays on
   `ge.c` (`wide_stride`). `wide-stride` in `gpu-coherence-selftest` compares the whole span.
+- A framebuffer in main RAM is a target too (#3286), but only inside one `ge_run_list`. The guest's loads
+  and stores of main RAM call no hook, and no guest code runs inside a run, so the run's end writes every
+  RAM target back and gives it up (`hook_ram_release`), and the next run that draws there seeds it from
+  guest memory again: one upload and one readback a run, however many primitives it draws. Inside the run
+  a draw may bind its image as a texture, and any other read of its bytes by the GE (a decoded texture,
+  vertices, indices, a palette, list words) has them written back first (`hook_ram_prepare`, by the span
+  in `g_ge_ram_lo` and `g_ge_ram_hi`). A framebuffer whose 272 rows leave main RAM stays on `ge.c`
+  (`ram_fb`). `ram-target` in `gpu-coherence-selftest` compares guest memory at each run's end.
 - Ordered dithering is reproduced: `psp.frag` adds the GE's 4x4 matrix (the `dith` push
   constant, enabled by flag bit 512) at the guest pixel position, after the shader blend and
   before the 16-bit store quantization, as `ge.c` does. Fixed-function

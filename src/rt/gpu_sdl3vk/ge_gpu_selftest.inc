@@ -7838,7 +7838,7 @@ static int coherence_run_fallback_reasons(void) {
     coherence_stencil_fallback_state(0);
     if (gpu_state_unsupported_reason() != -1) ok = 0;
     for (unsigned i = 0; i < sizeof(cells) / sizeof(cells[0]); i++) {
-        s_ge->fbp = i == 3 ? 0x08000000u : 0x04000000u;   /* main RAM, not VRAM */
+        s_ge->fbp = i == 3 ? SR_GUEST_RAM_END - 0x1000u : 0x04000000u;   /* its rows leave main RAM */
         coherence_stencil_fallback_state(i == 0);
         s_ge->color_test_enable = i == 1;
         s_ge->logic_op_enable = i == 2; s_ge->logic_op = 6u;   /* XOR */
@@ -7847,6 +7847,24 @@ static int coherence_run_fallback_reasons(void) {
         if (got != cells[i].want) {
             fprintf(stderr, "gpu coherence selftest [fallback-reasons]: %s gave %d, want %d\n",
                     cells[i].what, got, cells[i].want);
+            ok = 0;
+        }
+    }
+    /* A colour buffer in main RAM (#3286): the GPU draws it where every row lies in RAM. An address in
+     * neither RAM nor VRAM stays on ge.c. */
+    static const struct { uint32_t fbp; int want; } rb[] = {
+        {0x08000000u, -1}, {SR_GUEST_RAM_END - 512u * FB_H * 4u, -1}, {0x48200000u, -1},
+        {SR_GUEST_RAM_END - 512u * FB_H * 4u + 16u, GEGPU_FALLBACK_RAM_FB},
+        {0x07FFF000u, GEGPU_FALLBACK_RAM_FB}, {SR_GUEST_RAM_END, GEGPU_FALLBACK_RAM_FB},
+    };
+    coherence_stencil_fallback_state(0);
+    s_ge->logic_op_enable = 0; s_ge->fbw = 512u; s_ge->fbfmt = 3u;
+    for (unsigned i = 0; i < sizeof(rb) / sizeof(rb[0]); i++) {
+        s_ge->fbp = rb[i].fbp;
+        const int got = gpu_state_unsupported_reason();
+        if (got != rb[i].want) {
+            fprintf(stderr, "gpu coherence selftest [fallback-reasons]: framebuffer 0x%08x gave %d, want %d\n",
+                    rb[i].fbp, got, rb[i].want);
             ok = 0;
         }
     }
@@ -8061,7 +8079,7 @@ static int coherence_run_fallback_reasons(void) {
  * reason a state still gives (fallback_reason_given), after one GPU-drawn sprite, two primitives in that reason's state go through the real
  * hook: each counts one software primitive for that reason and none for another, no GPU
  * primitive is counted, and only the first counts a readback, because only then was the target
- * GPU-valid. A colour buffer in main RAM has no target, so it counts no readback. The hooks are
+ * GPU-valid. A colour buffer that leaves main RAM has no target, so it counts no readback. The hooks are
  * called directly, so ge.c draws nothing here; fallback-notice below draws a scene that falls
  * back through ge.c. */
 /* The GE state in which hook_point and hook_line still hand their primitive to ge.c: textured,
@@ -8103,7 +8121,7 @@ static int fallback_counts_scene(int r, GeGpuFallbackCounts c[3]) {
         s_ge->tex_func = 0x100u; s_ge->tex_filter = 4u; s_ge->tex_max_level = 1u;
         break;
     case GEGPU_FALLBACK_WRITE_MASK: s_ge->mask_rgb = 0x0000F0u; break;   /* half of red */
-    case GEGPU_FALLBACK_RAM_FB: s_ge->fbp = 0x08000000u; break;
+    case GEGPU_FALLBACK_RAM_FB: s_ge->fbp = SR_GUEST_RAM_END - 0x1000u; break;   /* its rows leave main RAM */
     case GEGPU_FALLBACK_WIDE_STRIDE: s_ge->fbw = 1024u; s_ge->zbw = 0u; break;   /* the depth stride too */
     case GEGPU_FALLBACK_MIPS:          /* level 7 of an 8x8 texture: no Vulkan chain holds it */
         s_ge->tex_enable = 1; s_ge->tex_addr = 0x04180000u; s_ge->tex_w = s_ge->tex_h = 8;
@@ -21518,6 +21536,228 @@ static int coherence_run_wide_stride(void) {
     return ok;
 }
 
+/* ram-target (#3286): a colour target in main RAM is drawn on the GPU, and guest memory holds ge.c's
+ * bytes whenever anything but the renderer can read them. The guest's RAM accesses call no hook, so
+ * the test's CPU reads and writes are plain copies. One list, in every format, drawn by both
+ * renderers in two runs (it stalls half way, as a streamed list does):
+ *  run 1: depth-tested, stencilled and blended sprites into the RAM target; into a VRAM target, the
+ *         RAM target read as a texture from its first pixel (the bind of its image) and one that
+ *         starts below it and runs into it (decoded from guest memory); a palette loaded from pixels
+ *         the list has just drawn there, read through a CLUT8 sprite; a sprite whose vertices are
+ *         such pixels; and a sprite into the RAM target again;
+ *  the stall: the RAM target's bytes are kept for comparison, and the CPU writes over some of them;
+ *  run 2: sprites blended over the CPU's bytes, and into a second RAM target that shares the first
+ *         one's rows; a clear-mode line over both, which ge.c draws (#3249); sprites into
+ *         each again; a block transfer out of the RAM target and one into it; and a last sprite.
+ * Every byte of both snapshots and of the VRAM picture must equal ge.c's, only the line may take the
+ * software fallback, and no run may end with the renderer holding a RAM target (g_ge_ram_hi).
+ * Failing before: every primitive of the RAM target took the ram_fb fallback. */
+#define RFB_BASE 0x08200000u
+#define RFB_BYTES (FB_W * (FB_H + 60u) * 4u)               /* with the second target's last rows */
+#define RFB_LEAD 4096u                                   /* guest bytes checked below the target */
+#define RFB_OUT (0x04000000u | 0x00100000u)
+#define RFB_PAL_ROW 200u                                 /* rows of one colour: a palette, vertices */
+
+static void rfb_target(StpList *l, uint32_t base, uint32_t fmt) {
+    stp_emit(l, 0x9C, base & 0x00FFFFFFu);
+    stp_emit(l, 0x9D, 512u | ((base & 0xFF000000u) >> 8));
+    stp_emit(l, 0xD2, fmt);
+}
+
+static void rfb_sprites(StpList *l, uint32_t *vaddr, uint32_t seed, uint32_t n) {
+    stp_emit(l, 0x23, 1); stp_emit(l, 0x24, 1); stp_emit(l, 0x21, 1);
+    stp_emit(l, 0xDC, 7u | (0x40u << 8) | (0xFFu << 16)); /* GEQUAL 0x40; KEEP, KEEP, INVERT */
+    stp_emit(l, 0xDD, 3u << 16);
+    stp_emit(l, 0xDE, 7u); stp_emit(l, 0xE7, 0);
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t h = wrap_hash(seed + i);
+        const float x = (float)(h % 440u), y = (float)((h >> 10) % 150u);
+        stp_sprite(l, vaddr, wrap_hash(seed + 0x100u + i), x, y, x + 20.0f + (float)((h >> 18) & 63u),
+                   y + 8.0f + (float)((h >> 25) & 31u), (float)((h >> 4) & 0xFFFFu));
+    }
+    stp_emit(l, 0x23, 0); stp_emit(l, 0x24, 0); stp_emit(l, 0x21, 0);
+}
+
+/* A 1:1 nearest sprite of `w` x 32 texels at `addr` (stride 512) from (x, y). */
+static void rfb_read(StpList *l, uint32_t *vaddr, uint32_t addr, uint32_t fmt, uint32_t w, float x, float y) {
+    uint32_t lg = 0;
+    while ((1u << lg) < w) lg++;
+    stp_emit(l, 0xA0, addr & 0x00FFFFFFu);
+    stp_emit(l, 0xA8, 512u | ((addr & 0xFF000000u) >> 8));
+    stp_emit(l, 0xB8, lg | (5u << 8));
+    stp_emit(l, 0xC0, 0); stp_emit(l, 0xC2, 0); stp_emit(l, 0xC3, fmt);
+    stp_emit(l, 0xC6, 0); stp_emit(l, 0xC7, 1u | (1u << 8)); stp_emit(l, 0xC8, 0);
+    stp_emit(l, 0xC9, 3u); stp_emit(l, 0xCB, 0);
+    stp_emit(l, 0x1E, 1);
+    stp_emit(l, 0x12, 3u | (7u << 2) | (3u << 7) | (1u << 23));
+    CtpTexVtx *v = (CtpTexVtx *)SR_HOST(*vaddr);
+    v[0] = (CtpTexVtx){ 0.0f, 0.0f, 0xFFFFFFFFu, x, y, 0.0f };
+    v[1] = (CtpTexVtx){ (float)w, 32.0f, 0xFFFFFFFFu, x + (float)w, y + 32.0f, 0.0f };
+    stp_emit(l, 0x01, *vaddr & 0x00FFFFFFu);
+    stp_emit(l, 0x04, (6u << 16) | 2u);
+    *vaddr += 2u * (uint32_t)sizeof(CtpTexVtx);
+    stp_emit(l, 0x1E, 0);
+    stp_emit(l, 0x12, (7u << 2) | (3u << 7) | (1u << 23));
+}
+
+/* The rows a palette or vertices are read from, drawn in one colour (with its alpha) into the RAM
+ * target; the VRAM target is the current one before and after. */
+static void rfb_rows(StpList *l, uint32_t *vaddr, uint32_t fmt, uint32_t rgba) {
+    rfb_target(l, RFB_BASE, fmt);
+    stp_emit(l, 0xD3, 1u | 0x300u);
+    stp_sprite(l, vaddr, rgba, 0.0f, (float)RFB_PAL_ROW, 512.0f, (float)RFB_PAL_ROW + 2.0f, 0.0f);
+    stp_emit(l, 0xD3, 0);
+    rfb_target(l, RFB_OUT, 3u);
+}
+
+/* The list; *stall is the address its first run stops at. */
+static uint32_t rfb_list(uint32_t fmt, uint32_t *stall) {
+    const uint32_t bpp = fmt == 3u ? 4u : 2u, idx = CTP_TEX;
+    /* One pixel value whose halfwords are 100 and 140: two vertices of three 16-bit coordinates,
+     * (100, 140, 100) and (140, 100, 140). */
+    const uint32_t vcol = 0x008C0064u;
+    for (uint32_t i = 0; i < 512u * 32u; i++) ((uint8_t *)SR_HOST(idx))[i] = (uint8_t)(i & 7u);
+    StpList l; stp_begin(&l, RFB_BASE, fmt, 1);
+    uint32_t vaddr = 0x08060000u;
+    stp_emit(&l, 0xD3, 1u | 0x400u);                       /* one depth everywhere */
+    stp_sprite(&l, &vaddr, 0u, 0.0f, 0.0f, 512.0f, (float)FB_H, 9000.0f);
+    stp_emit(&l, 0xD3, 0);
+    rfb_sprites(&l, &vaddr, 0x3286u, 16u);
+    rfb_target(&l, RFB_OUT, 3u);
+    rfb_read(&l, &vaddr, RFB_BASE, fmt, 256u, 0.0f, 0.0f);
+    rfb_read(&l, &vaddr, RFB_BASE - 2048u, fmt, 256u, 256.0f, 0.0f);
+    /* The palette: 8 entries of the constant rows in the target's own format, a CLUT8 sprite. */
+    const uint32_t row = RFB_BASE + RFB_PAL_ROW * 512u * bpp;
+    rfb_rows(&l, &vaddr, fmt, 0xFFC08040u);
+    stp_emit(&l, 0xB0, row & 0x00FFFFFFu);
+    stp_emit(&l, 0xB1, (row & 0xFF000000u) >> 8);
+    stp_emit(&l, 0xC5, fmt | (0xFFu << 8));
+    stp_emit(&l, 0xC4, 1u);
+    rfb_read(&l, &vaddr, idx, 5u, 64u, 0.0f, 40.0f);
+    if (fmt == 3u) {                                       /* the vertices, whose bytes are 8888 pixels */
+        rfb_rows(&l, &vaddr, fmt, vcol);
+        stp_emit(&l, 0x55, 0x3377BBu); stp_emit(&l, 0x58, 0xFFu);
+        stp_emit(&l, 0x12, (2u << 7) | (1u << 23));
+        stp_emit(&l, 0x01, row & 0x00FFFFFFu);
+        stp_emit(&l, 0x04, (6u << 16) | 2u);
+        stp_emit(&l, 0x12, (7u << 2) | (3u << 7) | (1u << 23));
+    }
+    rfb_target(&l, RFB_BASE, fmt);
+    rfb_sprites(&l, &vaddr, 0x4286u, 6u);
+    *stall = 0x08040000u + (uint32_t)l.p * 4u;
+    rfb_sprites(&l, &vaddr, 0x5286u, 6u);
+    /* A second RAM target 60 rows into the first, then a clear-mode line over both, which ge.c draws. */
+    rfb_target(&l, RFB_BASE + 60u * 512u * bpp, fmt);
+    rfb_sprites(&l, &vaddr, 0x8286u, 12u);
+    rfb_target(&l, RFB_BASE, fmt);
+    stp_emit(&l, 0xD3, 1u | 0x300u);
+    ParityGuestVtx *v = (ParityGuestVtx *)SR_HOST(vaddr);
+    v[0] = (ParityGuestVtx){ 0xFF2040E0u, 20.5f, 30.5f, 0.0f };
+    v[1] = (ParityGuestVtx){ 0xFF2040E0u, 300.5f, 190.5f, 0.0f };
+    stp_emit(&l, 0x01, vaddr & 0x00FFFFFFu);
+    stp_emit(&l, 0x04, (1u << 16) | 2u);
+    vaddr += 2u * (uint32_t)sizeof(ParityGuestVtx);
+    stp_emit(&l, 0xD3, 0);
+    /* Into the second target again: its image must hold the line. */
+    rfb_target(&l, RFB_BASE + 60u * 512u * bpp, fmt);
+    rfb_sprites(&l, &vaddr, 0x9286u, 12u);
+    rfb_target(&l, RFB_BASE, fmt);
+    rfb_sprites(&l, &vaddr, 0x6286u, 6u);
+    /* 128 x 20 pixels out of the RAM target to the VRAM one, then 64 x 16 back into it. */
+    const struct { uint32_t src, dst, spos, dpos, size; } x[2] = {
+        { RFB_BASE, RFB_OUT, 40u | (30u << 10), 8u | (100u << 10), 127u | (19u << 10) },
+        { RFB_OUT, RFB_BASE, 0u, 200u | (120u << 10), 63u | (15u << 10) },
+    };
+    for (int k = 0; k < 2; k++) {
+        stp_emit(&l, 0xB2, x[k].src & 0x00FFFFFFu); stp_emit(&l, 0xB3, 512u | ((x[k].src & 0xFF000000u) >> 8));
+        stp_emit(&l, 0xB4, x[k].dst & 0x00FFFFFFu); stp_emit(&l, 0xB5, 512u | ((x[k].dst & 0xFF000000u) >> 8));
+        stp_emit(&l, 0xEB, x[k].spos); stp_emit(&l, 0xEC, x[k].dpos); stp_emit(&l, 0xEE, x[k].size);
+        stp_emit(&l, 0xEA, bpp == 4u ? 1u : 0u);
+    }
+    rfb_sprites(&l, &vaddr, 0x7286u, 4u);
+    stp_end(&l);
+    return 0x08040000u;
+}
+
+/* Both runs of the list: the RAM target's bytes at the stall and at the end, then the VRAM picture. */
+static int rfb_run(int gpu, uint32_t fmt, uint8_t *out) {
+    uint8_t *ram = (uint8_t *)SR_HOST(RFB_BASE - RFB_LEAD);
+    uint32_t *pic = (uint32_t *)SR_HOST(RFB_OUT), stall = 0;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    for (uint32_t i = 0; i < (RFB_LEAD + RFB_BYTES) / 4u; i++) ((uint32_t *)ram)[i] = wrap_hash(0x3E1u + i * 40503u);
+    for (uint32_t i = 0; i < FB_W * FB_H; i++) pic[i] = 0xFF102030u;
+    sr_gpu_vram_dirty(RFB_OUT, FB_W * FB_H * 4u);
+    sr_gpu_vram_dirty(RFB_BASE - RFB_LEAD, RFB_LEAD + RFB_BYTES);   /* textures decoded there before */
+    const uint32_t list = rfb_list(fmt, &stall);
+    ge_set_gpu_hooks(gpu ? &k_hooks : NULL);
+    int released = 1;
+    g_ge_stall_addr = stall;
+    const uint32_t next = ge_run_list(list, 0);
+    g_ge_stall_addr = 0u;
+    if (g_ge_ram_hi) released = 0;
+    memcpy(out, ram, RFB_LEAD + RFB_BYTES);
+    memset(ram + RFB_LEAD + 60u * 2048u + 100u, 0x7B, 9000u);
+    if (next != stall || ge_run_list(next, 1) != 0u) {
+        fprintf(stderr, "gpu coherence selftest [ram-target]: the list stopped at 0x%08x, not at 0x%08x\n", next, stall);
+        released = 0;
+    }
+    if (g_ge_ram_hi) released = 0;
+    memcpy(out + RFB_LEAD + RFB_BYTES, ram, RFB_LEAD + RFB_BYTES);
+    if (gpu) (void)hook_vram_read(RFB_OUT, FB_W * FB_H * 4u);
+    memcpy(out + 2u * (RFB_LEAD + RFB_BYTES), pic, FB_W * FB_H * 4u);
+    ge_set_gpu_hooks(&k_hooks);
+    return released;
+}
+
+static int coherence_run_ram_target(void) {
+    static const char *const part[3] = { "RAM at the stall", "RAM at the end", "the VRAM picture" };
+    /* The second target runs 60 rows past the first: guest bytes checked too. */
+    const uint32_t each = RFB_LEAD + RFB_BYTES, total = 2u * each + FB_W * FB_H * 4u;
+    uint8_t *gpu_out = (uint8_t *)malloc(total), *sw_out = (uint8_t *)malloc(total);
+    if (!gpu_out || !sw_out) { free(gpu_out); free(sw_out); return 0; }
+    GeState saved = *s_ge;
+    int ok = 1;
+    for (uint32_t fmt = 0; fmt < 4u; fmt++) {
+        const unsigned long long fell0 = s_replay_stats.fallback_prims, direct0 = s_cnt_rtt_direct;
+        const unsigned long long ram0 = s_fallback_sw_prims[GEGPU_FALLBACK_RAM_FB];
+        const unsigned long failed0 = s_cnt_target_failed;
+        const int released = rfb_run(1, fmt, gpu_out);
+        const unsigned long long fell = s_replay_stats.fallback_prims - fell0;
+        const unsigned long long ramfb = s_fallback_sw_prims[GEGPU_FALLBACK_RAM_FB] - ram0;
+        const unsigned long long direct = s_cnt_rtt_direct - direct0;
+        const unsigned long failed = s_cnt_target_failed - failed0;
+        (void)rfb_run(0, fmt, sw_out);
+        unsigned diff = 0, drawn = 0;
+        for (uint32_t i = 0; i < total; i++) {
+            const uint32_t k = i / each < 2u ? i / each : 2u, at = i - k * each;
+            if (gpu_out[i] != sw_out[i] && !diff++)
+                fprintf(stderr, "gpu coherence selftest [ram-target]: fmt=%u: %s, byte 0x%x%s: gpu=%02x ge_c=%02x\n",
+                        fmt, part[k], k < 2u && at < RFB_LEAD ? RFB_LEAD - at : k < 2u ? at - RFB_LEAD : at,
+                        k < 2u && at < RFB_LEAD ? " below the target" : "", gpu_out[i], sw_out[i]);
+            if (k == 1u && at >= RFB_LEAD) {
+                const uint32_t bg = wrap_hash(0x3E1u + at / 4u * 40503u);
+                drawn += sw_out[i] != (uint8_t)(bg >> (8u * (at & 3u)));
+            }
+        }
+        if (diff || !released || fell != 1u || ramfb || direct != 1u || failed || drawn < 20000u) {
+            fprintf(stderr, "gpu coherence selftest [ram-target]: fmt=%u: %u bytes differ from ge.c, targets given up "
+                            "at each run's end %s, %llu software primitives (want 1, the clear-mode line), %llu for "
+                            "ram_fb, %llu direct binds (want 1), %lu without a target, %u bytes drawn\n", fmt, diff,
+                    released ? "yes" : "no", fell, ramfb, direct, failed, drawn);
+            ok = 0;
+        }
+    }
+    free(gpu_out); free(sw_out);
+    *s_ge = saved;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (ok) printf("gpu coherence selftest: PASS %-22s four formats: a framebuffer in main RAM drawn on the GPU, sampled, "
+                   "read as a palette and vertices, copied and stalled; guest memory equal to ge.c's at each run's "
+                   "end\n", "ram-target");
+    return ok;
+}
+
 static int coherence_run_xfer_stride(void) {
     const char *name = "xfer-stride";
     const uint32_t stride = 480u;
@@ -21706,6 +21946,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "tile-present-commit") == 0) return coherence_run_tile_present_commit();
         if (strcmp(only, "depth-view-dirty") == 0) return coherence_run_depth_view_dirty();
         if (strcmp(only, "write-back-order") == 0) return coherence_run_write_back_order();
+        if (strcmp(only, "ram-target") == 0) return coherence_run_ram_target();
         if (strcmp(only, "wide-stride") == 0) return coherence_run_wide_stride();
         if (strcmp(only, "xfer-stride") == 0) return coherence_run_xfer_stride();
         if (strcmp(only, "tex-make-fail") == 0) return coherence_run_tex_make_fail();
@@ -21794,6 +22035,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_depth_view_dirty()) ok = 0;
     if (!coherence_run_write_back_order()) ok = 0;
     if (!coherence_run_wide_stride()) ok = 0;
+    if (!coherence_run_ram_target()) ok = 0;
     if (!coherence_run_xfer_stride()) ok = 0;
     if (!coherence_run_tex_make_fail()) ok = 0;
     if (!coherence_run_pcache_shader_set()) ok = 0;

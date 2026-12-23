@@ -618,7 +618,20 @@ typedef struct GeGpuHooks {
      * and invalidates nothing.
      * NULL: the caller asks vram_read for every read. */
     int  (*vram_read_quiet)(uint32_t addr, uint32_t bytes);
+    /* Colour targets in main RAM (#3286). The guest's loads and stores of main RAM call no hook, so
+     * a backend may hold such a target's pixels only while no guest code runs: inside one
+     * ge_run_list. It names the span they lie in by g_ge_ram_lo and g_ge_ram_hi. ram_prepare writes
+     * the pixels that overlap a RAM span back to guest memory before ge.c reads the span, and
+     * ram_release writes every one back and gives the targets up, before ge.c moves guest bytes
+     * itself (a block transfer) and before the run returns. Each returns 0 when the pixels could not
+     * be written back. A backend that never sets the span may leave both NULL. */
+    int  (*ram_prepare)(uint32_t addr, uint32_t bytes);
+    int  (*ram_release)(void);
 } GeGpuHooks;
+
+/* The span of physical RAM addresses [lo, hi) that holds a backend's colour targets in main RAM:
+ * empty (hi 0) when it has none. Only the thread that runs GE lists reads or writes it. */
+extern uint32_t g_ge_ram_lo, g_ge_ram_hi;
 
 /* ---- GPU transform and lighting (#318) ----------------------------------------------------
  *

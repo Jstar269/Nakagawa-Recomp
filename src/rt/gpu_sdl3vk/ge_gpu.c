@@ -1215,11 +1215,14 @@ static inline void cpu_profile_vertex_done(uint64_t started, uint32_t vertices) 
 /* PSP VRAM is 2 MiB at 0x04000000, mirrored across the whole 0x04xxxxxx window.  The
  * 20-bit fold in vram_off() reproduces the hardware mirror — it must only ever be
  * applied to addresses is_vram() accepts.  GE color buffers can also legally live in
- * main RAM (render-to-RAM); those states are NOT representable as persistent GPU
- * targets here and are routed to the ge.c software path instead of being silently
- * folded into the VRAM window (which aliased them onto unrelated targets). */
+ * main RAM (render-to-RAM, #3286). A target's key (Target.fba) keeps the two apart: a VRAM
+ * target's is its offset from the start of VRAM, below 2 MiB, and a RAM target's its physical
+ * address, 0x08000000 and up, so every span comparison between targets works on either. */
 static inline int is_vram(uint32_t addr) { return (addr & 0x0F000000u) == 0x04000000u; }
 static inline uint32_t vram_off(uint32_t addr) { return addr & 0x001FFFFFu; }
+static inline uint32_t tgt_key(uint32_t addr) { return is_vram(addr) ? vram_off(addr) : addr & 0x0FFFFFFFu; }
+static inline int key_is_ram(uint32_t key) { return key >= GEGPU_VRAM_BYTES; }
+static inline uint32_t key_addr(uint32_t key) { return key_is_ram(key) ? key : 0x04000000u | key; }
 
 static uint32_t find_mem(uint32_t bits, VkMemoryPropertyFlags want) {
     VkPhysicalDeviceMemoryProperties mp;
@@ -2069,8 +2072,9 @@ int gegpu_validate_guest_fb_descriptor(const GeGpuFbDescriptor *desc,
  * where ge.c puts such a pixel is unchanged. */
 static uint32_t target_rows(uint32_t fba, uint32_t stride, uint32_t fmt) {
     const uint64_t row = (uint64_t)(stride ? stride : 512u) * ((fmt & 3u) == 3u ? 4u : 2u);
-    if (fba >= GEGPU_VRAM_BYTES || !row) return 0u;
-    const uint64_t fit = (GEGPU_VRAM_BYTES - fba) / row;
+    const uint32_t end = key_is_ram(fba) ? SR_GUEST_RAM_END : GEGPU_VRAM_BYTES;
+    if (fba >= end || (key_is_ram(fba) && fba < SR_RAM_BASE) || !row) return 0u;
+    const uint64_t fit = (end - fba) / row;
     return fit < FB_H ? (uint32_t)fit : FB_H;
 }
 
@@ -2083,7 +2087,7 @@ static uint64_t tgt_span_bytes(const Target *t) {
 
 static GeGpuFbDescriptor target_descriptor(uint32_t fba, uint32_t stride, uint32_t fmt) {
     GeGpuFbDescriptor d;
-    d.addr = 0x04000000u | fba;
+    d.addr = key_addr(fba);
     d.format = fmt;
     d.stride = stride;
     d.width = stride < FB_W ? stride : FB_W;
@@ -2216,7 +2220,7 @@ static int readback_finish(ReadbackSlot *r, int wait, int allow_commit) {
         if (write_guest_fb(r->map, r->fba, r->stride, r->fmt, r->x0, r->y0, r->x1, r->y1)) {
             /* As target_readback: ge.c's cached depth surface over these rows is now stale. */
             const uint32_t row = r->stride * (r->fmt == 3u ? 4u : 2u);
-            ge_zbuf_invalidate_guest_span(0x04000000u + r->fba + (uint32_t)r->y0 * row,
+            ge_zbuf_invalidate_guest_span(key_addr(r->fba) + (uint32_t)r->y0 * row,
                                           (uint32_t)(r->y1 - r->y0) * row);
             /* The image is the one copied (render_gen), so its drawn box is the box the commit wrote. */
             if (!target_write_back_reaches_others(t)) commit_failed = 1;
@@ -3954,7 +3958,7 @@ static int target_readback(Target *t) {
     if (!write_guest_fb((const uint32_t *)s_xfer_map, t->fba, t->stride, t->fmt, t->draw_x0, y0, t->draw_x1, y1))
         return 0;
     uint32_t row = t->stride * (t->fmt == 3u ? 4u : 2u);
-    ge_zbuf_invalidate_guest_span(0x04000000u + t->fba + (uint32_t)y0 * row,
+    ge_zbuf_invalidate_guest_span(key_addr(t->fba) + (uint32_t)y0 * row,
                                   (uint32_t)(y1 - y0) * row);
     const int reached = target_write_back_reaches_others(t);
     target_note_clean(t);
@@ -4914,7 +4918,51 @@ static Target *target_color_acquire(uint32_t fba, uint32_t stride, uint32_t fmt,
     }
     if (!target_sync_cpu_writes(t)) return NULL;
     t->lru = s_lru++;
+    if (key_is_ram(fba)) {
+        const uint32_t end = fba + (uint32_t)tgt_span_bytes(t);
+        if (!g_ge_ram_hi || fba < g_ge_ram_lo) g_ge_ram_lo = fba;
+        if (end > g_ge_ram_hi) g_ge_ram_hi = end;
+    }
     return t;
+}
+
+/* ---- colour targets in main RAM (#3286; GeGpuHooks.ram_prepare and ram_release) ------------
+ * The guest's loads and stores of main RAM call no hook, so the renderer cannot learn that the CPU
+ * reads such a target or writes under it. It holds one only inside a GE run, where no guest code
+ * runs: the run's end writes every RAM target back and drops its image (hook_ram_release), and the
+ * next run that draws there seeds it from guest memory again. Inside a run it is a target like any
+ * other: a draw may sample it, and whatever else reads its bytes has them written back first
+ * (hook_ram_prepare: a texture the cache decodes, vertices, indices, palettes, list words). */
+static int hook_ram_prepare(uint32_t addr, uint32_t bytes) {
+    if (!s_ready || !bytes) return 1;
+    int ok = 1;
+    for (int i = 0; i < MAX_TGT; i++) {
+        Target *t = &s_tgts[i];
+        if (!t->used || !t->gpu_valid || !key_is_ram(t->fba)) continue;
+        if (!target_readback_span(t, tgt_key(addr), bytes)) ok = 0;
+    }
+    return ok;
+}
+
+static int hook_ram_release(void) {
+    int ok = 1;
+    if (!s_ready) { g_ge_ram_lo = g_ge_ram_hi = 0u; return 1; }
+    for (int i = 0; i < MAX_TGT; i++) {
+        Target *t = &s_tgts[i];
+        if (!t->used || !key_is_ram(t->fba) || !t->gpu_valid) continue;
+        if (!target_readback(t)) { ok = 0; continue; }
+        readback_discard_target(t);
+        t->gpu_valid = 0;
+        s_tmpl_ok = 0;                 /* the built state may bind its image */
+        if (s_cur == t) s_cur = NULL;
+    }
+    if (ok) g_ge_ram_lo = g_ge_ram_hi = 0u;
+    return ok;
+}
+
+/* A framebuffer the target model can hold: in VRAM, or in main RAM with room for every row. */
+static int target_place_supported(uint32_t fbp, uint32_t stride, uint32_t fmt) {
+    return is_vram(fbp) || target_rows(tgt_key(fbp), stride, fmt) == FB_H;
 }
 
 static int depth_from_cpu(DepthEnt *d) {
@@ -5149,10 +5197,10 @@ fail:
 }
 
 static Target *target_acquire(void) {
-    if (!is_vram(s_ge->fbp)) return NULL;    /* render-to-RAM: software path owns it */
-    uint32_t fba = vram_off(s_ge->fbp);
+    uint32_t fba = tgt_key(s_ge->fbp);
     uint32_t stride = s_ge->fbw ? s_ge->fbw : 512;
     uint32_t fmt = s_ge->fbfmt & 3;
+    if (!target_place_supported(s_ge->fbp, stride, fmt)) return NULL;
     uint32_t zba = vram_off(s_ge->zbp);      /* depth is VRAM-only on the GE */
     uint32_t zstride = s_ge->zbw ? s_ge->zbw : stride;
     if (zstride > 512u || !ge_zbuf_prepare_current()) return NULL;
@@ -5218,9 +5266,9 @@ static Target *target_acquire(void) {
 static int begin_target(void) {
     if (s_cpu_profile) s_cpu_profile_stats.target_calls++;
     s_begin_past_vram_end = 0;
-    if (!is_vram(s_ge->fbp)) return 0;       /* render-to-RAM: software path owns it */
-    uint32_t fba = vram_off(s_ge->fbp);
+    uint32_t fba = tgt_key(s_ge->fbp);
     uint32_t stride = s_ge->fbw ? s_ge->fbw : 512;
+    if (!target_place_supported(s_ge->fbp, stride, s_ge->fbfmt & 3u)) return 0;
     /* A target near the end of VRAM holds only its rows inside VRAM: a draw whose scissor reaches
      * past them, or whose texture's rows do in a target there (texture_rows_held), stays on ge.c,
      * which places and reads those pixels as it always has. */
@@ -6323,7 +6371,10 @@ static int tex_mip_chain_supported(void) {
  * guest VRAM: read that target back first, as build_state does for a level 0 it cannot bind. */
 static void tex_mip_targets_readback(const TexMipKey *mip, const uint32_t *level_bytes) {
     for (uint32_t i = 0; i < mip->max_level; i++) {
-        if (!is_vram(mip->addr[i])) continue;
+        if (!is_vram(mip->addr[i])) {
+            if (g_ge_ram_hi) (void)hook_ram_prepare(mip->addr[i], level_bytes[i]);
+            continue;
+        }
         uint32_t off = vram_off(mip->addr[i]), bytes = level_bytes[i];
         if (mip->addr[i] & 0x00200000u) vram_view_envelope(off, bytes, &off, &bytes);   /* a reordering view */
         for (int t = 0; t < MAX_TGT; t++) {
@@ -7506,8 +7557,7 @@ static int color_test_active(const GeState *g) {
 
 /* Whether any byte of guest range [addr, addr + bytes) lies inside a live render target. */
 static int tex_vram_meets_target(uint32_t addr, uint32_t bytes) {
-    if (!is_vram(addr)) return 0;
-    const uint64_t a0 = vram_off(addr), a1 = a0 + (bytes ? bytes : 1u);
+    const uint64_t a0 = tgt_key(addr), a1 = a0 + (bytes ? bytes : 1u);
     for (int t = 0; t < MAX_TGT; t++) {
         const Target *tg = &s_tgts[t];
         if (!tg->used) continue;
@@ -8828,7 +8878,8 @@ static void build_state(int persp, int sprite, Batch *b) {
     uint32_t pal_shift = 0u;               /* cfg.x bits 3-7 for a palette read */
     if (textured) {
         uint64_t lookup_started = cpu_profile_now();
-        Target *src = is_vram(g->tex_addr) ? target_containing(vram_off(g->tex_addr)) : NULL;
+        const uint32_t tex_key = tgt_key(g->tex_addr);
+        Target *src = target_containing(tex_key);
         if (src && !src->gpu_valid) src = NULL;
         cpu_profile_add(GEGPU_CPU_OBJECT_LOOKUP, lookup_started);
         if (src) {
@@ -8836,7 +8887,7 @@ static void build_state(int persp, int sprite, Batch *b) {
             if (nortt < 0) { const char *nv = getenv("SR_GPU_NORTT");
                              nortt = (nv && nv[0] && strcmp(nv, "0") != 0) ? 1 : 0; }
             uint32_t bpp_s = src->fmt == 3 ? 4 : 2;
-            uint32_t toff = vram_off(g->tex_addr) - src->fba;
+            uint32_t toff = tex_key - src->fba;
             s_cnt_rtt++;
             /* GPU-direct: bind the target image, addressing any pixel-aligned sub-rect
              * through the texel offset in texsize.zw — no readback, no CPU decode.
@@ -8851,7 +8902,7 @@ static void build_state(int persp, int sprite, Batch *b) {
              * decoded from guest VRAM at 1x once the depth is committed there; otherwise the
              * target's colour is the newer content and the rules below apply. Queued batches are
              * submitted first, so both write counts include them. */
-            DepthEnt *zsrc = depth_containing(vram_off(g->tex_addr));
+            DepthEnt *zsrc = is_vram(g->tex_addr) ? depth_containing(tex_key) : NULL;
             if (zsrc && s_nbatch && !submit_pending())
                 fprintf(stderr, "gegpu: a texture read inside depth buffer 0x%06x: the queued batches did not "
                         "submit, so the newer of colour and depth is judged without them\n", zsrc->zba);
@@ -8863,7 +8914,7 @@ static void build_state(int persp, int sprite, Batch *b) {
              * texels are then not the target's pixels in the image's order: never a direct bind.
              * It decodes guest VRAM through the view, as ge.c does, once every target's pixels the
              * view can reach are there. */
-            const int view_read = (g->tex_addr & 0x00200000u) != 0u;
+            const int view_read = is_vram(g->tex_addr) && (g->tex_addr & 0x00200000u) != 0u;
             const int plain_read = src->gpu_valid && !depth_read && !view_read && !nortt && !ge_tex_mip_active(g) &&
                 !g->tex_swizzle && (g->tex_bufw == src->stride || g->tex_bufw == 0) && (toff % bpp_s) == 0 &&
                 /* a wide row's pixels past the image are in guest VRAM alone (#3287) */
@@ -8936,7 +8987,7 @@ static void build_state(int persp, int sprite, Batch *b) {
                  * VRAM + decoder. A render target is drawn as the GE drew it: never from a scaled
                  * copy. A depth read commits what a CPU read would (the targets' pixels, then the
                  * depth). */
-                uint32_t off = vram_off(g->tex_addr), span = tex_span_size(g->tex_bufw, g->tex_w, g->tex_h);
+                uint32_t off = tex_key, span = tex_span_size(g->tex_bufw, g->tex_w, g->tex_h);
                 if (view_read) vram_view_envelope(off, span, &off, &span);
                 if (depth_read) {
                     if (!hook_vram_read(0x04000000u + off, span))
@@ -8962,6 +9013,9 @@ static void build_state(int persp, int sprite, Batch *b) {
                 for (int i = 0; i < MAX_TGT; i++)
                     if (s_tgts[i].used && s_tgts[i].gpu_valid) (void)target_readback_span(&s_tgts[i], off, span);
             }
+            /* A texture that starts in no target but runs into one in main RAM (#3286). */
+            if (g_ge_ram_hi && !is_vram(g->tex_addr))
+                (void)hook_ram_prepare(g->tex_addr, tex_span_size(g->tex_bufw, g->tex_w, g->tex_h));
             b->dset = tex_get();
             /* A host chain (tex_mips.h): psp.frag samples it with gradients per device pixel. */
             if (s_tex_bound_hm) flags |= F_HOSTMIP;
@@ -9352,7 +9406,7 @@ static void append(Batch *b, uint32_t first, uint32_t count) {
     if (b->sw <= 0 || count == 0) return;
     s_soft_last.on = 0;
     sr_vram_mark_renderer_pending();
-    if (g_ace_on && s_cur) ace_note_target_draw(s_cur->fba);
+    if (g_ace_on && s_cur && !key_is_ram(s_cur->fba)) ace_note_target_draw(s_cur->fba);
     if ((((uint32_t)b->pc.cfg[0] >> 8) & F_SHBLEND) && sr_perf_enabled)
         sr_perf_ge_event(SR_PERF_GE_SHBLEND_DRAW, 1);
     /* A write-once state reads its own writes, but only to reject every fragment after the first:
@@ -9446,9 +9500,9 @@ static int native_alpha_mask_exact(void) {
  * stays on ge.c. Clear mode ignores the stencil test (ge.c put_px_rgba). */
 static int tex_reads_own_fb_tested(void) {
     const GeState *g = s_ge;
-    if (!g->tex_enable || !g->tex_addr || !is_vram(g->tex_addr) || !is_vram(g->fbp)) return 0;
+    if (!g->tex_enable || !g->tex_addr) return 0;
     if (!(g->atest_enable && (g->atest & 7u) != 1u) && !color_test_active(g)) return 0;
-    const uint64_t fb0 = vram_off(g->fbp), t0 = vram_off(g->tex_addr);
+    const uint64_t fb0 = tgt_key(g->fbp), t0 = tgt_key(g->tex_addr);
     const uint64_t fb1 = fb0 + (uint64_t)(g->fbw ? g->fbw : 512u) * FB_H * ((g->fbfmt & 3u) == 3u ? 4u : 2u);
     const uint64_t t1 = t0 + tex_span_size(g->tex_bufw, (int)g->tex_w, (int)g->tex_h);
     return t0 < fb1 && fb0 < t1;
@@ -9472,10 +9526,10 @@ static int gpu_state_unsupported_reason(void) {
      * carries the alpha write mask. */
     if (s_ge->clear && (s_ge->clear_mode & 0x200) && !native_alpha_mask_exact())
         return GEGPU_FALLBACK_WRITE_MASK;
-    /* Framebuffer placements the persistent-target model cannot represent: color
-     * buffers in main RAM, a stride above the largest a target takes, and a stride wider than the
+    /* Framebuffer placements the persistent-target model cannot represent: a color
+     * buffer whose rows leave main RAM or that lies in no memory, a stride above the largest a target takes, and a stride wider than the
      * target images that is the depth buffer's too (zbw 0): no depth surface is that wide. */
-    if (!is_vram(s_ge->fbp)) return GEGPU_FALLBACK_RAM_FB;
+    if (!target_place_supported(s_ge->fbp, s_ge->fbw, s_ge->fbfmt & 3u)) return GEGPU_FALLBACK_RAM_FB;
     if (s_ge->fbw > GEGPU_FB_MAX_STRIDE || (s_ge->fbw > FB_W && !s_ge->zbw)) return GEGPU_FALLBACK_WIDE_STRIDE;
     /* Mip levels one Vulkan mip chain cannot hold (#1373). */
     if (!tex_mip_chain_supported()) return GEGPU_FALLBACK_MIPS;
@@ -9611,7 +9665,7 @@ static int software_fallback_refused(const char *why) {
 static int software_fallback_handover(int reason, int cause) {
     if (s_nbatch && !submit_pending()) return software_fallback_refused("the queued GPU batches did not submit");
 
-    Target *t=is_vram(s_ge->fbp)?target_find_by_fba(vram_off(s_ge->fbp)):NULL;
+    Target *t=target_find_by_fba(tgt_key(s_ge->fbp));
     movie_note_write(t, 0, 1, 0.0f, 0.0f, 0.0f, 0.0f);   /* a GE write the GPU does not draw (#2111) */
     if (t&&t->gpu_valid) {
         if (reason >= 0) s_replay_stats.fallback_readbacks[reason]++;
@@ -9622,6 +9676,9 @@ static int software_fallback_handover(int reason, int cause) {
         readback_discard_target(t);
         t->gpu_valid=0;
     }
+    /* ge.c's stores to main RAM call no hook: no RAM target may stay resident under them. */
+    if (g_ge_ram_hi && !is_vram(s_ge->fbp) && !hook_ram_release())
+        return software_fallback_refused("a target in main RAM could not be written back to guest memory");
     const uint32_t zba=vram_off(s_ge->zbp);
     const uint32_t zs=s_ge->zbw?s_ge->zbw:(s_ge->fbw?s_ge->fbw:512);
     DepthEnt *d=t&&t->dep&&t->dep->zba==zba&&t->dep->zstride==zs?t->dep:NULL;
@@ -10374,8 +10431,7 @@ static int line_texel(const GeVtx *A, const GeVtx *B, int persp, float t, float 
  * holds there; the GPU path samples a snapshot of the target image (Batch.tsnap). */
 static int line_tex_reads_own_fb(void) {
     const GeState *g = s_ge;
-    if (!is_vram(g->tex_addr) || !is_vram(g->fbp)) return 0;
-    const uint64_t fb0 = vram_off(g->fbp), t0 = vram_off(g->tex_addr);
+    const uint64_t fb0 = tgt_key(g->fbp), t0 = tgt_key(g->tex_addr);
 #if SR_GPU_LINE_MUTANT == 9
     const uint64_t fb1 = fb0 + (uint64_t)(g->fbw ? g->fbw : 512u) * FB_H * 2u;
 #else
@@ -11403,6 +11459,7 @@ static const GeGpuHooks k_hooks = {
     hook_tri, hook_sprite, hook_line, hook_point, gegpu_flush, hook_vram_dirty, hook_xfer,
     gegpu_capture_materialize, hook_vram_read, hook_vram_write_prepare, hook_vram_pending,
     hook_tnl_prim, hook_wing_tri, hook_wing_sprite, hook_vram_read_quiet,
+    hook_ram_prepare, hook_ram_release,
 };
 
 /* Supersampling's size check (ENHANCEMENT_CONTRACT.md 10.21). SSAA_EST_TARGETS is the render

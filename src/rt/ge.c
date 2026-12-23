@@ -79,6 +79,21 @@ static uint32_t ge_r32(uint32_t addr) {
     return sr_r32(addr);
 }
 
+/* The GE's reads of main RAM a backend's colour target may cover (#3286, ge_shared.h). */
+uint32_t g_ge_ram_lo, g_ge_ram_hi;
+static void ge_ram_target_failure(void);
+
+static inline int ge_ram_target_overlaps(uint32_t addr, uint32_t bytes) {
+    const uint32_t phys = addr & 0x0FFFFFFFu;
+    return __builtin_expect(g_ge_ram_hi != 0u, 0) && phys < g_ge_ram_hi && (uint64_t)phys + bytes > g_ge_ram_lo;
+}
+
+static __attribute__((noinline)) void ge_ram_target_prepare(uint32_t addr, uint32_t bytes);
+
+static inline void ge_ram_read_prepare(uint32_t addr, uint32_t bytes) {
+    if (ge_ram_target_overlaps(addr, bytes)) ge_ram_target_prepare(addr, bytes);
+}
+
 /* Keep fixture tracking local to the GE implementation: generated guest code and unrelated
  * HLE memory accesses retain their normal zero-overhead accessors. */
 static uint8_t ge_capture_r8(uint32_t addr) { ge_capture_note_memory(addr, 1); return sr_r8(addr); }
@@ -134,9 +149,21 @@ static uint32_t ge_vram_cli_read32(uint32_t addr) {
 #define MEM_W16(a, v) ((void)(a), (void)(v))
 #define MEM_W32(a, v) ((void)(a), (void)(v))
 #else
-#define MEM_R8(a) (g_ge_capture_active ? ge_capture_r8((a)) : sr_r8((a)))
-#define MEM_R16(a) (g_ge_capture_active ? ge_capture_r16((a)) : sr_r16((a)))
-#define MEM_R32(a) (g_ge_capture_active ? ge_capture_r32((a)) : ge_r32((a)))
+static inline uint8_t ge_mem_r8(uint32_t addr) {
+    ge_ram_read_prepare(addr, 1u);
+    return g_ge_capture_active ? ge_capture_r8(addr) : sr_r8(addr);
+}
+static inline uint16_t ge_mem_r16(uint32_t addr) {
+    ge_ram_read_prepare(addr, 2u);
+    return g_ge_capture_active ? ge_capture_r16(addr) : sr_r16(addr);
+}
+static inline uint32_t ge_mem_r32(uint32_t addr) {
+    ge_ram_read_prepare(addr, 4u);
+    return g_ge_capture_active ? ge_capture_r32(addr) : ge_r32(addr);
+}
+#define MEM_R8(a) ge_mem_r8((a))
+#define MEM_R16(a) ge_mem_r16((a))
+#define MEM_R32(a) ge_mem_r32((a))
 #define MEM_W16(a, v) (g_ge_capture_active ? ge_capture_w16((a), (uint16_t)(v)) : sr_w16((a), (uint16_t)(v)))
 #define MEM_W32(a, v) (g_ge_capture_active ? ge_capture_w32((a), (uint32_t)(v)) : sr_w32((a), (uint32_t)(v)))
 #endif
@@ -1367,6 +1394,20 @@ static void ge_vram_coherence_failure(const char *code, const char *sentence) {
     exit(EXIT_FAILURE);
 }
 
+static void ge_ram_target_failure(void) {
+    ge_vram_coherence_failure("RAM_RENDERER_READBACK_FAILED",
+                              "a picture the renderer drew into main RAM could not be written back yet.");
+}
+
+static void ge_ram_target_prepare(uint32_t addr, uint32_t bytes) {
+    if (s_gpu && s_gpu->ram_prepare && !s_gpu->ram_prepare(addr, bytes)) ge_ram_target_failure();
+}
+
+/* Every colour target in main RAM back to guest memory, and given up (GeGpuHooks.ram_release). */
+static void ge_ram_target_release(void) {
+    if (g_ge_ram_hi && s_gpu && s_gpu->ram_release && !s_gpu->ram_release()) ge_ram_target_failure();
+}
+
 void sr_ge_vram_read_prepare(uint32_t physical_addr, uint32_t width) {
     if (s_zbuf_guest_dirty && ge_zbuf_range_overlaps(physical_addr, width) &&
         !ge_zbuf_materialize_current())
@@ -1692,15 +1733,18 @@ static void decode_vtype(uint32_t vt, VFmt *v) {
     v->stride = v->one_stride * v->morph_n;
 }
 
-/* Host bytes of a guest span wholly inside main RAM, or NULL when the span leaves RAM or a
- * capture must see each read: there MEM_R* has no side effect a plain load would skip. */
+/* Host bytes of a guest span wholly inside main RAM, or NULL when the span leaves RAM, a capture
+ * must see each read, or a backend's colour target in RAM overlaps it (#3286: each MEM_R* then has
+ * that target's pixels written back first): elsewhere MEM_R* has no side effect a plain load would
+ * skip. */
 static const uint8_t *ge_ram_span(uint32_t addr, uint32_t bytes) {
 #ifdef SR_GE_VRAM_DECODER_CLI
     (void)addr; (void)bytes;
     return NULL;
 #else
     const uint32_t phys = SR_PHYS(addr);
-    if (g_ge_capture_active || phys < SR_RAM_BASE || phys >= SR_GUEST_RAM_END || bytes > SR_GUEST_RAM_END - phys)
+    if (g_ge_capture_active || phys < SR_RAM_BASE || phys >= SR_GUEST_RAM_END || bytes > SR_GUEST_RAM_END - phys ||
+        ge_ram_target_overlaps(phys, bytes))
         return NULL;
     return SR_HOST_LINEAR(addr);
 #endif
@@ -8748,6 +8792,7 @@ uint32_t ge_run_list(uint32_t addr, int resume) {
     const int rt_phase_saved = sr_rt_phase;
     sr_rt_phase = SR_RT_PHASE_GE;
     uint32_t next_addr = ge_run_list_inner(addr, resume);
+    ge_ram_target_release();   /* guest code runs next, and its RAM accesses call no hook */
     if (g_ge_capture_active) ge_capture_note_run_end(next_addr, g_ge_list_commands);
     sr_rt_phase = rt_phase_saved;
     if (perf_started) sr_perf_ge_cpu(perf_started);
@@ -8914,6 +8959,7 @@ static void ge_block_transfer(uint32_t startdata) {
                          ge_span_touches_swizzled_view(dst.first, dst.total_bytes);
     if (!any_view && s_gpu && s_gpu->xfer && s_gpu->xfer(startdata)) return;   /* GPU-side blit */
     if (s_gpu && s_gpu->flush) s_gpu->flush("xfersrc");
+    ge_ram_target_release();   /* the copy below reads and writes host bytes */
     for (uint32_t y = 0; y < h; y++) {
         uint32_t so = src.first + y * src.row_pitch;
         uint32_t dofs = dst.first + y * dst.row_pitch;
