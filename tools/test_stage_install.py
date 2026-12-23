@@ -12,6 +12,7 @@ import io
 import json
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import struct
@@ -2331,6 +2332,208 @@ def _reference_pins(fixture: Path, pins: Path) -> Path:
                   for rel, path in files if rel != "SHA256SUMS.txt"],
     }), encoding="utf-8")
     return pins
+
+
+class OriginalBytesTests(unittest.TestCase):
+    """A finished package that holds a run of a game's own bytes is refused by file name (#3907).
+
+    The "disc", the "module" and the package are synthetic: seeded random bytes, no game data."""
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        rng = random.Random(3907)
+        self.disc_bytes = rng.randbytes(9000)
+        self.module_bytes = rng.randbytes(5000)
+        self.own = rng.randbytes(4000)
+        self.disc = self.root / "private" / "disc.iso"
+        self.modules = self.root / "private" / "decrypted"
+        self.modules.mkdir(parents=True)
+        self.disc.write_bytes(self.disc_bytes)
+        (self.modules / "module.prx").write_bytes(self.module_bytes)
+
+    def _package(self, content: bytes) -> Path:
+        package = Path(tempfile.mkdtemp(dir=self.root))
+        (package / "docs").mkdir()
+        (package / "docs" / "clean.bin").write_bytes(self.own)
+        (package / "docs" / "notes.dat").write_bytes(content)
+        return package
+
+    def _scan(self, package: Path, *inputs: Path) -> int:
+        files: int = stage_install.scan_original_bytes(package, stage_install.original_input_files(inputs))
+        return files
+
+    def _assert_found(self, package: Path, *inputs: Path) -> str:
+        with self.assertRaises(stage_install.InstallError) as caught:
+            self._scan(package, *inputs)
+        message = str(caught.exception)
+        self.assertIn("ORIGINAL_BYTES_FOUND: 1 package file(s)", message)
+        return message
+
+    def test_a_planted_run_is_found_and_the_same_package_without_it_passes(self):
+        clean = self._package(self.own[:777] + self.own[777:2000])
+        self.assertEqual(self._scan(clean, self.disc, self.modules), 2)
+        for label, run, number in (("disc", self.disc_bytes[4321:4385], 1), ("module", self.module_bytes[1:65], 2)):
+            with self.subTest(label):
+                message = self._assert_found(self._package(self.own[:777] + run + self.own[777:2000]),
+                                             self.disc, self.modules)
+                self.assertIn(f"'docs/notes.dat' at offset 777 (original input {number})", message)
+                # Public-safe: no path or name of an input, and no bytes.
+                for private in ("private", "disc.iso", "module.prx", run.hex()[:16]):
+                    self.assertNotIn(private, message)
+
+    def test_a_run_of_64_is_found_at_every_alignment_and_one_of_63_is_not(self):
+        for shift in range(33):
+            start = 1000 + 7 * shift
+            before, after = self.own[:200 + shift], self.own[1000:1300]
+            # The bytes beside the run must differ, or the run would be longer than planted.
+            self.assertNotEqual(before[-1], self.disc_bytes[start - 1])
+            self.assertNotEqual(after[0], self.disc_bytes[start + 64])
+            with self.subTest(shift):
+                run = self.disc_bytes[start:start + 64]
+                self.assertIn(f"at offset {200 + shift} ", self._assert_found(self._package(before + run + after),
+                                                                              self.disc))
+                short = run[:63] + bytes([run[63] ^ 1])
+                self.assertEqual(self._scan(self._package(before + short + after), self.disc), 2)
+
+    def test_a_run_at_either_end_of_a_file_and_across_a_step_or_batch_is_found(self):
+        cases = {
+            "both starts": (self.disc_bytes[:64] + self.own[:100]),
+            "both ends": (self.own[:100] + self.disc_bytes[-64:]),
+            "whole file": self.disc_bytes[300:364],
+        }
+        with mock.patch.object(stage_install, "_ORIGINAL_STEP_BYTES", 128), \
+                mock.patch.object(stage_install, "_ORIGINAL_BATCH_BYTES", 100):
+            for label, content in cases.items():
+                with self.subTest(label):
+                    self._assert_found(self._package(content), self.disc)
+            for start in range(96, 160, 9):
+                with self.subTest(across_a_step=start):
+                    self._assert_found(self._package(self.own[:50] + self.disc_bytes[start:start + 64]), self.disc)
+
+    def test_a_block_shared_first_without_a_run_does_not_hide_the_run_after_it(self):
+        block = self.disc_bytes[320:352]
+        content = self.own[:32] + block + self.own[64:128] + self.disc_bytes[288:352] + self.own[200:240]
+        self.assertIn("at offset 128 ", self._assert_found(self._package(content), self.disc))
+
+    def test_filler_both_sides_share_is_not_a_run(self):
+        fillers = {
+            "zeros": bytes(256),
+            "one byte": b"\xff" * 256,
+            "four bytes": b"\x12\x34\x56\x78" * 64,
+            "sixteen bytes": bytes(range(65, 81)) * 16,
+            "a ramp": bytes(range(256)),
+            "small integers": b"".join(struct.pack("<I", value % 5) for value in range(64)),
+        }
+        for label, filler in fillers.items():
+            with self.subTest(label):
+                self.disc.write_bytes(self.disc_bytes[:500] + filler + self.disc_bytes[500:])
+                package = self._package(self.own[:300] + filler + self.own[300:])
+                self.assertEqual(self._scan(package, self.disc), 2)
+                # Filler beside a planted run does not hide it.
+                self._assert_found(self._package(filler + self.disc_bytes[600:664] + filler), self.disc)
+
+    def test_an_input_that_would_prove_nothing_is_refused(self):
+        empty = self.root / "empty"
+        empty.mkdir()
+        compressed = self.root / "game.cso"
+        compressed.write_bytes(b"CISO" + self.disc_bytes)
+        zipped = self.root / "game.zip"
+        zipped.write_bytes(b"PK\x03\x04" + self.disc_bytes)
+        cases = {
+            "missing": (self.root / "missing.iso", "ORIGINAL_BYTES_INPUT_UNREADABLE: original input 2"),
+            "empty folder": (empty, "ORIGINAL_BYTES_INPUT_EMPTY: original input 2"),
+            "compressed disc": (compressed, "ORIGINAL_BYTES_INPUT_COMPRESSED: original input 2"),
+            "zip": (zipped, "ORIGINAL_BYTES_INPUT_COMPRESSED: original input 2"),
+        }
+        for label, (given, refusal) in cases.items():
+            with self.subTest(label), self.assertRaisesRegex(stage_install.InstallError, refusal) as caught:
+                stage_install.original_input_files([self.disc, given])
+            self.assertNotIn(str(given), str(caught.exception))
+        shutil.copy(compressed, self.modules)
+        with self.assertRaisesRegex(stage_install.InstallError, "ORIGINAL_BYTES_INPUT_COMPRESSED: original input 1"):
+            stage_install.original_input_files([self.modules])
+        with self.assertRaisesRegex(stage_install.InstallError, "ORIGINAL_BYTES_INPUT_EMPTY"):
+            stage_install.scan_original_bytes(self._package(b""), [])
+
+    def test_a_linked_folder_in_an_input_is_refused_not_left_out(self):
+        try:
+            (self.modules / "more").symlink_to(self.root / "private", target_is_directory=True)
+        except OSError:
+            self.skipTest("this host cannot create a symbolic link")
+        with self.assertRaisesRegex(stage_install.InstallError, "ORIGINAL_BYTES_INPUT_LINK: original input 1"):
+            stage_install.original_input_files([self.modules])
+
+    def _stage(self, leak: bytes) -> tuple[Path, Path]:
+        """A stage and its reference that agree on every file, so only the scan can see the leak."""
+        side = Path(tempfile.mkdtemp(dir=self.root))
+        stage = _make_stage(side / "stage", reverse=False, mtime=1_700_000_000)
+        (stage / "docs").mkdir(exist_ok=True)
+        (stage / "docs" / "notes.dat").write_bytes(self.own[:777] + leak + self.own[777:])
+        return stage, _reference_pins(stage, side / "pins.json")
+
+    def test_both_archive_writers_scan_the_closed_archive_and_do_not_finish_on_a_hit(self):
+        for kind, name in (("zip", "out.zip"), ("tar", _TAR_NAME)):
+            for leak in (b"", self.module_bytes[100:164]):
+                with self.subTest(kind, leak=bool(leak)):
+                    stage, pins = self._stage(leak)
+                    out = pins.parent / "out" / name
+                    options: dict = {"source_date_epoch": _EPOCH, "verify_runtime": _no_runtime_check,
+                                     "artifact_reference": pins, "original_bytes": [self.disc, self.modules]}
+                    if kind == "tar":
+                        options["executable"] = _programs_by_name(stage)
+                    writer = stage_install.write_portable_tar if kind == "tar" else stage_install.write_portable_zip
+                    if leak:
+                        with self.assertRaisesRegex(stage_install.InstallError,
+                                                    r"ORIGINAL_BYTES_FOUND: 1 .*docs/notes\.dat' at offset 777 "):
+                            writer(stage, out, **options)
+                        self.assertEqual(list(out.parent.iterdir()), [])
+                    else:
+                        writer(stage, out, **options)
+                        self.assertTrue(out.is_file())
+                        self.assertGreater(self._scan(out, self.disc, self.modules), 2)
+
+    def _main(self, *arguments: str) -> tuple[int, str]:
+        output = io.StringIO()
+        with mock.patch.object(stage_install.stage_runtime_dlls, "verify_runtime_manifest", _no_runtime_check), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            status = stage_install.main(list(arguments))
+        return status, output.getvalue()
+
+    def test_the_command_reports_pass_not_run_and_fail(self):
+        head = stage_install.resolve_commit("HEAD")
+        original = ("--original-bytes", str(self.disc), "--original-bytes", str(self.modules))
+        leak = self.disc_bytes[70:134]
+        for given, content, status, line in (
+            (original, b"", 0, '"original_bytes_scan": "PASS"'),
+            ((), b"", 0, '"original_bytes_scan": "NOT_RUN"'),
+            (original, leak, 1, "FAIL: ORIGINAL_BYTES_FOUND"),
+        ):
+            with self.subTest(line):
+                stage, pins = self._stage(content)
+                (stage / "toolchain.json").write_text(json.dumps({"candidate": {"commit": head}}), encoding="utf-8")
+                _reference_pins(stage, pins)
+                out, record = pins.parent / "out.zip", pins.parent / "record.json"
+                got, output = self._main(
+                    "--portable-zip", str(out), "--zip-stage", str(stage), "--source-date-epoch", str(_EPOCH),
+                    "--record", str(record), "--artifact-reference", str(pins), *given)
+                self.assertEqual(got, status, output)
+                self.assertIn(line, output)
+                self.assertEqual((out.exists(), record.exists()), (status == 0, status == 0))
+                if status == 0:
+                    self.assertNotIn("original_bytes", record.read_text(encoding="utf-8"))
+                self.assertNotIn(str(self.disc), output)
+        for content, status, line in ((b"", 0, "original bytes scan: PASS (2 package files)"),
+                                      (leak, 1, "FAIL: ORIGINAL_BYTES_FOUND")):
+            with self.subTest(line, mode="--scan-package"):
+                got, output = self._main("--scan-package", str(self._package(content)), *original)
+                self.assertEqual(got, status, output)
+                self.assertIn(line, output)
+        for arguments in (("--scan-package", str(self.root)), ("--dest", str(self.root / "x"), *original),
+                          ("--scan-package", str(self.root), "--dry-run", *original)):
+            with self.subTest(arguments[0]), self.assertRaises(SystemExit):
+                self._main(*arguments)
 
 
 class PortableTarTests(unittest.TestCase):

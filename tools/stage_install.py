@@ -101,7 +101,15 @@ Usage::
     python tools/stage_install.py --dest "<install folder>" --desktop-shortcut --start-menu-shortcut
     python tools/stage_install.py --portable-zip <out.zip> --zip-stage <staged folder> --artifact-reference <pins>
     python tools/stage_install.py --portable-tar <out.tar.gz> --archive-stage <staged folder> --artifact-reference <pins>
+    python tools/stage_install.py --scan-package <package> --original-bytes <disc image or module folder>
     python tools/stage_install.py --check-assets <release folder, or file names>
+
+``--original-bytes`` (repeatable) makes either archive writer compare every file of the
+finished archive with a game's own files and refuse one that shares a run of 64 or more
+bytes (``ORIGINAL_BYTES_FOUND``, #3907); without it the printed event says
+``"original_bytes_scan": "NOT_RUN"``.
+``--scan-package`` runs the same scan on a package that already exists. The inputs are
+private: they are read here and never named, copied or sent.
 
 ``--check-assets`` checks the names of a release's files against the one-archive-
 per-platform contract in ``docs/PREVIEW_RELEASE.md`` (#1876).
@@ -115,18 +123,20 @@ import gzip
 import io
 import json
 import contextlib
+import mmap
 import os
 from pathlib import Path, PurePosixPath
 import shutil
 import re
 import secrets
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import tarfile
 import time
-from typing import Callable, NamedTuple, NoReturn
+from typing import Callable, Iterator, NamedTuple, NoReturn, Sequence
 import zipfile
 import zlib
 
@@ -1149,6 +1159,187 @@ def _zip_info(name: str, date_time, *, directory: bool, size: int = 0) -> zipfil
     return info
 
 
+# ---- Original game bytes in a finished package (#3907) ----------------------
+
+#: A package file that shares a run of this many identical bytes with an original input is refused.
+ORIGINAL_RUN_BYTES = 64
+#: The unit both sides are compared in. Any 64-byte run holds a whole 32-byte block of the package
+#: file at a multiple of 32, wherever the run starts in either file, so no alignment hides one.
+_ORIGINAL_BLOCK = ORIGINAL_RUN_BYTES // 2
+#: How much of the package is indexed at a time (under 2 GB of memory at the peak), and how much of
+#: an original is compared with that index in one step.
+_ORIGINAL_BATCH_BYTES = 256 << 20
+_ORIGINAL_STEP_BYTES = 1 << 20
+#: A compressed disc image shares no run with what it holds, so scanning one would prove nothing.
+_COMPRESSED_DISC_MAGIC = (b"CISO", b"ZISO", b"JISO", b"DAX\0", b"MComprHD")
+_COMPRESSED_FILE_MAGIC = (b"PK\x03\x04", b"7z\xbc\xaf\x27\x1c", b"Rar!", b"\x1f\x8b", b"\xfd7zXZ", b"\x28\xb5\x2f\xfd")
+_ORIGINAL_HITS_SHOWN = 20
+
+
+def _is_filler(block: bytes) -> bool:
+    """Whether a 32-byte block is padding that unrelated files share: fewer than 8 different byte
+    values, a pattern repeated every 16 bytes or less, or one constant step from byte to byte."""
+    different = len(set(block))
+    if different < 8:
+        return True
+    if different <= 16:
+        return any(block[period:] == block[:-period] for period in range(8, 17))
+    return different == len(block) and len({(b - a) & 0xFF for a, b in zip(block, block[1:], strict=False)}) == 1
+
+
+def original_input_files(inputs: Sequence[Path]) -> list[tuple[int, Path]]:
+    """Every file of the original inputs with the number of the input it belongs to.
+
+    An input is an uncompressed disc image, a decrypted module or a folder of them. The inputs are
+    private, so a refusal names one by its place on the command line, never by its path.
+    """
+    found: list[tuple[int, Path]] = []
+    for number, given in enumerate(inputs, 1):
+        files: list[Path] = []
+        refused: tuple[bytes, ...] = _COMPRESSED_DISC_MAGIC
+        try:
+            if Path(given).is_dir():
+                def stop(error: OSError) -> NoReturn:
+                    raise error
+                for folder, folders, names in os.walk(given, onerror=stop):
+                    if any((Path(folder) / name).is_symlink() or (Path(folder) / name).is_junction()
+                           for name in folders):
+                        raise InstallError(f"ORIGINAL_BYTES_INPUT_LINK: original input {number} holds a link to a "
+                                           "folder, which would be left out; give that folder itself")
+                    files += [Path(folder) / name for name in names]
+            else:
+                files = [Path(given)]
+                refused += _COMPRESSED_FILE_MAGIC
+            for path in files:
+                with path.open("rb") as stream:
+                    if stream.read(8).startswith(refused):
+                        raise InstallError(f"ORIGINAL_BYTES_INPUT_COMPRESSED: original input {number} is or holds a "
+                                           "compressed image; give the plain disc image")
+            files = [path for path in sorted(files) if path.stat().st_size >= ORIGINAL_RUN_BYTES]
+        except OSError as exc:
+            raise InstallError(f"ORIGINAL_BYTES_INPUT_UNREADABLE: original input {number} "
+                               f"({type(exc).__name__})") from exc
+        if not files:
+            raise InstallError(f"ORIGINAL_BYTES_INPUT_EMPTY: original input {number} holds no file of "
+                               f"{ORIGINAL_RUN_BYTES} bytes or more")
+        found += [(number, path) for path in files]
+    return found
+
+
+def _package_files(package: Path) -> Iterator[tuple[str, bytes]]:
+    """Each file of a package folder, ZIP, APK or ``.tar.gz``, by its name in the package."""
+    if package.is_dir():
+        for name, path in _stage_tree(package)[0]:
+            yield name, path.read_bytes()
+    elif zipfile.is_zipfile(package):
+        with zipfile.ZipFile(package) as archive:
+            for info in archive.infolist():
+                if not info.is_dir():
+                    yield info.filename, archive.read(info)
+    else:
+        with tarfile.open(package, mode="r:gz") as tar:
+            for member in tar:
+                if member.isdir():
+                    continue
+                stream = tar.extractfile(member) if member.isreg() else None
+                if stream is None:
+                    raise InstallError(f"ORIGINAL_BYTES_PACKAGE_UNREADABLE: {member.name!r} is not a regular file")
+                yield member.name, stream.read()
+
+
+def _original_run_hits(batch: list[tuple[str, bytes]], originals: list[tuple[int, Path]]) -> list[str]:
+    """The files of ``batch`` that share a run with an original: name, offset in the file and input number."""
+    blocks: set[bytes] = set()
+    for _name, data in batch:
+        blocks.update(struct.unpack_from(f"{_ORIGINAL_BLOCK}s" * (len(data) // _ORIGINAL_BLOCK), data))
+    blocks = {block for block in blocks if not _is_filler(block)}
+    # Each shared block with what lies around it in the originals: it is half a run, and the bytes on
+    # either side decide whether the run is long enough.
+    around: dict[bytes, dict[tuple[bytes, bytes], int]] = {}
+    layouts: dict[int, struct.Struct] = {}
+    for number, path in originals:
+        with path.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as original:
+            for step in range(0, len(original), _ORIGINAL_STEP_BYTES):
+                for start in range(step, step + _ORIGINAL_BLOCK):
+                    count = min(_ORIGINAL_STEP_BYTES, len(original) - start) // _ORIGINAL_BLOCK
+                    if count <= 0:
+                        break
+                    if count not in layouts:
+                        layouts[count] = struct.Struct(f"{_ORIGINAL_BLOCK}s" * count)
+                    window = layouts[count].unpack_from(original, start)
+                    if blocks.isdisjoint(window):
+                        continue
+                    for index, block in enumerate(window):
+                        if block in blocks:
+                            at = start + index * _ORIGINAL_BLOCK
+                            sides = (original[max(0, at - _ORIGINAL_BLOCK):at],
+                                     original[at + _ORIGINAL_BLOCK:at + 2 * _ORIGINAL_BLOCK])
+                            around.setdefault(block, {}).setdefault(sides, number)
+    hits: list[str] = []
+    if around:
+        for name, data in batch:
+            hit = _first_original_run(data, around)
+            if hit is not None:
+                hits.append(f"{name!r} at offset {hit[0]} (original input {hit[1]})")
+    return hits
+
+
+def _shared_prefix(one: bytes, two: bytes) -> int:
+    """How many bytes ``one`` and ``two`` have in common from their start."""
+    length = 0
+    for a, b in zip(one, two, strict=False):
+        if a != b:
+            break
+        length += 1
+    return length
+
+
+def _first_original_run(data: bytes, around: dict[bytes, dict[tuple[bytes, bytes], int]]) -> tuple[int, int] | None:
+    for at in range(0, len(data) - _ORIGINAL_BLOCK + 1, _ORIGINAL_BLOCK):
+        for (left, right), number in around.get(data[at:at + _ORIGINAL_BLOCK], {}).items():
+            before = _shared_prefix(data[max(0, at - _ORIGINAL_BLOCK):at][::-1], left[::-1])
+            after = _shared_prefix(data[at + _ORIGINAL_BLOCK:at + 2 * _ORIGINAL_BLOCK], right)
+            if before + _ORIGINAL_BLOCK + after >= ORIGINAL_RUN_BYTES:
+                return at - before, number
+    return None
+
+
+def scan_original_bytes(package: Path, originals: list[tuple[int, Path]]) -> int:
+    """Refuse ``package`` when a file in it holds a run of an original's bytes; return the files scanned.
+
+    ``originals`` comes from ``original_input_files``. Every shared run of ``ORIGINAL_RUN_BYTES`` or more
+    is found wherever it starts, unless a 32-byte stretch of it is filler (``_is_filler``). A file is
+    compared as the package stores it: what a compressed or encrypted file inside the package holds is
+    not seen. Public code or tables that a game also carries (zlib's, for example) are a hit like any other. The refusal gives the package's own file names and offsets, and nothing of an original.
+    """
+    if not originals:
+        raise InstallError("ORIGINAL_BYTES_INPUT_EMPTY: no original input was given")
+    hits: list[str] = []
+    batch: list[tuple[str, bytes]] = []
+    files = pending = 0
+    try:
+        for name, data in _package_files(package):
+            files += 1
+            if batch and pending + len(data) > _ORIGINAL_BATCH_BYTES:
+                hits += _original_run_hits(batch, originals)
+                batch, pending = [], 0
+            batch.append((name, data))
+            pending += len(data)
+        hits += _original_run_hits(batch, originals)
+    except (OSError, EOFError, RuntimeError, ValueError, zipfile.BadZipFile, tarfile.TarError, zlib.error) as exc:
+        if isinstance(exc, InstallError):
+            raise
+        raise InstallError(f"ORIGINAL_BYTES_SCAN_UNREADABLE: the package or an original input could not be read "
+                           f"({type(exc).__name__})") from exc
+    if not files:
+        raise InstallError("ORIGINAL_BYTES_PACKAGE_EMPTY: the package holds no file")
+    if hits:
+        more = f" and {len(hits) - _ORIGINAL_HITS_SHOWN} more" if len(hits) > _ORIGINAL_HITS_SHOWN else ""
+        raise InstallError(f"ORIGINAL_BYTES_FOUND: {len(hits)} package file(s) hold a run of {ORIGINAL_RUN_BYTES} or "
+                           f"more original bytes: {', '.join(hits[:_ORIGINAL_HITS_SHOWN])}{more}")
+    return files
+
+
 #: The attested toolchain record the release recipe copies to the stage root; its
 #: ``candidate.commit`` is the source commit the package was built from (#324).
 TOOLCHAIN_RECORD = "toolchain.json"
@@ -1181,7 +1372,8 @@ def staged_source_commit(stage: Path) -> str:
 def write_portable_zip(stage: Path, zip_path: Path, *, source_date_epoch: int,
                        verify_runtime=None, expected_commit: str | None = None,
                        artifact_reference: Path | None = None, approved_bundle: Path | None = None,
-                       approved_prereqs: Path | None = None, attested_bundle: Path | None = None) -> dict:
+                       approved_prereqs: Path | None = None, attested_bundle: Path | None = None,
+                       original_bytes: Sequence[Path] = ()) -> dict:
     """Write ``stage`` as a byte-reproducible ZIP at ``zip_path``; return its summary.
 
     ``SHA256SUMS.txt`` is rewritten first and ``bin/runtime-manifest.json`` is
@@ -1190,12 +1382,13 @@ def write_portable_zip(stage: Path, zip_path: Path, *, source_date_epoch: int,
     produced for v0.0.1: one per file and one per empty folder. The summary
     names the source commit from the stage's ``toolchain.json``, which must be
     ``expected_commit`` when that is given. The closed ZIP must match the
-    independently approved reference before it is promoted.
+    independently approved reference before it is promoted, and hold no run of
+    bytes from the ``original_bytes`` inputs when any are given.
     """
     prepared = _prepare_portable(stage, zip_path, "ZIP", verify_runtime=verify_runtime,
                                  expected_commit=expected_commit, artifact_reference=artifact_reference,
                                  approved_bundle=approved_bundle, approved_prereqs=approved_prereqs,
-                                 attested_bundle=attested_bundle)
+                                 attested_bundle=attested_bundle, original_bytes=original_bytes)
     stage, zip_path, partial = prepared.stage, prepared.out, prepared.partial
     write_sha256sums(stage)
     files, empty = _stage_tree(stage)
@@ -1215,7 +1408,7 @@ def write_portable_zip(stage: Path, zip_path: Path, *, source_date_epoch: int,
                         archive.open(_zip_info(name, date_time, directory=False, size=size), "w") as output:
                     shutil.copyfileobj(source, output, 1 << 20)
                 total += size
-        _audit_and_promote(partial, zip_path, prepared.reference)
+        _audit_and_promote(partial, zip_path, prepared)
     finally:
         partial.unlink(missing_ok=True)
     return {
@@ -1231,11 +1424,13 @@ class _PortableInputs(NamedTuple):
     partial: Path
     reference: publish_audit.ArtifactReference
     source_commit: str
+    originals: list[tuple[int, Path]]
 
 
 def _prepare_portable(stage: Path, out: Path, kind: str, *, verify_runtime, expected_commit: str | None,
                       artifact_reference: Path | None, approved_bundle: Path | None,
-                      approved_prereqs: Path | None, attested_bundle: Path | None) -> _PortableInputs:
+                      approved_prereqs: Path | None, attested_bundle: Path | None,
+                      original_bytes: Sequence[Path]) -> _PortableInputs:
     """The checks a portable ZIP and the Linux archive share, before anything is written.
 
     ``kind`` (``ZIP`` or ``TAR``) names the output in the refusal codes. The stage must
@@ -1279,19 +1474,20 @@ def _prepare_portable(stage: Path, out: Path, kind: str, *, verify_runtime, expe
         raise InstallError(f"PORTABLE_ARTIFACT_UNVERIFIED: {exc}") from exc
     if reference.source_commit != source_commit:
         raise InstallError("PORTABLE_ARTIFACT_REFERENCE_COMMIT: the reference and stage identify different commits")
-    return _PortableInputs(stage, out, partial, reference, source_commit)
+    return _PortableInputs(stage, out, partial, reference, source_commit, original_input_files(original_bytes))
 
 
-def _audit_and_promote(partial: Path, out: Path, reference: publish_audit.ArtifactReference,
-                       tar_root: str | None = None) -> None:
-    """Audit the closed archive against the reference, then move it to its final name."""
+def _audit_and_promote(partial: Path, out: Path, prepared: _PortableInputs, tar_root: str | None = None) -> None:
+    """Audit the closed archive against the reference, scan it for original bytes, then give it its final name."""
     try:
         if tar_root is None:
-            publish_audit.audit_artifact(partial, reference)
+            publish_audit.audit_artifact(partial, prepared.reference)
         else:
-            publish_audit.audit_artifact(partial, reference, tar_root=tar_root)
+            publish_audit.audit_artifact(partial, prepared.reference, tar_root=tar_root)
     except publish_audit.ArtifactAuditError as exc:
         raise InstallError(f"PORTABLE_ARTIFACT_UNVERIFIED: {exc}") from exc
+    if prepared.originals:
+        scan_original_bytes(partial, prepared.originals)
     os.replace(partial, out)
 
 
@@ -1351,10 +1547,10 @@ def write_portable_tar(stage: Path, tar_path: Path, *, source_date_epoch: int,
                        verify_runtime=None, executable: Callable[[Path], bool] | None = None,
                        expected_commit: str | None = None, artifact_reference: Path | None = None,
                        approved_bundle: Path | None = None, approved_prereqs: Path | None = None,
-                       attested_bundle: Path | None = None) -> dict:
+                       attested_bundle: Path | None = None, original_bytes: Sequence[Path] = ()) -> dict:
     """Write ``stage`` as the byte-reproducible Linux archive at ``tar_path``; return its summary.
 
-    The checks, ``SHA256SUMS.txt`` and the reference audit are the portable ZIP's. Every
+    The checks, ``SHA256SUMS.txt``, the reference audit and the original-bytes scan are the portable ZIP's. Every
     entry sits under one folder named after the archive (``<name>.tar.gz`` holds
     ``<name>/``) and every folder has its own entry. ``executable`` says whether a
     staged file is a program (mode 0755); by default it reads the stage's execute bits,
@@ -1367,7 +1563,7 @@ def write_portable_tar(stage: Path, tar_path: Path, *, source_date_epoch: int,
     prepared = _prepare_portable(stage, tar_path, "TAR", verify_runtime=verify_runtime,
                                  expected_commit=expected_commit, artifact_reference=artifact_reference,
                                  approved_bundle=approved_bundle, approved_prereqs=approved_prereqs,
-                                 attested_bundle=attested_bundle)
+                                 attested_bundle=attested_bundle, original_bytes=original_bytes)
     stage, tar_path, partial = prepared.stage, prepared.out, prepared.partial
     if tar_path.name != requested:
         # The folder is named after the file the archive lands in, which a link would rename.
@@ -1404,7 +1600,7 @@ def write_portable_tar(stage: Path, tar_path: Path, *, source_date_epoch: int,
                 with path.open("rb") as source:
                     archive.addfile(info, source)
                 total += size
-        _audit_and_promote(partial, tar_path, prepared.reference, tar_root=root)
+        _audit_and_promote(partial, tar_path, prepared, tar_root=root)
     finally:
         partial.unlink(missing_ok=True)
     return {
@@ -1853,6 +2049,13 @@ def main(argv=None) -> int:
                         help="separately verified pre-sign bundle for a signed layout reference")
     parser.add_argument("--approved-prereqs", type=Path,
                         help="separately reconstructed pinned prerequisites for a layout reference")
+    parser.add_argument("--original-bytes", action="append", type=Path, metavar="PATH", default=[],
+                        help="with --portable-zip, --portable-tar or --scan-package: an uncompressed disc image, a "
+                             "decrypted module or a folder of them, on this PC only; a package file that shares "
+                             f"{ORIGINAL_RUN_BYTES} or more bytes in a row with one is refused (repeat for each input)")
+    parser.add_argument("--scan-package", type=Path, metavar="PACKAGE",
+                        help="instead of installing, scan a finished package (a folder, .zip, .apk or .tar.gz) for "
+                             "bytes of the --original-bytes inputs")
     parser.add_argument("--record", type=Path,
                         help="with --portable-zip or --portable-tar, also write the archive's record (file "
                              "name, size, SHA-256, source commit) to this new file, the evidence a release "
@@ -1911,6 +2114,19 @@ def main(argv=None) -> int:
                                (args.artifact_reference, args.approved_bundle, args.approved_prereqs,
                                 args.attested_bundle)):
         parser.error("release reference options go with --portable-zip or --portable-tar")
+    if args.original_bytes and archive is None and args.scan_package is None:
+        parser.error("--original-bytes goes with --portable-zip, --portable-tar or --scan-package")
+    if args.scan_package is not None:
+        given = [item.split("=", 1)[0] for item in (sys.argv[1:] if argv is None else argv) if item.startswith("--")]
+        if not args.original_bytes or not {"--scan-package", "--original-bytes"}.issuperset(given):
+            parser.error("--scan-package needs --original-bytes and goes with no other option")
+        try:
+            files = scan_original_bytes(args.scan_package, original_input_files(args.original_bytes))
+        except InstallError as exc:
+            print(f"stage_install: FAIL: {exc}", file=sys.stderr)
+            return 1
+        print(f"stage_install: original bytes scan: PASS ({files} package files)")
+        return 0
     if args.dry_run and not args.uninstall:
         parser.error("--dry-run goes with --uninstall")
     if args.add_desktop_entry or args.remove_desktop_entry:
@@ -1975,7 +2191,7 @@ def main(argv=None) -> int:
             summary = writer(args.zip_stage, archive, source_date_epoch=epoch,
                              expected_commit=expected_commit, artifact_reference=args.artifact_reference,
                              approved_bundle=args.approved_bundle, approved_prereqs=args.approved_prereqs,
-                             attested_bundle=args.attested_bundle)
+                             attested_bundle=args.attested_bundle, original_bytes=args.original_bytes)
             if record_path is not None:
                 try:
                     record_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1987,7 +2203,9 @@ def main(argv=None) -> int:
         except InstallError as exc:
             print(f"stage_install: FAIL: {exc}", file=sys.stderr)
             return 1
-        print(json.dumps({"event": f"portable-{key}", **summary}, sort_keys=True))
+        # Only in this event: the record two builds compare must not depend on who held a game.
+        scan = "PASS" if args.original_bytes else "NOT_RUN"
+        print(json.dumps({"event": f"portable-{key}", "original_bytes_scan": scan, **summary}, sort_keys=True))
         return 0
     if args.dest is None:
         parser.error("--dest is required unless --portable-zip or --portable-tar is given")

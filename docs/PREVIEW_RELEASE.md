@@ -346,8 +346,11 @@ $SigningEvidence = @()
 if ($ApprovedBundle -ne $AttestedBundle) {
     $SigningEvidence = @('--attested-bundle', $AttestedBundle)
 }
+# Your own games' files to compare the finished ZIP with ("Scan for original game bytes" below), for example
+# @('--original-bytes', '<disc image>', '--original-bytes', '<folder of decrypted modules>').
+$OriginalInputs = @()
 python tools/stage_install.py --portable-zip $Zip --zip-stage $Stage --revision $CandidateSha --record $ZipRecord `
-    --artifact-reference $ReferenceLayout --approved-bundle $ApprovedBundle --approved-prereqs $ApprovedPrereqs @SigningEvidence
+    --artifact-reference $ReferenceLayout --approved-bundle $ApprovedBundle --approved-prereqs $ApprovedPrereqs @SigningEvidence @OriginalInputs
 if ($LASTEXITCODE -ne 0) { throw 'Writing the portable ZIP failed.' }
 # The ZIP itself is a container, not an attested subject: publish its SHA-256 next to it so a
 # download can be checked before it is extracted. The source archive gets the same.
@@ -371,6 +374,35 @@ The source archive step writes `nakagawa-recomp-<version>-prerequisite-sources.z
 The artifact auditor binds all finished ZIP members to their paths, expected roles, sizes, and SHA-256 values. It derives the ZIP's checksum list from the independent layout. The approved release inputs pin the host executables and both bundled source-owned showcase demos. The artifact auditor checks those `bin/` members directly against the approved bundle. The source tree's `assets/release_manifest.json` records presentation assets separately. For an older bundle without a runtime manifest, the packer verifies the derived manifest against those same runtime files. It checks the prerequisite subtree against the separate reconstruction from the pinned archives. When the approved bundle includes `signing-record.json`, both layouts carry those exact bytes at the root. For a signed release, keep the complete, verified pre-sign workflow bundle and pass it as `--attested-bundle`. The audit binds the signing record's original executable and inventory hashes to that bundle and its signed or refreshed hashes to the archive. The signing record may use an explicit `null` for the inventory's original hash only when the verified pre-sign bundle had no inventory. The toolchain record identifies the frozen source commit in both layouts and the bundle. `--artifact-reference` can also read an independently reviewed pin JSON with `format` set to `nakagawa-release-artifact-reference`, `schema_version` set to 1, `source_commit`, an `empty_folders` list with trailing slashes, and `files` rows containing `path`, `role`, `size` and `sha256`. The roles are `runtime` under `bin/`, `showcase` under `bin/demos/`, `prerequisite` under `prereqs/`, `source` under `source/`, and `distribution` elsewhere. Omit `SHA256SUMS.txt` from the pin rows. Keep both reference forms outside the staged folder and release archive.
 
 Repeating the same layout and ZIP proves reproducibility. The workflow attestation, frozen source export and pinned prerequisite reconstruction establish the origin of the inputs. A matching copy of the candidate supplies no such evidence.
+
+### Scan for original game bytes
+
+`--original-bytes <path>` makes `--portable-zip` and `--portable-tar` compare every file of the finished archive
+with a game's own files ([#3907](https://github.com/Jstar269/nakagawa-recomp/issues/3907)). A file that shares a
+run of 64 or more bytes with one stops the packaging (`ORIGINAL_BYTES_FOUND`), and no archive is written. Give the
+option once for each input: the uncompressed disc image, and the title's folder of decrypted modules, which the
+disc image holds only in encrypted form. A compressed disc image is refused, because it shares no run with what it
+holds.
+
+Without the option the scan does not run, and the printed event says `"original_bytes_scan": "NOT_RUN"`. The
+archive's record never mentions the scan. To scan a package that already exists, such as an APK or a staged folder:
+
+```text
+python tools/stage_install.py --scan-package <package> --original-bytes <disc image> --original-bytes <module folder>
+```
+
+The inputs are private, so this runs only on the maintainer's PC and only the pass or fail result is reported. The
+tool names a package file, an offset in it and the number of the input, never an input's name or bytes. In a
+measurement, 200 MB of package against 100 MB of disc took about 40 seconds. The time grows with the disc size and
+with each further 256 MB of package, so a full disc can take half an hour.
+
+What the scan does not show:
+
+- A run is missed when a 32-byte stretch in it is filler: fewer than 8 different byte values, a pattern that repeats
+  every 16 bytes or less, or one constant step from byte to byte.
+- A compressed or encrypted file inside the package is compared as it is stored. What it holds is not seen.
+- Public code and tables that the game carries too, such as zlib's, are reported like any other run. Check each hit:
+  the scan has no list of exceptions.
 
 ### Linux archive
 
