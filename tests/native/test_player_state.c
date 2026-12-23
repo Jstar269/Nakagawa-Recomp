@@ -26047,6 +26047,8 @@ static void test_play_mode_texpack_settings(void) {
     assert(!player_app_set_title_pack(app, 0, bad));
     assert(strcmp(app->last_error.error_code, "TEXTURE_PACK_REFUSED") == 0);
     assert(strstr(app->last_error.message, pack.error) != NULL);
+    assert(strstr(app->last_error.message, " Nothing was changed. Choose the folder with the pack's "
+                                           "textures.ini or its images.") != NULL);
     assert(player_settings_title_pack(&app->settings, "TEST95001") == NULL);
     assert(player_app_title_part(app, 0, PLAYER_PART_TEXPACK) == -1);
     app->last_error.error_code[0] = '\0';

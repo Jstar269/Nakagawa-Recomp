@@ -1866,8 +1866,12 @@ static int xst_cell_dump(int f) {
         text[got] = '\0';
         if (!strstr(text, "[games]\nTEST00042 = textures.ini\n"))
             return xst_dump_fail("the dump's textures.ini does not name the run's game in [games]");
-        if (strstr(text, "2 to 6 times") || !strstr(text, "to any size up to 2048 pixels a side"))
-            return xst_dump_fail("the dump's textures.ini does not say how large its images may be made");
+        static const char note[] =
+            "; Made by Nakagawa's texture dump. Each PNG is named after its texture. You can enlarge\n"
+            "; them up to 2048 pixels a side. Keep the names, then choose this folder as the game's\n"
+            "; texture pack.\n";
+        if (strncmp(text, note, sizeof(note) - 1u) != 0)
+            return xst_dump_fail("the dump's textures.ini does not open with its note");
     }
     if (!xst_dump_draw()) return xst_dump_fail("a draw failed");
     if (!xst_dump_has(dir, name_b)) return xst_dump_fail("a texture already in the cache was not written when drawn again");

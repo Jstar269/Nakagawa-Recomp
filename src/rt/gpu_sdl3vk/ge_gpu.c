@@ -6911,9 +6911,9 @@ int gegpu_texdump_start(const char *dir, char *err, size_t err_cap) {
         game[gn] = '\0';
         char text[512];
         int n = snprintf(text, sizeof(text),
-                         "; Written by Nakagawa's texture dump. The PNG files beside it are named for the\n"
-                         "; textures they hold. Enlarge them, to any size up to %d pixels a side, keep their\n"
-                         "; names, and choose this folder as the game's texture pack.\n"
+                         "; Made by Nakagawa's texture dump. Each PNG is named after its texture. You can enlarge\n"
+                         "; them up to %d pixels a side. Keep the names, then choose this folder as the game's\n"
+                         "; texture pack.\n"
                          "[options]\nversion = 1\nhash = quick\n", NK_TEXREPL_MAX_DIM);
         if (n > 0 && n < (int)sizeof(text) && game[0]) n += snprintf(text + n, sizeof(text) - (size_t)n, "[games]\n%s = textures.ini\n", game);
         /* Published whole and never over an ini the player has made meanwhile (read below). */

@@ -191,7 +191,7 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   game's Enhanced page, **Texture pack folder** picks the folder of a pack you made or downloaded for that game (a folder
   that holds a `textures.zip` is read from that ZIP, and a pack in a memory stick's `PSP/TEXTURES/<disc ID>` is found from
   the stick's folder), and turns **Texture pack** on for it; the row shows the folder's name and how many textures it lists. Packs use the
-  layout PSP emulators read (a `textures.ini` and hash-named PNG or DDS files), and Nakagawa ships none. A pack whose folder,
+  layout PSP emulators read (a `textures.ini` and hash-named PNG or DDS files), and Nakagawa doesn't come with any. A pack whose folder,
   ZIP or `textures.ini` cannot be read, or whose `[games]` section lists other games only, is refused with the reason,
   before it is stored and again before each launch, where **Play without the pack** starts that run without it. An image the pack lists that is missing or does not decode is
   skipped on its own, and that texture is drawn as the game made it.

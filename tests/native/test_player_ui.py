@@ -7943,6 +7943,8 @@ class NativePlayerUiTests(unittest.TestCase):
         (no space to wrap at) is shown whole in the detail panel when the d-pad reaches the
         Texture pack folder row, broken across lines inside the panel: no run of its text is
         drawn past the panel's edge. At 1280x720 and at Larger text in a 960x540 window.
+        At 1280x720 the panel also says how many of the pack's images are missing, one or
+        more (#2580).
         Failing before: the name was one run, drawn far past the panel's right edge."""
         name = ("ULUS10000_Remastered_HD_Texture_Pack_v2.1_final_with_widescreen_HUD_"
                 "and_supersampled_fonts")
@@ -7954,12 +7956,20 @@ class NativePlayerUiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix=".player-ui-pack-", dir=ROOT) as tmp:
             pack = Path(tmp) / name
             pack.mkdir()
-            (pack / "textures.ini").write_text(
-                "[options]\nversion = 1\nhash = quick\n[hashes]\n"
-                "0880000004040000deadbeef = a.png\n0880100004040000cafef00d =\n",
-                encoding="utf-8")
-            for width, height, text_size in ((1280, 720, 100), (960, 540, 150)):
-                with self.subTest(window=f"{width}x{height}", text=text_size):
+            for width, height, text_size, missing, sentence in (
+                    (1280, 720, 100, 1, "1 image is missing from this pack, so you'll see the "
+                                        "game's own texture there."),
+                    (1280, 720, 100, 12, "12 images are missing from this pack, so you'll see the "
+                                         "game's own textures there."),
+                    # The name alone fills the panel here.
+                    (960, 540, 150, 1, "")):
+                (pack / "textures.ini").write_text(
+                    "[options]\nversion = 1\nhash = quick\n[hashes]\n"
+                    + "".join(f"0880000004040000dead{image:04x} = {image}.png\n"
+                              for image in range(missing))
+                    + "0880100004040000cafef00d =\n",
+                    encoding="utf-8")
+                with self.subTest(window=f"{width}x{height}", text=text_size, missing=missing):
                     settings: dict[str, object] = {
                         **self.LIBRARY_ENHANCED,
                         "title_play": {"TEST00005": {"mode": "enhanced"}},
@@ -7980,6 +7990,11 @@ class NativePlayerUiTests(unittest.TestCase):
                                      f"no run of the panel's text is drawn past it: {shown[-1]}")
                     self.assertIn(name, shown[-1]["text"].replace("^", ""),
                                   f"the folder's name is shown whole: {shown[-1]}")
+                    words = re.sub(r"[\s^]", "", shown[-1]["text"])
+                    self.assertIn(re.sub(r"\s", "", sentence), words,
+                                  f"the panel says how many images are missing: {shown[-1]}")
+                    self.assertNotIn("Usedwhile", words,
+                                     f"the missing images' sentence stands alone: {shown[-1]}")
 
     def test_a_dedicated_data_root_keeps_everything_out_of_the_default_profile(self) -> None:
         """--user-data-root=<folder> opens the player on a second profile, for example a

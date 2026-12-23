@@ -4515,8 +4515,8 @@ bool player_app_set_title_pack(PlayerApp *app, int game_index, const char *path)
     if (!player_texture_pack_inspect(path, entry.key, &info)) {
         snprintf(message, sizeof(message),
                  "Nakagawa read the folder you chose as a texture pack and refused it: %s. Nothing "
-                 "was changed. Choose the folder that holds the pack's textures.ini or its PNG "
-                 "or DDS files.", info.error);
+                 "was changed. Choose the folder with the pack's textures.ini or its images.",
+                 info.error);
         player_app_set_error(app, "TEXTURE_PACK_REFUSED", "Texture pack not used", message,
                              "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY
                                                                     : app->active_view);
