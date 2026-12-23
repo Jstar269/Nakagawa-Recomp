@@ -80938,14 +80938,14 @@ static void resume_park_body(CpuState *s) {
     const uint32_t sp_entry = s->r[29];
     s_resume_park_sp = sp_entry;
 
-    /* An alarm that is due when the yield services interrupts, and a peer of the same
-     * priority for the yield to switch to afterwards. */
+    /* An alarm that is due when the yield services interrupts, and a thread of better
+     * priority, started without a preemption, for the yield to switch to afterwards. */
     CpuState sc;
     memset(&sc, 0, sizeof sc);
     sc.r[4] = 1000u;
     sc.r[5] = RESUME_PARK_ALARM;
     const uint32_t alarm = sr_syscall(&sc, NID_SCE_KERNEL_SET_ALARM);
-    const uint32_t peer = sched_create_thread(RESUME_PARK_PEER, s_tcb[s_cur].priority, 0x4000u);
+    const uint32_t peer = sched_create_thread(RESUME_PARK_PEER, s_tcb[s_cur].priority - 1, 0x4000u);
     if (peer != 0u) (void)sched_start_thread(peer, 0u, 0u);
     for (unsigned i = 0; i < SCHED_ALARM_MAX; i++)
         if (s_alarms[i].uid == alarm && s_vtime_us < s_alarms[i].deadline)
