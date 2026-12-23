@@ -9236,6 +9236,9 @@ static uint32_t stencil_pass_set(const Batch *b, Batch out[3]) {
     Batch *colour = &out[n++];
     *colour = *b;
     colour->pc.bl[3] = (int32_t)(ops & ~0x0707u);
+#if SR_GPU_LOGIC_MUTANT == 6
+    colour->pc.bl[0] = (int32_t)((uint32_t)colour->pc.bl[0] & ~BL_LOGIC);
+#endif
     for (uint32_t i = 0; i < n; i++) out[i].mp = i ? 2u : 1u;
     return n;
 }
@@ -9277,6 +9280,9 @@ static void depth_blind_pair(const Batch *b, Batch *colour, Batch *stencil) {
     *stencil = *b;
     colour->key.cmask = (uint8_t)(colour->key.cmask & ~VK_COLOR_COMPONENT_A_BIT);
     colour->pc.bl[3] = (int32_t)((uint32_t)b->pc.bl[3] & ~7u);
+#if SR_GPU_LOGIC_MUTANT == 8
+    colour->pc.bl[0] = (int32_t)((uint32_t)colour->pc.bl[0] & ~BL_LOGIC);
+#endif
     stencil->key.zfunc = VK_COMPARE_OP_ALWAYS;
     stencil->key.zwrite = 0;
     stencil->key.zbias = 0;
@@ -9410,10 +9416,11 @@ static int native_alpha_mask_exact(void) {
  * blending against a destination snapshot everywhere else (including post-blend 16-bit
  * quantization and post-blend dither, which run in the shader in hardware order — see
  * build_state). Only states the batch model cannot express at all remain on ge.c, the
- * behavioral arbiter: per-bit write masks, the stencil states below, and the logic-op states
- * logic_op_soft names (all of which read-modify-write destination bits per pixel). The color
- * test reads no destination: psp.frag runs it (F_CTEST). psp.frag also runs the other logic ops
- * against the destination it reads (BL_LOGIC). */
+ * behavioral arbiter: per-bit write masks and the stencil states below (both of which
+ * read-modify-write destination bits per pixel). The color test reads no destination: psp.frag
+ * runs it (F_CTEST). psp.frag also runs every logic op against the destination it reads
+ * (BL_LOGIC), in every batch that writes colour: GEGPU_FALLBACK_LOGIC_OP keeps its place in the
+ * counts, and no state gives it (#3285). */
 /* The shader runs the stencil test before the pipeline depth test, so a stencil-fail
  * pixel the depth test would also reject, or a depth-fail pixel, can only be dropped: the
  * ops for them must be KEEP while the depth test is on. A test that always passes never
@@ -9443,26 +9450,8 @@ static int stencil_gpu_supported(void) {
     return 1;
 }
 
-/* psp.frag runs every logic operation (ge_logic_active). A logic-op state that a depth-tested
- * stencil state draws as more than one batch (append_depth_blind's pair, append_stencil_passes'
- * set) stays on ge.c: the logic-op parity matrix does not cover those batches, so their exactness
- * is not shown. */
-static int logic_op_soft(void) {
-#if SR_GPU_LOGIC_MUTANT == 6
-    return 0;
-#else
-    const GeState *g = s_ge;
-    if (!ge_logic_active(g) || !g->stencil_enable || !g->ztest_enable) return 0;
-    const uint32_t func = g->stencil_test & 7u;
-    const int zalways = (g->ztest & 7u) == 1u;
-    return stencil_split_needed(1, zalways, func, g->stencil_op) ||
-           stencil_passes_needed(1, zalways, func, g->stencil_op);
-#endif
-}
-
 static int gpu_state_unsupported_reason(void) {
     if (!stencil_gpu_supported()) return GEGPU_FALLBACK_STENCIL;
-    if (logic_op_soft()) return GEGPU_FALLBACK_LOGIC_OP;
     if ((!s_ge->clear || (s_ge->clear_mode & 0x100)) && !native_rgb_mask_exact())
         return GEGPU_FALLBACK_WRITE_MASK;
     /* Only clear mode needs this: outside it, the stencil value the shader stores already

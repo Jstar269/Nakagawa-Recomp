@@ -1055,7 +1055,8 @@ snapshot path, and for the shader-depth state with `--depth 32`, they must split
 that textures from its own target must record the others in interlock ops apart from it. `logic-op` (#3285) runs
 alone at scales 1 and 4 on both paths and with the native twin on both: the sixteen logic operations, plain,
 blended, dithered with a channel masked and blended under a stencil test, as two overlapping sprites per state in
-each framebuffer format, and four clear-mode cells with XOR on, must equal the software GE bit for bit with no
+each framebuffer format, four clear-mode cells with XOR on, and the sixteen operations in 192 depth-tested
+stencil states that take more than one batch, must equal the software GE bit for bit with no
 `logic_op` fallback; their primitives must split where they meet on the snapshot path and share an ordered batch
 on the interlock path. The dst-read cells then run
 with the host twin (#2050) on, native and full colour, on both paths at scales 1 and 4, `stencil-once` with
@@ -1084,10 +1085,10 @@ snapshot path as before the shader owned depth, 16 copies the twin's shader dept
 writes depth for a batch whose depth writes are off),
 `gpu-stencil-once-mutants` breaks the write-once stencil batch three ways (`SR_GPU_STENCIL_ONCE_MUTANT`: no
 reordering, every state called write-once, no depth condition), `gpu-logic-op-mutants` breaks the GPU logic
-operation (#3285) seven ways (`SR_GPU_LOGIC_MUTANT`: no split where a logic-op batch's primitives meet, the
+operation (#3285) eight ways (`SR_GPU_LOGIC_MUTANT`: no split where a logic-op batch's primitives meet, the
 fixed-function blend kept for a blended logic-op state, the wrong operation handed to the shader, the operation run
-in clear mode, a logic-op state left out of the destination reads, no logic-op state in a stencil-pass draw
-sent to ge.c, and the logic op left out of the built-state template's key), and `gpu-line-mutants` breaks the
+in clear mode, a logic-op state left out of the destination reads, the logic op left out of the colour batch of a
+stencil-pass set and of a depth-blind pair, and the logic op left out of the built-state template's key), and `gpu-line-mutants` breaks the
 line path fifteen ways (`SR_GPU_LINE_MUTANT`, the lines and fallback-reasons cases: the endpoint rule, the texel coordinate's place along the
 line, depth along the line, the major-axis choice, the footprint's filter pick, the texel-centre placement, the
 batch placement of lines that read the destination on the snapshot route, the rule that keeps a line whose

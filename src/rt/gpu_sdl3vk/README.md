@@ -715,7 +715,7 @@ readback (120 x 24 = 2,880 µs) never is.
 
 Reading the counts and stepping the rule change nothing the renderer draws: `fallback-notice` in
 `gpu-coherence-selftest` draws 361 frames that fall back through `ge.c` and `hook_tri`, with the rule
-run after each frame and without it, and requires one `logic_op` report on the last frame with the
+run after each frame and without it, and requires one `color_test` report on the last frame with the
 frames' exact counts, and the same picture both ways, equal to `ge.c`'s alone.
 
 ### The values and their basis (2026-11-12)

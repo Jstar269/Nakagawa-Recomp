@@ -2165,16 +2165,17 @@ gpu-stencil-once-mutants: shader-verify $(RT_GE_O)
 # the first), 2 keeps the fixed-function blend for a blended 8888 logic-op state (the blend then runs
 # after the logic op: the blended cells differ), 3 hands psp.frag the operation with its lowest bit
 # flipped, 4 runs the logic op in clear mode (the clear cells differ), and 5 leaves logic-op states out
-# of batch_reads_dst (their batches read a stale destination copy), all on the snapshot path; 6 sends no
-# logic-op state that takes stencil passes to ge.c (fallback-reasons); 7 leaves the logic op out of the
-# built-state template's key, so a cell reuses the state of the cell before it. Each builds its own binary and
+# of batch_reads_dst (their batches read a stale destination copy), 6 draws the colour batch of a set of
+# stencil passes without the logic op, 7 leaves the logic op out of the built-state template's key, so a
+# cell reuses the state of the cell before it, and 8 draws the colour batch of a depth-blind pair
+# without the logic op, all on the snapshot path. Each builds its own binary and
 # must fail with its own message. Exit 77 (no Vulkan device: the snapshot path needs nothing more)
 # prints a SKIP line and fails the target with status 77.
 gpu-logic-op-mutants: shader-verify $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
 	@$(GPU_COHERENCE_MUTANT_FNS); nk_objdir=$(BUILD_DIR)/gpu_coherence_logic_mutant_objects; \
 	nk_mutant_objects SR_GPU_LOGIC_MUTANT "$$nk_objdir" || exit 1; \
-	for m in 1 2 3 4 5 6 7; do \
+	for m in 1 2 3 4 5 6 7 8; do \
 		args="--dst-read snapshot --case logic-op"; \
 		case $$m in \
 			1) kill="logic-op\]: fmt=[0-3]: [1-9][0-9]* pixels differ from ge.c";; \
@@ -2183,7 +2184,8 @@ gpu-logic-op-mutants: shader-verify $(RT_GE_O)
 			4) kill="logic-op\]: fmt=0 cell=[0-9]+ \(op [0-9]+, variant 4\)";; \
 			5) kill="logic-op\]: fmt=0: [1-9][0-9]* pixels differ from ge.c";; \
 			7) kill="logic-op\]: fmt=0 cell=1 \(op 1, variant 0\)";; \
-			*) args="--case fallback-reasons"; kill="fallback-reasons\]: logic XOR, stencil passes gave -1, want 2";; \
+			6) kill="logic-op\]: fmt=0 depth cell=[0-9]+ \(op [0-9]+, variant ([6-9]|10|11)\)";; \
+			*) kill="logic-op\]: fmt=0 depth cell=[0-9]+ \(op [0-9]+, variant [0-5]\)";; \
 		esac; \
 		bin=$(BUILD_DIR)/gpu_coherence_logic_mutant$$m.exe; \
 		nk_mutant_link "$$bin" "$$nk_objdir" SR_GPU_LOGIC_MUTANT=$$m || exit 1; \

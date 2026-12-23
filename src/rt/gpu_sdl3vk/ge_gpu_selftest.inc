@@ -5680,31 +5680,35 @@ static uint32_t stp_matrix_list(uint32_t base, uint32_t fmt, int only) {
     return 0x08040000u;
 }
 
+/* Stencil-fail, depth-fail and depth-pass ops one batch cannot draw under the depth test: each
+ * op in each place, the stencil-fail op alone, the depth-fail op alone, and all three. */
+static const uint32_t k_stp_passes_ops[6] = {
+    4u | (5u << 8) | (0u << 16),                           /* INCR, DECR, KEEP */
+    3u | (0u << 8) | (2u << 16),                           /* INVERT, KEEP, REPLACE */
+    0u | (4u << 8) | (1u << 16),                           /* KEEP, INCR, ZERO */
+    2u | (3u << 8) | (4u << 16),                           /* REPLACE, INVERT, INCR */
+    5u | (1u << 8) | (3u << 16),                           /* DECR, ZERO, INVERT */
+    1u | (2u << 8) | (5u << 16),                           /* ZERO, REPLACE, DECR */
+};
+
+/* A striped depth buffer under the first eight rows of cells, drawn in clear mode. */
+static void stp_depth_stripes(StpList *l, uint32_t *vaddr) {
+    stp_emit(l, 0xD3, 1u | 0x400u | 0x100u);               /* depth and colour, stencil kept */
+    for (uint32_t x = 0; x < STP_CELLS_X * STP_PITCH; x += 2u)
+        stp_sprite(l, vaddr, 0xFF808080u, (float)(STP_ORIGIN + x), (float)STP_ORIGIN,
+                   (float)(STP_ORIGIN + x + 2u), (float)(STP_ORIGIN + 8u * STP_PITCH),
+                   (x & 2u) ? 49152.0f : 16384.0f);
+    stp_emit(l, 0xD3, 0);
+}
+
 /* Depth list: a striped depth buffer, then depth-tested cells. With `only` >= 0 the list
  * holds that cell alone, without the depth buffer. */
 #define STP_DEPTH_CELLS (8u * 6u + 5u + 8u * 5u + 8u * 6u)
 static uint32_t stp_depth_list(uint32_t base, uint32_t fmt, int only) {
     static const uint32_t zfunc[4] = { 4u, 5u, 6u, 7u };   /* less, lequal, greater, gequal */
-    /* Stencil-fail, depth-fail and depth-pass ops one batch cannot draw under the depth test: each
-     * op in each place, the stencil-fail op alone, the depth-fail op alone, and all three. */
-    static const uint32_t passes_ops[6] = {
-        4u | (5u << 8) | (0u << 16),                       /* INCR, DECR, KEEP */
-        3u | (0u << 8) | (2u << 16),                       /* INVERT, KEEP, REPLACE */
-        0u | (4u << 8) | (1u << 16),                       /* KEEP, INCR, ZERO */
-        2u | (3u << 8) | (4u << 16),                       /* REPLACE, INVERT, INCR */
-        5u | (1u << 8) | (3u << 16),                       /* DECR, ZERO, INVERT */
-        1u | (2u << 8) | (5u << 16),                       /* ZERO, REPLACE, DECR */
-    };
     StpList l; stp_begin(&l, base, fmt, 1);
     uint32_t vaddr = 0x08060000u;
-    if (only < 0) {
-        stp_emit(&l, 0xD3, 1u | 0x400u | 0x100u);          /* depth and colour, stencil kept */
-        for (uint32_t x = 0; x < STP_CELLS_X * STP_PITCH; x += 2u)
-            stp_sprite(&l, &vaddr, 0xFF808080u, (float)(STP_ORIGIN + x), (float)STP_ORIGIN,
-                       (float)(STP_ORIGIN + x + 2u), (float)(STP_ORIGIN + 8u * STP_PITCH),
-                       (x & 2u) ? 49152.0f : 16384.0f);
-        stp_emit(&l, 0xD3, 0);
-    }
+    if (only < 0) stp_depth_stripes(&l, &vaddr);
     uint32_t cell = 0;
     for (uint32_t func = 0; func < 8u; func++)
         for (uint32_t zpass = 0; zpass < 6u; zpass++, cell++) {
@@ -5736,7 +5740,7 @@ static uint32_t stp_depth_list(uint32_t base, uint32_t fmt, int only) {
     for (uint32_t func = 0; func < 8u; func++)
         for (uint32_t k = 0; k < 6u; k++, cell++) {
             if (only >= 0 && cell != (uint32_t)only) continue;
-            stp_cell_state(&l, cell, func, passes_ops[k]);
+            stp_cell_state(&l, cell, func, k_stp_passes_ops[k]);
             stp_emit(&l, 0xDE, cell % 8u);         /* every depth function */
             stp_emit(&l, 0xE7, (cell / 8u) & 1u);
             stp_cell_sprites(&l, &vaddr, cell, 32768.0f);
@@ -5894,10 +5898,17 @@ static int coherence_run_stencil_parity(void) {
  * ge.c ignores there. No primitive may take the software fallback, and on the snapshot path the
  * cells whose state reads the destination must split their batch where the sprites meet. COPY is
  * no operation (ge_logic_active), so its unstenciled blended cell is the plain blend, which the
- * blend cases bound; it is left out of the comparison. */
+ * blend cases bound; it is left out of the comparison.
+ * The depth list draws the sixteen operations in the depth-tested stencil states that take more than
+ * one batch, over a striped depth buffer: agreeing depth-fail and depth-pass ops (a colour batch and
+ * a stencil batch, append_depth_blind) and ops that need stencil passes (append_stencil_passes), six
+ * of each, under hashed stencil tests, depth tests other than ALWAYS (which needs one batch), depth
+ * writes and blending. Every one of its cells is compared, COPY's too: a stencil state blends in the
+ * shader. */
 #define LOP_STATES (16u * 4u)
 #define LOP_CELLS (LOP_STATES + 4u)
 #define LOP_COPY_BLENDED (16u + 3u)
+#define LOP_DEPTH_CELLS (16u * 12u)
 
 static void lop_cell_state(StpList *l, uint32_t cell) {
     const uint32_t v = cell / 16u;
@@ -5937,6 +5948,27 @@ static uint32_t lop_list(uint32_t base, uint32_t fmt) {
     return 0x08040000u;
 }
 
+static uint32_t lop_depth_list(uint32_t base, uint32_t fmt) {
+    static const uint32_t zfunc[7] = { 4u, 7u, 5u, 6u, 3u, 2u, 0u };   /* every one but ALWAYS */
+    StpList l; stp_begin(&l, base, fmt, 1);
+    uint32_t vaddr = 0x08060000u;
+    stp_depth_stripes(&l, &vaddr);
+    stp_emit(&l, 0x28, 1);
+    for (uint32_t cell = 0; cell < LOP_DEPTH_CELLS; cell++) {
+        const uint32_t k = cell / 16u, op = 1u + k % 5u, h = wrap_hash(0x10D7u + cell);
+        const uint32_t ops = k < 6u ? ((h >> 4) % 6u) | (op << 8) | (op << 16) : k_stp_passes_ops[k - 6u];
+        stp_cell_state(&l, cell, (h >> 8) & 7u, ops);
+        stp_emit(&l, 0xE6, cell & 15u);
+        stp_emit(&l, 0x21, (h >> 12) & 1u);
+        stp_emit(&l, 0xDE, zfunc[(h >> 16) % 7u]);
+        stp_emit(&l, 0xE7, (h >> 20) & 1u);
+        stp_cell_sprites(&l, &vaddr, cell, 32768.0f);
+    }
+    stp_emit(&l, 0x28, 0);
+    stp_end(&l);
+    return 0x08040000u;
+}
+
 static int coherence_run_logic_op(void) {
     const uint32_t base = 0x04000000u | 0x00140000u;
     uint8_t *gpu_out = (uint8_t *)malloc(FB_W * FB_H * 4u);
@@ -5948,9 +5980,11 @@ static int coherence_run_logic_op(void) {
     const unsigned long long merges0 = s_cnt_ordered_merges;
     GeGpuFallbackCounts c0, c1;
     gegpu_fallback_counts(&c0);
-    for (uint32_t fmt = 0; fmt < 4u && ok; fmt++) {
+    for (uint32_t run = 0; run < 8u && ok; run++) {
+        const uint32_t fmt = run % 4u, depth = run / 4u;
+        const char *const which = depth ? " depth" : "";
         const uint32_t bpp = fmt == 3u ? 4u : 2u, bytes = FB_W * FB_H * bpp;
-        const uint32_t list = lop_list(base, fmt);
+        const uint32_t list = depth ? lop_depth_list(base, fmt) : lop_list(base, fmt);
         coherence_reset_targets();
         stp_fill_background(base, fmt);
         const unsigned long long fallback0 = s_replay_stats.fallback_prims;
@@ -5960,14 +5994,14 @@ static int coherence_run_logic_op(void) {
         const unsigned long long fallbacks = s_replay_stats.fallback_prims - fallback0;
         const int sync = gegpu_sync_guest_fb(&desc);
         if (sync != GEGPU_SYNC_OK) {
-            fprintf(stderr, "gpu coherence selftest [logic-op]: fmt=%u: the guest sync gave %d\n", fmt, sync);
+            fprintf(stderr, "gpu coherence selftest [logic-op]: fmt=%u%s: the guest sync gave %d\n", fmt, which, sync);
             ok = 0;
             break;
         }
         memcpy(gpu_out, SR_HOST(base), bytes);
         if (fallbacks) {
-            fprintf(stderr, "gpu coherence selftest [logic-op]: fmt=%u: %llu primitives took the software "
-                            "fallback\n", fmt, fallbacks);
+            fprintf(stderr, "gpu coherence selftest [logic-op]: fmt=%u%s: %llu primitives took the software "
+                            "fallback\n", fmt, which, fallbacks);
             ok = 0;
         }
 
@@ -5986,7 +6020,8 @@ static int coherence_run_logic_op(void) {
         }
         if (drawn < min_drawn) min_drawn = drawn;
         if (drawn < 3000u) {
-            fprintf(stderr, "gpu coherence selftest [logic-op]: fmt=%u: ge.c changed only %u pixels\n", fmt, drawn);
+            fprintf(stderr, "gpu coherence selftest [logic-op]: fmt=%u%s: ge.c changed only %u pixels\n", fmt,
+                    which, drawn);
             ok = 0;
         }
         unsigned d_fmt = 0;
@@ -5999,13 +6034,14 @@ static int coherence_run_logic_op(void) {
             /* COPY blended (cell 19, unstenciled) is the blend without a logic op: on an 8888 target
              * the fixed-function blend within blend-parity-ff's bound, on a 16-bit one the shader
              * blend's intra-batch hazard on the snapshot path (stencil_reads_own_writes). */
-            if (cell == LOP_COPY_BLENDED && x >= STP_ORIGIN && y >= STP_ORIGIN) { copy_skipped++; continue; }
+            if (!depth && cell == LOP_COPY_BLENDED && x >= STP_ORIGIN && y >= STP_ORIGIN) { copy_skipped++; continue; }
             if (!d_fmt++)
-                fprintf(stderr, "gpu coherence selftest [logic-op]: fmt=%u cell=%u (op %u, variant %u) x=%u y=%u "
-                                "gpu=%08x ge_c=%08x\n", fmt, cell, cell & 15u, cell / 16u, x, y, g, w);
+                fprintf(stderr, "gpu coherence selftest [logic-op]: fmt=%u%s cell=%u (op %u, variant %u) x=%u y=%u "
+                                "gpu=%08x ge_c=%08x\n", fmt, which, cell, cell & 15u, cell / 16u, x, y, g, w);
         }
         if (d_fmt) {
-            fprintf(stderr, "gpu coherence selftest [logic-op]: fmt=%u: %u pixels differ from ge.c\n", fmt, d_fmt);
+            fprintf(stderr, "gpu coherence selftest [logic-op]: fmt=%u%s: %u pixels differ from ge.c\n", fmt,
+                    which, d_fmt);
             differing += d_fmt;
             ok = 0;
         }
@@ -6035,9 +6071,10 @@ static int coherence_run_logic_op(void) {
         fprintf(stderr, "gpu coherence selftest [logic-op]: FAIL %u pixels differ from ge.c\n", differing);
         return 0;
     }
-    printf("gpu coherence selftest: PASS %-22s 4 formats x %u cells (16 ops x 4 states + 4 clear) exact to "
+    printf("gpu coherence selftest: PASS %-22s 4 formats x %u cells (16 ops x 4 states + 4 clear) and %u depth-tested "
+           "stencil cells (more than one batch) exact to "
            "ge.c but for %u pixels of the blended COPY cell (no logic op: the plain blend's paths), "
-           "0 logic_op fallbacks, %s=%llu, min drawn=%u\n", "logic-op", LOP_CELLS, copy_skipped,
+           "0 logic_op fallbacks, %s=%llu, min drawn=%u\n", "logic-op", LOP_CELLS, LOP_DEPTH_CELLS, copy_skipped,
            s_dst_interlock ? "ordered merges" : "splits", s_dst_interlock ? merges : splits, min_drawn);
     return 1;
 }
@@ -7741,12 +7778,12 @@ static int coherence_run_fallback_reasons(void) {
             ok = 0;
         }
     }
-    /* Logic ops (#3285): psp.frag runs each one, except in a depth-tested stencil state drawn as
-     * more than one batch (logic_op_soft). COPY is no operation, and clear mode takes none. */
+    /* Logic ops (#3285): psp.frag runs each one, in a depth-tested stencil state drawn as more than
+     * one batch too. */
     struct { const char *what; int clear, stencil, ztest; uint32_t op, sop; int want; } lo[] = {
-        {"logic XOR, stencil passes", 0, 1, 1, 6u, 0x000004u, GEGPU_FALLBACK_LOGIC_OP},
-        {"logic AND, agreeing ops", 0, 1, 1, 1u, 0x020202u, GEGPU_FALLBACK_LOGIC_OP},
-        {"logic SET, stencil passes", 0, 1, 1, 15u, 0x000004u, GEGPU_FALLBACK_LOGIC_OP},
+        {"logic XOR, stencil passes", 0, 1, 1, 6u, 0x000004u, -1},
+        {"logic AND, agreeing ops", 0, 1, 1, 1u, 0x020202u, -1},
+        {"logic SET, stencil passes", 0, 1, 1, 15u, 0x000004u, -1},
         {"logic COPY, stencil passes", 0, 1, 1, 3u, 0x000004u, -1},
         {"logic XOR, stencil one batch", 0, 1, 1, 6u, 0x050000u, -1},
         {"logic XOR, stencil, no depth test", 0, 1, 0, 6u, 0x000004u, -1},
@@ -7949,7 +7986,7 @@ static int coherence_run_fallback_reasons(void) {
 }
 
 /* The always-on fallback counts the render status reads (gegpu_fallback_counts, #2151). For each
- * reason, after one GPU-drawn sprite, two primitives in that reason's state go through the real
+ * reason a state still gives (fallback_reason_given), after one GPU-drawn sprite, two primitives in that reason's state go through the real
  * hook: each counts one software primitive for that reason and none for another, no GPU
  * primitive is counted, and only the first counts a readback, because only then was the target
  * GPU-valid. A colour buffer in main RAM has no target, so it counts no readback. The hooks are
@@ -7962,6 +7999,12 @@ static void coherence_point_mip_state(void) {
     s_ge->clear = 0;
     s_ge->tex_enable = 1; s_ge->tex_addr = 0x04180000u; s_ge->tex_w = s_ge->tex_h = 8;
     s_ge->tex_filter = 4u; s_ge->tex_max_level = 1u;
+}
+
+/* psp.frag runs every logic op (#3285), so nothing falls back for GEGPU_FALLBACK_LOGIC_OP: it stays
+ * in the counts, at 0. */
+static int fallback_reason_given(int r) {
+    return r != GEGPU_FALLBACK_LOGIC_OP;
 }
 
 static int fallback_counts_scene(int r, GeGpuFallbackCounts c[3]) {
@@ -7986,11 +8029,6 @@ static int fallback_counts_scene(int r, GeGpuFallbackCounts c[3]) {
         s_ge->color_test_enable = 1; s_ge->color_test = 2u;
         s_ge->tex_enable = 1; s_ge->tex_addr = 0x04180000u; s_ge->tex_w = s_ge->tex_h = 8;
         s_ge->tex_func = 0x100u; s_ge->tex_filter = 1u; s_ge->tex_max_level = 0u;
-        break;
-    case GEGPU_FALLBACK_LOGIC_OP:      /* XOR in a depth-tested stencil state drawn as stencil passes */
-        s_ge->logic_op_enable = 1; s_ge->logic_op = 6u;
-        s_ge->stencil_enable = 1; s_ge->stencil_test = 2u; s_ge->stencil_op = 0x000004u;
-        s_ge->ztest_enable = 1; s_ge->ztest = 4u;
         break;
     case GEGPU_FALLBACK_WRITE_MASK: s_ge->mask_rgb = 0x0000F0u; break;   /* half of red */
     case GEGPU_FALLBACK_RAM_FB: s_ge->fbp = 0x08000000u; break;
@@ -8028,7 +8066,10 @@ static int fallback_counts_scene(int r, GeGpuFallbackCounts c[3]) {
 static int coherence_run_fallback_counts(void) {
     GeState saved = *s_ge;
     int ok = 1;
+    int given = 0;
     for (int r = 0; r < GEGPU_FALLBACK_REASONS; r++) {
+        if (!fallback_reason_given(r)) continue;
+        given++;
         const char *name = gegpu_fallback_token(r);
         GeGpuFallbackCounts c[3];
         memset(c, 0, sizeof(c));
@@ -8058,19 +8099,19 @@ static int coherence_run_fallback_counts(void) {
     coherence_reset_targets();
     *s_ge = saved;
     if (ok) printf("gpu coherence selftest: PASS %-22s %d reasons through the hooks\n",
-                   "fallback-counts", GEGPU_FALLBACK_REASONS);
+                   "fallback-counts", given);
     return ok;
 }
 
 /* The notice's logic on a scene that falls back for real (#2151). A frame is one display list
- * run through ge.c: a sprite the GPU draws over the region, then two flat triangles under an
- * XOR logic operation in a stencil state drawn as stencil passes, which hook_tri hands to ge.c's
- * software rasterizer (logic_op_soft). The GPU drew just
- * before them, so each frame takes one readback. A run is the rule's whole span and the frame
+ * run through ge.c: a sprite the GPU draws over the region, then two triangles of one RGB colour
+ * under an XOR logic operation and a color test that passes them, whose vertex alphas differ under
+ * Gouraud shading, so hook_tri hands them to ge.c's software rasterizer
+ * (color_test_colour_inexact). The GPU drew just before them, so each frame takes one readback. A run is the rule's whole span and the frame
  * whose counts prime it: NK_RENDER_FALLBACK_WINDOWS x NK_RENDER_FALLBACK_WINDOW_FRAMES + 1
  * frames. With the notice's logic on, each frame is followed by what gui.c runs after an accepted
  * present (gegpu_fallback_counts, nk_render_fallback_window_step and the event's text); off, by
- * nothing. On, it must report logic_op once, on the last frame, with the frames' exact counts.
+ * nothing. On, it must report color_test once, on the last frame, with the frames' exact counts.
  * The picture after the last frame must be the same bytes on and off, and the same as those
  * frames drawn by ge.c alone, so the software rasterizer's pixels are in it. */
 #define FNC_BASE (0x04000000u | 0x00100000u)
@@ -8086,26 +8127,22 @@ static uint32_t fnc_frame_list(uint32_t frame) {
                16.0f, 16.0f, 144.0f, 112.0f, 0.0f);
     stp_emit(&l, 0xE6, 6u);                              /* XOR */
     stp_emit(&l, 0x28, 1);
-    /* A depth-tested stencil state drawn as stencil passes, which keeps a logic op on ge.c
-     * (logic_op_soft): EQUAL under a mask of 0 passes everywhere, the depth test always passes and
-     * the kept stencil changes nothing, but the stencil-fail op INCR names the passes. */
-    stp_emit(&l, 0x24, 1);
-    stp_emit(&l, 0xDC, 2u);
-    stp_emit(&l, 0xDD, 4u);
-    stp_emit(&l, 0x23, 1);
-    stp_emit(&l, 0xDE, 1u);
+    stp_emit(&l, 0x50, 1);                               /* Gouraud */
+    stp_emit(&l, 0x27, 1);
+    stp_emit(&l, 0xD8, 3u);                              /* not equal to a colour no triangle has */
+    stp_emit(&l, 0xD9, 0xFFFFFFu);
+    stp_emit(&l, 0xDA, 0xFFFFFFu);
     ParityGuestVtx *v = (ParityGuestVtx *)SR_HOST(vaddr);
-    v[0] = (ParityGuestVtx){ FNC_TRI_RGBA, 24.0f, 24.0f, 0.0f };
+    v[0] = (ParityGuestVtx){ FNC_TRI_RGBA ^ 0x01000000u, 24.0f, 24.0f, 0.0f };
     v[1] = (ParityGuestVtx){ FNC_TRI_RGBA, 136.0f, 24.0f, 0.0f };
     v[2] = (ParityGuestVtx){ FNC_TRI_RGBA, 24.0f, 104.0f, 0.0f };
-    v[3] = (ParityGuestVtx){ FNC_TRI_RGBA, 136.0f, 24.0f, 0.0f };   /* the rectangle's other half */
+    v[3] = (ParityGuestVtx){ FNC_TRI_RGBA ^ 0x01000000u, 136.0f, 24.0f, 0.0f };   /* the rectangle's other half */
     v[4] = (ParityGuestVtx){ FNC_TRI_RGBA, 136.0f, 104.0f, 0.0f };
     v[5] = (ParityGuestVtx){ FNC_TRI_RGBA, 24.0f, 104.0f, 0.0f };
     stp_emit(&l, 0x01, vaddr & 0x00FFFFFFu);
     stp_emit(&l, 0x04, (3u << 16) | 6u);
     stp_emit(&l, 0x28, 0);
-    stp_emit(&l, 0x24, 0);
-    stp_emit(&l, 0x23, 0);
+    stp_emit(&l, 0x27, 0);
     stp_end(&l);
     return 0x08040000u;
 }
@@ -8168,22 +8205,22 @@ static int coherence_run_fallback_notice(void) {
                         "or the picture's sync)\n");
         ok = 0;
     }
-    const int lop = GEGPU_FALLBACK_LOGIC_OP;
+    const int why = GEGPU_FALLBACK_COLOR_TEST;
     /* The counts the frames made, from the first frame's end to the last's: two software
-     * triangles, one readback and one GPU sprite a frame, for logic_op only. */
+     * triangles, one readback and one GPU sprite a frame, for color_test only. */
     const int counted = first.ready && last.ready &&
-        last.sw_prims[lop] - first.sw_prims[lop] == 2ull * span &&
-        last.readbacks[lop] - first.readbacks[lop] == span &&
+        last.sw_prims[why] - first.sw_prims[why] == 2ull * span &&
+        last.readbacks[why] - first.readbacks[why] == span &&
         (uint32_t)(last.gpu_prims - first.gpu_prims) == span;
     if (ok && !counted) {
         fprintf(stderr, "gpu coherence selftest [fallback-notice]: counts over %u frames: "
-                        "logic_op sw +%llu (want %u) readbacks +%llu (want %u) gpu +%u (want %u)\n",
-                span, (unsigned long long)(last.sw_prims[lop] - first.sw_prims[lop]), 2u * span,
-                (unsigned long long)(last.readbacks[lop] - first.readbacks[lop]), span,
+                        "color_test sw +%llu (want %u) readbacks +%llu (want %u) gpu +%u (want %u)\n",
+                span, (unsigned long long)(last.sw_prims[why] - first.sw_prims[why]), 2u * span,
+                (unsigned long long)(last.readbacks[why] - first.readbacks[why]), span,
                 (unsigned)(last.gpu_prims - first.gpu_prims), span);
         ok = 0;
     }
-    if (ok && (nev != 1 || ev[0].reason != NK_RENDER_EFFECT_LOGIC_OP || at[0] != FNC_FRAMES - 1u ||
+    if (ok && (nev != 1 || ev[0].reason != NK_RENDER_EFFECT_COLOR_TEST || at[0] != FNC_FRAMES - 1u ||
                ev[0].frames != span || ev[0].sw_prims != 2ull * span ||
                ev[0].readbacks != span || ev[0].gpu_prims != span ||
                ev[0].share_pm != (uint32_t)(1000u * 2u * span / (3u * span)))) {
@@ -8220,7 +8257,7 @@ static int coherence_run_fallback_notice(void) {
     coherence_reset_targets();
     *s_ge = saved;
     if (ok) printf("gpu coherence selftest: PASS %-22s %u frames through ge.c and hook_tri: one "
-                   "logic_op event on the last, picture identical with the notice's logic on and "
+                   "color_test event on the last, picture identical with the notice's logic on and "
                    "off and equal to ge.c's\n", "fallback-notice", FNC_FRAMES);
     return ok;
 }
