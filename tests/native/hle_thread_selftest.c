@@ -54248,6 +54248,8 @@ static void test_sas_core_mix_preserves_caller_pcm(void) {
      * KeyOn resets position, filter history, envelope and resample phase, so the
      * voice replays identically and the expected buffer is exact. */
     cpu.r[4] = SAS_CORE; cpu.r[5] = 0;
+    (void)sr_syscall(&cpu, NID_SAS_SET_KEY_OFF);
+    cpu.r[4] = SAS_CORE; cpu.r[5] = 0;
     (void)sr_syscall(&cpu, NID_SAS_SET_KEY_ON);
     sas_write_pcm(SAS_OUT, bgm, SAS_TEST_GRAIN);
     cpu.r[4] = SAS_CORE; cpu.r[5] = SAS_OUT; cpu.r[6] = 0x1000; cpu.r[7] = 0x1000;
@@ -54684,6 +54686,12 @@ static void sas_bl_hook_key_on(CpuState *cpu, uint32_t grain, void *ctx) {
     if (grain == *(const uint32_t *)ctx) sas_bl_key(cpu, NID_SAS_SET_KEY_ON);
 }
 
+/* Keys voice 0 off and on again before grain *ctx. */
+static void sas_bl_hook_key_off_on(CpuState *cpu, uint32_t grain, void *ctx) {
+    sas_bl_hook_key_off(cpu, grain, ctx);
+    sas_bl_hook_key_on(cpu, grain, ctx);
+}
+
 /* The authentic stepping (sas_mix_stateful with sas_next_sample) for one unlooped VAG voice: the
  * decoded-stream index and fraction of each output sample, and how many blocks the decoder has read
  * by the end of each grain. A step past a block's end lands on the next block's first sample. */
@@ -54942,7 +54950,8 @@ static void sas_bl_two_voice_cells(void) {
     expect(sum, "sas=sinc with two voices: the mix is each voice's band-limited mix added sample for sample");
 }
 
-/* A key-on while the voice plays restarts it: from that grain on, the mix is a fresh run's. */
+/* A key-on while the key is down is refused and the voice plays on (#5651; pspautotests keyon.expected, "Key on
+ * twice"); after a key-off it restarts the voice, and from that grain on the mix is a fresh run's. */
 static void sas_bl_retrigger_cells(void) {
     SasBlVoice v;
     uint32_t again = 20u;
@@ -54950,9 +54959,13 @@ static void sas_bl_retrigger_cells(void) {
     sas_bl_voice(&v, s_bl_data[0], SAS_BL_VAG, blocks, 0x1800u);
     for (int on = 0; on < 2; on++) {
         char what[160];
-        sas_bl_play(&s_bl_on, on, &v, 1, 50u, sas_bl_hook_key_on, &again);
-        sas_bl_play(&s_bl_off, on, &v, 1, 30u, NULL, NULL);
-        snprintf(what, sizeof(what), "sas=%s: a key-on while the voice plays restarts it exactly like a fresh key-on",
+        sas_bl_play(&s_bl_alt, on, &v, 1, 50u, sas_bl_hook_key_on, &again);
+        sas_bl_play(&s_bl_off, on, &v, 1, 50u, NULL, NULL);
+        snprintf(what, sizeof(what), "sas=%s: a key-on while the voice plays changes nothing", on ? "sinc" : "off");
+        expect(s_bl_alt.grains == 50u && s_bl_alt.fnv == s_bl_off.fnv && sas_bl_timing_equal(&s_bl_alt, &s_bl_off),
+               what);
+        sas_bl_play(&s_bl_on, on, &v, 1, 50u, sas_bl_hook_key_off_on, &again);
+        snprintf(what, sizeof(what), "sas=%s: a key-off and a key-on restart the voice exactly like a fresh key-on",
                  on ? "sinc" : "off");
         expect(s_bl_on.grains == 50u &&
                    memcmp(s_bl_on.left + again * SAS_BL_GRAIN, s_bl_off.left, 30u * SAS_BL_GRAIN * sizeof(int16_t)) == 0,
@@ -55275,6 +55288,7 @@ static void test_sas_voice_volume_defaults(void) {
     /* An explicit 0/0 is silence: KeyOn must not raise it. */
     cpu.r[4] = core; cpu.r[5] = 3; cpu.r[6] = 0; cpu.r[7] = 0; cpu.r[8] = 0; cpu.r[9] = 0;
     expect(sr_syscall(&cpu, NID_SAS_SET_VOLUME) == 0, "__sceSasSetVolume accepts 0/0/0/0");
+    cpu.r[4] = core; cpu.r[5] = 3; (void)sr_syscall(&cpu, NID_SAS_SET_KEY_OFF);
     cpu.r[4] = core; cpu.r[5] = 3; (void)sr_syscall(&cpu, NID_SAS_SET_KEY_ON);
     memset(g_mem + (out - 0x08000000u), 0, plane * 4u);
     cpu.r[4] = core; cpu.r[5] = out; (void)sr_syscall(&cpu, NID_SAS_CORE);
@@ -55379,6 +55393,7 @@ static void test_sas_core_with_mix_scales_caller_pcm(void) {
     memset(g_mem + (out - 0x08000000u), 0, SAS_TEST_GRAIN * 4u);
     cpu.r[4] = core; cpu.r[5] = out; (void)sr_syscall(&cpu, NID_SAS_CORE);
     sas_read_pcm(out, voice_only, SAS_TEST_GRAIN);
+    cpu.r[4] = core; cpu.r[5] = 0; (void)sr_syscall(&cpu, NID_SAS_SET_KEY_OFF);
     cpu.r[4] = core; cpu.r[5] = 0; (void)sr_syscall(&cpu, NID_SAS_SET_KEY_ON);
     sas_write_pcm(out, bgm, SAS_TEST_GRAIN);
     cpu.r[4] = core; cpu.r[5] = out; cpu.r[6] = 0; cpu.r[7] = 0;
@@ -57226,6 +57241,134 @@ static void test_sas_pause_flags_and_paused_voice(void) {
            "sas-pause: resuming voice 2 leaves voices 0 and 31 paused (PPSSPP-derived)");
     expect(sas_set_pause(&cpu, CORE, 0xffffffffu, 0u) == 0u && sas_pause_flag(&cpu, CORE) == 0u,
            "sas-pause: an all-ones mask resumes every voice (PPSSPP-derived)");
+    sr_hle_test_sas_reset();
+}
+
+/* The key of a voice (#5651) replays pspautotests tests/audio/sascore/keyon.cpp (rev
+ * ea71108f00933712c4662276261b39cd42249b1e) against its keyon.expected, which was recorded on a PSP:
+ * corroborative, not measured by this project. The height it records after the last grain (0x00060000) is not
+ * asserted: this runtime has no key-on delay (#1296). The cells after the replay are this runtime's own: a
+ * setter lifts the key, and so does the end of the sound data. */
+static void test_sas_key_on_refused_while_the_key_is_down(void) {
+    CpuState cpu;
+    const uint32_t CORE = SAS_MIX_CORE, PCM = SAS_MIX_PCM;
+    sas_mix_cell_begin(&cpu);
+    expect(sas_init_call(&cpu, CORE, 128u, 32u, 1u, 44100u) == 0u, "sas-key: __sceSasInit(grain 128, output mode 1)");
+    expect(sas_voice_call(&cpu, NID_SAS_SET_KEY_ON, CORE, 0u) == 0u, "sas-key: Key on without type: OK");
+    expect(sas_voice_call(&cpu, NID_SAS_SET_KEY_ON, CORE, 0u) == 0x80420016u,
+           "sas-key: Key on twice (without type): 0x80420016");
+    expect(sas_voice_call(&cpu, NID_SAS_SET_KEY_ON, CORE, 0xffffffffu) == SAS_ERROR_VOICE_INDEX &&
+               sas_voice_call(&cpu, NID_SAS_SET_KEY_ON, CORE, 32u) == SAS_ERROR_VOICE_INDEX,
+           "sas-key: voices -1 and 32: 0x80420010");
+    (void)sas_voice_call(&cpu, NID_SAS_SET_KEY_OFF, CORE, 0u);
+    memset(g_mem + (PCM - 0x08000000u), 0xcc, 256u * 2u);
+    cpu.r[4] = CORE; cpu.r[5] = 0; cpu.r[6] = PCM; cpu.r[7] = 256; cpu.r[8] = 0;
+    expect(sr_syscall(&cpu, NID_SAS_SET_VOICE_PCM) == 0u && sas_adsr_set_mode(&cpu, 15u, 0u, 1u, 1u, 1u) == 0u &&
+               sas_adsr_set_rates(&cpu, 15u, 0x1000u, 0x1000u, 0x1000u, 0x1000u) == 0u,
+           "sas-key: voice 0 is keyon.cpp's looping PCM voice");
+    expect(sas_voice_call(&cpu, NID_SAS_SET_KEY_ON, CORE, 0u) == 0u, "sas-key: Key on (after voice setup): OK");
+    expect(sas_voice_call(&cpu, NID_SAS_SET_KEY_ON, CORE, 0u) == 0x80420016u,
+           "sas-key: Key on twice (after voice setup): 0x80420016");
+    (void)sas_voice_call(&cpu, NID_SAS_SET_KEY_OFF, CORE, 0u);
+    (void)sas_set_pause(&cpu, CORE, 0xffffffffu, 1u);
+    expect(sas_voice_call(&cpu, NID_SAS_SET_KEY_ON, CORE, 0u) == 0x80420016u, "sas-key: While paused: 0x80420016");
+    (void)sas_set_pause(&cpu, CORE, 0xffffffffu, 0u);
+    (void)sas_voice_call(&cpu, NID_SAS_SET_KEY_OFF, CORE, 0u);
+    (void)sas_mix_core(&cpu);
+    expect(sas_voice_call(&cpu, NID_SAS_SET_KEY_ON, CORE, 0u) == 0u, "sas-key: Key on (after a key-off and a grain): OK");
+    expect(sas_mix_core(&cpu) == 0u && (sas_mix_end_flag(&cpu) & 1u) == 0u, "sas-key: the voice plays after that key-on");
+
+    /* This runtime's own rules. */
+    cpu.r[4] = CORE; cpu.r[5] = 0; cpu.r[6] = PCM; cpu.r[7] = 100; cpu.r[8] = 0xffffffffu;
+    expect(sr_syscall(&cpu, NID_SAS_SET_VOICE_PCM) == 0u &&
+               sas_voice_call(&cpu, NID_SAS_SET_KEY_ON, CORE, 0u) == 0u,
+           "sas-key: a new source lifts the key, so the next key-on starts it");
+    expect(sas_mix_core(&cpu) == 0u && (sas_mix_end_flag(&cpu) & 1u) != 0u &&
+               sas_voice_call(&cpu, NID_SAS_SET_KEY_ON, CORE, 0u) == 0u,
+           "sas-key: a voice whose data ended takes a key-on without a key-off");
+}
+
+/* Loop marks in a VAG voice (#5651) replay pspautotests tests/audio/sascore/vag.cpp, testVAGData with
+ * predict_nr 0, against the end flags of its vag.expected (same revision, recorded on a PSP): 16 blocks with
+ * loop 1 and one 512-sample grain, longer than the data, where every block but the first carries the flag.
+ * Which block the voice goes back to is not recorded; the first one is PPSSPP-derived. */
+static void test_sas_vag_loop_without_a_start_mark(void) {
+    static const struct { uint8_t flags; uint32_t ended; } cells[] = {
+        {0x00u, 0xffffffffu}, {0x01u, 0xffffffffu}, {0x03u, 0xfffffffeu},
+        {0x07u, 0xffffffffu}, {0x41u, 0xffffffffu}, {0x87u, 0xffffffffu},
+    };
+    CpuState cpu;
+    char what[160];
+    for (size_t c = 0; c < sizeof(cells) / sizeof(cells[0]); c++) {
+        sas_mix_cell_begin(&cpu);
+        for (uint32_t b = 0; b < 16u; b++) {
+            MEM_W8(SAS_MIX_FLAT + b * 16u, (uint8_t)b);
+            MEM_W8(SAS_MIX_FLAT + b * 16u + 1u, b ? cells[c].flags : 0u);
+            for (uint32_t j = 2; j < 16u; j++) MEM_W8(SAS_MIX_FLAT + b * 16u + j, (uint8_t)((j << 4) | 3u));
+        }
+        int setup = sas_init_call(&cpu, SAS_MIX_CORE, 512u, 32u, 0u, 44100u) == 0u;
+        cpu.r[4] = SAS_MIX_CORE; cpu.r[5] = 0u; cpu.r[6] = SAS_MIX_FLAT; cpu.r[7] = 0x100u; cpu.r[8] = 1u;
+        setup = setup && sr_syscall(&cpu, NID_SAS_MIX_SET_VOICE) == 0u && sas_mix_envelope(&cpu) == 0u &&
+                sas_adsr_key_on(&cpu) == 0u && sas_mix_core(&cpu) == 0u;
+        snprintf(what, sizeof(what), "sas-vag: flagsAfter0=%02x ends with 0x%08x", (unsigned)cells[c].flags,
+                 (unsigned)cells[c].ended);
+        expect(setup && sas_mix_end_flag(&cpu) == cells[c].ended, what);
+    }
+
+    /* Three blocks of 0x1000, 0x2000 and 0x3000, only the last one marked: the loop plays all three again. */
+    sas_mix_cell_begin(&cpu);
+    for (uint32_t b = 0; b < 3u; b++) {
+        MEM_W8(SAS_MIX_FLAT + b * 16u, 0u);
+        MEM_W8(SAS_MIX_FLAT + b * 16u + 1u, b == 2u ? 3u : 0u);
+        for (uint32_t j = 2; j < 16u; j++) MEM_W8(SAS_MIX_FLAT + b * 16u + j, (uint8_t)(0x11u * (b + 1u)));
+    }
+    int plays = sas_mix_init(&cpu, 0u) == 0u;
+    cpu.r[4] = SAS_MIX_CORE; cpu.r[5] = 0u; cpu.r[6] = SAS_MIX_FLAT; cpu.r[7] = 48u; cpu.r[8] = 1u;
+    plays = plays && sr_syscall(&cpu, NID_SAS_MIX_SET_VOICE) == 0u && sas_mix_envelope(&cpu) == 0u &&
+            sas_adsr_key_on(&cpu) == 0u && sas_mix_core(&cpu) == 0u;
+    for (uint32_t s = 1; s < SAS_MIX_GRAIN; s++) {
+        const int64_t source = 0x1000 * (int64_t)((s / 28u) % 3u + 1u);
+        if (sas_mix_short(2u * s) != (int32_t)((source * SAS_MIX_TOP_HEIGHT) >> 30)) plays = 0;
+    }
+    expect(plays, "sas-vag: a loop with no start mark goes back to the first block (PPSSPP-derived)");
+}
+
+/* __sceSasSetPitch's range (#5651) replays the "Pitches" cells of pspautotests tests/audio/sascore/pitch.expected
+ * (same revision, recorded on a PSP). It records no sound: that a voice at pitch 0 stays on its sample, and plays
+ * on from there, is PPSSPP-derived. */
+static void test_sas_pitch_range_and_pitch_zero(void) {
+    static const uint32_t good[] = {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 0x100u, 0x800u, 0x3fffu, 0x4000u};
+    static const uint32_t bad[] = {0xffffffffu, 0x4001u, 0x8000u, 0x80000001u};
+    CpuState cpu;
+    char what[120];
+    sas_mix_cell_begin(&cpu);
+    expect(sas_mix_init(&cpu, 0u) == 0u, "sas-pitch: __sceSasInit");
+    for (size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+        snprintf(what, sizeof(what), "sas-pitch: Pitch %x: OK", (unsigned)good[i]);
+        expect(sas_mix_set_pitch(&cpu, (int32_t)good[i]) == 0u, what);
+    }
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        snprintf(what, sizeof(what), "sas-pitch: Pitch %x: 0x80420012", (unsigned)bad[i]);
+        expect(sas_mix_set_pitch(&cpu, (int32_t)bad[i]) == 0x80420012u, what);
+    }
+    for (int pcm = 0; pcm < 2; pcm++) {
+        int holds = sas_mix_init(&cpu, 0u) == 0u &&
+                    (pcm ? sas_mix_set_voice_pcm(&cpu) : sas_mix_set_voice(&cpu, SAS_MIX_STEPS)) == 0u &&
+                    sas_mix_envelope(&cpu) == 0u && sas_adsr_key_on(&cpu) == 0u && sas_mix_core(&cpu) == 0u;
+        holds = holds && sas_mix_set_pitch(&cpu, 0) == 0u && sas_mix_core(&cpu) == 0u;
+        const int16_t held = sas_mix_short(0u);
+        /* Sample 256: block 9 of the stepped VAG holds 2 << 8, the ramp 8 * 256. */
+        if (held != (int16_t)(((pcm ? 2048 : 512) * (int64_t)SAS_MIX_TOP_HEIGHT) >> 30)) holds = 0;
+        for (uint32_t s = 0; s < SAS_MIX_GRAIN; s++) if (sas_mix_short(2u * s) != held) holds = 0;
+        snprintf(what, sizeof(what), "sas-pitch: a %s voice at pitch 0 stays on its sample (PPSSPP-derived)",
+                 pcm ? "PCM" : "VAG");
+        expect(holds && sas_mix_end_flag(&cpu) == 0xfffffffeu, what);
+        const int plays_on = sas_mix_set_pitch(&cpu, 0x1000) == 0u && sas_mix_core(&cpu) == 0u &&
+                             sas_mix_short(0u) == held && sas_mix_short(2u * 255u) != held;
+        snprintf(what, sizeof(what), "sas-pitch: the %s voice plays on when its pitch is set again",
+                 pcm ? "PCM" : "VAG");
+        expect(plays_on, what);
+    }
     sr_hle_test_sas_reset();
 }
 
@@ -84777,6 +84920,9 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sas_end_flags_refresh_per_cycle();
     test_sas_reinit_is_a_fresh_init();
     test_sas_pause_flags_and_paused_voice();
+    test_sas_key_on_refused_while_the_key_is_down();
+    test_sas_vag_loop_without_a_start_mark();
+    test_sas_pitch_range_and_pitch_zero();
     test_sas_init_codes_and_set_grain();
     test_sas_envelope_follows_its_rates_and_curves();
     test_sas_envelope_curve_paths_and_refusals();

@@ -987,7 +987,7 @@ void hle_register_output2_audio_handlers(void) {
 #define SAS_GRAIN_MAX 2048
 #define SAS_SAMPLE_RATE 44100
 #define SAS_VOLUME_MAX 0x1000
-#define SAS_PITCH_MIN 1
+#define SAS_PITCH_MIN 0
 #define SAS_PITCH_MAX 0x4000
 #define SAS_NOISE_FREQ_MAX 0x3f
 #define SAS_ENVELOPE_MAX 0x40000000
@@ -1038,7 +1038,8 @@ typedef enum {
 } SasVoiceType;
 
 typedef struct {
-    int on;                       /* keyed on and source not exhausted */
+    int on;                       /* sounding: keyed on, a release included, and source not exhausted */
+    int keyed;                    /* the key is down: from KeyOn to KeyOff, a new source or the voice's end */
     int paused;                   /* playback pause bit */
     SasVoiceType type;            /* explicit source kind; never inferred from vag */
     uint32_t vag, vag_size;       /* VAG stream base and byte size */
@@ -1085,6 +1086,7 @@ static int s_sas_max_voices = SAS_VOICES;
  * program started by sceKernelLoadExec in the same process does not repeat a note. */
 static int s_sas_withmix_raw_noted, s_sas_withmix_gain_noted;
 static int s_sas_reverb_noted;   /* likewise, once per process */
+static int s_sas_loop_start_noted, s_sas_pitch_zero_noted;   /* likewise: the two PPSSPP-derived rules */
 /* The noise voices' shared generator. A guest reset starts it again, so a program's noise does not
  * depend on how much noise the program before it mixed (audit 2026-11-17). */
 #define SAS_NOISE_SEED 0x12345678u
@@ -1175,6 +1177,7 @@ void sr_hle_test_sas_reset(void) {
     hle_sas_guest_reset();
     s_sas_withmix_raw_noted = s_sas_withmix_gain_noted = 0;   /* observe the once-per-process notes */
     s_sas_reverb_noted = 0;
+    s_sas_loop_start_noted = s_sas_pitch_zero_noted = 0;
 }
 #endif
 
@@ -1239,8 +1242,21 @@ static int sas_vag_block(SasVoice *v) {
         v->hist2 = v->hist1; v->hist1 = samp;
     }
     v->pos += 16;
-    if (flags == 3 && v->loop_requested && v->loop_start >= 0)
-        v->pos = (uint32_t)v->loop_start;  /* data marker + guest policy */
+    if (flags == 3 && v->loop_requested) {   /* data marker + guest policy */
+        /* A loop end with no loop start before it still loops: pspautotests
+         * tests/audio/sascore/vag.expected (recorded on a PSP, rev
+         * ea71108f00933712c4662276261b39cd42249b1e; corroborative, not measured by this project),
+         * "flagsAfter0=03", has the voice playing after its 16 blocks ran out once. Where it goes
+         * back to is not recorded. The first block is PPSSPP-derived, not PSP-measured:
+         * hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b, Core/HW/SasAudio.cpp,
+         * VagDecoder::GetSamples with loopStartBlock_ -1. */
+        if (v->loop_start < 0 && !s_sas_lookahead && !s_sas_loop_start_noted) {
+            s_sas_loop_start_noted = 1;
+            fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: a looping SAS voice whose data marks no "
+                            "loop start goes back to its first block\n");
+        }
+        v->pos = v->loop_start >= 0 ? (uint32_t)v->loop_start : 0u;
+    }
     v->bufn = 28; v->bufi = 0;
     return 1;
 }
@@ -1316,7 +1332,7 @@ static void sas_output_write(uint32_t out, uint32_t frame, int channel, int valu
 static void sas_advance_envelope(SasVoice *v) {
     sas_envelope_step(&v->envelope);
     v->env_level = sas_envelope_height(&v->envelope);
-    if (sas_envelope_ended(&v->envelope)) v->on = 0;
+    if (sas_envelope_ended(&v->envelope)) v->on = v->keyed = 0;
 }
 
 /* The voice's sound data has run out: its envelope ends, so both height getters read 0
@@ -1324,7 +1340,7 @@ static void sas_advance_envelope(SasVoice *v) {
 static void sas_voice_data_ended(SasVoice *v) {
     sas_envelope_end(&v->envelope);
     v->env_level = 0;
-    v->on = 0;
+    v->on = v->keyed = 0;
 }
 
 static int sas_next_sample(SasVoice *v, int *sample) {
@@ -1352,9 +1368,10 @@ static int sas_next_sample(SasVoice *v, int *sample) {
  * voice follows a pitch below 0x1000 and plays at 0x1000 above it. PSP-SAS-003 (PSP-3000, system
  * software 6.61; docs/HARDWARE_ORACLE.md) measures both sides: a PCM ramp of 8 per sample rises 4
  * per output sample on average at pitch 0x0800 and 8 at 0x2000. The other pitches below 0x1000
- * follow the same scale, which that record also shows for VAG voices; none is measured for PCM. */
+ * follow the same scale, which that record also shows for VAG voices; none is measured for PCM.
+ * At pitch 0 the voice stays on its sample (h_SasSetPitch). */
 static uint32_t sas_voice_step(const SasVoice *v) {
-    uint32_t step = (uint32_t)(v->pitch > 0 ? v->pitch : 0x1000);
+    uint32_t step = (uint32_t)v->pitch;
     return v->type == SAS_VOICE_PCM && step > 0x1000u ? 0x1000u : step;
 }
 
@@ -1668,7 +1685,7 @@ static void sas_voice_restart(SasVoice *v) {
 /* Before a setter gives a voice its new source: the voice stops, and no VAG, PCM or noise source,
  * loop setting or decoder state is left from the one before. */
 static void sas_voice_clear_source(SasVoice *v) {
-    v->on = 0; v->type = SAS_VOICE_OFF;
+    v->on = v->keyed = 0; v->type = SAS_VOICE_OFF;
     v->vag = v->vag_size = 0; v->loop_requested = 0; v->loop_start = -1;
     v->pcm = v->pcm_samples = 0; v->pcm_loop_start = -1;
     v->noise = 0;
@@ -1701,11 +1718,21 @@ static uint32_t h_SasSetVoicePCM(CpuState *s) {
     return 0;
 }
 
+/* A pitch is 0 to 0x4000. pspautotests tests/audio/sascore/pitch.expected (recorded on a PSP, rev
+ * ea71108f00933712c4662276261b39cd42249b1e; corroborative, not measured by this project) accepts
+ * 0 to 8, 0x100, 0x800, 0x3fff and 0x4000 and refuses -1, 0x4001, 0x8000 and 0x80000001 with
+ * 0x80420012. It records no sound. That a voice at pitch 0 stays on its sample is PPSSPP-derived,
+ * not PSP-measured: hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b,
+ * Core/HW/SasAudio.cpp, SasInstance::MixVoice, which moves the position by the pitch. */
 static uint32_t h_SasSetPitch(CpuState *s) {
     SasVoice *v; uint32_t e = sas_voice_for(A0, A1, &v);
     int32_t pitch = (int32_t)A2;
     if (e) return e;
     if (pitch < SAS_PITCH_MIN || pitch > SAS_PITCH_MAX) return SAS_ERROR_PITCH_VAL;
+    if (pitch == 0 && !s_sas_pitch_zero_noted) {
+        s_sas_pitch_zero_noted = 1;
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: a SAS voice at pitch 0 stays on its sample\n");
+    }
     v->pitch = pitch; return 0;
 }
 
@@ -1795,12 +1822,20 @@ static uint32_t h_SasGetEndFlag(CpuState *s) {
     return s_sas_core.end_flags;
 }
 
+/* __sceSasSetKeyOn puts the voice's key down. pspautotests tests/audio/sascore/keyon.expected
+ * (recorded on a PSP, rev ea71108f00933712c4662276261b39cd42249b1e; corroborative, not measured by
+ * this project) refuses it with 0x80420016 while the key is down and while the voice is paused, and
+ * accepts it after a key-off and on a voice with no source, where a second one is refused too. A
+ * refused call changes nothing, so a voice that plays plays on.
+ * What a keyed voice does when the game then sets its source is not recorded: here a setter stops
+ * the voice and lifts its key (sas_voice_clear_source), so a key-on after it starts the new source.
+ * PPSSPP starts or continues the voice there instead (#5651). */
 static uint32_t h_SasSetKeyOn(CpuState *s) {
     SasVoice *v; uint32_t e = sas_voice_for(A0, A1, &v);
     if (e) return e;
-    if (v->paused || v->type == SAS_VOICE_OFF ||
-        (v->type == SAS_VOICE_VAG && (!v->vag || v->vag_size < 16u)) ||
-        (v->type == SAS_VOICE_PCM && (!v->pcm || !v->pcm_samples))) return SAS_ERROR_INVALID_STATE;
+    if (v->paused || v->keyed) return SAS_ERROR_INVALID_STATE;
+    v->keyed = 1;
+    if (v->type == SAS_VOICE_OFF) return 0;   /* nothing to play */
     sas_voice_restart(v);
     sas_envelope_key_on(&v->envelope); v->env_level = 0; v->on = 1;
     if (sas_log_on()) {
@@ -1814,6 +1849,7 @@ static uint32_t h_SasSetKeyOn(CpuState *s) {
 static uint32_t h_SasSetKeyOff(CpuState *s) {
     SasVoice *v; uint32_t e = sas_voice_for(A0, A1, &v);
     if (e) return e;
+    v->keyed = 0;
     if (v->on) sas_envelope_key_off(&v->envelope);
     return 0;
 }
