@@ -245,6 +245,9 @@ class CorpusPinTests(unittest.TestCase):
         refused("needs smoke.save_file", {"pad": ["PRESS CROSS 6", "PRESS CIRCLE 6"]}, saves)
         refused("needs smoke.save_file", {"pad": ["PRESS CROSS 6", "PRESS CIRCLE 6"], "save_file": "../X"}, saves)
         refused("a press that saves and a later one", {"pad": ["PRESS CROSS 6"], "save_file": "A/DATA.BIN"}, saves)
+        self.corpus["programs"][0]["prx"] = "yes"
+        with self.assertRaisesRegex(homebrew_corpus.CorpusError, "prx must be true or false"):
+            homebrew_corpus.validate(self.corpus)
 
     def test_git_blob_id_matches_git(self) -> None:
         self.assertEqual(homebrew_corpus.git_blob_sha1(b"hello world"),
@@ -305,7 +308,7 @@ class CorpusPinTests(unittest.TestCase):
 
     def test_a_program_is_built_from_its_pinned_commit_and_no_other_bytes(self) -> None:
         """fetch_source gets the commit once; build_program reads the pinned blobs from it, never a checkout."""
-        makefile, licence = b"demo.elf:\n\tcp main.c demo.elf\n", b"A licence\n"
+        makefile, licence = b"demo.prx:\n\tcp main.c demo.prx\n", b"A licence\n"
         with tempfile.TemporaryDirectory(prefix="nk-corpus-git-") as tmp:
             upstream, sources, pspdev = Path(tmp) / "upstream", Path(tmp) / "sources", Path(tmp) / "pspdev"
             (upstream / "demo").mkdir(parents=True)
@@ -334,7 +337,7 @@ class CorpusPinTests(unittest.TestCase):
                         "git_blob_sha1": homebrew_corpus.git_blob_sha1(b"pinned")}]
             corpus = {"source": {"delivery": {"samples_root": "none"}}, "git_sources": {"demo-git": source},
                       "programs": [{"id": "demo", "source": "demo-git", "sample_dir": "demo", "target": "demo",
-                                    "files": entries, "shared_files": []}]}
+                                    "prx": True, "files": entries, "shared_files": []}]}
             out = Path(tmp) / "demo.elf"
             with (patch.object(homebrew_corpus, "load_corpus", return_value=corpus),
                   patch.object(homebrew_corpus, "validate")):

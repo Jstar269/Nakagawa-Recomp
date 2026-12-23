@@ -162,8 +162,8 @@ custom-firmware-only imports are refused later, when code generation reads the p
 ## Homebrew corpus
 
 The public homebrew corpus ([#2144](https://github.com/Jstar269/nakagawa-recomp/issues/2144)) lists
-four PSPSDK samples. Three ship in the pinned PSPDEV release; `savedata-utility` comes from a pinned commit of the
-PSPSDK repository, because the release leaves it out. Build a guest ELF with the installed release:
+five PSPSDK samples. Three ship in the pinned PSPDEV release; `savedata-utility` and `utility-osk` come from a pinned
+commit of the PSPSDK repository, because the release leaves them out. Build a guest ELF with the installed release:
 
 ```sh
 python tools/homebrew_corpus.py build gu-cube --pspdev /usr/local/pspdev --out build/cube.elf
@@ -175,7 +175,7 @@ copy. The [corpus provenance](../tests/fixtures/homebrew_corpus/PROVENANCE.md) r
 `smoke` takes programs the whole way: it builds each one, imports its `EBOOT.PBP` as a user would, builds the
 package and runs it in the native player in a hidden window. It needs Linux with the native player build
 dependencies, a Vulkan device and a display such as Xvfb. `fetch` is the only command that uses the network, and
-only `savedata-utility` needs it:
+only those two programs need it:
 
 ```sh
 python tools/homebrew_corpus.py fetch --sources build/homebrew-sources
@@ -213,6 +213,7 @@ The table shows the results recorded in the corpus manifest.
 | `controller-basic` | `controller/basic` | first_frame, scripted_input | unmeasured |
 | `audio-polyphonic` | `audio/polyphonic` | first_frame, audio_output | unmeasured |
 | `savedata-utility` | `savedata/utility` | first_frame, scripted_input, save_round_trip | unmeasured |
+| `utility-osk` | `utility/osk` | first_frame, nonblank_frame | unmeasured |
 
 The first three guest ELFs built from the pinned PSPDEV release on Ubuntu WSL at `8027a094c`
 ([build record in PR #2957](https://github.com/Jstar269/nakagawa-recomp/pull/2957)). At that revision, `gu-cube`
@@ -220,7 +221,7 @@ passed hosted Linux CI with 120 accepted presents
 ([CI job for PR #2957](https://github.com/Jstar269/nakagawa-recomp/actions/runs/45262935674/job/138021471023#step:50:1)).
 A local `controller-basic` run at `753fa4bb` showed the expected neutral and held-Cross glyphs with 159 accepted
 presents in each case ([controller run in PR #2997](https://github.com/Jstar269/nakagawa-recomp/pull/2997)).
-On 2026-12-23, all four programs passed `smoke` in a local Ubuntu 24.04 container with a software Vulkan device
+On 2026-12-23, all five programs passed `smoke` in a local Ubuntu 24.04 container with a software Vulkan device
 (lavapipe). The manifest still records every result as unmeasured: a local run doesn't make a pass, and the schema
 has no evidence field for a hosted one yet.
 

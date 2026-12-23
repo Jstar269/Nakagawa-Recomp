@@ -205,6 +205,43 @@
         "issue": null,
         "note": "sceUtilitySavedata list save, then list load, of one short record."
       }
+    },
+    {
+      "id": "utility-osk",
+      "title": "PSP OSK Sample",
+      "source": "pspsdk-git",
+      "sample_dir": "utility/osk",
+      "target": "osk",
+      "prx": true,
+      "files": [
+        {
+          "path": "utility/osk/Makefile",
+          "upstream_path": "src/samples/utility/osk/Makefile.sample",
+          "git_blob_sha1": "f9a7095a4fecc50571b465e711bb7a9baea01306"
+        },
+        {
+          "path": "utility/osk/main.c",
+          "upstream_path": "src/samples/utility/osk/main.c",
+          "git_blob_sha1": "8b417ff76eda50ccfa12cd1fef0678afe4a3bbcb"
+        }
+      ],
+      "shared_files": [],
+      "copyright": [
+        "2005 adresd",
+        "2005 Marcus R. Brown",
+        "2005 James Forshaw",
+        "2005 John Kelley",
+        "2005 Jesper Svennevid"
+      ],
+      "smoke_checks": [
+        "first_frame",
+        "nonblank_frame"
+      ],
+      "expected": {
+        "status": "UNMEASURED",
+        "issue": null,
+        "note": "The on-screen keyboard, answered at once in an unattended run, from a relocatable PRX."
+      }
     }
   ]
 }

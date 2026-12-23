@@ -219,6 +219,8 @@ def validate(corpus: dict[str, Any], lock: dict[str, Any] | None = None) -> None
         target = program.get("target")
         if not isinstance(target, str) or not _TARGET.fullmatch(target):
             _fail(f"{program_id}: target must be a plain filename stem")
+        if type(program.get("prx", False)) is not bool:
+            _fail(f"{program_id}: prx must be true or false")
         checks = program.get("smoke_checks", [])
         if "first_frame" not in checks or not set(checks) <= vocabulary:
             _fail(f"{program_id}: smoke_checks must include first_frame and use only the vocabulary")
@@ -331,7 +333,7 @@ def _program(corpus: dict[str, Any], program_id: str) -> dict[str, Any]:
 
 
 def build_program(program_id: str, pspdev: Path, out: Path, sources: Path | None = None) -> None:
-    """Build a pinned program's guest ELF in scratch and write it to a new output file."""
+    """Build a pinned program's guest ELF or PRX in scratch and write it to a new output file."""
     corpus = load_corpus()
     validate(corpus)
     program = _program(corpus, program_id)
@@ -340,7 +342,8 @@ def build_program(program_id: str, pspdev: Path, out: Path, sources: Path | None
     samples_root = (pspdev / corpus["source"]["delivery"]["samples_root"]).resolve()
     env = _clean_env(*_MAKE_VARIABLES)
     env.update(PSPDEV=str(pspdev), PATH=str(pspdev / "bin") + os.pathsep + os.environ.get("PATH", ""))
-    target = program["target"] + ".elf"
+    # A PRX build's .elf still needs relocating; the .prx made from it is what its package holds.
+    target = program["target"] + (".prx" if program.get("prx") else ".elf")
     for tool in ("psp-gcc", "psp-config"):
         if not (pspdev / "bin" / tool).is_file():
             _fail(f"PSPDEV installation is missing bin/{tool}")
@@ -802,10 +805,10 @@ def smoke(program_ids: list[str], pspdev: Path, work: Path, sources: Path | None
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
-    build = commands.add_parser("build", help="build one program's PSP ELF from a locked PSPDEV installation")
+    build = commands.add_parser("build", help="build one program's PSP ELF or PRX from a locked PSPDEV installation")
     build.add_argument("program", help="program ID from the corpus manifest")
     build.add_argument("--pspdev", type=Path, required=True)
-    build.add_argument("--out", type=Path, required=True, help="new output ELF file")
+    build.add_argument("--out", type=Path, required=True, help="new output file")
     build.add_argument("--sources", type=Path, help="folder the fetch command wrote")
     fetch = commands.add_parser("fetch", help="fetch the pinned commits of the corpus's Git sources (uses the network)")
     fetch.add_argument("--sources", type=Path, required=True, help="folder to keep them in")

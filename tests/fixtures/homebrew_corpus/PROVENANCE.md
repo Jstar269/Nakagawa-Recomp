@@ -13,13 +13,13 @@ The public PSP homebrew corpus (#2144) lists open-source PSPSDK sample programs 
 
 ## Git source `pspsdk-git`
 
-The PSPDEV archive leaves out some PSPSDK samples, the savedata one among them. `savedata-utility` therefore comes from the PSPSDK repository itself, at a commit of its own that no PSPDEV update moves:
+The PSPDEV archive leaves out some PSPSDK samples, the savedata and on-screen keyboard ones among them. `savedata-utility` and `utility-osk` therefore come from the PSPSDK repository itself, at a commit of its own that no PSPDEV update moves:
 
 - Repository: `https://github.com/pspdev/pspsdk`
 - Pin: commit `687501d09733390ad75d855f73d69a0672b93a12`
-- License: BSD-3-Clause, the root `LICENSE` at that commit (Git blob `6a7c199bb9063529bbb70c1387122adf88c96c42`), which the sample's `main.c` header names.
-- Delivery: `python tools/homebrew_corpus.py fetch --sources <folder>` fetches that one commit into a bare repository outside the tracked tree. A build reads the three files from the commit by their blob IDs, offline, and refuses another licence text or other bytes. No test and no player code fetches anything.
-- Verification: the commit, the licence blob and the three file blobs were read from a fresh fetch (2026-12-23).
+- License: BSD-3-Clause, the root `LICENSE` at that commit (Git blob `6a7c199bb9063529bbb70c1387122adf88c96c42`). The header of `savedata/utility/main.c` names it. `utility/osk/main.c` has no licence or copyright header of its own, so only the root licence covers it.
+- Delivery: `python tools/homebrew_corpus.py fetch --sources <folder>` fetches that one commit into a bare repository outside the tracked tree. A build reads the pinned files from the commit by their blob IDs, offline, and refuses another licence text or other bytes. No test and no player code fetches anything.
+- Verification: the commit, the licence blob and the five file blobs were read from a fresh fetch (2026-12-23).
 - `data.h` holds the two small PNG pictures the sample stores with its save. It is upstream's file under the same licence, and it isn't copied here.
 
 ## File manifest
@@ -38,13 +38,15 @@ Kind for every row: **referenced byte-identical**, not copied. Local deltas: non
 | `audio-polyphonic` | `audio/polyphonic/Makefile` | `src/samples/audio/polyphonic/Makefile.sample` | `db3c90119d57ff0a6b21042ba2f111eb963130b5` |
 | `audio-polyphonic` | `audio/polyphonic/main.c` | `src/samples/audio/polyphonic/main.c` | `1be775f1ea919698420343fe8b2035c7ee6d0c9f` |
 
-The files of `savedata-utility` are not installed by PSPDEV; the second column is where the build puts them:
+PSPDEV doesn't install the files of these two programs; the second column is where the build puts them:
 
 | Program | File in the build folder | Upstream path at the pin | Git blob ID |
 | --- | --- | --- | --- |
 | `savedata-utility` | `savedata/utility/Makefile` | `src/samples/savedata/utility/Makefile.sample` | `93404bbf20a07761ba0b69ad9b8dc807f72c1eae` |
 | `savedata-utility` | `savedata/utility/data.h` | `src/samples/savedata/utility/data.h` | `1e627adcec724e1f88365345049686dd5dd5aa13` |
 | `savedata-utility` | `savedata/utility/main.c` | `src/samples/savedata/utility/main.c` | `bd90e36f96cdb9b9007055e79a30ccfe1ecaab16` |
+| `utility-osk` | `utility/osk/Makefile` | `src/samples/utility/osk/Makefile.sample` | `f9a7095a4fecc50571b465e711bb7a9baea01306` |
+| `utility-osk` | `utility/osk/main.c` | `src/samples/utility/osk/main.c` | `8b417ff76eda50ccfa12cd1fef0678afe4a3bbcb` |
 
 ## Programs and copyright holders
 
@@ -52,6 +54,7 @@ The files of `savedata-utility` are not installed by PSPDEV; the second column i
 - `controller-basic` (Basic controller sample): copyright 2005 Donour Sizemore; 2005 James Forshaw; 2005 John Kelley; 2005 Marcus R. Brown.
 - `audio-polyphonic` (Polyphonic sample by Shine): copyright 2005 Frank Buss.
 - `savedata-utility` (PSPSDK Savedata Sample): copyright 2005 weltall; 2007 InsertWittyName. Its header adds "Based on work by Shine".
+- `utility-osk` (PSP OSK Sample): the file names no author. The root licence's holders are 2005 adresd; 2005 Marcus R. Brown; 2005 James Forshaw; 2005 John Kelley; 2005 Jesper Svennevid.
 
 ## Project-authored files
 
