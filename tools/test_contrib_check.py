@@ -246,6 +246,21 @@ class TestRouting(unittest.TestCase):
             with self.subTest(refused=path):
                 self.assertNotIn("tools.test_readme_images", contrib_check.python_test_modules([path]))
 
+    def test_an_android_app_change_selects_the_android_tests(self) -> None:
+        """Failing-before (#5498): a change to only TitleLibrary.java selected no module, so contrib-check
+        and the quick run both passed it without the tests that compile it."""
+        java = "android/app/src/main/java/io/github/jstar269/nakagawa/TitleLibrary.java"
+        self.assertTrue((ROOT / java).is_file())
+        both = ["tools.test_android_build", "tools.test_android_toolchain"]
+        for path, expected in ((java, both), ("android/app/src/main/AndroidManifest.xml", both[:1]),
+                               ("android/app/build.gradle.kts", both[:1])):
+            with self.subTest(path=path):
+                self.assertEqual(contrib_check.python_test_modules([path]), expected)
+                self.assertEqual(contrib_check.ci_paths.classify([path])["run_python"], "true")
+        for path in ("androidx/Other.java", "docs/android/Other.java"):
+            with self.subTest(refused=path):
+                self.assertNotIn(both[0], contrib_check.python_test_modules([path]))
+
     def test_a_document_change_selects_the_tests_that_read_it(self) -> None:
         """Failing-before (#3361): hosted CI runs the Python suite for a document a tools
         module names (``ci_paths._is_test_read_doc``), but ``python_test_modules`` selected

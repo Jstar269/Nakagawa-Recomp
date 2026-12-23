@@ -877,6 +877,15 @@ jar or scripts, as it keeps no other generated executable (#1100).
 `tools/test_public_ci_wiring.py` (`AndroidBuildWiringTests`) fails when the job's versions,
 the Gradle files and `ANDROID_DEVELOPMENT.md` disagree.
 
+The job then runs `tools/test_android_build.py`, `tools/test_android_toolchain.py` and three tests that
+compile with the NDK's Clang ([#5498](https://github.com/Jstar269/nakagawa-recomp/issues/5498)). The two
+modules compile the app's own Java with a JDK and check its decisions, such as which variables and files a title
+start takes. The self-hosted pool has no JDK, so on a landing batch the Python shards skip them, and two pull
+requests that did not fit together landed green. A test that skips here for want of a JDK, `zipalign` or the
+compiler fails the step ([Tests that may skip](#tests-that-may-skip)). It took 24 seconds on a four-core Linux
+container; no hosted run has measured it yet. `contrib-check` and the quick run select the two modules for a
+change under `android/`.
+
 The same job then compiles a real generated-C title for `aarch64-linux-android` (#3444, stage 1).
 It installs PSPDEV with the same step and lock as `native_tools`, builds the two source-owned
 showcase PRXs (`showcase.py build-prx`), and builds their packages with
@@ -1655,7 +1664,7 @@ Remove-Item Env:NK_TEST_TIER
 A test that starts to skip still ends in `OK`, so for a long time nothing said so
 ([#5731](https://github.com/Jstar269/nakagawa-recomp/issues/5731)): of about 13,600 tests in one landing
 batch 234 skipped, and some of those ran in no job at all. The Python steps of `python_tools`,
-`quick_python` and the Windows flash0 font step now run through
+`quick_python`, the Android JDK step and the Windows flash0 font step now run through
 `python -m ci_test_shards --run <job> <tests>`. It is `python -m unittest -v`, followed by a check of
 every skip unittest recorded. A skip that nothing below allows fails the step with
 `SKIP_NOT_ALLOWED: <test> skipped in <job>: <message>`:
@@ -1679,7 +1688,9 @@ An entry has:
 When a step fails on a skip, give the job what the test needs, or run the test in a job that has it
 and name that step in `runs_in`. Use `why` only when no hosted job can run it. A step can read its
 tests from the list by its own name (`python tools/ci_test_shards.py --runs-in '<job>: <step>'`), so
-the two cannot drift; such a step passes only on unittest's bare `OK`. The list stands in the weights
+the two cannot drift; such a step passes only on unittest's bare `OK`. A step that runs whole modules uses
+`--run <job> --step '<job>: <step>'` instead: the entries that name the step allow nothing there, and the others
+still count. The list stands in the weights
 file because the [test-file class rule](PUBLICATION_READINESS.md#the-test-file-class-rule) lets only that file name a test
 module, and it is CI-protected, as the workflow is. `AllowedSkipTests`
 (`tools/test_ci_test_shards.py`) checks the rules and that every listed test exists;

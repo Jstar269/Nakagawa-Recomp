@@ -1073,6 +1073,18 @@ class AllowedSkipTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0 if passes else 1, result.stdout + result.stderr)
                 self.assertEqual(self.reported(result), [] if passes else ["test_probe.Known.test_listed"])
 
+    def test_a_steps_own_listed_tests_run_and_may_not_skip_there(self) -> None:
+        step = "native_tools: Run them"
+        entries: list[dict[str, object]] = [
+            {"tests": ["test_probe.Known"], "reason": "no frob", "runs_in": step},
+            {"tests": ["test_probe.Fixture"], "reason": "no frob", "why": "no frob anywhere"},
+        ]
+        self.assertEqual(self.run_job("test_probe.Known", allowed=entries).returncode, 0)
+        result = self.run_job("test_probe.Fixture", "--step", step, allowed=entries)
+        self.assertRegex(result.stderr, r"Ran 2 tests")
+        self.assertEqual((result.returncode, self.reported(result)), (1, ["test_probe.Known.test_listed"]))
+        self.assertEqual(self.run_job("--step", "native_tools: Gone", allowed=entries).returncode, 2)
+
     def test_nightly_and_windows_skips_need_no_entry_where_another_run_has_them(self) -> None:
         self.assertEqual(self.run_job("test_probe.Slow").returncode, 0)
         self.assertEqual(self.run_job("test_probe.Slow", NK_TEST_TIER="full").returncode, 0)

@@ -3718,6 +3718,20 @@ jobs:
         with:
           python-version: "3.15.3"
 
+      # The Android tests that skip on the Python shards: the self-hosted pool has no JDK, so a landing
+      # batch compiled none of the app's Java (#5498), and no shard has the NDK's compiler. A listed test that
+      # skips here fails the step. The modules' tests of the APK and the showcase build have steps of
+      # their own below.
+      - name: Run the Android tests that need a JDK or the NDK compiler
+        run: |
+          set -euo pipefail
+          ndk_version=30.0.16248370
+          export NK_ANDROID_LLVM_BIN="$ANDROID_HOME/ndk/$ndk_version/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$NK_ANDROID_LLVM_BIN/clang"
+          command -v javac
+          PYTHONPATH=tools python3 -m ci_test_shards --run android_build \
+            --step 'android_build: Run the Android tests that need a JDK or the NDK compiler'
+
       - name: Install PSPDEV from the checked-in lock
         run: |
           read -r PSPDEV_URL PSPDEV_SHA256 < <(python3 - <<'PY'

@@ -173,7 +173,7 @@ def _positive_seconds(value: object, label: str) -> float:
 
 
 #: The hosted jobs whose Python steps run through ``--run``, which fails on a skip that is not allowed.
-SKIP_JOBS = ("python_tools", "quick_python", "windows_runtime")
+SKIP_JOBS = ("python_tools", "quick_python", "windows_runtime", "android_build")
 #: The values GitHub Actions gives ``RUNNER_ENVIRONMENT``. The nk-wsl pool is self-hosted, and its image
 #: has other tools than the hosted ones (docs/CI.md, "Tests that may skip").
 RUNNER_ENVIRONMENTS = ("github-hosted", "self-hosted")
@@ -1085,17 +1085,23 @@ def unexpected_skips(skips: Iterable[tuple[str, str]], allowed: Sequence[Allowed
     return list(dict.fromkeys(found))
 
 
-def run_tests(job: str, units: Sequence[str], data: WeightData, tools_dir: Path = TOOLS_DIR) -> int:
+def run_tests(job: str, units: Sequence[str], data: WeightData, tools_dir: Path = TOOLS_DIR,
+              step: str = "") -> int:
     """Run ``units`` as ``python -m unittest -v`` does and return its exit status, or 1 when it
-    passed with a skip that ``unexpected_skips`` reports."""
+    passed with a skip that ``unexpected_skips`` reports.
 
+    ``step`` (``job: step name``) adds the tests the list gives that step. It is where they run, so
+    its own entries allow no skip there."""
+
+    units = [*units, *(tests_run_in(step, data) if step else ())]
     program = unittest.main(module=None, argv=["python -m unittest", "-v", *units], exit=False)
     result = program.result
     skips = [(skipped_name(test.id()), str(message)) for test, message in result.skipped]
     windows_only = [] if os.name == "nt" else windows_only_tests(
         sorted({unit_module(name) for name, _message in skips}), tools_dir)
     unexpected = unexpected_skips(
-        skips, data.allowed_skips, job=job, runner=os.environ.get("RUNNER_ENVIRONMENT", ""),
+        skips, [entry for entry in data.allowed_skips if not step or entry.runs_in != step],
+        job=job, runner=os.environ.get("RUNNER_ENVIRONMENT", ""),
         full_tier=os.environ.get("NK_TEST_TIER") == "full", windows_only=windows_only)
     sys.stderr.flush()
     if unexpected:
@@ -1264,6 +1270,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="print the tests allowed_skips says the step 'job: step name' runs, one per line",
     )
     parser.add_argument("units", nargs="*", metavar="TEST", help="with --run: the unittest names to run")
+    parser.add_argument(
+        "--step",
+        default="",
+        metavar="STEP",
+        help="with --run: also run the tests allowed_skips says the step 'job: step name' runs, where they may "
+             "not skip",
+    )
     parser.add_argument("--num-shards", type=int, default=DEFAULT_NUM_SHARDS)
     parser.add_argument(
         "--select",
@@ -1274,17 +1287,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS)
     parser.add_argument("--tools-dir", type=Path, default=TOOLS_DIR, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    if bool(args.units) != (args.run is not None):
-        parser.error("--run needs at least one test name, and only --run takes any")
+    if bool(args.units or args.step) != (args.run is not None):
+        parser.error("--run needs a test name or --step, and only --run takes them")
 
     if args.run is not None or args.runs_in is not None:
         try:
             data = load_weight_data(args.weights)
+            listed_for = args.runs_in or args.step
+            tests = tests_run_in(listed_for, data) if listed_for else []
+            if listed_for and not tests:
+                raise ShardDataError(f"allowed_skips lists no test that runs in {listed_for!r}")
             if args.run is not None:
-                return run_tests(args.run, args.units, data, args.tools_dir)
-            tests = tests_run_in(args.runs_in, data)
-            if not tests:
-                raise ShardDataError(f"allowed_skips lists no test that runs in {args.runs_in!r}")
+                return run_tests(args.run, args.units, data, args.tools_dir, args.step)
         except ShardDataError as exc:
             print(f"ci_test_shards: {exc}", file=sys.stderr)
             return 2

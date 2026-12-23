@@ -452,6 +452,14 @@ DOC_TESTS = {
     "docs/images/": ("tools.test_readme_images",),
 }
 
+#: The Android app's files and the test modules that read or compile them (#5498).  They stand outside
+#: the source trees below, so without this a change to only the app's Java selected no test.  Hosted CI
+#: runs the Python job for each of these paths, and its quick run takes this selection too.
+ANDROID_TESTS = {
+    "android/": ("tools.test_android_build",),
+    "android/app/src/main/java/": ("tools.test_android_toolchain",),
+}
+
 #: Source trees whose files may be read, compiled, or mutated directly by a
 #: ``tools/test_*.py`` module.
 SOURCE_TEST_ROOTS = ("src/", "tests/native/")
@@ -2244,7 +2252,8 @@ def python_test_modules(paths: list[str]) -> list[str]:
     A changed ``tools/`` data file (JSON, TOML or ``tools/README.md``) selects the test modules
     that name it, as hosted CI runs the Python job for it.  A changed document selects the
     test modules that name its file name, as hosted CI runs the Python suite for it (#3361);
-    ``DOC_TESTS`` adds the module that checks ``docs/images/`` (#3351).  A changed ``src/`` or
+    ``DOC_TESTS`` adds the module that checks ``docs/images/`` (#3351), and ``ANDROID_TESTS`` the
+    modules that read the Android app (#5498).  A changed ``src/`` or
     ``tests/native/`` file selects the modules that name it and the cheap tree readers that
     ``TREE_READER_TESTS`` declares for its path; the other tree readers are left to hosted CI
     (``TREE_READER_HOSTED_ONLY``, #3609)."""
@@ -2268,6 +2277,9 @@ def _python_test_modules_without_sources(paths: list[str], *, documents: bool = 
         for doc, doc_modules in DOC_TESTS.items():
             if path == doc or (doc.endswith("/") and path.startswith(doc)):
                 modules.update(doc_modules)
+        for folder, android_modules in ANDROID_TESTS.items():
+            if path.startswith(folder):
+                modules.update(android_modules)
         if not path.startswith("tools/") or not name.endswith(".py"):
             continue
         if name.startswith("test_"):

@@ -2616,6 +2616,42 @@ class AndroidBuildWiringTests(unittest.TestCase):
         "Run the Build for Android export route": "AndroidPackageExportRouteTests",
     }
 
+    def test_job_runs_the_tests_that_need_a_jdk_and_a_skip_there_fails(self) -> None:
+        """#5498: the self-hosted pool has no JDK, so a landing batch skipped every test that compiles the
+        app's Java, and two pull requests that did not fit together landed green (#5495)."""
+        name = "Run the Android tests that need a JDK or the NDK compiler"
+        key = f"android_build: {name}"
+        block = _ci_job_blocks()["android_build"]
+        self.assertLess(_ci_step_index(block, "Set up Python"), _ci_step_index(block, name))
+        self.assertLess(_ci_step_index(block, "Install the pinned Android SDK packages"), _ci_step_index(block, name))
+        step = _named_step("\n".join(block), name)
+        self.assertNotIn("if", _step_fields(step))
+        self.assertNotIn("continue-on-error", _step_fields(step))
+        script = _step_script(step)
+        self.assertIn("set -euo pipefail", script)
+        self.assertIn(f'ndk_version={self._pinned()["ndk"]}', script)
+        self.assertRegex(script, r"(?m)^PYTHONPATH=tools python3 -m ci_test_shards --run android_build \\\n"
+                                 rf"  --step '{re.escape(key)}'$")
+        data = ci_test_shards.load_weight_data()
+        listed = ci_test_shards.tests_run_in(key, data)
+        # Whole modules, so a new test that needs a JDK runs here without an edit.
+        for module in ("test_android_build", "test_android_toolchain"):
+            self.assertIn(module, listed)
+        messages = [("test_android_build.AndroidTitleLibraryTests", "a JDK (javac) is required"),
+                    ("test_android_toolchain.ToolchainArchiveTests.test_a_link_is_refused", "needs a JDK")]
+        for entry in data.allowed_skips:
+            if entry.runs_in == key:
+                messages += [(test, entry.reason) for test in entry.tests]
+        others = [entry for entry in data.allowed_skips if entry.runs_in != key]
+        self.assertEqual(ci_test_shards.unexpected_skips(
+            messages, others, job="android_build", runner="github-hosted"), list(dict.fromkeys(messages)))
+        # The pool may skip them, and a hosted shard, which has a JDK, may not.
+        jdk = messages[:2]
+        for runner, unexpected in (("self-hosted", []), ("github-hosted", jdk)):
+            with self.subTest(runner=runner):
+                self.assertEqual(ci_test_shards.unexpected_skips(
+                    jdk, data.allowed_skips, job="python_tools", runner=runner), unexpected)
+
     def test_job_runs_the_licence_check_and_the_export_route_on_the_apk_it_built(self) -> None:
         """#4644, #4977: both tests reported NOT_RUN in every hosted run, because no job named an APK.
         The job now runs each on the APK it built, after the showcase check, required: a missing input
@@ -7525,7 +7561,7 @@ class AllowedSkipWiringTests(unittest.TestCase):
     def runs(step: str, runs_in: str, test: str) -> bool:
         """Whether a step that calls unittest names ``test`` or a unit that holds it, finds it by a discovery
         pattern, or reads it from the list."""
-        if f"--runs-in '{runs_in}'" in step:
+        if re.search(rf"--(?:runs-in|step) '{re.escape(runs_in)}'", step):
             return True
         parts = test.split(".")
         units = [".".join(parts[:count]) for count in range(1, len(parts) + 1)]

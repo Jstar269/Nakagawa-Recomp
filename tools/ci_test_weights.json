@@ -172,7 +172,7 @@
         "test_android_build"
       ],
       "reason": "a JDK (javac) is required",
-      "why": "No job runs them yet (#5498).",
+      "runs_in": "android_build: Run the Android tests that need a JDK or the NDK compiler",
       "runner": "self-hosted"
     },
     {
@@ -180,7 +180,7 @@
         "test_android_toolchain"
       ],
       "reason": "needs a JDK",
-      "why": "No job runs them yet (#5498).",
+      "runs_in": "android_build: Run the Android tests that need a JDK or the NDK compiler",
       "runner": "self-hosted"
     },
     {
@@ -188,7 +188,7 @@
         "test_android_build.AndroidPageAlignmentCheckTests.test_zipalign_holds_a_stored_library_to_a_16_kb_boundary"
       ],
       "reason": "no zipalign",
-      "why": "No job runs them yet (#5498).",
+      "runs_in": "android_build: Run the Android tests that need a JDK or the NDK compiler",
       "runner": "self-hosted"
     },
     {
@@ -197,14 +197,14 @@
         "test_android_sysroot.BuildTests.test_the_extra_stubs_are_built_unversioned"
       ],
       "reason": "set NK_ANDROID_LLVM_BIN",
-      "why": "No job runs them yet (#5498)."
+      "runs_in": "android_build: Run the Android tests that need a JDK or the NDK compiler"
     },
     {
       "tests": [
         "test_android_stubgen.LinkTests.test_the_stub_links_and_exports_the_versioned_symbols"
       ],
       "reason": "no clang and llvm-readelf",
-      "why": "No job runs them yet (#5498).",
+      "runs_in": "android_build: Run the Android tests that need a JDK or the NDK compiler",
       "runner": "github-hosted"
     },
     {
