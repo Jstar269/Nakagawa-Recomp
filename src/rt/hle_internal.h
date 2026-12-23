@@ -328,9 +328,10 @@ typedef struct {
     int in_use;
     /* A guest-placed module: laid out by the guest allocator when the game loaded it
      * and bound to its position-independent translation (`code`, NULL when the module
-     * is optional and absent, so host HLE serves it). Its entry points run with its own
-     * $gp, as the kernel starts a module, and `host_served` records that host HLE
-     * implements one of its named exports. */
+     * is optional and absent, so host HLE serves it). `host_served` records that host HLE
+     * implements one of its named exports. `gp` is the module's own $gp, which its entry
+     * points run with, as the kernel starts a module; a module the manifest places at a
+     * fixed address has it too, or 0 when its module info records none. */
     int runtime_placed;
     int host_served;
     uint32_t gp;
@@ -359,6 +360,7 @@ typedef struct {
     uint32_t alloc_uid;
     int started;
     const SrModuleCode *code;   /* translation bound at base (guest-placed images only) */
+    uint32_t gp;                /* the module info's $gp, relocated with the image */
 } PrxImage;
 #define SR_VAR_EXPORT_MAX 1024u
 #define SR_VAR_LINK_MAX 4096u
