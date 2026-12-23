@@ -6209,6 +6209,16 @@ static void test_settings_pages(void) {
               strstr(dump, "The last recording was cut short") != NULL && strstr(dump, "recordings/") != NULL &&
               strstr(dump, "It holds the buttons you pressed") != NULL,
           "the recording card shows its switch, what the last session left, where, and what it holds");
+    /* STOP GAME ends the process, so the line names the way out that ends the recording, in the
+       pause menu's and the page's own words. The page keeps a result after later sessions that
+       were not recorded, so no line speaks of the last session. */
+    CHECK(strstr(NK_UI_STR(TITLE_RECORD_RUNNING), NK_UI_STR(OVERLAY_MENU_QUIT)) != NULL &&
+              strstr(NK_UI_STR(TITLE_RECORD_RUNNING), NK_UI_STR(TITLE_STOP_GAME)) != NULL,
+          "a recorded session's line says how to end it and what cuts it short");
+    CHECK(strstr(NK_UI_STR(TITLE_RECORD_WHOLE_FORMAT), "last recording") != NULL &&
+              strstr(NK_UI_STR(TITLE_RECORD_CUT_SHORT_FORMAT), "last recording") != NULL &&
+              strstr(NK_UI_STR(TITLE_RECORD_MISSING), "last recording") != NULL,
+          "each result speaks of the last recording, not of the last session");
     CHECK(flow_case_fits(FLOW_PAGE_TITLE_RECORDING, 960, 540, dump, sizeof(dump)),
           "the recording card's page fits the 960 x 540 minimum window");
     CHECK(dump_flow_case(FLOW_PAGE_TITLE_RENDER, dump, sizeof(dump)) &&
@@ -20264,6 +20274,11 @@ static void test_host_words_on_android(void) {
     CHECK(player_ui_host_is_pc(NK_HOST_WINDOWS) && player_ui_host_is_pc(NK_HOST_LINUX) &&
               player_ui_host_is_pc(NK_HOST_MACOS) && !player_ui_host_is_pc(NK_HOST_ANDROID),
           "Windows, Linux and macOS are PCs; Android is not");
+    CHECK(player_ui_host_offers_recording(NK_HOST_WINDOWS, "TEST00001") &&
+              player_ui_host_offers_recording(NK_HOST_LINUX, "TEST00001") &&
+              !player_ui_host_offers_recording(NK_HOST_ANDROID, "TEST00001") &&
+              !player_ui_host_offers_recording(NK_HOST_WINDOWS, ""),
+          "session recording is offered on a PC, for a game with a disc ID");
 
     memset(&library, 0, sizeof(library));
     library.logical_width = 1280.0f;

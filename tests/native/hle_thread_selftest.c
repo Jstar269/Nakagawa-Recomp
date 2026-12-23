@@ -21472,6 +21472,8 @@ static void played_recording_dialogs(CpuState *cpu, int replaying, unsigned poll
     sr_hle_test_osk_slot_reset();
 }
 
+static void gamedata_block_fill(uint32_t addr, uint32_t size);
+
 static void test_played_recording_dialogs_and_date(void) {
     static const char root[] = HLE_BUILD_ROOT "/hle_played_recording";
     static const char file[] = HLE_BUILD_ROOT "/hle_played_recording.nkrec";
@@ -21500,16 +21502,38 @@ static void test_played_recording_dialogs_and_date(void) {
     played_recording_dialogs(&cpu, 0, recorded, &opened);
     expect(opened && recorded[0] == 3u && msg_ui_pressed() == 2u && !strcmp(sdt_loaded(), "TWO"),
            "played recording: the person's No and second save reach the game");
+    /* LoadExec with a question open: it ends in the recording as abandoned, so the next program's
+     * first dialog has a number of its own. That one is the gamedata notice, which abandons nothing
+     * before it opens. */
+    msg_ui_block(0x2c4u, 0x10u, "Start the next program?");
+    expect(msg_ui_open(&cpu) == 2u && sr_dialog_ui_active(), "played recording: a question is open at LoadExec");
+    (void)utility_call(&cpu, NID_MSG_DIALOG_UPDATE, 0u);
+    sr_hle_loadexec_reset_guest_state();
+    expect(!sr_dialog_ui_active(), "played recording: LoadExec closes the question");
+    gamedata_block_fill(UTILITY_OTHER_PARAM_ADDR, 0x598u);
+    expect(utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) == 0u,
+           "played recording: the next program starts a gamedata install");
+    for (int frame = 0; frame < 4 && utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) != 2u; frame++) { }
+    (void)utility_call(&cpu, NID_GAMEDATA_DIALOG_UPDATE, 0u);
+    expect(sr_dialog_ui_active(), "played recording: the gamedata notice opens in the window");
     sr_hle_test_exit_request_reset();
     (void)sr_exit_request_stop_due();          /* the person quits: the recording ends */
     sr_hle_test_exit_request_reset();
     char end[64] = "";
+    int abandoned = 0, notice = 0;
     FILE *f = fopen(file, "rb");
     if (f) {
-        for (char line[4096]; fgets(line, sizeof line, f);)
+        for (char line[4096]; fgets(line, sizeof line, f);) {
             snprintf(end, sizeof end, "%.60s", line);
+            abandoned += !strcmp(line, "NKDLG v=1 request=2 pending=1 result=abandoned name=-\n");
+            notice += !strcmp(line, "NKDLG v=1 request=3 pending=0 result=open name=-\n");
+        }
         fclose(f);
     }
+    expect(abandoned == 1 && notice == 1,
+           "played recording: the question LoadExec closed is abandoned and the next dialog has its own number");
+    sr_hle_test_osk_slot_reset();
+    sr_msgdialog_overlay_abandon();
     expect(!strcmp(end, "NKREC_END frame=0\n"), "played recording: asking to quit writes the end of the recording");
 
     s_test_dialog_host = 0;

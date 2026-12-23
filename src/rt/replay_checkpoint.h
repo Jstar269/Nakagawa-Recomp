@@ -195,9 +195,10 @@ void sr_replay_checkpoint_vblank(uint32_t vcount);
  *   SAVESTATE_SAVED frame=<f> bytes=<n> path=<file>
  *   SAVESTATE_REFUSED reason=<name> frame=<f> detail=<why>   the run goes on; nothing is written
  *
- * Refusals: not-quiet (a state still loading, or the on-screen keyboard open), user-file-write
- * (the run wrote the Memory Stick or another user file, sr_savestate_user_write), too-many-threads
- * (the checkpoint does not fit), out-of-memory, io-error, and the nkstate capture's own names.
+ * Refusals: not-quiet (a state still loading, or the on-screen keyboard or a dialog in the
+ * game window open), user-file-write (the run wrote the Memory Stick or another user file,
+ * sr_savestate_user_write), too-many-threads (the checkpoint does not fit), out-of-memory,
+ * io-error, and the nkstate capture's own names.
  *
  * The file is an NKSTATE1 state (nkstate.h, kind 2, the deterministic-clock flag) with one
  * segment, "RPLY" version NKSTATE_RPLY_VERSION: the recording text, ending with the checkpoint of

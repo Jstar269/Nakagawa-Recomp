@@ -3577,12 +3577,11 @@ static void player_ui_title_cheats(PlayerUiNk *player, const PlayerApp *app, int
     }
 }
 
-/* The title page's Session recording card (#4969). Only a PC keeps the file where the player can
-   reach it. */
+/* The title page's Session recording card (#4969). */
 static void player_ui_title_recording(PlayerUiNk *player, const PlayerApp *app, int index,
                                       PlayerUiTitleModel *title) {
     const PlayerRecordingState state = player_app_recording_state(app, index);
-    title->record_shown = app->games[index].disc_id[0] != '\0' && player_ui_host_is_pc(title->host);
+    title->record_shown = player_ui_host_offers_recording(title->host, app->games[index].disc_id);
     title->record_next = player_app_record_next(app, index);
     title->record_enabled = !app->is_game_running && !app->launch_pending;
     if (state == PLAYER_RECORDING_RUNNING) {

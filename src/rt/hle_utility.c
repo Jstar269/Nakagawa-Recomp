@@ -1776,7 +1776,8 @@ void sr_hle_loadexec_reset_guest_state(void) {
     hle_sas_guest_reset();
     hle_videocodec_guest_reset();     /* sceVideocodec, sceAudiocodec and the ME RAM model */
 
-    sr_msgdialog_overlay_abandon();
+    /* Whichever dialog is open ends for a recording too, once, before the next program's first. */
+    sr_replay_dialog_abandon(sr_msgdialog_overlay_abandon);
     sr_savelist_overlay_abandon();
     s_dlg_list_waiting = 0;
     osk_abandon_request();

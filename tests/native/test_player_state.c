@@ -32610,9 +32610,52 @@ static void recording_test_session(PlayerApp *app, int index, const char *code) 
     assert(!app->is_game_running);
 }
 
+/* A recorded session the launcher itself ends: 0 Stop game, 1 the stall notice's stop, 2 a start
+   that never reports a boot event. The page then says what the file holds, never "is being
+   recorded" for good. */
+static void recording_test_stopped_session(PlayerApp *app, int index, int how) {
+    const char *report = getenv("NK_REPEAT_LAUNCH_REPORT_FILE");
+    (void)nk_remove_utf8(report);
+    set_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", "3");
+    set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
+    player_app_set_record_next(app, index, true);
+    assert(player_app_launch_game(app, index));
+    assert(player_app_recording_state(app, index) == PLAYER_RECORDING_RUNNING);
+    /* The child writes its recording, then the report, and then waits to be stopped. */
+    for (int tries = 0; tries < 1000 && !nk_platform_file_exists(report); tries++) {
+#if defined(_WIN32)
+        Sleep(10);
+#else
+        const struct timespec delay = {0, 10000000L};
+        (void)nanosleep(&delay, NULL);
+#endif
+    }
+    assert(nk_platform_file_exists(report));
+    if (how == 0) {
+        player_app_stop_game(app);
+    } else if (how == 1) {
+        app->stalled_game_notice_visible = true;
+        player_app_stop_stalled_game(app);
+    } else {
+        app->launch_time_ms = 1000;
+        app->child_boot_event_seen = false;
+        char events[NK_MAX_PATH];
+        snprintf(events, sizeof(events), "%s", app->boot_event_file_path);
+        app->boot_event_file_path[0] = '\0';   /* nothing to read a boot event from */
+        assert(player_app_monitor_game_session(app, 1000u + PLAYER_GAME_START_TIMEOUT_MS));
+        assert(strcmp(app->last_error.error_code, "RUNTIME_START_TIMEOUT") == 0);
+        (void)nk_remove_utf8(events);
+    }
+    set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
+    assert(!app->is_game_running);
+    assert(player_app_recording_state(app, index) == PLAYER_RECORDING_CUT_SHORT);
+}
+
 /* Session recording (#4969): off by default, one start and then off again, and the page's answer
-   for a whole recording, one cut short and one that was never made. */
-static void check_session_recording(PlayerApp *app, int index, int other) {
+   for a whole recording, one cut short and one that was never made. `self` is the package's
+   program, and `source` its source media record. */
+static void check_session_recording(PlayerApp *app, int index, int other, const char *root, const char *self,
+                                    const char *source) {
     bool had_code;
     char *old_code = capture_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", &had_code);
     char logs[NK_MAX_PATH], first[NK_MAX_PATH], text[512];
@@ -32643,6 +32686,18 @@ static void check_session_recording(PlayerApp *app, int index, int other) {
     assert(app->settings.cheats && app->settings.online_play);
     app->settings = settings;
     assert(player_app_recording_state(app, index) == PLAYER_RECORDING_WHOLE);
+
+    /* The same with Local play on, which reaches the launch as online play. */
+    player_app_set_record_next(app, index, true);
+    app->settings.online_play = false;
+    app->settings.local_play = true;
+    snprintf(app->settings.local_play_address, sizeof(app->settings.local_play_address), "192.168.1.20");
+    snprintf(app->settings.local_play_consent, sizeof(app->settings.local_play_consent), "192.168.1.20");
+    assert(player_app_local_play_consented(&app->settings));
+    recording_test_session(app, index, "0");
+    assert(app->settings.local_play);
+    app->settings = settings;
+    assert(player_app_recording_state(app, index) == PLAYER_RECORDING_WHOLE);
     assert(player_app_recording_state(app, other) == PLAYER_RECORDING_NONE);
     snprintf(first, sizeof(first), "%s", app->recording_path);
     assert(strncmp(first, logs, strlen(logs)) == 0 && strstr(first, "recordings") != NULL);
@@ -32664,6 +32719,8 @@ static void check_session_recording(PlayerApp *app, int index, int other) {
     assert(player_app_recording_state(app, index) == PLAYER_RECORDING_CUT_SHORT && app->recording_bytes > 0u);
     assert(dev_log_contains(app, ".nkrec: cut short, "));
 
+    for (int how = 0; how < 3; how++) recording_test_stopped_session(app, index, how);
+
     /* A folder that cannot be used: the game does not start, the switch stays on, and turning it
        off plays without a recording. */
     char folder[NK_MAX_PATH], aside[NK_MAX_PATH];
@@ -32680,17 +32737,19 @@ static void check_session_recording(PlayerApp *app, int index, int other) {
     assert(nk_remove_utf8(folder) == 0 && rename(aside, folder) == 0);
 
     /* A package from before session recording: the same, with the way out in words. */
-    PlayerLaunchWork *work = (PlayerLaunchWork *)malloc(sizeof(*work));
-    assert(work != NULL);
+    const GameRecord *game = &app->games[index];
+    write_runtime_package_fixture_with_source_media(
+        root, game->disc_id, game->title_id, SR_CPUSTATE_ABI_VERSION, "synthetic-allegrex-v1.exe",
+        FIXTURE_SHA256, NULL, source);
     player_app_set_record_next(app, index, true);
-    assert(player_app_launch_begin(app, index, work) && work->record_path[0]);
-    work->failed_step = PLAYER_LAUNCH_STEP_RECORDING;
-    assert(!player_app_launch_finish(app, work));
+    assert(!player_app_launch_game(app, index) && !app->is_game_running);
     assert(strcmp(app->last_error.error_code, "RECORDING_NEEDS_REBUILD") == 0);
     assert(strstr(app->last_error.message, "Rebuild it on the game's page.") != NULL);
     assert(player_app_record_next(app, index));
     player_app_set_record_next(app, index, false);
-    free(work);
+    write_runtime_package_fixture_with_source_media(
+        root, game->disc_id, game->title_id, SR_CPUSTATE_ABI_VERSION, "synthetic-allegrex-v1.exe",
+        FIXTURE_SHA256, self, source);
 
     restore_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", old_code, had_code);
     free(old_code);
@@ -32873,7 +32932,7 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
         puts("AUTO_SAVE_BACKUP shared stick: a refused layout record fails visibly PASS");
     }
 
-    check_session_recording(app, index, 1);
+    check_session_recording(app, index, 1, scratch, self, source);
 
     restore_environment_value("SR_MEMSTICK", old_memstick_env, had_memstick_env);
     restore_environment_value("NK_REPEAT_LAUNCH_REPORT_FILE", old_report_env, had_report_env);

@@ -1031,7 +1031,8 @@ static void test_checkpoint_stream(void) {
  * dialogs asks the game window for six dialogs as hle_utility.c does (dialog_frame); nowindow
  * is a host that has no window for them. date=<tick> starts the guest's calendar at that host
  * date; quit=<frame> is the person asking to quit before that frame's VBLANK; filemax=<bytes>
- * is a disk that takes no more of the recording than that (POSIX).
+ * is a disk that takes no more of the recording than that (POSIX); fulldisk=<frame> is one that
+ * is full from that frame's VBLANK on and took a part of the next line (Windows).
  * At a normal end it prints CHILD_FINAL with the machine's state and the live keyboard calls. */
 
 #define RR_SCRATCH (DATA_BASE + 0x3000u)
@@ -1053,9 +1054,10 @@ typedef struct {
     unsigned date;
     int quit;
     unsigned file_max;
+    int full_disk;
 } ChildOptions;
 
-static ChildOptions g_child = {24u, -1, -1, 0, 0, "HELLO", 1u, -1, -1, -1, -1, -1, 0, 0, 0u, -1, 0u};
+static ChildOptions g_child = {24u, -1, -1, 0, 0, "HELLO", 1u, -1, -1, -1, -1, -1, 0, 0, 0u, -1, 0u, -1};
 
 /* "--rr-child" alone, or followed by ":" and comma-separated options. Returns 0 on a bad one. */
 static int parse_child_options(const char *arg) {
@@ -1083,6 +1085,7 @@ static int parse_child_options(const char *arg) {
         else if (strncmp(opt, "date=", 5) == 0) g_child.date = (unsigned)atoi(opt + 5);
         else if (strncmp(opt, "quit=", 5) == 0) g_child.quit = atoi(opt + 5);
         else if (strncmp(opt, "filemax=", 8) == 0) g_child.file_max = (unsigned)atoi(opt + 8);
+        else if (strncmp(opt, "fulldisk=", 9) == 0) g_child.full_disk = atoi(opt + 9);
         else if (strcmp(opt, "extra") == 0) g_child.osk_extra = 1;
         else if (strcmp(opt, "osk-unavailable") == 0) g_child.osk_unavailable = 1;
         else if (strncmp(opt, "pad=", 4) == 0) g_child.pad_seed = (unsigned)atoi(opt + 4);
@@ -1193,6 +1196,26 @@ static void dialog_frame(void) {
     MEM_W32(STATE_ADDR + 4u, x);
 }
 
+#ifdef _WIN32
+/* Windows has no limit on a file's size to set. A second handle leaves what a filling disk took of
+ * the next line at the end of the recording, and locks the file from the recorder's end on, so
+ * the recorder's next write fails. The handle stays open for the rest of the run. */
+static int fill_disk(void) {
+    static const char part[] = "NKPAD v=1 first=";
+    const HANDLE file = CreateFileA(getenv("SR_RECORD"), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    LARGE_INTEGER end;
+    OVERLAPPED at = {0};
+    DWORD wrote = 0;
+    if (file == INVALID_HANDLE_VALUE || !GetFileSizeEx(file, &end)) return 0;
+    at.Offset = end.LowPart;
+    at.OffsetHigh = (DWORD)end.HighPart;
+    return LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1u << 20, 0, &at) &&
+           SetFilePointerEx(file, end, NULL, FILE_BEGIN) &&
+           WriteFile(file, part, (DWORD)(sizeof part - 1u), &wrote, NULL) && wrote == sizeof part - 1u;
+}
+#endif
+
 static unsigned long this_pid(void) {
 #ifdef _WIN32
     return (unsigned long)GetCurrentProcessId();
@@ -1260,6 +1283,9 @@ static int rr_child(void) {
          * every Memory Stick, savedata and registry write passes (replay_checkpoint.h). */
         if ((int)f == g_child.user_write) sr_savestate_user_write("test-write");
         if ((int)f == g_child.user_write2) sr_savestate_user_write("test-write-2");
+#ifdef _WIN32
+        if ((int)f == g_child.full_disk && !fill_disk()) return 92;
+#endif
         if ((int)f != g_child.no_vblank) sr_replay_checkpoint_vblank(f);
         if ((int)f == hard_exit) {
             fflush(stderr);
@@ -1907,7 +1933,6 @@ static void test_played_recording(void) {
     CHECK(st == 1 && strstr(log, "SR_RECORD_PLAYED: invalid value") != NULL, "played=yes: exit %d: %.300s", st, log);
     free(log);
 
-#ifndef _WIN32
     /* A disk with no room for the third checkpoint: one line says so, the game plays on to the
      * same end, and what the file holds is whole lines that replay to the last checkpoint. */
     {
@@ -1915,6 +1940,9 @@ static void test_played_recording(void) {
         log = rr_run(&st);
         final_state(log, want, sizeof want);
         free(log);
+#ifdef _WIN32
+        const char *const room = "fulldisk=8";
+#else
         rr_env(RR_REC, "");
         log = rr_run(&st);
         free(log);
@@ -1925,6 +1953,7 @@ static void test_played_recording(void) {
         char room[32];
         snprintf(room, sizeof room, "filemax=%u", (unsigned)(third ? third - rec + 100 : 100));
         free(rec);
+#endif
         rr_env(RR_REC, "");
         rr_opt(room);
         log = rr_run(&st);
@@ -1944,7 +1973,6 @@ static void test_played_recording(void) {
               "replay of the stopped recording: exit %d: %.300s", st, log);
         free(log);
     }
-#endif
     rr_env("", "");
 }
 
@@ -2366,6 +2394,32 @@ static void test_save_load(void) {
         FILE *left = fopen(SS_FILE, "rb");
         CHECK(left == NULL, "a refused save wrote %s", SS_FILE);
         if (left) fclose(left);
+    }
+
+    /* So is a save while a dialog is open in the window: its answer is not in the recording yet, so
+     * the state could never load. One saved after the dialogs loads and is served their answers. */
+    {
+        char with_dialogs[160];
+        rr_env("", "");
+        set_env("SR_SAVESTATE_DIR", SS_DIR);
+        set_env("SR_SAVESTATE_AT", "12,20");
+        rr_opt("dialogs");
+        log = rr_run(&st);
+        final_state(log, with_dialogs, sizeof with_dialogs);
+        CHECK(st == 0 && strstr(log, "SAVESTATE_REFUSED reason=not-quiet frame=12 detail=a dialog is open\n") != NULL &&
+                  strstr(log, "SAVESTATE_SAVED frame=12 ") == NULL && strstr(log, "SAVESTATE_SAVED frame=20 ") != NULL,
+              "save with a dialog open: exit %d: %.400s", st, log);
+        free(log);
+        rr_env("", "");
+        set_env("SR_LOADSTATE", SS_FILE);
+        rr_opt("dialogs");
+        rr_opt("nowindow");
+        log = rr_run(&st);
+        final_state(log, got, sizeof got);
+        CHECK(st == 0 && strstr(log, "LOADSTATE_COMPLETE frame=20 ") != NULL && strcmp(got, with_dialogs) == 0,
+              "load of a state saved after dialogs: exit %d: %.400s", st, log);
+        free(log);
+        (void)remove(SS_FILE);
     }
 
     /* A folder that is not there: io-error, named, and the run goes on. */

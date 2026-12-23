@@ -190,6 +190,10 @@ bool player_ui_host_is_pc(NkHostKind host) {
     return host != NK_HOST_ANDROID;
 }
 
+bool player_ui_host_offers_recording(NkHostKind host, const char *disc_id) {
+    return player_ui_host_is_pc(host) && disc_id != NULL && disc_id[0] != '\0';
+}
+
 /* One edge in output pixels: a window-point edge times pixel / window, rounded up for a
    leading edge and down for a trailing one, then kept inside [0, pixel]. */
 static int player_ui_safe_edge(int point, int window, int pixel, bool leading) {

@@ -1897,8 +1897,8 @@ $env:SR_LOADSTATE = "<your private states folder>\<disc ID>.nkstate"
   segment of a state file, written whole or not at all. stderr says
   `SAVESTATE_SAVED frame=<f> bytes=<n> path=<file>`, or `SAVESTATE_REFUSED reason=<name> frame=<f>
   detail=<why>` and the game goes on with nothing written: `not-quiet` (a state is still loading,
-  or the on-screen keyboard is open), `too-many-threads`, `out-of-memory`, `io-error`. One file per
-  disc (`NODISC` without `SR_DISC_ID`); a new save replaces it.
+  or the on-screen keyboard or a dialog in the game window is open), `too-many-threads`, `out-of-memory`,
+  `io-error`. One file per disc (`NODISC` without `SR_DISC_ID`); a new save replaces it.
 - **Loading.** `SR_LOADSTATE=<file>` starts a fresh run from the state. The file's header and hashes
   are checked first: another executable, runtime build, `CpuState` ABI, disc or clock, or any
   changed byte, is `LOADSTATE_REFUSED reason=<name>` and exit 1, with nothing replayed. Then the run

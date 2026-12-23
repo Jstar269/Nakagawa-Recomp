@@ -1362,6 +1362,10 @@ static void ss_save(uint32_t vcount) {
         ss_refused("not-quiet", vcount, "the on-screen keyboard is open");
         return;
     }
+    if (s_dlg_shown) {
+        ss_refused("not-quiet", vcount, "a dialog is open");
+        return;
+    }
     if (s_ss_wrote) {
         snprintf(detail, sizeof detail,
                  "the game wrote the Memory Stick or a user file (%s) at frame %" PRIu32 "; a load would "

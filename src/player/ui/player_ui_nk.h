@@ -2213,6 +2213,10 @@ void player_ui_apply_display(NkUi *ui, NkUiViewport *viewport, const PlayerUiDis
    images. Android is a phone, tablet, headset or handheld, whose window takes none. */
 bool player_ui_host_is_pc(NkHostKind host);
 
+/* The title page's Session recording card (#4969): only a PC keeps the file where the player can
+   reach it, and the file is named for the game's disc ID. */
+bool player_ui_host_offers_recording(NkHostKind host, const char *disc_id);
+
 /* Where the launcher draws its UI, in output pixels (x0, y0 inclusive; x1, y1 exclusive):
    the window's safe area (SDL_GetWindowSafeArea, in window points; edges x0 y0 x1 y1),
    scaled from the window's size to the output's and rounded inward, so no control sits

@@ -482,7 +482,7 @@ static int present_slot_due(void) {
  * (#2146, #4969, replay_checkpoint.h). Those two wait at each VBLANK while live (sched.c); the
  * replay that loads a state does not wait. Either way gui_present adds no sleep of its own, and a
  * busy display may skip a frame rather than hold the run back. */
-#ifndef SR_GUI_PRESENT_SELFTEST
+#if !defined(SR_GUI_PRESENT_SELFTEST) || defined(SR_SDL3VK)
 static int gui_host_paced(void) {
     extern int sched_vbl_paced(void);
     return sched_vbl_paced() || sr_savestate_mode() || sr_replay_played();
@@ -4719,6 +4719,11 @@ SrPauseVerdict sched_pause_request(SrPauseSource source) {
     return (SrPauseVerdict)0;
 }
 int sr_exit_request_stop_due(void) { s_stub_stop_due_calls++; return 0; }
+/* Who paces the run (gui_host_paced): the scheduler, a save-state run, a played recording. */
+static int s_stub_paced_by[3];
+int sched_vbl_paced(void) { return s_stub_paced_by[0]; }
+int sr_savestate_mode(void) { return s_stub_paced_by[1]; }
+int sr_replay_played(void) { return s_stub_paced_by[2]; }
 int sr_capture_is_armed(void) { return 0; }
 
 static void selftest_auto_load_host_poll_veto(void) {
@@ -6357,6 +6362,18 @@ static void selftest_screen_keyboard_enter_finishes(void) {
 }
 #endif
 
+#ifdef SR_SDL3VK
+/* gui_present adds its own wait only to a run nothing else paces. */
+static void selftest_host_paced(void) {
+    assert(!gui_host_paced());
+    for (size_t i = 0; i < sizeof(s_stub_paced_by) / sizeof(s_stub_paced_by[0]); i++) {
+        s_stub_paced_by[i] = 1;
+        assert(gui_host_paced());
+        s_stub_paced_by[i] = 0;
+    }
+}
+#endif
+
 static void selftest_dialog_host_wiring(void) {
     static const char *const automation[] = { "SR_PADSCRIPT", "SR_PAD", "SR_EXIT_AT_VBLANK",
                                               "SR_PAUSE_SCRIPT", "SR_RECORD", "SR_REPLAY" };
@@ -7008,6 +7025,7 @@ int main(int argc, char **argv) {
     selftest_pause_display_rows();
 #ifdef SR_SDL3VK
     selftest_pause_notice_layout_and_paint(argv[0]);
+    selftest_host_paced();
 #endif
 
     selftest_jittered_scanout_flips_are_all_presented();

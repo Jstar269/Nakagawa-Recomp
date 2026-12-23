@@ -11983,7 +11983,7 @@ class NativePlayerUiTests(unittest.TestCase):
     # enabled. Down lands on whichever of the two lies nearest the button above
     # (the ENHANCEMENTS card's Play mode label is wide enough to lead to either),
     # so Left settles on Report a problem and Right ends on Remove.
-    DOWN_TO_REMOVE = (("KEY_DOWN", "WAIT_MS=80") * 6 +
+    DOWN_TO_REMOVE = (("KEY_DOWN", "WAIT_MS=80") * 7 +
                       ("KEY_LEFT", "WAIT_MS=80", "KEY_RIGHT", "WAIT_MS=80"))
 
     def remove_run(self, events: tuple[str, ...],
