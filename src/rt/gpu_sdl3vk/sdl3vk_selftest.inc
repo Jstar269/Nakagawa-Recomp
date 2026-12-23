@@ -3920,6 +3920,24 @@ static int surface_test_push(Uint32 type) {
     return SDL_PushEvent(&ev) ? 1 : 0;
 }
 
+/* What the platform does while a start waits for its surface (s_start_surface_fn). */
+enum { START_BACK, START_BLINK, START_QUIT };
+static int s_start_plan, s_start_turns;
+static void start_test_surface(int turn) {
+    if (!turn) {
+        if (s_start_plan == START_BLINK) {
+            (void)surface_test_push(SDL_EVENT_WILL_ENTER_BACKGROUND);
+            (void)surface_test_push(SDL_EVENT_DID_ENTER_FOREGROUND);
+        }
+        return;
+    }
+    s_start_turns++;
+    if (s_start_plan == START_BACK && s_start_turns == 3) s_no_window_surface_fault = 0;
+    /* Pushed after the turn's own pump, so SDL hands it out at the next turn's poll. */
+    if (s_start_plan == START_QUIT && s_start_turns == 2) (void)surface_test_push(SDL_EVENT_QUIT);
+    if (s_start_turns > 20) s_no_window_surface_fault = 0;   /* a wait that never ends fails */
+}
+
 /* #5089: stand-ins for the platform window SDL holds (the ANativeWindow on Android), which can
  * change at any read. Each surface is really made from the selftest's own SDL window; these
  * pointers are only compared. A read returns `first` for the first `switch_at` reads after
@@ -4153,6 +4171,50 @@ static int sdl3vk_surface_selftest(void) {
                             "surfaces replaced %llu (want 0), %d validation error(s), %d "
                             "object(s) alive after shutdown\n", neg[i].name, warm, reached, got,
                     terminal, reported, lines, next, (unsigned long long)surfaces, verrors, live);
+            ok = 0;
+        }
+        cases++;
+    }
+
+    /* (c2) The start (#5500): the platform takes the window's surface away while sdl3vk_init opens
+     * the window. The start waits for it and opens; a quit ends the wait; a failure with the
+     * window there stops at once. */
+    static const struct {
+        const char *name;
+        int swap_fault, create_fault, absent, plan;
+        int want_init, want_closed, want_turns;
+    } starts[] = {
+        { "start with no surface, back after three turns",  SWAP_LOST_NONE, 1, 1, START_BACK, 1, 0, 3 },
+        { "start, away and back in one poll",               SWAP_LOST_NONE, 1, 0, START_BLINK, 1, 0, 0 },
+        { "start, surface gone as the swapchain is made",   SWAP_LOST_CAPS_WINDOW_GONE, 0, 0, START_BACK, 1, 0, 3 },
+        { "start with no surface, closed while it waits",   SWAP_LOST_NONE, 1, 1, START_QUIT, 0, 1, 3 },
+        { "start, surface cannot be made",                  SWAP_LOST_NONE, 1, 0, START_BACK, 0, 0, 0 },
+        { "start, surface lost with the window there",      SWAP_LOST_CAPS, 0, 0, START_BACK, 0, 0, 0 },
+    };
+    for (size_t i = 0; ok && i < sizeof starts / sizeof starts[0]; i++) {
+        s_swap_surface_lost_fault = starts[i].swap_fault;
+        s_surface_create_fault = starts[i].create_fault;
+        s_no_window_surface_fault = starts[i].absent;
+        s_start_plan = starts[i].plan;
+        s_start_turns = 0;
+        s_start_surface_fn = start_test_surface;
+        const int init = sdl3vk_init("Nakagawa GPU surface selftest");
+        s_start_surface_fn = NULL;
+        const int closed = sdl3vk_start_closed();
+        const int shown = init && surface_test_warm(px);
+        SrAwayPeriod held;
+        const unsigned away = init ? sdl3vk_take_away_periods(&held, 1u) : 0u;
+        const int verrors = sdl3vk_validation_error_count();
+        sdl3vk_shutdown();
+        const int live = lifecycle_live_objects();
+        if (init != starts[i].want_init || closed != starts[i].want_closed ||
+            s_start_turns != starts[i].want_turns || shown != starts[i].want_init || away != 0u ||
+            verrors != 0 || live != 0) {
+            fprintf(stderr, "surface: '%s': init=%d (want %d) closed=%d (want %d) turns waited %d "
+                            "(want %d) shown=%d away periods %u (want 0), %d validation error(s), "
+                            "%d object(s) alive after shutdown\n", starts[i].name, init,
+                    starts[i].want_init, closed, starts[i].want_closed, s_start_turns,
+                    starts[i].want_turns, shown, away, verrors, live);
             ok = 0;
         }
         cases++;

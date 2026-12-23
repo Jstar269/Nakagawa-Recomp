@@ -247,6 +247,7 @@ static uint64_t s_present_busy_surface = 0;  /* the window had no surface (Andro
  * stay 0 unless a surface is lost. */
 static int      s_surface_lost = 0;
 static int      s_app_background = 0;
+static unsigned s_background_seen = 0;   /* times the app went to the background */
 /* Only the scheduler knows which part of each period a held pump covers. Keep the
  * endpoints of every pair until taken, including both sides of every foreground gap. */
 static SrAwayPeriod *s_away_periods;
@@ -628,6 +629,9 @@ static int s_swap_extent_zero_fault = 0;
 static int      s_no_window_surface_fault = 0;
 static int      s_surface_create_fault = 0;
 static int      s_surface_support_fault = 0;
+/* The start's wait for a window surface (#5500): called with 0 as s_surface_create_fault fails a
+ * creation, and with 1 at each turn of the wait. */
+static void   (*s_start_surface_fn)(int turn) = NULL;
 static uint64_t s_surface_gen = 0;
 /* One-shot: the next swapchain creation finds the surface lost at its capabilities query
  * (SWAP_LOST_CAPS) or at vkCreateSwapchainKHR (SWAP_LOST_CREATE), which is not made.
@@ -1177,6 +1181,12 @@ static void *surface_native_window(void) {
  * SDL_Vulkan_CreateSurface, so it is the window read both before and after the call; when the two
  * reads differ, the window the surface was made from is not known and none is recorded. */
 static bool create_window_surface(VkSurfaceKHR *out) {
+    if (s_surface_create_fault) {
+        s_surface_create_fault = 0;
+        s_surf_window = NULL;
+        if (s_start_surface_fn) s_start_surface_fn(0);
+        return SDL_SetError("surface creation failed (selftest fault)");
+    }
     void *const before = surface_native_window();
     const bool created = SDL_Vulkan_CreateSurface(s_win, s_inst, NULL, out);
     void *const after = surface_native_window();
@@ -1234,14 +1244,7 @@ static int replace_surface(void) {
     }
     s_surf_window = NULL;
     VkSurfaceKHR made = VK_NULL_HANDLE;
-    bool created;
-    if (s_surface_create_fault) {
-        s_surface_create_fault = 0;
-        created = SDL_SetError("surface creation failed (selftest fault)");
-    } else {
-        created = create_window_surface(&made);
-    }
-    if (!created) {
+    if (!create_window_surface(&made)) {
         if (window_surface_gone()) return 0;   /* gone again before it could be made */
         terminal_line("sdl3vk: the window's surface was lost and a new one could not be made: %s; "
                       "the renderer is terminal\n", SDL_GetError());
@@ -1961,7 +1964,68 @@ static void sdl3vk_set_app_identity(void) {
         fprintf(stderr, "sdl3vk: SDL app metadata could not be set: %s\n", SDL_GetError());
 }
 
+/* The window needs the app in front to open: Android takes its surface away when something covers
+ * the app (the lock screen, Home), also in the middle of sdl3vk_init (#5500). Set when the player
+ * closed the game while the start waited; kept and cleared as s_display_unsupported is. */
+static int s_start_closed = 0;
+static void poll_input(int *quit);
+
+int sdl3vk_start_closed(void) { return s_start_closed; }
+
+/* After a step of sdl3vk_init that needs the window failed: 1 when the platform had taken the
+ * window's surface away and it is back, so the step can be tried again; 0 when the failure is a
+ * real one or the player closed the game. `seen` is s_background_seen as the caller last knew it:
+ * SDL's pump blocks while an Android app is away, so one poll can bring both the leaving and the
+ * return, and the surface is there again when it ends. SDL_GetError() is the failed step's still. */
+static int start_surface_returned(unsigned *seen) {
+    char error[256];
+    snprintf(error, sizeof error, "%s", SDL_GetError());
+    int quit = 0;
+    poll_input(&quit);
+    const int away = s_background_seen != *seen || (s_win && window_surface_absent());
+    if (away) fprintf(stderr, "sdl3vk: the app is not in front, so its window has no surface; the "
+                              "start waits until it is back\n");
+    while (away && !quit && (s_app_background || (s_win && window_surface_absent()))) {
+        (void)SDL_WaitEventTimeout(NULL, 50);
+        if (s_start_surface_fn) s_start_surface_fn(1);
+        poll_input(&quit);
+    }
+    *seen = s_background_seen;
+    /* The game has not begun, so there is no clock to hold for the time away. */
+    s_away_period_n = s_away_period_next = 0;
+    if (quit) s_start_closed = 1;
+    (void)SDL_SetError("%s", error);
+    return away && !quit;
+}
+
+static SDL_Window *create_start_window(const char *title) {
+    unsigned seen = s_background_seen;
+    SDL_Window *win;
+    while (!(win = sdl3vk_create_window(title)) && start_surface_returned(&seen)) {}
+    return win;
+}
+
+static bool create_start_surface(void) {
+    unsigned seen = s_background_seen;
+    bool made;
+    while (!(made = create_window_surface(&s_surf)) && start_surface_returned(&seen)) {}
+    if (made) s_surface_lost = 0;   /* the background marked the one before it */
+    return made;
+}
+
+static bool create_start_swapchain(void) {
+    unsigned seen = s_background_seen;
+    int made = create_swapchain();
+    while (!made && !s_renderer_terminal && start_surface_returned(&seen)) {
+        s_surface_lost = 1;
+        s_surface_proven = 1;
+        made = surface_ready() > 0;
+    }
+    return made != 0;
+}
+
 int sdl3vk_init(const char *title) {
+    s_start_closed = 0;
     s_init_steps = 0;
     s_init_found_device = 0;
     s_display_unsupported = 0;   /* this init's own surface decides them (#4545) */
@@ -1980,7 +2044,7 @@ int sdl3vk_init(const char *title) {
      * a window nobody sees, for headless routes. It is never raised or put in front. */
     const char *hidden_env = getenv("SR_WINDOW_HIDDEN");
     s_window_hidden = hidden_env && hidden_env[0] && strcmp(hidden_env, "0") != 0;
-    INIT_OK((s_win = sdl3vk_create_window(title)) != NULL,
+    INIT_OK((s_win = create_start_window(title)) != NULL,
             "sdl3vk: SDL_CreateWindow failed: %s\n", SDL_GetError());
     sdl3vk_apply_window_mode();
 
@@ -2052,7 +2116,7 @@ int sdl3vk_init(const char *title) {
                 "sdl3vk: could not create the validation messenger\n");
     }
 
-    INIT_OK(create_window_surface(&s_surf),
+    INIT_OK(create_start_surface(),
             "sdl3vk: SDL_Vulkan_CreateSurface failed: %s\n", SDL_GetError());
 
     /* Physical device: among the first 16 the instance lists, those with a graphics queue that
@@ -2328,7 +2392,7 @@ int sdl3vk_init(const char *title) {
     }
 
     s_swapchain_in_init = 1;
-    INIT_OK(create_swapchain(), "sdl3vk: no swapchain for the new window\n");
+    INIT_OK(create_start_swapchain(), "sdl3vk: no swapchain for the new window\n");
     s_swapchain_in_init = 0;
 
     /* The launcher always says, so a run it starts is a developer run only when its setting
@@ -3158,6 +3222,7 @@ static void poll_input_on_this_stack(void *arg) {
             s_keyboard.width = 0;
             nk_touch_controls_init(&s_touch);
             if (!s_app_background) {
+                s_background_seen++;
                 pause_request_latch(SDL3VK_PAUSE_REQUEST_BACKGROUND);
                 if (!s_claim_sink) nk_input_gate_claim(&s_gate);
                 s_mouse_held = 0;

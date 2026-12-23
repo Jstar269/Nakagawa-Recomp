@@ -2406,6 +2406,9 @@ static void gui_window_unavailable_stop(void) {
 }
 
 int gui_window_refused(void) { return s_window_refused; }
+#if defined(SR_SDL3VK) && defined(SR_GUI_INPUT_PATH)
+static void gui_quit_request(void);
+#endif
 #endif /* !SR_GUI_DIALOG_RENDER_SELFTEST */
 
 /* The HLE dialog renderer's fixture links this file with the HLE selftest, which keeps its own. */
@@ -2610,6 +2613,12 @@ void gui_init(const char *title) {
                                                    sr_gui_raise_sdl_window,
                                                    "vulkan");
                 sr_gui_boot_event("BOOT_EVENT phase=window_ready backend=vulkan");
+                return;
+            }
+            if (sdl3vk_start_closed()) {
+                /* The player closed the game while its window waited for the app to come back to
+                 * the front (#5500): a quit, not a window that could not open. */
+                gui_quit_request();
                 return;
             }
             if (sdl3vk_display_unsupported() || sdl3vk_display_unsettled()) {
@@ -4953,6 +4962,7 @@ int sdl3vk_display_unsupported(void) { return s_stub_display_unsupported; }
 /* A terminal renderer whose display's format list would not hold still (#4545). */
 static int s_stub_display_unsettled;
 int sdl3vk_display_unsettled(void) { return s_stub_display_unsettled; }
+int sdl3vk_start_closed(void) { return 0; }
 
 void ace_smooth_size(const AceBetween *s, int *w, int *h) {
     (void)s;
