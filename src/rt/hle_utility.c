@@ -843,12 +843,13 @@ static void netconf_group_text(uint32_t addr, char out[9]) {
 /* The first Update of a netconf dialog (outside dialog_lock). Returns 1 when an ad hoc action
  * runs on the online tier and later Updates follow it (*action and *group set), 0 when the dialog
  * finishes with *result. Nakagawa has no infrastructure network (docs/ONLINE_FEATURES.md, "Never"),
- * so an access point action never connects; an ad hoc action connects only while Online play is
- * on, through the ad hoc control library the game started (hle_net_netconf_adhoc_step). Every
- * refusal is named on stderr and finishes the dialog the way a person backing out of it does,
- * CANCEL, never 0, which a caller reads as a connection that was made. A PSP with no access point
- * kept the dialog RUNNING until the person acted (PSP-HLE-UTILITY-DIALOG-001 captures, not
- * acceptance-eligible); the result it then writes is UNMEASURED. */
+ * so an access point action never connects; an ad hoc action connects only while Online play or
+ * Local play is on, through the ad hoc control library the game started
+ * (hle_net_netconf_adhoc_step). Every refusal is named on stderr and finishes the dialog the way a
+ * person backing out of it does, CANCEL, never 0, which a caller reads as a connection that was
+ * made. A PSP with no access point kept the dialog RUNNING until the person acted
+ * (PSP-HLE-UTILITY-DIALOG-001 captures, not acceptance-eligible); the result it then writes is
+ * UNMEASURED. */
 static int netconf_begin(uint32_t param, uint32_t *result, int *action_out, uint32_t *group_out) {
     const uint32_t action = MEM_R32(param + NETCONF_ACTION_OFFSET);
     const uint32_t adhoc = MEM_R32(param + NETCONF_ADHOC_OFFSET);
@@ -867,9 +868,9 @@ static int netconf_begin(uint32_t param, uint32_t *result, int *action_out, uint
     char group[9];
     netconf_group_text(readable ? adhoc : 0u, group);
     if (!hle_net_online_play()) {
-        fprintf(stderr, "sceUtilityNetconf: ad hoc %s of group \"%s\" refused: Online play is off; "
-                "the dialog finishes CANCELLED (result %u, UNMEASURED)\n", what, group,
-                (unsigned)*result);
+        fprintf(stderr, "sceUtilityNetconf: ad hoc %s of group \"%s\" refused: "
+                "Online play and Local play are both off; the dialog finishes CANCELLED "
+                "(result %u, UNMEASURED)\n", what, group, (unsigned)*result);
         return 0;
     }
     if (!readable) {

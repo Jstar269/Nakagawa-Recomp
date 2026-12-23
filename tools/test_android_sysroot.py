@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import io
 import json
 import os
 import re
@@ -225,6 +226,44 @@ class SysrootTests(_SyntheticBionic):
                     _IsolatedFixture.tearDownClass()
 
 
+class CommandLineTests(unittest.TestCase):
+    def test_cli_rejects_pre_marshmallow_api_before_reading_inputs(self) -> None:
+        for api in ("21", "22"):
+            with (
+                self.subTest(api=api),
+                patch("sys.stderr", new_callable=io.StringIO) as stderr,
+                patch.object(sysroot, "read_bionic") as read_bionic,
+            ):
+                with self.assertRaises(SystemExit) as raised:
+                    sysroot.main(["--api", api, "--bionic", "bionic", "--extra", "extra",
+                                  "--clang", "clang", "--out", "sysroot.tar"])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("requires API 23 or newer", stderr.getvalue())
+                self.assertIn("removed the pre-23 availability annotations and CRT guards", stderr.getvalue())
+                read_bionic.assert_not_called()
+
+    def test_cli_accepts_api_23_and_writes_sysroot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "sysroot.tar"
+            lib = "usr/lib/aarch64-linux-android/23/libc.so"
+            with (
+                patch.object(sysroot, "read_bionic", return_value=FILES),
+                patch.object(sysroot, "read_extra", return_value=EXTRA),
+                patch.object(sysroot, "build_objects", return_value={lib: sysroot.Entry(b"stub")}) as build,
+                patch("sys.stdout", new_callable=io.StringIO),
+            ):
+                self.assertEqual(
+                    sysroot.main(
+                        ["--api", "23", "--bionic", "bionic", "--extra", "extra", "--clang", "clang", "--out", str(out)]
+                    ),
+                    0,
+                )
+                build.assert_called_once()
+                self.assertEqual(build.call_args.args[3], 23)
+            with tarfile.open(out) as archive:
+                self.assertIn(lib, archive.getnames())
+
+
 class ExtraInputTests(unittest.TestCase):
     """The pinned inputs from outside bionic."""
 
@@ -278,6 +317,8 @@ class ExtraInputTests(unittest.TestCase):
         for tree, _ in sysroot.EXTRA_HEADER_TREES:
             self.assertTrue(any(name.startswith(tree + "/") for name in names), tree)
         sources = document["sources"]
+        for name in ("system/logging", "frameworks/native", "frameworks/base"):
+            self.assertEqual(sources[name]["tag"], sysroot.BIONIC_TAG, name)
         for source in sources.values():
             self.assertRegex(source["commit"], r"^[0-9a-f]{40}$")
         for name, entry in document["files"].items():

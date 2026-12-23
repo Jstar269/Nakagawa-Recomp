@@ -403,7 +403,7 @@ The runtime executes generated guest functions and implements the host side of P
 | `hle_thread_selftest.c` | Game-input-free Windows and Linux harness that executes selected production HLE handlers through registered NIDs against a synthetic scheduler world |
 | `audio_sdl3.c` | Public-safe SDL3 host audio backend linked under `PUBLIC_SAFE=1`; fails closed with a diagnostic when no device is available. It was named `audio_unavailable.c` until 2026-11-01 but is a working backend, not a refusing stub; the lineage-sensitive `audio.c` backend was retired on 2026-10-25 and no build compiles it |
 | `iso_public.c` / `iso_dir_walk.c` / `iso_internal.h` / `iso.h` | Public-tree UMD/ISO backend linked under `PUBLIC_SAFE=1` using `nk_iso` (`iso_dir_walk.c` holds the PPSSPP-derived directory walk and physical starting-sector lookup); `iso_unavailable.c` is kept as a stub alternative; the private `iso.c` backend was retired on 2026-10-25 |
-| `pgd.c` / `pgd_api.h` | Disc PGD reader, part of every runtime build and always on: decrypts PGD-protected files of the user's own disc image in memory, on the user's device, with the per-file key the game supplies at run time. Adapted from PPSSPP ([origin](../src/core/PROVENANCE.md)). A PGD it cannot open reaches the guest as error `0x80510204` with one named line, `SEMANTIC_BOUNDARY: PGD_<cause>` (`PGD_HEADER_INVALID`, `PGD_MAC_MISMATCH`, `PGD_KEY_WRONG`, `PGD_TRUNCATED`, `PGD_CONTEXT_REQUIRED`, `PGD_SETUP_UNAVAILABLE`, `PGD_DISC_REQUIRED`, `PGD_KEY_INVALID`); no build leaves the reader out. A private backend had this file name until it was retired on 2026-10-25; the reader is a different file, and `tools/test_public_ci_wiring.py` holds the path to it |
+| `pgd.c` / `pgd_api.h` | Disc PGD reader, part of every runtime build and always on: decrypts PGD-protected files of the user's own disc image in memory, on the user's device, with the per-file key the game supplies at run time. Adapted from PPSSPP ([origin](../src/core/PROVENANCE.md)). A PGD it cannot open reaches the guest as error `0x80510204` with one named line, `SEMANTIC_BOUNDARY: PGD_<cause>` (`PGD_HEADER_INVALID`, `PGD_MAC_MISMATCH`, `PGD_KEY_WRONG`, `PGD_TRUNCATED`, `PGD_CONTEXT_REQUIRED`, `PGD_SETUP_UNAVAILABLE`, `PGD_DISC_REQUIRED`, `PGD_KEY_INVALID`). A setup that fails on a file already open as protected also drops the earlier view, so the file reads as its plain bytes from offset 0 (PPSSPP-derived), and says so once, `SEMANTIC_BOUNDARY: PGD_RESETUP_FAILED`; a block that cannot be read fails the whole read with `0x80010005`, the position unchanged, `SEMANTIC_BOUNDARY: PGD_BLOCK_READ_FAILED` once. Both are also said once on screen as a short in-game message (`gui_toast`, [#4939](https://github.com/Jstar269/nakagawa-recomp/issues/4939)). No build leaves the reader out. A private backend had this file name until it was retired on 2026-10-25; the reader is a different file, and `tools/test_public_ci_wiring.py` holds the path to it |
 | `mpeg.c` | MPEG/SAS/Atrac-related behavior derived in part from PPSSPP lineage |
 | `savedata.c` | Utility savedata mapped to host storage |
 | `pgf_public.c` | Project-authored public PGF reader linked under `PUBLIC_SAFE=1`, written from `docs/cleanroom/PGF_SPEC.md` (#349); the lineage-sensitive private backend `pgf.c` was retired on 2026-10-25 |
@@ -501,7 +501,9 @@ it (`PSP-LLSC-001`, [hardware oracle index](HARDWARE_ORACLE.md#measured-to-date-
 a second `sc` after a successful one, with no new `ll`, stores and writes 1, and an `sc` to an
 address other than the one `ll` loaded also stores and writes 1, so `sc` keeps the link and
 compares no address. `tests/native/cpu_lle_selftest.c` and `src/ref/selftest.cpp` run the probe's
-three windows against those words.
+three windows against those words. `PSP-CPU-EDGES-001` measured the events: an `sc` stores and
+writes 1 after a store to the linked word or to its neighbor since the `ll`, and stores nothing and
+writes 0 after a syscall (`sceKernelGetThreadId`) or a thread switch, 8 of 8 trials each.
 
 The MIPS32 contract clears LLbit on an exception return (ERET). On the PSP every event that can
 run other code between a thread's `ll` and its `sc` -- a thread switch, an interrupt, a callback,
@@ -1232,6 +1234,8 @@ Clock ownership:
   A second controller does not displace the first. Both callers scan at startup and
   after the selected device disconnects. Each owns its SDL handles. Switching from
   a remote to a controller releases held launcher input and does not pause the game.
+  The pause menu's prompts follow the selected device from the first frame, and a pad
+  the game left closed never leads them or counts as connected (#4981).
 
   In the SDL3/Vulkan window, `Esc`, `F1` or the controller's Guide button asks for the pause,
   and so does losing the open controller (`src/rt/gpu_sdl3vk/sdl3vk.c`, `src/rt/gui.c`). On

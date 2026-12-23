@@ -971,13 +971,12 @@ int sr_wide_module_font_root(wchar_t **out) {
         return ok;
     }
     free(configured);
-    wchar_t *module_dir = NULL, *repo_dir = NULL, *candidate = NULL;
+    /* Beside the executable, as on Windows: a build stages its fonts there (ASSET_COPY_STEP). */
+    wchar_t *module_dir = NULL, *candidate = NULL;
     int ok = sr_wide_module_dir_alloc(&module_dir) &&
-             sr_wide_parent_alloc(module_dir, &repo_dir) &&
-             sr_wide_join_alloc(repo_dir, L"font", &candidate) &&
+             sr_wide_join_alloc(module_dir, L"font", &candidate) &&
              sr_wide_extended_absolute_alloc(candidate, out);
     free(module_dir);
-    free(repo_dir);
     free(candidate);
     return ok;
 }

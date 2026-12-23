@@ -624,6 +624,7 @@ public class LauncherActivity extends SDLActivity {
         synchronized (sWaitLock) {
             sClosing = false;
         }
+        NakagawaHost.holdHandheldLandscape(this);
         NakagawaHost.prepare(this);
         File inbox = new File(getNoBackupFilesDir(), "save-import");
         mSaveInbox = inbox;
@@ -642,6 +643,11 @@ public class LauncherActivity extends SDLActivity {
         File packageInbox = getExternalFilesDir("package-import");
         NakagawaHost.setenv("NK_ANDROID_PACKAGE_INBOX",
                 packageInbox == null ? "" : packageInbox.getAbsolutePath());
+        // SDL's onCreate reports the path of the start's data as a dropped file, and the player would
+        // open it. A file comes in through the launcher's own pickers only (onActivityResult), so the
+        // data is dropped first. SDL reads it nowhere else.
+        Intent start = getIntent();
+        if (start != null) start.setData(null);
         super.onCreate(savedInstanceState);
         String unpackFailure = NakagawaHost.bundledFilesError();
         if (unpackFailure != null && !mBrokenLibraries) showBundledFilesFailure(unpackFailure);
@@ -732,6 +738,12 @@ public class LauncherActivity extends SDLActivity {
     public boolean dispatchKeyEvent(KeyEvent event) {
         if (mUnpackPanel != null && mUnpackPanel.key(event)) return true;
         return super.dispatchKeyEvent(event);
+    }
+
+    /** SDL asks for every rotation for the player's window; a handheld held one way up keeps its own. */
+    @Override
+    public void setOrientationBis(int w, int h, boolean resizable, String hint) {
+        if (!NakagawaHost.holdHandheldLandscape(this)) super.setOrientationBis(w, h, resizable, hint);
     }
 
     /** SDL's surface, without its accelerometer request on a device that has none. */

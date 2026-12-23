@@ -45,7 +45,8 @@ typedef enum {
     ACE_KEY_CULL, ACE_KEY_PEAK, ACE_KEY_GLYPHS,
     ACE_KEY_MIPS, ACE_KEY_TEXPACK,
     ACE_KEY_PAD, ACE_KEY_SHADOW,
-    ACE_KEY_TEXSCALE, ACE_KEY_SMART2D
+    ACE_KEY_TEXSCALE, ACE_KEY_SMART2D,
+    ACE_KEY_WIDESHAPE
 } AceKey;
 
 static const struct {
@@ -77,6 +78,7 @@ static const struct {
     {"shadow", ACE_KEY_SHADOW, 0, "soft"},
     {"texscale", ACE_KEY_TEXSCALE, 0, "6"},
     {"smart2d", ACE_KEY_SMART2D, 0, "on"},
+    {"wideshape", ACE_KEY_WIDESHAPE, 0, "21:9"},
 };
 
 size_t ace_longest_line(char *out, size_t cap) {
@@ -194,6 +196,15 @@ static int ace_parse_line(const char *spec, AceConfig *out, char *why, size_t wh
                 else if (strcmp(v, "fill") == 0) { c.wide = ACE_WIDE_FILL; ok = 1; }
                 if (ok && c.wide && !ACE_HAS_WIDE) {
                     why_set(why, why_cap, "wide is not part of this build"); return 0;
+                }
+                break;
+            case ACE_KEY_WIDESHAPE:
+                if (strcmp(v, "adaptive") == 0) { c.wide_shape = ACE_WIDE_SHAPE_ADAPTIVE; ok = 1; }
+                else if (strcmp(v, "16:9") == 0) { c.wide_shape = ACE_WIDE_SHAPE_16_9; ok = 1; }
+                else if (strcmp(v, "21:9") == 0) { c.wide_shape = ACE_WIDE_SHAPE_21_9; ok = 1; }
+                else if (strcmp(v, "32:9") == 0) { c.wide_shape = ACE_WIDE_SHAPE_32_9; ok = 1; }
+                if (ok && c.wide_shape && !ACE_HAS_WIDE) {
+                    why_set(why, why_cap, "wideshape is not part of this build"); return 0;
                 }
                 break;
             case ACE_KEY_SHADOW:
@@ -346,6 +357,12 @@ int ace_parse(const char *spec, AceConfig *out, char *why, size_t why_cap) {
 
 static const char *on_off(int v) { return v ? "on" : "off"; }
 static const char *wide_word(int v) { return v == ACE_WIDE_FILL ? "fill" : "off"; }
+static const char *wide_shape_word(int v) {
+    return v == ACE_WIDE_SHAPE_16_9 ? "16:9"
+         : v == ACE_WIDE_SHAPE_21_9 ? "21:9"
+         : v == ACE_WIDE_SHAPE_32_9 ? "32:9"
+                                    : "adaptive";
+}
 static const char *smooth_word(int v) {
     return v == ACE_SMOOTH_MATCH ? "match" : v == ACE_SMOOTH_X2 ? "x2" : "off";
 }
@@ -427,6 +444,14 @@ int ace_format(const AceConfig *c, char *out, size_t cap) {
     }
     if (n > 0 && (size_t)n < cap && c && c->on && c->smart2d) {
         const int m = snprintf(out + n, cap - (size_t)n, ";smart2d=on");
+        n = m < 0 ? -1 : n + m;
+    }
+    /* Picture shape for Widescreen Fill (#4966, contract 10.8): written only when a fixed shape
+       is chosen, so Adaptive keeps the line byte-identical. */
+    if (n > 0 && (size_t)n < cap && c && c->on &&
+        c->wide_shape >= ACE_WIDE_SHAPE_16_9 && c->wide_shape <= ACE_WIDE_SHAPE_32_9) {
+        const int m = snprintf(out + n, cap - (size_t)n, ";wideshape=%s",
+                               wide_shape_word(c->wide_shape));
         n = m < 0 ? -1 : n + m;
     }
     /* The same for cull, which stays last: written only when on. */
@@ -805,7 +830,7 @@ void ace_feature_unavailable(AceFeature feature, const char *reason) {
     case ACE_FEATURE_TEXT: s_eff.text = 0; break;
     case ACE_FEATURE_READOUT: s_eff.readout = 0; break;
     case ACE_FEATURE_NOTICE: s_eff.notice = 0; break;
-    case ACE_FEATURE_WIDE: s_eff.wide = 0; break;
+    case ACE_FEATURE_WIDE: s_eff.wide = 0; s_eff.wide_shape = 0; break;
     case ACE_FEATURE_SMOOTH: s_eff.smooth = 0; break;
     case ACE_FEATURE_STICK: s_eff.stick = 0; break;
     case ACE_FEATURE_MIPS: s_eff.mips = 0; break;

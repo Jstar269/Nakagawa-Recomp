@@ -670,10 +670,11 @@ int sr_cp0_mtc0(
     case SR_CP0_COUNT:
     case SR_CP0_COMPARE:
         /* Stored plainly. Spec 6.2 routes these through a virtual-time timer
-         * model, but the count rate, width, reset value, rollover and compare
-         * rule are unmeasured (spec 6.3, Count/Compare row), so there is no
-         * timer: Count does not advance and no Compare match raises an
-         * interrupt. Timer expiry is BLOCKED, not guessed. */
+         * model. The rate is measured: one count per CPU clock cycle at 222
+         * and 333 MHz (PSP-INTR-CAUSE-001, PSP-CPU-EDGES-001). The width, reset
+         * value, rollover and compare rule are not (spec 6.3, Count/Compare
+         * row), so there is no timer: Count does not advance and no Compare
+         * match raises an interrupt. Timer expiry is BLOCKED, not guessed. */
         s->cop0[rd] = value;
         break;
     case SR_CP0_PRID:

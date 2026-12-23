@@ -727,12 +727,19 @@ bool nk_ui_tile(NkUi *ui, NkUiId id, const NkUiTileSpec *spec) {
             } else {
                 (void)snprintf(meta, sizeof(meta), NK_UI_STR(SHARED_DISC_TILE_STATUS), word);
             }
-            nk_ui_text_role(ui, nk_ui_child_id(id, 8u), meta, NK_UI_TYPE_LABEL_S,
-                            spec->status_rgba != 0u ? spec->status_rgba : theme->muted);
+            NkUiTextStyle meta_style = nk_ui_type(NK_UI_TYPE_LABEL_S,
+                spec->status_rgba != 0u ? spec->status_rgba : theme->muted);
+            nk_ui_text(ui, nk_ui_child_id(id, 8u), meta, &meta_style);
             nk_ui_spacer(ui, nk_ui_child_id(id, 9u), nk_ui_grow(), nk_ui_fixed(1.0f));
             if (spec->disc_id != NULL && spec->disc_id[0] != '\0') {
-                nk_ui_text_role(ui, nk_ui_child_id(id, 10u), spec->disc_id,
-                                NK_UI_TYPE_LABEL_S, theme->muted);
+                /* An image's file name in its place (#4415) can be longer than a disc ID:
+                   it keeps to the room the status leaves. */
+                NkUiTextStyle id_style = nk_ui_type(NK_UI_TYPE_LABEL_S, theme->muted);
+                float room = spec->width - 28.0f - NK_UI_SPACE_2 -
+                             nk_ui_text_width(ui, meta, &meta_style);
+                nk_ui_text(ui, nk_ui_child_id(id, 10u),
+                           nk_ui_text_clamp(ui, spec->disc_id, &id_style,
+                                            room > 1.0f ? room : 1.0f, 1), &id_style);
             }
             nk_ui_end_container(ui);
         }

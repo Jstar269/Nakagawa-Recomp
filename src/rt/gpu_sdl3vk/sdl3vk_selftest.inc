@@ -1325,6 +1325,36 @@ int sdl3vk_pause_input_selftest(void) {
         bg.common.timestamp = 0;
     }
 
+    /* #5007: a read with room for fewer periods than are waiting keeps the rest, in order, for the
+     * next read; a read with room for more writes only the periods it reports, and the entries
+     * past them stay as they were. */
+    {
+        const uint64_t base = SDL_GetTicksNS(), ms = 1000000ull;
+        for (unsigned i = 0; i < 3u; i++) {
+            bg.type = SDL_EVENT_WILL_ENTER_BACKGROUND;
+            bg.common.timestamp = base + (2u * i + 1u) * ms;
+            PAUSE_CHECK(SDL_PushEvent(&bg), "could not queue background %u", i);
+            bg.type = SDL_EVENT_DID_ENTER_FOREGROUND;
+            bg.common.timestamp = base + (2u * i + 2u) * ms;
+            PAUSE_CHECK(SDL_PushEvent(&bg), "could not queue foreground %u", i);
+        }
+        (void)pause_test_sample();
+        SrAwayPeriod first[2], rest[4];
+        for (unsigned i = 0; i < 4u; i++) rest[i] = (SrAwayPeriod){UINT64_MAX, UINT64_MAX};
+        const unsigned took = pause_test_take_periods(first, 2u);
+        const unsigned kept = pause_test_take_periods(rest, 4u);
+        PAUSE_CHECK(took == 2u && first[0].start_ns == base + 1u * ms && first[0].end_ns == base + 2u * ms &&
+                    first[1].start_ns == base + 3u * ms && first[1].end_ns == base + 4u * ms,
+                    "a read with room for two of three periods took %u, or not the first two", took);
+        PAUSE_CHECK(kept == 1u && rest[0].start_ns == base + 5u * ms && rest[0].end_ns == base + 6u * ms,
+                    "the next read did not get the third period a short read left (%u)", kept);
+        PAUSE_CHECK(rest[1].start_ns == UINT64_MAX && rest[1].end_ns == UINT64_MAX &&
+                    rest[3].start_ns == UINT64_MAX && rest[3].end_ns == UINT64_MAX,
+                    "a read with room for four wrote past the one period it reported");
+        PAUSE_CHECK(pause_test_take_periods(NULL, 0) == 0, "a period was reported twice");
+        bg.common.timestamp = 0;
+    }
+
     /* Home under a menu has no request edge. Back while away must neither
      * resume it nor reach the game, even during the return transition. */
     sdl3vk_set_input_claim(pause_test_sink, &sink);
@@ -3890,6 +3920,33 @@ static int surface_test_push(Uint32 type) {
     return SDL_PushEvent(&ev) ? 1 : 0;
 }
 
+/* #5089: stand-ins for the platform window SDL holds (the ANativeWindow on Android), which can
+ * change at any read. Each surface is really made from the selftest's own SDL window; these
+ * pointers are only compared. A read returns `first` for the first `switch_at` reads after
+ * surface_test_windows, then `then`. */
+static char g_surface_test_windows[4];
+static void *g_surface_window_first, *g_surface_window_then;
+static unsigned g_surface_window_switch_at, g_surface_window_reads;
+
+static void *surface_test_window(void) {
+    return g_surface_window_reads++ < g_surface_window_switch_at ? g_surface_window_first
+                                                                 : g_surface_window_then;
+}
+
+static const char *surface_test_window_name(const void *w) {
+    static const char *const names[4] = { "a", "b", "c", "d" };
+    for (unsigned i = 0; i < 4u; i++)
+        if (w == &g_surface_test_windows[i]) return names[i];
+    return w ? "another" : "none";
+}
+
+static void surface_test_windows(void *first, unsigned switch_at, void *then) {
+    g_surface_window_first = first;
+    g_surface_window_switch_at = switch_at;
+    g_surface_window_then = then;
+    g_surface_window_reads = 0;
+}
+
 static int surface_test_warm(const uint32_t *px) {
     int warm = 1;
     for (int k = 0; k < PRESENT_FRAMES; k++) warm &= sdl3vk_present_rgba(px) == 1;
@@ -4615,6 +4672,63 @@ static int sdl3vk_surface_selftest(void) {
         cases++;
     }
 
+    /* (w) The frame-rate request's window (#5089): the window the live surface was made from,
+     * never the one SDL holds now. SDL changing its window leaves the request on the surface's
+     * window, which that surface keeps alive; a replacement surface records its own; a window that
+     * changes while the surface is made is not known, and the request waits for the next surface;
+     * shutdown forgets it. */
+    if (ok) {
+        void *const a = &g_surface_test_windows[0], *const b = &g_surface_test_windows[1];
+        void *const c = &g_surface_test_windows[2], *const d = &g_surface_test_windows[3];
+        s_surface_window_fn = surface_test_window;
+        surface_test_windows(a, UINT_MAX, a);
+        int inited = sdl3vk_init("Nakagawa GPU surface selftest");
+        const int verr0 = sdl3vk_validation_error_count();
+        const int warm = inited && surface_test_warm(px);
+        void *const at_init = frame_rate_window();
+        surface_test_windows(b, UINT_MAX, b);   /* SDL let a go and holds b; the surface is a's */
+        void *const sdl_changed = frame_rate_window();
+        void *got[3] = { NULL, NULL, NULL };
+        uint64_t made[3] = { 0, 0, 0 };
+        int shown[3] = { 0, 0, 0 };
+        for (int k = 0; inited && k < 3; k++) {
+            if (k == 1) surface_test_windows(c, 1u, d);   /* c at the first read, d at the second */
+            if (k == 2) surface_test_windows(d, UINT_MAX, d);
+            const uint64_t surf0 = s_surface_gen;
+            s_pstep_fault = PSTEP_ACQUIRE;
+            s_pstep_fault_result = VK_ERROR_SURFACE_LOST_KHR;
+            (void)sdl3vk_present_rgba(px);
+            s_pstep_fault = PSTEP_NONE;
+            shown[k] = sdl3vk_present_rgba(px);
+            made[k] = s_surface_gen - surf0;
+            got[k] = frame_rate_window();
+        }
+        const int verrors = sdl3vk_validation_error_count() - verr0;
+        if (inited) sdl3vk_shutdown();
+        void *const after_shutdown = frame_rate_window();
+        const char *const recorded = surface_test_window_name(s_surf_window);
+        s_surface_window_fn = NULL;
+        const int live = lifecycle_live_objects();
+        if (!inited || !warm || at_init != a || sdl_changed != a || got[0] != b || got[1] != NULL ||
+            got[2] != d || made[0] != 1 || made[1] != 1 || made[2] != 1 || shown[0] != 1 ||
+            shown[1] != 1 || shown[2] != 1 || after_shutdown != NULL || s_surf_window != NULL ||
+            verrors != 0 || live != 0) {
+            fprintf(stderr, "surface: 'frame-rate window': init=%d warm=%d; window at init %s "
+                            "(want a), after SDL changed its window %s (want a), after a "
+                            "replacement %s (want b), after one made while the window changed %s "
+                            "(want none), after the next %s (want d); surfaces made %llu %llu %llu "
+                            "(want 1 each), next presents %d %d %d (want 1 each); after shutdown "
+                            "%s, recorded %s (want none for both); %d validation error(s), %d object(s) alive\n",
+                    inited, warm, surface_test_window_name(at_init), surface_test_window_name(sdl_changed),
+                    surface_test_window_name(got[0]), surface_test_window_name(got[1]),
+                    surface_test_window_name(got[2]), (unsigned long long)made[0],
+                    (unsigned long long)made[1], (unsigned long long)made[2], shown[0], shown[1],
+                    shown[2], surface_test_window_name(after_shutdown), recorded, verrors, live);
+            ok = 0;
+        }
+        cases++;
+    }
+
     if (keep) vkDestroyInstance(keep, NULL);
     if (keep_video) {
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
@@ -4879,6 +4993,57 @@ static void *pace_test_show_pass(void *cmd, void *src, int *w, int *h, const str
     (void)cmd; (void)src; (void)w; (void)h;
     s_pace_test_pass_calls++;
     return NULL;
+}
+
+/* ---- the swapchain image's fence (#4303) ------------------------------------------------------
+ * Before drawing to the image it acquired, a present waits for the submission that last drew to
+ * that image. The frame slots reuse their fences and the slot cursor moves on its own, so when the
+ * display hands the images out in another order than the slots cycle, a slot's fence can already
+ * stand for a newer submission to another image. Three slots, acquire order 0, 1, 2, 1, 0: the
+ * fourth present (slot 0, image 1) waits for the second's submission (slot 1), the last to draw
+ * image 1; the fifth (slot 1, image 0) waits for nothing, as the first present's submission, the
+ * last to draw image 0, was seen finished when slot 0 was reused. No Vulkan: the fences are
+ * stand-in handles, and each slot's reuse does the bookkeeping wait_present_frame does once its
+ * fence has signalled.
+ * MUTANT: drop the clear in present_frame_finished -- the fifth present waits for the fourth's
+ *   submission. */
+static int sdl3vk_image_fence_selftest(void) {
+    enum { SLOTS = 3, PRESENTS = 5 };
+    VkFence saved[sizeof s_swap_img_fence / sizeof s_swap_img_fence[0]];
+    memcpy(saved, s_swap_img_fence, sizeof saved);
+    const uint64_t saved_submitted = s_present_submitted, saved_completed = s_present_completed;
+    memset(s_swap_img_fence, 0, sizeof s_swap_img_fence);
+    PresentFrame slot[SLOTS];
+    memset(slot, 0, sizeof slot);
+    for (unsigned i = 0; i < SLOTS; i++) slot[i].fence = (VkFence)(uintptr_t)(0x1000u + i);
+    static const uint32_t order[PRESENTS] = { 0, 1, 2, 1, 0 };
+    static const int want[PRESENTS] = { -1, -1, -1, 1, -1 };   /* the slot waited for; -1 none */
+    int ok = 1;
+    for (unsigned k = 0; k < PRESENTS; k++) {
+        PresentFrame *f = &slot[k % SLOTS];
+        if (f->submitted) present_frame_finished(f);   /* the slot's fence has signalled */
+        const VkFence wait = present_image_claim(order[k], f);
+        int got = wait ? SLOTS : -1;
+        for (unsigned i = 0; i < SLOTS; i++)
+            if (wait && wait == slot[i].fence) got = (int)i;
+        if (got != want[k]) {
+            char waited[64];
+            if (got < 0) (void)snprintf(waited, sizeof waited, "nothing");
+            else if (got == SLOTS) (void)snprintf(waited, sizeof waited, "a fence of no slot");
+            else (void)snprintf(waited, sizeof waited, "slot %d's submission of present %llu", got,
+                                (unsigned long long)slot[got].serial);
+            fprintf(stderr, "image fence: present %u (slot %u, image %u) waited for %s; want %s\n",
+                    k + 1u, k % SLOTS, (unsigned)order[k], waited,
+                    want[k] < 0 ? "nothing" : "slot 1's submission of present 2");
+            ok = 0;
+        }
+        present_frame_submitted(f);
+    }
+    memcpy(s_swap_img_fence, saved, sizeof saved);
+    s_present_submitted = saved_submitted;
+    s_present_completed = saved_completed;
+    if (ok) printf("gpu capture selftest: image fences OK (acquire order 0, 1, 2, 1, 0 over 3 slots)\n");
+    return ok;
 }
 
 static int sdl3vk_present_pacing_selftest(void) {
@@ -5398,6 +5563,12 @@ static int sdl3vk_capture_selftest_body(void) {
     /* ---- pause input claim and release mask (#1159); no Vulkan needed -------------- */
     if (!sdl3vk_pause_input_selftest()) {
         fprintf(stderr, "gpu capture selftest: pause input selftest failed\n");
+        return 1;
+    }
+
+    /* ---- the swapchain image's fence bookkeeping (#4303); no Vulkan needed --------- */
+    if (!sdl3vk_image_fence_selftest()) {
+        fprintf(stderr, "gpu capture selftest: image fence selftest failed\n");
         return 1;
     }
 

@@ -51,7 +51,14 @@ const char *nk_adhoc_list_status_text(NkAdhocListStatus status) {
     case NK_ADHOC_LIST_OFF: return "Live list not fetched: Online play is off.";
     case NK_ADHOC_LIST_UNSUPPORTED:
         return "Live list unavailable: this version has no secure web connection.";
-    case NK_ADHOC_LIST_UNREACHABLE: return "Live list unavailable: the list server did not answer.";
+    /* The transport looks for libcurl once per run, so both need a restart. */
+    case NK_ADHOC_LIST_NO_CLIENT:
+        return "Live list unavailable: Nakagawa couldn't load this device's libcurl. Install it from "
+               "your system's packages, then restart Nakagawa.";
+    case NK_ADHOC_LIST_LOCAL_CURL:
+        return "Live list unavailable: a libcurl file is beside the Nakagawa executable. Remove it, "
+               "then restart Nakagawa.";
+    case NK_ADHOC_LIST_UNREACHABLE: return "Live list unavailable: the list couldn't be downloaded.";
     case NK_ADHOC_LIST_REDIRECT_REFUSED:
         return "Live list refused: it was sent from another host.";
     case NK_ADHOC_LIST_TOO_LARGE: return "Live list refused: the list is too large.";
@@ -203,9 +210,44 @@ NkAdhocListStatus nk_adhoc_list_parse(const char *text, size_t len, NkAdhocServe
     return NK_ADHOC_LIST_OK;
 }
 
+/* A request the transport did not open: nothing was sent (there is no libcurl it can use, for one),
+ * the list's host answered with an HTTP error, or the request failed. The picker's sentence is the
+ * same for the last two; the log says which it was, with the HTTPS client's own reason where it
+ * gives one (WinHTTP gives none). */
+static NkAdhocListStatus list_unopened(const PackageHttpResponse *response, NkAdhocListLogFn log,
+                                       void *log_context) {
+    NkAdhocListStatus status = NK_ADHOC_LIST_UNREACHABLE;
+    if (response->refused && strcmp(response->refused, PACKAGE_HTTP_REFUSED_NO_CLIENT) == 0) {
+        status = NK_ADHOC_LIST_NO_CLIENT;
+    } else if (response->refused &&
+               strcmp(response->refused, PACKAGE_HTTP_REFUSED_LOCAL_CURL) == 0) {
+        status = NK_ADHOC_LIST_LOCAL_CURL;
+    }
+    if (response->refused) {
+        list_log(log, log_context, "online play: live server list unavailable: nothing was sent: %s",
+                 response->refused);
+    } else if (response->http_status != 0) {
+        list_log(log, log_context, "online play: live server list unavailable: %s answered HTTP %d",
+                 NK_ADHOC_LIST_HOST, response->http_status);
+    } else {
+        list_log(log, log_context, "online play: live server list unavailable: the request to %s failed%s%s",
+                 NK_ADHOC_LIST_HOST, response->failure ? ": " : "",
+                 response->failure ? response->failure : "");
+    }
+    return status;
+}
+
 NkAdhocListStatus nk_adhoc_list_load_shipped(NkAdhocServerList *out, NkAdhocListLogFn log,
                                              void *log_context) {
     return nk_adhoc_list_parse(s_shipped_json, sizeof(s_shipped_json) - 1u, out, log, log_context);
+}
+
+bool nk_adhoc_list_has_transport(PackageHttpOpen transport, PackageHttpOpen native) {
+    return transport != NULL || native != NULL;
+}
+
+bool nk_adhoc_list_downloadable(PackageHttpOpen transport) {
+    return nk_adhoc_list_has_transport(transport, package_builder_native_transport());
 }
 
 NkAdhocListStatus nk_adhoc_list_fetch(PackageHttpOpen transport, void *transport_context,
@@ -230,9 +272,7 @@ NkAdhocListStatus nk_adhoc_list_fetch(PackageHttpOpen transport, void *transport
     }
     memset(&response, 0, sizeof(response));
     if (!transport(transport_context, NK_ADHOC_LIST_URL, NK_ADHOC_LIST_HOST, &response)) {
-        list_log(log, log_context, "online play: live server list unavailable: %s did not answer",
-                 NK_ADHOC_LIST_HOST);
-        return NK_ADHOC_LIST_UNREACHABLE;
+        return list_unopened(&response, log, log_context);
     }
     /* The bytes count only if they came from the list host, whatever redirects were followed. */
     if (!response.final_url || !package_builder_url_allowed(response.final_url, NK_ADHOC_LIST_HOST)) {

@@ -1713,10 +1713,10 @@ static uint32_t h_NetAdhocctlJoin(CpuState *s) {
  * PSP-measured: PPSSPP rev 3bc60270, Core/Dialog/PSPNetconfDialog.cpp, PSPNetconfDialog::Update
  * (lines 217-353), which calls sceNetAdhocctlConnect, Create, or Scan, GetScanInfo and Join, and
  * finishes once the state is CONNECTED. It runs only on the online tier: hle_utility.c refuses an
- * ad hoc action by name while Online play is off. Where PPSSPP keeps a dialog whose request
- * failed on screen until a person presses Back, nobody can press anything here, so a failure
- * ends the step (HLE_NETCONF_ADHOC_FAILED) and hle_utility.c finishes the dialog the way a person
- * backing out does; that ending is this project's model, UNMEASURED on a PSP. */
+ * ad hoc action by name while Online play and Local play are both off. Where PPSSPP keeps a dialog
+ * whose request failed on screen until a person presses Back, nobody can press anything here, so a
+ * failure ends the step (HLE_NETCONF_ADHOC_FAILED) and hle_utility.c finishes the dialog the way a
+ * person backing out does; that ending is this project's model, UNMEASURED on a PSP. */
 enum { NETCONF_PHASE_START = 0, NETCONF_PHASE_SCANNING, NETCONF_PHASE_JOINING };
 
 int hle_net_online_play(void) { return adhoc_online_mode(); }

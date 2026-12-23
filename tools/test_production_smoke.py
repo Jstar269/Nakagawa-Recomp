@@ -60,6 +60,12 @@ from nk_core.types import TitleProfile  # noqa: E402
 from makefile_text import read_makefile  # noqa: E402
 
 
+# The name the Makefile gives a title executable on this host: $(GAME_NAME)$(EXE_EXT), and EXE_EXT
+# is ".exe" on Windows and empty elsewhere (mk/runtime_sources.mk, #5263). Spelled out here, not
+# read from the generator, so a generator that asks for the wrong name fails.
+HOST_EXE = ".exe" if os.name == "nt" else ""
+
+
 SPEC = importlib.util.spec_from_file_location("production_smoke_generator", GENERATOR_PATH)
 if SPEC is None or SPEC.loader is None:
     raise RuntimeError(f"cannot load {GENERATOR_PATH}")
@@ -507,7 +513,7 @@ class TestProductionSmoke(unittest.TestCase):
         helper_bytes = generator.expected_helper_bytes("aot")
         image[generator.HELPER - generator.BASE:generator.HELPER - generator.BASE + len(helper_bytes)] = helper_bytes
         (build_dir / "production_smoke_image.bin").write_bytes(bytes(image))
-        (build_dir / "production_smoke.exe").write_bytes(b"MZ-fake")
+        (build_dir / f"production_smoke{HOST_EXE}").write_bytes(b"MZ-fake")
 
         (build_dir / "production_smoke_recomp.c").write_text(
             f"sr_exec_span_register(0x{generator.BASE:08x}u, "
@@ -712,6 +718,45 @@ class TestProductionSmoke(unittest.TestCase):
         )
 
 
+class TestExecutableName(unittest.TestCase):
+    """#5263: every step names the executable the build writes on this host, so a Linux build's
+    production_smoke is not reported missing as production_smoke.exe."""
+
+    def test_verify_finds_the_executable_the_build_writes(self):
+        for mode in ("aot", "aot-gap"):
+            stem = "production_smoke" if mode == "aot" else "production_smoke_gap"
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                build_dir = Path(tmp)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(generator.generate(build_dir / "fixture", mode), 0)
+                for name in (f"{stem}{HOST_EXE}", f"{stem}_image.bin", f"{stem}.map",
+                             f"{stem}_recomp.c", f"{stem}_recomp_funcs.h", f"{stem}_imports.toml"):
+                    (build_dir / name).write_bytes(b"")
+                # Every file the build writes is there, so verify goes past its missing-file
+                # check and stops at the first check of their contents.
+                with self.assertRaisesRegex(
+                    RuntimeError, r"^expected \d+ generated chunk sources and objects"
+                ):
+                    generator.verify(build_dir, mode)
+
+    def test_runs_spawn_the_executable_the_build_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            build_dir = Path(tmp)
+            want = (build_dir / f"production_smoke{HOST_EXE}").resolve()
+            spawned = []
+
+            def fake_run(command, **kwargs):
+                spawned.append(Path(command[0]))
+                return subprocess.CompletedProcess(list(command), 1, stdout="", stderr="")
+
+            with mock.patch.object(generator.subprocess, "run", side_effect=fake_run), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                for step in (generator.run, generator.refuse_channel):
+                    with self.assertRaises(RuntimeError):
+                        step(build_dir, mode="aot")
+            self.assertEqual(spawned, [want, want])
+
+
 class TestStagedRunFailClosed(unittest.TestCase):
     """A broken staging path must fail closed with a named error."""
 
@@ -720,7 +765,7 @@ class TestStagedRunFailClosed(unittest.TestCase):
     def _dummy_build_dir(self, root: Path) -> Path:
         build_dir = root / "build"
         build_dir.mkdir()
-        (build_dir / "production_smoke.exe").write_bytes(b"MZ-stub-not-executed")
+        (build_dir / f"production_smoke{HOST_EXE}").write_bytes(b"MZ-stub-not-executed")
         return build_dir
 
     def test_staging_helper_fails_closed_on_impossible_stage_dir(self):
@@ -731,7 +776,7 @@ class TestStagedRunFailClosed(unittest.TestCase):
             blocker.write_text("a file, not a directory", encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, self.STAGING_ERROR):
                 generator.stage_executable(
-                    build_dir / "production_smoke.exe", blocker / "stage"
+                    build_dir / f"production_smoke{HOST_EXE}", blocker / "stage"
                 )
 
     def test_run_staged_cli_fails_closed_on_impossible_stage_dir(self):
@@ -768,13 +813,13 @@ class TestStagedRunFailClosed(unittest.TestCase):
             with mock.patch.object(generator.subprocess, "run", side_effect=fake_run):
                 with self.assertRaises(RuntimeError):
                     generator.run_staged(build_dir, mode="aot", stage_dir=stage_dir)
-            staged = stage_dir / "production_smoke.exe"
+            staged = stage_dir / f"production_smoke{HOST_EXE}"
             self.assertTrue(staged.is_file())
             self.assertTrue(os.path.isabs(captured["command"][0]))
             self.assertEqual(Path(captured["command"][0]).resolve(), staged.resolve())
             self.assertNotEqual(
                 Path(captured["command"][0]).resolve(),
-                (build_dir / "production_smoke.exe").resolve(),
+                (build_dir / f"production_smoke{HOST_EXE}").resolve(),
             )
 
 

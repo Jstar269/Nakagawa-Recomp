@@ -162,9 +162,11 @@ void nk_lan_host_set_peer_addr_hook_for_test(NkLanHostPeerAddrHook fn, void *ctx
  * its budget. */
 typedef struct NkLanHostWorkForTest {
     uint64_t rx_bytes_moved;
+    uint64_t ptp_bytes_queued; /* complete PTP wire bytes queued since start */
     uint32_t frames_last_pump;
 } NkLanHostWorkForTest;
 void nk_lan_host_work_for_test(const NkLanHost *host, NkLanHostWorkForTest *out);
+bool nk_lan_host_stream_input_done_for_test(size_t buffered, size_t needed);
 #endif
 
 #ifdef __cplusplus

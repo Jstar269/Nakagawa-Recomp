@@ -42,6 +42,7 @@ typedef struct {
 typedef struct {
     FILE *file;
     uint64_t pos, end;
+    bool disc; /* the input is a disc image, not a loose updater file */
     bool encrypted;
     NkPspCtx ctx;
     NkKeystore *keys;
@@ -54,6 +55,31 @@ static bool refuse(NkPsarFontResult *result, const char *status, const char *mes
     result->status = status;
     snprintf(result->message, sizeof(result->message), "%s", message);
     return false;
+}
+
+/* The refusals for an updater's version, for a disc image or a loose updater file: %s is a
+ * newer version the updater names; the other two are for a version or archive revision that
+ * can't be read. */
+#define DISC_TOO_NEW \
+    "This disc's updater (version %s) is too new to get fonts from. Try a disc with version " \
+    NK_PSAR_FONT_LAST_VERSION " or older."
+#define DISC_UNREADABLE \
+    "Nakagawa can't get fonts from this disc's updater. Try a disc with version " \
+    NK_PSAR_FONT_LAST_VERSION " or older."
+#define FILE_TOO_NEW \
+    "This updater (version %s) is too new to get fonts from. Try version " \
+    NK_PSAR_FONT_LAST_VERSION " or older."
+#define FILE_UNREADABLE \
+    "Nakagawa can't get fonts from this updater. Try version " NK_PSAR_FONT_LAST_VERSION " or older."
+
+/* `version` is a checked "N.NN", or NULL when the updater names none that can be read. */
+static bool refuse_version(Archive *a, const char *version) {
+    char text[sizeof(a->result->message)];
+    if (version)
+        snprintf(text, sizeof(text), a->disc ? DISC_TOO_NEW : FILE_TOO_NEW, version);
+    else
+        snprintf(text, sizeof(text), "%s", a->disc ? DISC_UNREADABLE : FILE_UNREADABLE);
+    return refuse(a->result, "PSAR_FONT_VERSION", text);
 }
 
 static bool malformed(Archive *a) {
@@ -173,7 +199,7 @@ static bool read_index(Archive *a, char version[5]) {
     uint64_t start = a->pos;
     if (!take(a, header, sizeof(header)) || memcmp(header, "PSAR", 4)) return malformed(a);
     if (header[4] != 2 && header[4] != 3)
-        return refuse(a->result, "PSAR_FONT_VERSION", "Unsupported updater archive version");
+        return refuse_version(a, NULL);
     uint32_t total = nk_read_le32(header + 8);
     if (total < sizeof(header) + DESCRIPTION || total > a->end - start) return malformed(a);
     uint64_t padding = a->end - start - total;
@@ -198,10 +224,10 @@ static bool read_index(Archive *a, char version[5]) {
     const char *end = memchr(text, 0, 0x80);
     const char *v = end ? strrchr(text, ',') : NULL;
     if (v) ++v;
-    if (!v || end - v != 4 || v[1] != '.' || v[0] < '1' || v[0] > '3' ||
-        v[2] < '0' || v[2] > '9' || v[3] < '0' || v[3] > '9' ||
-        (v[0] == '3' && strcmp(v, "3.52") > 0))
-        return refuse(a->result, "PSAR_FONT_VERSION", "Unsupported or missing updater version");
+    if (!v || end - v != 4 || v[1] != '.' || v[0] < '1' || v[0] > '9' ||
+        v[2] < '0' || v[2] > '9' || v[3] < '0' || v[3] > '9')
+        return refuse_version(a, NULL);
+    if (strcmp(v, NK_PSAR_FONT_LAST_VERSION) > 0) return refuse_version(a, v);
     memcpy(version, v, 5);
     uint32_t size = nk_read_le32(first + 0x90);
     if (!a->encrypted) {
@@ -799,6 +825,7 @@ bool nk_psp_import_fonts(const char *input_path, bool disc, const char *data_roo
     if (!result) return false;
     memset(result, 0, sizeof(*result));
     archive.result = result;
+    archive.disc = disc;
     nk_psp_ctx_init(&archive.ctx, NULL);
     if (!data_root) {
         if (!nk_platform_resolve_app_data_dir(root, sizeof(root)))

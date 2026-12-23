@@ -170,8 +170,10 @@ def _path_regex(path: str) -> re.Pattern[str] | None:
 
 
 def _name_regex(name: str) -> re.Pattern[str] | None:
+    """A name of two characters or more as a whole word in any case, as Copy details masks it
+    (#5038): a single letter is left, so the words "a" and "I" stay."""
     name = name.strip()
-    if not name:
+    if len(name) < 2:
         return None
     if len(name) < 3:
         return re.compile(r"(?<![A-Za-z0-9])" + re.escape(name) + r"(?![A-Za-z0-9])", re.IGNORECASE)
@@ -196,6 +198,20 @@ def _redact_outside_paths(text: str) -> str:
     return "".join(parts)
 
 
+_MARKERS = frozenset({"<path>", "<user>", "<host>"})
+
+
+def _marker_or(replacement: str) -> Callable[[re.Match[str]], str]:
+    """The replacement for a name, except where the match is the word inside one of the
+    redaction's own markers, which stays whatever the account or machine is called (#4648)."""
+    def replace(match: re.Match[str]) -> str:
+        start, end = match.start(), match.end()
+        if start > 0 and match.string[start - 1:end + 1] in _MARKERS:
+            return match.group(0)
+        return replacement
+    return replace
+
+
 def redact_text(text: str, identity: Identity) -> str:
     """The text with the home folder as ``~``, the account name as ``<user>`` and the machine
     name as ``<host>``. The home folder is found both as the known value and by shape
@@ -216,11 +232,11 @@ def redact_text(text: str, identity: Identity) -> str:
     for name in sorted(identity.user_names, key=len, reverse=True):
         pattern = _name_regex(name)
         if pattern is not None:
-            text = pattern.sub("<user>", text)
+            text = pattern.sub(_marker_or("<user>"), text)
     for host in sorted(identity.host_names, key=len, reverse=True):
         pattern = _name_regex(host)
         if pattern is not None:
-            text = pattern.sub("<host>", text)
+            text = pattern.sub(_marker_or("<host>"), text)
     return text
 
 
@@ -579,8 +595,11 @@ def _tools_version(project_root: Path) -> str:
 
 def build_about(inputs: ReportInputs, entries: Sequence[BundleEntry], project_root: Path,
                 now: _dt.datetime, gpu: Callable[[], list[str]] = _gpu_lines,
-                memory: Callable[[], int | None] = _memory_bytes) -> str:
-    """``about.txt``: versions, machine, title, package state and the file list with times."""
+                memory: Callable[[], int | None] = _memory_bytes,
+                redact: Callable[[str], str] = lambda text: text) -> str:
+    """``about.txt``: versions, machine, title, package state and the file list with times.
+    ``redact`` is applied to each value the file quotes, never to its own words, so they stay
+    whatever the account or machine is called (#4648)."""
     version, commit = _project_identity(project_root, inputs.build_commit)
     ram = memory()
     lines = [
@@ -590,28 +609,28 @@ def build_about(inputs: ReportInputs, entries: Sequence[BundleEntry], project_ro
         "name as <host>. Game files, saves, dumps, traces and keys are never included.",
         "",
         f"Report format: {SCHEMA_VERSION}",
-        f"Nakagawa version: {version}",
-        f"Source commit: {commit}",
-        f"Tools version: {_tools_version(project_root)}",
-        f"Python: {platform.python_version()}",
-        f"OS: {platform.platform()}",
-        f"CPU: {platform.processor() or platform.machine() or 'unknown'}",
+        f"Nakagawa version: {redact(version)}",
+        f"Source commit: {redact(commit)}",
+        f"Tools version: {redact(_tools_version(project_root))}",
+        f"Python: {redact(platform.python_version())}",
+        f"OS: {redact(platform.platform())}",
+        f"CPU: {redact(platform.processor() or platform.machine() or 'unknown')}",
         f"RAM: {f'{ram // (1024 * 1024)} MiB' if ram else 'unknown'}",
     ]
-    adapters = gpu()
+    adapters = [redact(adapter) for adapter in gpu()]
     lines.append("GPU and driver: " + (adapters[0] if adapters else "unknown"))
     lines.extend("                " + extra for extra in adapters[1:])
     state, package_times = _package_state(inputs)
     lines += [
-        f"Title id: {inputs.title_id or 'none chosen'}",
-        f"Title name: {inputs.title_name or 'none chosen'}",
-        f"Region: {inputs.region or disc_region(inputs.title_id) or 'unknown'}",
+        f"Title id: {redact(inputs.title_id) if inputs.title_id else 'none chosen'}",
+        f"Title name: {redact(inputs.title_name) if inputs.title_name else 'none chosen'}",
+        f"Region: {redact(inputs.region or disc_region(inputs.title_id) or 'unknown')}",
         f"Package state: {state}",
         "",
         "Files in this report:",
     ]
     for entry in entries:
-        line = f"  {entry.arcname}  ({len(entry.data)} bytes)"
+        line = f"  {redact(entry.arcname)}  ({len(entry.data)} bytes)"
         if entry.log_mtime_ns is not None:
             try:
                 written = _dt.datetime.fromtimestamp(entry.log_mtime_ns // 1_000_000_000, _dt.timezone.utc)
@@ -623,7 +642,7 @@ def build_about(inputs: ReportInputs, entries: Sequence[BundleEntry], project_ro
                     and entry.log_mtime_ns < min(package_times)):
                 which = "the package" if len(package_times) == 1 else "all installed packages"
                 line += f"  (older than {which})"
-        lines.append(line + ("  " + entry.note if entry.note else ""))
+        lines.append(line + ("  " + redact(entry.note) if entry.note else ""))
     return "\n".join(lines) + "\n"
 
 
@@ -734,8 +753,9 @@ def build_plan(inputs: ReportInputs, identity: Identity, project_root: Path,
 
     doctor_text = redact_text(doctor(project_root), identity)
     plan.entries.append(BundleEntry("nk_doctor.txt", (doctor_text.rstrip() + "\n").encode("utf-8")))
-    about = build_about(inputs, plan.entries, project_root, now, gpu, memory)
-    plan.entries.insert(0, BundleEntry("about.txt", redact_text(about, identity).encode("utf-8")))
+    about = build_about(inputs, plan.entries, project_root, now, gpu, memory,
+                        lambda text: redact_text(text, identity))
+    plan.entries.insert(0, BundleEntry("about.txt", about.encode("utf-8")))
     return plan
 
 

@@ -1954,7 +1954,7 @@ def _cache_codegen_options(
     options.update(package_cache.llvm_backend_options(os.environ, repository_root=ROOT))
     # Named only when the build translates code captures (#4010): the package's cache metadata,
     # build-report.json included, then says how many.
-    options.update(package_cache.code_capture_options(options["codegen_user_args"]))
+    options.update(package_cache.code_capture_options(options["codegen_user_args"], repository_root=ROOT))
     return options
 
 
@@ -2660,6 +2660,8 @@ def build_package(
                 staged_symbol_map=staged_symbol_map,
                 target=target,
             )
+        except package_cache.CodeCaptureCacheError as exc:
+            raise PackageRouteError("PACKAGE_CODE_CAPTURE_INVALID", str(exc)) from exc
         except package_cache.PackageCacheError as exc:
             raise PackageRouteError("PACKAGE_INVALID_ENHANCEMENT", str(exc)) from exc
         if reuse_aot_from is not None:

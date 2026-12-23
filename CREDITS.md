@@ -124,24 +124,24 @@ Nakagawa has since substantially extended and modified that codebase. This repos
   `gen-val/json-files/SLH-DSA-{keyGen,sigGen,sigVer}-FIPS205/internalProjection.json`. Changed 2026-12-07: a subset of cases is kept, most signatures only as their
   SHA-256 and a modified signature as the one byte NIST changed. Nothing of it is in the player.
 - **Inno Setup 7.1.1 — Jordan Russell and Martijn Laan** — the Inno Setup License (a permissive, no-copyleft licence; text pinned by hash in [`assets/upstream/innosetup.lock.json`](assets/upstream/innosetup.lock.json)). A build tool for the Windows installer, not vendored: `tools/build_installer.py` runs the user's own pinned copy. The installer's `Setup.exe` embeds Inno's unmodified loader, whose copyright notice and web addresses stay intact.
-- **LLVM 21.1.8 — the LLVM Project** — Apache-2.0 WITH LLVM-exception. clang, lld, compiler-rt builtins, libunwind,
+- **LLVM 23.1.8 — the LLVM Project** — Apache-2.0 WITH LLVM-exception. clang, lld, compiler-rt builtins, libunwind,
   libc++abi and libc++, built by `tools/android_toolchain.py` from the pinned release tarball for the on-device C
   toolchain of the Android build ([`android/toolchain/`](android/toolchain/PROVENANCE.md)). Not vendored.
 - **GNU make 4.4.1 — the Free Software Foundation** — GPL-3.0-or-later. Built by `tools/android_toolchain.py` from the
   pinned release tarball for the same toolchain. Not vendored.
-- **CPython 3.15.2 — the Python Software Foundation** — PSF-2.0. The official Android release's `libpython3.15.so`,
-  its bundled OpenSSL 3.5.9 (Apache-2.0) and SQLite 3.53.4 (public domain) libraries, the bzip2 1.0.8 (bzip2-1.0.6
-  licence), XZ Utils 5.4.6 (liblzma, public domain) and Zstandard 1.5.7 (BSD-3-Clause) code in its `_bz2`, `_lzma` and
+- **CPython 3.15.3 — the Python Software Foundation** — PSF-2.0. The official Android release's `libpython3.15.so`,
+  its bundled OpenSSL 3.5.10 (Apache-2.0) and SQLite 3.53.4 (public domain) libraries, the bzip2 1.0.8 (bzip2-1.0.6
+  licence), XZ Utils 5.4.6 (liblzma, public domain) and Zstandard 1.6.0 (BSD-3-Clause) code in its `_bz2`, `_lzma` and
   `_zstd` modules, and its standard library, shipped unchanged in the Android build's toolchain, with the licences listed in
   [`android/toolchain/PROVENANCE.md`](android/toolchain/PROVENANCE.md). Not vendored.
 - **LLVM, MSYS2 UCRT64 build — the LLVM Project** — Apache-2.0 WITH LLVM-exception in MSYS2's metadata. The opt-in
   LLVM IR backend (`CODEGEN_BACKEND=llvm`, [#330](https://github.com/Jstar269/nakagawa-recomp/issues/330)) runs the
   developer's own `clang` and `llvm-link`; nothing from LLVM is vendored, linked or shipped
   ([`docs/LLVM_BACKEND.md`](docs/LLVM_BACKEND.md#third-party-toolchain-licence-provenance-and-security)).
-- **Android Open Source Project, `android-16.0.0_r4`** — bionic's headers, crt sources and symbol files (BSD-style
+- **Android Open Source Project, `android-17.0.0_r2`** — bionic's headers, crt sources and symbol files (BSD-style
   and Apache-2.0; the kernel uapi headers GPL-2.0-only WITH Linux-syscall-note), and the liblog, libandroid and
   libvulkan symbol files and `android/log.h` (Apache-2.0), read by `tools/android_sysroot.py` to build that
-  toolchain's sysroot. **Khronos Vulkan-Headers v1.4.363** — Apache-2.0 OR MIT, the sysroot's Vulkan headers. None is
+  toolchain's sysroot. **Khronos Vulkan-Headers v1.4.372** — Apache-2.0 OR MIT, the sysroot's Vulkan headers. None is
   vendored; the pins and SHA-256 values are in [`android/toolchain/`](android/toolchain/PROVENANCE.md).
 - **Font fixtures** — Gudea (Agustina Mingote), Gowun Dodum (The Gowun Dodum Project Authors), M+ 1p (The M+ Project Authors) and Liberation Sans and Liberation Serif 2.1.5 (Google Corporation and Red Hat, Inc.; Reserved Font Names Arimo, Tinos, Cousine and Liberation), all SIL Open Font License 1.1 ([`tests/fixtures/fonts/`](tests/fixtures/fonts/)). The build converts Geist Regular and SemiBold (the project UI font below, `google/fonts` at `45e3d5269e4a17d823f6d84470bc084dc5ae46f6`; it reserves no font name) with Liberation Sans (regular and bold sans-serif Latin), Liberation (the other Latin faces), Gowun Dodum (Korean) and Noto Sans JP with M+ 1p (Japanese) into the project's stand-in PSP fonts; Gudea is used only by tests.
 

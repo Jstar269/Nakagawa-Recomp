@@ -2630,12 +2630,24 @@ int      gui_on(void);
  * the window can show the game, its pause menu and its HUD in (#4545). gui_init named the stop
  * (DISPLAY_UNSUPPORTED and its stop event); the driver then ends the run before the game starts. */
 int      gui_display_refused(void);
+/* 1 when no presenter could open the game window and the launch needs one (SR_WINDOW_REQUIRED,
+ * #5083). gui_init named the stop (WINDOW_UNAVAILABLE and its stop event); the driver then ends
+ * the run before the game starts. */
+int      gui_window_refused(void);
 int      gui_interactive(void);                  /* 1 when a person is at a real window: not offscreen, headless or acceptance */
 /* 1 when a system dialog (the message dialog, the savedata list) should wait on a person: one is
  * at a visible window that can draw it (dialog_ui.h dialog_ui_wanted; SR_DIALOG_UI). 0 in a
  * hidden, headless or automated run, which keeps the answer given at once. Makes the in-game UI
  * on first use. */
 int      gui_dialog_host(void);
+/* A short message from the runtime itself, for the person at the window: `head` (a caption)
+ * over `text` (one or two sentences), in the top-right toast the player's own messages use, for
+ * 3 s. For a refusal the game is told about with a PSP error (a refused save, a protected disc
+ * file that could not be read; #4850, #4948, #4939); the caller's own log line stays the record.
+ * Any thread may call it. The SDL3/Vulkan presenter shows it, making the in-game UI on first use;
+ * a run that cannot show it (hidden, headless, the GDI or offscreen presenter, no UI) says so in
+ * one TOAST: line per message. Four messages wait at most; a fifth passes over the oldest. */
+void     gui_toast(const char *head, const char *text);
 uint32_t gui_buttons(void);
 uint32_t gui_consume_button_pulses(void);          /* after one PSP VBLANK sample: the pulses it cleared */
 uint64_t gui_input_poll_ns(void);                  /* host clock of the last input poll (ace.h) */
