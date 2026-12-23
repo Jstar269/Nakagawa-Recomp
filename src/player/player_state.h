@@ -1698,6 +1698,9 @@ struct PlayerApp {
     bool launch_running_check_logged;
     bool child_boot_event_seen;
     bool child_boot_wait_noted;
+    /* The start limit passed and the child could not be stopped, so the watch does not try again
+       on every tick. Cleared by each launch. */
+    bool child_start_stop_failed;
     /* How the latest launch draws its picture, from its render_path boot event (#2151):
        known once the event is read, for the disc that launch started. Cleared by each
        launch. Hide on the game's page hides that fallback's notice for the rest of this
@@ -2980,6 +2983,8 @@ void player_app_next_boot_event_path(char *out, size_t out_size);
 void player_app_select_launch_game(const PlayerApp *app, const GameRecord *game,
                                    GameRecord *launch_game);
 bool player_app_launch_game(PlayerApp *app, int game_index);
+/* The three stops leave the game counted as running, and show the GAME_STOP_FAILED card, when its
+   process was not seen to end: it may still write its save. */
 void player_app_stop_game(PlayerApp *app);
 /* Like Stop, returning the path actually kept for a command-line launch, or an empty string. */
 void player_app_stop_game_with_log(PlayerApp *app, char *path, size_t size);
@@ -3207,8 +3212,10 @@ NkResult player_app_apply_input_profile_to_session(PlayerApp *app, const GameRec
  * RUNTIME_ERROR_EXIT. A child still running PLAYER_GAME_START_TIMEOUT_MS
  * after launch without a boot event or a named stop never started: the
  * tick stops it, reports RUNTIME_START_TIMEOUT and returns true (#1290).
- * Either way the session's process handles are released and is_game_running
- * is false before returning, so a subsequent launch starts from clean state.
+ * When it could not be stopped, the tick raises GAME_STOP_FAILED once and
+ * returns false, and the game still counts as running.
+ * Before a true return the session's process handles are released and
+ * is_game_running is false, so a subsequent launch starts from clean state.
  * Pure state logic (no SDL): the caller supplies the clock so tests can drive
  * classification deterministically. */
 #define PLAYER_GAME_START_NOTE_MS 5000u

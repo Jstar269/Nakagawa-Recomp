@@ -509,8 +509,10 @@ int nk_launch_wait(NkLaunchSession *session, int timeout_ms);
  * leaves the session running and the caller's to wait on again or stop. */
 int nk_launch_wait_status(NkLaunchSession *session, int timeout_ms, bool *timed_out);
 
-/* Terminate child process cleanly if running */
-void nk_launch_stop(NkLaunchSession *session);
+/* Ends the child if it runs, then releases the session's handles and stick lock. False when the
+ * child was not seen to end (nk_platform_terminate_process): the session then stays running, with
+ * its handles and lock, for the caller to follow or stop again. */
+bool nk_launch_stop(NkLaunchSession *session);
 
 /* Keep a finished run's output after its session ends (#1303). The boot-event
  * file holds the runtime's stdout and stderr as well as its BOOT_EVENT lines;

@@ -4,6 +4,7 @@
 #ifndef NATIVE_TEST_ISOLATION_H
 #define NATIVE_TEST_ISOLATION_H
 
+#include "nk_platform.h"
 #include "nk_types.h"
 #include <stdbool.h>
 #include <stddef.h>
@@ -76,6 +77,15 @@ bool native_test_remove_tree(const char *path);
  * When clearing, removes the variable from both CRT (getenv) and Win32
  * (GetEnvironmentVariableW) environments on Windows, or via unsetenv on POSIX. */
 void native_test_set_env(const char *name, const char *value);
+
+/* Makes a running child one that nk_platform_terminate_process cannot end, as a host that refuses
+ * the stop does. real keeps the child's own handle. On Windows process becomes a handle to the
+ * same child without the right to terminate it; on POSIX it becomes another child, one outside
+ * the process group the backend signals. One at a time. */
+void native_test_make_unstoppable(NkProcessHandle *process, NkProcessHandle *real);
+
+/* Undoes native_test_make_unstoppable: process is the child's own handle again, still running. */
+void native_test_make_stoppable(NkProcessHandle *process, const NkProcessHandle *real);
 
 #ifdef __cplusplus
 }

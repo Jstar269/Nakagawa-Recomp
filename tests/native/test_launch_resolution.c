@@ -2685,6 +2685,25 @@ static void test_launch_stop_functionality(const char *test_executable, const ch
     nk_launch_stop(&session);
     assert(session.is_running == false);
 
+    /* A child the host would not end keeps its session: the launcher goes on following it, and a
+     * later stop can still end it. Failing before: the session was marked stopped and its handle
+     * closed while the child ran on. */
+    {
+        NkProcessHandle real;
+        assert(nk_launch_prepare_session(&session, &game, root) == NK_OK);
+        assert(nk_launch_start(&session) == NK_OK);
+        child_pid = session.process.process_id;
+        native_test_make_unstoppable(&session.process, &real);
+        bool stopped = nk_launch_stop(&session);
+        bool followed = session.is_running && nk_launch_is_running(&session);
+        native_test_make_stoppable(&session.process, &real);
+        bool alive = !test_child_exited(child_pid, 0);
+        session.is_running = true;
+        assert(nk_launch_stop(&session));
+        assert(!session.is_running && test_child_exited(child_pid, 5000));
+        assert(!stopped && followed && alive);
+    }
+
     /* 6. Audit 2026-11-17 (F-a2e4f9bb): a bounded wait says whether it timed out apart from
      * the exit code. A child with no exit status (a signal on POSIX, 0xFFFFFFFF on Windows)
      * also reads as -1, and the headless routes reported such a crash as a timeout. */

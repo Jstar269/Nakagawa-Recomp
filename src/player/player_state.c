@@ -3468,6 +3468,19 @@ static bool player_session_has_boot_event(const char *path) {
     return found;
 }
 
+/* Ends the running game. False, with a card, when its process was not seen to end: the game then
+ * still counts as running, which keeps its saves and files closed to changes. */
+static bool player_stop_session(PlayerApp *app) {
+    if (nk_launch_stop(&app->launch_session)) return true;
+    fprintf(stderr, "[PLAYER] GAME_STOP_FAILED: game process %d was not seen to end\n",
+            app->launch_session.process.process_id);
+    app->close_confirmation_pending = false;
+    player_app_set_error(app, "GAME_STOP_FAILED", NK_UI_STR(ERROR_GAME_STOP_FAILED_TITLE),
+                         NK_UI_STR(ERROR_GAME_STOP_FAILED_MESSAGE),
+                         NK_UI_STR(ERROR_BACK_TO_LIBRARY), VIEW_LIBRARY);
+    return false;
+}
+
 /* A running child that never writes a boot event never started: a process
  * whose first thread did not run, or one stuck before the runtime's main. It is
  * stopped and reported, not kept as a running session with nothing on screen
@@ -3483,7 +3496,9 @@ static bool player_monitor_game_start(PlayerApp *app, uint64_t now_ms) {
     }
     /* A runtime diagnostic also proves the child reached main. Leave Quit to
        library to the player even when the first boot marker is missing. */
-    if (app->child_boot_event_seen || app->startup_stop[0]) return false;
+    if (app->child_boot_event_seen || app->startup_stop[0] || app->child_start_stop_failed) {
+        return false;
+    }
     if (player_session_has_boot_event(app->boot_event_file_path)) {
         app->child_boot_event_seen = true;
         player_dev_log_add(app, "runtime", "first boot event seen after %llu ms",
@@ -3507,7 +3522,13 @@ static bool player_monitor_game_start(PlayerApp *app, uint64_t now_ms) {
                        (unsigned long long)elapsed_ms);
     printf("[PLAYER] Game process %d wrote no boot event in %llu ms; stopping it\n",
            app->launch_session.process.process_id, (unsigned long long)elapsed_ms);
-    nk_launch_stop(&app->launch_session);
+    /* On Android the process number comes from the game itself. With none by now the game never
+       started, so there is no process to stop or to follow. */
+    if (app->launch_session.process.process_id <= 0) app->launch_session.is_running = false;
+    if (!player_stop_session(app)) {
+        app->child_start_stop_failed = true;
+        return false;
+    }
     player_drain_boot_events(app);
     app->is_game_running = false;
     app->close_confirmation_pending = false;
@@ -6926,6 +6947,7 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"RUNTIME_PREMATURE_EXIT", "Game didn't start"},
     {"RUNTIME_ERROR_EXIT", "Game closed"},
     {"RUNTIME_START_TIMEOUT", "Game didn't start"},
+    {"GAME_STOP_FAILED", "Game not stopped"},
     {"TITLE_DATA_MISSING", "Game data needed"},
     {"RUNTIME_PACKAGE_NOT_READY", "Game not ready"},
     /* Preparing the launch stopped (player_app_launch_finish): the card leads with a sentence,
@@ -8516,6 +8538,7 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
     app->launch_running_check_logged = false;
     app->child_boot_event_seen = false;
     app->child_boot_wait_noted = false;
+    app->child_start_stop_failed = false;
     app->launch_session.boot_event_file_path[0] = '\0';
     if (!player_prepare_boot_event_file(app)) {
         char cache_dir[MAX_PATH_LEN];
@@ -9646,7 +9669,7 @@ void player_app_stop_game_with_log(PlayerApp *app, char *path, size_t size) {
         return;
     }
     printf("[PLAYER] Stopping active game session...\n");
-    nk_launch_stop(&app->launch_session);
+    if (!player_stop_session(app)) return;
     player_drain_boot_events(app);
     app->is_game_running = false;
     app->close_confirmation_pending = false;
@@ -9702,7 +9725,7 @@ void player_app_stop_stalled_game(PlayerApp *app) {
     player_format_stall_details(app, stall_details, sizeof(stall_details));
 
     printf("[PLAYER] Stopping stalled game session...\n");
-    nk_launch_stop(&app->launch_session);
+    if (!player_stop_session(app)) return;
     player_drain_boot_events(app);
     app->is_game_running = false;
     app->close_confirmation_pending = false;
@@ -10604,6 +10627,10 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
     char stopped_disc_id[sizeof(app->last_error.subject_disc_id)];
     snprintf(stopped_disc_id, sizeof(stopped_disc_id), "%s",
              app->launch_session.disc_id);
+    /* A game that Stop could not end has ended while that card is still up: the card is out of
+       date, and the end is the one the player asked for, not a crash. */
+    const bool late_stop = app->active_view == VIEW_ERROR &&
+                           strcmp(app->last_error.error_code, "GAME_STOP_FAILED") == 0;
     app->is_game_running = false;
     app->close_confirmation_pending = false;
     player_clear_stalled_game_notice(app, true);
@@ -10664,6 +10691,8 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
            card, without a second notice after a clean quit from the game. */
         player_app_set_game_stop_error(app, "RUNTIME_SEMANTIC_BOUNDARY", app->startup_stop,
                                        0, code, elapsed_ms, stopped_disc_id, run_log);
+    } else if (late_stop) {
+        player_app_set_view(app, VIEW_LIBRARY);
     } else if (premature_exit) {
         player_app_set_game_stop_error(app, "RUNTIME_PREMATURE_EXIT", NULL, 0, code,
                                        elapsed_ms, stopped_disc_id, run_log);

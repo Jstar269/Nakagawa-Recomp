@@ -5968,6 +5968,7 @@ static bool player_keep_command_line_run_log(PlayerApp *app) {
 static void player_stop_command_line_game(PlayerApp *app) {
     char kept_log[NK_MAX_PATH];
     player_app_stop_game_with_log(app, kept_log, sizeof(kept_log));
+    if (app->is_game_running) return;   /* not stopped: GAME_STOP_FAILED is in the log */
     if (kept_log[0]) {
         printf("[PLAYER] Game output kept in %s\n", kept_log);
     } else if (app->boot_event_file_path[0] && nk_platform_file_exists(app->boot_event_file_path)) {
@@ -9340,8 +9341,12 @@ static int player_capture_screenshot(PlayerRun *run) {
             printf("[PLAYER] Checking that the game is still running.\n");
             if (nk_launch_is_running(&app->launch_session)) {
                 printf("[PLAYER] Child process is running. PID: %d\n", app->launch_session.process.process_id);
-                nk_launch_stop(&app->launch_session);
-                printf("[PLAYER] Child process stopped cleanly after the screenshot.\n");
+                if (nk_launch_stop(&app->launch_session)) {
+                    printf("[PLAYER] Child process stopped cleanly after the screenshot.\n");
+                } else {
+                    fprintf(stderr, "[PLAYER] GAME_STOP_FAILED: the child process was not seen to "
+                                    "end after the screenshot.\n");
+                }
             } else {
                 int code = nk_launch_wait(&app->launch_session, 0);
                 printf("[PLAYER] Child process exited with code %d\n", code);

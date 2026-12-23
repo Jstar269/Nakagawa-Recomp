@@ -40917,6 +40917,37 @@ int main(int argc, char **argv) {
         assert(dev_log_contains(rep, "after 5000 ms; still waiting"));
         assert(dev_log_contains(rep, "after 15000 ms; stopping it"));
 
+        /* A start that timed out and could not be stopped: the card says so once, the game still
+           counts as running, and the watch does not stop it again on every tick. */
+        {
+            NkProcessHandle real;
+            assert(player_app_launch_game(rep, 0));
+            rep->launch_time_ms = 20000;
+            native_test_make_unstoppable(&rep->launch_session.process, &real);
+            bool raised = !player_app_monitor_game_session(rep, 35000) && rep->is_game_running &&
+                          rep->active_view == VIEW_ERROR &&
+                          strcmp(rep->last_error.error_code, "GAME_STOP_FAILED") == 0;
+            player_app_error_recover(rep);
+            bool once = !player_app_monitor_game_session(rep, 36000) && rep->is_game_running &&
+                        rep->active_view == VIEW_LIBRARY;
+            native_test_make_stoppable(&rep->launch_session.process, &real);
+            player_app_stop_game(rep);
+            assert(raised && once && !rep->is_game_running);
+
+            /* With no process number the game never said it started (Android), so there is
+               nothing to follow: the timeout ends the session as before. */
+            assert(player_app_launch_game(rep, 0));
+            rep->launch_time_ms = 20000;
+            native_test_make_unstoppable(&rep->launch_session.process, &real);
+            rep->launch_session.process.process_id = 0;
+            bool ended = player_app_monitor_game_session(rep, 35000) && !rep->is_game_running &&
+                         strcmp(rep->last_error.error_code, "RUNTIME_START_TIMEOUT") == 0;
+            native_test_make_stoppable(&rep->launch_session.process, &real);
+            nk_platform_terminate_process(&rep->launch_session.process);
+            nk_platform_close_process(&rep->launch_session.process);
+            assert(ended);
+        }
+
         /* A child whose first boot event is in the session file is starting,
            however long its window takes: the deadline no longer applies. The
            test appends the event the runtime would write. */
@@ -41132,6 +41163,53 @@ int main(int argc, char **argv) {
             assert(!rep->stalled_game_notice_visible);
         }
         set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "");
+
+        /* A game that Stop could not end may still write its save: it goes on counting as running,
+           which keeps its saves and files closed to changes, and the player is told. Failing
+           before: every one of these opened while the game ran on. */
+        set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "1");
+        for (int stalled = 0; stalled < 2; ++stalled) {
+            NkProcessHandle real;
+            assert(player_app_launch_game(rep, first_index));
+            assert(!player_app_monitor_game_session(rep, 12000));
+            assert(append_runtime_event(rep->boot_event_file_path,
+                "BOOT_EVENT phase=stalled observation=no_new_flip "
+                "no_frame_vblanks=1800 seconds=30 ready=1 delay=2 wait=3 spin=4\n"));
+            assert(!player_app_monitor_game_session(rep, 43000));
+            bool noticed = rep->stalled_game_notice_visible;
+            native_test_make_unstoppable(&rep->launch_session.process, &real);
+            if (stalled) player_app_stop_stalled_game(rep);
+            else player_app_stop_game(rep);
+            bool kept = rep->is_game_running && rep->launch_session.is_running &&
+                        rep->launch_session.shared_stick_lock.held &&
+                        nk_platform_file_exists(rep->boot_event_file_path) &&
+                        rep->stalled_game_notice_visible;
+            bool blocked = player_app_removal_blocker(rep, first_index) != NULL &&
+                           player_app_saves_blocker(rep, first_index) != NULL;
+            bool told = rep->active_view == VIEW_ERROR &&
+                        strcmp(rep->last_error.error_code, "GAME_STOP_FAILED") == 0 &&
+                        strcmp(rep->last_error.title, "Couldn't stop the game") == 0 &&
+                        strstr(rep->last_error.message, "may still be running") != NULL &&
+                        strcmp(player_error_badge(&rep->last_error), "Game not stopped") == 0 &&
+                        rep->last_error.retry == PLAYER_ERROR_RETRY_NONE;
+            bool followed = !player_app_monitor_game_session(rep, 43500) && rep->is_game_running;
+            native_test_make_stoppable(&rep->launch_session.process, &real);
+            rep->launch_session.is_running = true;
+            if (stalled) {
+                /* Stop again, once it can end. */
+                player_app_stop_stalled_game(rep);
+                assert(strcmp(rep->last_error.error_code, "RUNTIME_NO_NEW_FRAMES") == 0);
+            } else {
+                /* It ends by itself while the card is up: no crash card for a stop asked for. */
+                nk_platform_terminate_process(&rep->launch_session.process);
+                assert(player_app_monitor_game_session(rep, 44000));
+                assert(rep->active_view == VIEW_LIBRARY);
+            }
+            assert(noticed && kept && blocked && told && followed);
+            assert(!rep->is_game_running && !rep->launch_session.shared_stick_lock.held);
+            assert(player_app_saves_blocker(rep, first_index) == NULL);
+        }
+        set_environment_value("NK_REPEAT_LAUNCH_HOLD_OPEN", "");
 
         /* #1289: a live synthetic runtime presents, then stops presenting.
            Its watchdog event must surface a notice at 30 seconds, clear on a

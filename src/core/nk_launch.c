@@ -3345,14 +3345,17 @@ int nk_launch_wait_status(NkLaunchSession *session, int timeout_ms, bool *timed_
     return code;
 }
 
-void nk_launch_stop(NkLaunchSession *session) {
-    if (!session) return;
+bool nk_launch_stop(NkLaunchSession *session) {
+    if (!session) return true;
     if (session->is_running) {
         nk_platform_terminate_process(&session->process);
+        /* It may still write its save: keep the handle that follows it and the stick lock. */
+        if (session->process.is_active) return false;
         session->is_running = false;
     }
     nk_platform_close_process(&session->process);
     launch_stick_give_back(session);
+    return true;
 }
 
 static bool launch_run_log_disc_id_ok(const char *disc_id) {

@@ -318,6 +318,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `EXITED_ZERO_BEFORE_FRAMEBUFFER_SETUP` | report | The runtime exited cleanly before the game set up its display. |
 | `EXITED_ZERO_BEFORE_HLE` | report | The runtime exited cleanly before the game's first system call. |
 | `EXPERIMENTAL_LAUNCH_UNAVAILABLE` | player | Launch now was asked for an experimental title; it is refused and the title is not added. Add and build it from its page, then start it with `--launch-title=<disc ID>` ([Experimental titles from the command line](TITLE_TESTING.md#experimental-titles-from-the-command-line)). |
+| `GAME_STOP_FAILED` | player | The game was asked to stop, but its process was not seen to end. It still counts as running, so its saves and files stay closed to changes. |
 | `GUEST_ACTIVITY_UNVERIFIED` | report | The runtime's telemetry did not show a system call. |
 | `GUEST_EXIT_REQUESTED` | report | After presenting frames, the game asked to exit (`sceKernelExitGame`) and the runtime ended with status 0. The launch log holds what the game printed first. |
 | `GUEST_THREADS_ASLEEP` | report | After presenting frames, every remaining game thread went to sleep (`sceKernelSleepThread`) and nothing was left to wake one, so the runtime ended with status 0 (`GUEST_THREADS_ASLEEP` in its output). |

@@ -49,7 +49,9 @@
 #else
 #include <dirent.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -709,3 +711,46 @@ const char *native_test_get_real_config_probe(void) {
 const char *native_test_get_real_config_probe_at(size_t index) {
     return index < g_real_config_count ? g_real_config[index].path : "";
 }
+
+#if defined(_WIN32) || defined(_WIN64)
+static HANDLE g_unstoppable;
+
+void native_test_make_unstoppable(NkProcessHandle *process, NkProcessHandle *real) {
+    assert(!g_unstoppable && process->is_active && process->native_handle);
+    *real = *process;
+    assert(DuplicateHandle(GetCurrentProcess(), (HANDLE)real->native_handle, GetCurrentProcess(),
+                           &g_unstoppable, SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                           0));
+    process->native_handle = g_unstoppable;
+    process->job_handle = NULL;
+}
+
+void native_test_make_stoppable(NkProcessHandle *process, const NkProcessHandle *real) {
+    /* A session that let go of the child has closed the handle itself. */
+    if (process->native_handle == g_unstoppable) assert(CloseHandle(g_unstoppable));
+    g_unstoppable = NULL;
+    *process = *real;
+}
+#else
+static pid_t g_unstoppable;
+
+void native_test_make_unstoppable(NkProcessHandle *process, NkProcessHandle *real) {
+    assert(!g_unstoppable && process->is_active);
+    *real = *process;
+    g_unstoppable = fork();
+    assert(g_unstoppable >= 0);
+    if (g_unstoppable == 0) {
+        (void)alarm(120);   /* a test that aborts leaves nothing behind for long */
+        for (;;) (void)pause();
+    }
+    process->process_id = (int)g_unstoppable;
+    process->native_handle = (void *)(intptr_t)g_unstoppable;
+}
+
+void native_test_make_stoppable(NkProcessHandle *process, const NkProcessHandle *real) {
+    assert(g_unstoppable > 0 && kill(g_unstoppable, SIGKILL) == 0);
+    assert(waitpid(g_unstoppable, NULL, 0) == g_unstoppable);
+    g_unstoppable = 0;
+    *process = *real;
+}
+#endif

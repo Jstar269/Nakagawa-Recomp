@@ -1917,6 +1917,7 @@ class AndroidAppContractTests(unittest.TestCase):
             (work / "title.exit").unlink()
             (work / "title.pid").unlink()
             self.assertEqual(launcher("query"), running)
+            self.assertEqual(launcher("stop"), running, "a title that has not started yet was not stopped")
 
     @staticmethod
     def _build_title_shim(work: Path) -> Path:
