@@ -5723,6 +5723,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         int index = player_app_find_built_game(app, app->launch_session.disc_id, app->running_iso_path);
         if (index >= 0 && nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_LIBRARY) {
             app->selected_game_index = index;
+            player->title_game = player_game_identity(&app->games[index]);
             nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
             (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_TITLE);
         }

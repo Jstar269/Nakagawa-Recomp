@@ -2053,7 +2053,8 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                                 bool background_pending) {
     if (!t->mode) return;
     if (t->fake_game_running && app->is_game_running && !app->boot_event_file_path[0] &&
-        player_ui_nk_test_route(g_ui_test_next_ui) == PLAYER_UI_ROUTE_TITLE) {
+        (player_ui_nk_test_route(g_ui_test_next_ui) == PLAYER_UI_ROUTE_TITLE ||
+         getenv("NK_UI_TEST_GAME_EVENTS_IN_LIBRARY"))) {
         const char *events = getenv("NK_UI_TEST_GAME_EVENTS");
         if (events && strlen(events) < sizeof(app->boot_event_file_path) &&
             strlen(events) < sizeof(app->launch_session.boot_event_file_path)) {
