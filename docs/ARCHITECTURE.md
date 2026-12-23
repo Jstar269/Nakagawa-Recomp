@@ -1130,10 +1130,12 @@ does not establish speculative callback timeout policy or Message Pipe argument-
 
 ### Package-local program replacement (`sceKernelLoadExec`)
 
-`sceKernelLoadExec` accepts only a `ms0:/` guest path that exactly matches a required,
-runtime-placed guest program in the running package's validated module manifest. The package's
-module directory supplies the corresponding project-built image; the loader does not resolve an
-arbitrary host path. The parameter block's argument bytes are copied before the current guest
+`sceKernelLoadExec` accepts only a `ms0:/`, `disc0:/` or `umd0:/` guest path that matches a
+required, runtime-placed guest program in the running package's validated module manifest, without
+regard to letter case. `disc0:` and `umd0:` name the same disc. The build declares a game's own
+relocatable user-mode programs under their disc paths, as it does every guest module on the disc.
+The package's module directory supplies the corresponding project-built image; the loader does not
+resolve an arbitrary host path. The parameter block's argument bytes are copied before the current guest
 thread exits. The driver then resets guest RAM, executable-span ownership, scheduler threads and
 waits, module/export records, callback and kernel-object tables, partition allocations, file
 descriptors, utility-dialog state, and guest audio/SAS/media-player state. Package configuration,
@@ -1142,7 +1144,10 @@ new module starts at its `module_start` with its own `$gp` and the copied `argle
 new root stack.
 
 This is a synthetic program-replacement contract. Unsupported target classes and arguments fail
-closed with a named refusal; no network route participates in loading or validation.
+closed with a named refusal, which gives a disc program's whole path. The build declares no copy of
+the main executable and no fixed-address program linked over it, so a LoadExec of either, a return
+to the main program included, is still refused ([#3519](https://github.com/Jstar269/nakagawa-recomp/issues/3519));
+no network route participates in loading or validation.
 
 ### Clocks
 

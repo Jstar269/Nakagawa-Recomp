@@ -2452,15 +2452,19 @@ static unsigned s_rt_start_calls, s_rt_stop_calls;
 static uint32_t s_rt_start_gp, s_rt_start_a0, s_rt_start_a1;
 static uint32_t s_rt_start_words[2];
 
-static void rt_alpha_start(CpuState *s) {
+static void rt_program_start(CpuState *s) {
     s_rt_start_calls++;
     s_rt_start_gp = s->r[28];
     s_rt_start_a0 = s->r[4];
     s_rt_start_a1 = s->r[5];
     for (unsigned i = 0; i < 2u; i++)
         s_rt_start_words[i] = s->r[5] && s->r[4] >= (i + 1u) * 4u ? MEM_R32(s->r[5] + i * 4u) : 0u;
-    MEM_W32(s_rt_alpha_base + RT_BSS_MARK, RT_START_MARK);
     s->r[2] = 0u;
+}
+
+static void rt_alpha_start(CpuState *s) {
+    rt_program_start(s);
+    MEM_W32(s_rt_alpha_base + RT_BSS_MARK, RT_START_MARK);
 }
 
 static int s_rt_stop_priority;
@@ -3345,6 +3349,138 @@ static void test_runtime_placed_upper_case_libfont(void) {
     remove(libfont_path);
 }
 
+/* sceKernelLoadExec of a program on the game's own disc (#3519): the title starts one of its other
+ * programs, which the package declares under its disc path. The request replaces the program as an
+ * ms0: one does: the scheduler and the guest state are reset, and the program's module_start runs
+ * with its own $gp and the arguments the old program passed. The steps after the request are the
+ * driver's LoadExec loop.
+ * MUTANT: take only ms0: in loadexec_declared_program -- the declared disc program is refused.
+ * MUTANT: drop the device check there -- the declared flash0: module passes the path check.
+ * MUTANT: drop the other disc name -- the umd0: spelling is refused. */
+#define RT_PROGRAM_OLD_ENTRY 0x09300000u
+#define RT_PROGRAM_STAGE 0x08908000u
+static uint32_t s_rt_program_base;
+static const SrModuleFunc s_rt_program_funcs[] = {
+    {RT_START, 2u, rt_program_start},
+    {RT_STOP, 2u, rt_alpha_stop},
+};
+static SrModuleCode s_rt_program_code = {
+    "rt-program.prx", 0u, 0u, 0u, RT_MEM_SPAN, 0x40u, 1u, NULL, &s_rt_program_base,
+    s_rt_program_funcs, 2u, s_rt_alpha_spans, 1u, 0u, 0u,
+};
+static int s_rt_program_returned;
+
+static uint32_t rt_loadexec(CpuState *s, const char *guest_path, uint32_t param) {
+    title_hle_write_cstr(RT_PATH_ADDR, guest_path);
+    s->r[4] = RT_PATH_ADDR;
+    s->r[5] = param;
+    return sr_syscall(s, NID_SCE_KERNEL_LOAD_EXEC);
+}
+
+static void rt_program_old_fn(CpuState *s) {
+    MEM_W32(RT_ARG_ADDR, 0x11223344u);
+    MEM_W32(RT_ARG_ADDR + 4u, 0x55667788u);
+    MEM_W32(RT_OPTION_ADDR, 16u);                  /* SceKernelLoadExecParam: size, args, argp, key */
+    MEM_W32(RT_OPTION_ADDR + 4u, 8u);
+    MEM_W32(RT_OPTION_ADDR + 8u, RT_ARG_ADDR);
+    MEM_W32(RT_OPTION_ADDR + 12u, 0u);
+    (void)rt_loadexec(s, "umd0:/PSP_GAME/USRDIR/RT-PROGRAM.PRX", RT_OPTION_ADDR);
+    s_rt_program_returned = 1;
+}
+
+static void test_loadexec_disc_program(void) {
+    extern void sr_hle_test_partition_reset(void);
+    extern void sr_hle_test_loadexec_program_reset(void);
+    static const struct { const char *guest, *want, *what; } paths[] = {
+        {"disc0:/PSP_GAME/USRDIR/rt-program.prx", "LOAD_EXEC_SCHEDULER_UNAVAILABLE",
+         "LoadExec disc program: the declared disc0: path passes the path and file checks"},
+        {"umd0:/PSP_GAME/USRDIR/rt-program.prx", "LOAD_EXEC_SCHEDULER_UNAVAILABLE",
+         "LoadExec disc program: umd0: names the same program"},
+        {"disc0:/PSP_GAME/USRDIR/rt-other.prx",
+         "LOAD_EXEC_PACKAGE_PATH_REFUSED: program 'disc0:/PSP_GAME/USRDIR/rt-other.prx'",
+         "LoadExec disc program: an undeclared disc program is refused with its path"},
+        {"disc0:/PSP_GAME/USRDIR/rt-beta.prx",
+         "LOAD_EXEC_PACKAGE_PATH_REFUSED: program 'disc0:/PSP_GAME/USRDIR/rt-beta.prx'",
+         "LoadExec disc program: an optional module is refused with its path"},
+        {"disc0:/PSP_GAME/USRDIR/rt-gamma.prx",
+         "LOAD_EXEC_PROGRAM_SOURCE_REFUSED: program 'disc0:/PSP_GAME/USRDIR/rt-gamma.prx'",
+         "LoadExec disc program: a declared program with no translation is refused with its path"},
+        {"ms0:/PSP_GAME/USRDIR/rt-program.prx",
+         "LOAD_EXEC_PACKAGE_PATH_REFUSED: program 'rt-program.prx'",
+         "LoadExec disc program: the disc program's path on ms0: is another file"},
+        {"flash0:/kd/rt-flash.prx", "LOAD_EXEC_PACKAGE_PATH_REFUSED: program 'rt-flash.prx'",
+         "LoadExec disc program: a declared module on another device is refused"},
+        {"disc0:/PSP_GAME/USRDIR/A-FOLDER-WITH-A-LONG-NAME/ANOTHER-ONE-BELOW-IT/rt-other.prx",
+         "LOAD_EXEC_PACKAGE_PATH_REFUSED: program 'rt-other.prx'",
+         "LoadExec disc program: a path too long for the message is named by its file"},
+    };
+    const uint32_t loaded_end = s_fixture_loaded_end;
+    char program_path[1024];
+    const char *out;
+    sr_hle_test_module_reset();
+    sr_hle_test_partition_reset();
+    sr_module_code_reset();
+    runtime_module_path(program_path, sizeof(program_path), "rt-program.prx");
+    expect(write_runtime_module_prx(program_path, 7u) &&
+               runtime_module_identity(program_path, &s_rt_program_code),
+           "LoadExec disc program: the program fixture is written");
+    sr_module_code_register(&s_rt_program_code);
+
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        const uint32_t refused = strstr(paths[i].want, "_REFUSED") ? 1u : 0u;
+        CpuState cpu;
+        memset(&cpu, 0, sizeof(cpu));
+        rt_capture_begin();
+        const uint32_t rc = rt_loadexec(&cpu, paths[i].guest, 0u);
+        out = rt_capture_end();
+        expect(rc == 0x80020002u && strstr(out, paths[i].want) != NULL &&
+                   sr_hle_test_unmodelled_stops() == stops + refused, paths[i].what);
+    }
+
+    s_fixture_loaded_end = 0x08a00000u;   /* a main image in user RAM, as a game's is */
+    sr_hle_test_partition_reset();
+    sr_test_register_guest_fn(RT_PROGRAM_OLD_ENTRY, rt_program_old_fn);
+    s_rt_program_returned = 0;
+    s_rt_start_calls = 0;
+    memset(s_cpu, 0, sizeof(*s_cpu));
+    sched_run(RT_PROGRAM_OLD_ENTRY, 0u, 0u);
+    SrLoadExecRequest request;
+    memset(&request, 0, sizeof(request));
+    expect(sr_hle_loadexec_take(&request) && !s_rt_program_returned && s_rt_start_calls == 0u &&
+               request.arglen == 8u && request.args,
+           "LoadExec disc program: the call does not return, and queues the program and its arguments");
+    uint32_t entry = 0u, gp = 0u;
+    expect(sched_reset_for_loadexec(), "LoadExec disc program: the scheduler retires the old program");
+    sr_hle_loadexec_reset_guest_state();
+    const int booted = sr_hle_loadexec_boot_module(request.guest_path, &entry, &gp);
+    expect(booted && entry == s_rt_program_base + RT_START && gp == s_rt_program_base + RT_GP_LINK,
+           "LoadExec disc program: the program is placed, with its module_start and $gp");
+    if (booted && request.args) {
+        memcpy(SR_HOST(RT_PROGRAM_STAGE), request.args, request.arglen);
+        memset(s_cpu, 0, sizeof(*s_cpu));
+        s_cpu->r[4] = request.arglen;
+        s_cpu->r[5] = RT_PROGRAM_STAGE;
+        s_cpu->r[29] = 0x09f00000u;
+        sched_set_guest_process_gp(gp);
+        sched_run(entry, request.arglen, RT_PROGRAM_STAGE);
+        sr_hle_loadexec_finish();
+    }
+    expect(s_rt_start_calls == 1u && s_rt_start_gp == gp && s_rt_start_a0 == 8u &&
+               s_rt_start_words[0] == 0x11223344u && s_rt_start_words[1] == 0x55667788u,
+           "LoadExec disc program: module_start runs once with its own $gp and the copied arguments");
+
+    sr_hle_loadexec_release(&request);
+    sr_hle_loadexec_reset_guest_state();
+    sr_hle_test_loadexec_program_reset();
+    sr_test_guest_fn_reset();
+    s_fixture_loaded_end = loaded_end;
+    sr_hle_test_module_reset();
+    sr_hle_test_partition_reset();
+    sr_module_code_reset();
+    remove(program_path);
+}
+
 static TCB *fixture_thread(uint32_t uid, int state, int priority);
 static int write_runtime_module_bytes(const char *path, const uint8_t *bytes, size_t size) {
     FILE *f = fopen(path, "wb");
@@ -4183,6 +4319,7 @@ static void test_runtime_placed_modules(void) {
     test_runtime_placed_guest_owned_library();
     test_runtime_placed_guest_owned_mpeg();
     test_runtime_placed_upper_case_libfont();
+    test_loadexec_disc_program();
 
     sr_hle_test_module_reset();
     sr_hle_test_partition_reset();

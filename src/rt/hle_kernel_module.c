@@ -2134,7 +2134,7 @@ static uint32_t h_SelfStopUnloadModule(CpuState *s) {
     return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
 }
 
-int loadexec_manifest_file_safe(const char *file) {
+static int loadexec_manifest_file_safe(const char *file) {
     if (!file || !file[0] || file[0] == '/' || file[0] == '\\' || strchr(file, ':'))
         return 0;
     const char *part = file;
@@ -2149,6 +2149,35 @@ int loadexec_manifest_file_safe(const char *file) {
     return 1;
 }
 
+static int loadexec_path_on_disc(const char *path) {
+    return module_path_on_device(path, "disc0:") || module_path_on_device(path, "umd0:");
+}
+
+/* The program a sceKernelLoadExec path names: a required, runtime-placed module the package
+ * declares on ms0: or on the game's own disc. disc0: and umd0: name the same disc, so a program
+ * declared under one is found under the other. On success `declared` holds the path as the
+ * package declares it, apart from letter case, and *file_out its module file. */
+int loadexec_declared_program(const char *guest_path, char *declared, size_t size,
+                              const char **file_out) {
+    const int on_disc = loadexec_path_on_disc(guest_path);
+    if (!on_disc && !module_path_on_device(guest_path, "ms0:")) return 0;
+    const char *other = module_path_on_device(guest_path, "umd0:") ? "disc0" : "umd0";
+    for (int alias = 0; alias <= on_disc; alias++) {
+        const char *file = NULL;
+        int required = 0;
+        SrGuestModulePlacement placement = SR_GUEST_MODULE_FIXED;
+        int n = snprintf(declared, size, "%s%s", alias ? other : "",
+                         alias ? strchr(guest_path, ':') : guest_path);
+        if (n < 0 || (size_t)n >= size) return 0;
+        if (!sr_title_config_guest_module(declared, &file, NULL, &required, &placement)) continue;
+        if (!required || placement != SR_GUEST_MODULE_RUNTIME || !loadexec_manifest_file_safe(file))
+            return 0;
+        *file_out = file;
+        return 1;
+    }
+    return 0;
+}
+
 /* The last component of a guest path (after the last '/', '\\' or device ':'). */
 static const char *loadexec_path_basename(const char *path) {
     const char *base = path;
@@ -2157,8 +2186,15 @@ static const char *loadexec_path_basename(const char *path) {
     return base;
 }
 
+/* How a refusal names the program: its whole path on the game's disc, which says which of the
+ * disc's programs is missing (#3519), and otherwise, or past what the message holds, its file. */
+static const char *loadexec_refused_name(const char *path) {
+    return loadexec_path_on_disc(path) && strlen(path) <= 72u ? path : loadexec_path_basename(path);
+}
+
 static uint32_t h_LoadExec(CpuState *s) {
     char guest_path[sizeof(s_loadexec_request.guest_path)];
+    char program[sizeof(s_loadexec_request.guest_path)];
     if (!A0 || !guest_cstr(A0, guest_path, sizeof(guest_path)))
         return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
 
@@ -2166,24 +2202,19 @@ static uint32_t h_LoadExec(CpuState *s) {
      * is accepted never returns, and the refused program here is one the PSP would have started.
      * Returning an error let a title retry forever on a black screen (Mega Man: Maverick Hunter X,
      * ULUS10068, choosing its bundled second program: 12,638 refusals), so both refusals stop the
-     * run by name, once, with the program's file name (AGENTS.md section 6). */
+     * run by name, once, with the program's name (AGENTS.md section 6). */
     const char *file = NULL;
-    int required = 0;
-    SrGuestModulePlacement placement = SR_GUEST_MODULE_FIXED;
-    if (!loadexec_ms0_path(guest_path) ||
-        !sr_title_config_guest_module(guest_path, &file, NULL, &required, &placement) ||
-        !required || placement != SR_GUEST_MODULE_RUNTIME ||
-        !loadexec_manifest_file_safe(file)) {
+    if (!loadexec_declared_program(guest_path, program, sizeof(program), &file)) {
         return hle_unmodelled_stop(hle_import_name(sr_last_nid),
-                                   "LOAD_EXEC_PACKAGE_PATH_REFUSED: program '%.64s' is not a required "
-                                   "runtime program in this package's declared ms0 namespace",
-                                   loadexec_path_basename(guest_path));
+                                   "LOAD_EXEC_PACKAGE_PATH_REFUSED: program '%.72s' is not a required "
+                                   "runtime program this package declares",
+                                   loadexec_refused_name(guest_path));
     }
     if (!loadexec_module_file_matches_translation(file)) {
         return hle_unmodelled_stop(hle_import_name(sr_last_nid),
-                                   "LOAD_EXEC_PROGRAM_SOURCE_REFUSED: program '%.64s' is missing, "
+                                   "LOAD_EXEC_PROGRAM_SOURCE_REFUSED: program '%.72s' is missing, "
                                    "untranslated, or differs from the built module identity",
-                                   loadexec_path_basename(guest_path));
+                                   loadexec_refused_name(guest_path));
     }
     if (hle_loadexec_dialog_busy()) {
         fprintf(stderr, "LOAD_EXEC_DIALOG_ACTIVE_SYNTHETIC: refusing program replacement "
@@ -2259,7 +2290,7 @@ static uint32_t h_LoadExec(CpuState *s) {
     }
     memset(&s_loadexec_request, 0, sizeof(s_loadexec_request));
     snprintf(s_loadexec_request.guest_path, sizeof(s_loadexec_request.guest_path), "%s",
-             guest_path);
+             program);
     s_loadexec_request.arglen = arglen;
     s_loadexec_request.args = args;
     s_loadexec_pending = 1;
