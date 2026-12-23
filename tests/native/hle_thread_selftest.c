@@ -44227,6 +44227,79 @@ static void test_ge_raster_cells_match_psp(void) {
     }
 }
 
+/* The DXT cells of PSP-GE-FAMILY-001 (#2808, 2026-12-23, PSP-3000, system software 6.61): four
+ * generated 4x4 blocks drawn 1:1 with REPLACE/RGBA into the PSP-GE-RASTER-001 window over black,
+ * or, for the alpha, over white with blend factors FIX 0 and source alpha. */
+static const struct {
+    const char *name;
+    uint8_t seed, first, format, alpha;     /* first: the first block's byte in the seed's stream */
+    uint64_t psp;
+} s_dxt_psp[] = {
+    {"tx-dxt1-a", 9u, 0u, 8u, 0u, 0xc43ada65116a9c75ull},
+    {"tx-dxt1-b", 9u, 32u, 8u, 0u, 0x3ffee2f5d6575d99ull},
+    {"tx-dxt3-a", 10u, 0u, 9u, 0u, 0x4eec09a3c9e9d173ull},
+    {"tx-dxt3-b", 10u, 64u, 9u, 0u, 0x68a371e9a5fb1053ull},
+    {"tx-dxt5-a", 11u, 0u, 10u, 0u, 0x9c62d144234fbb7aull},
+    {"tx-dxt5-b", 11u, 64u, 10u, 0u, 0x25c591f7a8f6c0daull},
+    {"al-dxt1", 9u, 0u, 8u, 1u, 0x2590af3457808025ull},
+    {"al-dxt3", 10u, 0u, 9u, 1u, 0x871bd92e5f98d045ull},
+    {"al-dxt5-a", 11u, 0u, 10u, 1u, 0x0eeb6795f3aaa03aull},
+    {"al-dxt5-b", 11u, 64u, 10u, 1u, 0x24276e2096927959ull},
+};
+
+/* Byte `i` of the probe's generated stream `seed`. */
+static uint8_t dxt_byte(uint32_t seed, uint32_t i) {
+    uint32_t x = seed * 0x9e3779b9u + i * 0x85ebca6bu + 0x165667b1u;
+    x ^= x >> 15;
+    x *= 0x2c1b3c6du;
+    x ^= x >> 12;
+    x *= 0x297a2d39u;
+    x ^= x >> 15;
+    return (uint8_t)(x >> 24);
+}
+
+static void test_dxt_blocks_match_psp(void) {
+    CpuState cpu;
+    reset_fixture();
+    sr_hle_init();
+    const uint32_t list = 0x08900000u, vtx = 0x08904000u, blocks = 0x08910000u;
+    const uint32_t fb = 0x04000000u + GR_FB_OFFSET;
+    uint32_t tex[GR_T_COUNT];
+    for (uint32_t t = 0; t < GR_T_COUNT; t++) tex[t] = blocks;
+    for (size_t k = 0; k < sizeof(s_dxt_psp) / sizeof(s_dxt_psp[0]); k++) {
+        struct gr_cell c = {.name = s_dxt_psp[k].name, .kind = GR_K_SPRITE, .psm = 3u, .tex = GR_T_8888};
+        uint32_t px[GR_N];
+        c.w[0] = 0xc3000000u | s_dxt_psp[k].format;
+        if (s_dxt_psp[k].alpha) {
+            c.w[1] = 0x21000001u;
+            c.w[2] = 0xdf00002au;
+        }
+        for (uint32_t i = 0; i < 64u; i++)
+            MEM_W8(blocks + i, dxt_byte(s_dxt_psp[k].seed, s_dxt_psp[k].first + i));
+        memset(SR_HOST(fb), 0, GR_STRIDE * GR_ROWS * 4u);
+        for (uint32_t i = 0; i < GR_N; i++)
+            MEM_W32(fb + ((GR_WY + i / GR_WW) * GR_STRIDE + GR_WX + i % GR_WW) * 4u,
+                    s_dxt_psp[k].alpha ? 0xffffffffu : 0u);
+        (void)gr_vertices(&c, (uint32_t *)SR_HOST(vtx));
+        (void)gr_list(&c, vtx, tex, 0u, (uint32_t *)SR_HOST(list));
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = list;
+        const uint32_t qid = sr_syscall(&cpu, NID_SCE_GE_LIST_ENQUEUE);
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = qid;
+        const uint32_t sync = sr_syscall(&cpu, NID_SCE_GE_LIST_SYNC);
+        for (uint32_t i = 0; i < GR_N; i++)
+            px[i] = MEM_R32(fb + ((GR_WY + i / GR_WW) * GR_STRIDE + GR_WX + i % GR_WW) * 4u);
+        const uint64_t digest = gr_digest(px);
+        char msg[96];
+        snprintf(msg, sizeof(msg), "PSP-GE-FAMILY-001 %s: the DXT window matches the PSP", c.name);
+        if (digest != s_dxt_psp[k].psp)
+            fprintf(stderr, "  %s: 0x%016llx, first pixels %08x %08x\n", c.name,
+                    (unsigned long long)digest, (unsigned)px[0], (unsigned)px[1]);
+        expect(sync == 0u && digest == s_dxt_psp[k].psp, msg);
+    }
+}
+
 /* ==== GE weight cells (PSP-GE-WEIGHT-001, #343) ====
  * The lists of probe_ge_sample.c's CASE=ge-weight, through production dispatch and the software
  * GE, checked against the raw windows a PSP-3000 recorded (docs/HARDWARE_ORACLE.md;
@@ -84499,6 +84572,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_stall_alias_linear_from_uncached_list();
     test_ge_linear_filter_stays_inside_region();
     test_ge_raster_cells_match_psp();
+    test_dxt_blocks_match_psp();
     test_ge_weight_cells_match_psp();
     test_ge_alpha_only_clear_keeps_colour_under_dither();
     test_ge_depth_bounds_and_through_z_match_psp();
