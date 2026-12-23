@@ -873,6 +873,22 @@ def _cfg_graph(image, ranges, entries):
     return state, node_index
 
 
+def _cfg_owning_edges(state, node_index, index):
+    """(target, target node, kind) of each edge that carries ownership from node ``index`` to
+    another node: the one rule for both ownership walks, canonical_cfg_state's and
+    static_coverage's."""
+    for edge_index in range(state.edge_offsets[index], state.edge_offsets[index + 1]):
+        target = state.edge_targets[edge_index]
+        if target == _CFG_NONE:
+            continue
+        kind_id = state.edge_kinds[edge_index]
+        if kind_id in _CFG_NON_OWNING_KINDS:
+            continue
+        target_index = node_index.get(target)
+        if target_index is not None:
+            yield target, target_index, kind_id
+
+
 def canonical_cfg_state(image, ranges=None, entries=None):
     """Build compact canonical CFG semantic state without report projections."""
     state, node_index = _cfg_graph(image, ranges, entries)
@@ -901,16 +917,7 @@ def canonical_cfg_state(image, ranges=None, entries=None):
             if index in seen:
                 continue
             seen.add(index)
-            for edge_index in range(state.edge_offsets[index], state.edge_offsets[index + 1]):
-                target = state.edge_targets[edge_index]
-                if target == _CFG_NONE:
-                    continue
-                kind_id = state.edge_kinds[edge_index]
-                if kind_id in _CFG_NON_OWNING_KINDS:
-                    continue
-                target_index = node_index.get(target)
-                if target_index is None:
-                    continue
+            for target, target_index, kind_id in _cfg_owning_edges(state, node_index, index):
                 if target in entry_set and target != entry:
                     source = state.addresses[index]
                     state._incoming.setdefault(target_index, set()).add((source, entry, kind_id))
@@ -1033,13 +1040,7 @@ def _coverage_owners(state, node_index, translated, interpreted):
     while pending:
         index = pending.pop()
         owners = (first[index], second[index])
-        for edge_index in range(state.edge_offsets[index], state.edge_offsets[index + 1]):
-            target = state.edge_targets[edge_index]
-            if target == _CFG_NONE or state.edge_kinds[edge_index] in _CFG_NON_OWNING_KINDS:
-                continue
-            target_index = node_index.get(target)
-            if target_index is None:
-                continue
+        for target, target_index, _kind in _cfg_owning_edges(state, node_index, index):
             if target_index in entry_nodes:
                 if any(owner not in (_CFG_NONE, target) for owner in owners):
                     interior.add(target_index)
