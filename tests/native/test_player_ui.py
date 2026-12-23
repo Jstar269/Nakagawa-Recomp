@@ -8742,6 +8742,23 @@ class NativePlayerUiTests(unittest.TestCase):
         shoulder = self.next_ui_run("settings", ("WAIT_MS=100", "PAD_LEFT_SHOULDER", "WAIT_MS=150"))
         self.assertNotEqual(shoulder["frames"][-1]["view"], "settings")  # type: ignore[index]
 
+    def test_next_ui_controls_page_stays_from_its_first_frame(self) -> None:
+        """A press that comes before the page was first drawn is tried on it as well. Failing
+        before: LB went on to About, and B queued the library's quit question."""
+        to_page = ("WAIT_MS=100",) + ("KEY_DOWN",) * 3 + ("KEY_RIGHT", "KEY_DOWN", "KEY_RETURN")
+        for press in ("PAD_LEFT_SHOULDER", "PAD_START", "PAD_EAST"):
+            with self.subTest(press=press):
+                run = self.next_ui_run("settings", to_page + (press, "WAIT_MS=150"))
+                self.assertEqual([view for view, _ in self.screens(run)], ["settings", "controller"])
+        out = self.next_ui_run(
+            "settings", to_page + ("PAD_EAST", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100",
+                                   "KEY_ESCAPE", "WAIT_MS=150"))
+        direct = self.next_ui_run(
+            "settings", to_page + ("WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100", "KEY_ESCAPE",
+                                   "WAIT_MS=150"))
+        self.assertEqual(self.screens(out), self.screens(direct),
+                         "the library behind Settings asks nothing")
+
     def test_next_ui_controls_page_goes_back_when_b_is_held(self) -> None:
         """B held for a second is the pad's way out of the Controls page. Held for less, or
         pressed to end a calibration or as the button a control waits for, it stays."""
@@ -8755,6 +8772,11 @@ class NativePlayerUiTests(unittest.TestCase):
             "controller", ("WAIT_MS=100", "PAD_EAST_HOLD", "WAIT_MS=300", "PAD_EAST_UP",
                            "WAIT_MS=1200"))
         self.assertEqual([view for view, _ in self.screens(short)], ["controller"])
+        away = self.next_ui_run(
+            "controller", ("WAIT_MS=100", "PAD_EAST_HOLD", "WAIT_MS=300", "FOCUS_LOST",
+                           "WAIT_MS=1400", "FOCUS_GAINED", "WAIT_MS=100"))
+        self.assertEqual([view for view, _ in self.screens(away)], ["controller"],
+                         "the hold ends when the window loses the focus")
         bound = self.next_ui_run(
             "controller", ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=50", "PAD_EAST_HOLD",
                            "WAIT_MS=1400", "PAD_EAST_UP", "WAIT_MS=100"))

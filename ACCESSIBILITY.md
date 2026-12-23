@@ -75,6 +75,8 @@ values as a guide for the launcher only.
   the bottom face button to select, the right face button to go back, shoulder buttons to switch tabs, and the right
   stick to scroll a page without moving the focus.
   With Developer mode on, hold Select and press the right shoulder button to open or close the developer log.
+  On the Controls page in Settings, where you can try the buttons, the shoulder buttons, Start and Select with the
+  right shoulder button stay on the page, and the right face button goes back only when you hold it for a second.
 - **Touch and focus.** After a tap, the launcher hides the focus ring and shows buttons you can tap in the prompt
   bar. The next key or controller press, or a click, shows the ring again. Letters typed into the find box or the
   nickname editor keep the touch prompts, as does the system Back action, such as Android's Back button.

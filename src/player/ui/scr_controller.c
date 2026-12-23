@@ -863,6 +863,14 @@ PlayerUiAction player_ui_screen_controller(NkUi *ui, const PlayerUiControllerMod
         {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(CONTROLLER_MOVE)}, {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(CONTROLLER_CHANGE)},
         {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(CONTROLLER_HOLD_TO_GO_BACK)}
     };
+    /* While a control waits: a pad's button is taken as its new one, B among them; the
+       keyboard's Esc, or a pad's press where a key is waited for, ends the wait. */
+    static const NkUiPromptItem prompts_waiting_pad[] = {
+        {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(CONTROLLER_CHANGE)}, {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(CONTROLLER_CHANGE)}
+    };
+    static const NkUiPromptItem prompts_waiting[] = {
+        {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(CONTROLLER_CANCEL)}
+    };
     static const NkUiPromptItem prompts_calibrating[] = {
         {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(CONTROLLER_SELECT)}, {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(CONTROLLER_CANCEL)}
     };
@@ -873,6 +881,9 @@ PlayerUiAction player_ui_screen_controller(NkUi *ui, const PlayerUiControllerMod
     PlayerUiAction result = action(PLAYER_UI_ACTION_NONE, 0u, PLAYER_UI_PRIMARY_NONE);
     bool aiming;
     bool calibrating;
+    bool pad;
+    const NkUiPromptItem *shown = prompts;
+    size_t shown_count = 3u;
     bool tall = false;
     ControllerColumns columns;
     NkUiLayout layout;
@@ -915,11 +926,19 @@ PlayerUiAction player_ui_screen_controller(NkUi *ui, const PlayerUiControllerMod
         else controller_mapping(ui, model, &columns, tall, &result);
         nk_ui_end_container(ui);
     }
-    nk_ui_prompt_bar(ui, PAD_ID_PROMPTS, "",
-                     aiming ? prompts_aim : calibrating ? prompts_calibrating
-                         : nk_ui_prompt_style(ui) != NK_UI_PROMPT_KEYCAPS && !nk_ui_touch_input(ui)
-                             ? prompts_pad : prompts,
-                     calibrating ? 2u : 3u);
+    pad = nk_ui_prompt_style(ui) != NK_UI_PROMPT_KEYCAPS && !nk_ui_touch_input(ui);
+    if (aiming) {
+        shown = prompts_aim;
+    } else if (calibrating) {
+        shown = prompts_calibrating;
+        shown_count = 2u;
+    } else if (model->capturing >= 0) {
+        shown = pad && !model->keyboard ? prompts_waiting_pad : prompts_waiting;
+        shown_count = pad && !model->keyboard ? 2u : 1u;
+    } else if (pad) {
+        shown = prompts_pad;
+    }
+    nk_ui_prompt_bar(ui, PAD_ID_PROMPTS, "", shown, shown_count);
     nk_ui_end_container(ui);
     return result;
 }

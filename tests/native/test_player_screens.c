@@ -7071,14 +7071,19 @@ static bool developer_log_op_is(PlayerUiAction action, PlayerUiDeveloperLogOp op
 /* Controller settings and the developer log in the next UI. Every control
    returns the op main.c runs with the player's handlers, and each
    page fits the 960 x 540 minimum window with no text over other text. */
-/* The prompt bar's Back on the Controls page: a pad's buttons are tried there, so the pad holds
-   it; the keyboard's Esc and the other steps' Back act at once. */
+/* The prompt bar on the Controls page: a pad's buttons are tried there, so the pad holds Back;
+   the keyboard's Esc and the other steps' Back act at once. While a control waits, the bar says
+   what the button does then. Failing before: it still said Back, though B became the button. */
 static void test_controller_back_prompt(void) {
     static const struct { FlowCase which; NkUiPromptStyle style; const char *back; } cases[] = {
         {FLOW_CONTROLLER, NK_UI_PROMPT_KEYCAPS, "\"BACK TO SETTINGS\""},
         {FLOW_CONTROLLER, NK_UI_PROMPT_LETTERS_A_SOUTH, "\"HOLD TO GO BACK\""},
         {FLOW_CONTROLLER, NK_UI_PROMPT_SHAPES, "\"HOLD TO GO BACK\""},
-        {FLOW_CONTROLLER_KEYS, NK_UI_PROMPT_NEUTRAL, "\"HOLD TO GO BACK\""},
+        {FLOW_CONTROLLER_KEYS_AIM_ON, NK_UI_PROMPT_NEUTRAL, "\"HOLD TO GO BACK\""},
+        {FLOW_CONTROLLER_GAME, NK_UI_PROMPT_LETTERS_A_SOUTH, "\"CHANGE\""},
+        {FLOW_CONTROLLER_GAME, NK_UI_PROMPT_KEYCAPS, "\"CANCEL\""},
+        {FLOW_CONTROLLER_KEYS, NK_UI_PROMPT_LETTERS_A_SOUTH, "\"CANCEL\""},
+        {FLOW_CONTROLLER_KEYS, NK_UI_PROMPT_KEYCAPS, "\"CANCEL\""},
         {FLOW_CONTROLLER_AIM, NK_UI_PROMPT_LETTERS_A_SOUTH, "\"BACK TO THE KEYS\""},
         {FLOW_CALIBRATE_REST, NK_UI_PROMPT_LETTERS_A_SOUTH, "\"CANCEL\""}
     };
@@ -7102,6 +7107,11 @@ static void test_controller_back_prompt(void) {
         CHECK(used == 0u || (strstr(dump, "HOLD TO GO BACK") != NULL) ==
                                 (strstr(cases[i].back, "HOLD") != NULL),
               "only a pad on the buttons holds Back");
+        if (cases[i].which == FLOW_CONTROLLER_GAME || cases[i].which == FLOW_CONTROLLER_KEYS) {
+            CHECK(used == 0u || (strstr(dump, "BACK TO SETTINGS") == NULL &&
+                                 strstr(dump, "\"MOVE\"") == NULL),
+                  "nothing goes back or moves while a control waits");
+        }
     }
 }
 

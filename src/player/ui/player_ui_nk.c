@@ -4125,7 +4125,8 @@ bool player_ui_nk_take_secret(PlayerUiNk *player, const SDL_Event *event) {
     }
 }
 
-bool player_ui_nk_handle_event(PlayerUiNk *player, const SDL_Event *event) {
+/* With `stay`, what would leave the page is dropped (player_ui_nk_try_pad_button). */
+static bool player_ui_take_event(PlayerUiNk *player, const SDL_Event *event, bool stay) {
     NkUiEvent translated[8];
     size_t count;
     double now_s;
@@ -4168,12 +4169,8 @@ bool player_ui_nk_handle_event(PlayerUiNk *player, const SDL_Event *event) {
                                      translated,
                                      sizeof(translated) / sizeof(translated[0]));
     for (size_t i = 0u; i < count; ++i) {
-        /* On the Controls page a pad's buttons are tried: LB, RB, Start and B do not leave it
-           (B held does, player_frame_controls_back in main.c). */
-        if (player->last_view == VIEW_CONTROLLER_SETTINGS &&
-            event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN &&
-            (translated[i].type == NK_UI_EV_TAB || translated[i].type == NK_UI_EV_MENU ||
-             translated[i].type == NK_UI_EV_BACK)) {
+        if (stay && (translated[i].type == NK_UI_EV_TAB || translated[i].type == NK_UI_EV_MENU ||
+                     translated[i].type == NK_UI_EV_BACK)) {
             continue;
         }
         if (nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_LOVE_ALL &&
@@ -4213,6 +4210,14 @@ bool player_ui_nk_handle_event(PlayerUiNk *player, const SDL_Event *event) {
         }
     }
     return true;
+}
+
+bool player_ui_nk_handle_event(PlayerUiNk *player, const SDL_Event *event) {
+    return player_ui_take_event(player, event, false);
+}
+
+bool player_ui_nk_try_pad_button(PlayerUiNk *player, const SDL_Event *event) {
+    return player_ui_take_event(player, event, true);
 }
 
 /* A tapped Back on the prompt bar is the system's Back, so every view goes back the way it

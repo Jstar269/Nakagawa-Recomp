@@ -1579,6 +1579,8 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
         return true;
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
     case SDL_EVENT_WINDOW_FOCUS_LOST:
+        /* B held on the Controls page does not go back while another window has the pad. */
+        if (event->type == SDL_EVENT_WINDOW_FOCUS_LOST) s_pad_back_hold.down = false;
         /* The launcher music pauses while the window is away (#2207). */
         player_ui_nk_note_window_focus(next_ui, event->type == SDL_EVENT_WINDOW_FOCUS_GAINED);
         return true;
@@ -1714,10 +1716,15 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
             input_settings_feed_capture_source(&app->input_settings, src);
             return true;
         }
-        if (use_next_ui && event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST &&
-            player_controls_buttons_shown(app)) {
-            nk_pad_hold_press(&s_pad_back_hold, event->gbutton.which, SDL_GetTicks());
-            return player_ui_nk_handle_event(next_ui, event);
+        /* The Controls page is open, drawn or not: a pad's buttons are tried there. B keeps its
+           own meaning in the calibration and the mouse aiming settings, below. */
+        if (use_next_ui && app->active_view == VIEW_CONTROLLER_SETTINGS &&
+            (event->gbutton.button != SDL_GAMEPAD_BUTTON_EAST ||
+             player_controls_buttons_shown(app))) {
+            if (event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST) {
+                nk_pad_hold_press(&s_pad_back_hold, event->gbutton.which, SDL_GetTicks());
+            }
+            return player_ui_nk_try_pad_button(next_ui, event);
         }
         if (use_next_ui && !(event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST &&
                              !player_view_is_library(app->active_view))) {
