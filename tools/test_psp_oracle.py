@@ -20370,11 +20370,11 @@ class GeFamilyEdgeProbeTests(unittest.TestCase):
         self.assertEqual(spec.ordered_cases[-2:], ("vram-restore", "ge-family-edges-done"))
         self.assertEqual((counts["nx-list-draw"], counts["nx-list-px"], counts["vram-restore"]), (14, 64, 2))
 
-    def test_every_other_line_is_the_one_before_it_from_the_other_end(self) -> None:
-        body = self.section[self.section.index("g2_lines[18][4] = {"):]
+    def test_the_first_lines_come_in_pairs_from_both_ends(self) -> None:
+        body = self.section[self.section.index("g2_lines[33][4] = {"):]
         ends = [tuple(row.split(", ")) for row in re.findall(r"\{(-?[\d.]+f, [^{}]+)\}", body[:body.index("};")])]
-        self.assertEqual(len(ends), 18)
-        for there, back in zip(ends[::2], ends[1::2], strict=True):
+        self.assertEqual(len(ends), 33)
+        for there, back in zip(ends[:18:2], ends[1:18:2], strict=True):
             self.assertEqual(there, back[2:] + back[:2])
 
     def test_only_the_saved_block_is_written_and_every_wait_is_bounded(self) -> None:

@@ -6853,7 +6853,7 @@ enum { G2_N_PLAIN, G2_N_WORLD, G2_N_VIEW, G2_N_CENTRE, G2_N_OFFSET, G2_N_SHADE,
        G2_N_LIST,                          /* the type 7 is the first PRIM of a second list */
        G2_N_TO_THROUGH, G2_N_TO_XF };
 
-#define G2_CELL_COUNT 60u
+#define G2_CELL_COUNT 78u
 static const struct g2_cell g2_cells[G2_CELL_COUNT] = {
     {"ls-3760-up", G2_LINE, 0, 0}, {"ls-3760-up-b", G2_LINE, 1, 0},
     {"ls-1860-up", G2_LINE, 2, 0}, {"ls-1860-up-b", G2_LINE, 3, 0},
@@ -6864,12 +6864,19 @@ static const struct g2_cell g2_cells[G2_CELL_COUNT] = {
     {"ls-58-up", G2_LINE, 12, 0}, {"ls-58-up-b", G2_LINE, 13, 0},
     {"ls-steep", G2_LINE, 14, 0}, {"ls-steep-b", G2_LINE, 15, 0},
     {"ls-steep-long", G2_LINE, 16, 0}, {"ls-steep-long-b", G2_LINE, 17, 0},
+    {"lg-64", G2_LINE, 18, 0}, {"lg-96", G2_LINE, 19, 0}, {"lg-128", G2_LINE, 20, 0},
+    {"lg-200", G2_LINE, 21, 0}, {"lg-256", G2_LINE, 22, 0}, {"lg-500", G2_LINE, 23, 0},
+    {"lg-512", G2_LINE, 24, 0}, {"lg-1000", G2_LINE, 25, 0}, {"lg-1024", G2_LINE, 26, 0},
+    {"lg-1500", G2_LINE, 27, 0}, {"lg-2000", G2_LINE, 28, 0}, {"lg-2048", G2_LINE, 29, 0},
+    {"lg-3000", G2_LINE, 30, 0}, {"lg-3600", G2_LINE, 31, 0}, {"lg-3700", G2_LINE, 32, 0},
     {"rs-spr-0-0", G2_REGION, 0, 0x15000000u}, {"rs-spr-1-0", G2_REGION, 0, 0x15000001u},
     {"rs-spr-0-1", G2_REGION, 0, 0x15000400u}, {"rs-spr-8-0", G2_REGION, 0, 0x15000008u},
     {"rs-spr-0-4", G2_REGION, 0, 0x15001000u}, {"rs-spr-19-9", G2_REGION, 0, 0x15002413u},
     {"rs-spr-24-0", G2_REGION, 0, 0x15000018u}, {"rs-spr-0-10", G2_REGION, 0, 0x15002800u},
+    {"rs-spr-17-0", G2_REGION, 0, 0x15000011u}, {"rs-spr-18-0", G2_REGION, 0, 0x15000012u},
+    {"rs-spr-19-0", G2_REGION, 0, 0x15000013u},
     {"rs-full-8-0", G2_REGION, 1, 0x15000008u}, {"rs-full-0-4", G2_REGION, 1, 0x15001000u},
-    {"rs-full-19-9", G2_REGION, 1, 0x15002413u}, {"rs-tri-0-0", G2_REGION, 2, 0x15000000u},
+    {"rs-full-16-8", G2_REGION, 1, 0x15002010u}, {"rs-tri-0-0", G2_REGION, 2, 0x15000000u},
     {"rs-tri-19-9", G2_REGION, 2, 0x15002413u},
     {"cut-n-a", G2_CUT, 1, 0x1c000001u}, {"cut-n-b", G2_CUT, 2, 0x1c000001u},
     {"cut-n-c", G2_CUT, 4, 0x1c000001u}, {"cut-n-ab", G2_CUT, 3, 0x1c000001u},
@@ -6888,9 +6895,10 @@ static const struct g2_cell g2_cells[G2_CELL_COUNT] = {
     {"nx-to-xf", G2_NEXT, G2_N_TO_XF, 0},
 };
 
-/* x and y of both ends, in buffer pixels; each odd row is the row before it from the other end. The
-   first is the first cells' ln-long-slope. */
-static const float g2_lines[18][4] = {
+/* x and y of both ends, in buffer pixels. Of the first 18, each odd row is the row before it from the
+   other end; the first is the first cells' ln-long-slope. The others (lg-*) are 64 to 3700 pixels long
+   with a slope of about 0.29 and whole pixels at both ends, so that no rounding of the ends shows. */
+static const float g2_lines[33][4] = {
     {-3700.0f, -64.5f, 60.0f, 10.7f}, {60.0f, 10.7f, -3700.0f, -64.5f},
     {-1800.0f, -64.5f, 60.0f, 20.3f}, {60.0f, 20.3f, -1800.0f, -64.5f},
     {-900.0f, -40.2f, 60.0f, 25.4f}, {60.0f, 25.4f, -900.0f, -40.2f},
@@ -6900,6 +6908,13 @@ static const float g2_lines[18][4] = {
     {2.0f, 3.3f, 60.0f, 28.6f}, {60.0f, 28.6f, 2.0f, 3.3f},
     {10.3f, -100.0f, 50.9f, 30.0f}, {50.9f, 30.0f, 10.3f, -100.0f},
     {-60.4f, -1900.0f, 40.2f, 30.0f}, {40.2f, 30.0f, -60.4f, -1900.0f},
+    {-4.0f, 5.0f, 60.0f, 24.0f}, {-36.0f, -3.0f, 60.0f, 24.0f}, {-68.0f, -13.0f, 60.0f, 24.0f},
+    {-140.0f, -33.0f, 60.0f, 24.0f}, {-196.0f, -51.0f, 60.0f, 24.0f},
+    {-440.0f, -121.0f, 60.0f, 24.0f}, {-452.0f, -125.0f, 60.0f, 24.0f},
+    {-940.0f, -267.0f, 60.0f, 24.0f}, {-964.0f, -273.0f, 60.0f, 24.0f},
+    {-1440.0f, -411.0f, 60.0f, 24.0f}, {-1940.0f, -557.0f, 60.0f, 24.0f},
+    {-1988.0f, -569.0f, 60.0f, 24.0f}, {-2940.0f, -845.0f, 60.0f, 24.0f},
+    {-3540.0f, -1021.0f, 60.0f, 24.0f}, {-3640.0f, -1049.0f, 60.0f, 24.0f},
 };
 
 /* The first cells' row whose base state the cell uses: transform mode, textured, the vertex type. Both
@@ -7114,7 +7129,8 @@ static void g2_attempt(uint32_t second, struct g2_result *r)
 
 /* One cell, then its records: `<cell>-draw` (both queue ids, the wait outcome, the digest of the buffer,
    its lit pixels, the draws made and the guard words found written), `<cell>-m0..m3`, eight rows each: a
-   nibble per pixel, the leftmost in the low bits, 0 not drawn, 1 + k vertex colour k, 15 any other; and
+   nibble per pixel, the leftmost in the low bits, 0 not drawn, 1 + k vertex colour k, 9, 10 and 11 the
+   mean of vertex colours 0 and 1, 1 and 2, and 2 and 0, 15 any other; and
    `<cell>-px`, the first 64 pixels of class 15 in reading order. Returns 0 when a list did not end. */
 static int g2_draw(const struct g2_cell *c)
 {
@@ -7140,6 +7156,10 @@ static int g2_draw(const struct g2_cell *c)
         for (uint32_t k = 0; k < 8u; k++) {
             /* The alpha byte is the stencil, which no cell writes. */
             cls = cls != 0u && ((s_g2_px[i] ^ gf_col(k)) & 0x00ffffffu) == 0u ? k + 1u : cls;
+        }
+        for (uint32_t k = 0; k < 3u; k++) {
+            const uint32_t mean = ((gf_col(k) >> 1) & 0x007f7f7fu) + ((gf_col((k + 1u) % 3u) >> 1) & 0x007f7f7fu);
+            cls = cls == 15u && (s_g2_px[i] & 0x00ffffffu) == mean ? k + 9u : cls;
         }
         lit += cls != 0u;
         if (cls == 15u && others < G2_PIXELS) {
