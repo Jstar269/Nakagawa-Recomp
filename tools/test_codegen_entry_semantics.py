@@ -1885,7 +1885,7 @@ class _StraddlingRelocations:
 
 
 class RefusedBodyFrameWalkTests(unittest.TestCase):
-    """A runtime-placed module's body that emission is certain to refuse is not walked (#3462).
+    """A body that emission is certain to refuse is not walked (#3462).
 
     One module had 772 entries whose bodies each held the same 265k words and the same
     transfer in a delay slot: each entry ran the frame walk over its body, and emission then
@@ -1991,6 +1991,66 @@ class RefusedBodyFrameWalkTests(unittest.TestCase):
                                    for e in entries]
             self.assertEqual(walked_outcomes, outcomes)
             self.assertEqual(walked, entries)
+
+    def test_executable_entries_refused_at_one_word_are_never_walked(self):
+        """The main executable's half of #3462: hundreds of its entries reach one large region
+        and stop at the same unsupported opcode or reserved word there. The stack census counts
+        a refused entry too, so it keeps the walk."""
+        walked = []
+        stock_walk = codegen._sp_exit_walk
+
+        def counting_walk(*args, **kwargs):
+            walked.append(args[1])
+            return stock_walk(*args, **kwargs)
+
+        options = codegen.CodegenOptions()
+        for name, word, reason in (("unsupported opcode", 0x4C000000, "opcode 0x13"),
+                                   ("reserved word", 0x00000005, "SPECIAL funct 0x05")):
+            elf, entries, span, _slot = self._module_entries()
+            at = _WALK_BASE + 4 * (len(elf.words) - 1)
+            elf.words[-1] = word                        # the slot of the shared `jr ra`
+            refusal = ("Unsupported", f"{reason} at 0x{at:08x}")
+            with self.subTest(name), \
+                    unittest.mock.patch.object(codegen, "_sp_exit_walk", counting_walk):
+                walked.clear()
+                outcomes = [self._emission(elf, e, span, set(entries), options)
+                            for e in entries]
+                self.assertEqual(walked, [])
+                self.assertEqual([outcome[:2] for outcome in outcomes],
+                                 [(refusal, False)] * len(entries))
+                with unittest.mock.patch.object(codegen, "_frame_walk_discarded",
+                                                lambda *_args: False):
+                    self.assertEqual([self._emission(elf, e, span, set(entries), options)
+                                      for e in entries], outcomes)
+                self.assertEqual(walked, entries)
+                walked.clear()
+                codegen.GUEST_SP_ENTRIES.clear()
+                for entry in entries:
+                    with self.assertRaisesRegex(codegen.Unsupported, reason):
+                        codegen.emit_function(elf, entry, span, set(entries), options=options,
+                                              stack_census=True)
+                self.assertEqual(walked, entries)
+                self.assertEqual(codegen.GUEST_SP_ENTRIES, set(entries))
+
+    def test_a_word_judged_untranslatable_is_refused_in_line_and_as_a_slot(self):
+        """_word_never_translates answers from tables; the emitter must refuse every word it
+        judges, in both places a body emits one, with and without the LLE CPU."""
+        rng = random.Random(3462)
+        words = [(op << 26) | rng.getrandbits(26) for op in range(64) for _ in range(24)]
+        words += [(rng.getrandbits(20) << 6) | funct for funct in range(64) for _ in range(6)]
+        words += [(1 << 26) | (rng.getrandbits(5) << 21) | (rt << 16) | rng.getrandbits(16)
+                  for rt in range(32) for _ in range(6)]
+        for lle_cpu in (False, True):
+            options = codegen.CodegenOptions(lle_cpu=lle_cpu)
+            judged = [w for w in words if not codegen.is_control(w)
+                      and codegen._word_never_translates(w, options)]
+            self.assertGreater(len(judged), 400)
+            for word in judged:
+                with self.subTest(word=f"{word:08x}", lle_cpu=lle_cpu):
+                    with self.assertRaises(codegen.Unsupported):
+                        codegen.normal_line(0x1000, word, options=options)
+                    with self.assertRaises(codegen.Unsupported):
+                        codegen.delay_slot_lines(0x1004, word, 0x1000, options=options)
 
     def test_a_relocation_the_walk_refuses_first_keeps_the_walk(self):
         """The walk refuses the relocation of a `jal .+8` the moment it meets it, in its own

@@ -396,20 +396,8 @@ class CanonicalCfgState:
             return self.owner_reason_masks[index]
         return self.multi_owner_masks[index][owner]
 
-    def _owner_set(self, index):
-        """The owners of a node, unordered: the set _owners_for_index sorts, for a caller that
-        only tests membership (static_coverage)."""
-        primary = self.owner_single[index]
-        if primary == _CFG_NONE:
-            return frozenset()
-        extra = self.multi_owner_masks.get(index)
-        if not extra:
-            return frozenset((primary,))
-        return extra.keys() | {primary}
-
-    def _classification(self, index, owners=None):
-        if owners is None:
-            owners = self._owners_for_index(index)
+    def _classification(self, index):
+        owners = self._owners_for_index(index)
         if not owners:
             return "padding" if self.words[index] == 0 else "unowned-executable"
         if index in self.interior_targets:
@@ -659,8 +647,27 @@ def _cfg_image_segment_spans(image):
     return tuple(spans)
 
 
-def canonical_cfg_state(image, ranges=None, entries=None):
-    """Build compact canonical CFG semantic state without report projections."""
+def _cfg_data_sections(image):
+    """(start, name, bytes) of each section whose words may be a jump table."""
+    for section in getattr(image, "sections", ()):
+        name, blob = _cfg_section_blob(image, section)
+        section_type = _cfg_field(section, "section_type", _cfg_field(section, "typ", None))
+        section_flags = _cfg_field(section, "flags", 0) or 0
+        if section_type != 1 or not blob or section_flags & 4 or name in (".text", ".sceStub.text"):
+            continue
+        yield _cfg_field(section, "address", _cfg_field(section, "addr", 0)), name, blob
+
+
+def _cfg_node_words(start, blob, node_index):
+    """(address, value) of each word of a data section that holds a node's address."""
+    for offset in range(0, len(blob) - 3, 4):
+        value = int.from_bytes(blob[offset:offset + 4], "little")
+        if value in node_index:
+            yield start + offset, value
+
+
+def _cfg_graph(image, ranges, entries):
+    """(state, node_index): the canonical CFG's nodes, entries and edges, no word owned yet."""
     # The branch decode stays in analyze.py, where tests patch its constants; analyze.py imports
     # this module, so the names are read here, when the walk runs, and not at import time.
     from analyze import BRANCH_LINK, BRANCH_UNCOND, branch_kind, branch_target
@@ -863,6 +870,14 @@ def canonical_cfg_state(image, ranges=None, entries=None):
         running += count
         state.edge_offsets.append(running)
 
+    return state, node_index
+
+
+def canonical_cfg_state(image, ranges=None, entries=None):
+    """Build compact canonical CFG semantic state without report projections."""
+    state, node_index = _cfg_graph(image, ranges, entries)
+    entry_set = set(state.entries)
+
     def record_owner(index, owner, reason):
         bit = _CFG_REASON_BITS[reason]
         primary = state.owner_single[index]
@@ -913,25 +928,15 @@ def canonical_cfg_state(image, ranges=None, entries=None):
     state._incoming.clear()
 
     # Data/jump-table evidence is a derived view, not part of the node graph.
-    for section in getattr(image, "sections", ()):
-        name, blob = _cfg_section_blob(image, section)
-        section_type = _cfg_field(section, "section_type", _cfg_field(section, "typ", None))
-        section_flags = _cfg_field(section, "flags", 0) or 0
-        if section_type != 1 or not blob or section_flags & 4 or name in (".text", ".sceStub.text"):
-            continue
-        start = _cfg_field(section, "address", _cfg_field(section, "addr", 0))
-        end = start + len(blob)
-        state.data_spans.append((start, end, name))
-        for offset in range(0, len(blob) - 3, 4):
-            value = int.from_bytes(blob[offset:offset + 4], "little")
-            target_index = node_index.get(value)
-            if target_index is not None:
-                state.jump_table_ownership.append((
-                    start + offset,
-                    name,
-                    value,
-                    state._owners_for_index(target_index),
-                ))
+    for start, name, blob in _cfg_data_sections(image):
+        state.data_spans.append((start, start + len(blob), name))
+        for address, value in _cfg_node_words(start, blob, node_index):
+            state.jump_table_ownership.append((
+                address,
+                name,
+                value,
+                state._owners_for_index(node_index[value]),
+            ))
 
     state.interior_entries.sort()
     state.continuation_edges.sort()
@@ -993,6 +998,69 @@ def canonical_cfg_summary(image_or_state, ranges=None, entries=None):
 STATIC_COVERAGE_SCHEMA_VERSION = 1
 
 
+# What static_coverage keeps of a word's owners: whether a translated entry owns it, and whether
+# an entry not left to the interpreter does.
+_OWNER_TRANSLATED, _OWNER_NOT_INTERPRETED = 1, 2
+
+
+def _coverage_owners(state, node_index, translated, interpreted):
+    """(first, second, flags, interior): a summary of the owners canonical_cfg_state records.
+
+    An entry owns itself and every word an owning edge reaches from a word it owns, other
+    entries excepted. canonical_cfg_state walks that region once for each entry, so a region
+    that hundreds of entries reach costs hundreds of walks and as many records for each word
+    (#3462). Coverage needs less: ``first`` and ``second`` are two different owners of a word
+    where it has two (_CFG_NONE where it does not), ``flags`` the _OWNER_* bits of all its
+    owners, and ``interior`` the entries that a word of another entry's reaches.
+
+    One walk carries them all. What a word learns passes on to its successors, and a word is
+    walked again only when it learns something new: a first or a second owner, or a bit. That
+    is at most four times, however many entries own it. Two owners are enough to pass on: a
+    word with more has two of them already."""
+    count = state.node_count
+    first = array("Q", [_CFG_NONE]) * count
+    second = array("Q", [_CFG_NONE]) * count
+    flags = bytearray(count)
+    interior = set()
+    entry_nodes = {node_index[entry] for entry in state.entries}
+    pending = []
+    for entry in state.entries:
+        index = node_index[entry]
+        first[index] = entry
+        flags[index] = ((_OWNER_TRANSLATED if entry in translated else 0)
+                        | (0 if entry in interpreted else _OWNER_NOT_INTERPRETED))
+        pending.append(index)
+    while pending:
+        index = pending.pop()
+        owners = (first[index], second[index])
+        for edge_index in range(state.edge_offsets[index], state.edge_offsets[index + 1]):
+            target = state.edge_targets[edge_index]
+            if target == _CFG_NONE or state.edge_kinds[edge_index] in _CFG_NON_OWNING_KINDS:
+                continue
+            target_index = node_index.get(target)
+            if target_index is None:
+                continue
+            if target_index in entry_nodes:
+                if any(owner not in (_CFG_NONE, target) for owner in owners):
+                    interior.add(target_index)
+                continue
+            learned = flags[index] & ~flags[target_index]
+            flags[target_index] |= learned
+            for owner in owners:
+                if owner == _CFG_NONE or owner in (first[target_index], second[target_index]):
+                    continue
+                if first[target_index] == _CFG_NONE:
+                    first[target_index] = owner
+                elif second[target_index] == _CFG_NONE:
+                    second[target_index] = owner
+                else:
+                    continue
+                learned = True
+            if learned:
+                pending.append(target_index)
+    return first, second, flags, interior
+
+
 def static_coverage(image, ranges, entries, translated=(), interpreted=()):
     """Word-level static coverage of one image, from the canonical CFG.
 
@@ -1005,22 +1073,22 @@ def static_coverage(image, ranges, entries, translated=(), interpreted=()):
     up to ``owned_words``. Unowned executable words are what the analyzer could not
     attribute to any function: the dispatcher reaches them only as a miss.
     """
-    state = canonical_cfg_state(image, ranges=ranges, entries=sorted(set(entries)))
+    state, node_index = _cfg_graph(image, ranges, sorted(set(entries)))
     translated = frozenset(translated)
     interpreted = frozenset(interpreted) - translated
+    first, second, flags, interior = _coverage_owners(state, node_index, translated, interpreted)
     classes = {"owned": 0, "interior-entry": 0, "owner-conflict": 0,
                "unowned-executable": 0, "padding": 0}
     translated_words = interpreter_words = 0
-    # Each node's owners as an unordered set, tested with set operations: a word that hundreds
-    # of entries own (#3462) costs no sort and no Python loop over its owners.
     for index in range(state.node_count):
-        owners = state._owner_set(index)
-        classes[state._classification(index, owners)] += 1
-        if not owners:
+        if first[index] == _CFG_NONE:
+            classes["padding" if state.words[index] == 0 else "unowned-executable"] += 1
             continue
-        if not translated.isdisjoint(owners):
+        classes["interior-entry" if index in interior
+                else "owner-conflict" if second[index] != _CFG_NONE else "owned"] += 1
+        if flags[index] & _OWNER_TRANSLATED:
             translated_words += 1
-        elif interpreted.issuperset(owners):
+        elif not flags[index] & _OWNER_NOT_INTERPRETED:
             interpreter_words += 1
     owned = classes["owned"] + classes["interior-entry"] + classes["owner-conflict"]
     owners = set(state.entries)
@@ -1042,7 +1110,9 @@ def static_coverage(image, ranges, entries, translated=(), interpreted=()):
         "functions": len(owners),
         "functions_translated": len(owners & translated),
         "functions_interpreter": len(owners & interpreted),
-        "jump_table_candidates": len(state.jump_table_ownership),
+        "jump_table_candidates": sum(
+            1 for start, _name, blob in _cfg_data_sections(image)
+            for _word in _cfg_node_words(start, blob, node_index)),
         "unresolved_indirect_edges": unresolved,
     }
 
