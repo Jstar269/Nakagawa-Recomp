@@ -20,6 +20,7 @@ job already uses, which is where the POSIX half actually means something.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import inspect
 import os
 import re
@@ -586,12 +587,20 @@ class NativeHostBackendTests(unittest.TestCase):
             f"compiling audio selftest failed:\n{build.stdout}\n{build.stderr}",
         )
 
-        run = subprocess.run([str(out)], cwd=ROOT, capture_output=True, text=True, timeout=30)
-        self.assertEqual(
-            run.returncode, 0,
-            f"audio selftest failed:\n{run.stdout}\n{run.stderr}",
-        )
-        self.assertIn("ALL AUDIO HOST TESTS PASSED", run.stdout)
+        # Four at once in one temporary folder: each records to its own files (#5434).
+        env = dict(os.environ, TEMP=tmp, TMPDIR=tmp)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            runs = list(pool.map(
+                lambda _: subprocess.run([str(out)], cwd=ROOT, env=env, capture_output=True,
+                                         text=True, timeout=30),
+                range(4),
+            ))
+        for run in runs:
+            self.assertEqual(
+                run.returncode, 0,
+                f"audio selftest failed:\n{run.stdout}\n{run.stderr}",
+            )
+            self.assertIn("ALL AUDIO HOST TESTS PASSED", run.stdout)
 
 
 class NativeHostExitSourceTests(unittest.TestCase):
