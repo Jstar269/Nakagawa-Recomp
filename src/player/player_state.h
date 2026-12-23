@@ -2021,6 +2021,9 @@ void player_saves_test_fail_renames_from(unsigned nth);
 /* The same for the folder syncs the saves code makes (not nk_zip's own): the nth from now
    fails, as a folder that cannot be put on the disk would; 0 turns it off. */
 void player_saves_test_fail_sync_dir(unsigned nth);
+/* The size of the shared stick and the free space of its drive that player_app_stick_usage
+   takes instead of the real ones, so a test need not fill either; 0 and 0 turn it off. */
+void player_saves_test_stick_room(uint64_t size, uint64_t drive_free);
 #endif
 
 struct NkKeystore;
@@ -2051,6 +2054,28 @@ bool player_app_open_save_folder_path(const PlayerApp *app, int game_index, char
    problem names a reader's refusal). Only reads. Returns the number written to out. */
 size_t player_app_list_save_units(const PlayerApp *app, int game_index, PlayerSaveUnit *out,
                                   size_t cap, PlayerSaveUnitSummary *summary);
+/* How full the shared stick is (#5716), counted as the runtime counts it before it lets a game
+   write (src/rt/hle_io.c): each file in whole clusters, links not followed. */
+#define PLAYER_STICK_LARGEST_CAP 3u
+#define PLAYER_STICK_LOW_BYTES (512ull * 1024ull * 1024ull) /* room for a game's data install */
+typedef struct {
+    bool readable;          /* false: a folder on it could not be read; nothing below is set */
+    uint64_t size;          /* what it holds at most */
+    uint64_t used;
+    uint64_t free_bytes;    /* what a game can still write: the drive can have less than the stick */
+    bool drive_limits;      /* the drive's free space is that limit */
+    bool low;               /* free_bytes is below PLAYER_STICK_LOW_BYTES */
+    /* The largest folders, largest first: a save, a folder in PSP/GAME, or any other folder at the
+       top of the stick or of PSP. */
+    struct {
+        char path[NK_MAX_PATH];  /* relative to the stick, with '/' */
+        uint64_t bytes;
+    } largest[PLAYER_STICK_LARGEST_CAP];
+    size_t largest_count;
+} PlayerStickUsage;
+/* False, with *out cleared, when there is no READY shared stick. Only reads; walks the whole
+   stick, so not for every frame. */
+bool player_app_stick_usage(PlayerStickUsage *out);
 /* The title's kept copies from the first move on a READY shared stick: each save of the
    title's old folder (its disc ID or title ID) that another old folder also held with
    different bytes, whose other copy is on the stick. Each is named relative to the saves

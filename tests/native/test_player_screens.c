@@ -17533,6 +17533,8 @@ static void test_saves_dialog(void) {
         saves.units_more = 3u;
         saves.units_note = "The shared Memory Stick also holds 2 saves that belong to no game in "
                            "your library.";
+        saves.stick_usage = "The shared Memory Stick holds 1.8 GB of 2.0 GB, for all games together.";
+        saves.stick_low = "Only 200.0 MB is free on the shared Memory Stick.";
         nk_ui_begin(ui, 0.0);
         (void)player_ui_screen_saves(ui, &saves);
         (void)end_frame(ui);
@@ -17542,6 +17544,10 @@ static void test_saves_dialog(void) {
                   strstr(dump, "and 3 more") != NULL &&
                   strstr(dump, "2 saves that belong to no game") != NULL,
               "on the shared stick the card lists the game's saves and counts the unclaimed ones");
+        CHECK(dump_says(dump, saves.stick_usage) && dump_says(dump, saves.stick_low),
+              "the card says how much of the shared stick is used and that little room is left");
+        saves.stick_usage = NULL;
+        saves.stick_low = NULL;
         saves.units = NULL;
         saves.unit_count = 0u;
         saves.units_more = 0u;

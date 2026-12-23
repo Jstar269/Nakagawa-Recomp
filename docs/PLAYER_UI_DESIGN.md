@@ -678,6 +678,9 @@ the number of Before play backups to keep (five by default, Off disables them). 
 a new backup or finding that the save is unchanged, the player prunes older Before play
 backups above the limit. Backups stay on this device. Prompt bar: MOVE, SELECT, BACK.
 
+With a ready shared Memory Stick, a `BODY_S` `muted` line says how much of it is used, for all games together, and
+with less than 512 MB left a `warning` line says so and names its three largest folders (#5716).
+
 With a ready shared Memory Stick (#2744), the title's Saves card offers BRING IN for a
 new or changed save found in that title's legacy folder. The question names the whole
 save folder, with the date the older Nakagawa saved it, and focuses CANCEL first. If the

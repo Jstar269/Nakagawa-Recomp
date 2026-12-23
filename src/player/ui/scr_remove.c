@@ -381,6 +381,16 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
         nk_ui_text_role(ui, FLOW_ID_DETAILS + 1u, model->units_note, NK_UI_TYPE_BODY_S,
                         theme->muted);
     }
+    if (model->stick_usage != NULL && model->stick_usage[0] != '\0') {
+        nk_ui_text_role(ui, FLOW_ID_DETAILS + 3u, model->stick_usage, NK_UI_TYPE_BODY_S,
+                        theme->muted);
+    }
+    if (model->stick_low != NULL && model->stick_low[0] != '\0') {
+        NkUiTextStyle body = nk_ui_type(NK_UI_TYPE_BODY_S, theme->warning);
+        nk_ui_text_role(ui, FLOW_ID_DETAILS + 4u,
+                        nk_ui_text_break(ui, model->stick_low, &body, inner), NK_UI_TYPE_BODY_S,
+                        theme->warning);
+    }
     if (model->units_problem != NULL && model->units_problem[0] != '\0') {
         NkUiTextStyle body = nk_ui_type(NK_UI_TYPE_BODY_S, theme->warning);
         nk_ui_text_role(ui, FLOW_ID_DETAILS + 2u, nk_ui_text_break(ui, model->units_problem, &body, inner),

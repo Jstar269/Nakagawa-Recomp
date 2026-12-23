@@ -1979,6 +1979,8 @@ typedef struct {
                                    saves folder ("Kept copies/ULUS10001/PSP/SAVEDATA/X"), or NULL */
     size_t kept_count;          /* lines in kept, up to PLAYER_UI_SAVES_UNIT_CAP */
     size_t kept_more;           /* the game's kept copies not listed */
+    const char *stick_usage;    /* how much of the shared stick is used (#5716), or NULL */
+    const char *stick_low;      /* that little room is left, with the largest folders, or NULL */
     const char *units_problem;  /* why the game's saves there could not be told, or NULL */
     const char *status;         /* what the last action did, or NULL */
     PlayerUiNoteKind status_kind;

@@ -13,6 +13,7 @@
 #include "hle_internal.h"
 #include "replay_checkpoint.h" /* sr_savestate_user_write (#2146) */
 #include "../core/nk_shared_helpers.h"
+#include "nk_memstick_layout.h" /* the card's size, shared with the launcher (#5716) */
 #include <stddef.h> /* offsetof (FILE_RENAME_INFO, #3743) */
 
 typedef struct HleDevctlRefusal {
@@ -1556,8 +1557,11 @@ static int io_memstick_host_capacity(uint32_t info[5]) {
  * here turns a failed write into success. */
 #define IO_VIRTUAL_MS_SECTOR_BYTES 512u
 #define IO_VIRTUAL_MS_SECTORS_PER_CLUSTER 64u
-#define IO_VIRTUAL_MS_CLUSTERS 65535u   /* 65535 * 32 KiB = 2 GiB - 32 KiB, below 2^31 bytes */
+#define IO_VIRTUAL_MS_CLUSTERS NK_MEMSTICK_CLUSTERS   /* 65535 * 32 KiB = 2 GiB - 32 KiB, below 2^31 bytes */
 #define IO_VIRTUAL_MS_CLUSTER_BYTES (IO_VIRTUAL_MS_SECTOR_BYTES * IO_VIRTUAL_MS_SECTORS_PER_CLUSTER)
+#if IO_VIRTUAL_MS_CLUSTER_BYTES != NK_MEMSTICK_CLUSTER_BYTES
+#error "The Saves page counts the card in other clusters than the runtime"
+#endif
 /* sceIoWrite past the card: the PSP's errno form of ENOSPC, 0x80010000 | 28, as 0x80010005 is
  * EIO (PPSSPP Core/HLE/ErrorCodes.h at 35d5a3a1 names it
  * SCE_KERNEL_ERROR_ERRNO_DEVICE_NO_FREE_SPACE). That a PSP's sceIoWrite answers it for a full

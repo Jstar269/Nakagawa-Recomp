@@ -14631,6 +14631,125 @@ size_t player_app_list_save_units(const PlayerApp *app, int game_index, PlayerSa
     return written;
 }
 
+/* ---- How full the shared stick is (#5716) ---- */
+
+#if defined(NK_SAVES_TEST_SEAMS)
+static uint64_t s_saves_test_stick_size;
+static uint64_t s_saves_test_drive_free;
+
+void player_saves_test_stick_room(uint64_t size, uint64_t drive_free) {
+    s_saves_test_stick_size = size;
+    s_saves_test_drive_free = drive_free;
+}
+#endif
+
+/* A folder whose own folders are listed, not itself: the stick, PSP, PSP/SAVEDATA, PSP/GAME. */
+static bool player_stick_usage_is_parent(const char *relative) {
+    return !relative[0] || nk_ascii_casecmp(relative, "PSP") == 0 ||
+           nk_ascii_casecmp(relative, "PSP/SAVEDATA") == 0 ||
+           nk_ascii_casecmp(relative, "PSP/GAME") == 0;
+}
+
+static void player_stick_usage_offer(PlayerStickUsage *usage, const char *relative,
+                                     uint64_t bytes) {
+    size_t at = usage->largest_count;
+    if (bytes == 0u) return;
+    while (at > 0u && usage->largest[at - 1u].bytes < bytes) --at;
+    if (at == PLAYER_STICK_LARGEST_CAP) return;
+    if (usage->largest_count < PLAYER_STICK_LARGEST_CAP) ++usage->largest_count;
+    for (size_t i = usage->largest_count - 1u; i > at; --i) {
+        usage->largest[i] = usage->largest[i - 1u];
+    }
+    snprintf(usage->largest[at].path, sizeof(usage->largest[at].path), "%s", relative);
+    usage->largest[at].bytes = bytes;
+}
+
+typedef struct {
+    const char *stick;
+    const char *relative;
+    unsigned depth;
+    uint64_t bytes;
+    PlayerStickUsage *usage;
+    bool failed;
+} PlayerStickUsageWalk;
+
+static bool player_stick_usage_skipped(const char *name, void *ctx) {
+    (void)name;
+    (void)ctx;
+    return true;  /* the runtime counts no such entry either */
+}
+
+static bool player_stick_usage_entry(const NkDirSizedEntry *entry, void *ctx);
+
+/* Adds what the folder `walk->relative` holds to walk->bytes. */
+static bool player_stick_usage_folder(PlayerStickUsageWalk *walk) {
+    char host[NK_MAX_PATH * 2];
+    if (walk->depth > 64u) return false;
+    if (!walk->relative[0]) {
+        if (snprintf(host, sizeof(host), "%s", walk->stick) >= (int)sizeof(host)) return false;
+    } else if (!player_stick_join(walk->stick, walk->relative, host, sizeof(host))) {
+        return false;
+    }
+    return nk_platform_list_dir_sized(host, player_stick_usage_entry, player_stick_usage_skipped,
+                                      walk) &&
+           !walk->failed;
+}
+
+static bool player_stick_usage_entry(const NkDirSizedEntry *entry, void *ctx) {
+    PlayerStickUsageWalk *walk = (PlayerStickUsageWalk *)ctx;
+    if (entry->kind == NK_DIR_ENTRY_FILE) {
+        walk->bytes += (entry->bytes + NK_MEMSTICK_CLUSTER_BYTES - 1u) / NK_MEMSTICK_CLUSTER_BYTES *
+                       NK_MEMSTICK_CLUSTER_BYTES;
+    } else if (entry->kind == NK_DIR_ENTRY_DIR) {
+        char relative[NK_MAX_PATH];
+        PlayerStickUsageWalk child = {walk->stick, relative, walk->depth + 1u, 0u, walk->usage,
+                                      false};
+        int n = snprintf(relative, sizeof(relative), "%s%s%s", walk->relative,
+                         walk->relative[0] ? "/" : "", entry->name);
+        if (n <= 0 || (size_t)n >= sizeof(relative) || !player_stick_usage_folder(&child)) {
+            walk->failed = true;
+            return false;
+        }
+        if (player_stick_usage_is_parent(walk->relative) &&
+            !player_stick_usage_is_parent(relative)) {
+            player_stick_usage_offer(walk->usage, relative, child.bytes);
+        }
+        walk->bytes += child.bytes;
+    }
+    return true;
+}
+
+bool player_app_stick_usage(PlayerStickUsage *out) {
+    NkMemstickPaths paths;
+    uint64_t drive_free = 0u;
+    memset(out, 0, sizeof(*out));
+    if (player_app_saves_place(NULL) != PLAYER_SAVES_SHARED_STICK ||
+        !nk_memstick_layout_resolve_paths(&paths)) return false;
+    PlayerStickUsageWalk walk = {paths.stick, "", 0u, 0u, out, false};
+    if (!player_stick_usage_folder(&walk)) {
+        memset(out, 0, sizeof(*out));
+        return true;
+    }
+    out->size = (uint64_t)NK_MEMSTICK_CLUSTERS * NK_MEMSTICK_CLUSTER_BYTES;
+    bool drive_known = nk_platform_available_disk_bytes(paths.stick, &drive_free);
+#if defined(NK_SAVES_TEST_SEAMS)
+    if (s_saves_test_stick_size) {
+        out->size = s_saves_test_stick_size;
+        drive_free = s_saves_test_drive_free;
+        drive_known = true;
+    }
+#endif
+    out->readable = true;
+    out->used = walk.bytes;
+    out->free_bytes = out->used < out->size ? out->size - out->used : 0u;
+    if (drive_known && drive_free < out->free_bytes) {
+        out->free_bytes = drive_free;
+        out->drive_limits = true;
+    }
+    out->low = out->free_bytes < PLAYER_STICK_LOW_BYTES;
+    return true;
+}
+
 static bool player_kept_slot_is(const char *slot, const char *name) {
     if (!name || !name[0]) return false;
     while (*slot && nk_ascii_lower((unsigned char)*slot) == nk_ascii_lower((unsigned char)*name)) {
