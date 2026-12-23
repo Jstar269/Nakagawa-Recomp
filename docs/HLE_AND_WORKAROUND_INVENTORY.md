@@ -2043,7 +2043,9 @@ own translated code, and the HLE handler only serves NIDs that no started module
 rule that decides this is in `src/rt/hle_kernel_module.c`. A staged, translated module is
 *host-served* (its `module_start` is skipped and the host handlers keep its NIDs) when host HLE
 implements any of its exports. Two exceptions run the module instead: a library listed in
-`guest_module_owns_library()` (`scePsmfPlayer` and `sceMpeg`), and `libfont.prx` (#1645). The
+`guest_module_owns_library()` (`scePsmfPlayer` and `sceMpeg`), and `libfont.prx` (#1645). The rule
+is the same for a module the guest allocator places and one the manifest places at a fixed address,
+as Hot Shots Tennis's manifest does with its `libfont.prx`, `psmf.prx` and `libpsmfplayer.prx`. The
 file name is matched without regard to case, as the PSP's file systems match it: Gran Turismo
 loads `MODULE/LIBFONT.PRX`, which is the same translated libfont.
 

@@ -507,13 +507,14 @@ LoadedModule *alloc_loaded_module_slot(void) {
 uint32_t s_last_prx_entry = 0;
 uint32_t s_last_prx_stop = 0;
 uint32_t s_last_prx_base = 0;
-/* The last module register_prx_exports read exports a function host HLE implements: its
- * identity is the export table, never its path (#1385). */
+/* The last module register_prx_exports read exports a function host HLE implements, in a
+ * library the guest does not own: its identity is the export table, never its path (#1385). */
 static int s_last_prx_host_served = 0;
 /* The $gp of the image load_prx_image last staged or found resident, as its module info
  * records it after relocation. */
 static uint32_t s_last_prx_gp = 0;
 
+static int guest_module_owns_library(const char *lib);
 static const char *var_export_add(const char *lib, uint32_t nid, uint32_t addr, uint32_t owner);
 
 /* host_path is the module as staged (guest_module_path(): <SR_MODULE_DIR>/<file>), UTF-8. A path
@@ -609,7 +610,7 @@ unsigned register_prx_exports(const char *host_path, uint32_t base) {
                 uint32_t name_ptr;
                 memcpy(&name_ptr, e, 4);
                 char lib[SR_PRX_LIBNAME_LEN] = "";
-                uint32_t name_off = nvars && name_ptr
+                uint32_t name_off = name_ptr
                     ? prx_vaddr_to_file(ph, phnum, name_ptr, base, file_len) : UINT32_MAX;
                 if (name_off != UINT32_MAX && name_off <= (uint32_t)LONG_MAX &&
                     !fseek(f, (long)name_off, SEEK_SET)) {
@@ -634,7 +635,8 @@ unsigned register_prx_exports(const char *host_path, uint32_t base) {
                      * nonzero base; only reject the final absolute-address wrap. */
                     if (target <= UINT32_MAX - base &&
                         sr_hle_register_late_import(pairs[i], base + target)) registered++;
-                    if (hle_find(pairs[i])) s_last_prx_host_served = 1;
+                    if (hle_find(pairs[i]) && !guest_module_owns_library(lib))
+                        s_last_prx_host_served = 1;
                     if (target <= UINT32_MAX - base) {
                         if (pairs[i] == 0xd632acdbu) {
                             s_last_prx_entry = base + target;
@@ -1213,7 +1215,7 @@ int loadexec_module_file_matches_translation(const char *file) {
 
 /* Libraries a title ships as its own module, for which host HLE only stands in. When the
  * title's copy is staged and translated, its exports are the library (LLE first, AGENTS.md
- * section 6): the module is not host-served, so it starts as any guest-placed module does
+ * section 6): the module is not host-served, so it starts wherever it was placed
  * and its exports take over the host handlers once it has started. The host handlers stay
  * for a title that does not stage the module and for the public synthetic fixtures (#286).
  * scePsmfPlayer is the SDK's libpsmfplayer.prx: user-mode code over sceMpeg, scePsmf and
@@ -2425,7 +2427,7 @@ int sr_hle_test_set_fixed_module_image(uint32_t uid, uint32_t base, uint32_t end
  * its module_start runs by default, as libfont's does, unless host HLE implements one of its
  * exports -- then the host keeps serving them and the guest init is bypassed like every other
  * host-served module's. An export of a library the guest owns (guest_module_owns_library)
- * never makes a guest-placed module host-served. */
+ * never makes its module host-served. */
 static int module_start_entry_allowed(const LoadedModule *mod, ModuleStartPolicy policy) {
     int has_guest_code = mod->runtime_placed ? mod->code != NULL : mod->image_base != 0u;
     int guest_owned_start = module_path_is(mod->path, "libfont.prx") ||

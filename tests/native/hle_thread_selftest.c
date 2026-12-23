@@ -2162,10 +2162,12 @@ static int write_synthetic_libfont_prx(const char *path, uint32_t base, int with
 #define FIXED_PSMF_VERIFY_NID   0x2673646bu  /* scePsmfVerifyPsmf: no host handler */
 #define FIXED_MP3_INIT_NID      0x35750070u  /* sceMp3InitResource: a host handler */
 #define FIXED_CALLER_GP         0x08abc000u
+#define NID_PSMF_PLAYER_CREATE  0x235d8787u  /* scePsmfPlayerCreate: a host handler */
 
 int sr_hle_test_module_host_served(uint32_t uid);
 
 static uint32_t s_fixed_start_calls, s_fixed_start_gp, s_fixed_stop_calls, s_fixed_psmf_calls;
+static uint32_t s_fixed_player_calls;
 
 static void fixed_module_start(CpuState *s) {
     s_fixed_start_calls++;
@@ -2181,6 +2183,13 @@ static void fixed_module_stop(CpuState *s) {
 static void fixed_psmf_export(CpuState *s) {
     s_fixed_psmf_calls++;
     s->r[2] = 0x31u;
+}
+
+/* As the SDK's player does, this one reads its movie through the title's own scePsmf. */
+static void fixed_player_export(CpuState *s) {
+    CpuState call = *s;
+    s_fixed_player_calls++;
+    s->r[2] = sr_syscall(&call, FIXED_PSMF_VERIFY_NID) + 1u;
 }
 
 /* Write the PRX the manifest declares at `index`, load it through sceKernelLoadModule, and
@@ -2215,12 +2224,16 @@ static uint32_t fixed_library_call(uint32_t (*fn)(CpuState *), uint32_t uid) {
 }
 
 /* A module the manifest places at a fixed address starts by the rule a guest-placed one
- * does: its own translated module_start runs unless host HLE implements one of its exports. */
+ * does: its own translated module_start runs unless host HLE implements one of its exports,
+ * the libraries the title owns aside. */
 static void test_fixed_library_modules(void) {
     static const SynthFixedLibrary psmf[] = {{"scePsmf", FIXED_PSMF_VERIFY_NID}};
     static const SynthFixedLibrary mp3[] = {{"sceMp3", FIXED_MP3_INIT_NID}};
+    static const SynthFixedLibrary player[] = {{"scePsmfPlayer", NID_PSMF_PLAYER_CREATE}};
+    static const SynthFixedLibrary mixed[] = {{"scePsmfPlayer", NID_PSMF_PLAYER_CREATE},
+                                              {"sceMp3", FIXED_MP3_INIT_NID}};
     CpuState cpu;
-    uint32_t base = 0, control_base = 0;
+    uint32_t base = 0, control_base = 0, player_base = 0;
 
     hle_test_setenv("SR_REAL_MODULE_START", NULL);
     sr_hle_test_module_reset();
@@ -2241,20 +2254,64 @@ static void test_fixed_library_modules(void) {
     expect(linked && sr_syscall(&cpu, FIXED_PSMF_VERIFY_NID) == 0x31u && s_fixed_psmf_calls == 1u,
            "fixed scePsmf module: an import runs the module's own function");
 
+    /* A library the title owns although host HLE implements it (guest_module_owns_library).
+     * First with no translated bodies: nothing runs and the host handler keeps the NID. */
+    uint32_t starts = s_fixed_start_calls;
+    uint32_t owned = fixed_library_load(1, player, 1u, NULL, &player_base);
+    expect(owned != 0u && sr_hle_test_module_host_served(owned) == 0 &&
+               fixed_library_call(sr_hle_test_start_module, owned) == owned &&
+               s_fixed_start_calls == starts &&
+               sr_hle_test_started_export(NID_PSMF_PLAYER_CREATE) == 0u &&
+               fixed_library_call(sr_hle_test_stop_module, owned) == 0u &&
+               fixed_library_call(sr_hle_test_unload_module, owned) == 0u,
+           "fixed scePsmfPlayer module: without a translated start, host HLE keeps its exports");
+
+    /* Beside an export of a library host HLE serves, the module stays host-served. */
+    owned = fixed_library_load(1, mixed, 2u, fixed_player_export, &player_base);
+    expect(owned != 0u && sr_hle_test_module_host_served(owned) == 1 &&
+               fixed_library_call(sr_hle_test_start_module, owned) == owned &&
+               s_fixed_start_calls == starts &&
+               sr_hle_test_started_export(NID_PSMF_PLAYER_CREATE) == 0u &&
+               fixed_library_call(sr_hle_test_stop_module, owned) == 0u &&
+               fixed_library_call(sr_hle_test_unload_module, owned) == 0u,
+           "fixed module with an owned and a host-served library: it stays host-served");
+
+    owned = fixed_library_load(1, player, 1u, fixed_player_export, &player_base);
+    expect(owned != 0u && sr_hle_test_module_host_served(owned) == 0 &&
+               fixed_library_call(sr_hle_test_start_module, owned) == owned &&
+               s_fixed_start_calls == starts + 1u &&
+               s_fixed_start_gp == player_base + SYNTH_LIBFONT_GP_LINK,
+           "fixed scePsmfPlayer module: StartModule runs its translated module_start");
+    int player_linked = sr_hle_test_started_export(NID_PSMF_PLAYER_CREATE) ==
+                        player_base + SYNTH_LIBFONT_EXPORT_OFF;
+    memset(&cpu, 0, sizeof(cpu));
+    expect(player_linked && linked && sr_syscall(&cpu, NID_PSMF_PLAYER_CREATE) == 0x32u &&
+               s_fixed_player_calls == 1u && s_fixed_psmf_calls == 2u,
+           "fixed scePsmfPlayer module: it replaces the host player and reaches the title's "
+           "own scePsmf");
+    uint32_t stops = s_fixed_stop_calls;
+    expect(fixed_library_call(sr_hle_test_stop_module, owned) == 0u &&
+               s_fixed_stop_calls == stops + 1u &&
+               fixed_library_call(sr_hle_test_unload_module, owned) == 0u &&
+               sr_hle_test_started_export(NID_PSMF_PLAYER_CREATE) == 0u,
+           "fixed scePsmfPlayer module: it stops and unloads, and the host handlers return");
+
     /* The control: host HLE implements the library and the title does not own it. */
     uint32_t control = fixed_library_load(2, mp3, 1u, fixed_psmf_export, &control_base);
-    uint32_t starts = s_fixed_start_calls;
+    starts = s_fixed_start_calls;
+    stops = s_fixed_stop_calls;
     expect(control != 0u && sr_hle_test_module_host_served(control) == 1 &&
                fixed_library_call(sr_hle_test_start_module, control) == control &&
                s_fixed_start_calls == starts &&
                sr_hle_test_started_export(FIXED_MP3_INIT_NID) == 0u,
            "fixed sceMp3 module: host HLE keeps its exports and no guest code runs");
     expect(fixed_library_call(sr_hle_test_stop_module, control) == 0u &&
-               s_fixed_stop_calls == 0u &&
+               s_fixed_stop_calls == stops &&
                fixed_library_call(sr_hle_test_unload_module, control) == 0u,
            "fixed sceMp3 module: it stops without guest code and unloads");
 
-    expect(fixed_library_call(sr_hle_test_stop_module, uid) == 0u && s_fixed_stop_calls == 1u,
+    expect(fixed_library_call(sr_hle_test_stop_module, uid) == 0u &&
+               s_fixed_stop_calls == stops + 1u,
            "fixed scePsmf module: StopModule runs its translated module_stop");
     expect(fixed_library_call(sr_hle_test_unload_module, uid) == 0u &&
                sr_hle_test_started_export(FIXED_PSMF_VERIFY_NID) == 0u &&
@@ -4599,7 +4656,6 @@ static int fixture_patch_u32(const char *path, uint32_t from, uint32_t to) {
  * the PSMF-player library does) is host-served whatever it is called; one that exports none
  * is not. A look-alike file name loaded from a path no manifest declares (notpsmf.prx,
  * libpsmfplayer.prx.bak) is not host-served, and starting it runs no entry. */
-#define NID_PSMF_PLAYER_CREATE 0x235d8787u
 static void test_module_identity_is_its_export_table(void) {
     const char *path = HLE_BUILD_ROOT "/hle_prx_identity_fixture.bin";
     const uint32_t base = 0x30000000u;

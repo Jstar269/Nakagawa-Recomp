@@ -446,7 +446,8 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
 
     def test_fixed_address_library_modules_start_by_the_guest_placed_rule(self):
         """A module at a fixed address runs its own start and stop code and serves its
-        importers, as a guest-placed one does, unless host HLE implements its exports."""
+        importers, as a guest-placed one does, unless host HLE implements its exports. The
+        title's own scePsmfPlayer module runs although host HLE has a player."""
         make = selftest_make()
         with scratch_dir.TemporaryDirectory(prefix="nakagawa_fixed_libraries_") as tmp:
             tmp_path = Path(tmp)
@@ -456,6 +457,7 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, output)
         self.assertIn("0 failures", output)
         self.assertIn("PRX link: scePsmfVerifyPsmf (0x2673646b) -> guest 0x09f00090", output)
+        self.assertIn("PRX link: scePsmfPlayerCreate (0x235d8787) -> guest 0x09f10090", output)
 
     def test_manifest_module_load_honours_address_and_refuses_collision(self):
         make = selftest_make()
