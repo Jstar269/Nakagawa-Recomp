@@ -19171,7 +19171,43 @@ static void versioned_release_fixture(char *out, size_t size, const char *releas
     assert(written > 0 && (size_t)written < size);
 }
 
-static void test_preview_settings(PlayerApp *app, const char *release, bool v003) {
+/* What v0.0.4 added to settings.json: every value differs from the default, so one the reader
+   drops or resets shows. */
+static void test_v004_settings(const PlayerSettings *settings) {
+    static const char server[] = "relay.example.invalid";
+    assert(settings->online_play);
+    assert(strcmp(settings->online_play_server, server) == 0);
+    assert(strcmp(settings->online_play_consent, server) == 0);
+    assert(settings->online_play_port_offset == 12345u);
+    assert(settings->online_reports && settings->developer_mode);
+    /* Saved on, but before news had a consent of its own (test_news_consent). */
+    assert(!settings->online_news);
+    assert(!settings->launcher_game_music);
+    assert(strcmp(settings->launcher_theme, "wave") == 0);
+    assert(settings->theme_unlock_count == 1 && strcmp(settings->theme_unlocks[0], "wave") == 0);
+    assert(settings->achievements_enabled && settings->download_cover_art && settings->cheats);
+    assert(settings->font_note_hidden_count == 2);
+    assert(strcmp(settings->font_note_hidden[0], "TEST80003") == 0);
+    assert(strcmp(settings->font_note_hidden[1], "TEST80004") == 0);
+    assert(settings->enhanced.part[PLAYER_PART_DEPTH] == 1);
+    assert(settings->title_play[0].part[PLAYER_PART_DEPTH] == 0);
+    assert(settings->title_play[0].logic_60 == 0);
+    assert(settings->ui_sounds && settings->check_updates_at_start && settings->discord_presence);
+}
+
+/* `patch` is the release's last number: 2 for v0.0.2. */
+static void test_preview_settings(PlayerApp *app, const char *release, int patch) {
+    static const struct {
+        int volume, music_volume;
+        PackageBuildSpeed build_speed;
+        const char *version, *nickname;
+    } saved[] = {
+        {42, 80, PACKAGE_BUILD_SPEED_BALANCED, "0.0.2", NK_NICKNAME_DEFAULT},
+        {57, 37, PACKAGE_BUILD_SPEED_BACKGROUND, "0.0.3", "Fixture Three"},
+        {63, 29, PACKAGE_BUILD_SPEED_FASTEST, "0.0.4", "Fixture Four"},
+    };
+    assert(patch >= 2 && (size_t)(patch - 2) < sizeof(saved) / sizeof(saved[0]));
+    const bool v003 = patch >= 3; /* v0.0.3 added music, the nickname and texture packs */
     char fixture[96];
     char path[NATIVE_TEST_PATH_MAX + 64];
     char backup[NATIVE_TEST_PATH_MAX + 64];
@@ -19190,10 +19226,10 @@ static void test_preview_settings(PlayerApp *app, const char *release, bool v003
         assert(settings->reduce_motion_choice == PLAYER_SYSTEM_CHOICE_ON);
         assert(settings->high_contrast_choice == PLAYER_SYSTEM_CHOICE_OFF);
         assert(settings->interface_size_pct == 125 && settings->text_size_pct == 150);
-        assert(settings->master_volume == (v003 ? 57 : 42));
+        assert(settings->master_volume == saved[patch - 2].volume);
         assert(settings->library_sort == PLAYER_LIBRARY_SORT_NAME);
         assert(!settings->share_system_libraries);
-        assert(strcmp(settings->rebuild_prompt_version, v003 ? "0.0.3" : "0.0.2") == 0);
+        assert(strcmp(settings->rebuild_prompt_version, saved[patch - 2].version) == 0);
         assert(settings->launcher_window_position_valid && !settings->launcher_window_maximized);
         assert(settings->launcher_window_x == 24 && settings->launcher_window_y == 36);
         assert(settings->launcher_window_width == 1440 && settings->launcher_window_height == 810);
@@ -19202,15 +19238,16 @@ static void test_preview_settings(PlayerApp *app, const char *release, bool v003
         assert(strcmp(settings->title_play[0].key, "TEST80003") == 0);
         assert(settings->title_play[0].mode == PLAYER_PLAY_ENHANCED);
         assert(settings->launcher_music == v003);
-        assert(settings->launcher_music_volume == (v003 ? 37 : 80));
-        assert(settings->build_speed == (v003 ? PACKAGE_BUILD_SPEED_BACKGROUND : PACKAGE_BUILD_SPEED_BALANCED));
+        assert(settings->launcher_music_volume == saved[patch - 2].music_volume);
+        assert(settings->build_speed == saved[patch - 2].build_speed);
         assert(settings->nickname_asked == v003);
-        assert(strcmp(settings->nickname, v003 ? "Fixture Three" : NK_NICKNAME_DEFAULT) == 0);
+        assert(strcmp(settings->nickname, saved[patch - 2].nickname) == 0);
         assert(settings->title_pack_count == (v003 ? 1 : 0));
         if (v003) {
             assert(strcmp(settings->title_packs[0].key, "TEST80003") == 0);
             assert(strcmp(settings->title_packs[0].path, "//fixtures.invalid/synthetic-fixtures/texture-pack") == 0);
         }
+        if (patch >= 4) test_v004_settings(settings);
         if (pass == 0u) {
             assert(versioned_bytes_equal(path, original, original_size));
             assert(player_app_save_settings(app, path) == NK_OK);
@@ -19426,6 +19463,8 @@ static void test_versioned_library(PlayerApp *app) {
            "and its .bak are kept PASS\n");
     test_preview_library(&library, &reloaded, "v0.0.2", 124000000u);
     test_preview_library(&library, &reloaded, "v0.0.3", 125000000u);
+    test_preview_library(&library, &reloaded, "v0.0.4", 126000000u);
+    assert(library.entries[1].disc_key_version == 2u);
 }
 
 static void test_versioned_user_data(void) {
@@ -19445,8 +19484,9 @@ static void test_versioned_user_data(void) {
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
     assert(app != NULL);
     test_versioned_settings(app);
-    test_preview_settings(app, "v0.0.2", false);
-    test_preview_settings(app, "v0.0.3", true);
+    test_preview_settings(app, "v0.0.2", 2);
+    test_preview_settings(app, "v0.0.3", 3);
+    test_preview_settings(app, "v0.0.4", 4);
     test_versioned_library(app);
     free(app);
     test_news_consent();

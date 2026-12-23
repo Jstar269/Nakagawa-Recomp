@@ -138,6 +138,15 @@ In the release commit, update every page that names the latest release (keep dow
 - `docs/RELEASE_NOTES_v0.0.4.md`: change `Status: CURRENT` to `Status: HISTORICAL` and link the new release notes.
 - `docs/RELEASE_NOTES_v0.0.1.md`, `docs/RELEASE_NOTES_v0.0.2.md`, `docs/RELEASE_NOTES_v0.0.3.md`: update the header's "The current release is ..." line and notes link.
 
+Once the release commit is frozen, give the release its own set of saved files, so later versions are tested against
+what its players have (v0.1.0 is the next to need one). In a pull request to `main`, before the release after it is cut:
+
+- Add `tests/fixtures/user_data/v<version>/` with `library.json`, `settings.json` and `input_profile.json`, written by
+  that commit's own code as [the folder's README](../tests/fixtures/user_data/README.md) describes, with every new
+  setting at a value that is not its default. Add the three rows to its table.
+- Load the set in `tests/native/test_player_state.c`, `tests/native/test_input_profile.c` and `tools/test_nk_core.py`.
+  The last one fails when a release in the table has no set or the native tests do not load it.
+
 After the release is published, follow the release-day steps in [`PUBLISHING.md`](PUBLISHING.md#release-day) for
 every listing outside GitHub.
 

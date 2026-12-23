@@ -2837,6 +2837,11 @@ class TestPlayerPackageRoute(unittest.TestCase):
         the program could open it. Nothing is aliased: a file the folder lacks stays missing,
         and what the program writes lands on its Memory Stick, never in the user's folder or
         the import's copy.
+
+        #5737: started again, it loads the save the start before it wrote with the PSP's own save
+        function, and once more after its save folder, laid out as v0.0.4 left it, was moved to
+        the shared Memory Stick. The program saves one more than it loaded, so a start that finds
+        no save, or an older one, reports another score.
         """
         built = self.homebrew_prerequisites(self.root / "probe-build", HOMEBREW_VIEW_FIXTURE)
         self.seed_object_cache(self.user_root)
@@ -2849,12 +2854,21 @@ class TestPlayerPackageRoute(unittest.TestCase):
         view = self.user_root / "discs" / key / f"{key}.ms0" / "PSP" / "GAME" / "NKHBVIEW"
         self.assertEqual(sorted(path.name for path in view.iterdir()), ["DATA.TXT", "EBOOT.PBP"])
 
-        launched = self.run_launch(self.sandbox / "probe-perf.csv", user_data_root=self.user_root)
-        output = launched.stdout + launched.stderr
-        self.assertEqual(launched.returncode, 0, output[-4000:])
         # A package launch uses the shared Memory Stick (#2744).
-        stick = self.user_root / "saves" / "Memory Stick"
-        seen = (stick / "NAKAGAWA_TEST" / "HOMEBREW_VIEW.TXT").read_text(encoding="utf-8")
+        saves = self.user_root / "saves"
+        stick = saves / "Memory Stick"
+
+        def start() -> str:
+            result = stick / "NAKAGAWA_TEST" / "HOMEBREW_VIEW.TXT"
+            result.unlink(missing_ok=True)  # never read what an earlier start wrote
+            launched = self.run_launch(self.sandbox / "probe-perf.csv", user_data_root=self.user_root)
+            output = launched.stdout + launched.stderr
+            self.assertEqual(launched.returncode, 0, output[-4000:])
+            seen: str = result.read_text(encoding="utf-8")
+            self.assertIn("SAVE_RESULT=0x00000000\n", seen, output[-4000:])
+            return seen
+
+        seen = start()
         self.assertIn("ARGV0=ms0:/PSP/GAME/NKHBVIEW/EBOOT.PBP\n", seen)
         self.assertIn("DATA=shipped beside the program\n", seen)
         self.assertIn("DATA_BYTES=26\n", seen)
@@ -2864,6 +2878,20 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertFalse((eboot.parent / "WRITTEN.TXT").exists())
         self.assertFalse((view / "WRITTEN.TXT").exists())
         self.assertFalse((folder / "MISSING.TXT").exists())
+        self.assertNotIn("LOAD_RESULT=0x00000000\n", seen)  # there is no save yet
+
+        self.assertIn("LOAD_RESULT=0x00000000\nLOADED_SCORE=4210\n", start())
+
+        # v0.0.1 to v0.0.4 kept one Memory Stick per game, <saves>/<disc ID>/, and no record of
+        # the shared one. The next start moves it before the program runs.
+        stick.rename(saves / key)
+        for left in list(saves.iterdir()):
+            if left.name != key:
+                shutil.rmtree(left) if left.is_dir() else left.unlink()
+        self.assertIn("LOAD_RESULT=0x00000000\nLOADED_SCORE=4211\n", start())
+        moved = json.loads((saves / "nakagawa-saves.json").read_text(encoding="utf-8"))
+        self.assertEqual([(source["slot"], source["status"]) for source in moved["sources"]], [(key, "moved")])
+        self.assertTrue((saves / key / "PSP" / "SAVEDATA" / "NKHBVIEWSCORE").is_dir(), "the old folder stays as it was")
 
     def test_homebrew_second_folder_stop_keeps_folders_out_of_the_report(self):
         """#2426: the --iso stop for a second folder leaves both folders out of a problem report.

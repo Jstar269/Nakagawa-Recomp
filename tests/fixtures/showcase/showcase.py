@@ -83,6 +83,20 @@ PAUSE_HOLD_MS = 1500
 AUDIO_PAUSE_CROSS_PRESS = (12, 0x4000, 4)
 AUDIO_PAUSE_TRIGGER_VCOUNT = 12
 HEADLESS_PAUSE_SCRIPT = "30:500"
+# Breakout's save, started again (#5737). Nothing moves the paddle, so the three lives are lost
+# one after the other and each takes a brick; by the first Start the game is over and the score
+# stands still. The later starts are read at their first statistics window (vblank 60), where the
+# game has begun again and its own score is below the saved one, and end at the second Start.
+RESTART_SAVE_PRESS = (600, 0x0008, 4)
+RESTART_LOAD_PRESS = (90, 0x0008, 4)
+RESTART_TIMEOUT_SECONDS = 60
+# The launcher `make player` builds; the Make targets that run the smoke name it.
+PLAYER = ROOT / (os.environ.get("NK_SHOWCASE_PLAYER")
+                 or f"build/nakagawa_player{'.exe' if os.name == 'nt' else ''}")
+# Where breakout/main.c draws its two numbers (draw_number) and keeps its save.
+BREAKOUT_SCORE_AT = (30, 12, bytes((0xFF, 0xFF, 0xFF)))
+BREAKOUT_BEST_AT = (218, 12, bytes((0x64, 0xE5, 0x72)))
+BREAKOUT_SAVE = Path("PSP") / "SAVEDATA" / "NKGSHOWBREAKOUT"
 
 
 def _pause_timeout_seconds(host_ms: int) -> int:
@@ -1479,6 +1493,130 @@ def _check_interactive_pause_refusal(output: str, label: str) -> None:
     _check_scripted_pause_refusal(output, label)
 
 
+def read_breakout_number(ppm: Path, at: tuple[int, int, bytes]) -> int:
+    """The five-digit number Breakout drew at `at` (x, y, colour), read off a 480x272 frame.
+
+    draw_digit's seven segments, each read at its middle: a digit no segment pattern of the
+    program matches is an error, never a guess.
+    """
+    width, _height = _ppm_size(ppm)
+    pixels = ppm.read_bytes().split(b"\n", 3)[3]
+    left, top, color = at
+    middles = ((8, 1), (15, 8), (15, 23), (8, 29), (0, 23), (0, 8), (8, 15))
+    segments = (0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F)
+    value = 0
+    for place in range(5):
+        bits = 0
+        for index, (dx, dy) in enumerate(middles):
+            offset = 3 * ((top + dy) * width + left + place * 22 + dx)
+            bits |= (pixels[offset:offset + 3] == color) << index
+        if bits not in segments:
+            raise ShowcaseError(f"digit {place + 1} at x={left} is no digit (segments 0x{bits:02x}); see {ppm}")
+        value = value * 10 + segments.index(bits)
+    return value
+
+
+def breakout_saved_score(memstick: Path) -> int:
+    """The score in Breakout's save on `memstick`, from the save's own files."""
+    save = memstick / BREAKOUT_SAVE
+    score = save / "SCORE.BIN"
+    if not score.is_file() or not (save / "PARAM.SFO").is_file():
+        raise ShowcaseError(f"Breakout did not create its save under {save}")
+    data = score.read_bytes()
+    if len(data) != 4:
+        raise ShowcaseError(f"Breakout's saved score has {len(data)} bytes, not 4: {score}")
+    return int(struct.unpack("<i", data)[0])
+
+
+def check_restart_frame(ppm: Path, saved: int, label: str) -> None:
+    """The frame of a new start must show the saved score as the best one, and its own below it."""
+    best = read_breakout_number(ppm, BREAKOUT_BEST_AT)
+    score = read_breakout_number(ppm, BREAKOUT_SCORE_AT)
+    if best != saved:
+        raise ShowcaseError(f"{label} shows best score {best}, but {saved} was saved; see {ppm}")
+    if score >= saved:
+        raise ShowcaseError(f"{label} already scored {score} itself, so its best score {best} "
+                            f"does not show that the save was loaded; see {ppm}")
+
+
+def _smoke_restart(demo: dict[str, object], smoke_dir: Path) -> int:
+    """Play, save and start Breakout again through the launcher; returns the score kept (#5737).
+
+    The launcher finds the package where an install has it, in demos/ beside the player, and puts
+    the save on the shared Memory Stick. The second start must load it. For the third, the save
+    folder is laid out as v0.0.4 left it, one Memory Stick per game with no record of the shared
+    one: the launcher moves it, and the game must still load it.
+    """
+    disc_id = str(demo["disc_id"])
+    if not PLAYER.is_file():
+        raise ShowcaseError(f"the restart check starts the demo from the launcher, and {PLAYER} "
+                            "is not built; run `make player` first")
+    # Beside the smoke evidence, not in it: the install copy is 40 MB, and CI uploads that folder.
+    root = BUILD_ROOT / "restart"
+    _clear_owned(root, BUILD_ROOT)
+    demos = root / "bin" / "demos"
+    package = demos / "packages" / disc_id
+    shutil.copytree(DEMO_ROOT / "packages" / disc_id, package,
+                    ignore=shutil.ignore_patterns("snap_*.ppm", "frame_v*.ppm"))
+    (demos / "images").mkdir()
+    shutil.copyfile(DEMO_ROOT / "images" / f"{disc_id}.iso", demos / "images" / f"{disc_id}.iso")
+    (demos / "data" / str(demo["id"])).mkdir(parents=True)
+    for file in (PLAYER, *PLAYER.parent.glob("*.dll")):
+        shutil.copy2(file, root / "bin" / file.name)
+    saves = root / "user" / "saves"
+    stick = saves / "Memory Stick"
+
+    def start(name: str, press: tuple[int, int, int]) -> Path:
+        """One start and its first statistics window's frame. The game ends on its own Start."""
+        padscript = root / f"padscript-{name}.txt"
+        padscript.write_text(_padscript(press), encoding="ascii")
+        _command, env, _package = _runtime_command(demo, padscript)
+        for variable in ("SR_MEMSTICK", "SR_EXIT_AT_VBLANK"):
+            env.pop(variable)
+        # The player's own folders all go under --user-data-root, but it still looks for older ones.
+        for variable in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+                         "LOCALAPPDATA", "APPDATA"):
+            env[variable] = str(root / "profile")
+        for stale in package.glob("snap_*.ppm"):
+            stale.unlink()
+        log_path = smoke_dir / f"runtime-restart-{name}.log"
+        output = _run_runtime(
+            [str(root / "bin" / PLAYER.name), "--demo", "--launch-index=0", "--headless-launch",
+             f"--user-data-root={root / 'user'}"],
+            env, root, log_path, f"{disc_id} restart ({name})", timeout_seconds=RESTART_TIMEOUT_SECONDS)
+        if f"PLAY NOW available for {disc_id} " not in output:
+            raise ShowcaseError(f"the launcher did not start {disc_id}; see {log_path}")
+        kept = root / "user" / "logs" / f"game-{disc_id}-last.txt"
+        game_log = kept.read_text(encoding="utf-8", errors="replace")
+        with log_path.open("a", encoding="utf-8") as log:
+            log.write(game_log)
+        frame = smoke_dir / f"restart-{name}.ppm"
+        shutil.copyfile(first_frame_checkpoint(demo, game_log, package, log_path)[1], frame)
+        return frame
+
+    start("save", RESTART_SAVE_PRESS)
+    saved = breakout_saved_score(stick)
+    # One brick is what a new start has itself by the frame it is read at.
+    if saved <= 10:
+        raise ShowcaseError(f"Breakout saved {saved}, too low to tell from a new game's own score; "
+                            f"see {smoke_dir / 'runtime-restart-save.log'}")
+    check_restart_frame(start("again", RESTART_LOAD_PRESS), saved, f"{disc_id} started again")
+    if breakout_saved_score(stick) != saved:
+        raise ShowcaseError(f"{disc_id} started again saved {breakout_saved_score(stick)} over {saved}")
+
+    stick.rename(saves / disc_id)
+    for left in list(saves.iterdir()):
+        if left.name != disc_id:
+            shutil.rmtree(left) if left.is_dir() else left.unlink()
+    check_restart_frame(start("moved", RESTART_LOAD_PRESS), saved,
+                        f"{disc_id} started after the move to the shared Memory Stick")
+    for memstick in (stick, saves / disc_id):  # the move copies: the old folder stays
+        if breakout_saved_score(memstick) != saved:
+            raise ShowcaseError(f"{disc_id} has {breakout_saved_score(memstick)} instead of {saved} in {memstick}")
+    _clear_owned(root, BUILD_ROOT)
+    return saved
+
+
 def smoke_all() -> None:
     SCREENSHOT_ROOT.mkdir(parents=True, exist_ok=True)
     padscript_root = BUILD_ROOT / "smoke"
@@ -1562,9 +1700,7 @@ def smoke_all() -> None:
                 _check_savedata_pause_smoke(save_output, f"{disc_id} savedata pause")
             except ShowcaseError as exc:
                 raise ShowcaseError(f"{exc}; see {save_log_path}") from exc
-            save_root = Path(env["SR_MEMSTICK"])
-            if not save_root.exists() or not any(path.is_file() for path in save_root.rglob("*")):
-                raise ShowcaseError(f"Breakout did not create savedata under {save_root}")
+            breakout_saved_score(Path(env["SR_MEMSTICK"]))
             refusal_command, refusal_env, refusal_package = _runtime_command(
                 demo, pause_padscript, "60:1:user")
             refusal_log = smoke_dir / "runtime-pause-refusal.log"
@@ -1575,6 +1711,10 @@ def smoke_all() -> None:
                 _check_interactive_pause_refusal(refusal_output, f"{disc_id} pause refusal")
             except ShowcaseError as exc:
                 raise ShowcaseError(f"{exc}; see {refusal_log}") from exc
+
+            restarted = _smoke_restart(demo, smoke_dir)
+            print(f"SHOWCASE_RESTART: PASS {disc_id} score={restarted} loaded again and after the "
+                  "move to the shared Memory Stick")
 
         # The capture run presses nothing, so it names no pad script.
         captures = _smoke_headless_capture(demo, None, smoke_dir, HEADLESS_PAUSE_SCRIPT)

@@ -1169,7 +1169,9 @@ builds the CMake player with `BUILD_PLAYER=ON`, runs CTest, and requires the `na
 --help` usage marker. It downloads the PSPDEV archive identified by
 [`pspdev.lock.json`](../assets/upstream/pspdev.lock.json), checking its
 SHA-256 before use. The job runs `make CC=gcc showcase-linux` to build and boot the two
-source-owned showcase packages with dummy SDL video and audio drivers. A failed smoke uploads its
+source-owned showcase packages with dummy SDL video and audio drivers. The target also builds the
+player with Make, and the smoke starts Breakout three times from it to check that a save loads after a
+restart (#5737; [`SHOWCASE.md`](SHOWCASE.md#smoke-evidence-and-limits)). A failed smoke uploads its
 `runtime.log` files and frame captures as the `showcase-smoke-linux-attempt-<n>` artifact. After a
 passing smoke, the job passes the generated
 TEST00007 ISO to the CMake-built player's bounded `--stage-only` route and requires
@@ -3088,7 +3090,10 @@ developer runs locally, without private inputs:
     checks what the program writes on its Memory Stick: `NAKAGAWA_TEST/HOMEBREW_VIEW.TXT` must
     say it was started as `ms0:/PSP/GAME/NKHBVIEW/EBOOT.PBP`, read `DATA.TXT` beside itself and
     not found `MISSING.TXT`, and the `WRITTEN.TXT` it writes beside itself must be there and
-    nowhere else.
+    nowhere else. The program also saves a score with the PSP's own save function (#5737). The
+    test starts it twice more from the launcher: the second start must load the first one's score,
+    and the third must load the second one's after the save folder, laid out as v0.0.4 left it,
+    was moved to the shared Memory Stick.
   - `test_homebrew_second_folder_stop_keeps_folders_out_of_the_report`: the same program added
     from a second folder stops with `HOMEBREW_ALREADY_ADDED`, and a problem report built from
     that run names neither folder.

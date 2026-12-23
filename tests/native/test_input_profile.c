@@ -3148,6 +3148,17 @@ static void versioned_profile_case(const char *fixture, int version, int title_c
         if (mouse_buttons) {
             assert(doc.global.psp_keys[NK_PSP_BTN_CROSS].secondary == NK_HOST_KEY_MOUSE_X1);
             assert(doc.title[0].psp_keys[NK_PSP_BTN_CROSS].secondary == NK_HOST_KEY_MOUSE_X2);
+            /* Only v0.0.4's file binds a stick direction with a threshold of its own. */
+            const NkBindingSource stick = strstr(fixture, "/v0.0.4/")
+                ? (NkBindingSource){NK_BINDING_HOST_AXIS_POS, NK_HOST_AXIS_RIGHTX, 20000}
+                : (NkBindingSource){NK_BINDING_NONE, 0, 0};
+            const NkBindingSource global = doc.global.psp_buttons[NK_PSP_BTN_SQUARE].secondary;
+            const NkBindingSource title = doc.title[0].psp_buttons[NK_PSP_BTN_SQUARE].secondary;
+            assert(global.type == stick.type && title.type == stick.type);
+            if (stick.type != NK_BINDING_NONE) {
+                assert(global.index == stick.index && global.threshold == stick.threshold);
+                assert(title.index == stick.index && title.threshold == stick.threshold);
+            }
         } else {
             assert(doc.global.psp_keys[NK_PSP_BTN_CROSS].secondary == NK_HOST_KEY_NONE);
             assert(doc.title[0].stick_keys[NK_PSP_STICK_RIGHT].primary == nk_host_key_from_name("o"));
@@ -3709,6 +3720,7 @@ static void test_versioned_profile_files(void) {
     versioned_profile_case("tests/fixtures/user_data/v0.0.1/input_profile.json", 3, 1);
     versioned_profile_case("tests/fixtures/user_data/v0.0.2/input_profile.json", 5, 1);
     versioned_profile_case("tests/fixtures/user_data/v0.0.3/input_profile.json", 6, 1);
+    versioned_profile_case("tests/fixtures/user_data/v0.0.4/input_profile.json", 6, 1);
 
     /* Schema 5 -> 6 on disk: a schema 5 profile (this writer's output with no mouse button,
      * labelled 5, the members a schema 5 player wrote) loads as the same mapping, and the
