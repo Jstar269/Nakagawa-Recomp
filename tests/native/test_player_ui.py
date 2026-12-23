@@ -12339,6 +12339,49 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertIn("ANDROID_FILE_FAILED", str(run["stderr"]),
                               "the refused file names its code")
 
+    def test_android_page_of_an_installed_game_offers_choose_exported_file(self) -> None:
+        """#5524: a game with a build keeps Choose exported file, beside PLAY and never the first
+        choice, so a newer build can come in; so does one whose build is too old for this player.
+        Here the file is refused, since a PC has no package inbox.
+        Failing before: only a page with no package had the button."""
+        picked = str(ROOT / "build" / "synthetic-exported.nkandroid")
+        for label, status, options in (("ready", "0", {"post_build_ready": True}),
+                                       ("too old", "2", {"incompatible_package": True})):
+            with self.subTest(package=label):
+                with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+                    session = Path(tmp) / "session.txt"
+                    session.write_bytes(b"")
+                    run = self.run_player(
+                        "ready", ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=500", "WAIT_LAID_OUT=5000"),
+                        wait_background=True, timeout=120.0,
+                        env_extra={"NK_UI_TEST_ANDROID_TITLE": "1",
+                                   "NK_UI_TEST_GAME_EVENTS": str(session)}, **options)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual(
+                    (frames[-1]["next_route"], frames[-1]["selected_disc"],
+                     frames[-1]["selected_package_status"]), ("2", "TEST00006", status),
+                    "the page of the game that has this build is open")
+                self.assertNotEqual(frames[-1]["next_focus"], self.TITLE_ANDROID_FILE)
+                draws = re.findall(r"title_draw running=\d (.*)", str(run["stdout"]))
+                self.assertIn("CHOOSE EXPORTED FILE", draws[-1].upper())
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            session = Path(tmp) / "session.txt"
+            session.write_bytes(b"")
+            run = self.run_player(
+                "ready",
+                ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=500", "KEY_RIGHT", "WAIT_MS=200",
+                 "KEY_RETURN", "WAIT_MS=300", f"PICK_FILE={picked}", "WAIT_MS=600"),
+                post_build_ready=True, wait_background=True, timeout=120.0,
+                env_extra={"NK_UI_TEST_ANDROID_TITLE": "1", "NK_UI_TEST_GAME_EVENTS": str(session)})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        focus = [frame["next_focus"] for frame in frames if frame["next_route"] == "2"]
+        self.assertIn(self.TITLE_PRIMARY, focus, "PLAY has the focus first")
+        self.assertIn(self.TITLE_ANDROID_FILE, focus, "the button is next to PLAY")
+        self.assertIn("pick_file answered", str(run["stdout"]), "the button asked for the picker")
+        self.assertIn("ANDROID_FILE_FAILED", str(run["stderr"]), "the picked file went to the job")
+
     def test_android_title_page_follows_a_developer_mode_change(self) -> None:
         """#5509: Developer mode turned on in Settings shows the import folder's path when the
         game's page is opened again, in the same run.

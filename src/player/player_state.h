@@ -3087,6 +3087,12 @@ bool player_app_android_package_available(const PlayerApp *app, const GameRecord
 /* Whether Replace and play can start for the game at `index` now: this host has an inbox, no
    game runs or is starting, and no build of this game runs. The page offers it only then. */
 bool player_app_can_replace_and_play(const PlayerApp *app, int index);
+
+/* Whether a newer exported file can be chosen for a game that has a package already (#5524):
+   the games the inbox check compares (player_android_package_recheck), while no game runs or
+   starts, this one is not being built and no file is being added, which is one at a time. The
+   caller asks only on a host with an inbox. */
+bool player_app_android_file_can_replace(const PlayerApp *app, int index);
 /* The title page's Replace and play (#4498): asks for a launch of the game at `index` that
    first replaces its installed package with the inbox's, once that passes Import's check.
    False, with nothing armed, where player_app_can_replace_and_play is false. */
