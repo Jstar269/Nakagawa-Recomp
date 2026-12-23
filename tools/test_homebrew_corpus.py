@@ -660,6 +660,10 @@ class CorpusRuntimeSmokeTests(unittest.TestCase):
     def test_phase_cleanup_keeps_session_after_early_exit_and_interrupt(self) -> None:
         with self.subTest(mode="early-exit"):
             self.check_phase_cleanup("early-exit", AssertionError, "fixture phase exited with live session members")
+        # A shell can start its background jobs (CI's quick test lanes) with SIGINT ignored, and this
+        # process inherits that. The interrupt needs the handler a terminal gives.
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
         with self.subTest(mode="interrupt"):
             self.check_phase_cleanup("interrupt", KeyboardInterrupt, "")
 

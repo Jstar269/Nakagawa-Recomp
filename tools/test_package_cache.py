@@ -2230,7 +2230,13 @@ class PackageCacheTests(unittest.TestCase):
             target_dir.mkdir(parents=True)
             (target_dir / "package.json").write_text('{"previous": true}', encoding="utf-8")
             reporter = mock.Mock(is_json_stdout=True)
-            reporter.log.side_effect = OSError(28, "No space left on device")
+
+            def log(message: str) -> None:
+                # Only the Android announcement fails, so no later log line can stand in for it.
+                if message.startswith("ANDROID_EXPORT:"):
+                    raise OSError(28, "No space left on device")
+
+            reporter.log.side_effect = log
             state = types.SimpleNamespace(
                 actual_hash="a" * 64,
                 args=mock.Mock(target="android", enhancement_package=None,
@@ -2258,6 +2264,7 @@ class PackageCacheTests(unittest.TestCase):
                                           Path(base))):
                 with self.assertRaises(OSError):
                     nk_cli._package_cache_check(state)
+            self.assertTrue(reporter.log.call_args.args[0].startswith("ANDROID_EXPORT:"))
             self.assertEqual(written, [root, nk_cli.android_export_root(root, "ABCD12345")])
             self.assertEqual(
                 (target_dir / "package.json").read_text(encoding="utf-8"), '{"new": true}'

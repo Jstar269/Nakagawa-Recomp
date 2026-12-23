@@ -34,6 +34,12 @@
  * See nk_platform_spawn_process in src/core/nk_platform_posix.c for the launcher side.
  */
 
+#if !defined(_WIN32)
+/* setenv(), O_NOFOLLOW and O_CLOEXEC are POSIX.1-2008: a strict -std=c11 compile on Linux, as
+   contrib-check's, declares them only with this. */
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "nk_platform.h"
 
 #if defined(__ANDROID__)
@@ -87,10 +93,17 @@ static void write_number_file(const char *env_name, long value) {
     if (!path || !path[0]) return;
     int length = snprintf(text, sizeof(text), "%ld\n", value);
     if (length <= 0) return;
-    /* Written to a temporary name and renamed, so the launcher never reads half a number. */
+    /* Written to a temporary name and renamed, so the launcher never reads half a number. The
+       temporary file is always a new one: a link or file left at its name is removed first, and
+       O_EXCL with O_NOFOLLOW never writes through one put there meanwhile. */
     char temp[1024];
     if (snprintf(temp, sizeof(temp), "%s.tmp", path) >= (int)sizeof(temp)) return;
-    int fd = open(temp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    (void)unlink(temp);
+    int flags = O_WRONLY | O_CREAT | O_EXCL;
+#if !defined(_WIN32)
+    flags |= O_NOFOLLOW | O_CLOEXEC;   /* MinGW, which the strict syntax check also uses, has neither */
+#endif
+    int fd = open(temp, flags, 0600);
     if (fd < 0) return;
     ssize_t written = write(fd, text, (size_t)length);
     close(fd);

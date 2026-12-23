@@ -1683,6 +1683,13 @@ class TestPrerequisiteFetcher(unittest.TestCase):
             "total_download_bytes must match the pinned artifact sizes",
         )
 
+    def test_glib_and_pcre2_package_dependencies_are_pinned(self) -> None:
+        """The signed UCRT64 snapshot lists libffi for GLib and wineditline for PCRE2."""
+        manifest_path = Path(__file__).resolve().parents[1] / "assets" / "prereq_manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        artifacts = {item["id"] for item in manifest["artifacts"]}
+        self.assertLessEqual({"mingw-w64-ucrt-x86_64-libffi", "mingw-w64-ucrt-x86_64-wineditline"}, artifacts)
+
     def test_every_pinned_license_is_a_resolved_spdx_expression(self) -> None:
         """No pinned prerequisite carries an unresolved licence (#1285).
 
@@ -1793,7 +1800,7 @@ class TestPrerequisiteFetcher(unittest.TestCase):
         """The CPython runtime's own libraries and the packages without licence files (#1285).
 
         Release policy (#1285): the source archive also carries the source
-        releases of the third-party libraries inside the CPython 3.15.2 embeddable
+        inputs for the third-party libraries inside the CPython 3.15.3 embeddable
         runtime (CPython's PCbuild/get_externals.bat, checked against the shipped
         binaries), the Microsoft C runtime ships its redistribution terms instead, and
         the five MSYS2 packages whose binaries carry no licence file get theirs from
@@ -1804,17 +1811,34 @@ class TestPrerequisiteFetcher(unittest.TestCase):
         sources = {source["id"]: source for source in _pinned_sources(manifest, allow_http=False)}
         artifacts = {item["id"]: item for item in manifest["artifacts"]}
         cpython = artifacts["cpython-embed-amd64"]
-        self.assertEqual(set(cpython["bundled_sources"]),
-                         {"openssl", "libffi", "sqlite", "bzip2", "xz", "zlib-ng", "zstd", "mpdecimal", "tcl"})
+        self.assertEqual(cpython["version"], "3.15.3")
+        # PCbuild/get_externals.bat and the release's Windows AMD64 embeddable SBOM.
+        windows_build_pins = {
+            "openssl": "3.5.10",
+            "libffi": "3.4.4",
+            "sqlite": "3.53.4.0",
+            "bzip2": "1.0.8",
+            "xz": "5.8.1.1",
+            "zlib-ng": "2.2.5",
+            "zstd": "1.6.0",
+            "mpdecimal": "4.0.0",
+            "tcl": "9.0.5.0",
+        }
+        self.assertEqual(set(cpython["bundled_sources"]), set(windows_build_pins))
         provided = {name for source_id in cpython["bundled_sources"] for name in sources[source_id]["provides"]}
         self.assertLessEqual({"libcrypto-3.dll", "libssl-3.dll", "libffi-8.dll", "sqlite3.dll", "libtommath.dll"},
                              provided)
         self.assertEqual(cpython["no_source"]["files"], ["vcruntime140.dll", "vcruntime140_1.dll"])
         noticed = {notice["source"] for notice in cpython["source_notices"]}
+        self.assertIn(("cpython", "Python-3.15.3/Modules/expat/COPYING"),
+                      {(notice["source"], notice["member"]) for notice in cpython["source_notices"]})
         for source_id in cpython["bundled_sources"]:
             with self.subTest(source=source_id):
                 source = sources[source_id]
                 self.assertEqual(source["artifact_version"], cpython["version"])
+                self.assertEqual(source["version"], windows_build_pins[source_id])
+                self.assertEqual(source["url"], "https://github.com/python/cpython-source-deps/archive/refs/tags/"
+                                 f"{source_id}-{windows_build_pins[source_id]}.tar.gz")
                 self.assertTrue(source["license"])
                 self.assertTrue(source["sha256_source"]["method"])
                 # Every bundled library's licence file ships in notices/; SQLite has none
@@ -1952,14 +1976,9 @@ ADHOC_SHIPPED_LIST_HOSTS = (
 # The only hosts the player's consented download reaches: the "Network use" table in
 # docs/SETUP.md. Every artifact pin stays on them.
 PREREQUISITE_HOSTS = frozenset({"www.python.org", "repo.msys2.org"})
-# Maintainer-only release staging (--source-archive) also fetches the upstream source
-# releases of the libraries built into the CPython runtime from these official hosts
-# (and GitHub's download hosts its releases redirect to). The player never reaches them;
-# docs/SETUP.md lists them under "Network use".
-RELEASE_SOURCE_HOSTS = frozenset({
-    "github.com", "release-assets.githubusercontent.com", "codeload.github.com",
-    "www.sqlite.org", "sourceware.org", "www.bytereef.org",
-})
+# Maintainer-only release staging also fetches CPython's Windows build inputs from
+# GitHub tag archives. docs/SETUP.md lists these hosts under "Network use".
+RELEASE_SOURCE_HOSTS = frozenset({"github.com", "codeload.github.com"})
 
 # Check for updates (AGENTS.md section 5): the player asks GitHub's Releases API
 # for this repository only, then, on a second click, fetches that release's .sha256
@@ -2357,7 +2376,7 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         # switch is off.
         self.assertIn("settings->online_news = false;", pstate)
         news = main.split("static void player_news_start(", 1)[1]
-        self.assertLess(news.index("if (!app->settings.online_news ||"),
+        self.assertLess(news.index("if (!app->news_available || !app->settings.online_news ||"),
                         news.index("SDL_CreateThread(player_news_thread"))
         self.assertEqual(len(re.findall(r"SDL_CreateThread\(player_news_thread", main)), 1)
         self.assertEqual(len(re.findall(r"\bplayer_news_native_get\b", main)), 2)
@@ -2586,10 +2605,16 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                       "    return player_ach_test_request;\n}", ui_test)
         self.assertRegex(ui_test, r"\nstatic bool player_ach_test_request\(void \*options, "
                                   r"const char \*url, const char \*allowed_hosts,")
+        # The second package_builder_native_transport() only asks whether this build can fetch
+        # the news at all (#5061): it sends nothing.
         self.assertCountEqual(uses, ["package_builder_native_transport_request",
                                      "package_builder_native_transport_request",
                                      "package_builder_native_transport_get_following",
+                                     "package_builder_native_transport",
                                      "package_builder_native_transport"])
+        self.assertIn("run->app.news_available = player_ui_test_news_transport() != NULL ||\n"
+                      "                              package_builder_native_transport() != NULL;",
+                      source)
         self.assertEqual(len(calls), 1)
         # Every request names this player in the form RetroAchievements documents, made once by
         # the bridge (achievements-selftest checks its text): product/version (system) rcheevos.
@@ -3041,6 +3066,29 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                              r"-include strings\.h\nendif\n")
         self.assertNotIn("gnu99, not c99", mk)
 
+    def test_achievements_channel_cases_not_run_are_not_a_pass(self) -> None:
+        # #4973: the guest-memory channel exists only on Windows. Elsewhere its three cases do
+        # not run, and the selftest used to print SKIP for each and then PASS, exit 0. Each now
+        # says NOT_RUN and the run ends in exit 77, which the recipe (run alone and by
+        # native-core-tests) reports as SKIP; any other failing exit stays a failure.
+        test = (REPO_ROOT / "tests" / "native" / "test_nk_achievements.c").read_text(
+            encoding="utf-8")
+        self.assertNotIn('"test_nk_achievements: SKIP', test)
+        self.assertEqual(test.count("note_no_channel(\""), 3)
+        note = test[test.index("static void note_no_channel("):]
+        self.assertIn("g_not_run++;", note[:note.index("\n}")])
+        tail = test[test.index("if (g_failures) {"):]
+        self.assertLess(tail.index("return 1;"), tail.index("if (g_not_run) {"))
+        self.assertLess(tail.index("return 77;"), tail.index('"test_nk_achievements: PASS'))
+        mk = (REPO_ROOT / "mk" / "native_ui_tests.mk").read_text(encoding="utf-8")
+        recipe = mk[mk.index("define ACHIEVEMENTS_SELFTEST_CMD"):]
+        recipe = recipe[:recipe.index("endef")]
+        self.assertIn("rc=0; $(BUILD_ROOT_RUN)/test_nk_achievements$(EXE_EXT) || rc=$$?;", recipe)
+        self.assertIn('if [ $$rc -eq 77 ]; then echo "SKIP achievements-selftest', recipe)
+        self.assertIn("elif [ $$rc -ne 0 ]; then", recipe)
+        self.assertIn("exit $$rc; fi", recipe)
+        self.assertEqual(mk.count("$(call ACHIEVEMENTS_SELFTEST_CMD)"), 2)
+
     def test_runtime_host_toast_captions_unlocks_without_retroachievements_code(self) -> None:
         runtime = REPO_ROOT / "src" / "rt"
         shipped = [path for path in runtime.rglob("*")
@@ -3111,7 +3159,11 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                      "gui_host_toast_badge_", "fopen(", "nk_ui_image_decode_png("):
             with self.subTest(pass_calls=name):
                 self.assertNotIn(name, ui_pass)
-        self.assertEqual(gui.count("gui_host_toast_poll();"), 2,
+        # The runtime toast selftest also polls directly to drive its fixture.
+        production_gui = re.sub(
+            r"(?ms)^static void selftest_runtime_toast\(void\) \{\n.*?^\}\n", "", gui,
+        )
+        self.assertEqual(production_gui.count("gui_host_toast_poll();"), 2,
                          "before the frame's present and before the held frame's")
         # Review 2026-11-20 (#2847, item 4): the badge was read and decoded on the presenting
         # thread. Its file is opened and decoded only in the host worker's job
@@ -3250,8 +3302,13 @@ class TestNewsEgress(unittest.TestCase):
         self.assertIn("job->transport = player_news_native_get;", main)
         strings = (REPO_ROOT / "src/ui/nk_ui_text.h").read_text(encoding="utf-8")
         self.assertIn('NK_UI_EN_SETTINGS_SHOW_NEWS "Show news"', strings)
-        self.assertIn("Reads news from raw.githubusercontent.com "
-                      "when you open About. Nothing about you is sent.", strings)
+        # The host the opt-in contacts is named in the switch's consent text, its details line
+        # (docs/SETUP.md, Adding an opt-in host or feature).
+        self.assertIn('NK_UI_EN_SETTINGS_SHOW_NEWS_DETAILS "Reads the news from raw.githubusercontent.com."\n',
+                      strings)
+        settings = (REPO_ROOT / "src/player/ui/scr_settings.c").read_text(encoding="utf-8")
+        self.assertIn('NK_UI_STR(SETTINGS_SHOW_NEWS_SENTENCE) "\\n" NK_UI_STR(SETTINGS_SHOW_NEWS_DETAILS)',
+                      settings)
 
     def test_news_uses_only_the_documented_get(self) -> None:
         header = (REPO_ROOT / "src/player/news.h").read_text(encoding="utf-8")

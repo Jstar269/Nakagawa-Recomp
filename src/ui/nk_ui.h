@@ -106,8 +106,8 @@ typedef struct {
     NkUiAlign align_x;
     NkUiAlign align_y;
     /* A vertical scroll container (a Clay clip container): its children are
-       clipped to its bounds and scroll with the wheel, a drag or touch, a
-       control inside it taking focus, and nk_ui_scroll_to. */
+       clipped to its bounds and scroll with the wheel, the right stick, a drag
+       or touch, a control inside it taking focus, and nk_ui_scroll_to. */
     bool scroll;
     /* Draw a thin display-only scroll bar at the right edge of the container
        when its content overflows (hidden when it fits). Overlays inside the
@@ -351,7 +351,10 @@ typedef enum {
     NK_UI_EV_CYCLE, /* Tab / Shift+Tab: dir RIGHT = next, LEFT = previous in declaration order. */
     NK_UI_EV_PAGE,  /* Page Down / Up and the pad's triggers: dir RIGHT = next page, LEFT = previous. */
     NK_UI_EV_POINTER_LEAVE, /* the pointer left the window: nothing is under it */
-    NK_UI_EV_EDGE   /* Home / End: dir UP = the first item of a list, DOWN = the last. */
+    NK_UI_EV_EDGE,  /* Home / End: dir UP = the first item of a list, DOWN = the last. */
+    NK_UI_EV_SCROLL /* The pad's right stick moved: y is its new push, down positive, -1 to 1
+                       (0 at rest). It holds until the next one, scrolls without moving focus
+                       and is never left for the screen. */
 } NkUiEventType;
 
 /* The x and y of NK_UI_EV_POINTER and NK_UI_EV_WHEEL events are LOGICAL UI pixels,
@@ -411,7 +414,8 @@ void nk_ui_set_viewport(NkUi *ui, const NkUiViewport *viewport);
 void nk_ui_set_prefs(NkUi *ui, const NkUiPrefs *prefs);
 void nk_ui_push_event(NkUi *ui, const NkUiEvent *event);
 /* Drops every queued event, the input a screen's first frame held for its laid-out graph
-   included (nk_ui_end puts that back in the queue). Called between frames. */
+   included (nk_ui_end puts that back in the queue), and a push of the right stick: a host
+   that stops passing events on never hears it let go. Called between frames. */
 void nk_ui_drop_input(NkUi *ui);
 /* A pointer press activates nothing by itself: the release does, when it lands
    on the control the press landed on. A host calls this when its screen changes,
@@ -609,7 +613,7 @@ double nk_ui_wait_s(const NkUi *ui, double now_s, double idle_s);
    there. nk_ui_scroll_state gives where the container is now, after this
    frame's scrolling, and its content and height from the last layout (false
    before it was laid out). nk_ui_scroll_in_motion says a container moved this frame, by
-   wheel, drag or momentum: a host that waits for input between frames draws
+   wheel, stick, drag or momentum: a host that waits for input between frames draws
    the next one soon instead. */
 void nk_ui_scroll_to(NkUi *ui, NkUiId id, float offset);
 bool nk_ui_scroll_state(const NkUi *ui, NkUiId id, NkUiScrollState *out);
@@ -618,10 +622,11 @@ bool nk_ui_scroll_state(const NkUi *ui, NkUiId id, NkUiScrollState *out);
    false before it was laid out. A screen that scrolls a group into view uses it. */
 bool nk_ui_element_rect(const NkUi *ui, NkUiId id, NkUiRect *out);
 bool nk_ui_scroll_in_motion(const NkUi *ui);
-/* The player moved scroll container id in this frame's nk_ui_begin: the wheel, a drag or
-   the momentum a drag leaves. Clay pulling the container back inside content that became
-   shorter, nk_ui_scroll_to and focus brought into view are not the player's scrolling. A
-   screen that follows new content until the player scrolls away tells the two apart by it. */
+/* The player moved scroll container id in this frame's nk_ui_begin: the wheel, the right
+   stick, a drag or the momentum a drag leaves. Clay pulling the container back inside
+   content that became shorter, nk_ui_scroll_to and focus brought into view are not the
+   player's scrolling. A screen that follows new content until the player scrolls away tells
+   the two apart by it. */
 bool nk_ui_scrolled_by_player(const NkUi *ui, NkUiId id);
 /* Something on screen is still moving: a scroll container, or a transition
    (NkUiStyle.transition) that has not reached its end. A host draws the next

@@ -257,10 +257,12 @@ static size_t nk_ui_clay_codepoints(const char *text, size_t length) {
 
    So a word that follows a space is measured as the growth of its line: the line up to the
    word's end, less the line up to the end of the word before it, less the lone space Clay
-   adds for that gap. The words of a line then add up to the line's own measure: exactly for
-   a line that starts its paragraph, and within a pixel for a line that starts later, whose
-   first word also carries the fraction of the space before it. A line break starts a new
-   line, and in a long line the measuring starts at a word on a grid of half
+   adds for each space of that gap. (Clay never measures the empty slices between several
+   spaces, so the word after them carries the fraction of each: #5354, the columns of the
+   Controls page's live input.) The words of a line then add up to the line's own measure:
+   exactly for a line that starts its paragraph, and within a pixel for a line that starts
+   later, whose first word also carries the fraction of each space before it. A line break
+   starts a new line, and in a long line the measuring starts at a word on a grid of half
    NK_UI_CLAY_MEASURE_CONTEXT bytes from the start of the run, so that no word is measured
    with more than that much text before it and neighbouring words share their start. The grid
    is the run's, not the line's, so finding where to start reads at most
@@ -275,6 +277,7 @@ static float nk_ui_clay_word_width(const NkUiClay *clay, int font, int device_px
     const size_t step = NK_UI_CLAY_MEASURE_CONTEXT / 2u;
     const char *from = word;
     size_t back = 0u;
+    const char *gap = word;
     float before = 0.0f;
     float through;
     float space;
@@ -293,15 +296,16 @@ static float nk_ui_clay_word_width(const NkUiClay *clay, int font, int device_px
         while (from < word && from[-1] != ' ') ++from;
         if (from >= word) return alone;
     }
-    /* word[-1] is the space of this gap: the line before the word ends in front of it. */
-    if (word - 1 > from) {
+    /* word[-1] is the last space of this gap: the line before the word ends in front of them. */
+    while (gap > from && gap[-1] == ' ') --gap;
+    if (gap > from) {
         before = clay->text.measure(clay->text.user, font, device_px, from,
-                                    (size_t)(word - 1 - from)).width;
+                                    (size_t)(gap - from)).width;
     }
     through = clay->text.measure(clay->text.user, font, device_px, from,
                                  (size_t)(word - from) + length).width;
     space = clay->text.measure(clay->text.user, font, device_px, " ", 1u).width;
-    grown = through - before - space;
+    grown = through - before - space * (float)(word - gap);
     return isfinite(grown) && grown > 0.0f ? grown : alone;
 }
 

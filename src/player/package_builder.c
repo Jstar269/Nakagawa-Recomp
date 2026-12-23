@@ -2177,6 +2177,64 @@ bool package_builder_native_transport_get_following(
                             true, false);
 }
 
+static void prereq_path_too_long(char *code, size_t code_size, char *message,
+                                 size_t message_size) {
+    if (code && code_size) snprintf(code, code_size, "PATH_TOO_LONG");
+    if (message && message_size) snprintf(message, message_size,
+        "The path to Nakagawa's data folder is too long for the build tools. Use a shorter data folder location, then try again.");
+}
+
+/* A folder or file the build tools install could not make or write (#5411). The card says the
+   disk is full, or the path too long, only when the OS said so; any other cause is `other_code`
+   with the OS's own reason. `action` completes "Nakagawa couldn't". */
+static void prereq_storage_failure(int os_error, const char *action, const char *other_code,
+                                   char *code, size_t code_size, char *message,
+                                   size_t message_size) {
+    if (nk_platform_os_error_is_path_too_long(os_error)) {
+        prereq_path_too_long(code, code_size, message, message_size);
+        return;
+    }
+    if (nk_platform_os_error_is_disk_full(os_error)) {
+        if (code && code_size) snprintf(code, code_size, "DISK_FULL");
+        if (message && message_size) snprintf(message, message_size,
+            "The disk is full, so Nakagawa couldn't %s. Free some disk space, then try again.",
+            action);
+        return;
+    }
+    char reason[160] = "";
+    (void)nk_platform_describe_os_error(os_error, reason, sizeof(reason));
+    /* Windows ends its reasons with a full stop; the sentence has its own. */
+    size_t len = strlen(reason);
+    if (len > 0u && reason[len - 1u] == '.') reason[len - 1u] = '\0';
+    if (code && code_size) snprintf(code, code_size, "%s", other_code);
+    if (message && message_size) snprintf(message, message_size,
+        "Nakagawa couldn't %s%s%s. Check that Nakagawa can write to its data folder, then try again.",
+        action, reason[0] ? ": " : "", reason);
+}
+
+/* Makes <parent>/<name>, or `parent` itself when name is NULL, and writes its path to `out`. */
+static bool prereq_make_folder(char *out, size_t out_size, const char *parent, const char *name,
+                               const char *action, char *code, size_t code_size, char *message,
+                               size_t message_size) {
+    int n = name ? snprintf(out, out_size, "%s%c%s", parent, nk_platform_path_separator(), name)
+                 : snprintf(out, out_size, "%s", parent);
+    if (n < 0 || (size_t)n >= out_size) {
+        prereq_path_too_long(code, code_size, message, message_size);
+        return false;
+    }
+    if (nk_platform_mkdir_p(out)) return true;
+    int os_error = nk_platform_last_os_error();
+    if (nk_platform_path_exceeds_limit(out, true)) {
+        prereq_path_too_long(code, code_size, message, message_size);
+    } else {
+        prereq_storage_failure(os_error, action, "DISK_WRITE_FAILED", code, code_size, message,
+                               message_size);
+    }
+    return false;
+}
+
+static const char k_save_tools_action[] = "save the downloaded tools";
+
 bool package_builder_download_verified(
     const PackagePrerequisite *item, const char *destination,
     PackageHttpOpen transport, void *transport_context,
@@ -2217,7 +2275,7 @@ bool package_builder_download_verified(
 #endif
     int partial_len = snprintf(partial_path, sizeof(partial_path), "%s.part", destination);
     if (partial_len < 0 || (size_t)partial_len >= sizeof(partial_path)) {
-        if (error_code && error_code_size) snprintf(error_code, error_code_size, "PATH_TOO_LONG");
+        prereq_path_too_long(error_code, error_code_size, error_message, error_message_size);
         return false;
     }
     if (!open_transport(transport_context, item->url, item->allowed_hosts, &response)) {
@@ -2239,11 +2297,16 @@ bool package_builder_download_verified(
             "The server reported the wrong size for %s. Retry the download.", item->name);
         goto done;
     }
+    nk_platform_clear_stream_error();
     partial_file = nk_fopen_utf8(partial_path, "wb");
     if (!partial_file) {
-        if (error_code && error_code_size) snprintf(error_code, error_code_size, "DISK_FULL");
-        if (error_message && error_message_size) snprintf(error_message, error_message_size,
-            "Nakagawa couldn't save the downloaded tools. Free some disk space and try again.");
+        int os_error = nk_platform_last_stream_error();
+        if (nk_platform_path_exceeds_limit(partial_path, false)) {
+            prereq_path_too_long(error_code, error_code_size, error_message, error_message_size);
+        } else {
+            prereq_storage_failure(os_error, k_save_tools_action, "DISK_WRITE_FAILED", error_code,
+                                   error_code_size, error_message, error_message_size);
+        }
         goto done;
     }
     nk_sha256_init(&hash);
@@ -2262,10 +2325,11 @@ bool package_builder_download_verified(
                 "The download for %s is larger than expected, so it was discarded.", item->name);
             goto done;
         }
+        nk_platform_clear_stream_error();
         if (fwrite(buffer, 1, count, partial_file) != count) {
-            if (error_code && error_code_size) snprintf(error_code, error_code_size, "DISK_FULL");
-            if (error_message && error_message_size) snprintf(error_message, error_message_size,
-                "App data ran out of writable space while saving %s. Free disk space and retry.", item->name);
+            prereq_storage_failure(nk_platform_last_stream_error(), k_save_tools_action,
+                                   "DISK_WRITE_FAILED", error_code, error_code_size, error_message,
+                                   error_message_size);
             goto done;
         }
         nk_sha256_update(&hash, buffer, count);
@@ -2301,24 +2365,26 @@ bool package_builder_download_verified(
             goto done;
         }
     }
+    nk_platform_clear_stream_error();
     if (fflush(partial_file) != 0) {
-        if (error_code && error_code_size) snprintf(error_code, error_code_size, "DISK_FULL");
-        if (error_message && error_message_size) snprintf(error_message, error_message_size,
-            "Could not flush the verified download to disk. Free disk space and retry.");
+        prereq_storage_failure(nk_platform_last_stream_error(), k_save_tools_action,
+                               "DISK_WRITE_FAILED", error_code, error_code_size, error_message,
+                               error_message_size);
         goto done;
     }
+    nk_platform_clear_stream_error();
     if (fclose(partial_file) != 0) {
         partial_file = NULL;
-        if (error_code && error_code_size) snprintf(error_code, error_code_size, "DISK_FULL");
-        if (error_message && error_message_size) snprintf(error_message, error_message_size,
-            "Could not close the verified download. Free disk space and retry.");
+        prereq_storage_failure(nk_platform_last_stream_error(), k_save_tools_action,
+                               "DISK_WRITE_FAILED", error_code, error_code_size, error_message,
+                               error_message_size);
         goto done;
     }
     partial_file = NULL;
     if (nk_rename_utf8(partial_path, destination) != 0) {
-        if (error_code && error_code_size) snprintf(error_code, error_code_size, "DESTINATION_WRITE_FAILED");
-        if (error_message && error_message_size) snprintf(error_message, error_message_size,
-            "Nakagawa couldn't save the downloaded tools. Free some disk space and try again.");
+        prereq_storage_failure(nk_platform_last_os_error(), k_save_tools_action,
+                               "DESTINATION_WRITE_FAILED", error_code, error_code_size,
+                               error_message, error_message_size);
         goto done;
     }
     ok = true;
@@ -2447,21 +2513,16 @@ static DWORD WINAPI bootstrap_python_thread(void *context) {
         snprintf(message, sizeof(message), "The download was canceled before it started.");
         goto finished;
     }
-    if (!nk_platform_mkdir_p(session->prerequisites_root)) {
-        snprintf(code, sizeof(code), "DISK_FULL");
-        snprintf(message, sizeof(message), "Nakagawa couldn't create a folder for the build tools. Free some disk space and try again.");
-        goto finished;
-    }
-    n = snprintf(download_dir, sizeof(download_dir), "%s\\downloads", session->prerequisites_root);
-    if (n < 0 || (size_t)n >= sizeof(download_dir) || !nk_platform_mkdir_p(download_dir)) {
-        snprintf(code, sizeof(code), "DISK_FULL");
-        snprintf(message, sizeof(message), "Nakagawa couldn't create a folder for the download. Free some disk space and try again.");
-        goto finished;
-    }
-    n = snprintf(item_dir, sizeof(item_dir), "%s\\%s", download_dir, session->item.id);
-    if (n < 0 || (size_t)n >= sizeof(item_dir) || !nk_platform_mkdir_p(item_dir)) {
-        snprintf(code, sizeof(code), "DISK_FULL");
-        snprintf(message, sizeof(message), "Cannot create the CPython download folder. Free disk space and retry.");
+    /* The root first, so a failure names it and not the folder for the download inside it. */
+    if (!prereq_make_folder(download_dir, sizeof(download_dir), session->prerequisites_root, NULL,
+                            "make a folder for the build tools", code, sizeof(code), message,
+                            sizeof(message)) ||
+        !prereq_make_folder(download_dir, sizeof(download_dir), session->prerequisites_root,
+                            "downloads", "make a folder for the download", code, sizeof(code),
+                            message, sizeof(message)) ||
+        !prereq_make_folder(item_dir, sizeof(item_dir), download_dir, session->item.id,
+                            "make a folder for the download", code, sizeof(code), message,
+                            sizeof(message))) {
         goto finished;
     }
     n = snprintf(session->archive_path, sizeof(session->archive_path), "%s\\%s",
@@ -2643,32 +2704,30 @@ static void package_build_lock_problem(PackageBuildLockScan *scan,
 static void package_build_lock_card(const PackageBuildLockScan *scan, char *out, size_t size) {
     const char *file_text;
     const char *folder_text;
+    /* One step each (#5056), one that works for every cause of its case. */
     if (scan->problem == PACKAGE_LOCK_SCAN_LIST_FAILED) {
         file_text = folder_text =
-            "Nakagawa could not read the list of build locks, so it cannot tell whether a "
-            "package build is running. No files were removed. Check that your account can "
-            "open this folder, then try again: ";
-    } else if (scan->problem == PACKAGE_LOCK_SCAN_OPEN_FAILED) {
+            "Nakagawa couldn't read the list of build locks, so no files were removed. Check "
+            "that you can open this folder, then try again: ";
+    } else if (scan->problem == PACKAGE_LOCK_SCAN_NOT_EXAMINED) {
+        /* A link, or a locks folder that can be listed but not searched: the scan cannot
+           tell which. Deleting the lock clears a link, but no file can be deleted from a
+           folder the account cannot search, so the folder check comes first. */
         file_text =
-            "Nakagawa could not test a build lock, so it cannot tell whether a package build "
-            "is running. No files were removed. If no build is running, delete this lock "
-            "file, then try again: ";
+            "Nakagawa couldn't check a build lock, so no files were removed. Check that you "
+            "can open its folder. Then, if no build is running, delete this lock file and try "
+            "again: ";
         folder_text =
-            "Nakagawa could not test a lock file in this folder, so it cannot tell whether a "
-            "package build is running. No files were removed. If no build is running, delete "
-            "the build-package lock files in it, then try again: ";
+            "Nakagawa couldn't check a build lock in this folder, so no files were removed. "
+            "Check that you can open this folder. Then, if no build is running, delete the "
+            "build-package lock files in it and try again: ";
     } else {
         file_text =
-            "Nakagawa could not look at a build lock, so it cannot tell whether a package "
-            "build is running. No files were removed. It may be a link, which Nakagawa does "
-            "not follow, or its folder may not let your account open it. When no build is "
-            "running, delete this lock file or fix its folder's permissions, then try again: ";
+            "Nakagawa couldn't check a build lock, so no files were removed. If no build is "
+            "running, delete this lock file, then try again: ";
         folder_text =
-            "Nakagawa could not look at a lock file in this folder, so it cannot tell whether "
-            "a package build is running. No files were removed. It may be a link, which "
-            "Nakagawa does not follow, or the folder may not let your account open it. When "
-            "no build is running, delete its build-package lock files or fix its "
-            "permissions, then try again: ";
+            "Nakagawa couldn't check a build lock in this folder, so no files were removed. If "
+            "no build is running, delete the build-package lock files in it, then try again: ";
     }
     bool name_file = scan->problem_is_file &&
                      strlen(file_text) + strlen(scan->problem_path) < size;
@@ -2989,12 +3048,10 @@ NkResult package_builder_start_prerequisite_fetch(
     int n = snprintf(manifest_path, sizeof(manifest_path), "%s%cassets%cprereq_manifest.json",
                      source_root, nk_platform_path_separator(), nk_platform_path_separator());
     if (n < 0 || (size_t)n >= sizeof(manifest_path)) return NK_ERROR_GENERIC;
-    n = snprintf(prereq_root, sizeof(prereq_root), "%s%cprerequisites",
-                 data_root, nk_platform_path_separator());
-    if (n < 0 || (size_t)n >= sizeof(prereq_root) || !nk_platform_mkdir_p(prereq_root)) {
-        safe_str_copy(session->failure_code, sizeof(session->failure_code), "DISK_FULL");
-        safe_str_copy(session->failure_boundary, sizeof(session->failure_boundary),
-                      "Nakagawa couldn't create a folder for the build tools. Free some disk space and try again.");
+    if (!prereq_make_folder(prereq_root, sizeof(prereq_root), data_root, "prerequisites",
+                            "make a folder for the build tools", session->failure_code,
+                            sizeof(session->failure_code), session->failure_boundary,
+                            sizeof(session->failure_boundary))) {
         return NK_ERROR_IO;
     }
     n = snprintf(session->progress_file_path, sizeof(session->progress_file_path),
@@ -3986,9 +4043,15 @@ const char *package_builder_make_tool_name(void) {
 #endif
 }
 
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+bool package_builder_test_download_available;
+#endif
+
 bool package_builder_toolchain_download_available(void) {
 #if defined(_WIN32) || defined(_WIN64)
     return true;
+#elif defined(NK_PLAYER_STATE_TEST_SEAMS)
+    return package_builder_test_download_available;
 #else
     return false;
 #endif

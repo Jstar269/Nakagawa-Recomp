@@ -82,6 +82,10 @@ bool nk_platform_paths_fold_case(void);
 int nk_platform_compare_file_names(const char *a, const char *b);
 bool nk_platform_file_exists(const char *path);
 bool nk_platform_dir_exists(const char *path);
+/* False for a missing folder, and for one the system denies this process to list, enter or change:
+ * on Android a folder copied over USB belongs to another user. Any other failure of the question
+ * says nothing about whose it is, so it is no denial. Win32 has no such folder modes. */
+bool nk_platform_dir_usable(const char *path);
 /* True only when the OS says the name does not exist: ENOENT or ENOTDIR on POSIX, and
  * ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND on Win32. Any other failure (access denied, an
  * unreadable parent) is not missing, so a caller about to delete a name must not take it for
@@ -137,6 +141,9 @@ typedef struct {
        number and file ID on Win32, st_dev and st_ino on POSIX. All zero when the
        file system gives none. */
     uint64_t volume, id_high, id_low;
+    /* A file's number of names (hard links) on its volume: st_nlink on POSIX. 0 on
+       Win32, whose listing does not carry it. */
+    uint32_t links;
 } NkDirSizedEntry;
 typedef bool (*NkDirSizedFn)(const NkDirSizedEntry *entry, void *ctx);
 /* nk_platform_list_dir_report_skipped for a walk that adds up sizes, with no call
@@ -187,11 +194,48 @@ typedef enum {
  * exist or cannot be resolved. */
 bool nk_platform_volume_info(const char *path, NkVolumeKind *kind, bool *is_volume_root,
                              char *resolved, size_t resolved_size);
-/* The bytes of every regular file under path (path itself when it is a file),
- * without following a symlink, junction or other reparse point: one counts as
- * nothing. A top-level child of path named skip_child (NULL for none) is left
- * out. A missing path is 0 bytes and true; false means a part could not be read. */
+/* The space the regular files under path take (path itself when it is a file):
+ * each file once, however many names (hard links) it has there (#4557). Built on
+ * nk_platform_list_dir_sized, so the sizes come from the listing. A symlink,
+ * junction or other reparse point is not followed and counts as nothing, and so
+ * does an entry the listing cannot size. A top-level child of path named
+ * skip_child (NULL for none) is left out. A missing path is 0 bytes and true;
+ * false means a part could not be read. */
 bool nk_platform_tree_size(const char *path, const char *skip_child, uint64_t *out_bytes);
+/* One name of a file, met by nk_platform_tree_tally. */
+typedef struct {
+    uint64_t volume, id_high, id_low; /* as NkDirSizedEntry; all zero: no identity */
+    uint64_t bytes;
+    uint32_t links; /* the file's names on its volume; 0 when not asked for or not known */
+    uint32_t walk;
+} NkTreeName;
+/* The files under one or more trees, each walk tagged by the caller. Start it
+ * zeroed; free it with nk_platform_tree_tally_free. */
+typedef struct {
+    /* Set before the first walk to learn each file's number of names too, so that
+       nk_platform_tree_tally_files can tell a file that also has a name outside
+       the walks. The POSIX listing carries it; Win32 opens each file for it, and a
+       file it cannot open keeps 0 (not known) and still counts, instead of failing
+       the walk. */
+    bool want_links;
+    /* Every name met: what a copy of the trees writes, links not kept. */
+    uint64_t name_bytes;
+    NkTreeName *names;
+    size_t count, capacity;
+} NkTreeTally;
+/* Adds the regular files under path (path itself when it is a file, which then
+ * has no identity), as nk_platform_tree_size walks them, tagged walk (below 32).
+ * A missing path adds nothing and is true. False when a part could not be read;
+ * nothing of this walk is kept then. */
+bool nk_platform_tree_tally(NkTreeTally *tally, const char *path, const char *skip_child,
+                            uint32_t walk);
+/* Called once per file the walks met: its bytes, the walks that met one of its
+ * names (bit 1u << walk), and whether they met every name it has (true when its
+ * number of names is not known). */
+typedef void (*NkTreeFileFn)(uint64_t bytes, uint32_t walks, bool every_name, void *ctx);
+/* Calls fn for each file of tally (it sorts the names it holds). */
+void nk_platform_tree_tally_files(NkTreeTally *tally, NkTreeFileFn fn, void *ctx);
+void nk_platform_tree_tally_free(NkTreeTally *tally);
 /* Delete path and everything under it, without following a symlink, junction or
  * other reparse point: the link itself is removed, never its target. A
  * top-level child named skip_child (NULL for none) is kept, and then so is
@@ -206,6 +250,8 @@ int64_t nk_platform_get_file_size(const char *path);
 /* Bytes this user can still write on the volume holding `path`, an existing file or
  * directory. False, leaving *available alone, when the volume cannot be asked. */
 bool nk_platform_available_disk_bytes(const char *path, uint64_t *available);
+/* Create a directory and its missing parents. False when it is not there afterwards; the OS
+ * error (nk_platform_last_os_error) is then the one that stopped it. */
 bool nk_platform_mkdir_p(const char *dir_path);
 /* Create a directory tree and private files for user-owned source material.
  * POSIX uses owner-only permissions and refuses a final symlink; Win32 uses
@@ -862,6 +908,12 @@ bool nk_platform_spawn_tool(
     NkProcessHandle *out_process
 );
 
+/* POSIX desktop only. Runs a tool with input_fd as standard input and the supplied
+ * complete environment. The caller owns input_fd and keeps it open through spawn. */
+bool nk_platform_spawn_tool_with_input(const char *executable_path, const char *const *argv,
+                                       const char *const *environment, int input_fd,
+                                       const char *output_log_path, NkProcessHandle *out_process);
+
 /* nk_platform_spawn_tool, with the child started at `priority` as
  * nk_platform_spawn_process_at_priority starts it. On Android the tool-folder rule applies
  * first, at every priority, and a low tool child is niced before exec as on the desktop. */
@@ -1051,6 +1103,11 @@ const char *nk_platform_env_user_name(void);
    variable is unset (`out` empty), and -1 when it does not fit `cap` bytes or is not valid
    UTF-16 (`out` empty). */
 int nk_platform_env_utf8(const char *name, char *out, size_t cap);
+/* This machine's name in UTF-8 as the system reports it, whatever the environment says:
+   gethostname on POSIX, GetComputerNameW on Win32. A desktop session on Linux or macOS often
+   has no exported HOSTNAME, so a report's redaction asks here too (#5038). True with the name
+   in `out`; false, `out` empty, when the system gives none or it does not fit `cap` bytes. */
+bool nk_platform_machine_name_utf8(char *out, size_t cap);
 
 /* This process's id (_getpid on Win32, getpid on POSIX). */
 unsigned long nk_platform_process_id(void);
@@ -1083,6 +1140,14 @@ void nk_platform_local_pipe_close(NkLocalPipe *pipe);
 /* The OS error code of the last failed nk_platform or nk_*_utf8 file call on this thread:
    GetLastError() on Win32, errno on POSIX. Read it straight after the failing call. */
 int nk_platform_last_os_error(void);
+/* The same for a C stream call (fopen, fwrite, fflush, fclose), which Win32 reports apart from
+   GetLastError(); 0 when the call named none. Clear it just before the call: a call that works
+   leaves an older error in place. */
+void nk_platform_clear_stream_error(void);
+int nk_platform_last_stream_error(void);
+/* Whether an OS error code says that the disk is full, or that a path is too long. */
+bool nk_platform_os_error_is_disk_full(int os_error);
+bool nk_platform_os_error_is_path_too_long(int os_error);
 
 /* The first system UI font file found (Win32: the open-source fonts in the per-user fonts
    folder, then %WINDIR%\Fonts; macOS and Linux: a short table of system font paths).

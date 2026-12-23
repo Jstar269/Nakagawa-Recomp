@@ -470,6 +470,8 @@ PackageToolsStatus package_builder_per_user_tools_status(const char *cli_path, c
 bool package_builder_gcc_version_folder(const char *package_version, char *out, size_t out_size);
 #ifdef NK_PLAYER_STATE_TEST_SEAMS
 extern NkEntryKind (*package_builder_inspect_entry)(const char *, uint64_t *);
+/* A test on a host without the tools download runs the checks a Windows build makes first. */
+extern bool package_builder_test_download_available;
 /* The default MSYS2 UCRT64 install the build and its preflight look in after MSYS_PATH
  * ("C:/msys64/ucrt64"); a test points it at a folder of its own, or at none (NULL). */
 extern const char *package_builder_msys_default_prefix;

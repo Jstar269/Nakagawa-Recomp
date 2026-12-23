@@ -89,8 +89,10 @@ ALLOWLIST: Mapping[str, tuple[int, str]] = {
         9, "PPSSPP folder discovery and its own wide file calls; to move behind "
             "nk_platform (#306)"),
     "src/player/update_check.c": (
-        5, "the Windows-only ZIP install (tar.exe); nk_update_install_supported() "
-           "tells callers"),
+        3, "the install backend, picked by one host test at the top and named "
+           "UPDATE_INSTALL_WINDOWS (tar.exe, the Windows ZIP) or UPDATE_INSTALL_LINUX (the "
+           "system's tar, the Linux archive, #5102), plus <windows.h> and the POSIX feature "
+           "macro; nk_update_install_supported() tells callers"),
     "src/ui/nk_ui_ttf.c": (
         3, "the SDL3_ttf default name on Win32, macOS and Android (APK libraries carry "
            "no version): the UI library links no platform layer"),

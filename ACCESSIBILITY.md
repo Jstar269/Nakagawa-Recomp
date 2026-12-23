@@ -4,9 +4,8 @@ Nakagawa Recomp turns a PSP game into a native Windows program you play with the
 people with disabilities, and people who use assistive technology, to be able to set the player up, use it and
 contribute to it. This page says what is true today, including what is missing, and how to tell us about a barrier.
 
-It describes the `main` branch. The current release, v0.0.4, is older, so a change made since may not be in it.
-The next release, v0.1.0, is not out yet; its [draft notes](docs/RELEASE_NOTES_v0.1.0.md) say what it is planned to
-include.
+It describes the `main` branch. A release is older than `main`, so a change made since may not be in it. The release's
+own notes say what it includes ([v0.1.0](docs/RELEASE_NOTES_v0.1.0.md)).
 The code and tests are the authority: where this page and the code disagree, the code is current, and a report that
 says so is welcome.
 
@@ -72,7 +71,8 @@ values as a guide for the launcher only.
   the character is not allowed) is dimmed and loses its outline, so the cue is not colour alone. A hardware keyboard
   types directly. Esc or the pad's right face button closes it without changing the nickname.
 - **Controllers** the operating system exposes through SDL3 (Xbox, PlayStation and Switch-style pads): D-pad to move,
-  the bottom face button to select, the right face button to go back, shoulder buttons to switch tabs.
+  the bottom face button to select, the right face button to go back, shoulder buttons to switch tabs, and the right
+  stick to scroll a page without moving the focus.
   With Developer mode on, hold Select and press the right shoulder button to open or close the developer log.
 - **Touch and focus.** After a tap, the launcher hides the focus ring and shows buttons you can tap in the prompt
   bar. The next key or controller press, or a click, shows the ring again. Letters typed into the find box or the
@@ -179,8 +179,8 @@ We know about each of these. They are open work, not a promise of dates. Each is
 | Environment | Status |
 | --- | --- |
 | Windows 11 x64 with a Vulkan-capable GPU, SDL3 | Supported: this is where the player is built and used today. |
-| Linux x64 (Ubuntu 24.04) | A development player and runtime you build from source ([`docs/LINUX_DEVELOPMENT.md`](docs/LINUX_DEVELOPMENT.md)). Hosted CI builds them and checks them without a display: the player's UI flows, staging a source-owned demo disc, and the two showcase demos with dummy video and audio. The same headless run includes the player UI tests that step the Accessibility settings (Interface size, Text size, high-contrast focus, Reduce motion) with the keyboard and check that the choices are saved and that Back returns focus to the Accessibility row in Settings. Interactive use on a Linux desktop and use with assistive technology on Linux have not been verified, and the Steam Deck is untested ([`docs/PLATFORMS.md`](docs/PLATFORMS.md)). There is no Linux player release yet. `make linux-portable` writes an Experimental Linux x64 archive of a player you build yourself ([how](docs/SETUP.md#linux-portable-archive-experimental)); it is not a release asset, and hosted CI does not build it. A release's Linux x64 archive is a separate, optional build that needs its own [release checks](docs/PREVIEW_RELEASE.md#linux-archive); its hosted jobs have not yet run on a release candidate, and no release has carried one. The [v0.1.0 draft notes](docs/RELEASE_NOTES_v0.1.0.md) cover it only if it is published. |
-| Android | Experimental. The launcher builds for arm64 devices, and for the x86_64 emulator as a development route. The showcase demos are packaged for arm64 only and have run in the emulator under ARM translation ([`docs/ANDROID_DEVELOPMENT.md`](docs/ANDROID_DEVELOPMENT.md)). There is no Android player release yet; the [v0.1.0 draft notes](docs/RELEASE_NOTES_v0.1.0.md) describe an Experimental launcher-only APK. Playing a game exported unchanged from a PC has not yet been verified on a physical Android device. |
+| Linux x64 (Ubuntu 24.04) | A development player and runtime you build from source ([`docs/LINUX_DEVELOPMENT.md`](docs/LINUX_DEVELOPMENT.md)). Hosted CI builds them and checks them without a display: the player's UI flows, staging a source-owned demo disc, and the two showcase demos with dummy video and audio. The same headless run includes the player UI tests that step the Accessibility settings (Interface size, Text size, high-contrast focus, Reduce motion) with the keyboard and check that the choices are saved and that Back returns focus to the Accessibility row in Settings. Interactive use on a Linux desktop and use with assistive technology on Linux have not been verified, and the Steam Deck is untested ([`docs/PLATFORMS.md`](docs/PLATFORMS.md)). No release up to v0.0.4 has a Linux player. A later one may carry an Experimental Linux x64 archive, and its release notes say whether it does. A window, sound and controllers on a real desktop are unreported ([install and what to check](docs/SETUP.md#linux-x64-archive-experimental)). `make linux-portable` writes a separate Experimental archive of a player you build yourself ([how](docs/SETUP.md#linux-portable-archive-experimental)); it is not a release asset. |
+| Android | Experimental. The launcher builds for arm64 devices, and for the x86_64 emulator as a development route. The showcase demos are packaged for arm64 only and have run in the emulator under ARM translation ([`docs/ANDROID_DEVELOPMENT.md`](docs/ANDROID_DEVELOPMENT.md)). No release up to v0.0.4 has an Android app. A later one may carry an Experimental APK with the launcher only ([v0.1.0 notes](docs/RELEASE_NOTES_v0.1.0.md#android-arm64-experimental)). Four games exported from a PC have started on one Android device and reached their first screens; play beyond that is unverified. |
 | macOS and consoles | No player to download. Some are planned or in progress ([`docs/PLATFORMS.md`](docs/PLATFORMS.md)); none has been checked for accessibility. |
 | Input | Keyboard and mouse; SDL3 gamepads; touch screens, such as an Android phone's, where the prompt bar becomes buttons to tap (see Input, above). Touch, eye tracking, switch and voice devices have not been tested for accessibility. |
 | Assistive technology | None tested. A tool that works at the operating-system level (a magnifier, a key remapper, an on-screen keyboard) may help, but we have not verified any. |

@@ -1801,6 +1801,12 @@
         "player"
       ]
     },
+    "LIBRARY_TITLE_NOT_FOUND": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
     "LIBRARY_WRITE_FAILED": {
       "stage": "host",
       "in": [
@@ -2023,6 +2029,12 @@
         "library"
       ]
     },
+    "TITLE_SETTINGS_FULL": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
     "TITLE_TIME_BUDGET": {
       "stage": "host",
       "in": [
@@ -2114,6 +2126,12 @@
       ]
     },
     "UPDATE_INSTALLED_BY_SETUP": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "UPDATE_INSTALL_ARCHIVE_UNVERIFIED": {
       "stage": "host",
       "in": [
         "player"
@@ -2515,6 +2533,9 @@
       },
       "unsupported-interpreter-form": {
         "issue": 118
+      },
+      "window-unavailable": {
+        "issue": 5083
       }
     },
     "prefixes": {

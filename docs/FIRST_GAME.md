@@ -115,7 +115,7 @@ On an empty library, use the setup wizard:
 
 1. Choose **Start setup wizard**.
 2. On **Set up your first game**, choose **Get started**.
-3. On **Online and developer options**, leave the options off and choose **Continue**.
+3. On **Developer mode**, leave the switch off and choose **Continue**.
 4. On **Choose your disc image**, choose **Choose a disc image** and pick your `.iso`. You can also drop the `.iso`
    onto this page. Nakagawa reads the disc and opens **Check the disc**.
 5. Check the title and disc ID. Use **Hot Shots Tennis: Get a Grip**, **UCUS98701**. A **Known game** or **On the list**
@@ -179,6 +179,11 @@ pause menu's **Controls** page lists what the running game uses. The game's prom
 so use the table to find the key. On a PlayStation-style pad the face buttons are named Cross, Circle, Square and
 Triangle, and the shoulders L1 and R1. The touchpad click and the Mic button do nothing in a game unless you bind them
 in **Controller and keyboard**.
+
+In the launcher, the arrow keys or the D-pad move, **Enter** or the controller's bottom face button selects, and
+**Esc** or the right face button goes back. In the library, where there is no page to go back to, it asks instead:
+**Cancel** (or going back again) stays, **Leave fullscreen** returns to a window, and **Quit** closes the
+launcher. In a window and on Android, only **Cancel** and **Quit** are offered.
 
 During normal play, press **Esc**, **F1** or a controller's **Guide** button (**PS** on a PlayStation-style pad,
 **Home** on a Switch-style pad) to pause. If the in-game keyboard has the input, finish or close it first. The

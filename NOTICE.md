@@ -165,6 +165,12 @@ We aim to respond promptly and will remove material where appropriate.
   links `src/rt/audio_sdl3.c` instead.
 - **Vulkan** — Apache-2.0 loader/header ecosystem; this repository does not
   redistribute a Vulkan SDK or loader binary.
+- **Windows embedded CPython prerequisites (#1285)** — the optional Windows build-tool
+  bundle stages the official CPython 3.15.3 AMD64 embeddable package (PSF-2.0). It keeps
+  the package's `LICENSE.txt`, including the Microsoft runtime redistribution terms, and
+  copies pinned library notices from the corresponding source archives. The
+  [bundled prerequisite licensing policy](docs/PREVIEW_RELEASE.md#bundled-prerequisite-licensing-policy)
+  lists the CPython build inputs and the files they provide.
 - **Android on-device C toolchain (#360)** — nothing vendored; the repository holds the
   pins, the build tools and their tests ([`android/toolchain/PROVENANCE.md`](android/toolchain/PROVENANCE.md)).
   `tools/android_toolchain.py` builds clang, lld, compiler-rt builtins, libunwind,
@@ -319,7 +325,7 @@ License choices and combination notes:
   three into `libfreetype-6.dll` but installs only `FTL.TXT`, so the package
   ships `src/bdf/README` and `src/pcf/README` from upstream at the packaged tag,
   and its notices repeat `fthash.c`'s copyright lines.
-- **SDL3** is zlib, but `SDL3.dll` also compiles `src/video/yuv2rgb`
+- **SDL3 3.4.22** uses the zlib licence. Its Windows DLL also compiles `src/video/yuv2rgb`
   (BSD-3-Clause, Adrien Descamps) and, on Windows, HIDAPI, which may be used
   under GPL-3.0, a BSD-style licence or its original licence; this distribution
   uses the **BSD-style** option. Both binary clauses ask for the text in the
@@ -328,7 +334,7 @@ License choices and combination notes:
   from upstream at the packaged tag.
 - **Graphite2** is granted under four licenses (LGPL-2.1+, MPL-2.0, GPL-2.0+,
   or MIT) by its upstream `LICENSE`; this distribution uses the **MIT** option.
-- **HarfBuzz**'s `COPYING` refers readers to `COPYING` files in subdirectories.
+- **HarfBuzz 15.2.0**'s `COPYING` refers readers to `COPYING` files in subdirectories.
   At the packaged tag, `src/ms-use/COPYING` (MIT, Microsoft Corporation) is the
   licence of the data from which the Universal Shaping Engine and vowel-constraint
   tables compiled into `libharfbuzz-0.dll` are generated, so the package ships it

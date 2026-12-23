@@ -9,9 +9,9 @@
     <uses-feature android:glEsVersion="0x00020000" />
     <!-- Vulkan 1.1 is required: the game presenter creates a Vulkan 1.1 instance and its shaders are
          SPIR-V 1.3, and outside Windows there is no other presenter (src/rt/gui.c), so without it a
-         game runs with no picture. The version is VkPhysicalDeviceProperties::apiVersion's
-         encoding: 1.1.0 is (1 << 22) | (1 << 12). No vulkan.level: every optional device feature
-         the presenter uses is probed first. -->
+         game the launcher starts stops before it runs (window-unavailable). The version is
+         VkPhysicalDeviceProperties::apiVersion's encoding: 1.1.0 is (1 << 22) | (1 << 12).
+         No vulkan.level: every optional device feature the presenter uses is probed first. -->
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000"
         android:required="true" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
@@ -32,6 +32,15 @@
          No NEARBY_WIFI_DEVICES and no location: Local play opens plain sockets by address and
          uses no Wi-Fi API, scan, broadcast or multicast. -->
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+
+    <!-- Lets the app read how the system's home screen is held (NakagawaHost.systemHomes, #5470):
+         a handheld whose home screen is fixed to one landscape keeps the player that way up. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.HOME" />
+        </intent>
+    </queries>
 
     <!-- NoActionBar: the activities draw only SDL's surface, so the default theme's title bar
          ("Nakagawa", about 270 px on a phone) would only cover the top of the player.

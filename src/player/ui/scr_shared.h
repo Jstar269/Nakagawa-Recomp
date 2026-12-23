@@ -100,6 +100,7 @@ static inline uint32_t note_rgba(const NkUiTheme *theme, PlayerUiNoteKind kind) 
 #define FLOW_ID_NOTICE FLOW_ID(0x000044u)
 #define FLOW_ID_SPEED FLOW_ID(0x000045u)          /* the build card's Build speed line */
 #define FLOW_ID_QUEUE_LINE FLOW_ID(0x000046u)  /* the build card's build queue line */
+#define FLOW_ID_COMPILED FLOW_ID(0x000047u)    /* a built card's line in place of the log */
 #define FLOW_ID_LOG FLOW_ID(0x000050u)
 #define FLOW_ID_LOG_SPAN 0x10u
 #define FLOW_ID_ROWS FLOW_ID(0x000060u)
