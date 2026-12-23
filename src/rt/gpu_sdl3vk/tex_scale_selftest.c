@@ -41,6 +41,9 @@
  *     messages), and the match rule's message (domain, u16 sizes, R, G, B, A texels) equals a
  *     digest pinned from an independent implementation; another size, key or texel changes it.
  */
+#if !defined(_WIN32) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 700   /* setenv and unsetenv under -std=c11 */
+#endif
 #include "tex_scale.h"
 #include "../../../third_party/xbrz/xbrz.h"
 #include "../vfpu_tables.h"   /* sr_vfpu_hmac_sha256 */
