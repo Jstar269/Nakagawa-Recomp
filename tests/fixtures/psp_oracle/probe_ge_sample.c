@@ -6796,13 +6796,17 @@ static int hle_run(void)
         going = gf_draw(&gf_cells[i]);
     }
     hle_step("vram-restore");
-    for (uint32_t i = 0; i < GF_SAVE_WORDS; i++) {
-        fb[i] = s_gf_save[i];
-    }
-    __asm__ volatile("sync" ::: "memory");
-    uint32_t mismatches = 0u;
-    for (uint32_t i = 0; i < GF_SAVE_WORDS; i++) {
-        mismatches += fb[i] != s_gf_save[i];
+    /* An XMB frame between the copy and the check changes the block, as in gf_draw. */
+    uint32_t mismatches = 1u;
+    for (uint32_t attempt = 0; attempt < GF_ATTEMPTS && mismatches != 0u; attempt++) {
+        for (uint32_t i = 0; i < GF_SAVE_WORDS; i++) {
+            fb[i] = s_gf_save[i];
+        }
+        __asm__ volatile("sync" ::: "memory");
+        mismatches = 0u;
+        for (uint32_t i = 0; i < GF_SAVE_WORDS; i++) {
+            mismatches += fb[i] != s_gf_save[i];
+        }
     }
     const uint32_t restore[2] = {GF_SAVE_WORDS, mismatches};
     hle_record("vram-restore", mismatches == 0u ? "PASS" : "FAIL", 0, restore, 2);
