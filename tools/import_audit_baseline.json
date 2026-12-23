@@ -1,8 +1,8 @@
 {
   "0x00061e74": {
     "classification": "dedicated",
-    "handler": "h_ModuleStreamWrite",
-    "name": "newlibModuleStreamWrite",
+    "handler": "h_ModuleLogPrint",
+    "name": "moduleLogPrint",
     "status": "unreviewed"
   },
   "0x011f03c1": {
@@ -1870,6 +1870,12 @@
     "name": "sceMpegInit",
     "status": "unreviewed"
   },
+  "0x68651cbc": {
+    "classification": "dedicated",
+    "handler": "h_Mp4Init",
+    "name": "sceMp4Init",
+    "status": "partial"
+  },
   "0x687660fa": {
     "classification": "dedicated",
     "handler": "h_CtrlGetIdleCancelThreshold",
@@ -2468,6 +2474,12 @@
     "name": "sceNetAdhocPtpRecv",
     "status": "partial"
   },
+  "0x8c1009b2": {
+    "classification": "dedicated",
+    "handler": "h_AudioOutput",
+    "name": "sceAudioOutput",
+    "status": "partial"
+  },
   "0x8c1e027d": {
     "classification": "controlled_unsupported",
     "handler": "h_MpegGetPcmAu",
@@ -2533,6 +2545,12 @@
     "classification": "dedicated",
     "handler": "h_CancelSema",
     "name": "sceKernelCancelSema",
+    "status": "partial"
+  },
+  "0x9042b257": {
+    "classification": "dedicated",
+    "handler": "h_Mp4Finish",
+    "name": "sceMp4Finish",
     "status": "partial"
   },
   "0x912354a7": {
@@ -4304,7 +4322,7 @@
     "classification": "dedicated",
     "handler": "h_TotalFreeMemSize",
     "name": "sceKernelTotalFreeMemSize",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xf9275d98": {
     "classification": "controlled_unsupported",
