@@ -6013,8 +6013,9 @@ static int player_run_command_line_launch(PlayerApp *app, int game_index,
         return 5;
     }
     if (started) *started = true;
-    /* Only the launcher's own loop signs in and serves the game's frames (#5660). */
-    if (app->settings.achievements_enabled) {
+    /* Only the launcher's own loop signs in and serves the game's frames (#5660). A PC with no
+       safe place for the sign-in has none with Play either, so the advice would be wrong there. */
+    if (app->settings.achievements_enabled && app->achievements_store_available) {
         fprintf(stderr, "[PLAYER] RetroAchievements is off for this game: a game started from Steam "
                         "or the command line has no achievements yet. To earn them, start it with "
                         "Play in Nakagawa.\n");

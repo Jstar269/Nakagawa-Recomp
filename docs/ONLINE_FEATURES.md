@@ -173,7 +173,7 @@ release date. [RetroAchievements announcement, December 6, 2026](https://retroac
 
 - **Not from Steam yet.** A game has achievements only when you start it with **Play** in the player. One started
   from its Steam shortcut, or with `--launch-title` from another launcher, loads no set and unlocks nothing; the
-  **Add to Steam** page says so, and so does the log of each such start
+  **Add to Steam** page says so, and so does the log of each such start with **Achievements** on
   ([#5660](https://github.com/Jstar269/nakagawa-recomp/issues/5660)).
 - **Settings > Online and developer** has an **Achievements** switch, off by default. Turning it on shows a consent
   screen that names `retroachievements.org` and `media.retroachievements.org` and lists what is sent:

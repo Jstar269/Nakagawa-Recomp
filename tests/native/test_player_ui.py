@@ -6588,7 +6588,8 @@ class NativePlayerUiTests(unittest.TestCase):
                                         then: tuple[str, ...] = (),
                                         unlock_queue: bytes | None = None) -> dict[str, object]:
         """One run (#4760): the Achievements switch, AGREE, then the sign-in form filled in and
-        sent, and the steps in then, if any, with unlock_queue as the unlocks saved before it. The sign-in's answer is the file login2.json holding answer (no file when None);
+        sent, and the steps in then, if any, with unlock_queue as the unlocks saved before it.
+        The sign-in's answer is the file login2.json holding answer (no file when None);
         final_url, when given, is where the transport says the answer came from. The run sends
         one request, prints neither the password nor the token, and finds no token stored."""
         steps = self.achievements_switch_steps() + ("KEY_LEFT", "WAIT_MS=100", "KEY_RETURN",
@@ -15458,7 +15459,8 @@ int main(int argc, char **argv) {
 
     def test_command_line_launch_says_it_has_no_achievements(self) -> None:
         """#5660: a Steam shortcut's --launch-title start loads no achievement set, so with
-        RetroAchievements on the player's log says so and what to do; with it off it says nothing.
+        RetroAchievements on the player's log says so and what to do; with it off it says nothing,
+        and neither on a system where Play has no achievements (only Windows can keep the sign-in).
         Failing before: neither the game nor the log said so."""
         with tempfile.TemporaryDirectory(prefix=".cli-achievements-", dir=ROOT) as tmp:
             scratch = Path(tmp)
@@ -15476,7 +15478,7 @@ int main(int argc, char **argv) {
                     self.assertEqual(run.stderr.count(
                         "[PLAYER] RetroAchievements is off for this game: a game started from Steam "
                         "or the command line has no achievements yet. To earn them, start it with "
-                        "Play in Nakagawa."), int(enabled), run.stderr)
+                        "Play in Nakagawa."), int(enabled and sys.platform == "win32"), run.stderr)
 
     def test_command_line_headless_timeout_names_where_its_output_went(self) -> None:
         """#4201: a --headless-launch run without a frame checkpoint that has not ended inside

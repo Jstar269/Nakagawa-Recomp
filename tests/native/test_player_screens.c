@@ -21675,9 +21675,9 @@ static void test_achievements_card_and_sign_in(void) {
             const char *says;
         } counts[] = {
             {3u, "3 unlocked achievements haven't been sent yet. If you sign out, they are lost. "
-                 "To send them, stay signed in and online."},
+                 "To keep them, stay signed in."},
             {1u, "1 unlocked achievement hasn't been sent yet. If you sign out, it is lost. "
-                 "To send it, stay signed in and online."},
+                 "To keep it, stay signed in."},
             {0u, "No unlocked achievements are waiting to be sent any more. You can sign out."}
         };
         for (size_t i = 0u; i < sizeof(counts) / sizeof(counts[0]); ++i) {
