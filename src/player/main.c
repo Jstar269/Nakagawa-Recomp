@@ -3243,6 +3243,7 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             player_app_toggle_launcher_fullscreen(app);
             break;
         case PLAYER_UI_SETTINGS_OPEN_CONTROLLER:
+            input_settings_open_for_disc(&app->input_settings, player_app_selected_disc_id(app));
             player_app_set_view(app, VIEW_CONTROLLER_SETTINGS);
             break;
         case PLAYER_UI_SETTINGS_OPEN_ONLINE:
