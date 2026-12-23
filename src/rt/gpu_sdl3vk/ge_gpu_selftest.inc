@@ -21592,14 +21592,14 @@ static void rfb_sprites(StpList *l, uint32_t *vaddr, uint32_t seed, uint32_t n) 
     stp_emit(l, 0x23, 0); stp_emit(l, 0x24, 0); stp_emit(l, 0x21, 0);
 }
 
-/* A 1:1 nearest sprite of `w` x 32 texels at `addr` (stride 512) from (x, y). With `mip1` its level 1,
- * half that size, is at `mip1` (stride 512), and level 1 is the one drawn. */
-static void rfb_read_level(StpList *l, uint32_t *vaddr, uint32_t addr, uint32_t mip1, uint32_t fmt, uint32_t w,
-                           float x, float y) {
+/* A 1:1 nearest sprite of `w` x 32 texels at `addr` (buffer width `bufw`) from (x, y). With `mip1` its
+ * level 1, half that size, is at `mip1` (stride 512), and level 1 is the one drawn. */
+static void rfb_read_level(StpList *l, uint32_t *vaddr, uint32_t addr, uint32_t bufw, uint32_t mip1, uint32_t fmt,
+                           uint32_t w, float x, float y) {
     uint32_t lg = 0;
     while ((1u << lg) < w) lg++;
     stp_emit(l, 0xA0, addr & 0x00FFFFFFu);
-    stp_emit(l, 0xA8, 512u | ((addr & 0xFF000000u) >> 8));
+    stp_emit(l, 0xA8, bufw | ((addr & 0xFF000000u) >> 8));
     stp_emit(l, 0xB8, lg | (5u << 8));
     if (mip1) {
         stp_emit(l, 0xA1, mip1 & 0x00FFFFFFu);
@@ -21623,7 +21623,7 @@ static void rfb_read_level(StpList *l, uint32_t *vaddr, uint32_t addr, uint32_t 
 }
 
 static void rfb_read(StpList *l, uint32_t *vaddr, uint32_t addr, uint32_t fmt, uint32_t w, float x, float y) {
-    rfb_read_level(l, vaddr, addr, 0u, fmt, w, x, y);
+    rfb_read_level(l, vaddr, addr, 512u, 0u, fmt, w, x, y);
 }
 
 /* The rows a palette or vertices are read from, drawn in one colour (with its alpha) into the RAM
@@ -21740,9 +21740,12 @@ static int rfb_run(int gpu, uint32_t fmt, uint8_t *out) {
  * RFB_BASE. Both are drawn first (480 pixels wide, 8888, stride 512), and one read follows. Texture
  * rows, a mip level or a palette that the second target drew must be its pixels; a texture that runs
  * past the last column or the last row reads the bytes ge.c reads there, not the edge of the
- * image; and a texture that meets the framebuffer it is drawn into stays on ge.c. */
+ * image; one of buffer width 0 has rows of its own width, as ge.c reads it; and a texture that meets
+ * the rows the scissor lets the draw write, at any level, stays on ge.c. */
 enum { RFB_NEAR_5650, RFB_NEAR_8888, RFB_NEAR_LEVEL, RFB_NEAR_PALETTE, RFB_NEAR_COLUMNS, RFB_NEAR_ROWS,
-       RFB_NEAR_INTO, RFB_NEAR_SELF, RFB_NEAR_KINDS };
+       RFB_NEAR_WIDTH0, RFB_NEAR_WIDTH0_STRIDE, RFB_NEAR_BELOW, RFB_NEAR_ABOVE,
+       RFB_NEAR_INTO, RFB_NEAR_SELF, RFB_NEAR_SELF_LEVEL, RFB_NEAR_SCISSOR_LAST, RFB_NEAR_SCISSOR_FIRST,
+       RFB_NEAR_KINDS };   /* the kinds from RFB_NEAR_INTO on stay on ge.c */
 #define RFB_NEXT (RFB_BASE + 0x40000u)
 #define RFB_NEAR_BYTES (0x40000u + FB_W * (FB_H + 32u) * 4u)   /* with the bytes below the last row */
 
@@ -21758,14 +21761,25 @@ static uint32_t rfb_near_list(int kind) {
             stp_sprite(&l, &vaddr, wrap_hash(0x3286u + 64u * t + i), x, y, x + 60.0f, y + h, 0.0f);
         }
     }
-    if (kind != RFB_NEAR_INTO && kind != RFB_NEAR_SELF) rfb_target(&l, RFB_OUT, 3u);
+    if (kind < RFB_NEAR_BELOW) rfb_target(&l, RFB_OUT, 3u);
     if (kind == RFB_NEAR_5650) rfb_read(&l, &vaddr, start, 0u, 256u, 0.0f, 0.0f);          /* decoded */
     else if (kind == RFB_NEAR_8888) rfb_read(&l, &vaddr, start, 3u, 256u, 0.0f, 0.0f);     /* the bind */
     else if (kind == RFB_NEAR_COLUMNS) rfb_read(&l, &vaddr, RFB_BASE + (110u * 512u + 400u) * 4u, 3u, 256u, 0.0f, 0.0f);
     else if (kind == RFB_NEAR_ROWS) rfb_read(&l, &vaddr, RFB_NEXT + 260u * 512u * 4u, 3u, 256u, 0.0f, 0.0f);
     else if (kind == RFB_NEAR_INTO) rfb_read(&l, &vaddr, start, 3u, 256u, 100.0f, 160.0f);
     else if (kind == RFB_NEAR_SELF) rfb_read(&l, &vaddr, RFB_NEXT + 10u * 512u * 4u, 3u, 256u, 20.0f, 20.0f);
-    else if (kind == RFB_NEAR_LEVEL) {
+    else if (kind == RFB_NEAR_WIDTH0) rfb_read_level(&l, &vaddr, RFB_BASE, 0u, 0u, 3u, 256u, 0.0f, 0.0f);
+    else if (kind == RFB_NEAR_WIDTH0_STRIDE) rfb_read_level(&l, &vaddr, RFB_BASE, 0u, 0u, 3u, 512u, 0.0f, 0.0f);
+    else if (kind == RFB_NEAR_BELOW || kind == RFB_NEAR_SCISSOR_LAST) {   /* rows 64 to 95; rows to 63, or 64, drawn */
+        stp_emit(&l, 0xD5, ((kind == RFB_NEAR_BELOW ? 63u : 64u) << 10) | 511u);
+        rfb_read(&l, &vaddr, RFB_NEXT + 64u * 2048u, 3u, 256u, 20.0f, 40.0f);
+    } else if (kind == RFB_NEAR_ABOVE || kind == RFB_NEAR_SCISSOR_FIRST) { /* rows 64 to 95; rows from 96, or 95 */
+        stp_emit(&l, 0xD4, (kind == RFB_NEAR_ABOVE ? 96u : 95u) << 10);
+        rfb_read(&l, &vaddr, RFB_NEXT + 64u * 2048u, 3u, 256u, 20.0f, 80.0f);
+    } else if (kind == RFB_NEAR_SELF_LEVEL) {              /* level 1 is rows 20 to 35; rows 22 to 53 drawn */
+        for (uint32_t i = 0; i < 512u * 32u; i++) ((uint32_t *)SR_HOST(CTP_TEX))[i] = wrap_hash(0x4286u + i);
+        rfb_read_level(&l, &vaddr, CTP_TEX, 512u, RFB_NEXT + 20u * 2048u, 3u, 256u, 0.0f, 22.0f);
+    } else if (kind == RFB_NEAR_LEVEL) {
         for (uint32_t i = 0; i < 512u * 32u; i++) ((uint32_t *)SR_HOST(CTP_TEX))[i] = wrap_hash(0x4286u + i);
         /* The second lookup (an untextured sprite before it makes it one) leaves a cached chain keyed
          * by the bytes of the first drawing: after the target is drawn again, the third must not
@@ -21774,7 +21788,7 @@ static uint32_t rfb_near_list(int kind) {
             rfb_target(&l, i == 2u ? RFB_NEXT : RFB_OUT, 3u);
             if (i) stp_sprite(&l, &vaddr, 0xFF3090C0u, 10.0f, 22.0f, 90.0f, 32.0f, 0.0f);
             rfb_target(&l, RFB_OUT, 3u);
-            rfb_read_level(&l, &vaddr, CTP_TEX, RFB_NEXT + 20u * 2048u, 3u, 256u, 0.0f, 40.0f * (float)i);
+            rfb_read_level(&l, &vaddr, CTP_TEX, 512u, RFB_NEXT + 20u * 2048u, 3u, 256u, 0.0f, 40.0f * (float)i);
         }
     } else {                                               /* a palette past RFB_BASE's own rows */
         const uint32_t pal = RFB_NEXT + 200u * 2048u + 56u * 4u;
@@ -21811,7 +21825,11 @@ static int rfb_near_cells(void) {
     static const char *const name[RFB_NEAR_KINDS] = {
         "a 5650 texture into the second target's rows", "an 8888 texture into the second target's rows",
         "a mip level in the second target", "a palette in the second target", "a texture past the last column",
-        "a texture past the last row", "a texture that runs into the framebuffer", "a texture inside the framebuffer" };
+        "a texture past the last row", "a texture of buffer width 0", "a texture of buffer width 0, as wide as the stride",
+        "a texture below the scissor's rows", "a texture above the scissor's rows",
+        "a texture that runs into the framebuffer", "a texture inside the framebuffer",
+        "a mip level inside the framebuffer", "a texture from the scissor's last row",
+        "a texture to the scissor's first row" };
     const uint32_t total = RFB_NEAR_BYTES + FB_W * FB_H * 4u;
     uint8_t *gpu_out = (uint8_t *)malloc(total), *sw_out = (uint8_t *)malloc(total);
     if (!gpu_out || !sw_out) { free(gpu_out); free(sw_out); return 0; }
@@ -21824,7 +21842,9 @@ static int rfb_near_cells(void) {
         const unsigned long long direct = s_cnt_rtt_direct - direct0;
         const unsigned long failed = s_cnt_target_failed - failed0;
         rfb_near_run(0, kind, sw_out);
-        const unsigned long long want = kind == RFB_NEAR_8888, soft = kind == RFB_NEAR_INTO || kind == RFB_NEAR_SELF;
+        const unsigned long long want = kind == RFB_NEAR_8888 || kind == RFB_NEAR_WIDTH0_STRIDE ||
+                                        kind == RFB_NEAR_BELOW || kind == RFB_NEAR_ABOVE;
+        const unsigned long long soft = kind >= RFB_NEAR_INTO;
         unsigned diff = 0;
         for (uint32_t i = 0; i < total; i += 4u) diff += memcmp(gpu_out + i, sw_out + i, 4u) != 0;
         if (diff || fell != soft || failed || direct != want) {

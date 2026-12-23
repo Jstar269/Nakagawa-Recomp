@@ -95,13 +95,14 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   and stores of main RAM call no hook, and no guest code runs inside a run, so the run's end writes every
   RAM target back and gives it up (`hook_ram_release`), and the next run that draws there seeds it from
   guest memory again: one upload and one readback a run, however many primitives it draws. Inside the run
-  a draw may bind its image as a texture if every texel lies in the image, once any texel another RAM
-  target drew is written back and copied into it (a VRAM target's bind has neither rule), and any other
-  read of its bytes by the GE (a decoded texture, vertices, indices, a palette, list words) has them
-  written back first (`hook_ram_prepare`, by the span in `g_ge_ram_lo` and `g_ge_ram_hi`). A framebuffer whose 272 rows leave main RAM stays on `ge.c`
-  (`ram_fb`), and so does a draw into one that textures from its own framebuffer, where `ge.c` samples
-  pixels the same draw has stored. `ram-target` in `gpu-coherence-selftest` compares guest memory at
-  each run's end.
+  a draw may bind its image as a texture if every texel lies in the image, once any texel another RAM target
+  drew is written back and copied into it, and with a buffer width of 0 only if the texture is as wide as
+  the stride, because `ge.c` then reads rows of the texture's own width (a VRAM target's bind has none of
+  these rules), and any other read of its bytes by the GE (a decoded texture, vertices, indices, a palette,
+  list words) has them written back first (`hook_ram_prepare`, by the span in `g_ge_ram_lo` and
+  `g_ge_ram_hi`). A framebuffer whose 272 rows leave main RAM stays on `ge.c` (`ram_fb`), and so does a draw
+  into one that textures, at any level, from rows of it inside the scissor, where `ge.c` samples pixels the
+  same draw has stored. `ram-target` in `gpu-coherence-selftest` compares guest memory at each run's end.
 - Ordered dithering is reproduced: `psp.frag` adds the GE's 4x4 matrix (the `dith` push
   constant, enabled by flag bit 512) at the guest pixel position, after the shader blend and
   before the 16-bit store quantization, as `ge.c` does. Fixed-function

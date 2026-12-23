@@ -8902,7 +8902,8 @@ static void build_state(int persp, int sprite, Batch *b) {
             /* A target in main RAM is bound only where its image holds every texel (#3286): ge.c reads
              * on past the last column into the next row, and past the last row into the bytes below. A
              * row of the texture another RAM target drew is written back first, which also puts it
-             * in src's image (target_write_back_reaches_others). */
+             * in src's image (target_write_back_reaches_others). A buffer width of 0 means the texture's own
+             * width there, as ge.c reads it: such a texture is bound only where that is the stride. */
             const int ram_read = !is_vram(g->tex_addr);
             const uint32_t width_s = src->stride < FB_W ? src->stride : FB_W;
             const int ram_held = !ram_read ||
@@ -8938,7 +8939,8 @@ static void build_state(int persp, int sprite, Batch *b) {
             const int view_read = is_vram(g->tex_addr) && (g->tex_addr & 0x00200000u) != 0u;
             const int plain_read = src->gpu_valid && ram_held && !depth_read && !view_read && !nortt &&
                 !ge_tex_mip_active(g) &&
-                !g->tex_swizzle && (g->tex_bufw == src->stride || g->tex_bufw == 0) && (toff % bpp_s) == 0 &&
+                !g->tex_swizzle && (g->tex_bufw ? g->tex_bufw == src->stride
+                                              : !ram_read || (uint32_t)g->tex_w == src->stride) && (toff % bpp_s) == 0 &&
                 /* a wide row's pixels past the image are in guest VRAM alone (#3287) */
                 (src->stride <= FB_W || (toff / bpp_s) % src->stride + (uint32_t)g->tex_w <= FB_W) &&
                 /* a texture's rows are whole 16-byte lines, a target's are its stride */
@@ -9514,12 +9516,12 @@ static int native_alpha_mask_exact(void) {
  * (BL_LOGIC), in every batch that writes colour: GEGPU_FALLBACK_LOGIC_OP keeps its place in the
  * counts, and no state gives it (#3285). */
 
-/* Whether a texture level's bytes meet the framebuffer the draw writes. */
-static int tex_level_meets_own_fb(uint32_t addr, uint32_t bufw, int w, int h) {
+/* Whether a texture level's bytes meet rows [row0, row1) of the framebuffer the draw writes. */
+static int tex_level_meets_own_fb(uint32_t addr, uint32_t bufw, int w, int h, uint32_t row0, uint32_t row1) {
     const GeState *g = s_ge;
-    const uint64_t fb0 = tgt_key(g->fbp), t0 = tgt_key(addr);
-    const uint64_t fb1 = fb0 + (uint64_t)(g->fbw ? g->fbw : 512u) * FB_H * ((g->fbfmt & 3u) == 3u ? 4u : 2u);
-    return t0 < fb1 && fb0 < t0 + tex_span_size(bufw, w, h);
+    const uint64_t row = (uint64_t)(g->fbw ? g->fbw : 512u) * ((g->fbfmt & 3u) == 3u ? 4u : 2u);
+    const uint64_t fb = tgt_key(g->fbp), t0 = tgt_key(addr);
+    return t0 < fb + row * row1 && fb + row * row0 < t0 + tex_span_size(bufw, w, h);
 }
 
 /* The shader runs the stencil test before the pipeline depth test, so a stencil-fail
@@ -9535,19 +9537,22 @@ static int tex_reads_own_fb_tested(void) {
     const GeState *g = s_ge;
     if (!g->tex_enable || !g->tex_addr) return 0;
     if (!(g->atest_enable && (g->atest & 7u) != 1u) && !color_test_active(g)) return 0;
-    return tex_level_meets_own_fb(g->tex_addr, g->tex_bufw, g->tex_w, g->tex_h);
+    return tex_level_meets_own_fb(g->tex_addr, g->tex_bufw, g->tex_w, g->tex_h, 0u, FB_H);
 }
 
-/* A draw into a framebuffer in main RAM that textures from that framebuffer's bytes, at any level.
- * ge.c samples each pixel the draw has already stored; the GPU samples a copy from before the batch,
- * the limit a framebuffer in VRAM has. One in main RAM stays on ge.c for such a draw (#3286). */
+/* A draw into a framebuffer in main RAM that textures, at any level, from rows of it that the scissor
+ * lets the draw write (a texture may stand right after a small framebuffer's last row). ge.c samples
+ * each pixel the draw has already stored; the GPU samples a copy from before the batch, the limit a
+ * framebuffer in VRAM has. One in main RAM stays on ge.c for such a draw (#3286). */
 static int ram_fb_feedback(void) {
     const GeState *g = s_ge;
     if (is_vram(g->fbp) || g->clear || !g->tex_enable || !g->tex_addr) return 0;
-    if (tex_level_meets_own_fb(g->tex_addr, g->tex_bufw, g->tex_w, g->tex_h)) return 1;
+    const uint32_t row0 = (uint32_t)g->scis_y1;
+    const uint32_t row1 = (uint32_t)g->scis_y2 < FB_H ? (uint32_t)g->scis_y2 + 1u : FB_H;
+    if (tex_level_meets_own_fb(g->tex_addr, g->tex_bufw, g->tex_w, g->tex_h, row0, row1)) return 1;
     for (uint32_t i = 0; ge_tex_mip_active(g) && i < g->tex_max_level; i++)
         if (tex_level_meets_own_fb(g->tex_mip_addr[i], g->tex_mip_bufw[i], 1 << g->tex_mip_wlog2[i],
-                                   1 << g->tex_mip_hlog2[i]))
+                                   1 << g->tex_mip_hlog2[i], row0, row1))
             return 1;
     return 0;
 }
