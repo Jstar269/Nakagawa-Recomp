@@ -5271,6 +5271,8 @@ static void test_prerequisite_fetch_refuses_a_running_session(void) {
 }
 
 int main(int argc, char *argv[]) {
+    /* As the player does: a route test passes folders the PC's code page can't hold (#5618). */
+    (void)nk_platform_init_utf8_main(&argc, &argv);
     if (argc == 2 && strcmp(argv[1], "--child-exit-zero") == 0) return 0;
     if (argc == 2 && strcmp(argv[1], "--child-exit-three") == 0) return 3;
     if (argc == 5 && strcmp(argv[1], "--child-hold-build-lock") == 0) {

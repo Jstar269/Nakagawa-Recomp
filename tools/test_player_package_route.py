@@ -65,6 +65,7 @@ import scratch_dir  # noqa: E402
 from test_build_truth import _class_scratch_build_root  # noqa: E402
 from test_nk_core import launcher_c_source, launcher_english_catalog  # noqa: E402
 from nk_core import package_cache  # noqa: E402
+from nk_core import plain_names  # noqa: E402
 from nk_core import prereq_fetcher  # noqa: E402
 from nk_core import report_bundle  # noqa: E402
 import prxload  # noqa: E402
@@ -3019,6 +3020,28 @@ class TestPlayerPackageRoute(unittest.TestCase):
 
     def test_sealed_disc_goes_from_psn_to_play_through_the_player(self):
         self._assert_sealed_disc_route("pbp")
+
+    @unittest.skipUnless(sys.platform == "win32", "WINDOWS_ONLY: other systems need no other names")
+    def test_sealed_disc_goes_to_play_below_a_folder_with_another_letter(self):
+        """#5618: the whole route with the data, the disc and the temporary folder below a user
+        folder such as ``Łukasz`` on an English PC. Windows makes no 8.3 name for that one, so the
+        build runs under junctions, and none is left afterwards."""
+        folder = self.root / "Łukasz"
+        self.skip_if_toolchain_unavailable()
+        self.root = folder
+        self.local_appdata = folder / "localappdata"
+        self.sandbox = folder / "sandbox"
+        for directory in (self.local_appdata, self.sandbox, folder / "tmp"):
+            directory.mkdir(parents=True)
+        temporary = str(folder / "tmp")
+        # The tools were checked above. The route's own check builds in the temporary folder with
+        # Make itself, which can't read this one, and would skip the test.
+        with patch.dict(os.environ, {"TMP": temporary, "TEMP": temporary}), \
+                patch.object(self, "skip_if_toolchain_unavailable"):
+            self._assert_sealed_disc_route("iso")
+        # Another build on this machine may be running and keeps its names.
+        left = plain_names.left_over(Path(os.environ["ProgramData"]))
+        self.assertEqual([folder.name for folder in left], [])
 
     def _assert_sealed_disc_route(self, image_format: str) -> None:
         self.skip_if_toolchain_unavailable()

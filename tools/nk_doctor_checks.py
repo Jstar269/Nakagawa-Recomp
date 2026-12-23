@@ -1166,7 +1166,7 @@ def discover_sdl3_provider(
             res = subprocess.run(
                 [pkg_config, "--cflags", "--libs", "sdl3"],
                 capture_output=True,
-                text=True,
+                text=True, errors="replace",
                 check=False,
                 timeout=5,
             )
@@ -1174,28 +1174,28 @@ def discover_sdl3_provider(
                 mod_ver = subprocess.run(
                     [pkg_config, "--modversion", "sdl3"],
                     capture_output=True,
-                    text=True,
+                    text=True, errors="replace",
                     check=False,
                     timeout=5,
                 ).stdout.strip()
                 prefix = subprocess.run(
                     [pkg_config, "--variable=prefix", "sdl3"],
                     capture_output=True,
-                    text=True,
+                    text=True, errors="replace",
                     check=False,
                     timeout=5,
                 ).stdout.strip()
                 inc_dir = subprocess.run(
                     [pkg_config, "--variable=includedir", "sdl3"],
                     capture_output=True,
-                    text=True,
+                    text=True, errors="replace",
                     check=False,
                     timeout=5,
                 ).stdout.strip()
                 lib_dir = subprocess.run(
                     [pkg_config, "--variable=libdir", "sdl3"],
                     capture_output=True,
-                    text=True,
+                    text=True, errors="replace",
                     check=False,
                     timeout=5,
                 ).stdout.strip()
@@ -1354,7 +1354,8 @@ def linux_vulkan_gaps(environ: Mapping[str, str], *,
                 [make, "--no-print-directory", f"BUILD_ROOT={Path(build_root).as_posix()}",
                  *(argument for text in _VULKAN_PROBE_EVALS for argument in ("--eval", text)),
                  _VULKAN_PROBE_GOAL],
-                cwd=root, env=dict(environ), capture_output=True, text=True, check=False,
+                cwd=root, env=dict(environ), capture_output=True, text=True, errors="replace",
+                check=False,
                 timeout=120,
             )
             link_output = Path(build_root) / _VULKAN_PROBE_LINK_OUTPUT

@@ -31,6 +31,7 @@ from test_import_name_safety import build_synthetic_import_prx
 from import_fixtures import build_module_elf
 import nk_cli
 from nk_core import package_cache
+from nk_core import plain_names
 
 
 class AceDeclarationSnapshotTests(unittest.TestCase):
@@ -1955,6 +1956,174 @@ class TitleCodegenPlanTests(unittest.TestCase):
                     self.assertIn("contains spaces", str(caught.exception))
                     self.assertIn("8.3 short names are unavailable on this volume", str(caught.exception))
                     self.assertIn("set NK_BUILD_ROOT to a folder without spaces", str(caught.exception))
+
+
+@unittest.skipUnless(sys.platform == "win32", "SKIP: other systems need no other names")
+class PlainNamesTests(unittest.TestCase):
+    """#5618: a build calls every folder by a name GNU Make, cmd.exe and binutils can read."""
+
+    def setUp(self) -> None:
+        self.names = plain_names.PlainNames()
+        self.addCleanup(self.names.close)
+        scratch = tempfile.TemporaryDirectory(prefix="nk-names-")
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.folders = ["José", "Björn Andersson", "Łukasz", "Иван", "山田", "O'Brien", "R&D, 1"]
+        for name in ["Lukas", *self.folders]:
+            (self.root / name).mkdir()
+            (self.root / name / "kept.txt").write_text(name, encoding="utf-8")
+
+    def test_every_folder_gets_a_name_make_can_read(self) -> None:
+        self.assertEqual(self.names.name(self.root / "Lukas"), self.root / "Lukas")
+        for folder in self.folders:
+            with self.subTest(folder=folder):
+                path = self.root / folder
+                self.assertTrue(title_codegen_plan._make_unsafe(path.as_posix()))
+                named = self.names.name(path)
+                assert named is not None
+                self.assertFalse(plain_names.needs_plain_name(named.as_posix()))
+                self.assertTrue(os.path.samefile(named, path))
+                self.assertEqual(self.names.name(path), named, "one name for one build")
+
+    def test_make_and_the_compiler_run_below_such_a_folder(self) -> None:
+        """An installation is below the user folder, its tools and source included."""
+        make, compiler = shutil.which("mingw32-make"), shutil.which("gcc")
+        if sys.platform != "win32" or make is None or compiler is None:
+            self.skipTest("TOOLCHAIN_MISSING: mingw32-make and gcc are needed")
+        import _winapi
+
+        for folder in self.folders:
+            with self.subTest(folder=folder):
+                base = self.root / folder
+                source, output, temporary = base / "source", base / "output", base / "tmp"
+                for made in (source, output, temporary):
+                    made.mkdir()
+                (source / "main.c").write_text("int main(void) { return 0; }\n", encoding="ascii")
+                (source / "Makefile").write_text("$(OUT)/x.exe: main.c\n\tgcc $< -o $@\n", encoding="ascii")
+                tools = Path(compiler).parent
+                _winapi.CreateJunction(str(tools.parent), str(base / "tools"))
+                system = os.path.join(os.environ["SystemRoot"], "System32")
+                here = {"PATH": os.pathsep.join([str(base / "tools" / tools.name), system]),
+                        "TMP": str(temporary), "TEMP": str(temporary)}
+                with mock.patch.dict(os.environ, here), \
+                        mock.patch.object(plain_names, "NAMES", self.names):
+                    plain_names.use_for_tools()
+                    found = shutil.which("mingw32-make")
+                    assert found is not None
+                    self.assertFalse(plain_names.needs_plain_name(found))
+                    out = self.names.name(output)
+                    assert out is not None
+                    done = subprocess.run([found, f"OUT={out.as_posix()}"], cwd=self.names.name(source),
+                                          capture_output=True, text=True, errors="replace", check=False)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertTrue((output / "x.exe").is_file())
+
+    def test_other_bytes_in_makes_listing_do_not_stop_a_build(self) -> None:
+        """Make writes ``é`` as one byte. Read as UTF-8, that left no listing and a TypeError."""
+        listing = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'Jos\\xe9\\n')"]
+        with mock.patch.object(title_codegen_plan, "_make_build_command", return_value=listing), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(title_codegen_plan._run_compile_phase(
+                "make", env=dict(os.environ), jobs=1, progress_file=None, object_cache=None,
+                build_dir="build", cwd=self.root), 0)
+
+    def test_junctions_go_and_the_folders_stay(self) -> None:
+        # As on a drive without 8.3 names.
+        with mock.patch.object(plain_names, "windows_short_path", return_value=None):
+            named = [self.names.name(self.root / folder) for folder in self.folders]
+        folder = self.names._folder
+        assert folder is not None and all(named)
+        for source, link in zip(self.folders, named, strict=True):
+            assert link is not None
+            self.assertEqual((link / "kept.txt").read_text("utf-8"), source)
+        self.names.close()
+        self.assertFalse(folder.exists())
+        for name in self.folders:
+            self.assertTrue((self.root / name / "kept.txt").is_file())
+
+    def test_the_folder_of_the_junctions_is_private(self) -> None:
+        powershell = shutil.which("pwsh") or shutil.which("powershell")
+        if powershell is None:
+            self.skipTest("SKIP: PowerShell is needed")
+        with mock.patch.object(plain_names, "windows_short_path", return_value=None):
+            self.names.name(self.root / self.folders[0])
+        assert self.names._folder is not None
+        self.assertEqual(self.names._folder.parent, Path(os.environ["ProgramData"]))
+        sddl = subprocess.run(
+            [powershell, "-NoProfile", "-Command", "(Get-Acl -LiteralPath $env:NK_TEST_FOLDER).Sddl"],
+            env={**os.environ, "NK_TEST_FOLDER": str(self.names._folder)},
+            capture_output=True, text=True, check=True).stdout.strip()
+        # Users, Authenticated Users, Everyone, Interactive: none of them, not even to read.
+        self.assertIn("D:P", sddl)
+        for group in (";;;BU)", ";;;AU)", ";;;WD)", ";;;IU)"):
+            self.assertNotIn(group, sddl)
+
+    def test_no_name_is_a_refusal_that_says_what_to_do(self) -> None:
+        folder = self.root / self.folders[0]
+        with mock.patch.object(plain_names, "windows_short_path", return_value=None), \
+                mock.patch.object(plain_names, "NAMES", self.names), \
+                mock.patch.object(tempfile, "mkdtemp", side_effect=PermissionError(13, "denied")):
+            with self.assertRaisesRegex(plain_names.PlainNameError, "--user-data-root"):
+                self.names.name(folder)
+            with self.assertRaises(title_codegen_plan.PackageRouteError) as refused:
+                title_codegen_plan._resolve_make_safe_build_root(folder / "output")
+        self.assertEqual(refused.exception.code, "PACKAGE_UNSUPPORTED_PATH")
+        self.assertIn(self.folders[0], str(refused.exception))
+
+    def test_a_build_with_plain_names_is_as_before(self) -> None:
+        plain = self.root / "Lukas"
+        here = {"PATH": str(plain), "TMP": str(plain), "TEMP": str(plain), "CC": "gcc"}
+        with mock.patch.dict(os.environ, here), mock.patch.object(plain_names, "NAMES", self.names):
+            before = dict(os.environ)
+            plain_names.use_for_tools()
+            self.assertEqual(dict(os.environ), before)
+            self.assertIs(self.names.name(plain), plain)
+            self.assertEqual(plain_names.program("python"), "python")
+        self.assertIsNone(self.names._folder)
+        line = f'gcc -I"{plain.as_posix()}/include" -c x.c -o build/x.o'
+        self.assertIs(plain_names.real_names(line), line)
+
+    def test_a_cached_object_is_found_again_under_the_next_name(self) -> None:
+        folder = self.root / self.folders[0]
+        keys, lines = [], []
+        with mock.patch.object(plain_names, "windows_short_path", return_value=None):
+            for _build in range(2):
+                names = plain_names.PlainNames()
+                self.addCleanup(names.close)
+                tools = names.name(folder)
+                line = f"{tools.as_posix()}/bin/gcc -I{tools} -c x.c -o build/x.o"
+                lines.append(line)
+                keys.append(package_cache.object_cache_key(
+                    package_cache.CompileCommand(line=line, argv=(), source="x.c", output="build/x.o"),
+                    compiler_identity_text=plain_names.real_names(f"COLLECT_GCC={tools}"),
+                    build_dir="", preprocessed=b""))
+        self.assertNotEqual(lines[0], lines[1])
+        self.assertEqual(keys[0], keys[1])
+
+    def test_which_folders_need_another_name(self) -> None:
+        for folder in self.folders:
+            self.assertTrue(plain_names.needs_plain_name(f"home/{folder}/AppData"), folder)
+        for folder in ("Lukas", "Jane Doe", "Program Files (x86)", "a-b_c.d~1", "x+y=z@home!"):
+            self.assertFalse(plain_names.needs_plain_name(f"home/{folder}/AppData"), folder)
+
+    def test_a_stopped_build_leaves_nothing_for_long(self) -> None:
+        if sys.platform != "win32":
+            self.skipTest("SKIP: Windows only")
+        import _winapi
+
+        ended = subprocess.Popen([sys.executable, "-c", ""])
+        ended.wait()
+        parent = self.root / "Lukas"
+        left = parent / f"{self.names.PREFIX}{ended.pid}-abc"
+        mine = parent / f"{self.names.PREFIX}{os.getpid()}-abc"
+        for folder in (left, mine):
+            folder.mkdir()
+            _winapi.CreateJunction(str(self.root), str(folder / "0"))
+        self.names._remove_left_over(parent)
+        self.assertFalse(left.exists())
+        self.assertTrue((mine / "0").exists(), "a running build keeps its names")
+        self.assertTrue((parent / "kept.txt").is_file())
+        self.names._remove(mine)
 
 
 class CompileObjectReuseTests(unittest.TestCase):

@@ -32985,6 +32985,8 @@ static void test_fonts_disc_action(const char *updater_iso) {
 }
 
 int main(int argc, char **argv) {
+    /* As the player does: a route test passes folders the PC's code page can't hold (#5618). */
+    (void)nk_platform_init_utf8_main(&argc, &argv);
     /* The build tools lookups see only what a test puts on PATH or names in MSYS_PATH, never
        a developer's MSYS2 install at the default folder (#4714). */
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
