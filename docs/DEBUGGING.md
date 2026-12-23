@@ -2544,6 +2544,19 @@ bytes), less than the spread between runs. With the compiler's own alignment the
 timed slower, so a wall-clock reading alone shows only code layout here. No visible change in a game
 is expected or claimed.
 
+Matched runs with the recorder on, ring full (limit 256), one binary, the runtime at `-O2`, gcc 13. The
+binary is the thread selftest's, whose import runs more instructions than a player's (2396 with the
+recorder off), so read only the difference:
+
+| Armed classes | Instructions added to each import |
+| --- | --- |
+| `hle` | 241 |
+| `service` | 377 |
+| `hle,service` | 556 |
+
+Nine interleaved runs of 3 million imports did not separate these from the recorder off: the spread
+within one setting was wider than the difference between settings.
+
 ## Fatal host-invariant stops (`abort()`)
 
 A few diagnostics stop the run with `abort()`, on purpose. Each one detects a broken host invariant, not
