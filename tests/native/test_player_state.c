@@ -837,13 +837,46 @@ static bool rewrite_preserving_size_and_mtime(const char *path, const char *byte
 #endif
 }
 
+/* Opens a fixture program for writing. On Windows a program that was just removed can keep its
+ * name until the last handle on it closes (its own process, a virus scan), and until then the
+ * open fails with one of the three errors below (#5502). The open is tried again while Windows
+ * gives one of them, for at most a minute; any other error, and the end of that minute, is
+ * printed and fails the caller. */
+static FILE *open_fixture_program(const char *path) {
+#if defined(_WIN32) || defined(_WIN64)
+    const ULONGLONG give_up = GetTickCount64() + 60000u;
+    for (;;) {
+        SetLastError(ERROR_SUCCESS);
+        FILE *file = fopen(path, "wb");
+        const int crt_error = errno;
+        const DWORD why = GetLastError();
+        if (file) return file;
+        const bool name_held = why == ERROR_SHARING_VIOLATION || why == ERROR_ACCESS_DENIED ||
+                               why == ERROR_DELETE_PENDING;
+        if (!name_held || GetTickCount64() >= give_up) {
+            fprintf(stderr, "[PLAYER_STATE_TEST] cannot write the fixture program %s: errno %d, "
+                    "Windows error %lu\n", path, crt_error, (unsigned long)why);
+            return NULL;
+        }
+        Sleep(20);
+    }
+#else
+    FILE *file = fopen(path, "wb");
+    if (!file) {
+        fprintf(stderr, "[PLAYER_STATE_TEST] cannot write the fixture program %s: errno %d\n",
+                path, errno);
+    }
+    return file;
+#endif
+}
+
 /* Seed a fixture executable with real bytes (a self-copy of this test binary
  * standing in for a recompiled runtime). The stub path keeps writing the
  * historical "fixture" payload, whose digest is FIXTURE_SHA256 below. */
 static void copy_executable_file(const char *source_path,
                                  const char *destination_path) {
     FILE *source = fopen(source_path, "rb");
-    FILE *destination = fopen(destination_path, "wb");
+    FILE *destination = open_fixture_program(destination_path);
     assert(source != NULL);
     assert(destination != NULL);
     uint8_t buffer[16384];
@@ -902,8 +935,45 @@ static bool fixture_is_host_program(const char *path) {
     return program;
 }
 
+static bool fixture_path_starts_with(const char *path, const char *start) {
+    for (; *start; ++path, ++start) {
+        if (!nk_platform_path_chars_equal(*path, *start)) return false;
+    }
+    return true;
+}
+
+/* True for a Python of the computer the test runs on, while PYTHON names this test program as
+   its stand-in. The player tries the next Python when the stand-in does not answer the version
+   check in time, and a real one would then run the test's fixture tree (#5520). */
+static bool outside_python_for_the_stand_in(const char *executable_path) {
+    char self[NK_MAX_PATH];
+    char stand_in[NK_MAX_PATH];
+    char asked[NK_MAX_PATH];
+    char scratch[NK_MAX_PATH];
+    const char *python = getenv("PYTHON");
+    const char *name = executable_path;
+    if (!python || !python[0] || !nk_platform_get_executable_path(self, sizeof(self)) ||
+        !nk_platform_absolute_path(python, stand_in, sizeof(stand_in)) ||
+        !nk_platform_absolute_path(executable_path, asked, sizeof(asked)) ||
+        !nk_platform_absolute_path(native_test_get_root(), scratch, sizeof(scratch)) ||
+        strlen(self) != strlen(stand_in) || !fixture_path_starts_with(stand_in, self)) {
+        return false;
+    }
+    for (const char *c = executable_path; *c; ++c) {
+        if (*c == '/' || *c == '\\') name = c + 1;
+    }
+    return fixture_path_starts_with(name, "python") &&
+           !fixture_path_starts_with(asked, scratch);
+}
+
 static bool placeholder_spawn_guard(const char *executable_path, void *context) {
     (void)context;
+    if (outside_python_for_the_stand_in(executable_path)) {
+        fprintf(stderr, "[PLAYER_STATE_TEST] the stand-in Python did not answer its version check, "
+                "so the player turned to this computer's %s\n", executable_path);
+        assert(!"the stand-in Python answers the player's version check");
+        return false;
+    }
     if (g_tool_spawn_probe && strcmp(executable_path, g_tool_spawn_probe) == 0) {
         g_tool_spawn_probes++;
         return false;
@@ -927,6 +997,65 @@ static void start_reaches_the_spawn_guard(NkLaunchSession *prepared) {
     assert(strstr(prepared->last_error, "spawn guard") != NULL);
     assert(!prepared->is_running);
     g_placeholder_spawns_expected = g_placeholder_spawns_refused;
+}
+
+#if defined(_WIN32) || defined(_WIN64)
+static DWORD WINAPI release_fixture_program(LPVOID handle) {
+    Sleep(200);
+    CloseHandle((HANDLE)handle);
+    return 0;
+}
+#endif
+
+/* #5502: a fixture program another process holds open is written once that process lets go. */
+static void test_fixture_program_waits_for_its_name(void) {
+#if defined(_WIN32) || defined(_WIN64)
+    char path[NK_MAX_PATH];
+    snprintf(path, sizeof(path), "%s%cheld-5502.exe", native_test_get_root(),
+             nk_platform_path_separator());
+    write_file(path);
+    HANDLE held = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, NULL);
+    assert(held != INVALID_HANDLE_VALUE);
+    assert(fopen(path, "wb") == NULL);
+    HANDLE releaser = CreateThread(NULL, 0, release_fixture_program, held, 0, NULL);
+    assert(releaser != NULL);
+    FILE *file = open_fixture_program(path);
+    assert(file != NULL && fclose(file) == 0);
+    WaitForSingleObject(releaser, INFINITE);
+    CloseHandle(releaser);
+    assert(remove(path) == 0);
+    printf("[PLAYER_STATE_TEST] a fixture program held open is written once it is let go PASS\n");
+#endif
+}
+
+static char *capture_environment_value(const char *name, bool *was_set);
+static void restore_environment_value(const char *name, const char *value, bool was_set);
+
+/* #5520: with this program as the stand-in Python, a Python of the computer is told apart from
+   the stand-in and from the ones the test makes in its own folder. */
+static void test_outside_python_is_told_apart(void) {
+    char self[NK_MAX_PATH];
+    char inside[NK_MAX_PATH];
+    bool had_python;
+#if defined(_WIN32) || defined(_WIN64)
+    static const char *const outside = "C:/Programs of this computer/python.exe";
+#else
+    static const char *const outside = "/usr/bin/python3";
+#endif
+    char *saved_python = capture_environment_value("PYTHON", &had_python);
+    assert(nk_platform_get_executable_path(self, sizeof(self)));
+    snprintf(inside, sizeof(inside), "%s%cpython.exe", native_test_get_root(),
+             nk_platform_path_separator());
+    nk_ps_set_env("PYTHON", self);
+    assert(outside_python_for_the_stand_in(outside));
+    assert(!outside_python_for_the_stand_in(inside));
+    assert(!outside_python_for_the_stand_in(self));
+    nk_ps_set_env("PYTHON", outside);   /* no stand-in: the computer's own Python is asked for */
+    assert(!outside_python_for_the_stand_in(outside));
+    restore_environment_value("PYTHON", saved_python, had_python);
+    free(saved_python);
+    printf("[PLAYER_STATE_TEST] the computer's Python is told apart from the stand-in PASS\n");
 }
 
 static void test_placeholder_spawn_guard_tells_a_program_apart(void) {
@@ -33249,6 +33378,8 @@ int main(int argc, char **argv) {
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     nk_launch_test_set_spawn_guard(placeholder_spawn_guard, NULL);
     test_placeholder_spawn_guard_tells_a_program_apart();
+    test_fixture_program_waits_for_its_name();
+    test_outside_python_is_told_apart();
 #endif
     if (ace_declarations_only) {
         test_live_ace_declarations();
