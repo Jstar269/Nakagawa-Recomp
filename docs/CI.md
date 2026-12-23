@@ -883,13 +883,23 @@ the pinned NDK in `ANDROID_NDK_HOME`, because the runner image's own value names
 and the build looks there first. Neither check runs anything on a device.
 
 The full-tree pre-commit run retains the publication audit and the Betterleaks
-current-tree scan; the hook runs Betterleaks in directory mode over the files it
-is given (every tracked file under `--all-files`, the staged files at the commit
-stage). The hook is commit-stage only: at pre-push pre-commit supplies no file
-names, which would turn directory mode into a whole-working-tree scan. Hygiene then runs an explicit Betterleaks reachable-history
-scan in git mode and the synthetic canary gate. The history scan passes `--diff-merges=first-parent`
-to `git log`, which otherwise prints no patch for a merge commit, so a value added while resolving
-a merge and removed later is still found; a canary pins that case. It also runs the core purity gate,
+current-tree scan. The commit-stage hook runs Betterleaks v2 in filesystem mode
+over the files pre-commit supplies, either all tracked files in CI or the staged
+files during a commit. Hygiene then runs a Git history scan scoped by
+`--revision` to the PR range or to history reachable from HEAD. Its
+`--include=merges` flag covers secrets added during conflict resolution and removed
+later. A synthetic canary tests both revision scopes. Both scans explicitly load
+`.betterleaks.toml`, redact findings, disable provider validation and analysis, and
+report a finding even on a line with an inline allow marker (`--no-allow-signatures`).
+In v2, `-v` enables provider validation. Betterleaks does not scan the file it loads,
+and that file's filters decide what both scans report, so `.betterleaks.toml` is a
+CI-protected path (`CI_CHANGE_UNAPPROVED` below). The history scan raises the blob
+limit to GitHub's 100 MiB file limit (`--git-max-blob-mib=100`) and fails when
+Betterleaks logs that it skipped content over a limit, which it otherwise does with
+exit 0. The canary makes the pinned binary print that warning, so an upgrade that rewords
+it fails Hygiene. Every check that needs the binary is in the canary, a CI-protected file:
+no Python test job builds the hook, and Hygiene runs no test module, which a pull request
+could change without a CI-change approval. Hygiene also runs the core purity gate,
 [`tools/purity_gate.py`](../tools/purity_gate.py): a hexadecimal literal in PSP user RAM
 (`0x08800000`-`0x09ffffff`, or in C code its uncached and kernel segment mirrors) in
 `src/rt/` code fails it, outside title-config files, native
@@ -2326,7 +2336,7 @@ and each token's remaining budget.
 
 | Code | Fails when |
 | --- | --- |
-| `CI_CHANGE_UNAPPROVED` | the head changes `.github/workflows/**`, `.github/actions/**`, `.pre-commit-config.yaml`, a CI tool (`tools/ci_paths.py`, `tools/ci_required.py`, `tools/ci_test_shards.py`, `tools/ci_test_weights.json`, `tools/requirements-lock.txt`, `tools/ci_trust_verdict.py`, `tools/provenance_mode.py`), the publication gate's code (`.gitattributes`, `tools/publish_audit.py`, `tools/policy_sync.py`, `tools/modified_file_notice_audit.py`, `tools/provenance_record_gap.py`, `tools/history_audit.py` and every module they load or run; `PROTECTED_EXTRA` in the verifier is the list), a `tools/` module named like a standard-library one (it would be imported in place of it), a gate configuration file wherever it stands (`osv-scanner.toml`, whose ignore list would silence the OSV scan; `GATE_CONFIG_NAMES` in the verifier) or any `tools/` file a default-branch workflow names other than a test module (`test_*.py` under `tools/`; "Which `tools/` files are protected" below), without a current approval: the `ci-change-approved` label and a record of this head's protected content written after it |
+| `CI_CHANGE_UNAPPROVED` | the head changes `.github/workflows/**`, `.github/actions/**`, `.pre-commit-config.yaml`, a CI tool (`tools/ci_paths.py`, `tools/ci_required.py`, `tools/ci_test_shards.py`, `tools/ci_test_weights.json`, `tools/requirements-lock.txt`, `tools/ci_trust_verdict.py`, `tools/provenance_mode.py`), the publication gate's code (`.gitattributes`, `tools/publish_audit.py`, `tools/policy_sync.py`, `tools/modified_file_notice_audit.py`, `tools/provenance_record_gap.py`, `tools/history_audit.py` and every module they load or run; `PROTECTED_EXTRA` in the verifier is the list), a `tools/` module named like a standard-library one (it would be imported in place of it), a gate configuration file wherever it stands (`osv-scanner.toml`, whose ignore list would silence the OSV scan; `.betterleaks.toml`, which the Betterleaks hook and history scan load and do not scan themselves, so a filter there would hide a secret; the Betterleaks ignore files `.betterleaksignore` and `.gitleaksignore`; `GATE_CONFIG_NAMES` in the verifier) or any `tools/` file a default-branch workflow names other than a test module (`test_*.py` under `tools/`; "Which `tools/` files are protected" below), without a current approval: the `ci-change-approved` label and a record of this head's protected content written after it |
 | `CI_DEFINITION_BEHIND` | `main` changed one of those files after the branch point; the integrator merges `main` when it lands the pull request; the author merges it only for a real conflict in content that is not generated, or when asked (`AGENTS.md` section 10). No label waives it |
 | `CI_CONTEXT_COLLISION` | another workflow names `Trusted CI verdict`, or a check run uses that name |
 | `FOREIGN_PRODUCER` | a check run or status under an intended context is not from the intended workflow path and event at this head |

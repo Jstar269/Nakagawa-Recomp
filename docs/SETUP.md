@@ -2535,12 +2535,11 @@ installs that script into a user `Scripts/` directory that is frequently absent 
 Windows, so the bare form fails with "command not found" immediately after a successful install.
 The module form works regardless of `PATH`.
 
-These hooks install their own pinned Ruff and Betterleaks environments. The
-Betterleaks hook runs at the commit stage in directory mode over the staged files, which works the
-same on Windows and Linux; it is not a pre-push hook, because pre-commit passes no file names at
-that stage and directory mode would then scan the whole working tree, including the private input
-directories (the pushed history is scanned in hosted CI); its upstream git mode sets `GIT_CONFIG_GLOBAL=NUL`,
-which Git for Windows rejects, so that mode scanned nothing on Windows. C formatting is defined by
+These hooks install their own pinned Ruff and Betterleaks environments. Betterleaks
+uses Go 1.26 or newer to build. At the commit stage, the hook scans the staged
+files in filesystem mode with the repository config, redaction enabled,
+provider validation and analysis disabled, and inline allow markers ignored.
+Hosted CI also scans reachable history. C formatting is defined by
 `.clang-format` but is not currently an automatic pre-commit hook. Mypy 2.4.1 is a shared check for
 the issue #1391 import/VFPU scope. Before this work, the full `tools/` scan used
 `python -m mypy --no-incremental --no-error-summary --no-pretty --python-version 3.15 --platform linux --explicit-package-bases tools`
