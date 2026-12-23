@@ -1015,6 +1015,12 @@ void ace_set_ssaa_effective(int factor, const char *reason) {
         s_ssaa_limited = factor;
         snprintf(s_ssaa_why, sizeof(s_ssaa_why), "%s", reason ? reason : "");
         fprintf(stderr, "ACE_MODE: ssaa %d (asked for %d: %s)\n", factor, s_req.ssaa, s_ssaa_why);
+    } else if (s_ssaa_limited && !s_unavailable[ACE_FEATURE_SSAA][0]) {
+        /* A later render scale (gegpu_set_render_scale) has room for what the line asked. */
+        s_eff.ssaa = s_req.ssaa;
+        s_ssaa_limited = 0;
+        s_ssaa_why[0] = '\0';
+        fprintf(stderr, "ACE_MODE: ssaa %d (as asked, at this render scale)\n", s_req.ssaa);
     }
 }
 

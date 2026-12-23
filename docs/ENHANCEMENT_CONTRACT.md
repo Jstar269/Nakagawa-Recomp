@@ -1432,7 +1432,8 @@ its FONTS card, [`docs/SETUP.md`](SETUP.md#verification-and-player-status)), at 
 member that is not a disc ID is skipped.
 
 A title's `mode` is `library`, `authentic`, `enhanced` or `ace`; a part it does not name follows the library; its
-`"logic_60": "off"` turns Ace's 60 FPS game logic off. After the first successful play with an available Ace package,
+`"logic_60": "off"` turns Ace's 60 FPS game logic off, and its `"render_scale"` (1 to 4) is the scale its Enhanced and
+Ace sessions draw at in place of the library's (section 10.25; any other value follows the library). After the first successful play with an available Ace package,
 `"ace_offer": "pending"` keeps the offer until the game's page can show it. The value then changes to
 `"shown"`. A title that follows the library everywhere and has no offer record needs no entry.
 Reading never makes a choice more permissive: in an `"enhanced"` block, a part it does not name or a word this build
@@ -2951,6 +2952,55 @@ or off: it is a host-window fact, and it changes no guest byte, no capture and n
   scales, alone and beside Ace Mode's chips, and draws it on a Vulkan device, where every pixel outside the chip
   stays the frame's. `gpu-capture-selftest` presents through a UI pass that paints the whole swapchain image and
   checks that the capture is the guest's frame, byte for byte the capture of a present without the pass.
+
+### 10.25. Changing the Render Scale While a Game Runs
+
+The render scale is fixed when the Vulkan renderer starts (`SR_GPU_SCALE`, `SR_RESOLUTION_SCALE`). An Enhanced or Ace
+run can change it from the pause menu, **Settings > Render scale** (1x to 4x, #3391), without a relaunch. A run in
+which nobody touches the row is byte for byte the run it was: nothing is made, copied or printed for it. An Authentic
+run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in `src/rt/gpu_sdl3vk/ge_gpu.c`).
+
+- **What the guest sees.** What it sees in any run at the scale in force (section 10.3): above 1x a present commits
+  the top-left device pixel of each guest pixel. The change itself writes no guest memory. A surface the GPU drew and
+  the game has not read yet is carried across, and a read after the change gives the bytes a read before it would
+  have. Guest logic, the generated code, the package key and the guest timing model are unchanged; the game is paused
+  while it happens.
+- **How it is done.** Everything queued finishes first. Then every object whose size follows the scale is made new
+  beside the one in use: the render targets and depth buffers with their host twins, Fill's wing canvases, the
+  snapshot images, the staging and readback buffers and, on the interlock path, the shader-depth buffer. Each
+  surface's pixels are copied into its new image, and only then are the two sets exchanged and the old one freed.
+  Textures, pipelines and samplers do not depend on the scale and stay.
+- **The picture carried over.** A device pixel of the new image takes the pixel of the old one at the same place in its
+  guest pixel, rounded down, and the top-left one is always kept exactly. No pixels are mixed, so a 16-bit target's
+  colours stay on its lattice and its stencil stays a stencil. Going up, a surface a game drew once and keeps (a
+  reflection, a menu's background) stays as coarse as it was drawn until the game draws it again. A host twin starts
+  again from the authentic image, so full 32-bit colour also returns with the next draw.
+- **Refusals.** A change that cannot be made leaves the old scale in force with every object as it was. The row then
+  says `Not changed: <reason>.` and the log `gegpu: render scale stays <n>x (<reason>)`. For a moment both sets are in
+  GPU memory, so a card close to full can refuse a change that a relaunch at that scale would take.
+- **The run's other parts.** 32-bit depth, the twin, texture filtering, texture scaling and the rest go on as they
+  were. Supersampling keeps the factor the launch line asked for where it fits. A run started below 3x with 4x runs at
+  2x while the scale is 3x or 4x, as the launcher would have started it (section 10.21), and at 4x again below that;
+  a scale at which not even 2x fits is refused. Sharp game text drops its rebuilt glyphs and builds them at the new
+  scale; at 1x it waits. A part the start could not give (sharp game text in a run started at 1x) stays off until the
+  next start.
+- **Kept for the game.** The runtime writes `BOOT_EVENT phase=render_scale scale=<n>` for each change that took. The
+  player stores the scale as the title's own (`"render_scale"` in its `"title_play"` entry, section 10.9), which wins
+  over the graphics preset's and the Resolution row's in that title's Enhanced and Ace launches. Picking the library's
+  own scale removes it, and the game follows the library again. The game's page shows and changes it: **Render scale**,
+  on its Enhanced options' Picture tab. The Android app does not read the event yet: there the choice lasts until the
+  game closes, and the row does not say it is saved.
+- **Stamps.** `gegpu: render scale <a>x -> <b>x (<w>x<h> internal) in <t> ms`, and `ACE_MODE: ssaa <f> (...)` when
+  supersampling's factor moves.
+- **Tests.** `gpu-coherence-selftest`'s `live-scale` changes the scale before each frame of one run, through 1x to 4x
+  and back, and compares it with fixed-scale runs of their own process: the guest memory of both drawn buffers and
+  every device pixel shown are equal in each frame. The scene keeps a texture target and a depth buffer it draws only
+  once and a CPU write not yet applied. Each change must leave guest VRAM as it was, a read after a change must give
+  the pixels drawn before it, Fill's picture must keep its wings, and a change made to fail at each of its steps must
+  be refused with the old images in place. It runs on both destination-read paths, with supersampling, with the
+  full-colour twin and `depth=32`, and twice under the Vulkan validation layer. `gpu-glyph-selftest` checks the glyphs
+  after each change, `nk-ui-overlay-screens-selftest` the row, and the player's `test_play_mode_render_scale` what is
+  kept. No title has been run with it, and only lavapipe has run it.
 
 ## 11. Guest-Visible Items
 

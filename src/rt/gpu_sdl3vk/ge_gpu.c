@@ -112,7 +112,8 @@
  *    (readback(upload(x)) == x by construction); higher scales trade that for
  *    resolution, like any upscaler: a readback returns the PSP's value where the device
  *    image holds it (a nearest-filtered 1:1 sprite, hook_sprite) and the top-left device
- *    sample elsewhere (ENHANCEMENT_CONTRACT.md, section 10.3).
+ *    sample elsewhere (ENHANCEMENT_CONTRACT.md, section 10.3). An Enhanced or Ace run can
+ *    change the scale while the game is paused (gegpu_set_render_scale, #3391).
  *  - Host twin (32-bit colour, #2050; the launch line's twin=on, with SR_GPU_TWIN_COLOR
  *    as the developer override): every target and depth surface gets a second,
  *    host-only image. The authentic chain (the images guest VRAM is read from and committed
@@ -169,8 +170,8 @@
 #define DRAW_W 480          /* visible display width (presentation crop only) */
 #define MOVIE_COVER_WORDS ((DRAW_W + 63) / 64)
 #define MOVIE_HALF_PIXELS (DRAW_W * FB_H / 2)
-#define MAX_SCALE 4
-static int s_scale = 1;     /* integer render scale (SR_GPU_SCALE), 1..MAX_SCALE */
+#define MAX_SCALE GEGPU_RENDER_SCALE_MAX
+static int s_scale = 1;     /* integer render scale (SR_GPU_SCALE), 1..MAX_SCALE; only gegpu_set_render_scale changes it */
 #define SCL_W ((uint32_t)(FB_W * s_scale))   /* device-pixel canvas */
 #define SCL_H ((uint32_t)(FB_H * s_scale))
 /* The host twin's scale (#2050): the user's render scale, which the authentic chain keeps too
@@ -183,6 +184,7 @@ static int s_tscale = 1;
  * chain keeps s_scale, so guest VRAM, every readback and every GE decision are those of a run
  * without it. 1 is off. */
 static int s_ssaa = 1;
+static int s_ssaa4_kept = 0;   /* the run started with 4x at a render scale of 3x or 4x (gegpu_set_render_scale) */
 #define TSCL_W ((uint32_t)(FB_W * s_tscale))
 #define TSCL_H ((uint32_t)(FB_H * s_tscale))
 #define MAX_VERTS  131072
@@ -709,6 +711,7 @@ static int s_tex_bound_scale = 1;          /* factor of the set tex_get last ret
 static TexEnt *s_tex_cur;                  /* the cache entry tex_bind_set last handled (glyph_apply checks its set) */
 static int s_glyphs = 0;                   /* sharp game text is on and the render scale is above 1 (#2110) */
 static int s_glyphs_asked = 0;             /* glyphs=on was on this Ace run's line: the exit lines print */
+static int s_glyphs_made = 0;              /* init made its room: a render scale change may turn s_glyphs back on */
 static VkDescriptorSet s_tex_plain_set;    /* with a copy returned: the entry's unscaled set */
 /* A draw that maps one texel to one pixel binds the unscaled texture even when a copy is ready:
  * xBRZ adds no detail at that size, and a copy of an atlas (a font page) carries neighbouring
@@ -2738,6 +2741,16 @@ static VkPipeline pipe_get_rmw(const PipeKey *k, int zshader) {
 
 /* ---- descriptors ------------------------------------------------------------------------ */
 
+/* Point a set's one binding at `view` through `smp`. Nothing the GPU has yet to run names the set. */
+static void descriptor_point(VkDescriptorSet set, VkImageView view, VkSampler smp) {
+    VkDescriptorImageInfo dii = { smp, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkWriteDescriptorSet wr = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+    wr.dstSet = set; wr.dstBinding = 0; wr.descriptorCount = 1;
+    wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    wr.pImageInfo = &dii;
+    vkUpdateDescriptorSets(s_dev, 1, &wr, 0, NULL);
+}
+
 /* Every set carries two bindings: 0 = the texture this set is for, 1 = the shared
  * destination-snapshot image (shader blending reads it; refreshed before such draws).
  * s_snap_view is created before the first make_descriptor call in gegpu_init. */
@@ -2752,13 +2765,8 @@ static VkDescriptorSet make_descriptor(VkImageView view, VkSampler smp, VkDescri
         if (alloc_result == VK_SUCCESS) s_cpu_profile_stats.descriptor_allocations++;
     }
     if (alloc_result != VK_SUCCESS) return VK_NULL_HANDLE;
-    VkDescriptorImageInfo dii = { smp, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-    VkWriteDescriptorSet wr = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-    wr.dstSet = set; wr.dstBinding = 0; wr.descriptorCount = 1;
-    wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    wr.pImageInfo = &dii;
     uint64_t update_started = cpu_profile_now();
-    vkUpdateDescriptorSets(s_dev, 1, &wr, 0, NULL);
+    descriptor_point(set, view, smp);
     if (s_cpu_profile) {
         cpu_profile_add(GEGPU_CPU_DESCRIPTOR_UPDATE, update_started);
         s_cpu_profile_stats.descriptor_updates += 1;
@@ -2772,22 +2780,12 @@ static VkDescriptorSet make_dst_descriptor(VkImageView view, VkDescriptorPool po
     dai.descriptorPool = pool; dai.descriptorSetCount = 1; dai.pSetLayouts = &s_dst_dlayout;
     VkDescriptorSet set = VK_NULL_HANDLE;
     if (vkAllocateDescriptorSets(s_dev, &dai, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
-    VkDescriptorImageInfo dii = { s_smp[0], view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-    VkWriteDescriptorSet wr = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-    wr.dstSet = set; wr.dstBinding = 0; wr.descriptorCount = 1;
-    wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    wr.pImageInfo = &dii;
-    vkUpdateDescriptorSets(s_dev, 1, &wr, 0, NULL);
+    descriptor_point(set, view, s_smp[0]);
     return set;
 }
 
-/* A target's RMW set 2 (#2109): its own image as a storage image in GENERAL, and the shared
- * shader-depth buffer s_rmw_zbuf. */
-static VkDescriptorSet make_rmw_descriptor(VkImageView view) {
-    VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-    dai.descriptorPool = s_dpool_rmw; dai.descriptorSetCount = 1; dai.pSetLayouts = &s_rmw_dlayout;
-    VkDescriptorSet set = VK_NULL_HANDLE;
-    if (vkAllocateDescriptorSets(s_dev, &dai, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
+/* Point a target's RMW set at its image `view` and at the shader-depth buffer s_rmw_zbuf. */
+static void rmw_descriptor_point(VkDescriptorSet set, VkImageView view) {
     VkDescriptorImageInfo dii = { VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL };
     VkDescriptorBufferInfo dbi = { s_rmw_zbuf, 0, VK_WHOLE_SIZE };
     VkWriteDescriptorSet wr[2] = { { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET },
@@ -2799,6 +2797,16 @@ static VkDescriptorSet make_rmw_descriptor(VkImageView view) {
     wr[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     wr[1].pBufferInfo = &dbi;
     vkUpdateDescriptorSets(s_dev, 2, wr, 0, NULL);
+}
+
+/* A target's RMW set 2 (#2109): its own image as a storage image in GENERAL, and the shared
+ * shader-depth buffer s_rmw_zbuf. */
+static VkDescriptorSet make_rmw_descriptor(VkImageView view) {
+    VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    dai.descriptorPool = s_dpool_rmw; dai.descriptorSetCount = 1; dai.pSetLayouts = &s_rmw_dlayout;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    if (vkAllocateDescriptorSets(s_dev, &dai, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
+    rmw_descriptor_point(set, view);
     return set;
 }
 
@@ -11416,6 +11424,441 @@ static uint64_t device_local_heap(void) {
  * textures, the authentic chain and the presenter). */
 static uint64_t ssaa_budget(void) { return device_local_heap() / 2u; }
 
+/* The largest factor of `want` whose twin fits this device at render scale `scale` (ssaa_choose):
+ * the smallest of the image, framebuffer and viewport limits bounds each side, as the twin is all
+ * three, and half the device's memory bounds the bytes. */
+static int ssaa_fit(int want, int scale, char *why, size_t cap) {
+    VkPhysicalDeviceProperties props;
+    vkGetPhysicalDeviceProperties(s_pdev, &props);
+    uint64_t budget = ssaa_budget();
+    uint32_t max_dim = props.limits.maxImageDimension2D;
+    const uint32_t lims[4] = { props.limits.maxFramebufferWidth, props.limits.maxFramebufferHeight,
+                               props.limits.maxViewportDimensions[0], props.limits.maxViewportDimensions[1] };
+    for (int i = 0; i < 4; i++)
+        if (lims[i] < max_dim) max_dim = lims[i];
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    if (s_ssaa_test_budget) budget = s_ssaa_test_budget;
+    if (s_ssaa_test_dim) max_dim = s_ssaa_test_dim;
+#endif
+    return ssaa_choose(want, scale, max_dim, budget, DEPTH_BPP, why, cap);   /* D16, D32: depth=32 */
+}
+
+/* ---- the render scale, changed while the game runs (#3391) -------------------------------------
+ * gegpu_set_render_scale, called while the guest is stopped (the pause menu). ENHANCEMENT_CONTRACT.md
+ * 10.25 is its contract. Every object whose size follows the render scale is in one ScaleSet. The
+ * order is: record and finish everything queued; make a whole new set beside the one in use; copy
+ * each surface's pixels into it; and only then exchange the two and free the old one. Whatever can
+ * fail comes before the exchange, so a refusal leaves the renderer exactly as it was, at the old
+ * scale, and after the exchange nothing is left that can fail.
+ *
+ * The targets keep their slots, keys, generations, drawn boxes and held CPU writes, and their
+ * descriptor sets: those are pointed at the new views, so no pool needs room for two of each. The
+ * copy (scale_resample) keeps the top-left device pixel of every guest pixel, the one guest memory
+ * reads, so the guest reads the same bytes after a change as before it, and nothing is written to
+ * guest memory for the change. Textures, pipelines and samplers do not depend on the scale. */
+typedef struct { VkImage img; VkDeviceMemory mem; VkImageView view; VkImageLayout layout; } ScaleImage;
+typedef struct { VkBuffer buf; VkDeviceMemory mem; void *map; } ScaleBuffer;
+typedef struct {
+    int scale, tscale, ssaa;
+    ScaleImage color[MAX_TGT + MAX_WING], depth[MAX_DEP + MAX_WING];   /* the wing canvases' last */
+    ScaleImage tcolor[MAX_TGT], resolve[MAX_TGT], tdepth[MAX_DEP];     /* the host twin's */
+    ScaleImage snap, tsnap, ssmid;
+    ScaleBuffer xfer, readback[READBACK_FRAMES], zbuf;
+    VkFramebuffer wing_fb[MAX_WING];
+    GpuVert *tvcpu;
+} ScaleSet;
+
+#ifdef SR_GPU_COHERENCE_SELFTEST
+/* live-scale's refusal cells: the Nth step of a change that can fail fails (0: none), and how many
+ * such steps the last change had. */
+static int s_selftest_rescale_fail = 0, s_selftest_rescale_steps = 0;
+static int rescale_step(void) {
+    s_selftest_rescale_steps++;
+    return !(s_selftest_rescale_fail && s_selftest_rescale_steps == s_selftest_rescale_fail);
+}
+#else
+static int rescale_step(void) { return 1; }
+#endif
+
+/* An image as `like` is used, `w` x `h`. `aspect` 0: no view. */
+static int scale_image_make(ScaleImage *o, uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage,
+                            VkImageAspectFlags aspect) {
+    ImageFail fail;
+    o->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (!rescale_step() || !make_image_quiet(w, h, 1u, fmt, usage, &o->img, &o->mem, &fail)) return 0;
+    if (!aspect) return 1;
+    if (!rescale_step() || !make_view(o->img, fmt, aspect, &o->view)) { o->view = VK_NULL_HANDLE; return 0; }
+    return 1;
+}
+
+static void scale_image_free(ScaleImage *o) {
+    if (o->view) vkDestroyImageView(s_dev, o->view, NULL);
+    if (o->img) vkDestroyImage(s_dev, o->img, NULL);
+    if (o->mem) vkFreeMemory(s_dev, o->mem, NULL);
+    memset(o, 0, sizeof *o);
+}
+
+static void scale_buffer_free(ScaleBuffer *b) {
+    if (b->map) vkUnmapMemory(s_dev, b->mem);
+    if (b->buf) vkDestroyBuffer(s_dev, b->buf, NULL);
+    if (b->mem) vkFreeMemory(s_dev, b->mem, NULL);
+    memset(b, 0, sizeof *b);
+}
+
+/* Free a set nothing uses: a new one that could not be finished, or the old one after the exchange. */
+static void scale_set_free(ScaleSet *n) {
+    for (int i = 0; i < MAX_WING; i++)
+        if (n->wing_fb[i]) vkDestroyFramebuffer(s_dev, n->wing_fb[i], NULL);
+    for (int i = 0; i < MAX_TGT + MAX_WING; i++) scale_image_free(&n->color[i]);
+    for (int i = 0; i < MAX_DEP + MAX_WING; i++) scale_image_free(&n->depth[i]);
+    for (int i = 0; i < MAX_TGT; i++) { scale_image_free(&n->tcolor[i]); scale_image_free(&n->resolve[i]); }
+    for (int i = 0; i < MAX_DEP; i++) scale_image_free(&n->tdepth[i]);
+    scale_image_free(&n->snap);
+    scale_image_free(&n->tsnap);
+    scale_image_free(&n->ssmid);
+    scale_buffer_free(&n->xfer);
+    scale_buffer_free(&n->zbuf);
+    for (int i = 0; i < READBACK_FRAMES; i++) scale_buffer_free(&n->readback[i]);
+    free(n->tvcpu);
+    memset(n, 0, sizeof *n);
+}
+
+/* s_rmw_zbuf: the depth of the larger of the image's and the twin's canvases, 2 bytes a pixel, in
+ * device memory (only the GPU reads and writes it). A failure leaves no handle behind. */
+static int rmw_zbuf_make(int scale, VkBuffer *buf, VkDeviceMemory *mem, VkDeviceSize *size) {
+    *size = (VkDeviceSize)FB_W * (uint32_t)scale * FB_H * (uint32_t)scale * 2u;
+    VkBufferCreateInfo zbci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    zbci.size = *size;
+    zbci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                 VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VKC(vkCreateBuffer(s_dev, &zbci, NULL, buf));
+    VkMemoryRequirements zmr; vkGetBufferMemoryRequirements(s_dev, *buf, &zmr);
+    VkMemoryAllocateInfo zmai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    zmai.allocationSize = zmr.size;
+    zmai.memoryTypeIndex = find_mem(zmr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    VkResult vr = vkAllocateMemory(s_dev, &zmai, NULL, mem);
+    const int allocated = vr == VK_SUCCESS;
+    if (allocated) vr = vkBindBufferMemory(s_dev, *buf, *mem, 0);
+    if (vr == VK_SUCCESS) return 1;
+    fprintf(stderr, "gegpu: the shader-depth buffer's memory could not be allocated or bound: %d\n", (int)vr);
+    if (allocated) vkFreeMemory(s_dev, *mem, NULL);
+    vkDestroyBuffer(s_dev, *buf, NULL);
+    *buf = VK_NULL_HANDLE;
+    *mem = VK_NULL_HANDLE;
+    return 0;
+}
+
+/* The staging buffer holds one whole colour image at the render scale, and at least 1 MiB. */
+static VkDeviceSize xfer_buffer_bytes(int scale) {
+    const VkDeviceSize bytes = (VkDeviceSize)FB_W * (uint32_t)scale * FB_H * (uint32_t)scale * 4u;
+    return bytes < (1u << 20) ? (VkDeviceSize)(1u << 20) : bytes;
+}
+
+/* Every object of `n` for its scales, one beside each object in use (0, `n` part made, when one
+ * could not be made). The usages are the ones the code that first makes each object gives it. */
+static int scale_set_make(ScaleSet *n) {
+    const uint32_t w = (uint32_t)(FB_W * n->scale), h = (uint32_t)(FB_H * n->scale);
+    const uint32_t tw = (uint32_t)(FB_W * n->tscale), th = (uint32_t)(FB_H * n->tscale);
+    const VkFormat rgba = VK_FORMAT_R8G8B8A8_UNORM;
+    const VkImageAspectFlags ca = VK_IMAGE_ASPECT_COLOR_BIT, za = VK_IMAGE_ASPECT_DEPTH_BIT;
+    const VkImageUsageFlags xfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    const VkImageUsageFlags cu = xfer | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    const VkImageUsageFlags zu = xfer | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    const VkImageUsageFlags su = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    for (int i = 0; i < MAX_TGT; i++) {
+        const Target *t = &s_tgts[i];
+        if (!t->used) continue;
+        if (!scale_image_make(&n->color[i], w, h, rgba,
+                              cu | (s_dst_interlock || SR_GPU_DSTREAD_MUTANT == 4 ? VK_IMAGE_USAGE_STORAGE_BIT : 0u),
+                              ca)) return 0;
+        if (!t->timg) continue;
+        if (!scale_image_make(&n->tcolor[i], tw, th, rgba, cu | (t->rmw_set ? VK_IMAGE_USAGE_STORAGE_BIT : 0u), ca))
+            return 0;
+        if (n->ssaa > 1 && !scale_image_make(&n->resolve[i], w, h, rgba, xfer | VK_IMAGE_USAGE_SAMPLED_BIT, 0u))
+            return 0;
+    }
+    for (int i = 0; i < MAX_DEP; i++) {
+        const DepthEnt *d = &s_deps[i];
+        if (!d->used) continue;
+        if (!scale_image_make(&n->depth[i], w, h, s_depth_fmt, zu, za)) return 0;
+        if (d->timg && !scale_image_make(&n->tdepth[i], tw, th, s_depth_fmt, zu, za)) return 0;
+    }
+    for (int i = 0; i < MAX_WING; i++) {
+        if (!s_wings[i].used) continue;
+        ScaleImage *c = &n->color[MAX_TGT + i], *z = &n->depth[MAX_DEP + i];
+        if (!scale_image_make(c, w, h, rgba, cu, ca) || !scale_image_make(z, w, h, s_depth_fmt, zu, za)) return 0;
+        VkImageView views[2] = { c->view, z->view };
+        VkFramebufferCreateInfo fbc = { .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+        fbc.renderPass = s_rp; fbc.attachmentCount = 2; fbc.pAttachments = views;
+        fbc.width = w; fbc.height = h; fbc.layers = 1;
+        if (!rescale_step()) return 0;
+        VKC(vkCreateFramebuffer(s_dev, &fbc, NULL, &n->wing_fb[i]));
+    }
+    if (!scale_image_make(&n->snap, w, h, rgba, su, ca)) return 0;
+    if (s_twin) {
+        if (!scale_image_make(&n->tsnap, tw, th, rgba, su, ca)) return 0;
+        if (n->ssaa == 4 && !scale_image_make(&n->ssmid, tw / 2u, th / 2u, rgba, xfer, 0u)) return 0;
+        /* Supersampling at render scale 1: the twin draws from its own vertices (s_tvcpu). */
+        if (n->ssaa > 1 && n->scale == 1 &&
+            (!rescale_step() || !(n->tvcpu = (GpuVert *)malloc((size_t)MAX_VERTS * sizeof(GpuVert))))) return 0;
+    }
+    if (!rescale_step() ||
+        !make_buffer(xfer_buffer_bytes(n->scale), VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                     &n->xfer.buf, &n->xfer.mem, &n->xfer.map)) return 0;
+    const VkDeviceSize rb = (VkDeviceSize)w * (s_readback_full ? h : FB_H) * 4u;   /* readback_bytes(4) */
+    for (int i = 0; i < READBACK_FRAMES; i++)
+        if (!rescale_step() || !make_buffer(rb, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &n->readback[i].buf,
+                                            &n->readback[i].mem, &n->readback[i].map)) return 0;
+    if (s_dst_interlock) {
+        VkDeviceSize size;
+        if (!rescale_step() || !rmw_zbuf_make(n->tscale, &n->zbuf.buf, &n->zbuf.mem, &size)) return 0;
+    }
+    return 1;
+}
+
+/* A device image at scale `a` as one at scale `b`, `bpp` 2 or 4 bytes a pixel: pixel (i, j) of a
+ * guest pixel's b x b cell takes pixel (i * a / b, j * a / b) of its a x a cell. Pixel (0, 0), the one
+ * guest memory keeps, stays exactly itself, a whole-number enlargement replicates, and a reduction
+ * drops pixels without mixing any, so a 16-bit target's colours stay on its lattice and its alpha
+ * stays a stencil value. Each row is built in cached memory, never read back from `dst`. */
+static void scale_resample(const void *src, int a, void *dst, int b, uint32_t bpp) {
+    static uint32_t col[FB_W * MAX_SCALE], row[FB_W * MAX_SCALE];
+    const uint32_t ua = (uint32_t)a, ub = (uint32_t)b, sw = FB_W * ua, dw = FB_W * ub;
+    for (uint32_t x = 0; x < dw; x++) col[x] = x / ub * ua + x % ub * ua / ub;
+    for (uint32_t y = 0; y < FB_H * ub; y++) {
+        const uint8_t *from = (const uint8_t *)src + (size_t)(y / ub * ua + y % ub * ua / ub) * sw * bpp;
+        if (bpp == 4u) {
+            const uint32_t *s = (const uint32_t *)from;
+            for (uint32_t x = 0; x < dw; x++) row[x] = s[col[x]];
+        } else {
+            const uint16_t *s = (const uint16_t *)from;
+            uint16_t *r = (uint16_t *)row;
+            for (uint32_t x = 0; x < dw; x++) r[x] = s[col[x]];
+        }
+        memcpy((uint8_t *)dst + (size_t)y * dw * bpp, row, (size_t)dw * bpp);
+    }
+}
+
+/* Copy one surface's pixels from the image in use (`img`, whose tracked layout follows) into its new
+ * one, which ends in `rest`. An image nothing was ever written to has none to copy. */
+static int scale_copy(const ScaleSet *n, VkImage img, VkImageLayout *layout, ScaleImage *to, VkImageAspectFlags aspect,
+                      uint32_t bpp, VkImageLayout rest) {
+    if (*layout == VK_IMAGE_LAYOUT_UNDEFINED) return 1;
+    VkBufferImageCopy c = {0};
+    c.imageSubresource.aspectMask = aspect;
+    c.imageSubresource.layerCount = 1;
+    c.imageExtent.width = SCL_W; c.imageExtent.height = SCL_H; c.imageExtent.depth = 1;
+    if (!rescale_step() || !cmd_begin()) return 0;
+    to_layout(s_cmd, img, aspect, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    vkCmdCopyImageToBuffer(s_cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s_xfer, 1, &c);
+    to_layout(s_cmd, img, aspect, layout, rest);
+    if (!cmd_submit_wait(SR_PERF_GE_TARGET_READBACK_TRANSITION)) return 0;
+    scale_resample(s_xfer_map, s_scale, n->xfer.map, n->scale, bpp);
+    c.imageExtent.width = (uint32_t)(FB_W * n->scale);
+    c.imageExtent.height = (uint32_t)(FB_H * n->scale);
+    if (!rescale_step() || !cmd_begin()) return 0;
+    to_layout(s_cmd, to->img, aspect, &to->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdCopyBufferToImage(s_cmd, n->xfer.buf, to->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+    to_layout(s_cmd, to->img, aspect, &to->layout, rest);
+    return cmd_submit_wait(SR_PERF_GE_TARGET_UPLOAD);
+}
+
+static int scale_set_copy(ScaleSet *n) {
+    const VkImageLayout cr = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    const VkImageLayout zr = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    for (int i = 0; i < MAX_TGT + MAX_WING; i++) {
+        Target *t = i < MAX_TGT ? &s_tgts[i] : &s_wings[i - MAX_TGT].t;
+        if (t->used && (t->gpu_valid || i >= MAX_TGT) &&
+            !scale_copy(n, t->img, &t->layout, &n->color[i], VK_IMAGE_ASPECT_COLOR_BIT, 4u, cr)) return 0;
+    }
+    for (int i = 0; i < MAX_DEP + MAX_WING; i++) {
+        DepthEnt *d = i < MAX_DEP ? &s_deps[i] : &s_wings[i - MAX_DEP].dep;
+        if (d->used && !scale_copy(n, d->img, &d->layout, &n->depth[i], VK_IMAGE_ASPECT_DEPTH_BIT, DEPTH_BPP, zr))
+            return 0;
+    }
+    /* The snapshots start in the layout their sets name, as at init. */
+    if (!rescale_step() || !cmd_begin()) return 0;
+    to_layout(s_cmd, n->snap.img, VK_IMAGE_ASPECT_COLOR_BIT, &n->snap.layout, cr);
+    if (n->tsnap.img) to_layout(s_cmd, n->tsnap.img, VK_IMAGE_ASPECT_COLOR_BIT, &n->tsnap.layout, cr);
+    return cmd_submit_wait(SR_PERF_GE_INIT);
+}
+
+#define SCALE_SWAP(type, a, b) do { type swap_ = (a); (a) = (b); (b) = swap_; } while (0)
+#define SCALE_SWAP_IMAGE(o, image, memory, vw, lay) do { SCALE_SWAP(VkImage, (o).img, image); \
+    SCALE_SWAP(VkDeviceMemory, (o).mem, memory); SCALE_SWAP(VkImageView, (o).view, vw); \
+    SCALE_SWAP(VkImageLayout, (o).layout, lay); } while (0)
+
+/* Exchange the renderer's objects for `n`'s, which then holds the old ones, and point the
+ * descriptor sets at the new views. The device is idle, and nothing here can fail. The targets'
+ * framebuffers go: target_acquire makes them again for the next draw, as after a depth buffer's
+ * eviction (depth_slot_free). */
+static void scale_set_exchange(ScaleSet *n) {
+    VkImageView no_view = VK_NULL_HANDLE;   /* resolve and halving images have none */
+    SCALE_SWAP(int, s_scale, n->scale);
+    SCALE_SWAP(int, s_tscale, n->tscale);
+    SCALE_SWAP(int, s_ssaa, n->ssaa);
+    SCALE_SWAP(GpuVert *, s_tvcpu, n->tvcpu);
+    SCALE_SWAP(VkBuffer, s_xfer, n->xfer.buf);
+    SCALE_SWAP(VkDeviceMemory, s_xfer_m, n->xfer.mem);
+    SCALE_SWAP(void *, s_xfer_map, n->xfer.map);
+    SCALE_SWAP(VkBuffer, s_rmw_zbuf, n->zbuf.buf);
+    SCALE_SWAP(VkDeviceMemory, s_rmw_zbuf_mem, n->zbuf.mem);
+    if (s_rmw_zbuf) s_rmw_zbuf_size = (VkDeviceSize)TSCL_W * TSCL_H * 2u;
+    for (int i = 0; i < READBACK_FRAMES; i++) {
+        ReadbackSlot *r = &s_readback[i];
+        void *map = r->map;
+        SCALE_SWAP(VkBuffer, r->buf, n->readback[i].buf);
+        SCALE_SWAP(VkDeviceMemory, r->mem, n->readback[i].mem);
+        SCALE_SWAP(void *, map, n->readback[i].map);
+        r->map = (uint32_t *)map;
+    }
+    SCALE_SWAP_IMAGE(n->snap, s_snapimg, s_snapimg_mem, s_snap_view, s_snap_layout);
+    for (unsigned v = 0; v < TEX_FILTER_VARIANTS; v++) descriptor_point(s_snap_set[v], s_snap_view, s_smp[v]);
+    descriptor_point(s_dst_set, s_snap_view, s_smp[0]);
+    if (s_twin) {
+        SCALE_SWAP_IMAGE(n->tsnap, s_tsnapimg, s_tsnapimg_mem, s_tsnap_view, s_tsnap_layout);
+        for (unsigned v = 0; v < TEX_FILTER_VARIANTS; v++) descriptor_point(s_tsnap_set[v], s_tsnap_view, s_smp[v]);
+        descriptor_point(s_tdst_set, s_tsnap_view, s_smp[0]);
+        SCALE_SWAP_IMAGE(n->ssmid, s_ssmid, s_ssmid_mem, no_view, s_ssmid_layout);
+    }
+    for (int i = 0; i < MAX_DEP; i++) {
+        DepthEnt *d = &s_deps[i];
+        if (!d->used) continue;
+        SCALE_SWAP_IMAGE(n->depth[i], d->img, d->mem, d->view, d->layout);
+        if (d->timg) SCALE_SWAP_IMAGE(n->tdepth[i], d->timg, d->tmem, d->tview, d->tlayout);
+    }
+    for (int i = 0; i < MAX_TGT; i++) {
+        Target *t = &s_tgts[i];
+        if (!t->used) continue;
+        if (t->fb) vkDestroyFramebuffer(s_dev, t->fb, NULL);
+        if (t->tfb) vkDestroyFramebuffer(s_dev, t->tfb, NULL);
+        if (t->fb_rmw) vkDestroyFramebuffer(s_dev, t->fb_rmw, NULL);
+        if (t->tfb_rmw) vkDestroyFramebuffer(s_dev, t->tfb_rmw, NULL);
+        t->fb = t->tfb = t->fb_rmw = t->tfb_rmw = VK_NULL_HANDLE;
+        t->tshow = 0;
+        SCALE_SWAP_IMAGE(n->color[i], t->img, t->mem, t->view, t->layout);
+        for (unsigned v = 0; v < TEX_FILTER_VARIANTS; v++) descriptor_point(t->set[v], t->view, s_smp[v]);
+        if (t->rmw_set) rmw_descriptor_point(t->rmw_set, t->view);
+        if (!t->timg) continue;
+        SCALE_SWAP_IMAGE(n->tcolor[i], t->timg, t->tmem, t->tview, t->tlayout);
+        SCALE_SWAP_IMAGE(n->resolve[i], t->rimg, t->rmem, no_view, t->rlayout);
+        for (unsigned v = 0; v < TEX_FILTER_VARIANTS; v++) descriptor_point(t->tset[v], t->tview, s_smp[v]);
+        if (t->trmw_set) rmw_descriptor_point(t->trmw_set, t->tview);
+    }
+    for (int i = 0; i < MAX_WING; i++) {
+        WingEnt *w = &s_wings[i];
+        if (!w->used) continue;
+        SCALE_SWAP_IMAGE(n->color[MAX_TGT + i], w->t.img, w->t.mem, w->t.view, w->t.layout);
+        SCALE_SWAP_IMAGE(n->depth[MAX_DEP + i], w->dep.img, w->dep.mem, w->dep.view, w->dep.layout);
+        SCALE_SWAP(VkFramebuffer, w->t.fb, n->wing_fb[i]);
+    }
+}
+#undef SCALE_SWAP_IMAGE
+#undef SCALE_SWAP
+
+/* Nothing recorded, queued or in flight, and no presenter work that reads a target: what a change
+ * needs before it makes, copies or frees anything. A presentation copy still in flight commits to
+ * guest memory, as the next present's poll would have it. */
+static int scale_quiesce(void) {
+    if (!submit_pending()) return 0;
+    for (int i = 0; i < READBACK_FRAMES; i++)
+        if (readback_finish(&s_readback[i], 1, 1) < 0) return 0;
+    if (!cmd_drain(GEGPU_BOUNDARY_LIFETIME)) return 0;
+    for (int i = 0; i < MAX_TGT; i++) {
+        const Target *t = &s_tgts[i];
+        if (t->used && (!sdl3vk_wait_image((void *)t->img) || !sdl3vk_wait_image((void *)t->timg) ||
+                        !sdl3vk_wait_image((void *)t->rimg))) return 0;
+    }
+    if (!sdl3vk_wait_image((void *)s_wide_img)) return 0;
+    if (vkDeviceWaitIdle(s_dev) != VK_SUCCESS) return 0;
+    /* A depth slot whose images an earlier failed drain left (depth_slot_free). */
+    for (int i = 0; i < MAX_DEP; i++)
+        if (!s_deps[i].used && (s_deps[i].img || s_deps[i].timg) && !depth_slot_free(&s_deps[i])) return 0;
+    return 1;
+}
+
+int gegpu_render_scale_row(void) { return s_ready && g_ace_on ? s_scale : 0; }
+
+static int rescale_refused(char *err, size_t cap, const char *why) {
+    if (err && cap) snprintf(err, cap, "%s", why);
+    fprintf(stderr, "gegpu: render scale stays %dx (%s)\n", s_scale, why);
+    return 0;
+}
+
+int gegpu_set_render_scale(int scale, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = '\0';
+    if (!s_ready) return rescale_refused(err, err_cap, "the Vulkan renderer is not running");
+    if (!g_ace_on) return rescale_refused(err, err_cap, "only Enhanced and Ace runs can change it");
+    if (scale < 1 || scale > MAX_SCALE) return rescale_refused(err, err_cap, "the scales are 1x to 4x");
+    if (scale == s_scale) return 1;
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    s_selftest_rescale_steps = 0;
+#endif
+    /* Supersampling keeps what the run asked for where it fits at the new scale, else the largest
+     * factor that does. 4x at 3x and 4x is what the launcher itself lowers to 2x (its
+     * PLAYER_SSAA_GUARD_SCALE) unless the run was started that way. Where not even 2x fits, the
+     * change is refused: it would turn a part of the run off for good. */
+    char why[320] = "";
+    int ssaa = 1;
+    if (s_twin && s_ssaa > 1) {
+        int want = ace_requested()->ssaa;
+        const int guarded = want == 4 && scale >= 3 && !s_ssaa4_kept;
+        if (guarded) want = 2;
+        ssaa = ssaa_fit(want, scale, why, sizeof why);
+        if (ssaa <= 1) return rescale_refused(err, err_cap, "this GPU cannot draw supersampling at that scale");
+        if (guarded && ssaa == 2) snprintf(why, sizeof why, "4x at render scale %dx takes too much GPU work", scale);
+    }
+    if (!scale_quiesce()) return rescale_refused(err, err_cap, "the GPU did not finish its work");
+    const uint64_t started = SDL_GetTicksNS();
+    static ScaleSet set;                    /* large, and only the guest's thread is here */
+    memset(&set, 0, sizeof set);
+    set.scale = scale;
+    set.ssaa = ssaa;
+    set.tscale = s_twin ? scale * ssaa : scale;
+    if (!scale_set_make(&set) || !scale_set_copy(&set)) {
+        (void)cmd_drain(GEGPU_BOUNDARY_LIFETIME);
+        (void)vkDeviceWaitIdle(s_dev);
+        scale_set_free(&set);
+        s_tmpl_ok = 0;
+        return rescale_refused(err, err_cap, "the GPU could not make the pictures for it");
+    }
+    const int from = s_scale;
+    scale_set_exchange(&set);
+    scale_set_free(&set);                   /* the old scale's */
+    /* What named the old objects or the old scale: the current target and its framebuffers, the
+     * state template (it carries the scale), and what the snapshots held. */
+    s_cur = NULL;
+    s_tmpl_ok = 0;
+    s_snap_src = NULL;
+    s_snap_srcgen = 0;
+    s_snap_tracked = 0;
+    s_tsnap_src = NULL;
+    /* Sharp game text is built at the render scale: the pages' tiles go, and draws build new ones.
+     * At 1x there is nothing to sharpen, and it waits for the next change. */
+    if (s_glyphs_made) {
+        for (int i = 0; i < s_tex_n; i++) tex_gl_free(&s_tex[i]);
+        s_glyphs = s_scale >= NK_GLYPH_MIN_FACTOR;
+    }
+    /* Each twin starts from its authentic image. A failure leaves them behind it, as a write they
+     * missed does: the next pass seeds them again. */
+    if (s_twin) {
+        for (int i = 0; i < MAX_TGT; i++) s_tgts[i].wgen++;
+        for (int i = 0; i < MAX_DEP; i++) s_deps[i].wgen++;
+        if (cmd_begin()) {
+            for (int i = 0; i < MAX_TGT; i++)
+                if (s_tgts[i].used && s_tgts[i].gpu_valid && s_tgts[i].layout != VK_IMAGE_LAYOUT_UNDEFINED)
+                    (void)twin_seed_target(&s_tgts[i], 1);
+            for (int i = 0; i < MAX_DEP; i++)
+                if (s_deps[i].used && s_deps[i].layout != VK_IMAGE_LAYOUT_UNDEFINED) (void)twin_seed_depth(&s_deps[i], 1);
+            (void)cmd_submit_wait(SR_PERF_GE_INIT);
+        }
+        if (s_ssaa > 1) ace_set_ssaa_effective(s_ssaa, why);
+    }
+    fprintf(stderr, "gegpu: render scale %dx -> %dx (%ux%u internal) in %.1f ms\n", from, s_scale, SCL_W, SCL_H,
+            (double)(SDL_GetTicksNS() - started) / 1e6);
+    return 1;
+}
+
 #ifdef SR_GPU_COHERENCE_SELFTEST
 #include "ge_gpu_selftest.inc"
 #endif
@@ -11629,24 +12072,12 @@ static int gegpu_init_parts(void) {
                                          VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
         VkFormatProperties cf;
         vkGetPhysicalDeviceFormatProperties(s_pdev, VK_FORMAT_R8G8B8A8_UNORM, &cf);
-        uint64_t budget = ssaa_budget();
-        /* The twin is an image, a framebuffer and a viewport at its scale: the smallest of their
-         * limits bounds each side. */
-        uint32_t max_dim = props.limits.maxImageDimension2D;
-        const uint32_t lims[4] = { props.limits.maxFramebufferWidth, props.limits.maxFramebufferHeight,
-                                   props.limits.maxViewportDimensions[0], props.limits.maxViewportDimensions[1] };
-        for (int i = 0; i < 4; i++)
-            if (lims[i] < max_dim) max_dim = lims[i];
-#ifdef SR_GPU_COHERENCE_SELFTEST
-        if (s_ssaa_test_budget) budget = s_ssaa_test_budget;
-        if (s_ssaa_test_dim) max_dim = s_ssaa_test_dim;
-#endif
         char why[320] = "";
         int f = 1;
         if ((cf.optimalTilingFeatures & lin) != lin)
             snprintf(why, sizeof(why), "this GPU cannot average RGBA8 images with a linear blit");
         else
-            f = ssaa_choose(want, s_scale, max_dim, budget, DEPTH_BPP, why, sizeof(why));   /* D16, D32: depth=32 */
+            f = ssaa_fit(want, s_scale, why, sizeof(why));
         ace_set_ssaa_effective(f, why);
         if (f > 1) {
             s_ssaa = f;
@@ -11657,6 +12088,7 @@ static int gegpu_init_parts(void) {
         }
     }
     s_tscale = s_scale * s_ssaa;
+    s_ssaa4_kept = s_ssaa == 4 && s_scale >= 3;
     if (twin_req) {
         const VkFormatFeatureFlags blit = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
         VkFormatProperties cf, df;
@@ -11749,9 +12181,7 @@ static int gegpu_init_parts(void) {
     }
 
     /* the transfer staging buffer must hold one full SCALED color image */
-    VkDeviceSize xfer_bytes = (VkDeviceSize)SCL_W * SCL_H * 4u;
-    if (xfer_bytes < (1u << 20)) xfer_bytes = 1u << 20;
-    if (!make_buffer(xfer_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    if (!make_buffer(xfer_buffer_bytes(s_scale), VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                      &s_xfer, &s_xfer_m, &s_xfer_map)) return 0;
     for (int i = 0; i < READBACK_FRAMES; i++) {
         ReadbackSlot *r = &s_readback[i];
@@ -11805,7 +12235,7 @@ static int gegpu_init_parts(void) {
         const NkGlyphConfig *gl = nk_glyph_init(g_ace_on, ace_effective()->glyphs);
 #endif
         s_glyphs_asked = gl->on;
-        s_glyphs = gl->on && s_scale >= NK_GLYPH_MIN_FACTOR && s_scale <= MAX_SCALE;
+        s_glyphs = s_glyphs_made = gl->on && s_scale >= NK_GLYPH_MIN_FACTOR && s_scale <= MAX_SCALE;
         if (gl->on && !s_glyphs) {
             char why[96];
             snprintf(why, sizeof why, "render scale %d leaves nothing to sharpen; it takes %d to %d", s_scale,
@@ -11879,21 +12309,7 @@ static int gegpu_init_parts(void) {
         rpci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
         rpci.maxSets = 2u * MAX_TGT; rpci.poolSizeCount = 2; rpci.pPoolSizes = rps;
         VKC(vkCreateDescriptorPool(s_dev, &rpci, NULL, &s_dpool_rmw));
-        /* s_rmw_zbuf: the depth of the larger of the image's and the twin's canvases, 2 bytes a
-         * pixel, in device memory (only the GPU reads and writes it). */
-        const uint32_t zsc = (uint32_t)(s_tscale > s_scale ? s_tscale : s_scale);
-        s_rmw_zbuf_size = (VkDeviceSize)FB_W * zsc * FB_H * zsc * 2u;
-        VkBufferCreateInfo zbci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-        zbci.size = s_rmw_zbuf_size;
-        zbci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                     VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        VKC(vkCreateBuffer(s_dev, &zbci, NULL, &s_rmw_zbuf));
-        VkMemoryRequirements zmr; vkGetBufferMemoryRequirements(s_dev, s_rmw_zbuf, &zmr);
-        VkMemoryAllocateInfo zmai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
-        zmai.allocationSize = zmr.size;
-        zmai.memoryTypeIndex = find_mem(zmr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        VKC(vkAllocateMemory(s_dev, &zmai, NULL, &s_rmw_zbuf_mem));
-        VKC(vkBindBufferMemory(s_dev, s_rmw_zbuf, s_rmw_zbuf_mem, 0));
+        if (!rmw_zbuf_make(s_tscale, &s_rmw_zbuf, &s_rmw_zbuf_mem, &s_rmw_zbuf_size)) return 0;
     }
 
     VkShaderModuleCreateInfo smc = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
@@ -12135,7 +12551,7 @@ static void gegpu_release(void) {
     tex_hm_shutdown();
     if (s_glyphs_asked) {
         glyph_report();
-        s_glyphs_asked = s_glyphs = 0;
+        s_glyphs_asked = s_glyphs = s_glyphs_made = 0;
     }
     tex_dump_shutdown();   /* its exit line; nothing else depends on it */
     tex_repl_shutdown();   /* the exit line, the pack closed; the scaled-copy machinery it used goes next */

@@ -692,6 +692,28 @@ static int gst_cell_pool(void) {
     return 1;
 }
 
+/* The render scale changed while the game runs (#3391): at each new scale the draw is the tile rebuilt at
+ * that scale, never one of the old, and at 1x nothing is rebuilt. Ends at the scale it began at. */
+static int gst_cell_live_scale(void) {
+    const int was = s_scale, order[5] = { was == 4 ? 2 : 4, 1, 3, 1, was };
+    char err[160] = "";
+    for (int i = 0; i < 5; i++) {
+        if (!gegpu_set_render_scale(order[i], err, sizeof err) || s_scale != order[i])
+            return gst_fail("live-scale", "the change to %dx was refused (%s)", order[i], err);
+        if (order[i] >= NK_GLYPH_MIN_FACTOR) {
+            if (!gst_cell_sharp()) return gst_fail("live-scale", "after the change to %dx", order[i]);
+            continue;
+        }
+        const uint64_t bound = s_cnt_gl_bound, built = s_cnt_gl_built;
+        int ok = 0;
+        (void)gst_scene_hash(&ok);
+        if (!ok || s_cnt_gl_bound != bound || s_cnt_gl_built != built)
+            return gst_fail("live-scale", "at 1x the scene %s", ok ? "drew a rebuilt glyph" : "did not draw");
+    }
+    printf("gpu glyph selftest: PASS %-12s five changes of scale, each drawing glyphs rebuilt at its own\n", "live-scale");
+    return 1;
+}
+
 int gegpu_glyph_selftest(void) {
     /* The renderer clamps the scale it was asked for; a cell that ran at another scale would prove nothing. */
     const char *asked = getenv("SR_GPU_SCALE");
@@ -716,7 +738,7 @@ int gegpu_glyph_selftest(void) {
     }
     int ok = gst_cell_pool() && gst_cell_sharp() && gst_cell_refuse() && gst_cell_color_test() && gst_cell_rewrite() && gst_cell_rewrite_gap() &&
              gst_cell_rewrite_back() && gst_cell_abutting_edge() && gst_cell_gradient() &&
-             gst_cell_cap();
+             gst_cell_cap() && gst_cell_live_scale();
     if (ok) {
         /* No guest byte moved: the page and the CLUT are what the CPU left. */
         static uint32_t page[GST_W * GST_H];

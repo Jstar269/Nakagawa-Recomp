@@ -2,11 +2,11 @@
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 
 /* The overlay's settings page: the settings a person changes with the game in front
-   of them: fullscreen, game scaling, frame pacing and the performance HUD (and Ace
-   Mode's speed readout in an Ace run). Each is a focusable row
-   (docs/PLAYER_UI_DESIGN.md, Settings rows): scaling and frame pacing are segmented
+   of them: fullscreen, game scaling, frame pacing and the performance HUD (and, in an
+   Enhanced or Ace run, the render scale, the speed readout and the texture dump). Each is a focusable row
+   (docs/PLAYER_UI_DESIGN.md, Settings rows): the two scales and frame pacing are segmented
    controls that left and right move along, the others toggles. Changes apply at once
-   and last until the game closes. */
+   and last until the game closes; the launcher keeps the render scale for the game. */
 
 #include "nk_overlay.h"
 #include "nk_ui_text.h"
@@ -26,7 +26,7 @@
 #define QUICK_ROW_HEIGHT 64.0f
 /* Under QUICK_COMPACT_BELOW logical pixels high (the Controls page's split rule), every row
    fits: rows are 48 px with a one-line description, on a wider card so the line holds, and
-   QUICK_ROW_GAP_COMPACT apart, so all six rows of an Enhanced run fit a 960x600 window above the
+   QUICK_ROW_GAP_COMPACT apart, so all seven rows of an Enhanced run fit a 960x600 window above the
    prompt bar (test_overlay_screens checks it). */
 #define QUICK_COMPACT_BELOW 720.0f
 #define QUICK_ROW_HEIGHT_COMPACT 48.0f
@@ -203,6 +203,7 @@ NkOverlayAction nk_overlay_page_settings(NkUi *ui, NkOverlayState *state,
     static const char *const pacings[NK_OVERLAY_PACING_COUNT] = {
         NK_UI_STR(OVERLAY_SETTINGS_PACING_PSP), NK_UI_STR(OVERLAY_SETTINGS_PACING_UNCAPPED)
     };
+    static const char *const render_scales[NK_OVERLAY_RENDER_SCALE_MAX] = {"1x", "2x", "3x", "4x"};
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkOverlayAction result = nk_overlay_action(NK_OVERLAY_ACT_NONE, 0);
     int scaling = model->scaling >= 0 && model->scaling < NK_OVERLAY_SCALING_COUNT
@@ -232,6 +233,24 @@ NkOverlayAction nk_overlay_page_settings(NkUi *ui, NkOverlayState *state,
             segmented_row(ui, NK_OVERLAY_ID_SCALING, 0u, NK_UI_STR(OVERLAY_SETTINGS_SCALING),
                           NK_UI_STR(OVERLAY_SETTINGS_SCALING_DESCRIPTION), inner - 300.0f, compact, scalings,
                           NK_OVERLAY_SCALING_COUNT, scaling, NK_OVERLAY_ACT_SET_SCALING, &result);
+            /* The render scale (ge_gpu.h), in an Enhanced or Ace run on the Vulkan renderer: a
+               refused change says why. The option's index is the scale less one. */
+            if (model->render_scale > 0) {
+                NkOverlayAction pick = nk_overlay_action(NK_OVERLAY_ACT_NONE, 0);
+                int scale = model->render_scale <= NK_OVERLAY_RENDER_SCALE_MAX
+                    ? model->render_scale : NK_OVERLAY_RENDER_SCALE_MAX;
+                const char *description =
+                    model->render_scale_note != NULL && model->render_scale_note[0] != '\0'
+                        ? model->render_scale_note
+                    : model->render_scale_saved
+                        ? NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_SAVED_DESCRIPTION)
+                        : NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_DESCRIPTION);
+                segmented_row(ui, NK_OVERLAY_ID_RENDER_SCALE, 6u, NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE),
+                              description, inner - 300.0f, compact, render_scales,
+                              NK_OVERLAY_RENDER_SCALE_MAX, scale - 1, NK_OVERLAY_ACT_SET_RENDER_SCALE, &pick);
+                if (pick.kind != NK_OVERLAY_ACT_NONE)
+                    result = nk_overlay_action(pick.kind, pick.value + 1);
+            }
             if (model->pacing > 0) {
                 int pacing = model->pacing - 1 < NK_OVERLAY_PACING_COUNT
                     ? model->pacing - 1 : NK_OVERLAY_PACING_PSP;

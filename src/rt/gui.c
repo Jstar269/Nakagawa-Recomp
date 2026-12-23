@@ -3657,6 +3657,33 @@ static void gui_pause_texdump(int on) {
     fprintf(stderr, "TEX_DUMP: refused (%s)\n", err);
 }
 
+/* The Settings page's Render scale row (ge_gpu.h, gegpu_set_render_scale): the next frame is drawn at
+ * the scale picked. The launcher reads the event and keeps the scale for this game, so its next start
+ * uses it (nk_render_scale_event_parse). A refused change leaves the scale in force and says why. */
+_Static_assert(NK_OVERLAY_RENDER_SCALE_MAX == GEGPU_RENDER_SCALE_MAX, "the row offers every scale the renderer has");
+static char s_pause_render_scale_note[200];
+
+static void gui_pause_render_scale(int scale) {
+    char err[160], line[NK_RENDER_SCALE_EVENT_LINE_MAX];
+    s_pause_render_scale_note[0] = '\0';
+    if (gegpu_set_render_scale(scale, err, sizeof err)) {
+        if (nk_render_scale_event_format(scale, line, sizeof line)) sr_gui_boot_event("%s", line);
+        return;
+    }
+    snprintf(s_pause_render_scale_note, sizeof s_pause_render_scale_note, "Not changed: %s.", err);
+}
+
+/* Whether the launcher that started this run keeps the row's choice: the desktop one does, from the
+ * event file it names. The Android app does not read the event yet. */
+static bool gui_pause_render_scale_saved(void) {
+#ifdef __ANDROID__
+    return false;
+#else
+    const char *events = getenv("SR_BOOT_EVENT_FILE");
+    return events && events[0];
+#endif
+}
+
 /* SR_TEX_DUMP=1 starts the dump with the run, as the row does once the game is paused, so the
  * dump also holds what the game shows before the first pause and a script can take one unattended.
  * Any other value, or none, leaves it off. The row turns it off like a dump started there. */
@@ -3706,6 +3733,10 @@ static void gui_pause_act(NkOverlayAction action) {
         break;
     case NK_OVERLAY_ACT_SET_TEXDUMP:
         gui_pause_texdump(action.value != 0);
+        s_pause_dirty = 1;
+        break;
+    case NK_OVERLAY_ACT_SET_RENDER_SCALE:
+        gui_pause_render_scale(action.value);
         s_pause_dirty = 1;
         break;
     default:
@@ -3770,6 +3801,9 @@ static int gui_pause_compose(int w, int h, int rgba) {
          * Frame pacing choices. */
         model.fullscreen = pause_fullscreen_row(sdl3vk_fullscreen());
         model.pacing = pause_pacing_row(present_cap());
+        model.render_scale = gegpu_render_scale_row();
+        model.render_scale_note = s_pause_render_scale_note;
+        model.render_scale_saved = gui_pause_render_scale_saved();
         model.texdump = gegpu_texdump_row();
         model.texdump_note = s_pause_texdump_note;
         gegpu_texdump_status(&model.texdump_saved, &model.texdump_changing, &model.texdump_stopped);
@@ -3885,6 +3919,7 @@ void gui_pause_enter(void) {
     s_lx = 128;
     s_ly = 128;
     s_pause_have_frame = gui_pause_freeze();
+    s_pause_render_scale_note[0] = '\0';   /* an earlier pause's refusal is over */
     /* A new pause starts the viewer afresh (nk_overlay_open): nothing decoded is kept. */
     s_pause_vram.image = NULL;
     s_pause_vram.note = NULL;
