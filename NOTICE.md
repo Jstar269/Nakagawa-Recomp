@@ -416,6 +416,16 @@ names belong to their publishers and are shown only to identify them. The reposi
 files, and users need their own copy of a game. Both files are listed with the SHA-256 of their exact bytes in
 assets/release_manifest.json.
 
+## Pictures in the first-game guide
+
+The PNG files docs/media/launcher-first-start.png, docs/media/launcher-game-page.png and docs/media/pause-menu.png are
+presentation screenshots of Nakagawa built from the development line toward v0.1.0. The game page shows the disc art
+of Hot Shots Tennis: Get a Grip, and the pause menu lies over a dimmed match of it. The game, its logo, artwork and
+name belong to its publisher, are not licensed under this repository's GPL-3.0-or-later declaration and are shown only
+to identify the game. The first-start picture shows only the project's own demos. The repository contains no game data
+files, and users need their own copy of the game. Each file is listed with the SHA-256 of its exact bytes in
+assets/release_manifest.json.
+
 ## Presentation screenshots of Hot Shots Tennis
 
 The PNG file docs/media/hst-title-screen.png is a presentation capture of Hot Shots Tennis: Get a Grip
