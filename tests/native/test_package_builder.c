@@ -1773,7 +1773,8 @@ static void test_build_path_keeps_non_english_folders(void) {
     snprintf(prefix, sizeof(prefix), "%s\\msys64\\ucrt64", root);
     snprintf(ucrt_bin, sizeof(ucrt_bin), "%s\\bin", prefix);
     snprintf(headers, sizeof(headers), "%s\\include\\SDL3", prefix);
-    snprintf(named, sizeof(named), "%s\\Jos\xc3\xa9 \xe4\xb8\xad\xe5\xb7\x9d\\WindowsApps", root);
+    static const char account[] = "Jos\xc3\xa9 \xe4\xb8\xad\xe5\xb7\x9d";
+    snprintf(named, sizeof(named), "%s\\%s\\WindowsApps", root, account);
     snprintf(data_root, sizeof(data_root), "%s\\data", root);
     snprintf(log_dir, sizeof(log_dir), "%s\\logs", root);
     toolchain_path_touch(ucrt_bin, "gcc.exe");

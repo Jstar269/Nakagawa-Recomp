@@ -3888,14 +3888,14 @@ bool package_builder_find_python(char *out_path, size_t out_size) {
     return find_python_pass(false, out_path, out_size);
 }
 
-/* Append "<root>/<rel>" unless root is empty or the slots are full. */
+/* Append "<root>/<rel>" unless root is empty, the slots are full or the path does not fit. */
 static void cli_add_rooted(char out[][NK_MAX_PATH], int *count, int max_out,
                            const char *root, const char *rel) {
     if (!root || !root[0] || *count >= max_out) return;
     size_t len = strlen(root);
     bool has_sep = root[len - 1] == '/' || root[len - 1] == '\\';
-    snprintf(out[*count], NK_MAX_PATH, "%s%s%s", root, has_sep ? "" : "/", rel);
-    (*count)++;
+    int written = snprintf(out[*count], NK_MAX_PATH, "%s%s%s", root, has_sep ? "" : "/", rel);
+    if (written > 0 && written < NK_MAX_PATH) (*count)++;
 }
 
 int package_builder_cli_candidate_paths(
