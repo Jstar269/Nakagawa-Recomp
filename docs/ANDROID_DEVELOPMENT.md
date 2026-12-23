@@ -716,6 +716,9 @@ not confirm" notice, which offers nothing.
   ([#4942](https://github.com/Jstar269/nakagawa-recomp/issues/4942)). The page says the same of a recorded copy
   that this version of the app refuses, for example after an app update, while the installed build passes its
   checks ([#5423](https://github.com/Jstar269/nakagawa-recomp/issues/5423)).
+- **The build is already installed.** Only right after a file was chosen that holds the installed build
+  ([#5532](https://github.com/Jstar269/nakagawa-recomp/issues/5532)). The line goes with the next action or when
+  the page changes; a copy of the installed build found in the inbox at any other time does not bring it up.
 - **The space a copy takes.** For an older build as above, and for a copy of the installed build itself, the page
   says how much space the copy takes and that it can be deleted. The app does not delete it: a person put it there,
   or it came from a file chosen again after it was installed.

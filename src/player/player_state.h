@@ -771,6 +771,8 @@ typedef struct {
     bool busy;                         /* a copy and unpack is running: no second one starts */
     int percent;                       /* of the copy, 0 to 100; -1 when the size is not known */
     unsigned finished_serial;          /* counts the jobs that put a package in the inbox */
+    bool note;                         /* the last of them may still get its answer on the page */
+    unsigned page;                     /* the page on screen, by its navigation serial */
     char disc_id[NK_MAX_DISC_ID_LEN];  /* the game the request or the running job is for */
 } PlayerAndroidFile;
 
@@ -3157,7 +3159,8 @@ bool player_android_inbox_same_game(const GameRecord *checked, const GameRecord 
    copy Import or Replace installed before, which the installed build has since replaced
    (the report's `inbox_imported`), gets its state line alone (#4942), also when this version
    of the app refuses the copy (#5423). `space` follows for that copy and for one of the
-   installed build itself, which has no state line. */
+   installed build itself, which has a state line only right after the user chose its file
+   (the report's `just_added`, #5532). */
 typedef struct {
     const char *state;
     const char *plays;
@@ -3378,6 +3381,15 @@ bool player_app_android_file_ask(PlayerApp *app, int index);
 void player_app_android_file_begin(PlayerApp *app);
 void player_app_android_file_progress(PlayerApp *app, int percent);
 void player_app_android_file_end(PlayerApp *app, bool unpacked);
+/* A chosen file that holds the installed build gets one line on its game's page (#5532), until
+   the next action or another page. `page` is called on every frame with the page's navigation
+   serial, `note_end` for each action. `just_added` is true while the line may show for `game`:
+   `checked_serial` is the finished_serial the shown check started with, so an older check does
+   not answer for the new file. */
+void player_app_android_file_page(PlayerApp *app, unsigned nav_serial);
+void player_app_android_file_note_end(PlayerApp *app);
+bool player_app_android_file_just_added(const PlayerApp *app, const GameRecord *game,
+                                        unsigned checked_serial);
 
 /* What a worker runs once a document was picked. `copy` reads `source` (a content:// URI, or on a
    host that has none a file path) into a private temporary file in `dest_dir` under the options

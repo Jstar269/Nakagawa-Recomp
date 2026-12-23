@@ -9054,6 +9054,20 @@ static void test_android_exported_file_replaces_an_installed_build(void) {
     report = assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_SAME);
     assert(player_android_inbox_notice(&game, &game, &report, false, &notice));
     assert(!notice.state && !notice.plays && !notice.reason && !notice.replace && notice.space[0]);
+    /* Right after the user chose that file the page says it is installed already, but not of a
+       build that does not play, and it changes no other notice (#5532). Failing before: no line. */
+    NkAndroidInboxReport chosen = report;
+    chosen.just_added = true;
+    assert(player_android_inbox_notice(&game, &game, &chosen, false, &notice));
+    assert(strcmp(notice.state, NK_UI_EN_TITLE_INBOX_INSTALLED) == 0 && !notice.plays &&
+           !notice.reason && !notice.replace && notice.space[0]);
+    chosen.installed_plays = false;
+    assert(!player_android_inbox_notice(&game, &game, &chosen, false, &notice) && !notice.state);
+    chosen.installed_plays = true;
+    chosen.inbox_bytes = 0u;
+    chosen.result = NK_ANDROID_INBOX_DIFFERENT;
+    assert(player_android_inbox_notice(&game, &game, &chosen, false, &notice) && notice.replace &&
+           strcmp(notice.state, NK_UI_EN_TITLE_INBOX_DIFFERENT) == 0);
     /* A check that found a change drops that line until it finishes. */
     NkAndroidInboxReport changing = report;
     assert(player_android_inbox_pending(&changing) && !player_android_inbox_pending(&changing));
@@ -29932,6 +29946,24 @@ static void test_android_file_job(void) {
     player_app_android_file_begin(app);
     player_app_android_file_end(app, true);
     assert(!app->android_file.busy && app->android_file.finished_serial == 1u);
+    /* The answer to a chosen file (#5532): for its own game, from a check that started after it
+       was unpacked, until the next action or another page. A file that was refused gets none. */
+    const GameRecord *chosen = &app->games[1], *other = &app->games[0];
+    assert(player_app_android_file_just_added(app, chosen, 1u));
+    assert(!player_app_android_file_just_added(app, chosen, 0u) &&
+           !player_app_android_file_just_added(app, other, 1u));
+    player_app_android_file_page(app, app->android_file.page); /* the same page, frame by frame */
+    assert(player_app_android_file_just_added(app, chosen, 1u));
+    player_app_android_file_page(app, app->android_file.page + 1u);
+    assert(!player_app_android_file_just_added(app, chosen, 1u));
+    player_app_android_file_begin(app);
+    player_app_android_file_end(app, true);
+    assert(player_app_android_file_just_added(app, chosen, 2u));
+    player_app_android_file_note_end(app);
+    assert(!player_app_android_file_just_added(app, chosen, 2u));
+    player_app_android_file_begin(app);
+    player_app_android_file_end(app, false);
+    assert(!player_app_android_file_just_added(app, chosen, 2u));
     assert(player_app_android_file_ask(app, 0));
     free(app);
 }

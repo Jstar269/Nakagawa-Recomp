@@ -1077,6 +1077,7 @@ static void android_file_start(PlayerApp *app, const char *uri, unsigned nav_ser
 
 static void android_file_poll(PlayerApp *app, unsigned nav_serial) {
     PlayerAndroidFileWork *work = s_android_file;
+    player_app_android_file_page(app, nav_serial);
     if (!work) return;
     if (SDL_GetAtomicInt(&work->state) != CONTENT_IMPORT_DONE) {
         player_app_android_file_progress(app, SDL_GetAtomicInt(&work->percent));
@@ -3569,6 +3570,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     /* Most frames carry no action, and its title_index is 0: selecting that
        index here made every open title page show the first game (#1301). */
     if (app == NULL || action == NULL || action->kind == PLAYER_UI_ACTION_NONE) return;
+    player_app_android_file_note_end(app);
     if (action->kind == PLAYER_UI_ACTION_QUIT) {
         /* The question the player answered already said what a running game loses. */
         if (player_app_close_decision(app, true) == PLAYER_CLOSE_QUIT) app->should_quit = true;

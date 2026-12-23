@@ -441,6 +441,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_TITLE_INBOX_UNKNOWN_READ "Some files changed or could not be read while they were checked. The page checks again while it is open."
 #define NK_UI_EN_TITLE_INBOX_UNKNOWN_INSTALLED "Your installed build's list of its files is missing or damaged, so the two builds could not be compared."
 #define NK_UI_EN_TITLE_INBOX_IMPORTED "The build in the inbox is an older one this app already imported. It isn't needed: Import won't use it, and Play starts your installed build."
+#define NK_UI_EN_TITLE_INBOX_INSTALLED "This build is already installed."
 #define NK_UI_EN_TITLE_INBOX_SPACE "The copy in the package-import folder takes up %s. You can delete it to free space."
 #define NK_UI_EN_TITLE_READY "Ready"
 #define NK_UI_EN_TITLE_BREADCRUMB "Library \xE2\x80\xBA Title"

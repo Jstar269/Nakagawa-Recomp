@@ -8816,7 +8816,10 @@ bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *sh
                         ? NK_UI_STR(TITLE_INBOX_UNKNOWN_INSTALLED)
                         : NK_UI_STR(TITLE_INBOX_UNKNOWN_READ);
         break;
-    default: return out->space[0] != '\0';
+    case NK_ANDROID_INBOX_SAME:
+        if (report->just_added && report->installed_plays) out->state = NK_UI_STR(TITLE_INBOX_INSTALLED);
+        return out->state || out->space[0];
+    default: return false;
     }
     if (report->installed_plays) out->plays = NK_UI_STR(TITLE_INBOX_PLAYS);
     return true;
@@ -15717,9 +15720,26 @@ void player_app_android_file_end(PlayerApp *app, bool unpacked) {
     app->android_file.percent = -1;
     if (unpacked) {
         ++app->android_file.finished_serial;
+        app->android_file.note = true;
         /* The question was about the build this file replaced in the inbox. */
         app->add_build_ask.visible = false;
     }
+}
+
+void player_app_android_file_page(PlayerApp *app, unsigned nav_serial) {
+    if (app->android_file.page == nav_serial) return;
+    app->android_file.page = nav_serial;
+    app->android_file.note = false;
+}
+
+void player_app_android_file_note_end(PlayerApp *app) {
+    app->android_file.note = false;
+}
+
+bool player_app_android_file_just_added(const PlayerApp *app, const GameRecord *game,
+                                        unsigned checked_serial) {
+    return app->android_file.note && checked_serial == app->android_file.finished_serial &&
+           strcmp(app->android_file.disc_id, game->disc_id) == 0;
 }
 
 /* The copy's callbacks get this, which forwards to the job's. */
