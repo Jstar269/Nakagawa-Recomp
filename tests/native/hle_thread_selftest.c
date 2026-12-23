@@ -51353,6 +51353,39 @@ static void test_dmac_small_body_bypasses_the_channel(void) {
            "the transfer's caller returns no earlier than its window's end");
 }
 
+static uint32_t dch_set_clock(uint32_t cpu_mhz, uint32_t bus_mhz) {
+    CpuState c;
+    memset(&c, 0, sizeof c);
+    c.r[4] = cpu_mhz;
+    c.r[5] = cpu_mhz;
+    c.r[6] = bus_mhz;
+    return sr_syscall(&c, NID_SCE_POWER_SET_CLOCK);
+}
+
+static void dch_scenario_fast_clock(void) {
+    s_dch_ret[0] = dch_set_clock(333u, 166u);
+    dch_job(0, NID_SCE_DMAC_MEMCPY, DCH_DST0, DCH_SRC, 0x10000u);
+    dch_start(0, 0x10u);
+    dch_join(0);
+    s_dch_ret[1] = dch_set_clock(222u, 111u);
+    dch_job(1, NID_SCE_DMAC_MEMCPY, DCH_DST1, DCH_SRC, 0x10000u);
+    dch_start(1, 0x10u);
+}
+
+/* PSP-DMAC-003 (#303): 64 KiB took 340 us at least and 354 us on average at 333/166 MHz, 565 and
+ * 536 us at 222/111 MHz in the same launch. */
+static void test_dmac_transfer_time_follows_the_bus_clock(void) {
+    memset(s_dch_ret, 0xff, sizeof s_dch_ret);
+    dch_setup(dch_scenario_fast_clock);
+    expect(s_dch_ret[0] == 0u && s_dch_ret[1] == 0u, "both clock requests are accepted");
+    expect(s_dch[0].ret == 0u && dmac_span_matches(DCH_DST0, 0x10000u, 0u),
+           "the 333/166 MHz transfer copies its whole span");
+    expect(s_dch[0].deadline_us == s_dch[0].enter_us + 390u,
+           "PSP-DMAC-003: at a 166 MHz bus a 0x10000-byte transfer takes 111/166 of its 583 us");
+    expect(s_dch[1].deadline_us == s_dch[1].enter_us + 583u,
+           "PSP-DMAC-003: back at 222/111 MHz it takes 583 us again");
+}
+
 static void dch_scenario_busy_bytes(void) {
     dch_job(0, NID_SCE_DMAC_MEMCPY, 0x04000000u, 0x04100000u, 0x100000u);
     dch_start(0, 0x10u);
@@ -84545,6 +84578,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_dmac_active_transfer_across_threads();
     test_dmac_copy_after_wait_reads_current_vram();
     test_dmac_small_body_bypasses_the_channel();
+    test_dmac_transfer_time_follows_the_bus_clock();
     test_dmac_refused_try_copies_head_and_tail();
     test_dmac_queued_callers_are_served_in_arrival_order();
     test_dmac_fifo_whatever_the_inherited_clock_phase();

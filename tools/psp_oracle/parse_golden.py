@@ -2860,6 +2860,21 @@ _register_campaign_probe(
     },
 )
 
+# dma-timing-large (211, probe_dmac_timing.c): `tl-setup` (5 words); per bus clock its `clk-<bus>`
+# record (3 words) and dma-timing's time cell (13 words) for sceDmacMemcpy at eight sizes up to
+# 8 MiB, main RAM to main RAM; `clk-restore`; then 1 MiB at four distances modulo 0x10000.
+DMA_TIMING_LARGE_SIZES = (0x1000, 0x10000, 0x40000, 0x100000, 0x200000, 0x300000, 0x400000, 0x800000)
+DMA_TIMING_LARGE_APART = (0x40, 0x1000, 0x2000, 0x8000)
+DMA_TIMING_LARGE_CASES = (
+    "tl-setup",
+    *(case for bus in (111, 166)
+      for case in (f"clk-{bus}", *(f"tl-{bus}-{size:06x}" for size in DMA_TIMING_LARGE_SIZES))),
+    "clk-restore",
+    *(f"tp-{offset:04x}" for offset in DMA_TIMING_LARGE_APART))
+_register_campaign_probe("dma-timing-large", "PSP-DMAC-003",
+                         {case: (5 if case == "tl-setup" else 3 if case.startswith("clk-") else 13)
+                          for case in DMA_TIMING_LARGE_CASES})
+
 # insn-trace (119, probe_insn_trace.c): the #312 real-PSP instruction trace. Per fixture of
 # tests/fixtures/psp_oracle/insn_trace_fixtures.h, an `<id>-init` record (44 words), one
 # `<id>-sNNNN` record per executed instruction (44 words: pc, op, r1..r25, r29..r31, hi,
