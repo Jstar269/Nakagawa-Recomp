@@ -35017,6 +35017,99 @@ static void test_lock_lwmutex_cb_runs_callbacks(void) {
     s_cur = -1;
 }
 
+/* ---- A CB call that is satisfied at once runs a pending callback first --------------
+ * PSP-recorded (pspautotests at 49ed32c): tests/threads/callbacks/afterwait.expected,
+ * "sceKernelWaitSemaCB (available)" and "After sceKernelSleepThreadCB with a pending callback"
+ * (a wakeup is stored), and tests/threads/callbacks/callbacks.expected, "Lock 0 => 1" with
+ * sceKernelLockMutexCB. There "Lock 0 => 5" (ILLEGAL_COUNT) and "Lock 1 => 1" (already owned)
+ * run no callback. What a callback changes is seen by the call: a count it takes makes the
+ * wait block, an object it deletes ends the call with WAIT_DELETE (the rule of the blocking
+ * path, not recorded for a call that would have been satisfied).
+ * MUTANT: drop one of the three dispatches -- that call returns 0 with its callback pending. */
+#define CBNOW_LOCK_MUTEX_CB 0x5bf4dd27u
+static uint32_t s_cbnow_sema;
+static int s_cbnow_action;   /* 1: take the semaphore's count, 2: delete it */
+static void cbnow_fn(CpuState *cpu) {
+    s_rv_cb_calls++;
+    if (s_cbnow_action == 1)
+        expect(b1_call(0x58b1f937u, s_cbnow_sema, 1u, 0u, 0u) == 0u,
+               "CB at once: the callback takes the count");
+    if (s_cbnow_action == 2) wsv_delete(s_cbnow_sema);
+    cpu->r[2] = 0u;
+}
+static uint32_t cbnow_call(TCB *w, uint32_t nid, uint32_t a0, uint32_t a1, int *blocked) {
+    RvCall c = { nid, { a0, a1, 0u, 0u }, 0xffffffffu, 0 };
+    w->state = TH_READY;
+    w->coro = sr_coro_create(rv_call_body, &c, (size_t)1 << 20);
+    expect(w->coro != NULL, "CB at once: caller coroutine created");
+    if (!w->coro) return 0xffffffffu;
+    rv_resume(w);
+    *blocked = !c.returned;
+    if (*blocked) {   /* let it out, so that its coroutine can go */
+        (void)sched_wake_one_object_waiter_with_result(w->uid, 0x800201aau);
+        rv_resume(w);
+    }
+    sr_coro_destroy(w->coro);
+    w->coro = NULL;
+    return c.ret;
+}
+static void test_cb_call_satisfied_at_once_runs_callback(void) {
+    TCB *self = wsv_begin();
+    sr_test_register_guest_fn(RV_CB_ENTRY, cbnow_fn);
+    TCB *w = fixture_thread(0x1f7u, TH_READY, 40);
+    w->started = 1;
+    int blocked = 0;
+    s_rv_cb_calls = 0;
+    s_cbnow_action = 0;
+    const uint32_t cb = rv_make_pending_callback(w);
+
+    s_cbnow_sema = wsv_create(1, 1);
+    b1_expect(cbnow_call(w, NID_CNW_WAIT_SEMA_CB, s_cbnow_sema, 1u, &blocked), 0u,
+              "CB at once: WaitSemaCB with the count there");
+    expect(!blocked && s_rv_cb_calls == 1u && wsv_count(s_cbnow_sema) == 0,
+           "CB at once: WaitSemaCB runs the pending callback once, then takes the count");
+
+    const uint32_t mutex = b1_call(0xb7d098c6u, WSV_NAMEBUF, 0u, 0u, 0u);
+    (void)b1_call(NID_WSV_NOTIFY_CALLBACK, cb, 1u, 0u, 0u);
+    b1_expect(cbnow_call(w, CBNOW_LOCK_MUTEX_CB, mutex, 5u, &blocked), 0x800201bdu,
+              "CB at once: LockMutexCB with a refused count");
+    expect(s_rv_cb_calls == 1u, "CB at once: a refused LockMutexCB runs no callback");
+    b1_expect(cbnow_call(w, CBNOW_LOCK_MUTEX_CB, mutex, 1u, &blocked), 0u,
+              "CB at once: LockMutexCB of a free mutex");
+    expect(!blocked && s_rv_cb_calls == 2u,
+           "CB at once: LockMutexCB of a free mutex runs the pending callback");
+    (void)b1_call(NID_WSV_NOTIFY_CALLBACK, cb, 1u, 0u, 0u);
+    b1_expect(cbnow_call(w, CBNOW_LOCK_MUTEX_CB, mutex, 1u, &blocked), 0x800201c8u,
+              "CB at once: LockMutexCB of a mutex the caller owns");
+    expect(s_rv_cb_calls == 2u, "CB at once: LockMutexCB of an owned mutex runs no callback");
+    (void)b1_call(0xf8170fbeu, mutex, 0u, 0u, 0u);
+
+    w->wakeups = 1;
+    b1_expect(cbnow_call(w, NID_CNW_SLEEP_THREAD_CB, 0u, 0u, &blocked), 0u,
+              "CB at once: SleepThreadCB with a stored wakeup");
+    expect(!blocked && s_rv_cb_calls == 3u && w->wakeups == 0,
+           "CB at once: SleepThreadCB runs the pending callback, then uses the wakeup");
+
+    (void)b1_call(NID_WSV_SIGNAL_SEMA, s_cbnow_sema, 1u, 0u, 0u);
+    (void)b1_call(NID_WSV_NOTIFY_CALLBACK, cb, 1u, 0u, 0u);
+    s_cbnow_action = 1;
+    (void)cbnow_call(w, NID_CNW_WAIT_SEMA_CB, s_cbnow_sema, 1u, &blocked);
+    expect(blocked && s_rv_cb_calls == 4u && wsv_count(s_cbnow_sema) == 0,
+           "CB at once: WaitSemaCB waits when its callback took the count");
+    (void)b1_call(NID_WSV_SIGNAL_SEMA, s_cbnow_sema, 1u, 0u, 0u);
+    (void)b1_call(NID_WSV_NOTIFY_CALLBACK, cb, 1u, 0u, 0u);
+    s_cbnow_action = 2;
+    b1_expect(cbnow_call(w, NID_CNW_WAIT_SEMA_CB, s_cbnow_sema, 1u, &blocked), 0x800201b5u,
+              "CB at once: WaitSemaCB whose callback deletes the semaphore");
+    expect(!blocked && s_rv_cb_calls == 5u, "CB at once: the deleting callback ran once");
+
+    s_cbnow_action = 0;
+    (void)b1_call(NID_RV_DELETE_CALLBACK, cb, 0u, 0u, 0u);
+    s_cur = (int)(self - s_tcb);
+    sr_test_guest_fn_reset();
+    s_cur = -1;
+}
+
 /* ---- LockLwMutexCB: a callback that takes the mutex cannot wrap the level -----------
  * Issue #3063 review: the recursion bound must hold where the wait loop adds the count,
  * not only at entry. The waiter calls LockLwMutexCB(INT_MAX) while another thread holds the
@@ -84684,6 +84777,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_lwmutex_delete_schedules_released_waiter(32); /* equal */
     test_lwmutex_delete_schedules_released_waiter(40); /* weaker */
     test_lock_lwmutex_cb_runs_callbacks();
+    test_cb_call_satisfied_at_once_runs_callback();
     test_lock_lwmutex_cb_overflow_after_callback();
     test_umd_cancel_wait_drive_stat();
     test_evf_cb_immediate();

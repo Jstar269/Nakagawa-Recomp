@@ -5670,8 +5670,17 @@ uint32_t sched_thread_sleep_cb(void) {
         fprintf(stderr, "DEBUG_SLEEP_CB: thread=0x%x wakeups=%d state=%d\n", t->uid, t->wakeups, t->state);
     }
     if (t->wakeups > 0) {
-        t->wakeups--;
-        return 0u;
+        /* A pending callback runs before a stored wakeup is used: pspautotests
+         * tests/threads/callbacks/afterwait.expected, "After sceKernelSleepThreadCB with a
+         * pending callback" (PSP-recorded). It may cancel the wakeup, and the call then sleeps.
+         * With waits not permitted that sleep could not be, and what a PSP does there is not
+         * recorded: the wakeup is used and the callback stays pending. */
+        if (sched_wait_permitted() && sr_thread_has_pending_callbacks(t->uid))
+            sr_thread_dispatch_callbacks();
+        if (t->wakeups > 0) {
+            t->wakeups--;
+            return 0u;
+        }
     }
     t->sleeping = 1;
     t->wake_result_valid = 0;

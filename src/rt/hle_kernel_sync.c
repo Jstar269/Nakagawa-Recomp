@@ -1588,6 +1588,15 @@ static uint32_t h_WaitSemaCB(CpuState *s) {
     uint64_t end = start + (toptr ? MEM_R32(toptr) : 0);
     int blocked = 0;
 
+    /* A pending callback runs first even when the count is there already: pspautotests
+     * tests/threads/callbacks/afterwait.expected, "sceKernelWaitSemaCB (available)"
+     * (PSP-recorded). It may change or delete the semaphore, so look again after it. */
+    if (sr_thread_has_pending_callbacks(sched_current_uid())) {
+        sr_thread_dispatch_callbacks();
+        m = sync_find(uid, SYNC_KIND_SEMA); if (!m) return sema_wait_gone(uid, "sceKernelWaitSemaCB");
+        if (m->count < need && !sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+        sched_vtime_refresh();
+    }
     while (m->count < need) {
         if (sr_thread_has_pending_callbacks(sched_current_uid())) {
             sr_thread_dispatch_callbacks();
@@ -2518,6 +2527,19 @@ static uint32_t h_LockMutex_impl(CpuState *s, int is_cb) {
         return SCE_KERNEL_ERROR_ILLEGAL_COUNT;
 
     uint32_t cur_thid = sched_current_uid();
+
+    /* LockMutexCB of a free mutex runs a pending callback first: pspautotests
+     * tests/threads/callbacks/callbacks.expected, "Lock 0 => 1" (PSP-recorded). A count that is
+     * refused above, or a non-recursive mutex the caller owns ("Lock 1 => 1"), runs none; an
+     * owned recursive mutex is not recorded and runs none here. The callback may take or delete
+     * the mutex, so every check below reads it afresh. */
+    if (is_cb && m->current_count == 0 && sr_thread_has_pending_callbacks(cur_thid)) {
+        sr_thread_dispatch_callbacks();
+        m = mutex_find(uid);
+        if (!m) return SCE_KERNEL_ERROR_WAIT_DELETE;
+        if (m->current_count > 0 && m->lock_thread != cur_thid && !sched_wait_permitted())
+            return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    }
 
     if (m->current_count > 0 && m->lock_thread == cur_thid) {
         if (!(m->attr & PSP_MUTEX_ATTR_ALLOW_RECURSIVE)) {
