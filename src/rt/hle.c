@@ -4576,7 +4576,7 @@ void sr_hle_init(void) {
         return;
     }
     sched_set_thread_exit_hook(hle_module_thread_exit);
-    sched_set_wait_expired_hook(sr_hle_sema_waiter_left);
+    sched_set_wait_expired_hook(sr_hle_object_waiter_left);
     sched_set_watchdog_describers(hle_describe_wait_object, hle_watchdog_nid_name);
 #ifdef SR_MPEG_MEDIA_SELFTEST
     hle_register_media_selftest_handlers();

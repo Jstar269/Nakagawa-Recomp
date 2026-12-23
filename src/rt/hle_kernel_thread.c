@@ -835,7 +835,7 @@ static uint32_t h_ReleaseWaitThread(CpuState *s) {
                                    "of live thread 0x%x that is not waiting (status 0x%x) "
                                    "is not measured", uid, info.status);
     }
-    if (known) sr_hle_sema_waiter_left(released.waitId);   /* a thread queued behind it may fit */
+    if (known) sr_hle_object_waiter_left(released.waitId);   /* a thread queued behind it may fit */
     sched_preempt();
     return 0;
 }
