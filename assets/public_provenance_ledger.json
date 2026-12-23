@@ -19464,6 +19464,17 @@
       }
     },
     {
+      "path": "tools/nk_core/plain_names.py",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "plain_names_5618_20261223",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
       "path": "tools/nk_core/prep_engine.py",
       "classification": "project_authored_attested",
       "evidence": {

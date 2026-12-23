@@ -502,6 +502,9 @@ can clear the shared library cache at `<data root>/cache/shared-libraries/`.
 | `config/` | `settings.json` | **Factory reset**, or delete the folder |
 | `logs/` | the player's, the games' and the builds' logs, in one folder | **Settings** opens it; delete what you like |
 
+A build that was stopped can also leave a small folder `nakagawa-build-…` in `C:\ProgramData`, if the user folder
+has a name such as `Łukasz` or `O'Brien`. It holds only links to folders, and the next such build removes it.
+
 Before play, Nakagawa backs up the saves shown on the game's **Saves** page if they changed
 since the last automatic backup. On the shared Memory Stick these are only this game's saves,
 the ones **Back up saves** on that page takes, so another game's saves never start or fill one.
@@ -1646,6 +1649,12 @@ character Make cannot take, the route uses its 8.3 short form on Windows, and st
 `PACKAGE_UNSUPPORTED_PATH` naming the data root when no short form exists (a volume with 8.3 names
 turned off, or any other platform). `NK_BUILD_ROOT` does not help there; move the data root to a
 location without such characters.
+On Windows, a folder with a letter outside plain ASCII, or with an apostrophe, a bracket or another character Make
+or cmd.exe takes for something else, gets a plain name for the build: `José`, `O'Brien` or `Łukasz`, for example
+([#5618](https://github.com/Jstar269/Nakagawa-Recomp/issues/5618)). That is its 8.3 short name where it is plain,
+otherwise a junction in a new private folder `nakagawa-build-<process>-<random>` in `C:\ProgramData`, which goes at
+the end of the build. This covers the build tools, the source, the temporary folder and the output. If no other
+name can be made, the route stops with `PACKAGE_UNSUPPORTED_PATH` and names the folder.
 
 `assets/titles/hst-ucus98701.json` is the HST title manifest, part of the repository since 2026-10-27: it carries HST's guest-address runtime bindings, and a `GAME_NAME=hst` build refuses to compile without it rather than silently producing a runtime with every title binding disabled. See [`assets/titles/README.md`](../assets/titles/README.md).
 
