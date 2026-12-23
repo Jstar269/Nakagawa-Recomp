@@ -7,7 +7,8 @@
  * Synthetic pages only. The cells, at render scale 2 to 4 (the renderer's range, MAX_SCALE):
  *   sharp      a 1:1 sprite over a glyph cell of an anti-aliased page draws the rebuilt tile: every
  *              device pixel's coverage is the tile's alpha (nk_glyph_rebuild) and the cell beside it does not
- *              change them; without the feature the same draw is not the tile (not vacuous);
+ *              change them; without the feature the same draw is not the tile (not vacuous); a
+ *              sprite that turns its texture by 90 degrees (#5668) draws the turned tile;
  *   refuse     draws that must keep the game's own picture byte for byte, whatever the feature: a page in
  *              VRAM, a hard-edged page, a two-colour page, a magnified sprite, a rectangle too small,
  *              a rectangle past the page;
@@ -177,6 +178,15 @@ static int gst_cell_sharp(void) {
     const int off_a = gst_off_tile(dev, 60, 20, GST_CW, GST_CH, tile);
     const int off_b = gst_off_tile(dev, 100, 20, GST_CW, GST_CH, tile_b);
     const uint64_t bound = s_cnt_gl_bound - bound0, built = s_cnt_gl_built - built0;
+    /* glyph A from its top right corner: u down the sprite, v from right to left (ge_sprite_turned) */
+    static uint32_t tile_t[GST_CW * 6 * GST_CH * 6];
+    for (int ky = 0; ky < GST_CW * s_scale; ky++)
+        for (int kx = 0; kx < GST_CH * s_scale; kx++)
+            tile_t[ky * GST_CH * s_scale + kx] = tile[(GST_CH * s_scale - 1 - kx) * GST_CW * s_scale + ky];
+    ok = gst_sprite(60.0f + GST_CH, 60.0f, -(float)GST_CH, (float)GST_CW, 0.0f, 0.0f, (float)GST_CW, (float)GST_CH);
+    uint32_t *dev_t = ok ? gst_device() : NULL;
+    const int off_t = dev_t ? gst_off_tile(dev_t, 60, 60, GST_CH, GST_CW, tile_t) : -1;
+    free(dev_t);
     /* the same cell beside other content: only its own texels matter */
     gst_page(page, 0, 2, 0x00FFFFFFu);
     gst_put(GST_PAGE, page);
@@ -200,6 +210,9 @@ static int gst_cell_sharp(void) {
         return gst_fail("sharp", "the draw is not the rebuilt tile: %d device pixels of glyph A and %d of glyph B differ "
                         "from nk_glyph_rebuild at scale %d (largest difference %d of 255)", off_a, off_b, s_scale,
                         s_gst_max_diff_seen);
+    if (off_t)
+        return gst_fail("sharp", "%d device pixels of the turned glyph differ from the turned tile at scale %d",
+                        off_t, s_scale);
     if (plain_off == 0)
         return gst_fail("sharp", "vacuous: the draw without the feature is already the tile at scale %d", s_scale);
     if (moved)

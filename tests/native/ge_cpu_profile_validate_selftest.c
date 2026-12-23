@@ -2679,6 +2679,48 @@ static void test_ge_line_pixels(void) {
         for (int aa = 0; aa < 2; aa++) test_ge_line_pixels_mode(transform, aa);
 }
 
+/* #5668: which way a sprite's texture lies, by the corners its two vertices name. Texels 1 to 4 are a
+ * 2x2 picture, row by row; each row below is one 2x2 sprite from its first vertex, texel (0, 0), to its
+ * second, texel (2, 2), as a PSP drew it (pspautotests gpu/textures/rotate.expected, the same in through
+ * and transform mode): from the top right or the bottom left corner the picture is turned by 90 degrees. */
+static void test_ge_sprite_corner_orders(void) {
+    static const struct { const char *name; float x0, y0, x1, y1; uint32_t want[4]; } cases[] = {
+        {"top-left", 0.0f, 0.0f, 2.0f, 2.0f, {0x0100FFu, 0x02FF00u, 0x03FF00u, 0x0400FFu}},
+        {"top-right", 2.0f, 0.0f, 0.0f, 2.0f, {0x03FF00u, 0x0100FFu, 0x0400FFu, 0x02FF00u}},
+        {"bottom-left", 0.0f, 2.0f, 2.0f, 0.0f, {0x02FF00u, 0x0400FFu, 0x0100FFu, 0x03FF00u}},
+        {"bottom-right", 2.0f, 2.0f, 0.0f, 0.0f, {0x0400FFu, 0x03FF00u, 0x02FF00u, 0x0100FFu}},
+    };
+    static const uint32_t tex[16] = { 0x0100FFu, 0x02FF00u, 0u, 0u, 0x03FF00u, 0x0400FFu };
+    memcpy(SR_HOST(AAL_WHITE), tex, sizeof tex);
+    for (int transform = 0; transform < 2; transform++) {
+        s_aal_transform = transform;
+        const float uv = transform ? 0.5f : 2.0f;                     /* TEXSCALE 1 over a 4x4 texture */
+        for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+            char name[64];
+            snprintf(name, sizeof name, "sprite_corners[%s-%s]", cases[k].name, transform ? "transform" : "through");
+            aal_fill(aal_black, 32);
+            aal_begin(0);
+            aal_texture(AAL_WHITE, 2u, 2u, 0u, 0x003u);
+            const uint32_t at = s_wide_vc;
+            aal_vtx(0xFFFFFFFFu, 0.0f, 0.0f, 20.0f + cases[k].x0, 10.0f + cases[k].y0);
+            aal_vtx(0xFFFFFFFFu, uv, uv, 20.0f + cases[k].x1, 10.0f + cases[k].y1);
+            W(0x01, at & 0x00FFFFFFu);
+            W(0x04, (6u << 16) | 2u);
+            aal_end(name);
+            for (int i = 0; i < 4; i++) {
+                const uint32_t got = aal_px(20 + (i & 1), 10 + (i >> 1)) & 0x00FFFFFFu;
+                if (got != cases[k].want[i]) {
+                    fprintf(stderr, "%s: pixel (%d,%d) reads %06x, recorded %06x\n", name, i & 1, i >> 1, got,
+                            cases[k].want[i]);
+                    expect(0, name, "the texture does not lie as a PSP lays it");
+                    break;
+                }
+            }
+        }
+    }
+    s_aal_transform = 0;
+}
+
 static void test_ge_aa_lines(void) {
     ge_wide_set_wing(0);
     aal_textures();
@@ -6214,6 +6256,7 @@ int main(int argc, char **argv) {
     test_ge_wide_rgb_clear();
     test_ge_wide_raster_timing();
     test_ge_raster_stride_bounds();
+    test_ge_sprite_corner_orders();
     test_ge_aa_lines();
     build_lists();
     expect_api_contract();

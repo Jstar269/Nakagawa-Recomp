@@ -10049,6 +10049,13 @@ static void sprite_nearest_axis(float *a, float *b, float span) {
     *a = origin;
 }
 
+/* One corner of hook_sprite's quad: `across` and `down` are the coordinates at its column and row,
+ * v and u on a turned sprite (ge_sprite_turned) and u and v on any other. */
+static void put_sprite_vert(float x, float y, float z, float across, float down, int turned, float fog,
+                            int r, int g, int b, int a) {
+    put_vert(x, y, z, 1.0f, turned ? down : across, turned ? across : down, fog, r, g, b, a);
+}
+
 static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
     if (!s_ready) return 0;
     cpu_profile_hook_enter();
@@ -10062,6 +10069,17 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
         if (fb >= 0) return cpu_profile_hook_leave(fb);
         state_get(persp, 1, &b);
         if (!begin_target()) return cpu_profile_hook_leave(target_failed_fallback());
+    }
+    /* As in ge.c's fill_sprite, from here on u is the coordinate that runs across the sprite and v
+     * the one that runs down it. A turned sprite (ge_sprite_turned) swaps the two. Every rule below
+     * (smart 2D, a 1:1 draw, texel alignment) treats its two axes alike, so only the glyph's texel
+     * rectangle, the edge range and the vertices swap them back. */
+    const int turned = ge_sprite_turned(p0, p1);
+    GeVtx turn[2];
+    if (turned) {
+        turn[0] = *p0; turn[0].u = p0->v; turn[0].v = p0->u;
+        turn[1] = *p1; turn[1].u = p1->v; turn[1].v = p1->u;
+        p0 = &turn[0]; p1 = &turn[1];
     }
     float xa = floorf(fminf(p0->x, p1->x)), xb = floorf(fmaxf(p0->x, p1->x));
     float ya = floorf(fminf(p0->y, p1->y)), yb = floorf(fmaxf(p0->y, p1->y));
@@ -10132,7 +10150,8 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
     if (s_glyphs && !color_test_active(s_ge) && (((uint32_t)b.pc.cfg[0] >> 8) & F_TEX) && !b.tsrc && !b.tsnap && s_tex_cur &&
         b.dset == s_tex_cur->set && !(((uint32_t)b.pc.cfg[0] >> 8) & (F_LODFRAG | F_CLEAR)) &&
         nk_smart2d_sprite(xa, ya, xb, yb, ul, vt, ur, vbm))
-        glyph_bound = glyph_apply(&b, s_tex_cur, ul, ur, vt, vbm);
+        glyph_bound = turned ? glyph_apply(&b, s_tex_cur, vt, vbm, ul, ur)
+                             : glyph_apply(&b, s_tex_cur, ul, ur, vt, vbm);
     float ua = ul, ub = ur, va = vt, vb = vbm;
     if (!frac && s_scale > 1 && s_ge->tex_enable && !(s_ge->tex_filter & 0x100u)) {   /* nearest mag */
         sprite_nearest_axis(&ua, &ub, xb - xa);
@@ -10147,17 +10166,18 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
     uint32_t first = s_nverts;
     /* A rebuilt glyph tile holds only its own rectangle, so no neighbouring cell can reach an edge sample and
      * the range (uv_edge_axis) is not needed: every device pixel samples its own rebuilt texel. */
+    const int bx = turned ? 1 : 0, by = 1 - bx;   /* the box holds u in 0 and 2, v in 1 and 3 */
     if (!glyph_bound && uv_edge_applies(persp)) {   /* the centres xa + 0.5 .. xb - 0.5 and ya + 0.5 .. yb - 0.5 */
-        uv_edge_axis(xa, xb, ua, ub, &s_uv_box[0], &s_uv_box[2]);
-        uv_edge_axis(ya, yb, va, vb, &s_uv_box[1], &s_uv_box[3]);
+        uv_edge_axis(xa, xb, ua, ub, &s_uv_box[bx], &s_uv_box[bx + 2]);
+        uv_edge_axis(ya, yb, va, vb, &s_uv_box[by], &s_uv_box[by + 2]);
     }
     if (frac) { ua = qu[0]; ub = qu[1]; va = qv[0]; vb = qv[1]; }
-    put_vert(sx0, sy0, z, 1.0f, ua, va, fog, r, g, bb_, a);
-    put_vert(sx1, sy0, z, 1.0f, ub, va, fog, r, g, bb_, a);
-    put_vert(sx0, sy1, z, 1.0f, ua, vb, fog, r, g, bb_, a);
-    put_vert(sx1, sy0, z, 1.0f, ub, va, fog, r, g, bb_, a);
-    put_vert(sx1, sy1, z, 1.0f, ub, vb, fog, r, g, bb_, a);
-    put_vert(sx0, sy1, z, 1.0f, ua, vb, fog, r, g, bb_, a);
+    put_sprite_vert(sx0, sy0, z, ua, va, turned, fog, r, g, bb_, a);
+    put_sprite_vert(sx1, sy0, z, ub, va, turned, fog, r, g, bb_, a);
+    put_sprite_vert(sx0, sy1, z, ua, vb, turned, fog, r, g, bb_, a);
+    put_sprite_vert(sx1, sy0, z, ub, va, turned, fog, r, g, bb_, a);
+    put_sprite_vert(sx1, sy1, z, ub, vb, turned, fog, r, g, bb_, a);
+    put_sprite_vert(sx0, sy1, z, ua, vb, turned, fog, r, g, bb_, a);
     memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
     if (s_tvcpu) {   /* the twin's vertices draw above 1x: the alignment and range above, for them */
         float tua = ul, tub = ur, tva = vt, tvb = vbm, box[4];
@@ -10167,15 +10187,15 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
         }
         memcpy(box, k_uv_box_free, sizeof box);
         if (!glyph_bound && uv_edge_applies_at(s_tscale, persp)) {
-            uv_edge_axis(xa, xb, tua, tub, &box[0], &box[2]);
-            uv_edge_axis(ya, yb, tva, tvb, &box[1], &box[3]);
+            uv_edge_axis(xa, xb, tua, tub, &box[bx], &box[bx + 2]);
+            uv_edge_axis(ya, yb, tva, tvb, &box[by], &box[by + 2]);
         }
         if (frac) { tua = qu[0]; tub = qu[1]; tva = qv[0]; tvb = qv[1]; }
         const float tu[6] = { tua, tub, tua, tub, tub, tua }, tv[6] = { tva, tva, tvb, tva, tvb, tvb };
         for (uint32_t i = 0; i < 6u; i++) {
             GpuVert *o = &s_tvcpu[first + i];
-            o->u = tu[i];
-            o->v = tv[i];
+            o->u = turned ? tv[i] : tu[i];
+            o->v = turned ? tu[i] : tv[i];
             memcpy(o->box, box, sizeof box);
         }
     }

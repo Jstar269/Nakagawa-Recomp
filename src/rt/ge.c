@@ -6259,6 +6259,16 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
         if (handled) { s_stat.gpuprim++; return; }
     }
 
+    /* From here on u is the coordinate that runs across the sprite and v the one that runs down it.
+     * A turned sprite (ge_sprite_turned) swaps the two; the sampling below swaps them back. */
+    const int turned = ge_sprite_turned(p0, p1);
+    Vtx turn[2];
+    if (turned) {
+        turn[0] = *p0; turn[0].u = p0->v; turn[0].v = p0->u;
+        turn[1] = *p1; turn[1].u = p1->v; turn[1].v = p1->u;
+        p0 = &turn[0]; p1 = &turn[1];
+    }
+
     int xa=(int)fminf(p0->x,p1->x), xb=(int)fmaxf(p0->x,p1->x);
     int ya=(int)fminf(p0->y,p1->y), yb=(int)fmaxf(p0->y,p1->y);
     /* A through-mode sprite covers the pixel centres inside its 28.4 corners and samples from
@@ -6338,13 +6348,13 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
     who_init();
     if (s_who_x >= 0 && s_who_x >= xa && s_who_x < xb && s_who_y >= ya && s_who_y < yb && s_pixwho_n < 400) {
         s_pixwho_n++;
+        const float who_u = u_start + (float)(s_who_x - xa) * u_dir, who_v = v_start + (float)(s_who_y - ya) * v_dir;
         fprintf(stderr,
                 "PIXWHO f=%" PRIu32 " SPRITE persp=%d rect=(%d,%d)-(%d,%d) uv=(%.2f,%.2f) "
                 "tex=0x%08" PRIx32 " fmt=%" PRIu32 " size=%dx%d bufw=%" PRIu32 " filter=0x%08" PRIx32 " wrap=0x%08" PRIx32 " "
                 "rgba=(%d,%d,%d,%d) scissor=%d,%d-%d,%d\n",
                 s_ge_frame, persp, xa, ya, xb, yb,
-                u_start + (float)(s_who_x - xa) * u_dir,
-                v_start + (float)(s_who_y - ya) * v_dir,
+                turned ? who_v : who_u, turned ? who_u : who_v,
                 ge.tex_addr, ge.tex_fmt & 0xFu, ge.tex_w, ge.tex_h, ge.tex_bufw,
                 ge.tex_filter, ge.tex_wrap, p1->r, p1->g, p1->b, p1->a,
                 ge.scis_x1, ge.scis_y1, ge.scis_x2, ge.scis_y2);
@@ -6355,7 +6365,7 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
         for (int x = xa; x < xb; x++) {
             float u = u_start + (float)(x - xa) * u_dir;
             int r, g, b, a;
-            if (!shade(u, fv, rho2, spr_auto16, sq, fog, p1->r, p1->g, p1->b, p1->a, &r, &g, &b, &a)) continue;
+            if (!shade(turned ? fv : u, turned ? u : fv, rho2, spr_auto16, sq, fog, p1->r, p1->g, p1->b, p1->a, &r, &g, &b, &a)) continue;
             put_px_rgba_tested(x, y, pz, use_z, r, g, b, a);
         }
     }

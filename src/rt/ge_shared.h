@@ -266,6 +266,15 @@ static inline int ge_vtx_finite(const GeVtx *v) {
 /* A sprite corner on the 28.4 grid, rounded as raster_tri rounds a triangle's vertices. */
 static inline float ge_sprite_snap(float v) { return floorf(v * 16.0f + 0.375f) * (1.0f / 16.0f); }
 
+/* Does a sprite turn its texture by 90 degrees? It does when its first vertex is the top right or
+ * the bottom left corner on the screen: u then runs down the sprite, from the first vertex's row to
+ * the second's, and v across it. From the top left or the bottom right corner u runs across and v
+ * down. Both renderers follow it, in through and transform mode (#5668).
+ * PSP recording: pspautotests gpu/textures/rotate.expected (all four corner orders; nearest filter). */
+static inline int ge_sprite_turned(const GeVtx *p0, const GeVtx *p1) {
+    return (p0->x < p1->x && p0->y > p1->y) || (p0->x > p1->x && p0->y < p1->y);
+}
+
 /* One axis of a through-mode sprite, shared by the software rasterizer (ge.c fill_sprite) and the
  * Vulkan one (gpu_sdl3vk/ge_gpu.c hook_sprite) so the two paths cover and sample the same pixels
  * (#1300). The corners `a` and `b` (either order) are snapped to the 28.4 grid as raster_tri snaps
