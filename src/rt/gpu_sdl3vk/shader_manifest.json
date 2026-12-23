@@ -5,26 +5,26 @@
       "--target-env=vulkan1.1"
     ],
     "target_environment": "vulkan1.1",
-    "version": "shaderc 2023.8-1build1\nspirv-tools 2023.6~rc1-2\nglslang 14.0.0-2\n\nTarget: SPIR-V 1.0"
+    "version": "shaderc v2026.5-rc1 v2026.4-24-ga990be0\nspirv-tools v2026.5 v2022.4-1469-gbae21b0e\nglslang 11.1.0-1690-gd1af4663\n\nTarget: SPIR-V 1.0"
   },
   "schema_version": 1,
   "shaders": [
     {
       "embedded": "psp_vert.inc",
-      "embedded_sha256": "cab93f39af61048c8d8a8dcb2986ec6154db38370891636e31247078a8275322",
+      "embedded_sha256": "52bedcef06b4eb86f8bbf02f26aeafa4efffd719aa9cbbe0f1643b21c9583944",
       "source": "shaders/psp.vert",
       "source_sha256": "85c46c9d0a66da92f8cda97c7bc4a293e983718a0e884fc760c95bf6582f2c41",
       "spirv_bytes": 1940,
-      "spirv_sha256": "144b71fae2955823be9a17d6604176b2ae3ff62c4677a6da2ece2f07fd24b6ee",
+      "spirv_sha256": "07291398f54c27b09e628d0581955dc4c2f976f35559df529b0f014cad58a3bf",
       "stage": "vert"
     },
     {
       "embedded": "psp_frag.inc",
-      "embedded_sha256": "2675e5780822effaf4677b5a04b7a472456bfce148a218b0f2dfb913bc5cf1b1",
+      "embedded_sha256": "b4ccf5fdedb312d4400e18afab267848d7ca161527f2ab59dcb065b8d67aee15",
       "source": "shaders/psp.frag",
       "source_sha256": "2c61a67c8f39894f10d0ef48004f2b347d71d12123935db354826c3836c62976",
       "spirv_bytes": 64820,
-      "spirv_sha256": "3ae71cacc59259b8b82f3b7e7b65442ee24d8ff7879927def8547a905d55ca8b",
+      "spirv_sha256": "a260043ea452c5b29134d700375444cbbb3faead6267301496007cbea7bcd42d",
       "stage": "frag"
     },
     {
@@ -32,146 +32,146 @@
         "SR_DST_INTERLOCK"
       ],
       "embedded": "psp_frag_rmw.inc",
-      "embedded_sha256": "fe52fc2f12704b73bd18572f8a09ac58407766385791287730575936fd23f4bd",
+      "embedded_sha256": "25aa2fd7b4b0cf58446eb649ffd67262774c1c7ea9a0b40dacb8b8a71620b34a",
       "source": "shaders/psp.frag",
       "source_sha256": "2c61a67c8f39894f10d0ef48004f2b347d71d12123935db354826c3836c62976",
       "spirv_bytes": 68288,
-      "spirv_sha256": "be8d15f56eabe39650ba992b241bb8260fa8cdf805b3739a9657d57d49a500ae",
+      "spirv_sha256": "ec03cfb208ff1ce523d915fd6011f61de0ba493e3513148969b76bf1e5dd091f",
       "stage": "frag"
     },
     {
       "embedded": "psp_tnl_vert.inc",
-      "embedded_sha256": "8031c46d3d9d1b649a776d41363a6cc9344235d2f3ced034ef8192ef1089d976",
+      "embedded_sha256": "400bf51cb15cc92cbc063cd7af8f09599d5f9f45403f4d5f84f7a729ca4a13c3",
       "source": "shaders/psp_tnl.vert",
       "source_sha256": "fd36683226295712d127f660d640f5600bea4067e638583ff73d1e9e3b000120",
-      "spirv_bytes": 74932,
-      "spirv_sha256": "933700eccb798b69b15cc1fcb0d361236315919067f5def1f1613359611e68f5",
+      "spirv_bytes": 74668,
+      "spirv_sha256": "af506d243c856101869fbab71d80854b81fb1b9a21d767bdcd86b5a4c8d92d7e",
       "stage": "vert"
     },
     {
       "embedded": "ace_match_comp.inc",
-      "embedded_sha256": "f45cddebf96394c8944fd00c050fb6c00b4dc71de2625a953aa683115046b633",
+      "embedded_sha256": "9236dc4fa1f4caffd0b0c487351d1aae2bf9fd4c66a351fec3a9062d3f6d4be1",
       "source": "shaders/ace_match.comp",
       "source_sha256": "dd56133da4cccdabd8b262d43dd5d728001bc7a7c7133aeecd43ed2222c0552c",
-      "spirv_bytes": 24936,
-      "spirv_sha256": "24174e3748015fcf3b6259a8601c317a72bd624bab21915f63fe1ae928d1082f",
+      "spirv_bytes": 24960,
+      "spirv_sha256": "20c92b1569f0d2126e987423c58eb39f88032bfa0c6e8e3fa8c96ad226dc60dc",
       "stage": "comp"
     },
     {
       "embedded": "ace_compose_comp.inc",
-      "embedded_sha256": "293f62f7f7dd70d57577e86c157fe5cad19a19e82f21b3cb989278da9e4ee89c",
+      "embedded_sha256": "dedd20fc7fe95a3541757aa0809590f0bc6c87764c8c52907f2e09c7a802e2d0",
       "source": "shaders/ace_compose.comp",
       "source_sha256": "f17b7a976f50a0c190b59513fde1f945eadd28d2895fad7e2b09faea1178dc9b",
-      "spirv_bytes": 14624,
-      "spirv_sha256": "0852d047861add0529eee0ee68500ebaa842b4e31bf6392d8f123c1b1810f888",
+      "spirv_bytes": 14660,
+      "spirv_sha256": "caf0c02b61f2a6f4510bc7f5265f9f87ba74d76b076eb7700d2b12f12db7b28a",
       "stage": "comp"
     },
     {
       "embedded": "ace_measure_comp.inc",
-      "embedded_sha256": "a1185ddd29581fd5b5d4392740e293f26faa30043d9377435005c2700ed7a3d8",
+      "embedded_sha256": "1335a95264de65f0b216f4cb51e3769c1851908464e9bc055dae3482a4b343a4",
       "source": "shaders/ace_measure.comp",
       "source_sha256": "552379e86a54d5ed1ed9c2f67e1aebcb9c7c0f46bf0c251447f72f47cf10320a",
       "spirv_bytes": 5248,
-      "spirv_sha256": "8e99f35a07af42d1678edd25c66ca9ff1d13790742466ecdb802b40ed5e41849",
+      "spirv_sha256": "162be822b72bc1a6e30a2fc0568f6a98465e355b2154a4862ee9390e0b1618c4",
       "stage": "comp"
     },
     {
       "embedded": "fsr1_easu_comp.inc",
-      "embedded_sha256": "348c6845b98a0844edc1c430d4ff7f4d29a73a9cf509c6463f5c8b2c2b43771e",
+      "embedded_sha256": "23fda4c8a7dce5b0cc2af48fe6cd10faa272963f844b36d0dd395678beacbe8f",
       "source": "shaders/fsr1_easu.comp",
       "source_sha256": "6097066e6cfa3657e35877557349eeabbb7bafe620344d91df90899cd34ddc4d",
-      "spirv_bytes": 36964,
-      "spirv_sha256": "a0658afdc9f394253b1b79b3b37641f7b12698f2af99b55a6a986c01b9403243",
+      "spirv_bytes": 36868,
+      "spirv_sha256": "57a467ff2a7189227ebb5b487b88b77813ab2ca35b9852514d83a9bc84d3e162",
       "stage": "comp"
     },
     {
       "embedded": "fsr1_rcas_comp.inc",
-      "embedded_sha256": "37b2e12fb20ded8de96c1cd508ca68e7d287e22072ab86cefd766c3a4a007a91",
+      "embedded_sha256": "dd213f53692cf6f812cb081a9b0e61df4c3e90316b5b9c7c2c56ce309e38b172",
       "source": "shaders/fsr1_rcas.comp",
       "source_sha256": "4bbd5513d9acfb4fb73e0db36bc034e1150c087b6514ff31374ba9d62ecbc2fa",
       "spirv_bytes": 16976,
-      "spirv_sha256": "a55ca7cb45e81c4eda3a61b8f8d5535a3dc29716266e068e9c55440fbb5e51b3",
+      "spirv_sha256": "492a9dd7802bc46ab219022f044cf3c619dbaf769fde542fdcc8b9417f0656cd",
       "stage": "comp"
     },
     {
       "embedded": "anime4k_cnn_x2_m_0_comp.inc",
-      "embedded_sha256": "5f2b09a977cff943f20eb646a9ac543fbf4b411f849ac36e3d8d7c59adf43efc",
+      "embedded_sha256": "6028c48ed7f58829d58fa24edcd2686db8d5f60570b7fc3e6a5bd20be9e2fce7",
       "source": "shaders/anime4k_cnn_x2_m_0.comp",
       "source_sha256": "86233a317def05d87d74f76548262706c1aa01db8610a56aacc09d1c0862ff6a",
       "spirv_bytes": 7080,
-      "spirv_sha256": "8bb7652ccc1c0af6c5311e91cda23d8670ede4f5f0c24bc24030c0c37c830844",
+      "spirv_sha256": "23fe88d4b10a0e51e3bcfaeb84d094f1e0c7b963ba9ef81556314a2888fae3e9",
       "stage": "comp"
     },
     {
       "embedded": "anime4k_cnn_x2_m_1_comp.inc",
-      "embedded_sha256": "0f9c3baa1c15c6d86478343aeac7359a667d87ae27ce05848c8752ed38c7167f",
+      "embedded_sha256": "8f3d9ac074c862e1adcf4fd1b21a3a63c6f4cc6f69f5714b4fe490d652d3dc0e",
       "source": "shaders/anime4k_cnn_x2_m_1.comp",
       "source_sha256": "b0f24f9dff7ee14f3d050b6bfbc2c4126a4804804fed26d1e0f90580daebeb13",
       "spirv_bytes": 14900,
-      "spirv_sha256": "ccdd8b0d735afde29dac71f981d24c1b33fd548546b06de93dd113d41cf1550b",
+      "spirv_sha256": "7fd5355af0b6430844880830159b046f86f39c114595540abf15e3565477513c",
       "stage": "comp"
     },
     {
       "embedded": "anime4k_cnn_x2_m_2_comp.inc",
-      "embedded_sha256": "bf4507b1c787b711bfc863cafc13a4d175ab87a81ecf0372767b63a64dbc7334",
+      "embedded_sha256": "a1613ead97aff0c2d0c624a43c4f5f12ca3a383c1371c66140b338ee9efbdda3",
       "source": "shaders/anime4k_cnn_x2_m_2.comp",
       "source_sha256": "91a781ceb9775fd0baeb24fa3d2987415e161c26d67e842ca75ce6a6d69746e7",
       "spirv_bytes": 14900,
-      "spirv_sha256": "58222b5d09bb9ef12fa62f8ee370053ef33be3e59d5156b773fe5d0809a680de",
+      "spirv_sha256": "6046fa4a8fdc26d83ddb2df85679b8966e815f8ece166b433aeebc708063dd39",
       "stage": "comp"
     },
     {
       "embedded": "anime4k_cnn_x2_m_3_comp.inc",
-      "embedded_sha256": "bade6c879e84fa48b4a3e4382d3a8e08461360483143eea01b25a3c7ef9cd164",
+      "embedded_sha256": "53b8a80ef08e414f89c58b0cebecb59dbf09b397bfed9e20277dccfe424229ea",
       "source": "shaders/anime4k_cnn_x2_m_3.comp",
       "source_sha256": "4347216d7d0723d6568a296b3f75f705cf3bb31b2900be4de624b803d53552ae",
       "spirv_bytes": 14900,
-      "spirv_sha256": "e1d459ce3662304d796478e7886ddbb10ba5de9f5f28d6f1cb847be5abbd7abe",
+      "spirv_sha256": "8f189b533cb7b5e6135d0830aec42bab98d7832a6f426038e95fc6cf0eff7edc",
       "stage": "comp"
     },
     {
       "embedded": "anime4k_cnn_x2_m_4_comp.inc",
-      "embedded_sha256": "a34ff1b2a82d72042b604cf4fe8bea532fde209d4fdf4ef0b488e03e074b5096",
+      "embedded_sha256": "de3fffccb451fb470546d7b1c3d9a33f896a9c516acb23318b10b4860f19f614",
       "source": "shaders/anime4k_cnn_x2_m_4.comp",
       "source_sha256": "8f29006e73653e8a9dd883245407b29a4beb29c5d049d1c71ced44428a945f40",
       "spirv_bytes": 14900,
-      "spirv_sha256": "e94a2258d9ff1ed659d8a1e59b618e826b08a817b7355435305054001d2bded3",
+      "spirv_sha256": "e7c91413779605271331fa7dae0e565b6906d51cb0992a98abb09defa2a81b02",
       "stage": "comp"
     },
     {
       "embedded": "anime4k_cnn_x2_m_5_comp.inc",
-      "embedded_sha256": "54b5e101259d645977bca9348913a1b6efe04f2a7cdaa3bea91de7d6ffc02d59",
+      "embedded_sha256": "8961a5e7d1336ba21eff39a61caf80abbaa5b2a7b208da5b2dad07ab45651cfd",
       "source": "shaders/anime4k_cnn_x2_m_5.comp",
       "source_sha256": "49e9a03daeaa0dd357e15fddb9044a7fa1d26b54242cc2451ceafe3d67543484",
       "spirv_bytes": 14900,
-      "spirv_sha256": "b549f951f067ae969d0a38c2a302b68036e2b40bbf07840636a9c82608cc093a",
+      "spirv_sha256": "0d2e3c725c24be1ffbbdcd3bf084e4d9742c4ba52407aaf8a0b89680073c83dc",
       "stage": "comp"
     },
     {
       "embedded": "anime4k_cnn_x2_m_6_comp.inc",
-      "embedded_sha256": "09a34dfe9e8474b543464bc5b444cd8a22d4b9be03ae764c6bf1c7065b4e32b8",
+      "embedded_sha256": "813a2d630ede9b5d513ea6a4f2e882264a9008c1ca7df1e5a189d3313e1f36dd",
       "source": "shaders/anime4k_cnn_x2_m_6.comp",
       "source_sha256": "d4384490b4ee18d2fd3fb8648e91bfae87b366dd3b8fef57c47cdb08d466298b",
       "spirv_bytes": 14900,
-      "spirv_sha256": "995d21290460de229a0a9e65d3330f752ad25e482a1d1e92d82be2deb89b6e6a",
+      "spirv_sha256": "443ba649f412baa58bcd170e13555faef83b3ae0e974a611e21dd18dc2847c11",
       "stage": "comp"
     },
     {
       "embedded": "anime4k_cnn_x2_m_7_comp.inc",
-      "embedded_sha256": "f41455d4e03bbd55d4d47c05d7c448647acdab6d8ca901f35957f2d7c67a128c",
+      "embedded_sha256": "9a9bb42d8e50a4ad4ee5dd601087df8f53861e723915d04a827b202fc04a37a9",
       "source": "shaders/anime4k_cnn_x2_m_7.comp",
       "source_sha256": "d046874474b356764b1ba663b9d2c4d83ba8f3d45658fb81c366aeb22a0b9bc9",
       "spirv_bytes": 10408,
-      "spirv_sha256": "72bd0e0dc1c7d9e8f439af029b80b4fc1f5c80ebd02feddf58ed6323fb788d29",
+      "spirv_sha256": "ba1a506a2a1e011567af8818b1f07e15b97f843cd7c567bd9525784e91af5a75",
       "stage": "comp"
     },
     {
       "embedded": "anime4k_cnn_x2_m_8_comp.inc",
-      "embedded_sha256": "9c80ecc7a4a894a83cdd3e4befa9be9725a319a7b3ed93b313df188f62fccbff",
+      "embedded_sha256": "d161848395932112e04a14d5899778047cfea9c6a1bd0f2a378817f8530844b8",
       "source": "shaders/anime4k_cnn_x2_m_8.comp",
       "source_sha256": "0d137f6ffc12f18da826c4739ecd5c0d07821b5b155b0cfc658104dc01cee99d",
       "spirv_bytes": 2848,
-      "spirv_sha256": "99ba891aa3273d77fbe19cd0480c7e1155d748aa5ea3daf447e2540aab76b9a1",
+      "spirv_sha256": "6743abaf8c31fee01fed007164b1c0d05fd5ed27a2c8bc5a48124d6fbdc68cd1",
       "stage": "comp"
     }
   ]

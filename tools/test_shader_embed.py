@@ -655,7 +655,7 @@ class DstReadVariantTests(unittest.TestCase):
     # dither (#3285, pc.bl.x bits 24-28), and before that the palette lookup of an 8888 render
     # target read as CLUT32 (#3216, u_pal in set 3); the module is the same with and without the
     # variant's #ifdef blocks in the source.
-    DEFAULT_FRAG_SPIRV_SHA256 = "3ae71cacc59259b8b82f3b7e7b65442ee24d8ff7879927def8547a905d55ca8b"
+    DEFAULT_FRAG_SPIRV_SHA256 = "a260043ea452c5b29134d700375444cbbb3faead6267301496007cbea7bcd42d"
 
     def manifest_entry(self, embedded: str) -> dict:
         manifest = shader_embed.load_manifest(shader_embed.MANIFEST)
