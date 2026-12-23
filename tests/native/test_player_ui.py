@@ -1138,6 +1138,15 @@ class PlayerUiIdSourceTests(unittest.TestCase):
     """Two controls with one PLAYER_UI_ID value share a layout element, and the second
     one's screen lays out empty (the title page's Report a problem and Rebuild once did)."""
 
+    def test_every_scripted_step_has_a_number_of_its_own(self) -> None:
+        """Two steps of the UI test script with one number run the first one's action for both.
+        Failing before: "Add this game build?" and "Build already running" shared one."""
+        header = (ROOT / "src" / "player" / "player_ui_test.h").read_text(encoding="utf-8")
+        steps = re.findall(r"(PLAYER_UI_TEST_ACTION_\w+)\s*=\s*(-?\d+)", header)
+        self.assertGreater(len(steps), 10)
+        numbers = [number for _, number in steps]
+        self.assertEqual([step for step in steps if numbers.count(step[1]) > 1], [])
+
     def test_every_player_ui_id_value_is_unique(self) -> None:
         header = (ROOT / "src" / "player" / "ui" / "player_ui_nk.h").read_text(encoding="utf-8")
         seen: dict[int, str] = {}
@@ -14026,6 +14035,74 @@ class NativePlayerUiTests(unittest.TestCase):
                 run, _, _ = self.leave_run("KEY_SLASH", "TEXT=synth", "WAIT_MS=100", back,
                                            "WAIT_MS=100", back)
                 self.assertEqual(self.screens(run), [self.LIBRARY_VIEW, self.LEAVE_VIEW])
+
+    ADD_BUILD_VIEW = ("library", "15")  # PLAYER_UI_ROUTE_ADD_BUILD
+    ADD_BUILD_CANCEL = str(0x4416)  # PLAYER_UI_ID_ADD_BUILD_CANCEL
+    ADD_BUILD_ADD = str(0x4417)  # PLAYER_UI_ID_ADD_BUILD_ADD
+
+    def add_build_run(self, *events: str, ask: str = "import") -> tuple[list[tuple[str, str]], list[str]]:
+        """A run that opens a game's page, asks "Add this game build?" and gives events: the
+        screens it showed, and the focuses the question had. The game has no package, so Add,
+        which runs the player's own launch, ends on its "Game not ready" card."""
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=500", "KEY_RETURN", "WAIT_MS=300", "WAIT_LAID_OUT=5000",
+                        f"ASK_ADD_BUILD={ask}", "WAIT_MS=200", "WAIT_LAID_OUT=5000", *events,
+                        "WAIT_MS=1500"), library_titles=1, wait_background=True, timeout=120.0)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        focus = [frame["next_focus"] for frame in frames if frame["next_route"] == self.ADD_BUILD_VIEW[1]]
+        return self.screens(run), [f for i, f in enumerate(focus) if i == 0 or focus[i - 1] != f]
+
+    def test_a_game_build_is_added_only_after_add(self) -> None:
+        """"Add this game build?" opens on Cancel. Cancel, Back, B and a press beside the card
+        close it and the game's page is back with nothing started; Add starts the launch. By
+        keyboard, controller, mouse and touch. A press on the card or on the bars closes nothing."""
+        page = self.TITLE_VIEW
+        beside, on_card, on_bar = "MOUSE_MOVE=30,360", "MOUSE_MOVE=640,345", "MOUSE_MOVE=30,10"
+        no = {
+            "keyboard Cancel": ("KEY_RETURN",), "Esc": ("KEY_ESCAPE",), "B": ("PAD_EAST",),
+            "Android Back": ("KEY_AC_BACK",), "controller Cancel": ("PAD_SOUTH",),
+            "a tap beside the card": (beside, "TOUCH_DOWN", "TOUCH_UP"),
+            "a click beside the card": (beside, "MOUSE_DOWN", "MOUSE_UP"),
+            "a click on Cancel": (f"MOUSE_ON={self.ADD_BUILD_CANCEL}", "MOUSE_DOWN", "MOUSE_UP"),
+        }
+        for label, events in no.items():
+            for ask in ("import", "replace"):
+                with self.subTest(answer=label, ask=ask):
+                    screens, focus = self.add_build_run(*events, ask=ask)
+                    self.assertEqual(focus[0], self.ADD_BUILD_CANCEL)
+                    self.assertEqual(screens[-2:], [self.ADD_BUILD_VIEW, page])
+        yes = {
+            "keyboard": ("KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN"),
+            "controller": ("PAD_DPAD_RIGHT", "WAIT_MS=100", "PAD_SOUTH"),
+            "touch": (f"MOUSE_ON={self.ADD_BUILD_ADD}", "TOUCH_DOWN", "TOUCH_UP"),
+        }
+        for label, events in yes.items():
+            with self.subTest(add=label):
+                screens, focus = self.add_build_run(*events)
+                self.assertEqual(focus[0], self.ADD_BUILD_CANCEL)
+                self.assertEqual(screens[-1][0], "error", "the launch ran, for a game with no package")
+        # Leaving the app with Add in focus and coming back starts at Cancel again.
+        screens, focus = self.add_build_run("KEY_RIGHT", "WAIT_MS=100", "FOCUS_LOST", "WAIT_MS=300",
+                                            "FOCUS_GAINED", "WAIT_MS=300")
+        self.assertEqual(focus, [self.ADD_BUILD_CANCEL, self.ADD_BUILD_ADD, self.ADD_BUILD_CANCEL])
+        self.assertEqual(screens[-1], self.ADD_BUILD_VIEW)
+        # A card over the question ends it, also with the focus on Add; the page is back after it.
+        for card in ("ASK_ADD_BUILD=card-over", "ASK_ADD_BUILD=view-over"):
+            with self.subTest(over=card):
+                screens, focus = self.add_build_run(
+                    "KEY_RIGHT", "WAIT_MS=100", card, "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=300")
+                self.assertEqual(focus, [self.ADD_BUILD_CANCEL, self.ADD_BUILD_ADD])
+                self.assertEqual(screens.count(self.ADD_BUILD_VIEW), 1, f"it does not come back: {screens}")
+                self.assertIn("error", [view for view, _ in screens])
+                self.assertEqual(screens[-1][0], "library")
+        for label, events in {"on the card": (on_card, "MOUSE_DOWN", "MOUSE_UP"),
+                              "on the top bar": (on_bar, "MOUSE_DOWN", "MOUSE_UP"),
+                              "beside, let go on the card": (beside, "MOUSE_DOWN", on_card, "MOUSE_UP"),
+                              "on the card, let go beside": (on_card, "MOUSE_DOWN", beside, "MOUSE_UP")}.items():
+            with self.subTest(press=label):
+                screens, _ = self.add_build_run(*events)
+                self.assertEqual(screens[-1], self.ADD_BUILD_VIEW, "the question stays")
 
     STOP_ROUTE = "6"  # PLAYER_UI_ROUTE_STOP
     STOP_KEEP = str(0x4411)  # PLAYER_UI_ID_STOP_KEEP
