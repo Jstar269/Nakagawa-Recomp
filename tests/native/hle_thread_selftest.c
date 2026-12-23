@@ -32222,6 +32222,37 @@ static void test_display_capture_windows_alone_select_fbsnap(void) {
     sr_fbcap_test_reset_config();
 }
 
+/* #3902: a capture the busy slot refuses is asked for again at the next present instead of
+ * waiting out the whole SR_FBSNAP cadence. Failing before: the refused request used the slot up,
+ * so nothing was armed for the next SR_FBSNAP vblanks. */
+static void test_display_capture_refused_arm_is_asked_again(void) {
+    reset_fixture();
+    sr_hle_init();
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    hle_test_setenv("SR_FBSNAP", "8");
+    hle_test_setenv("SR_FBDUMP", "");
+    hle_test_setenv("SR_FBSNAP_WINDOWS", "");
+    sr_fbcap_test_reset_config();
+    s_test_gui_on = 1;
+    uint32_t v = 0;
+    sr_display_advance_vcount(8u);   /* the first cadence boundary is due */
+    s_cap_arm_accept = 0;
+    expect(capture_test_flip(&cpu, &v) == 1u, "a due present asks for its capture");
+    expect(capture_test_flip(&cpu, &v) == 1u, "a refused capture is asked for at the next present");
+    s_cap_arm_accept = 1;
+    expect(capture_test_flip(&cpu, &v) == 1u, "and again until the slot takes it");
+    for (int i = 0; i < 7; i++)
+        expect(capture_test_flip(&cpu, &v) == 0u, "the cadence counts from the capture that was taken");
+    s_cap_arm_accept = 0;
+    expect(capture_test_flip(&cpu, &v) == 1u, "the next capture is due eight vblanks after it");
+
+    hle_test_setenv("SR_FBSNAP", "");
+    s_cap_arm_accept = 1;
+    s_test_gui_on = 0;
+    sr_fbcap_test_reset_config();
+}
+
 /* No-frame watchdog observation boundary semantics.
  *
  * The no-frame watchdog reports a NO-NEW-FLIP observation, not a hang verdict:
@@ -84625,6 +84656,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_display_setframebuf_flip_accounting();
     test_display_capture_arms_on_latched_flip();
     test_display_capture_windows_alone_select_fbsnap();
+    test_display_capture_refused_arm_is_asked_again();
     test_watchdog_no_new_frame_observation();
     test_watchdog_summary_names_running_thread();
     test_watchdog_fires_on_boundary_crossing_not_exact_multiple();
