@@ -271,8 +271,9 @@ enum { F_TEX = 1, F_RGBA = 2, F_DBL = 4, F_FOG = 8, F_PERSP = 16, F_CLEAR = 32,
        F_HOSTMIP = 8388608 };              /* bit 23: a host-built mip chain is bound (tex_mips.h) */
 #define F_FMT_SHIFT 10                     /* bits 10-11: framebuffer psm for quantization */
 /* bits 17-19 (cfg[0] bits 25-27): the bound texture is a scaled copy (tex_scale.h), factor =
- * value + 1 (for a pack's image, the steps nk_texrepl_lattice gives a guest texel); 0 for every guest
- * texture and render target, so the shader samples exactly as before. Bit 16 is left for the 32-bit colour chain's flag (#2050). */
+ * value + 1 (for a pack's image, the steps nk_texrepl_lattice gives a guest texel); 0 for every
+ * guest texture and render target, so the shader samples exactly as before. Bit 16 is left for the
+ * 32-bit colour chain's flag (#2050). */
 #define F_TSCALE_SHIFT 17
 /* bit 20 (cfg[0] bit 28): the GE color test, bits 21-22 its function; fixa[3] and fixb[3] carry
  * the masked reference and the mask (psp.frag). */
@@ -7337,17 +7338,18 @@ static void tex_xs_offer(TexEnt *e, uint64_t hash, uint32_t levels) {
         repl = (XsRepl){ e->w * repl_f, e->h * repl_f, 1, e->w, e->h, 0 };
     }
     if (e->xs.repl_factor != repl_f || memcmp(&e->xs.repl, &repl, sizeof(repl)) != 0) {
-        /* The content's replacement changed (or went away): the held copy is the wrong size. */
+        /* The content's replacement changed (or went away): the held copy is the wrong size. It retires
+         * behind the recordings that may sample it, so a texture that takes images of several sizes in
+         * turn never waits for the GPU. */
         if (e->xs.factor) {
-            if (!submit_pending() || !cmd_drain(GEGPU_BOUNDARY_LIFETIME)) {
+            const uint64_t serial = e->xs.serial;
+            const uint64_t soft_serial = e->xs.soft_serial, soft_hash = e->xs.soft_hash;
+            if (!submit_pending() || !tex_xs_retire(e)) {
                 if (have_hit) nk_texrepl_unpin_chain(s_repl, &chain);
                 e->xs.retry = XS_RETRY_BUDGET;
                 e->xs.retry_present = xs_now();
                 return;
             }
-            const uint64_t serial = e->xs.serial;
-            const uint64_t soft_serial = e->xs.soft_serial, soft_hash = e->xs.soft_hash;
-            tex_xs_free(e);
             e->xs.serial = serial;
             e->xs.soft_serial = soft_serial;   /* the match just made stays made */
             e->xs.soft_hash = soft_hash;
@@ -7460,6 +7462,7 @@ static int tex_xs_store(TexEnt *e, const NkTexScaleResult *r) {
     const uint32_t sw = (uint32_t)r->image_w, sh = (uint32_t)r->image_h, levels = (uint32_t)r->levels;
     const uint64_t bytes = nk_tex_scale_image_bytes(r->image_w, r->image_h, r->levels);
     if (e->xs.factor && (e->xs.factor != r->factor || e->xs.bytes != bytes)) return 0;
+    if (e->xs.repl_factor && (e->xs.repl.w != r->image_w || e->xs.repl.h != r->image_h || e->xs.repl.levels != r->levels)) return 0;
     if (!e->xs.factor) {
         /* Other copies may have taken the budget since the offer: free idle ones, or wait. */
         if (!tex_xs_reclaim(e, bytes) || !nk_tex_scale_budget_take(bytes)) {
