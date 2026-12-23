@@ -15,15 +15,16 @@
 /* 0x00061e74 is the game's newlib FILE write callback used by the module-processing log
  * stream. It is a valid MIPS function entry (jr ra; move v0,zero), but lies in the four-byte
  * gap between codegen's f_00061e4c and f_00061e7c discoveries and therefore misses sr_lookup.
- * The actual callback ABI is write(cookie, buffer, byte_count). Treat the diagnostic stream as
+ * The callback ABI is newlib's write(cookie, buffer, byte_count): a0 is the stream's cookie, a1
+ * the text and a2 its length, and the text has no NUL of its own. Treat the diagnostic stream as
  * a sink and report the complete byte count; returning zero makes __sfvwrite_r retry/stall.
  * sr_syscall applies the standard caller-saved/HI/LO DEADBEEF poison after this returns. */
 static uint32_t h_ModuleStreamWrite(CpuState *s) {
-    uint32_t buf = s->r[4];
+    uint32_t buf = s->r[5], count = s->r[6];
     if (sr_inrange(buf)) {
         char temp[512];
-        int i;
-        for (i = 0; i < 511; i++) {
+        uint32_t i;
+        for (i = 0; i < 511u && i < count; i++) {
             if (!sr_inrange(buf + i)) break;
             char c = (char)MEM_R8(buf + i);
             if (c == '\0') { temp[i] = '\0'; break; }

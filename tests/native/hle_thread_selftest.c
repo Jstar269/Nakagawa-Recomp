@@ -63267,12 +63267,17 @@ static void test_guest_log_framing(void) {
     hle_test_setenv("SR_HLELOG", "1");
     const uint32_t buf = FIXTURE_LOW_RAM(0x00240c00u);
     fd_guest_copy(buf, text, sizeof(text));
+    /* The newlib stream write takes (cookie, buffer, byte count), so its cookie is another
+     * address than its text. MUTANT: read the text from a0 -- the cookie's bytes are logged. */
+    static const char cookie_text[] = "cookie bytes";
+    const uint32_t cookie = buf + 0x600u;
+    fd_guest_copy(cookie, cookie_text, sizeof(cookie_text));
     const uint32_t out = std_handle_call(0xa6bab2e9u, 0, 0, 0);
     const uint32_t err = std_handle_call(0xf78ba90au, 0, 0, 0);
     const struct { uint32_t nid, arg; const char *prefix, *name; } writers[] = {
         {0x13a5abefu, buf, "GAMELOG: ", "sceKernelPrintf"},
         {0xcab439dfu, buf, "GAMELOG: ", "printf"},
-        {0x00061e74u, buf, "MODULE_LOG: ", "newlibModuleStreamWrite"},
+        {0x00061e74u, cookie, "MODULE_LOG: ", "newlibModuleStreamWrite"},
         {0x42ec03acu, out, "SCETYPEWRITE[1]: ", "sceIoWrite stdout"},
         {0x42ec03acu, err, "SCETYPEWRITE[2]: ", "sceIoWrite stderr"},
         {0x0facab19u, out, "SCETYPEWRITE[1]: ", "sceIoWriteAsync stdout"},
@@ -63295,8 +63300,17 @@ static void test_guest_log_framing(void) {
         expect(strstr(log, writers[i].prefix) && strstr(log, "diagnostic") &&
                strstr(log, "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE") &&
                strstr(log, "BOOT_EVENT phase=first_frame") &&
-               !strstr(log, "\nSEMANTIC_BOUNDARY:") && !strstr(log, "\nBOOT_EVENT "), writers[i].name);
+               !strstr(log, "\nSEMANTIC_BOUNDARY:") && !strstr(log, "\nBOOT_EVENT ") &&
+               !strstr(log, cookie_text), writers[i].name);
     }
+    /* Its text ends at the byte count, not at a NUL: newlib passes a slice of its buffer.
+     * MUTANT: drop the count bound -- the bytes after the slice are logged too. */
+    rt_capture_begin();
+    expect(std_handle_call(0x00061e74u, cookie, buf, 4u) == 4u,
+           "guest log: the module stream write reports its byte count");
+    const char *slice = rt_capture_end();
+    expect(strstr(slice, "MODULE_LOG: diag") && !strstr(slice, "diagnostic"),
+           "guest log: the module stream write logs only the bytes it was given");
     /* A full printf buffer plus its prefix crosses the Android pump's line limit. */
     char long_line[1024];
     memset(long_line, 'x', sizeof(long_line) - 1u);
