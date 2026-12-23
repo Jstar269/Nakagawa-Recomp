@@ -14,6 +14,9 @@
  *   - jobs: a queued job returns the same pixels with its serial and hash; a held queue keeps a
  *     job queued and a full one refuses the next; nothing waits for a worker; the host-memory cap
  *     refuses the job that would pass it, and can_submit always gives submit's answer;
+ *   - images (a texture pack's, any size): with every mip level given the image comes back at once as it
+ *     was; missing levels are made on a worker from the last one given; a size, level count or factor
+ *     out of range is refused, and the host-memory cap counts every level;
  *   - host peak: a job counts the scratch its scale makes as well as its source and result, so
  *     the jobs taken stay under the cap even if all of them run at once, and none that fits is refused;
  *   - work jobs (the texture dump's): each runs once on a worker thread, held ones stay queued
@@ -347,6 +350,63 @@ static void test_jobs(void) {
           (unsigned long long)(st.refused_full - st0.refused_full), NK_TEX_SCALE_QUEUE + 2);
     nk_tex_scale_shutdown();
     if (!s_fail) printf("tex scale selftest: PASS jobs queued=%d held, full, ordered, sync\n", queued);
+}
+
+/* A texture pack's images (nk_tex_scale_submit_image): 5x3 with 3 levels, 5x3, 2x1 and 1x1. */
+static void test_images(void) {
+    uint32_t l0[15], l1[2] = { 0xFF111111u, 0xFF222222u }, l2 = 0xFF333333u, want[18];
+    for (uint32_t i = 0; i < 15u; i++) l0[i] = 0xFF4080C0u;
+    memcpy(want, l0, sizeof(l0));
+    memcpy(want + 15, l1, sizeof(l1));
+    want[17] = l2;
+    CHECK(nk_tex_scale_image_bytes(5, 3, 3) == sizeof(want) && nk_tex_scale_image_bytes(2048, 2048, 12) == 22369620u &&
+          !nk_tex_scale_image_bytes(5, 3, 4) && !nk_tex_scale_image_bytes(5, 3, 0) && !nk_tex_scale_image_bytes(0, 3, 1) &&
+          !nk_tex_scale_image_bytes(2049, 1, 1) && !nk_tex_scale_image_bytes(2048, 1, 13), "images: byte counts");
+    NkTexScaleImage img = { .w = 5, .h = 3, .levels = 3, .given = 3, .px = { l0, l1, &l2 }, .factor = 1 };
+    NkTexScaleResult r;
+    NkTexScaleStats st0, st1;
+    nk_tex_scale_stats(&st0);
+    nk_tex_scale_set_hold(1);   /* finished work needs no worker */
+    CHECK(nk_tex_scale_submit_image(51u, 9u, 16, 8, &img) && nk_tex_scale_take(&r) && r.serial == 51u && r.hash == 9u &&
+          r.w == 16 && r.h == 8 && r.factor == 1 && r.image_w == 5 && r.image_h == 3 && r.levels == 3 &&
+          memcmp(r.rgba, want, sizeof(want)) == 0, "images: an image with every level did not come back as it was");
+    nk_tex_scale_release(&r);
+    img.given = 1;
+    CHECK(nk_tex_scale_submit_image(52u, 9u, 16, 8, &img) && !nk_tex_scale_take(&r), "images: a held image was finished");
+    l0[0] = 0;                  /* the job owns its own copy */
+    nk_tex_scale_set_hold(0);
+    nk_tex_scale_wait_idle();
+    int same = nk_tex_scale_take(&r) && r.levels == 3;
+    for (int i = 0; same && i < 18; i++) same = r.rgba[i] == 0xFF4080C0u;
+    CHECK(same, "images: the missing levels of a one-colour image are not that colour");
+    nk_tex_scale_release(&r);
+    nk_tex_scale_stats(&st1);
+    CHECK(st1.scaled == st0.scaled && st1.taken == st0.taken + 2u, "images: counted as scales");
+    img.levels = 4;
+    CHECK(!nk_tex_scale_submit_image(53u, 9u, 16, 8, &img), "images: more levels than 5x3 has were taken");
+    img.levels = 3;
+    img.given = 4;
+    CHECK(!nk_tex_scale_submit_image(53u, 9u, 16, 8, &img), "images: more levels given than wanted were taken");
+    img.given = 0;
+    CHECK(!nk_tex_scale_submit_image(53u, 9u, 16, 8, &img), "images: an image with no level given was taken");
+    img.given = 1;
+    img.factor = 0;
+    CHECK(!nk_tex_scale_submit_image(53u, 9u, 16, 8, &img) && !nk_tex_scale_submit_image(53u, 9u, 16, 8, NULL),
+          "images: a factor of 0, or no image, was taken");
+    /* The largest chains: as many as fit the cap, every level counted, and no more. */
+    const uint64_t each = nk_tex_scale_image_bytes(2048, 2048, 12), cap = (uint64_t)NK_TEX_SCALE_HOST_MB << 20;
+    uint32_t *big = (uint32_t *)calloc(2048u * 2048u, sizeof(uint32_t));
+    img = (NkTexScaleImage){ .w = 2048, .h = 2048, .levels = 12, .given = 1, .px = { big }, .factor = 8 };
+    nk_tex_scale_set_hold(1);
+    int taken = 0;
+    while (big && taken < NK_TEX_SCALE_QUEUE && nk_tex_scale_can_submit_image(each) &&
+           nk_tex_scale_submit_image(60u + (uint64_t)taken, 1u, 256, 256, &img))
+        taken++;
+    CHECK((uint64_t)taken * each <= cap && ((uint64_t)taken + 1u) * each > cap && !nk_tex_scale_submit_image(80u, 1u, 256, 256, &img),
+          "images: %d of the largest images taken under the %u MiB cap", taken, NK_TEX_SCALE_HOST_MB);
+    nk_tex_scale_shutdown();   /* the held images are dropped unmade */
+    free(big);
+    if (!s_fail) printf("tex scale selftest: PASS images finished at once, missing levels made by a worker, bounds, cap\n");
 }
 
 /* The host bytes a running w x h scale by f holds at its peak, worked out here from what
@@ -1442,6 +1502,7 @@ int main(void) {
     test_golden();
     test_wrap_clamp();
     test_jobs();
+    test_images();
     test_host_cap();
     test_host_peak();
     test_work();

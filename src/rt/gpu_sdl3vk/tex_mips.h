@@ -231,4 +231,36 @@ static inline uint32_t nk_tex_mips_build(const NkTexMipsCurve *c, const uint32_t
     return n - 1u;
 }
 
+/* One level from the one above it at any size (the images of a texture pack, #2580, which need not be
+ * powers of two): each side halved and rounded down, at least 1, and each texel the mean of the area it
+ * covers above, colour in linear light and weighted by alpha as in nk_tex_mips_build. An odd side's
+ * middle texels are shared by how much of each falls to either side. */
+static inline void nk_tex_mips_halve(const NkTexMipsCurve *c, const uint32_t *src, uint32_t w, uint32_t h,
+                                     uint32_t *dst) {
+    const uint32_t dw = nk_tex_mips_dim(w, 1u), dh = nk_tex_mips_dim(h, 1u);
+    for (uint32_t y = 0; y < dh; y++) {
+        /* In units of 1/dh of a texel above: this texel covers [y * h, (y + 1) * h), texel j [j * dh, ...). */
+        const uint32_t y0 = y * h, y1 = y0 + h;
+        for (uint32_t x = 0; x < dw; x++) {
+            const uint32_t x0 = x * w, x1 = x0 + w;
+            float wr = 0, wg = 0, wb = 0, a = 0, pr = 0, pg = 0, pb = 0, k = 0;
+            for (uint32_t j = y0 / dh; j * dh < y1; j++) {
+                const uint32_t ya = j * dh > y0 ? j * dh : y0, yb = (j + 1u) * dh < y1 ? (j + 1u) * dh : y1;
+                for (uint32_t i = x0 / dw; i * dw < x1; i++) {
+                    const uint32_t xa = i * dw > x0 ? i * dw : x0, xb = (i + 1u) * dw < x1 ? (i + 1u) * dw : x1;
+                    const uint32_t p = src[(size_t)j * w + i];
+                    const float area = (float)(yb - ya) * (float)(xb - xa), pa = area * (float)(p >> 24) / 255.0f;
+                    const float r = c->lin[p & 0xFFu], g = c->lin[(p >> 8) & 0xFFu], b = c->lin[(p >> 16) & 0xFFu];
+                    wr += pa * r; wg += pa * g; wb += pa * b; a += pa;
+                    pr += area * r; pg += area * g; pb += area * b; k += area;
+                }
+            }
+            const float n = a > 0.0f ? a : k;
+            if (a > 0.0f) { pr = wr; pg = wg; pb = wb; }
+            dst[(size_t)y * dw + x] = nk_tex_mips_encode(c, pr / n) | (nk_tex_mips_encode(c, pg / n) << 8) |
+                                      (nk_tex_mips_encode(c, pb / n) << 16) | (nk_tex_mips_alpha_byte(a / k) << 24);
+        }
+    }
+}
+
 #endif /* NK_TEX_MIPS_H */

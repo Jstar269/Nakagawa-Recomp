@@ -25,6 +25,8 @@
  *     several IDAT chunks, and image data that unpacks past the image (a 64 MiB bomb under 81 keys);
  *   - DDS images: exact texels of DXT1, DXT3, DXT5, BGRA, BGRX, RGB and DX10 files worked out by hand,
  *     BC7 in every mode and partition against two other decoders' output, a mip chain inside one file, every cut length and every bad header field refused by name;
+ *   - a chain with every level pinned, the part of the texture a [hashranges] line gives its image, and the
+ *     steps a texel is sampled in for an image of any size;
  *   - the project sort on McIlroy's adversary, with packs in the order that costs qsort most;
  *   - [hashranges] indexed and capped; DEFLATE padding refused. With ignoreAddress (PPSSPP 2.0, #4137),
  *     a hash range at address 0 applies to every texture of that size with no range of its own; without
@@ -251,8 +253,6 @@ static void test_synthetic_pack(void) {
     CHECK(nk_texrepl_lookup(p, &id, &hit) == 1, "listed texture not replaced");
     CHECK(hit.w == 4 && hit.h == 4 && hit.rgba && hit.rgba[0] == 0xff0000ffu && hit.rgba[15] == 0xff0000ffu,
           "replacement pixels: %dx%d first %08x", hit.w, hit.h, hit.rgba ? hit.rgba[0] : 0u);
-    CHECK(nk_texrepl_factor(&hit, 4, 4) == 1 && nk_texrepl_factor(&hit, 2, 2) == 2 && nk_texrepl_factor(&hit, 3, 3) == 0,
-          "factor");
     nk_texrepl_unpin(p, &hit);
     /* A second lookup is served from memory. */
     NkTexReplStats st;
@@ -263,10 +263,9 @@ static void test_synthetic_pack(void) {
     nk_texrepl_stats(p, &st);
     CHECK(st.loaded == loaded && loaded == 1, "decoded once: %llu", (unsigned long long)st.loaded);
 
-    /* A different shape from the original: not a whole-number factor. */
+    /* A different shape from the original. */
     NkTexReplId wide_id = { 0x08804000u, 3u, 0x0202u, 0u, 0x55667788u };
     CHECK(nk_texrepl_lookup(p, &wide_id, &hit) == 1 && hit.w == 8 && hit.h == 4, "wide replacement");
-    CHECK(nk_texrepl_factor(&hit, 2, 2) == 0, "8x4 over 2x2 is not one factor");
     nk_texrepl_unpin(p, &hit);
 
     /* Unlisted, and listed-but-left-alone, are untouched. */
@@ -2926,6 +2925,72 @@ static void test_dds_pack(void) {
     }
 }
 
+/* The steps a guest texel is sampled in: enough that every texel of the image has whole steps, when
+ * eight or fewer do; the image then loses none of its texels under nearest filtering. */
+static void test_lattice(void) {
+    static const struct { int iw, ih, w, h, want; } kLattice[] = {
+        { 64, 64, 64, 64, 1 }, { 128, 128, 64, 64, 2 }, { 384, 384, 64, 64, 6 }, { 512, 512, 64, 64, 8 },
+        { 160, 160, 64, 64, 5 }, { 96, 96, 64, 64, 3 }, { 128, 64, 64, 64, 2 }, { 32, 32, 64, 64, 1 },
+        { 1920, 1088, 480, 272, 4 }, { 1024, 1024, 64, 64, 8 }, { 100, 100, 64, 64, 8 }, { 2048, 1, 1, 512, 8 },
+        { 0, 4, 4, 4, 0 }, { 4, 4, 4, 0, 0 },
+    };
+    for (size_t i = 0; i < sizeof(kLattice) / sizeof(kLattice[0]); i++) {
+        const int got = nk_texrepl_lattice(kLattice[i].iw, kLattice[i].ih, kLattice[i].w, kLattice[i].h);
+        CHECK(got == kLattice[i].want, "a %dx%d image for %dx%d: %d steps, not %d", kLattice[i].iw, kLattice[i].ih,
+              kLattice[i].w, kLattice[i].h, got, kLattice[i].want);
+    }
+}
+
+/* A chain comes back whole and pinned: from separate files, stopping at the first unusable level or at the
+ * number asked for, and from one DDS file. A budget that holds one chain cannot drop a level of it for
+ * another texture's image until it is given back. */
+static void test_chain_lookup(void) {
+    char dir[512], path[600], err[256] = "";
+    make_pack(dir, sizeof(dir), "texrepl_chain");
+    save_png_spec("texrepl_chain", "a0.png", 8, 4, 0x401u);
+    save_png_spec("texrepl_chain", "a1.png", 4, 2, 0x402u);
+    save_png_spec("texrepl_chain", "a2.png", 2, 1, 0x403u);
+    save_png_spec("texrepl_chain", "a3.png", 2, 2, 0x404u);   /* 1x1 is level 3's size */
+    save_png_spec("texrepl_chain", "b.png", 8, 4, 0x405u);
+    uint8_t blocks[24];
+    for (size_t i = 0; i < sizeof(blocks); i += 8) memcpy(blocks + i, i == 8 ? kDxt1Key : kDxt1, 8);
+    const DdsSpec sp = { 4, 4, 3, "DXT1", 0, { 0, 0, 0, 0 }, 0 };
+    size_t n = 0;
+    uint8_t *f = dds_build(&sp, blocks, 24, &n);
+    pack_path(path, sizeof(path), "texrepl_chain", "c.dds");
+    file_save(path, f, n);
+    free(f);
+    pack_path(path, sizeof(path), "texrepl_chain", "textures.ini");
+    write_text(path, "[options]\nhash = quick\n[hashes]\n0880f00000000403000000a1 = a0.png|a1.png|a2.png|a3.png\n"
+                     "0880f00000000403000000b1 = b.png\n0880f00000000403000000c1 = c.dds\n"
+                     "[hashranges]\n0880f000,8,16 = 8,4\n");
+    const uint64_t a_bytes = (32u + 8u + 2u) * 4u;
+    NkTexRepl *p = nk_texrepl_open(dir, a_bytes, err, sizeof(err));
+    CHECK(p != NULL, "the chain pack: %s", err);
+    if (!p) return;
+    NkTexReplId id = { 0x0880f000u, 3u, 0x0403u, 0u, 0xa1u }, other = id;   /* 8x16 */
+    other.hash = 0xb1u;
+    NkTexReplChain c;
+    NkTexReplHit hit;
+    CHECK(nk_texrepl_lookup_chain(p, &id, 12, &c) == 1 && c.levels == 3 && c.level[0].w == 8 && c.level[1].h == 2 &&
+          c.level[2].w == 2 && c.level[2].h == 1 && c.cover_w == 8 && c.cover_h == 4,
+          "a chain of files: %d levels, %dx%d of the texture", c.levels, c.cover_w, c.cover_h);
+    CHECK(!nk_texrepl_lookup(p, &other, &hit), "a level of a chain in use was dropped for another image");
+    nk_texrepl_unpin_chain(p, &c);
+    CHECK(c.levels == 0 && nk_texrepl_lookup(p, &other, &hit), "a chain given back still holds the budget");
+    nk_texrepl_unpin(p, &hit);
+    CHECK(nk_texrepl_lookup_chain(p, &id, 2, &c) == 1 && c.levels == 2, "two levels asked for: %d", c.levels);
+    nk_texrepl_unpin_chain(p, &c);
+    id.hash = 0xc1u;
+    CHECK(nk_texrepl_lookup_chain(p, &id, 12, &c) == 1 && c.levels == 3 && c.level[1].rgba == c.level[0].rgba + 16 &&
+          c.level[2].rgba == c.level[1].rgba + 4 && c.level[1].rgba[0] == kDxt1KeyRow[0], "a chain in one DDS: %d levels", c.levels);
+    nk_texrepl_unpin_chain(p, &c);
+    id.dim = 0x0303u;   /* 8x8: no line gives it a range */
+    id.hash = 0xd1u;
+    CHECK(!nk_texrepl_lookup_chain(p, &id, 12, &c) && c.levels == 0, "an unlisted texture has a chain");
+    nk_texrepl_close(p);
+}
+
 /* The shared images' guards. A full budget: an image the budget cannot hold now is not read again
  * on each lookup while the held ones stay pinned. A mip level whose image is the wrong size is not
  * decoded, nor read again once its size is known. A chain whose level 0 image proved unusable
@@ -4282,6 +4347,8 @@ int main(int argc, char **argv) {
     test_dds_bc7();
     test_dds_refusals();
     test_dds_pack();
+    test_lattice();
+    test_chain_lookup();
     test_image_guards();
     test_png_bomb();
     test_png_work();

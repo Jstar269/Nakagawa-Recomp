@@ -2499,13 +2499,13 @@ int nk_texrepl_level_count(const NkTexRepl *p, const NkTexReplId *id) {
     return a ? (int)a->level_n : 0;
 }
 
-int nk_texrepl_lookup_level(NkTexRepl *p, const NkTexReplId *id, int level, NkTexReplHit *out) {
-    if (!p || !id || !out) return 0;
-    memset(out, 0, sizeof(*out));
+/* The listed texture `id` names, or NULL (counted) when the pack does not list it, leaves it alone or
+ * marks it [indexed]. */
+static Alias *drawable(NkTexRepl *p, const NkTexReplId *id) {
     p->stats.lookups++;
     Alias *a = resolve(p, id);
-    if (!a) { p->stats.misses++; return 0; }
-    if (!a->level_n) { p->stats.left_alone++; p->stats.misses++; return 0; }
+    if (!a) { p->stats.misses++; return NULL; }
+    if (!a->level_n) { p->stats.left_alone++; p->stats.misses++; return NULL; }
     if (p->indexed_n && is_indexed(p, id)) {
         if (!a->indexed_noted) {
             a->indexed_noted = 1;
@@ -2514,14 +2514,20 @@ int nk_texrepl_lookup_level(NkTexRepl *p, const NkTexReplId *id, int level, NkTe
         }
         p->stats.left_alone++;
         p->stats.misses++;
-        return 0;
+        return NULL;
     }
-    if (level < 0 || level >= NK_TEXREPL_MAX_LEVELS) { p->stats.misses++; return 0; }
+    return a;
+}
+
+/* Mip level `level` of a listed texture, pinned in `out`; 0 when the pack has no usable one. */
+static int pin_level(NkTexRepl *p, Alias *a, int level, NkTexReplHit *out) {
+    memset(out, 0, sizeof(*out));
+    if (level < 0 || level >= NK_TEXREPL_MAX_LEVELS) return 0;
     uint32_t inside = 0;   /* the level of the image that is this texture's level */
     if (level > 0) {
         const int own = own_levels(p, a);
         if (own > level) { inside = (uint32_t)level; level = 0; }
-        else if (own > 1 || (uint32_t)level >= a->level_n) { p->stats.misses++; return 0; }
+        else if (own > 1 || (uint32_t)level >= a->level_n) return 0;
     }
     /* PPSSPP loads the levels in order and stops at the first it cannot use: every level below this
      * one must be readable, and each the size of level 0 halved, before this one counts. */
@@ -2529,19 +2535,15 @@ int nk_texrepl_lookup_level(NkTexRepl *p, const NkTexReplId *id, int level, NkTe
         Level *u = &a->levels[j];
         if (u->state == 0) load_level(p, a, j, 0);
         /* its image may since have proved unusable through another level naming the same file */
-        if (u->state != 1 || image_of(p, u)->state == 2) { p->stats.misses++; return 0; }
+        if (u->state != 1 || image_of(p, u)->state == 2) return 0;
     }
     Level *v = &a->levels[level];
-    if ((v->state != 1 || image_of(p, v)->state != 1) && !load_level(p, a, (uint32_t)level, 1)) {
-        p->stats.misses++;
-        return 0;
-    }
+    if ((v->state != 1 || image_of(p, v)->state != 1) && !load_level(p, a, (uint32_t)level, 1)) return 0;
     Image *im = image_of(p, v);
-    if (v->state != 1 || im->state != 1) { p->stats.misses++; return 0; }
+    if (v->state != 1 || im->state != 1) return 0;
     im->pins++;
     lru_unlink(p, im);
     lru_push_front(p, im);
-    p->stats.hits++;
     out->rgba = im->rgba + image_level_at(im, inside);
     out->w = side_at(im->w, inside);
     out->h = side_at(im->h, inside);
@@ -2549,8 +2551,32 @@ int nk_texrepl_lookup_level(NkTexRepl *p, const NkTexReplId *id, int level, NkTe
     return 1;
 }
 
+int nk_texrepl_lookup_level(NkTexRepl *p, const NkTexReplId *id, int level, NkTexReplHit *out) {
+    if (!p || !id || !out) return 0;
+    memset(out, 0, sizeof(*out));
+    Alias *a = drawable(p, id);
+    if (!a) return 0;
+    if (!pin_level(p, a, level, out)) { p->stats.misses++; return 0; }
+    p->stats.hits++;
+    return 1;
+}
+
 int nk_texrepl_lookup(NkTexRepl *p, const NkTexReplId *id, NkTexReplHit *out) {
     return nk_texrepl_lookup_level(p, id, 0, out);
+}
+
+int nk_texrepl_lookup_chain(NkTexRepl *p, const NkTexReplId *id, int most, NkTexReplChain *out) {
+    if (!p || !id || !out) return 0;
+    memset(out, 0, sizeof(*out));
+    Alias *a = drawable(p, id);
+    if (!a) return 0;
+    while (out->levels < most && out->levels < NK_TEXREPL_MAX_LEVELS && pin_level(p, a, out->levels, &out->level[out->levels]))
+        out->levels++;
+    if (!out->levels) { p->stats.misses++; return 0; }
+    p->stats.hits++;
+    const int w = 1 << (id->dim & 15u), h = 1 << (id->dim >> 8 & 15u);
+    (void)find_range(p, id->addr, w, h, &out->cover_w, &out->cover_h);
+    return 1;
 }
 
 void nk_texrepl_unpin(NkTexRepl *p, NkTexReplHit *hit) {
@@ -2561,11 +2587,18 @@ void nk_texrepl_unpin(NkTexRepl *p, NkTexReplHit *hit) {
     memset(hit, 0, sizeof(*hit));
 }
 
-int nk_texrepl_factor(const NkTexReplHit *hit, int w, int h) {
-    if (!hit || !hit->rgba || w <= 0 || h <= 0) return 0;
-    if (hit->w % w || hit->h % h) return 0;
-    const int fx = hit->w / w, fy = hit->h / h;
-    return fx == fy ? fx : 0;
+void nk_texrepl_unpin_chain(NkTexRepl *p, NkTexReplChain *chain) {
+    if (!chain) return;
+    for (int l = 0; l < chain->levels; l++) nk_texrepl_unpin(p, &chain->level[l]);
+    memset(chain, 0, sizeof(*chain));
+}
+
+int nk_texrepl_lattice(int image_w, int image_h, int w, int h) {
+    if (image_w <= 0 || image_h <= 0 || w <= 0 || h <= 0) return 0;
+    const int64_t iw = image_w, ih = image_h;
+    for (int f = 1; f <= NK_TEXREPL_LATTICE_MAX; f++)
+        if ((int64_t)f * w % iw == 0 && (int64_t)f * h % ih == 0) return f;
+    return NK_TEXREPL_LATTICE_MAX;
 }
 
 void nk_texrepl_stats(const NkTexRepl *p, NkTexReplStats *out) {
@@ -2574,8 +2607,4 @@ void nk_texrepl_stats(const NkTexRepl *p, NkTexReplStats *out) {
     if (!p) return;
     *out = p->stats;
     out->cache_bytes = p->used;
-}
-
-void nk_texrepl_note_bad_factor(NkTexRepl *p) {
-    if (p) p->stats.bad_factor++;
 }

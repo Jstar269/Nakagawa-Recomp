@@ -136,19 +136,42 @@ int nk_tex_scale_workers(void);
  * full or memory ran out (the texture is drawn unscaled). */
 int nk_tex_scale_submit(uint64_t serial, uint64_t hash, const uint32_t *rgba, int w, int h,
                         int factor, int clamp_u, int clamp_v);
-/* Queue a finished image: `rgba` is already (w*factor) x (h*factor) (R in the low byte), as a
- * texture-replacement file is (texrepl.h). It is copied and comes back from nk_tex_scale_take
- * like a scaled result, with `serial` and `hash`; no scaling and no worker are involved. Refused
- * like nk_tex_scale_submit when the queue or the host-memory cap has no room. */
+/* Queue a finished image: `rgba` is already (w*factor) x (h*factor) (R in the low byte). It is
+ * copied and comes back from nk_tex_scale_take like a scaled result, with `serial` and `hash`; no
+ * scaling and no worker are involved. Refused like nk_tex_scale_submit when the queue or the
+ * host-memory cap has no room. */
 int nk_tex_scale_submit_ready(uint64_t serial, uint64_t hash, const uint32_t *rgba, int w, int h,
                               int factor);
+/* A texture pack's image for a texture (texrepl.h): any size, with mip levels, each level the one
+ * above halved and rounded down, at least 1. */
+#define NK_TEX_SCALE_MAX_LEVELS 12           /* 2048 down to 1 */
+typedef struct NkTexScaleImage {
+    int w, h;                                /* level 0, 1 to NK_TEX_SCALE_MAX_DIM a side */
+    int levels;                              /* the levels the copy gets, at most what its size has */
+    int given;                               /* how many of them `px` holds, from level 0; a worker makes
+                                                the rest, each from the one above (nk_tex_mips_halve) */
+    const uint32_t *px[NK_TEX_SCALE_MAX_LEVELS];
+    int factor;                              /* the steps a guest texel is sampled in (nk_texrepl_lattice) */
+} NkTexScaleImage;
+/* Host bytes of an image with its levels: what its job and its Vulkan copy are counted as. 0 for a
+ * size or a level count nk_tex_scale_submit_image refuses. Pure. */
+uint64_t nk_tex_scale_image_bytes(int w, int h, int levels);
+/* Queue `img` for a w x h texture. With every level given it is finished work, as above; otherwise a
+ * worker makes the missing levels and it comes back later. The pixels are copied before the call
+ * returns. Refused as above, and for a size, level count or factor out of range. */
+int nk_tex_scale_submit_image(uint64_t serial, uint64_t hash, int w, int h, const NkTexScaleImage *img);
+/* Whether nk_tex_scale_submit_image would have room now for an image of nk_tex_scale_image_bytes
+ * `bytes`. */
+int nk_tex_scale_can_submit_image(uint64_t bytes);
 /* Whether a submit of a w x h texture at `factor` would be accepted now: queue room, and its host
  * memory within the cap. The same test nk_tex_scale_submit makes. */
 int nk_tex_scale_can_submit(int w, int h, int factor);
 
 typedef struct NkTexScaleResult {
     uint64_t serial, hash;
-    int w, h, factor;      /* source size and factor; the pixels are w*factor x h*factor */
+    int w, h, factor;      /* source size and factor */
+    int image_w, image_h;  /* the pixels: w*factor x h*factor, or a submitted image's own size */
+    int levels;            /* mip levels in rgba, one after another (1 for a scale) */
     uint32_t *rgba;        /* R in the low byte; owned by the result */
 } NkTexScaleResult;
 

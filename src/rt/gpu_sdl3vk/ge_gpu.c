@@ -271,8 +271,8 @@ enum { F_TEX = 1, F_RGBA = 2, F_DBL = 4, F_FOG = 8, F_PERSP = 16, F_CLEAR = 32,
        F_HOSTMIP = 8388608 };              /* bit 23: a host-built mip chain is bound (tex_mips.h) */
 #define F_FMT_SHIFT 10                     /* bits 10-11: framebuffer psm for quantization */
 /* bits 17-19 (cfg[0] bits 25-27): the bound texture is a scaled copy (tex_scale.h), factor =
- * value + 1; 0 for every guest texture and render target, so the shader samples exactly as
- * before. Bit 16 is left for the 32-bit colour chain's flag (#2050). */
+ * value + 1 (for a pack's image, the steps nk_texrepl_lattice gives a guest texel); 0 for every guest
+ * texture and render target, so the shader samples exactly as before. Bit 16 is left for the 32-bit colour chain's flag (#2050). */
 #define F_TSCALE_SHIFT 17
 /* bit 20 (cfg[0] bit 28): the GE color test, bits 21-22 its function; fixa[3] and fixb[3] carry
  * the masked reference and the mask (psp.frag). */
@@ -337,6 +337,13 @@ typedef struct {
     uint32_t multi_clut;                   /* TEXMODE bit 8 on a CLUT4/CLUT8 chain (#2031) */
 } TexMipKey;
 
+/* A replacement's image (texrepl.h, #2580): its own size, whatever the texture's. */
+typedef struct {
+    int w, h, levels;
+    int cover_w, cover_h;                  /* the part of the texture it stands for, in guest texels */
+    int chain;                             /* a one-level texture drawn with the image's own mip levels */
+} XsRepl;
+
 typedef struct {
     uint64_t key, hash;                    /* state key + content hash; 0,0 = empty */
     VkImage img; VkDeviceMemory mem; VkImageView view; VkSampler smp;
@@ -372,8 +379,10 @@ typedef struct {
         uint64_t made_serial, made_hash;   /* the content the scaled copy holds */
         int state;                         /* XS_NONE, XS_QUEUED, XS_READY */
         int factor;                        /* of the scaled image; 0 = none allocated */
-        int repl_factor;                   /* a replacement pack's image of this content is queued or held
-                                            * at this factor; 0 = the copy (if any) is xBRZ's (#1880) */
+        int repl_factor;                   /* a replacement pack's image of this content is queued or held,
+                                            * sampled in this many steps a texel; 0 = the copy (if any) is
+                                            * xBRZ's (#1880) */
+        XsRepl repl;                       /* with repl_factor: the size of that image */
         int soft;                          /* with repl_factor: that image is a soft-shadow copy, not a pack's */
         /* Soft shadows (tex_scale.h): whether this content is a declared shadow texture, decided once
          * per content (serial and hash), so a texture is hashed once, never per draw. */
@@ -688,7 +697,7 @@ static size_t s_hm_cache_bytes;
 static uint64_t s_hm_cache_clock;
 /* The texture-replacement pack in force (texrepl.h), opened once at init: NULL in an authentic run
  * and whenever SR_TEX_REPLACE is unset or names no readable pack. A replacement rides the scaled-
- * copy machinery: it is an image `repl_factor` times the guest texture, held in the entry's xs copy. */
+ * copy machinery: its image, of any size and with its mip levels, is held in the entry's xs copy. */
 static NkTexRepl *s_repl = NULL;
 static uint64_t s_cnt_repl_bound = 0, s_cnt_repl_queued = 0;
 /* Soft shadows (Ace's shadow=soft, tex_scale.h), decided once at init: 0 in an authentic run, in an
@@ -706,6 +715,7 @@ static uint32_t s_soft_px[(NK_TEX_SOFT_MAX_DIM * NK_TEX_SOFT_FACTOR) * (NK_TEX_S
 static uint64_t s_tex_gen = 0;             /* texture cache content generations handed out (TexEnt.gen) */
 static uint64_t s_xs_serial = 0;          /* content generations handed out */
 static int s_tex_bound_scale = 1;          /* factor of the set tex_get last returned */
+static int s_tex_bound_cover[2];           /* the guest texels its image stands for; 0, 0: the texture's size */
 static TexEnt *s_tex_cur;                  /* the cache entry tex_bind_set last handled (glyph_apply checks its set) */
 static int s_glyphs = 0;                   /* sharp game text is on and the render scale is above 1 (#2110) */
 static int s_glyphs_asked = 0;             /* glyphs=on was on this Ace run's line: the exit lines print */
@@ -5582,12 +5592,14 @@ static int tex_xs_retire(TexEnt *e) {
  * Returns 0, with `e` unchanged, when the copy could not be retired (tex_xs_retire). */
 static int tex_xs_release(TexEnt *e) {
     const uint64_t serial = e->xs.serial;
-    const int repl_factor = e->xs.repl_factor;   /* a retry sizes its room by it */
+    const int repl_factor = e->xs.repl_factor;   /* a retry sizes its room by them */
+    const XsRepl repl = e->xs.repl;
     const uint64_t soft_serial = e->xs.soft_serial, soft_hash = e->xs.soft_hash;   /* not hashed again */
     const int soft_edge = e->xs.soft_edge;
     if (!tex_xs_retire(e)) return 0;
     e->xs.serial = serial;
     e->xs.repl_factor = repl_factor;
+    e->xs.repl = repl;
     e->xs.soft_serial = soft_serial;
     e->xs.soft_hash = soft_hash;
     e->xs.soft_edge = soft_edge;
@@ -5654,8 +5666,9 @@ static int tex_xs_factor(const TexEnt *e) {
     return nk_tex_scale_factor_for(s_xs_factor, e->w, e->h);
 }
 
-/* Bytes entry `e`'s copy takes at its factor. */
+/* Bytes entry `e`'s copy takes: a replacement's own size, else the texture's at its factor. */
 static uint64_t tex_xs_need(const TexEnt *e) {
+    if (e->xs.repl_factor) return nk_tex_scale_image_bytes(e->xs.repl.w, e->xs.repl.h, e->xs.repl.levels);
     const uint64_t f = (uint64_t)tex_xs_factor(e);
     return (uint64_t)e->w * (uint64_t)e->h * f * f * 4u;
 }
@@ -6327,15 +6340,19 @@ static void tex_mip_targets_readback(const TexMipKey *mip, const uint32_t *level
 }
 
 /* Whether entry `e` (with `levels` mip levels) may be drawn from a scaled copy: texture
- * scaling is on, it has one level, it is not a render target read back through the cache
- * (s_tex_noscale), and no byte of it lies inside a render target, whose contents stay exactly
- * as the GE drew them. Checked when a copy is offered and again whenever one would be bound. */
+ * scaling is on, it has one level or its copy is a pack's image (which has the levels the game
+ * samples), it is not a render target read back through the cache (s_tex_noscale), and no byte of
+ * it lies inside a render target, whose contents stay exactly as the GE drew them. Checked when a
+ * copy is offered and again whenever one would be bound. */
 static int tex_vram_meets_target(uint32_t addr, uint32_t bytes);
 
 static int tex_xs_eligible(const TexEnt *e, uint32_t levels) {
-    if (!xs_enabled() || s_tex_noscale || levels != 1u) return 0;
+    if (!xs_enabled() || s_tex_noscale || (levels != 1u && (!e->xs.repl_factor || e->xs.soft))) return 0;
     if (!tex_xs_factor(e)) return 0;
-    return !tex_vram_meets_target(e->addr, e->bytes);
+    if (tex_vram_meets_target(e->addr, e->bytes)) return 0;
+    for (uint32_t l = 1; l < levels; l++)
+        if (tex_vram_meets_target(e->mip.addr[l - 1u], e->mip_bytes[l - 1u])) return 0;
+    return 1;
 }
 
 /* The scaled copy is drawn only while it was made from the entry's current content: the same
@@ -6369,12 +6386,6 @@ static void tex_repl_flush_notes(void) {
         fprintf(stderr, "TEX_REPLACE: note: %s\n", line);
 }
 
-/* The replacement pack's image for entry `e`'s current content, if it has one: hashes the guest
- * texture as the pack's own tools do (texrepl.h), looks it up, and accepts an image that is a whole
- * number (2..NK_TEX_SCALE_MAX) times the guest size and fits NK_TEX_SCALE_MAX_DIM (an image of any
- * other shape is counted and left unused: the texture is drawn as the game made it). On 1, `hit` is
- * pinned (give it back with nk_texrepl_unpin) and `*factor` is its factor. Reads guest memory only
- * through tex_source_ptr, so a source it cannot read directly is never replaced. */
 /* The identity a pack names entry `e`'s current content by, hashed with `pack`'s hash kind and
  * ranges (texrepl.h): the GE state is the one the entry was just looked up with. 0 when the
  * texture has none: a size that is not a power of two, a format above 10, or a source
@@ -6401,23 +6412,43 @@ static int tex_repl_identify(const NkTexRepl *pack, const TexEnt *e, NkTexReplId
     return 1;
 }
 
-static int tex_repl_find(const TexEnt *e, NkTexReplHit *hit, int *factor) {
+/* The pack reader's limits are the scaler's: every image it decodes fits a copy. */
+_Static_assert(NK_TEXREPL_MAX_DIM == NK_TEX_SCALE_MAX_DIM && NK_TEXREPL_MAX_LEVELS == NK_TEX_SCALE_MAX_LEVELS,
+               "a texture pack's image limits are tex_scale.h's");
+_Static_assert(NK_TEXREPL_LATTICE_MAX == 8, "psp.frag's scaled-copy factor has three bits");
+
+/* The replacement pack's image for the current content of entry `e`, which has `levels` mip levels:
+ * hashes the guest texture as the pack's own tools do (texrepl.h) and looks it up. On 1, `chain` is
+ * pinned (give it back with nk_texrepl_unpin_chain), and `img` and `repl` say how the image is
+ * stored and drawn, at any size:
+ *   - for a texture the game gives mip levels (#3397), the copy gets as many, so the level of detail
+ *     the game selects picks the same level of the copy. Level 0's name finds the image, and the
+ *     levels it does not bring are made from its last one;
+ *   - for a texture with one level that the game filters linearly when minified, an image that brings
+ *     mip levels is drawn with them, as host mip chains are; otherwise with its level 0 alone.
+ * Reads guest memory only through tex_source_ptr, so a source it cannot read directly is never
+ * replaced. */
+static int tex_repl_find(const TexEnt *e, uint32_t levels, NkTexReplChain *chain, NkTexScaleImage *img, XsRepl *repl) {
 #ifdef NK_TEXREPL_MUTANT_NO_LOOKUP   /* the selftests' stub: no texture is ever found in the pack */
-    (void)hit; (void)factor; (void)e;
+    (void)e; (void)levels; (void)chain; (void)img; (void)repl;
     return 0;
 #endif
     NkTexReplId id;
     if (!tex_repl_identify(s_repl, e, &id)) return 0;
-    const int found = nk_texrepl_lookup(s_repl, &id, hit);
+    const int minified = (tex_filter_variant(s_ge->tex_filter) & 2u) != 0;
+    const int found = nk_texrepl_lookup_chain(s_repl, &id, levels > 1u ? (int)levels : minified ? NK_TEXREPL_MAX_LEVELS : 1,
+                                              chain);
     tex_repl_flush_notes();
     if (!found) return 0;
-    const int f = nk_texrepl_factor(hit, e->w, e->h);
-    if (f < 2 || f > NK_TEX_SCALE_MAX || e->w * f > NK_TEX_SCALE_MAX_DIM || e->h * f > NK_TEX_SCALE_MAX_DIM) {
-        nk_texrepl_note_bad_factor(s_repl);
-        nk_texrepl_unpin(s_repl, hit);
-        return 0;
-    }
-    *factor = f;
+    memset(img, 0, sizeof(*img));
+    img->w = chain->level[0].w;
+    img->h = chain->level[0].h;
+    img->given = img->levels = chain->levels;
+    for (int l = 0; l < chain->levels; l++) img->px[l] = chain->level[l].rgba;
+    /* An image smaller than the texture has fewer levels; the sampler then stays on its last. */
+    while (img->levels < (int)levels && (img->w > img->h ? img->w : img->h) >> img->levels) img->levels++;
+    img->factor = nk_texrepl_lattice(img->w, img->h, chain->cover_w, chain->cover_h);
+    *repl = (XsRepl){ img->w, img->h, img->levels, chain->cover_w, chain->cover_h, levels == 1u && img->levels > 1 };
     return 1;
 }
 
@@ -6518,12 +6549,12 @@ static void tex_repl_shutdown(void) {
     nk_texrepl_stats(s_repl, &st);
     fprintf(stderr, "TEX_REPLACE: exit (lookups=%llu, hits=%llu, misses=%llu, left_alone=%llu, "
                     "queued=%llu, bound_draws=%llu, loaded=%llu, load_failed=%llu, skipped=%llu, over_budget=%llu, "
-                    "evicted=%llu, bad_factor=%llu, cache_peak_mb=%llu, decode_ms=%llu)\n",
+                    "evicted=%llu, cache_peak_mb=%llu, decode_ms=%llu)\n",
             (unsigned long long)st.lookups, (unsigned long long)st.hits, (unsigned long long)st.misses,
             (unsigned long long)st.left_alone, (unsigned long long)s_cnt_repl_queued,
             (unsigned long long)s_cnt_repl_bound, (unsigned long long)st.loaded,
             (unsigned long long)st.load_failed, (unsigned long long)st.skipped, (unsigned long long)st.over_budget,
-            (unsigned long long)st.evicted, (unsigned long long)st.bad_factor,
+            (unsigned long long)st.evicted,
             (unsigned long long)(st.cache_peak >> 20), (unsigned long long)(st.decode_ns / 1000000ull));
     nk_texrepl_close(s_repl);
     s_repl = NULL;
@@ -7291,18 +7322,25 @@ static void tex_xs_offer(TexEnt *e, uint64_t hash, uint32_t levels) {
     /* A replacement pack's image for this content comes first (#1880); xBRZ scales what the pack
      * leaves. The lookup decodes the file the first time, so it runs only for a texture that could
      * be drawn from a copy at all. */
-    NkTexReplHit hit;
+    NkTexReplChain chain;
+    NkTexScaleImage img;
+    XsRepl repl;
+    memset(&repl, 0, sizeof(repl));
     int have_hit = 0, repl_f = 0;
-    if (s_repl && levels == 1u && !s_tex_noscale) have_hit = tex_repl_find(e, &hit, &repl_f);
+    if (s_repl && !s_tex_noscale) have_hit = tex_repl_find(e, levels, &chain, &img, &repl);
+    if (have_hit) repl_f = img.factor;
     /* Without a replacement, a texture the package declares as a shadow takes a softened copy,
      * made here and queued finished, exactly as a replacement is; xBRZ scales what is left. */
     const int soft_edge = have_hit ? 0 : tex_soft_match(e, hash, levels);
-    if (soft_edge) repl_f = NK_TEX_SOFT_FACTOR;
-    if (e->xs.repl_factor != repl_f) {
+    if (soft_edge) {
+        repl_f = NK_TEX_SOFT_FACTOR;
+        repl = (XsRepl){ e->w * repl_f, e->h * repl_f, 1, e->w, e->h, 0 };
+    }
+    if (e->xs.repl_factor != repl_f || memcmp(&e->xs.repl, &repl, sizeof(repl)) != 0) {
         /* The content's replacement changed (or went away): the held copy is the wrong size. */
         if (e->xs.factor) {
             if (!submit_pending() || !cmd_drain(GEGPU_BOUNDARY_LIFETIME)) {
-                if (have_hit) nk_texrepl_unpin(s_repl, &hit);
+                if (have_hit) nk_texrepl_unpin_chain(s_repl, &chain);
                 e->xs.retry = XS_RETRY_BUDGET;
                 e->xs.retry_present = xs_now();
                 return;
@@ -7316,14 +7354,16 @@ static void tex_xs_offer(TexEnt *e, uint64_t hash, uint32_t levels) {
             e->xs.soft_edge = soft_edge;
         }
         e->xs.repl_factor = repl_f;
+        e->xs.repl = repl;
     }
+    e->xs.soft = 0;
     if (!tex_xs_eligible(e, levels)) {
-        if (have_hit) nk_texrepl_unpin(s_repl, &hit);
+        if (have_hit) nk_texrepl_unpin_chain(s_repl, &chain);
         return;
     }
     const int f = tex_xs_factor(e);
     if (!e->xs.factor && !tex_xs_reclaim(e, tex_xs_need(e))) {
-        if (have_hit) nk_texrepl_unpin(s_repl, &hit);
+        if (have_hit) nk_texrepl_unpin_chain(s_repl, &chain);
         tex_xs_budget_wait(e);
         return;
     }
@@ -7333,10 +7373,9 @@ static void tex_xs_offer(TexEnt *e, uint64_t hash, uint32_t levels) {
     e->xs.clamp_u = s_ge->tex_wrap & 1;
     e->xs.clamp_v = (s_ge->tex_wrap >> 8) & 1;
     int queued;
-    e->xs.soft = 0;
     if (have_hit) {
-        queued = nk_tex_scale_submit_ready(e->xs.serial, hash, hit.rgba, e->w, e->h, f);
-        nk_texrepl_unpin(s_repl, &hit);
+        queued = nk_tex_scale_submit_image(e->xs.serial, hash, e->w, e->h, &img);
+        nk_texrepl_unpin_chain(s_repl, &chain);
         if (queued) s_cnt_repl_queued++;
     } else if (soft_edge) {
         /* The texture's own filter and wrap state (e->xs above) stay the copy's sampler. */
@@ -7357,8 +7396,8 @@ static void tex_xs_offer(TexEnt *e, uint64_t hash, uint32_t levels) {
     }
     e->xs.state = XS_QUEUED;
     /* A replacement or a softened copy is finished work: store it now, so the draw that found it is
-     * the first to show it rather than the next. Scaled copies wait for their worker and arrive on a
-     * later draw. */
+     * the first to show it rather than the next. Scaled copies, and a replacement whose missing mip
+     * levels a worker makes, arrive on a later draw. */
     if (have_hit || soft_edge) tex_xs_collect();
 }
 
@@ -7378,8 +7417,8 @@ static void tex_xs_note_upload(TexEnt *e, uint32_t levels) {
  * rows no larger than that minimum, in order on the one GE queue: the first band moves the image
  * to TRANSFER_DST and the last to SHADER_READ_ONLY, as tex_upload_level does for a mip chain. */
 #define TEX_XS_BAND_BYTES (1u << 20)
-static int tex_xs_upload_bands(VkImage img, const uint32_t *px, uint32_t w, uint32_t h) {
-    VkImageLayout lay = VK_IMAGE_LAYOUT_UNDEFINED;
+static int tex_xs_upload_bands(VkImage img, VkImageLayout *lay, uint32_t level, int last, const uint32_t *px,
+                               uint32_t w, uint32_t h) {
     uint32_t rows = TEX_XS_BAND_BYTES / (w * 4u);
     if (rows < 1u) rows = 1u;
     for (uint32_t y = 0; y < h; y += rows) {
@@ -7388,42 +7427,52 @@ static int tex_xs_upload_bands(VkImage img, const uint32_t *px, uint32_t w, uint
         UploadReservation upload;
         if (!upload_reserve(bytes, &upload)) return 0;
         memcpy(upload.map, px + (size_t)y * w, (size_t)bytes);
-        if (y == 0u)
-            to_layout(s_cmd, img, VK_IMAGE_ASPECT_COLOR_BIT, &lay, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        to_layout(s_cmd, img, VK_IMAGE_ASPECT_COLOR_BIT, lay, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         VkBufferImageCopy bic = {0};
         bic.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        bic.imageSubresource.mipLevel = level;
         bic.imageSubresource.layerCount = 1;
         bic.imageOffset.y = (int32_t)y;
         bic.imageExtent.width = w; bic.imageExtent.height = n; bic.imageExtent.depth = 1;
         bic.bufferOffset = upload.offset;
         vkCmdCopyBufferToImage(s_cmd, upload.buffer, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
-        if (y + n >= h)
-            to_layout(s_cmd, img, VK_IMAGE_ASPECT_COLOR_BIT, &lay, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        if (last && y + n >= h)
+            to_layout(s_cmd, img, VK_IMAGE_ASPECT_COLOR_BIT, lay, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         if (!upload_finish(&upload, SR_PERF_GE_TEXTURE_UPLOAD)) return 0;
     }
     return 1;
 }
 
-/* Upload a finished scale into entry `e`'s scaled image, made the first time. */
+/* The sampler of entry `e`'s copy: the entry's filters and wrap, and the level of detail the game
+ * selects among a copy's levels as among the texture's own. An image's own mip levels on a one-level
+ * texture are blended by the draw's gradients (F_HOSTMIP), as a host chain's are (tex_hm_objects). */
+static void tex_xs_sampler_info(const TexEnt *e, VkSamplerCreateInfo *sci) {
+    tex_sampler_info(e->xs.min_linear, e->xs.mag_linear, e->xs.clamp_u, e->xs.clamp_v, &e->mip, sci);
+    if (e->xs.repl_factor && e->xs.repl.chain) {
+        sci->mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        sci->minLod = 0.0f;
+        sci->maxLod = (float)(e->xs.repl.levels - 1);
+    }
+}
+
+/* Upload a finished scale or image into entry `e`'s scaled image, made the first time. */
 static int tex_xs_store(TexEnt *e, const NkTexScaleResult *r) {
-    const uint32_t sw = (uint32_t)(r->w * r->factor), sh = (uint32_t)(r->h * r->factor);
-    if (e->xs.factor && e->xs.factor != r->factor) return 0;
+    const uint32_t sw = (uint32_t)r->image_w, sh = (uint32_t)r->image_h, levels = (uint32_t)r->levels;
+    const uint64_t bytes = nk_tex_scale_image_bytes(r->image_w, r->image_h, r->levels);
+    if (e->xs.factor && (e->xs.factor != r->factor || e->xs.bytes != bytes)) return 0;
     if (!e->xs.factor) {
         /* Other copies may have taken the budget since the offer: free idle ones, or wait. */
-        const uint64_t bytes = (uint64_t)sw * sh * 4u;
         if (!tex_xs_reclaim(e, bytes) || !nk_tex_scale_budget_take(bytes)) {
             tex_xs_budget_wait(e);
             return 0;
         }
         e->xs.bytes = bytes;
         VkSamplerCreateInfo sci;
-        TexMipKey none;
-        memset(&none, 0, sizeof(none));
-        tex_sampler_info(e->xs.min_linear, e->xs.mag_linear, e->xs.clamp_u, e->xs.clamp_v, &none, &sci);
-        if (!make_image_levels(sw, sh, 1u, VK_FORMAT_R8G8B8A8_UNORM,
+        tex_xs_sampler_info(e, &sci);
+        if (!make_image_levels(sw, sh, levels, VK_FORMAT_R8G8B8A8_UNORM,
                                VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                                &e->xs.img, &e->xs.mem) ||
-            !make_view_levels(e->xs.img, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, 1u,
+            !make_view_levels(e->xs.img, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, levels,
                               &e->xs.view) ||
             vkCreateSampler(s_dev, &sci, NULL, &e->xs.smp) != VK_SUCCESS ||
             !(e->xs.set = make_descriptor(e->xs.view, e->xs.smp, s_dpool_tex))) {
@@ -7434,9 +7483,15 @@ static int tex_xs_store(TexEnt *e, const NkTexScaleResult *r) {
         e->xs.factor = r->factor;
     }
     if (e->pending) submit_pending();   /* recorded batches may sample the copy being replaced */
-    if (!tex_xs_upload_bands(e->xs.img, r->rgba, sw, sh)) {
-        e->xs.state = XS_NONE;
-        return 0;
+    VkImageLayout lay = VK_IMAGE_LAYOUT_UNDEFINED;
+    const uint32_t *px = r->rgba;
+    for (uint32_t l = 0; l < levels; l++) {
+        const uint32_t lw = nk_tex_mips_dim(sw, l), lh = nk_tex_mips_dim(sh, l);
+        if (!tex_xs_upload_bands(e->xs.img, &lay, l, l + 1u == levels, px, lw, lh)) {
+            e->xs.state = XS_NONE;
+            return 0;
+        }
+        px += (size_t)lw * lh;
     }
     e->xs.made_serial = r->serial;
     e->xs.made_hash = r->hash;
@@ -7471,7 +7526,7 @@ static void tex_xs_collect(void) {
             if (s_tex[i].xs.state == XS_QUEUED && s_tex[i].xs.serial == r.serial) e = &s_tex[i];
         if (e && e->w == r.w && e->h == r.h && e->hash == r.hash) {
             if (tex_xs_store(e, &r))
-                s_xs_upload_bytes += (uint64_t)r.w * (uint64_t)r.h * (uint64_t)(r.factor * r.factor) * 4u;
+                s_xs_upload_bytes += nk_tex_scale_image_bytes(r.image_w, r.image_h, r.levels);
             else
                 e->xs.state = XS_NONE;
         }
@@ -7699,6 +7754,7 @@ static void tex_hm_shutdown(void) {
 
 static VkDescriptorSet tex_bind_set(TexEnt *e, uint32_t levels) {
     s_tex_bound_scale = 1;
+    s_tex_bound_cover[0] = s_tex_bound_cover[1] = 0;
     s_tex_bound_hm = 0;
     s_tex_cur = e;
     if (!xs_enabled() || color_test_active(s_ge) || !tex_xs_bindable(e) || !tex_xs_eligible(e, levels))
@@ -7708,7 +7764,7 @@ static VkDescriptorSet tex_bind_set(TexEnt *e, uint32_t levels) {
         /* Ace Mode's texture filtering applies to the copy as tex_entry_set applies it. */
         if (!e->xs.set_af) {
             VkSamplerCreateInfo sci;
-            tex_sampler_info(1, e->xs.mag_linear, e->xs.clamp_u, e->xs.clamp_v, &e->mip, &sci);
+            tex_xs_sampler_info(e, &sci);
             sci.anisotropyEnable = VK_TRUE;
             sci.maxAnisotropy = (float)s_ace_af;
             if (vkCreateSampler(s_dev, &sci, NULL, &e->xs.smp_af) == VK_SUCCESS) {
@@ -7728,6 +7784,11 @@ static VkDescriptorSet tex_bind_set(TexEnt *e, uint32_t levels) {
      * applies to it, so no plain set is handed on. */
     s_tex_plain_set = e->xs.repl_factor ? VK_NULL_HANDLE : tex_entry_set(e);
     s_tex_bound_scale = e->xs.factor;
+    if (e->xs.repl_factor) {
+        s_tex_bound_cover[0] = e->xs.repl.cover_w;
+        s_tex_bound_cover[1] = e->xs.repl.cover_h;
+        s_tex_bound_hm = e->xs.repl.chain;
+    }
     e->xs.last_bound = xs_now();
     s_cnt_xs_bound++;
     if (e->xs.repl_factor && e->xs.soft) {
@@ -7748,7 +7809,8 @@ static VkDescriptorSet tex_bind_set(TexEnt *e, uint32_t levels) {
  * only when the copy could fit with the idle copies freed. */
 static void tex_xs_retry(TexEnt *e, uint32_t levels) {
     if (e->xs.retry == XS_RETRY_NONE ||
-        !nk_tex_scale_can_submit(e->w, e->h, tex_xs_factor(e)))
+        !(e->xs.repl_factor ? nk_tex_scale_can_submit_image(tex_xs_need(e))
+                            : nk_tex_scale_can_submit(e->w, e->h, tex_xs_factor(e))))
         return;
     if (e->xs.retry == XS_RETRY_BUDGET) {
         const uint64_t now = xs_now();
@@ -8008,6 +8070,7 @@ static void tex_capture_cached_read(const TexEnt *e) {
 
 static VkDescriptorSet tex_get(void) {
     s_tex_bound_scale = 1;
+    s_tex_bound_cover[0] = s_tex_bound_cover[1] = 0;
     s_tex_bound_hm = 0;
     s_tex_cur = NULL;
     s_hm_scratch = NULL;
@@ -8949,8 +9012,14 @@ static void build_state(int persp, int sprite, Batch *b) {
                     if (s_tgts[i].used && s_tgts[i].gpu_valid) (void)target_readback_span(&s_tgts[i], off, span);
             }
             b->dset = tex_get();
-            /* A host chain (tex_mips.h): psp.frag samples it with gradients per device pixel. */
+            /* A host chain (tex_mips.h), or a pack image's own levels: psp.frag samples it with
+             * gradients per device pixel. */
             if (s_tex_bound_hm) flags |= F_HOSTMIP;
+            /* An image drawn for part of the texture ([hashranges]) spans that part alone. */
+            if (s_tex_bound_cover[0]) {
+                b->pc.texsize[0] = (float)s_tex_bound_cover[0];
+                b->pc.texsize[1] = (float)s_tex_bound_cover[1];
+            }
             /* A scaled copy (tex_scale.h) samples on its own texel lattice in psp.frag. */
             if (s_tex_bound_scale > 1) {
                 flags |= (s_tex_bound_scale - 1) << F_TSCALE_SHIFT;

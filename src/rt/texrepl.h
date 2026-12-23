@@ -7,8 +7,8 @@
  * downloads one): a textures.ini (optional in a folder) and images, each named for the texture it
  * replaces. This module reads a pack and answers "what replaces this guest texture?". It never
  * touches the GPU, guest memory or the network: the renderer (ge_gpu.c) hashes a texture it has
- * just decoded, asks here, and uploads whatever comes back through its scaled-copy path
- * (tex_scale.h).
+ * just decoded, asks here, and uploads whatever comes back, at any size and with its mip levels,
+ * through its scaled-copy path (tex_scale.h).
  *
  * Where a pack is read from (docs/ENHANCEMENT_CONTRACT.md section 10.12 has the full rules):
  *   - a folder: its textures.ini and files; a textures.zip in it is read instead, as in PPSSPP;
@@ -171,13 +171,26 @@ int nk_texrepl_level_count(const NkTexRepl *pack, const NkTexReplId *id);
  * with mip levels of its own, they are the chain. Otherwise a level counts only when every level from
  * 0 up to it is a readable image and level n is level 0's size halved n times (at least 1), so a
  * chain stops at its first unusable level. Returns 1 and fills `out` as
- * nk_texrepl_lookup does, or 0. The renderer does not draw levels above 0 yet. */
+ * nk_texrepl_lookup does, or 0. */
 int nk_texrepl_lookup_level(NkTexRepl *pack, const NkTexReplId *id, int level, NkTexReplHit *out);
 /* The cache key a file of this pack names texture `id` by first: nk_texrepl_cache_key, with the
  * address dropped (the high 32 bits zero) when the pack's textures.ini sets ignoreAddress. The
  * texture dump names its files with it, so they are the ones nk_texrepl_lookup reads. */
 uint64_t nk_texrepl_file_key(const NkTexRepl *pack, const NkTexReplId *id);
 void nk_texrepl_unpin(NkTexRepl *pack, NkTexReplHit *hit);
+
+/* A texture's replacement with its mip levels, every one pinned. */
+typedef struct NkTexReplChain {
+    int levels;                              /* usable levels from 0 up, at least 1 */
+    NkTexReplHit level[NK_TEXREPL_MAX_LEVELS];
+    /* The part of the texture the image stands for, from its top left corner: the whole texture, or
+     * the area a [hashranges] line gives it, which the image is drawn over as in PPSSPP. */
+    int cover_w, cover_h;
+} NkTexReplChain;
+/* Level 0 as nk_texrepl_lookup finds it, and the levels that follow it (nk_texrepl_lookup_level), at
+ * most `most` in all. Returns 1 and fills `out` (give it back with nk_texrepl_unpin_chain), or 0. */
+int nk_texrepl_lookup_chain(NkTexRepl *pack, const NkTexReplId *id, int most, NkTexReplChain *out);
+void nk_texrepl_unpin_chain(NkTexRepl *pack, NkTexReplChain *chain);
 /* Decodes PNG bytes as a pack image is decoded: refused, with a reason in `why`, unless the bytes
  * are a whole PNG (signature, IHDR first, every chunk's CRC right, an IDAT, IEND), 1 to
  * NK_TEXREPL_MAX_DIM texels a side and, when `max_bytes` is not 0, at most that many bytes of
@@ -189,9 +202,12 @@ void nk_texrepl_unpin(NkTexRepl *pack, NkTexReplHit *hit);
  * free) and 1 is returned. */
 int nk_texrepl_decode_png(const void *data, size_t size, uint64_t max_bytes, uint32_t **rgba, int *w, int *h,
                           char *why, size_t why_cap);
-/* The whole-number factor a hit is larger than a w x h texture by, the same on both axes, or 0
- * when it is not one (the renderer draws such a texture unreplaced and counts it). */
-int nk_texrepl_factor(const NkTexReplHit *hit, int w, int h);
+/* The steps a texel of a w x h texture is sampled in, on both axes, when an image_w x image_h image
+ * stands for it (1 to NK_TEXREPL_LATTICE_MAX; 0 for an empty size): the fewest that put a whole number
+ * of steps on every texel of the image, so nearest filtering shows each of them where it lies (3 for an
+ * image 3 times the size, 5 for 2.5 times, 1 for one half the size), else the most there are. */
+#define NK_TEXREPL_LATTICE_MAX 8
+int nk_texrepl_lattice(int image_w, int image_h, int w, int h);
 
 typedef struct NkTexReplStats {
     uint64_t lookups, hits, misses;
@@ -200,7 +216,6 @@ typedef struct NkTexReplStats {
     uint64_t load_failed;     /* files missing, unsupported or not decodable */
     uint64_t over_budget;     /* images the budget could not hold */
     uint64_t evicted;
-    uint64_t bad_factor;      /* counted by the renderer through nk_texrepl_note_bad_factor */
     uint64_t cache_bytes, cache_peak;
     uint64_t decode_ns;       /* reading and decoding images: elapsed wall time, as open_ns and list_ns are */
     uint64_t open_ns;         /* nk_texrepl_open: elapsed wall time on the host's monotonic clock */
@@ -217,7 +232,6 @@ typedef struct NkTexReplStats {
                                  (an image evicted and needed again is decoded less often each time) */
 } NkTexReplStats;
 void nk_texrepl_stats(const NkTexRepl *pack, NkTexReplStats *out);
-void nk_texrepl_note_bad_factor(NkTexRepl *pack);
 
 #ifdef __cplusplus
 }

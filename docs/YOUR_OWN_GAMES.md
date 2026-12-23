@@ -352,7 +352,7 @@ preset-refusal note for that part.
 A texture pack replaces a game's textures with sharper images while the game plays in Enhanced or Ace. Nakagawa
 ships no pack and downloads none: a pack is a folder you made yourself or got from a community for your game, in
 the layout PSP emulators use (a `textures.ini` and PNG or DDS files named for the textures they replace). A folder
-that holds a `textures.zip` is read from that ZIP. DDS files are read in DXT1, DXT3, DXT5, BC7 and plain 24 or
+that holds a `textures.zip` is read from that ZIP. An image can be any size up to 2048 pixels a side. DDS files are read in DXT1, DXT3, DXT5, BC7 and plain 24 or
 32-bit colour.
 
 Texture replacement is **Experimental** and off until you choose a pack or turn it on. Performance and the
@@ -427,9 +427,10 @@ files (its own texture scaling works while the game draws and writes no files), 
    changes one of the smaller copies of a texture it stores at several sizes (a mip level), the dump replaces the
    file it wrote for that copy. A file you edited, or one another program saved, is never replaced. To be safe,
    turn **Dump textures** off and copy the folder before you edit its files.
-3. Enlarge the PNG files with your upscaler, a whole number from 2 to 6 times their size (the same on both sides),
-   with no side over 2048 pixels, keeping each file's name: a 512-pixel side can grow 4 times at most. A texture
-   the game stores at several sizes is saved but not replaced yet, so enlarging its files changes nothing
+3. Enlarge the PNG files with your upscaler, to any size with no side over 2048 pixels, keeping each file's name: a
+   512-pixel side can grow 4 times at most. A texture the game stores at several sizes is saved as one file for each
+   size, the smaller ones ending in `_1`, `_2` and so on. Enlarge all of them by the same amount, or enlarge the first
+   and delete the rest: Nakagawa then makes the smaller ones from it
    ([the limits](ENHANCEMENT_CONTRACT.md#1012-texture-replacement)). Delete the files you don't want to change.
 4. Choose that folder as the game's texture pack (the game's **Enhanced options** > **Texture pack folder**).
 

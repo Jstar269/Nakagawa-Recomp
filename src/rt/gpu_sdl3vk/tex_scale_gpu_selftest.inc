@@ -27,8 +27,16 @@
  *                    check copies through 1:1 sprites, so they run with the rule off;
  *   replace          a texture a synthetic replacement pack lists (texrepl.h, #1880) is drawn from the
  *                    pack's image from the draw that finds it, even at 1:1 with the 1:1 rule on; a rewrite to
- *                    unlisted content never draws the old image; an image of no whole factor is
- *                    counted and the texture drawn as made; an authentic start reads no pack;
+ *                    unlisted content never draws the old image; an authentic start reads no pack;
+ *   replace-size     images 2.5 times the texture, of another shape, the same size, smaller and ten times
+ *                    larger are drawn over it texel for texel (#2580), and an image a [hashranges]
+ *                    line gives part of the texture is drawn over that part;
+ *   replace-mips     a one-level texture the game filters linearly is drawn with its image's own mip
+ *                    levels, the one the render scale asks for; filtered nearest, with level 0 alone;
+ *   replace-chain    a texture the game mip-maps is replaced (#3397): each level of detail the game
+ *                    selects, constant or automatic, shows that level of the pack's image, levels the
+ *                    pack does not bring are made from its last one, and new bytes in any level retire
+ *                    the copy;
  *   replace-pal      a CLUT8 texture a pack file named the way PPSSPP names it lists (key and palette
  *                    identity written out from PPSSPP's formula in the cell) is drawn from the pack's
  *                    image; the build with NK_TEXREPL_MUTANT_NO_CLUTFORMAT_XOR fails here;
@@ -65,6 +73,7 @@
 #define XST_RTT    (0x04000000u | 0x000C8000u)
 #define XST_STRIDE 512u
 #define XST_TEX    0x04040000u
+#define XST_ONLY_TEX_B (XST_TEX + 0x1000u)
 #define XST_W      16
 #define XST_H      16
 #define XST_RGB    0x00FFFFFFu
@@ -1090,31 +1099,25 @@ static void xst_repl_expect(const uint32_t *img, int rf, uint32_t *want) {
 
 /* A pack's image replaces a texture whose hash it lists, from the draw that finds it; a rewritten
  * texture the pack does not list is never drawn from the old image (it falls back to xBRZ, which
- * scales what the pack leaves); the replaced content coming back is replaced again; an image that
- * is no whole factor of the texture is counted and the texture drawn as the game made it; the 1:1
+ * scales what the pack leaves); the replaced content coming back is replaced again; the 1:1
  * rule that binds guest-resolution textures never applies to a replacement; and an authentic start
  * reads no pack, so what it draws is what a start without SR_TEX_REPLACE draws. */
 static int xst_cell_replace(int f) {
-    const int rf = 3, rw = XST_W * rf, rh = XST_H * rf, ww = 24;
-    uint32_t a[XST_W * XST_H], b[XST_W * XST_H], d[XST_W * XST_H];
+    const int rf = 3, rw = XST_W * rf, rh = XST_H * rf;
+    uint32_t a[XST_W * XST_H], b[XST_W * XST_H];
     uint32_t want[XST_W * XST_H], plain[XST_W * XST_H];
-    uint32_t *rimg = (uint32_t *)malloc((size_t)rw * rh * 4u), *wide = (uint32_t *)malloc((size_t)ww * XST_H * 4u);
-    if (!rimg || !wide) { free(rimg); free(wide); return 0; }
+    uint32_t *rimg = (uint32_t *)malloc((size_t)rw * rh * 4u);
+    if (!rimg) return 0;
     for (int i = 0; i < rw * rh; i++) rimg[i] = 0xFF000000u | (xst_hash(0x9000u + (uint32_t)i) & 0xFFFFFFu);
-    for (int i = 0; i < ww * XST_H; i++) wide[i] = 0xFF000000u | (xst_hash(0xA000u + (uint32_t)i) & 0xFFFFFFu);
     xst_pattern(a, 61u);
     xst_pattern(b, 67u);
-    xst_pattern(d, 71u);
-    char dir[400], path[480], name_a[64], name_d[64], err[200];
+    char dir[400], path[480], name_a[64], err[200];
     snprintf(dir, sizeof(dir), "%s/texrepl_gpu_pack", SR_SELFTEST_BUILD_ROOT);
     nk_platform_mkdir_p(dir);
     xst_repl_name(a, name_a, sizeof(name_a));
-    xst_repl_name(d, name_d, sizeof(name_d));
     snprintf(path, sizeof(path), "%s/%s", dir, name_a);
     int ok = synpng_write(path, rw, rh, rimg);
-    snprintf(path, sizeof(path), "%s/%s", dir, name_d);
-    ok = ok && synpng_write(path, ww, XST_H, wide);
-    if (!ok) { fprintf(stderr, "gpu texscale selftest: FAIL replace: cannot write the synthetic pack\n"); free(rimg); free(wide); return 0; }
+    if (!ok) { fprintf(stderr, "gpu texscale selftest: FAIL replace: cannot write the synthetic pack\n"); free(rimg); return 0; }
 
     /* The Ace gate: an authentic start (enhanced = 0) names the request and reads no pack. */
     NkTexRepl *saved = s_repl;
@@ -1165,16 +1168,14 @@ static int xst_cell_replace(int f) {
                                     "than one without it"
                 : off_read ? "an Enhanced start without texpack=on read SR_TEX_REPLACE"
                 : "the harness line carries texpack=on, so the off switch is not tested");
-        free(fb_named); free(rimg); free(wide);
+        free(fb_named); free(rimg);
         return 0;
     }
 
     xst_reset();
     nk_tex_scale_set_sync(1);
     s_repl = nk_texrepl_open(dir, 0, err, sizeof(err));
-    if (!s_repl) { fprintf(stderr, "gpu texscale selftest: FAIL replace: %s\n", err); free(fb_named); free(rimg); free(wide); return 0; }
-    NkTexReplStats st0;
-    nk_texrepl_stats(s_repl, &st0);
+    if (!s_repl) { fprintf(stderr, "gpu texscale selftest: FAIL replace: %s\n", err); free(fb_named); free(rimg); return 0; }
     const uint64_t bound0 = s_cnt_repl_bound;
     const int onetoone_saved = s_xs_onetoone_plain;
 
@@ -1227,31 +1228,305 @@ static int xst_cell_replace(int f) {
     xst_repl_expect(rimg, rf, want);
     if (!ok || !xst_report("replace", 180, 140, want, "listed content that came back is not replaced again")) goto fail;
 
-    /* 4. An image that is not a whole factor (48 wide for 16): counted, the texture drawn as made. */
-    xst_upload(d);
-    s_tmpl_ok = 0;
-    ok = xst_draw(20.0f, 180.0f);
-    xst_expect(d, 0, 1, plain);
-    NkTexReplStats st1;
-    nk_texrepl_stats(s_repl, &st1);
-    if (!ok || !xst_report("replace", 20, 180, plain, "a texture whose replacement is no whole factor is not drawn as made")) goto fail;
-    if (st1.bad_factor <= st0.bad_factor || st1.hits < 2u) {
-        fprintf(stderr, "gpu texscale selftest: FAIL replace: bad_factor %llu -> %llu (want a rise), hits %llu (want 2 or more)\n",
-                (unsigned long long)st0.bad_factor, (unsigned long long)st1.bad_factor, (unsigned long long)st1.hits);
-        goto fail;
-    }
-
     nk_texrepl_close(s_repl);
     s_repl = saved;
-    free(fb_named); free(rimg); free(wide);
-    printf("gpu texscale selftest: PASS %-12s listed texture replaced at once, an unlisted rewrite never from the old image, "
-           "a bad factor counted\n", "replace");
+    free(fb_named); free(rimg);
+    printf("gpu texscale selftest: PASS %-12s listed texture replaced at once, an unlisted rewrite never from the old image\n",
+           "replace");
     return 1;
 fail:
     nk_texrepl_close(s_repl);
     s_repl = saved;
-    free(fb_named); free(rimg); free(wide);
+    free(fb_named); free(rimg);
     return 0;
+}
+
+/* A sprite of texels [0, us) x [0, vs) over w x h guest pixels at (x, y), read back to guest VRAM. */
+static int xst_quad(int x, int y, int w, int h, float us, float vs) {
+    GeVtx p0, p1;
+    wrap_vtx(&p0, (float)x, (float)y, 0xFFFFFFFFu); p0.u = 0.0f; p0.v = 0.0f;
+    wrap_vtx(&p1, (float)(x + w), (float)(y + h), 0xFFFFFFFFu); p1.u = us; p1.v = vs;
+    s_tmpl_ok = 0;
+    return hook_sprite(&p0, &p1, 0) && s_cur && target_readback(s_cur);
+}
+
+/* The texel of an image `side` texels wide, standing for `cover` guest texels, that guest pixel i of an
+ * xst_quad reads back when `n` pixels span `span` guest texels: the one under its first device sample,
+ * clamped above 1x as xst_axis_u is, and then, where the image's texels do not fall on `lattice` steps
+ * a guest texel (0: they do), the one under the centre of that step. */
+static int xst_quad_texel(int i, int n, float span, float cover, int side, int lattice) {
+    const float per = span / (float)n;
+    float u = ((float)(i * s_scale) + 0.5f) / (float)s_scale;
+    if (u < 0.5f) u = 0.5f;
+    if (u > (float)n - 0.5f) u = (float)n - 0.5f;
+    u *= per;
+    if (lattice) u = (floorf(u * (float)lattice) + 0.5f) / (float)lattice;
+    const int t = (int)floorf(u * (float)side / cover);
+    return t < side ? t : side - 1;
+}
+
+static uint32_t xst_shown(int x, int y) {
+    return ((const uint32_t *)SR_HOST(XST_BASE))[(size_t)y * XST_STRIDE + (size_t)x] & XST_RGB;
+}
+
+/* Opens the pack `leaf` under the build root as the renderer's, or says why not. */
+static int xst_repl_use(const char *cell, const char *dir) {
+    char err[200];
+    s_repl = nk_texrepl_open(dir, 0, err, sizeof(err));
+    if (!s_repl) fprintf(stderr, "gpu texscale selftest: FAIL %s: %s\n", cell, err);
+    return s_repl != NULL;
+}
+
+/* Images of any size (#2580): each stands for the 16x16 texture whole. The quad is five times the texture,
+ * so every texel of an image up to 2.5 times it covers at least two pixels, and none may be missing. */
+static int xst_cell_replace_size(int f) {
+    (void)f;
+    static const struct { int w, h, lattice; } size[] = {
+        { 40, 40, 0 }, { 24, 16, 0 }, { 16, 16, 0 }, { 8, 8, 0 }, { 12, 20, 8 }, { 160, 160, 8 },
+    };
+    enum { SIZES = sizeof(size) / sizeof(size[0]), ZOOM = 80 };
+    char dir[400], path[480], name[64];
+    uint32_t tex[XST_W * XST_H];
+    uint32_t *img = (uint32_t *)malloc(160u * 160u * 4u);
+    snprintf(dir, sizeof(dir), "%s/texrepl_gpu_size_pack", SR_SELFTEST_BUILD_ROOT);
+    int ok = img && nk_platform_mkdir_p(dir);
+    for (uint32_t c = 0; ok && c < SIZES; c++) {
+        xst_pattern(tex, 800u + c);
+        xst_repl_name(tex, name, sizeof(name));
+        snprintf(path, sizeof(path), "%s/%s", dir, name);
+        for (int i = 0; i < size[c].w * size[c].h; i++) img[i] = 0xFF000000u | xst_hash((c << 20) + (uint32_t)i);
+        ok = synpng_write(path, size[c].w, size[c].h, img);
+    }
+    /* 8x8 texels at the top left of another texture are all its image stands for: 24x24, three times them. */
+    snprintf(path, sizeof(path), "%s/range.png", dir);
+    for (int i = 0; ok && i < 24 * 24; i++) img[i] = 0xFF000000u | xst_hash(0x900000u + (uint32_t)i);
+    ok = ok && synpng_write(path, 24, 24, img);
+    snprintf(path, sizeof(path), "%s/textures.ini", dir);
+    FILE *ini = ok ? fopen(path, "wb") : NULL;
+    ok = ini && fprintf(ini, "[options]\nhash = quick\n[hashes]\n%016llx = range.png\n[hashranges]\n%08x,16,16 = 8,8\n",
+                        (unsigned long long)nk_texrepl_cache_key(XST_ONLY_TEX_B, 3u, 4u | (4u << 8), 0u), XST_ONLY_TEX_B) > 0;
+    if (ini) ok = fclose(ini) == 0 && ok;
+    if (!ok) {
+        fprintf(stderr, "gpu texscale selftest: FAIL replace-size: cannot write the synthetic pack\n");
+        free(img);
+        return 0;
+    }
+    xst_reset();
+    nk_tex_scale_set_sync(1);
+    NkTexRepl *saved = s_repl;
+    ok = xst_repl_use("replace-size", dir);
+    for (uint32_t c = 0; ok && c <= SIZES; c++) {
+        const int range = c == SIZES;
+        const int iw = range ? 24 : size[c].w, ih = range ? 24 : size[c].h, lattice = range ? 0 : size[c].lattice;
+        const float part = range ? 8.0f : 16.0f;
+        const uint64_t bound0 = s_cnt_repl_bound;
+        for (int i = 0; i < iw * ih; i++) img[i] = xst_hash((range ? 0x900000u : c << 20) + (uint32_t)i) & XST_RGB;
+        xst_pattern(tex, 800u + c);
+        if (range) {
+            memcpy(SR_HOST(XST_ONLY_TEX_B), tex, sizeof(tex));
+            xst_wrote(XST_ONLY_TEX_B, sizeof(tex));
+        } else {
+            xst_upload(tex);
+        }
+        xst_state(XST_BASE, range ? XST_ONLY_TEX_B : XST_TEX, 3u, 0, 1);
+        ok = xst_quad(40, 100, ZOOM, ZOOM, part, part);
+        if (!ok || s_cnt_repl_bound == bound0) {
+            fprintf(stderr, "gpu texscale selftest: FAIL replace-size: a %dx%d image is not drawn for a 16x16 texture\n", iw, ih);
+            ok = 0;
+            break;
+        }
+        for (int y = 0; ok && y < ZOOM; y++)
+            for (int x = 0; ok && x < ZOOM; x++) {
+                const int tx = xst_quad_texel(x, ZOOM, part, part, iw, lattice), ty = xst_quad_texel(y, ZOOM, part, part, ih, lattice);
+                const uint32_t got = xst_shown(40 + x, 100 + y), want = img[ty * iw + tx];
+                if (got == want) continue;
+                fprintf(stderr, "gpu texscale selftest: FAIL replace-size: a %dx%d image%s: pixel %d,%d shows %06x, want "
+                                "%06x (texel %d,%d)\n", iw, ih, range ? " for 8x8 of the texture" : "", x, y, got, want, tx, ty);
+                ok = 0;
+            }
+    }
+    nk_texrepl_close(s_repl);
+    s_repl = saved;
+    free(img);
+    if (ok) printf("gpu texscale selftest: PASS %-12s images 2.5 times the texture, uneven, equal, smaller and 10 times it, and "
+                   "one for a hash range, are drawn texel for texel\n", "replace-size");
+    return ok;
+}
+
+/* Writes a w x h image of one colour as `dir`/`stem``suffix`.png. */
+static int xst_solid_png(const char *dir, const char *stem, const char *suffix, int w, int h, uint32_t colour) {
+    char path[600];
+    uint32_t *px = (uint32_t *)malloc((size_t)w * (size_t)h * 4u);
+    if (!px) return 0;
+    for (int i = 0; i < w * h; i++) px[i] = colour;
+    snprintf(path, sizeof(path), "%s/%s%s.png", dir, stem, suffix);
+    const int ok = synpng_write(path, w, h, px);
+    free(px);
+    return ok;
+}
+
+/* The four levels the two cells below give their images, one colour each. */
+static const uint32_t k_xst_level[4] = { 0xFF0000FFu, 0xFF00FF00u, 0xFFFF0000u, 0xFF00FFFFu };
+
+static int xst_expect_solid(const char *cell, const char *what, int x, int y, int n, uint32_t want) {
+    for (int j = 0; j < n; j++)
+        for (int i = 0; i < n; i++)
+            if (xst_shown(x + i, y + j) != (want & XST_RGB)) {
+                fprintf(stderr, "gpu texscale selftest: FAIL %s: %s: pixel %d,%d shows %06x, want %06x\n", cell, what, i, j,
+                        xst_shown(x + i, y + j), want & XST_RGB);
+                return 0;
+            }
+    return 1;
+}
+
+/* A 64x64 image with its levels, a colour each, for a 16x16 texture with one: a 1:1 draw takes four of its
+ * texels a guest pixel, 4 / scale a device pixel, so it shows level 2 at 1x, 1 at 2x and 0 from 4x. */
+static int xst_cell_replace_mips(int f) {
+    (void)f;
+    char dir[400], name[64];
+    uint32_t tex[XST_W * XST_H];
+    snprintf(dir, sizeof(dir), "%s/texrepl_gpu_mips_pack", SR_SELFTEST_BUILD_ROOT);
+    xst_pattern(tex, 820u);
+    xst_repl_name(tex, name, sizeof(name));
+    name[strlen(name) - 4u] = '\0';   /* the stem */
+    int ok = nk_platform_mkdir_p(dir) && xst_solid_png(dir, name, "", 64, 64, k_xst_level[0]) &&
+             xst_solid_png(dir, name, "_1", 32, 32, k_xst_level[1]) && xst_solid_png(dir, name, "_2", 16, 16, k_xst_level[2]) &&
+             xst_solid_png(dir, name, "_3", 8, 8, k_xst_level[3]);
+    xst_reset();
+    nk_tex_scale_set_sync(1);
+    NkTexRepl *saved = s_repl;
+    ok = ok && xst_repl_use("replace-mips", dir);
+    if (ok) {
+        xst_upload(tex);
+        xst_state(XST_BASE, XST_TEX, 3u, 1, 1);
+        ok = xst_quad(20, 100, 16, 16, 16.0f, 16.0f) &&
+             xst_expect_solid("replace-mips", "a linear draw does not show the level the render scale asks for", 20, 100, 16,
+                              k_xst_level[s_scale >= 4 ? 0 : s_scale >= 2 ? 1 : 2]);
+        xst_state(XST_BASE, XST_TEX, 3u, 0, 1);
+        ok = ok && xst_quad(60, 100, 16, 16, 16.0f, 16.0f) &&
+             xst_expect_solid("replace-mips", "a nearest draw does not show level 0", 60, 100, 16, k_xst_level[0]);
+    }
+    nk_texrepl_close(s_repl);
+    s_repl = saved;
+    if (ok) printf("gpu texscale selftest: PASS %-12s an image's own levels follow the render scale, level 0 alone under nearest\n",
+                   "replace-mips");
+    return ok;
+}
+
+/* The 16x16 8888 texture at XST_TEX with levels 1 (8x8) and 2 (4x4) after it, `mode` 0 automatic or 1
+ * constant at `bias`. */
+static void xst_chain_state(uint32_t mode, float bias) {
+    xst_state(XST_BASE, XST_TEX, 3u, 0, 1);
+    s_ge->tex_filter |= 4u;
+    s_ge->tex_max_level = 2u;
+    s_ge->tex_level_mode = mode;
+    s_ge->tex_lod_bias = bias;
+    for (uint32_t l = 0; l < 2u; l++) {
+        s_ge->tex_mip_addr[l] = XST_TEX + (l ? 0x500u : 0x400u);
+        s_ge->tex_mip_bufw[l] = XST_W >> (l + 1u);
+        s_ge->tex_mip_wlog2[l] = (uint8_t)(3u - l);
+        s_ge->tex_mip_hlog2[l] = (uint8_t)(3u - l);
+    }
+    ge_state_note_external_write();
+}
+
+static void xst_chain_level(uint32_t level, uint32_t seed) {
+    const uint32_t n = (XST_W >> level) * (XST_H >> level), at = XST_TEX + (level == 2u ? 0x500u : 0x400u);
+    uint32_t t[64];
+    for (uint32_t i = 0; i < n; i++) t[i] = 0xFF000000u | xst_hash(seed + i);
+    memcpy(SR_HOST(at), t, n * 4u);
+    xst_wrote(at, n * 4u);
+}
+
+/* A texture the game mip-maps (#3397), its image 48x48. */
+static int xst_cell_replace_chain(int f) {
+    (void)f;
+    static const char *const cell = "replace-chain";
+    char dir[2][400], name[2][64], what[96];
+    uint32_t tex[2][XST_W * XST_H];
+    int ok = 1;
+    for (uint32_t c = 0; c < 2u; c++) {
+        snprintf(dir[c], sizeof(dir[c]), "%s/texrepl_gpu_chain_pack%u", SR_SELFTEST_BUILD_ROOT, (unsigned)c);
+        xst_pattern(tex[c], 830u + c);
+        xst_repl_name(tex[c], name[c], sizeof(name[c]));
+        name[c][strlen(name[c]) - 4u] = '\0';
+        ok = ok && nk_platform_mkdir_p(dir[c]);
+    }
+    for (int l = 0; ok && l < 3; l++) {
+        char suffix[8] = "";
+        if (l) snprintf(suffix, sizeof(suffix), "_%d", l);
+        ok = xst_solid_png(dir[0], name[0], suffix, 48 >> l, 48 >> l, k_xst_level[l]);
+    }
+    ok = ok && xst_solid_png(dir[1], name[1], "", 48, 48, 0xFF808000u);   /* level 0 alone */
+    xst_reset();
+    nk_tex_scale_set_sync(1);
+    NkTexRepl *saved = s_repl;
+    ok = ok && xst_repl_use(cell, dir[0]);
+    if (!ok) { nk_texrepl_close(s_repl); s_repl = saved; return 0; }
+
+    /* 1. Constant mode: the level the game names. Automatic mode: the level its footprint gives, one
+     * texel a guest pixel, two and four, at any render scale. */
+    xst_upload(tex[0]);
+    xst_chain_level(1u, 0x830u);
+    xst_chain_level(2u, 0x840u);
+    for (int l = 0; ok && l < 3; l++) {
+        xst_chain_state(1u, (float)l);
+        snprintf(what, sizeof(what), "constant level %d does not show that level of the image", l);
+        ok = xst_quad(20 + 40 * l, 100, 16, 16, 16.0f, 16.0f) && xst_expect_solid(cell, what, 20 + 40 * l, 100, 16, k_xst_level[l]);
+        xst_chain_state(0u, 0.0f);
+        snprintf(what, sizeof(what), "an automatic draw %d texels a pixel does not show level %d", 1 << l, l);
+        ok = ok && xst_quad(20 + 40 * l, 140, 16 >> l, 16 >> l, 16.0f, 16.0f) &&
+             xst_expect_solid(cell, what, 20 + 40 * l, 140, 16 >> l, k_xst_level[l]);
+    }
+
+    /* 2. The game rewrites level 2 alone: the copy made for the old bytes is stale, and the image, which
+     * level 0 names, is stored again for the new ones. */
+    const uint64_t uploads0 = s_cnt_xs_uploads, stale0 = s_cnt_xs_stale;
+    xst_chain_level(2u, 0x850u);
+    xst_chain_state(1u, 1.0f);
+    ok = ok && xst_quad(20, 180, 16, 16, 16.0f, 16.0f) &&
+         xst_expect_solid(cell, "after a rewrite of level 2, level 1", 20, 180, 16, k_xst_level[1]);
+    if (ok && (s_cnt_xs_uploads == uploads0 || s_cnt_xs_stale == stale0)) {
+        fprintf(stderr, "gpu texscale selftest: FAIL %s: new bytes in level 2 left the copy of the old ones in use\n", cell);
+        ok = 0;
+    }
+
+    /* 3. A pack with level 0 alone: the levels the game samples are made from it. */
+    nk_texrepl_close(s_repl);
+    s_repl = NULL;
+    ok = ok && xst_repl_use(cell, dir[1]);
+    if (ok) {
+        xst_upload(tex[1]);
+        const uint64_t bound0 = s_cnt_repl_bound;
+        xst_chain_state(1u, 2.0f);
+        ok = xst_quad(60, 180, 16, 16, 16.0f, 16.0f) &&
+             xst_expect_solid(cell, "level 2 of an image with level 0 alone", 60, 180, 16, 0xFF808000u);
+        if (ok && s_cnt_repl_bound == bound0) {
+            fprintf(stderr, "gpu texscale selftest: FAIL %s: an image with level 0 alone is not drawn\n", cell);
+            ok = 0;
+        }
+        /* A worker makes them: until it has, the texture is drawn as the game made it. */
+        nk_tex_scale_set_sync(0);
+        nk_tex_scale_set_hold(1);
+        xst_chain_level(1u, 0x860u);
+        const uint64_t bound1 = s_cnt_repl_bound;
+        ok = ok && xst_quad(100, 180, 16, 16, 16.0f, 16.0f);
+        const int waited = s_cnt_repl_bound == bound1;
+        nk_tex_scale_set_hold(0);
+        nk_tex_scale_wait_idle();
+        ok = ok && xst_quad(100, 180, 16, 16, 16.0f, 16.0f) &&
+             xst_expect_solid(cell, "level 2 once the worker made it", 100, 180, 16, 0xFF808000u);
+        if (ok && !waited) {
+            fprintf(stderr, "gpu texscale selftest: FAIL %s: a copy was drawn before its levels were made\n", cell);
+            ok = 0;
+        }
+    }
+    nk_texrepl_close(s_repl);
+    s_repl = saved;
+    xst_state(XST_BASE, XST_TEX, 3u, 1, 1);   /* the cells after this one draw a texture with one level */
+    if (ok) printf("gpu texscale selftest: PASS %-12s a mip-mapped texture is replaced level for level, constant and automatic, "
+                   "missing levels made, any level's new bytes noticed\n", cell);
+    return ok;
 }
 
 /* A replacement image for a 16x16 texture at factor rf, the same bytes wherever a cell needs it. */
@@ -1339,7 +1614,6 @@ static int xst_cell_replace_palette(int f) {
  * renderer starts, so gegpu_init's own tex_repl_init reads it with s_xs_factor 0 (the pool doubling,
  * the scaled-copy budget fallback and the shutdown path are what make that work); the cell then
  * draws a listed texture, which an address-only file lists, and an unlisted one. */
-#define XST_ONLY_TEX_B (XST_TEX + 0x1000u)
 
 /* The dump cells write into folders whose names hold an accented letter and a CJK ideograph, as a
  * user data folder under a user name like that does: every file call is a wide-path one. */
@@ -2753,13 +3027,15 @@ int gegpu_texscale_selftest(void) {
     int ok = 1;
     static int (*const cells[])(int) = { xst_cell_scaled_draw, xst_cell_large, xst_cell_upload_cap,
                                          xst_cell_not_ready, xst_cell_rewrite, xst_cell_clut, xst_cell_replace,
+                                         xst_cell_replace_size, xst_cell_replace_mips, xst_cell_replace_chain,
                                          xst_cell_replace_palette, xst_cell_dump, xst_cell_dump_xxh,
                                          xst_cell_dump_palette, xst_cell_dump_mip, xst_cell_dump_redump,
                                          xst_cell_dump_async, xst_cell_dump_exit, xst_cell_dump_stuck,
                                          xst_cell_dump_thread, xst_cell_dump_thread_busy, xst_cell_budget,
                                          xst_cell_rtt, xst_cell_color_test, xst_cell_onetoone };
     static const char *const names[] = { "scaled-draw", "large", "upload-cap", "not-ready", "rewrite", "clut",
-                                         "replace", "replace-pal", "dump", "dump-xxh",
+                                         "replace", "replace-size", "replace-mips", "replace-chain",
+                                         "replace-pal", "dump", "dump-xxh",
                                          "dump-pal", "dump-mip", "dump-redump", "dump-async", "dump-exit",
                                          "dump-stuck", "dump-thread", "dump-thread-busy", "budget", "rtt", "color-test",
                                          "onetoone" };
