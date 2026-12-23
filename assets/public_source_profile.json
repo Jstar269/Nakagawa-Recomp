@@ -699,6 +699,8 @@
     "src/rt/ge_shared.h",
     "src/rt/ge_texture_ref.c",
     "src/rt/ge_texture_ref.h",
+    "src/rt/ge_thread.c",
+    "src/rt/ge_thread.h",
     "src/rt/ge_vram_cli.c",
     "src/rt/gpu_fixed/ff_plan.c",
     "src/rt/gpu_fixed/ff_plan.h",
