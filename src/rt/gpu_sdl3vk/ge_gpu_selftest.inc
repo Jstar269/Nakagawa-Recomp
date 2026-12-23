@@ -1014,6 +1014,7 @@ typedef struct SpriteExpected {
     SpriteEndpoint p0, p1;
     int x, y, w, h;
     int u, v, du, dv;
+    int turned;   /* du is u's step per row and dv is v's per column */
 } SpriteExpected;
 
 typedef struct RawSpriteVtx {
@@ -1025,34 +1026,40 @@ typedef struct RawSpriteVtx {
  * the interpolation code: it names the complete texel sequence from the screen-space
  * minimum corner. UV is linear between the vertex on each edge and every pixel samples
  * it at its centre (PSP-GE-SAMPLE-001), so a pixel shows texel floor(u at x + 0.5):
- * reverse-x-scaled's first pixel reads 8 - 0.5 * 2 = 7. A corner off the pixel grid covers the
+ * mirror-u-scaled's first pixel reads 8 - 0.5 * 2 = 7. A corner off the pixel grid covers the
  * pixels whose centres lie inside it (#1300): reverse-x-subpixel's corners 10.75 .. 14.75 cover
- * pixels 11 .. 14, and pixel 11 reads 14.75 - 11.5 = 3.25, texel 3. */
+ * pixels 11 .. 14, and pixel 11 reads 14.75 - 11.5 = 3.25, texel 3. A sprite whose first vertex is
+ * the top right (reverse-x) or the bottom left corner (reverse-y) turns its texture by 90 degrees:
+ * u runs down it and v across it (#5668, ge_sprite_turned). */
 static const SpriteExpected k_sprite_expected[] = {
     { "normal",               { 10.0f,  10.0f, 0.0f, 0.0f }, { 14.0f,  14.0f, 4.0f, 4.0f },
-      10,  10, 4, 4, 0, 0,  1,  1 },
+      10,  10, 4, 4, 0, 0,  1,  1, 0 },
     { "reverse-x",            { 14.0f,  20.0f, 0.0f, 0.0f }, { 10.0f,  24.0f, 4.0f, 4.0f },
-      10,  20, 4, 4, 3, 0, -1,  1 },
+      10,  20, 4, 4, 0, 3,  1, -1, 1 },
     { "reverse-y",            { 10.0f,  34.0f, 0.0f, 0.0f }, { 14.0f,  30.0f, 4.0f, 4.0f },
-      10,  30, 4, 4, 0, 3,  1, -1 },
+      10,  30, 4, 4, 3, 0, -1,  1, 1 },
     { "reverse-xy",           { 14.0f,  44.0f, 0.0f, 0.0f }, { 10.0f,  40.0f, 4.0f, 4.0f },
-      10,  40, 4, 4, 3, 3, -1, -1 },
+      10,  40, 4, 4, 3, 3, -1, -1, 0 },
     { "one-pixel",            { 20.0f,  50.0f, 2.0f, 2.0f }, { 21.0f,  51.0f, 3.0f, 3.0f },
-      20,  50, 1, 1, 2, 2,  0,  0 },
+      20,  50, 1, 1, 2, 2,  0,  0, 0 },
     { "one-pixel-reverse-x",  { 21.0f,  52.0f, 2.0f, 2.0f }, { 20.0f,  53.0f, 3.0f, 3.0f },
-      20,  52, 1, 1, 2, 2,  0,  0 },
+      20,  52, 1, 1, 2, 2,  0,  0, 1 },
     { "reverse-x-offset",     { 14.0f,  60.0f, 2.0f, 3.0f }, { 10.0f,  64.0f, 6.0f, 7.0f },
-      10,  60, 4, 4, 5, 3, -1,  1 },
+      10,  60, 4, 4, 2, 6,  1, -1, 1 },
     { "reverse-x-scaled",     { 14.0f,  70.0f, 0.0f, 0.0f }, { 10.0f,  74.0f, 8.0f, 4.0f },
-      10,  70, 4, 4, 7, 0, -2,  1 },
+      10,  70, 4, 4, 1, 3,  2, -1, 1 },
     { "reverse-x-subpixel",   { 14.75f, 80.75f, 0.0f, 0.0f }, { 10.75f, 84.75f, 4.0f, 4.0f },
-      11,  81, 4, 4, 3, 0, -1,  1 },
-    { "reverse-x-far-edge",   { 38.0f,  90.0f, 0.0f, 0.0f }, { 30.0f,  92.0f, 8.0f, 2.0f },
-      30,  90, 8, 2, 7, 0, -1,  1 },
+      11,  81, 4, 4, 0, 3,  1, -1, 1 },
+    { "reverse-x-far-edge",   { 38.0f,  90.0f, 0.0f, 0.0f }, { 30.0f,  92.0f, 2.0f, 8.0f },
+      30,  90, 8, 2, 0, 7,  1, -1, 1 },
     { "one-high-reverse-y",   { 40.0f, 101.0f, 1.0f, 2.0f }, { 44.0f, 100.0f, 5.0f, 3.0f },
-      40, 100, 4, 1, 1, 2,  1,  0 },
+      40, 100, 4, 1, 3, 2,  0,  0, 1 },
     { "one-pixel-reverse-xy", { 51.0f, 111.0f, 2.0f, 2.0f }, { 50.0f, 110.0f, 3.0f, 3.0f },
-      50, 110, 1, 1, 2, 2,  0,  0 },
+      50, 110, 1, 1, 2, 2,  0,  0, 0 },
+    { "mirror-u-scaled",      { 10.0f, 120.0f, 8.0f, 0.0f }, { 14.0f, 124.0f, 0.0f, 4.0f },
+      10, 120, 4, 4, 7, 0, -2,  1, 0 },
+    { "mirror-v",             { 14.0f, 134.0f, 4.0f, 0.0f }, { 10.0f, 130.0f, 0.0f, 4.0f },
+      10, 130, 4, 4, 0, 3,  1, -1, 0 },
 };
 
 static uint32_t *s_sprite_gpu_pixels;
@@ -1071,8 +1078,8 @@ static int coherence_verify_sprite_output(const char *path, const uint32_t *fb,
         const SpriteExpected *tc = &k_sprite_expected[i];
         for (int dy = 0; dy < tc->h; dy++) {
             for (int dx = 0; dx < tc->w; dx++) {
-                int u = tc->u + dx * tc->du;
-                int v = tc->v + dy * tc->dv;
+                int u = tc->u + (tc->turned ? dy : dx) * tc->du;
+                int v = tc->v + (tc->turned ? dx : dy) * tc->dv;
                 uint32_t want = coherence_sprite_texel(u, v);
                 uint32_t got = fb[(tc->y + dy) * stride + tc->x + dx];
                 if (got != want) {
@@ -2347,20 +2354,24 @@ static float coherence_spr_expect(SprAxis ax, int nearest, uint32_t d, uint32_t 
     return 16.0f * floorf(pos);
 }
 
-typedef struct { int x, n; uint32_t tflt; float u0, u1, v0, v1; const char *name; } SprCell;
+/* A `turned` cell's first vertex is its top right corner: u runs down it and v from right to left
+ * (#5668). */
+typedef struct { int x, n, turned; uint32_t tflt; float u0, u1, v0, v1; const char *name; } SprCell;
 
 /* Every sample stays inside texels 0..15, so clamping never decides a value. */
 static const SprCell k_spr_cells[] = {
-    { 100, 12, 0x000u, 2.0f, 14.0f, 2.0f, 14.0f, "nearest-1to1" },
-    { 120, 12, 0x000u, 2.5f, 14.5f, 2.5f, 14.5f, "nearest-half-origin" },
-    { 140, 12, 0x000u, 2.25f, 14.25f, 2.75f, 14.75f, "nearest-quarter-origin" },
-    { 160, 12, 0x000u, 2.0f, 14.0f, 14.5f, 2.5f, "nearest-flipped-v" },
-    { 180, 6, 0x000u, 2.25f, 14.25f, 2.25f, 14.25f, "nearest-minified" },
-    { 200, 12, 0x101u, 2.0f, 14.0f, 2.0f, 14.0f, "linear-1to1" },
-    { 220, 12, 0x101u, 2.5f, 14.5f, 2.5f, 14.5f, "linear-half-origin" },
-    { 240, 12, 0x101u, 2.0f, 14.0f, 14.5f, 2.5f, "linear-flipped-v" },
+    { 100, 12, 0, 0x000u, 2.0f, 14.0f, 2.0f, 14.0f, "nearest-1to1" },
+    { 120, 12, 0, 0x000u, 2.5f, 14.5f, 2.5f, 14.5f, "nearest-half-origin" },
+    { 140, 12, 0, 0x000u, 2.25f, 14.25f, 2.75f, 14.75f, "nearest-quarter-origin" },
+    { 160, 12, 0, 0x000u, 2.0f, 14.0f, 14.5f, 2.5f, "nearest-flipped-v" },
+    { 260, 12, 1, 0x000u, 2.25f, 14.25f, 1.75f, 13.75f, "nearest-turned" },
+    { 180, 6, 0, 0x000u, 2.25f, 14.25f, 2.25f, 14.25f, "nearest-minified" },
+    { 200, 12, 0, 0x101u, 2.0f, 14.0f, 2.0f, 14.0f, "linear-1to1" },
+    { 220, 12, 0, 0x101u, 2.5f, 14.5f, 2.5f, 14.5f, "linear-half-origin" },
+    { 240, 12, 0, 0x101u, 2.0f, 14.0f, 14.5f, 2.5f, "linear-flipped-v" },
+    { 280, 12, 1, 0x101u, 2.0f, 14.0f, 2.5f, 14.5f, "linear-turned" },
 };
-#define SPR_NEAREST_1TO1 4   /* the first four cells: nearest, one texel per pixel */
+#define SPR_NEAREST_1TO1 5   /* the first five cells: nearest, one texel per pixel */
 
 /* The 16x16 gradient texture and a display list drawing `cells` as through-mode sprites at row y0 of
  * the 8888 target at fba (stride 512), through ge.c's interpreter and the production hooks. */
@@ -2431,8 +2442,9 @@ static void coherence_sprite_list(const SprCell *cells, int ncells, int y0, uint
         uint32_t first = COH_SAMPLE_VERTS + (uint32_t)nv * (uint32_t)sizeof(RawSpriteVtx);
         DL_EMIT(0xC6, cells[c].tflt);
         DL_EMIT(0xCB, 0);                                  /* TEXFLUSH */
-        vtx[nv++] = (RawSpriteVtx){ cells[c].u0, cells[c].v0, (float)cells[c].x, (float)y0, 0.0f };
-        vtx[nv++] = (RawSpriteVtx){ cells[c].u1, cells[c].v1, (float)(cells[c].x + cells[c].n),
+        const float left = (float)cells[c].x, right = left + (float)cells[c].n;
+        vtx[nv++] = (RawSpriteVtx){ cells[c].u0, cells[c].v0, cells[c].turned ? right : left, (float)y0, 0.0f };
+        vtx[nv++] = (RawSpriteVtx){ cells[c].u1, cells[c].v1, cells[c].turned ? left : right,
                                     (float)(y0 + cells[c].n), 0.0f };
         DL_EMIT(0x01, first & 0x00FFFFFFu);
         DL_EMIT(0x04, (6u << 16) | 2u);
@@ -2451,8 +2463,12 @@ static int coherence_sprite_check(const SprCell *cells, int ncells, int y0, cons
     for (int c = 0; ok && c < ncells; c++) {
         const int nearest = cells[c].tflt == 0u;
         const float n = (float)cells[c].n;
+        const int turned = cells[c].turned;
+        /* ax is u, along the columns or down the rows of a turned cell, and ay is v, down the rows or
+         * along a turned cell's columns from its last to its first. */
         const SprAxis ax = { cells[c].u0, (cells[c].u1 - cells[c].u0) / n };
-        const SprAxis ay = { cells[c].v0, (cells[c].v1 - cells[c].v0) / n };
+        const SprAxis ay = { turned ? cells[c].v1 : cells[c].v0,
+                             (turned ? cells[c].v0 - cells[c].v1 : cells[c].v1 - cells[c].v0) / n };
         const int exact_readback = nearest && fabsf(fabsf(ax.w) - 1.0f) < 1e-6f &&
                                    fabsf(fabsf(ay.w) - 1.0f) < 1e-6f;
         /* Linear: the filter's weight and rounding are within 2 of the exact value; the old
@@ -2460,8 +2476,8 @@ static int coherence_sprite_check(const SprCell *cells, int ncells, int y0, cons
         const float tol = nearest ? 0.0f : 2.0f;
         for (uint32_t dy = 0; dy < (uint32_t)cells[c].n * s; dy++) {
             for (uint32_t dx = 0; dx < (uint32_t)cells[c].n * s; dx++) {
-                const float wr = coherence_spr_expect(ax, nearest, dx, s, (uint32_t)cells[c].n);
-                const float wg = coherence_spr_expect(ay, nearest, dy, s, (uint32_t)cells[c].n);
+                const float wr = coherence_spr_expect(ax, nearest, turned ? dy : dx, s, (uint32_t)cells[c].n);
+                const float wg = coherence_spr_expect(ay, nearest, turned ? dx : dy, s, (uint32_t)cells[c].n);
                 const uint32_t X = (uint32_t)cells[c].x * s + dx, Y = (uint32_t)y0 * s + dy;
                 const uint32_t got = dev[(size_t)Y * SCL_W + X];
                 const float er = fabsf((float)(got & 0xFFu) - wr);
@@ -2479,8 +2495,8 @@ static int coherence_sprite_check(const SprCell *cells, int ncells, int y0, cons
                 const uint32_t got = fb[(size_t)(y0 + gy) * stride + (size_t)cells[c].x + gx] & 0x00FFFFFFu;
                 uint32_t want;
                 if (exact_readback) {
-                    const uint32_t r = (uint32_t)floorf(ax.a0 + ((float)gx + 0.5f) * ax.w);
-                    const uint32_t g = (uint32_t)floorf(ay.a0 + ((float)gy + 0.5f) * ay.w);
+                    const uint32_t r = (uint32_t)floorf(ax.a0 + ((float)(turned ? gy : gx) + 0.5f) * ax.w);
+                    const uint32_t g = (uint32_t)floorf(ay.a0 + ((float)(turned ? gx : gy) + 0.5f) * ay.w);
                     want = ((16u * g) << 8) | (16u * r);
                 } else {
                     const uint32_t X = ((uint32_t)cells[c].x + gx) * s, Y = ((uint32_t)y0 + gy) * s;
@@ -2524,6 +2540,7 @@ static int coherence_sprite_check(const SprCell *cells, int ncells, int y0, cons
  *   scale must keep the cleared target.
  * At 1x no primitive carries a clamp range at all (checked on the vertices hook_sprite writes), so
  * the 1x picture is exactly the one before the clamp existed. */
+/* sprite: 0 a strip, 1 a sprite, 2 a sprite from its top right corner, which turns its texture (#5668). */
 typedef struct { int sprite; uint32_t tflt, wrap; float ul, ur, vt, vb, shear; const char *name; } EdgeCell;
 
 static float coh_edge_texel(int i, int clampwrap) {
@@ -2612,6 +2629,7 @@ static int coherence_run_uv_edge_clamp(void) {
          * whose footprint came from the clamped coordinate would drop to 0.67 and magnify. */
         { 0, 0x001u, 0x000u, 0.0f, 64.0f, 16.0f, 0.0f, 0.0f, "strip-minified-u" },
         { 0, 0x001u, 0x000u, 0.0f, 32.0f, 16.0f, 0.0f, 0.0f, "strip-minified-u-to-2x" },
+        { 2, 0x101u, 0x000u, 0.0f, 16.0f, 4.0f, 16.0f, 0.0f, "sprite-turned-linear-repeat" },
     };
     const int ncells = (int)(sizeof(cells) / sizeof(cells[0]));
     /* Strips with fractional edges, 16 texels over 12 pixels, linear unless named nearest. An edge
@@ -2676,8 +2694,8 @@ static int coherence_run_uv_edge_clamp(void) {
         DL_EMIT(0xC7, e->wrap);
         DL_EMIT(0xCB, 0);                                  /* TEXFLUSH */
         if (e->sprite) {
-            vtx[nv++] = (RawSpriteVtx){ e->ul, e->vt, x0, ya, 0.0f };
-            vtx[nv++] = (RawSpriteVtx){ e->ur, e->vb, x1, yb, 0.0f };
+            vtx[nv++] = (RawSpriteVtx){ e->ul, e->vt, e->sprite == 2 ? x1 : x0, ya, 0.0f };
+            vtx[nv++] = (RawSpriteVtx){ e->ur, e->vb, e->sprite == 2 ? x0 : x1, yb, 0.0f };
             DL_EMIT(0x01, first & 0x00FFFFFFu);
             DL_EMIT(0x04, (6u << 16) | 2u);
         } else {   /* bottom-left, bottom-right, top-left, top-right, as LittleBigPlanet orders them */
@@ -2742,8 +2760,10 @@ static int coherence_run_uv_edge_clamp(void) {
         int cell_bad = 0;
         for (uint32_t dy = 0; dy < (uint32_t)n * s; dy++) {
             for (uint32_t dx = 0; dx < (uint32_t)n * s; dx++) {
-                double u = coh_edge_coord(e->ul, e->ur, (uint32_t)n, dx, s, separable);
-                const double v = coh_edge_coord(e->vt, e->vb, (uint32_t)n, dy, s, separable);
+                const int turned = e->sprite == 2;
+                double u = coh_edge_coord(e->ul, e->ur, (uint32_t)n, turned ? dy : dx, s, separable);
+                const double v = turned ? coh_edge_coord(e->vb, e->vt, (uint32_t)n, dx, s, separable)
+                                        : coh_edge_coord(e->vt, e->vb, (uint32_t)n, dy, s, separable);
                 if (!separable) u += (((double)dy + 0.5) / (double)s) * (double)e->shear / (double)n;
                 const float wr = coh_edge_sample(v, nearest, clampwrap);   /* red: the row */
                 const float wg = coh_edge_sample(u, nearest, clampwrap);   /* green: the column */
@@ -7221,6 +7241,213 @@ static int coherence_run_lines(void) {
            "clear-mode list on ge.c after one readback, colour and depth exact (%u line writes); "
            "min drawn=%u\n", "lines", LTP_KINDS - 4, clear_writes, min_drawn);
     return 1;
+}
+
+/* primitives: how a PRIM becomes pixels, where the answer is a PSP recording. Each scene is one list, drawn by
+ * the GPU path and by ge.c, in through and in transform mode; both must show the recorded pixels, their
+ * pictures must be the same, and nothing may take the software fallback.
+ *   sprite-corners  a 2x2 picture on one sprite per order of corners: from the top right or the bottom
+ *                   left corner it is turned by 90 degrees (#5668, pspautotests gpu/textures/rotate.expected);
+ *   long-lines      lines that start or end far off the screen reach their ends on it (#5674, measured);
+ *   box-then-draw   a sprite after a BOUNDINGBOX, with the vertex address set once, is drawn from the
+ *                   vertices after the box's (#5690, pspautotests gpu/bounding/vertexaddr.expected);
+ *   prim-continue   40x40 squares whose first corner is one PRIM and whose others are a PRIM of type 7
+ *                   (#5672, pspautotests gpu/primitives/continue). */
+#define PRI_VERTS 0x08060000u
+#define PRI_VT (3u | (7u << 2) | (3u << 7))      /* float texcoord, 8888 colour, float position: CtpTexVtx */
+#define PRI_SPAN(n) ((uint32_t)(n) * (uint32_t)sizeof(CtpTexVtx))
+typedef struct { int x, y; uint32_t want; } PriMark;
+typedef struct { StpList l; int transform; uint32_t vaddr; } PriList;
+
+static void pri_vtx(PriList *p, uint32_t rgba, float u, float v, float x, float y) {
+    CtpTexVtx *o = (CtpTexVtx *)SR_HOST(p->vaddr);
+    *o = (CtpTexVtx){ u, v, rgba, x, y, 0.0f };
+    p->vaddr += PRI_SPAN(1);
+}
+
+/* In transform mode identity matrices and a 1:1 viewport put a vertex where through mode does. */
+static void pri_begin(PriList *p, uint32_t base, int transform) {
+    p->transform = transform;
+    p->vaddr = PRI_VERTS;
+    StpList *l = &p->l;
+    stp_begin(l, base, 3u, 0);
+    stp_emit(l, 0x21, 0); stp_emit(l, 0x24, 0);
+    stp_emit(l, 0x17, 0); stp_emit(l, 0x1C, 1);
+    stp_emit(l, 0x50, 1);
+    for (uint32_t m = 0; m < 3u; m++) {           /* WORLD and VIEW 4x3, PROJ 4x4 */
+        const int rows = m == 2u ? 4 : 3;
+        stp_emit(l, 0x3A + 2u * m, 0);
+        for (int k = 0; k < 4 * rows; k++) stp_emit(l, 0x3B + 2u * m, tfz_f24(k / rows == k % rows ? 1.0f : 0.0f));
+    }
+    stp_emit(l, 0x42, tfz_f24(1.0f)); stp_emit(l, 0x43, tfz_f24(1.0f)); stp_emit(l, 0x44, 0);
+    stp_emit(l, 0x45, tfz_f24(2048.0f)); stp_emit(l, 0x46, tfz_f24(2048.0f)); stp_emit(l, 0x47, 0);
+    stp_emit(l, 0x4C, 2048u << 4); stp_emit(l, 0x4D, 2048u << 4);
+    stp_emit(l, 0x48, tfz_f24(1.0f)); stp_emit(l, 0x49, tfz_f24(1.0f));
+    stp_emit(l, 0x4A, 0); stp_emit(l, 0x4B, 0);
+    stp_emit(l, 0xD6, 0); stp_emit(l, 0xD7, 0xFFFFu);
+    stp_emit(l, 0x12, PRI_VT | (transform ? 0u : 1u << 23));
+}
+
+static void pri_prim(PriList *p, uint32_t type, uint32_t count, uint32_t vaddr) {
+    stp_emit(&p->l, 0x01, vaddr & 0x00FFFFFFu);
+    stp_emit(&p->l, 0x04, (type << 16) | count);
+}
+
+static int pri_scene_sprite_corners(PriList *p, PriMark *m) {
+    static const uint32_t tex[16] = { 0x0100FFu, 0x02FF00u, 0u, 0u, 0x03FF00u, 0x0400FFu };
+    static const struct { float x0, y0, x1, y1; uint32_t want[4]; } cells[4] = {
+        { 0, 0, 2, 2, { 0x0100FFu, 0x02FF00u, 0x03FF00u, 0x0400FFu } },
+        { 2, 0, 0, 2, { 0x03FF00u, 0x0100FFu, 0x0400FFu, 0x02FF00u } },
+        { 0, 2, 2, 0, { 0x02FF00u, 0x0400FFu, 0x0100FFu, 0x03FF00u } },
+        { 2, 2, 0, 0, { 0x0400FFu, 0x03FF00u, 0x02FF00u, 0x0100FFu } },
+    };
+    memcpy(SR_HOST(CTP_TEX), tex, sizeof tex);
+    StpList *l = &p->l;
+    stp_emit(l, 0xA0, CTP_TEX & 0x00FFFFFFu); stp_emit(l, 0xA8, 4u | ((CTP_TEX & 0xFF000000u) >> 8));
+    stp_emit(l, 0xB8, 2u | (2u << 8));
+    stp_emit(l, 0xC0, 0); stp_emit(l, 0xC2, 0); stp_emit(l, 0xC3, 3);
+    stp_emit(l, 0xC6, 0); stp_emit(l, 0xC7, 0); stp_emit(l, 0xC8, 0);
+    stp_emit(l, 0xC9, 3u);                        /* REPLACE, vertex alpha */
+    stp_emit(l, 0xCB, 0);
+    stp_emit(l, 0x1E, 1);
+    const float uv = p->transform ? 0.5f : 2.0f;
+    int n = 0;
+    for (int c = 0; c < 4; c++) {
+        const uint32_t at = p->vaddr;
+        const int x = 20 + 10 * c, y = 10;
+        pri_vtx(p, 0xFFFFFFFFu, 0.0f, 0.0f, (float)x + cells[c].x0, (float)y + cells[c].y0);
+        pri_vtx(p, 0xFFFFFFFFu, uv, uv, (float)x + cells[c].x1, (float)y + cells[c].y1);
+        pri_prim(p, 6u, 2u, at);
+        for (int i = 0; i < 4; i++) m[n++] = (PriMark){ x + (i & 1), y + (i >> 1), cells[c].want[i] };
+    }
+    stp_emit(l, 0x1E, 0);
+    return n;
+}
+
+/* Red at the line's first vertex and green at its last, so a pixel's colour is its place on the line too:
+ * the pictures of the two paths must agree on it. Only the marks' columns and rows are recorded facts;
+ * their colour is checked as lit (PRI_LIT) or as the background (PRI_BG). */
+#define PRI_LIT 0xFFFFFFFFu
+#define PRI_BG  0xFFFFFFFEu
+static int pri_scene_long_lines(PriList *p, PriMark *m) {
+    static const struct { float x0, y0, x1, y1; int x[3], y[3]; } lines[] = {   /* first, last, one past */
+        { -1790.0f, 20.5f, 410.0f, 20.5f, { 0, 409, 410 }, { 20, 20, 20 } },
+        { 410.0f, 30.5f, -1790.0f, 30.5f, { 0, 409, 411 }, { 30, 30, 30 } },
+        { -2040.0f, 40.5f, 2040.0f, 40.5f, { 0, 258, 479 }, { 40, 40, 40 } },
+        { 2040.0f, 50.5f, -2040.0f, 50.5f, { 0, 258, 479 }, { 50, 50, 50 } },
+        { 430.5f, -2040.0f, 430.5f, 250.0f, { 430, 430, 430 }, { 0, 249, 250 } },
+        { 440.5f, 2040.0f, 440.5f, 60.0f, { 440, 440, 440 }, { 61, 271, 60 } },
+        { -2040.0f, 100.25f, 420.0f, 180.75f, { 0, 419, 421 }, { 167, 180, 180 } },
+    };
+    int n = 0;
+    for (size_t i = 0; i < sizeof lines / sizeof lines[0]; i++) {
+        const uint32_t at = p->vaddr;
+        pri_vtx(p, 0xFF0000FFu, 0.0f, 0.0f, lines[i].x0, lines[i].y0);
+        pri_vtx(p, 0xFF00FF00u, 0.0f, 0.0f, lines[i].x1, lines[i].y1);
+        pri_prim(p, 1u, 2u, at);
+        for (int k = 0; k < 3; k++)
+            m[n++] = (PriMark){ lines[i].x[k], lines[i].y[k], k == 2 && lines[i].x[k] != 479 ? PRI_BG : PRI_LIT };
+    }
+    return n;
+}
+
+static int pri_scene_box_then_draw(PriList *p, PriMark *m) {
+    const uint32_t at = p->vaddr;
+    pri_vtx(p, 0xFF0000FFu, 0.0f, 0.0f, 50.0f, 50.0f);     /* the box, in view */
+    pri_vtx(p, 0xFF0000FFu, 0.0f, 0.0f, 60.0f, 60.0f);
+    pri_vtx(p, 0xFF00FF00u, 0.0f, 0.0f, 70.0f, 50.0f);     /* the object */
+    pri_vtx(p, 0xFF00FF00u, 0.0f, 0.0f, 80.0f, 60.0f);
+    stp_emit(&p->l, 0x01, at & 0x00FFFFFFu);
+    stp_emit(&p->l, 0x07, 2u);
+    stp_emit(&p->l, 0x04, (6u << 16) | 2u);
+    m[0] = (PriMark){ 55, 55, PRI_BG };
+    m[1] = (PriMark){ 70, 50, 0x00FF00u };
+    m[2] = (PriMark){ 79, 59, 0x00FF00u };
+    return 3;
+}
+
+static int pri_scene_prim_continue(PriList *p, PriMark *m) {
+    /* A pixel of each square the recording shows lit and one it shows black (none where it is full). */
+    static const struct { int on[2], off[2]; } marks[7] = {
+        { { 0, 0 }, { 39, 0 } }, { { 39, 0 }, { 39, 20 } }, { { 20, 0 }, { 0, 20 } }, { { 20, 20 }, { 10, 30 } },
+        { { 10, 30 }, { 0, 20 } }, { { 0, 20 }, { -1, 0 } }, { { 10, 30 }, { -1, 0 } },
+    };
+    static const float corner[4][2] = { { 0, 0 }, { 40, 0 }, { 40, 40 }, { 0, 40 } };
+    int n = 0;
+    for (uint32_t type = 0; type < 7u; type++) {
+        const uint32_t at = p->vaddr, count = type == 6u ? 2u : 4u;
+        const int x = 10 + 50 * (int)type, y = 10;
+        for (uint32_t i = 0; i < count; i++) {
+            const float *c = corner[type == 6u ? 2u * i : i];
+            pri_vtx(p, 0xFF00FFFFu, 0.0f, 0.0f, (float)x + c[0], (float)y + c[1]);
+        }
+        pri_prim(p, type, 1u, at);
+        if (type & 1u) stp_emit(&p->l, 0x04, (7u << 16) | (count - 1u));   /* VADDR goes on by itself */
+        else pri_prim(p, 7u, count - 1u, at + PRI_SPAN(1));
+        m[n++] = (PriMark){ x + marks[type].on[0], y + marks[type].on[1], 0x00FFFFu };
+        m[n++] = (PriMark){ x + marks[type].off[0], y + marks[type].off[1], PRI_BG };
+    }
+    return n;
+}
+
+static int coherence_run_primitives(void) {
+    static const struct { const char *name; int (*build)(PriList *p, PriMark *m); } scenes[] = {
+        { "sprite-corners", pri_scene_sprite_corners },
+        { "long-lines", pri_scene_long_lines },
+        { "box-then-draw", pri_scene_box_then_draw },
+        { "prim-continue", pri_scene_prim_continue },
+    };
+    const uint32_t base = 0x04000000u | 0x00140000u, bytes = FB_W * FB_H * 4u;
+    uint8_t *out[2] = { (uint8_t *)malloc(bytes), (uint8_t *)malloc(bytes) };   /* ge.c's, the GPU's */
+    int ok = out[0] && out[1];
+    const GeState saved = *s_ge;
+    unsigned lists = 0, marks = 0;
+    for (unsigned c = 0; ok && c < 2u * (unsigned)(sizeof scenes / sizeof scenes[0]); c++) {
+        const char *name = scenes[c / 2u].name, *mode = c & 1u ? "transform" : "through";
+        PriMark m[64];
+        int n = 0;
+        for (int gpu = 0; gpu < 2; gpu++) {
+            PriList p;
+            pri_begin(&p, base, (int)(c & 1u));
+            n = scenes[c / 2u].build(&p, m);
+            stp_end(&p.l);
+            const unsigned long long fell = s_replay_stats.fallback_prims;
+            const int sync = ctp_run(base, 3u, 0x08040000u, gpu, out[gpu]);
+            if (sync != GEGPU_SYNC_OK || s_replay_stats.fallback_prims != fell) {
+                fprintf(stderr, "gpu coherence selftest [primitives]: %s %s: sync %d, %llu primitives fell back to "
+                                "ge.c\n", name, mode, sync, s_replay_stats.fallback_prims - fell);
+                ok = 0;
+            }
+            for (int i = 0; i < n; i++) {
+                const uint32_t at = (uint32_t)m[i].y * FB_W + (uint32_t)m[i].x;
+                uint32_t got;
+                memcpy(&got, out[gpu] + at * 4u, 4);
+                /* A line's blue is 0; the hashed background's is not where a mark lies. */
+                const int bad = m[i].want == PRI_LIT ? (got & 0x00FF0000u) != 0u
+                              : m[i].want == PRI_BG  ? (got ^ wrap_hash(0x3C1u + at * 40503u)) != 0u
+                                                     : (got & 0x00FFFFFFu) != m[i].want;
+                if (bad) {
+                    fprintf(stderr, "gpu coherence selftest [primitives]: %s %s %s: pixel (%d,%d) = %06x, want %06x\n",
+                            name, mode, gpu ? "gpu" : "ge.c", m[i].x, m[i].y, got & 0x00FFFFFFu, m[i].want);
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+        unsigned diff = 0;
+        for (uint32_t i = 0; i < FB_W * FB_H; i++)
+            if (i % FB_W < 480u && memcmp(out[0] + i * 4u, out[1] + i * 4u, 4) != 0) diff++;
+        if (diff) {
+            fprintf(stderr, "gpu coherence selftest [primitives]: %s %s: %u pixels differ from ge.c\n", name, mode, diff);
+            ok = 0;
+        }
+        lists++; marks += (unsigned)n;
+    }
+    free(out[0]); free(out[1]);
+    *s_ge = saved;
+    coherence_reset_targets();
+    if (ok) printf("gpu coherence selftest: PASS %-22s lists=%u marks=%u ge.c and GPU exact\n", "primitives", lists, marks);
+    return ok;
 }
 
 /* Points on the GPU path (#3239). hook_point draws ge.c draw_point_vtx's pixel with ge.c's
@@ -21910,6 +22137,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "rtt-vram-view") == 0) return coherence_run_rtt_vram_view();
         if (strcmp(only, "color-test") == 0) return coherence_run_color_test();
         if (strcmp(only, "lines") == 0) return coherence_run_lines();
+        if (strcmp(only, "primitives") == 0) return coherence_run_primitives();
         if (strcmp(only, "points") == 0) return coherence_run_points();
         if (strcmp(only, "rtt-1x-reads") == 0) return coherence_run_rtt_1x_reads();
         if (strcmp(only, "fallback-counts") == 0) return coherence_run_fallback_counts();
@@ -22068,6 +22296,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_stencil_constant()) ok = 0;
     if (!coherence_run_color_test()) ok = 0;
     if (!coherence_run_lines()) ok = 0;
+    if (!coherence_run_primitives()) ok = 0;
     if (!coherence_run_points()) ok = 0;
     if (!coherence_run_dst_read()) ok = 0;
     if (!coherence_run_stencil_once()) ok = 0;

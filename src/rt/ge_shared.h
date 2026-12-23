@@ -266,6 +266,15 @@ static inline int ge_vtx_finite(const GeVtx *v) {
 /* A sprite corner on the 28.4 grid, rounded as raster_tri rounds a triangle's vertices. */
 static inline float ge_sprite_snap(float v) { return floorf(v * 16.0f + 0.375f) * (1.0f / 16.0f); }
 
+/* Does a sprite turn its texture by 90 degrees? It does when its first vertex is the top right or
+ * the bottom left corner on the screen: u then runs down the sprite, from the first vertex's row to
+ * the second's, and v across it. From the top left or the bottom right corner u runs across and v
+ * down. Both renderers follow it, in through and transform mode (#5668).
+ * PSP recording: pspautotests gpu/textures/rotate.expected (all four corner orders; nearest filter). */
+static inline int ge_sprite_turned(const GeVtx *p0, const GeVtx *p1) {
+    return (p0->x < p1->x && p0->y > p1->y) || (p0->x > p1->x && p0->y < p1->y);
+}
+
 /* One axis of a through-mode sprite, shared by the software rasterizer (ge.c fill_sprite) and the
  * Vulkan one (gpu_sdl3vk/ge_gpu.c hook_sprite) so the two paths cover and sample the same pixels
  * (#1300). The corners `a` and `b` (either order) are snapped to the 28.4 grid as raster_tri snaps
@@ -393,6 +402,19 @@ static inline void ge_line_span(float ax, float ay, float bx, float by, int xmaj
     while (hi != lo && !ge_line_draws(am, an, bm, bn, hi)) hi -= dir;
     *first = (int)(pm + lo);
     *count = (int)((hi - lo) * dir + 1);
+}
+
+/* Keep of ge_line_span's pixels those whose major index lies in [lo, hi], the pixels the target and the
+ * scissor can take. Each pixel's values come from its own position on the segment, so a line that starts
+ * or ends far off the screen draws the same pixels on it, whatever its length (#5674). A PSP draws such
+ * a line to its end (measured, #5674). */
+static inline void ge_line_clip_span(int dir, int lo, int hi, int *first, int *count) {
+    int64_t a = *first, b = a + ((int64_t)*count - 1) * dir;
+    if (dir > 0) { if (a < lo) a = lo; if (b > hi) b = hi; }
+    else         { if (a > hi) a = hi; if (b < lo) b = lo; }
+    const int64_t n = (b - a) * dir + 1;
+    *first = (int)a;
+    *count = *count > 0 && n > 0 ? (int)n : 0;
 }
 
 typedef enum GeCpuPhase {
