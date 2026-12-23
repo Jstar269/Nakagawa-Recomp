@@ -330,20 +330,32 @@ int main(int argc, char **argv) {
             s0.vfpuCtrl[3] = rng() & 0x3Fu;     /* VFPU_CC */
             for (int i = 4; i < 16; i++) s0.vfpuCtrl[i] = rng();
 
-            /* vcrsp/vqmul and vrot have hardware-quirky prefix interactions that neither
-             * side models (the game never prefixes them) — fuzz those identity-prefix only */
+            /* vcrsp/vqmul, vtfm/vhtfm, vmscl, vmmov and vrot under a prefix follow no recorded
+             * rule and both sides refuse it (issue #5706): fuzz those identity-prefix only. The
+             * constant matrix forms (which 3, 6, 7) and vmmul take any prefix. */
             uint32_t sub3 = (w >> 23) & 7;
-            if (top == 0x3c && (sub3 == 5 || (sub3 == 7 && ((w >> 21) & 0x1F) == 29))) {
+            const uint32_t which = (w >> 16) & 0xF;
+            const int constant_matrix = sub3 == 7 && ((w >> 21) & 0x1F) == 28 &&
+                                        (which == 3u || which == 6u || which == 7u);
+            if (top == 0x3c && sub3 != 0 && !constant_matrix) {
                 s0.vfpuCtrl[0] = 0xe4; s0.vfpuCtrl[1] = 0xe4; s0.vfpuCtrl[2] = 0;
             }
+            /* The last-lane forms refuse lane 0's write mask past .s, and vs2i a swizzle past
+             * its width (issue #5706). */
+            const uint32_t width_bits = w & 0x8080u;
+            if (width_bits != 0u && ((top == 0x18 && sub3 == 7) ||
+                                     (top == 0x34 && ((w >> 21) & 0x1Fu) == 0u && ((w >> 16) & 0x1Fu) >= 16u)))
+                s0.vfpuCtrl[2] &= ~0x100u;
+            if (top == 0x34 && ((w >> 16) & 0x3FFu) == 0x3Bu)
+                s0.vfpuCtrl[0] = (s0.vfpuCtrl[0] & ~0xFu) | (width_bits != 0u ? (rng() & 5u) : 0u);
             /* vrndi is defined only under identity prefixes (issue #326): both sides refuse
              * a pending prefix and stop the run, so fuzz it identity-prefix only, with RCX
              * (controls 8-15) left random. */
             if (top == 0x34 && ((w >> 16) & 0x3FFu) == 0x21u) {
                 s0.vfpuCtrl[0] = 0xe4; s0.vfpuCtrl[1] = 0xe4; s0.vfpuCtrl[2] = 0;
             }
-            /* The PSP-VFPU-FORMS-001 forms (vh2f, vuc2i, vrndf1/vrndf2, vsocp, vwbn) are
-             * likewise defined only under identity prefixes (issue #326). */
+            /* The PSP-VFPU-FORMS-001 forms (vh2f, vuc2i, vrndf1/vrndf2, vsocp, vwbn) refuse
+             * most prefixes: identity only here, the recorded ones are in vfpu_interp_selftest.c. */
             if (top == 0x34) {
                 const uint32_t jump = (w >> 21) & 0x1Fu, sel = (w >> 16) & 0x1Fu;
                 if (jump >= 24u || (jump == 1u && (sel == 2u || sel == 3u || sel == 19u || sel == 24u)) ||

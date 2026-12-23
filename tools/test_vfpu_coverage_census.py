@@ -256,22 +256,28 @@ class VfpuCoverageCensusTests(unittest.TestCase):
                 self.assertFalse([t for t in census._differential_tests(record, set())
                                   if "pspautotests" in t])
 
-    def test_reserved_vcmov_form_is_unmodeled_and_fail_closed(self):
-        # vcmov lives in VFPU4 (jump 21); imm3 7 is the reserved selector.
-        words = ((0x34 << 26) | (21 << 21) | (7 << 16),)
+    def test_vcmov_condition_seven_agrees_in_both_lanes(self):
+        # vcmov lives in VFPU4 (jump 21); condition 7 is always clear (PSP-VFPU-UNMODELED-001),
+        # so vcmovt (bit 19 clear) never moves and vcmovf always does, at every width.
+        words = tuple((0x34 << 26) | (21 << 21) | (tf << 19) | (7 << 16) | size
+                      for tf in (0, 1) for size in (0, 0x80, 0x8000, 0x8080))
         records = census.classify_words(words)
-        self.assertEqual(len(records), 1)
+        self.assertEqual(len(records), 8)
         for record in records:
-            self.assertFalse(record["interpreter_supported"])
-            self.assertEqual(record["aot_disposition"], "aot-unsupported")
-            self.assertEqual(
-                census.compatibility_disposition(record),
-                "supported-opcode-form-unmodeled",
-            )
-            self.assertEqual(census.agreement_status(record), "agree-unsupported")
+            self.assertTrue(record["interpreter_supported"])
+            self.assertEqual(record["aot_disposition"], "aot-direct")
+            self.assertEqual(census.agreement_status(record), "agree-supported-direct")
+
+    def test_vcrs_single_is_unmodeled_and_fail_closed(self):
+        # vcrs.s executes on a PSP (PSP-VFPU-UNMODELED-001), but its rule is not established.
+        record = census.classify_words((0x66800000,))[0]
+        self.assertFalse(record["interpreter_supported"])
+        self.assertEqual(record["aot_disposition"], "aot-unsupported")
+        self.assertEqual(census.compatibility_disposition(record), "supported-opcode-form-unmodeled")
+        self.assertEqual(census.agreement_status(record), "agree-unsupported")
 
     def test_agreement_gate_catches_mutated_support_disagreement(self):
-        word = (0x34 << 26) | (21 << 21) | (7 << 16)
+        word = 0x66800000  # vcrs.s: no rule
         record = census.classify_words((word,))[0]
         mutated = copy.deepcopy(record)
         mutated["interpreter_supported"] = True

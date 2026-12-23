@@ -1322,6 +1322,109 @@ static inline float sr_vfpu_sop(const float *fa, const float *fb, int n) {
     return out;
 }
 
+/* VFPU prefix rules beyond sr_vread/sr_vwrite, shared by the generated code and sr_vfpu_interp
+ * (issue #5706). The words are pspautotests 49ed32cd tests/cpu/vfpu, recorded on a PSP;
+ * check_pspautotests_prefix_* in tests/native/vfpu_interp_selftest.c pins them. A prefix keeps
+ * lane i's swizzle in bits 2i..2i+1, abs in bit 8+i, constant in 12+i and negate in 16+i. */
+#define SR_VFPU_PFX_ID    0xe4u
+#define SR_VFPU_PFX_CONST 0xf000u
+
+/* The lanes below n whose swizzle names a lane at or past n (bit i for lane i). */
+static inline uint32_t sr_vfpu_pfx_outside(uint32_t prefix, int n) {
+    uint32_t lanes = 0u;
+    if (prefix == SR_VFPU_PFX_ID || n >= 4) return 0u;
+    for (int i = 0; i < n; i++)
+        if (!((prefix >> (12 + i)) & 1u) && ((prefix >> (2 * i)) & 3u) >= (uint32_t)n) lanes |= 1u << i;
+    return lanes;
+}
+
+/* vadd, vsub, vmul and vscl, and the last lane of the forms below: a lane with an operand from outside the width is +0, not a
+ * result over 0 (prefix_ctrl.expected and prefix_sat.expected: vadd.s/.p/.t; the others share
+ * the rule by extension). */
+static inline void sr_vfpu_zero_outside(float *d, int n, uint32_t sp, uint32_t tp) {
+    const uint32_t lanes = sr_vfpu_pfx_outside(sp, n) | sr_vfpu_pfx_outside(tp, n);
+    for (int i = 0; i < n && lanes != 0u; i++)
+        if ((lanes >> i) & 1u) d[i] = 0.0f;
+}
+
+/* vrcp, vrsq, vsin, vcos, vexp2, vlog2, vsqrt, vasin, their negated forms, and vdiv: a prefix
+ * reaches only the last lane, by the fields of lane 0 and the rule of .s (prefix_sat.expected,
+ * prefix_consume.expected). The other lanes read and write as with no prefix. */
+static inline void sr_vfpu_last_lane_read(float *r, const CpuState *s, const uint8_t *idx, int n, uint32_t prefix) {
+    sr_vread(r, s, idx, n, SR_VFPU_PFX_ID);
+    if (prefix != SR_VFPU_PFX_ID) sr_vread(r + n - 1, s, idx + n - 1, 1, prefix);
+}
+static inline void sr_vfpu_last_lane_write(CpuState *s, const uint8_t *idx, float *d, int n,
+                                           uint32_t sp, uint32_t tp, uint32_t dprefix) {
+    sr_vfpu_zero_outside(d + n - 1, 1, sp, tp);
+    sr_vwrite(s, idx, d, n - 1, 0u);
+    sr_vwrite(s, idx + n - 1, d + n - 1, 1, dprefix);
+}
+/* Whether lane 0's write mask holds the last lane of a wider form is not recorded. */
+static inline int sr_vfpu_last_lane_unrecorded(int n, uint32_t dprefix) {
+    return n > 1 && ((dprefix >> 8) & 1u);
+}
+
+/* The T operand of vscl: one register in every lane, each lane's swizzle read as x, constants
+ * included, and the abs, constant and negate bits as given (prefix_consume.expected vscl.q,
+ * prefixes.expected checkVScl). */
+static inline void sr_vfpu_scalar_read(float *r, const CpuState *s, uint8_t idx, int n, uint32_t prefix) {
+    const uint8_t lanes[4] = {idx, idx, idx, idx};
+    sr_vread(r, s, lanes, n, (prefix & ~0xffu) ? prefix & ~0xffu : SR_VFPU_PFX_ID);
+}
+
+/* vdot and vhdp run over four lanes: a constant pair in a lane past the width joins the sum
+ * (prefix_lanes.expected). a[] and b[] hold n lanes and room for four; returns the lane count to
+ * sum. A swizzle there that names a lane inside the width is not recorded and is left out. */
+static inline int sr_vfpu_dot_lanes(float *a, float *b, const CpuState *s, int n, uint32_t sp, uint32_t tp) {
+    static const uint8_t any[4] = {0, 0, 0, 0}; /* a constant lane does not use its register */
+    float sc[4], tc[4];
+    int lanes = n;
+    if (!(sp & tp & SR_VFPU_PFX_CONST)) return n;
+    sr_vread(sc, s, any, 4, sp);
+    sr_vread(tc, s, any, 4, tp);
+    for (int i = n; i < 4; i++) {
+        if (!(((sp & tp) >> (12 + i)) & 1u)) continue;
+        a[lanes] = sc[i];
+        b[lanes++] = tc[i];
+    }
+    return lanes;
+}
+
+/* vneg sets every lane's negate bit, so a lane the prefix already negates stays negated, and
+ * vabs sets the abs bit under the prefix's own negate (prefix_consume.expected). A constant
+ * lane's abs bit selects another constant; vabs leaves it as given. */
+static inline uint32_t sr_vfpu_neg_prefix(uint32_t sp) { return sp | 0xf0000u; }
+static inline uint32_t sr_vfpu_abs_prefix(uint32_t sp) { return sp | (0xf00u & ~((sp >> 4) & 0xf00u)); }
+
+/* vone and vidt are constants under the S prefix's negate bits (prefix_consume.expected); its
+ * other fields change nothing here. */
+static inline void sr_vfpu_negate_lanes(float *d, int n, uint32_t sp) {
+    for (int i = 0; i < n; i++)
+        if ((sp >> (16 + i)) & 1u) d[i] = -d[i];
+}
+
+/* vcrs.t is vmul.t with both swizzles fixed, S to y,z,x and T to z,x,y; the other fields keep
+ * their lanes (prefix_consume.expected vcrs.t records the S swizzle being ignored and a negate on
+ * every lane; that a constant's index is the fixed swizzle follows vscl.q). */
+static inline uint32_t sr_vfpu_swizzled_prefix(uint32_t prefix, uint32_t swizzle) {
+    return (prefix & ~0xffu) | swizzle;
+}
+#define SR_VFPU_VCRS_S 0xc9u /* y, z, x, w */
+#define SR_VFPU_VCRS_T 0xd2u /* z, x, y, w */
+
+/* The prefixes are as vpfxs/vpfxt/vpfxd leave them once consumed. */
+static inline int sr_vfpu_pfx_none(const CpuState *s) {
+    return s->vfpuCtrl[0] == SR_VFPU_PFX_ID && s->vfpuCtrl[1] == SR_VFPU_PFX_ID && s->vfpuCtrl[2] == 0u;
+}
+/* An integer unpack (vuc2i, vc2i, vus2i, vs2i) whose S swizzle leaves the width replays an earlier
+ * word of the prefix unit (prefix_unpack.expected), which nothing here models: it is refused. */
+static inline int sr_vfpu_unpack_unrecorded(uint32_t sp, int n) { return sr_vfpu_pfx_outside(sp, n) != 0u; }
+/* vh2f: a negate and a swizzle are recorded (PSP-VFPU-FORMS-001), abs and constants are not. */
+static inline int sr_vfpu_h2f_unrecorded(uint32_t sp, int n) {
+    return (sp & (((1u << n) - 1u) * 0x1100u)) != 0u;
+}
+
 /* vdet at .p/.t/.q: s.x * t.y - s.y * t.x, plus s.z * t.z and s.w * t.w at .t and .q, as one
  * sum of products, T taken as (t.y, -t.x, t.z, t.w). pspautotests e37443a6 tests/cpu/vfpu
  * (recorded on a PSP): vector.expected's 25 vdet_p rows (s = (1, 2), t = (-0.1, 1000) gives
@@ -1386,6 +1489,12 @@ static inline float sr_vfpu_sub(float a, float b) {
 static inline float sr_vfpu_mul(float a, float b) {
     a = sr_vfpu_daz(a); b = sr_vfpu_daz(b);
     const float r = a * b;
+    /* A product below the smallest normal is a zero before it rounds: 0x80ffffff * 0.5 is -0,
+     * not -0x00800000 (pspautotests 49ed32cd tests/cpu/vfpu/fcr31.expected "vmul denorm"). */
+    if ((sr_vfpu_bits(r) & 0x7fffffffu) == 0x00800000u) {
+        const double exact = (double)a * (double)b;
+        if (exact < 0x1p-126 && exact > -0x1p-126) return sr_vfpu_from_bits(sr_vfpu_bits(r) & 0x80000000u);
+    }
     return r == r ? sr_vfpu_daz(r) : sr_vfpu_nan_signed(a, b);
 }
 static inline float sr_vfpu_div(float a, float b) {
