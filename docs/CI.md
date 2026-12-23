@@ -393,8 +393,16 @@ a fork's pull request), labelled `ci-full-matrix`, or run while the repository v
 is not `on`. Every other pull-request run is `light`. On a pull request `allow_substantive` is true
 exactly when `tier` is `full`, and every substantive job gates on it. The path flags (`run_python`,
 `run_native`, `run_windows`, `run_installer`, `run_markdown`) do not depend on the tier, so a full run
-routes exactly the gates the quick run of the same change skipped. What a push to `main` runs is
+routes exactly the gates the quick run of the same change skipped. A pull request's changed paths are what
+its merge commit adds to the `main` commit it was made on, in both tiers. What `main` changed after the event's
+base was recorded is not the pull request's, and routes nothing. No gate relied on that wider set: it was empty whenever
+the recorded base was current, as it is for a head that is up to date with `main`, the only kind the ruleset lets land. What a push to `main` runs is
 unchanged: `allow_substantive` still narrows it there, and `CI required` still runs.
+
+A tool that generates a game's code or builds its package routes the native, Windows and Android jobs,
+not the Python ones alone. `tools/ci_paths.py` reads the list from the imports of the code generator, the
+analyzer and `tools/nk_cli.py` (`_native_tool_import_closure`), so a module one of them starts to use is
+routed without a second list.
 
 `Generated files and repository lints` runs only on a quick run. It holds checks that a quick run
 would otherwise leave to the landing batch, each of which the full tier runs inside a longer job
@@ -2048,7 +2056,11 @@ exact merge tree as blobs and binds the upload to the merge ref; for a push or
 schedule it scans the `main` commit. For a merge-queue group it reads the group
 commit's tree as blobs and binds the upload to the queue ref and the group commit
 (see [Merge-queue groups](#merge-queue-groups)). It analyzes `actions`, `c-cpp`, `java-kotlin` and `python`
-without uploading partial results and uploads all four in one SARIF. Each run's
+without uploading partial results and uploads all four in one SARIF. Just before the upload it
+reads the target again. When the pull request's head, base or merge commit, the group's ref or `main` moved during
+the analysis, or the pull request closed, it uploads nothing, and the run ends green with a notice and a summary that name what
+moved. So a green `Trusted CodeQL` run is not evidence for a head; only the `CodeQL` check is, and a run that
+uploaded nothing creates none. Any other failure of the step still fails the run. Each uploaded run's
 `automationDetails.id` is `/language:<lang>/`: code scanning stores a run under the
 part of the id before its last `/`, so the trailing slash keeps the four languages
 in separate categories instead of letting one replace the others. TRAP caching is off:

@@ -1067,19 +1067,53 @@ class CiPathAdversarialTests(unittest.TestCase):
                 result = classify([path])
                 self.assertEqual(result["run_native"], "true")
                 self.assertEqual(result["run_windows"], "true")
-        # A tool outside the code generator's imports keeps the Python-only route.
-        result = classify(["tools/lint_docs.py"])
+        # A tool outside those imports keeps the Python-only route.
+        result = classify(["tools/tree_lint.py"])
         self.assertEqual(result["run_native"], "false")
 
+    def test_the_package_command_and_what_it_imports_route_the_jobs_that_build_a_package(self) -> None:
+        """Failing-before (#5579): tools/nk_cli.py and most modules it uses ran the Python gate
+        alone, so no job that builds a game's package saw the change before the nightly run."""
+
+        for path in (
+            "tools/nk_cli.py",
+            "tools/json_schema_subset.py",       # imported by nk_cli.py itself
+            "tools/stage_runtime_dlls.py",       # imported inside one of its functions
+            "tools/nk_core/package_cache.py",    # a module of a package it imports
+            "tools/nk_core/git_isolation.py",    # the package counts whole
+            "tools/publication_policy.py",       # imported by nk_core/title_registry.py
+        ):
+            with self.subTest(path=path):
+                result = classify([path], event_name="pull_request", tier="full")
+                for gate in ("allow_substantive", "run_native", "run_windows", "run_installer"):
+                    self.assertEqual(result[gate], "true", gate)
+
+    def test_a_package_brings_in_what_each_of_its_modules_imports(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            tools = Path(scratch) / "tools"
+            (tools / "pack").mkdir(parents=True)
+            (tools / "nk_cli.py").write_text("from pack import part\n", encoding="utf-8")
+            (tools / "pack" / "__init__.py").write_text("", encoding="utf-8")
+            (tools / "pack" / "part.py").write_text("def load():\n    import helper\n", encoding="utf-8")
+            (tools / "helper.py").write_text("", encoding="utf-8")
+            (tools / "alone.py").write_text("", encoding="utf-8")
+            ci_paths_module._native_tool_import_closure.cache_clear()
+            try:
+                with patch.object(ci_paths_module, "ROOT", Path(scratch)):
+                    closure = ci_paths_module._native_tool_import_closure()
+            finally:
+                ci_paths_module._native_tool_import_closure.cache_clear()
+        self.assertEqual(closure, frozenset({"tools/nk_cli.py", "tools/pack/", "tools/helper.py"}))
+
     def test_an_unreadable_code_generator_makes_every_tool_native(self) -> None:
-        ci_paths_module._codegen_import_closure.cache_clear()
+        ci_paths_module._native_tool_import_closure.cache_clear()
         try:
             with patch.object(ci_paths_module, "ROOT", Path(tempfile.gettempdir()) / "ci-paths-no-tree"), \
                     patch.object(ci_paths_module, "_tools_module_path", return_value="tools/codegen.py"):
-                self.assertIsNone(ci_paths_module._codegen_import_closure())
-                self.assertTrue(ci_paths_module._is_native_tool("tools/lint_docs.py"))
+                self.assertIsNone(ci_paths_module._native_tool_import_closure())
+                self.assertTrue(ci_paths_module._is_native_tool("tools/tree_lint.py"))
         finally:
-            ci_paths_module._codegen_import_closure.cache_clear()
+            ci_paths_module._native_tool_import_closure.cache_clear()
 
     def test_all_test_tools_follow_logical_subject_predicates(self) -> None:
         tools_root = Path(__file__).resolve().parent
@@ -1117,6 +1151,56 @@ class CiPathAdversarialTests(unittest.TestCase):
         args = run.call_args.args[0]
         self.assertIn("--name-status", args)
         self.assertIn("--find-renames", args)
+
+    def test_a_pull_request_is_routed_by_its_own_changes_when_main_moved_since_the_event(self) -> None:
+        """Failing-before (#4888): the merge commit was diffed against the event's base, so the
+        files main had changed since then routed their gates too."""
+
+        env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
+
+        def git(*args: str) -> str:
+            return subprocess.run(
+                ["git", "-c", "user.name=ci-paths-test", "-c", "user.email=ci-paths-test@invalid",
+                 "-c", "commit.gpgsign=false", *args],
+                cwd=repo, env=env, check=True, capture_output=True, text=True, encoding="utf-8",
+            ).stdout.strip()
+
+        def commit(message: str, files: dict[str, str]) -> str:
+            for name, text in files.items():
+                (repo / name).parent.mkdir(parents=True, exist_ok=True)
+                (repo / name).write_text(text, encoding="utf-8")
+            git("add", "-A")
+            git("commit", "-q", "-m", message)
+            return git("rev-parse", "HEAD")
+
+        with tempfile.TemporaryDirectory() as scratch:
+            repo = Path(scratch)
+            git("init", "-q", "-b", "main")
+            both = "".join(f"line {number}\n" for number in range(20))
+            base = commit("base", {"docs/a.md": "a\n", "src/rt/both.c": both})
+            git("checkout", "-q", "-b", "topic")
+            head = commit("topic", {"docs/a.md": "b\n", "src/rt/both.c": both + "topic\n"})
+            git("checkout", "-q", "main")
+            commit("main moved", {"src/player/other.c": "int x;\n", "src/rt/both.c": "main\n" + both})
+            git("merge", "-q", "--no-ff", "-m", "merge", "topic")
+            merge = git("rev-parse", "HEAD")
+
+            def changed(sha: str, head_sha: str | None) -> list[str]:
+                pull: dict[str, object] = {"base": {"sha": base}}
+                if head_sha is not None:
+                    pull["head"] = {"sha": head_sha}
+                with patch.object(ci_paths_module, "ROOT", repo), patch.dict(os.environ, {"GITHUB_SHA": sha}):
+                    return sorted(ci_paths_module._changed_files_from_git("pull_request", {"pull_request": pull}))
+
+            # A file that main and the pull request both changed is still the pull request's.
+            own = ["docs/a.md", "src/rt/both.c"]
+            self.assertEqual(changed(merge, head), own)
+            # Any commit that is not the merge of this head keeps the event's base, which widens.
+            wide = ["docs/a.md", "src/player/other.c", "src/rt/both.c"]
+            self.assertEqual(changed(merge, None), wide)
+            self.assertEqual(changed(merge, base), wide)
+            self.assertEqual(changed(head, head), own)
+            self.assertEqual(changed("0" * 40, head), ["<history-unavailable>"])
 
     def test_backslash_and_dotslash_paths_normalise(self) -> None:
         """A Windows-style or ./-prefixed path must not fall through to unknown."""
