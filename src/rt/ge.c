@@ -4958,9 +4958,16 @@ typedef struct {
     uint32_t serial;
     int valid;
     float mat_amb[3], mat_dif[3], mat_spe[3], emissive[3], amb[3];
+    uint32_t mat_update;         /* material_update_bits */
     LightConst light[4];
 } LightConsts;
 static LightConsts s_light_consts;
+
+/* The MATERIALUPDATE bits the current draw uses: they take a material colour from the vertex, so
+ * they do nothing for a vertex type without a colour (PSP-3000, #5669). */
+static uint32_t material_update_bits(void) {
+    return (ge.vtype & (7u << 2)) ? ge.mat_update : 0u;   /* vertex type bits 2-4: the colour format */
+}
 
 static const LightConsts *light_consts(void) {
     LightConsts *lc = &s_light_consts;
@@ -4972,6 +4979,7 @@ static const LightConsts *light_consts(void) {
         lc->emissive[ch] = c8f(ge.mat_emissive, ch);
         lc->amb[ch] = c8f(ge.amb_color, ch);
     }
+    lc->mat_update = material_update_bits();
     for (int i = 0; i < 4; i++) {
         LightConst *l = &lc->light[i];
         l->on = ge.light_on[i] != 0;
@@ -5332,14 +5340,14 @@ static int light_vertex(float wx, float wy, float wz, float nx, float ny, float 
     /* Lit alpha = material-ambient alpha * scene-ambient alpha; diffuse/specular/emissive never
      * contribute to alpha (PPSSPP Software/Lighting.cpp). With MATERIALUPDATE bit 0 the vertex
      * colour (including its alpha) substitutes for the ambient material colour. */
-    int maa = (ge.mat_update & 1) ? va : (ge.material_alpha_set ? ge.material_alpha : 255);
+    int maa = (lc->mat_update & 1) ? va : (ge.material_alpha_set ? ge.material_alpha : 255);
     *la = clamp8((maa * ge.amb_alpha + 127) / 255);
     float mar, mag, mab, mdr, mdg, mdb, msr, msg, msb;
-    if (ge.mat_update & 1) { mar=vrf; mag=vgf; mab=vbf; }
+    if (lc->mat_update & 1) { mar=vrf; mag=vgf; mab=vbf; }
     else { mar=lc->mat_amb[0]; mag=lc->mat_amb[1]; mab=lc->mat_amb[2]; }
-    if (ge.mat_update & 2) { mdr=vrf; mdg=vgf; mdb=vbf; }
+    if (lc->mat_update & 2) { mdr=vrf; mdg=vgf; mdb=vbf; }
     else { mdr=lc->mat_dif[0]; mdg=lc->mat_dif[1]; mdb=lc->mat_dif[2]; }
-    if (ge.mat_update & 4) { msr=vrf; msg=vgf; msb=vbf; }
+    if (lc->mat_update & 4) { msr=vrf; msg=vgf; msb=vbf; }
     else { msr=lc->mat_spe[0]; msg=lc->mat_spe[1]; msb=lc->mat_spe[2]; }
 
     float r = lc->emissive[0] + lc->amb[0]*mar;
@@ -7221,7 +7229,7 @@ static void tnl_params(const VFmt *vf, GeTnlParams *p) {
     if (ge.lighting_enable && !ge_env_nolight()) {
         const LightConsts *lc = light_consts();
         p->lighting = 1;
-        p->mat_update = ge.mat_update;
+        p->mat_update = lc->mat_update;
         int maa = ge.material_alpha_set ? ge.material_alpha : 255;
         p->lit_alpha = (uint32_t)clamp8((maa * ge.amb_alpha + 127) / 255);
         p->amb_alpha = (uint32_t)ge.amb_alpha;
@@ -9163,9 +9171,9 @@ static int ge_cmd_lighting(uint32_t cmd, uint32_t data) {
         case GE_MATERIALUPDATE:  ge.mat_update = data & 7; break;
         case GE_MATERIALEMISSIVE:ge.mat_emissive = data; break;
         case GE_MATERIALAMBIENT: ge.material=data; ge.material_set=1; break;
-        case GE_MATERIALDIFFUSE: ge.mat_diffuse=data;
-            /* Flat-colour fallback for colourless vertices also tracks diffuse. */
-            ge.material=data; ge.material_set=1; break;
+        /* A register of its own: it never becomes the ambient colour, which is also the colour
+         * of an unlit vertex that has none (PSP-3000, #5669). */
+        case GE_MATERIALDIFFUSE: ge.mat_diffuse = data; break;
         case GE_MATERIALSPECULAR:ge.mat_specular = data; break;
         case GE_MATERIALALPHA:   ge.material_alpha=data&0xFF; ge.material_alpha_set=1; break;
         case GE_MATERIALSPECULARCOEF: ge.spec_coef = decode_float24(data); break;

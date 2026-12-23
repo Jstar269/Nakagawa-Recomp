@@ -8846,6 +8846,158 @@ static int coherence_run_tnl_parity(void) {
     return ok;
 }
 
+/* Lighting against PSP recordings: each cell is one display list of project-written words that
+ * draws a 16x16 pixel fan with one normal (and one vertex colour when `color` is set, one 8x8
+ * texture of one colour when `tex` is), and its middle pixel must be the PSP's, within `tol` per
+ * channel, in the software GE, on the backend with ge.c's T&L, and with GPU T&L where the device
+ * runs it. Colours are GE words, 0xBBGGRR. The CPU half, with every recorded cell, is
+ * ge-cpu-profile-validate-selftest's. */
+#define LITC_WORDS 20
+#define LITC_VTX   0x00210000u
+#define LITC_TEX   0x04180000u
+typedef struct LitCell {
+    const char *name;
+    uint32_t w[LITC_WORDS];     /* after the common state; a 0 word is skipped */
+    float n[3];
+    uint32_t color, tex, want;
+    int tol;
+    int view_deg;               /* the camera turned about y; the projection turns it back */
+} LitCell;
+
+static uint32_t litc_build(const LitCell *c) {
+    TnlpList L = { (uint32_t *)SR_HOST(TNLP_LIST), 0 };
+    const uint32_t fb = 0x04000000u | TNLP_FBA;
+    TNLP_W(&L, 0x9C, fb & 0x00FFFFFFu);
+    TNLP_W(&L, 0x9D, TNLP_STRIDE | ((fb & 0xFF000000u) >> 8));
+    TNLP_W(&L, 0xD2, 3);
+    TNLP_W(&L, 0x15, 0);
+    TNLP_W(&L, 0x16, ((FB_H - 1u) << 10) | (480u - 1u));
+    TNLP_W(&L, 0xD4, 0);
+    TNLP_W(&L, 0xD5, ((FB_H - 1u) << 10) | (480u - 1u));
+    TNLP_W(&L, 0xD6, 0);
+    TNLP_W(&L, 0xD7, 0xFFFF);
+    for (uint32_t cmd = 0x17; cmd <= 0x28; cmd++) TNLP_W(&L, cmd, 0);
+    TNLP_W(&L, 0xD3, 0);
+    TNLP_W(&L, 0x50, 1);
+    TNLP_W(&L, 0x51, 0);
+    TNLP_W(&L, 0xE8, 0);
+    TNLP_W(&L, 0xE9, 0);
+    const float a = (float)c->view_deg * (3.14159265f / 180.0f), cs = cosf(a), sn = sinf(a);
+    const float world[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    const float view[12] = { cs, 0, -sn, 0, 1, 0, sn, 0, cs, 0, 0, 0 };
+    const float proj[16] = { cs, 0, sn, 0, 0, 1, 0, 0, -sn, 0, cs, 0, 0, 0, 0, 1 };
+    tnlp_matrix(&L, 0x3A, world, 12);
+    tnlp_matrix(&L, 0x3C, view, 12);
+    tnlp_matrix(&L, 0x3E, proj, 16);
+    TNLP_W(&L, 0x42, tnlp_f24(240.0f)); TNLP_W(&L, 0x43, tnlp_f24(-136.0f)); TNLP_W(&L, 0x44, tnlp_f24(-32000.0f));
+    TNLP_W(&L, 0x45, tnlp_f24(2048.0f)); TNLP_W(&L, 0x46, tnlp_f24(2048.0f)); TNLP_W(&L, 0x47, tnlp_f24(32767.0f));
+    TNLP_W(&L, 0x4C, (2048u - 240u) << 4);
+    TNLP_W(&L, 0x4D, (2048u - 136u) << 4);
+    TNLP_W(&L, 0x48, tnlp_f24(1.0f)); TNLP_W(&L, 0x49, tnlp_f24(1.0f));
+    TNLP_W(&L, 0x4A, 0); TNLP_W(&L, 0x4B, 0);
+    TNLP_W(&L, 0xC0, 0);
+    if (c->tex) {
+        uint32_t *t = (uint32_t *)SR_HOST(LITC_TEX);
+        for (int i = 0; i < 64; i++) t[i] = 0xFF000000u | c->tex;
+        sr_gpu_vram_dirty(LITC_TEX, 64u * 4u);
+        TNLP_W(&L, 0x1E, 1);
+        TNLP_W(&L, 0xA0, LITC_TEX & 0x00FFFFFFu);
+        TNLP_W(&L, 0xA8, 8u | ((LITC_TEX & 0xFF000000u) >> 8));
+        TNLP_W(&L, 0xB8, (3u << 8) | 3u);
+        TNLP_W(&L, 0xC2, 0); TNLP_W(&L, 0xC3, 3); TNLP_W(&L, 0xC6, 0); TNLP_W(&L, 0xC7, 0);
+        TNLP_W(&L, 0xC9, 0);                      /* MODULATE, RGB */
+        TNLP_W(&L, 0xCB, 0);
+    }
+    /* Lit by nothing until the cell says so: light 0 directional along +z, black colours. */
+    TNLP_W(&L, 0x17, 1);
+    TNLP_W(&L, 0x53, 0);
+    for (uint32_t cmd = 0x54; cmd <= 0x57; cmd++) TNLP_W(&L, cmd, 0);
+    TNLP_W(&L, 0x58, 0xFF); TNLP_W(&L, 0x5B, tnlp_f24(1.0f));
+    TNLP_W(&L, 0x5C, 0); TNLP_W(&L, 0x5D, 0xFF); TNLP_W(&L, 0x5E, 0);
+    TNLP_W(&L, 0x5F, 0);
+    TNLP_W(&L, 0x63, 0); TNLP_W(&L, 0x64, 0); TNLP_W(&L, 0x65, tnlp_f24(1.0f));
+    TNLP_W(&L, 0x7B, tnlp_f24(1.0f)); TNLP_W(&L, 0x7C, 0); TNLP_W(&L, 0x7D, 0);
+    TNLP_W(&L, 0x8F, 0); TNLP_W(&L, 0x90, 0); TNLP_W(&L, 0x91, 0);
+    for (int i = 0; i < LITC_WORDS; i++)
+        if (c->w[i]) TNLP_W(&L, c->w[i] >> 24, c->w[i]);
+    static const float xy[4][2] = { { 0, 0 }, { 16, 0 }, { 16, 16 }, { 0, 16 } };
+    uint8_t *d = (uint8_t *)SR_HOST(LITC_VTX);
+    for (int i = 0; i < 4; i++) {
+        const float uv[2] = { 0.5f, 0.5f };
+        const float p[3] = { (xy[i][0] - 8.0f) / 240.0f, -(xy[i][1] - 8.0f) / 136.0f, 0.0f };
+        memcpy(d, uv, 8); d += 8;
+        if (c->color) { memcpy(d, &c->color, 4); d += 4; }
+        memcpy(d, c->n, 12); d += 12;
+        memcpy(d, p, 12); d += 12;
+    }
+    TNLP_W(&L, 0x12, 3u | (c->color ? 7u << 2 : 0u) | (3u << 5) | (3u << 7));
+    TNLP_W(&L, 0x10, (LITC_VTX >> 8) & 0x000F0000u);
+    TNLP_W(&L, 0x01, LITC_VTX & 0x00FFFFFFu);
+    TNLP_W(&L, 0x04, (5u << 16) | 4u);
+    TNLP_W(&L, 0x0F, 0);
+    TNLP_W(&L, 0x0C, 0);
+    return TNLP_LIST;
+}
+
+static int coherence_run_lighting(void) {
+    static const LitCell cells[] = {
+        /* Material colours, MEASURED on a PSP-3000 (#5669). */
+        { "ambient-diffuse-lit", { 0x5CFFFFFFu, 0x550000FFu, 0x5600FF00u }, { 0, 0, 1 }, 0, 0, 0x0000FFu, 0, 0 },
+        { "ambient-diffuse-unlit", { 0x17000000u, 0x550000FFu, 0x5600FF00u }, { 0, 0, 1 }, 0, 0, 0x0000FFu, 0, 0 },
+        { "update-without-colour", { 0x53000007u, 0x5C404040u, 0x550000FFu, 0x5600FF00u, 0x18000001u, 0x90FFFFFFu },
+          { 0, 0, 1 }, 0, 0, 0x00FF40u, 0, 0 },
+        { "update-with-colour", { 0x53000007u, 0x5C404040u, 0x550000FFu, 0x5600FF00u, 0x18000001u, 0x90FFFFFFu },
+          { 0, 0, 1 }, 0xFF4080C0u, 0, 0x50A0F0u, 0, 0 },
+    };
+    static const char *const route[3] = { "software", "backend", "GPU T&L" };
+    const uint32_t fb = 0x04000000u | TNLP_FBA;
+    int ok = 1;
+    unsigned taken_cells = 0;
+    for (size_t k = 0; k < sizeof cells / sizeof cells[0]; k++) {
+        const LitCell *c = &cells[k];
+        for (int mode = 0; mode < 3; mode++) {
+            unsigned long long taken = 0;
+            coherence_reset_targets();
+            memset(SR_HOST(fb), 0, TNLP_STRIDE * FB_H * 4u);
+            sr_gpu_vram_dirty(fb, TNLP_STRIDE * FB_H * 4u);
+            const uint32_t list = litc_build(c);
+            ge_tnl_set_enabled(mode == 2);
+            ge_tnl_counts(NULL, NULL, 1);
+            ge_set_gpu_hooks(mode ? &k_hooks : NULL);
+            ge_run_list(list, 0);
+            ge_set_gpu_hooks(&k_hooks);
+            ge_tnl_counts(&taken, NULL, 0);
+            ge_tnl_set_enabled(-1);
+            if (mode) {
+                GeGpuFbDescriptor desc = { .addr = fb, .format = 3, .stride = TNLP_STRIDE, .width = 480, .height = FB_H };
+                if (gegpu_sync_guest_fb(&desc) != GEGPU_SYNC_OK) {
+                    fprintf(stderr, "gpu coherence selftest [lighting/%s]: the readback failed\n", c->name);
+                    ok = 0;
+                    continue;
+                }
+            }
+            const uint32_t got = ((const uint32_t *)SR_HOST(fb))[136u * TNLP_STRIDE + 240u] & 0x00FFFFFFu;
+            int off = 0;
+            for (int ch = 0; ch < 24; ch += 8) {
+                const int d = abs((int)((got >> ch) & 255u) - (int)((c->want >> ch) & 255u));
+                if (d > off) off = d;
+            }
+            const int want_tnl = mode == 2 && s_vs_tnl != VK_NULL_HANDLE;
+            if (off > c->tol || (taken > 0) != want_tnl) {
+                fprintf(stderr, "gpu coherence selftest [lighting/%s]: FAIL %s gives %06x, a PSP %06x "
+                                "(gpu_tnl_prims=%llu)\n", c->name, route[mode], (unsigned)got, (unsigned)c->want, taken);
+                ok = 0;
+            }
+            taken_cells += taken > 0;
+        }
+    }
+    coherence_reset_targets();
+    if (ok)
+        printf("gpu coherence selftest: PASS %-22s cells=%zu gpu_tnl_cells=%u, each the PSP's colour in software "
+               "and on the backend\n", "lighting", sizeof cells / sizeof cells[0], taken_cells);
+    return ok;
+}
+
 /* The whole device-size image, not only the top-left device pixel of each scale x scale cell
  * that a readback to guest VRAM keeps (write_guest_fb). Colour is left in TRANSFER_SRC, as
  * target_readback leaves it; `after` is the layout the image returns to. */
@@ -21369,6 +21521,7 @@ static int coherence_selftest_cases(void) {
         if (strncmp(only, "dst-read-", 9) == 0) return coherence_run_dst_read_one(only);
         if (strcmp(only, "stencil-once") == 0) return coherence_run_stencil_once();
         if (strcmp(only, "tnl-parity") == 0) return coherence_run_tnl_parity();
+        if (strcmp(only, "lighting") == 0) return coherence_run_lighting();
         if (strcmp(only, "stencil-order") == 0) return coherence_run_stencil_order();
         if (strcmp(only, "stencil-parity") == 0) return coherence_run_stencil_parity();
         if (strcmp(only, "logic-op") == 0) return coherence_run_logic_op();
@@ -21534,6 +21687,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_stencil_once()) ok = 0;
     if (!coherence_run_stencil_order()) ok = 0;
     if (!coherence_run_tnl_parity()) ok = 0;
+    if (!coherence_run_lighting()) ok = 0;
     /* Last: it rewrites ge.c's depth surface. */
     if (!coherence_run_scaled_upload()) ok = 0;
     if (!coherence_run_readback_rows()) ok = 0;

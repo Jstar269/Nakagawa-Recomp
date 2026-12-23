@@ -1450,7 +1450,7 @@ static void spec_run(const SpecCase *k) {
     W(0x92, 0); W(0x93, 0); W(0x94, k->light1_specular);
     W(0x53, k->mat_update);
     W(0x54, 0);                                        /* emissive */
-    W(0x56, k->mat_diffuse);                           /* also sets the ambient register */
+    W(0x56, k->mat_diffuse);
     W(0x55, 0);                                        /* ambient */
     W(0x57, k->mat_specular);
     W(0x58, 0xFF);                                     /* material alpha */
@@ -1532,6 +1532,91 @@ static void test_ge_specular_skip(void) {
           { t, 0.0f, t }, { 1.0f, 0.0f, 0.0f }, ldexpf(1.0f, 100), 0, 0, 0, 0, -1, 0, 0u },
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) spec_run(&cases[i]);
+}
+
+/* ---- Lighting against PSP recordings ----
+ *
+ * One lit triangle per cell through the production T&L, read at the backend stand-in. light_draw
+ * writes the common state, then the cell's own command words, then a triangle whose vertices share
+ * one normal and, when `color` is given, one 8888 colour. */
+#define LIST_LIGHT  0x08150000u
+#define LIGHT_VERTS 0x08158000u
+#define LIGHT_WORDS 24
+
+static int light_draw(const char *scenario, const uint32_t *words, int n, const float normal[3],
+                      const uint32_t *color) {
+    s_pc = LIST_LIGHT;
+    emit_setup();
+    W(0x1D, 0);                                        /* no culling */
+    W(0x50, 1);                                        /* gouraud */
+    W(0x17, 1);                                        /* LIGHTINGENABLE */
+    W(0x18, 0); W(0x19, 0); W(0x1A, 0); W(0x1B, 0);
+    W(0x53, 0);                                        /* MATERIALUPDATE */
+    for (uint32_t cmd = 0x54; cmd <= 0x57; cmd++) W(cmd, 0);
+    W(0x58, 0xFF); W(0x5B, f24(1.0f));
+    W(0x5C, 0); W(0x5D, 0xFF); W(0x5E, 0);
+    W(0x5F, 0);                                        /* light 0 directional along +z */
+    W(0x63, f24(0.0f)); W(0x64, f24(0.0f)); W(0x65, f24(1.0f));
+    W(0x7B, f24(1.0f)); W(0x7C, 0); W(0x7D, 0);
+    W(0x8F, 0); W(0x90, 0); W(0x91, 0);
+    for (int i = 0; i < n; i++)
+        if (words[i]) W(words[i] >> 24, words[i] & 0xFFFFFFu);
+    W(0x12, color ? VT_TRANSFORM : VT_TRANSFORM & ~(7u << 2));
+    static const float pos[3][2] = { { -1.0f, -1.0f }, { 1.0f, -1.0f }, { 0.0f, 1.0f } };
+    uint32_t at = LIGHT_VERTS;
+    for (int i = 0; i < 3; i++) {
+        const float p[3] = { pos[i][0], pos[i][1], FRONT };
+        if (color) { memcpy(SR_HOST(at), color, 4); at += 4u; }
+        memcpy(SR_HOST(at), normal, 12); at += 12u;
+        memcpy(SR_HOST(at), p, 12); at += 12u;
+    }
+    prim(3, 3, LIGHT_VERTS);
+    W(0x17, 0);
+    W(0x0F, 0);                                        /* FINISH */
+    W(0x0C, 0);                                        /* END */
+
+    GeGpuHooks hooks;
+    memset(&hooks, 0, sizeof hooks);
+    hooks.tri = spec_tri;
+    hooks.flush = hook_flush;
+    hooks.vram_dirty = hook_vram_dirty;
+    s_spec_tris = 0;
+    ge_set_gpu_hooks(&hooks);
+    expect(ge_run_list(LIST_LIGHT, 0) == 0, scenario, "list did not reach END");
+    ge_set_gpu_hooks(NULL);
+    s_scenarios++;
+    if (s_spec_tris == 1u) return 1;
+    expect(0, scenario, "the triangle did not reach the backend once");
+    return 0;
+}
+
+/* The material's ambient and diffuse colours are two registers, in whichever order they are set, and
+ * MATERIALUPDATE does nothing for a vertex without a colour. MEASURED on a PSP-3000 (#5669, the
+ * probe's ma-* cells; colours below are GE words, 0xBBGGRR). */
+static void test_ge_material_colours(void) {
+    static const float front[3] = { 0.0f, 0.0f, 1.0f };
+    static const uint32_t vertex = 0xFF4080C0u;
+    static const struct { const char *name; uint32_t w[LIGHT_WORDS]; int color; int r, g, b; } cells[] = {
+        { "ambient-diffuse-lit", { 0x5CFFFFFFu, 0x550000FFu, 0x5600FF00u }, 0, 0xFF, 0, 0 },
+        { "diffuse-ambient-lit", { 0x5CFFFFFFu, 0x5600FF00u, 0x550000FFu }, 0, 0xFF, 0, 0 },
+        { "ambient-diffuse-unlit", { 0x17000000u, 0x550000FFu, 0x5600FF00u }, 0, 0xFF, 0, 0 },
+        { "diffuse-ambient-unlit", { 0x17000000u, 0x5600FF00u, 0x550000FFu }, 0, 0xFF, 0, 0 },
+        { "update-without-colour", { 0x53000007u, 0x5C404040u, 0x550000FFu, 0x5600FF00u, 0x18000001u,
+                                     0x90FFFFFFu }, 0, 0x40, 0xFF, 0 },
+        { "update-with-colour", { 0x53000007u, 0x5C404040u, 0x550000FFu, 0x5600FF00u, 0x18000001u,
+                                  0x90FFFFFFu }, 1, 0xF0, 0xA0, 0x50 },
+    };
+    for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
+        char scenario[64];
+        snprintf(scenario, sizeof scenario, "material[%s]", cells[i].name);
+        if (!light_draw(scenario, cells[i].w, LIGHT_WORDS, front, cells[i].color ? &vertex : NULL)) continue;
+        const GeVtx *v = &s_spec_vtx[0];
+        if (v->r != cells[i].r || v->g != cells[i].g || v->b != cells[i].b) {
+            fprintf(stderr, "%s: %02x%02x%02x, a PSP gives %02x%02x%02x\n", scenario, (unsigned)v->r,
+                    (unsigned)v->g, (unsigned)v->b, (unsigned)cells[i].r, (unsigned)cells[i].g, (unsigned)cells[i].b);
+            expect(0, scenario, "the colour is not the PSP's");
+        }
+    }
 }
 
 /* Widescreen Fill (#1881), the software rasterizer's wing canvases. One list on a display
@@ -6366,6 +6451,7 @@ int main(int argc, char **argv) {
     test_ge_rgb_only_clear();
     test_ge_rgb_clear_twin();
     test_ge_specular_skip();
+    test_ge_material_colours();
 
     printf("ge_cpu_profile_validate_selftest: strip_cache=%s vertex_cache=%s scenarios=%u faults=%u "
            "failures=%d\n", strip_cache ? "on" : "off", vertex_cache ? "on" : "off", s_scenarios,
