@@ -6657,7 +6657,6 @@ static uint64_t gf_digest(const uint32_t *px)
 
 static uint32_t s_gf_list[GF_LIST_WORDS] __attribute__((aligned(64)));
 static uint8_t s_gf_vtx[GF_VTX_BYTES] __attribute__((aligned(64)));
-static uint8_t s_gf_idx[GF_IDX_BYTES] __attribute__((aligned(64)));
 static uint8_t s_gf_tex[GF_TEX_BYTES] __attribute__((aligned(64)));
 static uint8_t s_gf_clut[GF_CLUT_BYTES] __attribute__((aligned(64)));
 static uint32_t s_gf_save[GF_SAVE_WORDS];
@@ -6677,6 +6676,7 @@ static volatile uint32_t *gf_fb(void)
 
 #if PSP_ORACLE_CASE == GE_CASE_FAMILY
 
+static uint8_t s_gf_idx[GF_IDX_BYTES] __attribute__((aligned(64)));
 static uint32_t s_gf_win[GF_N];
 
 /* What one draw of a cell gave. */
