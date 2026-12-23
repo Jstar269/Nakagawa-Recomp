@@ -1096,8 +1096,8 @@ save-root semantics unchanged.
 
 Updates today: Check for updates (`src/player/update_check.c`) asks GitHub for a newer release. Only a build
 that carries both update-signing keys downloads it, and only when the release carries both signatures of its
-checksum file ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)); no release and no build of `main` carries those
-keys yet, so the player links to the release page instead. Where the download is available it puts the
+checksum file ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)); no release up to v0.0.4 carries those
+keys, and a player without them links to the release page instead. Where the download is available it puts the
 release ZIP into
 `<user data>\downloads\`, keeps it only when its SHA-256 matches the signed `.sha256`, and
 INSTALL unpacks it into `<folder>.partial` beside the running version, checks every file
