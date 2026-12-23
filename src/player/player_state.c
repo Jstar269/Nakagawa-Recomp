@@ -15464,6 +15464,12 @@ bool player_app_adopt_profile_executable(PlayerApp *app, int game_index) {
 
 void player_app_start_setup_wizard(PlayerApp *app) {
     if (!app) return;
+    if (app->wizard.is_extracting) {
+        /* The running copy belongs to the game it started with: a fresh wizard would take
+           another disc, and the finished copy would be entered for that one (#5586). */
+        app->active_view = VIEW_SETUP_WIZARD;
+        return;
+    }
     app->content_flow_serial++;
     memset(&app->wizard, 0, sizeof(app->wizard));
     app->wizard.step = WIZARD_STEP_WELCOME;

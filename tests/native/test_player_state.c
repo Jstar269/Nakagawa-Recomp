@@ -29451,6 +29451,19 @@ static void test_missing_file_to_add_says_so(void) {
     assert(!app->wizard.iso_selected);
     assert(strcmp(app->wizard.status_message, whole) == 0);
 
+    /* While a disc is copied, starting setup again shows that copy and keeps its game (#5586). */
+    player_app_wizard_begin_extraction(app);
+    assert(player_app_wizard_take_extraction_request(app));
+    player_app_wizard_set_extraction_progress(app, 30, 3, 10, "synthetic.bin");
+    app->active_view = VIEW_LIBRARY;
+    player_app_start_setup_wizard(app);
+    assert(app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_INSPECT_VERIFY);
+    assert(app->wizard.is_extracting && app->wizard.extraction_percent == 30);
+    assert(!app->wizard.extraction_requested && !app->wizard.extraction_cancel_requested);
+    player_app_wizard_reset_extraction(app);
+    player_app_start_setup_wizard(app);
+    assert(app->wizard.step == WIZARD_STEP_WELCOME && !app->wizard.is_extracting);
+
     /* A file that is there, a folder and no path at all are not missing. */
     (void)snprintf(kept, sizeof(kept), "%s", "player_state_missing_file_kept.iso");
     file = fopen(kept, "wb");

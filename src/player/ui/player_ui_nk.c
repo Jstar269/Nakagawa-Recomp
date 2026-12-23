@@ -2751,9 +2751,11 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
     if (player_ui_nk_flow_view(app->active_view)) {
         switch (app->active_view) {
             case VIEW_SETUP_WIZARD:
-                focus = app->wizard.step == WIZARD_STEP_INSPECT_VERIFY &&
-                        app->wizard.is_extracting
-                    ? PLAYER_UI_ID_WIZARD_CANCEL : PLAYER_UI_ID_WIZARD_PRIMARY;
+                /* CANCEL COPY is never the default focus either: a second Enter or South would
+                   stop the copy the first one started (#5594). */
+                if (app->wizard.step != WIZARD_STEP_INSPECT_VERIFY || !app->wizard.is_extracting) {
+                    focus = PLAYER_UI_ID_WIZARD_PRIMARY;
+                }
                 break;
             case VIEW_BUILDING_PACKAGE:
                 /* CANCEL BUILD is never the default focus, so a stray Enter or
