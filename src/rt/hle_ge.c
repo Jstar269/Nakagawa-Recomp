@@ -431,11 +431,19 @@ static uint64_t ge_timing_drawing_until(int slot) {
 }
 
 /* Delay the calling thread until no list (`slot` < 0) or the list in `slot` is still drawing.
- * A caller with no thread (interrupt context) cannot be delayed and returns at once. */
+ * A caller with no thread (interrupt context) cannot be delayed and returns at once. A list whose
+ * time has passed draws until its finish interrupt runs, at a scheduler boundary: the shortest
+ * delay reaches one. With the CPU's interrupts suspended none will run it, so the wait ends. */
 static void ge_timing_wait(int slot) {
-    uint64_t until;
-    while (sched_current_uid() != 0u && (until = ge_timing_drawing_until(slot)) != 0u)
-        sched_delay_current(until - sched_vtime_us());
+    while (sched_current_uid() != 0u) {
+        const uint64_t until = ge_timing_drawing_until(slot);
+        if (until == 0u) {
+            const int drawing = slot < 0 ? s_ge_timing_drawing != 0u
+                                         : s_ge_lists[slot].status == GE_LIST_DRAWING;
+            if (!drawing || !sched_interrupts_enabled()) return;
+        }
+        sched_delay_current(until ? until - sched_vtime_us() : 1u);
+    }
 }
 
 static uint32_t h_GeGetCmd(CpuState *s) {

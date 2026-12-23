@@ -49580,6 +49580,49 @@ static void test_ge_timing_blocking_sync_cannot_wait(void) {
     ge_tim_teardown();
 }
 
+/* A completion that is due before its thread asks: the modelled time passes while the thread
+ * computes, with no scheduler boundary in between to deliver the interrupt. The blocking forms
+ * must let the scheduler deliver it and return 0. Paced guest time follows the host's, so any list
+ * that takes longer on the host than on the modelled GE gets here, and with the GE thread (#4276)
+ * most do. Before, a due completion counted as one that can never be delivered, and the run
+ * stopped by name. */
+static uint32_t s_ge_due_rc[2];
+static unsigned s_ge_due_calls[2];
+static void ge_tim_due_entry_fn(CpuState *cpu) {
+    CpuState sc;
+    memset(&sc, 0, sizeof(sc));
+    const uint32_t qid = ge_tim_enqueue(&sc, GE_TIM_DL);
+    s_vtime_us += 100u;
+    s_ge_due_rc[0] = ge_tim_sync(cpu, NID_SCE_GE_LIST_SYNC, qid, 0u);
+    s_ge_due_calls[0] = s_ge_tim_calls;
+    memset(&sc, 0, sizeof(sc));
+    (void)ge_tim_enqueue(&sc, GE_TIM_DL);
+    s_vtime_us += 100u;
+    s_ge_due_rc[1] = ge_tim_sync(cpu, NID_SCE_GE_DRAW_SYNC, 0u, 0u);
+    s_ge_due_calls[1] = s_ge_tim_calls;
+    cpu->r[2] = 0u;
+}
+static void test_ge_timing_sync_on_a_due_completion(void) {
+    ge_tim_setup();
+    sr_hle_test_ge_lists_reset();
+    sr_hle_test_ge_timing(1);
+    ge_tim_write_list(GE_TIM_DL, 0u);
+    s_ge_due_rc[0] = s_ge_due_rc[1] = 0xffffffffu;
+    s_ge_due_calls[0] = s_ge_due_calls[1] = 99u;
+    sr_test_register_guest_fn(GE_TIM_ENTRY, ge_tim_due_entry_fn);
+    g_worker_uid = SR_ROLE_UID_NONE;
+    memset(s_cpu, 0, sizeof(*s_cpu));
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    sched_run(GE_TIM_ENTRY, 0u, 0u);
+    expect(sr_hle_test_unmodelled_stops() == stops && s_ge_due_rc[0] == 0u && s_ge_due_calls[0] == 1u,
+           "GE timing: sceGeListSync(qid, 0) on a list whose time has passed delivers its completion "
+           "and returns 0");
+    expect(s_ge_due_rc[1] == 0u && s_ge_due_calls[1] == 2u,
+           "GE timing: sceGeDrawSync(0) with a completion already due delivers it and returns 0");
+    sr_hle_test_ge_lists_reset();
+    ge_tim_teardown();
+}
+
 /* A list that ran to its END but is still drawing in the timing model has not left the
  * driver's active queue: its address is BUSY for an SDK 2.00+ title until the completion is
  * delivered (#3073 review; uofw src/kd/ge/ge.c 28306bb5bd4fcdcc0c1d469bf1f3bdb885dde3e9: only
@@ -84311,7 +84354,8 @@ static void test_ge_suite_on_the_ge_thread(void) {
         test_ge_break_continue, test_ge_completion_timing, test_ge_finish_callback_reports,
         test_ge_finish_callbacks_do_not_nest, test_ge_finish_callback_thread_exit,
         test_ge_finish_callback_waits_for_interrupts, test_ge_queued_lists_run_in_order,
-        test_ge_timing_blocking_sync_cannot_wait, test_ge_enqueue_busy_while_drawing,
+        test_ge_timing_blocking_sync_cannot_wait, test_ge_timing_sync_on_a_due_completion,
+        test_ge_enqueue_busy_while_drawing,
         test_ge_update_stall_unknown_id, test_ge_guest_sentinel, test_ge_sprite_subpixel_corners,
         test_ge_unset_callback_refuses_out_of_range_ids,
         test_ge_consumed_list_ignores_late_stall_address, test_ge_stall_alias_across_call_return,
@@ -84825,6 +84869,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_thread_runs_beside_the_guest();
     test_ge_thread_scenario_matches_the_synchronous_path();
     test_ge_timing_blocking_sync_cannot_wait();
+    test_ge_timing_sync_on_a_due_completion();
     test_ge_enqueue_busy_while_drawing();
     test_volatile_mem_output_preflight();
     test_osk_parameter_sizes();
