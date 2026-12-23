@@ -1626,10 +1626,11 @@ static void test_download(void) {
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
                                zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_OFFLINE") == 0);
-    /* The three failures whose text says not to download by hand, and no other. */
+    /* The four failures after which the player offers no release page, and no other. */
     assert(nk_update_error_distrusts_release("UPDATE_SIGNATURE_INVALID"));
     assert(nk_update_error_distrusts_release("UPDATE_SIGNATURE_UNKNOWN_KEY"));
     assert(nk_update_error_distrusts_release("UPDATE_HASH_MISMATCH"));
+    assert(nk_update_error_distrusts_release("UPDATE_CHECKSUM_CONFLICT"));
     assert(!nk_update_error_distrusts_release("UPDATE_CHECKSUM_WRONG_FILE"));
     assert(!nk_update_error_distrusts_release("UPDATE_SIGNATURE_UNREADABLE"));
     assert(!nk_update_error_distrusts_release("UPDATE_OFFLINE"));

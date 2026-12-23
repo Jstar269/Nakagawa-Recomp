@@ -90,6 +90,8 @@ static bool player_ui_test_parse_package_status(
 }
 
 /* The name each update phase has in the "update=" lines and WAIT_UPDATE steps. */
+static bool s_ui_test_update_failed;   /* an update step failed (NK_UI_TEST_UPDATE_NEXT_DIR) */
+
 static const char *player_update_phase_name(PlayerUpdatePhase phase) {
     switch (phase) {
         case PLAYER_UPDATE_CHECKING: return "checking";
@@ -2016,6 +2018,8 @@ void player_ui_test_report_update_phase(const PlayerUiTest *t, const PlayerApp *
     }
     if (t->mode && app->update.phase != reported) {
         reported = app->update.phase;
+        /* No update job runs while a failure is shown, so its thread never races this. */
+        if (reported == PLAYER_UPDATE_FAILED) s_ui_test_update_failed = true;
         printf("[PLAYER_UI_TEST] update=%s error=%s notice=%d newest=%s zip=%s "
                "install=%s\n",
                player_update_phase_name(app->update.phase),
@@ -3323,10 +3327,13 @@ static bool player_ui_test_file_response(const char *path, const char *url,
 static bool player_update_test_open(void *context, const char *url, const char *allowed_hosts,
                                     PackageHttpResponse *out) {
     const char *dir = getenv("NK_UI_TEST_UPDATE_DIR");
+    /* NK_UI_TEST_UPDATE_NEXT_DIR: the answers from the first failed step on. */
+    const char *next = s_ui_test_update_failed ? getenv("NK_UI_TEST_UPDATE_NEXT_DIR") : NULL;
     const char *name = strrchr(url, '/');
     char path[NK_MAX_PATH];
     (void)context;
     (void)allowed_hosts;
+    if (next) dir = next;
     if (!dir || !name) return false;
     /* A busy machine: each download request (not the release list) answers only
        after NK_UI_TEST_UPDATE_REQUEST_DELAY_MS, so a script that waits a fixed

@@ -1076,7 +1076,7 @@ typedef struct {
     bool update_data_portable;      /* update_data_folder is this copy's portable data folder */
     const char *update_error_title;
     const char *update_error_message;
-    bool update_distrusted;   /* the failure says not to download the release by hand: no release page */
+    bool update_distrusted;   /* this release was refused (player_update_release_refused): no release page */
     /* Problem report (VIEW_PROBLEM_REPORT): the files it would hold, then where it went */
     PlayerUiReportStep report_step;
     const char *report_lines[PLAYER_UI_REPORT_LINES];   /* "name  (size)" */

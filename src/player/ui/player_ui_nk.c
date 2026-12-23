@@ -2079,7 +2079,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         }
         model.update_error_title = update->error.title;
         model.update_error_message = update->error.message;
-        model.update_distrusted = nk_update_error_distrusts_release(update->error.code);
+        model.update_distrusted = player_update_release_refused(update);
     }
     if (model.page == PLAYER_UI_SETTINGS_PAGE_PROBLEM_REPORT) {
         const PlayerReportState *report = &app->report;
@@ -2833,7 +2833,9 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                                 app->update.check.newest.has_zip &&
                                 nk_update_release_signed(&app->update.check.newest) &&
                                 app->update.can_verify
-                            ? PLAYER_UI_ID_UPDATE_DOWNLOAD : PLAYER_UI_ID_UPDATE_PAGE;
+                            ? PLAYER_UI_ID_UPDATE_DOWNLOAD
+                            : player_update_release_refused(&app->update)
+                                ? PLAYER_UI_ID_SETTINGS_BACK : PLAYER_UI_ID_UPDATE_PAGE;
                         break;
                     case PLAYER_UPDATE_DOWNLOADING: focus = PLAYER_UI_ID_UPDATE_CANCEL; break;
                     case PLAYER_UPDATE_DOWNLOADED:
