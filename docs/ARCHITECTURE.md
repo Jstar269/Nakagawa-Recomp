@@ -1158,7 +1158,13 @@ Clock ownership:
 - **RTC calendar** — `sceRtcGetCurrentTick`/current-clock map the same timeline through a one-time
   epoch offset (`s_rtc_epoch_tick`), sampled from the host wall clock at first RTC use and anchored
   at guest time zero. After that, RTC reads are pure guest-time arithmetic at the same 1 us/us rate
-  as system time. Host wall time never enters an ordinary read path.
+  as system time. Host wall time never enters an ordinary read path. So the calendar runs ahead of
+  the PC's by the extra guest time of fast forward and automatic loading, and falls behind by the
+  length of a pause, until the run ends. It is not set again when they end: games measure
+  intervals with the RTC tick, and one that jumped back, or stood still until the PC caught up,
+  could hold a game for that long. Save files are therefore stamped with the PC's date, read at
+  each save (`sr_savedata_stamp_tick`), and the deterministic clock stamps its own calendar
+  ([#5638](https://github.com/Jstar269/nakagawa-recomp/issues/5638)).
 - **Scheduler waits** — delay deadlines, timeout deadlines, and remaining-time computations all use
   `s_vtime_us` via the shared `sched_vtime_refresh`/`sched_vtime_deadline_after`/
   `sched_block_on_timeout` plumbing. No wait object or interrupt/precedence semantics are duplicated
@@ -1287,7 +1293,7 @@ above. Slow frames are caught up by skipping missed vblank slots while preservin
 phase carry. The update is forward-only (`t > s_vtime_us`), so host wall-clock corrections/rollback
 cannot move guest time backward or jump it. In turbo mode (`SR_NOVBPACE=1`) time advances
 deterministically at scheduler boundaries and is never host-dependent. SDL monotonic time is used
-for pacing/profiling only; the one host wall-clock read is the RTC epoch init.
+for pacing/profiling only; the host wall clock is read for the RTC epoch and for a save's date.
 
 **Deterministic clock** ([#2037](https://github.com/Jstar269/nakagawa-recomp/issues/2037)). Paced
 guest time includes whatever the host spent between two scheduler boundaries, so two identical

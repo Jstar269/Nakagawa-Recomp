@@ -20903,7 +20903,7 @@ static void test_savedata_getsize_free_space(void) {
 extern void sr_savedata_test_fault(int mode, int at);
 extern int sr_savedata_test_fault_ops(void);
 extern void sr_savedata_test_mtime(const char *name, int64_t when);
-extern uint64_t sr_savedata_guest_rtc_tick(void);
+extern uint64_t rtc_now_tick(void);
 uint32_t sr_savedata_execute_sized(uint32_t param, uint32_t size);
 enum { SDT_FAULT_OFF = 0, SDT_FAULT_ONCE = 1, SDT_FAULT_FROM = 2, SDT_FAULT_EFFECT = 3 };
 enum {
@@ -22108,23 +22108,31 @@ static void test_savedata_listing_times(void) {
                sdt_date_is(SDT_FILES + 48u, 2001, 9, 9, 10, 46, 40),
            "a FILES entry's three times are the file's modification time in the console's zone");
 
-    /* A SAVE stamps its files with the guest clock: here ten days ahead of the host's. */
-    {
+    /* A SAVE stamps its files with the PC's date, not the guest's calendar, which fast forward has
+     * run ahead: here ten days (#5638). A deterministic run stamps its fixed calendar, which is
+     * the same on every PC.
+     *
+     * MUTANT: return rtc_now_tick() from sr_savedata_stamp_tick -- the first save is dated ten
+     *   days ahead. MUTANT: drop its sched_clock_deterministic() branch -- the second one
+     *   carries the PC's date. */
+    for (int det = 0; det < 2; det++) {
         const uint64_t saved_vtime = s_vtime_us;
+        s_det_clock = det;
         sr_hle_test_reset_rtc_epoch();
-        (void)sr_savedata_guest_rtc_tick();
+        (void)rtc_now_tick();
         s_vtime_us += 10ull * 86400ull * 1000000ull;
-        sdt_param(3u /* SAVE */, "NKCLOCK", "SLOT", "DATA.BIN");
+        sdt_param(3u /* SAVE */, "NKCLOCK", det ? "DET" : "SLOT", "DATA.BIN");
         fd_guest_copy(SDT_BUF, "CLOCK", 5u);
         MEM_W32(SDT_PARAM + 0x7cu, 5u);
-        const time_t host_now = time(NULL);
+        const time_t now = det ? (time_t)(1325376000 + 10 * 86400) /* 2012-01-11 */ : time(NULL);
         uint32_t r = sr_savedata_execute(SDT_PARAM);
         struct stat st;
-        snprintf(path, sizeof(path), "%s/PSP/SAVEDATA/NKCLOCKSLOT/PARAM.SFO", root);
-        const int stamped = r == 0u && stat(path, &st) == 0 &&
-                            st.st_mtime >= host_now + 10 * 86400 - 300 &&
-                            st.st_mtime <= host_now + 10 * 86400 + 300;
-        expect(stamped, "a SAVE stamps PARAM.SFO with the guest clock, not the host's");
+        snprintf(path, sizeof(path), "%s/PSP/SAVEDATA/NKCLOCK%s/PARAM.SFO", root, det ? "DET" : "SLOT");
+        const int stamped = r == 0u && stat(path, &st) == 0 && st.st_mtime >= now - 300 &&
+                            st.st_mtime <= now + 300;
+        expect(stamped, det ? "a SAVE of a deterministic run is stamped with its fixed calendar"
+                            : "a SAVE is stamped with the PC's date after the guest's calendar ran ahead");
+        s_det_clock = 0;
         s_vtime_us = saved_vtime;
         sr_hle_test_reset_rtc_epoch();
     }

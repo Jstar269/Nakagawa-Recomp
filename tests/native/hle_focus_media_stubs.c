@@ -192,7 +192,7 @@ int hle_dispatch_guest_scoped(CpuState *s, uint32_t fn, const char *owner, uint3
     (void)s; (void)fn; (void)owner; (void)fatal_target;
     focus_fail("hle_dispatch_guest_scoped", "hle.c guest callbacks"); return 0;
 }
-uint64_t sr_savedata_guest_rtc_tick(void) { focus_fail("sr_savedata_guest_rtc_tick", "hle_rtc.c"); return 0; }
+uint64_t sr_savedata_stamp_tick(void) { focus_fail("sr_savedata_stamp_tick", "hle_rtc.c"); return 0; }
 int32_t sr_savedata_console_offset_minutes(void) {
     focus_fail("sr_savedata_console_offset_minutes", "hle_rtc.c"); return 0;
 }
