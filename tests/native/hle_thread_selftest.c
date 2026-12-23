@@ -60384,6 +60384,167 @@ static void test_sema_fifo_termination_in_a_callback(void) {
     s_cur = -1;
 }
 
+/* A callback of a WaitSemaCB waits on the same semaphore: only the inner call is in the queue then.
+ * MUTANT: count the outer call's record as waiting -- the signal of 4 is accepted, and the outer
+ * call is served while its thread is in the callback, so it never returns. */
+static uint32_t s_sfq_sema;
+static void sfq_same_sema_callback_fn(CpuState *cpu) {
+    s_rv_cb_calls++;
+    b1_expect(b1_call(NID_CNW_WAIT_SEMA, s_sfq_sema, 1u, 0u, 0u), 0u, "sema FIFO: the callback's own wait");
+    cpu->r[2] = 0u;
+}
+static void test_sema_fifo_callback_waits_on_the_same_semaphore(void) {
+    TCB *self = wsv_begin();
+    sr_test_register_guest_fn(RV_CB_ENTRY, sfq_same_sema_callback_fn);
+    s_rv_cb_calls = 0;
+    s_sfq_sema = wsv_create(0, 2);
+    RvCall c = { NID_CNW_WAIT_SEMA_CB, { s_sfq_sema, 2u, 0u, 0u }, 0u, 0 };
+    TCB *t = rv_spawn(&c, 0x1f1u, 40);
+    (void)rv_make_pending_callback(t);
+    rv_resume(t);
+    expect(s_rv_cb_calls == 1u && t->state == TH_WAIT_OBJ, "sema FIFO: the callback waits on the semaphore");
+    b1_expect(wsv_wait(NID_WSV_SIGNAL_SEMA, s_sfq_sema, 4u, 0u), 0x800201aeu,
+              "sema FIFO: a thread in two calls makes room for one");
+    b1_expect(wsv_wait(NID_WSV_SIGNAL_SEMA, s_sfq_sema, 2u, 0u), 0u, "sema FIFO: signal 2 of 3");
+    expect(t->state == TH_READY && wsv_count(s_sfq_sema) == 1, "sema FIFO: the inner call takes its 1");
+    rv_resume(t);
+    expect(!c.returned && t->state == TH_WAIT_OBJ && wsv_count(s_sfq_sema) == 1,
+           "sema FIFO: the outer call still waits for its 2");
+    b1_expect(wsv_wait(NID_WSV_SIGNAL_SEMA, s_sfq_sema, 1u, 0u), 0u, "sema FIFO: signal 3 of 3");
+    if (t->state == TH_READY) rv_resume(t);
+    expect(c.returned && c.ret == 0u && wsv_count(s_sfq_sema) == 0,
+           "sema FIFO: 3 signalled for 1 + 2 end both calls and leave nothing");
+    rv_end(t);
+    wsv_delete(s_sfq_sema);
+    sr_test_guest_fn_reset();
+    (void)self;
+    s_cur = -1;
+}
+
+/* The accepted sum may pass INT_MAX before the waiter takes its part.
+ * MUTANT: store the sum in the 32-bit count first -- it is negative and nobody is served. */
+static void test_sema_signal_sum_past_int_max(void) {
+    TCB *self = wsv_begin();
+    const uint32_t sema = wsv_create(1, 0x7fffffff);
+    RvCall c = { NID_CNW_WAIT_SEMA, { sema, 0x7fffffffu, 0u, 0u }, 0u, 0 };
+    TCB *t = rv_spawn(&c, 0x1f1u, 40);
+    b1_expect(wsv_wait(NID_WSV_SIGNAL_SEMA, sema, 0x7fffffffu, 0u), 0u, "sema signal: sum past INT_MAX");
+    expect(t->state == TH_READY && wsv_count(sema) == 1,
+           "sema signal: the waiter takes INT_MAX of the sum and 1 is left");
+    rv_end(t);
+    wsv_delete(sema);
+    (void)self;
+    s_cur = -1;
+}
+
+/* When a waiter leaves without its count, the queue is served only up to the first thread that must
+ * still wait. fifo.expected shows the strict order for arrivals; this cell is not recorded.
+ * MUTANT: serve past the first waiter that does not fit -- the third thread gets the count. */
+static void test_sema_fifo_service_stops_at_the_first_that_waits(void) {
+    TCB *self = wsv_begin();
+    const uint32_t sema = wsv_create(1, 10);
+    RvCall c[3];
+    TCB *t[3];
+    static const uint32_t need[3] = { 5u, 4u, 1u };
+    for (int i = 0; i < 3; i++) {
+        c[i] = (RvCall){ NID_CNW_WAIT_SEMA, { sema, need[i], 0u, 0u }, 0u, 0 };
+        t[i] = rv_spawn(&c[i], 0x1f1u + (uint32_t)i, 40);
+    }
+    b1_expect(b1_call(0x2c34e053u, t[0]->uid, 0u, 0u, 0u), 0u, "sema FIFO: release the first of three");
+    expect(t[1]->state == TH_WAIT_OBJ && t[2]->state == TH_WAIT_OBJ && wsv_count(sema) == 1,
+           "sema FIFO: the third thread stays behind the second, which does not fit");
+    b1_expect(b1_call(0x2c34e053u, t[1]->uid, 0u, 0u, 0u), 0u, "sema FIFO: release the second of three");
+    expect(t[2]->state == TH_READY && wsv_count(sema) == 0, "sema FIFO: the third thread is served then");
+    for (int i = 0; i < 3; i++) rv_end(t[i]);
+    wsv_delete(sema);
+    (void)self;
+    s_cur = -1;
+}
+
+/* ---- A callback notified while its thread waits runs before the wait returns, also when
+ * what the thread waits for comes before it runs again. PSP-recorded for WaitSemaCB (pspautotests
+ * tests/threads/callbacks/combos.expected, "Notify, then signal"); the other calls follow the
+ * same rule and have no recording of that order.
+ * MUTANT: look at the count (h_WaitSemaCB), the pattern (h_WaitEventFlagCB) or the stored wakeup
+ * (sched_thread_sleep_cb) first, or drop the dispatch in sched_wait_block (mutex, thread end) --
+ * that call returns with its callback pending. */
+static void test_cb_wait_notified_then_satisfied(void) {
+    static const char *const who[] = { "WaitSemaCB", "WaitSemaCB, timed", "SleepThreadCB",
+                                       "LockMutexCB", "WaitEventFlagCB", "WaitThreadEndCB" };
+    for (int k = 0; k < 6; k++) {
+        char msg[160];
+        TCB *self = wsv_begin();
+        sr_test_register_guest_fn(RV_CB_ENTRY, rv_cb_count_fn);
+        s_rv_cb_calls = 0;
+        const uint32_t sema = wsv_create(0, 1);
+        const uint32_t mutex = b1_call(0xb7d098c6u, WSV_NAMEBUF, 0u, 1u, 0u);
+        const uint32_t evf = b1_call(NID_B1_CREATE_EVF, WSV_NAMEBUF, 0u, 0u, 0u);
+        TCB *target = fixture_thread(0x1f8u, TH_READY, 50);
+        target->started = 1;
+        MEM_W32(SFQ_TIMEOUT_1, 100000u);
+        const RvCall calls[6] = {
+            { NID_CNW_WAIT_SEMA_CB, { sema, 1u, 0u, 0u }, 0u, 0 },
+            { NID_CNW_WAIT_SEMA_CB, { sema, 1u, SFQ_TIMEOUT_1, 0u }, 0u, 0 },
+            { NID_CNW_SLEEP_THREAD_CB, { 0u, 0u, 0u, 0u }, 0u, 0 },
+            { CBNOW_LOCK_MUTEX_CB, { mutex, 1u, 0u, 0u }, 0u, 0 },
+            { NID_CNW_WAIT_EVF_CB, { evf, 1u, 1u, 0u }, 0u, 0 },
+            { NID_CNW_WAIT_THREAD_END_CB, { target->uid, 0u, 0u, 0u }, 0u, 0 },
+        };
+        RvCall c = calls[k];
+        TCB *t = rv_spawn(&c, 0x1f1u, 40);
+        snprintf(msg, sizeof msg, "notify, then satisfy (%s): the thread waits", who[k]);
+        expect(!c.returned && t->state == TH_WAIT_OBJ, msg);
+        const uint32_t cb = rv_make_pending_callback(t);
+        uint32_t rc = 0u;
+        if (k < 2) rc = wsv_wait(NID_WSV_SIGNAL_SEMA, sema, 1u, 0u);
+        if (k == 2) rc = b1_call(NID_SCE_KERNEL_WAKEUP_THREAD, t->uid, 0u, 0u, 0u);
+        if (k == 3) rc = b1_call(0x6b30100fu, mutex, 1u, 0u, 0u);
+        if (k == 4) rc = b1_call(NID_B1_SET_EVF, evf, 1u, 0u, 0u);
+        if (k == 5) rc = b1_call(NID_SCE_KERNEL_TERMINATE_THREAD, target->uid, 0u, 0u, 0u);
+        snprintf(msg, sizeof msg, "notify, then satisfy (%s): both before the thread runs", who[k]);
+        expect(rc == 0u && s_rv_cb_calls == 0u && t->state == TH_READY, msg);
+        rv_resume(t);
+        snprintf(msg, sizeof msg, "notify, then satisfy (%s): the callback ran once, then the call "
+                 "returned (calls %u, returned %d, result 0x%08x)", who[k], (unsigned)s_rv_cb_calls,
+                 c.returned, c.ret);
+        expect(s_rv_cb_calls == 1u && c.returned && c.ret == (k == 5 ? 0x800201acu : 0u), msg);
+        (void)b1_call(NID_RV_DELETE_CALLBACK, cb, 0u, 0u, 0u);
+        rv_end(t);
+        wsv_delete(sema);
+        (void)b1_call(0xf8170fbeu, mutex, 0u, 0u, 0u);
+        (void)b1_call(NID_B1_DELETE_EVF, evf, 0u, 0u, 0u);
+        sr_test_guest_fn_reset();
+        (void)self;
+        s_cur = -1;
+    }
+}
+
+/* Threads that wait for one thread's end are readied in the order their waits began.
+ * MUTANT: ready them in the invocation list's order, newest first. */
+static void test_thread_end_waiters_are_readied_in_order(void) {
+    TCB *self = wsv_begin();
+    TCB *target = fixture_thread(0x1f8u, TH_READY, 50);
+    target->started = 1;
+    RvCall c[3];
+    TCB *t[3];
+    for (int i = 0; i < 3; i++) {
+        c[i] = (RvCall){ NID_CNW_WAIT_THREAD_END, { target->uid, 0u, 0u, 0u }, 0u, 0 };
+        t[i] = rv_spawn(&c[i], 0x1f1u + (uint32_t)i, 40);
+    }
+    b1_expect(b1_call(NID_SCE_KERNEL_TERMINATE_THREAD, target->uid, 0u, 0u, 0u), 0u,
+              "thread end: the target is terminated");
+    expect(t[0]->state == TH_READY && t[1]->state == TH_READY && t[2]->state == TH_READY &&
+               t[0]->ready_place < t[1]->ready_place && t[1]->ready_place < t[2]->ready_place,
+           "thread end: its waiters are readied first in, first out");
+    for (int i = 0; i < 3; i++) {
+        rv_resume(t[i]);
+        expect(c[i].returned && c[i].ret == 0x800201acu, "thread end: a waiter returns the termination");
+        rv_end(t[i]);
+    }
+    (void)self;
+    s_cur = -1;
+}
+
 static void test_hle_liveness_event_handoff(void) {
     reset_fixture();
     sr_hle_init();
@@ -65753,6 +65914,16 @@ static void test_mbx_lifecycle_and_ordering(void) {
         MEM_W32(out, 0);
         expect(selftest_mbx_poll(mbx, out) == 0 && MEM_R32(out) == byte_order[i],
                "MBX: the three bytes after the priority do not change the order");
+    }
+    /* The byte is unsigned. MUTANT: compare it as a signed one -- 0x80 comes first. */
+    mbx_init_packet(m0, 0x80u);
+    mbx_init_packet(m1, 0x05u);
+    for (int i = 0; i < 2; i++)
+        expect(selftest_mbx_send(mbx, byte_order[i]) == 0, "MBX: priority Send of 0x80, then 0x05");
+    for (int i = 0; i < 2; i++) {
+        MEM_W32(out, 0);
+        expect(selftest_mbx_poll(mbx, out) == 0 && MEM_R32(out) == byte_order[1 - i],
+               "MBX: priority 0x05 is delivered before 0x80");
     }
     expect(selftest_mbx_delete(mbx) == 0, "MBX: priority DeleteMbx succeeds");
 
@@ -85138,6 +85309,11 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sema_fifo_arrivals_wait_their_turn();
     test_sema_fifo_callback_keeps_the_place();
     test_sema_fifo_termination_in_a_callback();
+    test_sema_fifo_callback_waits_on_the_same_semaphore();
+    test_sema_signal_sum_past_int_max();
+    test_sema_fifo_service_stops_at_the_first_that_waits();
+    test_cb_wait_notified_then_satisfied();
+    test_thread_end_waiters_are_readied_in_order();
     test_hle_liveness_event_handoff();
     test_hle_liveness_callback_reblock();
     test_hle_liveness_timeout_cancel_delete();

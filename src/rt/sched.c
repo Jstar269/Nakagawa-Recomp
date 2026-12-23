@@ -421,6 +421,7 @@ typedef struct WaitInvocation {
     uint32_t owner_uid, object;
     uint64_t deadline;
     int callback_enabled, result_valid, thread_join;
+    int callback_woke;            /* a callback notification ended the current block */
     uint32_t result;
     SrWaitState state;
     SrWaitDetach detach;
@@ -5215,6 +5216,7 @@ int sched_wait_block(SrWaitHandle handle, uint32_t remaining, int timed) {
     TCB *owner = w->owner;
     owner->active_wait = handle;
     owner->is_cb_wait = w->callback_enabled;
+    w->callback_woke = 0;
     w->state = SR_WAIT_BLOCKED;
     int expired = 0;
     if (timed) expired = sched_block_on_timeout(w->object, remaining);
@@ -5229,6 +5231,12 @@ int sched_wait_block(SrWaitHandle handle, uint32_t remaining, int timed) {
     owner->active_wait = 0u;
     owner->is_cb_wait = 0;
     w->state = w->result_valid ? SR_WAIT_TERMINAL : SR_WAIT_EXECUTING;
+    /* A callback ended the block and the wait was completed before this thread ran again: the
+     * callback was due first, so it runs before the caller sees the result. A PSP does so for
+     * sceKernelWaitSemaCB (pspautotests tests/threads/callbacks/combos.expected, "Notify, then
+     * signal"); the calls that wait here have no recording of that order. */
+    if (w->callback_woke && w->result_valid && sr_thread_has_pending_callbacks(owner->uid))
+        sr_thread_dispatch_callbacks();
     return expired;
 }
 
@@ -5658,6 +5666,8 @@ void sched_set_current_cb_wait(int cb_wait) {
 void sched_wake_callbacks(uint32_t thread_uid) {
     TCB *t = tcb_by_uid(thread_uid);
     if (t && (t->state == TH_WAIT_OBJ || t->state == TH_WAIT_DELAY) && t->is_cb_wait) {
+        WaitInvocation *w = sched_wait_find(t->active_wait);
+        if (w) w->callback_woke = 1;
         sched_wait_record_wake(t, 0, 0u);
         sched_ready_at_back(t);
         t->wake = s_vtime_us;
@@ -5719,7 +5729,13 @@ uint32_t sched_thread_sleep_cb(void) {
     t->sleeping = 1;
     t->wake_result_valid = 0;
     while (t->sleeping) {
-        /* A wakeup delivered while this thread was dispatching callbacks (below)
+        /* First, also when a wakeup came after the callback that ended the sleep: the order
+         * recorded for a stored wakeup above. */
+        if (sr_thread_has_pending_callbacks(t->uid)) {
+            sr_thread_dispatch_callbacks();
+            continue;
+        }
+        /* A wakeup delivered while this thread was dispatching callbacks (above)
          * cannot take the sched_thread_wakeup fast path -- state is not yet
          * TH_WAIT_OBJ during dispatch -- so it banks into t->wakeups. Consume a
          * banked wakeup here instead of blocking on it, matching the entry check
@@ -5729,10 +5745,6 @@ uint32_t sched_thread_sleep_cb(void) {
             t->wakeups--;
             t->sleeping = 0;
             break;
-        }
-        if (sr_thread_has_pending_callbacks(t->uid)) {
-            sr_thread_dispatch_callbacks();
-            continue;
         }
         memcpy(&t->saved, s_cpu, sizeof(CpuState));
         sched_note_block(t);

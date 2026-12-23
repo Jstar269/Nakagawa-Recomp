@@ -1034,6 +1034,28 @@ static void test_rotate_ready_queue_moves_head_behind_peers(void) {
     s_cur = -1;
 }
 
+/* The caller rotates its own priority while interrupts or dispatch are disabled: the switch waits,
+ * and the caller goes behind its equals when a better thread interrupts it later (this runtime's
+ * rule, not PSP-measured). MUTANT: do not note the rotation (to_back) -- the caller goes on first. */
+static void test_rotation_while_switching_is_disabled_is_kept(void) {
+    for (int dispatch = 0; dispatch <= 1; dispatch++) {
+        reset_sched();
+        int peer = mk(0x34a, TH_READY, 32), better = mk(0x34b, TH_WAIT_OBJ, 24);
+        int caller = mk(0x34c, TH_RUNNING, 32);
+        s_cur = caller;
+        if (dispatch) s_dispatch_enabled = 0; else s_interrupts_enabled = 0;
+        expect(sched_rotate_thread_ready_queue(0) == 0u && s_tcb[caller].state == TH_RUNNING,
+               "a rotation while switching is disabled keeps the caller running");
+        s_dispatch_enabled = s_interrupts_enabled = 1;
+        sched_ready_at_back(&s_tcb[better]);
+        sched_preempt();
+        expect(s_tcb[caller].state == TH_READY && pick_next() == better, "a better thread interrupts later");
+        s_tcb[better].state = TH_DORMANT;
+        expect(pick_next() == peer, "the caller that rotated is behind its equal then");
+        s_cur = -1;
+    }
+}
+
 static void test_mixed_priorities(void) {
     reset_sched();
     int mid  = mk(0x200, TH_READY, 40);
@@ -1262,6 +1284,18 @@ static void test_timed_wait_promotion(void) {
     expect(pick_next() == d, "expired delay promotes the thread to READY and selects it");
     expect(s_tcb[d].state == TH_RUNNING || s_tcb[d].state == TH_READY,
            "promoted thread is runnable");
+}
+
+/* Waits that expired since the last look are readied in the order of their deadlines.
+ * MUTANT: take them in slot order -- the later deadline runs first. */
+static void test_expired_waits_are_readied_by_deadline(void) {
+    reset_sched();
+    int late = mk(0x201, TH_WAIT_DELAY, 30), early = mk(0x202, TH_WAIT_DELAY, 30);
+    s_tcb[late].wake = 200;
+    s_tcb[early].wake = 100;
+    s_vtime_us = 300;
+    expect(pick_next() == early && s_tcb[late].state == TH_READY,
+           "the wait with the earlier deadline is readied first, whatever its slot");
 }
 
 static void test_determinism(void) {
@@ -9001,6 +9035,7 @@ int main(int argc, char **argv) {
     test_suspended_wait_still_completes();
     test_termination_ends_a_suspension();
     test_rotate_ready_queue_moves_head_behind_peers();
+    test_rotation_while_switching_is_disabled_is_kept();
     test_mixed_priorities();
     test_sleeping_excluded();
     test_blocked_excluded_until_wake();
@@ -9010,6 +9045,7 @@ int main(int argc, char **argv) {
     test_dormant_excluded();
     test_current_becomes_nonrunnable();
     test_timed_wait_promotion();
+    test_expired_waits_are_readied_by_deadline();
     test_determinism();
     test_slice_tick_ends_the_slice_at_its_count();
     test_preempt_timer_hands_cpu_to_stronger_due_thread();
