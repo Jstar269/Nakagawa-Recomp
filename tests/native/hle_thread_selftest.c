@@ -23625,7 +23625,8 @@ static void test_osk_nested_ranges(void) {
     /* A field count the keyboard does not take, or no field array: nothing is read or written, the
      * result words included (what a PSP writes is UNMEASURED), and the log names the block once. */
     static const struct { uint32_t count, fields; } unusable[] = {
-        { 0u, OSK_FIELDS_ADDR }, { 9u, OSK_FIELDS_ADDR }, { 0xffffffffu, OSK_FIELDS_ADDR }, { 1u, 0u },
+        { 0u, OSK_FIELDS_ADDR }, { 9u, OSK_FIELDS_ADDR }, { 0xffffffffu, OSK_FIELDS_ADDR },
+        { 9u, 0u }, { 1u, 0u }, { 8u, 0u },
     };
     for (unsigned i = 0; i < sizeof(unusable) / sizeof(unusable[0]); i++) {
         const char *what = "an OSK block with an unusable field count or no field array";
@@ -23642,8 +23643,12 @@ static void test_osk_nested_ranges(void) {
         log[0] = '\0';
         if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
         fputs(log, stderr);
-        snprintf(want, sizeof(want), "osk: %d fields at 0x%08" PRIx32 " cannot be shown",
-                 (int)unusable[i].count, unusable[i].fields);
+        if (unusable[i].count >= 1u && unusable[i].count <= 8u)   /* only the array is missing */
+            snprintf(want, sizeof(want), "osk: no field array (field count %d)",
+                     (int)unusable[i].count);
+        else
+            snprintf(want, sizeof(want), "osk: %d fields at 0x%08" PRIx32 " cannot be shown",
+                     (int)unusable[i].count, unusable[i].fields);
         const char *named = strstr(log, want);
         expect(capturing && named && !strstr(named + 1, want),
                "an OSK block with an unusable field count or no field array is named once");
