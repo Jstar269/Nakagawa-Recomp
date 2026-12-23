@@ -87,7 +87,7 @@ PBP_UNSUPPORTED_SENTENCE = (
 )
 PBP_HEADER_TRUNCATED_SENTENCE = (
     "This file starts like a PlayStation Store package (PBP) but ends "
-    "before the 40-byte package header is complete."
+    "before the 40-byte package header is complete. Use a complete copy of the file."
 )
 PBP_OFFSETS_INVALID_SENTENCE = (
     "This PlayStation Store package (PBP) has a section table that is not "

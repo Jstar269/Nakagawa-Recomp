@@ -15457,6 +15457,7 @@ static void test_saves_change_nothing_without_a_whole_backup(void) {
     assert(!player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
                                             sizeof(error)));
     assert(strstr(error, "could not be backed up first") != NULL);
+    assert(strstr(error, NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP)) != NULL); /* #4886 */
     assert(saves_test_has_text(data_bin, "changed bytes") && app->game_count == 2);
     nk_zip_test_fail(NK_ZIP_SEAM_SYNC_FAIL, 0u);
 
@@ -16135,8 +16136,41 @@ static void test_saves_shared_folder_not_made_names_a_step(void) {
                                              sizeof(error)));
     assert(strstr(error, "PSP/SAVEDATA folder could not be made. ") != NULL &&
            strstr(error, NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP)) != NULL);
+    /* So does Add a save there, which is refused before it copies. */
+    char pick[NK_MAX_PATH * 2];
+    stick_test_path(pick, sizeof(pick), native_test_get_root(), "pick4886/SAVEDATA/SVF04886DATA00");
+    stick_test_file(pick, "PARAM.SFO", "PSF new");
+    assert(player_app_add_save(s.app, 0, pick, false, false, "20261105-100000", NULL, 0u, error,
+                               sizeof(error)) == PLAYER_SAVES_FAILED);
+    assert(strstr(error, "No save was added. ") != NULL &&
+           strstr(error, NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP)) != NULL);
+    /* The generic start card for saves that could not be made ready names one too. */
+    assert(strstr(NK_UI_STR(ERROR_SAVES_NOT_MOVED_MESSAGE), "then start the game again") != NULL);
     assert(nk_remove_utf8(savedata) == 0);
     stick_fixture_free(&s);
+}
+
+/* #4886: every Bring in result but success says what to do, then its code. Failing before: the
+   code alone. */
+static void test_bring_in_problem_names_a_step(void) {
+    char text[256];
+    for (int i = NK_MEMSTICK_COLLISION_INVALID; i <= NK_MEMSTICK_COLLISION_PATH_TOO_LONG; ++i) {
+        const NkMemstickCollisionResult result = (NkMemstickCollisionResult)i;
+        char tail[64];
+        snprintf(tail, sizeof(tail), "(%s)", nk_memstick_bring_in_result_code(result));
+        for (int checking = 0; checking < 2; ++checking) {
+            player_bring_in_problem(result, checking != 0, text, sizeof(text));
+            const char *code = strstr(text, tail);
+            assert(code != NULL && strlen(text) + 1u < sizeof(text));
+            assert(strstr(text, "again") || strstr(text, "to check") || strstr(text, "for help"));
+        }
+    }
+    player_bring_in_problem(NK_MEMSTICK_COLLISION_PATH_TOO_LONG, false, text, sizeof(text));
+    assert(strcmp(text, "Could not bring in the older save. Use a shorter data folder location, "
+                        "then try again. Don't rename the save. (BRING_IN_PATH_TOO_LONG)") == 0);
+    player_bring_in_problem(NK_MEMSTICK_COLLISION_IO, true, text, sizeof(text));
+    assert(strcmp(text, "Could not check older saves. Check that the saves drive is connected and "
+                        "has free space, then try again. (BRING_IN_IO)") == 0);
 }
 
 static void test_saves_refuse_while_the_stick_is_moving(void) {
@@ -19292,6 +19326,21 @@ static void test_homebrew_package_becomes_a_private_disc(void) {
     assert(package.homebrew && !package.iso_ready);
     assert(nk_disc_id_is_non_retail_key(package.disc_id));
     assert(strcmp(package.title, "My Homebrew") == 0);
+    {
+        /* #4886: a data folder that can't hold the program's image is refused with a step.
+           Failing before: "The path to Nakagawa's data folder is too long." and no more. */
+        PlayerPsnPackage refused;
+        char long_root[NK_MAX_PATH];
+        memset(long_root, 'a', sizeof(long_root));
+        long_root[sizeof(long_root) - 8u] = '\0';
+        assert(nk_platform_set_app_data_dir_override(long_root));
+        assert(!player_psn_package_inspect(pbp_path, &refused, code, sizeof(code), message,
+                                           sizeof(message)));
+        assert(strcmp(code, "IO_FAILURE") == 0 && strstr(message, "data folder") != NULL &&
+               strstr(message, "then try again.") != NULL);
+        assert(nk_platform_set_app_data_dir_override(data_root));
+        code[0] = '\0';
+    }
     snprintf(expected_iso, sizeof(expected_iso), "%s%cdiscs%c%s%c%s.iso", data_root, sep, sep,
              package.disc_id, sep, package.disc_id);
     assert(strcmp(package.iso_path, expected_iso) == 0);
@@ -33346,6 +33395,7 @@ int main(int argc, char **argv) {
     test_remove_stick_notice("SVZ03511", false, false);
     test_saves_refuse_while_the_stick_is_moving();
     test_saves_shared_folder_not_made_names_a_step();
+    test_bring_in_problem_names_a_step();
 #if defined(NK_SAVES_TEST_SEAMS)
     test_saves_interrupted_swaps();
     test_saves_ready_stick_restore_stops_part_way();

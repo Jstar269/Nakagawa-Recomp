@@ -1398,7 +1398,8 @@ static NkResult nk_iso_inspect_pbp(FILE *f, uint64_t file_size,
         snprintf(meta->boundary_code, sizeof(meta->boundary_code), "PBP_HEADER_TRUNCATED");
         snprintf(meta->error_message, sizeof(meta->error_message),
                  "This file starts like a PlayStation Store package (PBP) but ends "
-                 "before the 40-byte package header is complete.");
+                 "before the 40-byte package header is complete. Use a complete copy of "
+                 "the file.");
         return NK_ERROR_INVALID_ISO;
     }
 
@@ -1587,11 +1588,13 @@ NkResult nk_iso_inspect(const char *iso_path, NkIsoMetadata *out_meta) {
                        "the device-path code fits the boundary code field");
         memcpy(out_meta->boundary_code, code, sizeof(code));
         int written = snprintf(out_meta->error_message, sizeof(out_meta->error_message),
-                               "This path names a Windows device, not a disc image file: %s",
+                               "This path names a Windows device, not a disc image file. Choose "
+                               "a disc image file instead. Path: %s",
                                iso_path);
         if (written < 0 || (size_t)written >= sizeof(out_meta->error_message)) {
             static const char shorter[] =
-                "This path names a Windows device, not a disc image file.";
+                "This path names a Windows device, not a disc image file. Choose a disc image "
+                "file instead.";
             _Static_assert(sizeof(shorter) <= sizeof(out_meta->error_message),
                            "the short device-path message fits the message field");
             memcpy(out_meta->error_message, shorter, sizeof(shorter));

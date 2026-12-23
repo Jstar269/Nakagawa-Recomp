@@ -12454,11 +12454,15 @@ static void player_saves_error(char *error, size_t error_size, const char *forma
 /* "<lead> <what nk_zip refused> The file: <name>." */
 static void player_saves_zip_error(char *error, size_t error_size, const char *lead,
                                    const NkZipError *zerr) {
+    /* A full or disconnected drive is the one cause here the player can clear (#4886). */
+    const bool io = zerr->status == NK_ZIP_ERR_IO;
+    const char *step = io ? NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP) : "";
     if (zerr->entry[0]) {
-        player_saves_error(error, error_size, "%s %s The file: %s.", lead,
-                           nk_zip_status_message(zerr->status), zerr->entry);
+        player_saves_error(error, error_size, "%s %s%s%s The file: %s.", lead,
+                           nk_zip_status_message(zerr->status), io ? " " : "", step, zerr->entry);
     } else {
-        player_saves_error(error, error_size, "%s %s", lead, nk_zip_status_message(zerr->status));
+        player_saves_error(error, error_size, "%s %s%s%s", lead,
+                           nk_zip_status_message(zerr->status), io ? " " : "", step);
     }
 }
 
@@ -12604,6 +12608,39 @@ NkMemstickCollisionResult player_app_bring_in(const PlayerApp *app, int game_ind
         return NK_MEMSTICK_COLLISION_LAYOUT_BLOCKED;
     if (!player_saves_recover(NULL, 0u)) return NK_MEMSTICK_COLLISION_LAYOUT_BLOCKED;
     return nk_memstick_savedata_bring_in(root, app->games[game_index].disc_id, offer);
+}
+
+void player_bring_in_problem(NkMemstickCollisionResult result, bool checking, char *out,
+                             size_t out_size) {
+    const char *step = NK_UI_STR(REMOVE_SAVES_BRING_IN_STEP_DRIVE);
+    if (!out || out_size == 0u) return;
+    switch (result) {
+    case NK_MEMSTICK_COLLISION_STICK_IN_USE:
+        snprintf(out, out_size, "%s", NK_UI_STR(REMOVE_SAVES_BRING_IN_BUSY));
+        return;
+    case NK_MEMSTICK_COLLISION_SOURCE_CHANGING:
+        step = NK_UI_STR(REMOVE_SAVES_BRING_IN_STEP_CHANGING);
+        break;
+    case NK_MEMSTICK_COLLISION_DESTINATION_CONFLICT:
+        step = NK_UI_STR(REMOVE_SAVES_BRING_IN_STEP_CONFLICT);
+        break;
+    case NK_MEMSTICK_COLLISION_JOURNAL_MISSING:
+    case NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED:
+        step = NK_UI_STR(REMOVE_SAVES_BRING_IN_STEP_RECORD);
+        break;
+    case NK_MEMSTICK_COLLISION_PATH_TOO_LONG:
+        step = NK_UI_STR(REMOVE_SAVES_BRING_IN_STEP_PATH);
+        break;
+    case NK_MEMSTICK_COLLISION_INVALID:
+        step = NK_UI_STR(REMOVE_SAVES_BRING_IN_STEP_REOPEN);
+        break;
+    default: /* a folder that could not be read or written, or a copy that did not match */
+        break;
+    }
+    snprintf(out, out_size,
+             checking ? NK_UI_STR(REMOVE_SAVES_BRING_IN_INSPECT_FAILED)
+                      : NK_UI_STR(REMOVE_SAVES_BRING_IN_FAILED),
+             step, nk_memstick_bring_in_result_code(result));
 }
 
 void player_app_save_stamp_now(char *out, size_t out_size) {
@@ -12879,8 +12916,9 @@ static PlayerSavesResult player_saves_zip_into(PlayerApp *app, const GameRecord 
     }
     if (!player_app_save_backup_folder(game, backups, sizeof(backups)) ||
         !nk_platform_mkdir_p_private(backups)) {
-        player_saves_error(error, error_size, "The backup folder %s could not be made.",
-                           backups[0] ? backups : "for this game");
+        player_saves_error(error, error_size, "The backup folder could not be made. %s%s%s",
+                           NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP), backups[0] ? " Folder: " : "",
+                           backups);
         return PLAYER_SAVES_FAILED;
     }
     snprintf(base, sizeof(base), "%s%c%s-saves-%s%s", backups, nk_platform_path_separator(),
@@ -12922,15 +12960,16 @@ static PlayerSavesResult player_saves_zip_into(PlayerApp *app, const GameRecord 
     }
     if (player_saves_publish(part, path) != 0) {
         (void)nk_remove_utf8(part);
-        player_saves_error(error, error_size, "The backup could not be saved as %s.", path);
+        player_saves_error(error, error_size, "The backup could not be saved. %s File: %s",
+                           NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP), path);
         return PLAYER_SAVES_FAILED;
     }
     /* The archive's bytes are on the disk (nk_zip_write_folder); so is its name before
        anything that trusts the backup deletes or replaces the saves. */
     if (!player_saves_sync_dir(backups)) {
         player_saves_error(error, error_size,
-                           "The backup %s was written, but could not be confirmed on the disk.",
-                           path);
+                           "The backup was written, but could not be confirmed on the disk. "
+                           "%s File: %s", NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP), path);
         player_dev_log_add(app, "saves", "backup %s: folder sync failed", path);
         return PLAYER_SAVES_FAILED;
     }
@@ -13157,7 +13196,8 @@ PlayerSavesResult player_app_back_up_saves(PlayerApp *app, int game_index, const
         }
     }
     if (!player_app_save_folder(&app->games[game_index], folder, sizeof(folder))) {
-        player_saves_error(error, error_size, "The save folder could not be found.");
+        player_saves_error(error, error_size, "The save folder could not be found. %s",
+                           NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP));
         return PLAYER_SAVES_FAILED;
     }
     return player_saves_zip(app, &app->games[game_index], folder, stamp, kind, 1u, out_path,
@@ -14929,7 +14969,8 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
     if (!player_stick_resolve(stick.paths.stick, relative, stick_relative, sizeof(stick_relative),
                               &exists, &is_dir)) {
         player_saves_error(error, error_size, "The shared Memory Stick's PSP/SAVEDATA folder could "
-                           "not be read. No save was added.");
+                           "not be read. No save was added. %s",
+                           NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP));
         goto done;
     }
     if (exists) {
@@ -14959,7 +15000,8 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
         !player_path_parent_folder(target, savedata, sizeof(savedata)) ||
         !nk_platform_mkdir_p(savedata)) {
         player_saves_error(error, error_size, "The shared Memory Stick's PSP/SAVEDATA folder could "
-                           "not be made. No save was added.");
+                           "not be made. No save was added. %s",
+                           NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP));
         goto done;
     }
     if (exists &&
@@ -14973,7 +15015,8 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
     snprintf(base, sizeof(base), "%s%c.%s-add-%s", stick.paths.saves, sep, name, stamp);
     if (!player_saves_free_path(temp, sizeof(temp), base, "", 1u, 99u) || !nk_platform_mkdir_p(temp)) {
         player_saves_error(error, error_size, "A folder for the copy could not be made in the "
-                           "saves folder. No save was added.");
+                           "saves folder. No save was added. %s",
+                           NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP));
         goto done;
     }
     memset(&copy, 0, sizeof(copy));
@@ -14997,8 +15040,8 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
             (void)nk_platform_remove_tree(temp, NULL);
             player_saves_error(error, error_size,
                                "The save \"%s\" already there could not be moved to Kept "
-                               "copies%s%s. Nothing was changed.", name, reason[0] ? ": " : "",
-                               reason);
+                               "copies%s%s. Nothing was changed. Close any program using it, then "
+                               "try again.", name, reason[0] ? ": " : "", reason);
             goto done;
         }
     }
@@ -15009,7 +15052,8 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
         if (exists && back) player_swap_finish(marker);
         if (back) (void)nk_platform_remove_tree(temp, NULL);
         player_saves_error(error, error_size,
-                           back ? "\"%s\" could not be put in place%s%s. Nothing was changed."
+                           back ? "\"%s\" could not be put in place%s%s. Nothing was changed. "
+                                  "Close any program using it, then try again."
                                 : "\"%s\" could not be put in place%s%s, and the save there "
                                   "could not be moved back: it is in %s.",
                            name, reason[0] ? ": " : "", reason, aside);
@@ -15109,7 +15153,7 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
     }
     if (!player_app_save_folder(game, folder, sizeof(folder))) {
         player_saves_error(error, error_size, "The save folder could not be found. No save was "
-                           "added.");
+                           "added. %s", NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP));
         return PLAYER_SAVES_FAILED;
     }
     if (player_path_within(picked, folder)) {
@@ -15122,8 +15166,8 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
     exists = !nk_platform_path_missing(target);
     if (exists && !replace) return PLAYER_SAVES_EXISTS;
     if (!nk_platform_mkdir_p(savedata)) {
-        player_saves_error(error, error_size, "%s could not be made. No save was added.",
-                           savedata);
+        player_saves_error(error, error_size, "The save folder could not be made. No save was "
+                           "added. %s Folder: %s", NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP), savedata);
         return PLAYER_SAVES_FAILED;
     }
     if (exists &&
@@ -15136,8 +15180,9 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
     }
     snprintf(base, sizeof(base), "%s%c.%s-add-%s", savedata, sep, name, stamp);
     if (!player_saves_free_path(temp, sizeof(temp), base, "", 1u, 99u) || !nk_platform_mkdir_p(temp)) {
-        player_saves_error(error, error_size, "A folder for the copy could not be made in %s. "
-                           "No save was added.", savedata);
+        player_saves_error(error, error_size, "A folder for the copy could not be made. No save "
+                           "was added. %s Folder: %s", NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP),
+                           savedata);
         return PLAYER_SAVES_FAILED;
     }
     memset(&copy, 0, sizeof(copy));
@@ -15158,7 +15203,8 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
             (void)nk_platform_remove_tree(temp, NULL);
             player_saves_error(error, error_size,
                                "The save \"%s\" already there could not be moved aside%s%s. "
-                               "Nothing was changed.", name, reason[0] ? ": " : "", reason);
+                               "Nothing was changed. Close any program using it, then try "
+                               "again.", name, reason[0] ? ": " : "", reason);
             return PLAYER_SAVES_FAILED;
         }
     }
@@ -15169,7 +15215,8 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
         if (exists && back) player_swap_finish(marker);
         if (back) (void)nk_platform_remove_tree(temp, NULL);
         player_saves_error(error, error_size,
-                           back ? "\"%s\" could not be put in place%s%s. Nothing was changed."
+                           back ? "\"%s\" could not be put in place%s%s. Nothing was changed. "
+                                  "Close any program using it, then try again."
                                 : "\"%s\" could not be put in place%s%s, and the save there "
                                   "could not be moved back: it is in %s.",
                            name, reason[0] ? ": " : "", reason, old);
@@ -16856,7 +16903,7 @@ bool player_app_delete_kept_homebrew(PlayerApp *app, const char *key, char *erro
     if (!nk_platform_get_app_data_dir(data_root, sizeof(data_root)) ||
         !player_psn_disc_iso_path(iso_path, sizeof(iso_path), data_root, key)) {
         if (error && error_size) {
-            snprintf(error, error_size, "Nakagawa's data folder could not be found.");
+            snprintf(error, error_size, "%s", NK_UI_STR(ERROR_DATA_FOLDER_NOT_FOUND));
         }
         return false;
     }
@@ -17024,21 +17071,25 @@ static bool player_homebrew_package_inspect(const char *pbp_path, const NkPbpInf
     }
     if (!nk_platform_get_app_data_dir(data_root, sizeof(data_root))) {
         player_psn_result(code, code_size, "IO_FAILURE", message, message_size,
-                          "Nakagawa's data folder could not be found.");
+                          "%s", NK_UI_STR(ERROR_DATA_FOLDER_NOT_FOUND));
+        return false;
+    }
+    if (strlen(pbp_path) >= sizeof(package->pbp_path)) {
+        player_psn_result(code, code_size, "IO_FAILURE", message, message_size,
+                          "%s", NK_UI_STR(ERROR_PACKAGE_PATH_LONG));
         return false;
     }
     if (!player_psn_disc_iso_path(package->iso_path, sizeof(package->iso_path), data_root,
-                                  program.key) ||
-        strlen(pbp_path) >= sizeof(package->pbp_path)) {
+                                  program.key)) {
         player_psn_result(code, code_size, "IO_FAILURE", message, message_size,
-                          "The path to Nakagawa's data folder is too long.");
+                          "%s", NK_UI_STR(ERROR_DATA_FOLDER_PATH_LONG));
         return false;
     }
     /* The folder the package is in comes with it, as the program's Memory Stick folder. */
     if (!nk_pbp_homebrew_view_root(package->iso_path, view_root, sizeof(view_root))) {
         package->iso_path[0] = '\0';
         player_psn_result(code, code_size, "IO_FAILURE", message, message_size,
-                          "The path to Nakagawa's data folder is too long.");
+                          "%s", NK_UI_STR(ERROR_DATA_FOLDER_PATH_LONG));
         return false;
     }
     if (!nk_pbp_homebrew_check_folder(pbp_path, view_root, problem, sizeof(problem)) ||
@@ -17134,14 +17185,18 @@ bool player_psn_package_inspect(const char *pbp_path, PlayerPsnPackage *package,
     }
     if (!nk_platform_get_app_data_dir(data_root, sizeof(data_root))) {
         player_psn_result(code, code_size, "IO_FAILURE", message, message_size,
-                          "Nakagawa's data folder could not be found.");
+                          "%s", NK_UI_STR(ERROR_DATA_FOLDER_NOT_FOUND));
+        return false;
+    }
+    if (strlen(pbp_path) >= sizeof(package->pbp_path)) {
+        player_psn_result(code, code_size, "IO_FAILURE", message, message_size,
+                          "%s", NK_UI_STR(ERROR_PACKAGE_PATH_LONG));
         return false;
     }
     if (!player_psn_disc_iso_path(package->iso_path, sizeof(package->iso_path), data_root,
-                                  info.disc_id) ||
-        strlen(pbp_path) >= sizeof(package->pbp_path)) {
+                                  info.disc_id)) {
         player_psn_result(code, code_size, "IO_FAILURE", message, message_size,
-                          "The path to Nakagawa's data folder is too long.");
+                          "%s", NK_UI_STR(ERROR_DATA_FOLDER_PATH_LONG));
         return false;
     }
     snprintf(package->pbp_path, sizeof(package->pbp_path), "%s", pbp_path);
@@ -17386,7 +17441,7 @@ static bool player_psn_retail_convert(const PlayerPsnPackage *package,
         if (!player_psn_source_path(sidecar, sizeof(sidecar), package->iso_path)) {
             nk_keystore_free(keys);
             player_psn_result(code, code_size, "IO_FAILURE", message, message_size,
-                              "The path to Nakagawa's data folder is too long.");
+                              "%s", NK_UI_STR(ERROR_DATA_FOLDER_PATH_LONG));
             return false;
         }
         (void)nk_remove_utf8(sidecar);
@@ -17514,7 +17569,7 @@ bool player_disc_image_inspect(const char *image_path, PlayerPsnPackage *package
     }
     if (!nk_platform_get_app_data_dir(data_root, sizeof(data_root))) {
         player_psn_result(code, code_size, "IO_FAILURE", message, message_size,
-                          "Nakagawa's data folder could not be found.");
+                          "%s", NK_UI_STR(ERROR_DATA_FOLDER_NOT_FOUND));
         return false;
     }
     if (!nk_disc_import_probe(image_path, data_root, &probe, &status)) {
@@ -17546,7 +17601,7 @@ bool player_disc_image_expand(PlayerPsnPackage *package,
     }
     if (!nk_platform_get_app_data_dir(data_root, sizeof(data_root))) {
         player_psn_result(code, code_size, "IO_FAILURE", message, message_size,
-                          "Nakagawa's data folder could not be found.");
+                          "%s", NK_UI_STR(ERROR_DATA_FOLDER_NOT_FOUND));
         return false;
     }
     /* The library as saved now: a prototype disc whose entry holds its v1 key is

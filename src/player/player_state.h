@@ -2074,6 +2074,11 @@ NkMemstickCollisionResult player_app_bring_in_offer(const PlayerApp *app, int ga
                                                     NkMemstickPlanUnit *offer);
 NkMemstickCollisionResult player_app_bring_in(const PlayerApp *app, int game_index,
                                               const NkMemstickPlanUnit *offer);
+/* What the Saves page says when looking for an older save (`checking`) or bringing it in ended
+ * with `result`: what to do next, then the code docs/FAILURE_CODES.md explains, as the page has
+ * no Copy details (#4886). */
+void player_bring_in_problem(NkMemstickCollisionResult result, bool checking, char *out,
+                             size_t out_size);
 /* The Bring In question and its note for `offer`, with the date each copy was saved (#4585):
  * the copy in the game's old folder is the one the older Nakagawa saved, and the note says
  * which copy is the later one and which stays active. A date that cannot be read leaves the

@@ -378,7 +378,7 @@ struct PlayerUiNk {
        and not each frame, since they read the saves. */
     char saves_bring_in_question[NK_MAX_PATH + 160];
     char saves_bring_in_note[320];
-    char saves_bring_in_problem[160];
+    char saves_bring_in_problem[256];
     char saves_status[NK_MAX_PATH + 200];
     PlayerUiNoteKind saves_status_kind;
     /* Cheats (#2639): the title the panel is for, its list (cheat_db.h), the page shown and
@@ -3230,9 +3230,8 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
                                   sizeof(player->saves_bring_in_note));
     if (offer != NK_MEMSTICK_COLLISION_COPIED && offer != NK_MEMSTICK_COLLISION_LAYOUT_BLOCKED &&
         offer != NK_MEMSTICK_COLLISION_INVALID) {
-        (void)snprintf(player->saves_bring_in_problem, sizeof(player->saves_bring_in_problem),
-                       NK_UI_STR(REMOVE_SAVES_BRING_IN_INSPECT_FAILED),
-                       nk_memstick_bring_in_result_code(offer));
+        player_bring_in_problem(offer, true, player->saves_bring_in_problem,
+                                sizeof(player->saves_bring_in_problem));
     }
     player->saves_list_count = player_app_list_save_backups(
         app, index, player->saves_list, PLAYER_UI_SAVES_LIST_CAP, &player->saves_total);
@@ -3679,11 +3678,8 @@ static void player_ui_saves_bring_in(PlayerUiNk *player, PlayerApp *app, int ind
         else
             (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_BRING_IN_DONE), selected.name);
         player_ui_saves_status(player, PLAYER_UI_NOTE_DONE, text);
-    } else if (result == NK_MEMSTICK_COLLISION_STICK_IN_USE) {
-        player_ui_saves_status(player, PLAYER_UI_NOTE_WARNING, NK_UI_STR(REMOVE_SAVES_BRING_IN_BUSY));
     } else {
-        (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_BRING_IN_FAILED),
-                       nk_memstick_bring_in_result_code(result));
+        player_bring_in_problem(result, false, text, sizeof(text));
         player_ui_saves_status(player, PLAYER_UI_NOTE_WARNING, text);
     }
     fprintf(stderr, "SAVES_BRING_IN %s: %s\n", nk_memstick_bring_in_result_code(result),
