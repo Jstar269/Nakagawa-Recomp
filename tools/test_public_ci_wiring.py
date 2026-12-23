@@ -5821,7 +5821,8 @@ class CmakePinTests(unittest.TestCase):
     def pin(self, key: str) -> str:
         found = re.findall(rf'(?m)^ +{key}: "?([^"\n]*)"?$', _workflow_text("ci.yml"))
         self.assertEqual(len(found), 1, f"{key} must be set once, for every job")
-        return found[0]
+        value: str = found[0]
+        return value
 
     def run_helper(self, *, sha256: str | None = None, reports: str | None = None,
                    ) -> tuple[subprocess.CompletedProcess[str], str, str]:
