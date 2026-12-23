@@ -7250,7 +7250,9 @@ static int coherence_run_lines(void) {
  *                   left corner it is turned by 90 degrees (#5668, pspautotests gpu/textures/rotate.expected);
  *   long-lines      lines that start or end far off the screen reach their ends on it (#5674, measured);
  *   box-then-draw   a sprite after a BOUNDINGBOX, with the vertex address set once, is drawn from the
- *                   vertices after the box's (#5690, pspautotests gpu/bounding/vertexaddr.expected). */
+ *                   vertices after the box's (#5690, pspautotests gpu/bounding/vertexaddr.expected);
+ *   prim-continue   40x40 squares whose first corner is one PRIM and whose others are a PRIM of type 7
+ *                   (#5672, pspautotests gpu/primitives/continue). */
 #define PRI_VERTS 0x08060000u
 #define PRI_VT (3u | (7u << 2) | (3u << 7))      /* float texcoord, 8888 colour, float position: CtpTexVtx */
 #define PRI_SPAN(n) ((uint32_t)(n) * (uint32_t)sizeof(CtpTexVtx))
@@ -7364,11 +7366,36 @@ static int pri_scene_box_then_draw(PriList *p, PriMark *m) {
     return 3;
 }
 
+static int pri_scene_prim_continue(PriList *p, PriMark *m) {
+    /* A pixel of each square the recording shows lit and one it shows black (none where it is full). */
+    static const struct { int on[2], off[2]; } marks[7] = {
+        { { 0, 0 }, { 39, 0 } }, { { 39, 0 }, { 39, 20 } }, { { 20, 0 }, { 0, 20 } }, { { 20, 20 }, { 10, 30 } },
+        { { 10, 30 }, { 0, 20 } }, { { 0, 20 }, { -1, 0 } }, { { 10, 30 }, { -1, 0 } },
+    };
+    static const float corner[4][2] = { { 0, 0 }, { 40, 0 }, { 40, 40 }, { 0, 40 } };
+    int n = 0;
+    for (uint32_t type = 0; type < 7u; type++) {
+        const uint32_t at = p->vaddr, count = type == 6u ? 2u : 4u;
+        const int x = 10 + 50 * (int)type, y = 10;
+        for (uint32_t i = 0; i < count; i++) {
+            const float *c = corner[type == 6u ? 2u * i : i];
+            pri_vtx(p, 0xFF00FFFFu, 0.0f, 0.0f, (float)x + c[0], (float)y + c[1]);
+        }
+        pri_prim(p, type, 1u, at);
+        if (type & 1u) stp_emit(&p->l, 0x04, (7u << 16) | (count - 1u));   /* VADDR goes on by itself */
+        else pri_prim(p, 7u, count - 1u, at + PRI_SPAN(1));
+        m[n++] = (PriMark){ x + marks[type].on[0], y + marks[type].on[1], 0x00FFFFu };
+        m[n++] = (PriMark){ x + marks[type].off[0], y + marks[type].off[1], PRI_BG };
+    }
+    return n;
+}
+
 static int coherence_run_primitives(void) {
     static const struct { const char *name; int (*build)(PriList *p, PriMark *m); } scenes[] = {
         { "sprite-corners", pri_scene_sprite_corners },
         { "long-lines", pri_scene_long_lines },
         { "box-then-draw", pri_scene_box_then_draw },
+        { "prim-continue", pri_scene_prim_continue },
     };
     const uint32_t base = 0x04000000u | 0x00140000u, bytes = FB_W * FB_H * 4u;
     uint8_t *out[2] = { (uint8_t *)malloc(bytes), (uint8_t *)malloc(bytes) };   /* ge.c's, the GPU's */

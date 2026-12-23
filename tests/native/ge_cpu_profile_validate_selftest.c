@@ -332,7 +332,7 @@ static void build_lists(void) {
     prim(4, 5, tris);
     W(0x17, 0);
     W(0x12, VT_TRANSFORM);
-    prim(7, 3, tris);                                    /* reserved type: no primitives */
+    prim(7, 3, tris);                                    /* goes on with the indexed strip */
     prim(3, 0, tris);
     prim(4, 2, strip);                                   /* strip too short for a triangle */
     W(0x01, patch);
@@ -344,6 +344,7 @@ static void build_lists(void) {
     W(0x37, 2);                                          /* PATCHPRIMITIVE points */
     W(0x06, 0x0404);                                     /* SPLINE 4x4 */
     W(0x12, VT_THROUGH);
+    prim(7, 1, t_points);                                /* a transform strip cannot go on here: no primitives */
     prim(0, 3, t_points);
     prim(1, 5, t_lines);
     prim(2, 4, t_line_strip);
@@ -351,7 +352,7 @@ static void build_lists(void) {
     prim(4, 6, t_strip);
     prim(5, 5, t_fan);
     prim(6, 5, t_sprites);
-    prim(7, 2, t_points);
+    prim(7, 2, t_points);                                /* goes on with the odd sprite corner */
     W(0x12, VT_THROUGH | VT_INDEX16);
     W(0x02, INDICES + 16u);
     prim(4, 4, t_strip);
@@ -2728,6 +2729,142 @@ static void test_ge_long_lines(void) {
     s_aal_transform = 0;
 }
 
+/* The current list's vertices from `at` as PRIMs: `n` of them, the first command with `first` and each
+ * later one, of type 7, with up to `step`. VADDR is set once, or for every command with `resend`. */
+static void prim_split(uint32_t type, uint32_t at, uint32_t n, uint32_t first, uint32_t step, int resend) {
+    W(0x01, at & 0x00FFFFFFu);
+    W(0x04, (type << 16) | first);
+    for (uint32_t done = first; done < n;) {
+        const uint32_t k = n - done < step ? n - done : step;
+        if (resend) W(0x01, (at + done * 24u) & 0x00FFFFFFu);
+        W(0x04, (7u << 16) | k);
+        done += k;
+    }
+}
+
+/* #5672: a PRIM of type 7 that has nothing it can go on with draws nothing, and still uses up its
+ * vertices: before any PRIM of the run (so this runs first), and when the open primitive is of the
+ * other mode. */
+static void test_ge_prim_continue_nothing(int first) {
+    const char *name = first ? "prim_continue[no-primitive]" : "prim_continue[other-mode]";
+    s_aal_transform = 0;
+    aal_fill(aal_black, 272);
+    aal_begin(0);
+    const uint32_t at = s_wide_vc;
+    for (int i = 0; i < 4; i++) aal_vtx(0xFFFFFFFFu, 0.0f, 0.0f, 100.0f + 40.0f * (float)(i & 1), 50.0f + 40.0f * (float)(i >> 1));
+    W(0x01, at & 0x00FFFFFFu);
+    uint32_t used = 4u;
+    if (!first) {
+        W(0x04, (4u << 16) | 1u);
+        W(0x12, AAL_VT);
+        used = 5u;
+    }
+    W(0x04, (7u << 16) | 4u);
+    aal_end(name);
+    int lit = 0;
+    for (int y = 0; y < 272; y++)
+        for (int x = 0; x < 512; x++) lit += aal_px(x, y) != 0u;
+    expect(lit == 0, name, "a type 7 with nothing to go on with drew something");
+    expect(ge_state_ptr()->vaddr == at + used * 24u, name, "its vertices were not used up");
+}
+
+/* #5672: a PRIM of type 7 goes on with the primitive before it. First the draws of a PSP recording
+ * (pspautotests gpu/primitives/continue): the corners of a 40x40 square, one in the first command and the
+ * rest in the second. `lit` is how many pixels the recording shows, and `on` and `off` a pixel of the
+ * square it shows lit and one it shows black. Then every type cut into commands in several ways, through
+ * and transform mode, with and without indices, each kind of triangle culled both ways: the picture must
+ * be the one PRIM's. */
+static void test_ge_prim_continue(void) {
+    static const struct { const char *name; uint32_t type, n; int resend, lit, on[2], off[2]; } cases[] = {
+        {"points", 0u, 4u, 1, 4, {0, 0}, {39, 0}},
+        {"lines", 1u, 4u, 1, 80, {39, 0}, {39, 20}},
+        {"line-strip", 2u, 4u, 1, 120, {20, 0}, {0, 20}},
+        {"triangles", 3u, 4u, 1, 820, {20, 20}, {10, 30}},
+        {"strip", 4u, 4u, 1, 1220, {10, 30}, {0, 20}},
+        {"fan", 5u, 4u, 1, 1600, {0, 20}, {-1, 0}},
+        {"sprite", 6u, 2u, 1, 1600, {10, 30}, {-1, 0}},
+        {"fan-one-address", 5u, 4u, 0, 1600, {0, 20}, {-1, 0}},
+    };
+    static const float corner[4][2] = { {0.0f, 0.0f}, {40.0f, 0.0f}, {40.0f, 40.0f}, {0.0f, 40.0f} };
+    char name[96];
+    for (int transform = 0; transform < 2; transform++) {
+        s_aal_transform = transform;
+        for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+            snprintf(name, sizeof name, "prim_continue[%s-%s]", cases[k].name, transform ? "transform" : "through");
+            aal_fill(aal_black, 272);
+            aal_begin(0);
+            const uint32_t at = s_wide_vc;
+            for (uint32_t i = 0; i < cases[k].n; i++) {
+                const float *c = corner[cases[k].type == 6u ? 2u * i : i];
+                aal_vtx(0xFFFFFFFFu, 0.0f, 0.0f, 100.0f + c[0], 50.0f + c[1]);
+            }
+            prim_split(cases[k].type, at, cases[k].n, 1u, 3u, cases[k].resend);
+            aal_end(name);
+            int lit = 0;
+            for (int y = 0; y < 272; y++)
+                for (int x = 0; x < 512; x++) lit += aal_px(x, y) != 0u;
+            if (lit != cases[k].lit || !aal_px(100 + cases[k].on[0], 50 + cases[k].on[1]) ||
+                aal_px(100 + cases[k].off[0], 50 + cases[k].off[1])) {
+                fprintf(stderr, "%s: %d pixels, recorded %d\n", name, lit, cases[k].lit);
+                expect(0, name, "the continued primitive is not the recorded one");
+            }
+        }
+
+        static uint32_t whole[96][160];
+        static const uint32_t cuts[][2] = { {1u, 1u}, {2u, 1u}, {3u, 2u}, {4u, 3u}, {5u, 9u}, {0u, 4u} };
+        for (uint32_t type = 0; type < 7u; type++)
+            for (uint32_t cull = 0; cull < 3u; cull++)              /* off, and each front face */
+                for (int indexed = 0; indexed < 2; indexed++) {
+                    unsigned drawn = 0;
+                    for (size_t cut = 0; cut < 1u + sizeof cuts / sizeof cuts[0]; cut++) {
+                        snprintf(name, sizeof name, "prim_continue[type-%u-cull-%u-%s-%s-cut-%u]", type, cull,
+                                 indexed ? "indexed" : "plain", transform ? "transform" : "through", (unsigned)cut);
+                        aal_fill(aal_black, 272);
+                        aal_begin(0);
+                        W(0x1D, cull ? 1u : 0u);
+                        W(0x9B, cull == 2u ? 1u : 0u);
+                        const uint32_t at = s_wide_vc;
+                        for (uint32_t i = 0; i < 12u; i++) {        /* a zigzag, or a turn around the hub */
+                            const float a = 0.5f * (float)i;
+                            const float x = type == 5u && i ? 70.0f + 40.0f * cosf(a) : 10.0f + 10.0f * (float)i;
+                            const float y = type == 5u && i ? 45.0f + 40.0f * sinf(a) : i & 1u ? 80.0f : 10.0f + 2.0f * (float)i;
+                            aal_vtx(0xFF000000u | (i * 20u) << 8 | (255u - i * 20u), 0.0f, 0.0f, x, y);
+                            const uint8_t index = (uint8_t)i;
+                            memcpy(SR_HOST(AAL_NARROW + i), &index, 1);
+                        }
+                        if (indexed) {
+                            W(0x12, (AAL_VT | (1u << 11)) | (transform ? 0u : 1u << 23));
+                            W(0x02, AAL_NARROW & 0x00FFFFFFu);
+                            W(0x10, (AAL_NARROW >> 8) & 0x0F0000u);
+                            W(0x02, AAL_NARROW & 0x00FFFFFFu);
+                            W(0x10, 0x080000u);
+                        }
+                        const uint32_t n = 12u;
+                        /* An indexed command moves IADDR alone, so VADDR is set once. */
+                        if (cut == 0) prim_split(type, at, n, n, 1u, 0);
+                        else prim_split(type, at, n, cuts[cut - 1][0], cuts[cut - 1][1], 0);
+                        aal_end(name);
+                        for (int y = 0; y < 96; y++)
+                            for (int x = 0; x < 160; x++) {
+                                if (cut == 0) {
+                                    whole[y][x] = aal_px(x, y);
+                                    drawn += whole[y][x] != 0u;
+                                } else if (aal_px(x, y) != whole[y][x]) {
+                                    fprintf(stderr, "%s: pixel (%d,%d) reads %06x, in one PRIM %06x\n", name, x, y,
+                                            aal_px(x, y), whole[y][x]);
+                                    expect(0, name, "a primitive cut into commands is not the one PRIM's");
+                                    y = 96;
+                                    break;
+                                }
+                            }
+                    }
+                    /* A zigzag strip faces one way, so one of the culled pictures may be empty. */
+                    if (!cull) expect(drawn >= 6u, name, "vacuous: the PRIM draws nothing");
+                }
+    }
+    s_aal_transform = 0;
+}
+
 /* #5668: which way a sprite's texture lies, by the corners its two vertices name. Texels 1 to 4 are a
  * 2x2 picture, row by row; each row below is one 2x2 sprite from its first vertex, texel (0, 0), to its
  * second, texel (2, 2), as a PSP drew it (pspautotests gpu/textures/rotate.expected, the same in through
@@ -3204,8 +3341,10 @@ static void expect_full_coverage(const char *scenario, const GeCpuProfileStats *
            scenario, "rejects and a skipped sprite-corner decode");
     /* The vertex cache serves the scene's repeated triangle vertices: the fan's shared first
      * vertex and the indexed strip's repeated index 0, plus, without the strip cache, every
-     * strip vertex after the first triangle (see build_lists). */
-    expect(s->primitive_profile_vertex_cache_hits == (!vertex_cache ? 0u : strip_cache ? 5u : 15u),
+     * strip vertex after the first triangle (see build_lists). Of the strip a type 7 goes on with,
+     * those are the 3 repeats among the command's own 3 vertices: the 2 kept from the command before
+     * do not go through the cache. */
+    expect(s->primitive_profile_vertex_cache_hits == (!vertex_cache ? 0u : strip_cache ? 5u : 18u),
            scenario, "vertex cache hits are the scene's repeated triangle vertices");
     expect(strip_cache ? (s->primitive_profile_strip_cache_commands > 0 &&
                           s->strip_vertices_reused > 0 &&
@@ -6355,6 +6494,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     g_mem = arena + 0x08000000u;
+    test_ge_prim_continue_nothing(1);
     test_vram_mirror_cpu_stores();
     test_ge_zbuf_span_bounds_cache();
     test_ge_texture_mip_levels();
@@ -6367,6 +6507,8 @@ int main(int argc, char **argv) {
     test_ge_wide_raster_timing();
     test_ge_raster_stride_bounds();
     test_ge_sprite_corner_orders();
+    test_ge_prim_continue();
+    test_ge_prim_continue_nothing(0);
     test_ge_long_lines();
     test_ge_aa_lines();
     build_lists();
