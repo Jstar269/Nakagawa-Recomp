@@ -1012,6 +1012,8 @@ part's value is the title's own, else the graphics preset's where it sets the pa
 Low and High off), else the library's. Crisp text (`text`) and full 32-bit colour (`twin`, section 10.11) are
 resolved the same way: every preset turns crisp text on, and Ultra turns full 32-bit colour on while the other
 presets leave it to the library.
+Low latency (`"latency"`, section 10.25) travels the same way, as `SR_LOW_LATENCY`: `on` for an Enhanced or Ace run
+with the part on, `off` otherwise and always `off` for Authentic. No preset sets it.
 The launcher also exports `SR_MOVIE_UPSCALE=off` for an Authentic session; an Enhanced or Ace session
 keeps the inherited value, as the movie upscaler has no setting.
 
@@ -1407,7 +1409,7 @@ that builds one clip-space matrix per camera and tests object bounds against it.
     "wide": "off", "smooth": "off", "sas": "off", "tess": "off", "cull": "off",
     "upscale": "off", "stick": "off", "load": "off", "twin": "off", "ssaa": "off",
     "mips": "off", "texpack": "off", "pad": "off", "shadow": "off", "peak": "off",
-    "texscale": "off", "smart2d": "off", "depth": "off"
+    "texscale": "off", "smart2d": "off", "depth": "off", "latency": "off"
   },
   "title_play": {
     "ULUS10000": {"mode": "ace", "af": "8", "texpack": "on"},
@@ -2951,6 +2953,39 @@ or off: it is a host-window fact, and it changes no guest byte, no capture and n
   scales, alone and beside Ace Mode's chips, and draws it on a Vulkan device, where every pixel outside the chip
   stays the frame's. `gpu-capture-selftest` presents through a UI pass that paints the whole swapchain image and
   checks that the capture is the guest's frame, byte for byte the capture of a present without the pass.
+
+### 10.25. Low Latency
+
+The Enhanced part "Low latency" (`"latency"`, off for a new library and left alone by every preset) takes away frames
+that stay queued for the display ([#2299](https://github.com/Jstar269/Nakagawa-Recomp/issues/2299)). It reaches the
+runtime as `SR_LOW_LATENCY=on`, which acts only in a run whose `SR_ACE` line is on, so an Authentic run never skips a
+frame for it.
+
+- **What it removes.** The scheduler paces the guest and a game-frame present never waits for the display. With VSync
+  on, one late moment (a hitch, a window move) can leave one or more finished frames waiting for the display, and a
+  display that runs at the game's rate never catches up: every later frame is shown that much later. With VSync off
+  nothing queues, and the part does nothing.
+- **How.** Each game frame carries a present id (`VK_KHR_present_id`), and before a present the presenter asks, without
+  waiting, which ids have been shown (`VK_KHR_present_wait`). A count of waiting frames that never falls below n over
+  60 presents, and was at least n in the 60 before, is a standing delay of n frames: one present is then skipped, as a
+  present to a busy display already is. If the count does not fall after a skip, the delay is the compositor's own,
+  and it is left alone until the swapchain is rebuilt (`sdl3vk_queue_drain_step`).
+- **What it never changes.** The guest's clock, its input sampling, guest memory, captures and the picture drawn. A
+  present that may wait for the display (a capture, a deterministic-clock or turbo run) is never skipped. A recording
+  repeats the previous picture at a skipped frame, as it does for a busy display.
+- **Without the extensions.** The path is chosen by what the device lists and supports, both extensions and both
+  features (`sdl3vk_pick_latency_path`). Without them frames are shown as before, one log line names what is missing,
+  and `BOOT_EVENT phase=display_option option=low_latency state=unavailable` makes the part's row say that it has no
+  effect here, until a later session reports `state=on`.
+- **Measuring.** `SR_LOW_LATENCY=measure` counts the waiting frames and skips none, in any play mode: the "before"
+  figure. The performance HUD's Queue row and a line at shutdown give the mean.
+- **Limits.** Known by simulation only (`gpu-capture-selftest`): a display at 59 Hz or slower refills the queue as
+  fast as it is drained, so nothing is gained there. The latency on a real display has not been measured. NVIDIA
+  Reflex (`VK_NV_low_latency2`) and AMD Anti-Lag (`VK_AMD_anti_lag`) are not used: both delay the start of a frame,
+  which here is the guest's VBLANK clock.
+- **Tests.** `gpu-capture-selftest` checks the choice over fake extension lists, the skip rule against simulated
+  displays, and the real present path with a stand-in for the driver's answer; `test_player_state` and
+  `test_launch_resolution` check the setting, the row's sentence and the exported value.
 
 ## 11. Guest-Visible Items
 

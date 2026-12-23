@@ -1483,6 +1483,7 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
             row->sentence = player_ssaa_sentence(own >= 0 ? own : library,
                                                  player_settings_enhanced_render_scale(settings));
         }
+        if (player_display_part_sentence(app, p)) row->sentence = player_display_part_sentence(app, p);
         if (model->enhanced_on) {
             const char *unavailable =
                 player_enhanced_part_unavailable_label(p, row->on, smooth_on);

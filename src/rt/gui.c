@@ -2303,6 +2303,15 @@ static void gui_upscale_init(void) {
                 s_movie.anime4k ? "Anime4K CNN x2 + FSR 1" : "FSR 1");
 }
 
+/* Tells the player which optional display parts this display and driver can do, so the part's row
+ * can say when it has no effect (nk_shared_helpers.h). Nothing is said of a part not asked for. */
+static void gui_report_display_options(void) {
+    const Sdl3VkLatencyPath latency = sdl3vk_latency_path();
+    if (latency != SDL3VK_LATENCY_NONE)
+        sr_gui_boot_event("%s", nk_display_option_event(NK_DISPLAY_OPTION_LOW_LATENCY,
+                                                        latency == SDL3VK_LATENCY_PRESENT_WAIT));
+}
+
 static void gui_movie_release(MovieUpscale *m, const char *what) {
     if (m->presents)
         fprintf(stderr, "sdl3vk: the movie upscaler made %llu %spresents, %llu through Anime4K, %llu of "
@@ -2582,6 +2591,7 @@ void gui_init(const char *title) {
                 gui_wide_init();   /* after smooth motion, which it steps aside for */
                 gui_upscale_init();
 #endif
+                gui_report_display_options();
                 sync_sdl_input();
                 /* Phase 1 GPU rasterizer (opt-in): captures GE triangles/sprites and
                  * renders them on the GPU, writing results back to guest VRAM. */

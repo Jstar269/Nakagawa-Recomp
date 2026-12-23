@@ -307,6 +307,12 @@ UNDEFINED-layout image and published a PPM under a `.png` name. It is gone. In i
   `SR_NOVBPACE=1`), which has no real-time clock to protect and keeps every frame. `fbcap-selftest` covers the presenter-neutral service itself
   without a GPU.
 
+- Low latency (`SR_LOW_LATENCY`, #2299): where a game-frame present may be left out, it is also left out
+  when frames stay queued for a FIFO display. `latency_skip_present` counts the presents not yet shown
+  (`vkWaitForPresentKHR` with timeout 0) and `sdl3vk_queue_drain_step` decides; a skipped present returns
+  `SDL3VK_PRESENT_DISPLAY_BUSY` like the ones above. The device gets `VK_KHR_present_id` and
+  `VK_KHR_present_wait` only in a run that asks.
+
 ## Widescreen Fill wings (#1881)
 
 Off by default; the contract is `docs/ENHANCEMENT_CONTRACT.md` section 10.8. ge.c decides which

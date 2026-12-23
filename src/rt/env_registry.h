@@ -185,6 +185,7 @@
     X("SR_LOADSTATE", "path", "unset (no state is loaded)", "cheats.c,replay_checkpoint.c", "Loads a save state (#2146): the run replays it, checks the guest state at its frame, prints a LOADSTATE_ verdict and goes live; needs SR_DETERMINISTIC_CLOCK=1.") \
     X("SR_LOCAL_PLAY_HOST", "string", "unset (not hosting)", "hle_network.c", "Local play: address/prefix this game hosts on (the address in SR_ADHOC_SERVER); empty: nothing listens.") \
     X("SR_LOOSE_CONTENT_ROOTS", "list", "unset (no loose content roots)", "hle_thread_selftest.c", "Serialized list of extra loose-content root directories bound alongside the primary root.") \
+    X("SR_LOW_LATENCY", "string", "off", "gpu_sdl3vk/sdl3vk.c", "Low latency: on skips a frame when frames stay queued for a VSync display (Enhanced and Ace only, VK_KHR_present_wait); measure only counts them; off.") \
     X("SR_MASTER_VOLUME", "number", "100", "audio_sdl3.c", "Master audio volume as a percentage, converted to a gain by the audio backend.") \
     X("SR_MEMSTICK", "path", "memstick", "hle_thread_selftest.c,vfs_path.h", "Host directory that serves as the guest ms0: memory stick root.") \
     X("SR_MISS_SEEDS", "path", "unset (no file written)", "perf.c", "File to which the run's distinct dispatch-miss targets are written at exit, one guest address per line, for tools/miss_seeds.py.") \

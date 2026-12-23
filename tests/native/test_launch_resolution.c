@@ -316,6 +316,7 @@ static int write_launch_environment_probe(void) {
     const char *present_scaling = getenv("SR_PRESENT_SCALING");
     const char *present_upscale = getenv("SR_PRESENT_UPSCALE");
     const char *movie_upscale = getenv("SR_MOVIE_UPSCALE");
+    const char *low_latency = getenv("SR_LOW_LATENCY");
     const char *fullscreen = getenv("SR_FULLSCREEN");
     const char *launcher_display = getenv("SR_LAUNCHER_DISPLAY_BOUNDS");
     const char *volume = getenv("SR_MASTER_VOLUME");
@@ -362,6 +363,7 @@ static int write_launch_environment_probe(void) {
                      "SR_PRESENT_SCALING=%s\n"
                      "SR_PRESENT_UPSCALE=%s\n"
                      "SR_MOVIE_UPSCALE=%s\n"
+                     "SR_LOW_LATENCY=%s\n"
                      "SR_FULLSCREEN=%s\n"
                      "SR_LAUNCHER_DISPLAY_BOUNDS=%s\n"
                      "SR_MASTER_VOLUME=%s\n"
@@ -404,6 +406,7 @@ static int write_launch_environment_probe(void) {
                      present_scaling ? present_scaling : "<unset>",
                      present_upscale ? present_upscale : "<unset>",
                      movie_upscale ? movie_upscale : "<unset>",
+                     low_latency ? low_latency : "<unset>",
                      fullscreen ? fullscreen : "<unset>",
                      launcher_display ? launcher_display : "<unset>",
                      volume ? volume : "<unset>",
@@ -652,6 +655,10 @@ static void test_no_iso_child_environment(const char *test_executable,
     bool had_movie;
     char *old_movie = capture_environment_value("SR_MOVIE_UPSCALE", &had_movie);
     set_environment_value("SR_MOVIE_UPSCALE", "anime4k");
+    /* Nor an inherited low latency (#2299): authentic runs it off. */
+    bool had_latency;
+    char *old_latency = capture_environment_value("SR_LOW_LATENCY", &had_latency);
+    set_environment_value("SR_LOW_LATENCY", "on");
     bool had_ace;
     char *old_ace = capture_environment_value("SR_ACE", &had_ace);
     set_environment_value("SR_ACE", "v1;af=16;text=on;readout=on;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off");
@@ -769,11 +776,13 @@ static void test_no_iso_child_environment(const char *test_executable,
        hand the runtime a muted or zeroed volume (#settings). */
     assert(session.config.master_volume == 100);
     assert(session.config.present_upscale == NK_PRESENT_UPSCALE_OFF);
+    assert(!session.config.low_latency);
     /* Apply settings the way the player does (apply_settings_to_session)
        before spawning, so every setting reaches the child environment. */
     session.config.resolution_scale = 2;
     session.config.present_scaling = NK_PRESENT_SCALING_INTEGER;
     session.config.present_upscale = NK_PRESENT_UPSCALE_FSR1;  /* the setting; authentic still exports off */
+    session.config.low_latency = true;                         /* the same */
     session.config.fps_cap = 30;
     session.config.vsync = false;
     session.config.fullscreen = true;
@@ -866,6 +875,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     assert(session.config.present_upscale == NK_PRESENT_UPSCALE_FSR1);
     assert(strstr(observed, "SR_PRESENT_UPSCALE=off\n") != NULL);
     assert(strstr(observed, "SR_MOVIE_UPSCALE=off\n") != NULL);
+    assert(session.config.low_latency && strstr(observed, "SR_LOW_LATENCY=off\n") != NULL);
     assert(strstr(observed, "SR_FULLSCREEN=1\n") != NULL);
     assert(strstr(observed, "SR_MASTER_VOLUME=55\n") != NULL);
     /* The launcher's display reaches the child, windowed or fullscreen, and the
@@ -1172,6 +1182,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     /* An enhanced session follows the setting, and keeps the inherited movie upscaler. */
     assert(strstr(observed, "SR_PRESENT_UPSCALE=fsr1\n") != NULL);
     assert(strstr(observed, "SR_MOVIE_UPSCALE=anime4k\n") != NULL);
+    assert(strstr(observed, "SR_LOW_LATENCY=on\n") != NULL);
     {
         char expected_report[1200];
         snprintf(expected_report, sizeof(expected_report), "SR_ACE_REPORT=%s\n",
@@ -1265,6 +1276,7 @@ static void test_no_iso_child_environment(const char *test_executable,
         assert(strstr(observed, only == 0 ? "SR_ACE=off\n"
                                           : "SR_ACE=v1;af=8;text=on;readout=off;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off\n") != NULL);
         assert(strstr(observed, "SR_PRESENT_UPSCALE=fsr1\n") != NULL);
+        assert(strstr(observed, "SR_LOW_LATENCY=on\n") != NULL);
         assert(strstr(observed, only == 0 ? "SR_CHEATS=1\n" : "SR_CHEATS=0\n") != NULL);
         assert(strstr(observed, only == 0 ? "SR_CHEATS_FILE=named-cheats.ini\n" : "SR_CHEATS_FILE=\n") != NULL);
         assert(strstr(observed, "poisoned-parent-cheats") == NULL);
@@ -1865,6 +1877,8 @@ static void test_no_iso_child_environment(const char *test_executable,
     free(old_smart_2d);
     restore_environment_value("SR_PRESENT_UPSCALE", old_upscale, had_upscale);
     free(old_upscale);
+    restore_environment_value("SR_LOW_LATENCY", old_latency, had_latency);
+    free(old_latency);
     restore_environment_value("SR_MOVIE_UPSCALE", old_movie, had_movie);
     free(old_movie);
     restore_environment_value("SR_ACE_REPORT", old_ace_report, had_ace_report);

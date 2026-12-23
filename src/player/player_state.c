@@ -1617,6 +1617,10 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     {"wideshape", "Picture shape",
      "Sets how wide the extra view gets. Adaptive follows your window.",
      4, k_part_wideshape_values, k_part_wideshape_labels, k_part_wideshape_words, ACE_WIDE_SHAPE_ADAPTIVE, false},
+    /* Host presentation only (contract 10.25, #2299): it chooses which presented frames the window
+       skips, never what the game does. Off by default and in every preset. */
+    {"latency", "Low latency", NK_UI_STR(ADAPTER_LATENCY_DESCRIPTION),
+     2, k_part_switch_values, k_part_switch_labels, k_part_switch_words, 0, false},
 };
 
 const PlayerEnhancedPartInfo *player_enhanced_part(int part) {
@@ -3094,7 +3098,7 @@ void player_app_cycle_present_scaling(PlayerApp *app, int direction) {
    the weakest GPUs (Medium's and Handheld's frame passes it too on 1440p and 4K); High
    turns it off as Ultra without it, the plain 4x picture. Full 32-bit colour (the host twin,
    section 10.11, #2280) is on in Ultra and left to the library in every other preset. No row
-   sets frame pacing, Smooth motion, Widescreen, texture filtering, sound, the readout, the
+   sets frame pacing, Low latency, Smooth motion, Widescreen, texture filtering, sound, the readout, the
    badge, Finer patches (which changes GE timing, section 11.3.7), Short loads (which changes
    guest timing, section 11.3.10), a texture pack (the title's own, 11.3.4), Soft shadows
    (the title's own declared shadows, 11.3.13), Texture scaling or the Smart 2D filter (both
@@ -3108,7 +3112,7 @@ void player_app_cycle_present_scaling(PlayerApp *app, int direction) {
     X(SAS, -1) X(TESS, -1) X(CULL, -1) X(UPSCALE, (upscale)) X(STICK, -1) X(LOAD, -1)    \
     X(TWIN, (twin)) X(SSAA, -1) X(MIPS, -1) X(TEXPACK, -1)                                \
     X(PAD, -1) X(SHADOW, -1) X(PEAK, -1) X(TEXSCALE, -1) X(SMART2D, -1) X(DEPTH, -1)      \
-    X(WIDE_SHAPE, -1)
+    X(WIDE_SHAPE, -1) X(LATENCY, -1)
 #define PRESET_PART_SET(part, value) [PLAYER_PART_##part] = value,
 #define PRESET_PART_ONE(part, value) + 1
 #define PRESET_PARTS(text, upscale, twin) {PRESET_PART_LIST(PRESET_PART_SET, text, upscale, twin)}
@@ -4182,6 +4186,13 @@ const char *player_ssaa_sentence(int value, int render_scale) {
     return k_enhanced_parts[PLAYER_PART_SSAA].sentence;
 }
 
+const char *player_display_part_sentence(const PlayerApp *app, int part) {
+    if (part != PLAYER_PART_LATENCY) return NULL;
+    if (app && app->display_option[NK_DISPLAY_OPTION_LOW_LATENCY] < 0)
+        return NK_UI_STR(ADAPTER_LATENCY_UNAVAILABLE);
+    return k_enhanced_parts[part].sentence;
+}
+
 void player_play_resolve(const PlayerSettings *settings, const char *disc_id,
                          PlayerPlayResolved *out) {
     if (!out) return;
@@ -4277,6 +4288,8 @@ bool player_play_launch_line(const PlayerPlayResolved *play, char *out, size_t c
             p == PLAYER_PART_DEPTH || p == PLAYER_PART_SSAA || p == PLAYER_PART_TEXPACK ||
             p == PLAYER_PART_SHADOW || p == PLAYER_PART_TEXSCALE || p == PLAYER_PART_SMART2D ||
             p == PLAYER_PART_WIDE_SHAPE || p == PLAYER_PART_CULL) continue;
+        /* Low latency travels as SR_LOW_LATENCY, as the upscaler does as its own variable. */
+        if (p == PLAYER_PART_LATENCY) continue;
         /* Unclipped sound comes after ssaa, before texpack, below. */
         if (p == PLAYER_PART_PEAK) continue;
         /* A missing mips is off (contract 11.3.8): the key is written only when the part is on,
@@ -4395,6 +4408,8 @@ void player_play_config_session(const PlayerSettings *settings, const char *disc
     }
     /* Sharper enlarging (#2122): nk_launch exports it as SR_PRESENT_UPSCALE. */
     config->present_upscale = player_play_present_upscale(&play);
+    /* Low latency (#2299): SR_LOW_LATENCY. */
+    config->low_latency = play.on && play.part[PLAYER_PART_LATENCY] == 1;
     /* The texture pack (11.3.4): its folder, which nk_launch exports as SR_TEX_REPLACE only while
        the line carries texpack=on. */
     {
@@ -10204,6 +10219,12 @@ void player_app_consume_render_path_line(PlayerApp *app, const char *line) {
             app->twin_session_refusal == NK_TWIN_REFUSAL_NONE) {
             app->twin_session_refusal = twin_refusal;
         }
+        return;
+    }
+    NkDisplayOption option;
+    const int option_on = nk_display_option_event_parse(line, &option);
+    if (option_on >= 0) {
+        app->display_option[option] = option_on ? 1 : -1;
         return;
     }
     if (nk_render_fallback_event_parse(line, &fallback)) {

@@ -679,7 +679,8 @@ static int savedata_event_hex(char c) {
     return -1;
 }
 
-static bool local_play_room_event_is(const char *line, const char *event) {
+/* Whether line is this fixed event, with or without nk_shared_boot_event_vwrite's time suffix. */
+static bool fixed_event_is(const char *line, const char *event) {
     const size_t n = strlen(event);
     if (strncmp(line, event, n) != 0) return false;
     const char *rest = line + n;
@@ -692,8 +693,29 @@ static bool local_play_room_event_is(const char *line, const char *event) {
 
 int nk_local_play_room_event_parse(const char *line) {
     if (!line) return -1;
-    if (local_play_room_event_is(line, NK_LOCAL_PLAY_ROOM_OPEN_EVENT)) return 1;
-    if (local_play_room_event_is(line, NK_LOCAL_PLAY_ROOM_CLOSED_EVENT)) return 0;
+    if (fixed_event_is(line, NK_LOCAL_PLAY_ROOM_OPEN_EVENT)) return 1;
+    if (fixed_event_is(line, NK_LOCAL_PLAY_ROOM_CLOSED_EVENT)) return 0;
+    return -1;
+}
+
+const char *nk_display_option_event(NkDisplayOption option, bool available) {
+    static const char *const events[NK_DISPLAY_OPTION_COUNT][2] = {
+        [NK_DISPLAY_OPTION_LOW_LATENCY] = {
+            "BOOT_EVENT phase=display_option option=low_latency state=unavailable",
+            "BOOT_EVENT phase=display_option option=low_latency state=on"},
+    };
+    return (unsigned)option < NK_DISPLAY_OPTION_COUNT ? events[option][available ? 1 : 0] : NULL;
+}
+
+int nk_display_option_event_parse(const char *line, NkDisplayOption *option) {
+    if (!line || !option) return -1;
+    for (int i = 0; i < NK_DISPLAY_OPTION_COUNT; ++i) {
+        for (int on = 0; on < 2; ++on) {
+            if (!fixed_event_is(line, nk_display_option_event((NkDisplayOption)i, on != 0))) continue;
+            *option = (NkDisplayOption)i;
+            return on;
+        }
+    }
     return -1;
 }
 

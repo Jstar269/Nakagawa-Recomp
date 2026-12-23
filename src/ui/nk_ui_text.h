@@ -1347,6 +1347,8 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ADAPTER_TEXPACK_REFUSAL_DETAILS "This pack can't be used: %s. Fix it in place; it is read again when you open this page or start the game."
 #define NK_UI_EN_ADAPTER_TEXPACK_UNREAD "it was not read"
 #define NK_UI_EN_ADAPTER_PART_VALUE_WITH_PRESET "%s (%s)"
+#define NK_UI_EN_ADAPTER_LATENCY_DESCRIPTION "Skips a frame when frames wait in line for the display. Needs VSync."
+#define NK_UI_EN_ADAPTER_LATENCY_UNAVAILABLE "Has no effect here: this graphics driver can't tell when a frame is shown."
 #define NK_UI_EN_ADAPTER_SMOOTH_AT_60_DESCRIPTION "This version smooths only 30 FPS games. The choice here (%s) applies " "when this game's 60 FPS game logic is off."
 #define NK_UI_EN_ADAPTER_SMOOTH_BLOCKS_WIDESCREEN "Smooth motion disables Widescreen."
 #define NK_UI_EN_ADAPTER_PART_AUTHENTIC_DISABLES "Play mode is Authentic."

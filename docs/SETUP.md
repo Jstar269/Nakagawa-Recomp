@@ -1764,6 +1764,20 @@ flight evidence never takes it as authentic; an Authentic session from the launc
 gate and the library sweep run with it `off`. A 480x272 movie frame costs 0.31 ms through two
 Anime4K stages and 0.75 ms with FSR 1 to 3811x2160 on an RTX 3080 (`anime4k-selftest`).
 
+### Low latency (`SR_LOW_LATENCY`)
+
+In the player this is **Low latency** on Settings > Enhanced > Motion and on each game's page, off for a new library.
+With VSync on, a moment's hitch can leave finished frames waiting in line for the display, and every later frame is
+then shown a frame or more late. `SR_LOW_LATENCY=on` finds such a line and skips one frame for each that stays in it.
+It acts only in an Enhanced or Ace run, needs a graphics driver with `VK_KHR_present_id` and `VK_KHR_present_wait`,
+and changes nothing the game sees. Without them the log and the setting's row say that it has no effect. `off` is the
+default.
+
+To see what it does on your own display, play the same scene once with `SR_LOW_LATENCY=measure`, which only counts, and
+once with `on`. The performance HUD (F3) shows the mean number of queued frames in its Queue row, and the log ends with
+`sdl3vk: low latency: <mean> frame(s) queued on average over <n> present(s), <n> skipped`. One queued frame is about
+17 ms ([contract](ENHANCEMENT_CONTRACT.md#1025-low-latency)).
+
 Runtime logs are written under `logs/`. The developer-only `SR_DEBUG=0xFF` enables every category.
 See [targeted runtime logging](DEBUGGING.md) for individual categories.
 On Windows, runtime output redirected to a file or pipe is buffered: a line reaches the log within 50 ms,

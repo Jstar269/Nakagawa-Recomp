@@ -63,6 +63,7 @@
 #define HUD_W 240
 #define HUD_H 108
 #define LOGIC_NOTICE_H 22
+#define HUD_LATENCY_H 16   /* the performance HUD's display-queue row, while SR_LOW_LATENCY is set */
 /* The developer profile HUD (#314): the live view's rows and a bar per closed interval. */
 #define PROFILE_HUD_W 560
 #define PROFILE_HUD_H 232
@@ -238,6 +239,24 @@ static uint64_t s_present_busy_image = 0;  /* acquire: the presentation engine h
 static uint64_t s_present_busy_slot = 0;   /* the frame slot's submission was still pending */
 static uint64_t s_present_busy_surface = 0;  /* the window had no surface (Android background) */
 
+/* Low latency (#2299, sdl3vk.h). s_present_ids: the device has both features on, so each game
+ * frame carries a present id; s_present_shown_fn stands in for the wait in the selftest, whose
+ * device may have neither. The ids run on across swapchains, and a new swapchain starts with none
+ * waiting. */
+static int      s_low_latency = SDL3VK_LOW_LATENCY_OFF;
+static Sdl3VkLatencyPath s_latency_path = SDL3VK_LATENCY_NONE;
+static int      s_present_ids = 0;
+static PFN_vkWaitForPresentKHR s_wait_for_present = NULL;
+static VkResult (*s_present_shown_fn)(uint64_t id) = NULL;
+static uint64_t s_latency_id = 0;          /* the newest game frame enqueued */
+static uint64_t s_latency_shown = 0;       /* the newest known to have reached the screen */
+static int      s_latency_fifo = 0;        /* the swapchain is FIFO: only there can frames queue */
+static Sdl3VkQueueDrain s_latency_drain;
+static uint64_t s_latency_skipped = 0;
+static uint64_t s_latency_samples = 0, s_latency_waiting = 0;  /* presents counted; their sum */
+static double   s_latency_hud = 0.0;       /* mean frames waiting over the last whole window */
+static uint64_t s_latency_hud_samples = 0, s_latency_hud_waiting = 0;
+
 /* The window's surface (#360). s_surface_lost: the VkSurfaceKHR can present nothing more (a
  * present or an acquire reported VK_ERROR_SURFACE_LOST_KHR, or the app went to the background,
  * where Android destroys the window's surface) and is replaced before the next present.
@@ -285,11 +304,105 @@ static VkResult present_acquire(uint64_t timeout, VkSemaphore sem, uint32_t *idx
 
 void sdl3vk_set_present_nowait(int on) { s_present_nowait = on ? 1 : 0; }
 uint64_t sdl3vk_present_busy_count(void) {
-    return s_present_busy_image + s_present_busy_slot + s_present_busy_surface;
+    return s_present_busy_image + s_present_busy_slot + s_present_busy_surface + s_latency_skipped;
 }
 
 int sdl3vk_renderer_terminal(void) {
     return s_renderer_terminal;
+}
+
+int sdl3vk_parse_low_latency(const char *value) {
+    if (!value || !value[0] || strcmp(value, "off") == 0) return SDL3VK_LOW_LATENCY_OFF;
+    if (strcmp(value, "on") == 0) return SDL3VK_LOW_LATENCY_ON;
+    if (strcmp(value, "measure") == 0) return SDL3VK_LOW_LATENCY_MEASURE;
+    return -1;
+}
+
+Sdl3VkLatencyPath sdl3vk_pick_latency_path(bool asked, const char *const *extensions, int count,
+                                           bool present_id, bool present_wait) {
+    if (!asked) return SDL3VK_LATENCY_NONE;
+    bool has_id = false, has_wait = false;
+    for (int i = 0; extensions && i < count; i++) {
+        if (strcmp(extensions[i], VK_KHR_PRESENT_ID_EXTENSION_NAME) == 0) has_id = true;
+        if (strcmp(extensions[i], VK_KHR_PRESENT_WAIT_EXTENSION_NAME) == 0) has_wait = true;
+    }
+    return has_id && has_wait && present_id && present_wait ? SDL3VK_LATENCY_PRESENT_WAIT
+                                                            : SDL3VK_LATENCY_UNAVAILABLE;
+}
+
+Sdl3VkLatencyPath sdl3vk_latency_path(void) { return s_latency_path; }
+uint64_t sdl3vk_latency_skipped(void) { return s_latency_skipped; }
+
+int sdl3vk_queue_drain_step(Sdl3VkQueueDrain *d, unsigned waiting) {
+    if (d->settle) { d->settle--; return 0; }
+    if (d->due) {
+        /* Skipped where the count is at its lowest: a frame made with the queue full would not have
+         * been taken anyway, and leaving that one out shortens nothing. A count that has risen
+         * for good meanwhile (a display slower than the game) is judged again from the start. */
+        if (waiting > d->tried) {
+            if (++d->seen >= SDL3VK_QUEUE_WINDOW) d->due = d->seen = d->tried = d->before = 0;
+            return 0;
+        }
+        d->due = d->seen = 0;
+        d->settle = SDL3VK_QUEUE_SETTLE;
+        return 1;
+    }
+    if (!d->seen || waiting < d->low) d->low = waiting;
+    if (++d->seen < SDL3VK_QUEUE_WINDOW) return 0;
+    d->seen = 0;
+    if (d->tried && d->low >= d->tried) d->floor = d->low;   /* the skip did not help */
+    d->tried = 0;
+    const unsigned before = d->before;
+    d->before = d->low;
+    /* A count still rising is not a standing one: judged now, the skip would be measured against a
+     * figure the queue had already passed. */
+    if (d->low <= d->floor || before < d->low) return 0;
+    d->tried = d->low;
+    d->due = 1;
+    return sdl3vk_queue_drain_step(d, waiting);
+}
+
+/* The performance HUD's row: the mean number of frames queued for the display over the last window
+ * of presents, or why there is no figure. */
+static void latency_hud_text(char *out, size_t cap) {
+    if (s_latency_path != SDL3VK_LATENCY_PRESENT_WAIT) snprintf(out, cap, "Queue:     Unavailable");
+    else if (!s_latency_fifo) snprintf(out, cap, "Queue:     VSync off");
+    else snprintf(out, cap, "Queue:     %.1f frames", s_latency_hud);
+}
+
+/* A swapchain's presents are its own: none of an earlier one's is waited for, and what its display
+ * path needed is learned again. */
+static void latency_new_swapchain(VkPresentModeKHR mode) {
+    s_latency_shown = s_latency_id;
+    s_latency_fifo = mode == VK_PRESENT_MODE_FIFO_KHR;
+    memset(&s_latency_drain, 0, sizeof s_latency_drain);
+}
+
+/* Counts the game frames still waiting for the screen, without waiting for one, and returns 1 when
+ * this present is to be skipped. Any result but "shown" and "not yet" (a swapchain out of date, a
+ * lost surface or device) is left to the acquire that follows, which handles each. */
+static int latency_skip_present(void) {
+    if (s_latency_path != SDL3VK_LATENCY_PRESENT_WAIT || !s_latency_fifo) return 0;
+    while (s_latency_shown < s_latency_id) {
+        const uint64_t next = s_latency_shown + 1u;
+        const VkResult r = s_present_shown_fn ? s_present_shown_fn(next)
+                                              : s_wait_for_present(s_dev, s_swap, next, 0);
+        if (r == VK_TIMEOUT) break;
+        if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return 0;
+        s_latency_shown = next;
+    }
+    const unsigned waiting = (unsigned)(s_latency_id - s_latency_shown);
+    s_latency_samples++;
+    s_latency_waiting += waiting;
+    s_latency_hud_waiting += waiting;
+    if (++s_latency_hud_samples >= SDL3VK_QUEUE_WINDOW) {
+        s_latency_hud = (double)s_latency_hud_waiting / (double)s_latency_hud_samples;
+        s_latency_hud_samples = s_latency_hud_waiting = 0;
+    }
+    if (s_low_latency != SDL3VK_LOW_LATENCY_ON) return 0;
+    if (!sdl3vk_queue_drain_step(&s_latency_drain, waiting)) return 0;
+    s_latency_skipped++;
+    return 1;
 }
 
 /* Prints a line ending "; the renderer is terminal" and records that the transition is named.
@@ -1082,6 +1195,7 @@ static int create_swapchain(void) {
         return 0;
     }
     s_swap = made;
+    latency_new_swapchain(sci.presentMode);
 #if defined(__ANDROID__)
     /* What the surface reported and what the swapchain was made with: the facts a rotated
      * display turns on. Desktop output stays as it was unless the surface is turned. */
@@ -1741,6 +1855,48 @@ static const char *device_type_name(VkPhysicalDeviceType type) {
     }
 }
 
+/* Reads SR_LOW_LATENCY and settles this run's path from what the device lists and supports. The
+ * setting acts only in an Enhanced or Ace run (docs/ENHANCEMENT_CONTRACT.md 10.25); measuring skips
+ * nothing, so it runs in any. */
+static void latency_init(int have_present_id, int have_present_wait) {
+    const char *value = getenv("SR_LOW_LATENCY");
+    s_low_latency = sdl3vk_parse_low_latency(value);
+    if (s_low_latency < 0) {
+        fprintf(stderr, "sdl3vk: unknown SR_LOW_LATENCY '%s' (off, on or measure); it stays off\n", value);
+        s_low_latency = SDL3VK_LOW_LATENCY_OFF;
+    }
+    if (s_low_latency == SDL3VK_LOW_LATENCY_ON && !g_ace_on) {
+        fprintf(stderr, "sdl3vk: SR_LOW_LATENCY=on ignored: it is an Enhanced part (SR_ACE)\n");
+        s_low_latency = SDL3VK_LOW_LATENCY_OFF;
+    }
+    if (s_low_latency == SDL3VK_LOW_LATENCY_OFF) return;
+    const char *names[2];
+    int n = 0;
+    if (have_present_id) names[n++] = VK_KHR_PRESENT_ID_EXTENSION_NAME;
+    if (have_present_wait) names[n++] = VK_KHR_PRESENT_WAIT_EXTENSION_NAME;
+    VkPhysicalDevicePresentIdFeaturesKHR id = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR };
+    VkPhysicalDevicePresentWaitFeaturesKHR wait = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR, .pNext = &id };
+    if (n == 2) {
+        VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                                         .pNext = &wait };
+        vkGetPhysicalDeviceFeatures2(s_pdev, &f2);
+    }
+    s_latency_path = sdl3vk_pick_latency_path(true, names, n, id.presentId != VK_FALSE,
+                                              wait.presentWait != VK_FALSE);
+    s_present_ids = s_latency_path == SDL3VK_LATENCY_PRESENT_WAIT;
+    if (s_present_ids)
+        fprintf(stderr, "sdl3vk: low latency: %s through VK_KHR_present_wait\n",
+                s_low_latency == SDL3VK_LOW_LATENCY_ON ? "frames that stay queued are skipped"
+                                                       : "queued frames are measured, none skipped");
+    else
+        fprintf(stderr, "sdl3vk: low latency is unavailable: %s; frames are shown as before\n",
+                !have_present_id ? "the device has no VK_KHR_present_id"
+                : !have_present_wait ? "the device has no VK_KHR_present_wait"
+                                     : "the device's presentId or presentWait feature is off");
+}
+
 /* A list query's result as init takes it: VK_INCOMPLETE means the list holds more entries than
  * the caller's array, and the entries written are valid. */
 static VkResult list_result(VkResult r) {
@@ -2122,16 +2278,20 @@ int sdl3vk_init(const char *title) {
             if (nx) xs = (VkExtensionProperties *)calloc(nx, sizeof(*xs));
             else extensions_known = 1;
         }
-        int have = 0, have_interlock = 0;
+        int have = 0, have_interlock = 0, have_present_id = 0, have_present_wait = 0;
         if (xs && vkEnumerateDeviceExtensionProperties(s_pdev, NULL, &nx, xs) == VK_SUCCESS) {
             extensions_known = 1;
             for (uint32_t i = 0; i < nx; i++) {
                 if (strcmp(xs[i].extensionName, VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME) == 0) have = 1;
                 if (strcmp(xs[i].extensionName, VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME) == 0)
                     have_interlock = 1;
+                if (strcmp(xs[i].extensionName, VK_KHR_PRESENT_ID_EXTENSION_NAME) == 0) have_present_id = 1;
+                if (strcmp(xs[i].extensionName, VK_KHR_PRESENT_WAIT_EXTENSION_NAME) == 0)
+                    have_present_wait = 1;
             }
         }
         free(xs);
+        latency_init(have_present_id, have_present_wait);
         s_feature_support.extensions_known = extensions_known != 0;
         s_feature_support.float_controls = have != 0;
         s_feature_support.interlock = have_interlock != 0;
@@ -2189,11 +2349,15 @@ int sdl3vk_init(const char *title) {
             s_feature_support.denorm_preserve_f32 = s_denorm_preserve_f32 != 0;
         }
     }
-    const char *dev_ext[3] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+    const char *dev_ext[5] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
     uint32_t dev_ext_n = 1u;
     if (s_denorm_preserve_f32) dev_ext[dev_ext_n++] = VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME;
     if (s_dst_read == SDL3VK_DST_READ_INTERLOCK)
         dev_ext[dev_ext_n++] = VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME;
+    if (s_present_ids) {
+        dev_ext[dev_ext_n++] = VK_KHR_PRESENT_ID_EXTENSION_NAME;
+        dev_ext[dev_ext_n++] = VK_KHR_PRESENT_WAIT_EXTENSION_NAME;
+    }
     VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
@@ -2237,11 +2401,24 @@ int sdl3vk_init(const char *title) {
         dci.pNext = &f2_on;
         dci.pEnabledFeatures = NULL;
     }
+    VkPhysicalDevicePresentIdFeaturesKHR present_id_on = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR, .presentId = VK_TRUE };
+    VkPhysicalDevicePresentWaitFeaturesKHR present_wait_on = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR, .pNext = &present_id_on,
+        .presentWait = VK_TRUE };
+    if (s_present_ids) {
+        present_id_on.pNext = (void *)dci.pNext;
+        dci.pNext = &present_wait_on;
+    }
     s_dev_extensions = dci.enabledExtensionCount;
     s_dev_features = dci.pEnabledFeatures != NULL;
     s_dev_features2 = dci.pNext != NULL;
     INIT_VK(vkCreateDevice(s_pdev, &dci, NULL, &s_dev));
     vkGetDeviceQueue(s_dev, s_qfam, 0, &s_queue);
+    if (s_present_ids) {
+        s_wait_for_present = (PFN_vkWaitForPresentKHR)vkGetDeviceProcAddr(s_dev, "vkWaitForPresentKHR");
+        if (!s_wait_for_present) s_latency_path = SDL3VK_LATENCY_UNAVAILABLE;
+    }
 
     VkCommandPoolCreateInfo cpi = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
     cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -4437,6 +4614,8 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
                   swap_h >= PROFILE_HUD_H + LOGIC_NOTICE_H;
     int hud_w = profile ? PROFILE_HUD_W : HUD_W;
     int hud_h = notice_only ? 0 : profile ? PROFILE_HUD_H : HUD_H;
+    const int latency_row = with_hud && !profile && s_low_latency != SDL3VK_LOW_LATENCY_OFF;
+    if (latency_row) hud_h += HUD_LATENCY_H;
     if (!slowed && notice_only) return 0;
     if (slowed) hud_h += LOGIC_NOTICE_H;
     if (!f || !f->hud_staging_map || swap_w < hud_w || swap_h < hud_h) return 0;
@@ -4511,6 +4690,12 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
         SDL_RenderDebugText(s_hud_ren, 12, 10 + 4 * step, line);
     }
     if (show_updates) draw_hud_updates(hud_w, profile ? 158 : 90, updates);
+    if (latency_row) {
+        char queue[32];
+        latency_hud_text(queue, sizeof queue);
+        SDL_SetRenderDrawColor(s_hud_ren, 240, 240, 240, 255);
+        SDL_RenderDebugText(s_hud_ren, 12, (float)(HUD_H - 2), queue);
+    }
     if (slowed) {
         char notice[64];
         sdl3vk_logic_notice_text(notice, sizeof(notice), slow_rate);
@@ -4756,6 +4941,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
         int free_slot = poll_present_frame(f);
         if (free_slot < 0) { why = "present frame fence wait failed"; goto fail; }
         if (free_slot == 0) { s_present_busy_slot++; goto display_busy; }
+        if (latency_skip_present()) goto display_busy;
     } else if (!wait_present_frame(f)) { why = "present frame fence wait failed"; goto fail; }
     /* A picture probe read back by an earlier present is published once its frame's fence
      * has signalled; never waited for here, and always before this slot is reused. */
@@ -5055,6 +5241,11 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
         pi.swapchainCount = 1;
         pi.pSwapchains = &s_swap;
         pi.pImageIndices = &idx;
+        const uint64_t present_id = s_latency_id + 1u;
+        VkPresentIdKHR pid = { .sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR };
+        pid.swapchainCount = 1;
+        pid.pPresentIds = &present_id;
+        if (s_present_ids) pi.pNext = &pid;
 
         VkResult pr = VK_SUCCESS;
         if (s_present_fault_armed) {
@@ -5083,6 +5274,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
         const char *disp_why = NULL;
         PresentDisposition disp = classify_present(pr, &did_present, &disp_why);
         if (did_present) s_surface_proven = 1;
+        if (did_present && s_latency_path == SDL3VK_LATENCY_PRESENT_WAIT) s_latency_id = present_id;
 
         switch (disp) {
         case PRESENT_OK:
@@ -6426,6 +6618,14 @@ static void shutdown_on_this_stack(void *unused) {
         s_present_busy_image = 0;
         s_present_busy_slot = 0;
     }
+    if (s_latency_samples)
+        fprintf(stderr, "sdl3vk: low latency: %.2f frame(s) queued on average over %llu present(s), "
+                        "%llu skipped\n",
+                (double)s_latency_waiting / (double)s_latency_samples,
+                (unsigned long long)s_latency_samples, (unsigned long long)s_latency_skipped);
+    s_latency_samples = s_latency_waiting = s_latency_skipped = 0;
+    s_latency_hud_samples = s_latency_hud_waiting = 0;
+    s_latency_hud = 0.0;
     if (s_present_busy_surface) {
         fprintf(stderr, "sdl3vk: %llu game frame(s) not shown while the window had no surface (the "
                         "app in the background, or no window surface) or no pixels (minimized)\n",
@@ -6497,6 +6697,11 @@ static void shutdown_on_this_stack(void *unused) {
     s_dev = VK_NULL_HANDLE;
     s_pdev = VK_NULL_HANDLE;
     s_cpu_device = false;
+    s_low_latency = SDL3VK_LOW_LATENCY_OFF;
+    s_latency_path = SDL3VK_LATENCY_NONE;
+    s_present_ids = 0;
+    s_wait_for_present = NULL;
+    s_latency_id = s_latency_shown = 0;
     memset(&s_feature_support, 0, sizeof(s_feature_support));
     s_requested_af = 0;
     s_interlock_asked = false;

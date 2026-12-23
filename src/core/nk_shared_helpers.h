@@ -243,6 +243,18 @@ typedef enum {
 const char *nk_twin_refusal_event(NkTwinRefusal reason);
 NkTwinRefusal nk_twin_refusal_event_parse(const char *line);
 
+/* An optional display part the session asked for: whether this display and graphics driver can do
+ * it. The runtime writes one line per part it was asked for, once the window is up:
+ *   BOOT_EVENT phase=display_option option=<name> state=on|unavailable
+ * and the player keeps the answer for the part's row until a later session gives another. */
+typedef enum NkDisplayOption {
+    NK_DISPLAY_OPTION_LOW_LATENCY = 0,   /* SR_LOW_LATENCY (#2299) */
+    NK_DISPLAY_OPTION_COUNT
+} NkDisplayOption;
+const char *nk_display_option_event(NkDisplayOption option, bool available);
+/* 1 for "on", 0 for "unavailable", with the part in *option; -1 for any other line. */
+int nk_display_option_event_parse(const char *line, NkDisplayOption *option);
+
 /* A save directory the runtime's save recovery refused (#4584): it kept every file but cannot
  * use the directory, so every later load and save of it fails until it is repaired. The runtime
  * writes one line when a directory is first refused in a run, and one when a later recovery of

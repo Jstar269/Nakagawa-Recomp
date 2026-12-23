@@ -5172,6 +5172,139 @@ static int sdl3vk_present_pacing_selftest(void) {
     return ok;
 }
 
+/* ---- low latency in the present path (#2299) -------------------------------------------------
+ * The test's display answers for the present wait: s_lat_test_queue presents behind the newest are
+ * not shown yet. The device needs neither extension, so no present carries an id. */
+static uint64_t s_lat_test_queue;
+static int s_lat_test_asked;
+static VkResult s_lat_test_error;
+static VkResult lat_test_shown(uint64_t id) {
+    s_lat_test_asked++;
+    if (s_lat_test_error != VK_SUCCESS) return s_lat_test_error;
+    return id + s_lat_test_queue <= s_latency_id ? VK_SUCCESS : VK_TIMEOUT;
+}
+
+/* Presents until `judged` of them reached the skip rule or one was skipped; returns how many. */
+static int lat_test_presents(const uint32_t *px, int judged) {
+    const uint64_t skipped = s_latency_skipped, samples = s_latency_samples;
+    for (int tries = 0; tries < judged * 8; tries++) {
+        const int r = sdl3vk_present_rgba(px);
+        if (s_latency_skipped != skipped || s_latency_samples - samples >= (uint64_t)judged) {
+            if (s_latency_skipped != skipped && r != SDL3VK_PRESENT_DISPLAY_BUSY) return -1;
+            break;
+        }
+        if (r != 1 && r != SDL3VK_PRESENT_DISPLAY_BUSY) return -1;
+        if (r != 1) SDL_DelayPrecise(2000000u);
+    }
+    return (int)(s_latency_samples - samples);
+}
+
+static int sdl3vk_low_latency_selftest(void) {
+    static uint32_t px[PSP_W * PSP_H];
+    const int window = (int)SDL3VK_QUEUE_WINDOW;
+    int ok = 1;
+    const int saved_fifo = s_latency_fifo;
+    s_present_shown_fn = lat_test_shown;
+    s_latency_path = SDL3VK_LATENCY_PRESENT_WAIT;
+    s_low_latency = SDL3VK_LOW_LATENCY_ON;
+    latency_new_swapchain(VK_PRESENT_MODE_FIFO_KHR);
+    sdl3vk_set_present_nowait(1);
+
+    /* Two frames always queued: the second window's last present is skipped, acquires nothing, and is
+     * counted with the presents not shown. */
+    s_lat_test_queue = 2;
+    s_acquire_fn = pace_test_acquire;
+    (void)lat_test_presents(px, 3);        /* until two presents are behind the newest */
+    memset(&s_latency_drain, 0, sizeof s_latency_drain);
+    s_latency_drain.before = 2;            /* as after a first window with the same count */
+    s_latency_hud_samples = s_latency_hud_waiting = 0;
+    int judged = lat_test_presents(px, window - 1);
+    const int early = s_latency_skipped != 0;
+    const int acquires = s_pace_test_acquires;
+    const uint64_t busy = sdl3vk_present_busy_count();
+    judged += lat_test_presents(px, 1);
+    if (early || judged != window || s_latency_skipped != 1 || s_pace_test_acquires != acquires ||
+        sdl3vk_present_busy_count() != busy + 1u) {
+        fprintf(stderr, "low latency: with 2 frames queued, %d present(s) judged, %llu skipped%s, %d "
+                        "acquire(s) and %llu counted for the skipped one (want %d, 1, 0, 1)\n",
+                judged, (unsigned long long)s_latency_skipped, early ? " (early)" : "",
+                s_pace_test_acquires - acquires,
+                (unsigned long long)(sdl3vk_present_busy_count() - busy), window);
+        ok = 0;
+    }
+    /* The performance HUD has the queue's row, in a box one row taller. */
+    sdl3vk_hud_set_enabled(1);
+    s_low_latency = SDL3VK_LOW_LATENCY_MEASURE;
+    s_hud_last.h = 0;
+    char row[32];
+    latency_hud_text(row, sizeof row);
+    for (int k = 0; k < 60 && !s_hud_last.h; k++)
+        if (sdl3vk_present_rgba(px) != 1) SDL_DelayPrecise(2000000u);
+    if (s_hud_last.h != HUD_H + HUD_LATENCY_H || !cap_test_hud_ink(100, 200, HUD_H - 2, 240, 240, 240) ||
+        strcmp(row, "Queue:     2.0 frames") != 0) {
+        fprintf(stderr, "low latency: the HUD is %d high, its row '%s' (want %d, 'Queue:     2.0 "
+                        "frames', drawn)\n", s_hud_last.h, row, HUD_H + HUD_LATENCY_H);
+        ok = 0;
+    }
+    sdl3vk_hud_set_enabled(0);
+    /* Measuring skips nothing; a present that may wait, or a swapchain that is not FIFO, does not
+     * even ask. */
+    if (lat_test_presents(px, window + 1) != window + 1 || s_latency_skipped != 1) {
+        fprintf(stderr, "low latency: measuring skipped a frame\n");
+        ok = 0;
+    }
+    s_low_latency = SDL3VK_LOW_LATENCY_ON;
+    s_lat_test_asked = 0;
+    sdl3vk_set_present_nowait(0);
+    const int waited = sdl3vk_present_rgba(px);
+    sdl3vk_set_present_nowait(1);
+    s_latency_fifo = 0;
+    latency_hud_text(row, sizeof row);
+    (void)sdl3vk_present_rgba(px);
+    s_latency_fifo = 1;
+    if (waited != 1 || s_lat_test_asked != 0 || strcmp(row, "Queue:     VSync off") != 0) {
+        fprintf(stderr, "low latency: a waiting present returned %d and the display was asked %d "
+                        "time(s) where no frame may be skipped, row '%s' (want 1, 0, 'Queue:     VSync "
+                        "off')\n", waited, s_lat_test_asked, row);
+        ok = 0;
+    }
+    /* A wait that fails is no answer: nothing is counted, and the present goes on to its acquire. */
+    const uint64_t samples = s_latency_samples;
+    s_lat_test_error = VK_ERROR_OUT_OF_DATE_KHR;
+    const int before = s_pace_test_acquires;
+    for (int k = 0; k < 60 && s_pace_test_acquires == before; k++)
+        if (sdl3vk_present_rgba(px) != 1) SDL_DelayPrecise(2000000u);
+    s_lat_test_error = VK_SUCCESS;
+    if (s_latency_samples != samples || s_pace_test_acquires == before) {
+        fprintf(stderr, "low latency: a failed present wait was counted, or stopped the present\n");
+        ok = 0;
+    }
+    /* A present that was not enqueued takes no id; a new swapchain has none of the old one's
+     * frames to wait for. */
+    const uint64_t id = s_latency_id;
+    sdl3vk_set_present_nowait(0);
+    sdl3vk_present_fault_inject(VK_ERROR_OUT_OF_HOST_MEMORY);
+    const int refused = sdl3vk_present_rgba(px);
+    if (refused != -1 || s_latency_id != id || s_latency_shown != id || s_latency_drain.seen != 0) {
+        fprintf(stderr, "low latency: a refused present returned %d and moved the id %llu -> %llu, "
+                        "with %llu shown after the rebuild (want -1, both kept, all shown)\n", refused,
+                (unsigned long long)id, (unsigned long long)s_latency_id,
+                (unsigned long long)s_latency_shown);
+        ok = 0;
+    }
+    if (sdl3vk_present_rgba(px) != 1 || s_latency_id != id + 1u) {
+        fprintf(stderr, "low latency: the present after it did not take the next id\n");
+        ok = 0;
+    }
+    s_acquire_fn = NULL;
+    s_present_shown_fn = NULL;
+    s_latency_path = SDL3VK_LATENCY_NONE;
+    s_low_latency = SDL3VK_LOW_LATENCY_OFF;
+    s_latency_fifo = saved_fifo;
+    if (ok) puts("gpu capture selftest: low latency skips a standing frame and no other OK");
+    return ok;
+}
+
 /* ---- what a show pass learns of its present, and the finished-submission count ---------------
  * Each show pass is told once how its present ended and which submission carries its commands.
  * The count of finished submissions moves only when the presenter has seen a fence signalled: it
@@ -7681,6 +7814,7 @@ static int sdl3vk_capture_selftest_body(void) {
     }
 
     if (!sdl3vk_present_pacing_selftest()) ok = 0;
+    if (!sdl3vk_low_latency_selftest()) ok = 0;
     if (!sdl3vk_present_completed_selftest()) ok = 0;
 
     int errors = sdl3vk_validation_error_count();

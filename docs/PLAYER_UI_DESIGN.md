@@ -1023,6 +1023,9 @@ CUSTOM. Going CUSTOM by any edit keeps what the pages showed: the parts the pres
 game keeps the preset, since the game's own value wins over it. A settings file from v0.0.2 with a preset chosen keeps
 its library parts as written, and an Enhanced session takes the preset's parts over them (HIGH with SHARPER ENLARGING
 on in the library launches with FSR 1 off; the page says `OFF (HIGH)`).
+LOW LATENCY (#2299) is a presentation part too, and no preset sets it: it needs a driver extension, and its gain is not
+measured on any display. When a session finds that the graphics driver cannot do it, the row's description says that it
+has no effect here (`player_display_part_sentence`) until a session finds that it can; the choice stays as it is.
 The focused preset's detail panel also names device refusals from the latest launch. FSR 1 startup
 failures name the missing compute queue or failed startup; later image-limit or allocation failures
 say affected frames used normal scaling, since another size can still work. Full 32-bit colour

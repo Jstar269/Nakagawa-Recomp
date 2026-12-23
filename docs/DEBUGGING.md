@@ -2775,6 +2775,9 @@ The Vulkan runtime (`src/rt/gpu_sdl3vk/`) includes an opt-in in-game performance
     the game's frame rate. It used to be the overlay's "FPS" line.
   - **VBlank Rate**: Cadence of the scheduler's VBlank ticks in Hertz.
   - **Audio Status**: Whether the host audio stream is actively producing output (`Active` vs. `Inactive`).
+  - **Queue** (`SR_LOW_LATENCY` set, or the Low latency option on): the mean number of finished frames waiting for the
+    display over the last 60 presents, each about 17 ms of delay. `Unavailable` means the graphics driver cannot tell
+    when a frame is shown, and `VSync off` means frames never wait in line.
   - **Updates begun** (active Ace timing package): `Updates begun 1234  20.567 s` pairs the cumulative number of
     logic updates started at the package's update boundary with elapsed host seconds since the run began. The line
     appears only after the first observed update start. Data-only packages without an update boundary never show it.

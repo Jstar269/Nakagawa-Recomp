@@ -1661,6 +1661,7 @@ NkResult nk_launch_prepare_session_with_declarations(
     session->config.resolution_scale = 1;
     session->config.present_scaling = NK_PRESENT_SCALING_SHARP;
     session->config.present_upscale = NK_PRESENT_UPSCALE_OFF;
+    session->config.low_latency = false;
     session->config.fps_cap = -1;
     session->config.fullscreen = false;
     session->config.vsync = true;
@@ -2816,6 +2817,9 @@ static NkResult launch_start_child(NkLaunchSession *session) {
            whatever the environment says, and an enhanced or Ace Mode session keeps the
            inherited value. */
         if (authentic) envp[env_count++] = "SR_MOVIE_UPSCALE=off";
+        /* Low latency (#2299) is an Enhanced part too: the same rule. */
+        envp[env_count++] = !authentic && session->config.low_latency ? "SR_LOW_LATENCY=on"
+                                                                     : "SR_LOW_LATENCY=off";
     }
     envp[env_count++] = env_vsync;
     envp[env_count++] = env_fs;

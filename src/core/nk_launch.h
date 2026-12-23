@@ -78,6 +78,7 @@ typedef struct {
     int resolution_scale;
     int present_scaling;  /* NK_PRESENT_SCALING_*; prepare_session defaults to SHARP */
     int present_upscale;  /* NK_PRESENT_UPSCALE_*; prepare_session defaults to OFF */
+    bool low_latency;     /* SR_LOW_LATENCY=on (#2299); always exported, "off" for an authentic session */
     int fps_cap; /* -1 = PSP scanout pacing, 0 = uncapped host presentation */
     bool fullscreen;
     bool vsync;

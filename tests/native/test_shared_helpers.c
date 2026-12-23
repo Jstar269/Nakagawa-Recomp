@@ -439,6 +439,37 @@ static void test_preset_refusal_events(void) {
           "empty reasons and unrelated lines are not FSR 1 refusals");
 }
 
+/* An optional display part's answer goes from the runtime to the player whole: each event names
+   its part and state, a time suffix is allowed, and any other line is not one. */
+static void test_display_option_events(void) {
+    for (int i = 0; i < NK_DISPLAY_OPTION_COUNT; ++i) {
+        for (int on = 0; on < 2; ++on) {
+            char line[160];
+            NkDisplayOption option = NK_DISPLAY_OPTION_COUNT;
+            const char *event = nk_display_option_event((NkDisplayOption)i, on != 0);
+            CHECK(event != NULL, "every display option has both events");
+            snprintf(line, sizeof line, "%s t_ns=12", event);
+            CHECK(nk_display_option_event_parse(event, &option) == on && (int)option == i,
+                  "a display option event reads back as itself");
+            option = NK_DISPLAY_OPTION_COUNT;
+            CHECK(nk_display_option_event_parse(line, &option) == on && (int)option == i,
+                  "a display option event reads back with its time");
+            snprintf(line, sizeof line, "%sx", event);
+            CHECK(nk_display_option_event_parse(line, &option) == -1,
+                  "a longer state is not a display option event");
+        }
+    }
+    NkDisplayOption none = NK_DISPLAY_OPTION_COUNT;
+    CHECK(strcmp(nk_display_option_event(NK_DISPLAY_OPTION_LOW_LATENCY, false),
+                 "BOOT_EVENT phase=display_option option=low_latency state=unavailable") == 0,
+          "the low latency event's words are the contract's");
+    CHECK(nk_display_option_event(NK_DISPLAY_OPTION_COUNT, true) == NULL &&
+          nk_display_option_event_parse(NULL, &none) == -1 &&
+          nk_display_option_event_parse("BOOT_EVENT phase=display_option option=other state=on", &none) == -1 &&
+          none == NK_DISPLAY_OPTION_COUNT,
+          "an unknown display option is neither written nor read");
+}
+
 /* #4584: a refused save folder's event carries the folder's own name and back, with no two
    folders sharing a token, and how many folders are refused.
    MUTANT: a byte outside the plain set is written '?' -- "NKA B" and "NKA=B" share a token. */
@@ -1329,6 +1360,7 @@ int main(void) {
     test_size_format();
     test_boot_events();
     test_preset_refusal_events();
+    test_display_option_events();
     test_savedata_events();
     test_render_path();
     test_render_missing_features();
