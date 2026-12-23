@@ -66,7 +66,8 @@ cache live under ``%LOCALAPPDATA%\\Nakagawa`` (on Linux ``~/.local/share/Nakagaw
 ``~/.local/share/nakagawa-recomp`` for an earlier install),
 not in the install. In portable mode (a ``bin/portable.txt``) the data folder
 ``bin/data``, the portable marker and the install marker stay where they are, so the
-user's data is never removed with the program. A recorded path whose name this tool would
+user's data is never removed with the program. ``bin/data`` stays without the marker too
+(#5576). A recorded path whose name this tool would
 not have written is skipped, so an edited marker cannot make it delete another file; the one
 exception is a ``.lnk`` (a ``--shortcut`` of your own name) that starts this install's player. A
 folder with no marker is refused. ``--dry-run`` lists what would go.
