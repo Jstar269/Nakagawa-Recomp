@@ -657,8 +657,8 @@ static uint32_t utility_dialog_init(UtilityDialog *d, uint32_t param) {
 #define MSG_DIALOG_OPTION_DEFAULT_NO 0x100u
 static uint32_t msg_dialog_default_answer(uint32_t options) {
     const int no = (options & MSG_DIALOG_OPTION_YESNO) && (options & MSG_DIALOG_OPTION_DEFAULT_NO);
-    fprintf(stderr, "sceUtilityMsgDialog: nobody at the window to answer; answered %s, the default "
-            "button (options 0x%08" PRIx32 ")\n", no ? "NO" : "YES/OK", options);
+    fprintf(stderr, "sceUtilityMsgDialog: nobody at the window to answer; the answer will be %s, "
+            "the default button (options 0x%08" PRIx32 ")\n", no ? "NO" : "YES/OK", options);
     return no ? 2u : 1u;
 }
 
@@ -1108,7 +1108,8 @@ static uint32_t utility_dialog_shutdown(UtilityDialog *d) {
 /* sceUtilityMsgDialogAbort(void). Measured on a PSP by pspautotests
  * tests/utility/msgdialog/abort.expected (rev 2ed7c9c5): before any InitStart it returns
  * 0x80110005; during INIT 0x80110001; while the dialog is visible 0, and again 0 a second time,
- * with GetStatus still 2; an Update returns 0 and GetStatus then reads 3 (FINISHED); a third
+ * with GetStatus still 2; the next Update (60 came before the Abort) returns 0 and GetStatus then
+ * reads 3 (FINISHED); a third
  * Abort, one during or after ShutdownStart, and one after the dialog is back to NONE all return
  * 0x80110001. Here the slot keeps its last type after a shutdown, so "never started" is the slot
  * held by no message dialog (WRONG_TYPE) and every other state but RUNNING is INVALID_STATUS.
@@ -1120,8 +1121,8 @@ static uint32_t utility_dialog_shutdown(UtilityDialog *d) {
  * for one Update every other vblank: abort.c notes 6 Updates there, with no recorded row and no
  * rule that gives both numbers.
  * The common result (+0x1c) is in neither capture: 2 is SCE_UTILITY_DIALOG_RESULT_ABORT in PPSSPP
- * Core/Dialog (a behaviour reference, not a PSP measurement). An answer a person gave before the
- * Abort stays in buttonPressed (UNMEASURED).
+ * Core/Dialog (a behaviour reference, not a PSP measurement). An answer given before the Abort, by
+ * a person or by the No the presenter picks when its window stops drawing, stays in buttonPressed (UNMEASURED).
  * An abort while the window shows the dialog closes it there and writes no answer (#3389). */
 static uint32_t utility_dialog_abort(UtilityDialog *d) {
     dialog_lock();

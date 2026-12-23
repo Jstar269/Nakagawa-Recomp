@@ -19350,7 +19350,9 @@ static int msg_dialog_run_to_finished(CpuState *cpu, uint32_t param) {
 }
 
 /* sceUtilityMsgDialogAbort against pspautotests tests/utility/msgdialog/abort.expected (2ed7c9c5,
- * recorded on a PSP). Before this handler the NID was unknown and the title stopped on it. */
+ * recorded on a PSP), except that the recording aborts after 60 Updates and this after 1, so 7
+ * more are needed here and 1 there. Before this handler the NID was unknown and the title stopped
+ * on it. */
 #define NID_MSG_DIALOG_ABORT 0x4928bd96u
 static void test_msg_dialog_abort_sequence(void) {
     CpuState cpu;
@@ -19623,6 +19625,20 @@ static void test_msg_dialog_abort_rows(void) {
     }
     expect(more == 7 && msg_ui_pressed() == 0x5a5a5a5au,
            "it finishes at its 8th Update and buttonPressed keeps the game's value");
+
+    /* The next dialog counts its own Updates: the 8 before it do not end it early. */
+    expect(utility_call(&cpu, NID_MSG_DIALOG_SHUTDOWN, 0u) == 0u, "the aborted dialog shuts down");
+    for (int frame = 0; frame < 4; frame++)
+        if (utility_status(&cpu, NID_MSG_DIALOG_STATUS) == 0u) break;
+    msg_ui_block(0x2c4u, 0x10u, "Abort me too.");
+    expect(msg_ui_open(&cpu) == 2u && utility_call(&cpu, NID_MSG_DIALOG_ABORT, 0u) == 0u,
+           "a second dialog without a reset is aborted after its first Update");
+    more = 0;
+    while (more < 20 && utility_call(&cpu, NID_MSG_DIALOG_STATUS, 0u) == 2u) {
+        (void)msg_ui_frame(&cpu, 0u);
+        more++;
+    }
+    expect(more == 7, "the second dialog finishes at its own 8th Update");
     sr_hle_test_osk_slot_reset();
 }
 
@@ -70585,7 +70601,16 @@ static void test_scripted_input_reaches_a_starved_guest(void) {
     (void)starve_guest_read(&cpu);
     uint32_t v1 = starve_vcount(&cpu);
     uint32_t boundary = (v1 / 240u + 1u) * 240u;
-    if (boundary - v1 > 2u) starve_batch(boundary - 2u - v1);
+    if (boundary - v1 <= 2u) {
+        /* Too close to read a new sample before it: let this pulse come and go, then use the next. */
+        starve_batch(10u);
+        (void)starve_guest_read(&cpu);
+        starve_batch(1u);
+        (void)starve_guest_read(&cpu);
+        v1 = starve_vcount(&cpu);
+        boundary += 240u;
+    }
+    starve_batch(boundary - 2u - v1);
     (void)starve_guest_read(&cpu);
     starve_batch(10u);   /* VCOUNT boundary-2 -> boundary+8: vcount % 240 < 4 is never a tick */
     expect((starve_guest_read(&cpu) & CTRL_BTN_START) != 0u,
