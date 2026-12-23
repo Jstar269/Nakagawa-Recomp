@@ -331,7 +331,8 @@ static void ctrl_cycle_set(uint32_t cycle) {
 
 /* Direct save states (state_direct.h). The host times of a poll (s_ctrl_live_poll_ns,
  * s_ctrl_ring_poll_ns, s_ctrl_last_read_poll_ns) stay out: only late pad sampling reads them, and
- * that is an Ace part, which refuses a direct state. */
+ * that is an Ace part, which refuses a direct state. So does the update of the last new press
+ * (hle_route.c s_enh_press_update): only a timing package's code asks for it. */
 void hle_ctrl_state_walk(SrStateIo *io) {
     SR_STATE_FIELD(io, s_ctrl_sampling_mode);
     SR_STATE_FIELD(io, s_ctrl_sampling_cycle);
@@ -353,6 +354,7 @@ void hle_ctrl_state_walk(SrStateIo *io) {
     SR_STATE_FIELD(io, s_ctrl_newest_delivered);
     SR_STATE_FIELD(io, s_ctrl_newest_refresh_taps);
     SR_STATE_FIELD(io, s_ctrl_read_seq);
+    SR_STATE_FIELD(io, s_ctrl_handed_btn);
     if (!io->failed && (s_ctrl_w < 0 || s_ctrl_w >= CTRL_RING || s_ctrl_r < 0 || s_ctrl_r >= CTRL_RING))
         sr_state_fail(io, "a pad ring index is out of range");
     /* What the next sample carries is decided from guest time by the scripted-input player. */

@@ -1102,18 +1102,18 @@ carries it), **refused** (a capture names it and writes nothing) or **host only*
 | Memory pools and blocks, thread-local pools, the volatile lock | `s_fpl_table`, `src/rt/hle.c:2476`; `s_memory_blocks`, `src/rt/hle_kernel_memory.c:15`; `s_tlspls`, `:1172`; `s_volatile_locked`, `:1448` | refused |
 | Callbacks, VTimers, interrupt handlers | `s_callbacks`, `src/rt/hle.c:3179`; `s_vtimers`, `:3395`; `g_vbl`, `src/rt/hle_kernel_interrupt.c:109` | refused |
 | Loaded modules, their images and export links | `s_loaded_modules`, `src/rt/hle.c:2622`; `s_late_imports`, `:156` | refused |
-| Open files, folders, asynchronous operations, the disc drive's timing | `s_fds`, `src/rt/hle.c:3722`; `s_dirfds`, `:3723`; `s_io_disc_fetches`, `src/rt/hle_io.c:721` | refused |
+| Open files, folders, asynchronous operations, the disc drive's timing, the running figure of the Memory Stick's free space | `s_fds`, `src/rt/hle.c:3722`; `s_dirfds`, `:3723`; `s_io_disc_fetches`, `src/rt/hle_io.c:721`; `s_ms_running`, `src/rt/hle_io.c` | refused |
 | Display: scanout, pending latch, VCOUNT | `s_display_active`, `src/rt/hle_display.c:60`; `s_vcount`, `src/rt/hle_route.c:1751` | held (`DISP`) |
 | GE registers, matrices, palette memory, immediate-mode window, depth surface | `ge`, `src/rt/ge.c:211`; `s_ge_command`, `:220`; `s_zbuf`, `:1140`; `s_imm_win`, `:8508` | held (`GE`), software renderer only |
 | GE list queue and callbacks | `s_ge_lists`, `src/rt/hle_route.c:2758`; `s_ge_cb`, `:2247` | held (`GELQ`) with no list in flight; a live list is refused |
-| Pad: sample ring, latch cursor, sampling mode and cycle | `s_ctrl_ring`, `src/rt/hle_input.c:167` to `:187` | held (`CTRL`) |
+| Pad: sample ring, latch cursor, sampling mode and cycle, the buttons last handed to the guest | `s_ctrl_ring`, `src/rt/hle_input.c:167` to `:187`; `s_ctrl_handed_btn`, `src/rt/hle_input.c` | held (`CTRL`) |
 | Audio channels, SAS voices and noise seed | `s_audio_len`, `src/rt/hle_audio.c:44`; `s_vq_frames`, `:199`; `s_sasv`, `:1080` | refused |
 | ATRAC and MP3 decoders, with their history | `s_atrac`, `src/rt/hle_audio_codec.c:57`; `s_mp3`, `:1939`; `Atrac3pBridge`, `src/rt/atrac3p_bridge.c:24`; `Mp3Bridge`, `src/rt/mp3_bridge.c:29` | refused |
 | Video decoders and players | `s_mpeg`, `src/rt/mpeg.c:236`; `s_psmf_players`, `src/rt/hle_mpeg.c:56`; `s_vc`, `src/rt/hle_videocodec.c:295`; `s_ff`, `src/rt/h264_ffmpeg.c:58` | refused |
 | Utility dialogs, savedata, on-screen keyboard | `s_utility_slot`, `src/rt/hle.c:3082`; `s_list_open`, `src/rt/savedata.c:3735`; `s_session`, `src/rt/osk_overlay.c:351` | refused |
 | Fonts, network, power, clock (RTC), UMD, registry, DRM | `s_fontlibs`, `src/rt/hle_font.c:213`; `s_adhocctl`, `src/rt/hle_network.c:784`; `s_pll_freq`, `src/rt/hle_power.c:66`; `s_rtc_epoch_tick`, `src/rt/hle.c:3517`; `s_umd_drive_stat`, `src/rt/hle_umd.c:34`; `s_sreg_nodes`, `src/rt/hle.c:1489`; `s_npdrm_licensee_key`, `src/rt/hle_npdrm.c:24` | refused |
 | Vulkan GE renderer: targets, depth and caches the GPU owns | `s_gpu`, `src/rt/ge.c:799`; `src/rt/gpu_sdl3vk/ge_gpu.c` | refused |
-| Ace Mode's canvases, twin and statistics | `s_wide_slot`, `src/rt/ge.c:826`; `s_twin_slot`, `:3581` | refused |
+| Ace Mode's canvases, twin and statistics; a timing package's update count and the update of the last new button press | `s_wide_slot`, `src/rt/ge.c:826`; `s_twin_slot`, `:3581`; `s_enh_updates` and `s_enh_press_update`, `src/rt/hle_route.c` | refused |
 | Settings that decide what a held import does: the clock slice, the GE time model, the software GE's bisecting switches | `s_det_slice_us`, `src/rt/sched.c`; `SR_GE_TIMING`, `src/rt/hle.c`; `SR_NO2DZ`, `SR_NOATEST`, `SR_NOBILINEAR`, `SR_NOCULL`, `SR_NOFOG`, `SR_NOLIGHT`, `src/rt/ge.c` | held (`SCHD`, `SETT`); a load under another value is refused by the setting's name |
 | Memory Stick contents and settings, and the pad after a load (`SR_NOINPUT`, `SR_PAD` and its cadence) | host | host input, not in a state |
 | Presenter, texture replacement, audio device queue, performance counters, logs | host | host only |

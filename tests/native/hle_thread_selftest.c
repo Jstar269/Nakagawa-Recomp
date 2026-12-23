@@ -41712,6 +41712,47 @@ static void test_ctrl_new_press_marks_its_logic_update(void) {
     sr_hle_test_ctrl_latch_reset();
 }
 
+/* Direct save states (#2146): the buttons of the newest sample handed over are part of the pad's walk.
+ * A button held across a save is up in no sample the loaded run hands over first, so without them the
+ * next read of a button that never moved would count as a new press. */
+static void test_ctrl_state_walk_holds_the_handed_buttons(void) {
+    static uint32_t updates;
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_ctrl_ring_reset();
+    updates = 0u;
+    sr_enhancement_register_updates(&updates);
+    updates++;
+    sr_hle_test_ctrl_push_sample(PSP_CTRL_CROSS_BIT);
+    (void)td24b_dispatch4(NID_CTRL_READ_BUFFER_POSITIVE, PRESS_READ_BUF, 1u, 0u, 0u);
+    expect(sr_enhancement_pad_press(), "direct state: the press before the save is new");
+    SrStateIo saved = {0}, again = {0};
+    hle_ctrl_state_walk(&saved);
+    expect(!saved.failed && saved.out_len > 0u, "direct state: the pad saves");
+
+    /* The loading process has handed over nothing. */
+    sr_hle_test_ctrl_ring_reset();
+    SrStateIo loaded = {.loading = 1, .in = saved.out, .in_len = saved.out_len};
+    hle_ctrl_state_walk(&loaded);
+    expect(!loaded.failed && loaded.in_pos == saved.out_len, "direct state: the pad loads all of it");
+    hle_ctrl_state_walk(&again);
+    expect(again.out_len == saved.out_len && memcmp(again.out, saved.out, saved.out_len) == 0,
+           "direct state: a loaded pad saves the same bytes");
+    updates++;
+    sr_hle_test_ctrl_push_sample(PSP_CTRL_CROSS_BIT);
+    (void)td24b_dispatch4(NID_CTRL_READ_BUFFER_POSITIVE, PRESS_READ_BUF, 1u, 0u, 0u);
+    expect(!sr_enhancement_pad_press(), "direct state: a button held across the save is no new press after the load");
+    updates++;
+    sr_hle_test_ctrl_push_sample(PSP_CTRL_CROSS_BIT | PSP_CTRL_CIRCLE_BIT);
+    (void)td24b_dispatch4(NID_CTRL_READ_BUFFER_POSITIVE, PRESS_READ_BUF, 1u, 0u, 0u);
+    expect(sr_enhancement_pad_press(), "direct state: a press after the load is new");
+    free(saved.out);
+    free(again.out);
+    sr_enhancement_register_updates(NULL);
+    sr_hle_test_ctrl_ring_reset();
+    sr_hle_test_ctrl_latch_reset();
+}
+
 /* sceKernelDevkitVersion (0x3fc9ae6a): PSP-3000 6.61 oracle 2026-10-15, record PSP-SYSTEM-001 (case
  * model-profile), measured word 0x06060110. The literal here is the measurement; the handler returns
  * SR_PSP_FIRMWARE_DEVKIT_VERSION from src/rt/sdkver.h, so a drift in either one fails this test. */
@@ -85014,6 +85055,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ctrl_read_latch();
     test_ctrl_peek_latch_keeps_the_latch();
     test_ctrl_new_press_marks_its_logic_update();
+    test_ctrl_state_walk_holds_the_handed_buttons();
     test_sysreg_persistence_round_trip();
     test_sysreg_corrupt_overlay();
     test_deterministic_identity_is_never_flushed_to_the_overlay();
