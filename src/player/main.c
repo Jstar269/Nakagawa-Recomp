@@ -2181,6 +2181,12 @@ static void player_update_poll(PlayerApp *app) {
             app->update.phase = PLAYER_UPDATE_IDLE;
         } else {
             app->update.error = job->error;
+            /* A download that changed, is gone or could not be checked is not one to unpack by
+               hand: the page then has no folder to open. */
+            if (job->kind == PLAYER_UPDATE_JOB_INSTALL &&
+                !nk_update_error_leaves_checked_download(job->error.code)) {
+                app->update.zip_path[0] = '\0';
+            }
             app->update.failed_step = job->kind == PLAYER_UPDATE_JOB_CHECK
                 ? PLAYER_UPDATE_CHECKING
                 : job->kind == PLAYER_UPDATE_JOB_DOWNLOAD ? PLAYER_UPDATE_DOWNLOADING
@@ -2806,6 +2812,10 @@ static void player_online_play_open_servers(PlayerApp *app) {
 
 static void player_update_open_release_page(PlayerApp *app) {
     const char *url = app->update.check.newest.page_url;
+    if (app->update.phase == PLAYER_UPDATE_FAILED &&
+        nk_update_error_distrusts_release(app->update.error.code)) {
+        return;   /* the page offers no such button then */
+    }
     /* Only this repository's release pages, as the check verified. */
     if (!nk_update_is_release_page(url)) {
         return;
@@ -3703,9 +3713,13 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_REPLACE_ANDROID_PACKAGE) {
-        /* The inbox notice's Replace and play (#4498): the launch replaces the installed
-           package only once the inbox's passes Import's check, then starts the game. */
+        /* The inbox notice's Replace and play (#4498): it asks first; then the launch replaces
+           the installed package only once the inbox's passes Import's check, and starts the game. */
         (void)player_app_request_replace_and_play(app, (int)action->title_index);
+        return;
+    }
+    if (action->kind == PLAYER_UI_ACTION_ADD_BUILD) {
+        player_app_add_build_answer(app, action->choice_index == 1);
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_OPEN_BUILD_INPUT_FOLDER) {
@@ -8626,6 +8640,9 @@ static int player_load_library(PlayerRun *run) {
                            --launch-index. */
                         return player_run_command_line_launch(app, game_idx, "--launch-now",
                                                               NULL, NULL);
+                    } else if (player_app_add_build_ask_first(app, game_idx)) {
+                        /* Its build waits in the inbox: the library asks before it is added. */
+                        player_app_set_view(app, VIEW_LIBRARY);
                     } else if (player_app_launch_game(app, game_idx)) {
                         app->launch_time_ms = SDL_GetTicks();
                         /* The disc is in the library now, so the card's

@@ -187,7 +187,7 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   textures the game already shrinks itself are drawn as before. A run's log ends with a `HOST_MIPS: exit` line
   that counts the textures and the build time. The rules are in
   [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1016-smooth-far-textures-host-mip-chains).
-- **Texture packs (Texture pack).** A part of Enhanced and Ace, off by default and in no graphics preset. On a
+- **Texture packs (Texture pack).** Experimental. A part of Enhanced and Ace, off by default and in no graphics preset. On a
   game's Enhanced page, **Texture pack folder** picks the folder of a pack you made or downloaded for that game (a folder
   that holds a `textures.zip` is read from that ZIP), and turns **Texture pack** on for it; the row shows the folder's name and how many textures it lists. Packs use the
   layout PSP emulators read (a `textures.ini` and hash-named PNG files), and Nakagawa ships none. A pack whose folder,
@@ -508,11 +508,24 @@ and the Library shows a notice. A developer launch using a different Memory Stic
 uses its own saves and skips the automatic backup. If that folder holds files and automatic
 backups are enabled, the developer log records `SAVE_BACKUP_SKIPPED`.
 
-Your disc images on your own drives are never touched. To remove everything Nakagawa ever wrote on Windows, uninstall
-the program, tick **Also delete my games, saves and settings** and confirm: that also removes the RetroAchievements
-sign-in token from Credential Manager. Without the tick, or when you delete `%LOCALAPPDATA%\Nakagawa` yourself, the
-token stays until you choose **Sign out** in the player. Factory reset removes the token too. It leaves a
-`-backup-<time>` copy of each folder it moved; those are yours to delete.
+Your disc images on your own drives are never touched. If Setup installed the program, tick **Also delete my games,
+saves and settings** on the uninstall page and confirm. That deletes the five folders in the table from
+`%LOCALAPPDATA%\Nakagawa`, and the RetroAchievements sign-in token from Credential Manager. Without the tick, or when
+you delete `%LOCALAPPDATA%\Nakagawa` yourself, the token stays until you choose **Sign out** in the player. Factory
+reset removes the token too.
+
+**What the uninstaller never deletes.** You may have some of these. Look at each one yourself, keep any save you still
+want, and delete the rest by hand:
+
+- **A portable copy's data:** `bin\data` in that copy's folder.
+- **A data folder you chose** with `--user-data-root`.
+- **A Memory Stick folder you chose** with `SR_MEMSTICK`. It can hold saves that are nowhere else.
+- **Factory reset backups:** a `-backup-<time>` copy of each folder the reset moved, next to where the folder was.
+- **The folder old versions used:** `%USERPROFILE%\Nakagawa\data`. Nakagawa never moves or deletes it.
+- **A data folder that is a junction or symbolic link.** The link and the folder it points to both stay.
+- **Steam:** the shortcut and pictures **Add to Steam** made, and the `shortcuts.vdf.nakagawa-backup-<time>` copies
+  next to Steam's `shortcuts.vdf`. Remove the shortcut in Steam.
+
 Factory reset supports separate config and data folders. A legacy Linux profile can also be reset when config and
 data name the same existing Nakagawa folder directly. In portable mode, with `--user-data-root`, or on Android,
 the data folder includes the config folder. Nakagawa stops with `FACTORY_RESET_UNVERIFIED_ROOT` and leaves the

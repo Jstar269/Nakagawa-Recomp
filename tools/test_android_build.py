@@ -1461,6 +1461,22 @@ class AndroidAppContractTests(unittest.TestCase):
         # The third caller is the exported-file job (#4212): one private copy, unpacked by the consume step.
         self.assertEqual(source.count("player_host_import_content_uri("), 3)
 
+    def test_the_launcher_opens_no_file_from_its_start(self) -> None:
+        """SDLActivity.onCreate (SDL3 3.4.22) hands the path of the start intent's data to
+        onNativeDropFile, and the player opens a dropped file. The launcher clears that data before
+        SDL's onCreate runs; its pickers answer through onActivityResult with an intent of their own.
+        An SDL update needs a new look at where SDLActivity reads an intent, so the version is
+        pinned here too."""
+        java = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
+                ).read_text(encoding="utf-8")
+        create = java.split("protected void onCreate(Bundle savedInstanceState) {", 1)[1].split("\n    }\n", 1)[0]
+        clear = "        Intent start = getIntent();\n        if (start != null) start.setData(null);\n"
+        self.assertIn(clear, create)
+        self.assertLess(create.index(clear), create.index("super.onCreate(savedInstanceState);"))
+        self.assertNotIn("setIntent(", java)
+        deps = (ANDROID / "app/deps.cmake").read_text(encoding="utf-8")
+        self.assertRegex(deps, r"set\(NK_SDL3_COMMIT [0-9a-f]{40}\)\s+# release-3\.4\.22\n")
+
     def test_saves_use_a_transient_directory_grant(self) -> None:
         java = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
                 ).read_text(encoding="utf-8")
@@ -3105,7 +3121,7 @@ class AndroidPackageExportTests(unittest.TestCase):
             self.assertIsNotNone(line, name)
             assert line is not None
             self.assertIn(self.nk_cli.ANDROID_NDK_VERSION, line.group(1), name)
-        # The result card sends the export to the folder the app's launcher imports from.
+        # The app's launcher imports from this folder.
         launcher = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" /
                     "nakagawa" / "LauncherActivity.java").read_text(encoding="utf-8")
         self.assertIn('getExternalFilesDir("package-import")', launcher)
@@ -3113,7 +3129,9 @@ class AndroidPackageExportTests(unittest.TestCase):
         self.assertIn('applicationId = "io.github.jstar269.nakagawa"', gradle)
         steps = re.search(r"#define NK_UI_EN_REMOVE_ANDROID_STEPS (.*)", text)
         assert steps is not None
-        self.assertIn("Android/data/io.github.jstar269.nakagawa/files/package-import/", steps.group(1))
+        # Over USB only the one file: the app cannot read folders copied that way (#5535).
+        self.assertIn(".nkandroid", steps.group(1))
+        self.assertNotIn("folder", steps.group(1))
 
     def test_an_export_builds_only_the_stock_package(self) -> None:
         stock = mock.Mock(enhancement_package=None, experimental_60hz=False,
