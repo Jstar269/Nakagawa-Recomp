@@ -696,8 +696,8 @@ static void test_save_load_round_trip(void) {
  * and lets the short last one through. */
 static void test_a_write_lost_in_the_middle_keeps_the_file(void) {
     printf("[INPUT_PROFILE_TEST] A write lost in the middle keeps the old file...\n");
-    const char *path = "input_profile_lost_write_test.json";
-    const char *tmp = "input_profile_lost_write_test.json.tmp";
+    const char *path = SR_SELFTEST_BUILD_ROOT "/input_profile_lost_write_test.json";
+    const char *tmp = SR_SELFTEST_BUILD_ROOT "/input_profile_lost_write_test.json.tmp";
     char diag[256];
     static NkInputProfileFile doc, loaded;
     nk_input_profile_file_init_default(&doc);
