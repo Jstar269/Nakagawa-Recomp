@@ -537,8 +537,11 @@ client already speaks, so the same client serves Local play and Online play.
   say so before a game starts; turning Local play off and on again offers the new one.
 - **The host** (`src/core/nk_adhoc_lan_host.c`; its lobby adapted from PPSSPP's `proAdhocServer.cpp` at
   `3bc60270`, `derived-translated`; its data relay written from the wire format the project's own client
-  implements) runs inside the hosting game, from the game's ad hoc start (`sceNetAdhocctlInit`) to its end (Term,
-  the end of the run, or Local play turned off), on the address the card named and the ports `27312` and `27313`.
+  implements) runs inside the hosting game, from the game's ad hoc start (`sceNetAdhocctlInit`) to its end
+  (`sceNetAdhocctlTerm`, the end of the run, or Local play turned off), on the address the card named and the ports
+  `27312` and `27313`. `sceNetAdhocTerm` alone closes only the game's own sockets: the console is still in its group,
+  so the room stays. Turning Local play off reaches a running game through a file the launcher writes; if that file
+  can't be written, the launcher says that the running game keeps its room until it closes.
   When the room opens and when it closes, the runtime writes `BOOT_EVENT phase=local_play_room state=open` or
   `state=closed`, and the game's title page says "this device hosts the room" only between the two
   ([#4747](https://github.com/Jstar269/Nakagawa-Recomp/issues/4747)).
@@ -550,6 +553,9 @@ client already speaks, so the same client serves Local play and Online play.
   so while the hosting game is paused the room waits and nobody is timed out for it. What the others send meanwhile
   is read when it resumes, and is not counted as a flood. A joining player whose game
   stays paused longer than the idle limit (15 seconds) leaves the room, as a PSP that stops answering does.
+  The host keeps its two ports open during a pause, and on Android while the game is in the background: someone who
+  joins then waits, and gets an answer when the game goes on. If Android ends the game in the background, the room
+  ends with it.
 - **Unencrypted.** The traffic is plain TCP: devices on the network can read it, and any program that speaks this
   protocol can join the room. The card says so.
 - **Launch.** The launcher exports `SR_LOCAL_PLAY_HOST` (`a.b.c.d/nn`) beside `SR_ADHOC_ENABLED=1` and

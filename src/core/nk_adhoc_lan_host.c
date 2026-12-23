@@ -22,8 +22,8 @@
  *   - Non-blocking Winsock2 or POSIX sockets pumped by the caller, with no thread, no select and
  *     no status log. Each connection's bytes are queued, bounded, and written as the peer reads.
  *   - Refused where PPSSPP accepts: a source outside loopback and the served subnet (before any
- *     byte is read); a connection over the bounds of nk_adhoc_lan_host.h; a MAC already logged in
- *     (PPSSPP logs it and accepts it); a group-address (multicast) MAC; a nickname with a control
+ *     byte is read); a connection over the bounds of nk_adhoc_lan_host.h; a MAC already logged in,
+ *     bytes 1 to 5 compared (PPSSPP logs it and accepts it); a group-address (multicast) MAC; a nickname with a control
  *     byte (below 0x20, or 0x7F) before its first zero byte; a client that sends more lobby
  *     packets per second than the limit. Each closes the connection, as PPSSPP's logout_user
  *     closes the stream for the requests it refuses.
@@ -806,7 +806,9 @@ static uint32_t new_player_id(NkLanHost *h) {
 
 /* login_user_data: the product code (nine characters A-Z or 0-9), then the MAC (neither all ones
  * nor all zero), then the nickname, in PPSSPP's order; then this project's rules: no group MAC,
- * no MAC another player holds. A login that fails any closes the connection. */
+ * no MAC another player holds. Two MACs that differ only in the first byte count as one, as they
+ * do in the games' runtime (hle_network.c, is_mac_match), which could not tell the two players
+ * apart (#5063). A login that fails any closes the connection. */
 static void host_login(NkLanHost *h, int pi, const uint8_t *pkt) {
     Player *p = &h->players[pi];
     char product[NK_RELAY_PRODUCT_LEN + 1u];
@@ -819,7 +821,7 @@ static void host_login(NkLanHost *h, int pi, const uint8_t *pkt) {
     for (unsigned i = 0u; i < NK_LAN_HOST_MAX_LOBBY && ok; i++) {
         const Player *o = &h->players[i];
         if ((int)i != pi && o->state == LOBBY_PLAYER && !o->link.closing &&
-            memcmp(o->mac, mac, NK_RELAY_MAC_LEN) == 0)
+            memcmp(o->mac + 1, mac + 1, NK_RELAY_MAC_LEN - 1u) == 0)
             ok = false;
     }
     if (!ok) {

@@ -960,6 +960,27 @@ static void test_backlog_after_a_pause(bool opened_in_pause) {
     rig_stop(&r);
 }
 
+/* The host keeps its ports open while its game is paused (on Android, also in the background): a
+ * player who logs in then waits, however long, and is in the room when the game goes on (#5063). */
+static void test_login_during_a_pause(void) {
+    Raw b = {.fd = T_INV};
+    Rig r;
+    if (!rig_start(&r, NULL)) return;
+    nk_lan_host_pump(r.h);
+    raw_open(&b, nk_lan_host_lobby_port(r.h), 0u, 0);
+    uint8_t login[NK_LOBBY_LOGIN_SIZE];
+    (void)nk_lobby_login(login, MAC_B, "Joiner", PRODUCT);
+    size_t sent = 0u;
+    backlog_send(&b, login, sizeof login, &sent);
+    CHECK(!b.closed && sent == sizeof login, "a paused host still takes a connection");
+    nk_lan_host_pause_for_test(r.h, 180000u);
+    SPIN_UNTIL(&r, stats(&r).players == 1u, 2000u);
+    CHECK(stats(&r).players == 1u && stats(&r).closed_handshake == 0u && !raw_closed(&b),
+          "who joined during the pause is in the room after it");
+    raw_close(&b);
+    rig_stop(&r);
+}
+
 /* A pause excuses only what its length allows: 100 seconds at 50 datagrams a second is 5000, so
  * 6000 at once are a flood. */
 static void test_flood_after_a_pause(void) {
@@ -1068,6 +1089,20 @@ static void test_hostile_lobby(void) {
     CHECK(closed_after(&r, &dup, login, sizeof login) && stats(&r).players == 1u && !raw_closed(&a),
           "a second login with the same MAC is refused; the first player stays");
     raw_close(&dup);
+    /* So is one that differs in the first byte only: the games' runtime takes both for one player,
+     * because it compares bytes 1 to 5 (#5063). */
+    {
+        uint8_t near_mac[6], near_login[NK_LOBBY_LOGIN_SIZE];
+        memcpy(near_mac, MAC_A, sizeof near_mac);
+        near_mac[0] ^= 0x04u;
+        (void)nk_lobby_login(near_login, near_mac, "Third", PRODUCT);
+        const uint32_t refused = stats(&r).closed_bad_login;
+        raw_open(&dup, lp, 0u, 0);
+        CHECK(closed_after(&r, &dup, near_login, sizeof near_login) && stats(&r).players == 1u &&
+                  stats(&r).closed_bad_login == refused + 1u && !raw_closed(&a),
+              "a login whose MAC differs in the first byte only is refused; the first player stays");
+        raw_close(&dup);
+    }
 
     /* Wrong-state requests from a logged-in player end it, as PPSSPP's server does. */
     const uint32_t ws = stats(&r).closed_wrong_state;
@@ -2300,6 +2335,7 @@ int main(void) {
     test_idle_timeout_and_stalled_host();
     test_backlog_after_a_pause(false);
     test_backlog_after_a_pause(true);
+    test_login_during_a_pause();
     test_flood_after_a_pause();
     test_hostile_lobby();
     test_slow_lobby_reader();

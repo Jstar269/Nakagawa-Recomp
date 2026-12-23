@@ -38437,8 +38437,22 @@ int main(int argc, char **argv) {
                 assert(!s_app2->settings.local_play && s_app2->settings.local_play_consent[0] == '\0');
                 assert(nk_platform_file_exists(off_path));
                 assert(strstr(s_app2->local_play_notice, "left its room") != NULL);
-                s_app2->is_game_running = false;
                 (void)remove(off_path);
+                /* A file that cannot be written (here its folder is missing) reaches no running
+                   game: Local play is off from the next one, and the notice says that this one
+                   keeps its room (#5063). */
+                assert(player_app_local_play_card_join(s_app2, "192.168.1.20"));
+                assert(player_app_local_play_turn_on(s_app2));
+                snprintf(s_app2->boot_event_file_path, sizeof(s_app2->boot_event_file_path),
+                         "%s%cno-such-folder%cboot-events.log", native_test_get_root(),
+                         nk_platform_path_separator(), nk_platform_path_separator());
+                assert(nk_launch_adhoc_off_path(s_app2->boot_event_file_path, off_path,
+                                                sizeof(off_path)));
+                player_app_set_local_play(s_app2, false);
+                assert(!s_app2->settings.local_play && !nk_platform_file_exists(off_path));
+                assert(strstr(s_app2->local_play_notice, "keeps its room until it closes") != NULL &&
+                       strstr(s_app2->local_play_notice, "left its room") == NULL);
+                s_app2->is_game_running = false;
             }
         }
 

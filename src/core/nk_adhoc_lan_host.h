@@ -32,8 +32,9 @@
  *   - the host never connects out, opens no file, and takes no address, port or path from a
  *     packet: the only addresses it uses are its own and those of the peers it accepted.
  * Identity is a claim, not authentication: a data connection belongs to the logged-in player whose
- * source address and MAC it names, a duplicate MAC is refused at login, and nicknames with a
- * control character are refused. Traffic is plain TCP: anyone on the same network can read it.
+ * source address and MAC it names, a duplicate MAC (its first byte aside) is refused at login, and
+ * nicknames with a control character are refused. Traffic is plain TCP: anyone on the same network
+ * can read it.
  *
  * The host is single-threaded: one thread calls every function of one host. nk_lan_host_pump does
  * a bounded amount of non-blocking work and returns (NK_LAN_HOST_FRAMES_PER_PUMP below, and a

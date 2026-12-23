@@ -5944,6 +5944,7 @@ static void test_settings_pages(void) {
             "up to 16 players.";
         CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, dump, sizeof(dump)) &&
                   dump_says(dump, "Devices on 192.168.1.0/24 can join") &&
+                  dump_says(dump, "The hosting device also sees each player's IP address") &&
                   strstr(dump, "\"TURN ON\"") != NULL && strstr(dump, "\"NOT NOW\"") != NULL &&
                   strstr(dump, "\"HOST HERE\"") != NULL &&
                   strstr(dump, "\"JOIN ANOTHER DEVICE\"") != NULL &&
