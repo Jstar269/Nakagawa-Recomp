@@ -9252,9 +9252,10 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
     return true;
 }
 
-const char *player_package_not_ready_text(NkHostKind host) {
-    return host == NK_HOST_ANDROID ? NK_UI_STR(ADAPTER_IMPORT_FAILED)
-                                   : NK_UI_STR(ADAPTER_PACKAGE_NOT_READY);
+const char *player_package_not_ready_text(NkHostKind host, bool importing) {
+    if (host != NK_HOST_ANDROID) return NK_UI_STR(ADAPTER_PACKAGE_NOT_READY);
+    /* A plain Play whose installed build stopped being usable imported nothing (#4932). */
+    return importing ? NK_UI_STR(ADAPTER_IMPORT_FAILED) : NK_UI_STR(SHARED_PACKAGE_TO_PHONE);
 }
 
 /* Whether adding the disc again puts the game's data folder back: only a title whose data
@@ -9287,7 +9288,8 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
         player_app_set_error(app, "RUNTIME_PACKAGE_NOT_READY", "Game not ready",
                              work->replace_refused
                                  ? NK_UI_STR(ADAPTER_REPLACE_REFUSED)
-                                 : player_package_not_ready_text(nk_platform_host_kind()),
+                                 : player_package_not_ready_text(nk_platform_host_kind(),
+                                                                 work->add_android_package),
                              "Back to library", VIEW_LIBRARY);
         player_set_boundary_text(app, work->package_error[0] ? work->package_error :
                                      "The game build is missing or incompatible.");

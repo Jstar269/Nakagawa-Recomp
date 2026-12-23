@@ -986,6 +986,10 @@ typedef enum {
 } NkHostKind;
 
 NkHostKind nk_platform_host_kind(void);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* An NkHostKind for nk_platform_host_kind to answer instead of the real host; -1: the real one. */
+extern int nk_platform_test_host_kind;
+#endif
 
 /* What kind of device this is, beside which system it runs (#5109): a Steam Deck is a Linux PC
    and a TV box runs Android, but neither is used like a desk computer. Decided once, from what

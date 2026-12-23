@@ -552,6 +552,10 @@ extern bool (*nk_title_manifest_test_folder_usable)(const char *path);
    installed package's move aside, 2 the new one's move into place, 4 the old one's move back
    after that fails, 8 the packages folder's sync after both moves (0 turns it off). */
 void nk_title_manifest_test_fail_android_replace_steps(unsigned steps);
+/* The free space an Android package import sees, and, when not 0, the OS error it reads after a
+   step failed. */
+extern bool (*nk_title_manifest_test_available_bytes)(const char *path, uint64_t *available);
+extern int nk_title_manifest_test_import_os_error;
 /* Runs where the inbox comparison has its result and is about to read every input's
    stamp again before giving it. */
 void nk_title_manifest_test_set_android_inbox_checkpoint(

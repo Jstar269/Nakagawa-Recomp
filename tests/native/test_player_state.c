@@ -5223,16 +5223,33 @@ static void test_launch_failure_cards_lead_with_a_sentence(void) {
     PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(PlayerLaunchWork));
     assert(app != NULL && work != NULL);
     nk_library_init(&app->library);
-    assert(strcmp(player_package_not_ready_text(NK_HOST_ANDROID),
+    assert(strcmp(player_package_not_ready_text(NK_HOST_ANDROID, true),
                   "Choose the game's .nkandroid file again, then try importing.") == 0);
-    assert(strcmp(player_package_not_ready_text(NK_HOST_WINDOWS),
-                  "This game isn't ready to start yet. Build or repair its game files, then try again.") == 0);
+    /* #4932: Play on an installed build that stopped being usable imported nothing. */
+    assert(strcmp(player_package_not_ready_text(NK_HOST_ANDROID, false),
+                  "Use Build for Android in Nakagawa on a computer, then copy the build to this "
+                  "device.") == 0);
+    for (int importing = 0; importing < 2; ++importing)
+        assert(strcmp(player_package_not_ready_text(NK_HOST_WINDOWS, importing != 0),
+                      "This game isn't ready to start yet. Build or repair its game files, then try "
+                      "again.") == 0);
     work->game_index = -1;
     work->failed_step = PLAYER_LAUNCH_STEP_PACKAGE;
     strcpy(work->package_error, "Package staging failed.");
     assert(!player_app_launch_finish(app, work));
-    assert(strcmp(app->last_error.message, player_package_not_ready_text(nk_platform_host_kind())) == 0);
+    assert(strcmp(app->last_error.message, player_package_not_ready_text(nk_platform_host_kind(), false)) == 0);
     assert(strcmp(app->last_error.boundary_text, work->package_error) == 0);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    /* On a device the card asks for the file again only after a launch that was to import it. */
+    nk_platform_test_host_kind = NK_HOST_ANDROID;
+    for (int importing = 0; importing < 2; ++importing) {
+        work->add_android_package = importing != 0;
+        assert(!player_app_launch_finish(app, work));
+        assert(strcmp(app->last_error.message,
+                      player_package_not_ready_text(NK_HOST_ANDROID, importing != 0)) == 0);
+    }
+    nk_platform_test_host_kind = -1;
+#endif
     /* #4895: this launch names no title that takes its data from the disc, so the card does
        not say to add the disc again. The staging decision test has the title that does. */
     memset(work, 0, sizeof(*work));
@@ -7314,6 +7331,22 @@ static uint8_t *bundle_test_pack(const char *source, const char *disc, size_t *o
     return buf;
 }
 
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+#if defined(_WIN32)
+static const int android_disk_full_error = 112; /* ERROR_DISK_FULL */
+#else
+static const int android_disk_full_error = ENOSPC;
+#endif
+static int android_staging_left(const char *destination);
+static const char *g_android_space_path;
+/* The library's volume has one byte left. */
+static bool android_little_space(const char *path, uint64_t *available) {
+    assert(strcmp(path, g_android_space_path) == 0);
+    *available = 1u;
+    return true;
+}
+#endif
+
 static void test_android_package_import_validates_before_publish(void) {
     const NkTitleEntry *title = NULL;
     for (int i = 0; i < nk_title_catalog_count && !title; i++) {
@@ -7381,8 +7414,31 @@ static void test_android_package_import_validates_before_publish(void) {
     assert(nk_rename_utf8(inbox_identity, path) == 0);
     assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
         false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
-    assert(strstr(reason, "title input identity") && strstr(reason, "free space"));
+    /* #4932: free space is not the cause, so the reason does not name it. */
+    assert(strcmp(reason, "Could not stage the inbox package and its title input identity.") == 0);
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    /* The same failed copy, with the system saying that the disk is full. */
+    nk_title_manifest_test_import_os_error = android_disk_full_error;
+    assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
+        false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
+    nk_title_manifest_test_import_os_error = 0;
+    assert(strcmp(reason, "Could not stage the inbox package and its title input identity. Your "
+                          "device doesn't have enough free space. Free some space, then try "
+                          "again.") == 0);
+    assert(android_staging_left(destination) == 0);
+#endif
     assert(nk_rename_utf8(path, inbox_identity) == 0);
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    /* Too little room for the package: nothing is copied, and the reason says so. */
+    nk_title_manifest_test_available_bytes = android_little_space;
+    g_android_space_path = destination;
+    assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
+        false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
+    nk_title_manifest_test_available_bytes = NULL;
+    assert(strcmp(reason, "Could not create private staging for the Android package. Your device "
+                          "doesn't have enough free space. Free some space, then try again.") == 0);
+    assert(android_staging_left(destination) == 0 && nk_platform_path_missing(installed));
+#endif
     /* The package and its completion record can otherwise agree while omitting a guest module. */
     assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
         false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
@@ -8617,7 +8673,8 @@ static void test_android_inbox_replace_and_play(void) {
         nk_title_manifest_test_fail_android_replace_steps(step);
         assert(!nk_launch_replace_android_package(inbox, destination, &game, reason, sizeof(reason)));
         nk_title_manifest_test_fail_android_replace_steps(0u);
-        assert(strcmp(reason, NK_UI_EN_ADAPTER_REPLACE_KEPT) == 0);
+        assert(strcmp(reason, "The new build couldn't be put in place, so your installed build "
+                              "was kept.") == 0);
         bundle_test_tree_digest(installed, now);
         assert(strcmp(now, old_build) == 0);
         assert(android_staging_left(destination) == 0);

@@ -6491,18 +6491,72 @@ static bool package_import_copy(const char *from, const char *to, const char *re
     return ok && nk_platform_sync_dir(parent);
 }
 
-static bool package_import_artifacts(const char *source, const char *destination) {
+/* The completion manifest of the package in `folder`, or NULL. The caller frees it. */
+static JsonNode *package_import_manifest(const char *folder) {
     char path[NK_MAX_PATH * 2], error[128];
     char *text = NULL;
     size_t length = 0;
-    if (!nk_platform_mkdir_p_private(destination) ||
-        !package_import_copy(source, destination, NK_AOT_COMPLETION_MANIFEST) ||
-        !package_direct_file(destination, NK_AOT_COMPLETION_MANIFEST, path, sizeof(path)) ||
+    if (!package_direct_file(folder, NK_AOT_COMPLETION_MANIFEST, path, sizeof(path)) ||
         !package_read_json(path, 1024u * 1024u, NULL, &text, &length, error, sizeof(error))) {
-        return false;
+        return NULL;
     }
     JsonNode *manifest = json_parse(text, length, error, sizeof(error));
     free(text);
+    return manifest;
+}
+
+static bool package_import_add_size(const char *folder, const char *relative, uint64_t *total) {
+    char path[NK_MAX_PATH * 2];
+    int64_t size = package_direct_file(folder, relative, path, sizeof(path))
+        ? nk_platform_get_file_size(path) : -1;
+    if (size < 0 || (uint64_t)size > UINT64_MAX - *total) return false;
+    *total += (uint64_t)size;
+    return true;
+}
+
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+bool (*nk_title_manifest_test_available_bytes)(const char *path, uint64_t *available);
+int nk_title_manifest_test_import_os_error;
+static bool package_import_available_bytes(const char *path, uint64_t *available) {
+    return nk_title_manifest_test_available_bytes
+        ? nk_title_manifest_test_available_bytes(path, available)
+        : nk_platform_available_disk_bytes(path, available);
+}
+static int package_import_os_error(void) {
+    return nk_title_manifest_test_import_os_error ? nk_title_manifest_test_import_os_error
+                                                  : nk_platform_last_os_error();
+}
+#else
+static bool package_import_available_bytes(const char *path, uint64_t *available) {
+    return nk_platform_available_disk_bytes(path, available);
+}
+static int package_import_os_error(void) { return nk_platform_last_os_error(); }
+#endif
+
+/* Whether the files Import copies out of `source` and `inbox` are larger than the space left
+ * where `root` is. False when a file or the space cannot be read: the copy names that fault. */
+static bool package_import_lacks_space(const char *source, const char *inbox,
+                                       const char *identity_relative, const char *root) {
+    uint64_t needed = 0u, available = 0u;
+    JsonNode *manifest = package_import_manifest(source);
+    if (!manifest) return false;
+    const JsonNode *artifacts = obj_get(manifest, "artifacts");
+    bool ok = artifacts && artifacts->type == JSON_ARRAY &&
+              package_import_add_size(source, NK_AOT_COMPLETION_MANIFEST, &needed) &&
+              package_import_add_size(inbox, identity_relative, &needed);
+    for (size_t i = 0; ok && i < artifacts->u.arr.count; i++) {
+        const char *relative = NULL;
+        ok = package_string(obj_get(artifacts->u.arr.items[i], "path"), &relative) &&
+             package_import_add_size(source, relative, &needed);
+    }
+    json_free(manifest);
+    return ok && package_import_available_bytes(root, &available) && available < needed;
+}
+
+static bool package_import_artifacts(const char *source, const char *destination) {
+    if (!nk_platform_mkdir_p_private(destination) ||
+        !package_import_copy(source, destination, NK_AOT_COMPLETION_MANIFEST)) return false;
+    JsonNode *manifest = package_import_manifest(destination);
     if (!manifest) return false;
     const JsonNode *artifacts = obj_get(manifest, "artifacts");
     bool ok = artifacts && artifacts->type == JSON_ARRAY && artifacts->u.arr.count != 0;
@@ -7581,6 +7635,9 @@ static bool android_package_install(
     char leaf[40];
     bool created = false;
     bool keep_staging = false; /* it holds the only copy of the old build */
+    bool writing = false;
+    bool no_space = false;
+    bool in_place = false;     /* the new build is where the old one was */
     if (!inbox || !*inbox || !iso_path || !*iso_path ||
         !nk_manifest_normalize_disc_id(disc_id, disc)) goto done;
     snprintf(package_relative, sizeof(package_relative), "packages/%s", disc);
@@ -7596,12 +7653,15 @@ static bool android_package_install(
         (replace ? !nk_platform_dir_exists(target) || package_path_is_symlink(target) ||
                        !package_path_is_within(user_data_root, target)
                  : !nk_platform_path_missing(target))) goto done;
-    failure = "Could not create private staging for the Android package.";
+    failure = NK_UI_STR(ADAPTER_IMPORT_STAGING);
     if (!nk_platform_random_bytes(nonce, sizeof(nonce))) goto done;
     snprintf(leaf, sizeof(leaf), ".android-import-%02x%02x%02x%02x%02x%02x%02x%02x",
              (unsigned)nonce[0], (unsigned)nonce[1], (unsigned)nonce[2], (unsigned)nonce[3],
              (unsigned)nonce[4], (unsigned)nonce[5], (unsigned)nonce[6], (unsigned)nonce[7]);
-    failure = NK_UI_STR(ADAPTER_IMPORT_STAGING);
+    no_space = package_import_lacks_space(source, inbox, identity_relative, user_data_root);
+    if (no_space) goto done;
+    writing = true;
+    nk_platform_clear_stream_error(); /* what `done` reads is then this import's own */
     if (!package_join_path(staging, sizeof(staging), user_data_root, leaf) ||
         !nk_platform_path_missing(staging) || !nk_platform_mkdir_p_private(staging)) goto done;
     created = true;
@@ -7670,6 +7730,7 @@ static bool android_package_install(
             goto done;
         }
         /* Both moves are done: from here the new build is in place, and a failure says so. */
+        in_place = true;
         failure = NK_UI_STR(ADAPTER_REPLACE_UNCONFIRMED);
         if (android_replace_step_fails(ANDROID_REPLACE_SYNC) || !nk_platform_sync_dir(packages))
             goto done;
@@ -7687,9 +7748,14 @@ static bool android_package_install(
     return true;
 
 done:
+    /* Read before the clean-up below can change it. The space can also run out during the copy. */
+    if (writing && failure && !in_place &&
+        nk_platform_os_error_is_disk_full(package_import_os_error())) no_space = true;
     if (created && !keep_staging && !nk_platform_remove_tree(staging, NULL))
         fprintf(stderr, "[PLAYER] Android package import staging could not be removed.\n");
-    if (failure && reason && reason_size) snprintf(reason, reason_size, "%s", failure);
+    if (failure && reason && reason_size)
+        snprintf(reason, reason_size, "%s%s%s", failure, no_space ? " " : "",
+                 no_space ? NK_UI_STR(ADAPTER_IMPORT_NO_SPACE) : "");
     return false;
 }
 

@@ -2732,7 +2732,14 @@ NkDeviceForm nk_platform_device_form(void) {
     return (NkDeviceForm)form;
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+int nk_platform_test_host_kind = -1;
+#endif
+
 NkHostKind nk_platform_host_kind(void) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (nk_platform_test_host_kind >= 0) return (NkHostKind)nk_platform_test_host_kind;
+#endif
 #if defined(__ANDROID__)   /* before __linux__, which Android also defines */
     return NK_HOST_ANDROID;
 #elif defined(__APPLE__)

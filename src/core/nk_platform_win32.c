@@ -2707,7 +2707,14 @@ const char *nk_platform_android_package_inbox(void) {
     return NULL;
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+int nk_platform_test_host_kind = -1;
+#endif
+
 NkHostKind nk_platform_host_kind(void) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (nk_platform_test_host_kind >= 0) return (NkHostKind)nk_platform_test_host_kind;
+#endif
     return NK_HOST_WINDOWS;
 }
 
