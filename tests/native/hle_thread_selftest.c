@@ -19371,7 +19371,7 @@ static void test_msg_dialog_abort_sequence(void) {
     expect(utility_call(&cpu, NID_MSG_DIALOG_UPDATE, 1u) == 0u, "Update after Abort: 0");
     expect(utility_status(&cpu, NID_MSG_DIALOG_STATUS) == 3u, "GetStatus after that Update: 3");
     expect(MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x1cu) == 2u,
-           "the aborted dialog finishes with result 2 (the PPSSPP reference value)");
+           "the aborted dialog finishes with common result 2 (this model's value, not PSP-measured)");
     expect(utility_call(&cpu, NID_MSG_DIALOG_ABORT, 0u) == 0x80110001u, "Third abort: 80110001");
     expect(utility_call(&cpu, NID_MSG_DIALOG_SHUTDOWN, 0u) == 0u, "ShutdownStart: 0");
     expect(utility_call(&cpu, NID_MSG_DIALOG_ABORT, 0u) == 0x80110001u, "During shutdown: 80110001");
