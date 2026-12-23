@@ -168,6 +168,9 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   1/w. Where q is zero or below, a PSP shows the texture's last texel (public pspautotests recording, not
   a measurement of this project): a triangle all behind the projection gets that texel here, and one that
   q = 0 crosses goes to `ge.c` for the `texture` reason, as does a slope level of detail, which reads 1/w.
+- A side declared larger than 512 (up to 32768) decodes its first 512 texels, and the coordinates follow
+  the declared size (`ge_tex_fetch_size`, #5675): a clamped axis repeats texel 511, as a PSP does in the
+  public pspautotests recording. With mip levels such a texture goes to `ge.c` for the `mips` reason.
 
 ### Phase 3 — full GE on GPU / cleanup
 

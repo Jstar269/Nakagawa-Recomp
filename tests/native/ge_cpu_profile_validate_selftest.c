@@ -794,6 +794,104 @@ static void test_ge_projected_texture(void) {
     printf("PROJECTED_TEXTURE cases=%u\n", (unsigned)(sizeof cases / sizeof cases[0]) + 1u);
 }
 
+/* ---- Textures declared larger than 512 (#5675) ----
+ *
+ * The coordinates follow the size TEXSIZE declares, but the GE reads 512 texels a side: a clamped
+ * axis repeats texel 511 past it (the public pspautotests recording gpu/textures/size) and a
+ * repeating one takes the index modulo 512. The texture's rows and columns past 511 hold a colour
+ * no pixel may show. */
+#define TSZ_LIST  0x08116000u
+#define TSZ_VERTS 0x08118000u
+#define TSZ_TEX   0x08800000u
+#define TSZ_FB    0x04150000u
+#define TSZ_STRAY 0xFFFF00FFu
+
+static void test_ge_texture_declared_size(void) {
+    static const struct {
+        const char *name;
+        uint32_t wlog2, hlog2, wrap;
+        int along_v, xform;       /* the coordinate that runs over the declared size; transform mode */
+        uint32_t filter;
+    } cases[] = {
+        { "declared_size[1024x1 clamp]", 10u, 0u, 0x101u, 0, 0, 0u },
+        { "declared_size[1024x1 clamp, linear]", 10u, 0u, 0x101u, 0, 0, 0x101u },
+        { "declared_size[1024x1 repeat]", 10u, 0u, 0u, 0, 0, 0u },
+        { "declared_size[1x1024 clamp]", 0u, 10u, 0x101u, 1, 0, 0u },
+        { "declared_size[1x1024 repeat]", 0u, 10u, 0u, 1, 0, 0u },
+        { "declared_size[32768x1 clamp]", 15u, 0u, 0x101u, 0, 0, 0u },
+        { "declared_size[1024x1 clamp, transform]", 10u, 0u, 0x101u, 0, 1, 0u },
+        { "declared_size[512x1 clamp]", 9u, 0u, 0x101u, 0, 0, 0u },
+    };
+    static const float identity43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    static const float identity44[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        const uint32_t w = 1u << cases[k].wlog2, h = 1u << cases[k].hlog2;
+        const uint32_t bufw = w < 4u ? 4u : w > 1024u ? 1024u : w;
+        const uint32_t rows = h > 1024u ? 1024u : h, size = cases[k].along_v ? h : w;
+        for (uint32_t y = 0; y < rows; y++)
+            for (uint32_t x = 0; x < bufw; x++) {
+                const uint32_t i = cases[k].along_v ? y : x;
+                MEM_W32(TSZ_TEX + (y * bufw + x) * 4u, i > 511u ? TSZ_STRAY : 0xFF000000u | (i & 0xFFu) | ((i >> 8) << 8));
+            }
+        for (uint32_t i = 0; i < 256u * 2u; i++) MEM_W32(TSZ_FB + i * 4u, 0u);
+        const float s1 = cases[k].xform ? 1.0f : (float)size;
+        const float x0 = cases[k].xform ? -1.0f : 0.0f, x1 = cases[k].xform ? 1.0f : 256.0f;
+        const float y0 = cases[k].xform ? -1.0f : 0.0f, y1 = cases[k].xform ? 1.0f : 2.0f;
+        for (unsigned i = 0; i < 4u; i++) {
+            const float a = (i & 1u) ? s1 : 0.0f;
+            const float v[5] = { cases[k].along_v ? 0.0f : a, cases[k].along_v ? a : 0.0f,
+                                 (i & 1u) ? x1 : x0, (i & 2u) ? y1 : y0, 0.0f };
+            memcpy(SR_HOST(TSZ_VERTS + i * 20u), v, sizeof v);
+        }
+        s_pc = TSZ_LIST;
+        W(0x10, 0x080000); W(0x13, 0);
+        W(0x9C, TSZ_FB & 0xFFFFFFu); W(0x9D, ((TSZ_FB >> 8) & 0xFF0000u) | 256u);
+        W(0xD2, 3); W(0xD3, 0);
+        W(0xD4, 0); W(0xD5, (1u << 10) | 255u);
+        W(0xD6, 0); W(0xD7, 0xFFFF);
+        W(0x1C, 1); W(0x1D, 0); W(0x17, 0); W(0x1F, 0);
+        for (uint32_t r = 0x20; r <= 0x28; r++) W(r, 0);
+        W(0xE7, 1); W(0xE8, 0); W(0xE9, 0); W(0x50, 1);
+        W(0x42, f24(128.0f)); W(0x43, f24(1.0f)); W(0x44, f24(100.0f));
+        W(0x45, f24(128.0f)); W(0x46, f24(1.0f)); W(0x47, f24(30000.0f));
+        W(0x4C, 0); W(0x4D, 0);
+        matrix(0x3A, 0x3B, identity43, 12);
+        matrix(0x3C, 0x3D, identity43, 12);
+        matrix(0x3E, 0x3F, identity44, 16);
+        W(0x48, f24(1.0f)); W(0x49, f24(1.0f)); W(0x4A, 0); W(0x4B, 0);
+        W(0xA0, TSZ_TEX & 0xFFFFFFu); W(0xA8, ((TSZ_TEX >> 8) & 0xFF0000u) | bufw);
+        W(0xB8, (cases[k].hlog2 << 8) | cases[k].wlog2);
+        W(0xC0, 0); W(0xC2, 0); W(0xC3, 3); W(0xC6, cases[k].filter); W(0xC7, cases[k].wrap); W(0xC8, 0);
+        W(0xC9, 3u | 0x100u); W(0xCB, 0);
+        W(0x1E, 1);
+        W(0x12, 3u | (3u << 7) | (cases[k].xform ? 0u : 1u << 23));
+        prim(4u, 4u, TSZ_VERTS);
+        W(0x0C, 0);
+        expect(ge_run_list(TSZ_LIST, 0) == 0, cases[k].name, "list did not reach END");
+        unsigned wrong = 0;
+        char what[160] = "";
+        for (uint32_t px = 0; px < 256u; px++) {
+            const uint32_t got = MEM_R32(TSZ_FB + px * 4u) & 0xFFFFFFu;   /* alpha keeps the stencil */
+            /* Texel floor(u); linear: the tap floor(u - 0.5) and, at a step of 2, half the next one. */
+            const double u = ((double)px + 0.5) * (double)size / 256.0;
+            const int clamped = cases[k].wrap != 0u;
+            int texel = (int)floor(cases[k].filter ? u - 0.5 : u), next = texel + 1;
+            texel = clamped ? (texel > 511 ? 511 : texel) : texel & 511;
+            next = clamped ? (next > 511 ? 511 : next) : next & 511;
+            int r = texel & 0xFF, g = texel >> 8;
+            if (cases[k].filter) { r = (r + (next & 0xFF)) / 2; g = (g + (next >> 8)) / 2; }
+            const uint32_t want = (uint32_t)r | ((uint32_t)g << 8);
+            if (got != want && !wrong++)
+                snprintf(what, sizeof what, "pixel %u shows %06x, texel %d is %06x", (unsigned)px, (unsigned)got,
+                         texel, (unsigned)want);
+        }
+        char all[200];
+        snprintf(all, sizeof all, "%u of 256 pixels wrong, the first: %s", wrong, what);
+        expect(wrong == 0u, cases[k].name, all);
+    }
+    printf("TEXTURE_DECLARED_SIZE cases=%u\n", (unsigned)(sizeof cases / sizeof cases[0]));
+}
+
 static void test_ge_texture_mip_levels(void) {
     enum { RED = 0, GREEN = 1, BLUE = 2 };
     static const struct {
@@ -6352,6 +6450,7 @@ int main(int argc, char **argv) {
     test_vram_mirror_cpu_stores();
     test_ge_zbuf_span_bounds_cache();
     test_ge_projected_texture();
+    test_ge_texture_declared_size();
     test_ge_texture_mip_levels();
     test_ge_mip_use_trace_routes();
     test_ge_matrix_cursors();

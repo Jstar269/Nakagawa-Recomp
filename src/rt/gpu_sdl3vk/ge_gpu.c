@@ -2120,7 +2120,7 @@ static int texture_rows_held(void) {
     const Target *src = target_containing(off);
     if (!src || !src->gpu_valid || tgt_rows(src) >= FB_H) return 1;
     const uint32_t bpp = src->fmt == 3u ? 4u : 2u;
-    return (off - src->fba) / bpp / src->stride + (uint32_t)s_ge->tex_h <= tgt_rows(src);
+    return (off - src->fba) / bpp / src->stride + (uint32_t)ge_tex_fetch_size(s_ge->tex_h) <= tgt_rows(src);
 }
 
 /* Guest memory keeps the top-left device pixel of each scale x scale cell, so a readback takes
@@ -5245,7 +5245,8 @@ static int begin_target(void) {
 
 /* ---- texture cache (RAM textures, decoded by ge.c's reference sampler) ------------------- */
 
-/* Source bytes of one texture level (level 0, or a mip level: same format and swizzle). */
+/* Source bytes of one texture level (level 0, or a mip level: same format and swizzle) of the
+ * declared size tw x th, of which the GE reads at most 512 x 512 texels (ge_tex_fetch_size). */
 static uint32_t tex_span_size(uint32_t bufw, int tw, int th) {
     uint32_t bpp_num;
     switch (s_ge->tex_fmt) {
@@ -5255,8 +5256,8 @@ static uint32_t tex_span_size(uint32_t bufw, int tw, int th) {
         default: bpp_num = 16; break;
     }
     uint32_t stride = bufw ? bufw : (uint32_t)tw;
-    uint32_t w = tw > 0 ? (uint32_t)tw : 1u;
-    uint32_t h = th > 0 ? (uint32_t)th : 1u;
+    uint32_t w = tw > 0 ? (uint32_t)ge_tex_fetch_size(tw) : 1u;
+    uint32_t h = th > 0 ? (uint32_t)ge_tex_fetch_size(th) : 1u;
     uint64_t bytes;
     if (s_ge->tex_fmt >= 8 && s_ge->tex_fmt <= 10) {
         uint32_t blocks_per_row = stride / 4u ? stride / 4u : 1u;
@@ -6301,7 +6302,9 @@ static uint32_t log2_pow2(uint32_t v) {
 static int tex_mip_chain_supported(void) {
     const GeState *g = s_ge;
     if (!g->tex_enable || g->clear || !g->tex_addr || !ge_tex_mip_active(g)) return 1;
-    if (g->tex_w <= 0 || g->tex_h <= 0 || g->tex_w > 512 || g->tex_h > 512) return 1;
+    if (g->tex_w <= 0 || g->tex_h <= 0) return 1;
+    /* The image holds level 0's first 512 texels a side (ge_tex_fetch_size): no halving chain. */
+    if (g->tex_w > GE_TEX_FETCH_MAX || g->tex_h > GE_TEX_FETCH_MAX) return 0;
     uint32_t wl = log2_pow2((uint32_t)g->tex_w), hl = log2_pow2((uint32_t)g->tex_h);
     if (g->tex_max_level > (wl > hl ? wl : hl)) return 0;
     for (uint32_t level = 1; level <= g->tex_max_level; level++) {
@@ -7792,8 +7795,8 @@ static uint64_t tex_movie_match(uint32_t levels) {
     SrMoviePicture pic;
     const uint32_t at = tex_canonical(s_ge->tex_addr);
     if (!sr_movie_find_pixel(at, s_ge->tex_bufw, s_ge->tex_fmt, &pic, NULL, NULL) &&
-        !sr_movie_find_copy(at, s_ge->tex_bufw, s_ge->tex_fmt, (uint32_t)s_ge->tex_w, (uint32_t)s_ge->tex_h,
-                            &pic))
+        !sr_movie_find_copy(at, s_ge->tex_bufw, s_ge->tex_fmt, (uint32_t)ge_tex_fetch_size(s_ge->tex_w),
+                            (uint32_t)ge_tex_fetch_size(s_ge->tex_h), &pic))
         return 0;
     s_cnt_movie_tex++;
     return pic.seq;
@@ -7978,7 +7981,7 @@ static const char *tex_capture_cached_source(const TexEnt *e) {
     if (!sparse) return NULL; /* Every active byte is covered by the eager VRAM copy. */
     if (vram) return "mixed sparse memory and VRAM mip chain";
     if (!e->shadow || e->shadow_gen != e->gen) return "missing current resident source";
-    if (e->addr != s_ge->tex_addr || e->w != s_ge->tex_w || e->h != s_ge->tex_h ||
+    if (e->addr != s_ge->tex_addr || e->w != ge_tex_fetch_size(s_ge->tex_w) || e->h != ge_tex_fetch_size(s_ge->tex_h) ||
         e->bufw != s_ge->tex_bufw || e->shadow_fmt != s_ge->tex_fmt ||
         e->shadow_swizzle != s_ge->tex_swizzle)
         return "resident texture layout differs";
@@ -8012,8 +8015,10 @@ static VkDescriptorSet tex_get(void) {
     s_tex_cur = NULL;
     s_hm_scratch = NULL;
     tex_xs_collect();
-    int w = s_ge->tex_w, h = s_ge->tex_h;
-    if (w <= 0 || h <= 0 || w > 512 || h > 512) return s_white_set;
+    /* A side declared above 512 holds its first 512 texels, sampled with the declared size's
+     * coordinates (ge_tex_fetch_size, #5675). */
+    int w = ge_tex_fetch_size(s_ge->tex_w), h = ge_tex_fetch_size(s_ge->tex_h);
+    if (w <= 0 || h <= 0) return s_white_set;
     unsigned filter = tex_filter_variant(s_ge->tex_filter);
     int min_linear = (filter & 2u) != 0, mag_linear = (filter & 1u) != 0;
     int clamp_u = s_ge->tex_wrap & 1, clamp_v = (s_ge->tex_wrap >> 8) & 1;
@@ -8021,7 +8026,7 @@ static VkDescriptorSet tex_get(void) {
                  | ((uint64_t)(uint32_t)w << 36) | ((uint64_t)(uint32_t)h << 46)
                  | ((uint64_t)s_ge->tex_swizzle << 56) | ((uint64_t)filter << 57)
                  | ((uint64_t)(unsigned)clamp_u << 59) | ((uint64_t)(unsigned)clamp_v << 60);
-    key ^= (uint64_t)s_ge->tex_bufw << 16;
+    key ^= (uint64_t)(s_ge->tex_bufw ? s_ge->tex_bufw : (uint32_t)s_ge->tex_w) << 16;   /* the pitch */
     if (s_ge->tex_fmt >= 4 && s_ge->tex_fmt <= 7)
         key ^= clut_hash() | 1;        /* distinct entry per (texture, palette) pair */
     /* Mip levels (#1373): every field that shapes the chain or its sampler is compared
@@ -8717,8 +8722,8 @@ static void build_state(int persp, int sprite, Batch *b) {
         if (g->tex_func & 0x100)   flags |= F_RGBA;
         if (g->tex_func & 0x10000) flags |= F_DBL;
         if (filter_variant == 0u) flags |= F_NEAREST;
-        b->pc.texsize[0] = (float)g->tex_w;
-        b->pc.texsize[1] = (float)g->tex_h;
+        b->pc.texsize[0] = (float)ge_tex_fetch_size(g->tex_w);
+        b->pc.texsize[1] = (float)ge_tex_fetch_size(g->tex_h);
         /* Automatic or slope level of detail, per fragment in psp.frag (#1373). Such a state
          * always samples a cached chain: a render target bound directly has no levels. */
         if (ge_tex_mip_active(g) && tex_lod_per_fragment(g->tex_level_mode)) {
@@ -8866,8 +8871,8 @@ static void build_state(int persp, int sprite, Batch *b) {
                 /* The texture's own size and clamp bits (#2052): psp.frag clamps or wraps each texel
                  * index at them, as ge.c does, not at the image's edge. A direct bind never has mip
                  * levels, so these per-fragment LOD lanes are free (F_LODFRAG is off). */
-                b->pc.texenv[3] = (float)g->tex_w;
-                b->pc.fogcol[3] = (float)g->tex_h;
+                b->pc.texenv[3] = (float)ge_tex_fetch_size(g->tex_w);
+                b->pc.fogcol[3] = (float)ge_tex_fetch_size(g->tex_h);
                 b->pc.cfg[1] |= (int32_t)(((g->tex_wrap & 1u) | (((g->tex_wrap >> 8) & 1u) << 1) |
                                            ((g->tex_filter & 1u) << 2) | (((g->tex_filter >> 8) & 1u) << 3)) << 24);
                 s_cnt_rtt_direct++;

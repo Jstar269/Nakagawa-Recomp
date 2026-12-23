@@ -236,6 +236,14 @@ static inline int ge_alpha_test_compare(uint32_t atest, int a) {
 /* A rasterized vertex: screen position, reciprocal clip-w (for persp-correct interp), UV,
  * colour, and per-vertex fog factor (1 = no fog). In transform mode u/v are stored
  * pre-multiplied by rw (texel coords over w). */
+/* TEXSIZE may declare a side of up to 32768 texels. The coordinates follow the declared size, but
+ * the GE reads at most 512 texels a side: a clamped axis repeats texel 511 past it (the public
+ * pspautotests recording gpu/textures/size, #5675), and a repeating axis takes the index's low nine
+ * bits. Both are what a side of 512 gives the same texel coordinate, so a backend may hold this
+ * many texels and sample them with the unchanged coordinate. */
+#define GE_TEX_FETCH_MAX 512
+static inline int ge_tex_fetch_size(int size) { return size > GE_TEX_FETCH_MAX ? GE_TEX_FETCH_MAX : size; }
+
 typedef struct GeVtx {
     float x, y, z, rw; float u, v; float fog; int r, g, b, a;
     /* 1: a projected texture coordinate (texture map mode 1, TEXGENMATRIX). Its u and v are then
@@ -1017,8 +1025,9 @@ uint32_t  ge_zbuf_stride(void);
 /* Colour-target pixel accesses the GE made in place and through the guest accessors. */
 void ge_fb_access_counts(unsigned long long *direct, unsigned long long *accessor);
 /* Decode the CURRENT texture (ge.tex_addr, tex_w x tex_h) to RGBA8 through the exact
- * sampler path the software rasterizer uses (swizzle + CLUT + format). out must hold
- * tex_w*tex_h words; layout is row-major, r|g<<8|b<<16|a<<24. */
+ * sampler path the software rasterizer uses (swizzle + CLUT + format). A side declared above
+ * GE_TEX_FETCH_MAX decodes that many texels (ge_tex_fetch_size). out must hold that many words
+ * a side; layout is row-major, r|g<<8|b<<16|a<<24. */
 void      ge_decode_tex_rgba(uint32_t *out);
 /* Decode mip level `level` (1-7) of the CURRENT texture the same way: the level's own
  * address, buffer width and size (tex_mip_*), with level 0's format, swizzle and CLUT

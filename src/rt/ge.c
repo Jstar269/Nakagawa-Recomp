@@ -2661,11 +2661,10 @@ static uint32_t texel_offset(uint32_t row_pitch_pixels, uint32_t u, uint32_t v, 
 static int tex_coord(int v, int size, int clamp_mode) {
     if (size <= 0) return 0;
     if (clamp_mode) {
-        if (v < 0) return 0;
-        if (v >= size) return size - 1;
-        return v;
+        const int last = ge_tex_fetch_size(size) - 1;
+        return v < 0 ? 0 : v > last ? last : v;
     }
-    return v & (size - 1) & 511;
+    return v & (size - 1) & (GE_TEX_FETCH_MAX - 1);
 }
 
 /* ---- DXT block decode (PSP layout: 2-bit index lines FIRST, then the two 565 colors;
@@ -2739,6 +2738,18 @@ static TexLevel tex_level(uint32_t level) {
     return t;
 }
 
+/* A level as a decode or a capture walks it: the texels the sampler can read (ge_tex_fetch_size),
+ * at the pitch the declared width gives. The standalone VRAM decoder shows whole surfaces. */
+static TexLevel tex_level_fetched(uint32_t level) {
+    TexLevel t = tex_level(level);
+    if (!t.bufw) t.bufw = (uint32_t)t.w;
+#ifndef SR_GE_VRAM_DECODER_CLI
+    t.w = ge_tex_fetch_size(t.w);
+    t.h = ge_tex_fetch_size(t.h);
+#endif
+    return t;
+}
+
 #ifndef SR_GE_VRAM_DECODER_CLI
 static const uint32_t capture_tex_bits[] = {16, 16, 16, 32, 4, 8, 16, 32};
 
@@ -2758,7 +2769,7 @@ static uint32_t capture_dxt_bytes(uint32_t rows) {
 }
 
 GeCaptureTextureStorage ge_capture_texture_storage(uint32_t level) {
-    const TexLevel t = tex_level(level);
+    const TexLevel t = tex_level_fetched(level);
     if (!capture_texture_layout(&t, level)) return GE_CAPTURE_TEXTURE_INVALID;
     const uint32_t stride = t.bufw ? t.bufw : (uint32_t)t.w;
     uint32_t extent = 0;
@@ -2793,7 +2804,7 @@ static int capture_texture_run(const TexLevel *t, const uint8_t *resident, uint3
 }
 
 int ge_capture_note_texture_level(uint32_t level, const uint8_t *resident, uint32_t available) {
-    const TexLevel t = tex_level(level);
+    const TexLevel t = tex_level_fetched(level);
     if (!g_ge_capture_active || !resident || !capture_texture_layout(&t, level)) return 0;
     const uint32_t width = (uint32_t)t.w, height = (uint32_t)t.h;
     const uint32_t stride = t.bufw ? t.bufw : width;
@@ -3198,57 +3209,57 @@ int ge_vram_decode_surface(uint32_t addr, uint32_t width, uint32_t height, uint3
  * unpack_color expansion — render-to-texture sources are re-decoded every frame and the
  * per-texel sample_tex call (wrap + swizzle offset math) dominates otherwise. */
 void ge_decode_tex_rgba(uint32_t *out) {
+    const TexLevel level0 = tex_level_fetched(0u);
+    const int w = level0.w, h = level0.h;
     if (!ge.tex_swizzle && ge.tex_fmt <= 3) {
         uint32_t bpp = ge.tex_fmt == 3 ? 4u : 2u;
         /* Rows are whole 16-byte lines, as the sampler reads them (ge_tex_row_bytes). */
-        uint32_t stride = ge_tex_row_bytes(ge.tex_bufw ? ge.tex_bufw : (uint32_t)ge.tex_w,
-                                           bpp * 8u) / bpp;
+        uint32_t stride = ge_tex_row_bytes(level0.bufw, bpp * 8u) / bpp;
         SrGuestRectSpan source;
         /* A texture given through the 0x042 or 0x046 VRAM mirror (#1049: a movie drawn as a
          * texture) is not host-contiguous, so no host pointer can cover it. Each row is read
          * with sr_guest_copy_in(), which translates it piece by piece the way texel loads
          * through that view do. Only a rectangle that leaves the arena decodes to zero. */
-        if (ge.tex_w > 0 && ge.tex_h > 0 && ge.tex_w <= 512 &&
-            sr_guest_rect_geometry(ge.tex_addr, 0u, 0u, stride, (uint32_t)ge.tex_w,
-                                   (uint32_t)ge.tex_h, bpp, &source) &&
+        if (w > 0 && h > 0 && w <= 512 &&
+            sr_guest_rect_geometry(ge.tex_addr, 0u, 0u, stride, (uint32_t)w,
+                                   (uint32_t)h, bpp, &source) &&
             sr_inrange_n(source.first, source.total_bytes) &&
             sr_guest_span_hits_swizzled_vram_mirror(source.first, source.total_bytes)) {
             uint8_t row[512u * 4u];
-            for (int v = 0; v < ge.tex_h; v++) {
-                uint32_t *dst = out + (uint32_t)v * (uint32_t)ge.tex_w;
+            for (int v = 0; v < h; v++) {
+                uint32_t *dst = out + (uint32_t)v * (uint32_t)w;
                 (void)sr_guest_copy_in(row, source.first + (uint32_t)v * source.row_pitch,
                                        source.row_bytes);
-                ge_direct_row(dst, row, ge.tex_w, ge.tex_fmt);
+                ge_direct_row(dst, row, w, ge.tex_fmt);
             }
             return;
         }
-        if (ge.tex_w <= 0 || ge.tex_h <= 0 ||
+        if (w <= 0 || h <= 0 ||
             !sr_guest_rect_readable(ge.tex_addr, 0u, 0u, stride,
-                                    (uint32_t)ge.tex_w, (uint32_t)ge.tex_h,
+                                    (uint32_t)w, (uint32_t)h,
                                     bpp, &source) ||
             !sr_guest_span_readable_current(source.first, source.total_bytes)) {
-            if (ge.tex_w > 0 && ge.tex_h > 0)
-                memset(out, 0, (size_t)ge.tex_w * (size_t)ge.tex_h * 4u);
+            if (w > 0 && h > 0)
+                memset(out, 0, (size_t)w * (size_t)h * 4u);
             return;
         }
         /* The rows are read through a host pointer, so the capture is told here, as the
          * scalar accessors tell it (ge_capture.h): the replay has only the pages it noted. */
         if (g_ge_capture_active) ge_capture_note_memory(source.first, source.total_bytes);
-        for (int v = 0; v < ge.tex_h; v++) {
-            uint32_t *dst = out + (uint32_t)v * (uint32_t)ge.tex_w;
+        for (int v = 0; v < h; v++) {
+            uint32_t *dst = out + (uint32_t)v * (uint32_t)w;
             ge_direct_row(dst, (const uint8_t *)SR_HOST(source.first + (uint32_t)v * source.row_pitch),
-                          ge.tex_w, ge.tex_fmt);
+                          w, ge.tex_fmt);
         }
         return;
     }
-    TexLevel level0 = tex_level(0u);
     tex_decode_host_begin(&level0);
     if (tex_decode_clut_fast(&level0, out)) { tex_decode_host_end(); return; }
-    for (int v = 0; v < ge.tex_h; v++)
-        for (int u = 0; u < ge.tex_w; u++) {
+    for (int v = 0; v < h; v++)
+        for (int u = 0; u < w; u++) {
             int r, g, b, a;
             sample_tex(u, v, &r, &g, &b, &a);
-            out[v * ge.tex_w + u] = (uint32_t)(r & 0xFF) | ((uint32_t)(g & 0xFF) << 8) |
+            out[v * w + u] = (uint32_t)(r & 0xFF) | ((uint32_t)(g & 0xFF) << 8) |
                                     ((uint32_t)(b & 0xFF) << 16) | ((uint32_t)(a & 0xFF) << 24);
         }
     tex_decode_host_end();
@@ -3257,7 +3268,7 @@ void ge_decode_tex_rgba(uint32_t *out) {
 /* GPU backend mip decode (#1373): one level through the per-level sampler path the
  * software rasterizer uses (sample_level_f), so format, swizzle and CLUT match level 0. */
 void ge_decode_tex_level_rgba(uint32_t level, uint32_t *out) {
-    TexLevel t = tex_level(level);
+    TexLevel t = tex_level_fetched(level);
     tex_decode_host_begin(&t);
     if (tex_decode_clut_fast(&t, out)) { tex_decode_host_end(); return; }
     for (int v = 0; v < t.h; v++)

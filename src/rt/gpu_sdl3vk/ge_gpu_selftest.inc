@@ -7667,10 +7667,11 @@ static int coherence_run_points(void) {
     return 1;
 }
 
-/* tex-projection (#5673): texture coordinates ge.c and the GPU path must read alike. Each cell
- * draws one PRIM over a hashed 8888 background on both and compares the pictures; `fell` is how many
- * primitives the GPU path must hand to ge.c for `reason`, and it may hand over no others. ge.c's own
- * picture is checked against the PSP's rule in ge-cpu-profile-validate-selftest (projected_texture). */
+/* tex-projection (#5673) and tex-declared-size (#5675): texture coordinates and sizes ge.c and the
+ * GPU path must read alike. Each cell draws one PRIM over a hashed 8888 background on both and
+ * compares the pictures; `fell` is how many primitives the GPU path must hand to ge.c for `reason`,
+ * and it may hand over no others. ge.c's own picture is checked against the PSP's rule in
+ * ge-cpu-profile-validate-selftest (projected_texture, declared_size). */
 #define TXC_TEX   0x08800000u
 #define TXC_CLUT  0x08300000u
 #define TXC_VERTS 0x08310000u
@@ -7834,6 +7835,24 @@ static int coherence_run_tex_projection(void) {
     return txc_run("tex-projection", cells, sizeof cells / sizeof cells[0],
                    "s and t are divided by q at each pixel as in ge.c; only a triangle that q = 0 crosses and a "
                    "slope level of detail stay on ge.c");
+}
+
+static int coherence_run_tex_declared_size(void) {
+    static const TxcCell cells[] = {
+        { "1024x4 clamp", 0, 0, 0, 0, 10, 2, 3, 0, 0x101u, 0u, 0, 4, 1, GEGPU_FALLBACK_MIPS, 0 },
+        { "1024x4 clamp, linear", 0, 0, 0, 0, 10, 2, 3, 0, 0x101u, 0x101u, 0, 4, 1, GEGPU_FALLBACK_MIPS, 0 },
+        { "1024x4 repeat, linear", 0, 0, 0, 0, 10, 2, 3, 0, 0u, 0x101u, 0, 4, 1, GEGPU_FALLBACK_MIPS, 0 },
+        { "1024x4 clamp, sprite", 0, 0, 0, 0, 10, 2, 3, 0, 0x101u, 0u, 0, 6, 1, GEGPU_FALLBACK_MIPS, 0 },
+        { "1024x4 clamp, transform", 0, 0, 0, 0.5f, 10, 2, 3, 0, 0x101u, 0u, 0, 4, 0, GEGPU_FALLBACK_MIPS, 0 },
+        { "512x32768 5551 clamp", 0, 0, 0, 0, 9, 15, 1, 0, 0x101u, 0u, 0, 4, 1, GEGPU_FALLBACK_MIPS, 0 },
+        { "512x1024 5551 repeat", 0, 0, 0, 0, 9, 10, 1, 0, 0u, 0u, 0, 4, 1, GEGPU_FALLBACK_MIPS, 0 },
+        { "1024x1024 CLUT8 swizzled", 0, 0, 0, 0, 10, 10, 5, 1, 0x101u, 0u, 0, 4, 1, GEGPU_FALLBACK_MIPS, 0 },
+        { "1024x1024 CLUT8", 0, 0, 0, 0, 10, 10, 5, 0, 0x100u, 0u, 0, 4, 1, GEGPU_FALLBACK_MIPS, 0 },
+        { "1024x4 with mip levels", 0, 0, 0, 0, 10, 2, 3, 0, 0x101u, 4u, 1, 4, 1, GEGPU_FALLBACK_MIPS, 2 },
+    };
+    return txc_run("tex-declared-size", cells, sizeof cells / sizeof cells[0],
+                   "a texture declared larger than 512 shows its first 512 texels a side at the declared size's "
+                   "coordinates, as in ge.c");
 }
 
 /* The stencil state the GPU path still leaves to ge.c (stencil_gpu_supported), on the current
@@ -21561,6 +21580,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "lines") == 0) return coherence_run_lines();
         if (strcmp(only, "points") == 0) return coherence_run_points();
         if (strcmp(only, "tex-projection") == 0) return coherence_run_tex_projection();
+        if (strcmp(only, "tex-declared-size") == 0) return coherence_run_tex_declared_size();
         if (strcmp(only, "rtt-1x-reads") == 0) return coherence_run_rtt_1x_reads();
         if (strcmp(only, "fallback-counts") == 0) return coherence_run_fallback_counts();
         if (strcmp(only, "fallback-notice") == 0) return coherence_run_fallback_notice();
@@ -21710,6 +21730,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_lines()) ok = 0;
     if (!coherence_run_points()) ok = 0;
     if (!coherence_run_tex_projection()) ok = 0;
+    if (!coherence_run_tex_declared_size()) ok = 0;
     if (!coherence_run_dst_read()) ok = 0;
     if (!coherence_run_stencil_once()) ok = 0;
     if (!coherence_run_stencil_order()) ok = 0;
