@@ -34,7 +34,9 @@ A host with no C compiler skips with a `TOOLCHAIN_MISSING:` reason. A host with 
 SDL3 development package or no OpenGL context through SDL (no EGL or GL driver) skips with a reason
 that names what is missing and carries no prefix. The hosted Python shards have gcc but lack SDL3
 and OpenGL support. The native GPU job sets `NK_GL_PRESENT_LOG=1` to print the harness output and
-requires both APIs on llvmpipe with no skips.
+requires both APIs on llvmpipe with no skips. It reads the presenter's `API` lines from that output;
+the GE harness writes `GEAPI` instead, so neither speaks for the other, and `GeShaderOnGlTests`
+itself fails under that setting when an API is missing.
 """
 
 from collections.abc import Mapping
@@ -46,6 +48,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -1043,7 +1046,8 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 4; i++) src[i] = slurp(argv[a + 1 + i]);
         ran++;
         if (src[0] && src[1] && src[2] && src[3] && gl_setup(src[0], src[1], src[2], src[3])) {
-            printf("API %s version=[%s] renderer=[%s]\n", argv[a], (const char *)glGetString(GE_GL_VERSION), (const char *)glGetString(GE_GL_RENDERER));
+            /* Not "API": hosted CI takes those lines as proof that the presenter ran. */
+            printf("GEAPI %s version=[%s] renderer=[%s]\n", argv[a], (const char *)glGetString(GE_GL_VERSION), (const char *)glGetString(GE_GL_RENDERER));
             all_cells(argv[a]);
         } else { printf("FAIL %s setup\n", argv[a]); s_fail++; }
         for (int i = 0; i < 4; i++) free(src[i]);
@@ -1257,11 +1261,18 @@ class GeShaderOnGlTests(unittest.TestCase):
             raise AssertionError(f"the harness failed ({run.returncode}):\n{cls.output}")
 
     def _apis(self) -> set[str]:
-        ran = set(re.findall(r"^API (\S+) ", self.output, re.MULTILINE))
+        ran = set(re.findall(r"^GEAPI (\S+) ", self.output, re.MULTILINE))
         missing = set(re.findall(r"^NOCONTEXT (\S+):", self.output, re.MULTILINE))
         self.assertEqual(ran | missing, GL_APIS, self.output)
         self.assertTrue(ran, self.output)
+        # Hosted CI's step reads only the presenter's APIs, so there a missing one fails here.
+        if os.environ.get("NK_GL_PRESENT_LOG") == "1":
+            self.assertEqual(ran, GL_APIS, f"hosted CI needs the GE cells on both APIs\n{self.output}")
         return ran
+
+    def test_no_line_passes_for_the_presenters(self) -> None:
+        self._apis()
+        self.assertNotRegex(self.output, r"(?m)^API ")
 
     def test_every_cell_matches_the_software_renderer(self) -> None:
         cells: dict[str, dict[str, dict[str, int]]] = {}
@@ -1290,6 +1301,18 @@ class GeShaderOnGlTests(unittest.TestCase):
 
 
 class GlPresentOutputTests(unittest.TestCase):
+    def test_hosted_ci_refuses_ge_cells_on_one_api(self) -> None:
+        harness = GeShaderOnGlTests("test_every_cell_matches_the_software_renderer")
+        for ran, missing in (("desktop-gl-3.3-core", "gles-3.0"), ("gles-3.0", "desktop-gl-3.3-core")):
+            harness.output = f"GEAPI {ran} version=[3.3] renderer=[synthetic]\nNOCONTEXT {missing}: synthetic\n"
+            with self.subTest(missing=missing):
+                with mock.patch.dict(os.environ, {"NK_GL_PRESENT_LOG": "1"}):
+                    with self.assertRaisesRegex(AssertionError, "hosted CI needs the GE cells on both APIs"):
+                        harness._apis()
+                with mock.patch.dict(os.environ):
+                    os.environ.pop("NK_GL_PRESENT_LOG", None)
+                    self.assertEqual(harness._apis(), {ran})
+
     def test_api_without_any_pixel_cases_fails(self) -> None:
         harness = GlPresentTests("test_every_presented_pixel_is_the_frame_pixel_it_covers")
         harness.returncode = 0

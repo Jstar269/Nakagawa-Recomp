@@ -927,25 +927,43 @@ class CiPathAdversarialTests(unittest.TestCase):
         self.assertEqual(result["run_python"], "true")
         self.assertEqual(result["run_native"], "true")
 
+    @staticmethod
+    def _tools_modules_named(source: str) -> set[str]:
+        """The tools/ modules a Python source imports, or names in a string that is only that name
+        (importlib.import_module("x"), a path's last part "x.py")."""
+        names: set[str] = set()
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Import):
+                names.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                names.update((node.module or "", *(alias.name for alias in node.names)))
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                names.add(node.value.rpartition("/")[2].removesuffix(".py"))
+        helpers = {f"tools/{name.rpartition('.')[2]}.py" for name in names if re.fullmatch(r"[\w.]+", name)}
+        return {helper for helper in helpers if (ROOT / helper).is_file()}
+
+    def test_tools_modules_named_sees_every_way_to_load_one(self) -> None:
+        expected = {"tools/test_ge_nonfinite_vertex.py"}
+        for source in ("import test_ge_nonfinite_vertex", "from tools import test_ge_nonfinite_vertex",
+                       "from tools.test_ge_nonfinite_vertex import PRELUDE",
+                       'importlib.import_module("test_ge_nonfinite_vertex")',
+                       'importlib.import_module("tools.test_ge_nonfinite_vertex")',
+                       'spec_from_file_location("x", ROOT / "tools" / "test_ge_nonfinite_vertex.py")',
+                       'open("tools/test_ge_nonfinite_vertex.py")'):
+            with self.subTest(source=source):
+                self.assertEqual(self._tools_modules_named(source), expected)
+        self.assertEqual(self._tools_modules_named('"""See test_ge_nonfinite_vertex for more."""'), set())
+
     def test_gl_tests_import_only_modules_that_start_the_job_they_run_in(self) -> None:
         """The native gpu job runs tools/test_gl_*.py and allows no skip, but an edit to another test
-        module does not start it: a helper imported from one could break on a pull request whose
+        module does not start it: a helper loaded from one could break on a pull request whose
         own checks stay green."""
         modules = sorted((ROOT / "tools").glob("test_gl_*.py"))
         self.assertTrue(modules)
         for module in modules:
-            for node in ast.walk(ast.parse(module.read_text(encoding="utf-8"))):
-                if isinstance(node, ast.Import):
-                    names = [alias.name for alias in node.names]
-                elif isinstance(node, ast.ImportFrom):
-                    names = [node.module or "", *(alias.name for alias in node.names)]
-                else:
-                    continue
-                for name in {name.rpartition(".")[2] for name in names}:
-                    helper = f"tools/{name}.py"
-                    if (ROOT / helper).is_file():
-                        with self.subTest(module=module.name, helper=helper):
-                            self.assertEqual(classify([helper])["run_native"], "true")
+            for helper in sorted(self._tools_modules_named(module.read_text(encoding="utf-8"))):
+                with self.subTest(module=module.name, helper=helper):
+                    self.assertEqual(classify([helper])["run_native"], "true")
 
     def test_tests_only_change_skips_native_and_windows(self) -> None:
         """A change made only of tests no native or Windows gate runs skips both jobs."""
