@@ -490,10 +490,10 @@ Do not rename, remove or rewrite modules in the original image.
 | `UPDATE_CHECKSUM_WRONG_FILE` | player | The release's checksum file is for another file than this system's download. |
 | `UPDATE_DOWNLOAD_CANCELLED` | player | The update download was cancelled. |
 | `UPDATE_DOWNLOAD_REMOVED` | player | The checked download is no longer in its folder. |
-| `UPDATE_HASH_MISMATCH` | player | The download did not match the release's SHA-256. |
+| `UPDATE_HASH_MISMATCH` | player | The download did not match the release's SHA-256, when it arrived or when it was checked again at Install. Nakagawa deletes it; when it cannot, the message does not say so. Nothing is installed. |
 | `UPDATE_INCOMPLETE_DOWNLOAD` | player | The download is not the size the release lists. |
 | `UPDATE_INSTALLED_BY_SETUP` | player | This copy was installed with Setup, so it updates by running the new release's Setup. |
-| `UPDATE_INSTALL_ARCHIVE_UNVERIFIED` | player | Linux could not verify a sealed copy of the downloaded archive against the signed checksum. Download the new version again. |
+| `UPDATE_INSTALL_ARCHIVE_UNVERIFIED` | player | The downloaded file could not be read again before unpacking, for example because another program was writing it, or on Linux no sealed copy of it could be made. Nothing is installed. Download the new version again. |
 | `UPDATE_INSTALL_EXISTS` | player | The new version is already unpacked. |
 | `UPDATE_INSTALL_INCOMPLETE` | player | What was unpacked is not a whole release, so Nakagawa removed it: a file the release's `SHA256SUMS.txt` lists, or the player itself, is missing, or there is no `SHA256SUMS.txt`. On Linux also a link, a special file or an entry outside the archive's one folder, or a player that is not marked as a program. The download was checked before, so on Windows a missing file means unpacking lost it, often to Windows Security. |
 | `UPDATE_INSTALL_LEFTOVER` | player | A folder Nakagawa did not make is where the new version unpacks. (Nakagawa's own unpack left by an interrupted install is removed on the next try.) |

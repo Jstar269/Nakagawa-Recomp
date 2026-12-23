@@ -889,8 +889,8 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                         *result = settings_op(PLAYER_UI_SETTINGS_CHECK_UPDATES);
                     }
                     /* A refused download still has its release page, where the
-                       user can download it by hand. */
-                    if (step == PLAYER_UI_UPDATE_FAILED &&
+                       user can download it by hand, unless the refusal says not to. */
+                    if (step == PLAYER_UI_UPDATE_FAILED && !model->update_distrusted &&
                         model->update_failed_step == PLAYER_UI_UPDATE_DOWNLOADING &&
                         model->update_page_url && model->update_page_url[0] &&
                         nk_ui_button(ui, PLAYER_UI_ID_UPDATE_PAGE, NK_UI_STR(SETTINGS_OPEN_RELEASE_PAGE), 0u)) {

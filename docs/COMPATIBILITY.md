@@ -44,7 +44,7 @@ LittleBigPlanet has an Experimental Ace package.
 level, and nothing past the start of that level has been checked. Its Ace package is off by default, and the version
 that ships hasn't been measured at 60 updates a second ([what is known](#title-compatibility)).
 
-**Linux** x64 is Experimental. No published release has carried a Linux player yet; a release may carry an
+**Linux** x64 is Experimental. No release up to v0.0.4 has a Linux player; a later one may carry an
 Experimental archive ([install and what to check](SETUP.md#linux-x64-archive-experimental)), and the player also
 builds from source. Hosted CI builds the runtime and the player on Linux and smoke-tests them without a display; a
 window, sound and controllers on a real Linux desktop are unreported

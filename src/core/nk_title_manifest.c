@@ -7186,6 +7186,7 @@ typedef enum {
     BUNDLE_TOO_LARGE,
     BUNDLE_DAMAGED,
     BUNDLE_WRITE_FAILED,
+    BUNDLE_BLOCKED,       /* a folder the app may not use is in the way, and stays there */
     BUNDLE_CANCELLED
 } BundleResult;
 
@@ -7197,8 +7198,14 @@ void nk_title_manifest_test_fail_android_file_step(unsigned step) {
     s_bundle_step = 0u;
 }
 static bool bundle_step_fails(void) { return s_bundle_fail_step != 0u && ++s_bundle_step == s_bundle_fail_step; }
+bool (*nk_title_manifest_test_folder_usable)(const char *path);
+static bool bundle_folder_usable(const char *path) {
+    return nk_platform_dir_usable(path) &&
+           (!nk_title_manifest_test_folder_usable || nk_title_manifest_test_folder_usable(path));
+}
 #else
 static bool bundle_step_fails(void) { return false; }
+static bool bundle_folder_usable(const char *path) { return nk_platform_dir_usable(path); }
 #endif
 
 /* The steps of android_package_install's swap a test can fail, as bits
@@ -7283,6 +7290,7 @@ static void bundle_say(char *error, size_t size, BundleResult result) {
         : result == BUNDLE_OTHER_GAME ? NK_UI_STR(ANDROID_FILE_OTHER_GAME)
         : result == BUNDLE_TOO_LARGE ? NK_UI_STR(ANDROID_FILE_TOO_LARGE)
         : result == BUNDLE_WRITE_FAILED ? NK_UI_STR(ANDROID_FILE_WRITE_FAILED)
+        : result == BUNDLE_BLOCKED ? NK_UI_STR(ANDROID_FILE_BLOCKED)
         : result == BUNDLE_CANCELLED ? NK_UI_STR(ANDROID_FILE_CANCELLED)
         : NK_UI_STR(ANDROID_FILE_DAMAGED);
     snprintf(error, size, "%s", text);
@@ -7423,6 +7431,37 @@ static BundleResult bundle_write_entries(FILE *in, const BundleEntry *entries, u
     return fgetc(in) == EOF && !ferror(in) ? BUNDLE_OK : BUNDLE_DAMAGED;
 }
 
+/* A folder at `path` that this app may not list or change, as one copied over USB is (#5535), gets
+ * another name in the same folder, "<path>-unusable-<tag>". Its content cannot be
+ * read, so it cannot be deleted from here either. A usable folder stays, and so does its content. */
+static bool bundle_rename_aside(const char *path, const char *tag) {
+    char aside[NK_MAX_PATH * 2];
+    int n = snprintf(aside, sizeof(aside), "%s-unusable-%s", path, tag);
+    if (n <= 0 || (size_t)n >= sizeof(aside) || bundle_step_fails() ||
+        nk_rename_noreplace_utf8(path, aside) != 0) {
+        fprintf(stderr, "[PLAYER] %s cannot be used and could not be renamed.\n", path);
+        return false;
+    }
+    printf("[PLAYER] %s cannot be used; renamed to %s.\n", path, aside);
+    return true;
+}
+
+static bool bundle_set_unusable_aside(const char *path, const char *tag) {
+    return !nk_platform_dir_exists(path) || bundle_folder_usable(path) || bundle_rename_aside(path, tag);
+}
+
+/* The inbox's two folders, and this disc's folder in each, out of the way when they are unusable. */
+static bool bundle_clear_way(const char *inbox, const char *disc, const char *tag) {
+    static const char *const kinds[2] = {"title-input-identities", "packages"};
+    for (size_t i = 0u; i < 2u; i++) {
+        char parent[NK_MAX_PATH * 2], own[NK_MAX_PATH * 2];
+        if (!package_join_path(parent, sizeof(parent), inbox, kinds[i]) ||
+            !package_join_path(own, sizeof(own), parent, disc) ||
+            !bundle_set_unusable_aside(parent, tag) || !bundle_set_unusable_aside(own, tag)) return false;
+    }
+    return true;
+}
+
 /* Move the staged folders into the inbox, a folder already there for this disc aside first, and
  * put everything back as it was when a step fails. */
 static bool bundle_publish(const char *inbox, const char *stage, const char *disc) {
@@ -7487,13 +7526,19 @@ bool nk_title_manifest_unpack_android_file(const char *file_path, const char *di
     uint8_t nonce[8];
     char leaf[24];
     if (!package_join_path(unpack, sizeof(unpack), inbox, ".unpack") ||
-        !nk_platform_mkdir_p_private(inbox) || !nk_platform_remove_tree(unpack, NULL) ||
         !nk_platform_random_bytes(nonce, sizeof(nonce))) goto done;
     int n = snprintf(leaf, sizeof(leaf), "%02x%02x%02x%02x%02x%02x%02x%02x",
                      (unsigned)nonce[0], (unsigned)nonce[1], (unsigned)nonce[2], (unsigned)nonce[3],
                      (unsigned)nonce[4], (unsigned)nonce[5], (unsigned)nonce[6], (unsigned)nonce[7]);
-    if (n <= 0 || (size_t)n >= sizeof(leaf) || !package_join_path(stage, sizeof(stage), unpack, leaf) ||
-        !nk_platform_mkdir_p_private(stage)) goto done;
+    if (n <= 0 || (size_t)n >= sizeof(leaf) || !package_join_path(stage, sizeof(stage), unpack, leaf)) goto done;
+    if (!bundle_set_unusable_aside(inbox, leaf)) {
+        result = BUNDLE_BLOCKED;
+        goto done;
+    }
+    if (!nk_platform_mkdir_p_private(inbox)) goto done;
+    /* A staging folder that cannot be deleted holds such a folder: it goes aside too. */
+    if (!nk_platform_remove_tree(unpack, NULL) && !bundle_rename_aside(unpack, leaf)) goto done;
+    if (!nk_platform_mkdir_p_private(stage)) goto done;
     staged = true;
     result = bundle_write_entries(in, entries, count, stage);
     if (result != BUNDLE_OK) goto done;
@@ -7502,7 +7547,8 @@ bool nk_title_manifest_unpack_android_file(const char *file_path, const char *di
         result = BUNDLE_DAMAGED;
         goto done;
     }
-    result = bundle_publish(inbox, stage, disc) ? BUNDLE_OK : BUNDLE_WRITE_FAILED;
+    result = !bundle_clear_way(inbox, disc, leaf) ? BUNDLE_BLOCKED
+             : bundle_publish(inbox, stage, disc) ? BUNDLE_OK : BUNDLE_WRITE_FAILED;
 done:
     if (in) fclose(in);
     free(entries);
