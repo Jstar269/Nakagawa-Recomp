@@ -10,6 +10,518 @@
   "split": [
     "test_production_smoke"
   ],
+  "allowed_skips": [
+    {
+      "tests": [
+        "test_analysis_ir.AnalysisIrModuleGateTests"
+      ],
+      "reason": "the showcase PRXs need PSPDEV",
+      "runs_in": "native_tools: Run the analysis IR module gate on the showcase PRXs"
+    },
+    {
+      "tests": [
+        "test_gl_present.GlPresentTests"
+      ],
+      "reason": "no SDL3 development package",
+      "runs_in": "native_tools: Run the OpenGL presenter test on Mesa llvmpipe"
+    },
+    {
+      "tests": [
+        "test_hle_title_config_behavior"
+      ],
+      "reason": "no make with pkg-config sdl3 and vulkan",
+      "runs_in": "native_tools: Run title-configured HLE behaviour tests on Linux"
+    },
+    {
+      "tests": [
+        "test_homebrew_corpus.CorpusRuntimeSmokeTests.test_gu_cube_runtime_smoke"
+      ],
+      "reason": "opt in with NK_HOMEBREW_RUNTIME_REQUIRED=1",
+      "runs_in": "native_tools: Run the pinned gu-cube player smoke"
+    },
+    {
+      "tests": [
+        "test_profile_zero_e2e.ProfileZeroManifestTests.test_package_and_runtime_route_assert_all_profile_zero_cases"
+      ],
+      "reason": "public runtime link dependency is unavailable",
+      "runs_in": "native_tools: Build and run the profile-zero production route on Linux"
+    },
+    {
+      "tests": [
+        "test_native_host_backends.NativeHostBackendTests.test_audio_host_backend"
+      ],
+      "reason": "SDL3 headers not available",
+      "why": "No job runs them yet (#5730)."
+    },
+    {
+      "tests": [
+        "test_sched_invariants.NovbpaceSemanticsTests.test_pace_setup_binary_execution",
+        "test_sched_invariants.PauseRuntimeAssertionTests.test_time_refresh_aborts_inside_the_pause_loop"
+      ],
+      "reason": "run through `make sched-selftest`",
+      "runs_in": "native_tools: Run Linux scheduler selftest matrix"
+    },
+    {
+      "tests": [
+        "test_shader_embed.Fsr3FrameGenerationShaderSetTests.test_embeddings_recompile_with_the_pinned_dxc",
+        "test_shader_embed.Fsr3ShaderSetTests.test_embeddings_recompile_with_the_pinned_dxc"
+      ],
+      "reason": "no DXC",
+      "runs_in": "native_tools: Reproduce the FSR 3 shaders with the pinned DXC"
+    },
+    {
+      "tests": [
+        "test_shader_embed.ShaderEmbedTests.test_ui_shader_embeddings_recompile_with_pinned_tool"
+      ],
+      "reason": "glslc is unavailable",
+      "runs_in": "native_tools: Reproduce the GLSL shaders with the pinned glslc"
+    },
+    {
+      "tests": [
+        "test_contrib_check.TestStrictCompileIncludePath.test_every_unit_including_a_player_header_compiles",
+        "test_contrib_check.TestStrictCompileOnUnchangedMain.test_no_unchanged_source_fails_the_strict_compile"
+      ],
+      "reason": "is not installed",
+      "runs_in": "native_tools: Compile every C source as contrib-check does"
+    },
+    {
+      "tests": [
+        "test_contrib_check.TestStrictCompileOnUnchangedMain.test_no_unchanged_source_fails_the_strict_compile"
+      ],
+      "reason": "needs the generated header build/cosim/cosim_recomp_funcs.h",
+      "runs_in": "native_tools: Compile every C source as contrib-check does"
+    },
+    {
+      "tests": [
+        "test_showcase.LinuxLinkLineTests"
+      ],
+      "reason": "needs make and a system SDL3",
+      "runs_in": "native_tools: Run the Python tests that need SDL3 or a cross compiler"
+    },
+    {
+      "tests": [
+        "test_codegen_gate_b_encoding.TestGateBElfEncodingAudit"
+      ],
+      "reason": "mipsel-linux-gnu-gcc not available",
+      "runs_in": "native_tools: Run the Python tests that need SDL3 or a cross compiler",
+      "runner": "github-hosted"
+    },
+    {
+      "tests": [
+        "test_format_portability_check.TestFormatPortabilityCheck.test_float_math_flags_satisfy_the_core_fp_guard"
+      ],
+      "reason": "cannot build 32-bit x86",
+      "runs_in": "native_tools: Run the Python tests that need SDL3 or a cross compiler",
+      "runner": "github-hosted"
+    },
+    {
+      "tests": [
+        "test_homebrew_corpus.CorpusPinTests.test_installed_pspdev_carries_exactly_the_pinned_sources"
+      ],
+      "reason": "PSPDEV samples are not installed",
+      "runs_in": "native_tools: Run the Python tests that need SDL3 or a cross compiler"
+    },
+    {
+      "tests": [
+        "test_homebrew_corpus.CorpusPinTests.test_pinned_samples_build_to_guest_elfs"
+      ],
+      "reason": "corpus build was not requested",
+      "runs_in": "native_tools: Run the Python tests that need SDL3 or a cross compiler"
+    },
+    {
+      "tests": [
+        "test_showcase.ShowcaseRelocationTests"
+      ],
+      "reason": "needs a system SDL3",
+      "runs_in": "native_tools: Run the built showcase demos from another folder"
+    },
+    {
+      "tests": [
+        "test_platform_ladder.HostileEnvironmentTests.test_generator_ignores_ambient_runtime_output_controls",
+        "test_platform_ladder.HostileEnvironmentTests.test_zero_runs_with_empty_dataroot_and_wrong_cwd",
+        "test_platform_ladder.MutationKillTests.test_m3_generic_workload_does_not_require_dataroot",
+        "test_platform_ladder.MutationKillTests.test_m7_verify_refuses_a_build_whose_stubs_swap_two_nids",
+        "test_platform_ladder.MutationKillTests.test_m9_flipping_expected_result_kills_fpu_word_gate"
+      ],
+      "reason": "SDL3 dependency (headers or library) is missing",
+      "runs_in": "native_tools: Run the slow Python tests that need SDL3 (nightly)"
+    },
+    {
+      "tests": [
+        "test_production_smoke.TestCodegenStageReuse.test_compiled_stage_packages_the_bytes_regeneration_packages"
+      ],
+      "reason": "SDL3 dependency is missing",
+      "runs_in": "native_tools: Run the slow Python tests that need SDL3 (nightly)"
+    },
+    {
+      "tests": [
+        "test_linux_portable.BuiltArchiveTests"
+      ],
+      "reason": "set NK_LINUX_PORTABLE_BUILD=1",
+      "runs_in": "native_tools: Run the slow Python tests that need SDL3 (nightly)"
+    },
+    {
+      "tests": [
+        "test_prep_fail_closed.CliFailClosedTests.test_cli_prepare_stages_an_archive_disc_through_the_player"
+      ],
+      "reason": "nakagawa_player is not built",
+      "runs_in": "native_tools: Run the slow Python tests that need SDL3 (nightly)"
+    },
+    {
+      "tests": [
+        "test_android_build"
+      ],
+      "reason": "a JDK (javac) is required",
+      "why": "No job runs them yet (#5498).",
+      "runner": "self-hosted"
+    },
+    {
+      "tests": [
+        "test_android_toolchain"
+      ],
+      "reason": "needs a JDK",
+      "why": "No job runs them yet (#5498).",
+      "runner": "self-hosted"
+    },
+    {
+      "tests": [
+        "test_android_build.AndroidPageAlignmentCheckTests.test_zipalign_holds_a_stored_library_to_a_16_kb_boundary"
+      ],
+      "reason": "no zipalign",
+      "why": "No job runs them yet (#5498).",
+      "runner": "self-hosted"
+    },
+    {
+      "tests": [
+        "test_android_sysroot.BuildTests.test_crt_objects_and_stubs_are_built_for_the_api_level",
+        "test_android_sysroot.BuildTests.test_the_extra_stubs_are_built_unversioned"
+      ],
+      "reason": "set NK_ANDROID_LLVM_BIN",
+      "why": "No job runs them yet (#5498)."
+    },
+    {
+      "tests": [
+        "test_android_stubgen.LinkTests.test_the_stub_links_and_exports_the_versioned_symbols"
+      ],
+      "reason": "no clang and llvm-readelf",
+      "why": "No job runs them yet (#5498).",
+      "runner": "github-hosted"
+    },
+    {
+      "tests": [
+        "test_android_build.AndroidShowcaseBuildTests"
+      ],
+      "reason": "no Android showcase build to check",
+      "runs_in": "android_build: Check the showcase title libraries"
+    },
+    {
+      "tests": [
+        "test_android_build.AndroidApkLicenceTextTests"
+      ],
+      "reason": "NK_ANDROID_EXPORT_APK names no",
+      "runs_in": "android_build: Check the licence texts in the debug APK"
+    },
+    {
+      "tests": [
+        "test_android_build.AndroidPackageExportRouteTests"
+      ],
+      "reason": "NK_ANDROID_EXPORT_APK names no",
+      "runs_in": "android_build: Run the Build for Android export route"
+    },
+    {
+      "tests": [
+        "test_android_build.AndroidApkPageAlignmentTests"
+      ],
+      "reason": "NK_ANDROID_APK names no file",
+      "why": "It checks the release APK, which no hosted job builds; the release steps run it (docs/ANDROID_DEVELOPMENT.md, \"The release APK\")."
+    },
+    {
+      "tests": [
+        "test_android_build.AndroidJniLibsPageAlignmentTests"
+      ],
+      "reason": "NK_ANDROID_JNILIBS names no folder",
+      "why": "It checks a staged jniLibs folder, which no hosted job builds; the release steps run it (docs/ANDROID_DEVELOPMENT.md)."
+    },
+    {
+      "tests": [
+        "test_player_package_route.TestPlayerPackageRoute.test_homebrew_eboot_imports_and_builds_as_experimental",
+        "test_player_package_route.TestPlayerPackageRoute.test_homebrew_finds_its_own_files_in_its_memory_stick_folder",
+        "test_player_package_route.TestPlayerPackageRoute.test_homebrew_second_folder_stop_keeps_folders_out_of_the_report",
+        "test_player_package_route.TestPlayerPackageRoute.test_prepare_build_failure_stops_with_code_4",
+        "test_player_package_route.TestPlayerPackageRoute.test_prepare_on_an_uncatalogued_disc_stops_at_the_title_list",
+        "test_player_package_route.TestPlayerPackageRoute.test_prepare_refuses_another_disc_before_writing_anything",
+        "test_player_package_route.TestPlayerPackageRoute.test_prepare_refuses_another_disc_in_any_accepted_form_leaving_nothing"
+      ],
+      "reason": "requires mingw32-make",
+      "runs_in": "windows_runtime: Run the homebrew import routes on the fixtures built from source"
+    },
+    {
+      "tests": [
+        "test_player_package_route.TestPlayerPackageRoute.test_prepare_without_build_tools_stops_with_code_3"
+      ],
+      "reason": "the build tools download (and its consent card) is Windows-only",
+      "runs_in": "windows_runtime: Run the homebrew import routes on the fixtures built from source"
+    },
+    {
+      "tests": [
+        "test_player_package_route.TestPlayerPackageRoute.test_release_zip_builds_a_title_with_only_its_own_prereqs"
+      ],
+      "reason": "names no staged release prereqs/ folder",
+      "runs_in": "windows_runtime: Build a title with only the release ZIP's prerequisites"
+    },
+    {
+      "tests": [
+        "test_player_package_determinism.TestPlayerPackageDeterminism",
+        "test_player_package_route.TestPlayerPackageRoute.test_builds_share_compiled_objects_through_the_data_folder",
+        "test_player_package_route.TestPlayerPackageRoute.test_missing_prerequisites_fail_closed_with_documented_codes",
+        "test_player_package_route.TestPlayerPackageRoute.test_release_package_layout_finds_public_cli",
+        "test_player_package_route.TestPlayerPackageRoute.test_sealed_disc_goes_from_iso_to_play_through_the_player",
+        "test_player_package_route.TestPlayerPackageRoute.test_source_owned_showcase_without_data_root_stages_without_data",
+        "test_player_package_route.TestPlayerPackageRoute.test_stage_only_on_an_uncatalogued_disc_says_what_it_left_behind",
+        "test_player_package_route.TestPlayerPackageRoute.test_synthetic_package_reliability_ten_builds_rebuild_and_reuse",
+        "test_player_package_route.TestPlayerPackageRoute.test_the_players_build_session_stops_a_damaged_capture_at_preflight",
+        "test_player_package_route.TestPlayerPackageRoute.test_uncatalogued_player_route_builds_with_generic_profile",
+        "test_production_smoke.TestProductionSmokePackage.test_a_title_scale_import_list_still_gets_a_package",
+        "test_production_smoke.TestProductionSmokePackage.test_library_cli_extracts_plaintext_elf_before_named_build_boundary",
+        "test_production_smoke.TestProductionSmokePackage.test_package_action_runs_production_smoke_and_emits_deterministic_contract",
+        "test_production_smoke.TestProductionSmokePackage.test_package_builds_from_inputs_under_a_path_with_spaces",
+        "test_production_smoke.TestProductionSmokePackage.test_package_builds_to_spaced_destination_via_nk_build_root",
+        "test_production_smoke.TestProductionSmokePackage.test_package_builds_to_spaced_destination_via_short_path_provider"
+      ],
+      "reason": "requires mingw32-make",
+      "why": "No job runs them yet (#5734)."
+    },
+    {
+      "tests": [
+        "test_player_package_route.TestRouteToolchainProbe.test_a_compiler_moved_aside_behind_the_same_path_is_noticed"
+      ],
+      "reason": "the real SDL3 provider probe needs mingw32-make",
+      "why": "No job runs them yet (#5734)."
+    },
+    {
+      "tests": [
+        "test_player_package_route.TestPlayerPackageRoute.test_sealed_disc_goes_from_cso_to_play_through_the_player",
+        "test_player_package_route.TestPlayerPackageRoute.test_sealed_disc_goes_from_psn_to_play_through_the_player"
+      ],
+      "reason": "requires mingw32-make",
+      "why": "#5490 adds them to the homebrew import routes step."
+    },
+    {
+      "tests": [
+        "test_player_package_route.TestPlayerPackageRoute.test_build_validates_and_launches_through_the_player"
+      ],
+      "reason": "the Linux player route needs a Vulkan display",
+      "why": "#5490 adds it to native_tools' routes part."
+    },
+    {
+      "tests": [
+        "test_release_notes_download_checks.DownloadChecksTest"
+      ],
+      "reason": "powershell is not on PATH",
+      "why": "No job runs them yet (#5734)."
+    },
+    {
+      "tests": [
+        "test_native_driver_hardening.TestNativeDriverHardening.test_native_driver_malformed_inputs"
+      ],
+      "reason": "the stack-top placement uses a Win32 fiber",
+      "why": "No job runs them yet (#5734)."
+    },
+    {
+      "tests": [
+        "test_prep_fail_closed.InterruptedPreparationTests.test_link_retargeted_by_the_completion_callback_still_reports_the_real_install",
+        "test_prep_fail_closed.InterruptedPreparationTests.test_linked_games_root_installs_and_recovers_in_the_folder_it_names",
+        "test_prep_fail_closed.InterruptedPreparationTests.test_linked_games_root_is_resolved_once_for_the_whole_transaction",
+        "test_prep_fail_closed.InterruptedPreparationTests.test_linked_games_root_spelling_is_returned_unchanged_while_it_reaches_the_install",
+        "test_prep_fail_closed.InterruptedPreparationTests.test_retargeted_root_with_a_same_named_folder_still_reports_the_real_install"
+      ],
+      "reason": "junctions exist only on Windows",
+      "why": "No job runs them yet (#5734)."
+    },
+    {
+      "tests": [
+        "test_flash0_font.Flash0FontDeviceTests"
+      ],
+      "reason": "SDL3 headers are not installed",
+      "runs_in": "windows_runtime: Build and run flash0 font device selftest"
+    },
+    {
+      "tests": [
+        "test_flash0_font.Flash0FontDirRefusalNativeTests"
+      ],
+      "reason": "links on POSIX only",
+      "why": "The python_tools shards run it on Linux.",
+      "job": "windows_runtime"
+    },
+    {
+      "tests": [
+        "test_installer.RealCompilerTests",
+        "test_installer.RealProbeTests"
+      ],
+      "reason": "the pinned Inno Setup is not installed",
+      "runs_in": "windows_installer: Run the installer tests with the pinned compiler"
+    },
+    {
+      "tests": [
+        "test_site_mobile.SiteBrowserTests"
+      ],
+      "reason": "Playwright for Python is not installed",
+      "runs_in": "pages.yml/build: Test the site at phone and desktop widths"
+    },
+    {
+      "tests": [
+        "test_codegen_llvm",
+        "test_llvm_ir"
+      ],
+      "reason": "LLVM opt is not installed",
+      "why": "The LLVM backend is opt-in. The nk-wsl pool's image has it, so the landing batches run these there.",
+      "runner": "github-hosted"
+    },
+    {
+      "tests": [
+        "test_codegen_llvm.PackageCacheTests.test_llvm_key_names_the_lowering_sources_and_toolchain"
+      ],
+      "reason": "Clang or llvm-link is not installed",
+      "why": "The LLVM backend is opt-in. The nk-wsl pool's image has it, so the landing batches run these there.",
+      "runner": "github-hosted"
+    },
+    {
+      "tests": [
+        "test_ci_paths.CodeqlWorkflowCategoryTests.test_sarif_category_uniqueness_enforcement",
+        "test_public_ci_wiring.MergeQueueCodeqlWiringTests.test_the_retry_takes_only_5xx_and_fails_loudly_after_the_last_try"
+      ],
+      "reason": "node is not installed",
+      "why": "The nk-wsl pool has no Node.js. The hosted runners do: a pull request that changes a workflow runs them in quick_python, and the nightly in python_tools.",
+      "runner": "self-hosted"
+    },
+    {
+      "tests": [
+        "test_profile_zero_e2e.ProfileZeroManifestTests.test_committed_fixture_matches_its_digests_and_manifest_entries",
+        "test_vfpu_coverage_census"
+      ],
+      "reason": "profile-zero fixture bytes are absent",
+      "why": "quick_python does not build the fixture; python_tools downloads it and runs them.",
+      "job": "quick_python"
+    },
+    {
+      "tests": [
+        "test_analyze_tailcall.TestTailcallPromotionOnEboot",
+        "test_codegen_no_shadow_stubs.TestNoShadowStubs",
+        "test_decompme_export.TestExportAgainstRealEboot"
+      ],
+      "reason": "PRIVATE_INPUT: set NK_PRIVATE_TITLE_TESTS=1",
+      "why": "They read a retail game's decrypted executable, which never reaches a hosted runner."
+    },
+    {
+      "tests": [
+        "test_provenance_ledger.ProvenanceLedgerTest"
+      ],
+      "reason": "PRIVATE_INPUT: detailed implementation ledger not present",
+      "why": "The detailed ledger is in the private authority repository."
+    },
+    {
+      "tests": [
+        "test_admit_paths.RecompJsonRegressionTest.test_records_and_controls_are_byte_identical"
+      ],
+      "reason": "set NK_PRIVATE_AUTHORITY",
+      "why": "It needs a checkout of the private authority repository."
+    },
+    {
+      "tests": [
+        "test_incident_regression_private.TestExactIncidentRejected"
+      ],
+      "reason": "NAKAGAWA_INCIDENT_TREE_TAR not set",
+      "why": "It replays a private tree the maintainer keeps."
+    },
+    {
+      "tests": [
+        "test_publish_audit.TestPrivateRootDetection.test_workspace_topology_conformance"
+      ],
+      "reason": "Parent directory is not Nakagawa workspace",
+      "why": "It checks the maintainer's own workspace layout."
+    },
+    {
+      "tests": [
+        "test_admit_paths.HookCheckTest.test_the_file_name_types_a_file_before_its_content_as_identify_does"
+      ],
+      "reason": "identify is not installed",
+      "why": "It compares with pre-commit's own identify, which only the hygiene job installs, and that job runs no Python tests. A developer with pre-commit runs it."
+    },
+    {
+      "tests": [
+        "test_public_ci_wiring.BetterleaksAllowlistTests.test_scanner_allows_the_value_and_still_catches_another",
+        "test_public_ci_wiring.BetterleaksCanaryExitCodeTests.test_pinned_scanner_config_error_is_not_a_detection"
+      ],
+      "reason": "the pinned Betterleaks binary is not installed",
+      "why": "Only the hygiene job builds the scanner. It runs tools/betterleaks_canary.py on it, not these two tests."
+    },
+    {
+      "tests": [
+        "test_public_ci_wiring.VfpuFuzzShardTests.test_binary_refuses_malformed_or_empty_shards_before_any_case",
+        "test_public_ci_wiring.VfpuFuzzShardTests.test_binary_shards_cover_every_case_exactly_once"
+      ],
+      "reason": "NK_VFPU_FUZZ_BIN does not name",
+      "why": "The shard selector is for local runs; the hosted fuzzer runs every case at once."
+    },
+    {
+      "tests": [
+        "test_dmac_semantics.TestDmacMutationCampaign.test_every_mutant_is_killed_for_its_stated_reason"
+      ],
+      "reason": "run through `make dmac-mutants`",
+      "why": "One selftest build per mutant: left to local runs (docs/CI.md, \"What hosted CI does not run\")."
+    },
+    {
+      "tests": [
+        "test_enhancement_package.TestEnhancementPackageSchema.test_schema_aid_agrees_on_the_experimental_lane",
+        "test_enhancement_package.TestFormatVersion2.test_schema_aid_accepts_what_the_validator_accepts"
+      ],
+      "reason": "the jsonschema package is not installed",
+      "why": "jsonschema is optional and not in the pinned tool closure. The project's own validator, which decides, is tested on every run."
+    },
+    {
+      "tests": [
+        "test_recomplauncher_manifest.RecompLauncherManifestShapeTests.test_full_schema_when_a_downloaded_copy_is_given"
+      ],
+      "reason": "set NK_RECOMPLAUNCHER_SCHEMA",
+      "why": "The schema is on a third-party site, and tests use no network."
+    },
+    {
+      "tests": [
+        "test_intr_waits_matrix.TestMatrixTranscription"
+      ],
+      "reason": "pspautotests tests/intr/waits.expected not found",
+      "why": "The oracle file is in a third-party checkout that is not in the repository."
+    },
+    {
+      "tests": [
+        "test_psp_oracle.HleIssuesProbeTests.test_built_import_tables_match_the_pins_when_a_local_build_exists",
+        "test_psp_oracle.HleMeasureProbeTests.test_built_probe_import_tables_pass_the_gate_when_a_local_build_exists"
+      ],
+      "reason": "no local hle_",
+      "why": "They check a PSP probe that was just built for a measurement, before it goes to a PSP."
+    },
+    {
+      "tests": [
+        "test_sbom.TestToolchainPolicyVerification.test_live_toolchain_recorder_and_verification"
+      ],
+      "reason": "MSYS2 toolchain directory not present",
+      "why": "It reads the MSYS2 installation of a developer's or release PC at its default folder."
+    },
+    {
+      "tests": [
+        "test_third_party_notices.TestThirdPartyComponentInventory.test_recorded_pacman_package_owns_the_dll_and_its_license_text"
+      ],
+      "reason": "no MSYS2 toolchain on this host",
+      "why": "It reads the MSYS2 installation of a developer's or release PC, whose package versions the records name."
+    },
+    {
+      "tests": [
+        "test_title_qualification.PublicSmokeTests"
+      ],
+      "reason": "the public smoke needs the display fixture and native player",
+      "why": "The Linux run ends DISPLAY_PROGRESS_UNVERIFIED, and no Windows part builds both the fixture and the player. `make display-smoke player` prepares a local run."
+    }
+  ],
   "weights": {
     "test_admit_paths": 15.32,
     "test_analysis_ir": 5.06,

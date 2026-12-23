@@ -654,6 +654,20 @@ aggregates the parts, so `CI required` fails when any part fails.
 dropped, runs in more than one part, or changes its command, and pins the steps of the `gpu`
 and `routes` parts by name.
 
+Some Python tests skip on the shards for want of SDL3, PSPDEV or a cross compiler, which every part
+installs. Each step below runs the ones [the list of allowed skips](#tests-that-may-skip) gives it, and a skip
+fails it (#5731). Seconds are from a four-core Linux container; no hosted run has measured them yet:
+
+- `translation`: the strict C compile that contrib-check runs on changed sources, on every unchanged one
+  (16 seconds). It follows the cosimulation step, which writes a header one of the sources includes.
+- `player`: the showcase demos the step before built, copied to another folder, validated and resolved
+  there (2 seconds).
+- `routes`: the player's and a title's link lines, the MIPS microtest encoding check, the 32-bit
+  float flags and the pinned PSPSDK samples (6 seconds).
+- `routes`, nightly only: five platform ladder cases that skipped even in the nightly shards, a package
+  built from a stage's generated C, the Linux archive built and unpacked, and a disc staged by the
+  built player (about 9 minutes).
+
 Until #3166 the job ran three parts. Over the 20 newest successful first-attempt full runs
 (2026-11-25 20:44 to 2026-11-26 18:05 UTC), `translation` was the longest `native_tools` part (median
 20.1 minutes, p90 25.8) and `player` took 16.1, so the GPU steps moved from `translation` to
@@ -1606,6 +1620,7 @@ gates remain in their normal PR jobs and tests. `python_tools` includes a
 one-line summary of skips by `NIGHTLY_TIER`, `WINDOWS_ONLY`, `PRIVATE_INPUT` and
 `TOOLCHAIN_MISSING`. Every python_tools runner has gcc, so a test that skipped with
 `TOOLCHAIN_MISSING:` (no C compiler found) fails the shard: it is a native gate that did not run.
+Any other skip fails it too unless it is allowed ([Tests that may skip](#tests-that-may-skip)).
 
 The nightly `schedule`, manual `workflow_dispatch` and a merge-queue group all force the full CI
 matrix and set `NK_TEST_TIER=full`, so every nightly case runs. The normal local
@@ -1623,6 +1638,42 @@ python -m unittest discover -s tools -p "test_*.py"
 Remove-Item Env:NK_TEST_TIER
 ```
 
+### Tests that may skip
+
+A test that starts to skip still ends in `OK`, so for a long time nothing said so
+([#5731](https://github.com/Jstar269/nakagawa-recomp/issues/5731)): of about 13,600 tests in one landing
+batch 234 skipped, and some of those ran in no job at all. The Python steps of `python_tools`,
+`quick_python` and the Windows flash0 font step now run through
+`python -m ci_test_shards --run <job> <tests>`. It is `python -m unittest -v`, followed by a check of
+every skip unittest recorded. A skip that nothing below allows fails the step with
+`SKIP_NOT_ALLOWED: <test> skipped in <job>: <message>`:
+
+- **A Windows-only test on another system.** `--windows-only` finds it by its skip condition, and
+  `windows_runtime` runs it ([What hosted CI does not run](#what-hosted-ci-does-not-run)). A new one needs no entry.
+- **A `NIGHTLY_TIER:` skip outside the full tier.** The nightly runs it. At the full tier the same skip fails.
+- **An entry in `allowed_skips`** in [`tools/ci_test_weights.json`](../tools/ci_test_weights.json).
+
+An entry has:
+
+| Key | Meaning |
+| --- | --- |
+| `tests` | unittest names: a module, a class or a method |
+| `reason` | text the skip's message must hold, so the same test skipping for another reason fails |
+| `runs_in` | the step that does run the tests, as `job: step name` (`pages.yml/build: step name` in another workflow) |
+| `why` | why the tests stay out; an entry has `runs_in`, `why` or both |
+| `job` | optional: the one job the entry is for |
+| `runner` | optional: `github-hosted` or `self-hosted`, for a tool only one of the two images has |
+
+When a step fails on a skip, give the job what the test needs, or run the test in a job that has it
+and name that step in `runs_in`. Use `why` only when no hosted job can run it. A step can read its
+tests from the list by its own name (`python tools/ci_test_shards.py --runs-in '<job>: <step>'`), so
+the two cannot drift; such a step passes only on unittest's bare `OK`. The list stands in the weights
+file because the [test-file class rule](PUBLICATION_READINESS.md#the-test-file-class-rule) lets only that file name a test
+module, and it is CI-protected, as the workflow is. `AllowedSkipTests`
+(`tools/test_ci_test_shards.py`) checks the rules and that every listed test exists;
+`AllowedSkipWiringTests` (`tools/test_public_ci_wiring.py`) checks that every `runs_in` names a step
+that runs its tests.
+
 ### What hosted CI does not run
 
 Hosted CI runs the Python suite on Linux (`python_tools`) when `tools/ci_paths.py` routes
@@ -1639,7 +1690,8 @@ class whose condition holds only on Windows (`os.name == "nt"`, `sys.platform ==
 `platform.system() == "Windows"`, and their negations), or a top-level `if` in the test, its
 class's `setUp` or `setUpClass`, or the module that skips under such a condition. A new one
 joins the step without an edit; a skip that depends on a tool being present (`mingw32-make`,
-`pwsh`) is not a platform condition and is not selected. `tools/test_installer.py` is left out
+`pwsh`) is not a platform condition and is not selected: `allowed_skips` lists those tests with the
+step that runs them ([Tests that may skip](#tests-that-may-skip)). `tools/test_installer.py` is left out
 because `windows_installer` runs it whole with the pinned compiler. The step passes only on
 unittest's bare `OK`, so a test that skips there too fails it. Two of the tests need 8.3 short
 names, so the step makes the tests' temporary folders (`TMPDIR`) on the Windows system volume

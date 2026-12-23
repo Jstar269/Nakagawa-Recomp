@@ -368,8 +368,8 @@ class LiveRepositoryPlanTests(unittest.TestCase):
                     "    " + planner + "\n"
                     "    exit 0\n"
                     "    ;;\n"
-                    '  *" -m unittest -v "*)\n'
-                    '    modules="${all##*-m unittest -v }"\n'
+                    '  *" -m ci_test_shards --run python_tools "*)\n'
+                    '    modules="${all##*--run python_tools }"\n'
                     '    printf \'%s\\n\' "$modules" > "' + _bash_path(ran) + '"\n'
                     "    ;;\n"
                     "esac\n"
@@ -983,6 +983,145 @@ class WindowsOnlySelectionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stdout, "")
         self.assertIn("Windows-only selection is empty", result.stderr)
+
+
+class AllowedSkipTests(unittest.TestCase):
+    """--run fails on a skip nothing allows, by the test's name (#5731)."""
+
+    MODULE = textwrap.dedent("""\
+        import os, unittest
+
+        class Known(unittest.TestCase):
+            def test_listed(self):
+                self.skipTest("no frob on this host")
+            def test_passes(self): pass
+
+        class Subtests(unittest.TestCase):
+            def test_parts(self):
+                for part in ("a", "b"):
+                    with self.subTest(part=part):
+                        if part == "b":
+                            print("text that would split a log line", end="")
+                            self.skipTest("no frob on this host")
+
+        class Fixture(unittest.TestCase):
+            @classmethod
+            def setUpClass(cls):
+                raise unittest.SkipTest("no frob on this host")
+            def test_never_runs(self): pass
+
+        class Slow(unittest.TestCase):
+            def test_nightly(self):
+                if os.environ.get("NK_TEST_TIER") != "full" or os.environ.get("STILL_SKIPS"):
+                    self.skipTest("NIGHTLY_TIER: slow")
+
+        class Windows(unittest.TestCase):
+            @unittest.skipUnless(os.name == "nt", "only there")
+            def test_windows(self): pass
+
+        class Red(unittest.TestCase):
+            def test_red(self): self.fail("red")
+        """)
+
+    def run_job(self, *units: str, allowed: list[dict[str, object]] | None = None, job: str = "python_tools",
+                **env: str) -> subprocess.CompletedProcess[str]:
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            (folder / "test_probe.py").write_text(self.MODULE, encoding="utf-8")
+            weights = folder / "weights.json"
+            weights.write_text(json.dumps({"default_seconds": 1, "weights": {"test_probe": 1},
+                                           "allowed_skips": allowed or []}), encoding="utf-8")
+            environment = {key: value for key, value in os.environ.items()
+                           if key not in ("NK_TEST_TIER", "RUNNER_ENVIRONMENT", "STILL_SKIPS")} | env
+            environment["PYTHONPATH"] = os.pathsep.join((str(TOOLS), scratch))
+            return subprocess.run(
+                [sys.executable, "-m", "ci_test_shards", "--run", job, "--weights", str(weights),
+                 "--tools-dir", scratch, *units],
+                cwd=scratch, env=environment, capture_output=True, text=True, check=False)
+
+    @staticmethod
+    def reported(result: subprocess.CompletedProcess[str]) -> list[str]:
+        return re.findall(r"^::error::SKIP_NOT_ALLOWED: (\S+) skipped in", result.stdout, re.M)
+
+    def test_an_unlisted_skip_fails_with_the_tests_name(self) -> None:
+        # Failing-before: unittest exits 0 with "OK (skipped=N)", and the job's summary counted only the
+        # skips of four known prefixes, so none of these was seen.
+        result = self.run_job("test_probe.Known", "test_probe.Subtests", "test_probe.Fixture")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertRegex(result.stderr, r"OK \(skipped=3\)")
+        self.assertEqual(self.reported(result), [
+            "test_probe.Known.test_listed", "test_probe.Subtests.test_parts", "test_probe.Fixture"])
+        self.assertIn("no frob on this host", result.stdout)
+
+    def test_a_listed_skip_passes_and_only_for_its_reason_job_and_runner(self) -> None:
+        def entry(**fields: object) -> dict[str, object]:
+            return {"tests": ["test_probe.Known"], "reason": "no frob", "why": "no frob here", **fields}
+
+        for label, fields, env, passes in (
+            ("class listed", {}, {}, True),
+            ("test listed", {"tests": ["test_probe.Known.test_listed"]}, {}, True),
+            ("module listed", {"tests": ["test_probe"]}, {}, True),
+            ("another test", {"tests": ["test_probe.Know"]}, {}, False),
+            ("another reason", {"reason": "no compiler"}, {}, False),
+            ("this job", {"job": "python_tools"}, {}, True),
+            ("another job", {"job": "quick_python"}, {}, False),
+            ("this runner", {"runner": "self-hosted"}, {"RUNNER_ENVIRONMENT": "self-hosted"}, True),
+            ("another runner", {"runner": "self-hosted"}, {"RUNNER_ENVIRONMENT": "github-hosted"}, False),
+        ):
+            with self.subTest(label):
+                result = self.run_job("test_probe.Known", allowed=[entry(**fields)], **env)
+                self.assertEqual(result.returncode, 0 if passes else 1, result.stdout + result.stderr)
+                self.assertEqual(self.reported(result), [] if passes else ["test_probe.Known.test_listed"])
+
+    def test_nightly_and_windows_skips_need_no_entry_where_another_run_has_them(self) -> None:
+        self.assertEqual(self.run_job("test_probe.Slow").returncode, 0)
+        self.assertEqual(self.run_job("test_probe.Slow", NK_TEST_TIER="full").returncode, 0)
+        # At the full tier the nightly itself skipped it, so it ran nowhere.
+        result = self.run_job("test_probe.Slow", NK_TEST_TIER="full", STILL_SKIPS="1")
+        self.assertEqual((result.returncode, self.reported(result)), (1, ["test_probe.Slow.test_nightly"]))
+        self.assertEqual(self.run_job("test_probe.Windows").returncode, 0)
+        skips = [("test_probe.Windows.test_windows", "TOOLCHAIN_MISSING: no gcc")]
+        self.assertEqual(ci_test_shards.unexpected_skips(
+            skips, (), job="python_tools", windows_only=["test_probe.Windows.test_windows"]), skips)
+
+    def test_the_exit_status_is_unittests_own_otherwise(self) -> None:
+        self.assertEqual(self.run_job("test_probe.Known.test_passes").returncode, 0)
+        self.assertEqual(self.run_job("test_probe.Red").returncode, 1)
+        self.assertNotEqual(self.run_job("test_absent").returncode, 0)
+        # unittest given no name would discover tests, so no name is a usage error.
+        self.assertEqual(self.run_job().returncode, 2)
+
+    def test_malformed_entries_are_data_errors(self) -> None:
+        good: dict[str, object] = {"tests": ["test_a.B"], "reason": "r", "why": "w"}
+        self.assertEqual(ci_test_shards.parse_weight_data(
+            {"default_seconds": 1, "weights": {"test_a": 1}, "allowed_skips": [good]}).allowed_skips[0].why, "w")
+        bad: tuple[object, ...] = (
+            {"tests": ["test_a"]}, [["test_a"]], [{**good, "tests": []}], [{**good, "tests": ["a.b"]}],
+            [{**good, "tests": ["test_a.B.c.d"]}], [{**good, "extra": "x"}], [{**good, "reason": ""}],
+            [{"tests": ["test_a"], "why": "w"}], [{"tests": ["test_a"], "reason": "r"}], [{**good, "why": " "}],
+            [{**good, "reason": "TOOLCHAIN_MISSING: gcc"}], [{**good, "runs_in": "a step"}],
+            [{**good, "job": "native_tools"}], [{**good, "runner": "mine"}],
+        )
+        for raw in bad:
+            with self.subTest(raw=raw), self.assertRaises(ci_test_shards.ShardDataError):
+                ci_test_shards.parse_weight_data({"default_seconds": 1, "weights": {"test_a": 1}, "allowed_skips": raw})
+
+    def test_the_live_list_names_existing_tests_and_the_check_reports_a_missing_one(self) -> None:
+        allowed = ci_test_shards.load_weight_data().allowed_skips
+        self.assertEqual(ci_test_shards.missing_listed_tests(allowed), [])
+        gone = ci_test_shards.AllowedSkip(
+            ("test_ci_test_shards.AllowedSkipTests", "test_ci_test_shards.Gone", "test_never_written",
+             "test_ci_test_shards.AllowedSkipTests.test_gone"), "r", why="w")
+        self.assertEqual(ci_test_shards.missing_listed_tests([gone]), [
+            "test_ci_test_shards.AllowedSkipTests.test_gone", "test_ci_test_shards.Gone", "test_never_written"])
+
+    def test_the_listed_tests_of_a_step_are_printed_and_none_is_an_error(self) -> None:
+        step = next(entry.runs_in for entry in ci_test_shards.load_weight_data().allowed_skips if entry.runs_in)
+        result = _run_cli("--runs-in", step)
+        self.assertEqual((result.returncode, result.stdout.split()),
+                         (0, ci_test_shards.tests_run_in(step, ci_test_shards.load_weight_data())))
+        result = _run_cli("--runs-in", "native_tools: No such step")
+        self.assertEqual((result.returncode, result.stdout), (2, ""))
 
 
 class CheckPlanTests(unittest.TestCase):

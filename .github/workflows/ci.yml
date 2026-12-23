@@ -1090,7 +1090,9 @@ jobs:
             git worktree add --quiet --detach "$tree" HEAD
             log="$RUNNER_TEMP/quick-python-lane-$lane.log"
             echo "lane $lane: ${units[*]}"
-            (cd "$tree" && PYTHONPATH=tools python -m unittest -v "${units[@]}") > "$log" 2>&1 &
+            # Runs unittest -v, and fails on a skip the checked-in list does not allow, as on the
+            # Python tooling job.
+            (cd "$tree" && PYTHONPATH=tools python -m ci_test_shards --run quick_python "${units[@]}") > "$log" 2>&1 &
             pids+=("$!")
             logs+=("$log")
           done
@@ -1107,7 +1109,7 @@ jobs:
           skip_summary="$(PYTHONPATH=tools python -c 'from pathlib import Path; import sys; from ci_test_shards import skip_prefix_summary; print(skip_prefix_summary(Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")))' "$RUNNER_TEMP/quick-python.log")"
           printf '%s\n' "$skip_summary" | tee -a "$GITHUB_STEP_SUMMARY"
           if [ "$status" -ne 0 ]; then
-            echo "::error::A selected Python test failed; its lane's log is above." >&2
+            echo "::error::A selected Python test failed or skipped off the list; its lane's log is above." >&2
             exit "$status"
           fi
           # As on the Python tooling job: gcc is on this runner, so a test that skipped for want
@@ -1515,6 +1517,11 @@ jobs:
         # plus the pyproject.toml omit list keep test modules out of the report.
         # A shard's number still has to be a non-zero exit: coverage never turns a
         # failing test into a passing step.
+        #
+        # ci_test_shards --run is `python -m unittest -v` plus one check (#5731): a test that
+        # skips fails the step by name unless allowed_skips in tools/ci_test_weights.json lists
+        # it with that reason, or it is Windows-only or left to the nightly tier (docs/CI.md,
+        # "Tests that may skip").
         run: |
           set -euo pipefail
           listing="$(python tools/ci_test_shards.py --shard "$SHARD" --num-shards "$NUM_SHARDS" --select "$PYTHON_SCOPE")"
@@ -1527,7 +1534,7 @@ jobs:
           test_log="$RUNNER_TEMP/python-tools-shard-$SHARD.log"
           set +e
           PYTHONPATH=tools python -m coverage run --parallel-mode --source=tools \
-            -m unittest -v "${mods[@]}" 2>&1 | tee "$test_log"
+            -m ci_test_shards --run python_tools "${mods[@]}" 2>&1 | tee "$test_log"
           test_status=$?
           set -e
           skip_summary="$(PYTHONPATH=tools python -c 'from pathlib import Path; import sys; from ci_test_shards import skip_prefix_summary; print(skip_prefix_summary(Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")))' "$test_log")"
@@ -2057,6 +2064,20 @@ jobs:
         if: matrix.part == 'translation'
         run: make CC=gcc -j4 cosim-selftest
 
+      # The strict compile contrib-check runs on changed C sources, here on every unchanged one
+      # (#5731): the Python shards have no SDL3 or Vulkan headers and skip those sources. It follows
+      # the cosimulation, which writes the generated header one of the sources includes. The list
+      # names the tests, and only unittest's bare OK passes.
+      - name: Compile every C source as contrib-check does
+        if: matrix.part == 'translation'
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/strict-c-compile.log"
+          tests="$(python tools/ci_test_shards.py --runs-in 'native_tools: Compile every C source as contrib-check does')"
+          mapfile -t names <<<"$tests"
+          PYTHONPATH=tools python -m unittest -v "${names[@]}" 2>&1 | tee "$log"
+          tail -n 1 "$log" | grep -qx 'OK'
+
       # Snapshot execution (#1842): the translated function against the reference
       # interpreter in src/ref from one captured state, plus a generated-C mutant that
       # must turn MATCH into the expected MISMATCH.
@@ -2365,6 +2386,20 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+      # A demo built in one folder must validate and find SDL3 from another (#5731). The test ran in no
+      # job: it skips without SDL3 and without built demos, and the step above leaves both here.
+      - name: Run the built showcase demos from another folder
+        if: matrix.part == 'player'
+        run: |
+          set -euo pipefail
+          export NK_SHOWCASE_BUILD_ROOT="$RUNNER_TEMP/showcase-build"
+          export NK_SHOWCASE_DEMO_ROOT="$RUNNER_TEMP/showcase-demo"
+          log="$RUNNER_TEMP/showcase-relocation.log"
+          tests="$(python tools/ci_test_shards.py --runs-in 'native_tools: Run the built showcase demos from another folder')"
+          mapfile -t names <<<"$tests"
+          PYTHONPATH=tools python -m unittest -v "${names[@]}" 2>&1 | tee "$log"
+          tail -n 1 "$log" | grep -qx 'OK'
+
       # The profile-zero route (#306): manifest -> ProgramImage -> AOT package -> production
       # runtime on Linux, the same route the Windows routes part runs. PSPDEV is installed in
       # this part, so the test rebuilds the guest from source and checks it against the pinned
@@ -2428,6 +2463,38 @@ jobs:
             "$install_dir/bin/nakagawa_player" "--iso=$iso" --stage-only)
           printf '%s\n' "$stage_output"
           grep -Fq "STAGING_RESULT status=PASS" <<<"$stage_output"
+
+      # Python tests that skip on the shards for want of SDL3, PSPDEV or a cross compiler, which every
+      # part of this job installs (#5731). allowed_skips in tools/ci_test_weights.json names them, and
+      # only unittest's bare OK passes, so one that skips here too fails the step.
+      - name: Run the Python tests that need SDL3 or a cross compiler
+        if: matrix.part == 'routes'
+        env:
+          NK_HOMEBREW_CORPUS_REQUIRED: "1"
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/sdl3-python-tests.log"
+          tests="$(python tools/ci_test_shards.py --runs-in 'native_tools: Run the Python tests that need SDL3 or a cross compiler')"
+          mapfile -t names <<<"$tests"
+          PYTHONPATH=tools python -m unittest -v "${names[@]}" 2>&1 | tee "$log"
+          tail -n 1 "$log" | grep -qx 'OK'
+
+      # The slow ones (#5731), nightly: the platform ladder's nightly cases, which skipped in the nightly
+      # shards for want of SDL3, a package built from a stage's generated C, the Linux archive built and
+      # unpacked, and a disc staged by the built player.
+      - name: Run the slow Python tests that need SDL3 (nightly)
+        if: matrix.part == 'routes' && github.event_name == 'schedule'
+        env:
+          NK_TEST_TIER: full
+          NK_LINUX_PORTABLE_BUILD: "1"
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" CC=gcc player
+          log="$RUNNER_TEMP/slow-sdl3-python-tests.log"
+          tests="$(python tools/ci_test_shards.py --runs-in 'native_tools: Run the slow Python tests that need SDL3 (nightly)')"
+          mapfile -t names <<<"$tests"
+          PYTHONPATH=tools python -m unittest -v "${names[@]}" 2>&1 | tee "$log"
+          tail -n 1 "$log" | grep -qx 'OK'
 
       - name: Run selftest (C++ interpreter unit tests under UBSan)
         if: matrix.part == 'translation'
@@ -4376,13 +4443,14 @@ jobs:
 
       # The flash0: font device contract (hle_thread_selftest --flash0-font over synthetic
       # PGFs) is driven by tools/test_flash0_font.py, which skips wherever mingw32-make is
-      # absent; before this step no hosted job ran it at all.
+      # absent; before this step no hosted job ran it at all. A skip off the checked-in list fails it,
+      # as on the Python tooling job (#5731).
       - name: Build and run flash0 font device selftest
         if: contains(matrix.parts, 'selftests')
         shell: msys2 {0}
         run: |
           py="$(cygpath -u "$PYTHON")"
-          PYTHONPATH=tools "$py" -m unittest -v test_flash0_font
+          PYTHONPATH=tools "$py" -m ci_test_shards --run windows_runtime test_flash0_font
 
       # tests/native/vfs_selftest.c holds the Win32 half of the Memory Stick containment checks
       # (a junction and a hard link inside the root, creates and truncates through them); the

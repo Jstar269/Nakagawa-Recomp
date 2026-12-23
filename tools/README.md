@@ -297,7 +297,7 @@ set, so a new subpackage cannot ship undiscoverable either:
 | `format_portability_check.py` | Compile the portable core against a 32-bit newlib-shaped `stdint.h` shim with `-Werror=format`, so a fixed-width value printed with a plain `%u`/`%x`/`%d` fails on every host. |
 | `ci_paths.py` | Classify a change for the path-gated public CI workflow. |
 | `ci_required.py` | Evaluate the stable aggregate status for the path-gated CI workflow. |
-| `ci_test_shards.py` | Deterministic cost-weighted partition of the Python test modules into CI shards; weights in `tools/ci_test_weights.json`. |
+| `ci_test_shards.py` | Deterministic cost-weighted partition of the Python test modules into CI shards, and the check that a test skips only where `allowed_skips` says so; both read `tools/ci_test_weights.json`. |
 | `ci_trust_verdict.py` | Post the `Trusted CI verdict` status for a pull-request head: judges required CI jobs by producer and refuses unapproved CI changes (#373). |
 | `portability_inventory.py` | Public-safe portability inventory of the native runtime and build. |
 | `tree_lint.py` | Report tracked files that no other tracked file names; `--check` enforces the reference ratchet. |

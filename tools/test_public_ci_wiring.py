@@ -1393,7 +1393,8 @@ _WINDOWS_SERIAL_GATES = {
     "Build and run portable FPU/VFPU conversion selftest": "CC=gcc VULKAN_SDK=/ucrt64 fp-convert-selftest",
     "Build and run strbuf checked-append formatting selftest": "CC=gcc VULKAN_SDK=/ucrt64 strbuf-selftest",
     "Build and run HLE thread selftest": "CC=gcc VULKAN_SDK=/ucrt64 hle-thread-selftest",
-    "Build and run flash0 font device selftest": 'PYTHONPATH=tools "$py" -m unittest -v test_flash0_font',
+    "Build and run flash0 font device selftest":
+        'PYTHONPATH=tools "$py" -m ci_test_shards --run windows_runtime test_flash0_font',
     "Build and run the Win32 Memory Stick containment selftest": 'PYTHONPATH=tools "$py" -m unittest -v test_vfs_c',
     "Run the Windows-only Python tests": 'PYTHONPATH=tools "$py" -m unittest -v $tests 2>&1 | tee "$log"',
     "Build and run the Media Foundation H.264 media selftest": "CC=gcc VULKAN_SDK=/ucrt64 psmf-media-selftest",
@@ -1806,7 +1807,7 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
         self.assertRegex(step, r"(?m)^\s+run: \|$")
         self.assertIn(
             'py="$(cygpath -u "$PYTHON")"\n'
-            '          PYTHONPATH=tools "$py" -m unittest -v test_flash0_font',
+            '          PYTHONPATH=tools "$py" -m ci_test_shards --run windows_runtime test_flash0_font',
             step,
         )
 
@@ -1999,8 +2000,20 @@ _GPU_ACE_MIPS_STEP = "Run GPU Ace and mip chain selftests and their mutants on l
 _GPU_TWIN_MUTANTS_STEP = "Run the GPU coherence host twin mutants on lavapipe (nightly)"
 _DIALOG_RENDER_STEP = "Run the utility dialog renderer selftest on lavapipe"
 _GL_PRESENT_STEP = "Run the OpenGL presenter test on Mesa llvmpipe"
+#: The steps that run Python tests the shards skip (#5731). Each reads its tests from the checked-in list
+#: (tools/ci_test_weights.json, allowed_skips) by its own name.
+_STRICT_COMPILE_STEP = "Compile every C source as contrib-check does"
+_SDL3_PYTHON_STEP = "Run the Python tests that need SDL3 or a cross compiler"
+_SHOWCASE_MOVED_STEP = "Run the built showcase demos from another folder"
+_SLOW_SDL3_PYTHON_STEP = "Run the slow Python tests that need SDL3 (nightly)"
 #: native_tools steps that run only on the nightly schedule.
-_NIGHTLY_STEPS = frozenset({_NIGHTLY_REPEAT_STEP, _GPU_TWIN_MUTANTS_STEP})
+_NIGHTLY_STEPS = frozenset({_NIGHTLY_REPEAT_STEP, _GPU_TWIN_MUTANTS_STEP, _SLOW_SDL3_PYTHON_STEP})
+
+
+def _listed_tests_command(job: str, step: str) -> str:
+    """The line that reads a step's tests from the checked-in list."""
+    return f'tests="$(python tools/ci_test_shards.py --runs-in \'{job}: {step}\')"'
+
 
 _NATIVE_SERIAL_GATES = {
     "Build and run the vendored FFmpeg H.264 media selftest":
@@ -2068,6 +2081,8 @@ _NATIVE_SERIAL_GATES = {
     "Smoke the CMake Linux player headlessly": '"$player_build/nakagawa_player" "--iso=$iso" --stage-only)',
     "Stage the installed Linux player and smoke the installed binary":
         'python tools/stage_install.py --dest "$install_dir"',
+    **{name: _listed_tests_command("native_tools", name) for name in (
+        _STRICT_COMPILE_STEP, _SDL3_PYTHON_STEP, _SHOWCASE_MOVED_STEP, _SLOW_SDL3_PYTHON_STEP)},
     "Run selftest (C++ interpreter unit tests under UBSan)": "./build/selftest",
     "Run portable FPU/VFPU conversion selftest under UBSan": "./build/fp_convert_selftest_san",
     "Run VFPU table loader selftest (source-owned, no game inputs)": "./build/vfpu_tables_selftest",
@@ -2133,6 +2148,8 @@ _NATIVE_OWN_CONDITION = {
 # Gates that read what an earlier gate built, so they must share its part and follow it.
 _NATIVE_DEPENDENT_GATES = (
     ("Run Linux AOT/interpreter cosimulation", "Run Linux cosimulation mutation corpus"),
+    ("Run Linux AOT/interpreter cosimulation", _STRICT_COMPILE_STEP),
+    ("Build and run the Linux showcase headlessly", _SHOWCASE_MOVED_STEP),
     ("Configure, build, and test CMake Linux player", "Smoke the CMake Linux player headlessly"),
     ("Build and run the Linux showcase headlessly", "Smoke the CMake Linux player headlessly"),
     ("Configure, build, and test CMake Linux player",
@@ -2371,6 +2388,8 @@ class NativeToolsPartitionTests(unittest.TestCase):
         routes = [
             "Run the pinned gu-cube player smoke",
             "Build and run the profile-zero production route on Linux",
+            _SDL3_PYTHON_STEP,
+            _SLOW_SDL3_PYTHON_STEP,
         ]
         player = [
             "Run host present pacing selftest (links SDL3)",
@@ -4229,6 +4248,10 @@ class CoverageWiringTests(unittest.TestCase):
         "Run recompiler codegen gate (Gate B — Allegrex extensions)": "a codegen gate",
         "Run synthetic framebuffer-memory parity checks (A/B framebuffer diffs)": "a codegen gate",
         "Run the analysis IR module gate on the showcase PRXs": "a Python test",
+        _STRICT_COMPILE_STEP: "a syntax-only build",
+        _SDL3_PYTHON_STEP: "Python tests",
+        _SHOWCASE_MOVED_STEP: "a Python test of built packages",
+        _SLOW_SDL3_PYTHON_STEP: "Python tests over builds of their own",
     }
 
     def setUp(self) -> None:
@@ -4247,14 +4270,16 @@ class CoverageWiringTests(unittest.TestCase):
         self.assertIsNotNone(step, "python_tools no longer measures its shards")
         text = _folded_run(step or [])
         # The measured run is the same planner output, the same sys.path and the
-        # same unittest invocation; only the measurement wrapper is added.
+        # same unittest invocation (ci_test_shards --run, which checks the skips after it); only the
+        # measurement wrapper is added.
         self.assertIn("python tools/ci_test_shards.py --shard", text)
         self.assertIn("shard $SHARD received no test modules", text)
         self.assertIn(
-            'PYTHONPATH=tools python -m coverage run --parallel-mode --source=tools -m unittest -v "${mods[@]}"',
+            'PYTHONPATH=tools python -m coverage run --parallel-mode --source=tools '
+            '-m ci_test_shards --run python_tools "${mods[@]}"',
             text,
         )
-        self.assertEqual(text.count("-m unittest -v"), 1, "a shard must run unittest exactly once")
+        self.assertEqual(text.count("-m ci_test_shards --run "), 1, "a shard must run unittest exactly once")
         self.assertIn("python -m coverage combine", text)
         self.assertIn("python -m coverage xml -o coverage-python.xml", text)
         keep = "\n".join(_ci_step(self.blocks["python_tools"], self.ARTIFACTS["python_tools"][0]) or [])
@@ -6623,7 +6648,8 @@ class MergeQueueTriggerWiringTests(unittest.TestCase):
         # (#1846) and the host twin mutants.
         native_tools = "\n".join(blocks["native_tools"])
         self.assertEqual(native_tools.count("github.event_name"), len(_NIGHTLY_STEPS))
-        nightly_parts = {_NIGHTLY_REPEAT_STEP: "translation", _GPU_TWIN_MUTANTS_STEP: "gpu"}
+        nightly_parts = {_NIGHTLY_REPEAT_STEP: "translation", _GPU_TWIN_MUTANTS_STEP: "gpu",
+                         _SLOW_SDL3_PYTHON_STEP: "routes"}
         self.assertEqual(set(nightly_parts), _NIGHTLY_STEPS)
         for name, part in nightly_parts.items():
             with self.subTest(nightly=name):
@@ -7401,7 +7427,7 @@ class QuickTierJobTests(CiRunHarness):
         for text in ('git diff --name-only --no-renames HEAD^1 HEAD > "$changed"',
                      'plan="$(python tools/ci_test_shards.py --quick "$changed")"',
                      'git worktree add --quiet --detach "$tree" HEAD',
-                     'PYTHONPATH=tools python -m unittest -v "${units[@]}"',
+                     'PYTHONPATH=tools python -m ci_test_shards --run quick_python "${units[@]}"',
                      'exit "$status"', '*" TOOLCHAIN_MISSING=0") ;;', "set -euo pipefail"):
             with self.subTest(text=text):
                 self.assertIn(text, step)
@@ -7412,6 +7438,124 @@ class QuickTierJobTests(CiRunHarness):
         self.assertIn("fetch-depth: 2", checkout)
         self.assertIn("fetch-tags: true", checkout)
         self.assertIn("      NK_TEST_TIER: pr", "\n".join(block))
+
+
+class AllowedSkipWiringTests(unittest.TestCase):
+    """Every listed skip names a step that runs the test, or says why it stays out (#5731)."""
+
+    entries: ClassVar[tuple[ci_test_shards.AllowedSkip, ...]]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.entries = ci_test_shards.load_weight_data().allowed_skips
+
+    @staticmethod
+    def step_of(runs_in: str) -> str:
+        """The step a ``runs_in`` names, comments left out."""
+        where, _, name = runs_in.partition(": ")
+        workflow, _, job = where.rpartition("/")
+        if not workflow:
+            block = _ci_job_blocks()[job]
+        else:
+            text = (ROOT / ".github" / "workflows" / workflow).read_text(encoding="utf-8")
+            block = re.split(r"(?m)^  (?=\S)", text.split(f"\n  {job}:\n", 1)[1], maxsplit=1)[0].splitlines()
+        return _uncommented("\n".join(_required(_ci_step(block, name), f"no step {runs_in!r}")))
+
+    @staticmethod
+    def runs(step: str, runs_in: str, test: str) -> bool:
+        """Whether a step that calls unittest names ``test`` or a unit that holds it, finds it by a discovery
+        pattern, or reads it from the list."""
+        if f"--runs-in '{runs_in}'" in step:
+            return True
+        parts = test.split(".")
+        units = [".".join(parts[:count]) for count in range(1, len(parts) + 1)]
+        # A step may name single methods of a listed class or module, so those count too.
+        named = re.findall(r"(?<![\w.])(?:tools\.)?(test_\w+(?:\.\w+){0,2})", step)
+        patterns = re.findall(r"discover -s tools -p '([^']+)'", step)
+        return (any(name in units or name.startswith(test + ".") for name in named)
+                or any(fnmatch.fnmatch(parts[0] + ".py", pattern) for pattern in patterns))
+
+    def test_every_runs_in_names_a_step_that_runs_the_tests(self) -> None:
+        checked = 0
+        for entry in self.entries:
+            if not entry.runs_in:
+                self.assertTrue(entry.why, entry)
+                continue
+            step = self.step_of(entry.runs_in)
+            self.assertNotIn("continue-on-error", step, entry.runs_in)
+            for test in entry.tests:
+                with self.subTest(step=entry.runs_in, test=test):
+                    # A step that makes the test's own check without unittest (a make target, a tool) is
+                    # taken by its name.
+                    if "unittest" in step or "ci_test_shards" in step:
+                        self.assertTrue(self.runs(step, entry.runs_in, test))
+                        checked += 1
+        self.assertGreater(checked, 20)
+
+    def test_a_step_that_dropped_the_test_is_caught(self) -> None:
+        step = "run: python -m unittest -v test_other.Case.test_a test_kept.Case"
+        for test, expected in (("test_kept.Case.test_b", True), ("test_kept.Case", True), ("test_kept", True),
+                               ("test_other.Case.test_b", False), ("test_gone", False), ("test_kep", False)):
+            with self.subTest(test=test):
+                self.assertEqual(self.runs(step, "job: step", test), expected)
+        self.assertTrue(self.runs("python3 -m unittest discover -s tools -p 'test_ab_*.py' -v", "", "test_ab_c.D"))
+        self.assertFalse(self.runs("python3 -m unittest discover -s tools -p 'test_ab_*.py' -v", "", "test_ac.D"))
+
+    def listed_steps(self) -> dict[str, str]:
+        """Every ci.yml step that reads its tests from the list: ``job: step`` to its text."""
+        found = {}
+        for job, block in _ci_job_blocks().items():
+            for line in block:
+                if line.startswith("      - name: "):
+                    name = line.removeprefix("      - name: ")
+                    step = "\n".join(_ci_step(block, name) or [])
+                    if "--runs-in " in step:
+                        found[f"{job}: {name}"] = step
+        return found
+
+    def test_each_step_reads_its_own_tests_and_passes_only_on_a_bare_ok(self) -> None:
+        """Each step's script runs with its planner and unittest replaced: an empty or failing list, a skip
+        and a failure each stop it, and the planner is asked for that step."""
+        bash, reason = _step_bash()
+        steps = self.listed_steps()
+        self.assertEqual(set(steps), {entry.runs_in for entry in self.entries
+                                      if entry.runs_in and "--runs-in " in self.step_of(entry.runs_in)})
+        self.assertIn(f"native_tools: {_SDL3_PYTHON_STEP}", steps)
+        for key, step in steps.items():
+            with self.subTest(step=key):
+                self.assertEqual(re.findall(r"--runs-in '([^']+)'", step), [key])
+                self.assertNotIn("continue-on-error", step)
+        if bash is None:
+            self.skipTest(reason)
+        # Stands in for the interpreter however the step names it, and for the tools around it.
+        stub = (
+            'nk_python() {\n'
+            '  case "$*" in\n'
+            '    *--runs-in*) [ -z "$NK_LISTED" ] || printf "%s\\n" $NK_LISTED; return "$NK_PLANNER";;\n'
+            '    *unittest*) echo "RAN $*"; printf "%s\\n" "$NK_LAST"; return "$NK_STATUS";;\n'
+            '  esac\n'
+            '}\n'
+            'python() { nk_python "$@"; }\npython3() { nk_python "$@"; }\n'
+            'make() { :; }\ngit() { mkdir -p "${@: -2:1}"; }\ncommand() { :; }\ncygpath() { printf "%s\\n" "${@: -1}"; }\n'
+            'export PYTHON=nk_python\n'
+        )
+        for key, step in steps.items():
+            script = _step_script(textwrap.dedent(step) + "\n")
+            for label, listed, planner, last, status, passes in (
+                ("bare OK", "test_a.B test_c", 0, "OK", 0, True),
+                ("a skip", "test_a.B test_c", 0, "OK (skipped=1)", 0, False),
+                ("a failure", "test_a.B test_c", 0, "FAILED (failures=1)", 1, False),
+                ("no test listed", "", 2, "OK", 0, False),
+            ):
+                with self.subTest(step=key, case=label), tempfile.TemporaryDirectory(prefix="listed step ") as tmp:
+                    env = {**os.environ, "RUNNER_TEMP": _bash_path(tmp), "GITHUB_WORKSPACE": _bash_path(tmp),
+                           "ANDROID_HOME": _bash_path(tmp), "NK_LISTED": listed, "NK_PLANNER": str(planner),
+                           "NK_LAST": last, "NK_STATUS": str(status)}
+                    done = subprocess.run([bash, "--noprofile", "--norc", "-e", "-c", stub + script], env=env,
+                                          cwd=tmp, capture_output=True, text=True, timeout=60, check=False)
+                    self.assertEqual(done.returncode == 0, passes, done.stdout + done.stderr)
+                    self.assertEqual("RAN -m unittest -v test_a.B test_c" in done.stdout, bool(listed),
+                                     done.stdout + done.stderr)
 
 
 class InfrastructureRetryTests(unittest.TestCase):
