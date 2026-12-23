@@ -27,8 +27,8 @@ that an HLE NID routed to a generic success handler is always `unverified`.
 | `hardware-measured` | 64 | 77 |
 | `ppsspp-derived` | 203 | 88 |
 | `game-route` | 0 | 0 |
-| `synthetic` | 434 | 187 |
-| `unverified` | 29 | 22 |
+| `synthetic` | 435 | 187 |
+| `unverified` | 28 | 22 |
 | total | 730 | 374 |
 
 The VFPU census also lists 301 forms the runtime refuses at the
@@ -536,7 +536,7 @@ a title that translates none has generated code unchanged.
 | `0x95a84ee5` | `scePsmfPlayerStart` | mpeg | `synthetic` | HLE selftest dispatch |
 | `0x95fc253b` | `sceUtilityMsgDialogUpdate` | utility | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x95fd0c2d` | `sceAudioChangeChannelConfig` | audio | `synthetic` | HLE selftest dispatch |
-| `0x977de386` | `sceKernelLoadModule` | kernel_module | `unverified` | no recorded evidence |
+| `0x977de386` | `sceKernelLoadModule` | kernel_module | `synthetic` | HLE selftest dispatch |
 | `0x9790b33c` | `sceUtilitySavedataShutdownStart` | utility | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x980f4895` | `sceFontGetCharGlyphImage` | font | `synthetic` | HLE selftest dispatch |
 | `0x984c27e7` | `sceDisplayWaitVblankStart` | display | `synthetic` | conformance cells and HLE selftest dispatch |

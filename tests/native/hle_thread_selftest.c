@@ -4152,6 +4152,42 @@ static void test_runtime_placed_modules(void) {
             cpu.r[4] = reclaimed;
             (void)sr_syscall(&cpu, 0xb6d61d02u);           /* sceKernelFreePartitionMemory */
         }
+
+        /* With every partition block record live, the loader stops the run by name for either
+         * kind of module, and places nothing (#4729). */
+        static uint32_t fill[4096];
+        int nfill = 0;
+        CpuState cpu;
+        while (nfill < (int)(sizeof(fill) / sizeof(fill[0])) && partition_block_record_free()) {
+            memset(&cpu, 0, sizeof(cpu));
+            cpu.r[4] = 2u; cpu.r[6] = 1u; cpu.r[7] = 0x100u;   /* High: clear of the link range */
+            const uint32_t block = sr_syscall(&cpu, 0x237dbd4fu);   /* sceKernelAllocPartitionMemory */
+            if (block >= 0x80000000u) break;
+            fill[nfill++] = block;
+        }
+        expect(!partition_block_record_free(), "runtime placement: the partition block table is full");
+        const char *const full_guest[] = {alpha_guest, fixed_guest};
+        const SrModuleCode *const full_code[] = {&s_rt_alpha_code, &s_rt_fixed_code};
+        for (int i = 0; i < 2; i++) {
+            const uint32_t stops = sr_hle_test_unmodelled_stops();
+            title_hle_write_cstr(RT_PATH_ADDR, full_guest[i]);
+            memset(&cpu, 0, sizeof(cpu));
+            cpu.r[4] = RT_PATH_ADDR;
+            rt_capture_begin();
+            refused = sr_syscall(&cpu, 0x977de386u);               /* sceKernelLoadModule */
+            out = rt_capture_end();
+            expect(refused >= 0x80000000u && sr_hle_test_unmodelled_stops() == stops + 1u &&
+                       strstr(out, "UNSUPPORTED_IMPORT: sceKernelLoadModule with 4096 partition "
+                                   "blocks live") != NULL &&
+                       !sr_module_code_is_bound(full_code[i], NULL) && sr_hle_test_module_count() == 0u,
+                   i ? "runtime placement: past the block table a fixed-address load stops by name"
+                     : "runtime placement: past the block table a relocatable load stops by name");
+        }
+        for (int i = 0; i < nfill; i++) {
+            memset(&cpu, 0, sizeof(cpu));
+            cpu.r[4] = fill[i];
+            (void)sr_syscall(&cpu, 0xb6d61d02u);                   /* sceKernelFreePartitionMemory */
+        }
         remove(fixed_path);
     }
 
@@ -60427,8 +60463,11 @@ static void test_kernel_import_sweep_memory_blocks_and_sdk_alias(void) {
  *   #4614 the memory-block table refused it with 0x80020190 here, the partition table in the game).
  * MUTANT: memory_block_records_full_stop returns HLE_KERNEL_ERROR_MEMBLOCK_ALLOC_FAILED -- no stop
  *   is counted past the table. */
+static uint32_t selftest_tlspl_create(uint32_t name, uint32_t partition, uint32_t attr,
+                                      uint32_t block_size, uint32_t num_blocks, uint32_t options);
 static void test_memory_blocks_past_256_live(void) {
     extern void sr_hle_test_partition_reset(void);
+    extern int sr_hle_test_net_inited(void);
     extern uint32_t sr_hle_test_partition_bump_top(void);
     enum { NLIVE = 600, BLOCK = 0x500 };
     static uint32_t uids[NLIVE], addrs[NLIVE];
@@ -60504,6 +60543,22 @@ static void test_memory_blocks_past_256_live(void) {
     expect(sr_syscall(&cpu, NID_VPL_CREATE) >= 0x80000000u &&
                sr_hle_test_unmodelled_stops() == stops_full + 2u,
            "past the table sceKernelCreateVpl stops by name, not with a PSP out-of-memory code");
+    /* A thread-local pool from either end of the partition, and the network library's pool (#4729). */
+    expect(selftest_tlspl_create(name, 2u, 0u, 0x100u, 1u, 0u) >= 0x80000000u &&
+               sr_hle_test_unmodelled_stops() == stops_full + 3u,
+           "past the table sceKernelCreateTlspl stops by name, not with a PSP out-of-memory code");
+    expect(selftest_tlspl_create(name, 2u, 0x4000u, 0x100u, 1u, 0u) >= 0x80000000u &&
+               sr_hle_test_unmodelled_stops() == stops_full + 4u,
+           "past the table sceKernelCreateTlspl with attribute 0x4000 stops by name too");
+    rt_capture_begin();
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = 0x20000u; cpu.r[5] = 0x20u; cpu.r[6] = 0x1000u; cpu.r[7] = 0x20u; cpu.r[8] = 0x1000u;
+    const uint32_t net_full = sr_syscall(&cpu, 0x39af39a6u);
+    const char *net_out = rt_capture_end();
+    expect(net_full >= 0x80000000u && sr_hle_test_unmodelled_stops() == stops_full + 5u &&
+               !sr_hle_test_net_inited() &&
+               strstr(net_out, "UNSUPPORTED_IMPORT: sceNetInit with 4096 partition blocks live") != NULL,
+           "past the table sceNetInit stops by name and leaves the network library down");
     freed = 1;
     for (int i = 0; i < nfill; i++)
         if (memblock_free(fill[i]) != 0u) freed = 0;
