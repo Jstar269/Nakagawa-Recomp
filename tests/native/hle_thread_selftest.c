@@ -1195,6 +1195,7 @@ typedef enum {
 static int s_disc_image_enabled;
 static DiscFault s_disc_fault;
 static long s_disc_fault_at;
+static int s_disc_failed;  /* stays set until clearerr, as a stream's own error flag does */
 
 static size_t disc_image_fread(void *dst, size_t size, size_t count, FILE *f) {
     const long at = ftell(f);
@@ -1202,12 +1203,18 @@ static size_t disc_image_fread(void *dst, size_t size, size_t count, FILE *f) {
         count > (size_t)(s_disc_fault_at - at)) {
         count = (size_t)(s_disc_fault_at - at);
         if (s_disc_fault == DISC_FAULT_SHORT_ONCE) s_disc_fault = DISC_FAULT_NONE;
+        if (s_disc_fault == DISC_FAULT_ERROR) s_disc_failed = 1;
     }
     return fread(dst, size, count, f);
 }
 
 static int disc_image_ferror(FILE *f) {
-    return (s_disc_fault == DISC_FAULT_ERROR && ftell(f) == s_disc_fault_at) || ferror(f);
+    return s_disc_failed || ferror(f);
+}
+
+static void disc_image_clearerr(FILE *f) {
+    s_disc_failed = 0;
+    clearerr(f);
 }
 
 #define iso_init               disc_image_init
@@ -1219,8 +1226,10 @@ static int disc_image_ferror(FILE *f) {
 #define iso_list               disc_image_list
 #define fread                  disc_image_fread
 #define ferror                 disc_image_ferror
+#define clearerr               disc_image_clearerr
 #include "iso_public.c"
 #include "iso_dir_walk.c"
+#undef clearerr
 #undef ferror
 #undef fread
 #undef iso_list
@@ -6705,8 +6714,7 @@ static void test_io_split_file_of_a_disc_image(void) {
     static const char *const names[] = {
         "disc0:/MULTI.BIN", "disc0:/Rock Ridge name.bin", "disc0:/Joliet name.bin",
     };
-    const char *inherited = getenv("PSP_ISO");
-    char *previous = inherited ? strdup(inherited) : NULL;
+    char *previous = hle_test_env_save("PSP_ISO");
     sr_hle_init();
     sr_hle_test_register_iofilemgr();
     nk_platform_mkdir_p(HLE_BUILD_ROOT);
@@ -6736,6 +6744,8 @@ static void test_io_split_file_of_a_disc_image(void) {
                              "disc image: a host read error returns EIO and preserves the position");
         disc_image_read_case(fd, DISC_FAULT_NONE, 7u, "AAAtail?", DISC_IMAGE_SIZE,
                              "disc image: the same descriptor reads again after the error");
+        disc_image_read_case(fd, DISC_FAULT_END, 5u, "AAAta???", DISC_IMAGE_SIZE - 2u,
+                             "disc image: a short read after an error is not reported as that error");
         expect(ms_cell_fd_call(MS_CELL_CLOSE, fd, 0u, 0u) == 0u, "disc image: the split file closes");
     }
     s_disc_image_enabled = 0;
@@ -6743,8 +6753,7 @@ static void test_io_split_file_of_a_disc_image(void) {
     hle_test_setenv("PSP_ISO", NULL);
     (void)disc_image_init();
     expect(remove(path) == 0, "disc image: the reader has closed the image");
-    if (previous) hle_test_setenv("PSP_ISO", previous);
-    free(previous);
+    hle_test_env_restore("PSP_ISO", previous);
 }
 
 /* sceIoAssign / sceIoUnassign through the production syscall path. WipEout Pure's Memory
