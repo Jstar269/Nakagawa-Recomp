@@ -1506,7 +1506,9 @@ static void test_interpreter_tail_transfers_remain_untyped(void) {
  * yield point fails here instead of hanging.
  *
  * MUTANT: drop the SR_YIELD_UNPROFILED at the interpreter's transfer -- every loop runs to its
- *   limit. MUTANT: yield on forward transfers too -- the straight run counts yield points. */
+ *   limit. MUTANT: yield on forward transfers too -- the straight run counts yield points.
+ * MUTANT: yield only when the target is below the jump (`<`) -- the branch to itself, a wait
+ *   for an interrupt, runs to its limit. */
 #define INTERP_LOOP_EXEC_START 0x00641000u
 #define INTERP_LOOP_FLAG       0x00642000u
 enum { LOOP_SLICE = 50, LOOP_LIMIT = 4000 };
@@ -1582,6 +1584,14 @@ static void test_interpreter_loop_edges_are_yield_points(void) {
         CHECK(s.r[3] == LOOP_SLICE && s.r[8] == LOOP_LIMIT - LOOP_SLICE - 1u,
               "%s loop passes: %u, count left %u", edges[i].name, s.r[3], s.r[8]);
     }
+
+    /* A branch to itself, whose delay slot counts so that it ends here:
+     * loop: bgtz t0, loop; addiu t0, t0, -1 */
+    static const uint32_t self[] = { 0x1d00ffffu, 0x2508ffffu };
+    (void)run_yield_program(self, sizeof self / sizeof self[0], LOOP_SLICE);
+    CHECK(g_loop_yields == 1u && g_loop_yield_pc == INTERP_LOOP_EXEC_START,
+          "a branch to itself: %u yields, the last at pc=0x%08x", g_loop_yields,
+          g_loop_yield_pc);
 
     /* A taken forward branch and a not-taken backward one are no yield points:
      * b +2; nop; addiu v1, zero, 1; bgtz zero, back; nop. */

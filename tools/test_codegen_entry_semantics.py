@@ -2071,6 +2071,21 @@ class RefusedBodyFrameWalkTests(unittest.TestCase):
                                          codegen.CodegenOptions())
                 self.assertEqual(outcome[:2], (("Unsupported", refusal), False))
 
+    def test_a_relocation_refused_after_an_untranslatable_word_keeps_the_walk(self):
+        """The same for a word that never translates: it stands before the `jal .+8`, so
+        emission alone would name that word, but the walk names the relocation first."""
+        for name, word in (("unsupported opcode", 0x4C000000), ("reserved word", 0x00000005)):
+            words = [0, 0, 0x8C9D0000, word, 0, 0, _j_word(8, op=3), 0, 0x03E00008, 0]
+            jal = _WALK_BASE + 4 * 6                                 # jal .+8 (reads the PC)
+            codegen.ADDRESS_SPACE = codegen.AddressSpace(
+                "sr_test_module_base", "m0", relocations=_StraddlingRelocations(jal + 2))
+            refusal = f"relocation straddles the instruction at 0x{jal:08x}"
+            with self.subTest(name):
+                outcome = self._emission(_WalkElf(words), _WALK_BASE,
+                                         [(_WALK_BASE, _WALK_BASE + 4 * len(words))],
+                                         {_WALK_BASE}, codegen.CodegenOptions())
+                self.assertEqual(outcome[:2], (("Unsupported", refusal), False))
+
     def test_every_body_gets_the_emitters_own_answer(self):
         """Random bodies, in the primary image and in a runtime-placed module, with and
         without register promotion: the text, the refusal or stop, GUEST_SP_ENTRIES and the
