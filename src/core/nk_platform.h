@@ -58,8 +58,8 @@ int nk_rename_utf8(const char *from, const char *to);
  * Returns 0 when moved, 1 when `to` already exists (`from` is left where it is), -1 on any other
  * failure. Win32: MoveFileExW without MOVEFILE_REPLACE_EXISTING. POSIX: link() and then unlink()
  * of `from`; on a Linux file system without hard links, renameat2 with RENAME_NOREPLACE; with
- * neither the move is refused (-1), never done by a rename that could replace. Directories
- * work on Win32 and where Linux's RENAME_NOREPLACE is available. */
+ * neither a file's move is refused (-1), never done by a rename that could replace. A directory
+ * is then moved by rename(), which can only take the place of an empty directory. */
 int nk_rename_noreplace_utf8(const char *from, const char *to);
 
 /* Filesystem and path utilities (all paths in UTF-8) */
@@ -153,7 +153,8 @@ typedef bool (*NkDirSizedFn)(const NkDirSizedEntry *entry, void *ctx);
 bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn skipped_name,
                                 void *ctx);
 /* Flush f's buffered bytes and have the operating system put them on the disk
- * (fflush, then FlushFileBuffers or fsync). False when either fails. */
+ * (fflush, then FlushFileBuffers or fsync). False when either fails, or when an earlier write
+ * or flush of f did. */
 bool nk_platform_sync_file(FILE *f);
 /* Fill out with n bytes from the operating system's random source (rand_s, which uses
  * RtlGenRandom, on Win32; /dev/urandom on POSIX). False when the source cannot be read. */
@@ -730,6 +731,10 @@ typedef struct {
 
 /* Last-write time of an open regular file, in Unix seconds and nanoseconds. */
 bool nk_platform_file_write_time(FILE *file, NkFileWriteTime *out);
+/* Gives an open file that last-write time. Call it after the last write to `file`, which would
+ * move the time again. False when the host or the file system does not take it. It flushes the
+ * file first; nk_platform_sync_file afterwards still reports a flush that failed here. */
+bool nk_platform_set_file_write_time(FILE *file, NkFileWriteTime when);
 
 /* Open the file at `path` for reading in binary mode and, while the stream stays
  * open, keep other programs from changing it where the platform can. Windows:

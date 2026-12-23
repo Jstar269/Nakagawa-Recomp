@@ -1418,6 +1418,17 @@ static bool player_confirm_quit(SDL_Window *window, PlayerApp *app) {
  * remain owned by the loop because they carry live handles. */
 /* Select is held: with R it toggles the developer log panel. */
 static bool s_pad_select_held;
+/* B on the Controls page's buttons: a short press is only shown there, a held one goes back. */
+static NkPadHold s_pad_back_hold;
+
+/* The Controls page itself, not a calibration step, the mouse aiming settings or a control
+   waiting to be bound: there B has its own meaning. */
+static bool player_controls_buttons_shown(const PlayerApp *app) {
+    return app->active_view == VIEW_CONTROLLER_SETTINGS &&
+           !input_settings_is_capturing(&app->input_settings) &&
+           !input_settings_is_calibrating(&app->input_settings) &&
+           !input_settings_aim_is_open(&app->input_settings);
+}
 
 /* Back, from Escape or the controller's East button: one ladder of views, so a
    view added later goes back the same way from both. Only Escape cancels a
@@ -1568,6 +1579,8 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
         return true;
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
     case SDL_EVENT_WINDOW_FOCUS_LOST:
+        /* B held on the Controls page does not go back while another window has the pad. */
+        if (event->type == SDL_EVENT_WINDOW_FOCUS_LOST) s_pad_back_hold.down = false;
         /* The launcher music pauses while the window is away (#2207). */
         player_ui_nk_note_window_focus(next_ui, event->type == SDL_EVENT_WINDOW_FOCUS_GAINED);
         return true;
@@ -1666,8 +1679,9 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
         if (event->gbutton.button == SDL_GAMEPAD_BUTTON_BACK) {
             s_pad_select_held = true;
         } else if (event->gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER &&
-                   s_pad_select_held && app->settings.developer_mode) {
-            /* Select + R: the developer log panel. */
+                   s_pad_select_held && app->settings.developer_mode &&
+                   app->active_view != VIEW_CONTROLLER_SETTINGS) {
+            /* Select + R: the developer log panel, except where buttons are tried. */
             if (app->active_view == VIEW_DEVELOPER_LOG) {
                 player_app_close_developer_log(app);
             } else {
@@ -1702,6 +1716,16 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
             input_settings_feed_capture_source(&app->input_settings, src);
             return true;
         }
+        /* The Controls page is open, drawn or not: a pad's buttons are tried there. B keeps its
+           own meaning in the calibration and the mouse aiming settings, below. */
+        if (use_next_ui && app->active_view == VIEW_CONTROLLER_SETTINGS &&
+            (event->gbutton.button != SDL_GAMEPAD_BUTTON_EAST ||
+             player_controls_buttons_shown(app))) {
+            if (event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST) {
+                nk_pad_hold_press(&s_pad_back_hold, event->gbutton.which, SDL_GetTicks());
+            }
+            return player_ui_nk_try_pad_button(next_ui, event);
+        }
         if (use_next_ui && !(event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST &&
                              !player_view_is_library(app->active_view))) {
             return player_ui_nk_handle_event(next_ui, event);
@@ -1713,6 +1737,7 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
         return true;
     case SDL_EVENT_GAMEPAD_BUTTON_UP:
         if (event->gbutton.button == SDL_GAMEPAD_BUTTON_BACK) s_pad_select_held = false;
+        if (event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST) s_pad_back_hold.down = false;
         if (use_next_ui) return player_ui_nk_handle_event(next_ui, event);
         return false;
     case SDL_EVENT_FINGER_MOTION:
@@ -2181,6 +2206,10 @@ static void player_update_poll(PlayerApp *app) {
             app->update.phase = PLAYER_UPDATE_IDLE;
         } else {
             app->update.error = job->error;
+            if (nk_update_error_distrusts_release(job->error.code)) {
+                snprintf(app->update.refused_tag, sizeof(app->update.refused_tag), "%s",
+                         job->release.tag);
+            }
             /* A download that changed, is gone or could not be checked is not one to unpack by
                hand: the page then has no folder to open. */
             if (job->kind == PLAYER_UPDATE_JOB_INSTALL &&
@@ -2200,6 +2229,7 @@ static void player_update_poll(PlayerApp *app) {
         player_dev_log_add(app, "update", "newest release %s; this is %s",
                            job->check.newest.tag, NK_PLAYER_VERSION);
     } else if (job->kind == PLAYER_UPDATE_JOB_DOWNLOAD) {
+        app->update.refused_tag[0] = '\0';
         snprintf(app->update.zip_path, sizeof(app->update.zip_path), "%s", job->zip_path);
         app->update.archive_identity = job->archive_identity;
         app->update.received_bytes = job->release.zip_size;
@@ -2812,10 +2842,7 @@ static void player_online_play_open_servers(PlayerApp *app) {
 
 static void player_update_open_release_page(PlayerApp *app) {
     const char *url = app->update.check.newest.page_url;
-    if (app->update.phase == PLAYER_UPDATE_FAILED &&
-        nk_update_error_distrusts_release(app->update.error.code)) {
-        return;   /* the page offers no such button then */
-    }
+    if (player_update_release_refused(&app->update)) return;   /* the page offers no such button */
     /* Only this repository's release pages, as the check verified. */
     if (!nk_update_is_release_page(url)) {
         return;
@@ -3243,6 +3270,7 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             player_app_toggle_launcher_fullscreen(app);
             break;
         case PLAYER_UI_SETTINGS_OPEN_CONTROLLER:
+            input_settings_open_for_disc(&app->input_settings, player_app_selected_disc_id(app));
             player_app_set_view(app, VIEW_CONTROLLER_SETTINGS);
             break;
         case PLAYER_UI_SETTINGS_OPEN_ONLINE:
@@ -7880,8 +7908,9 @@ static void player_achievements_prepare_launch(PlayerRun *run, PlayerLaunchWork 
     if (!run->app.settings.achievements_enabled || !run->app.achievements_signed_in ||
         !run->app.achievements_store_available || !run->achievements ||
         player_ui_test_active(&run->ui_test)) return;
-    /* An unlock is earned only in the game as released: with cheats or the 60 FPS game-logic
-       package no set is loaded and no frame is evaluated, and the status line says why. */
+    /* An unlock is earned only in the game as released, read where a PSP has it: with cheats, the
+       60 FPS game-logic package or a game loaded elsewhere this launch identifies no disc, asks for
+       no set, evaluates no frame and sends nothing, and the status line says why. */
     const char *blocked = player_launch_achievements_block(work);
     if (blocked) {
         snprintf(run->app.achievements_status, sizeof run->app.achievements_status, "%s",
@@ -10114,6 +10143,15 @@ static void player_frame_requests(PlayerRun *run) {
    drag, a slow disk) must not end its timed rest sampling at once. */
 #define PLAYER_CALIBRATION_MAX_STEP_MS 100u
 
+/* B held on the Controls page's buttons goes back, as Esc does. */
+static void player_frame_controls_back(PlayerRun *run) {
+    if (!player_controls_buttons_shown(&run->app)) s_pad_back_hold.down = false;
+    if (nk_pad_hold_due(&s_pad_back_hold, run->gamepad ? SDL_GetGamepadID(run->gamepad) : 0,
+                        SDL_GetTicks())) {
+        player_go_back(&run->app, run->window, &run->running, false);
+    }
+}
+
 /* The running game and the window handoff to it, and the controller's live input. */
 static void player_frame_game_session(PlayerRun *run) {
     PlayerApp *app = &run->app;
@@ -10192,6 +10230,8 @@ static void player_frame_game_session(PlayerRun *run) {
         player_apply_launcher_fullscreen(app, run->window,
                                          &run->applied_launcher_fullscreen);
     }
+
+    player_frame_controls_back(run);
 
     /* Live input sampling for controller settings monitor (#357) */
     if (run->gamepad) {

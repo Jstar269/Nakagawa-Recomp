@@ -674,6 +674,12 @@ bool package_http_open_following(PackageHttpGetOnce get_once, void *get_context,
                                  const PackageHttpOptions *options, const char *url,
                                  const char *allowed_hosts, PackageHttpResponse *response);
 
+/* The same rule for the following GET above: an answer that is neither a redirect nor 200 comes
+   back too, with true, for the caller to read. */
+bool package_http_open_following_any(PackageHttpGetOnce get_once, void *get_context,
+                                     const PackageHttpOptions *options, const char *url,
+                                     const char *allowed_hosts, PackageHttpResponse *response);
+
 /* The same client for the single request of the native entry point above: url
    must be allowed, no redirect is followed, and whatever status answers comes back, with
    true, for the caller to read (final_url is url). */

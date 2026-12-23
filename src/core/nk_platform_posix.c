@@ -109,6 +109,21 @@ int nk_rename_utf8(const char *from, const char *to) {
     return rename(from, to);
 }
 
+/* rename() lets a folder take the place of an empty folder only, never of a file or of a folder
+ * with something in it, so for a folder it keeps the promise of nk_rename_noreplace_utf8 even
+ * when an entry appears between the check and the move. */
+static int rename_folder_noreplace(const char *from, const char *to) {
+    uint64_t size;
+    if (nk_platform_inspect_entry(from, &size) != NK_ENTRY_DIRECTORY) return -1;
+    NkEntryKind there = nk_platform_inspect_entry(to, &size);
+    if (there == NK_ENTRY_UNKNOWN) return -1;
+    if (there != NK_ENTRY_MISSING) return 1;
+    if (rename(from, to) == 0) return 0;
+    if (errno == EEXIST || errno == ENOTEMPTY) return 1;
+    /* A file is there now, or a part of the path is a file and nothing can be there. */
+    return errno == ENOTDIR && !nk_platform_path_missing(to) ? 1 : -1;
+}
+
 int nk_rename_noreplace_utf8(const char *from, const char *to) {
     if (!from || !*from || !to || !*to) return -1;
     if (link(from, to) == 0) {
@@ -121,8 +136,11 @@ int nk_rename_noreplace_utf8(const char *from, const char *to) {
     /* A file system without hard links (FAT, some network shares): the kernel's no-replace rename. */
     if (syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, NK_RENAME_NOREPLACE) == 0) return 0;
     if (errno == EEXIST) return 1;
+    /* A kernel or file system without the flag answers with one of these (NFS, 9p, some FUSE file
+       systems and some of Android's storage); any other refusal is about the names (#5565). */
+    if (errno != EINVAL && errno != ENOSYS && errno != EOPNOTSUPP) return -1;
 #endif
-    return -1;
+    return rename_folder_noreplace(from, to);
 }
 
 bool nk_platform_file_exists(const char *path) {
@@ -505,7 +523,8 @@ bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn sk
 }
 
 bool nk_platform_sync_file(FILE *f) {
-    if (!f || fflush(f) != 0) return false;
+    /* A flush that failed before this one emptied the buffer, so only ferror still knows of it. */
+    if (!f || fflush(f) != 0 || ferror(f)) return false;
     int fd = fileno(f);
     if (fd < 0) return false;
     return fsync(fd) == 0;
@@ -1326,6 +1345,12 @@ bool nk_platform_file_write_time(FILE *file, NkFileWriteTime *out) {
     *out = (NkFileWriteTime){st.st_mtim.tv_sec, (uint32_t)st.st_mtim.tv_nsec};
 #endif
     return true;
+}
+
+bool nk_platform_set_file_write_time(FILE *file, NkFileWriteTime when) {
+    const struct timespec times[2] = {
+        {0, UTIME_OMIT}, {(time_t)when.seconds, (long)when.nanoseconds}};
+    return file && fflush(file) == 0 && futimens(fileno(file), times) == 0;
 }
 
 FILE *nk_platform_open_read_deny_writes(const char *path, bool *opened_shared) {

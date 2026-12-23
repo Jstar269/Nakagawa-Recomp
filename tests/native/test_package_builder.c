@@ -1771,6 +1771,58 @@ static void test_build_path_leads_with_ucrt64(void) {
     free(saved_path);
 }
 
+#if defined(_WIN32) || defined(_WIN64)
+/* #5558: a PATH folder with a letter outside plain English, as the account of someone called José
+ * puts there, stopped every build: PATH was read in the code page, and the spawn refused it.
+ * The child starts, gets the whole PATH, and a tool in such a folder is found. (Where the system's
+ * code page is UTF-8 this passed before as well.) */
+static void test_build_path_keeps_non_english_folders(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: PATH folders outside plain English reach the build "
+           "(#5558)\n");
+    char root[200];
+    char prefix[NK_MAX_PATH / 2], ucrt_bin[NK_MAX_PATH], headers[NK_MAX_PATH];
+    char named[NK_MAX_PATH], data_root[NK_MAX_PATH], log_dir[NK_MAX_PATH];
+    char path_env[NK_MAX_PATH * 3], expected[NK_MAX_PATH * 4], child_path[NK_MAX_PATH * 4];
+    char found[NK_MAX_PATH];
+    int n = snprintf(root, sizeof(root), "%s\\letters-path", native_test_get_root());
+    assert(n > 0 && (size_t)n < sizeof(root));
+    snprintf(prefix, sizeof(prefix), "%s\\msys64\\ucrt64", root);
+    snprintf(ucrt_bin, sizeof(ucrt_bin), "%s\\bin", prefix);
+    snprintf(headers, sizeof(headers), "%s\\include\\SDL3", prefix);
+    static const char account[] = "Jos\xc3\xa9 \xe4\xb8\xad\xe5\xb7\x9d";
+    snprintf(named, sizeof(named), "%s\\%s\\WindowsApps", root, account);
+    snprintf(data_root, sizeof(data_root), "%s\\data", root);
+    snprintf(log_dir, sizeof(log_dir), "%s\\logs", root);
+    toolchain_path_touch(ucrt_bin, "gcc.exe");
+    toolchain_path_touch(headers, "SDL.h");
+    assert(nk_platform_mkdir_p(data_root));
+    assert(nk_platform_mkdir_p(named));
+    {
+        char tool[NK_MAX_PATH + 32];
+        snprintf(tool, sizeof(tool), "%s\\nk_letters_tool.exe", named);
+        FILE *f = nk_fopen_utf8(tool, "wb");
+        assert(f != NULL && fclose(f) == 0);
+    }
+
+    const wchar_t *before = _wgetenv(L"PATH");
+    wchar_t *saved = before ? _wcsdup(before) : NULL;
+    wchar_t wide[NK_MAX_PATH * 3];
+    snprintf(path_env, sizeof(path_env), "%s;%s", named, ucrt_bin);
+    assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path_env, -1, wide,
+                               (int)(sizeof(wide) / sizeof(wide[0]))) > 0);
+    assert(_wputenv_s(L"PATH", wide) == 0);
+
+    toolchain_path_child_path(data_root, log_dir, child_path, sizeof(child_path));
+    snprintf(expected, sizeof(expected), "%s;%s", ucrt_bin, path_env);
+    assert(strcmp(child_path, expected) == 0);
+    assert(package_builder_find_tool("nk_letters_tool", found, sizeof(found)));
+    assert(strncmp(found, named, strlen(named)) == 0);
+
+    assert(_wputenv_s(L"PATH", saved ? saved : L"") == 0);
+    free(saved);
+}
+#endif
+
 /* Check both the compiler selection and SDK in the same spawned child. A NULL
  * pin means the developer's environment must pass through unchanged. */
 static void check_build_vulkan(const char *bundle, const char *data_root, const char *log_dir,
@@ -5335,10 +5387,11 @@ int main(int argc, char *argv[]) {
      * the PATH package_builder_start gave it (argv[1] is the cli_path slot). */
     if (argc >= 3 && strcmp(argv[1], "--print-child-path") == 0 &&
         strcmp(argv[2], "build-package") == 0) {
-        const char *child_path = getenv("PATH");
+        static char child_path[32767u * 3u + 1u]; /* in UTF-8 (#5558) */
         const char *child_vulkan = getenv("VULKAN_SDK");
         const char *child_vk_path = getenv("VK_SDK_PATH");
-        printf("CHILD_PATH=%s\n", child_path ? child_path : "");
+        (void)nk_platform_env_utf8("PATH", child_path, sizeof(child_path));
+        printf("CHILD_PATH=%s\n", child_path);
         /* test_build_vulkan_selection (#4199, #4205). */
         printf("CHILD_VULKAN_SDK=%s\n", child_vulkan ? child_vulkan : "(unset)");
         printf("CHILD_VK_SDK_PATH=%s\n", child_vk_path ? child_vk_path : "(unset)");
@@ -5423,6 +5476,9 @@ int main(int argc, char *argv[]) {
     test_cli_search_order_and_guidance();
     test_toolchain_preflight();
     test_build_path_leads_with_ucrt64();
+#if defined(_WIN32) || defined(_WIN64)
+    test_build_path_keeps_non_english_folders();
+#endif
     test_build_vulkan_selection();
     test_pinned_prerequisite_manifest();
     test_remove_downloaded_tools_preserves_other_app_data();

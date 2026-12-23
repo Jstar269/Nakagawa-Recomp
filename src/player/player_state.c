@@ -35,6 +35,7 @@
 #include "nk_pbp_homebrew.h"
 #include "iso_reader.h"
 #include "nk_title_manifest.h"
+#include "nk_cheats.h"  /* NK_CHEATS_ADDRESS_BASE: where a PSP game's memory starts */
 #include "nk_user_data_schema.h"
 #include "nk_zip.h"
 #include "nk_portable.h"
@@ -4958,7 +4959,27 @@ void player_app_close_achievements_sign_in(PlayerApp *app) {
     player_app_set_view(app, VIEW_ONLINE_SETTINGS);
 }
 
-static const char *achievements_block_reason(bool cheats, bool timing_package) {
+/* Whether the game runs with its memory somewhere a PSP does not have it (#5659): its title file
+   loads its image below PSP user memory, at the module's link addresses. It is the layout
+   cheats_layout (src/rt/cheats.c) tells apart by the same limit, and the base read here is the one
+   the launch passes to the runtime (nk_launch.c). RetroAchievements' conditions name PSP
+   addresses, so there they would read memory that is not the game's. */
+static bool achievements_game_moved(const GameRecord *game) {
+    NkTitleEntrySnapshot title;
+    if (!game || (!nk_title_catalog_find_by_disc_id(game->disc_id, &title) &&
+                  !nk_title_catalog_find_by_id(game->title_id, &title))) {
+        return false;
+    }
+    const bool moved = title.entry.has_executable_base &&
+                       title.entry.executable_base < NK_CHEATS_ADDRESS_BASE;
+    nk_title_catalog_snapshot_release(&title);
+    return moved;
+}
+
+/* The game's layout comes first: turning cheats or 60 FPS game logic off would not help there. */
+static const char *achievements_block_reason(bool moved, bool cheats, bool timing_package) {
+    if (moved)
+        return "Achievements don't work in this game yet.";
     if (cheats)
         return "Cheats are on, and a changed game earns nothing.";
     if (timing_package)
@@ -4968,14 +4989,22 @@ static const char *achievements_block_reason(bool cheats, bool timing_package) {
 
 const char *player_app_achievements_block(const PlayerApp *app, int game_index) {
     if (!app) return NULL;
-    const bool timing = game_index >= 0 && game_index < app->game_count &&
-                        player_game_has_timing_package(&app->games[game_index]);
-    return achievements_block_reason(app->settings.cheats || app->cheats_session, timing);
+    const GameRecord *game = game_index >= 0 && game_index < app->game_count
+        ? &app->games[game_index] : NULL;
+    return achievements_block_reason(achievements_game_moved(game),
+                                     app->settings.cheats || app->cheats_session,
+                                     player_game_has_timing_package(game));
+}
+
+bool player_app_achievements_unsupported(const PlayerApp *app, int game_index) {
+    return app && game_index >= 0 && game_index < app->game_count &&
+           achievements_game_moved(&app->games[game_index]);
 }
 
 const char *player_launch_achievements_block(const PlayerLaunchWork *work) {
     if (!work) return NULL;
-    return achievements_block_reason(work->settings.cheats || work->cheats_session,
+    return achievements_block_reason(achievements_game_moved(&work->game),
+                                     work->settings.cheats || work->cheats_session,
                                      player_game_has_timing_package(&work->game));
 }
 
@@ -6821,6 +6850,11 @@ const char *player_data_dir_unavailable_text(NkHostKind host) {
             return "Nakagawa could not find your per-user data folder. "
                    "Set XDG_DATA_HOME or HOME";
     }
+}
+
+bool player_update_release_refused(const PlayerUpdateState *update) {
+    return update->refused_tag[0] != '\0' &&
+           strcmp(update->refused_tag, update->check.newest.tag) == 0;
 }
 
 void player_app_set_folder_open_error(PlayerApp *app, const char *path, const char *reason) {
@@ -13369,6 +13403,13 @@ static bool player_saves_copy_file(const char *from, const char *to, PlayerSaves
     if (ok && ferror(in)) {
         snprintf(copy->problem, sizeof(copy->problem), "%s could not be read.", from);
         ok = false;
+    }
+    if (ok) {
+        /* The save keeps its date, which the game's list shows and sorts by (#5559). */
+        NkFileWriteTime modified;
+        if (nk_platform_file_write_time(in, &modified)) {
+            (void)nk_platform_set_file_write_time(out, modified);
+        }
     }
     if (ok && !nk_platform_sync_file(out)) {
         snprintf(copy->problem, sizeof(copy->problem), "%s could not be written to the disk.", to);

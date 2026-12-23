@@ -655,9 +655,13 @@ bool input_settings_set_scope(InputSettingsState *state, const char *disc_id) {
     return true;
 }
 
+void input_settings_open_for_disc(InputSettingsState *state, const char *disc_id) {
+    (void)input_settings_set_scope(state, input_settings_has_title_mapping(state, disc_id) ? disc_id : NULL);
+}
+
 bool input_settings_toggle_scope(InputSettingsState *state, const char *disc_id) {
     if (!state) return false;
-    if (input_settings_is_title_scope(state)) {
+    if (input_settings_is_title_scope(state) && disc_id && strcmp(state->editing_disc_id, disc_id) == 0) {
         /* Choosing the global mapping for this disc drops its own entry, so the
          * next launch really does run the global profile instead of a custom
          * mapping the user just said they no longer want. */

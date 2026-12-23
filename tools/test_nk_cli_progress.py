@@ -1846,14 +1846,15 @@ class NkCliVramTests(unittest.TestCase):
         add("indexed4", 12, 2, 1, 2, "CLUT4", [(255, 0, 0, 255), (0, 255, 0, 255)])
         add("indexed8", 14, 2, 1, 2, "CLUT8", [(0, 255, 0, 255), (255, 0, 0, 255)])
 
-        image[32:40] = bytes((0, 0, 0, 0, 0x1F, 0, 0xE0, 0x07))
-        add("dxt1", 32, 4, 4, 4, "DXT1", [(255, 0, 0, 255)] * 16)
-        image[40:48] = bytes((0, 0, 0, 0, 0x1F, 0, 0xE0, 0x07))
+        # A DXT endpoint holds red in its high bits and expands with zeros; DXT3 alpha 15 is 240.
+        image[32:40] = bytes((0, 0, 0, 0, 0, 0xF8, 0xE0, 0x07))
+        add("dxt1", 32, 4, 4, 4, "DXT1", [(248, 0, 0, 255)] * 16)
+        image[40:48] = bytes((0, 0, 0, 0, 0, 0xF8, 0xE0, 0x07))
         image[48:56] = bytes((0xFF,) * 8)
-        add("dxt3", 40, 4, 4, 4, "DXT3", [(255, 0, 0, 255)] * 16)
-        image[56:64] = bytes((0, 0, 0, 0, 0x1F, 0, 0xE0, 0x07))
+        add("dxt3", 40, 4, 4, 4, "DXT3", [(248, 0, 0, 240)] * 16)
+        image[56:64] = bytes((0, 0, 0, 0, 0, 0xF8, 0xE0, 0x07))
         image[70:72] = bytes((255, 0))
-        add("dxt5", 56, 4, 4, 4, "DXT5", [(255, 0, 0, 255)] * 16)
+        add("dxt5", 56, 4, 4, 4, "DXT5", [(248, 0, 0, 255)] * 16)
         struct.pack_into("<HH", image, 80, 0x001F, 0x07E0)
         struct.pack_into("<HH", image, 96, 0xF800, 0xFFFF)
         add("swizzled", 80, 2, 2, 8, "5650", [
@@ -1890,9 +1891,9 @@ class NkCliVramTests(unittest.TestCase):
                      "loaded_data_hex": (palette + bytes(2048 - len(palette))).hex()},
             "surfaces": surfaces,
         }), encoding="utf-8")
-        expected["dxt1"] = [(255, 0, 0, 255)] * 16
-        expected["dxt3"] = [(255, 0, 0, 255)] * 16
-        expected["dxt5"] = [(255, 0, 0, 255)] * 16
+        expected["dxt1"] = [(248, 0, 0, 255)] * 16
+        expected["dxt3"] = [(248, 0, 0, 240)] * 16
+        expected["dxt5"] = [(248, 0, 0, 255)] * 16
         return sidecar_path, expected
 
     def test_vram_sidecar_decodes_supported_formats_to_expected_png_pixels(self) -> None:
