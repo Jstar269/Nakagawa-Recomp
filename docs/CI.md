@@ -93,7 +93,7 @@ The jobs:
 | `c_coverage` ("C coverage (informational)") | not present | 1 job, added later, on the nightly schedule and a manual run only (not required, a hosted runner; [Coverage](#coverage)) |
 | `coverage_upload` ("Upload coverage to Codecov (informational)") | not present | 1 job, added later, about a minute after `python_tools` (and `c_coverage`) end: the only job with `id-token: write`, it runs no candidate byte (not required, a hosted runner; [Coverage](#coverage)) |
 | `native_tools` | 3 parts, 7.9-9.2 min | 5 parts since #3166 ([Native gates in parallel parts](#native-gates-in-parallel-parts)): `core`, `translation`, `gpu`, `player`, `routes`, medians 7.0-15.1 min over 12 successful full runs (measured 2026-11-27 to 2026-11-28: core 15.1, translation 9.1, gpu 12.9, player 12.3, routes 7.0), against 6.4-12.9 expected from the step medians |
-| `python_tools` | 6 shards, 4.2-18.2 min | 6 shards since #3166, `test_production_smoke` planned class by class: its `TestSanitizedBringup` class alone, 824.16 s (about 13.7 min), and five planned to 701.34 s (about 11.7 min) each (expected; no hosted run has measured this layout yet). Before #3166, 4 shards of whole modules: `test_production_smoke` alone, planned at about 16 min, and three planned at about 14 min; medians 16.4-19.7 min a shard over 50 successful full runs (measured 2026-11-26 to 2026-11-28: the `test_production_smoke` shard 18.5, the others 16.4, 19.7 and 18.4) |
+| `python_tools` | 6 shards, 4.2-18.2 min | 6 shards since #3166, `test_production_smoke` planned class by class. With the weights of 2026-12-21 each plans to 622 s (about 10.4 min; expected, no hosted run has measured this plan yet). With the weights before those, shard 0 took 0.7-0.9 min and the slowest shard 11.5-19.8 min in three full runs. Before #3166, 4 shards of whole modules: `test_production_smoke` alone, planned at about 16 min, and three planned at about 14 min; medians 16.4-19.7 min a shard over 50 successful full runs (measured 2026-11-26 to 2026-11-28: the `test_production_smoke` shard 18.5, the others 16.4, 19.7 and 18.4) |
 | `windows_runtime` | 6 parts, 4.2-9.7 min (4.5-12.0 in run 42258417250) | 6 groups of parts since #3166, medians 8.9-13.3 min over 21 completed full runs (measured 2026-11-27 to 2026-11-28: smoke-ladder-fuzz 10.9, player 10.0, homebrew 10.2, routes 13.3, cosim 8.9, selftests 11.3), against 9.3-13.6 expected (smoke-ladder-fuzz 13.1, player 10.1, homebrew 10.5, cosim 9.3, selftests 12.4, each the sum of its steps' medians, about half a minute under a whole job; routes at its measured 13.6). Before #3166, 4 groups, 8.1-13.9 min in run 43055225113 (smoke 8.1, routes 13.9, selftests 9.3, ladder-fuzz 9.7), medians 7.3-25.0 min over the 20 full runs of 2026-11-25 to 2026-11-26 (smoke 25.0, selftests 20.1, routes 13.6, ladder-fuzz 7.3) |
 | `windows_installer` | — | 1 `windows-2025` job on installer and Windows-runtime routes; reuses the Windows player package artifact |
 | `android_build` ("Android launcher build") | not present | 1 job, added later |
@@ -134,8 +134,7 @@ The jobs:
   for the two homebrew programs, 3 seconds locally in WSL).
 - **Python.** Six shards over the full suite, and five over the Makefile-coupled subset
   (see [Python test sharding](#python-test-sharding)). `test_production_smoke` is planned class
-  by class; its `TestSanitizedBringup` class alone takes about 14 minutes (824.16 s) and has a
-  shard to itself, so a seventh shard would not shorten the job. Before #3166 the units were
+  by class. Before #3166 the units were
   whole modules on four shards, and over 50 successful full runs (2026-11-26 to 2026-11-28) the
   `test_production_smoke` shard's median was 18.5 minutes and another shard's 19.7: the planned
   weights no longer balanced the shards.
@@ -1565,27 +1564,25 @@ weights when the suite's cost moves materially, or when the shards' step times d
 apart. The shard step runs `unittest -v`, and every hosted log line carries a
 timestamp, so each test's time on the hosted runner, under coverage, is the gap between
 its status line and the previous test's status line; the gaps are summed per module (per
-class for a split module). The current weights are the medians of those sums over the seven
-newest pull-request runs whose four shards all passed over the whole suite, as of 2026-11-30
-13:00 UTC (runs 46417458281, 46408568450, 46394831660, 46388791762, 46387649616, 46369792520
-and 46348225576), because one hosted runner can be half again as slow as another:
-`test_production_smoke` took 1052 to 1326 seconds across them (median 1061.5), and its
-`TestSanitizedBringup` class has a median of 824.16 seconds, the other twelve classes 237
-seconds together. A module measured below 0.01 seconds is recorded as 0.01. Those runs used
-four shards of whole modules planned from the previous weights (five landing-batch runs on
-2026-11-10), which summed to 3456 seconds while the unit medians now sum to 4331 seconds (72.2
-minutes); the plan said 971, 829, 829 and 829 seconds, and the four unit-test steps took 1060,
-999, 1147 and 1089 seconds (medians over the same seven runs). With whole modules as units, no
-shard count could plan the job below `test_production_smoke`'s own 1061.5 seconds.
+class for a split module). The current weights are the medians of those sums over three
+green landing-batch runs of the whole suite (runs 50946835550, 50837092295 and 50708886478,
+2026-12-21 01:40 to 2026-12-22 03:08 UTC), because one hosted runner can be half again as slow as
+another: the suite's units took 3093, 3765 and 4265 seconds in them. A module measured below
+0.01 seconds is recorded as 0.01. The unit medians sum to 3734 seconds (62.2 minutes).
 
-The suite now runs on six shards, and the Makefile-coupled subset on five. `--plan` gives the
-full suite `test_production_smoke.TestSanitizedBringup` alone at 824.16 seconds and five shards
-of 702.94 seconds; five shards would plan to 867.77 to 867.78 seconds each, 5.3 % above that
-class. The Makefile-coupled subset plans to 863.55 seconds on five shards, 4.8 % above
-it, and to that class alone and five shards of 698.71 to 698.72 seconds on six. These are expected times:
-no hosted run has measured this layout yet. Each count is the fewest shards whose slowest shard
-plans within 5 % of the heaviest unit, the rule `tools/test_ci_test_shards.py` holds both counts
-to; see [Jobs per run](#jobs-per-run).
+The weights before those, from 2026-11-30, gave `test_production_smoke.TestSanitizedBringup`
+824.16 seconds and so a shard of its own. The class had come down to 39 to 53 seconds, so
+shard 0 ended in about a minute while the slowest shard's tests took 690, 1044 and 1190 seconds
+in the same three runs.
+
+The suite runs on six shards, and the Makefile-coupled subset on five. `--plan` gives six shards of
+622 seconds for the full suite, and `--plan --select makefile --num-shards 5` five of 741 seconds.
+Five shards would plan the full suite to 747 seconds each. `tools/test_ci_test_shards.py` holds both
+plans to two bounds: the slowest shard plans within 5 % of the fastest, and none plans over 15
+minutes. The first fails when one unit outweighs a whole shard, as that class did: refresh the
+weights, and if the weight is right, split the module or drop a shard. The second fails when the
+suite outgrows its shards. Neither can see a weight that is wrong while the plan stays even; only
+the shards' own step times show that, so compare them when a full run's shards end far apart.
 The job limit stays at 60 minutes: on the busy self-hosted pool a step that planned to
 about 7 minutes took 17-20 minutes on 2026-11-01.
 `python tools/ci_test_shards.py --check` rejects weights for modules that no longer
