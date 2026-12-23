@@ -106,6 +106,7 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_ADHOC_PDP 207
 #define HLE_CASE_IO_SEEK 162
 #define HLE_CASE_IO_SEEK_EDGES 186
+#define HLE_CASE_IO_OPEN_CELLS 208
 #define HLE_CASE_NICKNAME_LIMIT 164
 
 #if PSP_ORACLE_CASE == HLE_CASE_KERNEL_STATUS
@@ -236,6 +237,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-io-seek-edges"
 #define HLE_TEST_ID "PSP-HLE-IO-SEEK-002"
 #define HLE_LOG "host0:/hle_io_seek_edges_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_IO_OPEN_CELLS
+#define HLE_CAMPAIGN_ID "hle-io-open-cells"
+#define HLE_TEST_ID "PSP-HLE-IO-OPEN-001"
+#define HLE_LOG "host0:/hle_io_open_cells_log.txt"
 #elif PSP_ORACLE_CASE == HLE_CASE_NICKNAME_LIMIT
 #define HLE_CAMPAIGN_ID "hle-nickname-limit"
 #define HLE_TEST_ID "PSP-HLE-NICKNAME-001"
@@ -7339,6 +7344,473 @@ static int hle_run(void)
 }
 
 #endif /* HLE_CASE_IO_SEEK_EDGES */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_IO_OPEN_CELLS
+
+/* #2811 (PSP-HLE-IO-OPEN-001): the sceIoOpen, sceIoLseek and sceIoIoctl cells the runtime stops
+   on by name because hle-io-seek and hle-io-seek-edges left them unmeasured.
+
+   Memory Stick writes touch only ms0:/NKIOSK03, a directory the probe creates and removes (every
+   later row is SKIP when it already exists): a 16-byte synthetic file that each open row makes
+   afresh or removes first. fatms0: is the same card, reached through its filesystem name. One
+   more probe-owned file is written on host0:. flash0: is only opened read-only, seeked and
+   closed; no write of any kind is attempted there. No disc0: or UMD call is made.
+   Every seek is on a descriptor opened PSP_O_RDONLY, so a seek past the end can not grow a file.
+
+   Every row is emitted on every run with a fixed word count; a word that does not apply is
+   HLE_SENTINEL. The only loop that waits is the sceIoPollAsync poll, bounded to HLE_IOC_POLL_CAP
+   polls HLE_IOC_POLL_US apart; sceIoWaitAsync is never called (risk low). */
+
+#define HLE_IOC_DIR "ms0:/NKIOSK03"
+#define HLE_IOC_FILE HLE_IOC_DIR "/e.bin"
+#define HLE_IOC_FAT_FILE "fatms0:/NKIOSK03/e.bin"
+#define HLE_IOC_NODIR HLE_IOC_DIR "/none/e.bin"
+#define HLE_IOC_FAT_NODIR "fatms0:/NKIOSK03/none/e.bin"
+#define HLE_IOC_HOST_FILE "host0:/nk_io_open_cells.bin"
+#define HLE_IOC_FILE_SIZE 16u
+#define HLE_IOC_PRE 8
+#define HLE_IOC_POLL_CAP 100u
+#define HLE_IOC_POLL_US 10000u
+
+static uint8_t s_hle_ioc_out[64] __attribute__((aligned(64)));
+static uint8_t s_hle_ioc_in[64] __attribute__((aligned(64)));
+/* The sceIoWriteAsync source stays valid until the descriptor is closed. */
+static uint8_t s_hle_ioc_async[4] __attribute__((aligned(64))) = {0xf0, 0xf1, 0xf2, 0xf3};
+
+static void hle_ioc_pair(uint32_t *w, SceOff r)
+{
+    w[0] = (uint32_t)((uint64_t)r & 0xffffffffu);
+    w[1] = (uint32_t)((uint64_t)r >> 32);
+}
+
+static void hle_ioc_fill(uint32_t *w, uint32_t count)
+{
+    for (uint32_t i = 0; i < count; i++) w[i] = HLE_SENTINEL;
+}
+
+static void hle_ioc_pattern(uint8_t *bytes)
+{
+    for (unsigned i = 0; i < HLE_IOC_FILE_SIZE; i++) bytes[i] = (uint8_t)(0x40u + i);
+}
+
+/* (Re)write one probe-owned file with the 16-byte pattern: 1 when it holds it. */
+static int hle_ioc_make(const char *path)
+{
+    uint8_t bytes[HLE_IOC_FILE_SIZE];
+    hle_ioc_pattern(bytes);
+    const SceUID fd = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    if (fd < 0) return 0;
+    const int wrote = sceIoWrite(fd, bytes, HLE_IOC_FILE_SIZE);
+    const int closed = sceIoClose(fd);
+    return wrote == (int)HLE_IOC_FILE_SIZE && closed >= 0;
+}
+
+/* 1 when the file's first 4 bytes are the pattern's, 0 when they differ, HLE_SENTINEL when
+   they could not be read. */
+static uint32_t hle_ioc_intact(const char *path)
+{
+    uint8_t bytes[HLE_IOC_FILE_SIZE];
+    uint8_t back[4] = {0, 0, 0, 0};
+    hle_ioc_pattern(bytes);
+    const SceUID fd = sceIoOpen(path, PSP_O_RDONLY, 0777);
+    if (fd < 0) return HLE_SENTINEL;
+    const int got = sceIoRead(fd, back, 4);
+    (void)sceIoClose(fd);
+    if (got != 4) return HLE_SENTINEL;
+    return memcmp(back, bytes, 4) == 0 ? 1u : 0u;
+}
+
+enum { HLE_IOC_EXISTING, HLE_IOC_MISSING, HLE_IOC_UNDER_MISSING_DIR };
+
+struct hle_ioc_open_row {
+    const char *row;
+    const char *path;   /* the path sceIoOpen is given */
+    const char *check;  /* the same file through ms0: */
+    int flags;
+    int state;
+};
+
+#define HLE_IOC_MS HLE_IOC_FILE, HLE_IOC_FILE
+#define HLE_IOC_FAT HLE_IOC_FAT_FILE, HLE_IOC_FILE
+#define HLE_IOC_RC (PSP_O_RDONLY | PSP_O_CREAT)
+static const struct hle_ioc_open_row k_hle_ioc_open_rows[] = {
+    {"io-open-ms-creat-append-existing", HLE_IOC_MS, HLE_IOC_RC | PSP_O_APPEND, HLE_IOC_EXISTING},
+    {"io-open-ms-creat-append-missing", HLE_IOC_MS, HLE_IOC_RC | PSP_O_APPEND, HLE_IOC_MISSING},
+    {"io-open-ms-creat-trunc-missing", HLE_IOC_MS, HLE_IOC_RC | PSP_O_TRUNC, HLE_IOC_MISSING},
+    {"io-open-ms-creat-excl-existing", HLE_IOC_MS, HLE_IOC_RC | PSP_O_EXCL, HLE_IOC_EXISTING},
+    {"io-open-ms-creat-excl-nodir", HLE_IOC_NODIR, HLE_IOC_NODIR, HLE_IOC_RC | PSP_O_EXCL,
+     HLE_IOC_UNDER_MISSING_DIR},
+    {"io-open-ms-rdonly-trunc-existing", HLE_IOC_MS, PSP_O_RDONLY | PSP_O_TRUNC, HLE_IOC_EXISTING},
+    {"io-open-ms-rdwr-trunc-append-existing", HLE_IOC_MS,
+     PSP_O_RDWR | PSP_O_TRUNC | PSP_O_APPEND, HLE_IOC_EXISTING},
+    {"io-open-fat-creat-existing", HLE_IOC_FAT, HLE_IOC_RC, HLE_IOC_EXISTING},
+    {"io-open-fat-creat-missing", HLE_IOC_FAT, HLE_IOC_RC, HLE_IOC_MISSING},
+    {"io-open-fat-creat-append-existing", HLE_IOC_FAT, HLE_IOC_RC | PSP_O_APPEND, HLE_IOC_EXISTING},
+    {"io-open-fat-creat-append-missing", HLE_IOC_FAT, HLE_IOC_RC | PSP_O_APPEND, HLE_IOC_MISSING},
+    {"io-open-fat-creat-trunc-existing", HLE_IOC_FAT, HLE_IOC_RC | PSP_O_TRUNC, HLE_IOC_EXISTING},
+    {"io-open-fat-creat-trunc-missing", HLE_IOC_FAT, HLE_IOC_RC | PSP_O_TRUNC, HLE_IOC_MISSING},
+    {"io-open-fat-creat-excl-existing", HLE_IOC_FAT, HLE_IOC_RC | PSP_O_EXCL, HLE_IOC_EXISTING},
+    {"io-open-fat-creat-excl-missing", HLE_IOC_FAT, HLE_IOC_RC | PSP_O_EXCL, HLE_IOC_MISSING},
+    {"io-open-fat-creat-excl-nodir", HLE_IOC_FAT_NODIR, HLE_IOC_NODIR, HLE_IOC_RC | PSP_O_EXCL,
+     HLE_IOC_UNDER_MISSING_DIR},
+    {"io-open-fat-rdonly-trunc-existing", HLE_IOC_FAT, PSP_O_RDONLY | PSP_O_TRUNC, HLE_IOC_EXISTING},
+};
+#define HLE_IOC_OPEN_ROWS (sizeof(k_hle_ioc_open_rows) / sizeof(k_hle_ioc_open_rows[0]))
+
+/* One open row, 6 words: the open's return; a 4-byte read through the descriptor; its close;
+   then, by path, sceIoGetstat's return, the file's size and whether its first 4 bytes are still
+   the pattern. A file that a missing-file row left behind is removed. */
+static void hle_ioc_open(const struct hle_ioc_open_row *r)
+{
+    uint32_t w[6];
+    SceIoStat st;
+    hle_ioc_fill(w, 6u);
+    hle_step(r->row);
+    int ready = 1;
+    if (r->state == HLE_IOC_EXISTING) {
+        ready = hle_ioc_make(HLE_IOC_FILE);
+    } else {
+        memset(&st, 0, sizeof(st));
+        hle_step("io-open-remove-first");
+        if (sceIoGetstat(HLE_IOC_FILE, &st) >= 0) ready = sceIoRemove(HLE_IOC_FILE) >= 0;
+    }
+    if (!ready) {
+        hle_record(r->row, "FAIL", HLE_SENTINEL, w, 6u);
+        return;
+    }
+    const SceUID fd = sceIoOpen(r->path, r->flags, 0777);
+    w[0] = (uint32_t)fd;
+    if (fd >= 0) {
+        uint8_t got[4];
+        w[1] = (uint32_t)sceIoRead(fd, got, 4);
+        w[2] = (uint32_t)sceIoClose(fd);
+    }
+    memset(&st, 0, sizeof(st));
+    hle_step("io-open-check");
+    const int stat = sceIoGetstat(r->check, &st);
+    w[3] = (uint32_t)stat;
+    if (stat >= 0) {
+        w[4] = (uint32_t)((uint64_t)st.st_size & 0xffffffffu);
+        w[5] = hle_ioc_intact(r->check);
+    }
+    hle_record(r->row, "PASS", w[0], w, 6u);
+}
+
+struct hle_ioc_seek_row {
+    const char *rows[3];  /* on ms0:, fatms0: and host0: */
+    int64_t offset;
+    int per_size;       /* the offset is offset + per_size * size */
+    int whence;
+    int wide;
+};
+static const struct hle_ioc_seek_row k_hle_ioc_seeks[] = {
+    {{"io-seek-ms-s64-set-2p32", "io-seek-fat-s64-set-2p32",
+      "io-seek-host-s64-set-2p32"},
+     0x100000000ll, 0, PSP_SEEK_SET, 1},
+    {{"io-seek-ms-s64-set-2p32-plus1", "io-seek-fat-s64-set-2p32-plus1",
+      "io-seek-host-s64-set-2p32-plus1"},
+     0x100000001ll, 0, PSP_SEEK_SET, 1},
+    {{"io-seek-ms-s64-set-2p33", "io-seek-fat-s64-set-2p33",
+      "io-seek-host-s64-set-2p33"},
+     0x200000000ll, 0, PSP_SEEK_SET, 1},
+    {{"io-seek-ms-s64-set-max", "io-seek-fat-s64-set-max",
+      "io-seek-host-s64-set-max"},
+     0x7fffffffffffffffll, 0, PSP_SEEK_SET, 1},
+    {{"io-seek-ms-s64-set-neg1", "io-seek-fat-s64-set-neg1",
+      "io-seek-host-s64-set-neg1"},
+     -1, 0, PSP_SEEK_SET, 1},
+    {{"io-seek-ms-s64-set-past16", "io-seek-fat-s64-set-past16",
+      "io-seek-host-s64-set-past16"},
+     16, 1, PSP_SEEK_SET, 1},
+    {{"io-seek-ms-s64-cur-to-2p32", "io-seek-fat-s64-cur-to-2p32",
+      "io-seek-host-s64-cur-to-2p32"},
+     0x100000000ll - HLE_IOC_PRE, 0, PSP_SEEK_CUR, 1},
+    {{"io-seek-ms-s64-end-to-2p32", "io-seek-fat-s64-end-to-2p32",
+      "io-seek-host-s64-end-to-2p32"},
+     0x100000000ll, -1, PSP_SEEK_END, 1},
+    {{"io-seek-ms-s32-set-neg1", "io-seek-fat-s32-set-neg1",
+      "io-seek-host-s32-set-neg1"},
+     -1, 0, PSP_SEEK_SET, 0},
+    {{"io-seek-ms-s32-set-past16", "io-seek-fat-s32-set-past16",
+      "io-seek-host-s32-set-past16"},
+     16, 1, PSP_SEEK_SET, 0},
+};
+#define HLE_IOC_SEEKS (sizeof(k_hle_ioc_seeks) / sizeof(k_hle_ioc_seeks[0]))
+
+/* The seek rows on one 16-byte file opened PSP_O_RDONLY, 5 words each: the seek's return (low,
+   high; high is HLE_SENTINEL for the 32-bit call), the position after it (SEEK_CUR 0, low, high)
+   and the return of the SEEK_SET 8 before it. */
+enum { HLE_IOC_ON_MS, HLE_IOC_ON_FAT, HLE_IOC_ON_HOST };
+static void hle_ioc_seeks(int device, const char *path)
+{
+    uint32_t w[5];
+    hle_step("io-seek-open");
+    const SceUID fd = sceIoOpen(path, PSP_O_RDONLY, 0777);
+    for (unsigned i = 0; i < HLE_IOC_SEEKS; i++) {
+        const struct hle_ioc_seek_row *k = &k_hle_ioc_seeks[i];
+        const char *const row = k->rows[device];
+        hle_ioc_fill(w, 5u);
+        if (fd < 0) {
+            hle_record(row, "FAIL", (uint32_t)fd, w, 5u);
+            continue;
+        }
+        hle_step(row);
+        const int64_t offset = k->offset + (int64_t)k->per_size * (int64_t)HLE_IOC_FILE_SIZE;
+        w[4] = (uint32_t)sceIoLseek(fd, HLE_IOC_PRE, PSP_SEEK_SET);
+        if (k->wide) {
+            hle_ioc_pair(&w[0], sceIoLseek(fd, offset, k->whence));
+        } else {
+            w[0] = (uint32_t)sceIoLseek32(fd, (int)offset, k->whence);
+        }
+        hle_ioc_pair(&w[2], sceIoLseek(fd, 0, PSP_SEEK_CUR));
+        hle_record(row, "PASS", w[0], w, 5u);
+    }
+    if (fd >= 0) (void)sceIoClose(fd);
+}
+
+/* Poll a request that was accepted: w[0] = polls made, w[1] = the last poll's return and
+   w[2], w[3] = the 64-bit result word it wrote. Returns 1 when the request completed. */
+static int hle_ioc_poll(SceUID fd, uint32_t *w)
+{
+    SceInt64 result = (SceInt64)(((uint64_t)HLE_SENTINEL << 32) | HLE_SENTINEL);
+    int last = 1;
+    uint32_t polls = 0;
+    hle_step("io-async-poll");
+    for (uint32_t i = 0; i < HLE_IOC_POLL_CAP; i++) {
+        if (i > 0u) (void)sceKernelDelayThread(HLE_IOC_POLL_US);
+        last = sceIoPollAsync(fd, &result);
+        polls = i + 1u;
+        if (last != 1) break;
+    }
+    w[0] = polls;
+    w[1] = (uint32_t)last;
+    hle_ioc_pair(&w[2], result);
+    return last != 1;
+}
+
+/* sceIoWriteAsync of 4 bytes on a PSP_O_RDONLY descriptor, 8 words: open, the call's return, the
+   four poll words, the close and whether the file still starts with the pattern. */
+static void hle_ioc_write_async(const char *row, const char *path)
+{
+    uint32_t w[8];
+    hle_ioc_fill(w, 8u);
+    hle_step(row);
+    const SceUID fd = sceIoOpen(path, PSP_O_RDONLY, 0777);
+    w[0] = (uint32_t)fd;
+    if (fd >= 0) {
+        const int queued = sceIoWriteAsync(fd, s_hle_ioc_async, 4);
+        w[1] = (uint32_t)queued;
+        if (queued == 0) (void)hle_ioc_poll(fd, &w[2]);
+        w[6] = (uint32_t)sceIoClose(fd);
+    }
+    w[7] = hle_ioc_intact(path);
+    hle_record(row, fd >= 0 ? "PASS" : "FAIL", w[1], w, 8u);
+}
+
+struct hle_ioc_ioctl_row {
+    const char *row;
+    uint32_t cmd;
+    int inlen;          /* 0: no input buffer */
+    int outlen;         /* 0: no output buffer */
+    uint32_t in[4];
+};
+/* Commands of the UMD file driver's families (0x0101xxxx to 0x01ffxxxx) in forms or with numbers
+   hle-io-seek did not send, and the three PGD commands on a file that is not a PGD. */
+static const struct hle_ioc_ioctl_row k_hle_ioc_ioctls[] = {
+    {"io-ioctl-ms-seek-cur", 0x01010005u, 16, 0, {4u, 0u, 0u, 1u}},
+    {"io-ioctl-ms-seek-end", 0x01010005u, 16, 0, {0xfffffffcu, 0xffffffffu, 0u, 2u}},
+    {"io-ioctl-ms-seek-reserved1", 0x01010005u, 16, 0, {8u, 0u, 1u, 0u}},
+    {"io-ioctl-ms-seek-in12", 0x01010005u, 12, 0, {8u, 0u, 0u, 0u}},
+    {"io-ioctl-ms-seek-noin", 0x01010005u, 0, 0, {0u, 0u, 0u, 0u}},
+    {"io-ioctl-ms-getpos-out2", 0x01020004u, 0, 2, {0u, 0u, 0u, 0u}},
+    {"io-ioctl-ms-getpos-in4", 0x01020004u, 4, 4, {0u, 0u, 0u, 0u}},
+    {"io-ioctl-ms-size-out4", 0x01020007u, 0, 4, {0u, 0u, 0u, 0u}},
+    {"io-ioctl-ms-read-in4", 0x01030008u, 4, 64, {4u, 0u, 0u, 0u}},
+    {"io-ioctl-ms-01020001", 0x01020001u, 0, 64, {0u, 0u, 0u, 0u}},
+    {"io-ioctl-ms-01020002", 0x01020002u, 0, 64, {0u, 0u, 0u, 0u}},
+    {"io-ioctl-ms-01d20001", 0x01d20001u, 0, 4, {0u, 0u, 0u, 0u}},
+    {"io-ioctl-ms-01f30003", 0x01f30003u, 4, 64, {16u, 0u, 0u, 0u}},
+    {"io-ioctl-ms-01f100a6", 0x01f100a6u, 16, 0, {8u, 0u, 0u, 0u}},
+    {"io-ioctl-ms-pgd-key-plain", 0x04100001u, 16, 0, {0u, 0u, 0u, 0u}},
+    {"io-ioctl-ms-pgd-offset-plain", 0x04100002u, 4, 0, {0u, 0u, 0u, 0u}},
+    {"io-ioctl-ms-pgd-size-plain", 0x04100010u, 0, 4, {0u, 0u, 0u, 0u}},
+};
+#define HLE_IOC_IOCTLS (sizeof(k_hle_ioc_ioctls) / sizeof(k_hle_ioc_ioctls[0]))
+
+/* One sceIoIoctl on a descriptor of its own, 5 words: the ioctl's return, the first two output
+   words (preset to HLE_SENTINEL), the position after it (8 before it) and the close. */
+static void hle_ioc_ioctl(const struct hle_ioc_ioctl_row *k)
+{
+    uint32_t w[5];
+    hle_ioc_fill(w, 5u);
+    hle_step(k->row);
+    const SceUID fd = sceIoOpen(HLE_IOC_FILE, PSP_O_RDONLY, 0777);
+    if (fd < 0) {
+        hle_record(k->row, "FAIL", (uint32_t)fd, w, 5u);
+        return;
+    }
+    memset(s_hle_ioc_out, 0xa5, sizeof(s_hle_ioc_out));
+    memset(s_hle_ioc_in, 0, sizeof(s_hle_ioc_in));
+    memcpy(s_hle_ioc_in, k->in, sizeof(k->in));
+    (void)sceIoLseek32(fd, HLE_IOC_PRE, PSP_SEEK_SET);
+    w[0] = (uint32_t)sceIoIoctl(fd, k->cmd, k->inlen ? s_hle_ioc_in : NULL, k->inlen,
+                                k->outlen ? s_hle_ioc_out : NULL, k->outlen);
+    memcpy(&w[1], s_hle_ioc_out, 8u);
+    w[3] = (uint32_t)sceIoLseek32(fd, 0, PSP_SEEK_CUR);
+    w[4] = (uint32_t)sceIoClose(fd);
+    hle_record(k->row, "PASS", w[0], w, 5u);
+}
+
+struct hle_ioc_flash_async_row {
+    const char *row;
+    int64_t offset;
+    int per_size;
+    int whence;
+    int wide;
+};
+static const struct hle_ioc_flash_async_row k_hle_ioc_flash_async[] = {
+    {"io-flash-async-s64-set-16", 16, 0, PSP_SEEK_SET, 1},
+    {"io-flash-async-s64-set-past16", 16, 1, PSP_SEEK_SET, 1},
+    {"io-flash-async-s64-set-neg1", -1, 0, PSP_SEEK_SET, 1},
+    {"io-flash-async-s64-set-2p32", 0x100000000ll, 0, PSP_SEEK_SET, 1},
+    {"io-flash-async-s64-cur-neg9", -9, 0, PSP_SEEK_CUR, 1},
+    {"io-flash-async-s64-end-plus16", 16, 0, PSP_SEEK_END, 1},
+    {"io-flash-async-s32-set-16", 16, 0, PSP_SEEK_SET, 0},
+    {"io-flash-async-s32-set-past16", 16, 1, PSP_SEEK_SET, 0},
+    {"io-flash-async-s32-set-neg1", -1, 0, PSP_SEEK_SET, 0},
+};
+#define HLE_IOC_FLASH_ASYNC (sizeof(k_hle_ioc_flash_async) / sizeof(k_hle_ioc_flash_async[0]))
+
+/* One asynchronous seek on flash0:/font/ltn0.pgf (opened PSP_O_RDONLY for this row), from
+   position 8, 8 words: the call's return, the four poll words, the position after it (low, high)
+   and the close. */
+static void hle_ioc_flash_seek_async(const struct hle_ioc_flash_async_row *k)
+{
+    uint32_t w[8];
+    hle_ioc_fill(w, 8u);
+    hle_step(k->row);
+    const SceUID fd = sceIoOpen("flash0:/font/ltn0.pgf", PSP_O_RDONLY, 0);
+    if (fd < 0) {
+        hle_record(k->row, "FAIL", (uint32_t)fd, w, 8u);
+        return;
+    }
+    const int64_t size = sceIoLseek(fd, 0, PSP_SEEK_END);
+    (void)sceIoLseek(fd, HLE_IOC_PRE, PSP_SEEK_SET);
+    const int64_t offset = k->offset + (int64_t)k->per_size * size;
+    const int queued = k->wide ? sceIoLseekAsync(fd, offset, k->whence)
+                               : sceIoLseek32Async(fd, (int)offset, k->whence);
+    w[0] = (uint32_t)queued;
+    if (queued != 0 || hle_ioc_poll(fd, &w[1])) {
+        hle_ioc_pair(&w[5], sceIoLseek(fd, 0, PSP_SEEK_CUR));
+    }
+    w[7] = (uint32_t)sceIoClose(fd);
+    hle_record(k->row, "PASS", w[0], w, 8u);
+}
+
+static const char *const k_hle_ioc_fonts[][2] = {
+    {"io-flash-font-ltn8", "flash0:/font/ltn8.pgf"},
+    {"io-flash-font-jpn0", "flash0:/font/jpn0.pgf"},
+    {"io-flash-font-kr0", "flash0:/font/kr0.pgf"},
+};
+#define HLE_IOC_FONTS (sizeof(k_hle_ioc_fonts) / sizeof(k_hle_ioc_fonts[0]))
+
+/* The seeks measured on ltn0.pgf, on another font, 8 words: whether the open succeeded, then the
+   returns' low words of SEEK_SET 16, SEEK_SET size + 16, SEEK_SET -1, SEEK_END +16 and SEEK_SET
+   0x100000000 (each from position 8), the position after the last one and the close. */
+static void hle_ioc_font(const char *row, const char *path)
+{
+    uint32_t w[8];
+    hle_ioc_fill(w, 8u);
+    hle_step(row);
+    const SceUID fd = sceIoOpen(path, PSP_O_RDONLY, 0);
+    if (fd < 0) {
+        hle_record(row, "FAIL", (uint32_t)fd, w, 8u);
+        return;
+    }
+    const int64_t size = sceIoLseek(fd, 0, PSP_SEEK_END);
+    const int64_t offsets[5] = {16, size + 16, -1, 16, 0x100000000ll};
+    w[0] = 1u;
+    for (unsigned i = 0; i < 5u; i++) {
+        (void)sceIoLseek(fd, HLE_IOC_PRE, PSP_SEEK_SET);
+        w[1u + i] = (uint32_t)sceIoLseek(fd, offsets[i], i == 3u ? PSP_SEEK_END : PSP_SEEK_SET);
+    }
+    w[6] = (uint32_t)sceIoLseek32(fd, 0, PSP_SEEK_CUR);
+    w[7] = (uint32_t)sceIoClose(fd);
+    hle_record(row, "PASS", w[1], w, 8u);
+}
+
+static void hle_ioc_flash(void)
+{
+    for (unsigned i = 0; i < HLE_IOC_FLASH_ASYNC; i++) hle_ioc_flash_seek_async(&k_hle_ioc_flash_async[i]);
+    for (unsigned i = 0; i < HLE_IOC_FONTS; i++) hle_ioc_font(k_hle_ioc_fonts[i][0], k_hle_ioc_fonts[i][1]);
+}
+
+static void hle_ioc_ms(void)
+{
+    uint32_t w[4];
+    /* If the directory exists it is not the probe's, so nothing below may touch it. */
+    hle_step("io-open-ms-setup");
+    const SceUID pre = sceIoDopen(HLE_IOC_DIR);
+    if (pre >= 0) (void)sceIoDclose(pre);
+    const int made = pre >= 0 ? -1 : sceIoMkdir(HLE_IOC_DIR, 0777);
+    const int ready = made >= 0 && hle_ioc_make(HLE_IOC_FILE);
+    w[0] = (uint32_t)pre;
+    w[1] = (uint32_t)made;
+    w[2] = (uint32_t)ready;
+    hle_record("io-open-ms-setup", ready ? "PASS" : "FAIL", (uint32_t)made, w, 3u);
+    if (!ready) {
+        if (made >= 0) {
+            hle_step("io-open-ms-setup-abort");
+            (void)sceIoRemove(HLE_IOC_FILE);
+            (void)sceIoRmdir(HLE_IOC_DIR);
+        }
+        return;
+    }
+    for (unsigned i = 0; i < HLE_IOC_OPEN_ROWS; i++) hle_ioc_open(&k_hle_ioc_open_rows[i]);
+
+    if (hle_ioc_make(HLE_IOC_FILE)) {
+        hle_ioc_seeks(HLE_IOC_ON_MS, HLE_IOC_FILE);
+        hle_ioc_seeks(HLE_IOC_ON_FAT, HLE_IOC_FAT_FILE);
+        for (unsigned i = 0; i < HLE_IOC_IOCTLS; i++) hle_ioc_ioctl(&k_hle_ioc_ioctls[i]);
+        hle_ioc_write_async("io-write-async-fat", HLE_IOC_FAT_FILE);
+    }
+
+    hle_step("io-open-ms-cleanup");
+    w[0] = (uint32_t)sceIoRemove(HLE_IOC_FILE);
+    w[1] = (uint32_t)sceIoRmdir(HLE_IOC_DIR);
+    const SceUID post = sceIoDopen(HLE_IOC_DIR);
+    w[2] = (uint32_t)post;
+    hle_step("io-open-ms-cleanup-close");
+    if (post >= 0) (void)sceIoDclose(post);
+    /* A directory that is still there after the cleanup is left on the Memory Stick: FAIL. */
+    hle_record("io-open-ms-cleanup", post >= 0 ? "FAIL" : "PASS", 0u, w, 3u);
+}
+
+static void hle_ioc_host(void)
+{
+    uint32_t w[1];
+    hle_step("io-host-setup");
+    const int ready = hle_ioc_make(HLE_IOC_HOST_FILE);
+    w[0] = (uint32_t)ready;
+    hle_record("io-host-setup", ready ? "PASS" : "FAIL", w[0], w, 1u);
+    if (!ready) return;
+    hle_ioc_seeks(HLE_IOC_ON_HOST, HLE_IOC_HOST_FILE);
+    hle_ioc_write_async("io-write-async-host", HLE_IOC_HOST_FILE);
+    hle_step("io-host-cleanup");
+    w[0] = (uint32_t)sceIoRemove(HLE_IOC_HOST_FILE);
+    hle_record("io-host-cleanup", (int)w[0] >= 0 ? "PASS" : "FAIL", w[0], w, 1u);
+}
+
+static int hle_run(void)
+{
+    hle_ioc_ms();
+    hle_ioc_flash();
+    hle_ioc_host();
+    return 1;
+}
+
+#endif /* HLE_CASE_IO_OPEN_CELLS */
 
 /* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == HLE_CASE_NICKNAME_LIMIT

@@ -54,6 +54,7 @@
 #endif
 
 #include <inttypes.h>
+#include <limits.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -803,6 +804,7 @@ static void test_ge_vram_cpu_visibility(void) {
  * cost about 3000 host cycles); a target that overlaps the depth surface keeps every access
  * on the accessor path, so the software depth is still written back before it is read. */
 #define LIST_FB_DIRECT 0x08116000u
+#define LIST_MATRIX_CURSOR 0x08117000u
 static void test_ge_fb_direct_access(void) {
     static const uint32_t through16 = (7u << 2) | (2u << 7) | (1u << 23);
     uint32_t vertex = VRAM_TEST_VERTS + 0x400u;
@@ -1257,6 +1259,61 @@ static void test_ge_immediate_mode(void) {
     ge_set_gpu_hooks(NULL);
     expect(s_hook_prims - hook_before == 10u, "immediate_gpu_hooks",
            "immediate primitives did not reach the GPU hook in command-list order");
+}
+
+/* The matrix cursors through ge_run_list: a 13-word upload fills its matrix, discards the
+ * excess and leaves the cursor past the end; a cursor at the top of its range stays there and
+ * every further word is discarded; NUMBER starts the next upload at 0 again. */
+static void test_ge_matrix_cursors(void) {
+    GeState *ge = ge_state_ptr();
+    const struct {
+        const char *name;
+        uint32_t number, data;
+        int *cursor;
+        float *matrix;
+        int words;
+    } m[] = {
+        { "bone", 0x2Au, 0x2Bu, &ge->bone_num, ge->bone, 96 },
+        { "world", 0x3Au, 0x3Bu, &ge->world_num, ge->world, 12 },
+        { "view", 0x3Cu, 0x3Du, &ge->view_num, ge->view, 12 },
+        { "proj", 0x3Eu, 0x3Fu, &ge->proj_num, ge->proj, 16 },
+        { "tgen", 0x40u, 0x41u, &ge->tgen_num, ge->tgen, 12 },
+    };
+    const uint32_t one = 0x3F8000u, two = 0x400000u;   /* 1.0f and 2.0f as float24 */
+    const GeState saved = *ge;
+    for (size_t i = 0; i < sizeof m / sizeof m[0]; i++) {
+        char detail[96];
+        int bad = 0;
+        s_pc = LIST_MATRIX_CURSOR;
+        W(m[i].number, 0u);
+        for (int w = 0; w < m[i].words; w++) W(m[i].data, one);
+        W(m[i].data, two);                     /* the excess word */
+        W(0x0C, 0u);                           /* END */
+        expect(ge_run_list(LIST_MATRIX_CURSOR, 0) == 0, "matrix_cursor", "list did not reach END");
+        for (int w = 0; w < m[i].words; w++) bad += m[i].matrix[w] != 1.0f;
+        snprintf(detail, sizeof detail, "%s: an excess word is discarded, never wrapped", m[i].name);
+        expect(bad == 0 && *m[i].cursor == m[i].words + 1, "matrix_cursor", detail);
+
+        /* Close to the end of the cursor's range, as a list that never sends NUMBER again. */
+        *m[i].cursor = INT_MAX - 1;
+        s_pc = LIST_MATRIX_CURSOR;
+        for (int w = 0; w < 4; w++) W(m[i].data, two);
+        W(0x0C, 0u);                           /* END */
+        expect(ge_run_list(LIST_MATRIX_CURSOR, 0) == 0, "matrix_cursor", "list did not reach END");
+        for (int w = 0; w < m[i].words; w++) bad += m[i].matrix[w] != 1.0f;
+        snprintf(detail, sizeof detail, "%s: the cursor stops at the top of its range", m[i].name);
+        expect(bad == 0 && *m[i].cursor == INT_MAX, "matrix_cursor", detail);
+
+        s_pc = LIST_MATRIX_CURSOR;
+        W(m[i].number, 0u);
+        W(m[i].data, two);
+        W(0x0C, 0u);                           /* END */
+        expect(ge_run_list(LIST_MATRIX_CURSOR, 0) == 0, "matrix_cursor", "list did not reach END");
+        snprintf(detail, sizeof detail, "%s: NUMBER starts the next upload at 0", m[i].name);
+        expect(m[i].matrix[0] == 2.0f && m[i].matrix[1] == 1.0f && *m[i].cursor == 1,
+               "matrix_cursor", detail);
+    }
+    *ge = saved;
 }
 
 /* An immediate triangle strip keeps its previous two vertices across a command that is
@@ -1830,6 +1887,23 @@ static void test_ge_wide_fill(void) {
     expect(ge_wide_wing_for(7680, 1080) == GE_WIDE_MAX_WING, "wide_fill", "the wing is capped");
     expect(ge_wide_set_wing(77) == 76 && ge_wide_set_wing(0) == 0, "wide_fill",
            "a wing width rounds down to a multiple of 4");
+    /* Picture shape (#4966): Adaptive follows the window; 16:9, 21:9 and 32:9 give the chosen
+     * shape's wing width regardless of the window's dimensions (0, 76 and 240, each <= 256). */
+    for (size_t i = 0; i < sizeof aspects / sizeof aspects[0]; i++) {
+        expect(ge_wide_wing_for_shape(0, aspects[i].w, aspects[i].h) == aspects[i].wing,
+               "wide_fill", "Adaptive picture shape matches window wing width");
+        expect(ge_wide_wing_for_shape(1, aspects[i].w, aspects[i].h) == 0,
+               "wide_fill", "16:9 picture shape gives 0-pixel wings on every window");
+        expect(ge_wide_wing_for_shape(2, aspects[i].w, aspects[i].h) == WIDE_D,
+               "wide_fill", "21:9 picture shape gives 76-pixel wings on every window");
+        expect(ge_wide_wing_for_shape(3, aspects[i].w, aspects[i].h) == 240,
+               "wide_fill", "32:9 picture shape gives 240-pixel wings on every window");
+    }
+    expect(ge_wide_wing_for_shape(2, 1280, 720) == WIDE_D &&
+           ge_wide_wing_for_shape(3, 1280, 720) == 240,
+           "wide_fill", "21:9 and 32:9 on a 16:9 window give the chosen wing widths");
+    expect(ge_wide_wing_for_shape(0, 7680, 1080) == GE_WIDE_MAX_WING,
+           "wide_fill", "Adaptive picture shape keeps the 256-pixel wing cap");
 
     uint8_t *off = (uint8_t *)malloc(WIDE_VRAM_SIZE), *on = (uint8_t *)malloc(WIDE_VRAM_SIZE);
     if (!off || !on) { expect(0, "wide_fill", "no memory"); free(off); free(on); return; }
@@ -6133,6 +6207,7 @@ int main(int argc, char **argv) {
     test_ge_zbuf_span_bounds_cache();
     test_ge_texture_mip_levels();
     test_ge_mip_use_trace_routes();
+    test_ge_matrix_cursors();
     test_ge_immediate_mode();
     test_ge_immediate_stream();
     test_ge_wide_fill();

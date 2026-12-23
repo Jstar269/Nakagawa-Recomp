@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -436,6 +437,60 @@ def _require_child(root: Path, child: Path, label: str) -> Path:
     except ValueError as exc:
         raise PackageBuildError(f"{label} escaped the per-user data directory.") from exc
     return resolved
+
+
+# Windows' reparse tags for a symlink and a junction. The stat module names them only on Windows.
+_LINK_REPARSE_TAGS = frozenset({0xA000000C, 0xA0000003})
+
+
+def _is_link_entry(details: os.stat_result) -> bool:
+    """A symlink or a junction. Another reparse point, such as a cloud-synced folder, is not one."""
+    return (stat.S_ISLNK(details.st_mode)
+            or getattr(details, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS)
+
+
+def _is_link(path: Path) -> bool:
+    try:
+        return _is_link_entry(path.lstat())
+    except FileNotFoundError:
+        return False
+
+
+def _require_package_directory(root: Path, child: Path, label: str) -> Path:
+    """Check each folder from the data root down to child before resolving it.
+
+    A build reuses, replaces and deletes what these folders hold, so none of them may lead
+    somewhere else (#4661). A folder that does not exist yet is fine.
+    """
+    try:
+        parts = child.absolute().relative_to(root.absolute()).parts
+    except ValueError as exc:
+        raise PackageBuildError(f"{label} escaped the per-user data directory.") from exc
+    if ".." in parts:
+        raise PackageBuildError(f"{label} escaped the per-user data directory.")
+    directory = root
+    for part in parts:
+        directory /= part
+        try:
+            details = directory.lstat()
+        except FileNotFoundError:
+            break
+        except OSError as exc:
+            raise PackageBuildError(
+                f"Nakagawa could not open {directory.relative_to(root).as_posix()} in its data "
+                f"folder ({exc.strerror}). Check that your account can open it, then build again."
+            ) from exc
+        if _is_link_entry(details):
+            raise PackageBuildError(
+                f"{directory.relative_to(root).as_posix()} in the Nakagawa data folder is a link "
+                "to another folder. Replace it with a real folder, then build again."
+            )
+        if not stat.S_ISDIR(details.st_mode):
+            raise PackageBuildError(
+                f"{directory.relative_to(root).as_posix()} in the Nakagawa data folder is not a "
+                "folder. Move or delete it, then build again."
+            )
+    return _require_child(root, child, label)
 
 
 def _run_codegen_step(command, *, cwd, env, log_path: Path) -> int:
@@ -1816,7 +1871,7 @@ def _windows_host() -> bool:
 # laid out as the app's package inbox (docs/ANDROID_DEVELOPMENT.md, "Import a PC package"),
 # never over the PC's own package for the disc.
 ANDROID_NDK_VERSION = "30.0.16248370"  # android/app/build.gradle.kts ndkVersion
-ANDROID_TITLE_API = 29  # the app's minSdk, the API level the title library links for
+ANDROID_TITLE_API = 29  # the API level a title library links for; at most the app's minSdk (30)
 ANDROID_APK_SDL3_MEMBER = "lib/arm64-v8a/libSDL3.so"
 ANDROID_SDL3_MAX_BYTES = 64 * 1024 * 1024
 _ELF_MACHINE_AARCH64 = 183
@@ -2607,7 +2662,7 @@ def _package_codegen_options(manifest: dict, environment: dict[str, str]) -> dic
     # Mirrors the planner: the LLVM IR backend (#330) names its sources and toolchain.
     options.update(package_cache.llvm_backend_options(environment, repository_root=ROOT))
     # Mirrors the planner: how many code captures the build translates (#4010).
-    options.update(package_cache.code_capture_options(options["codegen_user_args"]))
+    options.update(package_cache.code_capture_options(options["codegen_user_args"], repository_root=ROOT))
     return options
 
 
@@ -2662,6 +2717,8 @@ def _current_package_cache_key(
         options = _package_codegen_options(manifest, environment)
         # Mirrors the planner: an Android package names the APK libSDL3.so it links (#3967).
         sdl3_library_sha256 = package_cache.android_sdl3_library_sha256(environment, target=target)
+    except package_cache.CodeCaptureCacheError as exc:
+        raise PackageBuildError(f"{CODE_CAPTURE_INVALID}: {exc}") from exc
     except package_cache.PackageCacheError as exc:
         raise PackageBuildError(str(exc)) from exc
     return package_cache.build_cache_key(
@@ -2736,11 +2793,16 @@ def _restore_interrupted_swap(target_dir: Path, cache_dir: Path) -> Path | None:
         return None
     prefix = _swap_backup_prefix(target_dir)
     try:
-        backups = [
-            path for path in cache_dir.iterdir()
-            if path.name.startswith(prefix) and path.name[len(prefix):].isdigit()
-            and path.is_dir() and not path.is_symlink()
-        ]
+        backups = []
+        for path in cache_dir.iterdir():
+            if not path.name.startswith(prefix) or not path.name[len(prefix):].isdigit():
+                continue
+            try:
+                details = path.lstat()
+            except OSError:
+                continue  # Gone, or unreadable: another backup may still be good.
+            if stat.S_ISDIR(details.st_mode) and not _is_link_entry(details):
+                backups.append(path)
     except OSError as exc:
         raise PackageBuildError(
             f"PACKAGE_RESTORE_UNREADABLE: the package cache folder could not be read, so a "
@@ -2775,7 +2837,7 @@ def _swap_in_package_folder(staging: Path, target_dir: Path, cache_dir: Path) ->
     one is committed; if the staging folder cannot be moved, it is put back.
     Both renames ride out a transient Windows file lock.
     """
-    if target_dir.exists() and target_dir.is_symlink():
+    if _is_link(target_dir):
         raise PackageBuildError("Existing package destination is a symlink; refusing to replace it.")
     backup = (cache_dir / f"{_swap_backup_prefix(target_dir)}{time.time_ns()}"
               if target_dir.exists() else None)
@@ -2933,10 +2995,10 @@ def _promote_cache_entry(entry_package: Path, target_dir: Path, cache_dir: Path,
     written, the previous package is put back and the error goes on; the new one is
     discarded and the cache entry still holds it for the next build.
     """
-    if target_dir.parent.is_symlink():
-        raise PackageBuildError("Package destination root is a symlink; refusing to write outside per-user data.")
+    _require_package_directory(user_root, target_dir, "Package destination")
+    _require_package_directory(user_root, entry_package, "Package cache")
     target_dir.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    _require_child(user_root, target_dir.parent, "Package destination root")
+    _require_package_directory(user_root, target_dir, "Package destination")
     needed_bytes = _require_package_staging_space(entry_package, target_dir.parent)
     try:
         staging = Path(tempfile.mkdtemp(prefix=f".{disc_id}.staging-", dir=target_dir.parent))
@@ -3799,6 +3861,8 @@ def _package_preflight(st):
     if keyed is None:
         raise PackageBuildError(f"ISO identity {metadata.disc_id} no longer matches library entry {disc_id}.")
     metadata = keyed
+    _disc_check(iso_path, user_root, metadata.disc_id,
+                lambda line: reporter.log_output(line + "\n", sys.stderr))
     if metadata.qualification_error and not register_local_identity:
         raise PackageBuildError(
             metadata.qualification_error +
@@ -3967,8 +4031,8 @@ def _package_extract(st):
         st.uses_decrypted_eboot,
     )
     reporter.report("extract", "START", "Preparing the game's program files")
-    cache_dir = _require_child(user_root, user_root / "cache" / "packages" / disc_id,
-                               "Package cache")
+    cache_dir = _require_package_directory(user_root, user_root / "cache" / "packages" / disc_id,
+                                           "Package cache")
     cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     marker = cache_dir / PACKAGE_CACHE_MARKER
     if not marker.exists():
@@ -4140,9 +4204,8 @@ def _package_cache_check(st):
     if _android_export_build(args):
         # The stock package for the Android app, beside the PC's own, never over it.
         target_dir = android_export_root(user_root, disc_id) / "packages" / disc_id
-    _require_child(user_root, target_dir, "Package destination")
-    if target_dir.is_symlink() or (target_dir.exists() and not target_dir.is_dir()):
-        raise PackageBuildError("Package destination is not a safe directory; refusing to replace it.")
+    _require_package_directory(user_root, target_dir, "Package destination")
+    _require_package_directory(user_root, cache_dir, "Package cache")
     restored = _restore_interrupted_swap(target_dir, cache_dir)
     if restored is not None:
         reporter.log(f"PACKAGE_RESTORED: the package an interrupted build moved aside is back "
@@ -4160,11 +4223,12 @@ def _package_cache_check(st):
         code_hook_package_path=code_hook_package_path,
         target=_package_target(args),
     )
+    _require_package_directory(user_root, target_dir, "Package destination")
     previous_key = package_cache.package_cache_key(target_dir) if target_dir.is_dir() else None
     decision = package_cache.compare_cache_keys(previous_key, cache_key)
     target_valid = False
     target_reason = "package is missing"
-    if target_dir.is_dir() and not target_dir.is_symlink():
+    if target_dir.is_dir():
         target_valid, target_reason = package_cache.validate_package_cache(
             target_dir,
             expected_key=cache_key,
@@ -4196,9 +4260,8 @@ def _package_cache_check(st):
 
     entry_root = package_cache.cache_entry_root(cache_dir, cache_key)
     entry_package = entry_root / "package"
-    if entry_root.is_symlink():
-        raise PackageBuildError("Package cache entry is a symlink; refusing to reuse it.")
-    if entry_package.is_dir() and not entry_package.is_symlink():
+    _require_package_directory(user_root, entry_package, "Package cache")
+    if entry_package.is_dir():
         entry_valid, _entry_reason = package_cache.validate_package_cache(
             entry_package,
             expected_key=cache_key,
@@ -4226,22 +4289,14 @@ def _package_cache_check(st):
             _report_reused_package_stages(stage_observer)
             reporter.close()
             return 0
-        if entry_package.is_symlink():
-            raise PackageBuildError("Package cache entry is a symlink; refusing to replace it.")
-    elif entry_package.exists():
-        raise PackageBuildError("Package cache entry is not a directory; refusing to replace it.")
 
     from title_codegen_plan import _aot_required_outputs, _package_game_name
 
     game_name = _package_game_name(manifest, None)
     aot_stage_dir = package_cache.aot_stage_root(cache_dir, cache_key)
     aot_stage_root = aot_stage_dir.parent
-    if aot_stage_root.is_symlink():
-        raise PackageBuildError("AOT stage cache root is a symlink; refusing to write outside per-user data.")
+    _require_package_directory(user_root, aot_stage_dir, "Package cache")
     aot_stage_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    _require_child(user_root, aot_stage_dir, "AOT stage cache")
-    if aot_stage_dir.is_symlink() or (aot_stage_dir.exists() and not aot_stage_dir.is_dir()):
-        raise PackageBuildError("AOT stage cache entry is not a safe directory.")
     stage_decision = package_cache.evaluate_aot_stage(
         aot_stage_dir,
         cache_key,
@@ -4300,7 +4355,7 @@ def _package_codegen(st):
     entry_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     build_dir = entry_package
     if build_dir.exists():
-        if build_dir.is_symlink():
+        if _is_link(build_dir):
             raise PackageBuildError("Package build staging directory is a symlink; refusing to replace it.")
         shutil.rmtree(build_dir)
     def planner_command(output_dir: Path) -> list[str]:
@@ -4520,6 +4575,9 @@ _PACKAGE_PROFILE_FILES = frozenset({
     "codegen_profile.json", "runtime_profile.json", "recomp_profile.json",
 })
 _PACKAGE_COMPILER_SUFFIXES = frozenset({".c", ".o", ".d", ".map", ".rsp", ".mk", ".rc"})
+# Make's stamps that carry a value in their name (mk/pipeline.mk). They only decide whether
+# objects are rebuilt, and the cleanup removes those objects too.
+_PACKAGE_STAMP_PREFIXES = (".flight-identity-", ".recomp-trace-")
 
 
 def _package_build_output_paths(root: Path) -> frozenset[str]:
@@ -4556,6 +4614,7 @@ def _remove_package_build_outputs(
         discard = (
             path.suffix.lower() in _PACKAGE_COMPILER_SUFFIXES
             or package_cache._PROFILE_STAMP_HASH_RE.search(name) is not None
+            or name.startswith(_PACKAGE_STAMP_PREFIXES)
             or name in _PACKAGE_PROFILE_FILES
             or name in {
                 ".game-inputs", ".codegen-profile-entries",
@@ -4635,7 +4694,7 @@ def _cache_aot_stage(
 
     required = _aot_required_outputs(game_name)
     stage_root = stage_dir.parent
-    if stage_root.is_symlink() or stage_dir.is_symlink():
+    if _is_link(stage_root) or _is_link(stage_dir):
         raise PackageBuildError("AOT stage cache entry is not a safe directory.")
     if stage_dir.exists():
         if planner_accepted and package_cache.evaluate_aot_stage(
@@ -4958,13 +5017,11 @@ def _announce_android_export(target_dir: Path, reporter: Any) -> None:
             reporter.log(skipped)
         if written is not None:
             message = (f"ANDROID_EXPORT: {written} is the whole export in one file: copy it to "
-                       "your device and choose it on the game's page in the Nakagawa app. "
-                       f"Or copy {root}/packages and title-input-identities into the app's "
-                       "files/package-import/ folder")
+                       "your device and choose it on the game's page in the Nakagawa app")
         else:
             message = (f"ANDROID_EXPORT: {root} holds packages/ and "
-                       "title-input-identities/; copy both into the Nakagawa app's "
-                       "files/package-import/ folder")
+                       "title-input-identities/; adb can push both into the Nakagawa app's "
+                       "files/package-import/ folder (docs/ANDROID_DEVELOPMENT.md), a copy over USB cannot")
         if not reporter.is_json_stdout:
             print(message)
         reporter.log(message)
@@ -4995,9 +5052,8 @@ def _package_promote(st: Any) -> int:
         st.user_root,
     )
     # The folder that holds the package: packages/, or an Android export's packages/.
-    packages_root = target_dir.parent
-    if packages_root.is_symlink():
-        raise PackageBuildError("Package destination root is a symlink; refusing to write outside per-user data.")
+    packages_root = _require_package_directory(user_root, target_dir, "Package destination").parent
+    _require_package_directory(user_root, cache_dir, "Package cache")
     try:
         packages_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     except OSError as exc:
@@ -5008,7 +5064,7 @@ def _package_promote(st: Any) -> int:
                 _package_disk_space_message(needed_bytes, free_bytes)
             ) from exc
         raise
-    packages_root = _require_child(user_root, packages_root, "Package destination root")
+    packages_root = _require_package_directory(user_root, target_dir, "Package destination").parent
     needed_bytes = _require_package_staging_space(build_dir, packages_root)
     try:
         staging = Path(tempfile.mkdtemp(prefix=f".{disc_id}.staging-", dir=packages_root))
@@ -5024,7 +5080,7 @@ def _package_promote(st: Any) -> int:
         _copy_package_tree_with_space_diagnostics(
             build_dir, staging, packages_root, needed_bytes
         )
-        _require_child(user_root, staging, "Package staging directory")
+        _require_package_directory(user_root, staging, "Package staging directory")
         valid_staging, staging_reason = package_cache.validate_package_cache(
             staging,
             expected_key=cache_key,
@@ -5336,6 +5392,9 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         registry.load_local_manifests(user_data_root / "manifests")
         meta = inspect_iso(args.iso, registry=registry,
                            user_data_root=user_data_root)
+        # Its lines go to stderr, so --json keeps stdout to the JSON alone.
+        _disc_check(Path(args.iso), user_data_root, meta.disc_id,
+                    lambda line: print(line, file=sys.stderr))
         profile_validation = registry.profile_refusal_for_disc(meta.disc_id)
         preflight = inspect_compatibility_preflight(
             args.iso, metadata=meta, runtime_root=user_data_root
@@ -5976,12 +6035,11 @@ def _bringup_stage_summary(report: dict) -> str:
         detail = (" (the game's files on the disc could not be set up; the message above "
                   "says why and what to do next)")
     elif report["failure_class"] == "EXECUTABLE_UNSUPPORTED":
-        detail = (" (the disc's program file is not usable yet; an encrypted one is "
-                  "decrypted by the player's disc check. Run this again with "
-                  "--decrypt-with-disc-check to run that check here; a file it refuses is "
-                  "named above. Or open this disc in the player once, then run this again "
-                  "with --user-data-root set to the player's data folder: this run looks "
-                  "for the decrypted program only in its own data folder)")
+        detail = (" (the disc's program file is not usable yet. This run's disc check "
+                  "decrypts an encrypted one into its own data folder; a file it refused, "
+                  "or a check that could not run, is named above. A decrypted copy you "
+                  "already have, such as the player's, is used when you run this again with "
+                  "--user-data-root set to the data folder that holds it)")
     elif report["failure_class"] == "GUEST_EXIT_REQUESTED":
         frames = (report.get("presentation") or {}).get("frame_submissions") or 0
         detail = (f" (the game asked to exit, with sceKernelExitGame, after presenting {frames} "
@@ -6038,12 +6096,11 @@ def _bringup_stage_summary(report: dict) -> str:
         )
     elif report["failure_class"] == "GUEST_MODULE_DECRYPTION_REQUIRED":
         detail = (
-            " (ENCRYPTED_MODULE: a guest module is encrypted. The player's disc check "
-            "decrypts it from your own disc: run this again with "
-            "--decrypt-with-disc-check to run that check here; a module it refuses is "
-            "named above. Or open this disc in the player once, then run this again with "
-            "--user-data-root set to the player's data folder, or place a decrypted copy "
-            "from your own copy in the title's decrypted folder)"
+            " (ENCRYPTED_MODULE: a guest module is encrypted and this run's disc check "
+            "did not decrypt it; a module it refused, or a check that could not run, is "
+            "named above. A decrypted copy you already have is used when you run this "
+            "again with --user-data-root set to the data folder that holds it, or place "
+            "one from your own copy in the title's decrypted folder)"
         )
     elif report["failure_class"] == "RUNTIME_HLE_REGISTRY_UNAVAILABLE":
         detail = (
@@ -7351,28 +7408,36 @@ def _bringup_expand_disc(st):
     st.iso_path = iso_path
 
 
-def _bringup_disc_check(iso_path: Path, user_root: Path, disc_id: str) -> None:
-    """Run the player's disc check here (``bringup --decrypt-with-disc-check``).
+def _disc_check(iso_path: Path, user_root: Path, disc_id: str,
+                say: Callable[[str], None] | None = None) -> None:
+    """Run the player's disc check here, as every route that reads the disc's program does (#5127).
 
     The disc's own encrypted program and modules are decrypted by the project's one
     decryption boundary (``nk_decrypt``, through ``decrypt_tool.decrypt_disc`` as the
-    library build runs it) into ``titles/<DISC_ID>/decrypted`` of this bring-up's data
-    folder, where the inspection below looks for them. This route decides nothing about a
-    file: one the boundary refuses stays encrypted and is named here, and the bring-up
-    then stops at its own boundary for that file.
+    library build runs it) into ``titles/<DISC_ID>/decrypted`` of the data folder this run
+    uses, where the inspection looks for them. A decrypted copy already there, the user's
+    own included, is kept, and the tool is built only when a file has to be decrypted.
+    This route decides nothing about a file: one the boundary refuses stays encrypted and
+    is named here, and the route then stops at its own boundary for that file.
     """
+    if say is None:
+        say = print  # looked up now, so a caller that captures print sees these lines
     try:
         rows = decrypt_tool.decrypt_disc(iso_path, user_root, disc_id,
-                                         decrypt_tool.find_or_build_tool(ROOT))
+                                         lambda: decrypt_tool.find_or_build_tool(ROOT))
     except (RuntimeError, OSError, ValueError) as exc:
-        print(f"The disc check could not run: {exc}")
+        say(f"The disc check could not run: {exc}")
         return
     refused = [row for row in rows if row["status"] != 0]
+    kept = sum(1 for row in rows if row["status"] == 0 and row.get("kept"))
     for row in refused:
-        print(f"The disc check did not decrypt {row['name']} [{row['code']}]: {row['message']}")
+        say(f"The disc check did not decrypt {row['name']} [{row['code']}]: {row['message']}")
     if rows:
-        print(f"The disc check decrypted {len(rows) - len(refused)} of {len(rows)} "
-              "encrypted file(s) on this disc.")
+        # A decrypted copy already there is counted as kept, not as decrypted now.
+        kept_text = (f" and kept {kept} decrypted file(s) that were already there"
+                     if kept else "")
+        say(f"The disc check decrypted {len(rows) - len(refused) - kept} of {len(rows)} "
+            f"encrypted file(s) on this disc{kept_text}.")
 
 
 def _bringup_inspect(st):
@@ -7403,8 +7468,7 @@ def _bringup_inspect(st):
         metadata = metadata_for_new_library_record(
             metadata, _bringup_library_records(user_root), registry
         )
-        if getattr(st.args, "decrypt_with_disc_check", False):
-            _bringup_disc_check(iso_path, user_root, metadata.disc_id)
+        _disc_check(iso_path, user_root, metadata.disc_id)
         preflight = inspect_compatibility_preflight(
             iso_path, metadata=metadata, runtime_root=user_root
         )
@@ -8589,7 +8653,12 @@ def main() -> int:
 
     p_launch = subparsers.add_parser("launch", help="Plan launch arguments for a prepared game")
     p_launch.add_argument("game_dir", help="Path to prepared game directory (containing manifest.json)")
-    p_launch.add_argument("--profile", default="Standard", choices=["Standard", "Performance", "Benchmark", "Diagnostics"])
+    p_launch.add_argument("--profile", default="Standard",
+                          choices=["Standard", "Performance", "Benchmark", "Diagnostics"],
+                          help="The runtime's debug logging in the plan: Standard leaves SR_DEBUG "
+                               "as the environment sets it, Performance turns it off, Benchmark "
+                               "logs file operations (SR_DEBUG=0x20), Diagnostics logs every "
+                               "category (SR_DEBUG=0xFF)")
     p_launch.add_argument("--fps-cap", type=int, default=-1,
                           help="Host presentation cap (-1 uses PSP scanout pacing)")
     p_launch.add_argument("--software", action="store_true", help="Use software GE rasterizer")
@@ -8671,9 +8740,10 @@ def main() -> int:
     p_bringup.add_argument("--user-data-root", type=Path, default=None,
                            help="Player data folder to build into, shared with other bring-ups "
                                 "(default: <work-dir>/user-data, this run's own)")
+    # The disc check runs on every bring-up (#5127); the switch is accepted and ignored for
+    # one release, so scripts that pass it keep working.
     p_bringup.add_argument("--decrypt-with-disc-check", action="store_true",
-                           help="Run the player's disc check first: decrypt the disc's own "
-                                "encrypted program and modules into the data folder")
+                           help=argparse.SUPPRESS)
     p_bringup.add_argument("--launch-timeout", type=_launch_timeout_argument,
                            default=BRINGUP_LAUNCH_TIMEOUT_DEFAULT_SECONDS,
                            help="Hard launch limit in seconds "

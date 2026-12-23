@@ -437,10 +437,8 @@ uint32_t h_IoWrite(CpuState *s) {
     /* A write through a Memory Stick (ms0: or fatms0:) descriptor opened without write access
      * answers the manager's bad-descriptor error and leaves the file unchanged
      * (PSP-HLE-IO-SEEK-001 io-seek-ms-write-rdonly, measured on a PSP-3000). sceIoWriteAsync on
-     * an idle ms0: descriptor refuses at submission (PSP-HLE-IO-SEEK-002); on fatms0: it queues
-     * and its completion runs this check, unmeasured. */
-    if (!f->writable && strchr(f->guest_path, ':') &&
-        sr_ms0_classify(f->guest_path, NULL) == SR_MS0_OWNED)
+     * an idle descriptor refuses at submission (PSP-HLE-IO-SEEK-002, PSP-HLE-IO-OPEN-001). */
+    if (!f->writable && sr_ms0_device_path(f->guest_path))
         return SCE_ERROR_KERNEL_BAD_FILE_DESCRIPTOR;
     /* A PSP_O_APPEND write lands at the end of the file, wherever the position was (the host
      * stream is opened to append), so the descriptor's position and size follow it there:
@@ -494,6 +492,23 @@ uint32_t h_IoWrite(CpuState *s) {
     f->off += done; if (f->off > f->size) f->size = f->off;
     return done;
 }
+/* The stored bytes of a protected file (#4908, #5124): its own disc member, or for a PSP-EDAT on
+ * the Memory Stick its host file. source is the descriptor's Fd; offset counts from the file's
+ * start. Returns the bytes read, short only at the end, or -1. */
+int hle_io_pgd_read_at(void *source, uint32_t offset, uint8_t *dst, uint32_t len) {
+    Fd *f = (Fd *)source;
+    if (!f || !dst || len > (uint32_t)INT32_MAX) return -1;
+    if (f->host) {
+        if (io_host_seek(f->host, offset) != 0) return -1;
+        clearerr(f->host);
+        size_t got = fread(dst, 1, len, f->host);
+        int failed = ferror(f->host);
+        clearerr(f->host);
+        return failed ? -1 : (int)got;
+    }
+    return iso_read(f->lba, offset, dst, len);
+}
+
 static uint32_t io_read_payload(CpuState *s) {
     /* a0=fd, a1=dst, a2=count. Returns bytes read. */
     uint32_t fd = A0, dst = A1, count = A2;
@@ -565,12 +580,20 @@ static uint32_t io_read_payload(CpuState *s) {
         }
         while (done < count) {
             uint32_t L = f->off + done, bidx = L / bs, boff = L % bs;
-            const uint8_t *blk = sr_pgd_block(f->pgd, f->lba, bidx);
+            const uint8_t *blk = sr_pgd_block(f->pgd, hle_io_pgd_read_at, f, bidx);
             uint32_t blen = sr_pgd_block_len(f->pgd, bidx);
             if (!blk || boff >= blen) {
+                /* #4939: the game gets the I/O error (SCE_KERNEL_ERROR_ERRNO_IO_ERROR, PPSSPP
+                 * Core/HLE/ErrorCodes.h) and the position stays where the read began, even when
+                 * earlier blocks of this read reached its buffer; no partial count is returned.
+                 * Said once per run, by name in the log and on screen. */
                 static atomic_flag noted = ATOMIC_FLAG_INIT;
-                if (!atomic_flag_test_and_set_explicit(&noted, memory_order_relaxed))
-                    fprintf(stderr, "SEMANTIC_BOUNDARY: PGD_BLOCK_READ_FAILED: sceIoRead (0x80010005)\n");
+                if (!atomic_flag_test_and_set_explicit(&noted, memory_order_relaxed)) {
+                    fprintf(stderr, "SEMANTIC_BOUNDARY: PGD_BLOCK_READ_FAILED: sceIoRead "
+                            "(0x80010005)\n");
+                    gui_toast("Disc read error", "The game couldn't read a protected file on the "
+                              "disc. Details are in the log.");
+                }
                 return 0x80010005u;
             }
             uint32_t n = blen - boff; if (n > count - done) n = count - done;
@@ -853,33 +876,7 @@ uint32_t h_IoRead(CpuState *s) {
     if (sr_perf_windows_enabled) sr_perf_window_note_umd_us(started, sched_vtime_us());
     return result;
 }
-/* PSP-HLE-IO-SEEK-002 measured synchronous seeks only on flash0:/font/ltn0.pgf. Other flash0
- * fonts and both async completions (sceIoLseekAsync, sceIoLseek32Async) keep
- * io_seek_destination until their cells are measured. */
-static uint32_t io_sync_seek_destination(const Fd *f, int64_t offset, uint32_t whence,
-                                         const char *api, uint32_t *position,
-                                         uint32_t *error_high) {
-    if (!f->flash0 || !io_path_equals_ci(f->guest_path, "flash0:/font/ltn0.pgf"))
-        return io_seek_destination(f, offset, whence, api, position, error_high);
-
-    const int64_t base = whence == 1u ? (int64_t)f->off
-                         : whence == 2u ? (int64_t)f->size : 0;
-    if (error_high) *error_high = 0xffffffffu;
-    if (offset < -base) return 0x80010016u;
-    if (offset <= (int64_t)f->size - base) {
-        *position = (uint32_t)(base + offset);
-        return 0u;
-    }
-
-    /* The PSP returns high word 0 exactly when the refused destination is >= 0x80000000. */
-    if (offset < (int64_t)0x80000000u - base) return 0x80010016u;
-    if (error_high) *error_high = 0u;
-    return 0x80010016u;
-}
-
-/* sceIoLseek32 and sceIoLseek32Async's completion. Only the synchronous call takes the measured
- * flash0 rule (PSP-HLE-IO-SEEK-002); no asynchronous seek cell is measured, so the completion
- * keeps io_seek_destination, as sceIoLseekAsync's does. */
+/* sceIoLseek32 and sceIoLseek32Async's completion: the same checks and the same seek rule. */
 static uint32_t io_lseek32(CpuState *s, int synchronous) {
     /* a0=fd, a1=offset, a2=whence. Returns new position (32-bit). */
     uint32_t fd = hle_io_guest_fd(A0); int32_t off = (int32_t)A1; uint32_t whence = A2;
@@ -899,9 +896,9 @@ static uint32_t io_lseek32(CpuState *s, int synchronous) {
     Fd *f = &s_fds[fd];
     if (f->async.state == IO_ASYNC_PENDING) return SCE_ERROR_KERNEL_ASYNC_BUSY;
     uint32_t position = 0;
-    uint32_t refused = synchronous
-        ? io_sync_seek_destination(f, off, whence, "sceIoLseek32", &position, NULL)
-        : io_seek_destination(f, off, whence, "sceIoLseek32Async", &position, NULL);
+    uint32_t refused = io_seek_destination(f, off, whence,
+                                           synchronous ? "sceIoLseek32" : "sceIoLseek32Async",
+                                           &position, NULL);
     if (refused != 0u) return refused;
     f->off = position;
     return f->off;
@@ -940,8 +937,7 @@ static uint32_t h_IoLseek(CpuState *s) {
     if (whence >= 3u) { s->r[3] = 0xFFFFFFFF; return SCE_ERROR_KERNEL_INVALID_ARGUMENT; }
     Fd *f = &s_fds[fd];
     uint32_t position = 0, error_high = 0xffffffffu;
-    uint32_t refused = io_sync_seek_destination(f, off, whence, "sceIoLseek", &position,
-                                                &error_high);
+    uint32_t refused = io_seek_destination(f, off, whence, "sceIoLseek", &position, &error_high);
     if (refused != 0u) { s->r[3] = error_high; return refused; }
     f->off = position;
     s->r[3] = 0;
@@ -2042,12 +2038,14 @@ static uint32_t h_IoWriteAsync(CpuState *s) {
     uint32_t raw_error = hle_io_raw_fd_boundary(
         fd, IO_RAW_BOUNDARY_WRITE_ASYNC, "sceIoWriteAsync");
     if (raw_error != 0u) return raw_error;
-    /* PSP-HLE-IO-SEEK-002 io-edge-ms-write-async: on an idle PSP_O_RDONLY ms0: descriptor the
-     * PSP returns 0x80020323 at once and queues nothing. With a request pending (unmeasured) the
-     * busy answer below comes first, as for sceIoWrite. */
+    /* On an idle PSP_O_RDONLY Memory Stick descriptor the PSP returns 0x80020323 at once and
+     * queues nothing (ms0: PSP-HLE-IO-SEEK-002 io-edge-ms-write-async; fatms0:
+     * PSP-HLE-IO-OPEN-001 io-write-async-fat). With a request pending (unmeasured) the busy
+     * answer below comes first, as for sceIoWrite. A PSP answers the same on PSPLink's host0:
+     * (io-write-async-host); here host0: only names extracted disc files, so it queues the write
+     * like any other device, a known difference. */
     if (s_fds[fd].kind == FD_KIND_FILE && !s_fds[fd].writable &&
-        s_fds[fd].async.state != IO_ASYNC_PENDING &&
-        sr_vfs_strnicmp(s_fds[fd].guest_path, "ms0:", 4u) == 0)
+        s_fds[fd].async.state != IO_ASYNC_PENDING && sr_ms0_device_path(s_fds[fd].guest_path))
         return 0x80020323u;
     if (A2 != 0u && !sr_guest_span_readable(A1, A2)) return 0x80010016u;
     return io_async_submit(fd, IO_ASYNC_WRITE, A1, A2, 0u, 0u, 0u);

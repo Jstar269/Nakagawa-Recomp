@@ -18,7 +18,8 @@
  *    the names, types, sizes and sceRegGetKeys order of the /CONFIG tree in s_sreg_tree; directory
  *    entries report size 0; empty strings report size 1 and longer strings their length, so a
  *    string key's size follows its value; sceRegGetKeyInfo on an unknown key returns 0x8008271D;
- *    sceRegGetKeysNum on a forged handle returns 0x8008272E and leaves the count untouched; 256
+ *    sceRegGetKeysNum on a forged handle returns 0x8008272E and leaves the count untouched;
+ *    sceRegCloseRegistry on a closed or forged handle returns 0x80082715 (PSP-CPU-EDGES-001); 256
  *    further sceRegOpenRegistry calls succeeded while one handle was open; and a mode-1
  *    sceRegOpenCategory of a missing category returned 0 and the category then appeared in its
  *    parent with its 36-byte name cut to 26 bytes (two such entries were present, so an earlier
@@ -39,8 +40,9 @@
  *    sceRegFlushCategory and sceRegFlushRegistry before closing.
  *
  * UNMEASURED: the oracle never writes the registry, so every write semantic below is unmeasured.
- * Apart from the two measured codes (not-found 0x8008271D and bad handle 0x8008272E, applied to
- * every not-found and invalid-handle case by analogy with the one call each was measured on), the
+ * Apart from the three measured codes (not-found 0x8008271D and bad handle 0x8008272E, applied to
+ * every other not-found and invalid-handle case by analogy with the one call each was measured on,
+ * and sceRegCloseRegistry's own 0x80082715), the
  * error codes are errno-class (0x8001xxxx, newlib numbering) project choices, as is the check order.
  *
  * Model (project choices where the sources are silent; each one is unmeasured):
@@ -97,6 +99,7 @@
 #define SREG_TAG_KEY 0x524b0000u /* 'RK' key handle; low 16 bits = the entry's node id */
 #define SREG_ERR_ILLEGAL_ADDR 0x80000103u /* SCE_KERNEL_ERROR_ILLEGAL_ADDR: bad guest pointer or span */
 #define SREG_ERR_BAD_HANDLE 0x8008272eu   /* measured: sceRegGetKeysNum on a forged handle */
+#define SREG_ERR_CLOSE_HANDLE 0x80082715u /* measured: sceRegCloseRegistry on a closed or forged handle */
 #define SREG_ERR_PERM 0x80010001u         /* EPERM: a default category cannot be removed */
 #define SREG_ERR_NOMEM 0x8001000cu        /* ENOMEM: handle slots exhausted */
 #define SREG_ERR_ACCES 0x8001000du        /* EACCES: a write through a mode-1 (read-only) handle */
@@ -245,7 +248,7 @@ static uint32_t h_RegOpenRegistry(CpuState *s) {
 
 static uint32_t h_RegCloseRegistry(CpuState *s) {
     int slot = sreg_reg_slot(A0);
-    if (slot < 0) return SREG_ERR_BAD_HANDLE;
+    if (slot < 0) return SREG_ERR_CLOSE_HANDLE;
     s_sreg_reg[slot].open = 0;
     return 0;
 }
