@@ -3028,6 +3028,7 @@ size_t sr_host_data_entry_count(void);      /* valid after READY */
 
 void     sched_init(CpuState *cpu);                 /* CpuState the running thread reads/writes */
 void     sched_preempt_timer_start(void);          /* paced runs: a stronger due thread preempts at once; asks for high host priority (#1296) */
+void     sched_host_thread_end(void);              /* the run's end, same thread: leaves the MMCSS task the start joined (#4275) */
 int      sched_reset_for_loadexec(void);            /* retire the old guest threads after scheduler return */
 void     sched_set_guest_process_gp(uint32_t gp);    /* seed the replacement program's initial $gp */
 /* The module-start thread sched_run creates: priority, stack size (0 = the 256 KiB default),

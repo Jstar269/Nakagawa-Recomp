@@ -1105,6 +1105,9 @@ have_image:;
             entry = next_entry;
             sr_hle_loadexec_release(&request);
         }
+        /* Every end of the loop comes here: what sched_preempt_timer_start joined, this same
+         * thread leaves before the teardown (#4275). */
+        sched_host_thread_end();
     } else {
         const char *boot_path = getenv("SR_BOOT_PATH");
         if (boot_path && boot_path[0]) {

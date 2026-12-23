@@ -241,8 +241,9 @@ void hle_exit_close_audio_dump(void) {
  * recording is finished with this exit status, the PSMF A/V and scene reports print, the
  * presenter is released (it writes the SR_PERF summary first, so the shutdown after it is a
  * no-op), the profile and verifier reports print, the SR_SAMPLE_OUT tail lands, and Ace Mode
- * writes its report. Each step is idempotent and a no-op when its feature is off. A stop keeps
- * its own leading lines (its message, the flight-recorder event) before the call.
+ * writes its report. The scheduler's thread leaves its MMCSS task right after the trace, so the
+ * finalizers do not run in it (#4275). Each step is idempotent and a no-op when its feature is
+ * off. A stop keeps its own leading lines (its message, the flight-recorder event) before the call.
  * label is one token ([a-z0-9_]+): it is the reason= value of the space-separated key=value
  * PSMF_AV_PRESENT_FINAL and MPEG_PICTURES lines. reason is the sentence the recording's
  * run_end="..." field quotes. */
@@ -251,6 +252,7 @@ _Noreturn void sr_run_end(int status, const char *label, const char *reason) {
     nk_lite_exit_reason(label, status != 0);
 #endif
     sr_trace_close();
+    sched_host_thread_end();
     hle_exit_audio_stats();
     hle_exit_close_audio_dump();
     sr_texdump_exit_finish();   /* the texture dump's files land and its exit line prints */

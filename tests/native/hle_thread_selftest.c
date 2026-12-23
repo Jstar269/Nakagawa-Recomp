@@ -62,6 +62,12 @@ instrumentation is this test's protection against the historical RAM runaway."
 #include "ge_renderer.h"
 #endif
 #include "sce_kernel_errors.h"
+/* #4275: this harness's MMCSS calls, on every host; none reaches the system. */
+#define SR_SCHED_MMCSS_TEST
+static void *run_end_mmcss_set(unsigned long *error);
+static int run_end_mmcss_revert(void *handle, unsigned long *error);
+#define SCHED_MMCSS_SET run_end_mmcss_set
+#define SCHED_MMCSS_REVERT run_end_mmcss_revert
 #include "sched.c" /* white-box fixture setup and observable TCB state */
 #include "flight_recorder.h"
 #include "fbcap.h"            /* capture API this harness stubs (stub presenter) */
@@ -850,7 +856,9 @@ void gui_pump(void) {
 int gui_headless_acceptance_complete(void) { return 0; }
 /* The run end (sr_run_end) releases the presenter before its _Exit; this harness has none, so it
  * says it was asked, and a stop's child log shows the release ran. */
+static void run_end_mmcss_check(void);
 void gui_shutdown(void) {
+    run_end_mmcss_check();
     fputs("gui_shutdown: the harness presenter is released\n", stderr);
 }
 uint32_t gui_buttons(void) { return s_test_gui_buttons | s_test_gui_pulse; }
@@ -79979,6 +79987,58 @@ static int aot_spawn_self(const char *self, const char *mode) {
 #endif
 }
 
+/* #4275: the controlled stop. sr_run_end takes the scheduler's thread out of its MMCSS task, on that
+ * thread, before the finalizers and _Exit. The child joins through sched_preempt_timer_start and
+ * stops with RUN_END_MMCSS_LEFT; the harness presenter's release, which the run end makes after the
+ * leave, ends it with RUN_END_MMCSS_STAYED instead when the revert has not run by then. */
+#if SCHED_HOST_SDL3
+enum { RUN_END_MMCSS_LEFT = 93, RUN_END_MMCSS_STAYED = 94, RUN_END_MMCSS_NO_JOIN = 95 };
+static int s_run_end_mmcss_child;
+static int s_run_end_mmcss_token;
+static int s_run_end_mmcss_left;
+static SDL_ThreadID s_run_end_mmcss_thread;
+
+static void *run_end_mmcss_set(unsigned long *error) {
+    *error = 0ul;
+    s_run_end_mmcss_thread = SDL_GetCurrentThreadID();
+    return &s_run_end_mmcss_token;
+}
+
+static int run_end_mmcss_revert(void *handle, unsigned long *error) {
+    *error = 0ul;
+    s_run_end_mmcss_left = handle == &s_run_end_mmcss_token &&
+                           s_run_end_mmcss_thread == SDL_GetCurrentThreadID();
+    return 1;
+}
+
+static void run_end_mmcss_check(void) {
+    if (s_run_end_mmcss_child && !s_run_end_mmcss_left) _Exit(RUN_END_MMCSS_STAYED);
+}
+
+_Noreturn void sr_run_end(int status, const char *label, const char *reason);   /* hle_route.c */
+
+static int run_end_mmcss_child(void) {
+    hle_test_setenv("SR_MMCSS", NULL);
+    s_run_end_mmcss_child = 1;
+    s_pace_on = 1;
+    sched_preempt_timer_start();
+    if (!s_mmcss_handle) return RUN_END_MMCSS_NO_JOIN;
+    sr_run_end(RUN_END_MMCSS_LEFT, "mmcss_child", "the MMCSS run-end child stopped");
+}
+
+static void test_run_end_leaves_mmcss(const char *self) {
+    expect(self && aot_spawn_self(self, "--run-end-mmcss-child") == RUN_END_MMCSS_LEFT,
+           "run end: the scheduler's thread leaves its MMCSS task before the finalizers and _Exit");
+}
+#else
+static void run_end_mmcss_check(void) {}
+static int run_end_mmcss_child(void) { return 1; }
+static void test_run_end_leaves_mmcss(const char *self) {
+    (void)self;
+    fprintf(stderr, "SKIP: run end MMCSS: this build has no SDL3, so no MMCSS code\n");
+}
+#endif
+
 /* ---- #3681 Stage 1: two runtime processes meet through a loopback relay ---------------------
  * The parent runs the test relay (the mini relay above) on 127.0.0.1 and starts this binary twice,
  * as a host and as a joiner. Each child is one console: its own registry overlay (so its own random
@@ -84648,6 +84708,7 @@ static int hle_selftest_main(int argc, char **argv) {
         free(g_mem_base);
         return s_failures ? 1 : 0;
     }
+    if (argc > 1 && strcmp(argv[1], "--run-end-mmcss-child") == 0) return run_end_mmcss_child();
     if (argc > 1 && strcmp(argv[1], "--inet-socket-stop-child") == 0) {
         test_net_inet_lifecycle_without_network(1);
         free(g_mem_base);
@@ -84931,6 +84992,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_adhocctl_lost_thread();
     test_adhocctl_nickname_from_profile();
     test_adhocctl_handler_fault_stops(argc > 0 ? argv[0] : NULL);
+    test_run_end_leaves_mmcss(argc > 0 ? argv[0] : NULL);
     test_adhoc_online_play_init_contract();
     test_adhoc_offline_refusal_stays_closed();
     test_adhoc_online_loopnet_e2e();
