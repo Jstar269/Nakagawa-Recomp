@@ -854,15 +854,16 @@ def _prepare_admission(
     # left to change, or the first commit after the admission would edit an admitted file.
     check_rewriting_hooks(pr, base, head, paths)
     if not rekey:
-        # A test file the trusted test-file class rule admits needs no admission, and naming it
-        # here would file the delta under a name the attestation does not look up for this change.
+        # A test file the trusted test-file class rule admits, or a page the documentation class
+        # rule admits, needs no admission, and naming it here would file the delta under a name the
+        # attestation does not look up for this change.
         head_blobs = verifier.read_tree(pr, verifier._rev_tree(pr, head))
-        covered = [path for path in paths if provenance_ledger.rule_admits_test_file(path, head_blobs)]
+        covered = [path for path in paths if provenance_ledger.rule_admits_new_file(path, head_blobs)]
         if covered:
             raise AdmitError(
                 "ADMISSION_NOT_NEEDED",
-                f"{', '.join(covered)}: the test-file class rule admits this test with no record, admission or "
-                "policy delta; admit only the other paths",
+                f"{', '.join(covered)}: a class rule (test file or documentation page) admits this path with no "
+                "record, admission or policy delta; admit only the other paths",
             )
     base_policy = _git(pr, "cat-file", "blob", f"{base}:{POLICY}")
     with tempfile.TemporaryDirectory(prefix="nakagawa-admit-base-") as policy_scratch:
@@ -1444,7 +1445,8 @@ def compose_policy_delta_v4(
         if split.residual_policy_bytes is None:
             raise AdmitError(
                 "COMPOSE_V4_NOT_NEEDED",
-                "the batch's profile change is only test files the test-file class rule admits; it needs no delta",
+                "the batch's profile change is only files the test-file and documentation class rules admit; "
+                "it needs no delta",
             )
         candidate_document = json.loads(split.residual_policy_bytes.decode("utf-8"))
     owner: dict[str, tuple[str, str]] = {}

@@ -4449,6 +4449,25 @@ class _PolicyDeltaV4Fixture(_PolicyDeltaFixture):
             self.repo.write(path, raw)
         return self.repo.commit(message)
 
+    def _keys(self, base: str, head: str) -> tuple[str, str]:
+        return (verifier.policy_delta_key_v4(repo=self.repo.root, base_rev=base, candidate_rev=head),
+                verifier.policy_delta_key_v4_residual(repo=self.repo.root, base_rev=base, candidate_rev=head))
+
+    def _adopt(self, head: str, base: str, authority: Path | None) -> str:
+        """Commit the controls the attestation generates for ``head``, whatever its verdict."""
+        self.repo.branch(f"adopted-{head[:12]}", head)
+        self._attest(head, base, authority)
+        out = self.outside / "generated"
+        hook, self.repo.before_commit = self.repo.before_commit, None
+        self.repo.write(verifier.LEDGER_PATH, (out / verifier.LEDGER_OUTPUT_NAME).read_bytes())
+        self.repo.write(verifier.EXPORT_PATH, (out / verifier.EXPORT_PATH).read_bytes())
+        adopted = self.repo.commit("adopt the generated controls")
+        self.repo.before_commit = hook
+        return adopted
+
+    def _fatal(self, verdict: dict) -> set[str]:
+        return {finding["code"] for finding in verdict["findings"] if finding["fatal"]}
+
 
 class PolicyDeltaV4Tests(_PolicyDeltaV4Fixture):
     """V4 policy-delta authority: an admission binds each added path to its origin claim.
@@ -5117,10 +5136,6 @@ class TestFileClassRuleAttestationTests(_PolicyDeltaV4Fixture):
     TEST_PY = "tools/test_widget_rule.py"
     RECORDED = "tools/test_recorded_rule.py"
 
-    def _keys(self, base: str, head: str) -> tuple[str, str]:
-        return (verifier.policy_delta_key_v4(repo=self.repo.root, base_rev=base, candidate_rev=head),
-                verifier.policy_delta_key_v4_residual(repo=self.repo.root, base_rev=base, candidate_rev=head))
-
     def _residual_v4(self, base: str, head: str, label: str = "residual") -> Path:
         """The V4 delta an admission made with the rule writes: the change without the rule's tests."""
         blobs = verifier.read_tree(self.repo.root, verifier._rev_tree(self.repo.root, head))
@@ -5138,21 +5153,6 @@ class TestFileClassRuleAttestationTests(_PolicyDeltaV4Fixture):
         path = self.outside / f"{label}-{name}.json"
         path.write_bytes(provenance_ledger.policy_delta_v3_bytes(document))
         return path
-
-    def _adopt(self, head: str, base: str, authority: Path | None) -> str:
-        """Commit the controls the attestation generates for ``head``, whatever its verdict."""
-        self.repo.branch(f"adopted-{head[:12]}", head)
-        self._attest(head, base, authority)
-        out = self.outside / "generated"
-        hook, self.repo.before_commit = self.repo.before_commit, None
-        self.repo.write(verifier.LEDGER_PATH, (out / verifier.LEDGER_OUTPUT_NAME).read_bytes())
-        self.repo.write(verifier.EXPORT_PATH, (out / verifier.EXPORT_PATH).read_bytes())
-        adopted = self.repo.commit("adopt the generated controls")
-        self.repo.before_commit = hook
-        return adopted
-
-    def _fatal(self, verdict: dict) -> set[str]:
-        return {finding["code"] for finding in verdict["findings"] if finding["fatal"]}
 
     # -- must pass ------------------------------------------------------------
 
@@ -5380,6 +5380,53 @@ class TestFileClassRuleAttestationTests(_PolicyDeltaV4Fixture):
                                 exclude_paths=[path for path in policy["exclude_paths"] if path != excluded]))
         self.assertNotEqual(self._keys(start, head)[1], "none")
         self.assertIn("POLICY_SUBSTITUTION", self._fatal(self._attest(head, start, None)))
+
+
+class DocumentationClassRuleAttestationTests(_PolicyDeltaV4Fixture):
+    """The hosted attestation applies the trusted documentation class rule (owner decision 2026-11-30, #3275).
+
+    A new page the rule admits needs no admission and no policy delta (a page never needs an
+    exact record); a page it refuses keeps the per-path route and still attests with the
+    admission it needs today. Failing-before: every new page needed a delta, so the residual
+    key was the whole change's and the attestation reported ``POLICY_SUBSTITUTION``.
+    """
+
+    PAGE = "docs/WIDGET_GUIDE.md"
+    INDEX = "docs/README.md"
+    INDEX_HEAD = b"# Documentation\n\n| Document | Status | Purpose |\n| --- | --- | --- |\n| `notes.md` | CURRENT | Notes |\n"
+    LISTED = INDEX_HEAD + b"| `WIDGET_GUIDE.md` | CURRENT | Widget guide |\n"
+
+    def _indexed_base(self) -> str:
+        """Land the page index, through the admission any page the rule does not cover needs."""
+        head = self._change("pr-index", self.base, {self.INDEX: self.INDEX_HEAD}, include=[self.INDEX])
+        return self._land(head, self.base, self._v4(self.base, head, "index"))
+
+    def test_a_new_page_attests_with_no_admission_or_delta(self) -> None:
+        start = self._indexed_base()
+        head = self._change("pr-page", start, {self.PAGE: test_provenance_ledger.RULE_GOOD_MD, self.INDEX: self.LISTED},
+                            include=[self.PAGE])
+        self.assertEqual(self._keys(start, head)[1], "none")
+        verdict = self._attest(self._land(head, start, None), start, None)
+        self.assertEqual(verdict["policy_delta"]["include_added"], [self.PAGE])
+        generated = json.loads((self.outside / "generated" / verifier.LEDGER_OUTPUT_NAME).read_bytes())
+        entry = {entry["path"]: entry for entry in generated["entries"]}[self.PAGE]
+        self.assertEqual(entry["classification"], "reviewed_documentation")
+
+    def test_a_page_the_rule_refuses_keeps_the_per_path_route(self) -> None:
+        start = self._indexed_base()
+        cases = {
+            "not in the index": {self.PAGE: test_provenance_ledger.RULE_GOOD_MD},
+            "a notice": {self.PAGE: test_provenance_ledger.RULE_GOOD_MD + b"Copyright 2019 Another Project\n",
+                         self.INDEX: self.LISTED},
+        }
+        for index, (label, files) in enumerate(cases.items()):
+            with self.subTest(case=label):
+                head = self._change(f"pr-refused-{index}", start, files, include=[self.PAGE])
+                full, residual = self._keys(start, head)
+                self.assertEqual(residual, full)
+                self.assertEqual(self._fatal(self._attest(self._adopt(head, start, None), start, None)),
+                                 {"POLICY_SUBSTITUTION"})
+                self._land(head, start, self._v4(start, head, f"refused-{index}"))
 
 
 class PublicLabelSetTests(EphemeralGenerationTests):

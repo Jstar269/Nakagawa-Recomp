@@ -486,6 +486,25 @@ class AdmitPathsTest(unittest.TestCase):
         self.assertEqual(git(fixture.authority, "rev-parse", "HEAD"), before)
         self.assertEqual(git(fixture.pr, "branch", "--list", "admit/*"), "")
 
+    def test_a_page_the_documentation_class_rule_admits_needs_no_admission(self) -> None:
+        """The same for a new page the documentation class rule covers (#3275). A page it refuses,
+        such as one the index does not list (``test_documentation_path_end_to_end``), keeps the
+        per-path admission.
+
+        Failing-before: the command admitted the page under a name the attestation never looks up."""
+        fixture = _Fixture(self)
+        page = "docs/WIDGET_GUIDE.md"
+        fixture.add(page, test_provenance_ledger.RULE_GOOD_MD.decode("utf-8"))
+        fixture.add("docs/README.md", "# Documentation\n\n| Document | Status | Purpose |\n| --- | --- | --- |\n"
+                                      "| `WIDGET_GUIDE.md` | CURRENT | Widget guide |\n")
+        before = git(fixture.authority, "rev-parse", "HEAD")
+        with self.assertRaises(AdmitError) as caught:
+            fixture.admit(page, assisted_by="Test Tool (test-model)")
+        self.assertEqual(caught.exception.code, "ADMISSION_NOT_NEEDED")
+        self.assertIn("documentation page", str(caught.exception))
+        self.assertEqual(git(fixture.authority, "rev-parse", "HEAD"), before)
+        self.assertEqual(git(fixture.pr, "branch", "--list", "admit/*"), "")
+
     def test_implementation_path_needs_an_existing_record(self) -> None:
         fixture = _Fixture(self)
         fixture.add("src/rt/new.c", "// SPDX-License-Identifier: GPL-3.0-or-later\nint fresh(void);\n")

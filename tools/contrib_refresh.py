@@ -41,15 +41,19 @@ dropped only when the base ledger lists it under the rule. It adds
 the path to ``assets/public_source_profile.json`` (or drops it), writes its ledger
 entry with the class and evidence the rule gives it, and regenerates the export. No
 maintainer step is needed for such a file: the hosted attestation applies the same
-rule from the default branch's own copy and needs no private record for it. A new file
-the rule does not cover is still ``NEW_PUBLIC_PATH``.
+rule from the default branch's own copy and needs no private record for it. It
+publishes a **new documentation page** the same way when the trusted documentation
+class rule (``provenance_ledger.rule_refusal_for_doc_file``) covers it: a Markdown
+page in ``docs/`` or an allow-listed area of it with no notice, origin or quotation
+wording, quoted block, inlined data or active HTML (a removed page still needs a
+maintainer). A new file neither rule covers is still ``NEW_PUBLIC_PATH``.
 
 It **refuses** (named code, non-zero exit, nothing written) every case it cannot
 describe safely:
 
 * ``NEW_PUBLIC_PATH`` -- a changed path has no committed public entry, so there
-  is no claim to carry forward, and the test-file class rule does not cover it
-  (the refusal names the rule's reason);
+  is no claim to carry forward, and neither class rule covers it (the refusal
+  names the reason of the rule whose shape the path has);
 * ``REMOVED_PUBLIC_PATH`` -- a changed path left the tree, so the refresh would
   have to decide that a published path stops being published, and it is not a
   test file the rule covers;
@@ -178,10 +182,11 @@ def _changed_paths(base_blobs: dict[str, bytes], candidate_blobs: dict[str, byte
 def _rule_profile(
     base_blobs: dict[str, bytes], candidate_blobs: dict[str, bytes], scratch: Path,
 ) -> tuple[bytes, list[str], list[str]]:
-    """The staged profile with the test files the test-file class rule covers added or dropped.
+    """The staged profile with the files the class rules cover added, and rule tests dropped.
 
     Returns ``(profile bytes, rule-added paths, rule-removed paths)``. A new tracked file the
-    staged profile does not classify is added when the rule admits it; a path the profile
+    staged profile does not classify is added when the test-file or the documentation class rule
+    admits it; a path the profile
     includes whose file is gone is dropped when the base ledger lists it under the rule (it has
     no path-specific record; a recorded test's removal withdraws its record, which only a
     maintainer can do). Whatever the result, the
@@ -194,7 +199,7 @@ def _rule_profile(
     includes = set(staged_includes)
     for path in sorted(set(candidate_blobs) - set(base_blobs)):
         if staged_policy.resolve(path).disposition == "unclassified" and \
-                ledger_tool.rule_admits_test_file(path, candidate_blobs):
+                ledger_tool.rule_admits_new_file(path, candidate_blobs):
             includes.add(path)
     by_rule = ledger_tool.rule_entries(base_blobs)
     for path in sorted(includes):
@@ -221,7 +226,8 @@ def _rule_profile(
     if split.residual_policy_bytes is not None or not (split.added or split.removed):
         raise RefreshRefused(
             "POLICY_CHANGED", POLICY,
-            "the publication profile changes beyond the test files the test-file class rule covers; that "
+            "the publication profile changes beyond the files the test-file and documentation class rules "
+            "cover; that "
             "needs the externally blessed policy and policy-delta authority, which only a maintainer has; "
             "revert the profile or explain the change in the pull request",
         )
@@ -275,10 +281,11 @@ def _generate(repo: Path, base: str) -> tuple[bytes, bytes, bytes, list[tuple[st
         if path in rule_added or path in rule_removed:
             continue
         if path not in base_blobs:
-            reason = ledger_tool.rule_refusal_for_test_file(path, candidate_blobs)
+            reason = ledger_tool.rule_refusal_for_new_file(path, candidate_blobs)
+            rule = "documentation" if path.startswith("docs/") else "test-file"
             raise RefreshRefused(
                 "NEW_PUBLIC_PATH", path,
-                "this file has no committed public entry, so it cannot be refreshed, and the test-file "
+                f"this file has no committed public entry, so it cannot be refreshed, and the {rule} "
                 f"class rule does not cover it ({reason}); say in the pull request what it is and where "
                 "it came from, and a maintainer admits the path",
             )
@@ -313,7 +320,8 @@ def _generate(repo: Path, base: str) -> tuple[bytes, bytes, bytes, list[tuple[st
         for path in rule_added:
             classification, evidence = ledger_tool._class_for(path, None, candidate_blobs)
             entries.append({"path": path, "classification": classification, "evidence": evidence})
-            kept.append((path, f"{classification}, new under the test-file class rule"))
+            rule = "documentation" if ledger_tool.is_rule_doc_path(path) else "test-file"
+            kept.append((path, f"{classification}, new under the {rule} class rule"))
         kept.extend((path, "dropped under the test-file class rule") for path in rule_removed)
         new_ledger["entries"] = sorted(entries, key=lambda entry: entry["path"])
     errors += ledger_tool.validate_ledger(new_ledger, require_resolved=True)
