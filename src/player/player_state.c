@@ -12537,14 +12537,15 @@ typedef struct {
     const char *folder;
 } PlayerResetLogs;
 
-/* One entry of the logs folder. The player's own output file can still be open (Windows): the
-   fresh copy starts it empty. */
+/* One entry of the logs folder. The player's own output file (main.c names it to
+   nk_platform_setup_standard_streams) can still be open on Windows: the fresh copy starts it
+   empty. */
 static bool player_factory_reset_delete_log(const char *name, void *ctx) {
     PlayerResetLogs *logs = (PlayerResetLogs *)ctx;
     char path[NK_MAX_PATH * 2];
     int n = snprintf(path, sizeof(path), "%s%c%s", logs->folder, nk_platform_path_separator(), name);
     if ((n <= 0 || (size_t)n >= sizeof(path) || !player_factory_reset_remove_tree(path)) &&
-        strcmp(name, PLAYER_OUTPUT_LOG_NAME) != 0) {
+        strcmp(name, "player-output.txt") != 0) {
         player_factory_reset_leftover(logs->app, path);
     }
     return true;

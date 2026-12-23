@@ -10518,7 +10518,7 @@ int main(int argc, char *argv[]) {
     nk_disc_chd_register();
     /* Windows (a GUI-subsystem program): the parent console, or player-output.txt in the
        logs folder, unbuffered (#1303). Nothing to do elsewhere. */
-    nk_platform_setup_standard_streams(PLAYER_OUTPUT_LOG_NAME);
+    nk_platform_setup_standard_streams("player-output.txt");
     if (!library_search_hardened) {
         fprintf(stderr, "[PLAYER] Windows refused to limit where DLLs are loaded from "
                         "(SetDefaultDllDirectories); the current folder and PATH may still be "

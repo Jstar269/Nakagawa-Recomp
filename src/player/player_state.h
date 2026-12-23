@@ -188,9 +188,6 @@ typedef enum {
 /* The most folders a factory reset moves (player_app_factory_reset_folders). */
 #define PLAYER_FACTORY_RESET_FOLDERS 5
 
-/* The player's own output file in the logs folder (nk_platform_setup_standard_streams). */
-#define PLAYER_OUTPUT_LOG_NAME "player-output.txt"
-
 /* What the factory reset's second question knows of the space it frees. */
 typedef enum {
     PLAYER_FACTORY_DELETE_MEASURING = 0,
