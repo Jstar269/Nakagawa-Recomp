@@ -430,6 +430,23 @@ class NkCoreTests(unittest.TestCase):
                          "m7.json: skipped, at most 8 title manifests are loaded")
         self.assertIsNone(registry.profile_refusal_for_disc("ULUS90007"))
 
+    def test_a_later_local_manifest_replaces_the_same_title(self) -> None:
+        """As in the player: the later file wins, both files count, and loading the folder
+        again changes nothing."""
+        folder = self.temp_dir / "manifests"
+        folder.mkdir()
+        self._local_manifest(folder, "m0 - Copy.json", "ULUS90000")
+        for i in range(8):
+            self._local_manifest(folder, f"m{i}.json", f"ULUS9000{i}")
+        registry = TitleRegistry(include_defaults=False)
+        for _ in range(2):
+            registry.load_local_manifests(folder)
+            self.assertEqual([registry.lookup_by_disc_id(f"ULUS9000{i}") is not None for i in range(8)],
+                             [True] * 7 + [False])
+            self.assertIsNone(registry.profile_refusal_for_disc("ULUS90000"))
+            self.assertEqual(registry.profile_refusal_for_disc("ULUS90007"),
+                             "m7.json: skipped, at most 8 title manifests are loaded")
+
     def test_iso_inspection_success(self) -> None:
         iso_file = self.temp_dir / "test_game.iso"
         _create_mock_iso(iso_file, disc_id="TEST00001", volume_id="SYNTHETIC_TEST")
@@ -1844,6 +1861,20 @@ class GenericLauncherHostileTests(unittest.TestCase):
             status = nk_cli.cmd_launch(args)
         self.assertEqual((status, err.getvalue()), (0, ""))
         self.assertIn(f"Executable: {exe}", out.getvalue())
+
+        # A refused manifest is named with its reason, not only as a missing title.
+        refused = _legacy_retail_manifest()
+        refused["disc"]["region"] = "MOON"
+        (user_root / "manifests" / "own.json").write_text(json.dumps(refused), encoding="utf-8")
+        for session in ({"disc_id": "UCES01402"},
+                        {"disc_id": "UCES01402", "title_id": refused["id"]}):
+            args.game_dir = str(self._game_dir(session, name="OWN"))
+            err = io.StringIO()
+            with (patch.object(nk_cli, "ROOT", self.temp_dir), redirect_stdout(io.StringIO()),
+                  patch.object(sys, "stderr", err)):
+                self.assertEqual(nk_cli.cmd_launch(args), 1)
+            self.assertIn("No title profile for disc 'UCES01402'", err.getvalue())
+            self.assertRegex(err.getvalue(), r"Its manifest was refused: own\.json: .*region")
 
 
 #: What nk_launch.c links beyond the launcher core: it starts a homebrew program from its

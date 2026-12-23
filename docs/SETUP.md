@@ -1251,9 +1251,10 @@ For titles requiring a title manifest overlay, place the manifest JSON files in:
 
 At startup, `nakagawa_player.exe` scans `<user data>/manifests` in filename order and loads up to eight valid overlays.
 The player matches the `.json` extension case-insensitively.
+When two files have the same title `id`, the later one replaces the earlier one, and both count toward the eight.
 The stderr report can truncate or omit diagnostics when its buffer fills.
-`python tools/nk_cli.py` loads the same files in the same order, up to the same eight, for `inspect`, `prepare`,
-`bringup` and `launch`.
+`python tools/nk_cli.py` follows the same order, limit and same-`id` rule for `inspect`, `prepare`, `bringup` and
+`launch`.
 
 `launch` plans from the `manifest.json` in the prepared game folder. Its `iso_path` must be the disc image's full
 path: a relative one is refused, not resolved. A key may appear only once.

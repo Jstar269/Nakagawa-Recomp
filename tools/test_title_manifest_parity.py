@@ -27,6 +27,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import enhancement_package
 from nk_core import package_cache
+from nk_core.title_registry import TitleRegistry
 import scratch_dir
 import title_manifest
 import test_public_title_isolation
@@ -979,6 +980,49 @@ class TitleManifestParityTests(unittest.TestCase):
                     for ok, message in (self._run_native(path), self._run_python(path)):
                         self.assertEqual(ok, accepted, message)
                         self.assertIn(field, message)
+
+    def test_a_folder_loads_the_same_titles_in_the_player_and_the_tools(self):
+        """#3653: a later file with the title id of an earlier one replaces it, and both count
+        toward the limit of eight. A disc that another title holds is still refused."""
+        base = json.loads((ROOT / "assets" / "titles" / "synthetic.json").read_text(encoding="utf-8"))
+        base.pop("runtime_contract", None)
+        base.pop("profile_zero", None)
+        discs = [f"ULUS9000{i}" for i in range(9)]
+        nine = {f"m{i}.json": (f"local-{i}", discs[i]) for i in range(8)}
+        folders = {
+            "a copy takes a place": (
+                {"m0 - Copy.json": ("local-0", discs[0]), **nine},
+                {disc: f"local-{i}" for i, disc in enumerate(discs[:7])}),
+            "the later file wins": (
+                {"a.json": ("local-x", discs[0]), "b.json": ("local-x", discs[1])},
+                {discs[1]: "local-x"}),
+            "the replaced file's disc is free again": (
+                {"a.json": ("local-x", discs[0]), "b.json": ("local-x", discs[1]),
+                 "c.json": ("local-y", discs[0])},
+                {discs[0]: "local-y", discs[1]: "local-x"}),
+            "another title's disc": (
+                {"a.json": ("local-x", discs[0]), "b.json": ("local-y", discs[1]),
+                 "c.json": ("local-x", discs[1])},
+                {discs[0]: "local-x", discs[1]: "local-y"}),
+            "a built-in title": (
+                {"a.json": ("synthetic-allegrex-v1", discs[0])}, {}),
+        }
+        for label, (files, expected) in folders.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmpdir:
+                for name, (title_id, disc) in files.items():
+                    manifest = {**base, "id": title_id, "kind": "retail", "disc": {
+                        "id": disc, "region": "OTHER", "revision_policy": "exact-disc-id"}}
+                    (Path(tmpdir) / name).write_text(json.dumps(manifest), encoding="utf-8")
+                native = subprocess.run([str(self.native_exe), "--load-dir", tmpdir, *discs],
+                                        capture_output=True, text=True, check=True)
+                found = dict(line.split("=", 1) for line in native.stdout.splitlines()[1:])
+                self.assertEqual({disc: title for disc, title in found.items() if title},
+                                 expected, native.stderr)
+                registry = TitleRegistry(include_defaults=True)
+                registry.load_local_manifests(Path(tmpdir))
+                profiles = {disc: registry.lookup_by_disc_id(disc) for disc in discs}
+                self.assertEqual({disc: profile.id for disc, profile in profiles.items() if profile},
+                                 expected)
 
     def test_duplicate_json_keys_parity(self):
         """Both parsers must reject duplicate JSON object keys."""

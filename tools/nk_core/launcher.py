@@ -179,6 +179,8 @@ class RuntimeLauncher:
         registry = self._get_registry()
         by_disc = registry.lookup_by_disc_id(disc) if disc else None
         by_title = registry.lookup_by_id(title) if title else None
+        refusal = registry.profile_refusal_for_disc(disc) if disc else None
+        reason = f" Its manifest was refused: {refusal}" if refusal else ""
 
         if disc and title:
             if by_disc is not None and by_title is not None:
@@ -203,13 +205,13 @@ class RuntimeLauncher:
                 )
             raise RuntimeLaunchError(
                 f"No title profile for disc '{disc}' / title '{title}', so the "
-                "runtime base and entry addresses are unknown."
+                f"runtime base and entry addresses are unknown.{reason}"
             )
         if disc:
             if by_disc is None:
                 raise RuntimeLaunchError(
                     f"No title profile for disc '{disc}', so the runtime base "
-                    "and entry addresses are unknown."
+                    f"and entry addresses are unknown.{reason}"
                 )
             return by_disc
         if by_title is None:

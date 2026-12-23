@@ -103,7 +103,7 @@ class TitleRegistry:
         self._profiles: Dict[str, TitleProfile] = {}
         self._disc_index: Dict[str, str] = {}
         self._profile_refusals: Dict[str, str] = {}
-        self._local_manifest_count = 0
+        self._local_ids: set[str] = set()
         if include_defaults:
             titles_path = titles_dir or (ROOT / "assets" / "titles")
             if titles_path.is_dir():
@@ -153,10 +153,12 @@ class TitleRegistry:
         """Load user-local profiles like the native player and retain refusals by disc ID.
 
         At most ``title_manifest.MAX_TITLE_OVERLAYS`` load, in name order. A refused file takes
-        no place, and each file after the last place is refused by name.
+        no place, and each file after the last place is refused by name. A later file with the
+        title id of an earlier one replaces it, and both take a place.
         """
         if not directory.is_dir():
             return
+        loaded = 0
         # Byte order, as the player's strcmp: which files load must not depend on the host.
         for manifest_file in sorted(directory.glob("*.json", case_sensitive=False),
                                     key=lambda path: os.fsencode(path.name)):
@@ -180,12 +182,13 @@ class TitleRegistry:
                 # The load below refuses the same file and names why.
                 pass
             try:
-                if self._local_manifest_count >= title_manifest.MAX_TITLE_OVERLAYS:
+                if loaded >= title_manifest.MAX_TITLE_OVERLAYS:
                     raise RuntimeError(
                         f"skipped, at most {title_manifest.MAX_TITLE_OVERLAYS} title manifests are loaded"
                     )
-                self.load_private_manifest(manifest_file, allow_override=False)
-                self._local_manifest_count += 1
+                profile = self.load_private_manifest(manifest_file, allow_override=False)
+                self._local_ids.add(profile.id)
+                loaded += 1
             except Exception as exc:
                 detail = f"{manifest_file.name}: {exc}"
                 for disc_id in disc_ids:
@@ -197,11 +200,12 @@ class TitleRegistry:
 
     def register(self, profile: TitleProfile, allow_override: bool = False) -> None:
         # Any existing identity collides, including an identical re-registration:
-        # replacing a public entry with a copy of itself is still an override.
-        collision = profile.id in self._profiles
+        # replacing a public entry with a copy of itself is still an override. Only a title
+        # from the user's own folder may be replaced, and never by taking another title's disc.
+        collision = profile.id in self._profiles and profile.id not in self._local_ids
         if not collision:
             for disc_id in profile.disc_ids:
-                if self._norm_disc(disc_id) in self._disc_index:
+                if self._disc_index.get(self._norm_disc(disc_id), profile.id) != profile.id:
                     collision = True
                     break
 
