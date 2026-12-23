@@ -1217,10 +1217,16 @@ static inline void cpu_profile_vertex_done(uint64_t started, uint32_t vertices) 
  * applied to addresses is_vram() accepts.  GE color buffers can also legally live in
  * main RAM (render-to-RAM, #3286). A target's key (Target.fba) keeps the two apart: a VRAM
  * target's is its offset from the start of VRAM, below 2 MiB, and a RAM target's its physical
- * address, 0x08000000 and up, so every span comparison between targets works on either. */
+ * address, 0x08000000 and up, so every span comparison between targets works on either. An address
+ * in neither (the scratchpad, whose offsets would read as VRAM's) gets a key past main RAM, where no
+ * target lies. */
 static inline int is_vram(uint32_t addr) { return (addr & 0x0F000000u) == 0x04000000u; }
 static inline uint32_t vram_off(uint32_t addr) { return addr & 0x001FFFFFu; }
-static inline uint32_t tgt_key(uint32_t addr) { return is_vram(addr) ? vram_off(addr) : addr & 0x0FFFFFFFu; }
+static inline uint32_t tgt_key(uint32_t addr) {
+    if (is_vram(addr)) return vram_off(addr);
+    const uint32_t phys = addr & 0x0FFFFFFFu;
+    return phys >= SR_RAM_BASE ? phys : 0x10000000u | phys;
+}
 static inline int key_is_ram(uint32_t key) { return key >= GEGPU_VRAM_BYTES; }
 static inline uint32_t key_addr(uint32_t key) { return key_is_ram(key) ? key : 0x04000000u | key; }
 
@@ -2073,7 +2079,7 @@ int gegpu_validate_guest_fb_descriptor(const GeGpuFbDescriptor *desc,
 static uint32_t target_rows(uint32_t fba, uint32_t stride, uint32_t fmt) {
     const uint64_t row = (uint64_t)(stride ? stride : 512u) * ((fmt & 3u) == 3u ? 4u : 2u);
     const uint32_t end = key_is_ram(fba) ? SR_GUEST_RAM_END : GEGPU_VRAM_BYTES;
-    if (fba >= end || (key_is_ram(fba) && fba < SR_RAM_BASE) || !row) return 0u;
+    if (fba >= end || !row) return 0u;
     const uint64_t fit = (end - fba) / row;
     return fit < FB_H ? (uint32_t)fit : FB_H;
 }

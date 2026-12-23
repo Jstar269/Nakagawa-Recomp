@@ -7856,6 +7856,7 @@ static int coherence_run_fallback_reasons(void) {
         {0x08000000u, -1}, {SR_GUEST_RAM_END - 512u * FB_H * 4u, -1}, {0x48200000u, -1},
         {SR_GUEST_RAM_END - 512u * FB_H * 4u + 16u, GEGPU_FALLBACK_RAM_FB},
         {0x07FFF000u, GEGPU_FALLBACK_RAM_FB}, {SR_GUEST_RAM_END, GEGPU_FALLBACK_RAM_FB},
+        {0x00010000u, GEGPU_FALLBACK_RAM_FB},              /* the scratchpad */
     };
     coherence_stencil_fallback_state(0);
     s_ge->logic_op_enable = 0; s_ge->fbw = 512u; s_ge->fbfmt = 3u;
@@ -7868,6 +7869,15 @@ static int coherence_run_fallback_reasons(void) {
             ok = 0;
         }
     }
+    /* A texture in the scratchpad lies in no target, a target at that offset in VRAM included. */
+    coherence_reset_targets();
+    if (!target_color_acquire(0x00010000u, 512u, 3u, 1) || !target_containing(tgt_key(0x04010000u)) ||
+        target_containing(tgt_key(0x00010000u))) {
+        fprintf(stderr, "gpu coherence selftest [fallback-reasons]: scratchpad address 0x00010000 was taken for the "
+                        "target at VRAM offset 0x10000\n");
+        ok = 0;
+    }
+    coherence_reset_targets();
     /* A row wider than the target image (#3287): the GPU draws it up to GEGPU_FB_MAX_STRIDE, unless
      * the depth buffer takes the same stride (zbw 0), which no depth surface holds. */
     static const struct { uint32_t fbw, zbw; int want; } ws[] = {
