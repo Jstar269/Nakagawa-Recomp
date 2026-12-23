@@ -368,6 +368,8 @@ static int atrac_parse_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t *re
     a->endSample = endSample;
     a->loopStartSample = loopStartSample;
     a->loopEndSample = loopEndSample;
+    a->dataOverrun = dataByteOffset != 0u && dataByteOffset < riff_end &&
+                     dataChunkSize > riff_end - dataByteOffset;
     a->leadSamples = 0;
     if (factOffsetKnown && bytesPerFrame != 0u &&
         !(a->codecType == ATRAC_CODEC_AT3 && factOffset != 0u && factOffset < 955u)) {
@@ -836,6 +838,24 @@ static void atrac_trim_past_loop(Atrac *a) {
     a->streamWindowQueued -= extra;
     a->streamWindowWrite = (a->streamWindowWrite + a->streamWindowSize - extra) % a->streamWindowSize;
 }
+/* Whether the file holds no further frame for the decoder to take (#5432). */
+static int atrac_data_used_up(const Atrac *a) {
+    if (a->size < a->fileSize || a->dataOverrun) return 0;
+    if (atrac_streamed_state(a)) return a->bufferValidBytes < a->bytesPerFrame;
+    return (uint64_t)atrac_file_offset_by_sample(a, a->posSample) + a->bytesPerFrame > a->size;
+}
+/* End a track whose data ran out before its fact sample count, so that a game waiting for the end
+ * gets it.  UNMEASURED: a PSP refuses such a track in sceAtracSetData (headerfields.expected). */
+static void atrac_end_early(Atrac *a) {
+    static int noted;
+    if (!noted) {
+        noted = 1;
+        fprintf(stderr, "ATRAC_DATA_SHORT: ID %u: the file ends before its sample count; the track "
+                        "ends with its last frame (UNMEASURED)\n", (unsigned)(a - s_atrac));
+    }
+    a->posSample = a->endSample + a->at3SkipApplied;
+}
+
 static int atrac_log_on(void) {
     static int on = -1;
     if (on < 0) on = getenv("SR_ATRACLOG") != NULL;
@@ -1570,14 +1590,24 @@ static uint32_t atrac_decode_data(CpuState *s) {
         atrac_report_decode_failure(a);
         return ATRAC_ERROR_UNKNOWN_FORMAT;
     }
-    if (st == 0 && a->codecType == ATRAC_CODEC_AT3 &&
-        atrac_streamed_state(a) && a->size < a->fileSize) {
+    if (st == 0 && a->codecType == ATRAC_CODEC_AT3 && !a->dataOverrun &&
+        !(atrac_streamed_state(a) && a->size < a->fileSize) && !atrac_missing_frame_can_refill(a)) {
+        /* No frame is left and none can be fed: past the end, not 0 samples for ever (#5432). */
+        atrac_end_early(a);
+        if (decAddr) MEM_W32(decAddr, 0u);
+        if (finAddr) MEM_W32(finAddr, 0u);
+        if (remAddr) MEM_W32(remAddr, atrac_remaining_frames(a));
+        return ATRAC_ERROR_DECODE_DATA_AFTER_END;
+    }
+    if (st == 0 && a->codecType == ATRAC_CODEC_AT3) {
         /* MEASURED on a PSP-3000 (#1096; tests/fixtures/psp_oracle/README.md
          * `at3-decode`): once the buffered frames of a streamed AT3 track are
          * used up and file data remains to be added, DecodeData returns
          * 0x80630023 with 0 samples and end flag 0, and leaves the remaining-frames
          * output as the caller set it (the probe pre-set -1 and read -1 back).
-         * Nothing is consumed, so sceAtracAddStreamData resumes decoding. */
+         * Nothing is consumed, so sceAtracAddStreamData resumes decoding.
+         * PSP-recorded too for a file whose data chunk claims more frames than the buffer
+         * holds (pspautotests 49ed32cd, tests/audio/atrac/c0mono.expected). */
         if (decAddr) MEM_W32(decAddr, 0u);
         if (finAddr) MEM_W32(finAddr, 0u);
         return ATRAC_ERROR_BUFFER_IS_EMPTY;
@@ -1626,6 +1656,9 @@ static uint32_t atrac_decode_data(CpuState *s) {
         } else {
             a->posSample += a->leadSamples && !first_call ? decoded_samples - skip : decoded_samples;
         }
+        if ((a->leadSamples || a->codecType == ATRAC_CODEC_AT3) &&
+            a->posSample - a->at3SkipApplied < a->endSample && atrac_data_used_up(a))
+            atrac_end_early(a);
         played_to = a->posSample;
         /* The loop end rewinds only while loops remain (loopNum != 0), in every buffer state, so
          * a play-once track with a loop chunk reaches its end and a looped linear track does

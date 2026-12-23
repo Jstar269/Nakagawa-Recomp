@@ -52740,6 +52740,45 @@ static void test_at3_seek_and_loop_sound_5634(void) {
     }
 }
 
+/* A track whose data ends before its sample count (#5432). The first two rows are UNMEASURED (a PSP
+ * refuses such a track in sceAtracSetData); the last is c0mono.expected, recorded on a PSP: a data
+ * chunk that claims more than the buffer holds keeps answering 0x80630023, with no end flag. */
+static void test_at3_data_runs_out_5432(void) {
+    enum { SIZE = TD1096_HEADER + 5u * TD1096_FRAME };
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    for (int streamed = 0; streamed <= 1; streamed++) {
+        td1096_build_at3_frames(TK_FILE, 0x0270u, 5u, streamed ? 4596u : 5120u, 0u);
+        const uint32_t id = tk_open(streamed ? SIZE - TD1096_FRAME : SIZE);
+        const unsigned calls = streamed ? 4u : 5u;
+        uint32_t end = 0u;
+        int ok = id < 8u;
+        for (unsigned c = 0; ok && c < calls; c++) {
+            ok = tk_decode(id, &end) == (c ? 1024 : 955) && end == (c + 1u == calls ? 1u : 0u);
+            if (streamed && c == 0u) ok = ok && tk_feed(id);
+        }
+        ok = ok && td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) ==
+                       ATRAC_ERROR_DECODE_DATA_AFTER_END;
+        expect(ok, streamed ? "#5432: a stream whose file runs out ends on the call that uses the last frame"
+                            : "#5432: a whole track whose file runs out ends on the call that uses the last frame");
+        tk_close(id);
+    }
+    const uint32_t size = td_build_at3_mono(TK_FILE, 70u);
+    td24c_wr32(TK_FILE + 60u, 204798907u);
+    td24c_wr32(TK_FILE + 64u, 1024u);
+    td24c_wr32(TK_FILE + 72u, 200000u * TD_MONO_FRAME);
+    const uint32_t id = tk_open(size);
+    uint32_t end = 0u, total = 0u, calls = 0u;
+    for (int n; id < 8u && calls < 100u && (n = tk_decode(id, &end)) > 0 && !end; calls++)
+        total += (uint32_t)n;
+    expect(calls == 69u && total == 70587u && !end &&
+               td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == ATRAC_ERROR_BUFFER_IS_EMPTY &&
+               MEM_R32(TK_OUT) == 0u && MEM_R32(TK_OUT + 4u) == 0u,
+           "#5432: a data chunk that claims more than the buffer holds asks for data, as recorded");
+    tk_close(id);
+}
+
 static void test_at3_synthetic_decode_bookkeeping(void) {
     enum {
         TRACK = 0x08002000u,
@@ -85009,6 +85048,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_atrac3plus_seek_5685();
     test_atrac3plus_stream_loop_5634();
     test_at3_seek_and_loop_sound_5634();
+    test_at3_data_runs_out_5432();
     test_at3_set_data_delay_2048_1096();
     test_atrac_set_entry_points_1379();
     test_atrac_aa3_and_reinit_1379();
