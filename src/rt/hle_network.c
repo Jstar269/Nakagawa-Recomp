@@ -1184,18 +1184,23 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
      * is counted as abandoned and withdrawn from the lobby, as PPSSPP does for the game-mode join
      * it gives up (NetAdhocctl_GameModeTimedOut and AbandonGroupJoin,
      * Core/HLE/sceNetAdhoc.cpp:1727-1736 and 813-825), and its late answer is dropped above. A scan
- * given up this way is counted the same way (this project's: PPSSPP's scan has no timeout), so
- * its late groups and SCAN_COMPLETE do not answer a scan started since. */
+     * given up this way is counted the same way (this project's: PPSSPP's scan has no timeout), so
+     * its late groups and SCAN_COMPLETE do not answer a scan started since.
+     * A console in a group never comes here (#4950): Create, Connect, Join and Scan start no request
+     * then (adhocctl_start answers with ALREADY_CONNECTED), so the peers cleared below are the ones
+     * the lobby named for a join it did not finish. */
     if ((s_adhocctl.request == ADHOCCTL_REQ_CREATE ||
          s_adhocctl.request == ADHOCCTL_REQ_CONNECT ||
          s_adhocctl.request == ADHOCCTL_REQ_SCAN) &&
         sched_vtime_us() >= s_adhocctl.request_due) {
         const int req_kind = s_adhocctl.request;
-        const char *err = is_relay ? nk_relay_client_last_error(s_adhoc_relay_client) : NULL;
-        fprintf(stderr, "HLE: online ad hocctl request (%d) timed out after %u ms%s%s%s\n",
-                req_kind, ADHOCCTL_ONLINE_REQUEST_TIMEOUT_US / 1000u,
-                (err && err[0]) ? " (" : "", (err && err[0]) ? err : "",
-                (err && err[0]) ? ")" : "");
+        const int connecting = is_relay && !nk_relay_client_lobby_connected(s_adhoc_relay_client);
+        fprintf(stderr, "HLE: online ad hoc %s given up: %s within %u ms; the game gets TIMEOUT and can "
+                        "ask again\n",
+                req_kind == ADHOCCTL_REQ_CREATE ? "create"
+                    : req_kind == ADHOCCTL_REQ_CONNECT ? "join" : "scan",
+                connecting ? "the server was not reached" : "the server did not answer",
+                ADHOCCTL_ONLINE_REQUEST_TIMEOUT_US / 1000u);
         if (req_kind == ADHOCCTL_REQ_SCAN)
             s_adhocctl.abandoned_scans++; /* its late answer is dropped above */
         else

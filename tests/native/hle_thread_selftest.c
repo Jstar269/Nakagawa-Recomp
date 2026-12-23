@@ -14736,6 +14736,28 @@ static void adh_u02_scan_main_fn(CpuState *cpu) {
         expect(s_adh_events == 2u && ADH_AT(1).event == 3 && ADH_AT(1).error == 0u && info_rc == 0u &&
                    MEM_R32(ADH_P2_LEN) == 2u * 28u, msg);
     }
+
+    /* #4950: in a group, a lobby that says nothing for longer than the request timeout costs the
+     * game no member: Scan and Create there start no request. */
+    expect(adh(ADH_NID_CONNECT, adh_name(0, "NKSCANA1"), 0u, 0u) == 0u,
+           "adhoc audit u02 scan: Connect joins peer 0's group");
+    adh_p2_wait_state(cpu, 1u, 3u);
+    s_adh_shim.hold_lobby = 1;
+    s_adh_shim.hold_budget = 0u;
+    const uint32_t in_scan_rc = adh(ADH_NID_SCAN, 0u, 0u, 0u);
+    const uint32_t in_create_rc = adh(ADH_NID_CREATE, adh_name(0, "NKOTHER1"), 0u, 0u);
+    for (int w = 0; w < 120; w++) adh_audit_delay(cpu, 50000u); /* 6 s > 5 s */
+    {
+        const uint8_t want[1][6] = {{0x02u, 0x11u, 0x22u, 0x33u, 0x44u, 0x81u}};
+        char msg[224];
+        snprintf(msg, sizeof(msg), "adhoc audit u02 scan: a silent lobby leaves the group and its member "
+                 "alone (Scan 0x%08x, Create 0x%08x, state %u, events %u, last 0x%08x)", in_scan_rc,
+                 in_create_rc, adh_state(), s_adh_events, ADH_AT(s_adh_events - 1u).error);
+        expect(in_scan_rc == 0u && in_create_rc == 0u && adh_state() == 1u && s_adh_events == 5u &&
+                   ADH_AT(3).error == 0x80410b02u && ADH_AT(4).error == 0x80410b02u &&
+                   adh_audit_peer_list_is(want, 1), msg);
+    }
+    s_adh_shim.hold_lobby = 0;
     expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u && net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u,
            "adhoc audit u02 scan: cleanup");
     s_u02_scan_done = 1;
@@ -16755,10 +16777,23 @@ static void d3_main_fn(CpuState *cpu) {
            adh_init(0x2000u, 0x30u, ADH_ID) == 0u &&
            adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u &&
            adh(ADH_NID_SCAN, 0u, 0u, 0u) == 0u, "d3.3: Scan starts against silent lobby");
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    static char timeout_log[4096];
+    timeout_log[0] = '\0';
+    for (int w = 0; w < 20; w++) d3_step(cpu); /* the login reaches the server in real time */
+    const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
     for (int w = 0; w < 120 && s_adh_events == 0u; w++) {
         cpu->r[4] = 50000u; /* 120 * 50ms = 6.0s virtual time > 5.0s adhocDefaultTimeout */
         (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
     }
+    if (capturing) {
+        hle_data_stderr_capture_end(capture, saved_fd, timeout_log, sizeof(timeout_log));
+        fprintf(stderr, "%s", timeout_log);
+    }
+    expect(strstr(timeout_log, "HLE: online ad hoc scan given up: the server did not answer within 5000 ms; "
+                               "the game gets TIMEOUT and can ask again") != NULL,
+           "d3.3: the log names the request and that the server was silent");
     snprintf(msg, sizeof(msg),
              "d3.3: silent lobby times out Scan with ERROR/TIMEOUT (events=%u ev=%d err=0x%08x state=%u)",
              s_adh_events, s_adh_events ? ADH_AT(0).event : -1,
