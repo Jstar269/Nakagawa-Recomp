@@ -1875,6 +1875,7 @@
     "tools/nk_core/launcher.py",
     "tools/nk_core/library.py",
     "tools/nk_core/package_cache.py",
+    "tools/nk_core/plain_names.py",
     "tools/nk_core/prep_engine.py",
     "tools/nk_core/prereq_fetcher.py",
     "tools/nk_core/report_bundle.py",
