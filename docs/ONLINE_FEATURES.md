@@ -551,7 +551,7 @@ client already speaks, so the same client serves Local play and Online play.
   Every byte from a socket is hostile: a state machine per connection, bounded packet sizes, peers (16 players),
   connections, queued bytes and rates, handshake, idle and slow-reader timeouts, and no path from a packet to a
   file, a host call, guest memory or an outbound connection.
-- **One play mode and one build in a room** ([#4952](https://github.com/Jstar269/nakagawa-recomp/issues/4952)).
+- **One 60 FPS game logic setting and one build in a room** ([#4952](https://github.com/Jstar269/nakagawa-recomp/issues/4952)).
   A game's login to the host carries a 13-byte room tag in the unused end of the nickname field
   (`src/core/nk_adhoc_relay.h`): whether 60 FPS game logic runs, and 8 bytes of a SHA-256 of the package's
   recorded build identity (`SR_LOCAL_PLAY_BUILD`: which Nakagawa source built it, not which device). The host

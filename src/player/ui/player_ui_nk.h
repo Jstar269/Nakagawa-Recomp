@@ -1446,8 +1446,10 @@ typedef struct {
     const char *render_notice_heading;
     const char *render_notice_text;
     /* Local play (#4085): while this title's running game hosts the room, the sentence that
-       says so and names the address the others join; NULL otherwise. */
+       says so and names the address the others join, or, blocked, what keeps them out (#5103);
+       NULL otherwise. */
     const char *local_play_line;
+    bool local_play_line_blocked;
     /* The font note (player_app_font_note): in Authentic, the sentence that the game's text uses
        stand-in fonts, with Get fonts from my PSP and Hide; NULL hides it. */
     const char *font_note_text;

@@ -854,8 +854,11 @@ static void test_room_refuses_other_mode_and_build(void) {
     SPIN_UNTIL(&r, stats(&r).groups == 0u, 2000u);
     a = join_answer(&r, t[2], &ev[2]);
     CHECK(a && a->refused == NK_ROOM_MATCH, "the refused player may make the room itself");
+    /* The newest member has no tag now, so the check is against every member, not the newest. */
+    a = join_answer(&r, t[0], &ev[0]);
+    CHECK(a && a->refused == NK_ROOM_MATCH, "a client with no tag joins it");
     a = join_answer(&r, t[1], &ev[1]);
-    CHECK(a && a->refused == NK_ROOM_OTHER_MODE, "which then refuses the stock game");
+    CHECK(a && a->refused == NK_ROOM_OTHER_MODE, "which still refuses the stock game");
     rig_stop(&r);
 }
 

@@ -6451,6 +6451,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 if (player_app_local_play_blocked_text(app) != NULL) {
                     snprintf(player->title_local_play_line, sizeof(player->title_local_play_line),
                              "%s", player_app_local_play_blocked_text(app));
+                    model.local_play_line_blocked = true;
                 }
                 model.local_play_line = player->title_local_play_line;
             }

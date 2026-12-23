@@ -6687,11 +6687,16 @@ class AndroidPermissionTests(unittest.TestCase):
         # So does Online play with a server on the home network, on its row and its page.
         settings = ui.split("static PlayerUiAction player_ui_render_settings(", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("model.online_play_blocked = player_app_online_play_blocked_text(app);", settings)
+        self.assertRegex(settings, r"if \(model\.online_play_blocked != NULL\) \{\s+snprintf\("
+                                   r"player->settings_online_play_status,\s+sizeof\(player->"
+                                   r"settings_online_play_status\), \"%s\", model\.online_play_blocked\);")
         self.assertIn("NK_UI_EN_SETTINGS_ONLINE_PLAY_NETWORK_REFUSED", text)
         # A game that hosts a room doesn't invite the others while they can't reach it.
         hosting = ui.split("NK_UI_STR(TITLE_LOCAL_PLAY_HOSTING_FORMAT), shown);", 1)[1]
-        self.assertIn("if (player_app_local_play_blocked_text(app) != NULL) {",
-                      hosting.split("model.local_play_line =", 1)[0])
+        refused = hosting.split("model.local_play_line =", 1)[0]
+        self.assertIn("if (player_app_local_play_blocked_text(app) != NULL) {", refused)
+        self.assertRegex(refused, r"\"%s\", player_app_local_play_blocked_text\(app\)\);\s+"
+                                  r"model\.local_play_line_blocked = true;")
 
     def test_the_native_and_java_names_agree(self) -> None:
         host = (ROOT / "src/player/player_host.c").read_text(encoding="utf-8")

@@ -1335,7 +1335,9 @@ permission is not asked again.
 **An Online play server on the home network** is blocked the same way, so Online play's **TURN ON** asks too when the
 server's text shows it is there (`player_app_uses_local_network`): a private, link-local or carrier-grade NAT IPv4
 address, a name that ends in `.local`, or a name without a dot. Any other name that your own router points at a
-home-network address isn't recognized, because the launcher looks up no name: use the address instead.
+home-network address isn't recognized, because the launcher looks up no name: use the address instead. A server
+behind a VPN can have such an address too. Android doesn't block that connection, but the text can't show it, so the
+launcher asks there as well and says only that Online play *may* not reach the server.
 
 Nothing else uses the network on Android: the update check, news, cover art and the cheat database have no HTTPS client
 there yet. The update check's install permission (`REQUEST_INSTALL_PACKAGES`, asked for only when the player presses

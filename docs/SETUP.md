@@ -2243,8 +2243,8 @@ traffic. Only the ID of the game you start, the console nickname (your **Nicknam
 the one a game saved in its place, as a PSP game can), the random console ID (a MAC address
 Nakagawa made, never the PC's), the name of the ad hoc group (room) the game makes or joins, and
 the game's PDP/PTP packets are sent (`ONLINE_FEATURES.md` details the exact protocol). Anyone on that
-server with the same game and room name can join the room, whatever their version or play mode, as
-the card says. No game files, saves, guest memory, host paths, or PC identifiers are sent. **New console ID** replaces
+server with the same game and room name can join the room, whatever their version or 60 FPS game
+logic setting, as the card says. No game files, saves, guest memory, host paths, or PC identifiers are sent. **New console ID** replaces
 that random ID. The advanced **Port offset** (default `10000`, the value PPSSPP uses) shifts the
 game's ports on the relay; players who want to play together need the same value. Turning Online
 play off ends every connection of a running game within a moment (the lobby and each of the
