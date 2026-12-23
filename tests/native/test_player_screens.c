@@ -505,7 +505,7 @@ static bool g_online_play_list_downloadable = true;
 /* What the card's server reads as, where a case names its own (the player's model reads it
    with nk_adhoc_relay_parse_server, unit-tested in test_nk_adhoc_relay.c). */
 static const char *g_online_play_card_host = NULL;
-/* Why the shipped copy is shown, where a case names it, or NULL for a server that did not answer. */
+/* Why the shipped copy is shown, where a case names it, or NULL for a list that could not be downloaded. */
 static const char *g_online_play_list_why = NULL;
 /* RetroAchievements' sign-in form (#1316): empty instead of filled in. */
 static bool g_ra_form_empty = false;
@@ -909,7 +909,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         settings.online_play_list_status =
             g_online_play_list_shipped
                 ? (g_online_play_list_why ? g_online_play_list_why
-                                          : "Live list unavailable: the list server did not answer.")
+                                          : "Live list unavailable: the list couldn't be downloaded.")
                                        : "Downloaded now from the list's host.";
         settings.online_play_list_live = !g_online_play_list_shipped;
         settings.online_play_list_downloadable = g_online_play_list_downloadable;
