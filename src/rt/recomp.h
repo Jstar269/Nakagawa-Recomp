@@ -3187,6 +3187,7 @@ uint64_t sched_host_work_finish(SrHostWork *work);    /* after done: releases th
 void     sched_host_work_abandon(SrHostWork *work);   /* the waiting thread ended */
 void     sched_wait_vblank_start(void);             /* sceDisplayWaitVblankStart: always block to the next vblank start edge */
 int      sched_wait_vblank(void);                   /* sceDisplayWaitVblank: 1 if already inside the vblank interval (no block), else blocks and returns 0 */
+int      sched_wait_vblank_periods(uint32_t periods, int callbacks); /* sceDisplayWaitVblankStartMulti[CB]: `periods` after the thread's last vblank wait, at least one; -1 without a current thread */
 int      sched_wait_vblank_cb(int wait_start);       /* callback-aware display wait; wait_start selects WaitVblankStart semantics */
 int      sched_block_on_timeout(uint32_t obj, uint32_t usec);  /* returns 1 if timed out */
 void     sched_wake(uint32_t obj);                  /* ready all threads blocked on obj */

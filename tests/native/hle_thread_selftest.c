@@ -76556,6 +76556,8 @@ static void test_kernel_import_sweep_display_multi(void) {
     memset(&wait, 0, sizeof(wait));
     wait.nid = NID_SCE_DISPLAY_WAIT_VBLANK_START_MULTI;
     wait.arg0 = 2u;
+    waiter->vblank_waited = 1;   /* its last VBLANK wait ended at this VCOUNT */
+    waiter->vblank_wait_vcount = sr_display_vcount();
     waiter->coro = sr_coro_create(selftest_vblank_waiter_fiber_body, &wait,
                                   (size_t)4 << 20);
     expect(waiter->coro != NULL, "sceDisplayWaitVblankStartMulti waiter coroutine is created");
@@ -76587,6 +76589,60 @@ static void test_kernel_import_sweep_display_multi(void) {
         sr_coro_destroy(waiter->coro);
         waiter->coro = NULL;
     }
+}
+
+/* sceDisplayWaitVblankStartMulti[CB](n) counts from the end of the thread's last VBLANK wait
+ * (#5654), through the production calls on a running scheduler: a thread that has not waited yet
+ * returns at the next VBLANK whatever n is, and its next call waits the full n. pspautotests
+ * tests/display/multiphase.expected ("On a new thread", and the cells that call at +0), recorded
+ * on a PSP. sched_selftest.c has the cells that work for part of a period first. */
+enum { MULTI_WAIT_ENTRY = 0x089903c0u };
+static uint32_t s_multi_wait_nid;
+static uint32_t s_multi_wait_ret, s_multi_wait_first, s_multi_wait_second;
+
+static void multi_wait_guest_fn(CpuState *cpu) {
+    uint32_t base = sr_display_vcount();
+    cpu->r[4] = 3u;
+    s_multi_wait_ret = sr_syscall(cpu, s_multi_wait_nid);
+    s_multi_wait_first = sr_display_vcount() - base;
+    base = sr_display_vcount();
+    cpu->r[4] = 3u;
+    s_multi_wait_ret |= sr_syscall(cpu, s_multi_wait_nid);
+    s_multi_wait_second = sr_display_vcount() - base;
+    cpu->r[2] = 0u;
+}
+
+static void test_display_multi_wait_counts_from_the_last_wait(void) {
+    const uint32_t dispatches = s_dispatches_since_time;
+    const uint64_t slice = s_det_slice_us;
+    for (int cb = 0; cb < 2; cb++) {
+        reset_fixture();
+        sr_hle_init();
+        sr_test_guest_fn_reset();
+        s_multi_wait_nid = cb ? NID_SCE_DISPLAY_WAIT_VBLANK_START_MULTI_CB
+                              : NID_SCE_DISPLAY_WAIT_VBLANK_START_MULTI;
+        s_multi_wait_ret = UINT32_MAX;
+        s_multi_wait_first = s_multi_wait_second = 0u;
+        s_vtime_us = 1000u;
+        s_vbl_next_us = s_vtime_us + 10000u;
+        s_det_clock = 1;       /* a boundary costs 1 us, not turbo's 10 ms */
+        s_det_slice_us = 1u;
+        s_dispatches_since_time = 0u;
+        sr_test_register_guest_fn(MULTI_WAIT_ENTRY, multi_wait_guest_fn);
+        g_worker_uid = SR_ROLE_UID_NONE;
+        memset(s_cpu, 0, sizeof(*s_cpu));
+        sched_run(MULTI_WAIT_ENTRY, 0u, 0u);
+        expect(s_multi_wait_ret == 0u && s_multi_wait_first == 1u,
+               cb ? "MultiCB(3), the first VBLANK wait of a thread, returns 0 at the next VBLANK"
+                  : "Multi(3), the first VBLANK wait of a thread, returns 0 at the next VBLANK");
+        expect(s_multi_wait_second == 3u,
+               cb ? "MultiCB(3) right after a VBLANK wait returns three VBLANKs later"
+                  : "Multi(3) right after a VBLANK wait returns three VBLANKs later");
+        s_det_clock = 0;
+    }
+    s_det_slice_us = slice;
+    s_dispatches_since_time = dispatches;
+    sr_test_guest_fn_reset();
 }
 
 static void test_issue339_callback_wait_dispatch(void) {
@@ -76717,6 +76773,8 @@ static void test_display_multi_cb_wait(void) {
     memset(&wait, 0, sizeof(wait));
     wait.nid = NID_SCE_DISPLAY_WAIT_VBLANK_START_MULTI_CB;
     wait.arg0 = 2u;
+    waiter->vblank_waited = 1;   /* its last VBLANK wait ended at this VCOUNT */
+    waiter->vblank_wait_vcount = sr_display_vcount();
     waiter->coro = sr_coro_create(selftest_vblank_waiter_fiber_body, &wait, (size_t)4 << 20);
     s_cur = (int)(waiter - s_tcb);
     uint32_t callback_uid = issue339_create_pending_callback();
@@ -84513,6 +84571,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_issue339_wait_nids_production_dispatch();
     test_hle_syscall_return_clears_link();
     test_kernel_import_sweep_display_multi();
+    test_display_multi_wait_counts_from_the_last_wait();
     test_start_thread_error_semantics();
     test_create_thread_contract();
     test_start_thread_contract();

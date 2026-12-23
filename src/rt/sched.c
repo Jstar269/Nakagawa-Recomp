@@ -273,6 +273,9 @@ typedef struct {
     void    *service_arg;
     int      service_waiting;     /* parked in sched_service_wait's delay, which a kick ends */
     int      service_kicked;      /* kicked while not waiting: the next wait returns at once */
+    int      vblank_waited;       /* a VBLANK wait of this thread has ended (vblank_wait_vcount) */
+    uint32_t vblank_wait_vcount;  /* VCOUNT when its last one ended: sceDisplayWaitVblankStartMulti
+                                   * counts its periods from there (sched_wait_vblank_periods) */
 } TCB;
 
 static TCB      s_tcb[MAXTHREADS];
@@ -1581,7 +1584,9 @@ static uint32_t sr_rt_current_uid(void) {
  * waited exactly the remainder of the period in progress, and advanced VCOUNT by
  * exactly 1 -- never 0, and never 2 even when two whole edges had been missed.
  * A late caller is not owed the edges it slept through. So there is no such
- * latch, and no TCB field to back one.
+ * latch. (sceDisplayWaitVblankStartMulti does remember where the thread's last
+ * VBLANK wait ended; that never lets it return without blocking either. See
+ * sched_wait_vblank_periods.)
  *
  * The source itself is not memoryless, though. Edges are latched at a service
  * point, so an edge that falls due during a stretch with no service point stays
@@ -1624,9 +1629,19 @@ static void sched_vblank_block(void) {
     sched_block_on(VBLANK_WAIT_OBJ);
 }
 
+/* A VBLANK wait of the running thread ends: the next multi-period wait counts from this VCOUNT.
+ * VCOUNT, not s_vbl_count: a caller already inside the VBLANK interval returns when the edge was
+ * latched, which can be before the episode is delivered. */
+static void sched_vblank_wait_ended(void) {
+    if (s_cur < 0 || s_cur >= s_ntcb) return;
+    s_tcb[s_cur].vblank_waited = 1;
+    s_tcb[s_cur].vblank_wait_vcount = sr_display_vcount();
+}
+
 /* sceDisplayWaitVblankStart: block until the NEXT vblank start edge, always. */
 void sched_wait_vblank_start(void) {
     sched_vblank_block();
+    sched_vblank_wait_ended();
 }
 
 /* sceDisplayWaitVblank: identical, except that a caller already inside the
@@ -1637,9 +1652,11 @@ int sched_wait_vblank(void) {
         /* The caller reached its display wait: its 60 FPS logic update ends here as at a wait
          * that blocks (sched_vblank_block), or late pad sampling would drop it unmeasured. */
         sr_enhancement_update_waits();
+        sched_vblank_wait_ended();
         return 1;
     }
     sched_vblank_block();
+    sched_vblank_wait_ended();
     return 0;
 }
 
@@ -1667,6 +1684,7 @@ int sched_wait_vblank_cb(int wait_start) {
             /* Met by a callback that ran across a VBLANK before any wait here: the caller's update
              * ends at this display wait all the same (sched_vblank_block ends it otherwise). */
             if (!waited) sr_enhancement_update_waits();
+            sched_vblank_wait_ended();
             return 0;
         }
 
@@ -1677,6 +1695,30 @@ int sched_wait_vblank_cb(int wait_start) {
         sched_set_current_cb_wait(0);
         if (returned_in_vblank) return 1;
     }
+}
+
+/* sceDisplayWaitVblankStartMulti[CB](periods): return at the VBLANK start `periods` after the one
+ * the thread's last VBLANK wait ended in, whatever that wait was, and after at least one VBLANK.
+ * A frame that took 1.3 periods of work is therefore still shown after 2. A thread that has not
+ * waited for a VBLANK yet returns at the next one. pspautotests tests/display/multiphase.expected
+ * (recorded on a PSP). The caller has checked the count and the wait context. Returns 0, or -1
+ * when there is no current thread. */
+int sched_wait_vblank_periods(uint32_t periods, int callbacks) {
+    if (s_cur < 0 || s_cur >= s_ntcb) return -1;
+    /* VCOUNT then counts every period that began before this call, its episode delivered or not. */
+    vtime_refresh();
+    const TCB *t = &s_tcb[s_cur];
+    const uint32_t from = t->vblank_wait_vcount;
+    const uint32_t passed = sr_display_vcount() - from;
+    uint32_t left = t->vblank_waited && passed < periods ? periods - passed : 1u;
+    const uint32_t target = sr_display_vcount() + left;
+    for (; left; left--) {
+        if (!callbacks) sched_wait_vblank_start();
+        else if (sched_wait_vblank_cb(1) < 0) return -1;
+        /* The thread can resume after more than one VBLANK, behind a stronger one. */
+        if ((int32_t)(sr_display_vcount() - target) >= 0) break;
+    }
+    return 0;
 }
 
 /* ---- virtual time ------------------------------------------------------------------------

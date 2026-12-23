@@ -260,15 +260,21 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/display/vblankmulti.expected (the Multi block: a count of 3 waits three VBLANK starts)",
+            "PSPAutotests tests/display/multiphase.expected (recorded on a PSP: the count starts at the end of the thread's last VBLANK wait, and at least one VBLANK is waited for)",
             "tests/native/hle_thread_selftest.c:test_wc_display_multi_count_signed",
+            "tests/native/hle_thread_selftest.c:test_display_multi_wait_counts_from_the_last_wait",
+            "tests/native/sched_selftest.c:test_multi_vblank_wait_counts_from_the_last_wait",
         ],
-        "limitation": "waits the requested positive count of scheduler VBLANK periods; a count of 0 or below as a signed int answers 0x800001FE, a rule taken from the waits matrix and not from a recorded cell; hardware timing is not measured (#341)",
+        "limitation": "waits the requested positive count of scheduler VBLANK periods, counted from the end of the thread's last VBLANK wait, and at least one; a count of 0 or below as a signed int answers 0x800001FE, a rule taken from the waits matrix and not from a recorded cell; hardware timing is not measured (#341)",
     },
     "h_DisplayWaitVblankStartMultiCB": {
         "status": "partial",
-        "limitation": "the requested positive count of scheduler VBLANK periods, servicing the caller's callbacks in each; the zero-count and wait-context refusals follow the non-CB form; hardware timing is not measured",
+        "limitation": "the requested positive count of scheduler VBLANK periods, counted as the non-CB form does, servicing the caller's callbacks in each; the zero-count and wait-context refusals follow the non-CB form; hardware timing is not measured",
         "evidence": [
+            "PSPAutotests tests/display/multiphase.expected (the MultiCB block, as the Multi block)",
             "tests/native/hle_thread_selftest.c:test_display_multi_cb_wait",
+            "tests/native/hle_thread_selftest.c:test_display_multi_wait_counts_from_the_last_wait",
+            "tests/native/sched_selftest.c:test_multi_vblank_wait_counts_from_the_last_wait",
         ],
     },
     # sceDisplayGetFramePerSec: writes the measured 60000/1001 float refresh

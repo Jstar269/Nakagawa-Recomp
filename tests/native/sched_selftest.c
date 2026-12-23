@@ -5640,6 +5640,126 @@ static void test_display_wait_late_owes_no_edges(void) {
     }
 }
 
+/* Which VBLANK sceDisplayWaitVblankStartMulti[CB](n) returns at (#5654): the n periods count from
+ * the end of the thread's last VBLANK wait, whichever call that was, and at least one VBLANK is
+ * waited for. The cells are pspautotests tests/display/multiphase.expected, recorded on a PSP.
+ * A guest thread runs them on the paced clock: a wait, work for a time without a service point,
+ * then the call, with VCOUNT read before and after it.
+ *
+ * MUTANT: count n from the call -- the 1.3, 2.3 and 10.3 period cells return late.
+ * MUTANT: no sched_vblank_wait_ended() in sched_wait_vblank's fast return -- the cell after a
+ *   wait inside the VBLANK returns too early.
+ * MUTANT: drop the early end of the loop in sched_wait_vblank_periods -- the caller that resumes
+ *   late waits for one VBLANK more. */
+enum { MW_ENTRY = 0x09320000u, MW_STRONG_ENTRY = 0x09320100u, MW_PERIOD_US = 16683 };
+static const struct {
+    const char *what;
+    uint32_t work_us, n, called, returned;
+} k_multi_wait[] = {
+    { "0.3 periods of work, n=2", 5000u, 2u, 0u, 2u },
+    { "1.3 periods of work, n=1", 21700u, 1u, 1u, 2u },
+    { "1.3 periods of work, n=2", 21700u, 2u, 1u, 2u },
+    { "1.3 periods of work, n=3", 21700u, 3u, 1u, 3u },
+    { "2.3 periods of work, n=2", 38400u, 2u, 2u, 3u },
+    { "2.3 periods of work, n=3", 38400u, 3u, 2u, 3u },
+    { "called just before a VBLANK, n=2", MW_PERIOD_US - 120u, 2u, 0u, 2u },
+    { "called just before a VBLANK, n=3", MW_PERIOD_US - 120u, 3u, 0u, 3u },
+    { "10.3 periods of work, n=3", 10u * MW_PERIOD_US + 5000u, 3u, 10u, 11u },
+};
+static unsigned g_mw_cells;
+static int g_mw_done;
+
+static uint32_t mw_vcount(void) {
+    sched_vtime_refresh();
+    return sr_display_vcount();
+}
+
+static void mw_work(uint32_t us) { g_test_host_ns += (uint64_t)us * 1000u; }
+
+static void mw_cell(const char *what, int cb, uint32_t base, uint32_t n, uint32_t want_called,
+                    uint32_t want_returned) {
+    char buf[200];
+    const uint32_t called = mw_vcount() - base;
+    const int ret = sched_wait_vblank_periods(n, cb);
+    const uint32_t returned = mw_vcount() - base;
+    snprintf(buf, sizeof buf, "multi VBLANK wait%s, %s: called at +%u, returned %d at +%u (PSP: +%u, 0 at +%u)",
+             cb ? " (CB)" : "", what, (unsigned)called, ret, (unsigned)returned, (unsigned)want_called,
+             (unsigned)want_returned);
+    expect(ret == 0 && called == want_called && returned == want_returned, buf);
+    g_mw_cells++;
+}
+
+static void multi_wait_body(CpuState *s) {
+    (void)s;
+    if (s_tcb[s_cur].entry == MW_STRONG_ENTRY) {
+        /* Wakes with the caller at its first VBLANK, and keeps the CPU past the second. */
+        sched_wait_vblank_start();
+        mw_work(MW_PERIOD_US + 5000u);
+        return;
+    }
+    uint32_t base = mw_vcount();
+    mw_work(5000u);
+    mw_cell("the first wait of a thread, n=3", 0, base, 3u, 0u, 1u);
+    base = mw_vcount();
+    mw_work(21700u);
+    mw_cell("its second wait, n=3", 0, base, 3u, 1u, 3u);
+
+    for (int cb = 0; cb < 2; cb++)
+        for (size_t i = 0; i < sizeof(k_multi_wait) / sizeof(k_multi_wait[0]); i++) {
+            sched_wait_vblank_start();
+            base = mw_vcount();
+            mw_work(k_multi_wait[i].work_us);
+            mw_cell(k_multi_wait[i].what, cb, base, k_multi_wait[i].n, k_multi_wait[i].called,
+                    k_multi_wait[i].returned);
+        }
+
+    /* sceDisplayWaitVblank sets the starting point too: when it waits, and when it returns 1 at
+     * once inside the VBLANK, here two periods after the last wait that blocked. */
+    sched_wait_vblank_start();
+    mw_work(2000u);
+    expect(sched_wait_vblank() == 0, "multi VBLANK wait: sceDisplayWaitVblank outside the VBLANK waits");
+    base = mw_vcount();
+    mw_work(21700u);
+    mw_cell("after a sceDisplayWaitVblank that waited, n=3", 0, base, 3u, 1u, 3u);
+    sched_wait_vblank_start();
+    base = mw_vcount();
+    mw_work(2u * MW_PERIOD_US + 200u);
+    expect(mw_vcount() - base == 2u && sched_wait_vblank() == 1,
+           "multi VBLANK wait: sceDisplayWaitVblank inside the VBLANK returns 1 at once");
+    mw_work(21500u);
+    mw_cell("after a sceDisplayWaitVblank inside the VBLANK, n=3", 0, base, 3u, 3u, 5u);
+
+    /* Not a PSP cell: a stronger thread keeps the caller off the CPU past its last VBLANK. The
+     * wait is over then, and the caller does not wait for one VBLANK more. */
+    sched_wait_vblank_start();
+    base = mw_vcount();
+    uint32_t strong = sched_create_thread(MW_STRONG_ENTRY, 16, 0);
+    expect(sched_start_thread(strong, 0u, 0u) == 0u, "multi VBLANK wait: the stronger thread is started");
+    sched_yield_current_behind_peers();   /* it runs first and parks in its own wait */
+    mw_cell("resumed 0.3 periods after its last VBLANK, n=2", 0, base, 2u, 0u, 2u);
+    g_mw_done = 1;
+}
+
+static int multi_wait_stop(void) { return g_mw_done; }
+
+static void test_multi_vblank_wait_counts_from_the_last_wait(void) {
+    reset_sched();
+    begin_clock_fixture(1, 0u);
+    g_mw_cells = 0u;
+    g_mw_done = 0;
+    g_test_body = multi_wait_body;
+    sr_sched_stop_requested = multi_wait_stop;
+    sched_run(MW_ENTRY, 0u, 0u);
+    sr_sched_stop_requested = NULL;
+    s_host_ns_fn = NULL;
+    expect(g_mw_cells == 2u * sizeof(k_multi_wait) / sizeof(k_multi_wait[0]) + 5u,
+           "multi VBLANK wait: every cell ran");
+    reset_sched();
+    s_cur = -1;
+    expect(sched_wait_vblank_periods(2u, 0) < 0 && sched_wait_vblank_periods(2u, 1) < 0,
+           "multi VBLANK wait: no current thread, no completed wait");
+}
+
 /* Live display observations latch elapsed edges without delivering their handlers.
  * GetVcount uses sched_vtime_refresh() directly; IsVblank uses the same refresh
  * before comparing the scheduled edge with the measured 729-us window. */
@@ -9081,6 +9201,7 @@ int main(int argc, char **argv) {
     test_display_wait_nid_split();
     test_display_cb_wait_met_by_a_callback_ends_the_update();
     test_display_wait_late_owes_no_edges();
+    test_multi_vblank_wait_counts_from_the_last_wait();
     test_display_vcount_observation_latches_due_edge();
     test_ace_readout_display_service(READOUT_STALE_IDLE);
     test_ace_readout_display_service(READOUT_HELD_SERVICE);

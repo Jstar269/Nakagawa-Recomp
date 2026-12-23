@@ -1246,9 +1246,9 @@ int sr_enhancement_wait_skip(CpuState *s, const char *site, uint32_t pc) {
     return display_wait_skipped(s);
 }
 
-/* The public multi-wait contract blocks through the requested number of
- * vertical periods, then returns at the following VBLANK start. The CB form
- * also services the caller's callbacks in each period. */
+/* The multi-period wait: the requested number of VBLANK periods, counted from the end of the
+ * thread's last VBLANK wait (sched_wait_vblank_periods). The CB form also services the caller's
+ * callbacks in each period. */
 static uint32_t display_wait_vblank_start_periods(uint32_t periods, int callbacks) {
     if ((int32_t)periods <= 0) {
         /* The waits-matrix transcription records INVALID_VALUE (0x800001fe)
@@ -1258,11 +1258,7 @@ static uint32_t display_wait_vblank_start_periods(uint32_t periods, int callback
     }
     if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
     if (sched_current_uid() == 0u) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
-    for (uint32_t period = 0; period < periods; period++) {
-        if (!callbacks) sched_wait_vblank_start();
-        else if (sched_wait_vblank_cb(1) < 0) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
-    }
-    return 0;
+    return sched_wait_vblank_periods(periods, callbacks) < 0 ? SCE_KERNEL_ERROR_CAN_NOT_WAIT : 0u;
 }
 
 static uint32_t h_DisplayWaitVblankStartMulti(CpuState *s) {
