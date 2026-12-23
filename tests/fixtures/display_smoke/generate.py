@@ -53,7 +53,6 @@ import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
-from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -65,6 +64,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import NamedTuple
 import zlib
 
 
@@ -472,9 +472,9 @@ def build_data_segment() -> bytes:
     return bytes(data)
 
 
-@dataclass(frozen=True)
-class _PrxSection:
-    """One section of a guest's data segment: its name, type, flags and extent."""
+class _PrxSection(NamedTuple):
+    """One section of a guest's data segment: its name, type, flags and extent. Not a dataclass: the
+    loaders of this file do not put it in sys.modules, which one needs before Python 3.15."""
 
     name: str
     kind: int

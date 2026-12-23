@@ -326,6 +326,12 @@ class TestProductionSmoke(unittest.TestCase):
              generator.STUB_GET: (generator.LIBRARY, generator.NID_GET)},
         )
 
+    def test_the_display_generator_defines_no_dataclass(self):
+        # This module, test_player_package_route and picture_gate load the generator by path and do not
+        # register it in sys.modules. A dataclass there ends the import before Python 3.15.
+        self.assertNotIn(display_generator.__name__, sys.modules)
+        self.assertNotRegex(DISPLAY_GENERATOR_PATH.read_text(encoding="utf-8"), r"(?m)^\s*@(dataclasses\.)?dataclass")
+
     def test_the_direct_state_guest_declares_the_imports_it_has(self):
         prx, psp_header, settings = display_generator.build_direct_prx()
         with tempfile.TemporaryDirectory(prefix="display-smoke-direct-fixture-") as temp_dir:
