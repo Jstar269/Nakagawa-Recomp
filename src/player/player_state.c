@@ -6812,6 +6812,11 @@ const char *player_data_dir_unavailable_text(NkHostKind host) {
     }
 }
 
+bool player_update_release_refused(const PlayerUpdateState *update) {
+    return update->refused_tag[0] != '\0' &&
+           strcmp(update->refused_tag, update->check.newest.tag) == 0;
+}
+
 void player_app_set_folder_open_error(PlayerApp *app, const char *path, const char *reason) {
     char message[512];
     PlayerView back;

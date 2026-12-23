@@ -646,8 +646,15 @@ typedef struct {
     char zip_path[NK_MAX_PATH];
     NkUpdateArchiveIdentity archive_identity;
     char install_dir[NK_MAX_PATH];
+    /* The release whose files were refused (nk_update_error_distrusts_release), by its tag,
+       until a download of it passes the check or the player closes. Never saved. */
+    char refused_tag[sizeof(((NkUpdateRelease *)0)->tag)];
     NkUpdateError error;
 } PlayerUpdateState;
+
+/* Whether the release the Updates page shows is the refused one: the page then offers no
+   release page and no address, while Download and Check again stay. */
+bool player_update_release_refused(const PlayerUpdateState *update);
 
 /* Settings > Problem report (#1849): `python tools/nk_cli.py report` writes a redacted
    bundle on this PC. The page lists what it would contain, then writes it on a click.
