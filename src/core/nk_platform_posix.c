@@ -125,6 +125,10 @@ int nk_rename_noreplace_utf8(const char *from, const char *to) {
     return -1;
 }
 
+int nk_rename_wait_utf8(const char *from, const char *to) {
+    return nk_rename_noreplace_utf8(from, to);
+}
+
 bool nk_platform_file_exists(const char *path) {
     if (!path || !*path) return false;
     struct stat st;

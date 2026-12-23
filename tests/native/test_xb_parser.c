@@ -3322,6 +3322,37 @@ static void test_title_staging_reuses_past_a_stuck_leftover(void) {
     printf("[XB_TEST] A stuck leftover does not block a matching staged tree PASSED\n");
 }
 
+#if defined(_WIN32) || defined(_WIN64)
+static DWORD WINAPI stage_let_go(void *handle) {
+    Sleep(400);
+    return CloseHandle((HANDLE)handle) ? 0u : 1u;
+}
+
+/* #5571: a scanner holds a file of the old tree for a moment while the new one is finished. */
+static void test_player_stage_title_waits_for_a_held_file(void) {
+    TitleStageFixture fixture;
+    PlayerStageSummary summary;
+    PlayerStageTitleOutcome outcome;
+    char prepared_root[NK_MAX_PATH], message[1024], path[NATIVE_TEST_PATH_MAX];
+    title_stage_fixture(&fixture, "TEST90019");
+    assert(run_title_stage(&fixture.request, NULL, &summary, &outcome, prepared_root,
+                           sizeof(prepared_root), message, sizeof(message)) == NK_OK);
+    fixture.request.disc_version = "1.02";
+    title_join(path, sizeof(path), fixture.paths.final_root, "EBOOT.BIN");
+    HANDLE holder = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL, NULL);
+    assert(holder != INVALID_HANDLE_VALUE);
+    HANDLE thread = CreateThread(NULL, 0, stage_let_go, holder, 0, NULL);
+    assert(thread != NULL);
+    NkResult result = run_title_stage(&fixture.request, NULL, &summary, &outcome, prepared_root,
+                                      sizeof(prepared_root), message, sizeof(message));
+    assert(WaitForSingleObject(thread, INFINITE) == WAIT_OBJECT_0 && CloseHandle(thread));
+    if (result != NK_OK) fprintf(stderr, "[XB_TEST] held file: %s\n", message);
+    assert(result == NK_OK && outcome == PLAYER_STAGE_TITLE_STAGED);
+    printf("[XB_TEST] A file held for a moment does not discard the copied files PASSED\n");
+}
+#endif
+
 /* Replacing a tree takes two renames. An interruption between them leaves no
  * games/<disc>: the previous tree in .retired and, when the new one was
  * complete, the new tree with its staging record in .staging. The next staging
@@ -3591,6 +3622,9 @@ int main(void) {
     test_title_staging_names_a_long_data_folder();
     test_title_staging_skips_a_broken_support_prx();
     test_title_staging_reuses_past_a_stuck_leftover();
+#if defined(_WIN32) || defined(_WIN64)
+    test_player_stage_title_waits_for_a_held_file();
+#endif
     test_title_staging_recovers_an_interrupted_promotion();
 #if defined(_WIN32) || defined(_WIN64)
     test_title_staging_refuses_device_paths();

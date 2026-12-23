@@ -62,6 +62,12 @@ int nk_rename_utf8(const char *from, const char *to);
  * work on Win32 and where Linux's RENAME_NOREPLACE is available. */
 int nk_rename_noreplace_utf8(const char *from, const char *to);
 
+/* The same move for a finished folder. On Windows a folder cannot be moved while any program has
+ * a file in it open, as a virus scanner has for a moment after it was written, so the move is
+ * tried again for up to three seconds (#5571). Not for the UI thread. Elsewhere an open file
+ * blocks no move, and it is tried once. */
+int nk_rename_wait_utf8(const char *from, const char *to);
+
 /* Filesystem and path utilities (all paths in UTF-8) */
 char nk_platform_path_separator(void);
 /* The separator between entries of a PATH-style list: ';' on Windows, ':' elsewhere. */
