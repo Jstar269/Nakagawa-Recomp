@@ -5211,6 +5211,57 @@ static void memstick_start_journal_probe(const char *saves, const char *phase, i
     assert(code == expected);
 }
 
+static void memstick_set_read_only(const char *path, bool on) {
+#ifdef _WIN32
+    wchar_t wide[NK_MAX_PATH];
+    assert(MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, NK_MAX_PATH) > 0);
+    assert(SetFileAttributesW(wide, on ? FILE_ATTRIBUTE_READONLY : FILE_ATTRIBUTE_NORMAL));
+#else
+    assert(chmod(path, on ? 0444 : 0644) == 0);
+#endif
+}
+
+/* #2744: a save can hold a read-only file, such as one copied from a disc or an old backup. It
+   moves like any other, the original stays as it was, and the game can write its own copy. */
+static void test_memstick_moves_a_read_only_file(const char *base) {
+    puts("[LAUNCH_TEST] First move with a read-only file in an old save");
+    char saves[NK_MAX_PATH], path[NK_MAX_PATH], source[NK_MAX_PATH], error[512];
+    memstick_fixture_path(saves, base, "memstick-read-only");
+    memstick_fixture_path(path, saves, "TEST02744/PSP/SAVEDATA/TEST02744A");
+    assert(nk_platform_mkdir_p(path));
+    memstick_fixture_path(source, path, "DATA.BIN");
+    write_file_utf8(source, "read-only save");
+    memstick_set_read_only(source, true);
+
+    NkMemstickPaths paths;
+    assert(nk_memstick_layout_paths(saves, &paths));
+    NkFileLock lock;
+    assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+    NkMemstickSavePlan plan;
+    assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+    NkMemstickSharedResult result = nk_memstick_prepare_shared(saves, &plan, "test", error, sizeof(error));
+    nk_memstick_save_plan_free(&plan);
+    if (result != NK_MEMSTICK_SHARED_READY) fprintf(stderr, "read-only move: %d %s\n", (int)result, error);
+    assert(result == NK_MEMSTICK_SHARED_READY);
+    nk_platform_file_lock_release(&lock);
+
+    assert_file_text(source, "read-only save");
+    FILE *file = nk_fopen_utf8(source, "r+b");
+#ifdef _WIN32
+    assert(file == NULL);
+#else
+    assert(file == NULL || geteuid() == 0); /* root writes read-only files too */
+#endif
+    if (file) fclose(file);
+
+    memstick_fixture_path(path, paths.stick, "PSP/SAVEDATA/TEST02744A/DATA.BIN");
+    assert_file_text(path, "read-only save");
+    file = nk_fopen_utf8(path, "r+b");
+    assert(file && fputs("changed", file) >= 0 && fclose(file) == 0);
+    assert_file_text(path, "changedly save");
+    memstick_set_read_only(source, false);
+}
+
 static void test_memstick_loose_occupant_blocks_resume(const char *base) {
     puts("[LAUNCH_TEST] Unfinished loose-file copy refuses a differing staged occupant");
     const char *legacy_bytes = "NK-G2-LEGACY-PAYLOAD";
@@ -8712,6 +8763,7 @@ int main(int argc, char **argv) {
     test_memstick_bring_in_damaged_journal_is_not_a_long_path(base);
     test_memstick_bring_in_checks_nested_folders(base);
     test_memstick_full_legacy(base);
+    test_memstick_moves_a_read_only_file(base);
     test_memstick_loose_occupant_blocks_resume(base);
     test_memstick_bring_in_after_full_move(base);
     test_memstick_changed_after_move(base);
