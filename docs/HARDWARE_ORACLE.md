@@ -1363,12 +1363,13 @@ One console is one data point; see §11. Nothing here closes issue #70
   The Vulkan backend runs the same cells: `src/rt/gpu_sdl3vk/ge_gpu_selftest.inc` carries the block and the
   PSP digest table byte for byte (`tools/test_psp_oracle.py` pins all three copies), and
   `gpu_coherence_selftest --case psp-raster` (also in its default pass) draws every cell through `ge.c` with the
-  GPU hooks on at render scale 1 and compares the window it reads back with the PSP's digest. On 2026-11-29 166
+  GPU hooks on at render scale 1 and compares the window it reads back with the PSP's digest. On 2026-12-23 169
   cells are drawn on the GPU and equal the PSP, the points cell among them since the GPU draws points (#3239),
   the two cells of the depth test with stencil since the GPU draws their depth-fail and stencil-fail ops as
-  stencil passes (#3282), and the seventeen logic-operation cells (`lo-*`) since `psp.frag` runs the logic
-  operations (#3285). 3 are drawn by the software fallback and equal the PSP after the readback, which proves
-  nothing about the Vulkan raster: partial pixel masks (`msk-8888`, `msk-565`, `clr-ca-msk`). 20 are drawn on the GPU and differ from the PSP by at most 2 per colour field, because
+  stencil passes (#3282), the seventeen logic-operation cells (`lo-*`) since `psp.frag` runs the logic
+  operations (#3285), and the partial pixel masks (`msk-8888`, `msk-565`, `clr-ca-msk`) since it merges their
+  kept bits (#3294). None is drawn by the software fallback.
+  20 are drawn on the GPU and differ from the PSP by at most 2 per colour field, because
   Vulkan most likely blends and combines texture and vertex colours in floating point where the PSP truncates integer
   products: `b-sa-isa`, `b-dc-sc`, `b-idc-isc`, `b-da-ida`, `b-sub-sa-fix`, `b-rsub-sa-isa`, `tf-mod-rgb`,
   `tf-mod-rgb-x2`, `tf-mod-rgba`, `tf-mod-rgba-x2`, `tf-mod-rgba-1`, `tf-dec-rgba`, `tf-dec-rgba-x2`,
@@ -1376,10 +1377,9 @@ One console is one data point; see §11. Nothing here closes issue #70
   `tfa-add-rgba`; each of their pixels must stay within 2 per field of the window `ge.c` draws alone, which
   equals the PSP's. Whether a rounding cell lands on the PSP's value depends on the driver: on an RTX 3080 all 20
   differ by 1 or 2, while lavapipe (hosted CI) draws `tf-mod-rgba-1` exactly, so the case accepts an equal
-  window for these cells and reports how many were exact. The case pins all three classes, so a cell that moves between them fails, and so does a
-  cell whose readback fails or that neither class drew. It found that a clear with a partial pixel mask was
-  drawn unmasked on the GPU (`clr-ca-msk`); such a clear now falls back to `ge.c`, as a masked draw already
-  did.
+  window for these cells and reports how many were exact. The case pins both classes, so a cell that moves between them fails, and so does a
+  cell that the software fallback drew or whose readback fails. It found that a clear with a partial pixel mask
+  was drawn unmasked on the GPU (`clr-ca-msk`), which was fixed before the shader took such masks.
 
 - **PSP-3000 single-case runs of the `ge-mip` and `ge-sync-ids` probes on commit `66940d76` (2026-10-31)**:
   system software 6.61, ARK-5.1.0 (owner); `pspver` 6.6.0. PSPLink 3.2.1, operator-declared model PSP-3000,

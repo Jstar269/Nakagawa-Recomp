@@ -198,7 +198,9 @@ typedef struct GeGpuCpuProfileStats {
 /* Why a primitive left the Vulkan batch model for ge.c's software rasterizer. psp.frag runs the
  * color test; COLOR_TEST names only the color-test draws whose colour psp.frag cannot reproduce exactly
  * (ge_gpu.c color_test_colour_inexact), and the exact ones ge.c draws after them in the same
- * colour buffer (color_test_soft); GEGPU_CTEST_* below splits it by cause. */
+ * colour buffer (color_test_soft); GEGPU_CTEST_* below splits it by cause. No state gives WRITE_MASK
+ * since psp.frag merges partial write masks (#3294); it keeps its place for the perf columns and the
+ * event names. */
 enum {
     GEGPU_FALLBACK_STENCIL, GEGPU_FALLBACK_COLOR_TEST, GEGPU_FALLBACK_LOGIC_OP,
     GEGPU_FALLBACK_WRITE_MASK, GEGPU_FALLBACK_RAM_FB, GEGPU_FALLBACK_WIDE_STRIDE,

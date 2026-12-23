@@ -92,8 +92,8 @@
  *    store 0, with no snapshot; a blended colour is then the fixed-function blend's, within
  *    blend-parity-ff's bound of ge.c, as for a draw without the stencil test.
  *  - Write masks: a channel whose native bits are all masked or all written maps to the
- *    colour write mask; any other mask (and in clear mode an alpha mask that is not) falls
- *    back to ge.c (gpu_state_unsupported_reason).
+ *    colour write mask. Any other mask (and in clear mode an alpha mask that is not) is merged
+ *    per bit in psp.frag from the destination it reads (BL_WMASK, #3294).
  *  - Lines: a line runs ge.c draw_line_vtx's DDA here and draws its pixels as one-pixel
  *    quads (hook_line), a textured one at the texel each pixel samples in ge.c. A point is a
  *    one-pixel quad with ge.c's values (hook_point). Lines whose filter pick is linear,
@@ -3001,6 +3001,13 @@ static int ge_logic_active(const GeState *g) {
 #endif
 }
 
+/* A write mask that keeps some bits of a channel and writes others (#3294): the colour write mask
+ * is per channel, so psp.frag merges the kept bits from the destination (bl[0] BL_WMASK), as the
+ * last step of the pixel. bl[1] bits 8-31 carry the RGB mask on the framebuffer's native lattice, above the
+ * render scale; a clear's alpha mask rides in bl[3] bits 24-31. */
+#define BL_WMASK (1u << 29)
+#define BL_WMASK_RGB_SHIFT 8
+
 /* Does logic operation `op` read the destination? CLEAR (0), COPY_INVERTED (12) and SET (15)
  * store a value of the source colour alone. */
 static int logic_op_reads_dst(uint32_t op) {
@@ -3020,7 +3027,8 @@ static int batch_logic_reads_dst(const Batch *b) {
 }
 
 static int batch_reads_dst(const Batch *b) {
-    return (((uint32_t)b->pc.cfg[0] >> 8) & (F_SHBLEND | F_STENCIL)) != 0 || batch_logic_reads_dst(b);
+    return (((uint32_t)b->pc.cfg[0] >> 8) & (F_SHBLEND | F_STENCIL)) != 0 || batch_logic_reads_dst(b) ||
+           ((uint32_t)b->pc.bl[0] & BL_WMASK) != 0u;
 }
 
 /* Which destination-reading batches keep their op on the snapshot path (#2109). A batch that
@@ -4745,7 +4753,8 @@ static VkDescriptorSet twin_dset(const Batch *b) {
 /* The twin pass's push constants for batch `b`: the authentic ones with the picture options. */
 static void twin_pc(const Batch *b, PushPC *out) {
     *out = b->pc;
-    out->bl[1] = (int32_t)s_tscale;        /* guest-pixel dither keying at the twin's scale */
+    /* guest-pixel dither keying at the twin's scale; the bits above it are the write mask */
+    out->bl[1] = (int32_t)(((uint32_t)b->pc.bl[1] & ~0xFFu) | (uint32_t)s_tscale);
     if (s_twin_color) {
         uint32_t cfg = (uint32_t)out->cfg[0];
         cfg &= ~((uint32_t)F_DITHER << 8);
@@ -8497,6 +8506,34 @@ static DepthEnt *depth_containing(uint32_t a) {
 
 static int hook_vram_read(uint32_t addr, uint32_t bytes);
 
+/* The GE write mask (PMSKC, PMSKA) in the framebuffer format's native bits, each channel expanded
+ * back to eight by bit replication (ge.c fb_write_mask_native): 0 writes the whole channel, 0xFF
+ * keeps it, anything else is partial. Mask bits below the stored ones never count: 0x070307 on a
+ * 5650 target masks nothing. A 5650 pixel has no alpha bits, so its alpha is never masked. */
+typedef struct { uint32_t c[4]; } NativeMask;   /* R, G, B, A */
+static NativeMask native_write_mask(const GeState *g) {
+    static const uint8_t bits[4][4] = { { 5, 6, 5, 0 }, { 5, 5, 5, 1 }, { 4, 4, 4, 4 }, { 8, 8, 8, 8 } };
+    const uint32_t mask = (g->mask_rgb & 0x00FFFFFFu) | (((uint32_t)g->mask_alpha & 0xFFu) << 24);
+    NativeMask m;
+    for (int i = 0; i < 4; i++) {
+        const uint32_t n = bits[g->fbfmt & 3u][i];
+        uint32_t v = n ? ((mask >> (8 * i)) & 0xFFu) >> (8u - n) << (8u - n) : 0u;
+        for (uint32_t have = n; n && have < 8u; have *= 2u) v |= v >> have;
+        m.c[i] = v;
+    }
+    return m;
+}
+
+/* Does the state need psp.frag's write mask merge (BL_WMASK)? It does when a channel it writes has a
+ * partial mask: colour outside clear mode, and in clear mode the planes the clear writes. A draw's
+ * alpha is the stencil, which the shader stores under its own mask. */
+static int write_mask_partial(const GeState *g, const NativeMask *m) {
+    const int color = !g->clear || (g->clear_mode & 0x100u), alpha = g->clear && (g->clear_mode & 0x200u);
+    for (int i = 0; i < 4; i++)
+        if ((i < 3 ? color : alpha) && m->c[i] != 0u && m->c[i] != 0xFFu) return 1;
+    return 0;
+}
+
 /* Build pipeline key + push constants for the current GE state. Always succeeds. */
 /* ---- palettes of render targets read as CLUT32 (#3216) -----------------------------------
  * A title may draw into an 8888 target and then sample it as a CLUT32 texture: each texel's four
@@ -8589,16 +8626,17 @@ static void build_state(int persp, int sprite, Batch *b) {
     if (sx1 > sx2 || sy1 > sy2) { b->sw = 0; return; }   /* nothing drawable */
     b->sx = sx1; b->sy = sy1; b->sw = sx2 - sx1 + 1; b->sh = sy2 - sy1 + 1;
 
-    /* Color write mask. gpu_state_unsupported_reason sends every mask that is not all or
-     * nothing per native channel to ge.c, so here a byte >= 0x80 means the channel is masked.
+    /* Color write mask: a channel whose native bits are all masked is left out of it, and one with
+     * some of them masked is written whole, with the kept bits merged in by psp.frag (BL_WMASK).
      * Clear mode honours PMSKC/PMSKA as a draw does (ge.c clear sprites; PSP-GE-RASTER-001
      * clr-ca-msk). */
-    const uint32_t mr = g->mask_rgb & 0xFF, mg = (g->mask_rgb >> 8) & 0xFF, mb = (g->mask_rgb >> 16) & 0xFF;
-    const uint32_t ma = (uint32_t)g->mask_alpha & 0xFF;
-    const uint32_t rgb_bits = (mr >= 0x80 ? 0 : VK_COLOR_COMPONENT_R_BIT) | (mg >= 0x80 ? 0 : VK_COLOR_COMPONENT_G_BIT)
-                            | (mb >= 0x80 ? 0 : VK_COLOR_COMPONENT_B_BIT);
+    const NativeMask nm = native_write_mask(g);
+    const int wmask = write_mask_partial(g, &nm);
+    const uint32_t rgb_bits = (nm.c[0] == 0xFFu ? 0 : VK_COLOR_COMPONENT_R_BIT) |
+                              (nm.c[1] == 0xFFu ? 0 : VK_COLOR_COMPONENT_G_BIT) |
+                              (nm.c[2] == 0xFFu ? 0 : VK_COLOR_COMPONENT_B_BIT);
     if (clear) {
-        *k = pipe_clear_key(g->clear_mode, rgb_bits, ma < 0x80);
+        *k = pipe_clear_key(g->clear_mode, rgb_bits, nm.c[3] != 0xFFu);
     } else {
         /* Outside clear mode PSP alpha is the stencil plane: a draw without the stencil
          * test preserves destination alpha, and one with it stores the shader's stencil
@@ -8632,6 +8670,7 @@ static void build_state(int persp, int sprite, Batch *b) {
 #if SR_GPU_LOGIC_MUTANT != 2
                   logic ||
 #endif
+                  wmask ||
                   blend_needs_shader(sfp, dfp, eq, g->blend_fixa, g->blend_fixb);
         if (shblend) {
             if (sr_perf_enabled) sr_perf_ge_event(SR_PERF_GE_SHBLEND_STATE, 1);
@@ -8750,6 +8789,12 @@ static void build_state(int persp, int sprite, Batch *b) {
         b->pc.bl[0] = (int32_t)((uint32_t)b->pc.bl[0] | BL_LOGIC | (op << BL_LOGIC_SHIFT));
     }
     b->pc.bl[1] = (int32_t)s_scale;   /* guest-pixel dither keying at higher scales */
+    if (wmask) {
+        const uint32_t rgb = nm.c[0] | (nm.c[1] << 8) | (nm.c[2] << 16);
+        b->pc.bl[0] = (int32_t)((uint32_t)b->pc.bl[0] | BL_WMASK);
+        b->pc.bl[1] = (int32_t)((uint32_t)b->pc.bl[1] | (rgb << BL_WMASK_RGB_SHIFT));
+        if (clear) b->pc.bl[3] = (int32_t)(nm.c[3] << 24);
+    }
     if (stencil) {
         flags |= F_STENCIL;
         b->pc.bl[2] = (int32_t)(g->stencil_test & 0xFFFFFFu);
@@ -8963,7 +9008,7 @@ static void build_state(int persp, int sprite, Batch *b) {
      * the batch reads what a copy taken here would have held. Draws batched under this one
      * state blend against that snapshot (intra-batch overlap reads the pre-batch destination,
      * the documented shader-blend hazard). */
-    if (shblend || stencil || (logic && logic_op_reads_dst(g->logic_op))) {
+    if (shblend || stencil || wmask || (logic && logic_op_reads_dst(g->logic_op))) {
         s_replay_stats.snapshot_requests++;
         if (s_cpu_profile) s_cpu_profile_stats.snapshot_requests++;
         if (sr_perf_enabled) sr_perf_ge_event(SR_PERF_GE_SNAPSHOT_REQUEST, 1);
@@ -9091,9 +9136,12 @@ static void state_get(int persp, int sprite, Batch *out) {
  * blending keeps its documented intra-batch hazard (header). A logic-op state that reads the
  * destination, through its operation or its blend, reads its own writes too (#3285): its primitives
  * split where they meet on the snapshot path, as a stencil state's do, so each one's operation sees
- * the pixels the one before it stored, as in ge.c. */
+ * the pixels the one before it stored, as in ge.c. So does a blended state with a partial write
+ * mask (BL_WMASK, #3294). An unblended one does not: every primitive of the batch keeps the same
+ * bits, which none of them changes, so the bits from before the batch are the ones ge.c keeps. */
 static int stencil_reads_own_writes(const Batch *b) {
     const uint32_t flags = (uint32_t)b->pc.cfg[0] >> 8;
+    if (((uint32_t)b->pc.bl[0] & BL_WMASK) && (flags & F_SHBLEND)) return 1;
 #if SR_GPU_LOGIC_MUTANT != 1
     if (((uint32_t)b->pc.bl[0] & BL_LOGIC) && batch_reads_dst(b)) return 1;
 #endif
@@ -9383,37 +9431,15 @@ static void ensure_room(uint32_t verts) {
     }
 }
 
-static int native_rgb_mask_exact(void) {
-    uint32_t mr=s_ge->mask_rgb&0xFF, mg=(s_ge->mask_rgb>>8)&0xFF, mb=(s_ge->mask_rgb>>16)&0xFF;
-    uint32_t rm,gm,bm,rfull,gfull,bfull;
-    switch (s_ge->fbfmt&3) {
-        case 0: rm=mr>>3; gm=mg>>2; bm=mb>>3; rfull=bfull=31; gfull=63; break;
-        case 1: rm=mr>>3; gm=mg>>3; bm=mb>>3; rfull=gfull=bfull=31; break;
-        case 2: rm=mr>>4; gm=mg>>4; bm=mb>>4; rfull=gfull=bfull=15; break;
-        default:rm=mr; gm=mg; bm=mb; rfull=gfull=bfull=255; break;
-    }
-    return (rm==0||rm==rfull)&&(gm==0||gm==gfull)&&(bm==0||bm==bfull);
-}
-
-/* The alpha (stencil) write mask in native bits is all or nothing: 565 has no alpha and 5551
- * one bit; 4444 keeps the top nibble and 8888 the byte. */
-static int native_alpha_mask_exact(void) {
-    const uint32_t ma = (uint32_t)s_ge->mask_alpha & 0xFF;
-    switch (s_ge->fbfmt & 3) {
-        case 0: case 1: return 1;
-        case 2: return (ma >> 4) == 0 || (ma >> 4) == 15;
-        default: return ma == 0 || ma == 255;
-    }
-}
-
 /* Vulkan now carries EVERY blend state: exact fixed function where it maps, shader
  * blending against a destination snapshot everywhere else (including post-blend 16-bit
  * quantization and post-blend dither, which run in the shader in hardware order — see
  * build_state). Only states the batch model cannot express at all remain on ge.c, the
- * behavioral arbiter: per-bit write masks, the stencil states below, and the logic-op states
- * logic_op_soft names (all of which read-modify-write destination bits per pixel). The color
- * test reads no destination: psp.frag runs it (F_CTEST). psp.frag also runs the other logic ops
- * against the destination it reads (BL_LOGIC). */
+ * behavioral arbiter: the stencil states below, and the logic-op states logic_op_soft names (all
+ * of which read-modify-write destination bits per pixel). The color test reads no destination:
+ * psp.frag runs it (F_CTEST). psp.frag also runs the other logic ops (BL_LOGIC) and per-bit write
+ * masks (BL_WMASK) against the destination it reads, so no state gives GEGPU_FALLBACK_WRITE_MASK
+ * now; the reason keeps its place in the counts, whose columns and names other tools read. */
 /* The shader runs the stencil test before the pipeline depth test, so a stencil-fail
  * pixel the depth test would also reject, or a depth-fail pixel, can only be dropped: the
  * ops for them must be KEEP while the depth test is on. A test that always passes never
@@ -9463,12 +9489,6 @@ static int logic_op_soft(void) {
 static int gpu_state_unsupported_reason(void) {
     if (!stencil_gpu_supported()) return GEGPU_FALLBACK_STENCIL;
     if (logic_op_soft()) return GEGPU_FALLBACK_LOGIC_OP;
-    if ((!s_ge->clear || (s_ge->clear_mode & 0x100)) && !native_rgb_mask_exact())
-        return GEGPU_FALLBACK_WRITE_MASK;
-    /* Only clear mode needs this: outside it, the stencil value the shader stores already
-     * carries the alpha write mask. */
-    if (s_ge->clear && (s_ge->clear_mode & 0x200) && !native_alpha_mask_exact())
-        return GEGPU_FALLBACK_WRITE_MASK;
     /* Framebuffer placements the persistent-target model cannot represent: color
      * buffers in main RAM, and strides wider than the target images. */
     if (!is_vram(s_ge->fbp)) return GEGPU_FALLBACK_RAM_FB;

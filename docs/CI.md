@@ -1057,7 +1057,10 @@ alone at scales 1 and 4 on both paths and with the native twin on both: the sixt
 blended, dithered with a channel masked and blended under a stencil test, as two overlapping sprites per state in
 each framebuffer format, and four clear-mode cells with XOR on, must equal the software GE bit for bit with no
 `logic_op` fallback; their primitives must split where they meet on the snapshot path and share an ordered batch
-on the interlock path. The dst-read cells then run
+on the interlock path. `write-mask` (#3294) runs alone at scales 1 and 4 on both paths, with `--depth 32` and with
+the native twin on both: write masks that keep some bits of a channel, plain, blended, dithered, under a logic
+operation, under stencil states and in clear mode, must equal the software GE bit for bit in each framebuffer
+format with no software fallback. The dst-read cells then run
 with the host twin (#2050) on, native and full colour, on both paths at scales 1 and 4, `stencil-once` with
 the native twin on the interlock path, and `stencil-order` with it on the interlock path at scales 1 and 4 and on
 the snapshot path at 4: the image and the path taken must be those of the twin-off run, a native

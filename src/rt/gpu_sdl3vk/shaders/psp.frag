@@ -103,8 +103,10 @@ layout(push_constant) uniform PC {
     vec4  texsize;  /* xy = tex dimensions, zw = texel offset (render-target sub-rect); a render
                        target's texture size rides in texenv.a and fogcol.a (main) */
     ivec4 dith;     /* 4x4 GE dither matrix, one row per component, 4 x s8 packed per int */
-    ivec4 bl;       /* x = blend srcf | dstf<<8 | eq<<16 | logic op<<24 | logic on<<28,
-                       y = render scale (>= 1),
+    ivec4 bl;       /* x = blend srcf | dstf<<8 | eq<<16 | logic op<<24 | logic on<<28 |
+                       partial write mask on<<29,
+                       y = render scale (>= 1) | RGB write mask<<8 (bit 29 of x: R lowest,
+                       each channel on the framebuffer's native lattice),
                        z = stencil test (32768: the constant stencil), w = stencil ops |
                        alpha write mask<<24 */
     vec4  fixa;     /* rgb = GE_BLENDFIXEDA / 255 (src FIX constant) */
@@ -226,9 +228,11 @@ void main() {
     int flags = pc.cfg.x >> 8;
     int fbfmt = (flags >> 10) & 3;
 
+    int rscale = max(pc.bl.y & 0xFF, 1);
+
     /* Screen derivatives of the affine varyings, taken here in uniform control flow (before
      * any discard). Per device pixel; times the render scale they are per PSP pixel. */
-    float lod_scale = float(max(pc.bl.y, 1));
+    float lod_scale = float(rscale);
     vec2 duv_dx = dFdxFine(v_uv) * lod_scale, duv_dy = dFdyFine(v_uv) * lod_scale;
     float drw_dx = dFdxFine(v_rw) * lod_scale, drw_dy = dFdyFine(v_rw) * lod_scale;
 
@@ -418,7 +422,7 @@ void main() {
                 if (!pal && (rtt_box || textureSize(u_tex, 0) == isz)) {
                     bvec2 cm = bvec2(((pc.cfg.y >> 24) & 1) != 0, ((pc.cfg.y >> 25) & 1) != 0);
                     ivec2 off = rtt_box ? ivec2(pc.texsize.zw) : ivec2(0);
-                    int sc = rtt_box ? max(pc.bl.y, 1) : 1;
+                    int sc = rtt_box ? rscale : 1;
                     ivec2 lim = textureSize(u_tex, 0) - ivec2(1);
                     ti = (flags & 64) != 0 ? ct_texel(ivec2(floor(uv_ct)), isz, cm, off, sc, lim)
                                            : ct_bilinear(uv_ct, isz, cm, off, sc, lim);
@@ -612,7 +616,7 @@ void main() {
      * by the render scale so upscaled rendering keeps the native pattern. Applies in
      * clear mode too, and post-blend when shader blending is active (hardware order). */
     if ((flags & 512) != 0 && !stencil_fail) {
-        ivec2 fc = ivec2(gl_FragCoord.xy) / max(pc.bl.y, 1);
+        ivec2 fc = ivec2(gl_FragCoord.xy) / rscale;
         int row = pc.dith[fc.y & 3];
         int dv = (row >> ((fc.x & 3) * 8)) & 0xFF;
         if (dv >= 128) dv -= 256;           /* sign-extend packed s8 */
@@ -680,6 +684,19 @@ void main() {
     /* A stencil state that stores a constant without reading the destination (ge_gpu.c
      * stencil_fixed_alpha, 8888 targets only): ZERO or REPLACE under a full write mask. */
     if ((flags & 32768) != 0) col.a = float(pc.bl.z & 0xFF);
+
+    /* A write mask that keeps some bits of a channel and writes others (ge_gpu.c, #3294): each
+     * masked bit keeps the destination's, as ge.c's (new & ~mask) | (old & mask) on the packed
+     * pixel, after every step above. The colour, the destination and the mask are all on the
+     * native lattice, where bit replication copies bits, so the merge of the expanded values
+     * is the expanded merge. Clear mode masks its alpha here too; outside it the alpha is the
+     * stencil, masked above. */
+    if (((pc.bl.x >> 29) & 1) != 0) {
+        ivec4 keep = ivec4(pc.bl.y >> 8, pc.bl.y >> 16, pc.bl.y >> 24,
+                           (flags & 32) != 0 ? quant_alpha((pc.bl.w >> 24) & 0xFF, fbfmt) : 0) & 0xFF;
+        ivec4 old = ivec4(DST_TEXEL * 255.0 + 0.5);
+        col = vec4((ivec4(col + 0.5) & ~keep) | (old & keep));
+    }
 
 #ifdef SR_DST_INTERLOCK
     /* The store, under the write mask: a channel the draw does not write keeps the raw loaded

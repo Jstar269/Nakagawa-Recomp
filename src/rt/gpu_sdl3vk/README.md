@@ -76,7 +76,7 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   format (16-bit round trip is lossless). Anything unsupported — textured lines, clear-mode
   points, textured points with mip levels,
   doubled-alpha blend factors, min/max/absdiff blend equations, two distinct FIX
-  constants, partial-byte write masks — flushes and falls back to the software
+  constants — flushes and falls back to the software
   rasterizer in correct order. Presentation/snapshot code is unchanged.
 - A target is known by its address. When the GE draws at that address with another stride or format,
   as a glow pass draws its smaller 8888 copies over the 5650 back buffer several times a frame, the
@@ -85,6 +85,12 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   Freeing it and making another drained the device and made those objects again each time. The
   `target-rekey` cell of `gpu-coherence-selftest` checks guest VRAM and every device pixel on both
   sides of each change, at render scales 1, 2 and 4 and with the twin, and that no target is made.
+- A write mask that keeps some bits of a channel and writes others (#3294) is applied in
+  `psp.frag`, as the last step of the pixel, from the destination it reads (`BL_WMASK`); the
+  Vulkan colour write mask takes the channels that are kept or written whole, judged on the bits
+  the framebuffer format stores. Blended primitives of such a state split where they meet on the
+  snapshot path; unblended ones share a batch, because none of them changes a kept bit. The
+  `write-mask` cell of `gpu-coherence-selftest` compares it with `ge.c` bit for bit.
 - Ordered dithering is reproduced: `psp.frag` adds the GE's 4x4 matrix (the `dith` push
   constant, enabled by flag bit 512) at the guest pixel position, after the shader blend and
   before the 16-bit store quantization, as `ge.c` does. Fixed-function

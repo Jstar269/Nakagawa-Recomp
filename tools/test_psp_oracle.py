@@ -14986,21 +14986,18 @@ class GeRasterProbeTests(unittest.TestCase):
                      "const int done = ge_run_list(list, 0) == 0;", "return done;"):
             self.assertIn(term, bodies["gr_vk_draw"])
         for term in ("s_scale != 1", "gr_digest(ref) == s_gr_psp[k].psp", "gr_digest(px) == s_gr_psp[k].psp",
-                     "else if (want_sw) pass = on_sw && matches;",
                      "else if (want_div) pass = on_gpu && delta <= GR_VK_DIVERGENT_MAX_DELTA;",
                      "else pass = on_gpu && matches;"):
             self.assertIn(term, bodies["coherence_run_psp_raster"])
         self.assertIn("#define GR_VK_DIVERGENT_MAX_DELTA 2u\n", inc)
-        # The two pinned classes name real cells, once each, and no cell is in both.
+        # The pinned class names real cells, once each; no cell may be drawn by the software fallback.
+        self.assertNotIn("k_gr_vk_software", inc)
         cells = set(re.findall(r'^\s*\{"([a-z0-9-]+)", GR_K_', self._block(inc), re.M))
         self.assertEqual(len(cells), 189)
-        pinned = []
-        for name in ("k_gr_vk_divergent", "k_gr_vk_software"):
-            start = inc.index(f"static const char *const {name}[] = {{")
-            pinned.append(re.findall(r'"([a-z0-9-]+)"', inc[start:inc.index("};", start)]))
-        divergent, software = pinned
-        self.assertEqual(len(divergent) + len(software), len(set(divergent) | set(software)))
-        self.assertLessEqual(set(divergent) | set(software), cells)
+        start = inc.index("static const char *const k_gr_vk_divergent[] = {")
+        divergent = re.findall(r'"([a-z0-9-]+)"', inc[start:inc.index("};", start)])
+        self.assertEqual(len(divergent), len(set(divergent)))
+        self.assertLessEqual(set(divergent), cells)
         # docs/HARDWARE_ORACLE.md names exactly the pinned cells and their counts.
         doc = (root / "docs" / "HARDWARE_ORACLE.md").read_text(encoding="utf-8")
         para = doc[doc.index("  The Vulkan backend runs the same cells:"):]
@@ -15010,22 +15007,22 @@ class GeRasterProbeTests(unittest.TestCase):
         # The logic-op cells are drawn on the GPU (psp.frag, #3285), named with the cells that equal the PSP.
         self.assertIn("lo-*", named)
         self.assertEqual(len(lo), 17)
-        self.assertFalse(lo & set(software))
         self.assertFalse(lo & set(divergent))
-        self.assertIn("`lo-*`", para[:para.index(" are drawn by the software fallback")])
-        self.assertEqual(named & cells, set(divergent) | set(software))
-        # Each class's names sit in its own sentence, so a cell moved between the lists is caught.
-        sw_part, div_part = para.split(" are drawn on the GPU and differ")
-        sw_part = sw_part[sw_part.index(" are drawn by the software fallback"):]
-        div_part = div_part[:div_part.index(" The case pins all three classes")]
-        self.assertEqual(set(re.findall(r"`([a-z0-9-]+)`", sw_part)) & cells, set(software))
+        # Each class's names sit in its own sentence, so a cell moved between them is caught. The
+        # partial write masks are drawn on the GPU too (psp.frag, #3294).
+        masks = {"msk-8888", "msk-565", "clr-ca-msk"}
+        equal_part, div_part = para.split(" are drawn on the GPU and differ")
+        div_part = div_part[:div_part.index(" The case pins both classes")]
+        self.assertIn("`lo-*`", equal_part)
+        self.assertEqual(set(re.findall(r"`([a-z0-9-]+)`", equal_part)) & cells, masks)
         self.assertEqual(set(re.findall(r"`([a-z0-9-]+)`", div_part)) & cells, set(divergent))
-        self.assertIn(f"{len(software)} are drawn by the software fallback", para)
+        self.assertEqual(named & cells, set(divergent) | masks)
+        self.assertIn("None is drawn by the software fallback", para)
         self.assertIn(f"{len(divergent)} are drawn on the GPU and differ", para)
         # A rounding cell may land on the PSP's value on one driver and not on another (lavapipe draws
         # tf-mod-rgba-1 exact): the class is the bound alone, never a required difference.
         self.assertNotIn("!matches && delta", bodies["coherence_run_psp_raster"])
-        self.assertIn(f"{len(cells) - len(software) - len(divergent)} cells are drawn on the GPU and equal", para)
+        self.assertIn(f"{len(cells) - len(divergent)} cells are drawn on the GPU and equal", para)
 
     def test_section_calls_only_the_ge_and_cache_imports_and_is_bounded(self) -> None:
         self.assertEqual(set(re.findall(r"\b(sce\w+)\s*\(", self.section)), {
