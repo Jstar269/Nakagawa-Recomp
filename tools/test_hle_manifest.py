@@ -3645,8 +3645,8 @@ class ModuleBucketTests(unittest.TestCase):
         self.assertEqual(hle_manifest.derive_module("_sceKernelLockLwMutex"), "sceKernel")
         self.assertEqual(hle_manifest.derive_module("_sceAtracGetContextAddress"), "sceAtrac")
 
-    def test_newlib_and_unknown_shapes_are_named_not_guessed(self) -> None:
-        self.assertEqual(hle_manifest.derive_module("newlibModuleStreamWrite"), "newlib")
+    def test_unknown_shapes_are_named_not_guessed(self) -> None:
+        self.assertEqual(hle_manifest.derive_module("moduleLogPrint"), "other")
         self.assertEqual(hle_manifest.derive_module("SomethingElse"), "other")
         # sceMpegBase* calls belong to the sceMpegbase library, not sceMpeg (#286).
         self.assertEqual(hle_manifest.derive_module("sceMpegBaseCscAvc"), "sceMpegbase")

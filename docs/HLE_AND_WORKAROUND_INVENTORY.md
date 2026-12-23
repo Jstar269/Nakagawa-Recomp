@@ -47,7 +47,7 @@ names #341 on every entry and only shrinks: reviewing a handler retires its entr
 ### HLE Semantic Status Census
 
 Registered NIDs: **730** (dedicated **682**, fake_success **3**, controlled_unsupported **45**).
-Semantic handler census: **659** handlers across **30** API families, covering **689** handler-associated NID registrations.
+Semantic handler census: **659** handlers across **29** API families, covering **689** handler-associated NID registrations.
 
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
@@ -59,8 +59,7 @@ Semantic handler census: **659** handlers across **30** API families, covering *
 
 | API Family | Complete | Partial | Compatibility | Controlled Unsupported | Unreviewed | Total Handlers | NID Registrations |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `newlib` | 0 | 0 | 0 | 0 | 1 | 1 | 1 |
-| `other` | 1 | 2 | 0 | 0 | 0 | 3 | 3 |
+| `other` | 1 | 2 | 0 | 0 | 1 | 4 | 4 |
 | `sceAtrac` | 0 | 0 | 0 | 0 | 34 | 34 | 35 |
 | `sceAudio` | 0 | 12 | 0 | 0 | 5 | 17 | 18 |
 | `sceAudiocodec` | 0 | 5 | 0 | 0 | 0 | 5 | 5 |

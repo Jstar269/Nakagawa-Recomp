@@ -3870,7 +3870,7 @@ SUBSYSTEM_BY_PREFIX = {
     "sceKernelUSec2SysClock": "kernel_time",
     # --- kernel: stdio, debug output, GPIO, libc memory/string helpers ---
     "memset": "kernel_utils",
-    "newlibModuleStreamWrite": "kernel_utils",
+    "moduleLogPrint": "kernel_utils",
     "printf": "kernel_utils",
     "snprintf": "kernel_utils",
     "sceKernelGetGPI": "kernel_utils",
