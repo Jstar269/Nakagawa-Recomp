@@ -48,6 +48,8 @@
 #include <time.h>
 
 #if !defined(_WIN32) && !defined(_WIN64)
+#include <signal.h>
+#include <sys/resource.h>
 #include <utime.h>
 #endif
 
@@ -5488,6 +5490,105 @@ static void memstick_bring_in_skip_leg(const char *leg, const char *root, const 
            (unsigned long)deepest);
 }
 
+/* Setting a copy's time flushes it, and a flush that fails (a full disk) empties the buffer: the
+   sync after it succeeded, and a cut-off save would have counted as copied. Only the one write
+   fails here; everything after it would succeed. */
+static void test_sync_reports_a_write_lost_before(const char *base) {
+    puts("[LAUNCH_TEST] A write lost while the time was set fails the sync");
+    const NkFileWriteTime when = {1600000000, 0u};
+    char path[NK_MAX_PATH];
+    memstick_fixture_path(path, base, "lost-write.bin");
+    FILE *lost = nk_fopen_utf8(path, "wb");
+    assert(lost && fputc('x', lost) == 'x');
+#if defined(_WIN32) || defined(_WIN64)
+    WCHAR wide[NK_MAX_PATH];
+    assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, NK_MAX_PATH) > 0);
+    HANDLE other = CreateFileW(wide, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    assert(other != INVALID_HANDLE_VALUE && LockFile(other, 0, 0, 16, 0));
+    assert(!nk_platform_set_file_write_time(lost, when));
+    assert(UnlockFile(other, 0, 0, 16, 0) && CloseHandle(other));
+#else
+    struct rlimit before, none;
+    assert(getrlimit(RLIMIT_FSIZE, &before) == 0);
+    none = before;
+    none.rlim_cur = 0;
+    void (*handler)(int) = signal(SIGXFSZ, SIG_IGN);
+    assert(setrlimit(RLIMIT_FSIZE, &none) == 0);
+    const bool set = nk_platform_set_file_write_time(lost, when);
+    assert(setrlimit(RLIMIT_FSIZE, &before) == 0);
+    (void)signal(SIGXFSZ, handler);
+    assert(!set);
+#endif
+    assert(!nk_platform_sync_file(lost));
+    (void)fclose(lost);
+}
+
+static int64_t memstick_save_seconds(const char *stick, const char *save) {
+    char relative[NK_MAX_PATH], path[NK_MAX_PATH];
+    NkFileWriteTime when = {0};
+    snprintf(relative, sizeof(relative), "PSP/SAVEDATA/%s/PARAM.SFO", save);
+    memstick_fixture_path(path, stick, relative);
+    FILE *file = nk_platform_open_regular_file(path);
+    assert(file && nk_platform_file_write_time(file, &when));
+    fclose(file);
+    return when.seconds;
+}
+
+/* #5559: a game shows the write time of a save's PARAM.SFO as its date and opens the list on the
+   newest one. The copies of the first move and of Bring In got the time of the copy. */
+static void test_memstick_copies_keep_the_date(const char *base) {
+    puts("[LAUNCH_TEST] The first move and Bring In keep each save's date");
+    const char *slot = "TEST00001";
+    char root[NK_MAX_PATH], path[NK_MAX_PATH];
+    NkMemstickPaths paths;
+    NkMemstickLayout layout;
+    NkMemstickSavePlan plan;
+    NkMemstickPlanUnit offer;
+    NkFileLock lock;
+    memstick_fixture_path(root, base, "memstick-dates");
+    assert(nk_memstick_layout_paths(root, &paths));
+    memstick_bring_test_write(root, slot, "A-NEWER", "A000", "AM00");
+    memstick_fixture_path(path, root, "TEST00001/PSP/SAVEDATA/A-NEWER/PARAM.SFO");
+    memstick_write_aged_file(path, "AM00", 1700000500u);
+    memstick_bring_test_write(root, slot, "B-OLDER", "B000", "BM00");
+    memstick_fixture_path(path, root, "TEST00001/PSP/SAVEDATA/B-OLDER/PARAM.SFO");
+    memstick_write_aged_file(path, "BM00", 1600000000u);
+    assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+    assert(nk_memstick_layout_init(&layout, NK_MEMSTICK_STATE_MOVING, "test"));
+    assert(nk_memstick_layout_write(root, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    const NkMemstickPlanInput input = {slot, slot};
+    assert(nk_memstick_plan_savedata(root, &input, 1u, &plan));
+    assert(nk_memstick_savedata_move_begin(root, &plan) == NK_MEMSTICK_COLLISION_COPIED);
+    bool complete = false;
+    assert(nk_memstick_savedata_move_resume(root, 0u, &complete) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(complete);
+    nk_memstick_save_plan_free(&plan);
+    printf("   dates after the move: %lld and %lld\n",
+           (long long)memstick_save_seconds(paths.staging, "A-NEWER"),
+           (long long)memstick_save_seconds(paths.staging, "B-OLDER"));
+    assert(memstick_save_seconds(paths.staging, "A-NEWER") == 1700000500);
+    assert(memstick_save_seconds(paths.staging, "B-OLDER") == 1600000000);
+
+    /* Set up the fixture's READY stick, as the Bring In test does. */
+    assert(nk_rename_noreplace_utf8(paths.staging, paths.stick) == 0);
+    layout.state = NK_MEMSTICK_STATE_READY;
+    assert(nk_memstick_layout_put_source(&layout, slot, NK_MEMSTICK_SOURCE_MOVED,
+                                         ".nakagawa-migration/psp-savedata/plan.json", NULL,
+                                         NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    assert(nk_memstick_layout_write(root, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    nk_memstick_layout_free(&layout);
+    nk_platform_file_lock_release(&lock);
+    memstick_bring_test_write(root, slot, "C-LATER", "C000", "CM00");
+    memstick_fixture_path(path, root, "TEST00001/PSP/SAVEDATA/C-LATER/PARAM.SFO");
+    memstick_write_aged_file(path, "CM00", 1650000000u);
+    assert(nk_memstick_savedata_bring_in_offer(root, slot, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(!strcmp(offer.name, "C-LATER"));
+    assert(nk_memstick_savedata_bring_in(root, slot, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(memstick_save_seconds(paths.stick, "C-LATER") == 1650000000);
+    assert(memstick_save_seconds(paths.stick, "A-NEWER") == 1700000500);
+}
+
 static void test_memstick_bring_in(const char *base) {
     puts("[LAUNCH_TEST] READY Memory Stick Bring In preserves active progress and resumes");
     char root[NK_MAX_PATH], path[NK_MAX_PATH], journal[NK_MAX_PATH], receipt[NK_MAX_PATH];
@@ -8706,6 +8807,8 @@ int main(int argc, char **argv) {
 #endif
     test_memstick_save_planner(base);
     test_memstick_journal_restart(base);
+    test_sync_reports_a_write_lost_before(base);
+    test_memstick_copies_keep_the_date(base);
     test_memstick_bring_in(base);
     test_memstick_bring_in_supersedes_unpublished(base);
     test_memstick_bring_in_names_a_too_long_path(base);

@@ -25,6 +25,7 @@
 #endif
 
 #include "nk_adhoc_lan_host.h"
+#include "nk_achievements.h"
 #include "player_state.h"
 #include "nk_shared_helpers.h"
 #include "setup_staging.h"
@@ -15246,6 +15247,9 @@ static void test_saves_back_up_restore_and_add(void) {
     assert(nk_platform_mkdir_p(pick));
     removal_test_path(pick_file, sizeof(pick_file), pick, "PARAM.SFO", NULL, NULL);
     saves_test_write_sfo(pick_file, 0u);
+    const NkFileWriteTime made = {1600000000, 0u};
+    FILE *dated = nk_fopen_utf8(pick_file, "rb+");
+    assert(dated && nk_platform_set_file_write_time(dated, made) && fclose(dated) == 0);
     removal_test_path(pick_file, sizeof(pick_file), pick, "DATA.BIN", NULL, NULL);
     write_text_file(pick_file, "added bytes");
     assert(player_app_add_save(app, 0, pick, false, false, "20261104-100500", added, sizeof(added),
@@ -15259,6 +15263,13 @@ static void test_saves_back_up_restore_and_add(void) {
     assert(player_app_list_save_backups(app, 0, list, 8, &total) == 3u);
     assert(list[0].kind == PLAYER_SAVE_BACKUP_BEFORE_ADD);
     removal_test_path(savedata, sizeof(savedata), f.saves, "PSP", "SAVEDATA", NULL);
+    /* The added save keeps its date, which the game's list shows and sorts by (#5559). */
+    removal_test_path(pick_file, sizeof(pick_file), savedata, "SVB01883DATA00", "PARAM.SFO", NULL);
+    NkFileWriteTime added_time = {0};
+    dated = nk_platform_open_regular_file(pick_file);
+    assert(dated && nk_platform_file_write_time(dated, &added_time) && fclose(dated) == 0);
+    assert(added_time.seconds == made.seconds);
+    removal_test_path(pick_file, sizeof(pick_file), pick, "DATA.BIN", NULL, NULL);
     assert(saves_test_entries_named(savedata, ".") == 0u);
     /* A folder with no PARAM.SFO is not a save. */
     assert(remove(pick_file) == 0);
@@ -15372,8 +15383,8 @@ static void test_add_save_refuses_a_save_games_cannot_load(void) {
             assert(player_app_add_save(app, 0, pick, replace != 0, false, "20261223-120000", added,
                                        sizeof(added), error, sizeof(error)) ==
                    PLAYER_SAVES_FAILED);
-            assert(strstr(error, "SVB01883DATA00") != NULL && strstr(error, "encrypted") != NULL &&
-                   strstr(error, "No save was added.") != NULL);
+            assert(strcmp(error, "\"SVB01883DATA00\" is an encrypted PSP save. Nakagawa can't read "
+                                 "those yet, so it wasn't added.") == 0);
             assert(saves_test_has_text(data_bin, "working save"));
         }
     }
@@ -15398,7 +15409,7 @@ static void test_add_save_refuses_a_save_games_cannot_load(void) {
         write_binary_file(param, bad, size);
         assert(player_app_add_save(app, 0, pick, true, false, "20261223-120100", added,
                                    sizeof(added), error, sizeof(error)) == PLAYER_SAVES_FAILED);
-        assert(strstr(error, "has a PARAM.SFO that can't be read") != NULL);
+        assert(strcmp(error, "\"SVB01883DATA00\" may be damaged, so it wasn't added.") == 0);
         assert(saves_test_has_text(data_bin, "working save"));
     }
     /* A PARAM.SFO that cannot be opened (a link) says nothing about the save, so the message does
@@ -15413,9 +15424,8 @@ static void test_add_save_refuses_a_save_games_cannot_load(void) {
             assert(player_app_add_save(app, 0, pick, true, false, "20261223-120150", added,
                                        sizeof(added), error, sizeof(error)) ==
                    PLAYER_SAVES_FAILED);
-            assert(strstr(error, "could not be opened or read") != NULL &&
-                   strstr(error, "No save was added.") != NULL &&
-                   strstr(error, "damaged") == NULL);
+            assert(strcmp(error, "\"SVB01883DATA00\" couldn't be opened, so it wasn't added.") ==
+                   0);
             assert(saves_test_has_text(data_bin, "working save"));
             assert(nk_remove_utf8(param) == 0);
         } else {
@@ -15555,6 +15565,40 @@ static void saves_test_empty_folder(const char *folder) {
     assert(nk_platform_mkdir_p(folder));
 }
 
+/* Takes (or frees) every name a removal could move `disc`'s saves aside to in `saves_root`. The
+   second backup of a removal finds the removal's stamp in the first one's name. */
+static struct {
+    const char *disc;
+    const char *backups;
+    const char *saves_root;
+    char stamp[16];
+    unsigned calls;
+} s_saves_test_names;
+static void saves_test_aside_names(bool take) {
+    for (unsigned n = 1u; n <= 99u; ++n) {
+        char name[96];
+        char path[NK_MAX_PATH * 2];
+        int used = snprintf(name, sizeof(name), ".%s-remove-%s", s_saves_test_names.disc,
+                            s_saves_test_names.stamp);
+        if (n > 1u) snprintf(name + used, sizeof(name) - (size_t)used, "-%u", n);
+        removal_test_path(path, sizeof(path), s_saves_test_names.saves_root, name, NULL, NULL);
+        assert(take ? nk_platform_mkdir_p(path) : nk_platform_remove_tree(path, NULL));
+    }
+}
+
+static void saves_test_take_aside_names(const char *folder) {
+    char prefix[64];
+    SavesTestNamed find = {prefix, ""};
+    (void)folder;
+    if (++s_saves_test_names.calls != 2u) return;
+    int used = snprintf(prefix, sizeof(prefix), "%s-saves-", s_saves_test_names.disc);
+    assert(nk_platform_list_dir(s_saves_test_names.backups, saves_test_find_named, &find) &&
+           find.name[0]);
+    snprintf(s_saves_test_names.stamp, sizeof(s_saves_test_names.stamp), "%.15s",
+             find.name + used);
+    saves_test_aside_names(true);
+}
+
 /* #4946: the saves go between the restore's look at them and its backup, whose answer is then
    "nothing to back up". The restore stops and says so. An empty save folder, seen as empty from
    the start, still needs no backup.
@@ -15587,8 +15631,8 @@ static void test_saves_restore_stops_when_the_backup_finds_nothing(void) {
         g_player_saves_test_before_backup = NULL;
         assert(s_saves_test_taken_calls == 1u);
         assert(result == PLAYER_SAVES_FAILED);
-        assert(strstr(error, "Your saves changed while they were being backed up, so nothing was "
-                             "restored.") != NULL);
+        assert(strcmp(error, "Your saves changed during the backup, so nothing was restored. Try "
+                             "again.") == 0);
         assert(kept[0] == '\0');
         assert(!nk_platform_file_exists(data_bin));
         assert(saves_test_entries_named(f.saves_root, ".SVN04946-restore-") == 0u);
@@ -15803,6 +15847,7 @@ static void test_saves_removal_is_all_or_nothing(void) {
     RemovalFixture f;
     PlayerApp *app;
     char error[PLAYER_ERROR_DETAILS_MAX];
+    char expected[PLAYER_ERROR_DETAILS_MAX];
     char backups[NK_MAX_PATH];
     char data_bin[NK_MAX_PATH * 3];
     char stick_bin[NK_MAX_PATH * 2];
@@ -15822,14 +15867,33 @@ static void test_saves_removal_is_all_or_nothing(void) {
     removal_test_path(stick_bin, sizeof(stick_bin), f.memstick, "DATA.BIN", NULL, NULL);
     assert(nk_platform_file_exists(stick_bin));
 
+    /* Every name to move the saves aside to is taken. */
+    s_saves_test_names.disc = "SVD04947";
+    s_saves_test_names.backups = backups;
+    s_saves_test_names.saves_root = f.saves_root;
+    s_saves_test_names.calls = 0u;
+    g_player_saves_test_before_backup = saves_test_take_aside_names;
+    assert(!player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                            sizeof(error)));
+    g_player_saves_test_before_backup = NULL;
+    assert(s_saves_test_names.calls == 2u);
+    saves_test_aside_names(false);
+    snprintf(expected, sizeof(expected), "\"%s\" couldn't be moved aside, so nothing was removed.",
+             f.saves);
+    assert(strcmp(error, expected) == 0);
+    assert(app->game_count == 2 && nk_platform_dir_exists(f.package));
+    assert(saves_test_has_text(data_bin, "kept bytes") && nk_platform_file_exists(stick_bin));
+    assert(nk_platform_remove_tree(backups, NULL));
+
     /* Renames: 1 and 2 the backups' names, 3 the copied disc's Memory Stick aside, 4 the save
        folder aside, 5 the first one back. The fourth fails. */
     player_saves_test_fail_rename(4u);
     assert(!player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
                                             sizeof(error)));
     player_saves_test_fail_rename(0u);
-    assert(strstr(error, f.saves) != NULL);
-    assert(strstr(error, "could not be deleted, so nothing was removed.") != NULL);
+    snprintf(expected, sizeof(expected), "\"%s\" couldn't be deleted, so nothing was removed. Close "
+             "programs that use it and try again.", f.saves);
+    assert(strcmp(error, expected) == 0);
     assert(app->game_count == 2 && nk_platform_dir_exists(f.package));
     assert(saves_test_has_text(data_bin, "kept bytes") && nk_platform_file_exists(stick_bin));
     assert(saves_test_entries_containing(f.saves_root, "-remove-") == 0u);
@@ -15847,8 +15911,9 @@ static void test_saves_removal_is_all_or_nothing(void) {
         assert(nk_platform_list_dir(games_root, saves_test_find_named, &find) && find.name[0]);
         removal_test_path(left, sizeof(left), games_root, find.name, NULL, NULL);
     }
-    assert(strstr(error, f.saves) != NULL && strstr(error, left) != NULL);
-    assert(strstr(error, "could not be moved back") != NULL);
+    snprintf(expected, sizeof(expected), "Not all saves could be deleted, so the game wasn't "
+             "removed. Some are now in %s. A full backup was made first.", left);
+    assert(strcmp(error, expected) == 0);
     assert(!nk_platform_dir_exists(f.memstick) && saves_test_has_text(data_bin, "kept bytes"));
     assert(app->game_count == 2 && nk_platform_dir_exists(f.package));
     assert(nk_rename_utf8(left, f.memstick) == 0);
@@ -15867,8 +15932,9 @@ static void test_saves_removal_is_all_or_nothing(void) {
         assert(nk_platform_list_dir(f.saves_root, saves_test_find_named, &find) && find.name[0]);
         removal_test_path(left, sizeof(left), f.saves_root, find.name, NULL, NULL);
     }
-    assert(strstr(error, "This game's saves were removed, but ") != NULL);
-    assert(strstr(error, left) != NULL && strstr(error, f.memstick) == NULL);
+    snprintf(expected, sizeof(expected), "The saves were removed, but %s couldn't be deleted. Delete "
+             "it yourself, then remove the game again. A full backup was made first.", left);
+    assert(strcmp(error, expected) == 0);
     assert(app->game_count == 2 && nk_platform_dir_exists(f.package));
 
     /* The removal then goes through, and never takes the folder it named. */
@@ -15934,6 +16000,9 @@ static void test_saves_removal_stops_when_the_backup_finds_nothing(void) {
     RemovalFixture f;
     PlayerApp *app;
     char error[PLAYER_ERROR_DETAILS_MAX];
+    char expected[PLAYER_ERROR_DETAILS_MAX];
+    char games_root[NK_MAX_PATH];
+    char left[NK_MAX_PATH * 2];
     char stick_bin[NK_MAX_PATH * 2];
     removal_fixture_make(&f, "SVG04946");
     app = removal_test_app(&f, "SVG04946");
@@ -15945,8 +16014,8 @@ static void test_saves_removal_stops_when_the_backup_finds_nothing(void) {
                                                        sizeof(error));
         g_player_saves_test_before_backup = NULL;
         assert(!removed && s_saves_test_taken_calls == 1u);
-        assert(strstr(error, "Your saves changed while they were being backed up, so nothing was "
-                             "removed.") != NULL);
+        assert(strcmp(error, "Your saves changed during the backup, so nothing was removed. Try "
+                             "again.") == 0);
         assert(app->remove_ask.why == PLAYER_NO_BACKUP_NONE);
         assert(app->game_count == 2 && nk_platform_dir_exists(f.package));
         assert(nk_platform_dir_exists(f.saves) && saves_test_backups(app) == 0u);
@@ -15956,6 +16025,28 @@ static void test_saves_removal_stops_when_the_backup_finds_nothing(void) {
     }
     assert(nk_platform_remove_tree(f.memstick, NULL) && nk_platform_mkdir_p(f.memstick));
     assert(nk_platform_remove_tree(f.saves, NULL) && nk_platform_mkdir_p(f.saves));
+    /* No backup was made of them, so a removal that stops names none. The save folder cannot move
+       and the first folder cannot go back; then both are aside and the first cannot be deleted. */
+    removal_test_path(games_root, sizeof(games_root), f.data_root, "games", NULL, NULL);
+    for (int deleting = 0; deleting < 2; ++deleting) {
+        SavesTestNamed find = {".SVG04946-memstick-remove-", ""};
+        if (deleting) player_saves_test_fail_remove(1u);
+        else player_saves_test_fail_renames_from(2u);
+        assert(!player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                                sizeof(error)));
+        player_saves_test_fail_remove(0u);
+        player_saves_test_fail_rename(0u);
+        assert(nk_platform_list_dir(games_root, saves_test_find_named, &find) && find.name[0]);
+        removal_test_path(left, sizeof(left), games_root, find.name, NULL, NULL);
+        snprintf(expected, sizeof(expected),
+                 deleting ? "The saves were removed, but %s couldn't be deleted. Delete it yourself, "
+                            "then remove the game again."
+                          : "Not all saves could be deleted, so the game wasn't removed. Some are now "
+                            "in %s.", left);
+        assert(strcmp(error, expected) == 0 && saves_test_backups(app) == 0u);
+        assert(nk_rename_utf8(left, f.memstick) == 0);
+    }
+    assert(nk_platform_mkdir_p(f.saves));
     assert(player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
                                            sizeof(error)));
     assert(app->game_count == 1 && !nk_platform_dir_exists(f.saves));
@@ -16075,15 +16166,15 @@ static void test_saves_removal_asks_when_no_backup_can_be_made(void) {
         assert(!player_app_remove_game_and_data(app, 0, also | PLAYER_REMOVE_WITHOUT_BACKUP, error,
                                                 sizeof(error)));
         player_saves_test_fail_rename(0u);
-        assert(strstr(error, "could not be deleted, so nothing was removed.") != NULL);
+        assert(strstr(error, "couldn't be deleted, so nothing was removed.") != NULL);
         assert(app->remove_ask.why == PLAYER_NO_BACKUP_NONE && app->game_count == 2);
         assert(nk_platform_dir_exists(f.saves) && nk_platform_dir_exists(f.memstick));
         player_saves_test_fail_remove(1u);
         assert(!player_app_remove_game_and_data(app, 0, also | PLAYER_REMOVE_WITHOUT_BACKUP, error,
                                                 sizeof(error)));
         player_saves_test_fail_remove(0u);
-        assert(strstr(error, "then remove the game again.") != NULL);
-        assert(strstr(error, "backups made first") == NULL);
+        assert(strstr(error, "The saves were removed, but ") == error);
+        assert(strstr(error, "backup was made first") == NULL);
         remove(app->library.library_path);
         free(app);
     }
@@ -16965,13 +17056,34 @@ static void test_saves_ready_stick_removal_asks_when_no_backup_can_be_made(void)
 static void test_saves_ready_stick_removal_is_all_or_nothing(void) {
     StickFixture s;
     char error[PLAYER_ERROR_DETAILS_MAX];
+    char expected[PLAYER_ERROR_DETAILS_MAX];
+    char backups[NK_MAX_PATH];
     char own_data[96];
     char new_data[96];
     char left[NK_MAX_PATH * 2];
     stick_fixture_make(&s, "SVD02744");
+    assert(player_app_save_backup_folder(&s.app->games[0], backups, sizeof(backups)));
     snprintf(own_data, sizeof(own_data), "%s/DATA.BIN", s.own);
     snprintf(new_data, sizeof(new_data), "%s/DATA.BIN", s.own_new);
     stick_test_file(s.paths.stick, new_data, "own new");
+
+    /* Every name to move the saves aside to is taken. */
+    s_saves_test_names.disc = "SVD02744";
+    s_saves_test_names.backups = backups;
+    s_saves_test_names.saves_root = s.f.saves_root;
+    s_saves_test_names.calls = 0u;
+    g_player_saves_test_before_backup = saves_test_take_aside_names;
+    assert(!player_app_remove_game_and_data(s.app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                            sizeof(error)));
+    g_player_saves_test_before_backup = NULL;
+    assert(s_saves_test_names.calls == 2u);
+    saves_test_aside_names(false);
+    snprintf(expected, sizeof(expected), "The saves in %s couldn't be moved aside, so nothing was removed.",
+             s.f.saves_root);
+    assert(strcmp(error, expected) == 0);
+    assert(stick_test_has_text(s.paths.stick, own_data, "own old"));
+    assert(stick_test_has_text(s.paths.stick, new_data, "own new"));
+    assert(nk_platform_dir_exists(s.f.memstick) && s.app->game_count == 2);
 
     /* Renames: 1 and 2 the backups' names, 3 and 4 the own saves aside, 5 the copied disc's
        folder aside. The fifth fails, so both saves go back to the stick. */
@@ -16989,9 +17101,10 @@ static void test_saves_ready_stick_removal_is_all_or_nothing(void) {
     assert(!player_app_remove_game_and_data(s.app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
                                             sizeof(error)));
     player_saves_test_fail_rename(0u);
-    assert(strstr(error, "PSP/SAVEDATA/SVD02744DATA0") == error &&
-           strstr(error, "on the shared Memory Stick could not be deleted, so nothing was "
-                         "removed.") != NULL);
+    /* The message has the save's own name, whichever of the two the stick lists second. */
+    assert(strncmp(error, "\"SVD02744DATA0", 14) == 0 &&
+           strcmp(error + 15, "\" couldn't be deleted, so nothing was removed. Close programs that "
+                              "use it and try again.") == 0);
     assert(stick_test_has_text(s.paths.stick, own_data, "own old"));
     assert(stick_test_has_text(s.paths.stick, new_data, "own new"));
     assert(s.app->game_count == 2 && nk_platform_dir_exists(s.f.package));
@@ -17005,8 +17118,10 @@ static void test_saves_ready_stick_removal_is_all_or_nothing(void) {
     {
         SavesTestNamed find = {".SVD02744-remove-", ""};
         assert(nk_platform_list_dir(s.f.saves_root, saves_test_find_named, &find) && find.name[0]);
-        assert(strstr(error, "could not be moved back") != NULL && strstr(error, find.name) != NULL);
         removal_test_path(left, sizeof(left), s.f.saves_root, find.name, NULL, NULL);
+        snprintf(expected, sizeof(expected), "Not all saves could be deleted, so the game wasn't "
+                 "removed. Some are now in %s. A full backup was made first.", left);
+        assert(strcmp(error, expected) == 0);
     }
     assert(stick_test_has_text(left, own_data, "own old") !=
            stick_test_has_text(left, new_data, "own new"));
@@ -17021,14 +17136,16 @@ static void test_saves_ready_stick_removal_is_all_or_nothing(void) {
     assert(!player_app_remove_game_and_data(s.app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
                                             sizeof(error)));
     player_saves_test_fail_remove(0u);
-    assert(strstr(error, "This game's saves were removed, but ") != NULL);
     assert(stick_test_missing(s.paths.stick, s.own) && stick_test_missing(s.paths.stick, s.own_new));
     assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/SHARED01/DATA.BIN", "shared"));
     {
         SavesTestNamed find = {".SVD02744-remove-", ""};
         assert(nk_platform_list_dir(s.f.saves_root, saves_test_find_named, &find) && find.name[0]);
-        assert(strstr(error, find.name) != NULL);
         removal_test_path(left, sizeof(left), s.f.saves_root, find.name, NULL, NULL);
+        snprintf(expected, sizeof(expected), "The saves were removed, but %s couldn't be deleted. "
+                 "Delete it yourself, then remove the game again. A full backup was made first.",
+                 left);
+        assert(strcmp(error, expected) == 0);
     }
     assert(stick_test_has_text(left, own_data, "own old") &&
            stick_test_has_text(left, new_data, "own new"));
@@ -17065,7 +17182,8 @@ static void test_saves_ready_stick_restore_needs_its_backup(void) {
     g_player_saves_test_before_backup = NULL;
     assert(s_saves_test_taken_calls == 1u);
     assert(result == PLAYER_SAVES_FAILED);
-    assert(strstr(error, "Your saves changed while they were being backed up") != NULL);
+    assert(strcmp(error, "Your saves changed during the backup, so nothing was restored. Try "
+                         "again.") == 0);
     assert(kept[0] == '\0' && nk_platform_path_missing(s.paths.stick));
     assert(saves_test_entries_named(s.f.saves_root, ".SVN02744-restore-") == 0u);
     assert(nk_rename_utf8(s_saves_test_taken, s.paths.stick) == 0);
@@ -17078,8 +17196,8 @@ static void test_saves_ready_stick_restore_needs_its_backup(void) {
                                                    sizeof(error));
     g_player_saves_test_before_backup = NULL;
     assert(!removed && s_saves_test_taken_calls == 1u);
-    assert(strstr(error, "Your saves changed while they were being backed up, so nothing was "
-                         "removed.") != NULL);
+    assert(strcmp(error, "Your saves changed during the backup, so nothing was removed. Try "
+                         "again.") == 0);
     assert(s.app->game_count == 2 && nk_platform_dir_exists(s.f.package));
     assert(nk_rename_utf8(s_saves_test_taken, s.paths.stick) == 0);
 
@@ -39359,11 +39477,56 @@ int main(int argc, char **argv) {
             assert(player_launch_achievements_block(&block_work) != NULL &&
                    strstr(player_launch_achievements_block(&block_work), "60 FPS") != NULL);
             assert(player_launch_achievements_block(NULL) == NULL);
+            block_work.game.enhancement_package_id[0] = '\0';
+
+            /* #5659: a title file that loads its game at address 0 (Hot Shots Tennis is the one
+               here) keeps the game's memory outside the PSP addresses the achievements read, so
+               no set is loaded for it. Failing before: nothing stopped it. A game at
+               0x08804000, one at another place in user memory and one with no title file are as
+               they were. */
+            {
+                static const struct { const char *disc_id; bool blocked; } layouts[] = {
+                    {"UCUS98701", true}, {"TEST00007", false}, {"TEST00006", false},
+                    {"ULUS99990", false}};
+                for (size_t i = 0u; i < sizeof(layouts) / sizeof(layouts[0]); i++) {
+                    NkTitleEntrySnapshot title;
+                    const bool known = nk_title_catalog_find_by_disc_id(layouts[i].disc_id, &title);
+                    assert(known == (i < 3u));
+                    if (known) {
+                        assert(title.entry.has_executable_base);
+                        assert((title.entry.executable_base < NK_ACH_PSP_MAP_GUEST_START) ==
+                               layouts[i].blocked);
+                        if (i == 1u) assert(title.entry.executable_base == 0x08804000u);
+                    }
+                    nk_title_catalog_snapshot_release(&title);
+                    snprintf(block_work.game.disc_id, sizeof(block_work.game.disc_id), "%s",
+                             layouts[i].disc_id);
+                    for (int cheats = 0; cheats < 2; cheats++) {
+                        block_work.settings.cheats = cheats != 0;
+                        const char *why = player_launch_achievements_block(&block_work);
+                        if (layouts[i].blocked)
+                            assert(why && strcmp(why, "Achievements don't work in this game yet.") == 0);
+                        else
+                            assert(cheats ? why && strstr(why, "Cheats are on") != NULL : why == NULL);
+                    }
+                    block_work.settings.cheats = false;
+                }
+            }
             test_achievement_badges_two_games_in_one_run();
             test_achievement_badge_cache();
 
             player_app_init(s_app2);
             assert(player_app_achievements_block(s_app2, -1) == NULL);
+            s_app2->game_count = 2;
+            memset(s_app2->games, 0, 2u * sizeof(s_app2->games[0]));
+            snprintf(s_app2->games[0].disc_id, sizeof(s_app2->games[0].disc_id), "UCUS98701");
+            snprintf(s_app2->games[1].disc_id, sizeof(s_app2->games[1].disc_id), "TEST00007");
+            assert(player_app_achievements_block(s_app2, 0) != NULL);
+            assert(player_app_achievements_block(s_app2, 1) == NULL);
+            assert(player_app_achievements_unsupported(s_app2, 0));
+            assert(!player_app_achievements_unsupported(s_app2, 1));
+            assert(!player_app_achievements_unsupported(s_app2, -1));
+            s_app2->game_count = 0;
             s_app2->cheats_session = true;
             assert(player_app_achievements_block(s_app2, -1) != NULL);
             s_app2->cheats_session = false;
