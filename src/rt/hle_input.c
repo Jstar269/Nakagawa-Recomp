@@ -220,6 +220,7 @@ static int s_ctrl_newest_delivered;
 static uint32_t s_ctrl_newest_refresh_taps;   /* pulses refreshes consumed into the newest sample */
 static uint64_t s_ctrl_read_seq;   /* guest calls handed the newest sample; never reset */
 static uint64_t s_ctrl_last_read_poll_ns;
+static uint32_t s_ctrl_handed_btn; /* the buttons of the newest sample a buffer call handed over */
 
 uint64_t ctrl_last_read_poll_ns(void) { return s_ctrl_last_read_poll_ns; }
 uint64_t ctrl_read_seq(void) { return s_ctrl_read_seq; }
@@ -434,8 +435,14 @@ static uint32_t ctrl_fill_n(uint32_t buf, uint32_t nbufs, int negate, int peek) 
      * whether the read cursor is advanced below, not in where the window starts. */
     int start = (s_ctrl_w - avail + CTRL_RING) % CTRL_RING;
     uint32_t newest_input = 0u;
+    uint32_t pressed = 0u;   /* down in a handed sample, up in the one handed before it */
     for (int i = 0; i < avail; i++) {
         CtrlSample smp = s_ctrl_ring[(start + i) % CTRL_RING];
+        /* A peek can hand over samples an earlier call did: only its newest is compared. */
+        if (!peek || i == avail - 1) {
+            pressed |= smp.btn & ~s_ctrl_handed_btn;
+            s_ctrl_handed_btn = smp.btn;
+        }
         if (smp.input_id > newest_input) newest_input = smp.input_id;
         uint32_t field = negate ? ~smp.btn : smp.btn;   /* negative mode inverts buttons only */
         uint32_t e = buf + (uint32_t)i * CTRL_SAMPLE_BYTES;
@@ -445,6 +452,7 @@ static uint32_t ctrl_fill_n(uint32_t buf, uint32_t nbufs, int negate, int peek) 
     }
     if (!peek) s_ctrl_r = s_ctrl_w;                /* consume */
     ctrl_newest_handed();                          /* the window always ends at the newest sample */
+    if (pressed) sr_enhancement_pad_press_handed();
     /* Scripted input advances in guest time: this read is what tells the script the guest
      * has seen the state it is holding (scripted_input.h). */
     if (sr_input_read(&s_input, newest_input) && hle_inlog_on())
@@ -506,6 +514,7 @@ static uint32_t ctrl_latch_compute(uint32_t out, int consume) {
             prev = cur;
         }
     }
+    if (make) sr_enhancement_pad_press_handed();
     if (consume) {
         s_latch_prev_btn = cur;
         s_latch_seen_count = s_ctrl_sample_count;
@@ -543,6 +552,7 @@ void sr_hle_test_ctrl_ring_reset(void) {
     s_ctrl_newest_refreshable = 0;
     s_ctrl_newest_delivered = 0;
     s_ctrl_last_read_poll_ns = 0u;
+    s_ctrl_handed_btn = 0u;
     s_ctrl_live_poll_ns = 0u;
     s_ctrl_live_taps = 0u;
     s_ctrl_live_keyboard = 0;
