@@ -122,23 +122,41 @@ static uint32_t atrac_loop_end_offset(const Atrac *a) {
     const uint32_t at = (a->loopEndSample > 0 ? (uint32_t)a->loopEndSample : 0u) + lead;
     return atrac_frame_offset(a, at / (uint32_t)atrac_samples_per_frame(a) + 1u);
 }
-/* Where the ring's file data ends once `wraps` loop refills are queued.  While a loop is still to
- * come, a track that goes on after its loop end is fed only up to that end (stream.expected). */
-static uint32_t atrac_feed_end(const Atrac *a, int wraps) {
-    if (!a->leadSamples || a->bufferState != ATRAC_STATE_STREAMED_LOOP_TRAILER ||
-        (a->loopNum >= 0 && a->loopNum <= wraps))
-        return a->fileSize;
-    const uint32_t end = atrac_loop_end_offset(a);
-    return end < a->fileSize ? end : a->fileSize;
-}
 /* The sample a loop goes back to.  A loop start before the first or past the last sample names none
  * to play: the track's start then. */
 static int atrac_loop_start(const Atrac *a) {
     return a->loopStartSample > 0 && a->loopStartSample < a->endSample ? a->loopStartSample : 0;
 }
+/* Whether the last pass of a track that goes on after its loop end is in the ring or on its way once
+ * `wraps` loop refills are queued: no loop comes after it. */
+static int atrac_last_pass(const Atrac *a, int wraps) {
+    return a->leadSamples && a->bufferState == ATRAC_STATE_STREAMED_LOOP_TRAILER && a->loopNum >= 0 &&
+           a->loopNum <= wraps;
+}
+/* Where the ring's file data ends once `wraps` loop refills are queued.  While a loop is still to
+ * come, a track that goes on after its loop end is fed only up to that end (stream.expected).  A pass
+ * that is past the loop end already (a count set late, a seek, a loop start after the loop end) plays
+ * the frame of its next sample before it loops, so it is fed that frame too. */
+static uint32_t atrac_feed_end(const Atrac *a, int wraps) {
+    if (!a->leadSamples || a->bufferState != ATRAC_STATE_STREAMED_LOOP_TRAILER ||
+        atrac_last_pass(a, wraps))
+        return a->fileSize;
+    const uint32_t loopEnd = atrac_loop_end_offset(a);
+    const int next = (wraps ? atrac_loop_start(a) : a->posSample - a->at3SkipApplied) + a->leadSamples;
+    const uint32_t played = atrac_frame_offset(a, (uint32_t)(next / atrac_samples_per_frame(a)) + 1u);
+    const uint32_t end = played > loopEnd ? played : loopEnd;
+    return end < a->fileSize ? end : a->fileSize;
+}
 /* Where a loop refill starts in the file: the first frame to decode for the loop start. */
 static uint32_t atrac_loop_refill_offset(const Atrac *a) {
     return atrac_frame_offset(a, atrac_warm_frame(a, atrac_loop_start(a)));
+}
+/* The bytes of the ring's last `count` loop refills: the last may be part of the way in, those before
+ * it are whole. */
+static uint32_t atrac_refill_bytes(const Atrac *a, int count) {
+    if (count <= 0) return 0u;
+    const uint32_t from = atrac_loop_refill_offset(a);
+    return a->size - from + (uint32_t)(count - 1) * (atrac_feed_end(a, -1) - from);
 }
 
 void atrac_stream_window_free(Atrac *a) {
@@ -468,8 +486,8 @@ static void atrac_calculate_stream_info(const Atrac *a, uint32_t *outOffset,
         }
         int wraps = a->streamWraps;
         if (readOffset >= atrac_feed_end(a, wraps)) {
-            if (a->bufferState == ATRAC_STATE_STREAMED_NO_LOOP) {
-                /* Complete: nothing more to read. */
+            if (a->bufferState == ATRAC_STATE_STREAMED_NO_LOOP || atrac_last_pass(a, wraps)) {
+                /* Complete: nothing more to read (UNMEASURED once the last loop is queued). */
                 readOffset = 0; offset = 0; writable = 0;
             } else if (a->leadSamples) {
                 readOffset = atrac_loop_refill_offset(a);
@@ -825,15 +843,15 @@ static void atrac_restart_warm_up(Atrac *a) {
         ? atrac_file_sample(a, a->posSample) / (uint32_t)atrac_samples_per_frame(a) -
           atrac_warm_frame(a, a->posSample) : 0u;
 }
-/* A loop rewound posSample; `nextFrame` is the file frame after the last one played.  A ring that
- * already holds the loop refill plays on from it, past any bytes fed after the last frame played;
- * otherwise what is left belongs after the loop, and the refill is asked for next. */
-static void atrac_loop_rewound(Atrac *a, uint32_t nextFrame) {
+/* A loop rewound posSample.  A ring that already holds the loop refill plays on from it, past
+ * whatever is queued before it; otherwise what is left belongs after the loop, and the refill is asked
+ * for next. */
+static void atrac_loop_rewound(Atrac *a) {
     if (atrac_streamed_state(a)) {
-        const uint32_t next = atrac_frame_offset(a, nextFrame);
         if (a->streamWraps > 0) {
+            const uint32_t refills = atrac_refill_bytes(a, a->streamWraps);
+            if (a->bufferValidBytes > refills) atrac_drop_ring_bytes(a, a->bufferValidBytes - refills);
             a->streamWraps--;
-            if (a->streamWrapEnd > next) atrac_drop_ring_bytes(a, a->streamWrapEnd - next);
             a->streamWrapEnd = atrac_feed_end(a, -1);   /* where the refill just reached ends */
         } else {
             atrac_drop_ring_bytes(a, a->bufferValidBytes);
@@ -859,19 +877,26 @@ static void atrac_refit_ring(Atrac *a) {
     if (!a->leadSamples || a->bufferState != ATRAC_STATE_STREAMED_LOOP_TRAILER || !a->streamWindow)
         return;
     if (a->loopNum >= 0 && a->loopNum < a->streamWraps) {
-        /* The last refill may be part of the way in; those before it are whole. */
-        const uint32_t from = atrac_loop_refill_offset(a), loopEnd = atrac_loop_end_offset(a);
-        const uint32_t whole = (uint32_t)(a->streamWraps - a->loopNum - 1) * (loopEnd - from);
-        atrac_take_back(a, a->size - from + whole, a->loopNum == 0 ? a->streamWrapEnd : loopEnd);
+        atrac_take_back(a, atrac_refill_bytes(a, a->streamWraps - a->loopNum),
+                        a->loopNum == 0 ? a->streamWrapEnd : atrac_feed_end(a, -1));
         a->streamWraps = a->loopNum;
     }
     const uint32_t end = atrac_feed_end(a, a->streamWraps);
     if (a->size > end && a->size - end <= a->bufferValidBytes) atrac_take_back(a, a->size - end, end);
 }
-/* Whether the file holds no further frame for the decoder to take (#5432). */
+/* Whether the file holds no further frame for the decoder to take (#5432).  Loop refills that wait
+ * behind the file's last bytes are not part of this pass. */
 static int atrac_data_used_up(const Atrac *a) {
-    if (a->size < a->fileSize || a->dataOverrun) return 0;
-    if (atrac_streamed_state(a)) return a->bufferValidBytes < a->bytesPerFrame;
+    if (a->dataOverrun) return 0;
+    if (atrac_streamed_state(a)) {
+        uint64_t left = a->bufferValidBytes;
+        if (a->leadSamples && a->bufferState == ATRAC_STATE_STREAMED_LOOP_END && a->streamWraps > 0)
+            left -= atrac_refill_bytes(a, a->streamWraps);
+        else
+            left += a->fileSize - a->size;
+        return left < a->bytesPerFrame;
+    }
+    if (a->size < a->fileSize) return 0;
     return (uint64_t)atrac_file_offset_by_sample(a, a->posSample) + a->bytesPerFrame > a->size;
 }
 /* End a track whose data ran out before its fact sample count, so that a game waiting for the end
@@ -892,12 +917,10 @@ static int atrac_loop_after_end(const Atrac *a) {
     return a->leadSamples && a->loopNum != 0 && a->posSample - a->at3SkipApplied >= a->endSample;
 }
 static void atrac_rewind_after_end(Atrac *a) {
-    const uint32_t spf = (uint32_t)atrac_samples_per_frame(a);
-    const uint32_t nextFrame = (atrac_file_sample(a, a->posSample) - 1u) / spf + 1u;
     a->posSample = atrac_loop_start(a);
     if (a->loopNum > 0) a->loopNum--;
     (void)atrac_reset_decoder(a);
-    atrac_loop_rewound(a, nextFrame);
+    atrac_loop_rewound(a);
 }
 
 static int atrac_log_on(void) {
@@ -1740,7 +1763,7 @@ static uint32_t atrac_decode_data(CpuState *s) {
     }
     if (st > 0 && a->leadSamples && !finished && a->posSample != played_to) {
         a->posSample = atrac_loop_start(a);
-        atrac_loop_rewound(a, file_sample / spf + 1u);
+        atrac_loop_rewound(a);
     }
     if (decAddr) MEM_W32(decAddr, (uint32_t)n);
     if (finAddr) MEM_W32(finAddr, (uint32_t)finished);
@@ -1945,11 +1968,11 @@ static uint32_t atrac_add_stream_data(CpuState *s) {
     if (atrac_streamed_state(a) &&
         !atrac_stream_window_append(a, writeOffset, n))
         return ATRAC_ERROR_ADD_DATA_IS_TOO_BIG;
-    if (atrac_streamed_state(a) && n != 0u && readOffset < a->size) {
+    if (atrac_streamed_state(a) && n != 0u && readOffset != a->size) {
         if (a->streamWraps == 0) a->streamWrapEnd = a->size;   /* the first bytes of a loop refill */
         a->streamWraps++;
     }
-    a->size = newSize;
+    if (n != 0u) a->size = newSize;   /* no bytes: the file goes on where it was */
     if (atrac_streamed_state(a)) a->bufferValidBytes = newValid;
     atrac_update_buffer_state(a);
     if (atrac_log_on())
@@ -2113,8 +2136,8 @@ static uint32_t atrac_reset_play_position(CpuState *s) {
     a->posSample = (int)sample;
     (void)atrac_reset_decoder(a);
     if (a->leadSamples) {
-        atrac_refit_ring(a);
         atrac_restart_warm_up(a);
+        atrac_refit_ring(a);
         if (atrac_streamed_state(a) && atrac_warm_up(a) < 0) return ATRAC_ERROR_API_FAIL;
     }
     if (atrac_log_on())

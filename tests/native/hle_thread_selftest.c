@@ -52857,6 +52857,116 @@ static void test_at3_loop_count_change_5634(void) {
     }
 }
 
+/* Loop counts, seeks and short files against a sample-exact model of the track: every call returns the
+ * samples from `pos` on, and the call that passes the loop end (or the last sample) goes back to the
+ * loop start while loops are left. */
+typedef struct { uint32_t start, end, last, pos; int loops, ended; } TkModel;   /* start and end as in smpl */
+static void tk_model_back(TkModel *m) {
+    m->pos = m->start - TK_AT3_OFFSET;
+    if (m->loops > 0) m->loops--;
+    m->ended = 0;
+}
+/* `feed`: 0 only when a decode asks for data, 1 before each call, 2 twice, then an add of 0 bytes. */
+static int tk_play(uint32_t id, TkModel *m, unsigned calls, unsigned feed) {
+    while (calls-- && !(m->ended && m->loops == 0)) {
+        for (unsigned f = 0; f < feed; f++)
+            if (!tk_feed(id)) return 0;
+        if (feed == 2u && tk_call(TK_ADD_STREAM, id, 0u, 0u, 0u) != 0u) return 0;
+        if (m->ended) tk_model_back(m);
+        uint32_t ret = td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u);
+        for (unsigned f = 0; ret == ATRAC_ERROR_BUFFER_IS_EMPTY && f < 2u; f++)
+            ret = tk_feed(id) ? td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) : 1u;
+        uint32_t room = 1024u - (m->pos + 1093u) % 1024u;
+        if (room > m->last - m->pos) room = m->last - m->pos;
+        if (ret != 0u || MEM_R32(TK_OUT) != room || !tk_same_sound(m->pos, room)) return 0;
+        m->pos += room;
+        m->ended = m->pos == m->last;
+        if (m->loops != 0 && (m->ended || m->pos + TK_AT3_OFFSET > m->end)) tk_model_back(m);
+        if (MEM_R32(TK_OUT + 4u) != (uint32_t)m->ended) return 0;
+    }
+    return 1;
+}
+static void test_at3_loop_and_seek_model_5634(void) {
+    enum { RING = TD1096_HEADER + 68u + 8u * TD_MONO_FRAME + 10u, LAST = TK_AT3_OFFSET + TK_AT3_SAMPLES - 1u,
+           NO_SEEK = 0xffffffffu, CUT = 20u, SHORT = 15000u,
+           CUT_RING = TD1096_HEADER + 68u + 7u * TD_MONO_FRAME };   /* a refill ends right before the cut frame */
+    static const struct {
+        uint32_t start, end, cut, seek;
+        unsigned parts;
+        /* Set the count (and seek, in the last part), then play. */
+        struct { int loops; unsigned calls, feed; } part[3];
+        const char *what;
+    } rows[] = {
+        {1500u, 4000u, 0u, NO_SEEK, 2u, {{0, 3u, 1u}, {-1, 30u, 1u}},
+         "#5634: a loop count set right after the loop end's frame plays the next frame, then loops"},
+        {5300u, 12000u, 0u, NO_SEEK, 2u, {{0, 11u, 1u}, {-1, 30u, 1u}},
+         "#5634: the same for a loop longer than the ring"},
+        {1500u, 4000u, 0u, NO_SEEK, 2u, {{0, 3u, 1u}, {-1, 30u, 0u}},
+         "#5634: the same for a ring fed only on request"},
+        {5300u, 12000u, 0u, NO_SEEK, 3u, {{-1, 8u, 1u}, {0, 3u, 0u}, {-1, 30u, 1u}},
+         "#5634: the same with nothing after the loop end in the ring asks for that frame first"},
+        {5300u, 12000u, 0u, 11500u, 1u, {{-1, 30u, 1u}}, "#5634: a seek to 11500, past the loop end, plays from there"},
+        {5300u, 12000u, 0u, 12000u, 1u, {{-1, 30u, 1u}}, "#5634: a seek to 12000, past the loop end, plays from there"},
+        {5300u, 12000u, 0u, 12500u, 1u, {{-1, 30u, 1u}}, "#5634: a seek to 12500, past the loop end, plays from there"},
+        {5300u, 12000u, 0u, 13000u, 1u, {{2, 60u, 1u}}, "#5634: a seek to 13000, past the loop end, plays from there"},
+        {5300u, 12000u, 0u, 12229u, 2u, {{0, 3u, 1u}, {-1, 30u, 1u}},
+         "#5634: a seek past the loop end from a pass without loops plays from there"},
+        {1500u, 4000u, 0u, NO_SEEK, 3u, {{-1, 1u, 2u}, {0, 0u, 0u}, {2, 60u, 1u}},
+         "#5634: a loop count lowered with two refills queued, then raised, plays that many loops"},
+        {21504u, 23407u, 0u, NO_SEEK, 2u, {{1, 21u, 2u}, {0, 60u, 1u}},
+         "#5634: a loop count of 0 with the last pass fed to the file's end plays on"},
+        {21504u, 23407u, 0u, NO_SEEK, 2u, {{1, 21u, 2u}, {3, 60u, 1u}},
+         "#5634: a higher loop count with the last pass fed to the file's end loops again"},
+        {18840u, 12799u, 0u, NO_SEEK, 2u, {{-1, 14u, 2u}, {2, 60u, 1u}},
+         "#5634: a loop start past the loop end plays one frame a loop"},
+        {10100u, 8154u, 0u, NO_SEEK, 1u, {{3, 60u, 2u}},
+         "#5634: a loop start in the frames after the loop end plays its own frame a loop"},
+        {15107u, 11272u, 0u, NO_SEEK, 2u, {{-1, 8u, 2u}, {0, 60u, 1u}},
+         "#5634: a loop count of 0 takes back a refill from past the loop end"},
+        {5300u, LAST, CUT, NO_SEEK, 2u, {{0, 60u, 1u}, {2, 90u, 1u}},
+         "#5634: a track whose last frame is cut short loops after its end flag"},
+        {5300u, LAST, CUT, NO_SEEK, 1u, {{2, 90u, 1u}},
+         "#5634: a track whose last frame is cut short loops with the refill queued behind that frame"},
+        {5300u, LAST, CUT, NO_SEEK, 1u, {{2, 90u, 0u}},
+         "#5634: the same for a ring fed only on request"},
+        {5300u, TK_AT3_OFFSET + SHORT - 1u, 0u, SHORT, 1u, {{-1, 60u, 1u}},
+         "#5634: a seek to the sample count starts with the loop"},
+    };
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    for (unsigned r = 0; r < sizeof(rows) / sizeof(rows[0]); r++) {
+        const uint32_t samples = rows[r].seek == SHORT ? SHORT : TK_AT3_SAMPLES;
+        const uint32_t size = tk_add_loop(tk_build_at3(TK_AT3_OFFSET, samples), 68u, rows[r].start, rows[r].end);
+        TkModel m = {.start = rows[r].start, .end = rows[r].end, .last = samples};
+        if (rows[r].cut) {
+            MEM_W32(TK_FILE + 4u, size - rows[r].cut - 8u);
+            MEM_W32(TK_FILE + 68u + 72u, TK_AT3_FRAMES * TD_MONO_FRAME - rows[r].cut);
+            m.last -= 1024u;
+        }
+        const uint32_t id = tk_open(rows[r].cut ? CUT_RING : RING);
+        int ok = id < 8u, finite = 0;
+        for (unsigned p = 0; ok && p < rows[r].parts; p++) {
+            m.loops = rows[r].part[p].loops;
+            finite = m.loops >= 0;
+            ok = tk_call(TK_SET_LOOP, id, (uint32_t)m.loops, 0u, 0u) == 0u;
+            if (p + 1u == rows[r].parts && rows[r].seek != NO_SEEK) {
+                if (rows[r].end < TK_AT3_OFFSET + samples - 1u)
+                    ok = ok && tk_call(TK_SECOND_SET, id, TK_FILE, size, 0u) == 0u;
+                ok = ok && tk_call(TK_RESET_INFO, id, rows[r].seek, TK_OUT + 32u, 0u) == 0u;
+                const uint32_t n = MEM_R32(TK_OUT + 36u);
+                memcpy(&g_mem[TK_RING - 0x08000000u], &g_mem[TK_FILE - 0x08000000u + MEM_R32(TK_OUT + 44u)], n);
+                ok = ok && tk_call(TK_RESET, id, rows[r].seek, n, 0u) == 0u;
+                m.pos = rows[r].seek;
+                m.ended = m.pos == m.last;
+            }
+            ok = ok && tk_play(id, &m, rows[r].part[p].calls, rows[r].part[p].feed);
+        }
+        expect(ok && m.ended == finite, rows[r].what);
+        tk_close(id);
+    }
+}
+
 /* A loop at the end of a stream whose file goes on: a game that feeds only when a decode asks for
  * data hears the loop, not the rest of the ring. */
 static void test_at3_loop_fed_late_5634(void) {
@@ -85408,6 +85518,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_at3_seek_and_loop_sound_5634();
     test_at3_data_runs_out_5432();
     test_at3_loop_count_change_5634();
+    test_at3_loop_and_seek_model_5634();
     test_at3_loop_fed_late_5634();
     test_atrac3plus_loop_after_end_5685();
     test_atrac3plus_data_overrun_5432();
