@@ -8242,8 +8242,12 @@ enum {
     TNLC_MORPH2, TNLC_SKIN1, TNLC_SKIN2_U8, TNLC_SKIN4_U16, TNLC_SKIN8_F, TNLC_LIGHT_DIR,
     TNLC_LIGHT_POINT, TNLC_LIGHT4_MATUPD, TNLC_LIGHT_SKIN, TNLC_OFFSET_VIEWPORT,
     TNLC_NEAR_CROSS, TNLC_SPECULAR, TNLC_FLAT, TNLC_TEXGEN, TNLC_LIGHT_SUBNORMAL,
-    TNLC_SPECULAR_EXACT, TNLC_LIGHT4_POW, TNLC_STENCIL_FAN,
+    TNLC_SPECULAR_EXACT, TNLC_LIGHT4_POW, TNLC_STENCIL_FAN, TNLC_FAR_WORLD,
 };
+
+/* The colour a cell draws over. The far-world cell has no clear: a full-screen clear would put
+ * every pixel in the target's write-back, and the cell is about the mesh's own box (#5437). */
+static uint32_t tnlc_background(int kind) { return kind == TNLC_FAR_WORLD ? 0u : 0xff302010u; }
 
 /* The cells whose specular and powered-diffuse power is ge_powf on both routes. */
 static int tnlc_pow_exact(int kind) { return kind == TNLC_SPECULAR_EXACT || kind == TNLC_LIGHT4_POW; }
@@ -8385,9 +8389,9 @@ static uint32_t tnlp_build(const TnlCell *c) {
 
     /* Clear colour and depth with a through-mode clear sprite. */
     const uint32_t clear_vtx = TNLP_VTX + 0x60000u;
-    {
+    if (c->kind != TNLC_FAR_WORLD) {
         uint8_t *d = (uint8_t *)SR_HOST(clear_vtx);
-        const uint32_t bg = 0xff302010u;
+        const uint32_t bg = tnlc_background(c->kind);
         const float cz = c->kind == TNLC_DEPTH ? 65535.0f : 0.0f;
         float p0[3] = { 0.0f, 0.0f, cz }, p1[3] = { 480.0f, 272.0f, cz };
         memcpy(d, &bg, 4); memcpy(d + 4, p0, 12);
@@ -8413,6 +8417,13 @@ static uint32_t tnlp_build(const TnlCell *c) {
         proj[14] = 2.0f * zf * zn / (zn - zf);
     }
     if (c->kind == TNLC_NEAR_CROSS) view[11] = -1.2f;   /* the mesh reaches through the near plane */
+    if (c->kind == TNLC_FAR_WORLD) {
+        /* WORLD moves the mesh 2^23 units and VIEW moves it back. Float holds the position in
+         * between to a whole unit on the right of the mesh, so its right edge, x = 1.6, is drawn
+         * at x = 2 on both routes, some 16 pixels past where exact arithmetic puts it. */
+        tnlp_rot(world, 0.0f, 0.0f, 1.0f, 0.0f, 0x1p23f, -0x1p23f, 0.0f);
+        tnlp_rot(view, 0.0f, 0.0f, 1.0f, 0.0f, -0x1p23f, 0x1p23f, -6.0f);
+    }
     if (c->kind == TNLC_LIGHT_SUBNORMAL) {
         /* World 3x3 scaled by 2^-30 and view 3x3 by 2^30: the same screen positions (powers of
          * two scale exactly), but world-space normals near 2^-66, whose squared length is
@@ -8745,6 +8756,7 @@ static int coherence_run_tnl_parity(void) {
         { "light-4-matupdate", TNLC_LIGHT4_MATUPD, 1 },
         { "light-skinned", TNLC_LIGHT_SKIN, 1 },
         { "offset-viewport", TNLC_OFFSET_VIEWPORT, 1 },
+        { "far-world", TNLC_FAR_WORLD, 1 },
         { "near-crossing", TNLC_NEAR_CROSS, 0 },
         { "specular", TNLC_SPECULAR, 0 },
         { "flat", TNLC_FLAT, 0 },
@@ -8778,7 +8790,7 @@ static int coherence_run_tnl_parity(void) {
         size_t swdiff = 0, drawn = 0;
         int swmax = 0;
         for (size_t i = 0; i < px; i++) {
-            if (cpu.color[i] != 0xff302010u) drawn++;
+            if (cpu.color[i] != tnlc_background(c->kind)) drawn++;
             if (sw.color[i] == cpu.color[i]) continue;
             swdiff++;
             for (int ch = 0; ch < 32; ch += 8) {

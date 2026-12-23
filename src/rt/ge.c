@@ -7140,16 +7140,40 @@ static int tnl_state_why(int type, const VFmt *vf) {
     return -1;
 }
 
+/* Half a float ulp of 1: rounding a result r moves it by at most TNL_ULP * |r|. */
+#define TNL_ULP 0x1p-24
+
+/* Bound on the float error of one row of mat43_mul or mat44_mul, m0 x + m1 y + m2 z + m3 summed
+ * left to right (the coefficients are `stride` apart), over inputs of magnitude at most mag[],
+ * each already off by at most err[], and an exact result of magnitude at most `out`. Each
+ * product and each partial sum rounds once. A large m3 that cancels the sum leaves `out` small
+ * but not the partial sums, which is why the error can be large beside the result (#5437). The
+ * 1 percent covers the second-order terms. */
+static double tnl_row_err(const float *m, int stride, const double mag[3], const double err[3], double out) {
+    double p[3], in = 0.0;
+    for (int k = 0; k < 3; k++) {
+        p[k] = fabs((double)m[k * stride]) * mag[k];
+        in += fabs((double)m[k * stride]) * err[k];
+    }
+    return 1.01 * (in + TNL_ULP * ((p[0] + p[1] + p[2]) + (p[0] + p[1]) + (p[0] + p[1] + p[2]) + out));
+}
+
 /* Corner test of the PRIM's position bound. lo/hi bound the positions the T&L transforms
- * (skinned when the format has weights). Every tested quantity is affine in the position or a
- * ratio of affine ones with cw > 0, so its extremes over the box are at corners; the margins
- * are far wider than float rounding. */
-static int tnl_corners_ok(const double lo[3], const double hi[3], float box[4]) {
+ * (skinned when the format has weights) in exact arithmetic, and perr the float error those
+ * positions already carry. Every tested quantity is affine in the position or a ratio of affine
+ * ones with cw > 0, so its extremes over the box are at corners. The T&L works in float, so the
+ * bound of its rounding (tnl_row_err, stage by stage) then has to keep every vertex inside the
+ * same limits, and `box` is widened by it. */
+static int tnl_corners_ok(const double lo[3], const double hi[3], const double perr[3], float box[4]) {
     const double vxs = decode_float24(ge.viewport_raw[0]), vys = decode_float24(ge.viewport_raw[1]);
     const double vzs = decode_float24(ge.viewport_raw[2]), vxc = decode_float24(ge.viewport_raw[3]);
     const double vyc = decode_float24(ge.viewport_raw[4]), vzc = decode_float24(ge.viewport_raw[5]);
     const double offx = (double)(ge.offsetx & 0xFFFF) / 16.0, offy = (double)(ge.offsety & 0xFFFF) / 16.0;
-    double bx0 = HUGE_VAL, by0 = HUGE_VAL, bx1 = -HUGE_VAL, by1 = -HUGE_VAL;
+    /* Over the corners: the largest magnitudes of the world, view and clip position and of
+     * clip / w, the smallest w, and the range of the screen position before the offset. */
+    double wmag[3] = { 0, 0, 0 }, emag[3] = { 0, 0, 0 }, cmag[4] = { 0, 0, 0, 0 }, nmag[3] = { 0, 0, 0 };
+    double cwmin = HUGE_VAL;
+    double s0[3] = { HUGE_VAL, HUGE_VAL, HUGE_VAL }, s1[3] = { -HUGE_VAL, -HUGE_VAL, -HUGE_VAL };
     for (int k = 0; k < 8; k++) {
         double p[3] = { (k & 1) ? hi[0] : lo[0], (k & 2) ? hi[1] : lo[1], (k & 4) ? hi[2] : lo[2] };
         double w[3], e[3], c[4];
@@ -7166,18 +7190,41 @@ static int tnl_corners_ok(const double lo[3], const double hi[3], float box[4]) 
                    (double)ge.proj[8 + a] * e[2] + (double)ge.proj[12 + a];
         if (!(c[3] >= 1e-2) || !(c[2] + c[3] >= 1e-3 * c[3]) || !(fabs(c[2] / c[3]) <= 0.999))
             return 0;
-        double sx = c[0] * vxs / c[3] + vxc, sy = c[1] * vys / c[3] + vyc;
-        if (!(sx >= 8.0 && sx <= 4088.0 && sy >= 8.0 && sy <= 4088.0)) return 0;
-        bx0 = fmin(bx0, sx - offx); bx1 = fmax(bx1, sx - offx);
-        by0 = fmin(by0, sy - offy); by1 = fmax(by1, sy - offy);
-        if (!ge.depth_clip) {
-            double sz = c[2] * vzs / c[3] + vzc;
-            if (!(sz >= 8.0 && sz <= 65528.0)) return 0;
+        const double scr[3] = { c[0] * vxs / c[3] + vxc, c[1] * vys / c[3] + vyc, c[2] * vzs / c[3] + vzc };
+        if (!(scr[0] >= 8.0 && scr[0] <= 4088.0 && scr[1] >= 8.0 && scr[1] <= 4088.0)) return 0;
+        if (!ge.depth_clip && !(scr[2] >= 8.0 && scr[2] <= 65528.0)) return 0;
+        for (int a = 0; a < 3; a++) {
+            wmag[a] = fmax(wmag[a], fabs(w[a]));
+            emag[a] = fmax(emag[a], fabs(e[a]));
+            nmag[a] = fmax(nmag[a], fabs(c[a] / c[3]));
+            s0[a] = fmin(s0[a], scr[a]); s1[a] = fmax(s1[a], scr[a]);
         }
+        for (int a = 0; a < 4; a++) cmag[a] = fmax(cmag[a], fabs(c[a]));
+        cwmin = fmin(cwmin, c[3]);
     }
-    /* A pixel of margin beyond the corners covers the float rounding of each vertex. */
-    box[0] = (float)(bx0 - 1.0); box[1] = (float)(by0 - 1.0);
-    box[2] = (float)(bx1 + 1.0); box[3] = (float)(by1 + 1.0);
+    double pmag[3], werr[3], eerr[3], cerr[4], serr[3];
+    for (int a = 0; a < 3; a++) pmag[a] = fmax(fabs(lo[a]), fabs(hi[a]));
+    for (int a = 0; a < 3; a++) werr[a] = tnl_row_err(ge.world + a, 3, pmag, perr, wmag[a]);
+    for (int a = 0; a < 3; a++) eerr[a] = tnl_row_err(ge.view + a, 3, wmag, werr, emag[a]);
+    for (int a = 0; a < 4; a++) cerr[a] = tnl_row_err(ge.proj + a, 4, emag, eerr, cmag[a]);
+    if (!(cwmin - cerr[3] > NEAR_W)) return 0;
+    const double vps[3] = { vxs, vys, vzs };
+    for (int a = 0; a < 3; a++) {
+        /* (c + dc) / (w + dw) - c / w, then the rounding of the reciprocal, the two products,
+         * the centre's sum and the offset's. */
+        const double nerr = (cerr[a] + nmag[a] * cerr[3]) / (cwmin - cerr[3]);
+        const double limit = a < 2 ? 4096.0 : 65536.0;
+        if (a == 2 && !(nmag[a] + nerr <= 1.0)) return 0;
+        serr[a] = 1.01 * (fabs(vps[a]) * nerr +
+                          TNL_ULP * (3.0 * fabs(vps[a]) * (nmag[a] + nerr) + 2.0 * limit));
+        if (a == 2 && ge.depth_clip) continue;   /* the depth is clamped, not tested */
+        if (!(s0[a] - serr[a] >= 0.5 && s1[a] + serr[a] <= limit - 0.5)) return 0;
+    }
+    /* A pixel beyond the corners, or more where the rounding needs it: its bound, and an eighth
+     * for the backend's snap to 1/16 pixel and the box's own conversion to float. */
+    const double mx = fmax(1.0, serr[0] + 0.125), my = fmax(1.0, serr[1] + 0.125);
+    box[0] = (float)(s0[0] - offx - mx); box[1] = (float)(s0[1] - offy - my);
+    box[2] = (float)(s1[0] - offx + mx); box[3] = (float)(s1[1] - offy + my);
     return 1;
 }
 
@@ -7294,9 +7341,14 @@ static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase, 
             if (o->w[k] > whi[k]) whi[k] = o->w[k];
         }
     }
+    double perr[3] = { 0, 0, 0 };   /* a decoded position is exact */
     if (vf->w_n) {
         /* Skinned position = sum over bones of w_i * (B_i p): bound each B_i p over the box,
-         * scale by the weight's range, and add. */
+         * scale by the weight's range, and add. Its float error: each B_i p's own, and one
+         * rounding for the weight's product and each sum the term is in. */
+        const double pmag[3] = { fmax(fabs(lo[0]), fabs(hi[0])), fmax(fabs(lo[1]), fabs(hi[1])),
+                                 fmax(fabs(lo[2]), fabs(hi[2])) };
+        const double exact[3] = { 0, 0, 0 };
         double slo[3] = { 0, 0, 0 }, shi[3] = { 0, 0, 0 };
         for (int b = 0; b < vf->w_n; b++) {
             const float *m = ge.bone + 12 * b;
@@ -7311,13 +7363,16 @@ static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase, 
                 double p0 = wlo[b] * blo, p1 = wlo[b] * bhi, p2 = whi[b] * blo, p3 = whi[b] * bhi;
                 slo[ax] += fmin(fmin(p0, p1), fmin(p2, p3));
                 shi[ax] += fmax(fmax(p0, p1), fmax(p2, p3));
+                const double bmag = fmax(fabs(blo), fabs(bhi)), wt = fmax(fabs(wlo[b]), fabs(whi[b]));
+                perr[ax] += 1.01 * wt * (tnl_row_err(m + ax, 3, pmag, exact, bmag) +
+                                         (vf->w_n + 1) * TNL_ULP * bmag);
             }
         }
         memcpy(lo, slo, sizeof(lo));
         memcpy(hi, shi, sizeof(hi));
     }
     float box[4];
-    if (!tnl_corners_ok(lo, hi, box)) { tnl_decline(GE_TNL_WHY_CLIP); return 0; }
+    if (!tnl_corners_ok(lo, hi, perr, box)) { tnl_decline(GE_TNL_WHY_CLIP); return 0; }
     /* The triangles, in the order draw_prim submits them. */
     uint32_t n = 0;
     for (int i = 2; i < count; i++) {
