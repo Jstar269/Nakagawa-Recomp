@@ -326,7 +326,7 @@ extern unsigned long sr_hle_test_data_walk_calls(void);
 extern unsigned long long sr_hle_test_data_scan_names(void);
 extern unsigned long long sr_hle_test_data_scan_probes(void);
 extern int sr_hle_test_data_loose_refusal(void);
-extern void sr_hle_test_data_fail_final_path(int fail);
+extern void sr_hle_test_data_fail_final_path(int whose);
 extern int sr_hle_test_data_final_path_inside(const wchar_t *root, const wchar_t *final);
 extern unsigned long long nk_xb_test_lazy_path_calls(void);
 extern void nk_xb_test_reset_lazy_path_calls(void);
@@ -29865,18 +29865,27 @@ static int hle_scratch_root(char *out, size_t capacity) {
     return 1;
 }
 
+static int hle_loose_fits(int written, size_t capacity) {
+    return written >= 0 && (size_t)written < capacity;
+}
+
+/* `tail` under a fixture's root; 0 when it does not fit, so no fixture step runs on a cut path. */
+static int hle_fixture_path(char *out, size_t capacity, const char *root, const char *tail) {
+    return hle_loose_fits(snprintf(out, capacity, "%s%s", root, tail), capacity);
+}
+
 static int hle_archive_fixture_make(char *root, size_t root_capacity) {
     char scratch[MAX_PATH];
     if (!hle_scratch_root(scratch, sizeof(scratch))) return 0;
     hle_make_directory(HLE_BUILD_ROOT);
-    snprintf(root, root_capacity, "%s/archive_vfs_%lu", scratch,
-              (unsigned long)getpid());
-    if (!hle_make_directory(root)) return 0;
-    char dir[3][MAX_PATH];
-    snprintf(dir[0], sizeof(dir[0]), "%s/data", root);
-    snprintf(dir[1], sizeof(dir[1]), "%s/data/menu", root);
-    snprintf(dir[2], sizeof(dir[2]), "%s/data/sound", root);
-    for (size_t i = 0; i < 3; i++) if (!hle_make_directory(dir[i])) return 0;
+    if (!hle_loose_fits(snprintf(root, root_capacity, "%s/archive_vfs_%lu", scratch,
+                                 (unsigned long)getpid()), root_capacity) ||
+        !hle_make_directory(root)) return 0;
+    static const char *const dirs[] = { "/data", "/data/menu", "/data/sound" };
+    for (size_t i = 0; i < 3; i++) {
+        char dir[MAX_PATH];
+        if (!hle_fixture_path(dir, sizeof(dir), root, dirs[i]) || !hle_make_directory(dir)) return 0;
+    }
     static const uint8_t archived[] = "archive-only";
     static const uint8_t overridden[] = "archive-override";
     static const uint8_t sound[] = "archive-sound";
@@ -29888,10 +29897,10 @@ static int hle_archive_fixture_make(char *root, size_t root_capacity) {
         { "data/menu/nested/child.bin", child, sizeof(child) - 1u }
     };
     char archive_path[MAX_PATH];
-    snprintf(archive_path, sizeof(archive_path), "%s/assets.xb", root);
-    if (!hle_xb_write(archive_path, entries, sizeof(entries) / sizeof(entries[0]))) return 0;
     char loose_path[MAX_PATH];
-    snprintf(loose_path, sizeof(loose_path), "%s/data/menu/overridden.to", root);
+    if (!hle_fixture_path(archive_path, sizeof(archive_path), root, "/assets.xb") ||
+        !hle_fixture_path(loose_path, sizeof(loose_path), root, "/data/menu/overridden.to") ||
+        !hle_xb_write(archive_path, entries, sizeof(entries) / sizeof(entries[0]))) return 0;
     FILE *loose = fopen(loose_path, "wb");
     if (!loose) return 0;
     fputs("loose-override", loose);
@@ -29900,13 +29909,13 @@ static int hle_archive_fixture_make(char *root, size_t root_capacity) {
 }
 
 static void hle_archive_fixture_remove(const char *root) {
+    static const char *const files[] = { "/assets.xb", "/data/menu/overridden.to" };
+    static const char *const dirs[] = { "/data/menu", "/data/sound", "/data", "" };
     char path[MAX_PATH];
-    snprintf(path, sizeof(path), "%s/assets.xb", root); nk_remove_utf8(path);
-    snprintf(path, sizeof(path), "%s/data/menu/overridden.to", root); nk_remove_utf8(path);
-    snprintf(path, sizeof(path), "%s/data/menu", root); rmdir(path);
-    snprintf(path, sizeof(path), "%s/data/sound", root); rmdir(path);
-    snprintf(path, sizeof(path), "%s/data", root); rmdir(path);
-    rmdir(root);
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++)
+        if (hle_fixture_path(path, sizeof(path), root, files[i])) nk_remove_utf8(path);
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
+        if (hle_fixture_path(path, sizeof(path), root, dirs[i])) rmdir(path);
 }
 
 static uint32_t hle_archive_set_path(CpuState *cpu, uint32_t address, const char *path) {
@@ -30028,11 +30037,9 @@ static void test_direct_xb_read_precedence_and_listing(void) {
 #define SR_DATA_TEST_LOOSE_REFUSED_NOT_REGULAR 1
 #define SR_DATA_TEST_LOOSE_REFUSED_UNVERIFIED 2
 #define SR_DATA_TEST_LOOSE_REFUSED_OUTSIDE    3
-static int hle_loose_fits(int written, size_t capacity) {
-    return written >= 0 && (size_t)written < capacity;
-}
-
-/* 1 made, 0 when mklink /J fails (a host capability), -1 when the command does not fit. */
+#define SR_DATA_TEST_LOOSE_REFUSED_ROOT_UNVERIFIED 4
+/* 1 made, 0 when mklink /J fails (a host capability), -1 when the command does not fit or left
+ * no link although it succeeded, which is a failure of the case and never a skip. */
 static int hle_loose_junction(const char *link, const char *target) {
 #ifdef _WIN32
     char l[MAX_PATH], t[MAX_PATH], cmd[3 * MAX_PATH];
@@ -30042,7 +30049,8 @@ static int hle_loose_junction(const char *link, const char *target) {
     for (char *p = t; *p; p++) if (*p == '/') *p = '\\';
     if (!hle_loose_fits(snprintf(cmd, sizeof(cmd), "cmd /c mklink /J \"%s\" \"%s\" >nul 2>&1", l, t),
                         sizeof(cmd))) return -1;
-    return system(cmd) == 0 && !nk_platform_path_missing(link);
+    if (system(cmd) != 0) return 0;
+    return nk_platform_path_missing(link) ? -1 : 1;
 #else
     return symlink(target, link) == 0;
 #endif
@@ -30137,10 +30145,25 @@ static void test_direct_xb_loose_read_refuses_mid_root_junction(void) {
         uint32_t fd = hle_loose_read(&cpu, nested_guest, got, sizeof(got));
         expect(fd >= 3u && fd < 64u && strcmp(got, "loose-sound") == 0, roots_used[pass]);
         expect(sr_hle_test_data_loose_refusal() == 0, "a checked loose read records no refusal");
+#ifdef _WIN32
+        /* A final path that cannot be read is a refusal of its own, with the same guest result,
+         * whether the data root's query fails or only the file's does (#4483). */
+        for (int whose = 1; whose <= 2; whose++) {
+            sr_hle_test_data_fail_final_path(whose);
+            fd = hle_loose_read(&cpu, nested_guest, got, sizeof(got));
+            sr_hle_test_data_fail_final_path(0);
+            expect(fd == 0x80010005u && got[0] == '\0',
+                   "a loose read whose final path cannot be read is refused");
+            expect(sr_hle_test_data_loose_refusal() ==
+                       (whose == 1 ? SR_DATA_TEST_LOOSE_REFUSED_ROOT_UNVERIFIED
+                                   : SR_DATA_TEST_LOOSE_REFUSED_UNVERIFIED),
+                   "an unread final path is refused as unverified, and names whose it was");
+        }
+#endif
         /* Planted after READY: the walk refuses a reparse point, the read must as well. */
         int planted = hle_loose_junction(link, sibling);
         if (planted < 0) {
-            expect(0, "the mid-root junction command fits");
+            expect(0, "the mid-root junction command fits and leaves a link");
             break;
         }
         if (planted == 0) {
@@ -30162,16 +30185,7 @@ static void test_direct_xb_loose_read_refuses_mid_root_junction(void) {
         expect(fd >= 3u && fd < 64u && strcmp(got, "archive-child") == 0,
                "a file in a folder's place is no loose override; the archive member opens");
         nk_remove_utf8(link);
-#ifdef _WIN32
-        /* A final path that cannot be read is a refusal of its own, with the same guest result. */
-        sr_hle_test_data_fail_final_path(1);
-        fd = hle_loose_read(&cpu, nested_guest, got, sizeof(got));
-        sr_hle_test_data_fail_final_path(0);
-        expect(fd == 0x80010005u && got[0] == '\0',
-               "a loose read whose final path cannot be read is refused");
-        expect(sr_hle_test_data_loose_refusal() == SR_DATA_TEST_LOOSE_REFUSED_UNVERIFIED,
-               "a final path that cannot be read is refused as unverified, not as outside");
-#else
+#ifndef _WIN32
         /* A FIFO in the file's place is refused at once; the open does not wait for a writer. */
         expect(nk_remove_utf8(sound) == 0 && mkfifo(sound, 0600) == 0, "the planted FIFO was made");
         fd = hle_loose_read(&cpu, nested_guest, got, sizeof(got));

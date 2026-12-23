@@ -28,6 +28,24 @@ unqualified relative keys; it never shadows `ms0:`/`fatms0:` storage. A
 malformed archive aborts preparation; a missing member is not an error. The
 provider never creates, writes, or repacks files.
 
+### When a loose file is refused
+
+A loose file, and a file of an extracted tree served from the index, is read only if it really lies
+in its data root. A link planted in a folder on the way is refused, never followed. The guest gets
+`0x80010005`, and `stderr` names the reason:
+
+- `LOOSE_DATA_OUTSIDE_ROOT`: on Linux, a symbolic link stands in the path below the data root. On
+  Windows, the final path of the opened file is not inside the data root's.
+- `LOOSE_DATA_PATH_UNVERIFIED` (Windows only): Windows could not give the final path of the file or
+  of its data root. The line says which one, the Windows error and the file system. Over a network
+  share Windows asks each folder of the path for its name, so an account that may read the file but
+  not list a folder above it gets error 5 (access denied).
+- `LOOSE_DATA_NOT_REGULAR`: the name is a folder, a device or a pipe.
+
+If the data folder holds no link, move it to a folder on an internal NTFS drive. The Windows rule was
+checked on a local NTFS volume; exFAT, ReFS and network shares are not checked yet
+([#4483](https://github.com/Jstar269/nakagawa-recomp/issues/4483)).
+
 ## Read path and cache
 
 An open descriptor records the mount and member indices. Reads validate the

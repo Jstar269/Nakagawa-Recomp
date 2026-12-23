@@ -266,8 +266,8 @@ static int s_data_test_pace_ms;                      /* per-directory pacing hoo
  * remove one between the walk pushing it and opening it, as a concurrent delete would. */
 static void (*s_data_test_archive_walk_hook)(const wchar_t *dir);
 /* The loose read's last refusal (#3744), so a test can tell a file proven outside the root
- * from one whose final path could not be read; and a switch that makes that Windows query
- * fail. */
+ * from one whose final path could not be read; and the Windows queries of that path to fail
+ * (SR_DATA_FINAL_PATH_*, #4483). */
 static int s_data_test_loose_refusal;
 static int s_data_test_fail_final_path;
 /* Windows archive discovery's opens (#4813): a pause inside each open, so a test can see
@@ -1811,17 +1811,27 @@ enum {
 enum {
     SR_DATA_LOOSE_REFUSED_NONE = 0,
     SR_DATA_LOOSE_REFUSED_NOT_REGULAR = 1,
-    SR_DATA_LOOSE_REFUSED_UNVERIFIED = 2,
-    SR_DATA_LOOSE_REFUSED_OUTSIDE = 3
+    SR_DATA_LOOSE_REFUSED_UNVERIFIED = 2,      /* the file's final path could not be read */
+    SR_DATA_LOOSE_REFUSED_OUTSIDE = 3,
+    SR_DATA_LOOSE_REFUSED_ROOT_UNVERIFIED = 4  /* the data root's could not */
 };
 #endif
 
 #ifdef _WIN32
-/* The handle's final path, links and junctions resolved (malloc'd), or NULL. The size is asked
- * first, so a long path is read whole, never judged on a truncated prefix. */
-static wchar_t *data_handle_final_path_alloc(HANDLE h) {
+/* Whose final path is asked for. */
+enum { SR_DATA_FINAL_PATH_ROOT = 1, SR_DATA_FINAL_PATH_FILE = 2 };
+
+/* The handle's final path, links and junctions resolved (malloc'd), or NULL with the thread's
+ * last error set. The size is asked first, so a long path is read whole, never judged on a
+ * truncated prefix. */
+static wchar_t *data_handle_final_path_alloc(HANDLE h, int whose) {
 #ifdef SR_HLE_THREAD_SELFTEST
-    if (s_data_test_fail_final_path) return NULL;
+    if (s_data_test_fail_final_path & whose) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return NULL;
+    }
+#else
+    (void)whose;
 #endif
     const DWORD flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
     DWORD need = GetFinalPathNameByHandleW(h, NULL, 0, flags);
@@ -1845,9 +1855,13 @@ static wchar_t *data_root_final_path_alloc(const char *root_utf8) {
                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
     free(wide);
     if (h == INVALID_HANDLE_VALUE) return NULL;
-    wchar_t *root = data_handle_final_path_alloc(h);
+    wchar_t *root = data_handle_final_path_alloc(h, SR_DATA_FINAL_PATH_ROOT);
+    DWORD error = GetLastError();
     CloseHandle(h);
-    if (!root) return NULL;
+    if (!root) {
+        SetLastError(error);
+        return NULL;
+    }
     size_t n = wcslen(root);
     while (n > 0 && root[n - 1u] == L'\\') root[--n] = L'\0';
     return root;
@@ -1863,6 +1877,24 @@ static int data_final_path_inside(const wchar_t *root, const wchar_t *final) {
     size_t n = wcslen(root);
     if (n == 0 || wcslen(final) <= n + 1u) return 0;
     return wmemcmp(final, root, n) == 0 && final[n] == L'\\';
+}
+
+/* What the refusal lines say of the volume an open file is on: its file system's name, and that
+ * it is a network share. The final paths themselves can hold a person's name, so they are not
+ * logged. */
+static const char *data_handle_volume(HANDLE h, char out[96]) {
+    wchar_t wide[MAX_PATH + 1] = L"";
+    char name[64] = "unknown";
+    FILE_REMOTE_PROTOCOL_INFO remote;
+    if (GetVolumeInformationByHandleW(h, NULL, 0, NULL, NULL, NULL, wide, MAX_PATH + 1) && wide[0]) {
+        size_t n = 0;
+        for (; wide[n] && n + 1u < sizeof(name); n++)
+            name[n] = wide[n] >= 0x20 && wide[n] < 0x7f ? (char)wide[n] : '?';
+        name[n] = '\0';
+    }
+    int is_remote = GetFileInformationByHandleEx(h, FileRemoteProtocolInfo, &remote, sizeof(remote));
+    snprintf(out, 96, "file system %s%s", name, is_remote ? ", network share" : "");
+    return out;
 }
 
 /* Open `path`, a name under `root_utf8`, for reading: the file the opened handle names must lie
@@ -1891,6 +1923,7 @@ static int data_file_open_below(const char *root_utf8, const char *path,
     if (h == INVALID_HANDLE_VALUE) return SR_DATA_OPEN_FAILED;
     BY_HANDLE_FILE_INFORMATION info;
     wchar_t *root = NULL, *final = NULL;
+    char volume[96];
     int refusal = SR_DATA_LOOSE_REFUSED_NONE;
     if (GetFileType(h) != FILE_TYPE_DISK || !GetFileInformationByHandle(h, &info) ||
         (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
@@ -1898,15 +1931,20 @@ static int data_file_open_below(const char *root_utf8, const char *path,
         fputs("host_data: LOOSE_DATA_NOT_REGULAR: a loose file is not a regular disk file; refused\n",
               stderr);
     } else if (!(root = data_root_final_path_alloc(root_utf8)) ||
-               !(final = data_handle_final_path_alloc(h))) {
-        /* Could not check is not proof of outside: its own line, the same fail-closed result. */
-        refusal = SR_DATA_LOOSE_REFUSED_UNVERIFIED;
-        fputs("host_data: LOOSE_DATA_PATH_UNVERIFIED: the final path of a loose file or of its data "
-              "root could not be read; refused\n", stderr);
+               !(final = data_handle_final_path_alloc(h, SR_DATA_FINAL_PATH_FILE))) {
+        /* Could not check is not proof of outside: its own line, the same fail-closed result. On a
+         * share this is an account that may read the file but not ask a folder above it for its
+         * name (GetFinalPathNameByHandleW asks for each one over SMB). */
+        DWORD error = GetLastError();
+        refusal = root ? SR_DATA_LOOSE_REFUSED_UNVERIFIED : SR_DATA_LOOSE_REFUSED_ROOT_UNVERIFIED;
+        fprintf(stderr, "host_data: LOOSE_DATA_PATH_UNVERIFIED: the final path of %s could not be "
+                        "read (error=%lu, %s); refused\n",
+                root ? "a loose file" : "a loose file's data root", error,
+                data_handle_volume(h, volume));
     } else if (!data_final_path_inside(root, final)) {
         refusal = SR_DATA_LOOSE_REFUSED_OUTSIDE;
-        fputs("host_data: LOOSE_DATA_OUTSIDE_ROOT: a loose file's final path is not inside its data "
-              "root; refused\n", stderr);
+        fprintf(stderr, "host_data: LOOSE_DATA_OUTSIDE_ROOT: a loose file's final path is not inside "
+                        "its data root (%s); refused\n", data_handle_volume(h, volume));
     }
     free(root);
     free(final);
@@ -2407,11 +2445,11 @@ void sr_hle_test_data_reset(int pace_ms) {
     memset(s_data_test_phase_ms, 0, sizeof(s_data_test_phase_ms));
 }
 
-/* The loose read's last refusal (SR_DATA_LOOSE_REFUSED_*; 0 after a checked read), a switch
- * that makes the Windows final-path query fail, and its containment rule on two given final
+/* The loose read's last refusal (SR_DATA_LOOSE_REFUSED_*; 0 after a checked read), the Windows
+ * final-path queries to fail (1 the data root's, 2 the file's, 3 both), and its containment rule on two given final
  * paths. POSIX needs no final path: the switch does nothing there and the rule is 0. */
 int sr_hle_test_data_loose_refusal(void) { return s_data_test_loose_refusal; }
-void sr_hle_test_data_fail_final_path(int fail) { s_data_test_fail_final_path = fail; }
+void sr_hle_test_data_fail_final_path(int whose) { s_data_test_fail_final_path = whose; }
 int sr_hle_test_data_final_path_inside(const wchar_t *root, const wchar_t *final) {
 #ifdef _WIN32
     return data_final_path_inside(root, final);
