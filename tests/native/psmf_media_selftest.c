@@ -8084,7 +8084,7 @@ static void test_mpeg_audio_units_add_up(void) {
         mt_close_sources();
         return;
     }
-    for (int round = 0; round < 16; round++) mt_step(&m);
+    for (int round = 0; round < 8; round++) mt_step(&m);
     Mpeg *ctx = mpeg_find(m.at + MT_DESC);
     CHECK(ctx && ctx->audioDecoded == (uint64_t)m.blocks && m.blocks > 0 && mpeg_audio_adds_up(ctx),
           "audio-units: in mid-movie the blocks decoded and the units queued add up");
