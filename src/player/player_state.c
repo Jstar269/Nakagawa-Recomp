@@ -6260,9 +6260,10 @@ static struct PlayerStick *player_saves_remove_stick_open(PlayerApp *app, int ga
                                                           const char *stamp, char *error,
                                                           size_t error_size);
 /* Deletes the title's own units on `stick` (NULL without one) and the plan's save folders, all
-   of them or none (#4947). */
+   of them or none (#4947). `folders_backed_up`: a backup of those folders was made first. */
 static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *stick,
-                                    const PlayerRemovalPlan *plan, const char *stamp,
+                                    const PlayerRemovalPlan *plan, bool folders_backed_up,
+                                    const char *stamp,
                                     size_t *deleted, size_t *stayed_shared,
                                     size_t *stayed_unclaimed, char *error, size_t error_size);
 static void player_saves_remove_stick_close(struct PlayerStick *stick);
@@ -6372,6 +6373,7 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
     /* Saves that go are backed up first (#1883), into the title's backup folder, which a
        removal leaves alone: adding the game again lists them under Saves. Without a backup
        nothing is deleted; only a folder that is empty when it is looked at needs none. */
+    bool folders_backed_up = false;
     if (delete_saves && plan.path_count > 0) {
         char reason[PLAYER_ERROR_DETAILS_MAX];
         for (size_t i = 0; i < plan.path_count; ++i) {
@@ -6387,14 +6389,15 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
                 if (locked) nk_platform_file_lock_release(&lock);
                 return false;
             }
+            folders_backed_up = folders_backed_up || backed_up == PLAYER_SAVES_DONE;
         }
     }
     /* Saves first when they go, so a kept Memory Stick folder never holds up
        the extracted files around it. On the shared stick only the game's own units go. */
     size_t deleted = 0;
     if (delete_saves) {
-        bool gone = player_saves_remove_all(app, stick, &plan, stamp, &deleted, &stayed_shared,
-                                            &stayed_unclaimed, error, error_size);
+        bool gone = player_saves_remove_all(app, stick, &plan, folders_backed_up, stamp, &deleted,
+                                            &stayed_shared, &stayed_unclaimed, error, error_size);
         player_saves_remove_stick_close(stick);
         stick = NULL;
         if (!gone) {
@@ -13156,8 +13159,8 @@ static void player_saves_no_backup(PlayerSavesResult result, const char *done, c
                                    char *error, size_t error_size) {
     if (result == PLAYER_SAVES_NOTHING) {
         player_saves_error(error, error_size,
-                           "Your saves changed while they were being backed up, so nothing was "
-                           "%s. Try again.", done);
+                           "Your saves changed during the backup, so nothing was %s. Try again.",
+                           done);
         return;
     }
     player_saves_error(error, error_size,
@@ -14522,13 +14525,33 @@ static bool player_saves_folder_aside(const PlayerRemovalPlan *plan, const char 
            player_saves_free_path(out, out_size, base, "", 1u, 99u);
 }
 
+/* What a message calls a save: a unit's own name, or a whole save folder's path. */
+static const char *player_saves_aside_name(const PlayerSavesAside *item) {
+    const char *leaf = item->unit ? strrchr(item->unit, '/') : NULL;
+    if (!item->unit) return item->live;
+    return leaf ? leaf + 1 : item->unit;
+}
+
+static void player_saves_no_aside_name(PlayerApp *app, const PlayerSavesAside *item, char *error,
+                                       size_t error_size) {
+    player_saves_error(error, error_size, "\"%s\" couldn't be moved aside, so nothing was removed.",
+                       player_saves_aside_name(item));
+    player_dev_log_add(app, "saves", "removal stopped: no free name to move %s aside",
+                       item->unit ? item->unit : item->live);
+}
+
 /* The title's shared units and the unclaimed ones stay. Its own ones move aside outside the
    stick, where no game lists them, into one folder. */
 static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *stick,
-                                    const PlayerRemovalPlan *plan, const char *stamp,
+                                    const PlayerRemovalPlan *plan, bool folders_backed_up,
+                                    const char *stamp,
                                     size_t *deleted, size_t *stayed_shared,
                                     size_t *stayed_unclaimed, char *error, size_t error_size) {
     const size_t unit_count = stick ? stick->units.unit_count : 0u;
+    /* An open stick with units has their backup (player_saves_remove_stick_open). Folders that
+       were empty have none, and then the messages below name none. */
+    const char *backup_note =
+        folders_backed_up || unit_count > 0u ? " A full backup was made first." : "";
     PlayerSavesAside *items =
         (PlayerSavesAside *)calloc(unit_count + PLAYER_REMOVAL_PATH_CAP, sizeof(*items));
     char base[NK_MAX_PATH + 96];
@@ -14551,8 +14574,9 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
         snprintf(base, sizeof(base), "%s%c.%s-remove-%s", stick->paths.saves,
                  nk_platform_path_separator(), plan->disc_id, stamp);
         if (!player_saves_free_path(units_aside, sizeof(units_aside), base, "", 1u, 99u)) {
-            player_saves_error(error, error_size, "No free name to move the saves aside in %s. "
-                               "Nothing was removed.", stick->paths.saves);
+            player_saves_error(error, error_size, "The saves in %s couldn't be moved aside, so "
+                               "nothing was removed.", stick->paths.saves);
+            player_dev_log_add(app, "saves", "removal stopped: no free name for %s", base);
             goto done;
         }
     }
@@ -14566,8 +14590,7 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
         item->unit = unit->path;
         if (!player_stick_join(stick->paths.stick, unit->path, item->live, sizeof(item->live)) ||
             !player_stick_join(units_aside, unit->path, item->aside, sizeof(item->aside))) {
-            player_saves_error(error, error_size, "No free name to move %s aside. Nothing was "
-                               "removed.", unit->path);
+            player_saves_no_aside_name(app, item, error, error_size);
             goto done;
         }
         ++count;
@@ -14579,16 +14602,13 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
         snprintf(item->live, sizeof(item->live), "%s", plan->paths[i].path);
         if (!player_saves_folder_aside(plan, item->live, stamp, item->aside,
                                        sizeof(item->aside))) {
-            player_saves_error(error, error_size, "No free name to move %s aside. Nothing was "
-                               "removed.", item->live);
+            player_saves_no_aside_name(app, item, error, error_size);
             goto done;
         }
         ++count;
     }
     moved = player_saves_set_aside(items, count, &refused);
     if (moved != PLAYER_SAVES_ASIDE_ALL) {
-        const char *what = items[refused].unit ? items[refused].unit : items[refused].live;
-        const char *where = items[refused].unit ? " on the shared Memory Stick" : "";
         for (size_t i = 0; i < on_stick; ++i) units_left = units_left || items[i].moved;
         if (units_left) player_saves_name_note(left, sizeof(left), &named, units_aside);
         else if (on_stick > 0u) (void)nk_platform_remove_tree(units_aside, NULL);
@@ -14596,13 +14616,12 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
             if (items[i].moved) player_saves_name_note(left, sizeof(left), &named, items[i].aside);
         }
         if (moved == PLAYER_SAVES_ASIDE_LEFT) {
-            player_saves_error(error, error_size, "%s%s could not be deleted, so the removal "
-                               "stopped. Saves that could not be moved back are in %s. The "
-                               "backups made first hold all of this game's saves.", what, where,
-                               left);
+            player_saves_error(error, error_size, "Not all saves could be deleted, so the game "
+                               "wasn't removed. Some are now in %s.%s", left, backup_note);
         } else {
-            player_saves_error(error, error_size, "%s%s could not be deleted, so nothing was "
-                               "removed. Close any program using it and try again.", what, where);
+            player_saves_error(error, error_size, "\"%s\" couldn't be deleted, so nothing was "
+                               "removed. Close programs that use it and try again.",
+                               player_saves_aside_name(&items[refused]));
         }
         player_dev_log_add(app, "saves", "removal stopped at %s%s%s", items[refused].live,
                            left[0] ? "; not moved back: " : "", left);
@@ -14615,10 +14634,8 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
             player_saves_name_note(left, sizeof(left), &named, items[i].aside);
     }
     if (named > 0u) {
-        player_saves_error(error, error_size, "This game's saves were removed, but %s could not be "
-                           "deleted. Close any program using it and delete it yourself, then "
-                           "remove the game again. The backups made first hold all of this game's "
-                           "saves.", left);
+        player_saves_error(error, error_size, "The saves were removed, but %s couldn't be deleted. "
+                           "Delete it yourself, then remove the game again.%s", left, backup_note);
         player_dev_log_add(app, "saves", "removed saves not deleted: %s", left);
         goto done;
     }
@@ -15326,13 +15343,11 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
         if (sfo != PLAYER_SAVE_SFO_PLAIN) {
             player_saves_error(error, error_size,
                                sfo == PLAYER_SAVE_SFO_ENCRYPTED
-                                   ? "\"%s\" is a PSP save Nakagawa can't read yet, because it is "
-                                     "encrypted. No save was added."
+                                   ? "\"%s\" is an encrypted PSP save. Nakagawa can't read those "
+                                     "yet, so it wasn't added."
                                : sfo == PLAYER_SAVE_SFO_NOT_READ
-                                   ? "The PARAM.SFO in \"%s\" could not be opened or read, so the "
-                                     "save could not be checked. No save was added."
-                                   : "\"%s\" has a PARAM.SFO that can't be read, so the save may be "
-                                     "damaged. No save was added.", name);
+                                   ? "\"%s\" couldn't be opened, so it wasn't added."
+                                   : "\"%s\" may be damaged, so it wasn't added.", name);
             player_dev_log_add(app, "saves", "add of %s refused: PARAM.SFO %s (mode 0x%02x)", name,
                                sfo == PLAYER_SAVE_SFO_ENCRYPTED  ? "marks it encrypted"
                                : sfo == PLAYER_SAVE_SFO_NOT_READ ? "could not be read"
