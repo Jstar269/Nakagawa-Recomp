@@ -47,6 +47,11 @@ class LockValidationTests(unittest.TestCase):
             with self.assertRaises(pspdev_lock.LockError):
                 pspdev_lock.validate_lock(data)
 
+    def test_distribution_commit_must_be_a_full_commit(self) -> None:
+        data = copy.deepcopy(self.lock)
+        data["distribution"]["commit"] = self.lock["distribution"]["commit"][:7]
+        self._refused(data, "distribution.commit must be a lowercase full 40-hex commit")
+
     def test_moving_or_unofficial_repository_fails(self) -> None:
         data = copy.deepcopy(self.lock)
         data["components"]["pspsdk"]["repository"] = (
@@ -62,6 +67,13 @@ class LockValidationTests(unittest.TestCase):
         with self.assertRaises(pspdev_lock.LockError) as ctx:
             pspdev_lock.validate_lock(data)
         self.assertIn("unknown keys", str(ctx.exception))
+
+    def test_every_level_rejects_an_undeclared_key(self) -> None:
+        for where in ("$", "snapshot", "distribution", "local_verification"):
+            with self.subTest(where=where):
+                data = copy.deepcopy(self.lock)
+                (data if where == "$" else data[where])["extra"] = "x"
+                self._refused(data, f"{where} has unknown keys: ['extra']")
 
     def test_release_formats_are_strict(self) -> None:
         data = copy.deepcopy(self.lock)
@@ -93,6 +105,11 @@ class LockValidationTests(unittest.TestCase):
                 data["schema"] = bad_schema
                 with self.assertRaises(pspdev_lock.LockError):
                     pspdev_lock.validate_lock(data)
+
+    def test_another_schema_number_is_refused(self) -> None:
+        data = copy.deepcopy(self.lock)
+        data["schema"] = pspdev_lock.SCHEMA + 1
+        self._refused(data, f"schema must be {pspdev_lock.SCHEMA}")
 
     def test_invalid_release_calendar_date_fails(self) -> None:
         for bad_release in ("v20261399", "v20260230", "v20260000"):
@@ -145,6 +162,16 @@ class LockValidationTests(unittest.TestCase):
                 with self.assertRaises(pspdev_lock.LockError) as ctx:
                     pspdev_lock.validate_lock(data)
                 self.assertIn("absolute path", str(ctx.exception))
+
+    def test_a_posix_private_path_may_end_the_value(self) -> None:
+        data = copy.deepcopy(self.lock)
+        data["local_verification"]["installation_method"] = "/" + "root"
+        self._refused(data, "host-specific/private absolute path")
+
+    def test_a_tilde_inside_a_word_is_not_a_home_path(self) -> None:
+        data = copy.deepcopy(self.lock)
+        data["local_verification"]["installation_method"] = "prefix~/lib"
+        pspdev_lock.validate_lock(data)
 
     def test_urls_and_relative_paths_in_free_text_stay_valid(self) -> None:
         for value in (
@@ -231,6 +258,13 @@ class LockValidationTests(unittest.TestCase):
         )
         self._refused(data, "avoid asserting")
 
+    def test_the_release_disclaimer_is_read_in_any_case(self) -> None:
+        data = copy.deepcopy(self.lock)
+        data["snapshot"]["relationship_to_distribution"] = (
+            "These heads do NOT ASSERT that they built the release artifacts."
+        )
+        pspdev_lock.validate_lock(data)
+
     def test_distribution_repository_must_be_the_official_repository(self) -> None:
         data = copy.deepcopy(self.lock)
         data["distribution"]["repository"] = "https://github.com/pspdev/pspdev-mirror"
@@ -251,6 +285,33 @@ class LockValidationTests(unittest.TestCase):
         data = copy.deepcopy(self.lock)
         del data["local_verification"]["tool_versions"]["mksfoex"]
         self._refused(data, "missing=['mksfoex']")
+
+    def test_a_tool_version_must_be_a_string(self) -> None:
+        data = copy.deepcopy(self.lock)
+        data["local_verification"]["tool_versions"]["psp-gcc"] = 5
+        self._refused(data, "tool_versions.psp-gcc must be a string")
+
+    def test_local_verification_must_be_an_object(self) -> None:
+        # A list of the right key names would pass a check of the names alone.
+        data = copy.deepcopy(self.lock)
+        data["local_verification"] = list(data["local_verification"])
+        self._refused(data, "local_verification must be a JSON object")
+
+    def test_a_missing_host_platform_is_refused_by_name(self) -> None:
+        data = copy.deepcopy(self.lock)
+        del data["local_verification"]["host_platform"]
+        self._refused(data, "missing required keys: ['host_platform']")
+
+    def test_local_verification_text_must_be_a_non_empty_string(self) -> None:
+        for field, bad, message in (
+            ("installation_method", 7, "must be a string"),
+            ("installation_method", "", "must not be empty"),
+            ("host_platform", 7, "must be a string"),
+        ):
+            with self.subTest(field=field, value=bad):
+                data = copy.deepcopy(self.lock)
+                data["local_verification"][field] = bad
+                self._refused(data, f"local_verification.{field} {message}")
 
     def test_local_verification_status_is_pending_local_or_complete(self) -> None:
         data = copy.deepcopy(self.lock)
@@ -274,6 +335,31 @@ class LockValidationTests(unittest.TestCase):
         data["local_verification"]["status"] = "complete"
         self._refused(data, "evidence remains pending")
 
+    def test_complete_status_refuses_each_kind_of_pending_evidence(self) -> None:
+        for section, field in (
+            ("distribution", "archive_sha256"),
+            ("distribution", "container_digest"),
+            ("local_verification", "installation_method"),
+            ("local_verification", "host_platform"),
+        ):
+            with self.subTest(field=field):
+                data = copy.deepcopy(self.lock)
+                data[section][field] = None
+                self._refused(data, "evidence remains pending")
+
+    def _pending_tool_lock(self) -> dict[str, Any]:
+        """The committed lock with one tool version still to be checked."""
+        data = copy.deepcopy(self.lock)
+        data["local_verification"]["status"] = "pending_local"
+        data["local_verification"]["tool_versions"]["psp-gcc"] = None
+        return data
+
+    def test_a_missing_tool_version_is_the_only_pending_evidence(self) -> None:
+        self.assertEqual(
+            pspdev_lock.validate_lock(self._pending_tool_lock()),
+            ["local tool identities are pending: psp-gcc"],
+        )
+
     def test_require_local_refuses_pending_evidence(self) -> None:
         data = copy.deepcopy(self.lock)
         data["distribution"]["archive_sha256"] = None
@@ -292,6 +378,16 @@ class LockValidationTests(unittest.TestCase):
         data = copy.deepcopy(self.lock)
         data["policy"]["tracked_generated_binaries_require_manifest"] = False
         self._refused(data, "must remain true")
+
+    def test_policy_values_must_be_booleans(self) -> None:
+        data = copy.deepcopy(self.lock)
+        data["policy"]["tracked_generated_binaries_require_manifest"] = 1
+        self._refused(data, "tracked_generated_binaries_require_manifest must be a boolean")
+
+    def test_load_lock_refuses_a_path_that_is_not_a_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaisesRegex(pspdev_lock.LockError, "cannot read"):
+                pspdev_lock.load_lock(Path(td))
 
     def test_empty_strings_are_refused(self) -> None:
         data = copy.deepcopy(self.lock)
@@ -350,6 +446,25 @@ class LockValidationTests(unittest.TestCase):
         self.assertTrue(a.endswith("\n"))
         self.assertEqual(json.loads(a), self.lock)
 
+    def test_canonical_json_is_two_space_sorted_ascii(self) -> None:
+        self.assertEqual(
+            pspdev_lock.canonical_json({"b": 1, "a": "caf\u00e9"}),
+            '{\n  "a": "caf\\u00e9",\n  "b": 1\n}\n',
+        )
+
+    def test_report_lists_pending_items_instead_of_none(self) -> None:
+        report = pspdev_lock.render_report(self.lock, ["item one", "item two"])
+        self.assertIn("- item one\n- item two\n", report)
+        self.assertNotIn("- None.", report)
+
+    def test_report_rows_follow_component_name_order(self) -> None:
+        data = copy.deepcopy(self.lock)
+        names = sorted(data["components"])
+        data["components"] = {name: data["components"][name] for name in reversed(names)}
+        report = pspdev_lock.render_report(data, [])
+        positions = [report.index(f"| `{name}` |") for name in names]
+        self.assertEqual(positions, sorted(positions))
+
     def test_report_is_deterministic_and_has_every_component(self) -> None:
         pending = pspdev_lock.validate_lock(copy.deepcopy(self.lock))
         a = pspdev_lock.render_report(self.lock, pending)
@@ -357,6 +472,39 @@ class LockValidationTests(unittest.TestCase):
         self.assertEqual(a, b)
         for component in pspdev_lock.EXPECTED_COMPONENTS:
             self.assertIn(f"`{component}`", a)
+
+    def test_cli_defaults_to_the_committed_lock(self) -> None:
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            self.assertEqual(pspdev_lock.main([]), 0)
+        self.assertIn(f"pspdev_lock: complete: {LOCK_PATH}", stdout.getvalue())
+
+    def test_cli_names_the_pending_items_of_a_pending_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            path = root / "lock.json"
+            path.write_text(json.dumps(self._pending_tool_lock()), encoding="utf-8")
+            report = root / "report.md"
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                code = pspdev_lock.main(["--lock", str(path), "--report", str(report)])
+            self.assertEqual(code, 0)
+            self.assertIn("valid with 1 pending local item(s)", stdout.getvalue())
+            self.assertIn("pending: local tool identities are pending: psp-gcc", stdout.getvalue())
+            self.assertIn("- local tool identities are pending: psp-gcc",
+                          report.read_text(encoding="utf-8"))
+
+    def test_cli_creates_the_parent_folders_of_requested_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "canonical" / "nested" / "lock.json"
+            report = Path(td) / "reports" / "nested" / "lock.md"
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = pspdev_lock.main(
+                    ["--lock", str(LOCK_PATH), "--json-out", str(out), "--report", str(report)]
+                )
+            self.assertEqual(code, 0)
+            self.assertTrue(out.is_file())
+            self.assertTrue(report.is_file())
 
     def test_cli_writes_only_requested_outputs(self) -> None:
         with tempfile.TemporaryDirectory() as td:
