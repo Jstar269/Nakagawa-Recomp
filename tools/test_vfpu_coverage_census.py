@@ -266,7 +266,7 @@ class VfpuCoverageCensusTests(unittest.TestCase):
         for record in records:
             self.assertTrue(record["interpreter_supported"])
             self.assertEqual(record["aot_disposition"], "aot-direct")
-            self.assertEqual(census.agreement_status(record), "agree-supported")
+            self.assertEqual(census.agreement_status(record), "agree-supported-direct")
 
     def test_vcrs_single_is_unmodeled_and_fail_closed(self):
         # vcrs.s executes on a PSP (PSP-VFPU-UNMODELED-001), but its rule is not established.
