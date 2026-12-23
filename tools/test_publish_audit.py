@@ -3947,6 +3947,38 @@ class CommittedTreeMaterializationTests(unittest.TestCase):
             self.assertFalse(written[0].exists(), written[0])
 
 
+def _commit_pinned_tree(repo: Path, manifest: str, profile_path: str, files: dict[str, bytes],
+                        components: list[dict] | None, declared: tuple[str, ...] = (),
+                        profile: bool = True) -> str:
+    """Commit exactly ``files`` plus a manifest of ``components`` (none when ``None``).
+
+    With ``profile`` the commit carries a publication profile whose ``include_paths`` are the
+    commit's own paths plus ``declared``.
+    """
+    for path in sorted(repo.rglob("*"), reverse=True):
+        if ".git" in path.relative_to(repo).parts:
+            continue
+        if path.is_file():
+            path.unlink()
+        else:
+            path.rmdir()
+    tree = dict(files)
+    if components is not None:
+        tree[manifest] = (json.dumps({"components": components}, indent=2) + "\n").encode("utf-8")
+    if profile:
+        include = sorted({*tree, profile_path, *declared})
+        tree[profile_path] = (json.dumps({"include_paths": include}, indent=2) + "\n").encode("utf-8")
+    for rel, data in tree.items():
+        target = repo.joinpath(*rel.split("/"))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    run_git(["add", "-A"], cwd=repo, check=True, capture_output=True)
+    run_git(["commit", "-q", "--allow-empty", "-m", "tree"], cwd=repo, check=True, capture_output=True)
+    head: str = run_git(["rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True,
+                        text=True).stdout.strip()
+    return head
+
+
 class BinaryWaiverPinTests(unittest.TestCase):
     """A binary waiver approves bytes, not a path.
 
@@ -4003,34 +4035,8 @@ class BinaryWaiverPinTests(unittest.TestCase):
 
     def _commit(self, files: dict[str, bytes], components: list[dict] | None,
                 declared: tuple[str, ...] = (), profile: bool = True) -> str:
-        """Commit exactly ``files`` plus a manifest of ``components`` (none when ``None``).
-
-        With ``profile`` the commit carries a publication profile whose ``include_paths`` are the
-        commit's own paths plus ``declared``.
-        """
-        for path in sorted(self.repo.rglob("*"), reverse=True):
-            if ".git" in path.relative_to(self.repo).parts:
-                continue
-            if path.is_file():
-                path.unlink()
-            else:
-                path.rmdir()
-        tree = dict(files)
-        if components is not None:
-            tree[self.MANIFEST] = (json.dumps({"components": components}, indent=2) + "\n").encode("utf-8")
-        if profile:
-            include = sorted({*tree, self.PROFILE, *declared})
-            tree[self.PROFILE] = (json.dumps({"include_paths": include}, indent=2) + "\n").encode("utf-8")
-        for rel, data in tree.items():
-            target = self.repo.joinpath(*rel.split("/"))
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
-        run_git(["add", "-A"], cwd=self.repo, check=True, capture_output=True)
-        run_git(["commit", "-q", "--allow-empty", "-m", "tree"], cwd=self.repo, check=True, capture_output=True)
-        head: str = run_git(["rev-parse", "HEAD"], cwd=self.repo, check=True, capture_output=True,
-                            text=True).stdout.strip()
-        return head
-
+        """Commit exactly ``files`` plus a manifest of ``components`` (see _commit_pinned_tree)."""
+        return _commit_pinned_tree(self.repo, self.MANIFEST, self.PROFILE, files, components, declared, profile)
     def _run(self, candidate: str, base: str | None, public_scope: bool = True) -> tuple[int, str]:
         import contextlib  # noqa: PLC0415
         import io  # noqa: PLC0415
@@ -4336,6 +4342,269 @@ class BinaryWaiverPinTests(unittest.TestCase):
             code, output = self._run(candidate, empty)
             self.assertEqual(code, 2, output)
             self.assertIn("--trusted-base names no commit", output)
+
+
+def _png(width: int = 2, height: int = 2, *, before_iend: bytes = b"", after_iend: bytes = b"",
+         interlace: int = 0, idat_tail: bytes = b"", before_idat: bytes = b"", colour: int = 2,
+         idat: bytes | None = None) -> bytes:
+    """A real 8-bit PNG of zero samples (RGB unless ``colour`` says otherwise), with optional extra
+    chunks and bytes; ``idat`` replaces the image data's compressed stream."""
+    import struct  # noqa: PLC0415
+    import zlib  # noqa: PLC0415
+
+    def chunk(kind: bytes, body: bytes) -> bytes:
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+    samples = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[colour]
+    rows = b"".join(b"\0" + bytes(width * samples) for _ in range(height))
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, colour, 0, 0, interlace))
+            + before_idat
+            + chunk(b"IDAT", (zlib.compress(rows) if idat is None else idat) + idat_tail)
+            + before_iend + chunk(b"IEND", b"") + after_iend)
+
+
+def _png_chunk(kind: bytes, body: bytes) -> bytes:
+    import struct  # noqa: PLC0415
+    import zlib  # noqa: PLC0415
+
+    return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+
+class PendingBinaryTests(unittest.TestCase):
+    """#5111: before admission, the local hooks accepted any binary the branch pinned itself.
+
+    Failing before: the local hook (``--admission-pending-base``, no ``--trusted-base``) held a waiver
+    only to the audited manifest's own pin, so a re-pinned replacement of an approved PNG, a pinned
+    ``.zip`` and a PNG with data after its end all passed it. Now the hook holds waivers to the merge
+    base, and a binary new to the base passes only as a clean PNG under ``docs/media/`` or
+    ``docs/images/``. ``MAGIC`` stays out of the admission-pending codes.
+    """
+
+    SHOT = BinaryWaiverPinTests.SHOT
+    PNG = BinaryWaiverPinTests.PNG
+    OTHER_PNG = BinaryWaiverPinTests.OTHER_PNG
+    MANIFEST = BinaryWaiverPinTests.MANIFEST
+    PROFILE = BinaryWaiverPinTests.PROFILE
+    _component = staticmethod(BinaryWaiverPinTests._component)
+
+    def _commit(self, files: dict[str, bytes], components: list[dict] | None,
+                declared: tuple[str, ...] = (), profile: bool = True) -> str:
+        return _commit_pinned_tree(self.repo, self.MANIFEST, self.PROFILE, files, components, declared, profile)
+
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory(prefix="nk-pending-binary-")
+        self.addCleanup(scratch.cleanup)
+        self.repo = Path(scratch.name) / "repo"
+        self.outside = Path(scratch.name) / "outside"
+        self.repo.mkdir()
+        self.outside.mkdir()
+        environ = mock.patch.dict(os.environ)
+        environ.start()
+        self.addCleanup(environ.stop)
+        os.environ.pop("GITHUB_ACTIONS", None)
+        run_git(["init", "-q"], cwd=self.repo, check=True, capture_output=True)
+        self.base_files = {self.SHOT: self.PNG}
+        self.base_components = [self._component(self.SHOT, self.PNG)]
+        self.base = self._commit(self.base_files, self.base_components)
+
+    def _local(self, files: dict[str, bytes], components: list[dict]) -> tuple[int, dict[str, set[str]]]:
+        """Commit the branch's tree and run the local hook's audit on it: the codes per path."""
+        self._commit(files, components)
+        listing = run_git(["ls-files"], cwd=self.repo, check=True, capture_output=True, text=True).stdout.split()
+        policy, export = hermetic_policy(self.outside, listing)
+        argv = ["--repo-root", str(self.repo), "--tracked-only", "--policy", str(policy), "--export",
+                str(export), "--admission-pending-base", self.base]
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = publish_audit.main(argv)
+        codes: dict[str, set[str]] = {}
+        for line in (out.getvalue() + err.getvalue()).splitlines():
+            parts = line.split(": ", 2)
+            if len(parts) == 3 and re.fullmatch(r"[A-Z_]+", parts[0]):
+                codes.setdefault(parts[1], set()).add(parts[0])
+        return code, codes
+
+    def _with(self, path: str, data: bytes) -> tuple[int, dict[str, set[str]]]:
+        return self._local({**self.base_files, path: data},
+                           [*self.base_components, self._component(path, data)])
+
+    def test_a_re_pinned_replacement_of_an_approved_png_is_refused_locally(self) -> None:
+        code, codes = self._local({self.SHOT: self.OTHER_PNG},
+                                  [self._component(self.SHOT, self.OTHER_PNG)])
+        self.assertEqual(code, 1)
+        self.assertIn("APPROVED_BINARY_CHANGED", codes.get(self.SHOT, set()))
+
+    def test_a_pinned_binary_that_is_not_a_screenshot_is_refused(self) -> None:
+        cases = {
+            "docs/media/pack.zip": b"PK\x03\x04" + bytes(40),
+            "docs/media/shot.png": _png(after_iend=b"PK\x03\x04hidden"),
+            "docs/shot2.png": _png(),             # a clean PNG outside the two folders
+            "assets/tool.bin": b"\x7fELF" + bytes(40),
+        }
+        for path, data in cases.items():
+            with self.subTest(path=path):
+                code, codes = self._with(path, data)
+                self.assertEqual(code, 1, codes)
+                self.assertIn("BINARY_NOT_ADMITTED", codes.get(path, set()), codes)
+                self.assertIn("MAGIC", codes.get(path, set()), codes)
+
+    def test_a_clean_screenshot_passes_before_admission(self) -> None:
+        for folder in ("docs/media", "docs/images"):
+            with self.subTest(folder=folder):
+                path = f"{folder}/new-shot.png"
+                code, codes = self._with(path, _png(64, 32))
+                self.assertEqual(codes.get(path, set()), set(), codes)
+
+    def test_magic_never_joins_the_admission_pending_codes(self) -> None:
+        self.assertNotIn("MAGIC", publish_audit.ADMISSION_PENDING_CODES)
+        self.assertNotIn("BINARY_NOT_ADMITTED", publish_audit.ADMISSION_PENDING_CODES)
+
+    def test_what_a_clean_png_is(self) -> None:
+        refusal = publish_audit.pending_binary_refusal
+        good = "docs/media/a.png"
+        self.assertIsNone(refusal(good, _png()))
+        self.assertIsNone(refusal(good, _png(before_idat=_png_chunk(b"pHYs", bytes(9)))))
+        bad = {
+            "text chunk": _png(before_iend=_png_chunk(b"tEXt", b"Comment\0hello")),
+            "private chunk": _png(before_iend=_png_chunk(b"prVt", b"x")),
+            "bytes after IEND": _png(after_iend=b"\0"),
+            "data after the stream": _png(idat_tail=b"more"),
+            "interlaced": _png(interlace=1),
+            "too wide": _png(width=publish_audit.PENDING_PNG_MAX_SIDE + 1, height=1),
+            "no signature": _png()[8:],
+            "cut short": _png()[:-6],
+        }
+        for name, data in bad.items():
+            with self.subTest(name=name):
+                self.assertIsNotNone(refusal(good, data))
+        wrong_crc = bytearray(_png())
+        wrong_crc[30] ^= 1  # inside IHDR's CRC
+        self.assertIsNotNone(refusal(good, bytes(wrong_crc)))
+        self.assertIsNotNone(refusal("docs/media/a.gif", _png()))
+
+    # A payload the picture does not show, hidden in an allowed chunk (review of 1a35cf39).
+    HIDDEN = b"PK\x03\x04" + bytes(range(256)) * 16
+
+    def _assert_refused(self, data: bytes) -> None:
+        """The local hook refuses ``data`` as a new screenshot, with a finding and no traceback."""
+        path = "docs/media/hidden.png"
+        self.assertIsNotNone(publish_audit.pending_binary_refusal(path, data))
+        code, codes = self._with(path, data)
+        self.assertEqual(code, 1, codes)
+        self.assertIn("BINARY_NOT_ADMITTED", codes.get(path, set()), codes)
+
+    def _assert_clean(self, data: bytes) -> None:
+        self.assertIsNone(publish_audit.pending_binary_refusal("docs/media/a.png", data))
+
+    def test_every_allowed_chunk_at_its_own_size_passes_the_hook(self) -> None:
+        chunks = b"".join(_png_chunk(kind, body) for kind, body in (
+            (b"gAMA", (45455).to_bytes(4, "big")), (b"cHRM", bytes(32)), (b"sRGB", b"\0"),
+            (b"sBIT", b"\x08\x08\x08"), (b"pHYs", bytes(8) + b"\x01"), (b"PLTE", bytes(6)),
+            (b"tRNS", bytes(6)), (b"bKGD", bytes(6))))
+        path = "docs/media/full.png"
+        code, codes = self._with(path, _png(64, 32, before_idat=chunks))
+        self.assertEqual(codes.get(path, set()), set(), codes)
+
+    def test_a_payload_in_gama_is_refused(self) -> None:
+        self._assert_clean(_png(before_idat=_png_chunk(b"gAMA", bytes(4))))
+        self._assert_refused(_png(before_idat=_png_chunk(b"gAMA", bytes(4) + self.HIDDEN)))
+
+    def test_a_payload_in_chrm_is_refused(self) -> None:
+        self._assert_clean(_png(before_idat=_png_chunk(b"cHRM", bytes(32))))
+        self._assert_refused(_png(before_idat=_png_chunk(b"cHRM", bytes(32) + self.HIDDEN)))
+
+    def test_a_payload_in_srgb_is_refused(self) -> None:
+        self._assert_clean(_png(before_idat=_png_chunk(b"sRGB", b"\3")))
+        self._assert_refused(_png(before_idat=_png_chunk(b"sRGB", b"\0" + self.HIDDEN)))
+        self._assert_refused(_png(before_idat=_png_chunk(b"sRGB", b"\x04")))
+
+    def test_a_payload_in_phys_is_refused(self) -> None:
+        self._assert_refused(_png(before_idat=_png_chunk(b"pHYs", bytes(9) + self.HIDDEN)))
+        self._assert_refused(_png(before_idat=_png_chunk(b"pHYs", bytes(8) + b"\x02")))
+
+    def test_a_payload_in_sbit_is_refused(self) -> None:
+        # Its size is the colour type's sample count: 3 for RGB, 1 for grey, 4 for RGBA.
+        self._assert_clean(_png(before_idat=_png_chunk(b"sBIT", b"\x05\x06\x05")))
+        self._assert_clean(_png(colour=0, before_idat=_png_chunk(b"sBIT", b"\x08")))
+        self._assert_clean(_png(colour=6, before_idat=_png_chunk(b"sBIT", b"\x08" * 4)))
+        self._assert_refused(_png(colour=0, before_idat=_png_chunk(b"sBIT", b"\x08\x08\x08")))
+        self._assert_refused(_png(before_idat=_png_chunk(b"sBIT", b"\x08\x08\x08" + self.HIDDEN)))
+        self._assert_refused(_png(before_idat=_png_chunk(b"sBIT", b"\x08\x09\x08")))
+
+    def test_a_payload_in_bkgd_is_refused(self) -> None:
+        palette = _png_chunk(b"PLTE", bytes(6))
+        self._assert_clean(_png(colour=0, before_idat=_png_chunk(b"bKGD", bytes(2))))
+        self._assert_clean(_png(colour=3, before_idat=palette + _png_chunk(b"bKGD", b"\1")))
+        self._assert_refused(_png(colour=0, before_idat=_png_chunk(b"bKGD", bytes(6))))
+        self._assert_refused(_png(before_idat=_png_chunk(b"bKGD", bytes(6) + self.HIDDEN)))
+        self._assert_refused(_png(colour=3, before_idat=palette + _png_chunk(b"bKGD", b"\2")))
+
+    def test_a_payload_in_trns_is_refused(self) -> None:
+        palette = _png_chunk(b"PLTE", bytes(12))  # four entries
+        self._assert_clean(_png(before_idat=_png_chunk(b"tRNS", bytes(6))))
+        self._assert_clean(_png(colour=0, before_idat=_png_chunk(b"tRNS", bytes(2))))
+        self._assert_clean(_png(colour=3, before_idat=palette + _png_chunk(b"tRNS", bytes(4))))
+        self._assert_refused(_png(before_idat=_png_chunk(b"tRNS", bytes(6) + self.HIDDEN)))
+        self._assert_refused(_png(colour=3, before_idat=palette + _png_chunk(b"tRNS", bytes(5))))
+        self._assert_refused(_png(colour=6, before_idat=_png_chunk(b"tRNS", bytes(6))))
+
+    def test_a_payload_in_plte_is_refused(self) -> None:
+        self._assert_clean(_png(before_idat=_png_chunk(b"PLTE", bytes(768))))
+        self._assert_clean(_png(colour=3, before_idat=_png_chunk(b"PLTE", bytes(768))))
+        # The reviewer's case: a payload as a colour-type-2 image's suggested palette.
+        self._assert_refused(_png(before_idat=_png_chunk(b"PLTE", self.HIDDEN[:4095])))
+        self._assert_refused(_png(before_idat=_png_chunk(b"PLTE", bytes(769 * 3))))
+        self._assert_refused(_png(before_idat=_png_chunk(b"PLTE", bytes(7))))
+        self._assert_refused(_png(colour=0, before_idat=_png_chunk(b"PLTE", bytes(6))))
+        self._assert_refused(_png(colour=3))  # a palette image needs its PLTE
+
+    def test_an_icc_profile_is_refused(self) -> None:
+        """``iCCP`` is refused outright: no PNG in the repository carries one (checked 2026-12-20)."""
+        import zlib  # noqa: PLC0415
+
+        self._assert_refused(_png(before_idat=_png_chunk(b"iCCP", b"icc\0\0" + zlib.compress(self.HIDDEN))))
+
+    def test_chunks_come_in_the_specification_order(self) -> None:
+        pixels = _png_chunk(b"pHYs", bytes(9))
+        self._assert_clean(_png(before_idat=pixels))
+        self._assert_refused(_png(before_iend=pixels))                       # after the image data
+        self._assert_refused(_png(before_iend=_png_chunk(b"PLTE", bytes(6))))
+        # The image data is one run: nothing between two IDAT chunks.
+        import zlib  # noqa: PLC0415
+
+        rows = zlib.compress(b"\0" + bytes(6) + b"\0" + bytes(6))
+        split = _png_chunk(b"IDAT", rows[:4]) + _png_chunk(b"gAMA", bytes(4)) + _png_chunk(b"IDAT", rows[4:])
+        self._assert_clean(_png(idat=b"", before_iend=_png_chunk(b"IDAT", rows[:4]) + _png_chunk(b"IDAT", rows[4:])))
+        self._assert_refused(_png(idat=b"", before_iend=split))
+        # gAMA, cHRM, sRGB and sBIT come before PLTE; tRNS and bKGD after it.
+        self._assert_refused(_png(before_idat=_png_chunk(b"PLTE", bytes(6)) + _png_chunk(b"gAMA", bytes(4))))
+        self._assert_refused(_png(before_idat=_png_chunk(b"tRNS", bytes(6)) + _png_chunk(b"PLTE", bytes(6))))
+
+    def test_image_data_that_is_not_deflate_is_a_finding_not_a_traceback(self) -> None:
+        self._assert_refused(_png(idat=b"\x78\x9c" + b"\xff" * 32))
+
+    def test_with_no_merge_base_the_local_hook_holds_no_binary_waiver(self) -> None:
+        """No ``origin/main`` to take a merge base from: the hook cannot tell an approved binary from a
+        re-pinned replacement, so it refuses every waived binary. Failing before: the re-pinned
+        replacement passed, held only to the branch's own pin. A hosted run is unchanged."""
+        self.base = "refs/heads/no-such-branch"
+        # A clean screenshot under docs/media/ too: with no base it may be a re-pinned replacement.
+        media = "docs/media/approved.png"
+        for path, data in ((self.SHOT, self.OTHER_PNG), (self.SHOT, self.PNG), (media, _png(4, 4)), (media, _png())):
+            with self.subTest(path=path, size=len(data)):
+                code, codes = self._local({path: data}, [self._component(path, data)])
+                self.assertEqual(code, 1, codes)
+                self.assertIn("BINARY_NOT_ADMITTED", codes.get(path, set()), codes)
+        # The assets/vfpu/ exemption holds a table to the base's bytes, so with no base it holds none.
+        table = "assets/vfpu/table.dat"
+        files = {self.SHOT: self.PNG, table: bytes([0x13, 0x37, 0x00, 0x01]) * 64}
+        code, codes = self._local(files, [self._component(self.SHOT, self.PNG)])
+        self.assertIn("MAGIC_UNKNOWN", codes.get(table, set()), codes)
+        with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}):
+            code, codes = self._local(files, [self._component(self.SHOT, self.PNG)])
+        self.assertNotIn("BINARY_NOT_ADMITTED", codes.get(self.SHOT, set()), codes)
+        self.assertNotIn("MAGIC_UNKNOWN", codes.get(table, set()), codes)
 
 
 class ByteBindingTests(unittest.TestCase):
