@@ -2563,7 +2563,7 @@ and far planes for the PSP's screen, so surfaces that lie less than one 16-bit s
 against each other (z-fighting), and the flicker is easier to see above 1x. This feature gives the Vulkan renderer a
 32-bit float depth buffer for every game, with no per-title data (#2051). It is guest-visible (section 11.1):
 section 11.3.12 is its entry and says what the guest can observe; this section says how it tests. The code is in
-`src/rt/gpu_sdl3vk/ge_gpu.c` (`s_depth_fmt`, `depth_unorm`, `depth_texel`, `PipeKey.zbias`).
+`src/rt/gpu_sdl3vk/ge_gpu.c` (`s_depth_fmt`, `depth_unorm`, `depth_texel`, `PipeKey.zbias`, `depth_lean`).
 
 - **Setting.** The `depth` key of the `SR_ACE` launch line (section 10.1): `depth=32`, or `depth=off`, the same as no
   key. It is an Enhanced part and needs no `tier=ace`. The renderer reads it once when it starts; there is no
@@ -2583,11 +2583,14 @@ section 11.3.12 is its entry and says what the guest can observe; this section s
     where the PSP's test sees two equal values (its strict tests fail them, its or-equal tests pass them). This is
     what removes z-fighting.
   - LEQUAL and GEQUAL with depth writes off (decals, shadows and many effect passes): the fragment's depth leans
-    toward passing by a depth bias of 64 units of the primitive's float exponent (`DEPTH32_TIE_BIAS`), at most a
-    quarter of a 16-bit step. A surface drawn on the plane it lies on, from other vertices, then passes as it does at
-    16 bits instead of failing on float rounding, and as the draw writes no depth, no stored value moves. The same
-    lean also passes such a draw where its surface lies less than the bias behind the stored one, across a step
-    boundary too, where the PSP fails it.
+    toward passing (`depth_lean`). A surface drawn on the plane it lies on, from other vertices, then passes as it does
+    at 16 bits, and as the draw writes no depth, no stored value moves. The lean covers the two ways the depths of
+    such a pair differ. The vertex transform rounds a vertex's depth to a few hundredths of a step, so the lean is
+    about a quarter of a 16-bit step (at most 0.29). And each vertex is snapped to the PSP's 1/16 pixel, which moves
+    a tilted plane's depth at a pixel by up to what it changes over an eighth of a guest pixel, so the lean adds that
+    (a slope bias): next to nothing on a far surface, and a step or more on a near, steep one, whose steps
+    are far smaller than a pixel. The same lean also passes such a draw where its surface lies less than the lean
+    behind the stored one, across a step boundary too, where the PSP fails it.
   - EQUAL and NOTEQUAL compare unrounded values. A pass drawn again from the same vertices (a second texture or a
     lighting pass) has the same depth and gets the PSP's answer. A different surface that rounds to the same step
     without lying exactly on the stored one fails EQUAL, where the PSP passes it.
@@ -2601,8 +2604,8 @@ section 11.3.12 is its entry and says what the guest can observe; this section s
     cut line can lie almost a whole step from the surface it was drawn on, so lines show this most.
 
   ALWAYS, NEVER and clear mode are unchanged, and so is the minz/maxz range test, which rounds the fragment's depth
-  to a step in `psp.frag`, except that on a draw with the lean a device may give the shader the leaned depth, which
-  can move a pixel within a quarter step of the range's edge to the other side.
+  to a step in `psp.frag`, except that a draw with the lean gives the shader the leaned depth, which can move a pixel
+  that lies within the lean of the range's edge to the other side.
 - **What the guest reads.** Depth crosses to and from guest memory at 16 bits. An upload of guest depth stores step /
   65535, the value a draw at that step stores (`depth_unorm`), so a draw at that step passes EQUAL against it. A
   readback rounds each value to the nearest step (`depth_texel`), as the 16-bit attachment's conversion does. The
@@ -2632,6 +2635,11 @@ section 11.3.12 is its entry and says what the guest can observe; this section s
     key on the near surface shows at every pixel;
   - decal: a quad drawn on its base's plane from other vertices with GEQUAL, and with LEQUAL, and depth writes off,
     covers every pixel it spans, with the key on and off;
+  - 3D: the same through a perspective camera, on planes 60 to 6000 units away and up to 63 degrees off facing it,
+    with the near plane at 65535 and at 0, transformed by `ge.c` and by the GPU: with the key on, a decal with its own
+    corners covers every pixel it spans, an EQUAL pass over the same vertices covers them all, and where the plane is
+    flat or far a surface 0.3 of a step behind that writes depth shows at no pixel (with the key off it z-fights),
+    nor does a draw 0.6 of a step behind that writes none;
   - depth-equal: the base's own vertices drawn again with EQUAL cover every pixel; one step nearer, none;
   - upload: every 16-bit value written by the CPU reads back from the device unchanged, and a quad at a written
     step passes EQUAL against it while one a step away fails, from 0 to 65535;
@@ -4235,8 +4243,8 @@ The feature of section 10.20 (#2051). How it tests is described there; this entr
   makes the buffer, or `ACE_MODE: depth unavailable (...)` when the device cannot.
 - **What it changes:** the colour of pixels where two surfaces lie within one 16-bit depth step of each other, in the
   ways section 10.20 lists for each depth test: z-fighting surfaces show the nearer one, a draw that writes no depth
-  with LEQUAL or GEQUAL can pass up to a quarter step behind, an EQUAL pass on a different surface can fail, and a
-  coplanar surface that writes depth can speckle.
+  with LEQUAL or GEQUAL can pass about a quarter step behind, and further on a steep surface, an EQUAL pass on a
+  different surface can fail, and a coplanar surface that writes depth can speckle.
 - **VRAM bytes:** the colour bytes of those pixels differ, in the frames a present commits. The depth bytes do not:
   the step stored at every pixel is the one the 16-bit buffer stores (section 10.20).
 - **Readbacks:** a colour readback, save picture or screenshot that covers those pixels differs the same way. A depth

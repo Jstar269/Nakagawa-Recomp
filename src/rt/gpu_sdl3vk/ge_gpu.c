@@ -529,13 +529,15 @@ static int s_dst_interlock = 0;
  * Everything the guest sees of depth crosses at 16 bits: an upload from guest memory stores step / 65535
  * exactly as a draw at that step does (depth_unorm), and a readback rounds to the nearest step, as the
  * D16 attachment's conversion does (depth_texel). A test that writes no depth with LEQUAL or GEQUAL leans
- * toward passing by DEPTH32_TIE_BIAS units of the primitive's float exponent (PipeKey.zbias), a quarter
- * of a step at most, so a decal or shadow drawn on the surface it lies on passes as it does at 16 bits
- * instead of failing on rounding noise; it writes nothing, so no stored value moves. */
+ * toward passing (PipeKey.zbias, depth_lean) by about a quarter of a step, and by what the surface's depth
+ * changes over an eighth of a guest pixel, so a decal or shadow drawn on the surface it lies on passes as
+ * it does at 16 bits instead of failing on rounding noise; it writes nothing, so no stored value moves. */
 static VkFormat s_depth_fmt = VK_FORMAT_D16_UNORM;
 static int s_depth32 = 0;
 #define DEPTH_BPP (s_depth32 ? 4u : 2u)
-#define DEPTH32_TIE_BIAS 64.0f
+#define DEPTH32_LEAN (0.25f / 65535.0f)    /* a quarter of a 16-bit step (depth_lean) */
+#define DEPTH32_LEAN_UNITS_UP 32.0f        /* an eighth of a step at depths of a half and more */
+#define DEPTH32_LEAN_UNITS_DOWN 8.0f
 static VkShaderModule s_fs_rmw = VK_NULL_HANDLE;
 static VkRenderPass s_rp_rmw = VK_NULL_HANDLE;            /* depth-only: the depth attachment */
 static VkDescriptorSetLayout s_rmw_dlayout = VK_NULL_HANDLE;
@@ -2557,10 +2559,7 @@ static VkPipeline pipe_create(const PipeKey *k, int rmw) {
      * area has the opposite sign convention, so those triangles are Vulkan-"clockwise". */
     rs.frontFace = VK_FRONT_FACE_CLOCKWISE;
     rs.lineWidth = 1.0f;
-    if (k->zbias) {   /* depth=32 (s_depth32): the coplanar tolerance, never with depth writes */
-        rs.depthBiasEnable = VK_TRUE;
-        rs.depthBiasConstantFactor = k->zbias == 1 ? DEPTH32_TIE_BIAS : -DEPTH32_TIE_BIAS;
-    }
+    if (k->zbias) rs.depthBiasEnable = VK_TRUE;   /* depth=32 (s_depth32): depth_lean sets it, never with depth writes */
 
     VkPipelineMultisampleStateCreateInfo ms = { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
     ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
@@ -2587,9 +2586,9 @@ static VkPipeline pipe_create(const PipeKey *k, int rmw) {
     cb.attachmentCount = rmw ? 0u : 1u; cb.pAttachments = rmw ? NULL : &ba;
 
     VkDynamicState dyn[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
-                             VK_DYNAMIC_STATE_BLEND_CONSTANTS };
+                             VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_DEPTH_BIAS };
     VkPipelineDynamicStateCreateInfo dn = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
-    dn.dynamicStateCount = 3; dn.pDynamicStates = dyn;
+    dn.dynamicStateCount = k->zbias ? 4 : 3; dn.pDynamicStates = dyn;
 
     VkGraphicsPipelineCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
     pci.stageCount = 2; pci.pStages = st;
@@ -3454,6 +3453,21 @@ static void batch_source_readable(const Target *t, const Batch *b, int twin) {
 #endif
 }
 
+/* The lean of a batch's depth (PipeKey.zbias, depth=32 only; 0: none), for a chain that draws at
+ * `scale`. Three parts, each for one way two draws of one plane come to differ:
+ *   - the viewport's depth range, a quarter of a 16-bit step in depth itself: up, DEPTH32_LEAN at depth
+ *     0 falling to none at 1; down, the other way round. It covers the vertex transform, whose sums near
+ *     65535 round to hundredths of a step however small the depth they leave (a far surface's);
+ *   - a constant bias, in units of the primitive's float exponent, for the end the range leaves out;
+ *   - a slope bias: vertices are snapped to the PSP's 1/16 pixel, so two triangles of one tilted plane lie
+ *     up to 1/16 guest pixel apart in x and in y, which is at most 1/8 guest pixel along the steeper. */
+static void depth_lean(int zbias, int scale, float w, float h) {
+    VkViewport vp = { 0, 0, w, h, zbias == 1 ? DEPTH32_LEAN : 0.0f, zbias == 2 ? 1.0f - DEPTH32_LEAN : 1.0f };
+    vkCmdSetViewport(s_cmd, 0, 1, &vp);
+    if (zbias == 1) vkCmdSetDepthBias(s_cmd, DEPTH32_LEAN_UNITS_UP, 0.0f, 0.125f * (float)scale);
+    if (zbias == 2) vkCmdSetDepthBias(s_cmd, -DEPTH32_LEAN_UNITS_DOWN, 0.0f, -0.125f * (float)scale);
+}
+
 static void record_range(Target *t, const RangeRec *r, int twin) {
 #if SR_GPU_DSTREAD_MUTANT == 9
     if (!twin)
@@ -3488,8 +3502,8 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
 
     /* the vertex NDC transform is resolution-independent: scaling the viewport IS the
      * internal-resolution upscale */
-    VkViewport vp = { 0, 0, (float)cw, (float)ch, 0.0f, 1.0f };
-    vkCmdSetViewport(s_cmd, 0, 1, &vp);
+    int lean = 0;                          /* the depth lean in force (depth_lean) */
+    depth_lean(lean, scale, (float)cw, (float)ch);
     const uint32_t b0 = r->b0, b1 = r->b1, v0 = r->v0, tv0 = r->tv0, p0 = r->p0;
     const uint32_t param_base = r->param_base;
     int bound_tnl = -1;
@@ -3536,6 +3550,7 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
         } else if (s_cpu_profile) {
             s_cpu_profile_stats.pipeline_bind_redundant++;
         }
+        if (lean != (int)b->key.zbias) depth_lean(lean = (int)b->key.zbias, scale, (float)cw, (float)ch);
         VkRect2D sc = { { b->sx * scale, b->sy * scale },
                         { (uint32_t)(b->sw * scale), (uint32_t)(b->sh * scale) } };
         VkDescriptorSet dset = twin ? twin_dset(b) : b->dset;
@@ -9200,10 +9215,10 @@ static int batch_extends(const Batch *last, const Batch *b, uint32_t first) {
  *    with the stencil-fail op as its depth-pass op, the depth test always passing;
  *  - the depth-fail pass, where that op runs: the stencil test with a stencil-fail op of KEEP,
  *    the depth-fail op as its depth-pass op, and the inverted depth test (zfunc_inverse) against
- *    the same fragment depth (the same depth bias); a fragment the colour batch's depth test
- *    rejects is one this test passes, and the other way round. With depth=32 the shared bias
- *    (PipeKey.zbias) keeps that partition exact, but no picture depends on it: an unbiased pass
- *    differs only where the biased colour batch passes too, and there the colour batch, drawn
+ *    the same fragment depth (the same lean); a fragment the colour batch's depth test
+ *    rejects is one this test passes, and the other way round. With depth=32 the shared lean
+ *    (PipeKey.zbias) keeps that partition exact, but no picture depends on it: a pass without it
+ *    differs only where the leaning colour batch passes too, and there the colour batch, drawn
  *    after it from the same snapshot, stores the depth-pass stencil over it (host-depth's
  *    stencil decal checks those pixels);
  *  - the colour batch, the draw's own batch with stencil-fail and depth-fail ops of KEEP.

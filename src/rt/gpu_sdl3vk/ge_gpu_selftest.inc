@@ -17163,6 +17163,10 @@ static int coherence_run_psp_raster(void) {
  *     a second strip with LEQUAL, covers every pixel it spans with the key on and off.
  *   - stencil decal: the same decal in a stencil state drawn as stencil passes (#3282) covers every
  *     pixel and stores its depth-pass stencil there, the key on and off.
+ *   - 3D (hd_3d): the z-fight, the decal and the depth-equal pass on planes a perspective camera sees,
+ *     flat and tilted, near and far, in both depth directions and on both vertex paths. A decal's
+ *     corners there are other vertices than its base's, transformed and snapped to 1/16 pixel on their
+ *     own, so its depth differs from the base's by more than the through-mode decal's does.
  *   - depth-equal: the first quad's own vertices again with EQUAL and depth writes off cover every
  *     pixel; the same quad one step nearer covers none.
  *   - upload: depth written by the CPU (guest memory, depth_from_cpu) for every 16-bit value reads
@@ -17275,6 +17279,127 @@ static DepthEnt *hd_depth(void) {
     return NULL;
 }
 
+/* The camera of hd_3d: the eye at the origin looking down -z, a 60 degree field, near 1 and far 10000
+ * units. `rev`: the PSP's usual direction, the near plane at 65535 and the far one at 0. */
+static void hd_camera(TnlpList *L, int rev) {
+    static const float ident43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    const float zn = 1.0f, zf = 10000.0f, f = 1.7320508f;
+    float proj[16] = {0};
+    proj[0] = f * 272.0f / 480.0f; proj[5] = f;
+    proj[10] = (zf + zn) / (zn - zf); proj[11] = -1.0f; proj[14] = 2.0f * zf * zn / (zn - zf);
+    tnlp_matrix(L, 0x3A, ident43, 12);
+    tnlp_matrix(L, 0x3C, ident43, 12);
+    tnlp_matrix(L, 0x3E, proj, 16);
+    TNLP_W(L, 0x42, tnlp_f24(240.0f)); TNLP_W(L, 0x43, tnlp_f24(-136.0f));
+    TNLP_W(L, 0x44, tnlp_f24(rev ? -32767.5f : 32767.5f));
+    TNLP_W(L, 0x45, tnlp_f24(2048.0f)); TNLP_W(L, 0x46, tnlp_f24(2048.0f)); TNLP_W(L, 0x47, tnlp_f24(32767.5f));
+    TNLP_W(L, 0x4C, (2048u - 240u) << 4); TNLP_W(L, 0x4D, (2048u - 136u) << 4);
+}
+
+/* A quad over x0..x1, y0..y1 on the plane at the distance at + tilt * x + back, in units. */
+typedef struct { uint32_t c; float x0, x1, y0, y1, at, tilt, back; uint32_t zfunc, zwrite; } Hd3Quad;
+
+/* Draws the base and then `q` on a fresh target and depth surface, transformed by ge.c or (tnl) by the
+ * GPU, and gives the pixels that show `q`; -1 when a draw or the sync failed. */
+static int hd3_draw(const Hd3Quad *base, const Hd3Quad *q, int rev, int tnl) {
+    TnlpList L = { (uint32_t *)SR_HOST(HD_LIST), 0 };
+    ThroughFloatVtx *v = (ThroughFloatVtx *)SR_HOST(HD_VTX);
+    if (!hd_reset(rev ? 0u : 65535u)) return -1;
+    TNLP_W(&L, 0x10, 0);
+    TNLP_W(&L, 0x9C, HD_BASE & 0x00FFFFFFu);
+    TNLP_W(&L, 0x9D, 512u | ((HD_BASE & 0xFF000000u) >> 8));
+    TNLP_W(&L, 0x9E, HD_ZBA);
+    TNLP_W(&L, 0x9F, 512u | (0x04000000u >> 8));
+    TNLP_W(&L, 0xD2, 3);
+    TNLP_W(&L, 0xD3, 0);
+    for (uint32_t cmd = 0x17; cmd <= 0x28; cmd++) TNLP_W(&L, cmd, 0);
+    TNLP_W(&L, 0x1C, 1);                                /* clip planes, as games run */
+    TNLP_W(&L, 0x23, 1);                                /* depth test */
+    TNLP_W(&L, 0x15, 0); TNLP_W(&L, 0x16, ((FB_H - 1) << 10) | 479);
+    TNLP_W(&L, 0xD4, 0); TNLP_W(&L, 0xD5, ((FB_H - 1) << 10) | 479);
+    TNLP_W(&L, 0xD6, 0); TNLP_W(&L, 0xD7, 0xFFFF);
+    TNLP_W(&L, 0x50, 1); TNLP_W(&L, 0xE8, 0); TNLP_W(&L, 0xE9, 0);
+    hd_camera(&L, rev);
+    TNLP_W(&L, 0x12, (7u << 2) | (3u << 7));            /* 8888 colour, float position */
+    for (int i = 0; i < 2; i++) {
+        const Hd3Quad *p = i ? q : base;
+        const float zl = -(p->at + p->tilt * p->x0 + p->back), zr = -(p->at + p->tilt * p->x1 + p->back);
+        const uint32_t at = HD_VTX + (uint32_t)(i * 6) * (uint32_t)sizeof *v;
+        ThroughFloatVtx *t = v + 6 * i;
+        t[0] = (ThroughFloatVtx){ p->c, p->x0, p->y1, zl }; t[1] = (ThroughFloatVtx){ p->c, p->x1, p->y1, zr };
+        t[2] = (ThroughFloatVtx){ p->c, p->x0, p->y0, zl }; t[3] = t[1];
+        t[4] = (ThroughFloatVtx){ p->c, p->x1, p->y0, zr }; t[5] = t[2];
+        TNLP_W(&L, 0xDE, p->zfunc);
+        TNLP_W(&L, 0xE7, p->zwrite ? 0 : 1);
+        TNLP_W(&L, 0x10, (at >> 8) & 0x000F0000u);
+        TNLP_W(&L, 0x01, at & 0x00FFFFFFu);
+        TNLP_W(&L, 0x04, (3u << 16) | 6u);
+    }
+    TNLP_W(&L, 0x0F, 0);
+    TNLP_W(&L, 0x0C, 0);
+    const unsigned long long fallback0 = s_replay_stats.fallback_prims;
+    ge_set_gpu_hooks(&k_hooks);
+    ge_tnl_set_enabled(tnl);
+    ge_run_list(HD_LIST, 0);
+    ge_tnl_set_enabled(0);
+    GeGpuFbDescriptor desc = { .addr = HD_BASE, .format = 3, .stride = 512u, .width = 480, .height = 272 };
+    if (gegpu_sync_guest_fb(&desc) != GEGPU_SYNC_OK || s_replay_stats.fallback_prims != fallback0) return -1;
+    return (int)hd_count(q->c, 0, 480, 0, 272);
+}
+
+/* The base is a square 0.4 of its distance wide, about 94 guest pixels, on a plane at 60 to 6000
+ * units whose distance changes by `tilt` units a unit of x. One 16-bit step there is step units deep. */
+static int hd_3d(const char *name, const char *mode) {
+    static const float dist[] = { 60.0f, 500.0f, 2000.0f, 6000.0f }, tilts[] = { 0.0f, 0.5f, 1.0f, 2.0f };
+    static const char *const path[3] = { "ge.c, near at 65535", "GPU, near at 65535", "ge.c, near at 0" };
+    int far_off = 0, cells = 0;
+    for (int m = 0; m < 3; m++)
+        for (unsigned d = 0; d < sizeof dist / sizeof dist[0]; d++)
+            for (unsigned i = 0; i < sizeof tilts / sizeof tilts[0]; i++) {
+                const int rev = m != 2, tnl = m == 1;
+                const uint32_t toward = rev ? 7u : 5u;           /* GEQUAL, LEQUAL */
+                const float D = dist[d], w = D * 0.2f, step = D * D / 65535.0f;
+                const Hd3Quad base = { HD_NEAR, -w, w, -w, w, D, tilts[i], 0.0f, 1u, 1u };
+                Hd3Quad q = base;
+                q.c = HD_FAR; q.zfunc = 1u;
+                const int px = hd3_draw(&base, &q, rev, tnl);
+                /* Where the plane is flat, or so far that an eighth of a pixel of its tilt is little
+                 * depth: elsewhere the 1/16 pixel its corners snap to moves a surface by whole steps. */
+                const int clear = i == 0u || (D >= 2000.0f && tilts[i] <= 1.0f);
+                /* a second surface 0.3 of a step behind, with depth writes */
+                q.zfunc = toward; q.back = step * 0.3f;
+                const int far_px = hd3_draw(&base, &q, rev, tnl);
+                /* the same without depth writes, 0.6 of a step behind: past the lean */
+                q.zwrite = 0u; q.back = step * 0.6f;
+                const int behind = hd3_draw(&base, &q, rev, tnl);
+                q = base; q.c = HD_EQUAL; q.zfunc = 2u; q.zwrite = 0u;
+                const int eq = hd3_draw(&base, &q, rev, tnl);
+                /* a decal on the plane, its corners away from the base's */
+                q = (Hd3Quad){ HD_DECAL, -w * 0.37f, w * 0.41f, -w * 0.33f, w * 0.47f, D, tilts[i], 0.0f, 1u, 0u };
+                const int decal_px = hd3_draw(&base, &q, rev, tnl);
+                q.zfunc = toward;
+                const int decal = hd3_draw(&base, &q, rev, tnl);
+                const int drawn = px > 1000 && decal_px > 200 && far_px >= 0 && behind >= 0 && eq >= 0 && decal >= 0;
+                const int kept = !clear || (far_px == 0 && behind == 0);
+                if (!drawn || eq != px || (s_depth32 && (!kept || decal != decal_px))) {
+                    fprintf(stderr, "gpu coherence selftest [%s]: 3D (%s, %s) at %.0f units, tilt %.1f: a surface "
+                            "0.3 of a step behind shows at %d of %d pixels, 0.6 behind without depth writes at %d, "
+                            "EQUAL passes at %d, a decal on it shows at %d of %d%s\n", name, mode, path[m], (double)D,
+                            (double)tilts[i], far_px, px, behind, eq, decal, decal_px, drawn ? "" : " (a draw failed)");
+                    return 0;
+                }
+                if (clear) far_off += far_px;
+                cells++;
+            }
+    if (!s_depth32 && far_off == 0) {
+        fprintf(stderr, "gpu coherence selftest [%s]: 3D (%s): no surface z-fights at 16 bits\n", name, mode);
+        return 0;
+    }
+    printf("gpu coherence selftest: %s 3D (%s): %d planes, a far surface shows at %d pixels\n", name, mode, cells,
+           far_off);
+    return 1;
+}
+
 static int coherence_run_host_depth(void) {
     const char *name = "host-depth";
     const char *mode = s_depth32 ? "depth=32" : "16-bit";
@@ -17371,6 +17496,8 @@ static int coherence_run_host_depth(void) {
             ok = 0;
         }
     }
+
+    ok = ok && hd_3d(name, mode);
 
     /* upload: every 16-bit value through depth_from_cpu and back; then EQUAL against a CPU step. */
     if (ok) {
