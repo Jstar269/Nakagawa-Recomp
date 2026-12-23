@@ -4,6 +4,7 @@
 #include "input_settings.h"
 #include "nk_platform.h"
 #include "nk_shared_helpers.h"
+#include "nk_user_data_schema.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -676,6 +677,13 @@ bool input_settings_toggle_scope(InputSettingsState *state, const char *disc_id)
     /* A disc that had no entry has one now, seeded from the global mapping. */
     state->dirty = true;
     return true;
+}
+
+bool input_settings_file_newer_than_mapping(const InputSettingsState *state) {
+    if (!state || !state->profile_path[0] || state->has_load_diagnostic ||
+        state->file.global.touch_pad_off) return false;
+    return nk_user_data_file_version(state->profile_path, NK_INPUT_PROFILE_MAX_FILE_BYTES) >
+           NK_INPUT_PROFILE_MOUSE_BUTTONS_SCHEMA_VERSION;
 }
 
 NkResult input_settings_write_disc_profile(
