@@ -777,9 +777,10 @@ Semantic handler census: **659** handlers across **30** API families, covering *
   - Limitation: post-exit delete and restart outcomes are covered for four worker exit statuses; deleting a live or waiting thread, unknown IDs, and multi-joiner cleanup are not established
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-THREAD-EXIT-001: ED-D77, ED-D00, ED-DNEG, and ED-DERR post-exit delete/restart cells)
 - **`h_DeleteTlspl`** (`sceKernel`): `sceKernelDeleteTlspl` (0x32bf938e)
-  - Limitation: the recorded results are reproduced; the wake code of threads still waiting when a pool is deleted is not asserted (#341)
-  - Evidence: PSPAutotests tests/threads/tls/delete.expected (NULL, invalid and deleted ids 0x800201D0; a pool with a block still held 0x800201D2)
+  - Limitation: the recorded results are reproduced; a delete from outside a thread is not measured (#341)
+  - Evidence: PSPAutotests tests/threads/tls/delete.expected (NULL, invalid and deleted ids 0x800201D0; a pool with a block another thread holds 0x800201D2; with only the caller's own block held 0, and the waiting threads get NULL)
   - Evidence: tests/native/hle_thread_selftest.c:test_wb_tlspl_vpl_cells
+  - Evidence: tests/native/hle_thread_selftest.c:test_tlspl_full_pool_waits
 - **`h_DeleteVTimer`** (`sceKernel`): `sceKernelDeleteVTimer` (0x328f9e52)
   - Limitation: delete of a stopped timer returns 0 (PSP-HLE-VTIMER-002) and a second delete returns 0x800201BE (PSP-HLE-VTIMER-001, -003); interrupt-context placement unmeasured (#325)
 - **`h_DeleteVpl`** (`sceKernel`): `sceKernelDeleteVpl` (0x89b3d48c)
@@ -815,9 +816,11 @@ Semantic handler census: **659** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_partition_unknown_block_codes
   - Evidence: tests/native/hle_thread_selftest.c:test_td28_partition_free_reuse
 - **`h_FreeTlspl`** (`sceKernel`): `sceKernelFreeTlspl` (0x4a719fb2)
-  - Limitation: the recorded results are reproduced; the block is cleared on free; the hand-off order with several waiters is not measured (#341)
+  - Limitation: the recorded results are reproduced; the block is cleared on free (#341)
   - Evidence: PSPAutotests tests/threads/tls/free.expected (a free answers 0 and a second free 0; NULL, invalid and deleted ids 0x800201D0; a waiting thread receives the freed block)
   - Evidence: tests/native/hle_thread_selftest.c:test_wb_tlspl_vpl_cells
+  - Evidence: PSPAutotests tests/threads/tls/priority.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): waiting threads receive the freed block in arrival order, or by priority with attribute 0x100, and the status right after the free counts it as held
+  - Evidence: tests/native/hle_thread_selftest.c:test_tlspl_full_pool_waits
 - **`h_FreeVpl`** (`sceKernel`): `sceKernelFreeVpl` (0xb736e9ff)
   - Limitation: valid frees under the measured pool accounting are covered; invalid IDs/addresses, misalignment, arbitrary fragmentation/coalescing, and zero-size allocation behavior are not established
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-B1-01: VPL pool accounting, allocation placement, and free sequence)
@@ -863,7 +866,7 @@ Semantic handler census: **659** handlers across **30** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAFE-SCALAR-001: tmid-9-list and tmid-10-list, an empty list returns 0 with a count of 0 and no slot written)
   - Evidence: tests/native/hle_thread_selftest.c:test_threadman_id_list
 - **`h_GetTlsAddr`** (`sceKernel`): `sceKernelGetTlsAddr` (0xfa835cde)
-  - Limitation: this status covers the PSP-SAFE-SCALAR-001 TLS cells only: for a pool of four 0x100-byte blocks in partition 2 with NULL options, created without attribute 0x4000 and (twice) with it, a thread's first call returns a 0x100-aligned block and its second call the same address; the main thread's block lies 0x100 above the low bracket's head in the pool without the attribute, 0x400 below the high bracket's head in the first pool with it, and 0x800 below that head (0x400 below the first pool's block) in the second; a second thread's block is 0x100 above the main thread's in the pool without the attribute and in the first pool with it; and after the main thread's calls the status of each of the first two pools reads 3 of 4 blocks free; PSP-SAFE-SCALAR-001 recorded that on one PSP-3000 (system software 6.61, operator-declared) in one acceptance-eligible launch in the XMB context (boot 221, the probe built from 86279e852, 2026-11-17), and the selftest replays the same calls through sr_syscall in both partition layouts; the record stores distances and low bytes, never an address, and it does not measure the block's contents (the runtime zero-fills a block it hands out), an unknown or deleted pool, a call when every block is held (the runtime returns NULL and names it on stderr, #339; no wait for a block is modelled), another pool shape or partition, a third thread, or a call from interrupt context; those are not reviewed here (#2807)
+  - Limitation: this status covers the PSP-SAFE-SCALAR-001 TLS cells only: for a pool of four 0x100-byte blocks in partition 2 with NULL options, created without attribute 0x4000 and (twice) with it, a thread's first call returns a 0x100-aligned block and its second call the same address; the main thread's block lies 0x100 above the low bracket's head in the pool without the attribute, 0x400 below the high bracket's head in the first pool with it, and 0x800 below that head (0x400 below the first pool's block) in the second; a second thread's block is 0x100 above the main thread's in the pool without the attribute and in the first pool with it; and after the main thread's calls the status of each of the first two pools reads 3 of 4 blocks free; PSP-SAFE-SCALAR-001 recorded that on one PSP-3000 (system software 6.61, operator-declared) in one acceptance-eligible launch in the XMB context (boot 221, the probe built from 86279e852, 2026-11-17), and the selftest replays the same calls through sr_syscall in both partition layouts; the record stores distances and low bytes, never an address, and it does not measure the block's contents (the runtime zero-fills a block it hands out), an unknown or deleted pool, a call when every block is held (the runtime waits for one, as PSPAutotests tests/threads/tls/priority.expected and free.expected record; tests/native/hle_thread_selftest.c:test_tlspl_full_pool_waits), a later block of the same thread (the runtime goes round the pool, as tls/get.expected records), another pool shape or partition, a third thread, or a call from interrupt context; those are not reviewed here (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAFE-SCALAR-001: tls-addr-normal, tls-status-normal, tls-addr-high, tls-status-high, tls-addr-high-2, tls-thread)
   - Evidence: tests/native/hle_thread_selftest.c:test_psp_measured_safe_scalar_tls_20261117
 - **`h_GetVTimerBase`** (`sceKernel`): `sceKernelGetVTimerBase` (0xb3a59970)
@@ -1110,8 +1113,10 @@ Semantic handler census: **659** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_free_sizes_follow_live_blocks
   - Evidence: tests/native/hle_thread_selftest.c:test_memory_blocks_past_256_live
 - **`h_TryAllocateFpl`** (`sceKernel`): `sceKernelTryAllocateFpl` (0x623ae665)
-  - Limitation: two valid allocations, the measured exhaustion code, and pool status are covered; invalid output pointers, invalid UIDs, and other exhaustion/error precedence are not established
+  - Limitation: two valid allocations, the measured exhaustion code, pool status and the recorded allocation order are covered; the order among blocks freed out of address order (the longest free first here) is not recorded; invalid output pointers, invalid UIDs, and other exhaustion/error precedence are not established
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-KERNEL-STATUS-001: fpl-try-alloc-a, fpl-try-alloc-b, and fpl-try-alloc-exhausted)
+  - Evidence: PSPAutotests tests/threads/fpl/tryallocate.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): a freed block is not the next one given out
+  - Evidence: tests/native/hle_thread_selftest.c:test_pool_blocks_are_given_out_in_turn
 - **`h_TryAllocateVpl`** (`sceKernel`): `sceKernelTryAllocateVpl` (0xaf36d708)
   - Limitation: the recorded codes and the measured header accounting are reproduced; where the header bytes sit, a request within the create size but beyond what the pool hands out (0x800201B7 here), and invalid output pointers are unmeasured (#341)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-B1-01: 1024-byte VPL accounting and high-down allocation placement)

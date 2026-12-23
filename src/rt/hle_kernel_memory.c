@@ -501,17 +501,24 @@ static uint32_t h_CreateFpl(CpuState *s) {
     return uid;
 }
 
+/* The blocks are given out in turn: first each one from the bottom up, then the freed ones, the
+ * longest free first. pspautotests tests/threads/fpl/tryallocate.expected and allocate.expected,
+ * "Allocation order" (recorded on a PSP): with block 2 of 8 held and block 1 freed, the next
+ * allocation is block 3, and with that freed, block 4. UNMEASURED: the order among blocks freed out
+ * of address order, which no recording shows. */
 static uint32_t fpl_try_allocate_internal(FplPool *p, uint32_t *addr_out) {
-    if (p->nfree > 0) {
-        uint32_t addr = p->free_blocks[--p->nfree];
+    if (p->end - p->cur >= p->stride) {
+        uint32_t addr = p->cur;
+        p->cur += p->stride;
         uint32_t bidx = (addr - p->base) / p->stride;
         if (p->allocated && bidx < (uint32_t)p->nblocks) p->allocated[bidx] = 1;
         *addr_out = addr;
         return 0;
     }
-    if (p->end - p->cur >= p->stride) {
-        uint32_t addr = p->cur;
-        p->cur += p->stride;
+    if (p->nfree > 0) {
+        uint32_t addr = p->free_blocks[p->free_head];
+        p->free_head = (p->free_head + 1) % p->nblocks;
+        p->nfree--;
         uint32_t bidx = (addr - p->base) / p->stride;
         if (p->allocated && bidx < (uint32_t)p->nblocks) p->allocated[bidx] = 1;
         *addr_out = addr;
@@ -717,7 +724,8 @@ static uint32_t h_FreeFpl(CpuState *s) {
     }
     if (p->allocated && bidx < (uint32_t)p->nblocks) p->allocated[bidx] = 0;
     if (p->free_blocks && p->nfree < p->nblocks) {
-        p->free_blocks[p->nfree++] = addr;
+        p->free_blocks[(int)(((int64_t)p->free_head + p->nfree) % p->nblocks)] = addr;
+        p->nfree++;
     }
     /* Wake one waiter, chosen by the pool's queue order (pool_pick_waiter). */
     if (p->nwaiters > 0) {
@@ -1181,15 +1189,97 @@ static TlsplPool *tlspl_find(uint32_t uid) {
     return NULL;
 }
 
-void tlspl_release_thread(TlsplPool *p, uint32_t thread_uid) {
-    if (!p || !p->used || !thread_uid) return;
+/* The block a thread holds, 0 when it holds none. */
+static uint32_t tlspl_held_addr(const TlsplPool *p, uint32_t thread_uid) {
+    for (uint32_t i = 0; i < p->num_blocks; ++i)
+        if (p->thread_uids[i] == thread_uid) return p->base + i * p->stride;
+    return 0u;
+}
+
+/* Gives the thread the next free block, cleared, and returns its address; 0 when none is free or
+ * its memory is not writable (named on stderr). The search goes on from the block after the last
+ * one given out: tests/threads/tls/get.expected "Allocation order" and allocate.expected "Basic" at
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a PSP), where one thread that gets and
+ * frees a block of a 3-block pool four times receives blocks 1, 2, 3 and 1. */
+static uint32_t tlspl_take_block(TlsplPool *p, uint32_t thread_uid) {
+    for (uint32_t n = 0; n < p->num_blocks; ++n) {
+        const uint32_t i = (uint32_t)(((uint64_t)p->next_block + n) % p->num_blocks);
+        if (p->thread_uids[i]) continue;
+        const uint32_t addr = p->base + i * p->stride;
+        if (!sr_guest_span_writable(addr, p->block_size)) {
+            fprintf(stderr, "TLSPL_MEMORY_UNAVAILABLE: sceKernelGetTlsAddr (0xfa835cde): block 0x%08x "
+                            "is not writable\n", addr);
+            return 0u;
+        }
+        (void)sr_guest_fill(addr, 0u, p->block_size);   /* the span is writable, checked above */
+        p->thread_uids[i] = thread_uid;
+        p->next_block = (i + 1u) % p->num_blocks;
+        if (p->free_blocks) --p->free_blocks;
+        return addr;
+    }
+    return 0u;
+}
+
+static void tlspl_remove_waiter(TlsplPool *p, int index) {
+    p->nwaiters--;
+    memmove(&p->waiters[index], &p->waiters[index + 1],
+            (size_t)(p->nwaiters - index) * sizeof *p->waiters);
+}
+
+/* Hands the free blocks to the waiting threads, first come first served or by priority under
+ * attribute 0x100 (tests/threads/tls/priority.expected). The block belongs to the waiter from this
+ * moment, before it runs: the status read right after the free there shows no free block and one
+ * waiter fewer. Returns 1 when a thread was woken. */
+static int tlspl_grant_waiters(TlsplPool *p) {
+    int woken = 0;
+    while (p->free_blocks && p->nwaiters > 0) {
+        uint32_t uids[TLSPL_MAX_WAITERS];
+        int indices[TLSPL_MAX_WAITERS], count = 0;
+        for (int i = 0; i < p->nwaiters; ++i) {
+            SrWaitState state;
+            uint32_t owner;
+            if (sched_wait_state(p->waiters[i], &state, &owner) && state != SR_WAIT_TERMINAL) {
+                uids[count] = owner;
+                indices[count++] = i;
+            }
+        }
+        const int pick = pool_pick_waiter(uids, count, p->attr);
+        if (pick < 0) break;
+        const SrWaitHandle invocation = p->waiters[indices[pick]];
+        tlspl_remove_waiter(p, indices[pick]);
+        if (!sched_wait_complete(invocation, 0u)) continue;   /* released or ended meanwhile */
+        (void)tlspl_take_block(p, uids[pick]);
+        woken = 1;
+    }
+    return woken;
+}
+
+/* Wait-invocation detach hook: a call that finished, or whose thread was released, terminated or
+ * deleted, leaves the queue. */
+static int tlspl_detach_wait(SrWaitHandle invocation, uint32_t uid) {
+    TlsplPool *p = tlspl_find(uid);
+    for (int i = 0; p && i < p->nwaiters; ++i) {
+        if (p->waiters[i] == invocation) {
+            tlspl_remove_waiter(p, i);
+            break;
+        }
+    }
+    return 0;
+}
+
+/* Frees the thread's block, if it holds one, for sceKernelFreeTlspl and for a thread that ended
+ * (tests/threads/tls/free.expected "Auto free"); the next waiter receives it. Returns 1 when a
+ * thread was woken. This can run during thread teardown, so only the caller may preempt. */
+int tlspl_release_thread(TlsplPool *p, uint32_t thread_uid) {
+    if (!p || !p->used || !thread_uid) return 0;
     for (uint32_t i = 0; i < p->num_blocks; ++i) {
         if (p->thread_uids[i] == thread_uid) {
             p->thread_uids[i] = 0u;
             if (p->free_blocks < p->num_blocks) ++p->free_blocks;
-            return;
+            return tlspl_grant_waiters(p);
         }
     }
+    return 0;
 }
 
 static uint32_t h_CreateTlspl(CpuState *s) {
@@ -1212,7 +1302,7 @@ static uint32_t h_CreateTlspl(CpuState *s) {
      * four 0x100-byte blocks, NULL options: a pool without attr 0x4000 lies at the low end of the
      * free memory, directly above a Low block taken before it (tls-addr-normal, tls-place-normal);
      * its status reads size 0x3c, the attribute, the slot index, the block size and counts
-     * (tls-status-normal, tls-status-high); a thread's block is the lowest free one, the second
+     * (tls-status-normal, tls-status-high); a new pool gives out its lowest block first, the second
      * thread's 0x100 above the first's (tls-thread). */
     if (!A0) return TLSPL_NO_MEMORY;
     if (!guest_cstr(A0, name, sizeof(name))) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
@@ -1310,13 +1400,22 @@ static uint32_t h_CreateTlspl(CpuState *s) {
 static uint32_t h_DeleteTlspl(CpuState *s) {
     TlsplPool *p = tlspl_find(A0);
     if (!p) return TLSPL_UNKNOWN_ID;
-    /* pspautotests tests/threads/tls/delete.expected "Waits (2 slots)": a pool with a held block
-     * answers 0x800201D2. Waking blocked allocators is not modelled. */
-    if (p->free_blocks != p->num_blocks) return TLSPL_HELD_BLOCKS;
-    uint32_t block_uid = p->block_uid;
+    /* pspautotests tests/threads/tls/delete.expected (recorded on a PSP): a pool whose block another
+     * thread holds answers 0x800201D2 ("Waits (2 slots)", "(3 slots)"). The caller's own block does
+     * not keep the pool ("Waits (1 slot)": 0 with the caller holding the only block), and the
+     * waiting threads then get no block: each sceKernelGetTlsAddr returns NULL. */
+    const uint32_t thread_uid = sched_current_uid();
+    for (uint32_t i = 0; i < p->num_blocks; ++i)
+        if (p->thread_uids[i] && p->thread_uids[i] != thread_uid) return TLSPL_HELD_BLOCKS;
+    const uint32_t uid = A0, block_uid = p->block_uid;
     free(p->thread_uids);
     memset(p, 0, sizeof(*p));
-    return free_block(block_uid);
+    const uint32_t rc = free_block(block_uid);
+    if (sched_count_waiters(uid)) {
+        sched_wait_cancel_object(uid, SCE_KERNEL_ERROR_WAIT_DELETE);
+        sched_preempt();
+    }
+    return rc;
 }
 
 static uint32_t h_FreeTlspl(CpuState *s) {
@@ -1327,19 +1426,25 @@ static uint32_t h_FreeTlspl(CpuState *s) {
     if (!p) return TLSPL_UNKNOWN_ID;
     uint32_t thread_uid = sched_current_uid();
     if (!thread_uid) return TLSPL_BAD_ID;
-    for (uint32_t i = 0; i < p->num_blocks; ++i) {
-        if (p->thread_uids[i] == thread_uid) {
-            uint32_t addr = p->base + i * p->stride;
-            /* sceKernelGetTlsAddr checked this span writable before it handed the block out,
-             * and sr_guest_fill's range check is no stricter, so the fill cannot be refused. */
-            (void)sr_guest_fill(addr, 0u, p->block_size);
-            tlspl_release_thread(p, thread_uid);
-            return 0;
-        }
+    const uint32_t addr = tlspl_held_addr(p, thread_uid);
+    if (addr) {
+        /* sceKernelGetTlsAddr checked this span writable before it handed the block out,
+         * and sr_guest_fill's range check is no stricter, so the fill cannot be refused. */
+        (void)sr_guest_fill(addr, 0u, p->block_size);
+        if (tlspl_release_thread(p, thread_uid)) sched_preempt();
     }
     return 0;
 }
 
+/* sceKernelGetTlsAddr(uid): the calling thread's block, or NULL. A thread that holds none takes the
+ * next free block, and waits while every block is held, until another thread frees one or ends
+ * (tests/threads/tls/priority.expected, free.expected and allocate.expected "Waiting"). On a PSP the
+ * call is a user-mode wrapper that keeps the address a thread holds and asks the kernel
+ * (_sceKernelAllocateTlspl) only without one; allocate.expected records the kernel's codes, and
+ * delete.expected that the wrapper answers NULL when that call fails. With interrupts or dispatch
+ * disabled the kernel call fails with CAN_NOT_WAIT (0x800201A7) even when a block is free
+ * (allocate.expected "Dispatch"), so NULL is answered there too, and reported.
+ * UNMEASURED: the wait type sceKernelReferThreadStatus shows during the wait; none is set here. */
 static uint32_t h_GetTlsAddr(CpuState *s) {
     TlsplPool *p = tlspl_find(A0);
     if (!p) return 0u;
@@ -1349,27 +1454,29 @@ static uint32_t h_GetTlsAddr(CpuState *s) {
         return 0u;
     }
 
-    for (uint32_t i = 0; i < p->num_blocks; ++i) {
-        if (p->thread_uids[i] == thread_uid) {
-            uint64_t addr = (uint64_t)p->base + (uint64_t)i * p->stride;
-            return addr <= UINT32_MAX ? (uint32_t)addr : 0u;
-        }
+    const uint32_t held = tlspl_held_addr(p, thread_uid);
+    if (held) return held;
+    if (!sched_wait_permitted()) {
+        fprintf(stderr, "TLSPL_CAN_NOT_WAIT: sceKernelGetTlsAddr (0xfa835cde) with interrupts or "
+                        "dispatch disabled returns NULL\n");
+        return 0u;
     }
-    for (uint32_t i = 0; i < p->num_blocks; ++i) {
-        if (p->thread_uids[i]) continue;
-        uint64_t addr64 = (uint64_t)p->base + (uint64_t)i * p->stride;
-        if (addr64 > UINT32_MAX || !sr_guest_span_writable((uint32_t)addr64, p->block_size)) {
-            fprintf(stderr, "TLSPL_MEMORY_UNAVAILABLE: sceKernelGetTlsAddr (0xfa835cde); in the works (#339)\n");
-            return 0u;
-        }
-        uint32_t addr = (uint32_t)addr64;
-        (void)sr_guest_fill(addr, 0u, p->block_size);   /* the span is writable, checked above */
-        p->thread_uids[i] = thread_uid;
-        if (p->free_blocks) --p->free_blocks;
-        return addr;
-    }
-    fprintf(stderr, "TLSPL_POOL_EXHAUSTED: sceKernelGetTlsAddr (0xfa835cde) returned NULL; blocking allocation is in the works (#339)\n");
-    return 0u;
+    if (p->free_blocks) return tlspl_take_block(p, thread_uid);
+
+    const uint32_t uid = A0;
+    const SrWaitHandle invocation = p->nwaiters < TLSPL_MAX_WAITERS
+                                        ? sched_wait_begin(uid, 0u, 0, tlspl_detach_wait) : 0u;
+    if (!invocation)
+        return hle_unmodelled_stop("sceKernelGetTlsAddr", "cannot record another waiting thread");
+    p->waiters[p->nwaiters++] = invocation;
+    /* Only a handed-over block (0), a delete, a release or the thread's own end completes the wait;
+     * any other wake finds no result and waits again. */
+    uint32_t result;
+    while (!sched_wait_take_result(invocation, &result))
+        (void)sched_wait_block(invocation, 0u, 0);
+    if (sched_wait_finish(invocation)) sched_preempt();
+    p = tlspl_find(uid);
+    return result == 0u && p ? tlspl_held_addr(p, thread_uid) : 0u;
 }
 
 static uint32_t h_ReferTlsplStatus(CpuState *s) {
@@ -1389,7 +1496,7 @@ static uint32_t h_ReferTlsplStatus(CpuState *s) {
     MEM_W32(info + 44u, p->block_size);
     MEM_W32(info + 48u, p->num_blocks);
     MEM_W32(info + 52u, p->free_blocks);
-    MEM_W32(info + 56u, 0u);
+    MEM_W32(info + 56u, (uint32_t)p->nwaiters);
     return 0;
 }
 

@@ -2052,8 +2052,10 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (PSP-HLE-KERNEL-STATUS-001: fpl-try-alloc-a, fpl-try-alloc-b, and fpl-try-alloc-exhausted)",
+            "PSPAutotests tests/threads/fpl/tryallocate.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): a freed block is not the next one given out",
+            "tests/native/hle_thread_selftest.c:test_pool_blocks_are_given_out_in_turn",
         ],
-        "limitation": "two valid allocations, the measured exhaustion code, and pool status are covered; invalid output pointers, invalid UIDs, and other exhaustion/error precedence are not established",
+        "limitation": "two valid allocations, the measured exhaustion code, pool status and the recorded allocation order are covered; the order among blocks freed out of address order (the longest free first here) is not recorded; invalid output pointers, invalid UIDs, and other exhaustion/error precedence are not established",
     },
     "h_TryAllocateVpl": {
         "status": "partial",
@@ -3227,18 +3229,21 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     "h_DeleteTlspl": {
         "status": "partial",
         "evidence": [
-            "PSPAutotests tests/threads/tls/delete.expected (NULL, invalid and deleted ids 0x800201D0; a pool with a block still held 0x800201D2)",
+            "PSPAutotests tests/threads/tls/delete.expected (NULL, invalid and deleted ids 0x800201D0; a pool with a block another thread holds 0x800201D2; with only the caller's own block held 0, and the waiting threads get NULL)",
             "tests/native/hle_thread_selftest.c:test_wb_tlspl_vpl_cells",
+            "tests/native/hle_thread_selftest.c:test_tlspl_full_pool_waits",
         ],
-        "limitation": "the recorded results are reproduced; the wake code of threads still waiting when a pool is deleted is not asserted (#341)",
+        "limitation": "the recorded results are reproduced; a delete from outside a thread is not measured (#341)",
     },
     "h_FreeTlspl": {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/threads/tls/free.expected (a free answers 0 and a second free 0; NULL, invalid and deleted ids 0x800201D0; a waiting thread receives the freed block)",
             "tests/native/hle_thread_selftest.c:test_wb_tlspl_vpl_cells",
+            "PSPAutotests tests/threads/tls/priority.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): waiting threads receive the freed block in arrival order, or by priority with attribute 0x100, and the status right after the free counts it as held",
+            "tests/native/hle_thread_selftest.c:test_tlspl_full_pool_waits",
         ],
-        "limitation": "the recorded results are reproduced; the block is cleared on free; the hand-off order with several waiters is not measured (#341)",
+        "limitation": "the recorded results are reproduced; the block is cleared on free (#341)",
     },
     "h_ReferTlsplStatus": {
         "status": "partial",
@@ -3274,7 +3279,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "docs/HARDWARE_ORACLE.md (PSP-SAFE-SCALAR-001: tls-addr-normal, tls-status-normal, tls-addr-high, tls-status-high, tls-addr-high-2, tls-thread)",
             "tests/native/hle_thread_selftest.c:test_psp_measured_safe_scalar_tls_20261117",
         ],
-        "limitation": "this status covers the PSP-SAFE-SCALAR-001 TLS cells only: for a pool of four 0x100-byte blocks in partition 2 with NULL options, created without attribute 0x4000 and (twice) with it, a thread's first call returns a 0x100-aligned block and its second call the same address; the main thread's block lies 0x100 above the low bracket's head in the pool without the attribute, 0x400 below the high bracket's head in the first pool with it, and 0x800 below that head (0x400 below the first pool's block) in the second; a second thread's block is 0x100 above the main thread's in the pool without the attribute and in the first pool with it; and after the main thread's calls the status of each of the first two pools reads 3 of 4 blocks free; PSP-SAFE-SCALAR-001 recorded that on one PSP-3000 (system software 6.61, operator-declared) in one acceptance-eligible launch in the XMB context (boot 221, the probe built from 86279e852, 2026-11-17), and the selftest replays the same calls through sr_syscall in both partition layouts; the record stores distances and low bytes, never an address, and it does not measure the block's contents (the runtime zero-fills a block it hands out), an unknown or deleted pool, a call when every block is held (the runtime returns NULL and names it on stderr, #339; no wait for a block is modelled), another pool shape or partition, a third thread, or a call from interrupt context; those are not reviewed here (#2807)",
+        "limitation": "this status covers the PSP-SAFE-SCALAR-001 TLS cells only: for a pool of four 0x100-byte blocks in partition 2 with NULL options, created without attribute 0x4000 and (twice) with it, a thread's first call returns a 0x100-aligned block and its second call the same address; the main thread's block lies 0x100 above the low bracket's head in the pool without the attribute, 0x400 below the high bracket's head in the first pool with it, and 0x800 below that head (0x400 below the first pool's block) in the second; a second thread's block is 0x100 above the main thread's in the pool without the attribute and in the first pool with it; and after the main thread's calls the status of each of the first two pools reads 3 of 4 blocks free; PSP-SAFE-SCALAR-001 recorded that on one PSP-3000 (system software 6.61, operator-declared) in one acceptance-eligible launch in the XMB context (boot 221, the probe built from 86279e852, 2026-11-17), and the selftest replays the same calls through sr_syscall in both partition layouts; the record stores distances and low bytes, never an address, and it does not measure the block's contents (the runtime zero-fills a block it hands out), an unknown or deleted pool, a call when every block is held (the runtime waits for one, as PSPAutotests tests/threads/tls/priority.expected and free.expected record; tests/native/hle_thread_selftest.c:test_tlspl_full_pool_waits), a later block of the same thread (the runtime goes round the pool, as tls/get.expected records), another pool shape or partition, a third thread, or a call from interrupt context; those are not reviewed here (#2807)",
     },
     "h_WlanOn": {
         "status": "partial",

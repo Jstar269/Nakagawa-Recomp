@@ -250,7 +250,8 @@ typedef struct {
     uint32_t block_uid;
     uint32_t attr;
     char name[32];
-    uint32_t *free_blocks;
+    uint32_t *free_blocks; /* a ring of nblocks entries: the freed blocks, oldest first */
+    int free_head;         /* its oldest entry, the next one given out again */
     int nfree;
     int nblocks;
     uint8_t *allocated;
@@ -290,6 +291,7 @@ typedef struct {
  * requests its address. The public EABI creation call supplies block size and
  * block count in addition to the four argument registers. */
 #define TLSPL_MAX 16
+#define TLSPL_MAX_WAITERS 128   /* one per scheduler thread: a thread waits in one call at a time */
 
 typedef struct {
     int used;
@@ -303,7 +305,10 @@ typedef struct {
     uint32_t num_blocks;
     uint32_t total_size;
     uint32_t free_blocks;
-    uint32_t *thread_uids;
+    uint32_t next_block;   /* where the search for a free block starts: after the last one given out */
+    uint32_t *thread_uids; /* each block's holder, 0 when free */
+    SrWaitHandle waiters[TLSPL_MAX_WAITERS];   /* sceKernelGetTlsAddr calls waiting for a block */
+    int nwaiters;
 } TlsplPool;
 
 typedef enum {
@@ -1278,7 +1283,7 @@ void vpl_table_reset(void);
 void vpl_release(VplPool *p);
 VplPool *vpl_lookup(uint32_t uid);
 extern TlsplPool s_tlspls[TLSPL_MAX];
-void tlspl_release_thread(TlsplPool *p, uint32_t thread_uid);
+int tlspl_release_thread(TlsplPool *p, uint32_t thread_uid);
 uint32_t h_WaitThreadEnd_impl(CpuState *s, int is_cb);
 uint32_t ge_call_guest_rv(CpuState *s, uint32_t fn, uint32_t a0, uint32_t a1, uint32_t a2);
 uint32_t ge_call_guest_gp_rv(CpuState *s, uint32_t fn, uint32_t gp, uint32_t a0, uint32_t a1, uint32_t a2);

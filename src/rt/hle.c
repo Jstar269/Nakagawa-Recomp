@@ -3278,7 +3278,7 @@ void sr_hle_release_thread_resources(uint32_t thread_uid) {
             if (fpl_slot(i)->used) fpl_remove_waiter(fpl_slot(i), thread_uid);
         }
         for (int i = 0; i < TLSPL_MAX; i++) {
-            if (s_tlspls[i].used) tlspl_release_thread(&s_tlspls[i], thread_uid);
+            if (s_tlspls[i].used) (void)tlspl_release_thread(&s_tlspls[i], thread_uid);
         }
     }
 }
@@ -4564,6 +4564,13 @@ static int hle_describe_wait_object(uint32_t thread_uid, uint32_t obj, char *out
     }
     if (vpl_lookup(obj)) {
         snprintf(out, cap, "variable pool 0x%x", obj);
+        return 1;
+    }
+    for (int i = 0; i < TLSPL_MAX; i++) {
+        const TlsplPool *tls = &s_tlspls[i];
+        if (!tls->used || tls->uid != obj) continue;
+        snprintf(out, cap, "thread-local pool 0x%x '%s' free=%u/%u", obj, tls->name,
+                 tls->free_blocks, tls->num_blocks);
         return 1;
     }
     return 0;

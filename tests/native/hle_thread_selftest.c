@@ -62417,10 +62417,6 @@ static void test_tlspl_lifecycle_and_thread_isolation(void) {
                "TLSPL second thread slot is readable and writable");
     }
 
-    s_cur = (int)(thread_c - s_tcb);
-    expect(selftest_tlspl_get_addr(pool) == 0u,
-           "TLSPL exhausted pool returns null while blocking allocation is unimplemented");
-
     s_cur = (int)(thread_a - s_tcb);
     expect(selftest_tlspl_get_addr(pool) == addr_a && MEM_R32(addr_a) == 0x3391a11au,
            "TLSPL GetTlsAddr returns the current thread's stable slot");
@@ -62904,13 +62900,11 @@ static void test_wb_tlspl_vpl_cells(void) {
                MEM_R32(TLSPL_INFO + 52u) == 0x10u && MEM_R32(TLSPL_INFO + 56u) == 0u,
            "wb tlspl: refer writes the 60-byte record with index at +40");
 
-    /* free.expected: block cleared on free, Twice is OK; delete.expected: held block is 0x800201D2 */
+    /* free.expected: block cleared on free, Twice is OK */
     uint32_t a = selftest_tlspl_get_addr(pool);
     expect(a != 0u, "wb tlspl: get address");
     if (a) {
         MEM_W32(a, 0xccccccccu);
-        expect(selftest_tlspl_simple(pool, NID_TLSPL_DELETE) == 0x800201d2u,
-               "wb tlspl: delete with a held block is 0x800201D2");
         expect(selftest_tlspl_simple(pool, NID_TLSPL_FREE) == 0u, "wb tlspl: free is OK");
         expect(MEM_R32(a) == 0u, "wb tlspl: free clears the block");
         expect(selftest_tlspl_simple(pool, NID_TLSPL_FREE) == 0u, "wb tlspl: free twice is OK");
@@ -65256,6 +65250,228 @@ static void test_pool_priority_attribute_orders_waiters(void) {
             }
         }
     }
+}
+
+/* #5657: a pool gives its blocks out in turn, so a freed block is not the next one handed out.
+ * pspautotests at 49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP:
+ * tests/threads/fpl/tryallocate.expected "Allocation order" (blocks 1 and 2 of 8, free 1, block 3,
+ * free 3, block 4) and tests/threads/tls/get.expected "Allocation order" (one thread that gets and
+ * frees a block of a 3-block pool four times: +0, +0x10, +0x20, +0). The fixed pool then runs on
+ * past its end, where each freed block comes back after the ones freed before it.
+ *
+ * MUTANT: fpl_try_allocate_internal takes the newest freed block first -- block 3 is block 1.
+ * MUTANT: tlspl_take_block starts every search at block 0 -- every address is +0. */
+static void test_pool_blocks_are_given_out_in_turn(void) {
+    extern void sr_hle_test_partition_reset(void);
+    reset_fixture();
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    TCB *cur = fixture_thread(0x101u, TH_RUNNING, 32);
+    s_cur = (int)(cur - s_tcb);
+    cur->started = 1;
+    const uint32_t out = FIXTURE_LOW_RAM(0x00271520u);
+
+    const uint32_t fpl = selftest_fpl_create(0x10u, 8u);
+    uint32_t got[4] = {0};
+    int ok = 1;
+#define FPL_TAKE(i) do { if (selftest_fpl_try_allocate(fpl, out) != 0u) ok = 0; got[i] = MEM_R32(out); } while (0)
+    FPL_TAKE(0);
+    FPL_TAKE(1);
+    if (selftest_fpl_free(fpl, got[0]) != 0u) ok = 0;
+    FPL_TAKE(2);
+    if (selftest_fpl_free(fpl, got[2]) != 0u) ok = 0;
+    FPL_TAKE(3);
+    expect(ok && got[1] == got[0] + 0x10u && got[2] == got[0] + 0x20u && got[3] == got[0] + 0x30u,
+           "pool order: a fixed pool hands out blocks 1, 2, 3 and 4 although 1 and 3 were freed");
+    /* Blocks 2 and 4 are held, 5 to 8 were never used, and 1 and 3 were freed in that order. */
+    static const uint32_t next[] = {4u, 5u, 6u, 7u, 0u, 2u, 4u, 5u, 6u, 7u, 0u, 2u};
+    for (size_t i = 0; i < sizeof next / sizeof next[0]; i++) {
+        FPL_TAKE(0);
+        if (i == 0) got[1] = got[1] - 0x10u;   /* the pool's first block */
+        if (got[0] != got[1] + next[i] * 0x10u || selftest_fpl_free(fpl, got[0]) != 0u) ok = 0;
+    }
+#undef FPL_TAKE
+    expect(ok, "pool order: past its end a fixed pool goes round the free blocks, oldest first");
+    expect(selftest_fpl_delete(fpl) == 0u, "pool order: the fixed pool deletes");
+
+    const uint32_t tls = selftest_tlspl_create(FPL_NAMEBUF, 2u, 0u, 0x10u, 3u, 0u);
+    for (int i = 0; i < 4; i++) {
+        got[i] = selftest_tlspl_get_addr(tls);
+        if (!got[i] || selftest_tlspl_get_addr(tls) != got[i] ||
+            selftest_tlspl_simple(tls, NID_TLSPL_FREE) != 0u)
+            ok = 0;
+    }
+    expect(ok && got[1] == got[0] + 0x10u && got[2] == got[0] + 0x20u && got[3] == got[0],
+           "pool order: a thread-local pool of 3 hands one thread blocks 1, 2, 3 and 1");
+    expect(selftest_tlspl_simple(tls, NID_TLSPL_DELETE) == 0u, "pool order: the thread-local pool deletes");
+}
+
+static void kernel_nested_resume(TCB *thread);
+typedef struct {
+    TCB *tcb;
+    uint32_t pool, ret, first_word;
+    int returned;
+} TlsWaiterCtx;
+
+static void tls_waiter_body(void *arg) {
+    TlsWaiterCtx *w = (TlsWaiterCtx *)arg;
+    w->ret = selftest_tlspl_get_addr(w->pool);
+    w->first_word = w->ret ? MEM_R32(w->ret) : 0xffffffffu;
+    w->returned = 1;
+    s_pool_parks++;
+    selftest_park_on_scheduler();
+}
+
+/* Starts n threads that ask the full pool for a block, and leaves the owner running. */
+static int tls_waiters_start(TlsWaiterCtx *w, int n, uint32_t first_uid, const int *priority,
+                             uint32_t pool, TCB *owner) {
+    int parked = 1;
+    for (int i = 0; i < n; i++) {
+        memset(&w[i], 0, sizeof w[i]);
+        w[i].pool = pool;
+        w[i].tcb = fixture_thread(first_uid + (uint32_t)i, TH_READY, priority[i]);
+        w[i].tcb->started = 1;
+        w[i].tcb->coro = sr_coro_create(tls_waiter_body, &w[i], (size_t)4 << 20);
+        kernel_nested_resume(w[i].tcb);
+        if (w[i].returned || w[i].tcb->state != TH_WAIT_OBJ || w[i].tcb->wait_obj != pool) parked = 0;
+    }
+    s_cur = (int)(owner - s_tcb);
+    return parked;
+}
+
+static void tls_waiters_end(TlsWaiterCtx *w, int n) {
+    for (int i = 0; i < n; i++) {
+        sched_release_thread_resources(w[i].tcb);
+        if (w[i].tcb->coro) sr_coro_destroy(w[i].tcb->coro);
+        w[i].tcb->coro = NULL;
+    }
+}
+
+/* The status words of a one-block pool: free blocks and waiting threads. */
+static int tls_status_is(uint32_t pool, uint32_t free_blocks, uint32_t waiting) {
+    MEM_W32(TLSPL_INFO, 60u);
+    return selftest_tlspl_refer(pool, TLSPL_INFO) == 0u && MEM_R32(TLSPL_INFO + 52u) == free_blocks &&
+           MEM_R32(TLSPL_INFO + 56u) == waiting;
+}
+
+/* #5657: sceKernelGetTlsAddr on a full pool waits for a block instead of returning NULL, which a
+ * game then wrote to. pspautotests at 49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP:
+ * tests/threads/tls/priority.expected (three waiters of priority 0x30, 0x34 and 0x31 are served in
+ * that order, and as 0x30, 0x31, 0x34 with attribute 0x100; the status right after the free reads no
+ * free block and two waiters), free.expected "Auto free" (a thread's end frees its block),
+ * allocate.expected "Waiting", "Release" and "Dispatch", and delete.expected "Waits (1 slot)" (the
+ * caller holds the only block: the delete returns 0 and both waiters get NULL).
+ *
+ * MUTANT: tlspl_release_thread does not hand the block over -- the first waiter stays parked.
+ * MUTANT: h_DeleteTlspl refuses while its caller holds a block -- the delete is 0x800201D2. */
+static void test_tlspl_full_pool_waits(void) {
+    extern void sr_hle_test_partition_reset(void);
+    static const int priority[3] = {0x30, 0x34, 0x31};
+    TlsWaiterCtx w[3];
+    char msg[192];
+    for (int by_priority = 0; by_priority < 2; by_priority++) {
+        const int order[3] = {0, by_priority ? 2 : 1, by_priority ? 1 : 2};
+        const char *k = by_priority ? "attr 0x100" : "attr 0";
+        reset_fixture();
+        sr_hle_test_partition_reset();
+        sr_hle_init();
+        TCB *owner = fixture_thread(0x101u, TH_RUNNING, 8);   /* never preempted by a waiter */
+        s_cur = (int)(owner - s_tcb);
+        owner->started = 1;
+        const uint32_t pool = selftest_tlspl_create(FPL_NAMEBUF, 2u, by_priority ? 0x100u : 0u, 0x100u, 1u, 0u);
+        const uint32_t block = selftest_tlspl_get_addr(pool);
+        snprintf(msg, sizeof msg, "tls wait %s: three threads wait for the pool's only block", k);
+        expect(block != 0u && tls_waiters_start(w, 3, 0x180u, priority, pool, owner) &&
+                   tls_status_is(pool, 0u, 3u), msg);
+        if (block) MEM_W32(block, 0xccccccccu);
+        uint32_t freed = selftest_tlspl_simple(pool, NID_TLSPL_FREE);
+        snprintf(msg, sizeof msg, "tls wait %s: the freed block is the first waiter's at once", k);
+        expect(freed == 0u && tls_status_is(pool, 0u, 2u) && w[order[0]].tcb->state == TH_READY, msg);
+        for (int i = 0; i < 3; i++) {
+            TlsWaiterCtx *next = &w[order[i]];
+            const int ready = next->tcb->state == TH_READY;
+            if (ready) kernel_nested_resume(next->tcb);
+            snprintf(msg, sizeof msg, "tls wait %s: waiter %d is served as number %d, with a cleared block",
+                     k, order[i] + 1, i + 1);
+            expect(ready && next->returned && next->ret == block && next->first_word == 0u, msg);
+            /* The first gives its block back itself; the others end holding it. */
+            s_cur = (int)(next->tcb - s_tcb);
+            if (i == 0) {
+                freed = selftest_tlspl_simple(pool, NID_TLSPL_FREE);
+            } else {
+                s_cur = (int)(owner - s_tcb);
+                freed = sched_terminate_thread(next->tcb->uid);
+            }
+            s_cur = (int)(owner - s_tcb);
+            snprintf(msg, sizeof msg, "tls wait %s: %s passes the block on", k,
+                     i == 0 ? "a waiter's own free" : "the end of the thread that holds it");
+            expect(freed == 0u && tls_status_is(pool, i == 2 ? 1u : 0u, i == 0 ? 1u : 0u), msg);
+        }
+        tls_waiters_end(w, 3);
+        s_cur = (int)(owner - s_tcb);
+        expect(selftest_tlspl_simple(pool, NID_TLSPL_DELETE) == 0u, "tls wait: the pool deletes");
+    }
+
+    /* A released waiter gets NULL and leaves the queue; one that ends before it could run passes
+     * its block on. */
+    CpuState cpu;
+    TCB *owner = &s_tcb[s_cur];
+    uint32_t pool = selftest_tlspl_create(FPL_NAMEBUF, 2u, 0u, 0x100u, 1u, 0u);
+    const uint32_t block = selftest_tlspl_get_addr(pool);
+    expect(block != 0u && tls_waiters_start(w, 3, 0x190u, priority, pool, owner),
+           "tls wait: three threads wait for the next pool's block");
+    memset(&cpu, 0, sizeof cpu);
+    cpu.r[4] = w[0].tcb->uid;
+    expect(sr_syscall(&cpu, NID_WCR_RELEASE_WAIT) == 0u, "tls wait: ReleaseWaitThread ends one wait");
+    kernel_nested_resume(w[0].tcb);
+    s_cur = (int)(owner - s_tcb);
+    expect(w[0].returned && w[0].ret == 0u && tls_status_is(pool, 0u, 2u),
+           "tls wait: the released call returns NULL and leaves the queue");
+    expect(selftest_tlspl_simple(pool, NID_TLSPL_FREE) == 0u && w[1].tcb->state == TH_READY &&
+               sched_terminate_thread(w[1].tcb->uid) == 0u && !w[1].returned &&
+               w[2].tcb->state == TH_READY && tls_status_is(pool, 0u, 0u),
+           "tls wait: a waiter that ends before it runs passes its block to the next");
+    if (w[2].tcb->state == TH_READY) kernel_nested_resume(w[2].tcb);
+    s_cur = (int)(owner - s_tcb);
+    expect(w[2].returned && w[2].ret == block, "tls wait: that waiter receives the block");
+    expect(selftest_tlspl_simple(pool, NID_TLSPL_DELETE) == 0x800201d2u,
+           "tls wait: a pool whose block another thread holds is not deleted");
+    tls_waiters_end(w, 3);
+    s_cur = (int)(owner - s_tcb);
+    expect(selftest_tlspl_simple(pool, NID_TLSPL_DELETE) == 0u, "tls wait: with that thread gone it is");
+
+    /* A delete by the thread that holds the only block. */
+    pool = selftest_tlspl_create(FPL_NAMEBUF, 2u, 0u, 1u, 1u, 0u);
+    expect(selftest_tlspl_get_addr(pool) != 0u && tls_waiters_start(w, 2, 0x1a0u, priority, pool, owner) &&
+               selftest_tlspl_simple(pool, NID_TLSPL_DELETE) == 0u,
+           "tls wait: the caller's own block does not keep the pool");
+    for (int i = 0; i < 2; i++)
+        if (w[i].tcb->state == TH_READY) kernel_nested_resume(w[i].tcb);
+    s_cur = (int)(owner - s_tcb);
+    expect(w[0].returned && w[0].ret == 0u && w[1].returned && w[1].ret == 0u &&
+               selftest_tlspl_simple(pool, NID_TLSPL_DELETE) == 0x800201d0u,
+           "tls wait: the deleted pool's waiters return NULL");
+    tls_waiters_end(w, 2);
+    s_cur = (int)(owner - s_tcb);
+
+    /* Dispatch disabled: no block, even a free one, but a held address still answers. */
+    pool = selftest_tlspl_create(FPL_NAMEBUF, 2u, 0u, 0x10u, 4u, 0u);
+    memset(&cpu, 0, sizeof cpu);
+    uint32_t token = sr_syscall(&cpu, NID_SCE_KERNEL_SUSPEND_DISPATCH_THREAD);
+    const uint32_t refused = selftest_tlspl_get_addr(pool);
+    cpu.r[4] = token;
+    (void)sr_syscall(&cpu, NID_SCE_KERNEL_RESUME_DISPATCH_THREAD);
+    expect(refused == 0u && tls_status_is(pool, 4u, 0u),
+           "tls wait: with dispatch disabled a thread without a block gets NULL");
+    const uint32_t mine = selftest_tlspl_get_addr(pool);
+    memset(&cpu, 0, sizeof cpu);
+    token = sr_syscall(&cpu, NID_SCE_KERNEL_SUSPEND_DISPATCH_THREAD);
+    const uint32_t again = selftest_tlspl_get_addr(pool);
+    cpu.r[4] = token;
+    (void)sr_syscall(&cpu, NID_SCE_KERNEL_RESUME_DISPATCH_THREAD);
+    expect(mine != 0u && again == mine, "tls wait: a thread that has its block gets the address there too");
+    expect(selftest_tlspl_simple(pool, NID_TLSPL_DELETE) == 0u, "tls wait: the last pool deletes");
+    s_cur = -1;
 }
 
 /* Audit 2026-11-17 (F-9d16eaf3): the FPL create and allocate paths print only under
@@ -84413,6 +84629,8 @@ static int hle_selftest_main(int argc, char **argv) {
         test_vpl_abandoned_reservation_serves_next_waiter();
         test_pool_delete_tears_down_before_waking();
         test_pool_priority_attribute_orders_waiters();
+        test_pool_blocks_are_given_out_in_turn();
+        test_tlspl_full_pool_waits();
         fprintf(stderr, "pool-waiters: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
         return s_failures ? 1 : 0;
@@ -85036,6 +85254,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_fpl_create_alignment_option();
     test_pool_delete_tears_down_before_waking();
     test_pool_priority_attribute_orders_waiters();
+    test_pool_blocks_are_given_out_in_turn();
+    test_tlspl_full_pool_waits();
     test_fpl_calls_are_quiet_without_trace();
     test_guest_log_framing();
     test_std_handles_measured();
