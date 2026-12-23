@@ -765,7 +765,7 @@ directly, as the launcher does:
 ```bash
 adb shell am start -n io.github.jstar269.nakagawa/.TitleActivity \
   --es library nk_title_showcase-scene-v1 \
-  --esa args "--image,<app files>/titles/showcase-scene-v1/showcase-scene-v1_image.bin,0x08804000,0x088040ec,none,none,--gui"
+  --esa args "--image,<app files>/titles/showcase-scene-v1/showcase-scene-v1_image.bin,0x08804000,0x08804150,none,none,--gui"
 adb logcat -s nakagawa nakagawa-title SDL
 ```
 

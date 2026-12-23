@@ -107,7 +107,7 @@ class TitleManagerPlanTests(unittest.TestCase):
         self.assertEqual(plan["title_kind"], "synthetic")
         # The runnable #309 manifest carries the real PSPDEV PRX entry, not the load base.
         self.assertEqual(plan["game_base"], 0x08800000)
-        self.assertEqual(plan["game_entry"], 0x088000EC)
+        self.assertEqual(plan["game_entry"], 0x08800150)
         self.assertEqual(plan["codegen_profile"], "none")
         self.assertEqual(plan["environment"]["TITLE_EXTRA_SPANS"], "")
         self.assertNotIn("HST_EXTRA_SPANS", plan["environment"])

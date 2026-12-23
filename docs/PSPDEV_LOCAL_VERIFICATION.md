@@ -6,8 +6,24 @@ a PSPDEV installation, or controlled downloads.
 
 ## Current immutable baseline
 
-The authoritative `v20261101` local evidence gate is recorded in
-`assets/upstream/pspdev.evidence.json`:
+The `v20261203` evidence is recorded in `assets/upstream/pspdev.evidence.json`:
+
+- The 176,661,531-byte official Ubuntu x86_64 release archive matches GitHub's
+  published SHA-256.
+- The Docker Hub OCI index was resolved by digest. The linux/amd64 manifest,
+  config, and all three layers were fetched and checked against their digests.
+- All 13 tool identities were probed in a temporary WSL Ubuntu prefix and matched
+  the archive by size and SHA-256. The compiler reports GCC 15.2.0 and the
+  binutils report 2.44.
+- The profile-zero fixture was rebuilt from source with the verified toolchain.
+  Both output digests changed and are recorded in
+  [the fixture checksum manifest](../tests/fixtures/profile_zero/prebuilt/SHA256SUMS).
+- The lock passes `--require-local`. The source pins are reviewed independently
+  of the distribution evidence. The PSPLINK USB release pin remains `v3.2.1`.
+
+## Previous baseline
+
+The previous `v20261101` baseline recorded the following local evidence:
 
 - the official `pspdev-ubuntu-latest-x86_64.tar.gz` release asset was downloaded;
   its 172,966,346-byte payload matched GitHub's published release API SHA-256;
@@ -57,8 +73,8 @@ byte-identical.
 
 The earlier Debian evidence remains historical: neither the May 2026 nor the
 previous June 2026 Debian archive reproduced the committed profile-zero fixture.
-The current pin uses the November 2026 Ubuntu asset, and its profile-zero result
-is recorded by the check above.
+The November 2026 pin instead used the Ubuntu asset and reproduced the
+November profile-zero digests.
 
 This proves the locked distribution and tool identities. It still does not
 assert that the independently pinned component repository heads are the exact

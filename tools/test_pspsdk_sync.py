@@ -20,7 +20,7 @@ import pspsdk_compare
 import pspsdk_source
 import pspsdk_sync
 
-PIN = "687501d09733390ad75d855f73d69a0672b93a12"
+PIN = "6958d673dc3f52e90c52e8f45ab079ec2941a04a"
 
 IMPORT_SOURCE = r'''
     .set noreorder

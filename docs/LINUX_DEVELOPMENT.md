@@ -104,7 +104,7 @@ pkg-config --modversion sdl3-ttf   # should print 3.2.2
 
 Run both recipes in a folder outside the repository, so the downloaded source is not added to it.
 
-Install PSPDEV v20261101 at `/usr/local/pspdev` (the official
+Install PSPDEV v20261203 at `/usr/local/pspdev` (the official
 `pspdev-ubuntu-latest-x86_64.tar.gz` release asset); CI downloads its archive from
 `assets/upstream/pspdev.evidence.json` and verifies the digest recorded in
 `assets/upstream/pspdev.lock.json`.
