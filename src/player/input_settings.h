@@ -262,6 +262,11 @@ const NkInputProfile *input_settings_resolve_for_disc(
     size_t diag_buf_sz
 );
 
+/* Whether the profile file on disk has a newer schema than the global mapping needs: another
+ * mapping turns the touch pad off, or an earlier player wrote every file that way. False when the
+ * file did not load, since its mapping is then not the one held here. */
+bool input_settings_file_newer_than_mapping(const InputSettingsState *state);
+
 /**
  * @brief Write the effective mapping for `disc_id` to
  * <config>/input_profiles/<disc_id>.json and report the path.
