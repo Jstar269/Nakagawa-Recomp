@@ -28,7 +28,8 @@ in the native player in a hidden window (Linux, with a Vulkan device and a displ
 It writes ``<work>/<program>/result.json``. A failure names its stage and the boundary the
 runtime stopped at. A program the corpus records as ``KNOWN_FAIL`` stays visible as that.
 Exit status: 0 when every result is the one the corpus expects, 1 when one is not, 2 when the
-host lacks something the smoke needs (``BLOCKED``, never a pass).
+host lacks something the smoke needs (``BLOCKED``, never a pass). A window that cannot open, for
+example without a working Vulkan driver, shows only once a program is started.
 """
 
 from __future__ import annotations
@@ -48,6 +49,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from pathlib import Path
 from typing import Any, NoReturn, TypeGuard
 
@@ -82,6 +84,12 @@ SMOKE_VBLANKS = 240
 MIN_DRAWN_PIXELS = 200
 #: Sound counts as played when this much of the device mix is not silent.
 MIN_SOUND_SECONDS = 0.1
+#: The runtime's names for a host that cannot show the game window (docs/FAILURE_CODES.md). They
+#: say nothing about the program, so a run that stops there is BLOCKED.
+HOST_BOUNDARIES = frozenset({"window-unavailable", "display-unsupported"})
+#: What a failure is called when nothing named its cause. Any fault can end that way, so a
+#: KNOWN_FAIL cannot be recorded with one of these or it would hide the next, different fault.
+UNNAMED_BOUNDARIES = frozenset({"RUN_FAILED", "UNNAMED_FAILURE", "TIMED_OUT", "PROCESS_LEFT_RUNNING", "SMOKE_ERROR"})
 
 
 class CorpusError(ValueError):
@@ -257,8 +265,11 @@ def validate(corpus: dict[str, Any], lock: dict[str, Any] | None = None) -> None
         if status == "KNOWN_FAIL" and not (type(issue) is int and issue > 0):
             _fail(f"{program_id}: KNOWN_FAIL needs the number of the issue that tracks it")
         boundary = expected.get("boundary")
-        if boundary is not None and not (status == "KNOWN_FAIL" and isinstance(boundary, str) and boundary):
+        if boundary is not None and status != "KNOWN_FAIL":
             _fail(f"{program_id}: expected.boundary names where a KNOWN_FAIL stops, and only that")
+        if status == "KNOWN_FAIL" and (not isinstance(boundary, str) or not boundary
+                                       or boundary in HOST_BOUNDARIES | UNNAMED_BOUNDARIES):
+            _fail(f"{program_id}: KNOWN_FAIL needs expected.boundary, the name of where the program stops")
 
 
 def _pinned_source(entry: dict[str, Any], samples_root: Path) -> bytes:
@@ -315,18 +326,27 @@ def verify_git_source(source_id: str, source: dict[str, Any], repository: Path) 
     """Refuse a repository that lacks the pinned commit or holds another licence text at it."""
     if not (repository / "HEAD").is_file():
         _fail(f"{source_id}: {source['repository']} at {source['commit']} is not fetched; run the fetch command")
-    licence = _git("-C", repository, "rev-parse", "--verify", f"{source['commit']}:{source['license_file']}")
-    if licence.decode("ascii").strip() != source["license_blob_sha1"]:
-        _fail(f"{source_id}: {source['license_file']} is not the pinned licence text")
+    licence = {"upstream_path": source["license_file"], "git_blob_sha1": source["license_blob_sha1"]}
+    try:
+        _pinned_blob(licence, source["commit"], repository)
+    except CorpusError as error:
+        raise CorpusError(f"{source_id}: not the pinned licence text: {error}") from error
 
 
 def _pinned_blob(entry: dict[str, Any], commit: str, repository: Path) -> bytes:
-    """A pinned file's bytes from the commit itself, so no checkout filter or link can change them."""
+    """A pinned file's bytes from the commit itself, so no checkout filter or link can change them.
+
+    The bytes are hashed too: Git prints a replaced object (``git replace``) or an overwritten one
+    under the ID it was asked for.
+    """
     path = entry["upstream_path"]
     actual = _git("-C", repository, "rev-parse", "--verify", f"{commit}:{path}").decode("ascii").strip()
     if actual != entry["git_blob_sha1"]:
         _fail(f"{path}: blob {actual}, pinned {entry['git_blob_sha1']}")
-    return _git("-C", repository, "cat-file", "blob", actual)
+    data = _git("-C", repository, "cat-file", "blob", actual)
+    if (read := git_blob_sha1(data)) != actual:
+        _fail(f"{path}: the repository holds other bytes (blob {read}) under the pinned ID {actual}")
+    return data
 
 
 def verify_sources(corpus: dict[str, Any], samples_root: Path) -> list[str]:
@@ -564,7 +584,11 @@ def check_audio_output(evidence: RunEvidence) -> str:
 
 
 def check_save_round_trip(evidence: RunEvidence) -> str:
-    """The program's save utility wrote a file, and a later load gave the program those bytes."""
+    """The program's save utility wrote a file, and a later load read that file back.
+
+    The runtime's log gives the size of a save, and the size and first four bytes of a load, so
+    that much is compared with the stored file. A difference after the fourth byte is not seen.
+    """
     done: dict[str, tuple[int, str]] = {}
     pending: tuple[str, int, str] | None = None
     for line in evidence.log.splitlines():
@@ -585,8 +609,9 @@ def check_save_round_trip(evidence: RunEvidence) -> str:
                            f"{len(evidence.save_files)} files of the expected name are on the Memory Stick")
     data = evidence.save_files[0].read_bytes()
     if not data.strip(b"\0") or done["LOAD"] != (len(data), data[:4].hex()) or done["SAVE"][0] != len(data):
-        raise SmokeFailure("save_round_trip", "SAVE_DIFFERS", "the bytes saved, stored and loaded are not the same")
-    return f"{len(data)} bytes saved, stored and loaded back"
+        raise SmokeFailure("save_round_trip", "SAVE_DIFFERS",
+                           "the save, the stored file and the load differ in size or first bytes, or all are zero")
+    return f"{len(data)} bytes saved and stored; the load has the same size and first {min(4, len(data))} bytes"
 
 
 #: The checks that read what a play left behind. first_frame is the launch's own acceptance.
@@ -606,6 +631,14 @@ def runtime_boundary(log: str) -> str | None:
     if imports:
         return str(imports[-1]["nid_name"] or imports[-1]["nid"])
     stop = nk_cli.runtime_stop(log)
+    if stop is not None and stop[0] == "IMPORT":
+        return str(stop[1])
+    # The stop event names what ended the run. A SEMANTIC_BOUNDARY line can also report a limit
+    # that the runtime ran on from.
+    events = re.findall(r"^BOOT_EVENT phase=stop reason=semantic-boundary boundary=([a-z0-9-]+)(?: issue=\d+)?$",
+                        log, re.M)
+    if events:
+        return str(events[-1])
     if stop is not None:
         return str(stop[1])
     kind = nk_cli.runtime_output_kind(log, [])
@@ -766,8 +799,9 @@ def smoke_result(program: dict[str, Any], failure: SmokeFailure | None, checks: 
         # A known failure that passes is news: the corpus then says less than what is true.
         return result | {"status": "UNEXPECTED_PASS" if known else "PASS", "as_expected": not known}
     # A known failure that stops somewhere else is another failure, not the known one.
-    same = known and expected.get("boundary") in (None, failure.boundary)
-    return result | {"status": "KNOWN_FAIL" if same else "FAIL", "as_expected": same, "stage": failure.stage,
+    same = known and expected.get("boundary") == failure.boundary
+    status = "BLOCKED" if failure.boundary in HOST_BOUNDARIES else "KNOWN_FAIL" if same else "FAIL"
+    return result | {"status": status, "as_expected": status == "KNOWN_FAIL", "stage": failure.stage,
                      "boundary": failure.boundary, "detail": failure.detail}
 
 
@@ -784,6 +818,10 @@ def smoke_program(host: SmokeHost, program: dict[str, Any]) -> dict[str, Any]:
                 checks[name] = EVIDENCE_CHECKS[name](evidence)
     except SmokeFailure as error:
         failure = error
+    except Exception as error:
+        # A fault of the smoke itself fails this program by name, and the later ones still run.
+        (folder / "error.txt").write_text(traceback.format_exc(), encoding="utf-8")
+        failure = SmokeFailure("smoke", "SMOKE_ERROR", f"{type(error).__name__}: {error} (error.txt)")
     result = smoke_result(program, failure, checks)
     (folder / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     return result
@@ -808,17 +846,20 @@ def smoke(program_ids: list[str], pspdev: Path, work: Path, sources: Path | None
     _run_stage("tools", ["make", f"-j{os.cpu_count() or 1}", "CC=gcc", f"BUILD_ROOT={host.tools}", "player",
                          "package-builder-test-bin", "player-state-test-bin"], host.env() | {"SDL_VIDEODRIVER": "dummy"},
                log=work / "tools.txt", timeout=900)
-    met = True
+    unexpected: set[str] = set()
     for program in programs:
         result = smoke_program(host, program)
-        met = met and result["as_expected"]
+        if not result["as_expected"]:
+            unexpected.add(result["status"])
         line = f"HOMEBREW_SMOKE program={result['program']} status={result['status']}"
         if "boundary" in result:
             line += f" stage={result['stage']} boundary={result['boundary']} issue={result['issue']}: {result['detail']}"
         print(line, flush=True)
         for name, found in result["checks"].items():
             print(f"  {name}: {found}", flush=True)
-    return 0 if met else 1
+    if unexpected == {"BLOCKED"}:
+        return 2
+    return 1 if unexpected else 0
 
 
 def main() -> int:

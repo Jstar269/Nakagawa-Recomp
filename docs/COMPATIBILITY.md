@@ -186,10 +186,11 @@ xvfb-run -a python tools/homebrew_corpus.py smoke --pspdev /usr/local/pspdev \
 Name programs after `smoke` to run only those. Each run must last its set number of VBlanks (four to six seconds)
 and present a frame. A program's other checks are: a picture that isn't blank; a scripted press that the program
 reads and that changes a picture that stood still before it; sound in the device mix; and a save that is written,
-stored and loaded back with the same bytes. The result goes to `result.json` in the work folder. A failure names its
-stage and its boundary, such as an import that is missing or a refusal code. An entry recorded as `KNOWN_FAIL` is
-still run and shown with its issue, and the command fails if the entry passes or stops somewhere else. `BLOCKED`
-(exit status 2) means that the computer lacks something the smoke needs.
+stored and loaded back with the same size and first four bytes. The result goes to `result.json` in the work
+folder. A failure names its stage and its boundary, such as an import that is missing or a refusal code. An entry
+recorded as `KNOWN_FAIL` names its issue and the boundary it stops at. It is still run and shown, and the command
+fails if the entry passes or stops somewhere else. `BLOCKED` (exit status 2) means that the computer lacks something
+the smoke needs, such as a Vulkan driver that can open the game window.
 
 No hosted job runs `smoke` yet.
 

@@ -211,7 +211,12 @@ class CorpusPinTests(unittest.TestCase):
         with self.assertRaisesRegex(homebrew_corpus.CorpusError, "KNOWN_FAIL needs"):
             homebrew_corpus.validate(broken)
         broken["programs"][1]["expected"]["issue"] = 308
-        homebrew_corpus.validate(broken)
+        # Without the name of its stop, or with one that any fault or host can give, it would hide another failure.
+        for boundary in (None, "", 308, "RUN_FAILED", "TIMED_OUT", "SMOKE_ERROR", "window-unavailable"):
+            broken["programs"][1]["expected"]["boundary"] = boundary
+            with (self.subTest(boundary=boundary),
+                  self.assertRaisesRegex(homebrew_corpus.CorpusError, "KNOWN_FAIL needs expected.boundary")):
+                homebrew_corpus.validate(broken)
 
         self.corpus["programs"][1]["expected"] = {"status": "KNOWN_FAIL", "issue": 2144, "boundary": "sceExampleCall"}
         homebrew_corpus.validate(self.corpus)
@@ -364,6 +369,20 @@ class CorpusPinTests(unittest.TestCase):
                 self.assertEqual(homebrew_corpus.fetch_source("demo-git", source, sources), repository)
                 homebrew_corpus.build_program("demo", pspdev, out, sources)
                 self.assertEqual(out.read_bytes(), b"pinned")
+
+                # Git prints a replaced object's bytes under the pinned ID; the build must see they are others.
+                def replaced(pinned: bytes, other: bytes, message: str) -> None:
+                    (Path(tmp) / "other").write_bytes(other)
+                    blob = homebrew_corpus._git("-C", repository, "hash-object", "-w", Path(tmp) / "other")
+                    pin = homebrew_corpus.git_blob_sha1(pinned)
+                    homebrew_corpus._git("-C", repository, "replace", pin, blob.decode().strip())
+                    with self.assertRaisesRegex(homebrew_corpus.CorpusError, message):
+                        homebrew_corpus.build_program("demo", pspdev, Path(tmp) / "replaced.elf", sources)
+                    self.assertFalse((Path(tmp) / "replaced.elf").exists())
+                    homebrew_corpus._git("-C", repository, "replace", "-d", pin)
+
+                replaced(b"pinned", b"newer", "demo/main.c: the repository holds other bytes")
+                replaced(licence, b"Another licence\n", "not the pinned licence text: LICENSE: the repository holds")
 
                 entries[1]["git_blob_sha1"] = homebrew_corpus.git_blob_sha1(b"newer")
                 with self.assertRaisesRegex(homebrew_corpus.CorpusError, "demo/main.c: blob"):
@@ -754,7 +773,8 @@ class SmokeCheckTests(unittest.TestCase):
             def evidence(log: str, files: list[Path] | None = None) -> homebrew_corpus.RunEvidence:
                 return homebrew_corpus.RunEvidence(log, {}, [stored] if files is None else files)
 
-            self.assertEqual(check(evidence(self.SAVE + self.LOAD)), "8 bytes saved, stored and loaded back")
+            self.assertEqual(check(evidence(self.SAVE + self.LOAD)),
+                             "8 bytes saved and stored; the load has the same size and first 4 bytes")
             self.refused("NOT_SAVED", check, evidence(""))
             self.refused("NOT_SAVED", check, evidence(self.LOAD))
             self.refused("NOT_READ_BACK", check, evidence(self.SAVE))
@@ -762,8 +782,11 @@ class SmokeCheckTests(unittest.TestCase):
             self.refused("0x80110307", check, evidence(
                 self.SAVE + "SavedataUpdate: FINISHED result=0x80110307 written to 0x09fbf7bc\n"))
             self.refused("SAVE_FILE_MISSING", check, evidence(self.SAVE + self.LOAD, []))
+            self.refused("SAVE_DIFFERS", check, evidence(self.SAVE.replace("(8 bytes)", "(9 bytes)") + self.LOAD))
             stored.write_bytes(b"other: 1")
             self.refused("SAVE_DIFFERS", check, evidence(self.SAVE + self.LOAD))
+            stored.write_bytes(bytes(8))
+            self.refused("SAVE_DIFFERS", check, evidence(self.SAVE + self.LOAD.replace("73636f72", "00000000")))
 
     def test_a_stopped_run_names_the_runtime_s_boundary(self) -> None:
         boundary = homebrew_corpus.runtime_boundary
@@ -771,6 +794,15 @@ class SmokeCheckTests(unittest.TestCase):
         self.assertEqual(boundary("HLE: unimplemented nid 0x2bcec83e (sceHprmPeekCurrentKey) (thread uid 0x111)\n"),
                          "sceHprmPeekCurrentKey")
         self.assertEqual(boundary("SEMANTIC_BOUNDARY: guest-deadlock; no thread can run\n"), "guest-deadlock")
+        # The stop event names what ended the run, over a limit that was only reported before it.
+        event = "BOOT_EVENT phase=stop reason=semantic-boundary boundary="
+        self.assertEqual(boundary(f"WINDOW_UNAVAILABLE: window-unavailable: no window\n{event}window-unavailable\n"),
+                         "window-unavailable")
+        self.assertEqual(boundary(f"{event}display-unsupported\nSEMANTIC_BOUNDARY: ge-limit; reported\n"
+                                  f"{event}guest-deadlock issue=3382\n"), "guest-deadlock")
+        # An import keeps the name the program imports it by; the event writes it in lower case.
+        self.assertEqual(boundary("UNSUPPORTED_IMPORT: sceExampleCall is not served; the run stops here (#308)\n"
+                                  f"{event}unsupported-import-sceexamplecall issue=308\n"), "sceExampleCall")
         self.assertEqual(homebrew_corpus.named_code("[PLAYER] HOMEBREW_FOLDER_UNSUPPORTED: WRONG.PBP"),
                          "HOMEBREW_FOLDER_UNSUPPORTED")
         self.assertIsNone(homebrew_corpus.named_code("[PLAYER] SOMETHING_ELSE happened"))
@@ -786,6 +818,7 @@ class SmokeResultTests(unittest.TestCase):
         printed = io.StringIO()
         with (tempfile.TemporaryDirectory(prefix="nk-corpus-result-") as tmp, redirect_stdout(printed),
               patch.object(homebrew_corpus, "load_corpus", return_value=corpus),
+              patch.object(homebrew_corpus, "validate"),
               patch.object(homebrew_corpus, "host_problems", return_value=[]),
               patch.object(homebrew_corpus, "_run_stage", return_value=""),
               patch.object(homebrew_corpus, "_play", side_effect=[outcome])):
@@ -808,14 +841,37 @@ class SmokeResultTests(unittest.TestCase):
             (known, stop("sceHprmPeekCurrentKey"), 0, "KNOWN_FAIL"),
             (known, stop("guest-deadlock"), 1, "FAIL"),
             (known, good, 1, "UNEXPECTED_PASS"),
+            # The host's fault, whatever the corpus expects of the program: neither its pass nor its failure.
+            (unmeasured, stop("window-unavailable"), 2, "BLOCKED"),
+            (known, stop("window-unavailable"), 2, "BLOCKED"),
+            ({"status": "KNOWN_FAIL", "issue": 5678}, stop("RUN_FAILED"), 1, "FAIL"),
+            (unmeasured, ValueError("two images"), 1, "FAIL"),
         )
         for expected, outcome, status, word in cases:
             with self.subTest(expected=expected["status"], word=word):
                 code, printed, result = self.smoke(expected, outcome)
                 self.assertEqual((code, result["status"]), (status, word))
                 self.assertIn(f"program=gu-cube status={word}", printed)
+                self.assertEqual(result["as_expected"], status == 0)
                 if "boundary" in result:
                     self.assertIn(f"boundary={result['boundary']} issue={expected['issue']}", printed)
+
+    def test_one_program_s_fault_leaves_the_others_their_results(self) -> None:
+        """An error of the smoke itself is a named failure, and it outranks a later BLOCKED."""
+        blocked = homebrew_corpus.SmokeFailure("first_frame", "window-unavailable", "no window")
+        printed = io.StringIO()
+        with (tempfile.TemporaryDirectory(prefix="nk-corpus-fault-") as tmp, redirect_stdout(printed),
+              patch.object(homebrew_corpus, "host_problems", return_value=[]),
+              patch.object(homebrew_corpus, "_run_stage", return_value=""),
+              patch.object(homebrew_corpus, "_play", side_effect=[ValueError("two images"), blocked])):
+            work = Path(tmp) / "work"
+            self.assertEqual(homebrew_corpus.smoke(["gu-cube", "controller-basic"], Path(tmp), work, None), 1)
+            first, second = (json.loads((work / name / "result.json").read_text(encoding="utf-8"))
+                             for name in ("gu-cube", "controller-basic"))
+            self.assertIn("Traceback", (work / "gu-cube" / "error.txt").read_text(encoding="utf-8"))
+        self.assertEqual((first["status"], first["stage"], first["boundary"]), ("FAIL", "smoke", "SMOKE_ERROR"))
+        self.assertIn("ValueError: two images", first["detail"])
+        self.assertEqual((second["status"], second["boundary"]), ("BLOCKED", "window-unavailable"))
 
     def test_a_host_that_cannot_run_the_smoke_is_blocked_not_passed(self) -> None:
         printed = io.StringIO()
@@ -832,6 +888,72 @@ class SmokeResultTests(unittest.TestCase):
                 homebrew_corpus.smoke(["gu-cube"], Path(tmp), Path(tmp), None)
             with self.assertRaisesRegex(homebrew_corpus.CorpusError, "needs --sources"):
                 homebrew_corpus.smoke(["savedata-utility"], Path(tmp), Path(tmp), None)
+
+
+class SmokePlayTests(unittest.TestCase):
+    """_play takes evidence only from a run whose every stage ended as it must."""
+
+    FRAME = "BOOT_EVENT phase=first_frame source=gpu presented=1\n"
+    END = "BOOT_EVENT phase=exit_at_vblank vblanks=240 (SR_EXIT_AT_VBLANK=240)\n"
+    ROUTE = "ROUTE_OK: 4 steps completed by vblank 62\n"
+
+    def play(self, log: str, *, launch: int = 0, package: int = 0) -> homebrew_corpus.RunEvidence:
+        """Play controller-basic with every command faked: the run leaves ``log`` and ends with ``launch``."""
+        program = homebrew_corpus._program(homebrew_corpus.load_corpus(), "controller-basic")
+        disc_id = "XABC12345"
+
+        def fake_session(argv: list[str | Path], env: dict[str, str], *, timeout: int) -> homebrew_corpus.SessionResult:
+            args = [str(item) for item in argv]
+            output, status = "", 0
+            if "--stage-only" in args:
+                output, status = f"Disc ID: {disc_id}, Title: {program['title']}, Supported: 0\n", 3
+                profile = user / "experimental" / disc_id / "profile.json"
+                profile.parent.mkdir(parents=True)
+                profile.write_text(json.dumps({"manifest": {"id": "demo"}}), encoding="utf-8")
+                (user / "discs" / disc_id).mkdir(parents=True)
+                (user / "discs" / disc_id / "demo.iso").touch()
+            elif "--build-package" in args:
+                output, status = "PACKAGE_BUILD_ROUTE status=PASS\n", package
+            elif "--validate-package" in args:
+                output = "PACKAGE_STATUS=OK\n"
+            elif "--launch-index=0" in args:
+                (user / "logs").mkdir()
+                (user / "logs" / f"game-{disc_id}-last.txt").write_text(log, encoding="utf-8")
+                frames = user / "packages" / disc_id
+                frames.mkdir(parents=True)
+                (frames / "frame_v2.ppm").write_bytes(b"P6\n%d %d\n255\n" % (WIDTH, HEIGHT) + picture(300))
+                status = launch
+            return homebrew_corpus.SessionResult(output, status, False, False)
+
+        with (tempfile.TemporaryDirectory(prefix="nk-corpus-play-") as tmp,
+              patch.object(homebrew_corpus, "run_session", side_effect=fake_session)):
+            folder = Path(tmp) / "work" / program["id"]
+            user = folder / "user"
+            folder.mkdir(parents=True)
+            host = homebrew_corpus.SmokeHost(Path(tmp) / "pspdev", folder.parent, None, sys.executable)
+            return homebrew_corpus._play(host, program, folder)
+
+    def test_a_finished_run_gives_its_log_and_pictures(self) -> None:
+        evidence = self.play(self.FRAME + self.ROUTE + self.END)
+        self.assertEqual((evidence.log, evidence.frames), (self.FRAME + self.ROUTE + self.END, {2: picture(300)}))
+
+    def test_a_run_that_did_not_finish_is_no_evidence(self) -> None:
+        stop = "BOOT_EVENT phase=stop reason=semantic-boundary boundary=window-unavailable\n"
+        good = self.FRAME + self.ROUTE + self.END
+        cases: tuple[tuple[str, str, dict[str, int], str, str], ...] = (
+            ("no frame", self.ROUTE + self.END, {}, "first_frame", "NO_FRAME"),
+            ("ended early", self.FRAME + self.ROUTE, {}, "first_frame", "ENDED_EARLY"),
+            ("another length", good.replace("vblanks=240", "vblanks=24"), {}, "first_frame", "ENDED_EARLY"),
+            ("pad steps left", self.FRAME + self.END, {}, "scripted_input", "ROUTE_INCOMPLETE"),
+            ("launch status", good, {"launch": 1}, "first_frame", "RUN_FAILED"),
+            ("no log", "", {}, "first_frame", "RUN_FAILED"),
+            ("no window", stop, {"launch": 1}, "first_frame", "window-unavailable"),
+            ("stage status", good, {"package": 1}, "compile", "UNNAMED_FAILURE"),
+        )
+        for name, log, statuses, stage, boundary in cases:
+            with self.subTest(name), self.assertRaises(homebrew_corpus.SmokeFailure) as caught:
+                self.play(log, **statuses)
+            self.assertEqual((caught.exception.stage, caught.exception.boundary), (stage, boundary))
 
 
 class CorpusRuntimeSmokeTests(unittest.TestCase):
