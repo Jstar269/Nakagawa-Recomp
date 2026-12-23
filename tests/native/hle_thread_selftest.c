@@ -79389,6 +79389,7 @@ enum {
     ADH2P_ROLE_HOST = 1,
     ADH2P_ROLE_JOIN = 2,
     ADH2P_ROLE_OFFLINE = 3,
+    ADH2P_ROLE_REFUSED = 4,   /* joins Local play's room with another build, then another play mode */
     ADH2P_WAIT_MS = 20000,    /* host time either child waits for the other at each meeting point */
     ADH2P_CHILD_MS = 90000,   /* host time the parent gives each child before stopping it */
     ADH2P_PORTS_TAKEN = 75,   /* a hosting child's exit status: another program bound a port it was given */
@@ -79612,6 +79613,58 @@ static void adh2p_main_fn(CpuState *cpu) {
     s_adh2p_done = 1;
 }
 
+static int adh2p_request_ended(int events) {
+    return s_adh_events >= (uint32_t)events;
+}
+
+/* A game whose build, then whose play mode, is not the room's (#4952): the host refuses each join, the
+ * game's handler gets the ERROR event of a join that failed, the console stays out of the group with
+ * no peer, and the player is told why once for each ad hoc session however often the game asks. */
+static void adh2p_refused_fn(CpuState *cpu) {
+    static const struct { const char *build; int timing; const char *says; } cases[] = {
+        {"fedcba9876543210", 0, "Update Nakagawa on every device"},
+        {"0123456789abcdef", 1, "60 FPS game logic"},
+    };
+    const char product[9] = {'T', 'E', 'S', 'T', '0', '0', '0', '0', '1'};
+    char msg[240];
+    for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
+    for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
+    expect(net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u, "refused join: sceNetInit returns 0");
+    for (size_t c = 0u; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        const unsigned toasts = s_test_toasts;
+        hle_test_setenv("SR_LOCAL_PLAY_BUILD", cases[c].build);
+        g_timing_package_on = cases[c].timing;
+        s_adh_events = 0u;
+        expect(adh_init(0x2000u, 0x30u, ADH_ID) == 0u && adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u,
+               "refused join: AdhocctlInit and AddHandler return 0");
+        for (int ask = 1; ask <= 2; ask++) {
+            expect(adh(ADH_NID_CONNECT, adh_name(0, "NKTWOPRC"), 0u, 0u) == 0u, "refused join: Connect returns 0");
+            const uint64_t asked = sr_host_monotonic_ms();
+            const int ended = adh2p_wait(cpu, adh2p_request_ended, ask);
+            snprintf(msg, sizeof(msg), "refused join %s, ask %d: the handler gets ERROR (0) with TIMEOUT at the "
+                     "host's answer, not after a wait, and the state is DISCONNECTED (state=%u events=%u %u ms)",
+                     cases[c].says, ask, adh_state(), s_adh_events, (unsigned)(sr_host_monotonic_ms() - asked));
+            expect(ended && ADH_AT(ask - 1).event == 0 && ADH_AT(ask - 1).error == 0x80410b05u && adh_state() == 0u,
+                   msg);
+        }
+        MEM_W32(ADH_P2_LEN, 512u);
+        expect(adh(ADH_NID_PEER_LIST, ADH_P2_LEN, ADH_P2_BUF, 0u) == 0x80410682u,
+               "refused join: GetPeerList answers as out of a group");
+        snprintf(msg, sizeof(msg), "refused join: the player is told once, and why (%u: %s: %s)",
+                 s_test_toasts - toasts, s_test_toast_head, s_test_toast_text);
+        expect(s_test_toasts == toasts + 1u && strcmp(s_test_toast_head, "Can't join the room") == 0 &&
+                   strstr(s_test_toast_text, cases[c].says), msg);
+        /* A leave after the refusal closes nothing: the host still answers. */
+        expect(adh(ADH_NID_DISCONNECT, 0u, 0u, 0u) == 0u && adh2p_wait(cpu, adh2p_request_ended, 3) &&
+                   ADH_AT(2).event == 2 && ADH_AT(2).error == 0u,
+               "refused join: Disconnect gives the DISCONNECT event with error 0");
+        expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u, "refused join: AdhocctlTerm returns 0");
+    }
+    g_timing_package_on = 0;
+    (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
+    s_adh2p_done = 1;
+}
+
 /* With Online play off the same calls stay on the lone-console path: the PDP and matching calls
  * refuse 0x80010086 and nothing opens a socket (the parent checks that the relay saw no login). */
 static void adh2p_offline_fn(CpuState *cpu) {
@@ -79657,7 +79710,8 @@ static int run_adhoc_two_process_child(int role, bool local) {
     s_adh2p_done = 0;
     s_adh2p_ports_taken = 0;
     s_adh2p_local_ready = ready;
-    adh_run(ADH_P2_MAIN, role == ADH2P_ROLE_OFFLINE ? adh2p_offline_fn : adh2p_main_fn);
+    adh_run(ADH_P2_MAIN, role == ADH2P_ROLE_OFFLINE   ? adh2p_offline_fn
+                         : role == ADH2P_ROLE_REFUSED ? adh2p_refused_fn : adh2p_main_fn);
     s_adh2p_local_ready = NULL;
     free(ready);
     hle_net_reset();
@@ -79835,7 +79889,8 @@ static bool adh2p_free_ports(uint16_t *lobby, uint16_t *data) {
     return found;
 }
 
-/* The first process hosts Local play on two free loopback ports and the second joins it. When
+/* The first process hosts Local play on two free loopback ports, one of another build and play mode is
+ * refused its room, and one like it joins. When
  * another program binds one of those ports before the host does, the host exits with
  * ADH2P_PORTS_TAKEN and the test starts it again on fresh ports, at most ADH2P_PORT_TRIES times. */
 static void test_local_play_two_process(const char *self) {
@@ -79845,7 +79900,8 @@ static void test_local_play_two_process(const char *self) {
     expect(self && n > 0 && (size_t)n < sizeof(marker), "local play two-process: fixture paths");
     if (!self || n <= 0 || (size_t)n >= sizeof(marker)) return;
     const char *const env[] = {"SR_ADHOC_ENABLED", "SR_ADHOC_SERVER", "SR_ADHOC_OFF_FILE",
-                               "SR_ADHOC_PORT_OFFSET", "SR_LOCAL_PLAY_HOST", "NK_HLE_LOCAL_PLAY_READY"};
+                               "SR_ADHOC_PORT_OFFSET", "SR_LOCAL_PLAY_HOST", "NK_HLE_LOCAL_PLAY_READY",
+                               "SR_LOCAL_PLAY_BUILD"};
     char *saved[sizeof(env) / sizeof(env[0])];
     for (size_t i = 0; i < sizeof(env) / sizeof(env[0]); i++) saved[i] = hle_test_env_save(env[i]);
     Adh2pChild host = {0}, join = {0};
@@ -79857,7 +79913,7 @@ static void test_local_play_two_process(const char *self) {
         found = adh2p_free_ports(&lobby, &data);
         if (!found) break;
         snprintf(server, sizeof(server), "127.0.0.1:%u,%u", (unsigned)lobby, (unsigned)data);
-        const char *const values[] = {"1", server, NULL, NULL, "127.0.0.1/8", marker};
+        const char *const values[] = {"1", server, NULL, NULL, "127.0.0.1/8", marker, "0123456789abcdef"};
         for (size_t i = 0; i < sizeof(env) / sizeof(env[0]); i++)
             expect(hle_test_setenv(env[i], values[i]), "local play two-process: set child environment");
         nk_remove_utf8(marker);
@@ -79884,11 +79940,20 @@ static void test_local_play_two_process(const char *self) {
     snprintf(msg, sizeof(msg), "local play two-process: the host process created the group "
              "(another program took a port on %d of %d tries)", taken, tries);
     expect(group_ready, msg);
-    if (group_ready && hle_test_setenv("SR_LOCAL_PLAY_HOST", NULL))
+    /* First a game the room refuses, to its end; the hosting child then expects one peer, the
+     * joiner, so it never sees the refused one. */
+    int refused_rc = -1;
+    if (group_ready && hle_test_setenv("SR_LOCAL_PLAY_HOST", NULL)) {
+        Adh2pChild refused = {0};
+        adh2p_spawn(&refused, self, "--local-play-two-process-refused");
+        refused_rc = adh2p_reap(&refused, ADH2P_CHILD_MS);
         adh2p_spawn(&join, self, "--local-play-two-process-join");
+    }
     for (size_t i = 0; i < sizeof(env) / sizeof(env[0]); i++) hle_test_env_restore(env[i], saved[i]);
     const int host_rc = adh2p_reap(&host, ADH2P_CHILD_MS);
     const int join_rc = adh2p_reap(&join, ADH2P_CHILD_MS);
+    snprintf(msg, sizeof(msg), "local play two-process: the refused runtime passes all guest checks (exit %d)", refused_rc);
+    expect(refused_rc == 0, msg);
     snprintf(msg, sizeof(msg), "local play two-process: the hosting runtime passes all guest checks (exit %d)", host_rc);
     expect(host_rc == 0, msg);
     snprintf(msg, sizeof(msg), "local play two-process: the joining runtime passes all guest checks (exit %d)", join_rc);
@@ -84032,6 +84097,8 @@ static int hle_selftest_main(int argc, char **argv) {
         return run_adhoc_two_process_child(ADH2P_ROLE_HOST, true);
     if (argc > 1 && strcmp(argv[1], "--local-play-two-process-join") == 0)
         return run_adhoc_two_process_child(ADH2P_ROLE_JOIN, true);
+    if (argc > 1 && strcmp(argv[1], "--local-play-two-process-refused") == 0)
+        return run_adhoc_two_process_child(ADH2P_ROLE_REFUSED, true);
     if (argc > 1 && strcmp(argv[1], "--local-play-two-process") == 0) {
         test_local_play_two_process(argv[0]);
         fprintf(stderr, "local-play-two-process: %d checks, %d failures\n", s_checks, s_failures);

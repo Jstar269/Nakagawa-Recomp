@@ -18,6 +18,7 @@
 #include "nk_library.h"
 #include "nk_iso.h"
 #include "nk_shared_helpers.h"
+#include "nk_title_manifest.h"
 #include "nk_font_slots.h"
 #include "../rt/prx_loader.h"
 #include "generated/nk_title_catalog.h"
@@ -2060,6 +2061,26 @@ NkResult nk_launch_prepare_session_with_declarations(
     return NK_OK;
 }
 
+/* The build a Local play room compares (#4952): 16 hex digits of the SHA-256 of the package's build
+   identity, the four values that say which Nakagawa built it, so PC and Android packages of one
+   version agree. "unknown" for a game that is no package or whose package does not record them. */
+static void launch_local_play_build(const NkLaunchSession *session, char out[17]) {
+    NkPackageBuildIdentity built;
+    NkSha256 ctx;
+    uint8_t digest[32];
+    snprintf(out, 17u, "unknown");
+    if (!session->package_launch ||
+        !nk_title_manifest_aot_package_build_identity(session->package_root, session->disc_id,
+                                                      session->enhancement_package_id, &built)) return;
+    nk_sha256_init(&ctx);
+    nk_sha256_update(&ctx, (const uint8_t *)built.runtime_source_digest, 64u);
+    nk_sha256_update(&ctx, (const uint8_t *)built.analyzer_sha256, 64u);
+    nk_sha256_update(&ctx, (const uint8_t *)built.codegen_sha256, 64u);
+    nk_sha256_update(&ctx, (const uint8_t *)built.planner_sha256, 64u);
+    nk_sha256_finish(&ctx, digest);
+    for (size_t i = 0u; i < 8u; i++) snprintf(out + 2u * i, 3u, "%02x", (unsigned)digest[i]);
+}
+
 /* The package owns its runtime. Separate a single complete Automatic token
    from the v1 line so runtimes that only know load=off/fast keep the other parts. */
 static const char k_ace_auto_field[] = ";load=auto";
@@ -2672,6 +2693,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     char env_adhoc_offset[32];
     char env_adhoc_off_file[NK_MAX_PATH + 32];
     char env_local_play_host[sizeof(session->config.local_play_host) + 24];
+    char env_local_play_build[48];
     char env_guest_memory_channel[NK_GUEST_MEMORY_CHANNEL_NAME_MAX + 32u];
     char env_cheats_file[NK_MAX_PATH + 24];
     char env_cheats_choices[NK_MAX_PATH + 24];
@@ -2892,6 +2914,10 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         envp[env_count++] = env_adhoc_offset;
         envp[env_count++] = env_adhoc_off_file;
         envp[env_count++] = env_local_play_host;
+        char build[17] = "";
+        if (adhoc_ok && session->config.local_play) launch_local_play_build(session, build);
+        snprintf(env_local_play_build, sizeof(env_local_play_build), "SR_LOCAL_PLAY_BUILD=%s", build);
+        envp[env_count++] = env_local_play_build;
     }
     /* The overlay resolves Automatic against the system as it draws, just like the launcher. */
     envp[env_count++] = session->config.reduce_motion == NK_REDUCE_MOTION_ON ? "SR_REDUCE_MOTION=on"

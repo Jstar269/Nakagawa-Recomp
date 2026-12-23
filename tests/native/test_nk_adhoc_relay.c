@@ -104,6 +104,76 @@ static void test_login(void) {
     CHECK(nk_relay_product_ok("ULJM05000") && nk_relay_product_ok("NPUH10000"), "A-Z0-9 x9");
 }
 
+/* Local play's room tag (#4952): in LOGIN's nickname field after the name, so the packet keeps the
+ * one size a server reads and the name reads the same. */
+static void test_room_tag(void) {
+    const NkRoomTag stock = {NK_ROOM_MODE_STOCK, {1, 2, 3, 4, 5, 6, 7, 8}};
+    NkRoomTag got;
+    uint8_t plain[NK_LOBBY_LOGIN_SIZE], p[NK_LOBBY_LOGIN_SIZE];
+    CHECK(nk_lobby_login(plain, k_mac, "Player", "ULUS10000") == 144u, "login without a tag");
+    CHECK(!nk_lobby_login_get_tag(plain, &got) && all_zero(got.build, 8u), "a plain login has no tag");
+    memcpy(p, plain, sizeof p);
+    CHECK(nk_lobby_login_put_tag(p, &stock), "the tag fits after a short name");
+    CHECK(strcmp((const char *)p + 7, "Player") == 0 && memcmp(p, plain, 7u + 115u) == 0 &&
+              memcmp(p + 135, "ULUS10000", 9) == 0,
+          "the MAC, name and product code are as before");
+    CHECK(memcmp(p + 7 + 115, "NKRT\0\1\2\3\4\5\6\7\10", 13u) == 0, "the tag's 13 bytes end the field");
+    CHECK(nk_lobby_login_get_tag(p, &got) && got.mode == stock.mode &&
+              memcmp(got.build, stock.build, 8u) == 0, "the tag reads back");
+
+    char name[129];
+    for (size_t len = 114u; len <= 128u; len++) {
+        memset(name, 'n', len);
+        name[len] = '\0';
+        (void)nk_lobby_login(plain, k_mac, name, "ULUS10000");
+        memcpy(p, plain, sizeof p);
+        const bool fits = len == 114u;
+        CHECK(nk_lobby_login_put_tag(p, &stock) == fits &&
+                  (fits || memcmp(p, plain, sizeof p) == 0),
+              "a %u-byte name %s", (unsigned)len, fits ? "leaves room for the tag" : "keeps its login whole");
+    }
+    memset(name, 'n', 128);
+    memcpy(name + 115, "NKRT", 4u);
+    name[128] = '\0';
+    (void)nk_lobby_login(p, k_mac, name, "ULUS10000");
+    CHECK(!nk_lobby_login_get_tag(p, &got), "a full-length name that spells the mark is no tag");
+
+    uint8_t build[8];
+    CHECK(nk_room_tag_parse_build("0123456789abcdef", build) && build[0] == 0x01 && build[7] == 0xef,
+          "16 hex digits are a build");
+    static const char *const bad[] = {"", "unknown", "0123456789abcde", "0123456789abcdef0",
+                                      "0123456789ABCDEF", "0123456789abcdeg"};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
+        CHECK(!nk_room_tag_parse_build(bad[i], build) && all_zero(build, 8u), "\"%s\" is no build", bad[i]);
+    CHECK(!nk_room_tag_parse_build(NULL, build), "NULL is no build");
+
+    NkRoomTag other = stock;
+    CHECK(nk_room_tag_compare(&stock, &other) == NK_ROOM_MATCH, "the same mode and build match");
+    other.build[7]++;
+    CHECK(nk_room_tag_compare(&stock, &other) == NK_ROOM_OTHER_BUILD, "another build does not");
+    other.mode = NK_ROOM_MODE_60FPS;
+    CHECK(nk_room_tag_compare(&stock, &other) == NK_ROOM_OTHER_MODE, "the mode is named first");
+    memset(other.build, 0, sizeof other.build);
+    CHECK(nk_room_tag_compare(&stock, &other) == NK_ROOM_OTHER_MODE, "a mode counts without a build");
+    other.mode = NK_ROOM_MODE_STOCK;
+    CHECK(nk_room_tag_compare(&stock, &other) == NK_ROOM_MATCH &&
+              nk_room_tag_compare(&other, &stock) == NK_ROOM_MATCH, "a build not known matches any");
+
+    uint8_t answer[NK_LOBBY_S2C_CONNECT_BSSID_SIZE];
+    NkLobbyEvent ev;
+    nk_lobby_join_refusal(answer, NK_ROOM_OTHER_BUILD);
+    CHECK(nk_lobby_parse(answer, sizeof answer, &ev) == 7 && ev.kind == NK_LOBBY_CONNECT_BSSID &&
+              ev.refused == NK_ROOM_MATCH && nk_lobby_refusal_reason(ev.bssid) == NK_ROOM_OTHER_BUILD,
+          "a refusal is a CONNECT_BSSID that names its reason; the codec alone does not judge it");
+    nk_lobby_join_refusal(answer, NK_ROOM_OTHER_MODE);
+    CHECK(nk_lobby_refusal_reason(answer + 1) == NK_ROOM_OTHER_MODE, "the other reason");
+    answer[6] = 9u;
+    CHECK(nk_lobby_refusal_reason(answer + 1) == NK_ROOM_OTHER_BUILD, "a reason not known is another build");
+    answer[6] = 0u;
+    CHECK(nk_lobby_refusal_reason(answer + 1) == NK_ROOM_MATCH &&
+              nk_lobby_refusal_reason(k_mac) == NK_ROOM_MATCH, "no other address is a refusal");
+}
+
 static void test_lobby_requests(void) {
     uint8_t p[NK_LOBBY_CONNECT_SIZE];
     const uint8_t group[8] = {'A', 'B', 'C', 'D', '1', '2', '3', '4'};
@@ -488,6 +558,7 @@ static void test_own_server_forms_and_reasons(void) {
 int main(void) {
     test_sizes();
     test_login();
+    test_room_tag();
     test_lobby_requests();
     test_lobby_parse();
     test_relay_init();

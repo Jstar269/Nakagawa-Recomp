@@ -2242,8 +2242,9 @@ relay port `27313` by default, so anyone on the network path or operating the se
 traffic. Only the ID of the game you start, the console nickname (your **Nickname** setting, or
 the one a game saved in its place, as a PSP game can), the random console ID (a MAC address
 Nakagawa made, never the PC's), the name of the ad hoc group (room) the game makes or joins, and
-the game's PDP/PTP packets are sent (`ONLINE_FEATURES.md` details the exact protocol); no game
-files, saves, guest memory, host paths, or PC identifiers are sent. **New console ID** replaces
+the game's PDP/PTP packets are sent (`ONLINE_FEATURES.md` details the exact protocol). Anyone on that
+server with the same game and room name can join the room, whatever their version or play mode, as
+the card says. No game files, saves, guest memory, host paths, or PC identifiers are sent. **New console ID** replaces
 that random ID. The advanced **Port offset** (default `10000`, the value PPSSPP uses) shifts the
 game's ports on the relay; players who want to play together need the same value. Turning Online
 play off ends every connection of a running game within a moment (the lobby and each of the
@@ -2287,7 +2288,8 @@ device hosts the room: its game serves the lobby and data relay (`src/core/nk_ad
 the one address its card names, and its own game joins it there; the others choose **Join another
 device** on their card and type that address. The card is the only way to turn it on: it names the
 exact address and role (host, with the subnet it accepts, or join), what the other players'
-devices receive (the same items Online play sends a server), and that the traffic is unencrypted
+devices receive (the same items Online play sends a server), what the hosting device receives besides
+(the room tag below), and that the traffic is unencrypted
 plain TCP on ports `27312` and `27313`, so devices on the network can read it and any program that
 speaks this protocol can join the room. **Host here** names this device's next private or link-local
 IPv4 address; there is no broadcast discovery. The host listens on that address only, never on
@@ -2299,8 +2301,12 @@ since the host's clock advances only while its game runs. Local play and Online 
 together: turning either on turns the other off. Turning Local play off ends a running game's room
 the same way as Online play's turn-off. The launcher exports `SR_LOCAL_PLAY_HOST` (the hosting
 address and prefix) beside `SR_ADHOC_ENABLED` and `SR_ADHOC_SERVER`, empty unless this launch
-hosts, so an inherited value never makes a game listen. `network_mode` stays `"offline"`; Local play has its own
-`settings.json` keys (`local_play`, `local_play_address`, `local_play_consent`).
+hosts, so an inherited value never makes a game listen. For a Local play launch it also exports
+`SR_LOCAL_PLAY_BUILD`, empty for any other. From it the game sends the hosting device a **room tag**
+([#4952](https://github.com/Jstar269/nakagawa-recomp/issues/4952)): whether its 60 FPS game logic is on, and
+an ID of the Nakagawa source its package was built from. The host refuses a room to a game whose tag does not
+match, and passes the tag to nobody. Online play never sends it. `network_mode` stays `"offline"`; Local play has its
+own `settings.json` keys (`local_play`, `local_play_address`, `local_play_consent`).
 
 The disc check needs no connection either: Redump's PSP list ships beside the player
 (`assets/redump/`), and a newer list is one you download yourself and import

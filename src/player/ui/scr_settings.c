@@ -3641,6 +3641,9 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             nk_ui_text_role(ui, SET_ID_TEXT + 0x788u,
                             NK_UI_STR(SETTINGS_ONLINE_CONSENT_PEER_IP_VISIBILITY),
                             NK_UI_TYPE_BODY_S, theme->paper);
+            nk_ui_text_role(ui, SET_ID_TEXT + 0x791u,
+                            NK_UI_STR(SETTINGS_ONLINE_CONSENT_ROOM_OPEN),
+                            NK_UI_TYPE_BODY_S, theme->paper);
             nk_ui_text_role(ui, SET_ID_TEXT + 0x789u,
                             NK_UI_STR(SETTINGS_ONLINE_CONSENT_PUBLIC_STATUS),
                             NK_UI_TYPE_BODY_S, theme->paper);

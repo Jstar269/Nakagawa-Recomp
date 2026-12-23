@@ -17,6 +17,7 @@
  * Extracted from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "ace.h"
 #include "nk_adhoc_net.h"
 #include "nk_adhoc_relay.h"
 #include "nk_adhoc_relay_client.h"
@@ -731,6 +732,18 @@ static void adhoc_lan_host_pump(void) {
     if (s_lan_host) nk_lan_host_pump(s_lan_host);
 }
 
+/* Local play's room tag (#4952): the launcher names the game's build in SR_LOCAL_PLAY_BUILD for a
+ * Local play launch, hosting or joining, and leaves it empty for every other. The mode is the run's
+ * own: rewritten 60 FPS game logic does not keep step with the stock game's. */
+static int adhoc_room_tag(NkRoomTag *tag) {
+    const char *build = getenv("SR_LOCAL_PLAY_BUILD");
+    memset(tag, 0, sizeof(*tag));
+    if (!build || !build[0]) return 0;
+    tag->mode = g_timing_package_on ? NK_ROOM_MODE_60FPS : NK_ROOM_MODE_STOCK;
+    (void)nk_room_tag_parse_build(build, tag->build); /* "unknown" leaves it not known */
+    return 1;
+}
+
 #endif
 
 static uint32_t hle_adhoc_refuse_offline(CpuState *s) {
@@ -779,6 +792,7 @@ static struct {
                                 send (this project's, after abandoned_joins: PPSSPP's scan has no
                                 timeout) */
     int lobby_lost_reported; /* logged dead-lobby warning once for this session */
+    unsigned refusals_shown; /* one bit per NkRoomMismatch shown to the player this session */
     unsigned error_events;   /* ALREADY_CONNECTED events still to deliver */
     struct { int used; uint32_t fn, arg; } handlers[ADHOCCTL_HANDLERS];
 } s_adhocctl;
@@ -1051,6 +1065,28 @@ static void adhocctl_call_handlers(CpuState *s, uint32_t gen, uint32_t sp, uint3
 }
 
 #ifndef __3DS__
+/* Local play's host refused the join (#4952): this console is in no group. The game's handlers get
+ * the event and error of a join nobody answered (adhoc_pump_lobby's timeout, the same UNMEASURED
+ * model), since a PSP has no refusal of this kind; the player is told why, once per reason in
+ * each ad hoc session, as a game may ask again and again. */
+static void adhoc_join_refused(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp, NkRoomMismatch why) {
+    const int mode = why == NK_ROOM_OTHER_MODE;
+    fprintf(stderr, "HLE: Local play: the host refused the room: %s\n",
+            mode ? "its games run with another 60 FPS game logic setting"
+                 : "its games come from another Nakagawa build");
+    if (!(s_adhocctl.refusals_shown & (1u << why))) {
+        s_adhocctl.refusals_shown |= 1u << why;
+        gui_toast("Can't join the room", mode ? "Set 60 FPS game logic the same on every device."
+                                              : "Update Nakagawa on every device and rebuild the game.");
+    }
+    s_adhocctl.lobby_group = 0;
+    s_adhocctl.state = 0;
+    s_adhocctl.request = ADHOCCTL_REQ_NONE;
+    s_adhocctl.request_due = 0u;
+    memset(s_adhoc_peers, 0, sizeof(s_adhoc_peers));
+    adhocctl_call_handlers(s, gen, sp, gp, ADHOCCTL_EVENT_ERROR, SCE_NET_ADHOCCTL_ERROR_TIMEOUT);
+}
+
 static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp) {
     NkAdhocTransport *t = s_adhoc_active_transport;
     if (!t || !t->ops) return;
@@ -1128,6 +1164,10 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
                     fprintf(stderr, "HLE: adhocctl ignored a BSSID no group join asked for "
                                     "(state=%d)\n", s_adhocctl.state);
                 }
+                break;
+            }
+            if (ev[i].refused != NK_ROOM_MATCH) {
+                adhoc_join_refused(s, gen, sp, gp, ev[i].refused);
                 break;
             }
             memcpy(s_adhocctl.bssid, ev[i].bssid, 6u);
@@ -1284,6 +1324,7 @@ static void adhocctl_teardown(void) {
     s_adhocctl.abandoned_joins = 0;
     s_adhocctl.abandoned_scans = 0;
     s_adhocctl.lobby_lost_reported = 0;
+    s_adhocctl.refusals_shown = 0u;
     s_adhocctl.thread_uid = 0u;
     s_adhocctl.state = 0;
     s_adhocctl.request = ADHOCCTL_REQ_NONE;
@@ -1366,6 +1407,8 @@ static int adhocctl_attach_online_transport(const uint8_t id13[13], uint32_t *ou
             s_adhoc_exit_hooked = 1;
             (void)atexit(adhoc_process_exit);
         }
+        NkRoomTag tag;
+        if (adhoc_room_tag(&tag)) nk_relay_client_set_room_tag(s_adhoc_relay_client, &tag);
         t = nk_relay_client_transport(s_adhoc_relay_client);
     }
     s_adhoc_active_transport = t;
@@ -1741,8 +1784,9 @@ int hle_net_netconf_adhoc_step(int action, uint32_t group_addr, int *phase, uint
     if (*phase == NETCONF_PHASE_JOINING) {
         if (s_adhocctl.request == ADHOCCTL_REQ_CREATE || s_adhocctl.request == ADHOCCTL_REQ_CONNECT)
             return HLE_NETCONF_ADHOC_WAITING;
-        /* The request ended without the console in the group: it timed out or the lobby was
-         * lost, and the game's handlers were told (adhoc_pump_lobby). *error stays 0. */
+        /* The request ended without the console in the group: it timed out, Local play's host
+         * refused it or the lobby was lost, and the game's handlers were told (adhoc_pump_lobby).
+         * *error stays 0. */
         return HLE_NETCONF_ADHOC_FAILED;
     }
     uint8_t group[8];

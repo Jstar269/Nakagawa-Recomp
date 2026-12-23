@@ -452,6 +452,11 @@ default 10000).
 
   No game data, saves, packages, guest memory, telemetry or identifier of the PC is sent. The chat message the
   protocol allows is never sent.
+- **Who can join a room.** The disc ID and the group name are all that identify a room, so anyone on the server with
+  the same game and room name can join it, in another play mode or version too. The consent card says so. The lobby's
+  packets have fixed sizes and no field a server skips: a longer CONNECT would end the session on every public
+  server. Only [Local play](#local-play), whose host is this project's, tells such games apart
+  ([#4952](https://github.com/Jstar269/nakagawa-recomp/issues/4952)).
 - **Where it lives.**
   - **PSP services:** `sceNetAdhoc`, `sceNetAdhocctl` and `sceNetAdhocMatching` are firmware modules, so they are
     HLE (`AGENTS.md`, section 6) in `src/rt/hle_network.c`. Lone-console `sceNetAdhocctl` and the recorded
@@ -478,8 +483,8 @@ default 10000).
     for deterministic two-console selftests, and `src/core/nk_adhoc_relay_client.c/.h` implements the non-blocking
     plain-TCP `aemu_postoffice` / PPSSPP relay client (`relay-client-selftest`).
   - **Config seam & tests:** the launcher always exports `SR_ADHOC_ENABLED`, `SR_ADHOC_SERVER`,
-    `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_OFF_FILE` and `SR_LOCAL_PLAY_HOST` (`src/core/nk_launch.c`), so an inherited
-    value never turns Online play or Local play on: with **Online play** on, `1`, the server, the user's
+    `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_OFF_FILE`, `SR_LOCAL_PLAY_HOST` and `SR_LOCAL_PLAY_BUILD`
+    (`src/core/nk_launch.c`), so an inherited value never turns Online play or Local play on: with **Online play** on, `1`, the server, the user's
     **Port offset** and the turn-off marker file; with **Local play** on, `1`, the room's address as the server,
     the default port offset `10000` and the same marker file, and on the hosting device `SR_LOCAL_PLAY_HOST` with
     that address and its subnet (`a.b.c.d/nn`); otherwise `0` and empty values.
@@ -545,6 +550,18 @@ client already speaks, so the same client serves Local play and Online play.
   Every byte from a socket is hostile: a state machine per connection, bounded packet sizes, peers (16 players),
   connections, queued bytes and rates, handshake, idle and slow-reader timeouts, and no path from a packet to a
   file, a host call, guest memory or an outbound connection.
+- **One play mode and one build in a room** ([#4952](https://github.com/Jstar269/nakagawa-recomp/issues/4952)).
+  A game's login to the host carries a 13-byte room tag in the unused end of the nickname field
+  (`src/core/nk_adhoc_relay.h`): whether 60 FPS game logic runs, and 8 bytes of a SHA-256 of the package's
+  recorded build identity (`SR_LOCAL_PLAY_BUILD`: which Nakagawa source built it, not which device). The host
+  compares it with every member's when the game asks for a room. On a mismatch the game is told that the join
+  failed, as when nobody answers, a message over the game says what to set or update, and the members hear nothing.
+  The host keeps the tag to itself.
+  - A player with no tag joins as before: a PSP, PPSSPP or an older Nakagawa. So does a game whose nickname is over
+    114 bytes, which leaves no room for the tag.
+  - A build that is not known (a package that records none, or a game run outside a package) matches any build; the
+    play mode is still compared.
+  - An older Nakagawa that hosts ignores the tag, so it refuses nobody.
 - **Pauses.** The host is pumped with the game's own ad hoc threads, and its clock advances at most 250 ms a pump,
   so while the hosting game is paused the room waits and nobody is timed out for it. A joining player whose game
   stays paused longer than the idle limit (15 seconds) leaves the room, as a PSP that stops answering does.
@@ -552,7 +569,8 @@ client already speaks, so the same client serves Local play and Online play.
   protocol can join the room. The card says so.
 - **Launch.** The launcher exports `SR_LOCAL_PLAY_HOST` (`a.b.c.d/nn`) beside `SR_ADHOC_ENABLED=1` and
   `SR_ADHOC_SERVER` (that address), empty unless this launch hosts; the runtime hosts only when the two name the
-  same address. `network_mode` stays `"offline"`.
+  same address. `SR_LOCAL_PLAY_BUILD` is the package's build as 16 hex digits, or `unknown`, for hosting and joining
+  launches alike, and empty for any other. `network_mode` stays `"offline"`.
 - **Android 17.** For an app that targets Android 17, as the Android app does, Android blocks connections to the
   home network until the player allows Nearby devices. **TURN ON** asks for it, with one sentence why; refused,
   Local play stays on and its row says it can't connect until Nearby devices is allowed

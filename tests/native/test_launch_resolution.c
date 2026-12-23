@@ -347,6 +347,7 @@ static int write_launch_environment_probe(void) {
     const char *adhoc_offset = getenv("SR_ADHOC_PORT_OFFSET");
     const char *adhoc_off_file = getenv("SR_ADHOC_OFF_FILE");
     const char *local_play_host = getenv("SR_LOCAL_PLAY_HOST");
+    const char *local_play_build = getenv("SR_LOCAL_PLAY_BUILD");
     char nickname_utf8[512];
     const char *nickname = probe_env_utf8("SR_NICKNAME", nickname_utf8, sizeof(nickname_utf8));
     const char *cheats = getenv("SR_CHEATS");
@@ -394,6 +395,7 @@ static int write_launch_environment_probe(void) {
                      "SR_ADHOC_PORT_OFFSET=%s\n"
                      "SR_ADHOC_OFF_FILE=%s\n"
                      "SR_LOCAL_PLAY_HOST=%s\n"
+                     "SR_LOCAL_PLAY_BUILD=%s\n"
                      "SR_CHEATS=%s\n"
                      "SR_CHEATS_FILE=%s\n",
                      iso ? iso : "<unset>",
@@ -436,6 +438,7 @@ static int write_launch_environment_probe(void) {
                      adhoc_offset ? adhoc_offset : "<unset>",
                      adhoc_off_file ? adhoc_off_file : "<unset>",
                      local_play_host ? local_play_host : "<unset>",
+                     local_play_build ? local_play_build : "<unset>",
                      cheats ? cheats : "<unset>",
                      cheats_file ? cheats_file : "<unset>") >= 0;
     if (fprintf(f, "SR_CHEATS_CHOICES=%s\n", cheats_choices ? cheats_choices : "<unset>") < 0) ok = 0;
@@ -709,6 +712,9 @@ static void test_no_iso_child_environment(const char *test_executable,
     bool had_local_play_host;
     char *old_local_play_host = capture_environment_value("SR_LOCAL_PLAY_HOST", &had_local_play_host);
     set_environment_value("SR_LOCAL_PLAY_HOST", "192.168.77.5/24");
+    bool had_local_play_build;
+    char *old_local_play_build = capture_environment_value("SR_LOCAL_PLAY_BUILD", &had_local_play_build);
+    set_environment_value("SR_LOCAL_PLAY_BUILD", "poisoned-build");
 
     /* The enhanced build launches or nothing does (docs/ENHANCEMENT_CONTRACT.md
        section 9): with no packages/<disc>-enhanced-<id>, neither the developer
@@ -1070,6 +1076,13 @@ static void test_no_iso_child_environment(const char *test_executable,
         assert(strstr(observed, "SR_ADHOC_ENABLED=1\n") != NULL);
         assert(strstr(observed, "SR_ADHOC_SERVER=192.168.1.20\n") != NULL);
         assert(strstr(observed, "SR_LOCAL_PLAY_HOST=192.168.1.20/24\n") != NULL);
+        /* The room tag's build (#4952) only for a Local play launch, never for Online play, not even
+           with a server on the home network. This session is no package, so its build is not known
+           (test_player_state.c launches packages). */
+        assert(strstr(observed, "SR_LOCAL_PLAY_BUILD=\n") != NULL);
+        session.config.local_play = true;
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_LOCAL_PLAY_BUILD=unknown\n") != NULL);
         snprintf(session.config.local_play_host, sizeof(session.config.local_play_host), "%s",
                  "192.168.1.0/24");                                 /* the subnet, not a device */
         snprintf(session.config.online_play_server, sizeof(session.config.online_play_server),
@@ -1090,6 +1103,8 @@ static void test_no_iso_child_environment(const char *test_executable,
         run_probe(&session, report_path, observed, sizeof(observed));
         assert(strstr(observed, "SR_ADHOC_ENABLED=0\n") != NULL);
         assert(strstr(observed, "SR_LOCAL_PLAY_HOST=\n") != NULL);
+        assert(strstr(observed, "SR_LOCAL_PLAY_BUILD=\n") != NULL);
+        session.config.local_play = false;
         session.config.online_play = true;
         snprintf(session.config.online_play_server, sizeof(session.config.online_play_server),
                  "%s", "socom.cc");
@@ -1884,6 +1899,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     free(old_adhoc_off);
     restore_environment_value("SR_ADHOC_OFF_FILE", old_adhoc_off_file, had_adhoc_off_file);
     restore_environment_value("SR_LOCAL_PLAY_HOST", old_local_play_host, had_local_play_host);
+    restore_environment_value("SR_LOCAL_PLAY_BUILD", old_local_play_build, had_local_play_build);
     free(old_adhoc_off_file);
     restore_environment_value("SR_CHEATS", old_cheats, had_cheats);
     restore_environment_value("SR_CHEATS_FILE", old_cheats_file, had_cheats_file);

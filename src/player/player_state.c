@@ -9796,11 +9796,13 @@ void player_app_apply_settings_to_session(const PlayerSettings *settings,
        the default port offset every Local play device uses; a hosting device also serves the
        room on its own address (SR_LOCAL_PLAY_HOST), which its game then joins. */
     config->local_play_host[0] = '\0';
+    config->local_play = false;
     if (!config->online_play && player_app_local_play_consented(settings)) {
         bool hosting = false;
         const char *slash = strchr(settings->local_play_address, '/');
         (void)player_local_play_address_problem(settings->local_play_address, &hosting);
         config->online_play = true;
+        config->local_play = true;
         config->online_play_port_offset = NK_RELAY_PORT_OFFSET;
         snprintf(config->online_play_server, sizeof(config->online_play_server), "%.*s",
                  slash ? (int)(slash - settings->local_play_address) : 15,

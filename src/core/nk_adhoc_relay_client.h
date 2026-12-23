@@ -27,6 +27,11 @@ typedef struct NkAdhocRelayConfig {
 NkAdhocRelayClient *nk_relay_client_create(const NkAdhocRelayConfig *cfg);
 void nk_relay_client_destroy(NkAdhocRelayClient *client);
 
+/* Local play only (#4952): every later login also tells the host this game's room tag, and a join
+ * the host refuses for it arrives as a CONNECT_BSSID event with `refused` set. Without this call,
+ * or with NULL, the login carries no tag, as Online play's never does. */
+void nk_relay_client_set_room_tag(NkAdhocRelayClient *client, const NkRoomTag *tag);
+
 NkAdhocTransport *nk_relay_client_transport(NkAdhocRelayClient *client);
 bool nk_relay_client_lobby_connected(const NkAdhocRelayClient *client);
 bool nk_relay_client_lobby_dead(const NkAdhocRelayClient *client);

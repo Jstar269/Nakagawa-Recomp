@@ -781,6 +781,111 @@ static void test_four_real_clients(void) {
     rig_stop(&r);
 }
 
+/* ---- the room tag ------------------------------------------------------------------------- */
+
+/* One client's join of TEST_GROUP, and its answer: the CONNECT_BSSID event, or NULL. */
+static const NkLobbyEvent *join_answer(Rig *r, NkAdhocTransport *t, Events *e) {
+    e->n = 0u;
+    CHECK(t->ops->connect(t, TEST_GROUP) == NK_NET_OK, "the join is sent");
+    SPIN_UNTIL(r, (take(t, e), count_kind(e, NK_LOBBY_CONNECT_BSSID) == 1u), 2000u);
+    return e->n && e->ev[e->n - 1u].kind == NK_LOBBY_CONNECT_BSSID ? &e->ev[e->n - 1u] : NULL;
+}
+
+/* A room holds one play mode and one build (#4952): a client whose room tag does not match a
+ * member's is refused by reason, the members hear nothing of it, and it stays logged in and may
+ * join again. A client with no tag (a PSP, PPSSPP, an older Nakagawa) joins as before. */
+static void test_room_refuses_other_mode_and_build(void) {
+    static const NkRoomTag stock = {NK_ROOM_MODE_STOCK, {1, 1, 1, 1, 1, 1, 1, 1}};
+    static const NkRoomTag sixty = {NK_ROOM_MODE_60FPS, {1, 1, 1, 1, 1, 1, 1, 1}};
+    static const NkRoomTag newer = {NK_ROOM_MODE_STOCK, {2, 2, 2, 2, 2, 2, 2, 2}};
+    const NkRoomTag *const tags[5] = {NULL, &stock, &sixty, &newer, &stock};
+    const uint8_t *const macs[5] = {MAC_A, MAC_B, MAC_C, MAC_D, MAC_E};
+    static const char *const nicks[5] = {"NoTag", "Stock", "Sixty", "Newer", "Same"};
+    Rig r;
+    if (!rig_start(&r, NULL)) return;
+    NkAdhocTransport *t[5];
+    Events ev[5];
+    memset(ev, 0, sizeof ev);
+    for (unsigned i = 0u; i < 5u; i++) {
+        t[i] = rig_client(&r);
+        nk_relay_client_set_room_tag(r.c[i], tags[i]);
+        CHECK(t[i] && t[i]->ops->login(t[i], macs[i], nicks[i], PRODUCT) == NK_NET_OK, "%s logs in", nicks[i]);
+    }
+    SPIN_UNTIL(&r, stats(&r).players == 5u, 3000u);
+
+    /* The room's creator has no tag, so the check is against every member, not the creator. */
+    const NkLobbyEvent *a = join_answer(&r, t[0], &ev[0]);
+    CHECK(a && a->refused == NK_ROOM_MATCH && a->bssid[0] == 0x02u, "a client with no tag makes the room");
+    a = join_answer(&r, t[1], &ev[1]);
+    CHECK(a && a->refused == NK_ROOM_MATCH && find_connect(&ev[1], MAC_A), "a tagged one joins it");
+    SPIN_UNTIL(&r, (take(t[0], &ev[0]), find_connect(&ev[0], MAC_B) != NULL), 2000u);
+    CHECK(find_connect(&ev[0], MAC_B) && strcmp(find_connect(&ev[0], MAC_B)->nickname, "Stock") == 0,
+          "its member hears its name");
+    ev[0].n = ev[1].n = 0u;
+
+    a = join_answer(&r, t[2], &ev[2]);
+    CHECK(a && a->refused == NK_ROOM_OTHER_MODE && ev[2].n == 1u, "the other play mode is refused, by name");
+    a = join_answer(&r, t[3], &ev[3]);
+    CHECK(a && a->refused == NK_ROOM_OTHER_BUILD && ev[3].n == 1u, "the other build is refused, by name");
+    a = join_answer(&r, t[3], &ev[3]);
+    CHECK(a && a->refused == NK_ROOM_OTHER_BUILD, "asking again gets the same answer");
+    /* A client that gave the join up before the answer came sends a leave. */
+    CHECK(t[3]->ops->disconnect(t[3]) == NK_NET_OK, "a late leave is sent");
+    CHECK(t[3]->ops->scan(t[3]) == NK_NET_OK, "and a scan");
+    SPIN_UNTIL(&r, (take(t[3], &ev[3]), count_kind(&ev[3], NK_LOBBY_SCAN_COMPLETE) == 1u), 2000u);
+    CHECK(count_kind(&ev[3], NK_LOBBY_SCAN) == 1u, "the refused player stays logged in and sees the room");
+    take(t[0], &ev[0]);
+    take(t[1], &ev[1]);
+    CHECK(ev[0].n == 0u && ev[1].n == 0u, "the members hear nothing of the refused joins");
+
+    a = join_answer(&r, t[4], &ev[4]);
+    CHECK(a && a->refused == NK_ROOM_MATCH && find_connect(&ev[4], MAC_A) && find_connect(&ev[4], MAC_B) &&
+              count_kind(&ev[4], NK_LOBBY_CONNECT) == 2u,
+          "the same mode and build joins, and finds the two members alone");
+    NkLanHostStats s = stats(&r);
+    CHECK(s.joins_refused == 3u && s.players == 5u && s.groups == 1u && s.closed_wrong_state == 0u,
+          "three joins refused, nobody closed (%u, %u players, %u groups, %u wrong state)",
+          s.joins_refused, s.players, s.groups, s.closed_wrong_state);
+    CHECK(log_has("60 FPS game logic") && log_has("another Nakagawa build"), "the host logs each reason");
+
+    /* Once the room is empty its next maker decides. */
+    for (unsigned i = 0u; i < 5u; i++)
+        if (i != 2u && i != 3u) t[i]->ops->disconnect(t[i]);
+    SPIN_UNTIL(&r, stats(&r).groups == 0u, 2000u);
+    a = join_answer(&r, t[2], &ev[2]);
+    CHECK(a && a->refused == NK_ROOM_MATCH, "the refused player may make the room itself");
+    a = join_answer(&r, t[1], &ev[1]);
+    CHECK(a && a->refused == NK_ROOM_OTHER_MODE, "which then refuses the stock game");
+    rig_stop(&r);
+}
+
+/* The one allowed leave is the refused join's: a second, or one with no refusal, is still a packet
+ * its state does not take. */
+static void test_leave_after_refusal_is_one(void) {
+    static const NkRoomTag stock = {NK_ROOM_MODE_STOCK, {0}};
+    static const NkRoomTag sixty = {NK_ROOM_MODE_60FPS, {0}};
+    Rig r;
+    if (!rig_start(&r, NULL)) return;
+    NkAdhocTransport *ta = rig_client(&r);
+    NkAdhocTransport *tb = rig_client(&r);
+    nk_relay_client_set_room_tag(r.c[0], &stock);
+    nk_relay_client_set_room_tag(r.c[1], &sixty);
+    CHECK(ta->ops->login(ta, MAC_A, "A", PRODUCT) == NK_NET_OK && tb->ops->login(tb, MAC_B, "B", PRODUCT) == NK_NET_OK,
+          "both log in");
+    SPIN_UNTIL(&r, stats(&r).players == 2u, 3000u);
+    Events ea, eb;
+    memset(&ea, 0, sizeof ea);
+    memset(&eb, 0, sizeof eb);
+    (void)join_answer(&r, ta, &ea);
+    const NkLobbyEvent *a = join_answer(&r, tb, &eb);
+    CHECK(a && a->refused == NK_ROOM_OTHER_MODE, "modes are compared when no build is known");
+    tb->ops->disconnect(tb);
+    tb->ops->disconnect(tb);
+    SPIN_UNTIL(&r, stats(&r).closed_wrong_state == 1u, 2000u);
+    CHECK(stats(&r).closed_wrong_state == 1u && stats(&r).players == 1u, "a second leave closes the connection");
+    rig_stop(&r);
+}
+
 /* ---- timeouts ------------------------------------------------------------------------------ */
 
 static void test_idle_timeout_and_stalled_host(void) {
@@ -2136,6 +2241,8 @@ int main(void) {
     test_two_real_clients();
     test_ptp_send_then_close();
     test_four_real_clients();
+    test_room_refuses_other_mode_and_build();
+    test_leave_after_refusal_is_one();
     test_idle_timeout_and_stalled_host();
     test_hostile_lobby();
     test_slow_lobby_reader();

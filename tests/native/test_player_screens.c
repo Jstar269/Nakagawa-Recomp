@@ -5943,6 +5943,9 @@ static void test_settings_pages(void) {
                   strstr(dump, "\"JOIN ANOTHER DEVICE\"") != NULL &&
                   strstr(dump, "CHANGE SERVER") == NULL,
               "the Local play card names the host's subnet and offers its four buttons at 960 x 540");
+        CHECK(flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, FLOW_ID_CARD,
+                                   (const char *const[]){"can't join."}, 1u),
+              "the Local play card says to its end that another play mode or build can't join (#4952)");
         /* At Larger text it scrolls, as Online play's card does; nothing runs off the window. */
         g_flow_text_size_pct = 150;
         CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, NULL, 0u),
@@ -12462,19 +12465,20 @@ static void test_online_play_text_is_never_cut(void) {
         g_flow_text_size_pct = saved;
     }
     {
-        /* The card names the list host the picker downloads from, says the room name is sent,
+        /* The card names the list host the picker downloads from, says the room name is sent and
+           is all that keeps others out of the room (#4952),
            and that a nickname a game saved goes in place of the setting's (review of #2832,
            2026-11-20), whole at the minimum window with Larger text and at 1280 x 720. */
         static const char *const told[] = {"metadata.ppsspp.org", "- The name of the room",
-                                           "instead."};
+                                           "- Anyone on that server", "instead."};
         static const struct { int w; int h; int pct; } at[] = {{960, 540, 150},
                                                                {1280, 720, 100}};
         for (size_t i = 0u; i < sizeof(at) / sizeof(at[0]); ++i) {
             char message[160];
             g_flow_text_size_pct = at[i].pct;
             (void)snprintf(message, sizeof(message),
-                           "the Online play card names the list host, the room name and whose "
-                           "nickname is sent, whole at %d x %d, %d%% text",
+                           "the Online play card names the list host, the room name, who can "
+                           "join the room and whose nickname is sent, whole at %d x %d, %d%% text",
                            at[i].w, at[i].h, at[i].pct);
             CHECK(flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, at[i].w, at[i].h,
                                        PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, told,
