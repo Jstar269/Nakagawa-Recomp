@@ -13352,7 +13352,7 @@ static int coherence_run_dst_read_pins(void) {
         fprintf(stderr, "gpu coherence selftest [dst-read-pins]: no colour target was made before the pins\n");
         return 0;
     }
-    const uint32_t base_ext = vi.denorm_preserve_f32 ? 2u : 1u;
+    const uint32_t base_ext = 1u + (vi.portability_subset ? 1u : 0u) + (vi.denorm_preserve_f32 ? 1u : 0u);
     const int storage = (s_target_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
     const int objects = s_rp_rmw != VK_NULL_HANDLE || s_fs_rmw != VK_NULL_HANDLE ||
                         s_playout_rmw != VK_NULL_HANDLE || s_dpool_rmw != VK_NULL_HANDLE ||
