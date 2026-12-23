@@ -59,6 +59,11 @@ def _section(text: str, name: str) -> str:
     return match.group(1) if match else ""
 
 
+def _program_starts(script: str) -> list[str]:
+    """The calls that start a program: Exec, ShellExec and every longer name Inno Setup has for them."""
+    return re.findall(r"(?i)\b(?:Shell)?Exec\w*\s*\(", script)
+
+
 def _files_lines(text: str) -> list[str]:
     return [line for line in _code(_section(text, "Files")).splitlines() if line.strip()]
 
@@ -136,6 +141,16 @@ class InstallerScriptTests(unittest.TestCase):
         script = _code(self.text)
         self.assertIsNone(re.search(r"(?im)^\s*\[run\]", script), "Setup must have no [Run] section")
         self.assertIsNone(re.search(r"(?i)\bpostinstall\b", script), "Setup must have no postinstall flag")
+        self.assertEqual(_program_starts(script), [], "Setup must start no program from [Code]")
+
+    def test_every_exec_function_of_inno_setup_counts_as_a_program_start(self):
+        # #5395: ExecAsOriginalUser( is not Exec(, so a pattern for the short name alone misses it.
+        for name in ("Exec", "ExecAsOriginalUser", "ExecAndLogOutput", "ExecAndCaptureOutput", "ShellExec",
+                     "ShellExecAsOriginalUser"):
+            with self.subTest(name=name):
+                launch = f"  if CurStep = ssDone then\n    {name}(ExpandConstant('{{app}}\\bin\\{{#AppExe}}'), '');\n"
+                self.assertEqual(_program_starts(_code(self.text) + launch), [f"{name}("])
+        self.assertEqual(_program_starts("ExpandConstant('{app}'); Executable := ''; NotExec('');"), [])
 
     def test_the_files_are_the_package_and_get_deterministic_times(self):
         files = _files_lines(self.text)
