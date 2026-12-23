@@ -45613,10 +45613,12 @@ static const struct g2_cell g2_cells[G2_CELL_COUNT] = {
 
 /* PSP-GE-FAMILY-003 (CASE=ge-corner-grid): where a corner that is no whole sixteenth of a pixel goes. Each
    cell draws 16 rectangles whose left or top edge lies (i - 8) / 64 of a pixel past a pixel's centre, i = 0
-   to 15: the pixel is lit while the corner's rounded place is not past its centre. arg: bit 0 through mode,
+   to 15: the pixel is lit while the corner's rounded place is not past its centre. In the sn-end-* cells it
+   is the right or bottom edge, and the pixel is lit once that is past its centre. arg: bit 0 through mode,
    bit 1 sprites instead of triangles, bit 2 the top edge, bit 3 the far side of the viewport's centre (x 32,
-   y 16), bit 4 a negative viewport scale, bits 5 and 6 the viewport's centre at 1000 or 3000 (else 2048). */
-#define G3_CELL_COUNT 24u
+   y 16), bit 4 a negative viewport scale, bits 5 and 6 the viewport's centre at 1000 or 3000 (else 2048), bit 7 the end
+   edge. */
+#define G3_CELL_COUNT 48u
 static const struct g2_cell g3_cells[G3_CELL_COUNT] = {
     {"sn-tri-xf-x-lo", G2_SNAP, 0, 0}, {"sn-tri-xf-x-hi", G2_SNAP, 8, 0},
     {"sn-tri-xf-y-lo", G2_SNAP, 4, 0}, {"sn-tri-xf-y-hi", G2_SNAP, 12, 0},
@@ -45630,6 +45632,18 @@ static const struct g2_cell g3_cells[G3_CELL_COUNT] = {
     {"sn-tri-neg-y-lo", G2_SNAP, 20, 0}, {"sn-tri-neg-y-hi", G2_SNAP, 28, 0},
     {"sn-tri-c1000-x-lo", G2_SNAP, 32, 0}, {"sn-tri-c1000-x-hi", G2_SNAP, 40, 0},
     {"sn-tri-c3000-x-lo", G2_SNAP, 64, 0}, {"sn-tri-c3000-x-hi", G2_SNAP, 72, 0},
+    {"sn-end-tri-xf-x-lo", G2_SNAP, 128, 0}, {"sn-end-tri-xf-x-hi", G2_SNAP, 136, 0},
+    {"sn-end-tri-xf-y-lo", G2_SNAP, 132, 0}, {"sn-end-tri-xf-y-hi", G2_SNAP, 140, 0},
+    {"sn-end-tri-thr-x-lo", G2_SNAP, 129, 0}, {"sn-end-tri-thr-x-hi", G2_SNAP, 137, 0},
+    {"sn-end-tri-thr-y-lo", G2_SNAP, 133, 0}, {"sn-end-tri-thr-y-hi", G2_SNAP, 141, 0},
+    {"sn-end-spr-xf-x-lo", G2_SNAP, 130, 0}, {"sn-end-spr-xf-x-hi", G2_SNAP, 138, 0},
+    {"sn-end-spr-xf-y-lo", G2_SNAP, 134, 0}, {"sn-end-spr-xf-y-hi", G2_SNAP, 142, 0},
+    {"sn-end-spr-thr-x-lo", G2_SNAP, 131, 0}, {"sn-end-spr-thr-x-hi", G2_SNAP, 139, 0},
+    {"sn-end-spr-thr-y-lo", G2_SNAP, 135, 0}, {"sn-end-spr-thr-y-hi", G2_SNAP, 143, 0},
+    {"sn-spr-neg-x-lo", G2_SNAP, 18, 0}, {"sn-spr-neg-x-hi", G2_SNAP, 26, 0},
+    {"sn-spr-c1000-x-lo", G2_SNAP, 34, 0}, {"sn-spr-c1000-x-hi", G2_SNAP, 42, 0},
+    {"sn-end-spr-neg-x-lo", G2_SNAP, 146, 0}, {"sn-end-spr-neg-x-hi", G2_SNAP, 154, 0},
+    {"sn-end-spr-c1000-x-lo", G2_SNAP, 162, 0}, {"sn-end-spr-c1000-x-hi", G2_SNAP, 170, 0},
 };
 
 /* x and y of both ends, in buffer pixels. Of the first 18, each odd row is the row before it from the
@@ -45700,8 +45714,12 @@ static uint32_t g2_vertices(const struct g2_cell *c, uint8_t *out)
         const int down = (c->arg & 4u) != 0u, far = (c->arg & 8u) != 0u, neg = (c->arg & 16u) != 0u;
         for (uint32_t i = 0; i < 16u; i++) {
             const float edge = (down ? far ? 20.5f : 4.5f : far ? 44.5f : 12.5f) + ((float)i - 8.0f) / 64.0f;
-            const float x0 = down ? 4.0f * (float)i : edge, y0 = down ? edge : 2.0f * (float)i;
-            const float x1 = down ? x0 + 4.0f : far ? 52.0f : 20.0f, y1 = down ? far ? 26.0f : 10.0f : y0 + 2.0f;
+            const int end = (c->arg & 128u) != 0u;
+            const float whole = end ? down ? far ? 18.0f : 2.0f : far ? 38.0f : 6.0f
+                                    : down ? far ? 26.0f : 10.0f : far ? 52.0f : 20.0f;
+            const float x0 = down ? 4.0f * (float)i : end ? whole : edge;
+            const float y0 = !down ? 2.0f * (float)i : end ? whole : edge;
+            const float x1 = down ? x0 + 4.0f : end ? edge : whole, y1 = !down ? y0 + 2.0f : end ? edge : whole;
             static const uint8_t corner[8] = {0u, 1u, 2u, 2u, 1u, 3u, 0u, 3u};
             const uint32_t first = (c->arg & 2u) != 0u ? 6u : 0u, last = first != 0u ? 8u : 6u;
             for (uint32_t k = first; k < last; k++) {

@@ -3758,6 +3758,12 @@ GE_CORNER_GRID_CELLS = (
     "sn-spr-xf-y-lo", "sn-spr-xf-y-hi", "sn-spr-thr-x-lo", "sn-spr-thr-x-hi", "sn-spr-thr-y-lo",
     "sn-spr-thr-y-hi", "sn-tri-neg-x-lo", "sn-tri-neg-x-hi", "sn-tri-neg-y-lo", "sn-tri-neg-y-hi",
     "sn-tri-c1000-x-lo", "sn-tri-c1000-x-hi", "sn-tri-c3000-x-lo", "sn-tri-c3000-x-hi",
+    "sn-end-tri-xf-x-lo", "sn-end-tri-xf-x-hi", "sn-end-tri-xf-y-lo", "sn-end-tri-xf-y-hi",
+    "sn-end-tri-thr-x-lo", "sn-end-tri-thr-x-hi", "sn-end-tri-thr-y-lo", "sn-end-tri-thr-y-hi",
+    "sn-end-spr-xf-x-lo", "sn-end-spr-xf-x-hi", "sn-end-spr-xf-y-lo", "sn-end-spr-xf-y-hi",
+    "sn-end-spr-thr-x-lo", "sn-end-spr-thr-x-hi", "sn-end-spr-thr-y-lo", "sn-end-spr-thr-y-hi",
+    "sn-spr-neg-x-lo", "sn-spr-neg-x-hi", "sn-spr-c1000-x-lo", "sn-spr-c1000-x-hi",
+    "sn-end-spr-neg-x-lo", "sn-end-spr-neg-x-hi", "sn-end-spr-c1000-x-lo", "sn-end-spr-c1000-x-hi",
 )
 GE_CORNER_GRID_CASES = tuple(case for cell in GE_CORNER_GRID_CELLS
                              for case in (f"{cell}-draw", *(f"{cell}-m{i}" for i in range(4)), f"{cell}-px"))
