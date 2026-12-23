@@ -5305,10 +5305,11 @@ int sched_reset_for_loadexec(void) {
     s_pause_script_timed = 0;
     s_pause_total_ns = 0u;
     s_pause_count = 0u;
-    s_away_pending_ns = 0u;
     sched_away_clear();
     /* The guest clock (s_vtime_us, s_clock_epoch_ns) goes on in the next program, so s_away_floor_ns
-     * does too: a period reported after the reset takes back no clock read before it (#4719). */
+     * does too: a period reported after the reset takes back no clock read before it (#4719).
+     * s_away_pending_ns stays as well: the next program's first pause boundary takes out the time
+     * still owed, which the next clock read would otherwise count as guest time (#5426). */
     s_pause_exit_reason = SR_PAUSE_EXIT_NONE;
     memset(s_pause_refusal_reported, 0, sizeof(s_pause_refusal_reported));
     s_pause_clock_regression_reported = 0;

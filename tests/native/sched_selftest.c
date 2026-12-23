@@ -7950,7 +7950,8 @@ static void test_pause_s20_away_never_takes_back_a_read_clock(void) {
  * MUTANT: raise the floor to the adjusted host time, or only while nothing is owed -- the second
  *   period is cut at 6 ms, not at the read at 10, and the clock comes back a millisecond early.
  * MUTANT: clear s_away_floor_ns in sched_reset_for_loadexec -- the read after the report is 5 ms
- *   earlier than the last one of the program before. */
+ *   earlier than the last one of the program before.
+ * MUTANT: clear s_away_pending_ns there -- the next program's first read is 2 s later, with no hold. */
 static uint64_t s20_begin(SrPauseHost *host) {
     hold_test_reset();
     *host = s_pause_test_host;
@@ -8028,6 +8029,27 @@ static void test_pause_s20_reads_that_move_the_floor(void) {
     vtime_refresh();
     expect(host_us() == seen_us + 4000u && s_vtime_us == seen_us + 4000u,
            "S20 after LoadExec the next 4 ms advance exactly 4 ms");
+    s20_end();
+
+    /* A poll reports 2 s away, and LoadExec comes before the boundary that takes them out (#5426). */
+    t0 = s20_begin(&host);
+    start_us = s_vtime_us;
+    g_test_host_ns = t0 + 2000u * MS;
+    test_report_away(t0, g_test_host_ns);
+    vtime_refresh();
+    expect(s_vtime_us == start_us && s_away_pending_ns == 2000u * MS,
+           "S20 the time away is owed when LoadExec comes");
+    expect(sched_reset_for_loadexec(), "S20 LoadExec resets the scheduler with time owed");
+    vtime_refresh();
+    expect(host_us() == start_us && s_vtime_us == start_us,
+           "S20 the next program's first clock read does not hold the time away");
+    expect(sched_pause_pending() && sched_pause_run() == SR_PAUSE_EXIT_RESUME &&
+           s_pause_count == 1u && sched_pause_total_ns() == 2000u * MS && !s_away_pending_ns,
+           "S20 the next program's first pause boundary takes the time away out as one hold");
+    g_test_host_ns += 4u * MS;
+    vtime_refresh();
+    expect(host_us() == start_us + 4000u && s_vtime_us == start_us + 4000u,
+           "S20 after that hold the next 4 ms advance exactly 4 ms");
     s20_end();
 }
 
