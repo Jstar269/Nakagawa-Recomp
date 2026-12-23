@@ -521,6 +521,7 @@ static void content_import_shutdown(void) {
 static void player_inspect_picked_file(PlayerApp *app, const char *selected_path) {
     player_ui_test_report_pick_taken("disc");
     printf("[PLAYER] ISO Selected: %s\n", selected_path);
+    if (player_app_refuse_missing_file(app, selected_path)) return;
     player_app_remember_picker_folder(app, selected_path, false);
     if (player_path_is_pbp_package(selected_path)) {
         player_take_picked_package(app, selected_path);
@@ -8384,6 +8385,13 @@ static int player_load_library(PlayerRun *run) {
             fprintf(stderr, "[PLAYER] Failed to load external manifest overlay: %s\n", err_msg);
             return 1;
         }
+    }
+
+    if (run->initial_iso_path && !run->stage_only && !app->launch_headless &&
+        player_app_refuse_missing_file(app, run->initial_iso_path)) {
+        fprintf(stderr, "[PLAYER] SOURCE_NOT_FOUND: the file given as --iso is not there.\n");
+        run->initial_iso_path = NULL;
+        run->populate_sample = false;
     }
 
     /* In an interactive run, a compressed disc image or a PSN package given as --iso is

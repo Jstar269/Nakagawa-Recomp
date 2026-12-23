@@ -3379,6 +3379,9 @@ void player_app_wizard_reset_extraction(PlayerApp *app);
  * and the code goes to the developer log, as an error card's does. The wizard is the first-run
  * screen, so it never shows a code. */
 void player_app_wizard_refuse(PlayerApp *app, const char *code, const char *message);
+/* Whether a file to add is not there: says so by its file name, on the wizard's status line or on
+   a card whose action picks again (#5363). False, with nothing changed, for any other path. */
+bool player_app_refuse_missing_file(PlayerApp *app, const char *path);
 bool player_app_wizard_take_extraction_request(PlayerApp *app);
 bool player_app_wizard_cancel_requested(const PlayerApp *app);
 void player_app_wizard_set_extraction_progress(PlayerApp *app, int percent,
