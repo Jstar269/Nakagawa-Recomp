@@ -1517,6 +1517,7 @@ static uint32_t g_loop_yield_pc;
 static void loop_on_yield(CpuState *s) {
     g_loop_yields++;
     g_loop_yield_pc = s->pc;
+    if (g_loop_yields > 1u) s->r[8] = 0u;   /* ends a loop whose delay slot does not count */
     MEM_W32(INTERP_LOOP_FLAG, 1u);
     atomic_store_explicit(&sr_timeslice, 1000000, memory_order_relaxed);
 }
@@ -1585,7 +1586,8 @@ static void test_interpreter_loop_edges_are_yield_points(void) {
               "%s loop passes: %u, count left %u", edges[i].name, s.r[3], s.r[8]);
     }
 
-    /* A branch to itself, whose delay slot counts so that it ends here:
+    /* A branch to itself. Its delay slot counts, so it ends without a yield point, and a second
+     * yield ends it in an interpreter that skips the slot (M5 of test_dispatch_call_boundary):
      * loop: bgtz t0, loop; addiu t0, t0, -1 */
     static const uint32_t self[] = { 0x1d00ffffu, 0x2508ffffu };
     (void)run_yield_program(self, sizeof self / sizeof self[0], LOOP_SLICE);
