@@ -287,10 +287,10 @@ typedef struct {
        runs; NULL otherwise. It belongs to the session it was started in: a copy of the
        session shares it, and only nk_launch_output_finish ends it. */
     struct NkOutputRelay *output_relay;
-    /* Set by nk_launch_start when it refused the game because its runtime cannot hand its
-       output to the launcher (NK_OUTPUT_RELAY_VERSION is not in it): a package built by an
-       older Nakagawa, which a rebuild brings up to date. Nothing was started or changed. */
-    bool output_relay_refused;
+    /* Set by nk_launch_start: the game started, but its runtime cannot hand its output to the
+       launcher (NK_OUTPUT_RELAY_VERSION is not in it), as in a package built by an older
+       Nakagawa. It writes boot_event_file_path itself, with no size limit. */
+    bool output_unbounded;
 
     /* Live process tracking */
     NkProcessHandle process;
@@ -554,22 +554,15 @@ void nk_launch_stop(NkLaunchSession *session);
 
 /* Whether the runtime in a package's executable hands its output to the launcher
    (NK_OUTPUT_RELAY_VERSION, nk_shared_helpers.h): a package built before #3750 appends its
-   boot events to the file itself, around any bound, and is refused (output_relay_refused).
+   boot events to the file itself, with no size limit, and starts that way (output_unbounded).
    An executable that cannot be read answers true, so the launch reports what is wrong with
    it. */
 bool nk_launch_runtime_relays_output(const char *executable_path);
 
-/* True, with output_relay_refused set and last_error saying a rebuild is needed, when this
-   session would relay its game's output (the host can, and a run file is named) and its
-   runtime cannot (nk_launch_runtime_relays_output). nk_launch_start refuses such a session
-   with NK_ERROR_INVALID_EXECUTABLE before it touches the shared stick; a caller that does
-   work of its own before the start (the player's save backup) asks first. */
-bool nk_launch_refuses_runtime_output(NkLaunchSession *session);
-
 /* A line the relay hands on, without its newline (and a '\r' before it), NUL-terminated. */
 typedef void (*NkLaunchOutputLineFn)(void *context, const char *line, size_t length);
 
-/* Hand the lines holding "BOOT_EVENT" that the running game wrote since the last call to fn,
+/* Hand the lines holding "BOOT_EVENT" or "SEMANTIC_BOUNDARY: " that the running game wrote since the last call to fn,
    oldest first, and return how many. The first call makes the caller the relay's reader:
    from then on, every such line waits for it (when NK_LAUNCH_OUTPUT_QUEUE_BYTES of them are
    waiting, the relay, and so the game's next write, waits too), so none is lost. Before it, a

@@ -139,7 +139,7 @@ static inline void nk_guest_log(const char *format, ...) {
  * value; a runtime that knows the capability then writes every boot event to stderr only, so
  * each one reaches the launcher in order with the rest of its output, and never appends to
  * SR_BOOT_EVENT_FILE itself. The launcher asks a package's executable whether it holds this
- * text (nk_launch_runtime_relays_output) and refuses to start one that does not. A later,
+ * text (nk_launch_runtime_relays_output) and lets one that does not write the file itself. A later,
  * incompatible version of the hand-off gets a new value. */
 #define NK_OUTPUT_RELAY_ENV "SR_OUTPUT_RELAY"
 #define NK_OUTPUT_RELAY_VERSION "nakagawa-output-relay-1"

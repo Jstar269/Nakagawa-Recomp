@@ -6981,7 +6981,6 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"ENHANCEMENT_UNAVAILABLE", "Enhancement unavailable"},
     {"TEXTURE_PACK_REFUSED", "Texture pack refused"},
     {"PACKAGE_REBUILD_NOT_INCOMPATIBLE", "Rebuild not needed"},
-    {"PACKAGE_REBUILD_REQUIRED", "Rebuild needed"},
     {"LIBRARY_WRITE_FAILED", "Library not saved"},
     {"LIBRARY_TITLE_NOT_FOUND", "Game not found"},
     {"FOLDER_OPEN_FAILED", "Folder not opened"},
@@ -8963,14 +8962,6 @@ void player_launch_work_run(PlayerLaunchWork *work) {
                  work->boot_event_file_path);
     }
 
-    /* A package that needs its one rebuild (#3750) is refused before the save backup, so
-       nothing in the saves folder changes. */
-    if (nk_launch_refuses_runtime_output(session)) {
-        printf("[PLAYER] Runtime process spawn failed: %s\n", session->last_error);
-        work->result = NK_ERROR_INVALID_EXECUTABLE;
-        work->failed_step = PLAYER_LAUNCH_STEP_START;
-        return;
-    }
     player_save_backup_before_launch(work);
     if (work->save_backup_error[0]) {
         fprintf(stderr, "[PLAYER] SAVE_BACKUP_FAILED: %s: %s\n",
@@ -9402,18 +9393,6 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     }
     if (work->failed_step == PLAYER_LAUNCH_STEP_START) {
         if (app->boot_event_file_path[0]) (void)nk_remove_utf8(app->boot_event_file_path);
-        /* A package whose runtime cannot hand its output to the launcher (#3750): nothing was
-           started and nothing changed; a rebuild brings it up to date. */
-        if (app->launch_session.output_relay_refused) {
-            player_app_set_error(app, "PACKAGE_REBUILD_REQUIRED", "Rebuild needed",
-                                 "This game was built by an older version of Nakagawa. Rebuild "
-                                 "it to play it. Your saves are not changed.",
-                                 "Back to library", VIEW_LIBRARY);
-            player_set_boundary_text(app, app->launch_session.last_error);
-            fprintf(stderr, "[PLAYER] PACKAGE_REBUILD_REQUIRED: %s\n",
-                    app->launch_session.last_error);
-            return false;
-        }
         if (player_app_stick_start_failure(app, work)) return false;
         /* Windows Security or a policy refused the game's program: say so, and
            name what Windows reported, instead of a generic launch failure. */
@@ -9447,6 +9426,11 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
 
     app->is_game_running = true;
     app->launch_time_ms = 0;
+    if (app->launch_session.output_unbounded) {
+        player_dev_log_add(app, "runtime",
+                           "this game's log has no size limit while it runs: its package was built "
+                           "by an older Nakagawa and gets the limit when it is built again");
+    }
     /* What Discord status shows while it runs (#2259): the title from the disc's own
        metadata, the play mode and the start time; nothing else about the game or the PC. */
     snprintf(app->running_title, sizeof(app->running_title), "%s", work->game.title_name);

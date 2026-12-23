@@ -3225,6 +3225,27 @@ static void test_left_behind_run_files(const char *root, char sep, int dead_pid)
     assert(test_rmdir(dir) == 0);
 }
 
+/* Turns a copy of this test program into a runtime from before the output relay: the text the
+   launcher looks for (NK_OUTPUT_RELAY_VERSION) is no longer in it, and everything else is. */
+static void relay_test_make_older_runtime(const char *path) {
+    static const char text[] = NK_OUTPUT_RELAY_VERSION;
+    const size_t length = sizeof(text) - 1u;
+    FILE *file = fopen(path, "r+b");
+    assert(file != NULL && fseek(file, 0, SEEK_END) == 0);
+    long size = ftell(file);
+    assert(size > 0 && fseek(file, 0, SEEK_SET) == 0);
+    char *bytes = (char *)malloc((size_t)size);
+    assert(bytes != NULL && fread(bytes, 1u, (size_t)size, file) == (size_t)size);
+    unsigned found = 0u;
+    for (size_t at = 0u; at + length <= (size_t)size; at++) {
+        if (bytes[at] != text[0] || memcmp(bytes + at, text, length) != 0) continue;
+        assert(fseek(file, (long)(at + length - 1u), SEEK_SET) == 0 && fputc('0', file) == '0');
+        found++;
+    }
+    free(bytes);
+    assert(fclose(file) == 0 && found > 0u);
+}
+
 static void test_bounded_game_output(const char *test_executable, const char *base, char sep) {
     printf("[LAUNCH_TEST] The game's output, bounded (#3750)\n");
     fflush(stdout);
@@ -3438,32 +3459,35 @@ static void test_bounded_game_output(const char *test_executable, const char *ba
         assert(remove(result_path) == 0);
     }
 
-    /* A package whose runtime predates the relay is refused by name, before anything is
-       started or written: no run file, and the package as it was. */
+    /* A runtime from before the relay starts as it always did and writes the file itself, with no
+       bound: every byte is there, past 16 MiB too. The rebuilt one is bounded again. */
     {
         char kept_runtime[1000 + 8];
+        char text[32];
+        const uint64_t bytes = NK_LAUNCH_RUN_LOG_MAX_BYTES + 100000u;
         assert(snprintf(kept_runtime, sizeof(kept_runtime), "%s.kept", session.executable_path) <
                (int)sizeof(kept_runtime));
         (void)remove(run_path);
         assert(rename(session.executable_path, kept_runtime) == 0);
-        write_file(session.executable_path,
-                   "an older runtime: it knows SR_BOOT_EVENT_FILE and nakagawa-output-relay-0");
+        copy_executable(absolute_test_executable, session.executable_path);
+        relay_test_make_older_runtime(session.executable_path);
         assert(!nk_launch_runtime_relays_output(session.executable_path));
-        assert(nk_launch_start(&session) == NK_ERROR_INVALID_EXECUTABLE);
-        assert(session.output_relay_refused && session.output_relay == NULL);
-        assert(!session.is_running);
-        assert(strstr(session.last_error, "Rebuild the package to play it") != NULL &&
-               strstr(session.last_error, "your saves are not changed") != NULL);
-        assert(!relay_test_exists(run_path));
-        assert_file_text(session.executable_path,
-                         "an older runtime: it knows SR_BOOT_EVENT_FILE and nakagawa-output-relay-0");
-        /* Without a run file there is nothing to relay, and nothing is refused. */
-        session.boot_event_file_path[0] = '\0';
-        assert(nk_launch_start(&session) != NK_ERROR_INVALID_EXECUTABLE ||
-               !session.output_relay_refused);
+        snprintf(text, sizeof(text), "%llu", (unsigned long long)bytes);
+        set_environment_value("NK_LAUNCH_TEST_OUTPUT_BYTES", text);
+        assert(nk_launch_start(&session) == NK_OK);
+        assert(session.output_unbounded && session.output_relay == NULL);
+        assert(nk_launch_wait(&session, -1) == 0);
         nk_launch_stop(&session);
+        restore_environment_value("NK_LAUNCH_TEST_OUTPUT_BYTES", NULL, false);
+        assert(relay_test_file_size(run_path) == bytes);
+        FILE *file = fopen(run_path, "rb");
+        assert(file != NULL);
+        relay_test_assert_pattern(file, 0u, 0u, bytes, false);
+        assert(fclose(file) == 0);
         assert(remove(session.executable_path) == 0);
         assert(rename(kept_runtime, session.executable_path) == 0);
+        relay_test_run(&session, run_path, 10u, false, -1, 0u, &run);
+        assert(!session.output_unbounded);
     }
 
     /* The run before this one ended; its process ID is one no live launcher has. */

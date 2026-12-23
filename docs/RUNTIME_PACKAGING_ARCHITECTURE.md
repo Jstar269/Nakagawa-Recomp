@@ -530,30 +530,23 @@ are exactly the components the build tools compare before they reuse a
 package, so "outdated" means "a rebuild would change it".
 
 An outdated package is not incompatible. Nothing in the format changed, the
-validator accepts it, and it launches, with the one exception below. A package
-that records no identity (no planner digest, as hand-made fixtures have) is not
-judged at all.
+validator accepts it, and it launches. A package that records no identity
+(no planner digest, as hand-made fixtures have) is not judged at all.
 
-**A package whose game program writes its own log needs one rebuild
+**A package built before the output relay plays without the log's size limit
 ([#3750](https://github.com/Jstar269/nakagawa-recomp/issues/3750)).** The
 launcher reads a running game's output through a pipe and writes the run file
 itself, within a fixed bound ([A game's output and its bound](#a-games-output-and-its-bound)).
 A game program (the runtime in a package) built before that appends its boot
-events to the run file on its own, around any bound, so a long run could still
-fill the disk. Such a package is not started, outdated or not: the player shows
-`PACKAGE_REBUILD_REQUIRED` ("Rebuild needed": the game was built by an older
-Nakagawa, rebuild it to play it, your saves are not changed), and Play anyway
-does not start it either. The check runs before anything is touched, so the
-package, the shared Memory Stick and the saves stay as they were; one rebuild
-(Rebuild, or Rebuild all) brings the package up to date. The launcher asks the
+events to the run file on its own, so only the launcher's own copy in `logs/`
+is bounded, not the run file while the game runs. Such a package starts and
+plays as it always did. The player shows nothing about it, and one line of the
+developer log says that the log has no size limit. The package gets the limit
+the next time it is built, for whatever reason. The launcher asks the
 executable whether it relays its output: the text `nakagawa-output-relay-1`
 (`NK_OUTPUT_RELAY_VERSION` in `src/core/nk_shared_helpers.h`) is in every game
 program that does, found in its bytes as the cheats markers are, so the check
-needs no package format change. A launch with no run file (a bare runtime
-started by hand) relays nothing and refuses nothing. This replaces the earlier
-rule that every outdated compatible package stays launchable: a log that grows
-without limit while a game runs was a release must-fix, and only the launcher,
-not an older game program, can keep the file within its bound.
+needs no package format change.
 
 **How a future release bumps it: it does not have to.** Any change to those
 files moves the identity, so every release that changes the runtime or the
@@ -582,8 +575,7 @@ What the player does (it suggests a rebuild and never forces one):
   at the next start while outdated games remain.
 * Each outdated card says "Built by an older Nakagawa. Rebuild for the latest
   fixes.", and the title page offers Rebuild beside PLAY. PLAY asks once a
-  session (Rebuild now or Play anyway); Play anyway launches as before, except
-  a package that needs the one rebuild above.
+  session (Rebuild now or Play anyway); Play anyway launches as before.
 * Rebuild all queues the outdated games in the build queue, which builds one
   game at a time, behind whatever the user is doing, through the same package
   builder as BUILD GAME. On Windows, after the tools finish installing, a queued build stays in the background.
@@ -657,7 +649,9 @@ native objects are rebuilt.
 While a game runs, the launcher reads its stdout and stderr through a pipe on a
 thread of its own (`src/core/nk_launch.c`) and writes them to the run file,
 `player-boot-<pid>-<n>.events` in the cache folder, which becomes
-`logs/game-<DISC_ID>-last.txt` when the game ends. The file never passes
+`logs/game-<DISC_ID>-last.txt` when the game ends. This needs a game program that
+hands its output over; one built before the relay writes the run file itself,
+with no limit. A relayed run's file never passes
 16 MiB (`NK_LAUNCH_RUN_LOG_MAX_BYTES`), however long the game runs, and the
 launcher holds a fixed amount of memory for it:
 
@@ -672,7 +666,8 @@ launcher holds a fixed amount of memory for it:
 * The `BOOT_EVENT` lines of the part left out follow that line (the latest 64 of
   them; the line counts any others), so a stop or a stall the run reported
   stays in its log.
-* Every line that holds `BOOT_EVENT` reaches the player as it is read, before
+* Every line that holds `BOOT_EVENT`, or that names a stop with
+  `SEMANTIC_BOUNDARY`, reaches the player as it is read, before
   the file is written, wherever the bound later cuts: a named stop in the part
   left out still names the card. Once the player reads them, a game that writes
   more than 256 KiB of such lines faster than the player takes them waits for

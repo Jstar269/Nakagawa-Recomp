@@ -32338,6 +32338,27 @@ static void run_memstick_stock_entry(const char *self) {
 
 /* The production launch route starts a synthetic child that writes to its
    Memory Stick. Remove that child marker after each run to isolate each edit. */
+/* Turns a copy of this test program into a runtime from before the output relay: the text the
+   launcher looks for (NK_OUTPUT_RELAY_VERSION) is no longer in it, and everything else is. */
+static void saves_test_make_older_runtime(const char *path) {
+    static const char text[] = NK_OUTPUT_RELAY_VERSION;
+    const size_t length = sizeof(text) - 1u;
+    FILE *file = fopen(path, "r+b");
+    assert(file != NULL && fseek(file, 0, SEEK_END) == 0);
+    long size = ftell(file);
+    assert(size > 0 && fseek(file, 0, SEEK_SET) == 0);
+    char *bytes = (char *)malloc((size_t)size);
+    assert(bytes != NULL && fread(bytes, 1u, (size_t)size, file) == (size_t)size);
+    unsigned found = 0u;
+    for (size_t at = 0u; at + length <= (size_t)size; at++) {
+        if (bytes[at] != text[0] || memcmp(bytes + at, text, length) != 0) continue;
+        assert(fseek(file, (long)(at + length - 1u), SEEK_SET) == 0 && fputc('0', file) == '0');
+        found++;
+    }
+    free(bytes);
+    assert(fclose(file) == 0 && found > 0u);
+}
+
 static void saves_test_launch(PlayerApp *app, const char *folder) {
     assert(player_app_launch_game(app, 0));
     assert(app->is_game_running);
@@ -32484,40 +32505,39 @@ static void test_automatic_launch_save_backups(const char *self) {
     assert(player_app_list_save_backups(app, 0, list, 8, NULL) == 5u);
     puts("AUTO_SAVE_BACKUP rotation PASS");
 
-    /* #3750: a package whose game program writes its own log is refused by name before the
-       save backup: no backup is made or rotated away, and the saves are as they were. */
+    /* #3750: a package whose game program predates the output relay plays as it did before: it
+       starts, its saves are backed up, and only the developer log says that its log has no size
+       limit. A current one says nothing. */
     {
-        /* A whole package, valid but for a game program that predates the relay. */
+        static const char note[] = "this game's log has no size limit while it runs";
         char older[NK_MAX_PATH];
         removal_test_path(older, sizeof(older), scratch, "older-runtime.exe", NULL, NULL);
-        write_text_file(older, "a game program from before the output relay");
+        copy_executable_file(self, older);
+        saves_test_make_older_runtime(older);
         write_runtime_package_fixture_with_source_media(
             scratch, entry.disc_id, entry.title_id, SR_CPUSTATE_ABI_VERSION,
             "synthetic-allegrex-v1.exe", FIXTURE_SHA256, older, source);
         player_app_runtime_package_cache_invalidate(app);
-        write_text_file(renamed, "changed before a refused launch");
-        PlayerSaveBackup before_refusal[8], after_refusal[8];
-        size_t backups_before = player_app_list_save_backups(app, 0, before_refusal, 8, NULL);
-        bool started = player_app_launch_game(app, 0);
-        assert(!app->is_game_running);
-        (void)started;
-        assert(strcmp(app->last_error.error_code, "PACKAGE_REBUILD_REQUIRED") == 0);
-        assert(strcmp(app->last_error.title, "Rebuild needed") == 0);
-        assert(strcmp(player_error_badge(&app->last_error), "Rebuild needed") == 0);
-        assert(strstr(app->last_error.message, "Your saves are not changed") != NULL);
-        assert(app->launch_session.output_relay_refused);
+        assert(!dev_log_contains(app, note));
+        write_text_file(renamed, "played with an older package");
+        saves_test_launch(app, saves);
+        assert(app->launch_session.output_unbounded);
+        assert(dev_log_contains(app, note));
+        assert(app->active_view != VIEW_ERROR);
+        assert(saves_test_has_text(renamed, "played with an older package"));
         assert(saves_test_entries_containing(backups, "-before-launch") == 3u);
-        assert(player_app_list_save_backups(app, 0, after_refusal, 8, NULL) == backups_before);
-        for (size_t i = 0; i < backups_before; ++i)
-            assert(strcmp(before_refusal[i].path, after_refusal[i].path) == 0);
-        assert(saves_test_has_text(renamed, "changed before a refused launch"));
         write_runtime_package_fixture_with_source_media(
             scratch, entry.disc_id, entry.title_id, SR_CPUSTATE_ABI_VERSION,
             "synthetic-allegrex-v1.exe", FIXTURE_SHA256, self, source);
         player_app_runtime_package_cache_invalidate(app);
         assert(nk_remove_utf8(older) == 0);
+        /* Built again, the same game gets the limit. Its launch leaves the backup of "version 4"
+           newest, which the checks below restore. */
         write_text_file(renamed, "version 4");
-        puts("AUTO_SAVE_BACKUP refused package makes no backup PASS");
+        saves_test_launch(app, saves);
+        assert(!app->launch_session.output_unbounded);
+        assert(player_app_list_save_backups(app, 0, list, 8, NULL) == 5u);
+        puts("AUTO_SAVE_BACKUP older package plays with no log limit PASS");
     }
 
     write_text_file(settings, "{\"schema_version\": 2, \"save_backup_keep\": 0}");
