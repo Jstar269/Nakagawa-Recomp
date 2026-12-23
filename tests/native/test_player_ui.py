@@ -8718,6 +8718,24 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[-1]["input_scope"], "global")
         self.assertEqual(frames[-1]["input_titles"], "0")
 
+        # Opened from Settings, the page shows the selected game's own mapping (#5587). The first
+        # run leaves one on disk, and the second starts on the global mapping, as every start does.
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            kept = {"NK_INPUT_PROFILE": str(Path(tmp) / "input_profile.json")}
+            to_row = ("WAIT_MS=100",) + self.TO_CALIBRATE + ("KEY_DOWN",)
+            self.next_ui_run("controller", to_row + ("KEY_LEFT", "KEY_RETURN", "WAIT_MS=100",
+                                                     "KEY_RIGHT", "KEY_RETURN", "WAIT_MS=100"),
+                             env_extra=kept)
+            opened = self.next_ui_run("controller", to_row + ("KEY_RETURN", "WAIT_MS=100",
+                                                              "KEY_RETURN", "WAIT_MS=100"),
+                                      env_extra=kept)
+        frames = opened["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual((frames[0]["input_scope"], frames[0]["input_titles"]), ("global", "1"))
+        self.assertEqual([view for view, _ in self.screens(opened)],
+                         ["controller", "settings", "controller"])
+        self.assertEqual(frames[-1]["input_scope"], "TEST00005")
+
         fallback = self.next_ui_run("controller", ("WAIT_MS=100",), invalid_profile=True)
         frames = fallback["frames"]
         assert isinstance(frames, list)
