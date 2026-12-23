@@ -2858,6 +2858,13 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         self.assertRegex(reset, r"const bool reset = deletes\s+"
                                 r"\? player_app_factory_delete\(app, stamp, app->factory_delete_extra\)\s+"
                                 r": player_app_factory_reset\(app, stamp\);")
+        # Windows refuses to move a folder that the measurement still lists.
+        self.assertLess(reset.index("player_storage_stop(&run->storage);"),
+                        reset.index("player_app_factory_delete(app, stamp"))
+        # What a reset could not delete is named to the person before the player quits.
+        self.assertRegex(reset, r"if \(reset && app->factory_reset_leftover\[0\] && run->interactive_window &&"
+                                r"[^{]*\{[^}]*ERROR_FACTORY_DELETE_LEFTOVER_FORMAT\),\s+"
+                                r"app->factory_reset_leftover\);\s+player_host_show_simple_message_box\(")
         self.assertRegex(reset, r"if \(reset && nk_platform_credential_store_available\(\) &&\s+"
                                 r"!player_ach_credential_delete\(\)\)")
         self.assertNotIn("nk_platform_credential_delete", reset)

@@ -668,6 +668,29 @@ static bool tree_tally_links(TreeTallyWalk *w, uint32_t *links) {
     return ok != 0;
 }
 
+/* A file that is a walk's top has no listing to give its identity: the same volume and file ID
+   (128 bits where the file system has them) come from the file. It keeps none, and counts as a
+   file of its own, when it cannot be opened. */
+static void tree_tally_identify(const WCHAR *path, NkTreeName *name) {
+    BY_HANDLE_FILE_INFORMATION info;
+    FILE_ID_INFO id;
+    HANDLE handle = CreateFileW(path, FILE_READ_ATTRIBUTES,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                OPEN_EXISTING,
+                                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (handle == INVALID_HANDLE_VALUE) return;
+    if (GetFileInformationByHandle(handle, &info)) {
+        name->id_low = ((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow;
+        if (GetFileInformationByHandleEx(handle, FileIdInfo, &id, sizeof(id))) {
+            memcpy(&name->id_low, id.FileId.Identifier, 8u);
+            memcpy(&name->id_high, id.FileId.Identifier + 8, 8u);
+        }
+        if (name->id_low | name->id_high) name->volume = info.dwVolumeSerialNumber;
+        name->links = info.nNumberOfLinks;
+    }
+    CloseHandle(handle);
+}
+
 static bool tree_tally_entry(const NkDirSizedEntry *entry, void *ctx) {
     TreeTallyWalk *w = (TreeTallyWalk *)ctx;
     size_t length = strlen(w->path);
@@ -716,6 +739,7 @@ bool nk_platform_tree_tally(NkTreeTally *tally, const char *path, const char *sk
     }
     if (kind == NK_ENTRY_FILE) {
         NkTreeName name = {0u, 0u, 0u, size, 0u, walk};
+        if (tally->want_links) tree_tally_identify(tree.path, &name);
         ok = tree_tally_add(tally, &name);
     } else if (kind == NK_ENTRY_DIRECTORY) {
         w.tally = tally;

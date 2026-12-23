@@ -1649,6 +1649,8 @@ struct PlayerApp {
     /* Why the library shows no saved games although library.json exists (a newer
      * player wrote it), or an empty string. Shown on the Library screen. */
     char library_notice[192];
+    /* library.json is there but was not read: which games it lists is not known. */
+    bool library_load_failed;
     bool save_backup_failed;   /* one library notice for the latest launch */
     /* The earlier data folders of a Linux or macOS install are in use and the new one exists too
      * (#324, nk_data_layout_notice): both named, for the whole run, or an empty string. Shown on
@@ -1793,7 +1795,7 @@ struct PlayerApp {
 
 /* State management API */
 void player_app_init(PlayerApp *app);
-/* Sets library_notice from what nk_library_load returned into app->library:
+/* Sets library_load_failed and library_notice from what nk_library_load returned into app->library:
  * a newer player's library.json is named and kept, never read as empty. */
 void player_app_note_library_load(PlayerApp *app, NkResult load_result);
 bool player_app_add_game(PlayerApp *app, const GameRecord *game);
@@ -2031,8 +2033,8 @@ extern void (*g_player_state_test_after_live_read)(PlayerApp *app);
 /* Test seam: the first move's step callback of a start whose caller sets none (a start
    through player_app_launch_game), so a test can change an old folder during the copy. */
 extern bool (*g_player_state_test_stick_move_step)(void *context, size_t done, size_t total);
-/* Test seam: the nth deletion, and the nth put-back, a factory reset makes from now fail, as
-   one refused by the system would; 0 turns either off. */
+/* Test seam: the nth deletion, and the nth put-back (of a disc image or, when a reset stops, of
+   a folder), a factory reset makes from now fail, as one refused by the system would; 0 turns either off. */
 void player_factory_reset_test_fail(unsigned delete_nth, unsigned stay_nth);
 #endif
 
@@ -3937,9 +3939,11 @@ size_t player_app_factory_reset_folders(const PlayerApp *app, char out[][NK_MAX_
 bool player_app_factory_reset(PlayerApp *app, const char *stamp);
 
 /* Reset and delete everything (#4318): the same folders, deleted instead of kept. The logs
- * and the disc images in those folders (discs/, imports/ and any other image of the library)
- * stay in their places unless `extra` is set; a disc image outside the folders is never
- * touched.
+ * and the disc images in those folders (discs/, imports/, every .iso, .cso, .zso, .chd and .pbp
+ * file and any other image of the library) stay in their places unless `extra` is set; a disc
+ * image outside the folders is never touched. When it cannot tell which images there are (the
+ * library did not load, or a part of the folders cannot be read), a reset without `extra` deletes
+ * nothing and raises FACTORY_RESET_FAILED naming what it could not read.
  *
  * player_app_open_factory_delete opens the second question. It refuses what
  * player_app_open_factory_reset refuses, and a folder that is a link, whose contents
@@ -3951,15 +3955,15 @@ bool player_app_factory_reset(PlayerApp *app, const char *stamp);
 void player_app_open_factory_delete(PlayerApp *app);
 void player_app_toggle_factory_delete_extra(PlayerApp *app);
 bool player_app_factory_delete(PlayerApp *app, const char *stamp, bool extra);
-/* The folders and what stays, read once on the UI thread so a worker can measure them; NULL
- * when out of memory or a folder's place cannot be read. Free it with
+/* The folders and what the library says stays, read once on the UI thread so a worker can find
+ * the other disc images and measure; NULL when out of memory or a folder's place cannot be read. Free it with
  * player_factory_delete_plan_free. */
 typedef struct PlayerFactoryDeletePlan PlayerFactoryDeletePlan;
 PlayerFactoryDeletePlan *player_app_factory_delete_plan(const PlayerApp *app);
 void player_factory_delete_plan_free(PlayerFactoryDeletePlan *plan);
-/* What the reset frees, and what `extra` adds. False when a part could not be read, or
+/* Finds the disc images in the folders, then what the reset frees and what `extra` adds. False when a part could not be read, or
  * `cancelled` (NULL for none) said to stop. */
-bool player_factory_delete_plan_measure(const PlayerFactoryDeletePlan *plan,
+bool player_factory_delete_plan_measure(PlayerFactoryDeletePlan *plan,
                                         bool (*cancelled)(void *context), void *context,
                                         uint64_t *bytes, uint64_t *extra_bytes);
 /* Settings > Build tools and cache: delete the shared library cache and say so. */

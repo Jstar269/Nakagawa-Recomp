@@ -305,6 +305,12 @@ bool nk_platform_tree_tally(NkTreeTally *tally, const char *path, const char *sk
     kind = nk_platform_inspect_entry(path, &size);
     if (kind == NK_ENTRY_FILE) {
         NkTreeName name = {0u, 0u, 0u, size, 0u, walk};
+        struct stat st;
+        if (tally->want_links && lstat(path, &st) == 0) {
+            name.volume = (uint64_t)st.st_dev;
+            name.id_low = (uint64_t)st.st_ino;
+            name.links = st.st_nlink > UINT32_MAX ? UINT32_MAX : (uint32_t)st.st_nlink;
+        }
         ok = tree_tally_add(tally, &name);
     } else if (kind == NK_ENTRY_DIRECTORY) {
         TreeTallyWalk w;

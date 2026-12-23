@@ -224,7 +224,7 @@ typedef struct {
     size_t count, capacity;
 } NkTreeTally;
 /* Adds the regular files under path (path itself when it is a file, which then
- * has no identity), as nk_platform_tree_size walks them, tagged walk (below 32).
+ * has an identity and a number of names only with want_links), as nk_platform_tree_size walks them, tagged walk (below 32).
  * A missing path adds nothing and is true. False when a part could not be read;
  * nothing of this walk is kept then. */
 bool nk_platform_tree_tally(NkTreeTally *tally, const char *path, const char *skip_child,

@@ -5358,11 +5358,11 @@ static void test_settings_pages(void) {
     CHECK(flow_case_fits(FLOW_SETTINGS_FACTORY_DELETE, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "saves and save backups") != NULL &&
               strstr(dump, "You can't undo it.") != NULL && strstr(dump, "23.4 GB") != NULL &&
-              strstr(dump, "Logs and the disc images in these folders stay.") != NULL,
+              strstr(dump, "Logs stay, and so do the disc images in these folders") != NULL,
           "Factory reset's second question names what is lost, the size and what stays");
     CHECK(flow_case_fits(FLOW_SETTINGS_FACTORY_DELETE_EXTRA, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "are deleted too.") != NULL &&
-              strstr(dump, "in these folders stay.") == NULL,
+              strstr(dump, "Logs stay") == NULL,
           "with the box ticked, the second question says which disc images still stay");
     CHECK(activate_flow_button(PLAYER_UI_ID_TAB_LIBRARY, FLOW_SETTINGS).kind ==
               PLAYER_UI_ACTION_OPEN_LIBRARY,

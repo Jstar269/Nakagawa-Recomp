@@ -193,6 +193,7 @@ static bool player_join_path(char *out, size_t out_size, const char *root,
 
 void player_app_note_library_load(PlayerApp *app, NkResult load_result) {
     if (!app) return;
+    app->library_load_failed = load_result != NK_OK;
     app->library_notice[0] = '\0';
     if (load_result != NK_ERROR_NEWER_SCHEMA) return;
     long version = app->library.newer_schema_version;
@@ -12281,8 +12282,9 @@ size_t player_app_factory_reset_folders(const PlayerApp *app, char out[][NK_MAX_
 }
 
 /* What a reset that deletes leaves where it is, unless the user ticks the box (#4318): the
-   logs, the discs/ and imports/ folders and any other disc image of the library that lies in
-   a folder the reset deletes. `tail` is its path below folders[folder], as it is on disk. */
+   logs, the discs/ and imports/ folders and every other disc image that lies in a folder the
+   reset deletes, in the library or not. `tail` is its path below folders[folder], as it is on
+   disk. */
 typedef struct {
     size_t folder;
     char tail[NK_MAX_PATH];
@@ -12290,10 +12292,15 @@ typedef struct {
 
 struct PlayerFactoryDeletePlan {
     char folders[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH];
+    char real[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH]; /* where each one really is */
     size_t folder_count;
     char logs[NK_MAX_PATH]; /* the logs folder when it is in none of the folders, else "" */
     PlayerResetStay *stays;
     size_t stay_count, stay_capacity;
+    /* Something that may be, or hold, a disc image could not be read (unread names it), so
+       what stays is not known: only a reset that deletes the images too may go on. */
+    bool stays_unknown;
+    char unread[NK_MAX_PATH];
 };
 
 void player_factory_delete_plan_free(PlayerFactoryDeletePlan *plan) {
@@ -12308,75 +12315,201 @@ static size_t player_reset_trimmed_length(const char *path) {
     return n;
 }
 
-/* Adds `path` when it lies in one of the folders (real[] holds where each really is) and no
-   stay holds it already. A path elsewhere, or that does not exist, needs nothing. False when
-   out of memory. */
-static bool player_reset_add_stay(PlayerFactoryDeletePlan *plan, char real[][NK_MAX_PATH],
-                                  const char *path) {
-    char actual[NK_MAX_PATH];
-    if (!path[0] || !nk_platform_real_path(path, actual, sizeof(actual))) return true;
-    for (size_t i = 0; i < plan->folder_count; ++i) {
-        if (!player_path_within(actual, real[i]) || player_path_within(real[i], actual)) continue;
-        const char *tail = actual + player_reset_trimmed_length(real[i]);
-        for (size_t j = 0; j < plan->stay_count; ++j) {
-            if (plan->stays[j].folder == i && player_path_within(tail, plan->stays[j].tail))
-                return true;
-        }
-        if (plan->stay_count == plan->stay_capacity) {
-            size_t capacity = plan->stay_capacity ? plan->stay_capacity * 2u : 8u;
-            PlayerResetStay *grown =
-                (PlayerResetStay *)realloc(plan->stays, capacity * sizeof(*grown));
-            if (!grown) return false;
-            plan->stays = grown;
-            plan->stay_capacity = capacity;
-        }
-        PlayerResetStay *stay = &plan->stays[plan->stay_count++];
-        stay->folder = i;
-        snprintf(stay->tail, sizeof(stay->tail), "%s", tail);
-        return true;
+static void player_reset_stays_unknown(PlayerFactoryDeletePlan *plan, const char *path) {
+    if (!plan->stays_unknown)
+        snprintf(plan->unread, sizeof(plan->unread), "%.*s", (int)sizeof(plan->unread) - 1, path);
+    plan->stays_unknown = true;
+}
+
+static bool player_reset_tail_stays(const PlayerFactoryDeletePlan *plan, size_t folder,
+                                    const char *tail) {
+    for (size_t i = 0; i < plan->stay_count; ++i) {
+        if (plan->stays[i].folder == folder && player_path_within(tail, plan->stays[i].tail))
+            return true;
     }
-    return true;
+    return false;
+}
+
+/* Adds what is at `path`, `tail` below that folder, unless a stay holds it already. */
+static void player_reset_add_tail(PlayerFactoryDeletePlan *plan, size_t folder, const char *tail,
+                                  const char *path) {
+    if (player_reset_tail_stays(plan, folder, tail)) return;
+    if (plan->stay_count == plan->stay_capacity) {
+        size_t capacity = plan->stay_capacity ? plan->stay_capacity * 2u : 8u;
+        PlayerResetStay *grown = (PlayerResetStay *)realloc(plan->stays, capacity * sizeof(*grown));
+        if (!grown) {
+            player_reset_stays_unknown(plan, path);
+            return;
+        }
+        plan->stays = grown;
+        plan->stay_capacity = capacity;
+    }
+    PlayerResetStay *stay = &plan->stays[plan->stay_count];
+    int n = snprintf(stay->tail, sizeof(stay->tail), "%s", tail);
+    if (n <= 0 || (size_t)n >= sizeof(stay->tail)) {
+        player_reset_stays_unknown(plan, path);
+        return;
+    }
+    stay->folder = folder;
+    ++plan->stay_count;
+}
+
+/* Adds `path` when it lies in one of the folders. A path elsewhere, or that does not exist,
+   needs nothing; one that is there but does not say where leaves the stays unknown. */
+static void player_reset_add_stay(PlayerFactoryDeletePlan *plan, const char *path) {
+    char actual[NK_MAX_PATH];
+    uint64_t size = 0u;
+    if (!path[0]) return;
+    if (!nk_platform_real_path(path, actual, sizeof(actual))) {
+        if (nk_platform_inspect_target(path, &size) != NK_ENTRY_MISSING)
+            player_reset_stays_unknown(plan, path);
+        return;
+    }
+    for (size_t i = 0; i < plan->folder_count; ++i) {
+        if (!player_path_within(actual, plan->real[i]) || player_path_within(plan->real[i], actual))
+            continue;
+        player_reset_add_tail(plan, i, actual + player_reset_trimmed_length(plan->real[i]), path);
+        return;
+    }
+}
+
+/* The names the player takes a disc image under (WIZARD_DISC_REQUIREMENT). An image under any
+   other name stays when the library has it. */
+static bool player_reset_image_name(const char *name) {
+    static const char *const extensions[] = {".iso", ".cso", ".zso", ".chd", ".pbp"};
+    const char *dot = strrchr(name, '.');
+    if (!dot || strlen(dot) != 4u) return false;
+    for (size_t i = 0; i < sizeof(extensions) / sizeof(extensions[0]); ++i) {
+        size_t n = 1u;
+        while (n < 4u && tolower((unsigned char)dot[n]) == extensions[i][n]) ++n;
+        if (n == 4u) return true;
+    }
+    return false;
+}
+
+typedef struct {
+    PlayerFactoryDeletePlan *plan;
+    size_t folder, root_length;
+    char path[4096];
+    bool (*cancelled)(void *context);
+    void *context;
+} PlayerResetImages;
+
+static bool player_reset_images_entry(const NkDirSizedEntry *entry, void *ctx);
+static bool player_reset_images_skipped(const char *name, void *ctx);
+
+static bool player_reset_images_push(PlayerResetImages *w, const char *name, size_t *length) {
+    *length = strlen(w->path);
+    int n = snprintf(w->path + *length, sizeof(w->path) - *length, "%c%s",
+                     nk_platform_path_separator(), name);
+    if (n > 0 && (size_t)n < sizeof(w->path) - *length) return true;
+    w->path[*length] = '\0';
+    player_reset_stays_unknown(w->plan, w->path);
+    return false;
+}
+
+static void player_reset_images_in(PlayerResetImages *w) {
+    if (player_reset_tail_stays(w->plan, w->folder, w->path + w->root_length)) return;
+    if (!nk_platform_list_dir_sized(w->path, player_reset_images_entry,
+                                    player_reset_images_skipped, w))
+        player_reset_stays_unknown(w->plan, w->path);
+}
+
+/* A link goes without what it leads to, so only an image it names inside the folders counts. */
+static bool player_reset_images_entry(const NkDirSizedEntry *entry, void *ctx) {
+    PlayerResetImages *w = (PlayerResetImages *)ctx;
+    size_t length;
+    if (w->cancelled && w->cancelled(w->context)) player_reset_stays_unknown(w->plan, w->path);
+    if (w->plan->stays_unknown || !player_reset_images_push(w, entry->name, &length)) return false;
+    if (entry->kind == NK_DIR_ENTRY_DIR) {
+        player_reset_images_in(w);
+    } else if (player_reset_image_name(entry->name)) {
+        if (entry->kind == NK_DIR_ENTRY_LINK) player_reset_add_stay(w->plan, w->path);
+        else player_reset_add_tail(w->plan, w->folder, w->path + w->root_length, w->path);
+    }
+    w->path[length] = '\0';
+    return !w->plan->stays_unknown;
+}
+
+/* What the listing cannot size: a cloud file that is not on this computer, among others. */
+static bool player_reset_images_skipped(const char *name, void *ctx) {
+    PlayerResetImages *w = (PlayerResetImages *)ctx;
+    size_t length;
+    uint64_t size = 0u;
+    if (!player_reset_images_push(w, name, &length)) return false;
+    NkEntryKind kind = nk_platform_inspect_entry(w->path, &size);
+    if (kind == NK_ENTRY_DIRECTORY) {
+        player_reset_images_in(w);
+    } else if (kind == NK_ENTRY_UNKNOWN ||
+               (kind == NK_ENTRY_OTHER && nk_platform_dir_exists(w->path))) {
+        player_reset_stays_unknown(w->plan, w->path);
+    } else if (kind != NK_ENTRY_MISSING && player_reset_image_name(name)) {
+        player_reset_add_tail(w->plan, w->folder, w->path + w->root_length, w->path);
+    }
+    w->path[length] = '\0';
+    return !w->plan->stays_unknown;
+}
+
+/* Adds every disc image in the folders to what stays. False when that is not known. */
+static bool player_reset_find_images(PlayerFactoryDeletePlan *plan,
+                                     bool (*cancelled)(void *context), void *context) {
+    PlayerResetImages *w = (PlayerResetImages *)calloc(1, sizeof(*w));
+    if (!w) {
+        player_reset_stays_unknown(plan, "");
+        return false;
+    }
+    w->plan = plan;
+    w->cancelled = cancelled;
+    w->context = context;
+    for (size_t i = 0; i < plan->folder_count && !plan->stays_unknown; ++i) {
+        w->folder = i;
+        w->root_length = player_reset_trimmed_length(plan->folders[i]);
+        snprintf(w->path, sizeof(w->path), "%.*s", (int)w->root_length, plan->folders[i]);
+        player_reset_images_in(w);
+    }
+    free(w);
+    return !plan->stays_unknown;
 }
 
 PlayerFactoryDeletePlan *player_app_factory_delete_plan(const PlayerApp *app) {
     if (!app) return NULL;
     PlayerFactoryDeletePlan *plan = (PlayerFactoryDeletePlan *)calloc(1, sizeof(*plan));
     if (!plan) return NULL;
-    char real[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH];
     char data[NK_MAX_PATH];
     char logs[NK_MAX_PATH];
-    bool ok = true;
     plan->folder_count =
         player_app_factory_reset_folders(app, plan->folders, PLAYER_FACTORY_RESET_FOLDERS);
-    for (size_t i = 0; i < plan->folder_count && ok; ++i) {
-        ok = nk_platform_real_path(plan->folders[i], real[i], sizeof(real[i]));
+    for (size_t i = 0; i < plan->folder_count; ++i) {
+        if (nk_platform_real_path(plan->folders[i], plan->real[i], sizeof(plan->real[i]))) continue;
+        player_factory_delete_plan_free(plan);
+        return NULL;
     }
-    if (ok && nk_platform_resolve_path(NK_PATH_LOGS, logs, sizeof(logs))) {
+    if (nk_platform_resolve_path(NK_PATH_LOGS, logs, sizeof(logs))) {
         size_t before = plan->stay_count;
         bool holds_folder = false;
-        ok = player_reset_add_stay(plan, real, logs);
+        player_reset_add_stay(plan, logs);
         for (size_t i = 0; i < plan->folder_count; ++i) {
             if (player_path_within(plan->folders[i], logs)) holds_folder = true;
         }
         if (plan->stay_count == before && !holds_folder)
             snprintf(plan->logs, sizeof(plan->logs), "%s", logs);
     }
-    if (ok && nk_platform_resolve_app_data_dir(data, sizeof(data))) {
+    if (nk_platform_resolve_app_data_dir(data, sizeof(data))) {
         static const char *const image_folders[] = {"discs", "imports"};
-        for (size_t i = 0; i < sizeof(image_folders) / sizeof(image_folders[0]) && ok; ++i) {
+        for (size_t i = 0; i < sizeof(image_folders) / sizeof(image_folders[0]); ++i) {
             char path[NK_MAX_PATH + 16];
             snprintf(path, sizeof(path), "%s%c%s", data, nk_platform_path_separator(),
                      image_folders[i]);
-            ok = player_reset_add_stay(plan, real, path);
+            player_reset_add_stay(plan, path);
         }
     }
-    for (int i = 0; i < app->game_count && ok; ++i) {
-        ok = player_reset_add_stay(plan, real, app->games[i].iso_path) &&
-             player_reset_add_stay(plan, real, app->games[i].source_image_path);
+    /* A library that did not load can name an image that no file name shows. */
+    if (app->library_load_failed) player_reset_stays_unknown(plan, app->library.library_path);
+    for (int i = 0; i < app->game_count; ++i) {
+        player_reset_add_stay(plan, app->games[i].iso_path);
+        player_reset_add_stay(plan, app->games[i].source_image_path);
     }
-    if (ok) return plan;
-    player_factory_delete_plan_free(plan);
-    return NULL;
+    return plan;
 }
 
 typedef struct {
@@ -12385,6 +12518,7 @@ typedef struct {
     size_t root_length;
     char path[NK_MAX_PATH * 2];
     unsigned depth;
+    bool failed; /* an entry could not be measured; a listing it stopped still says true */
     NkTreeTally tally;
     bool (*cancelled)(void *context);
     void *context;
@@ -12392,10 +12526,16 @@ typedef struct {
 
 static bool player_reset_measure_entry(const char *name, bool is_dir, void *ctx);
 
+/* A link, or an entry the listing cannot size, counts as nothing, as in the tally. */
+static bool player_reset_measure_skipped(const char *name, void *ctx) {
+    (void)name;
+    (void)ctx;
+    return true;
+}
+
 /* Walk 0 is what the reset deletes, walk 1 what stays unless the box is ticked. A folder is
    listed here down to one folder per game, and further on the way to a stay, so a walk can be
-   cancelled between games. A file met in this listing counts whole, whatever other names it
-   has: hard links are made only inside a game's folder. */
+   cancelled between games. */
 static bool player_reset_measure_at(PlayerResetMeasure *m, bool is_dir) {
     const char *tail = m->path + m->root_length;
     bool holds_stay = false;
@@ -12409,8 +12549,9 @@ static bool player_reset_measure_at(PlayerResetMeasure *m, bool is_dir) {
     }
     if (is_dir && (m->depth < 2u || holds_stay)) {
         ++m->depth;
-        bool ok = nk_platform_list_dir(m->path, player_reset_measure_entry, m) &&
-                  !(m->cancelled && m->cancelled(m->context));
+        bool ok = nk_platform_list_dir_report_skipped(m->path, player_reset_measure_entry,
+                                                      player_reset_measure_skipped, m) &&
+                  !m->failed && !(m->cancelled && m->cancelled(m->context));
         --m->depth;
         return ok;
     }
@@ -12424,6 +12565,7 @@ static bool player_reset_measure_entry(const char *name, bool is_dir, void *ctx)
                      nk_platform_path_separator(), name);
     bool ok = n > 0 && (size_t)n < sizeof(m->path) - length && player_reset_measure_at(m, is_dir);
     m->path[length] = '\0';
+    if (!ok) m->failed = true;
     return ok;
 }
 
@@ -12434,10 +12576,11 @@ static void player_reset_measure_file(uint64_t bytes, uint32_t walks, bool every
     if (every_name) totals[(walks & 2u) ? 1u : 0u] += bytes;
 }
 
-bool player_factory_delete_plan_measure(const PlayerFactoryDeletePlan *plan,
+bool player_factory_delete_plan_measure(PlayerFactoryDeletePlan *plan,
                                         bool (*cancelled)(void *context), void *context,
                                         uint64_t *bytes, uint64_t *extra_bytes) {
-    if (!plan || !bytes || !extra_bytes) return false;
+    if (!plan || !bytes || !extra_bytes || !player_reset_find_images(plan, cancelled, context))
+        return false;
     PlayerResetMeasure *m = (PlayerResetMeasure *)calloc(1, sizeof(*m));
     if (!m) return false;
     uint64_t totals[2] = {0u, 0u};
@@ -12556,11 +12699,40 @@ static bool player_factory_reset_delete_log_entry(const char *name, bool is_dir,
     return player_factory_reset_delete_log(name, ctx);
 }
 
+/* A game start refuses a shared Memory Stick that has no layout record
+   (MIGRATION_DESTINATION_CONFLICT). When a disc image goes back into it, the fresh, empty
+   stick and its record are made first. */
+static void player_factory_reset_fresh_stick(const PlayerApp *app,
+                                             const PlayerFactoryDeletePlan *plan) {
+    NkMemstickPaths paths;
+    char err[256] = "";
+    bool needed = false;
+    if (!nk_memstick_layout_resolve_paths(&paths)) return;
+    for (size_t i = 0; i < plan->stay_count && !needed; ++i) {
+        const PlayerResetStay *stay = &plan->stays[i];
+        char to[NK_MAX_PATH * 2];
+        snprintf(to, sizeof(to), "%.*s%s",
+                 (int)player_reset_trimmed_length(plan->folders[stay->folder]),
+                 plan->folders[stay->folder], stay->tail);
+        needed = player_path_within(to, paths.stick) || player_path_within(to, paths.staging);
+    }
+    if (!needed) return;
+    NkMemstickSavePlan nothing_to_move;
+    memset(&nothing_to_move, 0, sizeof(nothing_to_move));
+    nothing_to_move.complete_legacy_scope = true;
+    if (!nk_platform_mkdir_p(paths.saves) ||
+        nk_memstick_prepare_shared(paths.saves, &nothing_to_move,
+                                   app->player_version[0] ? app->player_version : "unknown", err,
+                                   sizeof(err)) != NK_MEMSTICK_SHARED_READY)
+        fprintf(stderr, "[PLAYER] Factory reset: no fresh Memory Stick: %s\n", err);
+}
+
 /* Deletes the folders the reset moved to `moved`, once everything that stays is back in its
    place. A folder that something could not be put back from is not deleted. */
 static void player_factory_reset_delete_moved(PlayerApp *app, const PlayerFactoryDeletePlan *plan,
                                               char moved[][NK_MAX_PATH + 64], bool extra) {
     bool holds_stay[PLAYER_FACTORY_RESET_FOLDERS] = {false};
+    if (!extra) player_factory_reset_fresh_stick(app, plan);
     for (size_t i = 0; i < plan->stay_count && !extra; ++i) {
         const PlayerResetStay *stay = &plan->stays[i];
         char from[NK_MAX_PATH * 2 + 64];
@@ -12584,15 +12756,19 @@ static void player_factory_reset_delete_moved(PlayerApp *app, const PlayerFactor
             printf("[PLAYER] Factory reset: deleted %s\n", plan->folders[i]);
         }
     }
+    if (!extra || !plan->logs[0]) return;
     uint64_t size = 0u;
-    if (extra && plan->logs[0] &&
-        nk_platform_inspect_entry(plan->logs, &size) == NK_ENTRY_DIRECTORY) {
+    NkEntryKind logs_kind = nk_platform_inspect_entry(plan->logs, &size);
+    if (logs_kind == NK_ENTRY_DIRECTORY) {
         PlayerResetLogs logs = {app, plan->logs};
         if (!nk_platform_list_dir_report_skipped(plan->logs, player_factory_reset_delete_log_entry,
                                                  player_factory_reset_delete_log, &logs)) {
             player_factory_reset_leftover(app, plan->logs);
         }
         (void)nk_platform_remove_empty_dir(plan->logs);
+    } else if (logs_kind != NK_ENTRY_MISSING) {
+        /* A link, or something that cannot be looked into: what it holds stays. */
+        player_factory_reset_leftover(app, plan->logs);
     }
 }
 
@@ -12629,7 +12805,7 @@ static bool player_factory_reset_run(PlayerApp *app, const char *stamp,
             /* Put back what already moved, newest first. */
             bool restored = true;
             for (size_t j = i; j > 0; --j) {
-                if (nk_rename_utf8(moved[j - 1], folders[j - 1]) != 0) restored = false;
+                if (!player_factory_reset_put_back(moved[j - 1], folders[j - 1])) restored = false;
             }
             char message[PLAYER_ERROR_DETAILS_MAX];
             snprintf(message, sizeof(message),
@@ -12722,6 +12898,17 @@ bool player_app_factory_delete(PlayerApp *app, const char *stamp, bool extra) {
         player_app_set_error(app, "FACTORY_RESET_FAILED", "Factory reset didn't finish",
                              NK_UI_STR(ERROR_FACTORY_DELETE_PLAN_MESSAGE), "Back to settings",
                              VIEW_SETTINGS);
+        return false;
+    }
+    if (!extra && !player_reset_find_images(plan, NULL, NULL)) {
+        char details[NK_MAX_PATH + 32];
+        snprintf(details, sizeof(details), NK_UI_STR(ERROR_FACTORY_DELETE_UNREAD_FORMAT),
+                 plan->unread);
+        player_app_set_error_with_details(app, "FACTORY_RESET_FAILED",
+                                          "Factory reset didn't finish",
+                                          NK_UI_STR(ERROR_FACTORY_DELETE_IMAGES_MESSAGE), details,
+                                          "Back to settings", VIEW_SETTINGS);
+        player_factory_delete_plan_free(plan);
         return false;
     }
     bool done = player_factory_reset_run(app, stamp, plan, extra);
