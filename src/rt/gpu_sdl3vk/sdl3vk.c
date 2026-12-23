@@ -190,6 +190,8 @@ static int            s_hdr_nits;            /* SR_HDR; 0 off */
 static int            s_hdr_on, s_hdr_red_high, s_hdr_failed;
 static int            s_hdr_color_spaces;    /* VK_EXT_swapchain_colorspace is on */
 static int            s_hdr_metadata;        /* VK_EXT_hdr_metadata is on */
+static PFN_vkSetHdrMetadataEXT s_set_hdr_metadata;   /* the device's own, or the selftest's stand-in */
+static SDL_DisplayID  s_hdr_window_display;  /* the display the window's HDR property was last set for */
 static HdrPass       *s_hdr;
 static const char    *s_hdr_why;             /* the reason last printed for showing SDR */
 static VkFence        s_swap_img_fence[8];
@@ -308,6 +310,9 @@ typedef VkResult (*Sdl3VkAcquireFn)(VkDevice, VkSwapchainKHR, uint64_t, VkSemaph
                                     uint32_t *);
 static Sdl3VkAcquireFn s_acquire_fn = NULL;
 
+/* Present seam for the same selftests: it sees what a present carries. NULL in production. */
+static VkResult (*s_queue_present_fn)(VkQueue, const VkPresentInfoKHR *) = NULL;
+
 static VkResult present_acquire(uint64_t timeout, VkSemaphore sem, uint32_t *idx) {
     return s_acquire_fn ? s_acquire_fn(s_dev, s_swap, timeout, sem, VK_NULL_HANDLE, idx)
                         : vkAcquireNextImageKHR(s_dev, s_swap, timeout, sem, VK_NULL_HANDLE, idx);
@@ -374,24 +379,45 @@ int sdl3vk_queue_drain_step(Sdl3VkQueueDrain *d, unsigned waiting) {
          * been taken anyway, and leaving that one out shortens nothing. A count that has risen
          * for good meanwhile (a display slower than the game) is judged again from the start. */
         if (waiting > d->tried) {
-            if (++d->seen >= SDL3VK_QUEUE_WINDOW) d->due = d->seen = d->tried = d->before = 0;
+            if (++d->seen >= SDL3VK_QUEUE_WINDOW) d->due = d->seen = d->tried = d->stood = 0;
             return 0;
         }
         d->due = d->seen = 0;
         d->settle = SDL3VK_QUEUE_SETTLE;
         return 1;
     }
+    if (!d->seen) d->sum = 0;
     if (!d->seen || waiting < d->low) d->low = waiting;
-    if (++d->seen < SDL3VK_QUEUE_WINDOW) return 0;
+    d->sum += waiting;
+    d->seen++;
+    if (d->tried) {
+        /* A frame taken out of a queue is gone at once. A count that falls only later fell because
+         * the display and the game drift past each other, which it does on every beat, skip or
+         * no skip: it is no queue, and that count is left alone. */
+        if (d->seen < SDL3VK_QUEUE_CHECK) return 0;
+        /* Not lowered: the lowest count is where it was, or the mean fell by less than half a frame. */
+        if (d->low >= d->tried || (2u * d->sum + SDL3VK_QUEUE_CHECK) * SDL3VK_QUEUE_WINDOW >
+                                      2u * d->tried_sum * SDL3VK_QUEUE_CHECK)
+            d->floor = d->low > d->tried ? d->low : d->tried;
+        else {
+            d->again = d->last && d->tried >= d->last;
+            d->last = d->tried;
+        }
+        d->seen = d->tried = d->stood = 0;
+        return 0;
+    }
+    if (d->seen < SDL3VK_QUEUE_WINDOW) return 0;
     d->seen = 0;
-    if (d->tried && d->low >= d->tried) d->floor = d->low;   /* the skip did not help */
-    d->tried = 0;
-    const unsigned before = d->before;
-    d->before = d->low;
+    if (d->low <= d->floor) { d->stood = 0; return 0; }
     /* A count still rising is not a standing one: judged now, the skip would be measured against a
      * figure the queue had already passed. */
-    if (d->low <= d->floor || before < d->low) return 0;
+    d->stood = d->stood && d->low <= d->before ? d->stood + 1u : 1u;
+    d->before = d->low;
+    /* A count that is back after a skip took it away has to stand for longer, and longer still the
+     * next time: a drift that fell just as a frame was skipped falls by itself before that. */
+    if (d->stood < (!d->last || d->low < d->last ? 2u : d->again ? 8u : 5u)) return 0;
     d->tried = d->low;
+    d->tried_sum = d->sum;
     d->due = 1;
     return sdl3vk_queue_drain_step(d, waiting);
 }
@@ -1038,13 +1064,27 @@ static void swap_refused(const char *line, const char *detail, int display) {
 static int s_test_hdr_stand_in;
 #endif
 
+#if defined(_WIN32) || defined(SR_VIDEOREC_SELFTEST)
+/* Whether the system has HDR on for the display the window is on. SDL sets the window's own property
+ * when it makes the window and when that display's HDR changes, not when the window moves, and a
+ * display's property when the display appears. So the window's is taken on the display it was set
+ * for, and the display's own on any other. */
+static int hdr_system_on(void) {
+    const SDL_DisplayID display = SDL_GetDisplayForWindow(s_win);
+    if (display && display != s_hdr_window_display)
+        return SDL_GetBooleanProperty(SDL_GetDisplayProperties(display),
+                                      SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN, false);
+    return SDL_GetBooleanProperty(SDL_GetWindowProperties(s_win),
+                                  SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false);
+}
+#endif
+
 /* Whether the system shows the window in HDR now. Windows drivers can list HDR10 for a display
  * whose HDR is off, where taking it would switch or mis-show the display; elsewhere a surface that
  * lists HDR10 is a compositor that shows it. */
 static int hdr_display_on(void) {
 #ifdef _WIN32
-    return SDL_GetBooleanProperty(SDL_GetWindowProperties(s_win),
-                                  SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false);
+    return hdr_system_on();
 #else
     return 1;
 #endif
@@ -1076,16 +1116,14 @@ static int hdr_pick(const SurfacePairs *sp, VkExtent2D ext) {
 
 /* Tells the display what the pictures hold: BT.709 colours, no brighter than white. */
 static void hdr_send_metadata(void) {
-    PFN_vkSetHdrMetadataEXT set = s_hdr_metadata
-        ? (PFN_vkSetHdrMetadataEXT)vkGetDeviceProcAddr(s_dev, "vkSetHdrMetadataEXT") : NULL;
-    if (!set) return;
+    if (!s_set_hdr_metadata) return;
     VkHdrMetadataEXT m = { .sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT };
     m.displayPrimaryRed = (VkXYColorEXT){ 0.640f, 0.330f };
     m.displayPrimaryGreen = (VkXYColorEXT){ 0.300f, 0.600f };
     m.displayPrimaryBlue = (VkXYColorEXT){ 0.150f, 0.060f };
     m.whitePoint = (VkXYColorEXT){ 0.3127f, 0.3290f };
     m.maxLuminance = m.maxContentLightLevel = m.maxFrameAverageLightLevel = (float)s_hdr_nits;
-    set(s_dev, 1, &s_swap, &m);
+    s_set_hdr_metadata(s_dev, 1, &s_swap, &m);
 }
 
 /* Creates the swapchain, or replaces the current one: the old swapchain is retired into the new
@@ -2284,6 +2322,7 @@ int sdl3vk_init(const char *title) {
     s_window_hidden = hidden_env && hidden_env[0] && strcmp(hidden_env, "0") != 0;
     INIT_OK((s_win = sdl3vk_create_window(title)) != NULL,
             "sdl3vk: SDL_CreateWindow failed: %s\n", SDL_GetError());
+    s_hdr_window_display = SDL_GetDisplayForWindow(s_win);
     sdl3vk_apply_window_mode();
 
     Uint32 next = 0;
@@ -2572,6 +2611,8 @@ int sdl3vk_init(const char *title) {
         s_wait_for_present = (PFN_vkWaitForPresentKHR)vkGetDeviceProcAddr(s_dev, "vkWaitForPresentKHR");
         if (!s_wait_for_present) s_latency_path = SDL3VK_LATENCY_UNAVAILABLE;
     }
+    if (s_hdr_metadata)
+        s_set_hdr_metadata = (PFN_vkSetHdrMetadataEXT)vkGetDeviceProcAddr(s_dev, "vkSetHdrMetadataEXT");
 
     VkCommandPoolCreateInfo cpi = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
     cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -3527,6 +3568,10 @@ static void poll_input_on_this_stack(void *arg) {
             s_app_background = 0;
             if (s_pause_request == SDL3VK_PAUSE_REQUEST_BACKGROUND)
                 s_pause_request = SDL3VK_PAUSE_REQUEST_NONE;
+            break;
+        case SDL_EVENT_WINDOW_HDR_STATE_CHANGED:
+            if (s_win && ev.window.windowID == SDL_GetWindowID(s_win))
+                s_hdr_window_display = SDL_GetDisplayForWindow(s_win);
             break;
         case SDL_EVENT_SCREEN_KEYBOARD_SHOWN: s_screen_keyboard_shown = 1; break;
         case SDL_EVENT_SCREEN_KEYBOARD_HIDDEN: s_screen_keyboard_shown = 0; break;
@@ -4784,7 +4829,8 @@ static void draw_hud_updates(int hud_w, float y, const char *updates) {
  * swapchain in any other format (10-bit, half float) would get no HUD, as it would get no pause
  * overlay; create_swapchain takes no such format (sdl3vk_swap_format_order, #4545).
  * Returns 1 when it copied, 0 when it drew nothing: the window is smaller than the HUD (240x108,
- * 240x130 with the notice) or the box (240x22), or the format does not fit. */
+ * 240x130 with the notice, and 16 more with Low latency's row) or the box (240x22), or the format
+ * does not fit. */
 static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_img, int swap_w,
                             int swap_h, int with_hud, int slowed, unsigned slow_rate) {
     /* The profile HUD needs a window it fits in; a smaller one shows the performance HUD. */
@@ -5442,7 +5488,8 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
             }
         } else {
             const uint64_t queue_started = sr_perf_now_ns();   /* PERF_PACING queue_ms (#4815) */
-            pr = PSTEP_VK(PSTEP_PRESENT, vkQueuePresentKHR(s_queue, &pi));
+            pr = PSTEP_VK(PSTEP_PRESENT, s_queue_present_fn ? s_queue_present_fn(s_queue, &pi)
+                                                            : vkQueuePresentKHR(s_queue, &pi));
             sr_perf_present_queue(queue_started);
         }
 
@@ -6871,6 +6918,8 @@ static void shutdown_on_this_stack(void *unused) {
     s_cpu_device = false;
     s_hdr_nits = s_hdr_on = s_hdr_red_high = s_hdr_failed = 0;
     s_hdr_color_spaces = s_hdr_metadata = 0;
+    s_set_hdr_metadata = NULL;
+    s_hdr_window_display = 0;
     s_hdr_why = NULL;
     s_low_latency = SDL3VK_LOW_LATENCY_OFF;
     s_latency_path = SDL3VK_LATENCY_NONE;

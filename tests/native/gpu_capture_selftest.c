@@ -13,7 +13,9 @@
 #endif
 #include <assert.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* #2151: the same request/capability policy the running presenter uses, with synthetic query
@@ -138,21 +140,25 @@ static void test_hdr_pick(void) {
 
 /* A FIFO display for the skip rule: frames made every `period` ms, one shown at each display
  * vblank, and each known to be shown `path` ms after that vblank (the compositor's own delay). The
- * display stops for `hitch` ms after a second, which leaves frames queued. Returns the mean delay
+ * display stops for `hitch` ms after a second, which leaves frames queued, and each frame is made up
+ * to `jitter` ms early or late, the same way every run. Returns the mean delay
  * from making a frame to its vblank over the last `tail` frames, in ms; *skipped counts skips. */
-static double drain_display(double period, double display, double path, double hitch, bool drain,
-                            int frames, int tail, unsigned *skipped) {
-    enum { QUEUE_MAX = 3 };   /* the images a FIFO swapchain can hold beside the one shown */
-    static double shown_at[8192];
+static double drain_display_jitter(double period, double display, double path, double hitch, double jitter,
+                                   bool drain, int frames, int tail, unsigned *skipped) {
+    enum { DRAIN_FRAMES_MAX = 36000, QUEUE_MAX = 3 };   /* ten minutes; the images a FIFO swapchain can hold beside the one shown */
+    static double shown_at[DRAIN_FRAMES_MAX];
     Sdl3VkQueueDrain d;
     memset(&d, 0, sizeof d);
     int made = 0;
     double last_vblank = 0.0, sum = 0.0;
     int summed = 0;
     *skipped = 0;
-    assert(frames <= 8192);
+    assert(frames <= DRAIN_FRAMES_MAX);
+    uint32_t random = 1u;
     for (int k = 0; k < frames; k++) {
-        const double now = 0.4 + (double)k * period;
+        random = random * 1664525u + 1013904223u;
+        const double now = 0.4 + (double)k * period +
+                           jitter * ((double)(random >> 16) / 32767.5 - 1.0);
         unsigned waiting = 0, queued = 0;
         for (int i = made - 1; i >= 0 && shown_at[i] + path > now; i--) {
             waiting++;
@@ -167,6 +173,39 @@ static double drain_display(double period, double display, double path, double h
         if (k >= frames - tail) { sum += at - now; summed++; }
     }
     return summed ? sum / summed : 0.0;
+}
+
+static double drain_display(double period, double display, double path, double hitch, bool drain,
+                            int frames, int tail, unsigned *skipped) {
+    return drain_display_jitter(period, display, path, hitch, 0.0, drain, frames, tail, skipped);
+}
+
+/* A display a little faster than the game, asked some ms after its vblank (the review of #2299): the
+ * two drift past each other, so the count goes up and down once a beat with nothing queued. Skipping
+ * shortens nothing there, so for ten minutes at most three frames are skipped while that is learned,
+ * whatever the path and the jitter. */
+static void test_queue_drain_drift(void) {
+    const double psp = 1000.0 / 59.94;
+    static const double rates[] = { 59.97, 60.0, 60.05, 60.08, 60.2, 60.5, 61.0 };
+    unsigned skipped = 0;
+    for (size_t r = 0; r < sizeof rates / sizeof rates[0]; r++)
+        for (int path = 0; path <= 30; path++)
+            for (int jitter = 0; jitter <= 1; jitter++) {
+                const double display = 1000.0 / rates[r];
+                (void)drain_display_jitter(psp, display, path, 0.0, jitter, true, 36000, 600, &skipped);
+                if (skipped > 3) {
+                    fprintf(stderr, "low latency: %u frames skipped on a %.2f Hz display that keeps up, "
+                                    "path %d ms, jitter %d ms (want 3 at most)\n", skipped, rates[r], path,
+                            jitter);
+                    abort();
+                }
+            }
+    /* A queue a hitch left is still taken away through the same path and jitter. */
+    for (int path = 0; path <= 30; path += 3) {
+        const double held = drain_display_jitter(psp, psp, path, 60.0, 1.0, false, 7200, 600, &skipped);
+        const double drained = drain_display_jitter(psp, psp, path, 60.0, 1.0, true, 7200, 600, &skipped);
+        assert(held > drained + 0.9 * psp && drained < 1.2 * psp && skipped <= 3);
+    }
 }
 
 static void test_queue_drain(void) {
@@ -208,6 +247,7 @@ int main(void) {
     test_missing_device_features();
     test_latency_path();
     test_queue_drain();
+    test_queue_drain_drift();
     test_hdr_pick();
     /* Settings consumers that need no window: SR_VSYNC picks the swapchain
      * present mode, SR_RESOLUTION_SCALE/SR_GPU_SCALE pick the render scale. */

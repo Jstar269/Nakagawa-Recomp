@@ -2970,8 +2970,10 @@ frame for it.
 - **How.** Each game frame carries a present id (`VK_KHR_present_id`), and before a present the presenter asks, without
   waiting, which ids have been shown (`VK_KHR_present_wait`). A count of waiting frames that never falls below n over
   60 presents, and was at least n in the 60 before, is a standing delay of n frames: one present is then skipped, as a
-  present to a busy display already is. If the count does not fall after a skip, the delay is the compositor's own,
-  and it is left alone until the swapchain is rebuilt (`sdl3vk_queue_drain_step`).
+  present to a busy display already is. Only a queue is shorter right after a skip. If the count is not lower within
+  24 presents, the delay is the compositor's own or the slow drift between a display and a game whose rates differ a
+  little, and a count of that size is left alone until the swapchain is rebuilt. A count that comes back after a skip
+  took it away has to stand for 300 presents before the next, and then for 480 (`sdl3vk_queue_drain_step`).
 - **What it never changes.** The guest's clock, its input sampling, guest memory, captures and the picture drawn. A
   present that may wait for the display (a capture, a deterministic-clock or turbo run) is never skipped. A recording
   repeats the previous picture at a skipped frame, as it does for a busy display.
@@ -2980,9 +2982,11 @@ frame for it.
   and `BOOT_EVENT phase=display_option option=low_latency state=unavailable` makes the part's row say that it has no
   effect here, until a later session reports `state=on`.
 - **Measuring.** `SR_LOW_LATENCY=measure` counts the waiting frames and skips none, in any play mode: the "before"
-  figure. The performance HUD's Queue row and a line at shutdown give the mean.
+  figure. The performance HUD's Queue row and a line at shutdown give the mean. The launcher passes `measure` on to an
+  Enhanced or Ace game, whatever the part is set to; it still starts an Authentic one with `off`.
 - **Limits.** Known by simulation only (`gpu-capture-selftest`): a display at 59 Hz or slower refills the queue as
-  fast as it is drained, so nothing is gained there. The latency on a real display has not been measured. NVIDIA
+  fast as it is drained, so nothing is gained there. On a display a little faster than the game up to three frames are
+  skipped for nothing while the drift is learned, and again after each new swapchain. The latency on a real display has not been measured. NVIDIA
   Reflex (`VK_NV_low_latency2`) and AMD Anti-Lag (`VK_AMD_anti_lag`) are not used: both delay the start of a frame,
   which here is the guest's VBLANK clock.
 - **Tests.** `gpu-capture-selftest` checks the choice over fake extension lists, the skip rule against simulated
@@ -3005,13 +3009,16 @@ from 80 to 500, which acts only in a run whose `SR_ACE` line is on, so an Authen
   8-bit picture before the pass, so they share that white. The launcher is an SDR window of its own, at the brightness
   the system gives SDR windows.
 - **When it runs.** The surface must offer A2B10G10R10 or A2R10G10B10 in `HDR10_ST2084`, through
-  `VK_EXT_swapchain_colorspace` (`sdl3vk_pick_hdr10_pair`), and on Windows HDR must be on for the display. Every new
-  swapchain is judged again. Otherwise, and when the pass or the swapchain cannot be made, the window is SDR as without
+  `VK_EXT_swapchain_colorspace` (`sdl3vk_pick_hdr10_pair`), and on Windows HDR must be on for the display the window is
+  on (`hdr_system_on`). Every new swapchain is judged again. Otherwise, and when the pass or the swapchain cannot be made, the window is SDR as without
   the part, one log line says why, and `BOOT_EVENT phase=display_option option=hdr state=unavailable` makes the part's
   row say that it has no effect here, until a later session reports `state=on`.
 - **What it never changes.** Guest memory, captures and recordings: they are read before the pass, and stay SDR.
-- **Limits.** scRGB swapchains are not used. A system HDR switch flipped while a game runs acts at the next swapchain,
-  such as a window resize. The pass runs once per present at the window's size, and its GPU cost has not been measured.
+- **Limits.** scRGB swapchains are not used. A system HDR switch flipped while a game runs, or a window moved to another
+  display, acts at the next swapchain, such as a window resize. On Windows, SDL knows another display's HDR as it was
+  when that display appeared: if it was switched after that and before the window moved there, the old state counts. SDL
+  also calls HDR off when the display's peak is not above the system's SDR white level, so a dim HDR display with the
+  SDR brightness slider high stays SDR. The pass runs once per present at the window's size, and its GPU cost has not been measured.
   No HDR display has been tried: the evidence is the encoded texels, read back on a software Vulkan device.
 - **Tests.** `gpu-capture-selftest` checks the choice over fake surface lists, and presents a game frame, the UI pass
   and both pause overlays through the production path with a stand-in HDR10 swapchain. It compares the encoded texels

@@ -6962,12 +6962,12 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_next_ui_motion_tab_changes_frame_pacing(self) -> None:
         """Frame pacing keeps its fps_cap values under Enhanced > Motion: E moves from Picture
-        to the Motion tab, Down from the tab is Smooth motion and then Frame pacing, and the
-        select button, Right or Left switches it between PSP timing and no extra cap."""
+        to the Motion tab, Down from the tab is Smooth motion, Low latency and then Frame pacing,
+        and the select button, Right or Left switches it between PSP timing and no extra cap."""
         focus = self.SETTINGS_FOCUS
         to_pacing = (("WAIT_MS=100",) + ("KEY_DOWN",) * 4 +
                      ("KEY_RETURN", "WAIT_MS=120", "KEY_E", "WAIT_MS=100") +
-                     ("KEY_DOWN", "WAIT_MS=50") * 2)
+                     ("KEY_DOWN", "WAIT_MS=50") * 3)
         for name, keys, saved_cap in (("select", ("KEY_RETURN",), 0), ("right", ("KEY_RIGHT",), 0),
                                       ("left twice", ("KEY_LEFT", "WAIT_MS=80", "KEY_LEFT"), -1)):
             with self.subTest(keys=name):
@@ -6975,9 +6975,10 @@ class NativePlayerUiTests(unittest.TestCase):
                     "settings", to_pacing + keys + ("WAIT_MS=120", "KEY_ESCAPE", "WAIT_MS=120"),
                     settings={"fps_cap": -1, "enhanced": {"default": "enhanced"}},
                 )
-                self.assertEqual(self.focus_trail(run)[-5:],
+                self.assertEqual(self.focus_trail(run)[-6:],
                                  [focus["preset"], focus["enhanced_motion"],
-                                  self.enhanced_row_focus(5), focus["pacing"], focus["ace_open"]],
+                                  self.enhanced_row_focus(5), self.enhanced_row_focus(23),
+                                  focus["pacing"], focus["ace_open"]],
                                  "the shoulder key focuses Motion; its rows are under it")
                 settings = run["settings"]
                 assert isinstance(settings, dict)
@@ -7537,6 +7538,27 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIsInstance(untouched["settings_json"], bytes)
         self.assertEqual(same["settings_json"], untouched["settings_json"],
                          "and writes nothing")
+
+    def test_next_ui_enhanced_rows_say_when_a_session_found_no_support(self) -> None:
+        """#2298, #2299: once a session reported that this display or driver cannot do HDR output or
+        Low latency, that part's row on the page says that it has no effect here, and the other
+        part's row keeps its own sentence."""
+        own = {"latency": "Skips a frame when frames wait in line for the display. Needs VSync.",
+               "hdr": "Shows the game on an HDR display with white at this brightness. Colors stay as they are."}
+        for option, part in (("low_latency", "latency"), ("hdr", "hdr")):
+            for state in ("unavailable", "on"):
+                with self.subTest(option=option, state=state):
+                    run = self.next_ui_run(
+                        "settings", self.OPEN_ENHANCED, settings={"enhanced": {"default": "enhanced"}},
+                        env_extra={"NK_UI_TEST_SESSION_EVENT":
+                                   f"BOOT_EVENT phase=display_option option={option} state={state}"})
+                    page = self.enhanced_pages(run)[-1]
+                    other = "hdr" if part == "latency" else "latency"
+                    self.assertEqual(page[f"{other}_sentence"], own[other])
+                    if state == "on":
+                        self.assertEqual(page[f"{part}_sentence"], own[part])
+                    else:
+                        self.assertTrue(page[f"{part}_sentence"].startswith("Has no effect here: "), page)
 
     def test_next_ui_enhanced_options_group_every_part_in_visual_order(self) -> None:
         """Every part is on one of the six tabs, once. ENHANCED_GROUPS is the order as a person

@@ -5184,6 +5184,18 @@ static VkResult lat_test_shown(uint64_t id) {
     return id + s_lat_test_queue <= s_latency_id ? VK_SUCCESS : VK_TIMEOUT;
 }
 
+/* The present id the last present carried, 0 for none. The device has not the extension, so the
+ * present itself goes on without it. */
+static uint64_t s_lat_test_present_id;
+static VkResult lat_test_present(VkQueue queue, const VkPresentInfoKHR *info) {
+    const VkPresentIdKHR *pid = (const VkPresentIdKHR *)info->pNext;
+    s_lat_test_present_id = pid && pid->sType == VK_STRUCTURE_TYPE_PRESENT_ID_KHR &&
+                            pid->swapchainCount == 1 && !pid->pNext ? pid->pPresentIds[0] : 0;
+    VkPresentInfoKHR plain = *info;
+    plain.pNext = NULL;
+    return vkQueuePresentKHR(queue, &plain);
+}
+
 /* Presents until `judged` of them reached the skip rule or one was skipped; returns how many. */
 static int lat_test_presents(const uint32_t *px, int judged) {
     const uint64_t skipped = s_latency_skipped, samples = s_latency_samples;
@@ -5217,6 +5229,7 @@ static int sdl3vk_low_latency_selftest(void) {
     (void)lat_test_presents(px, 3);        /* until two presents are behind the newest */
     memset(&s_latency_drain, 0, sizeof s_latency_drain);
     s_latency_drain.before = 2;            /* as after a first window with the same count */
+    s_latency_drain.stood = 1;
     s_latency_hud_samples = s_latency_hud_waiting = 0;
     int judged = lat_test_presents(px, window - 1);
     const int early = s_latency_skipped != 0;
@@ -5249,11 +5262,16 @@ static int sdl3vk_low_latency_selftest(void) {
     sdl3vk_hud_set_enabled(0);
     /* Measuring skips nothing; a present that may wait, or a swapchain that is not FIFO, does not
      * even ask. */
-    if (lat_test_presents(px, window + 1) != window + 1 || s_latency_skipped != 1) {
+    /* From the state the skip above came from, and through three windows. */
+    memset(&s_latency_drain, 0, sizeof s_latency_drain);
+    s_latency_drain.before = 2;
+    s_latency_drain.stood = 1;
+    if (lat_test_presents(px, 3 * window) != 3 * window || s_latency_skipped != 1) {
         fprintf(stderr, "low latency: measuring skipped a frame\n");
         ok = 0;
     }
     s_low_latency = SDL3VK_LOW_LATENCY_ON;
+    memset(&s_latency_drain, 0, sizeof s_latency_drain);
     s_lat_test_asked = 0;
     sdl3vk_set_present_nowait(0);
     const int waited = sdl3vk_present_rgba(px);
@@ -5296,6 +5314,22 @@ static int sdl3vk_low_latency_selftest(void) {
         fprintf(stderr, "low latency: the present after it did not take the next id\n");
         ok = 0;
     }
+    /* With the device's features on the present carries the id the wait will ask for, and without
+     * them none. */
+    s_queue_present_fn = lat_test_present;
+    for (int on = 1; on >= 0; on--) {
+        s_present_ids = on;
+        s_lat_test_present_id = 99;
+        const int shown = sdl3vk_present_rgba(px);
+        if (shown != 1 || s_lat_test_present_id != (on ? s_latency_id : 0u)) {
+            fprintf(stderr, "low latency: with present ids %s the present returned %d and carried id "
+                            "%llu (want 1, %llu)\n", on ? "on" : "off", shown,
+                    (unsigned long long)s_lat_test_present_id,
+                    (unsigned long long)(on ? s_latency_id : 0u));
+            ok = 0;
+        }
+    }
+    s_queue_present_fn = NULL;
     s_acquire_fn = NULL;
     s_present_shown_fn = NULL;
     s_latency_path = SDL3VK_LATENCY_NONE;
@@ -5361,6 +5395,54 @@ static int hdr_test_texel(const CapBuffer *c, uint32_t x, uint32_t y, const HdrT
     return ok;
 }
 
+/* What the display was last told of the picture's brightness, and how often. */
+static int s_hdr_test_sent, s_hdr_test_sent_nits;
+static VKAPI_ATTR void VKAPI_CALL hdr_test_metadata(VkDevice dev, uint32_t n, const VkSwapchainKHR *swap,
+                                                    const VkHdrMetadataEXT *m) {
+    s_hdr_test_sent++;
+    s_hdr_test_sent_nits = dev == s_dev && n == 1 && swap[0] == s_swap &&
+                           m->maxLuminance == m->maxContentLightLevel &&
+                           m->maxLuminance == m->maxFrameAverageLightLevel ? (int)m->maxLuminance : -1;
+}
+
+/* Windows' answer to "is HDR on here" (hdr_system_on), from SDL's own properties: the window's on the
+ * display it was set for, and after a move the new display's, whichever of the two says HDR. */
+static int hdr_test_system_on(void) {
+    const SDL_PropertiesID window = SDL_GetWindowProperties(s_win);
+    const SDL_DisplayID here = SDL_GetDisplayForWindow(s_win), made_on = s_hdr_window_display;
+    const SDL_PropertiesID display = SDL_GetDisplayProperties(here);
+    const bool window_was = SDL_GetBooleanProperty(window, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false);
+    const bool display_was = SDL_GetBooleanProperty(display, SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN, false);
+    int ok = 1;
+    for (int k = 0; k < 4; k++) {
+        const bool moved = (k & 1) != 0, window_on = (k & 2) != 0;
+        (void)SDL_SetBooleanProperty(window, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, window_on);
+        (void)SDL_SetBooleanProperty(display, SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN, !window_on);
+        s_hdr_window_display = moved ? here + 1u : here;
+        const int on = hdr_system_on();
+        if (on != (moved ? !window_on : window_on)) {
+            fprintf(stderr, "hdr: a window %s with its HDR %s and its display's %s is HDR %d\n",
+                    moved ? "moved here" : "made here", window_on ? "on" : "off",
+                    window_on ? "off" : "on", on);
+            ok = 0;
+        }
+    }
+    /* A change of this display's HDR sets the window's property, which counts here from then on. */
+    SDL_Event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.type = SDL_EVENT_WINDOW_HDR_STATE_CHANGED;
+    ev.window.windowID = SDL_GetWindowID(s_win);
+    s_hdr_window_display = here + 1u;
+    if (!SDL_PushEvent(&ev) || !sdl3vk_poll() || s_hdr_window_display != here) {
+        fprintf(stderr, "hdr: the window's HDR change was not taken as this display's\n");
+        ok = 0;
+    }
+    (void)SDL_SetBooleanProperty(window, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, window_was);
+    (void)SDL_SetBooleanProperty(display, SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN, display_was);
+    s_hdr_window_display = made_on;
+    return ok;
+}
+
 static int sdl3vk_hdr_selftest(void) {
     static uint32_t px[PSP_W * PSP_H];
     static const VkSurfaceFormatKHR abgr[] = {
@@ -5385,6 +5467,9 @@ static int sdl3vk_hdr_selftest(void) {
             const uint8_t *c = k_hdr_test_colours[x * HDR_TEST_COLOURS / PSP_W].rgb;
             px[y * PSP_W + x] = 0xFF000000u | (uint32_t)c[0] << 16 | (uint32_t)c[1] << 8 | c[2];
         }
+    if (!hdr_test_system_on()) ok = 0;
+    const PFN_vkSetHdrMetadataEXT saved_metadata = s_set_hdr_metadata;
+    s_set_hdr_metadata = hdr_test_metadata;
     s_hdr_color_spaces = 1;
     s_test_hdr_stand_in = 1;
     s_test_surface_pairs = abgr;
@@ -5403,7 +5488,13 @@ static int sdl3vk_hdr_selftest(void) {
             (void)SDL_SetWindowSize(s_win, 720, 408);
             (void)SDL_SyncWindow(s_win);
         }
+        s_hdr_test_sent = 0;
         const int made = create_swapchain();
+        if (s_hdr_test_sent != 1 || s_hdr_test_sent_nits != frames[k].nits) {
+            fprintf(stderr, "hdr: case %u: the display was told %d time(s), last %d cd/m2 (want 1, %d)\n",
+                    (unsigned)k, s_hdr_test_sent, s_hdr_test_sent_nits, frames[k].nits);
+            ok = 0;
+        }
         int shown = 0;
         for (int i = 0; made && i < PRESENT_FRAMES + 1; i++) shown += sdl3vk_present_rgba(px) == 1;
         if (!made || shown != PRESENT_FRAMES + 1 || sdl3vk_hdr_state() != SDL3VK_HDR_ON ||
@@ -5481,7 +5572,12 @@ static int sdl3vk_hdr_selftest(void) {
         s_test_surface_pair_n = k == 1 ? 1u : 2u;
         s_test_hdr_stand_in = k == 2 ? 2 : 1;
         const unsigned creates = s_test_swap_creates;
+        s_hdr_test_sent = 0;
         const int made = create_swapchain();
+        if (s_hdr_test_sent) {
+            fprintf(stderr, "hdr: %s: the display was sent HDR metadata\n", without[k]);
+            ok = 0;
+        }
         const unsigned asked = s_test_swap_creates - creates;
         if (!made || sdl3vk_renderer_terminal() || sdl3vk_hdr_state() != SDL3VK_HDR_UNAVAILABLE ||
             s_swap_fmt != VK_FORMAT_B8G8R8A8_UNORM || asked != (k == 2 ? 2u : 1u) ||
@@ -5494,6 +5590,7 @@ static int sdl3vk_hdr_selftest(void) {
     }
 
     /* Off again: the surface's own swapchain. */
+    s_set_hdr_metadata = saved_metadata;
     s_test_surface_pairs = NULL;
     s_test_surface_pair_n = 0;
     s_test_hdr_stand_in = 0;

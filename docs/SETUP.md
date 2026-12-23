@@ -1774,7 +1774,9 @@ and changes nothing the game sees. Without them the log and the setting's row sa
 default.
 
 To see what it does on your own display, play the same scene once with `SR_LOW_LATENCY=measure`, which only counts, and
-once with `on`. The performance HUD (F3) shows the mean number of queued frames in its Queue row, and the log ends with
+once with `on`. From the player, set the variable to `measure` before you start the player, and play the game in
+Enhanced or Ace: it then only counts, with **Low latency** on or off. For the second run, start the player without the
+variable and turn **Low latency** on. The performance HUD (F3) shows the mean number of queued frames in its Queue row, and the log ends with
 `sdl3vk: low latency: <mean> frame(s) queued on average over <n> present(s), <n> skipped`. One queued frame is about
 17 ms ([contract](ENHANCEMENT_CONTRACT.md#1025-low-latency)).
 

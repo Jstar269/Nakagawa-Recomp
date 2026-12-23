@@ -86,15 +86,20 @@ Sdl3VkLatencyPath sdl3vk_latency_path(void);
 
 /* Decides which presents to skip (pure). `waiting` is how many earlier presents have not reached
  * the screen. A count that never falls below n for a whole window of presents is n frames of
- * standing delay, unless it is how long the compositor takes: a skip tells the two apart, because
- * only a queue is shorter after it. A count a skip did not lower becomes `floor` and is left alone
- * for as long as the swapchain lives. */
+ * standing delay, unless it is how long the compositor takes, or where in its period the display is
+ * asked, which drifts when the two rates differ a little. A skip tells them apart: only a queue is
+ * shorter right after it. A count a skip did not lower at once becomes `floor` and is left alone for
+ * as long as the swapchain lives. */
 #define SDL3VK_QUEUE_WINDOW 60u   /* presents judged together, about a second */
 #define SDL3VK_QUEUE_SETTLE 8u    /* presents ignored after a skip, whose own gap lowers the count */
+#define SDL3VK_QUEUE_CHECK 16u    /* presents after those that say whether the skip lowered it */
 typedef struct Sdl3VkQueueDrain {
     unsigned settle, seen;   /* presents still ignored; presents judged in this window */
     unsigned low, before;    /* the lowest count in this window, and in the one before it */
+    unsigned stood;          /* windows in a row the count has stood above the floor without rising */
+    unsigned last, again;    /* the count the last skip lowered; 1: it had been lowered from there before */
     unsigned floor, tried;   /* the display path's own count; the count the last skip was made at */
+    unsigned sum, tried_sum; /* the counts of this window added up, and of the one that decided the skip */
     unsigned due;            /* a skip is decided and waits for a present at that count */
 } Sdl3VkQueueDrain;
 /* 1 when this present is to be skipped. Start with a zeroed state for each swapchain. */

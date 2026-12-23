@@ -1201,6 +1201,30 @@ static void test_no_iso_child_environment(const char *test_executable,
     assert(strstr(observed, "SR_LAUNCHER_DISPLAY_BOUNDS=\n") != NULL);
     assert(strstr(observed, "7,7,7,7") == NULL);
     assert(strstr(observed, "SR_CODE_CAPTURE=user-named-capture-folder\n") != NULL);
+    /* The launcher's own SR_LOW_LATENCY=measure reaches an enhanced session, with the part on or
+       off (docs/SETUP.md's before figure), and never an authentic one. Any other inherited value
+       does not turn the part on. */
+    {
+        char ace_line[sizeof(session.config.ace_spec)], package[sizeof(session.enhancement_package_id)];
+        memcpy(ace_line, session.config.ace_spec, sizeof(ace_line));
+        memcpy(package, session.enhancement_package_id, sizeof(package));
+        set_environment_value("SR_LOW_LATENCY", "measure");
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_LOW_LATENCY=measure\n") != NULL);
+        session.config.low_latency = false;
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_LOW_LATENCY=measure\n") != NULL);
+        snprintf(session.config.ace_spec, sizeof(session.config.ace_spec), "off");
+        session.enhancement_package_id[0] = '\0';
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_LOW_LATENCY=off\n") != NULL);
+        memcpy(session.config.ace_spec, ace_line, sizeof(ace_line));
+        memcpy(session.enhancement_package_id, package, sizeof(package));
+        set_environment_value("SR_LOW_LATENCY", "on");
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_LOW_LATENCY=off\n") != NULL);
+        session.config.low_latency = true;
+    }
     restore_environment_value("SR_CODE_CAPTURE", old_code_capture, had_code_capture);
     free(old_code_capture);
     session.enhancement_package_id[0] = '\0';

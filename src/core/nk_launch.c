@@ -2819,12 +2819,16 @@ static NkResult launch_start_child(NkLaunchSession *session) {
            whatever the environment says, and an enhanced or Ace Mode session keeps the
            inherited value. */
         if (authentic) envp[env_count++] = "SR_MOVIE_UPSCALE=off";
-        /* HDR output (#2298) and low latency (#2299) are Enhanced parts too: the same rule. */
+        /* HDR output (#2298) and low latency (#2299) are Enhanced parts too: the same rule. One
+           inherited value is kept, with the part on or off: SR_LOW_LATENCY=measure, which has no
+           setting and only counts the queued frames (docs/SETUP.md). */
         if (authentic || session->config.hdr_nits <= 0) snprintf(env_hdr, sizeof(env_hdr), "SR_HDR=off");
         else snprintf(env_hdr, sizeof(env_hdr), "SR_HDR=%d", session->config.hdr_nits);
         envp[env_count++] = env_hdr;
-        envp[env_count++] = !authentic && session->config.low_latency ? "SR_LOW_LATENCY=on"
-                                                                     : "SR_LOW_LATENCY=off";
+        const char *latency = getenv("SR_LOW_LATENCY");
+        if (authentic) envp[env_count++] = "SR_LOW_LATENCY=off";
+        else if (latency && strcmp(latency, "measure") == 0) envp[env_count++] = "SR_LOW_LATENCY=measure";
+        else envp[env_count++] = session->config.low_latency ? "SR_LOW_LATENCY=on" : "SR_LOW_LATENCY=off";
     }
     envp[env_count++] = env_vsync;
     envp[env_count++] = env_fs;
