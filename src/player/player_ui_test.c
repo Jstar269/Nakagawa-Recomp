@@ -217,6 +217,8 @@ static SDL_ThreadID s_ui_test_main_thread;
    (a disc check held for it waits on that). */
 static char s_ui_test_arrival_disc[MAX_DISC_ID_LEN];
 static SDL_AtomicInt s_ui_test_enhancement_arrived;
+/* Frames ended while a game starts (player_ui_test_slow_start). */
+static SDL_AtomicInt s_ui_test_start_frames;
 
 /* CLIPBOARD_HEX=<bytes in hex>: what the launcher's paste reads (#4542) in place of the
    system clipboard, so a run never reads or changes the clipboard of the person running
@@ -1025,7 +1027,7 @@ static uint64_t player_ui_test_frame_hash(SDL_Renderer *renderer) {
 
 void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
                                         SDL_Renderer *renderer, bool running,
-                                        uint64_t render_elapsed_ns,
+                                        uint64_t started_ns, uint64_t render_elapsed_ns,
                                         uint64_t validation_calls,
                                         const char *invalid_disc_message,
                                         unsigned script_step) {
@@ -1181,7 +1183,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            "backdrop=%d backdrop_shown=%d disc_check=%d drop_pending=%zu drop_notice=%s "
            "music=%s game_music=%s inspect_layout=%d script_step=%u presented=%d font_bytes=%zu "
            "online_play_consented=%d cover_art=%d cheats=%d achievements=%d "
-           "news=%d news_count=%zu no_start_note=%d\n",
+           "news=%d news_count=%zu no_start_note=%d started_ms=%llu\n",
            frame_number, (unsigned long long)SDL_GetTicks(),
            player_ui_test_view_name(app->active_view),
            app->selected_game_index,
@@ -1282,7 +1284,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            app->settings.download_cover_art ? 1 : 0, app->settings.cheats ? 1 : 0,
            app->settings.achievements_enabled ? 1 : 0, app->settings.online_news ? 1 : 0,
            app->news_feed.count,
-           no_start_note ? 1 : 0);
+           no_start_note ? 1 : 0, (unsigned long long)(started_ns / 1000000u));
 
     /* RetroAchievements (#1316): its status line each time it changes, in hex so every byte
        reads back exactly. A UI regression run refuses the feature's actions unless
@@ -1969,7 +1971,7 @@ void player_ui_test_end_first_frame(PlayerUiTest *t, const PlayerApp *app,
         validations = validations >= t->first_frame_validation_count
             ? validations - t->first_frame_validation_count : validations;
         player_ui_test_report_frame(
-            0, app, renderer, true,
+            0, app, renderer, true, t->first_frame_started_ns,
             SDL_GetTicksNS() - t->first_frame_started_ns, validations,
             invalid_disc_message, t->script_step);
     }
@@ -2719,7 +2721,32 @@ static void player_ui_test_report_list_order(const PlayerApp *app) {
     printf("\n");
 }
 
+/* NK_UI_TEST_CLOCK_STEP_MS=<n>: the launcher's own clock moves n ms with each frame instead of
+   with the computer's time, so keys that arrive one a frame are always n ms apart. */
+static void player_ui_test_step_clock(const PlayerUiTest *t) {
+    const char *text = t->mode ? getenv("NK_UI_TEST_CLOCK_STEP_MS") : NULL;
+    uint64_t step_ms = 0;
+    if (text && g_ui_test_next_ui && player_ui_test_parse_positive_u64(text, &step_ms)) {
+        /* The launcher's own object; only this file sees it as const. */
+        player_ui_nk_hold_clock((PlayerUiNk *)g_ui_test_next_ui,
+                                (double)((uint64_t)t->frame + 1u) * (double)step_ms / 1000.0);
+    }
+}
+
+/* NK_UI_TEST_HOLD_PACKAGE_RETRY=1: a package check that could not start is not tried again by the
+   launcher itself (it does so after 5 s), so only the player's own retry starts another. */
+static void player_ui_test_hold_package_retry(const PlayerUiTest *t, PlayerApp *app) {
+    const char *hold = t->mode ? getenv("NK_UI_TEST_HOLD_PACKAGE_RETRY") : NULL;
+    if (!hold || strcmp(hold, "1") != 0) return;
+    for (int i = 0; i < MAX_LIBRARY_GAMES; i++) {
+        if (app->runtime_package_worker_failures[i].valid)
+            app->runtime_package_worker_failures[i].retry_after_ms = UINT64_MAX;
+    }
+}
+
 void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window, PlayerApp *app) {
+    player_ui_test_step_clock(t);
+    player_ui_test_hold_package_retry(t, app);
     /* The initial draw has already populated the library grid before the scripted frames. */
     if (t->mode && t->frame == 0 && app->active_view == VIEW_LIBRARY) {
         const char *tools = getenv("NK_UI_TEST_TOOLS");
@@ -2883,12 +2910,13 @@ void player_ui_test_end_frame(PlayerUiTest *t, const PlayerApp *app, SDL_Rendere
         player_ui_test_report_queue_text(app);
         player_ui_test_report_leave_text();
         t->frame++;
+        if (app->launch_pending) SDL_AddAtomicInt(&s_ui_test_start_frames, 1);
         player_ui_test_report_list_order(app);
         uint64_t validations = player_app_ui_test_validation_calls();
         validations = validations >= t->frame_validation_count
             ? validations - t->frame_validation_count : validations;
         player_ui_test_report_frame(t->frame, app, renderer,
-                                   running && !app->should_quit,
+                                   running && !app->should_quit, t->frame_started_ns,
                                    SDL_GetTicksNS() - t->frame_started_ns,
                                    validations, invalid_disc_message, t->script_step);
         if (!running || app->should_quit) {
@@ -3195,8 +3223,33 @@ const char *player_ui_test_slow_start_text(void) {
     return getenv("NK_UI_TEST_SLOW_START_MS");
 }
 
+/* NK_UI_TEST_SLOW_START_FRAMES=<n>: the delay is cut into n parts, and each part ends only once
+   the launcher has drawn a frame since it began. A launcher that stops drawing during the start
+   is then found by that, not by how long a frame took. */
 void player_ui_test_slow_start(const PlayerUiTestLaunch *launch) {
-    if (launch->slow_start_ms > 0u) SDL_Delay(launch->slow_start_ms);
+    const char *text = getenv("NK_UI_TEST_SLOW_START_FRAMES");
+    uint64_t parts = 0;
+    if (launch->slow_start_ms == 0u) return;
+    if (!text || !player_ui_test_parse_positive_u64(text, &parts)) {
+        SDL_Delay(launch->slow_start_ms);
+        return;
+    }
+    for (uint64_t part = 1; part <= parts; ++part) {
+        const int seen = SDL_GetAtomicInt(&s_ui_test_start_frames);
+        const Uint64 give_up = SDL_GetTicks() + 30000u;
+        SDL_Delay((Uint32)(launch->slow_start_ms / parts));
+        while (SDL_GetAtomicInt(&s_ui_test_start_frames) == seen) {
+            if (SDL_GetTicks() >= give_up) {
+                printf("[PLAYER_UI_TEST] slow_start result=FAIL no frame in part %llu of %llu\n",
+                       (unsigned long long)part, (unsigned long long)parts);
+                fflush(stdout);
+                return;
+            }
+            SDL_Delay(5);
+        }
+    }
+    printf("[PLAYER_UI_TEST] slow_start result=PASS parts=%llu\n", (unsigned long long)parts);
+    fflush(stdout);
 }
 
 void player_ui_test_report_held_action_dropped(const PlayerApp *app, const char *disc_id) {

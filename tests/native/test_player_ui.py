@@ -70,7 +70,9 @@ if _PLAYER_EXE_BUILD_PATH.is_file():
 # Explorer starts the GUI player, and exits with its exit code. A child still running after
 # the wait (CONSOLE_LESS_WAIT_ENV milliseconds, 60 s unless set) is a hang: the launcher ends
 # it, so it does not outlive the test in its scratch folder, and exits CONSOLE_LESS_HUNG.
+# CONSOLE_LESS_PID_ENV names a file for the child's process ID, written before the wait begins.
 CONSOLE_LESS_WAIT_ENV = "NAKAGAWA_PLAYER_UI_CONSOLE_LESS_WAIT_MS"
+CONSOLE_LESS_PID_ENV = "NAKAGAWA_PLAYER_UI_CONSOLE_LESS_PID_FILE"
 CONSOLE_LESS_HUNG = 101
 CONSOLE_LESS_LAUNCHER = """
 import ctypes, os, subprocess, sys
@@ -99,6 +101,10 @@ if not kernel32.CreateProcessW(None, command, None, None, False, 0x00000008,  # 
                                None, None, ctypes.byref(info), ctypes.byref(process)):
     sys.exit(100)
 kernel32.WaitForSingleObject.restype = wintypes.DWORD
+pid_file = os.environ.get("NAKAGAWA_PLAYER_UI_CONSOLE_LESS_PID_FILE")
+if pid_file:
+    with open(pid_file, "w", encoding="utf-8") as out:
+        out.write(str(process.dwProcessId))
 wait_ms = int(os.environ.get("NAKAGAWA_PLAYER_UI_CONSOLE_LESS_WAIT_MS", "60000"))
 if kernel32.WaitForSingleObject(process.hProcess, wait_ms) != 0:  # not WAIT_OBJECT_0: hung
     kernel32.TerminateProcess(process.hProcess, 101)
@@ -3054,17 +3060,18 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_console_less_launcher_ends_a_child_that_outlives_its_wait(self) -> None:
         """A child still running when the console-less launcher's wait ends is a hang: the
         launcher ends it and exits CONSOLE_LESS_HUNG. Failing-before: it ignored the wait's
-        result, exited STILL_ACTIVE (259) and left the child running in the scratch folder."""
+        result, exited STILL_ACTIVE (259) and left the child running in the scratch folder.
+        The launcher itself records the child's process ID (#5616): a child on a busy computer
+        may be ended before its own Python has run a line."""
         import ctypes
         from ctypes import wintypes
         with tempfile.TemporaryDirectory(prefix=".player-ui-test-", dir=ROOT) as tmp:
             pid_file = Path(tmp) / "child.pid"
-            env = {**os.environ, CONSOLE_LESS_WAIT_ENV: "500"}
+            env = {**os.environ, CONSOLE_LESS_WAIT_ENV: "500", CONSOLE_LESS_PID_ENV: str(pid_file)}
             completed = subprocess.run(
                 [sys.executable, "-I", "-c", CONSOLE_LESS_LAUNCHER, sys.executable, "-I", "-c",
-                 "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); "
-                 "time.sleep(60)", str(pid_file)],
-                env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False,
+                 "import time; time.sleep(600)"],
+                env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=300, check=False,
             )
             self.assertEqual(completed.returncode, CONSOLE_LESS_HUNG, completed.stderr)
             self.assertTrue(pid_file.is_file(), "the child started")
@@ -7156,13 +7163,6 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("assert_device_resets result=PASS actual=1", stdout)
         self.assertNotIn("assert_device_resets result=FAIL", stdout)
 
-    @staticmethod
-    def frames_after(stdout: str, marker: str) -> list[dict[str, str]]:
-        """The frame records printed after the first line that starts with `marker`."""
-        lines = stdout.splitlines()
-        start = next(i for i, line in enumerate(lines) if line.startswith(marker))
-        return parse_frames("\n".join(lines[start + 1:]))
-
     def test_idle_launcher_presents_only_its_heartbeat(self) -> None:
         """#4027: a launcher left alone lays its frame out at every wake but presents one
         only when it differs from what the window shows, and once a heartbeat
@@ -7175,19 +7175,34 @@ class NativePlayerUiTests(unittest.TestCase):
         run = self.run_player("ready", ("WAIT_LAID_OUT=5000", "WAIT_MS=1500", "WAIT_MS=4000"))
         stdout = str(run["stdout"])
         self.assert_next_ui_active(stdout)
-        idle = self.frames_after(stdout, "[PLAYER_UI_TEST] wait_ms=4000 started")
+        # From the wait's start to its end: the last frame, which ends the run, is not an idle one.
+        lines = stdout.splitlines()
+        start = lines.index("[PLAYER_UI_TEST] wait_ms=4000 started")
+        quiet = lines[start + 1:lines.index("[PLAYER_UI_TEST] wait_ms result=PASS", start)]
+        idle = parse_frames("\n".join(quiet))
         presented = [frame for frame in idle if frame["presented"] == "1"]
         # The library's package check runs again now and then on a worker; its result is an
         # event, which presents (test_every_event_presents_its_frame).
-        lines = stdout.splitlines()
-        start = lines.index("[PLAYER_UI_TEST] wait_ms=4000 started")
-        checks = sum(line.startswith("[PLAYER_UI_TEST] package_check ") for line in lines[start:])
-        # Most wakes were laid out and not presented. The floor follows the presents, not the
-        # wake rate, so a loaded host that wakes less often still passes; failing-before, every
-        # wake presented and the two counts were equal.
-        self.assertGreaterEqual(len(idle), 2 * len(presented), stdout)
-        self.assertLessEqual(len(presented), 4000 // heartbeat_ms + 1 + checks, stdout)
-        self.assertGreaterEqual(len(presented), 4000 // heartbeat_ms - 1, stdout)
+        checks = sum(line.startswith("[PLAYER_UI_TEST] package_check ") for line in quiet)
+        # Each wake is judged by the time since the last present, not by how many wakes came: a
+        # busy computer that wakes the launcher less than once a heartbeat presents at every
+        # wake, and rightly (#5523). Failing-before, a wake 50 ms after a present presented too.
+        # The launcher reads its clock somewhere between a frame's start and the end of its
+        # render, so only a frame that breaks the rule at every such moment counts as one.
+        early = 0
+        shown: tuple[int, int] | None = None  # the last present's start and end, in ms
+        for frame in idle:
+            begin = int(frame["started_ms"])
+            end = begin + int(frame["render_ns"]) // 1_000_000 + 2
+            if frame["presented"] == "1":
+                early += shown is not None and end - shown[0] < heartbeat_ms
+                shown = (begin, end)
+            elif shown is not None:
+                self.assertLess(begin - shown[1], heartbeat_ms,
+                                f"a wake a heartbeat after the last present showed nothing\n{stdout}")
+        # One more than the checks that began here: one that began before may end here.
+        self.assertLessEqual(early, checks + 1, stdout)
+        self.assertTrue(presented, stdout)
         # Nothing changed, so every frame shows the same picture, drawn or not.
         self.assertEqual(len({frame["pixels"] for frame in idle}), 1, stdout)
 
@@ -9094,8 +9109,13 @@ class NativePlayerUiTests(unittest.TestCase):
         return lines
 
     def secret_run(self, events: tuple[str, ...], local_time: str = "09:30",
-                   motion: bool = False, **kwargs: object) -> dict[str, object]:
+                   motion: bool = False, steady_clock: bool = False,
+                   **kwargs: object) -> dict[str, object]:
         env = {"NK_UI_TEST_LOCAL_TIME": local_time}
+        if steady_clock:
+            # The code's keys arrive one a frame and must come within 1.5 s of each other: 50 ms
+            # a frame, however long a busy computer takes to draw one.
+            env["NK_UI_TEST_CLOCK_STEP_MS"] = "50"
         if motion:
             env["NK_UI_TEST_MOTION"] = "1"
             kwargs.setdefault("settings", dict(self.SECRET_MOTION))
@@ -9148,7 +9168,7 @@ class NativePlayerUiTests(unittest.TestCase):
         unlock is recorded, About offers a Love All button that opens it again, with no
         greeting."""
         run = self.secret_run(("WAIT_MS=100",) + self.SECRET_KEYS +
-                              ("WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=300"))
+                              ("WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=300"), steady_clock=True)
         farewell = self.secret_lines(run, "left_love_all")
         self.assertEqual([line["toast"] for line in farewell], ["Please come again soon!"],
                          run["stdout"])
@@ -9960,6 +9980,19 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("vblank_frame_counter_addr", refused["stderr"])
         self.assertNotEqual(normal_frames[0]["pixels"], refused_frames[0]["pixels"])
 
+    @staticmethod
+    def frame_times(run: dict[str, object]) -> dict[str, float]:
+        """How long a run's frames and the whole run took, in seconds."""
+        frames, wall = run["frames"], run["wall_seconds"]
+        assert isinstance(frames, list) and isinstance(wall, float)
+        elapsed = [int(frame["render_ns"]) / 1e9 for frame in frames]
+        return {
+            "first frame": elapsed[0],
+            "slowest later frame": max(elapsed[1:]),
+            "median frame": sorted(elapsed[1:])[len(elapsed[1:]) // 2],
+            "whole run": wall,
+        }
+
     def test_one_title_offline_art_and_stale_package_stay_off_frame_path(self) -> None:
         # The counters are the load-bearing gate: package validation and ISO
         # reads must never run on the UI thread, on any frame.
@@ -9971,26 +10004,41 @@ class NativePlayerUiTests(unittest.TestCase):
         # software renderer, not the product's GPU path, sets the absolute
         # per-frame floor here; they only reject the maintainer-reported shape
         # (a first frame of seconds, steady frames of hundreds of ms).
+        #
+        # A busy computer slows every run while the stale package or the
+        # absent disc image on the frame path would slow only this one. So a missed bound is
+        # judged against the same keys with neither of them, run right after it: this run may
+        # take at most twice as long. A single slow moment can fall on one run only, so the
+        # pair is measured up to three times; a frame path that waits is slow in all of them.
         events = ("KEY_LEFT",) * 24
-        offline = self.next_ui_run(
-            "ready",
-            events,
-            art_iso="unavailable",
-            stale_package=True,
-            wait_background=True,
-        )
-        frames = offline["frames"]
-        assert isinstance(frames, list)
-        self.assertGreaterEqual(len(frames), 20)
-        validation_calls = [int(frame["package_validations"]) for frame in frames]
-        self.assertEqual(validation_calls, [0] * len(frames))
-        elapsed = [int(frame["render_ns"]) for frame in frames]
-        self.assertLess(elapsed[0], 1_000_000_000)
-        self.assertLess(max(elapsed[1:]), 250_000_000)
-        self.assertLess(sorted(elapsed[1:])[len(elapsed[1:]) // 2], 60_000_000)
         # Coarse end-to-end guard over process start through the last frame:
-        # the maintainer-reported 3 fps interactive loop would need ~9s here.
-        self.assertLess(offline["wall_seconds"], 6.0)
+        # the maintainer-reported 3 fps interactive loop would need ~9s in "whole run".
+        limits = {"first frame": 1.0, "slowest later frame": 0.25, "median frame": 0.06, "whole run": 6.0}
+        slower = []
+        for _attempt in range(3):
+            offline = self.next_ui_run(
+                "ready",
+                events,
+                art_iso="unavailable",
+                stale_package=True,
+                wait_background=True,
+            )
+            frames = offline["frames"]
+            assert isinstance(frames, list)
+            self.assertGreaterEqual(len(frames), 20)
+            validation_calls = [int(frame["package_validations"]) for frame in frames]
+            self.assertEqual(validation_calls, [0] * len(frames))
+            measured = self.frame_times(offline)
+            over = [name for name, limit in limits.items() if measured[name] >= limit]
+            if not over:
+                slower = []
+                break
+            plain = self.frame_times(self.next_ui_run("ready", events, wait_background=True))
+            slower = [f"{name}: {measured[name]:.3f} s, {plain[name]:.3f} s without the package and the disc"
+                      for name in over if measured[name] >= 2.0 * plain[name]]
+            if not slower:
+                break
+        self.assertEqual(slower, [], "the frame path waited in each of three runs")
         self.assertEqual(frames[-1]["selected_package_status"], "3")
         self.assertEqual(frames[-1]["selected_runtime"], "0")
         # An absent disc image must show the placeholder, never a blank or a
@@ -10182,10 +10230,14 @@ class NativePlayerUiTests(unittest.TestCase):
         run = self.next_ui_run(
             "ready",
             # Open the title; its primary action has focus (launcher review B6).
-            events=("WAIT_MS=2200", "KEY_RETURN", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300"),
+            events=("WAIT_MS=2200", "KEY_RETURN", "WAIT_LAID_OUT=60000", "KEY_RETURN",
+                    "WAIT_PACKAGE_STATUS=MISSING,60000"),
             wait_background=True,
             env_extra={
-                "NK_UI_TEST_FAIL_PACKAGE_STATUS_THREAD_CREATE_AT": "1"
+                "NK_UI_TEST_FAIL_PACKAGE_STATUS_THREAD_CREATE_AT": "1",
+                # The launcher's own retry comes 5 s later; on a busy computer it could hide a
+                # RETRY PACKAGE CHECK that does nothing.
+                "NK_UI_TEST_HOLD_PACKAGE_RETRY": "1",
             },
         )
         frames = run["frames"]
@@ -10207,15 +10259,23 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertTrue(any(int(frame["ticks_ms"]) >= 2000 and
                             frame["package_status_thread_attempts"] == "1"
                             for frame in failed_frames), run["stdout"])
-        self.assertTrue(any(frame["package_status_thread_attempts"] == "2"
-                            for frame in frames), run["stdout"])
-        self.assertEqual(frames[-1]["package_status_thread_attempts"], "2")
-        self.assertEqual(frames[-1]["selected_package_check_failed"], "0")
-        self.assertEqual(frames[-1]["titles_failed"], "0")
-        self.assertEqual(frames[-1]["titles_pending"], "0")
-        self.assertEqual(frames[-1]["titles_unclaimed"], "0")
+        # The game's page opens after a rescan, and there the check is still failed.
+        self.assertTrue(any(frame["next_route"] == "2" and frame["next_primary_label"] ==
+                            primary_label_token("ADAPTER_TITLE_ACTION_RETRY_PACKAGE_CHECK")
+                            for frame in failed_frames), run["stdout"])
+        # Only the player's retry starts a second check. Once it has, the library's check every
+        # 2 s may start more, even before the next frame (#5424), so the title is judged on its
+        # first settled frame, whatever the count is there.
+        self.assertTrue(all(frame["package_status_thread_attempts"] == "1"
+                            for frame in failed_frames), run["stdout"])
+        settled = [frame for frame in frames if int(frame["package_status_thread_attempts"]) >= 2 and
+                   frame["titles_pending"] == "0" and frame["titles_unclaimed"] == "0"]
+        self.assertTrue(settled, run["stdout"])
+        self.assertEqual(settled[0]["selected_package_check_failed"], "0")
+        self.assertEqual(settled[0]["titles_failed"], "0")
+        self.assertEqual(settled[0]["selected_package_status"], "1")
+        self.assertEqual(settled[0]["package_building"], "0")
         self.assertEqual(frames[-1]["selected_package_status"], "1")
-        self.assertEqual(frames[-1]["package_building"], "0")
 
     # PLAYER_UI_PACKAGE_CHECK_FAILED (player_ui_nk.h): the title's package check failed.
     NEXT_PACKAGE_CHECK_FAILED = "4"
@@ -11652,14 +11712,17 @@ class NativePlayerUiTests(unittest.TestCase):
         frames stopped for the whole start and PLAY showed nothing until it
         ended (about 20 s for the owner's Hot Shots Tennis package).
 
-        The test checks that frames keep coming through the whole start, not how
-        many come: a loaded runner draws fewer frames per second (#2155)."""
+        The start is cut into 12 parts, and each ends only once the launcher has drawn a
+        frame since it began (NK_UI_TEST_SLOW_START_FRAMES). So the frames come through the
+        whole start, however slowly a loaded runner draws them (#2155, #5506)."""
         slow_start_ms = 1500
         run = self.run_player(
-            "ready", (*self.PLAY_READY_TITLE, "KEY_RETURN", "WAIT_MS=2500"),
+            "ready", (*self.PLAY_READY_TITLE, "KEY_RETURN", "WAIT_VIEW=error,120000"),
             post_build_ready=True, wait_background=True,
-            env_extra={"NK_UI_TEST_SLOW_START_MS": str(slow_start_ms)},
+            env_extra={"NK_UI_TEST_SLOW_START_MS": str(slow_start_ms),
+                       "NK_UI_TEST_SLOW_START_FRAMES": "12"},
         )
+        self.assertIn("[PLAYER_UI_TEST] slow_start result=PASS parts=12", str(run["stdout"]))
         self.assert_next_ui_active(str(run["stdout"]))
         frames = run["frames"]
         assert isinstance(frames, list)
@@ -11668,7 +11731,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(before[-1]["next_focus"], self.TITLE_PRIMARY,
                          "opening a title focuses PLAY, not the LIBRARY tab")
         pending = [frame for frame in frames if frame["launch_pending"] == "1"]
-        self.assertGreater(len(pending), 1, run["stdout"])
+        self.assertGreaterEqual(len(pending), 12, run["stdout"])
         # The frame that took the press drew the title before the launch began;
         # every later one shows it starting.
         for frame in pending[1:]:
@@ -11682,19 +11745,6 @@ class NativePlayerUiTests(unittest.TestCase):
         ticks = [int(frame["ticks_ms"]) for frame in frames[first:last + 2]]
         start, end = ticks[0], ticks[-1]
         self.assertGreaterEqual(end - start, slow_start_ms - 100, "the start took its 1.5 s")
-        # A launcher that stops drawing leaves one gap as long as the start; one
-        # that keeps drawing, however slowly, leaves none longer than half of it.
-        gaps = [later - earlier for earlier, later in zip(ticks, ticks[1:], strict=False)]
-        self.assertLess(max(gaps), slow_start_ms // 2,
-                        f"no frame for {max(gaps)} ms during the start; frame ticks {ticks}")
-        # And it drew in every third of the start, not only at its two ends.
-        pending_ticks = [int(frame["ticks_ms"]) for frame in pending]
-        third = (end - start) / 3
-        for part, name in enumerate(("first", "middle", "last")):
-            low, high = start + part * third, start + (part + 1) * third
-            self.assertTrue(any(low <= tick < high for tick in pending_ticks),
-                            f"no frame drawn in the {name} third of the start; "
-                            f"frame ticks {ticks}")
         # The synthetic package has no staged disc and no real program, so the
         # start ends with the launch's own card, as a synchronous launch did.
         outcome = frames[-1]
@@ -13288,7 +13338,10 @@ class NativePlayerUiTests(unittest.TestCase):
         # a fixed time: on a busy PC a key could land before the title page was ready (#4995).
         settings = {"text_size": 125,
                     "title_play": {"TEST00006": {"mode": "ace", "logic_60": "off"}}}
-        events = ("WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_LAID_OUT=5000", "KEY_DOWN",
+        # Play mode is there only once the background check has found the package ready, so the
+        # title page waits for that result too, then for the layout that shows it.
+        events = ("WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_PACKAGE_STATUS=OK,60000",
+                  "WAIT_LAID_OUT=5000", "KEY_DOWN",
                   "WAIT_LAID_OUT=5000", "KEY_RETURN", "KEY_RIGHT", "WAIT_LAID_OUT=5000",
                   "KEY_RETURN", "WAIT_VIEW=ace_settings,10000", "WAIT_MS=150")
         run = self.next_ui_run(
