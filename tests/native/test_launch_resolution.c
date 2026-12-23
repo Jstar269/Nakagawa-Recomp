@@ -6183,6 +6183,65 @@ static void memstick_changed_mark(const char *saves, const NkMemstickPaths *path
     free(found);
 }
 
+/* #5572: the move stopped between the stick's rename and its record, and an older Nakagawa saved
+   before the next start. That start finishes the move, the stick keeps the moved save, and the
+   later one is found for Bring In. A stick that differs from the plan is still refused. */
+static void test_memstick_stopped_promotion_with_a_later_save(const char *base) {
+    puts("[LAUNCH_TEST] A move stopped after the rename finishes, with a later save in the old folder");
+    const uint32_t saved = 1764000000u, promoted = 1765000000u, later = 1765800000u;
+    const char *slot = "TEST02151";
+    char saves[NK_MAX_PATH], old_file[NK_MAX_PATH], path[NK_MAX_PATH], error[512];
+    char occupied[NK_MAX_PATH], marker[NK_MAX_PATH], stick_file[NK_MAX_PATH], aside[NK_MAX_PATH];
+    memstick_fixture_path(saves, base, "memstick-stopped-promotion");
+    memstick_fixture_path(path, saves, "TEST02151/PSP/SAVEDATA/ALPHA00001");
+    assert(nk_platform_mkdir_p(path));
+    memstick_fixture_path(old_file, path, "DATA.BIN");
+    memstick_write_aged_file(old_file, "moved save", saved);
+    NkMemstickPaths paths;
+    assert(nk_memstick_layout_paths(saves, &paths));
+    memstick_fixture_path(occupied, paths.migration, "TEST02151.json");
+    memstick_fixture_path(marker, paths.migration, "psp-savedata/promotion.json");
+    memstick_fixture_path(stick_file, paths.stick, "PSP/SAVEDATA/ALPHA00001/DATA.BIN");
+    memstick_fixture_path(aside, saves, "fixture-prior-record");
+
+    NkFileLock lock;
+    NkMemstickSavePlan plan;
+    assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+    assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+    assert(nk_platform_mkdir_p(paths.migration));
+    write_file_utf8(occupied, "in the record's place");
+    assert(nk_memstick_prepare_shared(saves, &plan, "test-player 1.2.3", error, sizeof(error)) ==
+           NK_MEMSTICK_SHARED_REFUSED);
+    assert(strstr(error, "MIGRATION_SOURCE_RECORD_IO") && nk_platform_dir_exists(paths.stick));
+    nk_memstick_save_plan_free(&plan);
+    assert(nk_rename_noreplace_utf8(occupied, aside) == 0);
+
+    char *marker_text = read_text_file(marker);
+    assert(marker_text);
+    memstick_write_aged_file(marker, marker_text, promoted);
+    free(marker_text);
+    memstick_write_aged_file(old_file, "older player's progress", later);
+
+    write_file_utf8(stick_file, "not what was moved");
+    assert(nk_memstick_open_shared(saves, NULL, NULL, error, sizeof(error)) ==
+           NK_MEMSTICK_SHARED_REFUSED);
+    assert(strstr(error, "MIGRATION_DESTINATION_CONFLICT"));
+    write_file_utf8(stick_file, "moved save");
+    if (nk_memstick_open_shared(saves, NULL, NULL, error, sizeof(error)) != NK_MEMSTICK_SHARED_READY) {
+        fprintf(stderr, "stopped promotion: %s\n", error);
+        assert(false);
+    }
+    nk_platform_file_lock_release(&lock);
+    assert_file_text(stick_file, "moved save");
+    assert_file_text(old_file, "older player's progress");
+
+    NkMemstickChangedSource entry;
+    bool current = true;
+    assert(memstick_changed_find(saves, &entry, &current) == 1u && !current);
+    assert(!strcmp(entry.slot, slot) && !strcmp(entry.name, "ALPHA00001") &&
+           entry.saved_at == (int64_t)later && entry.count == 1u);
+}
+
 /* #4585: an older Nakagawa (v0.0.4) still saves into the game's old folder after the move. The
    finding names that folder, its latest such save and when it was written, by the bytes the
    move copied and the time of the move's record; the status "changed-after-move" is written
@@ -8721,6 +8780,7 @@ int main(int argc, char **argv) {
     test_memstick_first_move_refuses_an_unjournalled_stick(base);
     test_memstick_first_move_names_a_damaged_journal(base);
     test_memstick_promotion_verifies_the_whole_stick(base);
+    test_memstick_stopped_promotion_with_a_later_save(base);
     test_memstick_first_move_names_a_stale_plan(base);
     test_memstick_set_aside_unfinished_move(base);
     test_memstick_stock_plan_source_limit(base);
