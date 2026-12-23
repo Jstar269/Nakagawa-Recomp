@@ -1529,7 +1529,7 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertIn("Closing without waiting for the document", shutdown)
         self.assertIn("player_queue_picked_disc((unsigned)(uintptr_t)userdata, filelist[0], false);", main)
         # The font picker's whole list is queued, not its first path alone (#4031).
-        self.assertIn("PlayerFontPick *pick = player_font_pick_from_list(filelist);", main)
+        self.assertIn("        pick = player_font_pick_from_list(filelist);\n", main)
         self.assertNotIn("player_queue_picked_path(&s_font_pick, filelist[0]);", main)
         # A document imported after its check is held to what the check found: the second
         # copy may carry other bytes or another name.

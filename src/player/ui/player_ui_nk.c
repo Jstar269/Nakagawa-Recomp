@@ -6726,6 +6726,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.disc_copy_bytes = player->remove_plan.disc_copy_bytes;
             model.delete_disc_copy = player->remove_delete_disc_copy;
             model.files_shared = player->remove_plan.files_shared;
+            model.imported_bytes = player->remove_plan.imported_bytes;
             for (size_t i = 0; i < sizeof(model.imported_discs) / sizeof(model.imported_discs[0]); i++) {
                 const char *path = player->remove_plan.imported_discs[i];
                 const char *name = path + strlen(path);

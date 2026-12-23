@@ -435,6 +435,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `FACTORY_RESET_BUSY` | player | Factory reset has to wait for a running operation. |
 | `FACTORY_RESET_FAILED` | player | Factory reset did not finish. |
 | `FACTORY_RESET_UNVERIFIED_ROOT` | player | Factory reset could not establish that it can move the data folders safely. Nothing was moved. |
+| `FONT_PICKER_FAILED` | player | The file picker for **Choose font files** could not open. The card's details give the system's reason. No fonts were imported. |
 | `FOLDER_OPEN_FAILED` | player | A folder could not be opened. |
 | `HASH_MISMATCH` | player | A download did not match its pinned SHA-256. |
 | `HOMEBREW_KEPT_COPY_NOT_DELETED` | player | **Delete kept copy** could not remove a homebrew program's kept copy; the message says why. |

@@ -1070,8 +1070,8 @@ int sdl3vk_pause_input_selftest(void) {
     PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_USER, "Guide did not ask for the pause");
     pause_test_guide_release(joy);
 
-    /* A profile may bind Guide (HOME is the documented choice); Guide is still the pause
-     * button and the binding never fires in game. */
+    /* The Controls page refuses Guide, but a profile saved before it did may bind it; Guide
+     * is still the pause button and the binding never fires in game. */
     {
         const char *tmp_profile = "selftest_pause_guide_profile.json";
         NkInputProfile custom;

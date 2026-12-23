@@ -14776,6 +14776,32 @@ static void test_disc_picker_failure_shows_a_card(void) {
     free(app);
 }
 
+/* #5398: the same for the font picker, asked for on the PSP fonts page or the wizard's fonts step.
+ *
+ * Failing before: player_app_font_picker_failed did not exist and nothing on the screen changed. */
+static void test_font_picker_failure_shows_a_card(void) {
+    printf("[PLAYER_STATE_TEST] Subtest: a font picker that cannot open shows a card\n");
+    fflush(stdout);
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    static const PlayerView asked_from[] = {VIEW_PSP_FONTS, VIEW_SETUP_WIZARD};
+    for (size_t i = 0u; i < sizeof(asked_from) / sizeof(asked_from[0]); ++i) {
+        memset(&app->last_error, 0, sizeof(app->last_error));
+        app->active_view = asked_from[i];
+        player_app_font_picker_failed(app, "No portal is available");
+        assert(app->active_view == VIEW_ERROR);
+        assert(strcmp(app->last_error.error_code, "FONT_PICKER_FAILED") == 0);
+        assert(strcmp(player_error_badge(&app->last_error), "Picker not shown") == 0);
+        assert(app->last_error.title[0] != '\0' && app->last_error.message[0] != '\0');
+        assert(strstr(app->last_error.details, "No portal is available") != NULL);
+        assert(app->last_error.return_view == asked_from[i]);
+    }
+    player_app_font_picker_failed(app, "");
+    assert(app->active_view == VIEW_ERROR && app->last_error.return_view == VIEW_LIBRARY);
+    assert(app->last_error.details[0] != '\0');
+    free(app);
+}
+
 /* #3781: a stray argument or an unknown option the launcher ignores is named in the Library's
  * notice and the log. A control or bidirectional character in it is shown as '?': an escape
  * sequence cannot recolour the console, and a right-to-left override cannot make "exe.iso" read
@@ -28833,6 +28859,43 @@ static void test_content_uri_remove_title(void) {
     PlayerRemovalPlan plan;
     assert(player_app_plan_game_removal(app, 0, &plan));
     assert(strcmp(plan.imported_discs[1], path) == 0);
+    /* #5412: the copy counts once, by its own size, beside everything the folders free.
+       Failing before: the plan had no size for it. */
+    assert(plan.imported_bytes == sizeof(kImportAbc));
+    assert(plan.kind_bytes[PLAYER_REMOVAL_EXTRACTED] == 1007u && plan.disc_copy_bytes == 20u);
+    /* A copied disc file that is a hard link of the import: still one file, in the folder's
+       size. Failing before: neither name counted, as the import was a name outside the plan. */
+    char copied[NK_MAX_PATH];
+    test_content_uri_path(copied, f.games, "game.cso");
+    removal_test_link(path, copied);
+    assert(player_app_plan_game_removal(app, 0, &plan));
+    assert(plan.imported_bytes == 0u);
+    assert(plan.kind_bytes[PLAYER_REMOVAL_EXTRACTED] == 1007u + sizeof(kImportAbc));
+    /* A hard link in the opt-in disc copy keeps the file unless that goes too, so it counts there. */
+    assert(nk_remove_utf8(copied) == 0);
+    test_content_uri_path(copied, f.discs, "expanded.cso");
+    removal_test_link(path, copied);
+    assert(player_app_plan_game_removal(app, 0, &plan));
+    assert(plan.imported_bytes == 0u && plan.kind_bytes[PLAYER_REMOVAL_EXTRACTED] == 1007u);
+    assert(plan.disc_copy_bytes == 20u + sizeof(kImportAbc));
+    /* A name outside the plan keeps the file: deleting the import frees nothing. */
+    assert(nk_remove_utf8(copied) == 0);
+    test_content_uri_path(copied, native_test_get_root(), "kept-elsewhere.cso");
+    removal_test_link(path, copied);
+    assert(player_app_plan_game_removal(app, 0, &plan));
+#if !defined(_WIN32) && !defined(_WIN64)   /* a Win32 listing does not carry a file's names */
+    assert(plan.imported_bytes == 0u);
+#endif
+    assert(nk_remove_utf8(copied) == 0);
+    /* Another image with the disc ID keeps the folders, and the import still goes. */
+    assert(app->game_count < MAX_LIBRARY_GAMES);
+    GameRecord *twin = &app->games[app->game_count++];
+    memset(twin, 0, sizeof(*twin));
+    snprintf(twin->disc_id, sizeof(twin->disc_id), "RMV01304");
+    assert(player_app_plan_game_removal(app, 0, &plan));
+    assert(plan.files_shared && plan.path_count == 0u);
+    assert(plan.imported_bytes == sizeof(kImportAbc));
+    app->game_count--;
     assert(player_app_remove_game(app, 0));
     assert(nk_platform_path_missing(path) && nk_platform_path_missing(digest));
     assert(nk_platform_file_exists(f.iso));
@@ -29317,6 +29380,13 @@ static void test_picker_reply_must_match_its_request(void) {
     assert(!player_app_pick_accept(app, PLAYER_PICK_ANDROID_FILE, second, 3u));
     first = player_app_pick_begin(app, PLAYER_PICK_ANDROID_FILE, 3u);
     assert(!player_app_pick_accept(app, PLAYER_PICK_ANDROID_FILE, first, 4u));
+    /* Choose font files (#5398): only the newest request's answer, whatever the disc picker does. */
+    first = player_app_pick_begin(app, PLAYER_PICK_FONTS, 3u);
+    second = player_app_pick_begin(app, PLAYER_PICK_FONTS, 3u);
+    other = player_app_pick_begin(app, PLAYER_PICK_DISC, 3u);
+    assert(!player_app_pick_accept(app, PLAYER_PICK_FONTS, first, 3u));
+    assert(player_app_pick_accept(app, PLAYER_PICK_DISC, other, 3u));
+    assert(player_app_pick_accept(app, PLAYER_PICK_FONTS, second, 3u));
     free(app);
 
     /* The reply a dialog's callback hands over is one record: the request number, the answer
@@ -33311,6 +33381,7 @@ int main(int argc, char **argv) {
     test_library_notices_all_fit();
     test_single_instance_per_data_folder();
     test_disc_picker_failure_shows_a_card();
+    test_font_picker_failure_shows_a_card();
     test_ignored_argument_text_is_shown_visibly();
     test_second_start_says_what_it_did_not_do();
     test_build_identity_matches_the_python_digest();

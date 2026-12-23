@@ -406,7 +406,12 @@ class RuntimeLauncher:
         if profile == "Performance":
             env["SR_DEBUG"] = "0"
         elif profile == "Benchmark":
-            env["SR_DEBUG"] = "0x20"  # SR_DBG_FS: file and I/O logging (src/rt/debug.h)
+            # Performance figures and no debug logging, to the files the Benchmark profile of
+            # tools/nk_manager.ps1 names.
+            env["SR_DEBUG"] = "0"
+            env["SR_PERF"] = "1"
+            env["SR_PERF_CSV"] = str(self.repo_root / "logs" / "perf.csv")
+            env["SR_PERF_JSON"] = str(self.repo_root / "logs" / "perf.json")
         elif profile == "Diagnostics":
             env["SR_DEBUG"] = "0xFF"
 

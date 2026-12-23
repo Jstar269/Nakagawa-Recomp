@@ -546,7 +546,8 @@ void nk_input_profile_init_default(NkInputProfile *profile) {
     profile->psp_buttons[NK_PSP_BTN_SQUARE].primary.index = NK_HOST_BUTTON_WEST;
 
     /* HOME stays unbound by default: the pre-profile runtime never mapped the host GUIDE
-     * button, and the default must reproduce that mapping exactly. Users may bind it. */
+     * button, and the default must reproduce that mapping exactly. Guide itself is the pause
+     * button, and the Controls page refuses it for any PSP button. */
     profile->psp_buttons[NK_PSP_BTN_HOME].primary.type = NK_BINDING_NONE;
 
     profile->psp_buttons[NK_PSP_BTN_HOLD].primary.type = NK_BINDING_NONE;

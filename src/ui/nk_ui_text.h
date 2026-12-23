@@ -95,6 +95,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_DEVLOG_INSPECTOR_OFF "Layout inspector: Off"
 #define NK_UI_EN_ERROR_PROMPT_SELECT "Select"
 #define NK_UI_EN_ERROR_BACK_TO_LIBRARY "Back to library"
+#define NK_UI_EN_ERROR_PROMPT_BACK "Back"
 #define NK_UI_EN_ERROR_BADGE "Error"
 #define NK_UI_EN_ERROR_TITLE "Something went wrong"
 #define NK_UI_EN_ERROR_FAILED_STAGE_FORMAT "Failed stage: %s"
@@ -1284,6 +1285,9 @@ NkUiTextBackend nk_ui_text_fixed(void);
 /* The disc picker could not open (#5055); SDL's reason goes in the card's details. */
 #define NK_UI_EN_DISC_PICKER_FAILED_TITLE "The file picker didn't open"
 #define NK_UI_EN_DISC_PICKER_FAILED_BODY "Nakagawa couldn't show a file picker, so no disc image was chosen. Try again; if it keeps happening, copy the details and report it."
+/* The same for Choose font files (#5398). */
+#define NK_UI_EN_FONT_PICKER_FAILED_TITLE "The file picker didn't open"
+#define NK_UI_EN_FONT_PICKER_FAILED_BODY "Nakagawa couldn't show a file picker, so no fonts were chosen. Try again; if it keeps happening, copy the details and report it."
 /* A second start while Nakagawa is open on the same data folder (#3781); %s is a quoted file name or list. */
 #define NK_UI_EN_SECOND_START_TITLE "Nakagawa Recomp is already open"
 #define NK_UI_EN_SECOND_START_GAME "Nakagawa Recomp is already open, so the game was not started. Start it from the open window."

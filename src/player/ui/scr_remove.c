@@ -116,9 +116,10 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
             nk_ui_end_container(ui);
         }
     }
-    /* What Remove frees: the built files listed, and the decrypted files and disc copy
-       while their box is ticked. Saves are backed up before they go, so they free
-       nothing. */
+    /* What Remove frees: the built files listed, the imported disc copies named below, and
+       the decrypted files and disc copy while their box is ticked. Saves are backed up
+       before they go, so they free nothing. */
+    total += model->imported_bytes;
     if (model->delete_disc_copy && model->has_disc_copy && !model->files_shared) {
         total += model->disc_copy_bytes;
     }

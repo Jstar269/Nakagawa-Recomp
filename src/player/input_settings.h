@@ -375,7 +375,8 @@ bool input_settings_feed_capture_source(InputSettingsState *state, NkBindingSour
  * the one this control had in its place (none, when it had none): the mapping
  * never holds one input twice, so every change can be saved, and `note` names
  * the other button. A NK_BINDING_NONE source unbinds the control. The Guide
- * button is refused with a note: the window keeps it for the pause menu.
+ * button is refused with a note: the window keeps it for the pause menu. One
+ * an older mapping gave this control is dropped, never handed to the other.
  */
 bool input_settings_assign_binding(InputSettingsState *state, int control_idx, NkBindingSource source);
 

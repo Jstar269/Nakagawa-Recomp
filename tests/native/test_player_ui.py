@@ -4419,6 +4419,66 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("DISC_PICKER_FAILED: the file picker could not open: No portal is available",
                       str(run["stderr"]))
 
+    CHOOSE_FONT_FILES = ("WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100")
+
+    def test_a_font_picker_that_cannot_open_shows_a_card(self) -> None:
+        """#5398: a font picker that cannot open shows a card, as the disc picker's does, with
+        SDL's reason in the log and the details. Its Back returns to the PSP fonts page, and the
+        next choice is taken. Failing before: the reason went to the console only and the page
+        stayed as it was, so Choose font files seemed to do nothing."""
+        documents = "content://com.example/document/primary%3AFonts%2Fltn0.pgf"
+        run = self.run_player(
+            "psp-fonts", (*self.CHOOSE_FONT_FILES, "PICK_FAIL=No portal is available",
+                          "WAIT_VIEW=error,5000", "WAIT_MS=100", "KEY_RETURN",
+                          "WAIT_VIEW=psp_fonts,5000", *self.CHOOSE_FONT_FILES,
+                          f"PICK_FILES={documents}", "WAIT_MS=1000"))
+        stdout, stderr = str(run["stdout"]), str(run["stderr"])
+        self.assertEqual([view for view, _ in self.screens(run)],
+                         ["psp_fonts", "error", "psp_fonts"], stdout)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertIn("FONT_PICKER_FAILED", [frame["error"] for frame in frames], stdout)
+        self.assertIn("FONT_PICKER_FAILED: the file picker could not open: No portal is available",
+                      stderr)
+        self.assertIn("FONT_NOT_IMPORTED: ltn0.pgf", stderr, "the second choice was taken")
+        self.assertNotIn("PICK_DROPPED", stderr)
+
+    def test_a_late_font_picker_reply_is_dropped_after_the_player_moved_on(self) -> None:
+        """#5398: a font picker's reply that comes once its page was left opens no card and
+        imports nothing; the log names it. Failing before: the reply carried no request, so a
+        choice made for a page that was gone was still imported."""
+        for reply in ("PICK_FAIL=No portal is available",
+                      "PICK_FILES=content://com.example/document/primary%3AFonts%2Fltn0.pgf"):
+            with self.subTest(reply=reply.split("=")[0]):
+                run = self.run_player(
+                    "psp-fonts", (*self.CHOOSE_FONT_FILES, "KEY_ESCAPE",
+                                  "WAIT_VIEW=settings,5000", reply, "WAIT_MS=500"))
+                stdout, stderr = str(run["stdout"]), str(run["stderr"])
+                self.assertIn("[PLAYER_UI_TEST] pick_file answered", stdout)
+                self.assertEqual(self.screens(run)[-1][0], "settings", stdout)
+                self.assertIn("PICK_DROPPED: a late font picker reply was not used", stderr)
+                self.assertNotIn("FONT_PICKER_FAILED", stderr)
+                self.assertNotIn("FONT_NOT_IMPORTED", stderr)
+
+    def test_android_font_note_picker_answers_on_the_page_it_opens(self) -> None:
+        """#5398: a game page's Choose font files (a device that is not a PC) opens the PSP fonts
+        page and its picker in one step, so the request belongs to that page: a failure shows
+        there, and Back returns to it."""
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            session = Path(tmp) / "session.txt"
+            session.write_bytes(b"")
+            run = self.run_player(
+                "ready", ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=500", "WAIT_LAID_OUT=5000",
+                          "KEY_DOWN", "WAIT_MS=200", "KEY_DOWN", "WAIT_MS=200", "KEY_RETURN",
+                          "WAIT_VIEW=psp_fonts,5000",
+                          "WAIT_MS=200", "PICK_FAIL=No portal is available",
+                          "WAIT_VIEW=error,5000", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"),
+                wait_background=True, timeout=120.0, post_build_ready=True,
+                env_extra={"NK_UI_TEST_ANDROID_TITLE": "1", "NK_UI_TEST_GAME_EVENTS": str(session)})
+        self.assertIn("FONT_PICKER_FAILED: the file picker could not open", str(run["stderr"]))
+        self.assertEqual([view for view, _ in self.screens(run)][-3:],
+                         ["psp_fonts", "error", "psp_fonts"], run["stdout"])
+
     def test_a_font_pick_of_several_documents_reaches_the_import_whole(self) -> None:
         """#4031: Android's picker answers Choose font files with several content://
         documents, and the launcher imported only the first. The regression build answers
@@ -12228,6 +12288,37 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual((frames[-1]["view"], frames[-1]["error"]),
                          ("error", "REMOVE_PLAN_FAILED"), "the press opens a named error card")
         self.assertEqual(frames[-1]["games"], frames[0]["games"], "nothing is removed")
+
+    def test_remove_card_total_counts_an_imported_disc_copy(self) -> None:
+        """#5412: the Remove card of a game whose disc is an imported copy names the copy, and
+        its total is the copy's size, as nothing was built. Failing before: the launcher gave
+        the card no size for the copy, so the card named it and showed no total."""
+        with tempfile.TemporaryDirectory(prefix=".player-ui-test-", dir=ROOT) as tmp:
+            base = Path(tmp)
+            data = base / "Nakagawa" / "data"
+            copy = data / "imports" / "Import.iso"
+            write_large_library(base, data, 1, first_fields={"iso_path": str(copy)})
+            copy.parent.mkdir()
+            shutil.copyfile(base / "large-library" / "SCAL00000.iso", copy)
+            # The import's own record (stage_import_save_digest) makes the copy the player's.
+            content, info = copy.read_bytes(), copy.stat()
+            # Windows: the player reads the 32-bit volume serial, Python 3.12+ the 64-bit one.
+            volume = info.st_dev & 0xFFFFFFFF if os.name == "nt" else info.st_dev
+            (copy.parent / ".Import.iso.sha256").write_bytes(
+                f"NKIMPORT1 {len(content)} {volume} {info.st_ino} "
+                f"{hashlib.sha256(content).hexdigest()}\n{copy.name}\n".encode())
+            run = self.next_ui_run(
+                "library", (*self.OPEN_FIRST, "MOUSE_WHEEL=-8", "WAIT_MS=200", "WAIT_LAID_OUT=5000",
+                            f"MOUSE_ON={self.TITLE_REMOVE}", "MOUSE_DOWN", "MOUSE_UP",
+                            "WAIT_MS=200"),
+                wait_background=True,
+                env_extra={"LOCALAPPDATA": str(base), "XDG_DATA_HOME": str(base),
+                           "NK_UI_TEST_PAGE_TEXT": "1"})
+        cards = [line for line in str(run["stdout"]).splitlines()
+                 if line.startswith("[PLAYER_UI_TEST] page_text ")
+                 and "Imported disc copy to delete: Import.iso" in line]
+        self.assertTrue(cards, run["stdout"])
+        self.assertIn(f"FREES {len(content) / 1024:.1f} KB ", cards[-1])
 
     def test_removing_the_last_tile_focuses_the_add_card(self) -> None:
         """#1304: with no tile after the removed one, focus goes to the add card."""
