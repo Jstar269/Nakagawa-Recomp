@@ -76,7 +76,8 @@
  *    stencil passes and a colour batch over one snapshot (append_stencil_passes, #3282): each
  *    pass writes alpha alone on the pixels one op owns, picked by the inverted stencil test or
  *    the inverted depth test. A draw of more than one batch that textures from its own
- *    framebuffer with the alpha or colour test on takes the software rasterizer. A stencil
+ *    framebuffer with the alpha or colour test on takes the software rasterizer, unless its
+ *    scissor leaves the texture out (tex_outside_scissor). A stencil
  *    state whose result depends on the stencil it overwrites (stencil_reads_own_writes), and
  *    every set of stencil passes, never shares a batch between primitives whose boxes meet on
  *    the snapshot path, so each reads a snapshot holding the ones before it. On the interlock
@@ -9464,7 +9465,29 @@ static void ensure_room(uint32_t verts) {
  * every other state whose ops can run there a set of stencil passes (append_stencil_passes),
  * except for a draw that textures from the framebuffer it draws with the alpha or colour test
  * on: a later batch of the draw would test texels an earlier one may have drawn, so that draw
- * stays on ge.c. Clear mode ignores the stencil test (ge.c put_px_rgba). */
+ * stays on ge.c, unless its scissor keeps it off the texture (tex_outside_scissor, #3282). Clear
+ * mode ignores the stencil test (ge.c put_px_rgba). */
+
+/* Does the scissor keep every pixel this state can draw off its texture, a rectangle of the same
+ * framebuffer (an off-screen part of the buffer used as a texture)? Then no batch of the draw, and
+ * no primitive before it in the same state, changes a texel. Answered only where the texture's
+ * texels are the framebuffer's pixels: the same format and stride, a whole pixel offset from the base, no
+ * swizzle, no mip level and no reordering view of VRAM. The texture unit clamps or wraps each texel
+ * index inside the texture's size (ge.c tex_coord), so it reads nothing outside the rectangle. */
+static int tex_outside_scissor(void) {
+    const GeState *g = s_ge;
+    const uint32_t stride = g->fbw ? g->fbw : 512u, bpp = (g->fbfmt & 3u) == 3u ? 4u : 2u;
+    if (g->tex_fmt != (g->fbfmt & 3u) || g->tex_bufw != stride || g->tex_swizzle || ge_tex_mip_active(g) ||
+        ((g->tex_addr | g->fbp) & 0x00200000u) != 0u || g->tex_w <= 0 || g->tex_h <= 0)
+        return 0;
+    const uint32_t fb0 = vram_off(g->fbp), t0 = vram_off(g->tex_addr);
+    if (t0 < fb0 || (t0 - fb0) % bpp != 0u) return 0;
+    const int x0 = (int)((t0 - fb0) / bpp % stride), y0 = (int)((t0 - fb0) / bpp / stride);
+    const int x1 = x0 + g->tex_w, y1 = y0 + g->tex_h;
+    if (x1 > (int)stride || y1 > FB_H) return 0;
+    return x1 <= (int)g->scis_x1 || (int)g->scis_x2 < x0 || y1 <= (int)g->scis_y1 || (int)g->scis_y2 < y0;
+}
+
 static int tex_reads_own_fb_tested(void) {
     const GeState *g = s_ge;
     if (!g->tex_enable || !g->tex_addr || !is_vram(g->tex_addr) || !is_vram(g->fbp)) return 0;
@@ -9472,7 +9495,7 @@ static int tex_reads_own_fb_tested(void) {
     const uint64_t fb0 = vram_off(g->fbp), t0 = vram_off(g->tex_addr);
     const uint64_t fb1 = fb0 + (uint64_t)(g->fbw ? g->fbw : 512u) * FB_H * ((g->fbfmt & 3u) == 3u ? 4u : 2u);
     const uint64_t t1 = t0 + tex_span_size(g->tex_bufw, (int)g->tex_w, (int)g->tex_h);
-    return t0 < fb1 && fb0 < t1;
+    return t0 < fb1 && fb0 < t1 && !tex_outside_scissor();
 }
 
 static int stencil_gpu_supported(void) {

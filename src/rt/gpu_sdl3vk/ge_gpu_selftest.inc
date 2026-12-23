@@ -7784,6 +7784,43 @@ static int coherence_run_fallback_reasons(void) {
                 ok = 0;
             }
         }
+    /* The same draws where the scissor leaves the texture out: a 64x32 texture at (128, 200) of the
+     * framebuffer, or, in the last rows, one whose texels are not the framebuffer's pixels. */
+    struct { const char *what; int sx1, sy1, sx2, sy2; uint32_t at, bufw, tfmt; int swz, want; } sc[] = {
+        {"scissor above the texture", 0, 0, 479, 199, 0u, 512u, 3u, 0, -1},
+        {"scissor meets the texture's first row", 0, 0, 479, 200, 0u, 512u, 3u, 0, GEGPU_FALLBACK_STENCIL},
+        {"scissor below the texture", 0, 232, 479, 271, 0u, 512u, 3u, 0, -1},
+        {"scissor meets the texture's last row", 0, 231, 479, 271, 0u, 512u, 3u, 0, GEGPU_FALLBACK_STENCIL},
+        {"scissor left of the texture", 0, 0, 127, 271, 0u, 512u, 3u, 0, -1},
+        {"scissor meets the texture's first column", 0, 0, 128, 271, 0u, 512u, 3u, 0, GEGPU_FALLBACK_STENCIL},
+        {"scissor right of the texture", 192, 0, 479, 271, 0u, 512u, 3u, 0, -1},
+        {"scissor meets the texture's last column", 191, 0, 479, 271, 0u, 512u, 3u, 0, GEGPU_FALLBACK_STENCIL},
+        {"texture past the framebuffer's rows", 0, 0, 479, 100, 60u * 2048u, 512u, 3u, 0, GEGPU_FALLBACK_STENCIL},
+        {"texture across the stride", 0, 0, 479, 100, 340u * 4u, 512u, 3u, 0, GEGPU_FALLBACK_STENCIL},
+        {"texture at another stride", 0, 0, 479, 100, 0u, 256u, 3u, 0, GEGPU_FALLBACK_STENCIL},
+        {"texture in another format", 0, 0, 479, 100, 0u, 512u, 1u, 0, GEGPU_FALLBACK_STENCIL},
+        {"swizzled texture", 0, 0, 479, 100, 0u, 512u, 3u, 1, GEGPU_FALLBACK_STENCIL},
+    };
+    s_ge->tex_max_level = 0u;
+    for (unsigned i = 0; i < 2u * (sizeof(sc) / sizeof(sc[0])); i++) {
+        const unsigned c = i / 2u;
+        coherence_stencil_fallback_state(1);
+        s_ge->stencil_op = multi[i & 1u].op;
+        s_ge->fbfmt = 3u;
+        s_ge->tex_addr = s_ge->fbp + (200u * 512u + 128u) * 4u + sc[c].at;
+        s_ge->tex_bufw = sc[c].bufw; s_ge->tex_fmt = sc[c].tfmt; s_ge->tex_swizzle = sc[c].swz;
+        s_ge->tex_w = 64; s_ge->tex_h = 32;
+        s_ge->scis_x1 = sc[c].sx1; s_ge->scis_y1 = sc[c].sy1; s_ge->scis_x2 = sc[c].sx2; s_ge->scis_y2 = sc[c].sy2;
+        const int got = gpu_state_unsupported_reason();
+        if (got != sc[c].want) {
+            fprintf(stderr, "gpu coherence selftest [fallback-reasons]: %s, alpha-tested texture in the "
+                            "framebuffer, %s: gave %d, want %d\n", multi[i & 1u].what, sc[c].what, got, sc[c].want);
+            ok = 0;
+        }
+    }
+    s_ge->scis_x1 = saved.scis_x1; s_ge->scis_y1 = saved.scis_y1;
+    s_ge->scis_x2 = saved.scis_x2; s_ge->scis_y2 = saved.scis_y2;
+    s_ge->tex_swizzle = saved.tex_swizzle; s_ge->fbfmt = saved.fbfmt;
     s_ge->tex_enable = 0; s_ge->atest_enable = 0;
     /* Write masks: none falls back. A channel whose native bits are all masked or all written is
      * the colour write mask's; `merge` marks the states with a partial one, which psp.frag merges
@@ -14222,6 +14259,122 @@ static int coherence_run_stencil_order(void) {
         printf("gpu coherence selftest: PASS %-22s lists=%u exact (colour, and depth where written), %llu "
                "stencil splits, %llu sprites merged in interlock order (%s path)\n",
                "stencil-order", lists, splits, merged, ordered ? "interlock" : "snapshot");
+    return ok;
+}
+
+/* stencil-own-texture (#3282): depth-tested stencil states of more than one batch that texture,
+ * under the alpha test, from a part of their own framebuffer that the scissor keeps them off
+ * (tex_outside_scissor). Each list is SOT_CELLS cells of two overlapping sprites in one state, half
+ * with agreeing depth-fail and depth-pass ops (append_depth_blind) and half with stencil passes
+ * (append_stencil_passes), over a striped depth buffer, reading a 64x32 texture at rows 200-231 of
+ * the hashed background; before each half an untextured sprite redraws part of that texture, so the
+ * texels must be the target's current ones. Every framebuffer format, bit for bit equal to ge.c,
+ * with no software fallback. */
+#define SOT_CELLS 48u
+#define SOT_TY 200u
+static uint32_t sot_list(uint32_t fmt) {
+    static const uint32_t ops[2][3] = {
+        { 0x040400u, 0x030302u, 0x020200u },               /* INCR; INVERT, stencil-fail REPLACE; REPLACE */
+        { 0x000504u, 0x020003u, 0x050201u },               /* INCR/DECR/KEEP; INVERT/KEEP/REPLACE; ZERO/REPLACE/DECR */
+    };
+    const uint32_t bpp = fmt == 3u ? 4u : 2u, tex = SON_BASE + SOT_TY * 512u * bpp;
+    StpList l;
+    stp_begin(&l, SON_BASE, fmt, 0);
+    uint32_t vaddr = SON_VERTS;
+    stp_emit(&l, 0x24, 0);
+    stp_emit(&l, 0xD3, 1u | 0x400u);                       /* depth alone, in stripes */
+    for (uint32_t x = 0; x < STP_CELLS_X * STP_PITCH; x += 2u)
+        stp_sprite(&l, &vaddr, 0u, (float)(STP_ORIGIN + x), (float)STP_ORIGIN, (float)(STP_ORIGIN + x + 2u),
+                   (float)(STP_ORIGIN + 4u * STP_PITCH), (x & 2u) ? 49152.0f : 16384.0f);
+    stp_emit(&l, 0xD3, 0);
+    stp_emit(&l, 0xA0, tex & 0x00FFFFFFu);
+    stp_emit(&l, 0xA8, 512u | ((tex & 0xFF000000u) >> 8));
+    stp_emit(&l, 0xB8, 6u | (5u << 8));                    /* 64 x 32 */
+    stp_emit(&l, 0xC0, 0); stp_emit(&l, 0xC2, 0); stp_emit(&l, 0xC3, fmt);
+    stp_emit(&l, 0xC6, 0); stp_emit(&l, 0xC7, 0);
+    stp_emit(&l, 0xC9, 3u | 0x100u);                      /* REPLACE, colour and alpha */
+    stp_emit(&l, 0xCB, 0);
+    stp_emit(&l, 0xDB, 6u | (0x40u << 8) | (0xFFu << 16)); /* GREATER 0x40 */
+    stp_emit(&l, 0x50, 0);
+    for (uint32_t cell = 0; cell < SOT_CELLS; cell++) {
+        const uint32_t half = cell * 2u / SOT_CELLS;
+        if (cell % (SOT_CELLS / 2u) == 0u) {
+            stp_emit(&l, 0xD5, ((FB_H - 1u) << 10) | (FB_W - 1u));
+            stp_emit(&l, 0x1E, 0); stp_emit(&l, 0x22, 0); stp_emit(&l, 0x23, 0); stp_emit(&l, 0x24, 0);
+            stp_emit(&l, 0xD3, 0x301u);                    /* a clear of 16 x 16 texels, alpha too */
+            stp_sprite(&l, &vaddr, half ? 0xC0A05030u : 0x902060E0u, (float)(8u + 24u * half), (float)(SOT_TY + 4u),
+                       (float)(24u + 24u * half), (float)(SOT_TY + 20u), 0.0f);
+            stp_emit(&l, 0xD3, 0);
+            stp_emit(&l, 0xD5, ((SOT_TY - 1u) << 10) | (FB_W - 1u));   /* the scissor stops above the texture */
+            stp_emit(&l, 0x1E, 1); stp_emit(&l, 0x22, 1); stp_emit(&l, 0x23, 1); stp_emit(&l, 0x24, 1);
+        }
+        const uint32_t h = wrap_hash(0x3282u + cell);
+        stp_emit(&l, 0xDC, (h % 7u + 1u) | (h & 0xFF00u) | ((cell & 1u ? 0xF0u : 0xFFu) << 16));
+        stp_emit(&l, 0xDD, ops[half][cell % 3u]);
+        stp_emit(&l, 0xDE, 4u + (cell / 3u) % 4u);        /* LESS, LEQUAL, GREATER, GEQUAL */
+        stp_emit(&l, 0xE7, (cell / 12u) & 1u);
+        stp_emit(&l, 0x21, 0);
+        const float x = (float)(STP_ORIGIN + STP_PITCH * (cell % STP_CELLS_X));
+        const float y = (float)(STP_ORIGIN + STP_PITCH * (cell / STP_CELLS_X));
+        stp_emit(&l, 0x12, 3u | (7u << 2) | (3u << 7) | (1u << 23));
+        DroTexVtx *v = (DroTexVtx *)SR_HOST(vaddr);
+        for (uint32_t i = 0; i < 2u; i++) {
+            const float o = i ? 3.0f : 1.0f, u = (float)((h >> (16u + 4u * i)) % 58u), t = (float)((h >> (8u + 4u * i)) % 26u);
+            v[2u * i] = (DroTexVtx){ u, t, 0xFFFFFFFFu, x + o, y + o, 32768.0f };
+            v[2u * i + 1u] = (DroTexVtx){ u + 6.0f, t + 6.0f, 0xFFFFFFFFu, x + o + 6.0f, y + o + 6.0f, 32768.0f };
+        }
+        stp_emit(&l, 0x01, vaddr & 0x00FFFFFFu);
+        stp_emit(&l, 0x04, (6u << 16) | 4u);
+        vaddr += 4u * (uint32_t)sizeof(DroTexVtx);
+        stp_emit(&l, 0x12, (7u << 2) | (3u << 7) | (1u << 23));
+    }
+    stp_emit(&l, 0xD5, ((FB_H - 1u) << 10) | (FB_W - 1u));
+    stp_emit(&l, 0x1E, 0); stp_emit(&l, 0x22, 0); stp_emit(&l, 0x23, 0); stp_emit(&l, 0x24, 0);
+    stp_emit(&l, 0x50, 1);
+    stp_end(&l);
+    return SON_LIST;
+}
+
+static int coherence_run_stencil_own_texture(void) {
+    uint8_t *gpu_out = (uint8_t *)malloc(FB_W * FB_H * 4u);
+    uint16_t *gz = (uint16_t *)malloc(480u * FB_H * 2u), *wz = (uint16_t *)malloc(480u * FB_H * 2u);
+    if (!gpu_out || !gz || !wz) { free(gpu_out); free(gz); free(wz); return 0; }
+    GeState saved = *s_ge;
+    int ok = 1;
+    unsigned min_drawn = ~0u;
+    for (uint32_t fmt = 0; fmt < 4u; fmt++) {
+        SonRun run = {0};
+        uint32_t at = 0, g = 0, w = 0;
+        if (!son_run_both(fmt, sot_list(fmt), 1, gpu_out, gz, wz, &run)) {
+            fprintf(stderr, "gpu coherence selftest [stencil-own-texture]: fmt=%u: the GPU run failed; %llu "
+                            "primitives took the software fallback\n", fmt, run.fallbacks);
+            ok = 0;
+            continue;
+        }
+        const unsigned differing = son_differing(fmt, gpu_out, &at, &g, &w);
+        unsigned zdiff = 0, drawn = 0;
+        for (uint32_t p = 0; p < 480u * FB_H; p++) zdiff += gz[p] != wz[p];
+        /* What the cells changed of the background, in ge.c's picture */
+        const uint32_t bpp = fmt == 3u ? 4u : 2u, bytes = 4u * STP_PITCH * FB_W * bpp;
+        uint8_t *cells = (uint8_t *)SR_HOST(SON_BASE) + STP_ORIGIN * FB_W * bpp;
+        memcpy(gpu_out, cells, bytes);
+        son_fill_background(fmt);
+        for (uint32_t p = 0; p < 4u * STP_PITCH * FB_W; p++) drawn += memcmp(gpu_out + p * bpp, cells + p * bpp, bpp) != 0;
+        if (drawn < min_drawn) min_drawn = drawn;
+        if (differing || zdiff || run.fallbacks || drawn < 256u) {
+            fprintf(stderr, "gpu coherence selftest [stencil-own-texture]: fmt=%u: colour differs from ge.c in %u "
+                            "pixels (the first at x=%u y=%u gpu=%08x ge_c=%08x), depth in %u; %llu primitives took "
+                            "the software fallback; the cells changed %u pixels (want at least 256)\n", fmt,
+                    differing, at & 0xFFFFu, at >> 16, g, w, zdiff, run.fallbacks, drawn);
+            ok = 0;
+        }
+    }
+    *s_ge = saved;
+    coherence_reset_targets();
+    free(gpu_out); free(gz); free(wz);
+    if (ok)
+        printf("gpu coherence selftest: PASS %-22s 4 formats x %u cells exact to ge.c (colour and depth), 0 "
+               "software primitives, min drawn=%u\n", "stencil-own-texture", SOT_CELLS, min_drawn);
     return ok;
 }
 
@@ -21572,6 +21725,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "stencil-once") == 0) return coherence_run_stencil_once();
         if (strcmp(only, "tnl-parity") == 0) return coherence_run_tnl_parity();
         if (strcmp(only, "stencil-order") == 0) return coherence_run_stencil_order();
+        if (strcmp(only, "stencil-own-texture") == 0) return coherence_run_stencil_own_texture();
         if (strcmp(only, "write-mask") == 0) return coherence_run_write_mask();
         if (strcmp(only, "stencil-parity") == 0) return coherence_run_stencil_parity();
         if (strcmp(only, "logic-op") == 0) return coherence_run_logic_op();
@@ -21736,6 +21890,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_dst_read()) ok = 0;
     if (!coherence_run_stencil_once()) ok = 0;
     if (!coherence_run_stencil_order()) ok = 0;
+    if (!coherence_run_stencil_own_texture()) ok = 0;
     if (!coherence_run_write_mask()) ok = 0;
     if (!coherence_run_tnl_parity()) ok = 0;
     /* Last: it rewrites ge.c's depth surface. */

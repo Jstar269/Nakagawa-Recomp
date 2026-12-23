@@ -1062,7 +1062,10 @@ the native twin on both: write masks that keep some bits of a channel, plain, bl
 operation, under stencil states and in clear mode, must equal the software GE bit for bit in each framebuffer
 format with no software fallback. `tnl-parity` runs alone on both paths, because a GPU T&L primitive whose
 stencil state reads its own writes is taken only where the interlock orders its triangles (#3297); lavapipe has no
-GPU T&L stage, so there the leg checks that decision on states it builds, not drawn pixels. The dst-read cells then run
+GPU T&L stage, so there the leg checks that decision on states it builds, not drawn pixels. `stencil-own-texture` (#3282) runs
+alone on the snapshot path and at scale 4 with the native twin: depth-tested stencil states of more than one batch
+that texture, under the alpha test, from a part of their own framebuffer that the scissor leaves out must equal
+the software GE bit for bit with no software fallback. The dst-read cells then run
 with the host twin (#2050) on, native and full colour, on both paths at scales 1 and 4, `stencil-once` with
 the native twin on the interlock path, and `stencil-order` with it on the interlock path at scales 1 and 4 and on
 the snapshot path at 4: the image and the path taken must be those of the twin-off run, a native

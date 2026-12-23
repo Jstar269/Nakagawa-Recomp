@@ -1519,7 +1519,9 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # snapshot, on the snapshot path at scales 1 and 4, on the interlock path, which those passes refuse,
 # and with depth=32), and so does write-mask (#3294: masks that keep some bits of a channel, on each
 # path at scales 1 and 4, with depth=32 and with the native twin). tnl-parity runs alone on each path,
-# because which GPU T&L primitives the backend takes depends on it (#3297). The dst-read cells run once more on
+# because which GPU T&L primitives the backend takes depends on it (#3297), and stencil-own-texture (#3282:
+# alpha-tested stencil draws of more than one batch that texture from a part of their framebuffer outside the
+# scissor) on the snapshot path and at scale 4 with the native twin. The dst-read cells run once more on
 # the interlock path with depth=32 (`--depth 32`): the depth-writing kill cells must keep the
 # snapshot path there, since the shader's depth copy is 16-bit. The dst-read cells then run with the
 # host twin on, native and full colour, on both paths at scales 1 and 4 (the twin's pass takes the
@@ -1799,6 +1801,8 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --scale 4 --case stencil-parity
 	$(GPU_COHERENCE_RUN) --dst-read interlock --case stencil-parity
 	$(GPU_COHERENCE_RUN) --depth 32 --case stencil-parity
+	$(GPU_COHERENCE_RUN) --dst-read snapshot --case stencil-own-texture
+	$(GPU_COHERENCE_RUN) --twin native --scale 4 --case stencil-own-texture
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --case logic-op
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --scale 4 --case logic-op
 	$(GPU_COHERENCE_RUN) --dst-read interlock --case logic-op
