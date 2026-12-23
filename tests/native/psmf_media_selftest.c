@@ -8076,6 +8076,7 @@ static void test_guest_player_module_over_sce_mpeg(void) {
 
 /* #279: an ATRAC unit that is refused before it reaches the decoder, or thrown away undecoded, is
  * counted; and sceMpegFinish reports the contexts it tears down, as sceMpegDelete does. */
+unsigned sr_mpeg_test_picture_lines(void);
 static void test_mpeg_audio_units_add_up(void) {
     static MtPlay m;
     mpeg_finish();
@@ -8111,9 +8112,9 @@ static void test_mpeg_audio_units_add_up(void) {
               "audio-units: the MPEG_PICTURES line carries the audio tally");
     }
     sr_hle_test_psmf_av_enable(1);
-    const unsigned lines = s_mpeg_picture_lines;
+    const unsigned lines = sr_mpeg_test_picture_lines();
     mpeg_finish();
-    CHECK(s_mpeg_picture_lines == lines + 1u, "audio-units: sceMpegFinish reports the context it tears down");
+    CHECK(sr_mpeg_test_picture_lines() == lines + 1u, "audio-units: sceMpegFinish reports the context it tears down");
     sr_hle_test_psmf_av_enable(-1);
     mt_close_sources();
 }

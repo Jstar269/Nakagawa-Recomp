@@ -842,6 +842,7 @@ static int mpeg_pictures_line(const Mpeg *ctx, const char *reason, char *line, s
 
 #ifdef SR_MPEG_MEDIA_SELFTEST
 static unsigned s_mpeg_picture_lines;
+unsigned sr_mpeg_test_picture_lines(void) { return s_mpeg_picture_lines; }
 #endif
 
 /* Printed with SR_MPEGAV (the presentation-boundary measurement), for a context that decoded or
