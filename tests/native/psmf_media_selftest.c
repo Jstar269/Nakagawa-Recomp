@@ -5287,7 +5287,7 @@ static void pb_audio_step(const PbScenario *sc) {
         ? guest_mpeg_import(PB_NID_OUT2_BLOCK, 0x8000u, pb_audio_buf(played), 0, 0, 0)
         : guest_mpeg_import(PB_NID_OUTPUT_BLOCK, (uint32_t)pb.channel, 0x8000u,
                             pb_audio_buf(played), 0, 0);
-    CHECK(sc->output2 ? r == 0u : r == (uint32_t)PB_FRAMES,
+    CHECK(r == (uint32_t)PB_FRAMES,
           "psmf-present: the production audio output handler accepts the block");
     pb_check_new_windows(sc);
 }

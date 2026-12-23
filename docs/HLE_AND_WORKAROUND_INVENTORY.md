@@ -46,13 +46,13 @@ names #341 on every entry and only shrinks: reviewing a handler retires its entr
 <!-- BEGIN GENERATED HLE STATUS CENSUS -->
 ### HLE Semantic Status Census
 
-Registered NIDs: **730** (dedicated **682**, fake_success **3**, controlled_unsupported **45**).
-Semantic handler census: **659** handlers across **30** API families, covering **689** handler-associated NID registrations.
+Registered NIDs: **731** (dedicated **683**, fake_success **3**, controlled_unsupported **45**).
+Semantic handler census: **660** handlers across **30** API families, covering **690** handler-associated NID registrations.
 
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
 | `complete` | 14 | 23 |
-| `partial` | 432 | 445 |
+| `partial` | 433 | 446 |
 | `compatibility` | 1 | 1 |
 | `controlled_unsupported` | 3 | 7 |
 | `unreviewed` | 209 | 213 |
@@ -62,7 +62,7 @@ Semantic handler census: **659** handlers across **30** API families, covering *
 | `newlib` | 0 | 0 | 0 | 0 | 1 | 1 | 1 |
 | `other` | 1 | 2 | 0 | 0 | 0 | 3 | 3 |
 | `sceAtrac` | 0 | 0 | 0 | 0 | 34 | 34 | 35 |
-| `sceAudio` | 0 | 12 | 0 | 0 | 5 | 17 | 18 |
+| `sceAudio` | 0 | 13 | 0 | 0 | 5 | 18 | 19 |
 | `sceAudiocodec` | 0 | 5 | 0 | 0 | 0 | 5 | 5 |
 | `sceCtrl` | 0 | 12 | 0 | 0 | 0 | 12 | 12 |
 | `sceDisplay` | 1 | 15 | 0 | 0 | 1 | 17 | 17 |
@@ -89,7 +89,7 @@ Semantic handler census: **659** handlers across **30** API families, covering *
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
 | `sceWlan` | 0 | 1 | 0 | 0 | 1 | 2 | 3 |
-| **Total** | **14** | **432** | **1** | **3** | **209** | **659** | **689** |
+| **Total** | **14** | **433** | **1** | **3** | **209** | **660** | **690** |
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -177,8 +177,12 @@ Semantic handler census: **659** handlers across **30** API families, covering *
   - Evidence: tools/psp_oracle/manifest.json:PSP-AUDIO-001
   - Evidence: tests/fixtures/psp_oracle/probe.c:run_audio_query
   - Evidence: PSP-AUDIO-001 cell: audio-ch-reserve
+- **`h_AudioOutput`** (`sceAudio`): `sceAudioOutput` (0x8c1009b2)
+  - Limitation: the non-blocking output with one volume; no PSP measurement of this API; a negative volume plays at the channel's own, PPSSPP-derived (caa91b54b535 Core/HLE/__sceAudio.cpp __AudioEnqueue) (#5652)
+  - Evidence: tests/native/hle_thread_selftest.c:test_audio_channel_volume_and_plain_output
+  - Evidence: PSPAutotests tests/audio/sceaudio/output.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, a third-party expectation file; corroboration only): the length for a first output and for NULL data, 0x80260002 for one straight after it, 0x8026000b for a volume of 65536 and up, and the length for a negative one
 - **`h_AudioOutput2Blocking`** (`sceAudio`): `sceAudioOutput2OutputBlocking` (0x2d53f36e)
-  - Limitation: audio-out2-output-blocking measures one valid silent 1024-sample block at volume 0x8000 and makes no acoustic claim; volumes above 0xFFFFF are refused with 0x8026000b following PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp, unmeasured; an unreadable buffer returns audio_output's 0x80000103 to the guest, a host contract that is unmeasured; the not-reserved code is not covered (#341)
+  - Limitation: audio-out2-output-blocking measures one valid silent 1024-sample block at volume 0x8000 and makes no acoustic claim; volumes above 0xFFFFF are refused with 0x8026000b following PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp, unmeasured; an unreadable buffer returns audio_output's 0x80000103 to the guest, a host contract that is unmeasured; the sample count it returns, and 0 for a NULL buffer, follow PSPAutotests tests/audio/sceaudio/output.expected (49ed32cd, corroboration only) (#5652); the not-reserved code is not covered (#341)
   - Evidence: tools/psp_oracle/manifest.json:PSP-AUDIO-001
   - Evidence: tests/fixtures/psp_oracle/probe.c:run_audio_query
   - Evidence: PSP-AUDIO-001 cell: audio-out2-output-blocking
@@ -194,7 +198,7 @@ Semantic handler census: **659** handlers across **30** API families, covering *
   - Evidence: tests/fixtures/psp_oracle/probe.c:run_audio_query
   - Evidence: PSP-AUDIO-001 cell: audio-out2-reserve
 - **`h_AudioOutput2Rest`** (`sceAudio`): `sceAudioOutput2GetRestSample` (0x647cef33)
-  - Limitation: the cells query rest samples on one valid 1024-sample Output2 reservation before and after one blocking output; the not-reserved code and other queue states are unmeasured (#341)
+  - Limitation: the cells query rest samples on one valid 1024-sample Output2 reservation before and after one blocking output; it answers on an SRC or Vaudio reservation too, and returns 0x80260008 with nothing reserved, as PSPAutotests tests/audio/output2/rest.expected and tests/audio/blocking/vaudio.expected (49ed32cd, corroboration only) record (#5652); other queue states are unmeasured, and a console counts whole blocks of the current length where this counts the queue (#341)
   - Evidence: tools/psp_oracle/manifest.json:PSP-AUDIO-001
   - Evidence: tests/fixtures/psp_oracle/probe.c:run_audio_query
   - Evidence: PSP-AUDIO-001 cells: audio-out2-query-before, audio-out2-query-after

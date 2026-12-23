@@ -2462,6 +2462,12 @@
     "name": "sceNetAdhocPtpRecv",
     "status": "partial"
   },
+  "0x8c1009b2": {
+    "classification": "dedicated",
+    "handler": "h_AudioOutput",
+    "name": "sceAudioOutput",
+    "status": "partial"
+  },
   "0x8c1e027d": {
     "classification": "controlled_unsupported",
     "handler": "h_MpegGetPcmAu",

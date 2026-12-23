@@ -1436,7 +1436,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/fixtures/psp_oracle/probe.c:run_audio_query",
             "PSP-AUDIO-001 cells: audio-out2-query-before, audio-out2-query-after",
         ],
-        "limitation": "the cells query rest samples on one valid 1024-sample Output2 reservation before and after one blocking output; the not-reserved code and other queue states are unmeasured (#341)",
+        "limitation": "the cells query rest samples on one valid 1024-sample Output2 reservation before and after one blocking output; it answers on an SRC or Vaudio reservation too, and returns 0x80260008 with nothing reserved, as PSPAutotests tests/audio/output2/rest.expected and tests/audio/blocking/vaudio.expected (49ed32cd, corroboration only) record (#5652); other queue states are unmeasured, and a console counts whole blocks of the current length where this counts the queue (#341)",
     },
     "h_AudioOutput2Blocking": {
         "status": "partial",
@@ -1445,7 +1445,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/fixtures/psp_oracle/probe.c:run_audio_query",
             "PSP-AUDIO-001 cell: audio-out2-output-blocking",
         ],
-        "limitation": "audio-out2-output-blocking measures one valid silent 1024-sample block at volume 0x8000 and makes no acoustic claim; volumes above 0xFFFFF are refused with 0x8026000b following PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp, unmeasured; an unreadable buffer returns audio_output's 0x80000103 to the guest, a host contract that is unmeasured; the not-reserved code is not covered (#341)",
+        "limitation": "audio-out2-output-blocking measures one valid silent 1024-sample block at volume 0x8000 and makes no acoustic claim; volumes above 0xFFFFF are refused with 0x8026000b following PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp, unmeasured; an unreadable buffer returns audio_output's 0x80000103 to the guest, a host contract that is unmeasured; the sample count it returns, and 0 for a NULL buffer, follow PSPAutotests tests/audio/sceaudio/output.expected (49ed32cd, corroboration only) (#5652); the not-reserved code is not covered (#341)",
     },
     "h_AudioOutput2Release": {
         "status": "partial",
@@ -1474,6 +1474,19 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSP-AUDIO-001 cells: audio-ch-output-blocking-0, audio-ch-output-blocking-1",
         ],
         "limitation": "the cells exercise two maximum-volume outputs with a valid silent stereo buffer and record timing and rest-length values, not audible output; mono, other volumes, invalid buffers, and error precedence are unmeasured; a channel of 8 or more (0x80260003) and an unreserved channel (0x80260001) are refused following PPSSPP caa91b54b535, corroborated by PSPAutotests output.expected for channel -1 and unreserved channel 5 (#341); while another thread waits in an output on the channel the call returns 0x80260002 at once and plays nothing, as PSPAutotests tests/audio/blocking/contend.expected (49ed32cd, corroboration only) records (#5649)",
+    },
+    "h_AudioOutput": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_audio_channel_volume_and_plain_output",
+            "PSPAutotests tests/audio/sceaudio/output.expected "
+            "(49ed32cd5890d3817d18d253fa7ea95b7faa8279, a third-party expectation file; corroboration "
+            "only): the length for a first output and for NULL data, 0x80260002 for one straight after "
+            "it, 0x8026000b for a volume of 65536 and up, and the length for a negative one",
+        ],
+        "limitation": "the non-blocking output with one volume; no PSP measurement of this API; a "
+        "negative volume plays at the channel's own, PPSSPP-derived (caa91b54b535 "
+        "Core/HLE/__sceAudio.cpp __AudioEnqueue) (#5652)",
     },
     # sceAudioOutputPannedBlocking (#341): no PSP record measures this API. The refusal codes
     # follow PPSSPP as a behaviour reference; PSPAutotests output.expected corroborates the

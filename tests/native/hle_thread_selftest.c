@@ -24751,6 +24751,9 @@ static void test_audio_regular_contract_safety(void) {
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SET_DATA_LEN, 1u, 64u, 0u) ==
                SCE_AUDIO_ERROR_NOT_INITIALIZED,
            "AudioSetChannelDataLen rejects an unreserved regular channel");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SET_DATA_LEN, 1u, 1000u, 0u) ==
+               SCE_AUDIO_ERROR_INVALID_SIZE,
+           "AudioSetChannelDataLen checks the length before the reservation");
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SET_DATA_LEN, 0xffffffffu, 64u, 0u) ==
                SCE_AUDIO_ERROR_INVALID_CH,
            "AudioSetChannelDataLen rejects an invalid channel before mutation");
@@ -24762,9 +24765,8 @@ static void test_audio_regular_contract_safety(void) {
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CHANGE_CHANNEL_CONFIG, 8u, 0u, 0u) ==
                SCE_AUDIO_ERROR_INVALID_CH,
            "AudioChangeChannelConfig rejects out-of-range channel 8");
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CHANGE_CHANNEL_CONFIG, 1u, 0u, 0u) ==
-               SCE_AUDIO_ERROR_NOT_INITIALIZED,
-           "AudioChangeChannelConfig rejects an unreserved regular channel");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CHANGE_CHANNEL_CONFIG, 1u, 0u, 0u) == 0x80260008u,
+           "AudioChangeChannelConfig rejects an unreserved regular channel with 0x80260008");
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CHANGE_CHANNEL_CONFIG, 0u, 1u, 0u) ==
                SCE_AUDIO_ERROR_INVALID_FORMAT,
            "AudioChangeChannelConfig rejects an invalid format");
@@ -25231,9 +25233,9 @@ static void test_audio_regular_output_refuses_bad_channels(void) {
            "Output2 output with an unreadable buffer returns ILLEGAL_ADDR, not success");
     expect(s_audio_push_calls == 0u && sr_hle_test_audio_wait_total_us() == 0u,
            "the refused Output2 output hands the host nothing and never waits");
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0x8000u, STEREO_BUF, 0u) == 0u &&
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0x8000u, STEREO_BUF, 0u) == 64u &&
                s_audio_push_calls == 1u,
-           "Output2 output with a readable buffer still returns 0 and plays");
+           "Output2 output with a readable buffer returns its length and plays");
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RELEASE, 0u, 0u, 0u) == 0u,
            "Output2 releases");
 
@@ -25301,6 +25303,62 @@ static void test_audio_regular_output_refuses_bad_volumes(void) {
            "AudioOutputPanned takes a negative volume, as the reference does");
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RELEASE, 0u, 0u, 0u) == 0u,
            "volume fixture releases its channel");
+    sr_hle_test_audio_reset();
+    audio_fixture_reset();
+    reset_fixture();
+}
+
+/* The channel's own volume and sceAudioOutput (#5652). A negative volume plays at the volume the
+ * last output or sceAudioChangeChannelVolume gave the channel, per side: PPSSPP-derived, not
+ * PSP-measured (hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b, Core/HLE/__sceAudio.cpp,
+ * __AudioEnqueue). sceAudioOutput: PSPAutotests tests/audio/sceaudio/output.expected at
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a PSP; corroborative here).
+ *
+ * MUTANT: mask the volume to 16 bits again -- -1 is mixed at 0xFFFF.
+ * MUTANT: drop the 0x8c1009b2 registration -- the first sceAudioOutput stops the run. */
+static void test_audio_channel_volume_and_plain_output(void) {
+    enum {
+        STEREO_BUF = 0x08a00000u,
+        NID_SCE_AUDIO_OUTPUT = 0x8c1009b2u,
+        NID_SCE_AUDIO_OUTPUT_PANNED = 0xe2d56b2du,
+        KEEP = 0xffffffffu,
+    };
+    CpuState cpu;
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_audio_reset();
+    audio_fixture_reset();
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 64u, 0u) == 0u,
+           "channel volume: a channel is reserved");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CHANGE_VOLUME, 0u, 0x4000u, 0x2000u) == 0u &&
+               audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, KEEP, STEREO_BUF) == 64u &&
+               s_audio_push_calls == 1u && s_audio_push_vol_l == 0x4000 && s_audio_push_vol_r == 0x2000,
+           "channel volume: a blocking output at -1 plays at the volume the channel was given");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x8000u, STEREO_BUF) == 64u &&
+               audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x80000000u, STEREO_BUF) == 64u &&
+               s_audio_push_calls == 3u && s_audio_push_vol_l == 0x8000 && s_audio_push_vol_r == 0x8000,
+           "channel volume: a negative volume keeps the last output's");
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[5] = KEEP; cpu.r[6] = 0x1000u; cpu.r[7] = STEREO_BUF;
+    expect(sr_syscall(&cpu, NID_SCE_AUDIO_OUTPUT_PANNED) == 64u && s_audio_push_vol_l == 0x8000 &&
+               s_audio_push_vol_r == 0x1000,
+           "channel volume: a panned output keeps only the negative side");
+
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT, 0u, 0x7000u, STEREO_BUF) == 64u &&
+               s_audio_push_calls == 5u && s_audio_push_vol_l == 0x7000 && s_audio_push_vol_r == 0x7000,
+           "sceAudioOutput plays one volume on both sides and returns the length");
+    s_audio_queue_result = 64;
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT, 0u, 0x7000u, STEREO_BUF) == 0x80260002u &&
+               s_audio_push_calls == 5u,
+           "sceAudioOutput is refused as busy while the last buffer plays, and does not wait");
+    s_audio_queue_result = 0;
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT, 0u, KEEP, STEREO_BUF) == 64u && s_audio_push_vol_l == 0x7000,
+           "sceAudioOutput takes a negative volume");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT, 0u, 0x10000u, STEREO_BUF) == SCE_AUDIO_ERROR_INVALID_VOL &&
+               audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT, 8u, 0x7000u, STEREO_BUF) == SCE_AUDIO_ERROR_INVALID_CH &&
+               audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT, 5u, 0x7000u, STEREO_BUF) == SCE_AUDIO_ERROR_NOT_INITIALIZED &&
+               s_audio_push_calls == 6u,
+           "sceAudioOutput refuses a bad volume, a bad channel and an unreserved one as its siblings do");
     sr_hle_test_audio_reset();
     audio_fixture_reset();
     reset_fixture();
@@ -25477,13 +25535,12 @@ static void test_audio_output2_reserve_codes(void) {
            "Output2Reserve accepts 4111 samples");
 }
 
-/* sceAudioOutput2ChangeLength (HLE test-gap audit 2026-11-30). PPSSPP-derived, not PSP-measured:
- * hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b, Core/HLE/sceAudio.cpp,
- * sceAudioOutput2ChangeLength refuses an unreserved channel with 0x80260008 and a length outside
- * 17..4111 with 0x80260006, and an accepted length is what the next output plays. A refused change
- * keeps the length. Entered through the production NIDs; the played length is the frame count
- * the output hands the host. PPSSPP checks the length before the reservation; a call failing both
- * is unmeasured and not asserted. */
+/* sceAudioOutput2ChangeLength (HLE test-gap audit 2026-11-30). PSPAutotests
+ * tests/audio/blocking/errors.expected at 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a
+ * PSP; corroborative here): an unreserved channel answers 0x80260008 and a length outside 17..4111
+ * 0x80260006, reserved or not. An accepted length is what the next output plays, and a refused
+ * change keeps the length. Entered through the production NIDs; the played length is the frame
+ * count the output hands the host. */
 #define NID_SCE_AUDIO_OUTPUT2_CHANGE_LENGTH 0x63f2889cu
 static void test_audio_output2_change_length(void) {
     enum { OUT_BUF = 0x08a00000u };   /* 4111 stereo frames: 16444 bytes inside the arena */
@@ -25494,20 +25551,22 @@ static void test_audio_output2_change_length(void) {
     audio_fixture_reset();
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_CHANGE_LENGTH, 256u, 0u, 0u) == 0x80260008u,
            "Output2ChangeLength on an unreserved channel returns 0x80260008");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_CHANGE_LENGTH, 0u, 0u, 0u) == 0x80260006u,
+           "Output2ChangeLength checks the length before the reservation");
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RESERVE, 64u, 0u, 0u) == 0u,
            "Output2 reserves a 64-sample channel");
     static const uint32_t bad[] = {0u, 16u, 4112u, 65472u, 0xffffffffu};
     for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
         expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_CHANGE_LENGTH, bad[i], 0u, 0u) == 0x80260006u,
                "Output2ChangeLength refuses a length outside 17..4111 with 0x80260006");
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0x8000u, OUT_BUF, 0u) == 0u &&
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0x8000u, OUT_BUF, 0u) == 64u &&
                s_audio_push_calls == 1u && s_audio_push_frames == 64,
            "a refused length change keeps the reserved 64 samples");
     static const uint32_t good[] = {17u, 4111u, 1024u};
     for (unsigned i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
         expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_CHANGE_LENGTH, good[i], 0u, 0u) == 0u,
                "Output2ChangeLength accepts a length inside 17..4111");
-        expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0x8000u, OUT_BUF, 0u) == 0u &&
+        expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0x8000u, OUT_BUF, 0u) == good[i] &&
                    s_audio_push_calls == 2u + i && s_audio_push_frames == (int)good[i],
                "the next Output2 output plays the changed length");
     }
@@ -25517,6 +25576,61 @@ static void test_audio_output2_change_length(void) {
            "Output2ChangeLength after the release returns 0x80260008");
     sr_hle_test_audio_reset();
     audio_fixture_reset();
+}
+
+/* The Output2 channel under every name it is reserved by (#5652). PSPAutotests
+ * tests/audio/output2/{rest,changelength}.expected, tests/audio/blocking/vaudio.expected and
+ * tests/audio/sceaudio/output.expected at 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a
+ * PSP; corroborative here): GetRestSample and ChangeLength answer on an SRC reservation, the rest
+ * query on a Vaudio one, and an Output2 output returns its sample count, or 0 for a NULL buffer. */
+static void test_audio_output2_calls_on_an_src_reservation(void) {
+    enum { OUT_BUF = 0x08a00000u };
+    CpuState cpu;
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_audio_reset();
+    audio_fixture_reset();
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_REST_SAMPLE, 0u, 0u, 0u) == 0x80260008u,
+           "the rest query on nothing reserved returns 0x80260008");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RESERVE, 4096u, 44100u, 2u) == 0u, "SRC reserves");
+    s_audio_queue_result = 64;
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_REST_SAMPLE, 0u, 0u, 0u) == 64u,
+           "GetRestSample answers on an SRC reservation");
+    s_audio_queue_result = 0;
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_CHANGE_LENGTH, 64u, 0u, 0u) == 0u &&
+               audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_OUTPUT_BLOCKING, 0x8000u, OUT_BUF, 0u) == 64u &&
+               s_audio_push_frames == 64,
+           "ChangeLength sets the length of an SRC reservation");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RELEASE, 0u, 0u, 0u) == 0u &&
+               audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_CHANGE_LENGTH, 64u, 0u, 0u) == 0x80260008u,
+           "after the SRC release ChangeLength returns 0x80260008");
+
+    /* The rest is in the reservation's samples: 4096 mixer frames are 2048 samples at 22050 Hz. */
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RESERVE, 2048u, 22050u, 2u) == 0u, "SRC reserves at 22050 Hz");
+    s_audio_queue_result = 4096;
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_REST_SAMPLE, 0u, 0u, 0u) == 2048u,
+           "GetRestSample counts a 22050 Hz block in its own samples");
+    s_audio_queue_result = 1;
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_REST_SAMPLE, 0u, 0u, 0u) == 1u,
+           "the last frame still counts as queued");
+    s_audio_queue_result = 0;
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RELEASE, 0u, 0u, 0u) == 0u, "SRC releases");
+
+    expect(audio_dispatch(&cpu, NID_SCE_VAUDIO_CH_RESERVE, 2048u, 44100u, 2u) == 0u, "Vaudio reserves");
+    s_audio_queue_result = 2048;
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_REST_SAMPLE, 0u, 0u, 0u) == 2048u,
+           "GetRestSample answers on a Vaudio reservation");
+    s_audio_queue_result = 0;
+    expect(audio_dispatch(&cpu, NID_SCE_VAUDIO_CH_RELEASE, 0u, 0u, 0u) == 0u, "Vaudio releases");
+
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RESERVE, 256u, 0u, 0u) == 0u, "Output2 reserves");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0x8000u, OUT_BUF, 0u) == 256u,
+           "an Output2 output returns its sample count");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0x8000u, 0u, 0u) == 0u,
+           "an Output2 output of a NULL buffer returns 0");
+    sr_hle_test_audio_reset();
+    audio_fixture_reset();
+    reset_fixture();
 }
 
 /* The Output2/SRC blocking outputs accept volumes up to 0xFFFFF (PPSSPP-derived, unmeasured
@@ -25537,14 +25651,14 @@ static void test_audio_output2_and_src_accept_volumes_to_0xfffff(void) {
     audio_fixture_reset();
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RESERVE, 64u, 0u, 0u) == 0u,
            "Output2 reserves a 64-sample channel");
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0x8001u, OUT_BUF, 0u) == 0u &&
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0x8001u, OUT_BUF, 0u) == 64u &&
                s_audio_push_calls == 1u && s_audio_push_vol_l == 0x8001 &&
                s_audio_push_vol_r == 0x8001,
            "Output2 output at volume 0x8001 is accepted and mixed at that volume");
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0xffffu, OUT_BUF, 0u) == 0u &&
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0xffffu, OUT_BUF, 0u) == 64u &&
                s_audio_push_calls == 2u && s_audio_push_vol_l == 0xffff,
            "Output2 output at volume 0xFFFF is accepted and mixed");
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0xfffffu, OUT_BUF, 0u) == 0u &&
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0xfffffu, OUT_BUF, 0u) == 64u &&
                s_audio_push_calls == 3u && s_audio_push_vol_l == 0xfffff,
            "Output2 output at volume 0xFFFFF is accepted and mixed");
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0x100000u, OUT_BUF, 0u) ==
@@ -26226,7 +26340,7 @@ static void audio_sim_outputs(uint32_t outputs, AudioSimRun *r) {
             if (ret != s_audio_sim_frames) returns_ok = 0;
         } else if (s_audio_sim_api == AUDIO_SIM_OUTPUT2) {
             ret = audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0x8000u, AUDIO_SIM_BUF, 0u);
-            if (ret != 0u) returns_ok = 0;
+            if (ret != s_audio_sim_frames) returns_ok = 0;
         } else {
             ret = audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_OUTPUT_BLOCKING, 0x8000u, AUDIO_SIM_BUF, 0u);
             if (ret != s_audio_sim_frames) returns_ok = 0;
@@ -36926,17 +37040,16 @@ static void test_td24b_cheap_hle_batch(void) {
     expect(td24b_dispatch4(NID_SCE_AUDIO_CHANGE_VOLUME, 0xffffffffu, 0x8000u, 0x8000u, 0u) ==
                SCE_AUDIO_ERROR_INVALID_CH,
            "AudioChangeChannelVolume rejects a wrapped channel before touching state");
-    expect(td24b_dispatch4(NID_SCE_AUDIO_CHANGE_VOLUME, 2u, 0x8000u, 0x8000u, 0u) ==
-               SCE_AUDIO_ERROR_NOT_INITIALIZED,
-           "AudioChangeChannelVolume rejects an unreserved channel");
-    expect(sr_hle_test_audio_volume(2u, &left, &right) && left == 0u && right == 0u,
-           "unreserved-channel rejection retains no volume");
+    expect(td24b_dispatch4(NID_SCE_AUDIO_CHANGE_VOLUME, 2u, 0x8000u, 0x8000u, 0u) == 0u,
+           "AudioChangeChannelVolume answers 0 on an unreserved channel");
     expect(td24b_dispatch4(NID_SCE_AUDIO_CH_RESERVE, 2u, 64u, 0u, 0u) == 2u,
            "volume fixture reserves regular channel 2");
-    expect(td24b_dispatch4(NID_SCE_AUDIO_CHANGE_VOLUME, 2u, 0x8001u, 0x8000u, 0u) ==
+    expect(sr_hle_test_audio_volume(2u, &left, &right) && left == 0u && right == 0u,
+           "a reservation starts at volume 0");
+    expect(td24b_dispatch4(NID_SCE_AUDIO_CHANGE_VOLUME, 2u, 0x10000u, 0x4000u, 0u) ==
                SCE_AUDIO_ERROR_INVALID_VOL,
            "AudioChangeChannelVolume rejects an over-maximum left volume");
-    expect(td24b_dispatch4(NID_SCE_AUDIO_CHANGE_VOLUME, 2u, 0x8000u, 0x8001u, 0u) ==
+    expect(td24b_dispatch4(NID_SCE_AUDIO_CHANGE_VOLUME, 2u, 0x4000u, 0x10000u, 0u) ==
                SCE_AUDIO_ERROR_INVALID_VOL,
            "AudioChangeChannelVolume rejects an over-maximum right volume");
     expect(sr_hle_test_audio_volume(2u, &left, &right) && left == 0u && right == 0u,
@@ -36945,22 +37058,22 @@ static void test_td24b_cheap_hle_batch(void) {
            "AudioChangeChannelVolume accepts an asymmetric in-range pair");
     expect(sr_hle_test_audio_volume(2u, &left, &right) && left == 0x4000u && right == 0x2000u,
            "accepted volumes are retained per channel, left and right independently");
-    expect(td24b_dispatch4(NID_SCE_AUDIO_CHANGE_VOLUME, 2u, 0x8001u, 0x8001u, 0u) ==
+    expect(td24b_dispatch4(NID_SCE_AUDIO_CHANGE_VOLUME, 2u, 0x10000u, 0x10000u, 0u) ==
                SCE_AUDIO_ERROR_INVALID_VOL,
            "a later invalid change still reports INVALID_VOL");
     expect(sr_hle_test_audio_volume(2u, &left, &right) && left == 0x4000u && right == 0x2000u,
            "a rejected change does not clobber the previously retained pair");
     expect(sr_hle_test_audio_volume(3u, &left, &right) && left == 0u && right == 0u,
            "retained volumes do not leak across channels");
-    expect(td24b_dispatch4(NID_SCE_AUDIO_CHANGE_VOLUME, 2u, 0x8000u, 0x8000u, 0u) == 0u,
-           "AudioChangeChannelVolume accepts the 0x8000 maximum pair");
-    expect(sr_hle_test_audio_volume(2u, &left, &right) && left == 0x8000u && right == 0x8000u,
+    expect(td24b_dispatch4(NID_SCE_AUDIO_CHANGE_VOLUME, 2u, 0xffffffffu, 0x3000u, 0u) == 0u &&
+               sr_hle_test_audio_volume(2u, &left, &right) && left == 0x4000u && right == 0x3000u,
+           "a negative volume leaves its side as it was");
+    expect(td24b_dispatch4(NID_SCE_AUDIO_CHANGE_VOLUME, 2u, 0xffffu, 0xffffu, 0u) == 0u,
+           "AudioChangeChannelVolume accepts the 0xFFFF maximum pair");
+    expect(sr_hle_test_audio_volume(2u, &left, &right) && left == 0xffffu && right == 0xffffu,
            "the maximum pair overwrites the retained volumes");
     expect(td24b_dispatch4(NID_SCE_AUDIO_CH_RELEASE, 2u, 0u, 0u, 0u) == 0u,
            "volume fixture releases channel 2");
-    expect(td24b_dispatch4(NID_SCE_AUDIO_CHANGE_VOLUME, 2u, 0x1000u, 0x1000u, 0u) ==
-               SCE_AUDIO_ERROR_NOT_INITIALIZED,
-           "AudioChangeChannelVolume rejects a released channel again");
 
     /* ---- 2+3. sceKernelDisableSubIntr / sceKernelReleaseSubIntrHandler ---- */
     reset_fixture();
@@ -84678,10 +84791,12 @@ static int hle_selftest_main(int argc, char **argv) {
     test_audio_output_is_free_after_its_waiting_thread_ends();
     test_audio_regular_output_refuses_bad_channels();
     test_audio_regular_output_refuses_bad_volumes();
+    test_audio_channel_volume_and_plain_output();
     test_audio_output_panned_blocking_unreserved_channel();
     test_audio_output2_release_refuses_while_queued();
     test_audio_output2_reserve_codes();
     test_audio_output2_change_length();
+    test_audio_output2_calls_on_an_src_reservation();
     test_audio_resampler_quality_and_streaming();
     test_audio_src_matches_the_measured_contract();
     test_audio_src_plays_every_psp_rate();

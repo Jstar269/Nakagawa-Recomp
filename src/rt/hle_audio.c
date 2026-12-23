@@ -42,6 +42,7 @@ extern void sr_audio_push_wide(int ch, const int16_t *lr, const int32_t *wide, i
 #define AUDIO_OUTPUT2_CHANNEL 8u
 static int s_audio_ch[9], s_audio_fmt[9];   /* regular fmt: 0=stereo, 0x10=mono */
 static uint32_t s_audio_len[9];
+static uint32_t s_audio_volL[8], s_audio_volR[8];   /* a regular channel's volumes; 0 when reserved */
 /* sceAudioSRC* shares slot 8 with Output2: the PSP-3000 refused either API's reserve with
  * 0x80268002 while the other held it, in both orders (PSP-HLE-AUDIO-SRC-001). sceVaudio plays
  * through the same converter, so the slot also records which of the two APIs reserved it. */
@@ -142,11 +143,11 @@ static uint32_t h_AudioChReserve(CpuState *s) {
         return SCE_AUDIO_ERROR_INVALID_FORMAT;
     if (s_audio_ch[ch]) return SCE_AUDIO_ERROR_INVALID_CH;
     s_audio_ch[ch] = 1;
+    s_audio_volL[ch] = s_audio_volR[ch] = 0u;
     s_audio_len[ch] = A1;
     s_audio_fmt[ch] = (int)A2;
     return (uint32_t)ch;
 }
-static uint32_t s_audio_volL[8], s_audio_volR[8];
 /* sceAudioChRelease(ch): only a reserved regular channel releases, and with it goes the length,
  * format and retained volumes the reservation set, so nothing of it outlives the channel. The two
  * refusals are PPSSPP-derived, not PSP-measured: hrydgard/ppsspp
@@ -166,28 +167,31 @@ static uint32_t h_AudioChRelease(CpuState *s) {
 }
 static uint32_t h_AudioSetChannelDataLen(CpuState *s) {
     if (A0 >= 8u) return SCE_AUDIO_ERROR_INVALID_CH;
-    if (!s_audio_ch[A0]) return SCE_AUDIO_ERROR_NOT_INITIALIZED;
+    /* The length before the reservation: errors.expected (below) gives 0x80260006 for a bad length
+     * on a channel that is not reserved. */
     if (!audio_regular_sample_count_valid(A1)) return SCE_AUDIO_ERROR_INVALID_SIZE;
+    if (!s_audio_ch[A0]) return SCE_AUDIO_ERROR_NOT_INITIALIZED;
     if (audio_waiting(A0)) return SCE_AUDIO_ERROR_OUTPUT_BUSY;
     s_audio_len[A0] = A1;
     return 0;
 }
-/* sceAudioChangeChannelVolume(ch, leftvol, rightvol): retain the requested
- * output levels for a reserved regular channel. Public behaviour reference:
- * PSPSDK src/audio/pspaudio.h (sceAudioChangeChannelVolume) and PPSSPP
- * Core/HLE/sceAudio.cpp, which keep per-channel volumes as channel state.
- * Errors reuse the neighbouring regular-audio codes. The 0x8000 volume ceiling is
- * unmeasured: PPSSPP's docs/sceAudio.md records 0xFFFF for this call. Whether
- * the retained levels multiply the per-call volumes handed to the
- * OutputBlocking family, and the power-on default level, are UNMEASURED here:
- * mixing still consumes the per-call volumes only. The levels are declared above, with the
- * release that clears them. */
+/* sceAudioChangeChannelVolume(ch, leftvol, rightvol): the channel's volumes, which an output with a
+ * negative volume plays at (audio_regular_volume). The codes are those PSPAutotests
+ * tests/audio/blocking/errors.expected records (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded
+ * on a PSP; corroborative, not measured by this project): 0x8026000b above 0xFFFF on either side,
+ * 0x80260003 for channel 8, and 0 for 0xFFFF, for a negative left volume and for a channel that is
+ * not reserved. That a negative side stays as it was, and that the volume is checked first, is
+ * PPSSPP-derived, not PSP-measured (hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b,
+ * Core/HLE/sceAudio.cpp, sceAudioChangeChannelVolume). Sound already handed over keeps its volume. */
+static int audio_regular_volume_bad(uint32_t vol) { return (int32_t)vol > 0xFFFF; }
+static void audio_set_channel_volume(uint32_t ch, int left, int right) {
+    if (left >= 0) s_audio_volL[ch] = (uint32_t)left;
+    if (right >= 0) s_audio_volR[ch] = (uint32_t)right;
+}
 static uint32_t h_AudioChangeChannelVolume(CpuState *s) {
+    if (audio_regular_volume_bad(A1) || audio_regular_volume_bad(A2)) return SCE_AUDIO_ERROR_INVALID_VOL;
     if (A0 >= 8u) return SCE_AUDIO_ERROR_INVALID_CH;
-    if (!s_audio_ch[A0]) return SCE_AUDIO_ERROR_NOT_INITIALIZED;
-    if (A1 > 0x8000u || A2 > 0x8000u) return SCE_AUDIO_ERROR_INVALID_VOL;
-    s_audio_volL[A0] = A1;
-    s_audio_volR[A0] = A2;
+    audio_set_channel_volume(A0, (int)A1, (int)A2);
     return 0;
 }
 /* Read a guest sample buffer, expand mono to stereo, hand to the backend, then block until
@@ -606,6 +610,24 @@ static void audio_block_until_two_periods(uint32_t ch, uint32_t period, uint32_t
 
 static const int32_t *sas_wide_for_output(uint32_t buf, uint32_t n, const int16_t *lr);
 
+/* The volumes a regular output plays at. A volume of 0 or more becomes the channel's; a negative
+ * one leaves that side as the last output or sceAudioChangeChannelVolume set it (#5652), 0 on a
+ * channel nobody gave one. PPSSPP-derived, not PSP-measured: hrydgard/ppsspp
+ * caa91b54b53585811b0fd84405ea04aec72a952b, Core/HLE/__sceAudio.cpp, __AudioEnqueue, and
+ * Core/HLE/sceAudio.cpp, sceAudioChReserve. Corroborative only: a note in PSPAutotests
+ * tests/audio/sceaudio/output.c, whose author heard a negative volume play at a default. */
+static void audio_regular_volume(uint32_t ch, int *left, int *right) {
+    static int noted;
+    if ((*left < 0 || *right < 0) && !noted) {
+        noted = 1;
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: an output on channel %u with a "
+                        "negative volume plays at the channel's own volume\n", ch);
+    }
+    audio_set_channel_volume(ch, *left, *right);
+    *left = (int)s_audio_volL[ch];
+    *right = (int)s_audio_volR[ch];
+}
+
 /* `ch` is a regular channel the caller checked (audio_regular_output_refusal) or the
  * Output2/SRC slot 8; anything else is refused here too, before any state is read. A blocking
  * output waits out the queue below; a non-blocking one (sceAudioOutputPanned) never waits and is
@@ -638,6 +660,7 @@ static uint32_t audio_output_mode(CpuState *s, uint32_t ch, uint32_t buf, int vo
      * host queue at all (-1) nothing is known to be playing, so the buffer is taken. */
     if (!blocking && hle_audio_queued((int)ch) > 0) return SCE_AUDIO_ERROR_OUTPUT_BUSY;
 
+    if (ch < AUDIO_OUTPUT2_CHANNEL) audio_regular_volume(ch, &voll, &volr);
     if (audio_stat_on()) audio_note_buf(ch, buf);
     if (buf && n > 0 && n <= 65536) {
         static int16_t lr[65536 * 2];
@@ -704,23 +727,21 @@ static uint32_t audio_regular_output_refusal(const char *call, uint32_t ch) {
  * signed int (a negative one is taken), sceAudioOutputPannedBlocking compares the two ORed as
  * unsigned (a negative one is refused). Corroborative only: PSPAutotests
  * tests/audio/sceaudio/output.expected at ea71108f00933712c4662276261b39cd42249b1e records
- * 0x8026000b for 65536 and up on all three, and for a negative volume on PannedBlocking alone. A
- * taken volume is still masked to its low 16 bits for the mixer, as before. */
-static int audio_regular_volume_bad(uint32_t vol) { return (int32_t)vol > 0xFFFF; }
+ * 0x8026000b for 65536 and up on all three, and for a negative volume on PannedBlocking alone. */
 
 static uint32_t h_AudioOutputBlocking(CpuState *s) {
     /* sceAudioOutputBlocking(ch, vol, buf) */
     if (audio_regular_volume_bad(A1)) return SCE_AUDIO_ERROR_INVALID_VOL;
     const uint32_t refused = audio_regular_output_refusal("sceAudioOutputBlocking", A0);
     if (refused) return refused;
-    return audio_output(s, A0, A2, (int)(A1 & 0xFFFF), (int)(A1 & 0xFFFF));
+    return audio_output(s, A0, A2, (int)A1, (int)A1);
 }
 static uint32_t h_AudioOutputPannedBlocking(CpuState *s) {
     /* sceAudioOutputPannedBlocking(ch, leftvol, rightvol, buf) */
     if ((A1 | A2) > 0xFFFFu) return SCE_AUDIO_ERROR_INVALID_VOL;
     const uint32_t refused = audio_regular_output_refusal("sceAudioOutputPannedBlocking", A0);
     if (refused) return refused;
-    return audio_output(s, A0, A3, (int)(A1 & 0xFFFF), (int)(A2 & 0xFFFF));
+    return audio_output(s, A0, A3, (int)A1, (int)A2);
 }
 /* sceAudioOutputPanned(ch, leftvol, rightvol, buf): the non-blocking form. It hands the buffer over
  * and returns the sample count at once, or refuses it as busy (audio_output_mode); it never parks
@@ -729,12 +750,25 @@ static uint32_t h_AudioOutputPanned(CpuState *s) {
     if (audio_regular_volume_bad(A1) || audio_regular_volume_bad(A2)) return SCE_AUDIO_ERROR_INVALID_VOL;
     const uint32_t refused = audio_regular_output_refusal("sceAudioOutputPanned", A0);
     if (refused) return refused;
-    return audio_output_mode(s, A0, A3, (int)(A1 & 0xFFFF), (int)(A2 & 0xFFFF), 0);
+    return audio_output_mode(s, A0, A3, (int)A1, (int)A2, 0);
 }
+/* sceAudioOutput(ch, vol, buf): the same with one volume for both sides (PSPSDK
+ * src/audio/pspaudio.h). PSPAutotests tests/audio/sceaudio/output.expected (49ed32cd, recorded on a
+ * PSP; corroborative) gives the length for a first output, 0x80260002 for one straight after it, and
+ * sceAudioOutputPanned's volume codes. */
+static uint32_t h_AudioOutput(CpuState *s) {
+    if (audio_regular_volume_bad(A1)) return SCE_AUDIO_ERROR_INVALID_VOL;
+    const uint32_t refused = audio_regular_output_refusal("sceAudioOutput", A0);
+    if (refused) return refused;
+    return audio_output_mode(s, A0, A2, (int)A1, (int)A1, 0);
+}
+/* sceAudioChangeChannelConfig(ch, format). 0x80260008 on a channel that is not reserved is what
+ * PSPAutotests tests/audio/blocking/errors.expected records (49ed32cd, recorded on a PSP;
+ * corroborative); PPSSPP refuses the change while a buffer plays too, which has no recording. */
 static uint32_t h_AudioChangeChannelConfig(CpuState *s) {
     (void)s;
     if (A0 >= 8u) return SCE_AUDIO_ERROR_INVALID_CH;
-    if (!s_audio_ch[A0]) return SCE_AUDIO_ERROR_NOT_INITIALIZED;
+    if (!s_audio_ch[A0]) return SCE_AUDIO_ERROR_NOT_RESERVED;
     if (audio_waiting(A0)) return SCE_AUDIO_ERROR_OUTPUT_BUSY;
     if (A1 != PSP_AUDIO_FORMAT_STEREO && A1 != PSP_AUDIO_FORMAT_MONO)
         return SCE_AUDIO_ERROR_INVALID_FORMAT;
@@ -757,6 +791,7 @@ void hle_register_regular_audio_handlers(void) {
     sr_hle_register(0x6fc46853, "sceAudioChRelease", h_AudioChRelease);
     sr_hle_register(0x136caf51, "sceAudioOutputBlocking", h_AudioOutputBlocking);
     sr_hle_register(0x13f592bc, "sceAudioOutputPannedBlocking", h_AudioOutputPannedBlocking);
+    sr_hle_register(0x8c1009b2, "sceAudioOutput", h_AudioOutput);
     sr_hle_register(0xe2d56b2d, "sceAudioOutputPanned", h_AudioOutputPanned);
     sr_hle_register(0x95fd0c2d, "sceAudioChangeChannelConfig", h_AudioChangeChannelConfig);
     sr_hle_register(0xb011922f, "sceAudioGetChannelRestLength", h_AudioRestLen);
@@ -775,8 +810,12 @@ void hle_register_regular_audio_handlers(void) {
     sr_hle_register(0xcb2e439e, "sceAudioSetChannelDataLen", h_AudioSetChannelDataLen);
 }
 
-/* Slot 8 reserved through sceAudioOutput2Reserve, as opposed to sceAudioSRCChReserve. Using one
- * API's call on the other's reservation is unmeasured; it is refused as "not reserved". */
+/* Slot 8 reserved through sceAudioOutput2Reserve, as opposed to sceAudioSRCChReserve. An output or
+ * a release through one API on the other's reservation is refused here as "not reserved", which is
+ * unmeasured. The rest query and the length change take any reservation: it is one channel, and
+ * PSPAutotests tests/audio/output2/{rest,changelength}.expected (49ed32cd, recorded on a PSP;
+ * corroborative) records both on an SRC reservation, and tests/audio/blocking/vaudio.expected the
+ * rest query on a Vaudio one. */
 static int audio_output2_reserved(void) {
     return s_audio_ch[AUDIO_OUTPUT2_CHANNEL] && !s_audio_src_owned;
 }
@@ -811,32 +850,35 @@ static uint32_t h_AudioOutput2Release(CpuState *s) {
     s_audio_len[AUDIO_OUTPUT2_CHANNEL] = 0;
     return 0;
 }
-/* sceAudioOutput2ChangeLength(samples): the reserved Output2 channel takes a new block length of
- * 17..4111 samples, which the next sceAudioOutput2OutputBlocking plays; an unreserved channel
- * answers 0x80260008 and a length outside the range 0x80260006, leaving the length as it was
- * (hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b, Core/HLE/sceAudio.cpp,
- * sceAudioOutput2ChangeLength; PPSSPP-derived, not PSP-measured).  PPSSPP checks the length
- * first; which of the two a call failing both returns is unmeasured, and the reservation check
- * stays first here, as it does in sceAudioOutput2Reserve. */
+/* sceAudioOutput2ChangeLength(samples): the reserved channel takes a new block length of 17..4111
+ * samples, which the next output plays. A length outside the range answers 0x80260006, also on a
+ * channel that is not reserved, and leaves the length as it was; a good length on an unreserved
+ * channel answers 0x80260008 (PSPAutotests tests/audio/blocking/errors.expected, 49ed32cd, recorded
+ * on a PSP; corroborative). */
 static uint32_t h_AudioOutput2ChangeLength(CpuState *s) {
-    if (!audio_output2_reserved()) return SCE_AUDIO_ERROR_NOT_RESERVED;
     if (A0 < 17u || A0 > 4111u) return SCE_AUDIO_ERROR_INVALID_SIZE;
+    if (!s_audio_ch[AUDIO_OUTPUT2_CHANNEL]) return SCE_AUDIO_ERROR_NOT_RESERVED;
     s_audio_len[AUDIO_OUTPUT2_CHANNEL] = A0;
     return 0;
 }
+/* A played block returns its sample count and a NULL buffer 0 (PSPAutotests
+ * tests/audio/sceaudio/output.expected, 49ed32cd, recorded on a PSP; corroborative). */
 static uint32_t h_AudioOutput2Blocking(CpuState *s) {
     if (!audio_output2_reserved()) return SCE_AUDIO_ERROR_NOT_RESERVED;
     if (A0 > SCE_AUDIO_OUTPUT2_VOLUME_MAX) return SCE_AUDIO_ERROR_INVALID_VOL;
-    /* A refusal (an unreadable buffer) reaches the guest; a played block returns 0. */
     const uint32_t r = audio_output(s, AUDIO_OUTPUT2_CHANNEL, A1, (int)A0, (int)A0);
-    if (r >= 0x80000000u) return r;
-    return 0;
+    return A1 || r >= 0x80000000u ? r : 0u;
 }
+/* The queue in the reservation's own samples: a guest that reserved another rate than the mixer's
+ * counts its blocks, not the frames they became. Rounded up, so it reads 0 only when nothing is
+ * queued. */
 static uint32_t h_AudioOutput2Rest(CpuState *s) {
     (void)s;
-    if (!audio_output2_reserved()) return SCE_AUDIO_ERROR_NOT_RESERVED;
-    int queued = hle_audio_queued(AUDIO_OUTPUT2_CHANNEL);
-    return queued > 0 ? (uint32_t)queued : 0u;
+    if (!s_audio_ch[AUDIO_OUTPUT2_CHANNEL]) return SCE_AUDIO_ERROR_NOT_RESERVED;
+    const int queued = hle_audio_queued(AUDIO_OUTPUT2_CHANNEL);
+    if (queued <= 0) return 0u;
+    if (!s_audio_src_owned || s_audio_src_freq == 44100u) return (uint32_t)queued;
+    return (uint32_t)(((uint64_t)(uint32_t)queued * s_audio_src_freq + 44099u) / 44100u);
 }
 
 /* sceAudioSRCChReserve / sceAudioSRCOutputBlocking / sceAudioSRCChRelease (issue #339).
