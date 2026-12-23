@@ -6752,8 +6752,12 @@ static void bezier_weight(float t, PatchWeight *w) {
     w->deriv[2]=3.0f*(2.0f-3.0f*t)*t;w->deriv[3]=3.0f*t2;
 }
 
-/* Scalar form of PPSSPP Spline3DWeight::CalcWeights, including open edge knots. */
+/* Scalar form of PPSSPP Spline3DWeight::CalcWeights, including open edge knots. One patch open at
+ * both edges has the knots 0,0,0,0,1,1,1,1, whose basis is the Bezier one, and a PSP draws it as
+ * that Bezier patch (#5689). bezier_weight gives its exact bits; the edge cases below each
+ * assume a neighbouring patch and would leave d41 at 1/2 instead of 1. */
 static void spline_weight(int patch,int tile,int tess,int patches,int type,PatchWeight *w) {
+    if(patches==1&&(type&3)==3){bezier_weight((float)tile/(float)tess,w);return;}
     float d30=1.0f/3.0f,d41=1.0f/3.0f,d52=1.0f/3.0f,d31=0.5f,d42=0.5f,d32=1.0f;
     if(type&1){if(patch==0){d30=1.0f;d41=0.5f;d31=1.0f;}else if(patch==1)d30=0.5f;}
     if(type&2){if(patch==patches-1){d41=0.5f;d52=1.0f;d42=1.0f;}else if(patch==patches-2)d52=0.5f;}
