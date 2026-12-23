@@ -1151,8 +1151,13 @@ static void test_ge_zbuf_near_vram_end(void) {
     sr_gpu_vram_dirty(fb, stride * 272u * 4u);
     memset(SR_HOST(zb), 0, 0x20000u);
     ge_zbuf_invalidate_guest_span(zb, 0x20000u);
-    uint16_t past_before[stride], past_after[stride];
-    memcpy(past_before, SR_HOST_LINEAR(0x04200000u), sizeof past_before);
+    /* Rows 256 to 271 would lie here (their address XOR 0x2040), in bytes no guest address reads:
+     * a pattern shows any store, one of zero included. */
+    static uint8_t past_before[0x4000], past_seed[sizeof past_before];
+    uint8_t *const beyond = (uint8_t *)SR_HOST_LINEAR(0x04200000u);
+    memcpy(past_before, beyond, sizeof past_before);
+    memset(past_seed, 0xA5, sizeof past_seed);
+    memcpy(beyond, past_seed, sizeof past_seed);
     uint32_t vertex = depth_test_vertex(sprite, 0u, 250u, 0x2000u, near_color);
     vertex = depth_test_vertex(vertex, 8u, 272u, 0x2000u, near_color);
     vertex = depth_test_vertex(vertex, 4u, 250u, 0x1000u, far_color);
@@ -1192,9 +1197,9 @@ static void test_ge_zbuf_near_vram_end(void) {
     }
     expect(rows == 6u, scenario, "a row inside the depth buffer was not drawn and stored as tested");
     expect(past == 16u, scenario, "a tested pixel past the depth buffer's last row was drawn");
-    memcpy(past_after, SR_HOST_LINEAR(0x04200000u), sizeof past_after);
-    expect(memcmp(past_before, past_after, sizeof past_before) == 0, scenario,
+    expect(memcmp(beyond, past_seed, sizeof past_seed) == 0, scenario,
            "a depth word was stored past the end of VRAM");
+    memcpy(beyond, past_before, sizeof past_before);
 }
 
 /* Immediate-mode vertices arrive as VSCX/VSCY/VSCZ/VTCS/VTCT/VTCQ/VCV/VFC/VSCV

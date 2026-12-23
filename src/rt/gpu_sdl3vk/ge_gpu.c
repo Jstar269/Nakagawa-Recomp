@@ -2111,12 +2111,16 @@ static int target_rows_cover_scissor(uint32_t fba, uint32_t stride, uint32_t fmt
 /* Whether the next primitive's depth test stays inside the rows the current depth buffer has: near
  * the end of VRAM they can be fewer than FB_H (ge_zbuf_rows, #5670). The depth image has FB_H, so a
  * test past them would pass or fail on values that have no place in guest VRAM, where ge.c drops
- * the pixel. A clear never reads depth, and depth it leaves in the image past the rows is neither
- * tested nor written back. */
+ * the pixel. A clear never reads depth, and depth it leaves in the image past the end of VRAM is
+ * neither tested nor written back. When VRAM ends inside a row, though, ge.c keeps the words that
+ * row has in guest VRAM and tests against them, and depth_readback_to_guest writes whole rows only:
+ * a clear that writes depth and reaches that row is ge.c's too. */
 static int depth_rows_cover_scissor(uint32_t zba, uint32_t zstride) {
-    if (!s_ge->ztest_enable || s_ge->clear) return 1;
+    if (s_ge->clear ? !(s_ge->clear_mode & 0x400u) : !s_ge->ztest_enable) return 1;
     const int last = s_ge->scis_y2 < (int)FB_H - 1 ? s_ge->scis_y2 : (int)FB_H - 1;
-    return last < (int)ge_zbuf_rows(0x04000000u + zba, zstride);
+    const uint32_t rows = ge_zbuf_rows(0x04000000u + zba, zstride);
+    if (last < (int)rows) return 1;
+    return s_ge->clear && rows && (GEGPU_VRAM_BYTES - zba) / 2u == rows * zstride;
 }
 
 static Target *target_containing(uint32_t a);
