@@ -6995,12 +6995,12 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_next_ui_motion_tab_changes_frame_pacing(self) -> None:
         """Frame pacing keeps its fps_cap values under Enhanced > Motion: E moves from Picture
-        to the Motion tab, Down from the tab is Smooth motion and then Frame pacing, and the
-        select button, Right or Left switches it between PSP timing and no extra cap."""
+        to the Motion tab, Down from the tab is Smooth motion, Low latency and then Frame pacing,
+        and the select button, Right or Left switches it between PSP timing and no extra cap."""
         focus = self.SETTINGS_FOCUS
         to_pacing = (("WAIT_MS=100",) + ("KEY_DOWN",) * 4 +
                      ("KEY_RETURN", "WAIT_MS=120", "KEY_E", "WAIT_MS=100") +
-                     ("KEY_DOWN", "WAIT_MS=50") * 2)
+                     ("KEY_DOWN", "WAIT_MS=50") * 3)
         for name, keys, saved_cap in (("select", ("KEY_RETURN",), 0), ("right", ("KEY_RIGHT",), 0),
                                       ("left twice", ("KEY_LEFT", "WAIT_MS=80", "KEY_LEFT"), -1)):
             with self.subTest(keys=name):
@@ -7008,9 +7008,10 @@ class NativePlayerUiTests(unittest.TestCase):
                     "settings", to_pacing + keys + ("WAIT_MS=120", "KEY_ESCAPE", "WAIT_MS=120"),
                     settings={"fps_cap": -1, "enhanced": {"default": "enhanced"}},
                 )
-                self.assertEqual(self.focus_trail(run)[-5:],
+                self.assertEqual(self.focus_trail(run)[-6:],
                                  [focus["preset"], focus["enhanced_motion"],
-                                  self.enhanced_row_focus(5), focus["pacing"], focus["ace_open"]],
+                                  self.enhanced_row_focus(5), self.enhanced_row_focus(23),
+                                  focus["pacing"], focus["ace_open"]],
                                  "the shoulder key focuses Motion; its rows are under it")
                 settings = run["settings"]
                 assert isinstance(settings, dict)
@@ -7509,8 +7510,8 @@ class NativePlayerUiTests(unittest.TestCase):
     # Settings > Enhanced as the page shows it: each tab's name on the strip and the parts on
     # it from the top (PlayerEnhancedPart numbers), with each part's settings key.
     ENHANCED_GROUPS = (
-        ("Picture", (0, 4, 9, 15, 12, 13, 14, 19, 20, 21, 1)),
-        ("Motion", (5,)),
+        ("Picture", (0, 4, 9, 15, 12, 13, 14, 19, 20, 21, 1, 24)),
+        ("Motion", (5, 23)),
         ("Sound", (6, 18)),
         ("Controls", (10,)),
         ("On-screen", (2, 3)),
@@ -7520,7 +7521,8 @@ class NativePlayerUiTests(unittest.TestCase):
                      "enhanced_controls", "enhanced_on_screen", "enhanced_advanced")
     ENHANCED_PART_KEYS = ("af", "text", "readout", "notice", "wide", "smooth", "sas", "tess",
                           "cull", "upscale", "stick", "load", "twin", "ssaa", "mips", "texpack",
-                          "pad", "shadow", "peak", "texscale", "smart2d", "depth")
+                          "pad", "shadow", "peak", "texscale", "smart2d", "depth", "wideshape",
+                          "latency", "hdr")
     OPEN_ENHANCED = ("WAIT_MS=100",) + ("KEY_DOWN",) * 4 + ("KEY_RETURN", "WAIT_MS=150")
 
     def test_next_ui_enhanced_preset_edit_uses_the_displayed_value(self) -> None:
@@ -7570,6 +7572,29 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(same["settings_json"], untouched["settings_json"],
                          "and writes nothing")
 
+    def test_next_ui_enhanced_rows_say_when_a_session_found_no_support(self) -> None:
+        """#2298, #2299: once a session reported that this display or driver cannot do HDR output or
+        Low latency, that part's row on the page says that it has no effect, and the other
+        part's row keeps its own sentence."""
+        own = {"latency": "Less delay between your button press and the picture. Needs VSync.",
+               "hdr": "Shows the game on an HDR display. The number sets how bright white is."}
+        no_effect = {"latency": "Has no effect with this graphics driver.",
+                     "hdr": "Has no effect: HDR is off or your display doesn't have it."}
+        for option, part in (("low_latency", "latency"), ("hdr", "hdr")):
+            for state in ("unavailable", "on"):
+                with self.subTest(option=option, state=state):
+                    run = self.next_ui_run(
+                        "settings", self.OPEN_ENHANCED, settings={"enhanced": {"default": "enhanced"}},
+                        env_extra={"NK_UI_TEST_SESSION_EVENT":
+                                   f"BOOT_EVENT phase=display_option option={option} state={state}"})
+                    page = self.enhanced_pages(run)[-1]
+                    other = "hdr" if part == "latency" else "latency"
+                    self.assertEqual(page[f"{other}_sentence"], own[other])
+                    if state == "on":
+                        self.assertEqual(page[f"{part}_sentence"], own[part])
+                    else:
+                        self.assertEqual(page[f"{part}_sentence"], no_effect[part])
+
     def test_next_ui_enhanced_options_group_every_part_in_visual_order(self) -> None:
         """Every part is on one of the six tabs, once. ENHANCED_GROUPS is the order as a person
         sees it, written out here by hand: the page reports the name each tab draws on the strip
@@ -7586,8 +7611,8 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(
             layouts[-1]["groups"].split(";"),
             [
-                "Picture:af,wide,upscale,texpack,twin,ssaa,mips,texscale,smart2d,depth,text",
-                "Motion:smooth",
+                "Picture:af,wide,upscale,texpack,twin,ssaa,mips,texscale,smart2d,depth,text,hdr",
+                "Motion:smooth,latency",
                 "Sound:sas,peak",
                 "Controls:stick",
                 "On-screen:readout,notice",
@@ -7602,7 +7627,9 @@ class NativePlayerUiTests(unittest.TestCase):
             "the table the walks use is that order")
         flattened = [part for _, parts in self.ENHANCED_GROUPS for part in parts]
         self.assertEqual(len(flattened), len(set(flattened)), "a part is assigned once")
-        self.assertEqual(set(flattened), set(range(len(self.ENHANCED_PART_KEYS))),
+        # Picture shape is a row only while Widescreen is on (its own test, below).
+        self.assertEqual(set(flattened), set(range(len(self.ENHANCED_PART_KEYS))) -
+                         {self.ENHANCED_PART_KEYS.index("wideshape")},
                          "the table covers every part")
         pages = self.enhanced_pages(run)
         self.assertTrue(pages, run["stdout"])
@@ -7695,8 +7722,8 @@ class NativePlayerUiTests(unittest.TestCase):
             "enhanced": {
                 "default": "enhanced", "af": "16", "wide": "off", "wideshape": "adaptive", "upscale": "off",
                 "texpack": "off", "twin": "off", "ssaa": "off", "mips": "off",
-                "texscale": "off", "smart2d": "off", "depth": "off", "text": "off",
-                "smooth": "off",
+                "texscale": "off", "smart2d": "off", "depth": "off", "text": "off", "hdr": "off",
+                "smooth": "off", "latency": "off",
                 "sas": "off", "peak": "off", "stick": "off", "tess": "off",
                 "cull": "off", "load": "off", "pad": "off", "shadow": "off",
                 "readout": "off", "notice": "off",
@@ -13939,7 +13966,7 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_next_ui_play_line_names_texture_scaling_and_smart_2d(self) -> None:
         """The game page's play line names Texture scaling with its factor and the Smart 2D filter
-        (with its capital D) when the settings file turns them on, at the library's level and at
+        (with its capital D), and Low latency and HDR output (with its capitals), when the settings file turns them on, at the library's level and at
         the title's own, and names neither while they are off."""
         def play_line(enhanced: dict[str, str], title: dict[str, str]) -> str:
             settings = {"enhanced": {"default": "enhanced", **enhanced},
@@ -13963,6 +13990,8 @@ class NativePlayerUiTests(unittest.TestCase):
                         {"mode": "enhanced", "texscale": "6", "smart2d": "off"})
         self.assertTrue(own.endswith("6x texture scaling."), own)
         self.assertNotIn("smart 2", own)
+        display = play_line({"latency": "on", "hdr": "300"}, {"mode": "enhanced"})
+        self.assertTrue(display.endswith("low latency, 300 nits HDR output."), display)
 
     def culling_play_line(self, steps: int, culling: dict[str, object]) -> str:
         """The packaged TEST00006's play line with every part on in the library (Wider culling

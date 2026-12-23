@@ -89,6 +89,7 @@ typedef struct {
 static const char *const k_enhanced_ssaa_labels[] = {"2x", "4x", "4x anyway", "Off"};
 static const char *const k_enhanced_texscale_labels[] = {"2x", "3x", "4x", "5x", "6x", "Off"};
 static const char *const k_enhanced_wideshape_labels[] = {"Adaptive", "16:9", "21:9", "32:9"};
+static const char *const k_enhanced_hdr_labels[] = {"200 nits", "300 nits", "400 nits", "Off"};
 enum { AUTO_LOAD_CHOICE, ACE_WAITS_CHOICE, LOAD_OFF_CHOICE };
 static const char *const k_enhanced_load_labels[] = {
     NK_UI_STR(ADAPTER_LOADING_AUTOMATIC), NK_UI_STR(ADAPTER_LOADING_SHORT_WAITS),
@@ -118,7 +119,9 @@ static const EnhancedWords k_enhanced_words[PLAYER_PART_COUNT] = {
     [PLAYER_PART_TEXSCALE] = ENHANCED_WORDS(k_enhanced_texscale_labels),
     [PLAYER_PART_SMART2D] = ENHANCED_WORDS(k_enhanced_switch_labels),
     [PLAYER_PART_DEPTH] = ENHANCED_WORDS(k_enhanced_switch_labels),
-    [PLAYER_PART_WIDE_SHAPE] = ENHANCED_WORDS(k_enhanced_wideshape_labels)};
+    [PLAYER_PART_WIDE_SHAPE] = ENHANCED_WORDS(k_enhanced_wideshape_labels),
+    [PLAYER_PART_LATENCY] = ENHANCED_WORDS(k_enhanced_switch_labels),
+    [PLAYER_PART_HDR] = ENHANCED_WORDS(k_enhanced_hdr_labels)};
 #undef ENHANCED_WORDS
 /* The most words any part has, for the stays-put test's steps. */
 enum { ENHANCED_MAX_WORDS = 6 };
@@ -777,7 +780,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
                 part == PLAYER_PART_SHADOW ? "Ace only" : NULL;
             /* As player_enhanced_part_experimental names them (test_player_state.c pins it). */
             settings.enhanced_rows[i].experimental =
-                part == PLAYER_PART_LOAD || part == PLAYER_PART_TEXPACK;
+                part == PLAYER_PART_LOAD || part == PLAYER_PART_TEXPACK ||
+                part == PLAYER_PART_LATENCY || part == PLAYER_PART_HDR;
             CHECK(k_enhanced_words[part].count > 0,
                   "every Settings > Enhanced part has its words in this test");
             settings.enhanced_rows[i].labels = k_enhanced_words[part].labels;
@@ -4704,13 +4708,14 @@ static bool online_play_card_reads(int width, int height, int text_pct, bool mus
 static const struct {
     const char *tab;
     int count;
-    int parts[12];
+    int parts[13];
 } k_enhanced_shown[PLAYER_UI_ENHANCED_GROUP_COUNT] = {
-    {"PICTURE", 12,
+    {"PICTURE", 13,
      {PLAYER_PART_FILTERING, PLAYER_PART_WIDE, PLAYER_PART_WIDE_SHAPE, PLAYER_PART_UPSCALE,
       PLAYER_PART_TEXPACK, PLAYER_PART_TWIN, PLAYER_PART_SSAA, PLAYER_PART_MIPS,
-      PLAYER_PART_TEXSCALE, PLAYER_PART_SMART2D, PLAYER_PART_DEPTH, PLAYER_PART_TEXT}},
-    {"MOTION", 1, {PLAYER_PART_SMOOTH}},
+      PLAYER_PART_TEXSCALE, PLAYER_PART_SMART2D, PLAYER_PART_DEPTH, PLAYER_PART_TEXT,
+      PLAYER_PART_HDR}},
+    {"MOTION", 2, {PLAYER_PART_SMOOTH, PLAYER_PART_LATENCY}},
     {"SOUND", 2, {PLAYER_PART_SAS, PLAYER_PART_PEAK}},
     {"CONTROLS", 1, {PLAYER_PART_STICK}},
     {"ON-SCREEN", 2, {PLAYER_PART_READOUT, PLAYER_PART_NOTICE}},
@@ -5564,6 +5569,8 @@ static void test_settings_pages(void) {
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_SMART2D) == 0x4687u &&
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_DEPTH) == 0x4688u &&
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_WIDE_SHAPE) == 0x4689u &&
+              PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_LATENCY) == 0x468Au &&
+              PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_HDR) == 0x468Bu &&
               PLAYER_PART_COUNT >= 23,
           "the part rows' ids: 13 in the first range, the rest in the second, in part order");
     /* Every part's row, on the tab that shows it: the select button steps the part, Left and
@@ -5823,7 +5830,9 @@ static void test_settings_pages(void) {
         static const int text_sizes[] = {100, 125, 150};
         static const struct { int part; PlayerUiEnhancedGroup tab; } parts[] = {
             {PLAYER_PART_LOAD, PLAYER_UI_ENHANCED_GROUP_ADVANCED},
-            {PLAYER_PART_TEXPACK, PLAYER_UI_ENHANCED_GROUP_PICTURE}};
+            {PLAYER_PART_TEXPACK, PLAYER_UI_ENHANCED_GROUP_PICTURE},
+            {PLAYER_PART_HDR, PLAYER_UI_ENHANCED_GROUP_PICTURE},
+            {PLAYER_PART_LATENCY, PLAYER_UI_ENHANCED_GROUP_MOTION}};
         static const FlowCase pages[] = {FLOW_SETTINGS_ACE, FLOW_SETTINGS_ACE_TITLE};
         const int saved = g_flow_text_size_pct;
         bool whole = true;
@@ -5850,8 +5859,8 @@ static void test_settings_pages(void) {
             }
         }
         g_flow_text_size_pct = saved;
-        CHECK(whole, "Loading speed and Texture pack show the EXPERIMENTAL tag whole beside "
-                     "their names at every window and text size, and the panel tags them too");
+        CHECK(whole, "Loading speed, Texture pack, HDR output and Low latency show the "
+                     "EXPERIMENTAL tag whole beside their names at every window and text size, and the panel tags them too");
         /* Texture pack's values fit beside its name and tag at every size, so Loading speed is
            the row whose stepper form is checked. */
         CHECK(load_stepper && load_stepper_at_150,
@@ -8988,7 +8997,9 @@ static const char k_enhanced_panel_long_sentence[] =
     "the same textures as their worlds, and those menus look a little softer or sharper too. "
     "A game that draws text into a texture keeps that text as it was. If a surface flickers "
     "where it did not before, choose a lower level or turn the part off for that game alone "
-    "on its own page, and the library keeps its own choice for every other game. This sentence "
+    "on its own page, and the library keeps its own choice for every other game. The panel is as "
+    "tall as the list beside it, so a page with more rows needs more words than this one did "
+    "when it had fewer, and a wide window fits more of them on each line. This sentence "
     "is long on purpose, to be taller than the panel in every window, " ENHANCED_PANEL_LAST_WORDS;
 
 /* Sets the fixture for one stress case (or back to the plain fixture with which < 0). */
@@ -9579,10 +9590,11 @@ static void test_enhanced_selected_value_styles(void) {
                     nk_ui_destroy(ui);
                     continue;
                 }
-                if (title && part == PLAYER_PART_LOAD) {
-                    /* #5067: on a game's page Loading speed's four values do not fit beside its
-                       name and its EXPERIMENTAL tag, so the row shows "< value >" (the stepper
-                       form the owner's decision names), with the value it marks in that box. */
+                if (title && (part == PLAYER_PART_LOAD || part == PLAYER_PART_HDR)) {
+                    /* #5067: on a game's page the values of Loading speed and HDR output do not
+                       fit beside the name and its EXPERIMENTAL tag, so the row shows "< value >"
+                       (the stepper form the owner's decision names), with the value it marks in
+                       that box. */
                     const NkUiId stepper = nk_ui_child_id(PLAYER_UI_ID_ENHANCED_PART(part), 8u);
                     const NkUiTextRun *shown = NULL;
                     char want[64];
@@ -9599,8 +9611,8 @@ static void test_enhanced_selected_value_styles(void) {
                         }
                     }
                     (void)snprintf(message, sizeof(message),
-                                   "page %d: Loading speed at %s shows that value as \"< value >\"",
-                                   (int)g, want);
+                                   "page %d: %s at %s shows that value as \"< value >\"",
+                                   (int)g, k_enhanced_parts[part].name, want);
                     CHECK(shown != NULL && shown->text != NULL && shown->length == strlen(want) &&
                               memcmp(shown->text, want, shown->length) == 0,
                           message);

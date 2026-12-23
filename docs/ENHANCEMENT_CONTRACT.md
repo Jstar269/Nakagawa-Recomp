@@ -1018,6 +1018,9 @@ part's value is the title's own, else the graphics preset's where it sets the pa
 Low and High off), else the library's. Crisp text (`text`) and full 32-bit colour (`twin`, section 10.11) are
 resolved the same way: every preset turns crisp text on, and Ultra turns full 32-bit colour on while the other
 presets leave it to the library.
+Low latency (`"latency"`, section 10.25) travels the same way, as `SR_LOW_LATENCY`: `on` for an Enhanced or Ace run
+with the part on, `off` otherwise and always `off` for Authentic. So does HDR output (`"hdr"`, section 10.26), as
+`SR_HDR`, the brightness of white or `off`. No preset sets either.
 The launcher also exports `SR_MOVIE_UPSCALE=off` for an Authentic session; an Enhanced or Ace session
 keeps the inherited value, as the movie upscaler has no setting.
 
@@ -1413,7 +1416,8 @@ that builds one clip-space matrix per camera and tests object bounds against it.
     "wide": "off", "smooth": "off", "sas": "off", "tess": "off", "cull": "off",
     "upscale": "off", "stick": "off", "load": "off", "twin": "off", "ssaa": "off",
     "mips": "off", "texpack": "off", "pad": "off", "shadow": "off", "peak": "off",
-    "texscale": "off", "smart2d": "off", "depth": "off"
+    "texscale": "off", "smart2d": "off", "depth": "off", "latency": "off",
+    "hdr": "off"
   },
   "title_play": {
     "ULUS10000": {"mode": "ace", "af": "8", "texpack": "on"},
@@ -2957,6 +2961,77 @@ or off: it is a host-window fact, and it changes no guest byte, no capture and n
   scales, alone and beside Ace Mode's chips, and draws it on a Vulkan device, where every pixel outside the chip
   stays the frame's. `gpu-capture-selftest` presents through a UI pass that paints the whole swapchain image and
   checks that the capture is the guest's frame, byte for byte the capture of a present without the pass.
+
+### 10.25. Low Latency
+
+The Enhanced part "Low latency" (`"latency"`, off for a new library and left alone by every preset) takes away frames
+that stay queued for the display ([#2299](https://github.com/Jstar269/Nakagawa-Recomp/issues/2299)). It reaches the
+runtime as `SR_LOW_LATENCY=on`, which acts only in a run whose `SR_ACE` line is on, so an Authentic run never skips a
+frame for it.
+
+- **What it removes.** The scheduler paces the guest and a game-frame present never waits for the display. With VSync
+  on, one late moment (a hitch, a window move) can leave one or more finished frames waiting for the display, and a
+  display that runs at the game's rate never catches up: every later frame is shown that much later. With VSync off
+  nothing queues, and the part does nothing.
+- **How.** Each game frame carries a present id (`VK_KHR_present_id`), and before a present the presenter asks, without
+  waiting, which ids have been shown (`VK_KHR_present_wait`). A count of waiting frames that never falls below n over
+  60 presents, and was at least n in the 60 before, is a standing delay of n frames: one present is then skipped, as a
+  present to a busy display already is. Only a queue is shorter right after a skip. If the count is not lower within
+  24 presents, the delay is the compositor's own or the slow drift between a display and a game whose rates differ a
+  little, and a count of that size is left alone until the swapchain is rebuilt. A count that comes back after a skip
+  took it away has to stand for 300 presents before the next, and then for 480 (`sdl3vk_queue_drain_step`).
+- **What it never changes.** The guest's clock, its input sampling, guest memory, captures and the picture drawn. A
+  present that may wait for the display (a capture, a deterministic-clock or turbo run) is never skipped. A recording
+  repeats the previous picture at a skipped frame, as it does for a busy display.
+- **Without the extensions.** The path is chosen by what the device lists and supports, both extensions and both
+  features (`sdl3vk_pick_latency_path`). Without them frames are shown as before, one log line names what is missing,
+  and `BOOT_EVENT phase=display_option option=low_latency state=unavailable` makes the part's row say that it has no
+  effect, until a later session reports `state=on`.
+- **Measuring.** `SR_LOW_LATENCY=measure` counts the waiting frames and skips none, in any play mode: the "before"
+  figure. The performance HUD's Queue row and a line at shutdown give the mean. The launcher passes `measure` on to an
+  Enhanced or Ace game, whatever the part is set to; it still starts an Authentic one with `off`.
+- **Limits.** Known by simulation only (`gpu-capture-selftest`): a display at 59 Hz or slower refills the queue as
+  fast as it is drained, so nothing is gained there. On a display a little faster than the game up to three frames are
+  skipped for nothing while the drift is learned, and again after each new swapchain. The latency on a real display has not been measured. NVIDIA
+  Reflex (`VK_NV_low_latency2`) and AMD Anti-Lag (`VK_AMD_anti_lag`) are not used: both delay the start of a frame,
+  which here is the guest's VBLANK clock.
+- **Tests.** `gpu-capture-selftest` checks the choice over fake extension lists, the skip rule against simulated
+  displays, and the real present path with a stand-in for the driver's answer; `test_player_state` and
+  `test_launch_resolution` check the setting, the row's sentence and the exported value.
+
+### 10.26. HDR Output
+
+The Enhanced part "HDR output" (`"hdr"`: `200`, `300`, `400` or `off`; off for a new library and left alone by every
+preset) shows the window on an HDR display through an HDR10 swapchain, with white at the chosen luminance in cd/m2
+([#2298](https://github.com/Jstar269/Nakagawa-Recomp/issues/2298)). It reaches the runtime as `SR_HDR`, a whole number
+from 80 to 500, which acts only in a run whose `SR_ACE` line is on, so an Authentic window is always SDR.
+
+- **The mapping.** The finished picture is the SDR one, sRGB-encoded with BT.709 colours. One compute pass
+  (`src/rt/gpu_sdl3vk/shaders/hdr10.comp`) decodes it with the sRGB curve (IEC 61966-2-1), multiplies it by the chosen
+  luminance, converts it to BT.2020 primaries (ITU-R BT.2087) and encodes it with the PQ curve (SMPTE ST 2084) to 10
+  bits. Black stays black, white is the chosen luminance and nothing is brighter: no highlight is invented, no colour is
+  made stronger and no tone mapping runs. `VK_EXT_hdr_metadata`, where the device has it, tells the display the same.
+- **One white for the window.** The game, the in-game UI, the performance HUD and the pause menu are drawn into one
+  8-bit picture before the pass, so they share that white. The launcher is an SDR window of its own, at the brightness
+  the system gives SDR windows.
+- **When it runs.** The surface must offer A2B10G10R10 or A2R10G10B10 in `HDR10_ST2084`, through
+  `VK_EXT_swapchain_colorspace` (`sdl3vk_pick_hdr10_pair`), and on Windows HDR must be on for the display the window is
+  on (`hdr_system_on`). Every new swapchain is judged again. Otherwise, and when the pass or the swapchain cannot be made, the window is SDR as without
+  the part, one log line says why, and `BOOT_EVENT phase=display_option option=hdr state=unavailable` makes the part's
+  row say that it has no effect, until a later session reports `state=on`.
+- **What it never changes.** Guest memory, captures and recordings: they are read before the pass, and stay SDR.
+- **Limits.** scRGB swapchains are not used. A system HDR switch flipped while a game runs, or a window moved to another
+  display, acts at the next swapchain, such as a window resize. On Windows, SDL knows another display's HDR as it was
+  when that display appeared: if it was switched after that and before the window moved there, the old state counts.
+  SDL reports a switch made after the move only when it changes the HDR values the window last had, so HDR turned off
+  on a display that took the window from an SDR one can be missed, and the next swapchain is then still HDR10. SDL
+  also calls HDR off when the display's peak is not above the system's SDR white level, so a dim HDR display with the
+  SDR brightness slider high stays SDR. The pass runs once per present at the window's size, and its GPU cost has not been measured.
+  No HDR display has been tried: the evidence is the encoded texels, read back on a software Vulkan device.
+- **Tests.** `gpu-capture-selftest` checks the choice over fake surface lists, and presents a game frame, the UI pass
+  and both pause overlays through the production path with a stand-in HDR10 swapchain. It compares the encoded texels
+  with codes computed apart from the shader from the published formulas, and takes each way back to SDR.
+  `test_player_state` and `test_launch_resolution` check the setting, the row's sentence and the exported value.
 
 ## 11. Guest-Visible Items
 

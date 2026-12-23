@@ -1483,6 +1483,7 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
             row->sentence = player_ssaa_sentence(own >= 0 ? own : library,
                                                  player_settings_enhanced_render_scale(settings));
         }
+        if (player_display_part_sentence(app, p)) row->sentence = player_display_part_sentence(app, p);
         if (model->enhanced_on) {
             const char *unavailable =
                 player_enhanced_part_unavailable_label(p, row->on, smooth_on);
@@ -1528,13 +1529,14 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
                              player_enhanced_part(model->enhanced_rows[p].part)->key,
                              model->enhanced_rows[p].value);
         }
-        /* Supersampling's sentence, which warns at a render scale of 3x or 4x. */
+        /* The sentences that change with the run: Supersampling's, which warns at a render scale of
+           3x or 4x, and those of the two parts a display or driver may not have. */
         for (int p = 0; p < (int)model->enhanced_row_count; p++) {
-            if (model->enhanced_rows[p].part == PLAYER_PART_SSAA && used > 0 &&
-                (size_t)used < sizeof(line)) {
-                used += snprintf(line + used, sizeof(line) - (size_t)used,
-                                 "|ssaa_sentence=%s", model->enhanced_rows[p].sentence);
-                break;
+            const int part = model->enhanced_rows[p].part;
+            if ((part == PLAYER_PART_SSAA || part == PLAYER_PART_LATENCY || part == PLAYER_PART_HDR) &&
+                used > 0 && (size_t)used < sizeof(line)) {
+                used += snprintf(line + used, sizeof(line) - (size_t)used, "|%s_sentence=%s",
+                                 player_enhanced_part(part)->key, model->enhanced_rows[p].sentence);
             }
         }
         if (strcmp(line, player->enhanced_reported) != 0) {
@@ -4594,8 +4596,12 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
             } else {
                 snprintf(part, sizeof(part), "%s", info->name);
             }
-            /* Lower case, but for a "2D": the Smart 2D filter reads "smart 2D filter". */
+            /* Lower case, but for a "2D" and "HDR": the Smart 2D filter reads "smart 2D filter". */
             for (char *c = part; *c; c++) {
+                if (strncmp(c, "HDR", 3u) == 0) {
+                    c += 2;
+                    continue;
+                }
                 if (*c == 'D' && c > part && c[-1] >= '0' && c[-1] <= '9') continue;
                 *c = (char)tolower((unsigned char)*c);
             }

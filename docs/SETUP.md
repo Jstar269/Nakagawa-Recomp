@@ -1770,6 +1770,36 @@ flight evidence never takes it as authentic; an Authentic session from the launc
 gate and the library sweep run with it `off`. A 480x272 movie frame costs 0.31 ms through two
 Anime4K stages and 0.75 ms with FSR 1 to 3811x2160 on an RTX 3080 (`anime4k-selftest`).
 
+### Low latency (`SR_LOW_LATENCY`)
+
+**Experimental.** In the player this is **Low latency** on Settings > Enhanced > Motion and on each game's page, off for a
+new library. With VSync on, a moment's hitch can leave finished frames waiting in line for the display, and every later frame is
+then shown a frame or more late. `SR_LOW_LATENCY=on` finds such a line and skips one frame for each that stays in it.
+It acts only in an Enhanced or Ace run, needs a graphics driver with `VK_KHR_present_id` and `VK_KHR_present_wait`,
+and changes nothing the game sees. Without them the log and the setting's row say that it has no effect. `off` is the
+default.
+
+To see what it does on your own display, play the same scene once with `SR_LOW_LATENCY=measure`, which only counts, and
+once with `on`. From the player, set the variable to `measure` before you start the player, and play the game in
+Enhanced or Ace: it then only counts, with **Low latency** on or off. For the second run, start the player without the
+variable and turn **Low latency** on. The performance HUD (F3) shows the mean number of queued frames in its Queue row, and the log ends with
+`sdl3vk: low latency: <mean> frame(s) queued on average over <n> present(s), <n> skipped`. One queued frame is about
+17 ms ([contract](ENHANCEMENT_CONTRACT.md#1025-low-latency)).
+
+### HDR output (`SR_HDR`)
+
+**Experimental.** In the player this is **HDR output** on Settings > Enhanced > Picture and on each game's page, off for a
+new library. It shows the game's normal picture on an HDR display with white at a fixed brightness: **200 nits**, **300 nits** or
+**400 nits**. Nothing in the picture is brighter than that, and the pause menu and the in-game UI have the same white.
+`SR_HDR` takes any whole number from 80 to 500, or `off`, the default, and acts only in an Enhanced or Ace run.
+
+It needs HDR turned on for the display in the system's settings and a graphics driver that offers HDR10. Without them
+the window is SDR as before, and the log and the setting's row say so.
+
+With it on, your graphics driver's own HDR effects, such as NVIDIA RTX HDR, are unnecessary: turn them off for the game.
+Such an effect guesses how bright an SDR picture should be, and on top of this one it would change the colours twice.
+Screenshots and recordings stay SDR ([contract](ENHANCEMENT_CONTRACT.md#1026-hdr-output)).
+
 Runtime logs are written under `logs/`. The developer-only `SR_DEBUG=0xFF` enables every category.
 See [targeted runtime logging](DEBUGGING.md) for individual categories.
 On Windows, runtime output redirected to a file or pipe is buffered: a line reaches the log within 50 ms,

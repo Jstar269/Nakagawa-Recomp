@@ -24,6 +24,7 @@
 #define SR_PERF_HUD_CLIENT 1   /* request the timing HUD declarations even in a standalone compile */
 #include "../ace.h"   /* Ace Mode: texture filtering asks for samplerAnisotropy */
 #include "sdl3vk.h"
+#include "hdr_pass.h"
 #include "../osk_overlay.h"
 #include "nk_platform.h"
 #include "../../core/nk_display_size.h"
@@ -63,6 +64,7 @@
 #define HUD_W 240
 #define HUD_H 108
 #define LOGIC_NOTICE_H 22
+#define HUD_LATENCY_H 16   /* the performance HUD's display-queue row, while SR_LOW_LATENCY is set */
 /* The developer profile HUD (#314): the live view's rows and a bar per closed interval. */
 #define PROFILE_HUD_W 560
 #define PROFILE_HUD_H 232
@@ -180,6 +182,18 @@ static uint32_t       s_pdev_api_version;    /* the device's apiVersion, read at
 static VkExtent2D     s_swap_ext;
 static uint32_t       s_swap_n;
 static VkImage        s_swap_img[8];
+/* HDR10 output (#2298). With s_hdr_on the swapchain is HDR10 and the window is drawn into s_hdr's
+ * picture instead of the swapchain image: s_swap_fmt is then the picture's format, which everything
+ * drawn into the window goes by, and present_canvas_finish encodes it. s_hdr_failed: the pass or
+ * the HDR swapchain could not be made, so this run stays SDR. */
+static int            s_hdr_nits;            /* SR_HDR; 0 off */
+static int            s_hdr_on, s_hdr_red_high, s_hdr_failed;
+static int            s_hdr_color_spaces;    /* VK_EXT_swapchain_colorspace is on */
+static int            s_hdr_metadata;        /* VK_EXT_hdr_metadata is on */
+static PFN_vkSetHdrMetadataEXT s_set_hdr_metadata;   /* the device's own, or the selftest's stand-in */
+static SDL_DisplayID  s_hdr_window_display;  /* the display the window's HDR property was last set for */
+static HdrPass       *s_hdr;
+static const char    *s_hdr_why;             /* the reason last printed for showing SDR */
 static VkFence        s_swap_img_fence[8];
 /* The semaphore a present of each image waits on (#1799). No fence covers that wait: it is
  * known to be over only once the image is acquired again, so the semaphore belongs to the
@@ -238,6 +252,24 @@ static uint64_t s_present_busy_image = 0;  /* acquire: the presentation engine h
 static uint64_t s_present_busy_slot = 0;   /* the frame slot's submission was still pending */
 static uint64_t s_present_busy_surface = 0;  /* the window had no surface (Android background) */
 
+/* Low latency (#2299, sdl3vk.h). s_present_ids: the device has both features on, so each game
+ * frame carries a present id; s_present_shown_fn stands in for the wait in the selftest, whose
+ * device may have neither. The ids run on across swapchains, and a new swapchain starts with none
+ * waiting. */
+static int      s_low_latency = SDL3VK_LOW_LATENCY_OFF;
+static Sdl3VkLatencyPath s_latency_path = SDL3VK_LATENCY_NONE;
+static int      s_present_ids = 0;
+static PFN_vkWaitForPresentKHR s_wait_for_present = NULL;
+static VkResult (*s_present_shown_fn)(uint64_t id) = NULL;
+static uint64_t s_latency_id = 0;          /* the newest game frame enqueued */
+static uint64_t s_latency_shown = 0;       /* the newest known to have reached the screen */
+static int      s_latency_fifo = 0;        /* the swapchain is FIFO: only there can frames queue */
+static Sdl3VkQueueDrain s_latency_drain;
+static uint64_t s_latency_skipped = 0;
+static uint64_t s_latency_samples = 0, s_latency_waiting = 0;  /* presents counted; their sum */
+static double   s_latency_hud = 0.0;       /* mean frames waiting over the last whole window */
+static uint64_t s_latency_hud_samples = 0, s_latency_hud_waiting = 0;
+
 /* The window's surface (#360). s_surface_lost: the VkSurfaceKHR can present nothing more (a
  * present or an acquire reported VK_ERROR_SURFACE_LOST_KHR, or the app went to the background,
  * where Android destroys the window's surface) and is replaced before the next present.
@@ -278,6 +310,9 @@ typedef VkResult (*Sdl3VkAcquireFn)(VkDevice, VkSwapchainKHR, uint64_t, VkSemaph
                                     uint32_t *);
 static Sdl3VkAcquireFn s_acquire_fn = NULL;
 
+/* Present seam for the same selftests: it sees what a present carries. NULL in production. */
+static VkResult (*s_queue_present_fn)(VkQueue, const VkPresentInfoKHR *) = NULL;
+
 static VkResult present_acquire(uint64_t timeout, VkSemaphore sem, uint32_t *idx) {
     return s_acquire_fn ? s_acquire_fn(s_dev, s_swap, timeout, sem, VK_NULL_HANDLE, idx)
                         : vkAcquireNextImageKHR(s_dev, s_swap, timeout, sem, VK_NULL_HANDLE, idx);
@@ -285,11 +320,149 @@ static VkResult present_acquire(uint64_t timeout, VkSemaphore sem, uint32_t *idx
 
 void sdl3vk_set_present_nowait(int on) { s_present_nowait = on ? 1 : 0; }
 uint64_t sdl3vk_present_busy_count(void) {
-    return s_present_busy_image + s_present_busy_slot + s_present_busy_surface;
+    return s_present_busy_image + s_present_busy_slot + s_present_busy_surface + s_latency_skipped;
 }
 
 int sdl3vk_renderer_terminal(void) {
     return s_renderer_terminal;
+}
+
+int sdl3vk_parse_hdr(const char *value) {
+    if (!value || !value[0] || strcmp(value, "off") == 0) return 0;
+    if (strspn(value, "0123456789") != strlen(value) || strlen(value) > 4u) return -1;
+    const int nits = atoi(value);
+    return nits >= SDL3VK_HDR_NITS_MIN && nits <= SDL3VK_HDR_NITS_MAX ? nits : -1;
+}
+
+int sdl3vk_pick_hdr10_pair(int count, const int *formats, const int *color_spaces,
+                           const unsigned *features) {
+    static const int order[] = { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_A2R10G10B10_UNORM_PACK32 };
+    if (!formats || !color_spaces || !features) return -1;
+    for (size_t k = 0; k < sizeof order / sizeof order[0]; k++)
+        for (int i = 0; i < count; i++)
+            if (formats[i] == order[k] && color_spaces[i] == (int)VK_COLOR_SPACE_HDR10_ST2084_EXT &&
+                (features[i] & VK_FORMAT_FEATURE_TRANSFER_DST_BIT)) return i;
+    return -1;
+}
+
+Sdl3VkHdrState sdl3vk_hdr_state(void) {
+    if (!s_hdr_nits) return SDL3VK_HDR_NONE;
+    return s_hdr_on ? SDL3VK_HDR_ON : SDL3VK_HDR_UNAVAILABLE;
+}
+
+int sdl3vk_parse_low_latency(const char *value) {
+    if (!value || !value[0] || strcmp(value, "off") == 0) return SDL3VK_LOW_LATENCY_OFF;
+    if (strcmp(value, "on") == 0) return SDL3VK_LOW_LATENCY_ON;
+    if (strcmp(value, "measure") == 0) return SDL3VK_LOW_LATENCY_MEASURE;
+    return -1;
+}
+
+Sdl3VkLatencyPath sdl3vk_pick_latency_path(bool asked, const char *const *extensions, int count,
+                                           bool present_id, bool present_wait) {
+    if (!asked) return SDL3VK_LATENCY_NONE;
+    bool has_id = false, has_wait = false;
+    for (int i = 0; extensions && i < count; i++) {
+        if (strcmp(extensions[i], VK_KHR_PRESENT_ID_EXTENSION_NAME) == 0) has_id = true;
+        if (strcmp(extensions[i], VK_KHR_PRESENT_WAIT_EXTENSION_NAME) == 0) has_wait = true;
+    }
+    return has_id && has_wait && present_id && present_wait ? SDL3VK_LATENCY_PRESENT_WAIT
+                                                            : SDL3VK_LATENCY_UNAVAILABLE;
+}
+
+Sdl3VkLatencyPath sdl3vk_latency_path(void) { return s_latency_path; }
+uint64_t sdl3vk_latency_skipped(void) { return s_latency_skipped; }
+
+int sdl3vk_queue_drain_step(Sdl3VkQueueDrain *d, unsigned waiting) {
+    if (d->settle) { d->settle--; return 0; }
+    if (d->due) {
+        /* Skipped where the count is at its lowest: a frame made with the queue full would not have
+         * been taken anyway, and leaving that one out shortens nothing. A count that has risen
+         * for good meanwhile (a display slower than the game) is judged again from the start. */
+        if (waiting > d->tried) {
+            if (++d->seen >= SDL3VK_QUEUE_WINDOW) d->due = d->seen = d->tried = d->stood = 0;
+            return 0;
+        }
+        d->due = d->seen = 0;
+        d->settle = SDL3VK_QUEUE_SETTLE;
+        return 1;
+    }
+    if (!d->seen) d->sum = 0;
+    if (!d->seen || waiting < d->low) d->low = waiting;
+    d->sum += waiting;
+    d->seen++;
+    if (d->tried) {
+        /* A frame taken out of a queue is gone at once. A count that falls only later fell because
+         * the display and the game drift past each other, which it does on every beat, skip or
+         * no skip: it is no queue, and that count is left alone. */
+        if (d->seen < SDL3VK_QUEUE_CHECK) return 0;
+        /* Not lowered: the lowest count is where it was, or the mean fell by less than half a frame. */
+        if (d->low >= d->tried || (2u * d->sum + SDL3VK_QUEUE_CHECK) * SDL3VK_QUEUE_WINDOW >
+                                      2u * d->tried_sum * SDL3VK_QUEUE_CHECK)
+            d->floor = d->low > d->tried ? d->low : d->tried;
+        else {
+            d->again = d->last && d->tried >= d->last;
+            d->last = d->tried;
+        }
+        d->seen = d->tried = d->stood = 0;
+        return 0;
+    }
+    if (d->seen < SDL3VK_QUEUE_WINDOW) return 0;
+    d->seen = 0;
+    if (d->low <= d->floor) { d->stood = 0; return 0; }
+    /* A count still rising is not a standing one: judged now, the skip would be measured against a
+     * figure the queue had already passed. */
+    d->stood = d->stood && d->low <= d->before ? d->stood + 1u : 1u;
+    d->before = d->low;
+    /* A count that is back after a skip took it away has to stand for longer, and longer still the
+     * next time: a drift that fell just as a frame was skipped falls by itself before that. */
+    if (d->stood < (!d->last || d->low < d->last ? 2u : d->again ? 8u : 5u)) return 0;
+    d->tried = d->low;
+    d->tried_sum = d->sum;
+    d->due = 1;
+    return sdl3vk_queue_drain_step(d, waiting);
+}
+
+/* The performance HUD's row: the mean number of frames queued for the display over the last window
+ * of presents, or why there is no figure. */
+static void latency_hud_text(char *out, size_t cap) {
+    if (s_latency_path != SDL3VK_LATENCY_PRESENT_WAIT) snprintf(out, cap, "Queue:     Unavailable");
+    else if (!s_latency_fifo) snprintf(out, cap, "Queue:     VSync off");
+    else snprintf(out, cap, "Queue:     %.1f frames", s_latency_hud);
+}
+
+/* A swapchain's presents are its own: none of an earlier one's is waited for, and what its display
+ * path needed is learned again. */
+static void latency_new_swapchain(VkPresentModeKHR mode) {
+    s_latency_shown = s_latency_id;
+    s_latency_fifo = mode == VK_PRESENT_MODE_FIFO_KHR;
+    memset(&s_latency_drain, 0, sizeof s_latency_drain);
+}
+
+/* Counts the game frames still waiting for the screen, without waiting for one, and returns 1 when
+ * this present is to be skipped. Any result but "shown" and "not yet" (a swapchain out of date, a
+ * lost surface or device) is left to the acquire that follows, which handles each. */
+static int latency_skip_present(void) {
+    if (s_latency_path != SDL3VK_LATENCY_PRESENT_WAIT || !s_latency_fifo) return 0;
+    while (s_latency_shown < s_latency_id) {
+        const uint64_t next = s_latency_shown + 1u;
+        const VkResult r = s_present_shown_fn ? s_present_shown_fn(next)
+                                              : s_wait_for_present(s_dev, s_swap, next, 0);
+        if (r == VK_TIMEOUT) break;
+        if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return 0;
+        s_latency_shown = next;
+    }
+    const unsigned waiting = (unsigned)(s_latency_id - s_latency_shown);
+    s_latency_samples++;
+    s_latency_waiting += waiting;
+    s_latency_hud_waiting += waiting;
+    if (++s_latency_hud_samples >= SDL3VK_QUEUE_WINDOW) {
+        s_latency_hud = (double)s_latency_hud_waiting / (double)s_latency_hud_samples;
+        s_latency_hud_samples = s_latency_hud_waiting = 0;
+    }
+    if (s_low_latency != SDL3VK_LOW_LATENCY_ON) return 0;
+    if (!sdl3vk_queue_drain_step(&s_latency_drain, waiting)) return 0;
+    s_latency_skipped++;
+    return 1;
 }
 
 /* Prints a line ending "; the renderer is terminal" and records that the transition is named.
@@ -818,7 +991,8 @@ static int surface_pairs_read(SurfacePairs *sp) {
         sp->formats[i] = (int)sp->pairs[i].format;
         sp->color_spaces[i] = (int)sp->pairs[i].colorSpace;
         sp->features[i] = 0;
-        if (!sdl3vk_swap_format_order(sp->formats[i], NULL, NULL)) continue;
+        if (!sdl3vk_swap_format_order(sp->formats[i], NULL, NULL) &&
+            sp->pairs[i].colorSpace != VK_COLOR_SPACE_HDR10_ST2084_EXT) continue;
         VkFormatProperties fp;
         vkGetPhysicalDeviceFormatProperties(s_pdev, sp->pairs[i].format, &fp);
         unsigned f = (unsigned)fp.optimalTilingFeatures;
@@ -879,6 +1053,77 @@ static void swap_refused(const char *line, const char *detail, int display) {
     if (display == SWAP_REFUSED_UNSUPPORTED) s_display_unsupported = 1;
     if (display == SWAP_REFUSED_UNSETTLED) s_display_unsettled = 1;
     s_renderer_terminal = 1;
+}
+
+/* ---- HDR10 output (#2298) ------------------------------------------------------------- */
+
+#ifdef SR_VIDEOREC_SELFTEST
+/* Selftest builds only: the surface has no HDR10 pair, so its list is a test one and the swapchain
+ * is made with the surface's own B8G8R8A8_UNORM, whose images take the encoded texels' 32 bits; 2
+ * has the driver refuse that swapchain. */
+static int s_test_hdr_stand_in;
+#endif
+
+#if defined(_WIN32) || defined(SR_VIDEOREC_SELFTEST)
+/* Whether the system has HDR on for the display the window is on. SDL sets the window's own property
+ * when it makes the window and when that display's HDR changes, not when the window moves, and a
+ * display's property when the display appears. So the window's is taken on the display it was set
+ * for, and the display's own on any other. */
+static int hdr_system_on(void) {
+    const SDL_DisplayID display = SDL_GetDisplayForWindow(s_win);
+    if (display && display != s_hdr_window_display)
+        return SDL_GetBooleanProperty(SDL_GetDisplayProperties(display),
+                                      SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN, false);
+    return SDL_GetBooleanProperty(SDL_GetWindowProperties(s_win),
+                                  SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false);
+}
+#endif
+
+/* Whether the system shows the window in HDR now. Windows drivers can list HDR10 for a display
+ * whose HDR is off, where taking it would switch or mis-show the display; elsewhere a surface that
+ * lists HDR10 is a compositor that shows it. */
+static int hdr_display_on(void) {
+#ifdef _WIN32
+    return hdr_system_on();
+#else
+    return 1;
+#endif
+}
+
+/* The surface entry of an HDR10 swapchain of this extent, with the pass ready for it; -1 for an SDR
+ * one, with the reason printed whenever it changes. No submission uses the pass here: the caller
+ * has waited for the frames of the swapchain being replaced. */
+static int hdr_pick(const SurfacePairs *sp, VkExtent2D ext) {
+    if (!s_hdr_nits) return -1;
+    const char *why = NULL;
+    char error[96] = "";
+    int at = -1;
+    if (s_hdr_failed) return -1;
+    if (!s_hdr_color_spaces) why = "the Vulkan driver has no VK_EXT_swapchain_colorspace";
+    else if (!hdr_display_on()) why = "HDR is off for this display in the system's settings";
+    else if ((at = sdl3vk_pick_hdr10_pair(sp->n, sp->formats, sp->color_spaces, sp->features)) < 0)
+        why = "the display offers no HDR10 format";
+    else if (!s_hdr && !(s_hdr = hdr_create(s_pdev, s_dev, s_qfam, error, sizeof error)))
+        why = "the HDR pass could not be made";
+    else if (!hdr_resize(s_hdr, ext.width, ext.height)) why = "the HDR images could not be made";
+    if (why && at >= 0) s_hdr_failed = 1;
+    if (why && why != s_hdr_why)
+        fprintf(stderr, "sdl3vk: HDR is unavailable: %s%s%s; the window shows SDR\n", why,
+                error[0] ? ", " : "", error);
+    s_hdr_why = why;
+    return why ? -1 : at;
+}
+
+/* Tells the display what the pictures hold: BT.709 colours, no brighter than white. */
+static void hdr_send_metadata(void) {
+    if (!s_set_hdr_metadata) return;
+    VkHdrMetadataEXT m = { .sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT };
+    m.displayPrimaryRed = (VkXYColorEXT){ 0.640f, 0.330f };
+    m.displayPrimaryGreen = (VkXYColorEXT){ 0.300f, 0.600f };
+    m.displayPrimaryBlue = (VkXYColorEXT){ 0.150f, 0.060f };
+    m.whitePoint = (VkXYColorEXT){ 0.3127f, 0.3290f };
+    m.maxLuminance = m.maxContentLightLevel = m.maxFrameAverageLightLevel = (float)s_hdr_nits;
+    s_set_hdr_metadata(s_dev, 1, &s_swap, &m);
 }
 
 /* Creates the swapchain, or replaces the current one: the old swapchain is retired into the new
@@ -961,8 +1206,9 @@ static int create_swapchain(void) {
      * menu and the HUD is not an option. An _SRGB pick is named at every creation. */
     SurfacePairs sp;
     if (!surface_pairs_read(&sp)) return 0;
-    int pi = sdl3vk_pick_surface_pair((int)sp.result, sp.n, sp.formats, sp.color_spaces,
-                                      sp.features);
+    const int hdr = hdr_pick(&sp, ext);
+    int pi = hdr >= 0 ? hdr : sdl3vk_pick_surface_pair((int)sp.result, sp.n, sp.formats,
+                                                       sp.color_spaces, sp.features);
 #ifdef SR_VIDEOREC_SELFTEST
     s_test_surface_pick.index = pi;
     s_test_surface_pick.format = pi >= 0 ? sp.formats[pi] : 0;
@@ -976,7 +1222,7 @@ static int create_swapchain(void) {
         surface_pairs_free(&sp);
         return 0;
     }
-    char *format_line = surface_pairs_line(&sp, pi, s_swap != VK_NULL_HANDLE);
+    char *format_line = hdr >= 0 ? NULL : surface_pairs_line(&sp, pi, s_swap != VK_NULL_HANDLE);
     if (pi == -3) {
         /* The list grew on every one of SURFACE_FORMAT_READS rounds, and the part read holds no
          * UNORM pair: an _SRGB pick or a refusal from it could pass over a pair in the rest. */
@@ -1001,8 +1247,11 @@ static int create_swapchain(void) {
         return 0;
     }
     VkSurfaceFormatKHR pick = sp.pairs[pi];
+    s_hdr_red_high = pick.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
     surface_pairs_free(&sp);
 #ifdef SR_VIDEOREC_SELFTEST
+    if (hdr >= 0 && s_test_hdr_stand_in)
+        pick = (VkSurfaceFormatKHR){ VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
     if (s_test_surface_pairs && !test_surface_offers(pick)) {
         fprintf(stderr, "sdl3vk: selftest: the pick (format %d, colour space %d) is not offered "
                         "by this surface; no swapchain is made with it\n", (int)pick.format,
@@ -1011,7 +1260,8 @@ static int create_swapchain(void) {
         return 0;
     }
 #endif
-    s_swap_fmt = pick.format;
+    s_hdr_on = hdr >= 0;
+    s_swap_fmt = s_hdr_on ? HDR_PICTURE_FORMAT : pick.format;
     s_swap_color_space = pick.colorSpace;
     s_swap_ext = ext;
 
@@ -1060,14 +1310,24 @@ static int create_swapchain(void) {
     VkResult cr = swap_surface_lost_fault(SWAP_LOST_CREATE)
                 ? VK_ERROR_SURFACE_LOST_KHR
                 : vkCreateSwapchainKHR(s_dev, &sci, NULL, &made);
+#ifdef SR_VIDEOREC_SELFTEST
+    if (s_hdr_on && s_test_hdr_stand_in == 2 && cr == VK_SUCCESS) {
+        vkDestroySwapchainKHR(s_dev, made, NULL);
+        cr = VK_ERROR_INITIALIZATION_FAILED;
+    }
+#endif
     if (cr != VK_SUCCESS) {
         /* The old swapchain is retired even when the new one is not created (vkCreateSwapchainKHR,
          * oldSwapchain), so it can present nothing more; its images are unused (waited above).
          * It is destroyed and the renderer is terminal (#1377), except when the surface itself
          * was lost: then the next present replaces it and the renderer goes on (#360). */
         const int surface_lost = cr == VK_ERROR_SURFACE_LOST_KHR;
+        const int sdr_instead = s_hdr_on && !surface_lost;   /* a refused HDR10 pair is not the end */
         if (surface_lost)
             fprintf(stderr, "sdl3vk: vkCreateSwapchainKHR found the surface lost\n");
+        else if (sdr_instead)
+            fprintf(stderr, "sdl3vk: HDR is unavailable: the HDR10 swapchain was refused (%d); the "
+                            "window shows SDR\n", (int)cr);
         else
             terminal_line("sdl3vk: vkCreateSwapchainKHR failed: %d; the renderer is terminal\n",
                           (int)cr);
@@ -1077,11 +1337,22 @@ static int create_swapchain(void) {
         s_swap = VK_NULL_HANDLE;
         s_swap_n = 0;
         memset(s_swap_img_fence, 0, sizeof(s_swap_img_fence));
+        if (sdr_instead) {
+            s_hdr_failed = 1;
+            s_hdr_on = 0;
+            return create_swapchain();
+        }
         if (surface_lost) s_surface_lost = 1;
         else s_renderer_terminal = 1;
         return 0;
     }
     s_swap = made;
+    latency_new_swapchain(sci.presentMode);
+    if (s_hdr_on) {
+        hdr_send_metadata();
+        fprintf(stderr, "sdl3vk: swapchain %s for HDR10 with white at %d cd/m2\n",
+                old ? "recreated" : "created", s_hdr_nits);
+    }
 #if defined(__ANDROID__)
     /* What the surface reported and what the swapchain was made with: the facts a rotated
      * display turns on. Desktop output stays as it was unless the surface is turned. */
@@ -1747,6 +2018,75 @@ static VkResult list_result(VkResult r) {
     return r == VK_INCOMPLETE ? VK_SUCCESS : r;
 }
 
+/* Reads SR_HDR, which acts only in an Enhanced or Ace run (docs/ENHANCEMENT_CONTRACT.md 10.26), and
+ * returns 1 when HDR is asked for and the instance can enable VK_EXT_swapchain_colorspace. */
+static int hdr_init(void) {
+    const char *value = getenv("SR_HDR");
+    s_hdr_nits = sdl3vk_parse_hdr(value);
+    if (s_hdr_nits < 0) {
+        fprintf(stderr, "sdl3vk: unknown SR_HDR '%s' (off, or white in cd/m2 from %d to %d); the window "
+                        "shows SDR\n", value, SDL3VK_HDR_NITS_MIN, SDL3VK_HDR_NITS_MAX);
+        s_hdr_nits = 0;
+    }
+    if (s_hdr_nits && !g_ace_on) {
+        fprintf(stderr, "sdl3vk: SR_HDR ignored: it is an Enhanced part (SR_ACE)\n");
+        s_hdr_nits = 0;
+    }
+    if (!s_hdr_nits) return 0;
+    uint32_t n = 0;
+    int have = 0;
+    VkExtensionProperties *xs = NULL;
+    if (vkEnumerateInstanceExtensionProperties(NULL, &n, NULL) == VK_SUCCESS && n &&
+        (xs = (VkExtensionProperties *)calloc(n, sizeof *xs)) != NULL &&
+        list_result(vkEnumerateInstanceExtensionProperties(NULL, &n, xs)) == VK_SUCCESS)
+        for (uint32_t i = 0; i < n; i++)
+            if (strcmp(xs[i].extensionName, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME) == 0) have = 1;
+    free(xs);
+    return have;
+}
+
+/* Reads SR_LOW_LATENCY and settles this run's path from what the device lists and supports. The
+ * setting acts only in an Enhanced or Ace run (docs/ENHANCEMENT_CONTRACT.md 10.25); measuring skips
+ * nothing, so it runs in any. */
+static void latency_init(int have_present_id, int have_present_wait) {
+    const char *value = getenv("SR_LOW_LATENCY");
+    s_low_latency = sdl3vk_parse_low_latency(value);
+    if (s_low_latency < 0) {
+        fprintf(stderr, "sdl3vk: unknown SR_LOW_LATENCY '%s' (off, on or measure); it stays off\n", value);
+        s_low_latency = SDL3VK_LOW_LATENCY_OFF;
+    }
+    if (s_low_latency == SDL3VK_LOW_LATENCY_ON && !g_ace_on) {
+        fprintf(stderr, "sdl3vk: SR_LOW_LATENCY=on ignored: it is an Enhanced part (SR_ACE)\n");
+        s_low_latency = SDL3VK_LOW_LATENCY_OFF;
+    }
+    if (s_low_latency == SDL3VK_LOW_LATENCY_OFF) return;
+    const char *names[2];
+    int n = 0;
+    if (have_present_id) names[n++] = VK_KHR_PRESENT_ID_EXTENSION_NAME;
+    if (have_present_wait) names[n++] = VK_KHR_PRESENT_WAIT_EXTENSION_NAME;
+    VkPhysicalDevicePresentIdFeaturesKHR id = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR };
+    VkPhysicalDevicePresentWaitFeaturesKHR wait = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR, .pNext = &id };
+    if (n == 2) {
+        VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                                         .pNext = &wait };
+        vkGetPhysicalDeviceFeatures2(s_pdev, &f2);
+    }
+    s_latency_path = sdl3vk_pick_latency_path(true, names, n, id.presentId != VK_FALSE,
+                                              wait.presentWait != VK_FALSE);
+    s_present_ids = s_latency_path == SDL3VK_LATENCY_PRESENT_WAIT;
+    if (s_present_ids)
+        fprintf(stderr, "sdl3vk: low latency: %s through VK_KHR_present_wait\n",
+                s_low_latency == SDL3VK_LOW_LATENCY_ON ? "frames that stay queued are skipped"
+                                                       : "queued frames are measured, none skipped");
+    else
+        fprintf(stderr, "sdl3vk: low latency is unavailable: %s; frames are shown as before\n",
+                !have_present_id ? "the device has no VK_KHR_present_id"
+                : !have_present_wait ? "the device has no VK_KHR_present_wait"
+                                     : "the device's presentId or presentWait feature is off");
+}
+
 /* A failed step leaves sdl3vk_init through its one unwind (fail:). */
 #define INIT_VK(expr) do { VkResult vr_ = init_step_fails() ? VK_ERROR_INITIALIZATION_FAILED : (expr); \
     if (vr_ != VK_SUCCESS) { fprintf(stderr, "sdl3vk: %s failed: %d\n", #expr, (int)vr_); goto fail; } } while (0)
@@ -1982,6 +2322,7 @@ int sdl3vk_init(const char *title) {
     s_window_hidden = hidden_env && hidden_env[0] && strcmp(hidden_env, "0") != 0;
     INIT_OK((s_win = sdl3vk_create_window(title)) != NULL,
             "sdl3vk: SDL_CreateWindow failed: %s\n", SDL_GetError());
+    s_hdr_window_display = SDL_GetDisplayForWindow(s_win);
     sdl3vk_apply_window_mode();
 
     Uint32 next = 0;
@@ -1994,6 +2335,10 @@ int sdl3vk_init(const char *title) {
         const char *const *sdl = SDL_Vulkan_GetInstanceExtensions(&next);
         if (next > 16) next = 16;
         for (uint32_t i = 0; i < next; i++) sdl_ext[i] = sdl[i];
+    }
+    if (hdr_init() && next < 16u) {
+        sdl_ext[next++] = VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME;
+        s_hdr_color_spaces = 1;
     }
     const char *layer_names[1];
     uint32_t n_layers = 0;
@@ -2122,16 +2467,22 @@ int sdl3vk_init(const char *title) {
             if (nx) xs = (VkExtensionProperties *)calloc(nx, sizeof(*xs));
             else extensions_known = 1;
         }
-        int have = 0, have_interlock = 0;
+        int have = 0, have_interlock = 0, have_present_id = 0, have_present_wait = 0;
         if (xs && vkEnumerateDeviceExtensionProperties(s_pdev, NULL, &nx, xs) == VK_SUCCESS) {
             extensions_known = 1;
             for (uint32_t i = 0; i < nx; i++) {
                 if (strcmp(xs[i].extensionName, VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME) == 0) have = 1;
                 if (strcmp(xs[i].extensionName, VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME) == 0)
                     have_interlock = 1;
+                if (strcmp(xs[i].extensionName, VK_KHR_PRESENT_ID_EXTENSION_NAME) == 0) have_present_id = 1;
+                if (strcmp(xs[i].extensionName, VK_KHR_PRESENT_WAIT_EXTENSION_NAME) == 0)
+                    have_present_wait = 1;
+                if (s_hdr_color_spaces &&
+                    strcmp(xs[i].extensionName, VK_EXT_HDR_METADATA_EXTENSION_NAME) == 0) s_hdr_metadata = 1;
             }
         }
         free(xs);
+        latency_init(have_present_id, have_present_wait);
         s_feature_support.extensions_known = extensions_known != 0;
         s_feature_support.float_controls = have != 0;
         s_feature_support.interlock = have_interlock != 0;
@@ -2189,11 +2540,16 @@ int sdl3vk_init(const char *title) {
             s_feature_support.denorm_preserve_f32 = s_denorm_preserve_f32 != 0;
         }
     }
-    const char *dev_ext[3] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+    const char *dev_ext[6] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
     uint32_t dev_ext_n = 1u;
     if (s_denorm_preserve_f32) dev_ext[dev_ext_n++] = VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME;
     if (s_dst_read == SDL3VK_DST_READ_INTERLOCK)
         dev_ext[dev_ext_n++] = VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME;
+    if (s_present_ids) {
+        dev_ext[dev_ext_n++] = VK_KHR_PRESENT_ID_EXTENSION_NAME;
+        dev_ext[dev_ext_n++] = VK_KHR_PRESENT_WAIT_EXTENSION_NAME;
+    }
+    if (s_hdr_metadata) dev_ext[dev_ext_n++] = VK_EXT_HDR_METADATA_EXTENSION_NAME;
     VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
@@ -2237,11 +2593,26 @@ int sdl3vk_init(const char *title) {
         dci.pNext = &f2_on;
         dci.pEnabledFeatures = NULL;
     }
+    VkPhysicalDevicePresentIdFeaturesKHR present_id_on = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR, .presentId = VK_TRUE };
+    VkPhysicalDevicePresentWaitFeaturesKHR present_wait_on = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR, .pNext = &present_id_on,
+        .presentWait = VK_TRUE };
+    if (s_present_ids) {
+        present_id_on.pNext = (void *)dci.pNext;
+        dci.pNext = &present_wait_on;
+    }
     s_dev_extensions = dci.enabledExtensionCount;
     s_dev_features = dci.pEnabledFeatures != NULL;
     s_dev_features2 = dci.pNext != NULL;
     INIT_VK(vkCreateDevice(s_pdev, &dci, NULL, &s_dev));
     vkGetDeviceQueue(s_dev, s_qfam, 0, &s_queue);
+    if (s_present_ids) {
+        s_wait_for_present = (PFN_vkWaitForPresentKHR)vkGetDeviceProcAddr(s_dev, "vkWaitForPresentKHR");
+        if (!s_wait_for_present) s_latency_path = SDL3VK_LATENCY_UNAVAILABLE;
+    }
+    if (s_hdr_metadata)
+        s_set_hdr_metadata = (PFN_vkSetHdrMetadataEXT)vkGetDeviceProcAddr(s_dev, "vkSetHdrMetadataEXT");
 
     VkCommandPoolCreateInfo cpi = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
     cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -3198,6 +3569,10 @@ static void poll_input_on_this_stack(void *arg) {
             if (s_pause_request == SDL3VK_PAUSE_REQUEST_BACKGROUND)
                 s_pause_request = SDL3VK_PAUSE_REQUEST_NONE;
             break;
+        case SDL_EVENT_WINDOW_HDR_STATE_CHANGED:
+            if (s_win && ev.window.windowID == SDL_GetWindowID(s_win))
+                s_hdr_window_display = SDL_GetDisplayForWindow(s_win);
+            break;
         case SDL_EVENT_SCREEN_KEYBOARD_SHOWN: s_screen_keyboard_shown = 1; break;
         case SDL_EVENT_SCREEN_KEYBOARD_HIDDEN: s_screen_keyboard_shown = 0; break;
 #if defined(__ANDROID__)
@@ -3758,6 +4133,32 @@ static void barrier(VkCommandBuffer cmd, VkImage img,
     mb.subresourceRange.levelCount = 1;
     mb.subresourceRange.layerCount = 1;
     vkCmdPipelineBarrier(cmd, src_st, dst_st, 0, 0, NULL, 0, NULL, 1, &mb);
+}
+
+/* The image a frame draws the window into: swapchain image idx, or the HDR pass's picture. From
+ * present_canvas_begin to present_canvas_finish it is in TRANSFER_DST_OPTIMAL; the second leaves
+ * the swapchain image ready to present. */
+static VkImage present_canvas(uint32_t idx) {
+    return s_hdr_on ? hdr_picture(s_hdr) : s_swap_img[idx];
+}
+
+static void present_canvas_begin(VkCommandBuffer cmd, uint32_t idx) {
+    if (s_hdr_on) { hdr_begin(s_hdr, cmd); return; }
+    barrier(cmd, s_swap_img[idx], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            0, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+}
+
+static void present_canvas_finish(VkCommandBuffer cmd, uint32_t idx) {
+    if (s_hdr_on) {
+        barrier(cmd, s_swap_img[idx], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        hdr_encode(s_hdr, cmd, s_swap_img[idx], (float)s_hdr_nits, s_hdr_red_high);
+    }
+    barrier(cmd, s_swap_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            VK_ACCESS_TRANSFER_WRITE_BIT, 0,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
 }
 
 /* Common present: blit `src` (already TRANSFER_SRC_OPTIMAL; srcw x srch source region)
@@ -4428,7 +4829,8 @@ static void draw_hud_updates(int hud_w, float y, const char *updates) {
  * swapchain in any other format (10-bit, half float) would get no HUD, as it would get no pause
  * overlay; create_swapchain takes no such format (sdl3vk_swap_format_order, #4545).
  * Returns 1 when it copied, 0 when it drew nothing: the window is smaller than the HUD (240x108,
- * 240x130 with the notice) or the box (240x22), or the format does not fit. */
+ * 240x130 with the notice, and 16 more with Low latency's row) or the box (240x22), or the format
+ * does not fit. */
 static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_img, int swap_w,
                             int swap_h, int with_hud, int slowed, unsigned slow_rate) {
     /* The profile HUD needs a window it fits in; a smaller one shows the performance HUD. */
@@ -4437,6 +4839,8 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
                   swap_h >= PROFILE_HUD_H + LOGIC_NOTICE_H;
     int hud_w = profile ? PROFILE_HUD_W : HUD_W;
     int hud_h = notice_only ? 0 : profile ? PROFILE_HUD_H : HUD_H;
+    const int latency_row = with_hud && !profile && s_low_latency != SDL3VK_LOW_LATENCY_OFF;
+    if (latency_row) hud_h += HUD_LATENCY_H;
     if (!slowed && notice_only) return 0;
     if (slowed) hud_h += LOGIC_NOTICE_H;
     if (!f || !f->hud_staging_map || swap_w < hud_w || swap_h < hud_h) return 0;
@@ -4511,6 +4915,12 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
         SDL_RenderDebugText(s_hud_ren, 12, 10 + 4 * step, line);
     }
     if (show_updates) draw_hud_updates(hud_w, profile ? 158 : 90, updates);
+    if (latency_row) {
+        char queue[32];
+        latency_hud_text(queue, sizeof queue);
+        SDL_SetRenderDrawColor(s_hud_ren, 240, 240, 240, 255);
+        SDL_RenderDebugText(s_hud_ren, 12, (float)(HUD_H - 2), queue);
+    }
     if (slowed) {
         char notice[64];
         sdl3vk_logic_notice_text(notice, sizeof(notice), slow_rate);
@@ -4756,6 +5166,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
         int free_slot = poll_present_frame(f);
         if (free_slot < 0) { why = "present frame fence wait failed"; goto fail; }
         if (free_slot == 0) { s_present_busy_slot++; goto display_busy; }
+        if (latency_skip_present()) goto display_busy;
     } else if (!wait_present_frame(f)) { why = "present frame fence wait failed"; goto fail; }
     /* A picture probe read back by an earlier present is published once its frame's fence
      * has signalled; never waited for here, and always before this slot is reused. */
@@ -4871,19 +5282,18 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
         /* fb image -> swapchain, aspect-correct letterbox blit, clear of a display cutout. */
         int dw = (int)s_swap_ext.width, dh = (int)s_swap_ext.height;
         Sdl3VkPresentPlan plan = sdl3vk_window_plan(showw, showh, dw, dh);
-        barrier(cmd, s_swap_img[idx], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        present_canvas_begin(cmd, idx);
+        const VkImage canvas = present_canvas(idx);
         if (sdl3vk_present_needs_clear(&plan, dw, dh)) {
             VkClearColorValue black = {{0, 0, 0, 1}};
             VkImageSubresourceRange rng = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-            vkCmdClearColorImage(cmd, s_swap_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            vkCmdClearColorImage(cmd, canvas, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                  &black, 1, &rng);
 #ifdef SR_VIDEOREC_SELFTEST
             s_selftest_present_clear_commands++;
 #endif
             /* The clear overlaps the blit at the image level; keep the dependency only when it ran. */
-            barrier(cmd, s_swap_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            barrier(cmd, canvas, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                     VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -4941,7 +5351,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
             s_last_blit.dh = plan.h;
             s_last_blit.filter = plan.nearest ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
             vkCmdBlitImage(cmd, blit_src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           s_swap_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           canvas, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                            1, &blt, plan.nearest ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
         }
 
@@ -4956,7 +5366,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
         int slowed_shown = 0;
         int hud_drawn = 0;
         if (hud_on && f->hud_staging_map) {
-            hud_drawn = draw_hud_overlay(cmd, f, s_swap_img[idx], dw, dh, 1, slowed, slow_rate);
+            hud_drawn = draw_hud_overlay(cmd, f, canvas, dw, dh, 1, slowed, slow_rate);
         }
         const uint64_t drawn_generation = s_swapchain_gen;
         OskHitMap *ace_hits = s_text_claim && !cpu_keyboard ? &ace_keyboard : NULL;
@@ -4969,9 +5379,9 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
             ui.format = (int)s_swap_fmt;
             ui.width = (uint32_t)dw;
             ui.height = (uint32_t)dh;
-            ui.images = (void *const *)s_swap_img;
-            ui.image_count = s_swap_n;
-            ui.image_index = idx;
+            ui.images = s_hdr_on ? (void *const *)&canvas : (void *const *)s_swap_img;
+            ui.image_count = s_hdr_on ? 1u : s_swap_n;
+            ui.image_index = s_hdr_on ? 0u : idx;
             ui.swapchain_gen = s_swapchain_gen;
             ui.logic_slowed = slowed && !hud_drawn;
             ui.logic_rate = slow_rate;
@@ -4980,12 +5390,10 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
             slowed_shown = s_ui_pass(&ui) && ui.logic_slowed;
         }
         if (slowed && !hud_drawn && !slowed_shown && f->hud_staging_map) {
-            draw_hud_overlay(cmd, f, s_swap_img[idx], dw, dh, 0, slowed, slow_rate);
+            draw_hud_overlay(cmd, f, canvas, dw, dh, 0, slowed, slow_rate);
         }
 
-        barrier(cmd, s_swap_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                VK_ACCESS_TRANSFER_WRITE_BIT, 0,
-                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+        present_canvas_finish(cmd, idx);
 
         /* SR_VIDEOREC_DIR: the shown picture, scaled as the window shows it, for the recorder. */
         rec_in_submit = 0;
@@ -5055,6 +5463,11 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
         pi.swapchainCount = 1;
         pi.pSwapchains = &s_swap;
         pi.pImageIndices = &idx;
+        const uint64_t present_id = s_latency_id + 1u;
+        VkPresentIdKHR pid = { .sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR };
+        pid.swapchainCount = 1;
+        pid.pPresentIds = &present_id;
+        if (s_present_ids) pi.pNext = &pid;
 
         VkResult pr = VK_SUCCESS;
         if (s_present_fault_armed) {
@@ -5075,7 +5488,8 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
             }
         } else {
             const uint64_t queue_started = sr_perf_now_ns();   /* PERF_PACING queue_ms (#4815) */
-            pr = PSTEP_VK(PSTEP_PRESENT, vkQueuePresentKHR(s_queue, &pi));
+            pr = PSTEP_VK(PSTEP_PRESENT, s_queue_present_fn ? s_queue_present_fn(s_queue, &pi)
+                                                            : vkQueuePresentKHR(s_queue, &pi));
             sr_perf_present_queue(queue_started);
         }
 
@@ -5083,6 +5497,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
         const char *disp_why = NULL;
         PresentDisposition disp = classify_present(pr, &did_present, &disp_why);
         if (did_present) s_surface_proven = 1;
+        if (did_present && s_latency_path == SDL3VK_LATENCY_PRESENT_WAIT) s_latency_id = present_id;
 
         switch (disp) {
         case PRESENT_OK:
@@ -5734,9 +6149,8 @@ int sdl3vk_present_overlay_scaled(const void *px, int pitch, int iw, int ih) {
         s_renderer_terminal = 1;
         return -1;
     }
-    barrier(cmd, s_swap_img[idx], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            0, VK_ACCESS_TRANSFER_WRITE_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    present_canvas_begin(cmd, idx);
+    const VkImage canvas = present_canvas(idx);
     if (s_ovl_w == w && s_ovl_h == h) {
         VkImageCopy ic = {0};
         ic.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -5744,17 +6158,15 @@ int sdl3vk_present_overlay_scaled(const void *px, int pitch, int iw, int ih) {
         ic.dstSubresource = ic.srcSubresource;
         ic.extent.width = w; ic.extent.height = h; ic.extent.depth = 1;
         vkCmdCopyImage(cmd, s_ovl_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       s_swap_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+                       canvas, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
     } else {
         /* A smaller canvas (#4621): scaled up over the whole swapchain image. */
         VkImageBlit ib;
         const VkFilter filter = overlay_scale_blit(&ib);
         vkCmdBlitImage(cmd, s_ovl_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       s_swap_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ib, filter);
+                       canvas, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ib, filter);
     }
-    barrier(cmd, s_swap_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-            VK_ACCESS_TRANSFER_WRITE_BIT, 0,
-            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    present_canvas_finish(cmd, idx);
     if (vkEndCommandBuffer(cmd) != VK_SUCCESS) fail_why = "vkEndCommandBuffer failed";
 
     VkPipelineStageFlags wait_st = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -6308,9 +6720,8 @@ int sdl3vk_present_overlay_layers(const void *base_px, int base_pitch,
         return -1;
     }
     if (!s_ovl_layer_composed) overlay_record_composite(cmd);
-    barrier(cmd, s_swap_img[idx], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            0, VK_ACCESS_TRANSFER_WRITE_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    present_canvas_begin(cmd, idx);
+    const VkImage canvas = present_canvas(idx);
     if (s_ovl_layer_w == w && s_ovl_layer_h == h) {
         VkImageCopy ic = {0};
         ic.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -6318,16 +6729,14 @@ int sdl3vk_present_overlay_layers(const void *base_px, int base_pitch,
         ic.dstSubresource = ic.srcSubresource;
         ic.extent.width = w; ic.extent.height = h; ic.extent.depth = 1;
         vkCmdCopyImage(cmd, s_ovl_layer_comp_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       s_swap_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+                       canvas, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
     } else {
         VkImageBlit ib;
         const VkFilter filter = overlay_scale_blit_for(s_ovl_layer_w, s_ovl_layer_h, &ib);
         vkCmdBlitImage(cmd, s_ovl_layer_comp_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       s_swap_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ib, filter);
+                       canvas, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ib, filter);
     }
-    barrier(cmd, s_swap_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-            VK_ACCESS_TRANSFER_WRITE_BIT, 0,
-            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    present_canvas_finish(cmd, idx);
     if (vkEndCommandBuffer(cmd) != VK_SUCCESS) fail_why = "vkEndCommandBuffer failed";
 
     VkPipelineStageFlags wait_st = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -6426,6 +6835,14 @@ static void shutdown_on_this_stack(void *unused) {
         s_present_busy_image = 0;
         s_present_busy_slot = 0;
     }
+    if (s_latency_samples)
+        fprintf(stderr, "sdl3vk: low latency: %.2f frame(s) queued on average over %llu present(s), "
+                        "%llu skipped\n",
+                (double)s_latency_waiting / (double)s_latency_samples,
+                (unsigned long long)s_latency_samples, (unsigned long long)s_latency_skipped);
+    s_latency_samples = s_latency_waiting = s_latency_skipped = 0;
+    s_latency_hud_samples = s_latency_hud_waiting = 0;
+    s_latency_hud = 0.0;
     if (s_present_busy_surface) {
         fprintf(stderr, "sdl3vk: %llu game frame(s) not shown while the window had no surface (the "
                         "app in the background, or no window surface) or no pixels (minimized)\n",
@@ -6459,6 +6876,8 @@ static void shutdown_on_this_stack(void *unused) {
     cap_free_buffer(&s_cap);
     cap_free_buffer(&s_probe);
     prescale_free();
+    hdr_destroy(s_hdr);
+    s_hdr = NULL;
     /* A recorded picture no VBLANK has written yet goes to the recorder before its buffer goes. */
     if (s_rec_pending) {
         if (s_dev) sr_videorec_resolve_pending();
@@ -6497,6 +6916,16 @@ static void shutdown_on_this_stack(void *unused) {
     s_dev = VK_NULL_HANDLE;
     s_pdev = VK_NULL_HANDLE;
     s_cpu_device = false;
+    s_hdr_nits = s_hdr_on = s_hdr_red_high = s_hdr_failed = 0;
+    s_hdr_color_spaces = s_hdr_metadata = 0;
+    s_set_hdr_metadata = NULL;
+    s_hdr_window_display = 0;
+    s_hdr_why = NULL;
+    s_low_latency = SDL3VK_LOW_LATENCY_OFF;
+    s_latency_path = SDL3VK_LATENCY_NONE;
+    s_present_ids = 0;
+    s_wait_for_present = NULL;
+    s_latency_id = s_latency_shown = 0;
     memset(&s_feature_support, 0, sizeof(s_feature_support));
     s_requested_af = 0;
     s_interlock_asked = false;

@@ -1506,6 +1506,12 @@ static const int k_part_wideshape_values[] = {
 static const char *const k_part_wideshape_labels[] = {"Adaptive", "16:9", "21:9", "32:9"};
 static const char *const k_part_wideshape_words[] = {"adaptive", "16:9", "21:9", "32:9"};
 
+/* From Off a step takes the first, the brightness nearest the reference white of HDR video
+   (ITU-R BT.2408, 203 cd/m2). */
+static const int k_part_hdr_values[] = {200, 300, 400, 0};
+static const char *const k_part_hdr_labels[] = {"200 nits", "300 nits", "400 nits", "Off"};
+static const char *const k_part_hdr_words[] = {"200", "300", "400", "off"};
+
 static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     {"af", "Texture filtering",
      "Keeps slanted surfaces sharp. Save pictures keep the filtering.",
@@ -1618,6 +1624,14 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     {"wideshape", "Picture shape",
      "Sets how wide the extra view gets. Adaptive follows your window.",
      4, k_part_wideshape_values, k_part_wideshape_labels, k_part_wideshape_words, ACE_WIDE_SHAPE_ADAPTIVE, false},
+    /* Host presentation only (contract 10.25, #2299): it chooses which presented frames the window
+       skips, never what the game does. Off by default and in every preset. */
+    {"latency", "Low latency", NK_UI_STR(ADAPTER_LATENCY_DESCRIPTION),
+     2, k_part_switch_values, k_part_switch_labels, k_part_switch_words, 0, false},
+    /* Host presentation only (contract 10.26, #2298): how the window reaches an HDR display; the
+       picture, captures and recordings are unchanged. Off by default and in every preset. */
+    {"hdr", "HDR output", NK_UI_STR(ADAPTER_HDR_DESCRIPTION),
+     4, k_part_hdr_values, k_part_hdr_labels, k_part_hdr_words, 0, false},
 };
 
 const PlayerEnhancedPartInfo *player_enhanced_part(int part) {
@@ -1627,7 +1641,8 @@ const PlayerEnhancedPartInfo *player_enhanced_part(int part) {
 /* The Experimental parts (#5067): their rows carry the "Experimental" tag beside the name. A new
    Experimental part is added here, not named in its row's name or sentence. */
 bool player_enhanced_part_experimental(int part) {
-    return part == PLAYER_PART_LOAD || part == PLAYER_PART_TEXPACK;
+    return part == PLAYER_PART_LOAD || part == PLAYER_PART_TEXPACK ||
+           part == PLAYER_PART_LATENCY || part == PLAYER_PART_HDR;
 }
 
 /* The index of `value` in the part's list, or -1. */
@@ -3095,7 +3110,7 @@ void player_app_cycle_present_scaling(PlayerApp *app, int direction) {
    the weakest GPUs (Medium's and Handheld's frame passes it too on 1440p and 4K); High
    turns it off as Ultra without it, the plain 4x picture. Full 32-bit colour (the host twin,
    section 10.11, #2280) is on in Ultra and left to the library in every other preset. No row
-   sets frame pacing, Smooth motion, Widescreen, texture filtering, sound, the readout, the
+   sets frame pacing, Low latency, HDR output, Smooth motion, Widescreen, texture filtering, sound, the readout, the
    badge, Finer patches (which changes GE timing, section 11.3.7), Short loads (which changes
    guest timing, section 11.3.10), a texture pack (the title's own, 11.3.4), Soft shadows
    (the title's own declared shadows, 11.3.13), Texture scaling or the Smart 2D filter (both
@@ -3109,7 +3124,7 @@ void player_app_cycle_present_scaling(PlayerApp *app, int direction) {
     X(SAS, -1) X(TESS, -1) X(CULL, -1) X(UPSCALE, (upscale)) X(STICK, -1) X(LOAD, -1)    \
     X(TWIN, (twin)) X(SSAA, -1) X(MIPS, -1) X(TEXPACK, -1)                                \
     X(PAD, -1) X(SHADOW, -1) X(PEAK, -1) X(TEXSCALE, -1) X(SMART2D, -1) X(DEPTH, -1)      \
-    X(WIDE_SHAPE, -1)
+    X(WIDE_SHAPE, -1) X(LATENCY, -1) X(HDR, -1)
 #define PRESET_PART_SET(part, value) [PLAYER_PART_##part] = value,
 #define PRESET_PART_ONE(part, value) + 1
 #define PRESET_PARTS(text, upscale, twin) {PRESET_PART_LIST(PRESET_PART_SET, text, upscale, twin)}
@@ -4183,6 +4198,21 @@ const char *player_ssaa_sentence(int value, int render_scale) {
     return k_enhanced_parts[PLAYER_PART_SSAA].sentence;
 }
 
+const char *player_display_part_sentence(const PlayerApp *app, int part) {
+    const char *unavailable;
+    NkDisplayOption option;
+    if (part == PLAYER_PART_LATENCY) {
+        option = NK_DISPLAY_OPTION_LOW_LATENCY;
+        unavailable = NK_UI_STR(ADAPTER_LATENCY_UNAVAILABLE);
+    } else if (part == PLAYER_PART_HDR) {
+        option = NK_DISPLAY_OPTION_HDR;
+        unavailable = NK_UI_STR(ADAPTER_HDR_UNAVAILABLE);
+    } else {
+        return NULL;
+    }
+    return app && app->display_option[option] < 0 ? unavailable : k_enhanced_parts[part].sentence;
+}
+
 void player_play_resolve(const PlayerSettings *settings, const char *disc_id,
                          PlayerPlayResolved *out) {
     if (!out) return;
@@ -4278,6 +4308,8 @@ bool player_play_launch_line(const PlayerPlayResolved *play, char *out, size_t c
             p == PLAYER_PART_DEPTH || p == PLAYER_PART_SSAA || p == PLAYER_PART_TEXPACK ||
             p == PLAYER_PART_SHADOW || p == PLAYER_PART_TEXSCALE || p == PLAYER_PART_SMART2D ||
             p == PLAYER_PART_WIDE_SHAPE || p == PLAYER_PART_CULL) continue;
+        /* Low latency and HDR output travel as SR_LOW_LATENCY and SR_HDR, as the upscaler does. */
+        if (p == PLAYER_PART_LATENCY || p == PLAYER_PART_HDR) continue;
         /* Unclipped sound comes after ssaa, before texpack, below. */
         if (p == PLAYER_PART_PEAK) continue;
         /* A missing mips is off (contract 11.3.8): the key is written only when the part is on,
@@ -4396,6 +4428,10 @@ void player_play_config_session(const PlayerSettings *settings, const char *disc
     }
     /* Sharper enlarging (#2122): nk_launch exports it as SR_PRESENT_UPSCALE. */
     config->present_upscale = player_play_present_upscale(&play);
+    /* HDR output (#2298): SR_HDR. */
+    config->hdr_nits = play.on ? play.part[PLAYER_PART_HDR] : 0;
+    /* Low latency (#2299): SR_LOW_LATENCY. */
+    config->low_latency = play.on && play.part[PLAYER_PART_LATENCY] == 1;
     /* The texture pack (11.3.4): its folder, which nk_launch exports as SR_TEX_REPLACE only while
        the line carries texpack=on. */
     {
@@ -10238,6 +10274,12 @@ void player_app_consume_render_path_line(PlayerApp *app, const char *line) {
             app->twin_session_refusal == NK_TWIN_REFUSAL_NONE) {
             app->twin_session_refusal = twin_refusal;
         }
+        return;
+    }
+    NkDisplayOption option;
+    const int option_on = nk_display_option_event_parse(line, &option);
+    if (option_on >= 0) {
+        app->display_option[option] = option_on ? 1 : -1;
         return;
     }
     if (nk_render_fallback_event_parse(line, &fallback)) {

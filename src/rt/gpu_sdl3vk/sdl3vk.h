@@ -62,6 +62,68 @@ bool sdl3vk_raise_window(void);
  * count == 0. */
 int sdl3vk_pick_present_mode(int vsync, const int *available, int count);
 
+/* Low latency (SR_LOW_LATENCY, #2299). The scheduler paces the guest, so a present never waits for
+ * the display; but a FIFO (VSync) display that once fell behind keeps showing every frame a period
+ * or more late, for as long as the two run at the same rate. With VK_KHR_present_wait the presenter
+ * knows which presents have reached the screen, and skips one when a frame stays queued. */
+enum { SDL3VK_LOW_LATENCY_OFF = 0,
+       SDL3VK_LOW_LATENCY_ON,
+       SDL3VK_LOW_LATENCY_MEASURE };   /* count the queue and skip nothing: the "before" figure */
+/* "off" (or NULL, or empty), "on", "measure"; -1 for anything else. */
+int sdl3vk_parse_low_latency(const char *value);
+
+/* How this run's presents are watched. */
+typedef enum Sdl3VkLatencyPath {
+    SDL3VK_LATENCY_NONE = 0,       /* not asked for */
+    SDL3VK_LATENCY_UNAVAILABLE,    /* asked for; the device or its driver cannot */
+    SDL3VK_LATENCY_PRESENT_WAIT    /* VK_KHR_present_id and VK_KHR_present_wait */
+} Sdl3VkLatencyPath;
+/* The path for a device that lists `count` extension names (pure, Vulkan-free): PRESENT_WAIT needs
+ * both extensions and both of their features. */
+Sdl3VkLatencyPath sdl3vk_pick_latency_path(bool asked, const char *const *extensions, int count,
+                                           bool present_id, bool present_wait);
+Sdl3VkLatencyPath sdl3vk_latency_path(void);
+
+/* Decides which presents to skip (pure). `waiting` is how many earlier presents have not reached
+ * the screen. A count that never falls below n for a whole window of presents is n frames of
+ * standing delay, unless it is how long the compositor takes, or where in its period the display is
+ * asked, which drifts when the two rates differ a little. A skip tells them apart: only a queue is
+ * shorter right after it. A count a skip did not lower at once becomes `floor` and is left alone for
+ * as long as the swapchain lives. */
+#define SDL3VK_QUEUE_WINDOW 60u   /* presents judged together, about a second */
+#define SDL3VK_QUEUE_SETTLE 8u    /* presents ignored after a skip, whose own gap lowers the count */
+#define SDL3VK_QUEUE_CHECK 16u    /* presents after those that say whether the skip lowered it */
+typedef struct Sdl3VkQueueDrain {
+    unsigned settle, seen;   /* presents still ignored; presents judged in this window */
+    unsigned low, before;    /* the lowest count in this window, and in the one before it */
+    unsigned stood;          /* windows in a row the count has stood above the floor without rising */
+    unsigned last, again;    /* the count the last skip lowered; 1: it had been lowered from there before */
+    unsigned floor, tried;   /* the display path's own count; the count the last skip was made at */
+    unsigned sum, tried_sum; /* the counts of this window added up, and of the one that decided the skip */
+    unsigned due;            /* a skip is decided and waits for a present at that count */
+} Sdl3VkQueueDrain;
+/* 1 when this present is to be skipped. Start with a zeroed state for each swapchain. */
+int sdl3vk_queue_drain_step(Sdl3VkQueueDrain *drain, unsigned waiting);
+/* Presents skipped by Low latency since sdl3vk_init. */
+uint64_t sdl3vk_latency_skipped(void);
+
+/* HDR10 output (SR_HDR, #2298): the finished SDR window, encoded for an HDR10 swapchain with white at
+ * a fixed luminance (hdr_pass.h). "off" (or NULL, or empty) is 0, a whole number of cd/m2 from
+ * SDL3VK_HDR_NITS_MIN to _MAX is itself, anything else -1. */
+#define SDL3VK_HDR_NITS_MIN 80
+#define SDL3VK_HDR_NITS_MAX 500
+int sdl3vk_parse_hdr(const char *value);
+/* The HDR10 pair among a surface's (format, colour space) pairs (pure, Vulkan values as plain ints
+ * like the picker below): A2B10G10R10, else A2R10G10B10, in HDR10_ST2084 with TRANSFER_DST, or -1. */
+int sdl3vk_pick_hdr10_pair(int count, const int *formats, const int *color_spaces,
+                           const unsigned *features);
+typedef enum Sdl3VkHdrState {
+    SDL3VK_HDR_NONE = 0,       /* not asked for */
+    SDL3VK_HDR_UNAVAILABLE,    /* asked for; the window shows SDR */
+    SDL3VK_HDR_ON
+} Sdl3VkHdrState;
+Sdl3VkHdrState sdl3vk_hdr_state(void);
+
 /* Swapchain pre-transform and extent for a surface (pure, Vulkan-free like the picker above).
  * `supported` and `current` are VkSurfaceTransformFlagsKHR bit masks as plain ints (1 =
  * identity, 2 = rotate 90, 8 = rotate 270, and the mirrored rotations 0x20 and 0x80), and

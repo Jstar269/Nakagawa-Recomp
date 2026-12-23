@@ -282,8 +282,23 @@ static void sr_gui_boot_event(const char *format, ...) {
 }
 
 #if defined(SR_SDL3VK) || defined(_WIN32)
+#ifdef SR_SDL3VK
+/* Tells the player which optional display parts this display and driver can do, so the part's row
+ * can say when it has no effect (nk_shared_helpers.h). Nothing is said of a part not asked for. */
+static void gui_report_display_options(void) {
+    const Sdl3VkHdrState hdr = sdl3vk_hdr_state();
+    if (hdr != SDL3VK_HDR_NONE)
+        sr_gui_boot_event("%s", nk_display_option_event(NK_DISPLAY_OPTION_HDR, hdr == SDL3VK_HDR_ON));
+    const Sdl3VkLatencyPath latency = sdl3vk_latency_path();
+    if (latency != SDL3VK_LATENCY_NONE)
+        sr_gui_boot_event("%s", nk_display_option_event(NK_DISPLAY_OPTION_LOW_LATENCY,
+                                                        latency == SDL3VK_LATENCY_PRESENT_WAIT));
+}
+#endif
+
 /* Shared by startup and gui-present-selftest: assemble the status and write the real event
- * before any overlay is created. The in-window notice uses the same returned fallback. */
+ * before any overlay is created, with what the started presenter's optional display parts can do.
+ * The in-window notice uses the same returned fallback. */
 static NkRenderPath gui_emit_render_path(bool vulkan_asked, bool vulkan_started, bool gpu_ge_asked,
                                           bool gpu_ge_started, bool vulkan_cpu, uint32_t missing_features) {
     NkRenderPath path = nk_render_path_from_init(vulkan_asked, vulkan_started, gpu_ge_asked,
@@ -291,6 +306,9 @@ static NkRenderPath gui_emit_render_path(bool vulkan_asked, bool vulkan_started,
     path.missing_features = path.vulkan ? missing_features : 0u;
     char line[512];
     if (nk_render_path_event_format(&path, line, sizeof(line)) > 0) sr_gui_boot_event("%s", line);
+#ifdef SR_SDL3VK
+    if (vulkan_started) gui_report_display_options();
+#endif
     return path;
 }
 #endif
@@ -5676,6 +5694,57 @@ static char s_fallback_events_path[1024];
 
 /* After selftest_render_fallback_rule has set the event file, exercise startup's actual
  * record assembly and writer. Keeping the CPU fallback must not drop the feature list. */
+/* What the presenter says of the two optional display parts; not asked for unless a case sets it. */
+static Sdl3VkHdrState s_stub_hdr_state = SDL3VK_HDR_NONE;
+static Sdl3VkLatencyPath s_stub_latency_path = SDL3VK_LATENCY_NONE;
+Sdl3VkHdrState sdl3vk_hdr_state(void) { return s_stub_hdr_state; }
+Sdl3VkLatencyPath sdl3vk_latency_path(void) { return s_stub_latency_path; }
+
+/* Startup's report also tells the player whether HDR output (#2298) and Low latency (#2299) can work
+ * here, one event for each that was asked for, which is what each part's row goes by. A presenter
+ * that did not start says nothing of either. */
+static void selftest_display_options_reported(void) {
+    static const struct {
+        bool started;
+        Sdl3VkHdrState hdr;
+        Sdl3VkLatencyPath latency;
+        int answer[NK_DISPLAY_OPTION_COUNT];   /* -1: no event */
+    } cases[] = {
+        { true, SDL3VK_HDR_NONE, SDL3VK_LATENCY_NONE, { -1, -1 } },
+        { true, SDL3VK_HDR_UNAVAILABLE, SDL3VK_LATENCY_PRESENT_WAIT, { 1, 0 } },
+        { true, SDL3VK_HDR_ON, SDL3VK_LATENCY_UNAVAILABLE, { 0, 1 } },
+        { false, SDL3VK_HDR_ON, SDL3VK_LATENCY_PRESENT_WAIT, { -1, -1 } },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        int answer[NK_DISPLAY_OPTION_COUNT] = { -1, -1 }, events = 0, want = 0;
+        char line[512];
+        FILE *f = fopen(s_fallback_events_path, "wb");
+        assert(f && fclose(f) == 0);
+        s_stub_hdr_state = cases[i].hdr;
+        s_stub_latency_path = cases[i].latency;
+        (void)gui_emit_render_path(true, cases[i].started, true, cases[i].started, false, 0u);
+        f = fopen(s_fallback_events_path, "rb");
+        assert(f);
+        while (fgets(line, sizeof line, f)) {
+            NkDisplayOption option;
+            line[strcspn(line, "\r\n")] = '\0';   /* as the player reads it */
+            const int on = nk_display_option_event_parse(line, &option);
+            if (on < 0) continue;
+            answer[option] = on;
+            events++;
+        }
+        assert(fclose(f) == 0);
+        for (int o = 0; o < NK_DISPLAY_OPTION_COUNT; o++) {
+            assert(answer[o] == cases[i].answer[o]);
+            want += cases[i].answer[o] >= 0;
+        }
+        assert(events == want);
+    }
+    s_stub_hdr_state = SDL3VK_HDR_NONE;
+    s_stub_latency_path = SDL3VK_LATENCY_NONE;
+    assert(remove(s_fallback_events_path) == 0);
+}
+
 static void selftest_render_path_features(void) {
     const uint32_t missing = (1u << NK_RENDER_FEATURE_SAMPLER_ANISOTROPY) |
                              (1u << NK_RENDER_FEATURE_FRAGMENT_STORES_ATOMICS);
@@ -7019,6 +7088,7 @@ int main(int argc, char **argv) {
     selftest_consecutive_flips_are_not_held();
     selftest_render_fallback_rule(argc, argv);
     selftest_render_path_features();
+    selftest_display_options_reported();
     selftest_render_fallback_line();
     selftest_render_notice_pause_request_hides();
     selftest_screen_keyboard_enter_finishes();

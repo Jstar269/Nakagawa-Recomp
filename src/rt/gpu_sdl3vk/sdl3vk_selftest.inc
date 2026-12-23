@@ -5172,6 +5172,445 @@ static int sdl3vk_present_pacing_selftest(void) {
     return ok;
 }
 
+/* ---- low latency in the present path (#2299) -------------------------------------------------
+ * The test's display answers for the present wait: s_lat_test_queue presents behind the newest are
+ * not shown yet. The device needs neither extension, so no present carries an id. */
+static uint64_t s_lat_test_queue;
+static int s_lat_test_asked;
+static VkResult s_lat_test_error;
+static VkResult lat_test_shown(uint64_t id) {
+    s_lat_test_asked++;
+    if (s_lat_test_error != VK_SUCCESS) return s_lat_test_error;
+    return id + s_lat_test_queue <= s_latency_id ? VK_SUCCESS : VK_TIMEOUT;
+}
+
+/* The present id the last present carried, 0 for none. The device has not the extension, so the
+ * present itself goes on without it. */
+static uint64_t s_lat_test_present_id;
+static VkResult lat_test_present(VkQueue queue, const VkPresentInfoKHR *info) {
+    const VkPresentIdKHR *pid = (const VkPresentIdKHR *)info->pNext;
+    s_lat_test_present_id = pid && pid->sType == VK_STRUCTURE_TYPE_PRESENT_ID_KHR &&
+                            pid->swapchainCount == 1 && !pid->pNext ? pid->pPresentIds[0] : 0;
+    VkPresentInfoKHR plain = *info;
+    plain.pNext = NULL;
+    return vkQueuePresentKHR(queue, &plain);
+}
+
+/* Presents until `judged` of them reached the skip rule or one was skipped; returns how many. */
+static int lat_test_presents(const uint32_t *px, int judged) {
+    const uint64_t skipped = s_latency_skipped, samples = s_latency_samples;
+    for (int tries = 0; tries < judged * 8; tries++) {
+        const int r = sdl3vk_present_rgba(px);
+        if (s_latency_skipped != skipped || s_latency_samples - samples >= (uint64_t)judged) {
+            if (s_latency_skipped != skipped && r != SDL3VK_PRESENT_DISPLAY_BUSY) return -1;
+            break;
+        }
+        if (r != 1 && r != SDL3VK_PRESENT_DISPLAY_BUSY) return -1;
+        if (r != 1) SDL_DelayPrecise(2000000u);
+    }
+    return (int)(s_latency_samples - samples);
+}
+
+static int sdl3vk_low_latency_selftest(void) {
+    static uint32_t px[PSP_W * PSP_H];
+    const int window = (int)SDL3VK_QUEUE_WINDOW;
+    int ok = 1;
+    const int saved_fifo = s_latency_fifo;
+    s_present_shown_fn = lat_test_shown;
+    s_latency_path = SDL3VK_LATENCY_PRESENT_WAIT;
+    s_low_latency = SDL3VK_LOW_LATENCY_ON;
+    latency_new_swapchain(VK_PRESENT_MODE_FIFO_KHR);
+    sdl3vk_set_present_nowait(1);
+
+    /* Two frames always queued: the second window's last present is skipped, acquires nothing, and is
+     * counted with the presents not shown. */
+    s_lat_test_queue = 2;
+    s_acquire_fn = pace_test_acquire;
+    (void)lat_test_presents(px, 3);        /* until two presents are behind the newest */
+    memset(&s_latency_drain, 0, sizeof s_latency_drain);
+    s_latency_drain.before = 2;            /* as after a first window with the same count */
+    s_latency_drain.stood = 1;
+    s_latency_hud_samples = s_latency_hud_waiting = 0;
+    int judged = lat_test_presents(px, window - 1);
+    const int early = s_latency_skipped != 0;
+    const int acquires = s_pace_test_acquires;
+    const uint64_t busy = sdl3vk_present_busy_count();
+    judged += lat_test_presents(px, 1);
+    if (early || judged != window || s_latency_skipped != 1 || s_pace_test_acquires != acquires ||
+        sdl3vk_present_busy_count() != busy + 1u) {
+        fprintf(stderr, "low latency: with 2 frames queued, %d present(s) judged, %llu skipped%s, %d "
+                        "acquire(s) and %llu counted for the skipped one (want %d, 1, 0, 1)\n",
+                judged, (unsigned long long)s_latency_skipped, early ? " (early)" : "",
+                s_pace_test_acquires - acquires,
+                (unsigned long long)(sdl3vk_present_busy_count() - busy), window);
+        ok = 0;
+    }
+    /* The performance HUD has the queue's row, in a box one row taller. */
+    sdl3vk_hud_set_enabled(1);
+    s_low_latency = SDL3VK_LOW_LATENCY_MEASURE;
+    s_hud_last.h = 0;
+    char row[32];
+    latency_hud_text(row, sizeof row);
+    for (int k = 0; k < 60 && !s_hud_last.h; k++)
+        if (sdl3vk_present_rgba(px) != 1) SDL_DelayPrecise(2000000u);
+    if (s_hud_last.h != HUD_H + HUD_LATENCY_H || !cap_test_hud_ink(100, 200, HUD_H - 2, 240, 240, 240) ||
+        strcmp(row, "Queue:     2.0 frames") != 0) {
+        fprintf(stderr, "low latency: the HUD is %d high, its row '%s' (want %d, 'Queue:     2.0 "
+                        "frames', drawn)\n", s_hud_last.h, row, HUD_H + HUD_LATENCY_H);
+        ok = 0;
+    }
+    sdl3vk_hud_set_enabled(0);
+    /* Measuring skips nothing; a present that may wait, or a swapchain that is not FIFO, does not
+     * even ask. */
+    /* From the state the skip above came from, and through three windows. */
+    memset(&s_latency_drain, 0, sizeof s_latency_drain);
+    s_latency_drain.before = 2;
+    s_latency_drain.stood = 1;
+    if (lat_test_presents(px, 3 * window) != 3 * window || s_latency_skipped != 1) {
+        fprintf(stderr, "low latency: measuring skipped a frame\n");
+        ok = 0;
+    }
+    s_low_latency = SDL3VK_LOW_LATENCY_ON;
+    memset(&s_latency_drain, 0, sizeof s_latency_drain);
+    s_lat_test_asked = 0;
+    sdl3vk_set_present_nowait(0);
+    const int waited = sdl3vk_present_rgba(px);
+    sdl3vk_set_present_nowait(1);
+    s_latency_fifo = 0;
+    latency_hud_text(row, sizeof row);
+    (void)sdl3vk_present_rgba(px);
+    s_latency_fifo = 1;
+    if (waited != 1 || s_lat_test_asked != 0 || strcmp(row, "Queue:     VSync off") != 0) {
+        fprintf(stderr, "low latency: a waiting present returned %d and the display was asked %d "
+                        "time(s) where no frame may be skipped, row '%s' (want 1, 0, 'Queue:     VSync "
+                        "off')\n", waited, s_lat_test_asked, row);
+        ok = 0;
+    }
+    /* A wait that fails is no answer: nothing is counted, and the present goes on to its acquire. */
+    const uint64_t samples = s_latency_samples;
+    s_lat_test_error = VK_ERROR_OUT_OF_DATE_KHR;
+    const int before = s_pace_test_acquires;
+    for (int k = 0; k < 60 && s_pace_test_acquires == before; k++)
+        if (sdl3vk_present_rgba(px) != 1) SDL_DelayPrecise(2000000u);
+    s_lat_test_error = VK_SUCCESS;
+    if (s_latency_samples != samples || s_pace_test_acquires == before) {
+        fprintf(stderr, "low latency: a failed present wait was counted, or stopped the present\n");
+        ok = 0;
+    }
+    /* A present that was not enqueued takes no id; a new swapchain has none of the old one's
+     * frames to wait for. */
+    const uint64_t id = s_latency_id;
+    sdl3vk_set_present_nowait(0);
+    sdl3vk_present_fault_inject(VK_ERROR_OUT_OF_HOST_MEMORY);
+    const int refused = sdl3vk_present_rgba(px);
+    if (refused != -1 || s_latency_id != id || s_latency_shown != id || s_latency_drain.seen != 0) {
+        fprintf(stderr, "low latency: a refused present returned %d and moved the id %llu -> %llu, "
+                        "with %llu shown after the rebuild (want -1, both kept, all shown)\n", refused,
+                (unsigned long long)id, (unsigned long long)s_latency_id,
+                (unsigned long long)s_latency_shown);
+        ok = 0;
+    }
+    if (sdl3vk_present_rgba(px) != 1 || s_latency_id != id + 1u) {
+        fprintf(stderr, "low latency: the present after it did not take the next id\n");
+        ok = 0;
+    }
+    /* With the device's features on the present carries the id the wait will ask for, and without
+     * them none. */
+    s_queue_present_fn = lat_test_present;
+    for (int on = 1; on >= 0; on--) {
+        s_present_ids = on;
+        s_lat_test_present_id = 99;
+        const int shown = sdl3vk_present_rgba(px);
+        if (shown != 1 || s_lat_test_present_id != (on ? s_latency_id : 0u)) {
+            fprintf(stderr, "low latency: with present ids %s the present returned %d and carried id "
+                            "%llu (want 1, %llu)\n", on ? "on" : "off", shown,
+                    (unsigned long long)s_lat_test_present_id,
+                    (unsigned long long)(on ? s_latency_id : 0u));
+            ok = 0;
+        }
+    }
+    s_queue_present_fn = NULL;
+    s_acquire_fn = NULL;
+    s_present_shown_fn = NULL;
+    s_latency_path = SDL3VK_LATENCY_NONE;
+    s_low_latency = SDL3VK_LOW_LATENCY_OFF;
+    s_latency_fifo = saved_fifo;
+    if (ok) puts("gpu capture selftest: low latency skips a standing frame and no other OK");
+    return ok;
+}
+
+#ifdef SR_VIDEOREC_SELFTEST
+/* ---- HDR10 output in every present path (#2298) ----------------------------------------------
+ * The test's surface list offers HDR10 and the real swapchain stands in for one (create_swapchain's
+ * s_test_hdr_stand_in), so each present runs the production path, encode included, and the test
+ * reads the encoded texels back. The wanted codes were computed apart from the shader, in double
+ * precision, from the published formulas (IEC 61966-2-1, ITU-R BT.2087, SMPTE ST 2084), and are
+ * allowed one code of 32-bit float rounding. */
+typedef struct { uint8_t rgb[3]; int code[2][3]; } HdrTestColour;   /* codes at 200 and 400 cd/m2 */
+static const HdrTestColour k_hdr_test_colours[] = {
+    { { 255, 255, 255 }, { { 592, 592, 592 }, { 668, 668, 668 } } },
+    { { 0, 0, 0 },       { { 0, 0, 0 },       { 0, 0, 0 } } },
+    { { 128, 128, 128 }, { { 436, 436, 436 }, { 505, 505, 505 } } },
+    { { 255, 0, 0 },     { { 543, 333, 224 }, { 617, 394, 274 } } },
+    { { 0, 255, 0 },     { { 478, 584, 354 }, { 548, 658, 417 } } },
+    { { 0, 0, 255 },     { { 295, 200, 581 }, { 353, 247, 656 } } },
+    { { 10, 20, 30 },    { { 151, 170, 205 }, { 190, 212, 252 } } },
+    { { 255, 0, 255 },   { { 550, 346, 583 }, { 624, 408, 657 } } },
+};
+enum { HDR_TEST_COLOURS = sizeof k_hdr_test_colours / sizeof k_hdr_test_colours[0] };
+
+/* The encoded image after the last present, w x h texels in c->map; 0 on failure. */
+static int hdr_test_read(CapBuffer *c) {
+    const VkImage img = hdr_encoded(s_hdr);
+    if (!img || !cap_ensure(c, s_swap_ext.width, s_swap_ext.height) ||
+        vkQueueWaitIdle(s_queue) != VK_SUCCESS) return 0;
+    vkResetCommandBuffer(s_cmd, 0);
+    VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(s_cmd, &bi) != VK_SUCCESS ||
+        !cap_record(s_cmd, c, img, (int)s_swap_ext.width, (int)s_swap_ext.height) ||
+        vkEndCommandBuffer(s_cmd) != VK_SUCCESS) return 0;
+    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &s_cmd;
+    return vkQueueSubmit(s_queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS &&
+           vkQueueWaitIdle(s_queue) == VK_SUCCESS && cap_invalidate_readback(c);
+}
+
+/* Whether the texel at x, y is this colour's code at 200 (level 0) or 400 cd/m2 (level 1). */
+static int hdr_test_texel(const CapBuffer *c, uint32_t x, uint32_t y, const HdrTestColour *want,
+                          int level, int red_high, const char *what) {
+    uint32_t v;
+    memcpy(&v, (const uint8_t *)c->map + ((size_t)y * s_swap_ext.width + x) * 4u, sizeof v);
+    const int high = (int)(v >> 20 & 1023u), low = (int)(v & 1023u);
+    const int got[3] = { red_high ? high : low, (int)(v >> 10 & 1023u), red_high ? low : high };
+    int ok = v >> 30 == 3u;
+    for (int i = 0; i < 3; i++)
+        if (abs(got[i] - want->code[level][i]) > 1) ok = 0;
+    if (!ok)
+        fprintf(stderr, "hdr: %s: colour %u,%u,%u at %u,%u is %d,%d,%d alpha %u (want %d,%d,%d alpha "
+                        "3)\n", what, want->rgb[0], want->rgb[1], want->rgb[2], (unsigned)x, (unsigned)y,
+                got[0], got[1], got[2], (unsigned)(v >> 30), want->code[level][0], want->code[level][1],
+                want->code[level][2]);
+    return ok;
+}
+
+/* What the display was last told of the picture's brightness, and how often. */
+static int s_hdr_test_sent, s_hdr_test_sent_nits;
+static VKAPI_ATTR void VKAPI_CALL hdr_test_metadata(VkDevice dev, uint32_t n, const VkSwapchainKHR *swap,
+                                                    const VkHdrMetadataEXT *m) {
+    s_hdr_test_sent++;
+    s_hdr_test_sent_nits = dev == s_dev && n == 1 && swap[0] == s_swap &&
+                           m->maxLuminance == m->maxContentLightLevel &&
+                           m->maxLuminance == m->maxFrameAverageLightLevel ? (int)m->maxLuminance : -1;
+}
+
+/* Windows' answer to "is HDR on here" (hdr_system_on), from SDL's own properties: the window's on the
+ * display it was set for, and after a move the new display's, whichever of the two says HDR. */
+static int hdr_test_system_on(void) {
+    const SDL_PropertiesID window = SDL_GetWindowProperties(s_win);
+    const SDL_DisplayID here = SDL_GetDisplayForWindow(s_win), made_on = s_hdr_window_display;
+    const SDL_PropertiesID display = SDL_GetDisplayProperties(here);
+    const bool window_was = SDL_GetBooleanProperty(window, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false);
+    const bool display_was = SDL_GetBooleanProperty(display, SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN, false);
+    int ok = 1;
+    for (int k = 0; k < 4; k++) {
+        const bool moved = (k & 1) != 0, window_on = (k & 2) != 0;
+        (void)SDL_SetBooleanProperty(window, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, window_on);
+        (void)SDL_SetBooleanProperty(display, SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN, !window_on);
+        s_hdr_window_display = moved ? here + 1u : here;
+        const int on = hdr_system_on();
+        if (on != (moved ? !window_on : window_on)) {
+            fprintf(stderr, "hdr: a window %s with its HDR %s and its display's %s is HDR %d\n",
+                    moved ? "moved here" : "made here", window_on ? "on" : "off",
+                    window_on ? "off" : "on", on);
+            ok = 0;
+        }
+    }
+    /* A change of this display's HDR sets the window's property, which counts here from then on. */
+    SDL_Event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.type = SDL_EVENT_WINDOW_HDR_STATE_CHANGED;
+    ev.window.windowID = SDL_GetWindowID(s_win);
+    s_hdr_window_display = here + 1u;
+    if (!SDL_PushEvent(&ev) || !sdl3vk_poll() || s_hdr_window_display != here) {
+        fprintf(stderr, "hdr: the window's HDR change was not taken as this display's\n");
+        ok = 0;
+    }
+    (void)SDL_SetBooleanProperty(window, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, window_was);
+    (void)SDL_SetBooleanProperty(display, SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN, display_was);
+    s_hdr_window_display = made_on;
+    return ok;
+}
+
+static int sdl3vk_hdr_selftest(void) {
+    static uint32_t px[PSP_W * PSP_H];
+    static const VkSurfaceFormatKHR abgr[] = {
+        { VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+        { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT } };
+    static const VkSurfaceFormatKHR argb[] = {
+        { VK_FORMAT_A2R10G10B10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT } };
+    static const VkSurfaceFormatKHR sdr[] = {
+        { VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR } };
+    const VkFormat sdr_fmt = s_swap_fmt;
+    int win_w = 0, win_h = 0;
+    (void)SDL_GetWindowSize(s_win, &win_w, &win_h);
+    const Sdl3VkShowPass saved_show = s_show_pass;
+    int (*const saved_ui)(const Sdl3VkUiPass *) = s_ui_pass;
+    CapBuffer enc;
+    memset(&enc, 0, sizeof enc);
+    int ok = 1;
+    sdl3vk_set_show_pass(NULL);
+    sdl3vk_set_ui_pass(NULL);
+    for (int y = 0; y < PSP_H; y++)
+        for (int x = 0; x < PSP_W; x++) {
+            const uint8_t *c = k_hdr_test_colours[x * HDR_TEST_COLOURS / PSP_W].rgb;
+            px[y * PSP_W + x] = 0xFF000000u | (uint32_t)c[0] << 16 | (uint32_t)c[1] << 8 | c[2];
+        }
+    if (!hdr_test_system_on()) ok = 0;
+    const PFN_vkSetHdrMetadataEXT saved_metadata = s_set_hdr_metadata;
+    s_set_hdr_metadata = hdr_test_metadata;
+    s_hdr_color_spaces = 1;
+    s_test_hdr_stand_in = 1;
+    s_test_surface_pairs = abgr;
+    s_test_surface_pair_n = 2;
+
+    /* A game frame, at both white levels and in both HDR10 formats: every bar is its colour's code,
+     * and a capture of the frame is the guest's own. */
+    static const struct { const VkSurfaceFormatKHR *list; uint32_t n; int nits, level, red_high; } frames[] = {
+        { abgr, 2, 200, 0, 0 }, { argb, 1, 400, 1, 1 }, { abgr, 2, 200, 0, 0 } };
+    for (size_t k = 0; k < sizeof frames / sizeof frames[0]; k++) {
+        s_test_surface_pairs = frames[k].list;
+        s_test_surface_pair_n = frames[k].n;
+        s_hdr_nits = frames[k].nits;
+        /* The last case has a window of another size, so the pass makes its images again. */
+        if (k == 2) {
+            (void)SDL_SetWindowSize(s_win, 720, 408);
+            (void)SDL_SyncWindow(s_win);
+        }
+        s_hdr_test_sent = 0;
+        const int made = create_swapchain();
+        if (s_hdr_test_sent != 1 || s_hdr_test_sent_nits != frames[k].nits) {
+            fprintf(stderr, "hdr: case %u: the display was told %d time(s), last %d cd/m2 (want 1, %d)\n",
+                    (unsigned)k, s_hdr_test_sent, s_hdr_test_sent_nits, frames[k].nits);
+            ok = 0;
+        }
+        int shown = 0;
+        for (int i = 0; made && i < PRESENT_FRAMES + 1; i++) shown += sdl3vk_present_rgba(px) == 1;
+        if (!made || shown != PRESENT_FRAMES + 1 || sdl3vk_hdr_state() != SDL3VK_HDR_ON ||
+            s_swap_fmt != HDR_PICTURE_FORMAT || !hdr_test_read(&enc)) {
+            fprintf(stderr, "hdr: case %u: swapchain made %d, %d of %d presents shown, state %d\n",
+                    (unsigned)k, made, shown, PRESENT_FRAMES + 1, (int)sdl3vk_hdr_state());
+            ok = 0;
+            continue;
+        }
+        const Sdl3VkPresentPlan plan = sdl3vk_window_plan(PSP_W, PSP_H, (int)s_swap_ext.width,
+                                                          (int)s_swap_ext.height);
+        for (int c = 0; c < HDR_TEST_COLOURS; c++)
+            if (!hdr_test_texel(&enc, (uint32_t)(plan.x + plan.w * (2 * c + 1) / (2 * HDR_TEST_COLOURS)),
+                                (uint32_t)(plan.y + plan.h / 2), &k_hdr_test_colours[c], frames[k].level,
+                                frames[k].red_high, "game frame")) ok = 0;
+    }
+    cap_test_fill_cpu(px, PSP_W, PSP_H);
+    if (!sr_capture_arm("selftest_hdr.ppm") || sdl3vk_present_rgba(px) != 1 || sr_capture_result() != 1 ||
+        !cap_test_verify_ppm("selftest_hdr.ppm", PSP_W, PSP_H)) {
+        fprintf(stderr, "hdr: a capture is not the guest's frame\n");
+        ok = 0;
+    }
+    (void)remove("selftest_hdr.ppm");
+
+    /* The UI pass and the HUD draw into the same picture: magenta over the whole window, at the
+     * game's white, with the HUD's own copy made. */
+    sdl3vk_set_ui_pass(test_ui_pass);
+    if (sdl3vk_present_rgba(px) != 1 || !hdr_test_read(&enc) ||
+        !hdr_test_texel(&enc, 1, 1, &k_hdr_test_colours[7], 0, 0, "UI pass") ||
+        !hdr_test_texel(&enc, s_swap_ext.width - 1u, s_swap_ext.height - 1u, &k_hdr_test_colours[7], 0, 0,
+                        "UI pass")) ok = 0;
+    sdl3vk_set_ui_pass(NULL);
+    hud_set_mode(SDL3VK_HUD_PERF);
+    const unsigned copies = s_hud_last.copies;
+    const int hud = sdl3vk_present_rgba(px);
+    hud_set_mode(SDL3VK_HUD_OFF);
+    if (hud != 1 || s_hud_last.copies != copies + 1u) {
+        fprintf(stderr, "hdr: the HUD was not drawn\n");
+        ok = 0;
+    }
+
+    /* The pause overlay, whole and in layers, has the game's white too. */
+    int ow = 0, oh = 0, rgba = -1;
+    const size_t bytes = sdl3vk_overlay_extent(&ow, &oh, &rgba) == 1 ? (size_t)ow * (size_t)oh * 4u : 0u;
+    uint8_t *white = bytes ? (uint8_t *)malloc(bytes) : NULL;
+    uint8_t *clear = bytes ? (uint8_t *)calloc(1, bytes) : NULL;
+    if (white && clear) {
+        memset(white, 255, bytes);
+        if (rgba != 1 || sdl3vk_present_overlay(white, ow * 4) != 1 || !hdr_test_read(&enc) ||
+            !hdr_test_texel(&enc, 3, 3, &k_hdr_test_colours[0], 0, 0, "pause overlay")) {
+            fprintf(stderr, "hdr: pause overlay not shown in HDR (order %d)\n", rgba);
+            ok = 0;
+        }
+        const int half = sdl3vk_present_overlay_layers(white, ow * 4, clear, ow * 4, ow, oh);
+        if (half != 1 || !hdr_test_read(&enc) ||
+            !hdr_test_texel(&enc, 3, 3, &k_hdr_test_colours[0], 0, 0, "layered pause overlay")) {
+            fprintf(stderr, "hdr: the layered pause overlay returned %d\n", half);
+            ok = 0;
+        }
+    } else {
+        fprintf(stderr, "hdr: no pause overlay extent, or out of memory\n");
+        ok = 0;
+    }
+    free(white);
+    free(clear);
+    sdl3vk_overlay_release();
+
+    /* Each way HDR cannot be had shows SDR in the surface's own format, and says unavailable. The
+     * last is a driver that refuses the swapchain, which no later rebuild asks for again. */
+    static const char *const without[] = { "no colour-space extension", "an SDR surface",
+                                           "a refused swapchain", "a rebuild after the refusal" };
+    for (int k = 0; k < 4; k++) {
+        s_hdr_color_spaces = k != 0;
+        s_test_surface_pairs = k == 1 ? sdr : abgr;
+        s_test_surface_pair_n = k == 1 ? 1u : 2u;
+        s_test_hdr_stand_in = k == 2 ? 2 : 1;
+        const unsigned creates = s_test_swap_creates;
+        s_hdr_test_sent = 0;
+        const int made = create_swapchain();
+        if (s_hdr_test_sent) {
+            fprintf(stderr, "hdr: %s: the display was sent HDR metadata\n", without[k]);
+            ok = 0;
+        }
+        const unsigned asked = s_test_swap_creates - creates;
+        if (!made || sdl3vk_renderer_terminal() || sdl3vk_hdr_state() != SDL3VK_HDR_UNAVAILABLE ||
+            s_swap_fmt != VK_FORMAT_B8G8R8A8_UNORM || asked != (k == 2 ? 2u : 1u) ||
+            sdl3vk_present_rgba(px) != 1) {
+            fprintf(stderr, "hdr: %s: made %d, state %d, format %d after %u creation(s) (want 1, %d, %d, "
+                            "%d)\n", without[k], made, (int)sdl3vk_hdr_state(), (int)s_swap_fmt, asked,
+                    (int)SDL3VK_HDR_UNAVAILABLE, (int)VK_FORMAT_B8G8R8A8_UNORM, k == 2 ? 2 : 1);
+            ok = 0;
+        }
+    }
+
+    /* Off again: the surface's own swapchain. */
+    s_set_hdr_metadata = saved_metadata;
+    s_test_surface_pairs = NULL;
+    s_test_surface_pair_n = 0;
+    s_test_hdr_stand_in = 0;
+    s_hdr_nits = s_hdr_color_spaces = s_hdr_failed = 0;
+    (void)SDL_SetWindowSize(s_win, win_w, win_h);
+    (void)SDL_SyncWindow(s_win);
+    if (!create_swapchain() || s_swap_fmt != sdr_fmt || sdl3vk_hdr_state() != SDL3VK_HDR_NONE) {
+        fprintf(stderr, "hdr: the SDR swapchain did not come back\n");
+        ok = 0;
+    }
+    cap_free_buffer(&enc);
+    sdl3vk_set_show_pass(saved_show);
+    sdl3vk_set_ui_pass(saved_ui);
+    if (ok) puts("gpu capture selftest: HDR10 output of the game, the UI pass and both pause overlays, and "
+                 "each way back to SDR OK");
+    return ok;
+}
+
+#endif /* SR_VIDEOREC_SELFTEST */
+
 /* ---- what a show pass learns of its present, and the finished-submission count ---------------
  * Each show pass is told once how its present ended and which submission carries its commands.
  * The count of finished submissions moves only when the presenter has seen a fence signalled: it
@@ -5337,6 +5776,29 @@ static int sdl3vk_unsupported_display_selftest(void) {
             ok = 0;
         }
         if (inited) sdl3vk_shutdown();
+    }
+
+    /* The two display options asked for by their variables, on this host's own driver: an Enhanced run
+     * gets an answer to each, whichever it is, and shows its window; any other run ignores both
+     * (docs/ENHANCEMENT_CONTRACT.md 10.25, 10.26). */
+    for (int ace = 0; ace < 2; ace++) {
+        const int saved_ace = g_ace_on;
+        g_ace_on = ace;
+        cap_test_setenv("SR_HDR", "200");
+        cap_test_setenv("SR_LOW_LATENCY", "on");
+        const int inited = sdl3vk_init("Nakagawa GPU display selftest");
+        const int hdr = (int)sdl3vk_hdr_state(), latency = (int)sdl3vk_latency_path();
+        cap_test_setenv("SR_HDR", "");
+        cap_test_setenv("SR_LOW_LATENCY", "");
+        g_ace_on = saved_ace;
+        if (inited) sdl3vk_shutdown();
+        if (!inited || (hdr != SDL3VK_HDR_NONE) != ace || (latency != SDL3VK_LATENCY_NONE) != ace ||
+            sdl3vk_hdr_state() != SDL3VK_HDR_NONE || sdl3vk_latency_path() != SDL3VK_LATENCY_NONE) {
+            fprintf(stderr, "display: SR_HDR and SR_LOW_LATENCY with Enhanced %s: init %d, HDR state %d, "
+                            "latency path %d (want 1, %s)\n", ace ? "on" : "off", inited, hdr, latency,
+                    ace ? "an answer for each" : "0, 0");
+            ok = 0;
+        }
     }
 
     if (keep) vkDestroyInstance(keep, NULL);
@@ -7681,6 +8143,10 @@ static int sdl3vk_capture_selftest_body(void) {
     }
 
     if (!sdl3vk_present_pacing_selftest()) ok = 0;
+    if (!sdl3vk_low_latency_selftest()) ok = 0;
+#ifdef SR_VIDEOREC_SELFTEST
+    if (!sdl3vk_hdr_selftest()) ok = 0;
+#endif
     if (!sdl3vk_present_completed_selftest()) ok = 0;
 
     int errors = sdl3vk_validation_error_count();
