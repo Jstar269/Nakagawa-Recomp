@@ -454,8 +454,9 @@ default 10000).
   protocol allows is never sent.
 - **Who can join a room.** The disc ID and the group name are all that identify a room, so anyone on the server with
   the same game and room name can join it, in another play mode or version too. The consent card says so. The lobby's
-  packets have fixed sizes and no field a server skips: a longer CONNECT would end the session on every public
-  server. Only [Local play](#local-play), whose host is this project's, tells such games apart
+  packets have fixed sizes and no field a server skips: PPSSPP's server loop would read a longer CONNECT's extra
+  bytes as an unknown packet and end the session. Only [Local play](#local-play), whose host is this project's,
+  tells such games apart
   ([#4952](https://github.com/Jstar269/nakagawa-recomp/issues/4952)).
 - **Where it lives.**
   - **PSP services:** `sceNetAdhoc`, `sceNetAdhocctl` and `sceNetAdhocMatching` are firmware modules, so they are
@@ -484,8 +485,8 @@ default 10000).
     plain-TCP `aemu_postoffice` / PPSSPP relay client (`relay-client-selftest`).
   - **Config seam & tests:** the launcher always exports `SR_ADHOC_ENABLED`, `SR_ADHOC_SERVER`,
     `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_OFF_FILE`, `SR_LOCAL_PLAY_HOST` and `SR_LOCAL_PLAY_BUILD`
-    (`src/core/nk_launch.c`), so an inherited value never turns Online play or Local play on: with **Online play** on, `1`, the server, the user's
-    **Port offset** and the turn-off marker file; with **Local play** on, `1`, the room's address as the server,
+    (`src/core/nk_launch.c`), so an inherited value never turns Online play or Local play on: with **Online play**
+    on, `1`, the server, the user's **Port offset** and the turn-off marker file; with **Local play** on, `1`, the room's address as the server,
     the default port offset `10000` and the same marker file, and on the hosting device `SR_LOCAL_PLAY_HOST` with
     that address and its subnet (`a.b.c.d/nn`); otherwise `0` and empty values.
     Offline selftests (`make hle-thread-selftest`, which
