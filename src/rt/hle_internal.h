@@ -553,6 +553,11 @@ typedef struct {
     uint32_t bufferValidBytes;    /* bytes available for decode in the ring */
     uint32_t bufferHeaderSize;    /* physical header prefix; becomes zero after first wrap */
     int bufferState;              /* ATRAC_STATE_* */
+    int leadSamples;              /* decoded samples before the track's first (atrac_file_sample), 0 = not known */
+    int linearWarmPending;        /* whole or halfway buffer: warm the decoder up before the next output */
+    uint32_t ringWarmFrames;      /* ring: frames to decode and drop before the next output */
+    int streamWraps;              /* ring: loop refills queued and not yet reached */
+    uint32_t streamWrapEnd;       /* ring: file offset the last loop refill followed */
     /* Host-side FIFO view of the same guest ring. The PSP stream may split one
      * encoded frame across the physical end; keeping the valid bytes in FIFO
      * order lets the decoder consume that lawful split without rereading the
