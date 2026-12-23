@@ -2327,7 +2327,7 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         self.assertEqual(set_to("PROTOCOLS_STR"), ['"https"'])
         self.assertEqual(set_to("PROTOCOLS"), ["(long"])   # (long)NK_CURLPROTO_HTTPS
         self.assertRegex(impl, r"NK_CURLPROTO_HTTPS\s*=\s*2\b")
-        # GET only, in the two shapes its callers use; anything else sends nothing.
+        # GET only; any other method sends nothing.
         request = impl.split("static bool curl_open_request(", 1)[1].split("\n}\n", 1)[0]
         self.assertRegex(request, r'strcmp\(method,\s*"GET"\)\s*!=\s*0\s*\|\|\s*body_size\s*!=\s*0u')
         setup = (REPO_ROOT / "docs" / "SETUP.md").read_text(encoding="utf-8")
