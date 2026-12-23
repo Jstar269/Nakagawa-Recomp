@@ -234,7 +234,7 @@ NkOverlayAction nk_overlay_page_settings(NkUi *ui, NkOverlayState *state,
                           NK_UI_STR(OVERLAY_SETTINGS_SCALING_DESCRIPTION), inner - 300.0f, compact, scalings,
                           NK_OVERLAY_SCALING_COUNT, scaling, NK_OVERLAY_ACT_SET_SCALING, &result);
             /* The render scale (ge_gpu.h), in an Enhanced or Ace run on the Vulkan renderer: a
-               refused change says why. The option's index is the scale less one. */
+               refused change says what the player can do. The option's index is the scale less one. */
             if (model->render_scale > 0) {
                 NkOverlayAction pick = nk_overlay_action(NK_OVERLAY_ACT_NONE, 0);
                 int scale = model->render_scale <= NK_OVERLAY_RENDER_SCALE_MAX

@@ -11808,8 +11808,8 @@ static int rescale_refused(char *err, size_t cap, const char *why) {
 
 int gegpu_set_render_scale(int scale, char *err, size_t err_cap) {
     if (err && err_cap) err[0] = '\0';
-    if (!s_ready) return rescale_refused(err, err_cap, "the Vulkan renderer is not running");
-    if (!g_ace_on) return rescale_refused(err, err_cap, "only Enhanced and Ace runs can change it");
+    if (!s_ready) return rescale_refused(err, err_cap, GEGPU_RESCALE_NOT_RUNNING);
+    if (!g_ace_on) return rescale_refused(err, err_cap, GEGPU_RESCALE_AUTHENTIC);
     if (scale < 1 || scale > MAX_SCALE) return rescale_refused(err, err_cap, "the scales are 1x to 4x");
     if (scale == s_scale) return 1;
 #ifdef SR_GPU_COHERENCE_SELFTEST

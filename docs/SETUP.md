@@ -97,8 +97,8 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   **Render scale** changes the internal resolution, 1x to 4x, with no restart. You see it when you resume: the paused
   picture stays as it was. The game keeps the scale you picked: it starts with it next time, and its Enhanced options
   page shows it as **Render scale**, where **Library** goes back to the Resolution row's or the graphics preset's. If
-  the graphics card cannot make the larger pictures, the scale stays as it was and the row says why. An Authentic game
-  has no such row
+  the graphics card cannot make the larger pictures, the scale stays as it was and the row says to try a lower one. An
+  Authentic game has no such row
   ([the rules](ENHANCEMENT_CONTRACT.md#1025-changing-the-render-scale-while-a-game-runs)).
 - **Loading speed.** Under **Settings > Enhanced > Advanced**, choose **Automatic** to fast-forward through
   detected silent disc loads. You can set it for the library or override it for one game. It works in Enhanced

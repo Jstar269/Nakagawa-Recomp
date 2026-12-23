@@ -242,8 +242,8 @@ typedef struct {
     int pacing;                  /* 0: no row, else 1 + NK_OVERLAY_PACING_* in force */
     /* The render scale (ge_gpu.h, gegpu_set_render_scale), in an Enhanced or Ace run on the Vulkan
        renderer: 0 no row, else the scale in force. `render_scale_note`, when set, replaces the
-       row's description: why the last change was refused. `render_scale_saved`: the launcher
-       keeps the choice for this game, and the description says so. */
+       row's description: what the player can do after a refused change. `render_scale_saved`: the
+       launcher keeps the choice for this game, and the description says so. */
     int render_scale;
     const char *render_scale_note;
     bool render_scale_saved;

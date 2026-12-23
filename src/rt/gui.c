@@ -50,6 +50,7 @@
 #include "gpu_sdl3vk/anime4k_pass.h" /* the movie upscaler (SR_MOVIE_UPSCALE) */
 #include "nk_platform.h"           /* the system's Reduce motion, and SR_UI_ROOT in UTF-8 */
 #include "nk_ui_image.h"           /* an achievement toast's badge picture (#1316) */
+#include "nk_ui_text.h"            /* the Render scale row's sentences (#3391) */
 #endif
 #if defined(SR_SDL3VK) && !defined(SR_GUI_PRESENT_SELFTEST)
 #include "nk_ui_theme.h"         /* the pause overlay's scrim token */
@@ -455,18 +456,22 @@ static int pause_display_act(NkOverlayAction action, int (*set_fullscreen)(int o
 #ifdef SR_SDL3VK
 /* The Settings page's Render scale row (ge_gpu.h, gegpu_set_render_scale): the next frame is drawn at
  * the scale picked. The launcher reads the event and keeps the scale for this game, so its next start
- * uses it (nk_render_scale_event_parse). A refused change leaves the scale in force and says why. */
+ * uses it (nk_render_scale_event_parse). A refused change leaves the scale in force: the row says what
+ * the player can do, and the renderer has logged the exact reason. */
 _Static_assert(NK_OVERLAY_RENDER_SCALE_MAX == GEGPU_RENDER_SCALE_MAX, "the row offers every scale the renderer has");
-static char s_pause_render_scale_note[200];
+static const char *s_pause_render_scale_note;   /* NULL: the last change was taken */
 
 static void gui_pause_render_scale(int scale) {
     char err[160], line[NK_RENDER_SCALE_EVENT_LINE_MAX];
-    s_pause_render_scale_note[0] = '\0';
+    s_pause_render_scale_note = NULL;
     if (gegpu_set_render_scale(scale, err, sizeof err)) {
         if (nk_render_scale_event_format(scale, line, sizeof line)) sr_gui_boot_event("%s", line);
         return;
     }
-    snprintf(s_pause_render_scale_note, sizeof s_pause_render_scale_note, "Not changed: %s.", err);
+    s_pause_render_scale_note =
+        strcmp(err, GEGPU_RESCALE_NOT_RUNNING) == 0 ? NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_NEEDS_VULKAN)
+        : strcmp(err, GEGPU_RESCALE_AUTHENTIC) == 0 ? NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_ORIGINAL)
+                                                    : NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_FAILED);
 }
 #endif
 
@@ -3921,7 +3926,7 @@ void gui_pause_enter(void) {
     s_lx = 128;
     s_ly = 128;
     s_pause_have_frame = gui_pause_freeze();
-    s_pause_render_scale_note[0] = '\0';   /* an earlier pause's refusal is over */
+    s_pause_render_scale_note = NULL;   /* an earlier pause's refusal is over */
     /* A new pause starts the viewer afresh (nk_overlay_open): nothing decoded is kept. */
     s_pause_vram.image = NULL;
     s_pause_vram.note = NULL;
@@ -6943,24 +6948,34 @@ static void selftest_renderer_lost_is_a_named_stop(const char *self) {
 
 /* #3391: the pause menu's Render scale row asks the renderer for the scale picked. A change it took is
  * one event the launcher reads as that scale; a refused one writes none, so the launcher keeps the scale
- * it had, and the row says why until the next change is taken. */
+ * it had, and the row says what the player can do until the next change is taken. */
 static void selftest_render_scale_row_wiring(const char *self) {
     char path[1024], line[256];
     (void)snprintf(path, sizeof(path), "%s.scale.events", self);
     (void)remove(path);
     selftest_dialog_env("SR_BOOT_EVENT_FILE", path);
 
-    s_stub_rescale_refusal = "the GPU did not finish its work";
-    gui_pause_render_scale(4);
-    assert(s_stub_rescale_asked == 4);
-    assert(strcmp(s_pause_render_scale_note, "Not changed: the GPU did not finish its work.") == 0);
+    static const struct { const char *refusal, *note; } refusals[] = {
+        {"the Vulkan renderer is not running", "Needs the Vulkan renderer."},
+        {"only Enhanced and Ace runs can change it", "Only Enhanced and Ace can change this."},
+        {"this GPU cannot draw supersampling at that scale", "Couldn't change it. Try a lower scale."},
+        {"the GPU did not finish its work", "Couldn't change it. Try a lower scale."},
+        {"the GPU could not make the pictures for it", "Couldn't change it. Try a lower scale."},
+    };
+    for (size_t i = 0; i < sizeof refusals / sizeof refusals[0]; i++) {
+        s_stub_rescale_refusal = refusals[i].refusal;
+        s_stub_rescale_asked = 0;
+        gui_pause_render_scale(4);
+        assert(s_stub_rescale_asked == 4);
+        assert(s_pause_render_scale_note && strcmp(s_pause_render_scale_note, refusals[i].note) == 0);
+    }
     FILE *f = fopen(path, "rb");
     assert(!f || fgetc(f) == EOF);
     if (f) fclose(f);
 
     s_stub_rescale_refusal = NULL;
     gui_pause_render_scale(3);
-    assert(s_stub_rescale_asked == 3 && !s_pause_render_scale_note[0]);
+    assert(s_stub_rescale_asked == 3 && !s_pause_render_scale_note);
     f = fopen(path, "rb");
     assert(f && fgets(line, sizeof(line), f));
     line[strcspn(line, "\r\n")] = '\0';   /* the player parses a line without its end */

@@ -2989,8 +2989,10 @@ run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in
   reflection, a menu's background) stays as coarse as it was drawn until the game draws it again. A host twin starts
   again from the authentic image, so full 32-bit colour also returns with the next draw.
 - **Refusals.** A change that cannot be made leaves the old scale in force with every object as it was. The row then
-  says `Not changed: <reason>.` and the log `gegpu: render scale stays <n>x (<reason>)`. For a moment both sets are in
-  GPU memory, so a card close to full can refuse a change that a relaunch at that scale would take.
+  says `Needs the Vulkan renderer.` when that renderer does not run, `Only Enhanced and Ace can change this.` in an
+  Authentic run and `Couldn't change it. Try a lower scale.` for every other reason. The log has the exact reason:
+  `gegpu: render scale stays <n>x (<reason>)`. For a moment both sets are in GPU memory, so a card close to full can
+  refuse a change that a relaunch at that scale would take.
 - **The run's other parts.** 32-bit depth, the twin, texture filtering, texture scaling and the rest go on as they
   were. Supersampling keeps the factor the launch line asked for where it fits. A run started below 3x with 4x runs at
   2x while the scale is 3x or 4x, and at 4x again below that, whether the player chose 4x or 4x anyway: the launch
@@ -3015,8 +3017,9 @@ run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in
   keep its wings, and a change made to fail at each of its steps must be refused with the old images in place. It runs
   on both destination-read paths, with supersampling, with the full-colour twin and `depth=32`, and twice under the
   Vulkan validation layer. `gpu-glyph-selftest` checks the glyphs after each change, `nk-ui-overlay-screens-selftest`
-  the row, `gui-present-selftest` the event a change that took writes and a refused one does not, and the player's
-  `test_play_mode_render_scale` what is kept. No title has been run with it, and only lavapipe has run it.
+  the row, `gui-present-selftest` the event a change that took writes and a refused one does not, with the
+  sentence for each refusal, and the player's `test_play_mode_render_scale` what is kept. No title has been run with
+  it, and only lavapipe has run it.
 
 ## 11. Guest-Visible Items
 

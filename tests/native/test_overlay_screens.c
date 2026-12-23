@@ -305,7 +305,7 @@ static void test_ace(void) {
     nk_ui_destroy(ui);
     /* The render scale's row (ge_gpu.h, #3391): none in an authentic run (a zeroed model); in an
        Enhanced or Ace run left and right step along 1x to 4x and stop at the ends, Confirm wraps,
-       and a refused change says why in place of the description. */
+       and a refused change says what to do in place of the description. */
     ui = overlay_ui(1280, 800, 1.0f);
     if (ui == NULL) return;
     model = base_model(1280.0f, 800.0f);
@@ -316,11 +316,11 @@ static void test_ace(void) {
           "an authentic run has no render scale row");
     model.render_scale = 2;
     CHECK(frame_has_text(ui, &state, &model, NK_UI_EN_OVERLAY_SETTINGS_RENDER_SCALE) &&
-              frame_has_text(ui, &state, &model, "takes more GPU work.") &&
-              !frame_has_text(ui, &state, &model, "Saved for this"),
+              frame_has_text(ui, &state, &model, "Higher looks sharper but needs a faster graphics card.") &&
+              !frame_has_text(ui, &state, &model, "for this game."),
           "an Enhanced run offers the render scale, and does not say it is saved where it is not");
     model.render_scale_saved = true;
-    CHECK(frame_has_text(ui, &state, &model, "Saved for this"), "the row says when the launcher keeps it");
+    CHECK(frame_has_text(ui, &state, &model, "for this game."), "the row says when the launcher keeps it");
     (void)settle(ui, &state, &model);
     (void)frame_with(ui, &state, &model, NK_UI_EV_NAV, NK_UI_DIR_DOWN);
     CHECK(nk_ui_focused(ui) == NK_OVERLAY_ID_RENDER_SCALE, "down from Game scaling reaches the render scale");
@@ -339,10 +339,10 @@ static void test_ace(void) {
                   "a step names the scale it goes to, and there is none past 1x or 4x");
         }
     }
-    model.render_scale_note = "Not changed: the GPU could not make the pictures for it.";
-    CHECK(frame_has_text(ui, &state, &model, "Not changed: the GPU could not make the pictures for it.") &&
-              !frame_has_text(ui, &state, &model, "takes more GPU work."),
-          "a refused change says why on the row");
+    model.render_scale_note = "Couldn't change it. Try a lower scale.";
+    CHECK(frame_has_text(ui, &state, &model, "Couldn't change it. Try a lower scale.") &&
+              !frame_has_text(ui, &state, &model, "Higher looks sharper"),
+          "a refused change says what to do on the row");
     nk_ui_destroy(ui);
     /* The texture dump's row (ge_gpu.h): none in an authentic run (a zeroed model), a switch in an
        Enhanced or Ace run, and the reason a start was refused in place of its description. */
