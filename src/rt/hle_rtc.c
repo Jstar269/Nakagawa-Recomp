@@ -345,6 +345,130 @@ static uint32_t h_RtcGetTime_t(CpuState *s) {
     MEM_W32(A1, (uint32_t)seconds);
     return 0;
 }
+/* sceRtcSetTime_t(pspTime *date, u32 time) and sceRtcSetTime64_t(pspTime *date, u64 time): the date a
+ * number of seconds after 1970-01-01 00:00:00, microseconds 0. PSPAutotests tests/rtc/convert.expected
+ * (rev 49ed32cd, recorded on a PSP, checkRtcSetTime_t): 0, 2006054656 and 1348125135 seconds give
+ * 1970-01-01, 2033-07-27 05:24:16 and 2012-09-20 07:12:15; the 64-bit form gives 3939-01-01 for
+ * 62135596800, and 62135596800000000 wraps modulo 2^64 ticks to year 26003, so the arithmetic is the
+ * plain tick one. Not measured, so each stops the run by name: a 32-bit time from 0x80000000 up (the
+ * recording does not show whether it is signed) and a NULL or unmapped date. */
+static uint32_t rtc_set_seconds(const char *name, uint32_t date, uint64_t seconds) {
+    if (!date || !sr_guest_span_writable(date, 16u))
+        return hle_unmodelled_stop(name, "with an unwritable date 0x%08x is not measured", date);
+    RtcDateTime value;
+    rtc_tick_to_datetime(seconds * 1000000u + RTC_UNIX_EPOCH_TICK, &value);
+    return rtc_write_datetime(date, &value) ? 0u : RTC_ILLEGAL_ADDR;
+}
+static uint32_t h_RtcSetTime_t(CpuState *s) {
+    if (A1 > INT32_MAX)
+        return hle_unmodelled_stop("sceRtcSetTime_t", "with time 0x%08x, past 2038-01-19, is not measured", A1);
+    return rtc_set_seconds("sceRtcSetTime_t", A0, A1);
+}
+static uint32_t h_RtcSetTime64_t(CpuState *s) {
+    return rtc_set_seconds("sceRtcSetTime64_t", A0, (uint64_t)A2 | ((uint64_t)A3 << 32));
+}
+/* sceRtcSetDosTime(pspTime *date, u32 dosTime): the MS-DOS date and time fields as they stand, seconds
+ * doubled. PSPAutotests tests/rtc/convert.expected (rev 49ed32cd, recorded on a PSP, checkRtcSetDosTime):
+ * ten values return 0, month 0, day 0 and hour 24 included. A NULL or unmapped date is not measured. */
+static uint32_t h_RtcSetDosTime(CpuState *s) {
+    const uint32_t dos = A1;
+    if (!A0 || !sr_guest_span_writable(A0, 16u))
+        return hle_unmodelled_stop("sceRtcSetDosTime", "with an unwritable date 0x%08x is not measured", A0);
+    const RtcDateTime value = { 1980u + (dos >> 25), (dos >> 21) & 15u, (dos >> 16) & 31u,
+                                (dos >> 11) & 31u, (dos >> 5) & 63u, (dos & 31u) * 2u, 0u };
+    return rtc_write_datetime(A0, &value) ? 0u : RTC_ILLEGAL_ADDR;
+}
+/* sceRtcGetDosTime(const pspTime *date, u32 *dosTime): the reverse. PSPAutotests
+ * tests/rtc/convert.expected (rev 49ed32cd, recorded on a PSP, checkRtcGetDosTime): 2107-09-11 24:00:00
+ * returns 0 and writes 0xff2bc000, and years 1979 and 2108 return -1. What those two write is not in
+ * the recording: PPSSPP-derived, not PSP-measured (hrydgard/ppsspp
+ * 6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655, Core/HLE/sceRtc.cpp, sceRtcGetDosTime), 0 below 1980 and
+ * 0xff9fbf7d from 2108. A field wider than its bits and a NULL or unmapped pointer are not measured
+ * and stop the run by name. */
+static uint32_t h_RtcGetDosTime(CpuState *s) {
+    static int noted;
+    if (!A0 || !sr_guest_span_readable(A0, 16u) || !A1 || !sr_guest_span_writable(A1, 4u))
+        return hle_unmodelled_stop("sceRtcGetDosTime", "with date 0x%08x and output 0x%08x is not measured", A0, A1);
+    const uint32_t year = MEM_R16(A0), month = MEM_R16(A0 + 2u), day = MEM_R16(A0 + 4u);
+    const uint32_t hour = MEM_R16(A0 + 6u), minute = MEM_R16(A0 + 8u), second = MEM_R16(A0 + 10u);
+    if (year < 1980u || year > 2107u) {
+        if (!noted) {
+            noted = 1;
+            fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceRtcGetDosTime's output for a year "
+                            "outside 1980-2107\n");
+        }
+        MEM_W32(A1, year < 1980u ? 0u : 0xff9fbf7du);
+        return 0xffffffffu;
+    }
+    if (month > 15u || day > 31u || hour > 31u || minute > 63u || second > 63u)
+        return hle_unmodelled_stop("sceRtcGetDosTime", "with a field out of range (%u-%u-%u %u:%u:%u) is not "
+                                   "measured", year, month, day, hour, minute, second);
+    MEM_W32(A1, ((year - 1980u) << 25) | (month << 21) | (day << 16) | (hour << 11) | (minute << 5) | (second >> 1));
+    return 0u;
+}
+/* sceRtcSetWin32FileTime(pspTime *date, u64 filetime): 100 ns units from 1601-01-01. PSPAutotests
+ * tests/rtc/convert.expected (rev 49ed32cd, recorded on a PSP, checkRtcSetWin32FileTime): 0 is
+ * 1601-01-01 and 127779156600000010 is 2005-12-01 13:01:00.000001, both returning 0. The test's author
+ * saw odd results for a time before 1601 and left it out, so a value with the top bit set stops the run
+ * by name, as a NULL or unmapped date does. */
+static uint32_t h_RtcSetWin32FileTime(CpuState *s) {
+    const uint64_t filetime = (uint64_t)A2 | ((uint64_t)A3 << 32);
+    if (filetime > (uint64_t)INT64_MAX)
+        return hle_unmodelled_stop("sceRtcSetWin32FileTime", "with a time before 1601 is not measured");
+    if (!A0 || !sr_guest_span_writable(A0, 16u))
+        return hle_unmodelled_stop("sceRtcSetWin32FileTime", "with an unwritable date 0x%08x is not measured", A0);
+    RtcDateTime value;
+    rtc_tick_to_datetime(filetime / 10u + RTC_FILETIME_EPOCH_TICK, &value);
+    return rtc_write_datetime(A0, &value) ? 0u : RTC_ILLEGAL_ADDR;
+}
+/* sceRtcCompareTick(const u64 *a, const u64 *b): 1, 0 or -1 for a above, equal to or below b (PSPAutotests
+ * tests/rtc/arithmetic.expected, rev 49ed32cd, recorded on a PSP). That two ticks with the top bit set
+ * compare unsigned follows from the tick being a u64 (psprtc.h); no row has one. A NULL or unmapped
+ * pointer is not measured and stops the run by name. */
+static uint32_t h_RtcCompareTick(CpuState *s) {
+    uint64_t a, b;
+    if (!rtc_read_u64(A0, &a) || !rtc_read_u64(A1, &b))
+        return hle_unmodelled_stop("sceRtcCompareTick", "with ticks at 0x%08x and 0x%08x is not measured", A0, A1);
+    return a > b ? 1u : a < b ? 0xffffffffu : 0u;
+}
+/* sceRtcIsLeapYear(int year): 1 or 0, and sceRtcGetDaysInMonth(int year, int month), as psprtc.h documents
+ * them. PSPAutotests tests/rtc/lookup.expected (rev 49ed32cd, recorded on a PSP) has twelve years, no
+ * century among them, and April 2010; PSP-SAFE-SCALAR-001 measured that 1900 has no February 29. A year
+ * outside 1..9999 or a month outside 1..12 is not measured and stops the run by name. */
+static uint32_t h_RtcIsLeapYear(CpuState *s) {
+    if (A0 < 1u || A0 > 9999u)
+        return hle_unmodelled_stop("sceRtcIsLeapYear", "with year %u is not measured", A0);
+    return (uint32_t)rtc_is_leap(A0);
+}
+static uint32_t h_RtcGetDaysInMonth(CpuState *s) {
+    if (A0 < 1u || A0 > 9999u || A1 < 1u || A1 > 12u)
+        return hle_unmodelled_stop("sceRtcGetDaysInMonth", "with year %u, month %u is not measured", A0, A1);
+    return rtc_days_in_month(A0, A1);
+}
+/* sceRtcTickAddMonths(u64 *dest, const u64 *src, int months): the source tick moved by whole calendar
+ * months. PSPAutotests tests/rtc/arithmetic.expected (rev 49ed32cd, recorded on a PSP,
+ * checkRtcTickAddMonths): 1970-01-01 - 2000 is 1803-05-01 and + 2000 is 2136-09-01, the time of day kept;
+ * a result outside years 1..9999 returns 0 and leaves dest unwritten. Every row starts on the 1st, so a
+ * day the result month does not have is not measured; it stops the run by name, as a source past year
+ * 9999 and a NULL or unmapped pointer do. */
+static uint32_t h_RtcTickAddMonths(CpuState *s) {
+    uint64_t tick;
+    if (!rtc_read_u64(A1, &tick) || !A0 || !sr_guest_span_writable(A0, 8u))
+        return hle_unmodelled_stop("sceRtcTickAddMonths", "with destination 0x%08x and source 0x%08x is not "
+                                   "measured", A0, A1);
+    RtcDateTime value;
+    rtc_tick_to_datetime(tick, &value);
+    if (value.year > 9999u)
+        return hle_unmodelled_stop("sceRtcTickAddMonths", "from a tick past year 9999 is not measured");
+    const int64_t month = (int64_t)value.year * 12 + (int64_t)value.month - 1 + (int32_t)A2;
+    if (month < 12 || month >= 10000 * 12) return 0u;
+    value.year = (uint32_t)(month / 12);
+    value.month = (uint32_t)(month % 12) + 1u;
+    if (value.day > rtc_days_in_month(value.year, value.month))
+        return hle_unmodelled_stop("sceRtcTickAddMonths", "to %u-%u, which has no day %u, is not measured",
+                                   value.year, value.month, value.day);
+    return rtc_write_u64(A0, rtc_datetime_to_tick(&value)) ? 0u : RTC_ILLEGAL_ADDR;
+}
 /* sceRtcTickAddYears(u64 *dest, const u64 *src, int years): the source tick moved by whole
  * calendar years, its month, day and time of day kept. Measured on a PSP by pspautotests
  * tests/rtc/arithmetic.expected (rev 2ed7c9c5, checkRtcTickAddYears), which fills dest with
@@ -397,6 +521,14 @@ static uint32_t rtc_tick_add(const char *name, uint32_t dest, uint32_t src, uint
     if (!dest || !sr_guest_span_writable(dest, 8u))
         return hle_unmodelled_stop(name, "with an unwritable destination 0x%08x is not measured", dest);
     return rtc_write_u64(dest, tick + delta) ? 0u : RTC_ILLEGAL_ADDR;
+}
+/* sceRtcTickAddTicks(u64 *dest, const u64 *src, u64 ticks): the PSP adds the 64-bit count in $a2/$a3 as
+ * it stands. PSPAutotests tests/rtc/arithmetic.expected (rev 49ed32cd, recorded on a PSP,
+ * checkRtcTickAddTicks): 62135596800000445 with -62135596800000445, +62135596800000445 and
+ * +621355968000 returns 0 and gives 0, 124271193600000890 and 62136218155968445. */
+static uint32_t h_RtcTickAddTicks(CpuState *s) {
+    (void)s;
+    return rtc_tick_add("sceRtcTickAddTicks", A0, A1, (uint64_t)A2 | ((uint64_t)A3 << 32));
 }
 static uint32_t h_RtcTickAddMicroseconds(CpuState *s) {
     (void)s;
@@ -510,26 +642,55 @@ static uint32_t h_RtcGetCurrentClockLocal(CpuState *s) {
     rtc_tick_to_datetime(local_tick, &value);
     return rtc_write_datetime(A0, &value) ? 0u : RTC_ILLEGAL_ADDR;
 }
-/* Format and invalid-address result derived from PPSSPP 7fab97c05f9568b17ac79c235b945f568eaf6384.
- * Local offset comes from the PSP profile, as for the other local RTC calls. */
-static uint32_t h_RtcFormatRFC2822Local(CpuState *s) {
+/* sceRtcFormatRFC2822 / RFC3339(char *out, const u64 *tick, int minutes) and their LocalTime forms, which
+ * take the offset from the PSP profile as the other local RTC calls do. PSPAutotests
+ * tests/rtc/convert.expected (rev 49ed32cd, recorded on a PSP, checkRFC2822 and checkRFC3339) has two dates
+ * at offset 0: "Mon, 30 Jan 2012 02:12:15 +0000" and "2012-01-30T02:12:15.00Z". Another offset, the
+ * fixed ".00" for a larger fraction and the invalid-address result are PPSSPP-derived, not PSP-measured
+ * (hrydgard/ppsspp 7fab97c05f9568b17ac79c235b945f568eaf6384, Core/HLE/sceRtc.cpp, __RtcFormatRFC2822 and
+ * __RtcFormatRFC3339). */
+static uint32_t rtc_format(uint32_t out, uint32_t src, int64_t offset, int rfc3339) {
     static const char *const days[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
     static const char *const months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    static int noted;
     uint64_t tick, local;
-    if (!A0 || !sr_guest_span_writable(A0, 32u) || (A1 & 3u) || !rtc_read_u64(A1, &tick)) return 0xffffffffu;
-    int64_t offset = psp_profile_local_offset_minutes(NULL, NULL);
+    const int valid = out && sr_guest_span_writable(out, 32u) && !(src & 3u) && rtc_read_u64(src, &tick);
+    if (!noted && (!valid || offset != 0 || (rfc3339 && tick % 1000000u >= 10000u))) {
+        noted = 1;
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceRtcFormatRFC2822 and sceRtcFormatRFC3339 "
+                        "with a time offset, a fraction from 0.01 s up or an invalid pointer\n");
+    }
+    if (!valid) return 0xffffffffu;
     rtc_add_offset_wrap(tick, offset, &local);
     RtcDateTime date;
     rtc_tick_to_datetime(local, &date);
-    uint64_t magnitude = offset < 0 ? (uint64_t)(-offset) : (uint64_t)offset;
+    const uint64_t magnitude = offset < 0 ? (uint64_t)(-offset) : (uint64_t)offset;
+    const unsigned long long zone_hours = magnitude / 60u, zone_minutes = magnitude % 60u;
+    const char sign = offset < 0 ? '-' : '+';
     char result[128];
-    snprintf(result, sizeof(result), "%s, %02u %s %04u %02u:%02u:%02u %c%02llu%02llu",
-             days[(local / 86400000000ull + 1u) % 7u], date.day, months[date.month - 1u], date.year,
-             date.hour, date.minute, date.second, offset < 0 ? '-' : '+',
-             (unsigned long long)(magnitude / 60u), (unsigned long long)(magnitude % 60u));
+    if (!rfc3339) {
+        snprintf(result, sizeof(result), "%s, %02u %s %04u %02u:%02u:%02u %c%02llu%02llu",
+                 days[(local / 86400000000ull + 1u) % 7u], date.day, months[date.month - 1u], date.year,
+                 date.hour, date.minute, date.second, sign, zone_hours, zone_minutes);
+    } else {
+        const int n = snprintf(result, sizeof(result), "%04u-%02u-%02uT%02u:%02u:%02u.00", date.year, date.month,
+                               date.day, date.hour, date.minute, date.second);
+        if (offset == 0) snprintf(result + n, sizeof(result) - (size_t)n, "Z");
+        else snprintf(result + n, sizeof(result) - (size_t)n, "%c%02llu:%02llu", sign, zone_hours, zone_minutes);
+    }
     result[31] = 0;
-    for (size_t i = 0; i < 32u; i++) { MEM_W8(A0 + (uint32_t)i, result[i]); if (!result[i]) break; }
+    for (size_t i = 0; i < 32u; i++) { MEM_W8(out + (uint32_t)i, result[i]); if (!result[i]) break; }
     return 0;
+}
+static uint32_t h_RtcFormatRFC2822(CpuState *s) { (void)s; return rtc_format(A0, A1, (int32_t)A2, 0); }
+static uint32_t h_RtcFormatRFC3339(CpuState *s) { (void)s; return rtc_format(A0, A1, (int32_t)A2, 1); }
+static uint32_t h_RtcFormatRFC2822Local(CpuState *s) {
+    (void)s;
+    return rtc_format(A0, A1, psp_profile_local_offset_minutes(NULL, NULL), 0);
+}
+static uint32_t h_RtcFormatRFC3339Local(CpuState *s) {
+    (void)s;
+    return rtc_format(A0, A1, psp_profile_local_offset_minutes(NULL, NULL), 1);
 }
 
 static uint32_t h_RtcConvertUtcToLocal(CpuState *s) {
@@ -569,10 +730,23 @@ void hle_register_time_rtc(void) {
     sr_hle_register(0x34885e0d, "sceRtcConvertUtcToLocalTime", h_RtcConvertUtcToLocal);
     sr_hle_register(0x779242a2, "sceRtcConvertLocalTimeToUTC", h_RtcConvertLocalToUtc);
     sr_hle_register(0x7de6711b, "sceRtcFormatRFC2822LocalTime", h_RtcFormatRFC2822Local);
+    sr_hle_register(0x27f98543u, "sceRtcFormatRFC3339LocalTime", h_RtcFormatRFC3339Local);
+    sr_hle_register(0xc663b3b9u, "sceRtcFormatRFC2822", h_RtcFormatRFC2822);
+    sr_hle_register(0x0498fb3cu, "sceRtcFormatRFC3339", h_RtcFormatRFC3339);
 }
 
 /* From hle_register_unregistered_import_batch(). */
 void hle_register_unregistered_import_rtc(void) {
+    sr_hle_register(0x3a807cc8u, "sceRtcSetTime_t", h_RtcSetTime_t);
+    sr_hle_register(0x1909c99bu, "sceRtcSetTime64_t", h_RtcSetTime64_t);
+    sr_hle_register(0xf006f264u, "sceRtcSetDosTime", h_RtcSetDosTime);
+    sr_hle_register(0x36075567u, "sceRtcGetDosTime", h_RtcGetDosTime);
+    sr_hle_register(0x7ace4c04u, "sceRtcSetWin32FileTime", h_RtcSetWin32FileTime);
+    sr_hle_register(0x9ed0ae87u, "sceRtcCompareTick", h_RtcCompareTick);
+    sr_hle_register(0x42307a17u, "sceRtcIsLeapYear", h_RtcIsLeapYear);
+    sr_hle_register(0x05ef322cu, "sceRtcGetDaysInMonth", h_RtcGetDaysInMonth);
+    sr_hle_register(0xdbf74f1bu, "sceRtcTickAddMonths", h_RtcTickAddMonths);
+    sr_hle_register(0x44f45e05, "sceRtcTickAddTicks", h_RtcTickAddTicks);
     sr_hle_register(0xf2a4afe5, "sceRtcTickAddSeconds", h_RtcTickAddSeconds);
     sr_hle_register(0x26d25a5d, "sceRtcTickAddMicroseconds", h_RtcTickAddMicroseconds);
     sr_hle_register(0xe51b4b7a, "sceRtcTickAddDays", h_RtcTickAddDays);

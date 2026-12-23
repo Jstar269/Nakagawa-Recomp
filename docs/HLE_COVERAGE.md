@@ -25,11 +25,11 @@ that an HLE NID routed to a generic success handler is always `unverified`.
 | Class | HLE NIDs | VFPU forms |
 | --- | ---: | ---: |
 | `hardware-measured` | 64 | 77 |
-| `ppsspp-derived` | 203 | 88 |
+| `ppsspp-derived` | 224 | 88 |
 | `game-route` | 0 | 0 |
-| `synthetic` | 434 | 187 |
-| `unverified` | 29 | 22 |
-| total | 730 | 374 |
+| `synthetic` | 487 | 187 |
+| `unverified` | 28 | 22 |
+| total | 803 | 374 |
 
 The VFPU census also lists 301 forms the runtime refuses at the
 issue #326 boundary (`unsupported-encoding` and `supported-opcode-form-unmodeled`). No path executes
@@ -112,14 +112,18 @@ a title that translates none has generated code unchanged.
 | `0x034a921f` | `sceKernelGetVTimerTime` | kernel_time | `hardware-measured` | PSP oracle PSP-HLE-VTIMER-001, PSP-HLE-VTIMER-002, PSP-HLE-VTIMER-003 |
 | `0x03b6807d` | `sceVaudioChReserve` | audio | `synthetic` | HLE selftest dispatch |
 | `0x03d9526f` | `sceHttpSetResolveRetry` | network | `synthetic` | HLE selftest dispatch |
+| `0x0498fb3c` | `sceRtcFormatRFC3339` | rtc | `ppsspp-derived` | registry notes name PPSSPP |
 | `0x04b7766e` | `scePowerRegisterCallback` | power | `synthetic` | HLE selftest dispatch |
 | `0x0530be4e` | `sceMpegbase_0530BE4E` | videocodec | `synthetic` | registry evidence `tests/native/videocodec_selftest.c:test_csc` |
 | `0x05572a5f` | `sceKernelExitGame` | kernel_module | `hardware-measured` | PSP oracle PSP-SMOKE-001 |
 | `0x0558b075` | `sceMpegAvcCopyYCbCr` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
+| `0x057e7380` | `sceKernelSetCompiledSdkVersion401_402` | kernel_memory | `synthetic` | HLE selftest dispatch |
 | `0x05db22ce` | `sceGeUnsetCallback` | ge | `synthetic` | HLE selftest dispatch; unlinked hardware note |
+| `0x05ef322c` | `sceRtcGetDaysInMonth` | rtc | `synthetic` | HLE selftest dispatch |
 | `0x06a70004` | `sceIoMkdir` | io | `synthetic` | HLE selftest dispatch |
 | `0x07ec321a` | `sceMp3ReserveMp3Handle` | audio_codec | `ppsspp-derived` | handler comment names PPSSPP; sceMp3 block: derived-translated from PPSSPP at a pinned revision |
 | `0x07f58c24` | `__sceSasGetAllEnvelopeHeights` | audio | `synthetic` | HLE selftest dispatch |
+| `0x0809c831` | `sceHttpEnableRedirect` | network | `ppsspp-derived` | registry notes name PPSSPP |
 | `0x0840e808` | `sceMp3ResetPlayPositionByFrame` | audio_codec | `ppsspp-derived` | handler comment names PPSSPP; sceMp3 block: derived-translated from PPSSPP at a pinned revision |
 | `0x08d98894` | `sceNpDrmEdataSetupKey` | npdrm | `ppsspp-derived` | registry notes name PPSSPP |
 | `0x08fff7a0` | `sceNetAdhocctlScan` | network | `synthetic` | HLE selftest dispatch |
@@ -128,6 +132,7 @@ a title that translates none has generated code unchanged.
 | `0x099ef33c` | `sceFontFindOptimumFont` | font | `synthetic` | HLE selftest dispatch |
 | `0x0ad043ed` | `sceNetAdhocctlConnect` | network | `synthetic` | HLE selftest dispatch |
 | `0x0afd0d8b` | `scePowerIsBatteryExist` | power | `synthetic` | HLE selftest dispatch; unlinked hardware note |
+| `0x0b12abfb` | `sceHttpDisableCookie` | network | `ppsspp-derived` | registry notes name PPSSPP |
 | `0x0b2228e9` | `sceNetAdhocGameModeDeleteReplica` | network | `synthetic` | HLE selftest dispatch |
 | `0x0b588501` | `sceCtrlReadLatch` | input | `hardware-measured` | PSP oracle PSP-HLE-CTRL-LATCH-001 |
 | `0x0bf0a3ae` | `sceNetGetLocalEtherAddr` | network | `synthetic` | HLE selftest dispatch |
@@ -139,6 +144,7 @@ a title that translates none has generated code unchanged.
 | `0x0d69bf40` | `sceRegFlushCategory` | system | `synthetic` | HLE selftest dispatch |
 | `0x0d81716a` | `sceKernelPollMbx` | kernel_sync | `synthetic` | HLE selftest dispatch |
 | `0x0da7535e` | `sceFontGetFontInfo` | font | `synthetic` | HLE selftest dispatch |
+| `0x0dafa58f` | `sceHttpEnableCookie` | network | `ppsspp-derived` | registry notes name PPSSPP |
 | `0x0db149f4` | `sceMp3NotifyAddStreamData` | audio_codec | `ppsspp-derived` | sceMp3 block: derived-translated from PPSSPP at a pinned revision |
 | `0x0ddcd2c9` | `sceKernelTryLockMutex` | kernel_sync | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x0e20f177` | `sceDisplaySetMode` | display | `synthetic` | HLE selftest dispatch |
@@ -154,11 +160,14 @@ a title that translates none has generated code unchanged.
 | `0x110dec9a` | `sceKernelUSec2SysClock` | kernel_time | `synthetic` | HLE selftest dispatch |
 | `0x1117c65f` | `sceIoRmdir` | io | `synthetic` | registry evidence `tests/native/hle_thread_selftest.c:test_io_async_and_path_imports` |
 | `0x1181e963` | `sceKernelDelaySysClockThreadCB` | kernel_thread | `synthetic` | HLE selftest dispatch |
+| `0x12748eb9` | `sceNetResolverWaitAsync` | network | `synthetic` | HLE selftest dispatch |
 | `0x132f1eca` | `sceAtracReinit` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
 | `0x13407f13` | `sceMpegRingbufferDestruct` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
 | `0x136caf51` | `sceAudioOutputBlocking` | audio | `ppsspp-derived` | registry notes name PPSSPP; unlinked hardware note |
 | `0x13a5abef` | `sceKernelPrintf` | kernel_utils | `synthetic` | HLE selftest dispatch |
 | `0x13f592bc` | `sceAudioOutputPannedBlocking` | audio | `ppsspp-derived` | registry notes name PPSSPP |
+| `0x14c17ef9` | `sceNetResolverStartNtoAAsync` | network | `synthetic` | HLE selftest dispatch |
+| `0x15540184` | `sceHttpDeleteHeader` | network | `synthetic` | HLE selftest dispatch |
 | `0x1575d64b` | `sceAtracLowLevelInitDecoder` | audio_codec | `unverified` | no recorded evidence |
 | `0x1579a159` | `sceUtilityLoadNetModule` | utility | `synthetic` | HLE selftest dispatch |
 | `0x157e6225` | `sceNetAdhocPtpClose` | network | `ppsspp-derived` | sceNetAdhoc block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
@@ -171,12 +180,16 @@ a title that translates none has generated code unchanged.
 | `0x17c1684e` | `sceKernelReferThreadStatus` | kernel_thread | `synthetic` | HLE selftest dispatch |
 | `0x18260574` | `sceKernelReceiveMbx` | kernel_sync | `hardware-measured` | PSP oracle PSP-KERNEL-001 |
 | `0x1839852a` | `sceKernelMemcpy` | kernel_utils | `synthetic` | HLE selftest dispatch |
-| `0x191cdeff` | `sceSslEnd` | network | `synthetic` | HLE selftest dispatch |
+| `0x1909c99b` | `sceRtcSetTime64_t` | rtc | `synthetic` | HLE selftest dispatch |
+| `0x191cdeff` | `sceSslEnd` | network | `ppsspp-derived` | registry notes name PPSSPP |
 | `0x19cff145` | `sceKernelCreateLwMutex` | kernel_sync | `synthetic` | HLE selftest dispatch; unlinked hardware note |
+| `0x1a0ebb69` | `sceHttpDisableRedirect` | network | `ppsspp-derived` | registry notes name PPSSPP |
 | `0x1b385d8f` | `sceIoLseek32Async` | io | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x1b4217bc` | `sceKernelSetCompiledSdkVersion603_605` | kernel_memory | `synthetic` | registry evidence `tools/test_sdkver_c.py` |
 | `0x1b839b83` | `sceMp3LowLevelInit` | audio_codec | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
+| `0x1bdf5d13` | `sceNetInetInetAton` | network | `synthetic` | HLE selftest dispatch |
 | `0x1c0d95a6` | `sceGeListEnQueueHead` | ge | `synthetic` | HLE selftest dispatch |
+| `0x1d371b8a` | `sceKernelCancelVpl` | kernel_memory | `synthetic` | HLE selftest dispatch |
 | `0x1d8a762e` | `sceRegOpenCategory` | system | `synthetic` | HLE selftest dispatch |
 | `0x1e490401` | `scePowerIsBatteryCharging` | power | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x1e57a8e7` | `scePsmfPlayerConfigPlayer` | mpeg | `unverified` | no recorded evidence |
@@ -197,13 +210,16 @@ a title that translates none has generated code unchanged.
 | `0x219c58f1` | `sceHprmIsMicrophoneExist` | input | `hardware-measured` | PSP oracle PSP-HLE-HPRM-001 |
 | `0x219ef5cc` | `sceNpDrmEdataGetDataSize` | npdrm | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
 | `0x21ff80e4` | `sceMpegQueryStreamOffset` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
+| `0x224c5f44` | `sceNetResolverStartNtoA` | network | `synthetic` | HLE selftest dispatch |
 | `0x2255551e` | `sceHttpGetNetworkPspError` | network | `synthetic` | HLE selftest dispatch |
 | `0x231fc6b7` | `_sceAtracGetContextAddress` | audio_codec | `ppsspp-derived` | handler comment names PPSSPP; sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
 | `0x235d8787` | `scePsmfPlayerCreate` | mpeg | `synthetic` | HLE selftest dispatch |
 | `0x237dbd4f` | `sceKernelAllocPartitionMemory` | kernel_memory | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x23c31ffe` | `scePowerVolatileMemLock` | power | `synthetic` | HLE selftest dispatch |
+| `0x244172af` | `sceNetResolverCreate` | network | `synthetic` | HLE selftest dispatch |
 | `0x24ac31eb` | `sceUtilityGamedataInstallInitStart` | utility | `synthetic` | HLE selftest dispatch |
 | `0x24fd7bcf` | `sceImposeGetLanguageMode` | utility | `synthetic` | HLE selftest dispatch |
+| `0x24fe91a1` | `sceNetApctlDisconnect` | network | `synthetic` | HLE selftest dispatch |
 | `0x267a6dd2` | `__sceSasRevParam` | audio | `unverified` | no recorded evidence |
 | `0x26927d19` | `sceVideocodecGetVersion` | videocodec | `synthetic` | registry evidence `tests/native/videocodec_selftest.c:test_version_sei` |
 | `0x26d25a5d` | `sceRtcTickAddMicroseconds` | rtc | `synthetic` | HLE selftest dispatch |
@@ -214,6 +230,7 @@ a title that translates none has generated code unchanged.
 | `0x27e22ec2` | `sceKernelResumeDispatchThread` | kernel_thread | `synthetic` | HLE selftest dispatch |
 | `0x27eb27b8` | `sceIoLseek` | io | `hardware-measured` | PSP oracle PSP-IO-001 |
 | `0x27f6e642` | `sceFontGetNumFontList` | font | `synthetic` | HLE selftest dispatch; unlinked hardware note |
+| `0x27f98543` | `sceRtcFormatRFC3339LocalTime` | rtc | `ppsspp-derived` | registry notes name PPSSPP |
 | `0x281928a9` | `sceNetTerm` | network | `ppsspp-derived` | registry notes name PPSSPP |
 | `0x289d82fe` | `sceDisplaySetFrameBuf` | display | `synthetic` | HLE selftest dispatch |
 | `0x28a8e98a` | `sceRegGetKeyValue` | system | `synthetic` | HLE selftest dispatch |
@@ -226,6 +243,7 @@ a title that translates none has generated code unchanged.
 | `0x2a3d44ff` | `sceKernelGetCallbackCount` | kernel_thread | `synthetic` | HLE selftest dispatch |
 | `0x2ad8e239` | `sceUtilityMsgDialogInitStart` | utility | `synthetic` | HLE selftest dispatch |
 | `0x2beb1569` | `scePsmfPlayerBreak` | mpeg | `unverified` | no recorded evidence |
+| `0x2befdf23` | `sceNetApctlGetInfo` | network | `synthetic` | HLE selftest dispatch |
 | `0x2c0db9dd` | `sceRegGetKeysNum` | system | `synthetic` | HLE selftest dispatch |
 | `0x2c34e053` | `sceKernelReleaseWaitThread` | kernel_thread | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP; unlinked hardware note |
 | `0x2c8e6ab3` | `__sceSasGetPauseFlag` | audio | `ppsspp-derived` | handler comment names PPSSPP |
@@ -255,6 +273,7 @@ a title that translates none has generated code unchanged.
 | `0x340b7686` | `sceUmdGetDiscInfo` | umd | `ppsspp-derived` | handler comment names PPSSPP; unlinked hardware note |
 | `0x342061e5` | `sceKernelSetCompiledSdkVersion370` | kernel_memory | `synthetic` | HLE selftest dispatch |
 | `0x34401d65` | `sceNetAdhocctlDisconnect` | network | `ppsspp-derived` | handler comment names PPSSPP |
+| `0x346f6da8` | `sceKernelUtilsSha1BlockUpdate` | kernel_utils | `synthetic` | HLE selftest dispatch |
 | `0x34885e0d` | `sceRtcConvertUtcToLocalTime` | rtc | `synthetic` | HLE selftest dispatch |
 | `0x349b864d` | `sceKernelCancelMsgPipe` | kernel_sync | `ppsspp-derived` | handler comment names PPSSPP |
 | `0x349d6d6c` | `sceKernelCheckCallback` | kernel_thread | `synthetic` | HLE selftest dispatch |
@@ -267,6 +286,7 @@ a title that translates none has generated code unchanged.
 | `0x35750070` | `sceMp3InitResource` | audio_codec | `ppsspp-derived` | sceMp3 block: derived-translated from PPSSPP at a pinned revision |
 | `0x358ca1bb` | `sceKernelSetCompiledSdkVersion606` | kernel_memory | `synthetic` | registry evidence `tools/test_sdkver_c.py` |
 | `0x35dbd746` | `sceIoWaitAsyncCB` | io | `synthetic` | conformance cells |
+| `0x36075567` | `sceRtcGetDosTime` | rtc | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
 | `0x362a956b` | `LoadExecForUser_362A956B` | kernel_module | `synthetic` | HLE selftest dispatch |
 | `0x362cbe8f` | `sceNetAdhocctlGetAdhocId` | network | `synthetic` | HLE selftest dispatch |
 | `0x369ed59d` | `sceKernelGetSystemTimeLow` | kernel_time | `synthetic` | HLE selftest dispatch |
@@ -283,6 +303,7 @@ a title that translates none has generated code unchanged.
 | `0x39af39a6` | `sceNetInit` | network | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
 | `0x3a20a200` | `sceAudiocodecGetEDRAM` | videocodec | `synthetic` | registry evidence `tests/native/videocodec_selftest.c:test_audiocodec` |
 | `0x3a622550` | `sceCtrlPeekBufferPositive` | input | `synthetic` | HLE selftest dispatch; unlinked hardware note |
+| `0x3a807cc8` | `sceRtcSetTime_t` | rtc | `synthetic` | HLE selftest dispatch |
 | `0x3ad58b8c` | `sceKernelSuspendDispatchThread` | kernel_thread | `synthetic` | HLE selftest dispatch |
 | `0x3aea8cb6` | `sceFontClose` | font | `synthetic` | HLE selftest dispatch |
 | `0x3aee7261` | `sceKernelPowerUnlock` | power | `synthetic` | HLE selftest dispatch |
@@ -305,6 +326,7 @@ a title that translates none has generated code unchanged.
 | `0x402fcf22` | `sceKernelWaitEventFlag` | kernel_sync | `synthetic` | conformance cells and HLE selftest dispatch; unlinked hardware note |
 | `0x40f1469c` | `sceDisplayWaitVblankStartMulti` | display | `synthetic` | HLE selftest dispatch |
 | `0x40f8f435` | `sceNetAdhocMatchingGetPoolMaxAlloc` | network | `ppsspp-derived` | sceNetAdhocMatching block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
+| `0x42307a17` | `sceRtcIsLeapYear` | rtc | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x42560f23` | `sceMpegRegistStream` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
 | `0x42778a9f` | `__sceSasInit` | audio | `ppsspp-derived` | handler comment names PPSSPP |
 | `0x42842c77` | `sceRtcTickAddYears` | rtc | `synthetic` | HLE selftest dispatch; unlinked hardware note |
@@ -314,6 +336,7 @@ a title that translates none has generated code unchanged.
 | `0x440ca7d8` | `__sceSasSetVolume` | audio | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x446d8de6` | `sceKernelCreateThread` | kernel_thread | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x44e07129` | `sceMp3Init` | audio_codec | `ppsspp-derived` | sceMp3 block: derived-translated from PPSSPP at a pinned revision |
+| `0x44f45e05` | `sceRtcTickAddTicks` | rtc | `synthetic` | HLE selftest dispatch |
 | `0x4571cc64` | `sceMpegAvcDecodeFlush` | mpeg | `ppsspp-derived` | handler comment names PPSSPP; sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
 | `0x469989ad` | `scePowerSetClockFrequency630` | power | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
 | `0x46ebb729` | `sceUmdCheckMedium` | umd | `synthetic` | HLE selftest dispatch; unlinked hardware note |
@@ -321,7 +344,9 @@ a title that translates none has generated code unchanged.
 | `0x46f61f8b` | `scePsmfPlayerGetVideoData` | mpeg | `synthetic` | HLE selftest dispatch |
 | `0x472694cd` | `sceFontPointToPixelH` | font | `synthetic` | HLE selftest dispatch |
 | `0x472e3825` | `sceAtracSetMOutDataAndGetID` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
+| `0x47347b50` | `sceHttpCreateRequest` | network | `synthetic` | HLE selftest dispatch |
 | `0x478fe6f5` | `scePowerGetBusClockFrequency` | power | `hardware-measured` | PSP oracle PSP-HLE-POWER-001 |
+| `0x47940436` | `sceHttpSetResolveTimeOut` | network | `synthetic` | HLE selftest dispatch |
 | `0x47a0b729` | `sceKernelIsCpuIntrSuspended` | kernel_interrupt | `synthetic` | HLE selftest dispatch |
 | `0x48293280` | `sceFontSetResolution` | font | `synthetic` | HLE selftest dispatch |
 | `0x4928bd96` | `sceUtilityMsgDialogAbort` | utility | `ppsspp-derived` | registry notes name PPSSPP |
@@ -336,19 +361,22 @@ a title that translates none has generated code unchanged.
 | `0x4c06e472` | `sceGeContinue` | ge | `hardware-measured` | PSP oracle PSP-GE-CONTROL-001 |
 | `0x4c145944` | `sceKernelReferLwMutexStatusByID` | kernel_sync | `synthetic` | HLE selftest dispatch |
 | `0x4ca16893` | `sceRegRemoveCategory` | system | `synthetic` | HLE selftest dispatch |
+| `0x4cc7d78f` | `sceHttpGetStatusCode` | network | `synthetic` | HLE selftest dispatch |
 | `0x4cfa57b0` | `sceRtcGetCurrentClock` | rtc | `synthetic` | HLE selftest dispatch |
 | `0x4d2ce199` | `sceNetAdhocGetSocketAlert` | network | `ppsspp-derived` | sceNetAdhoc block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
 | `0x4d4e10ec` | `sceDisplayIsVblank` | display | `synthetic` | HLE selftest dispatch |
 | `0x4da4c788` | `sceNetAdhocPtpSend` | network | `ppsspp-derived` | handler comment names PPSSPP; sceNetAdhoc block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
 | `0x4db1e739` | `sceUtilityNetconfInitStart` | utility | `synthetic` | HLE selftest dispatch |
 | `0x4e3a1105` | `sceKernelWaitSema` | kernel_sync | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP; unlinked hardware note |
+| `0x4ee99358` | `sceNetResolverPollAsync` | network | `synthetic` | HLE selftest dispatch |
 | `0x4f160bf4` | `sceVideocodecReleaseEDRAM` | videocodec | `synthetic` | registry evidence `tests/native/videocodec_selftest.c:test_teardown` |
 | `0x500f0429` | `sceMpegFlushStream` | mpeg | `ppsspp-derived` | handler comment names PPSSPP; sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
-| `0x50647530` | `sceNetFreeThreadinfo` | network | `unverified` | no recorded evidence |
+| `0x50647530` | `sceNetFreeThreadinfo` | network | `synthetic` | HLE selftest dispatch |
 | `0x50a14dfc` | `__sceSasCoreWithMix` | audio | `ppsspp-derived` | handler comment names PPSSPP; unlinked hardware note |
 | `0x50c4cd57` | `sceUtilitySavedataInitStart` | utility | `synthetic` | HLE selftest dispatch |
 | `0x50f0c1ec` | `sceKernelStartModule` | kernel_module | `synthetic` | HLE selftest dispatch |
 | `0x50f61d8a` | `sceKernelFreeMemoryBlock` | kernel_memory | `synthetic` | HLE selftest dispatch |
+| `0x5152773b` | `sceHttpDeleteConnection` | network | `synthetic` | HLE selftest dispatch |
 | `0x52089ca1` | `sceKernelGetThreadStackFreeSize` | kernel_thread | `synthetic` | HLE selftest dispatch |
 | `0x52de1b97` | `sceNetAdhocDiscoverUpdate` | network | `synthetic` | HLE selftest dispatch |
 | `0x52df196c` | `strlen` | kernel_utils | `synthetic` | HLE selftest dispatch |
@@ -363,7 +391,9 @@ a title that translates none has generated code unchanged.
 | `0x574b6fbc` | `sceFontDoneLib` | font | `synthetic` | HLE selftest dispatch |
 | `0x57641a81` | `sceRegCreateKey` | system | `synthetic` | HLE selftest dispatch |
 | `0x57726bc1` | `sceRtcGetDayOfWeek` | rtc | `synthetic` | HLE selftest dispatch; unlinked hardware note |
+| `0x57cf62dd` | `sceKernelGetThreadmanIdType` | kernel_thread | `synthetic` | HLE selftest dispatch |
 | `0x57fcb733` | `sceFontOpenUserFile` | font | `synthetic` | HLE selftest dispatch |
+| `0x585f1c09` | `sceKernelUtilsSha1BlockResult` | kernel_utils | `synthetic` | HLE selftest dispatch |
 | `0x58b1f937` | `sceKernelPollSema` | kernel_sync | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x58b83577` | `scePsmfPlayerSetPsmfCB` | mpeg | `synthetic` | HLE selftest dispatch |
 | `0x591a4aa2` | `sceMpegUnRegistStream` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
@@ -387,13 +417,15 @@ a title that translates none has generated code unchanged.
 | `0x606a4649` | `sceMpegDelete` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
 | `0x60b81f86` | `sceCtrlReadBufferNegative` | input | `synthetic` | HLE selftest dispatch |
 | `0x611e9e11` | `sceMpegQueryStreamSize` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
-| `0x6138194a` | `sceNetResolverTerm` | network | `synthetic` | HLE selftest dispatch |
+| `0x6138194a` | `sceNetResolverTerm` | network | `ppsspp-derived` | handler comment names PPSSPP |
 | `0x616403ba` | `sceKernelTerminateThread` | kernel_thread | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
 | `0x617f3fe6` | `sceDmacMemcpy` | cache_dma | `hardware-measured` | PSP oracle PSP-DMAC-001 |
+| `0x61e1e525` | `sceKernelUtilsMd5BlockUpdate` | kernel_utils | `synthetic` | HLE selftest dispatch |
 | `0x61eb33f5` | `sceAtracReleaseAtracID` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
 | `0x623ae665` | `sceKernelTryAllocateFpl` | kernel_memory | `hardware-measured` | PSP oracle PSP-HLE-KERNEL-STATUS-001 |
 | `0x627b7d42` | `sceVideocodecGetSEI` | videocodec | `synthetic` | registry evidence `tests/native/videocodec_selftest.c:test_version_sei` |
 | `0x627e6f3a` | `sceKernelReferSystemStatus` | kernel_thread | `hardware-measured` | PSP oracle PSP-HLE-KERNEL-STATUS-001 |
+| `0x629e2fb7` | `sceNetResolverStartAtoN` | network | `synthetic` | HLE selftest dispatch |
 | `0x6332aa39` | `sceUtilityNetconfGetStatus` | utility | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x63632449` | `sceIoIoctl` | io | `ppsspp-derived` | registry notes name PPSSPP; unlinked hardware note |
 | `0x63f2889c` | `sceAudioOutput2ChangeLength` | audio | `ppsspp-derived` | handler comment names PPSSPP |
@@ -456,16 +488,19 @@ a title that translates none has generated code unchanged.
 | `0x780f88d1` | `sceAtracGetAtracID` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
 | `0x7853182d` | `sceUtilityGameSharingUpdate` | utility | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x787d04d5` | `__sceSasSetPause` | audio | `synthetic` | HLE selftest dispatch |
+| `0x7893f79a` | `sceKernelSetCompiledSdkVersion507` | kernel_memory | `synthetic` | HLE selftest dispatch |
+| `0x78a0d3ec` | `sceHttpEnableKeepAlive` | network | `ppsspp-derived` | registry notes name PPSSPP |
 | `0x7945ecda` | `sceNetAdhocMatchingTerm` | network | `ppsspp-derived` | sceNetAdhocMatching block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
 | `0x79d1c3fa` | `sceKernelDcacheWritebackAll` | cache_dma | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x7a20e7af` | `sceAtracSetDataAndGetID` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
 | `0x7a662d6b` | `sceNetAdhocPollSocket` | network | `ppsspp-derived` | sceNetAdhoc block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
 | `0x7ac0321a` | `sceMpegBaseYCrCbCopy` | videocodec | `synthetic` | registry evidence `tests/native/videocodec_selftest.c:test_copy_range` |
+| `0x7ace4c04` | `sceRtcSetWin32FileTime` | rtc | `synthetic` | HLE selftest dispatch |
 | `0x7c0dc2a0` | `sceKernelCreateMsgPipe` | kernel_sync | `ppsspp-derived` | handler comment names PPSSPP |
 | `0x7c41f2c2` | `sceKernelSendMsgPipeCB` | kernel_sync | `synthetic` | HLE selftest dispatch |
 | `0x7cff8cf3` | `_sceKernelLockLwMutex` | kernel_sync | `unverified` | no recorded evidence; unlinked hardware note |
 | `0x7db31251` | `sceAtracAddStreamData` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
-| `0x7de6711b` | `sceRtcFormatRFC2822LocalTime` | rtc | `ppsspp-derived` | handler comment names PPSSPP |
+| `0x7de6711b` | `sceRtcFormatRFC2822LocalTime` | rtc | `synthetic` | HLE selftest dispatch |
 | `0x7e65b999` | `sceKernelCancelAlarm` | kernel_time | `hardware-measured` | PSP oracle PSP-HLE-TIMER-ORDER-001 |
 | `0x7e69eda4` | `sceHprmIsHeadphoneExist` | input | `hardware-measured` | PSP oracle PSP-HLE-HPRM-001 |
 | `0x7ed29e40` | `sceRtcSetTick` | rtc | `synthetic` | HLE selftest dispatch |
@@ -474,6 +509,7 @@ a title that translates none has generated code unchanged.
 | `0x7f696782` | `sceMp3GetMp3ChannelNum` | audio_codec | `ppsspp-derived` | sceMp3 block: derived-translated from PPSSPP at a pinned revision |
 | `0x7f75c338` | `sceNetAdhocGameModeCreateMaster` | network | `synthetic` | HLE selftest dispatch |
 | `0x800c44df` | `sceMpegAtracDecode` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
+| `0x808f6063` | `sceNetResolverStop` | network | `synthetic` | HLE selftest dispatch |
 | `0x809ce29b` | `sceKernelExitDeleteThread` | kernel_thread | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x810c4bc3` | `sceIoClose` | io | `hardware-measured` | PSP oracle PSP-IO-001 |
 | `0x812346e4` | `sceKernelClearEventFlag` | kernel_sync | `ppsspp-derived` | handler comment names PPSSPP; unlinked hardware note |
@@ -484,6 +520,7 @@ a title that translates none has generated code unchanged.
 | `0x82bc5777` | `sceKernelGetSystemTimeWide` | kernel_time | `hardware-measured` | PSP oracle PSP-HLE-VTIMER-002 |
 | `0x83bf7afd` | `sceAtracSetSecondBuffer` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
 | `0x83e85ea0` | `sceAtracGetSecondBufferInfo` | audio_codec | `ppsspp-derived` | handler comment names PPSSPP; sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
+| `0x840259f1` | `sceKernelUtilsSha1Digest` | kernel_utils | `synthetic` | HLE selftest dispatch |
 | `0x840e8133` | `sceKernelWaitThreadEndCB` | kernel_thread | `synthetic` | conformance cells and HLE selftest dispatch |
 | `0x843fbf43` | `scePowerSetCpuClockFrequency` | power | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x86255ada` | `sceKernelDeleteMbx` | kernel_sync | `hardware-measured` | PSP oracle PSP-KERNEL-001 |
@@ -493,6 +530,7 @@ a title that translates none has generated code unchanged.
 | `0x87533940` | `sceUmdReplaceProhibit` | umd | `synthetic` | HLE selftest dispatch |
 | `0x87677e40` | `sceMp3GetBitRate` | audio_codec | `ppsspp-derived` | sceMp3 block: derived-translated from PPSSPP at a pinned revision |
 | `0x876dbfad` | `sceKernelSendMsgPipe` | kernel_sync | `synthetic` | HLE selftest dispatch; unlinked hardware note |
+| `0x87797bdd` | `sceHttpsLoadDefaultCert` | network | `ppsspp-derived` | registry notes name PPSSPP |
 | `0x877f6d66` | `sceNetAdhocPtpOpen` | network | `ppsspp-derived` | sceNetAdhoc block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
 | `0x87c263d1` | `sceMp3GetMaxOutputSample` | audio_codec | `ppsspp-derived` | sceMp3 block: derived-translated from PPSSPP at a pinned revision |
 | `0x87d4dd36` | `sceKernelCancelReceiveMbx` | kernel_sync | `synthetic` | HLE selftest dispatch |
@@ -507,12 +545,14 @@ a title that translates none has generated code unchanged.
 | `0x8a389411` | `sceKernelDisableSubIntr` | kernel_interrupt | `synthetic` | HLE selftest dispatch |
 | `0x8ab81558` | `sceMp3StartEntry` | audio_codec | `unverified` | no recorded evidence |
 | `0x8abadd51` | `sceNetApctlAddHandler` | network | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
+| `0x8acd1f73` | `sceHttpSetConnectTimeOut` | network | `synthetic` | HLE selftest dispatch |
 | `0x8bea2b3e` | `sceNetAdhocPtpRecv` | network | `ppsspp-derived` | sceNetAdhoc block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
 | `0x8c1e027d` | `sceMpegGetPcmAu` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
 | `0x8c943191` | `sceImposeGetBatteryIconStatus` | utility | `synthetic` | HLE selftest dispatch |
 | `0x8daff657` | `sceKernelCreateTlspl` | kernel_memory | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP; unlinked hardware note |
 | `0x8db83fdc` | `sceNetAdhocctlGetPeerInfo` | network | `synthetic` | HLE selftest dispatch |
 | `0x8eb9ec49` | `sceDisplayWaitVblankCB` | display | `synthetic` | HLE selftest dispatch |
+| `0x8eefd953` | `sceHttpCreateConnection` | network | `synthetic` | HLE selftest dispatch |
 | `0x8ef08fce` | `sceUmdWaitDriveStat` | umd | `synthetic` | conformance cells and HLE selftest dispatch |
 | `0x8efb3fa2` | `scePowerGetBatteryLifeTime` | power | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x8f2df740` | `sceKernelStopUnloadSelfModuleWithStatus` | kernel_module | `synthetic` | HLE selftest dispatch |
@@ -531,8 +571,10 @@ a title that translates none has generated code unchanged.
 | `0x941b3877` | `sceNetAdhocDiscoverInitStart` | network | `synthetic` | HLE selftest dispatch |
 | `0x94416130` | `sceKernelGetThreadmanIdList` | kernel_thread | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x944ddbc6` | `sceNetAdhocDiscoverGetStatus` | network | `synthetic` | HLE selftest dispatch |
+| `0x94523e09` | `sceNetResolverDelete` | network | `synthetic` | HLE selftest dispatch |
 | `0x946963f3` | `sceUtilityGameSharingGetStatus` | utility | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x94aa61ee` | `sceKernelGetThreadCurrentPriority` | kernel_thread | `ppsspp-derived` | handler comment names PPSSPP |
+| `0x957ecbe2` | `sceSslInit` | network | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
 | `0x95a84ee5` | `scePsmfPlayerStart` | mpeg | `synthetic` | HLE selftest dispatch |
 | `0x95fc253b` | `sceUtilityMsgDialogUpdate` | utility | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x95fd0c2d` | `sceAudioChangeChannelConfig` | audio | `synthetic` | HLE selftest dispatch |
@@ -543,11 +585,13 @@ a title that translates none has generated code unchanged.
 | `0x98c204c8` | `sceNetAdhocGameModeUpdateMaster` | network | `synthetic` | HLE selftest dispatch |
 | `0x9944f31f` | `sceKernelSuspendThread` | kernel_thread | `synthetic` | HLE selftest dispatch |
 | `0x99560abe` | `sceNetAdhocctlGetAddrByName` | network | `ppsspp-derived` | registry notes name PPSSPP |
+| `0x9988172d` | `sceHttpSetSendTimeOut` | network | `synthetic` | HLE selftest dispatch |
 | `0x99944089` | `__sceSasSetVoice` | audio | `synthetic` | HLE selftest dispatch |
 | `0x9a1c91d7` | `sceUtilityMsgDialogGetStatus` | utility | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x9ac2eeac` | `sceNetAdhocPtpFlush` | network | `ppsspp-derived` | sceNetAdhoc block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
 | `0x9ace131e` | `sceKernelSleepThread` | kernel_thread | `synthetic` | conformance cells and HLE selftest dispatch; unlinked hardware note |
 | `0x9ae849a7` | `sceAtracGetRemainFrame` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
+| `0x9b1f1f36` | `sceHttpCreateTemplate` | network | `ppsspp-derived` | registry notes name PPSSPP |
 | `0x9b71a274` | `scePsmfPlayerDelete` | mpeg | `synthetic` | HLE selftest dispatch |
 | `0x9b745542` | `sceNpDrmClearLicenseeKey` | npdrm | `synthetic` | HLE selftest dispatch |
 | `0x9badb3eb` | `scePowerGetBusClockFrequencyFloat` | power | `hardware-measured` | PSP oracle PSP-HLE-POWER-001, PSP-HLE-POWER-002 |
@@ -559,7 +603,9 @@ a title that translates none has generated code unchanged.
 | `0x9d9a5ba1` | `sceKernelGetBlockHeadAddr` | kernel_memory | `synthetic` | HLE selftest dispatch |
 | `0x9dcfb7ea` | `sceMpegChangeGetAuMode` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
 | `0x9df81198` | `sceNetAdhocPtpAccept` | network | `ppsspp-derived` | handler comment names PPSSPP; sceNetAdhoc block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
+| `0x9e5c5086` | `sceKernelUtilsMd5BlockInit` | kernel_utils | `synthetic` | HLE selftest dispatch |
 | `0x9ec3676a` | `__sceSasSetADSRmode` | audio | `synthetic` | HLE selftest dispatch; unlinked hardware note |
+| `0x9ed0ae87` | `sceRtcCompareTick` | rtc | `synthetic` | HLE selftest dispatch |
 | `0x9f9b46b9` | `sceKernelCreateNotifyCallback` | kernel_thread | `unverified` | no recorded evidence |
 | `0x9fa03cd3` | `sceKernelDeleteThread` | kernel_thread | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xa0229362` | `sceNetAdhocGameModeDeleteMaster` | network | `synthetic` | HLE selftest dispatch |
@@ -580,6 +626,7 @@ a title that translates none has generated code unchanged.
 | `0xa3d81169` | `scePsmfPlayerChangePlayMode` | mpeg | `ppsspp-derived` | handler comment names PPSSPP |
 | `0xa423a21b` | `sceNetAdhocDiscoverRequestSuspend` | network | `synthetic` | HLE selftest dispatch |
 | `0xa4fc06a4` | `sceGeSetCallback` | ge | `synthetic` | HLE selftest dispatch; unlinked hardware note |
+| `0xa5512e01` | `sceHttpDeleteRequest` | network | `synthetic` | HLE selftest dispatch |
 | `0xa554a158` | `sceAtracGetBitrate` | audio_codec | `ppsspp-derived` | handler comment names PPSSPP; sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
 | `0xa569e425` | `sceKernelVolatileMemUnlock` | kernel_memory | `synthetic` | HLE selftest dispatch |
 | `0xa5c055ce` | `sceNetAdhocctlCreateEnterGameMode` | network | `synthetic` | HLE selftest dispatch |
@@ -592,15 +639,18 @@ a title that translates none has generated code unchanged.
 | `0xa780cf7e` | `sceMpegMallocAvcEsBuf` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
 | `0xa834319d` | `sceFontOpen` | font | `synthetic` | HLE selftest dispatch |
 | `0xa85880d0` | `scePowerCheckWlanCoexistenceClock` | power | `unverified` | generic success handler; performs none of the API contract |
+| `0xa8aa591f` | `sceKernelCancelFpl` | kernel_memory | `synthetic` | HLE selftest dispatch |
 | `0xa8e8c846` | `sceKernelReferMbxStatus` | kernel_sync | `hardware-measured` | PSP oracle PSP-KERNEL-001 |
 | `0xa9c2cb9a` | `sceKernelReferMutexStatus` | kernel_sync | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xa9ed66b9` | `sceNetInetTerm` | network | `synthetic` | HLE selftest dispatch |
 | `0xaa73c935` | `sceKernelExitThread` | kernel_thread | `synthetic` | HLE selftest dispatch; unlinked hardware note |
-| `0xab1abe07` | `sceHttpInit` | network | `synthetic` | HLE selftest dispatch |
+| `0xaac09184` | `sceNetResolverStartAtoNAsync` | network | `synthetic` | HLE selftest dispatch |
+| `0xab1abe07` | `sceHttpInit` | network | `ppsspp-derived` | registry notes name PPSSPP |
 | `0xab49e76a` | `sceGeListEnQueue` | ge | `ppsspp-derived` | handler comment names PPSSPP |
 | `0xab96437f` | `sceIoSync` | io | `synthetic` | registry evidence `tests/native/hle_thread_selftest.c:test_io_async_and_path_imports` |
 | `0xabed3790` | `sceNetAdhocPdpSend` | network | `ppsspp-derived` | sceNetAdhoc block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
 | `0xace946e8` | `sceIoGetstat` | io | `ppsspp-derived` | handler comment names PPSSPP |
+| `0xad6844c6` | `sceNetThreadAbort` | network | `synthetic` | HLE selftest dispatch |
 | `0xad84d37f` | `__sceSasSetPitch` | audio | `synthetic` | HLE selftest dispatch |
 | `0xae6d2027` | `sceMp3GetMPEGVersion` | audio_codec | `ppsspp-derived` | handler comment names PPSSPP; sceMp3 block: derived-translated from PPSSPP at a pinned revision |
 | `0xaee7404d` | `sceUmdRegisterUMDCallBack` | umd | `ppsspp-derived` | registry notes name PPSSPP |
@@ -616,12 +666,14 @@ a title that translates none has generated code unchanged.
 | `0xb2a628c1` | `sceIoAssign` | io | `synthetic` | HLE selftest dispatch |
 | `0xb3a59970` | `sceKernelGetVTimerBase` | kernel_time | `hardware-measured` | PSP oracle PSP-HLE-VTIMER-002 |
 | `0xb3b5d042` | `sceAtracGetOutputChannel` | audio_codec | `ppsspp-derived` | handler comment names PPSSPP; sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
-| `0xb3edd0ec` | `sceNetApctlTerm` | network | `synthetic` | HLE selftest dispatch |
+| `0xb3edd0ec` | `sceNetApctlTerm` | network | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
 | `0xb3edd801` | `scePowerVolatileMemUnlock` | power | `synthetic` | HLE selftest dispatch |
+| `0xb3faf831` | `sceHttpsDisableOption` | network | `ppsspp-derived` | registry notes name PPSSPP |
 | `0xb435dec5` | `sceKernelDcacheWritebackInvalidateAll` | cache_dma | `synthetic` | HLE selftest dispatch |
 | `0xb4432bc8` | `scePowerGetBatteryChargingStatus` | power | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xb448ec0d` | `sceGeBreak` | ge | `hardware-measured` | PSP oracle PSP-GE-CONTROL-001 |
 | `0xb4f378fa` | `sceDisplayIsForeground` | display | `synthetic` | HLE selftest dispatch |
+| `0xb509b09e` | `sceHttpCreateRequestWithURL` | network | `synthetic` | HLE selftest dispatch |
 | `0xb55249d2` | `sceKernelIsCpuIntrEnable` | kernel_interrupt | `synthetic` | HLE selftest dispatch |
 | `0xb57e95d9` | `sceUtilityGamedataInstallGetStatus` | utility | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xb58e61b7` | `sceNetAdhocMatchingSetHelloOpt` | network | `ppsspp-derived` | sceNetAdhocMatching block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
@@ -629,17 +681,21 @@ a title that translates none has generated code unchanged.
 | `0xb5f6dc87` | `sceMpegRingbufferAvailableSize` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
 | `0xb6d61d02` | `sceKernelFreePartitionMemory` | kernel_memory | `synthetic` | HLE selftest dispatch |
 | `0xb736e9ff` | `sceKernelFreeVpl` | kernel_memory | `synthetic` | HLE selftest dispatch; unlinked hardware note |
+| `0xb75d5b0a` | `sceNetInetInetAddr` | network | `synthetic` | HLE selftest dispatch |
 | `0xb7660a23` | `__sceSasSetNoise` | audio | `synthetic` | HLE selftest dispatch |
 | `0xb77905ea` | `sceGeEdramSetAddrTranslation` | ge | `hardware-measured` | PSP oracle PSP-HLE-GE-EDRAM-001 |
+| `0xb7c18b77` | `sceKernelGetVTimerBaseWide` | kernel_time | `synthetic` | HLE selftest dispatch |
 | `0xb7d098c6` | `sceKernelCreateMutex` | kernel_sync | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xb7e1d8e7` | `sceAudioChangeChannelVolume` | audio | `ppsspp-derived` | handler comment names PPSSPP |
 | `0xb7f46618` | `sceKernelLoadModuleByID` | kernel_module | `unverified` | no recorded evidence |
 | `0xb8a740f4` | `sceIoChstat` | io | `synthetic` | registry evidence `tests/native/hle_thread_selftest.c:test_io_async_and_path_imports` |
+| `0xb8d24e78` | `sceKernelUtilsMd5BlockResult` | kernel_utils | `synthetic` | HLE selftest dispatch |
 | `0xb8d7b3fb` | `scePowerSetBusClockFrequency` | power | `synthetic` | HLE selftest dispatch |
 | `0xb9685118` | `sceNetAdhocGetPtpStat` | network | `ppsspp-derived` | sceNetAdhoc block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
 | `0xb9848a74` | `scePsmfPlayerGetAudioData` | mpeg | `unverified` | no recorded evidence |
 | `0xba4051d6` | `sceKernelCancelCallback` | kernel_thread | `synthetic` | HLE selftest dispatch |
 | `0xba6b92e2` | `sceKernelSysClock2USec` | kernel_time | `ppsspp-derived` | registry notes name PPSSPP |
+| `0xbb70706f` | `sceHttpSendRequest` | network | `synthetic` | HLE selftest dispatch |
 | `0xbb8e7fe6` | `sceFontOpenUserMemory` | font | `synthetic` | HLE selftest dispatch |
 | `0xbc6febc5` | `sceKernelReferSemaStatus` | kernel_sync | `synthetic` | HLE selftest dispatch |
 | `0xbc75d85b` | `sceFontGetFontList` | font | `synthetic` | HLE selftest dispatch |
@@ -671,9 +727,12 @@ a title that translates none has generated code unchanged.
 | `0xc58bcd9e` | `sceNetAdhocMatchingGetMembers` | network | `ppsspp-derived` | handler comment names PPSSPP; sceNetAdhocMatching block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
 | `0xc6183d47` | `sceUmdActivate` | umd | `ppsspp-derived` | registry notes name PPSSPP |
 | `0xc629af26` | `sceUtilityLoadAvModule` | utility | `synthetic` | HLE selftest dispatch |
+| `0xc663b3b9` | `sceRtcFormatRFC2822` | rtc | `ppsspp-derived` | registry notes name PPSSPP |
 | `0xc68d9437` | `sceKernelStartVTimer` | kernel_time | `hardware-measured` | PSP oracle PSP-HLE-VTIMER-001, PSP-HLE-VTIMER-002, PSP-HLE-VTIMER-003, PSP-HLE-TIMER-ORDER-001 |
 | `0xc69bebce` | `sceOpenPSIDGetOpenPSID` | system | `synthetic` | HLE selftest dispatch |
 | `0xc7c1fc57` | `sceNetAdhocGetPdpStat` | network | `ppsspp-derived` | sceNetAdhoc block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
+| `0xc7ef2559` | `sceHttpDisableKeepAlive` | network | `ppsspp-derived` | registry notes name PPSSPP |
+| `0xc8186a58` | `sceKernelUtilsMd5Digest` | kernel_utils | `synthetic` | HLE selftest dispatch |
 | `0xc8cd158c` | `sceKernelUSec2SysClockWide` | kernel_time | `synthetic` | HLE selftest dispatch |
 | `0xca04a2b9` | `sceKernelRegisterSubIntrHandler` | kernel_interrupt | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xca3ca3d2` | `sceAtracGetBufferInfoForReseting` | audio_codec | `ppsspp-derived` | handler comment names PPSSPP; sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
@@ -685,19 +744,23 @@ a title that translates none has generated code unchanged.
 | `0xcbe9f02a` | `sceUmdReplacePermit` | umd | `synthetic` | HLE selftest dispatch |
 | `0xcc393e48` | `sceNetGetMallocStat` | network | `unverified` | no recorded evidence |
 | `0xcd203292` | `sceKernelCancelEventFlag` | kernel_sync | `synthetic` | HLE selftest dispatch; unlinked hardware note |
+| `0xcdf8ecb9` | `sceHttpCreateConnectionWithURL` | network | `synthetic` | HLE selftest dispatch |
 | `0xceadeb47` | `sceKernelDelayThread` | kernel_thread | `synthetic` | conformance cells and HLE selftest dispatch; unlinked hardware note |
 | `0xceb870b1` | `sceMpegFreeAvcEsBuf` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
 | `0xcf3a2ca8` | `sceRtcTickAddWeeks` | rtc | `synthetic` | HLE selftest dispatch |
 | `0xcf561893` | `sceRtcGetWin32FileTime` | rtc | `synthetic` | HLE selftest dispatch |
 | `0xcf8e084d` | `sceNetAdhocctlExitGameMode` | network | `synthetic` | HLE selftest dispatch |
+| `0xcfb957c6` | `sceNetApctlConnect` | network | `synthetic` | HLE selftest dispatch |
 | `0xd021c0fb` | `sceMp3Decode` | audio_codec | `ppsspp-derived` | sceMp3 block: derived-translated from PPSSPP at a pinned revision |
+| `0xd0792666` | `sceNetInetInetNtop` | network | `synthetic` | HLE selftest dispatch |
 | `0xd0a56296` | `sceMp3CheckStreamDataNeeded` | audio_codec | `ppsspp-derived` | sceMp3 block: derived-translated from PPSSPP at a pinned revision |
 | `0xd0aeee87` | `sceKernelStopVTimer` | kernel_time | `hardware-measured` | PSP oracle PSP-HLE-VTIMER-001, PSP-HLE-VTIMER-002, PSP-HLE-VTIMER-003, PSP-HLE-TIMER-ORDER-001 |
 | `0xd13bde95` | `sceKernelCheckThreadStack` | kernel_thread | `synthetic` | HLE selftest dispatch |
-| `0xd1c8945e` | `sceHttpEnd` | network | `synthetic` | HLE selftest dispatch |
+| `0xd1c8945e` | `sceHttpEnd` | network | `ppsspp-derived` | registry notes name PPSSPP |
 | `0xd1e0a01e` | `__sceSasSetGrain` | audio | `ppsspp-derived` | handler comment names PPSSPP |
 | `0xd1f59fdb` | `sceAtracStartEntry` | audio_codec | `unverified` | no recorded evidence |
 | `0xd1ff982a` | `sceKernelStopModule` | kernel_module | `synthetic` | HLE selftest dispatch |
+| `0xd27961c9` | `sceNetEtherStrton` | network | `synthetic` | HLE selftest dispatch |
 | `0xd2d615ef` | `sceKernelCancelVTimerHandler` | kernel_time | `synthetic` | HLE selftest dispatch |
 | `0xd3075926` | `scePowerIsLowBattery` | power | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xd4475aa8` | `sceRegGetKeyInfo` | system | `synthetic` | HLE selftest dispatch |
@@ -722,10 +785,12 @@ a title that translates none has generated code unchanged.
 | `0xd979e9bf` | `sceKernelAllocateFpl` | kernel_memory | `synthetic` | conformance cells and HLE selftest dispatch; unlinked hardware note |
 | `0xd97f94d8` | `sceDmacTryMemcpy` | cache_dma | `hardware-measured` | PSP oracle PSP-DMAC-001 |
 | `0xda6b76a1` | `sceCtrlGetSamplingMode` | input | `synthetic` | HLE selftest dispatch |
+| `0xdb266ccf` | `sceHttpGetAllHeader` | network | `synthetic` | HLE selftest dispatch |
 | `0xdb738f35` | `sceKernelGetSystemTime` | kernel_time | `synthetic` | HLE selftest dispatch |
 | `0xdb83a952` | `sceKernelGetMemoryBlockAddr` | kernel_memory | `synthetic` | HLE selftest dispatch |
 | `0xdba273fa` | `sceVideocodecDecode` | videocodec | `synthetic` | registry evidence `tests/native/videocodec_selftest.c:test_decode` |
 | `0xdba6c4c4` | `sceDisplayGetFramePerSec` | display | `synthetic` | HLE selftest dispatch; unlinked hardware note |
+| `0xdbf74f1b` | `sceRtcTickAddMonths` | rtc | `synthetic` | HLE selftest dispatch |
 | `0xdc692ee3` | `sceKernelTryLockLwMutex` | kernel_sync | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xdc93cfef` | `sceGeGetCmd` | ge | `synthetic` | HLE selftest dispatch |
 | `0xdcc80c2f` | `sceFontGetCharInfo` | font | `synthetic` | HLE selftest dispatch |
@@ -750,10 +815,12 @@ a title that translates none has generated code unchanged.
 | `0xe26f226e` | `sceNetAdhocctlInit` | network | `synthetic` | HLE selftest dispatch |
 | `0xe2d56b2d` | `sceAudioOutputPanned` | audio | `synthetic` | HLE selftest dispatch |
 | `0xe2f91f9b` | `sceNetApctlInit` | network | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
+| `0xe30b8c19` | `sceNetInetInetPton` | network | `synthetic` | HLE selftest dispatch |
 | `0xe3eb004c` | `sceIoDread` | io | `synthetic` | HLE selftest dispatch |
 | `0xe3ee2c81` | `sceMp3LowLevelDecode` | audio_codec | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
 | `0xe47e40e4` | `sceGeEdramGetAddr` | ge | `hardware-measured` | PSP oracle PSP-HLE-GE-EDRAM-001, PSP-VRAM-MIRROR-001 |
 | `0xe49bfe92` | `sceUtilityUnloadModule` | utility | `ppsspp-derived` | registry notes name PPSSPP |
+| `0xe4d21302` | `sceHttpsInit` | network | `ppsspp-derived` | registry notes name PPSSPP |
 | `0xe51b4b7a` | `sceRtcTickAddDays` | rtc | `synthetic` | HLE selftest dispatch |
 | `0xe6605bca` | `sceRtcTickAddMinutes` | rtc | `synthetic` | HLE selftest dispatch |
 | `0xe7282cb6` | `sceKernelAllocateFplCB` | kernel_memory | `synthetic` | conformance cells and HLE selftest dispatch |
@@ -780,13 +847,16 @@ a title that translates none has generated code unchanged.
 | `0xeca32a99` | `sceAtracIsSecondBufferNeeded` | audio_codec | `ppsspp-derived` | handler comment names PPSSPP; sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
 | `0xed1410e0` | `sceKernelDeleteFpl` | kernel_memory | `hardware-measured` | PSP oracle PSP-HLE-KERNEL-STATUS-001 |
 | `0xedba5844` | `sceKernelDeleteCallback` | kernel_thread | `synthetic` | HLE selftest dispatch |
+| `0xedeeb999` | `sceHttpReadData` | network | `synthetic` | HLE selftest dispatch |
 | `0xee232411` | `sceFontSetAltCharacterCode` | font | `synthetic` | HLE selftest dispatch |
 | `0xeeda2e54` | `sceDisplayGetFrameBuf` | display | `hardware-measured` | PSP oracle PSP-VRAM-MIRROR-001 |
 | `0xef9e4c70` | `sceKernelDeleteEventFlag` | kernel_sync | `ppsspp-derived` | handler comment names PPSSPP |
 | `0xefc6f80f` | `sceUtilityGameSharingShutdownStart` | utility | `synthetic` | HLE selftest dispatch; unlinked hardware note |
+| `0xf006f264` | `sceRtcSetDosTime` | rtc | `synthetic` | HLE selftest dispatch |
 | `0xf0a26395` | `sceKernelGetModuleId` | kernel_module | `synthetic` | HLE selftest dispatch |
 | `0xf0b7da1c` | `sceKernelDeleteMsgPipe` | kernel_sync | `synthetic` | HLE selftest dispatch |
 | `0xf0eb1125` | `sceMpegAvcDecodeYCbCr` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
+| `0xf1657b22` | `sceHttpLoadSystemCookie` | network | `ppsspp-derived` | registry notes name PPSSPP |
 | `0xf16eaf4f` | `sceNetAdhocMatchingDelete` | network | `ppsspp-derived` | sceNetAdhocMatching block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
 | `0xf27a9c51` | `sceIoRemove` | io | `hardware-measured` | PSP oracle PSP-IO-001 |
 | `0xf2930c9c` | `sceMpegAvcDecodeStopYCbCr` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
@@ -811,10 +881,11 @@ a title that translates none has generated code unchanged.
 | `0xf8dcb679` | `sceMpegQueryAtracEsSize` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
 | `0xf8ef08a6` | `scePsmfPlayerGetCurrentStatus` | mpeg | `synthetic` | HLE selftest dispatch |
 | `0xf8f0752e` | `sceFontPixelToPointV` | font | `synthetic` | HLE selftest dispatch |
+| `0xf8fcd5ba` | `sceKernelUtilsSha1BlockInit` | kernel_utils | `synthetic` | HLE selftest dispatch |
 | `0xf919f628` | `sceKernelTotalFreeMemSize` | kernel_memory | `synthetic` | HLE selftest dispatch |
 | `0xf9275d98` | `sceKernelLoadModuleBufferUsbWlan` | kernel_module | `synthetic` | HLE selftest dispatch |
 | `0xf983b186` | `__sceSasRevVON` | audio | `synthetic` | HLE selftest dispatch |
-| `0xf9d8eb63` | `sceHttpsEnd` | network | `synthetic` | HLE selftest dispatch |
+| `0xf9d8eb63` | `sceHttpsEnd` | network | `ppsspp-derived` | registry notes name PPSSPP |
 | `0xfa324b4e` | `sceNetAdhocGameModeUpdateReplica` | network | `synthetic` | HLE selftest dispatch |
 | `0xfa835cde` | `sceKernelGetTlsAddr` | kernel_memory | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xfa8a5739` | `sceRegCloseRegistry` | system | `synthetic` | HLE selftest dispatch |
@@ -823,8 +894,10 @@ a title that translates none has generated code unchanged.
 | `0xfb6425c3` | `sceKernelSetVTimerTimeWide` | kernel_time | `synthetic` | HLE selftest dispatch |
 | `0xfb8e22ec` | `sceKernelEnableSubIntr` | kernel_interrupt | `synthetic` | HLE selftest dispatch |
 | `0xfbfa697d` | `sceKernelReceiveMsgPipeCB` | kernel_sync | `synthetic` | HLE selftest dispatch |
+| `0xfc114573` | `sceKernelGetCompiledSdkVersion` | kernel_memory | `synthetic` | HLE selftest dispatch |
 | `0xfc6fc07b` | `sceNetAdhocPtpConnect` | network | `ppsspp-derived` | sceNetAdhoc block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
 | `0xfccfad26` | `sceKernelCancelWakeupThread` | kernel_thread | `unverified` | no recorded evidence |
+| `0xfcf8c055` | `sceHttpDeleteTemplate` | network | `synthetic` | HLE selftest dispatch |
 | `0xfdb5bfe9` | `scePowerGetCpuClockFrequencyInt` | power | `hardware-measured` | PSP oracle PSP-SYSTEM-001, PSP-HLE-POWER-001 |
 | `0xfe246728` | `sceMpegGetAvcAu` | mpeg | `ppsspp-derived` | handler comment names PPSSPP; sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
 | `0xfe707fdf` | `sceKernelAllocMemoryBlock` | kernel_memory | `synthetic` | HLE selftest dispatch |

@@ -11384,12 +11384,8 @@ static void test_named_refusals(void) {
     static const uint8_t mac[6] = {0x01u, 0x23u, 0x45u, 0x67u, 0x89u, 0xabu};
     reset_fixture();
     sr_hle_init();
-    expect(refuse_call(0xf9d8eb63u) == REFUSE_NET_CODE,
-           "sceHttpsEnd refuses with the offline HTTP code 0x80010086, as sceHttpEnd does");
     expect(refuse_call(0x011f03c1u) == REFUSE_UNSUPPORTED_CODE,
            "sceRtcGetAccumulativeTime is a named refusal (0x80020002): not in the PSPSDK RTC header");
-    expect(refuse_call(0x191cdeffu) == REFUSE_NET_CODE,
-           "sceSslEnd refuses with the offline network code 0x80010086 (no SSL or network stack)");
     /* Ad hoc discovery has no peers to find offline: all six calls refuse with the code Stop
      * already used, instead of stopping the run at an unknown NID (#3402). */
     expect(refuse_call(0x941b3877u) == REFUSE_NET_CODE &&
@@ -12060,11 +12056,11 @@ static int resolver_test_start_inet_stack(void) {
 
 /* #2999: exercise local lifecycle, including the reference-derived initial cell without the
  * prior object operations in the PSP test. Parent and LoadExec reset cases verify runtime scope. */
-static void test_net_resolver_lifecycle_without_network(int stop_at_lookup) {
+static void test_net_resolver_lifecycle_without_network(int stop_at_socket) {
     enum {
         NID_NET_TERM = 0x281928a9u, NID_INET_TERM = 0xa9ed66b9u,
         NID_RESOLVER_INIT = 0xf3370e61u, NID_RESOLVER_TERM = 0x6138194au,
-        NID_RESOLVER_CREATE = 0x244172afu, NID_RESOLVER_LOOKUP = 0x224c5f44u,
+        NID_RESOLVER_CREATE = 0x244172afu, NID_RESOLVER_LOOKUP = 0x224c5f44u, NID_INET_SOCKET = 0x8b7b220fu,
         NID_UNLOAD_NET = 0x64d50c56u,
         NET_COMMON = 1u, NET_INET = 3u,
     };
@@ -12077,11 +12073,12 @@ static void test_net_resolver_lifecycle_without_network(int stop_at_lookup) {
     sr_hle_init();
     const int init_registered = sr_hle_test_is_registered(NID_RESOLVER_INIT);
     const int term_registered = sr_hle_test_is_registered(NID_RESOLVER_TERM);
-    const int lookup_registered = sr_hle_test_is_registered(NID_RESOLVER_LOOKUP);
+    const int socket_registered = sr_hle_test_is_registered(NID_INET_SOCKET);
     expect(init_registered, "Resolver lifecycle registers the Init NID");
     expect(term_registered, "Resolver lifecycle registers the Term NID");
-    expect(!sr_hle_test_is_registered(NID_RESOLVER_CREATE) && !lookup_registered,
-           "Resolver lifecycle leaves object creation and lookup unregistered");
+    expect(sr_hle_test_is_registered(NID_RESOLVER_CREATE) && sr_hle_test_is_registered(NID_RESOLVER_LOOKUP) &&
+               !socket_registered,
+           "Resolver lifecycle registers object creation and lookup, and leaves sockets unregistered (#4323)");
     if (!init_registered || !term_registered) return;
 
     s_fixture_loaded_end = 0x08a00000u;
@@ -12116,11 +12113,11 @@ static void test_net_resolver_lifecycle_without_network(int stop_at_lookup) {
     const int resolver_ready = net_call(NID_RESOLVER_INIT, 0, 0, 0, 0, 0) == 0u;
     expect(resolver_ready && sr_hle_test_net_inited() && sr_hle_test_net_pool_uid() == pool,
            "Resolver lifecycle: initial Init without prior object operations preserves the Net pool");
-    if (stop_at_lookup) {
-        /* Never exercise a lookup if a future change registers this import. */
-        if (inet_ready && resolver_ready && !lookup_registered && s_failures == initial_failures) {
+    if (stop_at_socket) {
+        /* Never exercise a socket if a future change registers this import. */
+        if (inet_ready && resolver_ready && !socket_registered && s_failures == initial_failures) {
             sr_sched_on = 1;
-            (void)net_call(NID_RESOLVER_LOOKUP, 0, 0, 0, 0, 0);
+            (void)net_call(NID_INET_SOCKET, 2u, 2u, 0, 0, 0);
         }
         return;
     }
@@ -12144,9 +12141,9 @@ static void test_net_resolver_lifecycle_without_network(int stop_at_lookup) {
                net_call(NID_RESOLVER_TERM, 0, 0, 0, 0, 0) == 0u &&
                sr_hle_test_net_pool_uid() == pool,
            "Resolver lifecycle: first and repeated Term return zero and leave core Net alive");
-    expect(net_call(NID_RESOLVER_INIT, 0, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
-               sr_hle_test_unmodelled_stops() == stops + 5u,
-           "Resolver lifecycle: the unmeasured re-init order stops by name");
+    expect(net_call(NID_RESOLVER_INIT, 0, 0, 0, 0, 0) == 0u && net_call(NID_RESOLVER_TERM, 0, 0, 0, 0, 0) == 0u &&
+               sr_hle_test_unmodelled_stops() == stops + 4u,
+           "Resolver lifecycle: Init after a Term starts the library again (PPSSPP-derived)");
     expect(net_call(NID_INET_TERM, 0, 0, 0, 0, 0) == 0u &&
                net_call(NID_NET_TERM, 0, 0, 0, 0, 0) == 0u &&
                net_call(NID_UNLOAD_NET, NET_INET, 0, 0, 0, 0) == 0u &&
@@ -12154,11 +12151,10 @@ static void test_net_resolver_lifecycle_without_network(int stop_at_lookup) {
            "Resolver lifecycle: normal Inet and core teardown follows Resolver Term");
     expect(resolver_test_start_inet_stack(), "Resolver lifecycle: the parent Inet stack can start again");
     expect(net_call(NID_RESOLVER_TERM, 0, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
-               sr_hle_test_unmodelled_stops() == stops + 6u,
+               sr_hle_test_unmodelled_stops() == stops + 5u,
            "Resolver lifecycle: repeat Term does not carry into the rebuilt Inet stack");
-    expect(net_call(NID_RESOLVER_INIT, 0, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
-               sr_hle_test_unmodelled_stops() == stops + 7u,
-           "Resolver lifecycle: re-init in a later Inet lifetime stops by name");
+    expect(net_call(NID_RESOLVER_INIT, 0, 0, 0, 0, 0) == 0u && sr_hle_test_unmodelled_stops() == stops + 5u,
+           "Resolver lifecycle: a second try to go online can Init in a later Inet lifetime (PPSSPP-derived)");
     sr_hle_loadexec_reset_guest_state();
     expect(resolver_test_start_inet_stack() &&
                net_call(NID_RESOLVER_INIT, 0, 0, 0, 0, 0) == 0u,
@@ -12205,7 +12201,7 @@ static void test_net_apctl_lifecycle_without_network(void) {
                            sr_hle_test_is_registered(NID_APCTL_ADD) &&
                            sr_hle_test_is_registered(NID_APCTL_DEL);
     expect(registered, "Apctl: Init, Term, AddHandler and DelHandler have production registrations");
-    expect(!sr_hle_test_is_registered(NID_APCTL_GET_INFO), "Apctl: GetInfo stays unregistered (#4323)");
+    expect(sr_hle_test_is_registered(NID_APCTL_GET_INFO), "Apctl: GetInfo has a production registration (#4323)");
     if (!registered) return;
 
     s_fixture_loaded_end = 0x08a00000u;
@@ -12245,8 +12241,9 @@ static void test_net_apctl_lifecycle_without_network(void) {
     expect(net_call(NID_APCTL_TERM, 0, 0, 0, 0, 0) == 0u, "Apctl: Term before first Init returns 0");
     const int get_state = sr_hle_test_is_registered(NID_APCTL_GET_STATE);
     sr_w32(STATE, 0x11223344u);
-    expect(get_state && net_call(NID_APCTL_GET_STATE, STATE, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
-               sr_r32(STATE) == 0x11223344u, "Apctl: GetState before Init stops without writing");
+    expect(get_state && net_call(NID_APCTL_GET_STATE, STATE, 0, 0, 0, 0) == 0x80410a0du &&
+               net_call(NID_APCTL_GET_STATE, 0, 0, 0, 0, 0) == 0x80410a0du && sr_r32(STATE) == 0x11223344u,
+           "Apctl: GetState before Init is 0x80410a0d without writing, as recorded");
     const uint32_t before_init = sr_hle_test_unmodelled_stops();
     memset(log, 0, sizeof(log));
     capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
@@ -12264,6 +12261,21 @@ static void test_net_apctl_lifecycle_without_network(void) {
     expect(get_state && net_call(NID_APCTL_GET_STATE, STATE, 0, 0, 0, 0) == 0u &&
                sr_r32(STATE) == 0u && sr_r32(STATE + 4u) == 0x55667788u,
            "Apctl: GetState returns 0 and writes disconnected state 0");
+    static const uint32_t info_codes[] = { 0u, 1u, 2u, 8u, 10u, 11u, 20u };
+    int info_ok = 1;
+    for (size_t i = 0; i < sizeof info_codes / sizeof info_codes[0]; i++)
+        if (net_call(NID_APCTL_GET_INFO, info_codes[i], STATE, 0, 0, 0) != 0x80410a05u) info_ok = 0;
+    expect(info_ok && sr_r32(STATE) == 0u, "Apctl: GetInfo is 0x80410a05 for every recorded code while disconnected");
+    expect(net_call(NID_APCTL_GET_STATE, 0, 0, 0, 0, 0) == 0x80410a03u, "Apctl: GetState with NULL is 0x80410a03");
+    expect(net_call(0xcfb957c6u, 10u, 0, 0, 0, 0) == 0x80110601u && net_call(0xcfb957c6u, 11u, 0, 0, 0, 0) == 0x80110601u &&
+               net_call(0xcfb957c6u, 100u, 0, 0, 0, 0) == 0x80110601u &&
+               net_call(0xcfb957c6u, 0xffffffffu, 0, 0, 0, 0) == 0x80110602u && net_call(0x24fe91a1u, 0, 0, 0, 0, 0) == 0u,
+           "Apctl: Connect to a profile that cannot exist and Disconnect answer as recorded");
+    const uint32_t connect_stops = sr_hle_test_unmodelled_stops();
+    expect(net_call(0xcfb957c6u, 0, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               net_call(0xcfb957c6u, 1u, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               sr_hle_test_unmodelled_stops() == connect_stops + 2u,
+           "Apctl: Connect to a profile the console may have stops by name");
     expect(get_state && net_call(NID_APCTL_GET_STATE, 0x13ffeu, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED,
            "Apctl: GetState stops for an output crossing the scratchpad end");
     const uint32_t active_stops = sr_hle_test_unmodelled_stops();
@@ -12295,12 +12307,13 @@ static void test_net_apctl_lifecycle_without_network(void) {
                net_call(NID_APCTL_DEL, 99u, 0, 0, 0, 0) == 0x80410a82u &&
                net_call(NID_APCTL_DEL, 2u, 0, 0, 0, 0) == 0x80410a82u,
            "Apctl: ids 100, -1, 99 and 2 return 0x80410a82");
-    expect(net_call(NID_APCTL_TERM, 0, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
-               sr_hle_test_unmodelled_stops() == after_repeat + 1u,
-           "Apctl: Term with handlers still added stops by name");
-    expect(net_call(NID_APCTL_DEL, 1u, 0, 0, 0, 0) == 0u &&
+    expect(net_call(NID_APCTL_TERM, 0, 0, 0, 0, 0) == 0u && net_call(NID_APCTL_INIT, 0x1600u, 0x30u, 0, 0, 0) == 0u &&
+               net_call(NID_APCTL_DEL, 0, 0, 0, 0, 0) == 0x80410a09u && net_call(NID_APCTL_DEL, 1u, 0, 0, 0, 0) == 0x80410a09u &&
+               sr_hle_test_unmodelled_stops() == after_repeat,
+           "Apctl: Term with handlers still added drops them (PPSSPP-derived)");
+    expect(net_call(NID_APCTL_ADD, HANDLER_C, 0, 0, 0, 0) == 0u &&
                net_call(NID_APCTL_ADD, 0, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
-               sr_hle_test_unmodelled_stops() == after_repeat + 2u && net_call(NID_APCTL_DEL, 0, 0, 0, 0, 0) == 0u,
+               sr_hle_test_unmodelled_stops() == after_repeat + 1u && net_call(NID_APCTL_DEL, 0, 0, 0, 0, 0) == 0u,
            "Apctl: a NULL handler with a free id stops by name");
 
     /* net/adhoc/apctlinit: Term, Term again, Init after Term, then the game's teardown. */
@@ -12335,12 +12348,16 @@ static void test_net_apctl_lifecycle_without_network(void) {
                net_call(NID_UNLOAD_NET, NET_COMMON, 0, 0, 0, 0) == 0u,
            "Apctl: the resolver, Inet and core Net tear down after Apctl Term");
     expect(net_call(NID_APCTL_TERM, 0, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
-               sr_hle_test_unmodelled_stops() == after_repeat + 3u,
+               sr_hle_test_unmodelled_stops() == after_repeat + 2u,
            "Apctl: Term after Inet is gone stops by name");
-    expect(resolver_test_start_inet_stack() &&
-               net_call(NID_APCTL_INIT, 0x1000u, 0x20u, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
-               sr_hle_test_unmodelled_stops() == after_repeat + 4u,
-           "Apctl: Init in a later Inet lifetime stops by name (#4323)");
+    /* A second try to go online in the same run (#4323): the libraries start, answer and end again. */
+    expect(resolver_test_start_inet_stack() && net_call(NID_RESOLVER_INIT, 0, 0, 0, 0, 0) == 0u &&
+               net_call(NID_APCTL_INIT, 0x1000u, 0x20u, 0, 0, 0) == 0u &&
+               net_call(NID_APCTL_GET_INFO, 8u, STATE, 0, 0, 0) == 0x80410a05u &&
+               net_call(NID_APCTL_TERM, 0, 0, 0, 0, 0) == 0u && net_call(NID_RESOLVER_TERM, 0, 0, 0, 0, 0) == 0u &&
+               net_call(NID_INET_TERM, 0, 0, 0, 0, 0) == 0u && net_call(NID_NET_TERM, 0, 0, 0, 0, 0) == 0u &&
+               sr_hle_test_unmodelled_stops() == after_repeat + 2u,
+           "Apctl: a second infrastructure attempt in one run starts and ends like the first");
     sr_hle_loadexec_reset_guest_state();
     expect(resolver_test_start_inet_stack() && net_call(NID_APCTL_INIT, 0x1000u, 0x20u, 0, 0, 0) == 0u &&
                net_call(NID_APCTL_ADD, HANDLER_B, 0, 0, 0, 0) == 0u,
@@ -12362,6 +12379,308 @@ static void test_net_apctl_lifecycle_without_network(void) {
     expect(net_call(NID_APCTL_DEL, 1u, 0, 0, 0, 0) == 0x80410a09u &&
                net_call(NID_APCTL_ADD, HANDLER_C, 0, 0, 0, 0) == 1u,
            "Apctl: rejecting an unmapped handler leaves id 1 available");
+    sr_hle_loadexec_reset_guest_state();
+    s_fixture_loaded_end = loaded_end;
+    sr_hle_test_partition_reset();
+}
+
+/* #4323: the resolver's objects and the sceNet and sceNetInet utilities with no access point, against
+ * PSPAutotests tests/net/inet/offline.expected, tests/net/inet/addr.expected and
+ * tests/net/primary/ether.expected (49ed32cd, recorded on a PSP). Each was an import with no handler. */
+static void test_net_offline_utilities(void) {
+    enum {
+        NID_CREATE = 0x244172afu, NID_DELETE = 0x94523e09u, NID_NTOA = 0x224c5f44u, NID_ATON = 0x629e2fb7u,
+        NID_NTOA_ASYNC = 0x14c17ef9u, NID_ATON_ASYNC = 0xaac09184u, NID_POLL = 0x4ee99358u, NID_WAIT = 0x12748eb9u,
+        NID_STOP = 0x808f6063u, NID_RESOLVER_INIT = 0xf3370e61u, NID_RESOLVER_TERM = 0x6138194au,
+        NID_ABORT = 0xad6844c6u, NID_FREE_INFO = 0x50647530u, NID_STRTON = 0xd27961c9u,
+        NID_INET_ADDR = 0xb75d5b0au, NID_INET_ATON = 0x1bdf5d13u, NID_INET_PTON = 0xe30b8c19u, NID_INET_NTOP = 0xd0792666u,
+        RID = 0x08944000u, BUF = 0x08944040u, TEXT = 0x08944100u, OUT = 0x08944180u, EMPTY = 0x089441f0u,
+        FAILED = 0x80410402u, NO_ID = 0x80410408u, NULL_PTR = 0x80410403u,
+    };
+    extern void sr_hle_test_partition_reset(void);
+    const uint32_t loaded_end = s_fixture_loaded_end;
+    reset_fixture();
+    s_fixture_loaded_end = 0x08a00000u;
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    sr_hle_loadexec_reset_guest_state();
+    TCB *thread = fixture_thread(0x33c1u, TH_RUNNING, 32), *ended = fixture_thread(0x33c2u, TH_DORMANT, 32);
+    s_cur = (int)(thread - s_tcb);
+    uint32_t stops = sr_hle_test_unmodelled_stops();
+    expect(net_call(NID_CREATE, RID, BUF, 128u, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               net_call(NID_ABORT, thread->uid, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               sr_hle_test_unmodelled_stops() == stops + 2u,
+           "Net utilities: without core Net the resolver and ThreadAbort stop by name");
+    expect(resolver_test_start_inet_stack(), "Net utilities: the offline Net and Inet start");
+    stops = sr_hle_test_unmodelled_stops();
+    fd_guest_copy(TEXT, "www.ppsspp.org", 15u);
+    sr_w32(EMPTY, 0u);
+
+    /* offline.expected "Resolver" */
+    sr_w32(RID, 0xffffffffu);
+    expect(net_call(NID_CREATE, RID, BUF, 128u, 0, 0) == 0u && sr_r32(RID) < 0x80000000u, "Resolver: Create before Init is 0");
+    uint32_t rid = sr_r32(RID);
+    expect(net_call(NID_NTOA, rid, TEXT, OUT, 1u, 1u) == FAILED && net_call(NID_STOP, rid, 0, 0, 0, 0) == 0x8041040au &&
+               net_call(NID_DELETE, rid, 0, 0, 0, 0) == 0u && net_call(NID_RESOLVER_INIT, 0, 0, 0, 0, 0) == 0u,
+           "Resolver: a lookup, Stop and Delete before Init answer as recorded");
+    expect(net_call(NID_CREATE, 0, BUF, 128u, 0, 0) == NULL_PTR && net_call(NID_CREATE, RID, 0, 0, 0, 0) == NULL_PTR &&
+               net_call(NID_CREATE, RID, BUF, 0, 0, 0) == 0x80410404u,
+           "Resolver: Create refuses a NULL id pointer, a NULL buffer and a buffer of 0 bytes");
+    int twenty = 1;
+    for (int i = 0; i < 20; i++) if (net_call(NID_CREATE, RID, BUF, 1u, 0, 0) != 0u) twenty = 0;
+    for (uint32_t i = 1u; i <= 20u; i++) if (net_call(NID_DELETE, i, 0, 0, 0, 0) != 0u) twenty = 0;
+    expect(twenty && net_call(NID_DELETE, 100u, 0, 0, 0, 0) == NO_ID, "Resolver: twenty at once, and a bad id is refused");
+    (void)net_call(NID_CREATE, RID, BUF, 128u, 0, 0);
+    rid = sr_r32(RID);
+    sr_w32(OUT, 0xccccccccu);
+    char log[2048] = {0};
+    FILE *capture;
+    int saved_fd;
+    const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    const uint32_t lookup = net_call(NID_NTOA, rid, TEXT, OUT, 0, 0);
+    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof log);
+    expect(lookup == FAILED && sr_r32(OUT) == 0xccccccccu && capturing && strstr(log, "sceNetResolverStartNtoA: no network") != NULL,
+           "Resolver: a lookup fails with 0x80410402, writes nothing and is logged");
+    expect(net_call(NID_NTOA, rid, EMPTY, OUT, 1u, 1u) == 0x80410418u && net_call(NID_NTOA, rid, 0, OUT, 1u, 1u) == NULL_PTR &&
+               net_call(NID_NTOA, rid, TEXT, 0, 1u, 1u) == NULL_PTR && net_call(NID_NTOA, 100u, TEXT, OUT, 1u, 1u) == NO_ID &&
+               net_call(NID_ATON, rid, TEXT, OUT, 0, 1u) == FAILED,
+           "Resolver: the empty and NULL names, a bad id and AtoN answer as recorded");
+    sr_w32(OUT, 0x1234u);
+    expect(net_call(NID_NTOA_ASYNC, rid, TEXT, RID, 1u, 1u) == 0u && net_call(NID_NTOA_ASYNC, rid, TEXT, RID, 1u, 1u) == 0x80410409u &&
+               net_call(NID_POLL, rid, OUT, 0, 0, 0) == FAILED && net_call(NID_WAIT, rid, OUT, 0, 0, 0) == 0x8041041au &&
+               net_call(NID_POLL, rid, OUT, 0, 0, 0) == 0x8041041au && net_call(NID_ATON_ASYNC, rid, TEXT, BUF, 64u, 1u) == 0u &&
+               net_call(NID_WAIT, rid, OUT, 0, 0, 0) == FAILED && sr_r32(OUT) == 0x1234u,
+           "Resolver: an asynchronous lookup is collected once and leaves the status word alone");
+    expect(net_call(NID_POLL, 100u, OUT, 0, 0, 0) == NO_ID && net_call(NID_POLL, rid, 0, 0, 0, 0) == 0x80410419u &&
+               net_call(NID_STOP, rid, 0, 0, 0, 0) == 0x8041040au && net_call(NID_STOP, 100u, 0, 0, 0, 0) == NO_ID &&
+               net_call(NID_DELETE, rid, 0, 0, 0, 0) == 0u && net_call(NID_DELETE, rid, 0, 0, 0, 0) == NO_ID,
+           "Resolver: Poll, Stop and Delete errors are the recorded ones");
+    expect(net_call(NID_RESOLVER_TERM, 0, 0, 0, 0, 0) == 0u && net_call(NID_CREATE, RID, BUF, 128u, 0, 0) == 0u,
+           "Resolver: Create after Term is 0");
+
+    /* offline.expected "ThreadAbort / FreeThreadinfo" */
+    expect(net_call(NID_ABORT, thread->uid, 0, 0, 0, 0) == 0u && net_call(NID_ABORT, 0, 0, 0, 0, 0) == 0x80410104u &&
+               net_call(NID_ABORT, 0x1234u, 0, 0, 0, 0) == 0x80410104u && net_call(NID_FREE_INFO, thread->uid, 0, 0, 0, 0) == 0u &&
+               net_call(NID_FREE_INFO, ended->uid, 0, 0, 0, 0) == 0u && net_call(NID_FREE_INFO, 0, 0, 0, 0, 0) == 0x80410104u &&
+               net_call(NID_FREE_INFO, 0x1234u, 0, 0, 0, 0) == 0x80410104u,
+           "Net utilities: ThreadAbort and FreeThreadinfo answer as recorded");
+
+    /* ether.expected and offline.expected "Ether strings" */
+    static const char *const macs[] = { "AB:CD:12:34:65:43", "ab:cd:12:34:65:43", "AB:CD:12:34:65:43:99", "AB CD 12 34 65 43",
+                                        "ABZCDZ12Z34Z65Z43", "AB-CD-12-34-65-43" };
+    static const uint8_t mac[6] = { 0xabu, 0xcdu, 0x12u, 0x34u, 0x65u, 0x43u };
+    for (size_t i = 0; i < sizeof macs / sizeof macs[0]; i++) {
+        fd_guest_copy(TEXT, macs[i], (uint32_t)strlen(macs[i]) + 1u);
+        memset(SR_HOST(OUT), 0xee, 8u);
+        expect(net_call(NID_STRTON, TEXT, OUT, 0, 0, 0) == 0x43u && memcmp(SR_HOST(OUT), mac, 6u) == 0 && MEM_R8(OUT + 6u) == 0xeeu,
+               macs[i]);
+    }
+    expect(net_call(NID_STRTON, 0, OUT, 0, 0, 0) == 0u, "sceNetEtherStrton with a NULL name returns 0");
+
+    /* addr.expected */
+    static const struct { const char *text; uint32_t addr; int aton, pton; } addrs[] = {
+        { "127.0.0.1", 0x0100007fu, 1, 1 }, { "0.0.0.0", 0u, 1, 1 }, { "255.255.255.255", 0xffffffffu, 1, 1 },
+        { "192.168.1.20", 0x1401a8c0u, 1, 1 }, { "1.2.3", 0x03000201u, 1, 0 }, { "1.2", 0x02000001u, 1, 0 },
+        { "16909060", 0x04030201u, 1, 0 }, { "0x7f.1", 0x0100007fu, 1, 0 }, { "0x7f000001", 0x0100007fu, 1, 0 },
+        { "010.0.0.1", 0x01000008u, 1, 0 }, { "256.0.0.1", 0xffffffffu, 0, 0 }, { "1.2.3.4.5", 0xffffffffu, 0, 0 },
+        { "1.2.3.4 ", 0x04030201u, 1, 1 }, { " 1.2.3.4", 0xffffffffu, 0, 0 }, { "1.2.3.", 0xffffffffu, 0, 0 },
+        { "", 0xffffffffu, 0, 0 }, { "abc", 0xffffffffu, 0, 0 }, { "1..2.3", 0xffffffffu, 0, 0 },
+    };
+    for (size_t i = 0; i < sizeof addrs / sizeof addrs[0]; i++) {
+        char what[96];
+        fd_guest_copy(TEXT, addrs[i].text, (uint32_t)strlen(addrs[i].text) + 1u);
+        sr_w32(OUT, 0xccccccccu); sr_w32(OUT + 4u, 0xccccccccu);
+        const uint32_t addr = net_call(NID_INET_ADDR, TEXT, 0, 0, 0, 0);
+        const uint32_t aton = net_call(NID_INET_ATON, TEXT, OUT, 0, 0, 0), pton = net_call(NID_INET_PTON, 2u, TEXT, OUT + 4u, 0, 0);
+        snprintf(what, sizeof what, "addr.expected: '%s' through InetAddr, InetAton and InetPton", addrs[i].text);
+        expect(addr == addrs[i].addr && aton == (uint32_t)addrs[i].aton && pton == (uint32_t)addrs[i].pton &&
+                   sr_r32(OUT) == (aton ? addrs[i].addr : 0xccccccccu) && sr_r32(OUT + 4u) == (pton ? addrs[i].addr : 0xccccccccu),
+               what);
+    }
+    sr_w32(TEXT, 0xffffffffu);
+    expect(net_call(NID_INET_NTOP, 2u, TEXT, OUT, 16u, 0) == OUT && strcmp((const char *)SR_HOST(OUT), "255.255.255.255") == 0,
+           "sceNetInetInetNtop writes 255.255.255.255 into 16 bytes and returns the buffer");
+    expect(sr_hle_test_unmodelled_stops() == stops, "Net utilities: no recorded call stops the run");
+
+    fd_guest_copy(TEXT, "1:2:3:4:5:6", 12u);
+    (void)net_call(NID_STRTON, TEXT, OUT, 0, 0, 0);
+    fd_guest_copy(TEXT, "4294967296", 11u);
+    (void)net_call(NID_INET_ADDR, TEXT, 0, 0, 0, 0);
+    (void)net_call(NID_INET_PTON, 23u, TEXT, OUT, 0, 0);
+    (void)net_call(NID_INET_NTOP, 2u, TEXT, OUT, 8u, 0);
+    (void)net_call(NID_ATON, sr_r32(RID), 0, OUT, 16u, 1u);
+    expect(sr_hle_test_unmodelled_stops() == stops + 5u, "Net utilities: what no recording covers stops by name");
+    sr_hle_loadexec_reset_guest_state();
+    expect(resolver_test_start_inet_stack() && net_call(NID_DELETE, sr_r32(RID), 0, 0, 0, 0) == NO_ID,
+           "Resolver: a new program starts with no resolver");
+    sr_hle_loadexec_reset_guest_state();
+    s_fixture_loaded_end = loaded_end;
+    sr_hle_test_partition_reset();
+}
+
+/* #5679: sceHttp, sceHttps and sceSsl with no access point. The rows are PSPAutotests
+ * tests/net/http/ids.expected and http.expected (49ed32cd, recorded on a PSP); the set-up calls around a
+ * secure connection are PPSSPP-derived and say so. Before this, sceHttpInit answered 0x80010086 and
+ * LittleBigPlanet's online start ended at sceSslInit, which had no handler. */
+enum {
+    NID_HTTP_INIT = 0xab1abe07u, NID_HTTP_END = 0xd1c8945eu, NID_HTTP_TMPL = 0x9b1f1f36u,
+    NID_HTTP_DEL_TMPL = 0xfcf8c055u, NID_HTTP_CONN = 0x8eefd953u, NID_HTTP_CONN_URL = 0xcdf8ecb9u,
+    NID_HTTP_DEL_CONN = 0x5152773bu, NID_HTTP_REQ = 0x47347b50u, NID_HTTP_REQ_URL = 0xb509b09eu,
+    NID_HTTP_DEL_REQ = 0xa5512e01u, NID_HTTP_ADD_HEADER = 0x3eaba285u, NID_HTTP_DEL_HEADER = 0x15540184u,
+    NID_HTTP_SEND = 0xbb70706fu, NID_HTTP_LENGTH = 0x0282a3bdu,
+    HTTP_NAME = 0x08943000u, HTTP_HOST = 0x08943040u, HTTP_SCHEME = 0x08943080u, HTTP_PATH = 0x089430c0u,
+    HTTP_URL = 0x08943100u, HTTP_NUMBER = 0x08943180u, HTTP_OUT = 0x089431c0u, HTTP_BAD_ID = 0x80431100u,
+};
+static uint32_t http_test_connection(uint32_t tmpl) { return net_call(NID_HTTP_CONN, tmpl, HTTP_HOST, HTTP_SCHEME, 80u, 0); }
+static uint32_t http_test_request(uint32_t conn) { return net_call(NID_HTTP_REQ, conn, 0, HTTP_PATH, 0, 0); }
+
+/* ids.c testCalls: the fourteen results for one id, in the test's order. */
+static void http_test_calls(const char *title, uint32_t id, const uint32_t want[14]) {
+    static const struct { uint32_t nid, a1, a2; } calls[12] = {
+        { 0x47940436u, 1000000u, 0u }, { 0x03d9526fu, 2u, 0u }, { 0x8acd1f73u, 1000000u, 0u },
+        { 0x9988172du, 1000000u, 0u }, { 0x1f0fc3e3u, 1000000u, 0u }, { NID_HTTP_ADD_HEADER, HTTP_NAME, HTTP_SCHEME },
+        { NID_HTTP_DEL_HEADER, HTTP_NAME, 0u }, { NID_HTTP_DEL_HEADER, HTTP_NAME, 0u }, { 0x4cc7d78fu, HTTP_OUT, 0u },
+        { NID_HTTP_LENGTH, HTTP_OUT, 0u }, { 0xdb266ccfu, HTTP_OUT, HTTP_OUT + 4u }, { 0xedeeb999u, HTTP_OUT, 16u },
+    };
+    char what[96];
+    for (size_t i = 0; i < 12u; i++) {
+        snprintf(what, sizeof what, "Http: %s, call %u returns the recorded 0x%08x", title, (unsigned)i, (unsigned)want[i]);
+        expect(net_call(calls[i].nid, id, calls[i].a1, calls[i].a2, 0, 0) == want[i], what);
+    }
+    const uint32_t conn = http_test_connection(id), req = http_test_request(id);
+    snprintf(what, sizeof what, "Http: %s creates only what it can hold", title);
+    expect(conn == want[12] && req == want[13], what);
+    if (conn < 0x80000000u) (void)net_call(NID_HTTP_DEL_CONN, conn, 0, 0, 0, 0);
+    if (req < 0x80000000u) (void)net_call(NID_HTTP_DEL_REQ, req, 0, 0, 0, 0);
+}
+
+static void test_http_without_network(void) {
+    enum {
+        BAD = HTTP_BAD_ID, NONE = 0x80431025u, UNSENT = 0x80431065u,
+        NID_SSL_INIT = 0x957ecbe2u, NID_SSL_END = 0x191cdeffu, NID_HTTPS_INIT = 0xe4d21302u, NID_HTTPS_END = 0xf9d8eb63u,
+        NID_HTTPS_CERT = 0x87797bddu, NID_HTTPS_OPTION = 0xb3faf831u, NID_HTTP_COOKIES = 0xf1657b22u,
+    };
+    extern void sr_hle_test_partition_reset(void);
+    const uint32_t loaded_end = s_fixture_loaded_end;
+    reset_fixture();
+    s_fixture_loaded_end = 0x08a00000u;
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    sr_hle_loadexec_reset_guest_state();
+    fd_guest_copy(HTTP_NAME, "X-Test", 7u);
+    fd_guest_copy(HTTP_HOST, "localhost", 10u);
+    fd_guest_copy(HTTP_SCHEME, "http", 5u);
+    fd_guest_copy(HTTP_PATH, "/test.txt", 10u);
+    fd_guest_copy(HTTP_URL, "http://www.ppsspp.org", 22u);
+    fd_guest_copy(HTTP_NUMBER, "http://10.1.2.3/", 17u);
+    uint32_t stops = sr_hle_test_unmodelled_stops();
+    expect(net_call(NID_HTTP_INIT, 0x40000u, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               net_call(NID_HTTP_TMPL, HTTP_NAME, 1u, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               sr_hle_test_unmodelled_stops() == stops + 2u,
+           "Http: Init before sceNetInit and a call before Init stop by name");
+
+    /* LittleBigPlanet's order (#5679), twice: every call succeeds, and End lets the next start succeed. */
+    expect(resolver_test_start_inet_stack(), "Http: the offline Net and Inet start");
+    stops = sr_hle_test_unmodelled_stops();
+    for (int attempt = 0; attempt < 2; attempt++) {
+        static char log[4096];
+        FILE *capture;
+        int saved_fd;
+        const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+        const int started = net_call(NID_SSL_INIT, 0x28000u, 0, 0, 0, 0) == 0u && net_call(NID_HTTP_INIT, 0x40000u, 0, 0, 0, 0) == 0u &&
+                            net_call(NID_HTTPS_INIT, 0, 0, 0, 0, 0) == 0u && net_call(NID_HTTPS_CERT, 0, 0, 0, 0, 0) == 0u &&
+                            net_call(NID_HTTPS_OPTION, 1u, 0, 0, 0, 0) == 0u && net_call(NID_HTTP_COOKIES, 0, 0, 0, 0, 0) == 0u;
+        const int again = net_call(NID_SSL_INIT, 0x28000u, 0, 0, 0, 0) == 0x80435020u &&
+                          net_call(NID_HTTP_INIT, 0x40000u, 0, 0, 0, 0) == 0x80431020u;
+        const int ended = net_call(NID_HTTPS_END, 0, 0, 0, 0, 0) == 0u && net_call(NID_HTTP_END, 0, 0, 0, 0, 0) == 0u &&
+                          net_call(NID_SSL_END, 0, 0, 0, 0, 0) == 0u;
+        log[0] = '\0';
+        if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof log);
+        expect(started && again && ended, "Http: SSL, HTTP and HTTPS start, refuse a second start and end");
+        expect(attempt || (capturing && strstr(log, "PPSSPP-derived, not PSP-measured: sceSslInit") != NULL &&
+                           strstr(log, "PPSSPP-derived, not PSP-measured: sceHttpsInit") != NULL),
+               "Http: the calls no PSP recording covers say so once");
+    }
+    expect(net_call(NID_SSL_END, 0, 0, 0, 0, 0) == 0x80435001u && net_call(NID_SSL_INIT, 0, 0, 0, 0, 0) == 0x804351feu,
+           "Http: sceSslEnd without Init and sceSslInit with size 0 return PPSSPP's errors");
+
+    /* ids.expected */
+    expect(net_call(NID_HTTP_INIT, 0x40000u, 0, 0, 0, 0) == 0u, "Http: sceHttpInit returns 0");
+    uint32_t t[4], c[4], q[4];
+    for (uint32_t i = 0; i < 4u; i++) t[i] = net_call(NID_HTTP_TMPL, HTTP_NAME, 1u, 0, 0, 0);
+    expect(t[0] == 1u && t[1] == 2u && t[2] == 3u && t[3] == 4u, "Http: templates are 1 to 4");
+    expect(net_call(NID_HTTP_DEL_TMPL, t[1], 0, 0, 0, 0) == 0u && net_call(NID_HTTP_DEL_TMPL, t[1], 0, 0, 0, 0) == BAD &&
+               net_call(NID_HTTP_DEL_TMPL, t[3], 0, 0, 0, 0) == 0u &&
+               net_call(NID_HTTP_TMPL, HTTP_NAME, 1u, 0, 0, 0) == 2u && net_call(NID_HTTP_TMPL, HTTP_NAME, 1u, 0, 0, 0) == 4u &&
+               net_call(NID_HTTP_TMPL, HTTP_NAME, 1u, 0, 0, 0) == 5u,
+           "Http: a deleted template is invalid, and the lowest free number comes next");
+    for (uint32_t id = 2u; id <= 5u; id++) if (id != 3u) (void)net_call(NID_HTTP_DEL_TMPL, id, 0, 0, 0, 0);
+    for (uint32_t i = 0; i < 4u; i++) c[i] = http_test_connection(t[i < 2u ? 0u : 2u]);
+    expect(c[0] == 0x01000001u && c[3] == 0x01000004u && net_call(NID_HTTP_DEL_CONN, c[1], 0, 0, 0, 0) == 0u &&
+               net_call(NID_HTTP_DEL_CONN, c[3], 0, 0, 0, 0) == 0u,
+           "Http: connections are 0x01000001 to 0x01000004");
+    const uint32_t cu = net_call(NID_HTTP_CONN_URL, t[0], HTTP_URL, 0, 0, 0);
+    expect(cu == 0x01000002u, "Http: a connection from a URL takes the lowest free number");
+    for (uint32_t i = 0; i < 4u; i++) q[i] = http_test_request(c[i < 2u ? 0u : 2u]);
+    expect(q[0] == 0x02000001u && q[3] == 0x02000004u && net_call(NID_HTTP_DEL_REQ, q[1], 0, 0, 0, 0) == 0u &&
+               net_call(NID_HTTP_DEL_REQ, q[3], 0, 0, 0, 0) == 0u,
+           "Http: requests are 0x02000001 to 0x02000004");
+    const uint32_t qu = net_call(NID_HTTP_REQ_URL, cu, 0, HTTP_PATH, 0, 0);
+    expect(qu == 0x02000002u && net_call(NID_HTTP_REQ, c[0], 0xffffffffu, HTTP_PATH, 0, 0) == 0x02000004u &&
+               net_call(NID_HTTP_DEL_REQ, 0x02000004u, 0, 0, 0, 0) == 0u,
+           "Http: a request from a URL, and one with method -1, are created");
+
+    static const uint32_t want_template[14] = { 0, 0, 0, 0, 0, 0, 0, NONE, BAD, BAD, BAD, BAD, 0x01000004u, BAD };
+    static const uint32_t want_connection[14] = { BAD, BAD, 0, 0, 0, 0, 0, NONE, BAD, BAD, BAD, BAD, BAD, 0x02000004u };
+    static const uint32_t want_request[14] = { BAD, BAD, BAD, BAD, BAD, 0, 0, NONE, UNSENT, UNSENT, UNSENT, UNSENT, BAD, BAD };
+    static const uint32_t want_bad[14] = { BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD };
+    http_test_calls("a template", t[0], want_template);
+    http_test_calls("a connection", c[0], want_connection);
+    http_test_calls("a request", q[0], want_request);
+    static const uint32_t bad_ids[] = { 0u, 0xffffffffu, 0x10u, 0x01000010u, 0x02000010u, 0x03000001u, 0x80000001u };
+    for (size_t i = 0; i < sizeof bad_ids / sizeof bad_ids[0]; i++) http_test_calls("an id never given", bad_ids[i], want_bad);
+    expect(net_call(NID_HTTP_DEL_CONN, q[2], 0, 0, 0, 0) == BAD && net_call(NID_HTTP_DEL_TMPL, c[2], 0, 0, 0, 0) == BAD &&
+               net_call(NID_HTTP_DEL_REQ, t[2], 0, 0, 0, 0) == BAD,
+           "Http: a delete call refuses an id of another kind");
+    expect(net_call(NID_HTTP_DEL_CONN, c[2], 0, 0, 0, 0) == 0x80431067u && net_call(NID_HTTP_DEL_REQ, q[2], 0, 0, 0, 0) == 0u &&
+               net_call(NID_HTTP_DEL_CONN, c[2], 0, 0, 0, 0) == 0u,
+           "Http: a connection with a request is not deleted until the request is");
+    expect(net_call(NID_HTTP_DEL_TMPL, t[0], 0, 0, 0, 0) == 0u && http_test_request(c[0]) == 0x02000003u &&
+               net_call(NID_HTTP_DEL_REQ, 0x02000003u, 0, 0, 0, 0) == 0u,
+           "Http: a deleted template leaves its connection usable");
+    expect(sr_hle_test_unmodelled_stops() == stops, "Http: no recorded call stops the run");
+
+    /* http.expected: the send fails at the host lookup, and the request stays unsent. */
+    char log[1024] = {0};
+    FILE *capture;
+    int saved_fd;
+    const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    const uint32_t sent = net_call(NID_HTTP_SEND, qu, 0, 0, 0, 0);
+    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof log);
+    expect(sent == 0x80410402u && net_call(NID_HTTP_LENGTH, qu, HTTP_OUT, 0, 0, 0) == UNSENT,
+           "Http: a send with no network returns 0x80410402, and the length 0x80431065");
+    expect(capturing && strstr(log, "sceHttpSendRequest: no network") != NULL, "Http: the failed send is logged");
+    expect(net_call(NID_HTTP_SEND, 0x02000010u, 0, 0, 0, 0) == BAD, "Http: a send on an id never given is invalid");
+
+    const uint32_t t9 = net_call(NID_HTTP_TMPL, HTTP_NAME, 1u, 0, 0, 0);
+    const uint32_t numbered = net_call(NID_HTTP_REQ_URL, net_call(NID_HTTP_CONN_URL, t9, HTTP_NUMBER, 0, 0, 0), 0, HTTP_PATH, 0, 0);
+    expect(net_call(0x0dafa58fu, t9, 0, 0, 0, 0) == 0u && net_call(0x1a0ebb69u, c[0], 0, 0, 0, 0) == 0u,
+           "Http: EnableCookie on a template and DisableRedirect on a connection return 0");
+    stops = sr_hle_test_unmodelled_stops();
+    (void)net_call(NID_HTTP_SEND, numbered, 0, 0, 0, 0);
+    (void)net_call(0x0dafa58fu, numbered, 0, 0, 0, 0);
+    (void)net_call(NID_HTTP_CONN_URL, t9, HTTP_PATH, 0, 0, 0);
+    (void)net_call(NID_HTTP_CONN, t9, 0, HTTP_SCHEME, 80u, 0);
+    (void)net_call(NID_HTTP_REQ, c[0], 0, 0, 0, 0);
+    (void)net_call(NID_HTTP_ADD_HEADER, t9, 0, HTTP_SCHEME, 0, 0);
+    expect(sr_hle_test_unmodelled_stops() == stops + 6u, "Http: what no recording covers stops by name");
+    expect(net_call(NID_HTTP_END, 0, 0, 0, 0, 0) == 0u && net_call(NID_HTTP_INIT, 20000u, 0, 0, 0, 0) == 0u &&
+               net_call(NID_HTTP_TMPL, HTTP_NAME, 1u, 0, 0, 0) == 1u,
+           "Http: End drops every id, and the next Init counts from 1 again");
+    sr_hle_loadexec_reset_guest_state();
+    expect(resolver_test_start_inet_stack() && net_call(NID_HTTP_INIT, 20000u, 0, 0, 0, 0) == 0u &&
+               net_call(NID_SSL_INIT, 0x28000u, 0, 0, 0, 0) == 0u,
+           "Http: a new program starts with both libraries ended");
     sr_hle_loadexec_reset_guest_state();
     s_fixture_loaded_end = loaded_end;
     sr_hle_test_partition_reset();
@@ -12519,13 +12838,9 @@ static void test_unregistered_batch_refusals(void) {
          * test_display_set_hold_mode covers it. */
         {0x72189c48u, 0x80010086u, "sceImposeSetUMDPopup"},
         {0x8c943191u, 0x80010086u, "sceImposeGetBatteryIconStatus"},
-        {0x0282a3bdu, 0x80010086u, "sceHttpGetContentLength"},
-        {0x03d9526fu, 0x80010086u, "sceHttpSetResolveRetry"},
-        {0x1f0fc3e3u, 0x80010086u, "sceHttpSetRecvTimeOut"},
         {0x2255551eu, 0x80010086u, "sceHttpGetNetworkPspError"},
-        {0x3eaba285u, 0x80010086u, "sceHttpAddExtraHeader"},
-        {0xab1abe07u, 0x80010086u, "sceHttpInit"},
-        {0xd1c8945eu, 0x80010086u, "sceHttpEnd"},
+        /* The other sceHttp calls left this list when the offline library was modelled (#5679);
+         * test_http_without_network covers them. */
         /* sceAudiocodec's four calls left this list when hle_videocodec.c made them live
          * (#286); videocodec_selftest.c covers them. */
     };
@@ -27320,6 +27635,189 @@ static uint32_t rtca_check_valid(uint16_t y, uint16_t mo, uint16_t d, uint16_t h
                                  uint32_t us) {
     rtct_date(y, mo, d, h, mi, sec, us);
     return td24b_dispatch4(RTCA_NID_CHECK_VALID, RTCT_DATE, 0u, 0u, 0u);
+}
+
+/* sceRtcTickAddTicks against PSPAutotests tests/rtc/arithmetic.expected (49ed32cd, recorded on a PSP,
+ * checkRtcTickAddTicks), its three rows, then a carry out of the low word and a borrow through it. */
+static void test_rtc_tick_add_ticks_autotest(void) {
+    reset_fixture();
+    sr_hle_init();
+    enum { NID_ADD_TICKS = 0x44f45e05u };
+    expect(sr_hle_test_is_registered(NID_ADD_TICKS), "sceRtcTickAddTicks is registered (#3941)");
+    static const struct { uint64_t source, ticks, result; } rows[] = {
+        { 62135596800000445ull, (uint64_t)-62135596800000445ll, 0ull },
+        { 62135596800000445ull, 62135596800000445ull, 124271193600000890ull },
+        { 62135596800000445ull, 621355968000ull, 62136218155968445ull },
+        { 0x00000001ffffffffull, 1ull, 0x0000000200000000ull },
+        { 0x0000000200000000ull, UINT64_MAX, 0x00000001ffffffffull },
+    };
+    for (size_t i = 0; i < sizeof rows / sizeof rows[0]; i++) {
+        char what[96];
+        MEM_W32(RTCT_SRC, (uint32_t)rows[i].source); MEM_W32(RTCT_SRC + 4u, (uint32_t)(rows[i].source >> 32));
+        MEM_W32(RTCT_DST, 0x1337u); MEM_W32(RTCT_DST + 4u, 0x1337u);
+        snprintf(what, sizeof what, "sceRtcTickAddTicks row %u returns 0 and writes the 64-bit sum", (unsigned)i);
+        expect(td24b_dispatch4(NID_ADD_TICKS, RTCT_DST, RTCT_SRC, (uint32_t)rows[i].ticks,
+                               (uint32_t)(rows[i].ticks >> 32)) == 0u &&
+                   MEM_R32(RTCT_DST) == (uint32_t)rows[i].result &&
+                   MEM_R32(RTCT_DST + 4u) == (uint32_t)(rows[i].result >> 32) &&
+                   MEM_R32(RTCT_SRC) == (uint32_t)rows[i].source,
+               what);
+    }
+    MEM_W32(RTCT_DST, 0x1337u);
+    uint32_t stops = sr_hle_test_unmodelled_stops();
+    (void)td24b_dispatch4(NID_ADD_TICKS, 0u, RTCT_SRC, 1u, 0u);
+    (void)td24b_dispatch4(NID_ADD_TICKS, RTCT_DST, 0u, 1u, 0u);
+    (void)td24b_dispatch4(NID_ADD_TICKS, RTCT_DST, 0xfffffff0u, 1u, 0u);
+    expect(sr_hle_test_unmodelled_stops() == stops + 3u && MEM_R32(RTCT_DST) == 0x1337u,
+           "sceRtcTickAddTicks stops by name on a NULL or unmapped pointer and writes nothing");
+}
+
+static int rtct_date_is(uint16_t y, uint16_t mo, uint16_t d, uint16_t h, uint16_t mi, uint16_t sec, uint32_t us) {
+    return MEM_R16(RTCT_DATE) == y && MEM_R16(RTCT_DATE + 2u) == mo && MEM_R16(RTCT_DATE + 4u) == d &&
+           MEM_R16(RTCT_DATE + 6u) == h && MEM_R16(RTCT_DATE + 8u) == mi &&
+           MEM_R16(RTCT_DATE + 10u) == sec && MEM_R32(RTCT_DATE + 12u) == us;
+}
+
+/* The date conversions of #5680 against PSPAutotests tests/rtc/{convert,lookup,arithmetic}.expected
+ * (49ed32cd, recorded on a PSP). Before these handlers each import was unregistered. */
+static void test_rtc_date_conversions_autotest(void) {
+    enum {
+        NID_SET_TIME_T = 0x3a807cc8u, NID_SET_TIME64_T = 0x1909c99bu, NID_SET_DOS = 0xf006f264u,
+        NID_GET_DOS = 0x36075567u, NID_SET_WIN32 = 0x7ace4c04u, NID_COMPARE = 0x9ed0ae87u,
+        NID_LEAP = 0x42307a17u, NID_DAYS = 0x05ef322cu, NID_ADD_MONTHS = 0xdbf74f1bu,
+        NID_RFC2822 = 0xc663b3b9u, NID_RFC3339 = 0x0498fb3cu,
+    };
+    reset_fixture();
+    sr_hle_init();
+    char what[128];
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+
+    /* checkRtcSetTime_t */
+    static const struct { uint32_t nid; uint64_t time; uint16_t y, mo, d, h, mi, sec; uint32_t us; } set[] = {
+        { NID_SET_TIME_T, 0u, 1970, 1, 1, 0, 0, 0, 0 },
+        { NID_SET_TIME_T, 2006054656u, 2033, 7, 27, 5, 24, 16, 0 },
+        { NID_SET_TIME_T, 1348125135u, 2012, 9, 20, 7, 12, 15, 0 },
+        { NID_SET_TIME64_T, 0u, 1970, 1, 1, 0, 0, 0, 0 },
+        { NID_SET_TIME64_T, 1000000u, 1970, 1, 12, 13, 46, 40, 0 },
+        { NID_SET_TIME64_T, 62135596800ull, 3939, 1, 1, 0, 0, 0, 0 },
+        { NID_SET_TIME64_T, 62135596800000000ull, 26003, 1, 28, 1, 30, 30, 157312 },
+        /* checkRtcSetWin32FileTime */
+        { NID_SET_WIN32, 0u, 1601, 1, 1, 0, 0, 0, 0 },
+        { NID_SET_WIN32, 127779156600000010ull, 2005, 12, 1, 13, 1, 0, 1 },
+        /* checkRtcSetDosTime */
+        { NID_SET_DOS, 0u, 1980, 0, 0, 0, 0, 0, 0 },
+        { NID_SET_DOS, 100u, 1980, 0, 0, 0, 3, 8, 0 },
+        { NID_SET_DOS, 100000u, 1980, 0, 1, 16, 53, 0, 0 },
+        { NID_SET_DOS, 10000000u, 1980, 4, 24, 18, 52, 0, 0 },
+        { NID_SET_DOS, (uint32_t)62135596800000000ull, 2107, 9, 11, 24, 0, 0, 0 },
+    };
+    for (size_t i = 0; i < sizeof set / sizeof set[0]; i++) {
+        const uint32_t lo = (uint32_t)set[i].time, hi = (uint32_t)(set[i].time >> 32);
+        const int wide = set[i].nid == NID_SET_TIME64_T || set[i].nid == NID_SET_WIN32;
+        rtct_date(0xffffu, 0xffffu, 0xffffu, 0xffffu, 0xffffu, 0xffffu, 0xffffffffu);
+        snprintf(what, sizeof what, "convert.expected: NID 0x%08x with %llu returns 0 and the recorded date",
+                 (unsigned)set[i].nid, (unsigned long long)set[i].time);
+        expect(td24b_dispatch4(set[i].nid, RTCT_DATE, wide ? 0xdeadbeefu : lo, wide ? lo : 0u, wide ? hi : 0u) == 0u &&
+                   rtct_date_is(set[i].y, set[i].mo, set[i].d, set[i].h, set[i].mi, set[i].sec, set[i].us),
+               what);
+    }
+
+    /* checkRtcGetDosTime */
+    rtct_date(2107u, 9u, 11u, 24u, 0u, 0u, 0u);
+    MEM_W32(RTCT_OUT, 0u); MEM_W32(RTCT_OUT + 4u, 0xdeadbeefu);
+    expect(td24b_dispatch4(NID_GET_DOS, RTCT_DATE, RTCT_OUT, 0u, 0u) == 0u && MEM_R32(RTCT_OUT) == 4281057280u &&
+               MEM_R32(RTCT_OUT + 4u) == 0xdeadbeefu,
+           "sceRtcGetDosTime writes 4281057280 as one word for 2107-09-11 24:00:00");
+    MEM_W16(RTCT_DATE, 1979u);
+    expect(td24b_dispatch4(NID_GET_DOS, RTCT_DATE, RTCT_OUT, 0u, 0u) == 0xffffffffu, "sceRtcGetDosTime is -1 for 1979");
+    MEM_W16(RTCT_DATE, 2108u);
+    expect(td24b_dispatch4(NID_GET_DOS, RTCT_DATE, RTCT_OUT, 0u, 0u) == 0xffffffffu, "sceRtcGetDosTime is -1 for 2108");
+
+    /* checkRtcCompareTick */
+    static const struct { uint64_t a, b; uint32_t result; } cmp[] = {
+        { 62135596800000000ull, 500u, 1u }, { 62135596800000000ull, 62135596800000000ull, 0u },
+        { 500u, 62135596800000000ull, 0xffffffffu }, { 500u, 500u, 0u },
+    };
+    for (size_t i = 0; i < sizeof cmp / sizeof cmp[0]; i++) {
+        MEM_W32(RTCT_SRC, (uint32_t)cmp[i].a); MEM_W32(RTCT_SRC + 4u, (uint32_t)(cmp[i].a >> 32));
+        MEM_W32(RTCT_DST, (uint32_t)cmp[i].b); MEM_W32(RTCT_DST + 4u, (uint32_t)(cmp[i].b >> 32));
+        expect(td24b_dispatch4(NID_COMPARE, RTCT_SRC, RTCT_DST, 0u, 0u) == cmp[i].result,
+               "sceRtcCompareTick returns the recorded sign");
+    }
+
+    /* checkIsLeapYear and checkDaysInMonth; 1900 is PSP-SAFE-SCALAR-001's rtc-valid-feb-29-1900. */
+    static const uint16_t leap[] = { 1636, 1776, 1872, 1948, 2004, 2096 };
+    int leap_ok = td24b_dispatch4(NID_LEAP, 1900u, 0u, 0u, 0u) == 0u;
+    for (size_t i = 0; i < sizeof leap / sizeof leap[0]; i++)
+        if (td24b_dispatch4(NID_LEAP, leap[i], 0u, 0u, 0u) != 1u ||
+            td24b_dispatch4(NID_LEAP, leap[i] + 1u, 0u, 0u, 0u) != 0u) leap_ok = 0;
+    expect(leap_ok, "sceRtcIsLeapYear returns 1 for the six recorded leap years and 0 for the others");
+    expect(td24b_dispatch4(NID_DAYS, 2010u, 4u, 0u, 0u) == 30u && td24b_dispatch4(NID_DAYS, 2004u, 2u, 0u, 0u) == 29u &&
+               td24b_dispatch4(NID_DAYS, 2005u, 2u, 0u, 0u) == 28u,
+           "sceRtcGetDaysInMonth is 30 for April 2010 and follows the leap year in February");
+
+    /* checkRtcTickAddMonths; a result outside years 1..9999 leaves dest at 0x1337. */
+    static const struct { uint16_t y, mo, d; uint32_t us; long long months; uint16_t ry, rmo; } months[] = {
+        { 1970, 1, 1, 445, -2000, 1803, 5 }, { 1970, 1, 1, 445, 2000, 2136, 9 },
+        { 1970, 1, 1, 445, -62135596800000445ll, 0, 0 }, { 1970, 1, 1, 445, 62135596800000445ll, 0, 0 },
+        { 1, 2, 1, 0, -1, 1, 1 }, { 1, 2, 1, 0, -2, 0, 0 }, { 9999, 11, 1, 0, 1, 9999, 12 },
+        { 9999, 11, 1, 0, 2, 0, 0 }, { 1970, 1, 1, 445, 0, 1970, 1 }, { 1970, 1, 1, 445, -1, 1969, 12 },
+        { 1970, 1, 1, 445, 11, 1970, 12 }, { 1970, 1, 1, 445, 12, 1971, 1 },
+    };
+    for (size_t i = 0; i < sizeof months / sizeof months[0]; i++) {
+        rtct_date(months[i].y, months[i].mo, months[i].d, 0u, 0u, 0u, months[i].us);
+        (void)td24b_dispatch4(RTCT_NID_GET_TICK, RTCT_DATE, RTCT_SRC, 0u, 0u);
+        MEM_W32(RTCT_DST, 0x1337u); MEM_W32(RTCT_DST + 4u, 0u);
+        const uint32_t rc = td24b_dispatch4(NID_ADD_MONTHS, RTCT_DST, RTCT_SRC, (uint32_t)months[i].months, 0u);
+        const int kept = MEM_R32(RTCT_DST) == 0x1337u && MEM_R32(RTCT_DST + 4u) == 0u;
+        snprintf(what, sizeof what, "arithmetic.expected: sceRtcTickAddMonths by %lld", months[i].months);
+        expect(rc == 0u && (months[i].ry ? rtct_dst_is(months[i].ry, months[i].rmo, 1u, months[i].us) : kept), what);
+    }
+
+    /* checkRFC2822 and checkRFC3339, offset 0. */
+    static const struct { uint32_t nid; uint16_t y, mo, d, h; uint32_t us; const char *text; } text[] = {
+        { NID_RFC2822, 2012, 1, 30, 2, 900, "Mon, 30 Jan 2012 02:12:15 +0000" },
+        { NID_RFC2822, 2010, 9, 20, 7, 500, "Mon, 20 Sep 2010 07:12:15 +0000" },
+        { NID_RFC3339, 2012, 1, 30, 2, 900, "2012-01-30T02:12:15.00Z" },
+        { NID_RFC3339, 2010, 9, 20, 7, 500, "2010-09-20T07:12:15.00Z" },
+    };
+    for (size_t i = 0; i < sizeof text / sizeof text[0]; i++) {
+        rtct_date(text[i].y, text[i].mo, text[i].d, text[i].h, 12u, 15u, text[i].us);
+        (void)td24b_dispatch4(RTCT_NID_GET_TICK, RTCT_DATE, RTCT_SRC, 0u, 0u);
+        uint32_t rc = td24b_dispatch4(text[i].nid, RTCT_OUT, RTCT_SRC, 0u, 0u);
+        int same = rc == 0u;
+        for (size_t c = 0; same && c <= strlen(text[i].text); c++)
+            if (MEM_R8(RTCT_OUT + (uint32_t)c) != (uint8_t)text[i].text[c]) same = 0;
+        expect(same, text[i].text);
+    }
+    rt_capture_begin();
+    (void)td24b_dispatch4(NID_RFC3339, RTCT_OUT, RTCT_SRC, (uint32_t)-90, 0u);
+    const char *log = rt_capture_end();
+    static const char zone[] = "2010-09-20T05:42:15.00-01:30";
+    int zone_ok = strstr(log, "PPSSPP-derived, not PSP-measured") != NULL;
+    for (size_t c = 0; c < sizeof zone; c++) if (MEM_R8(RTCT_OUT + (uint32_t)c) != (uint8_t)zone[c]) zone_ok = 0;
+    expect(zone_ok, "sceRtcFormatRFC3339 moves the time by the offset and says that is PPSSPP-derived");
+    expect(sr_hle_test_unmodelled_stops() == stops, "no recorded row stops the run");
+
+    /* What no recording covers stops by name. */
+    rtct_date(2012u, 1u, 31u, 0u, 0u, 0u, 0u);
+    (void)td24b_dispatch4(RTCT_NID_GET_TICK, RTCT_DATE, RTCT_SRC, 0u, 0u);
+    MEM_W16(RTCT_DATE + 2u, 16u);
+    static const struct { uint32_t nid, a0, a1, a2, a3; } refused[] = {
+        { NID_SET_TIME_T, RTCT_DATE, 0x80000000u, 0u, 0u }, { NID_SET_TIME_T, 0u, 0u, 0u, 0u },
+        { NID_SET_TIME64_T, 0u, 0u, 0u, 0u }, { NID_SET_WIN32, RTCT_DATE, 0u, 0u, 0x80000000u },
+        { NID_SET_WIN32, 0u, 0u, 0u, 0u }, { NID_SET_DOS, 0u, 0u, 0u, 0u }, { NID_GET_DOS, RTCT_DATE, 0u, 0u, 0u },
+        { NID_GET_DOS, RTCT_DATE, RTCT_OUT, 0u, 0u }, { NID_COMPARE, 0u, RTCT_SRC, 0u, 0u },
+        { NID_LEAP, 0u, 0u, 0u, 0u }, { NID_DAYS, 2010u, 13u, 0u, 0u }, { NID_DAYS, 2010u, 0u, 0u, 0u },
+        { NID_ADD_MONTHS, RTCT_DST, RTCT_SRC, 1u, 0u }, { NID_ADD_MONTHS, 0u, RTCT_SRC, 2u, 0u },
+    };
+    for (size_t i = 0; i < sizeof refused / sizeof refused[0]; i++) {
+        const uint32_t before = sr_hle_test_unmodelled_stops();
+        (void)td24b_dispatch4(refused[i].nid, refused[i].a0, refused[i].a1, refused[i].a2, refused[i].a3);
+        snprintf(what, sizeof what, "NID 0x%08x stops by name on an unmeasured argument (row %u)",
+                 (unsigned)refused[i].nid, (unsigned)i);
+        expect(sr_hle_test_unmodelled_stops() == before + 1u, what);
+    }
 }
 
 /* sceRtcTickAddMinutes, sceRtcTickAddHours and sceRtcTickAddWeeks against PSPAutotests
@@ -60412,6 +60910,22 @@ static void test_kernel_import_sweep_memory_blocks_and_sdk_alias(void) {
     expect(sr_syscall(&cpu, NID_SCE_KERNEL_SET_COMPILED_SDK_VERSION_370) == 0u &&
                sr_hle_test_compiled_sdk_version() == sdk_version,
            "sceKernelSetCompiledSdkVersion370 updates shared SDK-version state");
+    /* pspautotests tests/misc/sdkver.expected (49ed32cd, recorded on a PSP): each Set returns 0 and
+     * sceKernelGetCompiledSdkVersion returns the number it was given (#5680). */
+    static const uint32_t set_nids[] = { 0x057e7380u /* 401_402 */, 0x7893f79au /* 507 */ };
+    static const uint32_t versions[] = { 0xffffffffu, 0u, 0x10u, 0x1000011u, 0x4010010u, 0x5070010u, 0x11111111u };
+    for (size_t i = 0; i < sizeof set_nids / sizeof set_nids[0]; i++) {
+        for (size_t j = 0; j < sizeof versions / sizeof versions[0]; j++) {
+            memset(&cpu, 0, sizeof(cpu));
+            cpu.r[4] = versions[j];
+            expect(sr_syscall(&cpu, set_nids[i]) == 0u && sr_hle_test_compiled_sdk_version() == versions[j] &&
+                       sr_syscall(&cpu, 0xfc114573u) == versions[j],
+                   "sceKernelSetCompiledSdkVersion401_402 and 507 return 0 and Get returns their number");
+        }
+    }
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = sdk_version;
+    (void)sr_syscall(&cpu, 0x057e7380u);
 }
 
 /* #4614: Gran Turismo holds more than 256 memory blocks at once, most of them small High blocks,
@@ -63244,6 +63758,198 @@ static void test_fpl_blocking_waits(void) {
     expect(MEM_R32(out2) == 0xfeedfaceu, "FPL: deleted pool writes no output pointer");
     sr_coro_destroy(w_del.tcb->coro); w_del.tcb->coro = NULL;
     s_cur = (int)(cur - s_tcb);
+}
+
+/* sceKernelCancelFpl and sceKernelCancelVpl against pspautotests tests/threads/{fpl,vpl}/cancel.expected
+ * (49ed32cd, recorded on a PSP): the waiters return WAIT_CANCEL with the output untouched, the timed one
+ * keeps the time it had left, and the pool keeps its allocations and serves the next caller (#5680). */
+static void test_pool_cancel_autotest(void) {
+    extern void sr_hle_test_partition_reset(void);
+    enum { NID_FPL_CANCEL = 0xa8aa591fu, NID_VPL_CANCEL = 0x1d371b8au, CANCELLED = 0x800201a9u, PRESET = 0xfeedfaceu };
+    const uint32_t held = FIXTURE_LOW_RAM(0x00271010u), count = FIXTURE_LOW_RAM(0x00271014u);
+    const uint32_t out = FIXTURE_LOW_RAM(0x00271018u), timeout = FIXTURE_LOW_RAM(0x00271020u);
+    for (int vpl = 0; vpl < 2; vpl++) {
+        const uint32_t nid = vpl ? NID_VPL_CANCEL : NID_FPL_CANCEL;
+        const uint32_t unknown = vpl ? VPL_UNKNOWN_ID_ERR : FPL_UNKNOWN_ID_ERR;
+        reset_fixture();
+        sr_hle_test_partition_reset();
+        sr_hle_init();
+        expect(sr_hle_test_is_registered(nid), vpl ? "sceKernelCancelVpl is registered" : "sceKernelCancelFpl is registered");
+        TCB *cur = fixture_thread(0x101u, TH_RUNNING, 32);
+        cur->started = 1;
+        s_cur = (int)(cur - s_tcb);
+
+        const uint32_t pool = vpl ? selftest_vpl_create(0x10000u) : selftest_fpl_create(0x100u, 1u);
+        MEM_W32(count, 1337u);
+        expect(td24b_dispatch4(nid, pool, count, 0u, 0u) == 0u && MEM_R32(count) == 0u,
+               "pool cancel: with no waiter it returns 0 and stores 0");
+        MEM_W32(count, 1337u);
+        expect(td24b_dispatch4(nid, pool, 0u, 0u, 0u) == 0u && MEM_R32(count) == 1337u,
+               "pool cancel: a NULL count is allowed");
+        expect(td24b_dispatch4(nid, 0u, count, 0u, 0u) == unknown && td24b_dispatch4(nid, 0xdeadbeefu, count, 0u, 0u) == unknown &&
+                   MEM_R32(count) == 1337u,
+               "pool cancel: id 0 and an invalid id are unknown and store nothing");
+        expect((vpl ? selftest_vpl_allocate(pool, 0x8000u, held, 0u) : selftest_fpl_allocate(pool, held, 0u)) == 0u,
+               "pool cancel: the main thread takes the pool");
+
+        SelftestPoolWaiterCtx w[2];
+        memset(w, 0, sizeof w);
+        for (int i = 0; i < 2; i++) {
+            w[i].uid = 0x130u + (uint32_t)i;
+            w[i].tcb = fixture_thread(w[i].uid, TH_READY, 32);
+            w[i].tcb->started = 1;
+            w[i].pool_uid = pool;
+            w[i].req_size = 0xc000u;
+            w[i].outptr = out + 4u * (uint32_t)i;
+            w[i].toptr = i ? timeout : 0u;
+            MEM_W32(w[i].outptr, PRESET);
+            w[i].tcb->coro = sr_coro_create(vpl ? selftest_vpl_waiter_fiber_body : selftest_fpl_waiter_fiber_body,
+                                            &w[i], (size_t)4 << 20);
+        }
+        MEM_W32(timeout, 10000u);
+        for (int i = 0; i < 2; i++) { s_cur = (int)(w[i].tcb - s_tcb); sr_coro_switch(w[i].tcb->coro); }
+        expect(w[0].tcb->state == TH_WAIT_OBJ && w[1].tcb->state == TH_WAIT_OBJ, "pool cancel: both waiters block");
+
+        s_cur = (int)(cur - s_tcb);
+        s_vtime_us += 1500u;
+        expect(td24b_dispatch4(nid, pool, count, 0u, 0u) == 0u && MEM_R32(count) == 2u,
+               "pool cancel: it returns 0 and stores two waiters");
+        MEM_W32(count, 1337u);
+        expect(td24b_dispatch4(nid, pool, count, 0u, 0u) == 0u && MEM_R32(count) == 0u,
+               "pool cancel: the pool has no waiter left before the threads run");
+        /* The held block comes back before a cancelled thread runs: it stays free. */
+        expect((vpl ? selftest_vpl_free(pool, MEM_R32(held)) : selftest_fpl_free(pool, MEM_R32(held))) == 0u,
+               "pool cancel: the allocation is still there to free");
+        for (int i = 0; i < 2; i++) {
+            s_cur = (int)(w[i].tcb - s_tcb);
+            sr_coro_switch(w[i].tcb->coro);
+            expect(w[i].returned == 1 && w[i].ret == CANCELLED && MEM_R32(w[i].outptr) == PRESET,
+                   "pool cancel: a waiter returns WAIT_CANCEL and writes no address");
+            sr_coro_destroy(w[i].tcb->coro);
+            w[i].tcb->coro = NULL;
+        }
+        if (!vpl)
+            expect(MEM_R32(timeout) / 1000u == 8u, "FPL cancel: a 10000 us wait has 8 ms left, as recorded");
+        s_cur = (int)(cur - s_tcb);
+        expect((vpl ? selftest_vpl_allocate(pool, 0xc000u, held, 0u) : selftest_fpl_allocate(pool, held, 0u)) == 0u,
+               "pool cancel: the pool serves the next allocation");
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        (void)td24b_dispatch4(nid, pool, 0xfffffff0u, 0u, 0u);
+        expect(sr_hle_test_unmodelled_stops() == stops + 1u, "pool cancel: an unmapped count stops by name");
+        expect((vpl ? selftest_vpl_delete(pool) : selftest_fpl_delete(pool)) == 0u &&
+                   td24b_dispatch4(nid, pool, 0u, 0u, 0u) == unknown,
+               "pool cancel: a deleted pool is unknown");
+    }
+}
+
+/* sceKernelGetThreadmanIdType: pspautotests tests/threads/threads/threadmanidtype.expected (49ed32cd,
+ * recorded on a PSP) for a thread and for what is no ThreadMan object; the other classes are the
+ * numbers of the PSPSDK's SceKernelIdListType. */
+static void test_threadman_id_type(void) {
+    extern void sr_hle_test_partition_reset(void);
+    enum { NID_ID_TYPE = 0x57cf62ddu, NOT_FOUND = 0x800200d2u };
+    reset_fixture();
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    TCB *cur = fixture_thread(0x101u, TH_RUNNING, 32);
+    TCB *dormant = fixture_thread(0x102u, TH_DORMANT, 32);
+    s_cur = (int)(cur - s_tcb);
+    expect(td24b_dispatch4(NID_ID_TYPE, cur->uid, 0u, 0u, 0u) == 1u &&
+               td24b_dispatch4(NID_ID_TYPE, dormant->uid, 0u, 0u, 0u) == 1u,
+           "sceKernelGetThreadmanIdType is 1 for a running and a dormant thread");
+    const uint32_t dormant_uid = dormant->uid;
+    dormant->deleted = 1;
+    const uint32_t block = td24b_dispatch4(0x237dbd4fu, 2u, FPL_NAMEBUF, 0u, 0x100u);
+    expect(td24b_dispatch4(NID_ID_TYPE, dormant_uid, 0u, 0u, 0u) == NOT_FOUND &&
+               td24b_dispatch4(NID_ID_TYPE, 0u, 0u, 0u, 0u) == NOT_FOUND &&
+               td24b_dispatch4(NID_ID_TYPE, 1u, 0u, 0u, 0u) == NOT_FOUND &&
+               td24b_dispatch4(NID_ID_TYPE, 0xffffffffu, 0u, 0u, 0u) == NOT_FOUND &&
+               td24b_dispatch4(NID_ID_TYPE, block, 0u, 0u, 0u) == NOT_FOUND,
+           "sceKernelGetThreadmanIdType is 0x800200d2 for a deleted thread, 0, 1, -1 and a partition block");
+    const uint32_t vpl = selftest_vpl_create(0x1000u), fpl = selftest_fpl_create(0x100u, 1u), mbx = selftest_mbx_create(0u);
+    expect(td24b_dispatch4(NID_ID_TYPE, mbx, 0u, 0u, 0u) == 4u && td24b_dispatch4(NID_ID_TYPE, vpl, 0u, 0u, 0u) == 5u &&
+               td24b_dispatch4(NID_ID_TYPE, fpl, 0u, 0u, 0u) == 6u,
+           "a mailbox is 4, a VPL 5 and an FPL 6, as the PSPSDK numbers them");
+    (void)selftest_vpl_delete(vpl);
+    expect(td24b_dispatch4(NID_ID_TYPE, vpl, 0u, 0u, 0u) == NOT_FOUND, "a deleted VPL has no type");
+}
+
+/* The MD5 and SHA-1 utilities against pspautotests tests/hash/{md5ctx,sha1ctx}.expected (49ed32cd,
+ * recorded on a PSP): the digests of the test's text and of its first half, the context words after
+ * init, after 64 bytes and after 5 more, and two contexts interleaved (#5680). */
+static int utils_hash_is(uint32_t addr, const char *hex) {
+    for (uint32_t i = 0; hex[2u * i]; i++) {
+        unsigned byte = 0;
+        if (sscanf(hex + 2u * i, "%2x", &byte) != 1 || MEM_R8(addr + i) != byte) return 0;
+    }
+    return 1;
+}
+
+static int utils_words_are(uint32_t addr, const uint32_t want[8]) {
+    for (uint32_t i = 0; i < 8u; i++) if (MEM_R32(addr + 4u * i) != want[i]) return 0;
+    return 1;
+}
+
+static void test_utils_hash_autotest(void) {
+    static const char text[] =
+        "Lorem ipsum dolor sit amet, consectetur adipisicing elit, sed do eiusmod tempor incididunt "
+        "ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation.";
+    static const struct {
+        const char *name, *whole, *half;
+        uint32_t digest, init, update, result, digest_bytes;
+        uint32_t words[3][8];
+    } fn[2] = {
+        { "MD5", "5c2cb4d92a89056f07e6ddda4e0e2120", "b08792c1ed6c9b29e05b1c5be22c7cd9",
+          0xc8186a58u, 0x9e5c5086u, 0x61e1e525u, 0xb8d24e78u, 16u,
+          { { 0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u, 0xccccccccu, 0u, 0u, 0u },
+            { 0x632d18d4u, 0xcd1caeb8u, 0x858dcfd6u, 0x0a939a01u, 0xccccccccu, 0u, 0x40u, 0u },
+            { 0x632d18d4u, 0xcd1caeb8u, 0x858dcfd6u, 0x0a939a01u, 0xccccccccu, 5u, 0x45u, 0u } } },
+        { "SHA-1", "1d826d475c52e3168a5a738ca89e08088c054fab", "83619475ec2d75a697e1196b3bb6c3a7e32be92f",
+          0x840259f1u, 0xf8fcd5bau, 0x346f6da8u, 0x585f1c09u, 20u,
+          { { 0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u, 0xc3d2e1f0u, 0u, 0u, 0u },
+            { 0x2de4077eu, 0x7f8b726bu, 0xdab000dbu, 0x4331928cu, 0x5f7e11bdu, 0u, 0x40u, 0u },
+            { 0x2de4077eu, 0x7f8b726bu, 0xdab000dbu, 0x4331928cu, 0x5f7e11bdu, 5u, 0x45u, 0u } } },
+    };
+    const uint32_t data = FIXTURE_LOW_RAM(0x00271000u), out = data + 0x200u, a = data + 0x300u, b = data + 0x400u;
+    const uint32_t len = (uint32_t)sizeof text - 1u, half = len / 2u;
+    reset_fixture();
+    sr_hle_init();
+    for (int f = 0; f < 2; f++) {
+        char what[128];
+#define HASH_EXPECT(cond, msg) do { snprintf(what, sizeof what, "%s: %s", fn[f].name, msg); expect((cond), what); } while (0)
+        fd_guest_copy(data, text, sizeof text);
+        for (uint32_t i = 0; i < 0x100u; i++) { MEM_W8(out + i, 0xccu); MEM_W8(a + i, 0xccu); MEM_W8(b + i, 0xccu); }
+        HASH_EXPECT(td24b_dispatch4(fn[f].digest, data, len, out, 0u) == 0u && utils_hash_is(out, fn[f].whole) &&
+                        MEM_R8(out + fn[f].digest_bytes) == 0xccu, "the one-shot digest is the recorded one");
+        HASH_EXPECT(td24b_dispatch4(fn[f].init, a, 0u, 0u, 0u) == 0u && utils_words_are(a, fn[f].words[0]) &&
+                        MEM_R32(a + 32u) == 0xccccccccu, "BlockInit writes the first 32 bytes as recorded");
+        (void)td24b_dispatch4(fn[f].update, a, data, 64u, 0u);
+        HASH_EXPECT(utils_words_are(a, fn[f].words[1]) &&
+                        (MEM_R32(a + 32u) == 0xccccccccu) == (f == 1) && MEM_R32(a + 96u) == 0xccccccccu,
+                    "after 64 bytes the header is as recorded, and only MD5 went through the buffer");
+        (void)td24b_dispatch4(fn[f].update, a, data + 64u, 5u, 0u);
+        HASH_EXPECT(utils_words_are(a, fn[f].words[2]) && MEM_R32(a + 32u) == MEM_R32(data + 64u),
+                    "after 5 more bytes they wait at offset 32");
+        (void)td24b_dispatch4(fn[f].init, a, 0u, 0u, 0u);
+        (void)td24b_dispatch4(fn[f].init, b, 0u, 0u, 0u);
+        (void)td24b_dispatch4(fn[f].update, a, data, half, 0u);
+        (void)td24b_dispatch4(fn[f].update, b, data, half, 0u);
+        (void)td24b_dispatch4(fn[f].update, a, data + half, len - half, 0u);
+        HASH_EXPECT(td24b_dispatch4(fn[f].result, b, out, 0u, 0u) == 0u && utils_hash_is(out, fn[f].half),
+                    "an interleaved context gives the first half's digest");
+        HASH_EXPECT(td24b_dispatch4(fn[f].result, a, out, 0u, 0u) == 0u && utils_hash_is(out, fn[f].whole),
+                    "the other interleaved context gives the whole text's digest");
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        MEM_W32(b + 20u, 64u);
+        (void)td24b_dispatch4(fn[f].digest, 0u, 4u, out, 0u);
+        (void)td24b_dispatch4(fn[f].digest, data, len, 0u, 0u);
+        (void)td24b_dispatch4(fn[f].init, 0u, 0u, 0u, 0u);
+        (void)td24b_dispatch4(fn[f].update, b, data, 1u, 0u);
+        (void)td24b_dispatch4(fn[f].update, a, 0xfffffff0u, 64u, 0u);
+        (void)td24b_dispatch4(fn[f].result, a, 0u, 0u, 0u);
+        HASH_EXPECT(sr_hle_test_unmodelled_stops() == stops + 6u, "a bad pointer or context stops by name");
+#undef HASH_EXPECT
+    }
 }
 
 /* One sceIo* call on a descriptor argument through the production dispatch. a1 and a2 are the
@@ -66505,6 +67211,47 @@ static void destroy_vpl_fixture_waiter(TCB *thread) {
     sched_release_thread_resources(thread);
     sr_coro_destroy(thread->coro);
     thread->coro = NULL;
+}
+
+/* sceKernelCancelFpl while a queued CB waiter is parked on a semaphore inside its callback: the
+ * semaphore wait is not the pool's to end. Synthetic interleave, not a PSP measurement. */
+static void test_fpl_cancel_leaves_a_callbacks_own_wait(void) {
+    extern void sr_hle_test_partition_reset(void);
+    reset_fixture();
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    TCB *owner = fixture_thread(0x6a40u, TH_RUNNING, 32), *thread = fixture_thread(0x6a41u, TH_READY, 40);
+    owner->started = thread->started = 1;
+    s_cur = (int)(owner - s_tcb);
+    const uint32_t held = FIXTURE_LOW_RAM(0x00271200u), count = held + 8u;
+    const uint32_t pool = selftest_fpl_create(64u, 1u);
+    expect(selftest_fpl_try_allocate(pool, held) == 0u, "FPL cancel in a callback: the owner takes the only block");
+    CpuState cpu = {0};
+    cpu.r[7] = 1u;
+    s_vpl_inner_sema = sr_syscall(&cpu, NID_CNW_CREATE_SEMA);
+    s_vpl_inner_returned = 0;
+    SelftestPoolWaiterCtx w = { .uid = thread->uid, .tcb = thread, .pool_uid = pool, .outptr = held + 4u, .is_cb = 1 };
+    thread->coro = sr_coro_create(selftest_fpl_waiter_fiber_body, &w, (size_t)4 << 20);
+    kernel_nested_resume(thread);
+    s_oracle_mode = 1;
+    s_kernel_nested_callback = vpl_wait_on_semaphore_callback;
+    s_cur = (int)(thread - s_tcb);
+    const uint32_t callback = issue339_create_pending_callback();
+    kernel_nested_resume(thread);
+    expect(!w.returned && thread->state == TH_WAIT_OBJ && thread->wait_obj == s_vpl_inner_sema,
+           "FPL cancel in a callback: the waiter is parked on its callback's semaphore");
+    s_cur = (int)(owner - s_tcb);
+    expect(td24b_dispatch4(0xa8aa591fu, pool, count, 0u, 0u) == 0u && MEM_R32(count) == 0u &&
+               thread->state == TH_WAIT_OBJ && !s_vpl_inner_returned,
+           "FPL cancel in a callback: the semaphore wait goes on and is not counted");
+    memset(&cpu, 0, sizeof cpu); cpu.r[4] = callback;
+    (void)sr_syscall(&cpu, NID_SCE_KERNEL_DELETE_CALLBACK);
+    s_kernel_nested_callback = NULL;
+    s_oracle_mode = 0;
+    destroy_vpl_fixture_waiter(thread);
+    s_cur = (int)(owner - s_tcb);
+    (void)selftest_fpl_delete(pool);
+    s_cur = -1;
 }
 
 /* Synthetic scheduler interleave, not a PSP callback ordering measurement. */
@@ -79066,6 +79813,19 @@ static void test_vtimer_time_wide_and_setters(void) {
                vt_time_of(vt, "GetVTimerTime agrees") == 5000u,
            "GetVTimerTimeWide holds 5000 once stopped, the value GetVTimerTime writes");
 
+    /* getbase "Objects (wide)" and "Running (wide)" (49ed32cd): the time at Start while running, 0 when
+     * stopped, -1 for uid 0, an invalid and a deleted uid. */
+    enum { NID_VT_GET_BASE_WIDE = 0xb7c18b77u };
+    expect(vt_call64(NID_VT_GET_BASE_WIDE, vt, 0u) == 0u && vt_call64(NID_VT_GET_BASE_WIDE, 0u, 0u) == UINT64_MAX &&
+               vt_call64(NID_VT_GET_BASE_WIDE, 0xdeadbeefu, 0u) == UINT64_MAX &&
+               vt_call64(NID_VT_GET_BASE_WIDE, gone, 0u) == UINT64_MAX,
+           "GetVTimerBaseWide is 0 on a stopped timer and -1 for uid 0, an invalid and a deleted uid");
+    s_vtime_us = 0x123456789ull;
+    expect(vt_call(NID_VT_START, vt, 0u) == 0u && vt_call64(NID_VT_GET_BASE_WIDE, vt, 0u) == vt_system_time_wide(),
+           "GetVTimerBaseWide is the system time at Start, high word included");
+    expect(vt_call(NID_VT_STOP, vt, 0u) == 1u && vt_call64(NID_VT_GET_BASE_WIDE, vt, 0u) == 0u,
+           "GetVTimerBaseWide is 0 again after a stop");
+
     /* settime "Values (wide)": each Set returns the previous time, all 64 bits. */
     expect(vt_call64(NID_VT_SET_TIME_WIDE, vt, 1u) == 5000u, "SetVTimerTimeWide returns the time held before");
     expect(vt_call64(NID_VT_SET_TIME_WIDE, vt, 0x1234567890123ull) == 1u,
@@ -84050,7 +84810,7 @@ static int hle_selftest_main(int argc, char **argv) {
         free(g_mem_base);
         return 98;
     }
-    if (argc > 1 && strcmp(argv[1], "--resolver-lookup-stop-child") == 0) {
+    if (argc > 1 && strcmp(argv[1], "--resolver-socket-stop-child") == 0) {
         test_net_resolver_lifecycle_without_network(1);
         free(g_mem_base);
         return 1;
@@ -84309,6 +85069,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sysparam_nickname_from_launcher();
     test_ge_edram_addr_translation();
     test_named_refusals();
+    test_net_offline_utilities();
+    test_http_without_network();
     test_net_core_without_network();
     test_net_inet_lifecycle_without_network(0);
     test_net_resolver_lifecycle_without_network(0);
@@ -84572,6 +85334,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_rtc_time_t_add_years_resolution_autotest();
     test_rtc_tick_add_day_of_week_check_valid_autotest();
     test_psp_measured_safe_scalar_rtc_20261117();
+    test_rtc_tick_add_ticks_autotest();
+    test_rtc_date_conversions_autotest();
     test_rtc_tick_add_minutes_hours_weeks_autotest();
     test_imports_20261102_measured_contracts();
     test_psp_measured_umd_state_20261024();
@@ -84789,6 +85553,9 @@ static int hle_selftest_main(int argc, char **argv) {
     test_query_module_info_answers_main_module_record();
     test_fpl_delete_releases_partition();
     test_fpl_blocking_waits();
+    test_pool_cancel_autotest();
+    test_threadman_id_type();
+    test_utils_hash_autotest();
     test_vpl_nonblocking_roundtrip();
     test_vpl_block_count_bounded_by_pool_size();
     test_tlspl_lifecycle_and_thread_isolation();
@@ -84800,6 +85567,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_fpl_create_size_product_does_not_wrap();
     test_pool_released_waiter_leaves_queue();
     test_vpl_free_serves_every_waiter_that_fits();
+    test_fpl_cancel_leaves_a_callbacks_own_wait();
     test_vpl_free_serves_waiter_behind_parked_callback();
     test_vpl_priority_reserves_blocks_before_waiters_run();
     test_vpl_whole_pool_priority_arrival();

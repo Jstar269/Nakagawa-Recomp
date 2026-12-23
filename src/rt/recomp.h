@@ -3194,6 +3194,7 @@ void     sched_wake_with_result(uint32_t obj, uint32_t result); /* sched_wake + 
 int      sched_take_wake_result(uint32_t *result_out); /* 1 + code when a wake result is pending, else 0 */
 int      sched_count_waiters(uint32_t obj);         /* threads currently blocked on obj */
 int      sched_wake_one_object_waiter_with_result(uint32_t thread_uid, uint32_t result);
+int      sched_wake_waiter_of_object_with_result(uint32_t obj, uint32_t thread_uid, uint32_t result);
 int      sched_wake_one_object_waiter(uint32_t obj, uint32_t thread_uid); /* ready single thread blocked on obj */
 /* Device transfer channel (#303): begin starts the current thread's transfer of
  * duration_us guest microseconds (0 when another thread holds the channel, waiters are

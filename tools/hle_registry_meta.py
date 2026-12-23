@@ -100,6 +100,14 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "description": "Stores g_sdk_version for SDK-dependent paths; retained-state contract verified across all registered variants.",
     },
+    "h_GetCompiledSdkVersion": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_kernel_import_sweep_memory_blocks_and_sdk_alias",
+            "PSPAutotests tests/misc/sdkver.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "returns the number the last Set call stored; the value before any Set call is 0 here and not measured",
+    },
     "h_SysClock2USec": {
         "status": "partial",
         "evidence": [
@@ -404,6 +412,308 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "clears active Inet state before core Net teardown; early or repeated Term and Term while Resolver is active stop by name; LoadExec clears Inet with the process's core Net and module state",
     },
+    "h_HttpInit": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+            "PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+        ],
+        "limitation": "0 after sceNetInit is recorded; a second Init is PPSSPP-derived; Init without core Net, or with a size below 1, stops by name; no memory is taken",
+    },
+    "h_HttpEnd": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+        ],
+        "limitation": "0 with every id deleted is recorded; End without Init or with an id alive is PPSSPP-derived and logged once",
+    },
+    "h_HttpCreateTemplate": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name; a NULL agent is PPSSPP-derived; the PSP's limit on templates is not measured and the 65th stops",
+    },
+    "h_HttpCreateConnection": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name; an unreadable or empty host stops",
+    },
+    "h_HttpCreateConnectionWithURL": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+            "PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name; a URL without a scheme stops",
+    },
+    "h_HttpCreateRequest": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+            "PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name; any method is accepted (recorded); an unreadable path stops",
+    },
+    "h_HttpCreateRequestWithURL": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+            "PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name; any method is accepted (recorded); an unreadable path stops",
+    },
+    "h_HttpDeleteTemplate": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name",
+    },
+    "h_HttpDeleteConnection": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name",
+    },
+    "h_HttpDeleteRequest": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name",
+    },
+    "h_HttpSetResolveTimeOut": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name; the value has no effect, because a send fails at the host lookup",
+    },
+    "h_HttpSetResolveRetry": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name; the value has no effect, because a send fails at the host lookup",
+    },
+    "h_HttpSetConnectTimeOut": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name; the value has no effect, because a send fails at the host lookup",
+    },
+    "h_HttpSetSendTimeOut": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name; the value has no effect, because a send fails at the host lookup",
+    },
+    "h_HttpSetRecvTimeOut": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name; the value has no effect, because a send fails at the host lookup",
+    },
+    "h_HttpAddExtraHeader": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name; adding a name that is already there stops, because what the mode argument does is not measured",
+    },
+    "h_HttpDeleteHeader": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name",
+    },
+    "h_HttpSendRequest": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "always 0x80410402 and never sent, logged each time; recorded with http and a host name; a numeric host stops by name",
+    },
+    "h_HttpGetStatusCode": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+            "PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name; no request is ever sent, so a live one is 0x80431065; after a failed send only GetContentLength is recorded",
+    },
+    "h_HttpGetContentLength": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+            "PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name; no request is ever sent, so a live one is 0x80431065; after a failed send only GetContentLength is recorded",
+    },
+    "h_HttpGetAllHeader": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+            "PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name; no request is ever sent, so a live one is 0x80431065; after a failed send only GetContentLength is recorded",
+    },
+    "h_HttpReadData": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only; calls before sceHttpInit stop by name; no request is ever sent, so a live one is 0x80431065",
+    },
+    "h_HttpEnableCookie": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+            "public PSPSDK contract (psphttp.h: 0 on success)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name",
+    },
+    "h_HttpDisableCookie": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+            "public PSPSDK contract (psphttp.h: 0 on success)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name",
+    },
+    "h_HttpEnableKeepAlive": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+            "public PSPSDK contract (psphttp.h: 0 on success)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name",
+    },
+    "h_HttpDisableKeepAlive": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+            "public PSPSDK contract (psphttp.h: 0 on success)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name",
+    },
+    "h_HttpEnableRedirect": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+            "public PSPSDK contract (psphttp.h: 0 on success)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name",
+    },
+    "h_HttpDisableRedirect": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+            "public PSPSDK contract (psphttp.h: 0 on success)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name",
+    },
+    "h_HttpsInit": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+            "public PSPSDK contract (psphttp.h: 0 on success)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, and logged once: 0; no certificate or cookie is loaded, because no connection is ever made",
+    },
+    "h_HttpsEnd": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+            "public PSPSDK contract (psphttp.h: 0 on success)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, and logged once: 0; no certificate or cookie is loaded, because no connection is ever made",
+    },
+    "h_HttpsLoadDefaultCert": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+            "public PSPSDK contract (psphttp.h: 0 on success)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, and logged once: 0; no certificate or cookie is loaded, because no connection is ever made",
+    },
+    "h_HttpLoadSystemCookie": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+            "public PSPSDK contract (psphttp.h: 0 on success)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, and logged once: 0; no certificate or cookie is loaded, because no connection is ever made",
+    },
+    "h_HttpsDisableOption": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, its argument included, and logged once: 0; no connection is ever made",
+    },
+    "h_SslInit": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceSsl.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+            "public PSPSDK contract (pspssl.h: 0 on success)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, errors included, and logged once; tracks only whether the library is started; no memory is taken",
+    },
+    "h_SslEnd": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceSsl.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+            "public PSPSDK contract (pspssl.h: 0 on success)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, errors included, and logged once; tracks only whether the library is started; no memory is taken",
+    },
     "h_NetResolverInit": {
         "status": "partial",
         "evidence": [
@@ -411,7 +721,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected capture): after normal Net/Inet setup, AP Term and a preceding resolver Create/lookup/Stop/Delete, first Init returns 0 and duplicate Init returns 0x80000020",
             "PPSSPP Core/HLE/sceNetResolver.cpp:sceNetResolverInit (cdf563b85c42c275ec2835a0883f48d63a9c9406): Init consults only the initialized flag; equivalence of Init without prior resolver object operations is reference-derived",
         ],
-        "limitation": "tracks only lifecycle in the disconnected Inet stack with WLAN on; first Init without prior object operations is PPSSPP-derived and logs once; unsupported ordering stops by name; resolver objects, DNS and host transport remain outside the handler",
+        "limitation": "tracks only lifecycle in the disconnected Inet stack with WLAN on; first Init without prior object operations, and Init after a Term in the same or a later Inet lifetime, are PPSSPP-derived and each logs once; Init outside that stack stops by name",
     },
     "h_NetResolverTerm": {
         "status": "partial",
@@ -421,6 +731,159 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "clears active Resolver and permits repeated Term in the same disconnected Inet lifetime with WLAN on; Term without successful Init in this lifetime stops by name; LoadExec resets the lifecycle state",
     },
+    "h_NetResolverCreate": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "only the disconnected Inet stack with WLAN on; any other state stops by name; ids count from 1 here, which the recording does not print; the 33rd live resolver stops",
+    },
+    "h_NetResolverDelete": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "only the disconnected Inet stack with WLAN on; any other state stops by name; with an asynchronous lookup not collected it stops",
+    },
+    "h_NetResolverStartNtoA": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "only the disconnected Inet stack with WLAN on; any other state stops by name; every lookup fails with 0x80410402 and is logged; no query is made",
+    },
+    "h_NetResolverStartAtoN": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "only the disconnected Inet stack with WLAN on; any other state stops by name; every lookup fails with 0x80410402 and is logged; NULL pointers stop",
+    },
+    "h_NetResolverStartNtoAAsync": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "only the disconnected Inet stack with WLAN on; any other state stops by name; the failure is ready at once; an empty or NULL name stops",
+    },
+    "h_NetResolverStartAtoNAsync": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "only the disconnected Inet stack with WLAN on; any other state stops by name; the failure is ready at once; NULL pointers stop",
+    },
+    "h_NetResolverPollAsync": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "only the disconnected Inet stack with WLAN on; any other state stops by name; a NULL status is recorded only with nothing to collect and stops otherwise",
+    },
+    "h_NetResolverWaitAsync": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "only the disconnected Inet stack with WLAN on; any other state stops by name; never waits, because a failed lookup is ready at once; a NULL status stops",
+    },
+    "h_NetResolverStop": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "only the disconnected Inet stack with WLAN on; any other state stops by name; no lookup is ever running, so 0x8041040a; with an asynchronous lookup not collected it stops",
+    },
+    "h_NetApctlGetInfo": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network",
+            "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "0x80410a05 while disconnected, recorded for codes 0, 1, 2, 8, 10, 11 and 20 and applied to the others; a call before Init stops by name",
+    },
+    "h_NetApctlConnect": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network",
+            "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "recorded for profiles 10, 11, 100 and -1, and applied to 10 to 100; no connection is ever made; profiles 0 to 9 and any other stop by name",
+    },
+    "h_NetApctlDisconnect": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network",
+            "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "0 while disconnected (recorded), which is the only state here; a call before Init stops by name",
+    },
+    "h_NetThreadAbort": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "offline only: no call modelled here waits, so an abort of a live thread returns 0 and ends nothing; with ad hoc play on it stops by name",
+    },
+    "h_NetFreeThreadinfo": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "0 for a live or ended thread and 0x80410104 for an unknown id (recorded); there is no per-thread network state to free",
+    },
+    "h_NetEtherStrton": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
+            "PSPAutotests tests/net/primary/ether.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "six pairs of hex digits with one character between them; other text, for which the PSP writes bytes read past the string, stops by name",
+    },
+    "h_NetInetInetAddr": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/addr.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "the 18 recorded texts and their rule; a part past 32 bits or an unreadable text stops by name",
+    },
+    "h_NetInetInetAton": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/addr.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "the 18 recorded texts and their rule; a part past 32 bits or an unreadable text stops by name",
+    },
+    "h_NetInetInetPton": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/addr.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "family 2 only; another family stops by name, because its error is read with sceNetInetGetErrno, which has no handler",
+    },
+    "h_NetInetInetNtop": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
+            "PSPAutotests tests/net/inet/addr.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "family 2 only; another family or a buffer that is too small stops by name, because its error is read with sceNetInetGetErrno, which has no handler",
+    },
     "h_NetApctlInit": {
         "status": "partial",
         "evidence": [
@@ -429,7 +892,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/net/adhoc/apctlinit and tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected captures): after Net and Inet setup with no access point, sceNetApctlInit(0x1600, 0x30) returns 0, again 0x80410a01, and Init after Term 0 in the same Inet lifetime",
             "PPSSPP Core/HLE/sceNet.cpp:sceNetApctlInit (3bc60270eae3069f13dfbfdb7292a7e1375de6f6): Init consults only the initialized flag, whatever its stack size and priority",
         ],
-        "limitation": "disconnected Inet with WLAN on only. No thread is created. The smallest successful stack is unknown. Other successes above 0x200 within priorities 0x08-0x77 are PPSSPP-derived and log once. Unsupported arguments, later Inet lifetimes and Inet Term while active stop by name",
+        "limitation": "disconnected Inet with WLAN on only. No thread is created. The smallest successful stack is unknown. Other successes above 0x200 within priorities 0x08-0x77 are PPSSPP-derived and log once. Init in a later Inet lifetime is PPSSPP-derived and logs once. Unsupported arguments and Inet Term while active stop by name",
     },
     "h_NetApctlTerm": {
         "status": "partial",
@@ -438,7 +901,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): Term before the first Init returns 0",
             "PSPAutotests tests/net/adhoc/apctlinit and tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected captures): Term after Init returns 0 and Term again returns 0, with no handler left added",
         ],
-        "limitation": "disconnected Inet with WLAN on only. Term with handlers still added or in a later Inet lifetime stops by name. LoadExec resets Apctl and its handlers",
+        "limitation": "disconnected Inet with WLAN on only. Term with handlers still added drops them, which is PPSSPP-derived and logs once. Term in a later Inet lifetime stops by name. LoadExec resets Apctl and its handlers",
     },
     "h_NetApctlGetState": {
         "status": "partial",
@@ -446,7 +909,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network",
             "PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): GetState returns 0 and writes state 0",
         ],
-        "limitation": "only initialized, disconnected Apctl with WLAN on. Unsupported ordering or an invalid output span stops by name",
+        "limitation": "disconnected with WLAN on. 0x80410a0d before Init and after Term, NULL output included, and 0x80410a03 for NULL after Init are recorded (PSPAutotests tests/net/adhoc/apctlinit.expected, 49ed32cd). A call before core Net or the modules are ready, or an invalid output span, stops by name",
     },
     "h_NetApctlAddHandler": {
         "status": "partial",
@@ -1360,6 +1823,14 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "limitation": "returns the same base as ReferVTimerStatus, measured equal while running and 0 once stopped (PSP-HLE-VTIMER-002); the value, guest time at the most recent Start, is consistent with that run's system-clock reads, not measured exactly; NULL out-pointer returns ILLEGAL_ADDR as a runtime safety choice after PSP-3000 hung on ReferSystemStatus(NULL) (PSP-HLE-NULL-OUT-001), not as a measured VTimer result; deleted-UID code is unmeasured and reused by analogy; no game relies on the NULL output (#325)",
     },
+    "h_GetVTimerBaseWide": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_vtimer_time_wide_and_setters",
+            "PSPAutotests tests/threads/vtimers/getbase.expected (49ed32cd, recorded on a PSP): the wide rows",
+        ],
+        "limitation": "GetVTimerBase's value in $v0/$v1, and -1 for an unknown timer (recorded to a millisecond)",
+    },
     "h_ReferVTimerStatus": {
         "status": "partial",
         "limitation": "return 0, the deleted-UID code, and the active, current, schedule, handler and common states are measured (PR #1003); base equals GetVTimerBase while running and reads 0 once stopped (PSP-HLE-VTIMER-002), and its value (guest time at Start) and the microsecond unit are consistent with that run, not measured exactly; NULL pointer returns ILLEGAL_ADDR as a runtime safety choice after PSP-3000 hung on ReferSystemStatus(NULL) (PSP-HLE-NULL-OUT-001), not a measured VTimer result; the caller-size write rule for size 0 is the sema/evf/mbx rule applied without a VTimer cite (#325)",
@@ -1613,6 +2084,102 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "converts in-range dates from 1970 whose seconds fit 32 bits, as one 32-bit word; PSP-SAFE-SCALAR-001 measured eleven dates: 1601-01-01 00:00:00 and 1969-12-31 23:59:59 return 0x800001fe and write 0; 2106-02-07 06:28:16 (the first second past 32 bits) and 9999-12-31 23:59:59 return 0x800001fe and write 0x7fffffff; the runtime applies each answer to the valid dates between its two measured ends, which is its rule and not a measurement (the seconds count is monotone in the date and both ends give one answer); seven dates with one field out of range (2024-00-10, 2024-13-01, 2024-01-00, 2024-01-32, 2024-02-30, 2024-01-01 24:00:00 and 2024-01-01 00:00:60, microsecond 0) return 0 and write the measured seconds, and are answered as those exact dates only; every other date with a field out of range, a valid date before 1601 and a NULL or unmapped pointer are not measured and stop the run by name; where between 2038-01-19 03:14:08 and 2106-02-07 06:28:15 the PSP begins to refuse is not measured, and those dates still convert",
     },
+    "h_RtcSetTime_t": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest",
+            "PSPAutotests tests/rtc/convert.expected (49ed32cd, recorded on a PSP): checkRtcSetTime_t",
+        ],
+        "limitation": "0 to 0x7fffffff seconds from 1970-01-01; a time from 0x80000000 up is not recorded as signed or unsigned and stops the run by name, as a NULL or unmapped date does",
+    },
+    "h_RtcSetTime64_t": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest",
+            "PSPAutotests tests/rtc/convert.expected (49ed32cd, recorded on a PSP): checkRtcSetTime_t, the 64-bit rows",
+        ],
+        "limitation": "64-bit seconds from 1970-01-01, modulo 2^64 ticks (recorded); a NULL or unmapped pointer is not measured and stops the run by name",
+    },
+    "h_RtcSetDosTime": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest",
+            "PSPAutotests tests/rtc/convert.expected (49ed32cd, recorded on a PSP): checkRtcSetDosTime",
+        ],
+        "limitation": "the MS-DOS fields as they stand, month 0, day 0 and hour 24 included (recorded); a NULL or unmapped pointer is not measured and stops the run by name",
+    },
+    "h_RtcGetDosTime": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest",
+            "PSPAutotests tests/rtc/convert.expected (49ed32cd, recorded on a PSP): checkRtcGetDosTime",
+        ],
+        "limitation": "one date recorded, and -1 for years 1979 and 2108; the word written with -1 is PPSSPP-derived, not PSP-measured, and logged once per run; a field wider than its bits and a NULL or unmapped pointer stop the run by name",
+    },
+    "h_RtcSetWin32FileTime": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest",
+            "PSPAutotests tests/rtc/convert.expected (49ed32cd, recorded on a PSP): checkRtcSetWin32FileTime",
+        ],
+        "limitation": "100 ns units from 1601-01-01, two rows recorded; a value with the top bit set and a NULL or unmapped date are not measured and stop the run by name",
+    },
+    "h_RtcCompareTick": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest",
+            "PSPAutotests tests/rtc/arithmetic.expected (49ed32cd, recorded on a PSP): checkRtcCompareTick",
+        ],
+        "limitation": "1, 0 or -1; unsigned order for a tick with the top bit set follows the public u64 type and is not recorded; a NULL or unmapped pointer is not measured and stops the run by name",
+    },
+    "h_RtcIsLeapYear": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest",
+            "PSPAutotests tests/rtc/lookup.expected (49ed32cd, recorded on a PSP): checkIsLeapYear",
+            "docs/HARDWARE_ORACLE.md (PSP-SAFE-SCALAR-001: rtc-valid-feb-29-1900)",
+        ],
+        "limitation": "years 1 to 9999 by the Gregorian rule; twelve years recorded; any other year is not measured and stops the run by name",
+    },
+    "h_RtcGetDaysInMonth": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest",
+            "PSPAutotests tests/rtc/lookup.expected (49ed32cd, recorded on a PSP): checkDaysInMonth, April 2010",
+        ],
+        "limitation": "the calendar length psprtc.h documents, one row recorded; a year outside 1..9999 or a month outside 1..12 is not measured and stops the run by name",
+    },
+    "h_RtcTickAddMonths": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest",
+            "PSPAutotests tests/rtc/arithmetic.expected (49ed32cd, recorded on a PSP): checkRtcTickAddMonths",
+        ],
+        "limitation": "moves the calendar month and leaves dest unwritten for a result outside years 1..9999 (recorded); a day the result month does not have, a source past year 9999 and a NULL or unmapped pointer are not measured and stop the run by name",
+    },
+    "h_RtcFormatRFC2822": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest",
+            "PSPAutotests tests/rtc/convert.expected (49ed32cd, recorded on a PSP): checkRFC2822, offset 0",
+        ],
+        "limitation": "offset 0 is recorded; another offset and the invalid-pointer result are PPSSPP-derived, not PSP-measured, and logged once per run",
+    },
+    "h_RtcFormatRFC3339": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest",
+            "PSPAutotests tests/rtc/convert.expected (49ed32cd, recorded on a PSP): checkRFC3339, offset 0",
+        ],
+        "limitation": "offset 0 with a fraction below 0.01 s is recorded; another offset, the fixed .00 for a larger fraction and the invalid-pointer result are PPSSPP-derived, not PSP-measured, and logged once per run",
+    },
+    "h_RtcFormatRFC3339Local": {
+        "status": "partial",
+        "evidence": [
+            "src/rt/hle_rtc.c:rtc_format",
+        ],
+        "limitation": "the RFC 3339 text with the system profile's offset; PPSSPP-derived, not PSP-measured, and logged once per run for an offset other than 0",
+    },
     "h_RtcTickAddYears": {
         "status": "partial",
         "evidence": [
@@ -1663,6 +2230,14 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "adds the sign-extended 32-bit hour count times 3600000000 modulo 2^64 and returns 0, a wrap past year 1 or 9999 included (pspautotests-recorded, the fixed rows; the autotest's loop rows are not checked); a NULL or unmapped source or destination is not measured and stops the run by name",
     },
+    "h_RtcTickAddTicks": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_rtc_tick_add_ticks_autotest",
+            "PSPAutotests tests/rtc/arithmetic.expected (49ed32cd, recorded on a PSP): checkRtcTickAddTicks",
+        ],
+        "limitation": "adds the 64-bit count modulo 2^64 and returns 0 (pspautotests-recorded, three rows); a NULL or unmapped source or destination is not measured and stops the run by name",
+    },
     "h_RtcTickAddWeeks": {
         "status": "partial",
         "evidence": [
@@ -1690,6 +2265,78 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_psp_measured_safe_scalar_rtc_20261117",
         ],
         "limitation": "returns 0 or the first failing field as -1 year, -2 month, -3 day, -4 hour, -5 minute, -6 second, -7 microsecond (measured); a day of 0 or past the month's length is -3, measured by PSP-SAFE-SCALAR-001 in January, February and April and applied to the other months from the same month table; a NULL or unmapped pointer is not measured and stops the run by name",
+    },
+    "h_UtilsMd5Digest": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_utils_hash_autotest",
+            "PSPAutotests tests/hash/md5ctx.expected (49ed32cd, recorded on a PSP)",
+            "public PSPSDK contract (psputils.h: sceKernelUtilsMd5Digest and the Block calls)",
+        ],
+        "limitation": "the digest is recorded, the return value 0 is not; an unreadable data span or an unwritable digest stops the run by name",
+    },
+    "h_UtilsMd5BlockInit": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_utils_hash_autotest",
+            "PSPAutotests tests/hash/md5ctx.expected (49ed32cd, recorded on a PSP)",
+            "public PSPSDK contract (psputils.h: sceKernelUtilsMd5Digest and the Block calls)",
+        ],
+        "limitation": "the 0 and the 32 bytes written are recorded; an unwritable context stops the run by name",
+    },
+    "h_UtilsMd5BlockUpdate": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_utils_hash_autotest",
+            "PSPAutotests tests/hash/md5ctx.expected (49ed32cd, recorded on a PSP)",
+            "public PSPSDK contract (psputils.h: sceKernelUtilsMd5Digest and the Block calls)",
+        ],
+        "limitation": "the context words are recorded and whole blocks pass through the context's buffer; the return value 0 is not recorded; a context BlockInit did not fill and unreadable data stop the run by name",
+    },
+    "h_UtilsMd5BlockResult": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_utils_hash_autotest",
+            "PSPAutotests tests/hash/md5ctx.expected (49ed32cd, recorded on a PSP)",
+            "public PSPSDK contract (psputils.h: sceKernelUtilsMd5Digest and the Block calls)",
+        ],
+        "limitation": "the digest is recorded; the return value 0 and what the PSP leaves in the context are not, and the context is not written; a bad context or digest pointer stops the run by name",
+    },
+    "h_UtilsSha1Digest": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_utils_hash_autotest",
+            "PSPAutotests tests/hash/sha1ctx.expected (49ed32cd, recorded on a PSP)",
+            "public PSPSDK contract (psputils.h: sceKernelUtilsSha1Digest and the Block calls)",
+        ],
+        "limitation": "the digest is recorded, the return value 0 is not; an unreadable data span or an unwritable digest stops the run by name",
+    },
+    "h_UtilsSha1BlockInit": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_utils_hash_autotest",
+            "PSPAutotests tests/hash/sha1ctx.expected (49ed32cd, recorded on a PSP)",
+            "public PSPSDK contract (psputils.h: sceKernelUtilsSha1Digest and the Block calls)",
+        ],
+        "limitation": "the 0 and the 32 bytes written are recorded; an unwritable context stops the run by name",
+    },
+    "h_UtilsSha1BlockUpdate": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_utils_hash_autotest",
+            "PSPAutotests tests/hash/sha1ctx.expected (49ed32cd, recorded on a PSP)",
+            "public PSPSDK contract (psputils.h: sceKernelUtilsSha1Digest and the Block calls)",
+        ],
+        "limitation": "the context words are recorded and whole blocks do not pass through the context's buffer; the return value 0 is not recorded; a context BlockInit did not fill and unreadable data stop the run by name",
+    },
+    "h_UtilsSha1BlockResult": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_utils_hash_autotest",
+            "PSPAutotests tests/hash/sha1ctx.expected (49ed32cd, recorded on a PSP)",
+            "public PSPSDK contract (psputils.h: sceKernelUtilsSha1Digest and the Block calls)",
+        ],
+        "limitation": "the digest is recorded; the return value 0 and what the PSP leaves in the context are not, and the context is not written; a bad context or digest pointer stops the run by name",
     },
     "h_DisplayIsForeground": {
         "status": "partial",
@@ -1973,6 +2620,14 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "valid pool creation and measured accounting are covered; the handler maps size zero to VPL_EXHAUSTED and ignores the partition argument, but the cited valid-pool cells do not establish those edge results or option behavior; a pool the partition cannot hold returns NO_MEMORY as pspautotests threads/vpl/create.expected records",
     },
+    "h_CancelFpl": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_pool_cancel_autotest",
+            "PSPAutotests tests/threads/fpl/cancel.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "a waiter that is running its callbacks is not parked and keeps its place in the queue (not measured); an unmapped count pointer stops the run by name",
+    },
     "h_DeleteFpl": {
         "status": "partial",
         "evidence": [
@@ -2032,12 +2687,29 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "valid block frees and resulting free counts are covered; invalid, unaligned, repeated, or foreign-pool frees and waiter ordering are not established by the cited cells",
     },
+    "h_CancelVpl": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_pool_cancel_autotest",
+            "PSPAutotests tests/threads/vpl/cancel.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "the time left of a cancelled timed wait is not recorded and not written; an unmapped count pointer stops the run by name",
+    },
     "h_FreeVpl": {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (PSP-B1-01: VPL pool accounting, allocation placement, and free sequence)",
         ],
         "limitation": "valid frees under the measured pool accounting are covered; invalid IDs/addresses, misalignment, arbitrary fragmentation/coalescing, and zero-size allocation behavior are not established",
+    },
+    "h_GetThreadmanIdType": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_threadman_id_type",
+            "PSPAutotests tests/threads/threads/threadmanidtype.expected (49ed32cd, recorded on a PSP)",
+            "public PSPSDK contract (pspthreadman.h: sceKernelGetThreadmanIdType returns a SceKernelIdListType)",
+        ],
+        "limitation": "a thread and the unknown ids are recorded; the numbers of the other classes are the PSPSDK's; thread event handlers do not exist in this runtime",
     },
     "h_ReleaseWaitThread": {
         "status": "partial",
@@ -3725,6 +4397,8 @@ SUBSYSTEM_BY_PREFIX = {
     "sceKernelAllocPartitionMemory": "kernel_memory",
     "sceKernelAllocateFpl": "kernel_memory",
     "sceKernelAllocateVpl": "kernel_memory",
+    "sceKernelCancelFpl": "kernel_memory",
+    "sceKernelCancelVpl": "kernel_memory",
     "sceKernelCreateFpl": "kernel_memory",
     "sceKernelCreateTlspl": "kernel_memory",
     "sceKernelCreateVpl": "kernel_memory",
@@ -3741,6 +4415,7 @@ SUBSYSTEM_BY_PREFIX = {
     "sceKernelGetMemoryBlockAddr": "kernel_memory",
     "sceKernelGetTlsAddr": "kernel_memory",
     "sceKernelMaxFreeMemSize": "kernel_memory",
+    "sceKernelGetCompiledSdkVersion": "kernel_memory",
     "sceKernelReferFplStatus": "kernel_memory",
     "sceKernelReferTlsplStatus": "kernel_memory",
     "sceKernelReferVplStatus": "kernel_memory",
@@ -3830,6 +4505,7 @@ SUBSYSTEM_BY_PREFIX = {
     "sceKernelGetThreadStackFreeSize": "kernel_thread",
     "sceKernelCheckThreadStack": "kernel_thread",
     "sceKernelGetThreadmanIdList": "kernel_thread",
+    "sceKernelGetThreadmanIdType": "kernel_thread",
     "sceKernelNotifyCallback": "kernel_thread",
     "sceKernelReferCallbackStatus": "kernel_thread",
     "sceKernelReferGlobalProfiler": "kernel_thread",
@@ -3878,6 +4554,8 @@ SUBSYSTEM_BY_PREFIX = {
     "sceKernelMemset": "kernel_utils",
     "sceKernelPrintf": "kernel_utils",
     "sceKernelSetGPO": "kernel_utils",
+    "sceKernelUtilsMd5": "kernel_utils",
+    "sceKernelUtilsSha1": "kernel_utils",
     "sceKernelStderr": "kernel_utils",
     "sceKernelStdin": "kernel_utils",
     "sceKernelStdout": "kernel_utils",
