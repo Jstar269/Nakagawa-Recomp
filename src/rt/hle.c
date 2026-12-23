@@ -4821,6 +4821,26 @@ static void hle_nidlog_note(uint32_t nid) {
     if ((++nc & 0x3f) == 0) fflush(nf);
 }
 
+/* One import's service records (#5330): its own call and the one around it. The call keeps the
+ * caller's uid from the entry, because a callback or a handler can leave another thread current
+ * by the time the import returns. */
+typedef struct {
+    int open;
+    SrServiceCall call, outer;
+} HleServiceScope;
+
+static void hle_service_open(HleServiceScope *scope, uint32_t nid, uint32_t pc) {
+    scope->open = 1;
+    scope->outer = sr_service_call;
+    scope->call = sr_flight_service_enter(nid, sched_current_uid(), pc);
+    sr_service_call = scope->call;
+}
+
+static void hle_service_close(const HleServiceScope *scope, uint32_t ret) {
+    sr_flight_service_return(&scope->call, ret);
+    sr_service_call = scope->outer;
+}
+
 uint32_t sr_syscall(CpuState *s, uint32_t nid) {
 #ifdef SR_VERIFY
     sr_verify_at_stop(s, SR_VERIFY_STOP_IMPORT, nid, 0u);
@@ -4855,11 +4875,16 @@ uint32_t sr_syscall(CpuState *s, uint32_t nid) {
     if (s_route_watch_nid) route_note_nid(nid);
     /* Guarded here, not only inside the recorder: every import pays for this line (#5331). */
     uint64_t flight_sequence = 0u;
+    HleServiceScope service;
+    service.open = 0;   /* the rest is set and read only while it is open */
     if (sr_flight_armed()) {
         flight_sequence = sr_flight_hle_import(
             nid, sched_current_uid(), s ? s->r[4] : 0u, s ? s->pc : 0u, s ? s->r[31] : 0u);
         if (flight_sequence != 0u && s) {
             sr_flight_hle_arguments(flight_sequence, s->r[4], s->r[5], s->r[6], s->r[7]);
+        }
+        if (sr_flight_class_enabled(SR_FLIGHT_CLASS_SERVICE)) {
+            hle_service_open(&service, nid, s ? s->pc : 0u);
         }
     }
     sr_last_nid = nid;
@@ -4867,6 +4892,7 @@ uint32_t sr_syscall(CpuState *s, uint32_t nid) {
     if (link_started_export(s, nid)) {
         uint32_t ret = s->r[2];
         if (flight_sequence != 0u) sr_flight_hle_return(flight_sequence, ret);
+        if (service.open) hle_service_close(&service, ret);
         sched_note_import_return(nid, ret);
         sr_rt_phase = rt_phase_saved;
         sr_import_active = import_active_saved;
@@ -4938,6 +4964,7 @@ uint32_t sr_syscall(CpuState *s, uint32_t nid) {
     s->hi = 0xDEADBEEFu; s->lo = 0xDEADBEEFu;
     s->r[2] = ret;
     if (flight_sequence != 0u) sr_flight_hle_return(flight_sequence, ret);
+    if (service.open) hle_service_close(&service, ret);
     if (e->unsupported_error) {
         sr_flight_unsupported(e->nid, e->unsupported_error, sched_current_uid(), s->pc);
     }

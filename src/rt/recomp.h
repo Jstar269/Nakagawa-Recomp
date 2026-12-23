@@ -2820,6 +2820,9 @@ extern uint32_t sr_last_nid;
  * import. The flight recorder's thread snapshot reads it at each block. */
 extern uint32_t sr_import_nid;
 extern int sr_import_active;
+/* The recorded service call the running thread is inside (flight_recorder.h SrServiceCall), scoped
+ * and swapped as the pair above is; its id is 0 outside one and while the service class is off. */
+extern SrServiceCall sr_service_call;
 
 /* Late-import resolution contract (src/rt/hle.c, Track B). Runtime-loaded PRX exports are
  * published by module load through sr_hle_register_late_import(); dispatch() queries

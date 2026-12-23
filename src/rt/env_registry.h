@@ -103,6 +103,7 @@
     X("SR_FLASH0_TEST_ROOT", "path", "unset (test requires it)", "hle_thread_selftest.c", "Synthetic flash0 root directory handed to the flash0 font self-tests.") \
     X("SR_FLIGHT", "string", "unset (flight recorder off)", "flight_recorder.c", "Flight recorder spec of the form classes;limit selecting event classes and a record limit.") \
     X("SR_FLIGHT_OUTPUT", "path", "flight-recorder.json", "flight_recorder.c", "File the flight recorder writes its JSON dump to.") \
+    X("SR_FLIGHT_SERVICE", "list", "unset: the service class records every import", "flight_recorder.c", "Comma list of at most 16 import NIDs the flight recorder's service class is limited to.") \
     X("SR_FLIGHT_TRIGGER", "string", "unset: no trigger, recorder behaves as before", "flight_recorder.c", "Flight-recorder stop trigger spec: pc:ADDR, ge-draw:N, watch or checkpoint:KIND:N:AFTER.") \
     X("SR_FONTDIR", "path", "unset", "hle_thread_selftest.c", "Font cache directory; the flash0 self-test sets it to a test cache and restores it.") \
     X("SR_FONTLOG", "flag-presence", "off", "debug.h,flash0_font.c,hle_data.c,hle_font.c,hle_system.c", "Enables font and flash0 font-serving diagnostic logging to stderr.") \

@@ -304,7 +304,7 @@ static uint32_t s_flight_last_kind;
  * (sr_flight_mark). Index 0 is unused. Only terminal paths record without the trigger check,
  * and no mark is taken after a terminal, so while a mark is valid these are the counts an
  * armed checkpoint mode would have seen. */
-static uint64_t s_flight_kind_recorded[SR_FLIGHT_KIND_WATCH_CHANGE + 1u];
+static uint64_t s_flight_kind_recorded[SR_FLIGHT_KIND_LAST + 1u];
 static int s_flight_init_state;
 /* Ace Mode's line for an enhanced run, else empty. It holds ACE_SPEC_MAX bytes, the size of every line
  * the runtime accepts (ace-selftest checks that the longest line the key table formats fits it), so a
@@ -360,6 +360,14 @@ static uint32_t s_trig_after_remaining;
 static int s_trig_window_open;
 static int s_trig_frozen;
 
+/* Service class (schema 8, #5330): the SR_FLIGHT_SERVICE list (0 entries: every NID), the calls
+ * numbered so far, those with no recorded return yet, and the service records the ring lost. */
+static uint32_t s_service_nids[SR_FLIGHT_SERVICE_NIDS_MAX];
+static uint32_t s_service_nid_count;
+static uint64_t s_service_calls;
+static uint64_t s_service_open;
+static uint64_t s_service_dropped;
+
 static const SrFlightClassName s_flight_class_names[] = {
     {SR_FLIGHT_CLASS_HLE, "hle"},
     {SR_FLIGHT_CLASS_UNSUPPORTED, "unsupported"},
@@ -371,6 +379,7 @@ static const SrFlightClassName s_flight_class_names[] = {
     {SR_FLIGHT_CLASS_GE, "ge"},
     {SR_FLIGHT_CLASS_PRESENT, "present"},
     {SR_FLIGHT_CLASS_WATCH, "watch"},
+    {SR_FLIGHT_CLASS_SERVICE, "service"},
 };
 
 static int token_is(const char *text, size_t length, const char *name) {
@@ -437,6 +446,7 @@ static uint32_t kind_class(uint32_t kind) {
     if (kind == SR_FLIGHT_KIND_PRESENT_SET_FRAMEBUF || kind == SR_FLIGHT_KIND_PRESENT_FRAME)
         return SR_FLIGHT_CLASS_PRESENT;
     if (kind == SR_FLIGHT_KIND_WATCH_CHANGE) return SR_FLIGHT_CLASS_WATCH;
+    if (kind >= SR_FLIGHT_KIND_SERVICE_ENTRY && kind <= SR_FLIGHT_KIND_SERVICE_RETURN) return SR_FLIGHT_CLASS_SERVICE;
     return 0u;
 }
 
@@ -509,7 +519,7 @@ static int trigger_configure(const char *spec, uint32_t classes, uint32_t limit)
         const char *second = first ? strchr(first + 1, ':') : NULL;
         uint32_t kind = 0u, occurrence = 0u, after = 0u;
         if (!first || !second ||
-            !parse_trigger_number(kind_text, first, 1u, SR_FLIGHT_KIND_WATCH_CHANGE, &kind) ||
+            !parse_trigger_number(kind_text, first, 1u, SR_FLIGHT_KIND_LAST, &kind) ||
             !parse_trigger_number(first + 1, second, 1u, UINT32_MAX, &occurrence) ||
             !parse_trigger_number(second + 1, end, 0u, limit - 1u, &after)) {
             fprintf(stderr, "SR_FLIGHT_TRIGGER: checkpoint:KIND:N:AFTER needs a known kind, an "
@@ -548,6 +558,36 @@ static int watch_class_configured(uint32_t classes) {
         return 0;
     }
     return 1;
+}
+
+/* SR_FLIGHT_SERVICE: a comma list of the NIDs the service class records. On refusal it names the
+ * reason and returns 0, and the caller disables the recorder, as for a trigger spec. */
+static int service_filter_configure(const char *spec, uint32_t classes) {
+    s_service_nid_count = 0u;
+    if (!spec || !*spec) return 1;
+    if (!(classes & SR_FLIGHT_CLASS_SERVICE)) {
+        fprintf(stderr, "SR_FLIGHT_SERVICE: needs the service class in SR_FLIGHT; recorder disabled\n");
+        return 0;
+    }
+    for (const char *text = spec;;) {
+        const char *end = text + strcspn(text, ",");
+        uint32_t nid = 0u;
+        if (s_service_nid_count >= SR_FLIGHT_SERVICE_NIDS_MAX ||
+            !parse_trigger_number(text, end, 0u, UINT32_MAX, &nid)) {
+            fprintf(stderr, "SR_FLIGHT_SERVICE: expected at most %u NIDs separated by commas; "
+                            "recorder disabled\n", (unsigned)SR_FLIGHT_SERVICE_NIDS_MAX);
+            s_service_nid_count = 0u;
+            return 0;
+        }
+        s_service_nids[s_service_nid_count++] = nid;
+        if (!*end) return 1;
+        text = end + 1;
+    }
+}
+
+static uint32_t flight_schema_version(void) {
+    return (g_sr_flight_classes & SR_FLIGHT_CLASS_SERVICE) ? SR_FLIGHT_SCHEMA_VERSION_SERVICE
+                                                           : SR_FLIGHT_SCHEMA_VERSION;
 }
 
 static int write_bundle(int reason);
@@ -619,6 +659,7 @@ void sr_flight_init(void) {
             fprintf(stderr, "SR_FLIGHT: expected named classes and limit (for example hle,sched;256); "
                             "recorder disabled\n");
         } else if (!watch_class_configured(classes) ||
+                   !service_filter_configure(getenv("SR_FLIGHT_SERVICE"), classes) ||
                    !trigger_configure(getenv("SR_FLIGHT_TRIGGER"), classes, limit)) {
             trigger_clear();
         } else {
@@ -640,8 +681,10 @@ static uint64_t record_locked(uint32_t event_class, uint32_t kind, uint32_t arg0
     if (s_flight_recorded == UINT64_MAX) return 0u;
     uint64_t sequence = s_flight_recorded + 1u;
     uint32_t slot = (uint32_t)((sequence - 1u) % s_flight_limit);
+    if (sequence > s_flight_limit && s_flight_events[slot].event_class == SR_FLIGHT_CLASS_SERVICE)
+        s_service_dropped++;
     s_flight_events[slot] = (SrFlightEvent){
-        SR_FLIGHT_SCHEMA_VERSION,
+        flight_schema_version(),
         sequence,
         event_class,
         kind,
@@ -656,7 +699,7 @@ static uint64_t record_locked(uint32_t event_class, uint32_t kind, uint32_t arg0
     s_flight_recorded = sequence;
     s_flight_last_sequence = sequence;
     s_flight_last_kind = kind;
-    if (kind <= SR_FLIGHT_KIND_WATCH_CHANGE) s_flight_kind_recorded[kind]++;
+    if (kind <= SR_FLIGHT_KIND_LAST) s_flight_kind_recorded[kind]++;
     return sequence;
 }
 
@@ -701,6 +744,7 @@ static int event_pc(uint32_t kind, uint32_t arg0, uint32_t arg1, uint32_t arg2, 
     case SR_FLIGHT_KIND_FAULT_EXCEPTION: *pc = arg1; return 1;
     case SR_FLIGHT_KIND_NAN_ORIGIN: *pc = arg0; return 1;
     case SR_FLIGHT_KIND_WATCH_CHANGE: *pc = arg0; return 1;
+    case SR_FLIGHT_KIND_SERVICE_ENTRY: *pc = arg3; return 1;
     default: return 0;
     }
 }
@@ -779,7 +823,7 @@ int sr_flight_mark(SrFlightMark *out) {
     if (s_flight_init_state != 2) sr_flight_init();
     if (g_sr_flight_classes == 0u || s_flight_trigger_count != 0u || s_flight_recorded == 0u) return 0;
     const uint32_t kind = s_flight_last_kind;
-    if (kind == 0u || kind > SR_FLIGHT_KIND_WATCH_CHANGE) return 0;
+    if (kind == 0u || kind > SR_FLIGHT_KIND_LAST) return 0;
     const uint32_t event_class = kind_class(kind);
     if (event_class == 0u || event_class == SR_FLIGHT_CLASS_FATAL || !(g_sr_flight_classes & event_class)) return 0;
     const uint64_t occurrence = s_flight_kind_recorded[kind];
@@ -914,6 +958,51 @@ void sr_flight_hle_return(uint64_t sequence, uint32_t return_value) {
     event->return_value = return_value;
     /* A mode that froze on this import wrote its bundle before the call returned. */
     if (sequence == s_flight_recorded) mode_finalize();
+}
+
+/* One service record. The call counts change between recording and the trigger step, so the
+ * bundle of a mode that fires on this record already has them. */
+static uint64_t record_service(uint32_t kind, const SrServiceCall *call, uint32_t value) {
+    uint64_t sequence = record_locked(SR_FLIGHT_CLASS_SERVICE, kind, call->nid, call->uid, call->id, value);
+    if (sequence == 0u) return 0u;
+    if (kind == SR_FLIGHT_KIND_SERVICE_ENTRY) {
+        s_service_calls++;
+        s_service_open++;
+    } else if (kind == SR_FLIGHT_KIND_SERVICE_RETURN && s_service_open != 0u) {
+        s_service_open--;
+    }
+    trigger_after_record(sequence, SR_FLIGHT_CLASS_SERVICE, kind, call->nid, call->uid, call->id, value);
+    return sequence;
+}
+
+SrServiceCall sr_flight_service_enter(uint32_t nid, uint32_t uid, uint32_t pc) {
+    const SrServiceCall none = {0u, 0u, 0u};
+    if (!(g_sr_flight_classes & SR_FLIGHT_CLASS_SERVICE) || s_service_calls >= UINT32_MAX) return none;
+    uint32_t listed = 0u;
+    while (listed < s_service_nid_count && s_service_nids[listed] != nid) listed++;
+    if (s_service_nid_count != 0u && listed == s_service_nid_count) return none;
+    const SrServiceCall call = {(uint32_t)s_service_calls + 1u, uid, nid};
+    return record_service(SR_FLIGHT_KIND_SERVICE_ENTRY, &call, pc) != 0u ? call : none;
+}
+
+static int service_recorded(const SrServiceCall *call) {
+    return call->id != 0u && (g_sr_flight_classes & SR_FLIGHT_CLASS_SERVICE) != 0u;
+}
+
+void sr_flight_service_wait(const SrServiceCall *call, uint32_t object) {
+    if (service_recorded(call)) (void)record_service(SR_FLIGHT_KIND_SERVICE_WAIT, call, object);
+}
+
+void sr_flight_service_wait_end(const SrServiceCall *call, uint32_t outcome, uint64_t waited_us) {
+    if (!service_recorded(call)) return;
+    const uint32_t waited = waited_us < SR_FLIGHT_SERVICE_WAITED_MAX ? (uint32_t)waited_us
+                                                                     : (uint32_t)SR_FLIGHT_SERVICE_WAITED_MAX;
+    (void)record_service(SR_FLIGHT_KIND_SERVICE_WAIT_END, call,
+                         (outcome << SR_FLIGHT_SERVICE_OUTCOME_SHIFT) | waited);
+}
+
+void sr_flight_service_return(const SrServiceCall *call, uint32_t return_value) {
+    if (service_recorded(call)) (void)record_service(SR_FLIGHT_KIND_SERVICE_RETURN, call, return_value);
 }
 
 static void trigger(int reason, uint32_t kind, uint32_t arg) {
@@ -1104,6 +1193,9 @@ void sr_flight_snapshot(SrFlightSnapshot *out) {
         s_trig_mode,
         s_trig_match_sequence,
         s_trig_after_remaining,
+        s_service_calls,
+        s_service_open,
+        s_service_dropped,
     };
 }
 
@@ -1204,6 +1296,13 @@ static int write_recorder_policy(FILE *file) {
         }
     } else if (fputs("\"watch_range\": null, ", file) == EOF) {
         return 0;
+    }
+    if (g_sr_flight_classes & SR_FLIGHT_CLASS_SERVICE) {
+        if (fputs("\"service_filter\": [", file) == EOF) return 0;
+        for (uint32_t i = 0u; i < s_service_nid_count; ++i) {
+            if (fprintf(file, "%s%" PRIu32, i ? ", " : "", s_service_nids[i]) < 0) return 0;
+        }
+        if (fputs("], ", file) == EOF) return 0;
     }
     if (s_trig_mode == SR_FLIGHT_TRIGGER_PC) snprintf(pc, sizeof(pc), "%" PRIu32, s_trig_pc);
     else snprintf(pc, sizeof(pc), "null");
@@ -1356,7 +1455,7 @@ static int write_bundle(int reason) {
                             "recording build_id null\n");
         }
     }
-    ok = ok && fprintf(file, "{\n  \"schema_version\": %u,\n", SR_FLIGHT_SCHEMA_VERSION) >= 0;
+    ok = ok && fprintf(file, "{\n  \"schema_version\": %u,\n", (unsigned)flight_schema_version()) >= 0;
     /* An authentic run writes the same bytes as before; an Ace Mode run adds its line, a run
      * whose window was upscaled adds the upscaler, and a run with a timing package active adds
      * the package's id (#3946). */
@@ -1403,6 +1502,11 @@ static int write_bundle(int reason) {
                        s_flight_terminal_kind, s_flight_terminal_arg) >= 0;
     ok = ok && write_refusals(file);
     ok = ok && write_threads(file);
+    if (g_sr_flight_classes & SR_FLIGHT_CLASS_SERVICE) {
+        ok = ok && fprintf(file, "  \"services\": {\"calls\": %llu, \"open\": %llu, \"dropped\": %llu},\n",
+                           (unsigned long long)s_service_calls, (unsigned long long)s_service_open,
+                           (unsigned long long)s_service_dropped) >= 0;
+    }
     ok = ok && fputs("  \"events\": [", file) != EOF;
     uint32_t count = retained_count();
     uint64_t first = s_flight_recorded > s_flight_limit ? s_flight_recorded - s_flight_limit : 0u;
@@ -1495,10 +1599,20 @@ void sr_flight_test_reset(uint32_t enabled_classes, uint32_t limit) {
     memset(s_refusal_nids, 0, sizeof(s_refusal_nids));
     memset(s_refusal_nid_counts, 0, sizeof(s_refusal_nid_counts));
     s_refusal_unlisted = 0u;
+    s_service_nid_count = 0u;
+    s_service_calls = 0u;
+    s_service_open = 0u;
+    s_service_dropped = 0u;
     trigger_clear();
     memset(s_watch_shadow, 0, sizeof(s_watch_shadow));
     memset(s_watch_known, 0, sizeof(s_watch_known));
     register_exit();
+}
+
+int sr_flight_test_service_filter(const char *spec) {
+    if (service_filter_configure(spec, g_sr_flight_classes)) return 1;
+    g_sr_flight_classes = 0u;
+    return 0;
 }
 
 int sr_flight_test_trigger(const char *spec) {

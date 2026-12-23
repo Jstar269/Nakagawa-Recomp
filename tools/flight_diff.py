@@ -19,7 +19,7 @@ except ModuleNotFoundError:
 ROOT = Path(__file__).resolve().parent.parent
 SCHEMA_PATH = ROOT / "assets" / "flight_recorder_schema.json"
 CLASS_ORDER = ("hle", "unsupported", "sched", "prx", "media", "fault", "fatal", "ge", "present",
-               "watch")
+               "watch", "service")
 EVENT_KIND_NAMES = {
     1: "hle-import",
     2: "unsupported-nid",
@@ -52,6 +52,10 @@ EVENT_KIND_NAMES = {
     29: "present-frame",
     30: "nan-origin",
     31: "watch-change",
+    32: "service-entry",
+    33: "service-wait",
+    34: "service-wait-end",
+    35: "service-return",
 }
 
 # SR_FLIGHT_KIND_NAN_ORIGIN (issue #320): arg1 packs domain (bits 0-7), result class
@@ -194,6 +198,8 @@ def validate_bundle(bundle: Any,
     if version >= 7:
         _validate_watch_events(bundle)
         _validate_trigger_policy(bundle)
+    if version >= 8:
+        _validate_services(bundle)
 
 
 def _nan_origin_operands(event: dict[str, Any]) -> tuple[int, int, int]:
@@ -273,6 +279,14 @@ WATCH_CHANGE_CLASS = "watch"
 WATCH_KNOWN_BIT = 1 << 8
 GE_DRAW_KIND = 25
 
+# Schema 8 service class (#5330): one import's entry, waits and return, all with its NID
+# (arg0), caller (arg1) and call number (arg2).
+SERVICE_CLASS = "service"
+SERVICE_ENTRY, SERVICE_WAIT, SERVICE_WAIT_END, SERVICE_RETURN = 32, 33, 34, 35
+SERVICE_KINDS = frozenset({SERVICE_ENTRY, SERVICE_WAIT, SERVICE_WAIT_END, SERVICE_RETURN})
+SERVICE_OUTCOMES = {0: "resumed", 1: "signalled", 2: "deadline"}
+SERVICE_WAITED_MASK = (1 << 30) - 1
+
 
 def _kind_class(kind: int) -> str | None:
     """The class an event kind belongs to, as src/rt/flight_recorder.c kind_class() has it."""
@@ -296,6 +310,8 @@ def _kind_class(kind: int) -> str | None:
         return "present"
     if kind == WATCH_CHANGE_KIND:
         return WATCH_CHANGE_CLASS
+    if kind in SERVICE_KINDS:
+        return SERVICE_CLASS
     return None
 
 
@@ -304,9 +320,10 @@ def _event_pc(event: dict[str, Any]) -> int | None:
 
     Only kinds recorded by a non-terminal path are listed: an HLE import (arg2), a named
     refusal (arg3), a GE list dequeue (arg1), the LLE exception entry (arg1), a NaN origin
-    (arg0) and a watch change (arg0).
+    (arg0), a watch change (arg0) and a service entry (arg3).
     """
-    field = {1: "arg2", 2: "arg3", 21: "arg1", 10: "arg1", 30: "arg0", 31: "arg0"}.get(event["kind"])
+    field = {1: "arg2", 2: "arg3", 21: "arg1", 10: "arg1", 30: "arg0", 31: "arg0",
+             SERVICE_ENTRY: "arg3"}.get(event["kind"])
     return None if field is None else event[field]
 
 
@@ -328,6 +345,55 @@ def _validate_watch_events(bundle: dict[str, Any]) -> None:
         start = watch_range["address"]
         if event["arg1"] >= start + watch_range["length"] or event["arg1"] + width <= start:
             _fail(path, "watch-change store does not touch the recorded watch range")
+
+
+def _service_calls(bundle: dict[str, Any]) -> dict[int, list[dict[str, Any]]]:
+    """The retained service events of each call, in order, by call number."""
+    calls: dict[int, list[dict[str, Any]]] = {}
+    for event in bundle["events"]:
+        if event["class"] == SERVICE_CLASS:
+            calls.setdefault(event["arg2"], []).append(event)
+    return calls
+
+
+def _validate_services(bundle: dict[str, Any]) -> None:
+    """Schema 8: each call reads entry, wait and end pairs, return, under one NID and caller."""
+    recorder = bundle["recorder"]
+    services = bundle["services"]
+    if SERVICE_CLASS not in recorder["enabled_classes"]:
+        _fail("$.recorder.enabled_classes", "a schema 8 bundle records the service class")
+    listed = recorder["service_filter"]
+    if services["open"] > services["calls"]:
+        _fail("$.services", "open calls are calls")
+    if services["dropped"] > recorder["dropped"]:
+        _fail("$.services", "dropped service events are dropped events")
+    if any(event["class"] == SERVICE_CLASS and event["kind"] not in SERVICE_KINDS
+           for event in bundle["events"]):
+        _fail("$.events", "the service class holds service kinds only")
+    entries = returns = 0
+    for number, events in _service_calls(bundle).items():
+        path = f"$.events call {number}"
+        if not 1 <= number <= services["calls"]:
+            _fail(path, "a call number is one of the recorded calls")
+        if len({(event["arg0"], event["arg1"]) for event in events}) != 1:
+            _fail(path, "every event of a call has its NID and its caller")
+        if listed and events[0]["arg0"] not in listed:
+            _fail(path, "the service filter leaves this NID out")
+        kinds = [event["kind"] for event in events]
+        entries += kinds.count(SERVICE_ENTRY)
+        returns += kinds.count(SERVICE_RETURN)
+        if kinds[0] != SERVICE_ENTRY and services["dropped"] == 0:
+            _fail(path, "a call with no dropped events starts at its entry")
+        for before, after in zip(kinds, kinds[1:], strict=False):
+            allowed = {SERVICE_WAIT_END} if before == SERVICE_WAIT else (
+                set() if before == SERVICE_RETURN else {SERVICE_WAIT, SERVICE_RETURN})
+            if after not in allowed:
+                _fail(path, f"{EVENT_KIND_NAMES[after]} cannot follow {EVENT_KIND_NAMES[before]}")
+        if any(event["kind"] == SERVICE_WAIT_END and event["arg3"] >> 30 not in SERVICE_OUTCOMES
+               for event in events):
+            _fail(path, "a wait ends resumed (0), signalled (1) or at its deadline (2)")
+    if services["dropped"] == 0 and (entries, entries - returns) != (services["calls"], services["open"]):
+        _fail("$.services", "with nothing dropped, calls and open are the retained entries and returns")
 
 
 _TRIGGER_PARAMETERS = (("pc", "pc"), ("ge-draw", "ge_draw"), ("checkpoint", "checkpoint"))
@@ -501,6 +567,23 @@ def _watch_change_detail(event: dict[str, Any]) -> str:
             f"width={event['arg2'] & 0xFF} value=0x{event['arg3']:08x} {known}")
 
 
+def _service_detail(event: dict[str, Any]) -> str:
+    """The decoded service event: which call of which import, by whom, and what it records."""
+    if event["kind"] not in SERVICE_KINDS or event["class"] != SERVICE_CLASS:
+        return ""
+    value = event["arg3"]
+    if event["kind"] == SERVICE_ENTRY:
+        detail = f"pc=0x{value:08x}"
+    elif event["kind"] == SERVICE_WAIT:
+        detail = f"object=0x{value:x}"
+    elif event["kind"] == SERVICE_WAIT_END:
+        detail = (f"outcome={SERVICE_OUTCOMES.get(value >> 30, 'unknown')} "
+                  f"waited_us={value & SERVICE_WAITED_MASK}")
+    else:
+        detail = f"value=0x{value:08x}"
+    return f" nid=0x{event['arg0']:08x} call={event['arg2']} uid=0x{event['arg1']:x} {detail}"
+
+
 def _event_identity(event: dict[str, Any] | None) -> str:
     if event is None:
         return "<absent>"
@@ -508,7 +591,7 @@ def _event_identity(event: dict[str, Any] | None) -> str:
     name = EVENT_KIND_NAMES.get(kind, "unknown-kind")
     return f"event index {event['sequence'] - 1} class={event['class']} kind={name} ({kind}) " \
            f"sequence={event['sequence']}" + _nan_origin_detail(event) \
-        + _watch_change_detail(event)
+        + _watch_change_detail(event) + _service_detail(event)
 
 
 def _event_field_differences(
@@ -566,6 +649,12 @@ def _comparability_reasons(baseline: dict[str, Any], candidate: dict[str, Any]) 
             "watch ranges differ: "
             f"{baseline['recorder'].get('watch_range')} vs "
             f"{candidate['recorder'].get('watch_range')}; the watch class saw different bytes"
+        )
+    if baseline["recorder"].get("service_filter") != candidate["recorder"].get("service_filter"):
+        reasons.append(
+            "service filters differ: "
+            f"{baseline['recorder'].get('service_filter')} vs "
+            f"{candidate['recorder'].get('service_filter')}; the service class saw different imports"
         )
     for name, bundle in (("baseline", baseline), ("candidate", candidate)):
         dropped = bundle["recorder"]["dropped"]
@@ -700,6 +789,48 @@ def _print_waiting_threads(baseline: dict[str, Any], candidate: dict[str, Any]) 
         print(line)
 
 
+def _nid_names() -> dict[int, str]:
+    """The project's NID names, the mapping src/rt/nid_names.h is generated from."""
+    try:
+        import gen_nidnames
+    except ModuleNotFoundError:
+        from tools import gen_nidnames
+    names: dict[int, str] = gen_nidnames.nid_names(
+        json.loads(gen_nidnames.CORPUS.read_text(encoding="utf-8")))
+    return names
+
+
+def service_history(bundle: dict[str, Any]) -> list[str]:
+    """One line for each service event of a schema 8 bundle, then its open calls and its gaps.
+
+    An open call has an entry and no return: its last line says whether its thread waits (and on
+    what) or runs. A call whose entry the ring dropped is a gap; its later lines keep their caller.
+    """
+    names = _nid_names()
+    lines = []
+    for event in bundle["events"]:
+        if event["class"] == SERVICE_CLASS:
+            name = names.get(event["arg0"], "unnamed")
+            lines.append(f"{event['sequence']:>8} {EVENT_KIND_NAMES[event['kind']]:<16} {name}"
+                         + _service_detail(event))
+    services = bundle["services"]
+    lines.append(f"services: calls={services['calls']} open={services['open']} dropped={services['dropped']}")
+    calls = _service_calls(bundle)
+    for number, events in sorted(calls.items()):
+        last = events[-1]
+        label = f"call={number} {names.get(last['arg0'], 'unnamed')} uid=0x{last['arg1']:x}"
+        if events[0]["kind"] != SERVICE_ENTRY:
+            lines.append(f"gap: {label}: its entry was dropped")
+        if last["kind"] == SERVICE_WAIT:
+            lines.append(f"open: {label}: waiting on object 0x{last['arg3']:x} since event {last['sequence']}")
+        elif last["kind"] != SERVICE_RETURN:
+            lines.append(f"open: {label}: running since event {last['sequence']}")
+    retained_open = sum(1 for events in calls.values() if events[-1]["kind"] != SERVICE_RETURN)
+    if services["open"] > retained_open:
+        lines.append(f"gap: {services['open'] - retained_open} open calls have no retained event")
+    return lines
+
+
 def _identity_fields(bundle: dict[str, Any]) -> str:
     """One comparable identity line; identities are reported, never compared."""
     build = bundle["build"]
@@ -744,9 +875,23 @@ def _trigger_line(bundle: dict[str, Any]) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Compare two source-safe flight-recorder bundles")
     parser.add_argument("baseline", type=Path)
-    parser.add_argument("candidate", type=Path)
+    parser.add_argument("candidate", type=Path, nargs="?")
+    parser.add_argument("--services", action="store_true",
+                        help="print the service records of one bundle instead of comparing two")
     parser.add_argument("--align", choices=("sequence", "class"), default="sequence")
     args = parser.parse_args(argv)
+    if args.services != (args.candidate is None):
+        parser.error("give one bundle with --services, or two bundles to compare")
+    if args.services:
+        try:
+            bundle = load_bundle(args.baseline)
+            if "services" not in bundle:
+                raise FlightDiffError("the bundle has no service records (SR_FLIGHT=service;N)")
+        except FlightDiffError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return EXIT_ERROR
+        print("\n".join(service_history(bundle)))
+        return EXIT_MATCH
     try:
         baseline = load_bundle(args.baseline)
         candidate = load_bundle(args.candidate)
