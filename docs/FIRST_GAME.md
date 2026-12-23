@@ -200,12 +200,6 @@ During normal play, press **Esc**, **F1** or a controller's **Guide** button (**
 **Home** on a Switch-style pad) to pause. If the in-game keyboard has the input, finish or close it first. The
 controller's **Back** button (**Create** on a PlayStation-style pad) is PSP Select by default, not the pause button.
 Choose **Resume** to continue. Use the game's own save feature before choosing **Quit to library**.
-
-![The pause menu over a dimmed Hot Shots Tennis match, with Resume, Settings, Controls and Quit to library](media/pause-menu.png)
-
-The match in the picture belongs to the game's publisher. This repository contains no game data, and you need your
-own copy of the game.
-
 If a confirmation opens, choose **Quit to library** again. If the card says **The game is saving** instead, it has
 no quit button: choose **Resume**, let the save finish, then quit from the pause menu again.
 If you close the player's own window while a game runs, a box asks **Quit Nakagawa?**. **Cancel** keeps the
@@ -215,6 +209,11 @@ If the game stays on a black screen, return to the player window and open the ru
 **Stop game** only if you are ready to lose progress since the last save. The black-screen notice's **Stop game**
 button stops the game immediately. If the player opens a confirmation instead, choose **Stop game** again to
 confirm.
+
+![The pause menu over a dimmed Hot Shots Tennis match, with Resume, Settings, Controls and Quit to library](media/pause-menu.png)
+
+The match in the picture belongs to the game's publisher. This repository contains no game data, and you need your
+own copy of the game.
 
 The game plays its sound on the Windows default output device. If the sound comes from a controller or the wrong
 speakers, choose another output device in the Windows sound settings.
