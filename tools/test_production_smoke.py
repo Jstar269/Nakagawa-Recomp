@@ -1004,6 +1004,80 @@ class TestProductionSmokePackage(unittest.TestCase):
         safe = self.fixture_dir / "guest.prx"
         self.assertEqual(title_codegen_plan._stage_for_make(safe, stage, "x"), safe)
 
+    @unittest.skipUnless(sys.platform == "win32", "SKIP: Windows only")
+    def test_make_gets_only_plain_names(self):
+        """#5618: Make itself, the folder it runs in and every path it is given, below such a folder."""
+        import _winapi
+        from nk_core import plain_names
+
+        base = self.root / "Łukasz"
+        (base / "tools").mkdir(parents=True)
+        for name in ("make.exe", "gcc.exe"):
+            (base / "tools" / name).write_bytes(b"")
+        _winapi.CreateJunction(str(title_codegen_plan.ROOT), str(base / "source"))
+        names = plain_names.PlainNames()
+        self.addCleanup(names.close)
+        real_which, real_run, calls = shutil.which, subprocess.run, []
+
+        def record_make(command, *args, **kwargs):
+            if Path(command[0]).name == "make.exe":
+                calls.append((command, str(kwargs["cwd"]), dict(kwargs["env"])))
+                self.assertTrue(os.path.samefile(command[0], base / "tools" / "make.exe"))
+                self.assertTrue(os.path.samefile(kwargs["cwd"], title_codegen_plan.ROOT))
+                return subprocess.CompletedProcess(command, 0, stdout="")
+            return real_run(command, *args, **kwargs)
+
+        with (
+            mock.patch.dict(os.environ, {"CC": "gcc"}),
+            mock.patch.object(plain_names, "NAMES", names),
+            mock.patch.object(title_codegen_plan, "ROOT", base / "source"),
+            mock.patch.object(title_codegen_plan.shutil, "which", side_effect=lambda name, **kw: (
+                str(base / "tools" / f"{name}.exe") if name in {"make", "gcc"} else real_which(name, **kw))),
+            mock.patch.object(title_codegen_plan, "_version_identity", return_value=("synthetic", "synthetic")),
+            mock.patch.object(title_codegen_plan.subprocess, "run", side_effect=record_make),
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaises(title_codegen_plan.PackageRouteError) as caught,
+        ):
+            os.environ.pop("NK_BUILD_ROOT", None)
+            title_codegen_plan.build_package(
+                self.manifest, manifest_path=self.manifest_path, game_elf=self.fixture_dir / "guest.prx",
+                psp_header=self.fixture_dir / "guest.psp", output_dir=base / "packages" / "pkg",
+                make_command="make",
+            )
+        self.assertEqual(caught.exception.code, "PACKAGE_BUILD_INCOMPLETE", caught.exception)
+        self.assertTrue(calls)
+        for command, cwd, environment in calls:
+            for text in (*command, cwd, *(environment[key] for key in ("BUILD_DIR", "GAME_ELF", "PYTHON"))):
+                self.assertTrue(text.isascii(), text)
+
+    @unittest.skipUnless(sys.platform == "win32", "SKIP: Windows only")
+    def test_cleanup_does_not_follow_a_link_in_place_of_the_workspace(self):
+        import _winapi
+
+        build_root, kept = self.root / "build-root", self.root / "kept"
+        build_root.mkdir()
+        kept.mkdir()
+        (kept / "save.bin").write_bytes(b"kept")
+
+        def swap(_path, stage, _label):
+            workspace = stage.parent
+            workspace.rename(self.root / "moved")
+            _winapi.CreateJunction(str(kept), str(workspace))
+            raise title_codegen_plan.PackageRouteError("PACKAGE_TEST", "stopped")
+
+        with mock.patch.dict(os.environ, {"NK_BUILD_ROOT": str(build_root)}), \
+                mock.patch.object(title_codegen_plan, "_stage_for_make", side_effect=swap), \
+                self.assertRaises(title_codegen_plan.PackageRouteError) as caught:
+            title_codegen_plan.build_package(
+                self.manifest,
+                manifest_path=self.manifest_path,
+                game_elf=self.fixture_dir / "guest.prx",
+                psp_header=self.fixture_dir / "guest.psp",
+                output_dir=self.root / "out dir",
+            )
+        self.assertEqual(caught.exception.code, "PACKAGE_TEST")
+        self.assertEqual((kept / "save.bin").read_bytes(), b"kept")
+
     def test_make_unsafe_output_directory_is_refused_with_remedy(self):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("NK_BUILD_ROOT", None)

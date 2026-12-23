@@ -2187,7 +2187,23 @@ void sr_enhancement_update_waits(void) {
     (void)ace_pad_plan_wait(ace_pad_plan(), sched_host_now_ns());
 }
 
+/* The logic update in which a guest call was last handed a new button press (contract section
+ * 9.2, runs_on_press). Host state only: nothing the guest reads changes. */
+static uint32_t s_enh_press_update;
+static int s_enh_press_seen;
+
+void sr_enhancement_pad_press_handed(void) {
+    if (!s_enh_updates) return;
+    s_enh_press_update = *s_enh_updates;
+    s_enh_press_seen = 1;
+}
+
+int sr_enhancement_pad_press(void) {
+    return s_enh_press_seen && s_enh_updates && s_enh_press_update == *s_enh_updates;
+}
+
 void sr_enhancement_register_updates(const volatile uint32_t *counter) {
+    s_enh_press_seen = 0;
 #ifdef SR_SDL3VK
     /* Re-registering the same observed counter can legitimately expose a reset to zero. */
     if (counter != s_enh_updates || !g_timing_package_on) s_enh_boundary_seen = 0;

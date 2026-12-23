@@ -20151,9 +20151,9 @@ static uint32_t io_devctl_call(CpuState *cpu, uint32_t device, uint32_t command,
     return sr_syscall(cpu, 0x54f5fb11u);
 }
 
-/* #2161, #3745: the guest sees a fixed card (65535 clusters of 32 KiB, one short of 2 GiB, #3363)
- * minus what the Memory Stick
- * folder holds. Under the deterministic clock that is all, whatever the host volume reports;
+/* #2161, #3745: the guest sees a fixed size (65535 clusters of 32 KiB, one short of 2 GiB, #3363)
+ * minus what the Memory Stick folder holds (up to 512 MiB; past that,
+ * test_savedata_shared_stick_beyond_2gb). Under the deterministic clock that is all, whatever the host volume reports;
  * without the clock a host volume with less room reports its own smaller free space.
  *
  * MUTANT: io_memstick_capacity skips the deterministic branch -- the two host volumes give the
@@ -20295,8 +20295,134 @@ static long hle_test_host_file_size(const char *path) {
     return size;
 }
 
+/* #5629: an open that may create a file makes only a missing one. Another program can hold the
+ * file at the first try and let go before the next step (Windows), or make the file in between
+ * (every host); the file then keeps its bytes. The seam runs at exactly that moment.
+ *
+ * MUTANT: the second try creates by mode (w+b) instead of MS0_OPEN_NEW -- the held file, or the
+ *   one made in between, is emptied.
+ * MUTANT: the legacy import creates its destination by mode -- the stick's own file is replaced. */
+extern void sr_hle_test_set_open_miss_hook(void (*hook)(void));
+static char s_open_miss_path[512];
+static int s_open_miss_runs;
+static const char k_open_miss_bytes[] = "bytes the game wrote before";
+#ifdef _WIN32
+static HANDLE s_open_miss_holder = INVALID_HANDLE_VALUE;
+static void open_miss_release(void) {
+    s_open_miss_runs++;
+    CloseHandle(s_open_miss_holder);
+    s_open_miss_holder = INVALID_HANDLE_VALUE;
+}
+#endif
+static int open_miss_write(void) {
+    FILE *f = fopen(s_open_miss_path, "wb");
+    if (!f) return 0;
+    int ok = fwrite(k_open_miss_bytes, 1, sizeof(k_open_miss_bytes), f) == sizeof(k_open_miss_bytes);
+    return fclose(f) == 0 && ok;
+}
+static void open_miss_make(void) {
+    s_open_miss_runs++;
+    (void)open_miss_write();
+}
+static int open_miss_kept(void) {
+    char got[sizeof(k_open_miss_bytes) + 1u];
+    FILE *f = fopen(s_open_miss_path, "rb");
+    if (!f) return 0;
+    size_t n = fread(got, 1, sizeof(got), f);
+    fclose(f);
+    return n == sizeof(k_open_miss_bytes) && memcmp(got, k_open_miss_bytes, n) == 0;
+}
+static uint32_t open_miss_open(uint32_t flags) {
+    CpuState cpu;
+    fd_set_path(&cpu, 0x09010000u, "ms0:/HELD.BIN");
+    cpu.r[5] = flags;
+    const uint32_t fd = sr_hle_test_io_open(&cpu);
+    if (fd < 64u) {
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = fd;
+        (void)sr_hle_test_io_close(&cpu);
+    }
+    return fd;
+}
+static void test_io_open_never_empties_a_file_that_is_there(void) {
+    static const char dir[] = HLE_BUILD_ROOT "/hle_open_held_memstick";
+    static const char flat_dir[] = HLE_BUILD_ROOT "/hle_open_held_flat";
+    static const char flat[] = HLE_BUILD_ROOT "/hle_open_held_flat/ms0__HELD.BIN";
+    static const struct { uint32_t flags; const char *name; } k_open[] = {
+        { 0x0202u, "PSP_O_WRONLY | PSP_O_CREAT" }, { 0x0203u, "PSP_O_RDWR | PSP_O_CREAT" },
+        { 0x0302u, "PSP_O_WRONLY | PSP_O_CREAT | PSP_O_APPEND" },
+    };
+    char what[200];
+    reset_fixture();
+    nk_platform_remove_tree(dir, NULL);
+    nk_platform_mkdir_p(dir);
+    expect(hle_test_setenv("SR_MEMSTICK", dir), "the held-file test selects its own Memory Stick folder");
+    sr_hle_init();
+    fd_host_path(s_open_miss_path, sizeof s_open_miss_path, "ms0:/HELD.BIN");
+
+    for (size_t i = 0; i < sizeof(k_open) / sizeof(k_open[0]); i++) {
+        const uint32_t flags = k_open[i].flags;
+#ifdef _WIN32
+        for (int released = 0; released < 2; released++) {
+            expect(open_miss_write(), "the held-file test writes the game's file");
+            s_open_miss_holder = CreateFileA(s_open_miss_path, GENERIC_READ, 0, NULL, OPEN_EXISTING,
+                                             FILE_ATTRIBUTE_NORMAL, NULL);
+            expect(s_open_miss_holder != INVALID_HANDLE_VALUE, "another program holds the file");
+            s_open_miss_runs = 0;
+            sr_hle_test_set_open_miss_hook(released ? open_miss_release : NULL);
+            const uint32_t fd = open_miss_open(flags);
+            sr_hle_test_set_open_miss_hook(NULL);
+            if (s_open_miss_holder != INVALID_HANDLE_VALUE) open_miss_release();
+            snprintf(what, sizeof what, "%s on a file held %s", k_open[i].name,
+                     released ? "only at the first try opens it" : "all the time fails");
+            expect(released ? fd < 64u && s_open_miss_runs == 1 : fd >= 64u, what);
+            snprintf(what, sizeof what, "%s on a file held %s: it keeps its bytes", k_open[i].name,
+                     released ? "only at the first try" : "all the time");
+            expect(open_miss_kept(), what);
+        }
+#endif
+        /* An append open makes the file at its first try, so only the others can miss. */
+        remove(s_open_miss_path);
+        if (!(flags & 0x0100u)) {
+            s_open_miss_runs = 0;
+            sr_hle_test_set_open_miss_hook(open_miss_make);
+            const uint32_t fd = open_miss_open(flags);
+            sr_hle_test_set_open_miss_hook(NULL);
+            snprintf(what, sizeof what, "%s opens a file another program made meanwhile, with its bytes",
+                     k_open[i].name);
+            expect(fd < 64u && s_open_miss_runs == 1 && open_miss_kept(), what);
+            remove(s_open_miss_path);
+        }
+        expect(open_miss_open(flags) < 64u && hle_test_host_file_size(s_open_miss_path) == 0L,
+               "a missing file is still made, empty");
+        remove(s_open_miss_path);
+    }
+
+    /* The import of an old flat file runs when a read finds nothing. A file that is there by then
+     * stays as it is. */
+    nk_platform_mkdir_p(flat_dir);
+    expect(hle_test_setenv("SR_FSDIR", flat_dir), "the held-file test selects its own flat folder");
+    FILE *old = fopen(flat, "wb");
+    expect(old != NULL, "an old flat file of the same name exists");
+    if (old) { fputs("old", old); fclose(old); }
+    const uint32_t imports = sr_hle_test_ms0_legacy_import_count();
+    s_open_miss_runs = 0;
+    sr_hle_test_set_open_miss_hook(open_miss_make);
+    (void)open_miss_open(1u /* PSP_O_RDONLY */);
+    sr_hle_test_set_open_miss_hook(NULL);
+    expect(s_open_miss_runs == 1 && open_miss_kept() &&
+               sr_hle_test_ms0_legacy_import_count() == imports,
+           "the import of an old flat file does not replace a file on the stick");
+
+    hle_test_setenv("SR_FSDIR", NULL);
+    hle_test_setenv("SR_MEMSTICK", NULL);
+    nk_platform_remove_tree(flat_dir, NULL);
+    nk_platform_remove_tree(dir, NULL);
+    reset_fixture();
+}
+
 /* #3745: the card is the limit. With a card of two clusters (the test seam; the real card has
- * 65536), sceIoWrite can use exactly the free space the capacity devctl reports; a write that
+ * 1048576), sceIoWrite can use exactly the free space the capacity devctl reports; a write that
  * would need one more cluster answers 0x8001001C (the PSP's no-space errno) and writes no host
  * byte, while a write inside the space a file already holds still lands. Removing a file makes
  * room again.
@@ -22863,6 +22989,325 @@ static void test_savedata_save_respects_the_card(void) {
            "the same SAVE fits the emptied card");
     sr_hle_test_set_host_capacity(NULL);
     sr_hle_test_set_memstick_card_clusters(0u);
+    sdt_root_end(root, old);
+}
+
+/* #5615: all games share one stick folder, so it can hold more than 2 GB. */
+extern void sr_hle_test_set_memstick_used_clusters(uint32_t clusters);
+extern int sr_hle_memstick_free_bytes(uint64_t *free_bytes);
+
+/* Makes `path` a file of `bytes` bytes that takes (almost) no disk space, replacing what is there.
+ * 0 when this file system would really use the space; no file is left then. */
+static int hle_test_sparse_file(const char *path, uint64_t bytes) {
+    int ok = 0;
+    remove(path);
+#ifdef _WIN32
+    HANDLE h = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    DWORD got = 0;
+    LARGE_INTEGER end;
+    end.QuadPart = (LONGLONG)bytes;
+    ok = DeviceIoControl(h, 0x000900c4u /* FSCTL_SET_SPARSE */, NULL, 0, NULL, 0, &got, NULL) &&
+         SetFilePointerEx(h, end, NULL, FILE_BEGIN) && SetEndOfFile(h);
+    CloseHandle(h);
+#else
+    /* A small file first: one that takes blocks shows that the large one would fill the disk. */
+    int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    struct stat st;
+    if (fd < 0) return 0;
+    ok = ftruncate(fd, 1 << 20) == 0 && fstat(fd, &st) == 0 &&
+         (uint64_t)st.st_blocks * 512u < (1u << 20) && ftruncate(fd, (off_t)bytes) == 0;
+    close(fd);
+#endif
+    if (!ok) remove(path);
+    return ok;
+}
+
+/* The stick folder just below, at and above 2 GB, and around the 32 GiB card's own end. A sparse
+ * file stands for the other games' files, or, where the file system has none, the used-clusters
+ * seam. At each size: what a game is told is free, whether a SAVE lands, and what the error is
+ * when it does not. A game's view of a stick with up to 512 MiB in use is the one it always had.
+ *
+ * MUTANT: IO_VIRTUAL_MS_CLUSTERS back to 65535 -- the SAVE at 2 GiB answers 0x80110383.
+ * MUTANT: the guest is told the card's real free space -- the empty stick's byte count is negative
+ *   or 0 as a signed 32-bit value.
+ * MUTANT: the figure told is not bounded by the card's free space -- the nearly full card reports
+ *   1.5 GiB. */
+static void test_savedata_shared_stick_beyond_2gb(void) {
+    enum { PATH_ADDR = 0x09010000u, PAYLOAD_ADDR = 0x09020000u, CARD = 1048576u, FLOOR = 49152u };
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_2gb";
+    static const uint32_t roomy_host[5] = { 400000u, 300000u, 25600000u, 512u, 64u };
+    static const uint32_t full_host[5] = { 400000u, 0u, 25600000u, 512u, 64u };
+    static const uint32_t tight_host[5] = { 400000u, 10u, 25600000u, 512u, 64u };
+    static const struct { uint32_t used, shown; int saves; } k_case[] = {
+        { 0u, 65535u, 1 }, { 5u, 65530u, 1 },              /* little on it: as before */
+        { 16382u, 49153u, 1 }, { 16383u, FLOOR, 1 }, { 16384u, FLOOR, 1 },
+        { 65534u, FLOOR, 1 },                              /* 2 GiB less two clusters */
+        { 65535u, FLOOR, 1 }, { 65536u, FLOOR, 1 },        /* the old limit, and 2 GiB */
+        { 131072u, FLOOR, 1 }, { 131073u, FLOOR, 1 },      /* 4 GiB, and past it */
+        { CARD - FLOOR, FLOOR, 1 }, { CARD - FLOOR + 1u, FLOOR - 1u, 1 },
+        { CARD - 1u, 1u, 0 }, { CARD, 0u, 0 }, { CARD + 1u, 0u, 0 },
+    };
+    char *old = sdt_root_begin(root);
+    char slot[512], fill[512], what[256], small_host[512];
+    uint32_t info[5];
+    uint64_t bytes = 0;
+    int seam_used = 0;
+    CpuState cpu;
+    const int saved_det_clock = s_det_clock;
+    snprintf(slot, sizeof(slot), "%s/PSP/SAVEDATA/NKFAULTSLOT", root);
+    snprintf(fill, sizeof(fill), "%s/OTHERS.BIN", root);
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    s_det_clock = 0;
+    sr_hle_test_set_host_capacity(roomy_host);
+    fd_host_path(small_host, sizeof small_host, "ms0:/ONE.BIN");
+    MEM_W8(PAYLOAD_ADDR, 0x5au);
+
+    for (size_t i = 0; i < sizeof(k_case) / sizeof(k_case[0]); i++) {
+        const uint32_t used = k_case[i].used;
+        const uint64_t fill_bytes = (uint64_t)used * 32768u;
+        if (used && !hle_test_sparse_file(fill, fill_bytes)) {
+            sr_hle_test_set_memstick_used_clusters(used);
+            seam_used = 1;
+        }
+        snprintf(what, sizeof(what), "%u clusters in use: a game is told of 65535 clusters, %u free",
+                 used, k_case[i].shown);
+        expect(io_memstick_capacity(info) && info[0] == 65535u && info[1] == k_case[i].shown &&
+                   info[2] == 65535u * 64u && info[3] == 512u && info[4] == 64u, what);
+        snprintf(what, sizeof(what), "%u clusters in use: neither byte count is negative as a signed "
+                 "32-bit value (#3363)", used);
+        expect((int32_t)(info[0] * info[3] * info[4]) > 0 &&
+                   (int32_t)(info[1] * info[3] * info[4]) >= 0, what);
+        snprintf(what, sizeof(what), "%u clusters in use: the save size calls have the same figure", used);
+        expect(sr_hle_memstick_free_bytes(&bytes) && bytes == (uint64_t)k_case[i].shown * 32768u, what);
+
+        snprintf(what, sizeof(what), "%u clusters in use: a SAVE %s", used,
+                 k_case[i].saves ? "lands" : "answers the full-volume SAVE error");
+        expect(sdt_full_save("NEWSAVE") == (k_case[i].saves ? 0u : 0x80110383u), what);
+        snprintf(what, sizeof(what), "%u clusters in use: the save folder is %s", used,
+                 k_case[i].saves ? "whole" : "not left behind");
+        expect(k_case[i].saves ? sdt_all(slot, 2) : !nk_platform_dir_exists(slot), what);
+        nk_platform_remove_tree(slot, NULL);
+
+        fd_set_path(&cpu, PATH_ADDR, "ms0:/ONE.BIN");
+        const uint32_t fd = sr_hle_test_io_open(&cpu);
+        expect(fd < 64u, "the 2 GB test opens a file on the stick");
+        if (fd < 64u) {
+            fd_set_write(&cpu, fd, PAYLOAD_ADDR, 1u);
+            snprintf(what, sizeof(what), "%u clusters in use: a one-byte sceIoWrite %s", used,
+                     used < CARD ? "lands" : "answers 0x8001001C");
+            expect(sr_hle_test_io_write(&cpu) == (used < CARD ? 1u : 0x8001001cu), what);
+            memset(&cpu, 0, sizeof cpu);
+            cpu.r[4] = fd;
+            (void)sr_hle_test_io_close(&cpu);
+        }
+        remove(small_host);
+        remove(fill);
+        sr_hle_test_set_memstick_used_clusters(0u);
+    }
+    if (seam_used)
+        printf("NOTE: no sparse files here; the 2 GB cases used the used-clusters seam\n");
+
+    /* The drive's real free space still limits, however little is on the stick. */
+    sr_hle_test_set_host_capacity(tight_host);
+    sr_hle_test_set_memstick_used_clusters(70000u);
+    expect(io_memstick_capacity(info) && info[1] == 10u,
+           "a drive with ten free clusters is what a game is told, with 2 GB on the stick");
+    sr_hle_test_set_memstick_used_clusters(0u);
+    sr_hle_test_set_host_capacity(full_host);
+    expect(io_memstick_capacity(info) && info[1] == 0u, "a full drive reports no free space");
+    expect(sdt_full_save("NEWSAVE") == 0x80110383u && !nk_platform_dir_exists(slot),
+           "and a SAVE on it answers the full-volume SAVE error, leaving no save folder");
+
+    /* A full drive can refuse the save's folders themselves. A file in the way of the save's own
+     * folder, and then of PSP/, stands for that refusal: on a full drive the game learns that it
+     * is full, with room it is an access error.
+     * MUTANT: do_save answers the access error whenever the save's folder cannot be made -- the
+     *   first full-drive check fails.
+     * MUTANT: savedata_run answers the access error whenever PSP/SAVEDATA cannot be made -- the
+     *   second one fails. */
+    for (int level = 0; level < 2; level++) {
+        if (level) snprintf(fill, sizeof(fill), "%s/PSP", root);
+        else snprintf(fill, sizeof(fill), "%s", slot);
+        nk_platform_remove_tree(fill, NULL);
+        expect(sdt_write(fill, "x", 1u), "the test puts a file in the way of a save folder");
+        snprintf(what, sizeof(what), "%s that a full drive refuses is the full-volume SAVE error",
+                 level ? "PSP/SAVEDATA" : "a save's folder");
+        sr_hle_test_set_host_capacity(full_host);
+        expect(sdt_full_save("NEWSAVE") == 0x80110383u, what);
+        sr_hle_test_set_host_capacity(roomy_host);
+        expect(sdt_full_save("NEWSAVE") == 0x80110385u, "and with room it is the SAVE access error");
+        remove(fill);
+    }
+
+    sr_hle_test_set_host_capacity(NULL);
+    s_det_clock = saved_det_clock;
+    sdt_root_end(root, old);
+}
+
+/* #5630: a write follows a running figure of the card's free space instead of walking the whole
+ * stick folder for every cluster. After every step of a random series of guest writes, gaps,
+ * truncations, deletes, renames and SAVEs on a small card, the figure is never more than a fresh
+ * walk finds, and a write lands exactly when the walk before it had room.
+ *
+ * MUTANT: an admitted growth is not taken off the running figure -- it is more than the walk.
+ * MUTANT: a write that the running figure has no room for is refused without a new walk -- a
+ *   write after a delete is refused although the walk had room.
+ * MUTANT: every admission walks -- 64 clusters take 64 walks. */
+extern uint32_t sr_hle_test_memstick_walks(void);
+extern int sr_hle_test_memstick_running(uint64_t *free_clusters);
+extern int sr_hle_test_memstick_walked(uint64_t *free_clusters);
+extern void sr_hle_test_memstick_running_due(uint32_t ms);
+extern void sr_hle_test_set_memstick_walk_hook(void (*hook)(void));
+static uint32_t ms_running_random(uint32_t *state) {
+    *state ^= *state << 13;
+    *state ^= *state >> 17;
+    *state ^= *state << 5;
+    return *state;
+}
+static char s_ms_vanish_path[512];
+static void ms_vanish(void) { nk_platform_remove_tree(s_ms_vanish_path, NULL); }
+static void test_memstick_running_free_matches_a_walk(void) {
+    enum { PATH_ADDR = 0x09010000u, PATH2_ADDR = 0x09011000u, PAYLOAD_ADDR = 0x09020000u,
+           CLUSTER = 32768u, NO_FREE_SPACE = 0x8001001cu, CARD = 14u, STEPS = 1500u };
+    static const char root[] = HLE_BUILD_ROOT "/hle_memstick_running";
+    static const char *const k_name[3] = { "ms0:/A.BIN", "ms0:/B.BIN", "ms0:/C.BIN" };
+    char *old = sdt_root_begin(root);
+    char path[512], what[256];
+    uint32_t info[5], rng = 0x5630u, landed = 0, refused = 0, more = 0, wrong = 0, followed = 0;
+    CpuState cpu;
+    const int saved_det_clock = s_det_clock;
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    s_det_clock = 1;
+    sr_hle_test_set_memstick_card_clusters(CARD);
+    expect(io_memstick_capacity(info) && info[1] == CARD, "the running-figure test has an empty card");
+
+    for (uint32_t step = 0; step < STEPS; step++) {
+        const uint32_t op = ms_running_random(&rng) % 16u;
+        const char *name = k_name[ms_running_random(&rng) % 3u];
+        fd_host_path(path, sizeof path, name);
+        if (op < 12u) {
+            /* 0-8 at the end, 9-10 at a random offset (a gap, or inside), 11 after a truncation. */
+            fd_set_path(&cpu, PATH_ADDR, name);
+            if (op != 11u) cpu.r[5] = 0x0202u;   /* PSP_O_WRONLY | PSP_O_CREAT */
+            const uint32_t fd = sr_hle_test_io_open(&cpu);
+            const long size = hle_test_host_file_size(path);
+            if (fd >= 64u || size < 0) { wrong++; continue; }
+            const uint32_t at = op < 9u ? (uint32_t)size
+                              : op < 11u ? ms_running_random(&rng) % (8u * CLUSTER) : 0u;
+            const uint32_t count = 1u + ms_running_random(&rng) % (3u * CLUSTER);
+            const uint32_t end = at + count > (uint32_t)size ? at + count : (uint32_t)size;
+            const uint32_t need = (end + CLUSTER - 1u) / CLUSTER -
+                                  ((uint32_t)size + CLUSTER - 1u) / CLUSTER;
+            uint64_t room = 0;
+            if (!sr_hle_test_memstick_walked(&room)) wrong++;
+            memset(&cpu, 0, sizeof cpu);
+            cpu.r[4] = fd;
+            cpu.r[5] = at;
+            if (sr_hle_test_io_lseek32(&cpu) != at) wrong++;
+            fd_set_write(&cpu, fd, PAYLOAD_ADDR, count);
+            const uint32_t rc = sr_hle_test_io_write(&cpu);
+            if (rc != (need <= room ? count : NO_FREE_SPACE)) wrong++;
+            if (rc == count) landed++;
+            else refused++;
+            memset(&cpu, 0, sizeof cpu);
+            cpu.r[4] = fd;
+            if (sr_hle_test_io_close(&cpu) != 0u) wrong++;
+        } else if (op < 14u) {
+            fd_set_path(&cpu, PATH_ADDR, name);
+            (void)sr_hle_test_io_remove(&cpu);   /* it may not be there */
+        } else if (op == 14u) {
+            fd_set_path(&cpu, PATH2_ADDR, k_name[ms_running_random(&rng) % 3u]);
+            fd_set_path(&cpu, PATH_ADDR, name);
+            cpu.r[5] = PATH2_ADDR;
+            (void)sr_hle_test_io_rename(&cpu);   /* refused onto a file that is there */
+        } else {
+            (void)sdt_full_save("NEWSAVE");      /* full or not, as the card has it */
+        }
+        uint64_t running = 0, walked = 0;
+        if (!sr_hle_test_memstick_walked(&walked)) wrong++;
+        if (sr_hle_test_memstick_running(&running)) {
+            followed++;
+            if (running > walked) more++;
+        }
+    }
+    snprintf(what, sizeof what, "%u of %u random steps left the running figure above a walk's", more, STEPS);
+    expect(more == 0u && followed > STEPS / 2u, what);
+    snprintf(what, sizeof what, "%u random writes landed and %u were refused, each as a walk decides "
+             "(%u did not)", landed, refused, wrong);
+    expect(wrong == 0u && landed > 100u && refused > 100u, what);
+
+    /* A long write on a stick with many files: one walk, not one for each cluster. */
+    sr_hle_test_set_memstick_card_clusters(0u);
+    nk_platform_remove_tree(root, NULL);
+    nk_platform_mkdir_p(root);
+    for (int i = 0; i < 200; i++) {
+        snprintf(path, sizeof path, "%s/F%03d.BIN", root, i);
+        (void)sdt_write(path, "x", 1u);
+    }
+    sr_hle_test_memstick_running_due(0u);
+    fd_set_path(&cpu, PATH_ADDR, "ms0:/LONG.BIN");
+    uint32_t fd = sr_hle_test_io_open(&cpu);
+    uint32_t walks = sr_hle_test_memstick_walks(), bad = 0;
+    for (int i = 0; i < 64 && fd < 64u; i++) {
+        fd_set_write(&cpu, fd, PAYLOAD_ADDR, CLUSTER);
+        if (sr_hle_test_io_write(&cpu) != CLUSTER) bad++;
+    }
+    walks = sr_hle_test_memstick_walks() - walks;
+    snprintf(what, sizeof what, "64 clusters written to a stick of 200 files take %u walks", walks);
+    expect(fd < 64u && bad == 0u && walks >= 1u && walks <= 3u, what);
+    memset(&cpu, 0, sizeof cpu);
+    cpu.r[4] = fd;
+    if (fd < 64u) (void)sr_hle_test_io_close(&cpu);
+    walks = sr_hle_test_memstick_walks();
+    expect(sdt_full_save("NEWSAVE") == 0u && sr_hle_test_memstick_walks() - walks <= 1u,
+           "and a SAVE of six files takes at most one more");
+
+    /* Another program's file: a capacity query sees it at once, a write when the figure is due. */
+    nk_platform_remove_tree(root, NULL);
+    nk_platform_mkdir_p(root);
+    sr_hle_test_set_memstick_card_clusters(4u);
+    expect(io_memstick_capacity(info) && info[1] == 4u, "a four-cluster card is empty");
+    snprintf(path, sizeof path, "%s/OTHER.BIN", root);
+    static uint8_t other[4u * 32768u];
+    expect(sdt_write(path, other, sizeof other), "another program fills it");
+    /* The figure falls due as host time passes, not only by the seam.
+     * MUTANT: the figure's age is read from sr_perf_now_ns, which stands still while the
+     *   performance counters are off -- it never falls due. */
+    sr_hle_test_memstick_running_due(40u);
+#ifdef _WIN32
+    Sleep(150);
+#else
+    usleep(150000);
+#endif
+    expect(io_memstick_card_admits(0u, 1u, NULL, NULL) == 0, "a write sees that once the figure is due");
+    remove(path);
+    expect(io_memstick_capacity(info) && info[1] == 4u, "a capacity query sees the file go at once");
+    expect(sdt_write(path, other, sizeof other) && io_memstick_capacity(info) && info[1] == 0u &&
+               io_memstick_card_admits(0u, 1u, NULL, NULL) == 0,
+           "and come back, and the next write follows the query");
+    remove(path);
+
+    /* A file, then a folder, that vanishes during the walk counts for nothing and fails nothing.
+     * MUTANT: the walk fails on an entry it cannot find -- the query answers a host I/O error. */
+    for (int folder = 0; folder < 2; folder++) {
+        snprintf(s_ms_vanish_path, sizeof s_ms_vanish_path, "%s/GONE", root);
+        if (folder) nk_platform_mkdir_p(s_ms_vanish_path);
+        snprintf(path, sizeof path, folder ? "%s/GONE/IN.BIN" : "%s/GONE", root);
+        expect(sdt_write(path, other, sizeof other), "the vanishing entry is there");
+        sr_hle_test_set_memstick_walk_hook(ms_vanish);
+        info[1] = 0u;
+        expect(io_memstick_capacity(info) && info[1] == 4u && nk_platform_path_missing(s_ms_vanish_path),
+               folder ? "a folder that vanishes during the walk counts for nothing"
+                      : "a file that vanishes during the walk counts for nothing");
+        sr_hle_test_set_memstick_walk_hook(NULL);
+    }
+
+    sr_hle_test_set_memstick_card_clusters(0u);
+    s_det_clock = saved_det_clock;
     sdt_root_end(root, old);
 }
 
@@ -36562,6 +37007,18 @@ static uint32_t td24b_dispatch4(uint32_t nid, uint32_t a0, uint32_t a1,
     return sr_syscall(&cpu, nid);
 }
 
+/* PSP-HLE-HPRM-002 hk-key-0 and hk-key-1 (#5678, 2026-12-23, PSP-3000, no remote plugged in). */
+static void test_hprm_current_key(void) {
+    const uint32_t out = 0x08900000u;
+    MEM_W32(out, 0xa5a5a5a5u);
+    MEM_W32(out + 4u, 0xa5a5a5a5u);
+    expect(td24b_dispatch4(0x1910b327u, out, 0u, 0u, 0u) == 0u && MEM_R32(out) == 0u &&
+               MEM_R32(out + 4u) == 0xa5a5a5a5u,
+           "PSP-HLE-HPRM-002 hk-key: sceHprmPeekCurrentKey returns 0 and writes one word, no key");
+    expect(td24b_dispatch4(0x1910b327u, 0u, 0u, 0u, 0u) == 0x800200d3u,
+           "sceHprmPeekCurrentKey refuses a NULL output (UNMEASURED)");
+}
+
 /* #1287: the interrupt manager's sub-interrupt answers, measured on a PSP by pspautotests
  * tests/intr/registersub.expected, releasesub.expected and enablesub.expected at
  * f573fe8c9122a8ff5db4f030d74557bed644b4e0. Each table is the expected file's column of codes
@@ -36910,6 +37367,8 @@ static void test_td24b_cheap_hle_batch(void) {
     sr_hle_test_hprm_set_microphone(1);
     expect(td24b_dispatch4(0x219c58f1u, 0u, 0u, 0u, 0u) == 1u,
            "sceHprmIsMicrophoneExist returns to the measured default when the model reattaches it");
+
+    test_hprm_current_key();
 
     /* scePowerIsLowBattery (0xd3075926): the modeled battery is full, so the default is not low (0);
      * the answer follows the battery model. The PSPSDK header leaves the return encoding undocumented. */
@@ -41182,6 +41641,77 @@ static void test_ctrl_peek_latch_keeps_the_latch(void) {
     sr_hle_test_ctrl_latch_reset();
 }
 
+/* #5600: a gated call with runs_on_press (docs/ENHANCEMENT_CONTRACT.md section 9.2) asks, in every
+ * logic update, whether that update handed the title a new button press. The production read, peek
+ * and latch handlers answer it from the samples they hand over. */
+#define PRESS_READ_BUF FIXTURE_LOW_RAM(0x00241e00u)
+#define NID_CTRL_READ_BUFFER_POSITIVE 0x1f803938u
+#define NID_CTRL_PEEK_BUFFER_POSITIVE 0x3a622550u
+extern void sr_hle_test_ctrl_ring_reset(void);
+static void test_ctrl_new_press_marks_its_logic_update(void) {
+    static uint32_t updates;
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_ctrl_ring_reset();
+    sr_enhancement_register_updates(NULL);
+    sr_hle_test_ctrl_push_sample(PSP_CTRL_CROSS_BIT);
+    expect(td24b_dispatch4(NID_CTRL_READ_BUFFER_POSITIVE, PRESS_READ_BUF, 1u, 0u, 0u) == 1u &&
+               !sr_enhancement_pad_press(),
+           "press gate: without a 60 FPS package a press marks nothing");
+
+    sr_hle_test_ctrl_ring_reset();
+    updates = 6u;
+    sr_enhancement_register_updates(&updates);
+    expect(!sr_enhancement_pad_press(), "press gate: no press before the first read");
+    int seen[6];
+    const uint32_t held[6] = { 0u, PSP_CTRL_CROSS_BIT, PSP_CTRL_CROSS_BIT,
+                               PSP_CTRL_CROSS_BIT | PSP_CTRL_CIRCLE_BIT, 0u, PSP_CTRL_CROSS_BIT };
+    for (int i = 0; i < 6; i++) {
+        updates++;
+        sr_hle_test_ctrl_push_sample(held[i]);
+        (void)td24b_dispatch4(NID_CTRL_READ_BUFFER_POSITIVE, PRESS_READ_BUF, 1u, 0u, 0u);
+        seen[i] = sr_enhancement_pad_press() != 0;
+    }
+    expect(!seen[0] && seen[1] && !seen[2] && seen[3] && !seen[4] && seen[5],
+           "press gate: a press, a second button and a press after a release each mark their own update; "
+           "a held button and a release mark none");
+    updates++;
+    expect(!sr_enhancement_pad_press(), "press gate: the mark ends with its update");
+
+    /* A peek hands the press over first; the read of the same sample is no second press. */
+    sr_hle_test_ctrl_push_sample(0u);
+    (void)td24b_dispatch4(NID_CTRL_READ_BUFFER_POSITIVE, PRESS_READ_BUF, 1u, 0u, 0u);
+    sr_hle_test_ctrl_push_sample(PSP_CTRL_CROSS_BIT);
+    updates++;
+    (void)td24b_dispatch4(NID_CTRL_PEEK_BUFFER_POSITIVE, PRESS_READ_BUF, 1u, 0u, 0u);
+    expect(sr_enhancement_pad_press(), "press gate: a peek that hands over a press marks its update");
+    updates++;
+    (void)td24b_dispatch4(NID_CTRL_READ_BUFFER_POSITIVE, PRESS_READ_BUF, 1u, 0u, 0u);
+    expect(!sr_enhancement_pad_press(), "press gate: reading the peeked sample is not a new press");
+
+    /* A tap between two reads that take several samples: down and up again. */
+    sr_hle_test_ctrl_push_sample(0u);
+    sr_hle_test_ctrl_push_sample(PSP_CTRL_CIRCLE_BIT);
+    sr_hle_test_ctrl_push_sample(0u);
+    updates++;
+    (void)td24b_dispatch4(NID_CTRL_READ_BUFFER_POSITIVE, PRESS_READ_BUF, 4u, 0u, 0u);
+    expect(sr_enhancement_pad_press(), "press gate: a tap inside one read of several samples marks its update");
+
+    /* The latch reports transitions itself. */
+    sr_hle_test_ctrl_latch_reset();
+    updates++;
+    (void)ctrl_read_latch(CTRL_LATCH_OUT);
+    expect(!sr_enhancement_pad_press(), "press gate: a latch read with no transition marks none");
+    sr_hle_test_ctrl_push_sample(PSP_CTRL_CROSS_BIT);
+    updates++;
+    (void)ctrl_read_latch(CTRL_LATCH_OUT);
+    expect(sr_enhancement_pad_press(), "press gate: a latch read that reports a press marks its update");
+    sr_enhancement_register_updates(NULL);
+    expect(!sr_enhancement_pad_press(), "press gate: a program with no counter has no mark left");
+    sr_hle_test_ctrl_ring_reset();
+    sr_hle_test_ctrl_latch_reset();
+}
+
 /* sceKernelDevkitVersion (0x3fc9ae6a): PSP-3000 6.61 oracle 2026-10-15, record PSP-SYSTEM-001 (case
  * model-profile), measured word 0x06060110. The literal here is the measurement; the handler returns
  * SR_PSP_FIRMWARE_DEVKIT_VERSION from src/rt/sdkver.h, so a drift in either one fails this test. */
@@ -44224,6 +44754,79 @@ static void test_ge_raster_cells_match_psp(void) {
         }
         expect(msynced && named > 0 && caught == named && wrong == named,
                "each wrong PSP-GE-RASTER-001 raster rule fails exactly its named PSP cells");
+    }
+}
+
+/* The DXT cells of PSP-GE-FAMILY-001 (#2808, 2026-12-23, PSP-3000, system software 6.61): four
+ * generated 4x4 blocks drawn 1:1 with REPLACE/RGBA into the PSP-GE-RASTER-001 window over black,
+ * or, for the alpha, over white with blend factors FIX 0 and source alpha. */
+static const struct {
+    const char *name;
+    uint8_t seed, first, format, alpha;     /* first: the first block's byte in the seed's stream */
+    uint64_t psp;
+} s_dxt_psp[] = {
+    {"tx-dxt1-a", 9u, 0u, 8u, 0u, 0xc43ada65116a9c75ull},
+    {"tx-dxt1-b", 9u, 32u, 8u, 0u, 0x3ffee2f5d6575d99ull},
+    {"tx-dxt3-a", 10u, 0u, 9u, 0u, 0x4eec09a3c9e9d173ull},
+    {"tx-dxt3-b", 10u, 64u, 9u, 0u, 0x68a371e9a5fb1053ull},
+    {"tx-dxt5-a", 11u, 0u, 10u, 0u, 0x9c62d144234fbb7aull},
+    {"tx-dxt5-b", 11u, 64u, 10u, 0u, 0x25c591f7a8f6c0daull},
+    {"al-dxt1", 9u, 0u, 8u, 1u, 0x2590af3457808025ull},
+    {"al-dxt3", 10u, 0u, 9u, 1u, 0x871bd92e5f98d045ull},
+    {"al-dxt5-a", 11u, 0u, 10u, 1u, 0x0eeb6795f3aaa03aull},
+    {"al-dxt5-b", 11u, 64u, 10u, 1u, 0x24276e2096927959ull},
+};
+
+/* Byte `i` of the probe's generated stream `seed`. */
+static uint8_t dxt_byte(uint32_t seed, uint32_t i) {
+    uint32_t x = seed * 0x9e3779b9u + i * 0x85ebca6bu + 0x165667b1u;
+    x ^= x >> 15;
+    x *= 0x2c1b3c6du;
+    x ^= x >> 12;
+    x *= 0x297a2d39u;
+    x ^= x >> 15;
+    return (uint8_t)(x >> 24);
+}
+
+static void test_dxt_blocks_match_psp(void) {
+    CpuState cpu;
+    reset_fixture();
+    sr_hle_init();
+    const uint32_t list = 0x08900000u, vtx = 0x08904000u, blocks = 0x08910000u;
+    const uint32_t fb = 0x04000000u + GR_FB_OFFSET;
+    uint32_t tex[GR_T_COUNT];
+    for (uint32_t t = 0; t < GR_T_COUNT; t++) tex[t] = blocks;
+    for (size_t k = 0; k < sizeof(s_dxt_psp) / sizeof(s_dxt_psp[0]); k++) {
+        struct gr_cell c = {.name = s_dxt_psp[k].name, .kind = GR_K_SPRITE, .psm = 3u, .tex = GR_T_8888};
+        uint32_t px[GR_N];
+        c.w[0] = 0xc3000000u | s_dxt_psp[k].format;
+        if (s_dxt_psp[k].alpha) {
+            c.w[1] = 0x21000001u;
+            c.w[2] = 0xdf00002au;
+        }
+        for (uint32_t i = 0; i < 64u; i++)
+            MEM_W8(blocks + i, dxt_byte(s_dxt_psp[k].seed, s_dxt_psp[k].first + i));
+        memset(SR_HOST(fb), 0, GR_STRIDE * GR_ROWS * 4u);
+        for (uint32_t i = 0; i < GR_N; i++)
+            MEM_W32(fb + ((GR_WY + i / GR_WW) * GR_STRIDE + GR_WX + i % GR_WW) * 4u,
+                    s_dxt_psp[k].alpha ? 0xffffffffu : 0u);
+        (void)gr_vertices(&c, (uint32_t *)SR_HOST(vtx));
+        (void)gr_list(&c, vtx, tex, 0u, (uint32_t *)SR_HOST(list));
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = list;
+        const uint32_t qid = sr_syscall(&cpu, NID_SCE_GE_LIST_ENQUEUE);
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = qid;
+        const uint32_t sync = sr_syscall(&cpu, NID_SCE_GE_LIST_SYNC);
+        for (uint32_t i = 0; i < GR_N; i++)
+            px[i] = MEM_R32(fb + ((GR_WY + i / GR_WW) * GR_STRIDE + GR_WX + i % GR_WW) * 4u);
+        const uint64_t digest = gr_digest(px);
+        char msg[96];
+        snprintf(msg, sizeof(msg), "PSP-GE-FAMILY-001 %s: the DXT window matches the PSP", c.name);
+        if (digest != s_dxt_psp[k].psp)
+            fprintf(stderr, "  %s: 0x%016llx, first pixels %08x %08x\n", c.name,
+                    (unsigned long long)digest, (unsigned)px[0], (unsigned)px[1]);
+        expect(sync == 0u && digest == s_dxt_psp[k].psp, msg);
     }
 }
 
@@ -84410,6 +85013,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_refer_system_status();
     test_ctrl_read_latch();
     test_ctrl_peek_latch_keeps_the_latch();
+    test_ctrl_new_press_marks_its_logic_update();
     test_sysreg_persistence_round_trip();
     test_sysreg_corrupt_overlay();
     test_deterministic_identity_is_never_flushed_to_the_overlay();
@@ -84492,6 +85096,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_memstick_capacity_is_fixed_under_the_deterministic_clock();
     test_memstick_card_limits_writes();
     test_memstick_card_admission_edges();
+    test_io_open_never_empties_a_file_that_is_there();
     test_savedata_getsize_free_space();
     test_savedata_list_selection();
     test_savedata_list_in_window();
@@ -84503,6 +85108,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_host_out_of_memory_reading_sfo();
     test_savedata_empty_stick_and_broken_saves();
     test_savedata_save_respects_the_card();
+    test_savedata_shared_stick_beyond_2gb();
+    test_memstick_running_free_matches_a_walk();
     test_savedata_commit_faults();
     test_savedata_recovery_refused_named();
     test_savedata_refused_names_kept_apart();
@@ -84593,6 +85200,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_stall_alias_linear_from_uncached_list();
     test_ge_linear_filter_stays_inside_region();
     test_ge_raster_cells_match_psp();
+    test_dxt_blocks_match_psp();
     test_ge_weight_cells_match_psp();
     test_ge_alpha_only_clear_keeps_colour_under_dither();
     test_ge_depth_bounds_and_through_z_match_psp();
