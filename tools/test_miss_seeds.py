@@ -949,6 +949,230 @@ class AnalysisSeedTests(_Fixture):
                       f"on an executed word at 0x{IMPORT_SITE:08x}", result.stderr)
 
 
+FUNC, OBJECT = 2, 1
+
+
+def _with_sections(blob, symbols=(), debug_frame=None, relocations=None, entry_size=16):
+    """``_synthetic_elf`` bytes with a ``.symtab`` of (value, size, type, section index) added,
+    and a ``.debug_frame`` and PSP relocations of (offset, type) when given."""
+    out = bytearray(blob)
+    shoff, = struct.unpack_from("<I", out, 32)
+    count, names_index = struct.unpack_from("<HH", out, 48)
+    headers = [list(struct.unpack_from("<10I", out, shoff + 40 * i)) for i in range(count)]
+    names = bytes(out[headers[names_index][4]:headers[names_index][4] + headers[names_index][5]])
+
+    def add(name, kind, data, entry=0, link=0):
+        nonlocal names
+        out.extend(b"\0" * (-len(out) % 4))
+        headers.append([len(names), kind, 0, 0, len(out), len(data), link, 0, 4, entry])
+        names += name + b"\0"
+        out.extend(data)
+
+    table = bytes(16) + b"".join(struct.pack("<IIIBBH", 0, value, size, kind, 0, index)
+                                 for value, size, kind, index in symbols)
+    add(b".symtab", 2, table, entry_size)
+    if debug_frame is not None:
+        add(b".debug_frame", 1, debug_frame)
+    if relocations is not None:
+        add(b".rel.data", 0x700000A0, b"".join(struct.pack("<II", *item) for item in relocations), 8)
+    headers[names_index][4:6] = [len(out), len(names)]
+    out.extend(names + b"\0" * (-len(names) % 4))
+    struct.pack_into("<I", out, 32, len(out))
+    struct.pack_into("<H", out, 48, len(headers))
+    for header in headers:
+        out.extend(struct.pack("<10I", *header))
+    return bytes(out)
+
+
+def _debug_frame(ranges, version=1, augmentation=b"\0"):
+    """One CIE and an FDE per (start, size), as a PSP compiler lays them out."""
+    cie = struct.pack("<I", 0xFFFFFFFF) + bytes([version]) + augmentation + b"\x01\x7c\x1f\x0c\x1d\0"
+    cie += b"\0" * (-len(cie) % 4)
+    out = struct.pack("<I", len(cie)) + cie
+    for start, size in ranges:
+        out += struct.pack("<4I", 12, 0, start, size)
+    return out
+
+
+class SymbolSeedTests(_Fixture):
+    """Checked ELF symbol and DWARF evidence (#3912), on synthetic images."""
+
+    #: Both functions of WORDS: the entry, and the target no analysis without seeds finds.
+    GOOD = ((ENTRY, 32, FUNC, 1), (TARGET, 12, FUNC, 1))
+
+    def evidence(self, symbols, e_type=2, base=None, blob=None):
+        image = blob if blob is not None else _synthetic_elf(WORDS, ENTRY, e_type=e_type)
+        return miss_seeds.symbol_evidence(analyze.Elf(_with_sections(image, symbols), base=base))
+
+    def assert_reconciled(self, evidence):
+        self.assertEqual(len(evidence.accepted) + sum(evidence.rejected.values()), evidence.total)
+
+    def test_an_image_without_a_symbol_table_has_no_evidence(self):
+        self.assertIsNone(miss_seeds.symbol_evidence(analyze.Elf(str(self.elf_path))))
+
+    def test_virtual_and_section_relative_values_name_the_same_functions(self):
+        functions = {ENTRY: ENTRY + 32, TARGET: TARGET + 12}
+        self.assertEqual(self.evidence(self.GOOD).accepted, functions)
+        relative = [(value - ENTRY, size, kind, index) for value, size, kind, index in self.GOOD]
+        self.assertEqual(self.evidence(relative, e_type=1).accepted, functions)
+        # The same offsets are no addresses of this image's code when read as virtual ones.
+        self.assertEqual(self.evidence(relative).accepted, {})
+
+    def test_a_rebased_module_gives_guest_addresses_and_lists_relocation_targets_only(self):
+        words = {address - ENTRY: word for address, word in WORDS.items()}
+        base = 0x08804000
+        interior = 8                       # an address inside the entry function
+        pointers = (TARGET - ENTRY, interior)
+        image = _synthetic_elf(words, 0, pointers=pointers, e_type=analyze.ET_SCE_PRX)
+        data = 0x100                       # where _synthetic_elf puts .data
+        relocations = [(data, 2), (data + 4, 2)]   # R_MIPS_32
+        symbols = [(value - ENTRY, size, kind, index) for value, size, kind, index in self.GOOD]
+        elf = analyze.Elf(_with_sections(image, symbols, relocations=relocations), base=base)
+        evidence = miss_seeds.symbol_evidence(elf)
+        self.assertEqual(evidence.accepted, {base: base + 32, base + TARGET - ENTRY: base + TARGET - ENTRY + 12})
+        self.assertEqual(evidence.relocation_candidates, {base + interior})
+        self.assertNotIn(base + interior, evidence.accepted)
+
+    def test_each_bad_symbol_is_counted_under_its_own_reason(self):
+        text_end = max(WORDS) + 4
+        cases = {
+            miss_seeds.NOT_A_FUNCTION: (ENTRY, 32, OBJECT, 1),
+            miss_seeds.UNDEFINED: (ENTRY, 32, FUNC, 0),
+            miss_seeds.SPECIAL_SECTION: (ENTRY, 32, FUNC, 0xFFF1),
+            miss_seeds.UNALIGNED: (ENTRY + 2, 32, FUNC, 1),
+            miss_seeds.ZERO_SIZED: (ENTRY, 0, FUNC, 1),
+            miss_seeds.OUTSIDE_SECTION: (text_end - 4, 8, FUNC, 1),
+        }
+        for reason, symbol in cases.items():
+            with self.subTest(reason=reason):
+                evidence = self.evidence([(TARGET, 12, FUNC, 1), symbol])
+                self.assertEqual(evidence.accepted, {TARGET: TARGET + 12})
+                expected = {miss_seeds.NOT_A_FUNCTION: 1}   # the null symbol every table starts with
+                expected[reason] = expected.get(reason, 0) + 1
+                self.assertEqual(evidence.rejected, expected)
+                self.assert_reconciled(evidence)
+        # An odd size and a data section are refused too, and a section index past the table.
+        for symbol, reason in (((ENTRY, 30, FUNC, 1), miss_seeds.UNALIGNED),
+                               ((ENTRY, 32, FUNC, 2), miss_seeds.OUTSIDE_SECTION),
+                               ((ENTRY, 32, FUNC, 99), miss_seeds.SPECIAL_SECTION)):
+            self.assertEqual(self.evidence([symbol]).rejected.get(reason), 1, symbol)
+
+    def test_a_symbol_past_the_segments_file_bytes_is_refused(self):
+        image = bytearray(_synthetic_elf(WORDS, ENTRY))
+        struct.pack_into("<I", image, 52 + 16, TARGET - ENTRY + 8)   # p_filesz: one word short
+        evidence = self.evidence(self.GOOD, blob=bytes(image))
+        self.assertEqual(evidence.accepted, {ENTRY: ENTRY + 32})
+        self.assertEqual(evidence.rejected[miss_seeds.OUTSIDE_SEGMENT], 1)
+        # A segment that is not executable holds no function either.
+        struct.pack_into("<I", image, 52 + 24, 6)
+        self.assertEqual(self.evidence(self.GOOD, blob=bytes(image)).rejected[miss_seeds.OUTSIDE_SEGMENT], 2)
+
+    def test_overlapping_extents_are_all_refused_and_an_alias_counts_once(self):
+        inner = (ENTRY + 8, 8, FUNC, 1)
+        later = (ENTRY + 24, 8, FUNC, 1)
+        evidence = self.evidence([*self.GOOD, inner, later])
+        self.assertEqual(evidence.accepted, {TARGET: TARGET + 12})
+        self.assertEqual(evidence.rejected[miss_seeds.OVERLAPPING], 3)
+        self.assert_reconciled(evidence)
+        aliased = self.evidence([*self.GOOD, self.GOOD[1]])
+        self.assertEqual(set(aliased.accepted), {ENTRY, TARGET})
+        self.assertEqual(aliased.rejected[miss_seeds.DUPLICATE], 1)
+        self.assert_reconciled(aliased)
+
+    def test_a_malformed_symbol_table_is_refused_by_name(self):
+        image = _with_sections(_synthetic_elf(WORDS, ENTRY), self.GOOD, entry_size=12)
+        with self.assertRaisesRegex(miss_seeds.SymbolEvidenceError, "entries of 12"):
+            miss_seeds.symbol_evidence(analyze.Elf(image))
+
+    def test_symbol_seeds_only_add_entries_and_spans(self):
+        elf = analyze.Elf(str(self.elf_path))
+        plain, plain_spans = analyze.analyze(elf)
+        report: dict = {}
+        accepted = self.evidence(self.GOOD).accepted
+        seeded, spans = analyze.analyze(elf, seeds=set(accepted), report=report,
+                                        seed_check=codegen.emitter_seed_check(elf))
+        self.assertEqual(seeded, plain | {TARGET})
+        self.assertEqual(report["miss_seeds"], {ENTRY: "known", TARGET: "applied"})
+
+        def owned(ranges):
+            return {address for lo, hi in ranges for address in range(lo, hi, 4)}
+        self.assertLessEqual(owned(plain_spans), owned(spans))
+
+    def test_a_symbol_table_alone_changes_no_default_output(self):
+        outputs = []
+        for name, blob in (("bare", self.elf_path.read_bytes()),
+                           ("symbols", _with_sections(self.elf_path.read_bytes(), self.GOOD))):
+            folder = self.work / name
+            folder.mkdir()
+            (folder / "guest.elf").write_bytes(blob)
+            result = subprocess.run([sys.executable, str(ROOT / "tools" / "codegen.py"), "guest.elf", "out.c"],
+                                    cwd=folder, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            outputs.append({path.name: path.read_bytes() for path in folder.glob("out*.[ch]")})
+        self.assertTrue(outputs[0])
+        self.assertEqual(outputs[0], outputs[1])
+
+    def test_dwarf_ranges_are_compared_with_the_symbols(self):
+        accepted = self.evidence(self.GOOD).accepted
+        for ranges, expected in (
+                (((ENTRY, 32), (TARGET, 12)), {"equal": 2}),
+                (((ENTRY, 28), (0, 0)), {"different-end": 1, "symbol-only": 1}),
+                (((ENTRY, 32), (ENTRY + 32, 8)), {"equal": 1, "symbol-only": 1, "dwarf-only": 1})):
+            with self.subTest(ranges=ranges):
+                elf = analyze.Elf(_with_sections(_synthetic_elf(WORDS, ENTRY), self.GOOD, _debug_frame(ranges)))
+                found = miss_seeds.dwarf_frame_ranges(elf)
+                self.assertEqual(found, {start: start + size for start, size in ranges if size})
+                counts = miss_seeds.compare_dwarf(accepted, found)
+                self.assertEqual({name: count for name, count in counts.items() if count}, expected)
+
+    def test_a_dwarf_form_the_reader_does_not_know_is_refused_by_name(self):
+        good = _debug_frame(((ENTRY, 32),))
+        for blob, message in ((_debug_frame((), version=9), "unknown version"),
+                              (_debug_frame((), augmentation=b"zR\0"), "augmentation"),
+                              (struct.pack("<I", 0xFFFFFFFF) + good, "not 32-bit DWARF"),
+                              (good[:-4], "truncated"), (good + b"\0", "truncated"),
+                              (good[:-12] + struct.pack("<3I", 4, ENTRY, 32), "names no CIE")):
+            with self.subTest(message=message), self.assertRaisesRegex(miss_seeds.SymbolEvidenceError, message):
+                miss_seeds.dwarf_frame_ranges(analyze.Elf(
+                    _with_sections(_synthetic_elf(WORDS, ENTRY), self.GOOD, blob)))
+        relocatable = _with_sections(_synthetic_elf(WORDS, ENTRY, e_type=1), self.GOOD, good)
+        with self.assertRaisesRegex(miss_seeds.SymbolEvidenceError, "relocations"):
+            miss_seeds.dwarf_frame_ranges(analyze.Elf(relocatable))
+
+    def test_the_symbols_command_writes_a_list_the_build_takes(self):
+        elf, seeds = self.work / "with_symbols.elf", self.work / "symbol_seeds.txt"
+        elf.write_bytes(_with_sections(self.elf_path.read_bytes(), self.GOOD, _debug_frame(((ENTRY, 32),))))
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(miss_seeds.main(["symbols", f"--elf={elf}", f"--out={seeds}"]), 0)
+        self.assertEqual(output.getvalue().splitlines(), [
+            "SYMBOL_SEEDS total=3 accepted=2 rejected=1 relocation_candidates=0 out=symbol_seeds.txt",
+            "SYMBOL_SEEDS rejected not-a-function=1",
+            "SYMBOL_SEEDS debug_frame different-end=0 dwarf-only=0 equal=1 symbol-only=1"])
+        result = subprocess.run([sys.executable, str(ROOT / "tools" / "analyze.py"), str(elf),
+                                 f"--miss-seeds={seeds}", "--quiet"], cwd=ROOT, capture_output=True, text=True)
+        self.assertIn("MISS_SEEDS_APPLIED seeds=2 applied=1 known=1 ignored=0", result.stdout)
+        # An image without a table writes nothing.
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(miss_seeds.main(["symbols", f"--elf={self.elf_path}", f"--out={seeds}.none"]), 1)
+        self.assertIn("no .symtab", errors.getvalue())
+        self.assertFalse(Path(f"{seeds}.none").exists())
+
+    @unittest.skipUnless(shutil.which("mipsel-linux-gnu-gcc"),
+                         "TOOLCHAIN_MISSING: mipsel-linux-gnu-gcc is required to build a real symbol table")
+    def test_a_compiled_image_gives_the_same_extents_twice(self):
+        source, elf = self.work / "real.c", self.work / "real.elf"
+        source.write_text("int leaf(int a) { return a * 3; }\n"
+                          "int (*volatile table[1])(int) = { leaf };\n"
+                          "int __start(void) { return table[0](1); }\n", encoding="ascii")
+        subprocess.run(["mipsel-linux-gnu-gcc", "-g", "-O1", "-march=mips2", "-mabi=32", "-mno-abicalls", "-fno-pic",
+                        "-G0", "-nostdlib", "-static", "-Ttext=0x08900000", "-o", str(elf), str(source)], check=True)
+        image = analyze.Elf(str(elf))
+        evidence, ranges = miss_seeds.symbol_evidence(image), miss_seeds.dwarf_frame_ranges(image)
+        self.assertEqual(len(evidence.accepted), 2)
+        self.assertEqual(set(evidence.rejected), {miss_seeds.NOT_A_FUNCTION})
+        self.assertEqual(ranges, evidence.accepted)
+
+
 class MergeCommandTests(_Fixture):
     def test_merge_adds_a_target_inside_a_body_and_drops_a_known_entry(self):
         miss = self.write_seeds(

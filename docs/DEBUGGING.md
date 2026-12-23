@@ -592,6 +592,22 @@ not matched yet. The list is derived from a title's code, so keep it with the ti
 build inputs and out of the repository. A changed list is not a Makefile prerequisite, so
 rebuild the title's `_recomp.c` after merging.
 
+**Seeds from an executable's symbols (#3912).** A few discs carry an executable with its symbol table.
+`miss_seeds.py symbols` writes that table's function symbols as a seed list, which the build takes and judges
+through `--miss-seeds` as above:
+
+```powershell
+python tools/miss_seeds.py symbols --elf <executable> [--base <hex>] --out <seed list>
+```
+
+It accepts a function symbol only with an aligned start and a nonzero aligned size, inside one allocated
+executable section and the file bytes of exactly one executable segment. Every other symbol is counted under
+one named reason, and accepted plus rejected is the table's total. Two extents that overlap are both left
+out, and a size is never guessed. Code addresses that only a relocation names are counted
+(`relocation_candidates`) and never written. When the file has `.debug_frame`, the DWARF ranges are compared
+with the accepted symbols; `.debug_info` is not read. The list and the counts come from the user's own disc,
+so they stay private like any other seed list.
+
 **Code a game installs at run time (#1933).** Some games copy code into their BSS or heap from their
 own data files and call it. No translation covers that code, so the call stops as
 `target-not-executable`, and no interpreter runs it (the PR #118 floor). Setting
