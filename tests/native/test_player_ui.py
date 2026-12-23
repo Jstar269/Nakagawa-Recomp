@@ -14205,6 +14205,22 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertNotIn("READY", ended.upper())
                     self.assertIn("PGD_SETUP_UNAVAILABLE", ended)
 
+    def test_startup_stop_opens_the_games_page_from_the_library(self) -> None:
+        """#5593: the page was opened without naming its game, so with no page opened before it
+        went straight back to the library."""
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            path = Path(tmp) / "session.txt"
+            path.write_bytes(b"BOOT_EVENT phase=window_ready backend=vulkan\n"
+                             b"SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: synthetic detail\n")
+            run = self.run_player(
+                "ready", ("WAIT_MS=1100", "GAME_EXIT=0", "WAIT_MS=500", "CLOSE"),
+                post_build_ready=True, wait_background=True,
+                env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00006", "NK_UI_TEST_GAME_EVENTS": str(path),
+                           "NK_UI_TEST_GAME_EVENTS_IN_LIBRARY": "1"})
+        self.assertEqual(self.screens(run)[-1], ("ready_library", self.TITLE_VIEW[1]))
+        draws = re.findall(r"title_draw running=0 (.*)", str(run["stdout"]))
+        self.assertTrue(draws and "PGD_SETUP_UNAVAILABLE" in draws[-1], draws[-1:])
+
     def test_startup_stop_rejects_malformed_issue(self) -> None:
         stop = "BOOT_EVENT phase=stop reason=semantic-boundary boundary=unsupported-interpreter-form"
         for suffix in (" garbage issue=308", " issue=+308", " issue=0308", " issue=308 extra"):
