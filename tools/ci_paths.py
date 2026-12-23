@@ -249,6 +249,44 @@ def _is_windows_only_test(path: str) -> bool:
     return modules is None or pure.stem in modules
 
 
+@lru_cache(maxsize=1)
+def _tests_listed_by_job() -> dict[str, frozenset[str]] | None:
+    """The ``tools/test_*.py`` modules ``allowed_skips`` (``tools/ci_test_weights.json``) lists for
+    each job's steps, by job, or ``None`` when the list cannot be read.
+
+    The other Python steps skip those tests, and the step an entry names runs them, so this is
+    where to read which modules such a step runs.
+    """
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import ci_test_shards
+
+        listed: dict[str, set[str]] = {}
+        for entry in ci_test_shards.load_weight_data().allowed_skips:
+            if entry.runs_in:
+                listed.setdefault(entry.runs_in.partition(": ")[0], set()).update(
+                    test.split(".", 1)[0] for test in entry.tests)
+        return {job: frozenset(modules) for job, modules in listed.items()}
+    except Exception:
+        return None
+
+
+def _is_android_job_test(path: str) -> bool:
+    """True for a test module ``android_build`` runs, or the ``tools/<subject>.py`` it tests; an
+    unreadable list fails closed (every ``tools/test_*.py`` module).
+
+    The self-hosted pool has no JDK, so on a landing batch the Python shards skip those tests and
+    only ``android_build`` runs them (#5498). ``run_native`` is the flag that starts it.
+    """
+    pure = PurePosixPath(_normalise(path))
+    if pure.parent != PurePosixPath("tools") or pure.suffix != ".py":
+        return False
+    listed = _tests_listed_by_job()
+    if listed is None:
+        return pure.name.startswith("test_")
+    return bool({pure.stem, f"test_{pure.stem}"} & listed.get("android_build", frozenset()))
+
+
 def _is_public_surface(path: str) -> bool:
     """True when the policy publishes this path.
 
@@ -948,9 +986,14 @@ def _native_gate_sources() -> str | None:
     """Text of the build and CI descriptors and tool scripts, or None when unreadable.
 
     Test modules and this classifier are left out: a test that merely names another test
-    is not a gate that runs it. None makes ``_is_unexecuted_test`` answer False, so an
-    unreadable tree keeps every native route.
+    is not a gate that runs it. The modules ``allowed_skips`` lists for a step are added, because
+    a step can read its tests from that list and name none itself. None makes
+    ``_is_unexecuted_test`` answer False, so an unreadable tree keeps every native route.
     """
+
+    listed = _tests_listed_by_job()
+    if listed is None:
+        return None
 
     chunks: list[str] = []
     try:
@@ -963,6 +1006,7 @@ def _native_gate_sources() -> str | None:
             chunks.append(path.read_text(encoding="utf-8", errors="replace"))
     except OSError:
         return None
+    chunks.extend(sorted(frozenset().union(*listed.values())))
     return "\n".join(chunks)
 
 
@@ -1911,7 +1955,14 @@ def classify(
     )
     # A recipe-only Makefile edit still runs every native and Windows gate: those are
     # the jobs that execute recipes, and the edited target may be one of them.
-    run_native = native_without_recipe or makefile_recipe_only or native_test_read_docs
+    # No other job of a landing batch runs the Android job's own tests, so a change to one of
+    # them starts that job, whose condition is this flag.
+    run_native = (
+        native_without_recipe
+        or makefile_recipe_only
+        or native_test_read_docs
+        or any(_is_android_job_test(path) for path in files)
+    )
     # ``security_publication`` was computed and exported but fed no decision at
     # all, so a change to the publication contract itself -- docs/PUBLICATION*,
     # tools/publish_audit.py, the notice audit -- routed no Python gate.  It now

@@ -285,6 +285,13 @@ neither `run_native` nor `run_installer`. `ci_paths.py` imports that selection
 (`_windows_only_test_modules`) instead of keeping a list; when it cannot be computed, every
 `tools/test_*.py` module routes `run_windows`.
 
+A test module that `android_build` runs, and the `tools/<subject>.py` it tests, route `run_native`, the flag that
+starts that job: the self-hosted pool has no JDK, so on a landing batch no other job runs those tests
+([#5498](https://github.com/Jstar269/nakagawa-recomp/issues/5498)). `ci_paths.py` reads the modules from
+`allowed_skips` ([Tests that may skip](#tests-that-may-skip)), so a module listed for the job is routed without
+an edit. `_native_gate_sources` reads the modules of every `runs_in` there too, because a step can take its tests from
+that list and name none; when the list cannot be read, every `tools/test_*.py` module routes `run_native`.
+
 #### Trusted CodeQL on pull requests
 
 `Trusted CodeQL` is the producer of the required `CodeQL` status: GitHub's code scanning
@@ -1697,6 +1704,13 @@ module, and it is CI-protected, as the workflow is. `AllowedSkipTests`
 (`tools/test_ci_test_shards.py`) checks the rules and that every listed test exists;
 `AllowedSkipWiringTests` (`tools/test_public_ci_wiring.py`) checks that every `runs_in` names a step
 that runs its tests.
+
+`runs_in` names a step, not a promise that the step runs for every change: it runs only when its job is routed, and
+some steps run only nightly. A change to `test_android_build` or to another module `android_build` runs
+starts that job ([Tests-only changes](#tests-only-changes)). A change to only `test_showcase`,
+`test_contrib_check`, `test_format_portability_check`, `test_analysis_ir`, `test_profile_zero_e2e` or
+`test_flash0_font` starts no job that runs its listed tests, so the nightly is the first to run them, unless the
+pull request or its landing batch also changes something that routes the job.
 
 ### What hosted CI does not run
 

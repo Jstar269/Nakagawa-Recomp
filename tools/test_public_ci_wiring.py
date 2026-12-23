@@ -1778,7 +1778,8 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
         listed = ci_test_shards.tests_run_in(f"windows_runtime: {_WINDOWS_PACKAGE_STEP}",
                                              ci_test_shards.load_weight_data())
         self.assertIn("test_player_package_determinism.TestPlayerPackageDeterminism", listed)
-        # Every other test of the two package classes: a new one is run here, or by the step it is listed for.
+        # Both package classes are listed here, not a few of their tests. A test missing from the list is
+        # caught by the python_tools step, where it skips and nothing allows that (SKIP_NOT_ALLOWED).
         for module, cls in (("test_production_smoke", "TestProductionSmokePackage"),
                             ("test_player_package_route", "TestPlayerPackageRoute")):
             count = sum(name.startswith(f"{module}.{cls}.") for name in listed)
@@ -7613,6 +7614,24 @@ class AllowedSkipWiringTests(unittest.TestCase):
                         self.assertTrue(self.runs(step, entry.runs_in, test))
                         checked += 1
         self.assertGreater(checked, 20)
+
+    def test_a_test_only_the_pool_skips_routes_the_job_that_runs_it(self) -> None:
+        """#5498: on a landing batch the pool skips these tests, so a change to their module alone must start
+        the job runs_in names; without that a broken test landed green."""
+        checked = set()
+        for entry in self.entries:
+            if entry.runner != "self-hosted" or not entry.runs_in:
+                continue
+            job = entry.runs_in.partition(": ")[0]
+            condition = "\n".join(_ci_job_blocks()[job]).split("    steps:", 1)[0]
+            flags = re.findall(r"needs\.classify\.outputs\.(run_\w+) == 'true'", _uncommented(condition))
+            self.assertTrue(flags, job)
+            for module in sorted({test.split(".", 1)[0] for test in entry.tests}):
+                with self.subTest(job=job, module=module):
+                    routed = ci_paths.classify([f"tools/{module}.py"])
+                    self.assertEqual({flag: routed[flag] for flag in flags}, dict.fromkeys(flags, "true"))
+                    checked.add(module)
+        self.assertLessEqual({"test_android_build", "test_android_toolchain"}, checked)
 
     def test_a_step_that_dropped_the_test_is_caught(self) -> None:
         step = "run: python -m unittest -v test_other.Case.test_a test_kept.Case"

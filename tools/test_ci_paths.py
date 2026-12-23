@@ -1098,8 +1098,10 @@ class CiPathAdversarialTests(unittest.TestCase):
             )
             # A native subject routes the native and Windows jobs unless the test module
             # itself is one no gate runs; a classifier test always routes them. A module that
-            # holds a Windows-only test also routes the Windows job on its own.
-            expected_native = subject_native and not ci_paths_module._is_unexecuted_test(relative)
+            # holds a Windows-only test also routes the Windows job on its own, and one android_build
+            # runs routes the native flag, which starts that job.
+            expected_native = ((subject_native and not ci_paths_module._is_unexecuted_test(relative))
+                               or ci_paths_module._is_android_job_test(relative))
             expected_windows = expected_native or ci_paths_module._is_windows_only_test(relative)
             result = classify([relative])
             self.assertEqual(result["run_native"] == "true", expected_native, relative)
@@ -3043,6 +3045,49 @@ class WindowsOnlyTestRoutingTests(unittest.TestCase):
     def test_a_failing_planner_import_reads_as_unreadable(self) -> None:
         with patch.dict(sys.modules, {"ci_test_shards": None}):
             self.assertIsNone(ci_paths_module._windows_only_test_modules())
+
+
+class AndroidJobTestRoutingTests(unittest.TestCase):
+    """A change to a test only android_build runs starts android_build (#5498).
+
+    Failing-before: tools/test_android_build.py routed Python alone, the self-hosted pool skipped its
+    JDK tests, and a batch with a broken one was green."""
+
+    def test_each_module_and_its_tool_alone_start_the_job(self) -> None:
+        for path in ("tools/test_android_build.py", "tools/test_android_toolchain.py", "tools/test_android_sysroot.py",
+                     "tools/test_android_stubgen.py", "tools/android_toolchain.py", "tools/android_sysroot.py",
+                     "tools/android_stubgen.py"):
+            with self.subTest(path=path):
+                result = classify([path])
+                self.assertEqual(result["run_native"], "true")
+                self.assertEqual(result["run_python"], "true")
+                self.assertEqual(result["allow_substantive"], "true")
+
+    def test_the_route_reads_the_skip_list(self) -> None:
+        # Made-up names: a real module's bare name here would count as run by a gate (_gate_executed_tests).
+        with patch.object(ci_paths_module, "_tests_listed_by_job",
+                          return_value={"android_build": frozenset({"test_made_up"}),
+                                        "native_tools": frozenset({"test_invented"})}):
+            for path, expected in (("tools/test_made_up.py", True), ("tools/made_up.py", True),
+                                   ("tools/test_invented.py", False), ("tools/test_android_build.py", False),
+                                   ("tools/sub/test_made_up.py", False), ("docs/test_made_up.md", False)):
+                with self.subTest(path=path):
+                    self.assertEqual(ci_paths_module._is_android_job_test(path), expected)
+
+    def test_a_native_module_a_step_reads_from_the_list_keeps_its_route(self) -> None:
+        # ci.yml runs it through `--runs-in` and names it nowhere.
+        self.assertEqual(classify(["tools/test_shader_embed.py"])["run_native"], "true")
+
+    def test_an_unreadable_list_routes_every_test_module(self) -> None:
+        ci_paths_module._tests_listed_by_job.cache_clear()
+        self.addCleanup(ci_paths_module._tests_listed_by_job.cache_clear)
+        ci_paths_module._native_gate_sources.cache_clear()
+        self.addCleanup(ci_paths_module._native_gate_sources.cache_clear)
+        with patch.dict(sys.modules, {"ci_test_shards": None}):
+            self.assertIsNone(ci_paths_module._tests_listed_by_job())
+            self.assertIsNone(ci_paths_module._native_gate_sources())
+            self.assertEqual(classify(["tools/test_lint_docs.py"])["run_native"], "true")
+            self.assertEqual(classify(["tools/lint_docs.py"])["run_native"], "false")
 
 
 class QuickTierRoutingTests(unittest.TestCase):
