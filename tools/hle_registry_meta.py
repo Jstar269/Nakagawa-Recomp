@@ -1389,8 +1389,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     },
     "h_VaudioChRelease": {
         "status": "partial",
-        "limitation": "releases only a Vaudio reservation (0x80260008 otherwise, so an SRC reservation stays); whether a release waits for queued samples, and whether it frees an SRC reservation as the public reference does, are unmeasured",
-        "evidence": ["tests/native/hle_thread_selftest.c:test_vaudio_plays_through_the_src_slot"],
+        "limitation": "releases only a Vaudio reservation (0x80260008 otherwise, so an SRC reservation stays); it returns at once, also while a thread waits in an output, where PSPAutotests tests/audio/blocking/vaudio.expected (49ed32cd, corroboration only) shows a PSP wait for the queued samples (#5649); whether it frees an SRC reservation as the public reference does is unmeasured",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_vaudio_plays_through_the_src_slot",
+            "tests/native/hle_thread_selftest.c:test_vaudio_reserved_again_under_a_waiting_thread",
+        ],
     },
     "h_VaudioOutputBlocking": {
         "status": "partial",

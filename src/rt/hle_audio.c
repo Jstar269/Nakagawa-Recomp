@@ -602,10 +602,12 @@ static void audio_wait_for_two_periods(uint32_t ch, uint32_t period, uint32_t pu
 }
 
 static void audio_block_until_two_periods(uint32_t ch, uint32_t period, uint32_t pushed) {
-    s_audio_waiter[ch].thread = sched_current_uid();
+    const uint32_t self = sched_current_uid();
+    s_audio_waiter[ch].thread = self;
     s_audio_waiter[ch].active = 1;
     audio_wait_for_two_periods(ch, period, pushed);
-    s_audio_waiter[ch].active = 0;
+    /* A Vaudio release in between gave the slot away: the record may be a new owner's by now. */
+    if (s_audio_waiter[ch].thread == self) s_audio_waiter[ch].active = 0;
 }
 
 static const int32_t *sas_wide_for_output(uint32_t buf, uint32_t n, const int16_t *lr);
@@ -700,7 +702,7 @@ static uint32_t audio_output(CpuState *s, uint32_t ch, uint32_t buf, int voll, i
  * caa91b54b53585811b0fd84405ea04aec72a952b, Core/HLE/sceAudio.cpp, sceAudioOutputBlocking,
  * sceAudioOutputPannedBlocking and sceAudioOutputPanned return INVALID_CH for a channel of 8 or
  * more, and Core/HLE/__sceAudio.cpp, __AudioEnqueue, returns NOT_INITIALIZED (0x80260001) for one
- * that is not reserved, the code SetChannelDataLen and ChangeChannelConfig give here too.
+ * that is not reserved, the code SetChannelDataLen gives here too (ChangeChannelConfig: 0x80260008).
  * Corroborative only: PSPAutotests tests/audio/sceaudio/output.expected at
  * ea71108f00933712c4662276261b39cd42249b1e records 0x80260003 for sceAudioOutputBlocking on
  * channel -1 and 0x80260001 on an unreserved channel 5. The first refusal of a run is reported by
@@ -946,8 +948,10 @@ static uint32_t audio_src_reserve(int owner, uint32_t samples, uint32_t freq, ui
  * Output2/SRC pair already does. An SRC release while a thread waits in an output is refused with
  * 0x80268002: PSPAutotests tests/audio/output2/release.expected (49ed32cd, recorded on a PSP)
  * gives that word for an SRC release with samples queued. That a release with samples queued and
- * nobody waiting succeeds here is a known difference; a Vaudio release with a thread waiting is
- * unmeasured and stays as it was. */
+ * nobody waiting succeeds here is a known difference. So is a Vaudio release with a thread waiting:
+ * tests/audio/blocking/vaudio.expected (49ed32cd, recorded on a PSP) shows the release wait for the
+ * queued samples; here it returns at once and gives the slot up, so the next reservation does not
+ * find it busy. */
 static uint32_t audio_src_release(int owner) {
     if (s_audio_src_owned != owner) return SCE_AUDIO_ERROR_NOT_RESERVED;
     if (owner == AUDIO_SRC_BY_SRC && audio_waiting(AUDIO_OUTPUT2_CHANNEL)) return SCE_AUDIO_ERROR_OUTPUT2_BUSY;
@@ -955,6 +959,7 @@ static uint32_t audio_src_release(int owner) {
     s_audio_len[AUDIO_OUTPUT2_CHANNEL] = 0;
     s_audio_src_owned = AUDIO_SRC_FREE;
     s_audio_src_freq = 0;
+    s_audio_waiter[AUDIO_OUTPUT2_CHANNEL].active = 0;
     sr_audio_resampler_destroy(&s_audio_src_resampler);
     return 0;
 }
@@ -1035,11 +1040,11 @@ static uint32_t h_AudioSRCOutputBlocking(CpuState *s) {
  * taken from that reference: the sample counts 256, 576, 1024, 1152 and 2048 (others return
  * 0x80000104), stereo format 2 only (others 0x80000108) and a second reserve returning
  * 0x80000021. PSPAutotests tests/audio/sceaudio/reserve.expected (49ed32cd, recorded on a PSP)
- * takes the SRC rates and 0 for Vaudio too and refuses 64000 Hz with 0x8026000a. That reference checks no output volume;
- * this model refuses one above SCE_AUDIO_OUTPUT2_VOLUME_MAX, by analogy with the SRC output it
- * shares (also unmeasured). That reference marks a reservation
- * before its later checks and releases any SRC reservation; here a refused reserve marks
- * nothing and each API releases only its own (audio_src_release). */
+ * takes the SRC rates and 0 for Vaudio too and refuses 64000 Hz with 0x8026000a. PPSSPP checks no
+ * output volume; this model refuses one above SCE_AUDIO_OUTPUT2_VOLUME_MAX, by analogy with the SRC
+ * output it shares (also unmeasured). PPSSPP marks a reservation before its later checks and
+ * releases any SRC reservation; here a refused reserve marks nothing and each API releases only its
+ * own (audio_src_release). */
 #define PSP_VAUDIO_FORMAT_STEREO        2u
 static uint32_t h_VaudioChReserve(CpuState *s) {
     const uint32_t samples = A0, freq = A1, format = A2;

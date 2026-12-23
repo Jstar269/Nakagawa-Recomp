@@ -25065,15 +25065,23 @@ static void test_audio_second_thread_on_one_output_is_refused(void) {
  * the real scheduler. What a PSP does here is unmeasured.
  *
  * MUTANT: drop the hle_audio_release_thread call in sr_hle_release_thread_resources -- the output
- *   after the termination is refused as busy. */
-enum { AUDIO_GONE_MAIN = 0x08990400u, AUDIO_GONE_HELPER = 0x08990440u };
-static uint32_t s_audio_gone_while, s_audio_gone_after;
+ *   after the termination is refused as busy.
+ * MUTANT: drop the thread comparison in hle_audio_release_thread -- the end of the other thread
+ *   frees the helper's channel. */
+enum { AUDIO_GONE_MAIN = 0x08990400u, AUDIO_GONE_HELPER = 0x08990440u, AUDIO_GONE_OTHER = 0x08990480u };
+static uint32_t s_audio_gone_while, s_audio_gone_other, s_audio_gone_after;
+static int s_audio_gone_other_ran;
 static int s_audio_gone_parked, s_audio_gone_returned;
 
 static void audio_gone_helper_fn(CpuState *cpu) {
     CpuState call;
     (void)audio_dispatch(&call, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x7fffu, AUDIO_CONTEND_BUF);
     s_audio_gone_returned = 1;
+    cpu->r[2] = 0u;
+}
+
+static void audio_gone_other_fn(CpuState *cpu) {
+    s_audio_gone_other_ran = 1;
     cpu->r[2] = 0u;
 }
 
@@ -25086,6 +25094,10 @@ static void audio_gone_main_fn(CpuState *cpu) {
     s_audio_gone_parked = t && t->state == TH_WAIT_DELAY;
     s_audio_queue_result = 0;   /* no queue to wait for: only the helper makes the channel busy */
     s_audio_gone_while = audio_dispatch(&call, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x7fffu, AUDIO_CONTEND_BUF);
+    const uint32_t other = sched_create_thread(AUDIO_GONE_OTHER, sched_current_priority() - 1, 0x2000u);
+    expect(other != 0u && sched_start_thread(other, 0u, 0u) == 0u, "audio thread end: another thread starts");
+    sched_delay_current(1000u);
+    s_audio_gone_other = audio_dispatch(&call, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x7fffu, AUDIO_CONTEND_BUF);
     expect(sched_terminate_thread(helper) == 0u, "audio thread end: the waiting helper is terminated");
     s_audio_gone_after = audio_dispatch(&call, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x7fffu, AUDIO_CONTEND_BUF);
     cpu->r[2] = 0u;
@@ -25098,20 +25110,147 @@ static void test_audio_output_is_free_after_its_waiting_thread_ends(void) {
     sr_test_guest_fn_reset();
     sr_hle_test_audio_reset();
     audio_fixture_reset();
-    s_audio_gone_while = s_audio_gone_after = 0u;
-    s_audio_gone_parked = s_audio_gone_returned = 0;
+    s_audio_gone_while = s_audio_gone_other = s_audio_gone_after = 0u;
+    s_audio_gone_parked = s_audio_gone_returned = s_audio_gone_other_ran = 0;
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 1024u, 0u) == 0u,
            "audio thread end: a channel is reserved");
     s_audio_queue_result = 44100;   /* about a second of sound ahead: the helper waits */
     sr_test_register_guest_fn(AUDIO_GONE_MAIN, audio_gone_main_fn);
     sr_test_register_guest_fn(AUDIO_GONE_HELPER, audio_gone_helper_fn);
+    sr_test_register_guest_fn(AUDIO_GONE_OTHER, audio_gone_other_fn);
     g_worker_uid = SR_ROLE_UID_NONE;
     memset(s_cpu, 0, sizeof(*s_cpu));
     sched_run(AUDIO_GONE_MAIN, 0u, 0u);
     expect(s_audio_gone_parked && !s_audio_gone_returned, "audio thread end: the helper waited in its output");
     expect(s_audio_gone_while == AUDIO_CONTEND_BUSY, "audio thread end: the channel is busy while it waits");
+    expect(s_audio_gone_other_ran && s_audio_gone_other == AUDIO_CONTEND_BUSY,
+           "audio thread end: the end of another thread leaves the channel busy");
     expect(s_audio_gone_after == 1024u, "audio thread end: the channel plays again after the termination");
     sr_test_guest_fn_reset();
+    sr_hle_test_audio_reset();
+    audio_fixture_reset();
+    reset_fixture();
+}
+
+/* A Vaudio release under a waiting thread succeeds, and the next reservation starts free (#5649):
+ * its first output plays. When the old owner's wait ends it leaves a new owner's wait alone. Real
+ * threads on the real scheduler; project behaviour, not a PSP measurement.
+ *
+ * MUTANT: keep the waiter in audio_src_release -- the new reservation's first output is busy.
+ * MUTANT: clear the waiter whoever holds it in audio_block_until_two_periods -- the old owner's
+ *   return frees the channel while the new owner waits. */
+enum { AUDIO_REOWN_MAIN = 0x089904c0u, AUDIO_REOWN_OLD = 0x08990500u, AUDIO_REOWN_NEW = 0x08990540u };
+static uint32_t s_audio_reown_first, s_audio_reown_third, s_audio_reown_last;
+static unsigned s_audio_reown_first_pushes;
+static int s_audio_reown_parked, s_audio_reown_old_back, s_audio_reown_new_back, s_audio_reown_overlap;
+
+static void audio_reown_old_fn(CpuState *cpu) {
+    CpuState call;
+    (void)audio_dispatch(&call, NID_SCE_VAUDIO_OUTPUT_BLOCKING, 0x8000u, AUDIO_CONTEND_BUF, 0u);
+    s_audio_reown_old_back = 1;
+    cpu->r[2] = 0u;
+}
+static void audio_reown_new_fn(CpuState *cpu) {
+    CpuState call;
+    (void)audio_dispatch(&call, NID_SCE_VAUDIO_OUTPUT_BLOCKING, 0x8000u, AUDIO_CONTEND_BUF, 0u);
+    s_audio_reown_new_back = 1;
+    cpu->r[2] = 0u;
+}
+
+static void audio_reown_main_fn(CpuState *cpu) {
+    CpuState call;
+    const int priority = sched_current_priority() - 1;
+    s_audio_queue_result = 4096;   /* 2048 frames over the two-period lead: the old owner waits 46 ms */
+    const uint32_t old_owner = sched_create_thread(AUDIO_REOWN_OLD, priority, 0x2000u);
+    expect(old_owner != 0u && sched_start_thread(old_owner, 0u, 0u) == 0u, "vaudio reown: the old owner starts");
+    sched_delay_current(1000u);
+    const TCB *t = tcb_by_uid(old_owner);
+    s_audio_reown_parked = t && t->state == TH_WAIT_DELAY;
+
+    expect(audio_dispatch(&call, NID_SCE_VAUDIO_CH_RELEASE, 0u, 0u, 0u) == 0u &&
+               audio_dispatch(&call, NID_SCE_VAUDIO_CH_RESERVE, 1024u, 44100u, 2u) == 0u,
+           "vaudio reown: the channel is released and reserved again under the waiting thread");
+    s_audio_queue_result = 0;
+    s_audio_push_calls = 0u;
+    s_audio_reown_first = audio_dispatch(&call, NID_SCE_VAUDIO_OUTPUT_BLOCKING, 0x8000u, AUDIO_CONTEND_BUF, 0u);
+    s_audio_reown_first_pushes = s_audio_push_calls;
+
+    s_audio_queue_result = 44100;   /* about a second of sound ahead: the new owner outlasts the old one */
+    const uint32_t new_owner = sched_create_thread(AUDIO_REOWN_NEW, priority, 0x2000u);
+    expect(new_owner != 0u && sched_start_thread(new_owner, 0u, 0u) == 0u, "vaudio reown: the new owner starts");
+    sched_delay_current(1000u);
+    s_audio_queue_result = 0;
+    sched_delay_current(100000u);
+    s_audio_reown_overlap = s_audio_reown_old_back && !s_audio_reown_new_back;
+    s_audio_reown_third = audio_dispatch(&call, NID_SCE_VAUDIO_OUTPUT_BLOCKING, 0x8000u, AUDIO_CONTEND_BUF, 0u);
+    sched_delay_current(2000000u);
+    s_audio_reown_last = audio_dispatch(&call, NID_SCE_VAUDIO_OUTPUT_BLOCKING, 0x8000u, AUDIO_CONTEND_BUF, 0u);
+    cpu->r[2] = 0u;
+}
+
+static void test_vaudio_reserved_again_under_a_waiting_thread(void) {
+    CpuState cpu;
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    sr_hle_test_audio_reset();
+    audio_fixture_reset();
+    s_audio_reown_first = s_audio_reown_third = s_audio_reown_last = 0u;
+    s_audio_reown_first_pushes = 0u;
+    s_audio_reown_parked = s_audio_reown_old_back = s_audio_reown_new_back = s_audio_reown_overlap = 0;
+    expect(audio_dispatch(&cpu, NID_SCE_VAUDIO_CH_RESERVE, 1024u, 44100u, 2u) == 0u,
+           "vaudio reown: Vaudio is reserved");
+    sr_test_register_guest_fn(AUDIO_REOWN_MAIN, audio_reown_main_fn);
+    sr_test_register_guest_fn(AUDIO_REOWN_OLD, audio_reown_old_fn);
+    sr_test_register_guest_fn(AUDIO_REOWN_NEW, audio_reown_new_fn);
+    g_worker_uid = SR_ROLE_UID_NONE;
+    memset(s_cpu, 0, sizeof(*s_cpu));
+    sched_run(AUDIO_REOWN_MAIN, 0u, 0u);
+    expect(s_audio_reown_parked, "vaudio reown: the old owner waited in its output");
+    expect(s_audio_reown_first == 1024u && s_audio_reown_first_pushes == 1u,
+           "vaudio reown: the first output of the new reservation plays");
+    expect(s_audio_reown_overlap, "vaudio reown: the old owner's wait ends while the new owner waits");
+    expect(s_audio_reown_third == AUDIO_CONTEND_BUSY, "vaudio reown: the new owner still holds the channel");
+    expect(s_audio_reown_new_back && s_audio_reown_last == 1024u,
+           "vaudio reown: the channel plays again after the new owner's wait");
+    sr_test_guest_fn_reset();
+    sr_hle_test_audio_reset();
+    audio_fixture_reset();
+    reset_fixture();
+}
+
+/* A guest reset during a wait leaves no channel busy: the threads are gone, and the next program's
+ * first output on that channel plays.
+ *
+ * MUTANT: drop the waiter's memset in hle_audio_guest_reset -- that output is refused as busy. */
+static uint32_t s_audio_reset_output;
+static void audio_reset_in_the_wait(uint32_t us) {
+    CpuState cpu;
+    (void)us;
+    if (s_contend_waits++) return;
+    sr_hle_test_audio_reset();
+    s_audio_queue_seq_len = 0;
+    s_audio_queue_result = 0;
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 1024u, 0u) == 0u,
+           "audio reset: the channel reserves again");
+    s_audio_reset_output = audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x7fffu, AUDIO_CONTEND_BUF);
+}
+
+static void test_audio_guest_reset_frees_a_waiting_channel(void) {
+    CpuState cpu;
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_audio_reset();
+    audio_fixture_reset();
+    s_contend_waits = 0u;
+    s_audio_reset_output = 0u;
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 1024u, 0u) == 0u, "audio reset: a channel is reserved");
+    s_audio_queue_result = 3 * 1024;
+    sr_hle_test_audio_wait_hook(audio_reset_in_the_wait);
+    (void)audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x7fffu, AUDIO_CONTEND_BUF);
+    sr_hle_test_audio_wait_hook(NULL);
+    expect(s_contend_waits == 1u && s_audio_reset_output == 1024u,
+           "audio reset: the first output after a reset during a wait plays");
     sr_hle_test_audio_reset();
     audio_fixture_reset();
     reset_fixture();
@@ -84788,6 +84927,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_audio_reserve_auto_channel_order();
     test_audio_second_thread_on_one_output_is_refused();
     test_audio_output_is_free_after_its_waiting_thread_ends();
+    test_vaudio_reserved_again_under_a_waiting_thread();
+    test_audio_guest_reset_frees_a_waiting_channel();
     test_audio_regular_output_refuses_bad_channels();
     test_audio_regular_output_refuses_bad_volumes();
     test_audio_channel_volume_and_plain_output();
