@@ -1493,7 +1493,7 @@ static void test_toolchain_preflight(void) {
                                              tool, sizeof(tool), msg, sizeof(msg)));
     assert(strcmp(tool, "gcc") == 0);
 
-    /* #4057: a Linux system with read-only system files cannot add its own packages, so
+    /* #4057: the usual package install does not work on a Linux system with read-only files, so
        every missing tool gets the container route there, and no other host does. */
     for (int missing = 0; missing < 3; missing++) {
         assert(package_builder_toolchain_missing(missing != 0, missing != 1, missing != 2, true,

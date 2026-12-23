@@ -835,7 +835,7 @@ const char *package_builder_make_tool_name(void);
 bool package_builder_toolchain_download_available(void);
 
 /* Whether this is a Linux system whose own files are read-only (SteamOS, Fedora
- * Silverblue, Bazzite), so its packages cannot be added in place. False in a
+ * Silverblue, Bazzite), so the usual package install does not work there. False in a
  * container on such a system, whose own /usr is writable. */
 bool package_builder_system_read_only(void);
 
@@ -845,8 +845,8 @@ bool package_builder_system_read_only(void);
  * out_message a BUILD_TOOLCHAIN_MISSING card body that names it and how to
  * install it: on Windows through the pinned prerequisite consent card, elsewhere
  * from the system's own packages, since no other platform has a download. On Linux
- * with system_read_only (package_builder_system_read_only) those packages cannot be
- * added, so it names the container route instead (#4057). */
+ * with system_read_only (package_builder_system_read_only) the usual package install
+ * does not work, so it names the container route instead (#4057). */
 bool package_builder_toolchain_missing(
     bool have_python, bool have_gcc, bool have_make, bool system_read_only,
     char *out_tool, size_t out_tool_size,
