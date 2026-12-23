@@ -1624,7 +1624,8 @@ struct PlayerApp {
     /* Why the library shows no saved games although library.json exists (a newer
      * player wrote it), or an empty string. Shown on the Library screen. */
     char library_notice[768];
-    bool save_backup_failed;   /* one library notice for the latest launch */
+    bool save_backup_failed;   /* one library notice for the latest launch: no backup, or one that
+                                  left a folder out */
     /* The earlier data folders of a Linux or macOS install are in use and the new one exists too
      * (#324, nk_data_layout_notice): both named, for the whole run, or an empty string. Shown on
      * the Library screen. */
@@ -2021,6 +2022,8 @@ void player_saves_test_fail_renames_from(unsigned nth);
 /* The same for the folder syncs the saves code makes (not nk_zip's own): the nth from now
    fails, as a folder that cannot be put on the disk would; 0 turns it off. */
 void player_saves_test_fail_sync_dir(unsigned nth);
+#endif
+#if defined(NK_SAVES_TEST_SEAMS) || defined(NK_PLAYER_UI_REGRESSION_TEST)
 /* The size of the shared stick and the free space of its drive that player_app_stick_usage
    takes instead of the real ones, so a test need not fill either; 0 and 0 turn it off. */
 void player_saves_test_stick_room(uint64_t size, uint64_t drive_free);
@@ -2076,6 +2079,19 @@ typedef struct {
 /* False, with *out cleared, when there is no READY shared stick. Only reads; walks the whole
    stick, so not for every frame. */
 bool player_app_stick_usage(PlayerStickUsage *out);
+/* The sentences about room on the stick and in a backup, by host: on Android the stick is in the
+   app's private storage, so they leave out each step that needs its folders (#5716). `what` is
+   the free space (LOW), the largest save (TOO_BIG, or NULL to name none) or the folders
+   (LEFT_OUT, STAYED). */
+typedef enum {
+    PLAYER_SAVES_TEXT_STICK_LOW = 0,
+    PLAYER_SAVES_TEXT_DRIVE_LOW,
+    PLAYER_SAVES_TEXT_TOO_BIG,   /* the saves alone pass a backup's limits */
+    PLAYER_SAVES_TEXT_LEFT_OUT,  /* a backup left these PSP/GAME folders out */
+    PLAYER_SAVES_TEXT_STAYED     /* a removal left them on the stick */
+} PlayerSavesText;
+void player_saves_room_text(NkHostKind host, PlayerSavesText which, const char *what, char *out,
+                            size_t out_size);
 /* The title's kept copies from the first move on a READY shared stick: each save of the
    title's old folder (its disc ID or title ID) that another old folder also held with
    different bytes, whose other copy is on the stick. Each is named relative to the saves

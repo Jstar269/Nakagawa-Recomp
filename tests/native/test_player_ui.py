@@ -4871,6 +4871,43 @@ class NativePlayerUiTests(unittest.TestCase):
             f"Kept copies/TEST00005/{unit}/DATA.BIN": b"earlier kept",
         }
 
+    def test_next_ui_saves_page_says_how_full_the_stick_is(self) -> None:
+        """#5716: the real Saves page reads the stick's room when it opens and draws it, and with
+        little left the sentence for what limits it and the largest folder."""
+        unit = "PSP/SAVEDATA/TEST00005_SLOT"
+        fixture = self.ready_stick_bring_in_fixture()
+        mb, gb = 1 << 20, 1 << 30
+        largest = f"The largest folders on the stick: {unit} (64 KB)."
+        # Its two files take one 32 KB cluster each.
+        cases = {
+            "room": (2 * gb, 9 * gb, "2.0 GB", None),
+            "stick": (100 * mb, 9 * gb, "100.0 MB",
+                      "Only 99.9 MB is free on the shared Memory Stick. Games can't save when it is "
+                      "full. Delete folders on it that you no longer need."),
+            "drive": (2 * gb, 200 * mb, "2.0 GB",
+                      "Only 200.0 MB is free on the drive that holds the shared Memory Stick. Games "
+                      "can't save when it is full. Free up space on that drive."),
+        }
+        for name, (size, free, holds, low) in cases.items():
+            with self.subTest(name=name):
+                run = self.next_ui_run(
+                    "library",
+                    ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=300"),
+                    dedicated_data_root=True, save_fixture=fixture,
+                    env_extra={"NK_UI_TEST_PAGE_TEXT": "1",
+                               "NK_UI_TEST_STICK_ROOM": f"{size},{free}"})
+                stdout = run["stdout"]
+                assert isinstance(stdout, str)
+                # Compared without spaces: a line can wrap inside a path.
+                page = "".join([line for line in stdout.splitlines()
+                                if line.startswith("[PLAYER_UI_TEST] page_text ")][-1].split())
+                usage = f"The shared Memory Stick holds 64 KB of {holds}, for all games together."
+                self.assertIn("".join(usage.split()), page)
+                if low is None:
+                    self.assertNotIn("isfreeon", page)
+                else:
+                    self.assertIn("".join(f"{low} {largest}".split()), page)
+
     def test_next_ui_bring_in_cancel_preserves_ready_stick(self) -> None:
         """The real Saves route offers Bring In and defaults its question to Cancel."""
         fixture = self.ready_stick_bring_in_fixture()

@@ -3159,10 +3159,9 @@ static void player_ui_saves_reload_stick(PlayerUiNk *player) {
                    NK_UI_STR(REMOVE_SAVES_STICK_USAGE_FORMAT), used, size);
     if (!usage.low) return;
     player_ui_saves_bytes(room, sizeof(room), usage.free_bytes);
-    if (usage.drive_limits)
-        (void)snprintf(low, cap, NK_UI_STR(REMOVE_SAVES_DRIVE_LOW_FORMAT), room);
-    else
-        (void)snprintf(low, cap, NK_UI_STR(REMOVE_SAVES_STICK_LOW_FORMAT), room);
+    player_saves_room_text(nk_platform_host_kind(),
+                           usage.drive_limits ? PLAYER_SAVES_TEXT_DRIVE_LOW
+                                              : PLAYER_SAVES_TEXT_STICK_LOW, room, low, cap);
     for (size_t i = 0u; i < usage.largest_count; ++i) {
         size_t at = strlen(low);
         player_ui_saves_bytes(size, sizeof(size), usage.largest[i].bytes);

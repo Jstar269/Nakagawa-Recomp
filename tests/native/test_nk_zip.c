@@ -441,6 +441,18 @@ static void test_write_times(const char *root) {
     printf("PASS: nk_zip keeps each file's own write time\n");
 }
 
+/* A write that failed before the sync leaves only the stream's error flag, which the sync must not
+   pass over, on Windows too (#5626 review). Reading a file opened for writing sets that flag. */
+static void test_sync_reports_an_earlier_error(const char *root) {
+    char path[1024];
+    path_join(path, sizeof(path), root, "sync-error.bin");
+    FILE *f = nk_fopen_utf8(path, "wb");
+    CHECK(f && fputc('x', f) == 'x' && nk_platform_sync_file(f), "a written file syncs");
+    CHECK(f && fgetc(f) == EOF && ferror(f), "the stream has an error");
+    CHECK(f && !nk_platform_sync_file(f), "a stream with an error does not sync");
+    if (f) fclose(f);
+}
+
 static void test_writer_refusals(const char *root) {
     char zip[1024];
     NkZipWriter *w = NULL;
@@ -1157,6 +1169,7 @@ int main(void) {
     test_status_words();
     test_round_trip(root);
     test_write_times(root);
+    test_sync_reports_an_earlier_error(root);
     test_writer_refusals(root);
     test_name_refusals();
     test_duplicate_refusals();

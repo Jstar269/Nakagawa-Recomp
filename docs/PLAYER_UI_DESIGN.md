@@ -676,10 +676,12 @@ runs." The save folder is `<saves>/<DISC_ID>`, the game's Memory Stick; backups 
 `-before-add`, `-before-remove` or the `-before-launch` ending for a backup taken before Play. Settings > Game controls
 the number of Before play backups to keep (five by default, Off disables them). After verifying
 a new backup or finding that the save is unchanged, the player prunes older Before play
-backups above the limit. Backups stay on this device. Prompt bar: MOVE, SELECT, BACK.
+backups above the limit. When that backup fails, or leaves out a homebrew program's folder that is too big for it, the
+library says "Automatic save backup failed. See the developer log." Backups stay on this device. Prompt bar: MOVE, SELECT, BACK.
 
 With a ready shared Memory Stick, a `BODY_S` `muted` line says how much of it is used, for all games together, and
 with less than 512 MB left a `warning` line says so and names its three largest folders (#5716).
+On Android the stick is in app-private storage, so these messages leave out each step that needs its folders.
 
 With a ready shared Memory Stick (#2744), the title's Saves card offers BRING IN for a
 new or changed save found in that title's legacy folder. The question names the whole

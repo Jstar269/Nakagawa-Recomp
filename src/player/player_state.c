@@ -6413,9 +6413,12 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
                      (unsigned long)stayed_unclaimed);
         }
         if (stayed_too_big[0]) {
+            char stayed[sizeof(app->library_notice)];
             size_t used = strlen(app->library_notice);
-            snprintf(app->library_notice + used, sizeof(app->library_notice) - used,
-                     " " NK_UI_STR(REMOVE_SAVES_STICK_TOO_BIG_FORMAT), stayed_too_big);
+            player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_STAYED,
+                                   stayed_too_big, stayed, sizeof(stayed));
+            snprintf(app->library_notice + used, sizeof(app->library_notice) - used, " %s",
+                     stayed);
         }
         if (error && error_size) snprintf(error, error_size, "%s", app->library_notice);
     }
@@ -9289,8 +9292,10 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     if (work->installed_android_package || work->replace_refused)
         player_app_runtime_package_cache_invalidate(app);
     int game_index = work->game_index;
-    app->save_backup_failed = work->save_backup_error[0] != '\0';
-    if (app->save_backup_failed) {
+    /* A backup before play leaves out only a homebrew program's folder, which holds its saves. */
+    app->save_backup_failed = work->save_backup_error[0] != '\0' ||
+                              work->save_backup_left_out[0] != '\0';
+    if (work->save_backup_error[0]) {
         player_dev_log_add(app, "saves", "SAVE_BACKUP_FAILED: %s: %s",
                            work->game.disc_id, work->save_backup_error);
     } else if (work->save_backup_redirected) {
@@ -12408,26 +12413,61 @@ static void player_saves_zip_error(char *error, size_t error_size, const char *l
     }
 }
 
-static bool player_restore_unit_of(const char *entry, bool is_folder, char *out, size_t out_size);
+void player_saves_room_text(NkHostKind host, PlayerSavesText which, const char *what, char *out,
+                            size_t out_size) {
+    const bool device = host == NK_HOST_ANDROID;
+    if (!out || out_size == 0u) return;
+    out[0] = '\0';
+    switch (which) {
+    case PLAYER_SAVES_TEXT_STICK_LOW:
+        (void)snprintf(out, out_size,
+                       device ? NK_UI_STR(REMOVE_SAVES_STICK_LOW_DEVICE_FORMAT)
+                              : NK_UI_STR(REMOVE_SAVES_STICK_LOW_FORMAT), what);
+        break;
+    case PLAYER_SAVES_TEXT_DRIVE_LOW:
+        (void)snprintf(out, out_size,
+                       device ? NK_UI_STR(REMOVE_SAVES_DRIVE_LOW_DEVICE_FORMAT)
+                              : NK_UI_STR(REMOVE_SAVES_DRIVE_LOW_FORMAT), what);
+        break;
+    case PLAYER_SAVES_TEXT_TOO_BIG:
+        if (what) {
+            (void)snprintf(out, out_size,
+                           device ? NK_UI_STR(ADAPTER_SAVES_TOO_BIG_LARGEST_DEVICE_FORMAT)
+                                  : NK_UI_STR(ADAPTER_SAVES_TOO_BIG_LARGEST_FORMAT), what);
+        } else {
+            (void)snprintf(out, out_size, "%s",
+                           device ? NK_UI_STR(ADAPTER_SAVES_TOO_BIG_DEVICE)
+                                  : NK_UI_STR(ADAPTER_SAVES_TOO_BIG));
+        }
+        break;
+    case PLAYER_SAVES_TEXT_LEFT_OUT:
+        (void)snprintf(out, out_size,
+                       device ? NK_UI_STR(ADAPTER_SAVES_LEFT_OUT_DEVICE_FORMAT)
+                              : NK_UI_STR(ADAPTER_SAVES_LEFT_OUT_FORMAT), what);
+        break;
+    case PLAYER_SAVES_TEXT_STAYED:
+        (void)snprintf(out, out_size,
+                       device ? NK_UI_STR(REMOVE_SAVES_STICK_TOO_BIG_DEVICE_FORMAT)
+                              : NK_UI_STR(REMOVE_SAVES_STICK_TOO_BIG_FORMAT), what);
+        break;
+    }
+}
 
 static bool player_saves_past_caps(NkZipStatus status) {
     return status == NK_ZIP_ERR_TOO_LARGE || status == NK_ZIP_ERR_TOO_MANY_ENTRIES;
 }
 
-/* player_saves_zip_error for saves that could not go into a backup: past its caps, the save or
-   game folder that passed them is named with what to do (#5625). */
+/* player_saves_zip_error for saves that could not go into a backup: past its caps, the saves
+   together are too big, and the file that passed them says nothing about which is (#5625). */
 static void player_saves_source_error(char *error, size_t error_size, const char *lead,
                                       const NkZipError *zerr) {
-    char unit[sizeof(zerr->entry)];
     char reason[PLAYER_ERROR_DETAILS_MAX];
-    if (!player_saves_past_caps(zerr->status) || !zerr->entry[0]) {
+    if (!player_saves_past_caps(zerr->status)) {
         player_saves_zip_error(error, error_size, lead, zerr);
         return;
     }
-    if (!player_restore_unit_of(zerr->entry, false, unit, sizeof(unit))) {
-        snprintf(unit, sizeof(unit), "%s", zerr->entry);
-    }
-    snprintf(reason, sizeof(reason), NK_UI_STR(ADAPTER_SAVES_TOO_BIG_FORMAT), unit);
+    player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_TOO_BIG, NULL, reason,
+                           sizeof(reason));
     player_saves_error(error, error_size, "%s %s", lead, reason);
 }
 
@@ -14319,10 +14359,8 @@ static bool player_stick_backup_paths(PlayerStick *stick, const GameRecord *game
     /* Any other failure is the archive's own to report, with the file it is about. */
     if (player_saves_past_caps(nk_zip_measure_paths(stick->paths.stick, paths, used, NULL, NULL,
                                                     &zerr))) {
-        char reason[PLAYER_ERROR_DETAILS_MAX];
-        snprintf(reason, sizeof(reason), NK_UI_STR(ADAPTER_SAVES_TOO_BIG_FORMAT),
-                 player_stick_largest_save(stick));
-        player_saves_error(error, error_size, "%s", reason);
+        player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_TOO_BIG,
+                               player_stick_largest_save(stick), error, error_size);
         free(paths);
         return false;
     }
@@ -14398,7 +14436,8 @@ static PlayerSavesResult player_saves_back_up_stick(PlayerApp *app, int game_ind
         char note[400];
         player_stick_left_out_note(&stick, false, note, sizeof(note));
         if (note[0]) {
-            player_saves_error(error, error_size, NK_UI_STR(ADAPTER_SAVES_LEFT_OUT_FORMAT), note);
+            player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_LEFT_OUT, note,
+                                   error, error_size);
             /* Nothing but folders too big for it: no backup was made. */
             if (result == PLAYER_SAVES_NOTHING) result = PLAYER_SAVES_FAILED;
         }
@@ -14633,7 +14672,7 @@ size_t player_app_list_save_units(const PlayerApp *app, int game_index, PlayerSa
 
 /* ---- How full the shared stick is (#5716) ---- */
 
-#if defined(NK_SAVES_TEST_SEAMS)
+#if defined(NK_SAVES_TEST_SEAMS) || defined(NK_PLAYER_UI_REGRESSION_TEST)
 static uint64_t s_saves_test_stick_size;
 static uint64_t s_saves_test_drive_free;
 
@@ -14732,7 +14771,7 @@ bool player_app_stick_usage(PlayerStickUsage *out) {
     }
     out->size = (uint64_t)NK_MEMSTICK_CLUSTERS * NK_MEMSTICK_CLUSTER_BYTES;
     bool drive_known = nk_platform_available_disk_bytes(paths.stick, &drive_free);
-#if defined(NK_SAVES_TEST_SEAMS)
+#if defined(NK_SAVES_TEST_SEAMS) || defined(NK_PLAYER_UI_REGRESSION_TEST)
     if (s_saves_test_stick_size) {
         out->size = s_saves_test_stick_size;
         drive_free = s_saves_test_drive_free;

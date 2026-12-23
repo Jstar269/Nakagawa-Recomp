@@ -1539,6 +1539,17 @@ void player_ui_test_check_environment(PlayerUiTest *t) {
            event loop. */
         s_ui_test_drop_worker_event = true;
     }
+    /* NK_UI_TEST_STICK_ROOM=<size>,<free>: the bytes the shared stick holds and its drive has
+       free, which the Saves page then shows (#5716). */
+    const char *stick_room = t->mode ? getenv("NK_UI_TEST_STICK_ROOM") : NULL;
+    if (stick_room) {
+        unsigned long long stick_size = 0u, drive_free = 0u;
+        if (sscanf(stick_room, "%llu,%llu", &stick_size, &drive_free) != 2 || stick_size == 0u) {
+            fprintf(stderr, "[PLAYER_UI_TEST] NK_UI_TEST_STICK_ROOM is not <size>,<free>.\n");
+            t->failed = true;
+        }
+        player_saves_test_stick_room(stick_size, drive_free);
+    }
     /* NK_UI_TEST_OPEN_FOLDER=<path>: the host's Open folder on that path, once,
        and what it reported (a missing folder must not read as opened). */
     const char *open_folder = getenv("NK_UI_TEST_OPEN_FOLDER");

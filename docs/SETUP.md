@@ -502,7 +502,8 @@ can clear the shared library cache at `<data root>/cache/shared-libraries/`.
 Before play, Nakagawa backs up the game's saves if they changed since the last automatic backup.
 On the shared Memory Stick these are only this game's saves, so another game's saves never start or
 fill one. Files that a disc game installed in `PSP/GAME` are not in it: the game can copy them from its
-disc again. A homebrew program's own folder there is in it, because it holds the program's saves.
+disc again. A homebrew program's own folder there is in it, because it holds the program's saves;
+when it is too big for a backup, the library says that the automatic backup failed.
 A backup holds up to 512 MB and 4,096 files. **Back up saves** also takes the game's folders in
 `PSP/GAME` when they fit beside the saves; one that doesn't is left out and named. **Remove from library**
 never deletes a folder it could not back up: it stays on the shared stick, and the message names it.

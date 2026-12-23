@@ -121,12 +121,13 @@ extern "C" {
 #define NK_MEMSTICK_LAYOUT_SCHEMA_VERSION 1
 #define NK_MEMSTICK_LAYOUT_KIND "shared-memory-stick"
 
-/* The names in <saves> that belong to the layout. */
 /* What the shared stick holds, for all games together: the limit the runtime refuses a write past
    (src/rt/hle_io.c, "The Memory Stick card") and the Saves page shows (#5716). Each file takes
    whole clusters. */
 #define NK_MEMSTICK_CLUSTERS 65535u
 #define NK_MEMSTICK_CLUSTER_BYTES 32768u
+
+/* The names in <saves> that belong to the layout. */
 #define NK_MEMSTICK_STICK_NAME "Memory Stick"
 #define NK_MEMSTICK_STAGING_NAME "Memory Stick.moving"
 #define NK_MEMSTICK_RECORD_NAME "nakagawa-saves.json"
