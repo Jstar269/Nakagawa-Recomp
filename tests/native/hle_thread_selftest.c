@@ -52888,7 +52888,7 @@ static int tk_play(uint32_t id, TkModel *m, unsigned calls, unsigned feed) {
 }
 static void test_at3_loop_and_seek_model_5634(void) {
     enum { RING = TD1096_HEADER + 68u + 8u * TD_MONO_FRAME + 10u, LAST = TK_AT3_OFFSET + TK_AT3_SAMPLES - 1u,
-           NO_SEEK = 0xffffffffu, CUT = 20u, SHORT = 15000u,
+           NO_SEEK = 0xffffffffu, CUT = 20u, SHORT = 20000u,
            CUT_RING = TD1096_HEADER + 68u + 7u * TD_MONO_FRAME };   /* a refill ends right before the cut frame */
     static const struct {
         uint32_t start, end, cut, seek;
