@@ -10,7 +10,9 @@
 /* mpeg.c feeds a movie to the host decoder in a build that carries one: the SDL3/Vulkan runtime, or
  * any host built with the FFmpeg subset (#3688). The presenter does not decide it, so a host with
  * another window or renderer still plays movies. Without it (New 3DS Lite, the portable core) the
- * access units keep their timestamp model and no picture is decoded. */
+ * access units keep their timestamp model and no picture is decoded. One exception: Media Foundation
+ * is every Windows build's backend (h264_null.c), but a Windows build with neither define does not
+ * feed it. No player in the tree is built that way. */
 #if defined(SR_SDL3VK) || defined(SR_H264_FFMPEG)
 #define SR_MPEG_HOST_DECODER 1
 #endif
