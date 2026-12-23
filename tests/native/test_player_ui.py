@@ -4511,6 +4511,7 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         self.assertEqual(frames[0]["view"], "error")
         self.assertEqual(frames[0]["error"], "FACTORY_RESET_UNVERIFIED_ROOT")
+        self.assertEqual(frames[0]["error_retry"], "Open_data_folder")
         self.assertNotIn("Factory reset: moved", refused["stdout"])
 
     def test_next_ui_mouse_and_keyboard_reach_the_add_card(self) -> None:
