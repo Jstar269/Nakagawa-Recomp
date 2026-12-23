@@ -4081,19 +4081,19 @@ static int target_upload(Target *t) {
     uint32_t *row = s_pxscratch;               /* one guest row of decode scratch */
     uint32_t *dst = (uint32_t *)upload.map;
     uint32_t drow = SCL_W;
+    const uint32_t cols = desc.width;          /* the row's pixels the image holds */
     for (uint32_t y = 0; y < FB_H; y++) {
         if (y >= desc.height) {
             /* below the rows inside VRAM (target_rows): no guest pixel, and nothing draws there */
             memset(row, 0, FB_W * sizeof(*row));
         } else if (t->fmt == 3) {
-            memcpy(row, (const uint32_t *)SR_HOST(base + y * guest_span.row_pitch),
-                   t->stride * 4);
+            memcpy(row, (const uint32_t *)SR_HOST(base + y * guest_span.row_pitch), cols * 4u);
         } else {
             const uint16_t *src = (const uint16_t *)SR_HOST(
                 base + y * guest_span.row_pitch);
-            for (uint32_t x = 0; x < t->stride; x++) row[x] = fb_unpack(src[x], t->fmt);
+            for (uint32_t x = 0; x < cols; x++) row[x] = fb_unpack(src[x], t->fmt);
         }
-        for (uint32_t x = t->stride; x < FB_W; x++) row[x] = 0;
+        for (uint32_t x = cols; x < FB_W; x++) row[x] = 0;
         const uint32_t *wide = row;
         if (s_scale > 1) {
             for (uint32_t x = 0; x < FB_W; x++)
@@ -4188,13 +4188,14 @@ static int target_patch_vram_dirty(Target *t, uint32_t dirty_addr, uint32_t dirt
     readback_discard_target(t);
     int was_clean = t->clean_gen == t->render_gen;
     uint32_t row_bytes = t->stride * bpp;
+    const uint32_t held_bytes = desc.width * bpp;   /* past them a wide row is padding, not in the image */
     uint32_t row_x0[FB_H], row_x1[FB_H];
     uint8_t row_used[FB_H] = {0};
     VkDeviceSize upload_bytes = 0;
     uint32_t copy_count = 0;
     for (uint32_t y = 0; y < FB_H; y++) {
         uint64_t row0 = target0 + (uint64_t)y * row_bytes;
-        uint64_t row1 = row0 + row_bytes;
+        uint64_t row1 = row0 + held_bytes;
         uint64_t part0 = overlap0 > row0 ? overlap0 : row0;
         uint64_t part1 = overlap1 < row1 ? overlap1 : row1;
         if (part0 >= part1) continue;
@@ -4218,13 +4219,13 @@ static int target_patch_vram_dirty(Target *t, uint32_t dirty_addr, uint32_t dirt
             uint64_t pixel = relative0 / bpp;
             edges[edge_count].y = (uint32_t)(pixel / t->stride);
             edges[edge_count].x = (uint32_t)(pixel % t->stride);
-            edge_count++;
+            if (edges[edge_count].x < desc.width) edge_count++;
         }
         if (relative1 % bpp) {
             uint64_t pixel = (relative1 - 1u) / bpp;
             uint32_t y = (uint32_t)(pixel / t->stride);
             uint32_t x = (uint32_t)(pixel % t->stride);
-            if (!edge_count || edges[0].x != x || edges[0].y != y) {
+            if (x < desc.width && (!edge_count || edges[0].x != x || edges[0].y != y)) {
                 edges[edge_count].x = x;
                 edges[edge_count].y = y;
                 edge_count++;
@@ -4853,10 +4854,10 @@ static void target_rekey(Target *t, uint32_t stride, uint32_t fmt) {
 
 static Target *target_color_acquire(uint32_t fba, uint32_t stride, uint32_t fmt, int seed_from_vram) {
     if (stride == 0) stride = 512;
-    /* A stride beyond the image width cannot be represented by these fixed-size
-     * targets: reject (callers fall back to the ge.c software path / CPU present)
-     * rather than clamp, which silently corrupted row addressing. */
-    if (stride > FB_W) return NULL;
+    /* A row wider than the image (#3287): the image holds its first FB_W pixels, every one the
+     * rasteriser may draw (ge.c raster_columns), and the rest of the row stays in guest VRAM
+     * alone. Rows are addressed by the whole stride. A stride above GEGPU_FB_MAX_STRIDE is refused by
+     * the descriptor check, and the caller falls back to ge.c or the CPU present. */
     fmt &= 3;
     GeGpuFbDescriptor desc = target_descriptor(fba, stride, fmt);
     if (!gegpu_validate_guest_fb_descriptor(&desc, NULL, NULL)) return NULL;
@@ -8478,6 +8479,9 @@ static Target *target_containing(uint32_t a) {
         Target *t = &s_tgts[i];
         if (!t->used) continue;
         if (a < t->fba || a >= t->fba + tgt_span_bytes(t)) continue;
+        /* The far part of a row wider than the image is not the target's (#3287): another buffer of
+         * the same stride may stand there, beside it. */
+        if (t->stride > FB_W && (a - t->fba) / (t->fmt == 3u ? 4u : 2u) % t->stride >= FB_W) continue;
         if (!best || t->fba > best->fba || (t->fba == best->fba && t->gpu_valid && !best->gpu_valid))
             best = t;
     }
@@ -8855,7 +8859,11 @@ static void build_state(int persp, int sprite, Batch *b) {
              * view can reach are there. */
             const int view_read = (g->tex_addr & 0x00200000u) != 0u;
             const int plain_read = src->gpu_valid && !depth_read && !view_read && !nortt && !ge_tex_mip_active(g) &&
-                !g->tex_swizzle && (g->tex_bufw == src->stride || g->tex_bufw == 0) && (toff % bpp_s) == 0;
+                !g->tex_swizzle && (g->tex_bufw == src->stride || g->tex_bufw == 0) && (toff % bpp_s) == 0 &&
+                /* a wide row's pixels past the image are in guest VRAM alone (#3287) */
+                (src->stride <= FB_W || (toff / bpp_s) % src->stride + (uint32_t)g->tex_w <= FB_W) &&
+                /* a texture's rows are whole 16-byte lines, a target's are its stride */
+                ge_tex_row_bytes(src->stride, bpp_s * 8u) == src->stride * bpp_s;
             /* An 8888 target read as CLUT32 with nearest filtering both ways (#3216): the same
              * direct bind, with the palette as set 3 (pal_get). A filtered read would blend
              * palette entries, which the shader does not do: it decodes from VRAM. */
@@ -9459,9 +9467,10 @@ static int gpu_state_unsupported_reason(void) {
     if (s_ge->clear && (s_ge->clear_mode & 0x200) && !native_alpha_mask_exact())
         return GEGPU_FALLBACK_WRITE_MASK;
     /* Framebuffer placements the persistent-target model cannot represent: color
-     * buffers in main RAM, and strides wider than the target images. */
+     * buffers in main RAM, a stride above the largest a target takes, and a stride wider than the
+     * target images that is the depth buffer's too (zbw 0): no depth surface is that wide. */
     if (!is_vram(s_ge->fbp)) return GEGPU_FALLBACK_RAM_FB;
-    if ((s_ge->fbw ? s_ge->fbw : 512u) > FB_W) return GEGPU_FALLBACK_WIDE_STRIDE;
+    if (s_ge->fbw > GEGPU_FB_MAX_STRIDE || (s_ge->fbw > FB_W && !s_ge->zbw)) return GEGPU_FALLBACK_WIDE_STRIDE;
     /* Mip levels one Vulkan mip chain cannot hold (#1373). */
     if (!tex_mip_chain_supported()) return GEGPU_FALLBACK_MIPS;
     return -1;

@@ -85,6 +85,11 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   Freeing it and making another drained the device and made those objects again each time. The
   `target-rekey` cell of `gpu-coherence-selftest` checks guest VRAM and every device pixel on both
   sides of each change, at render scales 1, 2 and 4 and with the twin, and that no target is made.
+- A target's rows may be wider than its image, up to 1024 pixels (#3287). The image holds the first 512
+  pixels of each row, the only ones `ge.c` draws at any stride (`raster_columns`; what a PSP draws past
+  them is not measured), and the rest of the row stays in guest VRAM alone, where another buffer of the
+  same stride may stand beside it. A wider stride, or one the depth buffer shares (`zbw` 0), stays on
+  `ge.c` (`wide_stride`). `wide-stride` in `gpu-coherence-selftest` compares the whole span.
 - Ordered dithering is reproduced: `psp.frag` adds the GE's 4x4 matrix (the `dith` push
   constant, enabled by flag bit 512) at the guest pixel position, after the shader blend and
   before the 16-bit store quantization, as `ge.c` does. Fixed-function
@@ -554,8 +559,9 @@ rows (`target_containing` in `ge_gpu.c`). The direct
 bind then needs all of these: the texture format equals the target's pixel format (or the read
 is the palette read below), the texture is
 not swizzled and mipmapping is not active (a mipmap filter with a maximum level above 0), its
-buffer width equals the target's stride (or is 0), the texture address is pixel-aligned inside the
-target and in the 0x04000000 or 0x04400000 view of VRAM, and the target's image holds the guest's
+buffer width equals the target's stride (or is 0), that stride is a whole number of a texture row's
+16-byte lines, the texture lies inside the image's 512 columns where the rows are wider, the texture
+address is pixel-aligned inside the target and in the 0x04000000 or 0x04400000 view of VRAM, and the target's image holds the guest's
 latest CPU writes. Any other read of a render
 target reads the target back to guest VRAM and decodes it there at 1x, the way the GE drew it, so
 the effect shows 1x detail at any render scale. Those reads include:

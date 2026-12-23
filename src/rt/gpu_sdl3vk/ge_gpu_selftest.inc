@@ -7736,7 +7736,7 @@ static int coherence_run_fallback_reasons(void) {
         coherence_stencil_fallback_state(i == 0);
         s_ge->color_test_enable = i == 1;
         s_ge->logic_op_enable = i == 2; s_ge->logic_op = 6u;   /* XOR */
-        s_ge->fbw = i == 4 ? 1024u : 512u;
+        s_ge->fbw = i == 4 ? 2048u : 512u;
         const int got = gpu_state_unsupported_reason();
         if (got != cells[i].want) {
             fprintf(stderr, "gpu coherence selftest [fallback-reasons]: %s gave %d, want %d\n",
@@ -7744,7 +7744,24 @@ static int coherence_run_fallback_reasons(void) {
             ok = 0;
         }
     }
-    s_ge->fbp = 0x04000000u; s_ge->fbw = 512u;
+    /* A row wider than the target image (#3287): the GPU draws it up to GEGPU_FB_MAX_STRIDE, unless
+     * the depth buffer takes the same stride (zbw 0), which no depth surface holds. */
+    static const struct { uint32_t fbw, zbw; int want; } ws[] = {
+        {512u, 0u, -1}, {513u, 512u, -1}, {1024u, 512u, -1},
+        {1025u, 512u, GEGPU_FALLBACK_WIDE_STRIDE}, {1024u, 0u, GEGPU_FALLBACK_WIDE_STRIDE},
+    };
+    coherence_stencil_fallback_state(0);
+    s_ge->fbp = 0x04000000u; s_ge->logic_op_enable = 0;
+    for (unsigned i = 0; i < sizeof(ws) / sizeof(ws[0]); i++) {
+        s_ge->fbw = ws[i].fbw; s_ge->zbw = ws[i].zbw;
+        const int got = gpu_state_unsupported_reason();
+        if (got != ws[i].want) {
+            fprintf(stderr, "gpu coherence selftest [fallback-reasons]: stride %u, depth stride %u gave %d, want %d\n",
+                    ws[i].fbw, ws[i].zbw, got, ws[i].want);
+            ok = 0;
+        }
+    }
+    s_ge->fbp = 0x04000000u; s_ge->fbw = 512u; s_ge->zbw = 512u;
     coherence_stencil_fallback_state(1);
     s_ge->color_test_enable = 1;           /* stencil is tested first */
     if (gpu_state_unsupported_reason() != GEGPU_FALLBACK_STENCIL) ok = 0;
@@ -8032,7 +8049,7 @@ static int fallback_counts_scene(int r, GeGpuFallbackCounts c[3]) {
         break;
     case GEGPU_FALLBACK_WRITE_MASK: s_ge->mask_rgb = 0x0000F0u; break;   /* half of red */
     case GEGPU_FALLBACK_RAM_FB: s_ge->fbp = 0x08000000u; break;
-    case GEGPU_FALLBACK_WIDE_STRIDE: s_ge->fbw = 1024u; break;
+    case GEGPU_FALLBACK_WIDE_STRIDE: s_ge->fbw = 1024u; s_ge->zbw = 0u; break;   /* the depth stride too */
     case GEGPU_FALLBACK_MIPS:          /* level 7 of an 8x8 texture: no Vulkan chain holds it */
         s_ge->tex_enable = 1; s_ge->tex_addr = 0x04180000u; s_ge->tex_w = s_ge->tex_h = 8;
         s_ge->tex_filter = 4u; s_ge->tex_max_level = 7u;
@@ -21272,6 +21289,180 @@ static int coherence_run_write_back_order(void) {
     return ok;
 }
 
+/* wide-stride (#3287): a colour target whose rows are wider than the image that holds it (1024, 640
+ * and 513 pixels, in every format) is drawn on the GPU, and guest VRAM ends with ge.c's bytes over the
+ * whole span, the far part of each row included. ge.c draws no column past 511 whatever the stride
+ * (raster_columns). Steps, each a display list or a CPU write, the same for both renderers:
+ *  1. depth-tested, stencilled and blended sprites whose columns run past 512, over a hashed span;
+ *  2. a CPU write over a row's columns 505 to 530, one in the far part alone, and one of single bytes
+ *     that starts inside pixel 511 (a write inside a row's far part must not reach the image);
+ *  3. more sprites, under a scissor;
+ *  4. a second target of the same stride that starts at column 512 of the first, in the far part of
+ *     its rows (`beside`, strides of 1024 only), drawn between two draws of the first;
+ *  5. the target read as a texture into another target: from its first column (the bind of its image),
+ *     from column 448 on, across the image's edge, and from the far part alone.
+ * Failing before: every primitive of the wide target took the wide_stride fallback. */
+#define WST_FB 0x00044000u
+#define WST_OUT 0x00158000u
+
+/* A 1:1 nearest sprite of `size` x 64 texels from column `col`, row 5 of the wide target, at (x, y). */
+static void wst_read(StpList *l, uint32_t *vaddr, uint32_t fmt, uint32_t stride, uint32_t col,
+                     uint32_t size, float x, float y) {
+    const uint32_t addr = 0x04000000u + WST_FB + (5u * stride + col) * (fmt == 3u ? 4u : 2u);
+    uint32_t lg = 0;
+    while ((1u << lg) < size) lg++;
+    stp_emit(l, 0xA0, addr & 0x00FFFFFFu);
+    stp_emit(l, 0xA8, stride | ((addr & 0xFF000000u) >> 8));
+    stp_emit(l, 0xB8, lg | (6u << 8));
+    stp_emit(l, 0xC0, 0); stp_emit(l, 0xC2, 0); stp_emit(l, 0xC3, fmt);
+    stp_emit(l, 0xC6, 0); stp_emit(l, 0xC7, 1u | (1u << 8)); stp_emit(l, 0xC8, 0);
+    stp_emit(l, 0xC9, 3u);                                 /* REPLACE */
+    stp_emit(l, 0xCB, 0);
+    CtpTexVtx *v = (CtpTexVtx *)SR_HOST(*vaddr);
+    v[0] = (CtpTexVtx){ 0.0f, 0.0f, 0xFFFFFFFFu, x, y, 0.0f };
+    v[1] = (CtpTexVtx){ (float)size, 64.0f, 0xFFFFFFFFu, x + (float)size, y + 64.0f, 0.0f };
+    stp_emit(l, 0x01, *vaddr & 0x00FFFFFFu);
+    stp_emit(l, 0x04, (6u << 16) | 2u);
+    *vaddr += 2u * (uint32_t)sizeof(CtpTexVtx);
+}
+
+static uint32_t wst_draw_list(uint32_t base, uint32_t fmt, uint32_t stride, uint32_t seed, int scissor) {
+    StpList l; stp_begin(&l, base, fmt, 1);
+    stp_emit(&l, 0x9D, stride | ((base & 0xFF000000u) >> 8));
+    stp_emit(&l, 0xD5, ((FB_H - 1) << 10) | 1023u);
+    uint32_t vaddr = 0x08060000u;
+    if (!scissor) {                                        /* one depth everywhere, whatever a run left */
+        stp_emit(&l, 0xD3, 1u | 0x400u);
+        stp_sprite(&l, &vaddr, 0u, 0.0f, 0.0f, 512.0f, (float)FB_H, 9000.0f);
+    }
+    stp_emit(&l, 0xD3, 1u | 0x400u | 0x100u);              /* clear depth and colour of some columns */
+    stp_sprite(&l, &vaddr, 0xFF406080u, 300.0f, 20.0f, 700.0f, 120.0f, 20000.0f);
+    stp_emit(&l, 0xD3, 0);
+    if (scissor) {
+        stp_emit(&l, 0xD4, (16u << 10) | 40u);
+        stp_emit(&l, 0xD5, (200u << 10) | 509u);
+    }
+    stp_emit(&l, 0xDC, 7u | (0x40u << 8) | (0xFFu << 16)); /* GEQUAL 0x40; KEEP, KEEP, INVERT */
+    stp_emit(&l, 0xDD, 3u << 16);
+    stp_emit(&l, 0x21, 1);
+    stp_emit(&l, 0xDE, 7u); stp_emit(&l, 0xE7, 0);         /* GEQUAL, depth writes on */
+    for (uint32_t i = 0; i < 24u; i++) {
+        const uint32_t h = wrap_hash(seed + i);
+        const float x = (float)(h % 640u), y = (float)((h >> 10) % 230u);
+        stp_sprite(&l, &vaddr, wrap_hash(seed + 0x100u + i), x, y, x + 20.0f + (float)((h >> 18) & 127u),
+                   y + 8.0f + (float)((h >> 25) & 31u), (float)((h >> 4) & 0xFFFFu));
+    }
+    stp_emit(&l, 0x23, 0); stp_emit(&l, 0x24, 0); stp_emit(&l, 0x21, 0);
+    stp_end(&l);
+    return 0x08040000u;
+}
+
+static uint32_t wst_read_list(uint32_t fmt, uint32_t stride) {
+    StpList l; stp_begin(&l, 0x04000000u | WST_OUT, 3u, 0);
+    uint32_t vaddr = 0x08060000u;
+    stp_emit(&l, 0x24, 0); stp_emit(&l, 0x21, 0);
+    stp_emit(&l, 0x1E, 1);
+    stp_emit(&l, 0x12, 3u | (7u << 2) | (3u << 7) | (1u << 23));
+    wst_read(&l, &vaddr, fmt, stride, 0u, 256u, 0.0f, 0.0f);
+    wst_read(&l, &vaddr, fmt, stride, 256u, 256u, 256.0f, 0.0f);
+    wst_read(&l, &vaddr, fmt, stride, 448u, 128u, 0.0f, 70.0f);
+    wst_read(&l, &vaddr, fmt, stride, 512u, 64u, 200.0f, 70.0f);
+    stp_emit(&l, 0x1E, 0);
+    stp_emit(&l, 0x12, (7u << 2) | (3u << 7) | (1u << 23));
+    stp_end(&l);
+    return 0x08040000u;
+}
+
+/* One run: the wide span (`wide` bytes) and then the 512 x 272 8888 picture of the reads in `out`. */
+static void wst_run(int gpu, uint32_t fmt, uint32_t stride, uint32_t wide, uint8_t *out) {
+    const uint32_t base = 0x04000000u | WST_FB, bpp = fmt == 3u ? 4u : 2u;
+    uint32_t *span = (uint32_t *)SR_HOST(base), *pic = (uint32_t *)SR_HOST(0x04000000u | WST_OUT);
+    coherence_reset_targets();
+    coherence_reset_depths();
+    for (uint32_t i = 0; i < wide / 4u; i++) span[i] = wrap_hash(0x3D1u + i * 40503u);
+    for (uint32_t i = 0; i < FB_W * FB_H; i++) pic[i] = 0xFF102030u;
+    sr_gpu_vram_dirty(0x04000000u, 0x00200000u);
+    ge_set_gpu_hooks(gpu ? &k_hooks : NULL);
+    ge_run_list(wst_draw_list(base, fmt, stride, 0x3287u, 0), 0);
+    const struct { uint32_t at, bytes; } wr[3] = {
+        { (30u * stride + 505u) * bpp, 26u * bpp > (stride - 505u) * bpp ? (stride - 505u) * bpp : 26u * bpp },
+        { (31u * stride + 512u) * bpp, (stride - 512u) * bpp },
+        { (32u * stride + 511u) * bpp + bpp - 1u, 2u },
+    };
+    /* A CPU store reaches guest bytes whose GPU pixels are written back first, as sr_w8 has it. */
+    for (int k = 0; k < 3; k++) {
+        if (gpu) (void)hook_vram_read(base + wr[k].at, wr[k].bytes);
+        memset(SR_HOST(base + wr[k].at), 0x5A + k, wr[k].bytes);
+        sr_gpu_vram_dirty(base + wr[k].at, wr[k].bytes);
+    }
+    ge_run_list(wst_draw_list(base, fmt, stride, 0x4287u, 1), 0);
+    if (stride == 1024u) {
+        ge_run_list(wst_draw_list(base + 512u * bpp, fmt, stride, 0x5287u, 0), 0);
+        ge_run_list(wst_draw_list(base, fmt, stride, 0x6287u, 1), 0);
+    }
+    ge_run_list(wst_read_list(fmt, stride), 0);
+    if (gpu) (void)hook_vram_read(0x04000000u, 0x00200000u);
+    memcpy(out, span, wide);
+    memcpy(out + wide, pic, FB_W * FB_H * 4u);
+    ge_set_gpu_hooks(&k_hooks);
+}
+
+static int coherence_run_wide_stride(void) {
+    static const uint32_t strides[3] = { 1024u, 640u, 513u };
+    const uint32_t most = 1024u * FB_H * 4u + FB_W * FB_H * 4u;
+    uint8_t *gpu_out = (uint8_t *)malloc(most), *sw_out = (uint8_t *)malloc(most);
+    if (!gpu_out || !sw_out) { free(gpu_out); free(sw_out); return 0; }
+    GeState saved = *s_ge;
+    int ok = 1;
+    unsigned drawn = 0;
+    for (uint32_t cell = 0; cell < 12u; cell++) {
+        const uint32_t fmt = cell % 4u, stride = strides[cell / 4u], bpp = fmt == 3u ? 4u : 2u;
+        const uint32_t wide = stride * FB_H * bpp & ~3u;
+        const unsigned long long fell = s_replay_stats.fallback_prims, direct = s_cnt_rtt_direct;
+        const unsigned long failed = s_cnt_target_failed;
+        wst_run(1, fmt, stride, wide, gpu_out);
+        const unsigned long long fallbacks = s_replay_stats.fallback_prims - fell;
+        const unsigned long long binds = s_cnt_rtt_direct - direct;
+        const unsigned long no_target = s_cnt_target_failed - failed;
+        wst_run(0, fmt, stride, wide, sw_out);
+        unsigned diff = 0;
+        for (uint32_t i = 0; i < wide + FB_W * FB_H * 4u; i++) {
+            if (gpu_out[i] == sw_out[i]) continue;
+            const uint32_t px = i / bpp;
+            if (!diff++ && i < wide)
+                fprintf(stderr, "gpu coherence selftest [wide-stride]: stride %u fmt=%u: x=%u y=%u byte %u gpu=%02x "
+                                "ge_c=%02x\n", stride, fmt, px % stride, px / stride, i % bpp, gpu_out[i], sw_out[i]);
+            else if (diff == 1u)
+                fprintf(stderr, "gpu coherence selftest [wide-stride]: stride %u fmt=%u: read back as a texture, x=%u "
+                                "y=%u gpu=%02x ge_c=%02x\n", stride, fmt, (i - wide) / 4u % FB_W,
+                        (i - wide) / 4u / FB_W, gpu_out[i], sw_out[i]);
+        }
+        for (uint32_t i = 0; i < wide / 4u; i++) {
+            uint32_t w;
+            memcpy(&w, sw_out + i * 4u, 4u);
+            drawn += w != wrap_hash(0x3D1u + i * 40503u);
+        }
+        const unsigned want_binds = stride % 8u ? 0u : 2u;   /* a texture row is whole 16-byte lines */
+        if (diff || fallbacks || no_target || binds < want_binds) {
+            fprintf(stderr, "gpu coherence selftest [wide-stride]: stride %u fmt=%u: %u bytes differ from ge.c, %llu "
+                            "primitives took the software fallback, %lu had no target, %llu direct binds (want at "
+                            "least %u)\n", stride, fmt, diff, fallbacks, no_target, binds, want_binds);
+            ok = 0;
+        }
+    }
+    free(gpu_out); free(sw_out);
+    *s_ge = saved;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (ok && drawn < 200000u) {
+        fprintf(stderr, "gpu coherence selftest [wide-stride]: ge.c changed only %u words\n", drawn);
+        ok = 0;
+    }
+    if (ok) printf("gpu coherence selftest: PASS %-22s strides 1024, 640 and 513 in four formats: no software "
+                   "fallback, every byte of the span and of the pictures read from it equal to ge.c's\n", "wide-stride");
+    return ok;
+}
+
 static int coherence_run_xfer_stride(void) {
     const char *name = "xfer-stride";
     const uint32_t stride = 480u;
@@ -21460,6 +21651,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "tile-present-commit") == 0) return coherence_run_tile_present_commit();
         if (strcmp(only, "depth-view-dirty") == 0) return coherence_run_depth_view_dirty();
         if (strcmp(only, "write-back-order") == 0) return coherence_run_write_back_order();
+        if (strcmp(only, "wide-stride") == 0) return coherence_run_wide_stride();
         if (strcmp(only, "xfer-stride") == 0) return coherence_run_xfer_stride();
         if (strcmp(only, "tex-make-fail") == 0) return coherence_run_tex_make_fail();
         if (strcmp(only, "pcache-shader-set") == 0) return coherence_run_pcache_shader_set();
@@ -21546,6 +21738,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_tile_present_commit()) ok = 0;
     if (!coherence_run_depth_view_dirty()) ok = 0;
     if (!coherence_run_write_back_order()) ok = 0;
+    if (!coherence_run_wide_stride()) ok = 0;
     if (!coherence_run_xfer_stride()) ok = 0;
     if (!coherence_run_tex_make_fail()) ok = 0;
     if (!coherence_run_pcache_shader_set()) ok = 0;
