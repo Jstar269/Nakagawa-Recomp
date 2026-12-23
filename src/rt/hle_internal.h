@@ -411,6 +411,8 @@ typedef struct {
     int auPtsHead, auPtsCount; uint64_t auPtsLost;
     int64_t displayPts;                        /* last displaypts handed to the guest */
     int displayPtsValid;                       /* a picture has actually reached the guest */
+    /* The last picture handed to the guest, rows packed, for a paused player to hand out again. */
+    uint8_t *heldPicture; uint32_t heldCapacity, heldWidth, heldHeight, heldBpp; int heldPixelMode, heldValid;
     int64_t audioDisplayPts;                   /* last audio-block pts handed to the guest */
     int audioDisplayPtsValid;
     Atrac3pBridge *atrac; int atracChannels, atracAlign;
