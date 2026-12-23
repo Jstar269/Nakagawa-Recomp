@@ -493,6 +493,115 @@ int main(void) {
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertIn("LITE_STOP_SHOWN code=UNREGISTERED_NID: sceFoo 0x1234", run.stderr)
 
+    def test_bottom_screen_names_the_build_its_controls_and_how_to_quit(self) -> None:
+        # gui_init and the panel as written, over libctru stand-ins that record the bottom
+        # screen. The button rows are compared with the mapping the pad really uses.
+        assert CC is not None
+        code = (ROOT / "src/platform/n3ds/lite_present.c").read_text(encoding="utf-8")
+
+        def body(signature: str) -> str:
+            start = code.index(signature)
+            return code[start:code.index("\n}\n", start) + 3]
+
+        names = code[code.index("#ifdef SR_LITE_TITLE_DISC_ID\n#define LITE_PANEL_TITLE"):]
+        names = names[:names.index("#endif\n") + len("#endif\n")]
+        support = r"""
+#include "lite_frame.h"
+#include <assert.h>
+#include <inttypes.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
+#define GFX_BOTTOM 1
+#define GSP_BGR8_OES 1
+#define GSP_RGB565_OES 2
+#define GSPGPU_EVENT_VBlank0 0
+#define LITE_FAILURE 1
+#define R_FAILED(x) ((x) < 0)
+static int s_ready, s_quit, s_hid, s_gfx, s_display_hook, s_display_hooked;
+static NkLitePad s_pad;
+static int consoles, flushes, bottom_swaps, top_ok = 1, shutdowns;
+static uint8_t top[4];
+static char screen[2048];
+static int hidInit(void) { return 0; }
+static void lite_quit(const char *reason, int mode) { (void)reason; s_quit = mode; }
+static void gfxInit(int a, int b, bool vram) { assert(a == GSP_BGR8_OES && b == GSP_RGB565_OES && !vram); }
+static int lite_top_buffer(uint8_t **buffer) { *buffer = top; return top_ok; }
+static void nk_lite_vblank(void *arg) { (void)arg; }
+static void gspSetEventCallback(int event, void (*fn)(void *), void *ctx, bool once) {
+    (void)event; (void)fn; (void)ctx; (void)once;
+}
+static void lite_apt_hook(int event, void *arg) { (void)event; (void)arg; }
+static void aptHook(int *hook, void (*fn)(int, void *), void *arg) { (void)hook; (void)fn; (void)arg; }
+static void gui_shutdown(void) { shutdowns++; }
+static void consoleInit(int id, void *console) { assert(id == GFX_BOTTOM && !console && s_gfx); consoles++; }
+static void gfxFlushBuffers(void) { assert(screen[0]); flushes++; }
+static void gfxScreenSwapBuffers(int id, bool stereo) {
+    assert(id == GFX_BOTTOM && !stereo && flushes == 1);
+    bottom_swaps++;
+}
+static int screen_printf(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    size_t used = strlen(screen);
+    int n = vsnprintf(screen + used, sizeof screen - used, format, args);
+    va_end(args);
+    return n;
+}
+#define printf screen_printf
+"""
+        exercise = r"""
+#undef printf
+static void row(char key, uint32_t raw, uint32_t psp, const char *name) {
+    char line[48];
+    assert(nk_lite_buttons(raw) == psp);
+    snprintf(line, sizeof line, "\n%-16c%s\n", key, name);
+    assert(strstr(screen, line));
+}
+
+int main(void) {
+    gui_init("caption");
+    assert(s_ready && consoles == 1 && flushes == 1 && bottom_swaps == 1);
+    assert(strstr(screen, "Nakagawa Lite (Experimental)\n" EXPECTED_TITLE "\n"));
+    row('A', 1u << 0, NK_PSP_BTN_CIRCLE_BIT, "Circle");
+    row('B', 1u << 1, NK_PSP_BTN_CROSS_BIT, "Cross");
+    row('X', 1u << 10, NK_PSP_BTN_TRIANGLE_BIT, "Triangle");
+    row('Y', 1u << 11, NK_PSP_BTN_SQUARE_BIT, "Square");
+    assert(strstr(screen, "To quit, press START + SELECT together."));
+    assert(strstr(screen, "Sound is off in this build."));
+    /* libctru's console is 40 columns by 30 rows; a longer line would wrap. */
+    size_t rows = 0;
+    for (const char *line = screen; *line; ++rows) {
+        const char *end = strchr(line, '\n');
+        assert(end && end - line <= 40);
+        line = end + 1;
+    }
+    assert(rows < 30);
+    /* A second call while running draws nothing more, and a refused start shows no panel. */
+    gui_init("caption");
+    assert(consoles == 1);
+    s_ready = s_gfx = top_ok = 0;
+    gui_init("caption");
+    assert(s_quit && shutdowns == 1 && consoles == 1);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as scratch:
+            source = Path(scratch) / "panel.c"
+            exe = Path(scratch) / ("panel.exe" if os.name == "nt" else "panel")
+            source.write_text(support + names + body("static void lite_show_panel(void)") +
+                              body("void gui_init(") + exercise, encoding="utf-8")
+            for flags, title in (([], "GU Cube (PSPSDK sample)"),
+                                 (['-DSR_LITE_TITLE_DISC_ID="TEST01234"'], "TEST01234")):
+                with self.subTest(title=title):
+                    build = subprocess.run(
+                        [CC, "-std=c11", "-Wall", "-Wextra", "-Werror", *flags,
+                         f'-DEXPECTED_TITLE="{title}"', "-I", str(ROOT / "src/platform/n3ds"),
+                         str(source), "-o", str(exe)], capture_output=True, text=True)
+                    self.assertEqual(build.returncode, 0, build.stderr[-4000:])
+                    run = subprocess.run([str(exe)], capture_output=True, text=True)
+                    self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
     def test_only_completed_frame_intervals_are_averaged(self) -> None:
         assert CC is not None
         harness = """\
