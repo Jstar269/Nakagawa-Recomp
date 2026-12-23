@@ -49765,7 +49765,7 @@ static void test_ge_thread_gates_wait_for_the_list(void) {
         expect(result == gates[i].result && drawn == 2 && waits == 1u &&
                    after.waits[gates[i].why] - before.waits[gates[i].why] == 1u &&
                    s_gth_dirty_calls == gates[i].dirty && s_gth_dirty_early == 0u &&
-                   !sr_hle_test_ge_in_flight() == gates[i].collects, msg);
+                   (sr_hle_test_ge_in_flight() == 0) == gates[i].collects, msg);
         SDL_WaitThread(release, NULL);
         gth_block_end(saved);
         sr_hle_test_ge_lists_reset();
