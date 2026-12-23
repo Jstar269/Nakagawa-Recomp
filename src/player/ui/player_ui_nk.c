@@ -2926,6 +2926,7 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
         }
     }
     if (screen == player->flow_screen) return;
+    player_ui_access_page(player->access);
     if (app->asking_cancel && (app->active_view == VIEW_BUILDING_PACKAGE ||
                                app->active_view == VIEW_PREREQ_PROGRESS)) {
         player->job_screen = player->flow_screen;

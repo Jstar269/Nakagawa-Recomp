@@ -1382,6 +1382,10 @@ static bool settings_enhanced_part_row(NkUi *ui, const PlayerUiSettingsModel *mo
     } else {
         nk_ui_access_add(ui, id, settings_enhanced_part_label(row, title, selected));
     }
+    if (row->disabled) {
+        nk_ui_access_dim(ui, id);
+        nk_ui_access_add(ui, id, row->disabled_reason);
+    }
     if (blank) {
         /* nothing: see settings_enhanced_row_blank */
     } else if (toggle) {

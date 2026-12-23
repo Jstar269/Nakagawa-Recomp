@@ -186,6 +186,7 @@ static bool draw_key(NkUi *ui, NkUiId id, uint32_t flags, const NkUiLayout *layo
     bool focused;
     bool activated;
     nk_ui_register_button(ui, id, flags);
+    if (!usable) nk_ui_access_dim(ui, id);
     memset(&style, 0, sizeof(style));
     /* A key that cannot type now (the cap, or the filter) loses its outline as well as
        its label colour, so colour is not the only cue: its shape changes too. The

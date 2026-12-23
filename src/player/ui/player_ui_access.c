@@ -28,6 +28,10 @@ void player_ui_access_frame(PlayerUiAccess *access, float left_px, float top_px)
     (void)top_px;
 }
 
+void player_ui_access_page(PlayerUiAccess *access) {
+    (void)access;
+}
+
 void player_ui_access_destroy(PlayerUiAccess *access) {
     (void)access;
 }
@@ -61,6 +65,7 @@ typedef struct {
     AccessKey key;
     NkUiAccessRole role;
     bool enabled;
+    bool focusable;
     bool on;
     struct UiaRect rect;   /* client pixels; empty when none of it shows */
     WCHAR *words;
@@ -225,6 +230,7 @@ static bool access_page_read(const PlayerUiAccess *access, AccessPage *page) {
         }
         item->role = drawn.role;
         item->enabled = drawn.enabled;
+        item->focusable = drawn.focusable;
         item->on = drawn.on;
         if (drawn.rect.w > 0.0f && drawn.rect.h > 0.0f) {
             item->rect.left = (double)(drawn.rect.x * density + access->left_px);
@@ -372,7 +378,7 @@ static HRESULT element_act(AccessElement *element, bool press) {
     HWND window;
     if (!element_item(element, &item)) return (HRESULT)UIA_E_ELEMENTNOTAVAILABLE;
     if (item.key.text) return (HRESULT)UIA_E_INVALIDOPERATION;
-    if (!item.enabled) return (HRESULT)UIA_E_ELEMENTNOTENABLED;
+    if (!item.focusable || (press && !item.enabled)) return (HRESULT)UIA_E_ELEMENTNOTENABLED;
     AcquireSRWLockShared(&element->access->lock);
     window = element->access->window;
     ReleaseSRWLockShared(&element->access->lock);
@@ -444,7 +450,7 @@ static HRESULT STDMETHODCALLTYPE element_property(IRawElementProviderSimple *sel
         flag = item->enabled;
         break;
     case UIA_IsKeyboardFocusablePropertyId:
-        flag = item->enabled && !item->key.text;
+        flag = item->focusable;
         break;
     case UIA_HasKeyboardFocusPropertyId:
         flag = access->window_focused && !item->key.text && item->key.id == access->page.focused;
@@ -923,6 +929,10 @@ void player_ui_access_frame(PlayerUiAccess *access, float left_px, float top_px)
     access->left_px = left_px;
     access->top_px = top_px;
     if (access->asked) access_update(access, true);
+}
+
+void player_ui_access_page(PlayerUiAccess *access) {
+    if (access != NULL) access->announced = 0u;
 }
 
 void player_ui_access_destroy(PlayerUiAccess *access) {

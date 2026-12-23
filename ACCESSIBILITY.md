@@ -99,7 +99,8 @@ values as a guide for the launcher only.
 - **The launcher answers UI Automation**, the interface Windows' screen readers read a program through
   ([#2748](https://github.com/Jstar269/nakagawa-recomp/issues/2748)). Each button, switch and tab has a name, a role
   and a state, and the text around them is there to read. A setting's button is named with its setting and value
-  ("Game volume, 80%, Decrease").
+  ("Game volume, 80%, Decrease"). One you can reach but not use now is reported as unavailable, and a row of
+  *Settings > Enhanced* says why.
 - **The launcher tells the screen reader when the focus moves**, with a keyboard or a controller, and when the focused
   control's value changes.
 - **No screen reader has been tried with it yet**, so we do not say it works with Narrator, NVDA or JAWS. If you use

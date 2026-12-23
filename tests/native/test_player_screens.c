@@ -19623,7 +19623,8 @@ static void test_binding_labels_fit(void) {
 }
 
 /* The words a screen reader gets for control `id` on a page, with ", on" or ", off" after a
-   switch's and ", shown" after the tab whose page it is. "" when the page has no such control. */
+   switch's, ", shown" after the tab whose page it is and ", unavailable" after a control that
+   takes focus but cannot be used. "" when the page has no such control. */
 static const char *access_says(FlowCase which, NkUiId id) {
     static char words[512];
     NkUi *ui = NULL;
@@ -19634,9 +19635,10 @@ static const char *access_says(FlowCase which, NkUiId id) {
             if (item.role == NK_UI_ACCESS_TEXT || item.id != id) continue;
             size_t used = nk_ui_access_words(ui, i, words, sizeof(words));
             if (used >= sizeof(words)) break;
-            (void)snprintf(words + used, sizeof(words) - used, "%s",
+            (void)snprintf(words + used, sizeof(words) - used, "%s%s",
                            item.role == NK_UI_ACCESS_SWITCH ? (item.on ? ", on" : ", off")
-                           : item.role == NK_UI_ACCESS_TAB && item.on ? ", shown" : "");
+                           : item.role == NK_UI_ACCESS_TAB && item.on ? ", shown" : "",
+                           item.focusable && !item.enabled ? ", unavailable" : "");
         }
     }
     if (ui != NULL) nk_ui_destroy(ui);
@@ -19661,6 +19663,10 @@ static void test_screen_reader_words(void) {
         {FLOW_CONTROLLER_KEYS, PLAYER_UI_ID_CONTROLLER_BUTTON(9u), "Circle, Z"},
         {FLOW_PAGE_ABOUT, PLAYER_UI_ID_TAB_ABOUT, "About, shown"},
         {FLOW_ERROR_REASON_591, PLAYER_UI_ID_ERROR_RETRY, "Try again"},
+        {FLOW_NICKNAME_FIRST, PLAYER_UI_ID_NICKNAME_KEY_BASE, "1"},
+        {FLOW_NICKNAME_FULL, PLAYER_UI_ID_NICKNAME_KEY_BASE, "1, unavailable"},
+        {FLOW_SETTINGS_ACE_OFF, PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_FILTERING),
+         "Texture filtering, 16x, Play mode is Authentic., unavailable"},
     };
     for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         const char *says = access_says(cases[i].which, cases[i].id);
@@ -19790,11 +19796,24 @@ static IRawElementProviderFragment *access_child(IRawElementProviderFragment *ro
     return found;
 }
 
+/* A hidden window for a page, or NULL. */
+static HWND access_window(void) {
+    static bool registered;
+    WNDCLASSW kind;
+    memset(&kind, 0, sizeof(kind));
+    kind.lpfnWndProc = DefWindowProcW;
+    kind.hInstance = GetModuleHandleW(NULL);
+    kind.lpszClassName = L"NakagawaAccessTest";
+    if (!registered) registered = RegisterClassW(&kind) != 0;
+    return CreateWindowExW(0, kind.lpszClassName, L"", WS_POPUP, 40, 30, 2020, 1260, NULL, NULL,
+                           kind.hInstance, NULL);
+}
+
 /* What UI Automation reads of the launcher's window (player_ui_access.c), through the element
    the window answers with: the list, a switch's state and press, the focus, and where a
    control is. No screen reader runs, and the window stays hidden. */
 static void test_window_answers_ui_automation(void) {
-    WNDCLASSW kind;
+    const NkUiViewport scaled = launcher_viewport(1920, 1200, 1.5f);
     HWND window;
     NkUi *ui = NULL;
     PlayerUiAccess *access;
@@ -19813,18 +19832,20 @@ static void test_window_answers_ui_automation(void) {
     PlayerUiAction result;
     char words[512];
     size_t count = 0u;
-    memset(&kind, 0, sizeof(kind));
-    kind.lpfnWndProc = DefWindowProcW;
-    kind.hInstance = GetModuleHandleW(NULL);
-    kind.lpszClassName = L"NakagawaAccessTest";
-    CHECK(RegisterClassW(&kind) != 0, "register the test window's class");
-    window = CreateWindowExW(0, kind.lpszClassName, L"", WS_POPUP, 40, 30, 1380, 850, NULL, NULL,
-                             kind.hInstance, NULL);
+    window = access_window();
     CHECK(window != NULL && flow_case_layout(FLOW_SETTINGS, 1280, 800, &ui) != NULL,
           "a window with a launcher page");
     access = player_ui_access_create(window, ui);
     CHECK(access != NULL, "the window is served");
     if (window == NULL || ui == NULL || access == NULL) return;
+    /* At 150%, where a logical pixel is not a window's. */
+    nk_ui_set_viewport(ui, &scaled);
+    for (int frame = 0; frame < 2; ++frame) {
+        nk_ui_begin(ui, 0.0);
+        (void)draw_flow_case(ui, FLOW_SETTINGS);
+        (void)end_frame(ui);
+    }
+    CHECK(nk_ui_density(ui) == 1.5f, "the page is drawn at 150%");
     player_ui_access_frame(access, 100.0f, 50.0f);
     (void)SendMessageW(window, WM_GETOBJECT, 0, UiaRootObjectId);
     (void)IRawElementProviderSimple_QueryInterface(
@@ -19852,9 +19873,9 @@ static void test_window_answers_ui_automation(void) {
     (void)ClientToScreen(window, &origin);
     CHECK(nk_ui_element_rect(ui, PLAYER_UI_ID_SETTINGS_VSYNC, &drawn) &&
           SUCCEEDED(IRawElementProviderFragment_get_BoundingRectangle(vsync, &place)) &&
-          fabs(place.left - (origin.x + 100.0 + (double)drawn.x)) < 0.01 &&
-          fabs(place.top - (origin.y + 50.0 + (double)drawn.y)) < 0.01 &&
-          fabs(place.width - (double)drawn.w) < 0.01, "an element is where the control is drawn");
+          fabs(place.left - (origin.x + 100.0 + 1.5 * (double)drawn.x)) < 0.01 &&
+          fabs(place.top - (origin.y + 50.0 + 1.5 * (double)drawn.y)) < 0.01 &&
+          fabs(place.width - 1.5 * (double)drawn.w) < 0.01, "an element is where the control is drawn");
     other = NULL;
     (void)IRawElementProviderFragmentRoot_ElementProviderFromPoint(
         tree, place.left + place.width / 2.0, place.top + place.height / 2.0, &other);
@@ -19909,6 +19930,204 @@ static void test_window_answers_ui_automation(void) {
     (void)IRawElementProviderFragment_Release(vsync);
     (void)IRawElementProviderFragmentRoot_Release(tree);
     (void)IRawElementProviderFragment_Release(root);
+}
+
+/* A program that listens for the focus, as a screen reader does: Windows' own client, on a
+   thread of its own. It notes the names of this process's elements only. */
+typedef struct {
+    IUIAutomationFocusChangedEventHandler handler;
+    HANDLE ready;       /* it listens, or could not */
+    HANDLE heard;       /* one more name */
+    HANDLE done;        /* the test is over */
+    bool listening;
+    SRWLOCK lock;
+    size_t count;
+    char names[8][512];
+    BOOL enabled[8];
+} AccessListener;
+
+static HRESULT STDMETHODCALLTYPE listener_query(IUIAutomationFocusChangedEventHandler *self,
+                                                REFIID iid, void **out) {
+    *out = IsEqualIID(iid, &IID_IUnknown) ||
+           IsEqualIID(iid, &IID_IUIAutomationFocusChangedEventHandler) ? self : NULL;
+    return *out != NULL ? S_OK : E_NOINTERFACE;
+}
+
+/* The test's own, on its stack: it outlives the thread that listens. */
+static ULONG STDMETHODCALLTYPE listener_ref(IUIAutomationFocusChangedEventHandler *self) {
+    (void)self;
+    return 1u;
+}
+
+static HRESULT STDMETHODCALLTYPE listener_heard(IUIAutomationFocusChangedEventHandler *self,
+                                                IUIAutomationElement *sender) {
+    AccessListener *listener = (AccessListener *)(void *)self;
+    int process = 0;
+    BSTR name = NULL;
+    BOOL enabled = FALSE;
+    if (sender == NULL || FAILED(IUIAutomationElement_get_CurrentProcessId(sender, &process)) ||
+        (DWORD)process != GetCurrentProcessId() ||
+        FAILED(IUIAutomationElement_get_CurrentName(sender, &name))) {
+        return S_OK;
+    }
+    (void)IUIAutomationElement_get_CurrentIsEnabled(sender, &enabled);
+    AcquireSRWLockExclusive(&listener->lock);
+    if (listener->count < sizeof(listener->names) / sizeof(listener->names[0])) {
+        char *words = listener->names[listener->count];
+        words[0] = '\0';
+        if (name != NULL) {
+            (void)WideCharToMultiByte(CP_UTF8, 0, name, -1, words, sizeof(listener->names[0]),
+                                      NULL, NULL);
+        }
+        listener->enabled[listener->count++] = enabled;
+    }
+    ReleaseSRWLockExclusive(&listener->lock);
+    if (name != NULL) {
+        FARPROC symbol = GetProcAddress(GetModuleHandleW(L"oleaut32.dll"), "SysFreeString");
+        void (WINAPI *free_string)(BSTR) = NULL;
+        memcpy(&free_string, &symbol, sizeof(symbol));
+        if (free_string != NULL) free_string(name);
+    }
+    (void)SetEvent(listener->heard);
+    return S_OK;
+}
+
+static DWORD WINAPI listener_thread(void *user) {
+    AccessListener *listener = (AccessListener *)user;
+    HMODULE ole = LoadLibraryW(L"ole32.dll");
+    HRESULT (WINAPI *initialize)(void *, DWORD) = NULL;
+    HRESULT (WINAPI *create)(REFCLSID, IUnknown *, DWORD, REFIID, void **) = NULL;
+    void (WINAPI *uninitialize)(void) = NULL;
+    IUIAutomation *automation = NULL;
+    FARPROC symbol = GetProcAddress(ole, "CoInitializeEx");
+    memcpy(&initialize, &symbol, sizeof(symbol));
+    symbol = GetProcAddress(ole, "CoCreateInstance");
+    memcpy(&create, &symbol, sizeof(symbol));
+    symbol = GetProcAddress(ole, "CoUninitialize");
+    memcpy(&uninitialize, &symbol, sizeof(symbol));
+    if (SUCCEEDED(initialize(NULL, COINIT_MULTITHREADED))) {
+        if (SUCCEEDED(create(&CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER, &IID_IUIAutomation,
+                             (void **)&automation))) {
+            listener->listening = SUCCEEDED(IUIAutomation_AddFocusChangedEventHandler(
+                automation, NULL, &listener->handler));
+            (void)SetEvent(listener->ready);
+            if (listener->listening) {
+                (void)WaitForSingleObject(listener->done, INFINITE);
+                (void)IUIAutomation_RemoveFocusChangedEventHandler(automation, &listener->handler);
+            }
+            (void)IUIAutomation_Release(automation);
+        }
+        uninitialize();
+    }
+    (void)SetEvent(listener->ready);
+    return 0u;
+}
+
+/* Answers this thread's messages until `event` is set: UI Automation asks the window while the
+   other side waits. False when nothing came in 10 seconds. */
+static bool access_wait(HANDLE event) {
+    const ULONGLONG until = GetTickCount64() + 10000u;
+    for (;;) {
+        const ULONGLONG now = GetTickCount64();
+        MSG message;
+        DWORD woke;
+        while (PeekMessageW(&message, NULL, 0u, 0u, PM_REMOVE)) (void)DispatchMessageW(&message);
+        if (now >= until) return false;
+        woke = MsgWaitForMultipleObjects(1u, &event, FALSE, (DWORD)(until - now), QS_ALLINPUT);
+        if (woke == WAIT_OBJECT_0) return true;
+        if (woke != WAIT_OBJECT_0 + 1u) return false;
+    }
+}
+
+/* Draws the page, tells who listens, and checks that name `index` heard is `name`, the last. */
+static void access_expect_focus(AccessListener *listener, PlayerUiAccess *access, NkUi *ui,
+                                FlowCase which, size_t index, const char *name, bool enabled) {
+    nk_ui_begin(ui, 0.0);
+    (void)draw_flow_case(ui, which);
+    (void)end_frame(ui);
+    player_ui_access_frame(access, 0.0f, 0.0f);
+    CHECK(access_wait(listener->heard), "a focus event arrives");
+    AcquireSRWLockShared(&listener->lock);
+    if (listener->count != index + 1u || strcmp(listener->names[index], name) != 0) {
+        fprintf(stderr, "wanted focus event %u \"%s\", got %u, the last \"%s\"\n",
+                (unsigned)index + 1u, name, (unsigned)listener->count,
+                listener->count > 0u ? listener->names[listener->count - 1u] : "");
+    }
+    CHECK(listener->count == index + 1u && strcmp(listener->names[index], name) == 0 &&
+          (listener->enabled[index] != FALSE) == enabled, "it names the focused control, once");
+    ReleaseSRWLockShared(&listener->lock);
+}
+
+/* The other half of a screen reader's work: it is told where the focus goes. The window stays
+   hidden and no key is sent; the window is only told that it has the focus. */
+static void test_focus_is_told_to_ui_automation(void) {
+    static IUIAutomationFocusChangedEventHandlerVtbl methods = {
+        listener_query, listener_ref, listener_ref, listener_heard
+    };
+    static AccessListener listener;
+    static const char row_words[] = "Texture filtering, 16x, Play mode is Authentic.";
+    HWND window = access_window();
+    HANDLE thread;
+    NkUi *ui = NULL;
+    PlayerUiAccess *access;
+    const NkUiId row = PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_FILTERING);
+    IRawElementProviderFragment *root = NULL;
+    IRawElementProviderFragment *dimmed;
+    IInvokeProvider *press;
+    size_t count = 0u;
+    listener.handler.lpVtbl = &methods;
+    InitializeSRWLock(&listener.lock);
+    listener.ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    listener.heard = CreateEventW(NULL, FALSE, FALSE, NULL);
+    listener.done = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(window != NULL && flow_case_layout(FLOW_SETTINGS, 1280, 800, &ui) != NULL,
+          "a window with a launcher page");
+    access = player_ui_access_create(window, ui);
+    thread = CreateThread(NULL, 0u, listener_thread, &listener, 0u, NULL);
+    CHECK(access != NULL && thread != NULL, "a served window and a program that listens");
+    if (access == NULL || thread == NULL) return;
+    CHECK(access_wait(listener.ready) && listener.listening, "the program listens for the focus");
+    if (listener.listening) {
+        (void)SendMessageW(window, WM_GETOBJECT, 0, UiaRootObjectId);
+        (void)SendMessageW(window, WM_SETFOCUS, 0, 0);
+        nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_VSYNC);
+        access_expect_focus(&listener, access, ui, FLOW_SETTINGS, 0u, "VSync", true);
+        /* A frame that moves nothing says nothing: the next event is the next move's. */
+        player_ui_access_frame(access, 0.0f, 0.0f);
+        nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_VOLUME_DOWN);
+        access_expect_focus(&listener, access, ui, FLOW_SETTINGS, 1u, "Game volume, 80%, Decrease",
+                            true);
+        /* Another page whose focused control has the same id and words. */
+        player_ui_access_page(access);
+        access_expect_focus(&listener, access, ui, FLOW_SETTINGS, 2u, "Game volume, 80%, Decrease",
+                            true);
+        /* A dimmed row takes the focus and says it cannot be used. */
+        nk_ui_begin(ui, 0.0);
+        (void)draw_flow_case(ui, FLOW_SETTINGS_ACE_OFF);
+        nk_ui_focus(ui, row);
+        (void)end_frame(ui);
+        access_expect_focus(&listener, access, ui, FLOW_SETTINGS_ACE_OFF, 3u, row_words, false);
+        (void)IRawElementProviderSimple_QueryInterface(
+            (IRawElementProviderSimple *)access, &IID_IRawElementProviderFragment, (void **)&root);
+        dimmed = access_child(root, row_words, &count);
+        press = dimmed != NULL ? (IInvokeProvider *)access_pattern(dimmed, UIA_InvokePatternId) : NULL;
+        CHECK(press != NULL && IInvokeProvider_Invoke(press) == (HRESULT)UIA_E_ELEMENTNOTENABLED &&
+              SUCCEEDED(IRawElementProviderFragment_SetFocus(dimmed)) &&
+              access_property(dimmed, UIA_IsKeyboardFocusablePropertyId, NULL, 0u) == 1,
+              "a dimmed control is focused but not pressed");
+        if (press != NULL) (void)IInvokeProvider_Release(press);
+        if (dimmed != NULL) (void)IRawElementProviderFragment_Release(dimmed);
+        if (root != NULL) (void)IRawElementProviderFragment_Release(root);
+    }
+    (void)SetEvent(listener.done);
+    CHECK(access_wait(thread), "the program stops listening");
+    player_ui_access_destroy(access);
+    nk_ui_destroy(ui);
+    (void)DestroyWindow(window);
+    (void)CloseHandle(thread);
+    (void)CloseHandle(listener.ready);
+    (void)CloseHandle(listener.heard);
+    (void)CloseHandle(listener.done);
 }
 #endif
 
@@ -22426,6 +22645,7 @@ int main(int argc, char **argv) {
     test_every_control_has_words_for_a_screen_reader();
 #ifdef _WIN32
     test_window_answers_ui_automation();
+    test_focus_is_told_to_ui_automation();
 #endif
     test_input_chip_words();
     test_shared_device_words();

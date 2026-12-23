@@ -2221,6 +2221,9 @@ PlayerUiAccess *player_ui_access_create(void *window, NkUi *ui);
 /* After each finished frame, with where the UI's top left corner is in the window's pixels:
    says where the focus went and what changed, when a program listens. */
 void player_ui_access_frame(PlayerUiAccess *access, float left_px, float top_px);
+/* Another page opened: the next frame names the focused control even when it has the id the last
+   page's had, as the setup wizard's main button does on every step. */
+void player_ui_access_page(PlayerUiAccess *access);
 void player_ui_access_destroy(PlayerUiAccess *access);
 
 /* The build date for an epoch (Unix seconds, UTC) as MM-DD-YYYY. Returns false

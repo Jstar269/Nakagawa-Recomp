@@ -676,7 +676,8 @@ typedef enum {
 typedef struct {
     NkUiId id;
     NkUiAccessRole role;
-    bool enabled;
+    bool enabled;   /* it can be used now */
+    bool focusable; /* a dimmed control may take focus and still not be enabled */
     bool on;        /* a switch that is on, or the tab whose page shows */
     NkUiRect rect;  /* the part its scroll container shows, in logical px (a text's is the box
                        it stands in); 0 wide and high when none of it shows */
@@ -692,6 +693,8 @@ void nk_ui_access_add(NkUi *ui, NkUiId id, const char *words);
    nk_ui_section_tabs say so themselves. */
 void nk_ui_access_switch(NkUi *ui, NkUiId id, bool on);
 void nk_ui_access_tab(NkUi *ui, NkUiId id, bool shown);
+/* Control `id` takes focus but cannot be used now: the screen dims it and ignores its press. */
+void nk_ui_access_dim(NkUi *ui, NkUiId id);
 
 /* The list, read between frames (while a frame is open it is empty). nk_ui_access_item is
    false past its end. nk_ui_access_words writes an item's parts joined by ", ", a line break

@@ -111,6 +111,7 @@ typedef struct {
     NkUiId id;
     NkUiAccessRole role;
     bool enabled;
+    bool focusable;
     bool on;
     bool part;          /* a pointer target inside a control: not in the list */
     bool named;         /* the screen gave the words: drawn text adds none */
@@ -2855,7 +2856,7 @@ void nk_ui_register_button_between(NkUi *ui, NkUiId id, uint32_t flags, NkUiId u
     if (nk_ui_focus_register(ui->focus_graph, &entry)) {
         NkUiAccessEntry *access = nk_ui_access_new(ui, id, NK_UI_ACCESS_BUTTON);
         if (access != NULL) {
-            access->enabled = (flags & NK_UI_BUTTON_DISABLED) == 0u;
+            access->enabled = access->focusable = (flags & NK_UI_BUTTON_DISABLED) == 0u;
             access->part = (flags & NK_UI_BUTTON_POINTER_ONLY) != 0u;
         }
     }
@@ -2965,6 +2966,11 @@ void nk_ui_access_tab(NkUi *ui, NkUiId id, bool shown) {
     nk_ui_access_state(ui, id, NK_UI_ACCESS_TAB, shown);
 }
 
+void nk_ui_access_dim(NkUi *ui, NkUiId id) {
+    size_t control = ui != NULL && ui->frame_open ? nk_ui_access_find(ui, id) : 0u;
+    if (control != 0u) ui->access[control - 1u].enabled = false;
+}
+
 /* Item `index` as a host counts them: the parts of other controls are passed over. */
 static const NkUiAccessEntry *nk_ui_access_at(const NkUi *ui, size_t index) {
     size_t i;
@@ -3010,6 +3016,7 @@ bool nk_ui_access_item(const NkUi *ui, size_t index, NkUiAccessItem *out) {
     out->id = entry->id;
     out->role = entry->role;
     out->enabled = entry->enabled;
+    out->focusable = entry->focusable;
     out->on = entry->on;
     out->rect = rect;
     return true;
@@ -3049,15 +3056,23 @@ size_t nk_ui_access_words(const NkUi *ui, size_t index, char *out, size_t cap) {
 
 bool nk_ui_access_focus(NkUi *ui, NkUiId id, bool press) {
     NkUiEvent event;
-    if (ui == NULL || ui->frame_open || !nk_ui_focus_set(ui->focus_graph, id)) {
+    if (ui == NULL || ui->frame_open) {
         return false;
     }
+    /* Input that arrived first acts first: a move still queued would otherwise start from `id`,
+       and a press still queued would be `id`'s. A graph not laid out yet has nowhere to move. */
+    if (!ui->graph_unplaced) nk_ui_update_focus_from_events(ui);
+    if (!nk_ui_focus_set(ui->focus_graph, id)) {
+        return false;
+    }
+    nk_ui_bind_activations(ui, ui->event_count, id);
     nk_ui_focus(ui, id);
     if (press) {
         memset(&event, 0, sizeof(event));
         event.type = NK_UI_EV_ACTIVATE;
         event.down = true;
         nk_ui_push_event(ui, &event);
+        ui->events[ui->event_count - 1u].target = id;   /* wherever the focus goes next */
     }
     return true;
 }

@@ -2569,6 +2569,76 @@ static int test_access_list(void) {
     return 1;
 }
 
+/* A press belongs to the control it was made on, whatever moves the focus before the next frame
+   takes it: another request from a screen reader, or a key that was already queued. */
+static int test_access_press_keeps_its_control(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUiEvent enter;
+    NkUiEvent down;
+    NkUi *ui;
+    int frame;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    memset(&enter, 0, sizeof(enter));
+    enter.type = NK_UI_EV_ACTIVATE;
+    enter.down = true;
+    memset(&down, 0, sizeof(down));
+    down.type = NK_UI_EV_NAV;
+    down.dir = NK_UI_DIR_DOWN;
+    down.down = true;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create access press context");
+    set_test_window(ui);
+
+    (void)draw_access_page(ui);
+    nk_ui_push_event(ui, &down);
+    CHECK(nk_ui_access_focus(ui, 3u, true) && draw_access_page(ui) == 0u &&
+          draw_access_page(ui) == 3u,
+          "a move that waits for the first layout does not take the press along");
+    for (frame = 0; frame < 2; ++frame) (void)draw_access_page(ui);
+
+    CHECK(nk_ui_access_focus(ui, 3u, true) && nk_ui_access_focus(ui, 4u, false) &&
+          draw_access_page(ui) == 3u && nk_ui_focused(ui) == 4u,
+          "a press stays with its control when the focus is set elsewhere");
+    CHECK(nk_ui_access_focus(ui, 3u, false) && draw_access_page(ui) == 0u, "back on the first");
+    nk_ui_push_event(ui, &enter);
+    CHECK(nk_ui_access_focus(ui, 4u, false) && draw_access_page(ui) == 3u,
+          "and so does a key's press that was queued before");
+    CHECK(nk_ui_access_focus(ui, 3u, false) && draw_access_page(ui) == 0u, "back again");
+    nk_ui_push_event(ui, &down);
+    nk_ui_push_event(ui, &enter);
+    CHECK(nk_ui_access_focus(ui, 3u, false) && draw_access_page(ui) == 4u &&
+          nk_ui_focused(ui) == 3u, "a key's press after a queued move is where the move went");
+    nk_ui_destroy(ui);
+    return 1;
+}
+
+/* A control's place is the part its scroll container shows, and none when it is scrolled out. */
+static int test_access_place_is_cut_by_the_scroller(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUiAccessItem item[3];
+    NkUi *ui;
+    size_t i;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create access cut place context");
+    set_test_window(ui);
+    for (i = 0u; i < 2u; ++i) (void)draw_clipped_column(ui);
+    for (i = 0u; i < 3u; ++i) {
+        CHECK(nk_ui_access_item(ui, i, &item[i]) && item[i].id == 20u + i, "a row is listed");
+    }
+    CHECK(item[0].rect.h > 0.0f && item[1].rect.h > 0.0f && item[1].rect.h < item[0].rect.h &&
+          fabsf(item[1].rect.y + item[1].rect.h - 50.0f) < 0.01f, "a row is cut at the list's edge");
+    CHECK(item[2].rect.w == 0.0f && item[2].rect.h == 0.0f, "a row scrolled out has no place");
+    nk_ui_destroy(ui);
+    return 1;
+}
+
 /* Words are cut before a whole UTF-8 character, never inside one. */
 static int test_access_words_cut_on_a_character(void) {
     NkUiTextBackend fixed = nk_ui_text_fixed();
@@ -4205,7 +4275,8 @@ int main(int argc, char **argv) {
         !test_focus_ring_floats() ||
         !test_focus_ring_moves() || !test_focus_ring_waits_for_keys_after_touch() ||
         !test_prompt_bar_is_tappable_in_touch_mode() || !test_hover_fill_eases() || !test_switch_slides() || !test_tab_rule_slides() ||
-        !test_access_list() || !test_access_words_cut_on_a_character() ||
+        !test_access_list() || !test_access_press_keeps_its_control() ||
+        !test_access_place_is_cut_by_the_scroller() || !test_access_words_cut_on_a_character() ||
         !test_wait_follows_motion() || !test_art_fades_in() ||
         !test_backdrop_rests_and_fades() ||
         !test_layout_debug() || !test_pointer_state_once_a_frame() ||
