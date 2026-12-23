@@ -1835,7 +1835,7 @@ typedef enum {
     PLAYER_REMOVAL_KIND_COUNT
 } PlayerRemovalKind;
 
-/* The fixed paths (eleven folders and the import record, twelve at most) and the
+/* The fixed paths (thirteen folders and the import record, fourteen at most) and the
    title's enhanced builds, one folder per variant left in packages/. */
 #define PLAYER_REMOVAL_PATH_CAP 32
 

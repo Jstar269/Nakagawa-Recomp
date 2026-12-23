@@ -16873,6 +16873,28 @@ static void test_remove_from_library_deletes_what_nakagawa_built(void) {
     remove(app->library.library_path);
     free(app);
 
+    /* #5614: the saves can wait in what a stopped setup left. They stay there too, unless the
+       box is ticked. */
+    for (int retired = 0; retired < 2; retired++) {
+        char left[NK_MAX_PATH * 2], stick[NK_MAX_PATH * 2], other[NK_MAX_PATH * 2];
+        removal_fixture_make(&f, "RMV01304");
+        snprintf(left, sizeof(left), "%s%s", f.staging, retired ? ".retired" : "");
+        removal_test_path(stick, sizeof(stick), left, "memstick", NULL, NULL);
+        removal_test_path(other, sizeof(other), left, "partial.bin", NULL, NULL);
+        removal_test_tree(left, "partial.bin", 7);
+        removal_test_tree(stick, "DATA.BIN", 40);
+        app = removal_test_app(&f, "RMV01304");
+        assert(player_app_remove_game_and_data(app, 0, 0u, error, sizeof(error)));
+        assert(nk_platform_dir_exists(stick) && !nk_platform_file_exists(other));
+        remove(app->library.library_path);
+        free(app);
+        app = removal_test_app(&f, "RMV01304");
+        assert(player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error, sizeof(error)));
+        assert(!nk_platform_dir_exists(left));
+        remove(app->library.library_path);
+        free(app);
+    }
+
     /* #2003: with the other box ticked the decrypted files and the disc copy go,
        and the saves, the manifests and the disc image stay. */
     removal_fixture_make(&f, "RMV01304");

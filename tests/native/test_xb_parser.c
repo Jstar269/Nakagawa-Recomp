@@ -3047,8 +3047,8 @@ static void test_title_staging_transaction(void) {
     assert(outcome == PLAYER_STAGE_TITLE_STAGED);
     assert(nk_platform_file_exists(save));
     assert(!nk_platform_dir_exists(paths.retired_root));
-    /* A stop after the new tree was put in place, before the saves followed: the next setup
-     * brings them, and does not delete them with the leftover. */
+    /* Saves in a leftover beside a tree without any: the next setup brings them, and does not
+     * delete them with the leftover. */
     char moved[NATIVE_TEST_PATH_MAX], left[NATIVE_TEST_PATH_MAX];
     title_join(moved, sizeof(moved), paths.final_root, "memstick");
     title_join(left, sizeof(left), paths.retired_root, "memstick");
@@ -3058,6 +3058,47 @@ static void test_title_staging_transaction(void) {
                            sizeof(prepared_root), message, sizeof(message)) == NK_OK);
     assert(outcome == PLAYER_STAGE_TITLE_REUSED && nk_platform_file_exists(save));
     assert(!nk_platform_dir_exists(paths.retired_root));
+    /* A stop after the old tree was set aside, its saves still in it: the finished new tree is put
+     * in place with them. */
+    char old_stick[NATIVE_TEST_PATH_MAX], new_stick[NATIVE_TEST_PATH_MAX], kept[NATIVE_TEST_PATH_MAX];
+    title_join(old_stick, sizeof(old_stick), paths.retired_root, "memstick");
+    title_join(new_stick, sizeof(new_stick), paths.staging_root, "memstick");
+    assert(nk_platform_mkdir_p(paths.retired_root));
+    assert(rename(moved, old_stick) == 0);
+    assert(rename(paths.final_root, paths.staging_root) == 0);
+    assert(run_title_stage(&request, NULL, &summary, &outcome, prepared_root,
+                           sizeof(prepared_root), message, sizeof(message)) == NK_OK);
+    assert(outcome == PLAYER_STAGE_TITLE_REUSED && nk_platform_file_exists(save));
+    /* The same stop with the saves already in the new tree, and then another version is set up:
+     * the old tree is put back, and gets them first. */
+    assert(nk_platform_mkdir_p(paths.retired_root));
+    assert(rename(paths.final_root, paths.staging_root) == 0);
+    request.disc_version = "1.02";
+    assert(run_title_stage(&request, NULL, &summary, &outcome, prepared_root,
+                           sizeof(prepared_root), message, sizeof(message)) == NK_OK);
+    assert(outcome == PLAYER_STAGE_TITLE_STAGED && nk_platform_file_exists(save));
+    assert(!nk_platform_dir_exists(paths.staging_root) && !nk_platform_dir_exists(paths.retired_root));
+    /* Saves in both trees: neither goes. */
+    assert(nk_platform_mkdir_p(old_stick));
+    title_join(kept, sizeof(kept), paths.retired_root, "memstick/OTHER.BIN");
+    write_file_bytes(kept, "other", 5);
+    assert(run_title_stage(&request, NULL, &summary, &outcome, prepared_root,
+                           sizeof(prepared_root), message, sizeof(message)) == NK_OK);
+    assert(outcome == PLAYER_STAGE_TITLE_REUSED);
+    assert(nk_platform_file_exists(save) && nk_platform_file_exists(kept));
+    request.disc_version = "1.01";
+    assert(run_title_stage(&request, NULL, &summary, &outcome, prepared_root,
+                           sizeof(prepared_root), message, sizeof(message)) == NK_ERROR_IO);
+    assert(strstr(message, "[STAGE_CLEANUP_BLOCKED]") != NULL);
+    assert(nk_platform_file_exists(save) && nk_platform_file_exists(kept));
+    assert(native_test_remove_tree(paths.retired_root));
+    /* The game was removed after a stop, and only the saves in the unfinished tree stayed. */
+    assert(nk_platform_mkdir_p(paths.staging_root));
+    assert(rename(moved, new_stick) == 0);
+    assert(native_test_remove_tree(paths.final_root));
+    assert(run_title_stage(&request, NULL, &summary, &outcome, prepared_root,
+                           sizeof(prepared_root), message, sizeof(message)) == NK_OK);
+    assert(outcome == PLAYER_STAGE_TITLE_STAGED && nk_platform_file_exists(save));
     /* The game was removed and only its saves stayed: adding the disc again keeps them. */
     assert(nk_platform_mkdir_p(paths.staging_root));
     title_join(left, sizeof(left), paths.staging_root, "memstick");
