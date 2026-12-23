@@ -37,7 +37,11 @@ int main(void) {
 
 #else
 
+/* The recipe renames SDL_LoadFunction, so nk_ui_ttf.c resolves SDL3_ttf through
+   nk_test_load_function below. Here it is SDL's own. */
+#undef SDL_LoadFunction
 #include <SDL3/SDL.h>
+#include <SDL3_ttf/SDL_ttf.h>
 
 #include <limits.h>
 #include <math.h>
@@ -152,6 +156,95 @@ static int test_ttf_japanese_shaping(void) {
           "text_index counts characters, the space that draws no glyph included");
     CHECK(!text.raster(text.user, 0, 24, (3u << 24) | 5u, &bitmap),
           "a fallback depth the font does not have is refused");
+    return 1;
+}
+
+/* The SDL3_ttf calls whose failure the text backend must report (#5507): each is SDL3_ttf's own
+   until a test names it in g_ttf_fails. */
+typedef enum {
+    TTF_FAILS_NONE,
+    TTF_FAILS_OPEN_FONT,
+    TTF_FAILS_CREATE_TEXT,
+    TTF_FAILS_UPDATE_TEXT,
+    TTF_FAILS_GLYPH_IMAGE
+} TtfFailure;
+static TtfFailure g_ttf_fails;
+static TTF_Font *(SDLCALL *g_ttf_open_font)(SDL_IOStream *, bool, float);
+static TTF_Text *(SDLCALL *g_ttf_create_text)(TTF_TextEngine *, TTF_Font *, const char *, size_t);
+static bool (SDLCALL *g_ttf_update_text)(TTF_Text *);
+static SDL_Surface *(SDLCALL *g_ttf_glyph_image)(TTF_Font *, Uint32, TTF_ImageType *);
+
+static TTF_Font *SDLCALL ttf_open_font(SDL_IOStream *stream, bool closeio, float px) {
+    if (g_ttf_fails == TTF_FAILS_OPEN_FONT) {
+        if (closeio) (void)SDL_CloseIO(stream);
+        return NULL;
+    }
+    return g_ttf_open_font(stream, closeio, px);
+}
+
+static TTF_Text *SDLCALL ttf_create_text(TTF_TextEngine *engine, TTF_Font *font, const char *text,
+                                         size_t length) {
+    return g_ttf_fails == TTF_FAILS_CREATE_TEXT ? NULL : g_ttf_create_text(engine, font, text, length);
+}
+
+static bool SDLCALL ttf_update_text(TTF_Text *text) {
+    /* Laid out, then refused: operations that came with a failure are not a text's glyphs. */
+    return g_ttf_update_text(text) && g_ttf_fails != TTF_FAILS_UPDATE_TEXT;
+}
+
+static SDL_Surface *SDLCALL ttf_glyph_image(TTF_Font *font, Uint32 glyph, TTF_ImageType *type) {
+    return g_ttf_fails == TTF_FAILS_GLYPH_IMAGE ? NULL : g_ttf_glyph_image(font, glyph, type);
+}
+
+SDL_FunctionPointer SDLCALL nk_test_load_function(SDL_SharedObject *library, const char *name);
+SDL_FunctionPointer SDLCALL nk_test_load_function(SDL_SharedObject *library, const char *name) {
+    SDL_FunctionPointer real = SDL_LoadFunction(library, name);
+#define FAILABLE(symbol, kept, stand_in) \
+    if (real != NULL && strcmp(name, symbol) == 0) { \
+        memcpy(&kept, &real, sizeof(kept)); \
+        return (SDL_FunctionPointer)stand_in; \
+    }
+    FAILABLE("TTF_OpenFontIO", g_ttf_open_font, ttf_open_font)
+    FAILABLE("TTF_CreateText", g_ttf_create_text, ttf_create_text)
+    FAILABLE("TTF_UpdateText", g_ttf_update_text, ttf_update_text)
+    FAILABLE("TTF_GetGlyphImageForIndex", g_ttf_glyph_image, ttf_glyph_image)
+#undef FAILABLE
+    return real;
+}
+
+static int test_ttf_failures_are_reported(void) {
+    /* A text SDL3_ttf could not lay out shapes to a negative number and a glyph it could not draw
+       fails to raster, so the renderer tries both again; each works once SDL3_ttf does (#5507). */
+    static const TtfFailure shape_failures[] = {TTF_FAILS_OPEN_FONT, TTF_FAILS_CREATE_TEXT,
+                                                TTF_FAILS_UPDATE_TEXT};
+    NkUiTtf *ttf = nk_ui_ttf_create(NULL, 0);
+    NkUiTextBackend text = nk_ui_ttf_backend(ttf);
+    NkUiGlyph glyphs[16];
+    NkUiGlyphBitmap bitmap;
+    size_t i;
+    int failed[3] = {0, 0, 0};
+    int after[3] = {0, 0, 0};
+    bool drawn = true;
+    bool drawn_after = false;
+    bool ready = ttf != NULL && nk_ui_ttf_add_font(ttf, 0, GUDEA_PATH);
+    for (i = 0; ready && i < 3u; ++i) {
+        g_ttf_fails = shape_failures[i];
+        failed[i] = text.shape(text.user, 0, 24, "Play", 4, glyphs, 16);
+        g_ttf_fails = TTF_FAILS_NONE;
+        after[i] = text.shape(text.user, 0, 24, "Play", 4, glyphs, 16);
+    }
+    if (ready && after[2] == 4) {
+        g_ttf_fails = TTF_FAILS_GLYPH_IMAGE;
+        drawn = text.raster(text.user, 0, 24, glyphs[0].glyph, &bitmap);
+        g_ttf_fails = TTF_FAILS_NONE;
+        drawn_after = text.raster(text.user, 0, 24, glyphs[0].glyph, &bitmap) && bitmap.width > 0;
+    }
+    nk_ui_ttf_destroy(ttf);
+    CHECK(ready, "a second SDL3_ttf backend with one font");
+    CHECK(failed[0] < 0 && after[0] == 4, "a font that did not open is a failure, then a text");
+    CHECK(failed[1] < 0 && after[1] == 4, "a text that was not made is a failure, then a text");
+    CHECK(failed[2] < 0 && after[2] == 4, "a text that was not laid out is a failure, then a text");
+    CHECK(!drawn && drawn_after, "a glyph without an image is a failure, not blank, then a glyph");
     return 1;
 }
 
@@ -2472,6 +2565,7 @@ int main(void) {
     RUN(test_ttf_measure_and_kerning);
     RUN(test_ttf_japanese_shaping);
     RUN(test_ttf_deferred_fallback);
+    RUN(test_ttf_failures_are_reported);
     RUN(test_scissor_and_custom);
     RUN(test_rounded_corner_fringe);
     RUN(test_rounded_border_and_waves);
