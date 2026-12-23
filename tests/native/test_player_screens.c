@@ -14100,6 +14100,11 @@ static void test_title_up_from_the_foot_reaches_the_main_button(void) {
         nk_ui_set_viewport(ui, &vp);
         title.ace_shown = title.ace_enabled = true;
         title.ace_label = "Play mode: Library default";
+        /* The text under the row of controls, which puts the recording switch further from it. */
+        title.ace_line = "Enhanced for this game: 16x texture filtering, crisp system text, speed "
+                         "readout, game badge, widescreen, smooth motion, clean pitched sound, 2x "
+                         "finer patches, wider culling, sharper enlarging.";
+        title.ace_last_session = "Last session: 16x filtering, crisp keyboard; the game ran at 30 Hz.";
         title.options_shown = title.options_enabled = true;
         title.enhancement_shown = title.enhancement_enabled = (shown & SWITCH_60) != 0;
         title.can_remove = title.can_add_to_steam = true;
