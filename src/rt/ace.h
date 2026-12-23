@@ -661,6 +661,9 @@ void ace_smooth_shown_owed(uint64_t now_ns);
 void ace_smooth_owed_failed(void);
 /* ace_pace_untake for the run. */
 void ace_smooth_untake(void);
+/* 1 when the held frame is the newest one flipped, so smooth motion itself brings the newest
+ * picture to the screen: at the next VBLANK, or, while the display is busy, at a later one. */
+int ace_smooth_holds_newest(void);
 /* One VBLANK: 1 when the held frame should be presented now. Off, it reads nothing. */
 int ace_smooth_vblank(uint32_t vcount);
 /* The held frame's present did not show it (ace_pace_held_missed). */

@@ -1555,6 +1555,10 @@ void ace_smooth_untake(void) {
     if (g_ace_on) ace_pace_untake(&s_pace);
 }
 
+int ace_smooth_holds_newest(void) {
+    return g_ace_on && s_pace.held && s_pace.taken_seq == s_pace.frame_seq;
+}
+
 int ace_smooth_vblank(uint32_t vcount) {
     return g_ace_on && ace_pace_vblank(&s_pace, vcount);
 }

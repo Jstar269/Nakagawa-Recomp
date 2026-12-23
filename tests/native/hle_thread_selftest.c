@@ -51552,6 +51552,85 @@ static void test_display_static_scanout(void) {
     s_test_gui_on = 0;
 }
 
+/* A flip the display did not take is presented again at a VBLANK until the display takes it or
+ * the guest sets another buffer (#5631): a guest that draws one picture and then waits must not
+ * leave the window on the picture before it.
+ *
+ * MUTANT: drop display_refused_present_due() from sr_vblank_tick -- the last picture is never
+ *   presented. MUTANT: let_pass always 0 -- the guest that flips every period shows an older
+ *   picture at the VBLANK. */
+static void refused_flip_vblank(void) {
+    sr_display_advance_vcount(1u);
+    sr_vblank_tick();
+}
+
+static void test_display_refused_flip_is_presented_again(void) {
+    const uint32_t first = 0x04000000u, last = 0x04088000u;
+    reset_fixture();
+    sr_hle_init();
+    s_test_gui_on = 1;
+    s_pace_on = 1;   /* a run paced to real time: the display can be too busy for a frame */
+
+    for (uint32_t sync = 0u; sync < 2u; sync++) {
+        expect(display_set(first, 512, 3, 1) == 0u, "refused flip: the guest latches a picture");
+        refused_flip_vblank();
+        refused_flip_vblank();
+        expect(s_test_gui_last_addr == first, "refused flip: the display takes the picture");
+        unsigned long presents = s_test_gui_present_calls;
+
+        s_test_gui_refuse_once = 1;
+        expect(display_set(last, 512, 3, sync) == 0u, "refused flip: the guest shows its last picture");
+        if (sync) refused_flip_vblank();
+        expect(s_test_gui_present_calls == presents + 1u && !s_test_gui_refuse_once,
+               "refused flip: the display is too busy for it");
+        s_test_gui_refuse_once = 1;
+        refused_flip_vblank();
+        expect(s_test_gui_present_calls == presents + 2u && !s_test_gui_refuse_once,
+               "refused flip: the next VBLANK tries it again, and the display is still busy");
+        refused_flip_vblank();
+        expect(s_test_gui_present_calls == presents + 3u && s_test_gui_last_addr == last,
+               "refused flip: the first VBLANK with a free display shows the last picture");
+        refused_flip_vblank();
+        expect(s_test_gui_present_calls == presents + 3u,
+               "refused flip: a picture the display took is not presented again");
+    }
+
+    /* A sync=0 flip in every period: the next flip replaces a refused one, so no VBLANK
+     * presents the older picture in between. When the flips stop, the last one is shown. */
+    const uint32_t flips = (uint32_t)s_test_gpu_guest_flips;
+    for (uint32_t i = 0u; i < 4u; i++) {
+        const unsigned long presents = s_test_gui_present_calls;
+        const uint32_t addr = i & 1u ? last : first;
+        s_test_gui_refuse_once = i == 1u || i == 3u;
+        expect(display_set(addr, 512, 3, 0) == 0u, "refused flip: a flip in every VBLANK period");
+        refused_flip_vblank();
+        expect(s_test_gui_present_calls == presents + 1u,
+               "refused flip: the VBLANK does not present a picture the next flip replaces");
+    }
+    const unsigned long presents = s_test_gui_present_calls;
+    refused_flip_vblank();
+    expect(s_test_gui_present_calls == presents + 1u && s_test_gui_last_addr == last &&
+               s_test_gpu_guest_flips == flips + 4u,
+           "refused flip: a whole period without a new picture shows the last one, no guest flip counted");
+
+    /* The buffer the display refused is gone once the guest turns the display off. */
+    s_test_gui_refuse_once = 1;
+    expect(display_set(first, 512, 3, 0) == 0u, "refused flip: one more refused picture");
+    expect(display_set(0u, 0, 0, 1) == 0u, "refused flip: the guest queues display-off");
+    const unsigned long off = s_test_gui_present_calls;
+    for (int i = 0; i < 3; i++) refused_flip_vblank();
+    expect(s_test_gui_present_calls == off, "refused flip: nothing is presented after display-off");
+
+    /* A run no real time paces keeps its presents as they were. */
+    s_pace_on = 0;
+    s_test_gui_refuse_once = 1;
+    expect(display_set(last, 512, 3, 1) == 0u, "refused flip: a flip on a virtual clock");
+    for (int i = 0; i < 3; i++) refused_flip_vblank();
+    expect(s_test_gui_present_calls == off + 1u, "refused flip: a virtual clock does not present it again");
+    s_test_gui_refuse_once = 0;
+    s_test_gui_on = 0;
+}
+
 /* An interrupt handler can change a single-buffered image and restore it at
  * the next owed VBLANK. Both guest handler executions and both host pictures
  * must survive even when the scheduler services the edges back to back. */
@@ -83965,6 +84044,7 @@ static int hle_selftest_main(int argc, char **argv) {
 
     if (argc > 1 && strcmp(argv[1], "--display-static-scanout") == 0) {
         test_display_static_scanout();
+        test_display_refused_flip_is_presented_again();
         test_display_static_scanout_clean_batch();
         test_display_static_scanout_host_hook();
         test_display_static_scanout_transient_interrupt();
@@ -84550,6 +84630,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_dmac_fifo_whatever_the_inherited_clock_phase();
     test_display_framebuf_latch();
     test_display_static_scanout();
+    test_display_refused_flip_is_presented_again();
     test_display_static_scanout_clean_batch();
     test_display_static_scanout_host_hook();
     test_display_static_scanout_transient_interrupt();

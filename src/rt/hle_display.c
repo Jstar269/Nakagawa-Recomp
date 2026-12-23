@@ -353,7 +353,47 @@ static uint32_t display_scanout_bytes(const DisplayFrameState *fb) {
     return (uint32_t)fb->stride * (fb->fmt == 3 ? 4u : 2u) * SCANOUT_HEIGHT;
 }
 
+/* A present of the active buffer that the display did not take: it was busy, or the output slot
+ * was already used. The window then still shows an older picture, so sr_vblank_tick presents the
+ * buffer again until the display takes it or the guest sets another one (#5631).
+ *
+ * A guest that sets a picture with sync=0 in every VBLANK period replaces the refused one before
+ * the period is over. A retry at the VBLANK would show the older picture first and use up the
+ * output slot of the newer one, which would be refused in turn and shown a VBLANK late, and so
+ * on for as long as the guest keeps that pace. So the retry of such a flip lets one VBLANK pass:
+ * it runs only once a whole period brought no new picture.
+ *
+ * Only a run paced to real time retries. Without that pacing the display is never too busy
+ * (gui_frame_may_skip_busy_display), and a run on the deterministic clock presents as it did. */
+static struct {
+    int pending;           /* the active buffer's present was refused */
+    int let_pass;          /* VBLANKs to let pass before the first retry */
+    int flipped;           /* a sync=0 flip since the last VBLANK */
+    int flipped_before;    /* a sync=0 flip in the VBLANK period before that one */
+} s_refused_present;
+
+static int display_retries_refused_present(void) {
+    extern int sched_vbl_paced(void);
+    return sched_vbl_paced() || sr_savestate_mode();
+}
+
+/* Whether this VBLANK, which applied no new flip, presents the refused buffer again. */
+static int display_refused_present_due(void) {
+    if (!s_refused_present.pending) return 0;
+    if (s_refused_present.let_pass) {
+        s_refused_present.let_pass--;
+        return 0;
+    }
+    /* Smooth motion holds this very picture and shows it itself (gui_ace_vblank). */
+    if (ace_smooth_holds_newest()) {
+        s_refused_present.pending = 0;
+        return 0;
+    }
+    return 1;
+}
+
 static void display_present_frame(void) {
+    s_refused_present.pending = 0;
     if (!display_scanout_matches()) {
         if (s_shown_scanout.gpu) ge_watch_cpu_scanout(0, 0, 0, 0);
         s_shown_scanout.frame.addr = 0;
@@ -372,6 +412,7 @@ static void display_present_frame(void) {
     s_present_used_gpu = 0;
     int presented = gui_present(s_display_active.addr, s_display_active.fmt,
                                 (uint32_t)s_display_active.stride);
+    s_refused_present.pending = !presented && display_retries_refused_present();
     if (presented) {
         display_remember_scanout();
         if (sr_perf_enabled) sr_perf_present_frame(s_display_active.addr, display_scanout_bytes(&s_display_active),
@@ -1030,7 +1071,9 @@ static uint32_t h_DisplaySetFrameBuf(CpuState *s) {
         fbcap_arm_for_present(s_vcount, &s_display_active, 1, s_framebuf != 0);
         vramdump_try_present(s_vcount, &s_display_active);
         psmf_av_video_presented(s_display_active.addr, s_display_active.stride, s_display_active.fmt);
+        s_refused_present.flipped = 1;
         display_present_active(1);
+        s_refused_present.let_pass = s_refused_present.flipped_before;
         screenshot_after_present();
     } else {
         s_setfb.latched++;
@@ -1331,6 +1374,8 @@ static uint32_t h_DisplayGetFramePerSec(CpuState *s) {
 void ge_set_frame(uint32_t frame);
 
 void sr_vblank_tick(void) {
+    s_refused_present.flipped_before = s_refused_present.flipped;
+    s_refused_present.flipped = 0;
     if (s_display_latched_pending) {
         s_display_active = s_display_latched;
         s_display_latched_pending = 0;
@@ -1346,11 +1391,13 @@ void sr_vblank_tick(void) {
         vramdump_try_present(s_vcount, &s_display_active);
         psmf_av_video_presented(s_display_active.addr, s_display_active.stride, s_display_active.fmt);
         display_present_active(1);
+        s_refused_present.let_pass = 0;
         screenshot_after_present();
         display_after_present(s_vcount);
-    } else if (display_static_scanout_changed()) {
-        /* A guest may change the visible pixels without another SetFrameBuf.
-         * A refused host present leaves the old baseline for the next VBLANK. */
+    } else if (display_static_scanout_changed() || display_refused_present_due()) {
+        /* A guest may change the visible pixels without another SetFrameBuf, and a refused
+         * host present leaves the old baseline for the next VBLANK. A buffer whose own flip
+         * was refused has no baseline: s_refused_present keeps it due. */
         static int scanout_snapshots = -1;
         if (scanout_snapshots < 0)
             scanout_snapshots = getenv("SR_FBSNAP") != NULL || getenv("SR_FBSNAP_WINDOWS") != NULL;
