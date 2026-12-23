@@ -821,6 +821,9 @@ def _run_compile_phase(
         )
         reused = set(reuse.fetch())
         print(f"OBJECT_CACHE: reused {len(reused)} of {len(objects)} objects", flush=True)
+        damaged = sum(cache.damaged for cache in (object_cache, library_cache) if cache is not None)
+        if damaged:
+            print(f"OBJECT_CACHE: damaged objects removed and compiled again: {damaged}", flush=True)
         for line in reuse.library_report():
             print(line, flush=True)
         objects = [path for path in objects if path not in reused]

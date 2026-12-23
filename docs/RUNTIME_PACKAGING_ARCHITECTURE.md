@@ -484,6 +484,8 @@ compiles nothing.
 * `<user data>/cache/objects/` holds runtime and game objects.
   `NK_OBJECT_CACHE_MAX_BYTES` bounds it (default 2 GiB, least recently used first).
   `NK_OBJECT_CACHE_DIR=0` turns reuse off for one build.
+  Each file, here and in the next folder, is the object followed by its SHA-256. A file that
+  does not match is removed and its object compiled again (#5702).
 * `<user data>/cache/shared-libraries/` holds the system libraries a disc carries.
   Codegen writes a runtime-placed module that the build carries once to its own
   `nk_lib_<fnv1a64>.c`, named by the module's bytes, with symbols `l<fnv>_<link>` and

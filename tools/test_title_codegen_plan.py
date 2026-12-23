@@ -2390,6 +2390,27 @@ class CompileObjectReuseTests(unittest.TestCase):
         self.assertEqual(returncode, 0, log)
         self.assertIn("OBJECT_CACHE: reused 0 of 2 objects", log)
 
+    def test_a_damaged_cached_object_costs_one_compile_and_not_the_build(self) -> None:
+        """#5702: one zeroed file made every later build fail at the link."""
+        returncode, log = self.compile("one")
+        self.assertEqual(returncode, 0, log)
+        for entry in self.cache.entries():
+            if (self.root / "one" / "a.o").read_bytes() in entry.read_bytes():
+                entry.write_bytes(bytes(entry.stat().st_size))
+
+        returncode, log = self.compile("two")
+        self.assertEqual(returncode, 0, log)
+        self.assertIn("OBJECT_CACHE: reused 1 of 2 objects", log)
+        self.assertIn("OBJECT_CACHE: damaged objects removed and compiled again: 1", log)
+        self.assertIn("OBJECT_CACHE: compiling a.o", log)
+        self.assertEqual((self.root / "two" / "a.o").read_bytes(), (self.root / "one" / "a.o").read_bytes())
+
+        self.cache = package_cache.ObjectCache(self.cache.root)
+        returncode, log = self.compile("three")
+        self.assertEqual(returncode, 0, log)
+        self.assertIn("OBJECT_CACHE: reused 2 of 2 objects", log)
+        self.assertNotIn("damaged", log)
+
     def test_keys_are_taken_concurrently_when_make_runs_one_job(self) -> None:
         # A key only preprocesses, so a build that memory limits to one Make job still
         # keys its objects on several CPUs: each key here waits for the other one.

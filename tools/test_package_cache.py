@@ -3547,13 +3547,66 @@ class ObjectCacheTests(unittest.TestCase):
             unrelated = root / keys[1][:2] / "notes.txt"
             unrelated.write_text("kept", encoding="utf-8")
             # keys[0] was just used, so the oldest unused object goes first.
-            self.assertEqual(cache.prune(200), 1)
+            budget = 2 * (100 + package_cache.OBJECT_CACHE_DIGEST_BYTES)
+            self.assertEqual(cache.prune(budget), 1)
             self.assertFalse(cache.path_for(keys[1]).exists())
             self.assertTrue(cache.path_for(keys[0]).exists())
-            self.assertEqual(cache.size(), 200)
+            self.assertEqual(cache.size(), budget)
             self.assertEqual(cache.clear(), 2)
             self.assertEqual(cache.entries(), [])
             self.assertEqual(unrelated.read_text(encoding="utf-8"), "kept")
+
+    def test_a_damaged_object_is_removed_and_never_handed_out(self) -> None:
+        """#5702: a damaged file stayed in the cache and stopped every later build."""
+        compiled = b"object" * 100
+        with tempfile.TemporaryDirectory() as scratch:
+            cache = package_cache.ObjectCache(Path(scratch) / "objects")
+            source = Path(scratch) / "a.o"
+            source.write_bytes(compiled)
+            destination = Path(scratch) / "build" / "a.o"
+            key = format(1, "064x")
+            cached = cache.path_for(key)
+            self.assertTrue(cache.store(key, source))
+            stored = cached.read_bytes()
+            damages = {
+                "zeros": bytes(len(stored)),
+                "one byte": b"X" + stored[1:],
+                "cut short": stored[:-1],
+                "only a digest": hashlib.sha256(b"").digest(),
+                "empty": b"",
+                "no digest": compiled,
+            }
+            for count, (name, data) in enumerate(damages.items(), start=1):
+                with self.subTest(damage=name):
+                    cached.write_bytes(data)
+                    self.assertFalse(cache.fetch(key, destination))
+                    self.assertEqual(cache.damaged, count)
+                    self.assertFalse(cached.exists())
+                    self.assertFalse(destination.exists())
+                    self.assertTrue(cache.store(key, source))
+                    self.assertTrue(cache.fetch(key, destination))
+                    self.assertEqual(destination.read_bytes(), compiled)
+                    destination.unlink()
+
+    def test_an_object_is_on_the_disk_before_it_gets_its_name(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            cache = package_cache.ObjectCache(Path(scratch) / "objects")
+            source = Path(scratch) / "a.o"
+            source.write_bytes(b"object")
+            key = format(1, "064x")
+            named_at_flush: list[bool] = []
+
+            def flush(_descriptor: int) -> None:
+                named_at_flush.append(cache.path_for(key).exists())
+
+            with mock.patch.object(package_cache.os, "fsync", side_effect=flush):
+                self.assertTrue(cache.store(key, source))
+            self.assertEqual(named_at_flush, [False])
+            self.assertTrue(cache.path_for(key).is_file())
+            with mock.patch.object(package_cache.os, "fsync", side_effect=OSError("synthetic")):
+                self.assertFalse(cache.store(format(2, "064x"), source))
+            self.assertEqual(sorted(path.name for path in cache.root.rglob("*") if path.is_file()),
+                             [f"{key}.o"])
 
     def test_limit_and_root(self) -> None:
         self.assertEqual(package_cache.object_cache_limit({}), package_cache.DEFAULT_OBJECT_CACHE_MAX_BYTES)

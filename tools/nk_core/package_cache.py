@@ -2380,6 +2380,8 @@ def evaluate_aot_stage(
 # optimization level is part of the command, so an -O0 object never stands in for
 # an -O2 one. The package build passes no -g, so an object carries no
 # build-directory path and a cached copy is the object the compiler would write.
+# A cache file is that object followed by its SHA-256, so one file carries both and a
+# damaged one is found before a build links it.
 # The cache lives in the player's data folder only; nothing in it is shipped,
 # uploaded or shared.
 # ---------------------------------------------------------------------------
@@ -2392,7 +2394,9 @@ SHARED_LIBRARY_CACHE_ROOT_PARTS = ("cache", "shared-libraries")
 SHARED_LIBRARY_CACHE_DIR_ENV = "NK_SHARED_LIBRARY_CACHE_DIR"
 OBJECT_CACHE_LIMIT_ENV = "NK_OBJECT_CACHE_MAX_BYTES"
 DEFAULT_OBJECT_CACHE_MAX_BYTES = 2 * 1024**3
-OBJECT_CACHE_KEY_EPOCH = "nakagawa-object-cache-v2"
+# v3: the file ends in the object's SHA-256. A v2 file is never looked up, and ages out.
+OBJECT_CACHE_KEY_EPOCH = "nakagawa-object-cache-v3"
+OBJECT_CACHE_DIGEST_BYTES = hashlib.sha256().digest_size
 _OBJECT_CACHE_SHARD_RE = re.compile(r"[0-9a-f]{2}")
 _OBJECT_CACHE_ENTRY_RE = re.compile(r"[0-9a-f]{64}\.o")
 _BUILD_DIR_PLACEHOLDER = "<BUILD_DIR>"
@@ -2552,6 +2556,7 @@ class ObjectCache:
 
     def __init__(self, root: Path | str):
         self.root = Path(root)
+        self.damaged = 0  # files fetch() refused because their bytes do not match their digest
 
     def path_for(self, key: str) -> Path:
         if not _is_cache_digest(key):
@@ -2559,15 +2564,25 @@ class ObjectCache:
         return self.root / key[:2] / f"{key}.o"
 
     def fetch(self, key: str, destination: Path | str) -> bool:
-        """Copy a cached object to ``destination``; False when there is none."""
+        """Copy a cached object to ``destination``; False when there is none.
+
+        A file whose bytes do not match its digest is removed, so the build compiles the
+        object again and stores a good one.
+        """
         cached = self.path_for(key)
         if cached.is_symlink() or not cached.is_file():
             return False
         destination = Path(destination)
         temporary = destination.with_name(destination.name + ".nkcache-tmp")
         try:
+            data = cached.read_bytes()
+            compiled = data[:-OBJECT_CACHE_DIGEST_BYTES]
+            if not compiled or hashlib.sha256(compiled).digest() != data[-OBJECT_CACHE_DIGEST_BYTES:]:
+                self.damaged += 1
+                cached.unlink()
+                return False
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(cached, temporary)
+            temporary.write_bytes(compiled)
             os.replace(temporary, destination)
             os.utime(cached)  # the most recently used survive pruning
         except OSError:
@@ -2576,21 +2591,15 @@ class ObjectCache:
         return True
 
     def store(self, key: str, source: Path | str) -> bool:
-        """Copy a freshly compiled object into the cache."""
+        """Copy a freshly compiled object into the cache, with its digest."""
         cached = self.path_for(key)
         source = Path(source)
         if source.is_symlink() or not source.is_file() or source.stat().st_size == 0:
             return False
-        temporary: str | None = None
         try:
-            cached.parent.mkdir(parents=True, exist_ok=True)
-            handle, temporary = tempfile.mkstemp(prefix=".store-", suffix=".tmp", dir=cached.parent)
-            os.close(handle)
-            shutil.copyfile(source, temporary)
-            os.replace(temporary, cached)
+            compiled = source.read_bytes()
+            _atomic_write(cached, compiled + hashlib.sha256(compiled).digest())
         except OSError:
-            if temporary is not None:
-                Path(temporary).unlink(missing_ok=True)
             return False
         return True
 
