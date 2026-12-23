@@ -20297,6 +20297,39 @@ static int tif_slots_empty(void) {
     return 1;
 }
 
+/* pipeline-create-slow (#4076): a pipeline creation longer than a display period is said by name, once,
+ * and counted for the exit line; one of exactly a display period is not. The time is injected, the
+ * creation is real. Failing before: neither was said. */
+static int coherence_run_pipeline_create_slow(void) {
+    const char *name = "pipeline-create-slow";
+    static char log[4096];
+    const PipeKey key = { .cmask = 0xfu };
+    const uint64_t period = (uint64_t)SR_DISPLAY_PERIOD_US * 1000u;
+    const unsigned long slow0 = s_pcache_slow;
+    TifCapture cap;
+    const int capturing = tif_capture_begin(&cap);
+    s_selftest_pipeline_create_ns = period;
+    VkPipeline p = pipe_create(&key, 0);
+    const int in_time = p != VK_NULL_HANDLE && s_pcache_slow == slow0;
+    if (p) vkDestroyPipeline(s_dev, p, NULL);
+    s_selftest_pipeline_create_ns = 416000000u;
+    p = pipe_create(&key, 0);
+    const int slow = p != VK_NULL_HANDLE && s_pcache_slow == slow0 + 1u && s_pcache_slowest_ns >= 416000000u;
+    if (p) vkDestroyPipeline(s_dev, p, NULL);
+    tif_capture_end(&cap, log, sizeof log);
+    const unsigned said = tif_count(log, "gegpu: creating a pipeline took ");
+    const unsigned named = tif_count(log, "took 416.0 ms, longer than a display period (16.7 ms)");
+    if (!capturing || !in_time || !slow || said != 1u || named != 1u) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL log captured=%d, one period counted slow=%d, 416 ms "
+                "counted slow=%d, lines %u, naming the time %u (want 1, 0, 1, 1, 1)\n", name, capturing, !in_time,
+                slow, said, named);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %s a creation longer than a display period was said once and counted\n",
+           name);
+    return 1;
+}
+
 /* target-image-fail (#3783): a render target, then a depth surface, whose image's memory cannot be
  * allocated (injected) for three primitives each, then two textures the same. Each primitive goes
  * to ge.c, and the next one tries again; no Vulkan object is left in a slot; a primitive with
@@ -21489,6 +21522,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "xfer-stride") == 0) return coherence_run_xfer_stride();
         if (strcmp(only, "tex-make-fail") == 0) return coherence_run_tex_make_fail();
         if (strcmp(only, "pcache-shader-set") == 0) return coherence_run_pcache_shader_set();
+        if (strcmp(only, "pipeline-create-slow") == 0) return coherence_run_pipeline_create_slow();
         if (strcmp(only, "pipe-index") == 0) return coherence_run_pipe_index();
         fprintf(stderr, "gpu coherence selftest: unknown SR_GPU_COHERENCE_CASE '%s'\n", only);
         return 0;
@@ -21559,6 +21593,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_fallback_zbp_moved()) ok = 0;
     if (!coherence_run_target_fail_handover()) ok = 0;
     if (!coherence_run_target_image_fail()) ok = 0;
+    if (!coherence_run_pipeline_create_slow()) ok = 0;
     if (!coherence_run_target_near_vram_end()) ok = 0;
     if (!coherence_run_near_end_upload_clip()) ok = 0;
     if (!coherence_run_near_end_readback_clamp()) ok = 0;

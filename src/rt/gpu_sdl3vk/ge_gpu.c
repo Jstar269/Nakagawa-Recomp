@@ -946,6 +946,7 @@ static uint32_t s_ssaa_test_dim = 0;
 /* gegpu_selftest_init_fail: gegpu_init fails at its last step that can fail. */
 static int s_selftest_init_fail = 0;
 static int s_selftest_pipeline_create_fail = 0;   /* fail the next pipeline creation */
+static uint64_t s_selftest_pipeline_create_ns = 0;   /* not 0: how long the next creation took */
 /* tex-make-fail, target-image-fail: this many of the next image memory allocations fail, as
  * vkAllocateMemory out of memory. */
 static int s_selftest_alloc_fail = 0;
@@ -2297,6 +2298,8 @@ static unsigned long s_pcache_discards = 0;     /* files refused at open (selfte
 static unsigned long s_pcache_creates = 0;      /* pipelines created this run... */
 static unsigned long s_pcache_through = 0;      /* ...of them, created with the open cache's handle */
 static uint64_t s_pcache_create_ns = 0;         /* ...and the time vkCreateGraphicsPipelines took */
+static unsigned long s_pcache_slow = 0;         /* in play, creations longer than a display period (#4076)... */
+static uint64_t s_pcache_slowest_ns = 0;        /* ...and the longest creation */
 
 /* SR_GPU_PIPELINE_CACHE: 1 on, 0 off, -1 refused. */
 static int pcache_mode_parse(const char *v) {
@@ -2334,6 +2337,8 @@ static void pcache_open(VkPhysicalDevice pdev) {
     s_pcache_creates = 0;
     s_pcache_through = 0;
     s_pcache_create_ns = 0;
+    s_pcache_slow = 0;
+    s_pcache_slowest_ns = 0;
     s_pcache_name[0] = s_pcache_path[0] = 0;
     const char *mv = getenv("SR_GPU_PIPELINE_CACHE");
     const int mode = pcache_mode_parse(mv);
@@ -2464,9 +2469,10 @@ static void pcache_close(int save) {
             free(file);
         }
     }
-    fprintf(stderr, "gegpu: pipeline cache: exit (%s, %s; %lu pipelines created in %.1f ms)\n",
+    fprintf(stderr, "gegpu: pipeline cache: exit (%s, %s; %lu pipelines created in %.1f ms, the longest %.1f ms, "
+            "%lu in play longer than a display period)\n",
             s_pcache_loaded ? "started from the file" : "started empty", result, s_pcache_creates,
-            (double)s_pcache_create_ns / 1e6);
+            (double)s_pcache_create_ns / 1e6, (double)s_pcache_slowest_ns / 1e6, s_pcache_slow);
     free(data);
     vkDestroyPipelineCache(s_dev, s_pcache, NULL);
     s_pcache = VK_NULL_HANDLE;
@@ -2482,6 +2488,21 @@ static PipeKey pipe_clear_key(uint32_t clear_mode, uint32_t rgb_bits, int write_
         .cmask = ((clear_mode & 0x100u) ? rgb_bits : 0u)
                | ((clear_mode & 0x200u) && write_alpha ? VK_COLOR_COMPONENT_A_BIT : 0u),
     };
+}
+
+/* One vkCreateGraphicsPipelines call took `ns`. The guest's thread waits for it, so one longer than
+ * a display period is a late frame, and it is said by name (#4076): a run's log then shows the cause
+ * of the stall without SR_PERF_FRAMES. Each pipeline is created once, so the lines are few. One
+ * gegpu_init makes is waited for before the game starts, and is no late frame. */
+static void pipe_note_create(const PipeKey *k, int rmw, uint64_t ns) {
+    s_pcache_create_ns += ns;
+    if (ns > s_pcache_slowest_ns) s_pcache_slowest_ns = ns;
+    if (!s_ready || ns <= (uint64_t)SR_DISPLAY_PERIOD_US * 1000u) return;
+    s_pcache_slow++;
+    char key[2u * sizeof(*k) + 1u];
+    for (size_t i = 0; i < sizeof(*k); i++) snprintf(key + 2u * i, 3u, "%02x", ((const uint8_t *)k)[i]);
+    fprintf(stderr, "gegpu: creating a pipeline took %.1f ms, longer than a display period (%.1f ms): the game "
+            "waited for it (key %s, interlock %d)\n", (double)ns / 1e6, (double)SR_DISPLAY_PERIOD_US / 1e3, key, rmw);
 }
 
 /* `rmw`: the RMW variant (#2109): psp_frag_rmw with the write mask as its specialization
@@ -2611,7 +2632,11 @@ static VkPipeline pipe_create(const PipeKey *k, int rmw) {
         s_selftest_pipeline_create_fail ? (s_selftest_pipeline_create_fail = 0, VK_ERROR_OUT_OF_HOST_MEMORY) :
 #endif
         vkCreateGraphicsPipelines(s_dev, cache, 1, &pci, NULL, &p);
-    s_pcache_create_ns += SDL_GetTicksNS() - create_started;
+    uint64_t create_ns = SDL_GetTicksNS() - create_started;
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    if (s_selftest_pipeline_create_ns) { create_ns = s_selftest_pipeline_create_ns; s_selftest_pipeline_create_ns = 0; }
+#endif
+    pipe_note_create(k, rmw, create_ns);
     if (r == VK_SUCCESS) {
         s_pcache_creates++;
         if (cache != VK_NULL_HANDLE && cache == s_pcache) s_pcache_through++;   /* the handle the call took */

@@ -795,7 +795,9 @@ presents and compare with the rule.
 - `SR_GPU_PIPELINE_CACHE=0` — run without the pipeline cache in `<data root>/cache/gegpu`
   (on by default; `on` or `1` keep it, any other value is refused). One start line says
   whether the file was loaded, absent or discarded and why; one exit line says whether it was
-  saved and how long pipeline creation took.
+  saved and how long pipeline creation took, in all and at the longest. The guest waits for a
+  pipeline the cache does not hold, so in play one creation longer than a display period (16.7 ms) prints
+  its own line when it happens, with the pipeline's key (#4076).
 - `SR_VIDEO=gdi` — Phase-0 fallback to the classic GDI window.
 - `SR_VULKAN_VALIDATION=1` — enable the `VK_LAYER_KHRONOS_validation` messenger (fail-closed
   if the layer is requested but missing). `gpu-coherence-selftest` fails a leg in which the layer
