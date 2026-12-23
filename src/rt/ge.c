@@ -6019,10 +6019,12 @@ static void clip_lerp_cvtx(const CVtx *a, const CVtx *b, float t, CVtx *o) {
     o->u  = a->u + (b->u - a->u) * t;
     o->v  = a->v + (b->v - a->v) * t;
     o->fog = a->fog + (b->fog - a->fog) * t;
-    o->r = a->r + (int)((float)(b->r - a->r) * t);
-    o->g = a->g + (int)((float)(b->g - a->g) * t);
-    o->b = a->b + (int)((float)(b->b - a->b) * t);
-    o->a = a->a + (int)((float)(b->a - a->a) * t);
+    /* The colour is truncated, not its difference: half way between ff and 00 a PSP gives 7f from
+     * either end (PSP-GE-FAMILY-002, cut-n-*). */
+    o->r = (int)((float)a->r + (float)(b->r - a->r) * t);
+    o->g = (int)((float)a->g + (float)(b->g - a->g) * t);
+    o->b = (int)((float)a->b + (float)(b->b - a->b) * t);
+    o->a = (int)((float)a->a + (float)(b->a - a->a) * t);
     /* oor=2 marks a vertex CREATED by the near clip: PPSSPP's clip_interpolate re-projects
      * such vertices and re-checks the screen-grid range (clip_vtx_out_of_range below). */
     o->oor = 2; o->ozp = o->ozn = 0;
@@ -6070,6 +6072,28 @@ static int clip_poly_near(const CVtx *in, int n, CVtx *out) {
         }
     }
     return m;
+}
+
+/* The triangles a PSP makes of a triangle the near plane cuts, as indices into clip_poly_near's
+ * out[], the corner whose colour flat shading takes last. P is the last visible corner before the
+ * outline leaves, L the point where it leaves and E the one where it comes back. (E, P, L) is drawn
+ * first, in L's colour; with two visible corners the other one, Q, gives (Q, P, E) in E's colour, so
+ * the split runs along P-E. PSP-GE-FAMILY-002 (docs/HARDWARE_ORACLE.md, #5717): one corner past the
+ * plane, each of the three in turn, and two corners, each pair in turn. Returns the count, 0 to 2. */
+static int clip_near_tris(const CVtx in[3], int m, int tri[2][3]) {
+    if (m < 3) return 0;
+    int at = 0, leave = -1, enter = -1, before = -1;
+    for (int i = 0; i < 3; i++) {       /* the walk of clip_poly_near */
+        const int ain = clip_d_nearz(&in[i]) >= 0.0f, bin = clip_d_nearz(&in[(i + 1) % 3]) >= 0.0f;
+        if (ain) at++;
+        if (ain && !bin) { before = at - 1; leave = at++; }
+        else if (!ain && bin) enter = at++;
+    }
+    if (leave < 0 || enter < 0) return 0;
+    tri[0][0] = enter; tri[0][1] = before; tri[0][2] = leave;
+    if (m == 3) return 1;
+    tri[1][0] = 6 - enter - before - leave; tri[1][1] = before; tri[1][2] = enter;
+    return 2;
 }
 
 static int s_gelog = -1;
@@ -6825,7 +6849,8 @@ static void submit_model_triangle(const ModelVtx *a,const ModelVtx *b,const Mode
     }else{
         int n=clip_poly_near(cv,3,cl);Vtx p[4];int bad[4]={1,1,1,1};
         for(int i=0;i<n&&i<4;i++){bad[i]=cl[i].nf||cl[i].cw<=NEAR_W||clip_vtx_out_of_range(&cl[i]);if(!bad[i])project_cvtx(&cl[i],&p[i]);}
-        for(int i=2;i<n&&i<4;i++)if(!bad[0]&&!bad[i-1]&&!bad[i])raster_tri_and_wings(&p[0],&p[i-1],&p[i],1);
+        int tri[2][3];const int tris=clip_near_tris(cv,n,tri);
+        for(int i=0;i<tris;i++)if(!bad[tri[i][0]]&&!bad[tri[i][1]]&&!bad[tri[i][2]])raster_tri_and_wings(&p[tri[i][0]],&p[tri[i][1]],&p[tri[i][2]],1);
     }
 }
 
@@ -8314,10 +8339,12 @@ static void draw_prim_xform_triangles(const DrawPrimCtx *c, int rt) {
                     fprintf(stderr, "TRICLP f=%" PRIu32 " d=%" PRIu32 " i=%d m=%d%s\n",
                             s_ge_frame, s_rt_draw, i, m, buf);
                 }
-                for (int k = 2; k < m && k < 4; k++)
-                    if (!bad[0] && !bad[k-1] && !bad[k]) {
-                        if (s_motion_tap) s_motion_tap->fan(s_motion_tap->user, k - 2);
-                        raster_tri_and_wings(&p[0], &p[k-1], &p[k], 1);
+                int tri[2][3];
+                const int tris = clip_near_tris(cv, m, tri);
+                for (int k = 0; k < tris; k++)
+                    if (!bad[tri[k][0]] && !bad[tri[k][1]] && !bad[tri[k][2]]) {
+                        if (s_motion_tap) s_motion_tap->fan(s_motion_tap->user, k);
+                        raster_tri_and_wings(&p[tri[k][0]], &p[tri[k][1]], &p[tri[k][2]], 1);
                     }
             }
             if (m < 3)

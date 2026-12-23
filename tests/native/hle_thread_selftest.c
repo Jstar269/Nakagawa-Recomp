@@ -44830,6 +44830,75 @@ static void test_dxt_blocks_match_psp(void) {
     }
 }
 
+/* PSP-GE-FAMILY-002 (#5717), the cells cut-n-*: a flat triangle (2,2) red, (60,2) green, (2,30) blue in a
+ * 64x32 buffer, with one or two corners past the near plane and clipping on. The list is the probe's
+ * (tests/fixtures/psp_oracle/probe_ge_sample.c, case ge-family-edges); the digest over the whole buffer and
+ * the pixel count are what it left on a PSP-3000. Each piece has the mean colour of the edge that is cut. */
+static void test_ge_flat_near_cut_matches_psp(void) {
+    static const uint32_t words[] = {
+        0x13000000u, 0x9c100000u, 0x9d000040u, 0xd2000003u, 0x9e110000u, 0x9f000040u, 0x15000000u, 0x16007c3fu,
+        0xd4000000u, 0xd5007c3fu, 0xd6000000u, 0xd700ffffu, 0x17000000u, 0x1c000000u, 0x1d000000u, 0x1f000000u,
+        0x20000000u, 0x21000000u, 0x22000000u, 0x23000000u, 0x24000000u, 0x25000000u, 0x26000000u, 0x27000000u,
+        0x28000000u, 0x9b000000u, 0x50000000u, 0xd3000000u, 0xe7000001u, 0xe8000000u, 0xe9000000u, 0xdbff0001u,
+        0xd8000001u, 0xdcff0001u, 0xdd000000u, 0xde000001u, 0xe0000000u, 0xe1000000u, 0xe6000003u, 0x1e000000u,
+        0x3a000000u, 0x3b3f8000u, 0x3b000000u, 0x3b000000u, 0x3b000000u, 0x3b3f8000u, 0x3b000000u, 0x3b000000u,
+        0x3b000000u, 0x3b3f8000u, 0x3b000000u, 0x3b000000u, 0x3b000000u, 0x3c000000u, 0x3d3f8000u, 0x3d000000u,
+        0x3d000000u, 0x3d000000u, 0x3d3f8000u, 0x3d000000u, 0x3d000000u, 0x3d000000u, 0x3d3f8000u, 0x3d000000u,
+        0x3d000000u, 0x3d000000u, 0x3e000000u, 0x3f3f8000u, 0x3f000000u, 0x3f000000u, 0x3f000000u, 0x3f000000u,
+        0x3f3f8000u, 0x3f000000u, 0x3f000000u, 0x3f000000u, 0x3f000000u, 0x3f3f8000u, 0x3f000000u, 0x3f000000u,
+        0x3f000000u, 0x3f000000u, 0x3f3f8000u, 0x42420000u, 0x43418000u, 0x44000000u, 0x45450000u, 0x46450000u,
+        0x47470000u, 0x4c007e00u, 0x4d007f00u, 0x1c000001u, 0x10080000u, 0x01904000u, 0x1200019cu, 0x04030003u,
+        0x0f000000u, 0x0c000000u,
+    };
+    static const struct {
+        const char *name;
+        uint32_t past;                       /* bit k: corner k is at z -2 */
+        uint64_t psp;
+        uint32_t lit;
+    } cells[] = {
+        {"cut-n-a", 1u, 0xcf8dead4476df941ull, 609u}, {"cut-n-b", 2u, 0x710076c5593b3513ull, 609u},
+        {"cut-n-c", 4u, 0x085a2246e429eb05ull, 609u}, {"cut-n-ab", 3u, 0xda73224d9057e21dull, 203u},
+        {"cut-n-bc", 6u, 0xf2043dc22a3702a7ull, 203u}, {"cut-n-ca", 5u, 0xf31868b2cc8e9ebbull, 203u},
+    };
+    static const uint32_t corners[3][3] = {     /* colour, x and y before the viewport */
+        {0xff0000ffu, 0xbf700000u, 0xbf600000u}, {0xff00ff00u, 0x3f600000u, 0xbf600000u},
+        {0xffff0000u, 0xbf700000u, 0x3f600000u},
+    };
+    const uint32_t list = 0x08900000u, vtx = 0x08904000u, fb = 0x04100000u;
+    CpuState cpu;
+    reset_fixture();
+    sr_hle_init();
+    for (size_t k = 0; k < sizeof(cells) / sizeof(cells[0]); k++) {
+        memset(SR_HOST(fb), 0, 64u * 32u * 4u);
+        for (uint32_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) MEM_W32(list + 4u * i, words[i]);
+        for (uint32_t v = 0; v < 3u; v++) {
+            for (uint32_t w = 0; w < 3u; w++) MEM_W32(vtx + 16u * v + 4u * w, corners[v][w]);
+            MEM_W32(vtx + 16u * v + 12u, (cells[k].past >> v) & 1u ? 0xc0000000u : 0u);
+        }
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = list;
+        const uint32_t qid = sr_syscall(&cpu, NID_SCE_GE_LIST_ENQUEUE);
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = qid;
+        expect((qid & 0xFF000000u) == 0x35000000u && sr_syscall(&cpu, NID_SCE_GE_LIST_SYNC) == 0u,
+               "the near-cut list is accepted and completes");
+        uint64_t digest = 0xcbf29ce484222325ull;
+        uint32_t lit = 0;
+        for (uint32_t i = 0; i < 64u * 32u; i++) {
+            const uint32_t px = MEM_R32(fb + 4u * i);
+            lit += px != 0u;
+            for (uint32_t b = 0; b < 4u; b++) {
+                digest ^= (px >> (8u * b)) & 0xffu;
+                digest *= 0x100000001b3ull;
+            }
+        }
+        if (digest != cells[k].psp || lit != cells[k].lit)
+            fprintf(stderr, "GE near cut %s: software 0x%016llx (%u pixels), PSP 0x%016llx (%u)\n", cells[k].name,
+                    (unsigned long long)digest, (unsigned)lit, (unsigned long long)cells[k].psp, (unsigned)cells[k].lit);
+        expect(digest == cells[k].psp && lit == cells[k].lit, cells[k].name);
+    }
+}
+
 /* ==== GE weight cells (PSP-GE-WEIGHT-001, #343) ====
  * The lists of probe_ge_sample.c's CASE=ge-weight, through production dispatch and the software
  * GE, checked against the raw windows a PSP-3000 recorded (docs/HARDWARE_ORACLE.md;
@@ -85106,6 +85175,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_stall_alias_linear_from_uncached_list();
     test_ge_linear_filter_stays_inside_region();
     test_ge_raster_cells_match_psp();
+    test_ge_flat_near_cut_matches_psp();
     test_dxt_blocks_match_psp();
     test_ge_weight_cells_match_psp();
     test_ge_alpha_only_clear_keeps_colour_under_dither();
