@@ -148,6 +148,9 @@ static int g_audio_init_calls_at_guest_start = -1;
 static int g_audio_init_calls_at_timer_start = -1;
 static int g_audio_init_calls_at_last_sched_run = -1;
 static int g_sched_runs = 0;
+/* The scheduler thread's end (sched_host_thread_end): how often it ran, and at which run. */
+static int g_thread_ends = 0;
+static int g_sched_runs_at_thread_end = -1;
 static void note_guest_start(void) {{
     if (g_audio_init_calls_at_guest_start < 0) g_audio_init_calls_at_guest_start = g_audio_init_calls;
 }}
@@ -316,6 +319,11 @@ void sched_init(CpuState *cpu) {{ s_cpu = cpu; }}
 int sched_clock_deterministic(void) {{ return 0; }}
 /* The scheduler thread's priority raise (sched.c) happens here. */
 void sched_preempt_timer_start(void) {{ g_audio_init_calls_at_timer_start = g_audio_init_calls; }}
+/* The thread leaves its MMCSS task here (#4275): once, after the last run, before the teardown. */
+void sched_host_thread_end(void) {{
+    g_thread_ends++;
+    g_sched_runs_at_thread_end = g_gui_shutdown_calls ? -1 : g_sched_runs;
+}}
 /* sceKernelLoadExec restart seam (driver.c --sched loop). Unless a mode arms a restart, take
  * reports none and the loop ends, and the rest refuse instead of pretending a replacement
  * program booted. An armed restart boots the same synthetic entry again, with no arguments. */
@@ -857,6 +865,12 @@ int main(int argc, char **argv) {{
         if (g_audio_init_calls != 1) {{
             fprintf(stderr, "audio opens by the driver: %d, expected 1\\n", g_audio_init_calls);
             return 121;
+        }}
+        if (g_thread_ends != 1 || g_sched_runs_at_thread_end != expected_runs) {{
+            fprintf(stderr, "sched_host_thread_end ran %d times, after run %d; expected once, after "
+                            "run %d and before the teardown\\n", g_thread_ends,
+                    g_sched_runs_at_thread_end, expected_runs);
+            return 137;
         }}
         return 0;
     }}

@@ -4364,9 +4364,12 @@ static void sched_preempt_timer_rearm(void) { sched_preempt_timer_publish(1); }
  * SystemResponsiveness reserve), so other programs keep running. Nothing persistent changes, the
  * process's priority class is left alone and no privilege is needed; a refusal is logged once
  * and the thread keeps the priority sched_host_thread_raise gave it. A pause leaves the task and
- * the resume joins it again; the system ends it with the thread. SR_MMCSS=0 turns it off (unset,
- * empty or 1: on; any other value is logged once and leaves it off). Linux is unchanged. The
- * selftest replaces SCHED_MMCSS_SET and SCHED_MMCSS_REVERT before it includes this file. */
+ * the resume joins it again, unless the run is stopping; the end of the run leaves it on the same
+ * thread (sched_host_thread_end). When the system refuses to take the thread out, the handle is
+ * kept: the thread is still in the task, so nothing joins it a second time and the next leave
+ * tries again. SR_MMCSS=0 turns it off (unset, empty or 1: on; any other value is logged once and
+ * leaves it off). Linux is unchanged. The selftests replace SCHED_MMCSS_SET and
+ * SCHED_MMCSS_REVERT before they include this file. */
 #if SCHED_HOST_SDL3 && (defined(_WIN32) || defined(SR_SCHED_MMCSS_TEST))
 #ifndef SCHED_MMCSS_SET
 typedef void *(__stdcall *SchedAvSetFn)(const wchar_t *task, unsigned long *index);
@@ -4400,8 +4403,12 @@ static void *sched_mmcss_system_set(unsigned long *error) {
     return handle;
 }
 
-static void sched_mmcss_system_revert(void *handle) {
-    (void)s_av_revert(handle);
+/* 1 when the thread left the task; 0 with the system's error code when it did not. */
+static int sched_mmcss_system_revert(void *handle, unsigned long *error) {
+    *error = 0;
+    if (s_av_revert(handle)) return 1;
+    if (s_last_error) *error = s_last_error();
+    return 0;
 }
 #define SCHED_MMCSS_SET sched_mmcss_system_set
 #define SCHED_MMCSS_REVERT sched_mmcss_system_revert
@@ -4438,19 +4445,35 @@ static void sched_mmcss_join(void) {
 
 static void sched_mmcss_leave(void) {
     if (!s_mmcss_handle) return;
-    SCHED_MMCSS_REVERT(s_mmcss_handle);
-    s_mmcss_handle = NULL;
+    unsigned long error = 0;
+    if (SCHED_MMCSS_REVERT(s_mmcss_handle, &error)) {
+        s_mmcss_handle = NULL;
+        return;
+    }
+    static int s_said;
+    if (s_said) return;
+    s_said = 1;
+    fprintf(stderr, "sched: MMCSS did not take the scheduler's thread out of the task Games (error "
+                    "%lu); the thread stays in it and does not join again\n", error);
+    fflush(stderr);
 }
 
-/* After a pause: only a thread that asked before asks again. */
-static void sched_mmcss_rejoin(void) {
-    if (s_mmcss_wanted > 0) sched_mmcss_join();
+/* After a pause: only a thread that asked before asks again. A pause that ends the run does not,
+ * and neither does one the player resumed in the same frame that asked for the stop. */
+static void sched_mmcss_rejoin(int pause_exit_reason) {
+    if (s_mmcss_wanted <= 0 || pause_exit_reason != SR_PAUSE_EXIT_RESUME) return;
+    if (sr_sched_stop_requested && sr_sched_stop_requested()) return;
+    sched_mmcss_join();
 }
 #else
 static inline void sched_mmcss_join(void) {}
 static inline void sched_mmcss_leave(void) {}
-static inline void sched_mmcss_rejoin(void) {}
+static inline void sched_mmcss_rejoin(int pause_exit_reason) { (void)pause_exit_reason; }
 #endif
+
+/* The run has ended; called on the scheduler's thread, by the driver once its last sched_run has
+ * returned and by sr_run_end before its _Exit. Does nothing when the thread is in no task. */
+void sched_host_thread_end(void) { sched_mmcss_leave(); }
 
 /* The two host threads that keep guest time (#1296): the scheduler's, which runs every guest
  * thread and sleeps until the next deadline when none is ready, and the preemption timer's. At
@@ -6777,7 +6800,7 @@ static void sched_pause_end(uint64_t t0, int reason) {
     s_pause_count++;
     s_pause_exit_reason = reason;
     s_pause_active = 0;
-    sched_mmcss_rejoin();
+    sched_mmcss_rejoin(reason);
     s_pause_requested = 0;
     s_pause_requested_duration_ms = 0;
     s_pause_script_timed = 0;
