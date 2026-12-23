@@ -839,7 +839,8 @@ else()
     target_link_libraries(test_update_check PRIVATE ${CMAKE_DL_LIBS})
 endif()
 add_test(NAME update_check_test COMMAND test_update_check)
-set_tests_properties(update_check_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+# Exit 77: a case could not run on this host (run as root, a download that cannot be deleted).
+set_tests_properties(update_check_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} SKIP_RETURN_CODE 77)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_compile_definitions(test_update_check PRIVATE NK_TEST_CURL_ORIGIN)
     target_link_options(test_update_check PRIVATE
