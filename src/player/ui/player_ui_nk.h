@@ -2338,6 +2338,9 @@ void player_ui_nk_test_fail_presents(unsigned count);
 #endif
 bool player_ui_nk_handle_event(PlayerUiNk *player,
                                const union SDL_Event *event);
+/* A pad button pressed while the Controls page is open, where a pad's buttons are tried: as
+   player_ui_nk_handle_event, but it changes no section, opens no Settings and goes nowhere back. */
+bool player_ui_nk_try_pad_button(PlayerUiNk *player, const union SDL_Event *event);
 /* A pad was opened (connected) or went away: the prompt glyphs and the top
    bar's input chip follow it. `which` is the SDL joystick id. NULL player is a
    no-op. */

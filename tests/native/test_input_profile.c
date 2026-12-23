@@ -3923,6 +3923,34 @@ static void test_pad_selection(void) {
     assert(!nk_pad_event_is_stale(none.id, 0));
 }
 
+/* B held on the launcher's Controls page: once, after a second, and only from the pad that
+ * pressed it. */
+static void test_pad_hold(void) {
+    NkPadHold hold = {0};
+    assert(!nk_pad_hold_due(&hold, 3, 5000));
+    nk_pad_hold_press(&hold, 3, 5000);
+    assert(!nk_pad_hold_due(&hold, 3, 5000));
+    assert(!nk_pad_hold_due(&hold, 3, 5000 + NK_PAD_HOLD_MS - 1));
+    assert(nk_pad_hold_due(&hold, 3, 5000 + NK_PAD_HOLD_MS));
+    assert(!nk_pad_hold_due(&hold, 3, 5000 + 2 * NK_PAD_HOLD_MS));
+
+    /* Let go in time, and pressed again: the second starts afresh. */
+    nk_pad_hold_press(&hold, 3, 10000);
+    hold.down = false;
+    assert(!nk_pad_hold_due(&hold, 3, 10000 + NK_PAD_HOLD_MS));
+    nk_pad_hold_press(&hold, 3, 10900);
+    assert(!nk_pad_hold_due(&hold, 3, 10000 + NK_PAD_HOLD_MS));
+    assert(nk_pad_hold_due(&hold, 3, 10900 + NK_PAD_HOLD_MS));
+
+    /* The pad goes, or another takes over, while the button is down: no release comes. */
+    nk_pad_hold_press(&hold, 3, 20000);
+    assert(!nk_pad_hold_due(&hold, 0, 20500));
+    assert(!nk_pad_hold_due(&hold, 3, 20000 + NK_PAD_HOLD_MS));
+    nk_pad_hold_press(&hold, 3, 30000);
+    assert(!nk_pad_hold_due(&hold, 4, 30000 + NK_PAD_HOLD_MS));
+    assert(!hold.down);
+}
+
 int main(void) {
     /* Unbuffered: a failing case names itself on stdout, and the harness reads
      * that line even when the run aborts on the assert that follows. */
@@ -3933,6 +3961,7 @@ int main(void) {
     printf("=================================================================\n");
 
     test_pad_selection();
+    test_pad_hold();
     test_default_equals_current_mapping();
     test_deadzone_and_inversion_vectors();
     test_stick_byte_rounding_is_symmetric();
