@@ -225,12 +225,17 @@ typedef struct {
     Atrac3pBridge *atrac;
     int atracAlign, atracChannels;
     int16_t *audioPcm;
-    uint64_t audioAusOut, audioDecoded, audioRejected, audioSkipped;
+    /* What became of each ATRAC access unit the demux gave (audioAusOut), #279: decoded into the
+     * guest's block, refused by the decode, skipped (another stream's, or dropped from a full
+     * backlog), or thrown away undecoded when the stream restarted or closed.  With the units still
+     * queued or held (mpeg_audio_queued) they add up to audioAusOut. */
+    uint64_t audioAusOut, audioDecoded, audioRejected, audioSkipped, audioFlushed;
     /* What became of each picture the host decoder gave (h264Frames), #279: handed to the guest,
      * overwritten by a newer one in the same catching-up call, dropped as a unit taken before a
      * stop or flush, or decoded but refused by the guest-visible checks.  The four add up to
      * h264Frames. */
     uint64_t picDelivered, picSuperseded, picStale, picRejected;
+    int unitsNoPicture;   /* units written off, no longer in h264Units: the decoder gave no picture */
 } Mpeg;
 
 static Mpeg s_mpeg[8];
@@ -279,7 +284,13 @@ static void mpeg_audio_report(Mpeg *ctx, const char *what) {
     fprintf(stderr, "MPEG_ATRAC: %s%s%s\n", what, why ? ": " : "", why ? why : "");
 }
 
+/* The demultiplexed units the guest has not decoded: those in the FIFO and the held one. */
+static uint32_t mpeg_audio_queued(const Mpeg *ctx) {
+    return ctx->audioFifoCount + (ctx->audioHeld ? 1u : 0u);
+}
+
 static void mpeg_audio_fifo_clear(Mpeg *ctx) {
+    ctx->audioFlushed += mpeg_audio_queued(ctx);
     while (ctx->audioFifoCount) {
         free(ctx->audioFifo[ctx->audioFifoHead].data);
         ctx->audioFifo[ctx->audioFifoHead].data = NULL;
@@ -343,6 +354,7 @@ static void mpeg_audio_pump(Mpeg *ctx) {
     while (ctx->audioFifoCount < MPEG_ATRAC_FIFO_DEPTH) {
         SrPsmfAu au;
         if (sr_psmf_producer_pop(ctx->audioDemux, SR_PSMF_AU_AUDIO, &au)) {
+            ctx->audioAusOut++;
             if (au.stream_id != (uint8_t)ctx->audioStreamNum || !au.data || !au.size) {
                 ctx->audioSkipped++;
                 sr_psmf_au_release(&au);
@@ -355,7 +367,6 @@ static void mpeg_audio_pump(Mpeg *ctx) {
             au.data = NULL;
             au.size = 0;
             ctx->audioFifoCount++;
-            ctx->audioAusOut++;
             sr_psmf_au_release(&au);
             continue;
         }
@@ -530,11 +541,9 @@ static uint32_t mpeg_audio_decode_frame(Mpeg *ctx, const uint8_t *frame, uint32_
                                    SCE_MPEG_ERROR_NO_MEMORY);
     int samples = 0;
     if (atrac3p_bridge_decode(ctx->atrac, frame + 8, data, ctx->audioPcm, &samples) != 0 ||
-        samples != (int)(MPEG_ATRAC_ES_OUTPUT_SIZE / 4u)) {
-        ctx->audioRejected++;
+        samples != (int)(MPEG_ATRAC_ES_OUTPUT_SIZE / 4u))
         return mpeg_contract_error("sceMpegAtracDecode", "the ATRAC3+ frame did not decode to one block",
                                    SCE_MPEG_ERROR_INVALID_VALUE);
-    }
     if (channels == 1)
         for (int i = samples - 1; i >= 0; i--) {
             ctx->audioPcm[i * 2] = ctx->audioPcm[i];
@@ -697,18 +706,9 @@ static uint32_t h264_demux_error(Mpeg *ctx, uint32_t auAddr) {
 /* Each returns the v0 value; out-params are written to guest memory directly. */
 
 uint32_t mpeg_init(void) { s_mpegInit = 1; return 0; }
+static void mpeg_release(Mpeg *ctx, const char *reason);
 uint32_t mpeg_finish(void) {
-#if defined(SR_SDL3VK) || defined(SR_MPEG_MEDIA_SELFTEST)   /* the guard of the create in Put */
-    for (int i = 0; i < 8; i++) if (s_mpeg[i].used && s_mpeg[i].h264 >= 0) {
-        sr_h264_destroy(s_mpeg[i].h264);
-        s_mpeg[i].h264 = -1;
-    }
-#endif
-    for (int i = 0; i < 8; i++) if (s_mpeg[i].used) {
-        sr_movie_forget_owner(s_mpeg[i].guestAddr);   /* #2111 */
-        ycbcr_reset_mpeg(s_mpeg[i].guestAddr);
-        mpeg_audio_close(&s_mpeg[i]);
-    }
+    for (int i = 0; i < 8; i++) if (s_mpeg[i].used) mpeg_release(&s_mpeg[i], "finish");
     memset(s_mpeg, 0, sizeof(s_mpeg));
     s_mpegInit = 0;
     return 0;
@@ -757,7 +757,8 @@ static void mpeg_pictures_report_all(const char *reason);
 void sr_psmf_av_set_pictures_report(void (*report)(const char *reason));
 static void mpeg_pictures_report(const Mpeg *ctx, const char *reason);
 
-/* Tear a live context down and free its slot (sceMpegDelete, or a create over its handle). */
+/* Tear a live context down and free its slot (sceMpegDelete, sceMpegFinish, or a create
+ * over its handle). */
 static void mpeg_release(Mpeg *ctx, const char *reason) {
     mpeg_pictures_report(ctx, reason);
     sr_movie_forget_owner(ctx->guestAddr);   /* its pictures are no longer movie frames (#2111) */
@@ -818,37 +819,54 @@ uint32_t mpeg_create(uint32_t mpegAddr, uint32_t dataPtr, uint32_t size, uint32_
 }
 
 /* #279: one line per context with what became of its access units and pictures.  units: video
- * units handed out to be decoded; decoded: pictures the host decoder gave, each delivered,
- * superseded, stale or rejected (see the Mpeg fields); held: units whose picture the decoder had
- * not given (a host decoder's own delay, or the held unit at a stop).  Audio: ATRAC access units
- * handed out, blocks decoded, frames rejected, frames skipped. */
+ * units handed out to be decoded, each one decoded, held or no_picture; decoded: pictures the host
+ * decoder gave, each delivered, superseded, stale or rejected (see the Mpeg fields); held: units
+ * whose picture the decoder had not given (a host decoder's own delay, or the held unit at a stop);
+ * no_picture: units written off at an end because the decoder gave none.  audio_units: ATRAC access
+ * units demultiplexed, each one decoded, rejected, skipped, flushed or still queued. */
 static int mpeg_pictures_line(const Mpeg *ctx, const char *reason, char *line, size_t cap) {
     const int held = ctx->h264Units > ctx->h264Frames ? ctx->h264Units - ctx->h264Frames : 0;
     return snprintf(line, cap,
                     "MPEG_PICTURES: reason=%s mpeg=0x%08" PRIx32 " units=%d decoded=%d delivered=%llu"
-                    " superseded=%llu stale=%llu rejected=%llu held=%d audio_units=%llu audio_decoded=%llu"
-                    " audio_rejected=%llu audio_skipped=%llu\n",
-                    reason, ctx->guestAddr, ctx->h264Units, ctx->h264Frames,
+                    " superseded=%llu stale=%llu rejected=%llu held=%d no_picture=%d audio_units=%llu"
+                    " audio_decoded=%llu audio_rejected=%llu audio_skipped=%llu audio_flushed=%llu"
+                    " audio_queued=%" PRIu32 "\n",
+                    reason, ctx->guestAddr, ctx->h264Units + ctx->unitsNoPicture, ctx->h264Frames,
                     (unsigned long long)ctx->picDelivered, (unsigned long long)ctx->picSuperseded,
                     (unsigned long long)ctx->picStale, (unsigned long long)ctx->picRejected, held,
-                    (unsigned long long)ctx->audioAusOut, (unsigned long long)ctx->audioDecoded,
-                    (unsigned long long)ctx->audioRejected, (unsigned long long)ctx->audioSkipped);
+                    ctx->unitsNoPicture, (unsigned long long)ctx->audioAusOut,
+                    (unsigned long long)ctx->audioDecoded, (unsigned long long)ctx->audioRejected,
+                    (unsigned long long)ctx->audioSkipped, (unsigned long long)ctx->audioFlushed,
+                    mpeg_audio_queued(ctx));
 }
+
+#ifdef SR_MPEG_MEDIA_SELFTEST
+static unsigned s_mpeg_picture_lines;
+#endif
 
 /* Printed with SR_MPEGAV (the presentation-boundary measurement), for a context that decoded or
  * handed out anything. */
 static void mpeg_pictures_report(const Mpeg *ctx, const char *reason) {
     if (!ctx || !ctx->used || !sr_psmf_av_active()) return;
-    if (!ctx->h264Units && !ctx->h264Frames && !ctx->audioAusOut) return;
+    if (!ctx->h264Units && !ctx->unitsNoPicture && !ctx->h264Frames && !ctx->audioAusOut) return;
     char line[512];
     int n = mpeg_pictures_line(ctx, reason, line, sizeof(line));
     if (n > 0 && (size_t)n < sizeof(line)) fputs(line, stderr);
+#ifdef SR_MPEG_MEDIA_SELFTEST
+    s_mpeg_picture_lines++;
+#endif
 }
 
 /* Every live context's line, from the end-of-run A/V report (hle_mpeg.c psmf_av_final, which
  * mpeg_create registers this with). */
 static void mpeg_pictures_report_all(const char *reason) {
     for (int i = 0; i < 8; i++) mpeg_pictures_report(&s_mpeg[i], reason);
+}
+
+/* The decoder is drained at the end of the stream: the units it gave no picture for never will. */
+static void mpeg_units_write_off(Mpeg *ctx) {
+    if (ctx->h264Units > ctx->h264Frames) ctx->unitsNoPicture += ctx->h264Units - ctx->h264Frames;
+    ctx->h264Units = ctx->h264Frames;
 }
 
 uint32_t mpeg_delete(uint32_t mpegAddr) {
@@ -1046,6 +1064,7 @@ static void mpeg_feed_reopen(Mpeg *ctx) {
             /* Written off with its time, as the end writes off a unit whose picture never came,
              * so each later picture keeps its own unit's time. */
             ctx->h264Units--;
+            ctx->unitsNoPicture++;
             ctx->ycbcrWant--;
             (void)ycbcr_au_pop(ctx);
             ctx->feedUnitsWrittenOff++;
@@ -1527,7 +1546,7 @@ uint32_t mpeg_avc_decode(uint32_t mpegAddr, uint32_t auAddr, uint32_t frameWidth
         target.pixel_mode = ctx->pixelMode;
         gotFrame = sr_h264_frame_ex(ctx->h264, eos, &target, &info);
         if (gotFrame > 0) { ctx->h264Frames++; ctx->picDelivered++; }
-        else if (eos) ctx->h264Units = ctx->h264Frames;
+        else if (eos) mpeg_units_write_off(ctx);
         /* Movie provenance (#2111, ge_shared.h): the picture now in the buffer, for the movie
          * upscaler. A no-op unless SR_MOVIE_UPSCALE is on. */
         if (gotFrame > 0 && info.width > 0 && info.height > 0 &&
@@ -2135,7 +2154,7 @@ uint32_t mpeg_avc_decode_ycbcr(uint32_t mpegAddr, uint32_t auAddr, uint32_t bufP
             MEM_W32(initAddr, 0u);
             return mpeg_contract_error("sceMpegAvcDecodeYCbCr", "H.264 backend rejected the access unit", SCE_MPEG_ERROR_NO_DATA);
         } else {
-            if (eos) ctx->h264Units = ctx->h264Frames;
+            if (eos) mpeg_units_write_off(ctx);
             break;
         }
     }
@@ -2524,7 +2543,10 @@ uint32_t mpeg_atrac_decode(uint32_t mpegAddr, uint32_t auAddr, uint32_t bufferAd
     ctx->audioHeldBytes = 0;
     uint32_t refused = mpeg_audio_decode_frame(ctx, frame, bytes, init);
     free(frame);
-    if (refused) return refused;
+    if (refused) {
+        ctx->audioRejected++;
+        return refused;
+    }
     int64_t pts = ctx->audioPts + ctx->firstTimestamp;
     sr_guest_copy_out(bufferAddr, ctx->audioPcm, MPEG_ATRAC_ES_OUTPUT_SIZE);
     sr_psmf_av_note_audio_delivery(bufferAddr, MPEG_ATRAC_ES_OUTPUT_SIZE, pts, 1);
@@ -2567,17 +2589,17 @@ uint32_t mpeg_flush_all_stream(uint32_t mpegAddr) {
         rb_set(ctx->ringAddr, RB_packetsWritePos, 0);
         rb_set(ctx->ringAddr, RB_packetsAvail, 0);
     }
-    /* The game refills the ring from a new position: the audio demux starts over with it. */
-    mpeg_audio_restart(ctx);
-    /* So does the video: RingbufferPut feeds the H.264 demux at put time, so it still holds the
-     * packets of the old position, and the feed's end and its packet accounting belong to the
-     * old position too.  PPSSPP reloads its media engine at the first put after a flush (its
-     * packetsRead is 0 again).  The per-position counters of the pictures report start over,
-     * after a line for the position that ends (SR_MPEGAV).  A picture a reopen carried
-     * (ycbcr_carry_held) belongs to the old position: it is dropped and counted in that line, so
-     * the first sceMpegAvcDecodeYCbCr after the flush is a first call after the decoder starts. */
+    /* The game refills the ring from a new position, so the video starts over: RingbufferPut feeds
+     * the H.264 demux at put time, so it still holds the packets of the old position, and the feed's
+     * end and its packet accounting belong to the old position too.  PPSSPP reloads its media engine
+     * at the first put after a flush (its packetsRead is 0 again).  The per-position counters of the
+     * pictures report start over, after a line for the position that ends (SR_MPEGAV).  A picture a
+     * reopen carried (ycbcr_carry_held) belongs to the old position: it is dropped and counted in
+     * that line, so the first sceMpegAvcDecodeYCbCr after the flush is a first call after the decoder
+     * starts. */
     ycbcr_carry_drop(ctx);
     mpeg_pictures_report(ctx, "flush");
+    mpeg_audio_restart(ctx);   /* the audio demux too, after the line counted what it still held */
 #if defined(SR_SDL3VK) || defined(SR_MPEG_MEDIA_SELFTEST)
     if (ctx->h264Init && ctx->h264 >= 0 && sr_h264_reset(ctx->h264) < 0) ctx->h264DemuxFailed = 1;
 #endif
@@ -2587,11 +2609,22 @@ uint32_t mpeg_flush_all_stream(uint32_t mpegAddr) {
     ctx->videoDryAt = ctx->audioDryAt = 0;
     ctx->auPacketsDone = 0;
     ctx->lastAuPts = -1;
-    ctx->h264Units = ctx->h264Frames = 0;
+    /* The clocks start over with the position, or a movie played again has its audio timed after its
+     * video by all that was played before (#279).  PPSSPP-derived, not PSP-measured
+     * (hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b, Core/HW/MediaEngine.cpp,
+     * MediaEngine::loadStream, which the first put after a flush calls: it zeroes both clocks). */
+    static int clocks_reported;
+    if ((ctx->videoPts || ctx->audioPts) && !clocks_reported) {
+        clocks_reported = 1;
+        fprintf(stderr, "MPEG_FLUSH: sceMpegFlushAllStream in mid-movie starts the audio and video "
+                        "clocks over (PPSSPP-derived, not PSP-measured)\n");
+    }
+    ctx->videoPts = ctx->audioPts = 0;
+    ctx->h264Units = ctx->h264Frames = ctx->unitsNoPicture = 0;
     ctx->ycbcrWant = ctx->ycbcrStale = 0;
     ctx->ycbcrAuHead = ctx->ycbcrAuCount = 0u;
     ctx->picDelivered = ctx->picSuperseded = ctx->picStale = ctx->picRejected = 0;
-    ctx->audioAusOut = ctx->audioDecoded = ctx->audioRejected = ctx->audioSkipped = 0;
+    ctx->audioAusOut = ctx->audioDecoded = ctx->audioRejected = ctx->audioSkipped = ctx->audioFlushed = 0;
     return 0;
 }
 
