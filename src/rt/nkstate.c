@@ -605,6 +605,58 @@ NkStateStatus nkstate_cpu_load(const NkStateThread *threads, uint32_t count,
     return NKSTATE_OK;
 }
 
+static const uint8_t s_zero_page[NKSTATE_PAGE_BYTES];
+
+static int page_held(const uint8_t *arena, size_t index) {
+    return memcmp(arena + index * NKSTATE_PAGE_BYTES, s_zero_page, NKSTATE_PAGE_BYTES) != 0;
+}
+
+NkStateStatus nkstate_pages_save(const uint8_t *arena, size_t size, NkStateBuf *out,
+                                 char *detail, size_t detail_cap) {
+    const size_t pages = size / NKSTATE_PAGE_BYTES;
+    uint32_t held = 0u;
+    if (size % NKSTATE_PAGE_BYTES != 0u || pages > UINT32_MAX)
+        return refuse(NKSTATE_SEGMENT_PAYLOAD, detail, detail_cap, "an arena of %zu bytes is not whole pages", size);
+    for (size_t i = 0; i < pages; i++) held += (uint32_t)page_held(arena, i);
+    int ok = nkstate_buf_put_u32(out, NKSTATE_PAGE_BYTES) && nkstate_buf_put_u32(out, (uint32_t)pages) &&
+             nkstate_buf_put_u32(out, held);
+    for (size_t i = 0; ok && i < pages; i++) {
+        if (!page_held(arena, i)) continue;
+        ok = nkstate_buf_put_u32(out, (uint32_t)i) &&
+             nkstate_buf_put(out, arena + i * NKSTATE_PAGE_BYTES, NKSTATE_PAGE_BYTES);
+    }
+    return ok ? NKSTATE_OK : refuse(NKSTATE_NO_MEMORY, detail, detail_cap, "guest memory");
+}
+
+NkStateStatus nkstate_pages_load(uint8_t *arena, size_t size, const uint8_t *payload, size_t len,
+                                 char *detail, size_t detail_cap) {
+    const size_t entry = 4u + (size_t)NKSTATE_PAGE_BYTES;
+    if (len < 12u) return refuse(NKSTATE_SEGMENT_PAYLOAD, detail, detail_cap, "the page table ends early");
+    const uint32_t pages = rd32(payload + 4), held = rd32(payload + 8);
+    if (rd32(payload) != NKSTATE_PAGE_BYTES || (uint64_t)pages * NKSTATE_PAGE_BYTES != size)
+        return refuse(NKSTATE_SEGMENT_PAYLOAD, detail, detail_cap, "%" PRIu32 " pages of %" PRIu32
+                      " bytes, this arena has %zu bytes", pages, rd32(payload), size);
+    if (held > pages || (uint64_t)held * entry != len - 12u)
+        return refuse(NKSTATE_SEGMENT_PAYLOAD, detail, detail_cap, "%" PRIu32 " held pages do not fit %zu bytes",
+                      held, len);
+    for (uint32_t i = 0; i < held; i++) {
+        const uint32_t index = rd32(payload + 12u + i * entry);
+        if (index >= pages || (i && index <= rd32(payload + 12u + (i - 1u) * entry)))
+            return refuse(NKSTATE_SEGMENT_PAYLOAD, detail, detail_cap, "page %" PRIu32 " is out of order", index);
+    }
+    uint32_t next = 0u;
+    for (uint32_t i = 0; i < pages; i++) {
+        uint8_t *page = arena + (size_t)i * NKSTATE_PAGE_BYTES;
+        if (next < held && rd32(payload + 12u + next * entry) == i) {
+            memcpy(page, payload + 12u + next * entry + 4u, NKSTATE_PAGE_BYTES);
+            next++;
+        } else if (page_held(arena, i)) {
+            memset(page, 0, NKSTATE_PAGE_BYTES);
+        }
+    }
+    return NKSTATE_OK;
+}
+
 NkStateStatus nkstate_frames_save(const NkStateThreadFrames *threads, uint32_t count,
                                   NkStateBuf *out, char *detail, size_t detail_cap) {
     if (!nkstate_buf_put_u32(out, count)) return refuse(NKSTATE_NO_MEMORY, detail, detail_cap, "FRMS segment");

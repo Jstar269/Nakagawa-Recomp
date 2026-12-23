@@ -1400,6 +1400,7 @@ set(NK_RUNTIME_SOURCES
     src/rt/videorec.c
     src/rt/replay_checkpoint.c
     src/rt/nkstate.c
+    src/rt/state_direct.c
     src/rt/cheats.c
     src/core/nk_cheats.c
     src/rt/ge_capture.c

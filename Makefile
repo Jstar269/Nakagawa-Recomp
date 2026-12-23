@@ -824,6 +824,12 @@ DISPLAY_SMOKE_DEMO_FRAMES := 1800
 DISPLAY_SMOKE_BASE0_NAME    := display-smoke-base0
 DISPLAY_SMOKE_BASE0_DIR     := $(BUILD_ROOT)/$(DISPLAY_SMOKE_BASE0_NAME)
 DISPLAY_SMOKE_BASE0_FIXTURE := $(DISPLAY_SMOKE_BASE0_DIR)/fixture
+# The three-thread guest of display-smoke-direct-state (#2146), translated with --state-resume. It
+# has no title manifest and is not launchable from the player. Keep the name equal to
+# DIRECT_BUILD_STEM in the generator.
+DISPLAY_SMOKE_DIRECT_NAME    := display-smoke-direct
+DISPLAY_SMOKE_DIRECT_DIR     := $(BUILD_ROOT)/$(DISPLAY_SMOKE_DIRECT_NAME)
+DISPLAY_SMOKE_DIRECT_FIXTURE := $(DISPLAY_SMOKE_DIRECT_DIR)/fixture
 # The same guest built with a synthetic timing package (category timing_frame_presentation), for
 # display-smoke-timing-package (#3946). It has no title manifest and is not launchable from the
 # player. Keep the name equal to TIMING_ARTIFACT_STEM in the generator.

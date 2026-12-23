@@ -10,6 +10,7 @@
 /* Input: sceCtrl sampling and sceHprm. Extracted from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "state_direct.h" /* direct save states: the pad (#2146) */
 
 /* Read on every controller sample and every presented frame. */
 static int s_inlog_enabled = -1;
@@ -314,6 +315,37 @@ static void ctrl_cycle_set(uint32_t cycle) {
     ctrl_cycle_catch_up();
     s_ctrl_sampling_cycle = cycle;
     s_ctrl_cycle_next_us = cycle ? sched_vtime_us() + cycle : 0u;
+}
+
+/* Direct save states (state_direct.h). The host times of a poll (s_ctrl_live_poll_ns,
+ * s_ctrl_ring_poll_ns, s_ctrl_last_read_poll_ns) stay out: only late pad sampling reads them, and
+ * that is an Ace part, which refuses a direct state. */
+void hle_ctrl_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, s_ctrl_sampling_mode);
+    SR_STATE_FIELD(io, s_ctrl_sampling_cycle);
+    SR_STATE_FIELD(io, s_ctrl_idle_reset);
+    SR_STATE_FIELD(io, s_ctrl_idle_back);
+    SR_STATE_FIELD(io, s_ctrl_ring);
+    SR_STATE_FIELD(io, s_ctrl_w);
+    SR_STATE_FIELD(io, s_ctrl_r);
+    SR_STATE_FIELD(io, s_ctrl_sample_count);
+    SR_STATE_FIELD(io, s_latch_prev_btn);
+    SR_STATE_FIELD(io, s_latch_seen_count);
+    SR_STATE_FIELD(io, s_ctrl_live);
+    SR_STATE_FIELD(io, s_ctrl_cycle_next_us);
+    SR_STATE_FIELD(io, s_ctrl_live_taps);
+    SR_STATE_FIELD(io, s_ctrl_live_keyboard);
+    SR_STATE_FIELD(io, s_ctrl_dialog_held);
+    SR_STATE_FIELD(io, s_ctrl_newest_taps);
+    SR_STATE_FIELD(io, s_ctrl_newest_refreshable);
+    SR_STATE_FIELD(io, s_ctrl_newest_delivered);
+    SR_STATE_FIELD(io, s_ctrl_newest_refresh_taps);
+    SR_STATE_FIELD(io, s_ctrl_read_seq);
+    if (!io->failed && (s_ctrl_w < 0 || s_ctrl_w >= CTRL_RING || s_ctrl_r < 0 || s_ctrl_r >= CTRL_RING))
+        sr_state_fail(io, "a pad ring index is out of range");
+    /* What the next sample carries is decided from guest time by the scripted-input player. */
+    SR_STATE_FIELD(io, s_input);
+    hle_route_pulse_state_walk(io);
 }
 
 /* Every scripted input source -- the legacy table below, the route program's press steps and

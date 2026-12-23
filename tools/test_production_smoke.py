@@ -3186,6 +3186,48 @@ class TestPresenterContract(unittest.TestCase):
         self.assertIn("#define SR_HEADLESS_ACCEPTANCE_EXIT_PRESENTER_UNAVAILABLE "
                       f"{gen.ACCEPTANCE_EXIT_PRESENTER_UNAVAILABLE}\n", recomp_h)
 
+    def test_display_smoke_run_includes_the_direct_state_route(self):
+        # #2146: hosted CI runs display-smoke-run, so the direct save state route is part of it, on a
+        # guest with resume points and against the display-smoke build, which has none.
+        makefile = read_makefile(ROOT)
+        self.assertIn(f"DISPLAY_SMOKE_DIRECT_NAME    := {display_generator.DIRECT_BUILD_STEM}\n", makefile)
+        run_recipe = makefile.split("\ndisplay-smoke-run: display-smoke\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("\t$(MAKE) display-smoke-direct-state-run\n", run_recipe)
+        recipe = makefile.split("\ndisplay-smoke-direct-state-run:\n", 1)[1].split("\n\n", 1)[0]
+        for part in (
+            "generate-direct --out-dir $(DISPLAY_SMOKE_DIRECT_FIXTURE)",
+            "GAME_ELF=$(DISPLAY_SMOKE_DIRECT_FIXTURE)/guest.prx",
+            "BUILD_DIR=$(DISPLAY_SMOKE_DIRECT_DIR)",
+            "CODEGEN_USER_ARGS=--state-resume",
+            "direct-state --build-dir $(DISPLAY_SMOKE_DIRECT_DIR)",
+            "--plain-build-dir $(DISPLAY_SMOKE_DIR)",
+        ):
+            self.assertIn(part, recipe)
+        self.assertIn("\tdisplay-smoke-direct-state \\\n", makefile)
+        clean = makefile.split("\ndisplay-smoke-clean:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_DIRECT_DIR) clean", clean)
+
+    def test_the_direct_state_guest_imports_what_a_direct_state_holds(self):
+        # The route's guest may call one import a state does not hold, and only in the mode that must
+        # be refused; every other one is on the runtime's list (src/rt/state_direct.c).
+        prx, psp_header, settings = display_generator.build_direct_prx()
+        with tempfile.TemporaryDirectory(prefix="display-smoke-direct-fixture-") as temp_dir:
+            path = Path(temp_dir) / "guest.prx"
+            path.write_bytes(prx)
+            found = {nid for _, nid in imports_tool.parse_imports(
+                analyze.Elf(path, base=display_generator.BASE)).values()}
+        declared = {nid: name for _, functions in display_generator.DIRECT_IMPORTS for name, nid in functions}
+        self.assertEqual(found, set(declared))
+        self.assertEqual(psp_header[:4], b"~PSP")
+        source = (ROOT / "src" / "rt" / "state_direct.c").read_text(encoding="utf-8")
+        table = source.split("k_held_imports[] = {", 1)[1].split("};", 1)[0]
+        held = {int(nid, 16): name for nid, name in re.findall(r"(0x[0-9a-f]{8})u, /\* (\w+) \*/", table)}
+        self.assertEqual({nid: name for nid, name in declared.items() if nid not in held},
+                         {0xD6DA4BA1: "sceKernelCreateSema"})
+        for nid, name in held.items():
+            self.assertEqual(declared.get(nid, name), name)
+        self.assertEqual(sorted(settings), ["frames", "mode"])
+
     def test_timing_package_fixture_is_a_valid_timing_package_for_the_guest(self):
         gen = display_generator
         frames = 60

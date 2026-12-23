@@ -21,6 +21,7 @@
 #ifndef REPLAY_CHECKPOINT_H
 #define REPLAY_CHECKPOINT_H
 
+#include "nkstate.h" /* NkStateIdentity: what a direct state binds itself to */
 #include "recomp.h"
 
 #include <stddef.h>
@@ -241,6 +242,18 @@ void sr_replay_test_set_stop(jmp_buf *stop);
 void sr_savestate_request(void);
 /* 1 when this run is in save-state mode (SR_SAVESTATE_DIR or SR_LOADSTATE). */
 int sr_savestate_mode(void);
+
+/* SR_DIRECT_STATE=1 (state_direct.h): this module reads and checks the variables above, and
+ * neither records nor replays. */
+typedef struct SrDirectStateConfig {
+    const char *save_path; /* <SR_SAVESTATE_DIR>/<disc>-direct.nkstate; NULL: this run saves nothing */
+    const char *load_path; /* SR_LOADSTATE; NULL: this run starts from boot */
+    NkStateIdentity self;
+} SrDirectStateConfig;
+/* 1 and the configuration when the switch is on; a setting it cannot run with stops the run. */
+int sr_direct_state_config(SrDirectStateConfig *out);
+/* 1, once per request, when F2 or SR_SAVESTATE_AT has asked for a state by this VBLANK. */
+int sr_direct_state_asked(uint32_t vcount);
 /* Implemented in sched.c: from now on, nonzero makes each delivered VBLANK wait for the host (live
  * play in save-state mode on the deterministic clock); 0 is the default. replay_checkpoint.c sets
  * it once the run is live, so sched.c needs nothing from this module. */

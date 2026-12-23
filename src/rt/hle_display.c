@@ -11,6 +11,7 @@
  * 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "state_direct.h" /* direct save states: the scanout (#2146) */
 #include "ge_scene.h"
 #include "replay_checkpoint.h" /* SR_REPLAY_CHECKPOINTS (#2147) */
 #include "cheats.h"            /* the user's cheats at each VBLANK (#2639) */
@@ -1328,6 +1329,26 @@ static uint32_t h_DisplayGetFramePerSec(CpuState *s) {
     s->f[0] = 60000.0f / 1001.0f;
     return 0;
 }
+/* Direct save states (state_direct.h). The watchdog's place is held too, so a restored run reports
+ * a stretch without a new frame where the saved one would. The picture probe, the captures and
+ * the shown-scanout baseline are the host's. */
+void hle_display_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, s_display_active);
+    SR_STATE_FIELD(io, s_display_latched);
+    SR_STATE_FIELD(io, s_display_latched_pending);
+    SR_STATE_FIELD(io, s_display_configured);
+    SR_STATE_FIELD(io, s_framebuf);
+    SR_STATE_FIELD(io, s_vcount);
+    SR_STATE_FIELD(io, s_vcount_fwd);
+    SR_STATE_FIELD(io, s_last_flip_vcount);
+    SR_STATE_FIELD(io, s_watchdog_bucket);
+    SR_STATE_FIELD(io, s_setfb);
+}
+
+void hle_display_state_present(void) {
+    if (s_display_configured && s_display_active.addr) display_present_active(0);
+}
+
 void ge_set_frame(uint32_t frame);
 
 void sr_vblank_tick(void) {

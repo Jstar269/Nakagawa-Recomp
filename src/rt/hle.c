@@ -39,6 +39,7 @@
 
 #include "hle_internal.h"
 #include "replay_checkpoint.h" /* sr_savestate_user_write (#2146) */
+#include "state_direct.h"      /* direct save states: object ids, the import note (#2146) */
 #include "ge_scene.h"
 #include "nid_names.h"   /* sr_nid_name(): names unknown NIDs in the trap below */
 #include "nk_nickname.h" /* the owner_name default: SR_NICKNAME or the neutral one */
@@ -340,6 +341,13 @@ uint32_t sr_alloc_uid(void) {
     return uid;
 }
 
+/* Direct save states (state_direct.h). Every kernel object takes its id here. Those the program may
+ * use before a state is taken are the scheduler's threads; the others' imports refuse the state. */
+void hle_kernel_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, s_uid);
+    SR_STATE_FIELD(io, s_io_dispatch_epoch);   /* every import counts; asynchronous I/O reads it */
+}
+
 /* User-partition bump allocator. The kernel hands the game one user partition; the first
  * sceKernelAllocPartitionMemory Low block sits immediately after the loaded module (like
  * PPSSPP's loader, which places it at the module end rather than a round boundary). Starting at
@@ -422,6 +430,12 @@ void user_partition_init(void) {
     s_heap_last_bump = s_heap;
 }
 Block s_blocks[HLE_MAX_PARTITION_BLOCKS];
+
+int hle_kernel_state_quiet(char *why, size_t cap) {
+    if (!s_heap) return 1;
+    snprintf(why, cap, "user partition: memory was allocated, and its block table has no exporter");
+    return 0;
+}
 
 /* Guest thread stacks are carved by the scheduler from a descending arena that ends at
  * 0x0a000000, the top of the PSP user-RAM span this partition also covers (the runtime's
@@ -4821,6 +4835,38 @@ static void hle_nidlog_note(uint32_t nid) {
     if ((++nc & 0x3f) == 0) fflush(nf);
 }
 
+void (*sr_import_note)(uint32_t nid);
+
+/* What a kernel call leaves in the caller's registers once its handler has answered `ret`. */
+static void hle_import_answer(CpuState *s, uint32_t nid, const char *name, uint32_t ret) {
+    ge_enqueue_trace_note_hle(s, nid, name);
+    /* An HLE handler stands in for a kernel syscall, and a syscall returns through eret,
+     * which clears LLbit (MIPS32): an ll..sc window spanning an HLE call fails its sc.
+     * link_started_export() in sr_syscall is deliberately exempt -- a call into another started
+     * module's export is a plain jump on hardware, with no exception return. */
+    sr_cpu_link_clear(s);
+    /* Poison caller-saved temps exactly like PPSSPP SetDeadbeefRegs: r1, r4-r15, r24, r25,
+     * hi, lo. The return value in v0 (and v1) is written afterward and survives. */
+    s->r[1] = 0xDEADBEEFu;
+    for (int i = 4; i <= 15; i++) s->r[i] = 0xDEADBEEFu;
+    s->r[24] = 0xDEADBEEFu; s->r[25] = 0xDEADBEEFu;
+    s->hi = 0xDEADBEEFu; s->lo = 0xDEADBEEFu;
+    s->r[2] = ret;
+}
+
+/* The rest of sr_syscall for a thread a direct state restored inside this import: the handler's
+ * frame is gone and `ret` is what it would have returned. An import runs inside no other, so the
+ * outer import state is none. */
+void sr_hle_import_finish_restored(CpuState *s, uint32_t nid, uint32_t ret) {
+    HleEntry *e = hle_find(nid);
+    if (e) hle_note_success_exception(e);
+    hle_import_answer(s, nid, e ? e->name : NULL, ret);
+    sched_note_import_return(nid, ret);
+    sr_rt_phase = SR_RT_PHASE_OTHER;
+    sr_import_active = 0;
+    sr_import_nid = 0u;
+}
+
 uint32_t sr_syscall(CpuState *s, uint32_t nid) {
 #ifdef SR_VERIFY
     sr_verify_at_stop(s, SR_VERIFY_STOP_IMPORT, nid, 0u);
@@ -4840,6 +4886,7 @@ uint32_t sr_syscall(CpuState *s, uint32_t nid) {
         !sched_guest_thread_running())
         return hle_test_run_on_guest_thread(s, nid);
 #endif
+    if (__builtin_expect(sr_import_note != NULL, 0)) sr_import_note(nid);
     io_async_dispatch_tick();
     /* A syscall is where a guest thread can stop making scheduler progress, so the
      * attribution of a late display period has to be able to name it. */
@@ -4920,19 +4967,7 @@ uint32_t sr_syscall(CpuState *s, uint32_t nid) {
         ret = e->fn(s);
         hle_note_success_exception(e);
     }
-    ge_enqueue_trace_note_hle(s, nid, e->name);
-    /* An HLE handler stands in for a kernel syscall, and a syscall returns through eret,
-     * which clears LLbit (MIPS32): an ll..sc window spanning an HLE call fails its sc.
-     * link_started_export() above is deliberately exempt -- a call into another started
-     * module's export is a plain jump on hardware, with no exception return. */
-    sr_cpu_link_clear(s);
-    /* Poison caller-saved temps exactly like PPSSPP SetDeadbeefRegs: r1, r4-r15, r24, r25,
-     * hi, lo. The return value in v0 (and v1) is written afterward and survives. */
-    s->r[1] = 0xDEADBEEFu;
-    for (int i = 4; i <= 15; i++) s->r[i] = 0xDEADBEEFu;
-    s->r[24] = 0xDEADBEEFu; s->r[25] = 0xDEADBEEFu;
-    s->hi = 0xDEADBEEFu; s->lo = 0xDEADBEEFu;
-    s->r[2] = ret;
+    hle_import_answer(s, nid, e->name, ret);
     if (flight_sequence != 0u) sr_flight_hle_return(flight_sequence, ret);
     if (e->unsupported_error) {
         sr_flight_unsupported(e->nid, e->unsupported_error, sched_current_uid(), s->pc);

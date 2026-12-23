@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 the Nakagawa Recomp authors
+
+/*
+ * Direct save states (#2146, #2172): the running guest written out and put back, with no replay.
+ *
+ * SR_DIRECT_STATE=1 is a developer switch, off by default, and the player does not offer it. It
+ * turns the save-state variables of replay_checkpoint.h into direct ones: SR_SAVESTATE_DIR names
+ * the folder, F2 or SR_SAVESTATE_AT asks for a state, SR_LOADSTATE loads one in a fresh run of the
+ * same executable. It needs SR_DETERMINISTIC_CLOCK=1 and a program translated with
+ * `codegen.py --state-resume`, whose bodies have resume points ("Resume at a PC" in
+ * docs/ARCHITECTURE.md). docs/ARCHITECTURE.md, "What a direct state has to hold", lists every piece
+ * of state and what happens to it.
+ *
+ * Capture everything exactly, or refuse and name what was missing:
+ *
+ *   - A state is taken at the top of the scheduler's loop, where no guest thread runs, and only
+ *     when every thread can be described from data: it has not started, has ended, is parked by
+ *     sr_yield at a resume point, or waits in an import whose wait is data. Saving switches no
+ *     thread and moves no clock, so a run that saves is the run that does not. The first such
+ *     point after the request is taken; none within DIRECT_STATE_WAIT_VBLANKS is a refusal.
+ *   - Host state the exporters do not hold is changed only by imports. So the mode notes every
+ *     import from the first instruction on, and a program that has called one outside the list in
+ *     state_direct.c, whose handlers touch nothing but exported state, is refused by that import's
+ *     name. A decoder, an open file, a semaphore: each refuses until it has an exporter.
+ *   - A load checks the whole file first, then each segment, then that each segment saves back to
+ *     the same bytes, then that every thread's frames can be resumed; the guest runs only after
+ *     all of it. A refusal ends the run with status 1.
+ *
+ * stderr, one line per event:
+ *   DIRECTSTATE_SAVED frame=<f> asked=<f> bytes=<n> threads=<n> path=<file>
+ *   DIRECTSTATE_REFUSED reason=<name> frame=<f> detail=<why>        nothing is written
+ *   DIRECTSTATE_LOADED frame=<f> bytes=<n> threads=<n>
+ *   DIRECTSTATE_LOAD_REFUSED reason=<name> detail=<why>             exit 1
+ *
+ * A state holds game memory: it stays in the user's private folder, like saves (AGENTS.md
+ * section 5).
+ */
+#ifndef STATE_DIRECT_H
+#define STATE_DIRECT_H
+
+#include "recomp.h"
+
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ---- one walk per subsystem ----------------------------------------------------------------
+ *
+ * A subsystem states its fields once, in a walk that saves and loads alike, so the two directions
+ * cannot differ. The bytes are the host's own representation: a file is bound to the executable
+ * that wrote it (nkstate.h), so the layout is the same on both sides. A pointer is never walked.
+ * Inline, so a file with a walk needs no other translation unit. */
+typedef struct SrStateIo {
+    int loading;
+    int failed;            /* sticky: nothing is read or written after it */
+    char why[160];
+    const uint8_t *in;     /* loading: the segment's payload */
+    size_t in_len, in_pos;
+    uint8_t *out;          /* saving: malloc'd; the caller frees it */
+    size_t out_len, out_cap;
+} SrStateIo;
+
+static inline void sr_state_fail(SrStateIo *io, const char *format, ...) {
+    if (io->failed) return;
+    io->failed = 1;
+    va_list args;
+    va_start(args, format);
+    vsnprintf(io->why, sizeof io->why, format, args);
+    va_end(args);
+}
+
+static inline void sr_state_bytes(SrStateIo *io, void *bytes, size_t len) {
+    if (io->failed || len == 0u) return;
+    if (io->loading) {
+        if (len > io->in_len - io->in_pos) {
+            sr_state_fail(io, "the segment ends early");
+            return;
+        }
+        memcpy(bytes, io->in + io->in_pos, len);
+        io->in_pos += len;
+        return;
+    }
+    if (len > io->out_cap - io->out_len) {
+        size_t cap = io->out_cap ? io->out_cap : 1024u;
+        while (cap - io->out_len < len) {
+            if (cap > SIZE_MAX / 2u) { sr_state_fail(io, "out of memory"); return; }
+            cap *= 2u;
+        }
+        uint8_t *grown = (uint8_t *)realloc(io->out, cap);
+        if (!grown) { sr_state_fail(io, "out of memory"); return; }
+        io->out = grown;
+        io->out_cap = cap;
+    }
+    memcpy(io->out + io->out_len, bytes, len);
+    io->out_len += len;
+}
+
+/* One field, by name: a scalar, an array or a structure without pointers. */
+#define SR_STATE_FIELD(io, field) sr_state_bytes((io), &(field), sizeof(field))
+
+/* ---- the scheduler (sched.c) --------------------------------------------------------------- */
+
+typedef struct SrStateThreadRef {
+    uint32_t uid;
+    CpuState *cpu;     /* its registers while it is switched out */
+    int has_frames;    /* it has started and not ended: a load needs its resume frames */
+} SrStateThreadRef;
+
+/* Called at the top of each pass of sched_run's loop, where no guest thread runs. NULL: nothing. */
+extern void (*sr_sched_state_point)(void);
+/* Called once by sched_run before it makes the entry thread. 1: it put a saved run's threads and
+ * scheduler back, and no entry thread is made. NULL or 0: the program starts from its entry. */
+extern int (*sr_sched_state_restore)(void);
+
+/* 1 when nothing the scheduler's walk leaves out is live; otherwise 0 and its name in `why`. */
+int sched_state_quiet(char *why, size_t cap);
+void sched_state_walk(SrStateIo *io);
+/* The threads that exist, in table order; the count. `out` holds SR_STATE_MAX_THREADS. */
+#define SR_STATE_MAX_THREADS 128u
+uint32_t sched_state_threads(SrStateThreadRef *out);
+/* The resume frames of a switched-out thread that has started: parked by sr_yield
+ * (sched_resume_describe), or waiting in an import that `continues` accepts for that wait. */
+typedef enum SrParkWait {
+    SR_PARK_NONE = 0,
+    SR_PARK_VBLANK,   /* sched_wait_vblank_start, sched_wait_vblank */
+    SR_PARK_DELAY,    /* sched_delay_thread_current */
+} SrParkWait;
+typedef int (*SrImportContinues)(uint32_t nid, SrParkWait wait);
+SrResumeStatus sched_state_describe(uint32_t uid, SrImportContinues continues,
+                                    SrResumeFrame *frames, uint32_t capacity, uint32_t *count,
+                                    char *detail, size_t detail_cap);
+/* After a load: check a thread's frames against this build and against the thread itself (an
+ * import point names the import the thread waits in), and make its host stack. */
+SrResumeStatus sched_state_adopt(uint32_t uid, SrImportContinues continues, const SrResumeFrame *frames,
+                                 uint32_t count, char *detail, size_t detail_cap);
+/* The current thread's data-only wait has ended: what sched_wait_* or sched_delay_* would return
+ * to the import's handler, whose result it is. */
+uint32_t sched_finish_parked_wait(void);
+
+/* ---- the other subsystems ------------------------------------------------------------------- */
+
+/* hle.c: object identifiers. Quiet while the program has taken nothing from the user partition. */
+int hle_kernel_state_quiet(char *why, size_t cap);
+void hle_kernel_state_walk(SrStateIo *io);
+/* hle.c: set the HLE up now, not at the first import; an import's name, or NULL. */
+void sr_hle_init(void);
+const char *hle_import_name(uint32_t nid);
+/* hle.c: called with each import's NID before its handler runs. NULL: nothing. */
+extern void (*sr_import_note)(uint32_t nid);
+/* hle.c: finish an import whose handler's frame a load did not rebuild (sr_resume_import). */
+void sr_hle_import_finish_restored(CpuState *s, uint32_t nid, uint32_t result);
+
+/* hle_input.c and hle_route.c: the pad's sample ring and the scripted-input player. */
+int hle_ctrl_state_quiet(char *why, size_t cap);
+void hle_ctrl_state_walk(SrStateIo *io);
+void hle_route_pulse_state_walk(SrStateIo *io);
+
+/* hle_display.c: the scanout, its pending latch and VCOUNT. */
+void hle_display_state_walk(SrStateIo *io);
+/* Show the restored scanout, which the saved run had already shown. */
+void hle_display_state_present(void);
+
+/* hle_ge.c and hle_route.c: the list queue and the callbacks. Quiet with no list in flight. */
+int hle_ge_state_quiet(char *why, size_t cap);
+void hle_ge_state_walk(SrStateIo *io);
+int hle_ge_finish_state_quiet(void);
+
+/* ge.c: registers, matrices, palette memory, the immediate-mode window and the depth surface of
+ * the software renderer. Quiet while no GPU renderer and no enhancement owns any of it. */
+int ge_state_quiet(char *why, size_t cap);
+void ge_state_walk(SrStateIo *io);
+
+/* ---- the mode ------------------------------------------------------------------------------- */
+
+/* driver.c, before sched_run: read the switch and hook the scheduler. Nothing without it. */
+void sr_direct_state_install(void);
+
+#endif /* STATE_DIRECT_H */

@@ -35,6 +35,7 @@
 #include "sr_coro.h"     /* portable cooperative-coroutine primitive (replaces Win32 fibers) */
 #include "perf.h"
 #include "title_config.h"   /* optional, validated title bindings (roles + counter words) */
+#include "state_direct.h"   /* direct save states: the walk and its hooks (#2146) */
 #include "nested_frames.h"  /* reserved region for nested host->guest call frames */
 #include "flight_recorder.h"
 #include "ace.h"            /* Ace Mode observation counters (Ace on only) */
@@ -273,6 +274,12 @@ typedef struct {
     void    *service_arg;
     int      service_waiting;     /* parked in sched_service_wait's delay, which a kick ends */
     int      service_kicked;      /* kicked while not waiting: the next wait returns at once */
+    int      park_wait;           /* SrParkWait: the block this thread is in whose continuation is
+                                   * data (sched_finish_parked_wait), else SR_PARK_NONE */
+    /* A thread a direct state restored (state_direct.h): where its host frames start again. */
+    SrResumeFrame *resume_frames; /* owned; freed with the coroutine */
+    uint32_t resume_count;
+    int      resume_pending;      /* its coroutine has not run since the load */
 } TCB;
 
 static TCB      s_tcb[MAXTHREADS];
@@ -405,6 +412,10 @@ static void sched_destroy_thread_coro(TCB *t) {
         t->coro = NULL;
     }
     sr_aot_return_boundary_stack_destroy(&t->aot_return_boundary_stack);
+    free(t->resume_frames);
+    t->resume_frames = NULL;
+    t->resume_count = 0u;
+    t->resume_pending = 0;
 }
 
 /* Heap-owned semantic records survive nonlocal C-frame abandonment. TCB slots
@@ -1621,7 +1632,10 @@ static void sched_vblank_block(void) {
      * delivered, so the caller waits for the next edge, a period more than it would have if that
      * edge had been delivered when it came due. The count reads no state the wait uses. */
     if (sr_perf_enabled) sr_perf_vblank_wait((uint32_t)(s_vblank_episodes_served - served_before));
+    /* Nothing is left to do after this block but to answer 0 (sched_finish_parked_wait). */
+    if (s_cur >= 0) s_tcb[s_cur].park_wait = SR_PARK_VBLANK;
     sched_block_on(VBLANK_WAIT_OBJ);
+    if (s_cur >= 0) s_tcb[s_cur].park_wait = SR_PARK_NONE;
 }
 
 /* sceDisplayWaitVblankStart: block until the NEXT vblank start edge, always. */
@@ -3254,22 +3268,46 @@ static void sched_turbo_advance_to_vblank(void) {
     scheduler_service_pending();
 }
 
+/* The body of a thread a direct state restored: its host frames are made again from its resume
+ * frames and it goes on from there, until the thread's entry returns as in dispatch_from_host. */
+static void sched_run_restored(TCB *t) {
+    char detail[160] = "";
+    t->resume_pending = 0;
+    if (t->yield_switched) {
+        /* What sr_yield does when its own switch returns. */
+        t->yield_switched = 0;
+        s_pause_switch_from_yield = 0;
+    }
+    const SrResumeStatus status = dispatch_resume_from_host(s_cpu, t->resume_frames, t->resume_count,
+                                                            detail, sizeof detail);
+    if (status == SR_RESUME_OK) return;
+    /* The load checked these frames (sched_state_adopt); a refusal now is a runtime defect. */
+    fprintf(stderr, "SEMANTIC_BOUNDARY: RESUME_FAULT: thread 0x%x cannot resume: %s (%s)\n", t->uid,
+            sr_resume_status_name(status), detail);
+    fflush(stderr);
+    exit(1);
+}
+
 static void coro_body(void *param) {
     TCB *t = (TCB *)param;
     for (;;) {
         /* Entry into the thread body: set up args and the host return address. A guest
          * thread whose entry is 0 faults on the PSP at its first fetch (#1375); a loader
          * entry of 0 is a zero-based image's offset-0 function and runs. */
-        s_cpu->r[4] = t->arglen;
-        s_cpu->r[5] = t->argp;
-        s_cpu->r[31] = SR_HOST_RETURN_PC;
-        if (t->entry == 0u && t->entry_code_pointer) sr_null_code_entry(s_cpu, "thread");
+        if (!t->resume_pending) {
+            s_cpu->r[4] = t->arglen;
+            s_cpu->r[5] = t->argp;
+            s_cpu->r[31] = SR_HOST_RETURN_PC;
+            if (t->entry == 0u && t->entry_code_pointer) sr_null_code_entry(s_cpu, "thread");
+        }
         if (sched_uid_is_worker(t->uid)) fprintf(stderr, "DISPATCH uid=0x%x entry=0x%08x\n", t->uid, t->entry);
         t->has_unwind_jmp = 1;
         if (sr_setjmp(t->unwind_jmp) == 0) {
             if (t->service_body) {
                 t->service_body(s_cpu, t->service_arg);   /* a host body: until it returns */
                 s_cpu->r[2] = 0u;
+            } else if (t->resume_pending) {
+                sched_run_restored(t);
             } else {
                 dispatch_from_host(s_cpu, t->entry);  /* runs until the thread returns or exits */
             }
@@ -4886,6 +4924,225 @@ SrResumeStatus sched_resume_switched_out(uint32_t uid, const SrAotReturnBoundary
     return SR_RESUME_OK;
 }
 
+/* ---- direct save states (#2146, state_direct.h) ------------------------------------------ */
+
+void (*sr_sched_state_point)(void);
+int (*sr_sched_state_restore)(void);
+
+uint32_t sched_finish_parked_wait(void) {
+    if (s_cur < 0) return 0u;
+    TCB *t = &s_tcb[s_cur];
+    const int wait = t->park_wait;
+    t->park_wait = SR_PARK_NONE;
+    if (wait == SR_PARK_DELAY) {
+        uint32_t released = 0u;
+        t->guest_delay = 0;
+        return sched_take_wake_result(&released) ? released : 0u;
+    }
+    return 0u;   /* a display wait answers 0 however it ended */
+}
+
+int sched_state_quiet(char *why, size_t cap) {
+    const char *what = NULL;
+    if (s_cur >= 0) what = "a guest thread is running";
+    else if (s_servicing_interrupts) what = "an interrupt is being served";
+    else if (s_guest_reset_requested) what = "the program is being replaced (sceKernelLoadExec)";
+    else if (s_alarm_live) what = "a kernel alarm is set";
+    else if (s_xfer_obj != 0u || s_xfer_queued) what = "a DMA transfer is pending";
+    else if (s_wait_invocations) what = "a message pipe wait is open";
+    else if (sr_nested_frame_live()) what = "a nested guest call is live";
+    else if (sr_guest_lane_hold.held) what = "the comparison lane holds the scheduler";
+    for (int i = 0; what == NULL && i < s_ntcb; i++)
+        if (!s_tcb[i].deleted && s_tcb[i].service_body) what = "a runtime service thread exists";
+    if (what == NULL) return 1;
+    snprintf(why, cap, "scheduler: %s", what);
+    return 0;
+}
+
+/* One thread. Left out, because a load makes them again: the coroutine, its unwind buffer and
+ * call records (the FRMS segment), the registers (the CPU segment), the performance counters'
+ * phase and tier. sched_state_quiet refuses a service thread and an open semantic wait. */
+static void sched_state_walk_thread(SrStateIo *io, TCB *t) {
+    SR_STATE_FIELD(io, t->uid);
+    SR_STATE_FIELD(io, t->state);
+    SR_STATE_FIELD(io, t->priority);
+    SR_STATE_FIELD(io, t->init_priority);
+    SR_STATE_FIELD(io, t->attr);
+    SR_STATE_FIELD(io, t->name);
+    SR_STATE_FIELD(io, t->entry);
+    SR_STATE_FIELD(io, t->arglen);
+    SR_STATE_FIELD(io, t->argp);
+    SR_STATE_FIELD(io, t->started);
+    SR_STATE_FIELD(io, t->wake);
+    SR_STATE_FIELD(io, t->wait_obj);
+    SR_STATE_FIELD(io, t->wait_kind);
+    SR_STATE_FIELD(io, t->pending_wait_kind);
+    SR_STATE_FIELD(io, t->wake_result);
+    SR_STATE_FIELD(io, t->wake_result_valid);
+    SR_STATE_FIELD(io, t->wakeups);
+    SR_STATE_FIELD(io, t->sleeping);
+    SR_STATE_FIELD(io, t->exit_status);
+    SR_STATE_FIELD(io, t->sp_init);
+    SR_STATE_FIELD(io, t->k0_init);
+    SR_STATE_FIELD(io, t->gp_init);
+    SR_STATE_FIELD(io, t->hle_depth);
+    SR_STATE_FIELD(io, t->is_cb_wait);
+    SR_STATE_FIELD(io, t->guest_delay);
+    SR_STATE_FIELD(io, t->deleted);
+    SR_STATE_FIELD(io, t->suspended);
+    SR_STATE_FIELD(io, t->wake_cause);
+    SR_STATE_FIELD(io, t->rot_head);
+    SR_STATE_FIELD(io, t->resources_released);
+    SR_STATE_FIELD(io, t->stack_released);
+    SR_STATE_FIELD(io, t->module_start);
+    SR_STATE_FIELD(io, t->entry_code_pointer);
+    SR_STATE_FIELD(io, t->join_waiting);
+    SR_STATE_FIELD(io, t->join_result_valid);
+    SR_STATE_FIELD(io, t->join_target);
+    SR_STATE_FIELD(io, t->join_result);
+    SR_STATE_FIELD(io, t->stack_base);
+    SR_STATE_FIELD(io, t->stack_size);
+    SR_STATE_FIELD(io, t->stack_reservation);
+    SR_STATE_FIELD(io, t->stack_in_partition);
+    SR_STATE_FIELD(io, t->import_active);
+    SR_STATE_FIELD(io, t->import_nid);
+    SR_STATE_FIELD(io, t->pc_stale);
+    SR_STATE_FIELD(io, t->yield_switched);
+    SR_STATE_FIELD(io, t->has_block_nid);
+    SR_STATE_FIELD(io, t->block_nid);
+    SR_STATE_FIELD(io, t->block_start_valid);
+    SR_STATE_FIELD(io, t->block_start_us);
+    SR_STATE_FIELD(io, t->last_import_valid);
+    SR_STATE_FIELD(io, t->last_import_nid);
+    SR_STATE_FIELD(io, t->last_import_ret);
+    SR_STATE_FIELD(io, t->last_import_repeats);
+    SR_STATE_FIELD(io, t->park_wait);
+}
+
+void sched_state_walk(SrStateIo *io) {
+    /* The clock's own setting decides guest results: a state goes on under the one it was made
+     * with. The host clock's samples and the pacing grid are the host's and start anew. */
+    uint64_t slice_us = s_det_slice_us;
+    SR_STATE_FIELD(io, slice_us);
+    if (!io->failed && slice_us != s_det_slice_us)
+        sr_state_fail(io, "SR_DETERMINISTIC_SLICE_US is %llu, the state's is %llu",
+                      (unsigned long long)s_det_slice_us, (unsigned long long)slice_us);
+    int count = s_ntcb;
+    SR_STATE_FIELD(io, count);
+    if (!io->failed && (count < 0 || count > MAXTHREADS)) sr_state_fail(io, "%d threads", count);
+    if (io->failed) return;
+    if (io->loading) {
+        for (int i = 0; i < s_ntcb; i++) sched_destroy_thread_coro(&s_tcb[i]);
+        memset(s_tcb, 0, sizeof s_tcb);
+        s_ntcb = count;
+        s_cur = -1;
+    }
+    for (int i = 0; i < count; i++) sched_state_walk_thread(io, &s_tcb[i]);
+    SR_STATE_FIELD(io, s_last_pick);
+    SR_STATE_FIELD(io, s_hold_expiry);
+    SR_STATE_FIELD(io, s_interrupts_enabled);
+    SR_STATE_FIELD(io, s_dispatch_enabled);
+    SR_STATE_FIELD(io, s_vblank_masked_pending);
+    SR_STATE_FIELD(io, s_vblank_resume_anchor_pending);
+    SR_STATE_FIELD(io, s_pending_interrupts);
+    SR_STATE_FIELD(io, s_pending_vblanks);
+    SR_STATE_FIELD(io, s_vblank_episodes_served);
+    SR_STATE_FIELD(io, s_tick);
+    SR_STATE_FIELD(io, s_gp);
+    SR_STATE_FIELD(io, s_stack_top);
+    SR_STATE_FIELD(io, s_stack_free);
+    SR_STATE_FIELD(io, s_stack_free_count);
+    SR_STATE_FIELD(io, s_stack_allocator_ready);
+    SR_STATE_FIELD(io, g_root_uid);
+    SR_STATE_FIELD(io, g_worker_uid);
+    SR_STATE_FIELD(io, g_launcher_uid);
+    SR_STATE_FIELD(io, s_root_seen);
+    SR_STATE_FIELD(io, s_vbl_count);
+    SR_STATE_FIELD(io, s_vbl_last_us);
+    SR_STATE_FIELD(io, s_vbl_edge_us);
+    SR_STATE_FIELD(io, s_vbl_edge_valid);
+    SR_STATE_FIELD(io, s_vbl_delivery_anchor_us);
+    SR_STATE_FIELD(io, s_vbl_delivery_anchor_valid);
+    SR_STATE_FIELD(io, s_vtime_us);
+    SR_STATE_FIELD(io, s_vtime_period_rem);
+    SR_STATE_FIELD(io, s_vbl_next_us);
+    SR_STATE_FIELD(io, s_vbl_event_period_rem);
+    SR_STATE_FIELD(io, s_dispatches_since_time);
+    SR_STATE_FIELD(io, s_alarm_seq);
+    SR_STATE_FIELD(io, s_wait_sequence);
+    SR_STATE_FIELD(io, s_pause_switch_from_yield);
+}
+
+uint32_t sched_state_threads(SrStateThreadRef *out) {
+    _Static_assert(SR_STATE_MAX_THREADS >= MAXTHREADS, "every thread must fit a direct state");
+    uint32_t n = 0u;
+    for (int i = 0; i < s_ntcb; i++) {
+        TCB *t = &s_tcb[i];
+        if (t->deleted) continue;
+        out[n].uid = t->uid;
+        out[n].cpu = &t->saved;
+        out[n].has_frames = t->started && t->state != TH_DORMANT;
+        n++;
+    }
+    return n;
+}
+
+SrResumeStatus sched_state_describe(uint32_t uid, SrImportContinues continues,
+                                    SrResumeFrame *frames, uint32_t capacity, uint32_t *count,
+                                    char *detail, size_t detail_cap) {
+    TCB *t = tcb_by_uid(uid);
+    if (t != NULL && t->resume_pending) {
+        /* Restored and not run yet: its frames are still the ones it was given. */
+        if (t->resume_count > capacity) return SR_RESUME_TOO_MANY_FRAMES;
+        memcpy(frames, t->resume_frames, t->resume_count * sizeof *frames);
+        *count = t->resume_count;
+        return SR_RESUME_OK;
+    }
+    if (t == NULL || !t->started || t->coro == NULL || t->state == TH_DORMANT ||
+        (int)(t - s_tcb) == s_cur || !t->import_active)
+        return sched_resume_describe(uid, frames, capacity, count, detail, detail_cap);
+    *count = 0u;
+    /* Inside an import: only a wait whose continuation is data, in an import that ends with it. */
+    if (!continues(t->import_nid, (SrParkWait)t->park_wait)) {
+        snprintf(detail, detail_cap, "thread 0x%" PRIx32 " is inside import 0x%08" PRIx32
+                 ", which cannot be continued from data", uid, t->import_nid);
+        return SR_RESUME_NOT_PARKED;
+    }
+    return sr_resume_describe_import(&t->aot_return_boundary_stack, s_cpu, t->import_nid, frames,
+                                     capacity, count, detail, detail_cap);
+}
+
+SrResumeStatus sched_state_adopt(uint32_t uid, SrImportContinues continues, const SrResumeFrame *frames,
+                                 uint32_t count, char *detail, size_t detail_cap) {
+    TCB *t = tcb_by_uid(uid);
+    if (t == NULL || !t->started || t->state == TH_DORMANT || t->coro != NULL) {
+        snprintf(detail, detail_cap, "thread 0x%" PRIx32 " takes no frames", uid);
+        return SR_RESUME_BAD_FRAMES;
+    }
+    const SrResumeStatus status = sr_resume_validate(s_cpu, frames, count, detail, detail_cap);
+    if (status != SR_RESUME_OK) return status;
+    const SrResumeFrame *innermost = &frames[count - 1u];
+    const int in_import = innermost->kind == SR_RESUME_POINT_IMPORT;
+    if (in_import != (t->import_active != 0) ||
+        (in_import && (innermost->pc != t->import_nid ||
+                       !continues(t->import_nid, (SrParkWait)t->park_wait)))) {
+        snprintf(detail, detail_cap, "thread 0x%" PRIx32 " waits in import 0x%08" PRIx32
+                 ", its frames end at 0x%08" PRIx32, uid, t->import_nid, innermost->pc);
+        return SR_RESUME_NO_RESUME_POINT;
+    }
+    t->resume_frames = (SrResumeFrame *)malloc(count * sizeof *frames);
+    t->coro = t->resume_frames ? sr_coro_create(coro_body, t, SR_GUEST_CORO_STACK_SIZE) : NULL;
+    if (t->coro == NULL) {
+        snprintf(detail, detail_cap, "no host stack for thread 0x%" PRIx32, uid);
+        return SR_RESUME_BUSY;
+    }
+    memcpy(t->resume_frames, frames, count * sizeof *frames);
+    t->resume_count = count;
+    t->resume_pending = 1;
+    sr_host_stack_window_clear();   /* as sched_run does for a stack it makes */
+    return SR_RESUME_OK;
+}
+
 /* PSP scheduling is strict-priority preemptive: the moment a higher-priority thread becomes
  * ready (e.g. sceKernelStartThread starts one), it runs instead of the current thread. Without
  * this, a low-priority boot thread that starts a high-priority worker and busy-waits on its
@@ -5035,8 +5292,10 @@ int sched_delay_thread_current(uint64_t usec, uint32_t *result_out) {
     if (s_cur < 0) return 0;
     s_tcb[s_cur].wake_result_valid = 0;   /* only a release of this delay is answered */
     s_tcb[s_cur].guest_delay = 1;
+    s_tcb[s_cur].park_wait = SR_PARK_DELAY;   /* the rest is sched_finish_parked_wait's too */
     sched_delay_current(usec);
     if (s_cur < 0) return 0;
+    s_tcb[s_cur].park_wait = SR_PARK_NONE;
     s_tcb[s_cur].guest_delay = 0;
     return sched_take_wake_result(result_out);
 }
@@ -6902,11 +7161,13 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
     }
 #endif
     sched_pause_script_load();
-    uint32_t uid = sched_create_thread_ex(entry, s_module_start_priority,
+    const int restored = sr_sched_state_restore && sr_sched_state_restore();
+    /* A restored run (state_direct.h) already has its threads, the module_start one included. */
+    uint32_t uid = restored ? 0u : sched_create_thread_ex(entry, s_module_start_priority,
                                           s_module_start_stack_size, s_module_start_attr,
                                           s_module_start_name);
     TCB *t0 = uid ? tcb_by_uid(uid) : NULL;
-    if (!t0) {
+    if (!restored && !t0) {
         /* The module record's thread parameters (sched_set_module_start_thread) are the
          * title's: a stack no free range holds, or a priority creation refuses, stops here by
          * name instead of running nothing. */
@@ -6916,14 +7177,16 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
         fflush(stderr);
         return SCHED_RUN_NO_ENTRY_THREAD;
     }
-    t0->module_start = 1;
-    /* The entry (module_start) keeps the driver-seeded state -- real sp, gp, and module args
-     * -- rather than the synthetic thread stack. With no seeded $gp it starts with the
-     * module's own, as the module manager sets it before creating the thread. */
-    memcpy(&t0->saved, s_cpu, sizeof(CpuState));
-    if (!t0->saved.r[28] && s_module_start_gp) t0->saved.r[28] = t0->gp_init = s_module_start_gp;
-    arglen = s_cpu->r[4]; argp = s_cpu->r[5];
-    sched_start_thread(uid, arglen, argp);
+    if (t0) {
+        t0->module_start = 1;
+        /* The entry (module_start) keeps the driver-seeded state -- real sp, gp, and module args
+         * -- rather than the synthetic thread stack. With no seeded $gp it starts with the
+         * module's own, as the module manager sets it before creating the thread. */
+        memcpy(&t0->saved, s_cpu, sizeof(CpuState));
+        if (!t0->saved.r[28] && s_module_start_gp) t0->saved.r[28] = t0->gp_init = s_module_start_gp;
+        arglen = s_cpu->r[4]; argp = s_cpu->r[5];
+        sched_start_thread(uid, arglen, argp);
+    }
 
     static const char *stn[] = {"DORMANT", "READY", "RUNNING", "WAIT_DELAY", "WAIT_OBJ"};
     unsigned long long iters = 0;
@@ -6941,6 +7204,7 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
         if (sched_pause_pending() && sched_pause_run() == SR_PAUSE_EXIT_STOP) break;
         sched_pump_host_window();   /* every pass, so a guest that only waits still pumps */
         if (sched_backgrounded() || sched_away_pending()) continue;
+        if (sr_sched_state_point) sr_sched_state_point();   /* no guest thread runs here */
         if (sched_dump && (++iters % 400000) == 0) {
             fprintf(stderr, "--- sched dump (tick=%llu) ---\n", (unsigned long long)s_tick);
             for (int i = 0; i < s_ntcb; i++)

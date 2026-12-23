@@ -56,6 +56,7 @@
 #include "ge_capture.h"
 #include "flight_recorder.h"
 #include "strbuf.h"
+#include "state_direct.h"   /* direct save states: the software GE (#2146) */
 #include "ace.h"            /* the host twin's switch (#2050): Ace Mode and its launch line */
 
 #include <stdint.h>
@@ -9904,6 +9905,48 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
 #endif
                 break;
         }
+    }
+}
+
+/* Direct save states (state_direct.h). Between two lists the GE keeps its registers, palette
+ * memory and the last immediate-mode vertices; the CALL and SIGNAL stacks and the BOUNDINGBOX
+ * verdict start anew with each list, and hle_ge.c refuses a state while a list is in flight. The
+ * depth surface is written back to guest VRAM before a state is taken (sr_ge_vram_read_prepare),
+ * and its host copy goes with it, so the next depth test reads the same cache. Caches keyed on
+ * the state's serial number are the host's: a load moves the serial on. */
+int ge_state_quiet(char *why, size_t cap) {
+    const char *owner = s_gpu ? "the Vulkan GE renderer owns targets and depth"
+                      : s_wide_d ? "widescreen Fill has canvases"
+                      : s_twin_mode > 0 ? "the enhanced twin has a picture of its own"
+                      : s_motion_tap ? "a motion listener is attached" : NULL;
+    if (!owner) return 1;
+    snprintf(why, cap, "GE renderer: %s, which has no exporter", owner);
+    return 0;
+}
+
+void ge_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, ge);
+    SR_STATE_FIELD(io, s_ge_command);
+    SR_STATE_FIELD(io, s_ge_inited);
+    SR_STATE_FIELD(io, s_clut_last_bytes);
+    SR_STATE_FIELD(io, s_clut_max_bytes);
+    SR_STATE_FIELD(io, s_ge_finish_id);
+    SR_STATE_FIELD(io, s_ge_frame);
+    SR_STATE_FIELD(io, s_imm_prim);
+    SR_STATE_FIELD(io, s_imm_flags);
+    SR_STATE_FIELD(io, s_imm_n);
+    SR_STATE_FIELD(io, s_imm_win);
+    SR_STATE_FIELD(io, s_zbuf);
+    SR_STATE_FIELD(io, s_zbuf_guest_base);
+    SR_STATE_FIELD(io, s_zbuf_guest_stride);
+    SR_STATE_FIELD(io, s_zbuf_guest_first);
+    SR_STATE_FIELD(io, s_zbuf_guest_end);
+    SR_STATE_FIELD(io, s_zbuf_guest_valid);
+    SR_STATE_FIELD(io, s_zbuf_guest_dirty);
+    SR_STATE_FIELD(io, s_zbuf_layout_accepted);
+    if (io->loading) {
+        g_sr_vram_read_pending = s_zbuf_guest_dirty;
+        ge_state_note_external_write();
     }
 }
 
