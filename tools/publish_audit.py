@@ -22,6 +22,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -1135,6 +1136,12 @@ class TrustedWaiverBase:
     waivers: dict[str, tuple[str, str]]
     blob_sha256: dict[str, str]
     declared: frozenset[str]
+    # The local hooks' base (#5111): the audit runs before the maintainer's admission, so a waiver
+    # at a path new to the base holds only for a clean PNG under PENDING_BINARY_PREFIXES.
+    before_admission: bool = False
+    # Why the local hooks found no merge base (#5111), or empty when they did. With no base the
+    # hooks cannot tell an approved binary from a re-pinned replacement, so no waiver holds.
+    unavailable: str = ""
 
     def holds(self, rel: str) -> bool:
         """Whether the base already has ``rel``: it carries the file, waives it or declares it."""
@@ -1230,6 +1237,162 @@ def _binary_waiver_refusal(
             f"bytes (sha256 {actual or 'unreadable'}) are not the ones the release manifest pins "
             f"(sha256 {pin}); the waiver covers the pinned bytes only",
         )
+    return None
+
+
+# Before admission (#5111), a new binary is accepted only as a clean PNG in one of these folders,
+# within these limits; any other new binary waits for the maintainer's admission.
+PENDING_BINARY_PREFIXES = ("docs/media/", "docs/images/")
+PENDING_PNG_MAX_BYTES = 8 * 1024 * 1024
+PENDING_PNG_MAX_SIDE = 4096
+# Bit depths each colour type allows, and its samples per pixel.
+_PNG_COLOUR_TYPES = {0: ((1, 2, 4, 8, 16), 1), 2: ((8, 16), 3), 3: ((1, 2, 4, 8), 1),
+                     4: ((8, 16), 2), 6: ((8, 16), 4)}
+# The ancillary chunks a screenshot may carry, each with the one body size the PNG specification
+# gives it for each colour type (absent: not allowed for that type), so no chunk has room for data
+# the picture does not show. Text, EXIF, ICC profile and animation chunks, and every private chunk,
+# can carry such data, so they are refused. tRNS for a palette image is sized by its PLTE instead.
+_PENDING_PNG_ANCILLARY = {
+    b"gAMA": {0: 4, 2: 4, 3: 4, 4: 4, 6: 4},
+    b"cHRM": {0: 32, 2: 32, 3: 32, 4: 32, 6: 32},
+    b"sRGB": {0: 1, 2: 1, 3: 1, 4: 1, 6: 1},
+    b"pHYs": {0: 9, 2: 9, 3: 9, 4: 9, 6: 9},
+    b"sBIT": {0: 1, 2: 3, 3: 3, 4: 2, 6: 4},
+    b"bKGD": {0: 2, 2: 6, 3: 1, 4: 2, 6: 6},
+    b"tRNS": {0: 2, 2: 6},
+}
+# Chunks the specification places before PLTE, and chunks it places after it.
+_PNG_BEFORE_PLTE = frozenset({b"gAMA", b"cHRM", b"sRGB", b"sBIT"})
+_PNG_AFTER_PLTE = frozenset({b"tRNS", b"bKGD"})
+
+
+def _pending_png_chunk_refusal(kind: bytes, body: bytes, colour: int, depth: int,
+                               palette: int) -> str | None:
+    """Why one chunk before the image data does not fit a clean PNG; ``palette`` is PLTE's entries."""
+    name = kind.decode("latin-1")
+    if kind == b"PLTE":
+        if colour not in (2, 3, 6):
+            return f"PLTE is not allowed for colour type {colour}"
+        limit = 1 << depth if colour == 3 else 256
+        if not body or len(body) % 3 or len(body) // 3 > limit:
+            return f"PLTE has {len(body)} bytes; it holds 1 to {limit} three-byte entries"
+        return None
+    if kind == b"tRNS" and colour == 3:
+        if not palette:
+            return "tRNS comes before PLTE"
+        if not 0 < len(body) <= palette:
+            return f"tRNS has {len(body)} bytes; the palette has {palette} entries"
+        return None
+    size = _PENDING_PNG_ANCILLARY.get(kind, {}).get(colour)
+    if size is None:
+        return f"chunk {name!r} is not allowed before admission"
+    if len(body) != size:
+        return f"chunk {name!r} has {len(body)} bytes; it has {size} for colour type {colour}"
+    if kind == b"sRGB" and body[0] > 3:
+        return "sRGB names no rendering intent"
+    if kind == b"pHYs" and body[8] > 1:
+        return "pHYs names no unit"
+    if kind == b"sBIT" and not all(0 < bits <= (8 if colour == 3 else depth) for bits in body):
+        return "sBIT names more bits than the image has"
+    if kind == b"bKGD" and colour == 3 and body[0] >= palette:
+        return "bKGD names no palette entry" if palette else "bKGD comes before PLTE"
+    return None
+
+
+def pending_binary_refusal(rel: str, data: bytes | None) -> str | None:
+    """Why a binary at a path new to the base may not be pushed before admission (#5111).
+
+    ``None`` for a clean PNG under ``PENDING_BINARY_PREFIXES``: a valid signature, every chunk's
+    CRC right, ``IHDR`` first and valid, then at most one of each chunk the specification allows
+    for its colour type at exactly the size it gives (``_PENDING_PNG_ANCILLARY``, ``PLTE`` and a
+    palette image's ``tRNS`` bounded by the palette) in the specification's order, the image data
+    one run of ``IDAT`` that inflates to exactly the rows ``IHDR`` describes, ``IEND`` right after
+    it and nothing after that, at most ``PENDING_PNG_MAX_BYTES`` and ``PENDING_PNG_MAX_SIDE``
+    pixels a side, not interlaced. Anything else is refused with the reason; the bytes are read,
+    never decoded further.
+    """
+    if not rel.startswith(PENDING_BINARY_PREFIXES) or not rel.lower().endswith(".png"):
+        return ("before the maintainer's admission, a new binary may be pushed only as a PNG under "
+                + " or ".join(PENDING_BINARY_PREFIXES))
+    if data is None:
+        return "the file could not be read"
+    if len(data) > PENDING_PNG_MAX_BYTES:
+        return f"a PNG pushed before admission is at most {PENDING_PNG_MAX_BYTES} bytes; this is {len(data)}"
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "not a PNG: the signature is missing"
+    at = 8
+    seen: list[bytes] = []
+    idat = zlib.decompressobj()
+    inflated = 0
+    expected = 0
+    colour = depth = palette = 0
+    while True:
+        if at + 12 > len(data):
+            return "the PNG ends inside a chunk header, before IEND"
+        length = struct.unpack(">I", data[at:at + 4])[0]
+        kind = data[at + 4:at + 8]
+        if length > len(data) - at - 12:
+            return f"chunk {kind!r} runs past the end of the file"
+        body = data[at + 8:at + 8 + length]
+        crc = struct.unpack(">I", data[at + 8 + length:at + 12 + length])[0]
+        if zlib.crc32(kind + body) & 0xFFFFFFFF != crc:
+            return f"chunk {kind!r} has a wrong CRC"
+        at += 12 + length
+        if not seen and kind != b"IHDR":
+            return "the first chunk is not IHDR"
+        if kind == b"IHDR":
+            if seen or length != 13:
+                return "IHDR must come once, first, with 13 bytes"
+            width, height, depth, colour, method, filt, interlace = struct.unpack(">IIBBBBB", body)
+            allowed = _PNG_COLOUR_TYPES.get(colour)
+            if not (0 < width <= PENDING_PNG_MAX_SIDE and 0 < height <= PENDING_PNG_MAX_SIDE):
+                return f"the image is {width}x{height}; at most {PENDING_PNG_MAX_SIDE} pixels a side"
+            if allowed is None or depth not in allowed[0] or method or filt or interlace:
+                return "IHDR describes no image this check reads (bad depth, colour type, method or interlace)"
+            expected = height * (1 + (width * depth * allowed[1] + 7) // 8)
+        elif b"IDAT" in seen and kind not in (b"IDAT", b"IEND"):
+            # Only more image data or the end may follow the image data, so the IDAT chunks are one
+            # run and every other chunk comes before it.
+            return f"chunk {kind.decode('latin-1')!r} comes after the image data"
+        elif kind == b"IDAT":
+            if colour == 3 and not palette:
+                return "a palette image has no PLTE before its image data"
+            # Inflate a bounded piece at a time and count, so a hostile stream cannot use memory.
+            pending = body
+            try:
+                while pending and not idat.eof:
+                    out = idat.decompress(pending, 65536)
+                    inflated += len(out)
+                    if inflated > expected:
+                        return "the image data inflates to more than IHDR describes"
+                    pending = idat.unconsumed_tail
+            except zlib.error as error:
+                return f"the image data is not a valid zlib stream ({error})"
+            if idat.eof and (pending or idat.unused_data):
+                return "the image data has bytes after its compressed stream"
+        elif kind != b"IEND":
+            if kind in seen:
+                return f"chunk {kind.decode('latin-1')!r} comes twice"
+            if palette and kind in _PNG_BEFORE_PLTE:
+                return f"chunk {kind.decode('latin-1')!r} comes after PLTE"
+            if kind == b"PLTE" and _PNG_AFTER_PLTE.intersection(seen):
+                return "PLTE comes after tRNS or bKGD"
+            refusal = _pending_png_chunk_refusal(kind, body, colour, depth, palette)
+            if refusal is not None:
+                return refusal
+            if kind == b"PLTE":
+                palette = length // 3
+        seen.append(kind)
+        if kind == b"IEND":
+            break
+    if length != 0:
+        return "IEND carries data"
+    if at != len(data):
+        return f"{len(data) - at} byte(s) follow IEND"
+    if b"IDAT" not in seen:
+        return "the PNG has no image data"
+    if not idat.eof or inflated != expected:
+        return "the image data does not inflate to exactly the rows IHDR describes"
     return None
 
 
@@ -2687,15 +2850,23 @@ ADMISSION_PENDING_NOTE = (
 )
 
 
+def admission_base_commit(ref: str, repo_root: Path) -> str:
+    """The merge base of ``HEAD`` and ``ref``; ``RuntimeError`` when there is none."""
+    if not ref.strip() or ref.startswith("-"):
+        raise RuntimeError(f"--admission-pending-base names no ref: {ref!r}")
+    base = _git_output(["merge-base", "HEAD", ref], repo_root).strip()
+    if not base:
+        raise RuntimeError(f"HEAD and {ref} share no history")
+    return base
+
+
 def admission_base_paths(ref: str, repo_root: Path) -> frozenset[str]:
     """Every path of the merge base of ``HEAD`` and ``ref``: the paths the branch did not add.
 
     Raises ``RuntimeError`` when the base cannot be read (no such ref, no common history, no commit yet); the
     caller then treats no path as pending.
     """
-    if not ref.strip() or ref.startswith("-"):
-        raise RuntimeError(f"--admission-pending-base names no ref: {ref!r}")
-    base = _git_output(["merge-base", "HEAD", ref], repo_root).strip()
+    base = admission_base_commit(ref, repo_root)
     listing = subprocess.run(
         ["git", "ls-tree", "-r", "-z", "--full-tree", "--name-only", f"{base}^{{tree}}"], cwd=repo_root,
         env=isolated_git_env(root=repo_root), capture_output=True, check=False,
@@ -3845,6 +4016,23 @@ def audit_entries_with_semantics(
             _binary_waiver_refusal(rel, disp, manifest_comp, sha256, trusted_waiver_base)
             if waiver_claimed else None
         )
+        if (
+            waiver_refusal is None
+            and waiver_claimed
+            and trusted_waiver_base is not None
+            and trusted_waiver_base.before_admission
+            and not trusted_waiver_base.holds(rel)
+        ):
+            # A pin in the tree under audit is the branch's own claim: before admission it lets
+            # through only a clean screenshot (#5111), and nothing when there is no base to hold
+            # it to.
+            pending_refusal = (
+                f"no merge base to hold this binary waiver to ({trusted_waiver_base.unavailable}); "
+                "fetch origin/main and run the hook again"
+                if trusted_waiver_base.unavailable else pending_binary_refusal(rel, raw_bytes)
+            )
+            if pending_refusal is not None:
+                waiver_refusal = ("BINARY_NOT_ADMITTED", pending_refusal)
         waiver_holds = waiver_claimed and waiver_refusal is None
         waiver_refused_a_finding = False
 
@@ -3943,7 +4131,12 @@ def audit_entries_with_semantics(
                 # With a trusted base, a table the base carries is exempt only as the bytes the
                 # base carries, and a table the base's profile declares without carrying it is not
                 # exempt; a table new to the base is the admission's decision.
-                if (
+                if trusted_waiver_base is not None and trusted_waiver_base.unavailable:
+                    entry_findings.append(Finding(
+                        "MAGIC_UNKNOWN", rel,
+                        f"unknown binary magic: the {VFPU_TABLE_PREFIX} exemption needs a merge base "
+                        f"to hold the file to ({trusted_waiver_base.unavailable})"))
+                elif (
                     trusted_waiver_base is not None
                     and (rel in trusted_waiver_base.paths or rel in trusted_waiver_base.declared)
                     and sha256 != trusted_waiver_base.blob_sha256.get(rel)
@@ -4694,6 +4887,26 @@ def _main(argv: list[str] | None, disposable: list[Path]) -> int:
         except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
             print(f"publication audit failed: cannot read the trusted base: {error}", file=sys.stderr)
             return 2
+    elif args.admission_pending_base is not None:
+        from policy_sync import hosted_runner  # noqa: PLC0415  (only this option needs it)
+
+        if not hosted_runner():
+            # The local hooks hold the tree to the merge base, as the trusted attestation does, so
+            # replaced bytes at an approved path are refused before the push publishes them, and a
+            # binary new to the base passes only as a clean screenshot (#5111).
+            try:
+                base_commit = admission_base_commit(args.admission_pending_base, audit_root)
+                trusted_waiver_base = replace(
+                    _load_trusted_waiver_base(base_commit, audit_repo_root), before_admission=True)
+            except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
+                # Fail closed: with no base, nothing is new (below), so no unadmitted finding is
+                # relieved, and the tree's own pins cannot tell an approved binary from a re-pinned
+                # replacement, so no binary waiver holds and every waived binary is refused.
+                print(f"publication audit: no merge base to hold waivers to ({error}); every binary "
+                      "waiver is refused", file=sys.stderr)
+                trusted_waiver_base = TrustedWaiverBase(
+                    paths=frozenset(), waivers={}, blob_sha256={}, declared=frozenset(),
+                    before_admission=True, unavailable=" ".join(str(error).split()) or "no base")
     manifest_path = args.manifest or (audit_root / "assets" / "release_manifest.json")
     is_exhaustive = args.candidate_tree or bool(args.manifest_out) or bool(args.csv_out) or args.public_scope
     is_cand_root = bool(args.candidate_root)
