@@ -49166,11 +49166,12 @@ static void test_ge_queued_lists_run_in_order(void) {
  * final 2 MiB of VRAM must be equal. Lists draw with the software GE; the same comparison on the
  * Vulkan backend is ge_replay's (ge-thread-replay-selftest).
  *
- * MUTANT (each was built and run): drop the gate of sr_ge_vram_read_prepare, or of
- *   sr_ge_vram_write_prepare and _commit -- "the CPU store lands after the draw" and the VRAM
- *   digests differ; let ge_thread_fence replace the waiting stall address instead of queueing --
- *   the ring list's pictures differ; collect only in the sync calls, not in the scheduler's
- *   service -- the callback the boundary owes never runs. */
+ * MUTANT (each was built and run, and fails here): without the gate of sr_ge_vram_read_prepare the
+ *   memory digests differ, and the blocked list's pixel below is read too early; without those of
+ *   sr_ge_vram_write_prepare, _commit and sr_gpu_vram_dirty the pixel the CPU stored is the
+ *   draw's; with a ge_thread_fence that replaces the waiting stall address instead of queueing
+ *   behind it the ring list loses a lap; with no collection in the scheduler's service the last
+ *   finish callback has not run. */
 int sr_hle_test_ge_thread(int mode);
 int sr_hle_test_ge_in_flight(void);
 enum {
@@ -49328,11 +49329,18 @@ static void gth_scenario(void) {
     gth_note(5u, 2u, gth_digest(0x04000000u, 512u * 4u * 272u));
 
     /* A ring: the list jumps back to its start, so a later stall address lies before an earlier
-     * one. The thread must stop at each in turn, or it stops a lap early on the last. */
+     * one, and each lap blends one more layer over the screen. The thread must run to each address
+     * in turn: one that went straight to the newest would leave a lap out. */
     const uint32_t jump = GTH_RING + 0x400u;
     s_gth_at = GTH_RING;
     gth_begin(GTH_RING);
     id = gth_enqueue(GTH_RING, GTH_RING);
+    while (s_gth_at < GTH_RING + 0x140u) gth_cmd(0x00, 0);
+    const uint32_t layer = s_gth_vtx;
+    gth_vertex(0u, 0u, 0x40ff8020u, 0, 0, 0u);
+    gth_vertex(0u, 0u, 0x40ff8020u, 480, 272, 0u);
+    gth_cmd(0x21, 1); gth_cmd(0xdf, 0x000032u);
+    gth_prim(6u, 2u, layer);
     while (s_gth_at < jump) gth_cmd(0x00, 0);
     gth_stall(id, GTH_RING + 0x200u);
     gth_cmd(0x10, (GTH_RING >> 8) & 0x000f0000u);

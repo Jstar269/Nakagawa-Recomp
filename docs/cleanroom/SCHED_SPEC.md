@@ -267,8 +267,8 @@ universal pre-handler gate is explicitly ruled out [C1]. Blocking where
 waits are not permitted returns PSP's cannot-wait error, never a silent
 park and never fabricated success [C6], [C3].
 The GE completion source (a finish callback that waited for interrupts to be
-resumed, and with `SR_GE_TIMING=1`, issue #1296, a drawing list's completion
-time) is serviced the same way: after any owed display episode and before alarms, in interrupt
+resumed; with `SR_GE_TIMING=1`, issue #1296, a drawing list's completion
+time; and with `SR_GE_THREAD=1`, issue #4276, a list the GE thread has ended) is serviced the same way: after any owed display episode and before alarms, in interrupt
 context, and only while interrupts are enabled; while a thread waits, its
 deadline is an idle wake source. A drawing list's time comes from the GE time
 model in `src/rt/ge.c`, measured on a PSP-3000 (issue #1296,
