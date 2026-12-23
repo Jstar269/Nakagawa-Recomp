@@ -289,14 +289,14 @@
         "test_production_smoke.TestProductionSmokePackage.test_package_builds_to_spaced_destination_via_short_path_provider"
       ],
       "reason": "requires mingw32-make",
-      "why": "No job runs them yet (#5734)."
+      "runs_in": "windows_runtime: Run the Windows tests that build a package"
     },
     {
       "tests": [
         "test_player_package_route.TestRouteToolchainProbe.test_a_compiler_moved_aside_behind_the_same_path_is_noticed"
       ],
       "reason": "the real SDL3 provider probe needs mingw32-make",
-      "why": "No job runs them yet (#5734)."
+      "runs_in": "windows_runtime: Run the Windows tests that build a package"
     },
     {
       "tests": [
@@ -315,17 +315,19 @@
     },
     {
       "tests": [
-        "test_release_notes_download_checks.DownloadChecksTest"
+        "test_release_notes_download_checks.DownloadChecksTest.test_attestation_check_windows_powershell",
+        "test_release_notes_download_checks.DownloadChecksTest.test_listed_files_check_windows_powershell",
+        "test_release_notes_download_checks.DownloadChecksTest.test_zip_check_windows_powershell"
       ],
       "reason": "powershell is not on PATH",
-      "why": "No job runs them yet (#5734)."
+      "runs_in": "windows_runtime: Run the Windows tests that build a package"
     },
     {
       "tests": [
         "test_native_driver_hardening.TestNativeDriverHardening.test_native_driver_malformed_inputs"
       ],
       "reason": "the stack-top placement uses a Win32 fiber",
-      "why": "No job runs them yet (#5734)."
+      "runs_in": "windows_runtime: Run the Windows tests that build a package"
     },
     {
       "tests": [
@@ -336,7 +338,7 @@
         "test_prep_fail_closed.InterruptedPreparationTests.test_retargeted_root_with_a_same_named_folder_still_reports_the_real_install"
       ],
       "reason": "junctions exist only on Windows",
-      "why": "No job runs them yet (#5734)."
+      "runs_in": "windows_runtime: Run the Windows tests that build a package"
     },
     {
       "tests": [

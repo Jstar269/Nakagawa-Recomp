@@ -1383,6 +1383,8 @@ _WINDOWS_SERIAL_GATES = {
         "key: prereq-archives-v1-${{ hashFiles('assets/prereq_manifest.json') }}",
     "Build a title with only the release ZIP's prerequisites":
         "test_player_package_route.TestPlayerPackageRoute.test_release_zip_builds_a_title_with_only_its_own_prereqs",
+    "Run the Windows tests that build a package":
+        "--runs-in 'windows_runtime: Run the Windows tests that build a package' | tr -d '\\r')\"",
     "Build and run display presentation smoke": "VULKAN_SDK=/ucrt64 display-smoke-run",
     "Build and run AOT/interpreter cosimulation gate": "VULKAN_SDK=/ucrt64 cosim-selftest",
     "Prove the cosimulation comparator is load-bearing": "VULKAN_SDK=/ucrt64 cosim-mutants",
@@ -1450,7 +1452,7 @@ _WINDOWS_GROUPS = {
 #: prerequisites route's 35 (#3458) and the Windows-only Python tests' 20. The `player`,
 #: `routes` and `cosim` groups hold more (#4694, `_WINDOWS_GROUP_EXTRA_LIMIT`).
 _WINDOWS_GROUP_TIMEOUTS = {
-    "smoke-ladder-fuzz": 75,
+    "smoke-ladder-fuzz": 120,
     "player": 30,
     "homebrew": 75,
     "routes": 50,
@@ -1458,8 +1460,10 @@ _WINDOWS_GROUP_TIMEOUTS = {
     "selftests": 45,
 }
 #: Minutes a group's limit holds beyond its parts' 25 and their steps' own limits (#4694): about
-#: twice the group's slowest successful hosted run, so a slow runner does not cancel it.
-_WINDOWS_GROUP_EXTRA_LIMIT = {"player": 5, "routes": 25, "cosim": 10}
+#: twice the group's slowest successful hosted run, so a slow runner does not cancel it. smoke-ladder-fuzz
+#: holds 45 for the tests that build a package (#5734), nightly and on a manual run.
+_WINDOWS_GROUP_EXTRA_LIMIT = {"player": 5, "routes": 25, "cosim": 10, "smoke-ladder-fuzz": 45}
+_WINDOWS_PACKAGE_STEP = "Run the Windows tests that build a package"
 
 #: Every step each Windows part runs, in the workflow's order (#3166). A step outside
 #: _WINDOWS_EVERY_PART and _WINDOWS_MAIN_SAVE runs in exactly the one part listed here.
@@ -1468,6 +1472,7 @@ _WINDOWS_PART_STEPS = {
         "Build and run full production pipeline smoke",
         "Build and run AOT-gap dispatch-seam smoke",
         "Stage and run production smoke outside its build directory",
+        "Run the Windows tests that build a package",
         "Build and run display presentation smoke",
     ),
     "player": (
@@ -1757,6 +1762,27 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
                 other = _required(_ci_step(installer, step_name) or _ci_step(self.block, step_name),
                                   f"{step_name!r} no longer exists to run {module}")
                 self.assertRegex("\n".join(other), rf"(?m)-m unittest -v (tools\.)?{module}$")
+
+    def test_the_tests_that_build_a_package_on_windows_have_a_step(self) -> None:
+        """#5734: 20 tests that build a game skipped on Linux for want of mingw32-make and ran in no job.
+        The step runs on the events of the release prerequisites route: nightly and on a manual run."""
+        self.assertEqual(ci_paths.RELEASE_PREREQS_EVENTS, {"schedule", "workflow_dispatch"})
+        import ci_test_shards
+        step = "\n".join(_required(self.steps.get(_WINDOWS_PACKAGE_STEP), "the package tests have no Windows step"))
+        self.assertEqual(self.part_of(_WINDOWS_PACKAGE_STEP), "smoke")
+        self.assertIn("if: contains(matrix.parts, 'smoke') && needs.classify.outputs.run_release_prereqs == 'true'", step)
+        # What the homebrew import routes step gives the same route.
+        for line in ("shell: msys2 {0}", "MSYS2_PATH_TYPE: inherit", "VULKAN_SDK: /ucrt64", "MAKEFLAGS: -j4",
+                     "command -v git", "command -v pwsh", "command -v powershell"):
+            self.assertIn(line, step)
+        listed = ci_test_shards.tests_run_in(f"windows_runtime: {_WINDOWS_PACKAGE_STEP}",
+                                             ci_test_shards.load_weight_data())
+        self.assertIn("test_player_package_determinism.TestPlayerPackageDeterminism", listed)
+        # Every other test of the two package classes: a new one is run here, or by the step it is listed for.
+        for module, cls in (("test_production_smoke", "TestProductionSmokePackage"),
+                            ("test_player_package_route", "TestPlayerPackageRoute")):
+            count = sum(name.startswith(f"{module}.{cls}.") for name in listed)
+            self.assertGreaterEqual(count, 6, f"{module}.{cls}")
 
     def test_the_fuzzer_builds_and_runs_every_case_once(self) -> None:
         # Failing-before (audit 2026-11-17 F-fe9cc4cb): the two shards ran one after the other

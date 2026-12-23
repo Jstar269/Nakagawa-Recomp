@@ -237,7 +237,8 @@ newest `CI` runs on 2026-12-16, because a slow hosted runner cancelled the Windo
 limit in 7 of 17 runs (its native core suite took 13 to 22 minutes): Windows `routes` 50 (slowest
 successful run 22.9 minutes), `cosim` 35 (16.0) and `player` 30 (13.6), `native_tools` 60 (29.1), `linux_gcc16` 35
 (15.2), `linux_arm64` 35 (15.4) and `c_coverage` 105 (51.7, one run). A limit still ends a hung job;
-`tools/test_public_ci_wiring.py` pins the Windows groups' numbers.
+`tools/test_public_ci_wiring.py` pins the Windows groups' numbers. Since #5734 the Windows
+`smoke-ladder-fuzz` group holds 120, its 75 and 45 for the package tests its `smoke` part runs nightly and on a manual run.
 
 The trade-offs: a step that fails stops the later steps of its own job, so a pull request that
 fails, for example, the Windows smoke part does not learn about its ladder part in the same run
@@ -1726,6 +1727,17 @@ the per-volume setting with `Error -2147024846: The request is not supported.`
 those modules, and every other module, runs only in the Linux shards; the full local suite builds the native
 fixtures and takes over an hour on Windows. Make-based tests need a POSIX `sh` on `PATH`
 (MSYS2 `usr/bin` or Git for Windows `bin`).
+
+The tests that build a package on Windows skip on Linux because `mingw32-make` is missing, so
+`--windows-only` does not name them either. Until
+[#5734](https://github.com/Jstar269/nakagawa-recomp/issues/5734) 20 of them ran in no job: a game built from and into
+folders with spaces, two builds with the same bytes, ten builds in a row, the stops when a build tool is
+missing. `windows_runtime`'s `smoke` part now runs them nightly and on a manual run ("Run the Windows tests that
+build a package", on the classifier's `run_release_prereqs`), with nine others that a Linux host skips the
+same way: Windows PowerShell's download checks, five junction cases and one that needs a Win32 fiber. The
+step passes only on a bare `OK`. No hosted run has measured it: the route's own module took 25 to 32 minutes
+on a Windows PC with its homebrew tests, so the `smoke-ladder-fuzz` group's limit is 120 minutes, its
+former 75 plus 45. Every other run skips the step.
 
 `make dmac-mutants` is also left to local runs: it builds `hle-thread-selftest` against each mutated copy
 of `src/rt/hle_cache_dma.c`, one selftest build per mutant (`NK_DMAC_MUTANTS_ONLY=<part of a name>` runs one).

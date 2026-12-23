@@ -3923,13 +3923,14 @@ jobs:
     # 13 to 22 minutes there) and the slowest passes of player and cosim (13.6 and 16.0)
     # were closer to their limits than to half of them: each limit is now about
     # twice its group's slowest successful run, routes 50, cosim 35, player 30.
+    # smoke-ladder-fuzz holds 45 more than its 75 for the package tests of a nightly or manual run (#5734), so 120.
     strategy:
       fail-fast: false
       matrix:
         include:
           - group: smoke-ladder-fuzz
             parts: [smoke, ladder, fuzz]
-            timeout: 75
+            timeout: 120
           - group: player
             parts: [player]
             timeout: 30
@@ -4249,6 +4250,35 @@ jobs:
           set -euo pipefail
           command -v pwsh
           mingw32-make --no-print-directory CC=gcc VULKAN_SDK=/ucrt64 production-smoke-staged
+
+      # The tests that build a package on Windows (#5734): inputs and outputs below folders with spaces, a
+      # program that is not on the title list, a sealed disc from import to its frames, two builds with the
+      # same bytes, ten builds in a row, a rebuild that compiles nothing, and the stops when a build tool is
+      # missing. They skip on Linux for want of mingw32-make, which is no platform condition, so the
+      # Windows-only step does not pick them and they ran in no job. A few other tests a Linux host skips the
+      # same way run with them: Windows PowerShell's download checks, junctions, a Win32 fiber. They build
+      # the player twice and some twenty packages, so they run when the release prerequisites route does,
+      # nightly and on a manual run (tools/ci_paths.py, RELEASE_PREREQS_EVENTS). allowed_skips in
+      # tools/ci_test_weights.json names them, and only unittest's bare OK passes.
+      - name: Run the Windows tests that build a package
+        if: contains(matrix.parts, 'smoke') && needs.classify.outputs.run_release_prereqs == 'true'
+        shell: msys2 {0}
+        env:
+          MSYS2_PATH_TYPE: inherit
+          VULKAN_SDK: /ucrt64
+          MAKEFLAGS: -j4
+        run: |
+          set -euo pipefail
+          command -v git >/dev/null || export PATH="$PATH:/c/Program Files/Git/cmd"
+          command -v git
+          command -v pwsh
+          command -v powershell
+          py="$(cygpath -u "$PYTHON")"
+          log="$(cygpath -u "$RUNNER_TEMP")/windows-package-tests.log"
+          tests="$("$py" tools/ci_test_shards.py --runs-in 'windows_runtime: Run the Windows tests that build a package' | tr -d '\r')"
+          mapfile -t names <<<"$tests"
+          PYTHONPATH=tools "$py" -m unittest -v "${names[@]}" 2>&1 | tee "$log"
+          tail -n 1 "$log" | tr -d '\r' | grep -qx 'OK'
 
       # The complete source-owned ladder matrix (#294), superset of the former
       # ladder-fs-only step: zero/reloc/gap/sched/fpu/fs/fs-negative/title2/
