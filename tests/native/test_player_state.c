@@ -9499,6 +9499,7 @@ static void test_build_identity_matches_the_python_digest(void) {
     printf("[PLAYER_STATE_TEST] package build identity matches package_cache.py PASS\n");
 }
 
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
 /* #4820: before the digest reads the files one by one, each is opened once ahead of it; on Windows
  * those opens overlap, so Defender's scans do. The digest is the same with and without them. */
 #if defined(_WIN32) || defined(_WIN64)
@@ -9555,6 +9556,16 @@ static void test_build_identity_opens_sources_side_by_side(void) {
     assert(nk_package_build_identity_equal(&alone, &opened_ahead));
     assert(test_remove_tree(root));
     printf("[PLAYER_STATE_TEST] the build identity is the same with its sources opened ahead PASS\n");
+}
+#endif
+
+/* Files hashed so far; 0 in a build without the seam, where only the state is checked. */
+static size_t files_hashed(void) {
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    return nk_title_manifest_test_hashed_files();
+#else
+    return 0;
+#endif
 }
 
 static void scan_outdated(PlayerApp *app, const char *version) {
@@ -10949,14 +10960,14 @@ static void test_rebuild_package_choice(PlayerApp *app, const char *user_root, c
     /* #4820: a queue the last session left waits for the first scan to say which packages are
        still outdated: it neither hashes the source tree itself nor drops the entry. */
     {
-        size_t hashed = nk_title_manifest_test_hashed_files();
+        size_t hashed = files_hashed();
         int waiting = queue->count;
         app->outdated.identity_known = false;
         app->outdated.scan_running = true;
         player_app_rebuild_queue_step(app);
         assert(queue->active && queue->count == waiting && !app->build_session.is_building);
         assert(queue->entries[0].state == PLAYER_REBUILD_PENDING && queue->entries[0].pinned);
-        assert(!app->outdated.identity_known && nk_title_manifest_test_hashed_files() == hashed);
+        assert(!app->outdated.identity_known && files_hashed() == hashed);
         app->outdated.scan_running = false;
         app->outdated.identity_known = true;
     }
@@ -11158,12 +11169,12 @@ static void test_outdated_judges_the_selected_package(PlayerApp *app, const char
     {
         /* #4820: before the first scan has read this player's own identity, PLAY starts the game
            and never hashes the source tree on the launcher's thread. */
-        size_t hashed = nk_title_manifest_test_hashed_files();
+        size_t hashed = files_hashed();
         app->outdated.reminder_visible = false;
         app->outdated.identity_known = false;
         assert(player_app_request_play(app, 0) && app->request_launch);
         assert(!player_app_rebuild_reminder_visible(app) && !app->outdated.identity_known);
-        assert(nk_title_manifest_test_hashed_files() == hashed);
+        assert(files_hashed() == hashed);
         app->outdated.identity_known = true;
         app->request_launch = false;
         assert(!player_app_request_play(app, 0) && player_app_rebuild_reminder_visible(app));
@@ -33400,7 +33411,9 @@ int main(int argc, char **argv) {
     test_ignored_argument_text_is_shown_visibly();
     test_second_start_says_what_it_did_not_do();
     test_build_identity_matches_the_python_digest();
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
     test_build_identity_opens_sources_side_by_side();
+#endif
     test_git_snapshot_sees_a_second_change();
     test_package_build_lifecycle(self_executable);
     test_remove_tools_waits_for_package_build();
