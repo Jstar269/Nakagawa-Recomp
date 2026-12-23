@@ -25,6 +25,7 @@
 #endif
 
 #include "nk_adhoc_lan_host.h"
+#include "nk_achievements.h"
 #include "player_state.h"
 #include "nk_shared_helpers.h"
 #include "setup_staging.h"
@@ -15244,6 +15245,9 @@ static void test_saves_back_up_restore_and_add(void) {
     assert(nk_platform_mkdir_p(pick));
     removal_test_path(pick_file, sizeof(pick_file), pick, "PARAM.SFO", NULL, NULL);
     write_text_file(pick_file, "PSF added save");
+    const NkFileWriteTime made = {1600000000, 0u};
+    FILE *dated = nk_fopen_utf8(pick_file, "rb+");
+    assert(dated && nk_platform_set_file_write_time(dated, made) && fclose(dated) == 0);
     removal_test_path(pick_file, sizeof(pick_file), pick, "DATA.BIN", NULL, NULL);
     write_text_file(pick_file, "added bytes");
     assert(player_app_add_save(app, 0, pick, false, false, "20261104-100500", added, sizeof(added),
@@ -15257,6 +15261,13 @@ static void test_saves_back_up_restore_and_add(void) {
     assert(player_app_list_save_backups(app, 0, list, 8, &total) == 3u);
     assert(list[0].kind == PLAYER_SAVE_BACKUP_BEFORE_ADD);
     removal_test_path(savedata, sizeof(savedata), f.saves, "PSP", "SAVEDATA", NULL);
+    /* The added save keeps its date, which the game's list shows and sorts by (#5559). */
+    removal_test_path(pick_file, sizeof(pick_file), savedata, "SVB01883DATA00", "PARAM.SFO", NULL);
+    NkFileWriteTime added_time = {0};
+    dated = nk_platform_open_regular_file(pick_file);
+    assert(dated && nk_platform_file_write_time(dated, &added_time) && fclose(dated) == 0);
+    assert(added_time.seconds == made.seconds);
+    removal_test_path(pick_file, sizeof(pick_file), pick, "DATA.BIN", NULL, NULL);
     assert(saves_test_entries_named(savedata, ".") == 0u);
     /* A folder with no PARAM.SFO is not a save. */
     assert(remove(pick_file) == 0);
@@ -33163,6 +33174,8 @@ static void test_fonts_disc_action(const char *updater_iso) {
 }
 
 int main(int argc, char **argv) {
+    /* As the player does: a route test passes folders the PC's code page can't hold (#5618). */
+    (void)nk_platform_init_utf8_main(&argc, &argv);
     /* The build tools lookups see only what a test puts on PATH or names in MSYS_PATH, never
        a developer's MSYS2 install at the default folder (#4714). */
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
@@ -38798,11 +38811,56 @@ int main(int argc, char **argv) {
             assert(player_launch_achievements_block(&block_work) != NULL &&
                    strstr(player_launch_achievements_block(&block_work), "60 FPS") != NULL);
             assert(player_launch_achievements_block(NULL) == NULL);
+            block_work.game.enhancement_package_id[0] = '\0';
+
+            /* #5659: a title file that loads its game at address 0 (Hot Shots Tennis is the one
+               here) keeps the game's memory outside the PSP addresses the achievements read, so
+               no set is loaded for it. Failing before: nothing stopped it. A game at
+               0x08804000, one at another place in user memory and one with no title file are as
+               they were. */
+            {
+                static const struct { const char *disc_id; bool blocked; } layouts[] = {
+                    {"UCUS98701", true}, {"TEST00007", false}, {"TEST00006", false},
+                    {"ULUS99990", false}};
+                for (size_t i = 0u; i < sizeof(layouts) / sizeof(layouts[0]); i++) {
+                    NkTitleEntrySnapshot title;
+                    const bool known = nk_title_catalog_find_by_disc_id(layouts[i].disc_id, &title);
+                    assert(known == (i < 3u));
+                    if (known) {
+                        assert(title.entry.has_executable_base);
+                        assert((title.entry.executable_base < NK_ACH_PSP_MAP_GUEST_START) ==
+                               layouts[i].blocked);
+                        if (i == 1u) assert(title.entry.executable_base == 0x08804000u);
+                    }
+                    nk_title_catalog_snapshot_release(&title);
+                    snprintf(block_work.game.disc_id, sizeof(block_work.game.disc_id), "%s",
+                             layouts[i].disc_id);
+                    for (int cheats = 0; cheats < 2; cheats++) {
+                        block_work.settings.cheats = cheats != 0;
+                        const char *why = player_launch_achievements_block(&block_work);
+                        if (layouts[i].blocked)
+                            assert(why && strcmp(why, "Achievements don't work in this game yet.") == 0);
+                        else
+                            assert(cheats ? why && strstr(why, "Cheats are on") != NULL : why == NULL);
+                    }
+                    block_work.settings.cheats = false;
+                }
+            }
             test_achievement_badges_two_games_in_one_run();
             test_achievement_badge_cache();
 
             player_app_init(s_app2);
             assert(player_app_achievements_block(s_app2, -1) == NULL);
+            s_app2->game_count = 2;
+            memset(s_app2->games, 0, 2u * sizeof(s_app2->games[0]));
+            snprintf(s_app2->games[0].disc_id, sizeof(s_app2->games[0].disc_id), "UCUS98701");
+            snprintf(s_app2->games[1].disc_id, sizeof(s_app2->games[1].disc_id), "TEST00007");
+            assert(player_app_achievements_block(s_app2, 0) != NULL);
+            assert(player_app_achievements_block(s_app2, 1) == NULL);
+            assert(player_app_achievements_unsupported(s_app2, 0));
+            assert(!player_app_achievements_unsupported(s_app2, 1));
+            assert(!player_app_achievements_unsupported(s_app2, -1));
+            s_app2->game_count = 0;
             s_app2->cheats_session = true;
             assert(player_app_achievements_block(s_app2, -1) != NULL);
             s_app2->cheats_session = false;

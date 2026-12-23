@@ -308,6 +308,12 @@ folder. The `saves` folder holds:
 | `nakagawa-saves.json` | the layout record: whether the stick is in place, and what happened to each old folder |
 | `.nakagawa-migration/`, `.nakagawa-claims/`, `.nakagawa-stick.lock`, `.nakagawa-stick.owner` | Nakagawa's own bookkeeping: the first move's plan and progress, which saves each game made, and the lock below |
 
+**How much fits.** The shared stick holds 32 GB: saves, data installs, homebrew and anything else in the
+`Memory Stick` folder, for all games together. The free space of the drive it is on limits it too. When either
+runs out, a game that saves gets the PSP's "no free space" error and shows its own message. Delete what you no
+longer need from the folder, or free up space on the drive, then save again. A game sees at most 2 GB, because
+some games misread a larger stick as full, so the free space a game shows can be less than there really is.
+
 **One game at a time.** A game holds the stick while it runs. Starting another game, from this or
 another copy of Nakagawa that uses the same data folder, stops with `STICK_IN_USE` and names the game
 that is running when it can: close it, then start the other. While a game holds the stick, the Saves page does not
@@ -478,7 +484,7 @@ Showing files on the Saves page is not enough.
   `python tools/stage_install.py --uninstall --dest "<folder>"` (add `--dry-run` to see the list first). It removes
   managed entries such as `bin\`, `source\` and eligible shortcuts and desktop entries from the install
   record. Move files you added inside managed directories before uninstalling. In a regular `bin` directory
-  with a portable marker, the uninstaller keeps `data` and `portable.txt`. It also keeps entries with those
+  the uninstaller keeps `data` and `portable.txt`, each also without the other. It also keeps entries with those
   names in a regular `bin.old` directory left by an interrupted update. On Windows the names are matched
   without regard to letter case. On Linux the names must match exactly. The install marker stays when any
   portable entries are kept.
@@ -495,6 +501,9 @@ can clear the shared library cache at `<data root>/cache/shared-libraries/`.
 | `saves/` | the shared `Memory Stick`, the older per-game folders, `Kept copies` and the layout record ([what each is](#your-saves-the-shared-memory-stick)) | **Remove from library** keeps a game's saves unless you tick them; then it backs them up first and deletes only the game's own saves on the shared stick. Otherwise delete the folder by hand |
 | `config/` | `settings.json` | **Factory reset**, or delete the folder |
 | `logs/` | the player's, the games' and the builds' logs, in one folder | **Settings** opens it; delete what you like |
+
+A build that was stopped can also leave a small folder `nakagawa-build-…` in `C:\ProgramData`, if the user folder
+has a name such as `Łukasz` or `O'Brien`. It holds only links to folders, and the next such build removes it.
 
 Before play, Nakagawa backs up the saves shown on the game's **Saves** page if they changed
 since the last automatic backup. On the shared Memory Stick these are only this game's saves,
@@ -1640,6 +1649,12 @@ character Make cannot take, the route uses its 8.3 short form on Windows, and st
 `PACKAGE_UNSUPPORTED_PATH` naming the data root when no short form exists (a volume with 8.3 names
 turned off, or any other platform). `NK_BUILD_ROOT` does not help there; move the data root to a
 location without such characters.
+On Windows, a folder with a letter outside plain ASCII, or with an apostrophe, a bracket or another character Make
+or cmd.exe takes for something else, gets a plain name for the build: `José`, `O'Brien` or `Łukasz`, for example
+([#5618](https://github.com/Jstar269/Nakagawa-Recomp/issues/5618)). That is its 8.3 short name where it is plain,
+otherwise a junction in a new private folder `nakagawa-build-<process>-<random>` in `C:\ProgramData`, which goes at
+the end of the build. This covers the build tools, the source, the temporary folder and the output. If no other
+name can be made, the route stops with `PACKAGE_UNSUPPORTED_PATH` and names the folder.
 
 `assets/titles/hst-ucus98701.json` is the HST title manifest, part of the repository since 2026-10-27: it carries HST's guest-address runtime bindings, and a `GAME_NAME=hst` build refuses to compile without it rather than silently producing a runtime with every title binding disabled. See [`assets/titles/README.md`](../assets/titles/README.md).
 

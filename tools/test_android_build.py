@@ -589,19 +589,27 @@ class AndroidRuntimeInventoryTests(unittest.TestCase):
 _SAVE_TREE_PROBE = r"""
     static final class Document {
         static final int COLUMN_DOCUMENT_ID = 0, COLUMN_DISPLAY_NAME = 1, COLUMN_MIME_TYPE = 2,
-                         COLUMN_SIZE = 3, COLUMN_FLAGS = 4, FLAG_PARTIAL = 8192;
+                         COLUMN_SIZE = 3, COLUMN_FLAGS = 4, COLUMN_LAST_MODIFIED = 5,
+                         FLAG_PARTIAL = 8192;
         static final String MIME_TYPE_DIR = "folder";
     }
 
     static final class Cursor {
         int flags;
         long size;
+        long modified;
         int getColumnIndexOrThrow(int index) { return index; }
         int getColumnIndex(int index) { return index; }
         String getString(int index) { return new String[]{"opaque", "file.bin", "data"}[index]; }
-        boolean isNull(int index) { return index == Document.COLUMN_SIZE && size == -1; }
+        boolean isNull(int index) {
+            return index == Document.COLUMN_SIZE ? size == -1
+                    : index == Document.COLUMN_LAST_MODIFIED && modified == 0;
+        }
         int getInt(int index) { assert index == Document.COLUMN_FLAGS; return flags; }
-        long getLong(int index) { assert index == Document.COLUMN_SIZE; return size; }
+        long getLong(int index) {
+            assert index == Document.COLUMN_SIZE || index == Document.COLUMN_LAST_MODIFIED;
+            return index == Document.COLUMN_SIZE ? size : modified;
+        }
     }
 
     static final class Provider implements SaveTree.Source {
@@ -612,22 +620,22 @@ _SAVE_TREE_PROBE = r"""
         Provider(String mode, SaveTree owner) { this.mode = mode; this.owner = owner; }
         public SaveTree.Entry root() {
             return new SaveTree.Entry("opaque:root/42", mode.equals("root") ? "wrong name" : "TEST00005_SAVE",
-                                      true, -1);
+                                      true, -1, 0);
         }
         public void children(String id, SaveTree.Visitor visitor) throws IOException {
             if (id.equals("opaque:root/42")) {
-                if (!mode.equals("missing")) visitor.visit(new SaveTree.Entry("a", "PARAM.SFO", false, 2));
-                visitor.visit(new SaveTree.Entry("b", "empty.bin", false, 0));
-                visitor.visit(new SaveTree.Entry("c", "nested", true, -1));
+                if (!mode.equals("missing")) visitor.visit(new SaveTree.Entry("a", "PARAM.SFO", false, 2, 1600000000000L));
+                visitor.visit(new SaveTree.Entry("b", "empty.bin", false, 0, 0));
+                visitor.visit(new SaveTree.Entry("c", "nested", true, -1, 0));
                 if (mode.equals("listing")) throw new IOException("incomplete listing");
-                if (mode.equals("duplicate")) visitor.visit(new SaveTree.Entry("e", "empty.bin", false, 0));
-                if (mode.equals("invalid")) visitor.visit(new SaveTree.Entry("f", "../other", false, 0));
-                if (mode.equals("cycle")) visitor.visit(new SaveTree.Entry(id, "again", true, -1));
+                if (mode.equals("duplicate")) visitor.visit(new SaveTree.Entry("e", "empty.bin", false, 0, 0));
+                if (mode.equals("invalid")) visitor.visit(new SaveTree.Entry("f", "../other", false, 0, 0));
+                if (mode.equals("cycle")) visitor.visit(new SaveTree.Entry(id, "again", true, -1, 0));
             } else {
                 assert id.equals("c");
                 long size = mode.equals("short") || mode.equals("conflict") ? 4
                         : mode.equals("long") ? 2 : mode.equals("changed") ? 3 : -1;
-                visitor.visit(new SaveTree.Entry("opaque:123/456", "file.bin", false, size));
+                visitor.visit(new SaveTree.Entry("opaque:123/456", "file.bin", false, size, 0));
             }
         }
         public SaveTree.OpenFile open(String id) throws IOException {
@@ -686,6 +694,7 @@ _SAVE_TREE_PROBE = r"""
                 assert new File(save, "empty.bin").isFile() && new File(save, "empty.bin").length() == 0;
                 assert java.util.Arrays.equals(Files.readAllBytes(new File(save, "PARAM.SFO").toPath()),
                                                new byte[]{1, 2});
+                assert new File(save, "PARAM.SFO").lastModified() == 1600000000000L; // its date (#5559)
                 assert java.util.Arrays.equals(Files.readAllBytes(new File(save, "nested/file.bin").toPath()),
                                                new byte[]{3, 4, 5});
                 assert tree.poll().equals(save.getAbsolutePath());

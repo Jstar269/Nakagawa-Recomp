@@ -1511,15 +1511,18 @@ static int unit_compare_times(NkFileWriteTime a, NkFileWriteTime b) {
     return 0;
 }
 
-/* Hash the bytes actually read, also writing them when we're building an unpublished copy. */
+/* Hash the bytes actually read, also writing them when we're building an unpublished copy. The
+   copy keeps the source's write time: a game shows it as the save's date and opens its list on
+   the newest one (#5559). Where the file system takes no such time, only the date is lost. */
 static bool unit_file_digest(const char *path, const char *copy, uint8_t digest[32],
                              UnitWriteTime *latest) {
     FILE *source = nk_platform_open_regular_file(path);
     if (!source) return false;
     FILE *target = copy ? nk_fopen_utf8(copy, "wb") : NULL;
     bool ok = !copy || target;
-    NkFileWriteTime modified;
-    if (ok && latest) ok = nk_platform_file_write_time(source, &modified);
+    NkFileWriteTime modified = {0};
+    const bool timed = ok && (latest || target) && nk_platform_file_write_time(source, &modified);
+    if (latest) ok = ok && timed;
     NkSha256 hash;
     nk_sha256_init(&hash);
     unsigned char buffer[8192];
@@ -1538,6 +1541,7 @@ static bool unit_file_digest(const char *path, const char *copy, uint8_t digest[
     }
     ok = fclose(source) == 0 && ok;
     if (target) {
+        if (ok && timed) (void)nk_platform_set_file_write_time(target, modified);
         ok = nk_platform_sync_file(target) && ok;
         ok = fclose(target) == 0 && ok;
     }

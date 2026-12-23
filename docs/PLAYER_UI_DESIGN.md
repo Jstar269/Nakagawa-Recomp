@@ -1132,6 +1132,13 @@ on MOUSE AIM. The settings are the keyboard and mouse's: RESET TO DEFAULTS with 
 100%, and with CONTROLLER shown leaves it as set. Every row shows whole in every launcher window at every text size
 (`test_controller_mouse_aim`).
 
+A controller's buttons can be tried on this page without leaving it: LB, RB, Start and a short B only show under Live
+input. B held for a second goes back to Settings, and the prompt bar says `Hold to go back` beside the pad's own B
+glyph. The hold ends when the window loses the focus. Esc and the mouse act at once. While a control waits for its
+button, B is that button and the prompt bar says `Change`; where a key is waited for, any press on the controller ends
+the wait and the bar says `Cancel`. In the calibration B cancels, and in the mouse aiming settings it goes back to the
+keys.
+
 A host input is named by the label the pad shown prints on it, the pause menu's word for that button (#4987):
 `Cross`, `L1` and `L2` on a PlayStation-type pad, `A`, `LB` and `LT` on an Xbox-type one, `B`, `L` and `ZL` on a
 Switch-type one. A pad of no known family gets the label with its other common name in brackets (`A (Cross)`,
@@ -1146,7 +1153,7 @@ one input fit their button whole: at most 20 characters (`INPUT_SETTINGS_BINDING
 Under the cards RESET TO DEFAULTS (the device shown only) and, with a game selected, USE THIS GAME'S OWN MAPPING or
 USE THE GLOBAL MAPPING; BACK sits at the right end, under the stick card. There is no save step: every change is
 written to the input profile as it is made, and a write that fails says so in the status line. The page opens on the
-first binding.
+first binding, with the selected game's own mapping if it has one and the global one otherwise (#5587).
 
 Every row shows its whole name, and its whole binding when that has at most 20 characters, in every launcher window at
 every text size (`test_controller_rows_read_whole`, #5354). Each default binding and each single input is within that;
