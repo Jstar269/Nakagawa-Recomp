@@ -1368,8 +1368,8 @@ int sr_stream_size_u32(FILE *stream, uint32_t *size_out);
 int sr_ensure_directory_utf8(const char *path);
 #ifdef _WIN32
 FILE *ms0_fopen_existence_utf8(const char *host_path, const wchar_t *mode, Ms0OpenExistence existence);
-#endif
 FILE *ms0_fopen_utf8(const char *host_path, const wchar_t *mode);
+#endif
 #ifndef _WIN32
 int sr_wide_stricmp(const wchar_t *left, const wchar_t *right);
 #endif

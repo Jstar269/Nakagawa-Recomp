@@ -20295,6 +20295,132 @@ static long hle_test_host_file_size(const char *path) {
     return size;
 }
 
+/* #5629: an open that may create a file makes only a missing one. Another program can hold the
+ * file at the first try and let go before the next step (Windows), or make the file in between
+ * (every host); the file then keeps its bytes. The seam runs at exactly that moment.
+ *
+ * MUTANT: the second try creates by mode (w+b) instead of MS0_OPEN_NEW -- the held file, or the
+ *   one made in between, is emptied.
+ * MUTANT: the legacy import creates its destination by mode -- the stick's own file is replaced. */
+extern void sr_hle_test_set_open_miss_hook(void (*hook)(void));
+static char s_open_miss_path[512];
+static int s_open_miss_runs;
+static const char k_open_miss_bytes[] = "bytes the game wrote before";
+#ifdef _WIN32
+static HANDLE s_open_miss_holder = INVALID_HANDLE_VALUE;
+static void open_miss_release(void) {
+    s_open_miss_runs++;
+    CloseHandle(s_open_miss_holder);
+    s_open_miss_holder = INVALID_HANDLE_VALUE;
+}
+#endif
+static int open_miss_write(void) {
+    FILE *f = fopen(s_open_miss_path, "wb");
+    if (!f) return 0;
+    int ok = fwrite(k_open_miss_bytes, 1, sizeof(k_open_miss_bytes), f) == sizeof(k_open_miss_bytes);
+    return fclose(f) == 0 && ok;
+}
+static void open_miss_make(void) {
+    s_open_miss_runs++;
+    (void)open_miss_write();
+}
+static int open_miss_kept(void) {
+    char got[sizeof(k_open_miss_bytes) + 1u];
+    FILE *f = fopen(s_open_miss_path, "rb");
+    if (!f) return 0;
+    size_t n = fread(got, 1, sizeof(got), f);
+    fclose(f);
+    return n == sizeof(k_open_miss_bytes) && memcmp(got, k_open_miss_bytes, n) == 0;
+}
+static uint32_t open_miss_open(uint32_t flags) {
+    CpuState cpu;
+    fd_set_path(&cpu, 0x09010000u, "ms0:/HELD.BIN");
+    cpu.r[5] = flags;
+    const uint32_t fd = sr_hle_test_io_open(&cpu);
+    if (fd < 64u) {
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = fd;
+        (void)sr_hle_test_io_close(&cpu);
+    }
+    return fd;
+}
+static void test_io_open_never_empties_a_file_that_is_there(void) {
+    static const char dir[] = HLE_BUILD_ROOT "/hle_open_held_memstick";
+    static const char flat_dir[] = HLE_BUILD_ROOT "/hle_open_held_flat";
+    static const char flat[] = HLE_BUILD_ROOT "/hle_open_held_flat/ms0__HELD.BIN";
+    static const struct { uint32_t flags; const char *name; } k_open[] = {
+        { 0x0202u, "PSP_O_WRONLY | PSP_O_CREAT" }, { 0x0203u, "PSP_O_RDWR | PSP_O_CREAT" },
+        { 0x0302u, "PSP_O_WRONLY | PSP_O_CREAT | PSP_O_APPEND" },
+    };
+    char what[200];
+    reset_fixture();
+    nk_platform_remove_tree(dir, NULL);
+    nk_platform_mkdir_p(dir);
+    expect(hle_test_setenv("SR_MEMSTICK", dir), "the held-file test selects its own Memory Stick folder");
+    sr_hle_init();
+    fd_host_path(s_open_miss_path, sizeof s_open_miss_path, "ms0:/HELD.BIN");
+
+    for (size_t i = 0; i < sizeof(k_open) / sizeof(k_open[0]); i++) {
+        const uint32_t flags = k_open[i].flags;
+#ifdef _WIN32
+        for (int released = 0; released < 2; released++) {
+            expect(open_miss_write(), "the held-file test writes the game's file");
+            s_open_miss_holder = CreateFileA(s_open_miss_path, GENERIC_READ, 0, NULL, OPEN_EXISTING,
+                                             FILE_ATTRIBUTE_NORMAL, NULL);
+            expect(s_open_miss_holder != INVALID_HANDLE_VALUE, "another program holds the file");
+            s_open_miss_runs = 0;
+            sr_hle_test_set_open_miss_hook(released ? open_miss_release : NULL);
+            const uint32_t fd = open_miss_open(flags);
+            sr_hle_test_set_open_miss_hook(NULL);
+            if (s_open_miss_holder != INVALID_HANDLE_VALUE) open_miss_release();
+            snprintf(what, sizeof what, "%s on a file held %s", k_open[i].name,
+                     released ? "only at the first try opens it" : "all the time fails");
+            expect(released ? fd < 64u && s_open_miss_runs == 1 : fd >= 64u, what);
+            snprintf(what, sizeof what, "%s on a file held %s: it keeps its bytes", k_open[i].name,
+                     released ? "only at the first try" : "all the time");
+            expect(open_miss_kept(), what);
+        }
+#endif
+        /* An append open makes the file at its first try, so only the others can miss. */
+        remove(s_open_miss_path);
+        if (!(flags & 0x0100u)) {
+            s_open_miss_runs = 0;
+            sr_hle_test_set_open_miss_hook(open_miss_make);
+            const uint32_t fd = open_miss_open(flags);
+            sr_hle_test_set_open_miss_hook(NULL);
+            snprintf(what, sizeof what, "%s opens a file another program made meanwhile, with its bytes",
+                     k_open[i].name);
+            expect(fd < 64u && s_open_miss_runs == 1 && open_miss_kept(), what);
+            remove(s_open_miss_path);
+        }
+        expect(open_miss_open(flags) < 64u && hle_test_host_file_size(s_open_miss_path) == 0L,
+               "a missing file is still made, empty");
+        remove(s_open_miss_path);
+    }
+
+    /* The import of an old flat file runs when a read finds nothing. A file that is there by then
+     * stays as it is. */
+    nk_platform_mkdir_p(flat_dir);
+    expect(hle_test_setenv("SR_FSDIR", flat_dir), "the held-file test selects its own flat folder");
+    FILE *old = fopen(flat, "wb");
+    expect(old != NULL, "an old flat file of the same name exists");
+    if (old) { fputs("old", old); fclose(old); }
+    const uint32_t imports = sr_hle_test_ms0_legacy_import_count();
+    s_open_miss_runs = 0;
+    sr_hle_test_set_open_miss_hook(open_miss_make);
+    (void)open_miss_open(1u /* PSP_O_RDONLY */);
+    sr_hle_test_set_open_miss_hook(NULL);
+    expect(s_open_miss_runs == 1 && open_miss_kept() &&
+               sr_hle_test_ms0_legacy_import_count() == imports,
+           "the import of an old flat file does not replace a file on the stick");
+
+    hle_test_setenv("SR_FSDIR", NULL);
+    hle_test_setenv("SR_MEMSTICK", NULL);
+    nk_platform_remove_tree(flat_dir, NULL);
+    nk_platform_remove_tree(dir, NULL);
+    reset_fixture();
+}
+
 /* #3745: the card is the limit. With a card of two clusters (the test seam; the real card has
  * 65536), sceIoWrite can use exactly the free space the capacity devctl reports; a write that
  * would need one more cluster answers 0x8001001C (the PSP's no-space errno) and writes no host
@@ -84398,6 +84524,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_memstick_capacity_is_fixed_under_the_deterministic_clock();
     test_memstick_card_limits_writes();
     test_memstick_card_admission_edges();
+    test_io_open_never_empties_a_file_that_is_there();
     test_savedata_getsize_free_space();
     test_savedata_list_selection();
     test_savedata_list_in_window();
