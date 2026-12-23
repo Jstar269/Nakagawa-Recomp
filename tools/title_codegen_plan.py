@@ -58,10 +58,7 @@ if _TOOLS_DIRECTORY not in sys.path:
     sys.path.insert(0, _TOOLS_DIRECTORY)
 
 if TYPE_CHECKING:
-    from .nk_core import plain_names
     from .nk_core.package_cache import PackageCacheKey
-else:
-    from nk_core import plain_names
 
 import title_manifest
 
@@ -1212,8 +1209,9 @@ _MAKE_UNSAFE_PATH_CHARS = "$%#&|<>^',"
 
 
 def _make_unsafe(rendered: str) -> bool:
-    return any(char.isspace() or char in _MAKE_UNSAFE_PATH_CHARS for char in rendered) or \
-        plain_names.needs_plain_name(rendered)
+    if any(char.isspace() or char in _MAKE_UNSAFE_PATH_CHARS for char in rendered):
+        return True
+    return _needs_plain_name(rendered)
 
 
 def _require_make_safe(path: Path, label: str) -> Path:
@@ -1258,7 +1256,7 @@ def _make_safe_directory(path: Path, label: str) -> Path:
     if not _make_unsafe(resolved.as_posix()):
         return resolved
     short = _windows_short_path(resolved)
-    if plain_names.needs_plain_name(resolved.as_posix()):
+    if _needs_plain_name(resolved.as_posix()):
         short = _plain_name(resolved)
     if short is not None and not _make_unsafe(short.as_posix()):
         # Not resolved again: that would expand the alias back to the spaced name.
@@ -1276,22 +1274,38 @@ def _make_safe_directory(path: Path, label: str) -> Path:
     )
 
 
+def _needs_plain_name(rendered: str) -> bool:
+    from nk_core import plain_names  # lazy, as on the rest of the package route
+
+    needed: bool = plain_names.needs_plain_name(rendered)
+    return needed
+
+
 def _plain_name(path: Path) -> Path:
+    from nk_core import plain_names  # lazy, as on the rest of the package route
+
     try:
-        return plain_names.NAMES.name(path)
+        named: Path = plain_names.NAMES.name(path)
+        return named
     except plain_names.PlainNameError as exc:
         raise PackageRouteError("PACKAGE_UNSUPPORTED_PATH", str(exc)) from exc
 
 
 def _plain_program(command: str) -> str:
+    from nk_core import plain_names  # lazy, as on the rest of the package route
+
     try:
-        return plain_names.program(command)
+        named: str = plain_names.program(command)
+        return named
     except plain_names.PlainNameError as exc:
         raise PackageRouteError("PACKAGE_UNSUPPORTED_PATH", str(exc)) from exc
 
 
 def _windows_short_path(path: Path) -> Path | None:
-    return plain_names.windows_short_path(path)
+    from nk_core import plain_names  # lazy, as on the rest of the package route
+
+    short: Path | None = plain_names.windows_short_path(path)
+    return short
 
 
 def _resolve_make_safe_build_root(intended_output_dir: Path) -> Path:
@@ -1317,7 +1331,7 @@ def _resolve_make_safe_build_root(intended_output_dir: Path) -> Path:
     if not parent.exists():
         parent.mkdir(parents=True, exist_ok=True)
     short_parent = _windows_short_path(parent)
-    if plain_names.needs_plain_name(parent.as_posix()):
+    if _needs_plain_name(parent.as_posix()):
         short_parent = _plain_name(parent)
     if short_parent is not None:
         # Do NOT resolve(): on Windows that expands 8.3 aliases back to the long,
@@ -2419,6 +2433,8 @@ def build_package(
             "PACKAGE_REUSE_INVALID",
             "a generated-code stage and a reusable package are alternative AOT sources",
         )
+    from nk_core import plain_names  # lazy, as on the rest of the package route
+
     try:
         plain_names.use_for_tools()
     except plain_names.PlainNameError as exc:

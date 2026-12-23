@@ -1996,8 +1996,10 @@ class PlainNamesTests(unittest.TestCase):
     def test_make_and_the_compiler_run_below_such_a_folder(self) -> None:
         """An installation is below the user folder, its tools and source included."""
         make, compiler = shutil.which("mingw32-make"), shutil.which("gcc")
-        if sys.platform != "win32" or make is None or compiler is None:
-            self.skipTest("TOOLCHAIN_MISSING: mingw32-make and gcc are needed")
+        if compiler is None:
+            self.skipTest("TOOLCHAIN_MISSING: gcc is needed")
+        if make is None:
+            self.skipTest("SKIP: mingw32-make is needed")
 
         for folder in self.folders:
             with self.subTest(folder=folder):
