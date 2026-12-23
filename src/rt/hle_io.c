@@ -2925,16 +2925,14 @@ uint32_t sr_hle_test_io_rename(CpuState *s) { return h_IoRename(s); }
 uint32_t sr_hle_test_io_mkdir(CpuState *s) { return h_IoMkdir(s); }
 uint32_t sr_hle_test_io_remove(CpuState *s) { return h_IoRemove(s); }
 /* #3428: the backend supplies an empty view to exercise the zero-divisor
- * guard. Detach this borrowed view before closing the descriptor. */
-int sr_hle_test_io_pgd_view(uint32_t guest_fd, int attach, uint32_t size, uint32_t off) {
+ * guard. The descriptor owns it, as it owns a real one: closing it frees the view (#4939). */
+int sr_hle_test_io_pgd_view(uint32_t guest_fd, uint32_t size, uint32_t off) {
     uint32_t fd = hle_io_guest_fd(guest_fd);
     if (!hle_fd_is_file(fd)) return 0;
     Fd *f = &s_fds[fd];
-    if (!attach) {
-        f->pgd = NULL;
-        return 1;
-    }
+    if (f->pgd) return 0;
     f->pgd = sr_pgd_test_zero_view();
+    if (!f->pgd) return 0;
     f->size = size;
     f->off = off;
     return 1;

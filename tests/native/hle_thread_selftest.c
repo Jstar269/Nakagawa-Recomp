@@ -4694,7 +4694,7 @@ static void test_data_guest_key_keeps_sjis_pairs(void) {
  * the span check ends at that error; a wrapped clamp or a missing span check shows up as
  * 0x80010016 or a division fault instead. No guest byte changes on any of these refusals. */
 static void test_io_pgd_read_checks(void) {
-    extern int sr_hle_test_io_pgd_view(uint32_t guest_fd, int attach, uint32_t size, uint32_t off);
+    extern int sr_hle_test_io_pgd_view(uint32_t guest_fd, uint32_t size, uint32_t off);
     enum { PATH_ADDR = 0x09018000u, BUF_ADDR = 0x09018800u, PGD_SIZE = UINT32_MAX, PGD_OFF = UINT32_MAX - 0xf0u };
     static const char guest[] = "ms0:/NKPGD/VIEW.BIN";
     char host[256];
@@ -4708,7 +4708,7 @@ static void test_io_pgd_read_checks(void) {
     uint32_t fd = sr_hle_test_io_open(&cpu);
     expect(fd >= 3u && fd < 64u, "PGD read checks: the fixture file opens");
     if (fd >= 64u) return;
-    int attached = sr_hle_test_io_pgd_view(fd, 1, PGD_SIZE, PGD_OFF);
+    int attached = sr_hle_test_io_pgd_view(fd, PGD_SIZE, PGD_OFF);
     expect(attached == 1, "PGD read checks: the backend takes a zero-size test view");
     if (attached == 1) {
         for (uint32_t i = 0; i < PGD_SIZE - PGD_OFF; i++) MEM_W8(BUF_ADDR + i, 0xA5u);
@@ -4734,11 +4734,11 @@ static void test_io_pgd_read_checks(void) {
         int untouched = 1;
         for (uint32_t i = 0; untouched && i < PGD_SIZE - PGD_OFF; i++) untouched = MEM_R8(BUF_ADDR + i) == 0xA5u;
         expect(untouched, "PGD read checks: no refused read wrote guest memory");
-        (void)sr_hle_test_io_pgd_view(fd, 0, 0u, 0u);
     }
+    /* The close frees the view the descriptor still holds (#4939). */
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = fd;
-    (void)sr_hle_test_io_close(&cpu);
+    expect(sr_hle_test_io_close(&cpu) == 0u, "PGD read checks: the descriptor closes with its view attached");
     nk_remove_utf8(host);
 }
 
@@ -6149,16 +6149,25 @@ static uint32_t pgd_setup_call(uint32_t fd, uint32_t addr, uint32_t length) {
     return sr_syscall(&cpu, NID_IO_IOCTL_DISC0);
 }
 
-static void pgd_refusal(uint32_t fd, uint32_t error, const char *cause) {
+/* Setup calls, each with its own key address and length, that all return error for one cause: the
+ * cause's line is printed once for all of them, and no other named line is. */
+typedef struct { uint32_t addr, length; } PgdKeyInput;
+static void pgd_refusal_inputs(uint32_t fd, const PgdKeyInput *inputs, unsigned count,
+                               uint32_t error, const char *cause) {
     FILE *capture = NULL;
-    int saved = -1;
+    int saved = -1, refused = 1;
     char output[2048] = "";
     int capturing = hle_data_stderr_capture_begin(&capture, &saved);
-    uint32_t first = pgd_setup_call(fd, MS_CELL_IOCTL_IN, 16);
-    uint32_t second = pgd_setup_call(fd, MS_CELL_IOCTL_IN, 16);
+    for (unsigned i = 0; i < count; i++)
+        if (pgd_setup_call(fd, inputs[i].addr, inputs[i].length) != error) refused = 0;
     if (capturing) hle_data_stderr_capture_end(capture, saved, output, sizeof(output));
-    const char *line = strstr(output, cause);
-    expect(first == error && second == error && line && !strstr(line + 1, cause), cause);
+    expect(refused && count_occurrences(output, cause) == 1 &&
+           count_occurrences(output, "SEMANTIC_BOUNDARY: ") == 1, cause);
+}
+
+static void pgd_refusal(uint32_t fd, uint32_t error, const char *cause) {
+    static const PgdKeyInput twice[] = {{MS_CELL_IOCTL_IN, 16}, {MS_CELL_IOCTL_IN, 16}};
+    pgd_refusal_inputs(fd, twice, 2, error, cause);
 }
 
 static uint32_t pgd_open_fixture(void) {
@@ -6178,10 +6187,6 @@ static void test_io_ioctl_pgd(void) {
     for (unsigned i = 0; i < sizeof(key); i++) key[i] = (uint8_t)(5 * i + 1);
     fd_guest_copy(MS_CELL_IOCTL_IN, key, sizeof(key));
     expect(ms_cell_seek64(fd, 8, 0, &high) == 8, "PGD seek before setup");
-    if (!sr_pgd_keys_available()) {
-        pgd_refusal(fd, invalid, "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE");
-        expect(ms_cell_seek64(fd, 0, 1, &high) == 8, "PGD excluded keeps position");
-    }
     expect(sr_pgd_selftest(), "PGD backend cipher selftest");
     NkKeystore *ks = nk_keystore_create();
     NkPspCtx ctx;
@@ -6193,9 +6198,15 @@ static void test_io_ioctl_pgd(void) {
     int made = pgd_fixture_make(&ctx, 1, 32, key);
     expect(made, "PGD type 1 fixture signs both header MACs");
     if (!made) goto finish;
-    expect(pgd_setup_call(fd, MS_CELL_IOCTL_IN, 15) == invalid &&
-           pgd_setup_call(fd, MS_CELL_IOCTL_IN, 17) == invalid &&
-           pgd_setup_call(fd, SR_GUEST_RAM_END - 8u, 16) == invalid, "PGD requires exactly 16 readable bytes");
+    /* The file and its key are good here, so only the forced state can refuse them (#5046). */
+    sr_pgd_test_no_keys(1);
+    pgd_refusal(fd, invalid, "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: ");
+    sr_pgd_test_no_keys(0);
+    expect(ms_cell_seek64(fd, 0, 1, &high) == 8, "PGD without keys keeps position");
+    /* The key is exactly 16 readable bytes. */
+    static const PgdKeyInput bad_keys[] = {
+        {MS_CELL_IOCTL_IN, 15}, {MS_CELL_IOCTL_IN, 17}, {SR_GUEST_RAM_END - 8u, 16}, {0, 16}};
+    pgd_refusal_inputs(fd, bad_keys, 4, invalid, "SEMANTIC_BOUNDARY: PGD_KEY_INVALID: ");
     s_pgd_fixture[0] = 1;
     pgd_refusal(fd, invalid, "SEMANTIC_BOUNDARY: PGD_HEADER_INVALID");
     s_pgd_fixture[0] = 0;
