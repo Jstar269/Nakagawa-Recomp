@@ -7537,6 +7537,7 @@ class CodeqlJavaLegTests(unittest.TestCase):
     """
 
     STEP = "Keep only Java sources and Android manifests for the Java analysis"
+    JDK_STEP = "Set up the JDK for the Java analysis"
     #: What the default-branch checkout tracks in this sample.
     CHECKOUT = (
         ".github/workflows/codeql.yml",
@@ -7623,13 +7624,32 @@ class CodeqlJavaLegTests(unittest.TestCase):
         text = "\n".join(self.analyze)
         legs = re.findall(r"(?m)^          - language: (\S+)$", text)
         self.assertEqual(legs, ["actions", "c-cpp", "java-kotlin", "python"])
-        # One init for every leg: the Java leg has no build mode, action or query set of its own.
+        # One init for every leg: the Java leg has no build mode or query set of its own.
         self.assertEqual(text.count("uses: github/codeql-action/init@"), 1)
         self.assertEqual(text.count("build-mode:"), 1)
         self.assertIn("          build-mode: none", text)
-        for word in ("gradle", "gradlew", "mvn", "setup-java", "autobuild"):
+        for word in ("gradle", "gradlew", "mvn", "autobuild"):
             with self.subTest(word=word):
                 self.assertIsNone(re.search(rf"(?m)^\s*(run|uses):.*\b{word}\b", text))
+
+    def test_the_java_leg_alone_has_a_jdk_of_the_apps_version(self) -> None:
+        """#5826: without a JDK on the machine CodeQL reads the sources with a cut-down one of
+        another version. The extractor takes the java on the PATH, not JAVA_HOME_17_X64."""
+        text = "\n".join(self.analyze)
+        self.assertEqual(text.count("uses: actions/setup-java@"), 1)
+        found = _ci_step(self.analyze, self.JDK_STEP)
+        assert found is not None, "the Java leg must set up a JDK"
+        step = "\n".join(line for line in found if not line.lstrip().startswith("#"))
+        self.assertIn("        if: ${{ matrix.language == 'java-kotlin' }}", step)
+        self.assertIn("        uses: actions/setup-java@", step)
+        gradle = (ROOT / "android" / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        compiled = re.findall(r"(?m)^\s*(?:source|target)Compatibility = JavaVersion\.VERSION_(\d+)$", gradle)
+        self.assertEqual(len(compiled), 2, "the app's source and target Java versions")
+        # The inputs are exactly these: set-default: false would leave the PATH without the
+        # JDK, and cache: would restore a build tool's files into the job.
+        inputs = dict(re.findall(r"(?m)^          ([a-z-]+): (.+)$", step))
+        for version in compiled:
+            self.assertEqual(inputs, {"distribution": "temurin", "java-version": f'"{version}"'})
 
     def test_the_reduction_runs_only_on_the_java_leg_and_before_codeql_starts(self) -> None:
         step = "\n".join(self._step())
@@ -7638,7 +7658,7 @@ class CodeqlJavaLegTests(unittest.TestCase):
         self.assertEqual(
             names[: names.index("Initialize CodeQL") + 1],
             ["Check out trusted default branch", "Download materialized source data", CodeqlOneCopyTests.STEP,
-             self.STEP, "Initialize CodeQL"],
+             self.JDK_STEP, self.STEP, "Initialize CodeQL"],
         )
 
     def test_only_the_candidates_java_sources_and_android_manifests_are_left(self) -> None:

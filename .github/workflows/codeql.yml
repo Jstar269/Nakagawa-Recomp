@@ -415,6 +415,26 @@ jobs:
           print("the working directory holds the checkout's .git and the candidate's copy only")
           PY
 
+      # Without a JDK on the machine the Java extractor falls back to a small one in the CodeQL
+      # bundle, which lacks some modules and isn't the app's version. The self-hosted runners
+      # have none, and the hosted image's default is its own choice (#5826). The version is the
+      # one android/app/build.gradle.kts compiles for; a test keeps the two equal. The
+      # extractor takes the java on the PATH and ignores a lone JAVA_HOME_17_X64, so
+      # set-default stays on. This installs a JDK and no build tool, and it runs before the
+      # step below, which fails if anything but the candidate's copy is in the working directory.
+      #
+      # A "failed to fetch a jar" note about org.robolectric:android-all-instrumented has
+      # another cause and can stay. With no build definition, CodeQL guesses libraries from the
+      # imported package names, and that 162 MB jar is one of several it tries for android.*.
+      # The Android classes come from other jars, with it or without it (docs/CI.md, "The Java
+      # analysis").
+      - name: Set up the JDK for the Java analysis
+        if: ${{ matrix.language == 'java-kotlin' }}
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
       # With build-mode none the Java extractor still runs Gradle or Maven on every build
       # definition it finds, to ask for the dependencies, and a build definition is code. It
       # also scans the whole working directory, not only the source root: beside the copy it
