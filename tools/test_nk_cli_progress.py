@@ -1033,6 +1033,38 @@ class NkCliProgressTests(unittest.TestCase):
         self.assertIn("starts with ~", message)
         self.assertIn("full path", message)
 
+    def test_a_recorded_tilde_path_without_a_home_folder_does_not_hide_the_named_image(self) -> None:
+        """#4841: a recorded path that cannot be expanded names no image, so --iso-path still
+        finds the other record with the same disc ID."""
+        no_home = {name: "" for name in ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH")}
+        with tempfile.TemporaryDirectory(prefix="nk_cli_iso_path_test_") as tmpdir:
+            user_root = Path(tmpdir)
+            valid = user_root / "valid.iso"
+            (user_root / "library.json").write_text(json.dumps({
+                "schema_version": 1,
+                "games": [{"disc_id": "TEST70001", "title_id": "experimental-test70001",
+                           "iso_path": path} for path in ("~unexpandable.iso", str(valid))],
+            }), encoding="utf-8")
+            with patch.dict(os.environ, no_home):
+                for name in no_home:
+                    os.environ.pop(name)
+                entry = nk_cli._load_library_entry(user_root, "TEST70001", valid)
+        self.assertEqual(entry["iso_path"], str(valid))
+
+    def test_a_disc_the_library_lacks_says_to_add_the_named_image(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk_cli_iso_path_test_") as tmpdir:
+            user_root = Path(tmpdir)
+            (user_root / "library.json").write_text('{"schema_version": 1, "games": []}', encoding="utf-8")
+            for iso_path, message in (
+                (None, "Library entry TEST70001 was not found."),
+                (Path("new.iso"), "Library entry TEST70001 was not found. Add new.iso to the library "
+                                  "first (Add a game in the player)."),
+            ):
+                with self.subTest(iso_path=iso_path):
+                    with self.assertRaises(nk_cli.PackageBuildError) as caught:
+                        nk_cli._load_library_entry(user_root, "TEST70001", iso_path)
+                    self.assertEqual(str(caught.exception), message)
+
     def test_a_moved_library_image_says_how_to_point_the_library_at_it(self) -> None:
         """#4581: the recorded image is gone (its drive has another letter): the message
         names the recorded path and what to do, with or without --iso-path naming it."""

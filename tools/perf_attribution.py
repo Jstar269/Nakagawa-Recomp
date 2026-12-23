@@ -1458,6 +1458,16 @@ def _load_evidence(folder: Path, run_id: str) -> dict[str, Any]:
     return cast("dict[str, Any]", evidence)
 
 
+def _check_warm_up(folder: Path, run_id: str) -> None:
+    """Accept an unmeasured run only when it saw what the measured ones will, or refuse it by name."""
+    _load_evidence(folder, run_id)
+    scan = scan_log(folder / "stderr.log")
+    if not scan.route_done_count:
+        raise PerfAttributionError("the warm-up run ended before its route did (no ROUTE_OK)", "ROUTE_FAILED")
+    if [fields["edge"] for tag, fields in scan.benchmarks if tag == "PERF_LOAD"] != ["begin", "end"]:
+        raise PerfAttributionError("the warm-up run did not pass both edges of the window", "TRACE_INCOMPLETE")
+
+
 def measure_baseline_run(arm: dict[str, Any], candidate: str, folder: Path, run_id: str) -> dict[str, Any]:
     """The guarded numbers and recorded settings of one captured run, or a named refusal."""
     evidence = _load_evidence(folder, run_id)
@@ -1569,7 +1579,7 @@ def _measure_arm(arm: dict[str, Any], plan: dict[str, Any], candidate: str, out:
                 entry = _launch(arm, plan, candidate, out, run, cache)
             folder = out / plan["baseline"] / arm["name"] / run
             if run.startswith("warmup"):
-                _load_evidence(folder, entry["run_id"])
+                _check_warm_up(folder, entry["run_id"])
                 warm = not saved and entry not in launches
                 continue
             row = measure_baseline_run(arm, candidate, folder, entry["run_id"])

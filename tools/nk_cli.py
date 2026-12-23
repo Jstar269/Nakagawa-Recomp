@@ -1430,7 +1430,9 @@ def _load_library_entry(user_root: Path, disc_id: str, iso_path: Path | None = N
         )
     matches = [game for game in games if isinstance(game, dict) and str(game.get("disc_id", "")).upper() == disc_id]
     if not matches:
-        raise PackageBuildError(f"Library entry {disc_id} was not found.")
+        add_it = ("" if iso_path is None else
+                  f" Add {iso_path} to the library first (Add a game in the player).")
+        raise PackageBuildError(f"Library entry {disc_id} was not found.{add_it}")
     entry = matches[0]
     named = []
     if iso_path is not None:
