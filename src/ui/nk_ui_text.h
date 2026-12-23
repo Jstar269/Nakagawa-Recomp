@@ -422,7 +422,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ANDROID_FILE_IS_DISC "This is a disc image. Choose the .nkandroid file that Build for Android makes on a computer."
 #define NK_UI_EN_ANDROID_FILE_OTHER_GAME "This file is for a different game."
 #define NK_UI_EN_ANDROID_FILE_TOO_LARGE "This file is too large for the app to read."
-#define NK_UI_EN_ANDROID_FILE_DAMAGED "This file is damaged or incomplete. Export the game again on the PC."
+#define NK_UI_EN_ANDROID_FILE_DAMAGED "This file is damaged or incomplete. Export the game again on your computer."
 #define NK_UI_EN_ANDROID_FILE_WRITE_FAILED "The device could not save the game's files. Check its free space."
 #define NK_UI_EN_ANDROID_FILE_BLOCKED "Folders copied over USB are in the way. On your computer, delete everything in the package-import folder on this device, then choose the file again."
 #define NK_UI_EN_ANDROID_FILE_CANCELLED "Adding the file was stopped."
