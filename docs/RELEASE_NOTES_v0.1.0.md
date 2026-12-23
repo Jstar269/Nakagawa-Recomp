@@ -34,6 +34,9 @@ the two demos under **Test this PC**.
 
 ### The player
 
+- There is now an installer for Windows, `nakagawa-recomp-0.1.0-windows-x64-setup.exe`, beside the ZIP. It holds the
+  same files, needs no administrator rights, and adds Nakagawa to the Start menu. It uses the same library, saves and
+  settings as a normal ZIP copy ([about the installer](SETUP.md#windows-installer-setupexe)).
 - Button names match what is printed on your controller.
 - The player rests while its window is out of sight, and your screen can sleep.
 - Two new switches in **Settings > Online and developer**, both off by default: **Discord status** shows the game you
@@ -77,6 +80,10 @@ Tennis.
 ## Checking your download
 
 These steps are for the Windows ZIP, `nakagawa-recomp-0.1.0-windows-x64.zip`.
+
+For the installer, do step 1 before you run it: download its own `.sha256` file, and put
+`nakagawa-recomp-0.1.0-windows-x64-setup.exe` in place of the ZIP's name in the check. Steps 2 and 3 are for the ZIP only.
+The installer has no publisher signature either, so the same warning and the same rules apply.
 
 <!-- Release day (owner): these steps describe an unsigned Windows build, which is what the project can make today.
 If the v0.1.0 binaries are Authenticode-signed, the build attestations no longer match the signed files

@@ -401,7 +401,7 @@ when the lock can be handed to the game's process.
 ## Install, update and uninstall (Windows)
 
 Nakagawa is a portable ZIP ([#324](https://github.com/Jstar269/nakagawa-recomp/issues/324)), and a release can also
-carry a per-user installer, [`Setup.exe`](#windows-installer-setupexe); v0.0.4, like v0.0.3, is the ZIP only. In a normal install the unpacked folder, or the installed
+carry a per-user installer, [`Setup.exe`](#windows-installer-setupexe). v0.1.0 has both; v0.0.3 and v0.0.4 are the ZIP only. In a normal install the unpacked folder, or the installed
 program, holds nothing you create, so installing and removing it never touches your games or saves.
 [Portable mode](#portable-mode-portabletxt) is the exception: there your library, saves and settings are in the
 `data` folder beside `nakagawa_player.exe`, so deleting the program folder deletes them. Copy that `data` folder
@@ -1260,7 +1260,7 @@ can find the file on case-sensitive systems. Experimental entries require the ma
 
 A release can also carry `nakagawa-recomp-<version>-windows-x64-setup.exe`
 ([#2208](https://github.com/Jstar269/nakagawa-recomp/issues/2208)), a per-user installer with the same files as the
-ZIP. v0.0.3 and v0.0.4 do not carry it. It needs no administrator and installs to `%LOCALAPPDATA%\Programs\Nakagawa Recomp` (you can choose another
+ZIP. v0.1.0 carries it; v0.0.3 and v0.0.4 do not. It needs no administrator and installs to `%LOCALAPPDATA%\Programs\Nakagawa Recomp` (you can choose another
 folder). It adds a Start-menu entry and, if you tick it, a Desktop one, both with the player's taskbar identity, and
 an entry under Apps & features. It makes no network call.
 
