@@ -3283,6 +3283,9 @@ static inline int sr_vcount_window_crossed(uint32_t vcount, uint32_t period,
 }
 void     sched_set_current_cb_wait(int cb_wait);    /* mark running thread as callback-waiting */
 void     sched_wake_callbacks(uint32_t thread_uid); /* wake thread waiting in CB-wait */
+void     sched_current_callback_enter(void);         /* the running thread starts a callback body */
+void     sched_current_callback_leave(void);         /* ... and returned from it */
+int      sched_current_in_callback(void);            /* 1 while the running thread is inside one */
 uint32_t sched_thread_sleep(void);                  /* sceKernelSleepThread (wakeup-count); 0 or a release result */
 uint32_t sched_thread_sleep_cb(void);               /* sceKernelSleepThreadCB (wakeup-count); 0 or a release result */
 uint32_t sched_thread_wakeup(uint32_t uid);         /* sceKernelWakeupThread (banks if not asleep) */

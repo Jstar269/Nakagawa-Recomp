@@ -100,6 +100,7 @@
 #define SCE_KERNEL_ERROR_MBX_EMPTY                  0x800201b2u
 #define SCE_KERNEL_ERROR_MPP_FULL                   0x800201b3u
 #define SCE_KERNEL_ERROR_MPP_EMPTY                  0x800201b4u
+#define SCE_KERNEL_ERROR_ILLEGAL_MEMBLOCK           0x800201b6u
 #define SCE_KERNEL_ERROR_ILLEGAL_SIZE               0x800201bcu
 #define SCE_KERNEL_ERROR_ILLEGAL_COUNT              0x800201bdu
 

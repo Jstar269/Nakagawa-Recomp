@@ -897,11 +897,11 @@ static void test_suspend_resume_error_codes(void) {
     expect(!s_tcb[stopped].suspended, "a refused dormant suspend sets no flag");
 
     expect(sched_resume_thread(0xdead) == 0x80020198u, "resume of an unknown UID is UNKNOWN_THID");
-    expect(sched_resume_thread(0x312) == 0x800201a2u, "resume of a dormant thread is DORMANT");
+    expect(sched_resume_thread(0x312) == 0x800201a5u, "resume of a dormant thread is NOT_SUSPEND");
     expect(sched_resume_thread(0x311) == 0x800201a5u,
            "resume of a thread that is not suspended is NOT_SUSPEND");
-    expect(sched_resume_thread(0x310) == 0x800201a5u,
-           "resume of the running caller is NOT_SUSPEND");
+    expect(sched_resume_thread(0x310) == 0x80020197u && sched_resume_thread(0) == 0x80020197u,
+           "resume of the running caller and of UID 0 is ILLEGAL_THID");
 
     expect(sched_suspend_thread(0x311) == 0u, "suspend");
     expect(sched_suspend_thread(0x311) == 0x800201a3u, "double suspend is the measured SUSPEND code");
