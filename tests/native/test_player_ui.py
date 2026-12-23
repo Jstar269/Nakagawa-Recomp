@@ -2464,6 +2464,7 @@ class NativePlayerUiTests(unittest.TestCase):
         library_unwritable: bool = False,
         config_files: dict[str, str] | None = None,
         cheat_db_seed: bytes | None = None,
+        unlock_queue: bytes | None = None,
         shared_library_cache: bool = False,
         extra_args: tuple[str, ...] = (),
         portable_layout: str | None = None,
@@ -2516,6 +2517,10 @@ class NativePlayerUiTests(unittest.TestCase):
             if cheat_db_seed is not None:
                 cheat_db.parent.mkdir(parents=True)
                 cheat_db.write_bytes(cheat_db_seed)
+            if unlock_queue is not None:
+                # RetroAchievements unlocks an earlier run could not send (nk_achievements.c).
+                (data_folder / "achievements").mkdir(parents=True)
+                (data_folder / "achievements" / "unlock-queue.bin").write_bytes(unlock_queue)
             if library_unwritable:
                 # library.json loads (there is none) but is never written: its temporary
                 # file's name is taken by a folder that is not empty (nk_library_save).
@@ -6389,6 +6394,9 @@ class NativePlayerUiTests(unittest.TestCase):
     ACHIEVEMENTS_PASSWORD = str(0x45B1)
     ACHIEVEMENTS_SIGN_IN = str(0x45B2)
     ACHIEVEMENTS_SIGN_IN_CANCEL = str(0x45B3)
+    ACHIEVEMENTS_ACCOUNT = str(0x455D)
+    ACHIEVEMENTS_STAY = str(0x45C2)
+    ACHIEVEMENTS_SIGN_OUT = str(0x45C3)
 
     def achievements_said(self, run: dict[str, object]) -> list[str]:
         """The RetroAchievements status lines a run showed. Nothing turns it on in the run, nor
@@ -6576,9 +6584,11 @@ class NativePlayerUiTests(unittest.TestCase):
                 ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"))
 
     def achievements_sign_in_from_files(self, answer: bytes | None,
-                                        final_url: str | None = None) -> dict[str, object]:
+                                        final_url: str | None = None,
+                                        then: tuple[str, ...] = (),
+                                        unlock_queue: bytes | None = None) -> dict[str, object]:
         """One run (#4760): the Achievements switch, AGREE, then the sign-in form filled in and
-        sent. The sign-in's answer is the file login2.json holding answer (no file when None);
+        sent, and the steps in then, if any, with unlock_queue as the unlocks saved before it. The sign-in's answer is the file login2.json holding answer (no file when None);
         final_url, when given, is where the transport says the answer came from. The run sends
         one request, prints neither the password nor the token, and finds no token stored."""
         steps = self.achievements_switch_steps() + ("KEY_LEFT", "WAIT_MS=100", "KEY_RETURN",
@@ -6586,7 +6596,7 @@ class NativePlayerUiTests(unittest.TestCase):
                              "KEY_RETURN", "WAIT_MS=100", "TEXT=player_one", "KEY_RETURN",
                              "WAIT_MS=100", "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN",
                              "WAIT_MS=100", "TEXT=hunter2", "KEY_RETURN", "WAIT_MS=200",
-                             "KEY_RETURN", "WAIT_MS=2000")
+                             "KEY_RETURN", "WAIT_MS=2000") + then
         with tempfile.TemporaryDirectory(prefix=".achievements-", dir=ROOT) as tmp:
             folder = Path(tmp)
             if answer is not None:
@@ -6594,9 +6604,11 @@ class NativePlayerUiTests(unittest.TestCase):
             env = {"NK_UI_TEST_ACH_DIR": str(folder)}
             if final_url is not None:
                 env["NK_UI_TEST_ACH_FINAL_URL"] = final_url
-            run = self.next_ui_run("settings", steps, env_extra=env)
+            run = self.next_ui_run("settings", steps, env_extra=env, unlock_queue=unlock_queue)
         stdout = str(run["stdout"])
         requests = re.findall(r"\[PLAYER_UI_TEST\] ach_request (.*)", stdout)
+        if unlock_queue is not None:
+            requests = [line for line in requests if self.ACH_SIGN_IN_REQUEST.fullmatch(line)]
         self.assertEqual(len(requests), 1, f"one sign-in sends one request: {requests}")
         self.assertRegex(requests[0], r"\A" + self.ACH_SIGN_IN_REQUEST.pattern + r"\Z",
                          "the sign-in's POST to the API host, only that host allowed, with the "
@@ -6672,6 +6684,44 @@ class NativePlayerUiTests(unittest.TestCase):
             "without NK_UI_TEST_ACH_DIR the regression run still refuses the switch")
         self.assertNotIn("[PLAYER_UI_TEST] ach_", str(refused_run["stdout"]),
                          "and nothing is sent or stored")
+
+    @staticmethod
+    def saved_unlock_queue(account: str, achievements: tuple[int, ...]) -> bytes:
+        """unlock-queue.bin (nk_achievements.c ach_queue_encode) with these unlocks of account."""
+        owner = hashlib.md5(b"Nakagawa Recomp unlock queue owner\n" + account.encode()).hexdigest()
+        return (b"NKRAQ001" + struct.pack("<II", 2, len(achievements)) + owner.encode() +
+                b"".join(b"0123456789abcdef" * 2 + struct.pack("<IQ", number, 1_780_000_000)
+                         for number in achievements))
+
+    def test_next_ui_achievements_sign_out_asks_while_unlocks_wait(self) -> None:
+        """#5595: with unlocks not sent yet, Sign out asks first. Its focus starts on STAY SIGNED
+        IN; that and Esc keep the account and the unlocks, and only the question's SIGN OUT
+        discards them. With nothing waiting, one press signs out.
+
+        Failing before: one press signed out and discarded them."""
+        to_account = (*(("KEY_DOWN", "WAIT_MS=40") * (8 + len(self.DISCORD_ROW_FOCUS))),
+                      "WAIT_MS=100")
+        press = ("KEY_RETURN", "WAIT_MS=200")
+        signed_in = ["Sign in to connect.", "Signing in.", "Signed in."]
+        run = self.achievements_sign_in_from_files(
+            self.ACH_LOGIN_OK, unlock_queue=self.saved_unlock_queue("player_one", (11, 12)),
+            then=(*to_account, *press, *press, *press, "KEY_ESCAPE", "WAIT_MS=200",
+                  *press, "KEY_RIGHT", "WAIT_MS=100", *press))
+        trail = self.focus_trail(run)
+        at = trail.index(self.ACHIEVEMENTS_STAY) - 1
+        self.assertEqual(
+            trail[at:],
+            [self.ACHIEVEMENTS_ACCOUNT, self.ACHIEVEMENTS_STAY,
+             self.ACHIEVEMENTS_ACCOUNT, self.ACHIEVEMENTS_STAY,
+             self.ACHIEVEMENTS_ACCOUNT, self.ACHIEVEMENTS_STAY, self.ACHIEVEMENTS_SIGN_OUT,
+             self.ACHIEVEMENTS_ACCOUNT],
+            "STAY SIGNED IN, then Esc, go back to the account's row; the third time SIGN OUT")
+        self.assertEqual(self.achievements_statuses(run),
+                         [*signed_in, "Signed out. 2 unsent unlocks were discarded."])
+
+        plain = self.achievements_sign_in_from_files(self.ACH_LOGIN_OK, then=(*to_account, *press))
+        self.assertNotIn(self.ACHIEVEMENTS_STAY, self.focus_trail(plain))
+        self.assertEqual(self.achievements_statuses(plain), [*signed_in, "Signed out."])
 
     # #1316: why a title earns nothing (player_state.c achievements_block_reason).
     # The page's notice heading says "No achievements this session"; the reason does not repeat it.

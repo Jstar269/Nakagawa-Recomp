@@ -38586,6 +38586,28 @@ int main(int argc, char **argv) {
             player_app_set_view(s_app2, VIEW_SETTINGS);
             player_app_close_achievements_sign_in(s_app2);
             assert(s_app2->active_view == VIEW_SETTINGS);
+            /* #5595: Sign out asks first while unlocks are not sent yet, and only then. The
+               question follows their count, stays when it reaches 0, and goes with its answer,
+               the page or the account. */
+            player_app_set_view(s_app2, VIEW_ONLINE_SETTINGS);
+            s_app2->achievements_signed_in = true;
+            assert(!player_app_ask_achievements_sign_out(s_app2, 0u));
+            assert(!s_app2->achievements_sign_out_asked);
+            assert(player_app_ask_achievements_sign_out(s_app2, 2u));
+            assert(s_app2->achievements_sign_out_asked && s_app2->achievements_unsent == 2u);
+            player_app_refresh_achievements_sign_out(s_app2, 0u);
+            assert(s_app2->achievements_sign_out_asked && s_app2->achievements_unsent == 0u);
+            player_app_close_achievements_sign_out(s_app2);
+            assert(!s_app2->achievements_sign_out_asked);
+            assert(s_app2->active_view == VIEW_ONLINE_SETTINGS && s_app2->achievements_signed_in);
+            assert(player_app_ask_achievements_sign_out(s_app2, 1u));
+            player_app_set_view(s_app2, VIEW_SETTINGS);
+            assert(!s_app2->achievements_sign_out_asked);
+            player_app_set_view(s_app2, VIEW_ONLINE_SETTINGS);
+            assert(player_app_ask_achievements_sign_out(s_app2, 1u));
+            s_app2->achievements_signed_in = false;
+            player_app_refresh_achievements_sign_out(s_app2, 1u);
+            assert(!s_app2->achievements_sign_out_asked);
             player_app_set_achievements_enabled(s_app2, false);
             s_app2->achievements_store_available = store;
             player_app_settings_init_default(&s_app2->settings);

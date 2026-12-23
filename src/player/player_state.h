@@ -1357,6 +1357,10 @@ struct PlayerApp {
     /* --view=achievements-sign-in shows the form as AGREE leaves it without turning the switch
        on: never saved, and SIGN IN is refused while it is set. A real AGREE clears it. */
     bool achievements_preview;
+    /* Sign out asks first on VIEW_ONLINE_SETTINGS while unlocks are not sent yet, since they go
+       with the account; achievements_unsent is how many (#5595). */
+    bool achievements_sign_out_asked;
+    size_t achievements_unsent;
     char achievements_account[64];
     char achievements_status[192];
     /* A bounded, memory-only preview for the currently identified game's page: the unlocked
@@ -3948,6 +3952,12 @@ void player_app_achievements_card_not_now(PlayerApp *app);
    The form's text stays in the UI (player_ui_nk.c), never in PlayerApp. */
 bool player_app_open_achievements_sign_in(PlayerApp *app);
 void player_app_close_achievements_sign_in(PlayerApp *app);
+/* Sign out (#5595): with unsent unlocks it opens the question and returns true; with none it
+   returns false and the caller signs out. The refresh follows the count while the question is
+   open, and closes it once nobody is signed in. */
+bool player_app_ask_achievements_sign_out(PlayerApp *app, size_t unsent);
+void player_app_refresh_achievements_sign_out(PlayerApp *app, size_t unsent);
+void player_app_close_achievements_sign_out(PlayerApp *app);
 /* Why RetroAchievements is off for a game, or NULL when nothing stops it (#1316, maintainer
  * decision 2026-11-20): an unlock is earned only in the game as released. Cheats on (the stored
  * switch or this session's --cheats) or a launch with the title's 60 FPS game-logic package,

@@ -3130,6 +3130,24 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                opens its card, as Online play's switch does. */
             const char *local_play_sentence =
                 safe_text(model->local_play_sentence, NK_UI_STR(SETTINGS_LOCAL_PLAY_OFF_SENTENCE));
+            /* The RetroAchievements row's button says what a press does, so the account's name
+               goes to the start of its sentence. */
+            const char *account_value = model->achievements_signed_in
+                ? NK_UI_STR(SETTINGS_SIGN_OUT) : NK_UI_STR(SETTINGS_SIGN_IN);
+            const char *account_sentence =
+                safe_text(model->achievements_status,
+                          model->achievements_signed_in ? NK_UI_STR(SETTINGS_SIGNED_IN_STATUS)
+                                                        : NK_UI_STR(SETTINGS_SIGN_IN_TO_CONNECT));
+            if (model->achievements_signed_in && model->achievements_account &&
+                model->achievements_account[0]) {
+                char sentence[320];
+                const NkUiTextStyle sentence_style = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
+                (void)snprintf(sentence, sizeof sentence,
+                               NK_UI_STR(SETTINGS_ACHIEVEMENTS_ACCOUNT_FORMAT),
+                               model->achievements_account, account_sentence);
+                account_sentence = nk_ui_text_break(ui, nk_ui_frame_text(ui, sentence),
+                                                    &sentence_style, inner - 32.0f);
+            }
             WizardRow rows[12]; /* includes Discord status, Show news and the account row */
             size_t row_count = 0u;
             rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_DEVELOPER_MODE),
@@ -3164,20 +3182,13 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                     ? SCR_ACHIEVEMENTS_SENTENCE
                     : SCR_ACHIEVEMENTS_UNAVAILABLE_SENTENCE};
             if (model->achievements_enabled) {
-                rows[row_count++] = (WizardRow){SCR_ACHIEVEMENTS_ACCOUNT_NAME,
-                                                model->achievements_signed_in
-                                                    ? safe_text(model->achievements_account,
-                                                        NK_UI_STR(SETTINGS_SIGNED_IN))
-                                                    : NK_UI_STR(SETTINGS_SIGN_IN),
-                                                safe_text(model->achievements_status,
-                                                          model->achievements_signed_in
-                                                              ? NK_UI_STR(SETTINGS_SIGNED_IN_STATUS)
-                                                              : NK_UI_STR(SETTINGS_SIGN_IN_TO_CONNECT))};
+                rows[row_count++] = (WizardRow){SCR_ACHIEVEMENTS_ACCOUNT_NAME, account_value,
+                                                account_sentence};
             }
             rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_CHEAT_DB), NK_UI_STR(LIBRARY_OPEN), ""};
-            /* The RetroAchievements row's button carries the account name, of any length, which
-               widens the button column; while it shows, a sentence the column would cut goes
-               under its button at every text size instead of ending in an ellipsis. */
+            /* The RetroAchievements row's sentence carries the account's name and status, of any
+               length; while it shows, a sentence the column would cut goes under its button at
+               every text size instead of ending in an ellipsis. */
             WizardColumn column = scr_wizard_column(ui, rows, row_count, inner - 32.0f,
                                                     model->achievements_enabled ||
                                                         online_play_host_in_sentence);
@@ -3282,14 +3293,8 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             if (model->achievements_enabled &&
                 scr_wizard_value(ui, PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS_ACCOUNT,
                                  SET_ID_TEXT + 0xF4u, SCR_ACHIEVEMENTS_ACCOUNT_NAME,
-                                 model->achievements_signed_in
-                                     ? safe_text(model->achievements_account, NK_UI_STR(SETTINGS_SIGNED_IN))
-                                     : NK_UI_STR(SETTINGS_SIGN_IN),
-                                 safe_text(model->achievements_status,
-                                           model->achievements_signed_in
-                                               ? NK_UI_STR(SETTINGS_SIGNED_IN_STATUS)
-                                               : NK_UI_STR(SETTINGS_SIGN_IN_TO_CONNECT)),
-                                 model->achievements_signed_in, inner - 32.0f, &column)) {
+                                 account_value, account_sentence, false, inner - 32.0f,
+                                 &column)) {
                 *result = settings_op(model->achievements_signed_in
                                           ? PLAYER_UI_SETTINGS_SIGN_OUT_ACHIEVEMENTS
                                           : PLAYER_UI_SETTINGS_SIGN_IN_ACHIEVEMENTS);
@@ -3817,6 +3822,42 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             }
         }
         memset(stars, 0, sizeof(stars));
+        break;
+    }
+    case PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_SIGN_OUT: {
+        /* Sign out while unlocks are not sent yet (#5595): they are the account's and go with
+           it, so the safe answer comes first. The count can reach 0 while the page is open. */
+        char lead[160];
+        if (model->achievements_unsent > 1u) {
+            (void)snprintf(lead, sizeof(lead), NK_UI_STR(SETTINGS_ACHIEVEMENTS_SIGN_OUT_LEAD_FORMAT),
+                           (unsigned long)model->achievements_unsent);
+        } else {
+            (void)snprintf(lead, sizeof(lead), "%s",
+                           model->achievements_unsent == 1u
+                               ? NK_UI_STR(SETTINGS_ACHIEVEMENTS_SIGN_OUT_LEAD_ONE)
+                               : NK_UI_STR(SETTINGS_ACHIEVEMENTS_SIGN_OUT_LEAD_NONE));
+        }
+        scr_flow_eyebrow(ui, FLOW_MARK_TRIANGLE, NK_UI_STR(SETTINGS_RETROACHIEVEMENTS), theme->warning);
+        nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_ACHIEVEMENTS_SIGN_OUT_TITLE),
+                        NK_UI_TYPE_TITLE, theme->paper);
+        nk_ui_text_role(ui, FLOW_ID_LEAD, nk_ui_frame_text(ui, lead), NK_UI_TYPE_BODY,
+                        theme->muted);
+        {
+            NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
+                                         NK_UI_SPACE_3);
+            row.padding_top = NK_UI_SPACE_1;
+            if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
+                if (nk_ui_button(ui, PLAYER_UI_ID_ACHIEVEMENTS_STAY, NK_UI_STR(SETTINGS_STAY_SIGNED_IN),
+                                 NK_UI_BUTTON_PRIMARY)) {
+                    *result = settings_op(PLAYER_UI_SETTINGS_ACHIEVEMENTS_STAY);
+                }
+                if (nk_ui_button(ui, PLAYER_UI_ID_ACHIEVEMENTS_SIGN_OUT, NK_UI_STR(SETTINGS_SIGN_OUT),
+                                 NK_UI_BUTTON_DANGER)) {
+                    *result = settings_op(PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_OUT_CONFIRM);
+                }
+                nk_ui_end_container(ui);
+            }
+        }
         break;
     }
     case PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_SERVERS: {

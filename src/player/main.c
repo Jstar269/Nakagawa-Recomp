@@ -1457,6 +1457,8 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
         player_app_achievements_card_not_now(app);
     } else if (app->active_view == VIEW_ACHIEVEMENTS_SIGN_IN) {
         player_app_close_achievements_sign_in(app);
+    } else if (app->active_view == VIEW_ONLINE_SETTINGS && app->achievements_sign_out_asked) {
+        player_app_close_achievements_sign_out(app);
     } else if (app->active_view == VIEW_PREREQ_ABOUT && app->license_doc.open) {
         player_app_close_license_document(app);
     } else if (app->active_view == VIEW_PREREQ_ABOUT ||
@@ -3566,7 +3568,9 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
             op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_AGREE ||
             op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_NOT_NOW ||
             op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_SUBMIT ||
-            op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_IN_CANCEL) {
+            op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_IN_CANCEL ||
+            op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_OUT_CONFIRM ||
+            op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_STAY) {
             player_achievements_settings_action(run, op);
         } else {
             player_ui_settings_apply(app, op, action->title_index, action->choice_index);
@@ -3855,6 +3859,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
 
 /* nk_ui draws the frame at the window's real size, from the output's pixels. */
 static bool player_run_sign_in_pending(const PlayerRun *run);
+static size_t player_run_unsent_unlocks(const PlayerRun *run);
 static bool player_run_window_seen(const PlayerRun *run);
 
 static void player_render_active_ui(PlayerRun *run, PlayerUiNk *next_ui, PlayerApp *app,
@@ -3863,6 +3868,8 @@ static void player_render_active_ui(PlayerRun *run, PlayerUiNk *next_ui, PlayerA
     player_ui_nk_set_window_seen(next_ui, player_run_window_seen(run));
     /* The sign-in form's SIGN IN waits while a sign-in is on its way (#1316). */
     app->achievements_sign_in_pending = player_run_sign_in_pending(run);
+    if (app->achievements_sign_out_asked)
+        player_app_refresh_achievements_sign_out(app, player_run_unsent_unlocks(run));
     bool drawn = player_ui_nk_view_active(next_ui, app) &&
                  player_ui_nk_render(next_ui, app, renderer, window, &action);
     /* An action the frame committed (its dialog already closed) runs even when
@@ -7460,6 +7467,10 @@ static bool player_run_sign_in_pending(const PlayerRun *run) {
     return run != NULL && run->achievements_login_pending;
 }
 
+static size_t player_run_unsent_unlocks(const PlayerRun *run) {
+    return run != NULL ? nk_ach_pending_unlock_count(run->achievements) : 0u;
+}
+
 static void player_achievements_collect_events(PlayerRun *run) {
     if (!run || !run->achievements) return;
     PlayerApp *app = &run->app;
@@ -7975,6 +7986,10 @@ static void player_achievements_settings_action(PlayerRun *run, PlayerUiSettings
         player_app_close_achievements_sign_in(app);
         return;
     }
+    if (op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_STAY) {
+        player_app_close_achievements_sign_out(app);
+        return;
+    }
     if (op == PLAYER_UI_SETTINGS_TOGGLE_ACHIEVEMENTS && !app->settings.achievements_enabled) {
         /* Off: the consent card, the only way it turns on. Nothing is created or sent. */
         (void)player_app_open_achievements_card(app);
@@ -7997,6 +8012,9 @@ static void player_achievements_settings_action(PlayerRun *run, PlayerUiSettings
                  "RetroAchievements is not available in a UI regression run.");
         return;
     }
+    /* Answered: whatever comes of it is said on the page under the question. */
+    if (op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_OUT_CONFIRM)
+        player_app_close_achievements_sign_out(app);
     if (app->launch_pending) {
         snprintf(app->achievements_status, sizeof app->achievements_status,
                  "Wait for the current launch before changing RetroAchievements.");
@@ -8042,6 +8060,11 @@ static void player_achievements_settings_action(PlayerRun *run, PlayerUiSettings
         (void)player_achievements_submit_sign_in(run);
         break;
     case PLAYER_UI_SETTINGS_SIGN_OUT_ACHIEVEMENTS:
+        /* Unlocks not sent yet go with the account, so it asks first (#5595). */
+        if (!player_app_ask_achievements_sign_out(app, player_run_unsent_unlocks(run)))
+            player_achievements_sign_out(run);
+        break;
+    case PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_OUT_CONFIRM:
         player_achievements_sign_out(run);
         break;
     default:

@@ -405,6 +405,8 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_SETTINGS_ONLINE_PLAY_SERVERS,
                /* RetroAchievements (#1316): its consent card and its sign-in form. */
                FLOW_SETTINGS_ACHIEVEMENTS_CARD, FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN,
+               /* The account's row signed in, and Sign out's question (#5595). */
+               FLOW_SETTINGS_ONLINE_SIGNED_IN, FLOW_SETTINGS_ACHIEVEMENTS_SIGN_OUT,
                FLOW_SETTINGS_ONLINE_DISCORD_ON, FLOW_SETTINGS_ONLINE_NO_DISCORD,
                FLOW_SETTINGS_NOTICES,
                FLOW_SETTINGS_REMOVE, FLOW_SETTINGS_BUILD_CACHE, FLOW_SETTINGS_FONTS,
@@ -509,6 +511,8 @@ static const char *g_online_play_card_host = NULL;
 static const char *g_online_play_list_why = NULL;
 /* RetroAchievements' sign-in form (#1316): empty instead of filled in. */
 static bool g_ra_form_empty = false;
+/* Its sign-out question (#5595): the unlocks not sent yet. */
+static size_t g_ra_unsent = 3u;
 /* The Online play card's page shows Local play's card (#4085), with this line, or none. */
 static const char *g_local_play_card_line = NULL;
 static void test_achievements_card_and_sign_in(void);
@@ -686,7 +690,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     memset(&settings, 0, sizeof(settings));
     settings.page = which == FLOW_SETTINGS_ONLINE || which == FLOW_SETTINGS_ONLINE_DEVICE ||
                     which == FLOW_SETTINGS_ONLINE_DISCORD_ON ||
-                    which == FLOW_SETTINGS_ONLINE_NO_DISCORD
+                    which == FLOW_SETTINGS_ONLINE_NO_DISCORD ||
+                    which == FLOW_SETTINGS_ONLINE_SIGNED_IN
         ? PLAYER_UI_SETTINGS_PAGE_ONLINE
         : which == FLOW_SETTINGS_ONLINE_PLAY ? PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY
         : which == FLOW_SETTINGS_ONLINE_PLAY_CARD ? PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_CARD
@@ -694,6 +699,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         : which == FLOW_SETTINGS_ACHIEVEMENTS_CARD ? PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_CARD
         : which == FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN
             ? PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_SIGN_IN
+        : which == FLOW_SETTINGS_ACHIEVEMENTS_SIGN_OUT
+            ? PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_SIGN_OUT
         : which == FLOW_SETTINGS_NOTICES ? PLAYER_UI_SETTINGS_PAGE_NOTICES
         : which == FLOW_SETTINGS_REMOVE ? PLAYER_UI_SETTINGS_PAGE_REMOVE_TOOLS
         : which == FLOW_SETTINGS_BUILD_CACHE ? PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE
@@ -875,6 +882,14 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         settings.achievements_username = g_ra_form_empty ? "" : "player_one";
         settings.achievements_password_chars = g_ra_form_empty ? 0u : 9u;
         settings.achievements_status = "Sign in to connect.";
+    }
+    if (which == FLOW_SETTINGS_ONLINE_SIGNED_IN || which == FLOW_SETTINGS_ACHIEVEMENTS_SIGN_OUT) {
+        settings.achievements_enabled = true;
+        settings.achievements_available = true;
+        settings.achievements_signed_in = true;
+        settings.achievements_account = "SampleAccount";
+        settings.achievements_status = "Signed in.";
+        settings.achievements_unsent = g_ra_unsent;
     }
     if (g_online_play_host != NULL) {
         settings.online_play_server = g_online_play_host;
@@ -5287,6 +5302,12 @@ static void test_settings_pages(void) {
          PLAYER_UI_SETTINGS_ACHIEVEMENTS_SUBMIT, "the filled sign-in form's SIGN IN signs in"},
         {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN, PLAYER_UI_ID_ACHIEVEMENTS_SIGN_IN_CANCEL,
          PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_IN_CANCEL, "the sign-in form's CANCEL leaves it"},
+        {FLOW_SETTINGS_ONLINE_SIGNED_IN, PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS_ACCOUNT,
+         PLAYER_UI_SETTINGS_SIGN_OUT_ACHIEVEMENTS, "the signed-in account's button signs out"},
+        {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_OUT, PLAYER_UI_ID_ACHIEVEMENTS_STAY,
+         PLAYER_UI_SETTINGS_ACHIEVEMENTS_STAY, "the sign-out question's STAY SIGNED IN keeps the account"},
+        {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_OUT, PLAYER_UI_ID_ACHIEVEMENTS_SIGN_OUT,
+         PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_OUT_CONFIRM, "the sign-out question's SIGN OUT signs out"},
         {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE + 2u,
          PLAYER_UI_SETTINGS_PICK_ONLINE_PLAY_SERVER, "a picker row picks its server"},
         {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_SERVER,
@@ -12501,6 +12522,8 @@ static void test_game_page_text_is_never_cut(void) {
         {FLOW_SETTINGS_ONLINE_PLAY_CARD, NULL, 0u, "the Online play card", 125},
         {FLOW_SETTINGS_ACHIEVEMENTS_CARD, NULL, 0u, "RetroAchievements' consent card", 125},
         {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN, NULL, 0u, "RetroAchievements' sign-in form", 125},
+        {FLOW_SETTINGS_ONLINE_SIGNED_IN, NULL, 0u, "Settings > Online, signed in", 125},
+        {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_OUT, NULL, 0u, "RetroAchievements' sign-out question", 125},
         {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, NULL, 0u, "the Online play server picker", 125},
         {FLOW_SETTINGS_ONLINE_DISCORD_ON, NULL, 0u, "Settings > Online with Discord status on",
          125},
@@ -16151,6 +16174,10 @@ static int capture_screens(const char *directory) {
              PLAYER_UI_ID_ACHIEVEMENTS_NOT_NOW},
             {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN, "settings-achievements-sign-in",
              PLAYER_UI_ID_ACHIEVEMENTS_USERNAME},
+            {FLOW_SETTINGS_ONLINE_SIGNED_IN, "settings-online-signed-in",
+             PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS_ACCOUNT},
+            {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_OUT, "settings-achievements-sign-out",
+             PLAYER_UI_ID_ACHIEVEMENTS_STAY},
             {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, "settings-online-play-servers",
              PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE},
             {FLOW_SETTINGS_NOTICES, "settings-notices", PLAYER_UI_ID_SETTINGS_BACK},
@@ -21624,6 +21651,35 @@ static void test_achievements_card_and_sign_in(void) {
                   PLAYER_UI_ACTION_NONE,
           "an empty sign-in form's SIGN IN does nothing");
     g_ra_form_empty = false;
+    /* #5595: the signed-in row's button says what a press does, not the account's name, which
+       starts the sentence instead. */
+    CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_SIGNED_IN, 1920, 1080, dump, sizeof(dump)) &&
+              strstr(dump, "\"RETROACHIEVEMENTS: SIGN OUT\"") != NULL &&
+              dump_says(dump, "Account: SampleAccount. Signed in."),
+          "a signed-in account's button says SIGN OUT, and its sentence names the account");
+    {
+        /* The question before unsent unlocks are thrown away: how many, and how to keep them. */
+        static const struct {
+            size_t unsent;
+            const char *says;
+        } counts[] = {
+            {3u, "3 unlocked achievements haven't been sent yet. If you sign out, they are lost. "
+                 "To send them, stay signed in and online."},
+            {1u, "1 unlocked achievement hasn't been sent yet. If you sign out, it is lost. "
+                 "To send it, stay signed in and online."},
+            {0u, "No unlocked achievements are waiting to be sent any more. You can sign out."}
+        };
+        for (size_t i = 0u; i < sizeof(counts) / sizeof(counts[0]); ++i) {
+            g_ra_unsent = counts[i].unsent;
+            CHECK(flow_case_fits(FLOW_SETTINGS_ACHIEVEMENTS_SIGN_OUT, 960, 540, dump,
+                                 sizeof(dump)) &&
+                      dump_says(dump, counts[i].says) &&
+                      strstr(dump, "\"STAY SIGNED IN\"") != NULL &&
+                      strstr(dump, "\"SIGN OUT\"") != NULL,
+                  "the sign-out question says how many unlocks are not sent yet");
+        }
+        g_ra_unsent = 3u;
+    }
     CHECK(flow_case_fits(FLOW_RA_PASSWORD, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "hunter2") == NULL && strstr(dump, "cret") == NULL &&
               strstr(dump, "\"**************|\"") != NULL &&

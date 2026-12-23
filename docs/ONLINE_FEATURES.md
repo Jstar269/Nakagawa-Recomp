@@ -200,8 +200,8 @@ release date. [RetroAchievements announcement, December 6, 2026](https://retroac
   only once it decodes, written to a temporary `.part` file, put on the disk and then renamed; a kept
   picture is read from there instead of asked for again, and one that no longer decodes is deleted and
   asked for again. A `.part` file a crash left is deleted when the player next starts RetroAchievements.
-  Signing out (the account row's button in Settings > Online and developer, which reads **RetroAchievements:**
-  and the account name) deletes the folder (the pictures say which games were played). Turning the switch off
+  **Sign out** (the **RetroAchievements** row's button in Settings > Online and developer; the account name is
+  beside it) deletes the folder (the pictures say which games were played). Turning the switch off
   fetches nothing more and leaves the folder as it is: the next sign-out deletes it, a factory
   reset moves it aside with the rest of the data folder, and it can be deleted by hand at any time.
   The folder is not tied to an account: when the token in Windows Credential Manager is replaced or
@@ -245,7 +245,8 @@ release date. [RetroAchievements announcement, December 6, 2026](https://retroac
   request up), and one left from an earlier run. The queue holds at most 4,096 records. With no
   definite answer (no connection, a busy server) a record waits 30 seconds; a record the server refuses
   by its own error leaves the queue and is reported; a refused account keeps every record until the next
-  sign-in. Each unlock is sent once in a session: one the game earns again while its saved record is
+  sign-in. **Sign out** discards the records, so while any wait it first asks, with their number, and
+  **Stay signed in** keeps them (#5595). Each unlock is sent once in a session: one the game earns again while its saved record is
   on its way, or after the server awarded that record, gets the server's answer to the record instead
   of a second request, and a saved record waits while the game's own request for it is on its way.
   The game's title page shows its core achievements under **RetroAchievements · Casual**:

@@ -2209,7 +2209,7 @@ credential store refuse sign-in. Nakagawa identifies a game by hashing the raw `
 this check. Game files, saves and guest memory stay on this PC. Offline unlocks wait in an owner-only file
 under the player data folder until they can be submitted. The file names its account by a tag (a hash of
 the account name, not the name), and only that account's session sends its unlocks: **Sign out** discards
-the unlocks still waiting, and unlocks another account left are discarded and reported, never sent for
+the unlocks still waiting, after asking you first, and unlocks another account left are discarded and reported, never sent for
 the account now signed in. A queue file that cannot be read is kept beside itself as
 `unlock-queue.bin.unreadable`, never written over. An unlock the server refuses leaves the file and is
 reported on the **RetroAchievements** account line. When the sign-in at start cannot reach the server, the stored token is

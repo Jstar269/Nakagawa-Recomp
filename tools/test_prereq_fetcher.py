@@ -2782,6 +2782,7 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         self.assertEqual(sorted(set(re.findall(r"\b(player_\w+)\(", before))),
                          ["player_app_achievements_card_not_now",
                           "player_app_close_achievements_sign_in",
+                          "player_app_close_achievements_sign_out",
                           "player_app_open_achievements_card",
                           "player_app_open_achievements_sign_in"])
         self.assertNotRegex(before, r"\bnk_(?:ach|platform)_")
