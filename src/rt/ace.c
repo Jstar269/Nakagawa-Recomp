@@ -614,8 +614,8 @@ static int ace_init_line(const char *spec, const char *report_path, int automati
     g_ace_on = 1;
     /* The canonical line's keys and values, the optional ones included, so the stamp alone names
        every part the run asked for. */
-    fputs("ACE_MODE: on (", stderr);
-    for (const char *p = s_spec + strlen("v1;"); *p; p++) {
+    fputs("ACE_MODE: on (tier=", stderr);
+    for (const char *p = s_spec + strlen("v1;tier="); *p; p++) {
         if (*p == ';') fputs(", ", stderr);
         else fputc(*p, stderr);
     }
