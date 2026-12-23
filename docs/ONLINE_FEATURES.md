@@ -453,7 +453,7 @@ default 10000).
   No game data, saves, packages, guest memory, telemetry or identifier of the PC is sent. The chat message the
   protocol allows is never sent.
 - **Who can join a room.** The disc ID and the group name are all that identify a room, so anyone on the server with
-  the same game and room name can join it, in another play mode or version too. The consent card says so. The lobby's
+  the same game and room name can join it, with another 60 FPS game logic setting or version too. The consent card says so. The lobby's
   packets have fixed sizes and no field a server skips: PPSSPP's server loop would read a longer CONNECT's extra
   bytes as an unknown packet and end the session. Only [Local play](#local-play), whose host is this project's,
   tells such games apart
@@ -561,7 +561,7 @@ client already speaks, so the same client serves Local play and Online play.
   - A player with no tag joins as before: a PSP, PPSSPP or an older Nakagawa. So does a game whose nickname is over
     114 bytes, which leaves no room for the tag.
   - A build that is not known (a package that records none, or a game run outside a package) matches any build; the
-    play mode is still compared.
+    60 FPS game logic setting is still compared.
   - An older Nakagawa that hosts ignores the tag, so it refuses nobody.
 - **Pauses.** The host is pumped with the game's own ad hoc threads, and its clock advances at most 250 ms a pump,
   so while the hosting game is paused the room waits and nobody is timed out for it. A joining player whose game
