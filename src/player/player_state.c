@@ -10611,6 +10611,10 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
     int code = nk_launch_wait(&app->launch_session, 0);
     /* The child could append its last event after the live read took its snapshot. */
     player_drain_boot_events(app);
+    /* Nothing looks for the first event after a start limit that could not stop the game. */
+    if (app->child_start_stop_failed && player_session_has_boot_event(app->boot_event_file_path)) {
+        app->child_boot_event_seen = true;
+    }
     char stopped_boundary[96] = "";
     unsigned int stopped_issue = 0;
     bool has_semantic_stop = player_read_semantic_stop(
