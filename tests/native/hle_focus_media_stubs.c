@@ -187,6 +187,18 @@ uint32_t block_addr(uint32_t uid) {
 uint32_t sr_hle_resolve_late_import(uint32_t nid) {
     (void)nid; focus_fail("sr_hle_resolve_late_import", "hle.c late imports"); return 0;
 }
+int sr_hle_register_late_import(uint32_t nid, uint32_t target) {
+    (void)nid; (void)target; focus_fail("sr_hle_register_late_import", "hle_kernel_module.c"); return 0;
+}
+/* The guest player module test asks for the loader first; -1 is neither of the loader's own
+ * answers and says that this build has none, so the test runs its host-player half alone. */
+int load_prx_image(const char *host_path, uint32_t base, const char *name) {
+    (void)host_path; (void)base; (void)name; return -1;
+}
+void mark_module_started(uint32_t entry) {
+    (void)entry; focus_fail("mark_module_started", "hle_kernel_module.c");
+}
+void unload_prx_image(uint32_t base) { (void)base; focus_fail("unload_prx_image", "hle.c module images"); }
 void sr_dump_calls(void) { focus_fail("sr_dump_calls", "hle.c"); }
 int hle_dispatch_guest_scoped(CpuState *s, uint32_t fn, const char *owner, uint32_t *fatal_target) {
     (void)s; (void)fn; (void)owner; (void)fatal_target;

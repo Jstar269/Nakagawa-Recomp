@@ -7606,7 +7606,7 @@ enum {
     MT_INIT = 0x284u, MT_PTR = 0x288u, MT_OFF = 0x28cu, MT_HDR = 0x1000u, MT_PCM = 0x2000u,
     MT_DATA = 0x10000u, MT_RING_DATA = 0x30000u, MT_FRAME = 0x60000u,
 };
-static struct { uint8_t *image, *data; uint32_t packets, next; } s_mt_source[MT_MOVIES];
+static struct { uint8_t *image, *data; uint32_t size, packets, next; } s_mt_source[MT_MOVIES];
 typedef struct {
     int movie, live;
     uint32_t at, avc, atrac;
@@ -7666,6 +7666,7 @@ static int mt_open_sources(void) {
         memset(&s_av_variant, 0, sizeof(s_av_variant));
         s_av_audio_b3 = b3;
         s_mt_source[i].next = 0u;
+        s_mt_source[i].size = size;
         if (!s_mt_source[i].image) return 0;
         const uint32_t ps = size - 2048u;
         const uint32_t packets = (ps + 6u + MPEG_PACKET_SIZE - 1u) / MPEG_PACKET_SIZE;
@@ -7850,6 +7851,225 @@ static void test_mpeg_two_movies_at_once(void) {
                                       : "two-movies: movie 1 beside movie 0");
         mpeg_finish();
     }
+    mpeg_finish();
+    mt_close_sources();
+}
+
+/* ---- the title's own PSMF player over the host's media boundary (#286) ---------------------
+ *
+ * A synthetic player module takes over the scePsmfPlayer imports once it is started.  Its bodies
+ * are project-authored and model only the shape of such a player: it reads the movie through a
+ * ring fill callback, never tells sceMpeg the stream size, decodes through YCbCr buffers one unit
+ * behind, and reaches the host only through sceMpeg.  The same title loop then runs against the
+ * host player and the module's, and has to get the same pictures, blocks and times. */
+int load_prx_image(const char *host_path, uint32_t base, const char *name);   /* -1: not linked here */
+void mark_module_started(uint32_t entry);
+void unload_prx_image(uint32_t base);
+extern unsigned long s_psmf_calls, s_psmf_getvideo, s_psmf_getaudio;
+
+#define GP_BASE       0x08900000u
+#define GP_IMAGE_SIZE 0x140u
+#define GP_YCBCR      0x08200000u   /* below the runtime's stacks in kernel RAM */
+#define GP_DISPLAY    0x082a0000u
+#define GP_RANGE      0x082f0000u
+#define GP_CODEC_PTR  0x082f0010u
+static char s_gp_path[1024];
+static struct { MtPlay m; int64_t held_pts; int live, stopped; } s_gp;
+
+static void gp_put16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void gp_put32(uint8_t *p, uint32_t v) { gp_put16(p, v); gp_put16(p + 2, v >> 16); }
+
+/* One loaded segment of `jr ra` stubs and the module info; no export table (the two readers of a
+ * fixed-address module's table disagree on its base, see write_lifecycle_prx in
+ * hle_thread_selftest.c), so the exports go into the same registry by hand. */
+static int gp_write_module(void) {
+    enum { SEG = 0x80, INFO = 0x180, NAMES = 0x1c0, SECTIONS = 0x200, SIZE = 0x280 };
+    static const char names[] = "\0.rodata.sceModuleInfo\0.shstrtab";
+    static const uint8_t ident[7] = { 0x7f, 'E', 'L', 'F', 1, 1, 1 };
+    uint8_t f[SIZE];
+    memset(f, 0, sizeof(f));
+    memcpy(f, ident, sizeof(ident));
+    gp_put16(f + 16, 0xffa0u); gp_put16(f + 18, 8u); gp_put32(f + 20, 1u);
+    gp_put32(f + 28, 0x34u); gp_put32(f + 32, SECTIONS);
+    gp_put16(f + 40, 52u); gp_put16(f + 42, 32u); gp_put16(f + 44, 1u);
+    gp_put16(f + 46, 40u); gp_put16(f + 48, 3u); gp_put16(f + 50, 2u);
+    uint8_t *ph = f + 0x34;
+    gp_put32(ph, 1u); gp_put32(ph + 4, SEG); gp_put32(ph + 12, INFO);
+    gp_put32(ph + 16, GP_IMAGE_SIZE); gp_put32(ph + 20, GP_IMAGE_SIZE); gp_put32(ph + 24, 5u); gp_put32(ph + 28, 4u);
+    for (uint32_t at = 0; at < 0x100u; at += 8u) gp_put32(f + SEG + at, 0x03e00008u);
+    memcpy(f + INFO + 4, "guest_player", 13u);
+    memcpy(f + NAMES, names, sizeof(names));
+    uint8_t *sh = f + SECTIONS;
+    gp_put32(sh, 1u); gp_put32(sh + 4, 3u); gp_put32(sh + 8, 0x40u); gp_put32(sh + 12, INFO - SEG);
+    gp_put32(sh + 16, INFO); gp_put32(sh + 20, 52u);
+    gp_put32(sh + 40, 23u); gp_put32(sh + 44, 3u); gp_put32(sh + 56, NAMES);
+    gp_put32(sh + 60, (uint32_t)sizeof(names)); gp_put32(sh + 72, 1u);
+    FILE *out = fopen(s_gp_path, "wb");
+    if (!out) return 0;
+    const int ok = fwrite(f, 1, sizeof(f), out) == sizeof(f);
+    return fclose(out) == 0 && ok;
+}
+
+static void gp_create(CpuState *s) {
+    MEM_W32(s->r[4], s->r[4]);
+    s_gp.live = 1;
+    s->r[2] = 0u;
+}
+/* The module reads the file itself: no header reaches sceMpeg. */
+static void gp_set_psmf(CpuState *s) {
+    MtPlay *m = &s_gp.m;
+    memset(m, 0, sizeof(*m));
+    m->at = MT_BLOCK(0);
+    s_mt_source[0].next = 0u;
+    s_gp.held_pts = -1;
+    s_gp.stopped = 0;
+    MEM_W32(m->at + MT_DESC, 0u);
+    const int ok = mpeg_ringbuffer_construct(m->at + MT_RING, MT_RING_PACKETS, m->at + MT_RING_DATA,
+                                             MT_RING_PACKETS * MPEG_RING_BYTES_PER_PKT, MT_CALLBACK, 0u) == 0u &&
+                   mpeg_create(m->at + MT_DESC, m->at + MT_DATA, 0x10000u, m->at + MT_RING, MT_STRIDE, 0u, 0u) == 0u;
+    s->r[2] = ok ? 0u : AV_ERR_STATUS;
+}
+static void gp_start(CpuState *s) {
+    MtPlay *m = &s_gp.m;
+    m->avc = mt_import(m, NID_MPEG_REGIST, MPEG_AVC_STREAM, 0u, 0u, 0u);
+    m->atrac = mt_import(m, NID_MPEG_REGIST, MPEG_ATRAC_STREAM, 0u, 0u, 0u);
+    MEM_W32(GP_CODEC_PTR, GP_YCBCR);
+    set_range(GP_RANGE, 0, 0, (int32_t)(FIX_W_MBS * 16u), (int32_t)(FIX_H_MBS * 16u));
+    s->r[2] = mt_import(m, NID_INIT_YCBCR, 1u, 480u, 272u, GP_YCBCR);
+}
+static void gp_update(CpuState *s) {
+    MtPlay *m = &s_gp.m;
+    const uint32_t room = guest_mpeg_import(NID_MPEG_RINGBUFFER_AVAIL, m->at + MT_RING, 0u, 0u, 0u, 0u);
+    if (room && s_mt_source[0].next < s_mt_source[0].packets)
+        (void)guest_mpeg_import(NID_MPEG_RINGBUFFER_PUT, m->at + MT_RING, room, room, 0u, 0u);
+    s->r[2] = 0u;
+}
+/* GetVideoData: the decoder hands over the picture of the unit before, and its stop the last one. */
+static void gp_get_video(CpuState *s) {
+    MtPlay *m = &s_gp.m;
+    const uint32_t video = s->r[5], au = m->at + MT_AU, init = m->at + MT_INIT;
+    const int64_t pts = s_gp.held_pts;
+    s->r[2] = AV_ERR_NO_DATA;
+    MEM_W32(init, 0u);
+    if (mt_import(m, NID_MPEG_GET_AVC_AU, m->avc, au, m->at + MT_ATTR, 0u) == 0u) {
+        if (mt_import(m, NID_DECODE_YCBCR, au, GP_CODEC_PTR, init, 0u) != 0u) return;
+        s_gp.held_pts = au_read_pts(au);
+    } else if (!s_gp.stopped && s_mt_source[0].next == s_mt_source[0].packets &&
+               guest_mpeg_import(NID_MPEG_RINGBUFFER_AVAIL, m->at + MT_RING, 0u, 0u, 0u, 0u) == MT_RING_PACKETS) {
+        s_gp.stopped = 1;
+        if (mt_import(m, NID_STOP_YCBCR, GP_CODEC_PTR, init, 0u, 0u) != 0u) return;
+    }
+    if (MEM_R32(init) != 1u ||
+        mt_import(m, NID_CSC, GP_YCBCR, GP_RANGE, MEM_R32(video), MEM_R32(video + 4u)) != 0u) return;
+    MEM_W32(video + 8u, (uint32_t)(pts - FIX_BASE));
+    s->r[2] = 0u;
+}
+static void gp_get_audio(CpuState *s) {
+    MtPlay *m = &s_gp.m;
+    const uint32_t pcm = s->r[5];
+    const int ok = mt_import(m, NID_MPEG_GET_ATRAC_AU, m->atrac, m->at + MT_AAU, m->at + MT_ATTR, 0u) == 0u &&
+                   mt_import(m, NID_MPEG_ATRAC_DECODE, m->at + MT_AAU, pcm, 0u, 0u) == 0u;
+    s->r[2] = ok ? 0u : AV_ERR_NO_DATA;
+}
+static void gp_delete(CpuState *s) {
+    s_gp.live = 0;
+    MEM_W32(s->r[4], 0u);
+    s->r[2] = mpeg_delete(s_gp.m.at + MT_DESC);
+}
+static const struct { uint32_t nid; RecompFn fn; } k_gp_exports[] = {
+    { AV_NID_CREATE, gp_create },       { AV_NID_SET_PSMF, gp_set_psmf },   { AV_NID_START, gp_start },
+    { AV_NID_UPDATE, gp_update },       { AV_NID_GET_VIDEO, gp_get_video }, { AV_NID_GET_AUDIO, gp_get_audio },
+    { AV_NID_DELETE, gp_delete },
+};
+#define GP_EXPORTS (sizeof(k_gp_exports) / sizeof(k_gp_exports[0]))
+
+/* What a title does with a player, whoever serves it. */
+static int gp_title_plays(MtPlay *seen) {
+    memset(seen, 0, sizeof(*seen));
+    lc_prepare_guest();
+    MEM_W32(AV_VIDEO, MT_STRIDE);
+    MEM_W32(AV_VIDEO + 4u, GP_DISPLAY);
+    if (guest_mpeg_import(AV_NID_CREATE, AV_PLAYER, AV_CREATE, 0, 0, 0) != 0u ||
+        guest_mpeg_import(AV_NID_SET_PSMF, AV_PLAYER, AV_PATH, 0, 0, 0) != 0u ||
+        guest_mpeg_import(AV_NID_START, AV_PLAYER, AV_CONFIG, 0, 0, 0) != 0u) return 0;
+    for (int guard = 0; guard < 8 * (AV_PICTURES + AV_AUDIO_BLOCKS); guard++) {
+        (void)guest_mpeg_import(AV_NID_UPDATE, AV_PLAYER, 0, 0, 0, 0);
+        if (guest_mpeg_import(AV_NID_GET_VIDEO, AV_PLAYER, AV_VIDEO, 0, 0, 0) == 0u) {
+            const int i = seen->pictures < AV_PICTURES ? seen->pictures : AV_PICTURES;
+            seen->picture[i] = mt_picture_hash(GP_DISPLAY);
+            seen->picture_pts[i] = MEM_R32(AV_VIDEO + 8u);
+            seen->pictures++;
+        }
+        if (guest_mpeg_import(AV_NID_GET_AUDIO, AV_PLAYER, AV_AUDIO, 0, 0, 0) == 0u) {
+            const int i = seen->blocks < AV_AUDIO_BLOCKS ? seen->blocks : AV_AUDIO_BLOCKS;
+            seen->block[i] = mt_hash(0u, (const uint8_t *)SR_HOST(AV_AUDIO), MPEG_ATRAC_ES_OUTPUT_SIZE);
+            seen->blocks++;
+        }
+    }
+    return 1;
+}
+
+static void test_guest_player_module_over_sce_mpeg(void) {
+    static MtPlay host, guest;
+    if (!sr_h264_backend_available()) {
+        media_skip("the guest player module needs a real H.264 backend\n");
+        return;
+    }
+    mpeg_finish();
+    if (!mt_open_sources() || !gp_write_module()) {
+        CHECK(0, "guest-player: the movie and the module are written");
+        mt_close_sources();
+        return;
+    }
+    s_player_image = s_mt_source[0].image;
+    s_player_image_size = s_mt_source[0].size;
+    CHECK(gp_title_plays(&host) && host.pictures == AV_PICTURES && host.blocks == AV_AUDIO_BLOCKS &&
+              guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0) == 0u,
+          "guest-player: with no module the host player delivers the whole movie");
+    sr_loaded_end_set(0x08800000u);   /* the main program's end: the loader reserves above it */
+    for (int cycle = 0; cycle < 2; cycle++) {
+        const int loaded = load_prx_image(s_gp_path, GP_BASE, "guest-player");
+        if (loaded < 0) break;   /* the focused media build links no module loader */
+        CHECK(loaded == 1, "guest-player: the module image loads");
+        if (loaded != 1) break;
+        for (uint32_t i = 0; i < GP_EXPORTS; i++) {
+            if (!cycle) {
+                CHECK(sr_exec_span_register(GP_BASE + 8u * i, GP_BASE + 8u * i + 8u),
+                      "guest-player: the export is guest code");
+                sr_register(GP_BASE + 8u * i, k_gp_exports[i].fn);
+            }
+            CHECK(sr_hle_register_late_import(k_gp_exports[i].nid, GP_BASE + 8u * i),
+                  "guest-player: the export is published");
+        }
+        mark_module_started(GP_BASE);
+        const unsigned long calls = s_psmf_calls, videos = s_psmf_getvideo, audios = s_psmf_getaudio;
+        CHECK(gp_title_plays(&guest) && s_gp.live && s_psmf_calls == calls && s_psmf_getvideo == videos &&
+                  s_psmf_getaudio == audios,
+              "guest-player: the started module serves the title and the host player is never entered");
+        CHECK(guest.pictures == AV_PICTURES && guest.blocks == AV_AUDIO_BLOCKS && mt_same(&host, &guest),
+              "guest-player: the module delivers the pictures, times and blocks the host player does");
+        const Mpeg *ctx = mpeg_find(s_gp.m.at + MT_DESC);
+        CHECK(ctx && ctx->totalPackets == 0u && ctx->h264Units == AV_PICTURES &&
+                  ctx->picDelivered == AV_PICTURES && ctx->unitsNoPicture == 0 && mpeg_pictures_add_up(ctx) &&
+                  ctx->audioDecoded == AV_AUDIO_BLOCKS && mpeg_audio_adds_up(ctx),
+              "guest-player: every unit sceMpeg took from it was delivered");
+        int contexts = 0;
+        CHECK(guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0) == 0u && !s_gp.live,
+              "guest-player: the module's own Delete runs");
+        for (int i = 0; i < 8; i++) contexts += s_mpeg[i].used;
+        unload_prx_image(GP_BASE);
+        int back = 1;
+        for (uint32_t i = 0; i < GP_EXPORTS; i++)
+            back &= sr_hle_resolve_late_import(k_gp_exports[i].nid) == SR_HLE_LATE_BUILTIN;
+        CHECK(!contexts && back, "guest-player: after Delete and unload no sceMpeg context and no export is left");
+        CHECK(gp_title_plays(&guest) && !s_gp.live && s_psmf_calls > calls && mt_same(&host, &guest) &&
+                  guest.pictures == AV_PICTURES && guest.blocks == AV_AUDIO_BLOCKS &&
+                  guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0) == 0u,
+              "guest-player: with the module gone the host player serves the title again");
+    }
+    remove(s_gp_path);
+    s_player_image = NULL;
+    s_player_image_size = 0;
     mpeg_finish();
     mt_close_sources();
 }
@@ -8728,6 +8948,8 @@ int main(int argc, char **argv) {
     test_mpeg_flush_restarts_the_video();
     test_mpeg_two_movies_at_once();
     test_mpeg_audio_units_add_up();
+    snprintf(s_gp_path, sizeof(s_gp_path), "%s.guest_player.prx", argv[0]);
+    test_guest_player_module_over_sce_mpeg();
     test_mpeg_h264_instances_return_to_the_pool();
     test_mpeg_create_refusal_writes_nothing();
     test_mpeg_unregist_keeps_the_registered_atrac_demux();
