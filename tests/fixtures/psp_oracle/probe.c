@@ -164,6 +164,8 @@ PSP_MODULE_INFO("NAKAGAWA_PSP_ORACLE", 0, 1, 0);
 #define PSP_ORACLE_CASE_AT3_SYNTH_SWEEP 177
 /* #2135, #2054: SAS voice and WithMix volumes, pitch over VAG block ends and in PCM; see run_sas_mix. */
 #define PSP_ORACLE_CASE_SAS_MIX 155
+/* #322: ATRAC3 voices in SAS, built from the same synthetic frames as 177; see run_sas_atrac3. */
+#define PSP_ORACLE_CASE_SAS_ATRAC3 214
 /* #286: the Media Engine boundary words (sceVideocodec, sceMpegbase, sceAudiocodec); see run_vcodec_words. */
 #define PSP_ORACLE_CASE_VCODEC_WORDS 160
 
@@ -417,6 +419,8 @@ static void emit(int emulated, const char *text) {
 #define PROBE_HOST0_LOG "host0:/sas_adsr_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_MIX
 #define PROBE_HOST0_LOG "host0:/sas_mix_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_ATRAC3
+#define PROBE_HOST0_LOG "host0:/sas_atrac3_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
 #define PROBE_HOST0_LOG "host0:/vcodec_words_log.txt"
 #endif
@@ -11696,46 +11700,7 @@ static void run_at3_delay_sweep(int emulated) {
 }
 #endif
 
-#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_SYNTH_SWEEP
-#include <pspatrac3.h>
-#include <psputility_avmodules.h>
-/* #3703: what sceAtracSetData, the sound-sample and position queries and every sceAtracDecodeData
-   call return for plain AT3 tracks whose fact delay is 1855 or more, and which decoded samples come
-   out. No game data: each track is built in RAM, a 76-byte RIFF/WAVE header (format 0x0270, two
-   channels, 44100 Hz, 304-byte frames, one sound unit per channel, frame factor 1), an 8-byte fact
-   chunk with the cell's sample count and delay, and the cell's frames, each two synthetic non-silent
-   units from at3_synth_unit (tags 3f + 1 and 3f + 2; tests/native/atrac3p_bridge_selftest.c decodes
-   the same frames through the vendored decoder). Per cell: sceAtracGetAtracID, sceAtracSetData over the
-   whole track, GetSoundSample, GetRemainFrame, GetNextDecodePosition and GetNextSample, then decode
-   calls until the end flag or an error (at most AT3Y_CALLS). Each call's record holds its counts, an
-   FNV-1a hash and the peak of its samples, and 32 samples of each channel, one every 32 frames from
-   the call's first, so an offline comparison with the host decoder's output places them. Every call
-   is preceded by a durable step marker. Ends in the normal teardown. */
-#define AT3Y_HEADER 76u
-#define AT3Y_FRAME 304u
-#define AT3Y_MAX_FRAMES 8u
-#define AT3Y_CALLS 10
-static unsigned char s_at3y_track[AT3Y_HEADER + AT3Y_MAX_FRAMES * AT3Y_FRAME] __attribute__((aligned(64)));
-static short s_at3y_pcm[2 * 1024] __attribute__((aligned(64)));
-
-struct at3y_cell {
-    uint32_t frames;
-    uint32_t samples;
-    uint32_t delay;
-};
-
-/* Delays from 0 to 3072 over 8 frames; then, for each delay #3703 names (1855, 1914, 1978, 1979),
-   the fit boundary (samples + delay + 69 = frames x 1024) and one sample past it, the shapes the
-   2026-12-04 run measured with silent frames; and 3000 at its boundary. */
-static const struct at3y_cell k_at3y_cells[] = {
-    {8u, 4096u, 0u}, {8u, 4096u, 955u}, {8u, 4096u, 1024u}, {8u, 4096u, 1387u},
-    {8u, 4096u, 1855u}, {8u, 4096u, 1914u}, {8u, 4096u, 1978u}, {8u, 4096u, 1979u},
-    {8u, 4096u, 2000u}, {8u, 4096u, 2047u}, {8u, 4096u, 2048u}, {8u, 4096u, 3000u},
-    {8u, 4096u, 3072u}, {4u, 2172u, 1855u}, {4u, 2173u, 1855u}, {3u, 1089u, 1914u},
-    {3u, 1090u, 1914u}, {4u, 2049u, 1978u}, {4u, 2050u, 1978u}, {4u, 2048u, 1979u},
-    {4u, 2049u, 1979u}, {5u, 2051u, 3000u},
-};
-
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_SYNTH_SWEEP || PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_ATRAC3
 /* at3-synth (#3703), the same text in tests/native/atrac3p_bridge_selftest.c and
  * tests/fixtures/psp_oracle/probe.c (tools/test_psp_oracle.py compares them): one channel's sound
  * unit of a plain (not joint-stereo) ATRAC3 frame that decodes to a non-silent, project-authored
@@ -11777,6 +11742,47 @@ static void at3_synth_unit(uint8_t *unit, uint32_t bytes, uint32_t tag)
     }
 }
 /* at3-synth end */
+#endif
+
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_SYNTH_SWEEP
+#include <pspatrac3.h>
+#include <psputility_avmodules.h>
+/* #3703: what sceAtracSetData, the sound-sample and position queries and every sceAtracDecodeData
+   call return for plain AT3 tracks whose fact delay is 1855 or more, and which decoded samples come
+   out. No game data: each track is built in RAM, a 76-byte RIFF/WAVE header (format 0x0270, two
+   channels, 44100 Hz, 304-byte frames, one sound unit per channel, frame factor 1), an 8-byte fact
+   chunk with the cell's sample count and delay, and the cell's frames, each two synthetic non-silent
+   units from at3_synth_unit (tags 3f + 1 and 3f + 2; tests/native/atrac3p_bridge_selftest.c decodes
+   the same frames through the vendored decoder). Per cell: sceAtracGetAtracID, sceAtracSetData over the
+   whole track, GetSoundSample, GetRemainFrame, GetNextDecodePosition and GetNextSample, then decode
+   calls until the end flag or an error (at most AT3Y_CALLS). Each call's record holds its counts, an
+   FNV-1a hash and the peak of its samples, and 32 samples of each channel, one every 32 frames from
+   the call's first, so an offline comparison with the host decoder's output places them. Every call
+   is preceded by a durable step marker. Ends in the normal teardown. */
+#define AT3Y_HEADER 76u
+#define AT3Y_FRAME 304u
+#define AT3Y_MAX_FRAMES 8u
+#define AT3Y_CALLS 10
+static unsigned char s_at3y_track[AT3Y_HEADER + AT3Y_MAX_FRAMES * AT3Y_FRAME] __attribute__((aligned(64)));
+static short s_at3y_pcm[2 * 1024] __attribute__((aligned(64)));
+
+struct at3y_cell {
+    uint32_t frames;
+    uint32_t samples;
+    uint32_t delay;
+};
+
+/* Delays from 0 to 3072 over 8 frames; then, for each delay #3703 names (1855, 1914, 1978, 1979),
+   the fit boundary (samples + delay + 69 = frames x 1024) and one sample past it, the shapes the
+   2026-12-04 run measured with silent frames; and 3000 at its boundary. */
+static const struct at3y_cell k_at3y_cells[] = {
+    {8u, 4096u, 0u}, {8u, 4096u, 955u}, {8u, 4096u, 1024u}, {8u, 4096u, 1387u},
+    {8u, 4096u, 1855u}, {8u, 4096u, 1914u}, {8u, 4096u, 1978u}, {8u, 4096u, 1979u},
+    {8u, 4096u, 2000u}, {8u, 4096u, 2047u}, {8u, 4096u, 2048u}, {8u, 4096u, 3000u},
+    {8u, 4096u, 3072u}, {4u, 2172u, 1855u}, {4u, 2173u, 1855u}, {3u, 1089u, 1914u},
+    {3u, 1090u, 1914u}, {4u, 2049u, 1978u}, {4u, 2050u, 1978u}, {4u, 2048u, 1979u},
+    {4u, 2049u, 1979u}, {5u, 2051u, 3000u},
+};
 
 static void at3y_put16(unsigned char *p, uint32_t v)
 {
@@ -13517,6 +13523,616 @@ static void run_sas_mix(int emulated) {
         (void)sceUtilityUnloadAvModule(PSP_AV_MODULE_AVCODEC);
     }
     probe_step(emulated, "sas-mix", "park");
+    probe_teardown(emulated);
+}
+#endif
+
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_ATRAC3
+#include <pspatrac3.h>
+#include <pspsascore.h>
+#include <psputility_avmodules.h>
+/* #322: what SAS does with an ATRAC3 voice where the public recordings of a PSP (pspautotests
+   audio/atrac/sas and sasstream) say nothing: the answers in other states, the words the calls write
+   into the ATRAC context, and the samples themselves. No game data: every track is built in RAM, a
+   76-byte RIFF/WAVE header (format 0x0270, one channel, 44100 Hz, 152-byte frames), its fact sample
+   count and delay, and synthetic frames from at3_synth_unit (tag 3f + 1; the stereo track of the
+   stereo cell has a second unit, tag 3f + 2). One core, grain 256, 32 voices, output mode 0, is
+   initialised fresh for each cell; the voice is 0 unless a cell says otherwise.
+
+   A voice is bound the way those recordings bind it: the context's state byte set to 0x10,
+   __sceSasSetVoiceATRAC3, then buffer += streamOff, loopNum = the voice, curFileOff +=
+   streamDataByte, secondBuffer = 0xffffffff, SetADSR(15, 0x40000000, 0, 0, release), KeyOn. No cell
+   hands SAS a frame that does not decode, a null pointer or an unaligned context, and a cell of
+   refusals never runs the core on what it set up.
+
+   Records (test_id PSP-SAS-004), 32 words unless the line says otherwise. PASS: the cell's calls ran
+   and were recorded, nothing is compared on the console; SKIP: the same shape, with a module, an
+   ATRAC ID or a track missing. Unused words are 0.
+   - sas-at3-load (5 words): AVCODEC, SASCORE and ATRAC3PLUS loads, init, grain.
+   - sas-at3-ctx-<when>-a and -b: the context's 64 words after SetData (set), after
+     SetVoiceATRAC3 (bind), after the first core call (core1), after 8 core calls (core8) and after
+     UnsetATRAC3 (unset).
+   - sas-at3-r-<name>: the answers of one group of calls, in the order the code makes them.
+   - sas-at3-dec-pNN: the reference, the left samples of sceAtracDecodeData over the same track.
+   - sas-at3-<run>-calls: the setup answers, the number of grains run and the teardown's answers.
+   - sas-at3-<run>-gNN: 8 words for each of 4 grains: the core's answer, the end flag, the envelope
+     height, the pause flag, the FNV-1a hash of the left samples, their peak, the first sample that is
+     not 0 (256: none), and the frames whose right sample differs from the left.
+   - sas-at3-<run>-pNN: 64 left samples, two per word, from the first grain on.
+   - sas-at3-done (out0: the record count before it). */
+#define SA3_GRAIN 256
+#define SA3_WORDS 32u
+#define SA3_HEADER 76u
+#define SA3_FRAME 152u
+#define SA3_MAX_FRAMES 20u
+#define SA3_FIRST (SA3_HEADER + 8u * SA3_FRAME + SA3_FRAME / 2u)   /* the first part of a streamed track */
+#define SA3_MAX_GRAINS 88u
+#define SA3_PCM_GRAINS 16u
+#define SA3_DEC_CALLS 6u
+#define SA3_LINE_MAX 800
+#define SA3_TEST_ID "PSP-SAS-004"
+_Static_assert(sizeof("NAKAGAWA_PSP_TEST schema=1 test_id=" SA3_TEST_ID " case_id= status=SKIP "
+                      "result=0x00000000") + 40u + SA3_WORDS * sizeof(" out31=0x00000000") + 2u
+                   <= SA3_LINE_MAX, "a sas-atrac3 record fits its line buffer");
+
+static SceSasCore s_sa3_core __attribute__((aligned(64)));
+static unsigned char s_sa3_track[SA3_HEADER + SA3_MAX_FRAMES * SA3_FRAME] __attribute__((aligned(64)));
+static unsigned char s_sa3_part[SA3_MAX_FRAMES * SA3_FRAME] __attribute__((aligned(64)));
+static unsigned char s_sa3_vag[64u * 16u] __attribute__((aligned(64)));
+static short s_sa3_pcm[2 * 1024] __attribute__((aligned(64)));
+static short s_sa3_out[2 * SA3_GRAIN] __attribute__((aligned(64)));
+static short s_sa3_left[SA3_PCM_GRAINS * SA3_GRAIN];
+static uint32_t s_sa3_grain[SA3_MAX_GRAINS][8];
+static uint32_t s_sa3_records;
+
+static void sa3_put16(unsigned char *p, uint32_t v)
+{
+    p[0] = (unsigned char)(v & 0xffu);
+    p[1] = (unsigned char)((v >> 8) & 0xffu);
+}
+
+static void sa3_put32(unsigned char *p, uint32_t v)
+{
+    sa3_put16(p, v & 0xffffu);
+    sa3_put16(p + 2, v >> 16);
+}
+
+/* One track in s_sa3_track; returns its size. */
+static uint32_t sa3_build(uint32_t channels, uint32_t frames, uint32_t samples, uint32_t delay)
+{
+    const uint32_t align = channels * SA3_FRAME;
+    const uint32_t bytes = SA3_HEADER + frames * align;
+    unsigned char *h = s_sa3_track;
+    if (bytes > sizeof(s_sa3_track)) return 0u;
+    memset(h, 0, sizeof(s_sa3_track));
+    memcpy(h, "RIFF", 4);
+    sa3_put32(h + 4, bytes - 8u);
+    memcpy(h + 8, "WAVEfmt ", 8);
+    sa3_put32(h + 16, 32u);
+    sa3_put16(h + 20, 0x0270u);
+    sa3_put16(h + 22, channels);
+    sa3_put32(h + 24, 44100u);
+    sa3_put32(h + 28, 44100u * align / 1024u);
+    sa3_put16(h + 32, align);
+    sa3_put16(h + 36, 14u);               /* cbSize */
+    sa3_put16(h + 38, 1u);                /* extension version */
+    sa3_put32(h + 40, channels * 2048u);  /* 1024 samples of 16 bits per channel */
+    sa3_put16(h + 48, 1u);                /* frame factor; the mode words stay 0: a unit per channel */
+    memcpy(h + 52, "fact", 4);
+    sa3_put32(h + 56, 8u);
+    sa3_put32(h + 60, samples);
+    sa3_put32(h + 64, delay);
+    memcpy(h + 68, "data", 4);
+    sa3_put32(h + 72, frames * align);
+    for (uint32_t f = 0; f < frames; f++) {
+        for (uint32_t c = 0; c < channels; c++) {
+            at3_synth_unit(h + SA3_HEADER + f * align + c * SA3_FRAME, SA3_FRAME, 3u * f + 1u + c);
+        }
+    }
+    return bytes;
+}
+
+/* The calls of sceAtrac3plus this case makes, as one import block: PSPSDK's libpspatrac3.a has no
+   stub for _sceAtracGetContextAddress, and two blocks for one library leave the stubs out of order.
+   Same layout as PSPSDK's pspimport.s IMPORT_START / IMPORT_FUNC; NIDs as in src/rt/nid_names.h. */
+#define SA3_STUB(nid, name)                                                   \
+    ".set push\n\t.set noreorder\n\t"                                         \
+    ".section .sceStub.text, \"ax\", @progbits\n\t"                          \
+    ".globl " #name "\n\t.type " #name ", @function\n\t"                     \
+    ".ent " #name ", 0\n" #name ":\n\t"                                      \
+    ".word __stub_module_sa3_sceAtrac3plus\n\t.word " #nid "\n\t"          \
+    ".end " #name "\n\t.size " #name ", .-" #name "\n\t"                     \
+    ".section .rodata.sceNid, \"a\"\n\t"                                     \
+    ".word " #nid "\n\t.set pop\n\t"
+__asm__(
+    ".set push\n\t"
+    ".section .rodata.sceResident, \"a\"\n\t"
+    ".word 0\n"
+    "__stub_modulestr_sa3_sceAtrac3plus:\n\t"
+    ".asciz \"sceAtrac3plus\"\n\t"
+    ".align 2\n\t"
+    ".section .lib.stub, \"a\", @progbits\n\t"
+    ".global __stub_module_sa3_sceAtrac3plus\n"
+    "__stub_module_sa3_sceAtrac3plus:\n\t"
+    ".word __stub_modulestr_sa3_sceAtrac3plus\n\t"
+    ".word 0x00090000\n\t"
+    ".word 0x5\n\t"
+    ".word __executable_start\n\t"
+    ".word __executable_start\n\t"
+    ".set pop\n\t"
+    SA3_STUB(0x780F88D1, sceAtracGetAtracID)
+    SA3_STUB(0x0E2A73AB, sceAtracSetData)
+    SA3_STUB(0x6A8C3CD5, sceAtracDecodeData)
+    SA3_STUB(0x9AE849A7, sceAtracGetRemainFrame)
+    SA3_STUB(0x36FAABFB, sceAtracGetNextSample)
+    SA3_STUB(0x61EB33F5, sceAtracReleaseAtracID)
+    SA3_STUB(0x231FC6B7, _sceAtracGetContextAddress)
+    ".text\n");
+extern unsigned char *_sceAtracGetContextAddress(int atracID);
+
+/* The context: 0x80 codec bytes, then the info block, whose offsets PPSSPP's Core/HLE/AtracBase.h
+   (SceAtracIdInfo) and pspautotests' atrac.h both give. */
+#define SA3_INFO 0x80u
+#define SA3_STATE (SA3_INFO + 0x15u)
+#define SA3_CUR_FILE_OFF (SA3_INFO + 0x20u)
+#define SA3_LOOP_NUM (SA3_INFO + 0x28u)
+#define SA3_STREAM_BYTES (SA3_INFO + 0x2cu)
+#define SA3_STREAM_OFF (SA3_INFO + 0x30u)
+#define SA3_BUFFER (SA3_INFO + 0x38u)
+#define SA3_SECOND_BUFFER (SA3_INFO + 0x3cu)
+
+static void sa3_record(int emulated, const char *case_id, const char *status, const uint32_t *out,
+                       uint32_t count)
+{
+    char line[SA3_LINE_MAX];
+    int used = snprintf(line, sizeof(line),
+                        "NAKAGAWA_PSP_TEST schema=1 test_id=" SA3_TEST_ID " case_id=%s status=%s "
+                        "result=0x00000000", case_id, status);
+    for (uint32_t i = 0; i < count && used > 0 && used < (int)sizeof(line) - 24; i++) {
+        used += snprintf(line + used, sizeof(line) - (size_t)used, " out%u=0x%08x",
+                         (unsigned int)i, (unsigned int)out[i]);
+    }
+    if (used <= 0 || used >= (int)sizeof(line) - 2) return;
+    line[used++] = '\n';
+    line[used] = '\0';
+    s_sa3_records++;
+    probe_emit_durable(emulated, line, (size_t)used);
+}
+
+static uint32_t sa3_word(const unsigned char *ctx, uint32_t off)
+{
+    return *(const volatile uint32_t *)(const void *)(ctx + off);
+}
+
+static void sa3_set_word(unsigned char *ctx, uint32_t off, uint32_t value)
+{
+    *(volatile uint32_t *)(void *)(ctx + off) = value;
+}
+
+/* An AT3 ID with the first `given` bytes of the track set; ctx stays 0 when a call refused. */
+struct sa3_atrac {
+    int id, set_rc;
+    unsigned char *ctx;
+};
+
+static struct sa3_atrac sa3_open(uint32_t given)
+{
+    struct sa3_atrac a = {sceAtracGetAtracID(PSP_ATRAC_AT3), -1, 0};
+    if (a.id < 0) return a;
+    sceKernelDcacheWritebackInvalidateAll();
+    a.set_rc = sceAtracSetData(a.id, s_sa3_track, given);
+    if (a.set_rc == 0) a.ctx = _sceAtracGetContextAddress(a.id);
+    return a;
+}
+
+/* A released ID needs a state other than 0x10 (sasstream: 0x80630005 with it). */
+static int sa3_close(const struct sa3_atrac *a)
+{
+    if (a->id < 0) return a->id;
+    if (a->ctx) a->ctx[SA3_STATE] = 1u;
+    return sceAtracReleaseAtracID(a->id);
+}
+
+static int sa3_init(void)
+{
+    return __sceSasInit(&s_sa3_core, SA3_GRAIN, 32, PSP_SAS_OUTPUTMODE_STEREO, PSP_SAS_SAMPLE_RATE);
+}
+
+static int sa3_bind(const struct sa3_atrac *a, int voice)
+{
+    a->ctx[SA3_STATE] = 0x10u;
+    return __sceSasSetVoiceATRAC3(&s_sa3_core, voice, a->ctx);
+}
+
+/* What the recordings write into the context after the bind. */
+static void sa3_adjust(const struct sa3_atrac *a, int voice)
+{
+    sa3_set_word(a->ctx, SA3_BUFFER, sa3_word(a->ctx, SA3_BUFFER) + sa3_word(a->ctx, SA3_STREAM_OFF));
+    sa3_set_word(a->ctx, SA3_LOOP_NUM, (uint32_t)voice);
+    sa3_set_word(a->ctx, SA3_CUR_FILE_OFF,
+                 sa3_word(a->ctx, SA3_CUR_FILE_OFF) + sa3_word(a->ctx, SA3_STREAM_BYTES));
+    sa3_set_word(a->ctx, SA3_SECOND_BUFFER, 0xffffffffu);
+}
+
+static void sa3_context(int emulated, const char *when, const char *status, const unsigned char *ctx)
+{
+    uint32_t words[SA3_WORDS];
+    char case_id[48];
+    for (uint32_t half = 0; half < 2u; half++) {
+        for (uint32_t i = 0; i < SA3_WORDS; i++) {
+            words[i] = ctx ? sa3_word(ctx, 4u * (half * SA3_WORDS + i)) : 0u;
+        }
+        (void)snprintf(case_id, sizeof(case_id), "sas-at3-ctx-%s-%c", when, half ? 'b' : 'a');
+        sa3_record(emulated, case_id, status, words, SA3_WORDS);
+    }
+}
+
+static void sa3_contexts(int emulated, int ready)
+{
+    static const char *const k_when[5] = {"set", "bind", "core1", "core8", "unset"};
+    static unsigned char copy[5][0x100];
+    const uint32_t bytes = sa3_build(1u, 8u, 4096u, 0u);
+    struct sa3_atrac a = {-1, -1, 0};
+    memset(copy, 0, sizeof(copy));
+    probe_step(emulated, "sas-atrac3", "contexts");
+    if (ready && sa3_init() == 0) a = sa3_open(bytes);
+    if (a.ctx) {
+        memcpy(copy[0], a.ctx, 0x100);
+        (void)sa3_bind(&a, 0);
+        memcpy(copy[1], a.ctx, 0x100);
+        sa3_adjust(&a, 0);
+        (void)__sceSasSetADSR(&s_sa3_core, 0, PSP_SAS_ADSR_EVERYTHING, 0x40000000, 0, 0, 0x10000);
+        (void)__sceSasSetKeyOn(&s_sa3_core, 0);
+        for (uint32_t g = 0; g < 8u; g++) {
+            (void)__sceSasCore(&s_sa3_core, s_sa3_out);
+            if (g == 0u) memcpy(copy[2], a.ctx, 0x100);
+        }
+        memcpy(copy[3], a.ctx, 0x100);
+        (void)__sceSasUnsetATRAC3(&s_sa3_core, 0);
+        memcpy(copy[4], a.ctx, 0x100);
+    }
+    (void)sa3_close(&a);
+    for (uint32_t i = 0; i < 5u; i++) {
+        sa3_context(emulated, k_when[i], a.ctx ? "PASS" : "SKIP", a.ctx ? copy[i] : 0);
+    }
+}
+
+/* The refusal groups. Each starts from a fresh core and its own IDs, and no group runs the core on a
+   voice it changed after the bind. */
+enum { SA3_R_VOICE, SA3_R_STATE, SA3_R_TWICE, SA3_R_OTHER, SA3_R_QUEUE, SA3_R_UNBOUND, SA3_R_VAG,
+       SA3_R_PLAYING, SA3_R_REINIT, SA3_R_STEREO, SA3_R_ATRAC, SA3_R_COUNT };
+static const char *const k_sa3_refusals[SA3_R_COUNT] = {
+    "voice", "state", "twice", "other", "queue", "unbound", "vag", "playing", "reinit", "stereo", "atrac",
+};
+
+static uint32_t sa3_vag(int voice)
+{
+    return (uint32_t)__sceSasSetVoice(&s_sa3_core, voice, s_sa3_vag, (int)sizeof(s_sa3_vag), 1);
+}
+
+static void sa3_refusal(int emulated, uint32_t group, int ready)
+{
+    uint32_t w[SA3_WORDS];
+    uint32_t n = 0;
+    char case_id[48];
+    SceSasCore *core = &s_sa3_core;
+    const uint32_t channels = group == SA3_R_STEREO ? 2u : 1u;
+    const uint32_t bytes = sa3_build(channels, 8u, 4096u, 0u);
+    struct sa3_atrac a = {-1, -1, 0}, b = {-1, -1, 0};
+    for (uint32_t i = 0; i < SA3_WORDS; i++) w[i] = 0u;
+    probe_step(emulated, "sas-atrac3", k_sa3_refusals[group]);
+    if (ready && sa3_init() == 0) a = sa3_open(bytes);
+    if (a.ctx && group == SA3_R_TWICE) b = sa3_open(bytes);
+    if (a.ctx && (group != SA3_R_TWICE || b.ctx)) {
+        switch (group) {
+        case SA3_R_VOICE:
+            w[n++] = (uint32_t)sa3_bind(&a, -1);
+            w[n++] = (uint32_t)sa3_bind(&a, 32);
+            w[n++] = (uint32_t)__sceSasConcatenateATRAC3(core, -1, s_sa3_part, (int)SA3_FRAME);
+            w[n++] = (uint32_t)__sceSasConcatenateATRAC3(core, 32, s_sa3_part, (int)SA3_FRAME);
+            w[n++] = (uint32_t)__sceSasUnsetATRAC3(core, -1);
+            w[n++] = (uint32_t)__sceSasUnsetATRAC3(core, 32);
+            w[n++] = (uint32_t)sa3_bind(&a, 31);
+            w[n++] = (uint32_t)__sceSasUnsetATRAC3(core, 31);
+            break;
+        case SA3_R_STATE:     /* the state SetData left, not 0x10 */
+            w[n++] = a.ctx[SA3_STATE];
+            w[n++] = (uint32_t)__sceSasSetVoiceATRAC3(core, 0, a.ctx);
+            w[n++] = a.ctx[SA3_STATE];
+            w[n++] = (uint32_t)__sceSasUnsetATRAC3(core, 0);
+            w[n++] = a.ctx[SA3_STATE];
+            break;
+        case SA3_R_TWICE:
+            w[n++] = (uint32_t)sa3_bind(&a, 0);
+            w[n++] = (uint32_t)sa3_bind(&a, 0);
+            w[n++] = (uint32_t)sa3_bind(&b, 0);
+            w[n++] = (uint32_t)sa3_bind(&a, 1);
+            w[n++] = (uint32_t)__sceSasUnsetATRAC3(core, 0);
+            w[n++] = (uint32_t)__sceSasUnsetATRAC3(core, 0);
+            w[n++] = (uint32_t)__sceSasUnsetATRAC3(core, 1);
+            w[n++] = (uint32_t)sa3_bind(&b, 0);
+            w[n++] = (uint32_t)__sceSasUnsetATRAC3(core, 0);
+            break;
+        case SA3_R_OTHER:     /* another source for a bound voice */
+            w[n++] = (uint32_t)sa3_bind(&a, 0);
+            w[n++] = sa3_vag(0);
+            w[n++] = (uint32_t)__sceSasSetVoicePCM(core, 0, s_sa3_pcm, 1024, -1);
+            w[n++] = (uint32_t)__sceSasSetNoise(core, 0, 0);
+            w[n++] = (uint32_t)__sceSasUnsetATRAC3(core, 0);
+            w[n++] = sa3_vag(0);
+            break;
+        case SA3_R_QUEUE:     /* a buffer for a track that is all in memory */
+            w[n++] = (uint32_t)sa3_bind(&a, 0);
+            sa3_adjust(&a, 0);
+            w[n++] = (uint32_t)__sceSasConcatenateATRAC3(core, 0, s_sa3_part, (int)SA3_FRAME);
+            w[n++] = sa3_word(a.ctx, SA3_SECOND_BUFFER) == (uint32_t)(uintptr_t)s_sa3_part;
+            w[n++] = sa3_word(a.ctx, SA3_SECOND_BUFFER + 8u);
+            w[n++] = (uint32_t)__sceSasConcatenateATRAC3(core, 0, s_sa3_part, (int)SA3_FRAME);
+            sa3_set_word(a.ctx, SA3_SECOND_BUFFER, 0xffffffffu);
+            w[n++] = (uint32_t)__sceSasConcatenateATRAC3(core, 0, s_sa3_part, 0);
+            sa3_set_word(a.ctx, SA3_SECOND_BUFFER, 0xffffffffu);
+            w[n++] = (uint32_t)__sceSasConcatenateATRAC3(core, 0, s_sa3_part, -1);
+            sa3_set_word(a.ctx, SA3_SECOND_BUFFER, 0xffffffffu);
+            w[n++] = (uint32_t)__sceSasConcatenateATRAC3(core, 0, s_sa3_part + 1, (int)SA3_FRAME);
+            w[n++] = (uint32_t)__sceSasUnsetATRAC3(core, 0);
+            break;
+        case SA3_R_UNBOUND:   /* a voice with no source */
+            w[n++] = (uint32_t)__sceSasUnsetATRAC3(core, 0);
+            w[n++] = (uint32_t)__sceSasConcatenateATRAC3(core, 0, s_sa3_part, (int)SA3_FRAME);
+            break;
+        case SA3_R_VAG:
+            w[n++] = sa3_vag(0);
+            w[n++] = (uint32_t)__sceSasUnsetATRAC3(core, 0);
+            w[n++] = (uint32_t)__sceSasConcatenateATRAC3(core, 0, s_sa3_part, (int)SA3_FRAME);
+            w[n++] = (uint32_t)sa3_bind(&a, 0);
+            w[n++] = (uint32_t)__sceSasUnsetATRAC3(core, 0);
+            break;
+        case SA3_R_PLAYING:   /* a bind over a playing VAG voice */
+            w[n++] = sa3_vag(0);
+            w[n++] = (uint32_t)__sceSasSetADSR(core, 0, PSP_SAS_ADSR_EVERYTHING, 0x40000000, 0, 0, 0x10000);
+            w[n++] = (uint32_t)__sceSasSetKeyOn(core, 0);
+            w[n++] = (uint32_t)__sceSasCore(core, s_sa3_out);
+            w[n++] = (uint32_t)sa3_bind(&a, 0);
+            w[n++] = (uint32_t)__sceSasGetEndFlag(core);
+            w[n++] = (uint32_t)__sceSasUnsetATRAC3(core, 0);
+            w[n++] = (uint32_t)__sceSasGetEndFlag(core);
+            break;
+        case SA3_R_REINIT:    /* __sceSasInit with a voice bound */
+            w[n++] = (uint32_t)sa3_bind(&a, 0);
+            w[n++] = (uint32_t)sa3_init();
+            w[n++] = (uint32_t)sa3_bind(&a, 0);
+            w[n++] = (uint32_t)__sceSasUnsetATRAC3(core, 0);
+            w[n++] = (uint32_t)__sceSasUnsetATRAC3(core, 0);
+            break;
+        case SA3_R_STEREO:
+            w[n++] = a.ctx[SA3_INFO + 0x17u];
+            w[n++] = (uint32_t)sa3_bind(&a, 0);
+            w[n++] = (uint32_t)__sceSasUnsetATRAC3(core, 0);
+            break;
+        default: {            /* sceAtrac calls on an ID whose context SAS holds */
+            int samples = -1, end = -1, remain = -1, next = -1;
+            w[n++] = (uint32_t)sa3_bind(&a, 0);
+            w[n++] = (uint32_t)sceAtracDecodeData(a.id, (u16 *)s_sa3_pcm, &samples, &end, &remain);
+            w[n++] = (uint32_t)samples;
+            w[n++] = (uint32_t)sceAtracGetRemainFrame(a.id, &remain);
+            w[n++] = (uint32_t)remain;
+            w[n++] = (uint32_t)sceAtracGetNextSample(a.id, &next);
+            w[n++] = (uint32_t)next;
+            w[n++] = (uint32_t)sceAtracSetData(a.id, s_sa3_track, bytes);
+            w[n++] = a.ctx[SA3_STATE];
+            w[n++] = (uint32_t)__sceSasUnsetATRAC3(core, 0);
+            break;
+        }
+        }
+    }
+    const int ran = a.ctx != 0 && (group != SA3_R_TWICE || b.ctx != 0);
+    w[SA3_WORDS - 3u] = (uint32_t)a.set_rc;
+    w[SA3_WORDS - 2u] = (uint32_t)sa3_close(&a);
+    if (group == SA3_R_TWICE) w[SA3_WORDS - 1u] = (uint32_t)sa3_close(&b);
+    (void)snprintf(case_id, sizeof(case_id), "sas-at3-r-%s", k_sa3_refusals[group]);
+    sa3_record(emulated, case_id, ran ? "PASS" : "SKIP", w, SA3_WORDS);
+}
+
+/* The runs. given: the bytes SetData gets (0: the whole track); feed: the grain before which the rest
+   is queued. SA3_E_*: what happens before grain `at` and before grain `then`. pcm: grains whose left
+   samples are recorded. */
+enum { SA3_E_NONE, SA3_E_PAUSE, SA3_E_OFF_ON, SA3_E_ON };
+struct sa3_run {
+    const char *name;
+    uint32_t frames, samples, delay, given, feed;
+    int pitch;
+    uint32_t event, at, then, grains, pcm;
+};
+static const struct sa3_run k_sa3_runs[] = {
+    {"plain", 8u, 4096u, 0u, 0u, 0u, 0x1000, SA3_E_NONE, 0u, 0u, 40u, 16u},
+    {"delay", 8u, 4096u, 955u, 0u, 0u, 0x1000, SA3_E_NONE, 0u, 0u, 40u, 4u},
+    {"short", 8u, 2048u, 0u, 0u, 0u, 0x1000, SA3_E_NONE, 0u, 0u, 40u, 0u},
+    {"p0800", 8u, 4096u, 0u, 0u, 0u, 0x0800, SA3_E_NONE, 0u, 0u, 72u, 4u},
+    {"p1800", 8u, 4096u, 0u, 0u, 0u, 0x1800, SA3_E_NONE, 0u, 0u, 28u, 4u},
+    {"pause", 8u, 4096u, 0u, 0u, 0u, 0x1000, SA3_E_PAUSE, 6u, 10u, 44u, 0u},
+    {"off-on", 8u, 4096u, 0u, 0u, 0u, 0x1000, SA3_E_OFF_ON, 6u, 12u, 52u, 0u},
+    {"on-on", 8u, 4096u, 0u, 0u, 0u, 0x1000, SA3_E_ON, 6u, 0u, 44u, 0u},
+    {"on-end", 4u, 1024u, 0u, 0u, 0u, 0x1000, SA3_E_ON, 24u, 0u, 48u, 0u},
+    {"whole", 20u, 16384u, 0u, 0u, 0u, 0x1000, SA3_E_NONE, 0u, 0u, 88u, 0u},
+    {"stream", 20u, 16384u, 0u, SA3_FIRST, 0u, 0x1000, SA3_E_NONE, 0u, 0u, 88u, 0u},
+    {"late", 20u, 16384u, 0u, SA3_FIRST, 40u, 0x1000, SA3_E_NONE, 0u, 0u, 88u, 0u},
+};
+#define SA3_RUN_COUNT (sizeof(k_sa3_runs) / sizeof(k_sa3_runs[0]))
+
+static void sa3_grain(uint32_t g, int rc)
+{
+    uint32_t *w = s_sa3_grain[g];
+    uint32_t hash = 2166136261u, peak = 0u, first = SA3_GRAIN, differ = 0u;
+    for (uint32_t f = 0; f < (uint32_t)SA3_GRAIN; f++) {
+        const int l = s_sa3_out[2u * f], r = s_sa3_out[2u * f + 1u];
+        const uint32_t v = (uint32_t)(uint16_t)l, mag = (uint32_t)(l < 0 ? -l : l);
+        hash = (hash ^ (v & 0xffu)) * 16777619u;
+        hash = (hash ^ (v >> 8)) * 16777619u;
+        if (mag > peak) peak = mag;
+        if (l != 0 && first == (uint32_t)SA3_GRAIN) first = f;
+        if (l != r) differ++;
+        if (g < SA3_PCM_GRAINS) s_sa3_left[g * (uint32_t)SA3_GRAIN + f] = (short)l;
+    }
+    w[0] = (uint32_t)rc;
+    w[1] = (uint32_t)__sceSasGetEndFlag(&s_sa3_core) & 1u;
+    w[2] = (uint32_t)__sceSasGetEnvelopeHeight(&s_sa3_core, 0);
+    w[3] = (uint32_t)__sceSasGetPauseFlag(&s_sa3_core) & 1u;
+    w[4] = hash;
+    w[5] = peak;
+    w[6] = first;
+    w[7] = differ;
+}
+
+static void sa3_samples(int emulated, const char *name, const char *status, const short *left,
+                        uint32_t records)
+{
+    uint32_t words[SA3_WORDS];
+    char case_id[48];
+    for (uint32_t r = 0; r < records; r++) {
+        for (uint32_t i = 0; i < SA3_WORDS; i++) {
+            const short *s = left + 2u * (r * SA3_WORDS + i);
+            words[i] = (uint32_t)(uint16_t)s[0] | ((uint32_t)(uint16_t)s[1] << 16);
+        }
+        (void)snprintf(case_id, sizeof(case_id), "sas-at3-%s-p%02x", name, (unsigned int)r);
+        sa3_record(emulated, case_id, status, words, SA3_WORDS);
+    }
+}
+
+static void sa3_one_run(int emulated, const struct sa3_run *c, int ready)
+{
+    uint32_t w[SA3_WORDS];
+    uint32_t n = 0;
+    char case_id[48];
+    SceSasCore *core = &s_sa3_core;
+    const uint32_t bytes = sa3_build(1u, c->frames, c->samples, c->delay);
+    const uint32_t given = c->given != 0u ? c->given : bytes;
+    struct sa3_atrac a = {-1, -1, 0};
+    for (uint32_t i = 0; i < SA3_WORDS; i++) w[i] = 0u;
+    memset(s_sa3_grain, 0, sizeof(s_sa3_grain));
+    memset(s_sa3_left, 0, sizeof(s_sa3_left));
+    memset(s_sa3_part, 0, sizeof(s_sa3_part));
+    if (bytes > given) memcpy(s_sa3_part, s_sa3_track + given, bytes - given);
+    probe_step(emulated, "sas-atrac3", c->name);
+    if (ready && sa3_init() == 0) a = sa3_open(given);
+    if (a.ctx) {
+        w[n++] = a.ctx[SA3_STATE];
+        w[n++] = (uint32_t)sa3_bind(&a, 0);
+        sa3_adjust(&a, 0);
+        w[n++] = (uint32_t)__sceSasSetVolume(core, 0, 0x1000, 0x1000, 0, 0);
+        w[n++] = (uint32_t)__sceSasSetPitch(core, 0, c->pitch);
+        /* Release 0x400000: 256 samples from the top. */
+        w[n++] = (uint32_t)__sceSasSetADSR(core, 0, PSP_SAS_ADSR_EVERYTHING, 0x40000000, 0, 0, 0x400000);
+        w[n++] = (uint32_t)__sceSasSetKeyOn(core, 0);
+        sceKernelDcacheWritebackInvalidateAll();
+        for (uint32_t g = 0; g < c->grains && g < SA3_MAX_GRAINS; g++) {
+            if (bytes > given && g == c->feed) {
+                w[n++] = (uint32_t)__sceSasConcatenateATRAC3(core, 0, s_sa3_part, (int)(bytes - given));
+            }
+            if (c->event != SA3_E_NONE && g == c->at) {
+                w[n++] = (uint32_t)(c->event == SA3_E_PAUSE    ? __sceSasSetPause(core, 1u, 1)
+                                    : c->event == SA3_E_OFF_ON ? __sceSasSetKeyOff(core, 0)
+                                                               : __sceSasSetKeyOn(core, 0));
+            }
+            if (c->then != 0u && g == c->then) {
+                w[n++] = (uint32_t)(c->event == SA3_E_PAUSE ? __sceSasSetPause(core, 1u, 0)
+                                                            : __sceSasSetKeyOn(core, 0));
+            }
+            memset(s_sa3_out, 0, sizeof(s_sa3_out));
+            const int rc = __sceSasCore(core, s_sa3_out);
+            sa3_grain(g, rc);
+        }
+        w[24] = sa3_word(a.ctx, SA3_SECOND_BUFFER);
+        w[25] = sa3_word(a.ctx, SA3_SECOND_BUFFER + 8u);
+        w[26] = sa3_word(a.ctx, SA3_CUR_FILE_OFF);
+        w[27] = sa3_word(a.ctx, SA3_INFO);            /* decodePos */
+        w[28] = c->grains;
+        w[29] = (uint32_t)__sceSasUnsetATRAC3(core, 0);
+        w[30] = (uint32_t)__sceSasGetEndFlag(core) & 1u;
+    }
+    const char *status = a.ctx ? "PASS" : "SKIP";
+    w[31] = (uint32_t)sa3_close(&a);
+    (void)snprintf(case_id, sizeof(case_id), "sas-at3-%s-calls", c->name);
+    sa3_record(emulated, case_id, status, w, SA3_WORDS);
+    for (uint32_t r = 0; r < c->grains / 4u; r++) {
+        (void)snprintf(case_id, sizeof(case_id), "sas-at3-%s-g%02x", c->name, (unsigned int)r);
+        sa3_record(emulated, case_id, status, &s_sa3_grain[4u * r][0], SA3_WORDS);
+    }
+    sa3_samples(emulated, c->name, status, s_sa3_left, c->pcm * (uint32_t)SA3_GRAIN / 64u);
+}
+
+/* The reference: the plain run's track through sceAtracDecodeData. calls: the answer, the sample
+   count, the end flag and the remaining frames of each call. */
+static void sa3_decode(int emulated, int ready)
+{
+    uint32_t w[SA3_WORDS];
+    uint32_t have = 0u;
+    const uint32_t bytes = sa3_build(1u, 8u, 4096u, 0u);
+    struct sa3_atrac a = {-1, -1, 0};
+    for (uint32_t i = 0; i < SA3_WORDS; i++) w[i] = 0u;
+    memset(s_sa3_left, 0, sizeof(s_sa3_left));
+    probe_step(emulated, "sas-atrac3", "decode");
+    if (ready) a = sa3_open(bytes);
+    for (uint32_t call = 0; a.ctx && call < SA3_DEC_CALLS; call++) {
+        int samples = 0, end = -1, remain = -1;
+        const int rc = sceAtracDecodeData(a.id, (u16 *)s_sa3_pcm, &samples, &end, &remain);
+        w[4u * call] = (uint32_t)rc;
+        w[4u * call + 1u] = (uint32_t)samples;
+        w[4u * call + 2u] = (uint32_t)end;
+        w[4u * call + 3u] = (uint32_t)remain;
+        for (int i = 0; rc == 0 && i < samples && i < 1024; i++) {
+            if (have < sizeof(s_sa3_left) / sizeof(s_sa3_left[0])) s_sa3_left[have++] = s_sa3_pcm[2 * i];
+        }
+        if (rc != 0 || end != 0) break;
+    }
+    w[30] = have;
+    w[31] = (uint32_t)sa3_close(&a);
+    sa3_record(emulated, "sas-at3-dec-calls", a.ctx ? "PASS" : "SKIP", w, SA3_WORDS);
+    sa3_samples(emulated, "dec", a.ctx ? "PASS" : "SKIP", s_sa3_left,
+                SA3_PCM_GRAINS * (uint32_t)SA3_GRAIN / 64u);
+}
+
+static void run_sas_atrac3(int emulated)
+{
+    uint32_t load[5] = {0u, 0u, 0u, 0u, 0u};
+    /* The VAG of the cells that need another source: every sample 0x0700, looping. */
+    for (uint32_t b = 0; b < sizeof(s_sa3_vag) / 16u; b++) {
+        memset(s_sa3_vag + b * 16u, 0x77, 16u);
+        s_sa3_vag[b * 16u] = 0x04;
+        s_sa3_vag[b * 16u + 1u] = b == 0u ? 0x06 : (b + 1u == sizeof(s_sa3_vag) / 16u ? 0x03 : 0x00);
+    }
+    probe_step(emulated, "sas-atrac3", "load-avcodec");
+    load[0] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_AVCODEC);
+    probe_step(emulated, "sas-atrac3", "load-sascore");
+    load[1] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_SASCORE);
+    probe_step(emulated, "sas-atrac3", "load-atrac3plus");
+    load[2] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_ATRAC3PLUS);
+    const int ready = load[0] == 0u && load[1] == 0u && load[2] == 0u;
+    if (ready) {
+        probe_step(emulated, "sas-atrac3", "init");
+        load[3] = (uint32_t)sa3_init();
+        load[4] = (uint32_t)__sceSasGetGrain(&s_sa3_core);
+    }
+    sa3_record(emulated, "sas-at3-load", "PASS", load, 5u);
+    sa3_contexts(emulated, ready);
+    for (uint32_t i = 0; i < SA3_R_COUNT; i++) sa3_refusal(emulated, i, ready);
+    sa3_decode(emulated, ready);
+    for (uint32_t i = 0; i < SA3_RUN_COUNT; i++) sa3_one_run(emulated, &k_sa3_runs[i], ready);
+    const uint32_t done[1] = {s_sa3_records};
+    /* PASS: the run completed. It is not a correctness verdict; nothing here is compared. */
+    sa3_record(emulated, "sas-at3-done", ready ? "PASS" : "SKIP", done, 1u);
+    if (load[2] == 0u) {
+        probe_step(emulated, "sas-atrac3", "unload-atrac3plus");
+        (void)sceUtilityUnloadAvModule(PSP_AV_MODULE_ATRAC3PLUS);
+    }
+    if (load[1] == 0u) {
+        probe_step(emulated, "sas-atrac3", "unload-sascore");
+        (void)sceUtilityUnloadAvModule(PSP_AV_MODULE_SASCORE);
+    }
+    if (load[0] == 0u) {
+        probe_step(emulated, "sas-atrac3", "unload-avcodec");
+        (void)sceUtilityUnloadAvModule(PSP_AV_MODULE_AVCODEC);
+    }
+    probe_step(emulated, "sas-atrac3", "park");
     probe_teardown(emulated);
 }
 #endif
@@ -15598,6 +16214,8 @@ int main(int argc, char *argv[]) {
     run_sas_adsr(emulated); /* ends in probe_teardown, which parks until modstop */
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_MIX
     run_sas_mix(emulated); /* ends in probe_teardown, which parks until modstop */
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_ATRAC3
+    run_sas_atrac3(emulated); /* ends in probe_teardown, which parks until modstop */
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
     run_vcodec_words(emulated); /* ends in probe_teardown, which parks until modstop */
 #else

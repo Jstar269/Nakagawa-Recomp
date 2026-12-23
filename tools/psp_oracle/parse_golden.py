@@ -3739,6 +3739,32 @@ _register_campaign_probe(
     "sas-mix", "PSP-SAS-003", {case: (4 if case == "sas-mix-load" else 16) for case in SAS_MIX_CASES},
 )
 
+# sas-atrac3 (214, probe.c): #322's ATRAC3 voices in SAS, every record 32 words except the 5-word
+# load record. The refusal names and the runs (name, grains run, grains whose samples are recorded)
+# are probe.c's k_sa3_refusals and k_sa3_runs tables, in order.
+SAS_ATRAC3_REFUSALS = ("voice", "state", "twice", "other", "queue", "unbound", "vag", "playing",
+                       "reinit", "stereo", "atrac")
+SAS_ATRAC3_RUNS = (("plain", 40, 16), ("delay", 40, 4), ("short", 40, 0), ("p0800", 72, 4),
+                   ("p1800", 28, 4), ("pause", 44, 0), ("off-on", 52, 0), ("on-on", 44, 0),
+                   ("on-end", 48, 0), ("whole", 88, 0), ("stream", 88, 0), ("late", 88, 0))
+SAS_ATRAC3_CASES = (
+    "sas-at3-load",
+    *(f"sas-at3-ctx-{when}-{half}" for when in ("set", "bind", "core1", "core8", "unset")
+      for half in "ab"),
+    *(f"sas-at3-r-{group}" for group in SAS_ATRAC3_REFUSALS),
+    "sas-at3-dec-calls",
+    *(f"sas-at3-dec-p{r:02x}" for r in range(64)),
+    *(case for run, grains, pcm in SAS_ATRAC3_RUNS
+      for case in (f"sas-at3-{run}-calls",
+                   *(f"sas-at3-{run}-g{r:02x}" for r in range(grains // 4)),
+                   *(f"sas-at3-{run}-p{r:02x}" for r in range(4 * pcm)))),
+)
+_register_campaign_probe(
+    "sas-atrac3", "PSP-SAS-004",
+    {case: (5 if case == "sas-at3-load" else 32) for case in SAS_ATRAC3_CASES},
+    terminal_case="sas-at3-done",
+)
+
 # sas-adsr (152, probe.c): the #1296 envelope heights. probe.c's k_sas_adsr_pairs (9 SimpleADSR
 # pairs, 1024 grains each), k_sas_adsr_mode_rows (32 SetADSRmode rows, 16 grains each) and
 # k_sas_adsr_runs (name and on + off grains), in order; heights are 16 per record.
