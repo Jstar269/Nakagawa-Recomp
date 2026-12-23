@@ -6,7 +6,8 @@
    section 4.3.7 (local header), 4.3.9 (data descriptor), 4.3.12 (central
    directory header), 4.3.16 (end of central directory record), 4.3.14-4.3.15
    (the ZIP64 records), 4.4.4 (general purpose flags), 4.4.5 (method 8,
-   DEFLATE) and 4.5.3 (the ZIP64 extra field). */
+   DEFLATE), 4.5.3 (the ZIP64 extra field) and 4.5.5 (the NTFS extra field, for
+   each file's own write time). */
 
 #include "nk_zip.h"
 #include "nk_psp_inflate.h"
@@ -39,6 +40,10 @@
 #define ZIP_FLAG_UTF8 0x0800u
 #define ZIP_FLAG_MASKED_HEADERS 0x2000u
 #define ZIP_EXTRA_ZIP64 0x0001u
+#define ZIP_EXTRA_NTFS 0x000Au
+#define ZIP_NTFS_TIMES 0x0001u          /* its attribute with the three file times */
+#define ZIP_NTFS_FIELD_SIZE 36u         /* the whole block the writer makes */
+#define ZIP_NTFS_UNIX_EPOCH INT64_C(11644473600)  /* seconds from 1601-01-01 to 1970-01-01 */
 #define ZIP_VERSION_STORED 10u   /* 1.0: stored entries and folders */
 #define ZIP_VERSION_MADE_BY 20u  /* 2.0, MS-DOS attributes */
 #define ZIP_DOS_FOLDER 0x10u
@@ -213,6 +218,66 @@ static void wr32(uint8_t *p, uint32_t v) {
     p[1] = (uint8_t)((v >> 8) & 0xFFu);
     p[2] = (uint8_t)((v >> 16) & 0xFFu);
     p[3] = (uint8_t)(v >> 24);
+}
+#endif
+
+/* ---- A file's write time: the NTFS extra field (APPNOTE 4.5.5) ---- */
+
+#ifndef NK_ZIP_NO_HOST_IO
+/* The time as 100 ns steps since 1601 (UTC); 0, the field's "no time", when it has none. */
+static uint64_t zip_ntfs_ticks(NkFileWriteTime when) {
+    if (when.seconds <= -ZIP_NTFS_UNIX_EPOCH ||
+        when.seconds >= INT64_MAX / 10000000 - ZIP_NTFS_UNIX_EPOCH) {
+        return 0u;
+    }
+    return (uint64_t)(when.seconds + ZIP_NTFS_UNIX_EPOCH) * 10000000u +
+           when.nanoseconds / 100u;
+}
+
+static NkFileWriteTime zip_ntfs_time(uint64_t ticks) {
+    NkFileWriteTime when;
+    when.seconds = (int64_t)(ticks / 10000000u) - ZIP_NTFS_UNIX_EPOCH;
+    when.nanoseconds = (uint32_t)(ticks % 10000000u) * 100u;
+    return when;
+}
+
+/* The block for one file: header, reserved word, then the time as the write, access and
+   creation time, since a save has only the one that matters. */
+static void zip_ntfs_field(uint8_t out[ZIP_NTFS_FIELD_SIZE], uint64_t ticks) {
+    wr16(out, ZIP_EXTRA_NTFS);
+    wr16(out + 2, (uint16_t)(ZIP_NTFS_FIELD_SIZE - 4u));
+    wr32(out + 4, 0u);
+    wr16(out + 8, ZIP_NTFS_TIMES);
+    wr16(out + 10, 24u);
+    for (size_t at = 12u; at < ZIP_NTFS_FIELD_SIZE; at += 8u) {
+        wr32(out + at, (uint32_t)(ticks & 0xFFFFFFFFu));
+        wr32(out + at + 4u, (uint32_t)(ticks >> 32));
+    }
+}
+
+/* The write time in an extra field that zip_extra_scan accepted, or 0 when it holds none, as in
+   a backup made before the times were kept. A block that is cut short holds none. */
+static uint64_t zip_ntfs_find(const uint8_t *extra, size_t size) {
+    size_t at = 0;
+    while (size - at >= 4u) {
+        const uint8_t *block = extra + at + 4u;
+        size_t len = nk_read_le16(extra + at + 2);
+        if (nk_read_le16(extra + at) == ZIP_EXTRA_NTFS) {
+            size_t tag = 4u;
+            while (tag <= len && len - tag >= 4u) {
+                size_t tag_size = nk_read_le16(block + tag + 2);
+                if (tag_size > len - tag - 4u) break;
+                if (nk_read_le16(block + tag) == ZIP_NTFS_TIMES && tag_size >= 8u) {
+                    uint64_t ticks = (uint64_t)nk_read_le32(block + tag + 8) << 32 |
+                                     nk_read_le32(block + tag + 4);
+                    return ticks <= (uint64_t)INT64_MAX ? ticks : 0u;
+                }
+                tag += 4u + tag_size;
+            }
+        }
+        at += 4u + len;
+    }
+    return 0u;
 }
 #endif
 
@@ -449,6 +514,9 @@ typedef struct {
     uint32_t packed;       /* in the archive; the same as size when stored */
     uint32_t local_offset;
     uint64_t data_offset;
+#ifndef NK_ZIP_NO_HOST_IO
+    uint64_t write_ticks;  /* zip_ntfs_find; 0: the archive has no time for it */
+#endif
     bool folder;
 } ZipEntry;
 
@@ -743,6 +811,9 @@ static NkZipStatus zip_reader_parse(NkZipReader *r, NkZipError *err) {
         e->packed = packed;
         e->local_offset = local;
         e->folder = folder;
+#ifndef NK_ZIP_NO_HOST_IO
+        e->write_ticks = zip_ntfs_find(h + ZIP_CENTRAL_SIZE + name_size, extra_size);
+#endif
         refs[i].name = e->name;
         refs[i].size = folder ? (size_t)name_size - 1u : name_size;
         refs[i].folder = folder;
@@ -1202,6 +1273,12 @@ NkZipStatus nk_zip_reader_extract(NkZipReader *reader, const char *folder, NkZip
         f = nk_fopen_utf8(path, "wb");
         if (!f) return zip_fail(err, NK_ZIP_ERR_IO, e->name, e->name_size);
         status = zip_stream_entry(reader, e, zip_file_sink, f, err);
+        /* The save's date, which the game's list shows and sorts by (#5626). Where the file
+           system takes no such time, only the date is lost; a write that fails here still
+           fails the sync below. */
+        if (status == NK_ZIP_OK && e->write_ticks != 0u) {
+            (void)nk_platform_set_file_write_time(f, zip_ntfs_time(e->write_ticks));
+        }
         if (status == NK_ZIP_OK &&
             (zip_seam(NK_ZIP_SEAM_EXTRACT_FAIL) || !zip_sync_file(f))) {
             status = zip_fail(err, NK_ZIP_ERR_IO, e->name, e->name_size);
@@ -1226,6 +1303,7 @@ typedef struct {
     uint32_t crc;
     uint32_t size;
     uint32_t offset;
+    uint64_t write_ticks;    /* zip_ntfs_ticks; 0: no time is written */
     bool folder;
 } ZipWriterEntry;
 
@@ -1416,6 +1494,10 @@ NkZipStatus nk_zip_writer_add_file(NkZipWriter *writer, const char *name, const 
     if (status != NK_ZIP_OK) return status;
     in = nk_fopen_utf8(host_path, "rb");
     if (!in) return zip_writer_fail(writer, err, NK_ZIP_ERR_IO, name, name_size);
+    {
+        NkFileWriteTime when;
+        if (nk_platform_file_write_time(in, &when)) e->write_ticks = zip_ntfs_ticks(when);
+    }
     for (;;) {
         size_t got = fread(writer->chunk, 1, ZIP_CHUNK, in);
         if (got == 0) break;
@@ -1505,6 +1587,9 @@ NkZipStatus nk_zip_writer_finish(NkZipWriter *writer, NkZipError *err) {
     central_offset = writer->offset;
     for (size_t i = 0; i < writer->count && status == NK_ZIP_OK; ++i) {
         const ZipWriterEntry *e = &writer->entries[i];
+        uint8_t times[ZIP_NTFS_FIELD_SIZE];
+        const size_t extra_size = e->write_ticks != 0u ? sizeof(times) : 0u;
+        zip_ntfs_field(times, e->write_ticks);
         wr32(h, ZIP_SIG_CENTRAL);
         wr16(h + 4, ZIP_VERSION_MADE_BY);
         wr16(h + 6, ZIP_VERSION_STORED);
@@ -1516,17 +1601,18 @@ NkZipStatus nk_zip_writer_finish(NkZipWriter *writer, NkZipError *err) {
         wr32(h + 20, e->size);
         wr32(h + 24, e->size);
         wr16(h + 28, e->name_size);
-        wr16(h + 30, 0u);
+        wr16(h + 30, (uint16_t)extra_size);
         wr16(h + 32, 0u);
         wr16(h + 34, 0u);
         wr16(h + 36, 0u);
         wr32(h + 38, e->folder ? ZIP_DOS_FOLDER : 0u);
         wr32(h + 42, e->offset);
         if (fwrite(h, 1, sizeof(h), writer->file) != sizeof(h) ||
-            fwrite(e->name, 1, e->name_size, writer->file) != e->name_size) {
+            fwrite(e->name, 1, e->name_size, writer->file) != e->name_size ||
+            fwrite(times, 1, extra_size, writer->file) != extra_size) {
             status = zip_fail(err, NK_ZIP_ERR_IO, e->name, e->name_size);
         }
-        writer->offset += ZIP_CENTRAL_SIZE + e->name_size;
+        writer->offset += ZIP_CENTRAL_SIZE + e->name_size + extra_size;
     }
     if (status == NK_ZIP_OK && writer->offset > 0xFFFFFFFFull) {
         status = zip_fail(err, NK_ZIP_ERR_TOO_LARGE, NULL, 0);

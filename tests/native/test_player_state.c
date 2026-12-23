@@ -16055,6 +16055,58 @@ static void test_saves_on_a_ready_shared_stick(void) {
            "the title's units, and a held stick lock refuses each write\n");
 }
 
+/* Gives the stick's file `relative` the write time `seconds`. */
+static void stick_test_set_time(const char *root, const char *relative, int64_t seconds) {
+    char path[NK_MAX_PATH * 3];
+    const NkFileWriteTime when = {seconds, 0u};
+    stick_test_path(path, sizeof(path), root, relative);
+    FILE *file = nk_fopen_utf8(path, "rb+");
+    assert(file && nk_platform_set_file_write_time(file, when) && fclose(file) == 0);
+}
+
+static int64_t stick_test_time(const char *root, const char *relative) {
+    char path[NK_MAX_PATH * 3];
+    NkFileWriteTime when = {0};
+    stick_test_path(path, sizeof(path), root, relative);
+    FILE *file = nk_platform_open_regular_file(path);
+    assert(file && nk_platform_file_write_time(file, &when) && fclose(file) == 0);
+    return when.seconds;
+}
+
+/* #5626: Back up saves and Restore keep the date of each save, which the game's list shows and
+   sorts by. Failing before: both saves had the time of the restore. An older backup, whose
+   archive holds no such times, still restores (saves_test_raw_zip writes one). */
+static void test_saves_restore_keeps_each_date(void) {
+    StickFixture s;
+    char first[96], second[96], backup[NK_MAX_PATH], kept[NK_MAX_PATH], old[NK_MAX_PATH * 2];
+    char error[NK_MAX_PATH * 2 + 512];
+    stick_fixture_make(&s, "SVD05626");
+    snprintf(first, sizeof(first), "%s/PARAM.SFO", s.own);
+    snprintf(second, sizeof(second), "%s/PARAM.SFO", s.own_new);
+    stick_test_file(s.paths.stick, second, "PSF second save");
+    stick_test_set_time(s.paths.stick, first, 1700000500);
+    stick_test_set_time(s.paths.stick, second, 1600000000);
+    assert(player_app_back_up_saves(s.app, 0, "20261223-100000", PLAYER_SAVE_BACKUP_MANUAL, backup,
+                                    sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    stick_test_file(s.paths.stick, first, "PSF changed");
+    stick_test_file(s.paths.stick, second, "PSF changed too");
+    assert(player_app_restore_saves(s.app, 0, backup, "20261223-100100", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(stick_test_has_text(s.paths.stick, second, "PSF second save"));
+    assert(stick_test_time(s.paths.stick, first) == 1700000500);
+    assert(stick_test_time(s.paths.stick, second) == 1600000000);
+
+    removal_test_path(old, sizeof(old), s.backups, "SVD05626-saves-20261223-090000.zip", NULL,
+                      NULL);
+    saves_test_raw_zip(old, second, "PSF older backup", false);
+    assert(player_app_restore_saves(s.app, 0, old, "20261223-100200", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(stick_test_has_text(s.paths.stick, second, "PSF older backup"));
+    assert(stick_test_time(s.paths.stick, first) == 1700000500);
+    stick_fixture_free(&s);
+    printf("PASS: saves: a restore keeps the date of each save, and an older backup restores\n");
+}
+
 /* #3511: another game's own save stays even when there are no shared or unclaimed
    saves to report. Use a separate title for each case so its backups start empty. */
 static void test_remove_stick_notice(const char *disc, bool shared, bool unclaimed) {
@@ -33297,6 +33349,7 @@ int main(int argc, char **argv) {
     test_saves_change_nothing_without_a_whole_backup();
 #endif
     test_saves_on_a_ready_shared_stick();
+    test_saves_restore_keeps_each_date();
     test_remove_stick_notice("SVS03511", true, false);
     test_remove_stick_notice("SVU03511", false, true);
     test_remove_stick_notice("SVZ03511", false, false);

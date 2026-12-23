@@ -16,6 +16,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if !defined(_WIN32) && !defined(_WIN64)
+#include <signal.h>
+#include <sys/resource.h>
+#endif
+
 static int g_failures = 0;
 static int g_checks = 0;
 
@@ -342,6 +347,98 @@ static void test_round_trip(const char *root) {
         nk_zip_reader_close(reader);
     }
     printf("PASS: nk_zip round trip keeps every name, byte and folder\n");
+}
+
+static void set_time(const char *path, NkFileWriteTime when) {
+    FILE *f = nk_fopen_utf8(path, "rb+");
+    CHECK(f && nk_platform_set_file_write_time(f, when) && fclose(f) == 0, "a file gets a time");
+}
+
+static bool time_is(const char *path, NkFileWriteTime when) {
+    NkFileWriteTime got = {0};
+    FILE *f = nk_platform_open_regular_file(path);
+    bool ok = f && nk_platform_file_write_time(f, &got);
+    if (f) fclose(f);
+    return ok && got.seconds == when.seconds && got.nanoseconds == when.nanoseconds;
+}
+
+/* #5626: every restored save got the time of the restore, so a game's list showed the wrong
+   dates and could open on an old save. */
+static void test_write_times(const char *root) {
+    static uint8_t zip_bytes[4096];
+    static const uint8_t ntfs[4] = {0x0Au, 0x00u, 0x20u, 0x00u};
+    const NkFileWriteTime older = {1600000000, 0u}, newer = {1700000501, 123456700u};
+    const char *const names[] = {"PSP/SAVEDATA/A/PARAM.SFO", "PSP/SAVEDATA/B/PARAM.SFO"};
+    char tree[1024], zip[1024], out[1024], path[1024];
+    NkZipReader *reader = NULL;
+    NkZipError err;
+    size_t size, blocks = 0;
+    path_join(tree, sizeof(tree), root, "times");
+    path_join(zip, sizeof(zip), root, "times.zip");
+    path_join(out, sizeof(out), root, "times-out");
+    for (size_t i = 0; i < 2u; ++i) {
+        path_join(path, sizeof(path), tree, names[i]);
+        write_file(path, "PSF", 3);
+        set_time(path, i == 0u ? older : newer);
+    }
+    CHECK(nk_zip_write_folder(tree, zip, 0x5964u, 0u, NULL, NULL, &err) == NK_ZIP_OK,
+          "two saves with their own times are written");
+    CHECK(nk_platform_mkdir_p(out), "an output folder");
+    CHECK(nk_zip_reader_open_file(&reader, zip, &err) == NK_ZIP_OK &&
+              nk_zip_reader_extract(reader, out, &err) == NK_ZIP_OK, "they extract");
+    nk_zip_reader_close(reader);
+    path_join(path, sizeof(path), out, names[0]);
+    CHECK(time_is(path, older), "the older save keeps its time");
+    path_join(path, sizeof(path), out, names[1]);
+    CHECK(time_is(path, newer), "the newer save keeps its time");
+
+#if !defined(_WIN32) && !defined(_WIN64)
+    /* Setting the time flushes the file, and a flush that fails (a full disk) drops the bytes. The
+       extraction must still fail, not leave a cut-off save. */
+    {
+        struct rlimit before, none;
+        void (*handler)(int) = signal(SIGXFSZ, SIG_IGN);
+        NkZipStatus status;
+        path_join(path, sizeof(path), root, "times-full");
+        CHECK(nk_platform_mkdir_p(path) &&
+                  nk_zip_reader_open_file(&reader, zip, &err) == NK_ZIP_OK &&
+                  getrlimit(RLIMIT_FSIZE, &before) == 0, "the archive opens again");
+        none = before;
+        none.rlim_cur = 0;
+        (void)setrlimit(RLIMIT_FSIZE, &none);
+        status = nk_zip_reader_extract(reader, path, &err);
+        (void)setrlimit(RLIMIT_FSIZE, &before);
+        (void)signal(SIGXFSZ, handler);
+        CHECK(status == NK_ZIP_ERR_IO, "a write lost while the time is set fails the extraction");
+        nk_zip_reader_close(reader);
+    }
+#endif
+
+    /* The times are read as untrusted input: a time block that claims more than its field holds
+       and a field cut to nothing leave the file without a kept time, and it still extracts. */
+    size = read_file(zip, zip_bytes, sizeof(zip_bytes));
+    CHECK(size != (size_t)-1 && size > 4u, "the archive is read");
+    for (size_t at = 0; size != (size_t)-1 && at + 36u <= size; ++at) {
+        if (memcmp(zip_bytes + at, ntfs, sizeof(ntfs)) != 0) continue;
+        if (blocks++ == 0u) zip_bytes[at + 10] = 0xFFu;           /* longer than the field */
+        else memset(zip_bytes + at + 12, 0, 24);                   /* no time */
+    }
+    CHECK(blocks == 2u, "each file has one time block");
+    path_join(zip, sizeof(zip), root, "times-bad.zip");
+    path_join(out, sizeof(out), root, "times-bad-out");
+    write_file(zip, zip_bytes, size);
+    CHECK(nk_platform_mkdir_p(out), "an output folder");
+    reader = NULL;
+    CHECK(nk_zip_reader_open_file(&reader, zip, &err) == NK_ZIP_OK &&
+              nk_zip_reader_extract(reader, out, &err) == NK_ZIP_OK,
+          "an archive without usable times extracts");
+    nk_zip_reader_close(reader);
+    for (size_t i = 0; i < 2u; ++i) {
+        path_join(path, sizeof(path), out, names[i]);
+        CHECK(file_equals(path, "PSF", 3) && !time_is(path, i == 0u ? older : newer),
+              "a file without a kept time has the time of the restore");
+    }
+    printf("PASS: nk_zip keeps each file's own write time\n");
 }
 
 static void test_writer_refusals(const char *root) {
@@ -1059,6 +1156,7 @@ int main(void) {
     snprintf(root, sizeof(root), "%s", native_test_get_root());
     test_status_words();
     test_round_trip(root);
+    test_write_times(root);
     test_writer_refusals(root);
     test_name_refusals();
     test_duplicate_refusals();

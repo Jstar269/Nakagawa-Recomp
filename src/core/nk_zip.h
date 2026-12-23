@@ -7,7 +7,9 @@
  * The writer makes ordinary ZIP files (PKWARE APPNOTE 6.3.x): every entry is
  * stored (method 0) with its CRC-32 and sizes in the local header, no data
  * descriptors, no ZIP64, no encryption. Names are relative, with '/' between
- * folders; a folder entry ends in '/'. Any ZIP tool opens them.
+ * folders; a folder entry ends in '/'. A file added from the disk keeps its own
+ * write time, in UTC, in the NTFS extra field of its central entry. Any ZIP tool
+ * opens them.
  *
  * The reader treats every archive as untrusted: it may come from another PC or
  * have been edited by hand. It accepts only what the writer makes and refuses
@@ -199,7 +201,8 @@ NkZipStatus nk_zip_reader_open_stream_with(NkZipReader **out, FILE *file,
                                            const NkZipReadOptions *options, NkZipError *err);
 /* Checks every CRC first, then writes each entry inside `folder`, which must
    exist. A file already there is refused (NK_ZIP_ERR_EXISTS), never
-   overwritten. On failure part of the archive may have been written: the
+   overwritten. A file gets the write time the archive keeps for it (an older backup has
+   none). On failure part of the archive may have been written: the
    caller extracts into a fresh folder and deletes it on failure. */
 NkZipStatus nk_zip_reader_extract(NkZipReader *reader, const char *folder, NkZipError *err);
 
@@ -208,15 +211,17 @@ NkZipStatus nk_zip_reader_extract(NkZipReader *reader, const char *folder, NkZip
 typedef struct NkZipWriter NkZipWriter;
 
 /* Creates (or replaces) the archive at `path`. Every entry gets the one DOS
-   date and time given, in MS-DOS form (date 0x0021 is 1980-01-01). Fixed
-   values make the bytes depend on the names and contents alone. */
+   date and time given, in MS-DOS form (date 0x0021 is 1980-01-01). With fixed
+   values the bytes depend on the names, the contents and the write times of the
+   files added from the disk alone. */
 NkZipStatus nk_zip_writer_open(NkZipWriter **out, const char *path, uint16_t dos_date,
                                uint16_t dos_time, NkZipError *err);
 /* A folder entry; the trailing '/' is added when missing. */
 NkZipStatus nk_zip_writer_add_folder(NkZipWriter *writer, const char *name, NkZipError *err);
 NkZipStatus nk_zip_writer_add_bytes(NkZipWriter *writer, const char *name, const void *data,
                                     size_t size, NkZipError *err);
-/* Streams the host file at host_path into the archive under `name`. */
+/* Streams the host file at host_path into the archive under `name`, with its
+   write time when the host gives one. */
 NkZipStatus nk_zip_writer_add_file(NkZipWriter *writer, const char *name, const char *host_path,
                                    NkZipError *err);
 /* Writes the central directory and closes the file; frees the writer either
