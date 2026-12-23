@@ -321,6 +321,9 @@ two can be compared call by call (#2148). The check is the `SR_MODE_COSIM` lane 
 - **Scope.** COSIM is off by default and is selected only through the C API, so only the
   synthetic selftest (`domain-mode-selftest`) runs it. Running it on a title needs a build
   with `--lle-import-seam` and started-module exports in the registry, which is not done.
+  Every selftest case that must match first runs with a wrong HLE return value and a wrong HLE
+  store. Both must be reported as differences, and the output says so (`cosim control`);
+  `tools/test_domain_mode.py` refuses a match accepted without them (#3911).
   A match proves only the compared call with those inputs. A difference is evidence for fixing the
   handler or for moving the library to LLE, not a hardware result.
 
