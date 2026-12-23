@@ -1861,6 +1861,12 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
                      sizeof(player->settings_online_play_status), "%s",
                      NK_UI_STR(ADAPTER_ONLINE_PLAY_INACTIVE));
         }
+        /* The host refuses the server's network (#5103): that is what the player must act on. */
+        model.online_play_blocked = player_app_online_play_blocked_text(app);
+        if (model.online_play_blocked != NULL) {
+            snprintf(player->settings_online_play_status,
+                     sizeof(player->settings_online_play_status), "%s", model.online_play_blocked);
+        }
         model.online_play_row_value = player->settings_online_play_row;
         model.online_play_status = player->settings_online_play_status;
         model.online_play_console_id = app->online_play_console_id;
@@ -6461,6 +6467,12 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 snprintf(shown, sizeof(shown), "%.*s", (int)strcspn(host, "/"), host);
                 snprintf(player->title_local_play_line, sizeof(player->title_local_play_line),
                          NK_UI_STR(TITLE_LOCAL_PLAY_HOSTING_FORMAT), shown);
+                /* Nobody can join while Android refuses the home network (#5103). */
+                if (player_app_local_play_blocked_text(app) != NULL) {
+                    snprintf(player->title_local_play_line, sizeof(player->title_local_play_line),
+                             "%s", player_app_local_play_blocked_text(app));
+                    model.local_play_line_blocked = true;
+                }
                 model.local_play_line = player->title_local_play_line;
             }
             /* The font note is about the next start, so a running game's page leaves it out. */

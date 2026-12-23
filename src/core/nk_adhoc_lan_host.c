@@ -31,6 +31,9 @@
  *     two live players alike) where PPSSPP sends the client's IP address, which several consoles
  *     on one device share.
  *   - A nickname and a group name are sent on with the bytes after their first zero byte zeroed.
+ *   - A login may carry a room tag (nk_adhoc_relay.h; #4952), which goes to no other player. A join
+ *     whose tag does not match a member's gets a refusal in place of the group's BSSID, and one
+ *     leave after it is ignored (the client may have given the join up before it read the answer).
  *   - CHAT is read and dropped: the project's client shows no chat, so the host relays none.
  *   - The idle timeout runs on the host's own clock, which advances at most LAN_HOST_CLOCK_STEP_MS
  *     per pump: a host that stalls (a paused game, a slow frame) does not count the stall as its
@@ -251,6 +254,9 @@ typedef struct Player {
     uint8_t name[NK_RELAY_NICKNAME_LEN];
     char product[NK_RELAY_PRODUCT_LEN + 1u];
     int group; /* index, or -1 */
+    bool has_tag;
+    NkRoomTag tag;
+    bool join_refused; /* the last join was refused, and no leave has come since */
 } Player;
 
 typedef struct Group {
@@ -657,6 +663,26 @@ static bool bssid_number_in_use(const NkLanHost *h, uint32_t low) {
     return false;
 }
 
+/* Whether the player's game can play with every member's (this project's rule, #4952). When not, the
+ * player gets the refusal and the group is left as it is. */
+static bool room_tag_ok(NkLanHost *h, Player *p, const Group *g, uint64_t now) {
+    NkRoomMismatch why = NK_ROOM_MATCH;
+    for (unsigned i = 0u; i < g->count && p->has_tag && why == NK_ROOM_MATCH; i++) {
+        const Player *member = &h->players[g->members[i]];
+        if (member->has_tag) why = nk_room_tag_compare(&p->tag, &member->tag);
+    }
+    if (why == NK_ROOM_MATCH) return true;
+    uint8_t pkt[NK_LOBBY_S2C_CONNECT_BSSID_SIZE];
+    nk_lobby_join_refusal(pkt, why);
+    lobby_send(h, p, pkt, sizeof pkt, now);
+    p->join_refused = true;
+    if (h->st.joins_refused++ < LAN_HOST_LOG_PER_REASON)
+        host_log(h, "Local play host: a player's join was refused: %s",
+                 why == NK_ROOM_OTHER_MODE ? "its 60 FPS game logic is not set as the room's"
+                                           : "its game comes from another Nakagawa build");
+    return false;
+}
+
 /* connect_user. For each member already in the group, newest first: the member hears of the
  * joiner, then the joiner of the member. The joiner then heads the member list and hears the
  * group's BSSID. A new group gets a BSSID of its own. */
@@ -672,6 +698,8 @@ static void host_join(NkLanHost *h, int pi, const uint8_t raw[NK_RELAY_GROUP_LEN
             memcmp(g->name, name, NK_RELAY_GROUP_LEN) == 0)
             gi = (int)i;
     }
+    p->join_refused = false;
+    if (gi >= 0 && !room_tag_ok(h, p, &h->groups[gi], now)) return;
     for (unsigned i = 0u; i < NK_LAN_HOST_MAX_LOBBY && gi < 0; i++) {
         Group *g = &h->groups[i];
         if (g->used) continue;
@@ -784,6 +812,8 @@ static void host_login(NkLanHost *h, int pi, const uint8_t *pkt) {
     memset(p->name, 0, sizeof p->name);
     for (unsigned i = 0u; i < NK_RELAY_NICKNAME_LEN && name[i]; i++) p->name[i] = name[i];
     memcpy(p->product, product, sizeof p->product);
+    p->has_tag = nk_lobby_login_get_tag(pkt, &p->tag);
+    p->join_refused = false;
     p->group = -1;
     p->id = new_player_id(h);
     p->state = LOBBY_PLAYER;
@@ -840,7 +870,8 @@ static void lobby_process(NkLanHost *h, int pi, uint64_t now) {
             else host_join(h, pi, pkt + 1, now);
             break;
         case NK_LOBBY_DISCONNECT:
-            if (p->group < 0) link_mark(l, WHY_WRONG_STATE);
+            if (p->join_refused) p->join_refused = false;
+            else if (p->group < 0) link_mark(l, WHY_WRONG_STATE);
             else host_leave(h, pi, now);
             break;
         case NK_LOBBY_SCAN:

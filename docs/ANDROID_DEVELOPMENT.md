@@ -24,6 +24,7 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    development APK. If Android won't update an existing install, don't uninstall it to get past the error: you
    can lose the library and saves. On a new profile, if **Choose a nickname** appears, choose **Skip** to keep
    **Player**, or enter one and choose **Done**. The library opens with no games until you add one.
+   Android asks for a permission only when a feature needs it: [each one and why](#permissions-5103).
 2. **Add your disc on both copies.** Keep the same disc image on your PC and a copy your handheld can read.
    Choose **Choose a disc image**: the button on an empty library, or the line on **Add a disc image you own**
    once the library lists games. Pick the image and wait for the disc check. Check the title and disc ID,
@@ -1298,7 +1299,7 @@ checks the list below, where each one is asked for, and what a refusal leaves wo
 | `INTERNET` | Online play ([above](#online-play-experimental)) and Local play | Never: granted at install | Not applicable |
 | `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`, `WAKE_LOCK` | `BuildService`, while a package build runs on the device | Never: granted at install | Not applicable |
 | `POST_NOTIFICATIONS` | `BuildService`'s notification: the game's title and the build's percent | Android 13 and later, when a build on the device starts (not on its later progress) | The build runs as before; Android lists the service in its task manager instead of showing the notification |
-| `ACCESS_LOCAL_NETWORK` | Local play's sockets, in the launcher and in `:title` | Android 17 and later, at Local play's **TURN ON** | Local play stays on, and its row in Settings > Online and developer says it can't connect until Nearby devices is allowed |
+| `ACCESS_LOCAL_NETWORK` | Local play's sockets, in the launcher and in `:title`, and Online play's when its server is on the home network | Android 17 and later, at Local play's **TURN ON**, or Online play's for such a server | Local play or Online play stays on, and its row in Settings > Online and developer says it can't connect until Nearby devices is allowed; so do the Online play page and the page of a running game that hosts a room |
 
 The sentence and Android's prompt come together: **Continue** shows the prompt, **Not now** shows nothing. One
 sentence shows at a time, and **Not now** (or closing the sentence) holds until the app is started again
@@ -1329,13 +1330,20 @@ app that targets API 37, as this one does, every TCP and UDP connection to a pri
 over Wi-Fi or Ethernet, native sockets included, fails (a TCP connect times out) unless the user allows
 `ACCESS_LOCAL_NETWORK`, in the Nearby devices group. The permission is the whole app's, so the prompt the launcher
 shows at **TURN ON** also covers the game in `:title`. A player who already allowed another Nearby devices
-permission is not asked again. An Online play relay on a home-network address is blocked the same way; the app
-asks only at Local play's **TURN ON**.
+permission is not asked again.
+
+**An Online play server on the home network** is blocked the same way, so Online play's **TURN ON** asks too when the
+server's text shows it is there (`player_app_uses_local_network`): a private, link-local or carrier-grade NAT IPv4
+address, a name that ends in `.local`, or a name without a dot. Any other name that your own router points at a
+home-network address isn't recognized, because the launcher looks up no name: use the address instead. A server
+behind a VPN can have such an address too. Android doesn't block that connection, but the text can't show it, so the
+launcher asks there as well and says only that Online play *may* not reach the server.
 
 Nothing else uses the network on Android: the update check, news, cover art and the cheat database have no HTTPS client
 there yet. The update check's install permission (`REQUEST_INSTALL_PACKAGES`, asked for only when the player presses
 Install) is part of [#5102](https://github.com/Jstar269/nakagawa-recomp/issues/5102). Network state, vibration and
-Wi-Fi multicast, which #5103 also names, are not declared: nothing uses them yet.
+Wi-Fi multicast, which #5103 also names, are not declared: nothing uses them yet. Network state belongs with the
+first download on Android, and vibration with a rumble feature, which no platform has.
 
 ## What the device and the stores read
 

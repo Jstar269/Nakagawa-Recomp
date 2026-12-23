@@ -27,6 +27,7 @@
  *     its own Winsock reference and a destroyed client's pending lookup runs on detached.
  *   - 2026-11-20: a PDP socket whose queue is full leaves the rest of its stream unread instead
  *     of dropping datagrams; nk_relay_client_is_shut_down.
+ *   - 2026-12-23: Local play's room tag in the login, and a join refused for it (#4952).
  */
 
 #ifndef _WIN32
@@ -232,6 +233,8 @@ struct NkAdhocRelayClient {
     uint8_t mac[NK_RELAY_MAC_LEN];
     char nickname[NK_RELAY_NICKNAME_LEN + 1u];
     char product[NK_RELAY_PRODUCT_LEN + 1u];
+    bool has_room_tag;
+    NkRoomTag room_tag;
 
     TcpChan lobby;
     uint64_t last_lobby_tx_ms;
@@ -843,7 +846,10 @@ static void parse_lobby_rx(NkAdhocRelayClient *c) {
             break;
         }
         chan_consume_rx(&c->lobby, (size_t)used);
-        if (ev.kind == NK_LOBBY_CONNECT_BSSID) c->in_group = 1;
+        if (ev.kind == NK_LOBBY_CONNECT_BSSID) {
+            if (c->has_room_tag) ev.refused = nk_lobby_refusal_reason(ev.bssid);
+            if (ev.refused == NK_ROOM_MATCH) c->in_group = 1;
+        }
         if (ev.kind == NK_LOBBY_SCAN_COMPLETE) c->scanning = 0;
         if (ev.kind != NK_LOBBY_CHAT) queue_lobby_event(c, &ev);
     }
@@ -1082,6 +1088,9 @@ static int rc_login(NkAdhocTransport *t, const uint8_t mac[NK_RELAY_MAC_LEN], co
     if (!c || !mac || !nickname || !product) return NK_NET_BAD_ARG;
     uint8_t frame[NK_LOBBY_LOGIN_SIZE];
     if (nk_lobby_login(frame, mac, nickname, product) != NK_LOBBY_LOGIN_SIZE) return NK_NET_BAD_ARG;
+    if (c->has_room_tag && !nk_lobby_login_put_tag(frame, &c->room_tag))
+        fprintf(stderr, "ad hoc relay client: the nickname leaves no room for Local play's room tag, so "
+                        "the host cannot compare this game with the room's\n");
     /* A client that was shut down stays down: its reason stays the last error. */
     if (c->shut_down) return NK_NET_DEAD;
 
@@ -1530,6 +1539,12 @@ void nk_relay_client_destroy(NkAdhocRelayClient *client) {
     if (client->wsa_started) WSACleanup();
 #endif
     free(client);
+}
+
+void nk_relay_client_set_room_tag(NkAdhocRelayClient *client, const NkRoomTag *tag) {
+    if (!client) return;
+    client->has_room_tag = tag != NULL;
+    if (tag) client->room_tag = *tag;
 }
 
 NkAdhocTransport *nk_relay_client_transport(NkAdhocRelayClient *client) {

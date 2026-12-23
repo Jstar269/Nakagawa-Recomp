@@ -83,6 +83,26 @@ typedef enum NkLobbyOpcode {
 #define NK_LOBBY_S2C_CONNECT_BSSID_SIZE 7u  /* opcode, the group's BSSID 6 */
 #define NK_LOBBY_S2C_CHAT_SIZE 193u         /* opcode, message 64, nickname 128 */
 
+/* Local play's room tag (#4952; this project's own, no part of the protocol): what a game must
+ * share with the others to play in one room, sent to a Local play host only. The lobby's packets
+ * have fixed sizes and no spare field, and a server drops a client that sends any other size, so
+ * the tag takes the last bytes of LOGIN's nickname field, after the name's zero byte, where a
+ * host that does not know it reads nothing. A player with no tag is a PSP, PPSSPP or an older
+ * Nakagawa. */
+#define NK_ROOM_TAG_BUILD_LEN 8u
+#define NK_ROOM_TAG_SIZE 13u /* "NKRT", mode 1, build 8 */
+enum { NK_ROOM_MODE_STOCK = 0, NK_ROOM_MODE_60FPS = 1 }; /* 60 FPS game logic runs */
+typedef struct NkRoomTag {
+    uint8_t mode;
+    uint8_t build[NK_ROOM_TAG_BUILD_LEN]; /* all zero: not known */
+} NkRoomTag;
+/* Why two games cannot share a room. The value is also the refusal's last byte on the wire. */
+typedef enum NkRoomMismatch {
+    NK_ROOM_MATCH = 0,
+    NK_ROOM_OTHER_MODE = 1,
+    NK_ROOM_OTHER_BUILD = 2
+} NkRoomMismatch;
+
 /* The checks PPSSPP's ad hoc server makes of a LOGIN packet (login_user_data), in its order:
  * product code, MAC, nickname. Each is false for NULL. */
 /* True for exactly nine characters, each A-Z or 0-9 (nine is the field's size). */
@@ -109,6 +129,23 @@ size_t nk_lobby_connect(uint8_t out[NK_LOBBY_CONNECT_SIZE],
 /* A bare PING, SCAN or DISCONNECT. Returns 1, or 0 for any other opcode. */
 size_t nk_lobby_bare(uint8_t out[NK_LOBBY_BARE_SIZE], NkLobbyOpcode opcode);
 
+/* Exactly 16 lowercase hex digits into a tag's build. False, with build all zero, for anything
+ * else. */
+bool nk_room_tag_parse_build(const char *text, uint8_t build[NK_ROOM_TAG_BUILD_LEN]);
+/* Puts the tag into a LOGIN packet. False, with the packet unchanged, when the nickname leaves no
+ * room for it and the zero byte before it (a name over 114 bytes). */
+bool nk_lobby_login_put_tag(uint8_t login[NK_LOBBY_LOGIN_SIZE], const NkRoomTag *tag);
+/* The tag of a LOGIN packet; false, with *tag all zero, when it carries none. */
+bool nk_lobby_login_get_tag(const uint8_t login[NK_LOBBY_LOGIN_SIZE], NkRoomTag *tag);
+/* The mode is compared first. A build either side does not know matches any. */
+NkRoomMismatch nk_room_tag_compare(const NkRoomTag *a, const NkRoomTag *b);
+/* The host's answer to a join it refuses: a CONNECT_BSSID, as every join gets one, whose address
+ * is zero but for the reason, which no group has. why is not NK_ROOM_MATCH. */
+void nk_lobby_join_refusal(uint8_t out[NK_LOBBY_S2C_CONNECT_BSSID_SIZE], NkRoomMismatch why);
+/* The reason such an address carries, or NK_ROOM_MATCH for any other. A reason this version does
+ * not know came from another build. */
+NkRoomMismatch nk_lobby_refusal_reason(const uint8_t bssid[NK_RELAY_MAC_LEN]);
+
 typedef struct NkLobbyEvent {
     NkLobbyOpcode kind;
     uint8_t group[NK_RELAY_GROUP_LEN];           /* SCAN: 8 bytes as sent, not terminated */
@@ -116,6 +153,8 @@ typedef struct NkLobbyEvent {
     uint8_t mac[NK_RELAY_MAC_LEN];               /* CONNECT: the member's MAC */
     char nickname[NK_RELAY_NICKNAME_LEN + 1u];   /* CONNECT, CHAT: the whole field, then a NUL */
     uint32_t peer_id;                            /* CONNECT, DISCONNECT: the server's id */
+    NkRoomMismatch refused;                      /* CONNECT_BSSID to a client that sent a room
+                                                  * tag: the join was refused, and why */
 } NkLobbyEvent;
 
 #define NK_LOBBY_NEED_MORE 0
