@@ -76,11 +76,6 @@
 #ifndef NK_SORT_COUNT_COMPARES
 #error "build with -DNK_SORT_COUNT_COMPARES (mk/selftests.mk texrepl-selftest): the sort cells count comparisons"
 #endif
-/* The most the largest image's data may take to refuse when it is all empty dynamic blocks, the
- * bound of the other work cells. With the dynamic-block budget (NK_INFLATE_DYNAMIC_FREE) it takes
- * 77 ms in the Windows build (-O2) and 76 ms under AddressSanitizer (-O1) in WSL; before, 3.1 to
- * 3.4 s and 9.1 to 12.9 s. */
-#define NK_PNG_WORK_SECONDS 2.0
 /* The most the largest image may take to decode with every dynamic block the budget allows
  * (524,384 at one per 64 bytes). Its work is pinned exactly by the table count the cell checks; this
  * bound only catches a block grown dearer. Measured: 722 ms in the Windows build (-O2) and 2.05 s
@@ -3085,11 +3080,13 @@ static void test_png_work(void) {
         free(z.d);
         uint32_t *px = NULL;
         int w = 0, h = 0;
+        nk_inflate_table_builds = 0;
         const double t0 = wall_s();
         const int ok = nk_texrepl_decode_png(png, n, 0, &px, &w, &h, why, sizeof(why));
         const double t = wall_s() - t0;
-        CHECK(!ok && strstr(why, "more than 2 can need") && t < 2.0, "64 MiB of empty %s blocks in a 1x1 PNG: %d in %.2f s, '%s'",
-              dyn ? "dynamic" : "fixed", ok, t, why);
+        CHECK(!ok && strstr(why, "more than 2 can need") && nk_inflate_table_builds == 0,
+              "64 MiB of empty %s blocks in a 1x1 PNG: %d, %llu tables, '%s'",
+              dyn ? "dynamic" : "fixed", ok, nk_inflate_table_builds, why);
         printf("png work: 64 MiB of empty %s blocks in a 1x1 PNG refused in %.1f ms\n", dyn ? "dynamic" : "fixed", t * 1e3);
         free(px);
         free(png);
@@ -3158,9 +3155,10 @@ static void test_png_work(void) {
         free(g.d);
         free(z.d);
     }
-    {   /* within the bound, the most work an image can ask for: the largest image's data, 9/8 of what
-         * it unpacks to, all empty dynamic blocks. Measured, and bounded by a few times an honest
-         * decode of that size. */
+    {   /* The largest image's data, 9/8 of what it unpacks to, all empty dynamic blocks.
+         * They write nothing, so only the 64 free blocks build tables, three each. The count is
+         * written out: taken from NK_INFLATE_DYNAMIC_FREE, it would rise with a larger allowance
+         * and pass however long the refusal takes. */
         const size_t raw_n = (1u + 2048u * 8u) * 2048u;
         Bw z = empty_blocks(raw_n + raw_n / 8u + 64u - 32u, 1, raw1, 0);
         size_t n = 0;
@@ -3168,11 +3166,14 @@ static void test_png_work(void) {
         free(z.d);
         uint32_t *px = NULL;
         int w = 0, h = 0;
+        nk_inflate_table_builds = 0;
         const double t0 = wall_s();
         const int ok = nk_texrepl_decode_png(png, n, 0, &px, &w, &h, why, sizeof(why));
         const double t = wall_s() - t0;
-        CHECK(!ok && strstr(why, "does not unpack (more dynamic blocks than its output needs)") && t < NK_PNG_WORK_SECONDS,
-              "%.1f MiB of empty dynamic blocks in a 2048x2048 RGBA16 PNG: %d in %.2f s, '%s'", n / 1048576.0, ok, t, why);
+        CHECK(!ok && strstr(why, "does not unpack (more dynamic blocks than its output needs)") &&
+                  nk_inflate_table_builds == 192u,
+              "%.1f MiB of empty dynamic blocks in a 2048x2048 RGBA16 PNG: %d, %llu tables, '%s'",
+              n / 1048576.0, ok, nk_inflate_table_builds, why);
         printf("png work: the largest image's data, %.1f MiB of empty dynamic blocks, refused in %.0f ms\n", n / 1048576.0,
                t * 1e3);
         free(px);
@@ -3180,7 +3181,7 @@ static void test_png_work(void) {
     }
     {   /* the most dynamic blocks the budget lets the largest image have: the 64 free ones first,
          * then after every 64 bytes it writes (a fixed block of matches) one more, 524,384 in all;
-         * then the image decodes. Measured, and bounded like the cell above. */
+         * then the image decodes. Measured, and bounded by NK_PNG_ALLOWED_SECONDS. */
         const size_t raw_n = (1u + 2048u * 8u) * 2048u;
         Bw z = { 0 };
         bw_byte(&z, 0x78);

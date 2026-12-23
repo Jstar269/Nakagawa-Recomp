@@ -2072,12 +2072,12 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   bytes, refused before it is unpacked), and a 1024 x 1024 one unpacking past its size refused within 5 s; a ZIP
   image and a `textures.ini` behind 1 MiB of empty DEFLATE blocks are refused at open. The three shapes of the
   security review's slow decode each have a cell: a 1x1 PNG whose 64 MiB of data is all empty fixed-Huffman
-  blocks, and one all empty dynamic blocks, refused within 2 s by the input bound; 5.6 million empty ancillary
+  blocks, and one all empty dynamic blocks, refused by the input bound before any Huffman table is built; 5.6 million empty ancillary
   chunks before a good 1x1 image, decoded within 2 s (each chunk's CRC-32 from the constant table); 1 MiB of
   empty fixed blocks building the Huffman tables exactly twice, counted in the selftest's build
   (`NK_INFLATE_COUNT_BUILDS`), where tables built per block came to about 1.7 million; the Adler-32 one byte late refused;
   and the largest image the bound lets through, 2048 x 2048 at 16 bits a channel holding 36 MiB of empty dynamic
-  blocks, refused within 2 s by the dynamic-block budget (77 ms measured, 3.1 to 3.4 s before it), and the same image with
+  blocks, refused by the dynamic-block budget after 64 blocks' tables (77 ms measured, 3.1 to 3.4 s before it), and the same image with
   the most empty dynamic blocks the budget allows (64, then one after every 64 bytes it writes) decoded within 5 s
   (722 ms measured, 2.05 s under AddressSanitizer); 64 empty
   dynamic blocks unpack, a 65th is refused after 64 blocks' tables, and 2 KiB written first earns 32 more, not 33;
