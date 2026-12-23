@@ -720,12 +720,14 @@ class TestPackageRuntimeDependencies(unittest.TestCase):
             toolchain_bin.mkdir(parents=True)
             python_bin.mkdir()
             (toolchain_bin / "gcc.exe").write_bytes(b"synthetic executable path marker")
-            interpreter = python_bin / "python.exe"
-            interpreter.write_bytes(b"synthetic executable path marker")
+            (python_bin / "python.exe").write_bytes(b"synthetic executable path marker")
+            # Windows takes a path in any letter case, and the build names the interpreter's
+            # folder as the disk spells it, whatever case TEMP or this name has (#5493).
+            interpreter = root / "PYTHON" / "python.exe"
             with patch.dict(os.environ, {"PATH": str(toolchain_bin) + os.pathsep + r"C:\Windows"}):
                 with patch("nk_cli.sys.executable", str(interpreter)):
                     path = nk_cli._runtime_build_environment()["PATH"].split(os.pathsep)
-            self.assertEqual(path[:2], [str(toolchain_bin), str(python_bin)])
+            self.assertEqual(path[:2], [str(toolchain_bin), str(python_bin.resolve())])
 
     def test_failing_prepare_cli_emits_compile_failure_and_nonzero_exit(self):
         with tempfile.TemporaryDirectory(prefix="nk-failing-prepare-cli-") as temporary:
@@ -2369,11 +2371,12 @@ class TestPlayerPackageRoute(unittest.TestCase):
 
     def assert_damaged_capture_reason(self, text: str, damaged: Path) -> None:
         """The refusal names the capture and its folder and says what to do, in sentences the
-        player's "Build not started" card shows after its code (player_plain_reason)."""
+        player's "Build not started" card shows after its code (player_plain_reason). The build
+        spells the folder as the disk does, so the test resolves its own spelling (#5493)."""
         self.assertRegex(
             text,
             "PACKAGE_CODE_CAPTURE_INVALID: Recorded code capture " + re.escape(damaged.name) +
-            r" is damaged \([^)]*\)\. Remove it from " + re.escape(str(damaged.parent)) +
+            r" is damaged \([^)]*\)\. Remove it from " + re.escape(str(damaged.parent.resolve())) +
             r", then build again\.",
         )
 
@@ -2384,7 +2387,16 @@ class TestPlayerPackageRoute(unittest.TestCase):
         Failing before: the capture check ran after the extract stage, so the build stopped
         as an "extract" FAIL, which the player shows as "Couldn't finish building" with a Try
         again that stops the same way; the file and the remedy were only in the details.
+
+        The data folder is named in another spelling than the disk's, as TEMP can be on Windows
+        (#5493).
         """
+        if os.name == "nt":
+            self.user_root = self.user_root.with_name(self.user_root.name.upper())
+        else:
+            linked = self.root / "user-link"
+            linked.symlink_to(self.user_root, target_is_directory=True)
+            self.user_root = linked
         damaged = self._write_damaged_code_capture()
         progress = self.root / "logs" / f"build_{DISC_ID}_progress.jsonl"
         log_file = self.root / "logs" / f"build_{DISC_ID}.log"
