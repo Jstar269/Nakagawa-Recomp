@@ -173,6 +173,7 @@ typedef struct TcpChan {
     int connected;
     int remote_eof;
     int dead;
+    unsigned hold_polls; /* nk_relay_client_hold_connects_for_test */
     uint8_t *tx;
     size_t tx_len;
     size_t tx_cap;
@@ -185,6 +186,7 @@ typedef struct TcpChan {
 typedef struct StreamLife {
     uint64_t opened_ms; /* when its stream was last opened */
     int down;           /* the stream ended and no new one has connected: calls answer NK_NET_DEAD */
+    int reopening;      /* a new stream was started and has not been counted as open yet */
     int refused;        /* the relay sent a frame that does not parse: never opened again */
 } StreamLife;
 
@@ -271,6 +273,10 @@ static const NkAdhocRelayClient *as_const_client(const NkAdhocTransport *t) {
 static uint64_t s_clock_ahead_ms; /* nk_relay_client_advance_clock_for_test */
 
 void nk_relay_client_advance_clock_for_test(uint64_t ms) { s_clock_ahead_ms += ms; }
+
+static unsigned s_hold_connect_polls; /* nk_relay_client_hold_connects_for_test */
+
+void nk_relay_client_hold_connects_for_test(unsigned polls) { s_hold_connect_polls = polls; }
 
 static uint64_t monotonic_ms(void) {
 #ifdef _WIN32
@@ -381,6 +387,7 @@ static bool chan_connect_existing_tx(TcpChan *ch, const struct sockaddr *addr, s
     if (err_would_block(err)) {
         ch->fd = fd;
         ch->connecting = 1;
+        ch->hold_polls = s_hold_connect_polls;
         return true;
     }
     sock_close_fd(fd);
@@ -409,6 +416,10 @@ static bool buf_append(uint8_t **buf, size_t *len, size_t *cap, const uint8_t *d
 
 static void chan_poll_connect(TcpChan *ch) {
     if (!ch->connecting || ch->fd == NK_INVALID_SOCK || ch->dead) return;
+    if (ch->hold_polls > 0u) {
+        ch->hold_polls--;
+        return;
+    }
     int ready = 0;
 #ifdef _WIN32
     fd_set wfds, efds;
@@ -957,9 +968,15 @@ static bool chan_ended(const TcpChan *ch) { return ch->dead || ch->remote_eof; }
 
 /* Opens the ended stream of a PDP socket or a PTP listener again while the lobby is up, as PPSSPP
  * does (#5661). The first time is silent when the stream had run for NK_RELAY_REOPEN_MS; otherwise,
- * and while the relay does not take the new connection, the socket reads as dead (life->down). */
+ * and while the relay does not take the new connection, the socket reads as dead (life->down). A
+ * started connect may still be refused, so the stream counts as opened again once it connected. */
 static void stream_keep_open(NkAdhocRelayClient *c, TcpChan *ch, StreamLife *life, NkRelayInit type,
                              uint16_t port) {
+    if (life->reopening && ch->connected) {
+        life->reopening = 0;
+        c->streams_reopened++;
+        c->reopened_port = port;
+    }
     if (!chan_ended(ch)) {
         if (ch->connected) life->down = 0;
         return;
@@ -970,10 +987,7 @@ static void stream_keep_open(NkAdhocRelayClient *c, TcpChan *ch, StreamLife *lif
     if (!may_open || !ch->connected) life->down = 1;
     if (!may_open) return;
     life->opened_ms = now;
-    if (open_data_chan(c, ch, type, port, NULL, 0u)) {
-        c->streams_reopened++;
-        c->reopened_port = port;
-    }
+    life->reopening = open_data_chan(c, ch, type, port, NULL, 0u) ? 1 : 0;
 }
 
 static bool pdp_down(const RelayPdpSocket *s) { return chan_ended(&s->chan) || s->life.down; }

@@ -1081,8 +1081,8 @@ static void adhoc_note_reopened(void) {
     const uint32_t n = nk_relay_client_streams_reopened(s_adhoc_relay_client, &port);
     while (s_adhocctl.streams_reopened < n) {
         if (adhoc_log_step(++s_adhocctl.streams_reopened))
-            fprintf(stderr, "HLE: online ad hoc stream opened again after the server ended it (last port "
-                            "%u, %u in this session)\n", (unsigned)port, s_adhocctl.streams_reopened);
+            fprintf(stderr, "HLE: online ad hoc stream opened again after the server ended or refused "
+                            "it (last port %u, %u in this session)\n", (unsigned)port, s_adhocctl.streams_reopened);
     }
 }
 
