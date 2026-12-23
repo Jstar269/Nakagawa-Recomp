@@ -4435,6 +4435,13 @@ static void ge_time_transfer(uint32_t src, uint64_t bytes) {
     s_ge_run_clk += (edram ? GE_T_XFER_EDRAM_CLK : GE_T_XFER_RAM_CLK) * (double)bytes;
 }
 
+/* An edge value as a float. Nearly all fit 32 bits, which a 32-bit host converts in one
+ * instruction instead of a library call; the value, and so its rounding, is the same. */
+static inline float edge_to_float(long long e) {
+    const int32_t narrow = (int32_t)e;
+    return narrow == e ? (float)narrow : (float)e;
+}
+
 /* One triangle into the current target, or, during a wing pass (s_wing), into that wing
  * canvas: a host-only draw, so it charges no GE time and leaves guest depth alone. */
 static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
@@ -4545,8 +4552,13 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
      * triangle interpolates, in level-0 texels) and q the 1/w at the reference pixel; the
      * slope mode reads that q too. A per-fragment, perspective-correct footprint does not
      * match those two cells. */
+    /* shade() reads the level of detail only with mip levels on. With them off it reads the
+     * footprint, and only to choose between two filters: none is needed when they agree. */
+    const int use_lod = textured && ge_tex_mip_active(&ge);
+    const int use_footprint = textured && !use_lod &&
+                              (ge.tex_filter & 1u) != ((ge.tex_filter >> 8) & 1u);
     int lod_rho16 = 0;
-    if (textured) {
+    if (use_lod) {
         float su_dx = w0_dx * iu_ac + w1_dx * iu_bc, su_dy = w0_dy * iu_ac + w1_dy * iu_bc;
         float sv_dx = w0_dx * iv_ac + w1_dx * iv_bc, sv_dy = w0_dy * iv_ac + w1_dy * iv_bc;
         lod_rho16 = ge_lod_log16(fmaxf(fmaxf(fabsf(su_dx), fabsf(su_dy)),
@@ -4566,7 +4578,7 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
                 span_x = x & ~3;
                 span_ref = x > span_x + 1 ? x : span_x + 1;
             }
-            float w0f = (float)e1*inv, w1f = (float)e2*inv;
+            float w0f = edge_to_float(e1)*inv, w1f = edge_to_float(e2)*inv;
             AT_PIX(irw, rw); AT_PIX(iz, z); AT_PIX(ifog, fog);
             if (!zrange_ok(iz, persp)) { if (s_stat_on > 0) s_stat.zrange++; continue; }
 
@@ -4592,27 +4604,34 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
             float u = 0, fv = 0;
             float rho2 = 0.0f, lod_q = irw;
             int auto16 = 0;
-            if (textured) {
+            if (use_lod) {
                 long long d = (long long)(span_ref - x);
                 float rw0 = (float)(e1 - dy1 * 16 * d) * inv, rw1 = (float)(e2 - dy2 * 16 * d) * inv;
                 lod_q = VC->rw + rw0 * irw_ac + rw1 * irw_bc;
                 auto16 = lod_rho16 - ge_lod_log16(lod_q);
+            }
+            if (textured) {
                 AT_PIX(iu, u); AT_PIX(iv, v);
-                float iu_dx = w0_dx * iu_ac + w1_dx * iu_bc;
-                float iv_dx = w0_dx * iv_ac + w1_dx * iv_bc;
-                float iu_dy = w0_dy * iu_ac + w1_dy * iu_bc;
-                float iv_dy = w0_dy * iv_ac + w1_dy * iv_bc;
+                float inv_rw = 1.0f;
                 if (persp) {
-                    float inv_rw = (irw != 0.0f) ? 1.0f / irw : 1.0f;
-                    float irw_dx = w0_dx * irw_ac + w1_dx * irw_bc;
-                    float irw_dy = w0_dy * irw_ac + w1_dy * irw_bc;
+                    inv_rw = (irw != 0.0f) ? 1.0f / irw : 1.0f;
                     u = iu * inv_rw; fv = iv * inv_rw;
-                    iu_dx = (iu_dx - u * irw_dx) * inv_rw;
-                    iv_dx = (iv_dx - fv * irw_dx) * inv_rw;
-                    iu_dy = (iu_dy - u * irw_dy) * inv_rw;
-                    iv_dy = (iv_dy - fv * irw_dy) * inv_rw;
                 } else { u = iu; fv = iv; }
-                rho2 = tex_footprint_rho2(iu_dx, iv_dx, iu_dy, iv_dy);
+                if (use_footprint) {
+                    float iu_dx = w0_dx * iu_ac + w1_dx * iu_bc;
+                    float iv_dx = w0_dx * iv_ac + w1_dx * iv_bc;
+                    float iu_dy = w0_dy * iu_ac + w1_dy * iu_bc;
+                    float iv_dy = w0_dy * iv_ac + w1_dy * iv_bc;
+                    if (persp) {
+                        float irw_dx = w0_dx * irw_ac + w1_dx * irw_bc;
+                        float irw_dy = w0_dy * irw_ac + w1_dy * irw_bc;
+                        iu_dx = (iu_dx - u * irw_dx) * inv_rw;
+                        iv_dx = (iv_dx - fv * irw_dx) * inv_rw;
+                        iu_dy = (iu_dy - u * irw_dy) * inv_rw;
+                        iv_dy = (iv_dy - fv * irw_dy) * inv_rw;
+                    }
+                    rho2 = tex_footprint_rho2(iu_dx, iv_dx, iu_dy, iv_dy);
+                }
             }
             int r, g, b, a;
             if (gouraud) {

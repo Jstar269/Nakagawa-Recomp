@@ -190,6 +190,26 @@ int main(void) {
             )
             subprocess.run([str(exe)], check=True)
 
+    def test_software_ge_is_compiled_for_speed(self) -> None:
+        """Lite is built for size, but the software GE draws every pixel: its last -O is -O2."""
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if not make:
+            self.skipTest("TOOLCHAIN_MISSING: make unavailable")
+        # A dry run expands each object's own flags and needs no 3DS toolchain.
+        with tempfile.TemporaryDirectory(prefix="nk-lite-flags-") as tmp:
+            root = Path(tmp).as_posix()
+            objects = {name: f"{root}/lite-3ds/cube/arm/src/rt/{name}.o" for name in ("ge", "sched")}
+            result = subprocess.run(
+                [make, "-n", "-f", "mk/lite_3ds.mk", f"BUILD_ROOT={root}",
+                 f"PYTHON={Path(sys.executable).as_posix()}", *objects.values()],
+                cwd=ROOT, capture_output=True, text=True, timeout=180)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        for name, level in (("ge", "-O2"), ("sched", "-Os")):
+            with self.subTest(object=name):
+                command = next(line for line in result.stdout.splitlines()
+                               if f'-c "src/rt/{name}.c"' in line)
+                self.assertEqual([word for word in command.split() if word.startswith("-O")][-1], level)
+
     def test_submit_leaves_wait_to_the_next_buffer_write(self) -> None:
         assert CC is not None
         # Compile the real present control flow with an instrumented GSP and a

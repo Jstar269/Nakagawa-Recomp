@@ -543,9 +543,10 @@ static void mip_fill_texture(void) {
 /* Draw the texture (UV 0-8) onto a size x size sprite; return the one RGB colour the sprite
  * holds (framebuffer alpha is the stencil, which these draws leave alone), or 0 when it is
  * not uniform or the list did not end. */
-/* The route that submits the textured draw (#1373): PRIM, a BEZIER patch or immediate vertices.
+/* The route that submits the textured draw (#1373): PRIM (a sprite, or the same square as a
+ * triangle strip), a BEZIER patch or immediate vertices.
  * Each reaches the sampler through its own entry in ge.c, and each must reach the mip-use count. */
-enum { MIP_ROUTE_PRIM, MIP_ROUTE_PATCH, MIP_ROUTE_IMMEDIATE };
+enum { MIP_ROUTE_PRIM, MIP_ROUTE_STRIP, MIP_ROUTE_PATCH, MIP_ROUTE_IMMEDIATE };
 
 static uint32_t mip_draw_route(int route, uint32_t max_level, uint32_t level_word,
                                uint32_t min_filter, unsigned size) {
@@ -572,7 +573,7 @@ static uint32_t mip_draw_route(int route, uint32_t max_level, uint32_t level_wor
     }
     W(0xC2, max_level << 16);               /* TEXMODE: highest level, unswizzled */
     W(0xC3, 3u);                            /* TEXFORMAT 8888 */
-    W(0xC6, min_filter);                    /* TEXFILTER, magnification nearest */
+    W(0xC6, min_filter);                    /* TEXFILTER; the mip cases magnify with nearest */
     W(0xC7, 0u);                            /* TEXWRAP repeat */
     W(0xC8, level_word);                    /* TEXLEVEL */
     W(0xC9, 3u | 0x100u);                   /* TEXFUNC replace, RGBA */
@@ -599,6 +600,13 @@ static uint32_t mip_draw_route(int route, uint32_t max_level, uint32_t level_wor
         W(0xF3, 0x3F8000u); W(0xF4, 0x3F8000u);              /* 1.0 */
         W(0xF0, 0x8000u + (MIP_X + size) * 16u); W(0xF1, 0x8000u + (MIP_Y + size) * 16u);
         W(0xF7, (7u << 8) | 0xFFu | flags);                  /* second corner flushes the sprite */
+    } else if (route == MIP_ROUTE_STRIP) {
+        const float x0 = (float)MIP_X, y0 = (float)MIP_Y, x1 = x0 + (float)size, y1 = y0 + (float)size;
+        const float strip[20] = { 0.0f, 0.0f, x0, y0, 0.0f,  8.0f, 0.0f, x1, y0, 0.0f,
+                                  0.0f, 8.0f, x0, y1, 0.0f,  8.0f, 8.0f, x1, y1, 0.0f };
+        memcpy(SR_HOST(MIP_VERTS), strip, sizeof strip);
+        W(0x12, 3u | (3u << 7) | (1u << 23));
+        prim(4u, 4u, MIP_VERTS);
     } else {
         W(0x12, 3u | (3u << 7) | (1u << 23));   /* float UV and position, through mode */
         prim(6u, 2u, MIP_VERTS);
@@ -611,11 +619,6 @@ static uint32_t mip_draw_route(int route, uint32_t max_level, uint32_t level_wor
             if ((MEM_R32(MIP_FB + ((MIP_Y + y) * 512u + MIP_X + x) * 4u) & 0x00FFFFFFu) != first)
                 return 0u;
     return first;
-}
-
-static uint32_t mip_draw(uint32_t max_level, uint32_t level_word, uint32_t min_filter,
-                         unsigned size) {
-    return mip_draw_route(MIP_ROUTE_PRIM, max_level, level_word, min_filter, size);
 }
 
 /* The mip-use count is the evidence that a title enables mipmapping (#1373), so a route that
@@ -677,14 +680,19 @@ static void test_ge_texture_mip_levels(void) {
         { "linear_between",   3u, MIP_LEVEL(1, 8),   6u, 8u,  -1 },
     };
     mip_fill_texture();
-    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+    /* Each case as a sprite and as two triangles: the footprint is the same along both. */
+    static const struct { int route; const char *name; } routes[] = {
+        { MIP_ROUTE_PRIM, "sprite" }, { MIP_ROUTE_STRIP, "triangles" },
+    };
+    for (size_t n = 0; n < 2u * (sizeof cases / sizeof cases[0]); n++) {
+        const size_t i = n / 2u, k = n % 2u;
         uint32_t want = (cases[i].level >= 0 ? k_mip_color[cases[i].level] : 0x007F7Fu) & 0x00FFFFFFu;
         unsigned long mip_before = g_ge_mip_draws;
-        uint32_t got = mip_draw(cases[i].max_level, cases[i].level_word, cases[i].min_filter,
-                                cases[i].size);
+        uint32_t got = mip_draw_route(routes[k].route, cases[i].max_level, cases[i].level_word,
+                                      cases[i].min_filter, cases[i].size);
         char detail[128];
-        snprintf(detail, sizeof detail, "sprite colour 0x%08" PRIx32 ", expected 0x%08" PRIx32,
-                 got, want);
+        snprintf(detail, sizeof detail, "%s colour 0x%08" PRIx32 ", expected 0x%08" PRIx32,
+                 routes[k].name, got, want);
         expect(got == want, cases[i].name, detail);
         /* The run's mip-use trace counts exactly the draws that sample levels: a mip filter and a
          * highest level above 0. It is the evidence that a title enables mipmapping (#1373). */
@@ -694,6 +702,34 @@ static void test_ge_texture_mip_levels(void) {
         expect(g_ge_mip_draws - mip_before == mip_expected, "mip_use_trace", detail);
     }
     printf("MIP cases=%u (software rasterizer)\n", (unsigned)(sizeof cases / sizeof cases[0]));
+}
+
+/* With mip levels off the footprint picks between TEXFILTER's two filters. A square drawn as two
+ * triangles must look like the filter its size selects, whatever the other one is. */
+static void test_ge_texture_filter_choice(void) {
+    static const struct { const char *name; unsigned size; int minified; } sizes[] = {
+        { "filter_choice_magnified", 16u, 0 }, { "filter_choice_minified", 5u, 1 },
+    };
+    enum { NEAREST = 0x000, LINEAR = 0x101, MIN_LINEAR = 0x001, MAG_LINEAR = 0x100 };
+    static const uint32_t words[4] = { NEAREST, LINEAR, MIN_LINEAR, MAG_LINEAR };
+    static uint32_t tile[4][256];
+    for (uint32_t i = 0; i < 64u; i++)
+        MEM_W32(mip_level_addr(0) + i * 4u, 0xFF000000u | (i * 0x9E3779u & 0x00FFFFFFu));
+    for (size_t s = 0; s < 2u; s++) {
+        const unsigned size = sizes[s].size;
+        for (size_t f = 0; f < 4u; f++) {
+            (void)mip_draw_route(MIP_ROUTE_STRIP, 0u, MIP_LEVEL(0, 0), words[f], size);
+            for (unsigned i = 0; i < size * size; i++)
+                tile[f][i] = MEM_R32(MIP_FB + ((MIP_Y + i / size) * 512u + MIP_X + i % size) * 4u);
+        }
+        const size_t bytes = size * size * sizeof tile[0][0];
+        expect(memcmp(tile[0], tile[1], bytes) != 0, sizes[s].name,
+               "nearest and linear drew the same picture");
+        expect(memcmp(tile[2], tile[sizes[s].minified ? 1 : 0], bytes) == 0, sizes[s].name,
+               "linear minification with nearest magnification used the wrong filter");
+        expect(memcmp(tile[3], tile[sizes[s].minified ? 0 : 1], bytes) == 0, sizes[s].name,
+               "nearest minification with linear magnification used the wrong filter");
+    }
 }
 
 /* The depth-surface span is cached per (base, stride) because every CPU VRAM access asks for it
@@ -2512,6 +2548,30 @@ static void aal_check_steep_alpha(const char *scenario, int want_r) {
 
 /* The texel step across the line the measured rule takes at a pixel whose centre lies d from it. */
 static int aal_step(float d) { return d < 0.0f ? 1 : -1; }
+
+/* A triangle so large that its edge values need more than 32 bits still interpolates: red falls
+ * from 255 at the origin's corner to 0 at the two corners 8,192 pixels away. */
+static void test_ge_huge_triangle(void) {
+    s_aal_transform = 0;
+    aal_begin(0);
+    aal_fill(aal_black, 272);
+    const uint32_t at = s_wide_vc;
+    aal_vtx(0xFF0000FFu, 0.0f, 0.0f, 0.0f, 0.0f);
+    aal_vtx(0xFF000000u, 0.0f, 0.0f, 8192.0f, 0.0f);
+    aal_vtx(0xFF000000u, 0.0f, 0.0f, 0.0f, 8192.0f);
+    W(0x01, at & 0x00FFFFFFu);
+    W(0x04, (3u << 16) | 3u);
+    aal_end("huge_triangle");
+    static const int at_px[][2] = { {8, 8}, {400, 8}, {8, 260}, {470, 270} };
+    for (size_t i = 0; i < sizeof at_px / sizeof at_px[0]; i++) {
+        const int x = at_px[i][0], y = at_px[i][1];
+        const int want = (int)(255.0f * (1.0f - (float)(x + y + 1) / 8192.0f));
+        const uint32_t got = aal_px(x, y) & 0x00FFFFFFu;
+        char detail[96];
+        snprintf(detail, sizeof detail, "pixel (%d,%d) is %06x, expected %06x", x, y, (unsigned)got, (unsigned)want);
+        expect(got == (uint32_t)want, "huge_triangle", detail);
+    }
+}
 
 static void test_ge_aa_lines_mode(int transform) {
     char name[64];
@@ -6206,6 +6266,7 @@ int main(int argc, char **argv) {
     test_vram_mirror_cpu_stores();
     test_ge_zbuf_span_bounds_cache();
     test_ge_texture_mip_levels();
+    test_ge_texture_filter_choice();
     test_ge_mip_use_trace_routes();
     test_ge_matrix_cursors();
     test_ge_immediate_mode();
@@ -6215,6 +6276,7 @@ int main(int argc, char **argv) {
     test_ge_wide_raster_timing();
     test_ge_raster_stride_bounds();
     test_ge_aa_lines();
+    test_ge_huge_triangle();
     build_lists();
     expect_api_contract();
 

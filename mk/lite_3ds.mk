@@ -114,11 +114,13 @@ LITE_SMDH := $(LITE_OUT)/$(LITE_APP).smdh
 LITE_3DSX := $(LITE_OUT)/$(LITE_APP).3dsx
 
 LITE_DRIVER_CFLAGS := -Dmain=nk_lite_driver_main
+# The software GE draws every pixel on this host, so its one file takes speed over size.
+LITE_GE_CFLAGS := -O2
 LITE_GENERATED_CFLAGS := -fno-var-tracking -ftrack-macro-expansion=0
 # A change to the compiler or its flags recompiles the objects. A correction
 # confined to the link or package recipes only relinks/repackages the title.
 LITE_COMPILE_HASH := $(shell "$(PYTHON)" $(BUILD_PROFILE_TOOL) hash --compiler "$(LITE_ARM)-gcc" \
-	--entry "flags=$(LITE_CFLAGS)" --entry "driver=$(LITE_DRIVER_CFLAGS)" --entry "generated=$(LITE_GENERATED_CFLAGS)")
+	--entry "flags=$(LITE_CFLAGS)" --entry "driver=$(LITE_DRIVER_CFLAGS)" --entry "ge=$(LITE_GE_CFLAGS)" --entry "generated=$(LITE_GENERATED_CFLAGS)")
 ifeq ($(strip $(LITE_COMPILE_HASH)),)
 $(error Could not calculate the Lite ARM compile profile)
 endif
@@ -127,6 +129,7 @@ $(LITE_COMPILE_STAMP): $(BUILD_PROFILE_TOOL)
 	"$(PYTHON)" $(BUILD_PROFILE_TOOL) stamp --output "$@" --stale-glob ".lite-compile-*" --value "$(LITE_COMPILE_HASH)"
 
 $(LITE_OUT)/arm/src/rt/driver.o: private LITE_CFLAGS += $(LITE_DRIVER_CFLAGS)
+$(LITE_OUT)/arm/src/rt/ge.o: private LITE_CFLAGS += $(LITE_GE_CFLAGS)
 $(LITE_OUT)/arm/%.o: %.c $(LITE_COMPILE_STAMP) $(TITLE_CONFIG_HEADER) $(LITE_LAYOUT)
 	@mkdir -p "$(@D)"
 	$(LITE_ARM)-gcc $(LITE_CFLAGS) -MMD -MP -c "$<" -o "$@"
