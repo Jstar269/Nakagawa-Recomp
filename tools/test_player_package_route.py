@@ -182,6 +182,9 @@ def assert_refuses(case: unittest.TestCase, expected: type[_E], pattern: str | N
     case.fail(f"{expected.__name__} not raised{note}")
 
 
+#: The compiler in MSYS2's default folder, where the player looks after PATH (package_builder.c,
+#: PACKAGE_MSYS_DEFAULT_PREFIX).
+MSYS2_DEFAULT_GCC = Path("C:/msys64/ucrt64/bin/gcc.exe")
 #: The tools TestPlayerPackageRoute.skip_if_toolchain_unavailable needs on PATH before a route.
 ROUTE_TOOLS = ("mingw32-make", "gcc", "pwsh", "git")
 
@@ -275,7 +278,7 @@ def build_homebrew_eboot(out_dir: Path, source_dir: Path = HOMEBREW_FIXTURE) -> 
     without PSPDEV takes the checked program NK_HOMEBREW_EBOOT_DIR names; with neither,
     the caller's test is skipped, or failed when NK_HOMEBREW_E2E_REQUIRED=1.
     """
-    from test_profile_zero_e2e import _pspdev_backend, _wsl_path  # noqa: E402
+    from test_profile_zero_e2e import _pspdev_backend, _pspdev_host_environment, _wsl_path  # noqa: E402
 
     prebuilt = prebuilt_homebrew_eboot(source_dir, out_dir)
     if prebuilt is not None:
@@ -312,9 +315,7 @@ def build_homebrew_eboot(out_dir: Path, source_dir: Path = HOMEBREW_FIXTURE) -> 
             make, "--no-print-directory", "-B", "-f", str(makefile), "-C", str(out_dir),
             f"VPATH={source_dir}", "EBOOT.PBP",
         ]
-        environment = os.environ.copy()
-        for key in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES"):
-            environment.pop(key, None)
+        environment = _pspdev_host_environment(backend[1])
     completed = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True,
                                text=True, timeout=300, check=False)
     if completed.returncode:
@@ -713,6 +714,25 @@ class TestPackageRuntimeDependencies(unittest.TestCase):
 
             self.assertEqual(path[0], str(toolchain_bin))
 
+    def test_only_a_test_build_leaves_out_the_default_msys2_folder(self):
+        """#5505: a player compiled with PACKAGE_MSYS_DEFAULT_PREFIX=NULL does not look in
+        MSYS2's default folder (player_without_the_default_msys2); any other build does."""
+        gcc = shutil.which("gcc")
+        if not gcc:
+            self.skipTest("TOOLCHAIN_MISSING: gcc is not on PATH")
+        assert gcc is not None
+        for define, expected in (((), '"' + MSYS2_DEFAULT_GCC.parents[1].as_posix() + '"'),
+                                 (("-DPACKAGE_MSYS_DEFAULT_PREFIX=NULL",), "NULL")):
+            with self.subTest(define=define):
+                macros = subprocess.run(
+                    [gcc, "-E", "-dM", "-Isrc/core", "-Isrc/player", "-Isrc/rt", *define,
+                     "src/player/package_builder.c"],
+                    cwd=ROOT, capture_output=True, text=True, timeout=120)
+                self.assertEqual(macros.returncode, 0, macros.stderr)
+                values = re.findall(r"^#define PACKAGE_MSYS_DEFAULT_PREFIX (.*)$", macros.stdout,
+                                    re.MULTILINE)
+                self.assertEqual(values, [expected])
+
     @unittest.skipUnless(os.name == "nt", "Windows embedded Python path")
     def test_runtime_build_exposes_its_interpreter_after_the_downloaded_toolchain(self):
         with tempfile.TemporaryDirectory(prefix="nk-package-python-path-") as temporary:
@@ -722,12 +742,14 @@ class TestPackageRuntimeDependencies(unittest.TestCase):
             toolchain_bin.mkdir(parents=True)
             python_bin.mkdir()
             (toolchain_bin / "gcc.exe").write_bytes(b"synthetic executable path marker")
-            interpreter = python_bin / "python.exe"
-            interpreter.write_bytes(b"synthetic executable path marker")
+            (python_bin / "python.exe").write_bytes(b"synthetic executable path marker")
+            # Windows takes a path in any letter case, and the build names the interpreter's
+            # folder as the disk spells it, whatever case TEMP or this name has (#5493).
+            interpreter = root / "PYTHON" / "python.exe"
             with patch.dict(os.environ, {"PATH": str(toolchain_bin) + os.pathsep + r"C:\Windows"}):
                 with patch("nk_cli.sys.executable", str(interpreter)):
                     path = nk_cli._runtime_build_environment()["PATH"].split(os.pathsep)
-            self.assertEqual(path[:2], [str(toolchain_bin), str(python_bin)])
+            self.assertEqual(path[:2], [str(toolchain_bin), str(python_bin.resolve())])
 
     def test_failing_prepare_cli_emits_compile_failure_and_nonzero_exit(self):
         with tempfile.TemporaryDirectory(prefix="nk-failing-prepare-cli-") as temporary:
@@ -2371,11 +2393,12 @@ class TestPlayerPackageRoute(unittest.TestCase):
 
     def assert_damaged_capture_reason(self, text: str, damaged: Path) -> None:
         """The refusal names the capture and its folder and says what to do, in sentences the
-        player's "Build not started" card shows after its code (player_plain_reason)."""
+        player's "Build not started" card shows after its code (player_plain_reason). The build
+        spells the folder as the disk does, so the test resolves its own spelling (#5493)."""
         self.assertRegex(
             text,
             "PACKAGE_CODE_CAPTURE_INVALID: Recorded code capture " + re.escape(damaged.name) +
-            r" is damaged \([^)]*\)\. Remove it from " + re.escape(str(damaged.parent)) +
+            r" is damaged \([^)]*\)\. Remove it from " + re.escape(str(damaged.parent.resolve())) +
             r", then build again\.",
         )
 
@@ -2386,7 +2409,16 @@ class TestPlayerPackageRoute(unittest.TestCase):
         Failing before: the capture check ran after the extract stage, so the build stopped
         as an "extract" FAIL, which the player shows as "Couldn't finish building" with a Try
         again that stops the same way; the file and the remedy were only in the details.
+
+        The data folder is named in another spelling than the disk's, as TEMP can be on Windows
+        (#5493).
         """
+        if os.name == "nt":
+            self.user_root = self.user_root.with_name(self.user_root.name.upper())
+        else:
+            linked = self.root / "user-link"
+            linked.symlink_to(self.user_root, target_is_directory=True)
+            self.user_root = linked
         damaged = self._write_damaged_code_capture()
         progress = self.root / "logs" / f"build_{DISC_ID}_progress.jsonl"
         log_file = self.root / "logs" / f"build_{DISC_ID}.log"
@@ -2547,24 +2579,45 @@ class TestPlayerPackageRoute(unittest.TestCase):
                           "Windows-only; elsewhere a missing tool stops the build from starting")
 
     def run_prepare_build(self, iso_path: Path, path: str | None = None,
-                          install_root: Path | None = None
+                          install_root: Path | None = None, player: Path | None = None
                           ) -> subprocess.CompletedProcess:
         """--prepare on iso_path with this checkout's tools/ (or install_root when given,
         via NK_INSTALL_ROOT: the scratch build root has none beside the player), and PATH
-        replaced when path is given."""
+        replaced when path is given, which then alone names the build tools."""
         environment = self._isolated_profile_env()
         environment["NK_INSTALL_ROOT"] = str(install_root or ROOT)
         if path is not None:
             environment["PATH"] = path
+            environment.pop("MSYS_PATH", None)
         return subprocess.run(
-            [str(self.player), "--prepare", f"--user-data-root={self.user_root}",
+            [str(player or self.player), "--prepare", f"--user-data-root={self.user_root}",
              "--expect-disc=TEST00007", f"--game={iso_path}"],
             cwd=ROOT, env=environment, capture_output=True, text=True, timeout=600,
         )
 
+    def player_without_the_default_msys2(self) -> Path:
+        """The player, or on a host with MSYS2 in its default folder a build of it that does
+        not look there (#5505). The player finds tools in that folder whatever PATH says
+        (#5236), and has no setting that hides it, so only its own build can leave it out."""
+        if not MSYS2_DEFAULT_GCC.is_file():
+            return self.player
+        player = self.binary_dir / "no-default-msys2" / self.player.name
+        if not player.is_file():
+            player.parent.mkdir(exist_ok=True)
+            built = subprocess.run(
+                ["mingw32-make" if os.name == "nt" else "make", "--no-print-directory",
+                 f"-j{route_make_jobs()}", "player", f"BUILD_ROOT={self.binary_dir.as_posix()}",
+                 f"PLAYER_EXE={player.as_posix()}",
+                 f"RUNTIME_OPT={os.environ.get('RUNTIME_OPT') or '-O0'} "
+                 "-DPACKAGE_MSYS_DEFAULT_PREFIX=NULL"],
+                cwd=ROOT, capture_output=True, text=True,
+            )
+            self.assertEqual(built.returncode, 0, (built.stdout + built.stderr)[-4000:])
+        return player
+
     def test_prepare_without_build_tools_stops_with_code_3(self):
         """The build half of --prepare never asks anything (#3183 review): with no GCC or make
-        it may use (none bundled, none downloaded, none on PATH), the build would need the
+        it may use (none bundled, downloaded, installed or on PATH), the build would need the
         tool download's consent card, so --prepare stops with code 3 and says how to get the
         tools, after staging the game and before any package is written."""
         self.skip_unless_build_tools_download()
@@ -2573,7 +2626,8 @@ class TestPlayerPackageRoute(unittest.TestCase):
         kept = [entry for entry in os.environ.get("PATH", "").split(os.pathsep)
                 if entry and not any((Path(entry) / name).is_file() for name in tool_names)]
         completed = self.run_prepare_build(self.showcase_disc("showcase-no-tools.iso"),
-                                           os.pathsep.join(kept))
+                                           os.pathsep.join(kept),
+                                           player=self.player_without_the_default_msys2())
         output = completed.stdout + completed.stderr
         self.assertEqual(completed.returncode, 3, output)
         self.assertIn("STAGING_RESULT status=PASS", completed.stdout)

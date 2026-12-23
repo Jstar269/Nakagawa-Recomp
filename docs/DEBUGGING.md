@@ -1623,7 +1623,8 @@ frames are byte-identical to an ungated run.
 | `0`, negative or non-numeric | either | none: an explicit `0` still disables FBSNAP |
 
 A host refresh of a static framebuffer counts as a present for FBSNAP. The cadence permits at
-most one capture attempt per VBLANK, preserving the filename of the first attempt.
+most one accepted capture per VBLANK, preserving the filename of the first. A request the busy
+capture slot refuses is reported as `SKIPPED` and asked for again at the next present.
 
 `SR_FBSNAP_AFTER` applies in every row, and `SR_FBDUMP` still takes the capture slot when it
 is set. A window whose text does not parse leaves no window active (reported on stderr as

@@ -1695,15 +1695,20 @@ static void probe_body(void *arg) {
     for (;;) sr_coro_switch(g_probe_main);
 }
 
-/* "pair" / "pair-reverse": two guest-size fibers, created A then B. The first to run makes a
+/* "pair-low-first" / "pair-high-first": two guest-size fibers. The first to run makes a
  * shallow recursion, which leaves the host-stack window measured on its own stack (#855);
- * the other then runs n levels. Across both orders the second fiber lies above the first in
- * one of them, so a window that bounded only the low end would pass its frames there. */
+ * the other then runs n levels. Low first, the second fiber lies above the first, so a window
+ * that bounded only the low end would pass its frames there. Where the host puts the two stacks
+ * can differ from one process to the next, so each fiber first records its stack's top and the
+ * run goes by those addresses, never by creation order (#4191). */
 static unsigned long g_pair_n[2];
 static int g_pair_ran[2];
+static uintptr_t g_pair_top[2];
 static void pair_body(void *arg) {
     const int i = arg ? 1 : 0;   /* A is created with a NULL argument, B with a non-NULL one */
     RecompFn fn = sr_lookup(0x00001000u);
+    if (!sr_coro_stack_top(&g_pair_top[i])) g_pair_top[i] = 0;
+    sr_coro_switch(g_probe_main);
     memset(&g_probe_state, 0, sizeof g_probe_state);
     g_probe_state.r[29] = PROBE_SP;
     g_probe_state.r[31] = SR_HOST_RETURN_PC;   /* a host entry's return address (#1375) */
@@ -1742,7 +1747,8 @@ int main(int argc, char **argv) {
     g_probe_state.r[31] = SR_HOST_RETURN_PC;   /* a host entry's return address (#1375) */
     g_probe_state.r[4] = (uint32_t)n;
     const int neighbour = argc > 2 && strcmp(argv[2], "neighbour") == 0;
-    const int pair = argc > 2 && strncmp(argv[2], "pair", 4) == 0;
+    const int high_first = argc > 2 && strcmp(argv[2], "pair-high-first") == 0;
+    const int pair = high_first || (argc > 2 && strcmp(argv[2], "pair-low-first") == 0);
     /* "no-bounds": the scheduler is on but no stack-bounds query is installed. */
     const int no_bounds = argc > 2 && strcmp(argv[2], "no-bounds") == 0;
     g_probe_host_entry = argc > 3 && strcmp(argv[2], "host-entry") == 0
@@ -1795,14 +1801,24 @@ int main(int argc, char **argv) {
     sr_sched_on = 1;
     atomic_store_explicit(&sr_timeslice, 1, memory_order_relaxed);
     if (pair) {
-        SrCoro *a = sr_coro_create(pair_body, NULL, SR_GUEST_CORO_STACK_SIZE);
-        SrCoro *b = sr_coro_create(pair_body, &g_pair_ran[1], SR_GUEST_CORO_STACK_SIZE);
-        if (!a || !b) return 24;
-        const int reverse = strcmp(argv[2], "pair-reverse") == 0;
-        g_pair_n[reverse ? 1 : 0] = 1000ul;   /* the first fiber to run: shallow */
-        g_pair_n[reverse ? 0 : 1] = n;        /* then the other: n levels */
-        sr_coro_switch(reverse ? b : a);
-        sr_coro_switch(reverse ? a : b);
+        /* "swapped": B is created first, so the host's own order puts the stacks the other way
+         * round and both placements run on a host that places them alike in every process. */
+        const int swapped = argc > 3 && strcmp(argv[3], "swapped") == 0;
+        SrCoro *coro[2];
+        coro[swapped] = sr_coro_create(pair_body, swapped ? &g_pair_ran[1] : NULL,
+                                       SR_GUEST_CORO_STACK_SIZE);
+        coro[!swapped] = sr_coro_create(pair_body, swapped ? NULL : &g_pair_ran[1],
+                                        SR_GUEST_CORO_STACK_SIZE);
+        if (!coro[0] || !coro[1]) return 24;
+        sr_coro_switch(coro[0]);   /* each records its top and parks */
+        sr_coro_switch(coro[1]);
+        if (!g_pair_top[0] || !g_pair_top[1]) return 25;
+        const int low = g_pair_top[1] < g_pair_top[0];
+        const int first = high_first ? !low : low;
+        g_pair_n[first] = 1000ul;   /* the first fiber to run: shallow */
+        g_pair_n[!first] = n;       /* then the other: n levels */
+        sr_coro_switch(coro[first]);
+        sr_coro_switch(coro[!first]);
         sr_sched_on = 0;
         if (!g_pair_ran[0] || !g_pair_ran[1]) return 22;
         printf("DEPTH_PROBE n=%lu v0=%u sp=0x%08x\n",
@@ -4443,12 +4459,12 @@ class GeneratedCallDepthTests(unittest.TestCase):
     _NO_ENTRY_CHECK = ('return f"    SR_HOST_STACK_CHECK({entry_expr});"', 'return ""')
 
     @staticmethod
-    def _run_probe_mode(exe, work, n, mode=None):
+    def _run_probe_mode(exe, work, n, mode=None, *extra):
         """Run the probe with a boot-event file; returns (rc, stdout, stderr, events)."""
-        events = work / f"events_{n}_{mode or 'plain'}.txt"
+        events = work / f"events_{n}_{'_'.join((mode or 'plain', *extra))}.txt"
         env = dict(os.environ)
         env["SR_BOOT_EVENT_FILE"] = str(events)
-        run = subprocess.run([str(exe), str(n), *([mode] if mode else [])], cwd=ROOT,
+        run = subprocess.run([str(exe), str(n), *([mode] if mode else []), *extra], cwd=ROOT,
                              capture_output=True, text=True, timeout=120, env=env)
         text = events.read_text(encoding="utf-8") if events.exists() else ""
         return run.returncode, run.stdout, run.stderr, text
@@ -4603,7 +4619,7 @@ class GeneratedCallDepthTests(unittest.TestCase):
             work = Path(tmp)
             exe, output = _build_depth_probe(_linked_recursion(), work)
             self.assertIsNotNone(exe, output)
-            for mode in ("pair", "pair-reverse"):
+            for mode in ("pair-low-first", "pair-high-first"):
                 with self.subTest(order=mode):
                     rc, stdout, stderr, _events = self._run_probe_mode(
                         exe, work, self._SHALLOW_LINKED, mode)
@@ -4615,7 +4631,9 @@ class GeneratedCallDepthTests(unittest.TestCase):
 
     def test_window_without_a_top_mutant_fails_for_its_semantic(self):
         # Bounding only the low end lets the window measured on the lower fiber pass every
-        # frame of the higher one, which then overruns its own stack unchecked.
+        # frame of the higher one, which then overruns its own stack unchecked. Low first is
+        # that order whichever of the two fibers the host put lower, so it must overrun in both
+        # placements (#4191: two runs in creation order could each land the other way round).
         no_top = ("    sr_host_stack_window.span = top - low;",
                   "    sr_host_stack_window.span = UINTPTR_MAX - low;")
         with scratch_dir.TemporaryDirectory(prefix="depth_mutant_") as tmp:
@@ -4624,15 +4642,16 @@ class GeneratedCallDepthTests(unittest.TestCase):
                                              mutate={"recomp.c": no_top})
             self.assertIsNotNone(exe, f"D5-window-without-a-top: MUTANT_BUILD_FAILED (not a "
                                       f"semantic kill)\n{output}")
-            results = {mode: self._run_probe_mode(exe, work, self._DEEP_LINKED, mode)
-                       for mode in ("pair", "pair-reverse")}
-        for mode, (rc, out, err, _ev) in results.items():
+            results = {"-".join(placement) or "created": self._run_probe_mode(
+                           exe, work, self._DEEP_LINKED, "pair-low-first", *placement)
+                       for placement in ((), ("swapped",))}
+        for placement, (rc, out, err, _ev) in results.items():
             if rc not in (0, 1) and not _overran_the_window(rc, out + err):
-                self.fail(f"D5-window-without-a-top: WRONG_REASON ({mode}: rc={rc} is not a "
+                self.fail(f"D5-window-without-a-top: WRONG_REASON ({placement}: rc={rc} is not a "
                           f"host stack fault after a frame passed the window low)\n{out}\n{err}")
-        overran = [mode for mode, (rc, out, err, _ev) in results.items()
-                   if _overran_the_window(rc, out + err)]
-        self.assertTrue(overran, f"D5-window-without-a-top: MUTANT_SURVIVED {results}")
+            self.assertTrue(_overran_the_window(rc, out + err),
+                            f"D5-window-without-a-top: MUTANT_SURVIVED ({placement}: rc={rc})\n"
+                            f"{out}\n{err}")
         print("D5-window-without-a-top: MUTANT_EXECUTED_AND_SEMANTIC_TEST_FAILED")
 
     def _overrun_with_neighbour(self, mutate):

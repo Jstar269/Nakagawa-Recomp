@@ -792,13 +792,48 @@ static uint64_t fixture_change_value(const char *path) {
 #endif
 }
 
+/* Set the write time of the file at `path` to `seconds` after 1970. */
+static void fixture_set_write_time(const char *path, uint32_t seconds) {
+#if defined(_WIN32) || defined(_WIN64)
+    WCHAR wide[32768];
+    assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, 32768) > 0);
+    HANDLE handle = CreateFileW(wide, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL, NULL);
+    assert(handle != INVALID_HANDLE_VALUE);
+    const uint64_t ticks = (UINT64_C(11644473600) + seconds) * 10000000u;
+    FILETIME modified = {(DWORD)ticks, (DWORD)(ticks >> 32)};
+    assert(SetFileTime(handle, NULL, NULL, &modified));
+    assert(CloseHandle(handle));
+#else
+    struct timespec times[2] = {{(time_t)seconds, 0}, {(time_t)seconds, 0}};
+    assert(utimensat(AT_FDCWD, path, times, 0) == 0);
+#endif
+}
+
+#if !defined(_WIN32) && !defined(_WIN64)
+/* Bring the bytes just written to the file system before its write time is put back: one that
+ * writes them out later would set the time again. */
+static void fixture_sync_file(const char *path) {
+    int file = open(path, O_RDONLY | O_CLOEXEC);
+    assert(file >= 0);
+    assert(fsync(file) == 0);
+    assert(close(file) == 0);
+}
+#endif
+
+/* 2000-01-01 UTC, a write time every file system can hold. */
+#define FIXTURE_WRITE_SECONDS 946684800u
+
 /* Rewrite *path* with *bytes* and put the write timestamp back to the value the
  * file had on entry, so the (size, write timestamp) half of the package
  * identity is provably unchanged and only the platform change value can
  * differ. *bytes* must have exactly the current length of the file. Returns
  * false when the host cannot restore the timestamp exactly, which the caller
  * asserts rather than tolerating: the point of the probe is that the bytes on
- * disk really are indistinguishable in size and write time. */
+ * disk really are indistinguishable in size and write time. File systems keep
+ * times in steps of up to two seconds, and the time a new file reports need not
+ * be one of them, so the caller first gives the file a whole, even second with
+ * fixture_set_write_time (#4791). */
 static bool rewrite_preserving_size_and_mtime(const char *path, const char *bytes) {
     assert(strlen(bytes) == (size_t)fixture_file_size(path));
 #if defined(_WIN32) || defined(_WIN64)
@@ -828,6 +863,7 @@ static bool rewrite_preserving_size_and_mtime(const char *path, const char *byte
     struct stat before;
     if (stat(path, &before) != 0) return false;
     write_text_file(path, bytes);
+    fixture_sync_file(path);
     struct timespec times[2];
     times[0] = before.st_atim;
     times[1] = before.st_mtim;
@@ -7488,23 +7524,16 @@ static void test_android_package_import_validates_before_publish(void) {
     snprintf(path, sizeof(path), "%s/completion-manifest.json", package);
     /* Make the inbox write time explicitly different from the just-installed
        copy while the bytes still match. */
-#if defined(_WIN32) || defined(_WIN64)
-    WCHAR wide[32768];
-    assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, 32768) > 0);
-    HANDLE clock_file = CreateFileW(wide, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ,
-                                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    assert(clock_file != INVALID_HANDLE_VALUE);
-    FILETIME old = {0xD53E8000u, 0x01BF53EBu}; /* 2000-01-01 UTC */
-    assert(SetFileTime(clock_file, NULL, NULL, &old));
-    assert(CloseHandle(clock_file));
-#else
-    const struct timespec old[2] = {{0, UTIME_OMIT}, {946684800, 0}};
-    assert(utimensat(AT_FDCWD, path, old, 0) == 0);
-#endif
+    fixture_set_write_time(path, FIXTURE_WRITE_SECONDS);
+    fixture_set_write_time(image, FIXTURE_WRITE_SECONDS);
+    char report_file[NK_MAX_PATH + 96];
+    snprintf(report_file, sizeof(report_file), "%s/build-report.json", package);
+    fixture_set_write_time(report_file, FIXTURE_WRITE_SECONDS);
     assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_SAME);
     /* The completion JSON's formatting is immaterial. */
     FILE *append = nk_fopen_utf8(path, "ab");
     assert(append && fputc('\n', append) != EOF && fclose(append) == 0);
+    fixture_set_write_time(path, FIXTURE_WRITE_SECONDS + 2u);
     NkAndroidInboxReport same = assert_android_inbox_probe(inbox, destination, &game, save,
                                                            NK_ANDROID_INBOX_SAME);
     assert(same.installed_plays && same.stamp_ok);
@@ -18299,7 +18328,6 @@ static void psn_test_meddle_progress(uint64_t done, uint64_t total, void *userda
     {
         struct stat before;
         struct stat after;
-        struct timespec times[2];
         int last;
         assert(stat(m->path, &before) == 0);
         file = nk_fopen_utf8(m->path, "r+b");
@@ -18310,9 +18338,8 @@ static void psn_test_meddle_progress(uint64_t done, uint64_t total, void *userda
         assert(fseek(file, -1L, SEEK_END) == 0);
         assert(fputc(last ^ 0x5A, file) != EOF);
         assert(fclose(file) == 0);
-        times[0] = before.st_atim;
-        times[1] = before.st_mtim;
-        assert(utimensat(AT_FDCWD, m->path, times, 0) == 0);
+        fixture_sync_file(m->path);
+        fixture_set_write_time(m->path, FIXTURE_WRITE_SECONDS);
         assert(stat(m->path, &after) == 0);
         assert(after.st_size == before.st_size &&
                after.st_mtim.tv_sec == before.st_mtim.tv_sec &&
@@ -20864,6 +20891,7 @@ static void test_psn_package_imports_as_its_iso(void) {
         meddle.path = pbp_path;
         meddle.image_bytes = iso_len;
         meddling.userdata = &meddle;
+        fixture_set_write_time(pbp_path, FIXTURE_WRITE_SECONDS);
         assert(player_psn_package_inspect(pbp_path, &again, code, sizeof(code), message,
                                           sizeof(message)));
         converted_ok = player_psn_package_convert(&again, &meddling, code, sizeof(code),
@@ -30835,23 +30863,8 @@ static void memstick_join(char *out, size_t size, const char *base, const char *
     }
 }
 
-/* Set the write time of the file at `path` to `seconds` after 1970. */
 static void memstick_age_path(const char *path, uint32_t seconds) {
-#if defined(_WIN32) || defined(_WIN64)
-    WCHAR wide[NK_MAX_PATH + 96];
-    assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide,
-                               (int)(sizeof(wide) / sizeof(wide[0]))) > 0);
-    HANDLE handle = CreateFileW(wide, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, NULL, OPEN_EXISTING,
-                                FILE_ATTRIBUTE_NORMAL, NULL);
-    assert(handle != INVALID_HANDLE_VALUE);
-    const uint64_t ticks = (UINT64_C(11644473600) + seconds) * 10000000u;
-    FILETIME modified = {(DWORD)ticks, (DWORD)(ticks >> 32)};
-    assert(SetFileTime(handle, NULL, NULL, &modified));
-    assert(CloseHandle(handle));
-#else
-    struct timespec times[2] = {{(time_t)seconds, 0}, {(time_t)seconds, 0}};
-    assert(utimensat(AT_FDCWD, path, times, 0) == 0);
-#endif
+    fixture_set_write_time(path, seconds);
 }
 
 /* A file whose write time is `seconds` after 1970, so the move's newer-copy rule is fixed. */
@@ -39953,6 +39966,7 @@ int main(int argc, char **argv) {
         write_runtime_package_fixture(validation_root, cached_disc_id,
                                       "synthetic-allegrex-v1", SR_CPUSTATE_ABI_VERSION,
                                       "synthetic-allegrex-v1.exe", FIXTURE_SHA256, NULL);
+        fixture_set_write_time(executable, FIXTURE_WRITE_SECONDS);
         NkRuntimePackageInfo pinned_entry_info;
         NkRuntimePackageStatus pinned_entry_status = nk_launch_validate_runtime_package(
             validation_root, &game, &pinned_entry_info, reason, sizeof(reason));

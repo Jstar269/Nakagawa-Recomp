@@ -13425,7 +13425,13 @@ class NativePlayerUiTests(unittest.TestCase):
         # With 60 FPS off, PLAY starts enabled and one Down reaches Play mode.
         ace = {"mode": "ace", "logic_60": "off"}
         settings = {"text_size": 125, "title_play": {"TEST00006": ace}}
-        down = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=300")
+        # Until the background check has found the package ready, PLAY is disabled and Play mode
+        # is not on the page, so the first key waits for that result and each later one for a
+        # frame laid out after the one before. The check is held back past the fixed waits this
+        # test had, as a busy PC does by itself (#4933).
+        down = ("WAIT_PACKAGE_STATUS=OK,60000", "WAIT_LAID_OUT=5000", "KEY_RETURN",
+                "WAIT_LAID_OUT=5000", "KEY_DOWN", "WAIT_LAID_OUT=5000")
+        slow_check = {"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "1200"}
         with tempfile.TemporaryDirectory(prefix=".title-focus-", dir=ROOT) as tmp:
             for activate in (False, True):
                 with self.subTest(activate=activate):
@@ -13433,7 +13439,8 @@ class NativePlayerUiTests(unittest.TestCase):
                     events = down + (("KEY_RETURN", "WAIT_MS=4000") if activate else ())
                     run = self.next_ui_run(
                         "ready", events, width=1280, height=720, screenshot_path=shot,
-                        post_build_ready=True, wait_background=True, settings=settings)
+                        post_build_ready=True, wait_background=True, settings=settings,
+                        env_extra=slow_check)
                     self.assertEqual(self.focus_trail(run)[-2:],
                                      [self.TITLE_PRIMARY, self.TITLE_PLAY_MODE])
                     frames = run["frames"]
@@ -13469,9 +13476,9 @@ class NativePlayerUiTests(unittest.TestCase):
         # this test is about: Up from Play mode reaches one of its buttons before PLAY.
         fonts = {str(0x200E), str(0x200F)}  # PLAYER_UI_ID_TITLE_FONT_NOTE_GET / _HIDE
         run = self.next_ui_run(
-            "ready", down + ("KEY_RETURN", "WAIT_MS=300", "KEY_UP", "WAIT_MS=300"),
+            "ready", down + ("KEY_RETURN", "WAIT_LAID_OUT=5000", "KEY_UP", "WAIT_LAID_OUT=5000"),
             width=1280, height=720, post_build_ready=True, wait_background=True,
-            settings=settings)
+            settings=settings, env_extra=slow_check)
         trail = self.focus_trail(run)
         self.assertEqual(self.play_badges(run, "TEST00006"),
                          [("Ace", "Ace"), ("none", "Library default")])
