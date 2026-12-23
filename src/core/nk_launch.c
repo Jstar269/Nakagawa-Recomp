@@ -128,6 +128,11 @@ bool nk_launch_runtime_reads_cheats(const char *executable_path) {
     return launch_runtime_names(executable_path, "SR_CHEATS_" "FILE");
 }
 
+/* The same question for recording a run a person plays (#4969). */
+bool nk_launch_runtime_records_play(const char *executable_path) {
+    return launch_runtime_names(executable_path, "SR_RECORD_PLAYED");
+}
+
 /* The same question for the Cheats panel's saved choices: a runtime built before them reads the
    cheat file and ignores the choices, so it would run a cheat the user turned off. */
 bool nk_launch_runtime_reads_cheat_choices(const char *executable_path) {
@@ -2675,6 +2680,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     char env_guest_memory_channel[NK_GUEST_MEMORY_CHANNEL_NAME_MAX + 32u];
     char env_cheats_file[NK_MAX_PATH + 24];
     char env_cheats_choices[NK_MAX_PATH + 24];
+    char env_record[NK_MAX_PATH + 16];
     char sep = nk_platform_path_separator();
 
     if (!memchr(session->config.guest_memory_channel, '\0',
@@ -2730,7 +2736,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     }
     snprintf(env_tables, sizeof(env_tables), "PSP_VFPU_TABLES=assets%cvfpu", sep);
 
-    const char *envp[64];
+    const char *envp[80];
     int env_count = 0;
     /* An empty value masks an inherited ISO for staged sessions with no ISO. */
     snprintf(env_iso, sizeof(env_iso), "PSP_ISO=%s", session->iso_path);
@@ -3046,6 +3052,28 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         envp[env_count++] = env_cheats_file;
         snprintf(env_cheats_choices, sizeof(env_cheats_choices), "SR_CHEATS_CHOICES=%s", cheats_choices);
         envp[env_count++] = env_cheats_choices;
+    }
+    /* Record this run while a person plays it (#4969, src/rt/replay_checkpoint.h). A checkpoint
+       hashes all of the game's memory, which holds the game up for a moment, so it is taken once
+       a minute. The other recording modes refuse to share a run with it: an inherited one is
+       cleared. With no recording nothing here is exported, and a developer's own SR_RECORD in the
+       launcher's environment works as before. */
+    if (session->config.record_path[0]) {
+        if (session->config.cheats || session->config.online_play ||
+            session->config.headless_accept_presented_frames > 0u) {
+            snprintf(session->last_error, sizeof(session->last_error),
+                     "A recorded run needs cheats and online play off, and is never an acceptance checkpoint.");
+            return NK_ERROR_GENERIC;
+        }
+        snprintf(env_record, sizeof(env_record), "SR_RECORD=%s", session->config.record_path);
+        envp[env_count++] = env_record;
+        envp[env_count++] = "SR_RECORD_PLAYED=1";
+        envp[env_count++] = "SR_DETERMINISTIC_CLOCK=1";
+        envp[env_count++] = "SR_REPLAY_CHECKPOINT_EVERY=3600";
+        envp[env_count++] = "SR_REPLAY";
+        envp[env_count++] = "SR_SAVESTATE_DIR";
+        envp[env_count++] = "SR_SAVESTATE_AT";
+        envp[env_count++] = "SR_LOADSTATE";
     }
     /* What the pause overlay shows and draws with, beside the game's name (SR_GAME_TITLE
      * below): the disc ID and the player's folder for the UI fonts. Always exported, so an

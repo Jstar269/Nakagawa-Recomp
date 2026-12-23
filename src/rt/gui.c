@@ -478,14 +478,14 @@ static int present_slot_due(void) {
 }
 
 /* Whether the run is paced to real time by someone other than gui_present: the scheduler's paced
- * clock, or a save-state run on the deterministic clock (#2146, replay_checkpoint.h), which waits
- * at each VBLANK while live (sched.c) and does not wait while it replays a state it loads. Either
- * way gui_present adds no sleep of its own, and a busy display may skip a frame rather than hold
- * the run back. */
+ * clock, or a save-state run or a recorded run a person plays, both on the deterministic clock
+ * (#2146, #4969, replay_checkpoint.h). Those two wait at each VBLANK while live (sched.c); the
+ * replay that loads a state does not wait. Either way gui_present adds no sleep of its own, and a
+ * busy display may skip a frame rather than hold the run back. */
 #ifndef SR_GUI_PRESENT_SELFTEST
 static int gui_host_paced(void) {
     extern int sched_vbl_paced(void);
-    return sched_vbl_paced() || sr_savestate_mode();
+    return sched_vbl_paced() || sr_savestate_mode() || sr_replay_played();
 }
 #endif
 
@@ -4093,12 +4093,15 @@ static int gui_window_hidden_env(void) {
 
 /* A run something other than a person drives: a pad script, a fixed pad pattern, a timed exit,
  * a pause script, or a recording or replay of input. Its dialogs keep the answer given at
- * once, so a route recorded before there was a dialog UI still replays (#3389). */
+ * once, so a route recorded before there was a dialog UI still replays (#3389). A recording a
+ * person plays (SR_RECORD_PLAYED, #4969) is theirs to answer. */
 static int gui_dialog_automation(void) {
+    const char *played = getenv("SR_RECORD_PLAYED");
     static const char *const names[] = { "SR_PADSCRIPT", "SR_PAD", "SR_EXIT_AT_VBLANK",
                                          "SR_PAUSE_SCRIPT", "SR_RECORD", "SR_REPLAY" };
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         const char *value = getenv(names[i]);
+        if (played && strcmp(played, "1") == 0 && strcmp(names[i], "SR_RECORD") == 0) continue;
         if (value && value[0]) return 1;
     }
     return 0;
@@ -6381,6 +6384,18 @@ static void selftest_dialog_host_wiring(void) {
         selftest_dialog_env(automation[i], NULL);
         assert(gui_dialog_host() == 1);
     }
+
+    /* A recording a person plays leaves its dialogs to them, but not a scripted one (#4969). */
+    selftest_dialog_env("SR_RECORD", "run.nkrec");
+    selftest_dialog_env("SR_RECORD_PLAYED", "0");
+    assert(gui_dialog_host() == 0);
+    selftest_dialog_env("SR_RECORD_PLAYED", "1");
+    assert(gui_dialog_host() == 1);
+    selftest_dialog_env("SR_PADSCRIPT", "1");
+    assert(gui_dialog_host() == 0);
+    selftest_dialog_env("SR_PADSCRIPT", NULL);
+    selftest_dialog_env("SR_RECORD", NULL);
+    selftest_dialog_env("SR_RECORD_PLAYED", NULL);
 
     /* A headless presenter, and no SDL3 presenter at all. */
     s_stub_dialog_interactive = 0;

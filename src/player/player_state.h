@@ -649,6 +649,15 @@ typedef struct {
     NkUpdateError error;
 } PlayerUpdateState;
 
+/* What this launcher knows of a game's last recorded session (#4969). */
+typedef enum {
+    PLAYER_RECORDING_NONE = 0,
+    PLAYER_RECORDING_RUNNING,
+    PLAYER_RECORDING_WHOLE,        /* ends where the player quit the game */
+    PLAYER_RECORDING_CUT_SHORT,    /* holds what was written before the game or the disk stopped it */
+    PLAYER_RECORDING_MISSING       /* there is no file, or an empty one */
+} PlayerRecordingState;
+
 /* Settings > Problem report (#1849): `python tools/nk_cli.py report` writes a redacted
    bundle on this PC. The page lists what it would contain, then writes it on a click.
    Nothing is uploaded. */
@@ -1565,6 +1574,16 @@ struct PlayerApp {
        was given (an absolute path) and the title's own file otherwise. Never saved. */
     bool cheats_session;
     char cheats_session_file[MAX_PATH_LEN];
+    /* Session recording (#4969): the game whose next start is recorded, by its disc key, or ""
+       for none. One game at a time and never saved: a start that works, choosing another game or
+       closing Nakagawa turns it off. */
+    char record_next[PLAYER_DISC_ID_KEY_LEN];
+    /* The running or last recorded session of this launcher: its game, its file, and what the
+       file was found to hold when the session ended. */
+    char recording_disc[PLAYER_DISC_ID_KEY_LEN];
+    char recording_path[NK_MAX_PATH];
+    PlayerRecordingState recording_state;
+    uint64_t recording_bytes;
     /* Settings > Enhanced opened from a title's page (player_app_open_title_enhanced): that
        game's normalised disc key, so a re-sync that reorders the games cannot point the page at
        another game; empty for the library's page. Any other view clears it, and a re-sync that
@@ -3041,6 +3060,7 @@ typedef enum {
     PLAYER_LAUNCH_STEP_PACKAGE,
     PLAYER_LAUNCH_STEP_DATA_ROOT,
     PLAYER_LAUNCH_STEP_PREPARE,
+    PLAYER_LAUNCH_STEP_RECORDING,   /* the package cannot record a session (#4969) */
     PLAYER_LAUNCH_STEP_START
 } PlayerLaunchStep;
 
@@ -3056,6 +3076,7 @@ typedef struct {
     /* --cheats or --cheats-file for this session (#2639), and the file it named, if any. */
     bool cheats_session;
     char cheats_file[NK_MAX_PATH];
+    char record_path[NK_MAX_PATH];   /* the file this session is recorded to, or "" (#4969) */
     char boot_event_file_path[MAX_PATH_LEN];
     char input_profile_path[NK_MAX_PATH];
     char guest_memory_channel[NK_GUEST_MEMORY_CHANNEL_NAME_MAX];
@@ -3094,6 +3115,15 @@ typedef struct {
     void *stick_move_context;
     NkLaunchSession session;
 } PlayerLaunchWork;
+
+/* Session recording (#4969): whether a start of games[index] is recorded, and turn that on or
+ * off. Both are false or do nothing for a game with no disc ID, and the switch stays as it is
+ * while a game starts or runs. */
+bool player_app_record_next(const PlayerApp *app, int index);
+void player_app_set_record_next(PlayerApp *app, int index, bool on);
+/* What became of the last recorded session of games[index]: NONE when this launcher recorded
+ * none. */
+PlayerRecordingState player_app_recording_state(const PlayerApp *app, int index);
 
 bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *work);
 const char *player_package_not_ready_text(NkHostKind host);

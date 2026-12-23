@@ -3468,6 +3468,83 @@ static bool player_session_has_boot_event(const char *path) {
     return found;
 }
 
+/* ---- session recording (#4969) ----------------------------------------------------------- */
+
+static bool player_app_game_key(const PlayerApp *app, int index, char key[PLAYER_DISC_ID_KEY_LEN]) {
+    return app && index >= 0 && index < app->game_count && player_disc_id_key(app->games[index].disc_id, key);
+}
+
+bool player_app_record_next(const PlayerApp *app, int index) {
+    char key[PLAYER_DISC_ID_KEY_LEN];
+    return player_app_game_key(app, index, key) && strcmp(app->record_next, key) == 0;
+}
+
+void player_app_set_record_next(PlayerApp *app, int index, bool on) {
+    char key[PLAYER_DISC_ID_KEY_LEN];
+    if (!player_app_game_key(app, index, key) || app->is_game_running || app->launch_pending) return;
+    if (on) {
+        snprintf(app->record_next, sizeof(app->record_next), "%s", key);
+    } else if (strcmp(app->record_next, key) == 0) {
+        app->record_next[0] = '\0';
+    }
+}
+
+PlayerRecordingState player_app_recording_state(const PlayerApp *app, int index) {
+    char key[PLAYER_DISC_ID_KEY_LEN];
+    return player_app_game_key(app, index, key) && strcmp(app->recording_disc, key) == 0
+        ? app->recording_state : PLAYER_RECORDING_NONE;
+}
+
+/* A new file in <logs>/recordings, named for the game and the time so none is replaced. False
+   with the folder in `folder` when it cannot be made or a name does not fit. */
+static bool player_recording_new_file(const char *key, char folder[NK_MAX_PATH], char path[NK_MAX_PATH]) {
+    char logs[NK_MAX_PATH], stamp[16], name[64];
+    folder[0] = path[0] = '\0';
+    if (!nk_platform_get_path(NK_PATH_LOGS, logs, sizeof(logs))) return false;
+    if (!player_join_path(folder, NK_MAX_PATH, logs, "recordings")) {
+        folder[0] = '\0';
+        return false;
+    }
+    player_app_save_stamp_now(stamp, sizeof(stamp));
+    snprintf(name, sizeof(name), "%s-%s.nkrec", key, stamp);
+    if (nk_platform_mkdir_p_private(folder) && nk_platform_dir_exists(folder) &&
+        player_join_path(path, NK_MAX_PATH, folder, name)) return true;
+    path[0] = '\0';
+    return false;
+}
+
+/* The recorded game has ended, however it did: read what its file holds. A whole recording's
+   last line is NKREC_END (src/rt/replay_checkpoint.h); one cut short has none. */
+static void player_recording_ended(PlayerApp *app) {
+    if (app->recording_state != PLAYER_RECORDING_RUNNING) return;
+    char tail[65];
+    size_t got = 0u;
+    app->recording_state = PLAYER_RECORDING_MISSING;
+    app->recording_bytes = 0u;
+    FILE *file = nk_fopen_utf8(app->recording_path, "rb");
+    if (file) {
+        int64_t size = nk_fseek64(file, 0, SEEK_END) == 0 ? nk_ftell64(file) : -1;
+        if (size > 0) {
+            app->recording_state = PLAYER_RECORDING_CUT_SHORT;
+            app->recording_bytes = (uint64_t)size;
+            int64_t from = size > 64 ? size - 64 : 0;
+            if (nk_fseek64(file, from, SEEK_SET) == 0) got = fread(tail, 1u, sizeof(tail) - 1u, file);
+        }
+        fclose(file);
+    }
+    tail[got] = '\0';
+    const char *end = strstr(tail, "\nNKREC_END frame=");
+    if (end && tail[got - 1u] == '\n') app->recording_state = PLAYER_RECORDING_WHOLE;
+    const char *name = strrchr(app->recording_path, nk_platform_path_separator());
+    name = name ? name + 1 : app->recording_path;
+    /* The developer log is in the problem report, so the report names the file; the file itself
+       is never put in it (tools/nk_core/report_bundle.py). */
+    player_dev_log_add(app, "runtime", "session recording %s: %s, %llu bytes", name,
+                       app->recording_state == PLAYER_RECORDING_WHOLE ? "whole"
+                       : app->recording_state == PLAYER_RECORDING_CUT_SHORT ? "cut short" : "not made",
+                       (unsigned long long)app->recording_bytes);
+}
+
 /* A running child that never writes a boot event never started: a process
  * whose first thread did not run, or one stuck before the runtime's main. It is
  * stopped and reported, not kept as a running session with nothing on screen
@@ -3509,6 +3586,7 @@ static bool player_monitor_game_start(PlayerApp *app, uint64_t now_ms) {
            app->launch_session.process.process_id, (unsigned long long)elapsed_ms);
     nk_launch_stop(&app->launch_session);
     player_drain_boot_events(app);
+    player_recording_ended(app);
     app->is_game_running = false;
     app->close_confirmation_pending = false;
     app->child_window_ready = false;
@@ -6976,6 +7054,8 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"ANDROID_APK_PICKER_FAILED", "Picker not shown"},
     {"ANDROID_FILE_FAILED", "File not added"},
     {"LAUNCH_DETAILS_UNAVAILABLE", "Game not started"},
+    {"RECORDING_FOLDER_UNAVAILABLE", "Game not started"},
+    {"RECORDING_NEEDS_REBUILD", "Game not started"},
     {"ENHANCEMENT_UNAVAILABLE", "Enhancement unavailable"},
     {"TEXTURE_PACK_REFUSED", "Texture pack refused"},
     {"PACKAGE_REBUILD_NOT_INCOMPATIBLE", "Rebuild not needed"},
@@ -8531,6 +8611,23 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
     }
     snprintf(work->boot_event_file_path, sizeof(work->boot_event_file_path), "%s",
              app->boot_event_file_path);
+    if (have_key && app->headless_accept_presented_frames == 0u && strcmp(app->record_next, game_key) == 0) {
+        char folder[NK_MAX_PATH];
+        if (!player_recording_new_file(game_key, folder, work->record_path)) {
+            char details[PLAYER_ERROR_DETAILS_MAX];
+            snprintf(details, sizeof(details), NK_UI_STR(ERROR_RECORDING_FOLDER_FORMAT), folder);
+            player_app_set_error_with_details(app, "RECORDING_FOLDER_UNAVAILABLE",
+                                              NK_UI_STR(ERROR_RECORDING_TITLE),
+                                              NK_UI_STR(ERROR_RECORDING_FOLDER_MESSAGE), details,
+                                              "Back to library", VIEW_LIBRARY);
+            return false;
+        }
+        /* Only this launch's copy: a recording has to replay without them. */
+        work->settings.cheats = false;
+        work->settings.online_play = false;
+        work->settings.local_play = false;
+        work->cheats_session = false;
+    }
     snprintf(app->render_path_disc, sizeof(app->render_path_disc), "%s", game->disc_id);
     (void)player_resolve_input_profile(app, game, work->input_profile_path,
                                        sizeof(work->input_profile_path));
@@ -8894,6 +8991,13 @@ void player_launch_work_run(PlayerLaunchWork *work) {
                "without them\n");
         session->config.cheats = false;
         session->config.cheats_file[0] = '\0';
+    }
+    if (work->record_path[0]) {
+        if (!nk_launch_runtime_records_play(session->executable_path)) {
+            work->failed_step = PLAYER_LAUNCH_STEP_RECORDING;
+            return;
+        }
+        snprintf(session->config.record_path, sizeof(session->config.record_path), "%s", work->record_path);
     }
     /* The play mode (#2055, src/rt/ace.h): this title's SR_ACE line, and in Enhanced or Ace the
        folder of the runtime's per-run report. The acceptance checkpoint is evidence, so it runs
@@ -9357,6 +9461,12 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
         player_error_set_launch_subject(app, &work->game, PLAYER_ERROR_RETRY_NONE);
         return false;
     }
+    if (work->failed_step == PLAYER_LAUNCH_STEP_RECORDING) {
+        if (app->boot_event_file_path[0]) (void)nk_remove_utf8(app->boot_event_file_path);
+        player_app_set_error(app, "RECORDING_NEEDS_REBUILD", NK_UI_STR(ERROR_RECORDING_TITLE),
+                             NK_UI_STR(ERROR_RECORDING_REBUILD_MESSAGE), "Back to library", VIEW_LIBRARY);
+        return false;
+    }
     if (work->failed_step == PLAYER_LAUNCH_STEP_START) {
         if (app->boot_event_file_path[0]) (void)nk_remove_utf8(app->boot_event_file_path);
         if (player_app_stick_start_failure(app, work)) return false;
@@ -9392,6 +9502,14 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
 
     app->is_game_running = true;
     app->launch_time_ms = 0;
+    if (work->record_path[0]) {
+        /* The switch covers this one start. */
+        app->record_next[0] = '\0';
+        (void)player_disc_id_key(work->game.disc_id, app->recording_disc);
+        snprintf(app->recording_path, sizeof(app->recording_path), "%s", work->record_path);
+        app->recording_state = PLAYER_RECORDING_RUNNING;
+        app->recording_bytes = 0u;
+    }
     /* What Discord status shows while it runs (#2259): the title from the disc's own
        metadata, the play mode and the start time; nothing else about the game or the PC. */
     snprintf(app->running_title, sizeof(app->running_title), "%s", work->game.title_name);
@@ -9648,6 +9766,7 @@ void player_app_stop_game_with_log(PlayerApp *app, char *path, size_t size) {
     printf("[PLAYER] Stopping active game session...\n");
     nk_launch_stop(&app->launch_session);
     player_drain_boot_events(app);
+    player_recording_ended(app);
     app->is_game_running = false;
     app->close_confirmation_pending = false;
     app->child_window_ready = false;
@@ -9704,6 +9823,7 @@ void player_app_stop_stalled_game(PlayerApp *app) {
     printf("[PLAYER] Stopping stalled game session...\n");
     nk_launch_stop(&app->launch_session);
     player_drain_boot_events(app);
+    player_recording_ended(app);
     app->is_game_running = false;
     app->close_confirmation_pending = false;
     app->child_window_ready = false;
@@ -10613,6 +10733,7 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
        memset silently discarded the stale handle, leaking one process and
        one job handle per finished game in the long-lived player (#511). */
     nk_launch_stop(&app->launch_session);
+    player_recording_ended(app);
     app->child_window_ready = false;
     app->child_first_frame = false;
     app->local_play_room_open = false;

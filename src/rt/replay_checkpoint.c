@@ -19,6 +19,9 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h> /* GetModuleFileNameW: the executable's identity */
+#include <io.h>      /* _chsize_s: a recording cut back to its last whole line */
+#else
+#include <unistd.h>  /* ftruncate: the same */
 #endif
 
 static int name_ok(const char *name) {
@@ -393,6 +396,30 @@ typedef struct {
     wchar_t units[SR_REPLAY_OSK_UNITS];
 } OskAnswer;
 
+/* The recorded answer to one question to the game window: whether a dialog opens there for a
+ * person, and what ended it. */
+typedef enum {
+    DLG_YES,       /* answer 1: Yes, OK, or the save named by name= */
+    DLG_NO,        /* answer 2: No, or a cancelled save list */
+    DLG_ABANDONED, /* the guest closed it first */
+    DLG_OPEN,      /* still open when the line was written */
+    DLG_GONE,      /* the window lost it without an answer */
+    DLG_LOST,      /* the same, because the window failed to draw it */
+    DLG_AT_ONCE,   /* never shown: nobody at the window */
+    DLG_FAILED     /* never shown: the window cannot draw dialogs */
+} DlgResult;
+
+static const char *const k_dlg_result[] = {"yes",  "no",   "abandoned", "open",
+                                           "gone", "lost", "at-once",   "failed"};
+#define DLG_RESULTS (sizeof k_dlg_result / sizeof k_dlg_result[0])
+
+typedef struct {
+    uint32_t request;
+    uint32_t pending;
+    DlgResult result;
+    char name[SR_REPLAY_DIALOG_NAME]; /* the chosen save, or "" */
+} DlgAnswer;
+
 static CkptCadence s_rr_cadence;
 static uint32_t s_rr_vcount;        /* the last VBLANK the hook saw */
 static int s_rr_seen_vblank;
@@ -401,16 +428,40 @@ static int s_rr_seen_vblank;
  * run's own recording in memory; the two never run together. Each line is written whole, and the
  * file is flushed after it, as it always was. */
 static FILE *s_rec_fp;
+static uint64_t s_rec_len;   /* the file's length up to its last whole line */
+static int s_rec_played;     /* SR_RECORD_PLAYED: a person plays the recorded run */
 static int s_ss_on;          /* SR_SAVESTATE_DIR: the run keeps its recording in memory */
 static RecBuf s_ss_rec;      /* that recording, every line since boot */
 static int s_ss_rec_failed;  /* it ran out of memory: no state can be written from this run */
 
 static int recording(void) { return s_rec_fp != NULL || s_ss_on; }
 
+/* The recording ends here and the game goes on. What the file holds up to its last whole line
+ * stays, without an end line, so it still replays that far. */
+static void rec_stop(const char *why) {
+    FILE *fp = s_rec_fp;
+    if (!fp) return;
+    s_rec_fp = NULL;
+    s_rr = RR_OFF;
+#ifdef _WIN32
+    const int cut = _chsize_s(_fileno(fp), (__int64)s_rec_len) == 0;
+#else
+    const int cut = ftruncate(fileno(fp), (off_t)s_rec_len) == 0;
+#endif
+    fclose(fp);
+    fprintf(stderr, "RECORDING_STOPPED: %s after frame %" PRIu32 "; the game goes on without recording%s\n", why,
+            s_rr_vcount, cut ? "" : ", and the file may end in a broken line");
+    fflush(stderr);
+}
+
+/* The file is unbuffered (record_setup), so a line is either on its way to the disk whole or
+ * known to have failed here. */
 static void rec_put(const char *text, size_t n) {
     if (s_rec_fp) {
-        fwrite(text, 1, n, s_rec_fp);
-        fflush(s_rec_fp);
+        if (fwrite(text, 1, n, s_rec_fp) == n)
+            s_rec_len += n;
+        else
+            rec_stop("the recording could not be written (is the disk full?)");
     } else if (s_ss_on && !s_ss_rec_failed && !rec_buf_put(&s_ss_rec, text, n)) {
         s_ss_rec_failed = 1;
     }
@@ -432,6 +483,13 @@ static void rec_line(const char *fmt, ...) {
 static uint32_t s_osk_request;
 static uint32_t s_osk_pending;
 
+/* The question to the game window in progress, both modes, numbered from 0 in call order.
+ * s_dlg_shown is set while its dialog is open, and s_dlg_pending counts the polls that found
+ * the person still choosing. */
+static uint32_t s_dlg_request;
+static uint32_t s_dlg_pending;
+static int s_dlg_shown;
+
 /* One recorded pad sample, or a run of equal ones: `skip` is a sample sr_ctrl_sample did not
  * take (a pause request); otherwise the buttons, stick and whether the keyboard took it. */
 typedef struct {
@@ -452,6 +510,10 @@ static size_t s_rep_ckpt_count;
 static size_t s_rep_ckpt_next;
 static OskAnswer *s_rep_answ;       /* indexed by request number */
 static size_t s_rep_answ_count;
+static DlgAnswer *s_rep_dlg;        /* indexed by request number */
+static size_t s_rep_dlg_count;
+static uint64_t s_rep_calendar;     /* NKCLK: the recorded run's date, when it has one */
+static int s_rep_have_calendar;
 static uint64_t s_rep_end;          /* the recording's last frame */
 /* The flight record's newest event at the last matching checkpoint, when there is one: the
  * position a next run arms to keep the events from there on (#2147). */
@@ -541,16 +603,54 @@ static void record_header(const char *exe, const char *disc) {
              s_rr_cadence.every, exe, disc, (unsigned)SR_CPUSTATE_ABI_VERSION, (unsigned)sizeof(CpuState));
 }
 
+/* Open the file a variable names. Windows reads the name as UTF-16, so a user folder outside
+ * the ANSI code page works; `path` is the same value as getenv gave it. */
+static FILE *rr_fopen(const char *variable, const char *path, const char *mode) {
+#ifdef _WIN32
+    wchar_t wname[32], wmode[8];
+    size_t i = 0;
+    (void)path;
+    for (; variable[i] && i + 1u < sizeof wname / sizeof wname[0]; i++) wname[i] = (wchar_t)variable[i];
+    wname[i] = L'\0';
+    for (i = 0; mode[i] && i + 1u < sizeof wmode / sizeof wmode[0]; i++) wmode[i] = (wchar_t)mode[i];
+    wmode[i] = L'\0';
+    const DWORD need = GetEnvironmentVariableW(wname, NULL, 0);
+    wchar_t *wide = need ? (wchar_t *)malloc(need * sizeof *wide) : NULL;
+    const DWORD got = wide ? GetEnvironmentVariableW(wname, wide, need) : 0;
+    FILE *fp = got && got < need ? _wfopen(wide, wmode) : NULL;
+    free(wide);
+    return fp;
+#else
+    (void)variable;
+    return fopen(path, mode);
+#endif
+}
+
+/* The recording cannot start. A run a person plays goes on without one; any other stops. */
+static void record_refused(const char *line) {
+    if (!s_rec_played) die(line);
+    s_rr = RR_OFF;
+    fprintf(stderr, "%s\nRECORDING_STOPPED: the recording did not start; the game goes on without it\n", line);
+    fflush(stderr);
+}
+
 static void record_setup(const char *path) {
     char exe[65], disc[REC_DISC_LEN];
-    if (!exe_identity(exe)) die("SR_RECORD: this executable's identity could not be read; nothing is recorded");
-    if (!disc_field(disc)) die("SR_RECORD: SR_DISC_ID is not 1..15 of [A-Za-z0-9_-]; nothing is recorded");
-    s_rec_fp = fopen(path, "wb");
-    if (!s_rec_fp) {
-        fprintf(stderr, "SR_RECORD: cannot create '%s'\n", path);
-        fflush(stderr);
-        exit(1);
+    if (!exe_identity(exe)) {
+        record_refused("SR_RECORD: this executable's identity could not be read; nothing is recorded");
+        return;
     }
+    if (!disc_field(disc)) {
+        record_refused("SR_RECORD: SR_DISC_ID is not 1..15 of [A-Za-z0-9_-]; nothing is recorded");
+        return;
+    }
+    s_rec_fp = rr_fopen("SR_RECORD", path, "wb");
+    if (!s_rec_fp) {
+        fprintf(stderr, "SR_RECORD: '%s'\n", path);
+        record_refused("SR_RECORD: cannot create that file");
+        return;
+    }
+    setvbuf(s_rec_fp, NULL, _IONBF, 0);
     record_header(exe, disc);
 }
 
@@ -644,6 +744,28 @@ static int parse_answer(char *p, OskAnswer *a) {
     return 1;
 }
 
+static int parse_dialog(char *p, DlgAnswer *a) {
+    const char *request = field(&p, "request=");
+    const char *pending = field(&p, "pending=");
+    const char *result = field(&p, "result=");
+    const char *name = field(&p, "name=");
+    if (!parse_u32(request, &a->request) || !parse_u32(pending, &a->pending) || !result || !name || *p) return 0;
+    size_t r = 0;
+    while (r < DLG_RESULTS && strcmp(result, k_dlg_result[r]) != 0) r++;
+    if (r == DLG_RESULTS) return 0;
+    a->result = (DlgResult)r;
+    memset(a->name, 0, sizeof a->name);
+    if (strcmp(name, "-") == 0) return 1;
+    const size_t len = strlen(name);
+    if (a->result != DLG_YES || len == 0u || len % 2u != 0 || len / 2u >= sizeof a->name) return 0;
+    for (size_t i = 0; i < len / 2u; i++) {
+        const int hi = hexval(name[2u * i]), lo = hexval(name[2u * i + 1u]);
+        if (hi < 0 || lo < 0 || (hi | lo) == 0) return 0;
+        a->name[i] = (char)(hi << 4 | lo);
+    }
+    return 1;
+}
+
 /* "skip", or "<8 hex buttons>.<lx>.<ly>.<keyboard 0|1>". */
 static int parse_pad_value(const char *v, PadRun *r) {
     if (strcmp(v, "skip") == 0) {
@@ -683,6 +805,7 @@ static void replay_parse(void) {
     char exe[65], disc[REC_DISC_LEN];
     size_t ckpt_cap = 0;
     size_t answ_cap = 0;
+    size_t dlg_cap = 0;
     size_t pad_cap = 0;
     size_t line_no = 0;
     char *line = s_rep_text;
@@ -745,6 +868,32 @@ static void replay_parse(void) {
             } else {
                 refuse("answer-order", line_no);
             }
+        } else if (strncmp(p, "NKDLG v=1 ", 10) == 0) {
+            DlgAnswer a;
+            if (s_rep_have_end_line) refuse("after-end", line_no);
+            if (!parse_dialog(p + 10, &a)) refuse("malformed-dialog", line_no);
+            if (s_rep_dlg_count != 0u && (size_t)a.request == s_rep_dlg_count - 1u &&
+                s_rep_dlg[a.request].result == DLG_OPEN && a.pending >= s_rep_dlg[a.request].pending &&
+                a.result != DLG_AT_ONCE && a.result != DLG_FAILED) {
+                s_rep_dlg[a.request] = a; /* a later line for a dialog still open */
+            } else if (a.request == s_rep_dlg_count) {
+                if (s_rep_dlg_count == dlg_cap) {
+                    const size_t ncap = dlg_cap ? dlg_cap * 2u : 8u;
+                    DlgAnswer *n = (DlgAnswer *)realloc(s_rep_dlg, ncap * sizeof *n);
+                    if (!n) refuse("out-of-memory", line_no);
+                    s_rep_dlg = n;
+                    dlg_cap = ncap;
+                }
+                s_rep_dlg[s_rep_dlg_count++] = a;
+            } else {
+                refuse("dialog-order", line_no);
+            }
+        } else if (strncmp(p, "NKCLK v=1 ", 10) == 0) {
+            p += 10;
+            const char *tick = field(&p, "tick=");
+            if (s_rep_have_end_line) refuse("after-end", line_no);
+            if (s_rep_have_calendar || !parse_u64(tick, &s_rep_calendar) || *p) refuse("malformed-clock", line_no);
+            s_rep_have_calendar = 1;
         } else if (strncmp(p, "NKPAD v=1 ", 10) == 0) {
             if (s_rep_have_end_line) refuse("after-end", line_no);
             p += 10;
@@ -784,7 +933,7 @@ static void replay_parse(void) {
 }
 
 static void replay_setup(const char *path) {
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = rr_fopen("SR_REPLAY", path, "rb");
     if (!fp) {
         s_rr = RR_OFF;
         fprintf(stderr, "REPLAY_REFUSED reason=io-error path='%s'\n", path);
@@ -962,11 +1111,17 @@ static void rr_setup(void) {
     const char *dir = getenv("SR_SAVESTATE_DIR");
     const char *load = getenv("SR_LOADSTATE");
     const char *at = getenv("SR_SAVESTATE_AT");
+    const char *played = getenv("SR_RECORD_PLAYED");
     const int recording_file = rec && rec[0];
     const int replaying = rep && rep[0];
     const int saving = dir && dir[0];
     const int loading = load && load[0];
     s_rr = RR_OFF;
+    if (played && played[0] && strcmp(played, "0") != 0) {
+        if (strcmp(played, "1") != 0) die("SR_RECORD_PLAYED: invalid value; must be unset, empty, '0' or '1'");
+        if (!recording_file) die("SR_RECORD_PLAYED needs SR_RECORD, the file the played run is recorded to");
+        s_rec_played = 1;
+    }
     if (at && at[0] && !saving) die("SR_SAVESTATE_AT needs SR_SAVESTATE_DIR, the folder states are saved to");
     if (!recording_file && !replaying && !saving && !loading) return;
     if (recording_file && replaying) die("SR_RECORD and SR_REPLAY are both set; a run does one or the other");
@@ -983,8 +1138,9 @@ static void rr_setup(void) {
     }
     if (recording_file) {
         s_rr_cadence.every = read_every();
+        s_rr = RR_RECORD; /* first: a header that cannot be written stops the recording */
         record_setup(rec);
-        s_rr = RR_RECORD;
+        if (s_rec_played) sched_set_savestate_host_paced(1);
     } else if (replaying) {
         replay_setup(rep);
         s_rr = RR_REPLAY;
@@ -1035,6 +1191,15 @@ static void record_answer(uint32_t request, uint32_t pending, AnswResult result,
     rec_put(line, len);
 }
 
+static void record_dialog(DlgResult result, const char *name) {
+    char hex[2u * SR_REPLAY_DIALOG_NAME] = "-";
+    if (result == DLG_YES && name)
+        for (size_t i = 0; name[i] && i + 1u < SR_REPLAY_DIALOG_NAME; i++)
+            snprintf(hex + 2u * i, 3u, "%02x", (unsigned)(unsigned char)name[i]);
+    rec_line("NKDLG v=1 request=%" PRIu32 " pending=%" PRIu32 " result=%s name=%s\n", s_dlg_request, s_dlg_pending,
+             k_dlg_result[result], hex);
+}
+
 /* The first divergent checkpoint arms the flight recorder, when SR_FLIGHT records (#2147): with
  * no SR_FLIGHT_TRIGGER mode armed, the record freezes at its newest event, so the bundle keeps
  * the events just before the divergence. One line says what happened. When it froze the record
@@ -1081,9 +1246,16 @@ static void rr_vblank(uint32_t vcount) {
         /* A keyboard request still open is written as far as it got, so a recording cut short
          * by _Exit still answers every poll before its last checkpoint. */
         if (s_osk_pending) record_answer(s_osk_request, s_osk_pending, ANSW_OPEN, NULL, 0);
+        if (s_dlg_shown) record_dialog(DLG_OPEN, NULL);
         pad_flush(); /* every sample before this VBLANK's own */
-        if (!ckpt_take(vcount) || !nk_ckpt_format(&s_ckpt, s_ckpt_line, sizeof s_ckpt_line))
+        if (!ckpt_take(vcount) || !nk_ckpt_format(&s_ckpt, s_ckpt_line, sizeof s_ckpt_line)) {
+            /* A person's game is not stopped for its recording. */
+            if (s_rec_played) {
+                rec_stop("a checkpoint did not fit (too many threads)");
+                return;
+            }
             die("SR_RECORD: a checkpoint did not fit (too many threads); the recording stops here");
+        }
         rec_put(s_ckpt_line, strlen(s_ckpt_line));
         return;
     }
@@ -1120,13 +1292,42 @@ static void rr_vblank(uint32_t vcount) {
     if (s_rep_ckpt_next == s_rep_ckpt_count && vcount >= s_rep_end) rr_complete(vcount);
 }
 
+/* Write the end of the recording. Any line can fail and stop it (rec_put). */
+static void rec_finish(void) {
+    if (s_osk_pending) record_answer(s_osk_request, s_osk_pending, ANSW_OPEN, NULL, 0);
+    if (s_dlg_shown && s_rec_fp) record_dialog(DLG_OPEN, NULL);
+    pad_flush();
+    if (s_rr_seen_vblank && s_rec_fp) rec_line("NKREC_END frame=%" PRIu32 "\n", s_rr_vcount);
+    if (!s_rec_fp) return;
+    FILE *fp = s_rec_fp;
+    s_rec_fp = NULL;
+    s_rr = RR_OFF;
+    if (fclose(fp) != 0) fputs("RECORDING_STOPPED: closing the recording failed; its end may be missing\n", stderr);
+}
+
+void sr_replay_quit_requested(void) {
+    if (s_rr == RR_RECORD && s_rec_fp) rec_finish();
+}
+
+int sr_replay_played(void) {
+    if (s_rr == RR_UNREAD) rr_setup();
+    return s_rec_played;
+}
+
+int sr_replay_calendar(uint64_t *tick) {
+    if (s_rr == RR_UNREAD) rr_setup();
+    if (s_rep_have_calendar) {
+        *tick = s_rep_calendar;
+        return 1;
+    }
+    if (!s_rec_played) return 0;
+    if (recording()) rec_line("NKCLK v=1 tick=%llu\n", (unsigned long long)*tick);
+    return 1;
+}
+
 static void rr_exit(void) {
     if (s_rr == RR_RECORD && s_rec_fp) {
-        if (s_osk_pending) record_answer(s_osk_request, s_osk_pending, ANSW_OPEN, NULL, 0);
-        pad_flush();
-        if (s_rr_seen_vblank) rec_line("NKREC_END frame=%" PRIu32 "\n", s_rr_vcount);
-        fclose(s_rec_fp);
-        s_rec_fp = NULL;
+        rec_finish();
     } else if (s_rr == RR_REPLAY) {
         /* Not a pass: the run stopped before the recording was used up. */
         fprintf(stderr, "%s_NOT_RUN reached=%" PRIu32 " end=%llu checkpoints=%zu/%zu\n", s_verdict, s_rr_vcount,
@@ -1286,18 +1487,21 @@ void sr_replay_checkpoint_vblank(uint32_t vcount) {
 /* After REPLAY_COMPLETE the recording may still hold input taken after its last checkpoint (the
  * last VBLANK's pad sample, a keyboard answer): it is served while it lasts, and each channel
  * goes live for good at the first input the recording does not hold. */
-static int s_osk_live, s_pad_live;
+static int s_osk_live, s_dlg_live, s_pad_live;
 
 static int serving_osk(void) { return s_rr == RR_REPLAY || (s_rr == RR_COMPLETE && !s_osk_live); }
+static int serving_dialog(void) { return s_rr == RR_REPLAY || (s_rr == RR_COMPLETE && !s_dlg_live); }
 static int serving_pad(void) { return s_rr == RR_REPLAY || (s_rr == RR_COMPLETE && !s_pad_live); }
 
-static void missing_answer(const char *what) {
+static void missing(const char *call, uint32_t request, const char *what) {
     s_rr = RR_OFF;
-    fprintf(stderr, "%s_MISSING_ANSWER call=osk request=%" PRIu32 " frame=%" PRIu32 " detail=%s\n", s_verdict,
-            s_osk_request, s_rr_vcount, what);
+    fprintf(stderr, "%s_MISSING_ANSWER call=%s request=%" PRIu32 " frame=%" PRIu32 " detail=%s\n", s_verdict, call,
+            request, s_rr_vcount, what);
     fflush(stderr);
     exit(1);
 }
+
+static void missing_answer(const char *what) { missing("osk", s_osk_request, what); }
 
 int sr_replay_osk_poll(const wchar_t *desc, const wchar_t *initial, wchar_t *out, int cap, uint32_t input_type,
                        SrReplayOskLive live) {
@@ -1371,6 +1575,107 @@ void sr_replay_osk_abandon(void (*live_abandon)(void)) {
         s_osk_pending = 0;
     }
     live_abandon();
+}
+
+/* ---- the dialogs in the game window (hle_utility.c) --------------------------------------- */
+
+static void dialog_next(void) {
+    s_dlg_request++;
+    s_dlg_pending = 0;
+    s_dlg_shown = 0;
+}
+
+/* The recorded answer to the question in progress, or NULL past the recording. */
+static const DlgAnswer *dialog_recorded(void) {
+    return s_dlg_request < s_rep_dlg_count ? &s_rep_dlg[s_dlg_request] : NULL;
+}
+
+int sr_replay_dialog_host(int (*live)(void)) {
+    if (s_rr == RR_UNREAD) rr_setup();
+    if (serving_dialog()) {
+        const DlgAnswer *a = dialog_recorded();
+        if (a) {
+            if (a->result != DLG_AT_ONCE && a->result != DLG_FAILED) return SR_DIALOG_HOST_SHOWN;
+            if (recording()) record_dialog(a->result, NULL);
+            dialog_next();
+            return a->result == DLG_FAILED ? SR_DIALOG_HOST_FAILED : SR_DIALOG_HOST_NONE;
+        }
+        if (s_rr == RR_REPLAY) missing("dialog", s_dlg_request, "no-recorded-request");
+        s_dlg_live = 1; /* used up: the window answers from here */
+    }
+    const int host = live();
+    if (recording() && host != SR_DIALOG_HOST_SHOWN) {
+        record_dialog(host == SR_DIALOG_HOST_FAILED ? DLG_FAILED : DLG_AT_ONCE, NULL);
+        dialog_next();
+    }
+    return host;
+}
+
+int sr_replay_dialog_served(void) { return serving_dialog(); }
+
+int sr_replay_dialog_opened(int opened) {
+    if (opened) {
+        s_dlg_shown = 1;
+        s_dlg_pending = 0;
+    } else if (serving_dialog()) {
+        if (s_rr == RR_REPLAY) missing("dialog", s_dlg_request, "not-opened");
+        s_dlg_live = 1;
+    } else if (recording()) {
+        record_dialog(DLG_AT_ONCE, NULL);
+        dialog_next();
+    }
+    return opened;
+}
+
+int sr_replay_dialog_poll(char *name, int cap, SrReplayDialogLive live) {
+    int answer;
+    if (s_dlg_shown && serving_dialog()) {
+        const DlgAnswer *a = dialog_recorded();
+        if (a && s_dlg_pending < a->pending) {
+            s_dlg_pending++;
+            return SR_DIALOG_PENDING;
+        }
+        if (a && a->result == DLG_YES) {
+            if (name && cap > 0) snprintf(name, (size_t)cap, "%s", a->name);
+            answer = 1;
+        } else if (a && a->result == DLG_NO) {
+            answer = 2;
+        } else if (a && (a->result == DLG_GONE || a->result == DLG_LOST)) {
+            answer = a->result == DLG_LOST ? SR_DIALOG_LOST : SR_DIALOG_GONE;
+        } else {
+            if (s_rr == RR_REPLAY) missing("dialog", s_dlg_request, "polled-past-recording");
+            /* The recording ended while the dialog was open. This run's window never opened
+             * it, so it ends without an answer; the next one is the person's. */
+            s_dlg_live = 1;
+            answer = SR_DIALOG_GONE;
+        }
+    } else {
+        answer = live(name, cap);
+        if (answer == SR_DIALOG_PENDING) {
+            s_dlg_pending++;
+            return answer;
+        }
+    }
+    if (recording())
+        record_dialog(answer == 1 ? DLG_YES : answer == 2 ? DLG_NO : answer == SR_DIALOG_LOST ? DLG_LOST : DLG_GONE,
+                      name);
+    dialog_next();
+    return answer;
+}
+
+void sr_replay_dialog_abandon(void (*live)(void)) {
+    if (s_dlg_shown) {
+        if (serving_dialog()) {
+            const DlgAnswer *a = dialog_recorded();
+            if (!a || a->result != DLG_ABANDONED || a->pending != s_dlg_pending) {
+                if (s_rr == RR_REPLAY) missing("dialog", s_dlg_request, "abandoned-unlike-recording");
+                s_dlg_live = 1;
+            }
+        }
+        if (recording()) record_dialog(DLG_ABANDONED, NULL);
+        dialog_next();
+    }
+    live();
 }
 
 /* ---- the pad sample (sr_ctrl_sample, hle_route.c) ---------------------------------------- */
@@ -1473,6 +1778,38 @@ void sr_replay_pad_sample(uint32_t *buttons, uint8_t *lx, uint8_t *ly, int *keyb
         pad_record(&v);
     }
 }
+
+#if defined(SR_HLE_THREAD_SELFTEST)
+void sr_replay_test_restart(void) {
+    if (s_rec_fp) fclose(s_rec_fp);
+    s_rec_fp = NULL;
+    s_rec_len = 0u;
+    s_rec_played = 0;
+    s_rr = RR_UNREAD;
+    memset(&s_rr_cadence, 0, sizeof s_rr_cadence);
+    s_rr_vcount = 0u;
+    s_rr_seen_vblank = 0;
+    s_osk_request = s_osk_pending = s_dlg_request = s_dlg_pending = 0u;
+    s_dlg_shown = s_osk_live = s_dlg_live = s_pad_live = 0;
+    s_pad_run_open = 0;
+    s_rec_pad_ordinal = s_pad_ordinal = 0u;
+    free(s_rep_pad);
+    free(s_rep_text);
+    free(s_rep_ckpt);
+    free(s_rep_ckpt_frame);
+    free(s_rep_answ);
+    free(s_rep_dlg);
+    s_rep_pad = NULL;
+    s_rep_text = NULL;
+    s_rep_ckpt = NULL;
+    s_rep_ckpt_frame = NULL;
+    s_rep_answ = NULL;
+    s_rep_dlg = NULL;
+    s_rep_pad_count = s_rep_pad_next = s_rep_ckpt_count = s_rep_ckpt_next = s_rep_answ_count = s_rep_dlg_count = 0u;
+    s_rep_have_calendar = s_rep_have_end_line = 0;
+    s_rep_end = 0u;
+}
+#endif
 
 const char *nk_ckpt_diff_name(NkCkptDiff diff) {
     switch (diff) {

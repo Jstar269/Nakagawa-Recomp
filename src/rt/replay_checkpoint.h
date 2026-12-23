@@ -103,13 +103,16 @@ void sr_replay_checkpoint_vblank(uint32_t vcount);
  * guest state does not determine. A replay is a fresh run of the same executable that is
  * served those answers and checks each checkpoint as it is reached. Both need
  * SR_DETERMINISTIC_CLOCK=1: with it the guest clock and the RTC are functions of guest time,
- * so the on-screen-keyboard text is the only host answer left to record. The replay is live
+ * so what a person answers (the on-screen keyboard's text and the dialogs in the game window)
+ * is the only host answer left to record. The replay is live
  * from the moment the recording is used up, so phase 1 of #2146 loads a state this way.
  *
  * SR_RECORD=<file> writes, each line flushed as it is written:
  *
  *   NKREC v=1 every=<n> clock=deterministic exe=<64 hex> disc=<id|-> abi=<n> cpustate=<n>
  *   NKANSW v=1 call=osk request=<k> pending=<p> result=<ok|cancel|abandoned|open> units=<hex|->
+ *   NKDLG v=1 request=<k> pending=<p> result=<yes|no|abandoned|open|gone|lost|at-once|failed> name=<hex|->
+ *   NKCLK v=1 tick=<n>                        (SR_RECORD_PLAYED only)
  *   NKPAD v=1 first=<k> count=<n> value=<8 hex buttons>.<lx>.<ly>.<keyboard>|skip
  *   NKCKPT v=1 frame=<f> ...                  (every SR_REPLAY_CHECKPOINT_EVERY vblanks)
  *   NKREC_END frame=<last vblank>             (at a normal exit)
@@ -117,11 +120,25 @@ void sr_replay_checkpoint_vblank(uint32_t vcount);
  * exe= is the SHA-256 over the executable's size and the SHA-256 of each 1 MiB block of it.
  * A keyboard request is answered after `pending` polls that reported it still open; ok
  * carries the text as 8 hex digits per wchar_t unit. A request still open at a checkpoint
- * is written as `open` so far, and a later line for it supersedes that one. A run ended by
+ * is written as `open` so far, and a later line for it supersedes that one. NKDLG is the same for
+ * each message dialog or save list that could open in the window: `yes` is Yes, OK or the save
+ * name= gives (hex, two digits per byte), `no` is No or a cancelled list, `at-once` a dialog
+ * nobody was there to answer, `failed` one the window could not draw, and `gone` and `lost` one
+ * that closed without an answer (`lost` because drawing it failed). A run ended by
  * _Exit has no NKREC_END line and replays to its last checkpoint. Pad samples are numbered in
  * the order sr_ctrl_sample takes them; a run of equal ones is one NKPAD line, written when the
  * value changes and before each checkpoint. `skip` is a sample not taken because a pause was
  * requested; the replay skips it too.
+ *
+ * The recording ends, with its NKREC_END line, when the person asks to quit: what the game's exit
+ * callback does then is not in it. A line that cannot be written (a full disk) ends it with one
+ * RECORDING_STOPPED line on stderr; the file is cut back to its last whole line and the game goes on.
+ *
+ * SR_RECORD_PLAYED=1 records a run a person plays (#4969). The dialogs in the window wait for the
+ * person, each VBLANK waits for the host as in save-state play (sched_set_savestate_host_paced),
+ * and the calendar starts at the real date and time, which NKCLK records as the RTC tick, rather
+ * than at the deterministic clock's fixed date. A recording that cannot start, or a checkpoint
+ * that does not fit, then costs the recording and not the game.
  *
  * SR_REPLAY=<file> checks the header first (refusals use the nkstate names:
  * executable-identity, disc-id, abi-version, cpustate-size, clock-not-deterministic, and
@@ -136,6 +153,7 @@ void sr_replay_checkpoint_vblank(uint32_t vcount);
  *                                                     under SR_FLIGHT it first arms the flight
  *                                                     recorder (sr_flight_replay_divergence)
  *   REPLAY_MISSING_ANSWER call=osk request=<k> frame=<f> detail=<why>
+ *   REPLAY_MISSING_ANSWER call=dialog request=<k> frame=<f> detail=<why>
  *   REPLAY_MISSING_ANSWER call=pad sample=<k> frame=<f> detail=<why>
  *                                                     exit 1: the guest asked for an answer
  *                                                     the recording does not hold; nothing
@@ -168,7 +186,7 @@ void sr_replay_checkpoint_vblank(uint32_t vcount);
  * SR_SAVESTATE_DIR=<folder> turns it on. It needs SR_DETERMINISTIC_CLOCK=1 (otherwise the run
  * stops at once with SAVESTATE_REFUSED reason=clock-not-deterministic) and a build with an
  * executable and a runtime identity (SR_BUILD_ID), and cannot be combined with SR_RECORD or
- * SR_REPLAY. The run keeps the recording in memory from boot: the same NKREC, NKPAD and NKANSW
+ * SR_REPLAY. The run keeps the recording in memory from boot: the same NKREC, NKPAD, NKANSW and NKDLG
  * lines SR_RECORD writes, but no periodic checkpoints, so nothing is hashed while it plays.
  * F2 (sr_savestate_request) or SR_SAVESTATE_AT=<vblank>[,<vblank>...] (at most 8, ascending)
  * saves at the next VBLANK, before that VBLANK's pad sample, into <folder>/<disc>.nkstate
@@ -234,6 +252,8 @@ void sr_savestate_user_write(const char *what);
  * exit. */
 void sr_replay_test_set_loading(int on);
 void sr_replay_test_set_stop(jmp_buf *stop);
+/* Forget the recording or replay in progress and read the environment again, as a fresh run does. */
+void sr_replay_test_restart(void);
 #endif
 
 /* The presenter's save key (F2): saves at the next VBLANK. With SR_SAVESTATE_DIR unset it only
@@ -260,6 +280,35 @@ void sr_replay_pad_sample(uint32_t *buttons, uint8_t *lx, uint8_t *ly, int *keyb
 
 /* The keyboard's entry points, sr_replay_osk_poll and sr_replay_osk_abandon, are declared in
  * osk_text_entry.h, which the keyboard includes without the guest-memory headers. */
+
+/* 1 when a person plays this recorded run (SR_RECORD_PLAYED=1), also after its recording ended. */
+int sr_replay_played(void);
+
+/* The person asked to quit: the recording ends here (hle.c, sr_exit_request_stop_due). */
+void sr_replay_quit_requested(void);
+
+/* The date the guest's calendar starts at, asked once. *tick is the host's date as an RTC tick.
+ * 1: start at *tick, which a played run's recording keeps and its replay replaces with the
+ * recorded one. 0: the run has no date of its own. */
+int sr_replay_calendar(uint64_t *tick);
+
+/* The dialogs a person answers in the game window (hle_utility.c), one at a time:
+ *   sr_replay_dialog_host: whether this dialog opens in the window. `live` says so for this host.
+ *   sr_replay_dialog_opened: after SR_DIALOG_HOST_SHOWN, whether it did open; returns `opened`.
+ *     While sr_replay_dialog_served() is 1 the recording answers and no window is opened.
+ *   sr_replay_dialog_poll: the answer, 1 or 2 as the overlays give it, with the chosen save in
+ *     `name` for a save list (NULL otherwise), or one of the values below.
+ *   sr_replay_dialog_abandon: the guest closed the dialog; `live` closes the window's, and may
+ *     be called with none open. */
+#define SR_REPLAY_DIALOG_NAME 24 /* a saveName is at most 20 bytes */
+enum { SR_DIALOG_HOST_NONE = 0, SR_DIALOG_HOST_SHOWN = 1, SR_DIALOG_HOST_FAILED = 2 };
+enum { SR_DIALOG_PENDING = -1, SR_DIALOG_GONE = 0, SR_DIALOG_LOST = 3 };
+typedef int (*SrReplayDialogLive)(char *name, int cap);
+int sr_replay_dialog_host(int (*live)(void));
+int sr_replay_dialog_served(void);
+int sr_replay_dialog_opened(int opened);
+int sr_replay_dialog_poll(char *name, int cap, SrReplayDialogLive live);
+void sr_replay_dialog_abandon(void (*live)(void));
 
 /* Implemented in sched.c: visit every live guest thread, read-only. state is the scheduler's
  * TH_* value; cpu is the thread's saved registers, or the live ones for the running thread. */

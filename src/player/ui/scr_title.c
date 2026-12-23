@@ -116,6 +116,14 @@
 #define TITLE_ID_ACE_ROW TITLE_ID(0x000068u)
 #define TITLE_ID_ACE_TEXT TITLE_ID(0x000069u)
 #define TITLE_ID_ACE_LAST TITLE_ID(0x00006Au)
+#define TITLE_ID_RECORD_CARD TITLE_ID(0x0000E0u)
+#define TITLE_ID_RECORD_HEAD TITLE_ID(0x0000E1u)
+#define TITLE_ID_RECORD_EYEBROW TITLE_ID(0x0000E2u)
+#define TITLE_ID_RECORD_TAG TITLE_ID(0x0000E3u)
+#define TITLE_ID_RECORD_TEXT TITLE_ID(0x0000E4u)
+#define TITLE_ID_RECORD_LAST TITLE_ID(0x0000E5u)
+#define TITLE_ID_RECORD_PATH TITLE_ID(0x0000E6u)
+#define TITLE_ID_RECORD_PRIVATE TITLE_ID(0x0000E7u)
 #define TITLE_ID_PROMPTS TITLE_ID(0x000040u)
 #define TITLE_ID_WAVES TITLE_ID(0x000050u)
 
@@ -1391,6 +1399,48 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                         NK_UI_STR(TITLE_ENHANCEMENT_SESSION_NOTE),
                                         NK_UI_TYPE_CAPTION, theme->muted);
                     }
+                }
+                nk_ui_end_container(ui);
+            }
+            /* Session recording (#4969), by Report a problem, which it is for. Off by default, and
+               one start turns it off again. */
+            if (model->record_shown &&
+                nk_ui_card_begin(ui, TITLE_ID_RECORD_CARD, sizing_grow(), sizing_fit(), NK_UI_SPACE_3)) {
+                const float inner = width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside - 2.0f * NK_UI_SPACE_5;
+                NkUiLayout head = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
+                                              NK_UI_SPACE_3);
+                char label[64];
+                head.align_y = NK_UI_ALIGN_CENTER;
+                if (nk_ui_begin_container(ui, TITLE_ID_RECORD_HEAD, &head, NULL)) {
+                    nk_ui_eyebrow(ui, TITLE_ID_RECORD_EYEBROW, NK_UI_STR(TITLE_RECORD_HEADING));
+                    nk_ui_tag(ui, TITLE_ID_RECORD_TAG, NK_UI_STR(TITLE_ENHANCEMENT_EXPERIMENTAL));
+                    nk_ui_end_container(ui);
+                }
+                (void)snprintf(label, sizeof(label), NK_UI_STR(TITLE_RECORD_SWITCH_FORMAT),
+                               model->record_next ? NK_UI_STR(TITLE_ON) : NK_UI_STR(TITLE_OFF));
+                if (nk_ui_toggle(ui, PLAYER_UI_ID_TITLE_RECORD, label, model->record_next,
+                                 NK_UI_BUTTON_NOT_DEFAULT |
+                                     (model->record_enabled ? 0u : NK_UI_BUTTON_DISABLED))) {
+                    result = action(PLAYER_UI_ACTION_TOGGLE_RECORD_NEXT, model->title_index,
+                                    PLAYER_UI_PRIMARY_NONE);
+                }
+                /* Focus on the switch shows what it does and what the last session left. */
+                nk_ui_focus_shows(ui, PLAYER_UI_ID_TITLE_RECORD, TITLE_ID_RECORD_CARD);
+                nk_ui_text_role(ui, TITLE_ID_RECORD_TEXT,
+                                model->record_next ? NK_UI_STR(TITLE_RECORD_ON_DETAIL)
+                                                   : NK_UI_STR(TITLE_RECORD_OFF_DETAIL),
+                                NK_UI_TYPE_BODY_S, theme->paper);
+                if (model->record_line != NULL) {
+                    nk_ui_text_role(ui, TITLE_ID_RECORD_LAST, model->record_line, NK_UI_TYPE_BODY_S,
+                                    theme->paper);
+                }
+                if (model->record_path != NULL) {
+                    NkUiTextStyle path = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
+                    path.wrap = true;
+                    nk_ui_text(ui, TITLE_ID_RECORD_PATH,
+                               nk_ui_text_break_path(ui, model->record_path, &path, inner), &path);
+                    nk_ui_text_role(ui, TITLE_ID_RECORD_PRIVATE, NK_UI_STR(TITLE_RECORD_PRIVATE),
+                                    NK_UI_TYPE_BODY_S, theme->muted);
                 }
                 nk_ui_end_container(ui);
             }

@@ -4132,11 +4132,18 @@ class AndroidTitleLibraryTests(unittest.TestCase):
     def test_the_variable_list_is_the_launchers(self) -> None:
         """TitleLibrary's list is every name the launch code puts in a title's environment, and
         nothing more, so a variable the launcher adds reaches the title and one it drops is no
-        longer taken."""
+        longer taken. The names that record a session (#4969) are the exception: the launcher offers
+        that on a PC only, and SR_RECORD names a file the runtime writes over, so they are refused."""
         launch = (ROOT / "src" / "core" / "nk_launch.c").read_text(encoding="utf-8")
         sent = set(re.findall(r'"([A-Z][A-Z0-9_]*)=', launch))
         self.assertIn("SR_MEMSTICK", sent)   # the pattern still reads the launch code
-        self.assertEqual(set(self._probe("--launch-variables")), sent)
+        recording = {"SR_RECORD", "SR_RECORD_PLAYED", "SR_DETERMINISTIC_CLOCK",
+                     "SR_REPLAY_CHECKPOINT_EVERY"}
+        self.assertLessEqual(recording, sent)
+        self.assertEqual(set(self._probe("--launch-variables")), sent - recording)
+        refused = [f"{name}=1" for name in sorted(recording)]
+        self.assertEqual(self._probe("--variable", (self.files / "Nakagawa" / "cache").as_posix(), *refused),
+                         ["REFUSED"] * len(refused))
 
     def _image(self) -> Path:
         """A bundled title's image where nk.titles puts it, titles/<id>/<id>_image.bin in the

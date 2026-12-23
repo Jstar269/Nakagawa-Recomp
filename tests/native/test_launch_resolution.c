@@ -439,6 +439,12 @@ static int write_launch_environment_probe(void) {
                      cheats ? cheats : "<unset>",
                      cheats_file ? cheats_file : "<unset>") >= 0;
     if (fprintf(f, "SR_CHEATS_CHOICES=%s\n", cheats_choices ? cheats_choices : "<unset>") < 0) ok = 0;
+    static const char *const recording[] = {"SR_RECORD", "SR_RECORD_PLAYED", "SR_DETERMINISTIC_CLOCK",
+                                            "SR_REPLAY_CHECKPOINT_EVERY", "SR_REPLAY", "SR_SAVESTATE_DIR"};
+    for (size_t i = 0; i < sizeof(recording) / sizeof(recording[0]); i++) {
+        const char *value = getenv(recording[i]);
+        if (fprintf(f, "%s=%s\n", recording[i], value ? value : "<unset>") < 0) ok = 0;
+    }
     if (fprintf(f, "SR_WINDOW_REQUIRED=%s\n", window_required ? window_required : "<unset>") < 0)
         ok = 0;
     if (fclose(f) != 0) ok = 0;
@@ -1197,6 +1203,33 @@ static void test_no_iso_child_environment(const char *test_executable,
     session.config.online_play_server[0] = '\0';
     session.config.developer_mode = false;
     session.config.reduce_motion = NK_REDUCE_MOTION_SYSTEM;
+    /* A run a person plays is recorded (#4969) with cheats and online play off, and inherited
+       replay and save-state switches, which the runtime refuses beside it, never reach it. */
+    {
+        assert(nk_launch_runtime_records_play(session.executable_path));
+        snprintf(session.config.record_path, sizeof(session.config.record_path), "played.nkrec");
+        const bool had_online_play = session.config.online_play;
+        assert(session.config.cheats);
+        session.config.online_play = false;
+        assert(nk_launch_start(&session) != NK_OK &&
+               strstr(session.last_error, "A recorded run needs cheats and online play off") != NULL);
+        session.config.cheats = false;
+        session.config.online_play = true;
+        assert(nk_launch_start(&session) != NK_OK);
+        session.config.online_play = false;
+        set_environment_value("SR_REPLAY", "poisoned-parent-replay");
+        set_environment_value("SR_SAVESTATE_DIR", "poisoned-parent-states");
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_RECORD=played.nkrec\nSR_RECORD_PLAYED=1\nSR_DETERMINISTIC_CLOCK=1\n"
+                                "SR_REPLAY_CHECKPOINT_EVERY=3600\nSR_REPLAY=<unset>\nSR_SAVESTATE_DIR=<unset>\n") != NULL);
+        restore_environment_value("SR_REPLAY", NULL, false);
+        restore_environment_value("SR_SAVESTATE_DIR", NULL, false);
+        session.config.record_path[0] = '\0';
+        session.config.cheats = true;
+        session.config.online_play = had_online_play;
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_RECORD=<unset>\nSR_RECORD_PLAYED=<unset>\nSR_DETERMINISTIC_CLOCK=<unset>\n") != NULL);
+    }
     /* The acceptance checkpoint is evidence: an Enhanced or Ace line refuses to launch it. */
     session.config.headless_accept_presented_frames = 3u;
     assert(nk_launch_start(&session) != NK_OK);
@@ -1220,6 +1253,7 @@ static void test_no_iso_child_environment(const char *test_executable,
         assert(rename(session.executable_path, kept) == 0);
         write_file(session.executable_path, "an older runtime: it names SR_CHEATS_FIL and SR_CHEATS, never the file's variable");
         assert(!nk_launch_runtime_reads_cheats(session.executable_path));
+        assert(!nk_launch_runtime_records_play(session.executable_path));
         assert(nk_launch_start(&session) != NK_OK);
         assert(strstr(session.last_error, "built before cheats existed") != NULL &&
                strstr(session.last_error, "Rebuild the package to use cheats, or turn cheats off") != NULL);

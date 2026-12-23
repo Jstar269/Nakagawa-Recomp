@@ -150,6 +150,7 @@ typedef enum {
     PLAYER_UI_ACTION_REPORT_PROBLEM,   /* the title page's Report a problem */
     PLAYER_UI_ACTION_CHECK_INPUT_AGAIN, /* the title page checks its files again (#308) */
     PLAYER_UI_ACTION_TOGGLE_60FPS,     /* the title page's 60 FPS game logic switch */
+    PLAYER_UI_ACTION_TOGGLE_RECORD_NEXT, /* the title page's Record the next session (#4969) */
     PLAYER_UI_ACTION_CYCLE_PLAY_MODE,  /* the title page's play mode: library default,
                                           Authentic, Enhanced, Ace (#2055) */
     PLAYER_UI_ACTION_OPEN_PLAY_OPTIONS, /* the title page's Enhanced options: Settings >
@@ -1457,6 +1458,14 @@ typedef struct {
        is on ("Cheats (2 on)"); NULL reads "Cheats". */
     bool cheats_shown;
     const char *cheats_label;
+    /* Session recording (#4969): the card is there for a game with a disc ID on a PC. The switch
+       is off while a game starts or runs. `record_line` is what became of this launcher's last
+       recorded session of the game (NULL for none), and `record_path` its file, or NULL. */
+    bool record_shown;
+    bool record_next;
+    bool record_enabled;
+    const char *record_line;
+    const char *record_path;
     double now_s;           /* drives the starting bar (0 holds it still) */
     float logical_width;    /* 0 selects 1280 */
     float logical_height;   /* 0 selects 800 */
@@ -1562,6 +1571,7 @@ enum {
     PLAYER_UI_ID_STEAM_ACCOUNT_BASE = 0x4450u,      /* + the account's row, up to 16 */
     PLAYER_UI_ID_TITLE_ANDROID = 0x2024u,           /* Build for Android (#3956) */
     PLAYER_UI_ID_TITLE_ANDROID_FILE = 0x2025u,      /* Choose exported file (#4212) */
+    PLAYER_UI_ID_TITLE_RECORD = 0x2026u,            /* Record the next session (#4969) */
     PLAYER_UI_ID_TITLE_INBOX_REPLACE = 0x2030u,     /* the inbox notice's Replace and play (#4498) */
     PLAYER_UI_ID_ANDROID_CHOOSE = 0x4481u,
     PLAYER_UI_ID_ANDROID_BUILD = 0x4482u,

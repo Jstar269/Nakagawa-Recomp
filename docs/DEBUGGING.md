@@ -1157,7 +1157,7 @@ released. Esc answers the dialog instead of opening the pause menu.
 A run that nobody is watching is answered at the dialog's first update, so no test or route
 waits: a hidden window (`SR_WINDOW_HIDDEN`), a headless or offscreen presenter, and a run with
 `SR_PADSCRIPT`, `SR_PAD`, `SR_EXIT_AT_VBLANK`, `SR_PAUSE_SCRIPT`, `SR_RECORD` or `SR_REPLAY`
-set. There the message dialog is answered with its
+set (but not `SR_RECORD` with `SR_RECORD_PLAYED=1`, a recording somebody plays). There the message dialog is answered with its
 default button, `LISTLOAD` and `LISTSAVE` take the row the cursor starts on (a `LISTSAVE` over a
 save keeps the replaced version), and a `LISTDELETE` cancels unless `SR_SAVEDATA_LIST_SELECT`
 names a row; one with no save list has `saveName`'s save as its one row, so it deletes that
@@ -1760,8 +1760,8 @@ How this differs from the other tools:
 
 `SR_RECORD=<file>` records a run, and `SR_REPLAY=<file>` replays that recording in a fresh run of the
 same executable. Both need `SR_DETERMINISTIC_CLOCK=1`. With it the guest clock and the RTC follow guest
-time, not the host clock, so what is left to record is what came from outside the guest: the pad
-and the on-screen-keyboard text. A recording holds:
+time, not the host clock, so what is left to record is what came from outside the guest: the pad,
+the on-screen-keyboard text and the answers to the dialogs in the game window. A recording holds:
 
 - a header binding it to one build: the cadence, the clock, a digest of the executable, the disc ID
   (`SR_DISC_ID`), and the `CpuState` ABI version and size;
@@ -1769,11 +1769,16 @@ and the on-screen-keyboard text. A recording holds:
   took it, as runs of equal samples. A sample skipped because a pause was requested is recorded as a
   skip, and the replay skips it too;
 - each keyboard request's answer and how many polls it stayed open first (`NKANSW`);
+- each message dialog or save list that could open in the window (`NKDLG`): whether it opened, how many
+  polls it stayed open, and the answer or the chosen save;
 - the run's own checkpoints, every `SR_REPLAY_CHECKPOINT_EVERY` vblanks (`NKCKPT`);
-- `NKREC_END` at a normal exit.
+- `NKREC_END` at a normal exit, or when the person asks to quit: what the game's exit callback does
+  after that is not in the recording.
 
 Each line is written as soon as it is known, so a run stopped by a capture or a vblank budget keeps a
-recording up to its last checkpoint.
+recording up to its last checkpoint. A line that cannot be written, on a full disk for example, ends the
+recording with one `RECORDING_STOPPED:` line on stderr. The file then ends at its last whole line and the
+game goes on.
 
 ```powershell
 $env:SR_DETERMINISTIC_CLOCK = "1"
@@ -1783,7 +1788,7 @@ Remove-Item Env:SR_RECORD
 $env:SR_REPLAY = "logs/run.nkrec"
 ```
 
-The replay serves the recorded answers instead of opening the keyboard. It checks each checkpoint as it
+The replay serves the recorded answers instead of opening the keyboard or a dialog. It checks each checkpoint as it
 reaches it and writes exactly one verdict to stderr:
 
 | Verdict | Meaning |
@@ -1791,7 +1796,8 @@ reaches it and writes exactly one verdict to stderr:
 | `REPLAY_REFUSED reason=<name> line=<n>` | exit 1 before the guest runs: another executable, disc, `CpuState` ABI or clock, or a line it cannot read |
 | `REPLAY_MISMATCH frame=<f> index=<i> kind=<k> digest=<name>` | exit 1 at the first checkpoint that differs, naming the thread, scheduler or memory chunk. `kind=overflow digest=-` means the replay's own checkpoint did not fit (more threads than a checkpoint holds), so the run diverged there |
 | `REPLAY_MISSING_ANSWER call=osk request=<k> frame=<f> detail=<why>` | exit 1: the guest asked for an answer the recording does not hold. Nothing is made up |
-| `REPLAY_COMPLETE frame=<f> checkpoints=<n> answers=<k>` | every checkpoint matched. Input recorded after the last one is still served; the pad and the keyboard each go live when the recording runs out |
+| `REPLAY_MISSING_ANSWER call=dialog request=<k> frame=<f> detail=<why>` | exit 1: the same for a dialog in the window |
+| `REPLAY_COMPLETE frame=<f> checkpoints=<n> answers=<k>` | every checkpoint matched. Input recorded after the last one is still served; the pad, the keyboard and the dialogs each go live when the recording runs out |
 | `REPLAY_NOT_RUN reached=<f> end=<f> checkpoints=<i>/<n>` | at exit, when the run stopped before the recording was used up. This is never a pass |
 
 With the flight recorder on (`SR_FLIGHT`, below), the first mismatch also arms it, so the record
@@ -1819,6 +1825,31 @@ neither the person nor the script, and a pause requested during a replay does no
 bookkeeping still runs during a replay, so an `SR_ROUTE` run replays with the same route. `ckpt-diff` compares two recordings, or a recording with a checkpoint
 stream taken on the same cadence. A recording holds no game bytes, but it describes a private run:
 keep it with your logs.
+
+##### A run a person plays
+
+`SR_RECORD_PLAYED=1` beside `SR_RECORD` is for a run somebody plays
+([#4969](https://github.com/Jstar269/nakagawa-recomp/issues/4969)). Three things change:
+
+- the dialogs in the window wait for the person, where any other recorded run answers them at once;
+- each VBLANK waits until the host has spent a PSP display period on it, as in
+  [save-state play](#saving-and-loading-stage-1-opt-in), so the game runs at its own speed;
+- the game's calendar starts at the real date and time, and so do the dates of the saves it writes. The
+  recording keeps that start (`NKCLK`) and its replay starts there too.
+
+Trouble with the recording then never stops the game: a file that cannot be created, or a checkpoint
+with too many threads, prints `RECORDING_STOPPED:` and the game goes on.
+
+The launcher sets this for **Record the next session** on a game's page (Experimental, on a PC, off by
+default). It records one start, with cheats, Online play and Local play off for that session, a checkpoint
+every 3600 vblanks (about a minute, since hashing the memory holds the game up for a moment), and the file
+in `logs/recordings/<DISC_ID>-<date>-<time>.nkrec`. The problem report never includes that file; the
+launcher's log in it gives the file's name.
+
+To replay one, start the same package's program with `SR_REPLAY` set to the file, `SR_DETERMINISTIC_CLOCK=1`
+and the settings the session had (disc ID, play mode, nickname, language). A replay runs the game again, so
+it writes saves too. Point `SR_MEMSTICK` at a copy of the Memory Stick as it was before the session, never at
+the player's own: a stick with other saves on it is one of the things that ends in `REPLAY_MISMATCH`.
 
 #### Save states (#2146)
 
@@ -1858,7 +1889,7 @@ $env:SR_SAVESTATE_DIR = "<your private states folder>"   # F2 writes <disc ID>.n
 $env:SR_LOADSTATE = "<your private states folder>\<disc ID>.nkstate"
 ```
 
-- **Saving.** The run keeps its recording in memory from boot (the `NKPAD` and `NKANSW` lines
+- **Saving.** The run keeps its recording in memory from boot (the `NKPAD`, `NKANSW` and `NKDLG` lines
   `SR_RECORD` writes, without its periodic checkpoints, so nothing is hashed while you play). `F2`,
   or `SR_SAVESTATE_AT=<vblank>[,<vblank>...]` (up to 8, ascending) for a script, saves at the next
   VBLANK, before that VBLANK's pad sample: the recording, the checkpoint of that VBLANK (every

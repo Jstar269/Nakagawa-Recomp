@@ -238,6 +238,7 @@ struct PlayerUiNk {
     char input_summary[128];
     char title_input_summary[128];
     char title_local_play_line[256];
+    char title_record_line[256];
     char settings_controller[160];
     char settings_online_play_row[160];
     char settings_online_play_status[320];
@@ -3576,6 +3577,33 @@ static void player_ui_title_cheats(PlayerUiNk *player, const PlayerApp *app, int
     }
 }
 
+/* The title page's Session recording card (#4969). Only a PC keeps the file where the player can
+   reach it. */
+static void player_ui_title_recording(PlayerUiNk *player, const PlayerApp *app, int index,
+                                      PlayerUiTitleModel *title) {
+    const PlayerRecordingState state = player_app_recording_state(app, index);
+    title->record_shown = app->games[index].disc_id[0] != '\0' && player_ui_host_is_pc(title->host);
+    title->record_next = player_app_record_next(app, index);
+    title->record_enabled = !app->is_game_running && !app->launch_pending;
+    if (state == PLAYER_RECORDING_RUNNING) {
+        title->record_line = NK_UI_STR(TITLE_RECORD_RUNNING);
+    } else if (state == PLAYER_RECORDING_MISSING) {
+        title->record_line = NK_UI_STR(TITLE_RECORD_MISSING);
+    } else if (state != PLAYER_RECORDING_NONE) {
+        char size[32];
+        player_ui_format_size(size, sizeof(size), app->recording_bytes);
+        if (state == PLAYER_RECORDING_WHOLE) {
+            (void)snprintf(player->title_record_line, sizeof(player->title_record_line),
+                           NK_UI_STR(TITLE_RECORD_WHOLE_FORMAT), size);
+        } else {
+            (void)snprintf(player->title_record_line, sizeof(player->title_record_line),
+                           NK_UI_STR(TITLE_RECORD_CUT_SHORT_FORMAT), size);
+        }
+        title->record_line = player->title_record_line;
+        title->record_path = app->recording_path;
+    }
+}
+
 /* Add a save with the folder picked: a save of that name already there asks
    before it is replaced, and on a READY shared stick a name that is not the
    game's asks before it is added (#2744). */
@@ -6321,6 +6349,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             }
             model.title_index = (size_t)index;
             player_ui_title_cheats(player, app, index, &model);
+            player_ui_title_recording(player, app, index, &model);
             if (app->settings.achievements_enabled) {
                 /* Static: the rows outlive this function, for the frame that draws them. */
                 static PlayerUiAchievementRow rows[PLAYER_ACHIEVEMENTS_LIST_MAX];
@@ -6547,6 +6576,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                     player_app_set_title_60hz(app, index,
                                               !player->titles[index].enhancement_on);
                 }
+                action.kind = PLAYER_UI_ACTION_NONE;
+            } else if (action.kind == PLAYER_UI_ACTION_TOGGLE_RECORD_NEXT) {
+                player_app_set_record_next(app, index, !player_app_record_next(app, index));
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_CYCLE_PLAY_MODE) {
                 if (player->titles[index].ace_enabled) {

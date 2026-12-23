@@ -606,6 +606,21 @@ class BundleTests(unittest.TestCase):
                 self.assertNotIn(b"synthetic nickname 7", data, info.filename)
                 self.assertNotIn(b"secret-token-value", data, info.filename)
 
+    def test_a_session_recording_is_named_by_the_log_and_never_included(self) -> None:
+        # Session recording (#4969): the file holds what the player pressed and typed.
+        name = "TEST00001-20261223-120000.nkrec"
+        recordings = self.fx.logs / "recordings"
+        recordings.mkdir()
+        (recordings / name).write_text("NKREC v=1\nNKANSW typed-text\n", encoding="utf-8")
+        (self.fx.logs / "developer-log.txt").write_text(
+            f"runtime: session recording {name}: whole, 27 bytes\n", encoding="utf-8")
+        plan = build(self.fx.inputs())
+        with self.written(plan) as archive:
+            self.assertIn(name.encode(), archive.read("logs/developer-log.txt"))
+            for info in archive.infolist():
+                self.assertNotIn(".nkrec", info.filename)
+                self.assertNotIn(b"typed-text", archive.read(info), info.filename)
+
     def test_a_binary_renamed_to_a_log_is_skipped(self) -> None:
         (self.fx.logs / "game-TEST00001-prev.txt").write_bytes(b"~PSP\x00\x00" + bytes(range(256)))
         plan = build(self.fx.inputs())

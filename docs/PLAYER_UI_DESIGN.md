@@ -771,6 +771,20 @@ installs it (the one the Gradle build pins) and that Nakagawa doesn't download i
 CHECK AGAIN (`PRIMARY`, the first focus: it builds again) and BACK, which closes the card. Prompt bar: MOVE, SELECT,
 BACK.
 
+### Session recording (built, Experimental)
+
+A card on the title page, above REPORT A PROBLEM, on a PC and for a game with a disc ID
+([#4969](https://github.com/Jstar269/nakagawa-recomp/issues/4969)). The eyebrow is SESSION RECORDING with an
+EXPERIMENTAL tag, then one switch, RECORD THE NEXT SESSION: ON or OFF, and a `BODY_S` line saying what it does. While
+it is on, that line says what the recorded session costs: cheats, Online play and Local play stay off, and the game can
+stutter or run at a different speed. The switch is off by default and never the default focus. It is dimmed while a
+game starts or runs, holds for one game at a time, and is not saved: the start it records turns it off, and so does
+closing Nakagawa. A start that fails leaves it on.
+
+After a recorded session one more line says how the recording ended: recorded, cut short (the game stopped early or the
+disk filled) or not made. The first two give its size, its path in `DATA` `muted`, and what the file holds and that it
+stays on this PC. While the session runs the line says to play until the problem happens and then quit the game.
+
 ### Cheats (built)
 
 CHEATS on the title page, between SAVES and BACK, opens a flow card, 720 px wide, over it (#2639). The button is

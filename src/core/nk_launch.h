@@ -145,6 +145,11 @@ typedef struct {
        launch with cheats on. */
     bool cheats;
     char cheats_file[NK_MAX_PATH];
+    /* The file this run is recorded to while a person plays it (#4969, SR_RECORD_PLAYED in
+       src/rt/replay_checkpoint.h), or "" as prepare_session leaves it. A recording has to replay
+       without a cheat file or another console, so nk_launch_start refuses it with cheats or
+       online play on. */
+    char record_path[NK_MAX_PATH];
 } NkRuntimeConfig;
 
 typedef struct {
@@ -460,6 +465,9 @@ NkResult nk_launch_prepare_session_with_declarations(
  * package built before cheats existed, which nk_launch_start refuses to start with cheats on
  * instead of letting it ignore them silently. True when the file cannot be read. */
 bool nk_launch_runtime_reads_cheats(const char *executable_path);
+/* The same for recording a run a person plays (#4969): a package built before it ignores the
+ * switch that makes the dialogs wait and the game run at its own speed. */
+bool nk_launch_runtime_records_play(const char *executable_path);
 /* The same for the Cheats panel's saved choices: false for a package built before them, which
  * nk_launch_start refuses to start with cheats on and choices saved for the title. */
 bool nk_launch_runtime_reads_cheat_choices(const char *executable_path);

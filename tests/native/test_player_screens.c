@@ -428,7 +428,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_PAGE_REMOVE,
                FLOW_PAGE_STOP, FLOW_PAGE_TITLE_ACE, FLOW_PAGE_TITLE_ENHANCED,
                FLOW_PAGE_TITLE_AUTHENTIC, FLOW_PAGE_TITLE_RENDER,
-               FLOW_PAGE_TITLE_RENDER_EFFECTS, FLOW_PAGE_TITLE_FONT_NOTE,
+               FLOW_PAGE_TITLE_RENDER_EFFECTS, FLOW_PAGE_TITLE_FONT_NOTE, FLOW_PAGE_TITLE_RECORDING,
                FLOW_PAGE_SAVES, FLOW_PAGE_SAVES_RESTORE, FLOW_PAGE_SAVES_REPLACE,
                FLOW_PAGE_TITLE_STEAM, FLOW_PAGE_STEAM, FLOW_PAGE_STEAM_ACCOUNTS,
                FLOW_PAGE_STEAM_BLOCKED, FLOW_PAGE_TITLE_TALL,
@@ -1415,7 +1415,8 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
     }
     if (which == FLOW_PAGE_TITLE_ENHANCED || which == FLOW_PAGE_TITLE_AUTHENTIC ||
         which == FLOW_PAGE_TITLE_RENDER || which == FLOW_PAGE_TITLE_RENDER_EFFECTS ||
-        which == FLOW_PAGE_TITLE_FONT_NOTE || which == FLOW_PAGE_TITLE_INBOX) {
+        which == FLOW_PAGE_TITLE_FONT_NOTE || which == FLOW_PAGE_TITLE_INBOX ||
+        which == FLOW_PAGE_TITLE_RECORDING) {
         /* #2245: a game's page as the player fills it for the user's own disc on Enhanced (or
            Authentic): every Enhanced part on, the longest last-session line the runtime's
            report gives, the disc check, the compatibility notes with the developer view, and
@@ -1491,6 +1492,13 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
             title.android_inbox_replace = cases[g_inbox_case].steps ? NK_UI_STR(TITLE_INBOX_REPLACE) : NULL;
         } else if (which == FLOW_PAGE_TITLE_FONT_NOTE) {
             title.font_note_text = PLAYER_FONT_NOTE_TEXT;
+        } else if (which == FLOW_PAGE_TITLE_RECORDING) {
+            /* The card at its fullest: on again after a session whose recording was cut short. */
+            static char line[256];
+            snprintf(line, sizeof(line), NK_UI_STR(TITLE_RECORD_CUT_SHORT_FORMAT), "1.2 MB");
+            title.record_shown = title.record_next = title.record_enabled = true;
+            title.record_line = line;
+            title.record_path = "D:/Games/Nakagawa/data/logs/recordings/TEST00001-20261223-120000.nkrec";
         }
         return player_ui_screen_title(ui, &title);
     }
@@ -6192,6 +6200,25 @@ static void test_settings_pages(void) {
         (void)flow_case_layout(FLOW_PAGE_TITLE_RENDER, 1280, 720, &ui);
         CHECK(ui != NULL && nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY,
               "the render notice is never the first focus: PLAY is");
+        if (ui != NULL) nk_ui_destroy(ui);
+    }
+    /* Session recording (#4969): a tall window shows the whole card, in words that wrap. */
+    CHECK(flow_case_fits(FLOW_PAGE_TITLE_RECORDING, 1280, 1600, dump, sizeof(dump)) &&
+              strstr(dump, "\"SESSION RECORDING\"") != NULL && strstr(dump, "\"EXPERIMENTAL\"") != NULL &&
+              strstr(dump, "\"RECORD THE NEXT SESSION: ON\"") != NULL &&
+              strstr(dump, "The last recording was cut short") != NULL && strstr(dump, "recordings/") != NULL &&
+              strstr(dump, "It holds the buttons you pressed") != NULL,
+          "the recording card shows its switch, what the last session left, where, and what it holds");
+    CHECK(flow_case_fits(FLOW_PAGE_TITLE_RECORDING, 960, 540, dump, sizeof(dump)),
+          "the recording card's page fits the 960 x 540 minimum window");
+    CHECK(dump_flow_case(FLOW_PAGE_TITLE_RENDER, dump, sizeof(dump)) &&
+              strstr(dump, "SESSION RECORDING") == NULL,
+          "a page that offers no recording has no card for it");
+    {
+        NkUi *ui = NULL;
+        (void)flow_case_layout(FLOW_PAGE_TITLE_RECORDING, 1280, 1600, &ui);
+        CHECK(ui != NULL && nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY,
+              "the recording switch is never the first focus: PLAY is");
         if (ui != NULL) nk_ui_destroy(ui);
     }
     /* The font note (owner request 2026-11-19): in Authentic with a stand-in or replacement
@@ -13279,6 +13306,17 @@ static void test_screen_actions(void) {
     action = activate_title_button(PLAYER_UI_ID_TITLE_REPORT, &detail);
     CHECK(action.kind == PLAYER_UI_ACTION_REPORT_PROBLEM && action.title_index == 0u,
           "Report a problem asks for that title's report link");
+    /* Session recording (#4969): the switch asks for its change, and does nothing while the game
+       starts or runs. */
+    detail.record_shown = detail.record_enabled = true;
+    action = activate_title_button(PLAYER_UI_ID_TITLE_RECORD, &detail);
+    CHECK(action.kind == PLAYER_UI_ACTION_TOGGLE_RECORD_NEXT && action.title_index == 0u,
+          "Record the next session asks to change that game's switch");
+    detail.record_enabled = false;
+    action = activate_title_button(PLAYER_UI_ID_TITLE_RECORD, &detail);
+    CHECK(action.kind != PLAYER_UI_ACTION_TOGGLE_RECORD_NEXT,
+          "Record the next session does nothing while a game runs");
+    detail.record_shown = false;
     library.page_size = 8u;
     library.columns = 4u;
     library.logical_width = 1280.0f;
@@ -16179,6 +16217,7 @@ static int capture_screens(const char *directory) {
             {FLOW_PAGE_TITLE_RENDER, "title-render-notice", PLAYER_UI_ID_TITLE_PRIMARY},
             {FLOW_PAGE_TITLE_RENDER_EFFECTS, "title-render-effects", PLAYER_UI_ID_TITLE_PRIMARY},
             {FLOW_PAGE_TITLE_FONT_NOTE, "title-font-note", PLAYER_UI_ID_TITLE_PRIMARY},
+            {FLOW_PAGE_TITLE_RECORDING, "title-recording", PLAYER_UI_ID_TITLE_RECORD},
             /* Settings > Enhanced and a game's own page at their last rows, with Texture scaling at
                4x and the Smart 2D filter on (contract 11.3.3). */
             {FLOW_SETTINGS_ACE, "settings-enhanced-texture-scaling",
