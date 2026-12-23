@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from typing import Any
@@ -2385,6 +2386,75 @@ class PackageCacheTests(unittest.TestCase):
             self.assertEqual(waits, [0.1])
             # The package that was in place before stays in place.
             self.assertEqual((target / "package.json").read_text(encoding="utf-8"), '{"new": true}')
+
+    def test_planner_promotion_waits_for_a_program_that_reads_the_new_files(self) -> None:
+        """#5694: a scanner holds a file of the finished package open for a moment, which
+        on Windows refuses the rename of its folder; the package still arrives."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            (workspace / "game.exe").write_bytes(b"new")
+            destination = root / "package"
+            destination.mkdir()
+            (destination / "game.exe").write_bytes(b"previous")
+            real_copytree = shutil.copytree
+            scans: list[threading.Timer] = []
+
+            def scanned_copytree(source, target, **options):
+                copied = real_copytree(source, target, **options)
+                for folder in (Path(target), destination):
+                    handle = open(folder / "game.exe", "rb")
+                    scans.append(threading.Timer(0.3, handle.close))
+                    scans[-1].start()
+                return copied
+
+            try:
+                with mock.patch.object(title_codegen_plan.shutil, "copytree",
+                                       side_effect=scanned_copytree):
+                    title_codegen_plan._promote_package(workspace, destination)
+            finally:
+                for scan in scans:
+                    scan.join()
+            self.assertEqual(len(scans), 2)
+            self.assertEqual((destination / "game.exe").read_bytes(), b"new")
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["package", "workspace"])
+
+    def test_planner_promotion_that_stays_locked_keeps_the_previous_package(self) -> None:
+        """#5694: after the last try the build names the reason, and the package that was
+        there stays."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            (workspace / "game.exe").write_bytes(b"new")
+            destination = root / "package"
+            destination.mkdir()
+            (destination / "game.exe").write_bytes(b"previous")
+            real_replace = os.replace
+            tries: list[str] = []
+
+            def locked_replace(source, target):
+                if ".staging-" in Path(source).name:
+                    tries.append(Path(source).name)
+                    raise PermissionError(13, "Access is denied")
+                real_replace(source, target)
+
+            with mock.patch.object(package_cache, "FOLDER_RENAME_RETRY_DELAYS_S", (0.0, 0.0)), \
+                    mock.patch.object(package_cache.os, "replace", side_effect=locked_replace):
+                with self.assertRaises(title_codegen_plan.PackageRouteError) as raised:
+                    title_codegen_plan._promote_package(workspace, destination)
+            self.assertEqual(len(tries), 3)
+            self.assertEqual(raised.exception.code, "PACKAGE_FOLDER_LOCKED")
+            self.assertIn("Windows kept the new package folder in use", str(raised.exception))
+            self.assertEqual((destination / "game.exe").read_bytes(), b"previous")
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["package", "workspace"])
+            # The player shows the planner's sentence, not only an exit code.
+            stderr = f"note\n{raised.exception.code}: {raised.exception}\n"
+            self.assertEqual(
+                nk_cli._package_build_failure_message(stderr, 2, root / "build.log"),
+                f"PACKAGE_FOLDER_LOCKED: {raised.exception}",
+            )
 
     def test_next_build_restores_a_package_an_interrupted_swap_left_aside(self) -> None:
         """A build stopped between the swap's two renames leaves the old package in the

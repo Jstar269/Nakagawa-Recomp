@@ -2740,40 +2740,12 @@ def _current_package_cache_key(
     )
 
 
-# Windows refuses to rename a folder while any file inside it is open, and an
-# antivirus scan of the package executable that was just copied holds such a
-# handle for a moment (#308 sweep: "[WinError 5] Access is denied" on the final
-# rename of an otherwise valid package). The rename is retried for about ten
-# seconds before the build stops with a named boundary; no other error retries.
-PACKAGE_PROMOTION_RETRY_DELAYS_S = (0.1, 0.25, 0.5, 1.0, 2.0, 2.0, 2.0, 2.0)
-
-
-def _is_transient_folder_lock(exc: OSError) -> bool:
-    # [WinError 5] access denied and [WinError 32] sharing violation: another
-    # process (an antivirus scan, an indexer) has a file inside the folder open.
-    return isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32)
-
-
 def _replace_package_folder(source: Path, target: Path, *, sleeper=None,
                             delays=None) -> None:
-    if sleeper is None:
-        sleeper = time.sleep
-    if delays is None:
-        delays = PACKAGE_PROMOTION_RETRY_DELAYS_S if os.name == "nt" else ()
-    for delay in (*delays, None):
-        try:
-            os.replace(source, target)
-            return
-        except OSError as exc:
-            if not _is_transient_folder_lock(exc):
-                raise
-            if delay is None:
-                raise PackageBuildError(
-                    "PACKAGE_FOLDER_LOCKED: Windows kept the new package folder in use, so it "
-                    "could not be moved into place (an antivirus scan of the new files can do "
-                    f"this). Wait a moment, then build again. Detail: {exc}"
-                ) from exc
-            sleeper(delay)
+    try:
+        package_cache.replace_folder(source, target, sleeper=sleeper, delays=delays)
+    except package_cache.FolderInUseError as exc:
+        raise PackageBuildError(f"PACKAGE_FOLDER_LOCKED: {exc}") from exc
 
 
 def _restore_interrupted_swap(target_dir: Path, cache_dir: Path) -> Path | None:
@@ -3384,6 +3356,10 @@ def _first_build_diagnostic(output: str, limit: int = 300) -> str | None:
 
 
 def _package_build_failure_message(output: str, returncode: int, log_file: Path | None) -> str:
+    for line in output.splitlines():
+        if line.startswith("PACKAGE_FOLDER_LOCKED: "):
+            # The planner's own stop after a finished compile: it says what to do, whole.
+            return line.strip()
     diagnostic = _first_build_diagnostic(output)
     log_note = f"full log: {log_file}" if log_file else ""
     if diagnostic:
@@ -4729,7 +4705,7 @@ def _cache_aot_stage(
             raise PackageBuildError(
                 f"Generated-code stage failed its own check ({decision.detail})."
             )
-        os.replace(temporary, stage_dir)
+        _replace_package_folder(temporary, stage_dir)
     except BaseException:
         shutil.rmtree(temporary, ignore_errors=True)
         raise
