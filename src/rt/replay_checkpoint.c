@@ -4,6 +4,10 @@
 /* Replay checkpoints, recording and replay (#2146, #2147), and the save states built on them
  * (#2146 stage 1). The format and the rules are in replay_checkpoint.h. */
 
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L /* fileno and ftruncate under -std=c11 */
+#endif
+
 #include "replay_checkpoint.h"
 #include "nkstate.h"         /* save states: the container (#2146) */
 #include "osk_text_entry.h" /* SR_OSK_TEXT_PENDING */

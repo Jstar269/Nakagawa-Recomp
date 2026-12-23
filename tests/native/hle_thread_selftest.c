@@ -513,6 +513,7 @@ static uint32_t vblank_delivered(uint32_t no, uint32_t *arg) {
 
 /* White-box fixture hook defined in hle.c under SR_HLE_THREAD_SELFTEST. */
 extern void sr_hle_test_reset_rtc_epoch(void);
+extern void sr_hle_test_exit_request_reset(void);
 #define NID_SCE_KERNEL_LIBC_TIME 0x27cc57f0u
 #define NID_SCE_KERNEL_LIBC_GETTIMEOFDAY 0x71ec4271u
 #define NID_SCE_KERNEL_CPU_SUSPEND_INTR 0x092968f4u
@@ -40303,7 +40304,6 @@ static void test_quit_request_notifies_registered_exit_callback(void) {
  * exit callback is notified once and gets the window; a savedata dialog the guest started holds
  * the stop inside the same window, which also bounds it; with neither the stop is due at once. */
 int sr_savedata_pause_busy(void);   /* hle.c: the savedata dialog is running */
-void sr_hle_test_exit_request_reset(void);
 
 static uint32_t quit_check_callback(void) {
     CpuState cpu;
