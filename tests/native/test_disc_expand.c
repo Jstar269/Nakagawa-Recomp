@@ -121,6 +121,32 @@ void __wrap_nk_platform_file_lock_release(NkFileLock *lock) {
 }
 #endif
 
+/* With NK_TEST_WRAP_SYNC the link also wraps nk_platform_sync_file and
+   nk_platform_sync_dir (beside the malloc wrap) so one chosen flush can fail, as a full
+   or failing drive makes it: each counter counts down the calls still to pass. When a
+   flush fails, s_sync_watch (a record's path) is looked at. */
+#if defined(NK_TEST_WRAP_SYNC)
+bool __real_nk_platform_sync_file(FILE *f);
+bool __wrap_nk_platform_sync_file(FILE *f);
+bool __real_nk_platform_sync_dir(const char *dir);
+bool __wrap_nk_platform_sync_dir(const char *dir);
+static long s_sync_file_fail_at = -1;
+static long s_sync_dir_fail_at = -1;
+static const char *s_sync_watch = NULL;
+static bool s_sync_watch_present = false;
+static bool sync_fails(long *fail_at) {
+    if (*fail_at < 0 || (*fail_at)-- != 0) return false;
+    s_sync_watch_present = s_sync_watch && !nk_platform_path_missing(s_sync_watch);
+    return true;
+}
+bool __wrap_nk_platform_sync_file(FILE *f) {
+    return !sync_fails(&s_sync_file_fail_at) && __real_nk_platform_sync_file(f);
+}
+bool __wrap_nk_platform_sync_dir(const char *dir) {
+    return !sync_fails(&s_sync_dir_fail_at) && __real_nk_platform_sync_dir(dir);
+}
+#endif
+
 #define CHECK(cond)                                                                    \
     do {                                                                               \
         g_checks++;                                                                    \
@@ -3071,6 +3097,141 @@ static void test_import_busy(void) {
     printf("PASS a second import of the same file meanwhile is refused as busy\n");
 }
 
+/* A flush that fails fails the import (#5627), and nothing of it is kept: the image's own,
+   its folder's before either record is written, each record's, and the folder's again for
+   the .source's name. */
+static void test_import_flush_failure(void) {
+#if defined(NK_TEST_WRAP_SYNC)
+    static const struct {
+        const char *name;
+        long file_at, dir_at;
+        const char *says;
+        bool ref_written; /* when the flush fails */
+    } legs[] = {
+        { "image", 0, -1, "expanded disc image could not be written", false },
+        { "image-folder", -1, 0, "record could not be written", false },
+        { "ref", 1, -1, "record could not be written", false },
+        { "source", 2, -1, "record could not be written", true },
+        { "source-folder", -1, 1, "record could not be written", true },
+    };
+    Buf image = { NULL, 0, 0 };
+    char root[NATIVE_TEST_PATH_MAX];
+    char src[NATIVE_TEST_PATH_MAX];
+    char ref[NATIVE_TEST_PATH_MAX + 192];
+    char identity[NK_DISC_IDENTITY_CHARS + 1];
+    char name[NK_DISC_IDENTITY_CHARS + 16];
+    NkDiscImport result;
+    NkDiscExpandStatus status;
+    path_in(src, sizeof(src), "flush.cso");
+    build_ciso(&image, "CISO", 1, 0, g_iso, ISO_BYTES, cso_v1_kind);
+    write_bytes(src, image.data, image.len);
+    CHECK(nk_disc_file_identity(src, NULL, identity, NULL, &status));
+    for (size_t i = 0; i < sizeof(legs) / sizeof(legs[0]); i++) {
+        bool ok;
+        snprintf(name, sizeof(name), "flush-%s", legs[i].name);
+        path_in(root, sizeof(root), name);
+        CHECK(nk_platform_mkdir_p(root));
+        snprintf(name, sizeof(name), "%s.ref", identity);
+        expanded_path(ref, sizeof(ref), root, name);
+        s_sync_watch = ref;
+        s_sync_watch_present = false;
+        s_sync_file_fail_at = legs[i].file_at;
+        s_sync_dir_fail_at = legs[i].dir_at;
+        ok = nk_disc_import(src, root, NULL, &result, &status);
+        s_sync_file_fail_at = -1;
+        s_sync_dir_fail_at = -1;
+        s_sync_watch = NULL;
+        if (ok || strcmp(status.code, NK_DISC_WRITE_FAILED) != 0 ||
+            strstr(status.message, legs[i].says) == NULL ||
+            s_sync_watch_present != legs[i].ref_written) {
+            fprintf(stderr, "flush %s: ok=%d ref=%d %s: %s\n", legs[i].name, (int)ok,
+                    (int)s_sync_watch_present, status.code, status.message);
+            CHECK(false);
+        }
+        CHECK(nothing_recorded(root, identity));
+        snprintf(name, sizeof(name), "%s.iso.part", identity);
+        expanded_path(ref, sizeof(ref), root, name);
+        CHECK(nk_platform_path_missing(ref));
+        /* The same file imports once the drive takes it. */
+        CHECK(nk_disc_import(src, root, NULL, &result, &status) && !result.reused);
+        CHECK(file_equals(result.iso_path, g_iso, ISO_BYTES));
+    }
+    free(image.data);
+    printf("PASS a flush that fails fails the import and keeps nothing\n");
+#else
+    printf("SKIP a flush that fails: this linker has no --wrap\n");
+#endif
+}
+
+/* What a stopped import left in discs/expanded goes with the next import of any file
+   (#5627), a reuse included; a staging image whose lock another import holds, and every
+   other file, stays. */
+static void test_import_removes_leftovers(void) {
+    static const char hex[] = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde";
+    Buf image = { NULL, 0, 0 };
+    char root[NATIVE_TEST_PATH_MAX];
+    char src[NATIVE_TEST_PATH_MAX];
+    char name[NK_DISC_IDENTITY_CHARS + 16];
+    char stopped_part[NATIVE_TEST_PATH_MAX + 192];
+    char stopped_lock[NATIVE_TEST_PATH_MAX + 192];
+    char stopped_whole[NATIVE_TEST_PATH_MAX + 192];
+    char busy_part[NATIVE_TEST_PATH_MAX + 192];
+    char busy_lock[NATIVE_TEST_PATH_MAX + 192];
+    char own_part[NATIVE_TEST_PATH_MAX + 192];
+    char kept_ref[NATIVE_TEST_PATH_MAX + 192];
+    char kept_other[NATIVE_TEST_PATH_MAX + 192];
+    NkDiscImport result;
+    NkDiscExpandStatus status;
+    NkFileLock held;
+    path_in(root, sizeof(root), "leftover-root");
+    expanded_path(own_part, sizeof(own_part), root, "");
+    CHECK(nk_platform_mkdir_p(own_part));
+    /* 63 digits and one more: identities no file here has. */
+    snprintf(name, sizeof(name), "%s1.iso.part", hex);
+    expanded_path(stopped_part, sizeof(stopped_part), root, name);
+    snprintf(name, sizeof(name), "%s1.lock", hex);
+    expanded_path(stopped_lock, sizeof(stopped_lock), root, name);
+    snprintf(name, sizeof(name), "%s1.ref", hex);
+    expanded_path(kept_ref, sizeof(kept_ref), root, name);
+    snprintf(name, sizeof(name), "%s2.iso", hex);
+    expanded_path(stopped_whole, sizeof(stopped_whole), root, name);
+    snprintf(name, sizeof(name), "%s3.iso.part", hex);
+    expanded_path(busy_part, sizeof(busy_part), root, name);
+    snprintf(name, sizeof(name), "%s3.lock", hex);
+    expanded_path(busy_lock, sizeof(busy_lock), root, name);
+    expanded_path(kept_other, sizeof(kept_other), root, "mine.iso.part");
+    write_bytes(stopped_part, g_iso, SECTOR);
+    write_bytes(stopped_lock, g_iso, 0);
+    write_bytes(stopped_whole, g_iso, ISO_BYTES);
+    write_bytes(busy_part, g_iso, SECTOR);
+    write_bytes(kept_ref, g_iso, 1);
+    write_bytes(kept_other, g_iso, 1);
+    CHECK(nk_platform_file_lock_acquire(&held, busy_lock, 0u));
+
+    path_in(src, sizeof(src), "leftover.cso");
+    build_ciso(&image, "CISO", 1, 0, g_iso, ISO_BYTES, cso_v1_kind);
+    write_bytes(src, image.data, image.len);
+    CHECK(nk_disc_import(src, root, NULL, &result, &status) && !result.reused);
+    CHECK(file_equals(result.iso_path, g_iso, ISO_BYTES));
+    CHECK(nk_platform_path_missing(stopped_part));
+    CHECK(nk_platform_path_missing(stopped_whole));
+    CHECK(nk_platform_path_missing(stopped_lock));
+    CHECK(!nk_platform_path_missing(busy_part));
+    CHECK(!nk_platform_path_missing(kept_ref) && !nk_platform_path_missing(kept_other));
+
+    /* The lock let go: the next import, a reuse, takes that one and its own. */
+    nk_platform_file_lock_release(&held);
+    snprintf(name, sizeof(name), "%s.iso.part", result.identity);
+    expanded_path(own_part, sizeof(own_part), root, name);
+    write_bytes(own_part, g_iso, SECTOR);
+    CHECK(nk_disc_import(src, root, NULL, &result, &status) && result.reused);
+    CHECK(nk_platform_path_missing(busy_part) && nk_platform_path_missing(own_part));
+    CHECK(file_equals(result.iso_path, g_iso, ISO_BYTES));
+    CHECK(!nk_platform_path_missing(kept_ref) && !nk_platform_path_missing(kept_other));
+    free(image.data);
+    printf("PASS what a stopped import left is removed by the next import\n");
+}
+
 /* A failed import deletes its lock file while it still holds the lock (#3183 review): the
    delete works on a file that is open and locked (FILE_SHARE_DELETE on Windows, unlink on
    POSIX), and the name then locks again as a new file, at once where the name is gone at
@@ -3624,6 +3785,8 @@ int main(void) {
     test_import_damaged_records();
     test_import_name_collision();
     test_import_busy();
+    test_import_flush_failure();
+    test_import_removes_leftovers();
     test_lock_file_deleted_while_held();
 #if !defined(_WIN32) && !defined(_WIN64)
     test_lock_waiter_after_name_changes();

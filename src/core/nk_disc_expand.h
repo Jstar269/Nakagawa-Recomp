@@ -156,10 +156,10 @@ const char *nk_disc_format_extension(NkDiscFormat format);
 bool nk_disc_expanded_size(const char *source, NkDiscFormat *out_format,
                            uint64_t *out_expanded_bytes, NkDiscExpandStatus *status);
 
-/* Expand source into dest_iso: written to dest_iso + ".part", its size checked
-   (and, for a CHD whose header records one, the SHA-1 of its data), then
-   renamed into place. A failure or a cancel removes the partial file and
-   leaves any existing dest_iso untouched. */
+/* Expand source into dest_iso: written to dest_iso + ".part" and put on the
+   disk (nk_platform_sync_file), its size checked (and, for a CHD whose header
+   records one, the SHA-1 of its data), then renamed into place. A failure or a
+   cancel removes the partial file and leaves any existing dest_iso untouched. */
 bool nk_disc_expand_file(const char *source, const char *dest_iso,
                          const NkDiscExpandCallbacks *callbacks,
                          uint64_t *out_expanded_bytes, NkDiscExpandStatus *status);
@@ -249,7 +249,11 @@ bool nk_disc_import_probe(const char *source, const char *data_root, NkDiscImpor
    or bytes change during the import, is refused as NK_DISC_READ_FAILED, and
    nothing of it is kept. An import that fails also removes the <identity>.lock
    file it made (while it still holds it) and the discs folders it made, each
-   only when empty. */
+   only when empty. The image and its name are on the disk before its records
+   are written, so a power cut never leaves a record beside an image that is
+   not whole. Every import also removes the staging images (<identity>.iso and
+   <identity>.iso.part) that a stopped import left in discs/expanded, unless
+   another import holds their lock. */
 bool nk_disc_import(const char *source, const char *data_root,
                     const NkDiscExpandCallbacks *callbacks, NkDiscImport *out,
                     NkDiscExpandStatus *status);
