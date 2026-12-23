@@ -191,6 +191,9 @@ controller's **Back** button (**Create** on a PlayStation-style pad) is PSP Sele
 Choose **Resume** to continue. Use the game's own save feature before choosing **Quit to library**.
 If a confirmation opens, choose **Quit to library** again. If the card says **The game is saving** instead, it has
 no quit button: choose **Resume**, let the save finish, then quit from the pause menu again.
+If the sound, the picture or the controls go wrong, pause and choose **Mark a problem here**, then what went wrong.
+It marks the moment in the game's log and sends nothing. Later, **Settings > Problem report** in the library makes a
+report that lists your marks first.
 If you close the player's own window while a game runs, a box asks **Quit Nakagawa?**. **Cancel** keeps the
 game running; **Quit** closes it, and anything since the game's last save is lost. If that box cannot open, the
 player shows a notice instead, and the next close quits.

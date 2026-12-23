@@ -1210,8 +1210,9 @@ Drawn by the runtime over the frozen game frame under the `scrim` while the game
 
 - Menu (480 px card): `GAME PAUSED` eyebrow in `muted`, the game's name in `TITLE` (two lines at most, else
   "Paused"), the disc ID in `DATA` `muted`, then a full-width column of buttons: RESUME (primary, 52 px, the
-  default focus), SETTINGS, CONTROLS, QUIT TO LIBRARY. In developer mode (the library's setting, passed to the
-  runtime as `SR_DEVELOPER_MODE`) VRAM VIEWER and PROFILE come between CONTROLS and QUIT TO LIBRARY. Prompts: MOVE,
+  default focus), SETTINGS, CONTROLS, MARK A PROBLEM HERE, QUIT TO LIBRARY. The mark entry is there only where a
+  problem report can list the mark: not in a one-game Lite build or on Android. In developer mode (the library's
+  setting, passed to the runtime as `SR_DEVELOPER_MODE`) VRAM VIEWER and PROFILE come before QUIT TO LIBRARY. Prompts: MOVE,
   SELECT, RESUME.
 - Settings (640 px, or 880 px with shorter rows when the window is under 720 px high): Settings rows as in C6, in
   this order. Fullscreen is a toggle, shown only when the game window can change mode. Game scaling is a segmented
@@ -1235,6 +1236,10 @@ Drawn by the runtime over the frozen game frame under the `scrim` while the game
 - Profile (developer mode, 760 px): the same eyebrow, "Profile", the host's formatted performance counters as label
   and value rows ("No data yet." before the first), and one bar per second for cpu, ge wait, present
   and idle. BACK.
+- Mark a problem (560 px, #3404): `GAME PAUSED · MARK A PROBLEM` eyebrow, "What went wrong?", that nothing is sent,
+  then SOUND, PICTURE, CONTROLS and SOMETHING ELSE two to a row, and BACK. A choice writes one mark to the run log;
+  the page then says `● MARKED · GAME PAUSED` in `ready` and where the report is, or `▲ NOT MARKED · GAME PAUSED` in
+  `warning` when the log could not be written, with RESUME (primary) and BACK.
 - Quit to library (560 px): `▲ QUIT TO LIBRARY` in `warning`, "Quit" and the game's name, "Anything the game has not saved is
   lost.", then KEEP PLAYING (primary, the default) and QUIT TO LIBRARY (danger, never the default). While a save is
   in progress the dialog says so ("The game is saving") and offers RESUME and BACK only.

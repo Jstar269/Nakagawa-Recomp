@@ -2642,7 +2642,7 @@ title or launcher label. `--preview` lists the entries without writing a ZIP; `-
 
 | File in the ZIP | What it is |
 | --- | --- |
-| `about.txt` | Nakagawa version and source commit, tools version, OS, CPU, GPU and driver, RAM, title id and region, package state, and every file here with its size |
+| `about.txt` | The problems marked in the game with the pause menu's **Mark a problem here** (time, frame, play mode and what went wrong, from the runtime logs below, read whole), Nakagawa version and source commit, tools version, OS, CPU, GPU and driver, RAM, title id and region, package state, and every file here with its size |
 | `logs/game-<DISC_ID>-last.txt` and `-prev.txt` | The title's last two runtime logs (without `--title`, the two newest of any title). A run started from the command line with `--launch-title` or `--launch-index`, or with `--launch-now --headless-launch`, keeps its log there too once it ends or is stopped (a windowed `--launch-now` opens the launcher and is kept as a run started there). When that log cannot be written, the player prints a warning naming the run's `cache/player-boot-*.events` file, which still holds the output. On Windows a start with no console prints to `logs/player-output.txt`, so when the logs folder itself is unusable the warning is lost; only a windowed `--launch-title` start, such as a Steam shortcut, also shows it in a box ([#4201](https://github.com/Jstar269/nakagawa-recomp/issues/4201)) |
 | `logs/developer-log.txt`, `logs/player-output.txt` | The launcher's logs |
 | `settings/*.json` | The `.json` files directly in the player's settings folder; a value under a key named like a token, secret or password is replaced |

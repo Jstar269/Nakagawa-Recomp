@@ -80,6 +80,7 @@ bool nk_overlay_system_choice(const char *choice, bool system);
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #define PSP_W NK_PSP_DISPLAY_WIDTH
 #define PSP_H NK_PSP_DISPLAY_HEIGHT
@@ -449,6 +450,38 @@ static int pause_display_act(NkOverlayAction action, int (*set_fullscreen)(int o
     default:
         return 0;
     }
+}
+
+/* "Mark a problem here" on the pause menu (#3404): one line in the run log, which the local problem
+ * report lists first (tools/nk_core/report_bundle.py reads this format), and one event in the flight
+ * recorder when it records the present class. utc is the PC's clock, run_ms the host time since the
+ * run started and vblank the guest frame shown. The line holds nothing else, and nothing is sent.
+ * Returns 0 when the line could not be written: the page then says so. */
+#define PAUSE_MARK_FORMAT \
+    "SR_MARK: problem=%s utc=%04d-%02d-%02dT%02d:%02d:%02dZ run_ms=%llu vblank=%u mode=%s\n"
+
+static int pause_mark_write(FILE *log, int kind, uint32_t vblank) {
+    static const struct { const char *word; uint32_t event; } kinds[NK_OVERLAY_MARK_COUNT] = {
+        { "audio", SR_FLIGHT_MARK_AUDIO }, { "video", SR_FLIGHT_MARK_VIDEO },
+        { "input", SR_FLIGHT_MARK_INPUT }, { "other", SR_FLIGHT_MARK_OTHER }
+    };
+    static const char *const modes[] = { "authentic", "enhanced", "ace" };
+    const uint32_t mode = !g_ace_on ? 0u : ace_effective()->tier == ACE_TIER_ACE ? 2u : 1u;
+    const uint64_t run_ms = SDL_GetTicksNS() / 1000000u;
+    const time_t now = time(NULL);
+    struct tm utc;
+    if (kind < 0 || kind >= NK_OVERLAY_MARK_COUNT) kind = NK_OVERLAY_MARK_OTHER;
+#ifdef _WIN32
+    if (gmtime_s(&utc, &now) != 0) return 0;
+#else
+    if (!gmtime_r(&now, &utc)) return 0;
+#endif
+    if (fprintf(log, PAUSE_MARK_FORMAT, kinds[kind].word, utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
+                utc.tm_hour, utc.tm_min, utc.tm_sec, (unsigned long long)run_ms, (unsigned)vblank,
+                modes[mode]) <= 0 || fflush(log) != 0) return 0;
+    SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_PRESENT, SR_FLIGHT_KIND_PROBLEM_MARK, kinds[kind].event,
+                           vblank, (uint32_t)run_ms, mode);
+    return 1;
 }
 #endif
 
@@ -3665,6 +3698,17 @@ static void gui_texdump_at_start(void) {
     if (v && strcmp(v, "1") == 0) gui_pause_texdump(1);
 }
 
+/* The last "Mark a problem here" reached the log (the page says which it was). */
+static int s_pause_mark_written;
+
+/* A mark is for the launcher's problem report, which a one-game Lite build does not have and the
+ * Android app cannot make: the menu offers no mark there. */
+#if defined(SR_LITE_PROFILE) || defined(__ANDROID__)
+#define PAUSE_CAN_MARK false
+#else
+#define PAUSE_CAN_MARK true
+#endif
+
 /* Carries out what the person chose on a page. */
 static void gui_pause_act(NkOverlayAction action) {
     switch (action.kind) {
@@ -3706,6 +3750,10 @@ static void gui_pause_act(NkOverlayAction action) {
         break;
     case NK_OVERLAY_ACT_SET_TEXDUMP:
         gui_pause_texdump(action.value != 0);
+        s_pause_dirty = 1;
+        break;
+    case NK_OVERLAY_ACT_MARK_PROBLEM:
+        s_pause_mark_written = pause_mark_write(stderr, action.value, sr_display_vcount());
         s_pause_dirty = 1;
         break;
     default:
@@ -3773,6 +3821,8 @@ static int gui_pause_compose(int w, int h, int rgba) {
         model.texdump = gegpu_texdump_row();
         model.texdump_note = s_pause_texdump_note;
         gegpu_texdump_status(&model.texdump_saved, &model.texdump_changing, &model.texdump_stopped);
+        model.can_mark = PAUSE_CAN_MARK;
+        model.mark_written = s_pause_mark_written != 0;
         model.saving = sr_savedata_pause_busy() != 0;
         model.controls = s_pause_controls.rows;
         model.control_count = s_pause_controls.count;
@@ -4360,6 +4410,85 @@ static void selftest_pause_display_rows(void) {
     assert(!pause_display_act(act, selftest_set_fullscreen));
     assert(s_selftest_fullscreen_calls == 2);
     assert(present_cap() == PRESENT_CAP_SCANOUT);
+}
+
+/* "Mark a problem here" (#3404): one choice is one log line with the time, the frame, the play mode
+ * and what went wrong, and one recorder event when the recorder takes the present class. */
+#if defined(SR_FLIGHT_RECORDER_LINKED) && !defined(SR_FLIGHT_RECORDER_STANDALONE)
+#define SELFTEST_MARK_EVENTS 1
+static int s_selftest_mark_class;
+static int s_selftest_mark_events;
+static uint32_t s_selftest_mark_args[4];
+int sr_flight_class_enabled(uint32_t event_class) {
+    return s_selftest_mark_class && event_class == SR_FLIGHT_CLASS_PRESENT;
+}
+void sr_flight_record(uint32_t event_class, uint32_t kind, uint32_t arg0, uint32_t arg1,
+                      uint32_t arg2, uint32_t arg3) {
+    assert(event_class == SR_FLIGHT_CLASS_PRESENT && kind == SR_FLIGHT_KIND_PROBLEM_MARK);
+    s_selftest_mark_events++;
+    s_selftest_mark_args[0] = arg0;
+    s_selftest_mark_args[1] = arg1;
+    s_selftest_mark_args[2] = arg2;
+    s_selftest_mark_args[3] = arg3;
+}
+#endif
+
+#define SELFTEST_ACE_REST \
+    "af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=off"
+
+static void selftest_pause_mark(const char *argv0) {
+    static const struct { int kind; const char *word; const char *ace; const char *mode; } cases[] = {
+        { NK_OVERLAY_MARK_SOUND, "audio", NULL, "authentic" },
+        { NK_OVERLAY_MARK_PICTURE, "video", "v1;" SELFTEST_ACE_REST, "enhanced" },
+        { NK_OVERLAY_MARK_CONTROLS, "input", "v1;tier=ace;" SELFTEST_ACE_REST, "ace" },
+        { NK_OVERLAY_MARK_OTHER, "other", NULL, "authentic" },
+        { NK_OVERLAY_MARK_COUNT, "other", NULL, "authentic" },
+        { -1, "other", NULL, "authentic" },
+    };
+    char path[1024];
+    FILE *log;
+    assert((size_t)snprintf(path, sizeof(path), "%s.mark.log", argv0) < sizeof(path));
+    for (size_t i = 0; i < 2u * sizeof(cases) / sizeof(cases[0]); i++) {
+        const size_t c = i / 2u;
+        const uint32_t frame = 1234u + (uint32_t)i;
+        const uint64_t before = SDL_GetTicksNS() / 1000000u;
+        char line[256], rest[256], word[16], mode[16];
+        int year, month, day, hour, minute, second, end = 0;
+        unsigned long long run_ms;
+        unsigned vblank;
+        g_ace_on = 0;
+        if (cases[c].ace) assert(ace_init_spec(cases[c].ace, NULL));
+#ifdef SELFTEST_MARK_EVENTS
+        s_selftest_mark_class = (int)(i % 2u);
+        s_selftest_mark_events = 0;
+#endif
+        log = fopen(path, "w");
+        assert(log && pause_mark_write(log, cases[c].kind, frame));
+        fclose(log);
+        g_ace_on = 0;
+        log = fopen(path, "r");
+        assert(log && fgets(line, sizeof(line), log) && !fgets(rest, sizeof(rest), log));
+        /* A log that takes no more writes is said, never taken for a mark. */
+        assert(!pause_mark_write(log, cases[c].kind, frame));
+        fclose(log);
+        assert(sscanf(line, "SR_MARK: problem=%15s utc=%4d-%2d-%2dT%2d:%2d:%2dZ run_ms=%llu vblank=%u "
+                            "mode=%15s%n", word, &year, &month, &day, &hour, &minute, &second, &run_ms,
+                      &vblank, mode, &end) == 10);
+        assert(strcmp(line + end, "\n") == 0);
+        assert(strcmp(word, cases[c].word) == 0 && strcmp(mode, cases[c].mode) == 0);
+        assert(vblank == frame && run_ms >= before && run_ms <= SDL_GetTicksNS() / 1000000u);
+        assert(year >= 2026 && month >= 1 && month <= 12 && day >= 1 && day <= 31 && hour <= 23 &&
+               minute <= 59 && second <= 60);
+#ifdef SELFTEST_MARK_EVENTS
+        assert(s_selftest_mark_events == (int)(i % 2u));
+        if (s_selftest_mark_events) {
+            assert(s_selftest_mark_args[0] == (c < 4u ? (uint32_t)c + 1u : SR_FLIGHT_MARK_OTHER));
+            assert(s_selftest_mark_args[1] == frame && s_selftest_mark_args[2] == (uint32_t)run_ms);
+            assert(s_selftest_mark_args[3] == (cases[c].ace ? (uint32_t)c : 0u));
+        }
+#endif
+    }
+    (void)remove(path);
 }
 
 #ifdef SR_SDL3VK
@@ -6991,6 +7120,7 @@ int main(int argc, char **argv) {
 
     selftest_pacing_changes_while_running();
     selftest_pause_display_rows();
+    selftest_pause_mark(argv[0]);
 #ifdef SR_SDL3VK
     selftest_pause_notice_layout_and_paint(argv[0]);
 #endif

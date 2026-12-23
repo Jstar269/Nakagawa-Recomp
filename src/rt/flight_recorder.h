@@ -155,7 +155,21 @@ enum {
      * (bits 0-7) and SR_FLIGHT_WATCH_KNOWN (bit 8: every watched byte it covers had a known
      * earlier value, so this is a change rather than the first write the recorder saw), and
      * arg3 is the stored value. A store that rewrites the same bytes records nothing. */
-    SR_FLIGHT_KIND_WATCH_CHANGE = 31u
+    SR_FLIGHT_KIND_WATCH_CHANGE = 31u,
+    /* "Mark a problem here" on the pause menu (gui.c pause_mark_write, #3404), recorded in the
+     * present class: the person says the frame shown, or the sound with it, is wrong. arg0 is what
+     * went wrong (SR_FLIGHT_MARK_*), arg1 the VBLANK count, arg2 the host milliseconds since the
+     * run started (its low 32 bits) and arg3 the play mode (0 Authentic, 1 Enhanced, 2 Ace). The
+     * game is paused, so the event changes nothing the guest sees. */
+    SR_FLIGHT_KIND_PROBLEM_MARK = 32u,
+    SR_FLIGHT_KIND_LAST = SR_FLIGHT_KIND_PROBLEM_MARK
+};
+
+enum {
+    SR_FLIGHT_MARK_AUDIO = 1u,
+    SR_FLIGHT_MARK_VIDEO = 2u,
+    SR_FLIGHT_MARK_INPUT = 3u,
+    SR_FLIGHT_MARK_OTHER = 4u
 };
 
 enum { SR_FLIGHT_WATCH_KNOWN = 1u << 8 };

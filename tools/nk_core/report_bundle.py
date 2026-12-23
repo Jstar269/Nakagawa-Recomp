@@ -5,7 +5,8 @@
 
 A user who hits a problem gets one ZIP they can attach to an issue themselves. The bundle holds
 the player's own logs and settings, a summary of the flight recorder and the ``nk_doctor``
-results, and ``about.txt`` with the versions and the machine. It is built from an **allow-list**:
+results, and ``about.txt`` with the moments the player marked in the game (#3404), the versions and
+the machine. It is built from an **allow-list**:
 only files this module names are ever opened, so nothing is "everything but a few exclusions".
 Each file is then checked against the exclusion rules (game files, decrypted modules, saves, frame
 or memory dumps, traces, keys and console-bound values) and must be plain text, and every line is
@@ -50,6 +51,9 @@ _LOG_TAIL_MARGIN = 64 * 1024
 MAX_SMALL_BYTES = 1024 * 1024
 #: How many of a title's runtime logs the bundle keeps (the last run and the one before).
 RUNTIME_LOG_COUNT = 2
+
+#: The problem marks (#3404) ``about.txt`` lists for one log; the rest are counted.
+MAX_MARKS_LISTED = 20
 
 #: Folder names whose contents are never taken, at any depth.
 EXCLUDED_DIR_NAMES = frozenset({
@@ -451,6 +455,37 @@ def runtime_logs(logs_dir: Path, title_id: str) -> list[Path]:
     return _newest(found)[:RUNTIME_LOG_COUNT]
 
 
+#: The line "Mark a problem here" on the pause menu writes (PAUSE_MARK_FORMAT in src/rt/gui.c).
+_MARK = re.compile(
+    r"SR_MARK: problem=(?P<kind>audio|video|input|other) "
+    r"utc=(?P<date>\d{4}-\d{2}-\d{2})T(?P<time>\d{2}:\d{2}:\d{2})Z "
+    r"run_ms=(?P<ms>\d{1,20}) vblank=(?P<vblank>\d{1,10}) mode=(?P<mode>authentic|enhanced|ace)")
+#: What went wrong, in the words of the mark page's buttons.
+_MARK_WORDS = {"audio": "Sound", "video": "Picture", "input": "Controls", "other": "Something else"}
+
+
+def problem_marks(path: Path) -> list[str]:
+    """The moments the player marked in a runtime log, oldest first, one line each. The whole log is
+    read, a piece of a line at a time: a mark from early in a long run stays listed although the
+    bundle keeps only the log's tail. Only the fields the game writes are used, never other text."""
+    marks: list[str] = []
+    try:
+        with path.open("rb") as stream:
+            encoding = "utf-16" if stream.read(2) in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+        with path.open("r", encoding=encoding, errors="replace") as log:
+            for line in iter(lambda: log.readline(4096), ""):
+                found = _MARK.fullmatch(line.rstrip("\r\n")) if line.startswith("SR_MARK: ") else None
+                if found is None:
+                    continue
+                seconds = int(found["ms"]) // 1000
+                marks.append(f"{found['date']} {found['time']}Z  {_MARK_WORDS[found['kind']]}  "
+                             f"{seconds // 3600}:{seconds // 60 % 60:02d}:{seconds % 60:02d} into the run, "
+                             f"VBLANK {int(found['vblank'])}, {found['mode'].capitalize()}")
+    except OSError:
+        return marks
+    return marks
+
+
 def settings_files(config_dir: Path) -> list[Path]:
     """The settings files: the ``.json`` files directly in the config folder."""
     if not config_dir.is_dir():
@@ -596,8 +631,9 @@ def _tools_version(project_root: Path) -> str:
 def build_about(inputs: ReportInputs, entries: Sequence[BundleEntry], project_root: Path,
                 now: _dt.datetime, gpu: Callable[[], list[str]] = _gpu_lines,
                 memory: Callable[[], int | None] = _memory_bytes,
-                redact: Callable[[str], str] = lambda text: text) -> str:
-    """``about.txt``: versions, machine, title, package state and the file list with times.
+                redact: Callable[[str], str] = lambda text: text,
+                marks: Sequence[tuple[str, Sequence[str]]] = ()) -> str:
+    """``about.txt``: the problem marks of each log that has some, then versions, machine, title, package state and the file list with times.
     ``redact`` is applied to each value the file quotes, never to its own words, so they stay
     whatever the account or machine is called (#4648)."""
     version, commit = _project_identity(project_root, inputs.build_commit)
@@ -608,6 +644,17 @@ def build_about(inputs: ReportInputs, entries: Sequence[BundleEntry], project_ro
         "Redacted: your home folder is shown as ~, your account name as <user> and this PC's",
         "name as <host>. Game files, saves, dumps, traces and keys are never included.",
         "",
+    ]
+    if marks:
+        lines.append("Problems marked in the game:")
+        for name, moments in marks:
+            left = len(moments) - MAX_MARKS_LISTED
+            lines.append(f"  {redact(name)}")
+            if left > 0:
+                lines.append(f"    {left} earlier not listed")
+            lines += [f"    {moment}" for moment in moments[-MAX_MARKS_LISTED:]]
+        lines.append("")
+    lines += [
         f"Report format: {SCHEMA_VERSION}",
         f"Nakagawa version: {redact(version)}",
         f"Source commit: {redact(commit)}",
@@ -711,9 +758,13 @@ def build_plan(inputs: ReportInputs, identity: Identity, project_root: Path,
             plan.entries.append(entry)
 
     logs = inputs.logs_dir
+    marks: list[tuple[str, list[str]]] = []
     if logs.is_dir():
         for path in runtime_logs(logs, inputs.title_id):
+            taken = len(plan.entries)
             take(path, f"logs/{path.name}", MAX_LOG_BYTES)
+            if len(plan.entries) > taken and (moments := problem_marks(path)):
+                marks.append((f"logs/{path.name}", moments))
         for name in ("player-output.txt", "developer-log.txt"):
             if (logs / name).is_file():
                 take(logs / name, f"logs/{name}", MAX_LOG_BYTES)
@@ -754,7 +805,7 @@ def build_plan(inputs: ReportInputs, identity: Identity, project_root: Path,
     doctor_text = redact_text(doctor(project_root), identity)
     plan.entries.append(BundleEntry("nk_doctor.txt", (doctor_text.rstrip() + "\n").encode("utf-8")))
     about = build_about(inputs, plan.entries, project_root, now, gpu, memory,
-                        lambda text: redact_text(text, identity))
+                        lambda text: redact_text(text, identity), marks)
     plan.entries.insert(0, BundleEntry("about.txt", about.encode("utf-8")))
     return plan
 

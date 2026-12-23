@@ -521,6 +521,58 @@ class BundleTests(unittest.TestCase):
                 self.assertRegex(about, r"developer-log.txt .*last written 2026-11-02 12:29:14Z")
                 self.assertEqual(about.count("older than the package"), 2 if age < 10 else 1)
 
+    @staticmethod
+    def mark_line(problem: str, seconds: int, mode: str = "authentic") -> str:
+        """The line gui.c writes, from its own format, so the two sides cannot drift apart."""
+        source = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        found = re.search(r'#define PAUSE_MARK_FORMAT [^"]*"([^"]+)"', source)
+        assert found is not None, "gui.c's PAUSE_MARK_FORMAT was not found"
+        return str(found.group(1).removesuffix(chr(92) + "n").replace("%llu", "%u")
+                   % (problem, 2026, 11, 2, 12, 5, 9, seconds * 1000 + 7, seconds * 60, mode))
+
+    def test_about_lists_the_marked_problems_first(self) -> None:
+        """#3404: a moment the player marked from the pause menu leads the report, although the log
+        that holds it is too long to be kept whole."""
+        def about() -> str:
+            with self.written(build(self.fx.inputs())) as archive:
+                self.assertEqual(archive.namelist()[0], "about.txt")
+                return archive.read("about.txt").decode()
+
+        self.assertNotIn("marked", about())
+        last = self.fx.logs / "game-TEST00001-last.txt"
+        first = self.mark_line("audio", 20)
+        last.write_text("\n".join([
+            "boot", first, *["frame"] * (rb.MAX_LOG_BYTES // 6 + 40_000),
+            self.mark_line("video", 3723, "enhanced"), f"guest says {first}",
+            first.replace("audio", f"audio {USER}"), first + " tail", ""]), encoding="utf-8")
+        (self.fx.logs / "game-TEST00001-prev.txt").write_bytes(
+            (self.mark_line("input", 61, "ace") + "\r\n" + self.mark_line("other", 62) + "\r\n").encode("utf-16"))
+        (self.fx.logs / "game-TEST00002-last.txt").write_text(first + "\n", encoding="utf-8")
+        with self.written(build(self.fx.inputs())) as archive:
+            text = archive.read("about.txt").decode()
+            self.assertNotIn(first.encode(), archive.read("logs/game-TEST00001-last.txt").splitlines(),
+                             "the log's tail no longer holds the first mark")
+        section = text[text.index("Problems marked in the game:"):text.index("Report format:")]
+        self.assertEqual(section.splitlines(), [
+            "Problems marked in the game:",
+            "  logs/game-TEST00001-last.txt",
+            "    2026-11-02 12:05:09Z  Sound  0:00:20 into the run, VBLANK 1200, Authentic",
+            "    2026-11-02 12:05:09Z  Picture  1:02:03 into the run, VBLANK 223380, Enhanced",
+            "  logs/game-TEST00001-prev.txt",
+            "    2026-11-02 12:05:09Z  Controls  0:01:01 into the run, VBLANK 3660, Ace",
+            "    2026-11-02 12:05:09Z  Something else  0:01:02 into the run, VBLANK 3720, Authentic",
+            "",
+        ])
+
+    def test_about_counts_the_marks_past_its_list(self) -> None:
+        (self.fx.logs / "game-TEST00001-last.txt").write_text(
+            "".join(self.mark_line("audio", n) + "\n" for n in range(rb.MAX_MARKS_LISTED + 3)), encoding="utf-8")
+        with self.written(build(self.fx.inputs())) as archive:
+            text = archive.read("about.txt").decode()
+        self.assertEqual(text.count("into the run"), rb.MAX_MARKS_LISTED)
+        self.assertIn("    3 earlier not listed\n", text)
+        self.assertIn(f"0:00:{rb.MAX_MARKS_LISTED + 2} into the run", text, "the newest marks are the ones listed")
+
     def test_about_does_not_infer_age_from_a_directory_or_another_title(self) -> None:
         self.fx.package.unlink()
         for suffix in ("0", "-backup", "0-enhanced-fast", "-enhanced-", "-enhanced-.bad",

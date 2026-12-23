@@ -893,6 +893,15 @@ int main(int argc, char **argv) {
         pick(2u);
         sr_flight_fatal(SR_FLIGHT_KIND_FATAL_RAW_SYSCALL, 0x08800200u, 0x0cu, 0u);
         pick(3u);
+    } else if (strcmp(scenario, "problem-mark") == 0) {
+        pick(1u);
+        sr_flight_record(SR_FLIGHT_CLASS_PRESENT, SR_FLIGHT_KIND_PROBLEM_MARK, SR_FLIGHT_MARK_VIDEO,
+                         1234u, 20500u, 1u);
+        SrFlightMark newest;
+        if (sr_flight_class_enabled(SR_FLIGHT_CLASS_PRESENT) &&
+            (!sr_flight_mark(&newest) || newest.kind != SR_FLIGHT_KIND_PROBLEM_MARK ||
+             newest.occurrence != 1u)) return 3;
+        pick(2u);
     } else if (strcmp(scenario, "refusal") == 0) {
         pick(1u);
         sr_flight_unsupported(0x1579a159u, 0x80110001u, 0u, 0x08900100u);
@@ -990,6 +999,21 @@ class RecorderTriggerModeTests(unittest.TestCase):
         bundle, _, _ = self._run("ge-draw", "ge,present;16", "ge-draw:2")
         self._assert_trigger(bundle, kind=25, arg0=2, sequence=3, recorded=3)
         self.assertEqual(bundle["events"][-1]["arg3"], 4)
+
+    def test_a_problem_mark_is_a_present_event_a_checkpoint_can_stop_at(self):
+        """#3404: the pause menu's mark is recorded with the present class, and a run can keep the
+        events around it."""
+        bundle, _, _ = self._run("problem-mark", "sched,present;16")
+        flight_diff.validate_bundle(bundle)
+        mark = bundle["events"][1]
+        self.assertEqual((mark["class"], mark["kind"]), ("present", 32))
+        self.assertEqual([mark[f"arg{i}"] for i in range(4)], [2, 1234, 20500, 1])
+        bundle, _, _ = self._run("problem-mark", "sched,present;16", "checkpoint:32:1:1",
+                                 tag="problem-mark-checkpoint")
+        self._assert_trigger(bundle, kind=32, arg0=1, sequence=2, recorded=3)
+        bundle, _, _ = self._run("problem-mark", "sched;16", tag="problem-mark-off")
+        self.assertEqual([event["kind"] for event in bundle["events"]], [3, 3],
+                         "a recorder without the present class takes no mark")
 
     def test_watch_class_records_value_changes_only(self):
         bundle, _, stderr = self._run("watch", "watch;16", watch="0x08a00000:8")

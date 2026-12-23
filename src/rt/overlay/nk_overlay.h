@@ -37,6 +37,7 @@ typedef enum {
     NK_OVERLAY_SCREEN_PAD_LOST,
     NK_OVERLAY_SCREEN_VRAM,      /* developer mode only (#314) */
     NK_OVERLAY_SCREEN_PROFILE,   /* developer mode only (#314) */
+    NK_OVERLAY_SCREEN_MARK,      /* mark a problem for the local problem report (#3404) */
     NK_OVERLAY_SCREEN_COUNT
 } NkOverlayScreen;
 
@@ -50,7 +51,8 @@ typedef enum {
     NK_OVERLAY_ACT_SET_FULLSCREEN, /* value: 1 makes the game window fullscreen, 0 windowed */
     NK_OVERLAY_ACT_SET_PACING,   /* value: the new frame pacing (NK_OVERLAY_PACING_*) */
     NK_OVERLAY_ACT_VRAM_VIEW,    /* the VRAM viewer's window moved: decode it again */
-    NK_OVERLAY_ACT_SET_TEXDUMP   /* value: 1 starts the texture dump, 0 stops it */
+    NK_OVERLAY_ACT_SET_TEXDUMP,  /* value: 1 starts the texture dump, 0 stops it */
+    NK_OVERLAY_ACT_MARK_PROBLEM  /* value: what went wrong (NK_OVERLAY_MARK_*) */
 } NkOverlayActionKind;
 
 typedef struct {
@@ -72,6 +74,15 @@ enum {
     NK_OVERLAY_SCALING_INTEGER = 1,
     NK_OVERLAY_SCALING_SMOOTH = 2,
     NK_OVERLAY_SCALING_COUNT
+};
+
+/* What a problem mark is about, in the order of the mark page's buttons. */
+enum {
+    NK_OVERLAY_MARK_SOUND = 0,
+    NK_OVERLAY_MARK_PICTURE,
+    NK_OVERLAY_MARK_CONTROLS,
+    NK_OVERLAY_MARK_OTHER,
+    NK_OVERLAY_MARK_COUNT
 };
 
 /* One row of the controls page: the PSP control and what drives it. NULL or ""
@@ -247,6 +258,10 @@ typedef struct {
     unsigned long long texdump_saved;
     unsigned long long texdump_changing;
     const char *texdump_stopped;
+    /* "Mark a problem here" (#3404): the menu has the entry only where a problem report can list
+       the mark. After an NK_OVERLAY_ACT_MARK_PROBLEM, whether the host wrote that mark. */
+    bool can_mark;
+    bool mark_written;
 } NkOverlayModel;
 
 /* Which page is up and where focus returns. Zero-initialised is closed. */
@@ -255,6 +270,7 @@ typedef struct {
     NkOverlayScreen screen;
     NkUiId restore_focus;         /* focused on the next frame, then cleared */
     NkOverlayVramView vram;       /* the VRAM viewer's window */
+    bool marked;                  /* the mark page asked for a mark and now says how it went */
 } NkOverlayState;
 
 /* Opens on the menu, or on the controller dialog for NK_OVERLAY_OPEN_PAD_LOST. */
@@ -277,6 +293,7 @@ const char *nk_overlay_scaling_label(int scaling);
 #define NK_OVERLAY_ID_QUIT NK_OVERLAY_ID(0x000104u)
 #define NK_OVERLAY_ID_VRAM NK_OVERLAY_ID(0x000105u)          /* developer mode only */
 #define NK_OVERLAY_ID_PROFILE NK_OVERLAY_ID(0x000106u)       /* developer mode only */
+#define NK_OVERLAY_ID_MARK NK_OVERLAY_ID(0x000107u)          /* where a mark can be reported */
 #define NK_OVERLAY_ID_SCALING NK_OVERLAY_ID(0x000201u)      /* + 1 + NK_OVERLAY_SCALING_* per option */
 #define NK_OVERLAY_ID_SCALING_SPAN 0x8u
 #define NK_OVERLAY_ID_HUD NK_OVERLAY_ID(0x000210u)
@@ -298,6 +315,10 @@ const char *nk_overlay_scaling_label(int scaling);
 #define NK_OVERLAY_ID_VRAM_CAPTURE NK_OVERLAY_ID(0x000605u)  /* only when captures exist */
 #define NK_OVERLAY_ID_VRAM_BACK NK_OVERLAY_ID(0x000610u)
 #define NK_OVERLAY_ID_PROFILE_BACK NK_OVERLAY_ID(0x000701u)
+#define NK_OVERLAY_ID_MARK_KIND NK_OVERLAY_ID(0x000801u)     /* + NK_OVERLAY_MARK_* */
+#define NK_OVERLAY_ID_MARK_KIND_SPAN 0x8u
+#define NK_OVERLAY_ID_MARK_RESUME NK_OVERLAY_ID(0x000810u)
+#define NK_OVERLAY_ID_MARK_BACK NK_OVERLAY_ID(0x000811u)
 
 /* ---- Between the overlay's own files (nk_overlay.c and the overlay_*.c pages) ---- */
 
@@ -346,6 +367,7 @@ NkOverlayAction nk_overlay_page_settings(NkUi *ui, NkOverlayState *state,
 NkOverlayAction nk_overlay_page_quit(NkUi *ui, NkOverlayState *state, const NkOverlayModel *model);
 NkOverlayAction nk_overlay_page_pad_lost(NkUi *ui, NkOverlayState *state,
                                          const NkOverlayModel *model);
+NkOverlayAction nk_overlay_page_mark(NkUi *ui, NkOverlayState *state, const NkOverlayModel *model);
 NkOverlayAction nk_overlay_page_vram(NkUi *ui, NkOverlayState *state, const NkOverlayModel *model);
 NkOverlayAction nk_overlay_page_profile(NkUi *ui, NkOverlayState *state,
                                         const NkOverlayModel *model);

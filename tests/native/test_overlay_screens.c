@@ -719,6 +719,63 @@ static void test_quit(void) {
     nk_ui_destroy(ui);
 }
 
+/* #3404: "Mark a problem here" asks what went wrong and hands the host one mark of that kind.
+   The page says "marked" only once the host wrote it. */
+static void test_mark_a_problem(void) {
+    for (int kind = 0; kind < NK_OVERLAY_MARK_COUNT; ++kind) {
+        for (int written = 0; written < 2; ++written) {
+            NkUi *ui = overlay_ui(1280, 800, 1.0f);
+            NkOverlayModel model = base_model(1280.0f, 800.0f);
+            NkOverlayState state;
+            NkOverlayAction action;
+            int marks = 0;
+            if (ui == NULL) return;
+            nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
+            CHECK(!frame_has(ui, &state, &model, NK_OVERLAY_ID_MARK),
+                  "no report can list a mark: the menu has no entry for one");
+            model.can_mark = true;
+            nk_ui_focus(ui, NK_OVERLAY_ID_MARK);
+            (void)settle(ui, &state, &model);
+            CHECK(frame_has_text(ui, &state, &model, "MARK A PROBLEM HERE"), "the menu offers a mark");
+            action = frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
+            CHECK(action.kind == NK_OVERLAY_ACT_NONE && state.screen == NK_OVERLAY_SCREEN_MARK,
+                  "the entry asks what went wrong first");
+            (void)settle(ui, &state, &model);
+            CHECK(nk_ui_focused(ui) == NK_OVERLAY_ID_MARK_KIND, "the page starts on its first choice");
+            if (kind & 1) (void)frame_with(ui, &state, &model, NK_UI_EV_NAV, NK_UI_DIR_RIGHT);
+            if (kind & 2) (void)frame_with(ui, &state, &model, NK_UI_EV_NAV, NK_UI_DIR_DOWN);
+            CHECK(nk_ui_focused(ui) == NK_OVERLAY_ID_MARK_KIND + (NkUiId)kind,
+                  "the directions reach every choice");
+            action = frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
+            CHECK(action.kind == NK_OVERLAY_ACT_MARK_PROBLEM && action.value == kind,
+                  "a choice asks the host for a mark of its kind");
+            model.mark_written = written != 0;
+            for (int i = 0; i < 4; ++i) {
+                if (frame_with(ui, &state, &model, -1, NK_UI_DIR_NONE).kind == NK_OVERLAY_ACT_MARK_PROBLEM)
+                    ++marks;
+            }
+            CHECK(marks == 0, "one choice is one mark");
+            CHECK(frame_has_text(ui, &state, &model, "This moment is marked") == (written != 0) &&
+                      frame_has_text(ui, &state, &model, "This moment isn't marked") == (written == 0),
+                  "the page says what the host did");
+            CHECK(nk_ui_focused(ui) == NK_OVERLAY_ID_MARK_RESUME, "RESUME has the focus then");
+            action = frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
+            CHECK(action.kind == NK_OVERLAY_ACT_RESUME, "and resumes");
+            action = frame_with(ui, &state, &model, NK_UI_EV_BACK, NK_UI_DIR_NONE);
+            CHECK(action.kind == NK_OVERLAY_ACT_NONE && state.screen == NK_OVERLAY_SCREEN_MENU,
+                  "Back keeps the game paused, on the menu");
+            (void)settle(ui, &state, &model);
+            CHECK(nk_ui_focused(ui) == NK_OVERLAY_ID_MARK, "the menu comes back focused on the entry");
+            (void)frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
+            CHECK(frame_has_text(ui, &state, &model, "What went wrong?"), "a second mark asks again");
+            model.can_mark = false;
+            (void)frame_with(ui, &state, &model, -1, NK_UI_DIR_NONE);
+            CHECK(state.screen == NK_OVERLAY_SCREEN_MENU, "the page is never up without its entry");
+            nk_ui_destroy(ui);
+        }
+    }
+}
+
 static void test_pad_lost(void) {
     NkUi *ui = overlay_ui(1280, 800, 1.0f);
     NkOverlayModel model = base_model(1280.0f, 800.0f);
@@ -796,7 +853,7 @@ static void test_menu_fits_small_windows(void) {
         {960, 544, true}, {480, 272, false}
     };
     static const NkUiId entries[] = {
-        NK_OVERLAY_ID_RESUME, NK_OVERLAY_ID_SETTINGS, NK_OVERLAY_ID_CONTROLS,
+        NK_OVERLAY_ID_RESUME, NK_OVERLAY_ID_SETTINGS, NK_OVERLAY_ID_CONTROLS, NK_OVERLAY_ID_MARK,
         NK_OVERLAY_ID_VRAM, NK_OVERLAY_ID_PROFILE, NK_OVERLAY_ID_QUIT
     };
     const NkUiId title_id = NK_UI_ID(NK_UI_ID_SCREEN_OVERLAY, 0x001002u);  /* MENU_ID_TITLE */
@@ -818,6 +875,7 @@ static void test_menu_fits_small_windows(void) {
             model.title_name = "Synthetic Showcase Scene: A Rather Long Name for the Pause Card";
             model.ace_caption = "Enhanced: 16x filtering \xC2\xB7 crisp keyboard";
             model.developer = developer != 0;
+            model.can_mark = true;
             nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
             (void)settle(ui, &state, &model);
             nk_ui_begin(ui, 0.0);
@@ -887,7 +945,7 @@ static void test_menu_fits_small_windows(void) {
    real spacing shows here as a cut entry. */
 static void test_menu_height_sweep(void) {
     static const NkUiId entries[] = {
-        NK_OVERLAY_ID_RESUME, NK_OVERLAY_ID_SETTINGS, NK_OVERLAY_ID_CONTROLS,
+        NK_OVERLAY_ID_RESUME, NK_OVERLAY_ID_SETTINGS, NK_OVERLAY_ID_CONTROLS, NK_OVERLAY_ID_MARK,
         NK_OVERLAY_ID_VRAM, NK_OVERLAY_ID_PROFILE, NK_OVERLAY_ID_QUIT
     };
     const NkUiId title_id = NK_UI_ID(NK_UI_ID_SCREEN_OVERLAY, 0x001002u); /* MENU_ID_TITLE */
@@ -909,6 +967,7 @@ static void test_menu_height_sweep(void) {
             model.title_name = "Synthetic Showcase Scene: A Rather Long Name for the Pause Card";
             model.ace_caption = "Enhanced: 16x filtering \xC2\xB7 crisp keyboard";
             model.developer = developer != 0;
+            model.can_mark = true;
             nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
             (void)settle(ui, &state, &model);
             nk_ui_begin(ui, 0.0);
@@ -1063,6 +1122,7 @@ static void test_ace_caption_every_part(void) {
             model.title_name = "Synthetic Showcase Scene: A Rather Long Name for the Pause Card";
             model.ace_caption = caption;
             model.developer = developer != 0;
+            model.can_mark = true;
             nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
             (void)settle(ui, &state, &model);
             nk_ui_begin(ui, 0.0);
@@ -1116,6 +1176,7 @@ static void test_fits_every_window(void) {
         int bar_top = sizes[s].h - (int)(NK_UI_PROMPT_BAR_HEIGHT * sizes[s].scale + 0.5f);
         int edge = (int)(NK_UI_SAFE_AREA_MIN * sizes[s].scale + 0.5f);
         if (ui == NULL) continue;
+        model.can_mark = true;
         for (int screen = 0; screen < NK_OVERLAY_SCREEN_COUNT; ++screen) {
             NkOverlayState state;
             const NkUiDrawList *list;
@@ -1169,6 +1230,7 @@ static void test_narrow_window_pages_complete(void) {
         NkUi *ui = overlay_ui(width, 600, 1.0f);
         NkOverlayModel model = base_model((float)width, 600.0f);
         if (ui == NULL) continue;
+        model.can_mark = true;
         for (int screen = 0; screen < NK_OVERLAY_SCREEN_COUNT; ++screen) {
             NkOverlayState state;
             const NkUiDrawList *list;
@@ -1917,6 +1979,17 @@ static bool build_golden(char *out, size_t cap, size_t *used) {
     narrow.texdump_saved = 540u;
     nk_overlay_go(&state, NK_OVERLAY_SCREEN_SETTINGS, NK_OVERLAY_ID_TEXDUMP);
     ok = ok && append_case(out, cap, used, "settings-texdump-on-960x600", small, &state, &narrow);
+    /* Mark a problem (#3404): its menu entry, its page and what it says after, appended so the
+       cases above keep their bytes. */
+    model.can_mark = true;
+    model.mark_written = true;
+    nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
+    ok = ok && append_case(out, cap, used, "menu-mark", ui, &state, &model);
+    nk_overlay_go(&state, NK_OVERLAY_SCREEN_MARK, 0u);
+    ok = ok && append_case(out, cap, used, "mark", ui, &state, &model);
+    state.marked = true;
+    nk_overlay_go(&state, NK_OVERLAY_SCREEN_MARK, NK_OVERLAY_ID_MARK_RESUME);
+    ok = ok && append_case(out, cap, used, "mark-written", ui, &state, &model);
     nk_ui_destroy(ui);
     nk_ui_destroy(small);
     return ok;
@@ -1962,7 +2035,7 @@ static void compare_golden(const char *path, const char *actual, size_t actual_s
    of a run with every part on (overlay-menu-every-part-<w>x<h>.bmp). */
 static int capture_overlay(const char *directory) {
     static const char *const names[NK_OVERLAY_SCREEN_COUNT] = {
-        "menu", "settings", "controls", "quit", "pad-lost", "vram", "profile"
+        "menu", "settings", "controls", "quit", "pad-lost", "vram", "profile", "mark"
     };
     static const struct { int w; int h; float scale; } sizes[] = {
         {960, 600, 1.0f}, {1280, 800, 1.0f}, {1920, 1200, 1.5f}
@@ -2038,6 +2111,7 @@ static int capture_overlay(const char *directory) {
                                    sizes[s].w, sizes[s].h);
             model.developer = !every;
             model.ace_caption = every ? every_part : NULL;
+            model.can_mark = true;
             nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
             state.screen = every ? NK_OVERLAY_SCREEN_MENU : (NkOverlayScreen)screen;
             /* Twice: the focus graph places what the first frame laid out. */
@@ -2163,6 +2237,7 @@ int main(int argc, char **argv) {
     test_controls();
     test_controls_long_bindings_fit_their_cells();
     test_quit();
+    test_mark_a_problem();
     test_pad_lost();
     test_fits_every_window();
     test_narrow_window_pages_complete();

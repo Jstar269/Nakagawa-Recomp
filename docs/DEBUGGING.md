@@ -2304,6 +2304,14 @@ with `NAN_TRAP=1` also records each `SR_NAN_TRAP` origin into the `fault` class 
 | `unsupported-nid` | An NID with no handler ended the run (`kind` 13). |
 | `trigger` | The `SR_FLIGHT_TRIGGER` mode matched (schema 7). `sequence` is the matched event, `kind` its kind, `arg0` the mode's argument. The run kept going. |
 
+The pause menu's **Mark a problem here** (#3404) writes one line to the run log,
+`SR_MARK: problem=<audio|video|input|other> utc=<time> run_ms=<host ms since the run started> vblank=<count>
+mode=<authentic|enhanced|ace>`, which the local problem report lists first. With the `present` class on it is also a
+problem-mark event (kind 32): what went wrong (`arg0`: 1 sound, 2 picture, 3 controls, 4 something else), the VBLANK
+count (`arg1`), the host milliseconds (`arg2`) and the play mode (`arg3`: 0 Authentic, 1 Enhanced, 2 Ace).
+`SR_FLIGHT_TRIGGER=checkpoint:32:1:0` keeps the events up to the first mark. A mark is an event like any other, so
+`tools/flight_diff.py` reports a divergence between a run with a mark and one without.
+
 A named refusal is a call answered with its registered error while the guest keeps running. It is
 never the terminal record. It is an `unsupported` event, counted in the bundle's `refusals` block:
 `count`, `first_nid` and `first_pc` (the first refusal, in its own fields), and `nids`, the distinct
