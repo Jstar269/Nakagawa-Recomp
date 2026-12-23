@@ -774,6 +774,166 @@ static void test_shutdown_ends_every_connection(void) {
     nk_relay_client_destroy(c);
 }
 
+/* Pumps the server and both clients a few rounds, with real time for the loopback in between. */
+static void pump_rounds(TestServer *s, NkAdhocTransport *a, NkAdhocTransport *b, int rounds) {
+    for (int i = 0; i < rounds; i++) {
+        srv_pump(s);
+        a->ops->pump(a);
+        b->ops->pump(b);
+        test_sleep_ms(1u);
+    }
+}
+
+/* Closes the server's side of the open data connection of `kind` that `mac` opened. */
+static int srv_drop_stream(TestServer *s, const uint8_t mac[6], int kind) {
+    for (int i = 0; i < MAX_SRV_CONNS; i++) {
+        DataConn *dc = &s->conns[i];
+        if (!dc->active || dc->kind != kind || memcmp(dc->src_mac, mac, 6) != 0) continue;
+        t_close(dc->fd);
+        dc->fd = T_INV;
+        dc->active = 0;
+        return 1;
+    }
+    return 0;
+}
+
+/* Sends `text` from one client's PDP socket until the other's receives it; the last receive result. */
+static int pdp_roundtrip(TestServer *s, NkAdhocTransport *from, int from_pdp, const uint8_t to_mac[6],
+                         uint16_t to_port, NkAdhocTransport *to, int to_pdp, const char *text) {
+    uint8_t mac[6], buf[64];
+    uint16_t port = 0u;
+    uint32_t len = 0u;
+    if (from->ops->pdp_send(from, from_pdp, to_mac, to_port, text, (uint32_t)strlen(text)) != NK_NET_OK)
+        return -100;
+    int rc = NK_NET_AGAIN;
+    for (int i = 0; i < 100 && rc == NK_NET_AGAIN; i++) {
+        pump_rounds(s, from, to, 1);
+        rc = to->ops->pdp_recv(to, to_pdp, mac, &port, buf, sizeof buf, &len);
+    }
+    return rc == NK_NET_OK && (len != strlen(text) || memcmp(buf, text, len) != 0) ? -101 : rc;
+}
+
+/* #5661: while the lobby is up a PDP socket or a PTP listener whose stream the relay ended is opened
+ * again, at most every two seconds; a lost lobby is logged in to again on request, and the streams
+ * outlive it. The clock is moved on instead of waited for. */
+static void test_ended_streams_and_lobby_come_back(void) {
+    TestServer srv;
+    srv_init(&srv);
+    NkAdhocRelayConfig cfg = {"127.0.0.1", srv.lobby_port, srv.data_port, NK_RELAY_PORT_OFFSET};
+    NkAdhocRelayClient *ca = nk_relay_client_create(&cfg);
+    NkAdhocRelayClient *cb = nk_relay_client_create(&cfg);
+    CHECK(ca != NULL && cb != NULL, "come back: clients created");
+    if (!ca || !cb) return;
+    NkAdhocTransport *a = nk_relay_client_transport(ca), *b = nk_relay_client_transport(cb);
+    static const uint8_t mac_a[6] = {0x02, 0xc0, 0, 0, 0, 1}, mac_b[6] = {0x02, 0xc0, 0, 0, 0, 2};
+    static const uint8_t grp[8] = {'C', 'O', 'M', 'E', 'B', 'A', 'C', 'K'};
+    CHECK(a->ops->login(a, mac_a, "PlayerA", "ULUS10000") == NK_NET_OK &&
+              b->ops->login(b, mac_b, "PlayerB", "ULUS10000") == NK_NET_OK, "come back: logins queued");
+    const int pa = a->ops->pdp_open(a, 0x1100u), pb = b->ops->pdp_open(b, 0x1200u);
+    const int la = a->ops->ptp_listen(a, 0x1300u, 2);
+    CHECK(pa >= 0 && pb >= 0 && la >= 0, "come back: sockets open");
+    pump_rounds(&srv, a, b, 20);
+    CHECK(nk_relay_client_reconnect(ca) == NK_NET_OK && nk_relay_client_lobby_connected(ca),
+          "come back: a reconnect while the lobby is up changes nothing");
+    CHECK(pdp_roundtrip(&srv, b, pb, mac_a, 0x1100u, a, pa, "before") == NK_NET_OK,
+          "come back: a datagram arrives before anything is lost");
+
+    /* The stream ends after more than two seconds: opened again at once, and no call says DEAD. */
+    uint8_t m[6], buf[64];
+    uint16_t port = 0u;
+    uint32_t len = 0u;
+    nk_relay_client_advance_clock_for_test(3000u);
+    CHECK(srv_drop_stream(&srv, mac_a, 0), "come back: the relay ends A's PDP stream");
+    int dead = 0;
+    for (int i = 0; i < 40; i++) {
+        pump_rounds(&srv, a, b, 1);
+        if (a->ops->pdp_recv(a, pa, m, &port, buf, sizeof buf, &len) == NK_NET_DEAD) dead++;
+    }
+    CHECK(dead == 0 && nk_relay_client_streams_reopened(ca, &port) == 1u && port == 0x1100u,
+          "come back: A's PDP stream is opened again (DEAD %d times, opened again %u, port 0x%x)", dead,
+          (unsigned)nk_relay_client_streams_reopened(ca, NULL), (unsigned)port);
+    CHECK(pdp_roundtrip(&srv, b, pb, mac_a, 0x1100u, a, pa, "again") == NK_NET_OK,
+          "come back: a datagram arrives on the new stream");
+
+    /* It ends again within two seconds: the socket reads as dead until the wait is over. */
+    CHECK(srv_drop_stream(&srv, mac_a, 0), "come back: the relay ends the new stream too");
+    pump_rounds(&srv, a, b, 20);
+    CHECK(a->ops->pdp_recv(a, pa, m, &port, buf, sizeof buf, &len) == NK_NET_DEAD &&
+              a->ops->pdp_send(a, pa, mac_b, 0x1200u, "x", 1u) == NK_NET_DEAD &&
+              nk_relay_client_streams_reopened(ca, NULL) == 1u,
+          "come back: a stream that ends at once is not opened again at once");
+    nk_relay_client_advance_clock_for_test(3000u);
+    pump_rounds(&srv, a, b, 20);
+    CHECK(pdp_roundtrip(&srv, a, pa, mac_b, 0x1200u, b, pb, "third") == NK_NET_OK &&
+              nk_relay_client_streams_reopened(ca, NULL) == 2u,
+          "come back: after two seconds it is, and A sends on it");
+
+    /* The listener's stream. */
+    CHECK(srv_drop_stream(&srv, mac_a, 1), "come back: the relay ends A's listener");
+    pump_rounds(&srv, a, b, 20);
+    const int conn = b->ops->ptp_open(b, 0x1400u, mac_a, 0x1300u);
+    int acc = NK_NET_AGAIN;
+    for (int i = 0; i < 100 && acc == NK_NET_AGAIN; i++) {
+        pump_rounds(&srv, a, b, 1);
+        acc = a->ops->ptp_accept(a, la, m, &port);
+    }
+    CHECK(conn >= 0 && acc >= 0 && port == 0x1400u, "come back: A's listener takes a connection again (%d)",
+          acc);
+
+    /* A's lobby and its PDP stream are lost together. */
+    for (int i = 0; i < 8; i++) {
+        if (!srv.peers[i].active || memcmp(srv.peers[i].mac, mac_a, 6) != 0) continue;
+        t_close(srv.peers[i].fd);
+        srv.peers[i].fd = T_INV;
+        srv.peers[i].active = 0;
+    }
+    CHECK(srv_drop_stream(&srv, mac_a, 0), "come back: the relay ends A's PDP stream with the lobby");
+    pump_rounds(&srv, a, b, 20);
+    CHECK(nk_relay_client_lobby_dead(ca) &&
+              a->ops->pdp_recv(a, pa, m, &port, buf, sizeof buf, &len) == NK_NET_DEAD,
+          "come back: with the lobby lost an ended stream stays closed");
+    uint32_t sent = 0u;
+    CHECK(b->ops->ptp_send(b, conn, "live", 4u, &sent) == NK_NET_OK && sent == 4u,
+          "come back: B sends on the PTP stream A still holds");
+    CHECK(a->ops->connect(a, grp) == NK_NET_DEAD, "come back: the lost lobby takes no request");
+    nk_relay_client_advance_clock_for_test(3000u);
+    CHECK(nk_relay_client_reconnect(ca) == NK_NET_OK && a->ops->connect(a, grp) == NK_NET_OK,
+          "come back: a new login and a group join are queued");
+    NkLobbyEvent ev[8];
+    CHECK(pump_take(&srv, a, b, a, ev, 8) == 1u && ev[0].kind == NK_LOBBY_CONNECT_BSSID,
+          "come back: the lobby answers the join after the new login");
+    pump_rounds(&srv, a, b, 20);
+    CHECK(pdp_roundtrip(&srv, b, pb, mac_a, 0x1100u, a, pa, "fourth") == NK_NET_OK,
+          "come back: A's PDP stream is open again after the lobby");
+    CHECK(a->ops->ptp_recv(a, acc, buf, sizeof buf, &len) == NK_NET_OK && len == 4u &&
+              memcmp(buf, "live", 4) == 0,
+          "come back: the PTP stream kept its data through the lost lobby");
+
+    /* A frame that does not parse ends the stream for good. */
+    uint8_t bad[NK_RELAY_PDP_HEADER_SIZE];
+    memset(bad, 0, sizeof bad);
+    put32le(bad + 10, NK_RELAY_PDP_MAX + 1u);
+    for (int i = 0; i < MAX_SRV_CONNS; i++) {
+        if (srv.conns[i].active && srv.conns[i].kind == 0 && memcmp(srv.conns[i].src_mac, mac_a, 6) == 0)
+            t_send_all(srv.conns[i].fd, bad, sizeof bad);
+    }
+    pump_rounds(&srv, a, b, 20);
+    const uint32_t opened = nk_relay_client_streams_reopened(ca, NULL);
+    nk_relay_client_advance_clock_for_test(3000u);
+    pump_rounds(&srv, a, b, 20);
+    CHECK(nk_relay_client_lobby_connected(ca) &&
+              a->ops->pdp_recv(a, pa, m, &port, buf, sizeof buf, &len) == NK_NET_DEAD &&
+              nk_relay_client_streams_reopened(ca, NULL) == opened,
+          "come back: a stream that carried an invalid frame is never opened again");
+
+    nk_relay_client_shutdown(ca, "test end");
+    nk_relay_client_advance_clock_for_test(3000u);
+    CHECK(nk_relay_client_reconnect(ca) == NK_NET_DEAD, "come back: a client that was shut down stays down");
+    nk_relay_client_destroy(ca);
+    nk_relay_client_destroy(cb);
+    srv_destroy(&srv);
+}
+
 static void test_ptp_accept_waits_for_free_slot(void) {
     TestServer srv;
     srv_init(&srv);
@@ -1359,6 +1519,7 @@ int main(void) {
     test_two_clients_loopback();
     test_bad_server_frames_fail_closed();
     test_shutdown_ends_every_connection();
+    test_ended_streams_and_lobby_come_back();
     test_ptp_accept_waits_for_free_slot();
     test_lobby_burst_waits_for_queue_room();
     test_pdp_burst_waits_for_queue_room();

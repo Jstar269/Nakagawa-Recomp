@@ -36,12 +36,22 @@ const char *nk_relay_client_last_error(const NkAdhocRelayClient *client);
  * the user turns Online play off while a game runs (#1139). */
 void nk_relay_client_shutdown(NkAdhocRelayClient *client, const char *reason);
 bool nk_relay_client_is_shut_down(const NkAdhocRelayClient *client);
+/* Logs in again after the lobby connection was lost (#5661), with the login the caller gave before;
+ * the PDP sockets, PTP listeners and PTP streams stay open. NK_NET_OK when the lobby is up or the
+ * new login is on its way, NK_NET_DEAD when it cannot be sent: the client was shut down, the last
+ * login was less than two seconds ago, or the connection failed at once. */
+int nk_relay_client_reconnect(NkAdhocRelayClient *client);
+/* How many ended data streams (a PDP socket's or a PTP listener's) were opened again since the
+ * client was created; port, when not NULL, gets the last one's. */
+uint32_t nk_relay_client_streams_reopened(const NkAdhocRelayClient *client, uint16_t *port);
 
 typedef bool (*NkRelayTestResolveFn)(const char *host, uint8_t out_ipv4[4], void *ctx);
 void nk_relay_client_set_resolve_hook_for_test(NkRelayTestResolveFn fn, void *ctx);
 /* Resolver jobs not yet freed, across all clients: a destroyed client's pending lookup runs on
  * detached and frees its job itself, so a test can wait for that. */
 unsigned nk_relay_client_resolve_jobs_live_for_test(void);
+/* Moves every client's clock on by ms, for the PING interval and the waits before opening again. */
+void nk_relay_client_advance_clock_for_test(uint64_t ms);
 
 #ifdef __cplusplus
 }

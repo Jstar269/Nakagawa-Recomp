@@ -778,7 +778,8 @@ static struct {
     int abandoned_scans;     /* scans given up at their timeout whose answer the lobby may still
                                 send (this project's, after abandoned_joins: PPSSPP's scan has no
                                 timeout) */
-    int lobby_lost_reported; /* logged dead-lobby warning once for this session */
+    int lobby_lost_reported; /* the lost lobby was logged, and it has not answered since */
+    uint32_t streams_reopened; /* the relay client's count, as far as it was logged */
     unsigned error_events;   /* ALREADY_CONNECTED events still to deliver */
     struct { int used; uint32_t fn, arg; } handlers[ADHOCCTL_HANDLERS];
 } s_adhocctl;
@@ -869,6 +870,20 @@ static void adhoc_apply_turn_off(void) {
 
 #endif
 
+/* A pause stops the game's ad hoc threads, which pump the connection, and a relay drops a player it
+ * has not heard from for about 30 seconds. PPSSPP keeps pinging from a thread of its own
+ * (AdhocctlKeepalive, Core/HLE/proAdhoc.cpp); here the pause loop calls this on every turn (#5661).
+ * What arrives waits in the relay client's own buffers for the game. Local play's host is not
+ * pumped: its room stands still while the hosting game is paused. */
+#ifndef __3DS__
+static void adhoc_pause_keep_alive(void) {
+    if (!s_adhoc_relay_client) return;
+    adhoc_apply_turn_off();
+    NkAdhocTransport *t = nk_relay_client_transport(s_adhoc_relay_client);
+    t->ops->pump(t);
+}
+#endif
+
 static void adhoc_release_transport(void) {
     adhoc_detach_transport_slots();
     if (s_adhoc_active_transport && s_adhoc_active_transport->ops &&
@@ -876,6 +891,7 @@ static void adhoc_release_transport(void) {
         (void)s_adhoc_active_transport->ops->logout(s_adhoc_active_transport);
     }
 #ifndef __3DS__
+    sr_sched_pause_keep_alive = NULL;
     if (s_adhoc_relay_client) {
         nk_relay_client_destroy(s_adhoc_relay_client);
         s_adhoc_relay_client = NULL;
@@ -1050,13 +1066,52 @@ static void adhocctl_call_handlers(CpuState *s, uint32_t gen, uint32_t sp, uint3
     }
 }
 
+/* 1 when a count of repeated events reaches 1, 10, 100 and so on, the ones worth a log line. */
+static int adhoc_log_step(uint32_t n) {
+    uint32_t step = 1u;
+    while (step <= n / 10u) step *= 10u;
+    return n == step;
+}
+
 #ifndef __3DS__
+/* Names the streams the relay client opened again by itself (#5661): the game saw nothing of it, but
+ * what was on its way in the old stream is lost. */
+static void adhoc_note_reopened(void) {
+    uint16_t port = 0u;
+    const uint32_t n = nk_relay_client_streams_reopened(s_adhoc_relay_client, &port);
+    while (s_adhocctl.streams_reopened < n) {
+        if (adhoc_log_step(++s_adhocctl.streams_reopened))
+            fprintf(stderr, "HLE: online ad hoc stream opened again after the server ended it (last port "
+                            "%u, %u in this session)\n", (unsigned)port, s_adhocctl.streams_reopened);
+    }
+}
+
+/* Logs in again when the lobby connection was lost (#5661), for the request the game is making.
+ * PPSSPP-derived, not PSP-measured: PPSSPP's Scan, Create and Connect ask for a new login the same
+ * way (isAdhocctlNeedLogin, Core/HLE/sceNetAdhoc.cpp:2791 and 3269). The game's sockets stay. */
+static void adhocctl_reconnect_lobby(void) {
+    if (!s_adhoc_relay_client || !nk_relay_client_lobby_dead(s_adhoc_relay_client)) return;
+    adhoc_apply_turn_off();
+    if (nk_relay_client_reconnect(s_adhoc_relay_client) != NK_NET_OK) return;
+    s_adhocctl.lobby_group = 0;
+    s_adhocctl.abandoned_joins = 0;
+    s_adhocctl.abandoned_scans = 0;
+}
+
+/* The lobby answered a request: after a lost connection, the log says it is back. */
+static void adhocctl_lobby_answered(void) {
+    if (!s_adhocctl.lobby_lost_reported) return;
+    s_adhocctl.lobby_lost_reported = 0;
+    fprintf(stderr, "HLE: online ad hoc lobby connected again\n");
+}
+
 static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp) {
     NkAdhocTransport *t = s_adhoc_active_transport;
     if (!t || !t->ops) return;
     adhoc_apply_turn_off();
     adhoc_lan_host_pump();
     if (t->ops->pump) t->ops->pump(t);
+    adhoc_note_reopened();
     NkLobbyEvent ev[16];
     size_t n = t->ops->take_events ? t->ops->take_events(t, ev, 16u) : 0u;
     for (size_t i = 0u; i < n && s_adhocctl.gen == gen; i++) {
@@ -1099,6 +1154,7 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
                 }
                 break;
             }
+            adhocctl_lobby_answered();
             s_adhocctl.state = 0;
             s_adhocctl.request = ADHOCCTL_REQ_NONE;
             adhocctl_call_handlers(s, gen, sp, gp, ADHOCCTL_EVENT_SCAN, 0u);
@@ -1130,6 +1186,7 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
                 }
                 break;
             }
+            adhocctl_lobby_answered();
             memcpy(s_adhocctl.bssid, ev[i].bssid, 6u);
             s_adhocctl.state = 1;
             s_adhocctl.request = ADHOCCTL_REQ_NONE;
@@ -1146,8 +1203,8 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
      * What the guest is told here is this project's modelled error, not PPSSPP's behaviour and
      * UNMEASURED on a PSP: one named log line, the group and its peers dropped, and
      * ADHOCCTL_EVENT_DISCONNECT with ADHOCCTL_ERROR_DISCONNECTED to the handlers, because Create,
-     * Connect, Join and Scan have already returned 0 and would otherwise wait forever. Later
-     * requests answer ADHOCCTL_ERROR_DISCONNECTED until the game runs Term and Init again. */
+     * Connect, Join and Scan have already returned 0 and would otherwise wait forever. The
+     * game's next request logs in again (adhocctl_reconnect_lobby). */
     if (is_relay && nk_relay_client_lobby_dead(s_adhoc_relay_client)) {
         const int had_work = (s_adhocctl.request == ADHOCCTL_REQ_CREATE ||
                               s_adhocctl.request == ADHOCCTL_REQ_CONNECT ||
@@ -1289,6 +1346,7 @@ static void adhocctl_teardown(void) {
     s_adhocctl.abandoned_joins = 0;
     s_adhocctl.abandoned_scans = 0;
     s_adhocctl.lobby_lost_reported = 0;
+    s_adhocctl.streams_reopened = 0u;
     s_adhocctl.thread_uid = 0u;
     s_adhocctl.state = 0;
     s_adhocctl.request = ADHOCCTL_REQ_NONE;
@@ -1372,6 +1430,7 @@ static int adhocctl_attach_online_transport(const uint8_t id13[13], uint32_t *ou
             (void)atexit(adhoc_process_exit);
         }
         t = nk_relay_client_transport(s_adhoc_relay_client);
+        sr_sched_pause_keep_alive = adhoc_pause_keep_alive;
     }
     s_adhoc_active_transport = t;
     if (t->ops->login(t, s_console.mac, nick, product) != NK_NET_OK) {
@@ -1452,6 +1511,7 @@ static uint32_t h_NetAdhocctlInit(CpuState *s) {
     s_adhocctl.abandoned_joins = 0;
     s_adhocctl.abandoned_scans = 0;
     s_adhocctl.lobby_lost_reported = 0;
+    s_adhocctl.streams_reopened = 0u;
     s_adhocctl.state = 0;
     s_adhocctl.request = ADHOCCTL_REQ_NONE;
     s_adhocctl.error_events = 0u;
@@ -1616,6 +1676,7 @@ static uint32_t adhocctl_start(const char *name, int request, uint32_t group_add
     if (s_adhocctl.online_active && s_adhoc_active_transport && s_adhoc_active_transport->ops) {
         NkAdhocTransport *t = s_adhoc_active_transport;
         int trc = NK_NET_OK;
+        adhocctl_reconnect_lobby();
         if (request == ADHOCCTL_REQ_SCAN) {
             s_adhoc_scan_count = 0;
             trc = t->ops->scan(t);
@@ -2072,8 +2133,9 @@ typedef struct AdhocSockSlot {
     uint32_t gen;
     int type; /* ADHOC_SOCK_PDP / ADHOC_SOCK_PTP */
     int transport_handle;
-    int transport_lost; /* 1 after adhoc_release_transport detached transport_handle, or once
-                           the relay's PDP stream for it answered DEAD */
+    int transport_lost; /* 1 after adhoc_release_transport detached transport_handle, or while
+                           the relay's PDP stream for it answers DEAD */
+    uint32_t lost_count; /* how often that stream was lost */
     int bcast_drop_logged; /* a broadcast's first undelivered peer was logged */
     int flags;         /* ADHOC_F_ALERT* */
     int alerted_flags;
@@ -2124,9 +2186,7 @@ static void adhoc_pdp_note_drop(AdhocSockSlot *sk, uint32_t len, int slots_full)
     if (slots_full) sk->rx_drop_slots++;
     else sk->rx_drop_full++;
     const uint32_t dropped = sk->rx_drop_full + sk->rx_drop_slots;
-    uint32_t step = 1u;
-    while (step <= dropped / 10u) step *= 10u;
-    if (dropped != step) return;
+    if (!adhoc_log_step(dropped)) return;
     fprintf(stderr,
             "HLE: PDP socket port %u has dropped %u datagram(s) of %u so far; the latest was %u "
             "bytes and %s (queued=%u bytes in %u datagram(s), bufsize=%u); a PSP drops what does "
@@ -2175,20 +2235,20 @@ static void adhoc_pdp_queue_datagram(AdhocSockSlot *sk, const uint8_t mac[6], ui
     sk->queued_bytes += len;
 }
 
-/* The relay closed or broke this socket's PDP stream: nothing more arrives or leaves on it.
- * PdpRecv and PdpSend then answer DISCONNECTED and PollSocket raises DISCONNECT, and the log
- * names the socket once. */
+/* The relay closed or broke this socket's PDP stream: nothing arrives or leaves on it. PdpRecv and
+ * PdpSend answer DISCONNECTED and PollSocket raises DISCONNECT until the relay client has opened it
+ * again (#5661), which adhoc_pdp_fill_queue finds. The log names the 1st, 10th, 100th ... loss. */
 static void adhoc_pdp_mark_lost(AdhocSockSlot *sk, const char *what) {
     if (sk->transport_lost) return;
     sk->transport_lost = 1;
-    fprintf(stderr, "HLE: ad hoc PDP socket on port %u lost its relay stream (%s answered DEAD); "
-                    "it answers DISCONNECTED from now on\n", (unsigned)sk->lport, what);
+    if (adhoc_log_step(++sk->lost_count))
+        fprintf(stderr, "HLE: ad hoc PDP socket on port %u lost its relay stream (%s answered DEAD); "
+                        "it answers DISCONNECTED until the stream is open again (loss %u)\n",
+                (unsigned)sk->lport, what, sk->lost_count);
 }
 
 static void adhoc_pdp_fill_queue(AdhocSockSlot *sk) {
-    if (!sk || !sk->used || sk->type != ADHOC_SOCK_PDP ||
-        sk->transport_lost || sk->transport_handle < 0)
-        return;
+    if (!sk || !sk->used || sk->type != ADHOC_SOCK_PDP || sk->transport_handle < 0) return;
     NkAdhocTransport *t = s_adhoc_active_transport;
     if (!t || !t->ops || !t->ops->pdp_recv) return;
     for (;;) {
@@ -2213,6 +2273,12 @@ static void adhoc_pdp_fill_queue(AdhocSockSlot *sk) {
             if (!heap_buf) break;
             rc = t->ops->pdp_recv(t, sk->transport_handle, smac, &sport, heap_buf, got, &got);
             dst = heap_buf;
+        }
+        if (sk->transport_lost && (rc == NK_NET_OK || rc == NK_NET_AGAIN)) {
+            sk->transport_lost = 0;
+            if (adhoc_log_step(sk->lost_count))
+                fprintf(stderr, "HLE: ad hoc PDP socket on port %u has its relay stream again\n",
+                        (unsigned)sk->lport);
         }
         if (rc != NK_NET_OK) {
             free(heap_buf);
@@ -2378,6 +2444,7 @@ static uint32_t adhoc_pdp_send_raw(int id, const uint8_t dst_mac[6], uint16_t dp
         return adhoc_pdp_deliver_local(sk->lport, dport, data, len);
     }
     if (s_adhocctl.state != 1) return 0u; /* out of a group, datagrams drop silently */
+    if (sk->transport_lost) adhoc_pdp_fill_queue(sk); /* the stream may be open again */
     if (sk->transport_lost || sk->transport_handle < 0) return SCE_NET_ADHOC_ERROR_DISCONNECTED;
     NkAdhocTransport *t = s_adhoc_active_transport;
     if (!t || !t->ops || !t->ops->pdp_send) return SCE_NET_ERROR_INTERNAL;
