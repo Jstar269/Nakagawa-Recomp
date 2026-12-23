@@ -58,8 +58,8 @@ int nk_rename_utf8(const char *from, const char *to);
  * Returns 0 when moved, 1 when `to` already exists (`from` is left where it is), -1 on any other
  * failure. Win32: MoveFileExW without MOVEFILE_REPLACE_EXISTING. POSIX: link() and then unlink()
  * of `from`; on a Linux file system without hard links, renameat2 with RENAME_NOREPLACE; with
- * neither the move is refused (-1), never done by a rename that could replace. Directories
- * work on Win32 and where Linux's RENAME_NOREPLACE is available. */
+ * neither a file's move is refused (-1), never done by a rename that could replace. A directory
+ * is then moved by rename(), which can only take the place of an empty directory. */
 int nk_rename_noreplace_utf8(const char *from, const char *to);
 
 /* Filesystem and path utilities (all paths in UTF-8) */

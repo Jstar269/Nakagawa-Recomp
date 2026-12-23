@@ -40,6 +40,9 @@ int main(void) {
    mkdtemp need the XSI level. */
 #define _XOPEN_SOURCE 700
 #define _POSIX_C_SOURCE 200809L
+#if defined(__linux__)
+#define _GNU_SOURCE   /* RTLD_NEXT and syscall() */
+#endif
 
 #include "nk_launch.h"
 #include "nk_platform.h"
@@ -49,14 +52,22 @@ int main(void) {
 #undef NDEBUG
 #endif
 #include <assert.h>
+#if defined(__linux__)
+#include <dlfcn.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -603,9 +614,70 @@ static void exec_failure_subtest(void) {
 }
 #endif
 
+static bool s_refuse_noreplace;
+
+#if defined(__linux__) && defined(SYS_renameat2)
+/* The platform code's syscall(): this program's own definition comes before libc's, so a file
+ * system that refuses renameat2's flags can be played on any other. */
+long syscall(long number, ...) {
+    static long (*next)(long, ...);
+    long a[6];
+    va_list args;
+    va_start(args, number);
+    for (int i = 0; i < 6; i++) a[i] = va_arg(args, long);
+    va_end(args);
+    if (s_refuse_noreplace && number == SYS_renameat2) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (!next) *(void **)&next = dlsym(RTLD_NEXT, "syscall");
+    assert(next);
+    return next(number, a[0], a[1], a[2], a[3], a[4], a[5]);
+}
+#endif
+
+static void folder_move_entry(const char *folder, const char *name) {
+    char path[512];
+    assert(snprintf(path, sizeof(path), "%s/%s", folder, name) < (int)sizeof(path));
+    FILE *file = fopen(path, "wb");
+    assert(file && fclose(file) == 0);
+}
+
+/* #5565: a finished folder is moved into place without replacing anything, also where the file
+ * system does not know renameat2's no-replace flag. That refusal is played by syscall() above;
+ * without it the kernel's own call does the move. */
+static void folder_move_subtest(void) {
+    printf("[POSIX_PROCESS_TEST] Subtest: a folder moves into place and replaces nothing\n");
+    char root[] = "/tmp/nk-folder-move-XXXXXX";
+    char from[128], to[128], entry[160];
+    assert(mkdtemp(root));
+    snprintf(from, sizeof(from), "%s/new", root);
+    snprintf(to, sizeof(to), "%s/place", root);
+    snprintf(entry, sizeof(entry), "%s/save.bin", to);
+    for (int refuse = 0; refuse < 2; refuse++) {
+        s_refuse_noreplace = refuse != 0;
+        assert(mkdir(from, 0700) == 0);
+        folder_move_entry(from, "save.bin");
+        assert(nk_rename_noreplace_utf8(from, to) == 0);
+        assert(access(entry, F_OK) == 0 && access(from, F_OK) != 0);
+        /* Taken by a folder with a file in it, by an empty folder, by a link to nowhere. */
+        assert(mkdir(from, 0700) == 0);
+        assert(nk_rename_noreplace_utf8(from, to) == 1 && access(entry, F_OK) == 0);
+        assert(unlink(entry) == 0);
+        assert(nk_rename_noreplace_utf8(from, to) == 1 && access(from, F_OK) == 0);
+        assert(rmdir(to) == 0 && symlink("nowhere", to) == 0);
+        assert(nk_rename_noreplace_utf8(from, to) == 1);
+        assert(unlink(to) == 0 && rmdir(from) == 0);
+        assert(nk_rename_noreplace_utf8(from, to) == -1);   /* nothing to move */
+    }
+    s_refuse_noreplace = false;
+    assert(rmdir(root) == 0);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && strncmp(argv[1], "--child-", 8) == 0) return child_main(argc, argv);
     assert(nk_platform_get_executable_path(s_self, sizeof(s_self)));
+    folder_move_subtest();
 
     struct timespec t0, t1;
 
