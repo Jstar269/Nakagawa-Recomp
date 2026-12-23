@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -102,6 +103,7 @@ class TitleRegistry:
         self._profiles: Dict[str, TitleProfile] = {}
         self._disc_index: Dict[str, str] = {}
         self._profile_refusals: Dict[str, str] = {}
+        self._local_manifest_count = 0
         if include_defaults:
             titles_path = titles_dir or (ROOT / "assets" / "titles")
             if titles_path.is_dir():
@@ -148,10 +150,16 @@ class TitleRegistry:
         return profile
 
     def load_local_manifests(self, directory: Path) -> None:
-        """Load user-local profiles like the native player and retain refusals by disc ID."""
+        """Load user-local profiles like the native player and retain refusals by disc ID.
+
+        At most ``title_manifest.MAX_TITLE_OVERLAYS`` load, in name order. A refused file takes
+        no place, and each file after the last place is refused by name.
+        """
         if not directory.is_dir():
             return
-        for manifest_file in sorted(directory.glob("*.json")):
+        # Byte order, as the player's strcmp: which files load must not depend on the host.
+        for manifest_file in sorted(directory.glob("*.json", case_sensitive=False),
+                                    key=lambda path: os.fsencode(path.name)):
             disc_ids: list[str] = []
             try:
                 with manifest_file.open("rb") as stream:
@@ -168,10 +176,16 @@ class TitleRegistry:
                     for value in values:
                         if isinstance(value, str):
                             disc_ids.append(self._norm_disc(value))
-            except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
+            except (OSError, ValueError, RecursionError):
+                # The load below refuses the same file and names why.
                 pass
             try:
+                if self._local_manifest_count >= title_manifest.MAX_TITLE_OVERLAYS:
+                    raise RuntimeError(
+                        f"skipped, at most {title_manifest.MAX_TITLE_OVERLAYS} title manifests are loaded"
+                    )
                 self.load_private_manifest(manifest_file, allow_override=False)
+                self._local_manifest_count += 1
             except Exception as exc:
                 detail = f"{manifest_file.name}: {exc}"
                 for disc_id in disc_ids:

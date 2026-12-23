@@ -398,6 +398,38 @@ class NkCoreTests(unittest.TestCase):
         self.assertEqual(registry.lookup_by_disc_id("TEST00001"), narrowed)
         self.assertIsNone(registry.lookup_by_disc_id("TEST00002"))
 
+    def _local_manifest(self, folder: Path, name: str, disc_id: str) -> None:
+        manifest = _legacy_retail_manifest()
+        manifest["id"] = f"local-{disc_id.lower()}"
+        manifest["disc"] = {"id": disc_id, "region": "OTHER", "revision_policy": "exact-disc-id"}
+        (folder / name).write_text(json.dumps(manifest), encoding="utf-8")
+
+    def test_a_deeply_nested_local_manifest_does_not_hide_the_next_one(self) -> None:
+        folder = self.temp_dir / "manifests"
+        folder.mkdir()
+        (folder / "a.json").write_text("[" * 100_000 + "]" * 100_000, encoding="utf-8")
+        self._local_manifest(folder, "b.json", "ULUS90001")
+        registry = TitleRegistry(include_defaults=False)
+        registry.load_local_manifests(folder)
+        self.assertIsNotNone(registry.lookup_by_disc_id("ULUS90001"))
+
+    def test_local_manifests_stop_at_the_players_limit_in_byte_order(self) -> None:
+        """The player loads eight (NK_TITLE_MAX_OVERLAYS). A refused file takes no place."""
+        folder = self.temp_dir / "manifests"
+        folder.mkdir()
+        (folder / "A.json").write_text("{}", encoding="utf-8")
+        # "Z.JSON" sorts before every lower-case name, as strcmp puts it in the player.
+        names = ["Z.JSON", *(f"m{i}.json" for i in range(8))]
+        for i, name in enumerate(names):
+            self._local_manifest(folder, name, f"ULUS9000{i}")
+        registry = TitleRegistry(include_defaults=False)
+        registry.load_local_manifests(folder)
+        self.assertEqual([registry.lookup_by_disc_id(f"ULUS9000{i}") is not None for i in range(9)],
+                         [True] * 8 + [False])
+        self.assertEqual(registry.profile_refusal_for_disc("ULUS90008"),
+                         "m7.json: skipped, at most 8 title manifests are loaded")
+        self.assertIsNone(registry.profile_refusal_for_disc("ULUS90007"))
+
     def test_iso_inspection_success(self) -> None:
         iso_file = self.temp_dir / "test_game.iso"
         _create_mock_iso(iso_file, disc_id="TEST00001", volume_id="SYNTHETIC_TEST")
@@ -1656,6 +1688,43 @@ class GenericLauncherHostileTests(unittest.TestCase):
             RuntimeLauncher(repo_root=self.temp_dir).build_launch_plan(game_dir)
         self.assertIn("object", str(cm.exception))
 
+    def test_a_repeated_session_key_is_refused(self) -> None:
+        _write_title_runtime(self.temp_dir, self.TITLE2_GAME, exe_ext=".exe")
+        game_dir = self._game_dir({})
+        for body, reason in (
+            (f'{{"title_id": "synthetic-allegrex-v1", "title_id": "{self.TITLE2}"}}', "duplicate.*title_id"),
+            ("[" * 100_000, "unreadable"),
+        ):
+            with self.subTest(reason=reason):
+                (game_dir / "manifest.json").write_text(body, encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeLaunchError, reason):
+                    RuntimeLauncher(repo_root=self.temp_dir).build_launch_plan(game_dir)
+
+    def test_an_empty_value_of_the_wrong_type_is_refused(self) -> None:
+        _write_title_runtime(self.temp_dir, self.TITLE2_GAME, exe_ext=".exe")
+        for field in ("iso_path", "boot_executable", "selected_executable"):
+            for value in ([], {}, 0, False):
+                with self.subTest(field=field, value=value):
+                    message = self._error(self._title2_manifest(**{field: value}))
+                    self.assertIn(f"'{field}' must be a string", message)
+
+    def test_a_relative_iso_path_is_refused_by_name(self) -> None:
+        """#3653: never probed against the working directory, and never replaced by the
+        prepared folder's own image."""
+        _write_title_runtime(self.temp_dir, self.TITLE2_GAME, exe_ext=".exe")
+        data = self._title2_manifest(iso_path=self.iso.name)
+        fallback = self._game_dir(data) / "disc" / "game.iso"
+        fallback.parent.mkdir()
+        fallback.write_bytes(b"iso")
+        cwd = os.getcwd()
+        try:
+            os.chdir(self.temp_dir)
+            message = self._error(data)
+        finally:
+            os.chdir(cwd)
+        self.assertIn("'iso_path' must be a full path", message)
+        self.assertIn(self.iso.name, message)
+
     # Hostile 10: moving the repository root or the process cwd never changes
     # the selected identity or its addresses; it only changes where a
     # correctly identified runtime can be found (or reports it missing).
@@ -1755,6 +1824,26 @@ class GenericLauncherHostileTests(unittest.TestCase):
         with self.assertRaises(RuntimeLaunchError) as cm:
             public_only.build_launch_plan(self._game_dir(data, name="LEGACY"))
         self.assertIn("No title profile", str(cm.exception))
+
+
+    def test_the_launch_command_knows_the_users_own_manifests(self) -> None:
+        """#3653: a title that only <user data>/manifests holds is planned like a built-in one."""
+        # Beside the checkout, never in it: the command refuses a data folder inside it.
+        user_root = Path(tempfile.mkdtemp(prefix="nk_launch_user_data_"))
+        self.addCleanup(shutil.rmtree, user_root, ignore_errors=True)
+        (user_root / "manifests").mkdir()
+        (user_root / "manifests" / "own.json").write_text(
+            json.dumps(_legacy_retail_manifest()), encoding="utf-8")
+        exe, _ = _write_title_runtime(self.temp_dir, "hst", exe_ext=".exe")
+        args = argparse.Namespace(
+            game_dir=str(self._game_dir({"disc_id": "UCES01402"}, name="OWN")), profile="Standard",
+            fps_cap=-1, software=False, user_data_root=user_root)
+        out, err = io.StringIO(), io.StringIO()
+        with (patch.object(nk_cli, "ROOT", self.temp_dir), redirect_stdout(out),
+              patch.object(sys, "stderr", err)):
+            status = nk_cli.cmd_launch(args)
+        self.assertEqual((status, err.getvalue()), (0, ""))
+        self.assertIn(f"Executable: {exe}", out.getvalue())
 
 
 #: What nk_launch.c links beyond the launcher core: it starts a homebrew program from its

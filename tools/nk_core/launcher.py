@@ -280,16 +280,22 @@ class RuntimeLauncher:
 
         ``user_data_root`` is the per-user data directory the imported fonts live under
         (``--user-data-root``); it defaults to the platform's per-user directory.
+
+        The session file is ``game_dir``'s ``manifest.json``, which ``nk_cli.py prepare`` writes.
+        A key may appear once. ``iso_path`` is the disc image's full path: a relative one is
+        refused, never resolved, because the runtime may start in another working directory.
         """
         game_root = Path(game_dir).resolve()
         manifest_file = game_root / "manifest.json"
         if not manifest_file.is_file():
             raise RuntimeLaunchError(f"Missing game manifest: {manifest_file}")
 
+        import title_manifest
+
         try:
             with open(manifest_file, "r", encoding="utf-8") as handle:
-                manifest = json.load(handle)
-        except (OSError, ValueError) as exc:
+                manifest = json.load(handle, object_pairs_hook=title_manifest.no_duplicate_keys)
+        except (OSError, ValueError, RecursionError) as exc:
             raise RuntimeLaunchError(
                 f"Game manifest is unreadable: {manifest_file}: {exc}"
             ) from exc
@@ -317,11 +323,15 @@ class RuntimeLauncher:
                     f"game name '{names['game_name']}' for '{title_id}'."
                 )
 
-        iso_path = manifest.get("iso_path", "")
-        if iso_path is None:
-            iso_path = ""
-        if iso_path and not isinstance(iso_path, str):
-            raise RuntimeLaunchError("Manifest field 'iso_path' must be a string.")
+        # Type before truth value: an empty list or a zero is not an absent field.
+        for field in ("iso_path", "boot_executable", "selected_executable"):
+            if manifest.get(field) is not None and not isinstance(manifest[field], str):
+                raise RuntimeLaunchError(f"Manifest field '{field}' must be a string.")
+        iso_path = manifest.get("iso_path") or ""
+        if iso_path and not Path(iso_path).is_absolute():
+            raise RuntimeLaunchError(
+                f"Manifest field 'iso_path' must be a full path, not '{iso_path}'."
+            )
 
         # Resolve binary path from the shared, identity-keyed contract. Both
         # the extensioned and extensionless names are probed: the runtime has
@@ -377,8 +387,6 @@ class RuntimeLauncher:
             env["SR_DATAROOT"] = str(data_root)
         env.pop("SR_LOOSE_CONTENT_ROOTS", None)
         try:
-            import title_manifest
-
             env["SR_LOOSE_CONTENT_ROOTS"] = title_manifest.encode_loose_content_roots(
                 {"filesystem": {
                     "loose_content_roots": list(title_profile.loose_content_roots),

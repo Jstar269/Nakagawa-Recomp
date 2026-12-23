@@ -946,6 +946,40 @@ class TitleManifestParityTests(unittest.TestCase):
                 self.assertEqual(py_ok, expected, f"Python {label}: {py_msg}")
                 self.assertEqual(c_ok, expected, f"Native {label}: {c_msg}")
 
+    def test_null_revisions_and_guest_device_paths_parity(self):
+        """#3653: both parsers refuse a null compatible_revisions under exact-disc-id, and a
+        guest path whose slash does not follow the device's own colon."""
+        base = json.loads((ROOT / "assets" / "titles" / "synthetic.json").read_text(encoding="utf-8"))
+        base["id"] = "parity-3653"
+        retail = json.loads(json.dumps(base))
+        retail.pop("runtime_contract", None)
+        retail.pop("profile_zero", None)
+        retail.update(kind="retail", disc={
+            "id": "ULUS99999", "region": "OTHER", "revision_policy": "exact-disc-id"})
+        null_revisions = json.loads(json.dumps(retail))
+        null_revisions["disc"]["compatible_revisions"] = None
+
+        def with_path(guest_path):
+            manifest = json.loads(json.dumps(retail))
+            manifest["modules"] = [{**base["modules"][0], "guest_path": guest_path}]
+            return manifest
+
+        cases = (
+            ("exact disc", retail, True, ""),
+            ("null revisions", null_revisions, False, "compatible_revisions"),
+            ("device path", with_path("disc0:/test.prx"), True, ""),
+            ("colon before the slash", with_path("disc0:relative:/test.prx"), False, "guest_path"),
+            ("unknown device", with_path("disc1:/test.prx"), False, "guest_path"),
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for label, manifest, accepted, field in cases:
+                with self.subTest(label):
+                    path = Path(tmpdir) / "manifest.json"
+                    path.write_text(json.dumps(manifest), encoding="utf-8")
+                    for ok, message in (self._run_native(path), self._run_python(path)):
+                        self.assertEqual(ok, accepted, message)
+                        self.assertIn(field, message)
+
     def test_duplicate_json_keys_parity(self):
         """Both parsers must reject duplicate JSON object keys."""
         raw_dup_json = '{"schema_version": 1, "id": "foo", "id": "bar", "display_name": "T", "kind": "synthetic", "executable": {"base": 0, "entry": 0, "bss_metadata_source": "none", "extra_executable_spans": []}, "modules": [], "filesystem": {"data_root": "d", "memory_stick_root": "m", "device_prefixes": ["host0:"]}, "hle_profile": "s", "feature_requirements": [], "verification_profile": "v"}'

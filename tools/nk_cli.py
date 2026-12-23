@@ -5494,9 +5494,14 @@ def cmd_prepare(args: argparse.Namespace) -> int:
 def cmd_launch(args: argparse.Namespace) -> int:
     # The CLI's runtime assets belong to its checkout, even when the command is
     # invoked from another working directory.
-    launcher = RuntimeLauncher(repo_root=ROOT)
     try:
         user_root = _user_data_root(args.user_data_root)
+        # The titles the player knows: the built-in manifests and the user's own.
+        from nk_core.title_registry import TitleRegistry
+
+        registry = TitleRegistry(include_defaults=True)
+        registry.load_local_manifests(user_root / "manifests")
+        launcher = RuntimeLauncher(repo_root=ROOT, registry=registry)
         cmd, env = launcher.build_launch_plan(
             args.game_dir,
             profile=args.profile,
