@@ -791,6 +791,14 @@ static VARIANT access_number(LONG number) {
     return value;
 }
 
+static VARIANT access_flag(bool on) {
+    VARIANT value;
+    memset(&value, 0, sizeof(value));
+    value.vt = VT_BOOL;
+    value.boolVal = on ? VARIANT_TRUE : VARIANT_FALSE;
+    return value;
+}
+
 /* Tells the listening programs what changed from `old` to the page now shown: which elements
    there are, the focus, and the words or the state of the control that has it. */
 static void access_announce(PlayerUiAccess *access, const AccessPage *old) {
@@ -829,6 +837,11 @@ static void access_announce(PlayerUiAccess *access, const AccessPage *old) {
             (void)g_uia.raise_property(&element->simple, UIA_NamePropertyId, from, to);
             g_uia.free_string(from.bstrVal);
             g_uia.free_string(to.bstrVal);
+        }
+        /* A key that has just become useless, say: the next press does nothing. */
+        if (before->enabled != after->enabled) {
+            (void)g_uia.raise_property(&element->simple, UIA_IsEnabledPropertyId,
+                                       access_flag(before->enabled), access_flag(after->enabled));
         }
         if (after->role == NK_UI_ACCESS_SWITCH && before->on != after->on) {
             (void)g_uia.raise_property(&element->simple, UIA_ToggleToggleStatePropertyId,

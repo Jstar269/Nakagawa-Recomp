@@ -21250,6 +21250,17 @@ static void test_nickname_keyboard(void) {
         CHECK(label != NULL && !outlined && memcmp(label->bounds, usable, sizeof(usable)) == 0,
               "a full text dims Space and drops its outline, in the same place and size");
         CHECK(nickname_dump_has(ui, &model, "\"SPACE\""), "the dimmed Space keeps its label");
+        {
+            NkUiAccessItem item;
+            char words[64] = "";
+            (void)nickname_frame(ui, &model, &draw);
+            for (size_t i = 0u; nk_ui_access_item(ui, i, &item); ++i) {
+                if (item.role != NK_UI_ACCESS_TEXT && item.id == space && !item.enabled)
+                    (void)nk_ui_access_words(ui, i, words, sizeof(words));
+            }
+            CHECK(strcmp(words, "Space") == 0,
+                  "a screen reader gets the dimmed Space as a word, not in capitals");
+        }
         nk_ui_focus(ui, space);
         (void)nickname_frame(ui, &model, NULL);
         (void)nickname_frame(ui, &model, NULL);
