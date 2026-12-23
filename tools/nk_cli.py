@@ -8657,7 +8657,8 @@ def main() -> int:
                           choices=["Standard", "Performance", "Benchmark", "Diagnostics"],
                           help="The runtime's debug logging in the plan: Standard leaves SR_DEBUG "
                                "as the environment sets it, Performance turns it off, Benchmark "
-                               "logs file operations (SR_DEBUG=0x20), Diagnostics logs every "
+                               "turns it off and records performance figures (SR_PERF=1) in "
+                               "logs/perf.csv and logs/perf.json, Diagnostics logs every "
                                "category (SR_DEBUG=0xFF)")
     p_launch.add_argument("--fps-cap", type=int, default=-1,
                           help="Host presentation cap (-1 uses PSP scanout pacing)")
