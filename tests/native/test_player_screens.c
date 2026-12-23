@@ -7020,7 +7020,7 @@ static void test_settings_pages(void) {
     }
     g_update_distrusted = NULL;
     CHECK(flow_case_fits(FLOW_SETTINGS_UPDATE_AGAIN, 960, 540, dump, sizeof(dump)) &&
-              strstr(dump, "Version 0.1.0 is out.") != NULL && strstr(dump, "\"DOWNLOAD\"") != NULL &&
+              strstr(dump, "Version 0.1.1 is out.") != NULL && strstr(dump, "\"DOWNLOAD\"") != NULL &&
               strstr(dump, "RELEASE PAGE") == NULL && strstr(dump, "releases/tag") == NULL,
           "a refused release found again offers Download, no release page and no address");
 }
